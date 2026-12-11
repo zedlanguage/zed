@@ -88,10 +88,10 @@ s1_ext_rat_to_string(r: ExtRat) -> Utf8String = if r.den == 1 { s1_int_to_str(r.
   s1_int_to_str(r.num) ++ "/" ++ s1_int_to_str(r.den)
 };
 
-/// Unwraps a `num.rat.Rat | NumError` into `num.rat.Rat`, falling back to `0` on any [NumError].
+/// Unwraps a `num.rat.Rat | NumError` into `num.rat.Rat`, falling back to `0` on any `NumError`.
 ///
 /// ## Params
-/// - [res]: Rational result or [NumError].
+/// - [res]: Rational result or `NumError`.
 ///
 /// ## Returns
 /// Exact `num.rat.Rat` or zero.
@@ -107,10 +107,10 @@ nrat_or_zero(res: nrat.Rat | NumError) -> nrat.Rat = match res {
   r -> r,
 };
 
-/// Converts a `num.rat.Rat | NumError` into `num.rat.Rat | #none`, collapsing every [NumError] to `#none`.
+/// Converts a `num.rat.Rat | NumError` into `num.rat.Rat | #none`, collapsing every `NumError` to `#none`.
 ///
 /// ## Params
-/// - [res]: Rational result or [NumError].
+/// - [res]: Rational result or `NumError`.
 ///
 /// ## Returns
 /// Exact `num.rat.Rat` or `#none`.

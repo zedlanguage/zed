@@ -86,7 +86,7 @@ stmt_exposed_syms(ast: AstArena, sid: StmtId) -> [SymId] = match arena_stmt(ast,
   _ -> arena_stmt_exposed_names(ast, sid),
 };
 
-/// Sorts and deduplicates spans by `(file, start, end)` iteratively in `$O(n \log n)$`.
+/// Sorts and deduplicates spans by `(file, start, end)` iteratively in `$O(n \log n)$` (`RC=1` safe).
 local sort_dedup_spans(xs: [Span]) -> [Span] {
   n = xs.len;
   if n <= 1 { xs } else {
@@ -97,35 +97,30 @@ local sort_dedup_spans(xs: [Span]) -> [Span] {
       while width < n;
       nxt = loop {
         initial start = 0;
+        initial i = 0;
+        initial j = min(width, n);
         initial .out: [Span] = [];
-        while start < n;
+        while out.len < n;
         mid = min(start + width, n);
         end = min(start + width * 2, n);
-        merged = loop {
-          initial i = start;
-          initial j = mid;
-          initial .acc = out;
-          while i < mid || j < end;
-          if i >= mid {
-            acc' = acc.push(cur[j] else #outOfBounds -> def_sp);
-            j' = j + 1;
-          } else if j >= end {
-            acc' = acc.push(cur[i] else #outOfBounds -> def_sp);
-            i' = i + 1;
-          } else {
-            ai = cur[i] else #outOfBounds -> def_sp;
-            bj = cur[j] else #outOfBounds -> def_sp;
-            if span_cmp(ai, bj) > 0 {
-              acc' = acc.push(bj);
-              j' = j + 1;
-            } else {
-              acc' = acc.push(ai);
-              i' = i + 1;
-            };
-          };
-        }.acc;
-        out' = merged;
-        start' = end;
+        take_j = if i >= mid { true } else if j >= end { false } else {
+          ai = cur[i] else #outOfBounds -> def_sp;
+          bj = cur[j] else #outOfBounds -> def_sp;
+          span_cmp(ai, bj) > 0
+        };
+        out' = out.push(
+          if take_j then (cur[j] else #outOfBounds -> def_sp) else (cur[i] else #outOfBounds -> def_sp),
+        );
+        ni = if take_j then i else i + 1;
+        nj = if take_j then j + 1 else j;
+        if ni >= mid && nj >= end {
+          start' = end;
+          i' = end;
+          j' = min(end + width, n);
+        } else {
+          i' = ni;
+          j' = nj;
+        };
       }.out;
       cur' = nxt;
       width' = width * 2;
@@ -140,6 +135,34 @@ local sort_dedup_spans(xs: [Span]) -> [Span] {
     }.out
   }
 }
+
+/// Appends exposed binding spans from [stmts] matching [only] onto [out] (`RC=1` safe).
+local collect_block_exposed_spans(
+  ast: AstArena,
+  stmts: [StmtId],
+  only: Set(int) | #none,
+  out: [Span],
+) -> [Span] = loop i {
+  initial .acc = out;
+  while i < stmts.len;
+  sid = stmts[i] else #outOfBounds -> -1;
+  acc' = if stmt_any_exposed(ast, sid) {
+    keep = match only {
+      #none -> true,
+      set -> {
+        syms = stmt_exposed_syms(ast, sid);
+        loop k {
+          initial .ok = true;
+          while ok && k < syms.len;
+          if !set.contains((syms[k] else #outOfBounds -> SymId(raw: -1)).raw) {
+            ok' = false;
+          };
+        }.ok
+      },
+    };
+    if keep { match arena_stmt_span(ast, sid) { #none -> acc, sp -> acc.push(sp) } } else { acc }
+  } else { acc };
+}.acc;
 
 /// Iteratively collects spans of every dot-exposed binding statement inside [root].
 ///
@@ -166,32 +189,12 @@ collect_exposed_binding_spans(
     cur = unwrap_annotated(ast, cid);
     match arena_expr(ast, cur) {
       #block(b) -> {
-        out' = loop i {
-          initial .acc = out;
-          while i < b.stmts.len;
-          sid = b.stmts[i] else #outOfBounds -> -1;
-          acc' = if stmt_any_exposed(ast, sid) {
-            keep = match only {
-              #none -> true,
-              set -> {
-                syms = stmt_exposed_syms(ast, sid);
-                loop k {
-                  initial .ok = true;
-                  while ok && k < syms.len;
-                  if !set.contains((syms[k] else #outOfBounds -> SymId(raw: -1)).raw) {
-                    ok' = false;
-                  };
-                }.ok
-              },
-            };
-            if keep { match arena_stmt_span(ast, sid) { #none -> acc, sp -> acc.push(sp) } } else { acc }
-          } else { acc };
-        }.acc;
+        out' = collect_block_exposed_spans(ast, b.stmts, only, out);
         work' = match b.tail {
           #none -> wrest,
           t -> match block_table_form(tbl, unwrap_annotated(ast, t)) {
             #exposedRecord(_) -> wrest.push(t),
-            _ -> wrest,
+            (#empty | #bareExpr | #maskedBareExpr | #none) -> wrest,
           },
         };
       },
@@ -231,7 +234,7 @@ collect_exposed_binding_spans(
 /// Construct label string, or `#none`.
 unbound_stmt_construct(tbl: BlockTable, ast: AstArena, e: ExprId) -> Utf8String | #none {
   inner = unwrap_annotated(ast, e);
-  exposes_e = match block_table_form(tbl, inner) { #exposedRecord(_) -> true, _ -> false };
+  exposes_e = block_table_form(tbl, inner) is #exposedRecord(_);
   match arena_expr(ast, inner) {
     #block(_) -> if exposes_e then "statement-position block" else #none,
     #if(_) -> if exposes_e then "statement-position `if`" else #none,

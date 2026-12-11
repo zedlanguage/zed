@@ -1,4 +1,4 @@
-//! Structural AST shape verification for algebraic [TheoryLawKind] tags.
+//! Structural AST shape verification for algebraic `TheoryLawKind` tags.
 //!
 //! Mirrors: crates/zed-check/src/theories/law_shape.rs
 

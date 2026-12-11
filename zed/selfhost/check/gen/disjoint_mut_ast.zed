@@ -55,6 +55,54 @@ local convert_int_domain(dom: prod_dom.IntDomain) -> ext_int.IntDomain {
 /// Work op for iterative `TypeId -> KeyDomain` conversion.
 local type DomOp = #eval(TypeId) | #mkTuple(int);
 
+/// Pops the top [n] `KeyDomain` items from [vals] in push order (`O(n)`, `RC=1` safe).
+local pop_n_kdoms(vals: [KeyDomain], n: int) -> ([KeyDomain], [KeyDomain]) {
+  k = min(n, vals.len);
+  ed: [KeyDomain] = [];
+  dflt: KeyDomain = #finite(card: 0);
+  popped = loop i {
+    initial .cur = vals;
+    initial .rev: [KeyDomain] = [];
+    while i < k;
+    (r, v) = cur.pop() else #empty -> (ed, dflt);
+    cur' = r;
+    rev' = rev.push(v);
+  };
+  elems = loop i {
+    initial .out: [KeyDomain] = [];
+    while i < popped.rev.len;
+    out' = out.push(popped.rev[popped.rev.len - 1 - i] else #outOfBounds -> dflt);
+  }.out;
+  (popped.cur, elems)
+}
+
+/// Pops the top [n] `KeyExpr` items from [vals] in push order (`O(n)`, `RC=1` safe).
+local pop_n_kexprs(vals: [KeyExpr], n: int, dflt: KeyExpr) -> ([KeyExpr], [KeyExpr]) {
+  k = min(n, vals.len);
+  ek: [KeyExpr] = [];
+  popped = loop i {
+    initial .cur = vals;
+    initial .rev: [KeyExpr] = [];
+    while i < k;
+    (r, v) = cur.pop() else #empty -> (ek, dflt);
+    cur' = r;
+    rev' = rev.push(v);
+  };
+  elems = loop i {
+    initial .out: [KeyExpr] = [];
+    while i < popped.rev.len;
+    out' = out.push(popped.rev[popped.rev.len - 1 - i] else #outOfBounds -> dflt);
+  }.out;
+  (popped.cur, elems)
+}
+
+/// Appends pattern handles [ps] onto [stack] in place (`RC=1` safe).
+local push_pats(stack: [PatId], ps: [PatId]) -> [PatId] = loop i {
+  initial .s = stack;
+  while i < ps.len;
+  s' = match ps[i] { #outOfBounds -> s, p -> s.push(p) };
+}.s;
+
 /// Converts a semantic `TypeId` iteratively into an algebraic `KeyDomain`.
 ///
 /// ## Params
@@ -72,9 +120,8 @@ type_to_key_domain(arena: TypeArena, root: TypeId) -> KeyDomain {
     (orest, op) = ops.pop() else #empty -> (eo, #mkTuple(0));
     match op {
       #mkTuple(n) -> {
-        start = max(0, vals.len - n);
-        elems = vals.slice(start, vals.len);
-        vals' = vals.slice(0, start).push(#tupleDom(elems:));
+        (vrest, elems) = pop_n_kdoms(vals, n);
+        vals' = vrest.push(#tupleDom(elems:));
         ops' = orest;
       },
       #eval(ty) -> match arena_get(arena, ty) {
@@ -266,9 +313,8 @@ extract_index_key_expr(
         ops' = orest;
       },
       #mkTuple(n) -> {
-        start = max(0, vals.len - n);
-        elems = vals.slice(start, vals.len);
-        vals' = vals.slice(0, start).push(#tuple(elems:));
+        (vrest, elems) = pop_n_kexprs(vals, n, op_empty);
+        vals' = vrest.push(#tuple(elems:));
         ops' = orest;
       },
       #eval(eid) -> match extract_const_i64(inputs.ast, inputs.interner, eid) {
@@ -355,17 +401,17 @@ collect_pat_binders(ast: AstArena, root: PatId) -> [SymId] {
         stack' = srest;
       },
       #tuple(ps) -> {
-        stack' = srest ++ ps;
+        stack' = push_pats(srest, ps);
       },
       #or(ps) -> {
-        stack' = srest ++ ps;
+        stack' = push_pats(srest, ps);
       },
       #list(pl) -> {
         out' = match pl.rest { #none -> out, s -> out.push(s) };
-        stack' = srest ++ pl.items;
+        stack' = push_pats(srest, pl.items);
       },
       #atom(pa) -> {
-        (sk1, oo1) = push_pat_fields(pa.fields, srest ++ pa.ordered, out);
+        (sk1, oo1) = push_pat_fields(pa.fields, push_pats(srest, pa.ordered), out);
         stack' = sk1;
         out' = oo1;
       },

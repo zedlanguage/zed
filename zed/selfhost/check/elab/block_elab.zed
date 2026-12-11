@@ -49,9 +49,7 @@ is_implicit_exit0_main(
   body: ExprId,
 ) -> bool {
   nm = match interner_resolve(interner, name) { #none -> "", s -> s };
-  if nm != "main" || has_ret_ty { false } else {
-    match typed_block_form(typed, body) { #empty -> true, _ -> false }
-  }
+  if nm != "main" || has_ret_ty { false } else { typed_block_form(typed, body) is #empty }
 }
 
 /// Emits a ZIR Form 2 structural record value from ordered `(field_sym, val_id, val_fact)` entries.
@@ -77,7 +75,7 @@ emit_zir_form2_record(
     initial .inputs: [ValueId] = [];
     initial .rfields: [ZirRecordField] = [];
     initial .err: ElabError | #none = #none;
-    while i < fields.len && match err { #none -> true, _ -> false };
+    while i < fields.len && err is #none;
     (sym, vid, ef) = fields[i] else #outOfBounds -> (SymId(raw: 0), 0, edge_fact_typed(#unknown));
     match builder_emit_const(b, region, #atom(sym), edge_fact_typed(#atomSym(sym)), span) {
       #err(ze) -> {

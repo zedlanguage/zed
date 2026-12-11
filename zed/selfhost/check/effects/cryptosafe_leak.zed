@@ -94,7 +94,7 @@ local collect_leaks(
   }.out
 }
 
-/// Emits [E_CRYPTOSAFE_SECRET_INDEX] and [E_CRYPTOSAFE_SECRET_LOOP] for live `@cryptosafe` leaks.
+/// Emits `E_CRYPTOSAFE_SECRET_INDEX` and `E_CRYPTOSAFE_SECRET_LOOP` for live `@cryptosafe` leaks.
 ///
 /// ## Params
 /// - [env]: Active `CheckEnv`.

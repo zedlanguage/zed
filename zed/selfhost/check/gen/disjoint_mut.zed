@@ -111,6 +111,13 @@ local apply_shadow(shadowed: Map(int, int), syms: [SymId], add: bool) -> Map(int
   sh' = sh.set(s, nxt);
 }.sh;
 
+/// Appends symbols [bs] onto [out] in place (`RC=1` safe).
+local push_syms_dm(out: [SymId], bs: [SymId]) -> [SymId] = loop i {
+  initial .s = out;
+  while i < bs.len;
+  s' = match bs[i] { #outOfBounds -> s, sym -> s.push(sym) };
+}.s;
+
 /// Pushes block statement/tail tasks with per-statement binder shadowing onto [tasks].
 local push_block_tasks(
   ast: AstArena,
@@ -123,7 +130,7 @@ local push_block_tasks(
     initial .ps: [([ExprId], [SymId])] = [];
     while i < stmts.len;
     (es, bs) = collect_stmt_scan_parts(ast, stmts[i] else #outOfBounds -> 0);
-    all_b' = all_b ++ bs;
+    all_b' = push_syms_dm(all_b, bs);
     ps' = ps.push((es, bs));
   };
   t1: [MutScanTask] = if parts.all_b.len > 0 then tasks.push(#popShadow(parts.all_b)) else tasks;
@@ -159,7 +166,7 @@ local push_for_tasks(
   all_sh = loop i {
     initial .out: [SymId] = [];
     while i < gens.len;
-    out' = match gens[i] { #outOfBounds -> out, g -> out ++ collect_bind_names(g.binders) };
+    out' = match gens[i] { #outOfBounds -> out, g -> push_syms_dm(out, collect_bind_names(g.binders)) };
   }.out;
   t1 = if all_sh.len > 0 then tasks.push(#popShadow(all_sh)) else tasks;
   t2 = t1.push(#expr(body));

@@ -123,7 +123,7 @@ local check_init_name_ref(
     #none -> forbidden.contains(sym.raw),
     _ -> false,
   };
-  is_pr = match primed_base_name(inputs.interner, sym) { #none -> false, _ -> true };
+  is_pr = primed_base_name(inputs.interner, sym) is not #none;
   if in_loop_def || is_pr {
     name = interner_resolve(inputs.interner, sym) else #none -> "?";
     emit_gen_error(
@@ -244,7 +244,8 @@ local collect_initial_target_boundaries(
     #typed(t) -> {
       e1 = check_upd(env, t.name);
       cur = bounds.get(t.name.raw) else #notFound -> eb;
-      b1 = bounds.set(t.name.raw, cur.push(boundary_1d_point(-1, span)));
+      b0 = bounds.set(t.name.raw, eb);
+      b1 = b0.set(t.name.raw, cur.push(boundary_1d_point(-1, span)));
       cf1 = if carry_forward then cf_vars.insert(t.name.raw) else cf_vars;
       (e1, b1, cf1)
     },
@@ -257,7 +258,8 @@ local collect_initial_target_boundaries(
         sym = ns[i] else #outOfBounds -> SymId(raw: -1);
         e' = check_upd(e, sym);
         cur = b.get(sym.raw) else #notFound -> eb;
-        b' = b.set(sym.raw, cur.push(boundary_1d_point(-1, span)));
+        b0 = b.set(sym.raw, eb);
+        b' = b0.set(sym.raw, cur.push(boundary_1d_point(-1, span)));
         cf' = if carry_forward then cf.insert(sym.raw) else cf;
       };
       (res.e, res.b, res.cf)
@@ -271,7 +273,8 @@ local collect_initial_target_boundaries(
             #none -> bounds,
             (lo, hi) -> {
               cur = bounds.get(fb.field.raw) else #notFound -> eb;
-              bounds.set(fb.field.raw, cur.push(boundary_1d_range(lo, hi, span)))
+              b0 = bounds.set(fb.field.raw, eb);
+              b0.set(fb.field.raw, cur.push(boundary_1d_range(lo, hi, span)))
             },
           },
         }
@@ -287,7 +290,8 @@ local collect_initial_target_boundaries(
             #none -> bounds,
             (lo, hi) -> {
               cur = bounds.get(ix.name.raw) else #notFound -> eb;
-              bounds.set(ix.name.raw, cur.push(boundary_1d_range(lo, hi, span)))
+              b0 = bounds.set(ix.name.raw, eb);
+              b0.set(ix.name.raw, cur.push(boundary_1d_range(lo, hi, span)))
             },
           },
         }
@@ -407,13 +411,17 @@ validate_loop_initials(
             bounds,
             cf,
           );
-          bv = match ini.target {
-            #typed(t) -> [t.name],
-            #names(ns) -> ns,
-            #frameBoundary(fb) -> [fb.field],
-            #indexed(ix) -> [ix.name],
+          bv1 = match ini.target {
+            #typed(t) -> bound_vars.push(t.name),
+            #names(ns) -> loop k {
+              initial .bs = bound_vars;
+              while k < ns.len;
+              bs' = match ns[k] { #outOfBounds -> bs, s -> bs.push(s) };
+            }.bs,
+            #frameBoundary(fb) -> bound_vars.push(fb.field),
+            #indexed(ix) -> bound_vars.push(ix.name),
           };
-          (e2, stmts.push(info.stmt), b2, bound_vars ++ bv, cf2)
+          (e2, stmts.push(info.stmt), b2, bv1, cf2)
         },
         _ -> (e, stmts, bounds, bound_vars, cf),
       },

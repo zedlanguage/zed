@@ -259,7 +259,7 @@ local find_slice_by_key_method(s: Utf8String) -> int {
 /// - [ctx]: Diagnostic context.
 ///
 /// ## Returns
-/// Structured [DiagDoc].
+/// Structured `DiagDoc`.
 local build_unproved_key_order_diag(
   observed: SeqOrderFact,
   req_key: OrderKeyId,

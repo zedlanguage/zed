@@ -39,7 +39,7 @@ import types.arena_node.{TypeArena, TypeId, arena_get};
 numeric_of_ty(arena: TypeArena, ty: TypeId) -> NumericKind | #none = match arena_get(arena, ty) {
   #int(_) -> #int,
   #rat -> #rat,
-  #float(fd) -> match fd.kind { #f64 -> #f64, #f32 -> #f32, _ -> #none },
+  #float(fd) -> match fd.kind { #f64 -> #f64, #f32 -> #f32, (#f16 | #bf16) -> #none },
   _ -> #none,
 };
 

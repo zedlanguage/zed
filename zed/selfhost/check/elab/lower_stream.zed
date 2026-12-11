@@ -73,7 +73,7 @@ local collect_call_arg_sources(seed: [ArgSource], args: [CallArg], span: Span) -
 }
 
 /// Returns `true` iff [k] is `#streamWindow`.
-local is_stream_window(k: StreamOpKind) -> bool = match k { #streamWindow -> true, _ -> false };
+local is_stream_window(k: StreamOpKind) -> bool = k == #streamWindow;
 
 /// Completes ZIR lowering for one [StreamStep], emitting `#dbspApply` and recording the stage(s) into [col].
 ///

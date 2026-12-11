@@ -56,7 +56,7 @@ for_body_has_fallible_discard(ast: AstArena, typed: TypedUnit, body_expr: ExprId
     hit' = match arena_stmt(ast, sid) {
       #expr(e) -> expr_has_loose_atoms(typed, e),
       #bind(bd) -> bd.targets.len == 1
-        && match bd.targets[0] else #outOfBounds -> #wild { #wild -> true, _ -> false }
+        && (bd.targets[0] else #outOfBounds -> #wild) is #wild
         && expr_has_loose_atoms(typed, bd.value),
       _ -> false,
     };

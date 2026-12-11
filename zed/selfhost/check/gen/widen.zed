@@ -34,6 +34,13 @@ import types.subtype.{is_subtype};
 /// Compound container wrapper tag for round-0 structural joining.
 local type CompoundWrap = #set | #array | #range;
 
+/// Appends type handles [items] onto [stack] in place (`RC=1` safe).
+local push_tys_widen(stack: [TypeId], items: [TypeId]) -> [TypeId] = loop i {
+  initial .s = stack;
+  while i < items.len;
+  s' = match items[i] { #outOfBounds -> s, t -> s.push(t) };
+}.s;
+
 /// Joins leaf morphism values, collapsing pure array unions `[A] | [B]` into `[A | B]`.
 local join_morphism_leaf(arena: TypeArena, lhs: TypeId, rhs: TypeId) -> (TypeArena, TypeId) {
   et: [TypeId] = [];
@@ -48,7 +55,7 @@ local join_morphism_leaf(arena: TypeArena, lhs: TypeId, rhs: TypeId) -> (TypeAre
     } else {
       match arena_get(arena, ty) {
         #union(items) -> {
-          stack' = srest ++ items;
+          stack' = push_tys_widen(srest, items);
         },
         #array(elem, _) -> {
           elems' = elems.push(elem);
@@ -166,8 +173,8 @@ local join_pair_round0(arena: TypeArena, prev: TypeId, next: TypeId) -> (TypeAre
       },
     };
   };
-  both_morph = match arena_get(arena, unw.cl) { #morphism(_, _, _, _) -> true, _ -> false }
-    && match arena_get(arena, unw.cr) { #morphism(_, _, _, _) -> true, _ -> false };
+  both_morph = arena_get(arena, unw.cl) is #morphism(_, _, _, _)
+    && arena_get(arena, unw.cr) is #morphism(_, _, _, _);
   (a0, leaf0) = if both_morph { join_piecewise_morphism(arena, unw.cl, unw.cr) } else if unw.cl.raw
     == arena.never.raw
     || match is_subtype(arena, unw.cl.raw, unw.cr.raw) { #ok(b) -> b, #refusal(_) -> false } {
@@ -234,7 +241,7 @@ local widen_atom_step_one(arena: TypeArena, prev: TypeId, next: TypeId) -> (Type
     (srest, id) = stack.pop() else #empty -> (et, a.never);
     match arena_get(a, id) {
       #union(items) -> {
-        stack' = srest ++ items;
+        stack' = push_tys_widen(srest, items);
       },
       #atom(sym) -> {
         r = arena_atom(a, sym);

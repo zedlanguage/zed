@@ -3,6 +3,8 @@
 
 import check.s5a_core.types.{RemapTable, ResolvedUnitView, TrialTx, TypeEnv, TypedUnit};
 
+import check.typed_holes.types.{hole_env_state_new};
+
 import check.s5a_core.types_ops.{
   arrow_shape_table_new,
   block_table_new,
@@ -107,6 +109,7 @@ type_env_new(resolved: ResolvedUnitView, it0: StringInterner) -> (TypeEnv, Strin
     def_names: seeded.names,
     narrowed_stack: [],
     refined_local_stack: [],
+    holes: hole_env_state_new(),
     div_origins: Map(),
     div_by_zero_sym: s_dz,
     div_by_zero_ty: r1.id,
@@ -322,6 +325,7 @@ type_env_into_typed_unit(env: TypeEnv) -> TypedUnit {
     resolved_builtin_spans: env.resolved_builtin_spans,
     effects: env.effects,
     blocks: env.blocks,
+    typed_holes: env.holes.records,
     diags: bag,
   )
 }

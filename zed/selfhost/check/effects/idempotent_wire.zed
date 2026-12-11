@@ -1,0 +1,467 @@
+//! End-to-end compile-time enforcement of `@idempotentWrite`, `retry`/`hedge` idempotency contracts, and
+//! `@resource` (`ResourceSpec`) lifecycle declarations (`design/05-09 §§1–4`).
+//!
+//! Runs inside `effects.infer_unit_effects` with an `$O(1)` zero-allocation fast path whenever a unit
+//! mentions none of `idempotentWrite`, `retry`, `hedge`, or `resource`.
+//!
+//! Mirrors: crates/zed-check/src/effects/idempotent_wire.rs
+
+import check.effects.idempotent.{
+  idemp_reason_label,
+  idemp_summary_pure,
+  idemp_summary_unknown_non_idempotent,
+};
+
+import check.effects.idempotent_compose.{IdempotentWriteSummary};
+
+import check.effects.idempotent_ops.{ResiliencePolicyKind, check_retry_or_hedge_idempotency};
+
+import check.effects.types.{EffectTable, et_def_idempotency_summary, et_expr_effects};
+
+import check.s3_core.env.{
+  CheckEnv,
+  ResolvedView,
+  check_env_push_diag,
+  rv_decl_def,
+  rv_def,
+  rv_expr_resolution,
+};
+
+import diag.model.{diag_error, diag_with_note};
+
+import intern.interner.{StringInterner, SymId, interner_get, interner_resolve};
+
+import resolve.model.{DefId};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{AstArena, arena_decl, arena_decl_span, arena_expr, arena_expr_span};
+
+import syntax.ast.decl_annot.{Annot};
+
+import syntax.ast.decl_item.{InterfaceMember, StructField};
+
+import syntax.ast.expr_ops.{CallArg};
+
+import syntax.ast.ids.{DeclId, ExprId};
+
+/// Permanent diagnostic code: `@idempotentWrite` declaration or block performs a non-idempotent write.
+E_IDEMPOTENT_WRITE_CONTRACT = "E_IDEMPOTENT_WRITE_CONTRACT";
+
+/// Permanent diagnostic code: `@resource` declaration omits required `close` hook.
+E_RESOURCE_MISSING_CLOSE = "E_RESOURCE_MISSING_CLOSE";
+
+/// Permanent diagnostic code: `@resource` `close` hook performs a non-idempotent external write.
+E_RESOURCE_NON_IDEMPOTENT_CLOSE = "E_RESOURCE_NON_IDEMPOTENT_CLOSE";
+
+/// Peels leading `#annotated` wrappers from [id], returning `(annots, inner_id)`.
+local peel_annots(ast: AstArena, id: DeclId) -> ([Annot], DeclId) {
+  st = loop {
+    initial .annots: [Annot] = [];
+    initial .cur = id;
+    initial done = false;
+    while !done;
+    match arena_decl(ast, cur) {
+      #annotated(a) -> {
+        annots' = annots.concat(a.annots);
+        cur' = a.decl;
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  };
+  (st.annots, st.cur)
+}
+
+/// Finds the first annotation in [annots] whose name equals [target], or `#none`.
+local find_annot_sym(annots: [Annot], target: SymId) -> Annot | #none = loop i {
+  initial .found: Annot | #none = #none;
+  while i < annots.len && match found { #none -> true, _ -> false };
+  a = annots[i]
+    else #outOfBounds -> Annot(name: SymId(raw: -1), args: [], has_parens: false, span: span_synthetic());
+  if a.name.raw == target.raw {
+    found' = a;
+  };
+}.found;
+
+/// Returns `true` when any annotation in [annots] resolves to `"foreign"`.
+local has_foreign_annot(annots: [Annot], interner: StringInterner) -> bool = loop i {
+  initial .hit = false;
+  while i < annots.len && !hit;
+  a = annots[i]
+    else #outOfBounds -> Annot(name: SymId(raw: -1), args: [], has_parens: false, span: span_synthetic());
+  hit' = match interner_resolve(interner, a.name) { #none -> false, n -> n == "foreign" };
+}.hit;
+
+/// Checks all `@idempotentWrite` top-level declarations in [top_decls].
+local check_idempotent_write_decls(
+  env: CheckEnv,
+  effects: EffectTable,
+  ast: AstArena,
+  top_decls: [DeclId],
+  resolved: ResolvedView,
+  interner: StringInterner,
+  idemp_sym: SymId,
+) -> CheckEnv = loop i {
+  initial .e = env;
+  while i < top_decls.len;
+  raw_id = top_decls[i] else #outOfBounds -> -1;
+  (annots, inner_id) = peel_annots(ast, raw_id);
+  e' = match find_annot_sym(annots, idemp_sym) {
+    #none -> e,
+    annot -> if has_foreign_annot(annots, interner) { e } else {
+      has_body = match arena_decl(ast, inner_id) {
+        #function(_) -> true,
+        #method(_) -> true,
+        #bind(_) -> true,
+        _ -> false,
+      };
+      if !has_body { e } else {
+        def_opt = match rv_decl_def(resolved, inner_id) { #none -> rv_decl_def(resolved, raw_id), d -> d };
+        match def_opt {
+          #none -> e,
+          def_id -> {
+            summary = et_def_idempotency_summary(effects, def_id);
+            if summary.writes_external && !summary.idempotent_write {
+              name = match rv_def(resolved, def_id) {
+                #none -> "_",
+                info -> match interner_resolve(interner, info.name) { #none -> "_", n -> n },
+              };
+              msg = "`@idempotentWrite` declaration `"
+                ++ name
+                ++ "` performs a non-idempotent external write ("
+                ++ idemp_reason_label(summary.reason)
+                ++ ")";
+              note = "only pure operations or verified `idempotentWrite == true` writes without"
+                ++ " RMW/order conflicts are permitted inside `@idempotentWrite`";
+              doc = diag_with_note(diag_error(E_IDEMPOTENT_WRITE_CONTRACT, annot.span, msg), note);
+              check_env_push_diag(e, doc)
+            } else { e }
+          },
+        }
+      }
+    },
+  };
+}.e;
+
+/// Collects all `close` methods declared on receiver structs/interfaces across [top_decls].
+local collect_close_methods(
+  ast: AstArena,
+  top_decls: [DeclId],
+  resolved: ResolvedView,
+  interner: StringInterner,
+) -> (Set(int), [(SymId, DefId, Span)]) {
+  st = loop i {
+    initial .methods: Set(int) = Set();
+    initial .defs: [(SymId, DefId, Span)] = [];
+    while i < top_decls.len;
+    raw_id = top_decls[i] else #outOfBounds -> -1;
+    (_, inner_id) = peel_annots(ast, raw_id);
+    (m2, d2) = match arena_decl(ast, inner_id) {
+      #method(m) -> {
+        is_close = match interner_resolve(interner, m.name) { #none -> false, n -> n == "close" };
+        if is_close {
+          ms = methods.insert(m.receiver.raw);
+          def_opt = match rv_decl_def(resolved, inner_id) { #none -> rv_decl_def(resolved, raw_id), d -> d };
+          ds = match def_opt {
+            #none -> defs,
+            def_id -> {
+              sp = match arena_decl_span(ast, inner_id) { #none -> span_synthetic(), s -> s };
+              defs.push((m.receiver, def_id, sp))
+            },
+          };
+          (ms, ds)
+        } else { (methods, defs) }
+      },
+      _ -> (methods, defs),
+    };
+    methods' = m2;
+    defs' = d2;
+  };
+  (st.methods, st.defs)
+}
+
+/// Validates a single `@resource` struct or interface declaration.
+local check_single_resource_decl(
+  env: CheckEnv,
+  ast: AstArena,
+  inner_id: DeclId,
+  annot_span: Span,
+  close_methods: Set(int),
+  resource_types: Set(int),
+  interner: StringInterner,
+) -> (CheckEnv, Set(int)) = match arena_decl(ast, inner_id) {
+  #struct(sd) -> {
+    rt1 = resource_types.insert(sd.name.raw);
+    has_close = loop j {
+      initial .hit = false;
+      while j < sd.fields.len && !hit;
+      hit' = match sd.fields[j] {
+        #outOfBounds -> false,
+        f -> match f {
+          #typed(tf) -> match interner_resolve(interner, tf.name) { #none -> false, n -> n == "close" },
+          #import(_) -> false,
+        },
+      };
+    }.hit;
+    if !has_close && !close_methods.contains(sd.name.raw) {
+      sname = match interner_resolve(interner, sd.name) { #none -> "_", n -> n };
+      msg = "`@resource` struct `"
+        ++ sname
+        ++ "` must declare a `close` field or `"
+        ++ sname
+        ++ ".close()` method";
+      (check_env_push_diag(env, diag_error(E_RESOURCE_MISSING_CLOSE, annot_span, msg)), rt1)
+    } else { (env, rt1) }
+  },
+  #interface(id) -> {
+    rt1 = resource_types.insert(id.name.raw);
+    has_close = loop j {
+      initial .hit = false;
+      while j < id.members.len && !hit;
+      hit' = match id.members[j] {
+        #outOfBounds -> false,
+        m -> match m {
+          #field(mf) -> match interner_resolve(interner, mf.name) { #none -> false, n -> n == "close" },
+          _ -> false,
+        },
+      };
+    }.hit;
+    if !has_close && !close_methods.contains(id.name.raw) {
+      iname = match interner_resolve(interner, id.name) { #none -> "_", n -> n };
+      msg = "`@resource` interface `" ++ iname ++ "` must declare a `close` hook";
+      (check_env_push_diag(env, diag_error(E_RESOURCE_MISSING_CLOSE, annot_span, msg)), rt1)
+    } else { (env, rt1) }
+  },
+  _ -> (env, resource_types),
+};
+
+/// Enforces `@resource` close-hook presence and close-hook idempotency across [top_decls].
+local check_resource_decls(
+  env: CheckEnv,
+  effects: EffectTable,
+  ast: AstArena,
+  top_decls: [DeclId],
+  resolved: ResolvedView,
+  interner: StringInterner,
+  res_sym: SymId,
+) -> CheckEnv {
+  (close_methods, close_defs) = collect_close_methods(ast, top_decls, resolved, interner);
+  pass1 = loop i {
+    initial .e = env;
+    initial .rtypes: Set(int) = Set();
+    while i < top_decls.len;
+    raw_id = top_decls[i] else #outOfBounds -> -1;
+    (annots, inner_id) = peel_annots(ast, raw_id);
+    (e2, rt2) = match find_annot_sym(annots, res_sym) {
+      #none -> (e, rtypes),
+      annot -> check_single_resource_decl(e, ast, inner_id, annot.span, close_methods, rtypes, interner),
+    };
+    e' = e2;
+    rtypes' = rt2;
+  };
+  loop i {
+    initial .e = pass1.e;
+    while i < close_defs.len;
+    triple = close_defs[i] else #outOfBounds -> (SymId(raw: -1), DefId(raw: -1), span_synthetic());
+    (recv, def_id, sp) = triple;
+    if pass1.rtypes.contains(recv.raw) {
+      summary = et_def_idempotency_summary(effects, def_id);
+      if summary.writes_external && !summary.idempotent_write {
+        rname = match interner_resolve(interner, recv) { #none -> "_", n -> n };
+        msg = "`@resource` method `"
+          ++ rname
+          ++ ".close` must be idempotent ("
+          ++ idemp_reason_label(summary.reason)
+          ++ ")";
+        e' = check_env_push_diag(e, diag_error(E_RESOURCE_NON_IDEMPOTENT_CLOSE, sp, msg));
+      };
+    };
+  }.e
+}
+
+/// Iteratively computes the `IdempotentWriteSummary` of expression [root].
+local expr_idempotency_summary(
+  effects: EffectTable,
+  ast: AstArena,
+  root: ExprId,
+  resolved: ResolvedView,
+) -> IdempotentWriteSummary = loop {
+  initial cur = root;
+  initial .out: IdempotentWriteSummary | #none = #none;
+  while match out { #none -> true, _ -> false };
+  if !et_expr_effects(effects, cur).writes_external {
+    out' = idemp_summary_pure();
+  } else {
+    match arena_expr(ast, cur) {
+      #call(c) -> {
+        out' = match rv_expr_resolution(resolved, c.callee) {
+          #resSingle(def_id) -> et_def_idempotency_summary(effects, def_id),
+          _ -> idemp_summary_unknown_non_idempotent(),
+        };
+      },
+      #lambda(lm) -> {
+        cur' = lm.body;
+      },
+      #block(blk) -> if blk.stmts.len == 0 {
+        match blk.tail {
+          #none -> {
+            out' = idemp_summary_pure();
+          },
+          t -> {
+            cur' = t;
+          },
+        }
+      } else {
+        out' = idemp_summary_unknown_non_idempotent();
+      },
+      _ -> {
+        out' = idemp_summary_unknown_non_idempotent();
+      },
+    };
+  };
+}.out
+  else #none -> idemp_summary_pure();
+
+/// Extracts a concise operation label for expression [eid].
+local expr_op_label(ast: AstArena, eid: ExprId, interner: StringInterner) -> Utf8String = match arena_expr(
+  ast,
+  eid,
+) {
+  #call(c) -> match arena_expr(ast, c.callee) {
+    #name(s) -> match interner_resolve(interner, s) { #none -> "op", n -> n },
+    _ -> "op",
+  },
+  #name(s) -> match interner_resolve(interner, s) { #none -> "op", n -> n },
+  _ -> "op",
+};
+
+/// Checks a single `retry(...)` or `hedge(...)` resilience call site.
+local check_resilience_call(
+  env: CheckEnv,
+  effects: EffectTable,
+  ast: AstArena,
+  resolved: ResolvedView,
+  interner: StringInterner,
+  kind: ResiliencePolicyKind,
+  args: [CallArg],
+  span: Span,
+) -> CheckEnv {
+  has_key = loop i {
+    initial .hit = false;
+    while i < args.len && !hit;
+    a = args[i] else #outOfBounds -> CallArg(label: #none, value: #none, span: span_synthetic());
+    hit' = match a.label {
+      #none -> false,
+      s -> match interner_resolve(interner, s) { #none -> false, l -> l == "key" || l == "idempotencyKey" },
+    };
+  }.hit;
+  target_opt: ExprId | #none = if args.len > 0 {
+    (args[0] else #outOfBounds -> CallArg(label: #none, value: #none, span: span_synthetic())).value
+  } else { #none };
+  match target_opt {
+    #none -> env,
+    target -> {
+      summary = expr_idempotency_summary(effects, ast, target, resolved);
+      op_name = expr_op_label(ast, target, interner);
+      match check_retry_or_hedge_idempotency(summary, kind, has_key, op_name, span) {
+        #ok -> env,
+        #err(d) -> check_env_push_diag(env, d),
+      }
+    },
+  }
+}
+
+/// Checks expression-level `@idempotentWrite` blocks and `retry`/`hedge` calls across [ast].
+local check_expr_idemp_and_resilience(
+  env: CheckEnv,
+  effects: EffectTable,
+  ast: AstArena,
+  resolved: ResolvedView,
+  interner: StringInterner,
+  idemp_sym: SymId | #none,
+  retry_sym: SymId | #none,
+  hedge_sym: SymId | #none,
+) -> CheckEnv = loop raw {
+  initial .e = env;
+  while raw < ast.exprs.len;
+  sp = match arena_expr_span(ast, raw) { #none -> span_synthetic(), s -> s };
+  e' = match arena_expr(ast, raw) {
+    #annotated(ax) -> match idemp_sym {
+      #none -> e,
+      id_s -> match find_annot_sym(ax.annots, id_s) {
+        #none -> e,
+        a -> {
+          sum = expr_idempotency_summary(effects, ast, ax.expr, resolved);
+          if sum.writes_external && !sum.idempotent_write {
+            msg = "`@idempotentWrite` expression performs a non-idempotent external write ("
+              ++ idemp_reason_label(sum.reason)
+              ++ ")";
+            check_env_push_diag(e, diag_error(E_IDEMPOTENT_WRITE_CONTRACT, a.span, msg))
+          } else { e }
+        },
+      },
+    },
+    #call(c) -> match arena_expr(ast, c.callee) {
+      #name(sym) -> {
+        is_retry = match retry_sym { #none -> false, rs -> sym.raw == rs.raw };
+        is_hedge = match hedge_sym { #none -> false, hs -> sym.raw == hs.raw };
+        if is_retry {
+          check_resilience_call(e, effects, ast, resolved, interner, #retry, c.args, sp)
+        } else if is_hedge {
+          check_resilience_call(e, effects, ast, resolved, interner, #hedge, c.args, sp)
+        } else { e }
+      },
+      _ -> e,
+    },
+    _ -> e,
+  };
+}.e;
+
+/// Enforces `@idempotentWrite`, `retry`/`hedge`, and `@resource` contracts across [top_decls] in strictly
+/// `$O(|AST|)` iterative time (`$O(1)` zero-allocation fast path when none of those markers are interned).
+///
+/// ## Params
+/// - [env]: Active `CheckEnv`.
+/// - [effects]: Finalized `EffectTable`.
+/// - [ast]: Owning `AstArena`.
+/// - [top_decls]: Top-level declarations.
+/// - [resolved]: Unit `ResolvedView`.
+/// - [interner]: Shared `StringInterner`.
+///
+/// ## Returns
+/// Updated `CheckEnv` with any contract diagnostics appended.
+check_unit_idempotent_contracts(
+  env: CheckEnv,
+  effects: EffectTable,
+  ast: AstArena,
+  top_decls: [DeclId],
+  resolved: ResolvedView,
+  interner: StringInterner,
+) -> CheckEnv {
+  idemp_sym = interner_get(interner, "idempotentWrite");
+  retry_sym = interner_get(interner, "retry");
+  hedge_sym = interner_get(interner, "hedge");
+  res_sym = interner_get(interner, "resource");
+  none_present = match idemp_sym { #none -> true, _ -> false }
+    && match retry_sym { #none -> true, _ -> false }
+    && match hedge_sym { #none -> true, _ -> false }
+    && match res_sym { #none -> true, _ -> false };
+  if none_present { env } else {
+    e1 = match idemp_sym {
+      #none -> env,
+      id_s -> check_idempotent_write_decls(env, effects, ast, top_decls, resolved, interner, id_s),
+    };
+    e2 = match res_sym {
+      #none -> e1,
+      r_s -> check_resource_decls(e1, effects, ast, top_decls, resolved, interner, r_s),
+    };
+    any_expr_marker = match idemp_sym { #none -> false, _ -> true }
+      || match retry_sym { #none -> false, _ -> true }
+      || match hedge_sym { #none -> false, _ -> true };
+    if any_expr_marker {
+      check_expr_idemp_and_resilience(e2, effects, ast, resolved, interner, idemp_sym, retry_sym, hedge_sym)
+    } else { e2 }
+  }
+}

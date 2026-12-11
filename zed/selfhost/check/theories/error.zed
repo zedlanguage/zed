@@ -301,7 +301,7 @@ theory_error_message(err: TheoryError) -> Utf8String = match err {
   },
 };
 
-/// Returns the source [Span] attached to [err].
+/// Returns the source `Span` attached to [err].
 ///
 /// ## Params
 /// - [err]: Theory error.
@@ -324,13 +324,13 @@ theory_error_span(err: TheoryError) -> Span = match err {
   #chainInvalidStep(e) -> e.span,
 };
 
-/// Renders [err] into a structured [DiagDoc] with verified repairs where applicable.
+/// Renders [err] into a structured `DiagDoc` with verified repairs where applicable.
 ///
 /// ## Params
 /// - [err]: Theory error.
 ///
 /// ## Returns
-/// Structured [DiagDoc].
+/// Structured `DiagDoc`.
 theory_error_to_diag(err: TheoryError) -> DiagDoc {
   code = theory_error_code(err);
   msg = theory_error_message(err);

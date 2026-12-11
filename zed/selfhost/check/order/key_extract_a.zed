@@ -103,14 +103,14 @@ extracted_key_pos_dependent(
   is_first_param_proj:,
 );
 
-/// Converts a semantic `TypeId` into a `domains.injective` [KeyDomain].
+/// Converts a semantic `TypeId` into a `domains.injective` `KeyDomain`.
 ///
 /// ## Params
 /// - [arena]: Semantic type arena.
 /// - [ty]: Element/field type handle.
 ///
 /// ## Returns
-/// Corresponding [KeyDomain].
+/// Corresponding `KeyDomain`.
 local type_to_key_domain(arena: TypeArena, ty: TypeId) -> KeyDomain = match arena_get(arena, ty) {
   #int(dom) -> {
     iv = dom.interval;
@@ -158,7 +158,7 @@ param_binder_key(sym: SymId, span: Span) -> Utf8String = s1_int_to_str(sym.raw)
 /// ## Params
 /// - [inputs]: Order check inputs.
 /// - [root]: Starting expression.
-/// - [param]: Root parameter reference.
+/// - `param`: Root parameter reference.
 ///
 /// ## Returns
 /// Forward non-negative index chain or `#none`.
@@ -249,7 +249,7 @@ local extract_pure_literal_const_key(inputs: OrderCheckInputs, body: ExprId) -> 
   }
 }
 
-/// Folds a direct algebraic expression over [param] into a [KeyExpr] (`2*x + 1`, `x div 60`, `-x`).
+/// Folds a direct algebraic expression over `param` into a `KeyExpr` (`2*x + 1`, `x div 60`, `-x`).
 ///
 /// ## Params
 /// - [inputs]: Order check inputs. Parses an integer literal expression into a small `int` if applicable.
@@ -271,15 +271,15 @@ local parse_small_int_expr(inputs: OrderCheckInputs, eid: ExprId) -> int | #none
   _ -> #none,
 };
 
-/// Folds direct univariate integer arithmetic over root parameter [param].
+/// Folds direct univariate integer arithmetic over root parameter `param`.
 ///
 /// ## Params
 /// - [inputs]: Order check inputs.
-/// - [param]: Root parameter reference.
+/// - `param`: Root parameter reference.
 /// - [root]: Expression handle.
 ///
 /// ## Returns
-/// [KeyExpr] or `#none`.
+/// `KeyExpr` or `#none`.
 local fold_direct_param_algebra(inputs: OrderCheckInputs, param: ParamRef, root: ExprId) -> KeyExpr | #none {
   cur = unwrap_trivial_blocks(inputs.ast, root);
   if matches_param(inputs, cur, param) { #coord(c: 0) } else {
@@ -351,7 +351,7 @@ local fold_direct_param_algebra(inputs: OrderCheckInputs, param: ParamRef, root:
 /// ## Params
 /// - [inputs]: Order check inputs.
 /// - [arena]: Semantic type arena.
-/// - [param]: Root parameter reference.
+/// - `param`: Root parameter reference.
 /// - [body]: Lambda body expression.
 /// - [elem_ty]: Element semantic type.
 ///
@@ -397,7 +397,7 @@ extract_direct_algebra_key(
 /// ## Params
 /// - [inputs]: Order check inputs.
 /// - [arena]: Semantic type arena.
-/// - [param]: Root parameter reference.
+/// - `param`: Root parameter reference.
 /// - [body]: Lambda body expression.
 /// - [elem_ty]: Element semantic type.
 ///

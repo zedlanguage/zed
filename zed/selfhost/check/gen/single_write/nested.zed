@@ -30,15 +30,14 @@ import syntax.ast.{arena_expr, arena_expr_span};
 
 import syntax.ast.ids.{ExprId};
 
-/// Updates `inner_frames[idx]` in place (`RC=1` safe).
-local set_inner(xs: [InnerLoopFrame], idx: int, val: InnerLoopFrame) -> [InnerLoopFrame] = if idx >= 0
-  && idx < xs.len { xs.set(idx, val) else #outOfBounds -> [] } else { xs };
-
 /// Returns `true` when any enclosing `InnerLoopFrame` is `#multiTrip`.
 local in_multi_trip(frames: [InnerLoopFrame]) -> bool = loop i {
   initial .h = false;
   while !h && i < frames.len;
-  h' = match frames[i] { #multiTrip(_, _, _, _, _, _, _, _) -> true, _ -> false };
+  h' = match frames[i] {
+    #multiTrip(_, _, _, _, _, _, _, _) -> true,
+    (#singleTrip(_, _, _, _, _, _, _) | #outOfBounds) -> false,
+  };
 }.h;
 
 /// Increments or decrements `shadow_counts` for [syms].
@@ -83,20 +82,20 @@ local push_inner_loop_frame(
 /// Updated `LoopTransfer`.
 lt_handle_break(lt: LoopTransfer) -> LoopTransfer {
   lt1 = if lt.inner_frames.len > 0 {
-    idx = lt.inner_frames.len - 1;
-    match lt.inner_frames[idx] {
-      #singleTrip(sh, mark, mbz, bds, kw, ks, sp) -> match we_snapshot_delta_since(lt.cur, mark) {
-        #none -> lt,
-        snap -> lt with {
-          inner_frames = set_inner(
-            lt.inner_frames,
-            idx,
-            #singleTrip(sh, mark, mbz, bds.push(snap), kw, ks, sp),
-          ),
-        },
+    ef: [InnerLoopFrame] = [];
+    es: [SymId] = [];
+    ed: [WriteDelta | #none] = [];
+    infs = lt.inner_frames;
+    lt0 = lt with { inner_frames = ef };
+    (irest, fr) = infs.pop() else #empty -> (ef, #singleTrip(es, 0, false, ed, es, Set(), span_synthetic()));
+    fr1 = match fr {
+      #singleTrip(sh, mark, mbz, bds, kw, ks, sp) -> match we_snapshot_delta_since(lt0.cur, mark) {
+        #none -> #singleTrip(sh, mark, mbz, bds, kw, ks, sp),
+        snap -> #singleTrip(sh, mark, mbz, bds.push(snap), kw, ks, sp),
       },
-      _ -> lt,
-    }
+      #multiTrip(is_for, sh, oc, sp, ww, ws, kw, ks) -> #multiTrip(is_for, sh, oc, sp, ww, ws, kw, ks),
+    };
+    lt0 with { inner_frames = irest.push(fr1) }
   } else { lt };
   lt1 with { cur = lt1.cur with { reachable = false } }
 }
@@ -110,7 +109,7 @@ local after_inner_loop_inits(
   (trip, may_be_zero) = loop_trip_bound(lt.env, lt.dead, lt.gen_tbl, inner_id);
   match trip {
     #zero -> lt,
-    _ -> {
+    (#one | #multi) -> {
       raw_init = collect_direct_initial_vars(lt.inputs.ast, inner_body);
       sh_here = loop i {
         initial .out: [SymId] = [];
@@ -202,9 +201,10 @@ local finish_inner_loop(lt: LoopTransfer) -> LoopTransfer = if lt.inner_frames.l
   ef: [InnerLoopFrame] = [];
   es: [SymId] = [];
   ed: [WriteDelta | #none] = [];
-  (irest, fr) = lt.inner_frames.pop()
-    else #empty -> (ef, #singleTrip(es, 0, false, ed, es, Set(), span_synthetic()));
-  lt0 = lt with { inner_frames = irest };
+  infs = lt.inner_frames;
+  lt_s = lt with { inner_frames = ef };
+  (irest, fr) = infs.pop() else #empty -> (ef, #singleTrip(es, 0, false, ed, es, Set(), span_synthetic()));
+  lt0 = lt_s with { inner_frames = irest };
   match fr {
     #singleTrip(sh, mark, mbz, bds, kw, _, sp) -> {
       sh1 = bump_shadows(lt0.shadow_counts, sh, false);

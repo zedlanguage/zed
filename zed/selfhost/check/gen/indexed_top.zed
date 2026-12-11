@@ -185,7 +185,7 @@ check_top_level_indexed_defs(env: CheckEnv, gen_tbl: GenTable, inputs: CheckInpu
       while i < top_decls.len;
       raw = top_decls[i] else #outOfBounds -> 0;
       inner = unwrap_annotated_decl(inputs.ast, raw);
-      is_id = match arena_decl(inputs.ast, inner) { #indexedDef(_) -> true, _ -> false };
+      is_id = arena_decl(inputs.ast, inner) is #indexedDef(_);
       out' = if !is_id && decl_mentions_any_sym(inputs.ast, raw, indexed_names) then out.push(raw) else out;
     }.out;
     (e_fl, gt_fl, deps)

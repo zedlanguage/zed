@@ -112,7 +112,7 @@ handle_push(
   depth: int,
   has_bare: bool,
 ) -> CollectCtx {
-  no_port = match target.port { #none -> true, _ -> false };
+  no_port = target.port is #none;
   primed_base: Utf8String | #none = if no_port && target.path.len == 1 {
     match target.path[0] { #outOfBounds -> #none, s -> primed_base_name(ctx.inputs.interner, s) }
   } else { #none };

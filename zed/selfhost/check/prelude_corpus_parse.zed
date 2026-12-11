@@ -1,0 +1,228 @@
+//! Constant-literal cast narrowing (`char32("x")`, `int("42")`, `f64("2.5")`) for `check.prelude_corpus`
+//! (`design/03-03`).
+//!
+//! Mirrors: crates/zed-check/src/prelude_corpus.rs
+
+import check.s5a_core.types.{FnSig};
+
+import domains.interval.{iv_singleton};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import resolve.lookup.{ResolvedUnit};
+
+import resolve.lookup_tables.{lookup_expr_resolution};
+
+import resolve.model.{DefId};
+
+import syntax.ast.{AstArena, arena_expr};
+
+import syntax.ast.ids.{ExprId};
+
+import types.arena_ctors.{arena_atom, arena_int_interval};
+
+import types.arena_node.{TypeArena, TypeId};
+
+import types.subtype.{is_subtype};
+
+/// Evaluates `is_subtype(arena, sub, sup)` returning `false` on refusal.
+local sub_ok(arena: TypeArena, sub: TypeId, sup: TypeId) -> bool = match is_subtype(arena, sub.raw, sup.raw) {
+  #ok(b) -> b,
+  #refusal(_) -> false,
+};
+
+/// Unwraps `#annotated` wrappers to find a raw string literal symbol.
+local unwrap_string_lit(ast: AstArena, eid: ExprId) -> SymId | #none = loop {
+  initial cur = eid;
+  initial .hit: SymId | #none = #none;
+  initial done = false;
+  while !done;
+  match arena_expr(ast, cur) {
+    #string(sym) -> {
+      hit' = sym;
+      done' = true;
+    },
+    #annotated(a) -> {
+      cur' = a.expr;
+    },
+    _ -> {
+      done' = true;
+    },
+  };
+}.hit;
+
+/// Parses a plain decimal integer string (with optional leading `-`/`+` and `_` separators).
+local parse_plain_int(s: Utf8String) -> int | #none {
+  n = s.byte_len;
+  if n == 0 { #none } else {
+    b0 = s.byte_at(0) else #outOfBounds -> 0;
+    neg = b0 == 45;
+    start = if b0 == 45 || b0 == 43 then 1 else 0;
+    st = loop {
+      initial i = start;
+      initial .acc = 0;
+      initial .digits = 0;
+      initial .ok = true;
+      while i < n && ok;
+      b = s.byte_at(i) else #outOfBounds -> 0;
+      if b == 95 {
+        i' = i + 1;
+      } else if b >= 48 && b <= 57 {
+        acc' = acc * 10 + (b - 48);
+        digits' = digits + 1;
+        i' = i + 1;
+      } else {
+        ok' = false;
+      };
+    };
+    if st.ok && st.digits > 0 then if neg then -st.acc else st.acc else #none
+  }
+}
+
+/// Returns `true` when [s] is a valid finite floating-point decimal literal (`[+-]?d+(.d+)?([eE][+-]?d+)?`).
+local is_valid_f64_text(s: Utf8String) -> bool {
+  n = s.byte_len;
+  if n == 0 { false } else {
+    b0 = s.byte_at(0) else #outOfBounds -> 0;
+    start = if b0 == 45 || b0 == 43 then 1 else 0;
+    st = loop {
+      initial i = start;
+      initial .digits = 0;
+      initial seen_dot = false;
+      initial seen_exp = false;
+      initial .ok = true;
+      while i < n && ok;
+      b = s.byte_at(i) else #outOfBounds -> 0;
+      if b >= 48 && b <= 57 {
+        digits' = digits + 1;
+        i' = i + 1;
+      } else if b == 46 && !seen_dot && !seen_exp {
+        seen_dot' = true;
+        i' = i + 1;
+      } else if (b == 101 || b == 69) && !seen_exp && digits > 0 {
+        seen_exp' = true;
+        nxt = s.byte_at(i + 1) else #outOfBounds -> 0;
+        i' = if nxt == 43 || nxt == 45 then i + 2 else i + 1;
+      } else if b == 95 {
+        i' = i + 1;
+      } else {
+        ok' = false;
+      };
+    };
+    st.ok && st.digits > 0
+  }
+}
+
+/// Decodes a double-quoted string literal into its unquoted inner content.
+local unquote_simple_str(raw: Utf8String) -> Utf8String | #none {
+  n = raw.byte_len;
+  if n < 2
+    || (raw.byte_at(0) else #outOfBounds -> 0) != 34
+    || (raw.byte_at(n - 1) else #outOfBounds -> 0) != 34 { #none } else { raw.slice(1, n - 1) }
+}
+
+/// Decodes a single-codepoint UTF-8 string into its scalar value, or `#none` if empty or multi-codepoint.
+local single_utf8_scalar(s: Utf8String) -> int | #none {
+  n = s.byte_len;
+  b0 = s.byte_at(0) else #outOfBounds -> -1;
+  if n == 1 && b0 >= 0 && b0 < 128 { b0 } else if n == 2 && b0 >= 194 && b0 <= 223 {
+    b1 = s.byte_at(1) else #outOfBounds -> 0;
+    bitOr(shl(bitAnd(b0, 31), 6), bitAnd(b1, 63))
+  } else if n == 3 && b0 >= 224 && b0 <= 239 {
+    b1 = s.byte_at(1) else #outOfBounds -> 0;
+    b2 = s.byte_at(2) else #outOfBounds -> 0;
+    bitOr(bitOr(shl(bitAnd(b0, 15), 12), shl(bitAnd(b1, 63), 6)), bitAnd(b2, 63))
+  } else if n == 4 && b0 >= 240 && b0 <= 244 {
+    b1 = s.byte_at(1) else #outOfBounds -> 0;
+    b2 = s.byte_at(2) else #outOfBounds -> 0;
+    b3 = s.byte_at(3) else #outOfBounds -> 0;
+    bitOr(
+      bitOr(shl(bitAnd(b0, 7), 18), shl(bitAnd(b1, 63), 12)),
+      bitOr(shl(bitAnd(b2, 63), 6), bitAnd(b3, 63)),
+    )
+  } else { #none }
+}
+
+/// Applies constant-literal cast narrowing for `char32`/`int`/`f64` given unquoted literal [text].
+local narrow_const_cast_text(ar1: TypeArena, cname: Utf8String, text: Utf8String, ty: TypeId) -> (
+  TypeArena,
+  TypeId,
+) = if cname == "char32" {
+  match single_utf8_scalar(text) {
+    #none -> (ar1, ty),
+    cp -> {
+      r = arena_int_interval(ar1, iv_singleton(cp));
+      (r.arena, r.id)
+    },
+  }
+} else if cname == "int" {
+  match parse_plain_int(text) {
+    #none -> (ar1, ty),
+    n -> {
+      r = arena_int_interval(ar1, iv_singleton(n));
+      (r.arena, r.id)
+    },
+  }
+} else if cname == "f64" { if is_valid_f64_text(text) then (ar1, ar1.f64_ty) else (ar1, ty) } else {
+  (ar1, ty)
+};
+
+/// Prunes `#invalid` from `char32("x")`, `int("42")`, and `f64("2.5")` when the sole argument is a statically
+/// valid string literal.
+prune_const_cast_invalid(
+  arena: TypeArena,
+  invalid_sym: SymId,
+  selected_calls: Map(int, DefId),
+  fn_sigs: Map(int, FnSig),
+  ast: AstArena,
+  resolved: ResolvedUnit,
+  interner: StringInterner,
+  call_id: ExprId,
+  ty: TypeId,
+) -> (TypeArena, TypeId) {
+  inv = arena_atom(arena, invalid_sym.raw);
+  ar1 = inv.arena;
+  if !sub_ok(ar1, inv.id, ty) { (ar1, ty) } else {
+    match arena_expr(ast, call_id) {
+      #call(c) -> if c.args.len != 1 { (ar1, ty) } else {
+        match c.args[0] {
+          #outOfBounds -> (ar1, ty),
+          a0 -> if !(a0.label is #none) { (ar1, ty) } else {
+            match a0.value {
+              #none -> (ar1, ty),
+              arg_expr -> {
+                def_opt: DefId | #none = match selected_calls.get(call_id) {
+                  #notFound -> match lookup_expr_resolution(resolved.tables, c.callee) {
+                    #resSingle(d) -> d,
+                    _ -> #none,
+                  },
+                  d -> d,
+                };
+                match def_opt {
+                  #none -> (ar1, ty),
+                  did -> match fn_sigs.get(did.raw) {
+                    #notFound -> (ar1, ty),
+                    sig -> if !sig.is_prelude { (ar1, ty) } else {
+                      cname = match interner_resolve(interner, sig.name) { #none -> "", s -> s };
+                      match unwrap_string_lit(ast, arg_expr) {
+                        #none -> (ar1, ty),
+                        raw_sym -> match interner_resolve(interner, raw_sym) {
+                          #none -> (ar1, ty),
+                          raw_s -> match unquote_simple_str(raw_s) {
+                            #none -> (ar1, ty),
+                            text -> narrow_const_cast_text(ar1, cname, text, ty),
+                          },
+                        },
+                      }
+                    },
+                  },
+                }
+              },
+            }
+          },
+        }
+      },
+      _ -> (ar1, ty),
+    }
+  }
+}

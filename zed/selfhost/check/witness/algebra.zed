@@ -14,7 +14,7 @@ import syntax.ast.expr_ops.{BinOp};
 /// Empty opaque key expression carrying no value or coordinate dependencies.
 opaque_empty() -> KeyExpr = #opaque(depends_on_value: false, depends_on_coords: []);
 
-/// Collapses arbitrary child [KeyExpr]s into a conservative `#opaque` preserving all coordinate/value deps.
+/// Collapses arbitrary child `KeyExpr`s into a conservative `#opaque` preserving all coordinate/value deps.
 merge_opaque(children: [KeyExpr], extra_value_dep: bool) -> KeyExpr {
   st = loop {
     initial .stack = children;
@@ -95,7 +95,7 @@ merge_opaque(children: [KeyExpr], extra_value_dep: bool) -> KeyExpr {
   #opaque(depends_on_value: st.dep_val, depends_on_coords: sort_dedup_ints(st.coords))
 }
 
-/// Negates an extracted [KeyExpr], preserving exact integer/rational linearity.
+/// Negates an extracted `KeyExpr`, preserving exact integer/rational linearity.
 negate_key_expr(expr: KeyExpr) -> KeyExpr = match expr {
   #constInt(n) -> #constInt(n: -n),
   #constRat(r) -> #constRat(r: rat_neg(r)),
@@ -274,7 +274,7 @@ local combine_mul(lhs: KeyExpr, rhs: KeyExpr) -> KeyExpr = match lhs {
   },
 };
 
-/// Combines two extracted [KeyExpr] operands under binary operator [op].
+/// Combines two extracted `KeyExpr` operands under binary operator [op].
 combine_binary(op: BinOp, lhs: KeyExpr, rhs: KeyExpr) -> KeyExpr = match op {
   #add -> combine_add_sub(lhs, rhs, false),
   #sub -> combine_add_sub(lhs, rhs, true),

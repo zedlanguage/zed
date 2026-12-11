@@ -64,6 +64,14 @@ import check.s5a_core.types_aux.{AstTypeId, CheckConfig};
 
 import check.s5a_core.types_ops.{check_config_default, fn_context_default, resolved_view_decl_def};
 
+import check.typed_holes.{record_type_hole};
+
+import check.typed_holes.scan.{
+  finalize_unrecorded_type_holes,
+  resolve_callable_ret_ann,
+  resolve_top_bind_ann,
+};
+
 import intern.interner.{StringInterner, SymId};
 
 import resolve.model.{DefId};
@@ -145,7 +153,8 @@ check_unit_with_config(
       },
     };
   }.e;
-  env7 = check_unit_spec_decls(env6, inputs, top_decls);
+  env6b = finalize_unrecorded_type_holes(env6, inputs, top_decls);
+  env7 = check_unit_spec_decls(env6b, inputs, top_decls);
   check_typed_unit_facets(type_env_into_typed_unit(env7), ast, top_decls, resolved, it2)
 }
 
@@ -264,34 +273,39 @@ local check_top_bind(
   value: ExprId,
   sp: Span,
 ) -> TypeEnv {
-  (e1, exp_opt) = match ty_opt {
-    #none -> (env0, #none),
-    tid -> {
-      (ea, ty) = lower_ast_type(env0, inputs.ast, inputs.resolved, inputs.interner, tid);
-      (ea, (ty, arena_type_span(inputs.ast, tid) else #none -> sp))
-    },
-  };
+  (e1, hole_ty, exp_opt, bind_name) = resolve_top_bind_ann(env0, inputs, targets, ty_opt, sp);
   m: CheckMode = match exp_opt { #none -> #synth, (t, _) -> #check(t) };
-  (e2, vty) = check_expr_iter(e1, inputs, value, m, fn_context_default());
-  e3 = match exp_opt {
-    #none -> e2,
-    (exp_ty, exp_sp) -> {
-      (ec, _) = check_subtype_with_repairs(
-        e2,
-        inputs.interner,
-        inputs.source,
-        vty,
-        CheckExpectation(
-          expected: exp_ty,
-          expr_id: value,
-          span: arena_expr_span(inputs.ast, value) else #none -> sp,
-          annot_span: exp_sp,
-          context: "top-level binding type mismatch",
-          is_return: false,
-        ),
-      );
-      ec
+  prev_name = e1.holes.active_decl_name;
+  (e2_raw, vty) = check_expr_iter(
+    e1 with { holes = e1.holes with { active_decl_name = bind_name } },
+    inputs,
+    value,
+    m,
+    fn_context_default(),
+  );
+  e2 = e2_raw with { holes = e2_raw.holes with { active_decl_name = prev_name } };
+  e3 = match hole_ty {
+    #none -> match exp_opt {
+      #none -> e2,
+      (exp_ty, exp_sp) -> {
+        (ec, _) = check_subtype_with_repairs(
+          e2,
+          inputs.interner,
+          inputs.source,
+          vty,
+          CheckExpectation(
+            expected: exp_ty,
+            expr_id: value,
+            span: arena_expr_span(inputs.ast, value) else #none -> sp,
+            annot_span: exp_sp,
+            context: "top-level binding type mismatch",
+            is_return: false,
+          ),
+        );
+        ec
+      },
     },
+    htid -> record_type_hole(e2, inputs, htid, vty, bind_name),
   };
   e4 = check_top_level_discard_atoms(e3, inputs, targets, value, sp);
   eff = match exp_opt { #none -> vty, (t, _) -> t };
@@ -320,20 +334,33 @@ local check_callable_body(
   e_def = check_local_callable_defaults_with(e_lo, inputs, def_opt, params, pt_ids, this_ty, check_expr_iter);
   (e1, mark) = type_env_begin_tx(type_env_set_active_fn_def(e_def, def_opt));
   e2 = bind_callable_params(e1, def_opt, params, pt_ids);
-  (e3, exp_ret, ret_sp) = match ret_ty_ast {
-    #none -> (e2, #none, #none),
-    tid -> {
-      (ea, rty) = lower_ast_type(e2, inputs.ast, inputs.resolved, inputs.interner, tid);
-      (ea, rty, arena_type_span(inputs.ast, tid))
-    },
+  sig_ret: TypeId | #none = match def_opt {
+    #none -> #none,
+    d -> match e2.fn_sigs.get(d.raw) { #notFound -> #none, s -> s.ret_ty },
   };
+  (e3, ret_hole_ast, decl_ret) = resolve_callable_ret_ann(e2, inputs, ret_ty_ast, sig_ret, span);
+  exp_ret: TypeId | #none = match decl_ret { #none -> #none, (t, _) -> t };
+  ret_sp: Span | #none = match decl_ret { #none -> #none, (_, s) -> s };
   e4 = set_expected_fn_ret_shape(e3, def_opt, body);
   mode: CheckMode = match exp_ret { #none -> #synth, r -> #check(r) };
   ctx = FnContext(ret_ty: exp_ret, ret_span: ret_sp, this_ty:);
-  (e5, body_ty) = check_expr_iter(e4, inputs, body, mode, ctx);
+  decl_nm: SymId | #none = match def_opt {
+    #none -> #none,
+    d -> match e4.fn_sigs.get(d.raw) { #notFound -> #none, s -> s.name },
+  };
+  prev_nm = e4.holes.active_decl_name;
+  (e5_raw, body_ty) = check_expr_iter(
+    e4 with { holes = e4.holes with { active_decl_name = decl_nm } },
+    inputs,
+    body,
+    mode,
+    ctx,
+  );
+  e5 = e5_raw with { holes = e5_raw.holes with { active_decl_name = prev_nm } };
   bsp = arena_expr_span(inputs.ast, body) else #none -> span;
   e6 = finish_callable_return(e5, inputs, def_opt, pt_ids, body, body_ty, exp_ret, ret_sp, bsp);
-  type_env_set_active_fn_def(type_env_rollback_branch_narrowings(e6, mark), #none)
+  e7 = match ret_hole_ast { #none -> e6, htid -> record_type_hole(e6, inputs, htid, body_ty, decl_nm) };
+  type_env_set_active_fn_def(type_env_rollback_branch_narrowings(e7, mark), #none)
 }
 
 /// Binds parameter defs and arrow shapes inside a callable's body transaction.

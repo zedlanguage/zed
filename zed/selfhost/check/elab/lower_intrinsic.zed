@@ -69,7 +69,7 @@ extract_decl_intrinsic_id(ast: AstArena, interner: StringInterner, raw_decl: Dec
   initial cur = raw_decl;
   initial .found: IntrinsicId | #none = #none;
   initial .done = false;
-  while !done && match found { #none -> true, _ -> false };
+  while !done && found is #none;
   match arena_decl(ast, cur) {
     #annotated(an) -> {
       found' = find_intrinsic_in_annots(ast, interner, an.annots);
@@ -97,7 +97,7 @@ local annots_have_name(interner: StringInterner, annots: [Annot], target: Utf8St
 local find_intrinsic_in_annots(ast: AstArena, interner: StringInterner, annots: [Annot]) -> IntrinsicId
   | #none = loop i {
   initial .out: IntrinsicId | #none = #none;
-  while i < annots.len && match out { #none -> true, _ -> false };
+  while i < annots.len && out is #none;
   a = annots[i]
     else #outOfBounds -> Annot(name: sym_id(0), args: [], has_parens: false, span: span_synthetic());
   nm = match interner_resolve(interner, a.name) { #none -> "", s -> s };

@@ -123,8 +123,8 @@ local run_eval_step(
     },
   },
   #finishTuple(n) -> {
-    start = max(0, vals.len - n);
-    #ok((wrest, vals.slice(0, start).push(#tuple(vals.slice(start, vals.len))), env))
+    (vrest, elems) = pop_n_vals(vals, n);
+    #ok((wrest, vrest.push(#tuple(elems)), env))
   },
   #finishUnary(e, op) -> {
     (vr, v) = pop_val(vals);
@@ -133,8 +133,14 @@ local run_eval_step(
   #afterBinLhs(e, op, rhs) -> {
     (vr, l) = pop_val(vals);
     sc: UserVal | #none = match op {
-      #and -> match l { #bool(b) -> if !b then #bool(false) else #none, _ -> #none },
-      #or -> match l { #bool(b) -> if b then #bool(true) else #none, _ -> #none },
+      #and -> match l {
+        #bool(b) -> if !b then #bool(false) else #none,
+        (#int(_) | #atom(_) | #tuple(_)) -> #none,
+      },
+      #or -> match l {
+        #bool(b) -> if b then #bool(true) else #none,
+        (#int(_) | #atom(_) | #tuple(_)) -> #none,
+      },
       _ -> #none,
     };
     match sc {
@@ -166,7 +172,7 @@ local run_eval_ctrl_step(
     (vr, cv) = pop_val(vals);
     match cv {
       #bool(b) -> #ok((wrest.push(#eval(if b then tb else eb)), vr, env)),
-      _ -> #err(uval_outside_err(ast, ce, "an `if` condition must be a bool")),
+      (#int(_) | #atom(_) | #tuple(_)) -> #err(uval_outside_err(ast, ce, "an `if` condition must be a bool")),
     }
   },
   #afterMatchScrut(e, arms) -> {
@@ -186,16 +192,18 @@ local run_eval_ctrl_step(
       #bool(b) -> if b {
         body = match arms[idx] { #outOfBounds -> -1, a -> a.body };
         #ok((wrest.push(#popEnv(base)).push(#eval(body)), vr, env))
-      } else { #ok((wrest.push(#tryMatchArm(e, arms, idx + 1, sv)), vr, env.slice(0, min(base, env.len)))) },
-      _ -> #err(uval_outside_err(ast, e, "a `match` guard must be a bool")),
+      } else { #ok((wrest.push(#tryMatchArm(e, arms, idx + 1, sv)), vr, truncate_env(env, base))) },
+      (#int(_) | #atom(_) | #tuple(_)) -> #err(uval_outside_err(ast, e, "a `match` guard must be a bool")),
     }
   },
-  #popEnv(base) -> #ok((wrest, vals, env.slice(0, min(base, env.len)))),
+  #popEnv(base) -> #ok((wrest, vals, truncate_env(env, base))),
   #bindLocal(sym) -> {
     (vr, lv) = pop_val(vals);
     #ok((wrest, vr, env.push((sym, lv))))
   },
-  _ -> #ok((wrest, vals, env)),
+  (#eval(_) | #finishTuple(_) | #finishUnary(_, _) | #afterBinLhs(_, _, _) | #finishBin(_, _)) -> #ok(
+    (wrest, vals, env),
+  ),
 };
 
 /// Dispatches one `#eval(e)` frame.
@@ -266,7 +274,7 @@ local schedule_block_eval(
           #name(sym) -> {
             w' = w.push(#bindLocal(sym)).push(#eval(b.value));
           },
-          _ -> {
+          (#wild | #outOfBounds) -> {
             err' = EvalErr(
               span: sp,
               msg: "only `name = value` statements are evaluated here",
@@ -305,7 +313,7 @@ local step_try_arm(
       #err(er) -> #err(er),
       #ok(res) -> {
         (env1, matched) = res;
-        if !matched { #ok((env.slice(0, base), work.push(#tryMatchArm(e, arms, idx + 1, sv)))) } else {
+        if !matched { #ok((truncate_env(env1, base), work.push(#tryMatchArm(e, arms, idx + 1, sv)))) } else {
           match arm.guard {
             #none -> #ok((env1, work.push(#popEnv(base)).push(#eval(arm.body)))),
             g -> #ok((env1, work.push(#afterMatchGuard(e, arms, idx, sv, base)).push(#eval(g)))),
@@ -328,3 +336,29 @@ local env_lookup_rev(env: [(SymId, UserVal)], sym: SymId) -> UserVal | #none = l
 
 /// Pops one `UserVal` from [vals].
 local pop_val(vals: [UserVal]) -> ([UserVal], UserVal) = match vals.pop() { #empty -> ([], #int(0)), p -> p };
+
+/// Pops the top [n] `UserVal` items from [vals] in original push order (`O(n)`, `RC=1` safe).
+local pop_n_vals(vals: [UserVal], n: int) -> ([UserVal], [UserVal]) {
+  k = min(n, vals.len);
+  st = loop i {
+    initial .cur = vals;
+    initial .rev: [UserVal] = [];
+    while i < k;
+    (r, v) = pop_val(cur);
+    cur' = r;
+    rev' = rev.push(v);
+  };
+  elems = loop i {
+    initial .out: [UserVal] = [];
+    while i < st.rev.len;
+    out' = out.push(st.rev[st.rev.len - 1 - i] else #outOfBounds -> #int(0));
+  }.out;
+  (st.cur, elems)
+}
+
+/// Truncates environment stack [env] down to length [base] via `O(popped)` `RC=1` pops.
+local truncate_env(env: [(SymId, UserVal)], base: int) -> [(SymId, UserVal)] = loop {
+  initial .cur = env;
+  while cur.len > base && cur.len > 0;
+  cur' = match cur.pop() { #empty -> [], (r, _) -> r };
+}.cur;

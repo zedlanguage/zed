@@ -21,6 +21,8 @@ import syntax.ast.expr_ops.{CallArg, ElseArm, FieldUpdate, MatchArm, RecordField
 
 import syntax.ast.ids.{DeclId, ExprId, StmtId};
 
+import syntax.ast.remap.{remap_child_exprs};
+
 /// Monotone two-bit lattice of implicit external-effect facts (`design/03-06 §6.1`).
 ///
 /// ## Fields
@@ -366,6 +368,18 @@ push_non_block_children(expr: Expr, out: [ExprId]) -> [ExprId] = match expr {
     p = si.parts[i] else #outOfBounds -> #literal(SymId(raw: 0));
     acc' = match p { #hole(h) -> acc.push(h), #literal(_) -> acc };
   }.acc,
+  other -> push_ctrl_non_block_children(other, out),
+};
+
+/// Pushes immediate expression children of control-flow, call, update, and remap expressions onto [out].
+///
+/// ## Params
+/// - [expr]: Non-block AST expression node.
+/// - [out]: Existing expression worklist.
+///
+/// ## Returns
+/// Extended expression worklist.
+local push_ctrl_non_block_children(expr: Expr, out: [ExprId]) -> [ExprId] = match expr {
   #if(ix) -> {
     o1 = out.push(ix.cond).push(ix.then_branch);
     match ix.else_branch { #none -> o1, eb -> o1.push(eb) }
@@ -407,6 +421,8 @@ push_non_block_children(expr: Expr, out: [ExprId]) -> [ExprId] = match expr {
     o2 = match fx.guard { #none -> o1, g -> o1.push(g) };
     o2.push(fx.body)
   },
+  #remap(r) -> out.concat(remap_child_exprs(r)),
+  #hole -> out,
   _ -> out,
 };
 

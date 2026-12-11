@@ -83,7 +83,7 @@ struct QWalkState {
   vals: [QuantCarrierType | #none],
 }
 
-/// Pushes call argument evaluations (or pun steps) in reverse order onto [st.stack].
+/// Pushes call argument evaluations (or pun steps) in reverse order onto `st.stack`.
 ///
 /// ## Params
 /// - [st]: Walker state.
@@ -220,7 +220,7 @@ local sched_q_push(out: [QStep], p: StmtPush) -> [QStep] = loop {
   j' = j - 1;
 }.acc;
 
-/// Schedules block statements and optional tail expression onto [st.stack].
+/// Schedules block statements and optional tail expression onto `st.stack`.
 ///
 /// ## Params
 /// - [ctx]: Walk context.

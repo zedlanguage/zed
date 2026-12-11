@@ -1,0 +1,471 @@
+//! Canonical named-field atom schema tracking and indexed slot planning (`design/02-02 §5(4)`,
+//! `design/04-03 §3.1-§3.2`).
+//!
+//! Mirrors: crates/zed-check/src/atom_fields.rs
+
+import check.s5a_core.env_ops.{peel_mu_head};
+
+import check.s5b_core.types_base.{ResolvedCallArg};
+
+import intern.interner.{StringInterner, SymId, interner_intern};
+
+import syntax.ast.{AstArena, arena_pat};
+
+import syntax.ast.ids.{ExprId, PatId};
+
+import syntax.ast.ty_pat.{PatField};
+
+import types.arena_node.{TypeArena, TypeId, arena_get};
+
+import types.union.pat.{PatArena, pat_alloc};
+
+import types.union_project.{project_record_field, project_tuple_elem};
+
+/// Ordered field-name schema declared on a named-field atom tag.
+///
+/// ## Fields
+/// - [fields]: Canonical declaration-order field symbols (`fields[slot]`).
+struct AtomFieldLayout { fields: [SymId] }
+
+/// Slot mapping resolved for one named-field `Pat::Atom` site.
+///
+/// ## Fields
+/// - [total_arity]: Total payload arity (`1` = direct payload, `>= 2` = tuple).
+/// - [field_slots]: Zero-based slot index for each `PatField` in AST order.
+struct AtomFieldSlotPlan { total_arity: int, field_slots: [int] }
+
+/// Per-unit table of named-field atom schemas, reordered constructor permutations, and resolved pattern slot
+/// plans.
+///
+/// ## Fields
+/// - [schemas]: Map from atom tag `SymId.raw` to declared [AtomFieldLayout]s.
+/// - [ctor_orders]: Map from call `ExprId` to non-identity reorder permutation.
+/// - [pat_slot_plans]: Map from `PatId` to resolved [AtomFieldSlotPlan].
+struct AtomFieldTable {
+  schemas: Map(int, [AtomFieldLayout]),
+  ctor_orders: Map(ExprId, [int]),
+  pat_slot_plans: Map(PatId, AtomFieldSlotPlan),
+}
+
+/// Summary of the semantic payload shape of a scrutinee atom payload.
+///
+/// ## Fields
+/// - [is_any]: `true` when payload contains `any`.
+/// - [tuple_arities]: Distinct tuple arities present in payload union.
+/// - [has_non_tuple]: `true` when payload contains a non-tuple/non-matching-record member.
+/// - [has_record]: `true` when payload contains a record exposing every requested pattern field.
+struct PayloadShape { is_any: bool, tuple_arities: [int], has_non_tuple: bool, has_record: bool }
+
+/// Returns `true` iff `[SymId]` slices [a] and [b] contain equal symbol IDs in the same order.
+local syms_eq(a: [SymId], b: [SymId]) -> bool = if a.len != b.len { false } else {
+  loop i {
+    initial .ok = true;
+    while i < a.len && ok;
+    sa = a[i] else #outOfBounds -> SymId(raw: -1);
+    sb = b[i] else #outOfBounds -> SymId(raw: -2);
+    ok' = sa.raw == sb.raw;
+  }.ok
+};
+
+/// Inserts [fields] under [tag] into [tbl] if not already present.
+local insert_layout(tbl: AtomFieldTable, tag: SymId, fields: [SymId]) -> AtomFieldTable {
+  empty: [AtomFieldLayout] = [];
+  prev = tbl.schemas.get(tag.raw) else #notFound -> empty;
+  exists = loop i {
+    initial .hit = false;
+    while i < prev.len && !hit;
+    hit' = match prev[i] { #outOfBounds -> false, l -> syms_eq(l.fields, fields) };
+  }.hit;
+  if exists { tbl } else {
+    AtomFieldTable(
+      schemas: tbl.schemas.set(tag.raw, prev.push(AtomFieldLayout(fields:))),
+      ctor_orders: tbl.ctor_orders,
+      pat_slot_plans: tbl.pat_slot_plans,
+    )
+  }
+}
+
+/// Interns one seed schema `(tag_name, field_names)` into `(it, tbl)`.
+local seed_one_schema(
+  it0: StringInterner,
+  tbl0: AtomFieldTable,
+  tag_name: Utf8String,
+  field_names: [Utf8String],
+) -> (StringInterner, AtomFieldTable) {
+  (it1, tag) = interner_intern(it0, tag_name);
+  st = loop i {
+    initial .it = it1;
+    initial .fs: [SymId] = [];
+    while i < field_names.len;
+    fnm = field_names[i] else #outOfBounds -> "";
+    (it2, sym) = interner_intern(it, fnm);
+    it' = it2;
+    fs' = fs.push(sym);
+  };
+  (st.it, insert_layout(tbl0, tag, st.fs))
+}
+
+/// Creates an [AtomFieldTable] pre-seeded with the fixed prelude codec failure atom schemas
+/// (`design/03-03 §3.8`).
+///
+/// ## Params
+/// - [interner]: Active `StringInterner`.
+///
+/// ## Returns
+/// Pair `(updated_interner, AtomFieldTable)`.
+atom_field_table_new(interner: StringInterner) -> (StringInterner, AtomFieldTable) {
+  t0 = AtomFieldTable(schemas: Map(), ctor_orders: Map(), pat_slot_plans: Map());
+  (i1, t1) = seed_one_schema(interner, t0, "open", ["rule", "pos"]);
+  (i2, t2) = seed_one_schema(i1, t1, "badEncoding", ["at", "layer", "why"]);
+  (i3, t3) = seed_one_schema(i2, t2, "syntaxError", ["pos", "expected", "open"]);
+  (i4, t4) = seed_one_schema(i3, t3, "syntaxError", ["pos"]);
+  seed_one_schema(i4, t4, "parseError", ["pos", "expected", "open", "msg"])
+}
+
+/// Registers an ordered named-field schema from `AstType::AtomApply` when every argument carries a distinct
+/// field label.
+atom_field_register_type_fields(
+  tbl: AtomFieldTable,
+  tag: SymId,
+  labels: [SymId | #none],
+) -> AtomFieldTable = if labels.len == 0 { tbl } else {
+  st = loop i {
+    initial .fs: [SymId] = [];
+    initial seen: Set(int) = Set();
+    initial .ok = true;
+    while i < labels.len && ok;
+    (f2, s2, ok2) = match labels[i] {
+      #outOfBounds -> (fs, seen, false),
+      #none -> (fs, seen, false),
+      sym -> if seen.contains(sym.raw) then (fs, seen, false) else (fs.push(sym), seen.insert(sym.raw), true),
+    };
+    fs' = f2;
+    seen' = s2;
+    ok' = ok2;
+  };
+  if st.ok then insert_layout(tbl, tag, st.fs) else tbl
+};
+
+/// Returns a full permutation `perm[slot] = call_idx` mapping [call_labels] onto [schema], or `#none`.
+local match_full_permutation(schema: [SymId], call_labels: [SymId]) -> [int] | #none = if schema.len
+  != call_labels.len { #none } else {
+  st = loop i {
+    initial .perm: [int] = [];
+    initial .ok = true;
+    while i < schema.len && ok;
+    exp = schema[i] else #outOfBounds -> SymId(raw: -1);
+    pos = loop j {
+      initial .hit = -1;
+      while j < call_labels.len && hit < 0;
+      c = call_labels[j] else #outOfBounds -> SymId(raw: -2);
+      hit' = if c.raw == exp.raw then j else -1;
+    }.hit;
+    if pos < 0 {
+      ok' = false;
+    } else {
+      perm' = perm.push(pos);
+    };
+  };
+  if st.ok then st.perm else #none
+};
+
+/// Returns `true` iff [perm] is the identity permutation `0..perm.len`.
+local is_identity_perm(perm: [int]) -> bool = loop i {
+  initial .ok = true;
+  while i < perm.len && ok;
+  ok' = (perm[i] else #outOfBounds -> -1) == i;
+}.ok;
+
+/// Canonicalizes an all-labeled atom constructor call (`#tag(b:, a:)`) to declared field order, recording any
+/// non-identity permutation by [call_id].
+atom_field_canonicalize_ctor_args(
+  tbl: AtomFieldTable,
+  call_id: ExprId,
+  tag: SymId,
+  args: [ResolvedCallArg],
+) -> (AtomFieldTable, [int] | #none) = if args.len == 0 { (tbl, #none) } else {
+  cl = loop i {
+    initial .ls: [SymId] = [];
+    initial seen: Set(int) = Set();
+    initial .ok = true;
+    while i < args.len && ok;
+    (l2, s2, ok2) = match args[i] {
+      #outOfBounds -> (ls, seen, false),
+      a -> match a.label {
+        #none -> (ls, seen, false),
+        sym -> if seen.contains(sym.raw) then (ls, seen, false) else (
+          ls.push(sym),
+          seen.insert(sym.raw),
+          true,
+        ),
+      },
+    };
+    ls' = l2;
+    seen' = s2;
+    ok' = ok2;
+  };
+  if !cl.ok { (tbl, #none) } else {
+    match tbl.schemas.get(tag.raw) {
+      #notFound -> (insert_layout(tbl, tag, cl.ls), #none),
+      layouts -> {
+        hit = loop i {
+          initial .found = false;
+          initial .perm: [int] = [];
+          while i < layouts.len && !found;
+          (f2, p2) = match layouts[i] {
+            #outOfBounds -> (false, perm),
+            l -> match match_full_permutation(l.fields, cl.ls) { #none -> (false, perm), p -> (true, p) },
+          };
+          found' = f2;
+          perm' = p2;
+        };
+        if hit.found {
+          if is_identity_perm(hit.perm) { (tbl, #none) } else {
+            t1 = AtomFieldTable(
+              schemas: tbl.schemas,
+              ctor_orders: tbl.ctor_orders.set(call_id, hit.perm),
+              pat_slot_plans: tbl.pat_slot_plans,
+            );
+            (t1, hit.perm)
+          }
+        } else { (insert_layout(tbl, tag, cl.ls), #none) }
+      },
+    }
+  }
+};
+
+/// Returns `true` iff int array [xs] contains [v].
+local ints_contains(xs: [int], v: int) -> bool = loop i {
+  initial .hit = false;
+  while i < xs.len && !hit;
+  hit' = (xs[i] else #outOfBounds -> -1) == v;
+}.hit;
+
+/// Inspects the semantic payload shape of [root] relative to named pattern fields [fields].
+inspect_payload_shape(arena: TypeArena, root: TypeId, fields: [PatField]) -> PayloadShape {
+  st = loop {
+    initial work: [TypeId] = [root];
+    initial .is_any = false;
+    initial .arities: [int] = [];
+    initial .has_non_tuple = false;
+    initial .has_record = false;
+    while work.len > 0;
+    tid = work[work.len - 1] else #outOfBounds -> arena.never;
+    rest = work.slice(0, work.len - 1);
+    head = peel_mu_head(arena, tid);
+    (w2, ia2, ar2, hnt2, hr2) = match arena_get(arena, head) {
+      #never -> (rest, is_any, arities, has_non_tuple, has_record),
+      #any -> (rest, true, arities, has_non_tuple, has_record),
+      #union(arms) -> (rest.concat(arms), is_any, arities, has_non_tuple, has_record),
+      #tuple(elems) -> {
+        n = elems.len;
+        ar1 = if ints_contains(arities, n) then arities else arities.push(n);
+        (rest, is_any, ar1, has_non_tuple, has_record)
+      },
+      #record(rec) -> {
+        has_all = fields.len > 0
+          && loop j {
+            initial .ok = true;
+            while j < fields.len && ok;
+            fname = match fields[j] { #outOfBounds -> -1, pf -> pf.name.raw };
+            ok' = loop k {
+              initial .found = false;
+              while k < rec.fields.len && !found;
+              found' = match rec.fields[k] { #outOfBounds -> false, rf -> rf.name == fname };
+            }.found;
+          }.ok;
+        if has_all { (rest, is_any, arities, has_non_tuple, true) } else {
+          (rest, is_any, arities, true, has_record)
+        }
+      },
+      _ -> (rest, is_any, arities, true, has_record),
+    };
+    work' = w2;
+    is_any' = ia2;
+    arities' = ar2;
+    has_non_tuple' = hnt2;
+    has_record' = hr2;
+  };
+  PayloadShape(
+    is_any: st.is_any,
+    tuple_arities: st.arities,
+    has_non_tuple: st.has_non_tuple,
+    has_record: st.has_record,
+  )
+}
+
+/// Scores compatibility of a schema of [arity] against pattern length [pat_len] and [shape].
+compatibility_rank(arity: int, pat_len: int, shape: PayloadShape) -> int | #none = if arity >= 2 {
+  if ints_contains(shape.tuple_arities, arity) { if arity == pat_len then 4 else 3 } else if shape.is_any {
+    if arity == pat_len then 2 else 1
+  } else { #none }
+} else if arity == 1 {
+  if shape.has_non_tuple { 4 } else if shape.is_any { 2 } else if ints_contains(shape.tuple_arities, 1) {
+    3
+  } else if shape.tuple_arities.len == 0 && !shape.has_record { 1 } else { #none }
+} else { #none };
+
+/// Maps named pattern fields [fields] to distinct slot indices inside [schema].
+local map_fields_to_layout(schema: [SymId], fields: [PatField]) -> [int] | #none {
+  st = loop i {
+    initial .slots: [int] = [];
+    initial .ok = true;
+    while i < fields.len && ok;
+    fname = match fields[i] { #outOfBounds -> -1, pf -> pf.name.raw };
+    pos = loop j {
+      initial .hit = -1;
+      while j < schema.len && hit < 0;
+      hit' = if (schema[j] else #outOfBounds -> SymId(raw: -2)).raw == fname then j else -1;
+    }.hit;
+    if pos < 0 || ints_contains(slots, pos) {
+      ok' = false;
+    } else {
+      slots' = slots.push(pos);
+    };
+  };
+  if st.ok then st.slots else #none
+}
+
+/// Resolves a named-field `Pat::Atom` (`#tag(a:, b: p)`) to its indexed payload slots.
+atom_field_resolve_pat_slot_plan(
+  tbl: AtomFieldTable,
+  arena: TypeArena,
+  pid: PatId,
+  tag: SymId,
+  fields: [PatField],
+  pay_ty: TypeId,
+) -> (AtomFieldTable, AtomFieldSlotPlan | #none) = if fields.len == 0 || pay_ty.raw == arena.never.raw {
+  (tbl, #none)
+} else {
+  match tbl.schemas.get(tag.raw) {
+    #notFound -> (tbl, #none),
+    layouts -> {
+      shape = inspect_payload_shape(arena, pay_ty, fields);
+      best = loop i {
+        initial .best_rank = -1;
+        initial .best_plan: AtomFieldSlotPlan | #none = #none;
+        while i < layouts.len;
+        (r2, p2) = match layouts[i] {
+          #outOfBounds -> (best_rank, best_plan),
+          l -> match map_fields_to_layout(l.fields, fields) {
+            #none -> (best_rank, best_plan),
+            fslots -> match compatibility_rank(l.fields.len, fields.len, shape) {
+              #none -> (best_rank, best_plan),
+              rk -> if rk > best_rank {
+                (rk, AtomFieldSlotPlan(total_arity: l.fields.len, field_slots: fslots))
+              } else { (best_rank, best_plan) },
+            },
+          },
+        };
+        best_rank' = r2;
+        best_plan' = p2;
+      }.best_plan;
+      match best {
+        #none -> (tbl, #none),
+        plan -> {
+          t1 = AtomFieldTable(
+            schemas: tbl.schemas,
+            ctor_orders: tbl.ctor_orders,
+            pat_slot_plans: tbl.pat_slot_plans.set(pid, plan),
+          );
+          (t1, plan)
+        },
+      }
+    },
+  }
+};
+
+/// Projects the type of field [field_idx] inside an atom pattern payload.
+project_atom_field_ty(
+  arena: TypeArena,
+  pay_ty: TypeId,
+  field_name: SymId,
+  field_idx: int,
+  slot_plan: AtomFieldSlotPlan | #none,
+) -> (TypeArena, TypeId) = match slot_plan {
+  #none -> {
+    r = project_record_field(arena, pay_ty.raw, field_name.raw);
+    (r.arena, TypeId(raw: r.id))
+  },
+  plan -> if plan.total_arity == 1 { (arena, pay_ty) } else {
+    match plan.field_slots[field_idx] {
+      #outOfBounds -> (arena, arena.any),
+      slot -> {
+        r = project_tuple_elem(arena, pay_ty.raw, plan.total_arity, slot);
+        (r.arena, TypeId(raw: r.id))
+      },
+    }
+  },
+};
+
+/// Builds the lowered `PatNode` payload for a named-field `Pat::Atom` mapped onto indexed slots.
+build_atom_slot_pat_payload(pats: PatArena, subs: [int], plan: AtomFieldSlotPlan) -> (
+  PatArena,
+  int | #none,
+) = if plan.total_arity == 0 { (pats, #none) } else if plan.total_arity == 1 {
+  match subs[0] {
+    #outOfBounds -> {
+      w = pat_alloc(pats, #wild);
+      (w.pats, w.idx)
+    },
+    s0 -> (pats, s0),
+  }
+} else {
+  w = pat_alloc(pats, #wild);
+  s0 = loop _i {
+    initial .xs: [int] = [];
+    while _i < plan.total_arity;
+    xs' = xs.push(w.idx);
+  }.xs;
+  filled = loop i {
+    initial .xs = s0;
+    while i < subs.len && i < plan.field_slots.len;
+    slot = plan.field_slots[i] else #outOfBounds -> -1;
+    sub = subs[i] else #outOfBounds -> w.idx;
+    xs' = if slot >= 0 && slot < xs.len then (xs.set(slot, sub) else #outOfBounds -> xs) else xs;
+  }.xs;
+  t = pat_alloc(w.pats, #tuple(filled));
+  (t.pats, t.idx)
+};
+
+/// Returns `true` iff [root] contains any named-field atom pattern (`#tag(a: p, ...)`).
+pat_has_named_atom_fields(ast: AstArena, root: PatId) -> bool = loop {
+  initial stack: [PatId] = [root];
+  initial .hit = false;
+  while stack.len > 0 && !hit;
+  pid = stack[stack.len - 1] else #outOfBounds -> -1;
+  rest = stack.slice(0, stack.len - 1);
+  (st2, h2) = match arena_pat(ast, pid) {
+    #atom(ap) -> if ap.fields.len > 0 && ap.ordered.len == 0 { (rest, true) } else {
+      s1 = rest.concat(ap.ordered);
+      s2 = loop i {
+        initial .s = s1;
+        while i < ap.fields.len;
+        s' = match ap.fields[i] { #outOfBounds -> s, f -> match f.pat { #none -> s, p -> s.push(p) } };
+      }.s;
+      (s2, false)
+    },
+    #tuple(items) -> (rest.concat(items), false),
+    #or(items) -> (rest.concat(items), false),
+    #record(fs) -> {
+      s1 = loop i {
+        initial .s = rest;
+        while i < fs.len;
+        s' = match fs[i] { #outOfBounds -> s, f -> match f.pat { #none -> s, p -> s.push(p) } };
+      }.s;
+      (s1, false)
+    },
+    #ctor(ct) -> {
+      s1 = loop i {
+        initial .s = rest;
+        while i < ct.fields.len;
+        s' = match ct.fields[i] { #outOfBounds -> s, f -> match f.pat { #none -> s, p -> s.push(p) } };
+      }.s;
+      (s1, false)
+    },
+    #list(lp) -> (rest.concat(lp.items), false),
+    _ -> (rest, false),
+  };
+  stack' = st2;
+  hit' = h2;
+}.hit;

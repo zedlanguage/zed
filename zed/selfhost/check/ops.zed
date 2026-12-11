@@ -161,7 +161,17 @@ synth_binary(env: TypeEnv, it: StringInterner, input: BinOpInput) -> (TypeEnv, T
           #gt -> synth_ordering(e0, it, input.op, pl.id, pr.id, input.span),
           #ge -> synth_ordering(e0, it, input.op, pl.id, pr.id, input.span),
           #concat -> synth_concat(e0, it, input.expr_id, pl.id, pr.id, input.span),
-          #reduce -> (e0, e0.arena.any),
+          #reduce -> {
+            d = invalid_op_diag(
+              e0.arena,
+              it,
+              input.span,
+              "><",
+              [pl.id, pr.id],
+              "reduction `><` must be checked via collection-reduction path",
+            );
+            (push_constrained_diag(e0, it, d), e0.arena.never)
+          },
           _ -> synth_arith(e0, it, input, pl.id, pr.id),
         };
         if type_id_eq(bub.id, e1.arena.never) { (e1, core) } else {

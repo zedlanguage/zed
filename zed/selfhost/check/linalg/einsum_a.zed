@@ -367,7 +367,7 @@ collect_einsum_operands(
   }.acc
 }
 
-/// Multiplies contracted (non-output) einsum level units into [st.leaf_unit].
+/// Multiplies contracted (non-output) einsum level units into `st.leaf_unit`.
 ///
 /// ## Params
 /// - [env]: Unit checking environment.

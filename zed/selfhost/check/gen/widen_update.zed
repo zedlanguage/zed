@@ -57,7 +57,7 @@ local classify_indexed_axis(arena: TypeArena, inputs: CheckInputs, key: IndexKey
             (ri.arena, ri.id)
           },
         };
-        fin = match r.kind { #open -> false, _ -> true };
+        fin = r.kind != #open;
         (a1, a1.never, perm, fin)
       },
       _ -> (arena, arena.never, arena.int_ty, false),

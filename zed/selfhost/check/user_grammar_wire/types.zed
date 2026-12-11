@@ -1,0 +1,99 @@
+//! Core grammar wire metadata (`GrammarOpKind`, `GrammarOpCall`, `CheckedGrammarRule`, `UnitGrammarTable`)
+//! for `check.user_grammar_wire` (`design/02-02 §7`).
+//!
+//! Mirrors: crates/zed-check/src/user_grammar_wire.rs
+
+import intern.interner.{SymId};
+
+import resolve.model.{DefId};
+
+import span.types.{Span};
+
+import syntax.user_grammar.ir.{GrammarMode, RuleKind};
+
+import types.arena_node.{TypeId};
+
+/// Permanent diagnostic code emitted when an embedded `grammar { ... }` declaration fails verification.
+E_USER_GRAMMAR_INVALID = "E_USER_GRAMMAR_INVALID";
+
+/// Kind of lowered runtime grammar operation on an expression.
+///
+/// ## Variants
+/// - [#parse]: `Rule.parseText(str)` or `Rule.parseBytes(bytes)`.
+/// - [#serialize]: `doc.serializeText` / `Rule.serializeText(doc)` / `serializeBytes`.
+/// - [#parseRecover]: `Rule.parseTextRecovering(str[, delim])`.
+type GrammarOpKind = #parse | #serialize | #parseRecover;
+
+/// Checked call-site lowering descriptor stored on `TypedUnit`.
+///
+/// ## Fields
+/// - [kind]: Operation kind.
+/// - [rule_idx]: Zero-based rule index inside `UnitGrammarTable.zug1_blob`.
+/// - [is_static]: `true` when invoked via static `TypeName.method(...)`.
+/// - [is_field_prop]: `true` when invoked as 0-arg property `doc.serializeText` / `doc.serializeBytes`.
+struct GrammarOpCall { kind: GrammarOpKind, rule_idx: int, is_static: bool, is_field_prop: bool }
+
+/// Verified per-rule semantic metadata registered on `UnitGrammarTable`.
+///
+/// ## Fields
+/// - [rule_idx]: Zero-based index inside the unit's compiled `ZUG1` blob.
+/// - [name]: Unit symbol of the rule (`struct` or `type` name).
+/// - [def_id]: Associated resolver `DefId`, if present.
+/// - [kind]: Verified rule kind.
+/// - [mode]: Strict grammar mode (`#text` or `#binary`).
+/// - [value_ty]: Semantic Zed type of parsed values produced by this rule.
+/// - [span]: Source declaration span.
+struct CheckedGrammarRule {
+  rule_idx: int,
+  name: SymId,
+  def_id: DefId | #none,
+  kind: RuleKind,
+  mode: GrammarMode,
+  value_ty: TypeId,
+  span: Span,
+}
+
+/// Compiled unit-wide embedded PEG grammar table.
+///
+/// ## Fields
+/// - [zug1_blob]: Encoded `ZUG1` bytecode blob shared by all grammar ops in this unit.
+/// - [rules]: Verified rules in declaration order.
+/// - [by_name]: `$O(1)` lookup by interned rule `SymId.raw`.
+/// - [by_ty]: `$O(1)` lookup by semantic value `TypeId.raw`.
+/// - [syntax_error_ty]: Pre-constructed `#syntaxError({ pos: int, expected: Utf8String })` atom type.
+struct UnitGrammarTable {
+  zug1_blob: [int],
+  rules: [CheckedGrammarRule],
+  by_name: Map(int, int),
+  by_ty: Map(int, int),
+  syntax_error_ty: TypeId | #none,
+}
+
+/// Creates an empty [UnitGrammarTable].
+///
+/// ## Returns
+/// Empty initialized [UnitGrammarTable].
+unit_grammar_table_new() -> UnitGrammarTable = UnitGrammarTable(
+  zug1_blob: [],
+  rules: [],
+  by_name: Map(),
+  by_ty: Map(),
+  syntax_error_ty: #none,
+);
+
+/// Returns `true` iff [tbl] declared zero verified grammar rules.
+unit_grammar_table_is_empty(tbl: UnitGrammarTable) -> bool = tbl.rules.len == 0;
+
+/// Looks up a rule by interned name symbol [sym] in [tbl].
+unit_grammar_rule_by_name(tbl: UnitGrammarTable, sym: SymId) -> CheckedGrammarRule
+  | #none = match tbl.by_name.get(sym.raw) {
+  #notFound -> #none,
+  idx -> tbl.rules[idx] else #outOfBounds -> #none,
+};
+
+/// Resolves the grammar rule for an instance value of type [ty] in [tbl].
+unit_grammar_rule_for_value_ty(tbl: UnitGrammarTable, ty: TypeId) -> CheckedGrammarRule
+  | #none = match tbl.by_ty.get(ty.raw) {
+  #notFound -> #none,
+  idx -> tbl.rules[idx] else #outOfBounds -> #none,
+};

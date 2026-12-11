@@ -61,7 +61,7 @@ struct FixedCarrierSpec { int_bits: int, frac_bits: int, signed: bool }
 /// Numeric carrier and rounding model for frontend error-bound checking.
 type NumericCarrier = #exact | #f16 | #bf16 | #f32 | #f64 | #fixed(FixedCarrierSpec);
 
-/// Extracts [Rat] from `Rat | NumError`, returning `0` on any [NumError].
+/// Extracts `Rat` from `Rat | NumError`, returning `0` on any `NumError`.
 rat_or_zero(r: Rat | NumError) -> Rat = match r {
   #divByZero -> rat_zero(),
   #nonPositiveModulus -> rat_zero(),
@@ -74,7 +74,7 @@ rat_or_zero(r: Rat | NumError) -> Rat = match r {
   v -> v,
 };
 
-/// Extracts [Rat] from `Rat | NumError`, returning `#none` on any [NumError].
+/// Extracts `Rat` from `Rat | NumError`, returning `#none` on any `NumError`.
 rat_or_none(r: Rat | NumError) -> Rat | #none = match r {
   #divByZero -> #none,
   #nonPositiveModulus -> #none,
@@ -93,7 +93,7 @@ rat_inv_pow2(shift: int) -> Rat {
   Rat(num: int_one(), den: int_pow2(sh))
 }
 
-/// Reduces dyadic rational `q / 2^sh` (`sh >= 0`) to canonical [Rat] in `O(limbs)` without GCD.
+/// Reduces dyadic rational `q / 2^sh` (`sh >= 0`) to canonical `Rat` in `O(limbs)` without GCD.
 local rat_from_dyadic(q: Int, sh: int) -> Rat {
   if int_is_zero(q) { rat_zero() } else if sh <= 0 { rat_from_int(q) } else {
     sl = int_to_signed_limbs(q);

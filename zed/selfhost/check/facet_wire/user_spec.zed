@@ -326,9 +326,8 @@ local verify_built_user_facet(
   names: [Utf8String],
   facet: UserFacet,
 ) -> #ok(UserFacet) | #err([DiagDoc]) {
-  n = names.len;
-  top_nm = names[max(0, n - 1)] else #outOfBounds -> "top";
-  match lattice_flat(names.slice(0, max(0, n - 1)), top_nm) {
+  (base_names, top_nm) = match names.pop() { #empty -> ([], "top"), pair -> pair };
+  match lattice_flat(base_names, top_nm) {
     #err(e) -> #err([diag_error(E_FACET_DECL_INVALID, form.span, facet_error_display(e))]),
     #ok(lat) -> {
       fname = interner_resolve(interner, form.name) else #none -> "facet";

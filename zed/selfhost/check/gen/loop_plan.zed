@@ -35,10 +35,12 @@ import syntax.ast.gen.{primed_base_name};
 
 import syntax.ast.ids.{ExprId};
 
-/// Appends [read] onto `reads_by_var[sym.raw]`.
+/// Appends [read] onto `reads_by_var[sym.raw]` (`RC=1` safe via steal-and-restore).
 local push_var_read(m: Map(int, [SelfRead1D]), sym: SymId, read: SelfRead1D) -> Map(int, [SelfRead1D]) {
   er: [SelfRead1D] = [];
-  m.set(sym.raw, (m.get(sym.raw) else #notFound -> er).push(read))
+  cur = m.get(sym.raw) else #notFound -> er;
+  m0 = m.set(sym.raw, er);
+  m0.set(sym.raw, cur.push(read))
 }
 
 /// Appends lookback read demands onto `reads_by_var` for either one field or whole frame.
@@ -236,7 +238,7 @@ local report_missing_loop_boundaries(
       (seen', e') = match state.summary.gen_updates[i] {
         #outOfBounds -> (seen, e),
         upd -> {
-          no_base = match upd.base_sym { #none -> true, _ -> false };
+          no_base = upd.base_sym is #none;
           if no_base && !upd.is_local && !local_hidden.contains(upd.sym.raw) && !seen.contains(upd.sym.raw) {
             name = primed_base_name(inputs.interner, upd.sym) else #none -> "?";
             (

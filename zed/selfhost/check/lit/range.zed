@@ -61,7 +61,7 @@ struct RangeSpec { base: TypeId, low: ExprId | #none, kind: RangeKind, high: Exp
 /// Compile-time constant value evaluated from a range bound expression.
 type ConstRangeVal = #crInt(int) | #crFloat(int, FloatKind);
 
-/// Worklist step for iterative [eval_const_expr].
+/// Worklist step for iterative `eval_const_expr`.
 local type EvalStep = #evDef(DefId) | #evFinishDef(DefId) | #evExpr(ExprId) | #evNeg | #evBin(BinOp);
 
 /// Extracts a singleton constant from [env] if [def_id] has a singleton int or float type.
@@ -271,7 +271,7 @@ local eval_const_expr_iter(
   (st.cur_memo, ans)
 }
 
-/// Evaluates a constant bound expression in [env] against optional target [FloatKind].
+/// Evaluates a constant bound expression in [env] against optional target `FloatKind`.
 eval_const_bound(
   env: TypeEnv,
   ast: AstArena,
@@ -362,7 +362,7 @@ local valid_bound_expr(ast: AstArena, expr: ExprId | #none) -> ExprId | #none = 
   eid -> match arena_expr(ast, eid) { #error -> #none, _ -> eid },
 };
 
-/// Builds a [FloatDomain] range for `[lo..=hi]` or `[lo..<hi]` using `bits_next_down` for `<`.
+/// Builds a `FloatDomain` range for `[lo..=hi]` or `[lo..<hi]` using `bits_next_down` for `<`.
 local build_float_range(kind: FloatKind, rkind: RangeKind, lo: int | #none, hi: int | #none) -> FloatDomain {
   lo_b = f64_bits_to_kind_bits(match lo { #none -> f64_neg_inf_bits(), v -> v }, kind);
   raw_hi_b = f64_bits_to_kind_bits(match hi { #none -> f64_pos_inf_bits(), v -> v }, kind);

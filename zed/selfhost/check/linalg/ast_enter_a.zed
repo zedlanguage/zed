@@ -164,7 +164,7 @@ struct LinalgEvalCtx {
   vals: [AstLinalgType | #none],
 }
 
-/// Binds [sym] to [lty] in [ctx.locals] while recording undo state.
+/// Binds [sym] to [lty] in `ctx.locals` while recording undo state.
 ///
 /// ## Params
 /// - [ctx]: Evaluator context.

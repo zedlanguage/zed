@@ -148,7 +148,7 @@ local handle_dup_field(
   }
 }
 
-/// Builds canonical [RecordField] list from lowered [StructFieldInfo] entries.
+/// Builds canonical `RecordField` list from lowered [StructFieldInfo] entries.
 local fields_to_rec_fields(fields: [StructFieldInfo], fallback_ty: TypeId) -> [RecordField] = loop i {
   initial .out: [RecordField] = [];
   while i < fields.len;
@@ -268,7 +268,7 @@ finish_struct_lowering(env: TypeEnv, it: StringInterner, plan: StructLowerPlan, 
   TypeId,
 ) = finish_struct_with_ty(env, it, plan, field_tys, #none);
 
-/// Iteratively lowers a registered `Decl::Struct` by [def_id] into its canonical record [TypeId].
+/// Iteratively lowers a registered `Decl::Struct` by [def_id] into its canonical record `TypeId`.
 lower_struct_by_def(
   env: TypeEnv,
   ast: AstArena,

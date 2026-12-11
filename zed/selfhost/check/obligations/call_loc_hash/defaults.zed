@@ -15,7 +15,7 @@ import syntax.ast.ids.{DeclId, ExprId, TypeId};
 /// Reserved implicit diagnostic metadata identifier (`design/04-06 §1.1(6)`).
 CALL_LOCATION_IDENT = "callLocation";
 
-/// Rust `Debug` variant spelling of [BinOp] for bit-identical BLAKE3 AST hashing.
+/// Rust `Debug` variant spelling of `BinOp` for bit-identical BLAKE3 AST hashing.
 bin_op_debug_str(op: BinOp) -> Utf8String = match op {
   #or -> "Or",
   #and -> "And",
@@ -38,10 +38,10 @@ bin_op_debug_str(op: BinOp) -> Utf8String = match op {
   #pow -> "Pow",
 };
 
-/// Rust `Debug` variant spelling of [UnaryOp] for bit-identical BLAKE3 AST hashing.
+/// Rust `Debug` variant spelling of `UnaryOp` for bit-identical BLAKE3 AST hashing.
 unary_op_debug_str(op: UnaryOp) -> Utf8String = match op { #neg -> "Neg", #not -> "Not" };
 
-/// Rust `Debug` variant spelling of [RangeKind] for bit-identical BLAKE3 AST hashing.
+/// Rust `Debug` variant spelling of `RangeKind` for bit-identical BLAKE3 AST hashing.
 range_kind_debug_str(k: RangeKind) -> Utf8String = match k {
   #below -> "Below",
   #through -> "Through",

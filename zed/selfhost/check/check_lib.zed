@@ -103,7 +103,7 @@ run_unit_post_checks(
 }
 
 /// Checks a complete parsed and resolved compilation unit with explicit [CheckConfig], returning an immutable
-/// [TypedUnit] and updated [StringInterner].
+/// [TypedUnit] and updated `StringInterner`.
 check_unit_with_config(
   ast: AstArena,
   top_decls: [DeclId],

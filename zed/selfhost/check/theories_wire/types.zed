@@ -1,0 +1,335 @@
+//! Shared summary records, AST annotation/argument extractors, and operation arrow lowering for
+//! `check.theories_wire` (`design/04-01 §8`, `design/04-06 §4`).
+//!
+//! Mirrors: crates/zed-check/src/theories_wire.rs
+
+import check.theories.chain.{ChainDerivation, VerifiedChain};
+
+import check.theories.model.{ArrowRequirement, ConformanceReport, TheoryEvidenceGrade, TheoryId, TheoryLaw};
+
+import check.theories.expr.{TheoryExpr};
+
+import check.theories.registry.{TheoryRegistry, theory_registry_new};
+
+import hash.digest.{Digest};
+
+import intern.interner.{StringInterner, SymId, interner_get, interner_resolve};
+
+import resolve.model.{DefId};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{AstArena, arena_decl, arena_expr, arena_ty};
+
+import syntax.ast.decl_annot.{Annot};
+
+import syntax.ast.expr_ops.{CallArg};
+
+import syntax.ast.ids as ast_ids;
+
+import syntax.ast.ids.{DeclId, ExprId};
+
+import types.arena_node.{TypeArena, TypeId};
+
+/// Local alias for AST `TypeId`.
+local type AstTypeId = ast_ids.TypeId;
+
+/// Verified concrete model conformance record exported on [TheoriesWireSummary].
+///
+/// ## Fields
+/// - [model_name]: Concrete model name.
+/// - [theory_name]: Target theory name.
+/// - [theory_id]: Registered theory handle.
+/// - [impl_digest]: Private model implementation digest (never enters caller proof cache keys).
+/// - [report]: Verified conformance report carrying interface-pinned `CallerProofBoundary`.
+/// - [span]: Declaration span.
+struct WiredModelEntry {
+  model_name: SymId,
+  theory_name: SymId,
+  theory_id: TheoryId,
+  impl_digest: Digest,
+  report: ConformanceReport,
+  span: Span,
+}
+
+/// Verified `#chain` derivation record exported for Layer-3 proof-kernel replay.
+///
+/// ## Fields
+/// - [owner_name]: Owning `law` or `proof` name.
+/// - [theory_id]: Optional theory handle whose axioms were in scope.
+/// - [derivation]: Original parsed `#chain` derivation.
+/// - [verified]: Layer-2 verified chain summary.
+/// - [extra_laws]: Ambient proved laws available during Layer-3 replay.
+struct WiredChainEntry {
+  owner_name: Utf8String,
+  theory_id: TheoryId | #none,
+  derivation: ChainDerivation,
+  verified: VerifiedChain,
+  extra_laws: [(TheoryLaw, TheoryEvidenceGrade)],
+}
+
+/// Strategy requested by a surface `@decides(...)` annotation.
+///
+/// ## Variants
+/// - [#polyEq]: Kernel-native polynomial identity reflection.
+/// - [#monoidFlatten]: Witness-producing associative (+ optional identity) monoid normalizer.
+/// - [#commMonoidSort]: Witness-producing AC commutative-monoid sort normalizer.
+type WiredDecidesStrategy = #polyEq | #monoidFlatten | #commMonoidSort;
+
+/// Surface `@decides(...)` normalizer declaration extracted for Layer-3 staging.
+///
+/// ## Fields
+/// - [def_id]: Resolved function definition handle.
+/// - [name]: Normalizer function name.
+/// - [theory_name]: Target theory name referenced by `@decides(theory: "...")`.
+/// - [strategy]: Normalizer strategy.
+/// - [op_name]: Optional binary operation name for monoid strategies.
+/// - [identity_name]: Optional 0-arity identity constant name for monoid strategies.
+/// - [span]: Declaration span.
+struct WiredDecidesDecl {
+  def_id: DefId,
+  name: SymId,
+  theory_name: Utf8String,
+  strategy: WiredDecidesStrategy,
+  op_name: Utf8String | #none,
+  identity_name: Utf8String | #none,
+  span: Span,
+}
+
+/// Surface `#reflect(...)` obligation goal awaiting post-`mix` `@decides` replay.
+///
+/// ## Fields
+/// - [owner_name]: Owning `law` or `proof` name.
+/// - [normalizer_name]: Target `@decides` normalizer name.
+/// - [theory_name]: Optional explicit theory name (`theory: "..."`).
+/// - [goal]: Target proposition lowered to `TheoryExpr`.
+/// - [span]: Source span of `#reflect(...)`.
+struct WiredReflectGoal {
+  owner_name: Utf8String,
+  normalizer_name: SymId,
+  theory_name: Utf8String | #none,
+  goal: TheoryExpr,
+  span: Span,
+}
+
+/// Complete checked algebraic theory, model, `#chain`, and `@decides` summary for a compilation unit.
+///
+/// ## Fields
+/// - [registry]: Validated theory registry holding all `@theory` interfaces in this unit.
+/// - [theories]: Registered `(theory_name, theory_id, interface_digest)` tuples in declaration order.
+/// - [models]: Verified `@model(...)` conformance reports.
+/// - [chains]: Layer-2 verified `#chain` derivations ready for Layer-3 proof-kernel replay.
+/// - [decides_decls]: Parsed `@decides(...)` declarations ready for Layer-3 staging.
+/// - [reflect_goals]: Parsed `#reflect(...)` proof goals awaiting post-`mix` execution.
+struct TheoriesWireSummary {
+  registry: TheoryRegistry,
+  theories: [(SymId, TheoryId, Digest)],
+  models: [WiredModelEntry],
+  chains: [WiredChainEntry],
+  decides_decls: [WiredDecidesDecl],
+  reflect_goals: [WiredReflectGoal],
+}
+
+/// Creates an empty [TheoriesWireSummary].
+///
+/// ## Returns
+/// Empty initialized [TheoriesWireSummary].
+theories_wire_summary_new() -> TheoriesWireSummary = TheoriesWireSummary(
+  registry: theory_registry_new(),
+  theories: [],
+  models: [],
+  chains: [],
+  decides_decls: [],
+  reflect_goals: [],
+);
+
+/// Peels leading `#annotated` wrappers from [id], returning `(annots, inner_id)`.
+///
+/// ## Params
+/// - [ast]: Parsed `AstArena`.
+/// - [id]: Outer declaration handle.
+///
+/// ## Returns
+/// Pair `(annots, inner_id)`.
+peel_decl_annots(ast: AstArena, id: DeclId) -> ([Annot], DeclId) {
+  st = loop {
+    initial .annots: [Annot] = [];
+    initial .cur = id;
+    initial done = false;
+    while !done;
+    match arena_decl(ast, cur) {
+      #annotated(a) -> {
+        annots' = annots.concat(a.annots);
+        cur' = a.decl;
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  };
+  (st.annots, st.cur)
+}
+
+/// Lowers an operation signature's AST type [ty_id] to `(arity, [ArrowRequirement])`.
+///
+/// ## Params
+/// - [ast]: Parsed `AstArena`.
+/// - [arena]: Semantic `TypeArena`.
+/// - [ty_id]: Operation signature AST type handle.
+///
+/// ## Returns
+/// Pair `(arity, arrows)`.
+lower_op_arrows(ast: AstArena, arena: TypeArena, ty_id: AstTypeId) -> (
+  int,
+  [ArrowRequirement],
+) = match arena_ty(ast, ty_id) {
+  #arrow(ar) -> {
+    ptys = loop _i {
+      initial .ps: [TypeId] = [];
+      while _i < ar.params.len;
+      ps' = ps.push(arena.any);
+    }.ps;
+    (
+      ar.params.len,
+      [ArrowRequirement(param_types: ptys, guard: #none, ret_type: arena.any, is_failure_arrow: false)],
+    )
+  },
+  _ -> (0, [ArrowRequirement(param_types: [], guard: #none, ret_type: arena.any, is_failure_arrow: false)]),
+};
+
+/// Unwraps `#annotated` and single-tail empty `#block` wrappers around a proof expression [root].
+///
+/// ## Params
+/// - [ast]: Parsed `AstArena`.
+/// - [root]: Starting expression handle.
+///
+/// ## Returns
+/// Unwrapped inner `ExprId` or `#none`.
+unwrap_proof_tail(ast: AstArena, root: ExprId) -> ExprId | #none = loop {
+  initial cur = root;
+  initial .found: ExprId | #none = #none;
+  initial done = false;
+  while !done;
+  match arena_expr(ast, cur) {
+    #none -> {
+      done' = true;
+    },
+    #annotated(a) -> {
+      cur' = a.expr;
+    },
+    #block(blk) -> if blk.stmts.len == 0 {
+      match blk.tail {
+        #none -> {
+          done' = true;
+        },
+        t -> {
+          cur' = t;
+        },
+      }
+    } else {
+      found' = cur;
+      done' = true;
+    },
+    _ -> {
+      found' = cur;
+      done' = true;
+    },
+  };
+}.found;
+
+/// Finds the value expression of a named call argument matching [label] in [args].
+///
+/// ## Params
+/// - [args]: Call argument list.
+/// - [interner]: Shared `StringInterner`.
+/// - [label]: Target parameter name.
+///
+/// ## Returns
+/// Matching `ExprId` or `#none`.
+find_named_arg(args: [CallArg], interner: StringInterner, label: Utf8String) -> ExprId | #none = loop i {
+  initial .found: ExprId | #none = #none;
+  while i < args.len && match found { #none -> true, _ -> false };
+  a = args[i] else #outOfBounds -> CallArg(label: #none, value: #none, span: span_synthetic());
+  is_hit = match a.label {
+    #none -> false,
+    s -> match interner_resolve(interner, s) { #none -> false, l -> l == label },
+  };
+  if is_hit {
+    found' = a.value;
+  };
+}.found;
+
+/// Finds a call argument by [label] or unlabeled index [pos] in [args].
+///
+/// ## Params
+/// - [args]: Call argument list.
+/// - [interner]: Shared `StringInterner`.
+/// - [label]: Target parameter name.
+/// - [pos]: Zero-based fallback argument index.
+///
+/// ## Returns
+/// Matching `ExprId` or `#none`.
+find_arg(args: [CallArg], interner: StringInterner, label: Utf8String, pos: int) -> ExprId
+  | #none = match find_named_arg(args, interner, label) {
+  #none -> if pos >= 0 && pos < args.len {
+    a = args[pos] else #outOfBounds -> CallArg(label: #none, value: #none, span: span_synthetic());
+    match a.label { #none -> a.value, _ -> #none }
+  } else { #none },
+  e -> e,
+};
+
+/// Returns the element handles of an array literal expression [eid], or `#none`.
+///
+/// ## Params
+/// - [ast]: Parsed `AstArena`.
+/// - [eid]: Expression handle.
+///
+/// ## Returns
+/// `[ExprId] | #none`.
+extract_array_items(ast: AstArena, eid: ExprId) -> [ExprId] | #none = match arena_expr(ast, eid) {
+  #array(items) -> items,
+  _ -> #none,
+};
+
+/// Strips optional surrounding ASCII double quotes from [raw].
+local strip_quotes(raw: Utf8String) -> Utf8String = if raw.byte_len >= 2 {
+  b0 = raw.byte_at(0) else #outOfBounds -> 0;
+  bl = raw.byte_at(raw.byte_len - 1) else #outOfBounds -> 0;
+  if b0 == 34 && bl == 34 then raw.slice(1, raw.byte_len - 1) else raw
+} else { raw };
+
+/// Extracts unquoted text from a string literal or identifier expression [eid].
+///
+/// ## Params
+/// - [ast]: Parsed `AstArena`.
+/// - [eid]: Expression handle.
+/// - [interner]: Shared `StringInterner`.
+///
+/// ## Returns
+/// Extracted text or `#none`.
+extract_string_text(ast: AstArena, eid: ExprId, interner: StringInterner) -> Utf8String
+  | #none = match arena_expr(ast, eid) {
+  #string(sym) -> match interner_resolve(interner, sym) { #none -> #none, raw -> strip_quotes(raw) },
+  #name(sym) -> interner_resolve(interner, sym),
+  _ -> #none,
+};
+
+/// Extracts an interned `SymId` from an identifier, atom, or already-interned string literal [eid].
+///
+/// ## Params
+/// - [ast]: Parsed `AstArena`.
+/// - [eid]: Expression handle.
+/// - [interner]: Shared `StringInterner`.
+///
+/// ## Returns
+/// `SymId | #none`.
+extract_sym_or_string_sym(ast: AstArena, eid: ExprId, interner: StringInterner) -> SymId
+  | #none = match arena_expr(ast, eid) {
+  #name(s) -> s,
+  #atom(s) -> s,
+  #string(sym) -> match interner_resolve(interner, sym) {
+    #none -> #none,
+    raw -> interner_get(interner, strip_quotes(raw)),
+  },
+  _ -> #none,
+};

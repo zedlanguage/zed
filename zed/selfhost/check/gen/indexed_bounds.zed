@@ -80,8 +80,7 @@ local collect_prior_1d_pieces(gen_tbl: GenTable, family: SymId) -> ([Boundary1D]
               d -> match piecewise_domain_to_sym_interval(d) {
                 #none -> (pc, psym),
                 iv -> {
-                  both_c = match iv.lo.sym { #none -> true, _ -> false }
-                    && match iv.hi.sym { #none -> true, _ -> false };
+                  both_c = iv.lo.sym is #none && iv.hi.sym is #none;
                   pc1 = if both_c {
                     pc.push(boundary_1d_range(iv.lo.off, iv.hi.off, span_synthetic()))
                   } else { pc };
@@ -103,10 +102,7 @@ local all_sym_boxes_const(bs: [SymBoundaryBox]) -> bool = loop i {
   while ok && i < bs.len;
   ok' = match bs[i] {
     #outOfBounds -> true,
-    b -> match b.axes[0] {
-      #outOfBounds -> true,
-      a -> match a.lo.sym { #none -> true, _ -> false } && match a.hi.sym { #none -> true, _ -> false },
-    },
+    b -> match b.axes[0] { #outOfBounds -> true, a -> a.lo.sym is #none && a.hi.sym is #none },
   };
 }.ok;
 
@@ -252,7 +248,7 @@ check_indexed_def_boundaries(
   if !state.self_recursive { (e1, check_1d_boundary_coverage([], []), []) } else {
     (prior_const, prior_sym) = collect_prior_1d_pieces(gen_tbl, state.name);
     all_const = const_bounds ++ prior_const;
-    use_const_fast = match dom_lo { #none -> false, lo -> match lo.sym { #none -> true, _ -> false } }
+    use_const_fast = match dom_lo { #none -> false, lo -> lo.sym is #none }
       && all_sym_boxes_const(sym_bounds)
       && all_sym_boxes_const(prior_sym);
     (e_sc, cr, sd) = scan_1d_self_reads(

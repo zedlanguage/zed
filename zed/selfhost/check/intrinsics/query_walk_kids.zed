@@ -192,7 +192,7 @@ push_block_stmts(ast: AstArena, it: StringInterner, stmts: [StmtId], stack: [Que
           match ini.target {
             #frameBoundary(fb) -> push_index_keys(s1, fb.keys),
             #indexed(ix) -> push_index_keys(s1, ix.keys),
-            _ -> s1,
+            (#names(_) | #typed(_)) -> s1,
           },
           decls,
         )
@@ -211,7 +211,7 @@ push_block_stmts(ast: AstArena, it: StringInterner, stmts: [StmtId], stack: [Que
       ),
       #return(es) -> (push_expr_list(s, es), decls),
       #decl(d) -> (s, decls.push(d)),
-      _ -> (s, decls),
+      (#break | #error | #none) -> (s, decls),
     };
     s' = ns;
     decls' = nd;

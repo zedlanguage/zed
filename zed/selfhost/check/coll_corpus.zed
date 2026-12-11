@@ -1,0 +1,394 @@
+//! Corpus-driven collection surface checking: `.sum`, `.first`, `.last`, `.concat(sep)`, `.foldl`,
+//! `.flatMap`, `Utf8String.sliceCodePoints(range)`, bidirectional callback parameter inference, and `::len` /
+//! `::card` / `::domain` read facets (`design/03-03`).
+//!
+//! Mirrors: crates/zed-check/src/coll_corpus.rs
+
+import check.atom_bubble.{merge_operand_atoms};
+
+import check.coll_corpus.facets_peek.{
+  CorpusCollOp,
+  corpus_wrap_atoms,
+  expected_corpus_method_param_types,
+  try_check_corpus_read_facet,
+};
+
+import check.coll_seq.{expect_arity, require_finite, require_int, split_arg};
+
+import check.diag.{invalid_op_diag};
+
+import check.env.{type_env_push_diag};
+
+import check.order.check_helpers.{extract_order_coll_shape};
+
+import check.s5a_core.env_ops.{peel_mu_head};
+
+import check.s5a_core.types.{ResolvedCallArg, TypeEnv};
+
+import check.shared_s1.typed_ctx.{CollShape};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import span.types.{Span, span_synthetic};
+
+import types.arena_ctors.{arena_array};
+
+import types.arena_node.{TypeArena, TypeId, arena_get};
+
+import types.arena_ops.{ty_union};
+
+import types.atoms.{extract_atoms, without_atoms};
+
+import types.subtype.{is_subtype};
+
+/// Evaluates `is_subtype(arena, sub, sup)` returning `false` on refusal.
+local sub_ok(arena: TypeArena, sub: TypeId, sup: TypeId) -> bool = match is_subtype(arena, sub.raw, sup.raw) {
+  #ok(b) -> b,
+  #refusal(_) -> false,
+};
+
+/// Pushes an invalid-operator diagnostic onto [env].
+local push_bad_op(
+  env: TypeEnv,
+  interner: StringInterner,
+  span: Span,
+  op: Utf8String,
+  tys: [TypeId],
+  msg: Utf8String,
+) -> TypeEnv = type_env_push_diag(env, invalid_op_diag(env.arena, interner, span, op, tys, msg));
+
+/// Appends [val] onto [out] when `val != never`.
+local push_non_never(out: [TypeId], val: TypeId, never: TypeId) -> [TypeId] = if val.raw == never.raw {
+  out
+} else { out.push(val) };
+
+/// Extracts `(params, ret)` after peeling recursive `#mu` heads.
+local extract_fn_signature(arena: TypeArena, ty: TypeId) -> ([TypeId], TypeId) | #none = match arena_get(
+  arena,
+  peel_mu_head(arena, ty),
+) {
+  #fnTy(params, ret) -> (params, ret),
+  _ -> #none,
+};
+
+/// Finalizes a corpus op by merging bubbled operand atoms onto [core].
+local finish_corpus_op(env: TypeEnv, cop: CorpusCollOp, core: TypeId, atoms: [TypeId]) -> (
+  TypeEnv,
+  (CorpusCollOp, TypeId),
+) {
+  (ar1, bubbled) = merge_operand_atoms(env.arena, env.errs_sym, atoms);
+  (ar2, res) = corpus_wrap_atoms(ar1, core, bubbled);
+  (env with { arena = ar2 }, (cop, res))
+}
+
+/// Extracts finite collection shape from [recv_ty], validating finiteness.
+local extract_finite_recv(
+  env0: TypeEnv,
+  interner: StringInterner,
+  op_name: Utf8String,
+  recv_ty: TypeId,
+  span: Span,
+) -> (TypeEnv, (TypeId, CollShape) | #none) {
+  ea = extract_atoms(env0.arena, recv_ty);
+  wa = without_atoms(ea.arena, recv_ty);
+  (ar1, sh_opt) = extract_order_coll_shape(wa.arena, wa.id);
+  env1 = env0 with { arena = ar1 };
+  match sh_opt {
+    #none -> (env1, #none),
+    shape -> {
+      env2 = require_finite(env1, interner, op_name, wa.id, span);
+      (env2, (ea.id, shape))
+    },
+  }
+}
+
+/// Validates a callback element parameter against [elem_ty], collecting bubbled element atoms.
+local check_cb_elem_param(
+  env0: TypeEnv,
+  interner: StringInterner,
+  op_name: Utf8String,
+  elem_ty: TypeId,
+  param_ty: TypeId,
+  span: Span,
+  atoms: [TypeId],
+) -> (TypeEnv, [TypeId]) = if sub_ok(env0.arena, elem_ty, param_ty) { (env0, atoms) } else {
+  wa = without_atoms(env0.arena, elem_ty);
+  env1 = env0 with { arena = wa.arena };
+  if wa.id.raw != env1.arena.never.raw && sub_ok(env1.arena, wa.id, param_ty) {
+    ea = extract_atoms(env1.arena, elem_ty);
+    (env1 with { arena = ea.arena }, push_non_never(atoms, ea.id, ea.arena.never))
+  } else {
+    msg = "callback element parameter does not match collection elements";
+    (push_bad_op(env1, interner, span, op_name, [elem_ty, param_ty], msg), atoms)
+  }
+};
+
+/// Checks `.sum` element carrier compatibility.
+local check_sum_shape(env0: TypeEnv, interner: StringInterner, val_ty: TypeId, span: Span) -> (
+  TypeEnv,
+  CorpusCollOp,
+  TypeId,
+) {
+  ea = extract_atoms(env0.arena, val_ty);
+  wa = without_atoms(ea.arena, val_ty);
+  env1 = env0 with { arena = wa.arena };
+  (env2, is_f, base) = if wa.id.raw == env1.arena.never.raw || sub_ok(env1.arena, wa.id, env1.arena.int_ty) {
+    (env1, false, env1.arena.int_ty)
+  } else if sub_ok(env1.arena, wa.id, env1.arena.f64_ty) || sub_ok(env1.arena, wa.id, env1.arena.f32_ty) {
+    (env1, true, env1.arena.f64_ty)
+  } else if sub_ok(env1.arena, wa.id, env1.arena.rat_ty) { (env1, false, env1.arena.rat_ty) } else {
+    msg = "`.sum` requires a numeric (`int`, `f64`, `f32`, or `rat`) collection";
+    (push_bad_op(env1, interner, span, "sum", [val_ty], msg), false, env1.arena.int_ty)
+  };
+  (ar_w, res) = corpus_wrap_atoms(env2.arena, base, ea.id);
+  (env2 with { arena = ar_w }, #collSum(is_f), res)
+}
+
+/// Checks corpus-driven zero-argument collection fields (`.sum`, `.first`, `.last`).
+try_check_corpus_coll_field(
+  env0: TypeEnv,
+  interner: StringInterner,
+  none_ty: TypeId,
+  field: SymId,
+  recv_ty: TypeId,
+  span: Span,
+) -> (TypeEnv, (CorpusCollOp, TypeId) | #none) = match interner_resolve(interner, field) {
+  #none -> (env0, #none),
+  fname -> if fname != "sum" && fname != "first" && fname != "last" { (env0, #none) } else {
+    (env1, r_opt) = extract_finite_recv(env0, interner, fname, recv_ty, span);
+    match r_opt {
+      #none -> (env1, #none),
+      pr -> {
+        (atoms, shape) = pr;
+        (env2, cop, res) = if fname == "sum" { check_sum_shape(env1, interner, shape.val_ty, span) } else {
+          u = ty_union(env1.arena, [shape.val_ty, none_ty]);
+          op: CorpusCollOp = if fname == "first" then #collFirst else #collLast;
+          (env1 with { arena = u.arena }, op, u.id)
+        };
+        (ar_w, out) = corpus_wrap_atoms(env2.arena, res, atoms);
+        (env2 with { arena = ar_w }, (cop, out))
+      },
+    }
+  },
+};
+
+/// Checks `.concat(sep)` on collections of `Utf8String` elements.
+local check_str_join_method(
+  env0: TypeEnv,
+  interner: StringInterner,
+  recv_ty: TypeId,
+  rest: [ResolvedCallArg],
+  span: Span,
+) -> (TypeEnv, (CorpusCollOp, TypeId) | #none) = if rest.len != 1 { (env0, #none) } else {
+  r0 = rest[0] else #outOfBounds -> ResolvedCallArg(ty: env0.arena.never, label: #none, span:);
+  wa = without_atoms(env0.arena, r0.ty);
+  env1 = env0 with { arena = wa.arena };
+  if wa.id.raw == env1.arena.never.raw || !sub_ok(env1.arena, wa.id, env1.arena.str_ty) {
+    (env1, #none)
+  } else {
+    (env2, f_opt) = extract_finite_recv(env1, interner, "concat", recv_ty, span);
+    match f_opt {
+      #none -> (env2, #none),
+      pr -> {
+        (atoms_r, shape) = pr;
+        (env3, atoms0, _) = split_arg(env2, r0.ty);
+        va = extract_atoms(env3.arena, shape.val_ty);
+        vp = without_atoms(va.arena, shape.val_ty);
+        env4 = env3 with { arena = vp.arena };
+        env5 = if vp.id.raw != env4.arena.never.raw && !sub_ok(env4.arena, vp.id, env4.arena.str_ty) {
+          msg = "`.concat(sep)` requires a collection of `Utf8String` elements";
+          push_bad_op(env4, interner, span, "concat", [recv_ty, r0.ty], msg)
+        } else { env4 };
+        a1 = push_non_never(push_non_never(atoms0, atoms_r, env5.arena.never), va.id, env5.arena.never);
+        (env6, out) = finish_corpus_op(env5, #strJoin, env5.arena.str_ty, a1);
+        (env6, out)
+      },
+    }
+  }
+};
+
+/// Checks `.foldl(init, (acc, elem) -> next)`.
+local check_foldl_method(
+  env0: TypeEnv,
+  interner: StringInterner,
+  recv_ty: TypeId,
+  rest: [ResolvedCallArg],
+  span: Span,
+) -> (TypeEnv, (CorpusCollOp, TypeId) | #none) {
+  (env1, f_opt) = extract_finite_recv(env0, interner, "foldl", recv_ty, span);
+  match f_opt {
+    #none -> (env1, #none),
+    pr -> {
+      (atoms_r, shape) = pr;
+      (env2, ar_ok) = expect_arity(env1, "foldl", 2, rest.len, span);
+      if !ar_ok { (env2, (#collFoldl, env2.arena.any)) } else {
+        def_arg = ResolvedCallArg(ty: env2.arena.never, label: #none, span: span_synthetic());
+        r0 = rest[0] else #outOfBounds -> def_arg;
+        r1 = rest[1] else #outOfBounds -> def_arg;
+        (env3, atoms0, fn_pure) = split_arg(env2, r1.ty);
+        (env4, atoms1, ret_ty) = match extract_fn_signature(env3.arena, fn_pure) {
+          #none -> {
+            msg = "`foldl` expects a 2-argument `(acc, elem) -> next` step function";
+            (push_bad_op(env3, interner, r1.span, "foldl", [r1.ty], msg), atoms0, r0.ty)
+          },
+          sig -> if sig[0].len != 2 {
+            msg = "`foldl` expects a 2-argument `(acc, elem) -> next` step function";
+            (push_bad_op(env3, interner, r1.span, "foldl", [r1.ty], msg), atoms0, r0.ty)
+          } else {
+            p0 = sig[0][0] else #outOfBounds -> env3.arena.any;
+            p1 = sig[0][1] else #outOfBounds -> env3.arena.any;
+            ea = if !sub_ok(env3.arena, r0.ty, p0) {
+              msg = "`foldl` initial value does not match accumulator parameter type";
+              push_bad_op(env3, interner, r0.span, "foldl", [r0.ty, p0], msg)
+            } else { env3 };
+            (eb, a1) = check_cb_elem_param(ea, interner, "foldl", shape.val_ty, p1, r1.span, atoms0);
+            u = ty_union(eb.arena, [r0.ty, sig[1]]);
+            (eb with { arena = u.arena }, a1, u.id)
+          },
+        };
+        a_fin = push_non_never(atoms1, atoms_r, env4.arena.never);
+        (env5, out) = finish_corpus_op(env4, #collFoldl, ret_ty, a_fin);
+        (env5, out)
+      }
+    },
+  }
+}
+
+/// Checks `.flatMap(elem -> coll)`.
+local check_flat_map_method(
+  env0: TypeEnv,
+  interner: StringInterner,
+  recv_ty: TypeId,
+  rest: [ResolvedCallArg],
+  span: Span,
+) -> (TypeEnv, (CorpusCollOp, TypeId) | #none) {
+  (env1, f_opt) = extract_finite_recv(env0, interner, "flatMap", recv_ty, span);
+  match f_opt {
+    #none -> (env1, #none),
+    pr -> {
+      (atoms_r, shape) = pr;
+      (env2, ar_ok) = expect_arity(env1, "flatMap", 1, rest.len, span);
+      if !ar_ok {
+        ra = arena_array(env2.arena, env2.arena.any);
+        (env2 with { arena = ra.arena }, (#collFlatMap, ra.id))
+      } else {
+        r0 = rest[0] else #outOfBounds -> ResolvedCallArg(ty: env2.arena.never, label: #none, span:);
+        (env3, atoms0, fn_pure) = split_arg(env2, r0.ty);
+        (env4, atoms1, elem_out) = match extract_fn_signature(env3.arena, fn_pure) {
+          #none -> {
+            msg = "`flatMap` expects a 1-argument callback returning a collection";
+            (push_bad_op(env3, interner, r0.span, "flatMap", [r0.ty], msg), atoms0, env3.arena.any)
+          },
+          sig -> if sig[0].len != 1 {
+            msg = "`flatMap` expects a 1-argument callback returning a collection";
+            (push_bad_op(env3, interner, r0.span, "flatMap", [r0.ty], msg), atoms0, env3.arena.any)
+          } else {
+            p0 = sig[0][0] else #outOfBounds -> env3.arena.any;
+            (ea, a1) = check_cb_elem_param(env3, interner, "flatMap", shape.val_ty, p0, r0.span, atoms0);
+            ra = extract_atoms(ea.arena, sig[1]);
+            rp = without_atoms(ra.arena, sig[1]);
+            a2 = push_non_never(a1, ra.id, rp.arena.never);
+            eb = ea with { arena = rp.arena };
+            if rp.id.raw == eb.arena.never.raw { (eb, a2, eb.arena.never) } else {
+              (ar_i, ish) = extract_order_coll_shape(eb.arena, rp.id);
+              ec = eb with { arena = ar_i };
+              match ish {
+                #none -> {
+                  msg = "`flatMap` callback must return a collection";
+                  (push_bad_op(ec, interner, r0.span, "flatMap", [sig[1]], msg), a2, ec.arena.any)
+                },
+                inner -> (ec, a2, inner.val_ty),
+              }
+            }
+          },
+        };
+        a_fin = push_non_never(atoms1, atoms_r, env4.arena.never);
+        arr = arena_array(env4.arena, elem_out);
+        (env5, out) = finish_corpus_op(env4 with { arena = arr.arena }, #collFlatMap, arr.id, a_fin);
+        (env5, out)
+      }
+    },
+  }
+}
+
+/// Checks `Utf8String.sliceCodePoints(lo, hi)` and `Utf8String.sliceCodePoints(range)`.
+local check_slice_codepoints_method(
+  env0: TypeEnv,
+  interner: StringInterner,
+  recv_ty: TypeId,
+  rest: [ResolvedCallArg],
+  span: Span,
+) -> (TypeEnv, (CorpusCollOp, TypeId) | #none) {
+  ea = extract_atoms(env0.arena, recv_ty);
+  wa = without_atoms(ea.arena, recv_ty);
+  env1 = env0 with { arena = wa.arena };
+  if wa.id.raw == env1.arena.never.raw || !sub_ok(env1.arena, wa.id, env1.arena.str_ty) {
+    (env1, #none)
+  } else {
+    def_arg = ResolvedCallArg(ty: env1.arena.never, label: #none, span: span_synthetic());
+    (env_f, cop, atoms) = if rest.len == 2 {
+      r0 = rest[0] else #outOfBounds -> def_arg;
+      r1 = rest[1] else #outOfBounds -> def_arg;
+      (e2, a0, p0) = split_arg(env1, r0.ty);
+      (e3, a1, p1) = split_arg(e2, r1.ty);
+      e4 = require_int(e3, interner, "sliceCodePoints", p0, r0.span);
+      e5 = require_int(e4, interner, "sliceCodePoints", p1, r1.span);
+      (e5, #strSlice, a0.concat(a1))
+    } else {
+      (e2, ar_ok) = expect_arity(env1, "sliceCodePoints", 1, rest.len, span);
+      if !ar_ok { (e2, #strSliceRange, []) } else {
+        r0 = rest[0] else #outOfBounds -> def_arg;
+        (e3, a0, p0) = split_arg(e2, r0.ty);
+        e4 = match arena_get(e3.arena, p0) {
+          #range(elem, _) -> if sub_ok(e3.arena, elem, e3.arena.int_ty) {
+            require_finite(e3, interner, "sliceCodePoints", p0, r0.span)
+          } else {
+            msg = "`Utf8String.sliceCodePoints` expects a finite integer range `lo..<hi` or `lo..=hi`";
+            push_bad_op(e3, interner, r0.span, "sliceCodePoints", [p0], msg)
+          },
+          _ -> {
+            msg = "`Utf8String.sliceCodePoints` expects a finite integer range `lo..<hi` or `lo..=hi`";
+            push_bad_op(e3, interner, r0.span, "sliceCodePoints", [p0], msg)
+          },
+        };
+        (e4, #strSliceRange, a0)
+      }
+    };
+    a_fin = push_non_never(atoms, ea.id, env_f.arena.never);
+    (env_end, out) = finish_corpus_op(env_f, cop, env_f.arena.str_ty, a_fin);
+    (env_end, out)
+  }
+}
+
+/// Checks corpus-driven collection and string methods (`.concat(sep)`, `.foldl`, `.flatMap`,
+/// `Utf8String.sliceCodePoints(range)`, and 0-arg `.sum`/`.first`/`.last`).
+try_check_corpus_coll_method(
+  env0: TypeEnv,
+  interner: StringInterner,
+  none_ty: TypeId,
+  method: SymId,
+  args: [ResolvedCallArg],
+  span: Span,
+) -> (TypeEnv, (CorpusCollOp, TypeId) | #none) = match interner_resolve(interner, method) {
+  #none -> (env0, #none),
+  mname -> match args[0] {
+    #outOfBounds -> (env0, #none),
+    recv -> {
+      rest = args.slice(1, args.len);
+      if (mname == "sum" || mname == "first" || mname == "last") && rest.len == 0 {
+        try_check_corpus_coll_field(env0, interner, none_ty, method, recv.ty, span)
+      } else if mname == "concat" { check_str_join_method(env0, interner, recv.ty, rest, span) } else if mname
+        == "foldl" { check_foldl_method(env0, interner, recv.ty, rest, span) } else if mname == "flatMap" {
+        check_flat_map_method(env0, interner, recv.ty, rest, span)
+      } else if mname == "sliceCodePoints" {
+        check_slice_codepoints_method(env0, interner, recv.ty, rest, span)
+      } else { (env0, #none) }
+    },
+  },
+};
+
+/// Touch helper exporting `try_check_corpus_read_facet` and `expected_corpus_method_param_types`.
+coll_corpus_facets_touch() -> int {
+  _ = (try_check_corpus_read_facet, expected_corpus_method_param_types);
+  1
+}

@@ -257,13 +257,7 @@ propagate_ctrl_order(e0: OrderCheckEnv, id: ExprId, expr: Expr) -> (
   _ -> (e0, #unknown, false),
 };
 
-/// Propagates order across built-in method calls (`.where`, `.discard`, `.map`, 2-arg `.slice`).
-///
-/// ## Params
-/// - [env]: Order check environment.
-/// - [inputs]: Order check inputs.
-/// - [call_id]: Call expression handle.
-/// - [receiver]: Receiver expression handle. Propagates order across a non-map `.map(fn)` method call.
+/// Propagates order across a non-map `.map(fn)` method call.
 ///
 /// ## Params
 /// - [e1]: Order check environment.

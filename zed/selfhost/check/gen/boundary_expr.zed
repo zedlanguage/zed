@@ -293,6 +293,13 @@ classify_relative_offset(
   c -> #constant(c),
 };
 
+/// Appends type handles [ms] onto [stack] in place (`RC=1` safe).
+local push_tys_bexpr(stack: [TypeId], ms: [TypeId]) -> [TypeId] = loop i {
+  initial .s = stack;
+  while i < ms.len;
+  s' = match ms[i] { #outOfBounds -> s, t -> s.push(t) };
+}.s;
+
 /// Returns finite upper bound `W >= 1` when semantic type [ty] is proved `int[1..=W]`.
 local proved_positive_bounded_upper(arena: TypeArena, ty: TypeId) -> int | #none {
   et: [TypeId] = [];
@@ -329,7 +336,7 @@ local proved_positive_bounded_upper(arena: TypeArena, ty: TypeId) -> int | #none
         ok' = false;
         stack' = srest;
       } else {
-        stack' = srest ++ members;
+        stack' = push_tys_bexpr(srest, members);
       },
       #never -> {
         stack' = srest;

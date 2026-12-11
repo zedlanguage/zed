@@ -122,7 +122,7 @@ local push_hash_deps(m: ZirModule, nid: NodeId, node: Node, visited: [bool], sta
   }
 }
 
-/// Hashes one [ConstVal] deterministically into [h].
+/// Hashes one `ConstVal` deterministically into [h].
 local hash_const(h: Hasher, cv: ConstVal, it: StringInterner) -> Hasher = match cv {
   #unit -> h.write_tag(1),
   #bool(b) -> h.write_tag(2).write_bool(b),
@@ -133,7 +133,7 @@ local hash_const(h: Hasher, cv: ConstVal, it: StringInterner) -> Hasher = match 
   _ -> h.write_tag(7),
 };
 
-/// Hashes a single ZIR [node] from its kind, operands, and referenced declarations into a BLAKE3 [Digest].
+/// Hashes a single ZIR [node] from its kind, operands, and referenced declarations into a BLAKE3 `Digest`.
 local hash_single_node(
   m: ZirModule,
   it: StringInterner,

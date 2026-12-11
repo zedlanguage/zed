@@ -4,8 +4,6 @@
 //!
 //! Mirrors: crates/zed-check/src/infer_local_decl.rs
 
-import check.arrow_names.sites.{record_bind_shape};
-
 import check.diag.{E_CONTRACT_NOT_BOOL, MismatchDiag, type_mismatch_diag};
 
 import check.diag_constraints.{push_constrained_diag};
@@ -27,6 +25,8 @@ import check.s5a_core.types.{CheckInputs, FnSig, TypeEnv};
 import check.s5a_core.types_aux.{AstTypeId};
 
 import check.s5a_core.types_ops.{resolved_view_decl_def};
+
+import check.typed_holes.{ast_type_hole_id, lower_bind_ann_or_hole};
 
 import intern.interner.{SymId, interner_resolve};
 
@@ -54,7 +54,7 @@ import types.subtype.{arena_is_subtype};
 type LocalDeclAction = #none
   | #bind([BindTarget], (TypeId, Span) | #none, ExprId, Span)
   | #discardExpr(ExprId)
-  | #localFn(DefId | #none, [Param], [TypeId], (TypeId, Span) | #none, ExprId, Span);
+  | #localFn(DefId | #none, [Param], [TypeId], (TypeId, Span) | #none, AstTypeId | #none, ExprId, Span);
 
 /// Unwraps chained `#annotated` wrappers around [raw_decl_id], collecting annotations in source order.
 unwrap_decl_annots(inputs: CheckInputs, raw_decl_id: DeclId) -> (DeclId, [Annot]) {
@@ -94,19 +94,13 @@ prepare_local_decl(env0: TypeEnv, inputs: CheckInputs, raw_decl_id: DeclId, stmt
   dsp = arena_decl_span(inputs.ast, did) else #none -> stmt_span;
   match arena_decl(inputs.ast, did) {
     #bind(b) -> {
-      (env1, ann) = match b.ty {
-        #none -> (env0, #none),
-        tid -> {
-          (e1, lowered) = lower_ast_type(env0, inputs.ast, inputs.resolved, inputs.interner, tid);
-          e2 = record_bind_shape(e1, tid, dsp, b.value);
-          tsp = arena_type_span(inputs.ast, tid) else #none -> dsp;
-          (e2, (lowered, tsp))
-        },
-      };
+      (env1, ann) = lower_bind_ann_or_hole(env0, inputs, b.ty, b.value, dsp, true);
       (env1, #bind(b.targets, ann, b.value, dsp))
     },
     #function(f) -> {
-      (e1, psigs, ptys, decl_ret) = lower_local_callable_sig(env0, inputs, f.params, f.ret_ty, dsp);
+      ret_hole_ast = ast_type_hole_id(inputs.ast, f.ret_ty);
+      (e1, psigs, ptys, raw_ret) = lower_local_callable_sig(env0, inputs, f.params, f.ret_ty, dsp);
+      decl_ret: (TypeId, Span) | #none = match ret_hole_ast { #none -> raw_ret, _ -> #none };
       ret = match decl_ret { #none -> e1.arena.any, (t, _) -> t };
       def_opt = resolved_view_decl_def(inputs.resolved, did);
       e2 = match def_opt {
@@ -132,7 +126,7 @@ prepare_local_decl(env0: TypeEnv, inputs: CheckInputs, raw_decl_id: DeclId, stmt
           type_env_bind_scope_sym(e_s, f.name, def_id)
         },
       };
-      (e2, #localFn(def_opt, f.params, ptys, decl_ret, f.body, dsp))
+      (e2, #localFn(def_opt, f.params, ptys, decl_ret, ret_hole_ast, f.body, dsp))
     },
     #typeAlias(ta) -> (exec_local_type_alias(env0, inputs, did, ta.ty), #none),
     #signature(sg) -> (exec_local_sig(env0, inputs, did, sg.ty), #none),

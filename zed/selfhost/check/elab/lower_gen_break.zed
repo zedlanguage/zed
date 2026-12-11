@@ -64,7 +64,7 @@ is_direct_break_block(ast: AstArena, eid: ExprId) -> bool = match arena_expr(ast
     initial .hit = false;
     while i < b.stmts.len && !hit;
     sid = b.stmts[i] else #outOfBounds -> -1;
-    hit' = match arena_stmt(ast, sid) { #break -> true, _ -> false };
+    hit' = arena_stmt(ast, sid) is #break;
   }.hit,
   _ -> false,
 };

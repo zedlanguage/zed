@@ -16,7 +16,7 @@ import check.shared_s1.effects.{
 
 import check.shared_s1.typed_ctx.{ResolvedUnitCtx, TypedUnitCtx};
 
-import check.taint.analyze.{analyze_unit_taint, analyze_unit_taint_with_config};
+import check.taint.analyze.{analyze_unit_taint, analyze_unit_taint_full, analyze_unit_taint_with_config};
 
 import check.taint.hof_carry_a.{param_bit};
 
@@ -354,7 +354,16 @@ check_typed_unit_taint(
   resolved: ResolvedUnitCtx,
   typed: TypedUnitCtx,
   interner: StringInterner,
-) -> TaintTable = analyze_unit_taint(ast, top_decls, resolved, typed.selected_calls, typed.effects, interner);
+) -> TaintTable = analyze_unit_taint_full(
+  ast,
+  top_decls,
+  resolved,
+  typed.selected_calls,
+  typed.indirect_call_arg_order,
+  typed.effects,
+  interner,
+  taint_config_standard(),
+);
 
 /// Publishes quiescent taint summaries from [table] into `effects.def_facts` in canonical `DefId` order.
 ///

@@ -12,9 +12,9 @@ import check.taint.flow_worklist.{is_user_run_method, record_prelude_sanitizer_u
 import check.taint.lattice_a.{taint_set_clean};
 
 import check.taint.sink_demand_a.{
+  call_arg_param_indices,
   is_method_meta,
   is_ufcs_free_method_sink,
-  map_call_arg_param_indices_mode,
   map_sink_or_meta_slots,
   record_and_report_sink,
   sink_slot_demands_clean,
@@ -23,6 +23,7 @@ import check.taint.sink_demand_a.{
 
 import check.taint.sink_flow.{
   TaintBuilder,
+  cur_call_indirect_perm,
   find_sink_decl_nid,
   find_sink_decl_nid_by_name,
   taint_builder_node,
@@ -102,7 +103,10 @@ check_sink_call(
     while i < plen;
     s' = s.push(#none);
   }.s;
-  slots = map_sink_or_meta_slots(decl_meta, rule, b.interner, labels, 0);
+  slots = match cur_call_indirect_perm(b, args.len) {
+    #none -> map_sink_or_meta_slots(decl_meta, rule, b.interner, labels, 0),
+    perm -> perm,
+  };
   run = loop pos {
     initial .cur = b;
     initial .vs = violations;
@@ -388,6 +392,7 @@ check_infix_sink_or_sanitizer(
 /// Maps call arguments and spans onto parameter slots for callee sink-demand checking.
 ///
 /// ## Params
+/// - [b]: Taint builder.
 /// - [meta]: Callee node metadata.
 /// - [args]: Call AST arguments.
 /// - [arg_vals]: Evaluated argument taint values.
@@ -399,6 +404,7 @@ check_infix_sink_or_sanitizer(
 /// ## Returns
 /// Form-2 record `{ sup, sv, sp, extra }`.
 map_sink_demand_slots(
+  b: TaintBuilder,
   meta: CallableMeta,
   args: [CallArg],
   arg_vals: [TaintVal],
@@ -433,7 +439,7 @@ map_sink_demand_slots(
       extra' = extra.push((idx, tv, recv_span));
     };
   };
-  pidxs = map_call_arg_param_indices_mode(meta, args, param_offset, positional);
+  pidxs = call_arg_param_indices(b, meta, args, param_offset, positional);
   def_ca = CallArg(label: #none, value: #none, span: call_span);
   s2 = loop pos {
     initial .sup = s1.sup;

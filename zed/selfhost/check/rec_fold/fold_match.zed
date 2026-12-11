@@ -175,18 +175,7 @@ local match_single_member(
   }
 }
 
-/// Matches named algebra arguments onto every SCC member slot.
-///
-/// ## Params
-/// - [env]: Active `CheckEnv`.
-/// - [inputs]: Unit `CheckInputs`.
-/// - [span]: Call source span.
-/// - [members]: Ordered SCC members.
-/// - [call_args]: Supplied algebra arguments.
-///
-/// ## Returns
-/// Pair `(updated_env, matched_arg_indices | #none)`. Validates all SCC members received an algebra
-/// assignment in [asg].
+/// Validates that all SCC members in [members] received an algebra assignment in [asg].
 local check_missing_member_algs(
   env: CheckEnv,
   inputs: CheckInputs,

@@ -372,6 +372,20 @@ local step_discover_expr(
   },
 };
 
+/// Appends [vars] onto [stack] (`RC=1` safe).
+local push_syms(stack: [SymId], vars: [SymId]) -> [SymId] = loop i {
+  initial .s = stack;
+  while i < vars.len;
+  s' = match vars[i] { #outOfBounds -> s, v -> s.push(v) };
+}.s;
+
+/// Truncates [stack] down to [prev_len] via `RC=1` pops.
+local truncate_syms(stack: [SymId], prev_len: int) -> [SymId] = loop {
+  initial .s = stack;
+  while s.len > prev_len && s.len > 0;
+  s' = match s.pop() { #empty -> [], (r, _) -> r };
+}.s;
+
 /// Iteratively discovers every live `Expr::Loop` across [top_decls] with exact owner-loop variable sets.
 local discover_unit_loops(
   env: CheckEnv,
@@ -398,11 +412,11 @@ local discover_unit_loops(
     (wrest, task) = work.pop() else #empty -> (et, #popCallableBarrier);
     match task {
       #pushLoopScope(vars) -> {
-        outer_stack' = outer_stack ++ vars;
+        outer_stack' = push_syms(outer_stack, vars);
         work' = wrest;
       },
       #popLoopScope(prev_len) -> {
-        outer_stack' = outer_stack.slice(0, min(prev_len, outer_stack.len));
+        outer_stack' = truncate_syms(outer_stack, prev_len);
         work' = wrest;
       },
       #pushCallableBarrier -> {

@@ -53,6 +53,8 @@ import syntax.ast.ids as ast_ids;
 
 import syntax.ast.ids.{DeclId, ExprId};
 
+import syntax.ast.remap.{remap_child_exprs};
+
 import syntax.ast.side.{arena_array_type_dims};
 
 /// Local alias for unit `StringInterner`.
@@ -169,7 +171,7 @@ bind_params_and_defaults(
   }.c
 }
 
-/// Pushes a binding statement/decl onto [ctx.work].
+/// Pushes a binding statement/decl onto `ctx.work`.
 ///
 /// ## Params
 /// - [ctx]: Evaluator context.
@@ -201,7 +203,7 @@ local push_bind(
   c1 with { work = c1.work.push(step).push(#enter(value)) }
 }
 
-/// Pushes one statement onto [ctx.work].
+/// Pushes one statement onto `ctx.work`.
 ///
 /// ## Params
 /// - [ctx]: Evaluator context.
@@ -380,6 +382,8 @@ enter_expr_discard_forms(ctx: LinalgEvalCtx, ast_it: AstInterner, expr: Expr) ->
     k2 = match fx.guard { #none -> k1, g -> k1.push(g) };
     enter_discard(ctx, k2.push(fx.body))
   },
+  #remap(r) -> enter_discard(ctx, remap_child_exprs(r)),
+  #hole -> ctx with { vals = ctx.vals.push(#none) },
   _ -> ctx with { vals = ctx.vals.push(#none) },
 };
 

@@ -1,0 +1,271 @@
+//! Static purity and `@cryptosafe` admission checking for `@memoized` declarations (`design/05-05 §4.1(4)`,
+//! `design/05-07 §5(2)`).
+//!
+//! Strictly iterative `$O(|AST|)` traversal (explicit worklist, zero recursion):
+//! - Rejects `@memoized` on any function or method carrying external reads/writes or `@foreign` with
+//!   `E_MEMOIZED_IMPURE`.
+//! - Rejects `@memoized` combined with `@cryptosafe` (cache timing channel) with `E_MEMOIZED_CRYPTOSAFE`.
+//!
+//! Mirrors: crates/zed-check/src/effects/memoized.rs
+
+import check.effects.types.{EffectTable, eff_is_pure, eff_pure, et_def_effects};
+
+import check.effects.walk.{push_non_block_children, push_stmt_body_exprs};
+
+import check.s3_core.env.{CheckEnv, ResolvedView, check_env_push_diag, rv_decl_def};
+
+import diag.model.{DiagDoc, diag_error};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{AstArena, arena_decl, arena_decl_span, arena_expr, arena_stmt};
+
+import syntax.ast.decl_annot.{Annot};
+
+import syntax.ast.ids.{DeclId, ExprId};
+
+/// Permanent diagnostic code rejecting `@memoized` on impure or external-effect declarations.
+E_MEMOIZED_IMPURE = "E_MEMOIZED_IMPURE";
+
+/// Permanent diagnostic code rejecting `@memoized` on `@cryptosafe` declarations.
+E_MEMOIZED_CRYPTOSAFE = "E_MEMOIZED_CRYPTOSAFE";
+
+/// Returns the span of an annotation named [target] attached to [decl_id], if any.
+local decl_annot_span(ast: AstArena, interner: StringInterner, decl_id: DeclId, target: Utf8String) -> Span
+  | #none = loop {
+  initial cur = decl_id;
+  initial .found: Span | #none = #none;
+  initial done = false;
+  while !done;
+  match arena_decl(ast, cur) {
+    #annotated(a) -> {
+      hit = loop i {
+        initial .sp: Span | #none = #none;
+        while i < a.annots.len && match sp { #none -> true, _ -> false };
+        an = a.annots[i]
+          else #outOfBounds -> Annot(
+            name: SymId(raw: -1),
+            args: [],
+            has_parens: false,
+            span: span_synthetic(),
+          );
+        if match interner_resolve(interner, an.name) { #none -> false, n -> n == target } {
+          sp' = an.span;
+        };
+      }.sp;
+      match hit {
+        #none -> {
+          cur' = a.decl;
+        },
+        sp -> {
+          found' = sp;
+          done' = true;
+        },
+      };
+    },
+    _ -> {
+      done' = true;
+    },
+  };
+}.found;
+
+/// Returns the span of a `@memoized` annotation attached to [decl_id], if any.
+///
+/// ## Params
+/// - [ast]: Owning `AstArena`.
+/// - [interner]: Shared `StringInterner`.
+/// - [decl_id]: Declaration handle.
+///
+/// ## Returns
+/// Annotation `Span` or `#none`.
+decl_has_memoized_annot(ast: AstArena, interner: StringInterner, decl_id: DeclId) -> Span
+  | #none = decl_annot_span(ast, interner, decl_id, "memoized");
+
+/// Peels leading `#annotated` wrappers from [decl_id].
+local unwrap_decl(ast: AstArena, decl_id: DeclId) -> DeclId = loop {
+  initial .cur = decl_id;
+  initial done = false;
+  while !done;
+  match arena_decl(ast, cur) {
+    #annotated(a) -> {
+      cur' = a.decl;
+    },
+    _ -> {
+      done' = true;
+    },
+  };
+}.cur;
+
+/// Iteratively checks whether expression subtree [root] contains any `@cryptosafe` annotation.
+local expr_contains_cryptosafe(ast: AstArena, interner: StringInterner, root: ExprId) -> bool = loop {
+  initial work: [ExprId] = [root];
+  initial .found = false;
+  while work.len > 0 && !found;
+  eid = work[work.len - 1] else #outOfBounds -> -1;
+  rest = work.slice(0, work.len - 1);
+  match arena_expr(ast, eid) {
+    #none -> {
+      work' = rest;
+    },
+    #annotated(a) -> {
+      hit = loop i {
+        initial .h = false;
+        while i < a.annots.len && !h;
+        an = a.annots[i]
+          else #outOfBounds -> Annot(
+            name: SymId(raw: -1),
+            args: [],
+            has_parens: false,
+            span: span_synthetic(),
+          );
+        h' = match interner_resolve(interner, an.name) { #none -> false, n -> n == "cryptosafe" };
+      }.h;
+      if hit {
+        found' = true;
+      } else {
+        work' = rest.push(a.expr);
+      };
+    },
+    #block(blk) -> {
+      w0 = match blk.tail { #none -> rest, t -> rest.push(t) };
+      work' = loop i {
+        initial .w = w0;
+        while i < blk.stmts.len;
+        sid = blk.stmts[i] else #outOfBounds -> -1;
+        w' = push_stmt_body_exprs(ast, sid, w);
+      }.w;
+    },
+    other -> {
+      work' = push_non_block_children(other, rest);
+    },
+  };
+}.found;
+
+/// Inspects a single declaration [raw_id], queuing body expressions and collecting `@memoized` diagnostics.
+local inspect_decl(
+  effects: EffectTable,
+  ast: AstArena,
+  resolved: ResolvedView,
+  interner: StringInterner,
+  raw_id: DeclId,
+  expr_work: [ExprId],
+  diags: [DiagDoc],
+) -> ([ExprId], [DiagDoc]) {
+  inner_id = unwrap_decl(ast, raw_id);
+  body_opt: ExprId | #none = match arena_decl(ast, inner_id) {
+    #function(f) -> f.body,
+    #method(m) -> m.body,
+    #bind(b) -> b.value,
+    #expr(e) -> e,
+    #indexedDef(ix) -> ix.value,
+    _ -> #none,
+  };
+  ew1 = match body_opt { #none -> expr_work, b -> expr_work.push(b) };
+  match decl_has_memoized_annot(ast, interner, raw_id) {
+    #none -> (ew1, diags),
+    memo_span -> {
+      span = if memo_span.is_synthetic {
+        match arena_decl_span(ast, raw_id) { #none -> span_synthetic(), s -> s }
+      } else { memo_span };
+      eff = match rv_decl_def(resolved, inner_id) { #none -> eff_pure(), d -> et_def_effects(effects, d) };
+      is_foreign = match decl_annot_span(ast, interner, raw_id, "foreign") { #none -> false, _ -> true };
+      d1 = if !eff_is_pure(eff) || is_foreign {
+        reason = if is_foreign { "declares or wraps an external `@foreign` call" } else if eff.reads_external
+          && eff.writes_external {
+          "performs external port reads and writes (`readsExternal`, `writesExternal`)"
+        } else if eff.writes_external { "performs external port writes (`writesExternal`)" } else {
+          "performs external port reads (`readsExternal`)"
+        };
+        msg = "`@memoized` requires a pure function, but this definition " ++ reason;
+        diags.push(diag_error(E_MEMOIZED_IMPURE, span, msg))
+      } else { diags };
+      has_cs_decl = match decl_annot_span(ast, interner, raw_id, "cryptosafe") { #none -> false, _ -> true };
+      has_cs_body = match body_opt { #none -> false, b -> expr_contains_cryptosafe(ast, interner, b) };
+      d2 = if has_cs_decl || has_cs_body {
+        d1.push(
+          diag_error(
+            E_MEMOIZED_CRYPTOSAFE,
+            span,
+            "`@memoized` cannot be combined with `@cryptosafe` (cache hit/miss timing side channel)",
+          ),
+        )
+      } else { d1 };
+      (ew1, d2)
+    },
+  }
+}
+
+/// Validates every `@memoized` declaration (top-level and local) in [top_decls], emitting `E_MEMOIZED_IMPURE`
+/// and/or `E_MEMOIZED_CRYPTOSAFE` fail-closed.
+///
+/// ## Params
+/// - [env]: Active `CheckEnv`.
+/// - [effects]: Finalized `EffectTable`.
+/// - [ast]: Owning `AstArena`.
+/// - [top_decls]: Top-level declarations.
+/// - [resolved]: Unit `ResolvedView`.
+/// - [interner]: Shared `StringInterner`.
+///
+/// ## Returns
+/// Updated `CheckEnv` with any `@memoized` admission diagnostics appended.
+check_memoized_decls(
+  env: CheckEnv,
+  effects: EffectTable,
+  ast: AstArena,
+  top_decls: [DeclId],
+  resolved: ResolvedView,
+  interner: StringInterner,
+) -> CheckEnv {
+  dw0 = loop i {
+    initial .out: [DeclId] = [];
+    while i < top_decls.len;
+    out' = out.push(top_decls[top_decls.len - 1 - i] else #outOfBounds -> -1);
+  }.out;
+  run = loop {
+    initial dw = dw0;
+    initial ew: [ExprId] = [];
+    initial .ds: [DiagDoc] = [];
+    while dw.len > 0 || ew.len > 0;
+    if dw.len > 0 {
+      raw_id = dw[dw.len - 1] else #outOfBounds -> -1;
+      dw' = dw.slice(0, dw.len - 1);
+      (ew2, ds2) = inspect_decl(effects, ast, resolved, interner, raw_id, ew, ds);
+      ew' = ew2;
+      ds' = ds2;
+    } else {
+      eid = ew[ew.len - 1] else #outOfBounds -> -1;
+      ew_rest = ew.slice(0, ew.len - 1);
+      (dw2, ew2) = match arena_expr(ast, eid) {
+        #none -> (dw, ew_rest),
+        #block(blk) -> {
+          w0 = match blk.tail { #none -> ew_rest, t -> ew_rest.push(t) };
+          st = loop j {
+            initial .d = dw;
+            initial .w = w0;
+            while j < blk.stmts.len;
+            sid = blk.stmts[j] else #outOfBounds -> -1;
+            match arena_stmt(ast, sid) {
+              #decl(did) -> {
+                d' = d.push(did);
+              },
+              _ -> {
+                w' = push_stmt_body_exprs(ast, sid, w);
+              },
+            };
+          };
+          (st.d, st.w)
+        },
+        other -> (dw, push_non_block_children(other, ew_rest)),
+      };
+      dw' = dw2;
+      ew' = ew2;
+    };
+  };
+  loop i {
+    initial .e = env;
+    while i < run.ds.len;
+    e' = check_env_push_diag(e, run.ds[i] else #outOfBounds -> diag_error("", span_synthetic(), ""));
+  }.e
+}

@@ -1,4 +1,4 @@
-//! Verified closed repair menu synthesis ([RepairOption] / [TextEdit]) using `SpellingIndex` and `O(e log e)`
+//! Verified closed repair menu synthesis (`RepairOption` / `TextEdit`) using `SpellingIndex` and `O(e log e)`
 //! span validation.
 //!
 //! Mirrors: crates/zed-check/src/repairs.rs

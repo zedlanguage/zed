@@ -51,7 +51,7 @@ struct RecTypeSccInfo {
   field_splits: [StructFieldSplitInfo],
 }
 
-/// Maps [MuError] to its permanent `E_REC_*` diagnostic code.
+/// Maps `MuError` to its permanent `E_REC_*` diagnostic code.
 mu_error_rec_code(err: MuError) -> Utf8String = match err {
   #nonContractive(_) -> E_REC_NON_CONTRACTIVE,
   #nonRegular(_) -> E_REC_NON_REGULAR,

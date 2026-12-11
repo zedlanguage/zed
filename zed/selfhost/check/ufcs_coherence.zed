@@ -271,6 +271,48 @@ check_unit_overload_coherence(env: TypeEnv, resolved: ResolvedUnit, it: StringIn
   }.e
 }
 
+/// Appends disjoint trailing-default prefix arrows `(p_0, ..., p_{k-1}) -> ret` for [sig].
+local append_default_prefix_arrows(env0: TypeEnv, sig: FnSig, all: [FnSig], ret: TypeId, arms0: [TypeId]) -> (
+  TypeEnv,
+  [TypeId],
+) {
+  st = loop {
+    initial k = sig.params.len;
+    initial .e = env0;
+    initial .arms = arms0;
+    while k > 0 && match sig.params[k - 1] { #outOfBounds -> false, p -> p.has_default };
+    k1 = k - 1;
+    overlaps = loop oi {
+      initial .ov = false;
+      while oi < all.len && !ov;
+      ov' = match all[oi] {
+        #outOfBounds -> false,
+        other -> if other.def_id.raw == sig.def_id.raw || other.params.len != k1 { false } else {
+          loop j {
+            initial .all_ov = true;
+            while j < k1 && all_ov;
+            sp = match sig.params[j] { #outOfBounds -> e.arena.never, p -> p.ty };
+            op = match other.params[j] { #outOfBounds -> e.arena.never, p -> p.ty };
+            all_ov' = !env_is_disjoint(e, sp, op);
+          }.all_ov
+        },
+      };
+    }.ov;
+    if !overlaps {
+      ps = loop j {
+        initial .xs: [TypeId] = [];
+        while j < k1;
+        xs' = match sig.params[j] { #outOfBounds -> xs, p -> xs.push(p.ty) };
+      }.xs;
+      fr = arena_func(e.arena, ps, ret);
+      e' = e with { arena = fr.arena };
+      arms' = arms.push(fr.id);
+    };
+    k' = k1;
+  };
+  (st.e, st.arms)
+}
+
 /// Computes the first-class intersection arrow type of an overload set, subtracting narrower overrides.
 compute_overload_set_type(env: TypeEnv, candidates: [DefId]) -> (TypeEnv, TypeId) {
   sigs = loop i {
@@ -309,8 +351,15 @@ compute_overload_set_type(env: TypeEnv, candidates: [DefId]) -> (TypeEnv, TypeId
         };
         if !env_is_empty(eff_p0.ee, eff_p0.dom) {
           fr = arena_func(eff_p0.ee.arena, [eff_p0.dom], si.ret_ty);
-          e' = eff_p0.ee with { arena = fr.arena };
-          arms' = arms.push(fr.id);
+          (e2, a2) = append_default_prefix_arrows(
+            eff_p0.ee with { arena = fr.arena },
+            si,
+            sigs,
+            si.ret_ty,
+            arms.push(fr.id),
+          );
+          e' = e2;
+          arms' = a2;
         } else {
           e' = eff_p0.ee;
         };
@@ -321,8 +370,15 @@ compute_overload_set_type(env: TypeEnv, candidates: [DefId]) -> (TypeEnv, TypeId
           out' = out.push((si.params[k] else #outOfBounds -> dummy_param_sig()).ty);
         }.out;
         fr = arena_func(e.arena, ptys, si.ret_ty);
-        e' = e with { arena = fr.arena };
-        arms' = arms.push(fr.id);
+        (e2, a2) = append_default_prefix_arrows(
+          e with { arena = fr.arena },
+          si,
+          sigs,
+          si.ret_ty,
+          arms.push(fr.id),
+        );
+        e' = e2;
+        arms' = a2;
       };
     };
     if st.arms.len == 0 { (st.e, st.e.arena.any) } else {

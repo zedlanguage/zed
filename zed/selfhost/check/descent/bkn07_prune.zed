@@ -146,7 +146,7 @@ bkn_verify_assignment(
   if st.ok && st.strict_calls.len > 0 then st.strict_calls else #none
 }
 
-/// Filters candidate list [cu] against [cv] across edges of [g] under [dom].
+/// Filters candidate list `cu` against `cv` across edges of [g] under [dom].
 local filter_dir(g: SizeChangeGraph, dom: EdgeDomain, xs: [int], ys: [int], fwd: bool) -> [int] = loop j {
   initial .a: [int] = [];
   while j < xs.len;

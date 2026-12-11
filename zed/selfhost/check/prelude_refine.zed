@@ -5,6 +5,8 @@
 
 import check.ops_num.{extract_int_domain};
 
+import check.prelude_corpus.{refine_corpus_prelude_return};
+
 import check.s5b_core.env.{TypeEnv};
 
 import check.s5b_core.types_base.{FnSig, ResolvedCallArg};
@@ -15,9 +17,11 @@ import domains.interval.{Interval, iv_abs, iv_closed, iv_max, iv_min, iv_singlet
 
 import intern.interner.{StringInterner, interner_resolve};
 
-import types.arena_ctors.{arena_int_interval};
+import types.arena_ctors.{arena_atom, arena_int_interval};
 
 import types.arena_node.{TypeId, arena_carriers};
+
+import types.arena_ops.{ty_union};
 
 import types.atoms.{without_atoms};
 
@@ -140,6 +144,37 @@ shl_interval(a: Interval, s: Interval) -> Interval | #none = match a {
   },
 };
 
+/// Refines binary prelude interval ops (`min`, `max`, `bitOr`, `bitAnd`, `shr`, `shl`).
+local refine_binary_prelude_op(env: TypeEnv, name: Utf8String, sig: FnSig, args: [ResolvedCallArg]) -> (
+  TypeEnv,
+  TypeId,
+) {
+  def_arg = ResolvedCallArg(expr_id: 0, ty: env.arena.never, label: #none, span: sig.span);
+  a0 = args[0] else #outOfBounds -> def_arg;
+  a1 = args[1] else #outOfBounds -> def_arg;
+  match extract_int_domain(env.arena, a0.ty) {
+    #none -> (env, sig.ret_ty),
+    da -> match extract_int_domain(env.arena, a1.ty) {
+      #none -> (env, sig.ret_ty),
+      db -> {
+        iv_opt: Interval | #none = if name == "min" { iv_min(da.interval, db.interval) } else if name
+          == "max" { iv_max(da.interval, db.interval) } else if name == "bitOr" {
+          nonneg_bitor_interval(da.interval, db.interval)
+        } else if name == "bitAnd" { bitand_interval(da.interval, db.interval) } else if name == "shr" {
+          shr_interval(da.interval, db.interval)
+        } else { shl_interval(da.interval, db.interval) };
+        match iv_opt {
+          #none -> (env, sig.ret_ty),
+          iv -> {
+            r = arena_int_interval(env.arena, iv);
+            (env with { arena = r.arena }, r.id)
+          },
+        }
+      },
+    },
+  }
+}
+
 /// Refines return intervals for standard prelude numeric/bitwise helpers (`abs`, `min`, `max`, `bitOr`,
 /// `bitAnd`, `shr`, `shl`, `int`). Strictly requires `sig.is_prelude`.
 refine_prelude_return(env: TypeEnv, it: StringInterner, sig: FnSig, args: [ResolvedCallArg]) -> (
@@ -149,59 +184,44 @@ refine_prelude_return(env: TypeEnv, it: StringInterner, sig: FnSig, args: [Resol
   if !sig.is_prelude { (env, sig.ret_ty) } else {
     match interner_resolve(it, sig.name) {
       #none -> (env, sig.ret_ty),
-      name -> if name == "int" && args.len == 1 {
-        a0 = args[0]
-          else #outOfBounds -> ResolvedCallArg(expr_id: 0, ty: env.arena.never, label: #none, span: sig.span);
-        c = arena_carriers(env.arena, a0.ty).bits;
-        non_atom = bitAnd(c, bitXor(262143, carrier_mask(#atom).bits));
-        if bitAnd(non_atom, bitXor(262143, carrier_mask(#int).bits)) == 0 {
-          r = without_atoms(env.arena, a0.ty);
-          (env with { arena = r.arena }, r.id)
-        } else if bitAnd(non_atom, bitXor(262143, carrier_mask(#rat).bits)) == 0 {
-          (env, env.arena.int_ty)
-        } else { (env, sig.ret_ty) }
-      } else if name == "abs" && args.len == 1 {
-        a0 = args[0]
-          else #outOfBounds -> ResolvedCallArg(expr_id: 0, ty: env.arena.never, label: #none, span: sig.span);
-        match extract_int_domain(env.arena, a0.ty) {
-          #none -> (env, sig.ret_ty),
-          d -> {
-            r = arena_int_interval(env.arena, iv_abs(d.interval));
-            (env with { arena = r.arena }, r.id)
-          },
+      name -> {
+        inv_r = arena_atom(env.arena, env.bad_encoding_sym.raw);
+        (a_c, corpus_hit) = refine_corpus_prelude_return(env.arena, inv_r.id, name, args);
+        match corpus_hit {
+          #none -> if name == "int" && args.len == 1 {
+            def_a = ResolvedCallArg(expr_id: 0, ty: env.arena.never, label: #none, span: sig.span);
+            a0 = args[0] else #outOfBounds -> def_a;
+            c = arena_carriers(env.arena, a0.ty).bits;
+            non_atom = bitAnd(c, bitXor(262143, carrier_mask(#atom).bits));
+            if bitAnd(non_atom, bitXor(262143, carrier_mask(#int).bits)) == 0 {
+              r = without_atoms(env.arena, a0.ty);
+              (env with { arena = r.arena }, r.id)
+            } else if bitAnd(non_atom, bitXor(262143, carrier_mask(#rat).bits)) == 0 {
+              (env, env.arena.int_ty)
+            } else if bitAnd(non_atom, carrier_mask(#utf8String).bits) != 0 { (env, sig.ret_ty) } else {
+              u = ty_union(env.arena, [env.arena.int_ty, env.not_finite_ty]);
+              (env with { arena = u.arena }, u.id)
+            }
+          } else if name == "abs" && args.len == 1 {
+            def_a = ResolvedCallArg(expr_id: 0, ty: env.arena.never, label: #none, span: sig.span);
+            a0 = args[0] else #outOfBounds -> def_a;
+            match extract_int_domain(env.arena, a0.ty) {
+              #none -> (env, sig.ret_ty),
+              d -> {
+                r = arena_int_interval(env.arena, iv_abs(d.interval));
+                (env with { arena = r.arena }, r.id)
+              },
+            }
+          } else if args.len == 2
+            && (name == "min"
+              || name == "max"
+              || name == "bitOr"
+              || name == "bitAnd"
+              || name == "shr"
+              || name == "shl") { refine_binary_prelude_op(env, name, sig, args) } else { (env, sig.ret_ty) },
+          cty -> (env with { arena = a_c }, cty),
         }
-      } else if args.len == 2
-        && (name == "min"
-          || name == "max"
-          || name == "bitOr"
-          || name == "bitAnd"
-          || name == "shr"
-          || name == "shl") {
-        def_arg = ResolvedCallArg(expr_id: 0, ty: env.arena.never, label: #none, span: sig.span);
-        a0 = args[0] else #outOfBounds -> def_arg;
-        a1 = args[1] else #outOfBounds -> def_arg;
-        match extract_int_domain(env.arena, a0.ty) {
-          #none -> (env, sig.ret_ty),
-          da -> match extract_int_domain(env.arena, a1.ty) {
-            #none -> (env, sig.ret_ty),
-            db -> {
-              iv_opt: Interval | #none = if name == "min" { iv_min(da.interval, db.interval) } else if name
-                == "max" { iv_max(da.interval, db.interval) } else if name == "bitOr" {
-                nonneg_bitor_interval(da.interval, db.interval)
-              } else if name == "bitAnd" { bitand_interval(da.interval, db.interval) } else if name == "shr" {
-                shr_interval(da.interval, db.interval)
-              } else { shl_interval(da.interval, db.interval) };
-              match iv_opt {
-                #none -> (env, sig.ret_ty),
-                iv -> {
-                  r = arena_int_interval(env.arena, iv);
-                  (env with { arena = r.arena }, r.id)
-                },
-              }
-            },
-          },
-        }
-      } else { (env, sig.ret_ty) },
+      },
     }
   }
 }

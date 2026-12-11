@@ -1,4 +1,4 @@
-//! Structured fail-closed [FfiViolation] diagnostics and verified [RepairOption] synthesis.
+//! Structured fail-closed [FfiViolation] diagnostics and verified `RepairOption` synthesis.
 //!
 //! Mirrors: crates/zed-check/src/ffi/diag.rs
 
@@ -145,7 +145,7 @@ local diag_secret_leak(info: FfiSecretLeakInfo) -> DiagDoc {
   }
 }
 
-/// Renders [v] as a structured [DiagDoc] with verified repairs.
+/// Renders [v] as a structured `DiagDoc` with verified repairs.
 ffi_violation_to_diag(v: FfiViolation) -> DiagDoc = match v {
   #unrepresentableType(info) -> diag_unrepresentable(info),
   #missingLostAtom(info) -> diag_missing_lost(info),

@@ -45,7 +45,7 @@ import syntax.ast.expr_ops.{CallArg, ElseArm, MatchArm};
 
 import syntax.ast.ids.{ExprId};
 
-/// Pushes call argument evaluation or pun steps onto [st.stack] in reverse order.
+/// Pushes call argument evaluation or pun steps onto `st.stack` in reverse order.
 ///
 /// ## Params
 /// - [st]: Evaluator state.

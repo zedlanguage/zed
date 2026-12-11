@@ -38,7 +38,7 @@ E_UNKNOWN_FIELD = "E_UNKNOWN_FIELD";
 /// - [context]: Plain-English context label.
 ///
 /// ## Returns
-/// Structured [DiagDoc].
+/// Structured `DiagDoc`.
 type_mismatch_diag(
   arena: TypeArena,
   interner: StringInterner,
@@ -64,7 +64,7 @@ type_mismatch_diag(
 /// - [detail]: Plain-English explanation.
 ///
 /// ## Returns
-/// Structured [DiagDoc].
+/// Structured `DiagDoc`.
 invalid_op_diag(
   arena: TypeArena,
   interner: StringInterner,
@@ -94,7 +94,7 @@ invalid_op_diag(
 /// - [span]: Call source span.
 ///
 /// ## Returns
-/// Structured [DiagDoc].
+/// Structured `DiagDoc`.
 expect_arity_diag(op_name: Utf8String, expected: int, found: int, span: Span) -> DiagDoc {
   msg = "`" ++ op_name ++ "` expects " ++ int_to_dec(expected) ++ " argument(s), found " ++ int_to_dec(found);
   diag_with_primary_label(diag_error(E_ARITY_MISMATCH, span, msg), span, "arity mismatch")

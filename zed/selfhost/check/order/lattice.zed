@@ -104,7 +104,7 @@ seq_order_refine_trivial(f: SeqOrderFact, is_len_le_one: bool) -> SeqOrderFact =
 /// - [key]: Order key identifier.
 ///
 /// ## Returns
-/// Updated [Hasher].
+/// Updated `Hasher`.
 write_order_key(h: Hasher, key: OrderKeyId) -> Hasher = h
   .write_str(key.canonical)
   .write_bytes(key.digest.as_bytes);
@@ -116,7 +116,7 @@ write_order_key(h: Hasher, key: OrderKeyId) -> Hasher = h
 /// - [fact]: Order fact.
 ///
 /// ## Returns
-/// Updated [Hasher].
+/// Updated `Hasher`.
 write_order_fact(h: Hasher, fact: SeqOrderFact) -> Hasher = match fact {
   #trivial -> h.write_u8(0),
   #unknown -> h.write_u8(1),

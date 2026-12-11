@@ -87,7 +87,7 @@ struct ErasedUnitReport {
 /// Returns `true` iff zero `@erased` violations were detected.
 erased_report_is_ok(rep: ErasedUnitReport) -> bool = rep.refusals.len == 0;
 
-/// Renders all refusals in [rep] as structured [DiagDoc] values.
+/// Renders all refusals in [rep] as structured `DiagDoc` values.
 erased_report_diagnostics(rep: ErasedUnitReport) -> [DiagDoc] = loop i {
   initial .acc: [DiagDoc] = [];
   while i < rep.refusals.len;

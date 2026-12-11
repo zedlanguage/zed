@@ -50,7 +50,7 @@ local strip_float_suffix(raw: Utf8String) -> Utf8String {
   } else { raw }
 }
 
-/// Parses a surface float/decimal literal as an exact [Rat] without lossy `f64` pre-rounding.
+/// Parses a surface float/decimal literal as an exact `Rat` without lossy `f64` pre-rounding.
 parse_decimal_rat(raw: Utf8String) -> Rat | #none {
   body = strip_float_suffix(raw);
   n = body.byte_len;

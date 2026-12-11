@@ -1,0 +1,276 @@
+//! Post-effect, physical-unit, affine-delta, and tensor-shape AD verification pass executed during facet
+//! checking (`R6-02a` & `R6-02b`).
+//!
+//! Mirrors: crates/zed-check/src/ad/wire_post.rs
+
+import check.ad.check.{E_AD_IMPURE_CALLEE};
+
+import check.ad.units.{AdShape, check_jvp_shapes, check_jvp_units};
+
+import check.ad.wire_post_linalg.{
+  DeclParamTypes,
+  extract_expr_shape,
+  harvest_linalg_layouts,
+  harvest_linalg_shapes,
+  index_decl_param_types,
+};
+
+import check.ad.wire_types.{AdCallPlan, LinalgAdUnitData, ad_kind_name};
+
+import check.effects.types.{EffectTable, et_def_effects};
+
+import check.s5a_core.bridge.{extract_single_str_arg};
+
+import check.s5a_core.types_aux.{QuantityType, UnitCheckEnv};
+
+import check.s5a_core.types_ops.{quantity_strict};
+
+import diag.bag.{DiagBag, diag_bag_push};
+
+import diag.model.{DiagDoc, diag_error};
+
+import domains.units.expand.{reg_resolve_text};
+
+import domains.units.ext_intern as u_intern;
+
+import intern.interner.{StringInterner, interner_intern, interner_resolve};
+
+import resolve.lookup.{ResolvedUnit};
+
+import resolve.lookup_tables.{lookup_expr_resolution};
+
+import syntax.ast.{AstArena, arena_expr};
+
+import syntax.ast.ids as ast_ids;
+
+import syntax.ast.ids.{DeclId, ExprId};
+
+import syntax.ast.side.{arena_type_facets};
+
+/// Local alias for AST `TypeId`.
+local type AstTypeId = ast_ids.TypeId;
+
+/// Resolves unit text [txt] inside [uenv], returning `(updated_uenv, QuantityType | #none)`.
+local resolve_strict_qty(uenv: UnitCheckEnv, txt: Utf8String) -> (
+  UnitCheckEnv,
+  QuantityType | #none,
+) = match reg_resolve_text(uenv.registry, txt, u_intern.interner_new()) {
+  #ok(reg: r1, interner: _, unit: u) -> (UnitCheckEnv(registry: r1), quantity_strict(#f64, u, #written)),
+  _ -> (uenv, #none),
+};
+
+/// Resolves a `units("...")` or `assumedUnits("...")` quantity on AST type [tid].
+local extract_type_qty(ast: AstArena, uenv0: UnitCheckEnv, it: StringInterner, tid: AstTypeId) -> (
+  UnitCheckEnv,
+  QuantityType | #none,
+) = match arena_type_facets(ast, tid) {
+  #none -> (uenv0, #none),
+  fs -> {
+    st = loop i {
+      initial .ue = uenv0;
+      initial .hit: QuantityType | #none = #none;
+      while i < fs.len && hit is #none;
+      (u2, h2) = match fs[i] {
+        #outOfBounds -> (ue, #none),
+        f -> {
+          is_u = match interner_resolve(it, f.facet) { "units" -> true, "assumedUnits" -> true, _ -> false };
+          if !is_u { (ue, #none) } else {
+            match extract_single_str_arg(ast, f.args, it) {
+              #none -> (ue, #none),
+              txt -> resolve_strict_qty(ue, txt),
+            }
+          }
+        },
+      };
+      ue' = u2;
+      hit' = h2;
+    };
+    (st.ue, st.hit)
+  },
+};
+
+/// Resolves a quantity attached to expression [eid] or its resolved parameter/binding declaration.
+local extract_expr_qty(
+  ast: AstArena,
+  resolved: ResolvedUnit,
+  param_map: Map(int, DeclParamTypes),
+  uenv0: UnitCheckEnv,
+  it: StringInterner,
+  eid: ExprId,
+) -> (UnitCheckEnv, QuantityType | #none) {
+  (u1, direct) = match arena_expr(ast, eid) {
+    #withFacet(wf) -> {
+      is_u = match interner_resolve(it, wf.facet) { "units" -> true, "assumedUnits" -> true, _ -> false };
+      if !is_u { (uenv0, #none) } else {
+        match extract_single_str_arg(ast, wf.args, it) {
+          #none -> (uenv0, #none),
+          txt -> resolve_strict_qty(uenv0, txt),
+        }
+      }
+    },
+    _ -> (uenv0, #none),
+  };
+  match direct {
+    #none -> match lookup_expr_resolution(resolved.tables, eid) {
+      #resSingle(def_id) -> match param_map.get(def_id.raw) {
+        #notFound -> (u1, #none),
+        dp -> match dp.ret { #none -> (u1, #none), tid -> extract_type_qty(ast, u1, it, tid) },
+      },
+      _ -> (u1, #none),
+    },
+    q -> (u1, q),
+  }
+}
+
+/// Checks physical units and tensor shapes for one applied `jvp` or `hvp` [plan].
+local check_plan_units_and_shapes(
+  ast: AstArena,
+  resolved: ResolvedUnit,
+  param_map: Map(int, DeclParamTypes),
+  uenv_opt: UnitCheckEnv | #none,
+  it: StringInterner,
+  plan: AdCallPlan,
+  diags0: [DiagDoc],
+) -> (UnitCheckEnv | #none, [DiagDoc]) {
+  m = plan.param_tys.len;
+  if plan.arg_exprs.len != 2 * m { (uenv_opt, diags0) } else {
+    (ue1, d1) = match uenv_opt {
+      #none -> (#none, diags0),
+      uenv -> {
+        tparams: [AstTypeId | #none] = match plan.target {
+          #topFunc(fdef) -> match param_map.get(fdef.raw) { #notFound -> [], dp -> dp.params },
+          _ -> [],
+        };
+        qs = loop i {
+          initial .ue = uenv;
+          initial .pu: [QuantityType | #none] = [];
+          initial .tu: [QuantityType | #none] = [];
+          while i < m;
+          pe = plan.arg_exprs[i] else #outOfBounds -> -1;
+          te = plan.arg_exprs[m + i] else #outOfBounds -> -1;
+          (ua, pq0) = extract_expr_qty(ast, resolved, param_map, ue, it, pe);
+          (ub, pq) = match pq0 {
+            #none -> match tparams[i] {
+              #outOfBounds -> (ua, #none),
+              #none -> (ua, #none),
+              tid -> extract_type_qty(ast, ua, it, tid),
+            },
+            q -> (ua, q),
+          };
+          (uc, tq) = extract_expr_qty(ast, resolved, param_map, ub, it, te);
+          ue' = uc;
+          pu' = pu.push(pq);
+          tu' = tu.push(tq);
+        };
+        (ud, ret_u) = match plan.target {
+          #topFunc(fdef) -> match param_map.get(fdef.raw) {
+            #notFound -> (qs.ue, #none),
+            dp -> match dp.ret { #none -> (qs.ue, #none), tid -> extract_type_qty(ast, qs.ue, it, tid) },
+          },
+          _ -> (qs.ue, #none),
+        };
+        d_u = match check_jvp_units(ud, #strictSameUnit, qs.pu, qs.tu, ret_u, plan.span) {
+          #ok(_) -> diags0,
+          #err(doc) -> diags0.push(doc),
+        };
+        (ud, d_u)
+      },
+    };
+    shs = loop i {
+      initial .ps: [AdShape | #none] = [];
+      initial .ts: [AdShape | #none] = [];
+      while i < m;
+      pe = plan.arg_exprs[i] else #outOfBounds -> -1;
+      te = plan.arg_exprs[m + i] else #outOfBounds -> -1;
+      ps' = ps.push(extract_expr_shape(ast, resolved, param_map, it, pe));
+      ts' = ts.push(extract_expr_shape(ast, resolved, param_map, it, te));
+    };
+    d2 = match check_jvp_shapes(shs.ps, shs.ts, #none, plan.span) { #ok(_) -> d1, #err(doc) -> d1.push(doc) };
+    (ue1, d2)
+  }
+}
+
+/// Runs post-effect (`E_AD_IMPURE_CALLEE`), physical-unit & affine-delta (`E_AD_UNIT_MISMATCH`), and
+/// tensor-shape (`E_AD_SHAPE_MISMATCH`) checks over every recorded [AdCallPlan].
+///
+/// ## Params
+/// - [linalg_ad]: Unit [LinalgAdUnitData].
+/// - [effects]: Unit `EffectTable`.
+/// - [diags]: Accumulating `DiagBag`.
+/// - [ast]: Parsed `AstArena`.
+/// - [top_decls]: Top-level declarations.
+/// - [resolved]: Resolved compilation unit.
+/// - [unit_env]: Optional `UnitCheckEnv`.
+/// - [interner]: Active `StringInterner`.
+///
+/// ## Returns
+/// Triple `(updated_linalg_ad, updated_diags, updated_interner)`.
+check_unit_ad_post_facets(
+  linalg_ad: LinalgAdUnitData,
+  effects: EffectTable,
+  diags: DiagBag,
+  ast: AstArena,
+  top_decls: [DeclId],
+  resolved: ResolvedUnit,
+  unit_env: UnitCheckEnv | #none,
+  interner: StringInterner,
+) -> (LinalgAdUnitData, DiagBag, StringInterner) = if linalg_ad.ad_calls.len == 0 {
+  (linalg_ad, diags, interner)
+} else {
+  (it1, nd_sym) = interner_intern(interner, "notDifferentiable");
+  la1 = LinalgAdUnitData(
+    trusted_prelude_start: linalg_ad.trusted_prelude_start,
+    linalg_atoms: linalg_ad.linalg_atoms,
+    linalg_call_sites: linalg_ad.linalg_call_sites,
+    ad_calls: linalg_ad.ad_calls,
+    not_diff_sym: nd_sym,
+  );
+  param_map = index_decl_param_types(ast, top_decls, resolved);
+  ks = la1.ad_calls.keys();
+  st = loop i {
+    initial .ue = unit_env;
+    initial .ds: [DiagDoc] = [];
+    while i < ks.len;
+    cid = ks[i] else #outOfBounds -> -1;
+    (ue2, ds2) = match la1.ad_calls.get(cid) {
+      #notFound -> (ue, ds),
+      plan -> {
+        ds1 = match plan.target {
+          #topFunc(def_id) -> {
+            eff = et_def_effects(effects, def_id);
+            if eff.reads_external || eff.writes_external {
+              r_s = if eff.reads_external then "true" else "false";
+              w_s = if eff.writes_external then "true" else "false";
+              msg = "cannot apply `"
+                ++ ad_kind_name(plan.kind)
+                ++ "` to effectful function (readsExternal="
+                ++ r_s
+                ++ ", writesExternal="
+                ++ w_s
+                ++ ")";
+              ds.push(diag_error(E_AD_IMPURE_CALLEE, plan.span, msg))
+            } else { ds }
+          },
+          _ -> ds,
+        };
+        if (plan.kind is #jvp || plan.kind is #hvp) && plan.mode is #applied {
+          check_plan_units_and_shapes(ast, resolved, param_map, ue, it1, plan, ds1)
+        } else { (ue, ds1) }
+      },
+    };
+    ue' = ue2;
+    ds' = ds2;
+  };
+  d_end = loop i {
+    initial .dg = diags;
+    while i < st.ds.len;
+    dg' = match st.ds[i] { #outOfBounds -> dg, doc -> diag_bag_push(dg, doc) };
+  }.dg;
+  (la1, d_end, it1)
+};
+
+/// Touch helper exporting `harvest_linalg_shapes` and `harvest_linalg_layouts` transitively.
+ad_wire_post_harvest_touch() -> int {
+  _ = (harvest_linalg_shapes, harvest_linalg_layouts);
+  1
+}

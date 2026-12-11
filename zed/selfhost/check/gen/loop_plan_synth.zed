@@ -113,7 +113,8 @@ collect_all_gen_var_types(env: CheckEnv, gen_tbl: GenTable, inputs: CheckInputs,
             #none -> parts,
             uty -> {
               cur = parts.get(gv.raw) else #notFound -> et;
-              parts.set(gv.raw, cur.push(uty))
+              p0 = parts.set(gv.raw, et);
+              p0.set(gv.raw, cur.push(uty))
             },
           };
           (e1, p1)

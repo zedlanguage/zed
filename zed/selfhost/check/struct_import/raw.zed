@@ -1,4 +1,4 @@
-//! Iterative bottom-up `StructField::Import` raw-field expansion keyed by lexical resolver [DefId].
+//! Iterative bottom-up `StructField::Import` raw-field expansion keyed by lexical resolver `DefId`.
 //!
 //! Mirrors: crates/zed-check/src/struct_import/raw.rs
 
@@ -131,7 +131,7 @@ local dedup_raw_fields(raw_fields: [RawStructField]) -> [RawStructField] {
   }
 }
 
-/// Resolves a `StructField::Import` target to its owning [DefId].
+/// Resolves a `StructField::Import` target to its owning `DefId`.
 local resolve_import_target(
   env: TypeEnv,
   resolved_opt: ResolvedUnit | #none,

@@ -116,6 +116,18 @@ push_children_rev(ast: AstArena, eid: ExprId, stk: [ExprId]) -> [ExprId] = match
   },
   #loop(lp) -> stk.push(lp.body),
   #block(blk) -> push_block_rev(ast, blk.stmts, blk.tail, stk),
+  #remap(r) -> {
+    s1 = match r.reducer { #none -> stk, red -> stk.push(red) };
+    s2 = s1.push(r.out_val);
+    s3 = loop {
+      initial i = r.out_keys.len - 1;
+      initial .s = s2;
+      while i >= 0;
+      s' = match r.out_keys[i] { #outOfBounds -> s, lv -> s.push(lv.expr) };
+      i' = i - 1;
+    }.s;
+    s3.push(r.source)
+  },
   _ -> stk,
 };
 

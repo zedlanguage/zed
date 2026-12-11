@@ -141,7 +141,7 @@ local record_frames_field_read(
           #none -> match arena_expr(c.inputs.ast, rf.receiver) {
             #name(lsym) -> loop i {
               initial .h: int | #none = #none;
-              while i < c.loops.len && match h { #none -> true, _ -> false };
+              while i < c.loops.len && h is #none;
               h' = match c.loops[c.loops.len - 1 - i] {
                 #outOfBounds -> #none,
                 fr -> match fr.binding_sym {
@@ -385,7 +385,7 @@ step_expr(
       },
       #call(c) -> {
         c1 = ctx_push_call_args(ctx, id, c.args, owner, depth);
-        is_name = match arena_expr(c1.inputs.ast, c.callee) { #name(_) -> true, _ -> false };
+        is_name = arena_expr(c1.inputs.ast, c.callee) is #name(_);
         match c1.tbl.selected_calls.get(id) {
           #notFound -> ctx_push_expr(c1, c.callee, owner, depth),
           sel -> if is_name {

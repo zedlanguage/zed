@@ -1,0 +1,490 @@
+//! Surface typechecking and fail-closed security/purity verification for in-language `.zed`
+//! `compile(target, static_args...)` expressions (`design/05-02 §3.2, §3.6, §3.7`).
+//!
+//! Mirrors: crates/zed-check/src/rt_compile_wire.rs
+
+import check.effects.types.{EffectTable, et_def_effects, et_lambda_effects};
+
+import check.s3_core.lit_eval.{eval_const_int};
+
+import check.s5a_core.env_ops.{peel_mu_head};
+
+import check.taint.{taint_table_def_summary, taint_table_expr_summary};
+
+import check.taint.lattice_a.{TaintLabelId, taint_lattice_lookup_name, taint_set_is_clean};
+
+import check.taint.sink_flow_a.{TaintTable, taint_summary_has_label, taint_summary_is_clean};
+
+import diag.bag.{DiagBag, diag_bag_push};
+
+import diag.model.{diag_error};
+
+import diag.text_util.{diag_int_dec};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import resolve.lookup.{ResolvedUnit};
+
+import resolve.lookup_tables.{lookup_decl_def, lookup_expr_resolution};
+
+import resolve.model.{DefId};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{AstArena, arena_decl, arena_expr, arena_expr_span};
+
+import syntax.ast.decl_annot.{Annot};
+
+import syntax.ast.expr_ops.{CallArg};
+
+import syntax.ast.ids.{DeclId, ExprId};
+
+import types.arena_ctors.{arena_func};
+
+import types.arena_node.{TypeArena, TypeId, arena_get};
+
+import types.atoms.{without_atoms};
+
+import types.subtype.{is_subtype};
+
+/// Permanent diagnostic code for fail-closed `compile(...)` security, purity, arity, or `StageLimits`
+/// refusals.
+E_RT_COMPILE_REFUSED = "E_RT_COMPILE_REFUSED";
+
+/// Default compile-time / runtime specialization step ceiling (`W = 10^8`).
+DEFAULT_RT_COMPILE_WORK_LIMIT = 100000000;
+
+/// Default compile-time / runtime specialization graph byte ceiling (`M = 64 MiB`).
+DEFAULT_RT_COMPILE_MEM_LIMIT = 67108864;
+
+/// Checked lowering metadata recorded for one surface `compile(...)` expression.
+///
+/// ## Fields
+/// - [target_expr]: Target function expression (`args[0]`).
+/// - [target_def]: Resolved direct top-level function handle if `target_expr` names one.
+/// - [static_args]: Ordered static specialization argument expressions.
+/// - [work_limit_expr]: Optional explicit `workLimit:` argument expression.
+/// - [mem_limit_expr]: Optional explicit `memLimit:` argument expression.
+/// - [remaining_arity]: Surviving parameter count of the returned specialized callable handle.
+/// - [span]: Source span of the `compile(...)` call expression.
+struct RtCompileSitePlan {
+  target_expr: ExprId,
+  target_def: DefId | #none,
+  static_args: [ExprId],
+  work_limit_expr: ExprId | #none,
+  mem_limit_expr: ExprId | #none,
+  remaining_arity: int,
+  span: Span,
+}
+
+/// Call argument summary passed into [try_check_rt_compile_call].
+///
+/// ## Fields
+/// - [label]: Optional named argument label.
+/// - [ty]: Evaluated argument semantic `TypeId`.
+/// - [span]: Argument source span.
+struct CompileCallArg { label: SymId | #none, ty: TypeId, span: Span }
+
+/// Evaluates `is_subtype(arena, sub, sup)` returning `false` on refusal.
+local sub_ok(arena: TypeArena, sub: TypeId, sup: TypeId) -> bool = match is_subtype(arena, sub.raw, sup.raw) {
+  #ok(b) -> b,
+  #refusal(_) -> false,
+};
+
+/// Appends an `E_RT_COMPILE_REFUSED` diagnostic onto [diags].
+local push_refusal(diags: DiagBag, span: Span, msg: Utf8String) -> DiagBag = diag_bag_push(
+  diags,
+  diag_error(E_RT_COMPILE_REFUSED, span, msg),
+);
+
+/// Validates a `workLimit:` or `memLimit:` integer argument.
+local check_limit_arg(
+  arena: TypeArena,
+  diags: DiagBag,
+  ast: AstArena,
+  interner: StringInterner,
+  label: Utf8String,
+  expr_id: ExprId,
+  arg: CompileCallArg,
+) -> (bool, DiagBag) = if !sub_ok(arena, arg.ty, arena.int_ty) {
+  (false, push_refusal(diags, arg.span, "`compile(..., " ++ label ++ ":)` requires an `int` limit"))
+} else {
+  match eval_const_int(ast, interner, expr_id) {
+    #none -> (true, diags),
+    v -> if v <= 0 {
+      msg = "`compile(..., " ++ label ++ ":)` StageLimits bound must be strictly positive (> 0)";
+      (false, push_refusal(diags, arg.span, msg))
+    } else { (true, diags) },
+  }
+};
+
+/// Partitioned tail arguments of `compile(target, static_args... [, workLimit:, memLimit:])`.
+local struct CompileArgsPartition {
+  static_vals: [CompileCallArg],
+  static_exprs: [ExprId],
+  work_expr: ExprId | #none,
+  mem_expr: ExprId | #none,
+}
+
+/// Splits tail arguments into ordered static specialization arguments and optional `workLimit:`/`memLimit:`.
+local partition_compile_args(
+  arena: TypeArena,
+  diags: DiagBag,
+  ast: AstArena,
+  interner: StringInterner,
+  tail_args: [CompileCallArg],
+  tail_ast: [CallArg],
+) -> (CompileArgsPartition | #none, DiagBag) {
+  def_ca = CompileCallArg(label: #none, ty: arena.never, span: span_synthetic());
+  def_aa = CallArg(label: #none, value: #none, span: span_synthetic());
+  st = loop i {
+    initial .svals: [CompileCallArg] = [];
+    initial .sexprs: [ExprId] = [];
+    initial .wexpr: ExprId | #none = #none;
+    initial .mexpr: ExprId | #none = #none;
+    initial saw_named = false;
+    initial .dg = diags;
+    initial .ok = true;
+    while i < tail_args.len && i < tail_ast.len && ok;
+    arg = tail_args[i] else #outOfBounds -> def_ca;
+    ast_arg = tail_ast[i] else #outOfBounds -> def_aa;
+    match ast_arg.value {
+      #none -> {
+        dg' = push_refusal(dg, arg.span, "`compile(...)` arguments must provide explicit values");
+        ok' = false;
+      },
+      expr_id -> match arg.label {
+        #none -> if saw_named {
+          msg = "pos" ++ "itional static arguments must precede `workLimit:`/`memLimit:`";
+          dg' = push_refusal(dg, arg.span, msg);
+          ok' = false;
+        } else {
+          svals' = svals.push(arg);
+          sexprs' = sexprs.push(expr_id);
+        },
+        lbl -> {
+          saw_named' = true;
+          lname = match interner_resolve(interner, lbl) { #none -> "", s -> s };
+          if lname == "workLimit" && wexpr is #none {
+            (lok, d1) = check_limit_arg(arena, dg, ast, interner, "workLimit", expr_id, arg);
+            dg' = d1;
+            if lok {
+              wexpr' = expr_id;
+            } else {
+              ok' = false;
+            };
+          } else if lname == "memLimit" && mexpr is #none {
+            (lok, d1) = check_limit_arg(arena, dg, ast, interner, "memLimit", expr_id, arg);
+            dg' = d1;
+            if lok {
+              mexpr' = expr_id;
+            } else {
+              ok' = false;
+            };
+          } else {
+            msg = "unknown or duplicate named `compile(...)` option `"
+              ++ lname
+              ++ "`; expected `workLimit:` or `memLimit:`";
+            dg' = push_refusal(dg, arg.span, msg);
+            ok' = false;
+          };
+        },
+      },
+    };
+  };
+  if !st.ok { (#none, st.dg) } else {
+    (
+      CompileArgsPartition(
+        static_vals: st.svals,
+        static_exprs: st.sexprs,
+        work_expr: st.wexpr,
+        mem_expr: st.mexpr,
+      ),
+      st.dg,
+    )
+  }
+}
+
+/// Finishes checking a callable `compile(...)` target `(params, ret)` against tail arguments.
+local check_compile_target_fn(
+  sites: Map(ExprId, RtCompileSitePlan),
+  ar1: TypeArena,
+  diags: DiagBag,
+  ast: AstArena,
+  resolved: ResolvedUnit,
+  interner: StringInterner,
+  call_id: ExprId,
+  target_expr: ExprId,
+  first: CompileCallArg,
+  params: [TypeId],
+  ret: TypeId,
+  tail_args: [CompileCallArg],
+  tail_ast: [CallArg],
+  span: Span,
+) -> (Map(ExprId, RtCompileSitePlan), TypeArena, DiagBag, TypeId) {
+  (part_opt, d1) = partition_compile_args(ar1, diags, ast, interner, tail_args, tail_ast);
+  match part_opt {
+    #none -> (sites, ar1, d1, ar1.never),
+    part -> if part.static_vals.len > params.len {
+      msg = "`compile(...)` received "
+        ++ diag_int_dec(part.static_vals.len)
+        ++ " static argument(s) for a target taking "
+        ++ diag_int_dec(params.len);
+      (sites, ar1, push_refusal(d1, span, msg), ar1.never)
+    } else {
+      d2 = loop i {
+        initial .dg = d1;
+        while i < part.static_vals.len;
+        sa = part.static_vals[i] else #outOfBounds -> first;
+        pt = params[i] else #outOfBounds -> ar1.any;
+        if !sub_ok(ar1, sa.ty, pt) {
+          dg' = diag_bag_push(
+            dg,
+            diag_error("E_TYPE_MISMATCH", sa.span, "`compile(...)` static argument type mismatch"),
+          );
+        };
+      }.dg;
+      tdef: DefId | #none = match lookup_expr_resolution(resolved.tables, target_expr) {
+        #resSingle(d) -> d,
+        _ -> #none,
+      };
+      rem_params = params.slice(part.static_vals.len, params.len);
+      plan = RtCompileSitePlan(
+        target_expr:,
+        target_def: tdef,
+        static_args: part.static_exprs,
+        work_limit_expr: part.work_expr,
+        mem_limit_expr: part.mem_expr,
+        remaining_arity: rem_params.len,
+        span:,
+      );
+      fn_r = arena_func(ar1, rem_params, ret);
+      (sites.set(call_id, plan), fn_r.arena, d2, fn_r.id)
+    },
+  }
+}
+
+/// Checks an in-language `compile(target, static_args... [, workLimit:, memLimit:])` expression.
+try_check_rt_compile_call(
+  sites: Map(ExprId, RtCompileSitePlan),
+  arena: TypeArena,
+  diags: DiagBag,
+  ast: AstArena,
+  resolved: ResolvedUnit,
+  interner: StringInterner,
+  call_id: ExprId,
+  args: [CompileCallArg],
+  span: Span,
+) -> (Map(ExprId, RtCompileSitePlan), TypeArena, DiagBag, TypeId | #none) = match arena_expr(ast, call_id) {
+  #call(c) -> if args.len == 0 {
+    msg = "`compile(...)` requires a pure function or closure as its first argument";
+    (sites, arena, push_refusal(diags, span, msg), arena.never)
+  } else {
+    first = args[0] else #outOfBounds -> CompileCallArg(label: #none, ty: arena.never, span:);
+    if !(first.label is #none) {
+      msg = "`compile(...)` target function must be passed pos" ++ "itionally";
+      (sites, arena, push_refusal(diags, first.span, msg), arena.never)
+    } else {
+      t_opt: ExprId | #none = if c.args.len > 0 {
+        (c.args[0] else #outOfBounds -> CallArg(label: #none, value: #none, span:)).value
+      } else { #none };
+      match t_opt {
+        #none -> (
+          sites,
+          arena,
+          push_refusal(diags, span, "`compile(...)` target argument must have a value"),
+          arena.never,
+        ),
+        target_expr -> {
+          wa = without_atoms(arena, first.ty);
+          ar1 = wa.arena;
+          head = peel_mu_head(ar1, wa.id);
+          match arena_get(ar1, head) {
+            #fnTy(params, ret) -> {
+              (s2, a2, d2, t2) = check_compile_target_fn(
+                sites,
+                ar1,
+                diags,
+                ast,
+                resolved,
+                interner,
+                call_id,
+                target_expr,
+                first,
+                params,
+                ret,
+                args.slice(1, args.len),
+                c.args.slice(1, c.args.len),
+                span,
+              );
+              (s2, a2, d2, t2)
+            },
+            _ -> (
+              sites,
+              ar1,
+              push_refusal(
+                diags,
+                first.span,
+                "`compile(...)` first argument must be a callable function or closure",
+              ),
+              ar1.never,
+            ),
+          }
+        },
+      }
+    }
+  },
+  _ -> (sites, arena, diags, #none),
+};
+
+/// Returns `true` when declaration [raw_id] carries a `@cryptosafe` annotation.
+local decl_has_cryptosafe(ast: AstArena, interner: StringInterner, raw_id: DeclId) -> bool = loop {
+  initial cur = raw_id;
+  initial .hit = false;
+  initial done = false;
+  while !done;
+  match arena_decl(ast, cur) {
+    #annotated(a) -> {
+      found = loop i {
+        initial .h = false;
+        while i < a.annots.len && !h;
+        an = a.annots[i]
+          else #outOfBounds -> Annot(
+            name: SymId(raw: -1),
+            args: [],
+            has_parens: false,
+            span: span_synthetic(),
+          );
+        h' = match interner_resolve(interner, an.name) { #none -> false, n -> n == "cryptosafe" };
+      }.h;
+      if found {
+        hit' = true;
+        done' = true;
+      } else {
+        cur' = a.decl;
+      };
+    },
+    _ -> {
+      done' = true;
+    },
+  };
+}.hit;
+
+/// Checks target purity, `@cryptosafe` exclusion, and capture taint for one `compile(...)` site.
+local check_target_security(
+  effects: EffectTable,
+  taint: TaintTable,
+  crypto_defs: Set(int),
+  secret_label: TaintLabelId | #none,
+  site: RtCompileSitePlan,
+  diags: DiagBag,
+) -> DiagBag = match site.target_def {
+  #none -> {
+    eff = et_lambda_effects(effects, site.target_expr);
+    d1 = if eff.reads_external || eff.writes_external {
+      push_refusal(
+        diags,
+        site.span,
+        "`compile(...)` requires a pure closed closure expression (closure performs external I/O)",
+      )
+    } else { diags };
+    sum = taint_table_expr_summary(taint, site.target_expr);
+    has_sec = !taint_set_is_clean(sum.secret_taint)
+      || match secret_label { #none -> false, lbl -> taint_summary_has_label(sum, taint.lattice, lbl) };
+    if has_sec {
+      push_refusal(d1, site.span, "`compile(...)` refused: target closure captures `#secret` data")
+    } else if !taint_summary_is_clean(sum) {
+      push_refusal(d1, site.span, "`compile(...)` refused: target closure captures `#untrusted` data")
+    } else { d1 }
+  },
+  def_id -> {
+    sum = taint_table_def_summary(taint, def_id);
+    d1 = if crypto_defs.contains(def_id.raw) || sum.in_cryptosafe {
+      push_refusal(diags, site.span, "cannot specialize `@cryptosafe` target function with `compile(...)`")
+    } else { diags };
+    eff = et_def_effects(effects, def_id);
+    d2 = if eff.reads_external || eff.writes_external {
+      push_refusal(
+        d1,
+        site.span,
+        "`compile(...)` requires a pure closed target (target performs external I/O)",
+      )
+    } else { d1 };
+    has_sec = !taint_set_is_clean(sum.secret_taint)
+      || match secret_label { #none -> false, lbl -> taint_summary_has_label(sum, taint.lattice, lbl) };
+    if has_sec {
+      push_refusal(d2, site.span, "`compile(...)` refused: target carries `#secret` taint")
+    } else { d2 }
+  },
+};
+
+/// Fail-closed security and purity verification for every checked `compile(...)` site after effects and taint
+/// summaries settle (`design/05-02 §3.6`).
+check_unit_rt_compile_security(
+  sites: Map(ExprId, RtCompileSitePlan),
+  effects: EffectTable,
+  taint: TaintTable,
+  diags: DiagBag,
+  ast: AstArena,
+  top_decls: [DeclId],
+  resolved: ResolvedUnit,
+  interner: StringInterner,
+) -> DiagBag = if sites.len == 0 { diags } else {
+  crypto_defs = loop i {
+    initial .cs: Set(int) = Set();
+    while i < top_decls.len;
+    raw_id = top_decls[i] else #outOfBounds -> -1;
+    if decl_has_cryptosafe(ast, interner, raw_id) {
+      inner = loop {
+        initial .c = raw_id;
+        initial done = false;
+        while !done;
+        match arena_decl(ast, c) {
+          #annotated(a) -> {
+            c' = a.decl;
+          },
+          _ -> {
+            done' = true;
+          },
+        };
+      }.c;
+      cs' = match lookup_decl_def(resolved.tables, inner) { #none -> cs, d -> cs.insert(d.raw) };
+    };
+  }.cs;
+  secret_label = taint_lattice_lookup_name(taint.lattice, "secret");
+  ks = sites.keys();
+  loop i {
+    initial .dg = diags;
+    while i < ks.len;
+    cid = ks[i] else #outOfBounds -> -1;
+    dg' = match sites.get(cid) {
+      #notFound -> dg,
+      site -> {
+        d1 = if taint_table_expr_summary(taint, cid).in_cryptosafe {
+          push_refusal(
+            dg,
+            site.span,
+            "`compile(...)` is forbidden inside `@cryptosafe` scopes (`design/05-02 §3.6`)",
+          )
+        } else { dg };
+        d2 = check_target_security(effects, taint, crypto_defs, secret_label, site, d1);
+        loop j {
+          initial .da = d2;
+          while j < site.static_args.len;
+          aid = site.static_args[j] else #outOfBounds -> -1;
+          asp = match arena_expr_span(ast, aid) { #none -> site.span, s -> s };
+          sum = taint_table_expr_summary(taint, aid);
+          has_sec = !taint_set_is_clean(sum.secret_taint)
+            || match secret_label { #none -> false, lbl -> taint_summary_has_label(sum, taint.lattice, lbl) };
+          da' = if has_sec {
+            push_refusal(da, asp, "`compile(...)` refused: `#secret` static argument is forbidden")
+          } else if !taint_summary_is_clean(sum) {
+            msg = "`compile(...)` refused: `#untrusted` static argument "
+              ++ "requires `@sanitizer` before specialization";
+            push_refusal(da, asp, msg)
+          } else { da };
+        }.da
+      },
+    };
+  }.dg
+};

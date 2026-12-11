@@ -7,7 +7,7 @@ import check.match_bind.{bind_and_collect_or_sites};
 
 import check.match_or.{check_arm_or_sites, e_type_refusal};
 
-import check.match_pat.{lower_ast_pat};
+import check.match_pat.{lower_ast_pat_with_ty};
 
 import check.match_repairs.{synthesize_non_exhaustive_repairs, synthesize_unreachable_arm_repairs};
 
@@ -151,7 +151,7 @@ local pat_has_or(ast: AstArena, root: PatId) -> bool {
   }.found
 }
 
-/// Synthetic fallback [PatField] for unreachable bounds guards.
+/// Synthetic fallback `PatField` for unreachable bounds guards.
 local dummy_pf() -> PatField = PatField(name: SymId(raw: 0), pat: #none, span: span_synthetic());
 
 /// Initializes [MatchCheckState] after the scrutinee expression has been typed.
@@ -191,7 +191,7 @@ start_match(
   (e1, st)
 }
 
-/// Attaches a list of [RepairOption] entries onto a diagnostic.
+/// Attaches a list of `RepairOption` entries onto a diagnostic.
 local attach_repairs(doc: DiagDoc, reps: [RepairOption], sp: Span) -> DiagDoc = loop i {
   initial .cur = doc;
   while i < reps.len;
@@ -241,7 +241,7 @@ prepare_match_arm(
     so = tracker_snapshot(st.tracker, env.arena);
     (env with { arena = so.arena }, so.snapshot)
   } else { (env, #none) };
-  (e1, pats1, lowered) = lower_ast_pat(e0, ast, resolved, it, st.pats, arm.pat);
+  (e1, pats1, lowered) = lower_ast_pat_with_ty(e0, ast, resolved, it, st.pats, arm.pat, st.scrutinee_ty);
   e2 = check_arm_pat_soundness(e1, ast, it, st.tracker, pats1, lowered, arm.pat);
   has_guard = match arm.guard { #none -> false, _ -> true };
   (e3, tr1, outcome) = match tracker_check_arm(st.tracker, e2.arena, pats1, st.idx, lowered.root, has_guard) {

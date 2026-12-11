@@ -53,7 +53,7 @@ register_top_decls_filtered(ctx: ZirLowerer, top_decls: [DeclId], reach: ElabRea
   main_sym = interner_get(ctx.interner, "main");
   loop i {
     initial .c = ctx;
-    while i < top_decls.len && match c.err { #none -> true, _ -> false };
+    while i < top_decls.len && c.err is #none;
     raw_id = top_decls[i] else #outOfBounds -> -1;
     did = unwrap_annotated(c.ast, raw_id);
     sp = match arena_decl_span(c.ast, did) { #none -> span_synthetic(), s -> s };
@@ -78,7 +78,7 @@ local register_one_top_decl(
     f.params,
     !f.is_local,
     false,
-    match f.ret_ty { #none -> false, _ -> true },
+    f.ret_ty is not #none,
     f.body,
     sp,
     main_sym,
@@ -92,7 +92,7 @@ local register_one_top_decl(
     m.params,
     !m.is_local,
     true,
-    match m.ret_ty { #none -> false, _ -> true },
+    m.ret_ty is not #none,
     m.body,
     sp,
     main_sym,
@@ -178,7 +178,7 @@ local build_func_param_specs(ctx: ZirLowerer, params: [Param], is_method: bool) 
 lower_registered_decls_filtered(ctx: ZirLowerer) -> #ok(ZirLowerer) | #err(ElabError) {
   st = loop i {
     initial .c = ctx;
-    while i < c.func_order.len && match c.err { #none -> true, _ -> false };
+    while i < c.func_order.len && c.err is #none;
     def_id = c.func_order[i] else #outOfBounds -> DefId(raw: -1);
     c' = lower_one_registered_func(c, def_id);
   }.c;

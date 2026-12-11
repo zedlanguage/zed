@@ -30,7 +30,7 @@ struct ColPartition {
   wide: [int],
 }
 
-/// Maps [FloatKind] to index `0..=3`.
+/// Maps `FloatKind` to index `0..=3`.
 local float_kind_idx(kind: FloatKind) -> int = match kind { #f16 -> 0, #bf16 -> 1, #f32 -> 2, #f64 -> 3 };
 
 /// Picks a single canonical atom-discriminant field across [group] at column [pos].

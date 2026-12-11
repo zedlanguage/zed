@@ -179,7 +179,7 @@ step_enter_lambda(
   span: Span,
   work: [LowerStep],
 ) -> (ZirLowerer, [LowerStep]) {
-  has_this = match ctx.this_val { #none -> false, _ -> true };
+  has_this = ctx.this_val is not #none;
   cap_in = CaptureInputs(
     ast: ctx.ast,
     resolved: ctx.resolved,

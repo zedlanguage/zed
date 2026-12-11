@@ -27,7 +27,7 @@ e_remap_collision() -> Utf8String = "E_REMAP_COLLISION";
 /// Stable diagnostic code: remap key map refused outside the fixed injectivity catalog.
 e_remap_unproved_injective() -> Utf8String = "E_REMAP_UNPROVED_INJECTIVE";
 
-/// Returns the plain-English surface name for a [CatalogEntry].
+/// Returns the plain-English surface name for a `CatalogEntry`.
 catalog_entry_name(entry: CatalogEntry) -> Utf8String = match entry {
   #identity -> "identity or tagged injection",
   #tuplePermute -> "tuple permutation or re-association",
@@ -44,7 +44,7 @@ catalog_entry_name(entry: CatalogEntry) -> Utf8String = match entry {
 /// Worklist item for iterative [format_witness_val].
 local type FmtWitStep = #fwVal(WitnessVal) | #fwLit(Utf8String);
 
-/// Formats a [WitnessVal] in canonical surface Zed syntax iteratively (zero native recursion).
+/// Formats a `WitnessVal` in canonical surface Zed syntax iteratively (zero native recursion).
 format_witness_val(val: WitnessVal, it: StringInterner) -> Utf8String {
   empty_fw: [FmtWitStep] = [];
   loop {
@@ -142,7 +142,7 @@ local closed_repair_menu(
   },
 };
 
-/// Builds a 4-part collision [DiagDoc] with concrete witness pair, derivation, and closed repair menu.
+/// Builds a 4-part collision `DiagDoc` with concrete witness pair, derivation, and closed repair menu.
 build_collision_diag_for_key(
   span: Span,
   col: CollisionCounterexample,
@@ -192,7 +192,7 @@ build_collision_diag_for_key(
   )
 }
 
-/// Builds a 4-part collision [DiagDoc] defaulting the key label to `"k"`.
+/// Builds a 4-part collision `DiagDoc` defaulting the key label to `"k"`.
 build_collision_diag(
   span: Span,
   col: CollisionCounterexample,
@@ -200,7 +200,7 @@ build_collision_diag(
   source: Utf8String | #none,
 ) -> DiagDoc = build_collision_diag_for_key(span, col, it, source, "k");
 
-/// Builds a 4-part deterministic refusal [DiagDoc] without claiming a false collision.
+/// Builds a 4-part deterministic refusal `DiagDoc` without claiming a false collision.
 build_refusal_diag_for_key(
   span: Span,
   refusal: InjectivityRefusal,
@@ -241,7 +241,7 @@ build_refusal_diag_for_key(
   )
 }
 
-/// Builds a 4-part deterministic refusal [DiagDoc] defaulting the key label to `"k"`.
+/// Builds a 4-part deterministic refusal `DiagDoc` defaulting the key label to `"k"`.
 build_refusal_diag(
   span: Span,
   refusal: InjectivityRefusal,

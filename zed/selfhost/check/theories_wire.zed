@@ -1,0 +1,348 @@
+//! Production wiring of algebraic `@theory`/`@model` conformance checking, `#chain` equational/ordered
+//! derivation verification, and `@decides` metadata extraction (`design/04-01 §8`, `design/04-06 §4`).
+//!
+//! Includes a strict `$O(1)` zero-allocation fast path when a compilation unit contains none of `theory`,
+//! `model`, `chain`, `decides`, or `reflect`.
+//!
+//! Mirrors: crates/zed-check/src/theories_wire.rs
+
+import check.theories.error.{theory_error_to_diag};
+
+import check.theories.model.{TheoryDecl, TheoryEvidenceGrade, TheoryLaw, TheoryOpSpec};
+
+import check.theories.registry.{theory_registry_interface_digest, theory_registry_register_batch};
+
+import check.theories_wire.chain_parse.{check_unit_chains_and_reflects, expr_has_chain_or_reflect};
+
+import check.theories_wire.lower.{
+  ast_expr_to_theory_expr,
+  classify_theory_law_kind,
+  peel_implication_premises,
+};
+
+import check.theories_wire.models.{check_unit_models};
+
+import check.theories_wire.types.{
+  TheoriesWireSummary,
+  WiredDecidesDecl,
+  WiredDecidesStrategy,
+  extract_string_text,
+  find_arg,
+  find_named_arg,
+  lower_op_arrows,
+  peel_decl_annots,
+  theories_wire_summary_new,
+};
+
+import diag.bag.{DiagBag, diag_bag_push};
+
+import intern.interner.{StringInterner, SymId, interner_get, interner_resolve};
+
+import resolve.model.{DefId};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{AstArena, arena_decl, arena_decl_span, arena_expr};
+
+import syntax.ast.decl_annot.{Annot};
+
+import syntax.ast.decl_item.{InterfaceMember, TypeParamDecl};
+
+import syntax.ast.expr_ops.{Param};
+
+import syntax.ast.ids.{DeclId};
+
+import types.arena_node.{TypeArena};
+
+/// Lowers one `@theory` `interface` declaration into a `(TheoryDecl, base_import_names)` pair.
+local lower_theory_interface(
+  ast: AstArena,
+  arena: TypeArena,
+  name: SymId,
+  type_params: [SymId],
+  members: [InterfaceMember],
+  span: Span,
+  zero_arity_ops: Set(int),
+  interner: StringInterner,
+) -> (TheoryDecl, [SymId], Set(int)) {
+  p1 = loop i {
+    initial .bases: [SymId] = [];
+    initial .ops: [TheoryOpSpec] = [];
+    initial .zeros = zero_arity_ops;
+    while i < members.len;
+    (b2, o2, z2) = match members[i] {
+      #outOfBounds -> (bases, ops, zeros),
+      m -> match m {
+        #import(mi) -> if mi.path.len == 1 {
+          (bases.push(mi.path[0] else #outOfBounds -> SymId(raw: -1)), ops, zeros)
+        } else { (bases, ops, zeros) },
+        #field(mf) -> {
+          (arity, arrows) = lower_op_arrows(ast, arena, mf.ty);
+          zn = if arity == 0 then zeros.insert(mf.name.raw) else zeros;
+          spec = TheoryOpSpec(name: mf.name, arity:, arrows:, referenced_ops: [], span: mf.span);
+          (bases, ops.push(spec), zn)
+        },
+        #law(_) -> (bases, ops, zeros),
+      },
+    };
+    bases' = b2;
+    ops' = o2;
+    zeros' = z2;
+  };
+  def_p = Param(name: SymId(raw: -1), ty: #none, default: #none, span: span_synthetic());
+  laws = loop i {
+    initial .ls: [TheoryLaw] = [];
+    while i < members.len;
+    ls' = match members[i] {
+      #outOfBounds -> ls,
+      m -> match m {
+        #law(ml) -> match ast_expr_to_theory_expr(ast, ml.body, p1.zeros, interner) {
+          #none -> ls,
+          expr -> {
+            binders = loop j {
+              initial .bs: [SymId] = [];
+              while j < ml.params.len;
+              bs' = bs.push((ml.params[j] else #outOfBounds -> def_p).name);
+            }.bs;
+            (premises, conclusion) = peel_implication_premises(expr);
+            kind = classify_theory_law_kind(binders, premises, conclusion);
+            ls.push(TheoryLaw(name: ml.name, kind:, binders:, premises:, conclusion:, span: ml.span))
+          },
+        },
+        _ -> ls,
+      },
+    };
+  }.ls;
+  decl = TheoryDecl(name:, type_params:, imports: [], ops: p1.ops, erased_predicates: [], laws:, span:);
+  (decl, p1.bases, p1.zeros)
+}
+
+/// Collects and registers all `@theory` interfaces in [top_decls] into [summary].
+local collect_and_register_theories(
+  summary: TheoriesWireSummary,
+  arena: TypeArena,
+  diags: DiagBag,
+  ast: AstArena,
+  top_decls: [DeclId],
+  interner: StringInterner,
+) -> (TheoriesWireSummary, DiagBag, Set(int)) {
+  def_tp = TypeParamDecl(name: SymId(raw: -1), span: span_synthetic());
+  coll = loop i {
+    initial .batch: [(TheoryDecl, [SymId])] = [];
+    initial .zeros: Set(int) = Set();
+    while i < top_decls.len;
+    raw_id = top_decls[i] else #outOfBounds -> -1;
+    (annots, inner_id) = peel_decl_annots(ast, raw_id);
+    is_theory = loop j {
+      initial .hit = false;
+      while j < annots.len && !hit;
+      a = annots[j]
+        else #outOfBounds -> Annot(name: SymId(raw: -1), args: [], has_parens: false, span: span_synthetic());
+      hit' = match interner_resolve(interner, a.name) { #none -> false, n -> n == "theory" };
+    }.hit;
+    if is_theory {
+      (b2, z2) = match arena_decl(ast, inner_id) {
+        #interface(id) -> {
+          sp = match arena_decl_span(ast, inner_id) { #none -> span_synthetic(), s -> s };
+          tps = loop k {
+            initial .ts: [SymId] = [];
+            while k < id.type_params.len;
+            ts' = ts.push((id.type_params[k] else #outOfBounds -> def_tp).name);
+          }.ts;
+          (td, bases, zn) = lower_theory_interface(ast, arena, id.name, tps, id.members, sp, zeros, interner);
+          (batch.push((td, bases)), zn)
+        },
+        _ -> (batch, zeros),
+      };
+      batch' = b2;
+      zeros' = z2;
+    };
+  };
+  if coll.batch.len == 0 { (summary, diags, coll.zeros) } else {
+    (reg2, res) = theory_registry_register_batch(summary.registry, coll.batch, arena, interner);
+    sum1 = summary with { registry = reg2 };
+    match res {
+      #ok(ids) -> {
+        ts = loop i {
+          initial .out = sum1.theories;
+          while i < coll.batch.len && i < ids.len;
+          out' = match coll.batch[i] {
+            #outOfBounds -> out,
+            pr -> match ids[i] {
+              #outOfBounds -> out,
+              tid -> match theory_registry_interface_digest(reg2, tid) {
+                #none -> out,
+                dig -> out.push((pr[0].name, tid, dig)),
+              },
+            },
+          };
+        }.out;
+        (sum1 with { theories = ts }, diags, coll.zeros)
+      },
+      #err(errs) -> {
+        d2 = loop i {
+          initial .bag = diags;
+          while i < errs.len;
+          bag' = match errs[i] { #outOfBounds -> bag, e -> diag_bag_push(bag, theory_error_to_diag(e)) };
+        }.bag;
+        (sum1, d2, coll.zeros)
+      },
+    }
+  }
+}
+
+/// Collects ambient proved `law` declarations (excluding `#chain`/`#reflect` laws) from [top_decls].
+local collect_ambient_proved_laws(
+  ast: AstArena,
+  top_decls: [DeclId],
+  zero_arity_ops: Set(int),
+  interner: StringInterner,
+) -> [(TheoryLaw, TheoryEvidenceGrade)] {
+  def_p = Param(name: SymId(raw: -1), ty: #none, default: #none, span: span_synthetic());
+  loop i {
+    initial .out: [(TheoryLaw, TheoryEvidenceGrade)] = [];
+    while i < top_decls.len;
+    raw_id = top_decls[i] else #outOfBounds -> -1;
+    (_, inner_id) = peel_decl_annots(ast, raw_id);
+    out' = match arena_decl(ast, inner_id) {
+      #law(lw) -> {
+        skip = match lw.proof_expr { #none -> false, p -> expr_has_chain_or_reflect(ast, p, interner) };
+        if skip { out } else {
+          sp = match arena_decl_span(ast, inner_id) { #none -> span_synthetic(), s -> s };
+          match ast_expr_to_theory_expr(ast, lw.body, zero_arity_ops, interner) {
+            #none -> out,
+            expr -> {
+              binders = loop j {
+                initial .bs: [SymId] = [];
+                while j < lw.params.len;
+                bs' = bs.push((lw.params[j] else #outOfBounds -> def_p).name);
+              }.bs;
+              (premises, conclusion) = peel_implication_premises(expr);
+              item = TheoryLaw(name: lw.name, kind: #custom, binders:, premises:, conclusion:, span: sp);
+              out.push((item, #proved))
+            },
+          }
+        }
+      },
+      _ -> out,
+    };
+  }.out
+}
+
+/// Extracts `@decides(...)` normalizer declarations from [top_decls] into [summary].
+local collect_decides_decls(
+  summary: TheoriesWireSummary,
+  ast: AstArena,
+  top_decls: [DeclId],
+  decl_defs: Map(DeclId, DefId),
+  interner: StringInterner,
+) -> TheoriesWireSummary = loop i {
+  initial .sum = summary;
+  while i < top_decls.len;
+  raw_id = top_decls[i] else #outOfBounds -> -1;
+  (annots, inner_id) = peel_decl_annots(ast, raw_id);
+  dec_an: Annot | #none = loop j {
+    initial .hit: Annot | #none = #none;
+    while j < annots.len && match hit { #none -> true, _ -> false };
+    a = annots[j]
+      else #outOfBounds -> Annot(name: SymId(raw: -1), args: [], has_parens: false, span: span_synthetic());
+    if match interner_resolve(interner, a.name) { #none -> false, n -> n == "decides" } {
+      hit' = a;
+    };
+  }.hit;
+  sum' = match dec_an {
+    #none -> sum,
+    annot -> match arena_decl(ast, inner_id) {
+      #function(f) -> {
+        def_opt: DefId | #none = match decl_defs.get(inner_id) {
+          #notFound -> decl_defs.get(raw_id) else #notFound -> #none,
+          d -> d,
+        };
+        match def_opt {
+          #none -> sum,
+          def_id -> {
+            theory_name = match find_arg(annot.args, interner, "theory", 0) {
+              #none -> "",
+              e -> match extract_string_text(ast, e, interner) { #none -> "", s -> s },
+            };
+            strategy: WiredDecidesStrategy = match find_named_arg(annot.args, interner, "strategy") {
+              #none -> #polyEq,
+              se -> match arena_expr(ast, se) {
+                #atom(s) -> match interner_resolve(interner, s) {
+                  "monoid_flatten" -> #monoidFlatten,
+                  "comm_monoid_sort" -> #commMonoidSort,
+                  _ -> #polyEq,
+                },
+                _ -> #polyEq,
+              },
+            };
+            op_name: Utf8String | #none = match find_named_arg(annot.args, interner, "op") {
+              #none -> #none,
+              oe -> extract_string_text(ast, oe, interner),
+            };
+            identity_name: Utf8String | #none = match find_named_arg(annot.args, interner, "identity") {
+              #none -> #none,
+              ie -> extract_string_text(ast, ie, interner),
+            };
+            dd = WiredDecidesDecl(
+              def_id:,
+              name: f.name,
+              theory_name:,
+              strategy:,
+              op_name:,
+              identity_name:,
+              span: annot.span,
+            );
+            sum with { decides_decls = sum.decides_decls.push(dd) }
+          },
+        }
+      },
+      _ -> sum,
+    },
+  };
+}.sum;
+
+/// Runs algebraic `@theory` registration, `@model` conformance checking, `#chain` derivation verification,
+/// and `@decides`/`#reflect` collection over a checked unit, returning `(summary | #none, updated_diags)`.
+///
+/// Executes an `$O(1)` zero-allocation fast path when none of `theory`, `model`, `chain`, `decides`, or
+/// `reflect` are interned in [interner].
+///
+/// ## Params
+/// - [arena]: Semantic `TypeArena`.
+/// - [diags]: Accumulating `DiagBag`.
+/// - [ast]: Parsed `AstArena`.
+/// - [top_decls]: Top-level declaration handles.
+/// - [decl_defs]: Map from `DeclId` to `DefId`.
+/// - [interner]: Shared `StringInterner`.
+///
+/// ## Returns
+/// Pair `(TheoriesWireSummary | #none, DiagBag)`.
+check_unit_theories(
+  arena: TypeArena,
+  diags: DiagBag,
+  ast: AstArena,
+  top_decls: [DeclId],
+  decl_defs: Map(DeclId, DefId),
+  interner: StringInterner,
+) -> (TheoriesWireSummary | #none, DiagBag) {
+  none_present = match interner_get(interner, "theory") { #none -> true, _ -> false }
+    && match interner_get(interner, "model") { #none -> true, _ -> false }
+    && match interner_get(interner, "chain") { #none -> true, _ -> false }
+    && match interner_get(interner, "decides") { #none -> true, _ -> false }
+    && match interner_get(interner, "reflect") { #none -> true, _ -> false };
+  if none_present { (#none, diags) } else {
+    s0 = theories_wire_summary_new();
+    (s1, d1, zeros) = collect_and_register_theories(s0, arena, diags, ast, top_decls, interner);
+    ambient = collect_ambient_proved_laws(ast, top_decls, zeros, interner);
+    (s2, d2) = check_unit_models(s1, arena, d1, ast, top_decls, zeros, interner);
+    (s3, d3) = check_unit_chains_and_reflects(s2, d2, ast, top_decls, zeros, ambient, interner);
+    s4 = collect_decides_decls(s3, ast, top_decls, decl_defs, interner);
+    non_empty = s4.theories.len > 0
+      || s4.models.len > 0
+      || s4.chains.len > 0
+      || s4.decides_decls.len > 0
+      || s4.reflect_goals.len > 0;
+    (if non_empty then s4 else #none, d3)
+  }
+}

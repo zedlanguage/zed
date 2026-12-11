@@ -11,7 +11,7 @@ import check.taint.param_flow.{make_param_sink_violation, map_sink_call_arg_slot
 
 import check.taint.param_mask.{ParamMask, param_mask_contains};
 
-import check.taint.sink_flow.{TaintBuilder, taint_builder_node};
+import check.taint.sink_flow.{TaintBuilder, cur_call_indirect_perm, taint_builder_node};
 
 import check.taint.sink_flow_a.{CallableMeta, sentinel_param_taint_info};
 
@@ -55,7 +55,8 @@ method_receiver_sentinel_sym() -> SymId = SymId(raw: -1);
 is_method_meta(meta: CallableMeta) -> bool = meta.params.len > 0
   && (meta.params[0] else #outOfBounds -> sentinel_param_taint_info()).name.raw == -1;
 
-/// Maps argument label sequence [labels] onto [meta]'s parameter slots in `$O(|\text{labels}|)$`.
+/// Maps argument label sequence [labels] onto [meta]'s parameter slots in `$O(|\text{labels}|)$`
+/// (named-before-positional for functions, methods, and lambdas under universal calls).
 ///
 /// ## Params
 /// - [meta]: Callee metadata.
@@ -65,60 +66,51 @@ is_method_meta(meta: CallableMeta) -> bool = meta.params.len > 0
 /// ## Returns
 /// Mapped parameter index per argument.
 map_labels_to_meta_indices(meta: CallableMeta, labels: [SymId | #none], param_offset: int) -> [int] {
-  is_lam = match meta.key { #lambdaKey(_) -> true, _ -> false };
-  if is_lam {
-    loop pos {
-      initial .out: [int] = [];
-      while pos < labels.len;
-      out' = out.push(param_offset + pos);
-    }.out
-  } else {
-    slot_cap = max(meta.params.len, labels.len + param_offset);
-    a0 = loop i {
-      initial .arr: [bool] = [];
-      while i < slot_cap;
-      arr' = arr.push(i < param_offset);
-    }.arr;
-    pass1 = loop pos {
-      initial .assigned = a0;
-      initial .out: [int] = [];
-      while pos < labels.len;
-      lbl_opt = labels[pos] else #outOfBounds -> #none;
-      (slot, na) = match lbl_opt {
-        #none -> (-1, assigned),
-        lbl -> match meta.param_name_to_idx.get(lbl.raw) {
-          #notFound -> (-1, assigned),
-          idx -> if idx >= param_offset {
-            a2 = if idx < assigned.len then (assigned.set(idx, true) else #outOfBounds -> []) else assigned;
-            (idx, a2)
-          } else { (-1, assigned) },
-        },
-      };
-      assigned' = na;
-      out' = out.push(slot);
+  slot_cap = max(meta.params.len, labels.len + param_offset);
+  a0 = loop i {
+    initial .arr: [bool] = [];
+    while i < slot_cap;
+    arr' = arr.push(i < param_offset);
+  }.arr;
+  pass1 = loop pos {
+    initial .assigned = a0;
+    initial .out: [int] = [];
+    while pos < labels.len;
+    lbl_opt = labels[pos] else #outOfBounds -> #none;
+    (slot, na) = match lbl_opt {
+      #none -> (-1, assigned),
+      lbl -> match meta.param_name_to_idx.get(lbl.raw) {
+        #notFound -> (-1, assigned),
+        idx -> if idx >= param_offset {
+          a2 = if idx < assigned.len then (assigned.set(idx, true) else #outOfBounds -> []) else assigned;
+          (idx, a2)
+        } else { (-1, assigned) },
+      },
     };
-    loop pos {
-      initial next_free = param_offset;
-      initial assigned = pass1.assigned;
-      initial .out: [int] = [];
-      while pos < pass1.out.len;
-      cur = pass1.out[pos] else #outOfBounds -> -1;
-      if cur >= 0 {
-        out' = out.push(cur);
-      } else {
-        nf = loop {
-          initial .p = next_free;
-          while p < assigned.len && (assigned[p] else #outOfBounds -> false);
-          p' = p + 1;
-        }.p;
-        out' = out.push(nf);
-        if nf < assigned.len {
-          assigned' = assigned.set(nf, true) else #outOfBounds -> [];
-        };
-        next_free' = nf + 1;
+    assigned' = na;
+    out' = out.push(slot);
+  };
+  loop pos {
+    initial next_free = param_offset;
+    initial assigned = pass1.assigned;
+    initial .out: [int] = [];
+    while pos < pass1.out.len;
+    cur = pass1.out[pos] else #outOfBounds -> -1;
+    if cur >= 0 {
+      out' = out.push(cur);
+    } else {
+      nf = loop {
+        initial .p = next_free;
+        while p < assigned.len && (assigned[p] else #outOfBounds -> false);
+        p' = p + 1;
+      }.p;
+      out' = out.push(nf);
+      if nf < assigned.len {
+        assigned' = assigned.set(nf, true) else #outOfBounds -> [];
       };
-    }.out
-  }
+      next_free' = nf + 1;
+    };
+  }.out
 }
 
 /// Maps [args] onto [meta]'s parameter slots respecting [positional] indirect-call mode.
@@ -136,24 +128,48 @@ map_call_arg_param_indices_mode(
   args: [CallArg],
   param_offset: int,
   positional: bool,
-) -> [int] {
-  is_lam = match meta.key { #lambdaKey(_) -> true, _ -> false };
-  if positional || is_lam {
-    loop pos {
-      initial .out: [int] = [];
-      while pos < args.len;
-      out' = out.push(param_offset + pos);
-    }.out
-  } else {
-    labels = loop i {
-      initial .out: [SymId | #none] = [];
-      while i < args.len;
-      a = args[i] else #outOfBounds -> CallArg(label: #none, value: #none, span: span_synthetic());
-      out' = out.push(a.label);
-    }.out;
-    map_labels_to_meta_indices(meta, labels, param_offset)
-  }
-}
+) -> [int] = if positional {
+  loop pos {
+    initial .out: [int] = [];
+    while pos < args.len;
+    out' = out.push(param_offset + pos);
+  }.out
+} else {
+  labels = loop i {
+    initial .out: [SymId | #none] = [];
+    while i < args.len;
+    a = args[i] else #outOfBounds -> CallArg(label: #none, value: #none, span: span_synthetic());
+    out' = out.push(a.label);
+  }.out;
+  map_labels_to_meta_indices(meta, labels, param_offset)
+};
+
+/// Maps [args] onto [meta]'s parameter slots, preferring any recorded indirect-call permutation on [b].
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [meta]: Callee metadata.
+/// - [args]: Call AST arguments.
+/// - [param_offset]: Receiver offset.
+/// - [positional]: When `true`, falls back to strict index order.
+///
+/// ## Returns
+/// Mapped parameter index per argument.
+call_arg_param_indices(
+  b: TaintBuilder,
+  meta: CallableMeta,
+  args: [CallArg],
+  param_offset: int,
+  positional: bool,
+) -> [int] = match cur_call_indirect_perm(b, args.len) {
+  #none -> map_call_arg_param_indices_mode(meta, args, param_offset, positional),
+  perm -> loop i {
+    initial .out: [int] = [];
+    while i < perm.len;
+    slot = perm[i] else #outOfBounds -> i;
+    out' = out.push(param_offset + slot);
+  }.out,
+};
 
 /// Maps [args] onto [meta]'s parameter slots in normal (named-before-positional) mode.
 ///

@@ -31,6 +31,7 @@ import domains.injective.types.{
   CollisionCounterexample,
   InjectivityRefusal,
   InjectivityWitness,
+  KeyExpr,
   injectivity_catalog_version,
 };
 
@@ -63,7 +64,7 @@ struct InjectivityCertificate {
   canonical_targets: CanonicalIdTable,
 }
 
-/// Wraps a verified [InjectivityWitness] with its canonical BLAKE3 digest.
+/// Wraps a verified `InjectivityWitness` with its canonical BLAKE3 digest.
 cert_from_witness(witness: InjectivityWitness) -> InjectivityCertificate = InjectivityCertificate(
   catalog_version: witness.catalog_version,
   witness:,
@@ -72,7 +73,7 @@ cert_from_witness(witness: InjectivityWitness) -> InjectivityCertificate = Injec
   canonical_targets: [],
 );
 
-/// Wraps a verified [InjectivityWitness] with canonical symbol spellings and `@injective` target keys.
+/// Wraps a verified `InjectivityWitness` with canonical symbol spellings and `@injective` target keys.
 cert_from_witness_resolved(
   witness: InjectivityWitness,
   it: StringInterner,
@@ -89,7 +90,7 @@ cert_from_witness_resolved(
   )
 }
 
-/// Wraps a verified [InjectivityWitness] with an interner-independent BLAKE3 digest.
+/// Wraps a verified `InjectivityWitness` with an interner-independent BLAKE3 digest.
 cert_from_witness_with_interner(
   witness: InjectivityWitness,
   it: StringInterner,
@@ -155,6 +156,55 @@ check_key_expr(
     #refused(ref) -> #kmRefused(ref, build_refusal_diag_for_key(span, ref, source, key_label)),
   }
 }
+
+/// Checks an ordered list of key-level expressions (plus optional trailing coordinate indices for reduced
+/// `as`/`into` truncation) against the fixed injectivity catalog.
+check_key_map_exprs(
+  ctx: WitnessContext,
+  exprs: [ExprId],
+  extra_coords: [int],
+  span: Span,
+  source: Utf8String | #none,
+) -> KeyMapCheckResult = if exprs.len == 1 && extra_coords.len == 0 {
+  check_key_expr(ctx, exprs[0] else #outOfBounds -> -1, span, source)
+} else {
+  (domains, all_exact) = build_coord_domains(ctx);
+  empty_t: [(int, Utf8String)] = [];
+  ex = loop i {
+    initial .parts: [KeyExpr] = [];
+    initial .targets: [(int, Utf8String)] = [];
+    while i < exprs.len;
+    eid = exprs[i] else #outOfBounds -> -1;
+    (e, ts) = match try_extract_bit_swizzle(ctx, eid, domains) {
+      #none -> extract_key_expr(ctx, eid),
+      swz -> (swz, empty_t),
+    };
+    parts' = parts.push(e);
+    targets' = targets.concat(ts);
+  };
+  parts_all = loop i {
+    initial .ps = ex.parts;
+    while i < extra_coords.len;
+    ps' = ps.push(#coord(extra_coords[i] else #outOfBounds -> 0));
+  }.ps;
+  match check_injective(#tuple(parts_all), domains) {
+    #proven(w) -> #kmCertified(cert_from_witness_resolved(w, ctx.interner, ex.targets)),
+    #collision(col) -> if all_exact
+      || collision_key_inhabits_params(ctx, col.first_key)
+        && collision_key_inhabits_params(ctx, col.second_key) {
+      #kmCollision(col, build_collision_diag_for_key(span, col, ctx.interner, source, #none))
+    } else {
+      ref = InjectivityRefusal(
+        nearest_entry: col.nearest_entry,
+        domain_refusal: opt_domain_refusal_none(),
+        reason: "source key domain was over-approximated; collision could not be confirmed",
+        repair_hint: "refine the key domain or widen with `.group(...)`",
+      );
+      #kmRefused(ref, build_refusal_diag_for_key(span, ref, source, #none))
+    },
+    #refused(ref) -> #kmRefused(ref, build_refusal_diag_for_key(span, ref, source, #none)),
+  }
+};
 
 /// Checks a surface key-mapping lambda `k -> body` or `(k, v) -> body` against source key type [key_ty].
 check_key_lambda_indexed(

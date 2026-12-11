@@ -82,7 +82,7 @@ stdio_push_port_info(interner: StringInterner, target: PushTarget) -> (SymId, bo
   match stdio_push_port_sym(interner, target) {
     #none -> #none,
     sym -> {
-      qualified = match target.port { #none -> false, _ -> true } || target.path.len == 2;
+      qualified = target.port is not #none || target.path.len == 2;
       (sym, qualified)
     },
   }
@@ -268,10 +268,7 @@ stmt_loop_push_or_emit(ast: AstArena, interner: StringInterner, sid: StmtId) -> 
   ast,
   sid,
 ) {
-  #push(p) -> match stdio_push_port_sym(interner, p.target) { #none -> false, _ -> true },
-  #emit(em) -> match em.target {
-    #none -> false,
-    t -> match stdio_push_port_sym(interner, t) { #none -> false, _ -> true },
-  },
+  #push(p) -> stdio_push_port_sym(interner, p.target) is not #none,
+  #emit(em) -> match em.target { #none -> false, t -> stdio_push_port_sym(interner, t) is not #none },
   _ -> false,
 };

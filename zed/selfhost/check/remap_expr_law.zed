@@ -1,0 +1,409 @@
+//! Remap Conservation Law verification and injectivity witness discharge for surface `Expr::Remap`
+//! (`as`/`into`, `R3-02a/group-check`).
+//!
+//! Mirrors: crates/zed-check/src/remap_expr_law.rs
+
+import check.remap_expr_names.{RemapReducerKind};
+
+import check.remap_lit.{check_literal_map_inverse, synthesize_identity_cert};
+
+import check.remap_ops.{classify_cert_outcome};
+
+import check.s5b_core.diag_helpers.{push_constrained_diag};
+
+import check.s5b_core.env.{TypeEnv};
+
+import check.witness.{InjectivityCertificate, KeyMapCheckResult, cert_from_witness_resolved};
+
+import check.witness.diag.{build_collision_diag, build_collision_diag_for_key, build_refusal_diag_for_key};
+
+import check.witness.domain.{build_coord_domains, collision_key_inhabits_params};
+
+import check.witness.extract.{extract_key_expr};
+
+import check.witness.types_ctx.{InjectiveFnInfo, UniqueFieldInfo, WitnessContext};
+
+import domains.injective.{check_injective};
+
+import domains.injective.types.{InjectivityRefusal, KeyExpr};
+
+import domains.injective.types_ops.{opt_domain_refusal_none};
+
+import intern.interner.{StringInterner, SymId};
+
+import resolve.lookup.{ResolvedUnit};
+
+import resolve.lookup_tables.{lookup_expr_resolution};
+
+import resolve.model.{DefId};
+
+import span.types.{Span};
+
+import syntax.ast.{AstArena, arena_expr};
+
+import syntax.ast.ids.{ExprId};
+
+import syntax.ast.remap.{RemapClause};
+
+import types.arena_node.{TypeId};
+
+import zir.keypath.{LineageTransform};
+
+import zir.remap.{RemapMoveKind};
+
+/// Persistent state between source synthesis and `finish_remap_expr`.
+struct RemapFinishState {
+  id: ExprId,
+  src_atoms: TypeId,
+  in_key_tys: [TypeId],
+  in_val_ty: TypeId,
+  input_is_flat_tuple: bool,
+  input_is_array: bool,
+  finite: bool,
+  key_defs: [DefId | #none],
+  val_def: DefId | #none,
+  saved_syms: [(SymId, DefId | #none)],
+  span: Span,
+}
+
+/// Verdict returned by [discharge_remap_law].
+struct RemapLawOutcome {
+  move_kind: RemapMoveKind,
+  lineage: LineageTransform,
+  cert: InjectivityCertificate | #none,
+  may_collide: bool,
+  residue_in_indices: [int],
+}
+
+/// Returns `true` when [order] is a valid bijection over `0..order.len`.
+local is_valid_bijection(order: [int]) -> bool {
+  n = order.len;
+  st = loop i {
+    initial seen: Set(int) = Set();
+    initial .ok = true;
+    while i < n && ok;
+    v = order[i] else #outOfBounds -> -1;
+    if v < 0 || v >= n || seen.contains(v) {
+      ok' = false;
+    } else {
+      seen' = seen.insert(v);
+    };
+  };
+  st.ok
+}
+
+/// Checks multi-level output key expressions [out_exprs] + trailing [residue_indices] against the catalog.
+local check_key_map_exprs(
+  ctx: WitnessContext,
+  out_exprs: [ExprId],
+  residue_indices: [int],
+  span: Span,
+  source: Utf8String | #none,
+) -> KeyMapCheckResult {
+  (domains, all_exact) = build_coord_domains(ctx);
+  ex = loop i {
+    initial .ks: [KeyExpr] = [];
+    initial .ts: [(int, Utf8String)] = [];
+    while i < out_exprs.len;
+    (ke, tg) = extract_key_expr(ctx, out_exprs[i] else #outOfBounds -> -1);
+    ks' = ks.push(ke);
+    ts' = ts.concat(tg);
+  };
+  ks_all = loop i {
+    initial .ks = ex.ks;
+    while i < residue_indices.len;
+    idx = residue_indices[i] else #outOfBounds -> 0;
+    ks' = ks.push(#coord(idx));
+  }.ks;
+  root_expr: KeyExpr = if ks_all.len == 1 { ks_all[0] else #outOfBounds -> #coord(0) } else {
+    #tuple(ks_all)
+  };
+  match check_injective(root_expr, domains) {
+    #proven(w) -> #kmCertified(cert_from_witness_resolved(w, ctx.interner, ex.ts)),
+    #collision(col) -> if all_exact
+      || collision_key_inhabits_params(ctx, col.first_key)
+        && collision_key_inhabits_params(ctx, col.second_key) {
+      #kmCollision(col, build_collision_diag_for_key(span, col, ctx.interner, source, #none))
+    } else {
+      ref = InjectivityRefusal(
+        nearest_entry: col.nearest_entry,
+        domain_refusal: opt_domain_refusal_none(),
+        reason: "source key domain was over-approximated; collision could not be confirmed",
+        repair_hint: "refine the key domain or widen with `><` reduction",
+      );
+      #kmRefused(ref, build_refusal_diag_for_key(span, ref, source, #none))
+    },
+    #refused(ref) -> #kmRefused(ref, build_refusal_diag_for_key(span, ref, source, #none)),
+  }
+}
+
+/// Builds a [WitnessContext] for surface remap clause [r] and finish state [st].
+local build_witness_ctx(
+  env: TypeEnv,
+  ast: AstArena,
+  resolved: ResolvedUnit,
+  interner: StringInterner,
+  injective_fns: Map(int, InjectiveFnInfo),
+  unique_fields: Map((int, int), UniqueFieldInfo),
+  r: RemapClause,
+  st: RemapFinishState,
+) -> WitnessContext {
+  kparams = loop i {
+    initial .ps: [(SymId, DefId | #none, TypeId)] = [];
+    while i < r.key_binders.len && i < st.key_defs.len && i < st.in_key_tys.len;
+    sym = match r.key_binders[i] {
+      #outOfBounds -> SymId(raw: 0),
+      b -> match b.name { #none -> SymId(raw: 0), s -> s },
+    };
+    did: DefId | #none = st.key_defs[i] else #outOfBounds -> #none;
+    ty = st.in_key_tys[i] else #outOfBounds -> env.arena.never;
+    ps' = ps.push((sym, did, ty));
+  }.ps;
+  vparam: (SymId, DefId | #none) | #none = match r.val_binder.name { #none -> #none, s -> (s, st.val_def) };
+  WitnessContext(
+    ast:,
+    resolved:,
+    interner:,
+    arena: env.arena,
+    key_params: kparams,
+    value_param: vparam,
+    injective_fns:,
+    unique_fields:,
+  )
+}
+
+/// Iteratively checks whether any expression in [roots] references [val_def].
+local uses_val_binder(
+  ast: AstArena,
+  resolved: ResolvedUnit,
+  roots: [ExprId],
+  val_def: DefId | #none,
+) -> bool = match val_def {
+  #none -> false,
+  vd -> loop {
+    initial stack = roots;
+    initial .hit = false;
+    while stack.len > 0 && !hit;
+    eid = stack[stack.len - 1] else #outOfBounds -> -1;
+    rest = stack.slice(0, stack.len - 1);
+    (st2, h2) = match arena_expr(ast, eid) {
+      #name(_) -> match lookup_expr_resolution(resolved.tables, eid) {
+        #resSingle(d) -> (rest, d.raw == vd.raw),
+        _ -> (rest, false),
+      },
+      #unary(u) -> (rest.push(u.operand), false),
+      #field(f) -> (rest.push(f.receiver), false),
+      #safeField(f) -> (rest.push(f.receiver), false),
+      #readFacet(f) -> (rest.push(f.receiver), false),
+      #annotated(a) -> (rest.push(a.expr), false),
+      #binary(b) -> (rest.push(b.lhs).push(b.rhs), false),
+      #infixCall(b) -> (rest.push(b.lhs).push(b.rhs), false),
+      #index(ix) -> (rest.push(ix.receiver).push(ix.index), false),
+      #tuple(xs) -> (rest.concat(xs), false),
+      #array(xs) -> (rest.concat(xs), false),
+      #call(c) -> {
+        s1 = loop i {
+          initial .s = rest.push(c.callee);
+          while i < c.args.len;
+          s' = match c.args[i] { #outOfBounds -> s, a -> match a.value { #none -> s, v -> s.push(v) } };
+        }.s;
+        (s1, false)
+      },
+      #methodCall(mc) -> {
+        s1 = loop i {
+          initial .s = rest.push(mc.receiver);
+          while i < mc.args.len;
+          s' = match mc.args[i] { #outOfBounds -> s, a -> match a.value { #none -> s, v -> s.push(v) } };
+        }.s;
+        (s1, false)
+      },
+      _ -> (rest, false),
+    };
+    stack' = st2;
+    hit' = h2;
+  }.hit,
+};
+
+/// Classifies structural move and lineage transform from a certified witness.
+local classify_move(in_n: int, out_n: int, cert: InjectivityCertificate) -> (
+  RemapMoveKind,
+  LineageTransform,
+) = if out_n > in_n { (#widen, #widen) } else {
+  match cert.witness.detail {
+    #dResidue(_) -> (#widen, #widen),
+    #dPermutation(order) -> (#repack, if is_valid_bijection(order) then #repack(order) else #widen),
+    _ -> (#repack, #preserve),
+  }
+};
+
+/// Discharges reduced (`><`) remap laws with trailing residue indices.
+local discharge_reduced_remap(
+  wctx: WitnessContext,
+  out_exprs: [ExprId],
+  in_n: int,
+  out_n: int,
+  span: Span,
+  source: Utf8String | #none,
+) -> RemapLawOutcome {
+  all_in = loop i {
+    initial .xs: [int] = [];
+    while i < in_n;
+    xs' = xs.push(i);
+  }.xs;
+  if out_n < in_n {
+    tail = loop {
+      initial i = out_n;
+      initial .xs: [int] = [];
+      while i < in_n;
+      xs' = xs.push(i);
+      i' = i + 1;
+    }.xs;
+    match check_key_map_exprs(wctx, out_exprs, tail, span, source) {
+      #kmCertified(cert) -> RemapLawOutcome(
+        move_kind: #truncate(true),
+        lineage: #truncate(out_n),
+        cert:,
+        may_collide: false,
+        residue_in_indices: tail,
+      ),
+      _ -> {
+        c = match check_key_map_exprs(wctx, out_exprs, all_in, span, source) {
+          #kmCertified(cert) -> cert,
+          _ -> synthesize_identity_cert(),
+        };
+        RemapLawOutcome(
+          move_kind: #truncate(true),
+          lineage: #truncate(out_n),
+          cert: c,
+          may_collide: false,
+          residue_in_indices: all_in,
+        )
+      },
+    }
+  } else {
+    c = match check_key_map_exprs(wctx, out_exprs, all_in, span, source) {
+      #kmCertified(cert) -> cert,
+      _ -> synthesize_identity_cert(),
+    };
+    RemapLawOutcome(
+      move_kind: #truncate(true),
+      lineage: #truncate(out_n),
+      cert: c,
+      may_collide: false,
+      residue_in_indices: all_in,
+    )
+  }
+}
+
+/// Checks value-inversion fallback for single-key literal map inversion.
+local check_value_inversion(
+  env0: TypeEnv,
+  ast: AstArena,
+  interner: StringInterner,
+  source: Utf8String | #none,
+  src_expr: ExprId,
+  span: Span,
+) -> (TypeEnv, RemapLawOutcome) = match check_literal_map_inverse(ast, interner, src_expr) {
+  #liExhaustiveBijective(cert, _) -> (
+    env0,
+    RemapLawOutcome(
+      move_kind: #repack,
+      lineage: #preserve,
+      cert:,
+      may_collide: false,
+      residue_in_indices: [],
+    ),
+  ),
+  #liLiteralCollision(col) -> {
+    e1 = push_constrained_diag(env0, interner, build_collision_diag(span, col, interner, source));
+    (
+      e1,
+      RemapLawOutcome(
+        move_kind: #repack,
+        lineage: #preserve,
+        cert: #none,
+        may_collide: true,
+        residue_in_indices: [],
+      ),
+    )
+  },
+  #liDynamic -> (
+    env0,
+    RemapLawOutcome(
+      move_kind: #repack,
+      lineage: #preserve,
+      cert: #none,
+      may_collide: true,
+      residue_in_indices: [],
+    ),
+  ),
+};
+
+/// Discharges the Remap Conservation Law for surface `Expr::Remap`.
+discharge_remap_law(
+  env0: TypeEnv,
+  ast: AstArena,
+  resolved: ResolvedUnit,
+  interner: StringInterner,
+  source: Utf8String | #none,
+  injective_fns: Map(int, InjectiveFnInfo),
+  unique_fields: Map((int, int), UniqueFieldInfo),
+  r: RemapClause,
+  st: RemapFinishState,
+  reducer: RemapReducerKind | #none,
+) -> (TypeEnv, RemapLawOutcome) {
+  out_exprs = loop i {
+    initial .es: [ExprId] = [];
+    while i < r.out_keys.len;
+    es' = match r.out_keys[i] { #outOfBounds -> es, lv -> es.push(lv.expr) };
+  }.es;
+  in_n = st.in_key_tys.len;
+  out_n = out_exprs.len;
+  wctx = build_witness_ctx(env0, ast, resolved, interner, injective_fns, unique_fields, r, st);
+  if !(reducer is #none) {
+    (env0, discharge_reduced_remap(wctx, out_exprs, in_n, out_n, st.span, source))
+  } else {
+    match check_key_map_exprs(wctx, out_exprs, [], st.span, source) {
+      #kmCertified(cert) -> {
+        may_col = classify_cert_outcome(cert) is #coCertifiedWithCollision;
+        (mk, lin) = classify_move(in_n, out_n, cert);
+        (
+          env0,
+          RemapLawOutcome(move_kind: mk, lineage: lin, cert:, may_collide: may_col, residue_in_indices: []),
+        )
+      },
+      #kmCollision(_, diag) -> if out_n == 1 && uses_val_binder(ast, resolved, out_exprs, st.val_def) {
+        check_value_inversion(env0, ast, interner, source, r.source, st.span)
+      } else {
+        e1 = push_constrained_diag(env0, interner, diag);
+        mk: RemapMoveKind = if out_n > in_n then #widen else #repack;
+        (
+          e1,
+          RemapLawOutcome(
+            move_kind: mk,
+            lineage: #preserve,
+            cert: #none,
+            may_collide: true,
+            residue_in_indices: [],
+          ),
+        )
+      },
+      #kmRefused(_, diag) -> if out_n == 1 && uses_val_binder(ast, resolved, out_exprs, st.val_def) {
+        check_value_inversion(env0, ast, interner, source, r.source, st.span)
+      } else {
+        e1 = push_constrained_diag(env0, interner, diag);
+        mk: RemapMoveKind = if out_n > in_n then #widen else #repack;
+        (
+          e1,
+          RemapLawOutcome(
+            move_kind: mk,
+            lineage: #preserve,
+            cert: #none,
+            may_collide: true,
+            residue_in_indices: [],
+          ),
+        )
+      },
+    }
+  }
+}

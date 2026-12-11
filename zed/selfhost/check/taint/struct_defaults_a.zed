@@ -292,7 +292,7 @@ collect_struct_decl(
 /// - [gb]: Call graph builder.
 ///
 /// ## Returns
-/// Updated [DiGraphBuilder].
+/// Updated `DiGraphBuilder`.
 wire_omitted_struct_default_edges(
   b: TaintBuilder,
   callee: ExprId,

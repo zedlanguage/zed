@@ -94,7 +94,7 @@ extra_refinement_is_empty(ex: ExtraRefinement) -> bool {
     && ex.where_clauses.len == 0
 }
 
-/// Meets optional [IntDomain] [dst] with [src], returning `(ok, merged_dom)`.
+/// Meets optional `IntDomain` [dst] with [src], returning `(ok, merged_dom)`.
 meet_opt_dom(dst: IntDomain | #none, src: IntDomain | #none) -> (bool, IntDomain | #none) = match src {
   #none -> (true, dst),
   rhs -> match dst {

@@ -150,7 +150,7 @@ converge_closure_and_var_flows(b: TaintBuilder, graph: DiGraph, summaries: [Tain
 /// - [targets]: Target node indices.
 ///
 /// ## Returns
-/// Updated [DiGraphBuilder].
+/// Updated `DiGraphBuilder`.
 local add_edge_list(gb: DiGraphBuilder, caller: int, targets: [int]) -> DiGraphBuilder = loop i {
   initial .g = gb;
   while i < targets.len;
@@ -168,7 +168,7 @@ local add_edge_list(gb: DiGraphBuilder, caller: int, targets: [int]) -> DiGraphB
 /// - [gb]: Call graph builder.
 ///
 /// ## Returns
-/// Updated [DiGraphBuilder].
+/// Updated `DiGraphBuilder`.
 local wire_callee_list_edges(
   b: TaintBuilder,
   callees: [int],
@@ -194,7 +194,7 @@ local wire_callee_list_edges(
 /// - [gb]: Call graph builder.
 ///
 /// ## Returns
-/// Updated [DiGraphBuilder].
+/// Updated `DiGraphBuilder`.
 local wire_call_arg_edges(
   b: TaintBuilder,
   eid: ExprId,
@@ -238,7 +238,7 @@ local wire_call_arg_edges(
 /// - [gb]: Call graph builder.
 ///
 /// ## Returns
-/// Updated [DiGraphBuilder].
+/// Updated `DiGraphBuilder`.
 local wire_expr_call_edges(
   b: TaintBuilder,
   eid: ExprId,
@@ -300,7 +300,7 @@ local wire_expr_call_edges(
 /// - [gb]: Call graph builder.
 ///
 /// ## Returns
-/// Updated [DiGraphBuilder].
+/// Updated `DiGraphBuilder`.
 add_live_call_edges(b: TaintBuilder, body: ExprId, caller: int, gb: DiGraphBuilder) -> DiGraphBuilder = loop {
   initial stack: [ExprId] = [body];
   initial .g = gb;

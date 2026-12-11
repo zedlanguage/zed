@@ -86,13 +86,13 @@ classify_refusal(refusal: ErrorBoundRefusal, diags: DiagBag) -> (BudgetVerdict, 
   #fixedOverflow(_, _) -> (#refused(e_fixed_overflow()), diag_bag_push(diags, refusal_to_diag(refusal))),
 };
 
-/// Builds the `verify.fptaylor` [ErrorBudget] from [spec], or `#none` if both tolerances are absent.
+/// Builds the `verify.fptaylor` `ErrorBudget` from [spec], or `#none` if both tolerances are absent.
 ///
 /// ## Params
 /// - [spec]: Validated `@approx` contract.
 ///
 /// ## Returns
-/// [ErrorBudget] or `#none`.
+/// `ErrorBudget` or `#none`.
 spec_to_error_budget(spec: ApproxAnnotSpec) -> ErrorBudget | #none = match spec.abs_err {
   #none -> match spec.rel_err { #none -> #none, r -> #budgetRel(r) },
   a -> match spec.rel_err { #none -> #budgetAbs(a), r -> #budgetBoth(BothBudget(abs_err: a, rel_err: r)) },
@@ -138,7 +138,7 @@ local f64_bits_to_rat(bits: int) -> Rat | #none = match oracle_value_from_f64_bi
   _ -> #none,
 };
 
-/// Extracts a finite closed [RatInterval] from semantic type [tid], or returns `#unboundedInput`.
+/// Extracts a finite closed `RatInterval` from semantic type [tid], or returns `#unboundedInput`.
 ///
 /// ## Params
 /// - [typed]: Typed unit context.

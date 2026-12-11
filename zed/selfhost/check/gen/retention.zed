@@ -181,7 +181,7 @@ validate_bound_facet(
 ) -> BoundFacetValidation {
   ov_span: Span | #none = loop i {
     initial .f: Span | #none = #none;
-    while i < args.len && match f { #none -> true, _ -> false };
+    while i < args.len && f is #none;
     f' = match args[i] {
       #outOfBounds -> #none,
       arg -> match arg.label {

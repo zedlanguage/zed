@@ -50,7 +50,7 @@ find_binder_def(inputs: CheckInputs, sym: SymId, span: Span) -> DefId | #none {
   defs = inputs.resolved.defs;
   loop i {
     initial .hit: DefId | #none = #none;
-    while i < defs.len && match hit { #none -> true, _ -> false };
+    while i < defs.len && hit is #none;
     match defs[i] {
       #outOfBounds -> {
         hit' = #none;

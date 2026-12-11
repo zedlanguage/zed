@@ -114,19 +114,22 @@ record_family_piece(
   scope_k = encode_scope_key(gen_table_current_block(gen_tbl));
   key: FamilyScopeKey = (scope_k, state.name.raw);
   ef: [FamilyPieceEntry] = [];
-  prev = gen_tbl.family_pieces.get(key) else #notFound -> ef;
-  pushed_scope = prev.len == 0;
-  fp1 = gen_tbl.family_pieces.set(key, prev.push(FamilyPieceEntry(def_key: state.key, axes:, has_reducer:)));
   es: [SymId] = [];
+  fp_m0 = gen_tbl.family_pieces;
+  sf_m0 = gen_tbl.scope_families;
+  gt0 = gen_tbl with { family_pieces = Map(), scope_families = Map() };
+  prev = fp_m0.get(key) else #notFound -> ef;
+  pushed_scope = prev.len == 0;
+  fp_ms = fp_m0.set(key, ef);
+  fp1 = fp_ms.set(key, prev.push(FamilyPieceEntry(def_key: state.key, axes:, has_reducer:)));
   sf1 = if pushed_scope {
-    gen_tbl.scope_families.set(
-      scope_k,
-      (gen_tbl.scope_families.get(scope_k) else #notFound -> es).push(state.name),
-    )
-  } else { gen_tbl.scope_families };
-  tl1 = if in_tx { gen_tbl.trial_log.push(#popFamilyPiece(key, pushed_scope)) } else { gen_tbl.trial_log };
+    sc_cur = sf_m0.get(scope_k) else #notFound -> es;
+    sf_ms = sf_m0.set(scope_k, es);
+    sf_ms.set(scope_k, sc_cur.push(state.name))
+  } else { sf_m0 };
+  tl1 = if in_tx { gt0.trial_log.push(#popFamilyPiece(key, pushed_scope)) } else { gt0.trial_log };
   prf: DisjointnessProof = if has_reducer then #arbitratedByReducer else #disjoint;
-  (gen_tbl with { family_pieces = fp1, scope_families = sf1, trial_log = tl1 }, prf)
+  (gt0 with { family_pieces = fp1, scope_families = sf1, trial_log = tl1 }, prf)
 }
 
 /// Unions deduplicated `[TypeId]` items in `$O(n)`.
@@ -254,7 +257,7 @@ materialize_dirty_family(env: CheckEnv, gen_tbl: GenTable, sym: SymId) -> (Check
   found: FamilyScopeKey | #none = loop {
     initial i = gen_tbl.block_stack.len;
     initial .hit: FamilyScopeKey | #none = #none;
-    while i > 0 && match hit { #none -> true, _ -> false };
+    while i > 0 && hit is #none;
     ni = i - 1;
     sc = gen_tbl.block_stack[ni] else #outOfBounds -> -1;
     if gen_tbl.dirty_families.contains((sc, sym.raw)) {

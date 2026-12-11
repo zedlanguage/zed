@@ -1,0 +1,103 @@
+//! Iterative AST kink-primitive (`abs`/`min`/`max`) reachability scan for `check.ad.wire` (`R6-02b`).
+//!
+//! Mirrors: crates/zed-check/src/ad/wire_rules.rs
+
+import check.ad.wire_types.{AdTarget};
+
+import check.effects.walk.{push_non_block_children, push_stmt_body_exprs};
+
+import intern.interner.{StringInterner, interner_resolve};
+
+import resolve.lookup.{ResolvedUnit};
+
+import resolve.lookup_tables.{lookup_decl_def, lookup_expr_resolution};
+
+import resolve.model.{DefId};
+
+import syntax.ast.{AstArena, arena_decl, arena_expr};
+
+import syntax.ast.ids.{ExprId};
+
+/// Finds the body `ExprId` of top-level function or method [def_id].
+local find_top_func_body(ast: AstArena, resolved: ResolvedUnit, def_id: DefId) -> ExprId | #none = loop i {
+  initial .hit: ExprId | #none = #none;
+  while i < ast.decls.len && hit is #none;
+  hit' = match lookup_decl_def(resolved.tables, i) {
+    #none -> #none,
+    d -> if d.raw == def_id.raw {
+      match arena_decl(ast, i) { #function(f) -> f.body, #method(md) -> md.body, _ -> #none }
+    } else { #none },
+  };
+}.hit;
+
+/// Iteratively inspects [target] and transitive direct callees for non-smooth `abs`/`min`/`max` kinks.
+target_calls_kink_prim(
+  ast: AstArena,
+  resolved: ResolvedUnit,
+  interner: StringInterner,
+  target: AdTarget,
+) -> bool {
+  init_stack: [ExprId] = match target {
+    #inlineLambda(eid) -> [eid],
+    #topFunc(def_id) -> match find_top_func_body(ast, resolved, def_id) { #none -> [], b -> [b] },
+    #nestedAd(_) -> [],
+  };
+  loop {
+    initial stack = init_stack;
+    initial seen_defs: Set(int) = Set();
+    initial .hit = false;
+    while stack.len > 0 && !hit;
+    eid = stack[stack.len - 1] else #outOfBounds -> -1;
+    rest = stack.slice(0, stack.len - 1);
+    match arena_expr(ast, eid) {
+      #none -> {
+        stack' = rest;
+      },
+      expr -> {
+        (is_kink, s_call, seen2) = match expr {
+          #call(c) -> {
+            direct_k = match arena_expr(ast, c.callee) {
+              #name(sym) -> match interner_resolve(interner, sym) {
+                "abs" -> true,
+                "min" -> true,
+                "max" -> true,
+                _ -> false,
+              },
+              _ -> false,
+            };
+            if direct_k { (true, rest, seen_defs) } else {
+              match lookup_expr_resolution(resolved.tables, c.callee) {
+                #resSingle(d) -> if !seen_defs.contains(d.raw) {
+                  match find_top_func_body(ast, resolved, d) {
+                    #none -> (false, rest, seen_defs.insert(d.raw)),
+                    b -> (false, rest.push(b), seen_defs.insert(d.raw)),
+                  }
+                } else { (false, rest, seen_defs) },
+                _ -> (false, rest, seen_defs),
+              }
+            }
+          },
+          _ -> (false, rest, seen_defs),
+        };
+        if is_kink {
+          hit' = true;
+          stack' = [];
+        } else {
+          seen_defs' = seen2;
+          stack' = match expr {
+            #block(blk) -> {
+              s1 = match blk.tail { #none -> s_call, t -> s_call.push(t) };
+              loop j {
+                initial .s = s1;
+                while j < blk.stmts.len;
+                s' = push_stmt_body_exprs(ast, blk.stmts[j] else #outOfBounds -> -1, s);
+              }.s
+            },
+            #lambda(lam) -> s_call.push(lam.body),
+            _ -> push_non_block_children(expr, s_call),
+          };
+        };
+      },
+    };
+  }.hit
+}

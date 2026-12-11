@@ -1,0 +1,298 @@
+//! Strictly iterative `$O(V + E)` post-pass scanning remaining unrecorded type-position `?` holes (e.g.,
+//! parameter annotations, type aliases, `is ?`).
+//!
+//! Mirrors: crates/zed-check/src/typed_holes/scan.rs
+
+import check.s5a_core.bridge_lower.{lower_ast_type};
+
+import check.s5a_core.types.{CheckInputs, TypeEnv};
+
+import check.s5a_core.types_aux.{AstTypeId};
+
+import check.typed_holes.{ast_type_hole_id, record_type_hole};
+
+import check.typed_holes.scan_roots.{drain_expr_type_roots, push_decl_type_roots};
+
+import check.typed_holes.types.{hole_span_key};
+
+import intern.interner.{SymId};
+
+import resolve.model.{DefId};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{arena_decl, arena_ty, arena_type_span};
+
+import syntax.ast.decl_annot.{BindTarget};
+
+import syntax.ast.ids.{DeclId};
+
+import syntax.ast.side.{arena_arrow_domain_upper};
+
+import syntax.ast.ty_pat.{ArrowParam, TypeArg, TypeField};
+
+import types.arena_node.{TypeId};
+
+/// Resolves a callable's declared return type `(TypeId, Span)`, returning `(hole_tid, #none)` when the return
+/// annotation is a `?` type hole.
+///
+/// ## Params
+/// - [env]: Active `TypeEnv`.
+/// - [inputs]: Front-end `CheckInputs`.
+/// - [ret_ty_ast]: Optional return AST type handle.
+/// - [sig_ret]: Optional pre-lowered signature return type.
+/// - [decl_span]: Fallback declaration span.
+///
+/// ## Returns
+/// Triple `(updated_env, hole_tid_opt, declared_ret_opt)`.
+resolve_callable_ret_ann(
+  env: TypeEnv,
+  inputs: CheckInputs,
+  ret_ty_ast: AstTypeId | #none,
+  sig_ret: TypeId | #none,
+  decl_span: Span,
+) -> (TypeEnv, AstTypeId | #none, (TypeId, Span) | #none) = match ast_type_hole_id(inputs.ast, ret_ty_ast) {
+  #none -> match ret_ty_ast {
+    #none -> (env, #none, #none),
+    tid -> {
+      (e1, t) = match sig_ret {
+        #none -> lower_ast_type(env, inputs.ast, inputs.resolved, inputs.interner, tid),
+        sr -> (env, sr),
+      };
+      sp = match arena_type_span(inputs.ast, tid) { #none -> decl_span, s -> s };
+      (e1, #none, (t, sp))
+    },
+  },
+  hole_tid -> (env, hole_tid, #none),
+};
+
+/// Resolves a top-level binding annotation `(TypeId, Span)` plus first target name, returning
+/// `(hole_tid, #none, name)` when annotated with `?`.
+///
+/// ## Params
+/// - [env]: Active `TypeEnv`.
+/// - [inputs]: Front-end `CheckInputs`.
+/// - [targets]: Binding targets.
+/// - [ty_ast]: Optional AST type annotation.
+/// - [span]: Fallback binding span.
+///
+/// ## Returns
+/// 4-tuple `(updated_env, hole_tid_opt, ann_opt, bind_name_opt)`.
+resolve_top_bind_ann(
+  env: TypeEnv,
+  inputs: CheckInputs,
+  targets: [BindTarget],
+  ty_ast: AstTypeId | #none,
+  span: Span,
+) -> (TypeEnv, AstTypeId | #none, (TypeId, Span) | #none, SymId | #none) {
+  bind_name: SymId | #none = if targets.len > 0 {
+    match targets[0] else #outOfBounds -> #wild { #name(s) -> s, #wild -> #none }
+  } else { #none };
+  match ast_type_hole_id(inputs.ast, ty_ast) {
+    #none -> match ty_ast {
+      #none -> (env, #none, #none, bind_name),
+      tid -> {
+        (e1, t) = lower_ast_type(env, inputs.ast, inputs.resolved, inputs.interner, tid);
+        sp = match arena_type_span(inputs.ast, tid) { #none -> span, s -> s };
+        (e1, #none, (t, sp), bind_name)
+      },
+    },
+    hole_tid -> (env, hole_tid, #none, bind_name),
+  }
+}
+
+/// Records a staged callable's return-type `?` hole (`f(...) -> ? = body`), if present on [decl_id].
+///
+/// ## Params
+/// - [env]: Active `TypeEnv`.
+/// - [inputs]: Front-end `CheckInputs`.
+/// - [decl_id]: Callable declaration handle.
+/// - [def_id]: Optional callable definition handle.
+/// - [body_ty]: Inferred body `TypeId`.
+///
+/// ## Returns
+/// Updated `TypeEnv`.
+record_staged_ret_hole(
+  env: TypeEnv,
+  inputs: CheckInputs,
+  decl_id: DeclId,
+  def_id: DefId | #none,
+  body_ty: TypeId,
+) -> TypeEnv {
+  ret_ty: AstTypeId | #none = match arena_decl(inputs.ast, decl_id) {
+    #function(f) -> f.ret_ty,
+    #method(m) -> m.ret_ty,
+    _ -> #none,
+  };
+  match ast_type_hole_id(inputs.ast, ret_ty) {
+    #none -> env,
+    tid -> {
+      nm: SymId | #none = match def_id {
+        #none -> #none,
+        d -> env.def_names.get(d.raw) else #notFound -> #none,
+      };
+      record_type_hole(env, inputs, tid, body_ty, nm)
+    },
+  }
+}
+
+/// Records a top-level binding's `?` type hole (`x: ? = rhs`) using the first named target as enclosing name.
+///
+/// ## Params
+/// - [env]: Active `TypeEnv`.
+/// - [inputs]: Front-end `CheckInputs`.
+/// - [hole_tid]: AST handle of the `?` type node.
+/// - [val_ty]: Synthesized RHS `TypeId`.
+/// - [targets]: Binding targets.
+///
+/// ## Returns
+/// Updated `TypeEnv`.
+record_bind_hole_targets(
+  env: TypeEnv,
+  inputs: CheckInputs,
+  hole_tid: AstTypeId,
+  val_ty: TypeId,
+  targets: [BindTarget],
+) -> TypeEnv {
+  bind_name: SymId | #none = if targets.len > 0 {
+    match targets[0] else #outOfBounds -> #wild { #name(s) -> s, #wild -> #none }
+  } else { #none };
+  record_type_hole(env, inputs, hole_tid, val_ty, bind_name)
+}
+
+/// Pushes `[AstTypeId]` in reverse onto [ty_stack] tagged with [owner].
+local push_tids_rev(xs: [AstTypeId], owner: SymId | #none, ty_stack: [(AstTypeId, SymId | #none)]) -> [(
+  AstTypeId,
+  SymId | #none,
+)] = loop {
+  initial i = xs.len - 1;
+  initial .s = ty_stack;
+  while i >= 0;
+  s' = s.push((xs[i] else #outOfBounds -> -1, owner));
+  i' = i - 1;
+}.s;
+
+/// Expands one AST type node [tid] on the iterative hole-scanner worklist.
+local step_type_hole_node(
+  env: TypeEnv,
+  inputs: CheckInputs,
+  tid: AstTypeId,
+  span: Span,
+  owner: SymId | #none,
+  recorded: Set((int, int, int)),
+  ty_stack: [(AstTypeId, SymId | #none)],
+) -> (TypeEnv, Set((int, int, int)), [(AstTypeId, SymId | #none)]) {
+  def_ta = TypeArg(name: #none, ty: -1);
+  def_tf = TypeField(name: SymId(raw: -1), ty: -1, span: span_synthetic());
+  def_ap = ArrowParam(name: #none, ty: -1);
+  match arena_ty(inputs.ast, tid) {
+    #hole -> {
+      k = hole_span_key(span);
+      if !recorded.contains(k) {
+        (record_type_hole(env, inputs, tid, env.arena.any, owner), recorded.insert(k), ty_stack)
+      } else { (env, recorded, ty_stack) }
+    },
+    #apply(a) -> (
+      env,
+      recorded,
+      loop {
+        initial i = a.args.len - 1;
+        initial .s = ty_stack;
+        while i >= 0;
+        s' = s.push(((a.args[i] else #outOfBounds -> def_ta).ty, owner));
+        i' = i - 1;
+      }.s,
+    ),
+    #atomApply(a) -> (
+      env,
+      recorded,
+      loop {
+        initial i = a.args.len - 1;
+        initial .s = ty_stack;
+        while i >= 0;
+        s' = s.push(((a.args[i] else #outOfBounds -> def_ta).ty, owner));
+        i' = i - 1;
+      }.s,
+    ),
+    #range(r) -> (env, recorded, ty_stack.push((r.base, owner))),
+    #array(base) -> (env, recorded, ty_stack.push((base, owner))),
+    #not(base) -> (env, recorded, ty_stack.push((base, owner))),
+    #tuple(xs) -> (env, recorded, push_tids_rev(xs, owner, ty_stack)),
+    #and(xs) -> (env, recorded, push_tids_rev(xs, owner, ty_stack)),
+    #or(xs) -> (env, recorded, push_tids_rev(xs, owner, ty_stack)),
+    #record(fs) -> (
+      env,
+      recorded,
+      loop {
+        initial i = fs.len - 1;
+        initial .s = ty_stack;
+        while i >= 0;
+        s' = s.push(((fs[i] else #outOfBounds -> def_tf).ty, owner));
+        i' = i - 1;
+      }.s,
+    ),
+    #diff(df) -> (env, recorded, ty_stack.push((df.without_ty, owner)).push((df.base, owner))),
+    #arrow(ar) -> {
+      s0 = ty_stack.push((ar.ret, owner));
+      s1 = match arena_arrow_domain_upper(inputs.ast, tid) { #none -> s0, up -> s0.push((up, owner)) };
+      s2 = loop {
+        initial i = ar.params.len - 1;
+        initial .s = s1;
+        while i >= 0;
+        s' = s.push(((ar.params[i] else #outOfBounds -> def_ap).ty, owner));
+        i' = i - 1;
+      }.s;
+      (env, recorded, s2)
+    },
+    _ -> (env, recorded, ty_stack),
+  }
+}
+
+/// Scans [top_decls] iteratively for any remaining `Type::Hole` nodes not already recorded by direct
+/// return/binding inference and records them cleanly.
+///
+/// ## Params
+/// - [env]: Active `TypeEnv`.
+/// - [inputs]: Front-end `CheckInputs`.
+/// - [top_decls]: Top-level declarations.
+///
+/// ## Returns
+/// Updated `TypeEnv`.
+finalize_unrecorded_type_holes(env: TypeEnv, inputs: CheckInputs, top_decls: [DeclId]) -> TypeEnv {
+  rec0 = loop i {
+    initial .s: Set((int, int, int)) = Set();
+    while i < env.holes.records.len;
+    s' = match env.holes.records[i] { #outOfBounds -> s, h -> s.insert(hole_span_key(h.span)) };
+  }.s;
+  ds0 = loop {
+    initial i = top_decls.len - 1;
+    initial .d: [(DeclId, SymId | #none)] = [];
+    while i >= 0;
+    d' = d.push((top_decls[i] else #outOfBounds -> -1, #none));
+    i' = i - 1;
+  }.d;
+  roots = loop {
+    initial ds = ds0;
+    initial .out: [(AstTypeId, SymId | #none)] = [];
+    while ds.len > 0;
+    top = ds[ds.len - 1] else #outOfBounds -> (-1, #none);
+    rest = ds.slice(0, ds.len - 1);
+    (ds1, es1, o1) = push_decl_type_roots(inputs.ast, top[0], top[1], rest, [], out);
+    (ds2, o2) = drain_expr_type_roots(inputs.ast, es1, ds1, o1);
+    ds' = ds2;
+    out' = o2;
+  }.out;
+  loop {
+    initial .e = env;
+    initial rec = rec0;
+    initial st = roots;
+    while st.len > 0;
+    top = st[st.len - 1] else #outOfBounds -> (-1, #none);
+    rest = st.slice(0, st.len - 1);
+    sp = match arena_type_span(inputs.ast, top[0]) { #none -> span_synthetic(), s -> s };
+    (e2, r2, s2) = step_type_hole_node(e, inputs, top[0], sp, top[1], rec, rest);
+    e' = e2;
+    rec' = r2;
+    st' = s2;
+  }.e
+}

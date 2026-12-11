@@ -150,18 +150,7 @@ local apply_const_bin(tag: int, lhs: int, rhs: int) -> int | #none = if tag == 1
   if rhs == 0 then #none else lhs div rhs
 } else if rhs <= 0 { #none } else { lhs mod rhs };
 
-/// Evaluates a constant integer AST expression iteratively (literals, `-`, `+`, `-`, `*`, `div`, `mod`).
-///
-/// Mirrors `crates/zed-check/src/lit.rs::eval_const_int`.
-///
-/// ## Params
-/// - [ast]: Owning `AstArena`.
-/// - [interner]: Shared `StringInterner`.
-/// - [root]: Expression handle to evaluate.
-///
-/// ## Returns
-/// Exact constant integer value, or `#none` when non-constant or division by zero. Expands one `#enter(eid)`
-/// expression step onto `(work, vals, ok)`.
+/// Expands one `#enter(eid)` expression step onto `(work, vals, ok)`.
 local step_enter_const_int(
   ast: AstArena,
   interner: StringInterner,

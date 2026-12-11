@@ -1,4 +1,4 @@
-//! Canonical interner-independent [KeyExpr] formatting, iterative field-projected algebraic folding
+//! Canonical interner-independent `KeyExpr` formatting, iterative field-projected algebraic folding
 //! (`e.ts div 60`, `-e.score`), field/tuple path type resolution, and length/key-type helpers.
 //!
 //! Mirrors: crates/zed-check/src/order/field_alg.rs

@@ -1,0 +1,272 @@
+//! Prelude type seeding and built-in symbol pre-interning for Phase-2 capability ports, `Store`/`StoreTxn`,
+//! and port resilience policies (`R5-01a/port-types`, `R5-01a/net-proc`, `R5-01a/resilience`).
+//!
+//! Mirrors: crates/zed-check/src/prelude_seed_ports.rs
+
+import intern.interner.{StringInterner, interner_get, interner_intern};
+
+import types.arena_ctors.{arena_array, arena_atom, arena_tuple};
+
+import types.arena_node.{TypeArena, TypeId};
+
+import types.arena_ops.{ty_union};
+
+/// Phase-2 capability port, transactional `Store`/`StoreTxn`, and resilience policy prelude function names.
+PORT_PRELUDE_FUNCS: [Utf8String] = [
+  "readLine",
+  "readStdinBytes",
+  "readFile",
+  "writeFile",
+  "fileExists",
+  "readDir",
+  "clockNow",
+  "now",
+  "wallTime",
+  "netTcpListen",
+  "netTcpConnect",
+  "netTcpAccept",
+  "netTcpSend",
+  "netTcpRecv",
+  "netLocalAddr",
+  "netUdpBind",
+  "netUdpSendTo",
+  "netUdpRecvFrom",
+  "netClose",
+  "runProc",
+  "logWrite",
+  "storeNew",
+  "storeNewGen",
+  "storeBegin",
+  "storeGet",
+  "storePut",
+  "storeDelete",
+  "storeCommit",
+  "storeRollback",
+  "storeGen",
+  "policyTimeout",
+  "policyRetry",
+  "policyHedge",
+  "policyBreakerNew",
+  "policyBreakerCall",
+  "policyRateNew",
+  "policyRateAllow",
+  "policyBoundNew",
+  "policyBoundPush",
+  "policyBoundPop",
+];
+
+/// Pre-interns all Phase-2 port domain names, result/failure atom names, and linear `StoreTxn` resource tags.
+///
+/// ## Params
+/// - [interner]: Active `StringInterner`.
+///
+/// ## Returns
+/// Updated `StringInterner`.
+intern_port_builtins(interner: StringInterner) -> StringInterner {
+  syms: [Utf8String] = [
+    "ok",
+    "permissionDenied",
+    "ioError",
+    "invalidUtf8",
+    "timeout",
+    "invalidLimit",
+    "collision",
+    "intOverflow",
+    "full",
+    "breakerOpen",
+    "contractMismatch",
+    "rateLimited",
+    "stdin",
+    "stdout",
+    "stderr",
+    "clock",
+    "fs",
+    "net",
+    "proc",
+    "log",
+    "store",
+    "policy",
+    "StoreTxn",
+    "storeCommit",
+    "storeRollback",
+  ];
+  loop i {
+    initial .it = interner;
+    while i < syms.len;
+    (it2, _) = interner_intern(it, syms[i] else #outOfBounds -> "");
+    it' = it2;
+  }.it
+}
+
+/// Resolves an interned failure/result atom type in [arena], falling back to `arena.any` if uninterned.
+local atom_ty(arena: TypeArena, interner: StringInterner, name: Utf8String) -> (
+  TypeArena,
+  TypeId,
+) = match interner_get(interner, name) {
+  #none -> (arena, arena.any),
+  sym -> {
+    r = arena_atom(arena, sym.raw);
+    (r.arena, r.id)
+  },
+};
+
+/// Pre-constructed carrier and failure-atom handles shared across port prelude signatures.
+local struct PortAtoms {
+  int_ty: TypeId,
+  bool_ty: TypeId,
+  str_ty: TypeId,
+  bytes_ty: TypeId,
+  unit_ty: TypeId,
+  str_arr: TypeId,
+  pair_int: TypeId,
+  pair_str: TypeId,
+  proc_tup: TypeId,
+  ok: TypeId,
+  perm: TypeId,
+  io_e: TypeId,
+  nf: TypeId,
+  utf8: TypeId,
+  empty: TypeId,
+  to: TypeId,
+  lim: TypeId,
+  coll: TypeId,
+  ovf: TypeId,
+  full: TypeId,
+  brk: TypeId,
+  cm: TypeId,
+  rl: TypeId,
+}
+
+/// Builds [PortAtoms] on [a0] using [interner].
+local port_atoms_new(a0: TypeArena, interner: StringInterner) -> (TypeArena, PortAtoms) {
+  r_sa = arena_array(a0, a0.str_ty);
+  r_pi = arena_tuple(r_sa.arena, [a0.int_ty, a0.int_ty]);
+  r_ps = arena_tuple(r_pi.arena, [a0.str_ty, a0.str_ty]);
+  r_pt = arena_tuple(r_ps.arena, [a0.int_ty, a0.str_ty, a0.str_ty]);
+  (a1, ok) = atom_ty(r_pt.arena, interner, "ok");
+  (a2, perm) = atom_ty(a1, interner, "permissionDenied");
+  (a3, io_e) = atom_ty(a2, interner, "ioError");
+  (a4, nf) = atom_ty(a3, interner, "notFound");
+  (a5, utf8) = atom_ty(a4, interner, "invalidUtf8");
+  (a6, empty) = atom_ty(a5, interner, "empty");
+  (a7, to) = atom_ty(a6, interner, "timeout");
+  (a8, lim) = atom_ty(a7, interner, "invalidLimit");
+  (a9, coll) = atom_ty(a8, interner, "collision");
+  (a10, ovf) = atom_ty(a9, interner, "intOverflow");
+  (a11, full) = atom_ty(a10, interner, "full");
+  (a12, brk) = atom_ty(a11, interner, "breakerOpen");
+  (a13, cm) = atom_ty(a12, interner, "contractMismatch");
+  (a14, rl) = atom_ty(a13, interner, "rateLimited");
+  pa = PortAtoms(
+    int_ty: a0.int_ty,
+    bool_ty: a0.bool_ty,
+    str_ty: a0.str_ty,
+    bytes_ty: a0.bytes_ty,
+    unit_ty: a0.unit,
+    str_arr: r_sa.id,
+    pair_int: r_pi.id,
+    pair_str: r_ps.id,
+    proc_tup: r_pt.id,
+    ok:,
+    perm:,
+    io_e:,
+    nf:,
+    utf8:,
+    empty:,
+    to:,
+    lim:,
+    coll:,
+    ovf:,
+    full:,
+    brk:,
+    cm:,
+    rl:,
+  );
+  (a14, pa)
+}
+
+/// Builds a union return type `(arena, (params, union(rets)))`.
+local mk_sig(a: TypeArena, params: [TypeId], rets: [TypeId]) -> (TypeArena, ([TypeId], TypeId) | #none) {
+  u = ty_union(a, rets);
+  (u.arena, (params, u.id))
+}
+
+/// Seeds stdio/fs/clock/net/proc/log prelude signatures.
+local seed_io_net_sig(a: TypeArena, p: PortAtoms, name: Utf8String) -> (
+  TypeArena,
+  ([TypeId], TypeId) | #none,
+) = if name == "readLine" { mk_sig(a, [], [p.str_ty, p.unit_ty, p.perm, p.utf8, p.io_e, p.to]) } else if name
+  == "readStdinBytes" { mk_sig(a, [p.int_ty], [p.bytes_ty, p.perm, p.lim, p.io_e, p.to]) } else if name
+  == "readFile" { mk_sig(a, [p.str_ty], [p.str_ty, p.nf, p.perm, p.utf8, p.io_e, p.to]) } else if name
+  == "writeFile" { mk_sig(a, [p.str_ty, p.str_ty], [p.unit_ty, p.perm, p.io_e, p.to]) } else if name
+  == "fileExists" { mk_sig(a, [p.str_ty], [p.bool_ty, p.perm, p.io_e, p.to]) } else if name == "readDir" {
+  mk_sig(a, [p.str_ty], [p.str_arr, p.nf, p.perm, p.io_e, p.to])
+} else if name == "clockNow" { mk_sig(a, [], [p.pair_int, p.perm, p.ovf, p.io_e, p.to]) } else if name
+  == "now"
+  || name == "wallTime" { mk_sig(a, [], [p.int_ty, p.perm, p.ovf, p.io_e, p.to]) } else if name
+  == "netTcpListen"
+  || name == "netTcpConnect"
+  || name == "netUdpBind" { mk_sig(a, [p.str_ty], [p.int_ty, p.perm, p.io_e, p.to]) } else if name
+  == "netTcpAccept" { mk_sig(a, [p.int_ty], [p.int_ty, p.nf, p.perm, p.io_e, p.to]) } else if name
+  == "netTcpSend" { mk_sig(a, [p.int_ty, p.str_ty], [p.int_ty, p.nf, p.perm, p.io_e, p.to]) } else if name
+  == "netTcpRecv" {
+  mk_sig(a, [p.int_ty, p.int_ty], [p.str_ty, p.nf, p.perm, p.lim, p.utf8, p.io_e, p.to])
+} else if name == "netLocalAddr" {
+  mk_sig(a, [p.int_ty], [p.str_ty, p.nf, p.perm, p.io_e, p.to])
+} else if name == "netUdpSendTo" {
+  mk_sig(a, [p.int_ty, p.str_ty, p.str_ty], [p.int_ty, p.nf, p.perm, p.io_e, p.to])
+} else if name == "netUdpRecvFrom" {
+  mk_sig(a, [p.int_ty, p.int_ty], [p.pair_str, p.nf, p.perm, p.lim, p.utf8, p.io_e, p.to])
+} else if name == "netClose" { mk_sig(a, [p.int_ty], [p.ok, p.nf, p.io_e, p.to]) } else if name == "runProc" {
+  mk_sig(a, [p.str_ty, p.str_arr], [p.proc_tup, p.nf, p.perm, p.utf8, p.io_e, p.to])
+} else if name == "logWrite" { mk_sig(a, [p.str_ty], [p.ok, p.perm, p.io_e, p.to]) } else { (a, #none) };
+
+/// Seeds `store*` and `policy*` prelude signatures.
+local seed_store_policy_sig(a: TypeArena, p: PortAtoms, name: Utf8String) -> (
+  TypeArena,
+  ([TypeId], TypeId) | #none,
+) = if name == "storeNew" { mk_sig(a, [], [p.int_ty, p.cm, p.to]) } else if name == "storeNewGen" {
+  mk_sig(a, [p.int_ty], [p.int_ty, p.lim, p.cm, p.to])
+} else if name == "storeBegin" { mk_sig(a, [p.int_ty], [p.int_ty, p.nf, p.cm, p.to]) } else if name
+  == "storeGet" { mk_sig(a, [p.int_ty, p.int_ty, p.str_ty], [p.str_ty, p.nf, p.cm, p.to]) } else if name
+  == "storePut" { mk_sig(a, [p.int_ty, p.int_ty, p.str_ty, p.str_ty], [p.ok, p.nf, p.cm, p.to]) } else if name
+  == "storeDelete" { mk_sig(a, [p.int_ty, p.int_ty, p.str_ty], [p.ok, p.nf, p.cm, p.to]) } else if name
+  == "storeCommit" {
+  mk_sig(a, [p.int_ty, p.int_ty], [p.int_ty, p.coll, p.ovf, p.nf, p.cm, p.to])
+} else if name == "storeRollback" { mk_sig(a, [p.int_ty, p.int_ty], [p.ok, p.nf, p.cm, p.to]) } else if name
+  == "storeGen" { mk_sig(a, [p.int_ty], [p.int_ty, p.nf, p.ovf, p.to]) } else if name == "policyTimeout" {
+  mk_sig(a, [p.int_ty, p.int_ty], [p.ok, p.to, p.lim])
+} else if name == "policyRetry" || name == "policyHedge" {
+  mk_sig(a, [p.int_ty, p.int_ty, p.int_ty, p.bool_ty], [p.pair_int, p.cm, p.lim, p.to, p.io_e])
+} else if name == "policyBreakerNew" || name == "policyBoundNew" {
+  mk_sig(a, [p.int_ty, p.int_ty], [p.int_ty, p.lim, p.to])
+} else if name == "policyBreakerCall" {
+  mk_sig(a, [p.int_ty, p.bool_ty, p.int_ty], [p.ok, p.brk, p.io_e, p.nf, p.lim, p.to])
+} else if name == "policyRateNew" {
+  mk_sig(a, [p.int_ty, p.int_ty, p.int_ty], [p.int_ty, p.lim, p.to])
+} else if name == "policyRateAllow" {
+  mk_sig(a, [p.int_ty, p.int_ty], [p.ok, p.rl, p.full, p.nf, p.lim, p.to])
+} else if name == "policyBoundPush" {
+  mk_sig(a, [p.int_ty, p.int_ty], [p.ok, p.full, p.nf, p.to])
+} else if name == "policyBoundPop" { mk_sig(a, [p.int_ty], [p.int_ty, p.empty, p.nf, p.to]) } else {
+  (a, #none)
+};
+
+/// Returns `(updated_arena, (param_types, return_type) | #none)` for a Phase-2 capability port, store, or
+/// resilience policy prelude function.
+///
+/// ## Params
+/// - [arena]: Semantic `TypeArena`.
+/// - [interner]: Shared `StringInterner`.
+/// - [name]: Prelude function name.
+///
+/// ## Returns
+/// Pair `(updated_arena, ([TypeId], TypeId) | #none)`.
+seed_port_prelude_sig(arena: TypeArena, interner: StringInterner, name: Utf8String) -> (
+  TypeArena,
+  ([TypeId], TypeId) | #none,
+) {
+  (a1, p) = port_atoms_new(arena, interner);
+  (a2, r1) = seed_io_net_sig(a1, p, name);
+  match r1 { #none -> seed_store_policy_sig(a2, p, name), sig -> (a2, sig) }
+}

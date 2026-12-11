@@ -43,7 +43,7 @@ import syntax.ast.ids.{ExprId};
 
 import types.float_domain.{FloatKind, float_kind_eq};
 
-/// Extracts `(FloatKind, FloatInterval)` from a float [ScalarDomain], or `#none`.
+/// Extracts `(FloatKind, FloatInterval)` from a float `ScalarDomain`, or `#none`.
 local float_from_scalar(dom: ScalarDomain) -> (FloatKind, FloatInterval) | #none = match dom {
   #float64(iv) -> (#f64, iv),
   #float32(iv) -> (#f32, iv),
@@ -52,7 +52,7 @@ local float_from_scalar(dom: ScalarDomain) -> (FloatKind, FloatInterval) | #none
   _ -> #none,
 };
 
-/// Wraps `(kind, iv)` back into a [ScalarDomain].
+/// Wraps `(kind, iv)` back into a `ScalarDomain`.
 local float_to_scalar(kind: FloatKind, iv: FloatInterval) -> ScalarDomain = match kind {
   #f64 -> #float64(iv:),
   #f32 -> #float32(iv:),
@@ -60,7 +60,7 @@ local float_to_scalar(kind: FloatKind, iv: FloatInterval) -> ScalarDomain = matc
   #bf16 -> #bf16(iv:),
 };
 
-/// Strips `may_nan` from a [FloatInterval].
+/// Strips `may_nan` from a `FloatInterval`.
 local strip_nan(iv: FloatInterval) -> FloatInterval = match fiv_bounds(iv) {
   #none -> fiv_empty(iv.kind),
   (lo, hi) -> fiv_closed(lo, hi, false),

@@ -266,7 +266,7 @@ local enter_apply_type(
   }
 }
 
-/// Dispatches an `#lsEnter(tid)` step over all AST [Type] variants.
+/// Dispatches an `#lsEnter(tid)` step over all AST `Type` variants.
 local enter_ast_type(
   st: LowerState,
   ast: AstArena,
@@ -287,6 +287,7 @@ local enter_ast_type(
       },
       #anyAtom -> st with { out = st.out.push(st.env.arena.any_atom) },
       #infer -> st with { out = st.out.push(st.env.arena.any) },
+      #hole -> st with { out = st.out.push(st.env.arena.any) },
       #record(fields) -> if fields.len == 0 { st with { out = st.out.push(st.env.arena.any_struct) } } else {
         names = loop i {
           initial .ns: [SymId] = [];

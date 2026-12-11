@@ -37,13 +37,13 @@ import syntax.ast.expr_ops.{CallArg};
 
 import syntax.ast.ids.{ExprId};
 
-/// Maps built-in ambient I/O function names to their required [Capability].
+/// Maps built-in ambient I/O function names to their required `Capability`.
 ///
 /// ## Params
 /// - [name]: Built-in callee identifier.
 ///
 /// ## Returns
-/// Required [Capability] or `#none`.
+/// Required `Capability` or `#none`.
 builtin_ambient_capability(name: Utf8String) -> Capability | #none = match name {
   "now" -> #capPort("Clock"),
   "wallTime" -> #capPort("Clock"),
@@ -69,6 +69,12 @@ builtin_ambient_capability(name: Utf8String) -> Capability | #none = match name 
   "readLine" -> #capNamed("stdio"),
   "getEnv" -> #capNamed("env"),
   "envVar" -> #capNamed("env"),
+  "pmu_open" -> #capPort("Pmu"),
+  "pmu_start" -> #capPort("Pmu"),
+  "pmu_stop_read" -> #capPort("Pmu"),
+  "pmu_close" -> #capPort("Pmu"),
+  "heap_alloc_bytes" -> #capPort("Pmu"),
+  "heap_live_objects" -> #capPort("Pmu"),
   _ -> #none,
 };
 
@@ -242,7 +248,7 @@ direct_expr_capabilities(
 /// - [interner]: String interner.
 ///
 /// ## Returns
-/// Required [Capability] or `#none`.
+/// Required `Capability` or `#none`.
 push_target_ambient_capability(
   target: PushTarget,
   passed_port_names: Set(int),
@@ -271,7 +277,7 @@ push_target_ambient_capability(
 /// - [span]: Offending source span.
 ///
 /// ## Returns
-/// Error [DiagDoc] carrying `E_CAPABILITY_MAIN_VALUE`.
+/// Error `DiagDoc` carrying `E_CAPABILITY_MAIN_VALUE`.
 make_main_misuse_diag(kind: MainMisuseKind, span: Span) -> DiagDoc {
   msg = match kind {
     #calledAsFunction -> "`main` is never callable; extract shared logic into a helper function",

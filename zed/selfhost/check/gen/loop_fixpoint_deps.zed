@@ -50,18 +50,28 @@ struct LoopDepGraph {
   consumers_of_stmt: [[int]],
 }
 
-/// Pushes [val] into bucket `xs[idx]` (`RC=1` safe) avoiding duplicates when [dedup] is true.
-local push_bucket(xs: [[int]], idx: int, val: int, dedup: bool) -> [[int]] = if idx >= 0 && idx < xs.len {
+/// Pushes [val] into bucket `xs[idx]` in place (`RC=1` safe via steal-and-restore).
+local push_bucket(xs: [[int]], idx: int, val: int) -> [[int]] = if idx >= 0 && idx < xs.len {
   er: [int] = [];
+  ee: [[int]] = [];
   row = xs[idx] else #outOfBounds -> er;
-  dup = dedup
-    && loop i {
-      initial .h = false;
-      while !h && i < row.len;
-      h' = (row[i] else #outOfBounds -> -1) == val;
-    }.h;
-  if dup then xs else (xs.set(idx, row.push(val)) else #outOfBounds -> [])
+  xs0 = xs.set(idx, er) else #outOfBounds -> ee;
+  xs0.set(idx, row.push(val)) else #outOfBounds -> ee
 } else { xs };
+
+/// Appends expression handles [xs] onto [ew] in place (`RC=1` safe).
+local push_exprs_dep(ew: [ExprId], xs: [ExprId]) -> [ExprId] = loop i {
+  initial .w = ew;
+  while i < xs.len;
+  w' = match xs[i] { #outOfBounds -> w, e -> w.push(e) };
+}.w;
+
+/// Appends statement handles [xs] onto [sw] in place (`RC=1` safe).
+local push_stmts_dep(sw: [StmtId], xs: [StmtId]) -> [StmtId] = loop i {
+  initial .w = sw;
+  while i < xs.len;
+  w' = match xs[i] { #outOfBounds -> w, s -> w.push(s) };
+}.w;
 
 /// Filters top-level statements eligible for SCC pre-convergence and indexes local definitions.
 local collect_active_stmts(ast: AstArena, interner: StringInterner, stmts: [StmtId]) -> (
@@ -120,7 +130,7 @@ local step_scan_dep_stmt(ast: AstArena, sid: StmtId, ew: [ExprId]) -> ([ExprId],
 ) {
   #bind(b) -> (ew.push(b.value), true),
   #expr(v) -> (ew.push(v), true),
-  #push(p) -> (ew.push(p.value) ++ p.target.keys, true),
+  #push(p) -> (push_exprs_dep(ew.push(p.value), p.target.keys), true),
   #decl(_) -> (ew, false),
   #indexedDef(_) -> (ew, false),
   #return(_) -> (ew, false),
@@ -189,7 +199,7 @@ local scan_stmt_deps(
         },
         #block(blk) -> {
           ew' = match blk.tail { #none -> erest, t -> erest.push(t) };
-          sw' = sw ++ blk.stmts;
+          sw' = push_stmts_dep(sw, blk.stmts);
         },
         other -> {
           ew' = push_expr_children(ast, other, erest);
@@ -221,12 +231,13 @@ local map_dep_updates(
 ) -> ([[int]], [[int]], [[int]]) | #none {
   upds = loop u_idx {
     initial .swg = empty_buckets(n_stmts);
+    initial swg_seen: Set((int, int)) = Set();
     initial .su = empty_buckets(n_stmts);
     initial .vu = empty_buckets(n_vars);
     initial .ok = true;
     while ok && u_idx < state.summary.gen_updates.len;
-    (swg', su', vu', ok') = match state.summary.gen_updates[u_idx] {
-      #outOfBounds -> (swg, su, vu, ok),
+    (swg', swg_seen', su', vu', ok') = match state.summary.gen_updates[u_idx] {
+      #outOfBounds -> (swg, swg_seen, su, vu, ok),
       upd -> {
         top_opt: int | #none = match upd.stmt {
           #none -> match upd.expr { #none -> #none, e -> match e2t.get(e) { #notFound -> #none, t -> t } },
@@ -239,14 +250,19 @@ local map_dep_updates(
           },
         };
         match top_opt {
-          #none -> (swg, su, vu, false),
+          #none -> (swg, swg_seen, su, vu, false),
           top -> {
-            su1 = push_bucket(su, top, u_idx, false);
+            su1 = push_bucket(su, top, u_idx);
             match upd.base_sym {
-              #none -> (swg, su1, vu, ok),
+              #none -> (swg, swg_seen, su1, vu, ok),
               base -> match gen_idx.get(base.raw) {
-                #notFound -> (swg, su1, vu, ok),
-                vi -> (push_bucket(swg, top, vi, true), su1, push_bucket(vu, vi, u_idx, false), ok),
+                #notFound -> (swg, swg_seen, su1, vu, ok),
+                vi -> {
+                  (swg1, ss1) = if swg_seen.contains((top, vi)) { (swg, swg_seen) } else {
+                    (push_bucket(swg, top, vi), swg_seen.insert((top, vi)))
+                  };
+                  (swg1, ss1, su1, push_bucket(vu, vi, u_idx), ok)
+                },
               },
             }
           },
@@ -256,6 +272,32 @@ local map_dep_updates(
   };
   if upds.ok then (upds.swg, upds.su, upds.vu) else #none
 }
+
+/// Appends statement [s_idx] onto each gen-var consumer bucket in [rgs] (`RC=1` safe).
+local push_var_consumers(cv: [[int]], rgs: [int], s_idx: int) -> [[int]] = loop j {
+  initial .c = cv;
+  while j < rgs.len;
+  c' = push_bucket(c, rgs[j] else #outOfBounds -> -1, s_idx);
+}.c;
+
+/// Appends deduplicated statement [s_idx] onto producer buckets of [rls] (`O(|rls| log |rls|)`, `RC=1`).
+local push_stmt_consumers(
+  cs: [[int]],
+  rls: [SymId],
+  local_def_stmt: Map(int, int),
+  s_idx: int,
+) -> [[int]] = loop j {
+  initial .c = cs;
+  initial seen: Set(int) = Set();
+  while j < rls.len;
+  lsym = rls[j] else #outOfBounds -> SymId(raw: -1);
+  (c', seen') = match local_def_stmt.get(lsym.raw) {
+    #notFound -> (c, seen),
+    def_s -> if def_s != s_idx && !seen.contains(def_s) {
+      (push_bucket(c, def_s, s_idx), seen.insert(def_s))
+    } else { (c, seen) },
+  };
+}.c;
 
 /// Builds reverse consumer adjacency lists `(consumers_of_var, consumers_of_stmt)`.
 local build_dep_consumers(
@@ -271,22 +313,8 @@ local build_dep_consumers(
     initial .cv = empty_buckets(n_vars);
     initial .cs = empty_buckets(n_stmts);
     while s_idx < n_stmts;
-    rgs = rg[s_idx] else #outOfBounds -> ei;
-    cv' = loop j {
-      initial .c = cv;
-      while j < rgs.len;
-      c' = push_bucket(c, rgs[j] else #outOfBounds -> -1, s_idx, false);
-    }.c;
-    rls = rl[s_idx] else #outOfBounds -> esym;
-    cs' = loop j {
-      initial .c = cs;
-      while j < rls.len;
-      lsym = rls[j] else #outOfBounds -> SymId(raw: -1);
-      c' = match local_def_stmt.get(lsym.raw) {
-        #notFound -> c,
-        def_s -> if def_s != s_idx then push_bucket(c, def_s, s_idx, true) else c,
-      };
-    }.c;
+    cv' = push_var_consumers(cv, rg[s_idx] else #outOfBounds -> ei, s_idx);
+    cs' = push_stmt_consumers(cs, rl[s_idx] else #outOfBounds -> esym, local_def_stmt, s_idx);
   };
   (cons.cv, cons.cs)
 }

@@ -25,15 +25,46 @@ import check.effects.dead_types.{
 
 import check.effects.demand_cone.{check_unit_demand_cones};
 
-import check.effects.direct_pure.{is_builtin_or_unresolved_callee, is_builtin_write_sink_name};
+import check.effects.direct_pure.{
+  is_builtin_or_unresolved_callee,
+  is_builtin_void_sink_name,
+  is_builtin_write_sink_name,
+};
 
 import check.effects.graph.{infer_unit_effects_graph};
 
-import check.effects.idempotent.{compose_effect_sequence};
+import check.effects.idempotent.{
+  E_EOP_NON_IDEMPOTENT_COMBINATOR,
+  EopCombinatorKind,
+  compose_effect_sequence,
+  eop_combinator_from_name,
+  eop_combinator_label,
+  idemp_allows_pure_par,
+};
 
 import check.effects.idempotent_ast.{analyze_unit_idempotent_writes};
 
 import check.effects.idempotent_compose.{IdempotencyReason, IdempotentWriteSummary, WriteIdempotency};
+
+import check.effects.idempotent_eop.{
+  EopCombinatorSite,
+  check_eop_combinator_idempotency,
+  check_unit_eop_combinators,
+};
+
+import check.effects.idempotent_wire.{
+  E_IDEMPOTENT_WRITE_CONTRACT,
+  E_RESOURCE_MISSING_CLOSE,
+  E_RESOURCE_NON_IDEMPOTENT_CLOSE,
+  check_unit_idempotent_contracts,
+};
+
+import check.effects.memoized.{
+  E_MEMOIZED_CRYPTOSAFE,
+  E_MEMOIZED_IMPURE,
+  check_memoized_decls,
+  decl_has_memoized_annot,
+};
 
 import check.effects.par_bool_type.{FinishParBoolOut, finish_par_bool};
 
@@ -99,8 +130,10 @@ infer_unit_effects(
   t0 = infer_unit_effects_graph(env, dead0, ast, top_decls, resolved, interner);
   idemp = analyze_unit_idempotent_writes(ast, top_decls, resolved, t0, interner);
   effects = t0 with { def_idempotency = idemp };
-  env1 = run_cryptosafe_checks(env, effects.dead_branches, ast, top_decls, resolved, interner);
-  InferEffectsOut(env: env1, effects:)
+  env1 = check_unit_idempotent_contracts(env, effects, ast, top_decls, resolved, interner);
+  env2 = run_cryptosafe_checks(env1, effects.dead_branches, ast, top_decls, resolved, interner);
+  env3 = check_memoized_decls(env2, effects, ast, top_decls, resolved, interner);
+  InferEffectsOut(env: env3, effects:)
 }
 
 /// Runs standalone `$O(|AST| + V + E)` external-effect inference on a parsed and resolved unit.
@@ -288,12 +321,25 @@ effects_record_pruned_if(
   cond_atoms: TypeId,
 ) -> PruneBranchOut {
   _ = (
+    is_builtin_void_sink_name("print"),
     is_builtin_write_sink_name("print"),
     is_builtin_or_unresolved_callee(inputs.resolved, cond),
     expr_type_contradicts_pol(env, cond, true),
     is_else_arm_dead(env, inputs.ast, cond_atoms, #none),
     record_pruned_if_else_branch(env, dead, #none, cond, prev_unreach),
     compose_effect_sequence([]),
+    E_EOP_NON_IDEMPOTENT_COMBINATOR,
+    E_IDEMPOTENT_WRITE_CONTRACT,
+    E_RESOURCE_MISSING_CLOSE,
+    E_RESOURCE_NON_IDEMPOTENT_CLOSE,
+    E_MEMOIZED_IMPURE,
+    E_MEMOIZED_CRYPTOSAFE,
+    eop_combinator_label,
+    eop_combinator_from_name,
+    idemp_allows_pure_par,
+    check_eop_combinator_idempotency,
+    check_unit_eop_combinators,
+    decl_has_memoized_annot,
   );
   record_pruned_if_branch(env, dead, branch, cond, prev_unreach, pure_cond, cond_atoms)
 }

@@ -49,12 +49,14 @@ struct BareExprInfo { expr_span: Span, remove_span: Span, can_prefix_discard: bo
 /// ## Returns
 /// Updated `DiagDoc`.
 set_primary_label(doc: DiagDoc, msg: Utf8String) -> DiagDoc = if doc.labels.len == 0 { doc } else {
-  match doc.labels[0] {
-    #outOfBounds -> doc,
+  lbls0 = doc.labels;
+  d0 = doc with { labels = [] };
+  match lbls0[0] {
+    #outOfBounds -> d0,
     first -> {
       updated = Label(span: first.span, message: msg, primary: first.primary);
-      next_lbls = doc.labels.set(0, updated) else #outOfBounds -> [];
-      doc with { labels = next_lbls }
+      next_lbls = lbls0.set(0, updated) else #outOfBounds -> [];
+      d0 with { labels = next_lbls }
     },
   }
 };

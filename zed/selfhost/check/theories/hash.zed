@@ -200,7 +200,7 @@ local sort_op_entries(xs: [OpHashEntry]) -> [OpHashEntry] {
 /// - [interner]: String interner.
 ///
 /// ## Returns
-/// Updated [Hasher].
+/// Updated `Hasher`.
 local hash_ops_sorted(h: Hasher, ops: [TheoryOpSpec], arena: TypeArena, interner: StringInterner) -> Hasher {
   def_ar = ArrowRequirement(param_types: [], guard: #none, ret_type: TypeId(raw: 0), is_failure_arrow: false);
   raw = loop i {
@@ -426,7 +426,7 @@ local sort_law_entries(xs: [LawHashEntry]) -> [LawHashEntry] {
 /// - [interner]: String interner.
 ///
 /// ## Returns
-/// Canonical 32-byte BLAKE3 [Digest].
+/// Canonical 32-byte BLAKE3 `Digest`.
 compute_theory_interface_digest(
   name: SymId,
   type_params: [SymId],

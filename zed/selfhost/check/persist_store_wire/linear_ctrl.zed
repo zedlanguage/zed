@@ -1,0 +1,285 @@
+//! Control-flow (`if`, `match`, `loop`, `lambda`) linear `StoreTxn` branch join, child traversal, and
+//! capture-rejection helpers for `check.persist_store_wire.linear` (`design/03-06 §6.8`).
+//!
+//! Mirrors: crates/zed-check/src/persist_store_wire/linear_ctrl.rs
+
+import check.persist_store_wire.types.{StoreOpCall};
+
+import check.ports_consume.{E_UNCONSUMED_RESOURCE};
+
+import diag.model.{DiagDoc, diag_error};
+
+import intern.interner.{StringInterner, SymId};
+
+import resolve.lookup.{ResolvedUnit};
+
+import resolve.lookup_tables.{lookup_expr_resolution};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{AstArena, arena_expr, arena_expr_span, arena_stmt};
+
+import syntax.ast.expr.{Expr};
+
+import syntax.ast.expr_ops.{CallArg, MatchArm, RecordField};
+
+import syntax.ast.ids.{ExprId};
+
+/// Linear lifecycle state of a bound `StoreTxn` definition.
+///
+/// ## Variants
+/// - [#live]: Created at `Span`, not yet consumed.
+/// - [#consumed]: Consumed at `Span` via `store_commit`, `store_rollback`, or threaded update.
+type TxnState = #live(Span) | #consumed(Span);
+
+/// Read-only context threaded through linear `StoreTxn` checking.
+///
+/// ## Fields
+/// - [store_ops]: Checked per-expression persistent store ops.
+/// - [ast]: Parsed `AstArena`.
+/// - [resolved]: Resolved compilation unit.
+/// - [interner]: Shared `StringInterner`.
+/// - [defs_by_name]: Span-sorted definition index built by `build_defs_by_name`.
+struct LinearCtx {
+  store_ops: Map(ExprId, StoreOpCall),
+  ast: AstArena,
+  resolved: ResolvedUnit,
+  interner: StringInterner,
+  defs_by_name: Map(int, [(Span, int)]),
+}
+
+/// Constructs an `E_UNCONSUMED_RESOURCE` diagnostic at [span] with [msg].
+///
+/// ## Params
+/// - [span]: Offending source span.
+/// - [msg]: Diagnostic headline.
+///
+/// ## Returns
+/// Error-severity `DiagDoc`.
+unconsumed_diag(span: Span, msg: Utf8String) -> DiagDoc = diag_error(E_UNCONSUMED_RESOURCE, span, msg);
+
+/// Returns `true` when [st] is `#live(_)`.
+txn_is_live(st: TxnState) -> bool = match st { #live(_) -> true, #consumed(_) -> false };
+
+/// Returns `true` when [st] is `#consumed(_)`.
+txn_is_consumed(st: TxnState) -> bool = match st { #consumed(_) -> true, #live(_) -> false };
+
+/// Appends simple sub-expressions of [expr] onto [out] for linear-capture and discard scanning.
+///
+/// ## Params
+/// - [ast]: Parsed `AstArena`.
+/// - [expr]: AST expression node.
+/// - [out]: Existing expression list.
+///
+/// ## Returns
+/// Extended `[ExprId]`.
+push_simple_children(ast: AstArena, expr: Expr, out: [ExprId]) -> [ExprId] = match expr {
+  #unary(u) -> out.push(u.operand),
+  #binary(b) -> out.push(b.lhs).push(b.rhs),
+  #infixCall(ic) -> out.push(ic.lhs).push(ic.rhs),
+  #tuple(xs) -> out.concat(xs),
+  #array(xs) -> out.concat(xs),
+  #parBool(pb) -> out.concat(pb.operands),
+  #call(c) -> push_call_args(out.push(c.callee), c.args),
+  #methodCall(mc) -> push_call_args(out.push(mc.receiver), mc.args),
+  #field(f) -> out.push(f.receiver),
+  #safeField(f) -> out.push(f.receiver),
+  #index(ix) -> out.push(ix.receiver).push(ix.index),
+  #record(fs) -> loop i {
+    initial .acc = out;
+    while i < fs.len;
+    f = fs[i] else #outOfBounds -> RecordField(name: SymId(raw: -1), value: #none, span: span_synthetic());
+    acc' = match f.value { #none -> acc, v -> acc.push(v) };
+  }.acc,
+  #match(mx) -> loop i {
+    initial .acc = out.push(mx.scrutinee);
+    while i < mx.arms.len;
+    a = mx.arms[i] else #outOfBounds -> MatchArm(pat: -1, guard: #none, body: -1, span: span_synthetic());
+    acc' = acc.push(a.body);
+  }.acc,
+  #block(blk) -> {
+    o1 = loop i {
+      initial .acc = out;
+      while i < blk.stmts.len;
+      sid = blk.stmts[i] else #outOfBounds -> -1;
+      acc' = match arena_stmt(ast, sid) { #bind(b) -> acc.push(b.value), #expr(e) -> acc.push(e), _ -> acc };
+    }.acc;
+    match blk.tail { #none -> o1, t -> o1.push(t) }
+  },
+  _ -> out,
+};
+
+/// Appends present call-argument value handles onto [out].
+local push_call_args(out: [ExprId], args: [CallArg]) -> [ExprId] = loop i {
+  initial .acc = out;
+  while i < args.len;
+  a = args[i] else #outOfBounds -> CallArg(label: #none, value: #none, span: span_synthetic());
+  acc' = match a.value { #none -> acc, v -> acc.push(v) };
+}.acc;
+
+/// Rejects any closure body [body] referencing a currently live outer `StoreTxn` in [outer_state].
+///
+/// ## Params
+/// - [ast]: Parsed `AstArena`.
+/// - [resolved]: Resolved compilation unit.
+/// - [body]: Lambda body expression handle.
+/// - [outer_state]: Active outer `DefId.raw -> TxnState` map.
+/// - [diags]: Accumulating diagnostics.
+///
+/// ## Returns
+/// Updated `[DiagDoc]`.
+check_lambda_no_txn_capture(
+  ast: AstArena,
+  resolved: ResolvedUnit,
+  body: ExprId,
+  outer_state: Map(int, TxnState),
+  diags: [DiagDoc],
+) -> [DiagDoc] = if outer_state.len == 0 { diags } else {
+  loop {
+    initial stack: [ExprId] = [body];
+    initial .ds = diags;
+    while stack.len > 0;
+    eid = stack[stack.len - 1] else #outOfBounds -> -1;
+    rest = stack.slice(0, stack.len - 1);
+    d1 = match lookup_expr_resolution(resolved.tables, eid) {
+      #resSingle(def_id) -> match outer_state.get(def_id.raw) {
+        #live(_) -> {
+          sp = match arena_expr_span(ast, eid) { #none -> span_synthetic(), s -> s };
+          msg = "linear `StoreTxn` cannot be captured by a closure (`mustConsume(by: [commit, rollback])`)";
+          ds.push(unconsumed_diag(sp, msg))
+        },
+        _ -> ds,
+      },
+      _ -> ds,
+    };
+    ds' = d1;
+    stack' = match arena_expr(ast, eid) { #none -> rest, expr -> push_simple_children(ast, expr, rest) };
+  }.ds
+};
+
+/// Joins `then` and `else` branch states for an `if` expression, diagnosing branch consumption disagreement.
+///
+/// ## Params
+/// - [orig]: Pre-branch state map.
+/// - [then_st]: Post-`then` state map.
+/// - [else_st]: Post-`else` state map.
+/// - [span]: `if` expression span.
+/// - [diags]: Accumulating diagnostics.
+///
+/// ## Returns
+/// Pair `(merged_state, updated_diags)`.
+join_if_states(
+  orig: Map(int, TxnState),
+  then_st: Map(int, TxnState),
+  else_st: Map(int, TxnState),
+  span: Span,
+  diags: [DiagDoc],
+) -> (Map(int, TxnState), [DiagDoc]) {
+  ks = orig.keys();
+  d1 = loop i {
+    initial .ds = diags;
+    while i < ks.len;
+    k = ks[i] else #outOfBounds -> -1;
+    is_live = match orig.get(k) { #live(_) -> true, _ -> false };
+    if is_live {
+      tc = match then_st.get(k) { #consumed(_) -> true, _ -> false };
+      ec = match else_st.get(k) { #consumed(_) -> true, _ -> false };
+      if tc != ec {
+        msg = "branches disagree on consuming linear `StoreTxn` (`mustConsume(by: [commit, rollback])`)";
+        ds' = ds.push(unconsumed_diag(span, msg));
+      };
+    };
+  }.ds;
+  tks = then_st.keys();
+  merged = loop i {
+    initial .m = orig;
+    while i < tks.len;
+    k = tks[i] else #outOfBounds -> -1;
+    m' = match then_st.get(k) { #consumed(sp) -> m.set(k, #consumed(sp)), _ -> m };
+  }.m;
+  (merged, d1)
+}
+
+/// Joins all `match` arm states, diagnosing any arm disagreement on consuming outer live `StoreTxn` handles.
+///
+/// ## Params
+/// - [orig]: Pre-match state map.
+/// - [arm_states]: Per-arm post-state maps.
+/// - [span]: `match` expression span.
+/// - [diags]: Accumulating diagnostics.
+///
+/// ## Returns
+/// Pair `(merged_state, updated_diags)`.
+join_match_states(
+  orig: Map(int, TxnState),
+  arm_states: [Map(int, TxnState)],
+  span: Span,
+  diags: [DiagDoc],
+) -> (Map(int, TxnState), [DiagDoc]) = if arm_states.len == 0 { (orig, diags) } else {
+  first_st: Map(int, TxnState) = arm_states[0] else #outOfBounds -> Map();
+  ks = orig.keys();
+  d1 = loop i {
+    initial .ds = diags;
+    while i < ks.len;
+    k = ks[i] else #outOfBounds -> -1;
+    is_live = match orig.get(k) { #live(_) -> true, _ -> false };
+    if is_live {
+      fc = match first_st.get(k) { #consumed(_) -> true, _ -> false };
+      dis = loop j {
+        initial .bad = false;
+        while j < arm_states.len && !bad;
+        if j >= 1 {
+          aj: Map(int, TxnState) = arm_states[j] else #outOfBounds -> Map();
+          ac = match aj.get(k) { #consumed(_) -> true, _ -> false };
+          if ac != fc {
+            bad' = true;
+          };
+        };
+      }.bad;
+      if dis {
+        msg = "match arms disagree on consuming linear `StoreTxn` (`mustConsume(by: [commit, rollback])`)";
+        ds' = ds.push(unconsumed_diag(span, msg));
+      };
+    };
+  }.ds;
+  fks = first_st.keys();
+  merged = loop i {
+    initial .m = orig;
+    while i < fks.len;
+    k = fks[i] else #outOfBounds -> -1;
+    m' = match first_st.get(k) { #consumed(sp) -> m.set(k, #consumed(sp)), _ -> m };
+  }.m;
+  (merged, d1)
+};
+
+/// Diagnoses any live `StoreTxn` handles leaked inside a loop body that were neither outer nor loop-initial.
+///
+/// ## Params
+/// - [outer]: Pre-loop state map.
+/// - [loop_st]: Post-loop-body state map.
+/// - [init_txns]: Set of loop-initial transaction `DefId.raw` handles.
+/// - [diags]: Accumulating diagnostics.
+///
+/// ## Returns
+/// Updated `[DiagDoc]`.
+check_leaked_loop_txns(
+  outer: Map(int, TxnState),
+  loop_st: Map(int, TxnState),
+  init_txns: Set(int),
+  diags: [DiagDoc],
+) -> [DiagDoc] {
+  ks = loop_st.keys();
+  loop i {
+    initial .ds = diags;
+    while i < ks.len;
+    k = ks[i] else #outOfBounds -> -1;
+    if !outer.contains(k) && !init_txns.contains(k) {
+      ds' = match loop_st.get(k) {
+        #live(sp) -> ds.push(
+          unconsumed_diag(sp, "linear `StoreTxn` leaked inside loop (`mustConsume(by: [commit, rollback])`)"),
+        ),
+        _ -> ds,
+      };
+    };
+  }.ds
+}

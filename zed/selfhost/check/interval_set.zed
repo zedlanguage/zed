@@ -5,6 +5,8 @@
 
 import check.lit.{parse_int_lexeme};
 
+import check.prelude_corpus.{classify_atom_complement_is};
+
 import check.s5b_core.diag_helpers.{invalid_op_diag, merge_operand_atoms, push_constrained_diag};
 
 import check.s5b_core.env.{TypeEnv, TypedUnit, env_is_subtype, typed_unit_expr_type};
@@ -55,9 +57,9 @@ interval_set_brand_field() -> Utf8String = "__zed_interval_set";
 interval_set_brand_atom() -> Utf8String = "intervalSet";
 
 /// Classified lowering target for `expr is [not] T` in both ZIR and kernel.
-type IsTestKind = #isAtom(SymId) | #isConst(bool) | #isIntervalSet(TestIntervalSetSpec);
+type IsTestKind = #isAtom(SymId) | #isAnyAtom(bool) | #isConst(bool) | #isIntervalSet(TestIntervalSetSpec);
 
-/// Constructs the canonical branded `IntervalSet` [TypeId] in [arena].
+/// Constructs the canonical branded `IntervalSet` `TypeId` in [arena].
 make_interval_set_type(arena: TypeArena, it: StringInterner) -> (TypeArena, StringInterner, TypeId) {
   (it1, f) = interner_intern(it, interval_set_brand_field());
   (it2, tag) = interner_intern(it1, interval_set_brand_atom());
@@ -70,7 +72,7 @@ make_interval_set_type(arena: TypeArena, it: StringInterner) -> (TypeArena, Stri
 lower_interval_set_named_type(env: TypeEnv, name: Utf8String) -> TypeId | #none = if name
   == "IntervalSet" then env.interval_set_ty else #none;
 
-/// Converts a [CanonicalIntervalSet] into a [TestIntervalSetSpec].
+/// Converts a `CanonicalIntervalSet` into a `TestIntervalSetSpec`.
 canonical_to_zir_spec(set: CanonicalIntervalSet, negated: bool) -> TestIntervalSetSpec {
   ivs = cis_intervals(set);
   zivs = loop i {
@@ -82,7 +84,7 @@ canonical_to_zir_spec(set: CanonicalIntervalSet, negated: bool) -> TestIntervalS
   test_interval_set_new(zivs, negated)
 }
 
-/// Extracts a finite `i64` [TestIntervalSetSpec] for an `is` expression, if applicable.
+/// Extracts a finite `i64` `TestIntervalSetSpec` for an `is` expression, if applicable.
 extract_is_expr_spec(unit: TypedUnit, eid: ExprId, negated: bool) -> TestIntervalSetSpec
   | #none = match unit.is_test_types.get(eid) {
   #notFound -> #none,
@@ -92,7 +94,7 @@ extract_is_expr_spec(unit: TypedUnit, eid: ExprId, negated: bool) -> TestInterva
   },
 };
 
-/// Extracts a finite `i64` [TestIntervalSetSpec] for a `Pat::Is` pattern, if applicable.
+/// Extracts a finite `i64` `TestIntervalSetSpec` for a `Pat::Is` pattern, if applicable.
 extract_is_pat_spec(unit: TypedUnit, pid: PatId) -> TestIntervalSetSpec | #none = match unit.pat_is_types.get(
   pid,
 ) {
@@ -113,9 +115,12 @@ classify_is_expr(unit: TypedUnit, ast: AstArena, eid: ExprId, negated: bool, ast
       t -> match arena_get(unit.arena, t) { #boolLit(b) -> b, _ -> #none },
     };
     match const_hit {
-      #none -> match extract_is_expr_spec(unit, eid, negated) {
-        #none -> #none,
-        spec -> #isIntervalSet(spec),
+      #none -> match classify_atom_complement_is(unit.arena, unit.is_test_types, unit.expr_types, ast, eid) {
+        #none -> match extract_is_expr_spec(unit, eid, negated) {
+          #none -> #none,
+          spec -> #isIntervalSet(spec),
+        },
+        invert -> #isAnyAtom(invert),
       },
       b -> #isConst(b),
     }
@@ -134,7 +139,7 @@ local pat_i64(ast: AstArena, it: StringInterner, pid: PatId) -> int | #none = ma
   _ -> #none,
 };
 
-/// Collapses a pure multi-range/literal integer `Pat::Or` into a single [TestIntervalSetSpec] (iterative).
+/// Collapses a pure multi-range/literal integer `Pat::Or` into a single `TestIntervalSetSpec` (iterative).
 extract_or_pat_spec(ast: AstArena, it: StringInterner, items: [PatId]) -> TestIntervalSetSpec | #none {
   empty_pids: [PatId] = [];
   st = loop {

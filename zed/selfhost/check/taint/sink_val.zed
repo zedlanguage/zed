@@ -27,7 +27,7 @@ import check.taint.param_mask.{
 
 import check.taint.path_map_a.{sym_path_eq};
 
-import check.taint.sink_flow.{TaintBuilder, taint_builder_node};
+import check.taint.sink_flow.{TaintBuilder, scatter_param_fn_args, taint_builder_node};
 
 import check.taint.sink_flow_a.{ParamTaintInfo, sentinel_param_taint_info};
 
@@ -241,12 +241,13 @@ record_param_fn_call(
   args: [CallArg],
   arg_vals: [TaintVal],
 ) -> TaintBuilder = if !b.record_flows || param_mask_is_empty(callee_pmask) { b } else {
-  call_args = loop pos {
+  raw_args = loop pos {
     initial .out: [ParamFnCallArg] = [];
     while pos < args.len;
     av = arg_vals[pos] else #outOfBounds -> taint_val_clean();
     out' = out.push(ParamFnCallArg(label: #none, param_mask: av.param_mask, taint: taint_val_effective(av)));
   }.out;
+  call_args = scatter_param_fn_args(b, raw_args);
   record_synthetic_param_fn_call(b, callee_pmask, field_path, call_args)
 };
 
@@ -300,14 +301,15 @@ record_param_ufcs_call(
         a0 = [
           ParamFnCallArg(label: #none, param_mask: recv_val.param_mask, taint: taint_val_effective(recv_val)),
         ];
-        call_args = loop pos {
-          initial .out = a0;
+        tail = loop pos {
+          initial .out: [ParamFnCallArg] = [];
           while pos < args.len;
           av = arg_vals[pos] else #outOfBounds -> taint_val_clean();
           out' = out.push(
             ParamFnCallArg(label: #none, param_mask: av.param_mask, taint: taint_val_effective(av)),
           );
         }.out;
+        call_args = a0.concat(scatter_param_fn_args(b, tail));
         push_param_fn_call(
           b,
           cur_nid,

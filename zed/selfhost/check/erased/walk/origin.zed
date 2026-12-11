@@ -140,6 +140,17 @@ local step_origin_node(
     #lambda(_) -> (if idx.impure_exprs.contains(c.callee) then #knownImpure else #knownPure, rest),
     _ -> (#knownPure, rest),
   },
+  #remap(r) -> {
+    s1 = rest.push(r.source);
+    s2 = loop i {
+      initial .s = s1;
+      while i < r.out_keys.len;
+      s' = match r.out_keys[i] { #outOfBounds -> s, lv -> s.push(lv.expr) };
+    }.s;
+    s3 = s2.push(r.out_val);
+    s4 = match r.reducer { #none -> s3, red -> s3.push(red) };
+    (#knownPure, s4)
+  },
   _ -> (#knownPure, rest),
 };
 

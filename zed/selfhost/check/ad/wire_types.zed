@@ -1,0 +1,164 @@
+//! Surface AD and symbolic transform metadata (`LinalgCallSite`, `AdSurfaceKind`, `AdInvokeMode`, `AdTarget`,
+//! `AdCallPlan`, `LinalgAdUnitData`, `AdOptions`) (`R6-02a` & `R6-02b`).
+//!
+//! Mirrors: crates/zed-check/src/ad/wire.rs
+
+import intern.interner.{SymId};
+
+import resolve.model.{DefId};
+
+import span.types.{Span};
+
+import syntax.ast.ids.{ExprId};
+
+import types.arena_node.{TypeId};
+
+import zir.layout.core.{ZirLayout};
+
+/// Permanent diagnostic code for symbolic `simplify`/`expand` on floats without `laws: #reals`.
+E_SYM_FLOAT_LAWS = "E_SYM_FLOAT_LAWS";
+
+/// Static shape & layout specialization metadata recorded at a `matmul` call site (`R6-02a`).
+///
+/// ## Fields
+/// - [m]: Static row count `M` of left operand `A`.
+/// - [k]: Static contraction dimension `K`.
+/// - [n]: Static column count `N` of right operand `B`.
+/// - [layout]: Optional verified `with layout(...)` descriptor (including GF(2) XOR swizzle).
+struct LinalgCallSite { m: int | #none, k: int | #none, n: int | #none, layout: ZirLayout | #none }
+
+/// Surface AD or symbolic transform operator kind (`R6-02b`).
+///
+/// ## Variants
+/// - [#jvp]: Forward-mode `jvp`.
+/// - [#vjp]: Reverse-mode `vjp`.
+/// - [#grad]: Reverse-mode scalar `grad` / `gradient`.
+/// - [#hvp]: Forward-over-reverse Hessian-vector product `hvp`.
+/// - [#symDiff]: Symbolic derivative `diff` / `derivative`.
+/// - [#symSimplify]: Symbolic algebraic simplification `simplify`.
+/// - [#symExpand]: Symbolic polynomial expansion `expand`.
+type AdSurfaceKind = #jvp | #vjp | #grad | #hvp | #symDiff | #symSimplify | #symExpand;
+
+/// Returns `true` for symbolic algebra operators (`diff`/`derivative`/`simplify`/`expand`).
+ad_kind_is_symbolic(k: AdSurfaceKind) -> bool = match k {
+  #symDiff -> true,
+  #symSimplify -> true,
+  #symExpand -> true,
+  _ -> false,
+};
+
+/// Canonical operator display name.
+ad_kind_name(k: AdSurfaceKind) -> Utf8String = match k {
+  #jvp -> "jvp",
+  #vjp -> "vjp",
+  #grad -> "grad",
+  #hvp -> "hvp",
+  #symDiff -> "diff",
+  #symSimplify -> "simplify",
+  #symExpand -> "expand",
+};
+
+/// Invocation mode of a surface AD / symbolic call expression.
+///
+/// ## Variants
+/// - [#curried]: Curried transform returning a callable function value.
+/// - [#applied]: Fully applied evaluation.
+/// - [#vjpPullback]: Two-stage pullback `vjp(f, x...) -> (y, u -> dx)`.
+type AdInvokeMode = #curried | #applied | #vjpPullback;
+
+/// Differentiated/transformed callee target resolved at type-checking time.
+///
+/// ## Variants
+/// - [#topFunc]: Direct top-level function definition (`f` or `f::zir`).
+/// - [#inlineLambda]: Inline capture-free lambda expression.
+/// - [#nestedAd]: Nested curried AD/symbolic call expression.
+type AdTarget = #topFunc(DefId) | #inlineLambda(ExprId) | #nestedAd(ExprId);
+
+/// Parsed optional named arguments on an AD/symbolic surface call.
+///
+/// ## Fields
+/// - [axis]: Differentiated parameter axis (`0` by default).
+/// - [use_reals]: `true` when `laws: #reals` was explicitly supplied.
+/// - [kinks_zero]: `true` when `kinks: #zero` was explicitly supplied.
+/// - [checkpoints]: Optional Revolve checkpoint slot budget (`checkpoints: k`).
+/// - [steps]: Optional Revolve step count hint (`steps: n`).
+struct AdOptions {
+  axis: int,
+  use_reals: bool,
+  kinks_zero: bool,
+  checkpoints: int | #none,
+  steps: int | #none,
+}
+
+/// Returns default [AdOptions].
+ad_options_default() -> AdOptions = AdOptions(
+  axis: 0,
+  use_reals: false,
+  kinks_zero: false,
+  checkpoints: #none,
+  steps: #none,
+);
+
+/// Checked call plan recorded on `TypedUnit` for elaboration into ZIR and `zed-kernel`.
+///
+/// ## Fields
+/// - [kind]: Operator kind.
+/// - [mode]: Invocation mode.
+/// - [target]: Resolved callable target.
+/// - [target_expr]: Underlying AST expression of the target (unwrapped from `f::zir`).
+/// - [arg_exprs]: Value argument expressions (excluding `f` and named options).
+/// - [arg_tys]: Value argument semantic types matching `arg_exprs`.
+/// - [param_tys]: Primal parameter types of `f`.
+/// - [ret_ty]: Primal return type of `f`.
+/// - [result_ty]: Overall checked result type of this call expression.
+/// - [axis]: Differentiated parameter axis for `#symDiff`.
+/// - [use_reals]: `true` when `laws: #reals` was explicitly supplied.
+/// - [kinks_zero]: `true` when `kinks: #zero` was explicitly supplied.
+/// - [checkpoints]: Optional Revolve checkpoint slot budget.
+/// - [steps]: Optional Revolve step count hint.
+/// - [may_kink]: `true` when the callee contains non-smooth `abs`/`min`/`max` kinks.
+/// - [span]: Source span of the call site.
+struct AdCallPlan {
+  kind: AdSurfaceKind,
+  mode: AdInvokeMode,
+  target: AdTarget,
+  target_expr: ExprId,
+  arg_exprs: [ExprId],
+  arg_tys: [TypeId],
+  param_tys: [TypeId],
+  ret_ty: TypeId,
+  result_ty: TypeId,
+  axis: int,
+  use_reals: bool,
+  kinks_zero: bool,
+  checkpoints: int | #none,
+  steps: int | #none,
+  may_kink: bool,
+  span: Span,
+}
+
+/// Compact side-table bundle carried on `TypedUnit` and `TypeEnv` for linalg specialization and AD/symbolic
+/// lowering.
+///
+/// ## Fields
+/// - [trusted_prelude_start]: Byte offset where embedded prelude begins (`#none` if none).
+/// - [linalg_atoms]: Interned `(#dimensionMismatch, #singularMatrix)` atom symbols.
+/// - [linalg_call_sites]: Static shape / layout metadata attached to verified `matmul` call sites.
+/// - [ad_calls]: Checked surface AD and symbolic call plans keyed by call `ExprId`.
+/// - [not_diff_sym]: Interned `#notDifferentiable` symbol populated when AD calls exist.
+struct LinalgAdUnitData {
+  trusted_prelude_start: int | #none,
+  linalg_atoms: (SymId, SymId) | #none,
+  linalg_call_sites: Map(ExprId, LinalgCallSite),
+  ad_calls: Map(ExprId, AdCallPlan),
+  not_diff_sym: SymId | #none,
+}
+
+/// Creates an empty [LinalgAdUnitData].
+linalg_ad_unit_data_new() -> LinalgAdUnitData = LinalgAdUnitData(
+  trusted_prelude_start: #none,
+  linalg_atoms: #none,
+  linalg_call_sites: Map(),
+  ad_calls: Map(),
+  not_diff_sym: #none,
+);

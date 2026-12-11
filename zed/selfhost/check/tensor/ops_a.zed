@@ -181,7 +181,7 @@ check_inv_carrier(carrier: TensorCarrier, op: Utf8String, span: Span) -> #ok
 /// ## Params
 /// - [unifier]: Shape unifier.
 /// - [env]: Unit checking environment.
-/// - [op]: Entrywise operator.
+/// - [_op]: Entrywise operator.
 /// - [lhs]: Left tensor type.
 /// - [rhs]: Right tensor type.
 /// - [interner]: Domains interner.

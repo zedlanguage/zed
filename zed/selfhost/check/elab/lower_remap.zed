@@ -123,8 +123,7 @@ local lower_witness_iter(
         stack' = w1;
       },
       #build(w, d_opt, sub_n) -> {
-        start = if sub_n >= done.len then 0 else done.len - sub_n;
-        subs = done.slice(start, done.len);
+        (drest, subs) = pop_n_certs(done, sub_n);
         dig = match d_opt { #none -> hash_witness_with_tables(w, syms, targets), d -> d };
         built = ZirInjectivityCert(
           catalog_version: w.catalog_version,
@@ -136,11 +135,30 @@ local lower_witness_iter(
           sub_witnesses: subs,
         );
         stack' = rest;
-        done' = done.slice(0, start).push(built);
+        done' = drest.push(built);
       },
     };
   };
   match st.done[st.done.len - 1] { #outOfBounds -> lower_cert_to_zir(synthesize_identity_cert()), c -> c }
+}
+
+/// Pops the top [n] `ZirInjectivityCert` items from [done] in push order (`O(n)`, `RC=1` safe).
+local pop_n_certs(done: [ZirInjectivityCert], n: int) -> ([ZirInjectivityCert], [ZirInjectivityCert]) {
+  k = min(n, done.len);
+  if k <= 0 { (done, []) } else {
+    popped = loop i {
+      initial .cur = done;
+      initial .rev: [ZirInjectivityCert] = [];
+      while i < k;
+      (cur', rev') = match cur.pop() { #empty -> ([], rev), (r, v) -> (r, rev.push(v)) };
+    };
+    out = loop i {
+      initial .acc: [ZirInjectivityCert] = [];
+      while i < popped.rev.len;
+      acc' = match popped.rev[popped.rev.len - 1 - i] { #outOfBounds -> acc, v -> acc.push(v) };
+    }.acc;
+    (popped.cur, out)
+  }
 }
 
 /// Maps `CatalogEntry` to `ZirCatalogEntry`.

@@ -20,7 +20,7 @@ FFI_U64_MAX = 18446744073709551615;
 /// Fixed-width C integer representation metadata.
 struct CReprIntInfo { bytes: int, signed: bool }
 
-/// C ABI representation category deduced for a representable Zed [TypeId].
+/// C ABI representation category deduced for a representable Zed `TypeId`.
 type CReprKind = #void
   | #bool
   | #int(CReprIntInfo)
@@ -56,7 +56,7 @@ c_repr_kind_hash_into(k: CReprKind, h: Hasher) -> Hasher {
   }
 }
 
-/// Checked C-ABI size, alignment, and representation summary for a [TypeId].
+/// Checked C-ABI size, alignment, and representation summary for a `TypeId`.
 struct CReprSummary { kind: CReprKind, size: int, align: int }
 
 /// Returns `true` iff [n] is a positive power of two.
@@ -143,7 +143,7 @@ eval_seq_fields_repr(ctx: ReprCtx, tys: [TypeId], label: Utf8String, memo: Map(i
   }
 }
 
-/// Evaluates C-ABI representability of a [RecordType].
+/// Evaluates C-ABI representability of a `RecordType`.
 eval_record_repr(ctx: ReprCtx, rec: RecordType, memo: Map(int, CReprSummary)) -> #ok(CReprSummary)
   | #err(FfiViolation) {
   if rec.open {

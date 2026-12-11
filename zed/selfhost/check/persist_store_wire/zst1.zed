@@ -1,0 +1,161 @@
+//! `ZST1` column symbol-table encoder for persistent store runtime conversion (`design/03-06 §6.8`).
+//!
+//! Mirrors: crates/zed-check/src/persist_store_wire.rs
+
+import check.persist_store_wire.types.{StoreWireState};
+
+import intern.interner.{StringInterner, SymId, interner_intern, interner_resolve};
+
+import span.types.{span_synthetic};
+
+import syntax.ast.{AstArena, arena_decl, arena_expr};
+
+import syntax.ast.expr_ops.{RecordField};
+
+/// Appends little-endian 32-bit unsigned integer [v] onto byte array [out].
+local push_u32_le(out: [int], v: int) -> [int] = out
+  .push(bitAnd(v, 255))
+  .push(bitAnd(shr(v, 8), 255))
+  .push(bitAnd(shr(v, 16), 255))
+  .push(bitAnd(shr(v, 24), 255));
+
+/// Appends little-endian 16-bit unsigned integer [v] onto byte array [out].
+local push_u16_le(out: [int], v: int) -> [int] = out.push(bitAnd(v, 255)).push(bitAnd(shr(v, 8), 255));
+
+/// Iterative `$O(N \log N)` merge sort for `(sym_id, name)` entries by ascending `sym_id`.
+local sort_sym_entries(xs: [(int, Utf8String)]) -> [(int, Utf8String)] = if xs.len <= 1 { xs } else {
+  def_p = (0, "");
+  loop {
+    initial width = 1;
+    initial .cur = xs;
+    while width < cur.len;
+    next = loop {
+      initial pos = 0;
+      initial .acc: [(int, Utf8String)] = [];
+      while pos < cur.len;
+      mid = min(pos + width, cur.len);
+      hi = min(pos + width * 2, cur.len);
+      a = cur.slice(pos, mid);
+      b = cur.slice(mid, hi);
+      m = loop {
+        initial ia = 0;
+        initial ib = 0;
+        initial .out: [(int, Utf8String)] = [];
+        while ia < a.len || ib < b.len;
+        if ia >= a.len {
+          out' = out.push(b[ib] else #outOfBounds -> def_p);
+          ib' = ib + 1;
+        } else if ib >= b.len {
+          out' = out.push(a[ia] else #outOfBounds -> def_p);
+          ia' = ia + 1;
+        } else {
+          pa = a[ia] else #outOfBounds -> def_p;
+          pb = b[ib] else #outOfBounds -> def_p;
+          if pa[0] <= pb[0] {
+            out' = out.push(pa);
+            ia' = ia + 1;
+          } else {
+            out' = out.push(pb);
+            ib' = ib + 1;
+          };
+        };
+      }.out;
+      acc' = acc.concat(m);
+      pos' = hi;
+    }.acc;
+    cur' = next;
+    width' = width * 2;
+  }.cur
+};
+
+/// Collects record/field/struct/schema column symbols across [ast] and [sw] into `sym_raw -> name`.
+local collect_zst1_syms(sw: StoreWireState, ast: AstArena, it: StringInterner) -> Map(int, Utf8String) {
+  def_rf = RecordField(name: SymId(raw: -1), value: #none, span: span_synthetic());
+  m1 = loop i {
+    initial .syms: Map(int, Utf8String) = Map();
+    while i < ast.exprs.len;
+    syms' = match arena_expr(ast, i) {
+      #record(fields) -> loop j {
+        initial .s = syms;
+        while j < fields.len;
+        f = fields[j] else #outOfBounds -> def_rf;
+        s' = match interner_resolve(it, f.name) { #none -> s, n -> s.set(f.name.raw, n) };
+      }.s,
+      #field(f) -> match interner_resolve(it, f.field) { #none -> syms, n -> syms.set(f.field.raw, n) },
+      #safeField(f) -> match interner_resolve(it, f.field) { #none -> syms, n -> syms.set(f.field.raw, n) },
+      _ -> syms,
+    };
+  }.syms;
+  m2 = loop i {
+    initial .syms = m1;
+    while i < ast.decls.len;
+    syms' = match arena_decl(ast, i) {
+      #struct(sd) -> loop j {
+        initial .s = syms;
+        while j < sd.fields.len;
+        s' = match sd.fields[j] {
+          #outOfBounds -> s,
+          f -> match f {
+            #typed(tf) -> match interner_resolve(it, tf.name) { #none -> s, n -> s.set(tf.name.raw, n) },
+            #import(_) -> s,
+          },
+        };
+      }.s,
+      _ -> syms,
+    };
+  }.syms;
+  sks = sw.store_open_schemas.keys();
+  loop i {
+    initial .syms = m2;
+    while i < sks.len;
+    syms' = match sw.store_open_schemas.get(sks[i] else #outOfBounds -> -1) {
+      #notFound -> syms,
+      sc -> loop j {
+        initial .s = syms;
+        while j < sc.columns.len;
+        s' = match sc.columns[j] {
+          #outOfBounds -> s,
+          col -> match interner_resolve(it, col.name) { #none -> s, n -> s.set(col.name.raw, n) },
+        };
+      }.s,
+    };
+  }.syms
+}
+
+/// Encodes `ZST1` symbol blob covering all struct/record/schema column names in [ast] and [sw].
+///
+/// ## Params
+/// - [sw]: Active [StoreWireState].
+/// - [ast]: Parsed `AstArena`.
+/// - [it0]: Active `StringInterner`.
+///
+/// ## Returns
+/// Pair `(updated_interner, encoded_bytes)`.
+encode_zst1_unit_symbols(sw: StoreWireState, ast: AstArena, it0: StringInterner) -> (StringInterner, [int]) {
+  (it1, ok_sym) = interner_intern(it0, "ok");
+  (it2, cm_sym) = interner_intern(it1, "contractMismatch");
+  m3 = collect_zst1_syms(sw, ast, it2);
+  ks = m3.keys();
+  pairs = loop i {
+    initial .ps: [(int, Utf8String)] = [];
+    while i < ks.len;
+    k = ks[i] else #outOfBounds -> -1;
+    ps' = match m3.get(k) { #notFound -> ps, nm -> ps.push((k, nm)) };
+  }.ps;
+  sorted = sort_sym_entries(pairs);
+  hdr = push_u32_le(push_u32_le(push_u32_le([90, 83, 84, 49], ok_sym.raw), cm_sym.raw), sorted.len);
+  blob = loop i {
+    initial .out = hdr;
+    while i < sorted.len;
+    pr = sorted[i] else #outOfBounds -> (0, "");
+    nm = pr[1];
+    blen = min(nm.byte_len, 65535);
+    o1 = push_u16_le(push_u32_le(out, pr[0]), blen);
+    out' = loop j {
+      initial .ob = o1;
+      while j < blen;
+      ob' = ob.push(nm.byte_at(j) else #outOfBounds -> 0);
+    }.ob;
+  }.out;
+  (it2, blob)
+}

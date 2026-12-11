@@ -233,7 +233,16 @@ unit_error_to_diag(err: UnitError, span: Span) -> DiagDoc {
       empty_rep,
     ),
     #aliasCycle(_) -> ("cyclic unit alias definition", empty_rep),
-    #pointUnitInCompound(name) -> ("point unit `" ++ name ++ "` cannot appear in compound unit", empty_rep),
+    #pointUnitInCompound(name) -> (
+      "point unit `" ++ name ++ "` cannot appear in a compound, power, or logarithmic unit",
+      empty_rep,
+    ),
+    #logUnitInCompound(name) -> (
+      "logarithmic unit `"
+        ++ name
+        ++ "` cannot appear in a compound, power, scaled/point, or nested logarithmic unit",
+      empty_rep,
+    ),
     #conflictingKinds -> ("conflicting unit kinds in one unit text", empty_rep),
     #invalidOp(p) -> ("invalid unit operation `" ++ p[0] ++ "`: " ++ p[1], empty_rep),
     #dimensionMismatch(p) -> ("unit dimension mismatch at constraint #" ++ s1_int_to_str(p[2]), empty_rep),

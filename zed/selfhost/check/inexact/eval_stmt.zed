@@ -158,7 +158,7 @@ local sched_stmt(ctx: TransferCtx, stack: [FlowStep], sid: StmtId, fallback: Spa
   }
 }
 
-/// Schedules a block expression `{ stmts; tail? }` onto [st.stack].
+/// Schedules a block expression `{ stmts; tail? }` onto `st.stack`.
 ///
 /// ## Params
 /// - [ctx]: Transfer context.

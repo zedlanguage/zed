@@ -26,13 +26,20 @@ import syntax.ast.gen_keys.{BoundaryItem, IndexKey};
 
 import syntax.ast.ids.{DeclId, ExprId, StmtId};
 
-/// Updates `xs[idx]` in place (`RC=1` safe) by pushing `v`.
+/// Updates the last bucket in [xs] in place (`RC=1` safe) by pushing [v].
 local push_last_bucket(xs: [[int]], v: int) -> [[int]] = if xs.len == 0 { xs } else {
-  idx = xs.len - 1;
+  eb: [[int]] = [];
   er: [int] = [];
-  row = (xs[idx] else #outOfBounds -> er).push(v);
-  xs.set(idx, row) else #outOfBounds -> []
+  (rest, row) = xs.pop() else #empty -> (eb, er);
+  rest.push(row.push(v))
 };
+
+/// Appends integers [src] onto [dst] in place (`RC=1` safe).
+local push_ints_flow(dst: [int], src: [int]) -> [int] = loop i {
+  initial .acc = dst;
+  while i < src.len;
+  acc' = match src[i] { #outOfBounds -> acc, v -> acc.push(v) };
+}.acc;
 
 /// Applies shadow increment/decrement onto [shadowed].
 local apply_shadow_delta(shadowed: Map(int, int), names: [SymId], add: bool) -> Map(int, int) = loop i {
@@ -122,14 +129,12 @@ local scan_push_stmt(
   tasks: [ScanTask],
   out: LoopFlowAnalysis,
 ) -> ([ScanTask], LoopFlowAnalysis) {
-  no_port = match target.port { #none -> true, _ -> false };
+  no_port = target.port is #none;
   (owner, out1) = match nested_owner {
     #none -> if target.path.len == 1 && no_port {
       sym = target.path[0] else #outOfBounds -> SymId(raw: -1);
       match is_primed_name(ctx.interner, sym) {
-        #none -> if ctx.is_loop
-          && target.keys.len > 0
-          && match primed_base_name(ctx.interner, sym) { #none -> true, _ -> false } {
+        #none -> if ctx.is_loop && target.keys.len > 0 && primed_base_name(ctx.interner, sym) is #none {
           (#general, out with { unprimed_loop_pushes = out.unprimed_loop_pushes.push((sym, span)) })
         } else { (#general, out) },
         base -> (#primedUpdate(base), out),
@@ -211,8 +216,8 @@ local record_break_stmt(
     (rb', bd', cb', pr') = match cond_stack[i] {
       #outOfBounds -> (rb, bd, cb, pr),
       fr -> (
-        rb ++ fr.binds,
-        bd ++ fr.prior_breaks,
+        push_ints_flow(rb, fr.binds),
+        push_ints_flow(bd, fr.prior_breaks),
         match fr.cond_bind { #none -> cb, c -> cb.push(c) },
         pr || fr.primed,
       ),
@@ -255,7 +260,7 @@ local scan_stmt(
   #none -> (cond_breaks, head_breaks, tasks, out),
   stmt -> {
     span = match arena_stmt_span(ctx.arena, sid) { #none -> span_synthetic(), s -> s };
-    in_nested = match nested_owner { #none -> false, _ -> true };
+    in_nested = nested_owner is not #none;
     gen_ow = match nested_owner { #none -> #general, no -> no };
     match stmt {
       #bind(b) -> {
@@ -391,10 +396,10 @@ local push_cond_frame(
   pb0 = if cond_breaks.len > 0 { cond_breaks[cond_breaks.len - 1] else #outOfBounds -> ei } else { ei };
   (hb1, hb_top) = head_breaks.pop() else #empty -> (eb, ei);
   hb2 = if hb1.len > 0 && hb_top.len > 0 {
-    idx = hb1.len - 1;
-    hb1.set(idx, (hb1[idx] else #outOfBounds -> ei) ++ hb_top) else #outOfBounds -> []
+    (hb_rest, last_row) = hb1.pop() else #empty -> (eb, ei);
+    hb_rest.push(push_ints_flow(last_row, hb_top))
   } else { hb1 };
-  (cond_stack.push(fr0 with { prior_breaks = pb0 ++ hb_top }), cond_breaks.push(ei), hb2)
+  (cond_stack.push(fr0 with { prior_breaks = push_ints_flow(pb0, hb_top) }), cond_breaks.push(ei), hb2)
 }
 
 /// Iteratively scans a `loop` or `for` body to construct `LoopFlowAnalysis`.

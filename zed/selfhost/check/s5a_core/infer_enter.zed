@@ -35,6 +35,8 @@ import check.s5a_core.types.{CallableFrame, CheckInputs, CheckMode, TypeEnv};
 
 import check.s5a_core.types_ops.{resolved_view_expr};
 
+import check.typed_holes.{check_expr_hole};
+
 import diag.model.{diag_error};
 
 import intern.interner.{SymId, interner_resolve};
@@ -99,6 +101,10 @@ infer_enter_expr(
         f -> match f.ctx.this_ty { #none -> env.arena.any, t -> t },
       };
       (type_env_set_expr_type(env, id, ty), work, vals.push(ty), frames)
+    },
+    #hole -> {
+      (e1, ty) = check_expr_hole(env, inputs, mode, sp);
+      (type_env_set_expr_type(e1, id, ty), work, vals.push(ty), frames)
     },
     #name(sym) -> enter_name_step(env, inputs, id, sym, sp, work, vals, frames),
     _ -> enter_compound_expr(env, inputs, id, mode, sp, work, vals, frames),

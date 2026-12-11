@@ -187,11 +187,18 @@ local solve_sym_piece_utvpi(piece: [SymPieceAxis], domain: [SymAxisInterval]) ->
   };
   if !s_fin.ok { #none } else {
     match utvpi_solve(s_fin.sv) {
-      #utSol(sol) -> match sol { #utSat(_, model) -> model.slice(0, dims), #utUnsat -> #none },
+      #utSol(sol) -> match sol { #utSat(_, model) -> truncate_ints(model, dims), #utUnsat -> #none },
       #utRefused(_) -> #none,
     }
   }
 }
+
+/// Truncates integer model [xs] down to [dims] entries in place (`RC=1` safe).
+local truncate_ints(xs: [int], dims: int) -> [int] = loop {
+  initial .cur = xs;
+  while cur.len > dims && cur.len > 0;
+  cur' = match cur.pop() { #empty -> [], (r, _) -> r };
+}.cur;
 
 /// Checks if any point in [initial_p] remains uncovered by [boundaries] U [prior_pieces].
 local find_uncovered_sym_point(
@@ -232,7 +239,7 @@ local find_uncovered_sym_point(
   }.cur;
   loop i {
     initial .wit: [int] | #none = #none;
-    while i < pending.len && match wit { #none -> true, _ -> false };
+    while i < pending.len && wit is #none;
     wit' = solve_sym_piece_utvpi(pending[i] else #outOfBounds -> [], domain);
   }.wit
 }
@@ -263,7 +270,7 @@ check_sym_read_obligation(
     }.out;
     chk = loop axis {
       initial .wit: [int] | #none = #none;
-      while axis < dims && match wit { #none -> true, _ -> false };
+      while axis < dims && wit is #none;
       d_ax = read.domain[axis] else #outOfBounds -> SymAxisInterval(lo: sym_ep_const(0), hi: sym_ep_const(0));
       ax0 = base[axis] else #outOfBounds -> SymPieceAxis(los: [], his: []);
       w1: [int] | #none = match pax_add_hi(ax0, sym_ep_shift(d_ax.lo, -1)) {
@@ -328,8 +335,8 @@ local has_sym_axis(axes: [SymAxisInterval]) -> bool = loop i {
   initial .h = false;
   while !h && i < axes.len;
   a = axes[i] else #outOfBounds -> SymAxisInterval(lo: sym_ep_const(0), hi: sym_ep_const(0));
-  ls = match a.lo.sym { #none -> false, _ -> true };
-  hs = match a.hi.sym { #none -> false, _ -> true };
+  ls = a.lo.sym is not #none;
+  hs = a.hi.sym is not #none;
   h' = ls || hs;
 }.h;
 
@@ -356,7 +363,7 @@ check_sym_boundary_collisions(boundaries: [SymBoundaryBox]) -> [(Span, [int])] {
           cur_sym = has_sym_axis(cur.axes);
           hit = loop i {
             initial .w: [int] | #none = #none;
-            while i < j && match w { #none -> true, _ -> false };
+            while i < j && w is #none;
             w' = match boundaries[i] {
               #outOfBounds -> w,
               prev -> if cur_sym || has_sym_axis(prev.axes) {
@@ -386,7 +393,7 @@ is_1d_sym_point_covered(
   prior_pieces: [SymBoundaryBox],
 ) -> bool {
   ax = SymPieceAxis(los: [pt], his: [pt]);
-  match find_uncovered_sym_point([ax], [], boundaries, prior_pieces) { #none -> true, _ -> false }
+  find_uncovered_sym_point([ax], [], boundaries, prior_pieces) is #none
 }
 
 /// Iteratively extracts a `SymEndpoint` from [root].

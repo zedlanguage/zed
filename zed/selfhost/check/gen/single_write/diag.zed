@@ -36,14 +36,16 @@ import syntax.ast.{AstArena, arena_decl, arena_stmt};
 
 import syntax.ast.ids.{StmtId};
 
-/// Replaces the primary label message on [doc] when present.
+/// Replaces the primary label message on [doc] when present (`RC=1` safe).
 local set_primary_label(doc: DiagDoc, msg: Utf8String) -> DiagDoc = if doc.labels.len == 0 { doc } else {
-  match doc.labels[0] {
-    #outOfBounds -> doc,
+  lbls0 = doc.labels;
+  d0 = doc with { labels = [] };
+  match lbls0[0] {
+    #outOfBounds -> d0,
     l0 -> {
       l1 = Label(span: l0.span, message: msg, primary: l0.primary);
-      ls = doc.labels.set(0, l1) else #outOfBounds -> doc.labels;
-      doc with { labels = ls }
+      ls = lbls0.set(0, l1) else #outOfBounds -> [];
+      d0 with { labels = ls }
     },
   }
 };
@@ -211,7 +213,7 @@ local repair_wrap_trailing_in_else(
         initial .ok = ends_brace;
         while ok && i < sec_s;
         b = src.byte_at(i) else #outOfBounds -> 0;
-        ok' = b == 59 || b == 32 || b == 10 || b == 13 || b == 9;
+        ok' = b is int[9..=10, 13, 32, 59];
         i' = i + 1;
       }.ok;
       if !gap_ok { #none } else {

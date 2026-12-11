@@ -95,7 +95,7 @@ struct TheoryLet { name: SymId, value: TheoryExpr, body: TheoryExpr }
 ///
 /// ## Variants
 /// - [#val]: Ground literal value ([TheoryVal]).
-/// - [#var]: Variable reference ([SymId]).
+/// - [#var]: Variable reference (`SymId`).
 /// - [#unary]: Unary operation ([TheoryUnary]).
 /// - [#binary]: Binary operation ([TheoryBinary]).
 /// - [#ifExpr]: Conditional expression ([TheoryIf]).
@@ -339,7 +339,7 @@ expr_node_count(expr: TheoryExpr) -> int = loop {
 /// - [expr]: Root expression or law conclusion.
 ///
 /// ## Returns
-/// Leading [SymId], or `#none` when no call head is present.
+/// Leading `SymId`, or `#none` when no call head is present.
 leading_symbol(expr: TheoryExpr) -> SymId | #none = loop {
   initial cur = expr;
   initial .found: SymId | #none = #none;

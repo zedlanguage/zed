@@ -1,0 +1,374 @@
+//! Strictly iterative AST expression -> `HandleFlowOp` lowering for `@foreign` linear `mustConsume` handle
+//! flow auditing (`R7-03a/c-layout`, `design/05-06 §§3, 4.1`).
+//!
+//! Mirrors: crates/zed-check/src/ffi/wire_handles_flow.rs
+
+import check.ffi.handle_flow.{
+  FlowAcquireOp,
+  FlowBranchOp,
+  FlowConsumeOp,
+  FlowConsumeUnlessOp,
+  FlowUseOp,
+  HandleFlowOp,
+};
+
+import check.ffi.handles.{FfiHandleContract};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{AstArena, arena_decl, arena_expr, arena_expr_span, arena_pat, arena_stmt, arena_ty};
+
+import syntax.ast.decl_annot.{Annot};
+
+import syntax.ast.expr_ops.{CallArg};
+
+import syntax.ast.ids as ast_ids;
+
+import syntax.ast.ids.{DeclId, ExprId, StmtId};
+
+/// Local alias for AST `TypeId`.
+local type AstTypeId = ast_ids.TypeId;
+
+/// Extracted unit-wide foreign handle contract table shared between `wire_handles` and `wire_handles_flow`.
+///
+/// ## Fields
+/// - [contracts]: Declared `FfiHandleContract` entries in source order.
+/// - [by_handle_name]: `$O(1)` lookup from handle type `SymId.raw` to contract index.
+/// - [acquirers]: `$O(1)` lookup from foreign acquirer function `SymId.raw` to contract index.
+/// - [finalizers]: `$O(1)` lookup from foreign finalizer function `SymId.raw` to
+///   `(contract_idx, unless_opt)`.
+struct HandleContractTable {
+  contracts: [FfiHandleContract],
+  by_handle_name: Map(int, int),
+  acquirers: Map(int, int),
+  finalizers: Map(int, (int, SymId | #none)),
+}
+
+/// Unwraps stacked `#annotated` wrappers around [did], returning `(annots, inner_decl_id)`.
+///
+/// ## Params
+/// - [ast]: Parsed `AstArena`.
+/// - [did]: Outer declaration handle.
+///
+/// ## Returns
+/// Pair `(annots, inner_decl_id)`.
+unwrap_annots(ast: AstArena, did: DeclId) -> ([Annot], DeclId) {
+  st = loop {
+    initial .cur = did;
+    initial .acc: [Annot] = [];
+    initial done = false;
+    while !done;
+    match arena_decl(ast, cur) {
+      #annotated(a) -> {
+        acc' = acc.concat(a.annots);
+        cur' = a.decl;
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  };
+  (st.acc, st.cur)
+}
+
+/// Iterative worklist item for [build_expr_handle_flow].
+local type FlowWork = #enter(ExprId, SymId | #none, [SymId])
+  | #startThen(ExprId, ExprId | #none, [SymId], Span)
+  | #startElse(Map(int, int), ExprId | #none, [SymId], Span)
+  | #finishIf(Span);
+
+/// Pushes handle-flow worklist items for one statement [sid].
+local push_stmt_work(
+  ast: AstArena,
+  sid: StmtId,
+  handled: [SymId],
+  work: [FlowWork],
+) -> [FlowWork] = match arena_stmt(ast, sid) {
+  #bind(b) -> {
+    bind: SymId | #none = match b.targets[0] { #outOfBounds -> #none, #name(s) -> s, #wild -> #none };
+    work.push(#enter(b.value, bind, handled))
+  },
+  #expr(eid) -> work.push(#enter(eid, #none, handled)),
+  #decl(did) -> {
+    (_, inner) = unwrap_annots(ast, did);
+    match arena_decl(ast, inner) {
+      #bind(b) -> {
+        bind: SymId | #none = match b.targets[0] { #outOfBounds -> #none, #name(s) -> s, #wild -> #none };
+        work.push(#enter(b.value, bind, handled))
+      },
+      _ -> work,
+    }
+  },
+  _ -> work,
+};
+
+/// Emits linear handle use / consume / acquire operations for a direct call `callee(args...)`.
+local emit_call_ops(
+  ast: AstArena,
+  table: HandleContractTable,
+  callee: ExprId,
+  args: [CallArg],
+  bind: SymId | #none,
+  handled: [SymId],
+  span: Span,
+  next_id0: int,
+  bindings0: Map(int, int),
+  ops0: [HandleFlowOp],
+) -> (int, Map(int, int), [HandleFlowOp]) = match arena_expr(ast, callee) {
+  #name(fn_sym) -> {
+    fin_opt: (int, SymId | #none) | #none = table.finalizers.get(fn_sym.raw) else #notFound -> #none;
+    ops1 = loop i {
+      initial .out = ops0;
+      while i < args.len;
+      out' = match args[i] {
+        #outOfBounds -> out,
+        arg -> match arg.value {
+          #none -> out,
+          val -> match arena_expr(ast, val) {
+            #name(arg_sym) -> match bindings0.get(arg_sym.raw) {
+              #notFound -> out,
+              hid -> match fin_opt {
+                #none -> out.push(#use(FlowUseOp(handle_id: hid, span:))),
+                fin -> match fin[1] {
+                  #none -> out.push(
+                    #consume(FlowConsumeOp(handle_id: hid, finalizer: fn_sym, handled_atoms: handled, span:)),
+                  ),
+                  _ -> out.push(
+                    #consumeUnless(
+                      FlowConsumeUnlessOp(
+                        handle_id: hid,
+                        finalizer: fn_sym,
+                        handled_atoms: handled,
+                        on_retained: [],
+                        span:,
+                      ),
+                    ),
+                  ),
+                },
+              },
+            },
+            _ -> out,
+          },
+        },
+      };
+    }.out;
+    match table.acquirers.get(fn_sym.raw) {
+      #notFound -> (next_id0, bindings0, ops1),
+      cidx -> {
+        hid = next_id0;
+        b1 = match bind { #none -> bindings0, s -> bindings0.set(s.raw, hid) };
+        ops2 = ops1.push(#acquire(FlowAcquireOp(handle_id: hid, contract_idx: cidx, span:)));
+        (next_id0 + 1, b1, ops2)
+      },
+    }
+  },
+  _ -> (next_id0, bindings0, ops0),
+};
+
+/// Pushes child worklist items for unary/binary/annotated expressions.
+local push_nested_expr_work(
+  ast: AstArena,
+  eid: ExprId,
+  bind: SymId | #none,
+  handled: [SymId],
+  work: [FlowWork],
+) -> [FlowWork] = match arena_expr(ast, eid) {
+  #annotated(a) -> work.push(#enter(a.expr, bind, handled)),
+  #binary(b) -> work.push(#enter(b.rhs, #none, handled)).push(#enter(b.lhs, #none, handled)),
+  #unary(u) -> work.push(#enter(u.operand, #none, handled)),
+  _ -> work,
+};
+
+/// Appends one completed op buffer onto the top of [stacks].
+local push_top_ops(stacks: [[HandleFlowOp]], next_ops: [HandleFlowOp]) -> [[HandleFlowOp]] = if stacks.len
+  == 0 { stacks } else { stacks.set(stacks.len - 1, next_ops) else #outOfBounds -> stacks };
+
+/// Finishes an `#if` branch by popping `else_ops` and `then_ops` and pushing `#branch` to parent buffer.
+local finish_if_flow(stacks: [[HandleFlowOp]], span: Span) -> [[HandleFlowOp]] {
+  empty: [HandleFlowOp] = [];
+  if stacks.len < 3 { stacks } else {
+    else_ops = stacks[stacks.len - 1] else #outOfBounds -> empty;
+    then_ops = stacks[stacks.len - 2] else #outOfBounds -> empty;
+    trimmed = stacks.slice(0, stacks.len - 2);
+    parent = trimmed[trimmed.len - 1] else #outOfBounds -> empty;
+    br: HandleFlowOp = #branch(FlowBranchOp(then_ops:, else_ops:, span:));
+    push_top_ops(trimmed, parent.push(br))
+  }
+}
+
+/// Processes one `#enter` frame for [build_expr_handle_flow].
+local step_enter_flow(
+  ast: AstArena,
+  table: HandleContractTable,
+  eid: ExprId,
+  bind: SymId | #none,
+  handled: [SymId],
+  next_id: int,
+  bindings: Map(int, int),
+  stacks: [[HandleFlowOp]],
+  work: [FlowWork],
+) -> (int, Map(int, int), [[HandleFlowOp]], [FlowWork]) {
+  span = match arena_expr_span(ast, eid) { #none -> span_synthetic(), s -> s };
+  empty: [HandleFlowOp] = [];
+  match arena_expr(ast, eid) {
+    #block(blk) -> {
+      w1 = match blk.tail { #none -> work, t -> work.push(#enter(t, bind, handled)) };
+      w2 = loop {
+        initial i = blk.stmts.len - 1;
+        initial .w = w1;
+        while i >= 0;
+        sid = blk.stmts[i] else #outOfBounds -> -1;
+        w' = push_stmt_work(ast, sid, handled, w);
+        i' = i - 1;
+      }.w;
+      (next_id, bindings, stacks, w2)
+    },
+    #else(el) -> {
+      h2 = loop i {
+        initial .hs = handled;
+        while i < el.arms.len;
+        hs' = match el.arms[i] {
+          #outOfBounds -> hs,
+          arm -> match arm.pat {
+            #none -> hs,
+            pid -> match arena_pat(ast, pid) { #atom(ap) -> hs.push(ap.name), _ -> hs },
+          },
+        };
+      }.hs;
+      (next_id, bindings, stacks, work.push(#enter(el.expr, bind, h2)))
+    },
+    #call(c) -> if stacks.len == 0 { (next_id, bindings, stacks, work) } else {
+      top = stacks[stacks.len - 1] else #outOfBounds -> empty;
+      (nid1, b1, ops1) = emit_call_ops(
+        ast,
+        table,
+        c.callee,
+        c.args,
+        bind,
+        handled,
+        span,
+        next_id,
+        bindings,
+        top,
+      );
+      (nid1, b1, push_top_ops(stacks, ops1), work)
+    },
+    #if(iff) -> {
+      w1 = work
+        .push(#startThen(iff.then_branch, iff.else_branch, handled, span))
+        .push(#enter(iff.cond, #none, handled));
+      (next_id, bindings, stacks, w1)
+    },
+    _ -> (next_id, bindings, stacks, push_nested_expr_work(ast, eid, bind, handled, work)),
+  }
+}
+
+/// Strictly iterative AST expression -> `[HandleFlowOp]` lowering for linear handle flow verification.
+///
+/// ## Params
+/// - [ast]: Parsed `AstArena`.
+/// - [root]: Function or expression body root handle.
+/// - [table]: Extracted [HandleContractTable].
+///
+/// ## Returns
+/// Ordered `[HandleFlowOp]` trace.
+build_expr_handle_flow(ast: AstArena, root: ExprId, table: HandleContractTable) -> [HandleFlowOp] {
+  empty: [HandleFlowOp] = [];
+  st = loop {
+    initial next_id = 1;
+    initial bindings: Map(int, int) = Map();
+    initial .stacks: [[HandleFlowOp]] = [empty];
+    initial work: [FlowWork] = [#enter(root, #none, [])];
+    while work.len > 0;
+    step = work[work.len - 1] else #outOfBounds -> #finishIf(span_synthetic());
+    rest = work.slice(0, work.len - 1);
+    (nid2, b2, st2, w2) = match step {
+      #enter(eid, bind, handled) -> step_enter_flow(
+        ast,
+        table,
+        eid,
+        bind,
+        handled,
+        next_id,
+        bindings,
+        stacks,
+        rest,
+      ),
+      #startThen(then_e, else_e, handled, sp) -> (
+        next_id,
+        bindings,
+        stacks.push(empty),
+        rest.push(#startElse(bindings, else_e, handled, sp)).push(#enter(then_e, #none, handled)),
+      ),
+      #startElse(saved_b, else_e, handled, sp) -> {
+        w_n = rest.push(#finishIf(sp));
+        w_e = match else_e { #none -> w_n, eb -> w_n.push(#enter(eb, #none, handled)) };
+        (next_id, saved_b, stacks.push(empty), w_e)
+      },
+      #finishIf(sp) -> (next_id, bindings, finish_if_flow(stacks, sp), rest),
+    };
+    next_id' = nid2;
+    bindings' = b2;
+    stacks' = st2;
+    work' = w2;
+  };
+  if st.stacks.len == 0 { empty } else { st.stacks[st.stacks.len - 1] else #outOfBounds -> empty }
+}
+
+/// Strips matching outer double-quotes from a raw string literal token text.
+local trim_quotes(raw: Utf8String) -> Utf8String {
+  n = raw.byte_len;
+  if n >= 2
+    && (raw.byte_at(0) else #outOfBounds -> 0) == 34
+    && (raw.byte_at(n - 1) else #outOfBounds -> 0) == 34 { raw.slice(1, n - 1) } else { raw }
+}
+
+/// Extracts an array of identifier names `[a, b, ...]` from AST expression [eid].
+extract_sym_list(ast: AstArena, eid: ExprId) -> [SymId] | #none = match arena_expr(ast, eid) {
+  #array(elems) -> loop i {
+    initial .out: [SymId] = [];
+    while i < elems.len;
+    out' = match arena_expr(ast, elems[i] else #outOfBounds -> -1) { #name(s) -> out.push(s), _ -> out };
+  }.out,
+  _ -> #none,
+};
+
+/// Extracts a string literal value from AST expression [eid].
+extract_str_lit(ast: AstArena, eid: ExprId, interner: StringInterner) -> Utf8String
+  | #none = match arena_expr(ast, eid) {
+  #string(sym) -> match interner_resolve(interner, sym) { #none -> #none, raw -> trim_quotes(raw) },
+  _ -> #none,
+};
+
+/// Collects all non-`#lost`/`#none`/`#signal`/`#exit` bare atoms reachable in [root].
+collect_non_lost_atoms(ast: AstArena, root: AstTypeId, interner: StringInterner) -> [SymId] = loop {
+  initial stack: [AstTypeId] = [root];
+  initial seen: Set(int) = Set();
+  initial .out: [SymId] = [];
+  while stack.len > 0;
+  tid = stack[stack.len - 1] else #outOfBounds -> -1;
+  rest = stack.slice(0, stack.len - 1);
+  (st2, sn2, o2) = match arena_ty(ast, tid) {
+    #or(arms) -> {
+      s1 = loop {
+        initial i = arms.len - 1;
+        initial .s = rest;
+        while i >= 0;
+        s' = s.push(arms[i] else #outOfBounds -> -1);
+        i' = i - 1;
+      }.s;
+      (s1, seen, out)
+    },
+    #atom(sym) -> {
+      nm = match interner_resolve(interner, sym) { #none -> "", s -> s };
+      skip = nm == "lost" || nm == "none" || nm == "signal" || nm == "exit" || seen.contains(sym.raw);
+      if skip then (rest, seen, out) else (rest, seen.insert(sym.raw), out.push(sym))
+    },
+    _ -> (rest, seen, out),
+  };
+  stack' = st2;
+  seen' = sn2;
+  out' = o2;
+}.out;

@@ -31,6 +31,13 @@ import syntax.ast.ids.{ExprId};
 /// - [#multi]: More than 1 iteration, or statically unknown / unbounded.
 type TripBound = #zero | #one | #multi;
 
+/// Appends [ns] onto [out] in place (`RC=1` safe).
+local push_syms(out: [SymId], ns: [SymId]) -> [SymId] = loop i {
+  initial .acc = out;
+  while i < ns.len;
+  acc' = match ns[i] { #outOfBounds -> acc, s -> acc.push(s) };
+}.acc;
+
 /// Collects initial-bound variable names directly declared in a loop body block.
 ///
 /// ## Params
@@ -47,7 +54,7 @@ collect_direct_initial_vars(ast: AstArena, body: ExprId) -> [SymId] = match aren
       #initial(ini) -> match ini.target {
         #typed(t) -> out.push(t.name),
         #indexed(ix) -> out.push(ix.name),
-        #names(ns) -> out ++ ns,
+        #names(ns) -> push_syms(out, ns),
         #frameBoundary(fb) -> out.push(fb.field),
       },
       _ -> out,

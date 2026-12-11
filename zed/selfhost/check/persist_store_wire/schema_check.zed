@@ -1,0 +1,286 @@
+//! Compile-time literal `store_open` / `store_migrate` schema and migration verification for
+//! `check.persist_store_wire` (`design/03-06 §6.8`).
+//!
+//! Mirrors: crates/zed-check/src/persist_store_wire/schema_check.rs
+
+import check.lit.{unescape_string_lit};
+
+import check.persist_store_wire.schema_facets.{
+  build_defs_by_name,
+  check_with_store_facets,
+  find_def_in_span,
+  push_all_diags,
+};
+
+import check.persist_store_wire.spec_parse.{parse_schema_spec_str_mut};
+
+import check.persist_store_wire.spec_plan.{parse_migration_plan_static};
+
+import check.persist_store_wire.types.{StoreOpCall, StoreWireState};
+
+import check.store_schema.migration.{check_store_migration};
+
+import check.store_schema.types.{VersionedStoreSchema, e_store_migration_breaking, e_store_schema_invalid};
+
+import check.store_schema.validate.{validate_store_schema};
+
+import diag.bag.{DiagBag, diag_bag_push};
+
+import diag.model.{diag_error};
+
+import intern.interner.{StringInterner, interner_get, interner_resolve};
+
+import resolve.lookup.{ResolvedUnit};
+
+import resolve.lookup_tables.{lookup_decl_def, lookup_expr_resolution};
+
+import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt, arena_stmt_span};
+
+import syntax.ast.ids.{DeclId, ExprId};
+
+import types.arena_node.{TypeArena};
+
+/// Peels `#else` and `#annotated` wrappers around [eid].
+local peel_else_annot(ast: AstArena, eid: ExprId) -> ExprId = loop {
+  initial .cur = eid;
+  initial done = false;
+  while !done;
+  match arena_expr(ast, cur) {
+    #else(ex) -> {
+      cur' = ex.expr;
+    },
+    #annotated(ax) -> {
+      cur' = ax.expr;
+    },
+    _ -> {
+      done' = true;
+    },
+  };
+}.cur;
+
+/// Checks one `store_migrate(store, v2_schema, plan)` call site against bound v1 schema in [open_by_def].
+local check_single_migration_call(
+  sw: StoreWireState,
+  arena: TypeArena,
+  diags: DiagBag,
+  ast: AstArena,
+  resolved: ResolvedUnit,
+  open_by_def: Map(int, VersionedStoreSchema),
+  op: StoreOpCall,
+  it0: StringInterner,
+) -> (StoreWireState, DiagBag, StringInterner) {
+  a1 = op.arg_exprs[1] else #outOfBounds -> -1;
+  a2 = op.arg_exprs[2] else #outOfBounds -> -1;
+  a0 = op.arg_exprs[0] else #outOfBounds -> -1;
+  v2_txt: Utf8String | #none = match arena_expr(ast, a1) {
+    #string(sym) -> match interner_resolve(it0, sym) { #none -> #none, raw -> unescape_string_lit(raw) },
+    _ -> #none,
+  };
+  match v2_txt {
+    #none -> (sw, diags, it0),
+    v2_text -> {
+      (it1, v2_res) = parse_schema_spec_str_mut(v2_text, op.span, it0);
+      match v2_res {
+        #err(msg) -> (sw, diag_bag_push(diags, diag_error(e_store_schema_invalid(), op.span, msg)), it1),
+        #ok(v2) -> match validate_store_schema(v2, it1) {
+          #err(ds) -> (sw, push_all_diags(diags, ds), it1),
+          #ok(_) -> {
+            sw1 = sw with { store_open_schemas = sw.store_open_schemas.set(a1, v2) };
+            p_txt: Utf8String | #none = match arena_expr(ast, a2) {
+              #string(psym) -> match interner_resolve(it1, psym) {
+                #none -> #none,
+                raw -> unescape_string_lit(raw),
+              },
+              _ -> #none,
+            };
+            match p_txt {
+              #none -> (sw1, diags, it1),
+              plan_text -> match lookup_expr_resolution(resolved.tables, a0) {
+                #resSingle(store_def) -> match open_by_def.get(store_def.raw) {
+                  #notFound -> (sw1, diags, it1),
+                  v1 -> {
+                    (it2, pl_res) = parse_migration_plan_static(
+                      v1.version,
+                      v2.version,
+                      plan_text,
+                      op.span,
+                      it1,
+                    );
+                    match pl_res {
+                      #err(msg) -> (
+                        sw1,
+                        diag_bag_push(diags, diag_error(e_store_migration_breaking(), op.span, msg)),
+                        it2,
+                      ),
+                      #ok(plan) -> match check_store_migration(v1, v2, plan, arena, it2) {
+                        #ok(_) -> (sw1, diags, it2),
+                        #err(ds) -> (sw1, push_all_diags(diags, ds), it2),
+                      },
+                    }
+                  },
+                },
+                _ -> (sw1, diags, it1),
+              },
+            }
+          },
+        },
+      }
+    },
+  }
+}
+
+/// Maps bound local/top variables initialized from literal `store_open` calls to their schemas.
+local collect_bound_store_schemas(
+  ast: AstArena,
+  resolved: ResolvedUnit,
+  open_by_expr: Map(ExprId, VersionedStoreSchema),
+) -> Map(int, VersionedStoreSchema) {
+  defs_by_name = build_defs_by_name(resolved);
+  m1 = loop i {
+    initial .m: Map(int, VersionedStoreSchema) = Map();
+    while i < ast.stmts.len;
+    m' = match arena_stmt(ast, i) {
+      #bind(b) -> if b.targets.len == 1 {
+        match b.targets[0] else #outOfBounds -> #wild {
+          #wild -> m,
+          #name(sym) -> match open_by_expr.get(peel_else_annot(ast, b.value)) {
+            #notFound -> m,
+            schema -> match arena_stmt_span(ast, i) {
+              #none -> m,
+              sp -> match find_def_in_span(defs_by_name, sym, sp) {
+                #none -> m,
+                did -> m.set(did.raw, schema),
+              },
+            },
+          },
+        }
+      } else { m },
+      _ -> m,
+    };
+  }.m;
+  loop i {
+    initial .m = m1;
+    while i < ast.decls.len;
+    m' = match arena_decl(ast, i) {
+      #bind(b) -> match open_by_expr.get(peel_else_annot(ast, b.value)) {
+        #notFound -> m,
+        schema -> match lookup_decl_def(resolved.tables, i) { #none -> m, did -> m.set(did.raw, schema) },
+      },
+      _ -> m,
+    };
+  }.m
+}
+
+/// Validates literal `store_open` schemas and `store_migrate` calls across [sw0].
+local check_literal_store_schemas_and_migrations(
+  sw0: StoreWireState,
+  arena: TypeArena,
+  diags0: DiagBag,
+  ast: AstArena,
+  resolved: ResolvedUnit,
+  it0: StringInterner,
+) -> (StoreWireState, DiagBag, StringInterner) {
+  ks = sw0.store_ops.keys();
+  p1 = loop i {
+    initial .sw = sw0;
+    initial .dg = diags0;
+    initial .it = it0;
+    initial .obe: Map(ExprId, VersionedStoreSchema) = Map();
+    while i < ks.len;
+    cid = ks[i] else #outOfBounds -> -1;
+    (sw2, dg2, it2, obe2) = match sw.store_ops.get(cid) {
+      #notFound -> (sw, dg, it, obe),
+      op -> if op.kind is #open && op.arg_exprs.len > 0 {
+        s_eid = op.arg_exprs[0] else #outOfBounds -> -1;
+        txt_opt: Utf8String | #none = match arena_expr(ast, s_eid) {
+          #string(sym) -> match interner_resolve(it, sym) { #none -> #none, raw -> unescape_string_lit(raw) },
+          _ -> #none,
+        };
+        match txt_opt {
+          #none -> (sw, dg, it, obe),
+          text -> {
+            (itn, res) = parse_schema_spec_str_mut(text, op.span, it);
+            match res {
+              #err(msg) -> (
+                sw,
+                diag_bag_push(dg, diag_error(e_store_schema_invalid(), op.span, msg)),
+                itn,
+                obe,
+              ),
+              #ok(sc) -> match validate_store_schema(sc, itn) {
+                #err(ds) -> (sw, push_all_diags(dg, ds), itn, obe),
+                #ok(_) -> (
+                  sw with { store_open_schemas = sw.store_open_schemas.set(s_eid, sc) },
+                  dg,
+                  itn,
+                  obe.set(cid, sc),
+                ),
+              },
+            }
+          },
+        }
+      } else { (sw, dg, it, obe) },
+    };
+    sw' = sw2;
+    dg' = dg2;
+    it' = it2;
+    obe' = obe2;
+  };
+  obd = collect_bound_store_schemas(ast, resolved, p1.obe);
+  p2 = loop i {
+    initial .sw = p1.sw;
+    initial .dg = p1.dg;
+    initial .it = p1.it;
+    while i < ks.len;
+    cid = ks[i] else #outOfBounds -> -1;
+    (sw2, dg2, it2) = match sw.store_ops.get(cid) {
+      #notFound -> (sw, dg, it),
+      op -> if op.kind is #migrate && op.arg_exprs.len == 3 {
+        check_single_migration_call(sw, arena, dg, ast, resolved, obd, op, it)
+      } else { (sw, dg, it) },
+    };
+    sw' = sw2;
+    dg' = dg2;
+    it' = it2;
+  };
+  (p2.sw, p2.dg, p2.it)
+}
+
+/// Validates all `with store(...)` bindings and all compile-time literal `store_open`/`store_migrate`
+/// schemas.
+///
+/// ## Params
+/// - [sw]: Active [StoreWireState].
+/// - [arena]: Semantic `TypeArena`.
+/// - [diags]: Accumulating `DiagBag`.
+/// - [ast]: Parsed `AstArena`.
+/// - [top_decls]: Top-level declarations.
+/// - [resolved]: Resolved compilation unit.
+/// - [interner]: Active `StringInterner`.
+///
+/// ## Returns
+/// 4-tuple `(updated_sw, updated_arena, updated_diags, updated_interner)`.
+check_unit_store_facets_and_migrations(
+  sw: StoreWireState,
+  arena: TypeArena,
+  diags: DiagBag,
+  ast: AstArena,
+  top_decls: [DeclId],
+  resolved: ResolvedUnit,
+  interner: StringInterner,
+) -> (StoreWireState, TypeArena, DiagBag, StringInterner) {
+  has_store = !(interner_get(interner, "store") is #none)
+    && (!(interner_get(interner, "postgres") is #none)
+      || !(interner_get(interner, "file") is #none)
+      || !(interner_get(interner, "kv") is #none));
+  (ar1, d1, it1) = if has_store { check_with_store_facets(arena, diags, ast, top_decls, interner) } else {
+    (arena, diags, interner)
+  };
+  has_ops = sw.store_ops.len > 0
+    || !(interner_get(it1, "store_open") is #none)
+    || !(interner_get(it1, "store_migrate") is #none);
+  if has_ops {
+    (sw2, d2, it2) = check_literal_store_schemas_and_migrations(sw, ar1, d1, ast, resolved, it1);
+    (sw2, ar1, d2, it2)
+  } else { (sw, ar1, d1, it1) }
+}

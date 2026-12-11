@@ -79,7 +79,7 @@ refuse_pat(
   env_push_diag(env with { pat_guard_plans = env.pat_guard_plans.set(pid, refused) }, doc)
 }
 
-/// Extracts the lowered `struct_ty` stored on a `#record` [PatNode], if any.
+/// Extracts the lowered `struct_ty` stored on a `#record` `PatNode`, if any.
 lowered_record_struct_ty(pats: PatArena, lowered: LoweredArmPat, pid: PatId) -> TypeId | #none {
   match lowered.ast_to_pat.get(pid) {
     #notFound -> #none,

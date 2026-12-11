@@ -235,7 +235,7 @@ capability_summary_merge_into_fact_summary(
 /// - [allowed]: Sorted allowed capabilities when `enforce == true`.
 /// - [enforce]: When `false`, summaries are computed without rejecting ungranted capabilities.
 /// - [unit_path]: Canonical dotted unit path for `grants = "...";` repairs.
-/// - [manifest]: Optional owning [PackageManifest].
+/// - [manifest]: Optional owning `PackageManifest`.
 struct CapabilityPolicy {
   allowed: [Capability],
   enforce: bool,
@@ -272,7 +272,7 @@ capability_policy_allow_only(
   manifest: #none,
 );
 
-/// Enforcing policy derived directly from a parsed [PackageManifest] for [unit_path].
+/// Enforcing policy derived directly from a parsed `PackageManifest` for [unit_path].
 ///
 /// ## Params
 /// - [manifest]: Package manifest.

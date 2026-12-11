@@ -207,7 +207,9 @@ eval_call_taint(
   violations: [TaintViolation] | #none,
 ) -> (TaintBuilder, TaintVal, ClosureEnvMap, CallChainMap, [TaintViolation] | #none) {
   callee_val = live_expr_val(b, callee, expr_vals);
-  (b0, arg_vals) = collect_arg_vals(b, call_eid, args, locals, expr_vals);
+  prev_call = b.cur_call_eid;
+  b_in = b with { cur_call_eid = call_eid };
+  (b0, arg_vals) = collect_arg_vals(b_in, call_eid, args, locals, expr_vals);
   joined_args = loop i {
     initial .acc = taint_val_clean();
     while i < arg_vals.len;
@@ -221,25 +223,28 @@ eval_call_taint(
     try_prelude_sanitizer(b0, call_eid, callee, joined_args, in_cs, rec_use)
   } else { (b0, #none) };
   match pre_san {
-    #none -> finish_non_san_call(
-      b1,
-      call_eid,
-      callee,
-      callee_val,
-      targets,
-      args,
-      arg_vals,
-      joined_args,
-      positional,
-      in_cs,
-      summaries,
-      param_paths,
-      expr_vals,
-      closure_envs,
-      call_chains,
-      violations,
-    ),
-    san_tv -> (b1, san_tv, closure_envs, call_chains, violations),
+    #none -> {
+      (bf, tv, ce, cc, vs) = finish_non_san_call(
+        b1,
+        call_eid,
+        callee,
+        callee_val,
+        targets,
+        args,
+        arg_vals,
+        joined_args,
+        positional,
+        in_cs,
+        summaries,
+        param_paths,
+        expr_vals,
+        closure_envs,
+        call_chains,
+        violations,
+      );
+      (bf with { cur_call_eid = prev_call }, tv, ce, cc, vs)
+    },
+    san_tv -> (b1 with { cur_call_eid = prev_call }, san_tv, closure_envs, call_chains, violations),
   }
 }
 

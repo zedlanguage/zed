@@ -32,6 +32,10 @@ E_IDEMPOTENT_ZERO_TRIP_HOIST = "E_IDEMPOTENT_ZERO_TRIP_HOIST";
 /// Diagnostic code for concurrent non-commuting external writes on overlapping keys.
 E_IDEMPOTENT_CONCURRENT_CONFLICT = "E_CONCURRENT_EXTERNAL_EFFECT";
 
+/// Diagnostic code when an EOP combinator (`retry`, `hedge`, `race`, or pure parallel `&&&` / `|||`) receives
+/// a branch violating its static effect or `idempotentWrite` contract (`design/05-09 §§3–4`).
+E_EOP_NON_IDEMPOTENT_COMBINATOR = "E_EOP_NON_IDEMPOTENT_COMBINATOR";
+
 /// Pure summary (`writes_external = false`, `idempotent_write = true`).
 ///
 /// ## Returns
@@ -108,6 +112,54 @@ idemp_allows_retry_or_hedge(
   summary: IdempotentWriteSummary,
   has_idempotency_key: bool,
 ) -> bool = !summary.writes_external || summary.idempotent_write || has_idempotency_key;
+
+/// `$O(1)` pure parallel (`&&&` / `|||`) admissibility (`!readsExternal && !writesExternal`).
+///
+/// ## Params
+/// - [summary]: Inferred `IdempotentWriteSummary`.
+/// - [reads_external]: Whether external reads occur.
+///
+/// ## Returns
+/// `true` iff structurally pure.
+idemp_allows_pure_par(summary: IdempotentWriteSummary, reads_external: bool) -> bool = !reads_external
+  && !summary.writes_external;
+
+/// EOP combinator checked by static effect and `idempotentWrite` enforcement (`design/05-09 §§3–4`).
+///
+/// ## Variants
+/// - [#retry]: `retry(...)`: requires `!writesExternal || idempotentWrite` (or key witness).
+/// - [#hedge]: `hedge(...)`: requires `!writesExternal || idempotentWrite` (or key witness).
+/// - [#race]: `race(...)`: requires `!writesExternal || idempotentWrite` (or key witness).
+/// - [#purePar]: Pure parallel (`&&&` / `|||`): strictly requires `!readsExternal && !writesExternal`.
+type EopCombinatorKind = #retry | #hedge | #race | #purePar;
+
+/// Surface combinator label for [kind].
+///
+/// ## Params
+/// - [kind]: EOP combinator kind.
+///
+/// ## Returns
+/// Diagnostic surface label.
+eop_combinator_label(kind: EopCombinatorKind) -> Utf8String = match kind {
+  #retry -> "retry",
+  #hedge -> "hedge",
+  #race -> "race",
+  #purePar -> "&&& / |||",
+};
+
+/// Maps an EOP combinator surface identifier (`"retry"`, `"hedge"`, `"race"`) to [EopCombinatorKind].
+///
+/// ## Params
+/// - [name]: Surface callee or method name.
+///
+/// ## Returns
+/// Matching [EopCombinatorKind] or `#none`.
+eop_combinator_from_name(name: Utf8String) -> EopCombinatorKind | #none = match name {
+  "retry" -> #retry,
+  "hedge" -> #hedge,
+  "race" -> #race,
+  _ -> #none,
+};
 
 /// `$O(1)` speculation admissibility: ALWAYS `false` when `writes_external == true` (`0 != 1`).
 ///

@@ -198,6 +198,13 @@ local receiver_depends_on_any_key(arena: AstArena, receiver: ExprId, keys: [SymI
   };
 }.found;
 
+/// Appends expression handles [es] onto [stack] in place (`RC=1` safe).
+local push_exprs_da(stack: [ExprId], es: [ExprId]) -> [ExprId] = loop i {
+  initial .s = stack;
+  while i < es.len;
+  s' = match es[i] { #outOfBounds -> s, e -> s.push(e) };
+}.s;
+
 /// Pushes child expressions of statement [sid] for non-key mutation scanning.
 local push_stmt_exprs_for_mut_scan(
   ast: AstArena,
@@ -211,7 +218,7 @@ local push_stmt_exprs_for_mut_scan(
   #push(p) -> stack.push(p.value),
   #initial(i) -> stack.push(i.value),
   #indexedDef(id) -> stack.push(id.value),
-  #return(es) -> stack ++ es,
+  #return(es) -> push_exprs_da(stack, es),
   #decl(raw_did) -> {
     cur = loop {
       initial .d = raw_did;

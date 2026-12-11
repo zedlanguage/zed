@@ -29,7 +29,7 @@ import syntax.ast.ids.{ExprId};
 
 import types.arena_node.{TypeArena, TypeId};
 
-/// Outcome of classifying a single update expression for variable [base].
+/// Outcome of classifying a single update expression for variable `base`.
 local type SingleUpdateClass = #ok(VarDomainClass, [ExprId], PushKeyForm | #none)
   | #nonMonotone
   | #mapOverwrite;
@@ -111,7 +111,7 @@ local classify_bind_rhs(
   }
 }
 
-/// Classifies one [GenVarUpdate] in the loop body.
+/// Classifies one `GenVarUpdate` in the loop body.
 local classify_one_update(
   ast: AstArena,
   it: StringInterner,

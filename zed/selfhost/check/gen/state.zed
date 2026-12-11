@@ -297,6 +297,83 @@ gen_table_current_block(tbl: GenTable) -> ExprId | #none = if tbl.block_stack.le
   tbl.block_stack[tbl.block_stack.len - 1] else #outOfBounds -> #none
 } else { #none };
 
+/// Pops the last element off [xs] in `$O(1)` (`RC=1` safe).
+local pop_last_piece(xs: [FamilyPieceEntry]) -> [FamilyPieceEntry] = match xs.pop() {
+  #empty -> [],
+  (r, _) -> r,
+};
+
+/// Pops the last symbol off [xs] in `$O(1)` (`RC=1` safe).
+local pop_last_sym(xs: [SymId]) -> [SymId] = match xs.pop() { #empty -> [], (r, _) -> r };
+
+/// Pops the last `TypeId` off [xs] in `$O(1)` (`RC=1` safe).
+local pop_last_ty(xs: [TypeId]) -> [TypeId] = match xs.pop() { #empty -> [], (r, _) -> r };
+
+/// Pops the last `DefId` off [xs] in `$O(1)` (`RC=1` safe).
+local pop_last_def(xs: [DefId]) -> [DefId] = match xs.pop() { #empty -> [], (r, _) -> r };
+
+/// Applies a single [GenUndo] entry onto [t] in place (`RC=1` safe).
+local rollback_one_trial_entry(t: GenTable, entry: GenUndo) -> GenTable = match entry {
+  #popFamilyPiece(key, pushed_scope) -> {
+    (scope_k, _) = key;
+    ep: [FamilyPieceEntry] = [];
+    es: [SymId] = [];
+    fp0 = t.family_pieces;
+    sf0 = t.scope_families;
+    t0 = t with { family_pieces = Map(), scope_families = Map() };
+    fp1 = match fp0.get(key) {
+      #notFound -> fp0,
+      list -> if list.len <= 1 { fp0.remove(key) } else {
+        fp_s = fp0.set(key, ep);
+        fp_s.set(key, pop_last_piece(list))
+      },
+    };
+    sf1 = if pushed_scope {
+      match sf0.get(scope_k) {
+        #notFound -> sf0,
+        ns -> if ns.len <= 1 { sf0.remove(scope_k) } else {
+          sf_s = sf0.set(scope_k, es);
+          sf_s.set(scope_k, pop_last_sym(ns))
+        },
+      }
+    } else { sf0 };
+    t0 with { family_pieces = fp1, scope_families = sf1 }
+  },
+  #restoreFamilyType(key, had_prev, pushed_def) -> if !had_prev {
+    t with { family_types = t.family_types.remove(key), dirty_families = t.dirty_families.remove(key) }
+  } else {
+    ft0 = t.family_types;
+    df0 = t.dirty_families;
+    t0 = t with { family_types = Map(), dirty_families = Set() };
+    match ft0.get(key) {
+      #notFound -> t0 with { family_types = ft0, dirty_families = df0 },
+      info -> {
+        ft_s = ft0.remove(key);
+        { defs, piece_morphs, piece_vals, morph_ty, val_ty, dirty: _ } = info;
+        pm = pop_last_ty(piece_morphs);
+        pv = pop_last_ty(piece_vals);
+        ds = if pushed_def then pop_last_def(defs) else defs;
+        if pm.len == 1 && pv.len >= 1 {
+          m0 = pm[0] else #outOfBounds -> morph_ty;
+          v0 = pv[0] else #outOfBounds -> val_ty;
+          ninfo = FamilyTypeInfo(
+            defs: ds,
+            piece_morphs: pm,
+            piece_vals: pv,
+            morph_ty: m0,
+            val_ty: v0,
+            dirty: false,
+          );
+          t0 with { family_types = ft_s.set(key, ninfo), dirty_families = df0.remove(key) }
+        } else {
+          ninfo = FamilyTypeInfo(defs: ds, piece_morphs: pm, piece_vals: pv, morph_ty:, val_ty:, dirty: true);
+          t0 with { family_types = ft_s.set(key, ninfo), dirty_families = df0.insert(key) }
+        }
+      },
+    }
+  },
+};
+
 /// Rolls back `family_pieces` / `scope_families` / `family_types` undo entries back to [mark].
 ///
 /// ## Params
@@ -306,75 +383,16 @@ gen_table_current_block(tbl: GenTable) -> ExprId | #none = if tbl.block_stack.le
 /// ## Returns
 /// Rolled-back [GenTable].
 gen_table_rollback_trial_log(tbl: GenTable, mark: int) -> GenTable {
-  kept_log = tbl.trial_log.slice(0, min(mark, tbl.trial_log.len));
+  el: [GenUndo] = [];
+  log0 = tbl.trial_log;
+  t0 = tbl with { trial_log = el };
   rolled = loop {
-    initial idx = tbl.trial_log.len;
-    initial .t = tbl with { trial_log = kept_log };
-    while idx > mark;
-    ni = idx - 1;
-    t' = match tbl.trial_log[ni] {
-      #outOfBounds -> t,
-      #popFamilyPiece(key, pushed_scope) -> {
-        (scope_k, _) = key;
-        fp1 = match t.family_pieces.get(key) {
-          #notFound -> t.family_pieces,
-          list -> if list.len <= 1 { t.family_pieces.remove(key) } else {
-            t.family_pieces.set(key, list.slice(0, list.len - 1))
-          },
-        };
-        sf1 = if pushed_scope {
-          match t.scope_families.get(scope_k) {
-            #notFound -> t.scope_families,
-            ns -> if ns.len <= 1 { t.scope_families.remove(scope_k) } else {
-              t.scope_families.set(scope_k, ns.slice(0, ns.len - 1))
-            },
-          }
-        } else { t.scope_families };
-        t with { family_pieces = fp1, scope_families = sf1 }
-      },
-      #restoreFamilyType(key, had_prev, pushed_def) -> if !had_prev {
-        t with { family_types = t.family_types.remove(key), dirty_families = t.dirty_families.remove(key) }
-      } else {
-        match t.family_types.get(key) {
-          #notFound -> t,
-          info -> {
-            et: [TypeId] = [];
-            pm: [TypeId] = if info.piece_morphs.len > 0 {
-              info.piece_morphs.slice(0, info.piece_morphs.len - 1)
-            } else { et };
-            pv: [TypeId] = if info.piece_vals.len > 0 {
-              info.piece_vals.slice(0, info.piece_vals.len - 1)
-            } else { et };
-            ds = if pushed_def && info.defs.len > 0 { info.defs.slice(0, info.defs.len - 1) } else {
-              info.defs
-            };
-            if pm.len == 1 && pv.len >= 1 {
-              m0 = pm[0] else #outOfBounds -> info.morph_ty;
-              v0 = pv[0] else #outOfBounds -> info.val_ty;
-              ninfo = FamilyTypeInfo(
-                defs: ds,
-                piece_morphs: pm,
-                piece_vals: pv,
-                morph_ty: m0,
-                val_ty: v0,
-                dirty: false,
-              );
-              t with {
-                family_types = t.family_types.set(key, ninfo),
-                dirty_families = t.dirty_families.remove(key),
-              }
-            } else {
-              ninfo = info with { defs = ds, piece_morphs = pm, piece_vals = pv, dirty = true };
-              t with {
-                family_types = t.family_types.set(key, ninfo),
-                dirty_families = t.dirty_families.insert(key),
-              }
-            }
-          },
-        }
-      },
-    };
-    idx' = ni;
-  }.t;
-  rolled
+    initial .log = log0;
+    initial .t = t0;
+    while log.len > mark;
+    (lrest, entry) = log.pop() else #empty -> (el, #popFamilyPiece((-1, -1), false));
+    log' = lrest;
+    t' = rollback_one_trial_entry(t, entry);
+  };
+  rolled.t with { trial_log = rolled.log }
 }

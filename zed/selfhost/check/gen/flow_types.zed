@@ -115,6 +115,13 @@ type ScanTask = #stmt(StmtId, bool)
   | #pushShadow([SymId])
   | #popShadow([SymId]);
 
+/// Appends [ns] onto [out] in place (`RC=1` safe).
+local push_syms_flow(out: [SymId], ns: [SymId]) -> [SymId] = loop i {
+  initial .acc = out;
+  while i < ns.len;
+  acc' = match ns[i] { #outOfBounds -> acc, s -> acc.push(s) };
+}.acc;
+
 /// Collects variable names introduced inside a nested `Expr::Loop` so outer scanners skip shadowed names.
 ///
 /// ## Params
@@ -133,7 +140,7 @@ collect_inner_loop_shadows(
 ) -> [SymId] {
   inner = loop_summary(arena, interner, loop_id);
   n0: [SymId] = match step_var { #none -> [], s -> [s] };
-  n1 = n0 ++ inner.gen_vars;
+  n1 = push_syms_flow(n0, inner.gen_vars);
   n2 = loop i {
     initial .out = n1;
     while i < inner.step_locals.len;
@@ -153,7 +160,7 @@ collect_inner_loop_shadows(
         #initial(ini) -> match ini.target {
           #typed(t) -> out.push(t.name),
           #indexed(ix) -> out.push(ix.name),
-          #names(ns) -> out ++ ns,
+          #names(ns) -> push_syms_flow(out, ns),
           #frameBoundary(fb) -> out.push(fb.field),
         },
         _ -> out,

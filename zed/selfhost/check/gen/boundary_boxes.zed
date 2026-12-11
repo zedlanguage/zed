@@ -329,7 +329,8 @@ check_multi_dim_boundary_collisions(
           ei: [int] = [];
           prev = m.get(d) else #notFound -> ei;
           dl1 = if prev.len == 0 then dims_list.push(d) else dims_list;
-          (m.set(d, prev.push(idx)), dl1)
+          m0 = m.set(d, ei);
+          (m0.set(d, prev.push(idx)), dl1)
         } else { (m, dims_list) }
       },
     };

@@ -183,11 +183,23 @@ zir_lowerer_new(
 /// Pops the top `ValueId` from [vals], returning `(remaining, popped_or_0)`.
 pop_val(vals: [ValueId]) -> ([ValueId], ValueId) = vals.pop() else #empty -> ([], 0);
 
-/// Drains the top [count] `ValueId`s from [vals] in push order.
+/// Drains the top [count] `ValueId`s from [vals] in push order (`O(count)`, `RC=1` safe).
 drain_vals(vals: [ValueId], count: int) -> ([ValueId], [ValueId]) {
-  n = vals.len;
-  start = if count >= n then 0 else n - count;
-  (vals.slice(0, start), vals.slice(start, n))
+  k = min(count, vals.len);
+  popped = loop i {
+    initial .cur = vals;
+    initial .rev: [ValueId] = [];
+    while i < k;
+    (r, v) = pop_val(cur);
+    cur' = r;
+    rev' = rev.push(v);
+  };
+  out = loop i {
+    initial .acc: [ValueId] = [];
+    while i < popped.rev.len;
+    acc' = acc.push(popped.rev[popped.rev.len - 1 - i] else #outOfBounds -> 0);
+  }.acc;
+  (popped.cur, out)
 }
 
 /// Captures a `ScopeMark` for the current undo-log depths of [ctx].
@@ -212,11 +224,16 @@ zir_bind_def(ctx: ZirLowerer, def_id: DefId, sym: SymId | #none, vid: ValueId) -
   }
 }
 
-/// Rolls [ctx]'s lexical maps back to [mark] in `O(edits)` time.
+/// Rolls [ctx]'s lexical maps back to [mark] in `O(edits)` time (`RC=1` safe via steal-and-restore).
 zir_rollback_scope(ctx: ZirLowerer, mark: ScopeMark) -> ZirLowerer {
+  dv0 = ctx.def_values;
+  du0 = ctx.def_undo;
+  ss0 = ctx.scope_syms;
+  su0 = ctx.sym_undo;
+  c0 = ctx with { def_values = Map(), def_undo = [], scope_syms = Map(), sym_undo = [] };
   st_d = loop {
-    initial .dv = ctx.def_values;
-    initial .du = ctx.def_undo;
+    initial .dv = dv0;
+    initial .du = du0;
     while du.len > mark.def_undo_len;
     (rest, pair) = du.pop() else #empty -> ([], (-1, #none));
     (k, prev) = pair;
@@ -224,15 +241,15 @@ zir_rollback_scope(ctx: ZirLowerer, mark: ScopeMark) -> ZirLowerer {
     dv' = match prev { #none -> dv.remove(k), old -> dv.set(k, old) };
   };
   st_s = loop {
-    initial .ss = ctx.scope_syms;
-    initial .su = ctx.sym_undo;
+    initial .ss = ss0;
+    initial .su = su0;
     while su.len > mark.sym_undo_len;
     (rest, pair) = su.pop() else #empty -> ([], (-1, #none));
     (k, prev) = pair;
     su' = rest;
     ss' = match prev { #none -> ss.remove(k), old -> ss.set(k, old) };
   };
-  ctx with { def_values = st_d.dv, def_undo = st_d.du, scope_syms = st_s.ss, sym_undo = st_s.su }
+  c0 with { def_values = st_d.dv, def_undo = st_d.du, scope_syms = st_s.ss, sym_undo = st_s.su }
 }
 
 /// Looks up the active `EdgeFact` for expression [eid] using [ctx]'s DAG cache.

@@ -91,7 +91,10 @@ local apply_log(p: RwProgram, x: int, t: LogTransform, numeric: NumericKind) -> 
 local float_pair(numeric: NumericKind, sf64: int, of64: int, sf32: int, of32: int) -> (
   RwConst,
   RwConst,
-) = match numeric { #f32 -> (#f32Bits(sf32), #f32Bits(of32)), _ -> (#f64Bits(sf64), #f64Bits(of64)) };
+) = match numeric {
+  #f32 -> (#f32Bits(sf32), #f32Bits(of32)),
+  (#int | #rat | #f64) -> (#f64Bits(sf64), #f64Bits(of64)),
+};
 
 /// Appends `x * s + o`, omitting multiply-by-1 and add-0.
 local mul_add(p: RwProgram, x: int, s: RwConst, o: RwConst) -> RwProgram {
@@ -112,7 +115,7 @@ local const_is_one(c: RwConst) -> bool = match c {
   #rat(r) -> rat_is_one(r),
   #f64Bits(b) -> b == 4607182418800017408,
   #f32Bits(b) -> b == 1065353216,
-  _ -> false,
+  (#bool(_) | #str(_) | #atom(_)) -> false,
 };
 
 /// Returns `true` when [c] equals additive identity `0`.
@@ -121,7 +124,7 @@ local const_is_zero(c: RwConst) -> bool = match c {
   #rat(r) -> rat_is_zero(r),
   #f64Bits(b) -> b == 0,
   #f32Bits(b) -> b == 0,
-  _ -> false,
+  (#bool(_) | #str(_) | #atom(_)) -> false,
 };
 
 /// Converts `ConstNumericVal` into `RwConst`.

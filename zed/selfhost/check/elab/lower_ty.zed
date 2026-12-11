@@ -108,21 +108,40 @@ readonly_record_field_type(arena: TypeArena, root: TypeId, field: SymId) -> Type
         },
       },
       #finish(n, req_all) -> {
-        start = if n >= vals.len then 0 else vals.len - n;
-        slice = vals.slice(start, vals.len);
+        (vrest, slice) = pop_n_opt_tys(vals, n);
         agreed = agree_opt_types(slice, req_all);
         work' = w0;
-        vals' = vals.slice(0, start).push(agreed);
+        vals' = vrest.push(agreed);
       },
     };
   };
   st.vals[st.vals.len - 1] else #outOfBounds -> #none
 }
 
+/// Pops the top [n] optional `TypeId` items from [vals] in push order (`O(n)`, `RC=1` safe).
+local pop_n_opt_tys(vals: [TypeId | #none], n: int) -> ([TypeId | #none], [TypeId | #none]) {
+  k = min(n, vals.len);
+  eo: [TypeId | #none] = [];
+  popped = loop i {
+    initial .cur = vals;
+    initial .rev: [TypeId | #none] = [];
+    while i < k;
+    (r, v) = cur.pop() else #empty -> (eo, #none);
+    cur' = r;
+    rev' = rev.push(v);
+  };
+  out = loop i {
+    initial .acc: [TypeId | #none] = [];
+    while i < popped.rev.len;
+    acc' = acc.push(popped.rev[popped.rev.len - 1 - i] else #outOfBounds -> #none);
+  }.acc;
+  (popped.cur, out)
+}
+
 /// Looks up [field] inside a sorted `RecordField` list.
 local record_lookup_field(fields: [RecordField], field: SymId) -> TypeId | #none = loop i {
   initial .found: TypeId | #none = #none;
-  while i < fields.len && match found { #none -> true, _ -> false };
+  while i < fields.len && found is #none;
   f = fields[i] else #outOfBounds -> RecordField(name: -1, ty: TypeId(raw: 0));
   if f.name == field.raw {
     found' = f.ty;
@@ -151,7 +170,7 @@ local filter_non_neg_arms(arena: TypeArena, arms: [TypeId]) -> [TypeId] = loop i
   initial .out: [TypeId] = [];
   while i < arms.len;
   a = arms[i] else #outOfBounds -> arena.never;
-  is_neg = match arena_get(arena, a) { #neg(_) -> true, _ -> false };
+  is_neg = arena_get(arena, a) is #neg(_);
   if !is_neg {
     out' = out.push(a);
   };

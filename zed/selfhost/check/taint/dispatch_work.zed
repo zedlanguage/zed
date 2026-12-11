@@ -48,7 +48,7 @@ import span.types.{Span};
 
 import syntax.ast.ids.{ExprId};
 
-/// Processes one `#outerCalls` task for [t.callee_nid].
+/// Processes one `#outerCalls` task for `t.callee_nid`.
 ///
 /// ## Params
 /// - [b]: Taint builder.
@@ -138,7 +138,7 @@ local step_outer_calls_task(
   (run.cur, run.ret_out, run.w, run.vs)
 }
 
-/// Dispatches the next step of a non-empty chained return call from [t.tid].
+/// Dispatches the next step of a non-empty chained return call from `t.tid`.
 ///
 /// ## Params
 /// - [bx]: Taint builder.

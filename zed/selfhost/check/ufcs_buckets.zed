@@ -31,7 +31,7 @@ import types.arena_node.{TypeArena, TypeId, arena_carriers, arena_get};
 
 import types.carrier.{Carrier, carrier_bit_index, carrier_from_bit};
 
-/// Classifies a parameter [TypeId] into its finest sound first-argument [ParamBucket].
+/// Classifies a parameter `TypeId` into its finest sound first-argument [ParamBucket].
 classify_param_bucket(arena: TypeArena, ty: TypeId) -> ParamBucket = match arena_get(arena, ty) {
   #int(dom) -> if iv_is_empty(dom.interval) { #pbWide } else {
     match iv_as_singleton(dom.interval) {
@@ -45,7 +45,7 @@ classify_param_bucket(arena: TypeArena, ty: TypeId) -> ParamBucket = match arena
   _ -> #pbWide,
 };
 
-/// Returns the single [Carrier] bit if [ty] inhabits strictly one carrier, else `#none`.
+/// Returns the single `Carrier` bit if [ty] inhabits strictly one carrier, else `#none`.
 single_carrier_of(arena: TypeArena, ty: TypeId) -> Carrier | #none {
   bits = arena_carriers(arena, ty).bits;
   if bits <= 0 || bitAnd(bits, bits - 1) != 0 { #none } else {

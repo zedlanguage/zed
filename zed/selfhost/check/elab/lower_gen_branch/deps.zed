@@ -47,5 +47,5 @@ tree_dep_cache_plan_for(cache: TreeDepCache, ast: AstArena, block_expr: ExprId, 
 ///
 /// Mirrors `crates/zed-check/src/elab/lower_gen_branch/deps.rs::matches_break_stmt`.
 matches_break_stmt(ast: AstArena, sid: StmtId, target_stmt: StmtId) -> bool {
-  if sid == target_stmt { match arena_stmt(ast, sid) { #break -> true, _ -> false } } else { false }
+  if sid == target_stmt { arena_stmt(ast, sid) is #break } else { false }
 }

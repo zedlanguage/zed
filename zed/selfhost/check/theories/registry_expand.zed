@@ -1,4 +1,4 @@
-//! Validation and diamond-DAG expansion accumulator helpers for [TheoryRegistry].
+//! Validation and diamond-DAG expansion accumulator helpers for `TheoryRegistry`.
 //!
 //! Mirrors: crates/zed-check/src/theories/registry.rs
 

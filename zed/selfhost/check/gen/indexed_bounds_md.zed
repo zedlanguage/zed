@@ -73,8 +73,7 @@ local classify_fixed_axis(env: CheckEnv, ep: SymEndpoint, d_iv: SymAxisInterval 
       || opt_sym_eq(ep.sym, iv.hi.sym) && ep.off > iv.hi.off,
   };
   if outside { (env, true) } else {
-    is_c = match ep.sym { #none -> true, _ -> false }
-      || match d_iv { #none -> false, iv -> opt_sym_eq(ep.sym, iv.lo.sym) };
+    is_c = ep.sym is #none || match d_iv { #none -> false, iv -> opt_sym_eq(ep.sym, iv.lo.sym) };
     (code, msg) = if is_c {
       (
         E_GEN_FORWARD_READ,
@@ -158,12 +157,12 @@ local evaluate_md_obligation(
       initial .ok = true;
       while ok && i < domain.len;
       d = domain[i] else #outOfBounds -> SymAxisInterval(lo: sym_ep_const(0), hi: sym_ep_const(0));
-      ok' = match d.lo.sym { #none -> true, _ -> false } && match d.hi.sym { #none -> true, _ -> false };
+      ok' = d.lo.sym is #none && d.hi.sym is #none;
     }.ok
     && loop i {
       initial .ok = true;
       while ok && i < kinds.len;
-      ok' = match kinds[i] { #rel(_) -> true, _ -> false };
+      ok' = kinds[i] is #rel(_);
     }.ok;
   if all_const_rel {
     dom64 = loop i {

@@ -23,8 +23,8 @@ import check.taint.env_arena_b.{arena_merge_opt, arena_project};
 import check.taint.param_flow_a.{FnParamRetFlow};
 
 import check.taint.sink_demand_a.{
+  call_arg_param_indices,
   check_single_param_bound,
-  map_call_arg_param_indices_mode,
   map_labels_to_meta_indices,
 };
 
@@ -210,7 +210,7 @@ build_mapped_slots(
 ) -> (TaintBuilder, SlotSetId, [bool]) {
   meta = taint_builder_node(b, callee_nid);
   call_span = match arena_expr_span(b.ast, call_eid) { #none -> span_synthetic(), s -> s };
-  param_indices = map_call_arg_param_indices_mode(meta, args, param_offset, positional);
+  param_indices = call_arg_param_indices(b, meta, args, param_offset, positional);
   max_idx = loop i {
     initial .mx = 0;
     while i < param_indices.len;
@@ -320,7 +320,7 @@ check_callee_param_bounds(
       };
       vs' = check_single_param_bound(b, nid, idx, taint_val_effective(tv), recv_span, vs);
     };
-    pidxs = map_call_arg_param_indices_mode(meta, args, param_offset, positional);
+    pidxs = call_arg_param_indices(b, meta, args, param_offset, positional);
     s2 = loop pos {
       initial .sup = s1.sup;
       initial .sv = s1.sv;

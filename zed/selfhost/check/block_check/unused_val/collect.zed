@@ -174,7 +174,9 @@ ug_node_for_def(g: UnusedGraph, def_id: DefId, depth: int) -> (UnusedGraph, int)
 /// Pair `(updated_graph, node_id)`.
 ug_set_def_depth(g: UnusedGraph, def_id: DefId, depth: int) -> (UnusedGraph, int) {
   (g1, id) = ug_node_for_def(g, def_id, depth);
-  (g1 with { decl_depth = set_int(g1.decl_depth, id, depth) }, id)
+  dd = g1.decl_depth;
+  g2 = g1 with { decl_depth = [] };
+  (g2 with { decl_depth = set_int(dd, id, depth) }, id)
 }
 
 /// Adds directed dependency edge `consumer -> dependency` in `RC=1` in-place style.
@@ -190,10 +192,13 @@ ug_add_edge(g: UnusedGraph, consumer: int, dependency: int) -> UnusedGraph = if 
   || consumer < 0
   || consumer >= g.edges.len { g } else {
   ei: [int] = [];
-  cur = g.edges[consumer] else #outOfBounds -> ei;
-  upd = cur.push(dependency);
-  nxt = g.edges.set(consumer, upd) else #outOfBounds -> [];
-  g with { edges = nxt }
+  ee: [[int]] = [];
+  es0 = g.edges;
+  g0 = g with { edges = ee };
+  cur = es0[consumer] else #outOfBounds -> ei;
+  es1 = es0.set(consumer, ei) else #outOfBounds -> ee;
+  nxt = es1.set(consumer, cur.push(dependency)) else #outOfBounds -> ee;
+  g0 with { edges = nxt }
 };
 
 /// Adds edge from [consumer] to local non-prelude [def_id].
@@ -213,7 +218,7 @@ ug_add_def_edge(
   def_id: DefId,
 ) -> UnusedGraph = match rv_def(inputs.resolved, def_id) {
   #none -> g,
-  info -> if info.is_top || match info.kind { #dkPrelude(_) -> true, _ -> false } { g } else {
+  info -> if info.is_top || info.kind is #dkPrelude(_) { g } else {
     (g1, dep) = ug_node_for_def(g, def_id, 0);
     ug_add_edge(g1, consumer, dep)
   },
@@ -231,9 +236,12 @@ ug_add_def_edge(
 /// Updated [UnusedGraph].
 ug_record_loop_update(g: UnusedGraph, base_def: DefId, stmt_span: Span, single_target: bool) -> UnusedGraph {
   es: [Span] = [];
-  (prev_spans, prev_multi) = g.loop_updates.get(base_def.raw) else #notFound -> (es, false);
+  lu0 = g.loop_updates;
+  g0 = g with { loop_updates = Map() };
+  (prev_spans, prev_multi) = lu0.get(base_def.raw) else #notFound -> (es, false);
+  lu1 = lu0.set(base_def.raw, (es, false));
   next_val = if single_target then (prev_spans.push(stmt_span), prev_multi) else (prev_spans, true);
-  g with { loop_updates = g.loop_updates.set(base_def.raw, next_val) }
+  g0 with { loop_updates = lu1.set(base_def.raw, next_val) }
 }
 
 /// Pushes an expression onto `ctx.work`.
@@ -451,7 +459,7 @@ ctx_bind_scope_sym(ctx: CollectCtx, sym: SymId, def_id: DefId) -> CollectCtx {
 /// `(DefId, node_id)`, or `#none`.
 ctx_lookup_loop_var(ctx: CollectCtx, base_sym: SymId) -> (DefId, int) | #none = loop i {
   initial .hit: (DefId, int) | #none = #none;
-  while i < ctx.loops.len && match hit { #none -> true, _ -> false };
+  while i < ctx.loops.len && hit is #none;
   hit' = match ctx.loops[ctx.loops.len - 1 - i] {
     #outOfBounds -> #none,
     fr -> match fr.vars.get(base_sym.raw) { #notFound -> #none, pair -> pair },

@@ -77,7 +77,7 @@ val_info_exact(is_float: bool) -> ValInfo = ValInfo(
   param_mask: 0,
 );
 
-/// Joins two [ValInfo] values updating [table.origins] in $O(1)$.
+/// Joins two [ValInfo] values updating `table.origins` in $O(1)$.
 ///
 /// ## Params
 /// - [a]: Left value info.

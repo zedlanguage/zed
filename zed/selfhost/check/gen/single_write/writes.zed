@@ -5,7 +5,7 @@
 
 import check.gen.single_write.diag.{emit_duplicate_write, emit_redundant_self_assign};
 
-import check.gen.single_write.env.{we_contains, we_record_write};
+import check.gen.single_write.env.{WriteDelta, we_contains, we_record_write};
 
 import check.gen.single_write.lattice.{ConflictCause, canonical_primed_sym, mut_receiver_info};
 
@@ -82,18 +82,28 @@ lt_record_whole_write(
 ) -> LoopTransfer {
   mt_idx = find_multi_trip_idx(lt.inner_frames);
   if mt_idx >= 0 {
-    frames1 = match lt.inner_frames[mt_idx] {
+    ef: [InnerLoopFrame] = [];
+    es: [SymId] = [];
+    ed: [WriteDelta | #none] = [];
+    ek: Set(int) = Set();
+    infs = lt.inner_frames;
+    lt0 = lt with { inner_frames = ef };
+    dflt_fr: InnerLoopFrame = #singleTrip(es, 0, false, ed, es, ek, span);
+    fr = infs[mt_idx] else #outOfBounds -> dflt_fr;
+    infs1 = set_inner(infs, mt_idx, dflt_fr);
+    fr1 = match fr {
       #multiTrip(is_for, sh, oc, sp, ww, ws, kw, ks) -> {
         (ww1, ws1) = if !ws.contains(var.raw) { (ww.push((var, span)), ws.insert(var.raw)) } else {
           (ww, ws)
         };
-        set_inner(lt.inner_frames, mt_idx, #multiTrip(is_for, sh, oc, sp, ww1, ws1, kw, ks))
+        #multiTrip(is_for, sh, oc, sp, ww1, ws1, kw, ks)
       },
-      _ -> lt.inner_frames,
+      #singleTrip(sh, mk, mbz, bd, kw, ks, sp) -> #singleTrip(sh, mk, mbz, bd, kw, ks, sp),
     };
-    (cur1, wit0) = we_record_write(lt.cur, var, span, stmt, cause);
+    frames1 = set_inner(infs1, mt_idx, fr1);
+    (cur1, wit0) = we_record_write(lt0.cur, var, span, stmt, cause);
     _ = match wit0 { #none -> 0, _ -> 1 };
-    lt with { inner_frames = frames1, cur = cur1 }
+    lt0 with { inner_frames = frames1, cur = cur1 }
   } else {
     (cur1, wit_opt) = we_record_write(lt.cur, var, span, stmt, cause);
     e1 = match wit_opt { #none -> lt.env, wit -> emit_duplicate_write(lt.env, lt.inputs, wit) };
@@ -113,29 +123,27 @@ lt_record_whole_write(
 lt_finish_keyed_write(lt: LoopTransfer, var: SymId, span: Span) -> LoopTransfer = if !lt.cur.reachable
   || !lt_is_active_var(lt, var)
   || lt.inner_frames.len == 0 { lt } else {
-  last_i = lt.inner_frames.len - 1;
-  frames1 = match lt.inner_frames[last_i] {
+  ef: [InnerLoopFrame] = [];
+  es: [SymId] = [];
+  ed: [WriteDelta | #none] = [];
+  ek: Set(int) = Set();
+  infs = lt.inner_frames;
+  lt0 = lt with { inner_frames = ef };
+  dflt_fr: InnerLoopFrame = #singleTrip(es, 0, false, ed, es, ek, span);
+  (irest, fr) = infs.pop() else #empty -> (ef, dflt_fr);
+  fr1 = match fr {
     #singleTrip(sh, mk, mbz, bd, kw, ks, sp) -> if !ks.contains(var.raw) {
-      set_inner(lt.inner_frames, last_i, #singleTrip(sh, mk, mbz, bd, kw.push(var), ks.insert(var.raw), sp))
-    } else { lt.inner_frames },
+      #singleTrip(sh, mk, mbz, bd, kw.push(var), ks.insert(var.raw), sp)
+    } else { #singleTrip(sh, mk, mbz, bd, kw, ks, sp) },
     #multiTrip(is_for, sh, oc, sp, ww, ws, kw, ks) -> if is_for {
       if !ks.contains(var.raw) {
-        set_inner(
-          lt.inner_frames,
-          last_i,
-          #multiTrip(true, sh, oc, sp, ww, ws, kw.push(var), ks.insert(var.raw)),
-        )
-      } else { lt.inner_frames }
+        #multiTrip(true, sh, oc, sp, ww, ws, kw.push(var), ks.insert(var.raw))
+      } else { #multiTrip(true, sh, oc, sp, ww, ws, kw, ks) }
     } else if !ws.contains(var.raw) {
-      set_inner(
-        lt.inner_frames,
-        last_i,
-        #multiTrip(false, sh, oc, sp, ww.push((var, span)), ws.insert(var.raw), kw, ks),
-      )
-    } else { lt.inner_frames },
-    _ -> lt.inner_frames,
+      #multiTrip(false, sh, oc, sp, ww.push((var, span)), ws.insert(var.raw), kw, ks)
+    } else { #multiTrip(false, sh, oc, sp, ww, ws, kw, ks) },
   };
-  lt with { inner_frames = frames1 }
+  lt0 with { inner_frames = irest.push(fr1) }
 };
 
 /// Schedules RHS evaluation and pending commit for a binding statement.
@@ -215,8 +223,10 @@ lt_finish_bind_write(lt: LoopTransfer) -> LoopTransfer = if lt.bind_frames.len =
   et: [(SymId, bool)] = [];
   bf0 = BindWriteFrame(stmt_id: 0, stmt_span: span_synthetic(), targets: et, self_assign: #none);
   eb: [BindWriteFrame] = [];
-  (brest, fr) = lt.bind_frames.pop() else #empty -> (eb, bf0);
-  lt0 = lt with { bind_frames = brest };
+  bfs = lt.bind_frames;
+  lt_s = lt with { bind_frames = eb };
+  (brest, fr) = bfs.pop() else #empty -> (eb, bf0);
+  lt0 = lt_s with { bind_frames = brest };
   if !lt0.cur.reachable { lt0 } else {
     lt1 = match fr.self_assign { #none -> lt0, (sv, srhs) -> check_self_assign(lt0, sv, srhs, fr.stmt_span) };
     rhs_wrote = loop i {
@@ -254,7 +264,7 @@ lt_schedule_push_write(
   target: PushTarget,
   value: ExprId,
 ) -> LoopTransfer {
-  no_port = match target.port { #none -> true, _ -> false };
+  no_port = target.port is #none;
   tracked: SymId | #none = if target.path.len == 1 && no_port {
     match canonical_primed_sym(lt.inputs.interner, target.path[0] else #outOfBounds -> SymId(raw: -1)) {
       #none -> #none,
@@ -271,7 +281,9 @@ lt_schedule_push_write(
       }
     } else { lt with { work = lt.work.push(#finishKeyedPush(var, stmt_span)) } },
   };
-  w1 = lt1.work.push(#evalExpr(value, #none));
+  w0 = lt1.work;
+  lt2 = lt1 with { work = [] };
+  w1 = w0.push(#evalExpr(value, #none));
   w2 = loop {
     initial i = target.keys.len;
     initial .w = w1;
@@ -280,7 +292,7 @@ lt_schedule_push_write(
     w' = w.push(#evalExpr(target.keys[ni] else #outOfBounds -> 0, #none));
     i' = ni;
   }.w;
-  lt1 with { work = w2 }
+  lt2 with { work = w2 }
 }
 
 /// Commits the pending `PushWriteFrame` after pushed RHS evaluation completes.
@@ -293,8 +305,10 @@ lt_schedule_push_write(
 lt_finish_push_write(lt: LoopTransfer) -> LoopTransfer = if lt.push_frames.len == 0 { lt } else {
   pf0 = PushWriteFrame(var: SymId(raw: -1), stmt_id: 0, stmt_span: span_synthetic(), was_unwritten: false);
   ep: [PushWriteFrame] = [];
-  (prest, fr) = lt.push_frames.pop() else #empty -> (ep, pf0);
-  lt0 = lt with { push_frames = prest };
+  pfs = lt.push_frames;
+  lt_s = lt with { push_frames = ep };
+  (prest, fr) = pfs.pop() else #empty -> (ep, pf0);
+  lt0 = lt_s with { push_frames = prest };
   if !lt0.cur.reachable { lt0 } else {
     nested = fr.was_unwritten && we_contains(lt0.cur, fr.var);
     cause: ConflictCause = if nested then #nestedExprAndStmt else #sequential;

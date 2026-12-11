@@ -119,7 +119,7 @@ struct InitBindOut {
   var_defs: Map(int, [DefId]),
 }
 
-/// Appends [def_id] onto `var_defs[sym.raw]` if not already present.
+/// Appends [def_id] onto `var_defs[sym.raw]` if not already present (`RC=1` safe via steal-and-restore).
 local push_var_def(var_defs: Map(int, [DefId]), sym: SymId, def_id: DefId) -> Map(int, [DefId]) {
   ed: [DefId] = [];
   cur = var_defs.get(sym.raw) else #notFound -> ed;
@@ -128,7 +128,10 @@ local push_var_def(var_defs: Map(int, [DefId]), sym: SymId, def_id: DefId) -> Ma
     while !h && i < cur.len;
     h' = (cur[i] else #outOfBounds -> DefId(raw: -1)).raw == def_id.raw;
   }.h;
-  if has then var_defs else var_defs.set(sym.raw, cur.push(def_id))
+  if has { var_defs } else {
+    vd0 = var_defs.set(sym.raw, ed);
+    vd0.set(sym.raw, cur.push(def_id))
+  }
 }
 
 /// Binds one untyped `initial` name list (`initial x = e` or `initial a, b = (e1, e2)`).

@@ -75,7 +75,7 @@ emit_for_filter_push_gamma(
 }
 
 /// Returns `true` when [kind] iterates via `#rangeLen` / `#rangeGet`.
-for_iter_is_range(kind: ForIterKind) -> bool = match kind { #intRange -> true, _ -> false };
+for_iter_is_range(kind: ForIterKind) -> bool = kind == #intRange;
 
 /// Returns the canonical `int` `EdgeFact` for loop rank indices.
 for_rank_fact() -> EdgeFact = edge_fact_typed(#int);

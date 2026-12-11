@@ -73,7 +73,7 @@ E_APPROX_BUDGET_EXCEEDED = "E_APPROX_BUDGET_EXCEEDED";
 /// Permanent diagnostic code when `Fixed(m, n)` overflows or auto-integerization cannot fit.
 E_FIXED_OVERFLOW = "E_FIXED_OVERFLOW";
 
-/// Summary report emitted by [check_ast_approx_bounds].
+/// Summary report emitted by `check_ast_approx_bounds`.
 struct ErrorBoundReport {
   verified: [CheckedApproxSite],
   refusals: [ErrorBoundRefusal],
@@ -137,7 +137,7 @@ local format_witness(w: [(Utf8String, Rat)]) -> Utf8String = loop i {
   };
 }.s;
 
-/// Converts an [ErrorBoundRefusal] into a structured [DiagDoc].
+/// Converts an [ErrorBoundRefusal] into a structured `DiagDoc`.
 refusal_to_diag(refusal: ErrorBoundRefusal) -> DiagDoc = match refusal {
   #invalidBudget(info) -> {
     n1 = "budget must be a positive compile-time constant at least the carrier unit roundoff u ";

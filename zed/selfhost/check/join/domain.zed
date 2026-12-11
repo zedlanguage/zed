@@ -167,7 +167,7 @@ local first_assert_violation(
 )
   && !is_empty_sound(arena, g_right) { (#rightOnly, g_right) } else { #none };
 
-/// Computes possible region domain (`never` when `#assertEmpty`, else fallback [fn_res]).
+/// Computes possible region domain (`never` when `#assertEmpty`, else fallback `fn_res`).
 local eff_possible(pol: RegionPolicy, ar: TypeArena, fallback: TypeId) -> TypeId = if region_policy_eq(
   pol,
   #assertEmpty,

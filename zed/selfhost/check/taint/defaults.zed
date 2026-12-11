@@ -306,7 +306,7 @@ eval_control_taint(b: TaintBuilder, expr: Expr, expr_vals: Map(int, TaintVal)) -
 /// - [gb]: Call graph builder.
 ///
 /// ## Returns
-/// Updated [DiGraphBuilder].
+/// Updated `DiGraphBuilder`.
 wire_omitted_param_default_edges(
   b: TaintBuilder,
   callee_nid: int,

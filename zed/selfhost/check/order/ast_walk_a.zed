@@ -35,6 +35,8 @@ import syntax.ast.gen_keys.{BoundaryItem, IndexKey, IndexKeyExpr};
 
 import syntax.ast.ids.{ExprId};
 
+import syntax.ast.remap.{remap_child_exprs};
+
 import types.arena.{ty_arena_new};
 
 import types.arena_node.{TypeArena, TypeId};
@@ -281,6 +283,8 @@ push_expr_children(expr: Expr, stack: [ExprId]) -> [ExprId] = match expr {
     s2.push(fx.body)
   },
   #loop(l) -> stack.push(l.body),
+  #remap(r) -> stack.concat(remap_child_exprs(r)),
+  #hole -> stack,
   _ -> stack,
 };
 

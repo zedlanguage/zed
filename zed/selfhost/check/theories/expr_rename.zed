@@ -119,7 +119,7 @@ local step_rename_task(task: RenameTask, rest: [RenameTask], vals: [TheoryExpr],
 ///
 /// ## Params
 /// - [expr]: Source expression.
-/// - [op_map]: Map from old `SymId.raw` to new [SymId].
+/// - [op_map]: Map from old `SymId.raw` to new `SymId`.
 ///
 /// ## Returns
 /// Expression with renamed operation calls.

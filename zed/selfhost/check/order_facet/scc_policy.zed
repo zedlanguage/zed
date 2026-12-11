@@ -19,6 +19,7 @@ import check.order_facet.capability.{make_capability_violation};
 import check.order_facet.capability_a.{
   CapabilityViolation,
   capability_policy_allows,
+  capability_summary_has_capability,
   sort_dedup_capabilities,
 };
 
@@ -29,9 +30,15 @@ import check.order_facet.nonblocking.{
   nonblocking_is_blocking,
 };
 
+import check.order_facet.order_rules_a.{e_capability_denied};
+
+import check.shared_s1.arr.{s1_join_strs};
+
+import diag.model.{diag_error, diag_with_note};
+
 import ds.graph.{DiGraph};
 
-import resolve.manifest_model.{Capability, capability_display};
+import resolve.manifest_model.{Capability, capability_display, capability_eq};
 
 import span.types.{Span, span_synthetic};
 
@@ -290,3 +297,87 @@ check_capability_policy(
     }.out
   }
 };
+
+/// Rejects any `@pure` or `@cryptosafe` declaration that directly or transitively reaches `port(Pmu)`
+/// (`R8-00/pmu-port`: PMU telemetry is never granted to `@pure` or `@cryptosafe` code).
+///
+/// ## Params
+/// - [b]: Order/cap builder.
+/// - [graph]: Call graph.
+/// - [summaries]: Converged per-node summaries.
+///
+/// ## Returns
+/// Structured `[CapabilityViolation]` list for every offending `@pure` or `@cryptosafe` declaration.
+check_pmu_forbidden_scopes(
+  b: OrderCapBuilder,
+  graph: DiGraph,
+  summaries: [OrderCapSummary],
+) -> [CapabilityViolation] {
+  pmu_cap: Capability = #capPort("Pmu");
+  callers = loop nid {
+    initial .cs: [int] = [];
+    while nid < b.nodes.len;
+    meta = cap_builder_node(b, nid);
+    sum = summaries[nid] else #outOfBounds -> order_cap_summary_empty();
+    if (meta.declared_pure || meta.declared_cryptosafe)
+      && capability_summary_has_capability(sum.capabilities, pmu_cap) {
+      cs' = cs.push(nid);
+    };
+  }.cs;
+  if callers.len == 0 { [] } else {
+    n = b.nodes.len;
+    rev = build_reverse_adj(graph, n);
+    sources = loop k {
+      initial .ss: [(int, Span)] = [];
+      while k < b.direct_cap_sites.len;
+      sites: [(Capability, Span)] = b.direct_cap_sites[k] else #outOfBounds -> [];
+      hit: Span | #none = loop j {
+        initial .sp: Span | #none = #none;
+        while j < sites.len && match sp { #none -> true, _ -> false };
+        pr = sites[j] else #outOfBounds -> (#capNamed(""), span_synthetic());
+        if capability_eq(pr[0], pmu_cap) {
+          sp' = pr[1];
+        };
+      }.sp;
+      ss' = match hit { #none -> ss, sp -> ss.push((k, sp)) };
+    }.ss;
+    bfs = stamped_bfs_run(stamped_bfs_new(n), rev, sources);
+    loop i {
+      initial .out: [CapabilityViolation] = [];
+      while i < callers.len;
+      nid = callers[i] else #outOfBounds -> 0;
+      meta = cap_builder_node(b, nid);
+      scope = if meta.declared_cryptosafe then "@cryptosafe" else "@pure";
+      chain = stamped_bfs_trace(bfs, nid, b.nodes);
+      sp_opt: Span | #none = if (bfs.stamp[nid] else #outOfBounds -> 0) == bfs.cur_stamp {
+        bfs.spans[nid] else #outOfBounds -> #none
+      } else { #none };
+      site_span = match sp_opt { #none -> meta.span, s -> s };
+      chain_txt = s1_join_strs(chain, " -> ");
+      diag = diag_with_note(
+        diag_error(
+          e_capability_denied(),
+          site_span,
+          "capability `port(Pmu)` is forbidden inside `"
+            ++ scope
+            ++ "` declaration `"
+            ++ meta.name
+            ++ "` along live call path `"
+            ++ chain_txt
+            ++ "`",
+        ),
+        "remove PMU/heap telemetry from `@pure` and `@cryptosafe` scopes",
+      );
+      out' = out.push(
+        CapabilityViolation(
+          decl_name: meta.name,
+          capability: pmu_cap,
+          call_chain: chain,
+          span: site_span,
+          suggested_grant_line: "",
+          diag:,
+        ),
+      );
+    }.out
+  }
+}

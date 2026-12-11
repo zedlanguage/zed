@@ -79,7 +79,7 @@ join_atom_syms_from_interner(interner: StringInterner) -> (StringInterner, JoinA
 /// - [#err]: Diagnostic failure `(arena, DiagDoc)`.
 type BinaryShapeRes = #ok(TypeArena, CollShape, CollShape) | #err(TypeArena, DiagDoc);
 
-/// Validates that [key_ty] is a valid join key type, returning `#none` on success or a [DiagDoc] on failure.
+/// Validates that [key_ty] is a valid join key type, returning `#none` on success or a `DiagDoc` on failure.
 ///
 /// ## Params
 /// - [arena]: Owning `TypeArena`.
@@ -89,7 +89,7 @@ type BinaryShapeRes = #ok(TypeArena, CollShape, CollShape) | #err(TypeArena, Dia
 /// - [span]: Operand source span.
 ///
 /// ## Returns
-/// `#none` when valid, or error [DiagDoc].
+/// `#none` when valid, or error `DiagDoc`.
 check_key_validity(
   arena: TypeArena,
   interner: StringInterner,
@@ -114,7 +114,7 @@ check_key_validity(
 /// - [call_span]: Call site span.
 ///
 /// ## Returns
-/// `#none` when compatible, or error [DiagDoc].
+/// `#none` when compatible, or error `DiagDoc`.
 check_key_carrier_compat(
   arena: TypeArena,
   interner: StringInterner,

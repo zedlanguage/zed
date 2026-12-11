@@ -387,8 +387,10 @@ eval_method_taint(
   call_chains: CallChainMap,
   violations: [TaintViolation] | #none,
 ) -> (TaintBuilder, TaintVal, ClosureEnvMap, [TaintViolation] | #none) {
-  recv_val = live_expr_val(b, receiver, expr_vals);
-  (b0, arg_vals) = collect_arg_vals(b, call_eid, args, locals, expr_vals);
+  prev_call = b.cur_call_eid;
+  b_in = b with { cur_call_eid = call_eid };
+  recv_val = live_expr_val(b_in, receiver, expr_vals);
+  (b0, arg_vals) = collect_arg_vals(b_in, call_eid, args, locals, expr_vals);
   mname = match interner_resolve(b0.interner, method) { #none -> "", s -> s };
   (b1, targets) = if is_param_ufcs_call(b0, call_eid, method) {
     (record_param_ufcs_call(b0, method, recv_val, args, arg_vals), [])
@@ -406,7 +408,7 @@ eval_method_taint(
     expr_vals,
     violations,
   );
-  if targets.len > 0 {
+  (bf, res_tv, ce_out, v_out) = if targets.len > 0 {
     full_args = [recv_val].concat(arg_vals);
     recv_sp = match arena_expr_span(b2.ast, receiver) { #none -> span_synthetic(), s -> s };
     apply_resolved_callees(
@@ -443,5 +445,6 @@ eval_method_taint(
       v1,
     );
     (b3, res, closure_envs, v2)
-  }
+  };
+  (bf with { cur_call_eid = prev_call }, res_tv, ce_out, v_out)
 }

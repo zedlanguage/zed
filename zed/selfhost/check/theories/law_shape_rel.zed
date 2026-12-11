@@ -1,4 +1,4 @@
-//! Structural AST shape verification for relational [TheoryLawKind] tags and top-level dispatch.
+//! Structural AST shape verification for relational `TheoryLawKind` tags and top-level dispatch.
 //!
 //! Mirrors: crates/zed-check/src/theories/law_shape.rs
 

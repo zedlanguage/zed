@@ -134,7 +134,7 @@ pop_val(vals: [ValInfo]) -> ([ValInfo], ValInfo) = match vals.pop() {
   pair -> pair,
 };
 
-/// Records expression [eid]'s precision level into [table] and pushes [val] onto [st.vals].
+/// Records expression [eid]'s precision level into [table] and pushes [val] onto `st.vals`.
 ///
 /// ## Params
 /// - [table]: Precision table.
@@ -152,7 +152,7 @@ record_expr_val(table: PrecisionTable, st: EvalState, eid: ExprId, val: ValInfo)
   st with { vals = st.vals.push(val) },
 );
 
-/// Schedules record literal fields onto [st.stack].
+/// Schedules record literal fields onto `st.stack`.
 ///
 /// ## Params
 /// - [st]: Evaluator state.
@@ -177,7 +177,7 @@ eval_record_sched(st: EvalState, eid: ExprId, fields: [RecordField]) -> EvalStat
   st with { stack = s1 }
 }
 
-/// Schedules functional update `base with { updates... }` onto [st.stack].
+/// Schedules functional update `base with { updates... }` onto `st.stack`.
 ///
 /// ## Params
 /// - [st]: Evaluator state.
@@ -200,7 +200,7 @@ eval_with_sched(st: EvalState, eid: ExprId, base: ExprId, updates: [FieldUpdate]
   st with { stack = s1.push(#eval(base)) }
 }
 
-/// Schedules live parallel boolean operands onto [st.stack].
+/// Schedules live parallel boolean operands onto `st.stack`.
 ///
 /// ## Params
 /// - [dead]: Dead branch table.
@@ -229,7 +229,7 @@ eval_par_bool_sched(dead: DeadBranchTable, st: EvalState, eid: ExprId, operands:
   st with { stack = s1 }
 }
 
-/// Schedules a `for` comprehension onto [st.stack].
+/// Schedules a `for` comprehension onto `st.stack`.
 ///
 /// ## Params
 /// - [st]: Evaluator state.
@@ -261,7 +261,7 @@ eval_for_sched(st: EvalState, eid: ExprId, gens: [ForGen], guard: ExprId | #none
   st with { stack = s2 }
 }
 
-/// Schedules a `loop` expression onto [st.stack].
+/// Schedules a `loop` expression onto `st.stack`.
 ///
 /// ## Params
 /// - [st]: Evaluator state.
@@ -277,7 +277,7 @@ eval_loop_sched(st: EvalState, eid: ExprId, step_var: SymId | #none, body: ExprI
   st with { stack = s1 }
 }
 
-/// Schedules string interpolation holes onto [st.stack] (non-numeric boundary -> `#exact`).
+/// Schedules string interpolation holes onto `st.stack` (non-numeric boundary -> `#exact`).
 ///
 /// ## Params
 /// - [st]: Evaluator state.
@@ -303,7 +303,7 @@ eval_interp_sched(st: EvalState, eid: ExprId, parts: [StringPart]) -> EvalState 
   st with { stack = s1 }
 }
 
-/// Schedules set/map display entries onto [st.stack] for key-precision checking.
+/// Schedules set/map display entries onto `st.stack` for key-precision checking.
 ///
 /// ## Params
 /// - [table]: Precision table.

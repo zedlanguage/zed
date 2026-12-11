@@ -60,6 +60,7 @@ diag_trie_insert(
     while i < path.len;
     ea = path[i] else #outOfBounds -> ExclusiveArm(branch_id: 0, arm_idx: 0);
     nd0 = nodes[cur] else #outOfBounds -> diag_tnode_new();
+    nodes_s = set_dnode(nodes, cur, diag_tnode_new());
     nd1 = if nd0.branches.len < 8 {
       cnts = loop j {
         initial .dup = false;
@@ -85,13 +86,13 @@ diag_trie_insert(
     key = (ea.branch_id, ea.arm_idx);
     match nd1.children.get(key) {
       #notFound -> {
-        cid = nodes.len;
+        cid = nodes_s.len;
         nd2 = nd1 with { children = nd1.children.set(key, cid) };
-        nodes' = set_dnode(nodes, cur, nd2).push(diag_tnode_new());
+        nodes' = set_dnode(nodes_s, cur, nd2).push(diag_tnode_new());
         cur' = cid;
       },
       cid -> {
-        nodes' = set_dnode(nodes, cur, nd1);
+        nodes' = set_dnode(nodes_s, cur, nd1);
         cur' = cid;
       },
     };
@@ -104,7 +105,8 @@ diag_trie_insert(
     h' = opt_sym_eq(s, sym);
   }.h;
   nf = if lf.leaf.len < 3 && !has_s {
-    set_dnode(w.nodes, w.cur, lf with { leaf = lf.leaf.push((sym, idx, span)) })
+    ws = set_dnode(w.nodes, w.cur, diag_tnode_new());
+    set_dnode(ws, w.cur, lf with { leaf = lf.leaf.push((sym, idx, span)) })
   } else { w.nodes };
   DiagWitnessTrie(nodes: nf)
 }
@@ -275,17 +277,18 @@ bridge_trie_insert(
     while i < path.len;
     ea = path[i] else #outOfBounds -> ExclusiveArm(branch_id: 0, arm_idx: 0);
     nd0 = nodes[cur] else #outOfBounds -> bridge_tnode_new();
+    nodes_s = set_bnode(nodes, cur, bridge_tnode_new());
     nd1 = insert_bridge_branch_entry(nd0, ea.branch_id, lo, hi, idx, span);
     key = (ea.branch_id, ea.arm_idx);
     match nd1.children.get(key) {
       #notFound -> {
-        cid = nodes.len;
+        cid = nodes_s.len;
         nd2 = nd1 with { children = nd1.children.set(key, cid) };
-        nodes' = set_bnode(nodes, cur, nd2).push(bridge_tnode_new());
+        nodes' = set_bnode(nodes_s, cur, nd2).push(bridge_tnode_new());
         cur' = cid;
       },
       cid -> {
-        nodes' = set_bnode(nodes, cur, nd1);
+        nodes' = set_bnode(nodes_s, cur, nd1);
         cur' = cid;
       },
     };
@@ -312,7 +315,8 @@ bridge_trie_insert(
       };
     };
     if !cs.dup && cs.lc < 2 && cs.hc < 2 {
-      set_bnode(w.nodes, w.cur, lf with { leaf = lf.leaf.push((lo, hi, idx, span)) })
+      ws = set_bnode(w.nodes, w.cur, bridge_tnode_new());
+      set_bnode(ws, w.cur, lf with { leaf = lf.leaf.push((lo, hi, idx, span)) })
     } else { w.nodes }
   } else { w.nodes };
   BridgeWitnessTrie(nodes: nf)

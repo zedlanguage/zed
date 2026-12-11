@@ -35,6 +35,20 @@ unwrap_decl_id(ast: AstArena, raw: DeclId) -> DeclId = loop {
   };
 }.cur;
 
+/// Appends every expression handle in [xs] onto [out] in place (`RC=1` safe).
+///
+/// ## Params
+/// - [out]: Destination expression stack.
+/// - [xs]: Expression handles to append.
+///
+/// ## Returns
+/// Extended `[ExprId]` stack.
+push_exprs(out: [ExprId], xs: [ExprId]) -> [ExprId] = loop i {
+  initial .acc = out;
+  while i < xs.len;
+  acc' = match xs[i] { #outOfBounds -> acc, e -> acc.push(e) };
+}.acc;
+
 /// Appends non-punned call argument expressions onto [out].
 local push_call_arg_exprs(args: [CallArg], out: [ExprId]) -> [ExprId] = loop i {
   initial .acc = out;
@@ -70,8 +84,8 @@ push_non_block_exprs(expr: Expr, out: [ExprId]) -> [ExprId] = match expr {
   #safeField(f) -> out.push(f.receiver),
   #readFacet(f) -> out.push(f.receiver),
   #index(ix) -> out.push(ix.receiver).push(ix.index),
-  #tuple(xs) -> out.concat(xs),
-  #array(xs) -> out.concat(xs),
+  #tuple(xs) -> push_exprs(out, xs),
+  #array(xs) -> push_exprs(out, xs),
   #record(fs) -> push_rec_field_exprs(fs, out),
   #if(ie) -> {
     o0 = out.push(ie.cond).push(ie.then_branch);
@@ -107,7 +121,7 @@ push_non_block_exprs(expr: Expr, out: [ExprId]) -> [ExprId] = match expr {
     o1.push(fr.body)
   },
   #loop(lp) -> out.push(lp.body),
-  #parBool(pb) -> out.concat(pb.operands),
+  #parBool(pb) -> push_exprs(out, pb.operands),
   #annotated(an) -> out.push(an.expr),
   _ -> out,
 };
@@ -165,9 +179,9 @@ push_stmt_exprs(ast: AstArena, sid: StmtId, out: [ExprId]) -> [ExprId] = match a
   #while(e) -> out.push(e),
   #until(e) -> out.push(e),
   #indexedDef(ix) -> push_indexed_exprs(ix.keys, ix.value, ix.boundaries, out),
-  #return(vs) -> out.concat(vs),
-  #push(p) -> out.push(p.value).concat(p.target.keys),
-  #emit(em) -> match em.target { #none -> out.push(em.value), t -> out.push(em.value).concat(t.keys) },
+  #return(vs) -> push_exprs(out, vs),
+  #push(p) -> push_exprs(out.push(p.value), p.target.keys),
+  #emit(em) -> match em.target { #none -> out.push(em.value), t -> push_exprs(out.push(em.value), t.keys) },
   #expr(e) -> out.push(e),
-  _ -> out,
+  (#break | #decl(_) | #error | #none) -> out,
 };

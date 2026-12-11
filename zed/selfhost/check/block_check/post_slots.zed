@@ -2,7 +2,7 @@
 //!
 //! Mirrors: crates/zed-check/src/block_check/post.rs
 
-import check.block_check.ast_kids.{push_non_block_exprs, unwrap_decl_id};
+import check.block_check.ast_kids.{push_exprs, push_non_block_exprs, unwrap_decl_id};
 
 import check.block_check.diags.{emit_empty_block_value};
 
@@ -178,7 +178,7 @@ local step_decl_slots(
         k = p.target.keys[i] else #outOfBounds -> -1;
         ee' = check_value_slot(ee, tbl, eff, inputs, k, dsp, "index key requires a value", #none);
       }.ee;
-      (e2, ework.push(p.value).concat(p.target.keys))
+      (e2, push_exprs(ework.push(p.value), p.target.keys))
     },
     _ -> (e, ework),
   }
@@ -232,16 +232,16 @@ local step_stmt_slots(
         v = vs[k] else #outOfBounds -> -1;
         e2' = check_value_slot(e2, tbl, eff, inputs, v, ssp, "`return` requires a value", #none);
       }.e2;
-      (e1, dwork, ework.concat(vs))
+      (e1, dwork, push_exprs(ework, vs))
     },
     #push(p) -> (
       check_value_slot(e, tbl, eff, inputs, p.value, ssp, "push requires a value", #none),
       dwork,
-      ework.push(p.value).concat(p.target.keys),
+      push_exprs(ework.push(p.value), p.target.keys),
     ),
     #expr(ex) -> (e, dwork, ework.push(ex)),
     #decl(d) -> (e, dwork.push(d), ework),
-    _ -> (e, dwork, ework),
+    (#break | #indexedDef(_) | #emit(_) | #error | #none) -> (e, dwork, ework),
   }
 }
 
@@ -308,7 +308,7 @@ local step_expr_slots(
         ch = kids[i] else #outOfBounds -> -1;
         ee' = check_value_slot(ee, tbl, eff, inputs, ch, esp, "expression requires a value", #none);
       }.ee;
-      (e1, dwork, er.concat(kids))
+      (e1, dwork, push_exprs(er, kids))
     },
   }
 }

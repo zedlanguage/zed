@@ -19,6 +19,8 @@ import syntax.ast.expr_ops.{CallArg};
 
 import syntax.ast.ids.{DeclId, ExprId, StmtId};
 
+import syntax.ast.remap.{remap_child_exprs};
+
 /// Collected items discovered during an iterative live-body traversal.
 ///
 /// ## Fields
@@ -101,6 +103,8 @@ local push_control_and_call_children(expr: Expr, out: [ExprId]) -> [ExprId] = ma
     o2 = match ef.guard { #none -> o1, gd -> o1.push(gd) };
     o2.push(ef.body)
   },
+  #remap(r) -> out.concat(remap_child_exprs(r)),
+  #hole -> out,
   _ -> out,
 };
 

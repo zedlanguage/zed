@@ -1,0 +1,449 @@
+//! Bidirectional typechecking for surface calculus-register `Expr::Remap` (`as`/`into`) expressions
+//! (`R3-02a/group-check`).
+//!
+//! Mirrors: crates/zed-check/src/remap_expr.rs
+
+import check.group.{infer_nested_morphism, peel_morphism_levels};
+
+import check.remap_expr_law.{RemapFinishState, discharge_remap_law};
+
+import check.remap_expr_names.{RemapReducerKind, check_remap_reducer, compute_remap_level_names};
+
+import check.remap_lit.{wrap_atoms};
+
+import check.s5b_core.diag_helpers.{e_type_mismatch, invalid_op_diag, push_constrained_diag};
+
+import check.s5b_core.env.{TypeEnv};
+
+import check.witness.{InjectivityCertificate};
+
+import check.witness.types_ctx.{InjectiveFnInfo, UniqueFieldInfo};
+
+import diag.model.{diag_error};
+
+import diag.text_util.{diag_int_dec};
+
+import intern.interner.{StringInterner, SymId};
+
+import resolve.lookup.{ResolvedUnit};
+
+import resolve.model.{DefId};
+
+import span.types.{Span};
+
+import syntax.ast.{AstArena, arena_expr};
+
+import syntax.ast.ids.{ExprId};
+
+import syntax.ast.remap.{RemapClause};
+
+import types.arena_ctors.{arena_bounded_morphism, arena_tuple};
+
+import types.arena_node.{TypeArena, TypeId, arena_get};
+
+import types.arena_ops.{ty_union};
+
+import types.atoms.{extract_atoms, without_atoms};
+
+import types.coll.key_valid.{is_valid_key_type};
+
+import types.coll_rules.{is_finite_iterable};
+
+import zir.keypath.{LineageTransform};
+
+import zir.remap.{EmptyLevelPolicy, RemapMoveKind};
+
+/// Checked plan for a surface `Expr::Remap` consumed by both ZIR and kernel lowering.
+///
+/// ## Fields
+/// - [in_key_tys]: Input key types per `key_binders` slot.
+/// - [input_is_flat_tuple]: `true` when input source is a 1-level map whose key is a flat tuple.
+/// - [input_is_array]: `true` when input source is an indexed `[T]` array at level 0.
+/// - [in_val_ty]: Input leaf value type.
+/// - [key_defs]: Resolver `DefId`s for each `key_binders` slot (`#none` for `_`).
+/// - [val_def]: Resolver `DefId` for `val_binder` (`#none` for `_`).
+/// - [out_key_tys]: Output key types per `out_keys` slot (atom-stripped).
+/// - [out_val_ty]: Output leaf value type (atom-stripped).
+/// - [move_kind]: Structural move classification (`#repack`, `#widen`, `#truncate`).
+/// - [lineage]: Structural keypath lineage transform.
+/// - [cert]: Verified spec-versioned injectivity certificate (when statically certified).
+/// - [may_collide]: `true` iff runtime `#collision` atoms may be surfaced.
+/// - [reducer]: Optional checked reduction operator (`>< op`).
+/// - [residue_in_indices]: Input key indices appended as trailing residue levels prior to `><` fold.
+/// - [level_names]: Propagated canonical level and leaf names (`§6.3`).
+/// - [empty_level_policy]: Empty-level preservation policy.
+struct CheckedRemapExpr {
+  in_key_tys: [TypeId],
+  input_is_flat_tuple: bool,
+  input_is_array: bool,
+  in_val_ty: TypeId,
+  key_defs: [DefId | #none],
+  val_def: DefId | #none,
+  out_key_tys: [TypeId],
+  out_val_ty: TypeId,
+  move_kind: RemapMoveKind,
+  lineage: LineageTransform,
+  cert: InjectivityCertificate | #none,
+  may_collide: bool,
+  reducer: RemapReducerKind | #none,
+  residue_in_indices: [int],
+  level_names: [Utf8String],
+  empty_level_policy: EmptyLevelPolicy,
+}
+
+/// Extracts exact [want]-element tuple component types from [ty] (handling unions of tuples).
+local tuple_elem_types(arena0: TypeArena, ty: TypeId, want: int) -> (
+  TypeArena,
+  [TypeId] | #none,
+) = match arena_get(arena0, ty) {
+  #tuple(items) -> if items.len == want then (arena0, items) else (arena0, #none),
+  #union(members) -> if members.len == 0 { (arena0, #none) } else {
+    cols0 = loop _i {
+      initial .cs: [[TypeId]] = [];
+      while _i < want;
+      cs' = cs.push([]);
+    }.cs;
+    st = loop mi {
+      initial .cols = cols0;
+      initial .ok = true;
+      while mi < members.len && ok;
+      m = members[mi] else #outOfBounds -> arena0.never;
+      (c2, ok2) = match arena_get(arena0, m) {
+        #tuple(items) -> if items.len != want { (cols, false) } else {
+          c_next = loop k {
+            initial .cs = cols;
+            while k < want;
+            cur: [TypeId] = cs[k] else #outOfBounds -> [];
+            it = items[k] else #outOfBounds -> arena0.never;
+            cs' = cs.set(k, cur.push(it)) else #outOfBounds -> cs;
+          }.cs;
+          (c_next, true)
+        },
+        _ -> (cols, false),
+      };
+      cols' = c2;
+      ok' = ok2;
+    };
+    if !st.ok { (arena0, #none) } else {
+      res = loop k {
+        initial .ar = arena0;
+        initial .out: [TypeId] = [];
+        while k < want;
+        col: [TypeId] = st.cols[k] else #outOfBounds -> [];
+        u = ty_union(ar, col);
+        ar' = u.arena;
+        out' = out.push(u.id);
+      };
+      (res.ar, res.out)
+    }
+  },
+  _ -> (arena0, #none),
+};
+
+/// Extracts `(env, in_key_tys, in_val_ty, finite, input_is_flat_tuple)` from atom-stripped [pure_src].
+local extract_input_levels(
+  env0: TypeEnv,
+  interner: StringInterner,
+  pure_src: TypeId,
+  r: RemapClause,
+  span: Span,
+) -> (TypeEnv, [TypeId], TypeId, bool, bool) {
+  want = r.key_binders.len;
+  if pure_src.raw == env0.arena.never.raw {
+    nevs = loop _i {
+      initial .xs: [TypeId] = [];
+      while _i < want;
+      xs' = xs.push(env0.arena.never);
+    }.xs;
+    (env0, nevs, env0.arena.never, true, false)
+  } else {
+    (env1, tup_hit) = if r.input_tupled {
+      (a1, lvs1, leaf1) = peel_morphism_levels(env0.arena, pure_src, 1);
+      match lvs1[0] {
+        #outOfBounds -> (env0 with { arena = a1 }, #none),
+        lv0 -> {
+          (a2, items_opt) = tuple_elem_types(a1, lv0.permission, want);
+          e1 = env0 with { arena = a2 };
+          match items_opt { #none -> (e1, #none), items -> (e1, (items, leaf1, lv0.finite)) }
+        },
+      }
+    } else { (env0, #none) };
+    match tup_hit {
+      #none -> {
+        (a1, levels, leaf) = peel_morphism_levels(env1.arena, pure_src, want);
+        env2 = env1 with { arena = a1 };
+        ks = loop i {
+          initial .xs: [TypeId] = [];
+          while i < levels.len;
+          xs' = match levels[i] { #outOfBounds -> xs, lv -> xs.push(lv.permission) };
+        }.xs;
+        if levels.len == want {
+          all_fin = loop i {
+            initial .f = true;
+            while i < levels.len && f;
+            f' = match levels[i] { #outOfBounds -> true, lv -> lv.finite };
+          }.f;
+          (env2, ks, leaf, all_fin, false)
+        } else {
+          msg = "`as` binds "
+            ++ diag_int_dec(want)
+            ++ " key level(s), but source collection exposes only "
+            ++ diag_int_dec(levels.len)
+            ++ " level(s)";
+          env3 = push_constrained_diag(env2, interner, diag_error(e_type_mismatch(), span, msg));
+          ks_pad = loop {
+            initial .xs = ks;
+            while xs.len < want;
+            xs' = xs.push(env3.arena.any);
+          }.xs;
+          (env3, ks_pad, env3.arena.any, true, false)
+        }
+      },
+      th -> (env1, th[0], th[1], th[2], true),
+    }
+  }
+}
+
+/// Binds a remap key or value variable in `env.scope_syms`, recording prior scope entry in [saved].
+local bind_remap_var(
+  env: TypeEnv,
+  binder_defs: Map((int, int, int, int), DefId),
+  name: SymId | #none,
+  span: Span,
+  ty: TypeId,
+  saved: [(SymId, DefId | #none)],
+) -> (TypeEnv, DefId | #none, [(SymId, DefId | #none)]) = match name {
+  #none -> (env, #none, saved),
+  sym -> match binder_defs.get((sym.raw, span.file.raw, span.start.raw, span.end.raw)) {
+    #notFound -> (env, #none, saved),
+    def_id -> {
+      e1 = env with { def_types = env.def_types.set(def_id.raw, ty) };
+      prev: DefId | #none = e1.scope_syms.get(sym.raw) else #notFound -> #none;
+      e2 = e1 with { scope_syms = e1.scope_syms.set(sym.raw, def_id) };
+      (e2, def_id, saved.push((sym, prev)))
+    },
+  },
+};
+
+/// Prepares remap binder scopes and returns `(updated_env, RemapFinishState)` after source synthesis.
+after_remap_source(
+  env0: TypeEnv,
+  binder_defs: Map((int, int, int, int), DefId),
+  interner: StringInterner,
+  id: ExprId,
+  r: RemapClause,
+  src_ty: TypeId,
+  span: Span,
+) -> (TypeEnv, RemapFinishState) {
+  ea = extract_atoms(env0.arena, src_ty);
+  wa = without_atoms(ea.arena, src_ty);
+  env1 = env0 with { arena = wa.arena };
+  input_is_array = match arena_get(env1.arena, wa.id) { #array(_, _) -> true, _ -> false };
+  (env2, in_key_tys, in_val_ty, finite, input_is_flat_tuple) = extract_input_levels(
+    env1,
+    interner,
+    wa.id,
+    r,
+    span,
+  );
+  env3 = if wa.id.raw != env2.arena.never.raw && !is_finite_iterable(env2.arena, wa.id.raw) {
+    msg = "`as/into` requires a finite collection";
+    push_constrained_diag(
+      env2,
+      interner,
+      invalid_op_diag(env2.arena, interner, span, "as/into", [wa.id], msg),
+    )
+  } else { env2 };
+  kb = loop i {
+    initial .e = env3;
+    initial .kds: [DefId | #none] = [];
+    initial .sv: [(SymId, DefId | #none)] = [];
+    while i < r.key_binders.len && i < in_key_tys.len;
+    (e2, kd, sv2) = match r.key_binders[i] {
+      #outOfBounds -> (e, #none, sv),
+      b -> bind_remap_var(e, binder_defs, b.name, b.span, in_key_tys[i] else #outOfBounds -> e.arena.any, sv),
+    };
+    e' = e2;
+    kds' = kds.push(kd);
+    sv' = sv2;
+  };
+  (env4, val_def, saved_syms) = bind_remap_var(
+    kb.e,
+    binder_defs,
+    r.val_binder.name,
+    r.val_binder.span,
+    in_val_ty,
+    kb.sv,
+  );
+  st = RemapFinishState(
+    id:,
+    src_atoms: ea.id,
+    in_key_tys:,
+    in_val_ty:,
+    input_is_flat_tuple:,
+    input_is_array:,
+    finite:,
+    key_defs: kb.kds,
+    val_def:,
+    saved_syms:,
+    span:,
+  );
+  (env4, st)
+}
+
+/// Restores saved remap binder scopes and validates output key types, returning
+/// `(env, bubbled, out_key_tys)`.
+local restore_and_check_out_keys(
+  env0: TypeEnv,
+  interner: StringInterner,
+  r: RemapClause,
+  st: RemapFinishState,
+  raw_out_keys: [TypeId],
+) -> (TypeEnv, TypeId, [TypeId]) {
+  env1 = loop {
+    initial i = st.saved_syms.len - 1;
+    initial .e = env0;
+    while i >= 0;
+    e' = match st.saved_syms[i] {
+      #outOfBounds -> e,
+      pr -> match pr[1] {
+        #none -> e with { scope_syms = e.scope_syms.remove(pr[0].raw) },
+        d -> e with { scope_syms = e.scope_syms.set(pr[0].raw, d) },
+      },
+    };
+    i' = i - 1;
+  }.e;
+  ks_st = loop i {
+    initial .e = env1;
+    initial .bub = st.src_atoms;
+    initial .out_ks: [TypeId] = [];
+    while i < raw_out_keys.len && i < r.out_keys.len;
+    kt = raw_out_keys[i] else #outOfBounds -> e.arena.never;
+    ka = extract_atoms(e.arena, kt);
+    (ar1, b1) = if ka.id.raw != ka.arena.never.raw {
+      u = ty_union(ka.arena, [bub, ka.id]);
+      (u.arena, u.id)
+    } else { (ka.arena, bub) };
+    kp = without_atoms(ar1, kt);
+    e1 = e with { arena = kp.arena };
+    lv_sp = match r.out_keys[i] { #outOfBounds -> st.span, lv -> lv.span };
+    e2 = match is_valid_key_type(e1.arena, kp.id.raw) {
+      #valid -> e1,
+      _ -> push_constrained_diag(
+        e1,
+        interner,
+        invalid_op_diag(e1.arena, interner, lv_sp, "key", [kp.id], "invalid remap key type"),
+      ),
+    };
+    e' = e2;
+    bub' = b1;
+    out_ks' = out_ks.push(kp.id);
+  };
+  (ks_st.e, ks_st.bub, ks_st.out_ks)
+}
+
+/// Computes final morphism/tuple result type of a checked remap expression.
+local finalize_remap_result_ty(
+  env4: TypeEnv,
+  r: RemapClause,
+  out_ks: [TypeId],
+  eff_val_ty: TypeId,
+  finite: bool,
+  bub_fin: TypeId,
+  may_collide: bool,
+  reducer: RemapReducerKind | #none,
+) -> (TypeEnv, TypeId) {
+  (ar_core, core_ty) = if r.output_tupled && out_ks.len >= 2 && reducer is #none {
+    tk = arena_tuple(env4.arena, out_ks);
+    bm = arena_bounded_morphism(tk.arena, tk.arena.never, tk.id, eff_val_ty, finite);
+    (bm.arena, bm.id)
+  } else {
+    pairs = loop i {
+      initial .ps: [(TypeId, TypeId)] = [];
+      while i < out_ks.len;
+      ps' = ps.push((env4.arena.never, out_ks[i] else #outOfBounds -> env4.arena.never));
+    }.ps;
+    infer_nested_morphism(env4.arena, pairs, eff_val_ty, finite)
+  };
+  (env6, res0) = wrap_atoms(env4 with { arena = ar_core }, core_ty, bub_fin);
+  if may_collide {
+    u = ty_union(env6.arena, [res0, env6.remaps.collision_ty]);
+    (env6 with { arena = u.arena }, u.id)
+  } else { (env6, res0) }
+}
+
+/// Completes remap checking after `out_keys`, `out_val`, and optional `reducer` are synthesized.
+finish_remap_expr(
+  env0: TypeEnv,
+  ast: AstArena,
+  resolved: ResolvedUnit,
+  interner: StringInterner,
+  source: Utf8String | #none,
+  injective_fns: Map(int, InjectiveFnInfo),
+  unique_fields: Map((int, int), UniqueFieldInfo),
+  r: RemapClause,
+  st: RemapFinishState,
+  raw_out_keys: [TypeId],
+  raw_out_val: TypeId,
+  reducer_ty: TypeId | #none,
+) -> (TypeEnv, CheckedRemapExpr, TypeId) {
+  (env_k, bub_k, out_ks) = restore_and_check_out_keys(env0, interner, r, st, raw_out_keys);
+  va = extract_atoms(env_k.arena, raw_out_val);
+  (ar_v, bub_v) = if va.id.raw != va.arena.never.raw {
+    u = ty_union(va.arena, [bub_k, va.id]);
+    (u.arena, u.id)
+  } else { (va.arena, bub_k) };
+  vp = without_atoms(ar_v, raw_out_val);
+  (env3, reducer, eff_val_ty, bub_fin) = check_remap_reducer(
+    env_k with { arena = vp.arena },
+    ast,
+    interner,
+    r.reducer,
+    reducer_ty,
+    vp.id,
+    st.span,
+    bub_v,
+  );
+  (env4, verdict) = discharge_remap_law(
+    env3,
+    ast,
+    resolved,
+    interner,
+    source,
+    injective_fns,
+    unique_fields,
+    r,
+    st,
+    reducer,
+  );
+  (env7, res_ty) = finalize_remap_result_ty(
+    env4,
+    r,
+    out_ks,
+    eff_val_ty,
+    st.finite,
+    bub_fin,
+    verdict.may_collide,
+    reducer,
+  );
+  level_names = compute_remap_level_names(ast, interner, r, reducer);
+  plan = CheckedRemapExpr(
+    in_key_tys: st.in_key_tys,
+    input_is_flat_tuple: st.input_is_flat_tuple,
+    input_is_array: st.input_is_array,
+    in_val_ty: st.in_val_ty,
+    key_defs: st.key_defs,
+    val_def: st.val_def,
+    out_key_tys: out_ks,
+    out_val_ty: eff_val_ty,
+    move_kind: verdict.move_kind,
+    lineage: verdict.lineage,
+    cert: verdict.cert,
+    may_collide: verdict.may_collide,
+    reducer:,
+    residue_in_indices: verdict.residue_in_indices,
+    level_names:,
+    empty_level_policy: #preserveEmpty,
+  );
+  (env7, plan, res_ty)
+}

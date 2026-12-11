@@ -84,7 +84,7 @@ lower_expr_iter(ctx: ZirLowerer, root: ExprId) -> #ok((ZirLowerer, ValueId)) | #
     initial .c = ctx;
     initial work: [LowerStep] = [#enterExpr(root)];
     initial .vals: [ValueId] = [];
-    while work.len > 0 && match c.err { #none -> true, _ -> false };
+    while work.len > 0 && c.err is #none;
     (w0, step) = work.pop() else #empty -> ([], #popDiscard);
     (c1, w1, v1) = dispatch_lower_step(c, step, w0, vals);
     c' = c1;
@@ -215,7 +215,7 @@ local dispatch_lower_step_ctrl(ctx: ZirLowerer, step: LowerStep, work: [LowerSte
     (c1, work, v1)
   },
   #stepElse(est) -> step_zir_else(ctx, est, work, vals),
-  #stepMatch(mst) -> if mst.idx == 0 && match mst.active_then { #none -> true, _ -> false } {
+  #stepMatch(mst) -> if mst.idx == 0 && mst.active_then is #none {
     (vr, sv) = pop_val(vals);
     step_zir_match(ctx, mst with { scrutinee = sv }, work, vr)
   } else { step_zir_match(ctx, mst, work, vals) },

@@ -20,32 +20,57 @@ import syntax.ast.ids.{ExprId};
 
 import types.arena_node.{TypeArena, TypeId, arena_get};
 
-/// Canonical built-in void external write-sink names shared with Form 0 `block_check`.
+/// Canonical built-in void statement-only external write-sink names used by Form 0 block classification.
+///
+/// Excludes value-returning Phase-2 port operations (`writeFile`, `storeCommit`, `storeRollback`).
 ///
 /// ## Params
 /// - [name]: Identifier string.
 ///
 /// ## Returns
 /// `true` iff built-in void external write sink.
-is_builtin_write_sink_name(name: Utf8String) -> bool = name == "print"
+is_builtin_void_sink_name(name: Utf8String) -> bool = name == "print"
   || name == "println"
   || name == "eprint"
   || name == "eprintln"
   || name == "write"
   || name == "flush"
   || name == "close"
-  || name == "writeFile"
   || name == "deleteFile"
   || name == "removeFile"
   || name == "mkdir"
   || name == "rmdir"
   || name == "renameFile"
   || name == "storeWrite"
+  || name == "store_open"
+  || name == "store_begin"
+  || name == "store_put"
+  || name == "store_delete"
+  || name == "store_commit"
+  || name == "store_rollback"
+  || name == "store_checkpoint"
+  || name == "store_migrate"
+  || name == "store_close"
+  || name == "commit"
+  || name == "rollback";
+
+/// Canonical built-in external write-sink names shared by external-effect inference and `@erased` checks.
+///
+/// ## Params
+/// - [name]: Identifier string.
+///
+/// ## Returns
+/// `true` iff built-in external write sink.
+is_builtin_write_sink_name(name: Utf8String) -> bool = is_builtin_void_sink_name(name)
+  || name == "writeFile"
   || name == "storeDelete"
   || name == "storeCommit"
   || name == "storeRollback"
-  || name == "commit"
-  || name == "rollback";
+  || name == "storePut"
+  || name == "logWrite"
+  || name == "netTcpSend"
+  || name == "netUdpSendTo"
+  || name == "netClose";
 
 /// Returns `true` when [name] is a pure higher-order collection/combinator function or method.
 ///
@@ -79,6 +104,37 @@ is_pure_hof_combinator(name: Utf8String) -> bool = name == "map"
   || name == "classes"
   || name == "zipWith";
 
+/// Returns `true` when [name] is a built-in read+write effectful port/policy/PMU operation.
+local is_builtin_read_write_name(name: Utf8String) -> bool = name == "spawn"
+  || name == "run"
+  || name == "runProc"
+  || name == "connect"
+  || name == "listen"
+  || name == "netTcpListen"
+  || name == "netTcpConnect"
+  || name == "netTcpAccept"
+  || name == "netTcpRecv"
+  || name == "netLocalAddr"
+  || name == "netUdpBind"
+  || name == "netUdpRecvFrom"
+  || name == "storeNew"
+  || name == "storeNewGen"
+  || name == "storeBegin"
+  || name == "policyTimeout"
+  || name == "policyRetry"
+  || name == "policyHedge"
+  || name == "policyBreakerNew"
+  || name == "policyBreakerCall"
+  || name == "policyRateNew"
+  || name == "policyRateAllow"
+  || name == "policyBoundNew"
+  || name == "policyBoundPush"
+  || name == "policyBoundPop"
+  || name == "pmu_open"
+  || name == "pmu_start"
+  || name == "pmu_stop_read"
+  || name == "pmu_close";
+
 /// Direct external effects of calling a prelude or unresolved built-in function.
 ///
 /// ## Params
@@ -92,19 +148,27 @@ builtin_call_effect_detail(name: Utf8String) -> DirectEffectDetail = if is_built
   || name == "rand"
   || name == "random"
   || name == "envVar"
-  || name == "getEnv" { detail_reads_order_indep() } else if name == "now"
+  || name == "getEnv"
+  || name == "store_get"
+  || name == "store_txn_get" { detail_reads_order_indep() } else if name == "now"
   || name == "wallTime"
+  || name == "clockNow"
   || name == "systemZone"
   || name == "clock"
   || name == "monoTime"
   || name == "instant"
   || name == "readFile"
+  || name == "fileExists"
   || name == "readDir"
+  || name == "readLine"
+  || name == "readStdinBytes"
   || name == "storeRead"
-  || name == "storeGet" { detail_reads_order_dep() } else if name == "spawn"
-  || name == "run"
-  || name == "connect"
-  || name == "listen" { detail_read_write() } else { detail_pure() };
+  || name == "storeGet"
+  || name == "storeGen"
+  || name == "heap_alloc_bytes"
+  || name == "heap_live_objects" { detail_reads_order_dep() } else if is_builtin_read_write_name(name) {
+  detail_read_write()
+} else { detail_pure() };
 
 /// Returns `true` when [callee_expr] resolves to a prelude or unresolved name.
 ///

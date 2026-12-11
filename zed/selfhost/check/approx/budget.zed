@@ -109,7 +109,7 @@ local step_lower_eval(
   }
 }
 
-/// Iteratively lowers pure arithmetic expression [root] into an [FpTaylorDag].
+/// Iteratively lowers pure arithmetic expression [root] into an `FpTaylorDag`.
 ///
 /// ## Params
 /// - [ast]: Surface AST arena.

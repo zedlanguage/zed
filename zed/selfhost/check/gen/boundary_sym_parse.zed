@@ -207,7 +207,9 @@ pax_add_lo(ax: SymPieceAxis, ep: SymEndpoint) -> SymPieceAxis | #none {
     if found >= 0 {
       cur = ax.los[found] else #outOfBounds -> ep;
       best = if ep.off > cur.off then ep else cur;
-      ax with { los = set_ep(ax.los, found, best) }
+      los0 = ax.los;
+      ax0 = ax with { los = [] };
+      ax0 with { los = set_ep(los0, found, best) }
     } else { ax with { los = ax.los.push(ep) } }
   }
 }
@@ -239,7 +241,9 @@ pax_add_hi(ax: SymPieceAxis, ep: SymEndpoint) -> SymPieceAxis | #none {
     if found >= 0 {
       cur = ax.his[found] else #outOfBounds -> ep;
       best = if ep.off < cur.off then ep else cur;
-      ax with { his = set_ep(ax.his, found, best) }
+      his0 = ax.his;
+      ax0 = ax with { his = [] };
+      ax0 with { his = set_ep(his0, found, best) }
     } else { ax with { his = ax.his.push(ep) } }
   }
 }

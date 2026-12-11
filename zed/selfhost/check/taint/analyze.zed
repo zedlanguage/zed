@@ -32,7 +32,7 @@ import check.taint.lattice_a.{taint_set_le};
 
 import check.taint.param_mask.{outer_captures_empty, param_mask_empty};
 
-import check.taint.sink_flow.{TaintBuilder, taint_builder_new, taint_builder_node, taint_empty_ret_env};
+import check.taint.sink_flow.{TaintBuilder, taint_builder_new_full, taint_builder_node, taint_empty_ret_env};
 
 import check.taint.sink_flow_a.{
   CallableMeta,
@@ -116,8 +116,42 @@ analyze_unit_taint_with_config(
   effects: EffectTable,
   interner: StringInterner,
   config: TaintConfig,
+) -> TaintTable = analyze_unit_taint_full(
+  ast,
+  top_decls,
+  resolved,
+  selected_calls,
+  #none,
+  effects,
+  interner,
+  config,
+);
+
+/// Runs dead-branch-excluded `$O(|AST| + V + E)` taint analysis with explicit indirect-call permutations.
+///
+/// ## Params
+/// - [ast]: Surface AST arena.
+/// - [top_decls]: Top-level declaration handles.
+/// - [resolved]: Resolved unit context.
+/// - [selected_calls]: Optional overload-selected callee map.
+/// - [indirect_arg_orders]: Optional indirect-call argument slot permutations.
+/// - [effects]: External-effect and dead-branch table.
+/// - [interner]: String interner.
+/// - [config]: Active [TaintConfig].
+///
+/// ## Returns
+/// Populated immutable [TaintTable].
+analyze_unit_taint_full(
+  ast: AstArena,
+  top_decls: [DeclId],
+  resolved: ResolvedUnitCtx,
+  selected_calls: Map(int, DefId) | #none,
+  indirect_arg_orders: Map(int, [int]) | #none,
+  effects: EffectTable,
+  interner: StringInterner,
+  config: TaintConfig,
 ) -> TaintTable {
-  b0 = taint_builder_new(ast, resolved, selected_calls, effects, interner, config);
+  b0 = taint_builder_new_full(ast, resolved, selected_calls, indirect_arg_orders, effects, interner, config);
   b1 = collect_unit(b0, top_decls);
   b2 = resolve_collected_aliases(b1);
   (b3, graph, sums0) = solve_callable_sccs(b2);

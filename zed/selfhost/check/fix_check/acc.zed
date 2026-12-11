@@ -38,12 +38,12 @@ var_update_state_new() -> VarUpdateState = VarUpdateState(
   all_operands_invariant: true,
 );
 
-/// Checks if [ty] is a finite integer carrier in [arena].
+/// Checks if `ty` is a finite integer carrier in [arena].
 local has_finite_int_carrier(arena: TypeArena, var_tys: Map(int, TypeId), var_raw: int) -> bool {
   match var_tys.get(var_raw) { #notFound -> false, ty -> is_finite_type(arena, ty.raw) }
 }
 
-/// Checks if [ty] is a `Set(E)` with finite element carrier `E`.
+/// Checks if `ty` is a `Set(E)` with finite element carrier `E`.
 local has_finite_set_carrier(arena: TypeArena, var_tys: Map(int, TypeId), var_raw: int) -> bool {
   match var_tys.get(var_raw) {
     #notFound -> false,
@@ -51,7 +51,7 @@ local has_finite_set_carrier(arena: TypeArena, var_tys: Map(int, TypeId), var_ra
   }
 }
 
-/// Checks if [ty] is a `Map(K, V)` / morphism with finite key carrier `K`.
+/// Checks if `ty` is a `Map(K, V)` / morphism with finite key carrier `K`.
 local has_finite_map_domain(arena: TypeArena, var_tys: Map(int, TypeId), var_raw: int) -> bool {
   match var_tys.get(var_raw) {
     #notFound -> false,

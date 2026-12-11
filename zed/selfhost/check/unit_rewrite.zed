@@ -92,7 +92,7 @@ type UnitRewrite = #urValue(UnitRewriteValue)
   | #urCompare(UnitRewriteCompare)
   | #urStatic(UnitRewriteStatic);
 
-/// Returns the numeric carrier [TypeId] for every non-boolean node in [rw].
+/// Returns the numeric carrier `TypeId` for every non-boolean node in [rw].
 unit_rewrite_carrier(rw: UnitRewrite) -> TypeId = match rw {
   #urValue(v) -> v.carrier,
   #urReceiver(r) -> r.carrier,

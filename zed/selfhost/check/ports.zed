@@ -96,7 +96,7 @@ port_spec_effective_overflow(port: PortSpec) -> PortOverflowPolicy | #none = mat
   p -> p,
 };
 
-/// Formats a [Commutes] value identically to Rust `Debug`.
+/// Formats a `Commutes` value identically to Rust `Debug`.
 local commutes_debug(c: Commutes) -> Utf8String = match c {
   #all -> "All",
   #interchangeable -> "Interchangeable",
@@ -105,7 +105,7 @@ local commutes_debug(c: Commutes) -> Utf8String = match c {
   #none -> "None",
 };
 
-/// Formats a [PureRegionKind] identically to Rust `Debug`.
+/// Formats a `PureRegionKind` identically to Rust `Debug`.
 local region_debug(r: PureRegionKind) -> Utf8String = match r {
   #fam -> "Fam",
   #reindex -> "Reindex",

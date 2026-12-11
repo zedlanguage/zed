@@ -62,7 +62,7 @@ local collect_direct_binding_spans(ast: AstArena, branch: ExprId, extra: [SymId]
           all_in = loop k {
             initial .ok = true;
             while ok && k < bd.targets.len;
-            if !match bd.targets[k] { #name(s) -> ex_set.contains(s.raw), _ -> false } {
+            if !match bd.targets[k] { #name(s) -> ex_set.contains(s.raw), (#wild | #outOfBounds) -> false } {
               ok' = false;
             };
           }.ok;

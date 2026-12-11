@@ -178,11 +178,11 @@ local sweep_bridge_vs_diagonal(
         };
         hk = sym_key(b.e.hi_sym);
         lk = sym_key(b.e.lo_sym);
-        (
-          cols1,
-          by_hi.set(hk, (by_hi.get(hk) else #notFound -> ei).push(b)),
-          by_lo.set(lk, (by_lo.get(lk) else #notFound -> ei).push(b)),
-        )
+        hb = by_hi.get(hk) else #notFound -> ei;
+        bh0 = by_hi.set(hk, ei);
+        lb = by_lo.get(lk) else #notFound -> ei;
+        bl0 = by_lo.set(lk, ei);
+        (cols1, bh0.set(hk, hb.push(b)), bl0.set(lk, lb.push(b)))
       },
     };
   };
@@ -229,7 +229,8 @@ check_symbolic_splits(
           k = sym_key(s.lo_sym);
           cur = diags.get(k) else #notFound -> ei;
           dk1 = if cur.len == 0 then dkeys.push(k) else dkeys;
-          (diags.set(k, cur.push(item)), dk1, bridges, next_idx + 1)
+          d0 = diags.set(k, ei);
+          (d0.set(k, cur.push(item)), dk1, bridges, next_idx + 1)
         } else { (diags, dkeys, bridges.push(item), next_idx + 1) }
       } else { (diags, dkeys, bridges, next_idx) },
     };
@@ -256,7 +257,8 @@ check_symbolic_splits(
         );
         cur = diags.get(-1) else #notFound -> ei;
         dk1 = if cur.len == 0 then dkeys.push(-1) else dkeys;
-        (diags.set(-1, cur.push(item)), dk1, next_idx + 1)
+        d0 = diags.set(-1, ei);
+        (d0.set(-1, cur.push(item)), dk1, next_idx + 1)
       } else { (diags, dkeys, next_idx) },
     };
   };

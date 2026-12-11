@@ -1,0 +1,266 @@
+//! Bidirectional typed `?` hole analysis, `$O(n \log n)` in-scope subtype candidate collection, and verified
+//! surface repair generation (`design/04-01 §1.1`, `design/04-07 §6.3`).
+//!
+//! Mirrors: crates/zed-check/src/typed_holes.rs
+
+import check.arrow_names.sites.{record_bind_shape};
+
+import check.env.{type_env_push_diag};
+
+import check.s5a_core.arr.{s5a_join_strs};
+
+import check.s5a_core.bridge_lower.{lower_ast_type};
+
+import check.s5a_core.types.{CheckInputs, CheckMode, TypeEnv};
+
+import check.s5a_core.types_aux.{AstTypeId};
+
+import check.typed_holes.candidates.{collect_in_scope_candidates, ensure_top_hole_index};
+
+import check.typed_holes.repairs.{
+  build_expr_hole_repairs,
+  span_editable,
+  to_surface_type,
+  widened_carrier_name,
+};
+
+import check.typed_holes.types.{E_TYPED_HOLE, HoleCandidate, TypedHoleRecord, hole_span_key};
+
+import diag.model.{DiagCode, DiagDoc, derivation_step_new, label_primary};
+
+import diag.repair.{RepairOption, repair_single, repair_with_safety};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{AstArena, arena_ty, arena_type_span};
+
+import syntax.ast.ids.{ExprId};
+
+import types.arena_node.{TypeId};
+
+import types.print.{format_type};
+
+/// Returns `true` when [ast_ty] points directly to `Type::Hole`.
+///
+/// ## Params
+/// - [ast]: Parsed `AstArena`.
+/// - [ast_ty]: Optional AST type handle.
+///
+/// ## Returns
+/// `true` iff direct `#hole`.
+is_ast_type_hole(ast: AstArena, ast_ty: AstTypeId | #none) -> bool = match ast_ty {
+  #none -> false,
+  tid -> match arena_ty(ast, tid) { #hole -> true, _ -> false },
+};
+
+/// Returns `tid` when [ast_ty] is a direct `Type::Hole`, else `#none`.
+///
+/// ## Params
+/// - [ast]: Parsed `AstArena`.
+/// - [ast_ty]: Optional AST type handle.
+///
+/// ## Returns
+/// `AstTypeId | #none`.
+ast_type_hole_id(ast: AstArena, ast_ty: AstTypeId | #none) -> AstTypeId | #none = match ast_ty {
+  #none -> #none,
+  tid -> match arena_ty(ast, tid) { #hole -> tid, _ -> #none },
+};
+
+/// Resolves the active enclosing declaration name from `env.holes.active_decl_name` or `env.active_fn_def`.
+local current_enclosing_name(env: TypeEnv, interner: StringInterner) -> Utf8String {
+  sym_opt: SymId | #none = match env.holes.active_decl_name {
+    #none -> match env.active_fn_def {
+      #none -> #none,
+      d -> env.def_names.get(d.raw) else #notFound -> #none,
+    },
+    s -> s,
+  };
+  match sym_opt { #none -> "", s -> match interner_resolve(interner, s) { #none -> "", n -> n } }
+}
+
+/// Builds the structured `E_TYPED_HOLE` diagnostic for an expression `?` hole.
+local build_expr_hole_diag(
+  span: Span,
+  expected_str: Utf8String,
+  candidates: [HoleCandidate],
+  repairs: [RepairOption],
+) -> DiagDoc {
+  note = if candidates.len > 0 {
+    listed = loop i {
+      initial .ps: [Utf8String] = [];
+      while i < candidates.len;
+      c = candidates[i] else #outOfBounds -> HoleCandidate(name: "", ty: "", replacement: "");
+      ps' = ps.push("`" ++ c.name ++ ": " ++ c.ty ++ "`");
+    }.ps;
+    "compatible in-scope bindings: " ++ s5a_join_strs(listed, ", ")
+  } else { "no in-scope binding matches expected type `" ++ expected_str ++ "`" };
+  DiagDoc(
+    code: DiagCode(raw: E_TYPED_HOLE),
+    severity: #error,
+    headline: "typed hole `?` expects `" ++ expected_str ++ "`",
+    labels: [label_primary(span, "expected `" ++ expected_str ++ "` here")],
+    derivation: [derivation_step_new(span, "hole `?` has narrowest expected type `" ++ expected_str ++ "`")],
+    notes: [note],
+    active_constraints: [],
+    target_blocker: #none,
+    repairs:,
+  )
+}
+
+/// Records [ty] as a block-local binding type hole (returning `#none` so the RHS synthesizes its narrowest
+/// type); otherwise lowers [ty] normally.
+///
+/// ## Params
+/// - [env]: Active `TypeEnv`.
+/// - [inputs]: Front-end `CheckInputs`.
+/// - [ty]: Optional AST type annotation.
+/// - [value]: Binding RHS expression handle.
+/// - [span]: Binding statement span.
+/// - [record_meta]: When `true`, records arrow-shape metadata on non-hole annotations.
+///
+/// ## Returns
+/// Pair `(updated_env, (TypeId, Span) | #none)`.
+lower_bind_ann_or_hole(
+  env: TypeEnv,
+  inputs: CheckInputs,
+  ty: AstTypeId | #none,
+  value: ExprId,
+  span: Span,
+  record_meta: bool,
+) -> (TypeEnv, (TypeId, Span) | #none) = match ty {
+  #none -> (env, #none),
+  tid -> if is_ast_type_hole(inputs.ast, tid) {
+    h1 = env.holes with { bind_hole_types = env.holes.bind_hole_types.set(hole_span_key(span), tid) };
+    (env with { holes = h1 }, #none)
+  } else {
+    (e1, lowered) = lower_ast_type(env, inputs.ast, inputs.resolved, inputs.interner, tid);
+    e2 = if record_meta then record_bind_shape(e1, tid, span, value) else e1;
+    tsp = match arena_type_span(inputs.ast, tid) { #none -> span, s -> s };
+    (e2, (lowered, tsp))
+  },
+};
+
+/// Records a type-annotation `?` hole (`f(x: int) -> ? = ...` or `x: ? = ...`), emits `E_TYPED_HOLE` with
+/// verified surface repairs, and appends a [TypedHoleRecord] (`#type`).
+///
+/// ## Params
+/// - [env]: Active `TypeEnv`.
+/// - [inputs]: Front-end `CheckInputs`.
+/// - [ty_ast]: AST handle of the `?` type node.
+/// - [inferred]: Narrowest inferred semantic `TypeId`.
+/// - [enclosing_override]: Optional explicit enclosing declaration symbol.
+///
+/// ## Returns
+/// Updated `TypeEnv`.
+record_type_hole(
+  env: TypeEnv,
+  inputs: CheckInputs,
+  ty_ast: AstTypeId,
+  inferred: TypeId,
+  enclosing_override: SymId | #none,
+) -> TypeEnv {
+  span = match arena_type_span(inputs.ast, ty_ast) { #none -> span_synthetic(), s -> s };
+  (ar1, surface_ty) = to_surface_type(env.arena, inferred);
+  env1 = env with { arena = ar1 };
+  canonical = format_type(ar1, inputs.interner, surface_ty.raw);
+  enclosing = match enclosing_override {
+    #none -> current_enclosing_name(env1, inputs.interner),
+    sym -> match interner_resolve(inputs.interner, sym) {
+      #none -> current_enclosing_name(env1, inputs.interner),
+      s -> s,
+    },
+  };
+  repairs = if span_editable(span, inputs.source) {
+    r0 = [
+      repair_with_safety(
+        repair_single(span, canonical, "replace `?` with `" ++ canonical ++ "`"),
+        #behaviorPreserving,
+      ),
+    ];
+    match widened_carrier_name(ar1, surface_ty, canonical) {
+      #none -> r0,
+      w -> r0.push(
+        repair_with_safety(repair_single(span, w, "replace `?` with `" ++ w ++ "`"), #behaviorPreserving),
+      ),
+    }
+  } else { [] };
+  diag = DiagDoc(
+    code: DiagCode(raw: E_TYPED_HOLE),
+    severity: #error,
+    headline: "typed hole `?` has inferred type `" ++ canonical ++ "`",
+    labels: [label_primary(span, "replace `?` with inferred type `" ++ canonical ++ "`")],
+    derivation: [derivation_step_new(span, "narrowest derived type is `" ++ canonical ++ "`")],
+    notes: ["fill the type annotation hole `?` with `" ++ canonical ++ "`"],
+    active_constraints: [],
+    target_blocker: #none,
+    repairs:,
+  );
+  env2 = type_env_push_diag(env1, diag);
+  rec = TypedHoleRecord(
+    span:,
+    kind: #type,
+    enclosing_fn: enclosing,
+    expected_type: canonical,
+    in_scope_candidates: [],
+    repairs:,
+  );
+  env2 with { holes = env2.holes with { records = env2.holes.records.push(rec) } }
+}
+
+/// If [stmt_span] recorded a binding type hole (`x: ? = rhs`), records inferred [val_ty] and emits
+/// `E_TYPED_HOLE`.
+///
+/// ## Params
+/// - [env]: Active `TypeEnv`.
+/// - [inputs]: Front-end `CheckInputs`.
+/// - [stmt_span]: Binding statement span.
+/// - [val_ty]: Synthesized RHS `TypeId`.
+///
+/// ## Returns
+/// Updated `TypeEnv`.
+finish_bind_hole_if_any(env: TypeEnv, inputs: CheckInputs, stmt_span: Span, val_ty: TypeId) -> TypeEnv {
+  k = hole_span_key(stmt_span);
+  match env.holes.bind_hole_types.get(k) {
+    #notFound -> env,
+    hole_tid -> {
+      e1 = env with { holes = env.holes with { bind_hole_types = env.holes.bind_hole_types.remove(k) } };
+      record_type_hole(e1, inputs, hole_tid, val_ty, #none)
+    },
+  }
+}
+
+/// Checks an expression-position `?` hole against bidirectional [mode], records a [TypedHoleRecord], emits
+/// `E_TYPED_HOLE` with verified repairs, and returns `expected` (or `any` under `#synth`).
+///
+/// ## Params
+/// - [env]: Active `TypeEnv`.
+/// - [inputs]: Front-end `CheckInputs`.
+/// - [mode]: Bidirectional `CheckMode`.
+/// - [span]: Source span of `?`.
+///
+/// ## Returns
+/// Pair `(updated_env, TypeId)`.
+check_expr_hole(env: TypeEnv, inputs: CheckInputs, mode: CheckMode, span: Span) -> (TypeEnv, TypeId) {
+  expected = match mode { #check(t) -> t, #synth -> env.arena.any };
+  (ar1, surface_exp) = to_surface_type(env.arena, expected);
+  env1 = env with { arena = ar1 };
+  expected_str = format_type(ar1, inputs.interner, surface_exp.raw);
+  enclosing = current_enclosing_name(env1, inputs.interner);
+  top_idx = ensure_top_hole_index(env1.holes.top_hole_index, env1, inputs);
+  candidates = collect_in_scope_candidates(env1, top_idx, inputs, expected);
+  env2 = env1 with { holes = env1.holes with { top_hole_index = top_idx } };
+  (env3, repairs) = build_expr_hole_repairs(env2, inputs, expected, span, candidates);
+  diag = build_expr_hole_diag(span, expected_str, candidates, repairs);
+  env4 = type_env_push_diag(env3, diag);
+  rec = TypedHoleRecord(
+    span:,
+    kind: #expr,
+    enclosing_fn: enclosing,
+    expected_type: expected_str,
+    in_scope_candidates: candidates,
+    repairs:,
+  );
+  (env4 with { holes = env4.holes with { records = env4.holes.records.push(rec) } }, expected)
+}

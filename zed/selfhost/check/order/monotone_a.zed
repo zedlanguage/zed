@@ -1,4 +1,4 @@
-//! Iterative monotonicity classification over `domains.injective` algebraic [KeyExpr] and
+//! Iterative monotonicity classification over `domains.injective` algebraic `KeyExpr` and
 //! `InjectivityWitness` values (`R3-02b2`).
 //!
 //! Mirrors: crates/zed-check/src/order/monotone.rs
@@ -115,7 +115,7 @@ classify_int_pow_monotonicity(exp: int, domain: KeyDomain) -> Monotonicity = mat
   _ -> #nonMonotone,
 };
 
-/// Extracts `(slope, offset)` from a univariate integer affine [KeyExpr] over coordinate `0`.
+/// Extracts `(slope, offset)` from a univariate integer affine `KeyExpr` over coordinate `0`.
 ///
 /// ## Params
 /// - [expr]: Key expression.

@@ -118,14 +118,14 @@ struct RangeAlgebraJoinPlan {
 /// - [#rejected]: Diagnostic failure `(arena, DiagDoc)`.
 type RangeAlgebraOutcome = #checked(TypeArena, RangeAlgebraJoinPlan) | #rejected(TypeArena, DiagDoc);
 
-/// Encodes one extended integer [Bound] into framed [Hasher] [h].
+/// Encodes one extended integer `Bound` into framed `Hasher` [h].
 local write_bound(h: Hasher, b: Bound) -> Hasher = match b {
   #negInf -> h.write_u8(0),
   #finite(n) -> h.write_u8(1).write_str(int_to_dec(n)),
   #posInf -> h.write_u8(2),
 };
 
-/// Encodes an optional [Interval] into framed [Hasher] [h].
+/// Encodes an optional `Interval` into framed `Hasher` [h].
 local write_opt_interval(h: Hasher, iv: Interval | #none) -> Hasher = match iv {
   #none -> h.write_u8(0),
   #empty -> h.write_u8(1),

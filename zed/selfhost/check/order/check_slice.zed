@@ -143,7 +143,7 @@ check_slice_by_key_method(
   )
 };
 
-/// Records a positional range-slice plan preserving source order on [ctx.call_id].
+/// Records a positional range-slice plan preserving source order on `ctx.call_id`.
 ///
 /// ## Params
 /// - [env]: Order check environment.

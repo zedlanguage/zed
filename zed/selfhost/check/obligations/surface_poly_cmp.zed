@@ -280,7 +280,7 @@ check_exhaustive_expr(ast: AstArena, root: ExprId) -> SurfaceEvalOutcome {
   }
 }
 
-/// Returns `true` iff [tid] is guaranteed exact and NaN-free under `==`.
+/// Returns `true` iff `tid` is guaranteed exact and NaN-free under `==`.
 local type_is_exact_reflexive(ast: AstArena, root: TypeId, it: StringInterner) -> bool = loop {
   initial stk: [TypeId] = [root];
   initial .ok = true;

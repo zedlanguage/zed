@@ -3,53 +3,51 @@
 //!
 //! Mirrors: crates/zed-check/src/match_pat.rs
 
-import check.lit.{e_invalid_range, parse_float_pat_type, parse_int_lexeme, parse_rat_lit};
+import check.atom_fields.{
+  AtomFieldSlotPlan,
+  atom_field_resolve_pat_slot_plan,
+  build_atom_slot_pat_payload,
+  pat_has_named_atom_fields,
+  project_atom_field_ty,
+};
+
+import check.lit.{parse_float_pat_type, parse_int_lexeme, parse_rat_lit};
+
+import check.match_pat_aux.{check_dup_pat_fields, lower_range_pat, resolve_ctor_pat_struct};
 
 import check.narrow_core.{lower_is_test_type};
 
-import check.s5b_core.diag_helpers.{e_duplicate_field, e_unknown_field};
-
-import check.s5b_core.env.{TypeEnv, env_push_diag};
-
-import check.s5b_core.types_base.{StructFieldInfo};
-
-import diag.model.{diag_error};
-
-import domains.bound.{Bound};
+import check.s5b_core.env.{TypeEnv};
 
 import domains.core_rat.{rat_from_int, rat_neg};
-
-import domains.interval.{iv_closed};
 
 import intern.interner.{StringInterner, SymId, interner_resolve, interner_resolve_or_empty};
 
 import resolve.lookup.{ResolvedUnit};
 
-import resolve.model.{DefId};
-
-import span.types.{Span, span_synthetic};
+import span.types.{span_synthetic};
 
 import syntax.ast.{AstArena, arena_pat, arena_pat_span};
 
-import syntax.ast.expr_ops.{RangeKind};
-
 import syntax.ast.ids.{PatId};
 
-import syntax.ast.ty_pat.{Pat, PatField};
+import syntax.ast.ty_pat.{Pat, PatAtom, PatField};
 
-import types.arena_ctors.{arena_int_interval, arena_int_singleton};
+import types.arena_ctors.{arena_int_singleton};
 
 import types.arena_node.{TypeId, arena_bool_lit};
 
 import types.union.pat.{PatArena, PatNode, pat_alloc};
 
-/// Output of lowering one `match` arm's AST pattern into [PatArena].
+import types.union_project.{project_atom_payload, project_record_field, project_tuple_elem};
+
+/// Output of lowering one `match` arm's AST pattern into `PatArena`.
 struct LoweredArmPat { root: int, ast_to_pat: Map(int, int) }
 
-/// Iterative worklist frame for [lower_ast_pat].
-local type LowerPatStep = #lpEnter(PatId)
+/// Iterative worklist frame for [lower_ast_pat_with_ty].
+local type LowerPatStep = #lpEnter(PatId, TypeId)
   | #lpPushWild
-  | #lpFinishAtom(PatId, SymId, int, [SymId])
+  | #lpFinishAtom(PatId, SymId, int, [SymId], AtomFieldSlotPlan | #none)
   | #lpFinishTuple(PatId, int)
   | #lpFinishRecord(PatId, TypeId | #none, [SymId])
   | #lpFinishOr(PatId, int);
@@ -63,152 +61,38 @@ local struct LowerPatState {
   vals: [int],
 }
 
-/// Extracts an exact integer from a literal `#int` pattern node.
-local extract_int_pat(ast: AstArena, it: StringInterner, pid: PatId) -> int | #none = match arena_pat(
-  ast,
-  pid,
-) {
-  #int(pi) -> match interner_resolve(it, pi.text) { #none -> #none, raw -> parse_int_lexeme(raw, pi.neg) },
-  _ -> #none,
-};
-
-/// Validates and lowers a `Pat::Range` node into a `#exact` or `#opaque` [PatNode].
-local lower_range_pat(
-  env: TypeEnv,
-  ast: AstArena,
-  it: StringInterner,
-  low: PatId,
-  kind: RangeKind,
-  high: PatId | #none,
-  span: Span,
-) -> (TypeEnv, PatNode) = match extract_int_pat(ast, it, low) {
-  #none -> {
-    d = diag_error(e_invalid_range(), span, "range pattern lower bound must be an integer literal");
-    (env_push_diag(env, d), #opaque(env.arena.int_ty.raw))
-  },
-  lo_int -> {
-    hi_res: Bound | #bad = match kind {
-      #open -> #posInf,
-      #through -> match high {
-        #none -> #posInf,
-        h -> match extract_int_pat(ast, it, h) { #none -> #bad, hv -> #finite(v: hv) },
-      },
-      #below -> match high {
-        #none -> #posInf,
-        h -> match extract_int_pat(ast, it, h) { #none -> #bad, hv -> #finite(v: hv - 1) },
-      },
-    };
-    match hi_res {
-      #bad -> {
-        d = diag_error(e_invalid_range(), span, "range pattern upper bound must be an integer literal");
-        (env_push_diag(env, d), #opaque(env.arena.int_ty.raw))
-      },
-      hi_b -> {
-        inverted = match hi_b { #finite(hv) -> hv < lo_int, _ -> false };
-        if inverted {
-          d = diag_error(
-            e_invalid_range(),
-            span,
-            "inverted range pattern: upper bound is smaller than lower bound",
-          );
-          (env_push_diag(env, d), #exact(env.arena.never.raw))
-        } else {
-          r = arena_int_interval(env.arena, iv_closed(#finite(v: lo_int), hi_b));
-          (env with { arena = r.arena }, #exact(r.id.raw))
-        }
-      },
-    }
-  },
-};
-
-/// Reports duplicate field names inside a record or constructor pattern.
-local check_dup_pat_fields(env: TypeEnv, it: StringInterner, fields: [PatField]) -> TypeEnv {
-  loop i {
-    initial .e = env;
-    initial .seen: Set(int) = Set();
-    while i < fields.len;
-    f = fields[i] else #outOfBounds -> PatField(name: SymId(raw: 0), pat: #none, span: span_synthetic());
-    if seen.contains(f.name.raw) {
-      fnm = interner_resolve_or_empty(it, f.name);
-      msg = "duplicate field `" ++ fnm ++ "` in pattern";
-      e' = env_push_diag(e, diag_error(e_duplicate_field(), f.span, msg));
-    } else {
-      seen' = seen.insert(f.name.raw);
-    };
-  }.e
-}
-
-/// Validates constructor pattern fields against a lowered `StructInfo` in [env].
-local resolve_ctor_pat_struct(
-  env: TypeEnv,
-  resolved: ResolvedUnit,
-  it: StringInterner,
-  pid: PatId,
-  path: [SymId],
+/// Pushes field sub-pattern lowering frames in reverse order using projected field types.
+local push_fields_rev(
+  env0: TypeEnv,
+  work: [LowerPatStep],
   fields: [PatField],
-) -> (TypeEnv, TypeId | #none) {
-  e0 = check_dup_pat_fields(env, it, fields);
-  def_opt: DefId | #none = match resolved.tables.pat_res.get(pid) {
-    #notFound -> if path.len > 0 {
-      s0 = path[0] else #outOfBounds -> SymId(raw: 0);
-      e0.struct_by_name.get(s0.raw) else #notFound -> #none
-    } else { #none },
-    res -> match res {
-      #resSingle(d) -> d,
-      _ -> if path.len > 0 {
-        s0 = path[0] else #outOfBounds -> SymId(raw: 0);
-        e0.struct_by_name.get(s0.raw) else #notFound -> #none
-      } else { #none },
-    },
-  };
-  match def_opt {
-    #none -> (e0, #none),
-    def_id -> match e0.struct_defs.get(def_id.raw) {
-      #notFound -> (e0, #none),
-      info -> {
-        sname = interner_resolve_or_empty(it, info.name);
-        known = loop k {
-          initial .ks: Set(int) = Set();
-          while k < info.fields.len;
-          sf = info.fields[k] else #outOfBounds -> dummy_sfield();
-          ks' = ks.insert(sf.name.raw);
-        }.ks;
-        e1 = loop i {
-          initial .e = e0;
-          while i < fields.len;
-          f = fields[i]
-            else #outOfBounds -> PatField(name: SymId(raw: 0), pat: #none, span: span_synthetic());
-          if !known.contains(f.name.raw) {
-            fnm = interner_resolve_or_empty(it, f.name);
-            msg = "unknown field `" ++ fnm ++ "` in pattern for struct `" ++ sname ++ "`";
-            e' = env_push_diag(e, diag_error(e_unknown_field(), f.span, msg));
-          };
-        }.e;
-        (e1, info.record_ty)
+  rec_ty: TypeId,
+  slot_plan: AtomFieldSlotPlan | #none,
+) -> (TypeEnv, [LowerPatStep]) {
+  st = loop {
+    initial i = fields.len - 1;
+    initial .ar = env0.arena;
+    initial .w = work;
+    while i >= 0;
+    f = fields[i] else #outOfBounds -> PatField(name: SymId(raw: 0), pat: #none, span: span_synthetic());
+    (ar2, w2) = match f.pat {
+      #none -> (ar, w.push(#lpPushWild)),
+      sub -> if slot_plan is #none && rec_ty.raw == ar.any.raw {
+        (ar, w.push(#lpEnter(sub, ar.any)))
+      } else if slot_plan is #none {
+        pr = project_record_field(ar, rec_ty.raw, f.name.raw);
+        (pr.arena, w.push(#lpEnter(sub, TypeId(raw: pr.id))))
+      } else {
+        (ar1, fty) = project_atom_field_ty(ar, rec_ty, f.name, i, slot_plan);
+        (ar1, w.push(#lpEnter(sub, fty)))
       },
-    },
-  }
+    };
+    ar' = ar2;
+    w' = w2;
+    i' = i - 1;
+  };
+  (env0 with { arena = st.ar }, st.w)
 }
-
-/// Synthetic fallback [StructFieldInfo] for unreachable bounds arms.
-local dummy_sfield() -> StructFieldInfo = StructFieldInfo(
-  name: SymId(raw: 0),
-  ty: TypeId(raw: 0),
-  is_local: false,
-  has_default: false,
-  default_expr: #none,
-  span: span_synthetic(),
-);
-
-/// Pushes field sub-pattern lowering frames in reverse order.
-local push_fields_rev(work: [LowerPatStep], fields: [PatField]) -> [LowerPatStep] = loop {
-  initial i = fields.len - 1;
-  initial .w = work;
-  while i >= 0;
-  f = fields[i] else #outOfBounds -> PatField(name: SymId(raw: 0), pat: #none, span: span_synthetic());
-  w' = match f.pat { #none -> w.push(#lpPushWild), sub -> w.push(#lpEnter(sub)) };
-  i' = i - 1;
-}.w;
 
 /// Collects field name symbols from `[PatField]`.
 local pat_field_names(fields: [PatField]) -> [SymId] = loop i {
@@ -218,11 +102,55 @@ local pat_field_names(fields: [PatField]) -> [SymId] = loop i {
   ns' = ns.push(f.name);
 }.ns;
 
-/// Allocates a leaf [PatNode] into [st] and records `ast_to_pat[pid]`.
+/// Allocates a leaf `PatNode` into [st] and records `ast_to_pat[pid]`.
 local alloc_leaf(st: LowerPatState, pid: PatId, node: PatNode) -> LowerPatState {
   out = pat_alloc(st.pats, node);
   st with { pats = out.pats, ast_to_pat = st.ast_to_pat.set(pid, out.idx), vals = st.vals.push(out.idx) }
 }
+
+/// Enters an `#atom` pattern node, resolving named-field slot plans when present.
+local enter_atom_pat(
+  st: LowerPatState,
+  it: StringInterner,
+  pid: PatId,
+  cur_ty: TypeId,
+  pa: PatAtom,
+) -> LowerPatState = if pa.ordered.len == 0 && pa.fields.len == 0 {
+  alloc_leaf(st, pid, #atom((pa.name.raw, false, 0)))
+} else {
+  pp = project_atom_payload(st.env.arena, cur_ty.raw, pa.name.raw);
+  pay_ty = TypeId(raw: pp.id);
+  e0 = st.env with { arena = pp.arena };
+  (e1, slot_plan) = if pa.fields.len > 0 && pa.ordered.len == 0 {
+    ea = check_dup_pat_fields(e0, it, pa.fields);
+    (af1, sp_opt) = atom_field_resolve_pat_slot_plan(
+      ea.atom_fields,
+      ea.arena,
+      pid,
+      pa.name,
+      pa.fields,
+      pay_ty,
+    );
+    (ea with { atom_fields = af1 }, sp_opt)
+  } else { (e0, #none) };
+  w_fin = st.work.push(#lpFinishAtom(pid, pa.name, pa.ordered.len, pat_field_names(pa.fields), slot_plan));
+  (e2, w0) = push_fields_rev(e1, w_fin, pa.fields, pay_ty, slot_plan);
+  ord_st = loop {
+    initial i = pa.ordered.len - 1;
+    initial .ar = e2.arena;
+    initial .w = w0;
+    while i >= 0;
+    p_sub = pa.ordered[i] else #outOfBounds -> -1;
+    (ar2, pty) = if pa.ordered.len == 1 { (ar, pay_ty) } else {
+      pr = project_tuple_elem(ar, pay_ty.raw, pa.ordered.len, i);
+      (pr.arena, TypeId(raw: pr.id))
+    };
+    ar' = ar2;
+    w' = w.push(#lpEnter(p_sub, pty));
+    i' = i - 1;
+  };
+  st with { env = e2 with { arena = ord_st.ar }, work = ord_st.w }
+};
 
 /// Lowers compound pattern variants (`#atom`, `#tuple`, `#record`, `#ctor`, `#or`).
 local enter_compound_pat(
@@ -230,48 +158,56 @@ local enter_compound_pat(
   resolved: ResolvedUnit,
   it: StringInterner,
   pid: PatId,
+  cur_ty: TypeId,
   pat: Pat,
 ) -> LowerPatState = match pat {
-  #atom(pa) -> if pa.ordered.len == 0 && pa.fields.len == 0 {
-    alloc_leaf(st, pid, #atom((pa.name.raw, false, 0)))
-  } else {
-    fnames = pat_field_names(pa.fields);
-    w0 = push_fields_rev(st.work.push(#lpFinishAtom(pid, pa.name, pa.ordered.len, fnames)), pa.fields);
-    w1 = loop {
-      initial i = pa.ordered.len - 1;
-      initial .w = w0;
-      while i >= 0;
-      w' = w.push(#lpEnter(pa.ordered[i] else #outOfBounds -> -1));
-      i' = i - 1;
-    }.w;
-    st with { work = w1 }
-  },
+  #atom(pa) -> enter_atom_pat(st, it, pid, cur_ty, pa),
   #tuple(items) -> {
-    w1 = loop {
+    tup_st = loop {
       initial i = items.len - 1;
+      initial .ar = st.env.arena;
       initial .w = st.work.push(#lpFinishTuple(pid, items.len));
       while i >= 0;
-      w' = w.push(#lpEnter(items[i] else #outOfBounds -> -1));
+      sub = items[i] else #outOfBounds -> -1;
+      (ar2, ety) = if cur_ty.raw != ar.any.raw {
+        pr = project_tuple_elem(ar, cur_ty.raw, items.len, i);
+        (pr.arena, TypeId(raw: pr.id))
+      } else { (ar, ar.any) };
+      ar' = ar2;
+      w' = w.push(#lpEnter(sub, ety));
       i' = i - 1;
-    }.w;
-    st with { work = w1 }
+    };
+    st with { env = st.env with { arena = tup_st.ar }, work = tup_st.w }
   },
   #record(fields) -> {
     e1 = check_dup_pat_fields(st.env, it, fields);
-    w1 = push_fields_rev(st.work.push(#lpFinishRecord(pid, #none, pat_field_names(fields))), fields);
-    st with { env = e1, work = w1 }
+    (e2, w1) = push_fields_rev(
+      e1,
+      st.work.push(#lpFinishRecord(pid, #none, pat_field_names(fields))),
+      fields,
+      cur_ty,
+      #none,
+    );
+    st with { env = e2, work = w1 }
   },
   #ctor(pc) -> {
     (e1, sty) = resolve_ctor_pat_struct(st.env, resolved, it, pid, pc.path, pc.fields);
-    w1 = push_fields_rev(st.work.push(#lpFinishRecord(pid, sty, pat_field_names(pc.fields))), pc.fields);
-    st with { env = e1, work = w1 }
+    rec_ty = match sty { #none -> cur_ty, s -> s };
+    (e2, w1) = push_fields_rev(
+      e1,
+      st.work.push(#lpFinishRecord(pid, sty, pat_field_names(pc.fields))),
+      pc.fields,
+      rec_ty,
+      #none,
+    );
+    st with { env = e2, work = w1 }
   },
   #or(alts) -> {
     w1 = loop {
       initial i = alts.len - 1;
       initial .w = st.work.push(#lpFinishOr(pid, alts.len));
       while i >= 0;
-      w' = w.push(#lpEnter(alts[i] else #outOfBounds -> -1));
+      w' = w.push(#lpEnter(alts[i] else #outOfBounds -> -1, cur_ty));
       i' = i - 1;
     }.w;
     st with { work = w1 }
@@ -286,6 +222,7 @@ local enter_lower_pat(
   resolved: ResolvedUnit,
   it: StringInterner,
   pid: PatId,
+  cur_ty: TypeId,
 ) -> LowerPatState = match arena_pat(ast, pid) {
   #none -> alloc_leaf(st, pid, #wild),
   pat -> {
@@ -329,7 +266,7 @@ local enter_lower_pat(
         alloc_leaf(st with { env = e2 }, pid, #exact(lowered.raw))
       },
       #list(_) -> alloc_leaf(st, pid, #opaque(st.env.arena.any.raw)),
-      other -> enter_compound_pat(st, resolved, it, pid, other),
+      other -> enter_compound_pat(st, resolved, it, pid, cur_ty, other),
     }
   },
 };
@@ -341,53 +278,68 @@ local finish_atom_step(
   name: SymId,
   ord_len: int,
   fnames: [SymId],
+  slot_plan: AtomFieldSlotPlan | #none,
 ) -> LowerPatState {
   total = ord_len + fnames.len;
   start = if st.vals.len > total then st.vals.len - total else 0;
   subs = st.vals.slice(start, st.vals.len);
   base_vals = st.vals.slice(0, start);
-  (p1, has_pay, pay_idx) = if ord_len == 1 && fnames.len == 0 {
-    (st.pats, true, subs[0] else #outOfBounds -> 0)
-  } else if fnames.len > 0 {
-    f_pairs = loop i {
-      initial .out: [(int, int)] = [];
-      while i < fnames.len;
-      fnm = fnames[i] else #outOfBounds -> SymId(raw: 0);
-      sp = subs[i] else #outOfBounds -> 0;
-      out' = out.push((fnm.raw, sp));
-    }.out;
-    po = pat_alloc(st.pats, #record((false, 0, f_pairs)));
-    (po.pats, true, po.idx)
-  } else {
-    po = pat_alloc(st.pats, #tuple(subs));
-    (po.pats, true, po.idx)
+  (p1, has_pay, pay_idx) = match slot_plan {
+    #none -> if ord_len == 1 && fnames.len == 0 {
+      (st.pats, true, subs[0] else #outOfBounds -> 0)
+    } else if fnames.len > 0 {
+      f_pairs = loop i {
+        initial .out: [(int, int)] = [];
+        while i < fnames.len;
+        fnm = fnames[i] else #outOfBounds -> SymId(raw: 0);
+        sp = subs[i] else #outOfBounds -> 0;
+        out' = out.push((fnm.raw, sp));
+      }.out;
+      po = pat_alloc(st.pats, #record((false, 0, f_pairs)));
+      (po.pats, true, po.idx)
+    } else {
+      po = pat_alloc(st.pats, #tuple(subs));
+      (po.pats, true, po.idx)
+    },
+    plan -> {
+      (pa1, opt_idx) = build_atom_slot_pat_payload(st.pats, subs, plan);
+      match opt_idx { #none -> (pa1, false, 0), idx -> (pa1, true, idx) }
+    },
   };
   ao = pat_alloc(p1, #atom((name.raw, has_pay, pay_idx)));
   st with { pats = ao.pats, ast_to_pat = st.ast_to_pat.set(pid, ao.idx), vals = base_vals.push(ao.idx) }
 }
 
-/// Iteratively lowers AST pattern [root_pid] into [pat_arena] in `O(|pat|)` time.
-lower_ast_pat(
+/// Iteratively lowers AST pattern [root_pid] into [pat_arena] in `O(|pat|)` time with scrutinee [root_ty].
+lower_ast_pat_with_ty(
   env: TypeEnv,
   ast: AstArena,
   resolved: ResolvedUnit,
   it: StringInterner,
   pat_arena: PatArena,
   root_pid: PatId,
+  root_ty: TypeId,
 ) -> (TypeEnv, PatArena, LoweredArmPat) {
-  init = LowerPatState(env:, pats: pat_arena, ast_to_pat: Map(), work: [#lpEnter(root_pid)], vals: []);
+  eff_ty = if pat_has_named_atom_fields(ast, root_pid) then root_ty else env.arena.any;
+  init = LowerPatState(
+    env:,
+    pats: pat_arena,
+    ast_to_pat: Map(),
+    work: [#lpEnter(root_pid, eff_ty)],
+    vals: [],
+  );
   fin = loop {
     initial .st = init;
     while st.work.len > 0;
     (w_rest, step) = st.work.pop() else #empty -> ([], #lpPushWild);
     base = st with { work = w_rest };
     st' = match step {
-      #lpEnter(pid) -> enter_lower_pat(base, ast, resolved, it, pid),
+      #lpEnter(pid, cty) -> enter_lower_pat(base, ast, resolved, it, pid, cty),
       #lpPushWild -> {
         po = pat_alloc(base.pats, #wild);
         base with { pats = po.pats, vals = base.vals.push(po.idx) }
       },
-      #lpFinishAtom(pid, nm, olen, fns) -> finish_atom_step(base, pid, nm, olen, fns),
+      #lpFinishAtom(pid, nm, olen, fns, sp_opt) -> finish_atom_step(base, pid, nm, olen, fns, sp_opt),
       #lpFinishTuple(pid, n) -> {
         start = if base.vals.len > n then base.vals.len - n else 0;
         po = pat_alloc(base.pats, #tuple(base.vals.slice(start, base.vals.len)));
@@ -434,3 +386,21 @@ lower_ast_pat(
   };
   (fin.env, p_fin, LoweredArmPat(root: root_idx, ast_to_pat: fin.ast_to_pat))
 }
+
+/// Lowering entrypoint defaulting scrutinee type to `any` for non-named-atom callers.
+lower_ast_pat(
+  env: TypeEnv,
+  ast: AstArena,
+  resolved: ResolvedUnit,
+  it: StringInterner,
+  pat_arena: PatArena,
+  root_pid: PatId,
+) -> (TypeEnv, PatArena, LoweredArmPat) = lower_ast_pat_with_ty(
+  env,
+  ast,
+  resolved,
+  it,
+  pat_arena,
+  root_pid,
+  env.arena.any,
+);

@@ -144,7 +144,7 @@ sym_ep_shift(ep: SymEndpoint, delta: int) -> SymEndpoint = SymEndpoint(sym: ep.s
 /// ## Returns
 /// `true` iff both `#none` or equal `SymId.raw`.
 opt_sym_eq(a: SymId | #none, b: SymId | #none) -> bool = match a {
-  #none -> match b { #none -> true, _ -> false },
+  #none -> b is #none,
   sa -> match b { #none -> false, sb -> sa.raw == sb.raw },
 };
 

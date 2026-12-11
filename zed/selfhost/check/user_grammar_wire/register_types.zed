@@ -1,0 +1,332 @@
+//! Rule-body type inference and fixed-point `StructInfo` / union-type synthesis for embedded PEG user
+//! grammars (`design/02-02 §7`).
+//!
+//! Mirrors: crates/zed-check/src/user_grammar_wire/register.rs
+
+import check.s5a_core.types.{StructFieldInfo, StructInfo};
+
+import intern.interner.{StringInterner, SymId, interner_get};
+
+import resolve.model.{DefId};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.user_grammar.ir.{GExprId, UserGrammarSpec, spec_child_slice, spec_sym_str};
+
+import syntax.user_grammar.verify.{GrammarVerifyReport};
+
+import types.arena_ctors.{arena_array};
+
+import types.arena_node.{RecordField, TypeArena, TypeId};
+
+import types.arena_ops.{ty_union};
+
+import types.arena_ops_inter.{arena_record};
+
+/// Raw discovered surface grammar declaration awaiting compilation.
+///
+/// ## Fields
+/// - [name]: Interned rule name symbol.
+/// - [def_id]: Optional resolver `DefId`.
+/// - [src_line]: Normalized single-line grammar declaration text.
+/// - [span]: Source declaration span.
+struct RawGrammarDecl { name: SymId, def_id: DefId | #none, src_line: Utf8String, span: Span }
+
+/// Infers semantic `TypeId` of grammar sub-expression [root] iteratively.
+local infer_gexpr_ty(
+  arena: TypeArena,
+  spec: UserGrammarSpec,
+  root: GExprId,
+  idx_by_name: Map(Utf8String, int),
+  rule_tys: [TypeId],
+) -> (TypeArena, TypeId) {
+  parts = loop {
+    initial stack: [GExprId] = [root];
+    initial .ps: [TypeId] = [];
+    while stack.len > 0;
+    id = stack[stack.len - 1] else #outOfBounds -> -1;
+    rest = stack.slice(0, stack.len - 1);
+    (st2, p2) = match spec.exprs[id] {
+      #outOfBounds -> (rest, ps),
+      #literal(_) -> (rest, ps.push(arena.str_ty)),
+      #charClass(_) -> (rest, ps.push(arena.str_ty)),
+      #seq(_) -> (rest, ps.push(arena.str_ty)),
+      #bytesLit(_) -> (rest, ps.push(arena.bytes_ty)),
+      #scalar(sc) -> {
+        ty = match sc {
+          #bool -> arena.bool_ty,
+          #f32 -> arena.f64_ty,
+          #f64 -> arena.f64_ty,
+          _ -> arena.int_ty,
+        };
+        (rest, ps.push(ty))
+      },
+      #ruleRef(sym) -> {
+        ty = match idx_by_name.get(spec_sym_str(spec, sym)) {
+          #notFound -> arena.any,
+          ri -> rule_tys[ri] else #outOfBounds -> arena.any,
+        };
+        (rest, ps.push(ty))
+      },
+      #choice(sl) -> {
+        cs = spec_child_slice(spec, sl.start, sl.len);
+        (
+          loop {
+            initial i = cs.len - 1;
+            initial .s = rest;
+            while i >= 0;
+            s' = s.push(cs[i] else #outOfBounds -> -1);
+            i' = i - 1;
+          }.s,
+          ps,
+        )
+      },
+      #item(it) -> (rest.push(it.primary), ps),
+    };
+    stack' = st2;
+    ps' = p2;
+  }.ps;
+  u = ty_union(arena, parts);
+  (u.arena, u.id)
+}
+
+/// Infers captured `StructFieldInfo` list for a struct/binary grammar rule body [root].
+local infer_struct_fields(
+  arena0: TypeArena,
+  none_ty: TypeId,
+  interner: StringInterner,
+  spec: UserGrammarSpec,
+  root: GExprId,
+  idx_by_name: Map(Utf8String, int),
+  rule_tys: [TypeId],
+  span: Span,
+) -> (TypeArena, [StructFieldInfo]) {
+  st = loop {
+    initial stack: [GExprId] = [root];
+    initial seen: Set(int) = Set();
+    initial .ar = arena0;
+    initial .out: [StructFieldInfo] = [];
+    while stack.len > 0;
+    id = stack[stack.len - 1] else #outOfBounds -> -1;
+    rest = stack.slice(0, stack.len - 1);
+    (st2, sn2, ar2, o2) = match spec.exprs[id] {
+      #choice(sl) -> {
+        cs = spec_child_slice(spec, sl.start, sl.len);
+        s1 = loop {
+          initial i = cs.len - 1;
+          initial .s = rest;
+          while i >= 0;
+          s' = s.push(cs[i] else #outOfBounds -> -1);
+          i' = i - 1;
+        }.s;
+        (s1, seen, ar, out)
+      },
+      #seq(sl) -> {
+        cs = spec_child_slice(spec, sl.start, sl.len);
+        s1 = loop {
+          initial i = cs.len - 1;
+          initial .s = rest;
+          while i >= 0;
+          s' = s.push(cs[i] else #outOfBounds -> -1);
+          i' = i - 1;
+        }.s;
+        (s1, seen, ar, out)
+      },
+      #item(it) -> match it.capture {
+        #none -> (rest.push(it.primary), seen, ar, out),
+        csym -> match interner_get(interner, spec_sym_str(spec, csym)) {
+          #none -> (rest, seen, ar, out),
+          usym -> if seen.contains(usym.raw) { (rest, seen, ar, out) } else {
+            (ar1, base_ty) = infer_gexpr_ty(ar, spec, it.primary, idx_by_name, rule_tys);
+            (arx, ty) = match it.repeat {
+              #one -> (ar1, base_ty),
+              #optional -> {
+                u = ty_union(ar1, [base_ty, none_ty]);
+                (u.arena, u.id)
+              },
+              _ -> {
+                ra = arena_array(ar1, base_ty);
+                (ra.arena, ra.id)
+              },
+            };
+            f = StructFieldInfo(name: usym, ty:, has_default: false, is_local: false, span:);
+            (rest, seen.insert(usym.raw), arx, out.push(f))
+          },
+        },
+      },
+      _ -> (rest, seen, ar, out),
+    };
+    stack' = st2;
+    seen' = sn2;
+    ar' = ar2;
+    out' = o2;
+  };
+  (st.ar, st.out)
+}
+
+/// Collects semantic arm types for a grammar union rule body [root].
+local collect_union_arm_tys(
+  spec: UserGrammarSpec,
+  root: GExprId,
+  idx_by_name: Map(Utf8String, int),
+  rule_tys: [TypeId],
+) -> [TypeId] = loop {
+  initial stack: [GExprId] = [root];
+  initial .out: [TypeId] = [];
+  while stack.len > 0;
+  id = stack[stack.len - 1] else #outOfBounds -> -1;
+  rest = stack.slice(0, stack.len - 1);
+  (st2, o2) = match spec.exprs[id] {
+    #choice(sl) -> {
+      cs = spec_child_slice(spec, sl.start, sl.len);
+      (
+        loop {
+          initial i = cs.len - 1;
+          initial .s = rest;
+          while i >= 0;
+          s' = s.push(cs[i] else #outOfBounds -> -1);
+          i' = i - 1;
+        }.s,
+        out,
+      )
+    },
+    #seq(sl) -> {
+      cs = spec_child_slice(spec, sl.start, sl.len);
+      (
+        loop {
+          initial i = cs.len - 1;
+          initial .s = rest;
+          while i >= 0;
+          s' = s.push(cs[i] else #outOfBounds -> -1);
+          i' = i - 1;
+        }.s,
+        out,
+      )
+    },
+    #item(it) -> (rest.push(it.primary), out),
+    #ruleRef(sym) -> match idx_by_name.get(spec_sym_str(spec, sym)) {
+      #notFound -> (rest, out),
+      ri -> match rule_tys[ri] { #outOfBounds -> (rest, out), ty -> (rest, out.push(ty)) },
+    },
+    _ -> (rest, out),
+  };
+  stack' = st2;
+  out' = o2;
+}.out;
+
+/// Updates `rule_tys`, `struct_defs`, and `def_types` for one struct/binary grammar rule.
+local update_struct_rule_type(
+  ar: TypeArena,
+  none_ty: TypeId,
+  interner: StringInterner,
+  spec: UserGrammarSpec,
+  body: GExprId,
+  idx_by_name: Map(Utf8String, int),
+  rtys: [TypeId],
+  idx: int,
+  raw_opt: RawGrammarDecl | #none,
+  sdefs: Map(int, StructInfo),
+  dtys: Map(int, TypeId),
+) -> (TypeArena, [TypeId], Map(int, StructInfo), Map(int, TypeId)) {
+  sp = match raw_opt { #none -> span_synthetic(), raw -> raw.span };
+  (ar1, fields) = infer_struct_fields(ar, none_ty, interner, spec, body, idx_by_name, rtys, sp);
+  rfs = loop j {
+    initial .fs: [RecordField] = [];
+    while j < fields.len;
+    fs' = match fields[j] { #outOfBounds -> fs, f -> fs.push(RecordField(name: f.name.raw, ty: f.ty)) };
+  }.fs;
+  rec = arena_record(ar1, rfs);
+  rnext = if idx < rtys.len then (rtys.set(idx, rec.id) else #outOfBounds -> []) else rtys;
+  (sdn, dtn) = match raw_opt {
+    #none -> (sdefs, dtys),
+    raw -> match raw.def_id {
+      #none -> (sdefs, dtys),
+      d -> {
+        fidx = loop j {
+          initial .m: Map(int, int) = Map();
+          while j < fields.len;
+          m' = match fields[j] { #outOfBounds -> m, f -> m.set(f.name.raw, j) };
+        }.m;
+        si = StructInfo(
+          def_id: d,
+          name: raw.name,
+          fields:,
+          field_index: fidx,
+          record_ty: rec.id,
+          span: raw.span,
+        );
+        (sdefs.set(d.raw, si), dtys.set(d.raw, rec.id))
+      },
+    },
+  };
+  (rec.arena, rnext, sdn, dtn)
+}
+
+/// Runs one fixed-point pass updating `rule_tys`, `struct_defs`, and `def_types` across all verified rules.
+update_rule_types_pass(
+  arena0: TypeArena,
+  none_ty: TypeId,
+  interner: StringInterner,
+  spec: UserGrammarSpec,
+  report: GrammarVerifyReport,
+  raw_by_name: Map(Utf8String, RawGrammarDecl),
+  idx_by_name: Map(Utf8String, int),
+  rule_tys0: [TypeId],
+  sdefs0: Map(int, StructInfo),
+  dtys0: Map(int, TypeId),
+) -> (TypeArena, [TypeId], Map(int, StructInfo), Map(int, TypeId)) {
+  st = loop idx {
+    initial .ar = arena0;
+    initial .rtys = rule_tys0;
+    initial .sdefs = sdefs0;
+    initial .dtys = dtys0;
+    while idx < spec.rules.len;
+    (ar2, rt2, sd2, dt2) = match spec.rules[idx] {
+      #outOfBounds -> (ar, rtys, sdefs, dtys),
+      r -> match report.rules[idx] {
+        #outOfBounds -> (ar, rtys, sdefs, dtys),
+        info -> {
+          rname = spec_sym_str(spec, r.name);
+          raw_opt: RawGrammarDecl | #none = raw_by_name.get(rname) else #notFound -> #none;
+          match info.kind {
+            #token -> {
+              rnext = if idx < rtys.len then (rtys.set(idx, ar.str_ty) else #outOfBounds -> []) else rtys;
+              (ar, rnext, sdefs, dtys)
+            },
+            #union -> {
+              arms = collect_union_arm_tys(spec, r.body, idx_by_name, rtys);
+              (ar1, uty) = if arms.len == 0 { (ar, ar.any) } else {
+                u = ty_union(ar, arms);
+                (u.arena, u.id)
+              };
+              rnext = if idx < rtys.len then (rtys.set(idx, uty) else #outOfBounds -> []) else rtys;
+              dtnext = match raw_opt {
+                #none -> dtys,
+                raw -> match raw.def_id { #none -> dtys, d -> dtys.set(d.raw, uty) },
+              };
+              (ar1, rnext, sdefs, dtnext)
+            },
+            _ -> update_struct_rule_type(
+              ar,
+              none_ty,
+              interner,
+              spec,
+              r.body,
+              idx_by_name,
+              rtys,
+              idx,
+              raw_opt,
+              sdefs,
+              dtys,
+            ),
+          }
+        },
+      },
+    };
+    ar' = ar2;
+    rtys' = rt2;
+    sdefs' = sd2;
+    dtys' = dt2;
+  };
+  (st.ar, st.rtys, st.sdefs, st.dtys)
+}

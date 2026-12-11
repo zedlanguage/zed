@@ -123,7 +123,7 @@ local iter_value_type(arena: TypeArena, raw_ty: TypeId) -> (TypeArena, TypeId) {
         stack' = srest;
       },
       #union(ms) -> {
-        stack' = srest ++ ms;
+        stack' = push_tys_fc(srest, ms);
       },
       #any -> {
         any_hit' = true;
@@ -143,6 +143,13 @@ local iter_value_type(arena: TypeArena, raw_ty: TypeId) -> (TypeArena, TypeId) {
     (ru.arena, ru.id)
   }
 }
+
+/// Appends type handles [ms] onto [stack] in place (`RC=1` safe).
+local push_tys_fc(stack: [TypeId], ms: [TypeId]) -> [TypeId] = loop i {
+  initial .s = stack;
+  while i < ms.len;
+  s' = match ms[i] { #outOfBounds -> s, t -> s.push(t) };
+}.s;
 
 /// Peels one `(key_ty, next_val_ty)` layer for multi-binder `k -> v in iter`.
 local peel_iter_key_value(arena: TypeArena, raw_ty: TypeId) -> (TypeArena, TypeId, TypeId) {
@@ -185,7 +192,7 @@ local peel_iter_key_value(arena: TypeArena, raw_ty: TypeId) -> (TypeArena, TypeI
         stack' = srest;
       },
       #union(ms) -> {
-        stack' = srest ++ ms;
+        stack' = push_tys_fc(srest, ms);
       },
       #any -> {
         any_hit' = true;
@@ -312,7 +319,7 @@ bind_for_gen_vars(env: CheckEnv, inputs: CheckInputs, gens: [ForGen], iter_tys: 
 
 /// Builds static or runtime-tested `StepCountPlan` for a checked `for` expression.
 local build_for_step_count(inputs: CheckInputs, state: ForBodyState) -> StepCountPlan {
-  no_guard = match state.guard { #none -> true, _ -> false };
+  no_guard = state.guard is #none;
   if state.summary.stops.len == 0 && no_guard {
     match state.single_gen_iter {
       #none -> StepCountPlan(

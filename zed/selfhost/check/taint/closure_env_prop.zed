@@ -172,7 +172,11 @@ is_indirect_call_site(b: TaintBuilder, call_eid: ExprId, callee: ExprId) -> bool
   };
   if direct_sel { false } else {
     is_name = match arena_expr(b.ast, callee) { #name(_) -> true, _ -> false };
-    if !is_name { true } else {
+    if !is_name {
+      no_orders = match b.indirect_arg_orders { #none -> true, _ -> false };
+      is_lam = match arena_expr(b.ast, callee) { #lambda(_) -> true, _ -> false };
+      !(no_orders && is_lam)
+    } else {
       match resolved_expr_lookup(b.resolved, callee) {
         #resSingle(def_id) -> match b.resolved.def_kinds.get(def_id.raw) {
           #dkFunc -> false,

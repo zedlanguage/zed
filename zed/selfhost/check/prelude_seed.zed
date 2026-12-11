@@ -2,13 +2,19 @@
 //!
 //! Mirrors: crates/zed-check/src/prelude_seed.rs
 
+import check.prelude_corpus.{lower_corpus_prelude_type};
+
+import check.prelude_seed_ports.{PORT_PRELUDE_FUNCS, seed_port_prelude_sig};
+
+import check.stream_ops_types.{STREAM_PRELUDE_FUNCS};
+
 import check.s5b_core.env.{TypeEnv};
 
 import check.s5b_core.types_base.{FnSig, ParamSig};
 
 import domains.interval.{iv_at_least, iv_from_i64};
 
-import intern.interner.{StringInterner, SymId, interner_intern, interner_resolve};
+import intern.interner.{StringInterner, SymId, interner_get, interner_intern, interner_resolve};
 
 import resolve.lookup.{ResolvedUnit};
 
@@ -16,7 +22,15 @@ import resolve.model.{DefId, DefInfo};
 
 import span.types.{Span, span_synthetic};
 
-import types.arena_ctors.{arena_array, arena_func, arena_int_interval, arena_map, arena_range, arena_set};
+import types.arena_ctors.{
+  arena_array,
+  arena_atom,
+  arena_func,
+  arena_int_interval,
+  arena_map,
+  arena_range,
+  arena_set,
+};
 
 import types.arena_node.{RecordField, TypeArena, TypeId};
 
@@ -31,15 +45,20 @@ prelude_extra_type_names() -> [Utf8String] = [
   "Range",
   "Vec",
   "Seq",
+  "Stream",
+  "ZSet",
   "NaN",
   "IntervalSet",
   "Fixed",
   "UFixed",
   "Quant",
   "Facet",
+  "Origin",
+  "char32",
+  "Lines",
 ];
 
-/// Standard prelude extra function/constructor names seeded for collections and bitwise ops.
+/// Standard prelude extra function/constructor names seeded for collections, AD/symbolic, PMU, and ports.
 prelude_extra_func_names() -> [Utf8String] = [
   "Map",
   "Set",
@@ -58,6 +77,14 @@ prelude_extra_func_names() -> [Utf8String] = [
   "rangeDiff",
   "join3",
   "diff",
+  "jvp",
+  "vjp",
+  "grad",
+  "gradient",
+  "hvp",
+  "derivative",
+  "simplify",
+  "expand",
   "bitXor",
   "bitAnd",
   "bitOr",
@@ -65,7 +92,19 @@ prelude_extra_func_names() -> [Utf8String] = [
   "shr",
   "Facet",
   "flat",
-];
+  "pmu_open",
+  "pmu_start",
+  "pmu_stop_read",
+  "pmu_close",
+  "heap_alloc_bytes",
+  "heap_live_objects",
+  "keypaths",
+  "keypath_shard",
+  "char32",
+  "mix",
+]
+  .concat(STREAM_PRELUDE_FUNCS)
+  .concat(PORT_PRELUDE_FUNCS);
 
 /// Builds the canonical structural record type for prelude `MainArgs` (`design/03-06 §6.4`).
 make_main_args_type(arena: TypeArena, it: StringInterner) -> (TypeArena, StringInterner, TypeId) {
@@ -90,7 +129,8 @@ make_main_args_type(arena: TypeArena, it: StringInterner) -> (TypeArena, StringI
   (rec.arena, it5, rec.id)
 }
 
-/// Lowers prelude named types (`IntervalSet`, `MainArgs`, `Fixed`, `UFixed`, `Quant`, `Facet`).
+/// Lowers prelude named types (`IntervalSet`, `MainArgs`, `Fixed`, `UFixed`, `Quant`, `Facet`, `char32`,
+/// `Lines`).
 lower_prelude_named_type(env: TypeEnv, name: Utf8String, is_user_def: bool) -> TypeId | #none {
   if name == "IntervalSet" { env.interval_set_ty } else if is_user_def { #none } else if name == "MainArgs" {
     env.main_args_ty
@@ -98,6 +138,16 @@ lower_prelude_named_type(env: TypeEnv, name: Utf8String, is_user_def: bool) -> T
     env.arena.f32_ty
   } else if name == "Facet" { env.arena.unit } else { #none }
 }
+
+/// Lowers prelude named types including arena-allocating corpus types (`char32`, `Lines`).
+lower_prelude_named_type_full(env: TypeEnv, name: Utf8String, is_user_def: bool) -> (
+  TypeEnv,
+  TypeId | #none,
+) = if is_user_def { (env, if name == "IntervalSet" then env.interval_set_ty else #none) } else {
+  (a1, corpus_hit) = lower_corpus_prelude_type(env.arena, name);
+  e1 = env with { arena = a1 };
+  match corpus_hit { #none -> (e1, lower_prelude_named_type(e1, name, false)), ty -> (e1, ty) }
+};
 
 /// Builds the helper composite types shared by [seed_prelude_func].
 local prelude_helper_types(env: TypeEnv) -> (
@@ -129,6 +179,54 @@ local prelude_helper_types(env: TypeEnv) -> (
   );
   (r_len.arena, r_nn.id, r_sc.id, r_sb.id, r_nf.id, r_num.id, r_scast.id, r_len.id)
 }
+
+/// Resolves an interned PMU failure atom or falls back to `any_atom`.
+local pmu_atom_ty(a: TypeArena, it: StringInterner, tag: Utf8String) -> (
+  TypeArena,
+  TypeId,
+) = match interner_get(it, tag) {
+  #none -> (a, a.any_atom),
+  sym -> {
+    r = arena_atom(a, sym.raw);
+    (r.arena, r.id)
+  },
+};
+
+/// Seeds PMU, heap, keypath, and Phase-2 port prelude signatures when [name] matches one.
+seed_extended_prelude_sig(arena: TypeArena, it: StringInterner, name: Utf8String) -> (
+  TypeArena,
+  ([TypeId], TypeId) | #none,
+) = if name == "pmu_open" {
+  r_pos = arena_int_interval(arena, iv_at_least(1));
+  (a1, unav) = pmu_atom_ty(r_pos.arena, it, "pmuUnavailable");
+  u = ty_union(a1, [r_pos.id, unav]);
+  (u.arena, ([], u.id))
+} else if name == "pmu_start" || name == "pmu_close" {
+  (a1, unav) = pmu_atom_ty(arena, it, "pmuUnavailable");
+  u = ty_union(a1, [a1.unit, unav]);
+  (u.arena, ([u.arena.int_ty], u.id))
+} else if name == "pmu_stop_read" {
+  r_nn = arena_int_interval(arena, iv_at_least(0));
+  (a1, unav) = pmu_atom_ty(r_nn.arena, it, "pmuUnavailable");
+  (a2, mux) = pmu_atom_ty(a1, it, "pmuMultiplexed");
+  u = ty_union(a2, [r_nn.id, unav, mux]);
+  (u.arena, ([u.arena.int_ty], u.id))
+} else if name == "heap_alloc_bytes" || name == "heap_live_objects" {
+  r_nn = arena_int_interval(arena, iv_at_least(0));
+  (a1, unav) = pmu_atom_ty(r_nn.arena, it, "pmuUnavailable");
+  u = ty_union(a1, [r_nn.id, unav]);
+  (u.arena, ([], u.id))
+} else if name == "keypath_shard" {
+  (arena, ([arena.any, arena.int_ty, arena.int_ty], arena.int_ty))
+} else if name == "keypaths" {
+  r_ar = arena_array(arena, arena.any);
+  r_st = arena_set(r_ar.arena, r_ar.arena.any);
+  r_mp = arena_map(r_st.arena, r_st.arena.any, r_st.arena.any);
+  r_rn = arena_range(r_mp.arena, r_mp.arena.any);
+  r_col = ty_union(r_rn.arena, [r_ar.id, r_st.id, r_mp.id, r_rn.id]);
+  r_out = arena_array(r_col.arena, r_col.arena.str_ty);
+  (r_out.arena, ([r_col.id], r_out.id))
+} else { seed_port_prelude_sig(arena, it, name) };
 
 /// Seeds the lowered [FnSig] and `def_types` entry for a standard prelude function by [name].
 seed_prelude_func(env: TypeEnv, def_id: DefId, sym: SymId, name: Utf8String, span: Span) -> TypeEnv {

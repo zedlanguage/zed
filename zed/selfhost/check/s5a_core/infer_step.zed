@@ -53,7 +53,7 @@ type InferStep = #enterExpr(ExprId, CheckMode)
   | #afterCallCallee(ExprId, ExprId, [CallArg], Span)
   | #afterMethodRecv(ExprId, SymId, [CallArg], Span, Span)
   | #finishCall(ExprId, ExprId | #none, SymId, [(SymId | #none, Span)], bool, Span)
-  | #finishLocalFn(DefId | #none, [TypeId], (TypeId, Span) | #none, TxMark)
+  | #finishLocalFn(DefId | #none, [TypeId], (TypeId, Span) | #none, AstTypeId | #none, TxMark)
   | #finishAnnotated(ExprId);
 
 /// Pops one `TypeId` from [vals], returning [fallback] if empty.

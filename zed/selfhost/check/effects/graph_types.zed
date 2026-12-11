@@ -232,7 +232,8 @@ local is_ext_port_struct_name(name: Utf8String) -> bool = name == "MainArgs"
   || name == "Clock"
   || name == "Random"
   || name == "Store"
-  || name == "Http";
+  || name == "Http"
+  || name == "Pmu";
 
 /// Classifies AST type [ty_id] as external port struct (`true`), pure record (`false`), or unknown (`#none`).
 ///

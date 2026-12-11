@@ -3,7 +3,7 @@
 //! Mirrors: crates/zed-check/src/infer_unit_to.rs
 //!
 //! Widens numeric receiver carrier (`int`, `rat`, `f32`, `f64`) because the rescaled value differs from any
-//! literal refinement; the unit pass attaches the exact [UnitRewrite] program.
+//! literal refinement; the unit pass attaches the exact `UnitRewrite` program.
 
 import check.s5b_core.env.{TypeEnv};
 

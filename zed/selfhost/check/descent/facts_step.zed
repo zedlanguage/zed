@@ -36,6 +36,8 @@ import syntax.ast.expr_ops.{CallArg};
 
 import syntax.ast.ids.{DeclId, ExprId};
 
+import syntax.ast.remap.{remap_child_exprs};
+
 import types.arena_node.{TypeArena, TypeId};
 
 /// Complete per-function body summary produced by one iterative AST traversal.
@@ -419,6 +421,7 @@ step_visit_other(
       if xs.len > 0 then ws.out with { has_heap_alloc = true } else ws.out,
     ),
     #withFacet(wf) -> step_visit_with_facet(ast, it, ws, rest, wf.facet, wf.base, wf.args),
+    #remap(r) -> (push_non_tail_rev(rest, remap_child_exprs(r)), ws.out),
     _ -> (rest, ws.out),
   }
 }

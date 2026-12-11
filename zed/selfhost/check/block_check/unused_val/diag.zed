@@ -81,7 +81,7 @@ struct BinderRecord {
 struct ExprStmtRecord { expr_id: ExprId, stmt_span: Span, expr_span: Span, writes_external: bool }
 
 /// Returns `true` for ASCII whitespace bytes.
-local is_ws(b: int) -> bool = b == 32 || b == 9 || b == 10 || b == 13;
+local is_ws(b: int) -> bool = b is int[9..=10, 13, 32];
 
 /// Skips ASCII whitespace starting at [pos] in [text].
 local skip_ws(text: Utf8String, pos: int) -> int = loop {
@@ -275,7 +275,7 @@ local add_located_binder_repairs(
   loop_updates: ([Span], bool) | #none,
 ) -> DiagDoc {
   ns = span_new(sp.file, sp.start, sp.start);
-  can_expose = !binder.block_has_bare_return && !match binder.kind { #localFn -> true, _ -> false };
+  can_expose = !binder.block_has_bare_return && !(binder.kind is #localFn);
   d2 = if can_expose {
     dot = repair_insert_leading_dot(
       ns,
@@ -339,9 +339,7 @@ emit_unused_binder(
   );
   d1 = set_primary_label(d0, "computed value `" ++ name ++ "` is never read or exposed");
   d_fin = match name_span {
-    #none -> if !binder.writes_external
-      && binder.total_targets == 1
-      && !match binder.kind { #initial(_) -> true, _ -> false } {
+    #none -> if !binder.writes_external && binder.total_targets == 1 && !(binder.kind is #initial(_)) {
       rm = repair_with_safety(
         repair_single(binder.stmt_span, "", "remove unused " ++ kind_label ++ " `" ++ name ++ "`"),
         #behaviorPreserving,

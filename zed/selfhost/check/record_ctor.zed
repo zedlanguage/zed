@@ -187,7 +187,7 @@ local materialize_with_tree(nodes: [(SymId, TempWithNode)], roots: [int]) -> [(S
   }.result
 }
 
-/// Groups flat dotted [FieldUpdate] paths (`c.x = 0, c.y = 1`) into a prefix tree in `O(sum(|path|))`.
+/// Groups flat dotted `FieldUpdate` paths (`c.x = 0, c.y = 1`) into a prefix tree in `O(sum(|path|))`.
 build_with_tree(updates: [FieldUpdate], it: StringInterner) -> WithTreeResult {
   st = loop i {
     initial .ns: [(SymId, TempWithNode)] = [];

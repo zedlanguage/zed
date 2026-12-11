@@ -1,0 +1,282 @@
+//! Static effect and `idempotentWrite` enforcement for EOP combinators (`retry`, `hedge`, `race`, and pure
+//! parallel `&&&` / `|||`, `design/05-09 §§3–4`).
+//!
+//! Mirrors: crates/zed-check/src/effects/idempotent_ops.rs
+
+import check.effects.idempotent.{
+  E_EOP_NON_IDEMPOTENT_COMBINATOR,
+  EopCombinatorKind,
+  eop_combinator_from_name,
+  eop_combinator_label,
+  idemp_reason_label,
+  idemp_summary_pure,
+  idemp_summary_unknown_non_idempotent,
+};
+
+import check.effects.idempotent_compose.{IdempotentWriteSummary};
+
+import check.effects.types.{
+  EffectTable,
+  ExternalEffects,
+  eff_join,
+  et_def_effects,
+  et_def_idempotency_summary,
+  et_expr_effects,
+  et_lambda_effects,
+};
+
+import check.s3_core.env.{ResolvedView, rv_expr_resolution};
+
+import diag.model.{DiagDoc, diag_error, diag_with_note, diag_with_repair};
+
+import diag.repair.{repair_single, repair_with_safety};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import span.types.{Span, span_new, span_synthetic};
+
+import syntax.ast.{AstArena, arena_expr, arena_expr_span};
+
+import syntax.ast.expr_ops.{CallArg};
+
+import syntax.ast.ids.{ExprId};
+
+/// One combinator call or branch target checked by the static EOP effect contract.
+///
+/// ## Fields
+/// - [kind]: Combinator kind (`#retry`, `#hedge`, `#race`, `#purePar`).
+/// - [effects]: Inferred `readsExternal` / `writesExternal` lattice bits.
+/// - [idempotency]: Inferred `IdempotentWriteSummary`.
+/// - [has_idempotency_key]: Whether an explicit `idempotencyKey` witness is supplied.
+/// - [op_name]: Human-readable operation or branch name.
+/// - [span]: Source span of the combinator site.
+struct EopCombinatorSite {
+  kind: EopCombinatorKind,
+  effects: ExternalEffects,
+  idempotency: IdempotentWriteSummary,
+  has_idempotency_key: bool,
+  op_name: Utf8String,
+  span: Span,
+}
+
+/// Formats a boolean value as `"true"` or `"false"` for diagnostics.
+local bool_text(b: bool) -> Utf8String = if b then "true" else "false";
+
+/// Static effect check for `#retry`, `#hedge`, `#race`, and `#purePar` (`design/05-09 §§3–4`).
+///
+/// `#purePar` requires `!readsExternal && !writesExternal`; `#retry`/`#hedge`/`#race` require
+/// `!writesExternal || idempotentWrite` (or `has_idempotency_key`). Violations fail closed with
+/// `E_EOP_NON_IDEMPOTENT_COMBINATOR`.
+///
+/// ## Params
+/// - [site]: Checked combinator target descriptor.
+///
+/// ## Returns
+/// `#ok` when admitted, or `#err(DiagDoc)` on violation.
+check_eop_combinator_idempotency(site: EopCombinatorSite) -> #ok | #err(DiagDoc) {
+  writes = site.effects.writes_external || site.idempotency.writes_external;
+  match site.kind {
+    #purePar -> if !site.effects.reads_external && !writes { #ok } else {
+      msg = "pure parallel `"
+        ++ eop_combinator_label(site.kind)
+        ++ "` requires `!readsExternal && !writesExternal`, got `"
+        ++ site.op_name
+        ++ "` (reads="
+        ++ bool_text(site.effects.reads_external)
+        ++ ", writes="
+        ++ bool_text(writes)
+        ++ ")";
+      note = "pure `&&&`/`|||` forbids external reads/writes even under `@idempotentWrite` (`0 != 1`)";
+      #err(diag_with_note(diag_error(E_EOP_NON_IDEMPOTENT_COMBINATOR, site.span, msg), note))
+    },
+    _ -> if !writes || site.idempotency.idempotent_write || site.has_idempotency_key { #ok } else {
+      at = span_new(site.span.file, site.span.start, site.span.start);
+      msg = "`"
+        ++ eop_combinator_label(site.kind)
+        ++ "` refused on non-idempotent external write `"
+        ++ site.op_name
+        ++ "` (`"
+        ++ idemp_reason_label(site.idempotency.reason)
+        ++ "`)";
+      rep = repair_with_safety(
+        repair_single(at, "@idempotentWrite ", "mark write `@idempotentWrite`"),
+        #localControlOrFallback,
+      );
+      d1 = diag_error(E_EOP_NON_IDEMPOTENT_COMBINATOR, site.span, msg);
+      d2 = diag_with_note(d1, "annotate with `@idempotentWrite` or supply an `idempotencyKey`");
+      #err(diag_with_repair(d2, rep))
+    },
+  }
+}
+
+/// Resolves an EOP combinator thunk expression iteratively, peeling `@annot`, lambdas, and empty blocks.
+local resolve_eop_thunk(
+  ast: AstArena,
+  root: ExprId,
+  resolved: ResolvedView,
+  effects: EffectTable,
+  interner: StringInterner,
+) -> (ExternalEffects, IdempotentWriteSummary, Utf8String) {
+  st = loop {
+    initial cur = root;
+    initial .eff = et_expr_effects(effects, root);
+    initial .res_id: ExprId | #none = #none;
+    initial .lbl = "expr";
+    initial done = false;
+    while !done;
+    match arena_expr(ast, cur) {
+      #annotated(a) -> {
+        eff' = eff_join(eff, et_expr_effects(effects, a.expr));
+        cur' = a.expr;
+      },
+      #lambda(lm) -> {
+        eff' = eff_join(eff_join(eff, et_lambda_effects(effects, cur)), et_expr_effects(effects, lm.body));
+        cur' = lm.body;
+      },
+      #block(blk) -> if blk.stmts.len == 0 {
+        match blk.tail {
+          #none -> {
+            done' = true;
+          },
+          t -> {
+            eff' = eff_join(eff, et_expr_effects(effects, t));
+            cur' = t;
+          },
+        }
+      } else {
+        done' = true;
+      },
+      #name(s) -> {
+        res_id' = cur;
+        lbl' = match interner_resolve(interner, s) { #none -> "op", n -> n };
+        done' = true;
+      },
+      #call(c) -> {
+        res_id' = c.callee;
+        lbl' = match arena_expr(ast, c.callee) {
+          #name(s) -> match interner_resolve(interner, s) { #none -> "call", n -> n },
+          _ -> "call",
+        };
+        done' = true;
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  };
+  res_opt = match st.res_id { #none -> #none, id -> rv_expr_resolution(resolved, id) };
+  match res_opt {
+    #resSingle(d) -> (
+      eff_join(st.eff, et_def_effects(effects, d)),
+      et_def_idempotency_summary(effects, d),
+      st.lbl,
+    ),
+    _ -> if st.eff.writes_external { (st.eff, idemp_summary_unknown_non_idempotent(), st.lbl) } else {
+      (st.eff, idemp_summary_pure(), st.lbl)
+    },
+  }
+}
+
+/// Checks one EOP target expression and appends any `DiagDoc` onto [diags].
+local check_one_eop_target(
+  ast: AstArena,
+  resolved: ResolvedView,
+  effects: EffectTable,
+  interner: StringInterner,
+  kind: EopCombinatorKind,
+  target: ExprId,
+  has_idempotency_key: bool,
+  span: Span,
+  diags: [DiagDoc],
+) -> [DiagDoc] {
+  (eff, sum, op_name) = resolve_eop_thunk(ast, target, resolved, effects, interner);
+  site = EopCombinatorSite(kind:, effects: eff, idempotency: sum, has_idempotency_key:, op_name:, span:);
+  match check_eop_combinator_idempotency(site) { #ok -> diags, #err(d) -> diags.push(d) }
+}
+
+/// Checks whether any call argument in [args] carries label `key` or `idempotencyKey`.
+local args_have_idempotency_key(args: [CallArg], interner: StringInterner) -> bool = loop i {
+  initial .found = false;
+  while i < args.len && !found;
+  a = args[i] else #outOfBounds -> CallArg(label: #none, value: #none, span: span_synthetic());
+  found' = match a.label {
+    #none -> false,
+    s -> match interner_resolve(interner, s) { #none -> false, l -> l == "key" || l == "idempotencyKey" },
+  };
+}.found;
+
+/// Resolves an interned symbol [sym] to an [EopCombinatorKind], if applicable.
+local resolve_eop_kind(sym: SymId, interner: StringInterner) -> EopCombinatorKind
+  | #none = match interner_resolve(interner, sym) { #none -> #none, n -> eop_combinator_from_name(n) };
+
+/// Checks all target operands of one `retry`/`hedge`/`race` call or method call.
+local check_eop_call_targets(
+  ast: AstArena,
+  resolved: ResolvedView,
+  effects: EffectTable,
+  interner: StringInterner,
+  kind: EopCombinatorKind,
+  recv: ExprId | #none,
+  args: [CallArg],
+  span: Span,
+  diags: [DiagDoc],
+) -> [DiagDoc] {
+  hk = args_have_idempotency_key(args, interner);
+  d0 = match recv {
+    #none -> diags,
+    r -> check_one_eop_target(ast, resolved, effects, interner, kind, r, hk, span, diags),
+  };
+  loop i {
+    initial .ds = d0;
+    while i < args.len;
+    a = args[i] else #outOfBounds -> CallArg(label: #none, value: #none, span: span_synthetic());
+    unlabeled = match a.label { #none -> true, _ -> false };
+    if unlabeled {
+      ds' = match a.value {
+        #none -> ds,
+        t -> check_one_eop_target(ast, resolved, effects, interner, kind, t, hk, span, ds),
+      };
+    };
+  }.ds
+}
+
+/// Strictly iterative `$O(|AST|)` check over all `retry`/`hedge`/`race` and `&&&`/`|||` sites in [ast].
+///
+/// ## Params
+/// - [ast]: Owning `AstArena`.
+/// - [resolved]: Unit `ResolvedView`.
+/// - [effects]: Unit `EffectTable`.
+/// - [interner]: Shared `StringInterner`.
+///
+/// ## Returns
+/// Collected `E_EOP_NON_IDEMPOTENT_COMBINATOR` diagnostics.
+check_unit_eop_combinators(
+  ast: AstArena,
+  resolved: ResolvedView,
+  effects: EffectTable,
+  interner: StringInterner,
+) -> [DiagDoc] = loop raw {
+  initial .diags: [DiagDoc] = [];
+  while raw < ast.exprs.len;
+  span = match arena_expr_span(ast, raw) { #none -> span_synthetic(), sp -> sp };
+  diags' = match arena_expr(ast, raw) {
+    #parBool(pb) -> loop j {
+      initial .ds = diags;
+      while j < pb.operands.len;
+      op = pb.operands[j] else #outOfBounds -> 0;
+      ds' = check_one_eop_target(ast, resolved, effects, interner, #purePar, op, false, span, ds);
+    }.ds,
+    #call(c) -> match arena_expr(ast, c.callee) {
+      #name(s) -> match resolve_eop_kind(s, interner) {
+        #none -> diags,
+        k -> check_eop_call_targets(ast, resolved, effects, interner, k, #none, c.args, span, diags),
+      },
+      _ -> diags,
+    },
+    #methodCall(mc) -> match resolve_eop_kind(mc.method, interner) {
+      #none -> diags,
+      k -> check_eop_call_targets(ast, resolved, effects, interner, k, mc.receiver, mc.args, span, diags),
+    },
+    _ -> diags,
+  };
+}.diags;

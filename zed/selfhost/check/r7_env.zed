@@ -1,0 +1,133 @@
+//! Grouped `R7` state containers (`rt-compile`, `user-grammar`, `persist-store`) for `check.env`
+//! (`design/02-02 §7`, `design/03-06 §6.8`, `design/05-02 §3.2`).
+//!
+//! Mirrors: crates/zed-check/src/r7_env.rs
+
+import check.persist_store_wire.types.{StoreOpCall, StoreWireState, store_wire_state_init};
+
+import check.rt_compile_wire.{RtCompileSitePlan};
+
+import check.store_schema.types.{VersionedStoreSchema};
+
+import check.user_grammar_wire.types.{GrammarOpCall, UnitGrammarTable, unit_grammar_table_new};
+
+import intern.interner.{StringInterner, SymId, interner_intern};
+
+import span.types.{Span};
+
+import syntax.ast.ids.{ExprId};
+
+import types.arena_node.{TypeArena, TypeId};
+
+/// Mutable `R7` checking state grouping `rt-compile`, `user-grammar`, and `persist-store`.
+///
+/// ## Fields
+/// - [rt_compile_sites]: Checked `compile(...)` call sites.
+/// - [user_grammars]: Compiled unit-wide embedded PEG user-grammar table.
+/// - [grammar_ops]: Checked per-expression grammar ops.
+/// - [store]: Persistent-store state ([StoreWireState]).
+/// - [syntax_error_sym]: Pre-interned `#syntaxError` symbol.
+/// - [pos_sym]: Pre-interned `pos` field symbol.
+/// - [expected_sym]: Pre-interned `expected` field symbol.
+/// - [none_sym]: Pre-interned `#none` symbol.
+struct R7EnvState {
+  rt_compile_sites: Map(ExprId, RtCompileSitePlan),
+  user_grammars: UnitGrammarTable,
+  grammar_ops: Map(ExprId, GrammarOpCall),
+  store: StoreWireState,
+  syntax_error_sym: SymId,
+  pos_sym: SymId,
+  expected_sym: SymId,
+  none_sym: SymId,
+}
+
+/// Immutable `R7` checking outputs attached to `TypedUnit`.
+///
+/// ## Fields
+/// - [rt_compile_sites]: Checked in-language `compile(...)` call sites.
+/// - [user_grammars]: Compiled unit-wide embedded PEG user-grammar table.
+/// - [grammar_ops]: Checked per-expression grammar operations.
+/// - [store_ops]: Checked per-expression persistent store operations.
+/// - [store_open_schemas]: Literal schemas parsed on `store_open` / `store_migrate`.
+/// - [store_sym_blob]: Encoded `ZST1` column-symbol map bytes.
+struct R7TypedState {
+  rt_compile_sites: Map(ExprId, RtCompileSitePlan),
+  user_grammars: UnitGrammarTable,
+  grammar_ops: Map(ExprId, GrammarOpCall),
+  store_ops: Map(ExprId, StoreOpCall),
+  store_open_schemas: Map(ExprId, VersionedStoreSchema),
+  store_sym_blob: [int],
+}
+
+/// Initializes pre-interned `R7` symbols and atom types on [arena] and [it0].
+///
+/// ## Params
+/// - [arena]: Semantic `TypeArena`.
+/// - [it0]: Active `StringInterner`.
+///
+/// ## Returns
+/// Triple `(updated_arena, updated_interner, R7EnvState)`.
+r7_env_state_init(arena: TypeArena, it0: StringInterner) -> (TypeArena, StringInterner, R7EnvState) {
+  (ar1, it1, store) = store_wire_state_init(arena, it0);
+  (it2, syntax_error_sym) = interner_intern(it1, "syntaxError");
+  (it3, pos_sym) = interner_intern(it2, "pos");
+  (it4, expected_sym) = interner_intern(it3, "expected");
+  (it5, none_sym) = interner_intern(it4, "none");
+  st = R7EnvState(
+    rt_compile_sites: Map(),
+    user_grammars: unit_grammar_table_new(),
+    grammar_ops: Map(),
+    store:,
+    syntax_error_sym:,
+    pos_sym:,
+    expected_sym:,
+    none_sym:,
+  );
+  (ar1, it5, st)
+}
+
+/// Converts mutable [st] into immutable [R7TypedState].
+///
+/// ## Params
+/// - [st]: Completed [R7EnvState].
+///
+/// ## Returns
+/// Immutable [R7TypedState].
+r7_env_into_typed(st: R7EnvState) -> R7TypedState = R7TypedState(
+  rt_compile_sites: st.rt_compile_sites,
+  user_grammars: st.user_grammars,
+  grammar_ops: st.grammar_ops,
+  store_ops: st.store.store_ops,
+  store_open_schemas: st.store.store_open_schemas,
+  store_sym_blob: st.store.store_sym_blob,
+);
+
+/// Returns the 4-tuple of pre-interned `ZUG1` metadata symbols `(syntaxError, pos, expected, none)`.
+///
+/// ## Params
+/// - [st]: Active [R7EnvState].
+///
+/// ## Returns
+/// 4-tuple of `SymId`s.
+r7_env_grammar_meta_syms(st: R7EnvState) -> (SymId, SymId, SymId, SymId) = (
+  st.syntax_error_sym,
+  st.pos_sym,
+  st.expected_sym,
+  st.none_sym,
+);
+
+/// Returns `true` when [span] key `(file, start, end)` is present in [resolved_builtin_spans].
+///
+/// ## Params
+/// - [resolved_builtin_spans]: Set of resolved built-in span keys.
+/// - [span]: Query span.
+///
+/// ## Returns
+/// `true` when resolved by a built-in/grammar/store checker.
+is_resolved_builtin_span(
+  resolved_builtin_spans: Set((int, int, int)),
+  span: Span,
+) -> bool = resolved_builtin_spans.contains((span.file.raw, span.start.raw, span.end.raw));
+
+/// Returns the pre-interned `#none` atom `TypeId` from [st].
+r7_env_none_ty(st: R7EnvState) -> TypeId = st.store.none_ty;

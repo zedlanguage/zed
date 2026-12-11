@@ -181,12 +181,12 @@ local scan_decl_stmt(
             ty = lookup_local_binding_type(env, inputs, sym, dspan);
             scan with { exposed = scan.exposed.push((sym, dspan, ty, true)) }
           },
-          _ -> scan,
+          (#none | (_, false)) -> scan,
         }
       } else { scan };
       primed = match p.target.path[0] {
         #outOfBounds -> false,
-        s -> match primed_base_name(inputs.interner, s) { #none -> false, _ -> true },
+        s -> primed_base_name(inputs.interner, s) is not #none,
       };
       (env, tbl, sc1 with { has_loop_or_stream_effect = sc1.has_loop_or_stream_effect || primed })
     },
@@ -243,12 +243,12 @@ local scan_stmt(env: CheckEnv, tbl: BlockTable, inputs: CheckInputs, sid: StmtId
             ty = lookup_local_binding_type(env, inputs, sym, sspan);
             scan with { exposed = scan.exposed.push((sym, sspan, ty, true)) }
           },
-          _ -> scan,
+          (#none | (_, false)) -> scan,
         }
       } else { scan };
       primed = match p.target.path[0] {
         #outOfBounds -> false,
-        s -> match primed_base_name(inputs.interner, s) { #none -> false, _ -> true },
+        s -> primed_base_name(inputs.interner, s) is not #none,
       };
       (env, tbl, sc1 with { has_loop_or_stream_effect = sc1.has_loop_or_stream_effect || primed })
     },

@@ -259,7 +259,7 @@ store_field_is_subtype(src: StoreFieldType, target: StoreFieldType, arena: TypeA
 /// Returns `true` iff [ft] is legal as a primary key or unique-index key (rejecting `f64` NaN).
 store_field_is_valid_key(ft: StoreFieldType) -> bool = match ft { #sfF64 -> false, _ -> true };
 
-/// Lowers a [StoreFieldType] into its canonical semantic [TypeId] in [arena].
+/// Lowers a [StoreFieldType] into its canonical semantic `TypeId` in [arena].
 store_field_lower_type(ft: StoreFieldType, arena: TypeArena) -> ArenaId = match ft {
   #sfBool -> ArenaId(arena:, id: arena.bool_ty),
   #sfInt -> ArenaId(arena:, id: arena.int_ty),

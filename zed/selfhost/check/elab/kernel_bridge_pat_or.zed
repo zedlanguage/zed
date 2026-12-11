@@ -34,4 +34,4 @@ flatten_or_pat(ast: AstArena, root: PatId) -> [PatId] {
 }
 
 /// Returns `true` when pattern [pid] is a top-level `#or` pattern.
-pat_is_or(ast: AstArena, pid: PatId) -> bool = match arena_pat(ast, pid) { #or(_) -> true, _ -> false };
+pat_is_or(ast: AstArena, pid: PatId) -> bool = arena_pat(ast, pid) is #or(_);

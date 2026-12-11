@@ -179,6 +179,13 @@ local build_known_facet_names() -> Set(Utf8String) {
   }.s
 }
 
+/// Appends [ds] onto [out] in place (`RC=1` safe).
+local push_diags(out: [DiagDoc], ds: [DiagDoc]) -> [DiagDoc] = loop i {
+  initial .acc = out;
+  while i < ds.len;
+  acc' = match ds[i] { #outOfBounds -> acc, d -> acc.push(d) };
+}.acc;
+
 /// Scans top-level bindings `name: Facet(E, V) = Facet(...)` and builds/law-checks each user facet.
 local scan_user_facet_decls(ast: AstArena, top_decls: [DeclId], interner: StringInterner) -> (
   Set(int),
@@ -202,12 +209,13 @@ local scan_user_facet_decls(ast: AstArena, top_decls: [DeclId], interner: String
               match parse_decl_form(ast, interner, sym, tid, b.value, sp) {
                 #err(d) -> (n1, facets, diags.push(d)),
                 #ok(form) -> match build_user_facet(ast, interner, form) {
-                  #err(ds) -> (n1, facets, diags.concat(ds)),
+                  #err(ds) -> (n1, facets, push_diags(diags, ds)),
                   #ok(uf) -> (n1, facets.set(sym.raw, uf), diags),
                 },
               }
             },
-            _ -> (names, facets, diags),
+            #wild -> (names, facets, diags),
+            #outOfBounds -> (names, facets, diags),
           }
         } else { (names, facets, diags) },
       },

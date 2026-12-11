@@ -252,7 +252,7 @@ split_cyclic_struct_fields(
   }.out
 }
 
-/// Lowers an AST type argument [root] into a regularity-tracking [TypeId] in [ar].
+/// Lowers an AST type argument [root] into a regularity-tracking `TypeId` in [ar].
 local lower_reg_arg_ty(ar: TypeArena, ast: AstArena, root: int, param_map: Map(int, int)) -> (
   TypeArena,
   int,

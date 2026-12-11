@@ -150,7 +150,7 @@ local translate_conversions(
         rw: UnitRewrite = #receiver(recv, carrier_ty(types, n), prog);
         out with { rewrites = out.rewrites.set(eid, rw) }
       },
-      _ -> out,
+      (#notFound | #cmp(_, _, _, _) | #bin(_, _) | #units(_) | #call(_)) -> out,
     },
   };
 }.out;
@@ -169,7 +169,7 @@ local translate_comparisons(
     #outOfBounds -> out,
     c -> match sites.get(c.id) {
       #cmp(eid, lhs, rhs, op) -> {
-        cross = match c.plan.strategy { #sameUnit -> false, _ -> true };
+        cross = !(c.plan.strategy is #sameUnit);
         folded = if cross then c.folded_bool else #none;
         match cmp_prog(c.plan, folded, op) {
           #ok(prog_opt) -> match prog_opt {
@@ -185,7 +185,7 @@ local translate_comparisons(
           },
         }
       },
-      _ -> out,
+      (#notFound | #to(_, _) | #bin(_, _) | #units(_) | #call(_)) -> out,
     },
   };
 }.out;
@@ -205,7 +205,7 @@ local translate_point_scales(
       #none -> out,
       prog -> outcome_add_value(out, types, eid, nk, prog),
     },
-    _ -> out,
+    (#notFound | #to(_, _) | #cmp(_, _, _, _) | #units(_) | #call(_)) -> out,
   };
 }.out;
 
@@ -224,7 +224,7 @@ local translate_unit_reads(
       rw: UnitRewrite = #staticVal(types.str_ty, RwProgram(nodes: [#konst(#str(text))]));
       out with { rewrites = out.rewrites.set(eid, rw) }
     },
-    _ -> out,
+    (#notFound | #to(_, _) | #cmp(_, _, _, _) | #bin(_, _) | #call(_)) -> out,
   };
 }.out;
 
@@ -256,7 +256,7 @@ local translate_rescales(
               },
             },
           },
-          _ -> out,
+          (#notFound | #to(_, _) | #cmp(_, _, _, _) | #bin(_, _) | #units(_)) -> out,
         };
         (o1, nth1)
       },

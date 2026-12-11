@@ -21,10 +21,7 @@ import check.s4_core.typed_unit.{typed_def_type};
 
 /// Returns `true` iff [tid] is a 1D `f64` vector `[f64]`.
 local is_f64_vec(arena: TypeArena, tid: TypeId) -> bool = match arena_get(arena, tid) {
-  #array(elem, _) -> match arena_get(arena, elem) {
-    #float(fd) -> match fd.kind { #f64 -> true, _ -> false },
-    _ -> false,
-  },
+  #array(elem, _) -> match arena_get(arena, elem) { #float(fd) -> fd.kind == #f64, _ -> false },
   _ -> false,
 };
 

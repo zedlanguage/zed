@@ -101,7 +101,7 @@ carrier_for_combiner(ty: ZirType, comb: ParFoldCombiner) -> int | #none = match 
 /// Mirrors `crates/zed-check/src/elab/reduce_par_lower.rs::policy_code_for_carrier`.
 policy_code_for_carrier(pol: SurfaceFoldPolicy, carrier: int, comb: ParFoldCombiner) -> int | #none {
   f64_or_empty = carrier == par_fold_carrier_f64() || carrier == par_fold_carrier_auto();
-  is_add = match comb { #add -> true, _ -> false };
+  is_add = comb == #add;
   match pol {
     #default -> par_fold_policy_canonical_tree(),
     #canonicalTree -> par_fold_policy_canonical_tree(),
@@ -173,7 +173,7 @@ extract_coll_elem_ty(arena: TypeArena, root: TypeId) -> TypeId | #none {
         stack' = rest;
       },
       #union(ms) -> {
-        stack' = rest ++ ms;
+        stack' = push_tys_par(rest, ms);
       },
       _ -> {
         stack' = rest;
@@ -183,6 +183,13 @@ extract_coll_elem_ty(arena: TypeArena, root: TypeId) -> TypeId | #none {
   };
   if st.ok then st.found else #none
 }
+
+/// Appends type handles [ms] onto [stack] in place (`RC=1` safe).
+local push_tys_par(stack: [TypeId], ms: [TypeId]) -> [TypeId] = loop i {
+  initial .s = stack;
+  while i < ms.len;
+  s' = match ms[i] { #outOfBounds -> s, t -> s.push(t) };
+}.s;
 
 /// Iteratively returns `true` iff [root] may inhabit atom [target] (or any atom when `#none`).
 ///
@@ -204,7 +211,7 @@ type_matches_atom(arena: TypeArena, root: TypeId, target: SymId | #none) -> bool
         hit' = true;
       },
       #union(ms) -> {
-        stack' = rest ++ ms;
+        stack' = push_tys_par(rest, ms);
       },
       _ -> {
         stack' = rest;

@@ -80,7 +80,10 @@ classify_double_colon_read(attr_name: Utf8String, registry: FacetRegistry) -> Do
     || attr_name == "nfc"
     || attr_name == "nfd"
     || attr_name == "nfkc"
-    || attr_name == "nfkd" { #dcCollectionLevelMeta } else {
+    || attr_name == "nfkd"
+    || attr_name == "keypath"
+    || attr_name == "keypaths"
+    || attr_name == "origin" { #dcCollectionLevelMeta } else {
     has_facet = match facet_registry_get_by_name(registry, attr_name) { #none -> false, _ -> true };
     has_fact = match facet_registry_lookup_lang_fact(registry, attr_name) { #none -> false, _ -> true };
     if has_facet || has_fact then #dcAttachedFact else #none
@@ -128,7 +131,7 @@ validate_callable_introspect_operand(operand: CallableOperand, span: Span) -> #o
   ),
 };
 
-/// Evaluates `f::zir` returning the readable body [RegionId] or a declaration diagnostic.
+/// Evaluates `f::zir` returning the readable body `RegionId` or a declaration diagnostic.
 read_callable_zir(operand: CallableOperand, span: Span) -> #ok(RegionId) | #err(DiagDoc) {
   validate_callable_introspect_operand(operand, span)
 }

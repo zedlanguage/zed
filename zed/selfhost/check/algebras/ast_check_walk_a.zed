@@ -170,7 +170,7 @@ struct ExprEvalCtx {
   vals: [AstBindingType | #none],
 }
 
-/// Binds [sym] to [bty] in [ctx.locals] while recording undo history.
+/// Binds [sym] to [bty] in `ctx.locals` while recording undo history.
 ///
 /// ## Params
 /// - [ctx]: Evaluator context.

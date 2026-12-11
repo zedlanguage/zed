@@ -92,10 +92,12 @@ local advance_else_arms(ctx: ZirLowerer, st: ElseBuildState, work: [LowerStep], 
   [ValueId],
 ) {
   if st.pending_tags.len > 0 {
-    (rest_tags, ptag) = st.pending_tags.pop()
+    ptags = st.pending_tags;
+    st0 = st with { pending_tags = [] };
+    (rest_tags, ptag) = ptags.pop()
       else #empty -> ([], PendingElseTag(tag: SymId(raw: 0), payload_binders: [], body: -1));
-    if st.seen_atoms.contains(ptag.tag.raw) {
-      advance_else_arms(ctx, st with { pending_tags = rest_tags }, work, vals)
+    if st0.seen_atoms.contains(ptag.tag.raw) {
+      advance_else_arms(ctx, st0 with { pending_tags = rest_tags }, work, vals)
     } else {
       specs = [param_spec_new(edge_fact_unknown())];
       (c1, hrid, pvals) = zir_create_region(ctx, #elseHandler, specs);
@@ -104,11 +106,11 @@ local advance_else_arms(ctx: ZirLowerer, st: ElseBuildState, work: [LowerStep], 
         c1 with { cur_region = hrid },
         ptag.payload_binders,
         get_int_or(pvals, 0, 0),
-        st.span,
+        st0.span,
       );
-      next_st = st with {
+      next_st = st0 with {
         pending_tags = rest_tags,
-        seen_atoms = st.seen_atoms.insert(ptag.tag.raw),
+        seen_atoms = st0.seen_atoms.insert(ptag.tag.raw),
         active_handler = (hrid, ptag.tag, mk),
       };
       (c2, work.push(#stepElse(next_st)).push(#enterExpr(ptag.body)), vals)
@@ -199,7 +201,7 @@ local advance_match_arms(ctx: ZirLowerer, st: MatchBuildState, work: [LowerStep]
     st_adv = st with { idx = st.idx + 1 };
     if is_pruned_match_arm(ctx.ast, ctx.typed, arm) {
       advance_match_arms(ctx, st_adv, work, vals)
-    } else if st_adv.idx >= st.arms.len && match arm.guard { #none -> true, _ -> false } {
+    } else if st_adv.idx >= st.arms.len && arm.guard is #none {
       // Final irrefutable / exhaustive arm runs directly in the active else region.
       mk = zir_scope_mark(ctx);
       c1 = bind_pat_value(ctx, arm.pat, st.scrutinee, st.scrutinee_ty, arm.span);

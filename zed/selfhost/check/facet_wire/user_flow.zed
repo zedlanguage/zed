@@ -46,6 +46,23 @@ E_OBLIGATION_UNPROVED: Utf8String = "E_OBLIGATION_UNPROVED";
 /// Obligation site `(value_expr, required_elem, primary_span, may_attach)`.
 local struct ObligSite { val: ExprId, req: int, span: Span, may_attach: bool }
 
+/// Appends [xs] onto [out] in place (`RC=1` safe).
+local push_diags(out: [DiagDoc], xs: [DiagDoc]) -> [DiagDoc] = loop i {
+  initial .acc = out;
+  while i < xs.len;
+  acc' = match xs[i] { #outOfBounds -> acc, d -> acc.push(d) };
+}.acc;
+
+/// Appends rewrite entries [xs] onto [out] in place (`RC=1` safe).
+local push_rws(out: [(ExprId, UnitRewrite)], xs: [(ExprId, UnitRewrite)]) -> [(
+  ExprId,
+  UnitRewrite,
+)] = loop i {
+  initial .acc = out;
+  while i < xs.len;
+  acc' = match xs[i] { #outOfBounds -> acc, r -> acc.push(r) };
+}.acc;
+
 /// Checks every obligation of each `#evidence` and `#semantic` user facet and collects static `x::facet` read
 /// rewrites for all accepted user facets.
 check_user_facet_flow(
@@ -65,7 +82,7 @@ check_user_facet_flow(
       #notFound -> (diags, rws),
       f -> {
         (fd, fr) = run_one_facet_flow(ast, resolved, types, interner, SymId(raw: sym_raw), f);
-        (diags.concat(fd), rws.concat(fr))
+        (push_diags(diags, fd), push_rws(rws, fr))
       },
     };
     diags' = nd;

@@ -49,7 +49,7 @@ effect_site_kind_noun(kind: EffectSiteKind) -> Utf8String = match kind {
 ///
 /// ## Fields
 /// - [span]: Source span of this hop.
-/// - [desc]: Description of the intermediate binding or hop.
+/// - [desc_s]: Description of the intermediate binding or hop.
 struct TraceHop { span: Span, desc_s: Utf8String }
 
 /// Complete conflict report for one side of an unordered operand pair.

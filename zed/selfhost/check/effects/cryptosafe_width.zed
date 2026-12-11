@@ -1,7 +1,7 @@
 //! Static 128-bit integer width verification inside `@cryptosafe` scopes (`design/04-04 §7.3`).
 //!
 //! Secret-dependent `int` operations inside `@cryptosafe` functions or blocks whose magnitude is not
-//! statically proved `< 2^128` fail closed with [E_CRYPTOSAFE_UNBOUNDED_INT]. Strictly iterative `$O(|AST|)`
+//! statically proved `< 2^128` fail closed with `E_CRYPTOSAFE_UNBOUNDED_INT`. Strictly iterative `$O(|AST|)`
 //! post-order bound propagation.
 //!
 //! Mirrors: crates/zed-check/src/effects/cryptosafe_width.rs

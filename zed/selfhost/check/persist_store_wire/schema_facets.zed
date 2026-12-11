@@ -1,0 +1,403 @@
+//! Span-indexed definition lookup and `with store(...)` facet validation for `check.persist_store_wire`
+//! (`design/03-06 §6.8`).
+//!
+//! Mirrors: crates/zed-check/src/persist_store_wire/schema_check.rs
+
+import check.s5b_core.ports_meta.{CodecClass};
+
+import check.store_schema.ast_extract.{extract_store_facet_from_ast};
+
+import check.store_schema.binding.{check_store_binding};
+
+import check.store_schema.types.{ProgramColumnSpec, StoreBindingSpec, StoreColumnSpec, VersionedStoreSchema};
+
+import diag.bag.{DiagBag, diag_bag_push};
+
+import diag.model.{DiagDoc};
+
+import intern.interner.{StringInterner, SymId, interner_intern, interner_resolve};
+
+import resolve.lookup.{ResolvedUnit};
+
+import resolve.model.{DefId};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt};
+
+import syntax.ast.expr.{Expr};
+
+import syntax.ast.expr_ops.{CallArg};
+
+import syntax.ast.ids.{DeclId, ExprId};
+
+import types.arena_node.{TypeArena};
+
+/// Merges two sorted `(Span, DefId)` slices by `(span.start.raw, span.end.raw)`.
+local merge_def_spans(a: [(Span, DefId)], b: [(Span, DefId)]) -> [(Span, DefId)] {
+  def_p = (span_synthetic(), DefId(raw: -1));
+  loop {
+    initial i = 0;
+    initial j = 0;
+    initial .out: [(Span, DefId)] = [];
+    while i < a.len || j < b.len;
+    if i >= a.len {
+      out' = out.push(b[j] else #outOfBounds -> def_p);
+      j' = j + 1;
+    } else if j >= b.len {
+      out' = out.push(a[i] else #outOfBounds -> def_p);
+      i' = i + 1;
+    } else {
+      pa = a[i] else #outOfBounds -> def_p;
+      pb = b[j] else #outOfBounds -> def_p;
+      sa = pa[0];
+      sb = pb[0];
+      le = sa.start.raw < sb.start.raw || sa.start.raw == sb.start.raw && sa.end.raw <= sb.end.raw;
+      if le {
+        out' = out.push(pa);
+        i' = i + 1;
+      } else {
+        out' = out.push(pb);
+        j' = j + 1;
+      };
+    };
+  }.out
+}
+
+/// Iterative `$O(N \log N)` merge sort for `(Span, DefId)` slices.
+local sort_def_spans(xs: [(Span, DefId)]) -> [(Span, DefId)] = if xs.len <= 1 { xs } else {
+  loop {
+    initial width = 1;
+    initial .cur = xs;
+    while width < cur.len;
+    next = loop {
+      initial pos = 0;
+      initial .acc: [(Span, DefId)] = [];
+      while pos < cur.len;
+      mid = min(pos + width, cur.len);
+      hi = min(pos + width * 2, cur.len);
+      acc' = acc.concat(merge_def_spans(cur.slice(pos, mid), cur.slice(mid, hi)));
+      pos' = hi;
+    }.acc;
+    cur' = next;
+    width' = width * 2;
+  }.cur
+};
+
+/// Indexes resolved definitions by `SymId.raw`, sorted by `(start, end)` for `$O(\log B)` lookup.
+///
+/// ## Params
+/// - [resolved]: Resolved compilation unit.
+///
+/// ## Returns
+/// Map `SymId.raw -> sorted [(Span, DefId)]`.
+build_defs_by_name(resolved: ResolvedUnit) -> Map(int, [(Span, DefId)]) {
+  raw = loop i {
+    initial .m: Map(int, [(Span, DefId)]) = Map();
+    while i < resolved.defs.len;
+    m' = match resolved.defs[i] {
+      #outOfBounds -> m,
+      info -> {
+        prev: [(Span, DefId)] = m.get(info.name.raw) else #notFound -> [];
+        m.set(info.name.raw, prev.push((info.span, DefId(raw: i))))
+      },
+    };
+  }.m;
+  ks = raw.keys();
+  loop i {
+    initial .m = raw;
+    while i < ks.len;
+    k = ks[i] else #outOfBounds -> -1;
+    bkt: [(Span, DefId)] = m.get(k) else #notFound -> [];
+    m' = m.set(k, sort_def_spans(bkt));
+  }.m
+}
+
+/// Finds a definition named [name] whose span is contained within [span] in `$O(\log B)` time.
+///
+/// ## Params
+/// - [defs_by_name]: Index built by [build_defs_by_name].
+/// - [name]: Target binder symbol.
+/// - [span]: Enclosing statement span.
+///
+/// ## Returns
+/// Matching `DefId` or `#none`.
+find_def_in_span(defs_by_name: Map(int, [(Span, DefId)]), name: SymId, span: Span) -> DefId
+  | #none = match defs_by_name.get(name.raw) {
+  #notFound -> #none,
+  bucket -> {
+    def_p = (span_synthetic(), DefId(raw: -1));
+    start = loop {
+      initial .lo = 0;
+      initial hi = bucket.len;
+      while lo < hi;
+      mid = lo + (hi - lo) div 2;
+      msp = (bucket[mid] else #outOfBounds -> def_p)[0];
+      if msp.start.raw < span.start.raw {
+        lo' = mid + 1;
+      } else {
+        hi' = mid;
+      };
+    }.lo;
+    loop {
+      initial idx = start;
+      initial .found: DefId | #none = #none;
+      initial done = false;
+      while idx < bucket.len && !done;
+      pr = bucket[idx] else #outOfBounds -> def_p;
+      sp = pr[0];
+      if sp.start.raw > span.end.raw {
+        done' = true;
+      } else if sp.end.raw <= span.end.raw {
+        found' = pr[1];
+        done' = true;
+      } else {
+        idx' = idx + 1;
+      };
+    }.found
+  },
+};
+
+/// Pushes every diagnostic in [ds] onto [bag].
+///
+/// ## Params
+/// - [bag]: Destination `DiagBag`.
+/// - [ds]: Diagnostics slice.
+///
+/// ## Returns
+/// Extended `DiagBag`.
+push_all_diags(bag: DiagBag, ds: [DiagDoc]) -> DiagBag = loop i {
+  initial .b = bag;
+  while i < ds.len;
+  b' = match ds[i] { #outOfBounds -> b, d -> diag_bag_push(b, d) };
+}.b;
+
+/// Pushes child expressions visited when scanning `with store(...)` facets.
+local push_expr_children_for_store(ast: AstArena, expr: Expr, work: [ExprId]) -> [ExprId] = match expr {
+  #block(blk) -> {
+    w0 = match blk.tail { #none -> work, t -> work.push(t) };
+    loop {
+      initial i = blk.stmts.len - 1;
+      initial .w = w0;
+      while i >= 0;
+      sid = blk.stmts[i] else #outOfBounds -> -1;
+      w' = match arena_stmt(ast, sid) {
+        #bind(b) -> w.push(b.value),
+        #expr(e) -> w.push(e),
+        #return(es) -> w.concat(es),
+        #decl(did) -> match arena_decl(ast, did) { #bind(b) -> w.push(b.value), _ -> w },
+        _ -> w,
+      };
+      i' = i - 1;
+    }.w
+  },
+  #if(ix) -> {
+    w1 = work.push(ix.cond).push(ix.then_branch);
+    match ix.else_branch { #none -> w1, eb -> w1.push(eb) }
+  },
+  #withFacet(wf) -> work.push(wf.base),
+  #without(wo) -> work.push(wo.base),
+  #else(ex) -> work.push(ex.expr),
+  #annotated(ax) -> work.push(ax.expr),
+  _ -> work,
+};
+
+/// Returns `true` when [eid]'s `with` chain contains `store(postgres|file|kv(...))`.
+local is_persistent_store_backend_call(ast: AstArena, eid: ExprId, interner: StringInterner) -> bool = loop {
+  initial cur = eid;
+  initial .hit = false;
+  initial done = false;
+  while !done;
+  match arena_expr(ast, cur) {
+    #withFacet(wf) -> {
+      is_st = match interner_resolve(interner, wf.facet) { #none -> false, n -> n == "store" };
+      matched = is_st
+        && wf.args.len > 0
+        && match (wf.args[0]
+          else #outOfBounds -> CallArg(label: #none, value: #none, span: span_synthetic())).value {
+          #none -> false,
+          ae -> match arena_expr(ast, ae) {
+            #call(c) -> match arena_expr(ast, c.callee) {
+              #name(ks) -> match interner_resolve(interner, ks) {
+                "postgres" -> true,
+                "file" -> true,
+                "kv" -> true,
+                _ -> false,
+              },
+              _ -> false,
+            },
+            _ -> false,
+          },
+        };
+      if matched {
+        hit' = true;
+        done' = true;
+      } else {
+        cur' = wf.base;
+      };
+    },
+    _ -> {
+      done' = true;
+    },
+  };
+}.hit;
+
+/// Validates one `with store(...)` facet chain at [eid].
+local validate_single_store_facet(
+  arena: TypeArena,
+  diags: DiagBag,
+  ast: AstArena,
+  eid: ExprId,
+  it0: StringInterner,
+) -> (TypeArena, DiagBag, StringInterner) = if !is_persistent_store_backend_call(ast, eid, it0) {
+  (arena, diags, it0)
+} else {
+  match extract_store_facet_from_ast(ast, eid, it0) {
+    #err(d) -> (arena, diag_bag_push(diags, d), it0),
+    #ok(f_opt) -> match f_opt {
+      #none -> (arena, diags, it0),
+      facet -> {
+        fc: CodecClass | #none = match facet.file_codec_name {
+          #none -> #none,
+          sym -> match interner_resolve(it0, sym) {
+            "cbor" -> #codecBijective,
+            "canonical" -> #codecBijective,
+            "json" -> #codecBijective,
+            "bincode" -> #codecBijective,
+            "utf8Text" -> #codecBijective,
+            "bytes" -> #codecBijective,
+            "lossy" -> #codecLossy,
+            _ -> #codecLossless,
+          },
+        };
+        (it1, id_sym) = interner_intern(it0, "id");
+        (it2, st_sym) = interner_intern(it1, "store");
+        col = StoreColumnSpec(
+          name: id_sym,
+          field_type: #sfInt64,
+          nullable: false,
+          has_default: false,
+          primary_key: true,
+          unique: false,
+          span: facet.span,
+        );
+        pcol = ProgramColumnSpec(name: id_sym, field_type: #sfInt64, nullable: false, span: facet.span);
+        schema = VersionedStoreSchema(
+          name: st_sym,
+          kind: facet.kind,
+          version: 1,
+          schema_artifact: facet.target_path,
+          columns: [col],
+          unique_indexes: [],
+          commit_strength: facet.commit_strength,
+          span: facet.span,
+        );
+        binding = StoreBindingSpec(
+          binding_name: st_sym,
+          schema:,
+          program_columns: [pcol],
+          access_mode: #readWrite,
+          commit_mode: facet.commit_mode,
+          drift_check: facet.drift_check,
+          file_codec: fc,
+          uses_collision_discharge: false,
+          collision_handled: false,
+          span: facet.span,
+        );
+        match check_store_binding(binding, arena, it2) {
+          #ok(tr) -> (tr[0], diags, tr[1]),
+          #err(ds) -> (arena, push_all_diags(diags, ds), it2),
+        }
+      },
+    },
+  }
+};
+
+/// Scans [top_decls] iteratively and validates all `with store(...)` facet chains.
+///
+/// ## Params
+/// - [arena]: Semantic `TypeArena`.
+/// - [diags]: Accumulating `DiagBag`.
+/// - [ast]: Parsed `AstArena`.
+/// - [top_decls]: Top-level declarations.
+/// - [it0]: Active `StringInterner`.
+///
+/// ## Returns
+/// Triple `(updated_arena, updated_diags, updated_interner)`.
+check_with_store_facets(
+  arena: TypeArena,
+  diags: DiagBag,
+  ast: AstArena,
+  top_decls: [DeclId],
+  it0: StringInterner,
+) -> (TypeArena, DiagBag, StringInterner) {
+  w0 = loop i {
+    initial .ws: [ExprId] = [];
+    while i < top_decls.len;
+    did = loop {
+      initial .c = top_decls[i] else #outOfBounds -> -1;
+      initial done = false;
+      while !done;
+      match arena_decl(ast, c) {
+        #annotated(a) -> {
+          c' = a.decl;
+        },
+        _ -> {
+          done' = true;
+        },
+      };
+    }.c;
+    ws' = match arena_decl(ast, did) {
+      #bind(b) -> ws.push(b.value),
+      #expr(e) -> ws.push(e),
+      #function(f) -> ws.push(f.body),
+      #method(m) -> ws.push(m.body),
+      _ -> ws,
+    };
+  }.ws;
+  st = loop {
+    initial work = w0;
+    initial seen: Set(int) = Set();
+    initial .ar = arena;
+    initial .dg = diags;
+    initial .it = it0;
+    while work.len > 0;
+    eid = work[work.len - 1] else #outOfBounds -> -1;
+    rest = work.slice(0, work.len - 1);
+    match arena_expr(ast, eid) {
+      #none -> {
+        work' = rest;
+      },
+      expr -> {
+        (ar2, dg2, it2, seen2) = match expr {
+          #withFacet(_) -> if !seen.contains(eid) {
+            sn = loop {
+              initial cur = eid;
+              initial .s = seen.insert(eid);
+              initial done = false;
+              while !done;
+              match arena_expr(ast, cur) {
+                #withFacet(wf) -> {
+                  s' = s.insert(cur);
+                  cur' = wf.base;
+                },
+                _ -> {
+                  done' = true;
+                },
+              };
+            }.s;
+            (ax, dx, ix) = validate_single_store_facet(ar, dg, ast, eid, it);
+            (ax, dx, ix, sn)
+          } else { (ar, dg, it, seen) },
+          _ -> (ar, dg, it, seen),
+        };
+        ar' = ar2;
+        dg' = dg2;
+        it' = it2;
+        seen' = seen2;
+        work' = push_expr_children_for_store(ast, expr, rest);
+      },
+    };
+  };
+  (st.ar, st.dg, st.it)
+}

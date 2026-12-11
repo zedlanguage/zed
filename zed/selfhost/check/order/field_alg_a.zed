@@ -1,4 +1,4 @@
-//! Canonical interner-independent [KeyExpr] formatting, iterative field-projected algebraic folding
+//! Canonical interner-independent `KeyExpr` formatting, iterative field-projected algebraic folding
 //! (`e.ts div 60`, `-e.score`), field/tuple path type resolution, and length/key-type helpers.
 //!
 //! Mirrors: crates/zed-check/src/order/field_alg.rs
@@ -184,7 +184,7 @@ local canon_piecewise_str(branches: [PieceBranch], coord_label: Utf8String) -> U
   "piecewise(" ++ s1_join_strs(items, ";") ++ ")"
 }
 
-/// Formats a [KeyExpr] into a deterministic, interner-independent canonical string over [coord_label]. Steps
+/// Formats a `KeyExpr` into a deterministic, interner-independent canonical string over [coord_label]. Steps
 /// one `#visit(expr)` item in [canonicalize_key_expr].
 ///
 /// ## Params
@@ -266,7 +266,7 @@ local canon_visit_key_expr(
   _ -> (true, rest, parts),
 };
 
-/// Canonicalizes a [KeyExpr] iteratively into a deterministic string representation.
+/// Canonicalizes a `KeyExpr` iteratively into a deterministic string representation.
 ///
 /// ## Params
 /// - [root]: Algebraic key expression.
@@ -318,13 +318,13 @@ canonicalize_key_expr(root: KeyExpr, coord_label: Utf8String, interner: StringIn
   if run.bad || run.parts.len == 0 { #none } else { run.parts[run.parts.len - 1] else #outOfBounds -> #none }
 }
 
-/// Negates a simple univariate linear/constant [KeyExpr].
+/// Negates a simple univariate linear/constant `KeyExpr`.
 ///
 /// ## Params
 /// - [expr]: Key expression.
 ///
 /// ## Returns
-/// Negated [KeyExpr] or `#none`.
+/// Negated `KeyExpr` or `#none`.
 negate_simple(expr: KeyExpr) -> KeyExpr | #none = match expr {
   #constInt(n) -> #constInt(n: 0 - n),
   #coord(c) -> #intLinear(terms: [IntTerm(coord: c, coeff: -1)], offset: 0),
@@ -340,21 +340,21 @@ negate_simple(expr: KeyExpr) -> KeyExpr | #none = match expr {
   _ -> #none,
 };
 
-/// Constructs a normalized univariate integer linear [KeyExpr].
+/// Constructs a normalized univariate integer linear `KeyExpr`.
 ///
 /// ## Params
 /// - [slope]: Integer slope.
 /// - [offset]: Integer offset.
 ///
 /// ## Returns
-/// Normalized [KeyExpr].
+/// Normalized `KeyExpr`.
 local make_univariate_lin(slope: int, offset: int) -> KeyExpr = if slope == 0 {
   #constInt(n: offset)
 } else if slope == 1 && offset == 0 { #coord(c: 0) } else {
   #intLinear(terms: [IntTerm(coord: 0, coeff: slope)], offset:)
 };
 
-/// Combines two simple univariate [KeyExpr]s under binary operator [op].
+/// Combines two simple univariate `KeyExpr`s under binary operator [op].
 ///
 /// ## Params
 /// - [op]: Surface binary operator.
@@ -362,7 +362,7 @@ local make_univariate_lin(slope: int, offset: int) -> KeyExpr = if slope == 0 {
 /// - [rhs]: Right key expression.
 ///
 /// ## Returns
-/// Combined [KeyExpr] or `#none`.
+/// Combined `KeyExpr` or `#none`.
 combine_simple(op: BinOp, lhs: KeyExpr, rhs: KeyExpr) -> KeyExpr | #none = match op {
   #add -> match (extract_univariate_linear(lhs), extract_univariate_linear(rhs)) {
     (#none, _) -> #none,

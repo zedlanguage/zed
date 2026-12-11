@@ -476,7 +476,7 @@ cost_substitute_lower(e: CostExpr, sub_map: [(SizeVar, CostExpr)]) -> CostExpr =
   }.acc,
 };
 
-/// Projects `(work_lb, work_ub, depth_ub, alloc_bytes_ub)` to ZIR [CostHint] `#workSpan`.
+/// Projects `(work_lb, work_ub, depth_ub, alloc_bytes_ub)` to ZIR `CostHint` `#workSpan`.
 to_zir_cost_hint(
   work_lb: CostExpr,
   work_ub: CostExpr,

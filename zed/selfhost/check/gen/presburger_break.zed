@@ -67,7 +67,7 @@ local eval_leaf_break_cmp(
             bc = extract_const_i64(arena, interner, bound_expr);
             match match_presburger_stop_cmp(ind, false, bound_expr, bc, pos_op, true) {
               #none -> #none,
-              cf -> (cf, match pos_op { #eq -> false, _ -> true }),
+              cf -> (cf, pos_op != #eq),
             }
           },
         },
@@ -156,8 +156,8 @@ local eval_break_pred(
         (c, neg) = peel_not(arena, c0, n0);
         match arena_expr(arena, c) {
           #binary(b) -> {
-            is_or = match b.op { #or -> true, _ -> false };
-            is_and = match b.op { #and -> true, _ -> false };
+            is_or = b.op == #or;
+            is_and = b.op == #and;
             if is_or && !neg || is_and && neg {
               steps' = srest.push(#combOr).push(#eval(b.rhs, neg)).push(#eval(b.lhs, neg));
             } else if is_and && !neg || is_or && neg {
@@ -482,7 +482,7 @@ body_has_return(arena: AstArena, body: ExprId) -> bool {
           initial .h = false;
           while !h && i < blk.stmts.len;
           sid = blk.stmts[i] else #outOfBounds -> 0;
-          h' = match arena_stmt(arena, sid) { #return(_) -> true, _ -> false };
+          h' = arena_stmt(arena, sid) is #return(_);
         }.h;
         if has_r {
           found' = true;

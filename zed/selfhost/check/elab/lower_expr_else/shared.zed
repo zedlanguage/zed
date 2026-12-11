@@ -63,5 +63,5 @@ local extract_atom_payload_binders(ast: AstArena, ordered: [PatId]) -> [(PatId, 
 /// Returns `true` when [arm] has a wildcard or missing failure pattern.
 else_arm_is_default(ast: AstArena, arm: ElseArm) -> bool = match arm.pat {
   #none -> true,
-  pid -> match arena_pat(ast, pid) { #wild -> true, _ -> false },
+  pid -> arena_pat(ast, pid) is #wild,
 };

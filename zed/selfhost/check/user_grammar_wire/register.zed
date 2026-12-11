@@ -1,0 +1,465 @@
+//! AST grammar collection, static verification via `syntax.user_grammar`, and `ZUG1` bytecode registration
+//! (`design/02-02 §7`).
+//!
+//! Mirrors: crates/zed-check/src/user_grammar_wire/register.rs
+
+import check.s5a_core.arr.{s5a_join_strs};
+
+import check.s5a_core.types.{StructInfo};
+
+import check.user_grammar_encode.{encode_zug1};
+
+import check.user_grammar_wire.register_types.{RawGrammarDecl, update_rule_types_pass};
+
+import check.user_grammar_wire.types.{
+  CheckedGrammarRule,
+  E_USER_GRAMMAR_INVALID,
+  UnitGrammarTable,
+  unit_grammar_table_new,
+};
+
+import diag.bag.{DiagBag, diag_bag_push};
+
+import diag.model.{diag_error};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import resolve.lookup.{ResolvedUnit};
+
+import resolve.lookup_tables.{lookup_decl_def};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{AstArena, arena_decl, arena_decl_span, arena_ty};
+
+import syntax.ast.ids as ast_ids;
+
+import syntax.ast.ids.{DeclId};
+
+import syntax.ast.side.{arena_struct_grammar, arena_type_matching_grammar};
+
+import syntax.user_grammar.compile.{compiled_user_grammar_compile_with_report};
+
+import syntax.user_grammar.compile_types.{CompiledUserGrammar};
+
+import syntax.user_grammar.ir.{UserGrammarSpec, spec_sym_str};
+
+import syntax.user_grammar.parse_spec.{parse_user_grammar_spec};
+
+import syntax.user_grammar.verify.{GrammarVerifyReport, verify_user_grammar};
+
+import types.arena_ctors.{arena_atom_payload};
+
+import types.arena_node.{RecordField, TypeArena, TypeId};
+
+import types.arena_ops_inter.{arena_record};
+
+/// Local alias for AST `TypeId`.
+local type AstTypeId = ast_ids.TypeId;
+
+/// Output produced by [register_unit_grammars].
+///
+/// ## Fields
+/// - [arena]: Updated semantic `TypeArena`.
+/// - [table]: Compiled [UnitGrammarTable].
+/// - [struct_defs]: Synthesized grammar struct definitions (`DefId.raw -> StructInfo`).
+/// - [def_types]: Synthesized grammar type alias/struct definition types (`DefId.raw -> TypeId`).
+/// - [diags]: Updated `DiagBag`.
+struct RegisterGrammarsOut {
+  arena: TypeArena,
+  table: UnitGrammarTable,
+  struct_defs: Map(int, StructInfo),
+  def_types: Map(int, TypeId),
+  diags: DiagBag,
+}
+
+/// Extracts single-segment union arm names from an AST `type U = A | B;` expression.
+local extract_union_name_arms(ast: AstArena, tid: AstTypeId) -> [SymId] | #none = match arena_ty(ast, tid) {
+  #or(items) -> if items.len == 0 { #none } else {
+    st = loop i {
+      initial .ns: [SymId] = [];
+      initial .ok = true;
+      while i < items.len && ok;
+      item = items[i] else #outOfBounds -> -1;
+      match arena_ty(ast, item) {
+        #name(path) -> if path.len == 1 {
+          ns' = ns.push(path[0] else #outOfBounds -> SymId(raw: -1));
+        } else {
+          ok' = false;
+        },
+        _ -> {
+          ok' = false;
+        },
+      };
+    };
+    if st.ok then st.ns else #none
+  },
+  #name(path) -> if path.len == 1 then [path[0] else #outOfBounds -> SymId(raw: -1)] else #none,
+  _ -> #none,
+};
+
+/// Transitively closes union type aliases whose arms all name grammar rules.
+local close_grammar_unions(
+  resolved: ResolvedUnit,
+  interner: StringInterner,
+  gnames0: Set(int),
+  out0: [RawGrammarDecl],
+  cands: [(DeclId, SymId, [SymId], Span)],
+) -> [RawGrammarDecl] = if gnames0.len == 0 || cands.len == 0 { out0 } else {
+  empty_syms: [SymId] = [];
+  def_cand = (-1, SymId(raw: -1), empty_syms, span_synthetic());
+  add0 = loop _i {
+    initial .a: [bool] = [];
+    while _i < cands.len;
+    a' = a.push(false);
+  }.a;
+  loop {
+    initial .gnames = gnames0;
+    initial .out = out0;
+    initial added = add0;
+    initial changed = true;
+    while changed;
+    step = loop idx {
+      initial .gn = gnames;
+      initial .o = out;
+      initial .ad = added;
+      initial .chg = false;
+      while idx < cands.len;
+      already = ad[idx] else #outOfBounds -> true;
+      if !already {
+        cand = cands[idx] else #outOfBounds -> def_cand;
+        arms: [SymId] = cand[2];
+        all_in = loop k {
+          initial .ok = true;
+          while k < arms.len && ok;
+          ok' = gn.contains((arms[k] else #outOfBounds -> SymId(raw: -1)).raw);
+        }.ok;
+        if all_in {
+          ad' = if idx < ad.len then (ad.set(idx, true) else #outOfBounds -> []) else ad;
+          gn' = gn.insert(cand[1].raw);
+          tname = match interner_resolve(interner, cand[1]) { #none -> "", s -> s };
+          arm_strs = loop k {
+            initial .ss: [Utf8String] = [];
+            while k < arms.len;
+            ss' = ss.push(
+              match interner_resolve(interner, arms[k] else #outOfBounds -> SymId(raw: -1)) {
+                #none -> "",
+                s -> s,
+              },
+            );
+          }.ss;
+          line = "type " ++ tname ++ " = " ++ s5a_join_strs(arm_strs, " | ") ++ ";";
+          o' = o.push(
+            RawGrammarDecl(
+              name: cand[1],
+              def_id: lookup_decl_def(resolved.tables, cand[0]),
+              src_line: line,
+              span: cand[3],
+            ),
+          );
+          chg' = true;
+        };
+      };
+    };
+    gnames' = step.gn;
+    out' = step.o;
+    added' = step.ad;
+    changed' = step.chg;
+  }.out
+};
+
+/// Collects all `struct Name grammar { ... }`, `type T = Utf8String matching grammar { ... }`, and
+/// grammar-only union aliases across [top_decls].
+local collect_raw_grammar_decls(
+  ast: AstArena,
+  resolved: ResolvedUnit,
+  interner: StringInterner,
+  top_decls: [DeclId],
+) -> [RawGrammarDecl] {
+  p1 = loop i {
+    initial .gnames: Set(int) = Set();
+    initial .out: [RawGrammarDecl] = [];
+    initial .cands: [(DeclId, SymId, [SymId], Span)] = [];
+    while i < top_decls.len;
+    did = loop {
+      initial .c = top_decls[i] else #outOfBounds -> -1;
+      initial done = false;
+      while !done;
+      match arena_decl(ast, c) {
+        #annotated(a) -> {
+          c' = a.decl;
+        },
+        _ -> {
+          done' = true;
+        },
+      };
+    }.c;
+    sp = match arena_decl_span(ast, did) { #none -> span_synthetic(), s -> s };
+    (gn2, o2, c2) = match arena_decl(ast, did) {
+      #struct(sd) -> match arena_struct_grammar(ast, did) {
+        #none -> (gnames, out, cands),
+        body_sym -> {
+          sname = match interner_resolve(interner, sd.name) { #none -> "", s -> s };
+          body = match interner_resolve(interner, body_sym) { #none -> "", s -> s };
+          line = "struct " ++ sname ++ " grammar { " ++ body ++ " }";
+          raw = RawGrammarDecl(
+            name: sd.name,
+            def_id: lookup_decl_def(resolved.tables, did),
+            src_line: line,
+            span: sp,
+          );
+          (gnames.insert(sd.name.raw), out.push(raw), cands)
+        },
+      },
+      #typeAlias(ta) -> match arena_type_matching_grammar(ast, ta.ty) {
+        #none -> match extract_union_name_arms(ast, ta.ty) {
+          #none -> (gnames, out, cands),
+          arms -> (gnames, out, cands.push((did, ta.name, arms, sp))),
+        },
+        body_sym -> {
+          tname = match interner_resolve(interner, ta.name) { #none -> "", s -> s };
+          body = match interner_resolve(interner, body_sym) { #none -> "", s -> s };
+          line = "type " ++ tname ++ " = Utf8String matching grammar { " ++ body ++ " };";
+          raw = RawGrammarDecl(
+            name: ta.name,
+            def_id: lookup_decl_def(resolved.tables, did),
+            src_line: line,
+            span: sp,
+          );
+          (gnames.insert(ta.name.raw), out.push(raw), cands)
+        },
+      },
+      _ -> (gnames, out, cands),
+    };
+    gnames' = gn2;
+    out' = o2;
+    cands' = c2;
+  };
+  close_grammar_unions(resolved, interner, p1.gnames, p1.out, p1.cands)
+}
+
+/// Parses, verifies, compiles, and encodes [combined] grammar text into `(spec, report, zug1_blob)`.
+local build_zug1_blob(
+  combined: Utf8String,
+  meta_syms: (SymId, SymId, SymId, SymId),
+  interner: StringInterner,
+) -> #ok((UserGrammarSpec, GrammarVerifyReport, [int])) | #err(Utf8String) = match parse_user_grammar_spec(
+  combined,
+) {
+  UserGrammarSpec(interner: si, rules: sr, exprs: se, children: sc, facets: sf) -> {
+    spec = UserGrammarSpec(interner: si, rules: sr, exprs: se, children: sc, facets: sf);
+    match verify_user_grammar(spec) {
+      GrammarVerifyReport(
+        mode:,
+        rules:,
+        expr_nullable:,
+        expr_first:,
+        expr_continue:,
+        lr_scc_of_rule:,
+        left_recursive_sccs:,
+        constraints:,
+      ) -> {
+        report = GrammarVerifyReport(
+          mode:,
+          rules:,
+          expr_nullable:,
+          expr_first:,
+          expr_continue:,
+          lr_scc_of_rule:,
+          left_recursive_sccs:,
+          constraints:,
+        );
+        match compiled_user_grammar_compile_with_report(spec, report) {
+          CompiledUserGrammar(
+            mode: _,
+            interner: _,
+            sym_to_rule: _,
+            rules: _,
+            clauses: _,
+            clause_first: _,
+            clause_nullable: _,
+            clause_continue: _,
+            clause_has_rule_ref: _,
+            children: _,
+            lit_bytes: _,
+            binary_items: _,
+            binary_plans: _,
+            constraints: _,
+            use_memo: _,
+          ) -> match encode_zug1(spec, report, interner, meta_syms) {
+            #none -> #err("failed to encode compiled `ZUG1` grammar bytecode"),
+            blob -> #ok((spec, report, blob)),
+          },
+          _ -> #err("embedded grammar compilation failed"),
+        }
+      },
+      _ -> #err("embedded grammar verification failed"),
+    }
+  },
+  _ -> #err("invalid embedded grammar declaration"),
+};
+
+/// Builds the final [UnitGrammarTable] rule array and lookup indices from converged [rt2].
+local build_checked_grammar_table(
+  spec: UserGrammarSpec,
+  report: GrammarVerifyReport,
+  raw_by_name: Map(Utf8String, RawGrammarDecl),
+  rt2: [TypeId],
+  any_ty: TypeId,
+  zug1_blob: [int],
+  syntax_error_ty: TypeId,
+) -> UnitGrammarTable {
+  tbl = loop idx {
+    initial .rules: [CheckedGrammarRule] = [];
+    initial .by_name: Map(int, int) = Map();
+    initial .by_ty: Map(int, int) = Map();
+    while idx < spec.rules.len;
+    (rs2, bn2, bt2) = match spec.rules[idx] {
+      #outOfBounds -> (rules, by_name, by_ty),
+      r -> match raw_by_name.get(spec_sym_str(spec, r.name)) {
+        #notFound -> (rules, by_name, by_ty),
+        raw -> match report.rules[idx] {
+          #outOfBounds -> (rules, by_name, by_ty),
+          info -> {
+            vty = rt2[idx] else #outOfBounds -> any_ty;
+            ent = CheckedGrammarRule(
+              rule_idx: idx,
+              name: raw.name,
+              def_id: raw.def_id,
+              kind: info.kind,
+              mode: report.mode,
+              value_ty: vty,
+              span: raw.span,
+            );
+            (rules.push(ent), by_name.set(raw.name.raw, idx), by_ty.set(vty.raw, idx))
+          },
+        },
+      },
+    };
+    rules' = rs2;
+    by_name' = bn2;
+    by_ty' = bt2;
+  };
+  UnitGrammarTable(zug1_blob:, rules: tbl.rules, by_name: tbl.by_name, by_ty: tbl.by_ty, syntax_error_ty:)
+}
+
+/// Populates [UnitGrammarTable], `StructInfo`, and definition types from a verified grammar compilation.
+local populate_grammar_table(
+  arena: TypeArena,
+  diags: DiagBag,
+  interner: StringInterner,
+  raws: [RawGrammarDecl],
+  spec: UserGrammarSpec,
+  report: GrammarVerifyReport,
+  zug1_blob: [int],
+  meta_syms: (SymId, SymId, SymId, SymId),
+  none_ty: TypeId,
+) -> RegisterGrammarsOut {
+  raw_by_name = loop i {
+    initial .m: Map(Utf8String, RawGrammarDecl) = Map();
+    while i < raws.len;
+    m' = match raws[i] {
+      #outOfBounds -> m,
+      r -> m.set(match interner_resolve(interner, r.name) { #none -> "", s -> s }, r),
+    };
+  }.m;
+  init = loop idx {
+    initial .rtys: [TypeId] = [];
+    initial .ibn: Map(Utf8String, int) = Map();
+    while idx < spec.rules.len;
+    is_tok = match report.rules[idx] { #outOfBounds -> false, info -> info.kind is #token };
+    rtys' = rtys.push(if is_tok then arena.str_ty else arena.any);
+    ibn' = match spec.rules[idx] { #outOfBounds -> ibn, r -> ibn.set(spec_sym_str(spec, r.name), idx) };
+  };
+  (ar1, rt1, sd1, dt1) = update_rule_types_pass(
+    arena,
+    none_ty,
+    interner,
+    spec,
+    report,
+    raw_by_name,
+    init.ibn,
+    init.rtys,
+    Map(),
+    Map(),
+  );
+  (ar2, rt2, sd2, dt2) = update_rule_types_pass(
+    ar1,
+    none_ty,
+    interner,
+    spec,
+    report,
+    raw_by_name,
+    init.ibn,
+    rt1,
+    sd1,
+    dt1,
+  );
+  err_rec = arena_record(
+    ar2,
+    [
+      RecordField(name: meta_syms[1].raw, ty: ar2.int_ty),
+      RecordField(name: meta_syms[2].raw, ty: ar2.str_ty),
+    ],
+  );
+  serr = arena_atom_payload(err_rec.arena, meta_syms[0].raw, err_rec.id);
+  table = build_checked_grammar_table(spec, report, raw_by_name, rt2, serr.arena.any, zug1_blob, serr.id);
+  RegisterGrammarsOut(arena: serr.arena, table:, struct_defs: sd2, def_types: dt2, diags:)
+}
+
+/// Discovers, verifies, compiles, and registers every embedded PEG grammar declaration in [top_decls].
+///
+/// ## Params
+/// - [arena]: Semantic `TypeArena`.
+/// - [diags]: Accumulating `DiagBag`.
+/// - [ast]: Parsed `AstArena`.
+/// - [resolved]: Resolved compilation unit.
+/// - [interner]: Shared `StringInterner`.
+/// - [top_decls]: Top-level declarations.
+/// - [meta_syms]: 4-tuple `(syntax_err_sym, pos_sym, expected_sym, none_sym)`.
+/// - [none_ty]: Pre-interned `#none` atom `TypeId`.
+///
+/// ## Returns
+/// Populated [RegisterGrammarsOut].
+register_unit_grammars(
+  arena: TypeArena,
+  diags: DiagBag,
+  ast: AstArena,
+  resolved: ResolvedUnit,
+  interner: StringInterner,
+  top_decls: [DeclId],
+  meta_syms: (SymId, SymId, SymId, SymId),
+  none_ty: TypeId,
+) -> RegisterGrammarsOut {
+  raws = collect_raw_grammar_decls(ast, resolved, interner, top_decls);
+  if raws.len == 0 {
+    RegisterGrammarsOut(arena:, table: unit_grammar_table_new(), struct_defs: Map(), def_types: Map(), diags:)
+  } else {
+    combined = loop i {
+      initial .s = "";
+      while i < raws.len;
+      s' = match raws[i] { #outOfBounds -> s, r -> s ++ r.src_line ++ "\n" };
+    }.s;
+    first_span = match raws[0] { #outOfBounds -> span_synthetic(), r -> r.span };
+    match build_zug1_blob(combined, meta_syms, interner) {
+      #err(msg) -> RegisterGrammarsOut(
+        arena:,
+        table: unit_grammar_table_new(),
+        struct_defs: Map(),
+        def_types: Map(),
+        diags: diag_bag_push(diags, diag_error(E_USER_GRAMMAR_INVALID, first_span, msg)),
+      ),
+      #ok(tr) -> populate_grammar_table(
+        arena,
+        diags,
+        interner,
+        raws,
+        tr[0],
+        tr[1],
+        tr[2],
+        meta_syms,
+        none_ty,
+      ),
+    }
+  }
+}

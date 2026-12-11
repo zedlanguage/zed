@@ -44,7 +44,7 @@ type ZirNodeKindView = #zkConst
   | #zkLoadParam(int)
   | #zkReturn;
 
-/// Hash-consed introspection view over a [ZirModule] (`design/04-06 §8.2`).
+/// Hash-consed introspection view over a `ZirModule` (`design/04-06 §8.2`).
 struct ZirView {
   module: ZirModule,
   node_digests: [Digest],
@@ -123,13 +123,13 @@ zir_view_kind(view: ZirView, nid: NodeId) -> ZirNodeKindView | #none {
   }
 }
 
-/// Returns the `O(1)` input operand [ValueId] slice of [nid].
+/// Returns the `O(1)` input operand `ValueId` slice of [nid].
 zir_view_operands(view: ZirView, nid: NodeId) -> [ValueId] = match zir_node_inputs(view.module, nid) {
   #none -> [],
   #some(vs) -> vs,
 };
 
-/// Returns the `O(1)` output [ZirType] of [nid]'s primary output value.
+/// Returns the `O(1)` output `ZirType` of [nid]'s primary output value.
 zir_view_value_type(view: ZirView, nid: NodeId) -> ZirType | #none {
   match zir_node_outputs(view.module, nid) {
     #none -> #none,

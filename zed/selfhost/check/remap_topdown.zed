@@ -242,7 +242,7 @@ local finish_level_val(
   }
 }
 
-/// Iteratively computes the filtered type of a nested family under [EmptyLevelPolicy].
+/// Iteratively computes the filtered type of a nested family under `EmptyLevelPolicy`.
 type_empty_level_filter_inner(
   env: TypeEnv,
   empty_dropped_ty: TypeId,

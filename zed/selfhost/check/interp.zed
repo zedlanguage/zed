@@ -27,7 +27,7 @@ import types.arena_ops.{ty_union};
 
 import types.atoms.{extract_atoms, without_atoms};
 
-/// Extracts all hole [ExprId]s in source order from interpolated [parts].
+/// Extracts all hole `ExprId`s in source order from interpolated [parts].
 collect_interp_holes(parts: [StringPart]) -> [ExprId] = loop i {
   initial .out: [ExprId] = [];
   while i < parts.len;

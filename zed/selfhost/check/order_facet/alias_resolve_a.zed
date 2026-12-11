@@ -175,6 +175,8 @@ cap_binder_key(sym: SymId, span: Span) -> Utf8String = s1_int_to_str(sym.raw)
 /// - [extra_exprs]: Extra expressions evaluated under this node.
 /// - [is_value_bind]: `true` for top-level `x = e` value bindings.
 /// - [declared_nonblocking]: `true` when `@nonblocking` or `@stateless`.
+/// - [declared_pure]: `true` when `@pure`.
+/// - [declared_cryptosafe]: `true` when `@cryptosafe`.
 /// - [declared_ret_order]: Declared return `order(...)` facet.
 /// - [direct_nb]: Direct FFI `@nonblocking` / blocking status.
 /// - [direct_caps]: Direct declaration-annotation capability demands.
@@ -191,6 +193,8 @@ struct CapNodeMeta {
   extra_exprs: [ExprId],
   is_value_bind: bool,
   declared_nonblocking: bool,
+  declared_pure: bool,
+  declared_cryptosafe: bool,
   declared_ret_order: OrderLevelFacet,
   direct_nb: NonblockingStatus,
   direct_caps: [(Capability, Span)],
@@ -213,6 +217,8 @@ sentinel_cap_node_meta() -> CapNodeMeta = CapNodeMeta(
   extra_exprs: [],
   is_value_bind: false,
   declared_nonblocking: false,
+  declared_pure: false,
+  declared_cryptosafe: false,
   declared_ret_order: #unordered,
   direct_nb: #nonblocking,
   direct_caps: [],

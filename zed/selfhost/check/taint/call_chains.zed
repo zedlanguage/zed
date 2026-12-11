@@ -145,6 +145,30 @@ param_arg_to_outer(a: ParamFnCallArg) -> OuterParamFnCallArg = OuterParamFnCallA
   taint: a.taint,
 );
 
+/// Seeds an initial [ParamCallChain] entry on `call_eid` inside [call_chains] from a pre-ordered [step].
+///
+/// ## Params
+/// - [call_chains]: Existing call-chain map.
+/// - [call_eid]: Call expression handle.
+/// - [owner_nid]: Optional enclosing outer owner.
+/// - [fn_param_mask]: Parameter mask of callee.
+/// - [field_path]: Field path inside parameter.
+/// - [step]: Slot-ordered `[ParamFnCallArg]` step.
+///
+/// ## Returns
+/// Updated [CallChainMap].
+seed_call_chain_step(
+  call_chains: CallChainMap,
+  call_eid: ExprId,
+  owner_nid: int | #none,
+  fn_param_mask: ParamMask,
+  field_path: [SymId],
+  step: [ParamFnCallArg],
+) -> CallChainMap {
+  chain = ParamCallChain(owner_nid:, fn_param_mask:, field_path:, prior_steps: [step]);
+  call_chains with { expr_chain = call_chains.expr_chain.set(call_eid, chain) }
+}
+
 /// Seeds an initial [ParamCallChain] entry on `call_eid` inside [call_chains].
 ///
 /// ## Params
@@ -166,8 +190,11 @@ seed_call_chain(
   field_path: [SymId],
   arg_count: int,
   arg_vals: [TaintVal],
-) -> CallChainMap {
-  step = build_param_call_args(arg_count, arg_vals);
-  chain = ParamCallChain(owner_nid:, fn_param_mask:, field_path:, prior_steps: [step]);
-  call_chains with { expr_chain = call_chains.expr_chain.set(call_eid, chain) }
-}
+) -> CallChainMap = seed_call_chain_step(
+  call_chains,
+  call_eid,
+  owner_nid,
+  fn_param_mask,
+  field_path,
+  build_param_call_args(arg_count, arg_vals),
+);

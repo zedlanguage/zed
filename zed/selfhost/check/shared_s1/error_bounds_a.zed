@@ -67,7 +67,7 @@ struct FixedCarrierInfo { int_bits: int, frac_bits: int, signed: bool }
 /// - [#fixed]: Fixed-point `Fixed(m, n)` or `UFixed(m, n)`.
 type NumericCarrier = #exact | #f16 | #bf16 | #f32 | #f64 | #fixed(FixedCarrierInfo);
 
-/// Maps a [NumericCarrier] to its `verify.fptaylor` [FpFormat].
+/// Maps a [NumericCarrier] to its `verify.fptaylor` `FpFormat`.
 ///
 /// ## Params
 /// - [c]: Numeric carrier.

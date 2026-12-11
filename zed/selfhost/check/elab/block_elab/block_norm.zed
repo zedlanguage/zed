@@ -55,7 +55,7 @@ normalized_block_raw(stmts: BlockStmtSlice, tail: ExprId | #none) -> NormalizedB
 
 /// Returns `true` when [nb] contains trailing post-value statements or a trailing post-tail expression.
 normalized_block_has_post(nb: NormalizedBlock) -> bool {
-  block_stmt_slice_len(nb.post_stmts) > 0 || match nb.post_tail { #none -> false, _ -> true }
+  block_stmt_slice_len(nb.post_stmts) > 0 || nb.post_tail is not #none
 }
 
 /// Returns `true` when [eid] is a statement-only effect expression (Form 0 block/conditional/loop or builtin

@@ -54,7 +54,7 @@ finish_lambda(table: PrecisionTable, st: EvalState, eid: ExprId, mark: int) -> (
   record_expr_val(t1, st1 with { vals = vs1, return_stack = rs1 }, eid, out_v)
 }
 
-/// Pops [arg_specs.len] values and evaluates a direct function call.
+/// Pops `arg_specs.len` values and evaluates a direct function call.
 ///
 /// ## Params
 /// - [ctx]: Transfer context.
@@ -127,7 +127,7 @@ finish_method_call(
   record_expr_val(t1, st with { vals = rest }, expr_id, res)
 }
 
-/// Joins [count] top values on [st.vals] and records result for [eid].
+/// Joins [count] top values on `st.vals` and records result for [eid].
 ///
 /// ## Params
 /// - [table]: Precision table.

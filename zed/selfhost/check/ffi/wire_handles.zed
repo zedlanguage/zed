@@ -1,0 +1,466 @@
+//! AST-level linear `mustConsume` handle contract and control-flow wiring bridging parsed `@foreign`
+//! declarations into `check.ffi.handles` and `check.ffi.handle_flow` (`R7-03a/c-layout`,
+//! `design/05-06 §§3, 4.1`).
+//!
+//! Mirrors: crates/zed-check/src/ffi/wire_handles.rs
+
+import check.ffi.diag.{FfiViolation};
+
+import check.ffi.handle_flow.{verify_handle_flow};
+
+import check.ffi.handles.{FfiFinalizerSpec, FfiHandleContract, verify_ffi_handle_contract};
+
+import check.ffi.unit_helpers.{ast_type_has_atom};
+
+import check.ffi.wire_handles_flow.{
+  HandleContractTable,
+  build_expr_handle_flow,
+  collect_non_lost_atoms,
+  extract_str_lit,
+  extract_sym_list,
+  unwrap_annots,
+};
+
+import check.ports_consume.{MustConsumeDecl};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{AstArena, arena_decl, arena_decl_span, arena_expr, arena_ty};
+
+import syntax.ast.decl_annot.{Annot};
+
+import syntax.ast.ids as ast_ids;
+
+import syntax.ast.ids.{DeclId, ExprId};
+
+import syntax.ast.side.{arena_type_facets};
+
+import syntax.ast.ty_pat.{ArrowParam, TypeFacet};
+
+/// Local alias for AST `TypeId`.
+local type AstTypeId = ast_ids.TypeId;
+
+/// Extracts a foreign opaque `Ptr(Handle)` or `Fd` handle type from [root].
+local extract_handle_type(
+  ast: AstArena,
+  root: AstTypeId,
+  opaque_spans: Map(int, Span),
+  interner: StringInterner,
+) -> (SymId, AstTypeId) | #none = loop {
+  initial stack: [AstTypeId] = [root];
+  initial .hit: (SymId, AstTypeId) | #none = #none;
+  while stack.len > 0 && hit is #none;
+  tid = stack[stack.len - 1] else #outOfBounds -> -1;
+  rest = stack.slice(0, stack.len - 1);
+  (st2, h2) = match arena_ty(ast, tid) {
+    #or(arms) -> {
+      s1 = loop {
+        initial i = arms.len - 1;
+        initial .s = rest;
+        while i >= 0;
+        s' = s.push(arms[i] else #outOfBounds -> -1);
+        i' = i - 1;
+      }.s;
+      (s1, #none)
+    },
+    #apply(ap) -> {
+      is_ptr = ap.path.len > 0
+        && match interner_resolve(interner, ap.path[ap.path.len - 1] else #outOfBounds -> SymId(raw: -1)) {
+          "Ptr" -> true,
+          _ -> false,
+        };
+      if is_ptr && ap.args.len > 0 {
+        match ap.args[0] {
+          #outOfBounds -> (rest, #none),
+          arg0 -> match arena_ty(ast, arg0.ty) {
+            #name(pp) -> if pp.len > 0 {
+              sym = pp[pp.len - 1] else #outOfBounds -> SymId(raw: -1);
+              if opaque_spans.contains(sym.raw) then (rest, (sym, tid)) else (rest, #none)
+            } else { (rest, #none) },
+            _ -> (rest, #none),
+          },
+        }
+      } else { (rest, #none) }
+    },
+    #name(path) -> if path.len > 0 {
+      sym = path[path.len - 1] else #outOfBounds -> SymId(raw: -1);
+      is_fd = match interner_resolve(interner, sym) { "Fd" -> true, _ -> false };
+      if is_fd then (rest, (sym, tid)) else (rest, #none)
+    } else { (rest, #none) },
+    _ -> (rest, #none),
+  };
+  stack' = st2;
+  hit' = h2;
+}.hit;
+
+/// Collects type facets attached to [root] and [leaf].
+local collect_handle_facets(ast: AstArena, root: AstTypeId, leaf: AstTypeId) -> [TypeFacet] {
+  empty: [TypeFacet] = [];
+  f0: [TypeFacet] = match arena_type_facets(ast, root) { #none -> empty, fs -> fs };
+  if leaf == root { f0 } else { match arena_type_facets(ast, leaf) { #none -> f0, fs -> f0.concat(fs) } }
+}
+
+/// Parses `with mustConsume(by: [...], else: "...")` + optional `with onAbort(fn)` from [facets].
+local parse_type_must_consume(
+  ast: AstArena,
+  facets: [TypeFacet],
+  handle_name: SymId,
+  interner: StringInterner,
+) -> MustConsumeDecl | #none {
+  st = loop i {
+    initial .has_c = false;
+    initial .consumers: [SymId] = [];
+    initial .else_msg = "";
+    initial .on_abort: SymId | #none = #none;
+    initial .has_sp = false;
+    initial .dspan = span_synthetic();
+    while i < facets.len;
+    (hc2, cs2, em2, oa2, hs2, ds2) = match facets[i] {
+      #outOfBounds -> (has_c, consumers, else_msg, on_abort, has_sp, dspan),
+      f -> match interner_resolve(interner, f.facet) {
+        "mustConsume" -> {
+          inn = loop j {
+            initial .hc = has_c;
+            initial .cs = consumers;
+            initial .em = else_msg;
+            while j < f.args.len;
+            (nhc, ncs, nem) = match f.args[j] {
+              #outOfBounds -> (hc, cs, em),
+              arg -> match arg.value {
+                #none -> (hc, cs, em),
+                val -> {
+                  lbl = match arg.label {
+                    #none -> "",
+                    ls -> match interner_resolve(interner, ls) { #none -> "", s -> s },
+                  };
+                  if lbl == "by" {
+                    match extract_sym_list(ast, val) { #none -> (hc, cs, em), xs -> (true, xs, em) }
+                  } else if lbl == "else" {
+                    match extract_str_lit(ast, val, interner) { #none -> (hc, cs, em), s -> (hc, cs, s) }
+                  } else { (hc, cs, em) }
+                },
+              },
+            };
+            hc' = nhc;
+            cs' = ncs;
+            em' = nem;
+          };
+          (inn.hc, inn.cs, inn.em, on_abort, true, f.span)
+        },
+        "onAbort" -> {
+          oa = match f.args[0] {
+            #outOfBounds -> on_abort,
+            a0 -> match a0.value {
+              #none -> on_abort,
+              v -> match arena_expr(ast, v) { #name(sym) -> sym, _ -> on_abort },
+            },
+          };
+          (has_c, consumers, else_msg, oa, has_sp, dspan)
+        },
+        _ -> (has_c, consumers, else_msg, on_abort, has_sp, dspan),
+      },
+    };
+    has_c' = hc2;
+    consumers' = cs2;
+    else_msg' = em2;
+    on_abort' = oa2;
+    has_sp' = hs2;
+    dspan' = ds2;
+  };
+  if !st.has_c || !st.has_sp { #none } else {
+    MustConsumeDecl(
+      resource_tag: handle_name,
+      consumers: st.consumers,
+      else_msg: st.else_msg,
+      on_abort: st.on_abort,
+      decl_span: st.dspan,
+    )
+  }
+}
+
+/// Parses `with release(fn)` from [facets].
+local parse_type_release(ast: AstArena, facets: [TypeFacet], interner: StringInterner) -> SymId
+  | #none = loop i {
+  initial .hit: SymId | #none = #none;
+  while i < facets.len && hit is #none;
+  hit' = match facets[i] {
+    #outOfBounds -> #none,
+    f -> if match interner_resolve(interner, f.facet) { "release" -> true, _ -> false } {
+      match f.args[0] {
+        #outOfBounds -> #none,
+        a0 -> match a0.value {
+          #none -> #none,
+          v -> match arena_expr(ast, v) { #name(sym) -> sym, _ -> #none },
+        },
+      }
+    } else { #none },
+  };
+}.hit;
+
+/// Parses `with consumes([unless: #atom])` from [facets].
+local parse_type_consumes(ast: AstArena, facets: [TypeFacet], interner: StringInterner) -> (
+  bool,
+  SymId | #none,
+) {
+  st = loop i {
+    initial .found = false;
+    initial .unless: SymId | #none = #none;
+    while i < facets.len && !found;
+    (f2, u2) = match facets[i] {
+      #outOfBounds -> (false, #none),
+      f -> if match interner_resolve(interner, f.facet) { "consumes" -> true, _ -> false } {
+        ul = loop j {
+          initial .u: SymId | #none = #none;
+          while j < f.args.len && u is #none;
+          u' = match f.args[j] {
+            #outOfBounds -> #none,
+            arg -> {
+              lbl = match arg.label {
+                #none -> "",
+                ls -> match interner_resolve(interner, ls) { #none -> "", s -> s },
+              };
+              if lbl == "unless" {
+                match arg.value {
+                  #none -> #none,
+                  v -> match arena_expr(ast, v) { #atom(sym) -> sym, _ -> #none },
+                }
+              } else { #none }
+            },
+          };
+        }.u;
+        (true, ul)
+      } else { (false, #none) },
+    };
+    found' = f2;
+    unless' = u2;
+  };
+  (st.found, st.unless)
+}
+
+/// Ensures a contract slot exists for [handle_name] inside [table], returning `(updated_table, idx)`.
+local ensure_contract(table: HandleContractTable, handle_name: SymId, decl_span: Span) -> (
+  HandleContractTable,
+  int,
+) = match table.by_handle_name.get(handle_name.raw) {
+  #notFound -> {
+    idx = table.contracts.len;
+    c = FfiHandleContract(handle_name:, must_consume: #none, release_fn: #none, finalizers: [], decl_span:);
+    t1 = HandleContractTable(
+      contracts: table.contracts.push(c),
+      by_handle_name: table.by_handle_name.set(handle_name.raw, idx),
+      acquirers: table.acquirers,
+      finalizers: table.finalizers,
+    );
+    (t1, idx)
+  },
+  idx -> (table, idx),
+};
+
+/// Scans a foreign signature return type for handle acquisition + `mustConsume`/`release` contracts.
+local scan_foreign_ret_handle(
+  ast: AstArena,
+  fn_name: SymId,
+  ret: AstTypeId,
+  fn_span: Span,
+  opaque_spans: Map(int, Span),
+  interner: StringInterner,
+  table: HandleContractTable,
+) -> HandleContractTable = match extract_handle_type(ast, ret, opaque_spans, interner) {
+  #none -> table,
+  pr -> {
+    (handle_name, handle_tid) = pr;
+    facets = collect_handle_facets(ast, ret, handle_tid);
+    mc = parse_type_must_consume(ast, facets, handle_name, interner);
+    rel = parse_type_release(ast, facets, interner);
+    if mc is #none && rel is #none { table } else {
+      dspan = opaque_spans.get(handle_name.raw) else #notFound -> fn_span;
+      (t1, cidx) = ensure_contract(table, handle_name, dspan);
+      match t1.contracts[cidx] {
+        #outOfBounds -> t1,
+        c0 -> {
+          c1 = FfiHandleContract(
+            handle_name: c0.handle_name,
+            must_consume: match mc { #none -> c0.must_consume, m -> m },
+            release_fn: match rel { #none -> c0.release_fn, r -> r },
+            finalizers: c0.finalizers,
+            decl_span: c0.decl_span,
+          );
+          cs1 = t1.contracts.set(cidx, c1) else #outOfBounds -> t1.contracts;
+          HandleContractTable(
+            contracts: cs1,
+            by_handle_name: t1.by_handle_name,
+            acquirers: t1.acquirers.set(fn_name.raw, cidx),
+            finalizers: t1.finalizers,
+          )
+        },
+      }
+    }
+  },
+};
+
+/// Scans foreign signature parameters for `with consumes(...)` or registered `mustConsume` finalizers.
+local scan_foreign_param_finalizer(
+  ast: AstArena,
+  fn_name: SymId,
+  params: [ArrowParam],
+  ret: AstTypeId,
+  fn_span: Span,
+  opaque_spans: Map(int, Span),
+  interner: StringInterner,
+  table: HandleContractTable,
+) -> HandleContractTable {
+  has_lost = ast_type_has_atom(ast, ret, interner, "lost");
+  fail_atoms = collect_non_lost_atoms(ast, ret, interner);
+  loop i {
+    initial .tbl = table;
+    while i < params.len;
+    tbl' = match params[i] {
+      #outOfBounds -> tbl,
+      p -> match extract_handle_type(ast, p.ty, opaque_spans, interner) {
+        #none -> tbl,
+        pr -> {
+          (hname, htid) = pr;
+          facets = collect_handle_facets(ast, p.ty, htid);
+          (has_cons, unless) = parse_type_consumes(ast, facets, interner);
+          is_reg = match tbl.by_handle_name.get(hname.raw) {
+            #notFound -> false,
+            idx -> match tbl.contracts[idx] {
+              #outOfBounds -> false,
+              c -> match c.must_consume {
+                #none -> false,
+                mc -> loop k {
+                  initial .ok = false;
+                  while k < mc.consumers.len && !ok;
+                  ok' = (mc.consumers[k] else #outOfBounds -> SymId(raw: -1)).raw == fn_name.raw;
+                }.ok,
+              },
+            },
+          };
+          if !has_cons && !is_reg { tbl } else {
+            dspan = opaque_spans.get(hname.raw) else #notFound -> fn_span;
+            (t1, cidx) = ensure_contract(tbl, hname, dspan);
+            spec = FfiFinalizerSpec(
+              name: fn_name,
+              handle_param_consumes: has_cons,
+              consumes_unless: if has_cons then unless else #none,
+              failure_atoms: fail_atoms,
+              has_lost_atom: has_lost,
+              span: fn_span,
+            );
+            match t1.contracts[cidx] {
+              #outOfBounds -> t1,
+              c0 -> {
+                c1 = FfiHandleContract(
+                  handle_name: c0.handle_name,
+                  must_consume: c0.must_consume,
+                  release_fn: c0.release_fn,
+                  finalizers: c0.finalizers.push(spec),
+                  decl_span: c0.decl_span,
+                );
+                cs1 = t1.contracts.set(cidx, c1) else #outOfBounds -> t1.contracts;
+                fin_val: (int, SymId | #none) = (cidx, if has_cons then unless else #none);
+                HandleContractTable(
+                  contracts: cs1,
+                  by_handle_name: t1.by_handle_name,
+                  acquirers: t1.acquirers,
+                  finalizers: t1.finalizers.set(fn_name.raw, fin_val),
+                )
+              },
+            }
+          }
+        },
+      },
+    };
+  }.tbl
+}
+
+/// Returns `true` iff any annotation in [annots] is named `"foreign"`.
+local has_foreign_annot(annots: [Annot], interner: StringInterner) -> bool = loop j {
+  initial .ok = false;
+  while j < annots.len && !ok;
+  ok' = match annots[j] {
+    #outOfBounds -> false,
+    a -> match interner_resolve(interner, a.name) { "foreign" -> true, _ -> false },
+  };
+}.ok;
+
+/// Extracts `@foreign` linear handle contracts and audits both contract validity and per-function handle
+/// lifecycle flows across [top_decls].
+///
+/// ## Params
+/// - [ast]: Parsed `AstArena`.
+/// - [top_decls]: Top-level declarations.
+/// - [interner]: Shared `StringInterner`.
+///
+/// ## Returns
+/// List of detected `FfiViolation`s.
+audit_unit_ffi_handles(ast: AstArena, top_decls: [DeclId], interner: StringInterner) -> [FfiViolation] {
+  opaque_spans = loop i {
+    initial .m: Map(int, Span) = Map();
+    while i < top_decls.len;
+    (annots, inner_id) = unwrap_annots(ast, top_decls[i] else #outOfBounds -> -1);
+    m' = if has_foreign_annot(annots, interner) {
+      match arena_decl(ast, inner_id) {
+        #struct(sd) -> if sd.fields.len == 0 {
+          sp = match arena_decl_span(ast, inner_id) { #none -> span_synthetic(), s -> s };
+          m.set(sd.name.raw, sp)
+        } else { m },
+        _ -> m,
+      }
+    } else { m };
+  }.m;
+  table = loop i {
+    initial .t = HandleContractTable(
+      contracts: [],
+      by_handle_name: Map(),
+      acquirers: Map(),
+      finalizers: Map(),
+    );
+    while i < top_decls.len;
+    (annots, inner_id) = unwrap_annots(ast, top_decls[i] else #outOfBounds -> -1);
+    t' = if !has_foreign_annot(annots, interner) { t } else {
+      match arena_decl(ast, inner_id) {
+        #signature(sg) -> match arena_ty(ast, sg.ty) {
+          #arrow(ar) -> {
+            fsp = match arena_decl_span(ast, inner_id) { #none -> span_synthetic(), s -> s };
+            t1 = scan_foreign_ret_handle(ast, sg.name, ar.ret, fsp, opaque_spans, interner, t);
+            scan_foreign_param_finalizer(ast, sg.name, ar.params, ar.ret, fsp, opaque_spans, interner, t1)
+          },
+          _ -> t,
+        },
+        _ -> t,
+      }
+    };
+  }.t;
+  if table.contracts.len == 0 { [] } else {
+    v1 = loop i {
+      initial .vs: [FfiViolation] = [];
+      while i < table.contracts.len;
+      vs' = match table.contracts[i] {
+        #outOfBounds -> vs,
+        c -> vs.concat(verify_ffi_handle_contract(c, interner)),
+      };
+    }.vs;
+    loop i {
+      initial .vs = v1;
+      while i < top_decls.len;
+      (_, inner_id) = unwrap_annots(ast, top_decls[i] else #outOfBounds -> -1);
+      root_opt: ExprId | #none = match arena_decl(ast, inner_id) {
+        #function(f) -> f.body,
+        #method(md) -> md.body,
+        #expr(eid) -> eid,
+        #bind(b) -> b.value,
+        _ -> #none,
+      };
+      vs' = match root_opt {
+        #none -> vs,
+        eid -> {
+          ops = build_expr_handle_flow(ast, eid, table);
+          if ops.len == 0 then vs else vs.concat(verify_handle_flow(table.contracts, ops, interner))
+        },
+      };
+    }.vs
+  }
+}

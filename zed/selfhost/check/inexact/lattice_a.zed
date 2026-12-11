@@ -201,19 +201,9 @@ precision_level_display(lvl: PrecisionLevel) -> Utf8String = match lvl {
 /// `true` iff `a <= b`.
 precision_le(a: PrecisionLevel, b: PrecisionLevel) -> bool = match a {
   #exact -> true,
-  #ieee -> match b {
-    #exact -> false,
-    _ -> true,
-  },
-  #approx(ba) -> match b {
-    #quantized -> true,
-    #approx(bb) -> approx_bounds_le(ba, bb),
-    _ -> false,
-  },
-  #quantized -> match b {
-    #quantized -> true,
-    _ -> false,
-  },
+  #ieee -> match b { #exact -> false, _ -> true },
+  #approx(ba) -> match b { #quantized -> true, #approx(bb) -> approx_bounds_le(ba, bb), _ -> false },
+  #quantized -> match b { #quantized -> true, _ -> false },
 };
 
 /// Exact equality of two [PrecisionLevel] values.
@@ -241,10 +231,7 @@ precision_join(a: PrecisionLevel, b: PrecisionLevel) -> PrecisionLevel = match a
     #approx(bb) -> #approx(approx_bounds_join(ba, bb)),
     _ -> #approx(ba),
   },
-  #ieee -> match b {
-    #exact -> #ieee,
-    _ -> b,
-  },
+  #ieee -> match b { #exact -> #ieee, _ -> b },
   #exact -> b,
 };
 
@@ -258,10 +245,7 @@ precision_join(a: PrecisionLevel, b: PrecisionLevel) -> PrecisionLevel = match a
 /// Met [PrecisionLevel].
 precision_meet(a: PrecisionLevel, b: PrecisionLevel) -> PrecisionLevel = match a {
   #exact -> #exact,
-  #ieee -> match b {
-    #exact -> #exact,
-    _ -> #ieee,
-  },
+  #ieee -> match b { #exact -> #exact, _ -> #ieee },
   #approx(ba) -> match b {
     #exact -> #exact,
     #ieee -> #ieee,

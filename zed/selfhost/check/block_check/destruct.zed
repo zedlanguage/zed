@@ -181,7 +181,7 @@ finish_bind_stmt(
   val_ty: TypeId,
   stmt_span: Span,
 ) -> CheckEnv {
-  is_hole_val = match arena_expr(inputs.ast, val_expr) { #hole -> true, _ -> false };
+  is_hole_val = arena_expr(inputs.ast, val_expr) is #hole;
   (e1, eff_ty) = match ann_ty {
     #none -> (env, val_ty),
     (exp, _) -> if is_hole_val { (env, exp) } else {

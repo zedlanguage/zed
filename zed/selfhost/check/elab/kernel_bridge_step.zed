@@ -213,28 +213,43 @@ kbind_scope(ctx: KernelLowerer, surface: SymId, synth: SymId) -> KernelLowerer {
   }
 }
 
-/// Rolls `ctx.scope_syms` back to undo depth [mark].
+/// Rolls `ctx.scope_syms` back to undo depth [mark] (`RC=1` safe via steal-and-restore).
 krollback_scope(ctx: KernelLowerer, mark: int) -> KernelLowerer {
+  ss0 = ctx.scope_syms;
+  su0 = ctx.sym_undo;
+  c0 = ctx with { scope_syms = Map(), sym_undo = [] };
   st = loop {
-    initial .ss = ctx.scope_syms;
-    initial .su = ctx.sym_undo;
+    initial .ss = ss0;
+    initial .su = su0;
     while su.len > mark;
     (rest, pair) = su.pop() else #empty -> ([], (-1, #none));
     (k, prev) = pair;
     su' = rest;
     ss' = match prev { #none -> ss.remove(k), old -> ss.set(k, old) };
   };
-  ctx with { scope_syms = st.ss, sym_undo = st.su }
+  c0 with { scope_syms = st.ss, sym_undo = st.su }
 }
 
 /// Pops top `TermId` from [vals].
 pop_term(vals: [TermId]) -> ([TermId], TermId) = vals.pop() else #empty -> ([], TermId(raw: 0));
 
-/// Drains top [count] `TermId`s from [vals] in push order.
+/// Drains top [count] `TermId`s from [vals] in push order (`O(count)`, `RC=1` safe).
 drain_terms(vals: [TermId], count: int) -> ([TermId], [TermId]) {
-  n = vals.len;
-  start = if count >= n then 0 else n - count;
-  (vals.slice(0, start), vals.slice(start, n))
+  k = min(count, vals.len);
+  popped = loop i {
+    initial .cur = vals;
+    initial .rev: [TermId] = [];
+    while i < k;
+    (r, t) = pop_term(cur);
+    cur' = r;
+    rev' = rev.push(t);
+  };
+  out = loop i {
+    initial .acc: [TermId] = [];
+    while i < popped.rev.len;
+    acc' = acc.push(popped.rev[popped.rev.len - 1 - i] else #outOfBounds -> TermId(raw: 0));
+  }.acc;
+  (popped.cur, out)
 }
 
 /// Maps surface `BinOp` to its direct kernel `Prim`, or `#none`.

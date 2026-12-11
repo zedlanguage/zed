@@ -1,0 +1,322 @@
+//! End-to-end `check_unit` integration for `@foreign` / `@export("c")` verification, builtin FFI surface
+//! types (`Ptr(T)`, `isize`, `usize`, `Fd`), `@foreign` callable signature registration, and `@erased` field
+//! span excusal (`R7-03a/c-layout`, `design/05-06 §§1-4, 9`).
+//!
+//! Mirrors: crates/zed-check/src/ffi/wire.rs
+
+import check.ffi.diag.{ffi_violation_to_diag};
+
+import check.ffi.model.{FfiTargetAbi};
+
+import check.ffi.unit.{check_unit_ffi, ffi_report_diagnostics};
+
+import check.ffi.wire_handles.{audit_unit_ffi_handles};
+
+import check.s5a_core.types.{FnSig, ParamSig};
+
+import diag.bag.{DiagBag, diag_bag_push};
+
+import domains.interval.{iv_closed, iv_from_i64};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import resolve.lookup.{ResolvedUnit};
+
+import resolve.lookup_tables.{lookup_decl_def};
+
+import resolve.model.{DefId};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{
+  AstArena,
+  arena_decl,
+  arena_decl_span,
+  arena_expr,
+  arena_expr_span,
+  arena_ty,
+  arena_type_span,
+};
+
+import syntax.ast.expr_ops.{CallArg};
+
+import syntax.ast.ids.{DeclId, ExprId};
+
+import types.arena_ctors.{arena_func, arena_int_interval};
+
+import types.arena_node.{TypeArena, TypeId};
+
+/// Minimum signed 64-bit integer (`-2^63`).
+local I64_MIN = -9223372036854775807 - 1;
+
+/// Maximum signed 64-bit integer (`2^63 - 1`).
+local I64_MAX = 9223372036854775807;
+
+/// Maximum signed 32-bit integer (`2^31 - 1`).
+local I32_MAX = 2147483647;
+
+/// Synthetic parameter name tag offset for unnamed `@foreign` arrow parameters.
+local FOREIGN_ANON_PARAM_BASE = 4026531840;
+
+/// Returns the default compile-host [FfiTargetAbi] (`#sysVAmd64`).
+host_target_abi() -> FfiTargetAbi = #sysVAmd64;
+
+/// Lowers FFI built-in scalar surface names (`isize`, `usize`, `Fd`) into [arena].
+///
+/// ## Params
+/// - [arena]: Semantic `TypeArena`.
+/// - [name]: Surface type identifier.
+///
+/// ## Returns
+/// Pair `(updated_arena, TypeId | #none)`.
+lower_ffi_builtin_type_name(arena: TypeArena, name: Utf8String) -> (TypeArena, TypeId | #none) = if name
+  == "isize" {
+  r = arena_int_interval(arena, iv_from_i64(I64_MIN, I64_MAX));
+  (r.arena, r.id)
+} else if name == "usize" {
+  r = arena_int_interval(arena, iv_closed(#finite(v: 0), #finite(v: 18446744073709551615)));
+  (r.arena, r.id)
+} else if name == "Fd" {
+  r = arena_int_interval(arena, iv_from_i64(0, I32_MAX));
+  (r.arena, r.id)
+} else { (arena, #none) };
+
+/// Canonical runtime representation of `Ptr(T)` as an unboxed 64-bit integer address.
+///
+/// ## Params
+/// - [arena]: Semantic `TypeArena`.
+///
+/// ## Returns
+/// Pair `(updated_arena, ptr_ty)`.
+lower_ffi_ptr_type(arena: TypeArena) -> (TypeArena, TypeId) {
+  r = arena_int_interval(arena, iv_from_i64(I64_MIN, I64_MAX));
+  (r.arena, r.id)
+}
+
+/// Returns `true` iff declaration [did] carries an annotation named [want].
+decl_has_annot(ast: AstArena, did: DeclId, interner: StringInterner, want: Utf8String) -> bool = loop {
+  initial cur = did;
+  initial .hit = false;
+  initial done = false;
+  while !done;
+  match arena_decl(ast, cur) {
+    #annotated(a) -> {
+      found = loop i {
+        initial .ok = false;
+        while i < a.annots.len && !ok;
+        ok' = match a.annots[i] {
+          #outOfBounds -> false,
+          an -> match interner_resolve(interner, an.name) { #none -> false, n -> n == want },
+        };
+      }.ok;
+      if found {
+        hit' = true;
+        done' = true;
+      } else {
+        cur' = a.decl;
+      };
+    },
+    _ -> {
+      done' = true;
+    },
+  };
+}.hit;
+
+/// Output returned by [try_build_foreign_sig].
+///
+/// ## Fields
+/// - [arena]: Updated semantic `TypeArena`.
+/// - [def_id]: Signature `DefId`.
+/// - [fn_ty]: Lowered callable `TypeId`.
+/// - [sig]: Constructed `FnSig`.
+struct RegisteredForeignSig { arena: TypeArena, def_id: DefId, fn_ty: TypeId, sig: FnSig }
+
+/// Attempts to build a callable `FnSig` for an `@foreign(...)` `Decl::Signature` with an arrow type.
+///
+/// ## Params
+/// - [arena]: Semantic `TypeArena`.
+/// - [ast]: Parsed `AstArena`.
+/// - [resolved]: Resolved compilation unit.
+/// - [interner]: Shared `StringInterner`.
+/// - [raw_decl]: Outer annotated declaration handle.
+/// - [inner_decl]: Inner signature declaration handle.
+/// - [lower_ty_fn]: Callback lowering an AST `TypeId` into `(arena, TypeId)`.
+///
+/// ## Returns
+/// [RegisteredForeignSig] or `#none` when not a foreign arrow signature.
+try_build_foreign_sig(
+  arena: TypeArena,
+  ast: AstArena,
+  resolved: ResolvedUnit,
+  interner: StringInterner,
+  raw_decl: DeclId,
+  inner_decl: DeclId,
+  lower_ty_fn: (TypeArena, int) -> (TypeArena, TypeId),
+) -> RegisteredForeignSig | #none = if !decl_has_annot(ast, raw_decl, interner, "foreign") { #none } else {
+  match lookup_decl_def(resolved.tables, inner_decl) {
+    #none -> #none,
+    def_id -> match arena_decl(ast, inner_decl) {
+      #signature(sg) -> match arena_ty(ast, sg.ty) {
+        #arrow(ar) -> {
+          span = match arena_decl_span(ast, inner_decl) { #none -> span_synthetic(), s -> s };
+          ps = loop idx {
+            initial .a = arena;
+            initial .sigs: [ParamSig] = [];
+            initial .tys: [TypeId] = [];
+            while idx < ar.params.len;
+            (a2, s2, t2) = match ar.params[idx] {
+              #outOfBounds -> (a, sigs, tys),
+              p -> {
+                (a1, pty) = lower_ty_fn(a, p.ty);
+                pspan = match arena_type_span(ast, p.ty) { #none -> span, s -> s };
+                pname = match p.name { #none -> SymId(raw: FOREIGN_ANON_PARAM_BASE + idx), nm -> nm };
+                psig = ParamSig(name: pname, ty: pty, has_default: false, span: pspan);
+                (a1, sigs.push(psig), tys.push(pty))
+              },
+            };
+            a' = a2;
+            sigs' = s2;
+            tys' = t2;
+          };
+          (a_ret, ret_ty) = lower_ty_fn(ps.a, ar.ret);
+          ret_span = arena_type_span(ast, ar.ret);
+          fn_r = arena_func(a_ret, ps.tys, ret_ty);
+          fsig = FnSig(
+            def_id:,
+            name: sg.name,
+            params: ps.sigs,
+            ret_ty:,
+            is_method: false,
+            is_prelude: false,
+            span:,
+            ret_span:,
+          );
+          RegisteredForeignSig(arena: fn_r.arena, def_id:, fn_ty: fn_r.id, sig: fsig)
+        },
+        _ -> #none,
+      },
+      _ -> #none,
+    },
+  }
+};
+
+/// Collects validated `@erased(field)` argument spans for excusal from unresolved-name errors.
+local collect_valid_erased_spans(
+  ast: AstArena,
+  top_decls: [DeclId],
+  interner: StringInterner,
+) -> [Span] = loop i {
+  initial .out: [Span] = [];
+  while i < top_decls.len;
+  st = loop {
+    initial .cur = top_decls[i] else #outOfBounds -> -1;
+    initial .eargs: [ExprId] = [];
+    initial done = false;
+    while !done;
+    match arena_decl(ast, cur) {
+      #annotated(a) -> {
+        ea2 = loop j {
+          initial .es = eargs;
+          while j < a.annots.len;
+          es' = match a.annots[j] {
+            #outOfBounds -> es,
+            an -> if match interner_resolve(interner, an.name) { "erased" -> true, _ -> false } {
+              loop k {
+                initial .ek = es;
+                while k < an.args.len;
+                ek' = match an.args[k] {
+                  #outOfBounds -> ek,
+                  arg -> match arg.value { #none -> ek, eid -> ek.push(eid) },
+                };
+              }.ek
+            } else { es },
+          };
+        }.es;
+        eargs' = ea2;
+        cur' = a.decl;
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  };
+  out' = if st.eargs.len == 0 { out } else {
+    match arena_decl(ast, st.cur) {
+      #struct(sd) -> {
+        fnames = loop j {
+          initial .fs: Set(int) = Set();
+          while j < sd.fields.len;
+          fs' = match sd.fields[j] { #outOfBounds -> fs, #typed(tf) -> fs.insert(tf.name.raw), _ -> fs };
+        }.fs;
+        loop j {
+          initial .o = out;
+          while j < st.eargs.len;
+          eid = st.eargs[j] else #outOfBounds -> -1;
+          o' = match arena_expr(ast, eid) {
+            #name(sym) -> if fnames.contains(sym.raw) {
+              match arena_expr_span(ast, eid) { #none -> o, sp -> o.push(sp) }
+            } else { o },
+            _ -> o,
+          };
+        }.o
+      },
+      _ -> out,
+    }
+  };
+}.out;
+
+/// Runs the full `@foreign` / `@export("c")` unit audit and linear handle contract/flow audit, returning
+/// `(updated_diags, excused_erased_spans)`.
+///
+/// ## Params
+/// - [diags]: Accumulating `DiagBag`.
+/// - [ast]: Parsed `AstArena`.
+/// - [top_decls]: Top-level declarations.
+/// - [interner]: Shared `StringInterner`.
+///
+/// ## Returns
+/// Pair `(updated_diags, excused_spans)`.
+wire_check_unit_ffi(diags: DiagBag, ast: AstArena, top_decls: [DeclId], interner: StringInterner) -> (
+  DiagBag,
+  [Span],
+) {
+  has_ffi = loop i {
+    initial .ok = false;
+    while i < top_decls.len && !ok;
+    did = top_decls[i] else #outOfBounds -> -1;
+    ok' = decl_has_annot(ast, did, interner, "foreign") || decl_has_annot(ast, did, interner, "export");
+  }.ok;
+  if !has_ffi { (diags, []) } else {
+    rep = check_unit_ffi(ast, top_decls, interner, host_target_abi());
+    docs1 = ffi_report_diagnostics(rep);
+    d1 = loop i {
+      initial .dg = diags;
+      while i < docs1.len;
+      dg' = match docs1[i] { #outOfBounds -> dg, doc -> diag_bag_push(dg, doc) };
+    }.dg;
+    excused = collect_valid_erased_spans(ast, top_decls, interner);
+    hvs = audit_unit_ffi_handles(ast, top_decls, interner);
+    d2 = loop i {
+      initial .dg = d1;
+      while i < hvs.len;
+      dg' = match hvs[i] { #outOfBounds -> dg, v -> diag_bag_push(dg, ffi_violation_to_diag(v)) };
+    }.dg;
+    (d2, excused)
+  }
+}
+
+/// Extracts a boolean named argument `want: true|false` from [args].
+extract_bool_named_arg(ast: AstArena, args: [CallArg], interner: StringInterner, want: Utf8String) -> bool
+  | #none = loop i {
+  initial .hit: bool | #none = #none;
+  while i < args.len && hit is #none;
+  hit' = match args[i] {
+    #outOfBounds -> #none,
+    a -> match a.label {
+      #none -> #none,
+      ls -> if match interner_resolve(interner, ls) { #none -> false, n -> n == want } {
+        match a.value { #none -> #none, v -> match arena_expr(ast, v) { #bool(b) -> b, _ -> #none } }
+      } else { #none },
+    },
+  };
+}.hit;

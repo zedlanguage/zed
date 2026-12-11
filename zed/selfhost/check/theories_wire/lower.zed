@@ -1,0 +1,438 @@
+//! Strictly iterative AST-to-`TheoryExpr` lowering, automatic `TheoryLawKind` classification, and concrete
+//! model operation inlining (`design/04-01 §8`).
+//!
+//! Mirrors: crates/zed-check/src/theories_wire/lower.rs
+
+import check.lit.{parse_int_lexeme};
+
+import check.theories.expr.{
+  TheoryBinOp,
+  TheoryCall,
+  TheoryExpr,
+  TheoryIf,
+  TheoryUnOp,
+  theory_atom_lit,
+  theory_binary,
+  theory_bool_lit,
+  theory_int_lit,
+  theory_unary,
+  theory_var,
+};
+
+import check.theories.model.{LawIdentityInfo, TheoryLawKind};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import span.types.{span_synthetic};
+
+import syntax.ast.{AstArena, arena_expr};
+
+import syntax.ast.expr_ops.{BinOp, CallArg};
+
+import syntax.ast.ids.{ExprId};
+
+/// Worklist step for iterative AST-to-`TheoryExpr` lowering.
+local type AstLowerStep = #visit(ExprId)
+  | #unary(TheoryUnOp)
+  | #binary(TheoryBinOp)
+  | #call(SymId, int)
+  | #tuple(int)
+  | #ifExpr;
+
+/// Maps surface AST `BinOp` to `TheoryBinOp | #none`.
+local map_bin_op(op: BinOp) -> TheoryBinOp | #none = match op {
+  #add -> #add,
+  #sub -> #sub,
+  #mul -> #mul,
+  #intDiv -> #divEuclid,
+  #mod -> #modEuclid,
+  #eq -> #eq,
+  #ne -> #ne,
+  #lt -> #lt,
+  #le -> #le,
+  #gt -> #gt,
+  #ge -> #ge,
+  #and -> #and,
+  #or -> #or,
+  _ -> #none,
+};
+
+/// Pops one `TheoryExpr` from [out], returning `(rest, elem)`.
+local pop_te(out: [TheoryExpr]) -> ([TheoryExpr], TheoryExpr) = if out.len == 0 {
+  ([], theory_bool_lit(false))
+} else { (out.slice(0, out.len - 1), out[out.len - 1] else #outOfBounds -> theory_bool_lit(false)) };
+
+/// Pops trailing [len] items from [out], returning `(prefix, popped)`.
+local pop_te_many(out: [TheoryExpr], len: int) -> ([TheoryExpr], [TheoryExpr]) {
+  start = max(0, out.len - len);
+  (out.slice(0, start), out.slice(start, out.len))
+}
+
+/// Pushes a `#call` expression onto the AST lowering worklist, returning `#none` on unsupported callee/arg.
+local push_ast_call(ast: AstArena, callee: ExprId, args: [CallArg], stack: [AstLowerStep]) -> [AstLowerStep]
+  | #none = match arena_expr(ast, callee) {
+  #name(fn_sym) -> {
+    res = loop {
+      initial i = args.len - 1;
+      initial .s = stack.push(#call(fn_sym, args.len));
+      initial .ok = true;
+      while i >= 0 && ok;
+      a = args[i] else #outOfBounds -> CallArg(label: #none, value: #none, span: span_synthetic());
+      match a.value {
+        #none -> {
+          ok' = false;
+        },
+        v -> {
+          s' = s.push(#visit(v));
+        },
+      };
+      i' = i - 1;
+    };
+    if res.ok then res.s else #none
+  },
+  _ -> #none,
+};
+
+/// Visits one AST expression handle [eid] during iterative `TheoryExpr` lowering.
+local visit_ast_expr(
+  ast: AstArena,
+  eid: ExprId,
+  zero_arity_ops: Set(int),
+  interner: StringInterner,
+  stack: [AstLowerStep],
+  out: [TheoryExpr],
+) -> ([AstLowerStep], [TheoryExpr]) | #none = match arena_expr(ast, eid) {
+  #none -> #none,
+  #annotated(a) -> (stack.push(#visit(a.expr)), out),
+  #block(blk) -> if blk.stmts.len == 0 {
+    match blk.tail { #none -> #none, t -> (stack.push(#visit(t)), out) }
+  } else { #none },
+  #bool(b) -> (stack, out.push(theory_bool_lit(b))),
+  #int(sym) -> match interner_resolve(interner, sym) {
+    #none -> #none,
+    raw -> match parse_int_lexeme(raw, false) { #none -> #none, v -> (stack, out.push(theory_int_lit(v))) },
+  },
+  #atom(a) -> (stack, out.push(theory_atom_lit(a))),
+  #name(s) -> if zero_arity_ops.contains(s.raw) {
+    (stack, out.push(#call(TheoryCall(func: s, args: []))))
+  } else { (stack, out.push(theory_var(s))) },
+  #unary(u) -> {
+    uop: TheoryUnOp = match u.op { #neg -> #neg, #not -> #not };
+    (stack.push(#unary(uop)).push(#visit(u.operand)), out)
+  },
+  #binary(b) -> match map_bin_op(b.op) {
+    #none -> #none,
+    op -> (stack.push(#binary(op)).push(#visit(b.rhs)).push(#visit(b.lhs)), out),
+  },
+  #methodCall(mc) -> {
+    is_imp = match interner_resolve(interner, mc.method) { #none -> false, n -> n == "implies" };
+    if is_imp && mc.args.len == 1 {
+      a0 = mc.args[0] else #outOfBounds -> CallArg(label: #none, value: #none, span: span_synthetic());
+      match a0.value {
+        #none -> #none,
+        v -> (stack.push(#binary(#implies)).push(#visit(v)).push(#visit(mc.receiver)), out),
+      }
+    } else { #none }
+  },
+  #call(c) -> match push_ast_call(ast, c.callee, c.args, stack) { #none -> #none, s2 -> (s2, out) },
+  #tuple(items) -> {
+    s2 = loop {
+      initial i = items.len - 1;
+      initial .s = stack.push(#tuple(items.len));
+      while i >= 0;
+      s' = s.push(#visit(items[i] else #outOfBounds -> -1));
+      i' = i - 1;
+    }.s;
+    (s2, out)
+  },
+  #if(ix) -> match ix.else_branch {
+    #none -> #none,
+    eb -> (stack.push(#ifExpr).push(#visit(eb)).push(#visit(ix.then_branch)).push(#visit(ix.cond)), out),
+  },
+  _ -> #none,
+};
+
+/// Strictly iterative lowering of surface AST expression [root] into `TheoryExpr | #none`.
+///
+/// Any variable referencing a 0-arity theory constant in [zero_arity_ops] is normalized to a 0-arg call.
+///
+/// ## Params
+/// - [ast]: Parsed `AstArena`.
+/// - [root]: Root expression handle.
+/// - [zero_arity_ops]: Set of 0-arity theory constant `SymId.raw` handles.
+/// - [interner]: Shared `StringInterner`.
+///
+/// ## Returns
+/// Lowered `TheoryExpr` or `#none` when outside theory IR.
+ast_expr_to_theory_expr(
+  ast: AstArena,
+  root: ExprId,
+  zero_arity_ops: Set(int),
+  interner: StringInterner,
+) -> TheoryExpr | #none {
+  st = loop {
+    initial stack: [AstLowerStep] = [#visit(root)];
+    initial .out: [TheoryExpr] = [];
+    initial .ok = true;
+    while stack.len > 0 && ok;
+    step = stack[stack.len - 1] else #outOfBounds -> #ifExpr;
+    rest = stack.slice(0, stack.len - 1);
+    match step {
+      #visit(eid) -> match visit_ast_expr(ast, eid, zero_arity_ops, interner, rest, out) {
+        #none -> {
+          ok' = false;
+        },
+        pr -> {
+          stack' = pr[0];
+          out' = pr[1];
+        },
+      },
+      #unary(op) -> {
+        (o1, arg) = pop_te(out);
+        stack' = rest;
+        out' = o1.push(theory_unary(op, arg));
+      },
+      #binary(op) -> {
+        (o1, rhs) = pop_te(out);
+        (o2, lhs) = pop_te(o1);
+        stack' = rest;
+        out' = o2.push(theory_binary(op, lhs, rhs));
+      },
+      #call(func, len) -> {
+        (o1, args) = pop_te_many(out, len);
+        stack' = rest;
+        out' = o1.push(#call(TheoryCall(func:, args:)));
+      },
+      #tuple(len) -> {
+        (o1, elems) = pop_te_many(out, len);
+        stack' = rest;
+        out' = o1.push(#tuple(elems));
+      },
+      #ifExpr -> {
+        (o1, eb) = pop_te(out);
+        (o2, tb) = pop_te(o1);
+        (o3, cond) = pop_te(o2);
+        stack' = rest;
+        out' = o3.push(#ifExpr(TheoryIf(cond:, then_branch: tb, else_branch: eb)));
+      },
+    };
+  };
+  if !st.ok || st.out.len == 0 { #none } else { st.out[st.out.len - 1] else #outOfBounds -> #none }
+}
+
+/// Peels leading `P => Q` premises iteratively from a lowered law expression [expr].
+///
+/// ## Params
+/// - [expr]: Lowered law proposition.
+///
+/// ## Returns
+/// Pair `(premises, conclusion)`.
+peel_implication_premises(expr: TheoryExpr) -> ([TheoryExpr], TheoryExpr) {
+  st = loop {
+    initial .cur = expr;
+    initial .ps: [TheoryExpr] = [];
+    initial done = false;
+    while !done;
+    match cur {
+      #binary(b) -> if b.op is #implies {
+        ps' = ps.push(b.lhs);
+        cur' = b.rhs;
+      } else {
+        done' = true;
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  };
+  (st.ps, st.cur)
+}
+
+/// Extracts `(op, arg0, arg1)` from a binary `TheoryExpr` call.
+local as_bin_call(e: TheoryExpr) -> (SymId, TheoryExpr, TheoryExpr) | #none = match e {
+  #call(c) -> if c.args.len == 2 {
+    a0 = c.args[0] else #outOfBounds -> theory_bool_lit(false);
+    a1 = c.args[1] else #outOfBounds -> theory_bool_lit(false);
+    (c.func, a0, a1)
+  } else { #none },
+  _ -> #none,
+};
+
+/// Returns `sym` when [e] is a bound variable present in [binders].
+local as_bvar(e: TheoryExpr, binders: [SymId]) -> SymId | #none = match e {
+  #var(s) -> {
+    hit = loop i {
+      initial .found = false;
+      while i < binders.len && !found;
+      if (binders[i] else #outOfBounds -> SymId(raw: -1)).raw == s.raw {
+        found' = true;
+      };
+    }.found;
+    if hit then s else #none
+  },
+  _ -> #none,
+};
+
+/// Returns `func` when [e] is a 0-arity constant op call.
+local as_const_op(e: TheoryExpr) -> SymId | #none = match e {
+  #call(c) -> if c.args.len == 0 then c.func else #none,
+  _ -> #none,
+};
+
+/// Detects `op(op(a, b), c) == op(a, op(b, c))` associativity.
+local detect_assoc(l: TheoryExpr, r: TheoryExpr, binders: [SymId]) -> SymId | #none = match as_bin_call(l) {
+  #none -> #none,
+  t1 -> match as_bin_call(t1[1]) {
+    #none -> #none,
+    t2 -> match as_bin_call(r) {
+      #none -> #none,
+      t3 -> match as_bin_call(t3[2]) {
+        #none -> #none,
+        t4 -> if t1[0].raw != t2[0].raw || t1[0].raw != t3[0].raw || t1[0].raw != t4[0].raw { #none } else {
+          match as_bvar(t2[1], binders) {
+            #none -> #none,
+            a -> match as_bvar(t2[2], binders) {
+              #none -> #none,
+              b -> match as_bvar(t1[2], binders) {
+                #none -> #none,
+                c -> {
+                  distinct = a.raw != b.raw && b.raw != c.raw && a.raw != c.raw;
+                  ok_r = match as_bvar(t3[1], binders) {
+                    #none -> false,
+                    ra -> match as_bvar(t4[1], binders) {
+                      #none -> false,
+                      rb -> match as_bvar(t4[2], binders) {
+                        #none -> false,
+                        rc -> ra.raw == a.raw && rb.raw == b.raw && rc.raw == c.raw,
+                      },
+                    },
+                  };
+                  if distinct && ok_r then t1[0] else #none
+                },
+              },
+            },
+          }
+        },
+      },
+    },
+  },
+};
+
+/// Detects `op(a, b) == op(b, a)` commutativity.
+local detect_comm(l: TheoryExpr, r: TheoryExpr, binders: [SymId]) -> SymId | #none = match as_bin_call(l) {
+  #none -> #none,
+  t1 -> match as_bin_call(r) {
+    #none -> #none,
+    t2 -> if t1[0].raw != t2[0].raw { #none } else {
+      match as_bvar(t1[1], binders) {
+        #none -> #none,
+        a -> match as_bvar(t1[2], binders) {
+          #none -> #none,
+          b -> {
+            ok_r = match as_bvar(t2[1], binders) {
+              #none -> false,
+              rb -> match as_bvar(t2[2], binders) {
+                #none -> false,
+                ra -> rb.raw == b.raw && ra.raw == a.raw,
+              },
+            };
+            if a.raw != b.raw && ok_r then t1[0] else #none
+          },
+        },
+      }
+    },
+  },
+};
+
+/// Detects `op(id, a) == a` or `op(a, id) == a` identity law.
+local detect_identity(l: TheoryExpr, r: TheoryExpr, binders: [SymId]) -> (SymId, SymId)
+  | #none = match as_bvar(r, binders) {
+  #none -> #none,
+  a -> match as_bin_call(l) {
+    #none -> #none,
+    t -> {
+      left_hit: (SymId, SymId) | #none = match as_const_op(t[1]) {
+        #none -> #none,
+        id_s -> match as_bvar(t[2], binders) {
+          #none -> #none,
+          b_s -> if b_s.raw == a.raw then (t[0], id_s) else #none,
+        },
+      };
+      match left_hit {
+        #none -> match as_const_op(t[2]) {
+          #none -> #none,
+          id2 -> match as_bvar(t[1], binders) {
+            #none -> #none,
+            b2 -> if b2.raw == a.raw then (t[0], id2) else #none,
+          },
+        },
+        hit -> hit,
+      }
+    },
+  },
+};
+
+/// Detects `op(a, a) == a` idempotence.
+local detect_idemp(l: TheoryExpr, r: TheoryExpr, binders: [SymId]) -> SymId | #none = match as_bvar(
+  r,
+  binders,
+) {
+  #none -> #none,
+  a -> match as_bin_call(l) {
+    #none -> #none,
+    t -> match as_bvar(t[1], binders) {
+      #none -> #none,
+      x -> match as_bvar(t[2], binders) {
+        #none -> #none,
+        y -> if x.raw == a.raw && y.raw == a.raw then t[0] else #none,
+      },
+    },
+  },
+};
+
+/// Structurally classifies a theory law's `TheoryLawKind`.
+///
+/// ## Params
+/// - [binders]: Quantified law parameter symbols.
+/// - [premises]: Law premise expressions.
+/// - [conclusion]: Law conclusion expression.
+///
+/// ## Returns
+/// Classified `TheoryLawKind`.
+classify_theory_law_kind(
+  binders: [SymId],
+  premises: [TheoryExpr],
+  conclusion: TheoryExpr,
+) -> TheoryLawKind = if premises.len > 0 { #custom } else {
+  match conclusion {
+    #binary(b) -> if !(b.op is #eq) { #custom } else {
+      assoc = match detect_assoc(b.lhs, b.rhs, binders) {
+        #none -> detect_assoc(b.rhs, b.lhs, binders),
+        op -> op,
+      };
+      match assoc {
+        #none -> match detect_comm(b.lhs, b.rhs, binders) {
+          #none -> {
+            ident = match detect_identity(b.lhs, b.rhs, binders) {
+              #none -> detect_identity(b.rhs, b.lhs, binders),
+              pr -> pr,
+            };
+            match ident {
+              #none -> {
+                idemp = match detect_idemp(b.lhs, b.rhs, binders) {
+                  #none -> detect_idemp(b.rhs, b.lhs, binders),
+                  op -> op,
+                };
+                match idemp { #none -> #custom, op -> #idempotent(op) }
+              },
+              pr -> #identity(LawIdentityInfo(op: pr[0], identity: pr[1])),
+            }
+          },
+          op -> #commutative(op),
+        },
+        op -> #associative(op),
+      }
+    },
+    _ -> #custom,
+  }
+};

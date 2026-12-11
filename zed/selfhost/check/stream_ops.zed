@@ -1,0 +1,491 @@
+//! Typechecking and static fail-closed parameter validation for surface `Stream(T)`, `ZSet(K, V)`,
+//! `.window(...)`, `.sliding_window(...)`, `delay`, `integrate`, `differentiate`, `stream_join`,
+//! `nested_fix`, and scoped wave operations (`R5-02a`, `R5-03`).
+//!
+//! Mirrors: crates/zed-check/src/stream_ops.rs
+
+import check.atom_bubble.{merge_operand_atoms};
+
+import check.coll_ops.{check_annotation_key_type};
+
+import check.coll_seq.{expect_arity, require_int, split_arg};
+
+import check.diag.{invalid_op_diag};
+
+import check.diag_constraints.{push_constrained_diag};
+
+import check.s5a_core.types.{ResolvedCallArg, TypeEnv};
+
+import check.stream_ops_types.{
+  STREAM_PRELUDE_FUNCS,
+  StreamOpKind,
+  StreamOpPlan,
+  StreamTable,
+  is_stream_array_receiver,
+  stream_classify_free_name,
+  stream_classify_method_name,
+  stream_const_i64_of,
+  stream_window_out_ty,
+  stream_zset_int_ty,
+  stream_zset_pair_ty,
+};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{AstArena, arena_expr};
+
+import syntax.ast.ids.{ExprId};
+
+import types.arena_ctors.{arena_array, arena_map, arena_tuple};
+
+import types.arena_node.{TypeId};
+
+import types.arena_ops.{ty_union};
+
+import types.atoms.{extract_atoms, without_atoms};
+
+/// Returns `true` iff [name] is one of the built-in DBSP / streaming free function names.
+is_builtin_stream_fn_name(name: Utf8String) -> bool = loop i {
+  initial .hit = false;
+  while i < STREAM_PRELUDE_FUNCS.len && !hit;
+  hit' = (STREAM_PRELUDE_FUNCS[i] else #outOfBounds -> "") == name;
+}.hit;
+
+/// Emits a stream invalid-op diagnostic onto [env].
+local emit_stream_err(
+  env: TypeEnv,
+  interner: StringInterner,
+  span: Span,
+  op: Utf8String,
+  ty: TypeId,
+  msg: Utf8String,
+) -> TypeEnv = push_constrained_diag(
+  env,
+  interner,
+  invalid_op_diag(env.arena, interner, span, op, [ty], msg),
+);
+
+/// Checks `zset_filter` or `zset_map` static `(tag, param)` arguments.
+local check_filter_or_map(
+  env0: TypeEnv,
+  interner: StringInterner,
+  name: Utf8String,
+  args: [ResolvedCallArg],
+  span: Span,
+) -> (TypeEnv, int | #none, int | #none, TypeId) {
+  (env1, ok) = expect_arity(env0, name, 3, args.len, span);
+  (env_f, s1, s2) = if !ok { (env1, #none, #none) } else {
+    def_a = ResolvedCallArg(ty: env1.arena.never, label: #none, span: span_synthetic());
+    a1 = args[1] else #outOfBounds -> def_a;
+    a2 = args[2] else #outOfBounds -> def_a;
+    (e2, _, p1) = split_arg(env1, a1.ty);
+    (e3, _, p2) = split_arg(e2, a2.ty);
+    e4 = require_int(e3, interner, name, p1, a1.span);
+    e5 = require_int(e4, interner, name, p2, a2.span);
+    c1 = stream_const_i64_of(e5.arena, p1);
+    c2 = stream_const_i64_of(e5.arena, p2);
+    bad_mod = match c1 { #none -> false, v1 -> v1 == 5 && match c2 { #none -> false, m -> m <= 0 } };
+    e6 = if bad_mod {
+      emit_stream_err(e5, interner, a2.span, name, p2, "modulo parameter must be strictly positive (> 0)")
+    } else { e5 };
+    (e6, c1, c2)
+  };
+  (ar_z, zt) = stream_zset_int_ty(env_f.arena);
+  (env_f with { arena = ar_z }, s1, s2, zt)
+}
+
+/// Checks `delay(stream, depth)` rejecting zero-delay cycles (`depth <= 0`).
+local check_delay_op(
+  env0: TypeEnv,
+  streams: StreamTable,
+  interner: StringInterner,
+  name: Utf8String,
+  args: [ResolvedCallArg],
+  span: Span,
+) -> (TypeEnv, int | #none, int | #none, TypeId) {
+  (env1, ok) = expect_arity(env0, name, 2, args.len, span);
+  (env2, depth) = if !ok { (env1, #none) } else {
+    a1 = args[1] else #outOfBounds -> ResolvedCallArg(ty: env1.arena.never, label: #none, span:);
+    (e2, _, p1) = split_arg(env1, a1.ty);
+    e3 = require_int(e2, interner, name, p1, a1.span);
+    d = stream_const_i64_of(e3.arena, p1);
+    e4 = match d {
+      #none -> e3,
+      dv -> if dv <= 0 {
+        msg = "DBSP delay depth must be >= 1 (zero-delay cycle forbidden)";
+        emit_stream_err(e3, interner, a1.span, name, p1, msg)
+      } else { e3 },
+    };
+    (e4, d)
+  };
+  (ar1, z) = stream_zset_int_ty(env2.arena);
+  ra = arena_array(ar1, z);
+  valid = match depth { #none -> false, dv -> dv >= 1 };
+  if valid { (env2 with { arena = ra.arena }, depth, #none, ra.id) } else {
+    u = ty_union(ra.arena, [ra.id, streams.invalid_ty]);
+    (env2 with { arena = u.arena }, depth, #none, u.id)
+  }
+}
+
+/// Checks `window(stream, width[, allowed_lateness])`.
+local check_tumbling_window_op(
+  env0: TypeEnv,
+  streams: StreamTable,
+  interner: StringInterner,
+  name: Utf8String,
+  args: [ResolvedCallArg],
+  span: Span,
+) -> (TypeEnv, int | #none, int | #none, TypeId) {
+  def_a = ResolvedCallArg(ty: env0.arena.never, label: #none, span: span_synthetic());
+  (env_f, width, lateness) = if args.len == 2 || args.len == 3 {
+    a1 = args[1] else #outOfBounds -> def_a;
+    (e1, _, pw) = split_arg(env0, a1.ty);
+    e2 = require_int(e1, interner, name, pw, a1.span);
+    w = stream_const_i64_of(e2.arena, pw);
+    e3 = match w {
+      #none -> e2,
+      wv -> if wv <= 0 {
+        emit_stream_err(
+          e2,
+          interner,
+          a1.span,
+          name,
+          pw,
+          "tumbling window width must be strictly positive (> 0)",
+        )
+      } else { e2 },
+    };
+    if args.len == 3 {
+      a2 = args[2] else #outOfBounds -> def_a;
+      (e4, _, pl) = split_arg(e3, a2.ty);
+      e5 = require_int(e4, interner, name, pl, a2.span);
+      lat = stream_const_i64_of(e5.arena, pl);
+      e6 = match lat {
+        #none -> e5,
+        lv -> if lv < 0 {
+          msg = "tumbling window allowed_lateness must be non-negative (>= 0)";
+          emit_stream_err(e5, interner, a2.span, name, pl, msg)
+        } else { e5 },
+      };
+      (e6, w, lat)
+    } else { (e3, w, 0) }
+  } else {
+    (e1, _) = expect_arity(env0, name, 2, args.len, span);
+    (e1, #none, 0)
+  };
+  (ar1, base) = stream_window_out_ty(env_f.arena);
+  ok = match width { #none -> false, wv -> wv > 0 } && match lateness { #none -> false, lv -> lv >= 0 };
+  if ok { (env_f with { arena = ar1 }, width, lateness, base) } else {
+    u = ty_union(ar1, [base, streams.invalid_ty]);
+    (env_f with { arena = u.arena }, width, lateness, u.id)
+  }
+}
+
+/// Checks `sliding_window(stream, width, slide)`.
+local check_sliding_window_op(
+  env0: TypeEnv,
+  streams: StreamTable,
+  interner: StringInterner,
+  name: Utf8String,
+  args: [ResolvedCallArg],
+  span: Span,
+) -> (TypeEnv, int | #none, int | #none, TypeId) {
+  (env1, ar_ok) = expect_arity(env0, name, 3, args.len, span);
+  (env_f, width, slide) = if !ar_ok { (env1, #none, #none) } else {
+    def_a = ResolvedCallArg(ty: env1.arena.never, label: #none, span: span_synthetic());
+    a1 = args[1] else #outOfBounds -> def_a;
+    a2 = args[2] else #outOfBounds -> def_a;
+    (e2, _, pw) = split_arg(env1, a1.ty);
+    (e3, _, ps) = split_arg(e2, a2.ty);
+    e4 = require_int(e3, interner, name, pw, a1.span);
+    e5 = require_int(e4, interner, name, ps, a2.span);
+    w = stream_const_i64_of(e5.arena, pw);
+    s = stream_const_i64_of(e5.arena, ps);
+    e6 = match w {
+      #none -> e5,
+      wv -> if wv <= 0 {
+        emit_stream_err(
+          e5,
+          interner,
+          a1.span,
+          name,
+          pw,
+          "sliding window width must be strictly positive (> 0)",
+        )
+      } else { e5 },
+    };
+    e7 = match s {
+      #none -> e6,
+      sv -> if sv <= 0 {
+        emit_stream_err(
+          e6,
+          interner,
+          a2.span,
+          name,
+          ps,
+          "sliding window slide must be strictly positive (> 0)",
+        )
+      } else { e6 },
+    };
+    (e7, w, s)
+  };
+  (ar1, base) = stream_window_out_ty(env_f.arena);
+  ok = match width { #none -> false, wv -> wv > 0 } && match slide { #none -> false, sv -> sv > 0 };
+  if ok { (env_f with { arena = ar1 }, width, slide, base) } else {
+    u = ty_union(ar1, [base, streams.invalid_ty]);
+    (env_f with { arena = u.arena }, width, slide, u.id)
+  }
+}
+
+/// Checks `nested_fix(seed, step_op, max_steps)`.
+local check_nested_fix_op(
+  env0: TypeEnv,
+  streams: StreamTable,
+  interner: StringInterner,
+  name: Utf8String,
+  args: [ResolvedCallArg],
+  span: Span,
+) -> (TypeEnv, int | #none, int | #none, TypeId) {
+  (env1, ar_ok) = expect_arity(env0, name, 3, args.len, span);
+  (env_f, steps) = if !ar_ok { (env1, #none) } else {
+    a2 = args[2] else #outOfBounds -> ResolvedCallArg(ty: env1.arena.never, label: #none, span:);
+    (e2, _, ps) = split_arg(env1, a2.ty);
+    e3 = require_int(e2, interner, name, ps, a2.span);
+    st = stream_const_i64_of(e3.arena, ps);
+    e4 = match st {
+      #none -> e3,
+      n -> if n <= 0 {
+        emit_stream_err(e3, interner, a2.span, name, ps, "nested_fix max_steps must be >= 1")
+      } else { e3 },
+    };
+    (e4, st)
+  };
+  (ar1, z) = stream_zset_int_ty(env_f.arena);
+  ra = arena_array(ar1, z);
+  u = ty_union(ra.arena, [ra.id, streams.boundary_ty]);
+  (env_f with { arena = u.arena }, steps, #none, u.id)
+}
+
+/// Checks `wave_advance(state, op_tag, arg_val)`.
+local check_wave_advance_op(
+  env0: TypeEnv,
+  streams: StreamTable,
+  interner: StringInterner,
+  name: Utf8String,
+  args: [ResolvedCallArg],
+  span: Span,
+) -> (TypeEnv, int | #none, int | #none, TypeId) {
+  (env1, ar_ok) = expect_arity(env0, name, 3, args.len, span);
+  (env_f, op_tag, arg_val) = if !ar_ok { (env1, #none, #none) } else {
+    def_a = ResolvedCallArg(ty: env1.arena.never, label: #none, span: span_synthetic());
+    a1 = args[1] else #outOfBounds -> def_a;
+    a2 = args[2] else #outOfBounds -> def_a;
+    (e2, _, p1) = split_arg(env1, a1.ty);
+    (e3, _, p2) = split_arg(e2, a2.ty);
+    e4 = require_int(e3, interner, name, p1, a1.span);
+    e5 = require_int(e4, interner, name, p2, a2.span);
+    (e5, stream_const_i64_of(e5.arena, p1), stream_const_i64_of(e5.arena, p2))
+  };
+  ra = arena_array(env_f.arena, env_f.arena.int_ty);
+  u = ty_union(ra.arena, [ra.id, streams.invalid_ty]);
+  (env_f with { arena = u.arena }, op_tag, arg_val, u.id)
+}
+
+/// Helper returning an integer stream `Stream(ZSet(int, int))` after arity-1 check.
+local check_unary_zset_stream(env0: TypeEnv, name: Utf8String, args: [ResolvedCallArg], span: Span) -> (
+  TypeEnv,
+  int | #none,
+  int | #none,
+  TypeId,
+) {
+  (e1, _) = expect_arity(env0, name, 1, args.len, span);
+  (a1, z) = stream_zset_int_ty(e1.arena);
+  ra = arena_array(a1, z);
+  (e1 with { arena = ra.arena }, #none, #none, ra.id)
+}
+
+/// Helper returning an integer Z-set `ZSet(int, int)` after arity-[arity] check.
+local check_int_zset_op(env0: TypeEnv, name: Utf8String, arity: int, args: [ResolvedCallArg], span: Span) -> (
+  TypeEnv,
+  int | #none,
+  int | #none,
+  TypeId,
+) {
+  (e1, _) = expect_arity(env0, name, arity, args.len, span);
+  (a1, z) = stream_zset_int_ty(e1.arena);
+  (e1 with { arena = a1 }, #none, #none, z)
+}
+
+/// Dispatches arity/parameter/return typing for one [StreamOpKind].
+local dispatch_stream_kind(
+  env0: TypeEnv,
+  streams: StreamTable,
+  interner: StringInterner,
+  kind: StreamOpKind,
+  name: Utf8String,
+  args: [ResolvedCallArg],
+  span: Span,
+) -> (TypeEnv, int | #none, int | #none, TypeId) = match kind {
+  #zsetCount -> {
+    (e1, _) = expect_arity(env0, name, 1, args.len, span);
+    (e1, #none, #none, e1.arena.int_ty)
+  },
+  #zsetNew -> check_int_zset_op(env0, name, 1, args, span),
+  #zsetNegate -> check_int_zset_op(env0, name, 1, args, span),
+  #zsetDistinct -> check_int_zset_op(env0, name, 1, args, span),
+  #zsetInsert -> check_int_zset_op(env0, name, 2, args, span),
+  #zsetAdd -> check_int_zset_op(env0, name, 2, args, span),
+  #zsetJoin -> {
+    (e1, _) = expect_arity(env0, name, 2, args.len, span);
+    (a1, zp) = stream_zset_pair_ty(e1.arena);
+    (e1 with { arena = a1 }, #none, #none, zp)
+  },
+  #zsetFilter -> check_filter_or_map(env0, interner, name, args, span),
+  #zsetMap -> check_filter_or_map(env0, interner, name, args, span),
+  #streamDelay -> check_delay_op(env0, streams, interner, name, args, span),
+  #streamIntegrate -> check_unary_zset_stream(env0, name, args, span),
+  #streamDifferentiate -> check_unary_zset_stream(env0, name, args, span),
+  #streamDistinct -> check_unary_zset_stream(env0, name, args, span),
+  #streamWindow -> check_tumbling_window_op(env0, streams, interner, name, args, span),
+  #streamSlidingWindow -> check_sliding_window_op(env0, streams, interner, name, args, span),
+  #streamJoin -> {
+    (e1, _) = expect_arity(env0, name, 2, args.len, span);
+    (a1, zp) = stream_zset_pair_ty(e1.arena);
+    ra = arena_array(a1, zp);
+    (e1 with { arena = ra.arena }, #none, #none, ra.id)
+  },
+  #streamNestedFix -> check_nested_fix_op(env0, streams, interner, name, args, span),
+  #waveAdvance -> check_wave_advance_op(env0, streams, interner, name, args, span),
+  #waveValidateGraph -> {
+    (e1, _) = expect_arity(env0, name, 2, args.len, span);
+    u = ty_union(e1.arena, [e1.arena.bool_ty, streams.invalid_ty]);
+    (e1 with { arena = u.arena }, #none, #none, u.id)
+  },
+};
+
+/// Records a checked [StreamOpPlan] and bubbles operand failure atoms onto the result type.
+local check_stream_op_call(
+  env0: TypeEnv,
+  streams0: StreamTable,
+  interner: StringInterner,
+  call_id: ExprId,
+  kind: StreamOpKind,
+  name: Utf8String,
+  is_method: bool,
+  args: [ResolvedCallArg],
+  span: Span,
+) -> (TypeEnv, StreamTable, TypeId) {
+  at_st = loop i {
+    initial .ar = env0.arena;
+    initial .ats: [TypeId] = [];
+    while i < args.len;
+    aty = match args[i] { #outOfBounds -> ar.never, a -> a.ty };
+    ea = extract_atoms(ar, aty);
+    ar' = ea.arena;
+    ats' = if ea.id.raw != ea.arena.never.raw then ats.push(ea.id) else ats;
+  };
+  (env1, s1, s2, core) = dispatch_stream_kind(
+    env0 with { arena = at_st.ar },
+    streams0,
+    interner,
+    kind,
+    name,
+    args,
+    span,
+  );
+  plan = StreamOpPlan(kind:, is_method:, static_arg1: s1, static_arg2: s2);
+  streams1 = streams0 with { plans = streams0.plans.set(call_id, plan) };
+  (ar_b, bub) = merge_operand_atoms(env1.arena, env1.errs_sym, at_st.ats);
+  if bub.raw == ar_b.never.raw { (env1 with { arena = ar_b }, streams1, core) } else {
+    u = ty_union(ar_b, [core, bub]);
+    (env1 with { arena = u.arena }, streams1, u.id)
+  }
+}
+
+/// Attempts built-in UFCS method dispatch for DBSP / `Stream(T)` / `ZSet(K, V)` methods.
+try_check_stream_method(
+  env0: TypeEnv,
+  streams0: StreamTable,
+  interner: StringInterner,
+  call_id: ExprId,
+  method: SymId,
+  args: [ResolvedCallArg],
+  span: Span,
+) -> (TypeEnv, StreamTable, TypeId | #none) = match interner_resolve(interner, method) {
+  #none -> (env0, streams0, #none),
+  mname -> match stream_classify_method_name(mname) {
+    #none -> (env0, streams0, #none),
+    kind -> match args[0] {
+      #outOfBounds -> (env0, streams0, #none),
+      recv -> {
+        wa = without_atoms(env0.arena, recv.ty);
+        e1 = env0 with { arena = wa.arena };
+        if !is_stream_array_receiver(e1.arena, wa.id) { (e1, streams0, #none) } else {
+          (e2, st1, ret) = check_stream_op_call(
+            e1,
+            streams0,
+            interner,
+            call_id,
+            kind,
+            mname,
+            true,
+            args,
+            span,
+          );
+          (e2, st1, ret)
+        }
+      },
+    },
+  },
+};
+
+/// Attempts direct built-in call dispatch for DBSP / `Stream(T)` / `ZSet(K, V)` functions.
+try_check_stream_callee(
+  env0: TypeEnv,
+  streams0: StreamTable,
+  ast: AstArena,
+  interner: StringInterner,
+  call_id: ExprId,
+  cname: Utf8String,
+  args: [ResolvedCallArg],
+  span: Span,
+) -> (TypeEnv, StreamTable, TypeId | #none) = match stream_classify_free_name(cname) {
+  #none -> (env0, streams0, #none),
+  kind -> match arena_expr(ast, call_id) {
+    #methodCall(_) -> (env0, streams0, #none),
+    _ -> {
+      (e1, st1, ret) = check_stream_op_call(
+        env0,
+        streams0,
+        interner,
+        call_id,
+        kind,
+        cname,
+        false,
+        args,
+        span,
+      );
+      (e1, st1, ret)
+    },
+  },
+};
+
+/// Lowers `Map(K, V)` or `ZSet(K, V)` type application into `env.arena`.
+lower_zset_or_map(
+  env: TypeEnv,
+  interner: StringInterner,
+  key: TypeId,
+  val: TypeId,
+  is_zset: bool,
+  span: Span,
+) -> (TypeEnv, TypeId) = if is_zset {
+  t = arena_tuple(env.arena, [key, val, env.arena.int_ty]);
+  a = arena_array(t.arena, t.id);
+  (env with { arena = a.arena }, a.id)
+} else {
+  e1 = check_annotation_key_type(env, interner, key, span);
+  m = arena_map(e1.arena, key, val);
+  (e1 with { arena = m.arena }, m.id)
+};

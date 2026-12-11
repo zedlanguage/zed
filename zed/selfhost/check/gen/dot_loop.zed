@@ -94,7 +94,7 @@ local exposed_gen_vars(ast: AstArena, summary: LoopSyntaxSummary) -> Set(int) {
     exp' = match summary.gen_updates[i] {
       #outOfBounds -> exp,
       upd -> {
-        is_pb = match upd.kind { #primedBind -> true, _ -> false };
+        is_pb = upd.kind is #primedBind;
         if upd.top_level && is_pb {
           match upd.stmt {
             #none -> exp,

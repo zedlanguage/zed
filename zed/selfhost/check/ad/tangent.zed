@@ -7,7 +7,14 @@ import domains.product.{IntDomain};
 
 import intern.interner.{SymId};
 
-import types.arena_ctors.{arena_array, arena_array_len, arena_atom, arena_func, arena_tuple};
+import types.arena_ctors.{
+  arena_array,
+  arena_array_len,
+  arena_atom,
+  arena_bounded_morphism,
+  arena_func,
+  arena_tuple,
+};
 
 import types.arena_node.{RecordField, TypeArena, TypeId, arena_get, type_id_eq};
 
@@ -123,6 +130,9 @@ local classify_enter(
       res,
     ),
     #array(elem, _) -> (ar, memo, frames.push(#combine(cur, 1)).push(#enter(elem)), res),
+    #morphism(g, p, val, fin) -> if fin && is_sized_array_morphism(ar, g, p) {
+      (ar, memo, frames.push(#combine(cur, 1)).push(#enter(val)), res)
+    } else { (ar, memo.set(cur.raw, #nonDifferentiable), frames, res.push(#nonDifferentiable)) },
     #union(arms) -> classify_union(ar, cur, arms, memo, frames, res),
     #fnTy(params, ret) -> {
       f0 = frames.push(#combine(cur, params.len + 1)).push(#enter(ret));
@@ -167,10 +177,15 @@ local push_rec_class_rev(fields: [RecordField], frames: [ClassFrame]) -> [ClassF
   acc' = acc.push(#enter(f.ty));
 }.acc;
 
+/// Returns `true` when `(guarantee, permission)` models a fixed-length integer-indexed array morphism.
+local is_sized_array_morphism(arena: TypeArena, g: TypeId, p: TypeId) -> bool = g.raw == p.raw
+  && match arena_get(arena, g) { #int(_) -> true, _ -> false };
+
 /// Post-order tangent-space rebuild instruction.
 local type TanBuild = #tuple(TypeId, int)
   | #record(TypeId, [int], bool)
   | #array(TypeId, IntDomain | #none)
+  | #sizedMorphism(TypeId, TypeId, TypeId)
   | #union(TypeId, int)
   | #fnTy(TypeId, [TypeId], TypeId);
 
@@ -267,6 +282,9 @@ local enter_tangent_node(
       #ok((ar, memo, f1, out))
     },
     #array(elem, len) -> #ok((ar, memo, frames.push(#build(#array(cur, len))).push(#enter(elem)), out)),
+    #morphism(g, p, val, fin) -> if fin && is_sized_array_morphism(ar, g, p) {
+      #ok((ar, memo, frames.push(#build(#sizedMorphism(cur, g, p))).push(#enter(val)), out))
+    } else { #err(#nonDifferentiableType(cur, "type carrier is not differentiable in forward-mode AD")) },
     #union(arms) -> {
       s = without_atoms(ar, cur);
       if type_id_eq(s.id, s.arena.never) {
@@ -319,6 +337,12 @@ local build_tangent_frame(ar: TypeArena, frame: TanBuild, memo: Map(int, TypeId)
     empty_t: [TypeId] = [];
     (rest, etan) = match out.pop() { #empty -> (empty_t, ar.unit), p -> p };
     r = match len { #none -> arena_array(ar, etan), dom -> arena_array_len(ar, etan, dom) };
+    (r.arena, memo.set(cur.raw, r.id), rest.push(r.id))
+  },
+  #sizedMorphism(cur, g, p) -> {
+    empty_t: [TypeId] = [];
+    (rest, etan) = match out.pop() { #empty -> (empty_t, ar.unit), pr -> pr };
+    r = arena_bounded_morphism(ar, g, p, etan, true);
     (r.arena, memo.set(cur.raw, r.id), rest.push(r.id))
   },
   #union(cur, len) -> {

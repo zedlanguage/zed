@@ -1,0 +1,195 @@
+//! Persistent-store opcode enum, call metadata, and `ZST1` symbol-table state for `check.persist_store_wire`
+//! (`design/03-06 §6.8`).
+//!
+//! Mirrors: crates/zed-check/src/persist_store_wire.rs
+
+import check.store_schema.types.{VersionedStoreSchema};
+
+import intern.interner.{StringInterner, interner_intern};
+
+import span.types.{Span};
+
+import syntax.ast.ids.{ExprId};
+
+import types.arena_ctors.{arena_atom};
+
+import types.arena_node.{RecordField, TypeArena, TypeId};
+
+import types.arena_ops.{ty_union};
+
+import types.arena_ops_inter.{arena_record};
+
+/// Numeric persistent store opcode matching `zed_rt::PersistOpCode`.
+///
+/// ## Variants
+/// - [#open]..[#close]: Op codes `1..=11`.
+type StoreOpKind = #open
+  | #begin
+  | #put
+  | #delete
+  | #txnGet
+  | #commit
+  | #rollback
+  | #get
+  | #checkpoint
+  | #migrate
+  | #close;
+
+/// Returns the wire opcode byte (`1..=11`) for [kind].
+///
+/// ## Params
+/// - [kind]: Persistent store operation kind.
+///
+/// ## Returns
+/// Integer opcode in `1..=11`.
+store_op_kind_code(kind: StoreOpKind) -> int = match kind {
+  #open -> 1,
+  #begin -> 2,
+  #put -> 3,
+  #delete -> 4,
+  #txnGet -> 5,
+  #commit -> 6,
+  #rollback -> 7,
+  #get -> 8,
+  #checkpoint -> 9,
+  #migrate -> 10,
+  #close -> 11,
+};
+
+/// Resolves a built-in prelude store function name to [StoreOpKind] or `#none`.
+///
+/// ## Params
+/// - [name]: Surface callee name.
+///
+/// ## Returns
+/// Matching [StoreOpKind] or `#none`.
+store_op_from_builtin_name(name: Utf8String) -> StoreOpKind | #none = match name {
+  "store_open" -> #open,
+  "store_begin" -> #begin,
+  "store_put" -> #put,
+  "store_delete" -> #delete,
+  "store_txn_get" -> #txnGet,
+  "store_commit" -> #commit,
+  "store_rollback" -> #rollback,
+  "store_get" -> #get,
+  "store_checkpoint" -> #checkpoint,
+  "store_migrate" -> #migrate,
+  "store_close" -> #close,
+  _ -> #none,
+};
+
+/// Checked lowering metadata for one `store_*` expression.
+///
+/// ## Fields
+/// - [kind]: Operation opcode.
+/// - [arg_exprs]: Ordered argument expressions passed to `PrimOp::StoreOp`.
+/// - [span]: Source span of the call expression.
+struct StoreOpCall { kind: StoreOpKind, arg_exprs: [ExprId], span: Span }
+
+/// Persistent-store checking tables and pre-interned failure atom types (`R7`).
+///
+/// ## Fields
+/// - [store_ops]: Checked per-expression persistent store ops.
+/// - [store_expr_row_tys]: Inferred row types for literal `store_open` expressions.
+/// - [store_def_row_tys]: Active row types for bound store/txn handles (`DefId.raw -> TypeId`).
+/// - [store_open_schemas]: Literal schemas parsed on `store_open` / `store_migrate`.
+/// - [store_sym_blob]: Encoded `ZST1` column-symbol map bytes (`0..=255`).
+/// - [none_ty]..[not_found_ty]: Pre-interned failure/status atom `TypeId`s.
+struct StoreWireState {
+  store_ops: Map(ExprId, StoreOpCall),
+  store_expr_row_tys: Map(ExprId, TypeId),
+  store_def_row_tys: Map(int, TypeId),
+  store_open_schemas: Map(ExprId, VersionedStoreSchema),
+  store_sym_blob: [int],
+  none_ty: TypeId,
+  ok_ty: TypeId,
+  invalid_ty: TypeId,
+  collision_ty: TypeId,
+  io_error_ty: TypeId,
+  contract_mismatch_ty: TypeId,
+  not_found_ty: TypeId,
+}
+
+/// Initializes a fresh [StoreWireState] with pre-interned store atom types on [arena] and [it0].
+///
+/// ## Params
+/// - [arena]: Semantic `TypeArena`.
+/// - [it0]: Active `StringInterner`.
+///
+/// ## Returns
+/// Triple `(updated_arena, updated_interner, StoreWireState)`.
+store_wire_state_init(arena: TypeArena, it0: StringInterner) -> (TypeArena, StringInterner, StoreWireState) {
+  (it1, s_none) = interner_intern(it0, "none");
+  (it2, s_ok) = interner_intern(it1, "ok");
+  (it3, s_inv) = interner_intern(it2, "invalid");
+  (it4, s_col) = interner_intern(it3, "collision");
+  (it5, s_io) = interner_intern(it4, "ioError");
+  (it6, s_cm) = interner_intern(it5, "contractMismatch");
+  (it7, s_nf) = interner_intern(it6, "notFound");
+  r1 = arena_atom(arena, s_none.raw);
+  r2 = arena_atom(r1.arena, s_ok.raw);
+  r3 = arena_atom(r2.arena, s_inv.raw);
+  r4 = arena_atom(r3.arena, s_col.raw);
+  r5 = arena_atom(r4.arena, s_io.raw);
+  r6 = arena_atom(r5.arena, s_cm.raw);
+  r7 = arena_atom(r6.arena, s_nf.raw);
+  st = StoreWireState(
+    store_ops: Map(),
+    store_expr_row_tys: Map(),
+    store_def_row_tys: Map(),
+    store_open_schemas: Map(),
+    store_sym_blob: [],
+    none_ty: r1.id,
+    ok_ty: r2.id,
+    invalid_ty: r3.id,
+    collision_ty: r4.id,
+    io_error_ty: r5.id,
+    contract_mismatch_ty: r6.id,
+    not_found_ty: r7.id,
+  );
+  (r7.arena, it7, st)
+}
+
+/// Converts a parsed [VersionedStoreSchema] into its closed structural record row `TypeId`.
+///
+/// ## Params
+/// - [arena]: Semantic `TypeArena`.
+/// - [sw]: Active [StoreWireState].
+/// - [schema]: Parsed `VersionedStoreSchema`.
+///
+/// ## Returns
+/// Pair `(updated_arena, TypeId)`.
+schema_to_row_type(arena: TypeArena, sw: StoreWireState, schema: VersionedStoreSchema) -> (
+  TypeArena,
+  TypeId,
+) {
+  st = loop i {
+    initial .ar = arena;
+    initial .fs: [RecordField] = [];
+    while i < schema.columns.len;
+    (ar2, fs2) = match schema.columns[i] {
+      #outOfBounds -> (ar, fs),
+      col -> {
+        base = match col.field_type {
+          #sfBool -> ar.bool_ty,
+          #sfInt -> ar.int_ty,
+          #sfInt32 -> ar.int_ty,
+          #sfInt64 -> ar.int_ty,
+          #sfTimestamp -> ar.int_ty,
+          #sfF64 -> ar.f64_ty,
+          #sfUtf8String(_) -> ar.str_ty,
+          #sfBytes(_) -> ar.bytes_ty,
+          #sfSemantic(tid) -> tid,
+        };
+        if col.nullable {
+          u = ty_union(ar, [base, sw.none_ty]);
+          (u.arena, fs.push(RecordField(name: col.name.raw, ty: u.id)))
+        } else { (ar, fs.push(RecordField(name: col.name.raw, ty: base))) }
+      },
+    };
+    ar' = ar2;
+    fs' = fs2;
+  };
+  r = arena_record(st.ar, st.fs);
+  (r.arena, r.id)
+}

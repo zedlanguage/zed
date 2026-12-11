@@ -237,7 +237,7 @@ local collect_stop_forms(
           cf_opt -> match cf_opt { #none -> (forms, false), cf -> (forms.push(cf), all_p) },
         },
         _ -> if !st.unconditional { (forms, false) } else {
-          is_u = match st.kind { #until -> true, _ -> false };
+          is_u = st.kind == #until;
           match st.cond {
             #none -> (forms, false),
             cond -> match match_presburger_guard(arena, interner, cond, is_u, inductions, non_inv) {
@@ -296,7 +296,7 @@ synthesize_loop_step_count(
   exact_const: int | #none = if all_p {
     match closed { #none -> #none, cf -> closed_form_exact_const(cf) }
   } else { #none };
-  has_ub = match closed { #none -> false, _ -> true };
+  has_ub = closed is not #none;
   may_be_zero = match exact_const { #none -> flags.has_w || !flags.has_uu && !flags.has_b, c -> c == 0 };
   kind: StepCountKind = match closed {
     #none -> #runtimeTested,

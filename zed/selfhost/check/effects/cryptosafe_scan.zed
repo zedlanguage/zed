@@ -35,17 +35,17 @@ import syntax.ast.ids.{DeclId, ExprId, StmtId, TypeId};
 /// Result of memoized secret-dependence query [expr_depends_on_secret].
 ///
 /// ## Fields
-/// - [depends]: `true` iff [root] depends on secret data.
+/// - [depends]: `true` iff `root` depends on secret data.
 /// - [memo]: Updated `ExprId -> bool` memoization table.
 struct SecretDepOut { depends: bool, memo: Map(int, bool) }
 
-/// Iteratively checks whether [root] depends on secret-tainted data with memoization (`$O(|AST|)`).
+/// Iteratively checks whether `root` depends on secret-tainted data with memoization (`$O(|AST|)`).
 ///
 /// ## Params
 /// - [ast]: Owning `AstArena`.
 /// - [resolved]: Unit `ResolvedView`.
 /// - [scan]: Completed `CryptoScan`.
-/// - [root]: Expression handle.
+/// - `root`: Expression handle.
 /// - [memo]: Shared memo table.
 ///
 /// ## Returns

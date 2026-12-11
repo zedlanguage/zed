@@ -165,7 +165,7 @@ local step_must_expr(
     (t2, results)
   },
   #if(ei) -> {
-    has_else = match ei.else_branch { #none -> false, _ -> true };
+    has_else = ei.else_branch is not #none;
     t0 = tasks.push(#joinArms(if has_else then 2 else 1, has_else));
     t1 = match ei.else_branch { #none -> t0, eb -> t0.push(#evalExpr(eb)) };
     (t1.push(#evalExpr(ei.then_branch)), results)
@@ -222,7 +222,7 @@ local step_must_stmt(
     (tasks.push(#joinSeq(2)).push(#pushFixed(lhs)).push(#evalExpr(id.value)), results)
   },
   #push(p) -> {
-    no_port = match p.target.port { #none -> true, _ -> false };
+    no_port = p.target.port is #none;
     if p.target.path.len == 1 && no_port {
       lhs = primed_single_must_result(interner, p.target.path[0] else #outOfBounds -> SymId(raw: -1));
       (tasks.push(#joinSeq(2)).push(#pushFixed(lhs)).push(#evalExpr(p.value)), results)
@@ -253,6 +253,27 @@ local step_must_decl(
   #annotated(an) -> (tasks.push(#evalDecl(an.decl)), results),
   _ -> (tasks, results.push(must_state_default())),
 };
+
+/// Pops the top [cnt] [MustState] items from [results] in push order (`O(cnt)`, `RC=1` safe).
+local pop_n_must(results: [MustState], cnt: int) -> ([MustState], [MustState]) {
+  k = min(cnt, results.len);
+  er: [MustState] = [];
+  dflt = must_state_default();
+  popped = loop i {
+    initial .cur = results;
+    initial .rev: [MustState] = [];
+    while i < k;
+    (r, v) = cur.pop() else #empty -> (er, dflt);
+    cur' = r;
+    rev' = rev.push(v);
+  };
+  elems = loop i {
+    initial .out: [MustState] = [];
+    while i < popped.rev.len;
+    out' = out.push(popped.rev[popped.rev.len - 1 - i] else #outOfBounds -> dflt);
+  }.out;
+  (popped.cur, elems)
+}
 
 /// Iteratively computes which generation variables are guaranteed updated on every non-breaking path.
 ///
@@ -304,15 +325,13 @@ analyze_must_assign(arena: AstArena, interner: StringInterner, body: ExprId) -> 
         tasks' = trest;
       },
       #joinSeq(cnt) -> {
-        start = if results.len >= cnt then results.len - cnt else 0;
-        items = results.slice(start, results.len);
-        results' = results.slice(0, start).push(merge_seq_must_assign(items));
+        (rrest, items) = pop_n_must(results, cnt);
+        results' = rrest.push(merge_seq_must_assign(items));
         tasks' = trest;
       },
       #joinArms(cnt, has_else) -> {
-        start = if results.len >= cnt then results.len - cnt else 0;
-        arms = results.slice(start, results.len);
-        results' = results.slice(0, start).push(merge_arms_must_assign(arms, has_else));
+        (rrest, arms) = pop_n_must(results, cnt);
+        results' = rrest.push(merge_arms_must_assign(arms, has_else));
         tasks' = trest;
       },
     };

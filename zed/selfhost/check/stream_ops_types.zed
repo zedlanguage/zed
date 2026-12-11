@@ -1,0 +1,261 @@
+//! Type definitions, opcodes, and checked per-expression plan storage for surface DBSP / streaming operations
+//! (`R5-02a`, `R5-03`).
+//!
+//! Mirrors: crates/zed-check/src/stream_ops_types.rs
+
+import domains.interval.{iv_as_singleton};
+
+import intern.interner.{StringInterner, interner_intern};
+
+import syntax.ast.ids.{ExprId};
+
+import types.arena_ctors.{arena_array, arena_atom, arena_tuple};
+
+import types.arena_node.{TypeArena, TypeId, arena_get};
+
+import types.subtype.{is_subtype};
+
+/// DBSP opcode for `zset(...)`.
+OP_ZSET_NEW = 1;
+
+/// DBSP opcode for `zset_insert`.
+OP_ZSET_INSERT = 2;
+
+/// DBSP opcode for `zset_add`.
+OP_ZSET_ADD = 3;
+
+/// DBSP opcode for `zset_negate`.
+OP_ZSET_NEGATE = 4;
+
+/// DBSP opcode for `zset_filter`.
+OP_ZSET_FILTER = 5;
+
+/// DBSP opcode for `zset_map`.
+OP_ZSET_MAP = 6;
+
+/// DBSP opcode for `zset_join`.
+OP_ZSET_JOIN = 7;
+
+/// DBSP opcode for `zset_distinct`.
+OP_ZSET_DISTINCT = 8;
+
+/// DBSP opcode for `zset_count`.
+OP_ZSET_COUNT = 9;
+
+/// DBSP opcode for `delay`.
+OP_STREAM_DELAY = 10;
+
+/// DBSP opcode for `integrate`.
+OP_STREAM_INTEGRATE = 11;
+
+/// DBSP opcode for `differentiate`.
+OP_STREAM_DIFFERENTIATE = 12;
+
+/// DBSP opcode for `window`.
+OP_STREAM_WINDOW = 13;
+
+/// DBSP opcode for `sliding_window`.
+OP_STREAM_SLIDING_WINDOW = 14;
+
+/// DBSP opcode for `stream_join`.
+OP_STREAM_JOIN = 15;
+
+/// DBSP opcode for `stream_distinct`.
+OP_STREAM_DISTINCT = 16;
+
+/// DBSP opcode for `nested_fix`.
+OP_STREAM_NESTED_FIX = 17;
+
+/// DBSP opcode for `wave_advance`.
+OP_WAVE_ADVANCE = 18;
+
+/// DBSP opcode for `wave_validate_graph`.
+OP_WAVE_VALIDATE_GRAPH = 19;
+
+/// Built-in DBSP / streaming function names added to `standard_prelude_with_collections`.
+STREAM_PRELUDE_FUNCS: [Utf8String] = [
+  "zset",
+  "zset_insert",
+  "zset_add",
+  "zset_negate",
+  "zset_filter",
+  "zset_map",
+  "zset_join",
+  "zset_distinct",
+  "zset_count",
+  "delay",
+  "integrate",
+  "differentiate",
+  "window",
+  "sliding_window",
+  "stream_join",
+  "stream_distinct",
+  "nested_fix",
+  "wave_advance",
+  "wave_validate_graph",
+];
+
+/// Resolved DBSP / streaming operator classification stored per expression.
+type StreamOpKind = #zsetNew
+  | #zsetInsert
+  | #zsetAdd
+  | #zsetNegate
+  | #zsetFilter
+  | #zsetMap
+  | #zsetJoin
+  | #zsetDistinct
+  | #zsetCount
+  | #streamDelay
+  | #streamIntegrate
+  | #streamDifferentiate
+  | #streamWindow
+  | #streamSlidingWindow
+  | #streamJoin
+  | #streamDistinct
+  | #streamNestedFix
+  | #waveAdvance
+  | #waveValidateGraph;
+
+/// Returns the runtime `zed_rt_dbsp_apply` opcode for [kind].
+stream_op_code(kind: StreamOpKind) -> int = match kind {
+  #zsetNew -> OP_ZSET_NEW,
+  #zsetInsert -> OP_ZSET_INSERT,
+  #zsetAdd -> OP_ZSET_ADD,
+  #zsetNegate -> OP_ZSET_NEGATE,
+  #zsetFilter -> OP_ZSET_FILTER,
+  #zsetMap -> OP_ZSET_MAP,
+  #zsetJoin -> OP_ZSET_JOIN,
+  #zsetDistinct -> OP_ZSET_DISTINCT,
+  #zsetCount -> OP_ZSET_COUNT,
+  #streamDelay -> OP_STREAM_DELAY,
+  #streamIntegrate -> OP_STREAM_INTEGRATE,
+  #streamDifferentiate -> OP_STREAM_DIFFERENTIATE,
+  #streamWindow -> OP_STREAM_WINDOW,
+  #streamSlidingWindow -> OP_STREAM_SLIDING_WINDOW,
+  #streamJoin -> OP_STREAM_JOIN,
+  #streamDistinct -> OP_STREAM_DISTINCT,
+  #streamNestedFix -> OP_STREAM_NESTED_FIX,
+  #waveAdvance -> OP_WAVE_ADVANCE,
+  #waveValidateGraph -> OP_WAVE_VALIDATE_GRAPH,
+};
+
+/// Checked elaboration plan for one DBSP / streaming expression site.
+///
+/// ## Fields
+/// - [kind]: Logical operator kind.
+/// - [is_method]: `true` when invoked as a UFCS method call, `false` for free call.
+/// - [static_arg1]: Optional static first integer parameter (`pred_tag`, `map_tag`, `depth`, `width`).
+/// - [static_arg2]: Optional static second integer parameter (`param`, `allowed_lateness`, `slide`).
+struct StreamOpPlan {
+  kind: StreamOpKind,
+  is_method: bool,
+  static_arg1: int | #none,
+  static_arg2: int | #none,
+}
+
+/// Table recording checked DBSP / streaming operations and pre-interned failure atom types.
+///
+/// ## Fields
+/// - [plans]: Recorded [StreamOpPlan]s keyed by `ExprId`.
+/// - [invalid_ty]: Pre-interned `#invalid` atom `TypeId`.
+/// - [boundary_ty]: Pre-interned `#boundary` atom `TypeId`.
+struct StreamTable { plans: Map(ExprId, StreamOpPlan), invalid_ty: TypeId, boundary_ty: TypeId }
+
+/// Creates an empty [StreamTable] and pre-interns `#invalid` and `#boundary`.
+stream_table_new(arena: TypeArena, interner: StringInterner) -> (TypeArena, StringInterner, StreamTable) {
+  (it1, inv_sym) = interner_intern(interner, "invalid");
+  (it2, bnd_sym) = interner_intern(it1, "boundary");
+  r1 = arena_atom(arena, inv_sym.raw);
+  r2 = arena_atom(r1.arena, bnd_sym.raw);
+  (r2.arena, it2, StreamTable(plans: Map(), invalid_ty: r1.id, boundary_ty: r2.id))
+}
+
+/// Returns the checked [StreamOpPlan] for [eid], if any.
+stream_table_get(tbl: StreamTable, eid: ExprId) -> StreamOpPlan | #none = tbl.plans.get(eid)
+  else #notFound -> #none;
+
+/// Iterative DFS checking compound union/diff types for `is_stream_array_receiver`.
+local is_stream_array_compound(arena: TypeArena, root: TypeId) -> bool = loop {
+  initial stack: [TypeId] = [root];
+  initial seen: Set(int) = Set();
+  initial .ok = true;
+  while stack.len > 0 && ok;
+  cur = stack[stack.len - 1] else #outOfBounds -> arena.never;
+  rest = stack.slice(0, stack.len - 1);
+  if seen.contains(cur.raw) {
+    stack' = rest;
+  } else {
+    seen' = seen.insert(cur.raw);
+    (st2, ok2) = match arena_get(arena, cur) {
+      #array(_, _) -> (rest, true),
+      #any -> (rest, true),
+      #union(ms) -> if ms.len > 0 then (rest.concat(ms), true) else (rest, false),
+      #diff(lhs, _) -> (rest.push(lhs), true),
+      _ -> (rest, false),
+    };
+    stack' = st2;
+    ok' = ok2;
+  };
+}.ok;
+
+/// Classifies a DBSP method name into [StreamOpKind].
+stream_classify_method_name(name: Utf8String) -> StreamOpKind | #none = if name == "zset_insert" {
+  #zsetInsert
+} else if name == "zset_add" { #zsetAdd } else if name == "zset_negate" { #zsetNegate } else if name
+  == "zset_filter" { #zsetFilter } else if name == "zset_map" { #zsetMap } else if name == "zset_join" {
+  #zsetJoin
+} else if name == "zset_distinct" { #zsetDistinct } else if name == "zset_count" { #zsetCount } else if name
+  == "delay" { #streamDelay } else if name == "integrate" { #streamIntegrate } else if name
+  == "differentiate" { #streamDifferentiate } else if name == "window" { #streamWindow } else if name
+  == "sliding_window" { #streamSlidingWindow } else if name == "stream_join" { #streamJoin } else if name
+  == "stream_distinct" { #streamDistinct } else if name == "wave_advance" { #waveAdvance } else { #none };
+
+/// Classifies a DBSP free function name into [StreamOpKind].
+stream_classify_free_name(name: Utf8String) -> StreamOpKind | #none = if name == "zset" {
+  #zsetNew
+} else if name == "nested_fix" { #streamNestedFix } else if name == "wave_validate_graph" {
+  #waveValidateGraph
+} else { stream_classify_method_name(name) };
+
+/// Extracts singleton integer value of [ty] when `ty <: int`.
+stream_const_i64_of(arena: TypeArena, ty: TypeId) -> int | #none {
+  sub = match is_subtype(arena, ty.raw, arena.int_ty.raw) { #ok(b) -> b, #refusal(_) -> false };
+  if !sub { #none } else {
+    match arena_get(arena, ty) { #int(dom) -> iv_as_singleton(dom.interval), _ -> #none }
+  }
+}
+
+/// Constructs canonical integer Z-set type `[(int, int, int)]`.
+stream_zset_int_ty(arena: TypeArena) -> (TypeArena, TypeId) {
+  i = arena.int_ty;
+  t = arena_tuple(arena, [i, i, i]);
+  a = arena_array(t.arena, t.id);
+  (a.arena, a.id)
+}
+
+/// Constructs canonical joined-pair Z-set type `[(int, (int, int), int)]`.
+stream_zset_pair_ty(arena: TypeArena) -> (TypeArena, TypeId) {
+  i = arena.int_ty;
+  p = arena_tuple(arena, [i, i]);
+  t = arena_tuple(p.arena, [i, p.id, i]);
+  a = arena_array(t.arena, t.id);
+  (a.arena, a.id)
+}
+
+/// Constructs canonical window output type `[(int, int, ZSet(int, int))]`.
+stream_window_out_ty(arena: TypeArena) -> (TypeArena, TypeId) {
+  i = arena.int_ty;
+  (a1, z) = stream_zset_int_ty(arena);
+  w = arena_tuple(a1, [i, i, z]);
+  a = arena_array(w.arena, w.id);
+  (a.arena, a.id)
+}
+
+/// Returns `true` iff every non-atom member of [pure_ty] is an `Array` or `Any`.
+is_stream_array_receiver(arena: TypeArena, pure_ty: TypeId) -> bool = match arena_get(arena, pure_ty) {
+  #array(_, _) -> true,
+  #any -> true,
+  #union(_) -> is_stream_array_compound(arena, pure_ty),
+  #diff(_, _) -> is_stream_array_compound(arena, pure_ty),
+  _ -> false,
+};

@@ -1,0 +1,238 @@
+//! Surface `#chain(...)` and `#reflect(...)` proof-block dispatch and Layer-2 chain verification wiring
+//! (`design/04-06 §4.1–§4.2`).
+//!
+//! Mirrors: crates/zed-check/src/theories_wire/chain_parse.rs
+
+import check.theories.chain.{ChainDerivation, verify_chain_derivation};
+
+import check.theories.chain_step_law.{ScopedLaw, chain_relation_to_bin_op, step_err};
+
+import check.theories.error.{theory_error_to_diag};
+
+import check.theories.expr.{theory_binary};
+
+import check.theories.expr_traits.{theory_expr_eq};
+
+import check.theories.model.{TheoryEvidenceGrade, TheoryLaw};
+
+import check.theories_wire.chain_steps.{parse_proof_block};
+
+import check.theories_wire.lower.{ast_expr_to_theory_expr};
+
+import check.theories_wire.types.{
+  TheoriesWireSummary,
+  WiredChainEntry,
+  WiredReflectGoal,
+  peel_decl_annots,
+  unwrap_proof_tail,
+};
+
+import diag.bag.{DiagBag, diag_bag_push};
+
+import intern.interner.{StringInterner, SymId, interner_get, interner_resolve};
+
+import span.types.{Span};
+
+import syntax.ast.{AstArena, arena_decl, arena_expr};
+
+import syntax.ast.ids.{DeclId, ExprId};
+
+/// Returns `true` iff [root] is a block or call containing `#chain(...)` or `#reflect(...)`.
+///
+/// ## Params
+/// - [ast]: Parsed `AstArena`.
+/// - [root]: Expression handle.
+/// - [interner]: Shared `StringInterner`.
+///
+/// ## Returns
+/// `true` when [root] unwraps to `#chain(...)` or `#reflect(...)`.
+expr_has_chain_or_reflect(ast: AstArena, root: ExprId, interner: StringInterner) -> bool {
+  chain_sym = interner_get(interner, "chain");
+  reflect_sym = interner_get(interner, "reflect");
+  both_none = match chain_sym { #none -> true, _ -> false }
+    && match reflect_sym { #none -> true, _ -> false };
+  if both_none { false } else {
+    match unwrap_proof_tail(ast, root) {
+      #none -> false,
+      target -> match arena_expr(ast, target) {
+        #call(c) -> match arena_expr(ast, c.callee) {
+          #atom(tag) -> {
+            is_c = match chain_sym { #none -> false, cs -> tag.raw == cs.raw };
+            is_r = match reflect_sym { #none -> false, rs -> tag.raw == rs.raw };
+            is_c || is_r
+          },
+          _ -> false,
+        },
+        _ -> false,
+      },
+    }
+  }
+}
+
+/// Verifies one parsed `#chain` derivation and checks its endpoints against optional [law_body].
+local verify_and_record_chain(
+  summary: TheoriesWireSummary,
+  diags: DiagBag,
+  ast: AstArena,
+  owner_name: Utf8String,
+  law_body: ExprId | #none,
+  derivation: ChainDerivation,
+  zero_arity_ops: Set(int),
+  ambient_map: Map(int, ScopedLaw),
+  interner: StringInterner,
+) -> (TheoriesWireSummary, DiagBag) {
+  span = derivation.span;
+  match verify_chain_derivation(summary.registry, ambient_map, derivation, false, interner) {
+    #err(err) -> (summary, diag_bag_push(diags, theory_error_to_diag(err))),
+    #ok(verified) -> {
+      mismatch = match law_body {
+        #none -> false,
+        body_eid -> match ast_expr_to_theory_expr(ast, body_eid, zero_arity_ops, interner) {
+          #none -> false,
+          expected -> {
+            est = theory_binary(
+              chain_relation_to_bin_op(verified.summary_relation),
+              verified.start,
+              verified.end,
+            );
+            !theory_expr_eq(est, expected)
+          },
+        },
+      };
+      if mismatch {
+        last_idx = max(0, derivation.steps.len - 1);
+        msg = "`#chain` endpoints do not match declared law `" ++ owner_name ++ "` proposition";
+        (summary, diag_bag_push(diags, theory_error_to_diag(step_err(last_idx, msg, span))))
+      } else {
+        extra_laws = loop i {
+          initial .ex: [(TheoryLaw, TheoryEvidenceGrade)] = [];
+          while i < verified.cited_laws.len;
+          sym = verified.cited_laws[i] else #outOfBounds -> SymId(raw: -1);
+          ex' = match ambient_map.get(sym.raw) { #notFound -> ex, sl -> ex.push((sl.item, sl.grade)) };
+        }.ex;
+        ent = WiredChainEntry(owner_name:, theory_id: derivation.theory, derivation:, verified:, extra_laws:);
+        (summary with { chains = summary.chains.push(ent) }, diags)
+      }
+    },
+  }
+}
+
+/// Records one `#reflect(...)` obligation goal for post-`mix` normalizer execution.
+local record_reflect_goal(
+  summary: TheoriesWireSummary,
+  diags: DiagBag,
+  ast: AstArena,
+  owner_name: Utf8String,
+  law_body: ExprId | #none,
+  normalizer_name: SymId,
+  theory_name: Utf8String | #none,
+  zero_arity_ops: Set(int),
+  interner: StringInterner,
+  span: Span,
+) -> (TheoriesWireSummary, DiagBag) {
+  goal_opt = match law_body {
+    #none -> #none,
+    b -> ast_expr_to_theory_expr(ast, b, zero_arity_ops, interner),
+  };
+  match goal_opt {
+    #none -> {
+      err = step_err(0, "`#reflect` requires a law proposition expressible in theory IR", span);
+      (summary, diag_bag_push(diags, theory_error_to_diag(err)))
+    },
+    goal -> {
+      rg = WiredReflectGoal(owner_name:, normalizer_name:, theory_name:, goal:, span:);
+      (summary with { reflect_goals = summary.reflect_goals.push(rg) }, diags)
+    },
+  }
+}
+
+/// Checks all `#chain(...)` and `#reflect(...)` proof blocks across [top_decls].
+///
+/// ## Params
+/// - [summary]: Accumulating [TheoriesWireSummary].
+/// - [diags]: Accumulating `DiagBag`.
+/// - [ast]: Parsed `AstArena`.
+/// - [top_decls]: Top-level declaration handles.
+/// - [zero_arity_ops]: Set of 0-arity theory constant `SymId.raw` handles.
+/// - [ambient_laws]: Ambient proved `(TheoryLaw, TheoryEvidenceGrade)` pairs.
+/// - [interner]: Shared `StringInterner`.
+///
+/// ## Returns
+/// Pair `(updated_summary, updated_diags)`.
+check_unit_chains_and_reflects(
+  summary: TheoriesWireSummary,
+  diags: DiagBag,
+  ast: AstArena,
+  top_decls: [DeclId],
+  zero_arity_ops: Set(int),
+  ambient_laws: [(TheoryLaw, TheoryEvidenceGrade)],
+  interner: StringInterner,
+) -> (TheoriesWireSummary, DiagBag) {
+  ambient_map = loop i {
+    initial .m: Map(int, ScopedLaw) = Map();
+    while i < ambient_laws.len;
+    m' = match ambient_laws[i] {
+      #outOfBounds -> m,
+      pr -> m.set(pr[0].name.raw, ScopedLaw(item: pr[0], grade: pr[1])),
+    };
+  }.m;
+  st = loop i {
+    initial .sum = summary;
+    initial .dg = diags;
+    while i < top_decls.len;
+    raw_id = top_decls[i] else #outOfBounds -> -1;
+    (_, inner_id) = peel_decl_annots(ast, raw_id);
+    cand: (Utf8String, ExprId | #none, ExprId) | #none = match arena_decl(ast, inner_id) {
+      #law(lw) -> match lw.proof_expr {
+        #none -> #none,
+        p -> (match interner_resolve(interner, lw.name) { #none -> "law", s -> s }, lw.body, p),
+      },
+      #proof(pf) -> {
+        nm = match pf.name {
+          #none -> "proof",
+          s -> match interner_resolve(interner, s) { #none -> "proof", r -> r },
+        };
+        (nm, #none, pf.body)
+      },
+      _ -> #none,
+    };
+    (s2, d2) = match cand {
+      #none -> (sum, dg),
+      tr -> {
+        (owner_name, law_body, proof_eid) = tr;
+        match parse_proof_block(ast, proof_eid, sum.registry, zero_arity_ops, interner) {
+          #err(err) -> (sum, diag_bag_push(dg, theory_error_to_diag(err))),
+          #ok(p_opt) -> match p_opt {
+            #none -> (sum, dg),
+            #chain(derivation) -> verify_and_record_chain(
+              sum,
+              dg,
+              ast,
+              owner_name,
+              law_body,
+              derivation,
+              zero_arity_ops,
+              ambient_map,
+              interner,
+            ),
+            #reflect(rb) -> record_reflect_goal(
+              sum,
+              dg,
+              ast,
+              owner_name,
+              law_body,
+              rb.normalizer,
+              rb.theory_name,
+              zero_arity_ops,
+              interner,
+              rb.span,
+            ),
+          },
+        }
+      },
+    };
+    sum' = s2;
+    dg' = d2;
+  };
+  (st.sum, st.dg)
+}

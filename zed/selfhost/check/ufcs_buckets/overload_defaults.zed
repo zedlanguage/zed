@@ -1,0 +1,209 @@
+//! Receiver-filtered UFCS parameter expectation lookup and trailing-default prefix-arrow helpers for
+//! multi-arm overload value disambiguation (`R1-07b/lower-expr`).
+//!
+//! Mirrors: crates/zed-check/src/ufcs_buckets/overload_defaults.rs
+
+import check.arrow_names.dispatch.{match_labeled_sig_arg_types};
+
+import check.s5a_core.types.{FnSig, ParamSig};
+
+import resolve.lookup.{ResolvedUnit, resolved_unit_overload_candidates};
+
+import resolve.lookup_tables.{lookup_expr_resolution};
+
+import resolve.model.{DefId, OverloadSetId};
+
+import resolve.overload_slice.{candidate_view_to_raw_vec};
+
+import syntax.ast.expr_ops.{CallArg};
+
+import syntax.ast.ids.{ExprId};
+
+import types.arena_ctors.{arena_func};
+
+import types.arena_node.{TypeArena, TypeId};
+
+import types.subtype.{is_disjoint, is_subtype};
+
+/// Per-unit top-level `Decl::Bind` overload-alias index.
+///
+/// ## Fields
+/// - [rhs_to_def]: Maps single-name top-level `Decl::Bind` RHS `ExprId` -> `(DefId, has_type_annotation)`.
+/// - [aliases]: Maps top-level multi-arm overload alias `DefId.raw` -> target `OverloadSetId`.
+struct TopOverloadAliases { rhs_to_def: Map(ExprId, (DefId, bool)), aliases: Map(int, OverloadSetId) }
+
+/// Creates an empty [TopOverloadAliases].
+top_overload_aliases_new() -> TopOverloadAliases = TopOverloadAliases(rhs_to_def: Map(), aliases: Map());
+
+/// Records trailing omitted-default arity when `fn_sigs[chosen].params.len > arity`.
+///
+/// ## Params
+/// - [fn_sigs]: Function signature table keyed by `DefId.raw`.
+/// - [chosen]: Selected overload `DefId`.
+/// - [arity]: Supplied argument count.
+///
+/// ## Returns
+/// `arity` when trailing defaults were omitted, else `#none`.
+trailing_omitted_arity(fn_sigs: Map(int, FnSig), chosen: DefId, arity: int) -> int
+  | #none = match fn_sigs.get(chosen.raw) {
+  #notFound -> #none,
+  sig -> if sig.params.len > arity && arity >= 0 then arity else #none,
+};
+
+/// Evaluates `is_disjoint(arena, a, b)` returning `false` on refusal.
+local disjoint_ok(arena: TypeArena, a: TypeId, b: TypeId) -> bool = match is_disjoint(arena, a.raw, b.raw) {
+  #ok(b0) -> b0,
+  #refusal(_) -> false,
+};
+
+/// Evaluates `is_subtype(arena, a, b)` returning `false` on refusal.
+local sub_ok(arena: TypeArena, a: TypeId, b: TypeId) -> bool = match is_subtype(arena, a.raw, b.raw) {
+  #ok(b0) -> b0,
+  #refusal(_) -> false,
+};
+
+/// Appends disjoint prefix arrows `(p_0, ..., p_{k-1}) -> ret` for trailing defaulted parameters of [sig] so
+/// value-position overload checks can select a unique arm whose omitted trailing parameters have defaults.
+///
+/// ## Params
+/// - [arena0]: Semantic `TypeArena`.
+/// - [sig]: Candidate `FnSig`.
+/// - [all]: All sibling overload `FnSig`s in the set.
+/// - [ret]: Function return `TypeId`.
+/// - [out0]: Accumulating arrow `TypeId` array.
+///
+/// ## Returns
+/// Pair `(updated_arena, updated_out)`.
+push_disjoint_default_prefix_arrows(
+  arena0: TypeArena,
+  sig: FnSig,
+  all: [FnSig],
+  ret: TypeId,
+  out0: [TypeId],
+) -> (TypeArena, [TypeId]) {
+  st = loop {
+    initial k = sig.params.len;
+    initial .ar = arena0;
+    initial .out = out0;
+    while k > 0 && match sig.params[k - 1] { #outOfBounds -> false, p -> p.has_default };
+    k1 = k - 1;
+    overlaps = loop oi {
+      initial .ov = false;
+      while oi < all.len && !ov;
+      ov' = match all[oi] {
+        #outOfBounds -> false,
+        other -> if other.def_id.raw == sig.def_id.raw || other.params.len != k1 { false } else {
+          loop j {
+            initial .all_ov = true;
+            while j < k1 && all_ov;
+            sp = match sig.params[j] { #outOfBounds -> ar.never, p -> p.ty };
+            op = match other.params[j] { #outOfBounds -> ar.never, p -> p.ty };
+            all_ov' = !disjoint_ok(ar, sp, op);
+          }.all_ov
+        },
+      };
+    }.ov;
+    if !overlaps {
+      ps = loop j {
+        initial .xs: [TypeId] = [];
+        while j < k1;
+        xs' = match sig.params[j] { #outOfBounds -> xs, p -> xs.push(p.ty) };
+      }.xs;
+      rf = arena_func(ar, ps, ret);
+      ar' = rf.arena;
+      out' = out.push(rf.id);
+    };
+    k' = k1;
+  };
+  (st.ar, st.out)
+}
+
+/// Filters UFCS overload candidates in [set_id] by receiver type [recv_ty], returning the unique matching
+/// `DefId` or `#none`.
+match_ufcs_sig_by_recv(
+  arena: TypeArena,
+  fn_sigs: Map(int, FnSig),
+  resolved: ResolvedUnit,
+  set_id: OverloadSetId,
+  recv_ty: TypeId | #none,
+) -> DefId | #none {
+  cands = candidate_view_to_raw_vec(resolved_unit_overload_candidates(resolved, set_id));
+  if cands.len == 1 {
+    d0 = DefId(raw: cands[0] else #outOfBounds -> -1);
+    if fn_sigs.contains(d0.raw) then d0 else #none
+  } else {
+    match recv_ty {
+      #none -> #none,
+      rty -> {
+        st = loop i {
+          initial .hit: DefId | #none = #none;
+          initial .ambig = false;
+          while i < cands.len && !ambig;
+          d = DefId(raw: cands[i] else #outOfBounds -> -1);
+          (h2, a2) = match fn_sigs.get(d.raw) {
+            #notFound -> (hit, false),
+            s -> match s.params[0] {
+              #outOfBounds -> (hit, false),
+              p0 -> if sub_ok(arena, rty, p0.ty) {
+                match hit { #none -> (d, false), _ -> (#none, true) }
+              } else { (hit, false) },
+            },
+          };
+          hit' = h2;
+          ambig' = a2;
+        };
+        if st.ambig then #none else st.hit
+      },
+    }
+  }
+}
+
+/// Computes expected parameter types for method/UFCS or labeled calls, filtering overloaded candidates by
+/// [recv_ty] when available.
+///
+/// ## Params
+/// - [arena]: Semantic `TypeArena`.
+/// - [fn_sigs]: Function signature table keyed by `DefId.raw`.
+/// - [resolved]: Resolved compilation unit.
+/// - [call_id]: Call expression handle.
+/// - [recv_ty]: Optional receiver semantic type.
+/// - [args]: Raw AST `CallArg` list.
+/// - [is_method]: `true` for method/UFCS call (`params[1..]`).
+///
+/// ## Returns
+/// Expected argument `[TypeId]` list or `#none` to fall back to generic call-site inference.
+expected_labeled_arg_types(
+  arena: TypeArena,
+  fn_sigs: Map(int, FnSig),
+  resolved: ResolvedUnit,
+  call_id: ExprId,
+  recv_ty: TypeId | #none,
+  args: [CallArg],
+  is_method: bool,
+) -> [TypeId] | #none = if args.len == 0 { #none } else {
+  has_lbl = loop i {
+    initial .h = false;
+    while i < args.len && !h;
+    h' = match args[i] { #outOfBounds -> false, a -> !(a.label is #none) };
+  }.h;
+  if !is_method && !has_lbl { #none } else {
+    sig_def: DefId | #none = match lookup_expr_resolution(resolved.tables, call_id) {
+      #resSingle(d) -> if fn_sigs.contains(d.raw) then d else #none,
+      #resUfcs(u) -> match_ufcs_sig_by_recv(arena, fn_sigs, resolved, u.candidates, recv_ty),
+      _ -> #none,
+    };
+    match sig_def {
+      #none -> #none,
+      def_id -> match fn_sigs.get(def_id.raw) {
+        #notFound -> #none,
+        sig -> {
+          skip = if is_method then 1 else 0;
+          if skip > sig.params.len { #none } else {
+            ps: [ParamSig] = sig.params.slice(skip, sig.params.len);
+            match_labeled_sig_arg_types(ps, args, arena.any)
+          }
+        },
+      },
+    }
+  }
+};

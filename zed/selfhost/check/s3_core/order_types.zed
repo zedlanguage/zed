@@ -416,26 +416,26 @@ seq_order_fact_refine_trivial(fact: SeqOrderFact, is_len_le_one: bool) -> SeqOrd
   #trivial
 } else { fact };
 
-/// Writes [key] into framed [Hasher] [h] matching `order::lattice::write_order_key`.
+/// Writes [key] into framed `Hasher` [h] matching `order::lattice::write_order_key`.
 ///
 /// ## Params
-/// - [h]: Active [Hasher].
+/// - [h]: Active `Hasher`.
 /// - [key]: Key ID to write.
 ///
 /// ## Returns
-/// Updated [Hasher].
+/// Updated `Hasher`.
 write_order_key(h: Hasher, key: OrderKeyId) -> Hasher = h
   .write_str(key.canonical)
   .write_bytes(key.digest.as_bytes);
 
-/// Writes [fact] into framed [Hasher] [h] matching `order::lattice::write_order_fact`.
+/// Writes [fact] into framed `Hasher` [h] matching `order::lattice::write_order_fact`.
 ///
 /// ## Params
-/// - [h]: Active [Hasher].
+/// - [h]: Active `Hasher`.
 /// - [fact]: Sequence order fact to write.
 ///
 /// ## Returns
-/// Updated [Hasher].
+/// Updated `Hasher`.
 write_order_fact(h: Hasher, fact: SeqOrderFact) -> Hasher = match fact {
   #trivial -> h.write_u8(0),
   #unknown -> h.write_u8(1),

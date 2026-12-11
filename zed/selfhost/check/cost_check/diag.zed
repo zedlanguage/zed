@@ -112,7 +112,7 @@ struct CostFacetSummary {
   preallocated_bytes: int | #none,
 }
 
-/// Projects [facets] to a ZIR [CostHint] `#workSpan` for `EdgeFact.cost` publication.
+/// Projects [facets] to a ZIR `CostHint` `#workSpan` for `EdgeFact.cost` publication.
 cost_facets_zir_hint(facets: CostFacetSummary) -> CostHint = to_zir_cost_hint(
   facets.work_lb,
   facets.cost_with_multipliers,
@@ -175,7 +175,7 @@ cost_refusal_is_warning(r: CostRefusal) -> bool = match r {
   _ -> false,
 };
 
-/// Converts [r] into a structured [DiagDoc] with machine-applicable repairs.
+/// Converts [r] into a structured `DiagDoc` with machine-applicable repairs.
 cost_refusal_to_diag(r: CostRefusal) -> DiagDoc = match r {
   #bareCostExpr(bi) -> {
     msg = "`@cost(" ++ bi.rendered ++ ")` requires an explicit `O(...)`, `o(...)`, or `atMost(...)` wrapper";

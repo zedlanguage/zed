@@ -1,0 +1,351 @@
+//! Typechecking, opaque `Origin` enforcement (`design/03-02 §2.2`), runtime keypath query planning
+//! (`::keypath`, `::origin`, `::keypaths`, `keypath_shard`), and `§6.3` level-name (`::names`) propagation
+//! (`R3-02a`).
+//!
+//! Mirrors: crates/zed-check/src/keypath_check.rs
+
+import check.group.{peel_morphism_levels};
+
+import check.keypath_check_types.{
+  E_ORIGIN_OPAQUE,
+  KeypathQuery,
+  RemapWireTable,
+  compute_static_origin_anchor,
+  extract_ast_keypath_steps,
+  is_origin_ty,
+};
+
+import check.order.check_helpers.{extract_order_coll_shape};
+
+import check.remap_lit.{wrap_atoms};
+
+import check.s5b_core.diag_helpers.{e_type_mismatch, push_constrained_diag};
+
+import check.s5b_core.env.{TypeEnv};
+
+import diag.model.{diag_error};
+
+import intern.interner.{StringInterner, SymId, interner_get, interner_resolve};
+
+import resolve.lookup.{ResolvedUnit};
+
+import resolve.lookup_tables.{lookup_expr_resolution};
+
+import resolve.model.{DefId};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{AstArena, arena_expr, arena_expr_span};
+
+import syntax.ast.expr_ops.{BinOp, bin_op_as_str};
+
+import syntax.ast.ids.{ExprId};
+
+import types.arena_ctors.{arena_array, arena_atom, arena_tuple};
+
+import types.arena_node.{TypeId, arena_get};
+
+import types.arena_ops.{ty_union};
+
+import types.atoms.{extract_atoms, without_atoms};
+
+/// Emits `E_ORIGIN_OPAQUE` if either operand of `==`/`!=`/`<`/`<=`/`>`/`>=` is an opaque `Origin` handle.
+check_origin_not_compared(
+  env: TypeEnv,
+  wire: RemapWireTable,
+  interner: StringInterner,
+  op: BinOp,
+  lhs_ty: TypeId,
+  rhs_ty: TypeId,
+  span: Span,
+) -> (TypeEnv, bool) = if !is_origin_ty(env.arena, wire, lhs_ty) && !is_origin_ty(env.arena, wire, rhs_ty) {
+  (env, false)
+} else {
+  msg = "opaque `Origin` handles do not support `"
+    ++ bin_op_as_str(op)
+    ++ "`; use `.show` or `.keypath` for diagnostics (`design/03-02 §2.2`)";
+  (push_constrained_diag(env, interner, diag_error(E_ORIGIN_OPAQUE, span, msg)), true)
+};
+
+/// Emits `E_ORIGIN_OPAQUE` if a comparison binary operator compares an opaque `Origin` handle.
+check_origin_binop(
+  env: TypeEnv,
+  wire: RemapWireTable,
+  interner: StringInterner,
+  op: BinOp,
+  lhs_ty: TypeId,
+  rhs_ty: TypeId,
+  span: Span,
+) -> (TypeEnv, bool) = match op {
+  #eq -> check_origin_not_compared(env, wire, interner, op, lhs_ty, rhs_ty, span),
+  #ne -> check_origin_not_compared(env, wire, interner, op, lhs_ty, rhs_ty, span),
+  #lt -> check_origin_not_compared(env, wire, interner, op, lhs_ty, rhs_ty, span),
+  #le -> check_origin_not_compared(env, wire, interner, op, lhs_ty, rhs_ty, span),
+  #gt -> check_origin_not_compared(env, wire, interner, op, lhs_ty, rhs_ty, span),
+  #ge -> check_origin_not_compared(env, wire, interner, op, lhs_ty, rhs_ty, span),
+  _ -> (env, false),
+};
+
+/// Emits `E_ORIGIN_OPAQUE` if a `match` scrutinee has opaque `Origin` type.
+check_origin_not_matched(
+  env: TypeEnv,
+  wire: RemapWireTable,
+  interner: StringInterner,
+  scrutinee_ty: TypeId,
+  span: Span,
+) -> (TypeEnv, bool) = if !is_origin_ty(env.arena, wire, scrutinee_ty) { (env, false) } else {
+  msg = "opaque `Origin` handles cannot be pattern-matched; "
+    ++ "use `.show` or `.keypath` for diagnostics (`design/03-02 §2.2`)";
+  (push_constrained_diag(env, interner, diag_error(E_ORIGIN_OPAQUE, span, msg)), true)
+};
+
+/// Intercepts field projection on an opaque `Origin` receiver, allowing only `.show -> Utf8String` and
+/// `.keypath -> Utf8String` while forbidding internal brand access (`design/03-02 §2.2`).
+try_check_origin_field(
+  env0: TypeEnv,
+  wire0: RemapWireTable,
+  ast: AstArena,
+  interner: StringInterner,
+  id: ExprId,
+  field: SymId,
+  recv_ty: TypeId,
+  span: Span,
+) -> (TypeEnv, RemapWireTable, TypeId | #none) = if !is_origin_ty(env0.arena, wire0, recv_ty) {
+  (env0, wire0, #none)
+} else {
+  ea = extract_atoms(env0.arena, recv_ty);
+  env1 = env0 with { arena = ea.arena };
+  recv_opt: ExprId | #none = match arena_expr(ast, id) {
+    #field(f) -> f.receiver,
+    #safeField(f) -> f.receiver,
+    _ -> #none,
+  };
+  match recv_opt {
+    #none -> (env1, wire0, #none),
+    recv_expr -> {
+      fname = match interner_resolve(interner, field) { #none -> "", s -> s };
+      q_opt: KeypathQuery | #none = if fname == "show" { #originShow(recv_expr) } else if fname == "keypath" {
+        #originKeypath(recv_expr)
+      } else { #none };
+      (env2, wire1) = match q_opt {
+        #none -> {
+          msg = "opaque `Origin` exposes only `.show` and `.keypath`, not `."
+            ++ fname
+            ++ "` (`design/03-02 §2.2`)";
+          (push_constrained_diag(env1, interner, diag_error(E_ORIGIN_OPAQUE, span, msg)), wire0)
+        },
+        query -> (env1, wire0 with { keypath_queries = wire0.keypath_queries.set(id, query) }),
+      };
+      (env3, res) = wrap_atoms(env2, env2.arena.str_ty, ea.id);
+      (env3, wire1, res)
+    },
+  }
+};
+
+/// Looks up propagated `§6.3` level names reachable through wrappers or variable bindings.
+lookup_known_level_names(
+  env: TypeEnv,
+  wire: RemapWireTable,
+  ast: AstArena,
+  resolved: ResolvedUnit,
+  root: ExprId,
+) -> [Utf8String] | #none = loop {
+  initial cur = root;
+  initial step = 0;
+  initial .hit: [Utf8String] | #none = #none;
+  initial done = false;
+  while step < 64 && !done;
+  step' = step + 1;
+  match wire.expr_level_names.get(cur) {
+    #notFound -> match arena_expr(ast, cur) {
+      #name(sym) -> {
+        def_opt: DefId | #none = match lookup_expr_resolution(resolved.tables, cur) {
+          #resSingle(d) -> d,
+          _ -> env.scope_syms.get(sym.raw) else #notFound -> #none,
+        };
+        hit' = match def_opt { #none -> #none, d -> wire.def_level_names.get(d.raw) else #notFound -> #none };
+        done' = true;
+      },
+      #annotated(a) -> {
+        cur' = a.expr;
+      },
+      #else(el) -> {
+        cur' = el.expr;
+      },
+      #withFacet(wf) -> {
+        cur' = wf.base;
+      },
+      #without(wo) -> {
+        cur' = wo.base;
+      },
+      #block(blk) -> match blk.tail {
+        #none -> {
+          done' = true;
+        },
+        t -> {
+          cur' = t;
+        },
+      },
+      _ -> {
+        done' = true;
+      },
+    },
+    names -> {
+      hit' = names;
+      done' = true;
+    },
+  };
+}.hit;
+
+/// Propagates `§6.3` level names into [def_id] across single-target bindings.
+propagate_def_level_names(
+  env: TypeEnv,
+  wire: RemapWireTable,
+  ast: AstArena,
+  resolved: ResolvedUnit,
+  def_id: DefId,
+  value_expr: ExprId,
+) -> RemapWireTable = match lookup_known_level_names(env, wire, ast, resolved, value_expr) {
+  #none -> wire,
+  names -> wire with { def_level_names = wire.def_level_names.set(def_id.raw, names) },
+};
+
+/// Resolves propagated or anonymous (`"_"`) level names for [expr].
+local resolve_expr_level_names(
+  env: TypeEnv,
+  wire: RemapWireTable,
+  ast: AstArena,
+  resolved: ResolvedUnit,
+  expr: ExprId,
+  base_ty: TypeId,
+) -> (TypeEnv, [Utf8String]) = match lookup_known_level_names(env, wire, ast, resolved, expr) {
+  #none -> {
+    wa = without_atoms(env.arena, base_ty);
+    (ar1, levels, _) = peel_morphism_levels(wa.arena, wa.id, 8);
+    e1 = env with { arena = ar1 };
+    if levels.len == 0 { (e1, []) } else {
+      ns = loop _i {
+        initial .xs: [Utf8String] = [];
+        while _i < levels.len + 1;
+        xs' = xs.push("_");
+      }.xs;
+      (e1, ns)
+    }
+  },
+  names -> (env, names),
+};
+
+/// Classifies static provenance kind for [expr].
+local classify_origin_kind(
+  env: TypeEnv,
+  wire: RemapWireTable,
+  ast: AstArena,
+  expr: ExprId,
+) -> Utf8String = if env.remaps.plans.contains(expr) || wire.remap_exprs.contains(expr) { "remap" } else {
+  match arena_expr(ast, expr) {
+    #index(_) -> "index",
+    #field(_) -> "field",
+    #safeField(_) -> "field",
+    #remap(_) -> "remap",
+    #name(_) -> "binding",
+    #call(_) -> "call",
+    #methodCall(_) -> "call",
+    #infixCall(_) -> "call",
+    #int(_) -> "literal",
+    #rat(_) -> "literal",
+    #float(_) -> "literal",
+    #string(_) -> "literal",
+    #bool(_) -> "literal",
+    #atom(_) -> "literal",
+    #tuple(_) -> "literal",
+    #array(_) -> "literal",
+    #record(_) -> "literal",
+    #display(_) -> "literal",
+    _ -> "expr",
+  }
+};
+
+/// Checks `coll::keypaths` read facet.
+local check_keypaths_facet(
+  env0: TypeEnv,
+  wire0: RemapWireTable,
+  ast: AstArena,
+  interner: StringInterner,
+  id: ExprId,
+  receiver: ExprId,
+  base_ty: TypeId,
+) -> (TypeEnv, RemapWireTable, TypeId) {
+  ea = extract_atoms(env0.arena, base_ty);
+  wa = without_atoms(ea.arena, base_ty);
+  is_open_range = match arena_get(wa.arena, wa.id) { #range(_, fin) -> !fin, _ -> false };
+  (ar_sh, sh_opt) = extract_order_coll_shape(wa.arena, wa.id);
+  env1 = env0 with { arena = ar_sh };
+  env2 = if wa.id.raw != env1.arena.never.raw && wa.id.raw != env1.arena.any.raw && sh_opt is #none {
+    sp = match arena_expr_span(ast, id) { #none -> span_synthetic(), s -> s };
+    msg = "`::keypaths` requires a finite collection (`Map`, `Set`, `Array`, `Vec`, or `Range`)";
+    push_constrained_diag(env1, interner, diag_error(e_type_mismatch(), sp, msg))
+  } else { env1 };
+  wire1 = wire0 with { keypath_queries = wire0.keypath_queries.set(id, #entries(receiver)) };
+  ra = arena_array(env2.arena, env2.arena.str_ty);
+  (env3, out0) = wrap_atoms(env2 with { arena = ra.arena }, ra.id, ea.id);
+  if is_open_range {
+    match interner_get(interner, "invalid") {
+      #none -> (env3, wire1, out0),
+      sym -> {
+        at = arena_atom(env3.arena, sym.raw);
+        u = ty_union(at.arena, [out0, at.id]);
+        (env3 with { arena = u.arena }, wire1, u.id)
+      },
+    }
+  } else { (env3, wire1, out0) }
+}
+
+/// Typechecks `v::keypath`, `v::origin`, `m::keypaths`, and `x::names` facet reads, recording their exact
+/// elaboration plans on [wire0].
+try_check_keypath_read_facet(
+  env0: TypeEnv,
+  wire0: RemapWireTable,
+  ast: AstArena,
+  resolved: ResolvedUnit,
+  interner: StringInterner,
+  id: ExprId,
+  base_ty: TypeId,
+  facet: SymId | #none,
+) -> (TypeEnv, RemapWireTable, TypeId | #none) = match facet {
+  #none -> (env0, wire0, #none),
+  fsym -> match interner_resolve(interner, fsym) {
+    #none -> (env0, wire0, #none),
+    fname -> match arena_expr(ast, id) {
+      #readFacet(rf) -> if fname == "keypath" {
+        steps = extract_ast_keypath_steps(ast, interner, rf.receiver);
+        w1 = wire0 with { keypath_queries = wire0.keypath_queries.set(id, #show(rf.receiver, steps)) };
+        (env0, w1, env0.arena.str_ty)
+      } else if fname == "origin" {
+        steps = extract_ast_keypath_steps(ast, interner, rf.receiver);
+        kind = classify_origin_kind(env0, wire0, ast, rf.receiver);
+        anchor = compute_static_origin_anchor(ast, interner, rf.receiver, kind);
+        w1 = wire0 with {
+          keypath_queries = wire0.keypath_queries.set(id, #origin(rf.receiver, anchor, kind, steps)),
+        };
+        (env0, w1, wire0.origin_ty)
+      } else if fname == "keypaths" {
+        (e1, w1, t1) = check_keypaths_facet(env0, wire0, ast, interner, id, rf.receiver, base_ty);
+        (e1, w1, t1)
+      } else if fname == "names" {
+        (e1, names) = resolve_expr_level_names(env0, wire0, ast, resolved, rf.receiver, base_ty);
+        (e2, tup_ty) = if names.len == 0 { (e1, e1.arena.unit) } else {
+          ts = loop _i {
+            initial .xs: [TypeId] = [];
+            while _i < names.len;
+            xs' = xs.push(e1.arena.str_ty);
+          }.xs;
+          rt = arena_tuple(e1.arena, ts);
+          (e1 with { arena = rt.arena }, rt.id)
+        };
+        w1 = wire0 with { keypath_queries = wire0.keypath_queries.set(id, #levelNames(names)) };
+        (e2, w1, tup_ty)
+      } else { (env0, wire0, #none) },
+      _ -> (env0, wire0, #none),
+    },
+  },
+};

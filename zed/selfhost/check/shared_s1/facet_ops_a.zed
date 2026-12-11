@@ -194,15 +194,7 @@ check_extension_stage(profile: CheckerStageProfile) -> #ok(ProofGrade) | #err([D
 /// - [#forwardedToResult]: Function-level fact forwarded across curried arrows to the result type.
 type AttachmentResolution = #direct(FacetTarget) | #forwardedToResult(int, TypeId);
 
-/// Validates target compatibility and resolves curried function-result forwarding (`design/04-04 §2.3.2`).
-///
-/// ## Params
-/// - [reg]: Facet registry.
-/// - [arena]: Type arena.
-/// - [facet_id]: Target facet content address.
-/// - [written_target]: Syntactic target bitmask.
-/// - [target_ty]: Optional resolved type at the target site. Helper constructing an `E_FACET_INVALID_TARGET`
-///   diagnostic for [def] on [written_target].
+/// Helper constructing an `E_FACET_INVALID_TARGET` diagnostic for [def] on [written_target].
 ///
 /// ## Params
 /// - [def]: Facet definition.
@@ -210,7 +202,7 @@ type AttachmentResolution = #direct(FacetTarget) | #forwardedToResult(int, TypeI
 /// - [span]: Diagnostic span.
 ///
 /// ## Returns
-/// Structured [DiagDoc].
+/// Structured `DiagDoc`.
 local facet_target_err(def: FacetDef, written_target: FacetTarget, span: Span) -> DiagDoc = diag_error(
   e_facet_invalid_target(),
   span,
@@ -434,10 +426,10 @@ struct ReductionReport {
   max_possible_descents: int,
 }
 
-/// Sentinel [ReductionDef] used only in unreachable `#outOfBounds` fallbacks.
+/// Sentinel `ReductionDef` used only in unreachable `#outOfBounds` fallbacks.
 ///
 /// ## Returns
-/// Empty zero-digest [ReductionDef].
+/// Empty zero-digest `ReductionDef`.
 sentinel_red_def() -> ReductionDef = ReductionDef(
   id: ReductionId(digest: digest_zero()),
   name: "",

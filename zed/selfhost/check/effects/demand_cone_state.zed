@@ -81,7 +81,7 @@ rs_alloc_site(st: RegionState, span: Span, kind: EffectSiteKind, label: Utf8Stri
 /// ## Params
 /// - [st]: Active `RegionState`.
 /// - [anc]: Candidate ancestor `SiteId`.
-/// - [desc]: Candidate descendant `SiteId`.
+/// - [desc_s]: Candidate descendant `SiteId`.
 ///
 /// ## Returns
 /// `true` iff causally ordered `anc <= desc`.

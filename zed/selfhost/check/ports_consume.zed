@@ -36,7 +36,7 @@ struct MustConsumeDecl {
   decl_span: Span,
 }
 
-/// Converts [decl] into a ZIR [MustConsumeSpec].
+/// Converts [decl] into a ZIR `MustConsumeSpec`.
 must_consume_to_zir_spec(decl: MustConsumeDecl) -> MustConsumeSpec = MustConsumeSpec(
   resource_tag: decl.resource_tag,
   consumers: decl.consumers,
@@ -250,7 +250,7 @@ parse_must_consume_facet(arena: AstArena, root: ExprId, resource_tag: SymId, int
   }
 }
 
-/// Formats the headline message for one ZIR [ConsumeViolation].
+/// Formats the headline message for one ZIR `ConsumeViolation`.
 local violation_headline(
   tag_name: Utf8String,
   v: ConsumeViolation,
@@ -296,7 +296,7 @@ local find_decl_span(decls: [MustConsumeDecl], resource_tag: SymId) -> Span = lo
   };
 }.sp;
 
-/// Converts one ZIR [ConsumeViolation] into an `E_UNCONSUMED_RESOURCE` [DiagDoc].
+/// Converts one ZIR `ConsumeViolation` into an `E_UNCONSUMED_RESOURCE` `DiagDoc`.
 local violation_to_diag(
   module: ZirModule,
   decls: [MustConsumeDecl],

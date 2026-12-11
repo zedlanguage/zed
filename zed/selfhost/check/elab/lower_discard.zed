@@ -49,7 +49,7 @@ classify_kdiscard_item(typed: TypedUnit, expr_id: ExprId) -> DiscardKind = if ex
 ///
 /// Mirrors `crates/zed-check/src/elab/lower_discard.rs::classify_kbind_item`.
 classify_kbind_item(typed: TypedUnit, targets: [BindTarget], value_expr: ExprId) -> DiscardKind {
-  single_wild = targets.len == 1 && match targets[0] else #outOfBounds -> #wild { #wild -> true, _ -> false };
+  single_wild = targets.len == 1 && (targets[0] else #outOfBounds -> #wild) is #wild;
   if single_wild && expr_has_loose_atoms(typed, value_expr) { #guardWhole } else {
     match wild_tuple_atom_slots(typed, value_expr, targets) {
       #none -> #plain,
@@ -86,7 +86,7 @@ enter_zir_block(
   plan = plan_block(ctx.ast, ctx.typed, stmts, tail, prefix_discard, span);
   prefix_ids = block_stmt_slice_resolve(ctx.ast, plan.prefix_stmts);
   has_res = match plan.ending {
-    #tail(t) -> match t { #none -> false, _ -> true },
+    #tail(t) -> t is not #none,
     #directReturn(_) -> true,
     #guardIf(_) -> true,
     #guardDiscard(_) -> true,

@@ -53,6 +53,7 @@ struct UnitAuditState {
   verified_exports: [SymId],
   violations: [FfiViolation],
   struct_metrics: Map(int, (int, int)),
+  export_struct_metrics: Map(int, (int, int)),
   opaque_structs: Map(int, bool),
   erased_lookup: Map((int, int), bool),
 }
@@ -110,7 +111,7 @@ collect_struct_deps(
   }.deps
 }
 
-/// Extracts non-negative integer argument from a [TypeFacet].
+/// Extracts non-negative integer argument from a `TypeFacet`.
 local extract_u64_facet_arg(ast: AstArena, f: TypeFacet, it: StringInterner) -> int | #none {
   match f.args[0] {
     #outOfBounds -> #none,

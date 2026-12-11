@@ -381,25 +381,25 @@ struct JoinInput { ty: TypeId, order: SeqOrderFact, span: Span }
 /// Constructed [JoinInput].
 join_input_new(ty: TypeId, order: SeqOrderFact, span: Span) -> JoinInput = JoinInput(ty:, order:, span:);
 
-/// Writes [p] into framed [Hasher] [h] matching `join::policy::write_policy`.
+/// Writes [p] into framed `Hasher` [h] matching `join::policy::write_policy`.
 ///
 /// ## Params
-/// - [h]: Active [Hasher].
+/// - [h]: Active `Hasher`.
 /// - [p]: Three-region policy triple.
 ///
 /// ## Returns
-/// Updated [Hasher].
+/// Updated `Hasher`.
 write_join_policy(h: Hasher, p: Join3Policy) -> Hasher = h
   .write_u8(region_policy_hash_tag(p.left_only))
   .write_u8(region_policy_hash_tag(p.both))
   .write_u8(region_policy_hash_tag(p.right_only));
 
-/// Writes [ty] into framed [Hasher] [h] matching `join::policy::write_type_id`.
+/// Writes [ty] into framed `Hasher` [h] matching `join::policy::write_type_id`.
 ///
 /// ## Params
-/// - [h]: Active [Hasher].
+/// - [h]: Active `Hasher`.
 /// - [ty]: Semantic `TypeId`.
 ///
 /// ## Returns
-/// Updated [Hasher].
+/// Updated `Hasher`.
 write_join_type_id(h: Hasher, ty: TypeId) -> Hasher = h.write_u32(ty.raw);

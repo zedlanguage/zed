@@ -5,13 +5,15 @@
 
 import check.ad.tangent.{AdCheckError, JvpCurriedOut, classify_differentiability, jvp_curried_type};
 
-import check.ad.units.{AdShape, JvpUnitMode, check_jvp_shapes, check_jvp_units};
+import check.ad.units.{AdShape, JvpUnitMode, ad_shape_new, check_jvp_shapes, check_jvp_units};
 
 import check.s5a_core.arr.{s5a_int_to_str};
 
 import check.s5a_core.types_aux.{ExternalEffects, QuantityType, UnitCheckEnv};
 
 import diag.model.{DiagDoc, diag_error, diag_with_note};
+
+import domains.interval.{iv_as_singleton, iv_width};
 
 import intern.interner.{StringInterner, SymId};
 
@@ -300,6 +302,86 @@ local resolve_and_check_applied(
   },
 };
 
+/// Extracts static multidimensional shape and leaf element type from nested fixed-length arrays or sized
+/// morphisms (`0..<n -> V`).
+local static_shape_and_elem(arena: TypeArena, ty0: TypeId) -> (AdShape, TypeId) | #none {
+  st = loop {
+    initial .ty = ty0;
+    initial .dims: [int] = [];
+    initial steps = 0;
+    initial done = false;
+    while steps < 32 && !done;
+    steps' = steps + 1;
+    match arena_get(arena, ty) {
+      #array(elem, len_opt) -> match len_opt {
+        #none -> {
+          done' = true;
+        },
+        dom -> match iv_as_singleton(dom.interval) {
+          #none -> {
+            done' = true;
+          },
+          n -> if n >= 0 {
+            dims' = dims.push(n);
+            ty' = elem;
+          } else {
+            done' = true;
+          },
+        },
+      },
+      #morphism(g, p, val, fin) -> if fin && g.raw == p.raw {
+        match arena_get(arena, g) {
+          #int(dom) -> match iv_width(dom.interval) {
+            #none -> {
+              done' = true;
+            },
+            n -> if n >= 0 {
+              dims' = dims.push(n);
+              ty' = val;
+            } else {
+              done' = true;
+            },
+          },
+          _ -> {
+            done' = true;
+          },
+        }
+      } else {
+        done' = true;
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  };
+  if st.dims.len == 0 then #none else (ad_shape_new(st.dims), st.ty)
+}
+
+/// Returns `true` iff two [AdShape] descriptors have identical rank and axis extents.
+local shapes_eq(a: AdShape, b: AdShape) -> bool = if a.dims.len != b.dims.len { false } else {
+  loop i {
+    initial .ok = true;
+    while i < a.dims.len && ok;
+    ok' = (a.dims[i] else #outOfBounds -> -1) == (b.dims[i] else #outOfBounds -> -2);
+  }.ok
+};
+
+/// Returns `true` when [got] is compatible with [expected] via subtyping or equal static tensor shape +
+/// element subtyping.
+local ad_arg_compatible(arena: TypeArena, got: TypeId, expected: TypeId) -> bool = if arena_is_subtype(
+  arena,
+  got.raw,
+  expected.raw,
+) { true } else {
+  match static_shape_and_elem(arena, got) {
+    #none -> false,
+    gp -> match static_shape_and_elem(arena, expected) {
+      #none -> false,
+      ep -> shapes_eq(gp[0], ep[0]) && arena_is_subtype(arena, gp[1].raw, ep[1].raw),
+    },
+  }
+};
+
 /// Verifies arity and pairwise subtyping for applied primal and tangent arguments.
 local check_applied_args(
   arena: TypeArena,
@@ -333,7 +415,23 @@ local check_applied_args(
     gp = primal_args[idx] else #outOfBounds -> arena.never;
     et = param_tans[idx] else #outOfBounds -> arena.never;
     gt = tangent_args[idx] else #outOfBounds -> arena.never;
-    if !arena_is_subtype(arena, gp.raw, ep.raw) {
+    p_sh: AdShape | #none = match static_shape_and_elem(arena, gp) {
+      #none -> match static_shape_and_elem(arena, ep) { #none -> #none, r -> r[0] },
+      r -> r[0],
+    };
+    t_sh: AdShape | #none = match static_shape_and_elem(arena, gt) { #none -> #none, r -> r[0] };
+    sh_err: DiagDoc | #none = match p_sh {
+      #none -> #none,
+      x_sh -> match t_sh {
+        #none -> #none,
+        dx_sh -> if !shapes_eq(x_sh, dx_sh) {
+          match check_jvp_shapes([x_sh], [dx_sh], #none, span) { #ok(_) -> #none, #err(d) -> d }
+        } else { #none },
+      },
+    };
+    if !(sh_err is #none) {
+      bad' = sh_err;
+    } else if !ad_arg_compatible(arena, gp, ep) {
       bad' = diag_error(
         E_AD_NON_DIFFERENTIABLE_TYPE,
         span,
@@ -345,7 +443,7 @@ local check_applied_args(
           ++ format_type(arena, interner, ep.raw)
           ++ "`",
       );
-    } else if !arena_is_subtype(arena, gt.raw, et.raw) {
+    } else if !ad_arg_compatible(arena, gt, et) {
       bad' = diag_with_note(
         diag_error(
           E_AD_TANGENT_MISMATCH,

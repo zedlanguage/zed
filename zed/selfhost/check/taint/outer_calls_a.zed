@@ -10,7 +10,7 @@ import check.taint.call_chains.{
   ParamCallChain,
   build_param_call_args,
   param_arg_to_outer,
-  seed_call_chain,
+  seed_call_chain_step,
 };
 
 import check.taint.closure_env_map.{
@@ -39,7 +39,13 @@ import check.taint.param_mask.{
   param_mask_union,
 };
 
-import check.taint.sink_flow.{TaintBuilder, taint_builder_node, taint_builder_param_owner};
+import check.taint.sink_flow.{
+  TaintBuilder,
+  scatter_outer_fn_args,
+  scatter_param_fn_args,
+  taint_builder_node,
+  taint_builder_param_owner,
+};
 
 import check.taint.sink_nested.{eval_expr_flow_in};
 
@@ -165,7 +171,7 @@ record_outer_param_fn_call(
     #none -> b,
     cur_nid -> {
       is_lam = match taint_builder_node(b, cur_nid).key { #lambdaKey(_) -> true, _ -> false };
-      call_args = loop pos {
+      raw_args = loop pos {
         initial .out: [OuterParamFnCallArg] = [];
         while pos < args.len;
         arg = args[pos] else #outOfBounds -> CallArg(label: #none, value: #none, span: span_synthetic());
@@ -180,6 +186,7 @@ record_outer_param_fn_call(
           ),
         );
       }.out;
+      call_args = scatter_outer_fn_args(b, raw_args);
       push_outer_param_fn_call(
         b,
         cur_nid,
@@ -225,7 +232,7 @@ local extend_and_record_call_chain(
   arg_vals: [TaintVal],
   call_chains: CallChainMap,
 ) -> (TaintBuilder, CallChainMap, ParamMask) {
-  next_step = build_param_call_args(args.len, arg_vals);
+  next_step = scatter_param_fn_args(b, build_param_call_args(args.len, arg_vals));
   first_step: [ParamFnCallArg] = if chain.prior_steps.len > 0 then (chain.prior_steps[0]
     else #outOfBounds -> []) else [];
   chained_base: [[ParamFnCallArg]] = if chain.prior_steps.len > 1 {
@@ -322,19 +329,15 @@ local record_flow_param_refs(
   };
   cc1 = if !param_mask_is_empty(scan.loc_mask) {
     p: [SymId] = match scan.loc_path { #none -> [], lp -> lp };
-    seed_call_chain(call_chains, call_eid, #none, scan.loc_mask, p, args.len, arg_vals)
+    step = scatter_param_fn_args(scan.cur, build_param_call_args(args.len, arg_vals));
+    seed_call_chain_step(call_chains, call_eid, #none, scan.loc_mask, p, step)
   } else {
     match scan.outer_ch {
       #none -> call_chains,
-      oc -> seed_call_chain(
-        call_chains,
-        call_eid,
-        oc[0],
-        param_mask_single(oc[1]),
-        oc[2],
-        args.len,
-        arg_vals,
-      ),
+      oc -> {
+        step = scatter_param_fn_args(scan.cur, build_param_call_args(args.len, arg_vals));
+        seed_call_chain_step(call_chains, call_eid, oc[0], param_mask_single(oc[1]), oc[2], step)
+      },
     }
   };
   (scan.cur, cc1, scan.extra)
@@ -388,7 +391,8 @@ local record_fallback_param_calls(
     cc1 = if callee_val.outer.entries.len > 0 {
       first = callee_val.outer.entries[0]
         else #outOfBounds -> OuterCaptureEntry(owner: -1, mask: param_mask_empty());
-      seed_call_chain(call_chains, call_eid, first.owner, first.mask, [], args.len, arg_vals)
+      step = scatter_param_fn_args(b1, build_param_call_args(args.len, arg_vals));
+      seed_call_chain_step(call_chains, call_eid, first.owner, first.mask, [], step)
     } else { call_chains };
     (b1, cc1, param_mask_empty())
   },
@@ -396,7 +400,8 @@ local record_fallback_param_calls(
     pmask = acc[0];
     fpath = acc[1];
     b1 = record_param_fn_call(b, pmask, fpath, args, arg_vals);
-    cc1 = seed_call_chain(call_chains, call_eid, #none, pmask, fpath, args.len, arg_vals);
+    step = scatter_param_fn_args(b1, build_param_call_args(args.len, arg_vals));
+    cc1 = seed_call_chain_step(call_chains, call_eid, #none, pmask, fpath, step);
     (b1, cc1, pmask)
   },
 };

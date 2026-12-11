@@ -1,0 +1,189 @@
+//! Strictly iterative model-operation inlining for concrete `@model(...)` law verification
+//! (`design/04-01 §8`).
+//!
+//! Mirrors: crates/zed-check/src/theories_wire/lower.rs
+
+import check.theories.expr.{
+  TheoryBinOp,
+  TheoryCall,
+  TheoryExpr,
+  TheoryIf,
+  TheoryUnOp,
+  theory_binary,
+  theory_bool_lit,
+  theory_unary,
+};
+
+import check.theories.expr_subst.{subst_expr};
+
+import intern.interner.{SymId};
+
+import span.types.{span_synthetic};
+
+/// Concrete model operation body extracted from a `@model` struct or record field.
+///
+/// ## Fields
+/// - [params]: Parameter symbols of the concrete lambda (empty for 0-arity constants).
+/// - [body]: Lowered `TheoryExpr` body.
+struct ModelOpBody { params: [SymId], body: TheoryExpr }
+
+/// Worklist step for strictly iterative model-operation inlining.
+local type InlineStep = #visit(TheoryExpr)
+  | #unary(TheoryUnOp)
+  | #binary(TheoryBinOp)
+  | #call(SymId, int)
+  | #tuple(int)
+  | #ifExpr
+  | #finishLet(SymId, TheoryExpr);
+
+/// Pops one `TheoryExpr` from [out], returning `(rest, elem)`.
+local pop_te(out: [TheoryExpr]) -> ([TheoryExpr], TheoryExpr) = if out.len == 0 {
+  ([], theory_bool_lit(false))
+} else { (out.slice(0, out.len - 1), out[out.len - 1] else #outOfBounds -> theory_bool_lit(false)) };
+
+/// Pops trailing [len] items from [out], returning `(prefix, popped)`.
+local pop_te_many(out: [TheoryExpr], len: int) -> ([TheoryExpr], [TheoryExpr]) {
+  start = max(0, out.len - len);
+  (out.slice(0, start), out.slice(start, out.len))
+}
+
+/// Expands one `#visit(node)` step onto `(stack, out)` during [inline_model_ops].
+local step_inline_visit(
+  node: TheoryExpr,
+  op_bodies: Map(int, ModelOpBody),
+  rest: [InlineStep],
+  out: [TheoryExpr],
+) -> ([InlineStep], [TheoryExpr]) = match node {
+  #val(_) -> (rest, out.push(node)),
+  #var(s) -> {
+    repl = match op_bodies.get(s.raw) { #notFound -> node, b -> if b.params.len == 0 then b.body else node };
+    (rest, out.push(repl))
+  },
+  #unary(u) -> (rest.push(#unary(u.op)).push(#visit(u.arg)), out),
+  #binary(b) -> (rest.push(#binary(b.op)).push(#visit(b.rhs)).push(#visit(b.lhs)), out),
+  #call(c) -> (
+    loop {
+      initial i = c.args.len - 1;
+      initial .s = rest.push(#call(c.func, c.args.len));
+      while i >= 0;
+      s' = s.push(#visit(c.args[i] else #outOfBounds -> theory_bool_lit(false)));
+      i' = i - 1;
+    }.s,
+    out,
+  ),
+  #tuple(xs) -> (
+    loop {
+      initial i = xs.len - 1;
+      initial .s = rest.push(#tuple(xs.len));
+      while i >= 0;
+      s' = s.push(#visit(xs[i] else #outOfBounds -> theory_bool_lit(false)));
+      i' = i - 1;
+    }.s,
+    out,
+  ),
+  #ifExpr(ix) -> (
+    rest.push(#ifExpr).push(#visit(ix.else_branch)).push(#visit(ix.then_branch)).push(#visit(ix.cond)),
+    out,
+  ),
+  #letExpr(lt) -> (rest.push(#finishLet(lt.name, lt.body)).push(#visit(lt.value)), out),
+};
+
+/// Finishes one `#call(func, len)` inlining step, returning `#none` on capture-avoiding substitution failure.
+local step_inline_call(
+  func: SymId,
+  len: int,
+  op_bodies: Map(int, ModelOpBody),
+  out: [TheoryExpr],
+) -> [TheoryExpr] | #none {
+  (o1, args) = pop_te_many(out, len);
+  match op_bodies.get(func.raw) {
+    #notFound -> o1.push(#call(TheoryCall(func:, args:))),
+    bdef -> if bdef.params.len == args.len {
+      sub_m = loop i {
+        initial .m: Map(int, TheoryExpr) = Map();
+        while i < bdef.params.len;
+        p = bdef.params[i] else #outOfBounds -> SymId(raw: -1);
+        a = args[i] else #outOfBounds -> theory_bool_lit(false);
+        m' = m.set(p.raw, a);
+      }.m;
+      match subst_expr(bdef.body, sub_m, span_synthetic()) {
+        #err(_) -> #none,
+        #ok(inlined) -> o1.push(inlined),
+      }
+    } else { o1.push(#call(TheoryCall(func:, args:))) },
+  }
+}
+
+/// Strictly iteratively expands calls to concrete model operations in [expr].
+///
+/// Returns `#none` fail-closed if capture-avoiding substitution rejects a binder conflict.
+///
+/// ## Params
+/// - [expr]: Source `TheoryExpr`.
+/// - [op_bodies]: Map from operation `SymId.raw` to [ModelOpBody].
+///
+/// ## Returns
+/// Inlined `TheoryExpr` or `#none`.
+inline_model_ops(expr: TheoryExpr, op_bodies: Map(int, ModelOpBody)) -> TheoryExpr | #none {
+  st = loop {
+    initial stack: [InlineStep] = [#visit(expr)];
+    initial .out: [TheoryExpr] = [];
+    initial .ok = true;
+    while stack.len > 0 && ok;
+    step = stack[stack.len - 1] else #outOfBounds -> #ifExpr;
+    rest = stack.slice(0, stack.len - 1);
+    match step {
+      #visit(node) -> {
+        (s2, o2) = step_inline_visit(node, op_bodies, rest, out);
+        stack' = s2;
+        out' = o2;
+      },
+      #unary(op) -> {
+        (o1, a) = pop_te(out);
+        stack' = rest;
+        out' = o1.push(theory_unary(op, a));
+      },
+      #binary(op) -> {
+        (o1, r) = pop_te(out);
+        (o2, l) = pop_te(o1);
+        stack' = rest;
+        out' = o2.push(theory_binary(op, l, r));
+      },
+      #call(func, len) -> match step_inline_call(func, len, op_bodies, out) {
+        #none -> {
+          ok' = false;
+        },
+        o2 -> {
+          stack' = rest;
+          out' = o2;
+        },
+      },
+      #tuple(len) -> {
+        (o1, elems) = pop_te_many(out, len);
+        stack' = rest;
+        out' = o1.push(#tuple(elems));
+      },
+      #ifExpr -> {
+        (o1, eb) = pop_te(out);
+        (o2, tb) = pop_te(o1);
+        (o3, c) = pop_te(o2);
+        stack' = rest;
+        out' = o3.push(#ifExpr(TheoryIf(cond: c, then_branch: tb, else_branch: eb)));
+      },
+      #finishLet(name, body) -> {
+        (o1, val_in) = pop_te(out);
+        sub_m: Map(int, TheoryExpr) = Map().set(name.raw, val_in);
+        match subst_expr(body, sub_m, span_synthetic()) {
+          #err(_) -> {
+            ok' = false;
+          },
+          #ok(sub) -> {
+            stack' = rest.push(#visit(sub));
+            out' = o1;
+          },
+        }
+      },
+    };
+  };
+  if !st.ok || st.out.len == 0 { #none } else { st.out[st.out.len - 1] else #outOfBounds -> #none }
+}

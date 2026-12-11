@@ -32,13 +32,10 @@ import span.source_file.{utf8_byte_slice};
 import span.types.{BytePos, Span, span_new};
 
 /// Returns `true` for ASCII whitespace bytes.
-local is_ascii_ws(b: int) -> bool = b == 32 || b == 9 || b == 10 || b == 13;
-
-/// Returns `true` for ASCII alphabetic bytes.
-local is_ascii_alpha(b: int) -> bool = b >= 65 && b <= 90 || b >= 97 && b <= 122;
+local is_ascii_ws(b: int) -> bool = b is int[9..=10, 13, 32];
 
 /// Returns `true` for ASCII alphanumeric bytes.
-local is_ascii_alnum(b: int) -> bool = is_ascii_alpha(b) || b >= 48 && b <= 57;
+local is_ascii_alnum(b: int) -> bool = b is int[48..=57, 65..=90, 97..=122];
 
 /// Finds the offset of the top-level `=` separator inside a binding statement slice.
 local lhs_eq_offset(text: Utf8String) -> int {
@@ -48,15 +45,15 @@ local lhs_eq_offset(text: Utf8String) -> int {
     initial .hit = n;
     while i < n && hit == n;
     b = text.byte_at(i) else #outOfBounds -> 0;
-    if b == 40 || b == 91 || b == 123 {
+    if b is int[40, 91, 123] {
       depth' = depth + 1;
-    } else if b == 41 || b == 93 || b == 125 {
+    } else if b is int[41, 93, 125] {
       depth' = depth - 1;
     } else if b == 61 && depth <= 0 {
       prev = if i == 0 then 32 else (text.byte_at(i - 1) else #outOfBounds -> 32);
       nxt = text.byte_at(i + 1) else #outOfBounds -> 32;
-      bad_prev = prev == 61 || prev == 33 || prev == 60 || prev == 62;
-      bad_nxt = nxt == 61 || nxt == 62;
+      bad_prev = prev is int[33, 60..=62];
+      bad_nxt = nxt is int[61..=62];
       if !bad_prev && !bad_nxt {
         hit' = i;
       };
@@ -74,7 +71,7 @@ local dot_follows_binder_start(text: Utf8String, dot: int) -> bool {
   }.pos;
   if j == 0 { true } else {
     pb = text.byte_at(j - 1) else #outOfBounds -> 0;
-    if pb == 40 || pb == 123 || pb == 44 || pb == 58 { true } else if j >= 7 {
+    if pb is int[40, 44, 58, 123] { true } else if j >= 7 {
       (utf8_byte_slice(text, j - 7, j) else #none -> "") == "initial"
     } else { false }
   }
@@ -88,21 +85,28 @@ local dot_follows_binder_start(text: Utf8String, dot: int) -> bool {
 ///
 /// ## Returns
 /// Ordered `[TextEdit]` deletions.
-strip_dot_edits(source: Utf8String, stmt_span: Span) -> [TextEdit] {
+strip_dot_edits(source: Utf8String, stmt_span: Span) -> [TextEdit] = push_strip_dot_edits(
+  source,
+  stmt_span,
+  [],
+);
+
+/// Appends single-byte deletions of every binder-exposure `.` in [stmt_span] onto [out] (`RC=1` safe).
+local push_strip_dot_edits(source: Utf8String, stmt_span: Span, out: [TextEdit]) -> [TextEdit] {
   start = stmt_span.start.raw;
   end = min(stmt_span.end.raw, source.byte_len);
-  if start < 0 || start >= end { [] } else {
+  if start < 0 || start >= end { out } else {
     text = utf8_byte_slice(source, start, end) else #none -> "";
     lhs_end = lhs_eq_offset(text);
     loop i {
-      initial .edits: [TextEdit] = [];
+      initial .edits: [TextEdit] = out;
       while i < lhs_end;
       b = text.byte_at(i) else #outOfBounds -> 0;
       if b == 46 && dot_follows_binder_start(text, i) {
         nxt = text.byte_at(i + 1) else #outOfBounds -> 32;
         nxt2 = text.byte_at(i + 2) else #outOfBounds -> 32;
         is_wild = nxt == 95 && !is_ascii_alnum(nxt2);
-        is_target = is_ascii_alpha(nxt) || nxt == 95 || nxt == 40 || nxt == 123;
+        is_target = nxt is int[40, 65..=90, 95, 97..=122, 123];
         if !is_wild && is_target {
           pos = start + i;
           sp = span_new(stmt_span.file, BytePos(raw: pos), BytePos(raw: pos + 1));
@@ -127,7 +131,7 @@ local strip_dots_repair(
       while i < spans.len;
       out' = match spans[i] {
         #outOfBounds -> out,
-        sp -> if sp.is_synthetic then out else out.concat(strip_dot_edits(src, sp)),
+        sp -> if sp.is_synthetic then out else push_strip_dot_edits(src, sp, out),
       };
     }.out;
     if edits.len == 0 then #none else repair_with_safety(repair_multi(desc_s, edits), safety)

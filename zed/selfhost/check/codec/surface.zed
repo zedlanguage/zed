@@ -152,7 +152,7 @@ local codec_ctor_shape(ar0: TypeArena, name: Utf8String) -> #ok((TypeArena, Type
       #ok((rows.arena, s, rows.id, #codec))
     },
     ("gzip" | "bzip2" | "xz") -> #ok((ar0, b, b, #codec)),
-    ("tar" | "zipArchive") -> {
+    ("tar" | "zipArchive" | "rar" | "rarArchive" | "rarCompressed") -> {
       ent = arena_tuple(ar0, [s, i, b]);
       ents = arena_array(ent.arena, ent.id);
       #ok((ents.arena, b, ents.id, #codec))

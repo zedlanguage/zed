@@ -60,7 +60,7 @@ is_builtin_to(ast: AstArena, interner: StringInterner, typed: TypedUnit, eid: Ex
     #methodCall(mc) -> match interner_resolve(interner, mc.method) { #none -> "", s -> s } == "to",
     _ -> false,
   };
-  is_to && match typed_selected_call(typed, eid) { #none -> true, _ -> false }
+  is_to && typed_selected_call(typed, eid) is #none
 }
 
 /// Refuses a built-in `x.to("unit")` call that the unit pass did not plan.
@@ -138,7 +138,7 @@ emit_zir_unit_rewrite(
     initial .b = builder;
     initial .out: [ValueId] = [];
     initial .err: ElabError | #none = #none;
-    while i < rw.nodes.len && match err { #none -> true, _ -> false };
+    while i < rw.nodes.len && err is #none;
     nd = rw.nodes[i] else #outOfBounds -> #input(0);
     match nd {
       #input(idx) -> {

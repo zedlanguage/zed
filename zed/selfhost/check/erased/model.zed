@@ -304,7 +304,7 @@ erased_refusal_code(r: ErasedRefusal) -> Utf8String = match r {
   #interfaceViolation(_) -> E_ERASED_INTERFACE_VIOLATION,
 };
 
-/// Renders [r] as a structured [DiagDoc] with verified closed repairs.
+/// Renders [r] as a structured `DiagDoc` with verified closed repairs.
 erased_refusal_to_diag(r: ErasedRefusal) -> DiagDoc = match r {
   #runtimeRead(info) -> {
     kind = if info.is_field then "field" else "declaration";

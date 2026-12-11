@@ -169,6 +169,7 @@ local lower_enter(
 ) -> (TypeArena, [LowerStep], [TypeId]) = match arena_ty(ast, tid) {
   #none -> (ar, work, vals.push(ar.any)),
   #infer -> (ar, work, vals.push(ar.any)),
+  #hole -> (ar, work, vals.push(ar.any)),
   #anyAtom -> (ar, work, vals.push(ar.any_atom)),
   #litBool(b) -> (ar, work, vals.push(if b then ar.bool_true else ar.bool_false)),
   #litString(_) -> (ar, work, vals.push(ar.str_ty)),

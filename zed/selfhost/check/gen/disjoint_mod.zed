@@ -39,7 +39,7 @@ local set_bool(xs: [bool], idx: int, val: bool) -> [bool] = if idx >= 0 && idx <
   xs.set(idx, val) else #outOfBounds -> []
 } else { xs };
 
-/// Sorts [xs] by `(lo, hi)` via iterative `$O(n \log n)` merge sort.
+/// Sorts [xs] by `(lo, hi)` via iterative `$O(n \log n)` merge sort (`RC=1` safe).
 local sort_res_by_lo_hi(xs: [ResidueEntry]) -> [ResidueEntry] {
   n = xs.len;
   if n <= 1 { xs } else {
@@ -50,34 +50,30 @@ local sort_res_by_lo_hi(xs: [ResidueEntry]) -> [ResidueEntry] {
       while w < n;
       nxt = loop {
         initial start = 0;
+        initial i = 0;
+        initial j = min(w, n);
         initial .out: [ResidueEntry] = [];
-        while start < n;
+        while out.len < n;
         mid = min(start + w, n);
         end = min(start + w * 2, n);
-        out' = loop {
-          initial i = start;
-          initial j = mid;
-          initial .acc = out;
-          while i < mid || j < end;
-          if i >= mid {
-            acc' = acc.push(cur[j] else #outOfBounds -> dflt);
-            j' = j + 1;
-          } else if j >= end {
-            acc' = acc.push(cur[i] else #outOfBounds -> dflt);
-            i' = i + 1;
-          } else {
-            a = cur[i] else #outOfBounds -> dflt;
-            b = cur[j] else #outOfBounds -> dflt;
-            if a.lo < b.lo || a.lo == b.lo && a.hi <= b.hi {
-              acc' = acc.push(a);
-              i' = i + 1;
-            } else {
-              acc' = acc.push(b);
-              j' = j + 1;
-            };
-          };
-        }.acc;
-        start' = end;
+        take_j = if i >= mid { true } else if j >= end { false } else {
+          a = cur[i] else #outOfBounds -> dflt;
+          b = cur[j] else #outOfBounds -> dflt;
+          !(a.lo < b.lo || a.lo == b.lo && a.hi <= b.hi)
+        };
+        out' = out.push(
+          if take_j then (cur[j] else #outOfBounds -> dflt) else (cur[i] else #outOfBounds -> dflt),
+        );
+        ni = if take_j then i else i + 1;
+        nj = if take_j then j + 1 else j;
+        if ni >= mid && nj >= end {
+          start' = end;
+          i' = end;
+          j' = min(end + w, n);
+        } else {
+          i' = ni;
+          j' = nj;
+        };
       }.out;
       cur' = nxt;
       w' = w * 2;
@@ -102,7 +98,9 @@ local check_modulus_pair(
       #outOfBounds -> m,
       e -> {
         k = e.rem mod g else #divByZero -> 0;
-        m.set(k, (m.get(k) else #notFound -> er).push(e))
+        cur = m.get(k) else #notFound -> er;
+        m0 = m.set(k, er);
+        m0.set(k, cur.push(e))
       },
     };
   }.m;
@@ -117,7 +115,8 @@ local check_modulus_pair(
         if by_g1.contains(k) {
           cur = m.get(k) else #notFound -> er;
           ks1 = if cur.len == 0 then keys.push(k) else keys;
-          (m.set(k, cur.push(e)), ks1)
+          m0 = m.set(k, er);
+          (m0.set(k, cur.push(e)), ks1)
         } else { (m, keys) }
       },
     };

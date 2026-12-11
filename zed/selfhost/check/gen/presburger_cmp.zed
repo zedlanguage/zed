@@ -63,7 +63,11 @@ closed_form_exact_const(cf: ClosedFormLen) -> int | #none {
         (srest, item) = stack.pop() else #empty -> (es, #exactConst(0));
         match item {
           #minForms(sub) -> {
-            stack' = srest ++ sub;
+            stack' = loop j {
+              initial .s = srest;
+              while j < sub.len;
+              s' = match sub[j] { #outOfBounds -> s, f -> s.push(f) };
+            }.s;
           },
           leaf -> match closed_form_exact_const(leaf) {
             #none -> {
@@ -123,7 +127,7 @@ match_presburger_stop_cmp(
   bound_const: int | #none,
   norm_op: BinOp,
   stop_when_true: bool,
-) -> ClosedFormLen | #none = if stop_when_true && match norm_op { #eq -> true, _ -> false } {
+) -> ClosedFormLen | #none = if stop_when_true && norm_op == #eq {
   match_exact_eq_stop(ind, is_primed_lhs, bound_const)
 } else {
   (valid_dir, inc_adj) = if !stop_when_true {
@@ -147,7 +151,7 @@ match_presburger_stop_cmp(
     min_steps = if stop_when_true then 1 else 0;
     abs_step = if ind.step < 0 then 0 - ind.step else ind.step;
     adj = if stop_when_true && !is_primed_lhs then inc_adj + abs_step else inc_adj;
-    no_start = match ind.start { #none -> true, _ -> false };
+    no_start = ind.start is #none;
     start_is_zero = match ind.start_const { #none -> false, v -> v == 0 };
     if !stop_when_true && no_start && start_is_zero && ind.step == 1 {
       match bound_const { #none -> #maxZero(bound_expr, adj), bc -> #exactConst(max(bc + adj, 0)) }
@@ -182,8 +186,7 @@ local is_loop_invariant_bound(
   non_invariant: Set(int),
 ) -> bool = match extract_const_i64(arena, interner, eid) {
   #none -> match arena_expr(arena, eid) {
-    #name(s) -> !non_invariant.contains(s.raw)
-      && match primed_base_name(interner, s) { #none -> true, _ -> false },
+    #name(s) -> !non_invariant.contains(s.raw) && primed_base_name(interner, s) is #none,
     _ -> false,
   },
   _ -> true,

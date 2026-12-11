@@ -62,7 +62,7 @@ build_top_overload_aliases(ast: AstArena, resolved: ResolvedUnit) -> TopOverload
   TopOverloadAliases(rhs_to_def: rhs_map, aliases: Map())
 }
 
-/// Computes and caches the intersection-arrow [TypeId] of overload set [set_id].
+/// Computes and caches the intersection-arrow `TypeId` of overload set [set_id].
 overload_set_inter_type(env: TypeEnv, resolved: ResolvedUnit, set_id: OverloadSetId) -> (TypeEnv, TypeId) {
   match env.overload_set_tys.get(set_id.raw) {
     #notFound -> {

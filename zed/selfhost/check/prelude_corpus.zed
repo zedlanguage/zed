@@ -1,0 +1,362 @@
+//! Corpus-driven prelude types (`char32`, `Lines`), prelude function seeding (`char32`, `mix`), return
+//! refinement, named-field atom type lowering, and iterative `TupleParam` binding (`design/03-03`).
+//!
+//! Mirrors: crates/zed-check/src/prelude_corpus.rs
+
+import check.atom_fields.{AtomFieldTable, atom_field_register_type_fields};
+
+import check.prelude_corpus_parse.{prune_const_cast_invalid};
+
+import check.s5a_core.env_ops.{peel_mu_head};
+
+import check.s5a_core.types.{FnSig, ParamSig};
+
+import check.s5b_core.types_base.{ResolvedCallArg};
+
+import domains.interval.{iv_at_least, iv_from_i64};
+
+import intern.interner.{SymId};
+
+import resolve.lookup.{ResolvedUnit};
+
+import resolve.lookup_tables.{lookup_pat_resolution};
+
+import resolve.model.{DefId};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{AstArena, arena_expr, arena_pat, arena_pat_span};
+
+import syntax.ast.expr_ops.{Param};
+
+import syntax.ast.ids.{DeclId, ExprId, PatId};
+
+import syntax.ast.side.{arena_decl_param_pat, arena_expr_param_pat};
+
+import types.arena_ctors.{
+  arena_array,
+  arena_atom_payload,
+  arena_func,
+  arena_int_interval,
+  arena_map,
+  arena_tuple,
+};
+
+import types.arena_node.{TypeArena, TypeId, arena_carriers, arena_get};
+
+import types.arena_ops.{ty_union};
+
+import types.atoms.{without_atoms};
+
+import types.carrier.{carrier_mask, carrier_mask_contains, carrier_mask_diff, carrier_mask_is_empty};
+
+import types.subtype.{is_subtype};
+
+import types.union_project.{project_record_field, project_tuple_elem};
+
+/// Evaluates `is_subtype(arena, sub, sup)` returning `false` on refusal.
+local sub_ok(arena: TypeArena, sub: TypeId, sup: TypeId) -> bool = match is_subtype(arena, sub.raw, sup.raw) {
+  #ok(b) -> b,
+  #refusal(_) -> false,
+};
+
+/// Builds the canonical Unicode scalar value domain (`0..=0xD7FF | 0xE000..=0x10FFFF`).
+unicode_scalar_type(arena: TypeArena) -> (TypeArena, TypeId) {
+  low = arena_int_interval(arena, iv_from_i64(0, 55295));
+  high = arena_int_interval(low.arena, iv_from_i64(57344, 1114111));
+  u = ty_union(high.arena, [low.id, high.id]);
+  (u.arena, u.id)
+}
+
+/// Lowers corpus-driven prelude named types (`char32`, `Lines`).
+lower_corpus_prelude_type(arena: TypeArena, name: Utf8String) -> (TypeArena, TypeId | #none) = if name
+  == "char32" {
+  (a1, t1) = unicode_scalar_type(arena);
+  (a1, t1)
+} else if name == "Lines" {
+  arr_str = arena_array(arena, arena.str_ty);
+  non_neg = arena_int_interval(arr_str.arena, iv_at_least(0));
+  map_str = arena_map(non_neg.arena, non_neg.id, arena.str_ty);
+  u = ty_union(map_str.arena, [arr_str.id, map_str.id]);
+  (u.arena, u.id)
+} else { (arena, #none) };
+
+/// Seeds prelude function signatures for `char32` and `mix`, returning `(arena, (fn_ty, FnSig) | #none)`.
+seed_corpus_prelude_func(
+  arena: TypeArena,
+  invalid_ty: TypeId,
+  def_id: DefId,
+  sym: SymId,
+  name: Utf8String,
+  span: Span,
+) -> (TypeArena, (TypeId, FnSig) | #none) = if name == "char32" {
+  arg_u = ty_union(arena, [arena.int_ty, arena.str_ty]);
+  (a1, scalar) = unicode_scalar_type(arg_u.arena);
+  ret_u = ty_union(a1, [scalar, invalid_ty]);
+  fn_r = arena_func(ret_u.arena, [arg_u.id], ret_u.id);
+  ps = [ParamSig(name: sym, ty: arg_u.id, has_default: false, span:)];
+  sig = FnSig(
+    def_id:,
+    name: sym,
+    params: ps,
+    ret_ty: ret_u.id,
+    is_method: false,
+    is_prelude: true,
+    span:,
+    ret_span: #none,
+  );
+  (fn_r.arena, (fn_r.id, sig))
+} else if name == "mix" {
+  any = arena.any;
+  fn_r = arena_func(arena, [any, any], any);
+  ps = [
+    ParamSig(name: sym, ty: any, has_default: false, span:),
+    ParamSig(name: sym, ty: any, has_default: false, span:),
+  ];
+  sig = FnSig(
+    def_id:,
+    name: sym,
+    params: ps,
+    ret_ty: any,
+    is_method: false,
+    is_prelude: true,
+    span:,
+    ret_span: #none,
+  );
+  (fn_r.arena, (fn_r.id, sig))
+} else { (arena, #none) };
+
+/// Refines return types for corpus-driven prelude casts and combinators (`int(Utf8String)`, `f64(...)`,
+/// `char32(...)`, `mix(fn, arg)`).
+refine_corpus_prelude_return(
+  arena: TypeArena,
+  invalid_ty: TypeId,
+  name: Utf8String,
+  args: [ResolvedCallArg],
+) -> (TypeArena, TypeId | #none) = if name == "int" && args.len == 1 {
+  a0 = match args[0] { #outOfBounds -> arena.never, a -> a.ty };
+  non_atom = carrier_mask_diff(arena_carriers(arena, a0), carrier_mask(#atom));
+  only_str = carrier_mask_contains(non_atom, #utf8String)
+    && carrier_mask_is_empty(carrier_mask_diff(non_atom, carrier_mask(#utf8String)));
+  if only_str {
+    u = ty_union(arena, [arena.int_ty, invalid_ty]);
+    (u.arena, u.id)
+  } else { (arena, #none) }
+} else if name == "f64" && args.len == 1 {
+  a0 = match args[0] { #outOfBounds -> arena.never, a -> a.ty };
+  non_atom = carrier_mask_diff(arena_carriers(arena, a0), carrier_mask(#atom));
+  if carrier_mask_contains(non_atom, #utf8String) {
+    u = ty_union(arena, [arena.f64_ty, invalid_ty]);
+    (u.arena, u.id)
+  } else { (arena, arena.f64_ty) }
+} else if name == "char32" && args.len == 1 {
+  a0 = match args[0] { #outOfBounds -> arena.never, a -> a.ty };
+  (a1, scalar) = unicode_scalar_type(arena);
+  wa = without_atoms(a1, a0);
+  if wa.id.raw != wa.arena.never.raw && sub_ok(wa.arena, wa.id, scalar) { (wa.arena, wa.id) } else {
+    u = ty_union(wa.arena, [scalar, invalid_ty]);
+    (u.arena, u.id)
+  }
+} else if name == "mix" && args.len == 2 {
+  f0 = match args[0] { #outOfBounds -> arena.never, a -> a.ty };
+  wa = without_atoms(arena, f0);
+  match arena_get(wa.arena, wa.id) {
+    #fnTy(params, ret) -> if params.len > 0 {
+      rf = arena_func(wa.arena, params.slice(1, params.len), ret);
+      (rf.arena, rf.id)
+    } else { (wa.arena, #none) },
+    _ -> (wa.arena, #none),
+  }
+} else { (arena, #none) };
+
+/// Lowers `AstType::AtomApply` while keeping canonical indexed payloads and registering any labeled field
+/// schema in [atom_fields].
+finish_atom_apply_type(
+  arena: TypeArena,
+  atom_fields: AtomFieldTable,
+  tag: SymId,
+  labels: [SymId | #none],
+  args: [TypeId],
+) -> (TypeArena, AtomFieldTable, TypeId) {
+  af1 = atom_field_register_type_fields(atom_fields, tag, labels);
+  (ar1, payload) = if args.len == 0 { (arena, arena.any) } else if args.len == 1 {
+    (arena, args[0] else #outOfBounds -> arena.any)
+  } else {
+    rt = arena_tuple(arena, args);
+    (rt.arena, rt.id)
+  };
+  ra = arena_atom_payload(ar1, tag.raw, payload);
+  (ra.arena, af1, ra.id)
+}
+
+/// Iteratively collects `(def_id, sym, ty)` bindings for a destructuring `TupleParam` pattern [root].
+collect_param_pat_bindings(
+  arena0: TypeArena,
+  ast: AstArena,
+  resolved: ResolvedUnit,
+  binder_defs: Map((int, int, int, int), DefId),
+  root: PatId,
+  root_ty: TypeId,
+) -> (TypeArena, [(DefId, SymId, TypeId)]) {
+  st = loop {
+    initial .ar = arena0;
+    initial work: [(PatId, TypeId)] = [(root, root_ty)];
+    initial .out: [(DefId, SymId, TypeId)] = [];
+    while work.len > 0;
+    cur = work[work.len - 1] else #outOfBounds -> (-1, ar.never);
+    rest = work.slice(0, work.len - 1);
+    pid = cur[0];
+    cur_ty = cur[1];
+    pspan = match arena_pat_span(ast, pid) { #none -> span_synthetic(), s -> s };
+    (ar2, w2, o2) = match arena_pat(ast, pid) {
+      #name(sym) -> {
+        d_opt: DefId | #none = match lookup_pat_resolution(resolved.tables, pid) {
+          #resSingle(d) -> d,
+          _ -> binder_defs.get((sym.raw, pspan.file.raw, pspan.start.raw, pspan.end.raw))
+            else #notFound -> #none,
+        };
+        match d_opt { #none -> (ar, rest, out), d -> (ar, rest, out.push((d, sym, cur_ty))) }
+      },
+      #tuple(items) -> {
+        inn = loop {
+          initial i = items.len - 1;
+          initial .a = ar;
+          initial .w = rest;
+          while i >= 0;
+          pr = project_tuple_elem(a, cur_ty.raw, items.len, i);
+          a' = pr.arena;
+          w' = w.push((items[i] else #outOfBounds -> -1, TypeId(raw: pr.id)));
+          i' = i - 1;
+        };
+        (inn.a, inn.w, out)
+      },
+      #record(fields) -> {
+        inn = loop {
+          initial i = fields.len - 1;
+          initial .a = ar;
+          initial .w = rest;
+          initial .o = out;
+          while i >= 0;
+          (a2, w2i, o2i) = match fields[i] {
+            #outOfBounds -> (a, w, o),
+            f -> {
+              pr = project_record_field(a, cur_ty.raw, f.name.raw);
+              fty = TypeId(raw: pr.id);
+              match f.pat {
+                #none -> match binder_defs.get(
+                  (f.name.raw, f.span.file.raw, f.span.start.raw, f.span.end.raw),
+                ) {
+                  #notFound -> (pr.arena, w, o),
+                  d -> (pr.arena, w, o.push((d, f.name, fty))),
+                },
+                sub -> (pr.arena, w.push((sub, fty)), o),
+              }
+            },
+          };
+          a' = a2;
+          w' = w2i;
+          o' = o2i;
+          i' = i - 1;
+        };
+        (inn.a, inn.w, inn.o)
+      },
+      _ -> (ar, rest, out),
+    };
+    ar' = ar2;
+    work' = w2;
+    out' = o2;
+  };
+  (st.ar, st.out)
+}
+
+/// Resolves bindings for one lambda parameter (including attached `TupleParam` destructuring).
+collect_lambda_param_bindings(
+  arena: TypeArena,
+  ast: AstArena,
+  resolved: ResolvedUnit,
+  binder_defs: Map((int, int, int, int), DefId),
+  lambda_id: ExprId,
+  param_idx: int,
+  param: Param,
+  pty: TypeId,
+) -> (TypeArena, [(DefId, SymId, TypeId)]) = match arena_expr_param_pat(ast, lambda_id, param_idx) {
+  #none -> match binder_defs.get(
+    (param.name.raw, param.span.file.raw, param.span.start.raw, param.span.end.raw),
+  ) {
+    #notFound -> (arena, []),
+    d -> (arena, [(d, param.name, pty)]),
+  },
+  pid -> collect_param_pat_bindings(arena, ast, resolved, binder_defs, pid, pty),
+};
+
+/// Resolves bindings for any destructuring `TupleParam` attached to declaration [decl_id].
+collect_decl_param_pat_bindings(
+  arena: TypeArena,
+  ast: AstArena,
+  resolved: ResolvedUnit,
+  binder_defs: Map((int, int, int, int), DefId),
+  decl_id: DeclId,
+  param_idx: int,
+  pty: TypeId,
+) -> (TypeArena, [(DefId, SymId, TypeId)]) = match arena_decl_param_pat(ast, decl_id, param_idx) {
+  #none -> (arena, []),
+  pid -> collect_param_pat_bindings(arena, ast, resolved, binder_defs, pid, pty),
+};
+
+/// Classifies `expr is [not] T` when it reduces exactly to `IsAnyAtom` (`false`) or `!IsAnyAtom` (`true`).
+classify_atom_complement_is(
+  arena: TypeArena,
+  is_test_types: Map(ExprId, TypeId),
+  expr_types: Map(ExprId, TypeId),
+  ast: AstArena,
+  eid: ExprId,
+) -> bool | #none = match is_test_types.get(eid) {
+  #notFound -> #none,
+  test_ty -> {
+    test_head = peel_mu_head(arena, test_ty);
+    match arena_get(arena, test_head) {
+      #anyAtom -> false,
+      _ -> if carrier_mask_contains(arena_carriers(arena, test_ty), #atom) { #none } else {
+        match arena_expr(ast, eid) {
+          #is(is_e) -> match expr_types.get(is_e.expr) {
+            #notFound -> #none,
+            target_ty -> {
+              st = loop {
+                initial work: [TypeId] = [target_ty];
+                initial .saw_non_atom = false;
+                initial .ok = true;
+                while work.len > 0 && ok;
+                tid = work[work.len - 1] else #outOfBounds -> arena.never;
+                rest = work.slice(0, work.len - 1);
+                head = peel_mu_head(arena, tid);
+                (w2, sna2, ok2) = match arena_get(arena, head) {
+                  #never -> (rest, saw_non_atom, true),
+                  #atom(_) -> (rest, saw_non_atom, true),
+                  #atomPayload(_, _) -> (rest, saw_non_atom, true),
+                  #anyAtom -> (rest, saw_non_atom, true),
+                  #union(arms) -> (rest.concat(arms), saw_non_atom, true),
+                  _ -> if sub_ok(arena, head, test_ty) then (rest, true, true) else (
+                    rest,
+                    saw_non_atom,
+                    false,
+                  ),
+                };
+                work' = w2;
+                saw_non_atom' = sna2;
+                ok' = ok2;
+              };
+              if st.ok && st.saw_non_atom then true else #none
+            },
+          },
+          _ -> #none,
+        }
+      },
+    }
+  },
+};
+
+/// Touch helper exporting `prune_const_cast_invalid` transitively.
+prelude_corpus_parse_touch() -> int {
+  _ = prune_const_cast_invalid;
+  1
+}

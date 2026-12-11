@@ -1,5 +1,5 @@
 //! `TypeId -> KeyDomain` lowering with exactness tracking and exact counterexample inhabitation checking
-//! against original semantic [TypeId]s (`R3-02a`).
+//! against original semantic `TypeId`s (`R3-02a`).
 //!
 //! Mirrors: crates/zed-check/src/witness/domain.rs
 
@@ -159,7 +159,7 @@ lower_type_to_key_domain(arena: TypeArena, ty: TypeId) -> (KeyDomain, bool) {
   }
 }
 
-/// Lowers a semantic [TypeId] iteratively into its sound [KeyDomain].
+/// Lowers a semantic `TypeId` iteratively into its sound `KeyDomain`.
 type_to_key_domain(arena: TypeArena, ty: TypeId) -> KeyDomain = lower_type_to_key_domain(arena, ty)[0];
 
 /// Extracts uniform tuple columns from a tuple or union of same-arity tuples.

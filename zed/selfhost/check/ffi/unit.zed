@@ -10,7 +10,7 @@ import check.ffi.represent_agg.{align_up_checked, is_pow2};
 
 import check.ffi.struct_layout.{StructLayoutCursor, struct_cursor_new};
 
-import check.ffi.unit_decls.{audit_export_decl, audit_foreign_decl};
+import check.ffi.unit_decls.{audit_export_decl, audit_foreign_decl, populate_export_plain_structs};
 
 import check.ffi.unit_fields.{
   UnitAuditState,
@@ -65,7 +65,7 @@ struct FfiUnitReport {
 /// Returns `true` iff zero FFI violations were detected.
 ffi_report_is_ok(rep: FfiUnitReport) -> bool = rep.violations.len == 0;
 
-/// Renders every violation in [rep] as a structured [DiagDoc].
+/// Renders every violation in [rep] as a structured `DiagDoc`.
 ffi_report_diagnostics(rep: FfiUnitReport) -> [DiagDoc] = loop i {
   initial .acc: [DiagDoc] = [];
   while i < rep.violations.len;
@@ -192,6 +192,8 @@ local place_ast_struct_fields(
     opaque_structs: st.opaque_structs,
     interner: it,
     allow_lost_atom: false,
+    allow_isolate_atoms: false,
+    allow_arena_mode: false,
   );
   res = loop i {
     initial .cur = struct_cursor_new(st.target, parsed.pack);
@@ -367,6 +369,7 @@ check_unit_ffi(
     verified_exports: [],
     violations: [],
     struct_metrics: Map(),
+    export_struct_metrics: Map(),
     opaque_structs: Map(),
     erased_lookup: Map(),
   );
@@ -398,7 +401,8 @@ check_unit_ffi(
       row -> audit_one_foreign_struct(ast, interner, st, row[0], row[1], row[2], row[3]),
     };
   }.st;
-  st2 = audit_unit_callables(ast, top_decls, interner, st1);
+  st1b = populate_export_plain_structs(ast, interner, st1, top_decls);
+  st2 = audit_unit_callables(ast, top_decls, interner, st1b);
   imp_set = loop i {
     initial .m: Map(int, bool) = Map();
     while i < st2.verified_imports.len;

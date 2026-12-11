@@ -7,13 +7,15 @@ import check.shared_s1.effects.{EffectTable};
 
 import check.shared_s1.typed_ctx.{ResolvedUnitCtx};
 
-import check.taint.closure_env_map.{OuterParamFnCall, ParamFnCall};
+import check.taint.closure_env_map.{OuterParamFnCall, OuterParamFnCallArg, ParamFnCall};
 
 import check.taint.env_arena_a.{ClosureEnvArena, EnvId, closure_env_arena_new, env_id_empty};
 
-import check.taint.lattice_a.{TaintLattice, TaintSet};
+import check.taint.lattice_a.{TaintLattice, TaintSet, taint_set_clean};
 
-import check.taint.param_mask.{OuterCaptures, ParamMask, param_mask_empty};
+import check.taint.param_flow.{ParamFnCallArg};
+
+import check.taint.param_mask.{OuterCaptures, ParamMask, outer_captures_empty, param_mask_empty};
 
 import check.taint.sink_flow_a.{
   CallableMeta,
@@ -45,6 +47,8 @@ import syntax.ast.ids.{DeclId, ExprId};
 /// - [ast]: Surface AST arena.
 /// - [resolved]: Resolved unit context.
 /// - [selected_calls]: Optional overload-selected callee map (`ExprId -> DefId`).
+/// - [indirect_arg_orders]: Optional indirect-call argument slot permutations (`ExprId -> [int]`).
+/// - [cur_call_eid]: Currently active call `ExprId` for indirect slot permutation lookup.
 /// - [effects]: External-effect and dead-branch table.
 /// - [interner]: String interner.
 /// - [config]: Active [TaintConfig].
@@ -89,6 +93,8 @@ struct TaintBuilder {
   ast: AstArena,
   resolved: ResolvedUnitCtx,
   selected_calls: Map(int, DefId) | #none,
+  indirect_arg_orders: Map(int, [int]) | #none,
+  cur_call_eid: ExprId | #none,
   effects: EffectTable,
   interner: StringInterner,
   config: TaintConfig,
@@ -131,22 +137,24 @@ struct TaintBuilder {
   ret_env_changed: bool,
 }
 
-/// Initializes a fresh [TaintBuilder] indexing all parameter/local/value binders from [resolved].
+/// Initializes a fresh [TaintBuilder] with optional indirect-call argument slot permutations.
 ///
 /// ## Params
 /// - [ast]: Surface AST arena.
 /// - [resolved]: Resolved unit context.
 /// - [selected_calls]: Optional overload-selected calls map.
+/// - [indirect_arg_orders]: Optional indirect-call argument slot permutation map.
 /// - [effects]: Unit external-effect table.
 /// - [interner]: String interner.
 /// - [config]: Taint configuration.
 ///
 /// ## Returns
 /// Initialized [TaintBuilder].
-taint_builder_new(
+taint_builder_new_full(
   ast: AstArena,
   resolved: ResolvedUnitCtx,
   selected_calls: Map(int, DefId) | #none,
+  indirect_arg_orders: Map(int, [int]) | #none,
   effects: EffectTable,
   interner: StringInterner,
   config: TaintConfig,
@@ -167,6 +175,8 @@ taint_builder_new(
     ast:,
     resolved:,
     selected_calls:,
+    indirect_arg_orders:,
+    cur_call_eid: #none,
     effects:,
     interner:,
     config:,
@@ -209,6 +219,103 @@ taint_builder_new(
     ret_env_changed: false,
   )
 }
+
+/// Initializes a fresh [TaintBuilder] indexing all parameter/local/value binders from [resolved].
+///
+/// ## Params
+/// - [ast]: Surface AST arena.
+/// - [resolved]: Resolved unit context.
+/// - [selected_calls]: Optional overload-selected calls map.
+/// - [effects]: Unit external-effect table.
+/// - [interner]: String interner.
+/// - [config]: Taint configuration.
+///
+/// ## Returns
+/// Initialized [TaintBuilder].
+taint_builder_new(
+  ast: AstArena,
+  resolved: ResolvedUnitCtx,
+  selected_calls: Map(int, DefId) | #none,
+  effects: EffectTable,
+  interner: StringInterner,
+  config: TaintConfig,
+) -> TaintBuilder = taint_builder_new_full(ast, resolved, selected_calls, #none, effects, interner, config);
+
+/// Returns the recorded indirect-call argument permutation for `b.cur_call_eid` when its length matches
+/// [arg_len], or `#none`.
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [arg_len]: Argument count at the active call site.
+///
+/// ## Returns
+/// Matching slot permutation or `#none`.
+cur_call_indirect_perm(b: TaintBuilder, arg_len: int) -> [int] | #none = match b.indirect_arg_orders {
+  #none -> #none,
+  orders -> match b.cur_call_eid {
+    #none -> #none,
+    eid -> match orders.get(eid) { #notFound -> #none, perm -> if perm.len == arg_len then perm else #none },
+  },
+};
+
+/// Reorders recorded [items] into callee parameter slot order when an indirect-call permutation applies.
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [items]: Raw source-ordered parameter call arguments.
+///
+/// ## Returns
+/// Slot-ordered parameter call arguments.
+scatter_param_fn_args(
+  b: TaintBuilder,
+  items: [ParamFnCallArg],
+) -> [ParamFnCallArg] = match cur_call_indirect_perm(b, items.len) {
+  #none -> items,
+  perm -> {
+    def_item = ParamFnCallArg(label: #none, param_mask: param_mask_empty(), taint: taint_set_clean());
+    loop i {
+      initial .ordered = items;
+      while i < perm.len && i < items.len;
+      slot = perm[i] else #outOfBounds -> -1;
+      it = items[i] else #outOfBounds -> def_item;
+      ordered' = if slot >= 0 && slot < ordered.len { ordered.set(slot, it) else #outOfBounds -> [] } else {
+        ordered
+      };
+    }.ordered
+  },
+};
+
+/// Reorders outer [items] into callee parameter slot order when an indirect-call permutation applies.
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [items]: Raw source-ordered outer parameter call arguments.
+///
+/// ## Returns
+/// Slot-ordered outer parameter call arguments.
+scatter_outer_fn_args(
+  b: TaintBuilder,
+  items: [OuterParamFnCallArg],
+) -> [OuterParamFnCallArg] = match cur_call_indirect_perm(b, items.len) {
+  #none -> items,
+  perm -> {
+    def_item = OuterParamFnCallArg(
+      label: #none,
+      param_mask: param_mask_empty(),
+      outer: outer_captures_empty(),
+      taint: taint_set_clean(),
+    );
+    loop i {
+      initial .ordered = items;
+      while i < perm.len && i < items.len;
+      slot = perm[i] else #outOfBounds -> -1;
+      it = items[i] else #outOfBounds -> def_item;
+      ordered' = if slot >= 0 && slot < ordered.len { ordered.set(slot, it) else #outOfBounds -> [] } else {
+        ordered
+      };
+    }.ordered
+  },
+};
 
 /// Interns [meta] with optional enclosing [parent] into [b], returning `(next_b, nid)`.
 ///

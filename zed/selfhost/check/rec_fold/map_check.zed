@@ -210,19 +210,7 @@ local is_identity_lambda(inputs: CheckInputs, expr_id: ExprId) -> bool = match a
   _ -> false,
 };
 
-/// Evaluates one named `.map` callback argument.
-///
-/// ## Params
-/// - [env]: Active `CheckEnv`.
-/// - [inputs]: Unit `CheckInputs`.
-/// - [target]: Resolved `ReceiverTarget`.
-/// - [m]: Matched parameter descriptor.
-/// - [arg]: Resolved callback argument.
-/// - [arg_expr]: Callback AST expression handle, or `#none`.
-///
-/// ## Returns
-/// Pair `(updated_env, (RecMapParamTransform, fn_atoms) | #none)`. Looks up the instantiated concrete input
-/// type for parameter [pname] in [target].
+/// Looks up the instantiated concrete input type for parameter [pname] in [target].
 local lookup_concrete_arg(target: ReceiverTarget, pname: SymId, fallback: TypeId) -> TypeId | #none = loop k {
   initial .hit: TypeId | #none = #none;
   while k < target.concrete_args.len && match hit { #none -> true, _ -> false };

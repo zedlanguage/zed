@@ -1,0 +1,451 @@
+//! Exact multivariate integer polynomial identity and finite-boolean exhaustive law discharge for concrete
+//! `@model(...)` implementations (`design/04-01 §8.1`).
+//!
+//! Mirrors: crates/zed-check/src/theories_wire/poly.rs
+
+import check.theories.expr.{TheoryBinOp, TheoryExpr};
+
+import check.theories.expr_subst.{expr_digest};
+
+import check.theories.expr_traits.{theory_expr_eq};
+
+import check.theories.model.{TheoryLaw};
+
+import check.theories_wire.lower_inline.{ModelOpBody, inline_model_ops};
+
+import diag.text_util.{diag_int_dec};
+
+import hash.digest.{Digest};
+
+import hash.hasher.{hasher_new};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+/// Deterministic polynomial term ceiling preventing expansion blowup.
+MAX_POLY_TERMS = 512;
+
+/// Outcome of concrete model-law verification.
+///
+/// ## Variants
+/// - [#proved]: Proved via exact polynomial identity or reflexivity (`Digest`).
+/// - [#checkedExhaustive]: Proved via exhaustive finite-domain (`bool`) evaluation (`Digest`).
+/// - [#refuted]: Statically refuted with a concrete counterexample witness (`Utf8String`).
+/// - [#open]: Remained open (fails closed with `E_MODEL_UNPROVED_LAW`).
+type ModelLawDischarge = #proved(Digest) | #checkedExhaustive(Digest) | #refuted(Utf8String) | #open;
+
+/// Canonical term entry `(sorted (sym_raw, exp) factors, non-zero coefficient)` inside [IntPoly].
+local struct PolyTerm { factors: [(int, int)], coeff: int }
+
+/// Exact multivariate integer polynomial keyed by canonical monomial string.
+local struct IntPoly { terms: Map(Utf8String, PolyTerm) }
+
+/// Empty zero polynomial.
+local poly_zero() -> IntPoly = IntPoly(terms: Map());
+
+/// Encodes canonical ascending-sorted `(sym_raw, exp)` factors into an injective string key.
+local monomial_key(factors: [(int, int)]) -> Utf8String = loop i {
+  initial .out = "";
+  while i < factors.len;
+  pr = factors[i] else #outOfBounds -> (0, 0);
+  seg = diag_int_dec(pr[0]) ++ "^" ++ diag_int_dec(pr[1]);
+  out' = if i == 0 then seg else out ++ "*" ++ seg;
+}.out;
+
+/// Multiplies two canonical sorted factor lists in `$O(a + b)` time by merging sorted symbol IDs.
+local mul_monomials(a: [(int, int)], b: [(int, int)]) -> [(int, int)] = loop {
+  initial i = 0;
+  initial j = 0;
+  initial .out: [(int, int)] = [];
+  while i < a.len || j < b.len;
+  if i >= a.len {
+    out' = out.push(b[j] else #outOfBounds -> (0, 0));
+    j' = j + 1;
+  } else if j >= b.len {
+    out' = out.push(a[i] else #outOfBounds -> (0, 0));
+    i' = i + 1;
+  } else {
+    pa = a[i] else #outOfBounds -> (0, 0);
+    pb = b[j] else #outOfBounds -> (0, 0);
+    if pa[0] < pb[0] {
+      out' = out.push(pa);
+      i' = i + 1;
+    } else if pb[0] < pa[0] {
+      out' = out.push(pb);
+      j' = j + 1;
+    } else {
+      out' = out.push((pa[0], pa[1] + pb[1]));
+      i' = i + 1;
+      j' = j + 1;
+    };
+  };
+}.out;
+
+/// Inserts `(factors, delta)` into [m], deleting zeroed terms.
+local poly_add_term(m: Map(Utf8String, PolyTerm), factors: [(int, int)], delta: int) -> Map(
+  Utf8String,
+  PolyTerm,
+) = if delta == 0 { m } else {
+  k = monomial_key(factors);
+  prev = match m.get(k) { #notFound -> 0, t -> t.coeff };
+  next = prev + delta;
+  if next == 0 then m.remove(k) else m.set(k, PolyTerm(factors:, coeff: next))
+};
+
+/// Computes `a + sign * b`, returning `#none` if term count exceeds `MAX_POLY_TERMS`.
+local poly_add(a: IntPoly, b: IntPoly, sign: int) -> IntPoly | #none {
+  ks = b.terms.keys();
+  m1 = loop i {
+    initial .m = a.terms;
+    while i < ks.len;
+    k = ks[i] else #outOfBounds -> "";
+    m' = match b.terms.get(k) { #notFound -> m, t -> poly_add_term(m, t.factors, t.coeff * sign) };
+  }.m;
+  if m1.len <= MAX_POLY_TERMS then IntPoly(terms: m1) else #none
+}
+
+/// Computes `a - b`, returning a non-zero residual polynomial on ceiling overflow.
+local poly_sub(a: IntPoly, b: IntPoly) -> IntPoly = match poly_add(a, b, -1) {
+  #none -> IntPoly(terms: Map().set("", PolyTerm(factors: [], coeff: 1))),
+  p -> p,
+};
+
+/// Computes `a * b`, returning `#none` when product exceeds `MAX_POLY_TERMS`.
+local poly_mul(a: IntPoly, b: IntPoly) -> IntPoly | #none = if a.terms.len * b.terms.len > MAX_POLY_TERMS {
+  #none
+} else {
+  ka = a.terms.keys();
+  kb = b.terms.keys();
+  m1 = loop i {
+    initial .m: Map(Utf8String, PolyTerm) = Map();
+    while i < ka.len;
+    ta = a.terms.get(ka[i] else #outOfBounds -> "") else #notFound -> PolyTerm(factors: [], coeff: 0);
+    m' = loop j {
+      initial .acc = m;
+      while j < kb.len;
+      tb = b.terms.get(kb[j] else #outOfBounds -> "") else #notFound -> PolyTerm(factors: [], coeff: 0);
+      acc' = poly_add_term(acc, mul_monomials(ta.factors, tb.factors), ta.coeff * tb.coeff);
+    }.acc;
+  }.m;
+  if m1.len <= MAX_POLY_TERMS then IntPoly(terms: m1) else #none
+};
+
+/// Negates every coefficient of [p].
+local poly_neg(p: IntPoly) -> IntPoly {
+  ks = p.terms.keys();
+  m1 = loop i {
+    initial .m: Map(Utf8String, PolyTerm) = Map();
+    while i < ks.len;
+    k = ks[i] else #outOfBounds -> "";
+    m' = match p.terms.get(k) {
+      #notFound -> m,
+      t -> m.set(k, PolyTerm(factors: t.factors, coeff: -t.coeff)),
+    };
+  }.m;
+  IntPoly(terms: m1)
+}
+
+/// Worklist step for iterative `TheoryExpr` -> [IntPoly] conversion.
+local type PolyStep = #visit(TheoryExpr) | #neg | #add | #sub | #mul;
+
+/// Pops one [IntPoly] from [out].
+local pop_poly(out: [IntPoly]) -> ([IntPoly], IntPoly) = if out.len == 0 { ([], poly_zero()) } else {
+  (out.slice(0, out.len - 1), out[out.len - 1] else #outOfBounds -> poly_zero())
+};
+
+/// Applies one `#visit(node)` step for [to_int_poly], returning `(ok, next_stack, next_out)`.
+local step_visit_poly(node: TheoryExpr, rest: [PolyStep], out: [IntPoly]) -> (
+  bool,
+  [PolyStep],
+  [IntPoly],
+) = match node {
+  #val(v) -> match v {
+    #int(n) -> {
+      p = if n == 0 { poly_zero() } else { IntPoly(terms: Map().set("", PolyTerm(factors: [], coeff: n))) };
+      (true, rest, out.push(p))
+    },
+    _ -> (false, rest, out),
+  },
+  #var(s) -> {
+    fs = [(s.raw, 1)];
+    p = IntPoly(terms: Map().set(monomial_key(fs), PolyTerm(factors: fs, coeff: 1)));
+    (true, rest, out.push(p))
+  },
+  #unary(u) -> if u.op is #neg then (true, rest.push(#neg).push(#visit(u.arg)), out) else (false, rest, out),
+  #binary(b) -> {
+    tag_opt: PolyStep | #none = match b.op { #add -> #add, #sub -> #sub, #mul -> #mul, _ -> #none };
+    match tag_opt {
+      #none -> (false, rest, out),
+      tag -> (true, rest.push(tag).push(#visit(b.rhs)).push(#visit(b.lhs)), out),
+    }
+  },
+  _ -> (false, rest, out),
+};
+
+/// Iteratively converts an integer-arithmetic `TheoryExpr` into canonical [IntPoly] form.
+local to_int_poly(expr: TheoryExpr) -> IntPoly | #none {
+  st = loop {
+    initial stack: [PolyStep] = [#visit(expr)];
+    initial .out: [IntPoly] = [];
+    initial .ok = true;
+    while stack.len > 0 && ok;
+    step = stack[stack.len - 1] else #outOfBounds -> #neg;
+    rest = stack.slice(0, stack.len - 1);
+    (ok2, st2, o2) = match step {
+      #visit(node) -> step_visit_poly(node, rest, out),
+      #neg -> {
+        (o1, p) = pop_poly(out);
+        (true, rest, o1.push(poly_neg(p)))
+      },
+      #add -> {
+        (o1, r) = pop_poly(out);
+        (o2, l) = pop_poly(o1);
+        match poly_add(l, r, 1) { #none -> (false, rest, o2), p -> (true, rest, o2.push(p)) }
+      },
+      #sub -> {
+        (o1, r) = pop_poly(out);
+        (o2, l) = pop_poly(o1);
+        match poly_add(l, r, -1) { #none -> (false, rest, o2), p -> (true, rest, o2.push(p)) }
+      },
+      #mul -> {
+        (o1, r) = pop_poly(out);
+        (o2, l) = pop_poly(o1);
+        match poly_mul(l, r) { #none -> (false, rest, o2), p -> (true, rest, o2.push(p)) }
+      },
+    };
+    ok' = ok2;
+    stack' = st2;
+    out' = o2;
+  };
+  if !st.ok || st.out.len == 0 { #none } else { st.out[st.out.len - 1] else #outOfBounds -> #none }
+}
+
+/// Computes integer power `base^exp` for non-negative `exp`.
+local int_pow(base: int, exp: int) -> int = loop i {
+  initial .acc = 1;
+  while i < exp;
+  acc' = acc * base;
+}.acc;
+
+/// Evaluates [diff] under integer assignment [env].
+local eval_poly_at(diff: IntPoly, env: Map(int, int)) -> int {
+  ks = diff.terms.keys();
+  empty_fs: [(int, int)] = [];
+  loop i {
+    initial .sum = 0;
+    while i < ks.len;
+    t: PolyTerm = diff.terms.get(ks[i] else #outOfBounds -> "")
+      else #notFound -> PolyTerm(factors: empty_fs, coeff: 0);
+    term = loop j {
+      initial .p = t.coeff;
+      while j < t.factors.len;
+      f = t.factors[j] else #outOfBounds -> (0, 0);
+      v = env.get(f[0]) else #notFound -> 1;
+      p' = p * int_pow(v, f[1]);
+    }.p;
+    sum' = sum + term;
+  }.sum
+}
+
+/// Searches the small canonical grid `{0, 1, 2, -1}^min(n, 4)` for a non-zero polynomial witness.
+local find_poly_counterexample(diff: IntPoly, binders: [SymId], interner: StringInterner) -> Utf8String {
+  vals = [0, 1, 2, -1];
+  n = min(binders.len, 4);
+  total = int_pow(4, n);
+  found = loop idx {
+    initial .wit: Utf8String | #none = #none;
+    while idx < total && match wit { #none -> true, _ -> false };
+    env = loop j {
+      initial cur = idx;
+      initial .m: Map(int, int) = Map();
+      while j < n;
+      b = binders[j] else #outOfBounds -> SymId(raw: -1);
+      v = vals[cur mod 4];
+      m' = m.set(b.raw, v);
+      cur' = cur div 4;
+    }.m;
+    if eval_poly_at(diff, env) != 0 {
+      wit' = loop j {
+        initial .s = "";
+        while j < n;
+        b = binders[j] else #outOfBounds -> SymId(raw: -1);
+        nm = match interner_resolve(interner, b) { #none -> "_", r -> r };
+        seg = nm ++ "=" ++ diag_int_dec(env.get(b.raw) else #notFound -> 0);
+        s' = if j == 0 then seg else s ++ ", " ++ seg;
+      }.s;
+    };
+  }.wit;
+  match found { #none -> "non-zero polynomial residual", w -> w }
+}
+
+/// Worklist step for iterative boolean expression evaluation.
+local type BoolEvalStep = #visit(TheoryExpr) | #not | #bin(TheoryBinOp);
+
+/// Pops one boolean value from [out].
+local pop_bool(out: [bool]) -> ([bool], bool) = if out.len == 0 { ([], false) } else {
+  (out.slice(0, out.len - 1), out[out.len - 1] else #outOfBounds -> false)
+};
+
+/// Evaluates boolean `TheoryExpr` [expr] under assignment [env].
+local eval_bool_expr(expr: TheoryExpr, env: Map(int, bool)) -> bool | #none {
+  st = loop {
+    initial stack: [BoolEvalStep] = [#visit(expr)];
+    initial .out: [bool] = [];
+    initial .ok = true;
+    while stack.len > 0 && ok;
+    step = stack[stack.len - 1] else #outOfBounds -> #not;
+    rest = stack.slice(0, stack.len - 1);
+    match step {
+      #visit(node) -> match node {
+        #val(v) -> match v {
+          #bool(b) -> {
+            stack' = rest;
+            out' = out.push(b);
+          },
+          _ -> {
+            ok' = false;
+          },
+        },
+        #var(s) -> match env.get(s.raw) {
+          #notFound -> {
+            ok' = false;
+          },
+          b -> {
+            stack' = rest;
+            out' = out.push(b);
+          },
+        },
+        #unary(u) -> if u.op is #not {
+          stack' = rest.push(#not).push(#visit(u.arg));
+        } else {
+          ok' = false;
+        },
+        #binary(b) -> {
+          stack' = rest.push(#bin(b.op)).push(#visit(b.rhs)).push(#visit(b.lhs));
+        },
+        _ -> {
+          ok' = false;
+        },
+      },
+      #not -> {
+        (o1, a) = pop_bool(out);
+        stack' = rest;
+        out' = o1.push(!a);
+      },
+      #bin(op) -> {
+        (o1, r) = pop_bool(out);
+        (o2, l) = pop_bool(o1);
+        v_opt: bool | #none = match op {
+          #eq -> l == r,
+          #ne -> l != r,
+          #and -> l && r,
+          #or -> l || r,
+          #implies -> !l || r,
+          _ -> #none,
+        };
+        match v_opt {
+          #none -> {
+            ok' = false;
+          },
+          v -> {
+            stack' = rest;
+            out' = o2.push(v);
+          },
+        };
+      },
+    };
+  };
+  if !st.ok || st.out.len == 0 { #none } else { st.out[st.out.len - 1] else #outOfBounds -> #none }
+}
+
+/// Exhaustively checks boolean law [expr] over all `2^binders.len` truth assignments (`binders.len <= 6`).
+local eval_bool_law(
+  binders: [SymId],
+  expr: TheoryExpr,
+  digest: Digest,
+  interner: StringInterner,
+) -> ModelLawDischarge {
+  count = shl(1, binders.len);
+  res = loop mask {
+    initial .verdict: ModelLawDischarge | #none = #none;
+    while mask < count && match verdict { #none -> true, _ -> false };
+    env = loop i {
+      initial .m: Map(int, bool) = Map();
+      while i < binders.len;
+      b = binders[i] else #outOfBounds -> SymId(raw: -1);
+      m' = m.set(b.raw, bitAnd(shr(mask, i), 1) == 1);
+    }.m;
+    match eval_bool_expr(expr, env) {
+      #none -> {
+        verdict' = #open;
+      },
+      b -> if !b {
+        wit = loop i {
+          initial .s = "";
+          while i < binders.len;
+          sym = binders[i] else #outOfBounds -> SymId(raw: -1);
+          nm = match interner_resolve(interner, sym) { #none -> "_", r -> r };
+          bv = if bitAnd(shr(mask, i), 1) == 1 then "true" else "false";
+          seg = nm ++ "=" ++ bv;
+          s' = if i == 0 then seg else s ++ ", " ++ seg;
+        }.s;
+        verdict' = #refuted(wit);
+      },
+    };
+  }.verdict;
+  match res { #none -> #checkedExhaustive(digest), v -> v }
+}
+
+/// Discharges [item] over concrete model [op_bodies] using exact multivariate integer polynomial identity or
+/// exhaustive finite-boolean evaluation.
+///
+/// ## Params
+/// - [item]: Expanded theory law to verify.
+/// - [op_bodies]: Concrete model operation bodies keyed by `SymId.raw`.
+/// - [carrier_name]: Surface carrier type name (`"int"`, `"bool"`, `"f64"`, etc.).
+/// - [interner]: Shared `StringInterner`.
+///
+/// ## Returns
+/// [ModelLawDischarge] verdict.
+verify_model_law_concrete(
+  item: TheoryLaw,
+  op_bodies: Map(int, ModelOpBody),
+  carrier_name: Utf8String,
+  interner: StringInterner,
+) -> ModelLawDischarge = match inline_model_ops(item.conclusion, op_bodies) {
+  #none -> #open,
+  conc -> {
+    witness_digest = hasher_new(#cert)
+      .write_str("zed.check.theories_wire.model_law.v1")
+      .write_digest(expr_digest(conc, interner)).finish;
+    if carrier_name == "bool" && item.binders.len <= 6 {
+      eval_bool_law(item.binders, conc, witness_digest, interner)
+    } else {
+      match conc {
+        #binary(b) -> if !(b.op is #eq) { #open } else if theory_expr_eq(b.lhs, b.rhs) {
+          #proved(witness_digest)
+        } else {
+          is_int_c = carrier_name == "int"
+            || carrier_name == "i64"
+            || carrier_name == "i32"
+            || carrier_name == "u64"
+            || carrier_name == "u32";
+          if is_int_c {
+            match to_int_poly(b.lhs) {
+              #none -> #open,
+              pl -> match to_int_poly(b.rhs) {
+                #none -> #open,
+                pr -> {
+                  diff = poly_sub(pl, pr);
+                  if diff.terms.len == 0 { #proved(witness_digest) } else {
+                    #refuted(find_poly_counterexample(diff, item.binders, interner))
+                  }
+                },
+              },
+            }
+          } else { #open }
+        },
+        _ -> #open,
+      }
+    }
+  },
+};

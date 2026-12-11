@@ -79,7 +79,7 @@ is_loop_facet_receiver(
   gen_tbl: GenTable,
   inputs: CheckInputs,
   receiver: ExprId,
-) -> bool = match resolve_loop_plan_expr(gen_tbl, inputs, receiver) { #none -> false, _ -> true };
+) -> bool = resolve_loop_plan_expr(gen_tbl, inputs, receiver) is not #none;
 
 /// Synthesizes `sim::len` or `s::len` facet type.
 local finish_len_facet(
@@ -156,7 +156,7 @@ local finish_frames_facet(
         (check_env_set_expr_ty(env with { arena = rm.arena }, id, rm.id), gen_tbl, rm.id)
       },
       plan -> {
-        no_eb = match explicit_bound { #none -> true, _ -> false };
+        no_eb = explicit_bound is #none;
         need_err = !plan.step_count.has_upper_bound && no_eb;
         gt1 = match explicit_bound {
           #none -> gen_tbl,

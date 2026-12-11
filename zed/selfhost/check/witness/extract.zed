@@ -1,4 +1,4 @@
-//! Iterative AST-to-[KeyExpr] extraction for remap key maps (`R3-02a`).
+//! Iterative AST-to-`KeyExpr` extraction for remap key maps (`R3-02a`).
 //!
 //! Mirrors: crates/zed-check/src/witness/extract.rs
 
@@ -99,7 +99,7 @@ local try_tuple_index_coord(
   }
 }
 
-/// Evaluates one `#frEval(eid)` node during iterative [extract_with_locals].
+/// Evaluates one `#frEval(eid)` node during iterative `extract_with_locals`.
 local dispatch_eval(
   ctx: WitnessContext,
   eid: ExprId,
@@ -285,7 +285,7 @@ local extract_with_depth(
   (st.locals, st.targets, out)
 }
 
-/// Extracts a pure algebraic [KeyExpr] from surface AST node [root] iteratively.
+/// Extracts a pure algebraic `KeyExpr` from surface AST node [root] iteratively.
 extract_key_expr(ctx: WitnessContext, root: ExprId) -> (KeyExpr, CanonicalIdTable) {
   (_, targets, expr) = extract_with_depth(ctx, root, Map(), [], 8);
   (expr, targets)

@@ -326,7 +326,7 @@ local find_uncovered_in_box(target: [(int, int)], boundaries: [MultiDimBoundary]
   }.cur;
   loop i {
     initial .wit: [int] | #none = #none;
-    while i < pending.len && match wit { #none -> true, _ -> false };
+    while i < pending.len && wit is #none;
     wit' = solve_box_utvpi(pending[i] else #outOfBounds -> []);
   }.wit
 }
@@ -346,7 +346,7 @@ local check_single_multi_dim_read(boundaries: [MultiDimBoundary], read: MultiDim
     }.out;
     chk = loop axis {
       initial .wit: [int] | #none = #none;
-      while axis < dims && match wit { #none -> true, _ -> false };
+      while axis < dims && wit is #none;
       (dlo, dhi) = read.domain[axis] else #outOfBounds -> (0, 0);
       (slo, shi) = shifted[axis] else #outOfBounds -> (0, 0);
       lo_hi = if shi <= dlo - 1 then shi else dlo - 1;

@@ -246,7 +246,7 @@ verify_module_must_consume(
 local pick_primary_violation(vs: [ConsumeViolation]) -> ConsumeViolation | #none {
   unauth = loop i {
     initial .hit: ConsumeViolation | #none = #none;
-    while i < vs.len && match hit { #none -> true, _ -> false };
+    while i < vs.len && hit is #none;
     hit' = match vs[i] { #outOfBounds -> hit, v -> match v.kind { #unauthorizedConsumer(_) -> v, _ -> hit } };
   }.hit;
   match unauth { #none -> match vs[0] { #outOfBounds -> #none, v0 -> v0 }, u -> u }

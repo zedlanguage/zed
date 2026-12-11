@@ -299,7 +299,7 @@ type TaintViolationKind = #sink(Utf8String, TaintSinkKind, int)
   | #nonRemovableWithout
   | #invalidFacet;
 
-/// Structured taint safety violation paired with its formatted [DiagDoc].
+/// Structured taint safety violation paired with its formatted `DiagDoc`.
 ///
 /// ## Fields
 /// - [kind]: Specific violation category.

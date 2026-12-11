@@ -28,7 +28,7 @@ import check.taint.param_mask.{
   param_mask_union,
 };
 
-import check.taint.sink_demand_a.{map_call_arg_param_indices_mode};
+import check.taint.sink_demand_a.{call_arg_param_indices};
 
 import check.taint.sink_flow.{TaintBuilder, taint_builder_node};
 
@@ -142,7 +142,7 @@ local build_callee_param_taint_slots(
   all_in_secret: TaintSet,
   summaries: [TaintSummary],
 ) -> ([TaintVal], TaintSet) {
-  pidxs = map_call_arg_param_indices_mode(meta, args, param_offset, positional);
+  pidxs = call_arg_param_indices(b, meta, args, param_offset, positional);
   max_idx = loop i {
     initial .mx = 0;
     while i < pidxs.len;

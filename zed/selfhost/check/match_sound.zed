@@ -4,6 +4,8 @@
 
 import check.interval_set.{extract_or_pat_spec};
 
+import check.atom_fields.{AtomFieldSlotPlan};
+
 import check.match_pat.{LoweredArmPat};
 
 import check.match_sound_rec.{check_record_node, lowered_record_struct_ty, refuse_pat, try_fast_record_arm};
@@ -18,7 +20,7 @@ import syntax.ast.{AstArena, arena_pat};
 
 import syntax.ast.ids.{PatId};
 
-import syntax.ast.ty_pat.{PatAtom};
+import syntax.ast.ty_pat.{PatAtom, PatField};
 
 import types.arena_node.{TypeId, arena_carriers, arena_get, type_id_eq};
 
@@ -205,6 +207,98 @@ local check_tuple_node(
   }
 }
 
+/// Projects slot-mapped sub-patterns for [fields] onto [work].
+local push_slot_subpats(
+  e1: TypeEnv,
+  fields: [PatField],
+  plan: AtomFieldSlotPlan,
+  pay_ty: TypeId,
+  work: [(PatId, TypeId)],
+) -> (TypeEnv, [(PatId, TypeId)]) {
+  st = loop i {
+    initial .ar = e1.arena;
+    initial .w = work;
+    while i < fields.len && i < plan.field_slots.len;
+    slot = plan.field_slots[i] else #outOfBounds -> 0;
+    (ar2, w2) = match fields[i] {
+      #outOfBounds -> (ar, w),
+      f -> match f.pat {
+        #none -> (ar, w),
+        sub -> {
+          pe = project_tuple_elem(ar, pay_ty.raw, plan.total_arity, slot);
+          (pe.arena, w.push((sub, TypeId(raw: pe.id))))
+        },
+      },
+    };
+    ar' = ar2;
+    w' = w2;
+  };
+  (e1 with { arena = st.ar }, st.w)
+}
+
+/// Validates named-field atom pattern sub-patterns mapped onto indexed tuple slots.
+local check_atom_field_slots(
+  env: TypeEnv,
+  ast: AstArena,
+  it: StringInterner,
+  pid: PatId,
+  fields: [PatField],
+  plan: AtomFieldSlotPlan,
+  pay_ty: TypeId,
+  work: [(PatId, TypeId)],
+) -> (TypeEnv, [(PatId, TypeId)]) = if plan.total_arity == 1 {
+  w1 = match fields[0] {
+    #outOfBounds -> work,
+    f -> match f.pat { #none -> work, sub -> work.push((sub, pay_ty)) },
+  };
+  (env, w1)
+} else if type_id_eq(pay_ty, env.arena.any) {
+  w1 = loop {
+    initial i = fields.len - 1;
+    initial .w = work;
+    while i >= 0;
+    w' = match fields[i] { #outOfBounds -> w, f -> match f.pat { #none -> w, sub -> w.push((sub, pay_ty)) } };
+    i' = i - 1;
+  }.w;
+  (env, w1)
+} else {
+  c = arena_carriers(env.arena, pay_ty).bits;
+  if bitAnd(c, carrier_mask(#tuple).bits) == 0 { (env, work) } else {
+    allowed = bitOr(carrier_mask(#tuple).bits, carrier_mask(#atom).bits);
+    if bitAnd(c, bitXor(262143, allowed)) != 0 {
+      (
+        refuse_pat(
+          env,
+          ast,
+          it,
+          pid,
+          "tuple pattern cannot be distinguished from non-tuple non-atom values",
+          pay_ty,
+        ),
+        work,
+      )
+    } else if has_mismatched_tuple_arity(env, pay_ty, plan.total_arity) {
+      (
+        refuse_pat(
+          env,
+          ast,
+          it,
+          pid,
+          "tuple pattern cannot be distinguished from tuples of different arity",
+          pay_ty,
+        ),
+        work,
+      )
+    } else {
+      e1 = if bitAnd(c, carrier_mask(#atom).bits) != 0 {
+        gp = PatGuardPlan(guard_not_atom: true, active_field_order: [], undiscriminated: false);
+        env with { pat_guard_plans = env.pat_guard_plans.set(pid, gp) }
+      } else { env };
+      push_slot_subpats(e1, fields, plan, pay_ty, work)
+    }
+  }
+};
+
 /// Validates a `#atom` pattern payload against surviving residue [cur_ty].
 local check_atom_pat(
   env: TypeEnv,
@@ -221,7 +315,22 @@ local check_atom_pat(
   e1 = env with { arena = pp.arena };
   pay_ty = TypeId(raw: pp.id);
   if type_id_eq(pay_ty, e1.arena.never) { (e1, work) } else if pa.fields.len > 0 {
-    check_record_node(e1, ast, it, pats, lowered, pid, pa.fields, false, e1.arena.never, pay_ty, work)
+    match e1.atom_fields.pat_slot_plans.get(pid) {
+      #notFound -> check_record_node(
+        e1,
+        ast,
+        it,
+        pats,
+        lowered,
+        pid,
+        pa.fields,
+        false,
+        e1.arena.never,
+        pay_ty,
+        work,
+      ),
+      plan -> check_atom_field_slots(e1, ast, it, pid, pa.fields, plan, pay_ty, work),
+    }
   } else if pa.ordered.len == 1 {
     (e1, work.push((pa.ordered[0] else #outOfBounds -> -1, pay_ty)))
   } else if pa.ordered.len > 1 {

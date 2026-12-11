@@ -119,10 +119,10 @@ local check_multi_dim_pairwise(pieces: [[PiecewiseDomain]]) -> DisjointnessProof
           #arbitratedByReducer -> {
             disj' = true;
           },
-          #collision(cs) -> if match fcol { #none -> true, _ -> false } && cs.len > 0 {
+          #collision(cs) -> if fcol is #none && cs.len > 0 {
             fcol' = cs[0] else #outOfBounds -> #none;
           },
-          #requiresAssertEmpty(os) -> if match fob { #none -> true, _ -> false } && os.len > 0 {
+          #requiresAssertEmpty(os) -> if fob is #none && os.len > 0 {
             fob' = os[0] else #outOfBounds -> #none;
           },
         };
@@ -170,7 +170,7 @@ check_multi_dim_piecewise_disjointness(pieces: [[PiecewiseDomain]]) -> Disjointn
           p = pieces[i] else #outOfBounds -> ep;
           out' = out.push(p[d] else #outOfBounds -> #arbitrary(span_synthetic(), #none));
         }.out;
-        ok' = match check_piecewise_disjointness(axis_d, false) { #disjoint -> true, _ -> false };
+        ok' = check_piecewise_disjointness(axis_d, false) is #disjoint;
       }.ok;
       if t1_disj { #disjoint } else {
         match try_check_pure_interval_boxes(pieces, min_dims) {

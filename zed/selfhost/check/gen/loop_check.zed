@@ -231,7 +231,7 @@ check_must_assign_and_carry(
     (seen', e') = match summary.gen_updates[i] {
       #outOfBounds -> (seen, e),
       upd -> {
-        no_base = match upd.base_sym { #none -> true, _ -> false };
+        no_base = upd.base_sym is #none;
         if no_base && !seen.contains(upd.sym.raw) && !must_assign.definitely_updated.contains(upd.sym.raw) {
           name = primed_base_name(interner, upd.sym) else #none -> "?";
           (seen.insert(upd.sym.raw), emit_unupdated_var_diag(e, name, upd.span))

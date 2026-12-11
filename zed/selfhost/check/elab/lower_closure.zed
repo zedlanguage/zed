@@ -94,10 +94,12 @@ compute_lambda_captures_typed(
   def_p = Param(name: SymId(raw: -1), ty: #none, default: #none, span: span_synthetic());
   seeded = loop i {
     initial .bn: [SymId] = [];
+    initial .bc: Map(int, int) = Map();
     initial .sc = sc0;
     while i < params.len;
     p = params[i] else #outOfBounds -> def_p;
     bn' = bn.push(p.name);
+    bc' = bc.set(p.name.raw, (bc.get(p.name.raw) else #notFound -> 0) + 1);
     sc' = match inputs.binder_defs.get(sym_span_key(p.name, p.span)) {
       #notFound -> sc,
       d -> scratch_mark_bound(sc, d),
@@ -107,18 +109,45 @@ compute_lambda_captures_typed(
     initial work: [CapWork] = [#expr(body)];
     initial .sc = seeded.sc;
     initial .bn = seeded.bn;
+    initial .bc = seeded.bc;
     initial marks: [int] = [];
     initial .caps = capture_set_empty();
     while work.len > 0;
     (w0, step) = work.pop() else #empty -> ([], #popBoundScope);
-    (sc1, bn1, m1, caps1, w1) = step_cap_work(inputs, typed, step, sc, bn, marks, caps, w0);
+    (sc1, bn1, bc1, m1, caps1, w1) = step_cap_work(inputs, typed, step, sc, bn, bc, marks, caps, w0);
     sc' = sc1;
     bn' = bn1;
+    bc' = bc1;
     marks' = m1;
     caps' = caps1;
     work' = w1;
   };
   (scratch_reset(res.sc), res.caps)
+}
+
+/// Increments [bc] reference counts for newly appended symbols `bn[old_len..bn.len]`.
+local bump_bound_counts(bc: Map(int, int), bn: [SymId], old_len: int) -> Map(int, int) = loop {
+  initial i = old_len;
+  initial .m = bc;
+  while i < bn.len;
+  sr = (bn[i] else #outOfBounds -> SymId(raw: -1)).raw;
+  m' = m.set(sr, (m.get(sr) else #notFound -> 0) + 1);
+  i' = i + 1;
+}.m;
+
+/// Pops bound symbols down to [mk] in `O(popped)` (`RC=1` safe), updating [bc].
+local pop_bound_scope(bn: [SymId], bc: Map(int, int), mk: int) -> ([SymId], Map(int, int)) {
+  es: [SymId] = [];
+  st = loop {
+    initial .cur = bn;
+    initial .m = bc;
+    while cur.len > mk && cur.len > 0;
+    (r, s) = cur.pop() else #empty -> (es, SymId(raw: -1));
+    cnt = (m.get(s.raw) else #notFound -> 0) - 1;
+    cur' = r;
+    m' = if cnt <= 0 then m.remove(s.raw) else m.set(s.raw, cnt);
+  };
+  (st.cur, st.m)
 }
 
 /// Processes one popped `CapWork` command for `compute_lambda_captures_typed`.
@@ -128,47 +157,55 @@ local step_cap_work(
   step: CapWork,
   sc: CaptureScratch,
   bn: [SymId],
+  bc: Map(int, int),
   marks: [int],
   caps: CaptureSet,
   w0: [CapWork],
-) -> (CaptureScratch, [SymId], [int], CaptureSet, [CapWork]) = match step {
+) -> (CaptureScratch, [SymId], Map(int, int), [int], CaptureSet, [CapWork]) = match step {
   #expr(eid) -> {
     (sc1, caps1, w1) = visit_cap_expr(inputs, typed, eid, caps, sc, w0);
-    (sc1, bn, marks, caps1, w1)
+    (sc1, bn, bc, marks, caps1, w1)
   },
-  #stmt(sid) -> (sc, bn, marks, caps, visit_stmt(inputs, sid, w0)),
+  #stmt(sid) -> (sc, bn, bc, marks, caps, visit_stmt(inputs, sid, w0)),
   #bindStmtTargets(sid) -> {
+    old_n = bn.len;
     (bn1, sc1) = bind_stmt_targets(inputs, sid, bn, sc);
-    (sc1, bn1, marks, caps, w0)
+    (sc1, bn1, bump_bound_counts(bc, bn1, old_n), marks, caps, w0)
   },
   #bindDeclTargets(did) -> {
+    old_n = bn.len;
     (bn1, sc1) = bind_decl_targets(inputs, did, bn, sc);
-    (sc1, bn1, marks, caps, w0)
+    (sc1, bn1, bump_bound_counts(bc, bn1, old_n), marks, caps, w0)
   },
   #bindLambdaParams(eid) -> {
+    old_n = bn.len;
     (bn1, sc1) = bind_lambda_params(inputs, eid, bn, sc);
-    (sc1, bn1, marks, caps, w0)
+    (sc1, bn1, bump_bound_counts(bc, bn1, old_n), marks, caps, w0)
   },
   #bindDeclParams(did) -> {
+    old_n = bn.len;
     (bn1, sc1) = bind_decl_params(inputs, did, bn, sc);
-    (sc1, bn1, marks, caps, w0)
+    (sc1, bn1, bump_bound_counts(bc, bn1, old_n), marks, caps, w0)
   },
   #bindName(sym, sp) -> {
+    old_n = bn.len;
     (bn1, sc1) = bind_one_sym(inputs, sym, sp, bn, sc);
-    (sc1, bn1, marks, caps, w0)
+    (sc1, bn1, bump_bound_counts(bc, bn1, old_n), marks, caps, w0)
   },
   #pat(pid) -> {
+    old_n = bn.len;
     (bn1, sc1, w1) = visit_pat(inputs, pid, bn, sc, w0);
-    (sc1, bn1, marks, caps, w1)
+    (sc1, bn1, bump_bound_counts(bc, bn1, old_n), marks, caps, w1)
   },
   #punArg(sym, site_opt) -> {
-    (sc1, caps1) = handle_pun_arg(inputs, typed, sym, site_opt, bn, caps, sc);
-    (sc1, bn, marks, caps1, w0)
+    (sc1, caps1) = handle_pun_arg(inputs, typed, sym, site_opt, bc, caps, sc);
+    (sc1, bn, bc, marks, caps1, w0)
   },
-  #pushBoundScope -> (sc, bn, marks.push(bn.len), caps, w0),
+  #pushBoundScope -> (sc, bn, bc, marks.push(bn.len), caps, w0),
   #popBoundScope -> {
     (m1, mk) = marks.pop() else #empty -> ([], bn.len);
-    (sc, bn.slice(0, if mk < bn.len then mk else bn.len), m1, caps, w0)
+    (bn1, bc1) = pop_bound_scope(bn, bc, mk);
+    (sc, bn1, bc1, m1, caps, w0)
   },
 };
 
@@ -270,7 +307,7 @@ local handle_pun_arg(
   typed: TypedUnit | #none,
   sym: SymId,
   site_opt: PunSite | #none,
-  bn: [SymId],
+  bc: Map(int, int),
   caps: CaptureSet,
   sc: CaptureScratch,
 ) -> (CaptureScratch, CaptureSet) {
@@ -286,7 +323,7 @@ local handle_pun_arg(
         (sc1, caps with { free_defs = f1 })
       } else { (sc, caps) },
     },
-    #absent -> if !sym_in_list(bn, sym) {
+    #absent -> if !bc.contains(sym.raw) {
       match inputs.outer_scope_syms.get(sym.raw) {
         #notFound -> (sc, caps),
         d -> if inputs.outer_locals.contains(d.raw) {
@@ -297,16 +334,6 @@ local handle_pun_arg(
     } else { (sc, caps) },
   }
 }
-
-/// Returns `true` iff [sym] is currently bound in [bn].
-local sym_in_list(bn: [SymId], sym: SymId) -> bool = loop i {
-  initial .hit = false;
-  while i < bn.len && !hit;
-  cur = bn[i] else #outOfBounds -> SymId(raw: -1);
-  if cur.raw == sym.raw {
-    hit' = true;
-  };
-}.hit;
 
 /// Pushes `#stringInterp` holes in reverse order onto [work].
 local push_interp_holes_rev(work: [CapWork], parts: [StringPart]) -> [CapWork] = loop i {

@@ -38,6 +38,12 @@ import check.elab.lower_expr_step.{ZirLowerer};
 
 import zir.theta_hash.{theta_plan_new};
 
+import ds.graph.{digraph_from_edges};
+
+import ds.id.{NodeId};
+
+import ds.topo.{topo_sort};
+
 import zir.theta_validate.{ThetaError, validate_theta_plan};
 
 import check.elab.lower_gen_break.{collect_expr_ident_syms};
@@ -58,7 +64,7 @@ import check.s4_core.plan_types.{
 
 import check.s4_core.typed_unit.{TypedUnit};
 
-import check.s4_core.util.{get_int_or, set_int_at, sort_dedup_ints, sort_ints};
+import check.s4_core.util.{get_int_or, sort_dedup_ints, sort_ints};
 
 /// Translates a checked [plan] from `TypedUnit.gen_plans` into a validated, α-invariant content-addressed
 /// `ThetaLoopPlan`.
@@ -90,7 +96,7 @@ build_theta_plan_from_gen(
   step_locals = translate_step_locals(typed, plan.step_locals, assigned_levels, has_breaks, interner);
   stops = translate_stops(plan.guards);
   key_only_split = translate_key_only_split(plan, step_locals, stops, step_count);
-  has_step_idx = match plan.step_var { #none -> false, _ -> true };
+  has_step_idx = plan.step_var is not #none;
   lname: #none | #some(SymId) = match plan.loop_name { #none -> #none, s -> #some(s) };
   span = match arena_expr_span(ast, plan.expr) { #none -> span_synthetic(), s -> s };
   tp = theta_plan_new(
@@ -189,7 +195,7 @@ extract_unit_theta_plans(ast: AstArena, typed: TypedUnit, interner: StringIntern
   st = loop i {
     initial .out: [(ExprId, ThetaLoopPlan)] = [];
     initial .err: ThetaError | #none = #none;
-    while i < keys.len && match err { #none -> true, _ -> false };
+    while i < keys.len && err is #none;
     eid = get_int_or(keys, i, -1);
     (o1, e1) = match typed.gen_plans.loops.get(eid) {
       #notFound -> (out, err),
@@ -222,111 +228,70 @@ topo_sort_step_local_slots(
       while i < n;
       m' = m.set(get_int_or(uniq, i, 0), i);
     }.m;
-    (adj, indeg) = build_slot_dep_graph(ast, step_local_idx, parsed, uniq, pos_map);
-    topo_order_slots(uniq, adj, indeg)
+    edges = build_slot_dep_edges(ast, step_local_idx, parsed, uniq, pos_map);
+    match topo_sort(digraph_from_edges(n, edges)) {
+      #ok(ord) -> loop i {
+        initial .out: [int] = [];
+        while i < ord.len;
+        idx = (ord[i] else #outOfBounds -> NodeId(raw: 0)).raw;
+        out' = out.push(get_int_or(uniq, idx, 0));
+      }.out,
+      #cycle(_) -> uniq,
+    }
   }
 }
 
-/// Builds adjacency lists and in-degrees across step-local slots.
-local build_slot_dep_graph(
+/// Builds deduplicated dependency edges `dep_idx -> idx` across step-local slots.
+local build_slot_dep_edges(
   ast: AstArena,
   step_local_idx: Map(int, int),
   parsed: ParsedLoopBody,
   uniq: [int],
   pos_map: Map(int, int),
-) -> ([[int]], [int]) {
-  n = uniq.len;
-  empty_row: [int] = [];
-  adj0: [[int]] = for _i in 0..<n { empty_row };
-  indeg0: [int] = for _i in 0..<n { 0 };
+) -> [(NodeId, NodeId)] {
   def_sl = ParsedStepLocal(stmt: -1, name: SymId(raw: 0), value: -1, is_local: false, span: span_synthetic());
-  st = loop idx {
-    initial .adj = adj0;
-    initial .indeg = indeg0;
-    while idx < n;
+  loop idx {
+    initial .edges: [(NodeId, NodeId)] = [];
+    while idx < uniq.len;
     slot = get_int_or(uniq, idx, -1);
     stmt_pos = parsed.step_local_by_slot[slot] else #outOfBounds -> #none;
-    (a1, d1) = match stmt_pos {
-      #none -> (adj, indeg),
+    edges' = match stmt_pos {
+      #none -> edges,
       sp_i -> {
         sl = parsed.step_local_stmts[sp_i] else #outOfBounds -> def_sl;
         syms = collect_expr_ident_syms(ast, [sl.value]);
-        add_slot_edges(idx, syms, step_local_idx, pos_map, adj, indeg)
+        add_slot_edges(idx, syms, step_local_idx, pos_map, edges)
       },
     };
-    adj' = a1;
-    indeg' = d1;
-  };
-  (st.adj, st.indeg)
+  }.edges
 }
 
-/// Inserts edges `dep_idx -> idx` for referenced step-local symbols.
+/// Appends deduplicated edges `dep_idx -> idx` for referenced step-local symbols (`RC=1` safe).
 local add_slot_edges(
   idx: int,
   syms: [SymId],
   step_local_idx: Map(int, int),
   pos_map: Map(int, int),
-  adj: [[int]],
-  indeg: [int],
-) -> ([[int]], [int]) {
-  st = loop j {
-    initial .a = adj;
-    initial .d = indeg;
-    while j < syms.len;
-    sym = syms[j] else #outOfBounds -> SymId(raw: -1);
-    dep_slot = step_local_idx.get(sym.raw) else #notFound -> -1;
-    dep_idx = pos_map.get(dep_slot) else #notFound -> -1;
-    if dep_idx >= 0 && dep_idx != idx {
-      row: [int] = a[dep_idx] else #outOfBounds -> [];
-      a' = if dep_idx < a.len { a.set(dep_idx, row.push(idx)) else #outOfBounds -> [] } else { a };
-      d' = set_int_at(d, idx, get_int_or(d, idx, 0) + 1);
-    };
+  edges: [(NodeId, NodeId)],
+) -> [(NodeId, NodeId)] = loop j {
+  initial .es = edges;
+  initial seen: Set(int) = Set();
+  while j < syms.len;
+  sym = syms[j] else #outOfBounds -> SymId(raw: -1);
+  dep_slot = step_local_idx.get(sym.raw) else #notFound -> -1;
+  dep_idx = pos_map.get(dep_slot) else #notFound -> -1;
+  if dep_idx >= 0 && dep_idx != idx && !seen.contains(dep_idx) {
+    seen' = seen.insert(dep_idx);
+    es' = es.push((NodeId(raw: dep_idx), NodeId(raw: idx)));
   };
-  (st.a, st.d)
-}
-
-/// Deterministic Kahn ordering picking the smallest ready slot index first.
-local topo_order_slots(uniq: [int], adj: [[int]], indeg0: [int]) -> [int] {
-  n = uniq.len;
-  st = loop _step {
-    initial .indeg = indeg0;
-    initial used: [bool] = for _i in 0..<n { false };
-    initial .out: [int] = [];
-    while out.len < n;
-    pick = loop k {
-      initial .found = -1;
-      while k < n && found < 0;
-      u = used[k] else #outOfBounds -> true;
-      if !u && get_int_or(indeg, k, 1) == 0 {
-        found' = k;
-      };
-    }.found;
-    if pick < 0 {
-      break;
-    };
-    used' = if pick < used.len { used.set(pick, true) else #outOfBounds -> [] } else { used };
-    out' = out.push(get_int_or(uniq, pick, 0));
-    nbrs: [int] = adj[pick] else #outOfBounds -> [];
-    indeg' = loop j {
-      initial .d = indeg;
-      while j < nbrs.len;
-      v = get_int_or(nbrs, j, -1);
-      if v >= 0 && v < d.len {
-        d' = set_int_at(d, v, get_int_or(d, v, 0) - 1);
-      };
-    }.d;
-  };
-  st.out
-}
+}.es;
 
 /// Classifies `GenLoopPlan` into `#genLoop`, `#forWithStops`, or `#forParallelFam`.
 local classify_loop_kind(plan: GenLoopPlan) -> ThetaLoopKind = if plan.is_loop {
   #genLoop
 } else if plan.guards.len > 0
   || plan.checkpoints.checkpoints.len > 0
-  || match plan.step_count.kind { #runtimeTested -> true, _ -> false } { #forWithStops } else {
-  #forParallelFam
-};
+  || plan.step_count.kind is #runtimeTested { #forWithStops } else { #forParallelFam };
 
 /// Returns `true` iff any guard in [guards] has placement [want].
 local plan_has_guard_pos(guards: [GuardPlan], want: GenGuardPos) -> bool = loop i {
@@ -478,9 +443,7 @@ local translate_key_only_split(
   _stops: [ThetaStopSpec],
   step_count: ThetaStepCountSpec,
 ) -> ThetaKeyOnlySplit {
-  if plan.is_loop || match step_count { #runtimeTested(_) -> true, _ -> false } {
-    theta_key_only_split_default()
-  } else {
+  if plan.is_loop || step_count is #runtimeTested(_) { theta_key_only_split_default() } else {
     ko = loop i {
       initial .acc: [int] = [];
       while i < step_locals.len;

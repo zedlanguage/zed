@@ -1,0 +1,419 @@
+//! Static `matmul` shape and `with layout(...)` harvest passes + shared AST parameter/shape indexing for
+//! `check.ad.wire_post` (`R6-02a` & `R6-02b`).
+//!
+//! Mirrors: crates/zed-check/src/ad/wire_post.rs
+
+import check.ad.units.{AdShape, ad_shape_new};
+
+import check.ad.wire_types.{LinalgAdUnitData, LinalgCallSite};
+
+import check.layout.ast_bridge.{AstLayoutCheckReport};
+
+import check.linalg.ast_enter_a.{AstLinalgCheckReport};
+
+import check.s3_core.lit_eval.{eval_const_int};
+
+import domains.shapes.shape_type.{TensorShape};
+
+import domains.shapes.size_expr.{SizeExpr, size_as_const};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import resolve.lookup.{ResolvedUnit};
+
+import resolve.lookup_tables.{lookup_decl_def, lookup_expr_resolution};
+
+import span.types.{Span};
+
+import syntax.ast.{AstArena, arena_decl, arena_expr, arena_expr_span, arena_ty};
+
+import syntax.ast.ids as ast_ids;
+
+import syntax.ast.ids.{DeclId, ExprId};
+
+import syntax.ast.side.{arena_array_type_dims, arena_type_facets};
+
+import zir.layout.core.{ZirLayout};
+
+import zir.layout.dim.{layout_dim_as_static};
+
+import zir.layout.eval.{flatten_leaves};
+
+/// Local alias for AST `TypeId`.
+local type AstTypeId = ast_ids.TypeId;
+
+/// Parameter and return AST type annotations for a declaration or parameter `DefId`.
+///
+/// ## Fields
+/// - [params]: Optional AST parameter type handles.
+/// - [ret]: Optional AST return (or parameter) type handle.
+struct DeclParamTypes { params: [AstTypeId | #none], ret: AstTypeId | #none }
+
+/// Span key tuple `(file, start, end)` for O(1) span indexing.
+local span_key(sp: Span) -> (int, int, int) = (sp.file.raw, sp.start.raw, sp.end.raw);
+
+/// Returns static integer value of [expr] when non-negative constant.
+local size_expr_const(expr: SizeExpr) -> int | #none = match size_as_const(expr) {
+  #none -> #none,
+  n -> if n >= 0 then n else #none,
+};
+
+/// Returns `(d0, d1)` for a static rank-2 `TensorShape`.
+local static_2d_dims(shape: TensorShape) -> (int, int) | #none = if shape.axes.len != 2 { #none } else {
+  d0 = match shape.axes[0] { #outOfBounds -> #none, a -> size_expr_const(a.extent) };
+  d1 = match shape.axes[1] { #outOfBounds -> #none, a -> size_expr_const(a.extent) };
+  match d0 { #none -> #none, v0 -> match d1 { #none -> #none, v1 -> (v0, v1) } }
+};
+
+/// Extracts static 2D `(d0, d1)` leaf extents from [layout].
+local layout_2d_dims(layout: ZirLayout) -> (int, int) | #none {
+  leaves = flatten_leaves(layout.mode);
+  if leaves.len != 2 { #none } else {
+    d0 = match leaves[0] {
+      #outOfBounds -> #none,
+      l -> match layout_dim_as_static(l.shape) { #some(v) -> v, #none -> #none },
+    };
+    d1 = match leaves[1] {
+      #outOfBounds -> #none,
+      l -> match layout_dim_as_static(l.shape) { #some(v) -> v, #none -> #none },
+    };
+    match d0 { #none -> #none, v0 -> match d1 { #none -> #none, v1 -> (v0, v1) } }
+  }
+}
+
+/// Indexes function and parameter AST type annotations across [top_decls].
+index_decl_param_types(ast: AstArena, top_decls: [DeclId], resolved: ResolvedUnit) -> Map(
+  int,
+  DeclParamTypes,
+) {
+  bidx = loop i {
+    initial .m: Map((int, int, int, int), int) = Map();
+    while i < resolved.defs.len;
+    m' = match resolved.defs[i] {
+      #outOfBounds -> m,
+      info -> m.set((info.name.raw, info.span.file.raw, info.span.start.raw, info.span.end.raw), i),
+    };
+  }.m;
+  loop i {
+    initial .m: Map(int, DeclParamTypes) = Map();
+    while i < top_decls.len;
+    did = loop {
+      initial .c = top_decls[i] else #outOfBounds -> -1;
+      initial done = false;
+      while !done;
+      match arena_decl(ast, c) {
+        #annotated(a) -> {
+          c' = a.decl;
+        },
+        _ -> {
+          done' = true;
+        },
+      };
+    }.c;
+    m' = match arena_decl(ast, did) {
+      #function(f) -> {
+        ps = loop j {
+          initial .ts: [AstTypeId | #none] = [];
+          while j < f.params.len;
+          ts' = match f.params[j] { #outOfBounds -> ts, p -> ts.push(p.ty) };
+        }.ts;
+        m1 = match lookup_decl_def(resolved.tables, did) {
+          #none -> m,
+          fd -> m.set(fd.raw, DeclParamTypes(params: ps, ret: f.ret_ty)),
+        };
+        loop j {
+          initial .mp = m1;
+          while j < f.params.len;
+          mp' = match f.params[j] {
+            #outOfBounds -> mp,
+            p -> match bidx.get((p.name.raw, p.span.file.raw, p.span.start.raw, p.span.end.raw)) {
+              #notFound -> mp,
+              pd -> mp.set(pd, DeclParamTypes(params: [], ret: p.ty)),
+            },
+          };
+        }.mp
+      },
+      _ -> m,
+    };
+  }.m
+}
+
+/// Extracts static array dimensions for expression [eid].
+extract_expr_shape(
+  ast: AstArena,
+  resolved: ResolvedUnit,
+  param_map: Map(int, DeclParamTypes),
+  interner: StringInterner,
+  eid: ExprId,
+) -> AdShape | #none {
+  from_def: AdShape | #none = match lookup_expr_resolution(resolved.tables, eid) {
+    #resSingle(def_id) -> match param_map.get(def_id.raw) {
+      #notFound -> #none,
+      dp -> match dp.ret {
+        #none -> #none,
+        tid -> match arena_array_type_dims(ast, tid) {
+          #none -> #none,
+          dims -> {
+            st = loop i {
+              initial .out: [int] = [];
+              initial .ok = true;
+              while i < dims.len && ok;
+              (o2, ok2) = match dims[i] {
+                #outOfBounds -> (out, false),
+                d -> match d.extent {
+                  #none -> (out, false),
+                  ext -> match eval_const_int(ast, interner, ext) {
+                    #none -> (out, false),
+                    n -> if n >= 0 then (out.push(n), true) else (out, false),
+                  },
+                },
+              };
+              out' = o2;
+              ok' = ok2;
+            };
+            if st.ok then ad_shape_new(st.out) else #none
+          },
+        },
+      },
+    },
+    _ -> #none,
+  };
+  match from_def {
+    #none -> match arena_expr(ast, eid) { #array(elems) -> ad_shape_new([elems.len]), _ -> #none },
+    sh -> sh,
+  }
+}
+
+/// Records static `(m, k, n)` dimensions from [report] onto `linalg_ad.linalg_call_sites`.
+harvest_linalg_shapes(
+  ast: AstArena,
+  report: AstLinalgCheckReport,
+  interner: StringInterner,
+  linalg_ad: LinalgAdUnitData,
+) -> LinalgAdUnitData {
+  ks = report.dispatch_plans.keys();
+  sites = loop i {
+    initial .m = linalg_ad.linalg_call_sites;
+    while i < ks.len;
+    eid = ks[i] else #outOfBounds -> -1;
+    m' = match arena_expr(ast, eid) {
+      #call(c) -> {
+        is_mm = match arena_expr(ast, c.callee) {
+          #name(s) -> match interner_resolve(interner, s) { "matmul" -> true, _ -> false },
+          _ -> false,
+        };
+        if !is_mm || c.args.len != 2 { m } else {
+          a_opt = match c.args[0] { #outOfBounds -> #none, a -> a.value };
+          b_opt = match c.args[1] { #outOfBounds -> #none, a -> a.value };
+          match a_opt {
+            #none -> m,
+            ae -> match b_opt {
+              #none -> m,
+              be -> match report.expr_types.get(ae) {
+                #notFound -> m,
+                at -> match report.expr_types.get(be) {
+                  #notFound -> m,
+                  bt -> match static_2d_dims(at.tensor.shape) {
+                    #none -> m,
+                    ad -> match static_2d_dims(bt.tensor.shape) {
+                      #none -> m,
+                      bd -> if ad[1] == bd[0] {
+                        m.set(eid, LinalgCallSite(m: ad[0], k: ad[1], n: bd[1], layout: #none))
+                      } else { m },
+                    },
+                  },
+                },
+              },
+            },
+          }
+        }
+      },
+      _ -> m,
+    };
+  }.m;
+  LinalgAdUnitData(
+    trusted_prelude_start: linalg_ad.trusted_prelude_start,
+    linalg_atoms: linalg_ad.linalg_atoms,
+    linalg_call_sites: sites,
+    ad_calls: linalg_ad.ad_calls,
+    not_diff_sym: linalg_ad.not_diff_sym,
+  )
+}
+
+/// Finds a verified `ZirLayout` attached to AST type [tid] or via type alias [alias_layouts].
+local find_type_layout(
+  ast: AstArena,
+  tid: AstTypeId,
+  by_span: Map((int, int, int), ZirLayout),
+  alias_layouts: Map(int, ZirLayout),
+) -> ZirLayout | #none {
+  from_f: ZirLayout | #none = match arena_type_facets(ast, tid) {
+    #none -> #none,
+    fs -> loop i {
+      initial .hit: ZirLayout | #none = #none;
+      while i < fs.len && hit is #none;
+      hit' = match fs[i] {
+        #outOfBounds -> #none,
+        f -> by_span.get(span_key(f.span)) else #notFound -> #none,
+      };
+    }.hit,
+  };
+  match from_f {
+    #none -> match arena_ty(ast, tid) {
+      #name(path) -> if path.len == 1 {
+        alias_layouts.get((path[0] else #outOfBounds -> SymId(raw: -1)).raw) else #notFound -> #none
+      } else { #none },
+      _ -> #none,
+    },
+    lay -> lay,
+  }
+}
+
+/// Collects verified `ZirLayout` maps by span and by parameter/binding `DefId`.
+local collect_def_layouts(
+  ast: AstArena,
+  top_decls: [DeclId],
+  resolved: ResolvedUnit,
+  by_span: Map((int, int, int), ZirLayout),
+  param_map: Map(int, DeclParamTypes),
+) -> Map(int, ZirLayout) {
+  alias_layouts = loop i {
+    initial .m: Map(int, ZirLayout) = Map();
+    while i < top_decls.len;
+    did = loop {
+      initial .c = top_decls[i] else #outOfBounds -> -1;
+      initial done = false;
+      while !done;
+      match arena_decl(ast, c) {
+        #annotated(a) -> {
+          c' = a.decl;
+        },
+        _ -> {
+          done' = true;
+        },
+      };
+    }.c;
+    m' = match arena_decl(ast, did) {
+      #typeAlias(ta) -> match find_type_layout(ast, ta.ty, by_span, m) {
+        #none -> m,
+        lay -> m.set(ta.name.raw, lay),
+      },
+      _ -> m,
+    };
+  }.m;
+  loop i {
+    initial .m: Map(int, ZirLayout) = Map();
+    while i < resolved.defs.len;
+    m' = match param_map.get(i) {
+      #notFound -> m,
+      dp -> match dp.ret {
+        #none -> m,
+        tid -> match find_type_layout(ast, tid, by_span, alias_layouts) { #none -> m, lay -> m.set(i, lay) },
+      },
+    };
+  }.m
+}
+
+/// Attaches a verified layout for one `matmul(ae, be)` site onto [sites].
+local attach_matmul_layout(
+  ast: AstArena,
+  resolved: ResolvedUnit,
+  param_map: Map(int, DeclParamTypes),
+  by_span: Map((int, int, int), ZirLayout),
+  def_layouts: Map(int, ZirLayout),
+  interner: StringInterner,
+  sites: Map(ExprId, LinalgCallSite),
+  eid: ExprId,
+  ae: ExprId,
+  be: ExprId,
+) -> Map(ExprId, LinalgCallSite) {
+  a_lay: ZirLayout | #none = match arena_expr_span(ast, ae) {
+    #none -> #none,
+    sp -> by_span.get(span_key(sp)) else #notFound -> #none,
+  };
+  a_lay2: ZirLayout | #none = match a_lay {
+    #none -> match lookup_expr_resolution(resolved.tables, ae) {
+      #resSingle(d) -> def_layouts.get(d.raw) else #notFound -> #none,
+      _ -> #none,
+    },
+    l -> l,
+  };
+  match a_lay2 {
+    #none -> sites,
+    lay -> {
+      adims = layout_2d_dims(lay);
+      bsh = extract_expr_shape(ast, resolved, param_map, interner, be);
+      bdims: (int, int) | #none = match bsh {
+        #none -> #none,
+        sh -> if sh.dims.len == 2 {
+          (sh.dims[0] else #outOfBounds -> 0, sh.dims[1] else #outOfBounds -> 0)
+        } else { #none },
+      };
+      prev = sites.get(eid) else #notFound -> LinalgCallSite(m: #none, k: #none, n: #none, layout: #none);
+      m_v: int | #none = match prev.m { #none -> match adims { #none -> #none, d -> d[0] }, v -> v };
+      k_v: int | #none = match prev.k { #none -> match adims { #none -> #none, d -> d[1] }, v -> v };
+      n_v: int | #none = match prev.n { #none -> match bdims { #none -> #none, d -> d[1] }, v -> v };
+      sites.set(eid, LinalgCallSite(m: m_v, k: k_v, n: n_v, layout: lay))
+    },
+  }
+}
+
+/// Attaches verified `ZirLayout` descriptors from [report] onto `matmul` call sites.
+harvest_linalg_layouts(
+  ast: AstArena,
+  top_decls: [DeclId],
+  resolved: ResolvedUnit,
+  report: AstLayoutCheckReport,
+  interner: StringInterner,
+  linalg_ad: LinalgAdUnitData,
+) -> LinalgAdUnitData = if report.layouts.len == 0 { linalg_ad } else {
+  by_span = loop i {
+    initial .m: Map((int, int, int), ZirLayout) = Map();
+    while i < report.layouts.len;
+    m' = match report.layouts[i] { #outOfBounds -> m, s -> m.set(span_key(s.span), s.info.layout) };
+  }.m;
+  param_map = index_decl_param_types(ast, top_decls, resolved);
+  def_layouts = collect_def_layouts(ast, top_decls, resolved, by_span, param_map);
+  sites = loop eid {
+    initial .s = linalg_ad.linalg_call_sites;
+    while eid < ast.exprs.len;
+    s' = match arena_expr(ast, eid) {
+      #call(c) -> {
+        is_mm = match arena_expr(ast, c.callee) {
+          #name(sym) -> match interner_resolve(interner, sym) { "matmul" -> true, _ -> false },
+          _ -> false,
+        };
+        if !is_mm || c.args.len != 2 { s } else {
+          a_opt = match c.args[0] { #outOfBounds -> #none, a -> a.value };
+          b_opt = match c.args[1] { #outOfBounds -> #none, a -> a.value };
+          match a_opt {
+            #none -> s,
+            ae -> match b_opt {
+              #none -> s,
+              be -> attach_matmul_layout(
+                ast,
+                resolved,
+                param_map,
+                by_span,
+                def_layouts,
+                interner,
+                s,
+                eid,
+                ae,
+                be,
+              ),
+            },
+          }
+        }
+      },
+      _ -> s,
+    };
+  }.s;
+  LinalgAdUnitData(
+    trusted_prelude_start: linalg_ad.trusted_prelude_start,
+    linalg_atoms: linalg_ad.linalg_atoms,
+    linalg_call_sites: sites,
+    ad_calls: linalg_ad.ad_calls,
+    not_diff_sym: linalg_ad.not_diff_sym,
+  )
+};

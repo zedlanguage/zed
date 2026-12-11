@@ -28,6 +28,7 @@ import check.obligations.call_loc_nested.{
   ctx_is_direct_call_loc,
   ctx_record_diag_effect,
   ctx_record_observation,
+  map_iife_param_to_arg,
   push_annot_tasks,
   push_call_arg_task,
   push_index_keys,
@@ -99,6 +100,7 @@ push_iife_call_tasks(
   role: UseRole,
 ) -> (CallLocWalkCtx, [CallLocTask]) {
   binds = classify_iife_args(ast, it, ctx, args);
+  param_to_arg = map_iife_param_to_arg(params, args);
   s1 = stk
     .push(#setNestedCallable(ctx.in_nested_callable))
     .push(#popScope)
@@ -112,26 +114,33 @@ push_iife_call_tasks(
       #outOfBounds -> {
         break;
       },
-      p -> match binds[i] {
-        #outOfBounds -> match p.default {
-          #none -> {
-            s' = s.push(#bindLocal(p.name, false, false, true));
-          },
-          def -> if ctx_is_direct_call_loc(ast, it, c, def) {
-            s' = s.push(#bindLocal(p.name, true, false, true));
-            if c.in_memoized {
-              sp = match arena_expr_span(ast, def) { #none -> span_synthetic(), x -> x };
-              c' = ctx_record_observation(c, sp, #pureValue);
+      p -> {
+        ai_opt: int | #none = param_to_arg[i] else #outOfBounds -> #none;
+        b_opt: (bool, bool, bool) | #none = match ai_opt {
+          #none -> #none,
+          ai -> binds[ai] else #outOfBounds -> #none,
+        };
+        match b_opt {
+          #none -> match p.default {
+            #none -> {
+              s' = s.push(#bindLocal(p.name, false, false, true));
+            },
+            def -> if ctx_is_direct_call_loc(ast, it, c, def) {
+              s' = s.push(#bindLocal(p.name, true, false, true));
+              if c.in_memoized {
+                sp = match arena_expr_span(ast, def) { #none -> span_synthetic(), x -> x };
+                c' = ctx_record_observation(c, sp, #pureValue);
+              } else {
+                c' = c with { valid_uses = c.valid_uses + 1 };
+              };
             } else {
-              c' = c with { valid_uses = c.valid_uses + 1 };
-            };
-          } else {
-            s' = s.push(#bindParamDefault(p.name, def, true, true)).push(#expr(def, #pureValue));
+              s' = s.push(#bindParamDefault(p.name, def, true, true)).push(#expr(def, #pureValue));
+            },
           },
-        },
-        b -> {
-          s' = s.push(#bindLocal(p.name, b[0], b[1], b[2]));
-        },
+          b -> {
+            s' = s.push(#bindLocal(p.name, b[0], b[1], b[2]));
+          },
+        };
       },
     };
     i' = i - 1;

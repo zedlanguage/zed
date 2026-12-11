@@ -366,7 +366,7 @@ local run_k_ctrl_step_ext(ctx: KernelLowerer, step: KStep, work: [KStep], vals: 
   #enterBlock(sl, tail, sp) -> {
     mk = ctx.sym_undo.len;
     ids = block_stmt_slice_resolve(ctx.ast, sl);
-    has_r = match tail { #none -> false, _ -> true };
+    has_r = tail is not #none;
     empty_b: [KBlockItem] = [];
     w0 = work.push(#finishBlock(sl.block_expr, mk, empty_b, has_r, sp));
     w1 = match tail { #none -> w0, t -> w0.push(#enterExpr(t)) };

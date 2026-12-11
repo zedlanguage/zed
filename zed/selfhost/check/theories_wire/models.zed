@@ -1,0 +1,459 @@
+//! Concrete `@model(TheoryName, ...)` operation extraction, carrier-axiom checking, and
+//! `theory_registry_check_model` wiring (`design/04-01 §8.1`).
+//!
+//! Mirrors: crates/zed-check/src/theories_wire/models.rs
+
+import check.theories.error.{E_THEORY_UNKNOWN_BASE, theory_error_to_diag};
+
+import check.theories.expr_subst.{expr_digest};
+
+import check.theories.model.{
+  ArrowRequirement,
+  CarrierAxiomRefuted,
+  CarrierAxiomStatus,
+  ExpandedTheory,
+  ModelDecl,
+  ModelLawProof,
+  ModelOpImpl,
+  TheoryEvidenceGrade,
+  TheoryId,
+  TheoryLaw,
+};
+
+import check.theories.registry.{
+  theory_registry_check_model,
+  theory_registry_expanded,
+  theory_registry_lookup_by_name,
+};
+
+import check.theories_wire.lower.{ast_expr_to_theory_expr};
+
+import check.theories_wire.lower_inline.{ModelOpBody};
+
+import check.theories_wire.poly.{verify_model_law_concrete};
+
+import check.theories_wire.types.{
+  TheoriesWireSummary,
+  WiredModelEntry,
+  extract_sym_or_string_sym,
+  find_arg,
+  find_named_arg,
+  lower_op_arrows,
+  peel_decl_annots,
+};
+
+import diag.bag.{DiagBag, diag_bag_push};
+
+import diag.model.{diag_error};
+
+import hash.digest.{Digest, digest_zero};
+
+import hash.hasher.{Hasher, hasher_new};
+
+import intern.interner.{StringInterner, SymId, interner_get, interner_resolve};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{AstArena, arena_decl, arena_decl_span, arena_expr};
+
+import syntax.ast.decl_annot.{Annot};
+
+import syntax.ast.decl_item.{StructField};
+
+import syntax.ast.expr_ops.{Param, RecordField};
+
+import syntax.ast.ids.{DeclId, ExprId};
+
+import types.arena_node.{TypeArena, TypeId};
+
+/// Maps surface carrier name to a semantic `TypeId`.
+local resolve_carrier_type(arena: TypeArena, name: Utf8String) -> TypeId = match name {
+  "int" -> arena.int_ty,
+  "i64" -> arena.int_ty,
+  "i32" -> arena.int_ty,
+  "u64" -> arena.int_ty,
+  "u32" -> arena.int_ty,
+  "f64" -> arena.f64_ty,
+  "f32" -> arena.f64_ty,
+  "bool" -> arena.bool_ty,
+  "rat" -> arena.rat_ty,
+  _ -> arena.any,
+};
+
+/// Checks whether [carrier_name] refutes floating-point associative/distributive/inverse laws.
+local check_carrier_status(carrier_name: Utf8String, laws: [TheoryLaw]) -> [CarrierAxiomStatus] {
+  is_fp = carrier_name == "f64" || carrier_name == "f32";
+  has_non_fp = is_fp
+    && loop i {
+      initial .hit = false;
+      while i < laws.len && !hit;
+      hit' = match laws[i] {
+        #outOfBounds -> false,
+        l -> match l.kind {
+          #associative(_) -> true,
+          #distributive(_) -> true,
+          #inverse(_) -> true,
+          _ -> false,
+        },
+      };
+    }.hit;
+  if has_non_fp {
+    [#refuted(CarrierAxiomRefuted(property: "assoc", witness: "(1e16 + 1.0) - 1e16 != 1e16 + (1.0 - 1e16)"))]
+  } else { [#valid] }
+}
+
+/// Discharges every expanded law in [laws] against concrete model [op_bodies].
+local build_model_law_proofs(
+  laws: [TheoryLaw],
+  op_bodies: Map(int, ModelOpBody),
+  carrier_name: Utf8String,
+  interner: StringInterner,
+  span: Span,
+) -> [ModelLawProof] = loop i {
+  initial .out: [ModelLawProof] = [];
+  while i < laws.len;
+  out' = match laws[i] {
+    #outOfBounds -> out,
+    item -> {
+      (grade, is_refuted, ce, wd) = match verify_model_law_concrete(item, op_bodies, carrier_name, interner) {
+        #proved(d) -> (#proved, false, #none, d),
+        #checkedExhaustive(d) -> (#checkedExhaustive, false, #none, d),
+        #refuted(w) -> (#unknown, true, w, digest_zero()),
+        #open -> (#unknown, false, #none, digest_zero()),
+      };
+      g: TheoryEvidenceGrade = grade;
+      out.push(
+        ModelLawProof(
+          law_name: item.name,
+          grade: g,
+          waiver_reason: #none,
+          is_refuted:,
+          counterexample: ce,
+          witness_digest: wd,
+          span:,
+        ),
+      )
+    },
+  };
+}.out;
+
+/// Extracts a single concrete operation body and hashes it into a `Digest`.
+local extract_op_body(
+  ast: AstArena,
+  op_name: SymId,
+  expr_opt: ExprId | #none,
+  zero_arity_ops: Set(int),
+  interner: StringInterner,
+  op_bodies: Map(int, ModelOpBody),
+) -> (Digest, Map(int, ModelOpBody)) {
+  nm = match interner_resolve(interner, op_name) { #none -> "_", s -> s };
+  h0 = hasher_new(#cert).write_str("zed.check.theories_wire.op_body.v1").write_str(nm);
+  match expr_opt {
+    #none -> (h0.finish, op_bodies),
+    eid -> {
+      (params, body_eid) = match arena_expr(ast, eid) {
+        #lambda(lm) -> {
+          ps = loop i {
+            initial .out: [SymId] = [];
+            while i < lm.params.len;
+            p = lm.params[i]
+              else #outOfBounds -> Param(
+                name: SymId(raw: -1),
+                ty: #none,
+                default: #none,
+                span: span_synthetic(),
+              );
+            out' = out.push(p.name);
+          }.out;
+          (ps, lm.body)
+        },
+        _ -> ([], eid),
+      };
+      match ast_expr_to_theory_expr(ast, body_eid, zero_arity_ops, interner) {
+        #none -> (h0.finish, op_bodies),
+        body -> (
+          h0.write_digest(expr_digest(body, interner)).finish,
+          op_bodies.set(op_name.raw, ModelOpBody(params:, body:)),
+        ),
+      }
+    },
+  }
+}
+
+/// Collects concrete operations from a `@model` `struct` declaration's typed fields.
+local collect_struct_model_ops(
+  ast: AstArena,
+  arena: TypeArena,
+  fields: [StructField],
+  zero_arity_ops: Set(int),
+  interner: StringInterner,
+  hasher: Hasher,
+) -> (Hasher, [ModelOpImpl], Map(int, ModelOpBody)) {
+  st = loop i {
+    initial .h = hasher;
+    initial .impls: [ModelOpImpl] = [];
+    initial .bodies: Map(int, ModelOpBody) = Map();
+    while i < fields.len;
+    (h2, im2, bd2) = match fields[i] {
+      #outOfBounds -> (h, impls, bodies),
+      f -> match f {
+        #import(_) -> (h, impls, bodies),
+        #typed(tf) -> {
+          (_, arrows) = lower_op_arrows(ast, arena, tf.ty);
+          (bdig, b2) = extract_op_body(ast, tf.name, tf.default, zero_arity_ops, interner, bodies);
+          fnm = match interner_resolve(interner, tf.name) { #none -> "_", s -> s };
+          hn = h.write_str(fnm).write_digest(bdig);
+          imp = ModelOpImpl(name: tf.name, arrows:, via_ufcs: false, impl_digest: bdig, span: tf.span);
+          (hn, impls.push(imp), b2)
+        },
+      },
+    };
+    h' = h2;
+    impls' = im2;
+    bodies' = bd2;
+  };
+  (st.h, st.impls, st.bodies)
+}
+
+/// Collects concrete operations from a `@model` record literal binding.
+local collect_record_model_ops(
+  ast: AstArena,
+  arena: TypeArena,
+  value: ExprId,
+  zero_arity_ops: Set(int),
+  interner: StringInterner,
+  hasher: Hasher,
+) -> (Hasher, [ModelOpImpl], Map(int, ModelOpBody)) = match arena_expr(ast, value) {
+  #record(fields) -> {
+    def_rf = RecordField(name: SymId(raw: -1), value: #none, span: span_synthetic());
+    st = loop i {
+      initial .h = hasher;
+      initial .impls: [ModelOpImpl] = [];
+      initial .bodies: Map(int, ModelOpBody) = Map();
+      while i < fields.len;
+      f = fields[i] else #outOfBounds -> def_rf;
+      (bdig, b2) = extract_op_body(ast, f.name, f.value, zero_arity_ops, interner, bodies);
+      arity = match b2.get(f.name.raw) { #notFound -> 0, b -> b.params.len };
+      ptys = loop _k {
+        initial .ps: [TypeId] = [];
+        while _k < arity;
+        ps' = ps.push(arena.any);
+      }.ps;
+      arrows = [
+        ArrowRequirement(param_types: ptys, guard: #none, ret_type: arena.any, is_failure_arrow: false),
+      ];
+      fnm = match interner_resolve(interner, f.name) { #none -> "_", s -> s };
+      h' = h.write_str(fnm).write_digest(bdig);
+      impls' = impls.push(
+        ModelOpImpl(name: f.name, arrows:, via_ufcs: false, impl_digest: bdig, span: f.span),
+      );
+      bodies' = b2;
+    };
+    (st.h, st.impls, st.bodies)
+  },
+  _ -> (hasher, [], Map()),
+};
+
+/// Extracts `(model_name, op_impls, op_bodies, impl_digest)` from a `@model` declaration.
+local extract_model_ops(
+  ast: AstArena,
+  arena: TypeArena,
+  decl_id: DeclId,
+  zero_arity_ops: Set(int),
+  interner: StringInterner,
+) -> (SymId, [ModelOpImpl], Map(int, ModelOpBody), Digest) | #none {
+  h0 = hasher_new(#cert).write_str("zed.check.theories_wire.model_impl.v1");
+  match arena_decl(ast, decl_id) {
+    #struct(sd) -> {
+      nm = match interner_resolve(interner, sd.name) { #none -> "_", s -> s };
+      (h1, ims, bds) = collect_struct_model_ops(
+        ast,
+        arena,
+        sd.fields,
+        zero_arity_ops,
+        interner,
+        h0.write_str(nm),
+      );
+      (sd.name, ims, bds, h1.finish)
+    },
+    #bind(bd) -> if bd.targets.len == 0 { #none } else {
+      match bd.targets[0] else #outOfBounds -> #wild {
+        #wild -> #none,
+        #name(bname) -> {
+          nm = match interner_resolve(interner, bname) { #none -> "_", s -> s };
+          (h1, ims, bds) = collect_record_model_ops(
+            ast,
+            arena,
+            bd.value,
+            zero_arity_ops,
+            interner,
+            h0.write_str(nm),
+          );
+          (bname, ims, bds, h1.finish)
+        },
+      }
+    },
+    _ -> #none,
+  }
+}
+
+/// Resolves the target theory of a `@model(...)` annotation, emitting diagnostics on unknown targets.
+local resolve_model_target(
+  summary: TheoriesWireSummary,
+  diags: DiagBag,
+  ast: AstArena,
+  annot: Annot,
+  interner: StringInterner,
+) -> ((SymId, TheoryId, ExpandedTheory) | #none, DiagBag) = match find_arg(
+  annot.args,
+  interner,
+  "theory",
+  0,
+) {
+  #none -> (
+    #none,
+    diag_bag_push(
+      diags,
+      diag_error(E_THEORY_UNKNOWN_BASE, annot.span, "`@model` requires a target theory name argument"),
+    ),
+  ),
+  theory_arg -> match extract_sym_or_string_sym(ast, theory_arg, interner) {
+    #none -> (
+      #none,
+      diag_bag_push(
+        diags,
+        diag_error(E_THEORY_UNKNOWN_BASE, annot.span, "`@model` references an unknown theory name"),
+      ),
+    ),
+    theory_sym -> match theory_registry_lookup_by_name(summary.registry, theory_sym) {
+      #none -> {
+        tname = match interner_resolve(interner, theory_sym) { #none -> "_", s -> s };
+        msg = "`@model` targets unregistered theory `" ++ tname ++ "`";
+        (#none, diag_bag_push(diags, diag_error(E_THEORY_UNKNOWN_BASE, annot.span, msg)))
+      },
+      tid -> match theory_registry_expanded(summary.registry, tid) {
+        #none -> (#none, diags),
+        exp -> ((theory_sym, tid, exp), diags),
+      },
+    },
+  },
+};
+
+/// Checks a single `@model(...)` declaration against its target registered theory.
+local check_single_model(
+  summary: TheoriesWireSummary,
+  arena: TypeArena,
+  diags: DiagBag,
+  ast: AstArena,
+  inner_id: DeclId,
+  annot: Annot,
+  zero_arity_ops: Set(int),
+  interner: StringInterner,
+) -> (TheoriesWireSummary, DiagBag) {
+  span = match arena_decl_span(ast, inner_id) { #none -> annot.span, s -> s };
+  (target_opt, d1) = resolve_model_target(summary, diags, ast, annot, interner);
+  match target_opt {
+    #none -> (summary, d1),
+    tgt -> {
+      (theory_sym, theory_id, expanded) = tgt;
+      carrier_sym: SymId = match find_named_arg(annot.args, interner, "carrier") {
+        #none -> match interner_get(interner, "int") { #none -> theory_sym, s -> s },
+        ce -> match extract_sym_or_string_sym(ast, ce, interner) {
+          #none -> match interner_get(interner, "int") { #none -> theory_sym, s -> s },
+          s -> s,
+        },
+      };
+      carrier_name = match interner_resolve(interner, carrier_sym) { #none -> "int", s -> s };
+      match extract_model_ops(ast, arena, inner_id, zero_arity_ops, interner) {
+        #none -> (summary, d1),
+        ex -> {
+          (model_name, ops, op_bodies, impl_digest) = ex;
+          model_decl = ModelDecl(
+            name: model_name,
+            carrier_ty: resolve_carrier_type(arena, carrier_name),
+            carrier_name: carrier_sym,
+            carrier_axioms: check_carrier_status(carrier_name, expanded.laws),
+            impl_digest:,
+            ops:,
+            erased_preds: [],
+            law_proofs: build_model_law_proofs(expanded.laws, op_bodies, carrier_name, interner, span),
+            span:,
+          );
+          (reg2, res) = theory_registry_check_model(summary.registry, theory_id, model_decl, arena, interner);
+          sum1 = summary with { registry = reg2 };
+          match res {
+            #ok(report) -> {
+              ent = WiredModelEntry(
+                model_name:,
+                theory_name: theory_sym,
+                theory_id:,
+                impl_digest:,
+                report:,
+                span:,
+              );
+              (sum1 with { models = sum1.models.push(ent) }, d1)
+            },
+            #err(errs) -> {
+              d2 = loop i {
+                initial .bag = d1;
+                while i < errs.len;
+                bag' = match errs[i] {
+                  #outOfBounds -> bag,
+                  e -> diag_bag_push(bag, theory_error_to_diag(e)),
+                };
+              }.bag;
+              (sum1, d2)
+            },
+          }
+        },
+      }
+    },
+  }
+}
+
+/// Checks every `@model(...)` declaration across [top_decls], updating [summary] and [diags].
+///
+/// ## Params
+/// - [summary]: Accumulating [TheoriesWireSummary].
+/// - [arena]: Semantic `TypeArena`.
+/// - [diags]: Accumulating `DiagBag`.
+/// - [ast]: Parsed `AstArena`.
+/// - [top_decls]: Top-level declaration handles.
+/// - [zero_arity_ops]: Set of 0-arity theory constant `SymId.raw` handles.
+/// - [interner]: Shared `StringInterner`.
+///
+/// ## Returns
+/// Pair `(updated_summary, updated_diags)`.
+check_unit_models(
+  summary: TheoriesWireSummary,
+  arena: TypeArena,
+  diags: DiagBag,
+  ast: AstArena,
+  top_decls: [DeclId],
+  zero_arity_ops: Set(int),
+  interner: StringInterner,
+) -> (TheoriesWireSummary, DiagBag) {
+  st = loop i {
+    initial .sum = summary;
+    initial .dg = diags;
+    while i < top_decls.len;
+    raw_id = top_decls[i] else #outOfBounds -> -1;
+    (annots, inner_id) = peel_decl_annots(ast, raw_id);
+    model_an: Annot | #none = loop j {
+      initial .hit: Annot | #none = #none;
+      while j < annots.len && match hit { #none -> true, _ -> false };
+      a = annots[j]
+        else #outOfBounds -> Annot(name: SymId(raw: -1), args: [], has_parens: false, span: span_synthetic());
+      if match interner_resolve(interner, a.name) { #none -> false, n -> n == "model" } {
+        hit' = a;
+      };
+    }.hit;
+    (s2, d2) = match model_an {
+      #none -> (sum, dg),
+      annot -> check_single_model(sum, arena, dg, ast, inner_id, annot, zero_arity_ops, interner),
+    };
+    sum' = s2;
+    dg' = d2;
+  };
+  (st.sum, st.dg)
+}

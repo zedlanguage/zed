@@ -35,7 +35,11 @@ import check.order_facet.order_rules.{validate_order_facet_args};
 
 import check.order_facet.scc.{solve_scc_graph};
 
-import check.order_facet.scc_policy.{check_capability_policy, check_nonblocking_contracts};
+import check.order_facet.scc_policy.{
+  check_capability_policy,
+  check_nonblocking_contracts,
+  check_pmu_forbidden_scopes,
+};
 
 import check.shared_s1.effects.{EffectTable, effect_table_def_effects};
 
@@ -122,7 +126,7 @@ analyze_unit_order_cap_with_config(
   d0 = validate_order_facet_args(ast, interner, []);
   (b4, sums1, expr_summaries, extra_diags) = evaluate_all_orders_and_main(b3, sccs, sums0, d0);
   nb_vs = check_nonblocking_contracts(b4, graph, sums1);
-  cap_vs = check_capability_policy(b4, graph, sums1);
+  cap_vs = check_capability_policy(b4, graph, sums1).concat(check_pmu_forbidden_scopes(b4, graph, sums1));
   bag0 = loop i {
     initial .bag = diag_bag_new();
     while i < extra_diags.len;

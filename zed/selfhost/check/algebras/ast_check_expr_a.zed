@@ -66,7 +66,7 @@ local type AstInterner = ast_it_m.StringInterner;
 /// Local alias for AST `TypeId`.
 local type AstTypeId = ast_ids.TypeId;
 
-/// Pushes a binding statement/declaration onto [ctx.work].
+/// Pushes a binding statement/declaration onto `ctx.work`.
 ///
 /// ## Params
 /// - [ctx]: Evaluator context.
@@ -98,7 +98,7 @@ local push_bind_step(
   ctx1 with { work = ctx1.work.push(step).push(#enter(value)) }
 }
 
-/// Pushes a single block statement onto [ctx.work].
+/// Pushes a single block statement onto `ctx.work`.
 ///
 /// ## Params
 /// - [ctx]: Evaluator context.

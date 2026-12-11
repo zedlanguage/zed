@@ -67,7 +67,7 @@ blocking_reason_describe(r: BlockingReason) -> Utf8String = match r {
 /// - [h]: Framed BLAKE3 hasher.
 ///
 /// ## Returns
-/// Updated [Hasher].
+/// Updated `Hasher`.
 local blocking_reason_write_hash(r: BlockingReason, h: Hasher) -> Hasher = match r {
   #blockingPortOp(s) -> h.write_tag(1).write_str(s),
   #unannotatedForeign(s) -> h.write_tag(2).write_str(s),
@@ -129,7 +129,7 @@ nonblocking_join(a: NonblockingStatus, b: NonblockingStatus) -> NonblockingStatu
 /// - [h]: Framed BLAKE3 hasher.
 ///
 /// ## Returns
-/// Updated [Hasher].
+/// Updated `Hasher`.
 nonblocking_write_hash(s: NonblockingStatus, h: Hasher) -> Hasher = match s {
   #nonblocking -> h.write_tag(0),
   #assumedNonblocking(fnm, _) -> h.write_tag(1).write_str(fnm),
@@ -170,14 +170,21 @@ check_nonblocking_port_policy(
   match check_port_descriptor(eff_port, interner) { #ok -> [], #err(ds) -> ds }
 }
 
-/// Extracted `@nonblocking` / `@stateless` / `@foreign` flags on a declaration.
+/// Extracted `@nonblocking` / `@stateless` / `@foreign` / `@pure` / `@cryptosafe` flags on a declaration.
 ///
 /// ## Fields
 /// - [declared_nonblocking]: `true` when `@nonblocking` or `@stateless` present.
 /// - [is_foreign]: `true` when `@foreign` present.
-struct DeclNonblockingFlags { declared_nonblocking: bool, is_foreign: bool }
+/// - [declared_pure]: `true` when `@pure` present.
+/// - [declared_cryptosafe]: `true` when `@cryptosafe` present.
+struct DeclNonblockingFlags {
+  declared_nonblocking: bool,
+  is_foreign: bool,
+  declared_pure: bool,
+  declared_cryptosafe: bool,
+}
 
-/// Extracts `@nonblocking`, `@stateless`, and `@foreign` flags from [annots].
+/// Extracts `@nonblocking`, `@stateless`, `@foreign`, `@pure`, and `@cryptosafe` flags from [annots].
 ///
 /// ## Params
 /// - [annots]: Declaration annotations.
@@ -189,6 +196,8 @@ extract_decl_nonblocking_flags(annots: [Annot], interner: StringInterner) -> Dec
   scan = loop i {
     initial .nb = false;
     initial .is_f = false;
+    initial .pure_f = false;
+    initial .cs_f = false;
     while i < annots.len;
     a = annots[i]
       else #outOfBounds -> Annot(name: SymId(raw: 0), args: [], has_parens: false, span: span_synthetic());
@@ -197,9 +206,18 @@ extract_decl_nonblocking_flags(annots: [Annot], interner: StringInterner) -> Dec
       nb' = true;
     } else if nm == "foreign" {
       is_f' = true;
+    } else if nm == "pure" {
+      pure_f' = true;
+    } else if nm == "cryptosafe" {
+      cs_f' = true;
     };
   };
-  DeclNonblockingFlags(declared_nonblocking: scan.nb, is_foreign: scan.is_f)
+  DeclNonblockingFlags(
+    declared_nonblocking: scan.nb,
+    is_foreign: scan.is_f,
+    declared_pure: scan.pure_f,
+    declared_cryptosafe: scan.cs_f,
+  )
 }
 
 /// Returns `true` when [root] declares a `@nonblocking` port with non-blocking overflow policy.

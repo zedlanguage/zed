@@ -1,0 +1,353 @@
+//! Corpus-driven collection read facets (`::len`, `::card`, `::domain`) and bidirectional callback parameter
+//! inference for `.foldl` / `.flatMap` (`design/03-03`).
+//!
+//! Mirrors: crates/zed-check/src/coll_corpus/facets_peek.rs
+
+import check.coll_seq.{classify_homogeneous_coll_union, require_finite};
+
+import check.env.{type_env_effective_type, type_env_lookup_scope_sym};
+
+import check.order.check_helpers.{extract_order_coll_shape};
+
+import check.s3_core.coll_shape.{join_morphism_union};
+
+import check.s5a_core.types.{TypeEnv};
+
+import domains.interval.{iv_at_least};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{AstArena, arena_expr};
+
+import syntax.ast.expr_ops.{CallArg};
+
+import syntax.ast.ids.{ExprId};
+
+import types.arena_ctors.{
+  arena_array,
+  arena_atom,
+  arena_finite_range,
+  arena_func,
+  arena_int_domain,
+  arena_int_interval,
+  arena_set,
+  arena_tuple,
+};
+
+import types.arena_node.{RecordField, TypeArena, TypeId, arena_get};
+
+import types.arena_ops.{ty_union};
+
+import types.arena_ops_inter.{arena_record};
+
+import types.atoms.{extract_atoms, without_atoms};
+
+/// Collection/string operation tag recorded for corpus-driven fields, methods, and read facets.
+///
+/// ## Variants
+/// - [#collSum]: `.sum` over numeric collection (`is_float`).
+/// - [#collFirst]: `.first` producing `V | #none`.
+/// - [#collLast]: `.last` producing `V | #none`.
+/// - [#strJoin]: `.concat(sep)` over `Utf8String` collection.
+/// - [#collFoldl]: `.foldl(init, (acc, elem) -> next)`.
+/// - [#collFlatMap]: `.flatMap(elem -> coll)`.
+/// - [#strSlice]: `Utf8String.sliceCodePoints(lo, hi)`.
+/// - [#strSliceRange]: `Utf8String.sliceCodePoints(range)`.
+/// - [#collDomain]: `::domain` (`(is_map, is_set)`).
+/// - [#arrayLen]..[#intervalSetLen]: `::len` / `::card` on each collection carrier.
+type CorpusCollOp = #collSum(bool)
+  | #collFirst
+  | #collLast
+  | #strJoin
+  | #collFoldl
+  | #collFlatMap
+  | #strSlice
+  | #strSliceRange
+  | #collDomain(bool, bool)
+  | #arrayLen
+  | #bytesLen
+  | #strLen
+  | #setLen
+  | #rangeLen
+  | #mapLen
+  | #intervalSetLen;
+
+/// Unions non-empty failure atoms [atoms] back onto [core] in [arena].
+corpus_wrap_atoms(arena: TypeArena, core: TypeId, atoms: TypeId) -> (TypeArena, TypeId) = if atoms.raw
+  == arena.never.raw { (arena, core) } else {
+  u = ty_union(arena, [core, atoms]);
+  (u.arena, u.id)
+};
+
+/// Checks `::len` / `::card` read facets on an atom-stripped collection type [pure].
+local check_len_or_card_facet(
+  env0: TypeEnv,
+  interner: StringInterner,
+  pure: TypeId,
+  fname: Utf8String,
+  span: Span,
+) -> (TypeEnv, (CorpusCollOp, TypeId) | #none) {
+  nn_r = arena_int_interval(env0.arena, iv_at_least(0));
+  env1 = env0 with { arena = nn_r.arena };
+  non_neg = nn_r.id;
+  if pure.raw == env1.interval_set_ty.raw { (env1, (#intervalSetLen, non_neg)) } else {
+    match arena_get(env1.arena, pure) {
+      #array(_, len_opt) -> match len_opt {
+        #none -> (env1, (#arrayLen, non_neg)),
+        d -> {
+          rd = arena_int_domain(env1.arena, d);
+          (env1 with { arena = rd.arena }, (#arrayLen, rd.id))
+        },
+      },
+      #bytes -> (env1, (#bytesLen, non_neg)),
+      #utf8String -> (env1, (#strLen, non_neg)),
+      #set(_) -> (env1, (#setLen, non_neg)),
+      #range(_, _) -> {
+        env2 = require_finite(env1, interner, fname, pure, span);
+        (env2, (#rangeLen, non_neg))
+      },
+      #morphism(_, _, _, _) -> {
+        env2 = require_finite(env1, interner, fname, pure, span);
+        (env2, (#mapLen, non_neg))
+      },
+      #union(members) -> {
+        (env2, hit) = classify_homogeneous_coll_union(env1, interner, members, fname, span);
+        match hit { #none -> (env2, #none), pr -> (env2, (#arrayLen, pr[1])) }
+      },
+      _ -> (env1, #none),
+    }
+  }
+}
+
+/// Checks `::domain` read facet on an atom-stripped collection type [pure].
+local check_domain_facet(env0: TypeEnv, interner: StringInterner, pure: TypeId, span: Span) -> (
+  TypeEnv,
+  (CorpusCollOp, TypeId) | #none,
+) {
+  nn_r = arena_int_interval(env0.arena, iv_at_least(0));
+  env1 = env0 with { arena = nn_r.arena };
+  match arena_get(env1.arena, pure) {
+    #morphism(_, perm, _, _) -> {
+      env2 = require_finite(env1, interner, "domain", pure, span);
+      rs = arena_set(env2.arena, perm);
+      (env2 with { arena = rs.arena }, (#collDomain(true, false), rs.id))
+    },
+    #set(_) -> (env1, (#collDomain(false, true), pure)),
+    #range(_, _) -> (env1, (#collDomain(false, true), pure)),
+    #array(_, _) -> {
+      rr = arena_finite_range(env1.arena, nn_r.id);
+      (env1 with { arena = rr.arena }, (#collDomain(false, false), rr.id))
+    },
+    _ -> (env1, #none),
+  }
+}
+
+/// Checks corpus-driven built-in read facets (`::len`, `::card`, `::domain`).
+///
+/// ## Params
+/// - [env0]: Active `TypeEnv`.
+/// - [interner]: Shared `StringInterner`.
+/// - [recv_ty]: Receiver semantic `TypeId`.
+/// - [facet]: Optional facet symbol.
+///
+/// ## Returns
+/// Pair `(updated_env, (CorpusCollOp, TypeId) | #none)`.
+try_check_corpus_read_facet(
+  env0: TypeEnv,
+  interner: StringInterner,
+  recv_ty: TypeId,
+  facet: SymId | #none,
+) -> (TypeEnv, (CorpusCollOp, TypeId) | #none) = match facet {
+  #none -> (env0, #none),
+  fsym -> match interner_resolve(interner, fsym) {
+    #none -> (env0, #none),
+    fname -> if fname != "len" && fname != "card" && fname != "domain" { (env0, #none) } else {
+      ea = extract_atoms(env0.arena, recv_ty);
+      wa = without_atoms(ea.arena, recv_ty);
+      (ar_j, joined) = join_morphism_union(wa.arena, wa.id);
+      pure = match joined { #none -> wa.id, j -> j };
+      env1 = env0 with { arena = ar_j };
+      sp = span_synthetic();
+      (env2, res_opt) = if fname == "domain" { check_domain_facet(env1, interner, pure, sp) } else {
+        check_len_or_card_facet(env1, interner, pure, fname, sp)
+      };
+      match res_opt {
+        #none -> (env2, #none),
+        pr -> {
+          (ar_w, wrapped) = corpus_wrap_atoms(env2.arena, pr[1], ea.id);
+          (env2 with { arena = ar_w }, (pr[0], wrapped))
+        },
+      }
+    },
+  },
+};
+
+/// Iterative worklist step for [peek_foldl_init_type].
+local type PeekFoldlStep = #visit(ExprId) | #packTuple(int) | #packRecord([SymId]) | #packArray(int);
+
+/// Returns `true` iff [s] ends with ASCII suffix `"f32"`.
+local ends_with_f32(s: Utf8String) -> bool {
+  n = s.byte_len;
+  n >= 3
+    && (s.byte_at(n - 3) else #outOfBounds -> 0) == 102
+    && (s.byte_at(n - 2) else #outOfBounds -> 0) == 51
+    && (s.byte_at(n - 1) else #outOfBounds -> 0) == 50
+}
+
+/// Pushes reverse-order `#visit` tasks onto [work] for expression list [xs].
+local push_visits_rev(xs: [ExprId], work: [PeekFoldlStep]) -> [PeekFoldlStep] = loop {
+  initial i = xs.len - 1;
+  initial .w = work;
+  while i >= 0;
+  w' = w.push(#visit(xs[i] else #outOfBounds -> -1));
+  i' = i - 1;
+}.w;
+
+/// Processes one `#visit(eid)` step for [peek_foldl_init_type].
+local peek_foldl_expr(
+  env: TypeEnv,
+  ast: AstArena,
+  interner: StringInterner,
+  eid: ExprId,
+  work: [PeekFoldlStep],
+  vals: [TypeId],
+) -> (TypeEnv, [PeekFoldlStep], [TypeId]) = match arena_expr(ast, eid) {
+  #unary(u) -> (env, work.push(#visit(u.operand)), vals),
+  #annotated(a) -> (env, work.push(#visit(a.expr)), vals),
+  #int(_) -> (env, work, vals.push(env.arena.int_ty)),
+  #rat(_) -> (env, work, vals.push(env.arena.rat_ty)),
+  #float(sym) -> {
+    is_f32 = match interner_resolve(interner, sym) { #none -> false, s -> ends_with_f32(s) };
+    (env, work, vals.push(if is_f32 then env.arena.f32_ty else env.arena.f64_ty))
+  },
+  #bool(_) -> (env, work, vals.push(env.arena.bool_ty)),
+  #string(_) -> (env, work, vals.push(env.arena.str_ty)),
+  #stringInterp(_) -> (env, work, vals.push(env.arena.str_ty)),
+  #atom(sym) -> {
+    ra = arena_atom(env.arena, sym.raw);
+    (env with { arena = ra.arena }, work, vals.push(ra.id))
+  },
+  #name(sym) -> {
+    ty = match type_env_lookup_scope_sym(env, sym) {
+      #none -> env.arena.any,
+      d -> match type_env_effective_type(env, d) {
+        #none -> env.arena.any,
+        t -> match arena_get(env.arena, t) {
+          #int(_) -> env.arena.int_ty,
+          #boolLit(_) -> env.arena.bool_ty,
+          _ -> t,
+        },
+      },
+    };
+    (env, work, vals.push(ty))
+  },
+  #array(elems) -> if elems.len == 0 {
+    ra = arena_array(env.arena, env.arena.never);
+    (env with { arena = ra.arena }, work, vals.push(ra.id))
+  } else { (env, push_visits_rev(elems, work.push(#packArray(elems.len))), vals) },
+  #tuple(elems) -> (env, push_visits_rev(elems, work.push(#packTuple(elems.len))), vals),
+  #record(fields) -> {
+    ps = loop i {
+      initial .ns: [SymId] = [];
+      initial .es: [ExprId] = [];
+      while i < fields.len;
+      (ns2, es2) = match fields[i] {
+        #outOfBounds -> (ns, es),
+        f -> match f.value { #none -> (ns, es), v -> (ns.push(f.name), es.push(v)) },
+      };
+      ns' = ns2;
+      es' = es2;
+    };
+    (env, push_visits_rev(ps.es, work.push(#packRecord(ps.ns))), vals)
+  },
+  _ -> (env, work, vals.push(env.arena.any)),
+};
+
+/// Iteratively peeks a shallow initial accumulator type from a `.foldl(init, step)` first argument.
+local peek_foldl_init_type(env0: TypeEnv, ast: AstArena, interner: StringInterner, root: ExprId) -> (
+  TypeEnv,
+  TypeId,
+) {
+  st = loop {
+    initial .env = env0;
+    initial work: [PeekFoldlStep] = [#visit(root)];
+    initial .vals: [TypeId] = [];
+    while work.len > 0;
+    step = work[work.len - 1] else #outOfBounds -> #packTuple(0);
+    rest = work.slice(0, work.len - 1);
+    (e2, w2, v2) = match step {
+      #visit(eid) -> peek_foldl_expr(env, ast, interner, eid, rest, vals),
+      #packTuple(n) -> {
+        start = if vals.len > n then vals.len - n else 0;
+        rt = arena_tuple(env.arena, vals.slice(start, vals.len));
+        (env with { arena = rt.arena }, rest, vals.slice(0, start).push(rt.id))
+      },
+      #packRecord(names) -> {
+        start = if vals.len > names.len then vals.len - names.len else 0;
+        fvals = vals.slice(start, vals.len);
+        rfs = loop i {
+          initial .fs: [RecordField] = [];
+          while i < names.len && i < fvals.len;
+          nm = (names[i] else #outOfBounds -> SymId(raw: -1)).raw;
+          fv = fvals[i] else #outOfBounds -> env.arena.any;
+          fs' = fs.push(RecordField(name: nm, ty: fv));
+        }.fs;
+        rr = arena_record(env.arena, rfs);
+        (env with { arena = rr.arena }, rest, vals.slice(0, start).push(rr.id))
+      },
+      #packArray(n) -> {
+        start = if vals.len > n then vals.len - n else 0;
+        u = ty_union(env.arena, vals.slice(start, vals.len));
+        ra = arena_array(u.arena, u.id);
+        (env with { arena = ra.arena }, rest, vals.slice(0, start).push(ra.id))
+      },
+    };
+    env' = e2;
+    work' = w2;
+    vals' = v2;
+  };
+  res = if st.vals.len == 0 { st.env.arena.any } else {
+    st.vals[st.vals.len - 1] else #outOfBounds -> st.env.arena.any
+  };
+  (st.env, res)
+}
+
+/// Computes bidirectional expected callback parameter types for `.foldl` and `.flatMap`.
+expected_corpus_method_param_types(
+  env0: TypeEnv,
+  ast: AstArena,
+  interner: StringInterner,
+  method: SymId,
+  recv_ty: TypeId | #none,
+  args: [CallArg],
+) -> (TypeEnv, [TypeId] | #none) = match interner_resolve(interner, method) {
+  #none -> (env0, #none),
+  mname -> match recv_ty {
+    #none -> (env0, #none),
+    rty -> {
+      wa = without_atoms(env0.arena, rty);
+      (ar1, sh_opt) = extract_order_coll_shape(wa.arena, wa.id);
+      env1 = env0 with { arena = ar1 };
+      match sh_opt {
+        #none -> (env1, #none),
+        shape -> {
+          any = env1.arena.any;
+          if mname == "foldl" && args.len == 2 {
+            a0_val: ExprId | #none = match args[0] { #outOfBounds -> #none, a -> a.value };
+            (env2, acc_ty) = match a0_val {
+              #none -> (env1, any),
+              e -> peek_foldl_init_type(env1, ast, interner, e),
+            };
+            rf = arena_func(env2.arena, [acc_ty, shape.val_ty], any);
+            (env2 with { arena = rf.arena }, [any, rf.id])
+          } else if mname == "flatMap" && args.len == 1 {
+            rf = arena_func(env1.arena, [shape.val_ty], any);
+            (env1 with { arena = rf.arena }, [rf.id])
+          } else { (env1, #none) }
+        },
+      }
+    },
+  },
+};

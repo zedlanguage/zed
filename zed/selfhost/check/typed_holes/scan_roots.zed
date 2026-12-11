@@ -1,0 +1,230 @@
+//! Iterative declaration, statement, and expression type-root collection for `check.typed_holes.scan`.
+//!
+//! Mirrors: crates/zed-check/src/typed_holes/scan.rs
+
+import check.s5a_core.types_aux.{AstTypeId};
+
+import intern.interner.{SymId};
+
+import span.types.{span_synthetic};
+
+import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt};
+
+import syntax.ast.expr_ops.{ElseArm, MatchArm, Param};
+
+import syntax.ast.ids.{DeclId, ExprId, StmtId};
+
+/// Pushes child type handles of one statement [sid] onto `decl_stack`, `expr_stack`, and `out`.
+local push_stmt_type_roots(
+  ast: AstArena,
+  sid: StmtId,
+  owner: SymId | #none,
+  decl_stack: [(DeclId, SymId | #none)],
+  expr_stack: [(ExprId, SymId | #none)],
+  out: [(AstTypeId, SymId | #none)],
+) -> ([(DeclId, SymId | #none)], [(ExprId, SymId | #none)], [(AstTypeId, SymId | #none)]) = match arena_stmt(
+  ast,
+  sid,
+) {
+  #none -> (decl_stack, expr_stack, out),
+  #bind(b) -> (
+    decl_stack,
+    expr_stack.push((b.value, owner)),
+    match b.ty { #none -> out, t -> out.push((t, owner)) },
+  ),
+  #initial(ini) -> {
+    o1 = match ini.target { #typed(it) -> out.push((it.ty, owner)), _ -> out };
+    (decl_stack, expr_stack.push((ini.value, owner)), o1)
+  },
+  #decl(d) -> (decl_stack.push((d, owner)), expr_stack, out),
+  #expr(e) -> (decl_stack, expr_stack.push((e, owner)), out),
+  #push(p) -> (decl_stack, expr_stack.push((p.value, owner)), out),
+  #emit(em) -> (decl_stack, expr_stack.push((em.value, owner)), out),
+  #while(e) -> (decl_stack, expr_stack.push((e, owner)), out),
+  #until(e) -> (decl_stack, expr_stack.push((e, owner)), out),
+  #return(xs) -> {
+    es = loop {
+      initial i = xs.len - 1;
+      initial .s = expr_stack;
+      while i >= 0;
+      s' = s.push((xs[i] else #outOfBounds -> -1, owner));
+      i' = i - 1;
+    }.s;
+    (decl_stack, es, out)
+  },
+  _ -> (decl_stack, expr_stack, out),
+};
+
+/// Steps one expression node [eid] while draining expression type roots.
+local step_expr_type_root(
+  ast: AstArena,
+  eid: ExprId,
+  owner: SymId | #none,
+  rest: [(ExprId, SymId | #none)],
+  ds: [(DeclId, SymId | #none)],
+  out: [(AstTypeId, SymId | #none)],
+) -> ([(DeclId, SymId | #none)], [(ExprId, SymId | #none)], [(AstTypeId, SymId | #none)]) {
+  def_p = Param(name: SymId(raw: -1), ty: #none, default: #none, span: span_synthetic());
+  def_ma = MatchArm(pat: -1, guard: #none, body: -1, span: span_synthetic());
+  def_ea = ElseArm(pat: #none, body: -1, span: span_synthetic());
+  match arena_expr(ast, eid) {
+    #is(ix) -> (ds, rest.push((ix.expr, owner)), out.push((ix.ty, owner))),
+    #block(blk) -> {
+      e0 = match blk.tail { #none -> rest, t -> rest.push((t, owner)) };
+      sub = loop {
+        initial i = blk.stmts.len - 1;
+        initial .d = ds;
+        initial .e = e0;
+        initial .o = out;
+        while i >= 0;
+        (d2, e2, o3) = push_stmt_type_roots(ast, blk.stmts[i] else #outOfBounds -> -1, owner, d, e, o);
+        d' = d2;
+        e' = e2;
+        o' = o3;
+        i' = i - 1;
+      };
+      (sub.d, sub.e, sub.o)
+    },
+    #lambda(lm) -> {
+      o1 = loop {
+        initial i = lm.params.len - 1;
+        initial .o = out;
+        while i >= 0;
+        p = lm.params[i] else #outOfBounds -> def_p;
+        o' = match p.ty { #none -> o, pt -> o.push((pt, owner)) };
+        i' = i - 1;
+      }.o;
+      (ds, rest.push((lm.body, owner)), o1)
+    },
+    #if(ix) -> {
+      e1 = match ix.else_branch { #none -> rest, eb -> rest.push((eb, owner)) };
+      (ds, e1.push((ix.then_branch, owner)).push((ix.cond, owner)), out)
+    },
+    #match(mx) -> {
+      e1 = loop {
+        initial i = mx.arms.len - 1;
+        initial .e = rest;
+        while i >= 0;
+        a = mx.arms[i] else #outOfBounds -> def_ma;
+        e0 = e.push((a.body, owner));
+        e' = match a.guard { #none -> e0, g -> e0.push((g, owner)) };
+        i' = i - 1;
+      }.e;
+      (ds, e1.push((mx.scrutinee, owner)), out)
+    },
+    #loop(l) -> (ds, rest.push((l.body, owner)), out),
+    #for(f) -> (ds, rest.push((f.body, owner)), out),
+    #annotated(a) -> (ds, rest.push((a.expr, owner)), out),
+    #field(f) -> (ds, rest.push((f.receiver, owner)), out),
+    #safeField(f) -> (ds, rest.push((f.receiver, owner)), out),
+    #else(ex) -> {
+      e1 = loop {
+        initial i = ex.arms.len - 1;
+        initial .e = rest;
+        while i >= 0;
+        a = ex.arms[i] else #outOfBounds -> def_ea;
+        e' = e.push((a.body, owner));
+        i' = i - 1;
+      }.e;
+      (ds, e1.push((ex.expr, owner)), out)
+    },
+    _ -> (ds, rest, out),
+  }
+}
+
+/// Drains expression stack [expr_stack0] collecting embedded type annotations and local decls.
+drain_expr_type_roots(
+  ast: AstArena,
+  expr_stack0: [(ExprId, SymId | #none)],
+  decl_stack0: [(DeclId, SymId | #none)],
+  out0: [(AstTypeId, SymId | #none)],
+) -> ([(DeclId, SymId | #none)], [(AstTypeId, SymId | #none)]) {
+  st = loop {
+    initial es = expr_stack0;
+    initial .ds = decl_stack0;
+    initial .out = out0;
+    while es.len > 0;
+    top = es[es.len - 1] else #outOfBounds -> (-1, #none);
+    rest = es.slice(0, es.len - 1);
+    (ds2, es2, o2) = step_expr_type_root(ast, top[0], top[1], rest, ds, out);
+    ds' = ds2;
+    es' = es2;
+    out' = o2;
+  };
+  (st.ds, st.out)
+}
+
+/// Pushes type and expression roots of one declaration [did] onto `decl_stack`, `expr_stack`, and `out`.
+///
+/// ## Params
+/// - [ast]: Parsed `AstArena`.
+/// - [did]: Declaration handle.
+/// - [inherited]: Optional enclosing owner symbol.
+/// - [decl_stack]: Pending declaration stack.
+/// - [expr_stack]: Pending expression stack.
+/// - [out]: Accumulated AST type roots.
+///
+/// ## Returns
+/// Triple `(decl_stack, expr_stack, out)`.
+push_decl_type_roots(
+  ast: AstArena,
+  did: DeclId,
+  inherited: SymId | #none,
+  decl_stack: [(DeclId, SymId | #none)],
+  expr_stack: [(ExprId, SymId | #none)],
+  out: [(AstTypeId, SymId | #none)],
+) -> ([(DeclId, SymId | #none)], [(ExprId, SymId | #none)], [(AstTypeId, SymId | #none)]) {
+  def_p = Param(name: SymId(raw: -1), ty: #none, default: #none, span: span_synthetic());
+  match arena_decl(ast, did) {
+    #annotated(a) -> (decl_stack.push((a.decl, inherited)), expr_stack, out),
+    #function(f) -> {
+      o0: [(AstTypeId, SymId | #none)] = match f.ret_ty { #none -> out, rt -> out.push((rt, f.name)) };
+      o1 = loop {
+        initial i = f.params.len - 1;
+        initial .o: [(AstTypeId, SymId | #none)] = o0;
+        while i >= 0;
+        p = f.params[i] else #outOfBounds -> def_p;
+        o' = match p.ty { #none -> o, pt -> o.push((pt, f.name)) };
+        i' = i - 1;
+      }.o;
+      (decl_stack, expr_stack.push((f.body, f.name)), o1)
+    },
+    #method(m) -> {
+      o0: [(AstTypeId, SymId | #none)] = match m.ret_ty { #none -> out, rt -> out.push((rt, m.name)) };
+      o1 = loop {
+        initial i = m.params.len - 1;
+        initial .o: [(AstTypeId, SymId | #none)] = o0;
+        while i >= 0;
+        p = m.params[i] else #outOfBounds -> def_p;
+        o' = match p.ty { #none -> o, pt -> o.push((pt, m.name)) };
+        i' = i - 1;
+      }.o;
+      (decl_stack, expr_stack.push((m.body, m.name)), o1)
+    },
+    #bind(b) -> {
+      owner: SymId | #none = if b.targets.len > 0 {
+        match b.targets[0] else #outOfBounds -> #wild { #name(s) -> s, #wild -> inherited }
+      } else { inherited };
+      o1 = match b.ty { #none -> out, t -> out.push((t, owner)) };
+      (decl_stack, expr_stack.push((b.value, owner)), o1)
+    },
+    #typeAlias(ta) -> (decl_stack, expr_stack, out.push((ta.ty, ta.name))),
+    #signature(sg) -> (decl_stack, expr_stack, out.push((sg.ty, sg.name))),
+    #struct(sd) -> {
+      o1 = loop {
+        initial i = sd.fields.len - 1;
+        initial .o = out;
+        while i >= 0;
+        o' = match sd.fields[i] {
+          #outOfBounds -> o,
+          f -> match f { #typed(tf) -> o.push((tf.ty, sd.name)), #import(_) -> o },
+        };
+        i' = i - 1;
+      }.o;
+      (decl_stack, expr_stack, o1)
+    },
+    #expr(e) -> (decl_stack, expr_stack.push((e, inherited)), out),
+    #push(p) -> (decl_stack, expr_stack.push((p.value, inherited)), out),
+    _ -> (decl_stack, expr_stack, out),
+  }
+}

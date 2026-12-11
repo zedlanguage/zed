@@ -348,11 +348,24 @@ local push_enter_rev(work: [TyStep], items: [TypeId]) -> [TyStep] = loop i {
   w' = w.push(#enter(t));
 }.w;
 
-/// Pops `count` elements from [vals], returning `(remaining, popped_in_order)`.
+/// Pops [count] elements from [vals], returning `(remaining, popped_in_order)` (`O(count)`, `RC=1` safe).
 local pop_n_ztypes(vals: [ZirType], count: int) -> ([ZirType], [ZirType]) {
-  n = vals.len;
-  start = if count >= n then 0 else n - count;
-  (vals.slice(0, start), vals.slice(start, n))
+  k = min(count, vals.len);
+  ez: [ZirType] = [];
+  popped = loop i {
+    initial .cur = vals;
+    initial .rev: [ZirType] = [];
+    while i < k;
+    (r, v) = cur.pop() else #empty -> (ez, #unknown);
+    cur' = r;
+    rev' = rev.push(v);
+  };
+  out = loop i {
+    initial .acc: [ZirType] = [];
+    while i < popped.rev.len;
+    acc' = acc.push(popped.rev[popped.rev.len - 1 - i] else #outOfBounds -> #unknown);
+  }.acc;
+  (popped.cur, out)
 }
 
 /// Finishes one post-order compound [TyFrame].
@@ -393,9 +406,9 @@ local finish_type_frame(frame: TyFrame, vals: [ZirType]) -> ([ZirType], ZirType)
     (rest, ty)
   },
   #fnTy(n) -> {
-    (rest, all) = pop_n_ztypes(vals, n + 1);
-    params = all.slice(0, n);
-    ret = all[n] else #outOfBounds -> #unknown;
+    ez: [ZirType] = [];
+    (rest0, ret) = vals.pop() else #empty -> (ez, #unknown);
+    (rest, params) = pop_n_ztypes(rest0, n);
     (rest, #func(params, [ret]))
   },
 };

@@ -27,8 +27,6 @@ import check.infer_else.{enter_else_arm_step, finish_else_chain, split_top_level
 
 import check.infer_local_decl.{finish_local_fn_inferred, prepare_local_decl};
 
-import check.s5a_core.bridge_lower.{lower_ast_type};
-
 import check.s5a_core.infer_step.{
   InferStep,
   infer_collect_arg_meta,
@@ -40,6 +38,8 @@ import check.s5a_core.infer_step.{
 import check.s5a_core.types.{CallableFrame, CheckInputs, CheckMode, FnContext, ResolvedCallArg, TypeEnv};
 
 import check.s5a_core.types_ops.{callable_frame_new};
+
+import check.typed_holes.{finish_bind_hole_if_any, lower_bind_ann_or_hole, record_type_hole};
 
 import intern.interner.{SymId};
 
@@ -67,7 +67,8 @@ infer_dispatch_ctrl(
   #execStmt(sid) -> step_exec_stmt(env, inputs, sid, work, vals, frames),
   #finishBind(targets, ann_ty, val_e, sp) -> {
     (vr, vty) = infer_pop_one(vals, env.arena.never);
-    (finish_bind_stmt(env, inputs, targets, ann_ty, val_e, vty, sp), work, vr, frames)
+    e1 = finish_bind_hole_if_any(env, inputs, sp, vty);
+    (finish_bind_stmt(e1, inputs, targets, ann_ty, val_e, vty, sp), work, vr, frames)
   },
   #finishReturn(eid, sp) -> {
     (vr, vty) = infer_pop_one(vals, env.arena.never);
@@ -221,10 +222,20 @@ local dispatch_call_and_fn(
     (e1, res) = finish_call_step(env, inputs, id, callee, cty_opt, cnm, rargs, sp);
     (e1, work, v2.push(res), frames)
   },
-  #finishLocalFn(def_opt, ptys, decl_ret, mark) -> {
+  #finishLocalFn(def_opt, ptys, decl_ret, ret_hole_ast, mark) -> {
     (vr, bty) = infer_pop_one(vals, env.arena.never);
     e1 = type_env_rollback_branch_narrowings(env, mark);
-    e2 = match decl_ret { #none -> finish_local_fn_inferred(e1, inputs, def_opt, ptys, bty), _ -> e1 };
+    e1h = match ret_hole_ast {
+      #none -> e1,
+      htid -> {
+        nm: SymId | #none = match def_opt {
+          #none -> #none,
+          d -> e1.def_names.get(d.raw) else #notFound -> #none,
+        };
+        record_type_hole(e1, inputs, htid, bty, nm)
+      },
+    };
+    e2 = match decl_ret { #none -> finish_local_fn_inferred(e1h, inputs, def_opt, ptys, bty), _ -> e1h };
     fs1 = if frames.len > 1 { frames.slice(0, frames.len - 1) } else { frames };
     (e2, work, vr, fs1)
   },
@@ -243,13 +254,7 @@ local step_exec_stmt(
   sp = arena_stmt_span(inputs.ast, sid) else #none -> span_synthetic();
   match arena_stmt(inputs.ast, sid) {
     #bind(b) -> {
-      (e1, ann) = match b.ty {
-        #none -> (env, #none),
-        tid -> {
-          (ea, ty) = lower_ast_type(env, inputs.ast, inputs.resolved, inputs.interner, tid);
-          (ea, (ty, sp))
-        },
-      };
+      (e1, ann) = lower_bind_ann_or_hole(env, inputs, b.ty, b.value, sp, false);
       m: CheckMode = match ann { #none -> #synth, (t, _) -> #check(t) };
       (e1, work.push(#finishBind(b.targets, ann, b.value, sp)).push(#enterExpr(b.value, m)), vals, frames)
     },
@@ -271,13 +276,15 @@ local step_exec_stmt(
           m: CheckMode = match ann { #none -> #synth, (t, _) -> #check(t) };
           (e1, work.push(#finishBind(ts, ann, ve, dsp)).push(#enterExpr(ve, m)), vals, frames)
         },
-        #localFn(def_opt, _ps, ptys, decl_ret, body, _dsp) -> {
+        #localFn(def_opt, _ps, ptys, decl_ret, ret_hole_ast, body, _dsp) -> {
           (e2, mark) = type_env_begin_tx(e1);
           rm: CheckMode = match decl_ret { #none -> #synth, (t, _) -> #check(t) };
           rty = match decl_ret { #none -> #none, (t, _) -> t };
           rsp = match decl_ret { #none -> #none, (_, s) -> s };
           fr = callable_frame_new(FnContext(ret_ty: rty, ret_span: rsp, this_ty: #none), def_opt);
-          w1 = work.push(#finishLocalFn(def_opt, ptys, decl_ret, mark)).push(#enterExpr(body, rm));
+          w1 = work
+            .push(#finishLocalFn(def_opt, ptys, decl_ret, ret_hole_ast, mark))
+            .push(#enterExpr(body, rm));
           (e2, w1, vals, frames.push(fr))
         },
       }

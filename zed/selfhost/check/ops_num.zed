@@ -107,7 +107,7 @@ synth_int_pow_arena(arena: TypeArena, a_iv: Interval, e_iv: Interval) -> ArenaId
   }
 }
 
-/// Applies a binary floating-point interval transfer (`+`, `-`, `*`) on matching [FloatDomain] carriers.
+/// Applies a binary floating-point interval transfer (`+`, `-`, `*`) on matching `FloatDomain` carriers.
 synth_float_arith(op: BinOp, a: FloatDomain, b: FloatDomain) -> FloatDomain {
   ka = float_domain_kind(a);
   if !float_kind_eq(ka, float_domain_kind(b)) { float_domain_top(ka) } else {
@@ -121,7 +121,7 @@ synth_float_arith(op: BinOp, a: FloatDomain, b: FloatDomain) -> FloatDomain {
   }
 }
 
-/// Soundly extracts an over-approximating [IntDomain] when [ty] is strictly an integer type (iterative).
+/// Soundly extracts an over-approximating `IntDomain` when [ty] is strictly an integer type (iterative).
 extract_int_domain(arena: TypeArena, ty: TypeId) -> IntDomain | #none {
   if arena_carriers(arena, ty).bits != carrier_mask(#int).bits { #none } else {
     empty_tids: [TypeId] = [];
@@ -162,7 +162,7 @@ extract_int_domain(arena: TypeArena, ty: TypeId) -> IntDomain | #none {
   }
 }
 
-/// Joins two [FloatDomain] values of identical float precision.
+/// Joins two `FloatDomain` values of identical float precision.
 join_float_domains(a: FloatDomain, b: FloatDomain) -> FloatDomain {
   ka = float_domain_kind(a);
   if float_kind_eq(ka, float_domain_kind(b)) { FloatDomain(kind: ka, iv: fiv_join(a.iv, b.iv)) } else {
@@ -170,7 +170,7 @@ join_float_domains(a: FloatDomain, b: FloatDomain) -> FloatDomain {
   }
 }
 
-/// Soundly extracts a single-precision [FloatDomain] when [ty] inhabits one float carrier (iterative).
+/// Soundly extracts a single-precision `FloatDomain` when [ty] inhabits one float carrier (iterative).
 extract_float_domain(arena: TypeArena, ty: TypeId) -> FloatDomain | #none {
   empty_tids: [TypeId] = [];
   st = loop {
@@ -211,7 +211,7 @@ extract_float_domain(arena: TypeArena, ty: TypeId) -> FloatDomain | #none {
   if st.failed then #none else st.acc
 }
 
-/// Converts a semantic [TypeId] into its best sound [ScalarDomain] approximation for backward narrowing.
+/// Converts a semantic `TypeId` into its best sound `ScalarDomain` approximation for backward narrowing.
 type_to_scalar_domain(arena: TypeArena, ty: TypeId) -> ScalarDomain {
   loop {
     initial .cur = ty;

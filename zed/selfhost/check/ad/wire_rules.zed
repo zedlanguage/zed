@@ -1,0 +1,408 @@
+//! Per-operator surface typing rules (`jvp`, `vjp`, `grad`, `hvp`, `diff`, `simplify`, `expand`) and AST kink
+//! detection for `check.ad.wire` (`R6-02b`).
+//!
+//! Mirrors: crates/zed-check/src/ad/wire_rules.rs
+
+import check.ad.check.{
+  E_AD_ARITY_MISMATCH,
+  E_AD_NON_DIFFERENTIABLE_TYPE,
+  E_AD_TANGENT_MISMATCH,
+  JvpCheckRequest,
+  check_jvp_call,
+};
+
+import check.ad.tangent.{AdCheckError, classify_differentiability, tangent_space_type};
+
+import check.ad.wire_types.{AdInvokeMode, AdOptions, AdSurfaceKind, E_SYM_FLOAT_LAWS, ad_kind_name};
+
+import check.s5a_core.types_ops.{external_effects_pure};
+
+import diag.bag.{DiagBag, diag_bag_push};
+
+import diag.model.{diag_error};
+
+import diag.text_util.{diag_int_dec};
+
+import intern.interner.{StringInterner, SymId};
+
+import span.types.{Span};
+
+import types.arena_ctors.{arena_atom, arena_func, arena_tuple};
+
+import types.arena_node.{TypeArena, TypeId, arena_get};
+
+import types.arena_ops.{ty_union};
+
+import types.atoms.{without_atoms};
+
+import types.subtype.{is_subtype};
+
+/// Evaluates `is_subtype(arena, sub, sup)` returning `false` on refusal.
+local sub_ok(arena: TypeArena, sub: TypeId, sup: TypeId) -> bool = match is_subtype(arena, sub.raw, sup.raw) {
+  #ok(b) -> b,
+  #refusal(_) -> false,
+};
+
+/// Formats an [AdCheckError] into a concise diagnostic headline.
+local ad_err_msg(e: AdCheckError) -> Utf8String = match e {
+  #unknownType(_) -> "unknown type in AD tangent projection",
+  #nonDifferentiableType(_, reason) -> reason,
+  #notAFunction(_) -> "expected callable function type for AD",
+};
+
+/// Validates that each actual type in [actual] is a subtype of its matching [expected] type.
+local check_arg_slice(
+  arena: TypeArena,
+  diags: DiagBag,
+  actual: [TypeId],
+  expected: [TypeId],
+  role: Utf8String,
+  span: Span,
+) -> (bool, DiagBag) {
+  st = loop idx {
+    initial .dg = diags;
+    initial .ok = true;
+    while idx < actual.len && idx < expected.len && ok;
+    a = actual[idx] else #outOfBounds -> arena.never;
+    e = expected[idx] else #outOfBounds -> arena.any;
+    if !sub_ok(arena, a, e) {
+      msg = "AD " ++ role ++ " argument " ++ diag_int_dec(idx) ++ " type mismatch";
+      dg' = diag_bag_push(dg, diag_error(E_AD_TANGENT_MISMATCH, span, msg));
+      ok' = false;
+    };
+  };
+  (st.ok, st.dg)
+}
+
+/// Packs per-parameter cotangent types into unit / scalar / tuple with optional `#notDifferentiable` kink
+/// union.
+local pack_cotangents(arena: TypeArena, param_tys: [TypeId], not_diff: SymId | #none, may_kink: bool) -> #ok(
+  (TypeArena, TypeId),
+)
+  | #err(AdCheckError) {
+  st = loop i {
+    initial .ar = arena;
+    initial .ts: [TypeId] = [];
+    initial .err: AdCheckError | #none = #none;
+    while i < param_tys.len && err is #none;
+    pt = param_tys[i] else #outOfBounds -> ar.never;
+    (ar2, ts2, e2) = match tangent_space_type(ar, pt) {
+      #err(e) -> (ar, ts, e),
+      #ok(pr) -> {
+        (a1, tt0) = pr;
+        (a2, tt) = if may_kink {
+          match not_diff {
+            #none -> (a1, tt0),
+            sym -> {
+              ra = arena_atom(a1, sym.raw);
+              ru = ty_union(ra.arena, [tt0, ra.id]);
+              (ru.arena, ru.id)
+            },
+          }
+        } else { (a1, tt0) };
+        (a2, ts.push(tt), #none)
+      },
+    };
+    ar' = ar2;
+    ts' = ts2;
+    err' = e2;
+  };
+  match st.err {
+    #none -> {
+      (ar1, packed) = if st.ts.len == 0 { (st.ar, st.ar.unit) } else if st.ts.len == 1 {
+        (st.ar, st.ts[0] else #outOfBounds -> st.ar.unit)
+      } else {
+        rt = arena_tuple(st.ar, st.ts);
+        (rt.arena, rt.id)
+      };
+      if may_kink && param_tys.len != 1 {
+        match not_diff {
+          #none -> #ok((ar1, packed)),
+          sym -> {
+            ra = arena_atom(ar1, sym.raw);
+            ru = ty_union(ra.arena, [packed, ra.id]);
+            #ok((ru.arena, ru.id))
+          },
+        }
+      } else { #ok((ar1, packed)) }
+    },
+    e -> #err(e),
+  }
+}
+
+/// Surface typing rule for `jvp(f)` and `jvp(f, x..., dx...)`.
+check_jvp_surface(
+  arena: TypeArena,
+  diags: DiagBag,
+  interner: StringInterner,
+  callee_ty: TypeId,
+  param_tys: [TypeId],
+  val_tys: [TypeId],
+  not_diff: SymId | #none,
+  may_kink: bool,
+  span: Span,
+) -> (TypeArena, DiagBag, (AdInvokeMode, TypeId) | #none) {
+  m = param_tys.len;
+  if val_tys.len != 0 && val_tys.len != 2 * m {
+    msg = "`jvp` expects 0 or "
+      ++ diag_int_dec(2 * m)
+      ++ " value arguments, got "
+      ++ diag_int_dec(val_tys.len);
+    (arena, diag_bag_push(diags, diag_error(E_AD_ARITY_MISMATCH, span, msg)), #none)
+  } else {
+    mode: AdInvokeMode = if val_tys.len == 0 then #curried else #applied;
+    prims: [TypeId] | #none = if val_tys.len == 0 then #none else val_tys.slice(0, m);
+    tans: [TypeId] | #none = if val_tys.len == 0 then #none else val_tys.slice(m, val_tys.len);
+    req = JvpCheckRequest(
+      callee_ty:,
+      callee_effects: external_effects_pure(),
+      primal_arg_tys: prims,
+      tangent_arg_tys: tans,
+      not_diff_atom: not_diff,
+      may_kink:,
+      unit_env: #none,
+      unit_mode: #strictSameUnit,
+      primal_units: [],
+      tangent_units: [],
+      return_unit: #none,
+      primal_shapes: [],
+      tangent_shapes: [],
+      return_shape: #none,
+      span:,
+    );
+    match check_jvp_call(arena, req, interner) {
+      #ok(res) -> (res.arena, diags, (mode, res.result_ty)),
+      #err(d) -> (arena, diag_bag_push(diags, d), #none),
+    }
+  }
+}
+
+/// Surface typing rule for `vjp(f)`, `vjp(f, x...)`, and `vjp(f, x..., u)`.
+check_vjp_surface(
+  arena: TypeArena,
+  diags: DiagBag,
+  param_tys: [TypeId],
+  ret_ty: TypeId,
+  val_tys: [TypeId],
+  not_diff: SymId | #none,
+  may_kink: bool,
+  span: Span,
+) -> (TypeArena, DiagBag, (AdInvokeMode, TypeId) | #none) = match tangent_space_type(arena, ret_ty) {
+  #err(e) -> (
+    arena,
+    diag_bag_push(diags, diag_error(E_AD_NON_DIFFERENTIABLE_TYPE, span, ad_err_msg(e))),
+    #none,
+  ),
+  #ok(tr) -> {
+    (ar1, t_ret) = tr;
+    match pack_cotangents(ar1, param_tys, not_diff, may_kink) {
+      #err(e) -> (
+        ar1,
+        diag_bag_push(diags, diag_error(E_AD_NON_DIFFERENTIABLE_TYPE, span, ad_err_msg(e))),
+        #none,
+      ),
+      #ok(pr) -> {
+        (ar2, dx_packed) = pr;
+        m = param_tys.len;
+        if val_tys.len == 0 {
+          rt = arena_tuple(ar2, [ret_ty, dx_packed]);
+          rf = arena_func(rt.arena, param_tys.push(t_ret), rt.id);
+          (rf.arena, diags, (#curried, rf.id))
+        } else if val_tys.len == m + 1 {
+          (ok, d1) = check_arg_slice(ar2, diags, val_tys.slice(0, m), param_tys, "primal", span);
+          if !ok { (ar2, d1, #none) } else if !sub_ok(ar2, val_tys[m] else #outOfBounds -> ar2.never, t_ret) {
+            msg = "vjp cotangent argument does not match callee output tangent space";
+            (ar2, diag_bag_push(d1, diag_error(E_AD_TANGENT_MISMATCH, span, msg)), #none)
+          } else {
+            rt = arena_tuple(ar2, [ret_ty, dx_packed]);
+            (rt.arena, d1, (#applied, rt.id))
+          }
+        } else if m >= 1 && val_tys.len == m {
+          (ok, d1) = check_arg_slice(ar2, diags, val_tys, param_tys, "primal", span);
+          if !ok { (ar2, d1, #none) } else {
+            pb = arena_func(ar2, [t_ret], dx_packed);
+            rt = arena_tuple(pb.arena, [ret_ty, pb.id]);
+            (rt.arena, d1, (#vjpPullback, rt.id))
+          }
+        } else {
+          msg = "`vjp` expects 0, "
+            ++ diag_int_dec(m)
+            ++ ", or "
+            ++ diag_int_dec(m + 1)
+            ++ " value arguments, got "
+            ++ diag_int_dec(val_tys.len);
+          (ar2, diag_bag_push(diags, diag_error(E_AD_ARITY_MISMATCH, span, msg)), #none)
+        }
+      },
+    }
+  },
+};
+
+/// Returns `true` when [ty] is a scalar continuous `Float` or `Rat` node.
+local is_scalar_continuous(arena: TypeArena, ty: TypeId) -> bool = match arena_get(arena, ty) {
+  #float(_) -> true,
+  #rat -> true,
+  _ -> false,
+};
+
+/// Surface typing rule for `grad(f)` and `grad(f, x...)`.
+check_grad_surface(
+  arena: TypeArena,
+  diags: DiagBag,
+  param_tys: [TypeId],
+  ret_ty: TypeId,
+  val_tys: [TypeId],
+  not_diff: SymId | #none,
+  may_kink: bool,
+  span: Span,
+) -> (TypeArena, DiagBag, (AdInvokeMode, TypeId) | #none) {
+  wa = without_atoms(arena, ret_ty);
+  (ar1, dc) = classify_differentiability(wa.arena, ret_ty);
+  if !(dc is #continuous) || !is_scalar_continuous(ar1, wa.id) {
+    msg = "`grad` requires a scalar continuous return type (`f64`, `f32`, or `rat`)";
+    (ar1, diag_bag_push(diags, diag_error(E_AD_NON_DIFFERENTIABLE_TYPE, span, msg)), #none)
+  } else {
+    match pack_cotangents(ar1, param_tys, not_diff, may_kink) {
+      #err(e) -> (
+        ar1,
+        diag_bag_push(diags, diag_error(E_AD_NON_DIFFERENTIABLE_TYPE, span, ad_err_msg(e))),
+        #none,
+      ),
+      #ok(pr) -> {
+        (ar2, dx_packed) = pr;
+        if val_tys.len == 0 {
+          rf = arena_func(ar2, param_tys, dx_packed);
+          (rf.arena, diags, (#curried, rf.id))
+        } else if val_tys.len == param_tys.len {
+          (ok, d1) = check_arg_slice(ar2, diags, val_tys, param_tys, "primal", span);
+          if ok then (ar2, d1, (#applied, dx_packed)) else (ar2, d1, #none)
+        } else {
+          msg = "`grad` expects 0 or "
+            ++ diag_int_dec(param_tys.len)
+            ++ " value arguments, got "
+            ++ diag_int_dec(val_tys.len);
+          (ar2, diag_bag_push(diags, diag_error(E_AD_ARITY_MISMATCH, span, msg)), #none)
+        }
+      },
+    }
+  }
+}
+
+/// Surface typing rule for `hvp(f)` and `hvp(f, x..., v...)`.
+check_hvp_surface(
+  arena: TypeArena,
+  diags: DiagBag,
+  param_tys: [TypeId],
+  ret_ty: TypeId,
+  val_tys: [TypeId],
+  not_diff: SymId | #none,
+  may_kink: bool,
+  span: Span,
+) -> (TypeArena, DiagBag, (AdInvokeMode, TypeId) | #none) {
+  wa = without_atoms(arena, ret_ty);
+  if !is_scalar_continuous(wa.arena, wa.id) {
+    msg = "`hvp` requires a scalar continuous return type (`f64`, `f32`, or `rat`)";
+    (wa.arena, diag_bag_push(diags, diag_error(E_AD_NON_DIFFERENTIABLE_TYPE, span, msg)), #none)
+  } else {
+    m = param_tys.len;
+    ts_st = loop i {
+      initial .ar = wa.arena;
+      initial .ts: [TypeId] = [];
+      initial .err: AdCheckError | #none = #none;
+      while i < m && err is #none;
+      pt = param_tys[i] else #outOfBounds -> ar.never;
+      (ar2, ts2, e2) = match tangent_space_type(ar, pt) {
+        #err(e) -> (ar, ts, e),
+        #ok(pr) -> (pr[0], ts.push(pr[1]), #none),
+      };
+      ar' = ar2;
+      ts' = ts2;
+      err' = e2;
+    };
+    match ts_st.err {
+      #none -> match pack_cotangents(ts_st.ar, param_tys, not_diff, may_kink) {
+        #err(e) -> (
+          ts_st.ar,
+          diag_bag_push(diags, diag_error(E_AD_NON_DIFFERENTIABLE_TYPE, span, ad_err_msg(e))),
+          #none,
+        ),
+        #ok(pr) -> {
+          (ar2, hv_ty) = pr;
+          if val_tys.len == 0 {
+            rf = arena_func(ar2, param_tys.concat(ts_st.ts), hv_ty);
+            (rf.arena, diags, (#curried, rf.id))
+          } else if val_tys.len == 2 * m {
+            (ok1, d1) = check_arg_slice(ar2, diags, val_tys.slice(0, m), param_tys, "primal", span);
+            if !ok1 { (ar2, d1, #none) } else {
+              (ok2, d2) = check_arg_slice(ar2, d1, val_tys.slice(m, val_tys.len), ts_st.ts, "tangent", span);
+              if ok2 then (ar2, d2, (#applied, hv_ty)) else (ar2, d2, #none)
+            }
+          } else {
+            msg = "`hvp` expects 0 or "
+              ++ diag_int_dec(2 * m)
+              ++ " value arguments, got "
+              ++ diag_int_dec(val_tys.len);
+            (ar2, diag_bag_push(diags, diag_error(E_AD_ARITY_MISMATCH, span, msg)), #none)
+          }
+        },
+      },
+      e -> (
+        ts_st.ar,
+        diag_bag_push(diags, diag_error(E_AD_NON_DIFFERENTIABLE_TYPE, span, ad_err_msg(e))),
+        #none,
+      ),
+    }
+  }
+}
+
+/// Surface typing rule for symbolic `diff`/`derivative`/`simplify`/`expand`.
+check_sym_surface(
+  arena: TypeArena,
+  diags: DiagBag,
+  kind: AdSurfaceKind,
+  param_tys: [TypeId],
+  ret_ty: TypeId,
+  val_tys: [TypeId],
+  opts: AdOptions,
+  span: Span,
+) -> (TypeArena, DiagBag, (AdInvokeMode, TypeId) | #none) {
+  wa = without_atoms(arena, ret_ty);
+  ar1 = wa.arena;
+  has_float = match arena_get(ar1, wa.id) { #float(_) -> true, _ -> false }
+    || loop i {
+      initial .f = false;
+      while i < param_tys.len && !f;
+      f' = match arena_get(ar1, param_tys[i] else #outOfBounds -> ar1.never) {
+        #float(_) -> true,
+        _ -> false,
+      };
+    }.f;
+  need_reals = (kind is #symSimplify || kind is #symExpand) && has_float && !opts.use_reals;
+  if need_reals {
+    msg = "symbolic `"
+      ++ ad_kind_name(kind)
+      ++ "` on floating-point carriers requires explicit `laws: #reals` opt-in";
+    (ar1, diag_bag_push(diags, diag_error(E_SYM_FLOAT_LAWS, span, msg)), #none)
+  } else if kind is #symDiff && opts.axis >= param_tys.len && param_tys.len > 0 {
+    msg = "symbolic `diff` axis "
+      ++ diag_int_dec(opts.axis)
+      ++ " out of bounds for "
+      ++ diag_int_dec(param_tys.len)
+      ++ " parameters";
+    (ar1, diag_bag_push(diags, diag_error(E_AD_ARITY_MISMATCH, span, msg)), #none)
+  } else if val_tys.len == 0 {
+    rf = arena_func(ar1, param_tys, ret_ty);
+    (rf.arena, diags, (#curried, rf.id))
+  } else if val_tys.len == param_tys.len {
+    (ok, d1) = check_arg_slice(ar1, diags, val_tys, param_tys, "argument", span);
+    if ok then (ar1, d1, (#applied, ret_ty)) else (ar1, d1, #none)
+  } else {
+    msg = "`"
+      ++ ad_kind_name(kind)
+      ++ "` expects 0 or "
+      ++ diag_int_dec(param_tys.len)
+      ++ " value arguments, got "
+      ++ diag_int_dec(val_tys.len);
+    (ar1, diag_bag_push(diags, diag_error(E_AD_ARITY_MISMATCH, span, msg)), #none)
+  }
+}

@@ -107,7 +107,7 @@ is_builtin_or_unresolved_callee(rv: ResolvedView, callee: ExprId) -> bool = matc
 /// `true` for `#dkPrelude`.
 is_prelude_def(rv: ResolvedView, def_id: DefId) -> bool = match rv_def(rv, def_id) {
   #none -> false,
-  info -> match info.kind { #dkPrelude(_) -> true, _ -> false },
+  info -> info.kind is #dkPrelude(_),
 };
 
 /// Returns `true` when [method] is a built-in void sink method (`send`, `emit`, or write sink).

@@ -46,7 +46,7 @@ E_JOIN_NWAY_TOO_FEW = "E_JOIN_NWAY_TOO_FEW";
 /// Range-algebra overlap join operand has an invalid or unordered endpoint key type.
 E_JOIN_INVALID_INTERVAL = "E_JOIN_INVALID_INTERVAL";
 
-/// Renders a [FloatKind] matching Rust `Debug` formatting (`"F16"`, `"Bf16"`, `"F32"`, `"F64"`).
+/// Renders a `FloatKind` matching Rust `Debug` formatting (`"F16"`, `"Bf16"`, `"F32"`, `"F64"`).
 local float_kind_debug(kind: FloatKind) -> Utf8String = match kind {
   #f16 -> "F16",
   #bf16 -> "Bf16",
@@ -64,7 +64,7 @@ local float_kind_debug(kind: FloatKind) -> Utf8String = match kind {
 /// - [span]: Operand span.
 ///
 /// ## Returns
-/// Structured error [DiagDoc].
+/// Structured error `DiagDoc`.
 diag_non_collection(
   arena: TypeArena,
   interner: StringInterner,
@@ -92,7 +92,7 @@ diag_non_collection(
 /// - [span]: Operand span.
 ///
 /// ## Returns
-/// Structured error [DiagDoc].
+/// Structured error `DiagDoc`.
 diag_invalid_key(
   arena: TypeArena,
   interner: StringInterner,
@@ -131,7 +131,7 @@ diag_invalid_key(
 /// - [call_span]: Enclosing join call span.
 ///
 /// ## Returns
-/// Structured error [DiagDoc].
+/// Structured error `DiagDoc`.
 diag_incompatible_keys(
   arena: TypeArena,
   interner: StringInterner,
@@ -171,7 +171,7 @@ diag_incompatible_keys(
 /// - [call_span]: Join call span.
 ///
 /// ## Returns
-/// Structured error [DiagDoc].
+/// Structured error `DiagDoc`.
 diag_assert_empty_violated(
   arena: TypeArena,
   interner: StringInterner,
@@ -209,7 +209,7 @@ diag_assert_empty_violated(
 /// - [span]: Call source span.
 ///
 /// ## Returns
-/// Structured error [DiagDoc].
+/// Structured error `DiagDoc`.
 diag_nway_too_few(count: int, span: Span) -> DiagDoc {
   headline = "n-way join requires at least 2 input relations; received " ++ int_to_dec(count);
   diag_with_primary_label(
@@ -229,7 +229,7 @@ diag_nway_too_few(count: int, span: Span) -> DiagDoc {
 /// - [span]: Operand source span.
 ///
 /// ## Returns
-/// Structured error [DiagDoc].
+/// Structured error `DiagDoc`.
 diag_invalid_interval(
   arena: TypeArena,
   interner: StringInterner,

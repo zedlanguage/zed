@@ -2,6 +2,12 @@
 //!
 //! Mirrors: crates/zed-check/src/elab/lower_local_decl/order/kernel_order.rs
 
+import ds.graph.{digraph_from_edges};
+
+import ds.id.{NodeId};
+
+import ds.topo.{topo_sort};
+
 import resolve.lookup.{ResolvedUnit};
 
 import resolve.model.{DefId};
@@ -22,8 +28,6 @@ import check.s4_core.ast_walk.{resolved_decl_def};
 
 import check.s4_core.typed_unit.{TypedUnit};
 
-import check.s4_core.util.{get_int_or, set_int_at};
-
 /// Orders block statements [stmts] into dependency-respecting evaluation indices using Kahn's algorithm while
 /// preserving source order among independent statements (`O((V + E) log V)`).
 ///
@@ -41,14 +45,16 @@ order_kblock_chunks(ast: AstArena, resolved: ResolvedUnit, typed: TypedUnit, stm
   n = stmts.len;
   if n <= 1 { stmts } else {
     def_owner = map_stmt_def_owners(ast, resolved, stmts);
-    (adj, indeg) = build_stmt_dep_graph(ast, resolved, typed, stmts, def_owner);
-    order_idxs = kahn_topo_order(n, adj, indeg);
-    loop i {
-      initial .out: [StmtId] = [];
-      while i < order_idxs.len;
-      idx = get_int_or(order_idxs, i, 0);
-      out' = out.push(stmts[idx] else #outOfBounds -> -1);
-    }.out
+    edges = build_stmt_dep_edges(ast, resolved, typed, stmts, def_owner);
+    match topo_sort(digraph_from_edges(n, edges)) {
+      #ok(ord) -> loop i {
+        initial .out: [StmtId] = [];
+        while i < ord.len;
+        idx = (ord[i] else #outOfBounds -> NodeId(raw: 0)).raw;
+        out' = out.push(stmts[idx] else #outOfBounds -> -1);
+      }.out,
+      #cycle(_) -> stmts,
+    }
   }
 }
 
@@ -63,33 +69,22 @@ local map_stmt_def_owners(ast: AstArena, resolved: ResolvedUnit, stmts: [StmtId]
   };
 }.owners;
 
-/// Builds directed producer-to-consumer adjacency lists and in-degrees across [stmts].
-local build_stmt_dep_graph(
+/// Builds directed producer-to-consumer edges `(src -> dst)` across [stmts].
+local build_stmt_dep_edges(
   ast: AstArena,
   resolved: ResolvedUnit,
   typed: TypedUnit,
   stmts: [StmtId],
   owners: Map(int, int),
-) -> ([[int]], [int]) {
-  n = stmts.len;
-  empty_row: [int] = [];
-  adj0: [[int]] = for _i in 0..<n { empty_row };
-  indeg0: [int] = for _i in 0..<n { 0 };
-  st = loop i {
-    initial .adj = adj0;
-    initial .indeg = indeg0;
-    while i < n;
-    sid = stmts[i] else #outOfBounds -> -1;
-    val_opt = stmt_rhs_expr(ast, sid);
-    (a_next, d_next) = match val_opt {
-      #none -> (adj, indeg),
-      ve -> add_dep_edges(i, visit_expr_def_refs(ast, resolved, typed, ve), owners, adj, indeg),
-    };
-    adj' = a_next;
-    indeg' = d_next;
+) -> [(NodeId, NodeId)] = loop i {
+  initial .edges: [(NodeId, NodeId)] = [];
+  while i < stmts.len;
+  sid = stmts[i] else #outOfBounds -> -1;
+  edges' = match stmt_rhs_expr(ast, sid) {
+    #none -> edges,
+    ve -> add_dep_edges(i, visit_expr_def_refs(ast, resolved, typed, ve), owners, edges),
   };
-  (st.adj, st.indeg)
-}
+}.edges;
 
 /// Extracts primary RHS expression of [sid] when applicable.
 local stmt_rhs_expr(ast: AstArena, sid: StmtId) -> ExprId | #none = match arena_stmt(ast, sid) {
@@ -100,82 +95,21 @@ local stmt_rhs_expr(ast: AstArena, sid: StmtId) -> ExprId | #none = match arena_
   _ -> #none,
 };
 
-/// Adds deduplicated edges `owner(ref) -> dst` for each [refs] entry.
-local add_dep_edges(dst: int, refs: [DefId], owners: Map(int, int), adj: [[int]], indeg: [int]) -> (
-  [[int]],
-  [int],
-) {
-  st = loop j {
-    initial .a = adj;
-    initial .d = indeg;
-    initial seen: Set(int) = Set();
-    while j < refs.len;
-    ref = refs[j] else #outOfBounds -> DefId(raw: -1);
-    src = owners.get(ref.raw) else #notFound -> -1;
-    if src >= 0 && src < dst && !seen.contains(src) {
-      seen' = seen.insert(src);
-      row: [int] = a[src] else #outOfBounds -> [];
-      a' = if src < a.len { a.set(src, row.push(dst)) else #outOfBounds -> [] } else { a };
-      d' = set_int_at(d, dst, get_int_or(d, dst, 0) + 1);
-    };
+/// Appends deduplicated edges `owner(ref) -> dst` for each [refs] entry (`O(|refs| log |refs|)`, `RC=1`).
+local add_dep_edges(dst: int, refs: [DefId], owners: Map(int, int), edges: [(NodeId, NodeId)]) -> [(
+  NodeId,
+  NodeId,
+)] = loop j {
+  initial .es = edges;
+  initial seen: Set(int) = Set();
+  while j < refs.len;
+  ref = refs[j] else #outOfBounds -> DefId(raw: -1);
+  src = owners.get(ref.raw) else #notFound -> -1;
+  if src >= 0 && src < dst && !seen.contains(src) {
+    seen' = seen.insert(src);
+    es' = es.push((NodeId(raw: src), NodeId(raw: dst)));
   };
-  (st.a, st.d)
-}
-
-/// Deterministic tie-breaking topological order (smallest ready index first).
-local kahn_topo_order(n: int, adj: [[int]], indeg0: [int]) -> [int] {
-  st = loop _step {
-    initial .indeg = indeg0;
-    initial used: [bool] = for _i in 0..<n { false };
-    initial .out: [int] = [];
-    while out.len < n;
-    pick = pick_min_ready(n, indeg, used);
-    if pick < 0 {
-      break;
-    };
-    used' = if pick < used.len { used.set(pick, true) else #outOfBounds -> [] } else { used };
-    out' = out.push(pick);
-    nbrs: [int] = adj[pick] else #outOfBounds -> [];
-    indeg' = dec_neighbors(indeg, nbrs);
-  };
-  append_remaining(n, st.out)
-}
-
-/// Picks the smallest unused index with `indeg == 0`, or `-1`.
-local pick_min_ready(n: int, indeg: [int], used: [bool]) -> int = loop i {
-  initial .found = -1;
-  while i < n && found < 0;
-  u = used[i] else #outOfBounds -> true;
-  if !u && get_int_or(indeg, i, 1) == 0 {
-    found' = i;
-  };
-}.found;
-
-/// Decrements in-degree of each neighbor in [nbrs].
-local dec_neighbors(indeg: [int], nbrs: [int]) -> [int] = loop i {
-  initial .d = indeg;
-  while i < nbrs.len;
-  v = get_int_or(nbrs, i, -1);
-  if v >= 0 && v < d.len {
-    d' = set_int_at(d, v, get_int_or(d, v, 0) - 1);
-  };
-}.d;
-
-/// Appends any unemitted indices (cycle fallback) in ascending order.
-local append_remaining(n: int, emitted: [int]) -> [int] {
-  seen = loop i {
-    initial .s: Set(int) = Set();
-    while i < emitted.len;
-    s' = s.insert(get_int_or(emitted, i, -1));
-  }.s;
-  loop i {
-    initial .out = emitted;
-    while i < n;
-    if !seen.contains(i) {
-      out' = out.push(i);
-    };
-  }.out
-}
+}.es;
 
 /// Converts raw call arguments into written-order `[ArgSource]` without signature reordering.
 ///

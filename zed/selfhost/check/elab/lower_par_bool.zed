@@ -42,9 +42,7 @@ step_zir_par_bool(ctx: ZirLowerer, st: ZirParBoolStep, work: [LowerStep], vals: 
   [LowerStep],
   [ValueId],
 ) {
-  if st.idx == 0
-    && match st.active_mark { #none -> true, _ -> false }
-    && is_folded_par_bool(ctx.typed, st.eid, st.op, st.operands) {
+  if st.idx == 0 && st.active_mark is #none && is_folded_par_bool(ctx.typed, st.eid, st.op, st.operands) {
     val_b = match st.op { #or -> true, #and -> false };
     (c1, vid) = zir_emit_const(ctx, ctx.cur_region, #bool(val_b), edge_fact_typed(#bool), st.span);
     (c1, work, vals.push(vid))

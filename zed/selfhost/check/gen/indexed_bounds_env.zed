@@ -141,11 +141,18 @@ local check_sym_box_overlap_env(
       sv' = add_env_ep(add_env_ep(s1, y, pb.lo, true, dims, col.pos), y, pb.hi, false, dims, col.pos);
     }.sv;
     match utvpi_solve(sv1) {
-      #utSol(sol) -> match sol { #utSat(_, model) -> model.slice(0, dims), #utUnsat -> #none },
+      #utSol(sol) -> match sol { #utSat(_, model) -> truncate_ints(model, dims), #utUnsat -> #none },
       #utRefused(_) -> #none,
     }
   }
 }
+
+/// Truncates integer model [xs] down to [dims] entries in place (`RC=1` safe).
+local truncate_ints(xs: [int], dims: int) -> [int] = loop {
+  initial .cur = xs;
+  while cur.len > dims && cur.len > 0;
+  cur' = match cur.pop() { #empty -> [], (r, _) -> r };
+}.cur;
 
 /// Checks pairwise symbolic multi-dimensional boundary collisions while seeding each free symbolic
 /// parameter's statically proved `Interval` bounds from [env] and [inputs].

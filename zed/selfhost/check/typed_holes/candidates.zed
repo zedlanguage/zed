@@ -1,0 +1,365 @@
+//! `$O(n \log n)` in-scope subtype candidate collection and lazy carrier-bucketed top-level candidate
+//! indexing for `check.typed_holes` (`design/04-01 §1.1`).
+//!
+//! Mirrors: crates/zed-check/src/typed_holes.rs
+
+import check.env.{type_env_effective_type};
+
+import check.s5a_core.arr.{s5a_str_cmp, s5a_str_starts_with};
+
+import check.s5a_core.types.{CheckInputs, TypeEnv};
+
+import check.s5a_core.types_ops.{resolved_view_def};
+
+import check.typed_holes.types.{HoleCandidate, MAX_HOLE_CANDIDATES, TopCandidateEntry, TopHoleIndex};
+
+import intern.interner.{SymId, interner_resolve};
+
+import resolve.model.{DefId, DefKind};
+
+import types.arena_node.{TypeId, arena_carriers};
+
+import types.carrier.{
+  CarrierMask,
+  carrier_bit_index,
+  carrier_count,
+  carrier_mask_bits,
+  carrier_mask_is_empty,
+  carrier_mask_single,
+};
+
+import types.carrier_iter.{carrier_mask_to_list};
+
+import types.print.{format_type};
+
+import types.subtype.{is_subtype};
+
+/// Evaluates `is_subtype(arena, sub, sup)` returning `false` on refusal.
+local sub_ok(env: TypeEnv, sub: TypeId, sup: TypeId) -> bool = match is_subtype(env.arena, sub.raw, sup.raw) {
+  #ok(b) -> b,
+  #refusal(_) -> false,
+};
+
+/// Returns `true` when candidate carrier bitset [cand] is a non-empty subset of [expected].
+local carrier_subset(cand: CarrierMask, expected: CarrierMask) -> bool = !carrier_mask_is_empty(cand)
+  && bitAnd(carrier_mask_bits(cand), bitXor(carrier_mask_bits(expected), -1)) == 0;
+
+/// Merges two sorted [TopCandidateEntry] slices in `$O(a + b)` time by `(name, def.raw)`.
+local merge_top_entries(a: [TopCandidateEntry], b: [TopCandidateEntry]) -> [TopCandidateEntry] {
+  def_e = TopCandidateEntry(name: "", def: DefId(raw: -1), is_zero_arg_fn: false, ty: TypeId(raw: 0));
+  loop {
+    initial i = 0;
+    initial j = 0;
+    initial .out: [TopCandidateEntry] = [];
+    while i < a.len || j < b.len;
+    if i >= a.len {
+      out' = out.push(b[j] else #outOfBounds -> def_e);
+      j' = j + 1;
+    } else if j >= b.len {
+      out' = out.push(a[i] else #outOfBounds -> def_e);
+      i' = i + 1;
+    } else {
+      ea = a[i] else #outOfBounds -> def_e;
+      eb = b[j] else #outOfBounds -> def_e;
+      c = s5a_str_cmp(ea.name, eb.name);
+      if c < 0 || c == 0 && ea.def.raw <= eb.def.raw {
+        out' = out.push(ea);
+        i' = i + 1;
+      } else {
+        out' = out.push(eb);
+        j' = j + 1;
+      };
+    };
+  }.out
+}
+
+/// Iterative bottom-up `$O(N \log N)` merge sort for [TopCandidateEntry] slices.
+local sort_top_entries(xs: [TopCandidateEntry]) -> [TopCandidateEntry] = if xs.len <= 1 { xs } else {
+  loop {
+    initial width = 1;
+    initial .cur = xs;
+    while width < cur.len;
+    next = loop {
+      initial pos = 0;
+      initial .acc: [TopCandidateEntry] = [];
+      while pos < cur.len;
+      mid = min(pos + width, cur.len);
+      hi = min(pos + width * 2, cur.len);
+      acc' = acc.concat(merge_top_entries(cur.slice(pos, mid), cur.slice(mid, hi)));
+      pos' = hi;
+    }.acc;
+    cur' = next;
+    width' = width * 2;
+  }.cur
+};
+
+/// Builds a [TopCandidateEntry] from a top-level value or zero-arg function definition, if eligible.
+local make_top_entry(env: TypeEnv, def_id: DefId, kind: DefKind, name: Utf8String) -> TopCandidateEntry
+  | #none = match kind {
+  #dkValue -> match type_env_effective_type(env, def_id) {
+    #none -> #none,
+    ty -> TopCandidateEntry(name:, def: def_id, is_zero_arg_fn: false, ty:),
+  },
+  #dkFunc -> match env.fn_sigs.get(def_id.raw) {
+    #notFound -> #none,
+    sig -> if !sig.is_method && !sig.is_prelude && sig.params.len == 0 {
+      TopCandidateEntry(name:, def: def_id, is_zero_arg_fn: true, ty: sig.ret_ty)
+    } else { #none },
+  },
+  _ -> #none,
+};
+
+/// Lazily builds the carrier-bucketed [TopHoleIndex] at most once per unit in `$O(N \log N)` time.
+///
+/// ## Params
+/// - [idx]: Current `TopHoleIndex`.
+/// - [env]: Active `TypeEnv`.
+/// - [inputs]: Front-end `CheckInputs`.
+///
+/// ## Returns
+/// Populated `TopHoleIndex`.
+ensure_top_hole_index(idx: TopHoleIndex, env: TypeEnv, inputs: CheckInputs) -> TopHoleIndex = if idx.built {
+  idx
+} else {
+  raw = loop i {
+    initial .entries: [TopCandidateEntry] = [];
+    while i < inputs.resolved.defs.len;
+    def_id = DefId(raw: i);
+    entries' = match resolved_view_def(inputs.resolved, def_id) {
+      #none -> entries,
+      info -> {
+        is_prel = match info.kind { #dkPrelude(_) -> true, _ -> false };
+        if is_prel { entries } else {
+          match interner_resolve(inputs.interner, info.name) {
+            #none -> entries,
+            name -> if s5a_str_starts_with(name, "__zed_") || name == "main" { entries } else {
+              match make_top_entry(env, def_id, info.kind, name) { #none -> entries, e -> entries.push(e) }
+            },
+          }
+        }
+      },
+    };
+  }.entries;
+  sorted = sort_top_entries(raw);
+  cc = carrier_count();
+  b0 = loop _k {
+    initial .bs: [[TopCandidateEntry]] = [];
+    while _k < cc;
+    bs' = bs.push([]);
+  }.bs;
+  def_e = TopCandidateEntry(name: "", def: DefId(raw: -1), is_zero_arg_fn: false, ty: TypeId(raw: 0));
+  part = loop i {
+    initial .by_c = b0;
+    initial .multi: [TopCandidateEntry] = [];
+    while i < sorted.len;
+    ent = sorted[i] else #outOfBounds -> def_e;
+    mask = arena_carriers(env.arena, ent.ty);
+    match carrier_mask_single(mask) {
+      #none -> if !carrier_mask_is_empty(mask) {
+        multi' = multi.push(ent);
+      },
+      c -> {
+        ci = carrier_bit_index(c);
+        cur: [TopCandidateEntry] = by_c[ci] else #outOfBounds -> [];
+        by_c' = if ci >= 0 && ci < by_c.len { by_c.set(ci, cur.push(ent)) else #outOfBounds -> [] } else {
+          by_c
+        };
+      },
+    };
+  };
+  TopHoleIndex(built: true, by_carrier: part.by_c, multi_carrier: part.multi)
+};
+
+/// Iterative `$O(N \log N)` merge sort for `(name, TypeId)` local candidates.
+local sort_local_pairs(xs: [(Utf8String, TypeId)]) -> [(Utf8String, TypeId)] = if xs.len <= 1 { xs } else {
+  def_p = ("", TypeId(raw: 0));
+  loop {
+    initial width = 1;
+    initial .cur = xs;
+    while width < cur.len;
+    next = loop {
+      initial pos = 0;
+      initial .acc: [(Utf8String, TypeId)] = [];
+      while pos < cur.len;
+      mid = min(pos + width, cur.len);
+      hi = min(pos + width * 2, cur.len);
+      a = cur.slice(pos, mid);
+      b = cur.slice(mid, hi);
+      m = loop {
+        initial ia = 0;
+        initial ib = 0;
+        initial .out: [(Utf8String, TypeId)] = [];
+        while ia < a.len || ib < b.len;
+        if ia >= a.len {
+          out' = out.push(b[ib] else #outOfBounds -> def_p);
+          ib' = ib + 1;
+        } else if ib >= b.len {
+          out' = out.push(a[ia] else #outOfBounds -> def_p);
+          ia' = ia + 1;
+        } else {
+          pa = a[ia] else #outOfBounds -> def_p;
+          pb = b[ib] else #outOfBounds -> def_p;
+          if s5a_str_cmp(pa[0], pb[0]) <= 0 {
+            out' = out.push(pa);
+            ia' = ia + 1;
+          } else {
+            out' = out.push(pb);
+            ib' = ib + 1;
+          };
+        };
+      }.out;
+      acc' = acc.concat(m);
+      pos' = hi;
+    }.acc;
+    cur' = next;
+    width' = width * 2;
+  }.cur
+};
+
+/// Iterative `$O(K \log K)` merge sort for [HoleCandidate] entries by canonical `name`.
+local sort_hole_candidates(xs: [HoleCandidate]) -> [HoleCandidate] = if xs.len <= 1 { xs } else {
+  def_c = HoleCandidate(name: "", ty: "", replacement: "");
+  loop {
+    initial width = 1;
+    initial .cur = xs;
+    while width < cur.len;
+    next = loop {
+      initial pos = 0;
+      initial .acc: [HoleCandidate] = [];
+      while pos < cur.len;
+      mid = min(pos + width, cur.len);
+      hi = min(pos + width * 2, cur.len);
+      a = cur.slice(pos, mid);
+      b = cur.slice(mid, hi);
+      m = loop {
+        initial ia = 0;
+        initial ib = 0;
+        initial .out: [HoleCandidate] = [];
+        while ia < a.len || ib < b.len;
+        if ia >= a.len {
+          out' = out.push(b[ib] else #outOfBounds -> def_c);
+          ib' = ib + 1;
+        } else if ib >= b.len {
+          out' = out.push(a[ia] else #outOfBounds -> def_c);
+          ia' = ia + 1;
+        } else {
+          ca = a[ia] else #outOfBounds -> def_c;
+          cb = b[ib] else #outOfBounds -> def_c;
+          if s5a_str_cmp(ca.name, cb.name) <= 0 {
+            out' = out.push(ca);
+            ia' = ia + 1;
+          } else {
+            out' = out.push(cb);
+            ib' = ib + 1;
+          };
+        };
+      }.out;
+      acc' = acc.concat(m);
+      pos' = hi;
+    }.acc;
+    cur' = next;
+    width' = width * 2;
+  }.cur
+};
+
+/// Collects subtype-compatible candidates from one sorted top-level bucket into `(chosen, keys)`.
+local scan_top_bucket(
+  env: TypeEnv,
+  inputs: CheckInputs,
+  expected: TypeId,
+  exp_mask: CarrierMask,
+  bucket: [TopCandidateEntry],
+  chosen: [HoleCandidate],
+  keys: Set(Utf8String),
+) -> ([HoleCandidate], Set(Utf8String)) {
+  def_e = TopCandidateEntry(name: "", def: DefId(raw: -1), is_zero_arg_fn: false, ty: TypeId(raw: 0));
+  st = loop i {
+    initial .ch = chosen;
+    initial .ks = keys;
+    while i < bucket.len && ch.len < MAX_HOLE_CANDIDATES;
+    ent = bucket[i] else #outOfBounds -> def_e;
+    is_self = match env.active_fn_def { #none -> false, d -> d.raw == ent.def.raw };
+    if !is_self {
+      display = if ent.is_zero_arg_fn then ent.name ++ "()" else ent.name;
+      if !ks.contains(display)
+        && carrier_subset(arena_carriers(env.arena, ent.ty), exp_mask)
+        && sub_ok(env, ent.ty, expected) {
+        ty_str = format_type(env.arena, inputs.interner, ent.ty.raw);
+        ch' = ch.push(HoleCandidate(name: display, ty: ty_str, replacement: display));
+        ks' = ks.insert(display);
+      };
+    };
+  };
+  (st.ch, st.ks)
+}
+
+/// Collects sorted subtype-compatible in-scope local and top-level candidates capped at
+/// `MAX_HOLE_CANDIDATES`.
+///
+/// ## Params
+/// - [env]: Active `TypeEnv`.
+/// - [top_idx]: Populated `TopHoleIndex`.
+/// - [inputs]: Front-end `CheckInputs`.
+/// - [expected]: Expected semantic `TypeId`.
+///
+/// ## Returns
+/// Sorted `[HoleCandidate]` slice.
+collect_in_scope_candidates(
+  env: TypeEnv,
+  top_idx: TopHoleIndex,
+  inputs: CheckInputs,
+  expected: TypeId,
+) -> [HoleCandidate] {
+  exp_mask = arena_carriers(env.arena, expected);
+  loc_raw = loop {
+    initial i = env.holes.local_scope_stack.len - 1;
+    initial seen: Set(int) = Set();
+    initial .raw: [(Utf8String, TypeId)] = [];
+    while i >= 0;
+    pr = env.holes.local_scope_stack[i] else #outOfBounds -> (SymId(raw: -1), DefId(raw: -1));
+    sym = pr[0];
+    def_id = pr[1];
+    if !seen.contains(sym.raw) {
+      seen' = seen.insert(sym.raw);
+      raw' = match interner_resolve(inputs.interner, sym) {
+        #none -> raw,
+        name -> if name == "_" || s5a_str_starts_with(name, "__zed_") { raw } else {
+          match type_env_effective_type(env, def_id) {
+            #none -> raw,
+            cty -> if carrier_subset(arena_carriers(env.arena, cty), exp_mask) then raw.push(
+              (name, cty),
+            ) else raw,
+          }
+        },
+      };
+    };
+    i' = i - 1;
+  }.raw;
+  loc_sorted = sort_local_pairs(loc_raw);
+  loc_done = loop i {
+    initial .ch: [HoleCandidate] = [];
+    initial .ks: Set(Utf8String) = Set();
+    while i < loc_sorted.len && ch.len < MAX_HOLE_CANDIDATES;
+    pr = loc_sorted[i] else #outOfBounds -> ("", TypeId(raw: 0));
+    if sub_ok(env, pr[1], expected) {
+      ty_str = format_type(env.arena, inputs.interner, pr[1].raw);
+      ch' = ch.push(HoleCandidate(name: pr[0], ty: ty_str, replacement: pr[0]));
+      ks' = ks.insert(pr[0]);
+    };
+  };
+  if loc_done.ch.len >= MAX_HOLE_CANDIDATES { loc_done.ch } else {
+    cs = carrier_mask_to_list(exp_mask);
+    top1 = loop i {
+      initial .ch = loc_done.ch;
+      initial .ks = loc_done.ks;
+      while i < cs.len && ch.len < MAX_HOLE_CANDIDATES;
+      ci = carrier_bit_index(cs[i] else #outOfBounds -> #unit);
+      bkt: [TopCandidateEntry] = top_idx.by_carrier[ci] else #outOfBounds -> [];
+      (ch2, ks2) = scan_top_bucket(env, inputs, expected, exp_mask, bkt, ch, ks);
+      ch' = ch2;
+      ks' = ks2;
+    };
+    (top2, _) = scan_top_bucket(env, inputs, expected, exp_mask, top_idx.multi_carrier, top1.ch, top1.ks);
+    sort_hole_candidates(top2)
+  }
+}

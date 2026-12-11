@@ -1,0 +1,357 @@
+//! End-to-end surface typechecking and `ZUG1` dispatch for embedded PEG user grammars (`design/02-02 §7`).
+//!
+//! Mirrors: crates/zed-check/src/user_grammar_wire.rs
+
+import check.user_grammar_wire.register.{RegisterGrammarsOut, register_unit_grammars};
+
+import check.user_grammar_wire.types.{
+  CheckedGrammarRule,
+  E_USER_GRAMMAR_INVALID,
+  GrammarOpCall,
+  GrammarOpKind,
+  UnitGrammarTable,
+  unit_grammar_rule_by_name,
+  unit_grammar_rule_for_value_ty,
+  unit_grammar_table_is_empty,
+};
+
+import diag.bag.{DiagBag, diag_bag_push};
+
+import diag.model.{diag_error};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import span.types.{Span};
+
+import syntax.ast.{AstArena, arena_expr};
+
+import syntax.ast.ids.{ExprId};
+
+import syntax.user_grammar.ir.{GrammarMode};
+
+import types.arena_ctors.{arena_array};
+
+import types.arena_node.{TypeArena, TypeId};
+
+import types.arena_ops.{ty_union};
+
+import types.atoms.{without_atoms};
+
+import types.subtype.{is_subtype};
+
+/// Evaluates `is_subtype(arena, sub, sup)` returning `false` on refusal.
+local sub_ok(arena: TypeArena, sub: TypeId, sup: TypeId) -> bool = match is_subtype(arena, sub.raw, sup.raw) {
+  #ok(b) -> b,
+  #refusal(_) -> false,
+};
+
+/// Returns `true` when [a] and [b] represent the same `GrammarMode`.
+local mode_eq(a: GrammarMode, b: GrammarMode) -> bool = match a {
+  #text -> b is #text,
+  #binary -> b is #binary,
+};
+
+/// Returns `true` when `receiver.method(...)` is a static grammar method call (`parseText`, `parseBytes`,
+/// `parseTextRecovering`, `serializeText`, `serializeBytes`).
+///
+/// ## Params
+/// - [tbl]: Compiled [UnitGrammarTable].
+/// - [ast]: Parsed `AstArena`.
+/// - [interner]: Shared `StringInterner`.
+/// - [receiver]: Receiver expression handle.
+/// - [method]: Method symbol.
+///
+/// ## Returns
+/// `true` iff [receiver] names a registered grammar rule and [method] is a static grammar op.
+is_grammar_static_method(
+  tbl: UnitGrammarTable,
+  ast: AstArena,
+  interner: StringInterner,
+  receiver: ExprId,
+  method: SymId,
+) -> bool = if unit_grammar_table_is_empty(tbl) { false } else {
+  match arena_expr(ast, receiver) {
+    #name(sym) -> !(unit_grammar_rule_by_name(tbl, sym) is #none)
+      && match interner_resolve(interner, method) {
+        "parseText" -> true,
+        "parseTextRecovering" -> true,
+        "parseBytes" -> true,
+        "serializeText" -> true,
+        "serializeBytes" -> true,
+        _ -> false,
+      },
+    _ -> false,
+  }
+};
+
+/// Typechecks `Rule.parseText(str)` or `Rule.parseBytes(bytes)`.
+local check_parse_call(
+  tbl: UnitGrammarTable,
+  ops: Map(ExprId, GrammarOpCall),
+  arena: TypeArena,
+  diags: DiagBag,
+  call_id: ExprId,
+  rule: CheckedGrammarRule,
+  mode: GrammarMode,
+  input_ty: TypeId,
+  arg_tys: [TypeId],
+  span: Span,
+) -> (Map(ExprId, GrammarOpCall), TypeArena, DiagBag, TypeId) {
+  syntax_err = match tbl.syntax_error_ty { #none -> arena.any_atom, t -> t };
+  ok = mode_eq(rule.mode, mode)
+    && arg_tys.len == 1
+    && sub_ok(arena, arg_tys[0] else #outOfBounds -> arena.never, input_ty);
+  if !ok {
+    (
+      ops,
+      arena,
+      diag_bag_push(
+        diags,
+        diag_error(E_USER_GRAMMAR_INVALID, span, "grammar parse call mode or argument type mismatch"),
+      ),
+      arena.never,
+    )
+  } else {
+    ops1 = ops.set(
+      call_id,
+      GrammarOpCall(kind: #parse, rule_idx: rule.rule_idx, is_static: true, is_field_prop: false),
+    );
+    u = ty_union(arena, [rule.value_ty, syntax_err]);
+    (ops1, u.arena, diags, u.id)
+  }
+}
+
+/// Typechecks `Rule.parseTextRecovering(str[, delim])`.
+local check_parse_recover_call(
+  tbl: UnitGrammarTable,
+  ops: Map(ExprId, GrammarOpCall),
+  arena: TypeArena,
+  diags: DiagBag,
+  call_id: ExprId,
+  rule: CheckedGrammarRule,
+  arg_tys: [TypeId],
+  span: Span,
+) -> (Map(ExprId, GrammarOpCall), TypeArena, DiagBag, TypeId) {
+  syntax_err = match tbl.syntax_error_ty { #none -> arena.any_atom, t -> t };
+  all_str = loop i {
+    initial .ok = true;
+    while i < arg_tys.len && ok;
+    ok' = sub_ok(arena, arg_tys[i] else #outOfBounds -> arena.never, arena.str_ty);
+  }.ok;
+  ok = rule.mode is #text && (arg_tys.len == 1 || arg_tys.len == 2) && all_str;
+  if !ok {
+    msg = "`parseTextRecovering` requires a text grammar rule and 1 or 2 `Utf8String` arguments";
+    (ops, arena, diag_bag_push(diags, diag_error(E_USER_GRAMMAR_INVALID, span, msg)), arena.never)
+  } else {
+    ops1 = ops.set(
+      call_id,
+      GrammarOpCall(kind: #parseRecover, rule_idx: rule.rule_idx, is_static: true, is_field_prop: false),
+    );
+    u = ty_union(arena, [rule.value_ty, syntax_err]);
+    ra = arena_array(u.arena, u.id);
+    (ops1, ra.arena, diags, ra.id)
+  }
+}
+
+/// Typechecks static `Rule.serializeText(doc)` or `Rule.serializeBytes(doc)`.
+local check_static_serialize(
+  ops: Map(ExprId, GrammarOpCall),
+  arena: TypeArena,
+  diags: DiagBag,
+  call_id: ExprId,
+  rule: CheckedGrammarRule,
+  mode: GrammarMode,
+  ret_ty: TypeId,
+  arg_tys: [TypeId],
+  span: Span,
+) -> (Map(ExprId, GrammarOpCall), TypeArena, DiagBag, TypeId) = if !mode_eq(rule.mode, mode)
+  || arg_tys.len != 1 {
+  (
+    ops,
+    arena,
+    diag_bag_push(
+      diags,
+      diag_error(E_USER_GRAMMAR_INVALID, span, "grammar serialize call mode or arity mismatch"),
+    ),
+    arena.never,
+  )
+} else {
+  ops1 = ops.set(
+    call_id,
+    GrammarOpCall(kind: #serialize, rule_idx: rule.rule_idx, is_static: true, is_field_prop: false),
+  );
+  (ops1, arena, diags, ret_ty)
+};
+
+/// Dispatches a verified rule static method name to its parse/serialize rule.
+local dispatch_grammar_static_method(
+  tbl: UnitGrammarTable,
+  ops: Map(ExprId, GrammarOpCall),
+  arena: TypeArena,
+  diags: DiagBag,
+  call_id: ExprId,
+  rule: CheckedGrammarRule,
+  mname: Utf8String,
+  arg_tys: [TypeId],
+  span: Span,
+) -> (Map(ExprId, GrammarOpCall), TypeArena, DiagBag, TypeId | #none) = if mname == "parseText" {
+  (o1, a1, d1, t1) = check_parse_call(
+    tbl,
+    ops,
+    arena,
+    diags,
+    call_id,
+    rule,
+    #text,
+    arena.str_ty,
+    arg_tys,
+    span,
+  );
+  (o1, a1, d1, t1)
+} else if mname == "parseBytes" {
+  (o1, a1, d1, t1) = check_parse_call(
+    tbl,
+    ops,
+    arena,
+    diags,
+    call_id,
+    rule,
+    #binary,
+    arena.bytes_ty,
+    arg_tys,
+    span,
+  );
+  (o1, a1, d1, t1)
+} else if mname == "parseTextRecovering" {
+  (o1, a1, d1, t1) = check_parse_recover_call(tbl, ops, arena, diags, call_id, rule, arg_tys, span);
+  (o1, a1, d1, t1)
+} else if mname == "serializeText" {
+  (o1, a1, d1, t1) = check_static_serialize(
+    ops,
+    arena,
+    diags,
+    call_id,
+    rule,
+    #text,
+    arena.str_ty,
+    arg_tys,
+    span,
+  );
+  (o1, a1, d1, t1)
+} else if mname == "serializeBytes" {
+  (o1, a1, d1, t1) = check_static_serialize(
+    ops,
+    arena,
+    diags,
+    call_id,
+    rule,
+    #binary,
+    arena.bytes_ty,
+    arg_tys,
+    span,
+  );
+  (o1, a1, d1, t1)
+} else { (ops, arena, diags, #none) };
+
+/// Typechecks a static grammar method call (`TypeName.parseText(...)`, etc.).
+try_check_grammar_static_call(
+  tbl: UnitGrammarTable,
+  ops: Map(ExprId, GrammarOpCall),
+  arena: TypeArena,
+  diags: DiagBag,
+  ast: AstArena,
+  interner: StringInterner,
+  call_id: ExprId,
+  receiver: ExprId,
+  method: SymId,
+  arg_tys: [TypeId],
+  span: Span,
+) -> (Map(ExprId, GrammarOpCall), TypeArena, DiagBag, TypeId | #none) = match arena_expr(ast, receiver) {
+  #name(type_sym) -> match unit_grammar_rule_by_name(tbl, type_sym) {
+    #none -> (ops, arena, diags, #none),
+    rule -> match interner_resolve(interner, method) {
+      #none -> (ops, arena, diags, #none),
+      mname -> dispatch_grammar_static_method(tbl, ops, arena, diags, call_id, rule, mname, arg_tys, span),
+    },
+  },
+  _ -> (ops, arena, diags, #none),
+};
+
+/// Typechecks a zero-argument instance `doc.serializeText` / `doc.serializeText()` / `doc.serializeBytes` /
+/// `doc.serializeBytes()` property or method call.
+///
+/// ## Params
+/// - [tbl]: Compiled [UnitGrammarTable].
+/// - [ops]: Recorded `GrammarOpCall` map.
+/// - [arena]: Semantic `TypeArena`.
+/// - [interner]: Shared `StringInterner`.
+/// - [expr_id]: Property or call expression handle.
+/// - [method]: Field or method symbol.
+/// - [recv_ty]: Receiver semantic `TypeId`.
+/// - [is_field_prop]: `true` for 0-arg field property reads.
+///
+/// ## Returns
+/// Triple `(updated_ops, updated_arena, TypeId | #none)`.
+try_check_grammar_instance_serialize(
+  tbl: UnitGrammarTable,
+  ops: Map(ExprId, GrammarOpCall),
+  arena: TypeArena,
+  interner: StringInterner,
+  expr_id: ExprId,
+  method: SymId,
+  recv_ty: TypeId,
+  is_field_prop: bool,
+) -> (Map(ExprId, GrammarOpCall), TypeArena, TypeId | #none) = if unit_grammar_table_is_empty(tbl) {
+  (ops, arena, #none)
+} else {
+  want_opt: GrammarMode | #none = match interner_resolve(interner, method) {
+    "serializeText" -> #text,
+    "serializeBytes" -> #binary,
+    _ -> #none,
+  };
+  match want_opt {
+    #none -> (ops, arena, #none),
+    want_mode -> {
+      wa = without_atoms(arena, recv_ty);
+      ar1 = wa.arena;
+      pure = wa.id;
+      direct: CheckedGrammarRule | #none = match unit_grammar_rule_for_value_ty(tbl, pure) {
+        #none -> #none,
+        r -> if mode_eq(r.mode, want_mode) then r else #none,
+      };
+      found: CheckedGrammarRule | #none = match direct {
+        #none -> loop {
+          initial i = tbl.rules.len - 1;
+          initial .hit: CheckedGrammarRule | #none = #none;
+          while i >= 0 && match hit { #none -> true, _ -> false };
+          hit' = match tbl.rules[i] {
+            #outOfBounds -> hit,
+            r -> if mode_eq(r.mode, want_mode) && sub_ok(ar1, pure, r.value_ty) then r else hit,
+          };
+          i' = i - 1;
+        }.hit,
+        r -> r,
+      };
+      match found {
+        #none -> (ops, ar1, #none),
+        rule -> {
+          ops1 = ops.set(
+            expr_id,
+            GrammarOpCall(kind: #serialize, rule_idx: rule.rule_idx, is_static: false, is_field_prop:),
+          );
+          ret = if want_mode is #text then ar1.str_ty else ar1.bytes_ty;
+          (ops1, ar1, ret)
+        },
+      }
+    },
+  }
+};
+
+/// Re-exports grammar registration entrypoint for single-import callers.
+grammar_wire_register_touch() -> int {
+  _ = register_unit_grammars;
+  _r: RegisterGrammarsOut | #none = #none;
+  _g: GrammarOpKind = #parse;
+  _ = (_r, _g);
+  1
+}

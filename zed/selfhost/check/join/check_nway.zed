@@ -131,17 +131,7 @@ local parse_diff_mode_arg(env: CheckEnv, interner: StringInterner, arg: Resolved
   },
 };
 
-/// Type-checks the `both`-region handler closure for custom `join3`.
-///
-/// ## Params
-/// - [env]: Active `CheckEnv`.
-/// - [interner]: Shared `StringInterner`.
-/// - [sa]: Left collection shape.
-/// - [sb]: Right collection shape.
-/// - [handler]: Resolved callback argument.
-///
-/// ## Returns
-/// [BothHandlerOut]. Emits the arity/kind mismatch diagnostic for `join3` both-region handlers.
+/// Emits the arity/kind mismatch diagnostic for `join3` both-region handlers.
 local bad_both_handler(
   env0: CheckEnv,
   interner: StringInterner,

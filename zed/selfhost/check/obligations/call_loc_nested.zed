@@ -120,7 +120,7 @@ ctx_is_direct_call_loc(ast: AstArena, it: StringInterner, ctx: CallLocWalkCtx, e
   match arena_expr(ast, eid) { #name(s) -> scoped_env_is_call_loc_sym(ctx.env, it, s), _ -> false }
 }
 
-/// Pushes a single call argument onto [stk], checking punned `callLocation` observations.
+/// Pushes a single call argument onto `stk`, checking punned `callLocation` observations.
 push_call_arg_task(
   it: StringInterner,
   ctx: CallLocWalkCtx,
@@ -138,7 +138,7 @@ push_call_arg_task(
   v -> (ctx, stk.push(#expr(v, role))),
 };
 
-/// Seeds parameter defaults and local parameter bindings onto [stk].
+/// Seeds parameter defaults and local parameter bindings onto `stk`.
 seed_param_defaults(
   ast: AstArena,
   it: StringInterner,
@@ -180,7 +180,7 @@ seed_param_defaults(
   (st.ctx, st.stk)
 }
 
-/// Pushes annotation argument tasks onto [stk].
+/// Pushes annotation argument tasks onto `stk`.
 push_annot_tasks(it: StringInterner, ctx0: CallLocWalkCtx, stk0: [CallLocTask], annots: [Annot]) -> (
   CallLocWalkCtx,
   [CallLocTask],
@@ -225,7 +225,7 @@ push_annot_tasks(it: StringInterner, ctx0: CallLocWalkCtx, stk0: [CallLocTask], 
   (st.ctx, st.stk)
 }
 
-/// Pushes index-key expression tasks onto [stk].
+/// Pushes index-key expression tasks onto `stk`.
 push_index_keys(stk: [CallLocTask], keys: [IndexKey]) -> [CallLocTask] = loop i {
   initial .s = stk;
   while i < keys.len;
@@ -372,4 +372,52 @@ step_nested_struct_decl(
     };
     (ctx1, s2.push(#enterScope))
   }
+}
+
+/// Maps formal parameter indices to written argument indices under A7 universal calls.
+map_iife_param_to_arg(params: [Param], args: [CallArg]) -> [int | #none] {
+  p2a0 = loop _i {
+    initial .xs: [int | #none] = [];
+    while _i < params.len;
+    xs' = xs.push(#none);
+  }.xs;
+  named = loop ai {
+    initial .p2a = p2a0;
+    while ai < args.len;
+    p2a' = match args[ai] {
+      #outOfBounds -> p2a,
+      arg -> match arg.label {
+        #none -> p2a,
+        lbl -> {
+          pi = loop j {
+            initial .hit = -1;
+            while j < params.len && hit < 0;
+            hit' = match params[j] { #outOfBounds -> -1, p -> if p.name.raw == lbl.raw then j else -1 };
+          }.hit;
+          if pi >= 0 && match p2a[pi] else #outOfBounds -> #none { #none -> true, _ -> false } {
+            p2a.set(pi, ai) else #outOfBounds -> p2a
+          } else { p2a }
+        },
+      },
+    };
+  }.p2a;
+  loop ai {
+    initial .p2a = named;
+    initial next_p = 0;
+    while ai < args.len;
+    is_lbl = match args[ai] { #outOfBounds -> true, a -> !(a.label is #none) };
+    if !is_lbl {
+      np = loop {
+        initial .k = next_p;
+        while k < params.len && match p2a[k] else #outOfBounds -> #none { #none -> false, _ -> true };
+        k' = k + 1;
+      }.k;
+      if np < params.len {
+        p2a' = p2a.set(np, ai) else #outOfBounds -> p2a;
+        next_p' = np + 1;
+      } else {
+        next_p' = np;
+      };
+    };
+  }.p2a
 }

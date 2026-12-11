@@ -1,0 +1,175 @@
+//! Range-bound validation, duplicate-field checking, and struct constructor pattern validation for
+//! `check.match_pat` (`R2-02`).
+//!
+//! Mirrors: crates/zed-check/src/match_pat.rs
+
+import check.lit.{e_invalid_range, parse_int_lexeme};
+
+import check.s5b_core.diag_helpers.{e_duplicate_field, e_unknown_field};
+
+import check.s5b_core.env.{TypeEnv, env_push_diag};
+
+import check.s5b_core.types_base.{StructFieldInfo};
+
+import diag.model.{diag_error};
+
+import domains.bound.{Bound};
+
+import domains.interval.{iv_closed};
+
+import intern.interner.{StringInterner, SymId, interner_resolve, interner_resolve_or_empty};
+
+import resolve.lookup.{ResolvedUnit};
+
+import resolve.model.{DefId};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{AstArena, arena_pat};
+
+import syntax.ast.expr_ops.{RangeKind};
+
+import syntax.ast.ids.{PatId};
+
+import syntax.ast.ty_pat.{PatField};
+
+import types.arena_ctors.{arena_int_interval};
+
+import types.arena_node.{TypeId};
+
+import types.union.pat.{PatNode};
+
+/// Dummy struct field used as `#outOfBounds` fallback.
+local dummy_sfield() -> StructFieldInfo = StructFieldInfo(
+  name: SymId(raw: 0),
+  ty: TypeId(raw: 0),
+  is_local: false,
+  has_default: false,
+  default_expr: #none,
+  span: span_synthetic(),
+);
+
+/// Extracts an exact integer from a literal `#int` pattern node.
+local extract_int_pat(ast: AstArena, it: StringInterner, pid: PatId) -> int | #none = match arena_pat(
+  ast,
+  pid,
+) {
+  #int(pi) -> match interner_resolve(it, pi.text) { #none -> #none, raw -> parse_int_lexeme(raw, pi.neg) },
+  _ -> #none,
+};
+
+/// Validates and lowers a `Pat::Range` node into a `#exact` or `#opaque` `PatNode`.
+lower_range_pat(
+  env: TypeEnv,
+  ast: AstArena,
+  it: StringInterner,
+  low: PatId,
+  kind: RangeKind,
+  high: PatId | #none,
+  span: Span,
+) -> (TypeEnv, PatNode) = match extract_int_pat(ast, it, low) {
+  #none -> {
+    d = diag_error(e_invalid_range(), span, "range pattern lower bound must be an integer literal");
+    (env_push_diag(env, d), #opaque(env.arena.int_ty.raw))
+  },
+  lo_int -> {
+    hi_res: Bound | #bad = match kind {
+      #open -> #posInf,
+      #through -> match high {
+        #none -> #posInf,
+        h -> match extract_int_pat(ast, it, h) { #none -> #bad, hv -> #finite(v: hv) },
+      },
+      #below -> match high {
+        #none -> #posInf,
+        h -> match extract_int_pat(ast, it, h) { #none -> #bad, hv -> #finite(v: hv - 1) },
+      },
+    };
+    match hi_res {
+      #bad -> {
+        d = diag_error(e_invalid_range(), span, "range pattern upper bound must be an integer literal");
+        (env_push_diag(env, d), #opaque(env.arena.int_ty.raw))
+      },
+      hi_b -> {
+        inverted = match hi_b { #finite(hv) -> hv < lo_int, _ -> false };
+        if inverted {
+          d = diag_error(
+            e_invalid_range(),
+            span,
+            "inverted range pattern: upper bound is smaller than lower bound",
+          );
+          (env_push_diag(env, d), #exact(env.arena.never.raw))
+        } else {
+          r = arena_int_interval(env.arena, iv_closed(#finite(v: lo_int), hi_b));
+          (env with { arena = r.arena }, #exact(r.id.raw))
+        }
+      },
+    }
+  },
+};
+
+/// Reports duplicate field names inside a record or constructor pattern.
+check_dup_pat_fields(env: TypeEnv, it: StringInterner, fields: [PatField]) -> TypeEnv = loop i {
+  initial .e = env;
+  initial .seen: Set(int) = Set();
+  while i < fields.len;
+  f = fields[i] else #outOfBounds -> PatField(name: SymId(raw: 0), pat: #none, span: span_synthetic());
+  if seen.contains(f.name.raw) {
+    fnm = interner_resolve_or_empty(it, f.name);
+    msg = "duplicate field `" ++ fnm ++ "` in pattern";
+    e' = env_push_diag(e, diag_error(e_duplicate_field(), f.span, msg));
+  } else {
+    seen' = seen.insert(f.name.raw);
+  };
+}.e;
+
+/// Validates constructor pattern fields against a lowered `StructInfo` in [env].
+resolve_ctor_pat_struct(
+  env: TypeEnv,
+  resolved: ResolvedUnit,
+  it: StringInterner,
+  pid: PatId,
+  path: [SymId],
+  fields: [PatField],
+) -> (TypeEnv, TypeId | #none) {
+  e0 = check_dup_pat_fields(env, it, fields);
+  def_opt: DefId | #none = match resolved.tables.pat_res.get(pid) {
+    #notFound -> if path.len > 0 {
+      s0 = path[0] else #outOfBounds -> SymId(raw: 0);
+      e0.struct_by_name.get(s0.raw) else #notFound -> #none
+    } else { #none },
+    res -> match res {
+      #resSingle(d) -> d,
+      _ -> if path.len > 0 {
+        s0 = path[0] else #outOfBounds -> SymId(raw: 0);
+        e0.struct_by_name.get(s0.raw) else #notFound -> #none
+      } else { #none },
+    },
+  };
+  match def_opt {
+    #none -> (e0, #none),
+    def_id -> match e0.struct_defs.get(def_id.raw) {
+      #notFound -> (e0, #none),
+      info -> {
+        sname = interner_resolve_or_empty(it, info.name);
+        known = loop k {
+          initial .ks: Set(int) = Set();
+          while k < info.fields.len;
+          sf = info.fields[k] else #outOfBounds -> dummy_sfield();
+          ks' = ks.insert(sf.name.raw);
+        }.ks;
+        e1 = loop i {
+          initial .e = e0;
+          while i < fields.len;
+          f = fields[i]
+            else #outOfBounds -> PatField(name: SymId(raw: 0), pat: #none, span: span_synthetic());
+          if !known.contains(f.name.raw) {
+            fnm = interner_resolve_or_empty(it, f.name);
+            msg = "unknown field `" ++ fnm ++ "` in pattern for struct `" ++ sname ++ "`";
+            e' = env_push_diag(e, diag_error(e_unknown_field(), f.span, msg));
+          };
+        }.e;
+        (e1, info.record_ty)
+      },
+    },
+  }
+}

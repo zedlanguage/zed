@@ -29,7 +29,9 @@ import check.obligations.model.{
 
 import check.obligations.nested_walk.{push_decl_expr_roots, waiver_for};
 
-import intern.interner.{StringInterner};
+import check.theories_wire.chain_parse.{expr_has_chain_or_reflect};
+
+import intern.interner.{StringInterner, interner_resolve};
 
 import span.types.{Span, span_synthetic};
 
@@ -211,27 +213,40 @@ local collect_decl_obligations(
       (dispatch_decl_annot(col0, ast, it, ua, 0, ctx), decl_work)
     } else { (col0, decl_work) },
     #interface(id) -> {
-      iname = sym_str(it, id.name);
-      w = waiver_for(ast, it, annots, "law");
-      c1 = loop i {
-        initial .c = col0;
-        while i < id.members.len;
-        c' = match id.members[i] {
-          #outOfBounds -> c,
-          #law(ml) -> {
-            ln = sym_str(it, ml.name);
-            process_member_law(c, ast, it, inner, ml.params, ml.body, ml.span, w, iname ++ "::" ++ ln)
-          },
-          _ -> c,
+      is_theory = loop i {
+        initial .h = false;
+        while i < annots.len && !h;
+        h' = match annots[i] {
+          #outOfBounds -> false,
+          a -> match interner_resolve(it, a.name) { "theory" -> true, _ -> false },
         };
-      }.c;
-      (c1, decl_work)
+      }.h;
+      if is_theory { (col0, decl_work) } else {
+        iname = sym_str(it, id.name);
+        w = waiver_for(ast, it, annots, "law");
+        c1 = loop i {
+          initial .c = col0;
+          while i < id.members.len;
+          c' = match id.members[i] {
+            #outOfBounds -> c,
+            #law(ml) -> {
+              ln = sym_str(it, ml.name);
+              process_member_law(c, ast, it, inner, ml.params, ml.body, ml.span, w, iname ++ "::" ++ ln)
+            },
+            _ -> c,
+          };
+        }.c;
+        (c1, decl_work)
+      }
     },
     #law(ld) -> {
       lname = sym_str(it, ld.name);
       sp = match arena_decl_span(ast, inner) { #none -> span_synthetic(), s -> s };
       w = waiver_for(ast, it, annots, "law");
-      c1 = collector_process_prop(col0, ast, it, lname ++ "::law", #law, sp, ld.body, ld.params, w);
+      deferred = match ld.proof_expr { #none -> false, p -> expr_has_chain_or_reflect(ast, p, it) };
+      c1 = if deferred { col0 } else {
+        collector_process_prop(col0, ast, it, lname ++ "::law", #law, sp, ld.body, ld.params, w)
+      };
       match ld.proof_expr {
         #none -> (c1, decl_work),
         pe -> {

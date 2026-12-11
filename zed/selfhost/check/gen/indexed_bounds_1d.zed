@@ -212,7 +212,7 @@ local push_1d_lookback_demand(
   iv -> if sym_axis_is_empty(iv) { (env, const_reads, sym_demands) } else if use_const_fast {
     lo64 = iv.lo.off;
     req_lo = lo64 - k;
-    hi_is_sym = match iv.hi.sym { #none -> false, _ -> true };
+    hi_is_sym = iv.hi.sym is not #none;
     req_hi = if is_dyn || hi_is_sym { lo64 - 1 } else { min(iv.hi.off - k, lo64 - 1) };
     cr1 = if req_lo <= req_hi {
       const_reads.push(SelfRead1D(lo: req_lo, hi: req_hi, span:, reason: #explicitRead))
@@ -252,12 +252,9 @@ local classify_1d_const_read(
       "constant self-read at index `" ++ int_to_dec(c) ++ "` without proved strictly prior domain",
     ),
     lo -> {
-      lo_c = match lo.sym { #none -> true, _ -> false };
+      lo_c = lo.sym is #none;
       outside = lo_c && c < lo.off
-        || match dom_iv {
-          #none -> false,
-          iv -> match iv.hi.sym { #none -> true, _ -> false } && c > iv.hi.off,
-        };
+        || match dom_iv { #none -> false, iv -> iv.hi.sym is #none && c > iv.hi.off };
       if outside {
         if !is_1d_sym_point_covered(ep, sym_bounds, prior_sym) {
           name = interner_resolve(inputs.interner, family) else #none -> "?";

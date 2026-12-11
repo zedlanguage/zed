@@ -110,11 +110,11 @@ local collect_kdecls(ctx: KernelLowerer, top_decls: [DeclId]) -> KernelLowerer =
   sp = match arena_decl_span(c.ast, did) { #none -> span_synthetic(), s -> s };
   c' = match arena_decl(c.ast, did) {
     #function(f) -> {
-      has_ret = match f.ret_ty { #none -> false, _ -> true };
+      has_ret = f.ret_ty is not #none;
       register_kfunc(c, did, f.name, f.params, false, has_ret, f.body, sp)
     },
     #method(m) -> {
-      has_ret = match m.ret_ty { #none -> false, _ -> true };
+      has_ret = m.ret_ty is not #none;
       register_kfunc(c, did, m.name, m.params, true, has_ret, m.body, sp)
     },
     #bind(b) -> {
@@ -152,11 +152,11 @@ local register_kfunc(
 /// Emits top-level functions in dependency-first Tarjan SCC order.
 local emit_kfuncs_by_scc(ctx: KernelLowerer, sccs: [[DefId]]) -> KernelLowerer = loop i {
   initial .c = ctx;
-  while i < sccs.len && match c.err { #none -> true, _ -> false };
+  while i < sccs.len && c.err is #none;
   comp: [DefId] = sccs[i] else #outOfBounds -> [];
   c' = loop j {
     initial .ci = c;
-    while j < comp.len && match ci.err { #none -> true, _ -> false };
+    while j < comp.len && ci.err is #none;
     def_id = comp[j] else #outOfBounds -> DefId(raw: -1);
     ci' = emit_one_kfunc(ci, def_id);
   }.ci;
@@ -220,7 +220,7 @@ lower_kexpr_iter(ctx: KernelLowerer, root: ExprId) -> (KernelLowerer, TermId) {
     initial .c = ctx;
     initial work: [KStep] = [#enterExpr(root)];
     initial .vals: [TermId] = [];
-    while work.len > 0 && match c.err { #none -> true, _ -> false };
+    while work.len > 0 && c.err is #none;
     (w0, step) = work.pop() else #empty -> (empty_w, #popNonTail);
     (c1, w1, v1) = match step {
       #enterExpr(eid) -> enter_kexpr_or_unit_rw(c, eid, w0, vals),
@@ -332,7 +332,7 @@ local build_kentry(ctx: KernelLowerer, _top_decls: [DeclId]) -> (KernelLowerer, 
     #none -> #none,
     ms -> loop i {
       initial .hit: SymId | #none = #none;
-      while i < ctx.functions.len && match hit { #none -> true, _ -> false };
+      while i < ctx.functions.len && hit is #none;
       hit' = match ctx.functions[i] {
         #outOfBounds -> hit,
         fe -> if fe.surface_name.raw == ms.raw then fe.synth_sym else hit,

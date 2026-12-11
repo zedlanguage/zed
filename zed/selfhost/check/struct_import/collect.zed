@@ -109,7 +109,7 @@ peel_struct_decl_name(ast: AstArena, raw_id: DeclId) -> (SymId, DeclId) | #none 
   match arena_decl(ast, inner) { #struct(sd) -> (sd.name, inner), _ -> #none }
 }
 
-/// Peels `#annotated` wrappers, collecting all leading [Annot] nodes and the inner [DeclId].
+/// Peels `#annotated` wrappers, collecting all leading `Annot` nodes and the inner `DeclId`.
 peel_annots(ast: AstArena, raw_id: DeclId) -> ([Annot], DeclId) {
   st = loop {
     initial .cur = raw_id;
@@ -233,7 +233,7 @@ collect_field_type_structs(
   }.m
 }
 
-/// Pushes sub-expressions owned by a [Decl] onto collection [stack].
+/// Pushes sub-expressions owned by a `Decl` onto collection [stack].
 push_decl_exprs(decl: Decl, stack: [CollectTask]) -> [CollectTask] = match decl {
   #function(f) -> stack.push(#ctExpr(f.body)),
   #method(m) -> stack.push(#ctExpr(m.body)),

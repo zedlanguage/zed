@@ -177,11 +177,11 @@ local step_query_frame(
         (stack, d1)
       } else { (qf(stack, rf.receiver, false), diags) },
       #unary(u) -> {
-        keep = frame.in_equiv_cond && match u.op { #not -> true, #neg -> false };
+        keep = frame.in_equiv_cond && u.op == #not;
         (qf(stack, u.operand, keep), diags)
       },
       #binary(b) -> {
-        keep = frame.in_equiv_cond && match b.op { #and -> true, #or -> true, _ -> false };
+        keep = frame.in_equiv_cond && (b.op == #and || b.op == #or);
         (qf(qf(stack, b.lhs, keep), b.rhs, keep), diags)
       },
       #if(ife) -> {

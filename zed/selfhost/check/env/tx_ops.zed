@@ -41,6 +41,8 @@ type_env_begin_tx(env: TypeEnv) -> (TypeEnv, TxMark) {
     diag_len: env.diags.len,
     narrowed_stack_len: env.narrowed_stack.len,
     refined_stack_len: env.refined_local_stack.len,
+    local_scope_len: env.holes.local_scope_stack.len,
+    holes_len: env.holes.records.len,
     depth: env.tx.depth,
   );
   next_tx = env.tx with { depth = env.tx.depth + 1 };
@@ -106,11 +108,19 @@ local run_tx_rollback(env: TypeEnv, mark: TxMark, full: bool) -> TypeEnv {
     0,
     min(mark.refined_stack_len, e_after.refined_local_stack.len),
   );
+  next_ls = e_after.holes.local_scope_stack.slice(
+    0,
+    min(mark.local_scope_len, e_after.holes.local_scope_stack.len),
+  );
+  next_hr = if full { e_after.holes.records.slice(0, min(mark.holes_len, e_after.holes.records.len)) } else {
+    e_after.holes.records
+  };
   e_after with {
     tx = TrialTx(entries: next_entries, depth: max(0, mark.depth)),
     diags = next_diags,
     narrowed_stack = next_ns,
     refined_local_stack = next_rs,
+    holes = e_after.holes with { local_scope_stack = next_ls, records = next_hr },
   }
 }
 

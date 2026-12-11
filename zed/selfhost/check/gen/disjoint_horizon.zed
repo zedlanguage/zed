@@ -134,17 +134,18 @@ arm_horizon_insert(h: ArmHorizon, path: [ExclusiveArm], val: int, idx: int, span
     while i < path.len;
     ea = path[i] else #outOfBounds -> ExclusiveArm(branch_id: 0, arm_idx: 0);
     nd0 = nodes[cur] else #outOfBounds -> horizon_node_new();
+    nodes_s = set_hnode(nodes, cur, horizon_node_new());
     nd1 = update_branch_tops(nd0, ea.branch_id, val, idx, span);
     key = (ea.branch_id, ea.arm_idx);
     match nd1.children.get(key) {
       #notFound -> {
-        child_id = nodes.len;
+        child_id = nodes_s.len;
         nd2 = nd1 with { children = nd1.children.set(key, child_id) };
-        nodes' = set_hnode(nodes, cur, nd2).push(horizon_node_new());
+        nodes' = set_hnode(nodes_s, cur, nd2).push(horizon_node_new());
         cur' = child_id;
       },
       child_id -> {
-        nodes' = set_hnode(nodes, cur, nd1);
+        nodes' = set_hnode(nodes_s, cur, nd1);
         cur' = child_id;
       },
     };
@@ -157,9 +158,10 @@ arm_horizon_insert(h: ArmHorizon, path: [ExclusiveArm], val: int, idx: int, span
       val > v
     },
   };
-  nodes_f = if upd { set_hnode(walked.nodes, walked.cur, leaf with { unarmed = (val, idx, span) }) } else {
-    walked.nodes
-  };
+  nodes_f = if upd {
+    ws = set_hnode(walked.nodes, walked.cur, horizon_node_new());
+    set_hnode(ws, walked.cur, leaf with { unarmed = (val, idx, span) })
+  } else { walked.nodes };
   ArmHorizon(nodes: nodes_f)
 }
 

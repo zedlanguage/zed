@@ -147,7 +147,7 @@ order_facet_canonical_label(f: OrderLevelFacet) -> Utf8String = match f {
 /// - [h]: Framed BLAKE3 hasher.
 ///
 /// ## Returns
-/// Updated [Hasher].
+/// Updated `Hasher`.
 order_facet_write_hash(f: OrderLevelFacet, h: Hasher) -> Hasher = match f {
   #unordered -> h.write_tag(0),
   #sequence(fact) -> if seq_order_is_unknown(fact) { h.write_tag(0) } else {
@@ -238,7 +238,7 @@ order_participates_in_value_equality() -> bool = false;
 /// - [span]: Join expression span.
 ///
 /// ## Returns
-/// Error [DiagDoc].
+/// Error `DiagDoc`.
 local order_conflict_diag(lhs: OrderLevelFacet, rhs: OrderLevelFacet, span: Span) -> DiagDoc {
   l = order_facet_canonical_label(lhs);
   r = order_facet_canonical_label(rhs);

@@ -1,0 +1,235 @@
+//! Subtype-verified expression-hole repair synthesis and surface-printable canonical type helpers for
+//! `check.typed_holes`.
+//!
+//! Mirrors: crates/zed-check/src/typed_holes/repairs.rs
+
+import check.s5a_core.arr.{s5a_int_to_str};
+
+import check.s5a_core.env_ops.{type_to_scalar_domain};
+
+import check.s5a_core.types.{CheckInputs, TypeEnv};
+
+import check.typed_holes.types.{HoleCandidate};
+
+import diag.repair.{RepairOption, repair_single, repair_with_safety};
+
+import domains.congruence.{cong_eq, cong_top};
+
+import domains.interval.{iv_as_singleton};
+
+import domains.product.{idom_reduce};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import span.types.{Span};
+
+import types.arena_ctors.{arena_array_exact_len, arena_int_domain, arena_int_singleton};
+
+import types.arena_node.{TypeArena, TypeId, arena_bool_lit, arena_carriers, arena_get, type_id_eq};
+
+import types.arena_ops_inter.{arena_record};
+
+import types.carrier.{carrier_mask_contains, carrier_mask_single};
+
+import types.subtype.{is_subtype};
+
+/// Evaluates `is_subtype(arena, sub, sup)` returning `false` on refusal.
+local sub_ok(arena: TypeArena, sub: TypeId, sup: TypeId) -> bool = match is_subtype(arena, sub.raw, sup.raw) {
+  #ok(b) -> b,
+  #refusal(_) -> false,
+};
+
+/// Returns `true` when [span] refers to a valid non-synthetic byte range inside optional [source].
+///
+/// ## Params
+/// - [span]: Candidate edit span.
+/// - [source]: Optional raw source text.
+///
+/// ## Returns
+/// `true` iff a surface repair edit at [span] is safe.
+span_editable(span: Span, source: Utf8String | #none) -> bool = if span.is_synthetic
+  || span.start.raw > span.end.raw { false } else {
+  match source { #none -> true, src -> span.end.raw <= src.byte_len }
+};
+
+/// Picks a concrete integer literal string inhabiting [expected], preferring `"0"`.
+local pick_int_literal(arena: TypeArena, expected: TypeId) -> (TypeArena, Utf8String | #none) {
+  r0 = arena_int_singleton(arena, 0);
+  if sub_ok(r0.arena, r0.id, expected) { (r0.arena, "0") } else {
+    match type_to_scalar_domain(r0.arena, expected) {
+      #intDom(dom) -> match dom.interval {
+        #empty -> (r0.arena, #none),
+        #range(lo, hi) -> {
+          wit: int | #none = match lo {
+            #finite(v) -> v,
+            #negInf -> match hi { #finite(v) -> v, _ -> #none },
+            #posInf -> #none,
+          };
+          match wit {
+            #none -> (r0.arena, #none),
+            v -> {
+              rv = arena_int_singleton(r0.arena, v);
+              if sub_ok(rv.arena, rv.id, expected) { (rv.arena, s5a_int_to_str(v)) } else {
+                (rv.arena, #none)
+              }
+            },
+          }
+        },
+      },
+      _ -> (r0.arena, #none),
+    }
+  }
+}
+
+/// Generates subtype-verified canonical literal templates for [expected]
+/// (int/bool/float/rat/string/unit/[]/#atom).
+local canonical_literal_templates(arena0: TypeArena, interner: StringInterner, expected: TypeId) -> (
+  TypeArena,
+  [(Utf8String, Utf8String)],
+) = if type_id_eq(expected, arena0.any) { (arena0, [("0", "place" ++ "holder literal")]) } else {
+  mask = arena_carriers(arena0, expected);
+  empty_lits: [(Utf8String, Utf8String)] = [];
+  (ar1, o1_raw) = if carrier_mask_contains(mask, #int) {
+    (a_i, lit_opt) = pick_int_literal(arena0, expected);
+    o_i: [(Utf8String, Utf8String)] = match lit_opt {
+      #none -> empty_lits,
+      s -> empty_lits.push((s, "integer literal")),
+    };
+    (a_i, o_i)
+  } else { (arena0, empty_lits) };
+  o1: [(Utf8String, Utf8String)] = o1_raw;
+  o2 = if carrier_mask_contains(mask, #bool) {
+    if sub_ok(ar1, arena_bool_lit(ar1, false), expected) {
+      o1.push(("false", "boolean literal"))
+    } else if sub_ok(ar1, arena_bool_lit(ar1, true), expected) { o1.push(("true", "boolean literal")) } else {
+      o1
+    }
+  } else { o1 };
+  o3 = if carrier_mask_contains(mask, #f64) && sub_ok(ar1, ar1.f64_ty, expected) {
+    o2.push(("0.0", "float literal"))
+  } else if carrier_mask_contains(mask, #f32) && sub_ok(ar1, ar1.f32_ty, expected) {
+    o2.push(("0.0f32", "float literal"))
+  } else { o2 };
+  o4 = if carrier_mask_contains(mask, #rat) && sub_ok(ar1, ar1.rat_ty, expected) {
+    o3.push(("0r", "rational literal"))
+  } else { o3 };
+  o5 = if carrier_mask_contains(mask, #utf8String) && sub_ok(ar1, ar1.str_ty, expected) {
+    o4.push(("\"\"", "string literal"))
+  } else { o4 };
+  o6 = if carrier_mask_contains(mask, #unit) && sub_ok(ar1, ar1.unit, expected) {
+    o5.push(("()", "unit literal"))
+  } else { o5 };
+  (ar2, o7) = if carrier_mask_contains(mask, #array) {
+    ra = arena_array_exact_len(ar1, ar1.never, 0);
+    (ra.arena, if sub_ok(ra.arena, ra.id, expected) then o6.push(("[]", "empty array literal")) else o6)
+  } else { (ar1, o6) };
+  o8 = if carrier_mask_contains(mask, #atom) {
+    match arena_get(ar2, expected) {
+      #atom(sym_raw) -> match interner_resolve(interner, SymId(raw: sym_raw)) {
+        #none -> o7,
+        tag -> o7.push(("#" ++ tag, "atom literal")),
+      },
+      _ -> o7,
+    }
+  } else { o7 };
+  (ar2, o8)
+};
+
+/// Builds machine-applicable verified surface repairs replacing an expression `?` hole at [span].
+///
+/// ## Params
+/// - [env]: Active `TypeEnv`.
+/// - [inputs]: Front-end `CheckInputs`.
+/// - [expected]: Expected semantic `TypeId`.
+/// - [span]: Source span of `?`.
+/// - [candidates]: Sorted subtype-compatible in-scope candidates.
+///
+/// ## Returns
+/// Pair `(updated_env, [RepairOption])`.
+build_expr_hole_repairs(
+  env: TypeEnv,
+  inputs: CheckInputs,
+  expected: TypeId,
+  span: Span,
+  candidates: [HoleCandidate],
+) -> (TypeEnv, [RepairOption]) = if !span_editable(span, inputs.source) { (env, []) } else {
+  r0 = loop i {
+    initial .out: [RepairOption] = [];
+    while i < candidates.len;
+    c = candidates[i] else #outOfBounds -> HoleCandidate(name: "", ty: "", replacement: "");
+    opt = repair_with_safety(
+      repair_single(span, c.replacement, "replace `?` with `" ++ c.replacement ++ "` (`" ++ c.ty ++ "`)"),
+      #localControlOrFallback,
+    );
+    out' = out.push(opt);
+  }.out;
+  (ar1, lits) = canonical_literal_templates(env.arena, inputs.interner, expected);
+  r1 = loop i {
+    initial .out = r0;
+    while i < lits.len;
+    pr = lits[i] else #outOfBounds -> ("", "");
+    opt = repair_with_safety(
+      repair_single(span, pr[0], "replace `?` with " ++ pr[1] ++ " `" ++ pr[0] ++ "`"),
+      #localControlOrFallback,
+    );
+    out' = out.push(opt);
+  }.out;
+  (env with { arena = ar1 }, r1)
+};
+
+/// Normalizes [ty] to a surface-printable canonical type (stripping closed-record flags and pure congruence
+/// refinements when no singleton/finite-set applies).
+///
+/// ## Params
+/// - [arena]: Owning `TypeArena`.
+/// - [ty]: Semantic `TypeId`.
+///
+/// ## Returns
+/// Pair `(updated_arena, TypeId)`.
+to_surface_type(arena: TypeArena, ty: TypeId) -> (TypeArena, TypeId) = match arena_get(arena, ty) {
+  #record(rec) -> if !rec.open {
+    r = arena_record(arena, rec.fields);
+    (r.arena, r.id)
+  } else { (arena, ty) },
+  #int(dom) -> {
+    no_fin = match dom.finite { #none -> true, _ -> false };
+    no_sing = match iv_as_singleton(dom.interval) { #none -> true, _ -> false };
+    if no_fin && no_sing && !cong_eq(dom.congruence, cong_top()) {
+      match idom_reduce(dom.interval, cong_top(), #none) {
+        #none -> (arena, arena.int_ty),
+        clean -> {
+          r = arena_int_domain(arena, clean);
+          (r.arena, r.id)
+        },
+      }
+    } else { (arena, ty) }
+  },
+  _ -> (arena, ty),
+};
+
+/// Returns the widened base carrier spelling (`"int"`, `"bool"`, etc.) when [ty] is a strict single-carrier
+/// refinement whose canonical spelling differs from its base carrier.
+///
+/// ## Params
+/// - [arena]: Owning `TypeArena`.
+/// - [ty]: Surface semantic `TypeId`.
+/// - [canonical]: Already-formatted canonical type string.
+///
+/// ## Returns
+/// Widened carrier spelling or `#none`.
+widened_carrier_name(arena: TypeArena, ty: TypeId, canonical: Utf8String) -> Utf8String
+  | #none = match carrier_mask_single(arena_carriers(arena, ty)) {
+  #none -> #none,
+  c -> {
+    base: Utf8String | #none = match c {
+      #int -> "int",
+      #bool -> "bool",
+      #f64 -> "f64",
+      #f32 -> "f32",
+      #rat -> "rat",
+      #utf8String -> "Utf8String",
+      _ -> #none,
+    };
+    match base { #none -> #none, b -> if canonical != b then b else #none }
+  },
+};

@@ -43,6 +43,13 @@ local push_indexed_exprs(
   }.sk
 }
 
+/// Appends expression handles [xs] onto [stack] in place (`RC=1` safe).
+local push_exprs_bw(stack: [ExprId], xs: [ExprId]) -> [ExprId] = loop i {
+  initial .s = stack;
+  while i < xs.len;
+  s' = match xs[i] { #outOfBounds -> s, e -> s.push(e) };
+}.s;
+
 /// Appends direct statement expressions onto [stack].
 local push_stmt_exprs(arena: AstArena, sid: StmtId, stack: [ExprId]) -> [ExprId] = match arena_stmt(
   arena,
@@ -53,9 +60,9 @@ local push_stmt_exprs(arena: AstArena, sid: StmtId, stack: [ExprId]) -> [ExprId]
   #until(v) -> stack.push(v),
   #expr(v) -> stack.push(v),
   #initial(i) -> stack.push(i.value),
-  #push(p) -> stack.push(p.value) ++ p.target.keys,
+  #push(p) -> push_exprs_bw(stack.push(p.value), p.target.keys),
   #indexedDef(id) -> push_indexed_exprs(id.keys, id.value, id.boundaries, stack),
-  #return(es) -> stack ++ es,
+  #return(es) -> push_exprs_bw(stack, es),
   #decl(raw_did) -> {
     cur = loop {
       initial .d = raw_did;
@@ -104,8 +111,8 @@ push_expr_children_impl(arena: AstArena, expr: Expr, stack: [ExprId]) -> [ExprId
   #methodCall(mc) -> push_call_vals(stack.push(mc.receiver), mc.args),
   #mutMethodCall(mc) -> push_call_vals(stack.push(mc.receiver), mc.args),
   #withFacet(wf) -> push_call_vals(stack.push(wf.base), wf.args),
-  #tuple(xs) -> stack ++ xs,
-  #array(xs) -> stack ++ xs,
+  #tuple(xs) -> push_exprs_bw(stack, xs),
+  #array(xs) -> push_exprs_bw(stack, xs),
   #record(fs) -> loop i {
     initial .sk = stack;
     while i < fs.len;

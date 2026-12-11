@@ -86,22 +86,25 @@ local push_top_decl(ctx: CollectCtx, raw_did: DeclId) -> CollectCtx {
   }
 }
 
-/// Unwinds `ctx.scope_syms` back to [mark].
+/// Unwinds `ctx.scope_syms` back to [mark] (`RC=1` safe).
 local unwind_scope(ctx: CollectCtx, mark: int) -> CollectCtx {
   eu: [(int, DefId | #none)] = [];
+  syms0 = ctx.scope_syms;
+  undo0 = ctx.scope_undo;
+  c0 = ctx with { scope_syms = Map(), scope_undo = eu };
   st = loop {
-    initial .syms = ctx.scope_syms;
-    initial .undo = ctx.scope_undo;
+    initial .syms = syms0;
+    initial .undo = undo0;
     while undo.len > mark;
     (urest, entry) = undo.pop() else #empty -> (eu, (-1, #none));
     (sr, prev) = entry;
     undo' = urest;
     syms' = match prev { #none -> syms.remove(sr), d -> syms.set(sr, d) };
   };
-  ctx with { scope_syms = st.syms, scope_undo = st.undo }
+  c0 with { scope_syms = st.syms, scope_undo = st.undo }
 }
 
-/// Sorts pending warning entries `(span, tag, idx)` deterministically in `$O(n \log n)$`.
+/// Sorts pending warning entries `(span, tag, idx)` deterministically in `$O(n \log n)$` (`RC=1` safe).
 local sort_pending(xs: [(Span, int, int)]) -> [(Span, int, int)] {
   n = xs.len;
   if n <= 1 { xs } else {
@@ -112,37 +115,31 @@ local sort_pending(xs: [(Span, int, int)]) -> [(Span, int, int)] {
       while width < n;
       nxt = loop {
         initial start = 0;
+        initial i = 0;
+        initial j = min(width, n);
         initial .out: [(Span, int, int)] = [];
-        while start < n;
+        while out.len < n;
         mid = min(start + width, n);
         end = min(start + width * 2, n);
-        merged = loop {
-          initial i = start;
-          initial j = mid;
-          initial .acc = out;
-          while i < mid || j < end;
-          if i >= mid {
-            acc' = acc.push(cur[j] else #outOfBounds -> def_p);
-            j' = j + 1;
-          } else if j >= end {
-            acc' = acc.push(cur[i] else #outOfBounds -> def_p);
-            i' = i + 1;
-          } else {
-            (sa, ta, ia) = cur[i] else #outOfBounds -> def_p;
-            (sb, tb, ib) = cur[j] else #outOfBounds -> def_p;
-            c = span_cmp(sa, sb);
-            gt = if c != 0 { c > 0 } else if ta != tb { ta > tb } else { ia > ib };
-            if gt {
-              acc' = acc.push((sb, tb, ib));
-              j' = j + 1;
-            } else {
-              acc' = acc.push((sa, ta, ia));
-              i' = i + 1;
-            };
-          };
-        }.acc;
-        out' = merged;
-        start' = end;
+        take_j = if i >= mid { true } else if j >= end { false } else {
+          (sa, ta, ia) = cur[i] else #outOfBounds -> def_p;
+          (sb, tb, ib) = cur[j] else #outOfBounds -> def_p;
+          c = span_cmp(sa, sb);
+          if c != 0 { c > 0 } else if ta != tb { ta > tb } else { ia > ib }
+        };
+        out' = out.push(
+          if take_j then (cur[j] else #outOfBounds -> def_p) else (cur[i] else #outOfBounds -> def_p),
+        );
+        ni = if take_j then i else i + 1;
+        nj = if take_j then j + 1 else j;
+        if ni >= mid && nj >= end {
+          start' = end;
+          i' = end;
+          j' = min(end + width, n);
+        } else {
+          i' = ni;
+          j' = nj;
+        };
       }.out;
       cur' = nxt;
       width' = width * 2;
@@ -229,16 +226,20 @@ check_unit_unused_values(
   fin = loop {
     initial .c = ctx1;
     while c.work.len > 0;
-    (wrest, item) = c.work.pop() else #empty -> (ew, #popLoop);
-    c0 = c with { work = wrest };
+    wk0 = c.work;
+    c_wk = c with { work = ew };
+    (wrest, item) = wk0.pop() else #empty -> (ew, #popLoop);
+    c0 = c_wk with { work = wrest };
     c' = match item {
       #expr(id, owner, depth, lbind) -> step_expr(c0, id, owner, depth, lbind),
       #stmt(id, owner, depth, has_bare) -> handle_stmt(c0, id, owner, depth, has_bare),
       #popScope(mark) -> unwind_scope(c0, mark),
       #popLoop -> {
-        (lrest, fr) = c0.loops.pop() else #empty -> (elf, def_fr);
+        lps0 = c0.loops;
+        c1 = c0 with { loops = elf };
+        (lrest, fr) = lps0.pop() else #empty -> (elf, def_fr);
         ldv = match fr.binding_def {
-          #none -> c0.loop_def_vars,
+          #none -> c1.loop_def_vars,
           bd -> {
             ks = fr.vars.keys();
             m = loop k {
@@ -247,10 +248,10 @@ check_unit_unused_values(
               sr = ks[k] else #outOfBounds -> -1;
               mm' = match fr.vars.get(sr) { #notFound -> mm, (_, nd) -> mm.set(sr, nd) };
             }.mm;
-            c0.loop_def_vars.set(bd.raw, m)
+            c1.loop_def_vars.set(bd.raw, m)
           },
         };
-        c0 with { loops = lrest, loop_def_vars = ldv }
+        c1 with { loops = lrest, loop_def_vars = ldv }
       },
     };
   }.c;

@@ -36,7 +36,7 @@ import syntax.ast.{arena_decl, arena_decl_span, arena_expr, arena_expr_span, are
 
 import syntax.ast.ids.{ExprId, StmtId};
 
-/// Pushes an unforced local binding's RHS onto [stack] if not forced and not already visited under [stamp].
+/// Pushes an unforced local binding's RHS onto [stack] if not forced and not already visited under `stamp`.
 local push_unforced_local(
   rc: RegionChecker,
   lidx: int,

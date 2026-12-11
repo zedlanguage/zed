@@ -27,6 +27,8 @@ struct TxMark {
   diag_len: int,
   narrowed_stack_len: int,
   refined_stack_len: int,
+  local_scope_len: int,
+  holes_len: int,
   depth_before: int,
 }
 
@@ -47,6 +49,18 @@ tx_mark_narrowed_stack_len(mark: TxMark) -> int = mark.narrowed_stack_len;
 
 /// Returns the saved `refined_local_stack` length stored in [mark].
 tx_mark_refined_stack_len(mark: TxMark) -> int = mark.refined_stack_len;
+
+/// Attaches typed-hole scope and record stack lengths to [mark].
+tx_mark_with_hole_lens(mark: TxMark, local_scope_len: int, holes_len: int) -> TxMark = mark with {
+  local_scope_len = local_scope_len,
+  holes_len = holes_len,
+};
+
+/// Returns the saved `local_scope_stack` length stored in [mark].
+tx_mark_local_scope_len(mark: TxMark) -> int = mark.local_scope_len;
+
+/// Returns the saved `holes.records` length stored in [mark].
+tx_mark_holes_len(mark: TxMark) -> int = mark.holes_len;
 
 /// Single reversible mutation recorded in [TrialTx].
 type UndoEntry = #undoDefType(DefId, TypeId | #none)
@@ -105,6 +119,8 @@ tx_begin(tx: TrialTx, diag_len: int) -> (TrialTx, TxMark) {
     diag_len:,
     narrowed_stack_len: 0,
     refined_stack_len: 0,
+    local_scope_len: 0,
+    holes_len: 0,
     depth_before: tx.depth,
   );
   (tx with { depth = tx.depth + 1 }, mark)

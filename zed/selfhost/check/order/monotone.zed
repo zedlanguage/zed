@@ -1,5 +1,5 @@
-//! Iterative monotonicity classification over `domains.injective` algebraic [KeyExpr] and
-//! [InjectivityWitness] values (`R3-02b2`).
+//! Iterative monotonicity classification over `domains.injective` algebraic `KeyExpr` and
+//! `InjectivityWitness` values (`R3-02b2`).
 //!
 //! Mirrors: crates/zed-check/src/order/monotone.rs
 
@@ -96,7 +96,7 @@ local classify_key_expr_iter(root: KeyExpr, domain: KeyDomain) -> Monotonicity {
   if run.vals.len > 0 then (run.vals[run.vals.len - 1] else #outOfBounds -> #nonMonotone) else #nonMonotone
 }
 
-/// Classifies global monotonicity directly from a verified [InjectivityWitness].
+/// Classifies global monotonicity directly from a verified `InjectivityWitness`.
 ///
 /// ## Params
 /// - [witness]: Proven injectivity witness.

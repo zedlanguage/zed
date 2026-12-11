@@ -1,0 +1,351 @@
+//! Deterministic `ZUG1` bytecode encoder translating a verified `UserGrammarSpec` + `GrammarVerifyReport`
+//! into the zero-compiler-dependency wire table executed by `zed-rt` (`design/02-02 §7`).
+//!
+//! Mirrors: crates/zed-check/src/user_grammar_encode.rs
+
+import check.s5a_core.arr.{s5a_sort_dedup_ints};
+
+import ds.id.{u32_max};
+
+import intern.interner.{StringInterner, SymId, interner_get};
+
+import syntax.user_grammar.ir.{
+  GExpr,
+  GExprId,
+  ScalarType,
+  UserGrammarSpec,
+  spec_child_slice,
+  spec_item_facets,
+  spec_sym_str,
+};
+
+import syntax.user_grammar.verify.{GrammarVerifyReport};
+
+/// Appends little-endian 16-bit unsigned integer [v] onto [out].
+local push_u16(out: [int], v: int) -> [int] = out.push(bitAnd(v, 255)).push(bitAnd(shr(v, 8), 255));
+
+/// Appends little-endian 32-bit unsigned integer [v] onto [out].
+local push_u32(out: [int], v: int) -> [int] = out
+  .push(bitAnd(v, 255))
+  .push(bitAnd(shr(v, 8), 255))
+  .push(bitAnd(shr(v, 16), 255))
+  .push(bitAnd(shr(v, 24), 255));
+
+/// Appends little-endian 64-bit signed integer [v] onto [out].
+local push_i64(out: [int], v: int) -> [int] = loop b {
+  initial .acc = out;
+  while b < 8;
+  acc' = acc.push(bitAnd(shr(v, b * 8), 255));
+}.acc;
+
+/// Appends all raw UTF-8 bytes of [s] onto [out].
+local push_str_bytes(out: [int], s: Utf8String) -> [int] = loop i {
+  initial .acc = out;
+  while i < s.byte_len;
+  acc' = acc.push(s.byte_at(i) else #outOfBounds -> 0);
+}.acc;
+
+/// Encodes `ScalarType` into its canonical `ZUG1` scalar tag byte (`0..=11`).
+local encode_scalar(sc: ScalarType) -> int = match sc {
+  #int -> 0,
+  #u8 -> 1,
+  #u16 -> 2,
+  #u32 -> 3,
+  #u64 -> 4,
+  #i8 -> 5,
+  #i16 -> 6,
+  #i32 -> 7,
+  #i64 -> 8,
+  #f32 -> 9,
+  #f64 -> 10,
+  #bool -> 11,
+};
+
+/// Iteratively collects all captured field `SymId.raw` handles reachable in rule body [root].
+local collect_rule_field_syms(spec: UserGrammarSpec, root: GExprId, unit_interner: StringInterner) -> [int] {
+  raw = loop {
+    initial stack: [GExprId] = [root];
+    initial .out: [int] = [];
+    while stack.len > 0;
+    id = stack[stack.len - 1] else #outOfBounds -> -1;
+    rest = stack.slice(0, stack.len - 1);
+    (st2, o2) = match spec.exprs[id] {
+      #outOfBounds -> (rest, out),
+      #choice(sl) -> {
+        cs = spec_child_slice(spec, sl.start, sl.len);
+        (
+          loop {
+            initial i = cs.len - 1;
+            initial .s = rest;
+            while i >= 0;
+            s' = s.push(cs[i] else #outOfBounds -> -1);
+            i' = i - 1;
+          }.s,
+          out,
+        )
+      },
+      #seq(sl) -> {
+        cs = spec_child_slice(spec, sl.start, sl.len);
+        (
+          loop {
+            initial i = cs.len - 1;
+            initial .s = rest;
+            while i >= 0;
+            s' = s.push(cs[i] else #outOfBounds -> -1);
+            i' = i - 1;
+          }.s,
+          out,
+        )
+      },
+      #item(it) -> match it.capture {
+        #none -> (rest.push(it.primary), out),
+        sym -> match interner_get(unit_interner, spec_sym_str(spec, sym)) {
+          #none -> (rest, out),
+          usym -> (rest, out.push(usym.raw)),
+        },
+      },
+      _ -> (rest, out),
+    };
+    stack' = st2;
+    out' = o2;
+  }.out;
+  s5a_sort_dedup_ints(raw)
+}
+
+/// Encodes all grammar rule headers and field symbol tables into [out0].
+local encode_rules(
+  spec: UserGrammarSpec,
+  report: GrammarVerifyReport,
+  unit_interner: StringInterner,
+  out0: [int],
+) -> [int] | #none = if spec.rules.len > u32_max() { #none } else {
+  st = loop idx {
+    initial .out = push_u32(out0, spec.rules.len);
+    initial .ok = true;
+    while idx < spec.rules.len && ok;
+    match spec.rules[idx] {
+      #outOfBounds -> {
+        ok' = false;
+      },
+      rule -> match report.rules[idx] {
+        #outOfBounds -> {
+          ok' = false;
+        },
+        info -> {
+          name = spec_sym_str(spec, rule.name);
+          if name.byte_len > 65535 {
+            ok' = false;
+          } else {
+            k_tag = match info.kind { #structPhrase -> 0, #binaryStruct -> 1, #token -> 2, #union -> 3 };
+            o1 = push_u32(
+              push_str_bytes(push_u16(out, name.byte_len), name)
+                .push(k_tag)
+                .push(if info.left_recursive then 1 else 0),
+              rule.body,
+            );
+            fsyms = collect_rule_field_syms(spec, rule.body, unit_interner);
+            if fsyms.len > 65535 {
+              ok' = false;
+            } else {
+              out' = loop j {
+                initial .ob = push_u16(o1, fsyms.len);
+                while j < fsyms.len;
+                ob' = push_u32(ob, fsyms[j] else #outOfBounds -> 0);
+              }.ob;
+            };
+          };
+        },
+      },
+    };
+  };
+  if st.ok then st.out else #none
+};
+
+/// Encodes one `#item` node into `(out, tags)`.
+local encode_item(
+  spec: UserGrammarSpec,
+  capture: SymId | #none,
+  primary: GExprId,
+  repeat_tag: int,
+  sep: GExprId | #none,
+  facets_start: int,
+  facets_len: int,
+  unit_interner: StringInterner,
+  tags0: [int],
+  out0: [int],
+) -> ([int], [int]) | #none {
+  cap_u32 = match capture {
+    #none -> u32_max(),
+    s -> match interner_get(unit_interner, spec_sym_str(spec, s)) { #none -> u32_max(), us -> us.raw },
+  };
+  sep_u32 = match sep { #none -> u32_max(), id -> id };
+  o1 = push_u32(push_u32(push_u32(out0.push(7), cap_u32), primary).push(repeat_tag), sep_u32);
+  fs = spec_item_facets(spec, facets_start, facets_len);
+  scan = loop i {
+    initial .endian = 0;
+    initial .len_sym = u32_max();
+    initial .tag_sym = u32_max();
+    initial .tags_start = 0;
+    initial .tags_len = 0;
+    initial .tags = tags0;
+    initial .ok = true;
+    while i < fs.len && ok;
+    (en2, ls2, ts2, tstart2, tlen2, tags2, ok2) = match fs[i] {
+      #endian(e) -> (match e { #big -> 1, #little -> 2 }, len_sym, tag_sym, tags_start, tags_len, tags, ok),
+      #length(sym) -> {
+        ls = match interner_get(unit_interner, spec_sym_str(spec, sym)) { #none -> u32_max(), us -> us.raw };
+        (endian, ls, tag_sym, tags_start, tags_len, tags, ok)
+      },
+      #tagged(tg) -> if tg.tags.len > 65535 || tags.len > u32_max() {
+        (endian, len_sym, tag_sym, tags_start, tags_len, tags, false)
+      } else {
+        ts = match interner_get(unit_interner, spec_sym_str(spec, tg.tag_field)) {
+          #none -> u32_max(),
+          us -> us.raw,
+        };
+        (endian, len_sym, ts, tags.len, tg.tags.len, tags.concat(tg.tags), ok)
+      },
+      _ -> (endian, len_sym, tag_sym, tags_start, tags_len, tags, ok),
+    };
+    endian' = en2;
+    len_sym' = ls2;
+    tag_sym' = ts2;
+    tags_start' = tstart2;
+    tags_len' = tlen2;
+    tags' = tags2;
+    ok' = ok2;
+  };
+  if !scan.ok { #none } else {
+    o2 = push_u16(
+      push_u32(push_u32(push_u32(o1.push(scan.endian), scan.len_sym), scan.tag_sym), scan.tags_start),
+      scan.tags_len,
+    );
+    (o2, scan.tags)
+  }
+}
+
+/// Encodes one `GExpr` node into `(out, children, tags)`.
+local encode_single_expr(
+  spec: UserGrammarSpec,
+  expr: GExpr,
+  rule_idx_by_name: Map(Utf8String, int),
+  unit_interner: StringInterner,
+  children: [int],
+  tags: [int],
+  out: [int],
+) -> ([int], [int], [int]) | #none = match expr {
+  #literal(s) -> if s.byte_len > 65535 { #none } else {
+    (push_str_bytes(push_u16(out.push(0), s.byte_len), s), children, tags)
+  },
+  #bytesLit(bs) -> if bs.len > 65535 { #none } else {
+    (push_u16(out.push(1), bs.len).concat(bs), children, tags)
+  },
+  #charClass(cc) -> {
+    tag = match cc { #alpha -> 0, #digit -> 1, #alnum -> 2, #space -> 3, #any -> 4 };
+    (out.push(2).push(tag), children, tags)
+  },
+  #scalar(sc) -> (out.push(3).push(encode_scalar(sc)), children, tags),
+  #ruleRef(sym) -> match rule_idx_by_name.get(spec_sym_str(spec, sym)) {
+    #notFound -> #none,
+    ridx -> (push_u32(out.push(4), ridx), children, tags),
+  },
+  #seq(sl) -> {
+    slice = spec_child_slice(spec, sl.start, sl.len);
+    if slice.len > 65535 || children.len > u32_max() { #none } else {
+      (push_u16(push_u32(out.push(5), children.len), slice.len), children.concat(slice), tags)
+    }
+  },
+  #choice(sl) -> {
+    slice = spec_child_slice(spec, sl.start, sl.len);
+    if slice.len > 65535 || children.len > u32_max() { #none } else {
+      (push_u16(push_u32(out.push(6), children.len), slice.len), children.concat(slice), tags)
+    }
+  },
+  #item(it) -> {
+    rtag = match it.repeat { #one -> 0, #zeroOrMore -> 1, #oneOrMore -> 2, #optional -> 3 };
+    match encode_item(
+      spec,
+      it.capture,
+      it.primary,
+      rtag,
+      it.sep,
+      it.facets_start,
+      it.facets_len,
+      unit_interner,
+      tags,
+      out,
+    ) {
+      #none -> #none,
+      pr -> (pr[0], children, pr[1]),
+    }
+  },
+};
+
+/// Encodes a verified `UserGrammarSpec` into a compact `ZUG1` bytecode blob mapping every captured field and
+/// `#syntaxError`/`pos`/`expected`/`#none` symbol to the unit's exact `SymId`s.
+///
+/// ## Params
+/// - [spec]: Parsed `UserGrammarSpec`.
+/// - [report]: Verified `GrammarVerifyReport`.
+/// - [unit_interner]: Unit `StringInterner`.
+/// - [meta_syms]: 4-tuple `(syntax_err_sym, pos_sym, expected_sym, none_sym)`.
+///
+/// ## Returns
+/// Encoded `ZUG1` byte array or `#none` on limit overflow.
+encode_zug1(
+  spec: UserGrammarSpec,
+  report: GrammarVerifyReport,
+  unit_interner: StringInterner,
+  meta_syms: (SymId, SymId, SymId, SymId),
+) -> [int] | #none {
+  (syntax_err_sym, pos_sym, expected_sym, none_sym) = meta_syms;
+  ridx_map = loop idx {
+    initial .m: Map(Utf8String, int) = Map();
+    while idx < spec.rules.len;
+    m' = match spec.rules[idx] { #outOfBounds -> m, r -> m.set(spec_sym_str(spec, r.name), idx) };
+  }.m;
+  mode_b = match report.mode { #text -> 0, #binary -> 1 };
+  o0 = push_u32(
+    push_u32(push_u32(push_u32([90, 85, 71, 49, mode_b], syntax_err_sym.raw), pos_sym.raw), expected_sym.raw),
+    none_sym.raw,
+  );
+  match encode_rules(spec, report, unit_interner, o0) {
+    #none -> #none,
+    o1 -> {
+      es = loop i {
+        initial .out = push_u32(o1, spec.exprs.len);
+        initial .children: [int] = [];
+        initial .tags: [int] = [];
+        initial .ok = spec.exprs.len <= u32_max();
+        while i < spec.exprs.len && ok;
+        match spec.exprs[i] {
+          #outOfBounds -> {
+            ok' = false;
+          },
+          ex -> match encode_single_expr(spec, ex, ridx_map, unit_interner, children, tags, out) {
+            #none -> {
+              ok' = false;
+            },
+            tr -> {
+              out' = tr[0];
+              children' = tr[1];
+              tags' = tr[2];
+            },
+          },
+        };
+      };
+      if !es.ok || es.children.len > u32_max() || es.tags.len > u32_max() { #none } else {
+        o2 = loop i {
+          initial .ob = push_u32(es.out, es.children.len);
+          while i < es.children.len;
+          ob' = push_u32(ob, es.children[i] else #outOfBounds -> 0);
+        }.ob;
+        loop i {
+          initial .ob = push_u32(o2, es.tags.len);
+          while i < es.tags.len;
+          ob' = push_i64(ob, es.tags[i] else #outOfBounds -> 0);
+        }.ob
+      }
+    },
+  }
+}

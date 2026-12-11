@@ -1,0 +1,128 @@
+//! Data structures and state records for bidirectional typed `?` hole analysis (`design/04-01 §1.1`,
+//! `design/04-07 §6.3`).
+//!
+//! Mirrors: crates/zed-check/src/typed_holes.rs
+
+import diag.repair.{RepairOption};
+
+import intern.interner.{SymId};
+
+import resolve.model.{DefId};
+
+import span.types.{Span};
+
+import syntax.ast.ids as ast_ids;
+
+import types.arena_node.{TypeId};
+
+/// Local alias for AST `TypeId`.
+local type AstTypeId = ast_ids.TypeId;
+
+/// Stable diagnostic code: typed `?` hole in expression or type position.
+E_TYPED_HOLE = "E_TYPED_HOLE";
+
+/// Deterministic upper bound on in-scope candidates stored per typed hole (`$O(n \log n)$` scaling).
+MAX_HOLE_CANDIDATES = 16;
+
+/// Distinguishes expression-position `?` holes from type-annotation `?` holes.
+///
+/// ## Variants
+/// - [#expr]: Expression hole `?`.
+/// - [#type]: Type-annotation hole `?`.
+type TypedHoleKind = #expr | #type;
+
+/// Returns the canonical lowercase string tag (`"expr"` or `"type"`).
+///
+/// ## Params
+/// - [kind]: Hole position classification.
+///
+/// ## Returns
+/// `"expr"` or `"type"`.
+typed_hole_kind_as_str(kind: TypedHoleKind) -> Utf8String = match kind { #expr -> "expr", #type -> "type" };
+
+/// One subtype-compatible in-scope binding suggested for an expression `?` hole.
+///
+/// ## Fields
+/// - [name]: Surface symbol name (`x` for variables/params, `f()` for zero-arg calls).
+/// - [ty]: Canonical printed type from `types.print`.
+/// - [replacement]: Exact surface Zed replacement expression for `?`.
+struct HoleCandidate { name: Utf8String, ty: Utf8String, replacement: Utf8String }
+
+/// Structured typed-hole record stored on `TypedUnit` for diagnostics, IDE hover, and `zedc query --holes`.
+///
+/// ## Fields
+/// - [span]: Source span of the `?` token.
+/// - [kind]: Expression or type position.
+/// - [enclosing_fn]: Enclosing function, method, or binding declaration name (empty when unnamed).
+/// - [expected_type]: Canonical printed expected (or inferred, for type holes) surface type.
+/// - [in_scope_candidates]: Sorted subtype-compatible in-scope candidates, capped at `MAX_HOLE_CANDIDATES`.
+/// - [repairs]: Machine-applicable verified surface repairs replacing `?`.
+struct TypedHoleRecord {
+  span: Span,
+  kind: TypedHoleKind,
+  enclosing_fn: Utf8String,
+  expected_type: Utf8String,
+  in_scope_candidates: [HoleCandidate],
+  repairs: [RepairOption],
+}
+
+/// One top-level non-prelude value binding or zero-arg function candidate in [TopHoleIndex].
+///
+/// ## Fields
+/// - [name]: Surface symbol name.
+/// - [def]: Definition handle.
+/// - [is_zero_arg_fn]: `true` when invoked as `name()`.
+/// - [ty]: Semantic candidate `TypeId`.
+struct TopCandidateEntry { name: Utf8String, def: DefId, is_zero_arg_fn: bool, ty: TypeId }
+
+/// Lazy carrier-bucketed index of top-level non-prelude bindings and zero-arg functions, built at most once
+/// per unit in `$O(N \log N)$` so every expression hole queries matching candidates in `$O(1)$`.
+///
+/// ## Fields
+/// - [built]: `true` once populated for the unit.
+/// - [by_carrier]: Per-carrier sorted candidate buckets (`CARRIER_COUNT` buckets).
+/// - [multi_carrier]: Multi-carrier union/any top-level candidates.
+struct TopHoleIndex { built: bool, by_carrier: [[TopCandidateEntry]], multi_carrier: [TopCandidateEntry] }
+
+/// Creates an empty unbuilt [TopHoleIndex].
+///
+/// ## Returns
+/// Default unbuilt [TopHoleIndex].
+top_hole_index_new() -> TopHoleIndex = TopHoleIndex(built: false, by_carrier: [], multi_carrier: []);
+
+/// Mutable typed-hole tracking state embedded inside `TypeEnv`.
+///
+/// ## Fields
+/// - [active_decl_name]: Active enclosing declaration symbol, if any.
+/// - [local_scope_stack]: Undo-tracked lexical `(SymId, DefId)` bindings in scope.
+/// - [top_hole_index]: Lazy carrier-bucketed top-level candidate index.
+/// - [bind_hole_types]: Pending block-local binding type holes keyed by `(file, start, end)`.
+/// - [records]: Collected [TypedHoleRecord] entries in discovery order.
+struct HoleEnvState {
+  active_decl_name: SymId | #none,
+  local_scope_stack: [(SymId, DefId)],
+  top_hole_index: TopHoleIndex,
+  bind_hole_types: Map((int, int, int), AstTypeId),
+  records: [TypedHoleRecord],
+}
+
+/// Creates a fresh empty [HoleEnvState].
+///
+/// ## Returns
+/// Default [HoleEnvState].
+hole_env_state_new() -> HoleEnvState = HoleEnvState(
+  active_decl_name: #none,
+  local_scope_stack: [],
+  top_hole_index: top_hole_index_new(),
+  bind_hole_types: Map(),
+  records: [],
+);
+
+/// Canonical map key for source span [sp].
+///
+/// ## Params
+/// - [sp]: Source span.
+///
+/// ## Returns
+/// Triple `(file.raw, start.raw, end.raw)`.
+hole_span_key(sp: Span) -> (int, int, int) = (sp.file.raw, sp.start.raw, sp.end.raw);

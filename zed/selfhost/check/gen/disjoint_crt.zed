@@ -122,7 +122,7 @@ local find_crt_match(
     #found(w) -> (cand_i, w),
     #none -> loop j {
       initial .f: (int, int) | #none = #none;
-      while j < limit && match f { #none -> true, _ -> false };
+      while j < limit && f is #none;
       if j != cand_i {
         el = left[j] else #outOfBounds -> dflt;
         if el.hi >= er.lo && !branch_paths_exclusive(el.path, er.path) {

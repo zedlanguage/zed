@@ -171,7 +171,7 @@ build_param_val(
   build_param_val_inner(ctx, table, p, is_f_ty, slot)
 }
 
-/// Applies local declaration precision annotations onto top of [st.vals].
+/// Applies local declaration precision annotations onto top of `st.vals`.
 ///
 /// ## Params
 /// - [ctx]: Transfer context.
@@ -349,7 +349,7 @@ finish_bind_local(
   (t3, st1)
 }
 
-/// Binds multiple destructured names to the top of [st.vals].
+/// Binds multiple destructured names to the top of `st.vals`.
 ///
 /// ## Params
 /// - [st]: Evaluator state.

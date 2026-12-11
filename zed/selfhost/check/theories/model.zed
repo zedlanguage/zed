@@ -395,7 +395,7 @@ struct ModelConformanceKey {
 /// - [key]: Model conformance cache key.
 ///
 /// ## Returns
-/// Canonical 32-byte BLAKE3 [Digest].
+/// Canonical 32-byte BLAKE3 `Digest`.
 model_conformance_key_digest(key: ModelConformanceKey) -> Digest = hasher_new(#cert)
   .write_str(MODEL_CONFORMANCE_KEY_TAG)
   .write_digest(key.model_impl_digest)

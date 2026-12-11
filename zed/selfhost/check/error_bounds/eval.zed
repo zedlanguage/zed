@@ -61,7 +61,7 @@ import num.rat.{
 
 import span.types.{Span};
 
-/// Evaluation output of [eval_dag] containing value intervals, errors, adjoints, and Taylor bounds.
+/// Evaluation output of `eval_dag` containing value intervals, errors, adjoints, and Taylor bounds.
 struct EvalSummary {
   vals: [BoundInterval],
   errs: [Rat],

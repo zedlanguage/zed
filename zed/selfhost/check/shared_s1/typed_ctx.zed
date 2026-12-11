@@ -190,6 +190,7 @@ resolved_record_field_pun(res: ResolvedUnitCtx, rec_eid: ExprId, idx: int) -> Re
 /// - [expr_types]: Map from `ExprId` to `TypeId`.
 /// - [def_types]: Map from `DefId.raw` to `TypeId`.
 /// - [selected_calls]: Map from call `ExprId` to selected callee `DefId`.
+/// - [indirect_call_arg_order]: Map from indirect call `ExprId` to parameter slot permutation.
 /// - [effects]: Unit external-effect and dead-branch table.
 /// - [diags]: Accumulated diagnostic bag.
 struct TypedUnitCtx {
@@ -197,6 +198,7 @@ struct TypedUnitCtx {
   expr_types: Map(int, TypeId),
   def_types: Map(int, TypeId),
   selected_calls: Map(int, DefId),
+  indirect_call_arg_order: Map(int, [int]),
   effects: EffectTable,
   diags: DiagBag,
 }
@@ -210,6 +212,7 @@ typed_unit_ctx_empty() -> TypedUnitCtx = TypedUnitCtx(
   expr_types: Map(),
   def_types: Map(),
   selected_calls: Map(),
+  indirect_call_arg_order: Map(),
   effects: effect_table_empty(),
   diags: diag_bag_new(),
 );

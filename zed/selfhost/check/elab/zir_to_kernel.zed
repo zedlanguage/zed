@@ -60,11 +60,21 @@ import check.elab.zir_to_kernel_ops.{
   zir_kernel_ctx_new,
 };
 
+/// Appends region handles [xs] onto [out0] in place (`RC=1` safe).
+local push_regions_zk(out0: [RegionId], xs: [RegionId]) -> [RegionId] = loop i {
+  initial .acc = out0;
+  while i < xs.len;
+  acc' = match xs[i] { #outOfBounds -> acc, r -> acc.push(r) };
+}.acc;
+
 /// Pushes child `RegionId`s owned by [kind] onto [out0].
 local push_child_regions(m: ZirModule, kind: NodeKind, out0: [RegionId]) -> [RegionId] = match kind {
   #lambda(body, _, _) -> out0.push(body),
   #theta(body) -> out0.push(body),
-  #gamma(brs) -> match zir_region_pool_slice(m, brs) { #none -> out0, #some(xs) -> out0 ++ xs },
+  #gamma(brs) -> match zir_region_pool_slice(m, brs) {
+    #none -> out0,
+    #some(xs) -> push_regions_zk(out0, xs),
+  },
   #elseHandle(body, arms, dflt) -> {
     o1 = out0.push(body);
     o2 = match zir_else_arms(m, arms) {
@@ -80,6 +90,29 @@ local push_child_regions(m: ZirModule, kind: NodeKind, out0: [RegionId]) -> [Reg
   _ -> out0,
 };
 
+/// Scans [nodes] of one ZIR region, pushing child regions onto [sk0] and direct callees onto [acc0].
+local scan_region_direct_callees(m: ZirModule, nodes: [int], sk0: [RegionId], acc0: [FuncId]) -> (
+  [RegionId],
+  [FuncId],
+) {
+  sub = loop i {
+    initial .sk = sk0;
+    initial .acc = acc0;
+    while i < nodes.len;
+    nid = nodes[i] else #outOfBounds -> -1;
+    (sk1, acc1) = match m.nodes[nid] {
+      #outOfBounds -> (sk, acc),
+      nd -> {
+        a_n = match nd.kind { #apply(#direct(fid)) -> acc.push(fid), _ -> acc };
+        (push_child_regions(m, nd.kind, sk), a_n)
+      },
+    };
+    sk' = sk1;
+    acc' = acc1;
+  };
+  (sub.sk, sub.acc)
+}
+
 /// Collects direct `#apply(#direct(callee))` targets reachable from [root_body] iteratively.
 local collect_func_direct_callees(m: ZirModule, root_body: RegionId) -> [FuncId] {
   er: [RegionId] = [];
@@ -90,24 +123,7 @@ local collect_func_direct_callees(m: ZirModule, root_body: RegionId) -> [FuncId]
     (rest, rid) = stack.pop() else #empty -> (er, -1);
     (s1, o1) = match m.regions[rid] {
       #outOfBounds -> (rest, out),
-      reg -> {
-        sub = loop i {
-          initial .sk = rest;
-          initial .acc = out;
-          while i < reg.nodes.len;
-          nid = reg.nodes[i] else #outOfBounds -> -1;
-          (sk1, acc1) = match m.nodes[nid] {
-            #outOfBounds -> (sk, acc),
-            nd -> {
-              a_n = match nd.kind { #apply(#direct(fid)) -> acc.push(fid), _ -> acc };
-              (push_child_regions(m, nd.kind, sk), a_n)
-            },
-          };
-          sk' = sk1;
-          acc' = acc1;
-        };
-        (sub.sk, sub.acc)
-      },
+      reg -> scan_region_direct_callees(m, reg.nodes, rest, out),
     };
     stack' = s1;
     out' = o1;

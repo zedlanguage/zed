@@ -1,0 +1,485 @@
+//! Step-level parser for `#chain(claims: [...], steps: [...])` and `#reflect("normalizer")` proof blocks
+//! (`design/04-06 §4.1–§4.2`).
+//!
+//! Mirrors: crates/zed-check/src/theories_wire/chain_steps.rs
+
+import check.theories.chain.{ChainDerivation};
+
+import check.theories.chain_step_law.{
+  ChainLinkKind,
+  ChainRelation,
+  ChainStep,
+  LinkLawRewrite,
+  LinkLawUse,
+  LinkReflectHint,
+  chain_relation_to_bin_op,
+  step_err,
+};
+
+import check.theories.error.{TheoryError};
+
+import check.theories.expr.{
+  TheoryExpr,
+  TheoryPath,
+  TheoryPathStep,
+  TheoryRewriteDir,
+  theory_binary,
+  theory_bool_lit,
+  theory_path_empty,
+};
+
+import check.theories.expr_subst.{expr_digest};
+
+import check.theories.model.{TheoryId};
+
+import check.theories.registry.{TheoryRegistry, theory_registry_lookup_by_name};
+
+import check.theories_wire.lower.{ast_expr_to_theory_expr};
+
+import check.theories_wire.types.{
+  extract_array_items,
+  extract_string_text,
+  extract_sym_or_string_sym,
+  find_arg,
+  find_named_arg,
+  unwrap_proof_tail,
+};
+
+import diag.text_util.{diag_int_dec};
+
+import intern.interner.{StringInterner, SymId, interner_get, interner_resolve};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{AstArena, arena_expr, arena_expr_span};
+
+import syntax.ast.expr_ops.{CallArg, RecordField};
+
+import syntax.ast.ids.{ExprId};
+
+/// Parsed `#reflect(...)` payload.
+///
+/// ## Fields
+/// - [normalizer]: Normalizer symbol.
+/// - [theory_name]: Optional explicit theory name.
+/// - [span]: Source span of `#reflect(...)`.
+struct ParsedReflectBlock { normalizer: SymId, theory_name: Utf8String | #none, span: Span }
+
+/// Parsed top-level proof block (`#chain(...)` or `#reflect(...)`).
+///
+/// ## Variants
+/// - [#chain]: Parsed `ChainDerivation`.
+/// - [#reflect]: Parsed [ParsedReflectBlock].
+type ParsedProofBlock = #chain(ChainDerivation) | #reflect(ParsedReflectBlock);
+
+/// Parses optional `rel:` atom argument on a `#chain` step.
+local parse_step_relation(ast: AstArena, args: [CallArg], interner: StringInterner) -> ChainRelation
+  | #none = match find_named_arg(args, interner, "rel") {
+  #none -> #none,
+  e -> match arena_expr(ast, e) {
+    #atom(s) -> match interner_resolve(interner, s) {
+      "eq" -> #eq,
+      "le" -> #le,
+      "lt" -> #lt,
+      "ge" -> #ge,
+      "gt" -> #gt,
+      "implies" -> #implies,
+      _ -> #none,
+    },
+    _ -> #none,
+  },
+};
+
+/// Parses optional `at: [#lhs, #arg0, ...]` subterm path argument on `#rewrite`.
+local parse_theory_path(
+  ast: AstArena,
+  eid: ExprId | #none,
+  interner: StringInterner,
+) -> TheoryPath = match eid {
+  #none -> theory_path_empty(),
+  e -> match extract_array_items(ast, e) {
+    #none -> theory_path_empty(),
+    items -> {
+      steps = loop i {
+        initial .out: [TheoryPathStep] = [];
+        while i < items.len;
+        it = items[i] else #outOfBounds -> -1;
+        out' = match arena_expr(ast, it) {
+          #atom(s) -> match interner_resolve(interner, s) {
+            "lhs" -> out.push(#binaryLhs),
+            "rhs" -> out.push(#binaryRhs),
+            "arg0" -> out.push(#callArg(0)),
+            "arg1" -> out.push(#callArg(1)),
+            "arg2" -> out.push(#callArg(2)),
+            "unary" -> out.push(#unaryArg),
+            _ -> out,
+          },
+          _ -> out,
+        };
+      }.out;
+      TheoryPath(steps:)
+    },
+  },
+};
+
+/// Parses `#use(rule, ...)` step justification.
+local parse_use_step(
+  ast: AstArena,
+  args: [CallArg],
+  idx: int,
+  zero_arity_ops: Set(int),
+  interner: StringInterner,
+  span: Span,
+) -> #ok(ChainLinkKind) | #err(TheoryError) = match find_arg(args, interner, "rule", 0) {
+  #none -> #err(step_err(idx, "`#use` requires a law name", span)),
+  re -> match extract_sym_or_string_sym(ast, re, interner) {
+    #none -> #err(step_err(idx, "`#use` law name not found in scope", span)),
+    law_name -> {
+      arr_opt: [ExprId] | #none = match find_named_arg(args, interner, "args") {
+        #none -> #none,
+        ae -> extract_array_items(ast, ae),
+      };
+      val_exprs: [ExprId] = match arr_opt {
+        #none -> loop i {
+          initial .vs: [ExprId] = [];
+          while i < args.len;
+          if i >= 1 {
+            a = args[i] else #outOfBounds -> CallArg(label: #none, value: #none, span:);
+            skip = match a.label {
+              #none -> false,
+              s -> match interner_resolve(interner, s) { #none -> false, l -> l == "rel" || l == "rule" },
+            };
+            if !skip {
+              vs' = match a.value { #none -> vs, v -> vs.push(v) };
+            };
+          };
+        }.vs,
+        xs -> xs,
+      };
+      low = loop i {
+        initial .inst: [TheoryExpr] = [];
+        initial .err: TheoryError | #none = #none;
+        while i < val_exprs.len && match err { #none -> true, _ -> false };
+        ve = val_exprs[i] else #outOfBounds -> -1;
+        match ast_expr_to_theory_expr(ast, ve, zero_arity_ops, interner) {
+          #none -> {
+            err' = step_err(idx, "invalid `#use` arg", span);
+          },
+          te -> {
+            inst' = inst.push(te);
+          },
+        };
+      };
+      match low.err { #none -> #ok(#lawUse(LinkLawUse(law_name:, args: low.inst))), e -> #err(e) }
+    },
+  },
+};
+
+/// Parses `#rewrite(rule, dir:, rhs:, at:, bindings:)` step justification.
+local parse_rewrite_step(
+  ast: AstArena,
+  args: [CallArg],
+  idx: int,
+  zero_arity_ops: Set(int),
+  interner: StringInterner,
+  span: Span,
+) -> #ok(ChainLinkKind) | #err(TheoryError) = match find_arg(args, interner, "rule", 0) {
+  #none -> #err(step_err(idx, "`#rewrite` requires a law name", span)),
+  re -> match extract_sym_or_string_sym(ast, re, interner) {
+    #none -> #err(step_err(idx, "`#rewrite` law name not found in scope", span)),
+    law_name -> {
+      direction: TheoryRewriteDir = match find_named_arg(args, interner, "dir") {
+        #none -> #leftToRight,
+        de -> match arena_expr(ast, de) {
+          #atom(s) -> if (interner_resolve(interner, s) else #none -> "") == "rtl" { #rightToLeft } else {
+            #leftToRight
+          },
+          _ -> #leftToRight,
+        },
+      };
+      rewrite_rhs = match find_named_arg(args, interner, "rhs") {
+        #none -> false,
+        re2 -> match arena_expr(ast, re2) { #bool(true) -> true, _ -> false },
+      };
+      at = parse_theory_path(ast, find_named_arg(args, interner, "at"), interner);
+      bindings: [(SymId, TheoryExpr)] = match find_named_arg(args, interner, "bindings") {
+        #none -> [],
+        be -> match arena_expr(ast, be) {
+          #record(fields) -> loop i {
+            initial .bs: [(SymId, TheoryExpr)] = [];
+            while i < fields.len;
+            f = fields[i] else #outOfBounds -> RecordField(name: SymId(raw: -1), value: #none, span:);
+            bs' = match f.value {
+              #none -> bs,
+              v -> match ast_expr_to_theory_expr(ast, v, zero_arity_ops, interner) {
+                #none -> bs,
+                te -> bs.push((f.name, te)),
+              },
+            };
+          }.bs,
+          _ -> [],
+        },
+      };
+      #ok(#lawRewrite(LinkLawRewrite(law_name:, direction:, at:, rewrite_rhs:, bindings:)))
+    },
+  },
+};
+
+/// Parses `#reflect(normalizer)` step justification inside a `#chain`.
+local parse_reflect_step(
+  ast: AstArena,
+  args: [CallArg],
+  idx: int,
+  relation: ChainRelation,
+  lhs: TheoryExpr | #none,
+  rhs: TheoryExpr | #none,
+  interner: StringInterner,
+  span: Span,
+) -> #ok(ChainLinkKind) | #err(TheoryError) = match find_arg(args, interner, "normalizer", 0) {
+  #none -> #err(step_err(idx, "`#reflect` step requires a normalizer name", span)),
+  ne -> match extract_sym_or_string_sym(ast, ne, interner) {
+    #none -> #err(step_err(idx, "`#reflect` normalizer not found", span)),
+    normalizer -> match lhs {
+      #none -> #err(step_err(idx, "`#reflect` step missing endpoint claims", span)),
+      l -> match rhs {
+        #none -> #err(step_err(idx, "`#reflect` step missing endpoint claims", span)),
+        r -> {
+          link_expr = theory_binary(chain_relation_to_bin_op(relation), l, r);
+          #ok(#reflectHint(LinkReflectHint(normalizer:, formula_digest: expr_digest(link_expr, interner))))
+        },
+      },
+    },
+  },
+};
+
+/// Parses a single `#chain` step expression [eid].
+local parse_chain_step(
+  ast: AstArena,
+  eid: ExprId,
+  idx: int,
+  lhs: TheoryExpr | #none,
+  rhs: TheoryExpr | #none,
+  zero_arity_ops: Set(int),
+  interner: StringInterner,
+) -> #ok(ChainStep) | #err(TheoryError) {
+  span = match arena_expr_span(ast, eid) { #none -> span_synthetic(), s -> s };
+  match arena_expr(ast, eid) {
+    #atom(tag) -> match interner_resolve(interner, tag) {
+      "refl" -> #ok(ChainStep(relation: #eq, justification: #reflexivity, span:)),
+      "hyp" -> #ok(ChainStep(relation: #eq, justification: #hypothesis, span:)),
+      "sym" -> #ok(ChainStep(relation: #eq, justification: #symmetryHyp, span:)),
+      other -> {
+        nm = match other { #none -> "_", s -> s };
+        #err(step_err(idx, "unknown bare `#chain` step `#" ++ nm ++ "`", span))
+      },
+    },
+    #call(c) -> match arena_expr(ast, c.callee) {
+      #atom(tag) -> {
+        rel = match parse_step_relation(ast, c.args, interner) { #none -> #eq, r -> r };
+        jres: #ok(ChainLinkKind) | #err(TheoryError) = match interner_resolve(interner, tag) {
+          "refl" -> #ok(#reflexivity),
+          "hyp" -> #ok(#hypothesis),
+          "sym" -> #ok(#symmetryHyp),
+          "use" -> parse_use_step(ast, c.args, idx, zero_arity_ops, interner, span),
+          "rewrite" -> parse_rewrite_step(ast, c.args, idx, zero_arity_ops, interner, span),
+          "reflect" -> parse_reflect_step(ast, c.args, idx, rel, lhs, rhs, interner, span),
+          "assume" -> {
+            why = match find_arg(c.args, interner, "why", 0) {
+              #none -> "",
+              we -> match extract_string_text(ast, we, interner) { #none -> "", s -> s },
+            };
+            #ok(#assume(why))
+          },
+          other -> {
+            nm = match other { #none -> "_", s -> s };
+            #err(step_err(idx, "unknown `#chain` step `#" ++ nm ++ "`", span))
+          },
+        };
+        match jres {
+          #err(e) -> #err(e),
+          #ok(justification) -> #ok(ChainStep(relation: rel, justification:, span:)),
+        }
+      },
+      _ -> #err(step_err(idx, "`#chain` step callee must be an atom", span)),
+    },
+    _ -> #err(step_err(idx, "`#chain` step must be a proof atom constructor", span)),
+  }
+}
+
+/// Parses claims, hypotheses, and steps of `#chain(...)` given already-resolved [theory] handle.
+local parse_chain_body(
+  ast: AstArena,
+  args: [CallArg],
+  theory: TheoryId | #none,
+  claim_exprs: [ExprId],
+  step_exprs: [ExprId],
+  zero_arity_ops: Set(int),
+  interner: StringInterner,
+  span: Span,
+) -> #ok(ChainDerivation) | #err(TheoryError) {
+  cl = loop idx {
+    initial .cs: [TheoryExpr] = [];
+    initial .err: TheoryError | #none = #none;
+    while idx < claim_exprs.len && match err { #none -> true, _ -> false };
+    ce = claim_exprs[idx] else #outOfBounds -> -1;
+    match ast_expr_to_theory_expr(ast, ce, zero_arity_ops, interner) {
+      #none -> {
+        sp = match arena_expr_span(ast, ce) { #none -> span, s -> s };
+        err' = step_err(idx, "cannot lower `#chain` claim #" ++ diag_int_dec(idx), sp);
+      },
+      te -> {
+        cs' = cs.push(te);
+      },
+    };
+  };
+  match cl.err {
+    #none -> {
+      hyps: [TheoryExpr] = match find_named_arg(args, interner, "hyps") {
+        #none -> [],
+        he -> match extract_array_items(ast, he) {
+          #none -> [],
+          items -> loop i {
+            initial .hs: [TheoryExpr] = [];
+            while i < items.len;
+            it = items[i] else #outOfBounds -> -1;
+            hs' = match ast_expr_to_theory_expr(ast, it, zero_arity_ops, interner) {
+              #none -> hs,
+              te -> hs.push(te),
+            };
+          }.hs,
+        },
+      };
+      sp_res = loop idx {
+        initial .steps: [ChainStep] = [];
+        initial .err: TheoryError | #none = #none;
+        while idx < step_exprs.len && match err { #none -> true, _ -> false };
+        se = step_exprs[idx] else #outOfBounds -> -1;
+        l: TheoryExpr | #none = if idx < cl.cs.len then (cl.cs[idx]
+          else #outOfBounds -> theory_bool_lit(false)) else #none;
+        r: TheoryExpr | #none = if idx + 1 < cl.cs.len then (cl.cs[idx + 1]
+          else #outOfBounds -> theory_bool_lit(false)) else #none;
+        match parse_chain_step(ast, se, idx, l, r, zero_arity_ops, interner) {
+          #err(e) -> {
+            err' = e;
+          },
+          #ok(st) -> {
+            steps' = steps.push(st);
+          },
+        };
+      };
+      match sp_res.err {
+        #none -> #ok(ChainDerivation(theory:, hypotheses: hyps, claims: cl.cs, steps: sp_res.steps, span:)),
+        e -> #err(e),
+      }
+    },
+    e -> #err(e),
+  }
+}
+
+/// Parses `#chain(claims: [...], steps: [...])` arguments.
+local parse_chain_call(
+  ast: AstArena,
+  args: [CallArg],
+  registry: TheoryRegistry,
+  zero_arity_ops: Set(int),
+  interner: StringInterner,
+  span: Span,
+) -> #ok(ChainDerivation) | #err(TheoryError) {
+  t_res: #ok(TheoryId | #none) | #err(TheoryError) = match find_named_arg(args, interner, "theory") {
+    #none -> #ok(#none),
+    te -> match extract_string_text(ast, te, interner) {
+      #none -> #ok(#none),
+      tname -> match interner_get(interner, tname) {
+        #none -> #err(step_err(0, "`#chain` references unregistered theory `" ++ tname ++ "`", span)),
+        sym -> match theory_registry_lookup_by_name(registry, sym) {
+          #none -> #err(step_err(0, "`#chain` references unregistered theory `" ++ tname ++ "`", span)),
+          tid -> #ok(tid),
+        },
+      },
+    },
+  };
+  match t_res {
+    #err(e) -> #err(e),
+    #ok(theory) -> match find_arg(args, interner, "claims", 0) {
+      #none -> #err(step_err(0, "`#chain` requires `claims: [...]`", span)),
+      ceid -> match find_arg(args, interner, "steps", 1) {
+        #none -> #err(step_err(0, "`#chain` requires `steps: [...]`", span)),
+        seid -> match extract_array_items(ast, ceid) {
+          #none -> #err(step_err(0, "`#chain` `claims` must be an array literal", span)),
+          claim_exprs -> match extract_array_items(ast, seid) {
+            #none -> #err(step_err(0, "`#chain` `steps` must be an array literal", span)),
+            step_exprs -> parse_chain_body(
+              ast,
+              args,
+              theory,
+              claim_exprs,
+              step_exprs,
+              zero_arity_ops,
+              interner,
+              span,
+            ),
+          },
+        },
+      },
+    },
+  }
+}
+
+/// Parses `#reflect(normalizer, theory: ...)` proof block arguments.
+local parse_reflect_call(ast: AstArena, args: [CallArg], interner: StringInterner, span: Span) -> #ok(
+  ParsedProofBlock,
+)
+  | #err(TheoryError) = match find_arg(args, interner, "normalizer", 0) {
+  #none -> #err(step_err(0, "`#reflect` requires a normalizer name argument", span)),
+  ne -> match extract_sym_or_string_sym(ast, ne, interner) {
+    #none -> #err(step_err(0, "`#reflect` normalizer must be an identifier or string", span)),
+    normalizer -> {
+      theory_name: Utf8String | #none = match find_named_arg(args, interner, "theory") {
+        #none -> #none,
+        te -> extract_string_text(ast, te, interner),
+      };
+      #ok(#reflect(ParsedReflectBlock(normalizer:, theory_name:, span:)))
+    },
+  },
+};
+
+/// Parses a surface `#chain(...)` or `#reflect(...)` proof block rooted at [root].
+///
+/// ## Params
+/// - [ast]: Parsed `AstArena`.
+/// - [root]: Proof block expression handle.
+/// - [registry]: Registered `TheoryRegistry`.
+/// - [zero_arity_ops]: Set of 0-arity theory constant `SymId.raw` handles.
+/// - [interner]: Shared `StringInterner`.
+///
+/// ## Returns
+/// `#ok(ParsedProofBlock | #none)` or `#err(TheoryError)`.
+parse_proof_block(
+  ast: AstArena,
+  root: ExprId,
+  registry: TheoryRegistry,
+  zero_arity_ops: Set(int),
+  interner: StringInterner,
+) -> #ok(ParsedProofBlock | #none) | #err(TheoryError) = match unwrap_proof_tail(ast, root) {
+  #none -> #ok(#none),
+  target -> {
+    span = match arena_expr_span(ast, target) { #none -> span_synthetic(), s -> s };
+    match arena_expr(ast, target) {
+      #call(c) -> match arena_expr(ast, c.callee) {
+        #atom(tag) -> match interner_resolve(interner, tag) {
+          "chain" -> match parse_chain_call(ast, c.args, registry, zero_arity_ops, interner, span) {
+            #err(e) -> #err(e),
+            #ok(derivation) -> #ok(#chain(derivation)),
+          },
+          "reflect" -> match parse_reflect_call(ast, c.args, interner, span) {
+            #err(e) -> #err(e),
+            #ok(pb) -> #ok(pb),
+          },
+          _ -> #ok(#none),
+        },
+        _ -> #ok(#none),
+      },
+      _ -> #ok(#none),
+    }
+  },
+};

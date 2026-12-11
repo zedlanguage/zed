@@ -24,7 +24,7 @@ import syntax.ast.expr_ops.{ElseArm, MatchArm};
 
 import syntax.ast.ids.{ExprId};
 
-/// Schedules `if`, `match`, or `else` live branches onto [st.stack].
+/// Schedules `if`, `match`, or `else` live branches onto `st.stack`.
 ///
 /// ## Params
 /// - [dead]: Dead branch table.
@@ -98,7 +98,7 @@ local sched_q_ctrl(dead: DeadBranchTable, st: QWalkState, expr: Expr) -> QWalkSt
   _ -> st,
 };
 
-/// Schedules one AST expression [eid] onto [st.stack], excluding dead branches per [dead].
+/// Schedules one AST expression [eid] onto `st.stack`, excluding dead branches per [dead].
 ///
 /// ## Params
 /// - [ctx]: Walk context.

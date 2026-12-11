@@ -3,7 +3,13 @@
 //!
 //! Mirrors: crates/zed-check/src/block_check/prepass.rs
 
-import check.block_check.ast_kids.{push_indexed_exprs, push_non_block_exprs, push_stmt_exprs, unwrap_decl_id};
+import check.block_check.ast_kids.{
+  push_exprs,
+  push_indexed_exprs,
+  push_non_block_exprs,
+  push_stmt_exprs,
+  unwrap_decl_id,
+};
 
 import check.block_check.dot_assign.{stmt_exposes_for_prepass, stmt_non_log_expr, unwrap_annotated};
 
@@ -83,13 +89,15 @@ local step_decl_candidate(
       idx1 = match rv_decl_def(resolved, did) {
         #none -> idx,
         d -> {
-          ci = idx.candidates.len;
-          prev = idx.method_defs_by_name.get(m.name.raw) else #notFound -> ei;
-          idx with {
-            candidates = idx.candidates.push((d, m.body)),
-            def_to_idx = idx.def_to_idx.set(d.raw, ci),
-            method_defs_by_name = idx.method_defs_by_name.set(m.name.raw, prev.push(ci)),
-          }
+          { candidates, def_to_idx, method_defs_by_name } = idx;
+          ci = candidates.len;
+          prev = method_defs_by_name.get(m.name.raw) else #notFound -> ei;
+          md1 = method_defs_by_name.set(m.name.raw, ei);
+          PrepassIndex(
+            candidates: candidates.push((d, m.body)),
+            def_to_idx: def_to_idx.set(d.raw, ci),
+            method_defs_by_name: md1.set(m.name.raw, prev.push(ci)),
+          )
         },
       };
       (idx1, push_param_defaults(m.params, ework).push(m.body))
@@ -97,7 +105,7 @@ local step_decl_candidate(
     #bind(b) -> (idx, ework.push(b.value)),
     #expr(e) -> (idx, ework.push(e)),
     #indexedDef(ix) -> (idx, push_indexed_exprs(ix.keys, ix.value, ix.boundaries, ework)),
-    #push(p) -> (idx, ework.push(p.value).concat(p.target.keys)),
+    #push(p) -> (idx, push_exprs(ework.push(p.value), p.target.keys)),
     _ -> (idx, ework),
   }
 }

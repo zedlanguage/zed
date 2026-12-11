@@ -49,7 +49,7 @@ struct BlockScan {
 /// - [ty]: Resulting block `TypeId`.
 struct UniformBlockOut { env: CheckEnv, tbl: BlockTable, ty: TypeId }
 
-/// Sorts `(SymId, TypeId)` record fields by `(resolved_name, sym.raw)` in `$O(n \log n)$`.
+/// Sorts `(SymId, TypeId)` record fields by `(resolved_name, sym.raw)` in `$O(n \log n)$` (`RC=1` safe).
 local sort_exposed_fields(interner: StringInterner, fields: [(SymId, TypeId)], def_ty: TypeId) -> [(
   SymId,
   TypeId,
@@ -63,38 +63,33 @@ local sort_exposed_fields(interner: StringInterner, fields: [(SymId, TypeId)], d
       while width < n;
       nxt = loop {
         initial start = 0;
+        initial i = 0;
+        initial j = min(width, n);
         initial .out: [(SymId, TypeId)] = [];
-        while start < n;
+        while out.len < n;
         mid = min(start + width, n);
         end = min(start + width * 2, n);
-        merged = loop {
-          initial i = start;
-          initial j = mid;
-          initial .acc = out;
-          while i < mid || j < end;
-          if i >= mid {
-            acc' = acc.push(cur[j] else #outOfBounds -> def_p);
-            j' = j + 1;
-          } else if j >= end {
-            acc' = acc.push(cur[i] else #outOfBounds -> def_p);
-            i' = i + 1;
-          } else {
-            (sa, ta) = cur[i] else #outOfBounds -> def_p;
-            (sb, tb) = cur[j] else #outOfBounds -> def_p;
-            na = match interner_resolve(interner, sa) { #none -> "", s -> s };
-            nb = match interner_resolve(interner, sb) { #none -> "", s -> s };
-            c = str_cmp_bytes(na, nb);
-            if if c != 0 then c > 0 else sa.raw > sb.raw {
-              acc' = acc.push((sb, tb));
-              j' = j + 1;
-            } else {
-              acc' = acc.push((sa, ta));
-              i' = i + 1;
-            };
-          };
-        }.acc;
-        out' = merged;
-        start' = end;
+        take_j = if i >= mid { true } else if j >= end { false } else {
+          (sa, _) = cur[i] else #outOfBounds -> def_p;
+          (sb, _) = cur[j] else #outOfBounds -> def_p;
+          na = match interner_resolve(interner, sa) { #none -> "", s -> s };
+          nb = match interner_resolve(interner, sb) { #none -> "", s -> s };
+          c = str_cmp_bytes(na, nb);
+          if c != 0 then c > 0 else sa.raw > sb.raw
+        };
+        out' = out.push(
+          if take_j then (cur[j] else #outOfBounds -> def_p) else (cur[i] else #outOfBounds -> def_p),
+        );
+        ni = if take_j then i else i + 1;
+        nj = if take_j then j + 1 else j;
+        if ni >= mid && nj >= end {
+          start' = end;
+          i' = end;
+          j' = min(end + width, n);
+        } else {
+          i' = ni;
+          j' = nj;
+        };
       }.out;
       cur' = nxt;
       width' = width * 2;
@@ -181,7 +176,10 @@ local classify_bare_only_block(
           _ -> false,
         };
         if is_ctl {
-          match block_table_form(tbl, sub) { #exposedRecord(fs) -> #exposedRecord(fs), _ -> #none }
+          match block_table_form(tbl, sub) {
+            #exposedRecord(fs) -> #exposedRecord(fs),
+            (#empty | #bareExpr | #maskedBareExpr | #none) -> #none,
+          }
         } else { #none }
       },
     };

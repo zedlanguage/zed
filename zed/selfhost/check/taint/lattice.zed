@@ -50,7 +50,7 @@ taint_lattice_format_set(lat: TaintLattice, set: TaintSet) -> Utf8String {
 /// - [set]: Taint set.
 ///
 /// ## Returns
-/// Updated [Hasher].
+/// Updated `Hasher`.
 taint_lattice_write_canonical_set(lat: TaintLattice, h: Hasher, set: TaintSet) -> Hasher {
   names = taint_lattice_minimal_upper_names(lat, set);
   h0 = h.write_u64(names.len);
@@ -63,7 +63,7 @@ taint_lattice_write_canonical_set(lat: TaintLattice, h: Hasher, set: TaintSet) -
   if lat.overflowed && taint_set_eq(set, taint_set_top()) { h1.write_str("<overflow>") } else { h1 }
 }
 
-/// Builds the prelude 2-element [FiniteLattice] (`#clean < #untrusted`).
+/// Builds the prelude 2-element `FiniteLattice` (`#clean < #untrusted`).
 ///
 /// ## Returns
 /// Prelude taint `FiniteLattice`.

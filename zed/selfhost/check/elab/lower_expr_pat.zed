@@ -27,7 +27,7 @@ import check.elab.lower_expr_pat_pred.{
   emit_zir_range_pat_pred,
 };
 
-import check.elab.lower_expr_step.{ZirLowerer, zir_emit_const, zir_emit_prim};
+import check.elab.lower_expr_step.{ZirLowerer, drain_vals, zir_emit_const, zir_emit_prim};
 
 import check.elab.pat_ty.{pat_list_elem_ty, pat_record_field_ty, pat_tuple_elem_ty};
 
@@ -279,14 +279,13 @@ local enter_list_pat_pred(
   }
 }
 
-/// Folds the top [cnt] predicate values with `#and` (when [is_and]) or `#or`.
+/// Folds the top [cnt] predicate values with `#and` (when [is_and]) or `#or` (`O(cnt)`, `RC=1` safe).
 local fold_pred_stack(ctx: ZirLowerer, preds: [ValueId], cnt: int, is_and: bool, span: Span) -> (
   ZirLowerer,
   [ValueId],
 ) {
   if cnt <= 1 { (ctx, preds) } else {
-    start = if cnt >= preds.len then 0 else preds.len - cnt;
-    slice = preds.slice(start, preds.len);
+    (prest, slice) = drain_vals(preds, cnt);
     base = slice[0] else #outOfBounds -> 0;
     st = loop i {
       initial .c = ctx;
@@ -299,6 +298,6 @@ local fold_pred_stack(ctx: ZirLowerer, preds: [ValueId], cnt: int, is_and: bool,
       c' = c1;
       acc' = joined;
     };
-    (st.c, preds.slice(0, start).push(st.acc))
+    (st.c, prest.push(st.acc))
   }
 }

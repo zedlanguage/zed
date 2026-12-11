@@ -4,10 +4,13 @@
 
 import check.ffi.diag.{FfiDetailInfo, FfiMissingLostInfo, FfiSecretLeakInfo, FfiViolation};
 
-import check.ffi.unit_fields.{UnitAuditState};
+import check.ffi.represent_agg.{align_up_checked};
+
+import check.ffi.unit_fields.{UnitAuditState, collect_struct_deps};
 
 import check.ffi.unit_helpers.{
   AstLayoutCtx,
+  ParsedStructAnnots,
   ast_type_c_layout,
   ast_type_has_atom,
   ast_type_has_secret_iter,
@@ -18,17 +21,223 @@ import check.ffi.unit_helpers.{
 
 import diag.text_util.{diag_int_dec};
 
-import intern.interner.{StringInterner, interner_resolve};
+import intern.interner.{StringInterner, SymId, interner_resolve};
 
-import span.types.{Span};
+import span.types.{Span, span_synthetic};
 
 import syntax.ast.{AstArena, arena_decl, arena_decl_span, arena_ty, arena_type_span};
 
 import syntax.ast.decl_annot.{Annot};
 
+import syntax.ast.decl_item.{StructField};
+
 import syntax.ast.ty_pat.{ArrowParam};
 
 import syntax.ast.ids.{DeclId};
+
+/// Solves C11 `(size, align)` of a plain (non-`@foreign`) struct for `@export("c")` parameter/return audit.
+local try_solve_plain_c_struct(
+  ast: AstArena,
+  it: StringInterner,
+  st: UnitAuditState,
+  fields: [StructField],
+  span: Span,
+) -> (int, int) | #none {
+  lctx = AstLayoutCtx(
+    ast:,
+    target: st.target,
+    struct_layouts: st.export_struct_metrics,
+    opaque_structs: st.opaque_structs,
+    interner: it,
+    allow_lost_atom: false,
+    allow_isolate_atoms: false,
+    allow_arena_mode: false,
+  );
+  res = loop i {
+    initial .off = 0;
+    initial .al = 1;
+    initial .ok = true;
+    while i < fields.len && ok;
+    (o2, a2, ok2) = match fields[i] {
+      #outOfBounds -> (off, al, false),
+      #typed(tf) -> match ast_type_c_layout(lctx, tf.ty, "struct field", span) {
+        #err(_) -> (off, al, false),
+        #ok(sa) -> {
+          eff_al = if sa[1] > 1 then sa[1] else 1;
+          match align_up_checked(off, eff_al) {
+            #none -> (off, al, false),
+            ao -> (ao + sa[0], if eff_al > al then eff_al else al, true),
+          }
+        },
+      },
+      _ -> (off, al, false),
+    };
+    off' = o2;
+    al' = a2;
+    ok' = ok2;
+  };
+  if !res.ok { #none } else {
+    match align_up_checked(res.off, res.al) { #none -> #none, tot -> (tot, res.al) }
+  }
+}
+
+/// Collects non-`@foreign`, non-opaque struct declarations eligible for `@export("c")` layout solving.
+local collect_plain_export_structs(ast: AstArena, st: UnitAuditState, top_decls: [DeclId]) -> [(
+  SymId,
+  [StructField],
+  Span,
+)] = loop i {
+  initial .ps: [(SymId, [StructField], Span)] = [];
+  while i < top_decls.len;
+  cur = loop {
+    initial .c = top_decls[i] else #outOfBounds -> -1;
+    initial done = false;
+    while !done;
+    match arena_decl(ast, c) {
+      #annotated(a) -> {
+        c' = a.decl;
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  }.c;
+  ps' = match arena_decl(ast, cur) {
+    #struct(sd) -> if !st.export_struct_metrics.contains(sd.name.raw)
+      && !st.opaque_structs.contains(sd.name.raw)
+      && sd.fields.len > 0 {
+      sp = match arena_decl_span(ast, cur) { #none -> span_synthetic(), s -> s };
+      ps.push((sd.name, sd.fields, sp))
+    } else { ps },
+    _ -> ps,
+  };
+}.ps;
+
+/// Builds `(dependents, in_deg)` graph over plain struct declarations.
+local build_plain_struct_graph(ast: AstArena, plain: [(SymId, [StructField], Span)]) -> ([[int]], [int]) {
+  idx_of = loop i {
+    initial .m: Map(int, int) = Map();
+    while i < plain.len;
+    m' = match plain[i] { #outOfBounds -> m, row -> m.set(row[0].raw, i) };
+  }.m;
+  empty_a = ParsedStructAnnots(
+    is_foreign: false,
+    pack: #none,
+    min_align: #none,
+    erased_fields: Map(),
+    has_layout_hint: false,
+    has_wire_layout: false,
+  );
+  empty_ints: [int] = [];
+  init_deps = loop _i {
+    initial .xs: [[int]] = [];
+    while _i < plain.len;
+    xs' = xs.push(empty_ints);
+  }.xs;
+  init_deg = loop _i {
+    initial .xs: [int] = [];
+    while _i < plain.len;
+    xs' = xs.push(0);
+  }.xs;
+  g = loop idx {
+    initial .deps = init_deps;
+    initial .deg = init_deg;
+    while idx < plain.len;
+    (dp2, dg2) = match plain[idx] {
+      #outOfBounds -> (deps, deg),
+      row -> {
+        ks = collect_struct_deps(ast, row[1], empty_a, idx_of).keys();
+        d1 = deg.set(idx, ks.len) else #outOfBounds -> deg;
+        dp1 = loop j {
+          initial .d = deps;
+          while j < ks.len;
+          dep = ks[j] else #outOfBounds -> -1;
+          d' = if dep >= 0 && dep < d.len {
+            cur_v = d[dep] else #outOfBounds -> empty_ints;
+            d.set(dep, cur_v.push(idx)) else #outOfBounds -> d
+          } else { d };
+        }.d;
+        (dp1, d1)
+      },
+    };
+    deps' = dp2;
+    deg' = dg2;
+  };
+  (g.deps, g.deg)
+}
+
+/// Populates `st.export_struct_metrics` with `@foreign` structs plus plain C-layout structs in topological
+/// order.
+populate_export_plain_structs(
+  ast: AstArena,
+  it: StringInterner,
+  st0: UnitAuditState,
+  top_decls: [DeclId],
+) -> UnitAuditState {
+  st1 = st0 with { export_struct_metrics = st0.struct_metrics };
+  plain = collect_plain_export_structs(ast, st1, top_decls);
+  if plain.len == 0 { st1 } else {
+    (deps, deg0) = build_plain_struct_graph(ast, plain);
+    empty_ints: [int] = [];
+    q0 = loop i {
+      initial .q: [int] = [];
+      while i < deg0.len;
+      q' = if (deg0[i] else #outOfBounds -> 1) == 0 then q.push(i) else q;
+    }.q;
+    loop {
+      initial .st = st1;
+      initial q = q0;
+      initial head = 0;
+      initial deg = deg0;
+      while head < q.len;
+      idx = q[head] else #outOfBounds -> -1;
+      head' = head + 1;
+      st' = match plain[idx] {
+        #outOfBounds -> st,
+        row -> match try_solve_plain_c_struct(ast, it, st, row[1], row[2]) {
+          #none -> st,
+          m -> st with { export_struct_metrics = st.export_struct_metrics.set(row[0].raw, m) },
+        },
+      };
+      nexts = deps[idx] else #outOfBounds -> empty_ints;
+      upd = loop j {
+        initial .dg = deg;
+        initial .qq = q;
+        while j < nexts.len;
+        nx = nexts[j] else #outOfBounds -> -1;
+        if nx >= 0 && nx < dg.len {
+          nv = (dg[nx] else #outOfBounds -> 1) - 1;
+          dg' = dg.set(nx, if nv > 0 then nv else 0) else #outOfBounds -> dg;
+          qq' = if nv == 0 then qq.push(nx) else qq;
+        };
+      };
+      deg' = upd.dg;
+      q' = upd.qq;
+    }.st
+  }
+}
+
+/// Returns `true` when `@foreign(...)` carries exclusively effect-metadata named flags.
+local is_effect_only_foreign_annot(annot: Annot, it: StringInterner) -> bool = annot.args.len > 0
+  && loop i {
+    initial .ok = true;
+    while i < annot.args.len && ok;
+    ok' = match annot.args[i] {
+      #outOfBounds -> false,
+      arg -> match arg.label {
+        #none -> false,
+        s -> match interner_resolve(it, s) {
+          "pure" -> true,
+          "readOnly" -> true,
+          "readsExternal" -> true,
+          "writesExternal" -> true,
+          "orderIndependent" -> true,
+          "commutes" -> true,
+          _ -> false,
+        },
+      },
+    };
+  }.ok;
 
 /// Audits `@foreign` arrow parameters, returning `(touches_handle, updated_violations)`.
 local audit_foreign_params(
@@ -49,6 +258,8 @@ local audit_foreign_params(
     opaque_structs: st.opaque_structs,
     interner: it,
     allow_lost_atom: false,
+    allow_isolate_atoms: false,
+    allow_arena_mode: false,
   );
   p_res = loop i {
     initial .vs = v2;
@@ -93,62 +304,66 @@ audit_foreign_decl(
   inner_id: DeclId,
   is_cryptosafe: bool,
   is_declassified: bool,
-) -> UnitAuditState = match arena_decl(ast, inner_id) {
-  #signature(sig) -> {
-    fn_name = match interner_resolve(it, sig.name) { #none -> "foreign_fn", s -> s };
-    before = st.violations.len;
-    lib = match extract_string_arg(ast, annot.args, 0, it) { #none -> "", s -> s };
-    sym = match extract_string_arg(ast, annot.args, 1, it) { #none -> "", s -> s };
-    v1: [FfiViolation] = if lib == "" || sym == "" {
-      det = "`@foreign` on `" ++ fn_name ++ "` requires `(\"library\", \"symbol\")`";
-      st.violations.push(#invalidAttr(FfiDetailInfo(span: annot.span, detail: det)))
-    } else { st.violations };
-    v2: [FfiViolation] = if is_cryptosafe {
-      det = "`@foreign` import `" ++ fn_name ++ "` cannot be declared `@cryptosafe`";
-      v1.push(#secretLeak(FfiSecretLeakInfo(span: annot.span, detail: det, repair_snippet: #none)))
-    } else { v1 };
-    match arena_ty(ast, sig.ty) {
-      #arrow(ar) -> {
-        is_iso = match extract_bool_named_arg(ast, annot.args, "isolate", it) { #none -> false, b -> b };
-        init_t = is_iso || ast_type_is_ptr_or_handle(ast, ar.ret, it, st.opaque_structs);
-        pr = audit_foreign_params(ast, it, st, fn_name, ar.params, annot.span, is_declassified, init_t, v2);
-        r_ctx = AstLayoutCtx(
-          ast:,
-          target: st.target,
-          struct_layouts: st.struct_metrics,
-          opaque_structs: st.opaque_structs,
-          interner: it,
-          allow_lost_atom: true,
-        );
-        rsp = match arena_type_span(ast, ar.ret) { #none -> annot.span, s -> s };
-        v3: [FfiViolation] = if pr[0] && !ast_type_has_atom(ast, ar.ret, it, "lost") {
-          ml = FfiMissingLostInfo(
-            span: rsp,
-            fn_name:,
-            reason: "signature receives or returns a foreign pointer/handle",
+) -> UnitAuditState = if is_effect_only_foreign_annot(annot, it) { st } else {
+  match arena_decl(ast, inner_id) {
+    #signature(sig) -> {
+      fn_name = match interner_resolve(it, sig.name) { #none -> "foreign_fn", s -> s };
+      before = st.violations.len;
+      lib = match extract_string_arg(ast, annot.args, 0, it) { #none -> "", s -> s };
+      sym = match extract_string_arg(ast, annot.args, 1, it) { #none -> "", s -> s };
+      v1: [FfiViolation] = if lib == "" || sym == "" {
+        det = "`@foreign` on `" ++ fn_name ++ "` requires `(\"library\", \"symbol\")`";
+        st.violations.push(#invalidAttr(FfiDetailInfo(span: annot.span, detail: det)))
+      } else { st.violations };
+      v2: [FfiViolation] = if is_cryptosafe {
+        det = "`@foreign` import `" ++ fn_name ++ "` cannot be declared `@cryptosafe`";
+        v1.push(#secretLeak(FfiSecretLeakInfo(span: annot.span, detail: det, repair_snippet: #none)))
+      } else { v1 };
+      match arena_ty(ast, sig.ty) {
+        #arrow(ar) -> {
+          is_iso = match extract_bool_named_arg(ast, annot.args, "isolate", it) { #none -> false, b -> b };
+          init_t = is_iso || ast_type_is_ptr_or_handle(ast, ar.ret, it, st.opaque_structs);
+          pr = audit_foreign_params(ast, it, st, fn_name, ar.params, annot.span, is_declassified, init_t, v2);
+          r_ctx = AstLayoutCtx(
+            ast:,
+            target: st.target,
+            struct_layouts: st.struct_metrics,
+            opaque_structs: st.opaque_structs,
+            interner: it,
+            allow_lost_atom: true,
+            allow_isolate_atoms: is_iso,
+            allow_arena_mode: false,
           );
-          pr[1].push(#missingLostAtom(ml))
-        } else { pr[1] };
-        v4: [FfiViolation] = match ast_type_c_layout(
-          r_ctx,
-          ar.ret,
-          "return type of `" ++ fn_name ++ "`",
-          rsp,
-        ) {
-          #ok(_) -> v3,
-          #err(v) -> v3.push(v),
-        };
-        imps = if v4.len == before then st.verified_imports.push(sig.name) else st.verified_imports;
-        st with { violations = v4, verified_imports = imps }
-      },
-      _ -> {
-        dsp = match arena_decl_span(ast, inner_id) { #none -> annot.span, s -> s };
-        det = "`@foreign` declaration `" ++ fn_name ++ "` must have a function arrow signature";
-        st with { violations = v2.push(#invalidAttr(FfiDetailInfo(span: dsp, detail: det))) }
-      },
-    }
-  },
-  _ -> st,
+          rsp = match arena_type_span(ast, ar.ret) { #none -> annot.span, s -> s };
+          v3: [FfiViolation] = if pr[0] && !ast_type_has_atom(ast, ar.ret, it, "lost") {
+            ml = FfiMissingLostInfo(
+              span: rsp,
+              fn_name:,
+              reason: "signature receives or returns a foreign pointer/handle",
+            );
+            pr[1].push(#missingLostAtom(ml))
+          } else { pr[1] };
+          v4: [FfiViolation] = match ast_type_c_layout(
+            r_ctx,
+            ar.ret,
+            "return type of `" ++ fn_name ++ "`",
+            rsp,
+          ) {
+            #ok(_) -> v3,
+            #err(v) -> v3.push(v),
+          };
+          imps = if v4.len == before then st.verified_imports.push(sig.name) else st.verified_imports;
+          st with { violations = v4, verified_imports = imps }
+        },
+        _ -> {
+          dsp = match arena_decl_span(ast, inner_id) { #none -> annot.span, s -> s };
+          det = "`@foreign` declaration `" ++ fn_name ++ "` must have a function arrow signature";
+          st with { violations = v2.push(#invalidAttr(FfiDetailInfo(span: dsp, detail: det))) }
+        },
+      }
+    },
+    _ -> st,
+  }
 };
 
 /// Audits an `@export("c", ...)` function declaration.
@@ -165,14 +380,17 @@ audit_export_decl(
     match arena_decl(ast, inner_id) {
       #function(f) -> {
         fn_name = match interner_resolve(it, f.name) { #none -> "export_fn", s -> s };
+        is_arena = match extract_bool_named_arg(ast, annot.args, "arena", it) { #none -> false, b -> b };
         before = st.violations.len;
         lctx = AstLayoutCtx(
           ast:,
           target: st.target,
-          struct_layouts: st.struct_metrics,
+          struct_layouts: st.export_struct_metrics,
           opaque_structs: st.opaque_structs,
           interner: it,
           allow_lost_atom: false,
+          allow_isolate_atoms: false,
+          allow_arena_mode: is_arena,
         );
         v1 = loop i {
           initial .vs = st.violations;

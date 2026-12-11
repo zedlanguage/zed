@@ -163,7 +163,7 @@ local enqueue_decl(ast: AstArena, ctx: PortWalkCtx, decl_id: DeclId, work: [Port
   }
 }
 
-/// Visits one expression step in [run_port_walk].
+/// Visits one expression step in `run_port_walk`.
 local visit_port_expr(
   ast: AstArena,
   ctx: PortWalkCtx,
@@ -218,7 +218,7 @@ local visit_port_expr(
   }
 }
 
-/// Runs one worklist step for [run_port_walk].
+/// Runs one worklist step for `run_port_walk`.
 local step_port_walk(ast: AstArena, ctx: PortWalkCtx, step: PortStep, rest: [PortStep]) -> (
   PortWalkCtx,
   [PortStep],

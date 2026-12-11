@@ -1,0 +1,294 @@
+//! Iterative worklist step definitions and control-flow continuations for `check.persist_store_wire.linear`
+//! (`design/03-06 §6.8`).
+//!
+//! Mirrors: crates/zed-check/src/persist_store_wire/linear.rs
+
+import check.persist_store_wire.linear_ctrl.{
+  TxnState,
+  check_leaked_loop_txns,
+  join_if_states,
+  join_match_states,
+  unconsumed_diag,
+};
+
+import diag.model.{DiagDoc};
+
+import intern.interner.{SymId};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{AstArena, arena_stmt, arena_stmt_span};
+
+import syntax.ast.decl_annot.{BindTarget};
+
+import syntax.ast.expr_ops.{ElseArm, MatchArm};
+
+import syntax.ast.ids.{ExprId, StmtId};
+
+/// Optional produced `StoreTxn` span carried as a plain struct (zero loose-atom bubbling on `.push`).
+///
+/// ## Fields
+/// - [has]: `true` when an unconsumed `StoreTxn` was produced.
+/// - [span]: Production span (synthetic when `has == false`).
+struct ProdSlot { has: bool, span: Span }
+
+/// Empty [ProdSlot] carrying no produced transaction.
+prod_slot_none() -> ProdSlot = ProdSlot(has: false, span: span_synthetic());
+
+/// Populated [ProdSlot] carrying produced transaction span [sp].
+prod_slot_some(sp: Span) -> ProdSlot = ProdSlot(has: true, span: sp);
+
+/// Explicit worklist step for strictly iterative linear `StoreTxn` verification.
+type LinStep = #eval(ExprId)
+  | #discardRes(Utf8String)
+  | #dropRes
+  | #bindStmtResult([BindTarget], Span)
+  | #loopInitResult(SymId | #none, Span)
+  | #loopBindResult([BindTarget], Span)
+  | #blockNextStmt([StmtId], int, ExprId | #none)
+  | #blockExit([int])
+  | #afterIfCond(ExprId, ExprId | #none, Span)
+  | #afterIfThen(Map(int, TxnState), ExprId | #none, Span)
+  | #afterIfElse(Map(int, TxnState), Map(int, TxnState), ProdSlot, Span)
+  | #afterMatchScrut([MatchArm], Span)
+  | #matchNextArm([MatchArm], int, Map(int, TxnState), [Map(int, TxnState)], ProdSlot, Span)
+  | #afterMatchArm([MatchArm], int, Map(int, TxnState), [Map(int, TxnState)], ProdSlot, Span)
+  | #afterElseBase([ElseArm])
+  | #elseNextArm([ElseArm], int, Map(int, TxnState), ProdSlot)
+  | #afterElseArm([ElseArm], int, Map(int, TxnState), ProdSlot)
+  | #afterLambdaBody(Map(int, TxnState))
+  | #loopNextStmt([StmtId], int, ExprId | #none, Map(int, TxnState))
+  | #loopFinish(Map(int, TxnState))
+  | #pushProd(ProdSlot);
+
+/// Linear walker machine state threaded iteratively through `run_linear_walk`.
+///
+/// ## Fields
+/// - [work]: Pending [LinStep] worklist stack.
+/// - [res_stack]: Stack of optional produced `StoreTxn` slots.
+/// - [state]: Active `DefId.raw -> TxnState` map.
+/// - [block_locals]: Per-block bound local `DefId.raw` lists for scope-exit leak checks.
+/// - [loop_inits]: Per-loop `initial` transaction `DefId.raw` sets.
+/// - [diags]: Accumulated diagnostics.
+struct LinWalk {
+  work: [LinStep],
+  res_stack: [ProdSlot],
+  state: Map(int, TxnState),
+  block_locals: [[int]],
+  loop_inits: [Set(int)],
+  diags: [DiagDoc],
+}
+
+/// Pops one [ProdSlot] from `w.res_stack`.
+pop_res(w: LinWalk) -> (LinWalk, ProdSlot) = if w.res_stack.len == 0 { (w, prod_slot_none()) } else {
+  top = w.res_stack[w.res_stack.len - 1] else #outOfBounds -> prod_slot_none();
+  (w with { res_stack = w.res_stack.slice(0, w.res_stack.len - 1) }, top)
+};
+
+/// Appends diagnostics for every remaining `#live` transaction in [state].
+check_leaked_state(state: Map(int, TxnState), diags: [DiagDoc]) -> [DiagDoc] {
+  ks = state.keys();
+  loop i {
+    initial .ds = diags;
+    while i < ks.len;
+    k = ks[i] else #outOfBounds -> -1;
+    ds' = match state.get(k) {
+      #live(sp) -> ds.push(
+        unconsumed_diag(
+          sp,
+          "linear `StoreTxn` leaves scope unconsumed (`mustConsume(by: [commit, rollback])`)",
+        ),
+      ),
+      _ -> ds,
+    };
+  }.ds
+}
+
+/// Advances one statement inside a `#block` frame.
+step_block_stmt(
+  ast: AstArena,
+  stmts: [StmtId],
+  idx: int,
+  tail: ExprId | #none,
+  w: LinWalk,
+) -> LinWalk = if idx >= stmts.len {
+  loc_defs: [int] = if w.block_locals.len > 0 {
+    w.block_locals[w.block_locals.len - 1] else #outOfBounds -> []
+  } else { [] };
+  bl1 = if w.block_locals.len > 0 { w.block_locals.slice(0, w.block_locals.len - 1) } else { w.block_locals };
+  w1 = w with { block_locals = bl1 };
+  match tail {
+    #none -> w1 with { work = w1.work.push(#blockExit(loc_defs)).push(#pushProd(prod_slot_none())) },
+    t -> w1 with { work = w1.work.push(#blockExit(loc_defs)).push(#eval(t)) },
+  }
+} else {
+  sid = stmts[idx] else #outOfBounds -> -1;
+  sspan = match arena_stmt_span(ast, sid) { #none -> span_synthetic(), s -> s };
+  nxt = #blockNextStmt(stmts, idx + 1, tail);
+  match arena_stmt(ast, sid) {
+    #bind(b) -> w with {
+      work = w.work.push(nxt).push(#bindStmtResult(b.targets, sspan)).push(#eval(b.value)),
+    },
+    #expr(e) -> {
+      msg = "linear `StoreTxn` statement result is unconsumed; call `store_commit` or `store_rollback`";
+      w with { work = w.work.push(nxt).push(#discardRes(msg)).push(#eval(e)) }
+    },
+    #return(es) -> {
+      wk1 = loop {
+        initial i = es.len - 1;
+        initial .wk = w.work.push(nxt);
+        while i >= 0;
+        wk' = wk.push(#dropRes).push(#eval(es[i] else #outOfBounds -> -1));
+        i' = i - 1;
+      }.wk;
+      w with { work = wk1 }
+    },
+    _ -> w with { work = w.work.push(nxt) },
+  }
+};
+
+/// Advances one statement inside a `#loop` body frame.
+step_loop_stmt(
+  ast: AstArena,
+  stmts: [StmtId],
+  idx: int,
+  tail: ExprId | #none,
+  outer: Map(int, TxnState),
+  w: LinWalk,
+) -> LinWalk = if idx >= stmts.len {
+  match tail {
+    #none -> w with { work = w.work.push(#loopFinish(outer)) },
+    t -> w with { work = w.work.push(#loopFinish(outer)).push(#dropRes).push(#eval(t)) },
+  }
+} else {
+  sid = stmts[idx] else #outOfBounds -> -1;
+  sspan = match arena_stmt_span(ast, sid) { #none -> span_synthetic(), s -> s };
+  nxt = #loopNextStmt(stmts, idx + 1, tail, outer);
+  match arena_stmt(ast, sid) {
+    #initial(ini) -> {
+      single_sym: SymId | #none = match ini.target {
+        #typed(it) -> it.name,
+        #names(ns) -> if ns.len == 1 then (ns[0] else #outOfBounds -> SymId(raw: -1)) else #none,
+        _ -> #none,
+      };
+      w with { work = w.work.push(nxt).push(#loopInitResult(single_sym, sspan)).push(#eval(ini.value)) }
+    },
+    #bind(b) -> w with {
+      work = w.work.push(nxt).push(#loopBindResult(b.targets, sspan)).push(#eval(b.value)),
+    },
+    #expr(e) -> w with {
+      work = w.work
+        .push(nxt)
+        .push(#discardRes("linear `StoreTxn` leaked inside loop iteration"))
+        .push(#eval(e)),
+    },
+    #while(e) -> w with {
+      work = w.work
+        .push(nxt)
+        .push(#discardRes("linear `StoreTxn` leaked inside loop iteration"))
+        .push(#eval(e)),
+    },
+    #until(e) -> w with {
+      work = w.work
+        .push(nxt)
+        .push(#discardRes("linear `StoreTxn` leaked inside loop iteration"))
+        .push(#eval(e)),
+    },
+    _ -> w with { work = w.work.push(nxt) },
+  }
+};
+
+/// Executes `else`, `lambda`, and `loop` continuation steps on [w].
+local step_ctrl_tail_cont(step: LinStep, w: LinWalk) -> LinWalk = match step {
+  #afterElseBase(arms) -> {
+    (w1, prod) = pop_res(w);
+    w1 with { work = w1.work.push(#elseNextArm(arms, 0, w1.state, prod)) }
+  },
+  #elseNextArm(arms, idx, base_st, prod) -> if idx >= arms.len {
+    w with { state = base_st, res_stack = w.res_stack.push(prod) }
+  } else {
+    arm = arms[idx] else #outOfBounds -> ElseArm(pat: #none, body: -1, span: span_synthetic());
+    w with {
+      state = base_st,
+      work = w.work.push(#afterElseArm(arms, idx, base_st, prod)).push(#eval(arm.body)),
+    }
+  },
+  #afterElseArm(arms, idx, base_st, prod) -> {
+    (w1, _) = pop_res(w);
+    w1 with { work = w1.work.push(#elseNextArm(arms, idx + 1, base_st, prod)) }
+  },
+  #afterLambdaBody(outer) -> {
+    (w1, _) = pop_res(w);
+    d1 = check_leaked_state(w1.state, w1.diags);
+    w1 with { state = outer, diags = d1, res_stack = w1.res_stack.push(prod_slot_none()) }
+  },
+  #loopFinish(outer) -> {
+    inits: Set(int) = if w.loop_inits.len > 0 {
+      w.loop_inits[w.loop_inits.len - 1] else #outOfBounds -> Set()
+    } else { Set() };
+    li1 = if w.loop_inits.len > 0 { w.loop_inits.slice(0, w.loop_inits.len - 1) } else { w.loop_inits };
+    d1 = check_leaked_loop_txns(outer, w.state, inits, w.diags);
+    w with { state = outer, loop_inits = li1, diags = d1, res_stack = w.res_stack.push(prod_slot_none()) }
+  },
+  _ -> w,
+};
+
+/// Executes control-flow continuation steps (`if`, `match`, `else`, `lambda`, `loop`).
+step_ctrl_cont(step: LinStep, w: LinWalk) -> LinWalk = match step {
+  #afterIfCond(tb, eb, span) -> {
+    (w1, prod) = pop_res(w);
+    d1 = if prod.has {
+      w1.diags.push(unconsumed_diag(prod.span, "unconsumed `StoreTxn` inside `if` condition"))
+    } else { w1.diags };
+    w1 with { diags = d1, work = w1.work.push(#afterIfThen(w1.state, eb, span)).push(#eval(tb)) }
+  },
+  #afterIfThen(orig, eb, span) -> {
+    (w1, then_prod) = pop_res(w);
+    then_st = w1.state;
+    match eb {
+      #none -> {
+        (m, ds) = join_if_states(orig, then_st, orig, span, w1.diags);
+        w1 with { state = m, diags = ds, res_stack = w1.res_stack.push(then_prod) }
+      },
+      ebr -> w1 with {
+        state = orig,
+        work = w1.work.push(#afterIfElse(orig, then_st, then_prod, span)).push(#eval(ebr)),
+      },
+    }
+  },
+  #afterIfElse(orig, then_st, then_prod, span) -> {
+    (w1, else_prod) = pop_res(w);
+    (m, ds) = join_if_states(orig, then_st, w1.state, span, w1.diags);
+    prod = if then_prod.has then then_prod else else_prod;
+    w1 with { state = m, diags = ds, res_stack = w1.res_stack.push(prod) }
+  },
+  #afterMatchScrut(arms, span) -> {
+    (w1, prod) = pop_res(w);
+    d1 = if prod.has {
+      w1.diags.push(unconsumed_diag(prod.span, "unconsumed `StoreTxn` in `match` scrutinee"))
+    } else { w1.diags };
+    empty_states: [Map(int, TxnState)] = [];
+    if arms.len == 0 { w1 with { diags = d1, res_stack = w1.res_stack.push(prod_slot_none()) } } else {
+      w1 with {
+        diags = d1,
+        work = w1.work.push(#matchNextArm(arms, 0, w1.state, empty_states, prod_slot_none(), span)),
+      }
+    }
+  },
+  #matchNextArm(arms, idx, orig, acc_st, prod, span) -> if idx >= arms.len {
+    (m, ds) = join_match_states(orig, acc_st, span, w.diags);
+    w with { state = m, diags = ds, res_stack = w.res_stack.push(prod) }
+  } else {
+    arm = arms[idx] else #outOfBounds -> MatchArm(pat: -1, guard: #none, body: -1, span:);
+    w with {
+      state = orig,
+      work = w.work.push(#afterMatchArm(arms, idx, orig, acc_st, prod, span)).push(#eval(arm.body)),
+    }
+  },
+  #afterMatchArm(arms, idx, orig, acc_st, prod, span) -> {
+    (w1, ap) = pop_res(w);
+    np = if ap.has then ap else prod;
+    w1 with { work = w1.work.push(#matchNextArm(arms, idx + 1, orig, acc_st.push(w1.state), np, span)) }
+  },
+  other -> step_ctrl_tail_cont(other, w),
+};

@@ -42,7 +42,7 @@ local is_cast_to_str_scalar(arena: TypeArena, ty: TypeId) -> bool = match arena_
   #bool -> true,
   #boolLit(_) -> true,
   #utf8String -> true,
-  #float(fd) -> match fd.kind { #f32 -> false, _ -> true },
+  #float(fd) -> fd.kind != #f32,
   _ -> false,
 };
 

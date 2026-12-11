@@ -157,10 +157,47 @@ walk_push_val(st: UnitWalkState, e: ExprId, node: UnitExpr, unknown: bool) -> (U
   (st with { arena = ar1, vals = st.vals.push(v) }, v)
 }
 
-/// Pops the last [n] [UnitVal] items from `st.vals` preserving order.
+/// Pops the last [n] [UnitVal] items from `st.vals` preserving order (`O(n)`, `RC=1` safe).
 walk_pop_n(st: UnitWalkState, n: int) -> (UnitWalkState, [UnitVal]) {
-  start = max(0, st.vals.len - n);
-  (st with { vals = st.vals.slice(0, start) }, st.vals.slice(start, st.vals.len))
+  vs0 = st.vals;
+  st0 = st with { vals = [] };
+  k = min(n, vs0.len);
+  popped = loop i {
+    initial .cur = vs0;
+    initial .rev: [UnitVal] = [];
+    while i < k;
+    (r, v) = match cur.pop() { #empty -> ([], UnitVal(id: 0, unknown: true)), p -> p };
+    cur' = r;
+    rev' = rev.push(v);
+  };
+  elems = loop i {
+    initial .out: [UnitVal] = [];
+    while i < popped.rev.len;
+    out' = out.push(popped.rev[popped.rev.len - 1 - i] else #outOfBounds -> UnitVal(id: 0, unknown: true));
+  }.out;
+  (st0 with { vals = popped.cur }, elems)
+}
+
+/// Pops the last [n] [LetEntry] items from `st.lets` preserving order (`O(n)`, `RC=1` safe).
+local walk_pop_n_lets(st: UnitWalkState, n: int) -> (UnitWalkState, [LetEntry]) {
+  def_e = LetEntry(name: st.sh.hole_sym, declared: #none, span: span_synthetic());
+  ls0 = st.lets;
+  st0 = st with { lets = [] };
+  k = min(n, ls0.len);
+  popped = loop i {
+    initial .cur = ls0;
+    initial .rev: [LetEntry] = [];
+    while i < k;
+    (r, v) = match cur.pop() { #empty -> ([], def_e), p -> p };
+    cur' = r;
+    rev' = rev.push(v);
+  };
+  elems = loop i {
+    initial .out: [LetEntry] = [];
+    while i < popped.rev.len;
+    out' = out.push(popped.rev[popped.rev.len - 1 - i] else #outOfBounds -> def_e);
+  }.out;
+  (st0 with { lets = popped.cur }, elems)
 }
 
 /// Pushes an `#opaque` node wrapping [parts], marked unknown iff [e] is numeric.
@@ -209,9 +246,12 @@ walk_build_node(st: UnitWalkState, e: ExprId, node: UnitWalkNode) -> UnitWalkSta
     v = ks[0] else #outOfBounds -> UnitVal(id: 0, unknown: true);
     if v.unknown {
       (st2, o) = walk_opaque(st1, e, [v]);
-      n = st2.vals.len;
-      vs = if n > 0 { st2.vals.slice(0, n - 1).push(UnitVal(id: o.id, unknown: false)) } else { st2.vals };
-      st2 with { vals = vs }
+      vs0 = st2.vals;
+      st3 = st2 with { vals = [] };
+      match vs0.pop() {
+        #empty -> st3,
+        (rest, _) -> st3 with { vals = rest.push(UnitVal(id: o.id, unknown: false)) },
+      }
     } else {
       (st2, _) = walk_push_val(st1, e, #withoutUnits(v.id, txt), false);
       st2
@@ -284,7 +324,7 @@ local build_to(st: UnitWalkState, e: ExprId, target_text: Utf8String) -> UnitWal
   if v.unknown {
     st2 = st1 with { unknown_recv = st1.unknown_recv.push((walk_span(st1, e), "`.to(...)`")) };
     (st3, o) = walk_opaque(st2, e, [v]);
-    st4 = st3 with { vals = st3.vals.slice(0, max(0, st3.vals.len - 1)) };
+    (st4, _) = walk_pop_n(st3, 1);
     (st5, _) = walk_push_val(st4, e, #withUnits(o.id, target_text), false);
     st5
   } else {
@@ -347,9 +387,7 @@ local build_block(st: UnitWalkState, n: int) -> UnitWalkState {
   (st1, bs) = walk_pop_n(st, 1);
   body0 = bs[0] else #outOfBounds -> UnitVal(id: 0, unknown: true);
   (st2, inits) = walk_pop_n(st1, n);
-  lstart = max(0, st2.lets.len - n);
-  entries = st2.lets.slice(lstart, st2.lets.len);
-  st3 = st2 with { lets = st2.lets.slice(0, lstart) };
+  (st3, entries) = walk_pop_n_lets(st2, n);
   def_e = LetEntry(name: st3.sh.hole_sym, declared: #none, span: span_synthetic());
   res = loop i {
     initial .ar = st3.arena;

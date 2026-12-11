@@ -1,0 +1,437 @@
+//! End-to-end surface typechecking, typed schema-record inference, `ZST1` column symbol-table encoding,
+//! `with store(...)` validation, migration checking, and linear `StoreTxn` enforcement (`design/03-06 §6.8`).
+//!
+//! Mirrors: crates/zed-check/src/persist_store_wire.rs
+
+import check.lit.{unescape_string_lit};
+
+import check.persist_store_wire.call_sigs.{
+  check_store_handle_io_sig,
+  check_store_put_sig,
+  check_store_unary_int_op,
+  expect_arg_types,
+};
+
+import check.persist_store_wire.linear.{check_unit_store_txn_linearity};
+
+import check.persist_store_wire.schema_check.{check_unit_store_facets_and_migrations};
+
+import check.persist_store_wire.spec_parse.{parse_schema_spec_str};
+
+import check.persist_store_wire.types.{
+  StoreOpCall,
+  StoreOpKind,
+  StoreWireState,
+  schema_to_row_type,
+  store_op_from_builtin_name,
+};
+
+import check.persist_store_wire.zst1.{encode_zst1_unit_symbols};
+
+import check.store_schema.types.{VersionedStoreSchema, e_store_binding_contract};
+
+import diag.bag.{DiagBag, diag_bag_push};
+
+import diag.model.{diag_error};
+
+import intern.interner.{StringInterner, interner_resolve};
+
+import resolve.lookup.{ResolvedUnit};
+
+import resolve.lookup_tables.{lookup_expr_resolution};
+
+import resolve.model.{DefId};
+
+import span.types.{Span};
+
+import syntax.ast.{AstArena, arena_expr};
+
+import syntax.ast.expr_ops.{CallArg};
+
+import syntax.ast.ids.{DeclId, ExprId};
+
+import types.arena_node.{TypeArena, TypeId};
+
+import types.arena_ops.{ty_union};
+
+/// Peels `#else` and `#annotated` wrappers around [eid].
+local peel_else_or_annot(ast: AstArena, eid: ExprId) -> ExprId = loop {
+  initial .cur = eid;
+  initial done = false;
+  while !done;
+  match arena_expr(ast, cur) {
+    #else(ex) -> {
+      cur' = ex.expr;
+    },
+    #annotated(ax) -> {
+      cur' = ax.expr;
+    },
+    _ -> {
+      done' = true;
+    },
+  };
+}.cur;
+
+/// Resolves [eid] to its single `DefId`, if any.
+local resolve_expr_def(resolved: ResolvedUnit, eid: ExprId) -> DefId | #none = match lookup_expr_resolution(
+  resolved.tables,
+  eid,
+) {
+  #resSingle(d) -> d,
+  _ -> #none,
+};
+
+/// Extracts and parses a literal schema spec string from [eid], if present.
+local extract_literal_schema(
+  ast: AstArena,
+  interner: StringInterner,
+  eid: ExprId,
+  span: Span,
+) -> VersionedStoreSchema | #none = match arena_expr(ast, eid) {
+  #string(sym) -> match interner_resolve(interner, sym) {
+    #none -> #none,
+    raw -> match unescape_string_lit(raw) {
+      #none -> #none,
+      text -> match parse_schema_spec_str(text, span, interner) { #ok(sc) -> sc, #err(_) -> #none },
+    },
+  },
+  _ -> #none,
+};
+
+/// Resolves the inferred row record `TypeId` for store/transaction handle expression [expr_id].
+local resolve_handle_row_ty(
+  sw: StoreWireState,
+  ast: AstArena,
+  resolved: ResolvedUnit,
+  expr_id: ExprId,
+) -> TypeId | #none {
+  inner = peel_else_or_annot(ast, expr_id);
+  by_def: TypeId | #none = match resolve_expr_def(resolved, inner) {
+    #none -> #none,
+    did -> sw.store_def_row_tys.get(did.raw) else #notFound -> #none,
+  };
+  match by_def {
+    #none -> match sw.store_ops.get(inner) {
+      #notFound -> #none,
+      op -> if op.kind is #open && op.arg_exprs.len > 0 {
+        sw.store_expr_row_tys.get(op.arg_exprs[0] else #outOfBounds -> -1) else #notFound -> #none
+      } else { #none },
+    },
+    rty -> rty,
+  }
+}
+
+/// Shared signature checker for `store_get` and `store_txn_get`.
+local check_store_get_sig(
+  sw: StoreWireState,
+  arena: TypeArena,
+  diags: DiagBag,
+  ast: AstArena,
+  resolved: ResolvedUnit,
+  name: Utf8String,
+  arg_exprs: [ExprId],
+  arg_tys: [(TypeId, Span)],
+  span: Span,
+) -> (StoreWireState, TypeArena, DiagBag, TypeId) {
+  (ok, d1) = expect_arg_types(arena, arg_tys, [arena.int_ty, arena.str_ty], name, span, diags);
+  if !ok { (sw, arena, d1, arena.never) } else {
+    a0 = arg_exprs[0] else #outOfBounds -> -1;
+    row_ty = match resolve_handle_row_ty(sw, ast, resolved, a0) { #none -> arena.any, rt -> rt };
+    u = ty_union(arena, [row_ty, sw.not_found_ty, sw.io_error_ty]);
+    (sw, u.arena, d1, u.id)
+  }
+}
+
+/// Typechecks `store_open` or `store_migrate` signature and records inferred literal schemas.
+local check_store_open_or_migrate(
+  sw: StoreWireState,
+  arena: TypeArena,
+  diags: DiagBag,
+  ast: AstArena,
+  resolved: ResolvedUnit,
+  interner: StringInterner,
+  is_open: bool,
+  arg_exprs: [ExprId],
+  arg_tys: [(TypeId, Span)],
+  span: Span,
+) -> (StoreWireState, TypeArena, DiagBag, TypeId) = if is_open {
+  (ok, d1) = expect_arg_types(arena, arg_tys, [arena.str_ty, arena.str_ty], "store_open", span, diags);
+  if !ok { (sw, arena, d1, arena.never) } else {
+    a0 = arg_exprs[0] else #outOfBounds -> -1;
+    (ar1, sw1) = match extract_literal_schema(ast, interner, a0, span) {
+      #none -> (arena, sw),
+      sc -> {
+        (arx, rty) = schema_to_row_type(arena, sw, sc);
+        (
+          arx,
+          sw with {
+            store_expr_row_tys = sw.store_expr_row_tys.set(a0, rty),
+            store_open_schemas = sw.store_open_schemas.set(a0, sc),
+          },
+        )
+      },
+    };
+    u = ty_union(ar1, [arena.int_ty, sw1.io_error_ty, sw1.contract_mismatch_ty]);
+    (sw1, u.arena, d1, u.id)
+  }
+} else {
+  (ok, d1) = expect_arg_types(
+    arena,
+    arg_tys,
+    [arena.int_ty, arena.str_ty, arena.str_ty],
+    "store_migrate",
+    span,
+    diags,
+  );
+  if !ok { (sw, arena, d1, arena.never) } else {
+    a0 = arg_exprs[0] else #outOfBounds -> -1;
+    a1 = arg_exprs[1] else #outOfBounds -> -1;
+    (ar1, sw1) = match extract_literal_schema(ast, interner, a1, span) {
+      #none -> (arena, sw),
+      sc -> {
+        (arx, rty) = schema_to_row_type(arena, sw, sc);
+        swx = match resolve_expr_def(resolved, a0) {
+          #none -> sw,
+          did -> sw with { store_def_row_tys = sw.store_def_row_tys.set(did.raw, rty) },
+        };
+        (arx, swx)
+      },
+    };
+    u = ty_union(ar1, [arena.int_ty, sw1.contract_mismatch_ty, sw1.collision_ty, sw1.io_error_ty]);
+    (sw1, u.arena, d1, u.id)
+  }
+};
+
+/// Typechecks signature and return union for one `store_*` operation [kind].
+local check_store_op_signature(
+  sw: StoreWireState,
+  arena: TypeArena,
+  diags: DiagBag,
+  ast: AstArena,
+  resolved: ResolvedUnit,
+  interner: StringInterner,
+  kind: StoreOpKind,
+  arg_exprs: [ExprId],
+  arg_tys: [(TypeId, Span)],
+  span: Span,
+) -> (StoreWireState, TypeArena, DiagBag, TypeId) = match kind {
+  #open -> check_store_open_or_migrate(
+    sw,
+    arena,
+    diags,
+    ast,
+    resolved,
+    interner,
+    true,
+    arg_exprs,
+    arg_tys,
+    span,
+  ),
+  #migrate -> check_store_open_or_migrate(
+    sw,
+    arena,
+    diags,
+    ast,
+    resolved,
+    interner,
+    false,
+    arg_exprs,
+    arg_tys,
+    span,
+  ),
+  #begin -> check_store_unary_int_op(
+    sw,
+    arena,
+    diags,
+    "store_begin",
+    [arena.int_ty, sw.invalid_ty, sw.contract_mismatch_ty],
+    arg_tys,
+    span,
+  ),
+  #put -> check_store_put_sig(sw, arena, diags, arg_tys, span),
+  #delete -> {
+    (ok, d1) = expect_arg_types(arena, arg_tys, [arena.int_ty, arena.str_ty], "store_delete", span, diags);
+    if !ok { (sw, arena, d1, arena.never) } else {
+      u = ty_union(arena, [arena.int_ty, sw.invalid_ty]);
+      (sw, u.arena, d1, u.id)
+    }
+  },
+  #txnGet -> check_store_get_sig(sw, arena, diags, ast, resolved, "store_txn_get", arg_exprs, arg_tys, span),
+  #get -> check_store_get_sig(sw, arena, diags, ast, resolved, "store_get", arg_exprs, arg_tys, span),
+  #commit -> check_store_unary_int_op(
+    sw,
+    arena,
+    diags,
+    "store_commit",
+    [arena.int_ty, sw.collision_ty, sw.io_error_ty, sw.contract_mismatch_ty],
+    arg_tys,
+    span,
+  ),
+  #rollback -> check_store_unary_int_op(
+    sw,
+    arena,
+    diags,
+    "store_rollback",
+    [sw.ok_ty, sw.invalid_ty, sw.contract_mismatch_ty],
+    arg_tys,
+    span,
+  ),
+  #checkpoint -> check_store_handle_io_sig(sw, arena, diags, "store_checkpoint", arg_tys, span),
+  #close -> check_store_handle_io_sig(sw, arena, diags, "store_close", arg_tys, span),
+};
+
+/// Typechecks a built-in `store_*` prelude call, returning `(sw, arena, diags, ret_ty | #none)`.
+///
+/// ## Params
+/// - [sw]: Active [StoreWireState].
+/// - [arena]: Semantic `TypeArena`.
+/// - [diags]: Accumulating `DiagBag`.
+/// - [ast]: Parsed `AstArena`.
+/// - [resolved]: Resolved compilation unit.
+/// - [interner]: Shared `StringInterner`.
+/// - [call_id]: Call expression handle.
+/// - [cname]: Surface callee name.
+/// - [arg_tys]: Evaluated `(TypeId, Span)` arguments.
+/// - [span]: Call source span.
+///
+/// ## Returns
+/// 4-tuple `(updated_sw, updated_arena, updated_diags, TypeId | #none)`.
+try_check_store_builtin_call(
+  sw: StoreWireState,
+  arena: TypeArena,
+  diags: DiagBag,
+  ast: AstArena,
+  resolved: ResolvedUnit,
+  interner: StringInterner,
+  call_id: ExprId,
+  cname: Utf8String,
+  arg_tys: [(TypeId, Span)],
+  span: Span,
+) -> (StoreWireState, TypeArena, DiagBag, TypeId | #none) = match store_op_from_builtin_name(cname) {
+  #none -> (sw, arena, diags, #none),
+  kind -> match arena_expr(ast, call_id) {
+    #call(c) -> {
+      arg_exprs = loop i {
+        initial .out: [ExprId] = [];
+        while i < c.args.len;
+        a = c.args[i] else #outOfBounds -> CallArg(label: #none, value: #none, span:);
+        out' = match a.value { #none -> out, v -> out.push(v) };
+      }.out;
+      if arg_exprs.len != arg_tys.len {
+        d1 = diag_bag_push(
+          diags,
+          diag_error(e_store_binding_contract(), span, "`" ++ cname ++ "` requires explicit argument values"),
+        );
+        (sw, arena, d1, arena.never)
+      } else {
+        (sw1, ar1, d1, ret_ty) = check_store_op_signature(
+          sw,
+          arena,
+          diags,
+          ast,
+          resolved,
+          interner,
+          kind,
+          arg_exprs,
+          arg_tys,
+          span,
+        );
+        sw2 = sw1 with { store_ops = sw1.store_ops.set(call_id, StoreOpCall(kind:, arg_exprs:, span:)) };
+        (sw2, ar1, d1, ret_ty)
+      }
+    },
+    _ -> (sw, arena, diags, #none),
+  },
+};
+
+/// Helper propagating arg 0's store row type onto [def_id].
+local propagate_arg0_row_ty(
+  sw: StoreWireState,
+  ast: AstArena,
+  resolved: ResolvedUnit,
+  def_id: DefId,
+  op: StoreOpCall,
+) -> StoreWireState = if op.arg_exprs.len == 0 { sw } else {
+  src = op.arg_exprs[0] else #outOfBounds -> -1;
+  match resolve_handle_row_ty(sw, ast, resolved, src) {
+    #none -> sw,
+    rty -> sw with { store_def_row_tys = sw.store_def_row_tys.set(def_id.raw, rty) },
+  }
+};
+
+/// Propagates inferred store row types through variable bindings (`s = store_open(...)`,
+/// `tx = store_begin(s)`).
+///
+/// ## Params
+/// - [sw]: Active [StoreWireState].
+/// - [ast]: Parsed `AstArena`.
+/// - [resolved]: Resolved compilation unit.
+/// - [def_id]: Bound definition handle.
+/// - [val_expr]: Binding RHS expression handle.
+///
+/// ## Returns
+/// Updated [StoreWireState].
+record_store_bind_row_type(
+  sw: StoreWireState,
+  ast: AstArena,
+  resolved: ResolvedUnit,
+  def_id: DefId,
+  val_expr: ExprId,
+) -> StoreWireState {
+  inner = peel_else_or_annot(ast, val_expr);
+  match sw.store_ops.get(inner) {
+    #notFound -> sw,
+    op -> match op.kind {
+      #open -> if op.arg_exprs.len > 0 {
+        a0 = op.arg_exprs[0] else #outOfBounds -> -1;
+        match sw.store_expr_row_tys.get(a0) {
+          #notFound -> sw,
+          rty -> sw with { store_def_row_tys = sw.store_def_row_tys.set(def_id.raw, rty) },
+        }
+      } else { sw },
+      #begin -> propagate_arg0_row_ty(sw, ast, resolved, def_id, op),
+      #put -> propagate_arg0_row_ty(sw, ast, resolved, def_id, op),
+      #delete -> propagate_arg0_row_ty(sw, ast, resolved, def_id, op),
+      _ -> sw,
+    },
+  }
+}
+
+/// Runs all unit-wide persistent store checks (`with store(...)` contracts, static schema/migration checks,
+/// linear `StoreTxn` consumption) and encodes the `ZST1` column symbol table onto [sw].
+///
+/// ## Params
+/// - [sw]: Active [StoreWireState].
+/// - [arena]: Semantic `TypeArena`.
+/// - [diags]: Accumulating `DiagBag`.
+/// - [ast]: Parsed `AstArena`.
+/// - [top_decls]: Top-level declarations.
+/// - [resolved]: Resolved compilation unit.
+/// - [interner]: Active `StringInterner`.
+///
+/// ## Returns
+/// 4-tuple `(updated_sw, updated_arena, updated_diags, updated_interner)`.
+check_unit_persist_stores(
+  sw: StoreWireState,
+  arena: TypeArena,
+  diags: DiagBag,
+  ast: AstArena,
+  top_decls: [DeclId],
+  resolved: ResolvedUnit,
+  interner: StringInterner,
+) -> (StoreWireState, TypeArena, DiagBag, StringInterner) {
+  (sw1, ar1, d1, it1) = check_unit_store_facets_and_migrations(
+    sw,
+    arena,
+    diags,
+    ast,
+    top_decls,
+    resolved,
+    interner,
+  );
+  if sw1.store_ops.len > 0 {
+    d2 = check_unit_store_txn_linearity(sw1, d1, ast, top_decls, resolved, it1);
+    (it2, blob) = encode_zst1_unit_symbols(sw1, ast, it1);
+    (sw1 with { store_sym_blob = blob }, ar1, d2, it2)
+  } else { (sw1, ar1, d1, it1) }
+}

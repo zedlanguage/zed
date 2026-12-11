@@ -4,6 +4,8 @@
 
 import check.match_or.{OrSiteInfo, pat_has_binders};
 
+import check.atom_fields.{AtomFieldSlotPlan, project_atom_field_ty};
+
 import check.match_pat.{LoweredArmPat};
 
 import check.narrow_core.{lower_is_test_type};
@@ -156,6 +158,7 @@ local bind_fields_in_pat(
   resolved: ResolvedUnit,
   fields: [PatField],
   ty: TypeId,
+  slot_plan: AtomFieldSlotPlan | #none,
   cur_scope: BindMap,
   work: [BindStep],
 ) -> (TypeEnv, BindMap, [BindStep]) {
@@ -166,9 +169,8 @@ local bind_fields_in_pat(
     initial .w = work;
     while i >= 0;
     f = fields[i] else #outOfBounds -> PatField(name: SymId(raw: 0), pat: #none, span: span_synthetic());
-    pf = project_record_field(ar, ty.raw, f.name.raw);
-    ar' = pf.arena;
-    fty = TypeId(raw: pf.id);
+    (ar1, fty) = project_atom_field_ty(ar, ty, f.name, i, slot_plan);
+    ar' = ar1;
     match f.pat {
       #none -> {
         def_opt = env.binder_defs.get((f.name.raw, f.span.start.raw, f.span.end.raw)) else #notFound -> #none;
@@ -188,6 +190,7 @@ local bind_fields_in_pat(
 local bind_atom_in_pat(
   env: TypeEnv,
   resolved: ResolvedUnit,
+  pid: PatId,
   name: SymId,
   fields: [PatField],
   ordered: [PatId],
@@ -200,7 +203,8 @@ local bind_atom_in_pat(
   e1 = env with { arena = pp.arena };
   pay_ty = TypeId(raw: pp.id);
   if fields.len > 0 {
-    (e2, sc1, w1) = bind_fields_in_pat(e1, resolved, fields, pay_ty, cur_scope, work);
+    sp_opt: AtomFieldSlotPlan | #none = e1.atom_fields.pat_slot_plans.get(pid) else #notFound -> #none;
+    (e2, sc1, w1) = bind_fields_in_pat(e1, resolved, fields, pay_ty, sp_opt, cur_scope, work);
     (e2, set_top_scope(scopes, sc1), w1)
   } else if ordered.len == 1 {
     (e1, scopes, work.push(#bsVisit(ordered[0] else #outOfBounds -> -1, pay_ty, false)))
@@ -218,6 +222,37 @@ local bind_atom_in_pat(
     };
     (e1 with { arena = st.ar }, scopes, st.w)
   } else { (e1, scopes, work) }
+}
+
+/// Pushes `#or` pattern alternative binder tasks onto [work].
+local push_or_bind_tasks(
+  ast: AstArena,
+  lowered: LoweredArmPat,
+  pid: PatId,
+  alts: [PatId],
+  ty: TypeId,
+  in_top_or_chain: bool,
+  work: [BindStep],
+) -> [BindStep] {
+  sp = match arena_pat_span(ast, pid) { #none -> span_synthetic(), s -> s };
+  pidx = lowered.ast_to_pat.get(pid) else #notFound -> 0;
+  info = OrSiteInfo(
+    ast_pat: pid,
+    pat_idx: pidx,
+    span: sp,
+    local_ctx_ty: ty,
+    binds_names: false,
+    is_top_or_chain: in_top_or_chain,
+  );
+  loop {
+    initial i = alts.len - 1;
+    initial .w = work.push(#bsFinishOr(info, alts.len));
+    while i >= 0;
+    alt_pid = alts[i] else #outOfBounds -> -1;
+    alt_pidx = lowered.ast_to_pat.get(alt_pid) else #notFound -> 0;
+    w' = w.push(#bsStartOrAlt(alt_pid, ty, alt_pidx, in_top_or_chain));
+    i' = i - 1;
+  }.w
 }
 
 /// Visits one pattern node [pid] at narrowed type [ty] during iterative binder collection.
@@ -265,38 +300,27 @@ local visit_bind_pat(
       };
       (env with { arena = st.ar }, scopes, st.w)
     },
-    #atom(pa) -> bind_atom_in_pat(env, resolved, pa.name, pa.fields, pa.ordered, ty, cur_scope, scopes, work),
+    #atom(pa) -> bind_atom_in_pat(
+      env,
+      resolved,
+      pid,
+      pa.name,
+      pa.fields,
+      pa.ordered,
+      ty,
+      cur_scope,
+      scopes,
+      work,
+    ),
     #record(fields) -> {
-      (e1, sc1, w1) = bind_fields_in_pat(env, resolved, fields, ty, cur_scope, work);
+      (e1, sc1, w1) = bind_fields_in_pat(env, resolved, fields, ty, #none, cur_scope, work);
       (e1, set_top_scope(scopes, sc1), w1)
     },
     #ctor(pc) -> {
-      (e1, sc1, w1) = bind_fields_in_pat(env, resolved, pc.fields, ty, cur_scope, work);
+      (e1, sc1, w1) = bind_fields_in_pat(env, resolved, pc.fields, ty, #none, cur_scope, work);
       (e1, set_top_scope(scopes, sc1), w1)
     },
-    #or(alts) -> {
-      sp = match arena_pat_span(ast, pid) { #none -> span_synthetic(), s -> s };
-      pidx = lowered.ast_to_pat.get(pid) else #notFound -> 0;
-      info = OrSiteInfo(
-        ast_pat: pid,
-        pat_idx: pidx,
-        span: sp,
-        local_ctx_ty: ty,
-        binds_names: false,
-        is_top_or_chain: in_top_or_chain,
-      );
-      w0 = work.push(#bsFinishOr(info, alts.len));
-      w1 = loop {
-        initial i = alts.len - 1;
-        initial .w = w0;
-        while i >= 0;
-        alt_pid = alts[i] else #outOfBounds -> -1;
-        alt_pidx = lowered.ast_to_pat.get(alt_pid) else #notFound -> 0;
-        w' = w.push(#bsStartOrAlt(alt_pid, ty, alt_pidx, in_top_or_chain));
-        i' = i - 1;
-      }.w;
-      (env, scopes, w1)
-    },
+    #or(alts) -> (env, scopes, push_or_bind_tasks(ast, lowered, pid, alts, ty, in_top_or_chain, work)),
     _ -> (env, scopes, work),
   }
 }

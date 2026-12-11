@@ -12,6 +12,8 @@ import syntax.ast.expr_ops.{CallArg, Param};
 
 import syntax.ast.ids.{DeclId, ExprId, StmtId};
 
+import syntax.ast.remap.{remap_child_exprs};
+
 /// Top-level purity metadata collected in pass 1.
 struct TopPurityMeta {
   user_top_free_names: Map(int, bool),
@@ -171,6 +173,8 @@ push_non_block_children(ast: AstArena, eid: ExprId, out: [ExprId]) -> [ExprId] =
     }.a
   },
   #loop(lp) -> out.push(lp.body),
+  #remap(r) -> out.concat(remap_child_exprs(r)),
+  #hole -> out,
   _ -> push_call_and_lit_children(ast, eid, out),
 };
 

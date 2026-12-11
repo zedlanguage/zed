@@ -25,6 +25,8 @@ import syntax.ast.expr_ops.{ElseArm, FieldUpdate, MatchArm, RecordField};
 
 import syntax.ast.ids.{ExprId, StmtId};
 
+import syntax.ast.remap.{remap_child_exprs_rev};
+
 /// Pushes children of `if`, `else`, `match`, `with`, and `for` expressions onto [q].
 ///
 /// ## Params
@@ -235,5 +237,7 @@ push_expr_children(expr: Expr, ast: AstArena, q: AstWorkQueues) -> AstWorkQueues
   #tuple(xs) -> q with { exprs = push_exprs_rev(q.exprs, xs) },
   #array(xs) -> q with { exprs = push_exprs_rev(q.exprs, xs) },
   #parBool(pb) -> q with { exprs = push_exprs_rev(q.exprs, pb.operands) },
+  #remap(r) -> q with { exprs = q.exprs.concat(remap_child_exprs_rev(r)) },
+  #hole -> q,
   other -> push_compound_expr_children(other, q),
 };

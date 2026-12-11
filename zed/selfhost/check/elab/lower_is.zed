@@ -61,11 +61,24 @@ local lower_int_domain_nodes(nodes0: [TypeTestNode], dom: IntDomain) -> ([TypeTe
   } else { (n1, iv_idx) }
 }
 
-/// Pops [k] node indices from [out_idx] in order.
+/// Pops [k] node indices from [out_idx] in order (`O(k)`, `RC=1` safe).
 local take_last_indices(out_idx: [int], k: int) -> ([int], [int]) {
-  n = out_idx.len;
-  start = if k >= n then 0 else n - k;
-  (out_idx.slice(0, start), out_idx.slice(start, n))
+  cnt = min(k, out_idx.len);
+  ei: [int] = [];
+  popped = loop i {
+    initial .cur = out_idx;
+    initial .rev: [int] = [];
+    while i < cnt;
+    (r, v) = cur.pop() else #empty -> (ei, 0);
+    cur' = r;
+    rev' = rev.push(v);
+  };
+  out = loop i {
+    initial .acc: [int] = [];
+    while i < popped.rev.len;
+    acc' = acc.push(popped.rev[popped.rev.len - 1 - i] else #outOfBounds -> 0);
+  }.acc;
+  (popped.cur, out)
 }
 
 /// Handles one `#enter(tid)` frame during iterative [build_type_test_spec].

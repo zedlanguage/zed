@@ -1,0 +1,228 @@
+//! Core `Origin` provenance types, `RemapWireTable`, opaque-type detection, AST keypath step extraction, and
+//! deterministic BLAKE3 `kp:<12-hex>` static origin anchor computation (`design/03-02 §2.2`, `R3-02a`).
+//!
+//! Mirrors: crates/zed-check/src/keypath_check.rs
+
+import check.remap_expr.{CheckedRemapExpr};
+
+import hash.hasher.{hasher_new};
+
+import intern.interner.{StringInterner, SymId, interner_intern, interner_resolve_or_empty};
+
+import syntax.ast.{AstArena, arena_expr};
+
+import syntax.ast.ids.{ExprId};
+
+import types.arena_ctors.{arena_atom};
+
+import types.arena_node.{RecordField, TypeArena, TypeId, arena_carriers, arena_get};
+
+import types.arena_ops_inter.{arena_record};
+
+import types.carrier.{carrier_mask_contains};
+
+import types.subtype.{is_subtype};
+
+/// Diagnostic code for forbidden equality, ordering, pattern-match, or field inspection on opaque `Origin`.
+E_ORIGIN_OPAQUE = "E_ORIGIN_OPAQUE";
+
+/// Private brand field identifying the opaque `Origin` structural record type.
+ORIGIN_BRAND_FIELD = "__zed_origin";
+
+/// Private brand atom tag identifying the opaque `Origin` structural record type.
+ORIGIN_BRAND_ATOM = "origin";
+
+/// One static or dynamic coordinate step extracted from an expression chain for `::keypath` / `::origin`.
+///
+/// ## Variants
+/// - [#index]: Dynamic collection index `receiver[idx]`.
+/// - [#field]: Static record/struct field `.name`.
+type KeypathStepAst = #index(ExprId) | #field(Utf8String);
+
+/// Checked lowering plan for a keypath, origin, or level-name query expression.
+///
+/// ## Variants
+/// - [#show]: `target::keypath` -> canonical formatted `"[c1, c2, ...]"`.
+/// - [#origin]: `target::origin` -> opaque runtime `Origin` tuple `(show_str, keypath_str)`.
+/// - [#originShow]: `origin.show` -> `$O(1)` diagnostic string extraction.
+/// - [#originKeypath]: `origin.keypath` -> `$O(1)` formatted keypath extraction.
+/// - [#entries]: `coll::keypaths` -> sorted array of canonical entry keypath strings.
+/// - [#levelNames]: `x::names` -> compile-time tuple of propagated level and leaf names (`§6.3`).
+type KeypathQuery = #show(ExprId, [KeypathStepAst])
+  | #origin(ExprId, Utf8String, Utf8String, [KeypathStepAst])
+  | #originShow(ExprId)
+  | #originKeypath(ExprId)
+  | #entries(ExprId)
+  | #levelNames([Utf8String]);
+
+/// Side-table holding `R3-02a` keypath provenance queries, checked surface `Expr::Remap` plans, opaque
+/// `Origin` type handle, and `§6.3` level names.
+///
+/// ## Fields
+/// - [origin_ty]: Pre-interned opaque `Origin` branded record type.
+/// - [origin_field]: Pre-interned brand field symbol `ORIGIN_BRAND_FIELD`.
+/// - [keypath_queries]: Checked keypath/origin/names query plans keyed by expression handle.
+/// - [remap_exprs]: Checked calculus-register `Expr::Remap` plans keyed by expression handle.
+/// - [expr_level_names]: Propagated canonical level names keyed by expression handle (`§6.3`).
+/// - [def_level_names]: Propagated canonical level names keyed by bound variable `DefId.raw` (`§6.3`).
+struct RemapWireTable {
+  origin_ty: TypeId,
+  origin_field: SymId,
+  keypath_queries: Map(ExprId, KeypathQuery),
+  remap_exprs: Map(ExprId, CheckedRemapExpr),
+  expr_level_names: Map(ExprId, [Utf8String]),
+  def_level_names: Map(int, [Utf8String]),
+}
+
+/// Constructs the canonical branded opaque `Origin` `TypeId` in [arena].
+make_origin_type(arena: TypeArena, interner: StringInterner) -> (TypeArena, StringInterner, TypeId) {
+  (it1, field) = interner_intern(interner, ORIGIN_BRAND_FIELD);
+  (it2, tag_sym) = interner_intern(it1, ORIGIN_BRAND_ATOM);
+  ra = arena_atom(arena, tag_sym.raw);
+  rr = arena_record(ra.arena, [RecordField(name: field.raw, ty: ra.id)]);
+  (rr.arena, it2, rr.id)
+}
+
+/// Initializes an empty [RemapWireTable] with the pre-interned opaque `Origin` type.
+remap_wire_table_new(arena: TypeArena, interner: StringInterner) -> (
+  TypeArena,
+  StringInterner,
+  RemapWireTable,
+) {
+  (ar1, it1, origin_ty) = make_origin_type(arena, interner);
+  (it2, origin_field) = interner_intern(it1, ORIGIN_BRAND_FIELD);
+  tbl = RemapWireTable(
+    origin_ty:,
+    origin_field:,
+    keypath_queries: Map(),
+    remap_exprs: Map(),
+    expr_level_names: Map(),
+    def_level_names: Map(),
+  );
+  (ar1, it2, tbl)
+}
+
+/// Evaluates `is_subtype(arena, sub, sup)` returning `false` on refusal.
+local sub_ok(arena: TypeArena, sub: TypeId, sup: TypeId) -> bool = match is_subtype(arena, sub.raw, sup.raw) {
+  #ok(b) -> b,
+  #refusal(_) -> false,
+};
+
+/// Returns `true` iff [ty] (ignoring failure atoms) contains the opaque `Origin` handle type in `$O(1)` /
+/// `$O(log |fields|)` without allocating.
+is_origin_ty(arena: TypeArena, wire: RemapWireTable, ty: TypeId) -> bool = if ty.raw == wire.origin_ty.raw {
+  true
+} else if !carrier_mask_contains(arena_carriers(arena, ty), #struct) { false } else {
+  loop {
+    initial stack: [TypeId] = [ty];
+    initial .hit = false;
+    while stack.len > 0 && !hit;
+    cur = stack[stack.len - 1] else #outOfBounds -> arena.never;
+    rest = stack.slice(0, stack.len - 1);
+    (st2, h2) = if cur.raw == wire.origin_ty.raw { (rest, true) } else if !carrier_mask_contains(
+      arena_carriers(arena, cur),
+      #struct,
+    ) { (rest, false) } else {
+      match arena_get(arena, cur) {
+        #union(arms) -> (rest.concat(arms), false),
+        #record(rec) -> {
+          has_brand = loop i {
+            initial .f = false;
+            while i < rec.fields.len && !f;
+            f' = match rec.fields[i] { #outOfBounds -> false, rf -> rf.name == wire.origin_field.raw };
+          }.f;
+          (rest, has_brand && sub_ok(arena, cur, wire.origin_ty))
+        },
+        #any -> (rest, false),
+        _ -> (rest, sub_ok(arena, cur, wire.origin_ty)),
+      }
+    };
+    stack' = st2;
+    hit' = h2;
+  }.hit
+};
+
+/// Extracts ordered index/field coordinate steps from [root] walking back to its root expression.
+extract_ast_keypath_steps(ast: AstArena, interner: StringInterner, root: ExprId) -> [KeypathStepAst] {
+  rev = loop {
+    initial cur = root;
+    initial .steps: [KeypathStepAst] = [];
+    initial done = false;
+    while !done;
+    match arena_expr(ast, cur) {
+      #index(ix) -> {
+        steps' = steps.push(#index(ix.index));
+        cur' = ix.receiver;
+      },
+      #field(f) -> {
+        steps' = steps.push(#field(interner_resolve_or_empty(interner, f.field)));
+        cur' = f.receiver;
+      },
+      #safeField(f) -> {
+        steps' = steps.push(#field(interner_resolve_or_empty(interner, f.field)));
+        cur' = f.receiver;
+      },
+      #annotated(a) -> {
+        cur' = a.expr;
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  }.steps;
+  loop {
+    initial i = rev.len - 1;
+    initial .out: [KeypathStepAst] = [];
+    while i >= 0;
+    out' = match rev[i] { #outOfBounds -> out, s -> out.push(s) };
+    i' = i - 1;
+  }.out
+}
+
+/// Computes the deterministic 12-hex-char BLAKE3 static provenance anchor `"kp:<12-hex>"` for [expr].
+compute_static_origin_anchor(
+  ast: AstArena,
+  interner: StringInterner,
+  expr: ExprId,
+  kind: Utf8String,
+) -> Utf8String {
+  h0 = hasher_new(#value).write_tag(167).write_str(kind);
+  hf = loop {
+    initial .h = h0;
+    initial cur = expr;
+    initial step = 0;
+    initial done = false;
+    while step < 32 && !done;
+    step' = step + 1;
+    match arena_expr(ast, cur) {
+      #none -> {
+        done' = true;
+      },
+      #name(sym) -> {
+        h' = h.write_tag(1).write_str(interner_resolve_or_empty(interner, sym));
+        done' = true;
+      },
+      #index(ix) -> {
+        h' = h.write_tag(2);
+        cur' = ix.receiver;
+      },
+      #field(f) -> {
+        h' = h.write_tag(3).write_str(interner_resolve_or_empty(interner, f.field));
+        cur' = f.receiver;
+      },
+      #safeField(f) -> {
+        h' = h.write_tag(3).write_str(interner_resolve_or_empty(interner, f.field));
+        cur' = f.receiver;
+      },
+      #remap(_) -> {
+        h' = h.write_tag(4);
+        done' = true;
+      },
+      _ -> {
+        h' = h.write_tag(5).write_u64(cur);
+        done' = true;
+      },
+    };
+  }.h;
+  "kp:" ++ hf.finish.to_hex.slice(0, 12)
+}

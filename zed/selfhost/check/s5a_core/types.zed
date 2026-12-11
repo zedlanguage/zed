@@ -15,6 +15,8 @@ import check.s5a_core.types_aux.{
   UnitRewrite,
 };
 
+import check.typed_holes.types.{HoleEnvState, TypedHoleRecord};
+
 import diag.bag.{DiagBag};
 
 import diag.model.{DiagDoc};
@@ -193,8 +195,18 @@ struct DivZeroOrigin { divisor_span: Span, op_span: Span }
 /// - [diag_len]: Length of diagnostic array at transaction entry.
 /// - [narrowed_stack_len]: Length of `narrowed_stack` at entry.
 /// - [refined_stack_len]: Length of `refined_local_stack` at entry.
+/// - [local_scope_len]: Length of `holes.local_scope_stack` at entry.
+/// - [holes_len]: Length of `holes.records` at entry.
 /// - [depth]: Nesting depth at transaction entry.
-struct TxMark { log_len: int, diag_len: int, narrowed_stack_len: int, refined_stack_len: int, depth: int }
+struct TxMark {
+  log_len: int,
+  diag_len: int,
+  narrowed_stack_len: int,
+  refined_stack_len: int,
+  local_scope_len: int,
+  holes_len: int,
+  depth: int,
+}
 
 /// Single undo log entry recorded by [TrialTx].
 type UndoEntry = #defType(int, TypeId | #none)
@@ -268,6 +280,7 @@ struct CheckInputs {
 /// - [resolved_builtin_spans]: Set of resolved built-in span keys `(file, start, end)`.
 /// - [effects]: Inferred `EffectTable`.
 /// - [blocks]: Four-form `BlockTable`.
+/// - [typed_holes]: Collected typed `?` hole records.
 /// - [diags]: Collected `DiagBag`.
 struct TypedUnit {
   arena: TypeArena,
@@ -286,6 +299,7 @@ struct TypedUnit {
   resolved_builtin_spans: Set((int, int, int)),
   effects: EffectTable,
   blocks: BlockTable,
+  typed_holes: [TypedHoleRecord],
   diags: DiagBag,
 }
 
@@ -324,6 +338,7 @@ struct TypedUnit {
 /// - [def_names]: Map from `DefId.raw` to `SymId`.
 /// - [narrowed_stack]: Ordered stack of narrowed `DefId`s (`O(1)` constraint extraction).
 /// - [refined_local_stack]: Ordered stack of `(SymId, DefId)` refined locals.
+/// - [holes]: Mutable typed `?` hole tracking state.
 /// - [div_origins]: Map from `ExprId` to [DivZeroOrigin].
 /// - [div_by_zero_sym]..[main_args_ty]: Pre-interned built-in failure atoms and prelude types.
 /// - [unreachable]: `true` when current branch is statically unreachable.
@@ -362,6 +377,7 @@ struct TypeEnv {
   def_names: Map(int, SymId),
   narrowed_stack: [DefId],
   refined_local_stack: [(SymId, DefId)],
+  holes: HoleEnvState,
   div_origins: Map(ExprId, DivZeroOrigin),
   div_by_zero_sym: SymId,
   div_by_zero_ty: TypeId,

@@ -16,6 +16,20 @@ import syntax.ast.side.{arena_type_facets};
 
 import zir.ffi_meta.{OptUtf8String, ZirFfiPrim};
 
+/// Appends annotations [xs] onto [acc] in place (`RC=1` safe).
+local push_annots(acc: [Annot], xs: [Annot]) -> [Annot] = loop i {
+  initial .o = acc;
+  while i < xs.len;
+  o' = match xs[i] { #outOfBounds -> o, a -> o.push(a) };
+}.o;
+
+/// Appends AST type handles [xs] onto [stack] in place (`RC=1` safe).
+local push_ast_tys(stack: [TypeId], xs: [TypeId]) -> [TypeId] = loop i {
+  initial .s = stack;
+  while i < xs.len;
+  s' = match xs[i] { #outOfBounds -> s, t -> s.push(t) };
+}.s;
+
 /// Unwraps outer `#annotated` layers on [did], returning `(annots, inner_decl_id)`.
 unwrap_decl_annots(ast: AstArena, did: DeclId) -> ([Annot], DeclId) {
   st = loop {
@@ -25,7 +39,7 @@ unwrap_decl_annots(ast: AstArena, did: DeclId) -> ([Annot], DeclId) {
     while !done;
     match arena_decl(ast, cur) {
       #annotated(an) -> {
-        acc' = acc ++ an.annots;
+        acc' = push_annots(acc, an.annots);
         cur' = an.decl;
       },
       _ -> {
@@ -133,7 +147,7 @@ type_tree_has_facet(ast: AstArena, root: TypeId, interner: StringInterner, want:
       hit' = true;
       stack' = rest;
     } else {
-      stack' = match arena_ty(ast, tid) { #or(arms) -> rest ++ arms, _ -> rest };
+      stack' = match arena_ty(ast, tid) { #or(arms) -> push_ast_tys(rest, arms), _ -> rest };
     };
   }.hit
 }
@@ -217,7 +231,7 @@ extract_release_sym(
       }.h,
     };
     found' = hit;
-    stack' = match arena_ty(ast, tid) { #or(arms) -> rest ++ arms, _ -> rest };
+    stack' = match arena_ty(ast, tid) { #or(arms) -> push_ast_tys(rest, arms), _ -> rest };
   }.found
 }
 

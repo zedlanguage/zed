@@ -134,7 +134,7 @@ local step_unclassified_expr(
       initial .sok = true;
       while sok && i < b.stmts.len;
       sid = b.stmts[i] else #outOfBounds -> -1;
-      is_ret = match arena_stmt(ast, sid) { #return(_) -> true, _ -> false };
+      is_ret = arena_stmt(ast, sid) is #return(_);
       if stmt_exposes_for_prepass(ast, interner, sid) || is_ret {
         sok' = false;
       } else {
@@ -161,7 +161,7 @@ local step_unclassified_expr(
     (srest.push(lp.body), saw_block, true)
   },
   #call(c) -> if is_known_empty_call(tbl, ast, resolved, interner, c.callee) {
-    sb = saw_block || match check_env_expr_ty(env, eid) { #none -> true, _ -> false };
+    sb = saw_block || check_env_expr_ty(env, eid) is #none;
     (srest, sb, true)
   } else { (srest, saw_block, false) },
   #methodCall(mc) -> {

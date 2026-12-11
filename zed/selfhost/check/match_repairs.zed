@@ -1,4 +1,4 @@
-//! Verified closed [RepairOption] synthesizers for `match` exhaustiveness, unreachable arms, and overlapping
+//! Verified closed `RepairOption` synthesizers for `match` exhaustiveness, unreachable arms, and overlapping
 //! guarded or-patterns (`R2-02`).
 //!
 //! Mirrors: crates/zed-check/src/match_repairs.rs
@@ -24,7 +24,7 @@ local slice_src(src: Utf8String, span: Span) -> Utf8String | #none {
   } else { #none }
 }
 
-/// Returns a canonical surface fallback literal for an expected [TypeId] in repair suggestions.
+/// Returns a canonical surface fallback literal for an expected `TypeId` in repair suggestions.
 default_fallback_for_expected(arena: TypeArena, expected_ty: TypeId) -> Utf8String = match arena_get(
   arena,
   expected_ty,

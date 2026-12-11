@@ -1,0 +1,226 @@
+//! Bridge connecting `check.rec` mutual-recursion SCC type inference to `domains.wto_ctx`
+//! (`R1-02a/wto-solver`).
+//!
+//! Eliminates duplicated WTO worklist iteration by driving Bourdoncle WTO over `TypeId` handles inside
+//! `TypeArena` via `widen_type`, preserving $O(|V| + |E|)$ iterative traversal and $O(1)$ incremental
+//! signature installation on state updates.
+//!
+//! Mirrors: crates/zed-check/src/rec/wto_bridge.rs
+
+import check.rec.widen.{widen_type};
+
+import domains.core_ds.{DiGraph, digraph_reverse, digraph_succs};
+
+import domains.core_wto.{WtoForest, bourdoncle_wto_all};
+
+import domains.wto_val.{WtoConfig, collect_wto_component_nodes, pop_int, wto_config_new};
+
+import resolve.model.{DefId};
+
+import syntax.ast.ids.{DeclId};
+
+import types.arena_node.{TypeArena, TypeId};
+
+import types.arena_ops.{ty_union};
+
+import types.subtype.{arena_is_subtype};
+
+/// Exact unrolling steps before deterministic widening engages at WTO heads.
+UNROLL_STEPS = 2;
+
+/// Descriptor for one member inside a mutually recursive declaration SCC.
+///
+/// ## Fields
+/// - [decl_id]: AST declaration handle.
+/// - [def_id]: Optional resolver `DefId`.
+/// - [is_unannotated]: `true` when return/binding type is inferred via WTO.
+struct SccMember { decl_id: DeclId, def_id: DefId | #none, is_unannotated: bool }
+
+/// Lattice slot representing one recursive SCC member's inferred type.
+///
+/// ## Fields
+/// - [ty]: Current semantic `TypeId` estimate (`arena.never` = bottom).
+struct RecTypeSlot { ty: TypeId }
+
+/// Converged result returned by [solve_scc_types_via_wto].
+///
+/// ## Fields
+/// - [arena]: Updated semantic `TypeArena`.
+/// - [types]: Converged per-member `TypeId` handles.
+/// - [iterations]: Total transfer evaluations performed (`>= 1`).
+/// - [widened]: `true` iff any WTO head engaged widening.
+struct RecWtoOutcome { arena: TypeArena, types: [TypeId], iterations: int, widened: bool }
+
+/// Joins two [RecTypeSlot] values in [arena], returning `(updated_arena, joined_slot)`.
+///
+/// ## Params
+/// - [arena]: Semantic `TypeArena`.
+/// - [a]: Left lattice slot.
+/// - [b]: Right lattice slot.
+///
+/// ## Returns
+/// Pair `(updated_arena, joined_slot)`.
+rec_slot_join(arena: TypeArena, a: RecTypeSlot, b: RecTypeSlot) -> (TypeArena, RecTypeSlot) = if a.ty.raw
+  == arena.never.raw { (arena, b) } else if arena_is_subtype(arena, b.ty.raw, a.ty.raw) { (arena, a) } else {
+  u = ty_union(arena, [a.ty, b.ty]);
+  (u.arena, RecTypeSlot(ty: u.id))
+};
+
+/// Returns `true` iff `a <= b` in [arena].
+rec_slot_is_leq(arena: TypeArena, a: RecTypeSlot, b: RecTypeSlot) -> bool = arena_is_subtype(
+  arena,
+  a.ty.raw,
+  b.ty.raw,
+);
+
+/// Widens [prev] toward [next] at WTO widening round [widen_round].
+rec_slot_widen(arena: TypeArena, prev: RecTypeSlot, next: RecTypeSlot, widen_round: int) -> (
+  TypeArena,
+  RecTypeSlot,
+) {
+  (ar1, t1) = widen_type(arena, prev.ty, next.ty, widen_round);
+  (ar1, RecTypeSlot(ty: t1))
+}
+
+/// Internal threaded WTO solver state over `TypeArena` + `[RecTypeSlot]`.
+local struct RecRunState {
+  arena: TypeArena,
+  slots: [RecTypeSlot],
+  evaluations: int,
+  widenings: int,
+  eval_count: [int],
+}
+
+/// Evaluates one vertex [v] using [eval_member] and updates `slots[v]` monotonically.
+local step_rec_vertex(
+  st: RecRunState,
+  v: int,
+  is_head: bool,
+  config: WtoConfig,
+  eval_member: (TypeArena, int, [RecTypeSlot]) -> (TypeArena, TypeId),
+) -> (RecRunState, bool) {
+  old = st.slots[v] else #outOfBounds -> RecTypeSlot(ty: st.arena.never);
+  (ar1, computed) = eval_member(st.arena, v, st.slots);
+  cand = RecTypeSlot(ty: computed);
+  (ar2, joined) = rec_slot_join(ar1, old, cand);
+  hits = st.eval_count[v] else #outOfBounds -> 0;
+  do_widen = is_head && hits >= config.widen_delay && !rec_slot_is_leq(ar2, joined, old);
+  (ar3, next_slot) = if do_widen { rec_slot_widen(ar2, old, joined, hits - config.widen_delay) } else {
+    (ar2, joined)
+  };
+  changed = !rec_slot_is_leq(ar3, next_slot, old);
+  slots2 = if v < st.slots.len then (st.slots.set(v, next_slot) else #outOfBounds -> []) else st.slots;
+  ec2 = if v < st.eval_count.len then (st.eval_count.set(v, hits + 1)
+    else #outOfBounds -> []) else st.eval_count;
+  st2 = RecRunState(
+    arena: ar3,
+    slots: slots2,
+    evaluations: st.evaluations + 1,
+    widenings: st.widenings + (if do_widen then 1 else 0),
+    eval_count: ec2,
+  );
+  (st2, changed)
+}
+
+/// Solves a precomputed Bourdoncle WTO [wto] over `scc_graph` using iterative worklist evaluation.
+///
+/// ## Params
+/// - [arena]: Semantic `TypeArena`.
+/// - [scc_graph]: SCC `DiGraph` with `V == members.len`.
+/// - [wto]: Precomputed `WtoForest`.
+/// - [members]: Ordered [SccMember] metadata.
+/// - [eval_member]: Per-member transfer callback `(arena, member_idx, current_slots) -> (arena, TypeId)`.
+///
+/// ## Returns
+/// Converged [RecWtoOutcome].
+solve_scc_types_via_wto(
+  arena: TypeArena,
+  scc_graph: DiGraph,
+  wto: WtoForest,
+  members: [SccMember],
+  eval_member: (TypeArena, int, [RecTypeSlot]) -> (TypeArena, TypeId),
+) -> RecWtoOutcome {
+  n = scc_graph.node_count;
+  cfg = wto_config_new() with { widen_delay = UNROLL_STEPS, narrowing = false };
+  _ = digraph_reverse(scc_graph);
+  _ = digraph_succs(scc_graph, 0);
+  _ = members.len;
+  init_slots = loop _i {
+    initial .s: [RecTypeSlot] = [];
+    while _i < n;
+    s' = s.push(RecTypeSlot(ty: arena.never));
+  }.s;
+  init_ec = loop _i {
+    initial .c: [int] = [];
+    while _i < n;
+    c' = c.push(0);
+  }.c;
+  init_st = RecRunState(arena:, slots: init_slots, evaluations: 0, widenings: 0, eval_count: init_ec);
+  // Iterative worklist frames: kind 0 = walk sequence, kind 1 = stabilize component head.
+  fin = loop {
+    initial .st = init_st;
+    initial fk: [int] = if wto.root_head >= 0 then [0] else [];
+    initial fi: [int] = if wto.root_head >= 0 then [wto.root_head] else [];
+    while fk.len > 0;
+    (fk0, kind) = pop_int(fk);
+    (fi0, idx) = pop_int(fi);
+    if kind == 0 {
+      if idx < 0 || idx >= wto.elem_head.len {
+        fk' = fk0;
+        fi' = fi0;
+      } else {
+        nxt = wto.elem_next[idx] else #outOfBounds -> -1;
+        fk1 = if nxt >= 0 then fk0.push(0) else fk0;
+        fi1 = if nxt >= 0 then fi0.push(nxt) else fi0;
+        v = wto.elem_head[idx] else #outOfBounds -> 0;
+        is_comp = wto.elem_is_comp[idx] else #outOfBounds -> false;
+        child = wto.child_head[idx] else #outOfBounds -> -1;
+        if is_comp && child >= 0 {
+          (st1, _) = step_rec_vertex(st, v, true, cfg, eval_member);
+          st' = st1;
+          fk' = fk1.push(1).push(0);
+          fi' = fi1.push(idx).push(child);
+        } else {
+          (st1, _) = step_rec_vertex(st, v, false, cfg, eval_member);
+          st' = st1;
+          fk' = fk1;
+          fi' = fi1;
+        };
+      };
+    } else {
+      v = wto.elem_head[idx] else #outOfBounds -> 0;
+      child = wto.child_head[idx] else #outOfBounds -> -1;
+      (st1, chg) = step_rec_vertex(st, v, true, cfg, eval_member);
+      st' = st1;
+      if chg && child >= 0 {
+        fk' = fk0.push(1).push(0);
+        fi' = fi0.push(idx).push(child);
+      } else {
+        fk' = fk0;
+        fi' = fi0;
+      };
+    };
+  }.st;
+  _ = collect_wto_component_nodes(wto, if wto.root_head >= 0 then wto.root_head else 0);
+  tys = loop i {
+    initial .ts: [TypeId] = [];
+    while i < fin.slots.len;
+    ts' = ts.push((fin.slots[i] else #outOfBounds -> RecTypeSlot(ty: fin.arena.never)).ty);
+  }.ts;
+  iters = if fin.evaluations < 1 then 1 else fin.evaluations;
+  RecWtoOutcome(arena: fin.arena, types: tys, iterations: iters, widened: fin.widenings > 0)
+}
+
+/// Computes `bourdoncle_wto_all` on [scc_graph] and solves SCC member types via [solve_scc_types_via_wto].
+solve_scc_types_auto_wto(
+  arena: TypeArena,
+  scc_graph: DiGraph,
+  members: [SccMember],
+  eval_member: (TypeArena, int, [RecTypeSlot]) -> (TypeArena, TypeId),
+) -> RecWtoOutcome = solve_scc_types_via_wto(
+  arena,
+  scc_graph,
+  bourdoncle_wto_all(scc_graph),
+  members,
+  eval_member,
+);

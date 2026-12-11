@@ -28,20 +28,6 @@ import syntax.ast.expr_ops.{MatchArm};
 
 import syntax.ast.ids.{ExprId};
 
-/// Updates `if_frames[idx]` in place (`RC=1` safe).
-local set_if_frame(xs: [IfFrame], idx: int, val: IfFrame) -> [IfFrame] = if idx >= 0 && idx < xs.len {
-  xs.set(idx, val) else #outOfBounds -> []
-} else { xs };
-
-/// Updates `match_frames[idx]` in place (`RC=1` safe).
-local set_match_frame(xs: [MatchFrame], idx: int, val: MatchFrame) -> [MatchFrame] = if idx >= 0
-  && idx < xs.len { xs.set(idx, val) else #outOfBounds -> [] } else { xs };
-
-/// Updates `else_frames[idx]` in place (`RC=1` safe).
-local set_else_frame(xs: [ElseFrame], idx: int, val: ElseFrame) -> [ElseFrame] = if idx >= 0 && idx < xs.len {
-  xs.set(idx, val) else #outOfBounds -> []
-} else { xs };
-
 /// Dispatches `if` branches after evaluating condition [cond].
 local after_if_cond(
   lt: LoopTransfer,
@@ -90,31 +76,29 @@ local after_if_cond(
 
 /// Saves `then` arm delta and resets reachability before entering `else`.
 local if_switch_to_else(lt: LoopTransfer) -> LoopTransfer = if lt.if_frames.len == 0 { lt } else {
-  idx = lt.if_frames.len - 1;
-  match lt.if_frames[idx] {
-    #outOfBounds -> lt,
-    fr -> {
-      (cur1, td) = we_rollback_arm(lt.cur, fr.mark);
-      lt with {
-        cur = cur1 with { reachable = true },
-        if_frames = set_if_frame(lt.if_frames, idx, fr with { then_delta = td }),
-      }
-    },
-  }
+  ei: [IfFrame] = [];
+  dflt_if = IfFrame(mark: 0, then_delta: #none, one_armed_span: #none);
+  ifs = lt.if_frames;
+  lt0 = lt with { if_frames = ei };
+  (irest, fr) = ifs.pop() else #empty -> (ei, dflt_if);
+  (cur1, td) = we_rollback_arm(lt0.cur, fr.mark);
+  lt0 with { cur = cur1 with { reachable = true }, if_frames = irest.push(fr with { then_delta = td }) }
 };
 
 /// Joins completed `if` or short-circuit branch arms.
 local if_join(lt: LoopTransfer, one_armed: bool) -> LoopTransfer = if lt.if_frames.len == 0 { lt } else {
   ei: [IfFrame] = [];
   dflt_if = IfFrame(mark: 0, then_delta: #none, one_armed_span: #none);
-  (irest, fr) = lt.if_frames.pop() else #empty -> (ei, dflt_if);
-  (cur1, arm_delta) = we_rollback_arm(lt.cur, fr.mark);
+  ifs = lt.if_frames;
+  lt0 = lt with { if_frames = ei };
+  (irest, fr) = ifs.pop() else #empty -> (ei, dflt_if);
+  (cur1, arm_delta) = we_rollback_arm(lt0.cur, fr.mark);
   empty_d: WriteDelta = [];
   (deltas, sp) = if one_armed { ([arm_delta, empty_d], fr.one_armed_span) } else {
     ([fr.then_delta, arm_delta], #none)
   };
   cur2 = we_finish_branch_join(cur1, deltas, sp);
-  lt with { cur = cur2, if_frames = irest }
+  lt0 with { cur = cur2, if_frames = irest }
 };
 
 /// Enters optional short-circuit RHS after LHS of `&&`/`||`.
@@ -153,39 +137,41 @@ local match_step_arm(lt: LoopTransfer) -> LoopTransfer = if lt.match_frames.len 
   ea: [MatchArm] = [];
   eg: WriteDelta = [];
   ed: [WriteDelta | #none] = [];
-  (mrest, fr) = lt.match_frames.pop()
+  mfs = lt.match_frames;
+  lt0 = lt with { match_frames = em };
+  (mrest, fr) = mfs.pop()
     else #empty -> (em, MatchFrame(arms: ea, arm_idx: 0, base_mark: 0, guard_accum: eg, arm_deltas: ed));
   if fr.arm_idx >= fr.arms.len {
-    cur1 = we_finish_branch_join(lt.cur, fr.arm_deltas, #none);
-    lt with { cur = cur1, match_frames = mrest }
+    cur1 = we_finish_branch_join(lt0.cur, fr.arm_deltas, #none);
+    lt0 with { cur = cur1, match_frames = mrest }
   } else {
     match fr.arms[fr.arm_idx] {
-      #outOfBounds -> lt with { match_frames = mrest },
+      #outOfBounds -> lt0 with { match_frames = mrest },
       arm -> {
         live_guard: ExprId | #none = match arm.guard {
           #none -> #none,
-          g -> if !dead_is_branch_dead(lt.dead, g) then g else #none,
+          g -> if !dead_is_branch_dead(lt0.dead, g) then g else #none,
         };
         match live_guard {
-          #none -> if !dead_is_branch_dead(lt.dead, arm.body) {
-            cur1 = we_apply_delta(lt.cur with { reachable = true }, fr.guard_accum);
-            lt with {
+          #none -> if !dead_is_branch_dead(lt0.dead, arm.body) {
+            cur1 = we_apply_delta(lt0.cur with { reachable = true }, fr.guard_accum);
+            lt0 with {
               cur = cur1,
               match_frames = mrest.push(fr),
-              work = lt.work.push(#control(#matchAfterBody)).push(#evalExpr(arm.body, #none)),
+              work = lt0.work.push(#control(#matchAfterBody)).push(#evalExpr(arm.body, #none)),
             }
           } else {
-            lt with {
+            lt0 with {
               match_frames = mrest.push(fr with { arm_idx = fr.arm_idx + 1 }),
-              work = lt.work.push(#control(#matchStepArm)),
+              work = lt0.work.push(#control(#matchStepArm)),
             }
           },
           g -> {
-            cur1 = we_apply_delta(lt.cur with { reachable = true }, fr.guard_accum);
-            lt with {
+            cur1 = we_apply_delta(lt0.cur with { reachable = true }, fr.guard_accum);
+            lt0 with {
               cur = cur1,
               match_frames = mrest.push(fr),
-              work = lt.work.push(#control(#matchAfterGuard(arm.body))).push(#evalExpr(g, #none)),
+              work = lt0.work.push(#control(#matchAfterGuard(arm.body))).push(#evalExpr(g, #none)),
             }
           },
         }
@@ -198,41 +184,35 @@ local match_step_arm(lt: LoopTransfer) -> LoopTransfer = if lt.match_frames.len 
 local match_after_guard(lt: LoopTransfer, body: ExprId) -> LoopTransfer = if lt.match_frames.len == 0 {
   lt with { work = lt.work.push(#control(#matchStepArm)) }
 } else {
-  idx = lt.match_frames.len - 1;
+  em: [MatchFrame] = [];
+  ea: [MatchArm] = [];
+  eg: WriteDelta = [];
+  ed: [WriteDelta | #none] = [];
   body_dead = dead_is_branch_dead(lt.dead, body);
-  match lt.match_frames[idx] {
-    #outOfBounds -> lt with { work = lt.work.push(#control(#matchStepArm)) },
-    fr -> {
-      (cur1, gd_opt) = we_rollback_arm(lt.cur, fr.base_mark);
-      ga1 = match gd_opt { #none -> fr.guard_accum, sg -> we_join_delta_pair(cur1, fr.guard_accum, sg) };
-      match gd_opt {
-        #none -> lt with {
-          cur = cur1,
-          match_frames = set_match_frame(
-            lt.match_frames,
-            idx,
-            fr with { guard_accum = ga1, arm_idx = fr.arm_idx + 1 },
-          ),
-          work = lt.work.push(#control(#matchStepArm)),
-        },
-        sg -> if !body_dead {
-          cur2 = we_apply_delta(cur1 with { reachable = true }, sg);
-          lt with {
-            cur = cur2,
-            match_frames = set_match_frame(lt.match_frames, idx, fr with { guard_accum = ga1 }),
-            work = lt.work.push(#control(#matchAfterBody)).push(#evalExpr(body, #none)),
-          }
-        } else {
-          lt with {
-            cur = cur1,
-            match_frames = set_match_frame(
-              lt.match_frames,
-              idx,
-              fr with { guard_accum = ga1, arm_idx = fr.arm_idx + 1 },
-            ),
-            work = lt.work.push(#control(#matchStepArm)),
-          }
-        },
+  mfs = lt.match_frames;
+  lt0 = lt with { match_frames = em };
+  (mrest, fr) = mfs.pop()
+    else #empty -> (em, MatchFrame(arms: ea, arm_idx: 0, base_mark: 0, guard_accum: eg, arm_deltas: ed));
+  (cur1, gd_opt) = we_rollback_arm(lt0.cur, fr.base_mark);
+  ga1 = match gd_opt { #none -> fr.guard_accum, sg -> we_join_delta_pair(cur1, fr.guard_accum, sg) };
+  match gd_opt {
+    #none -> lt0 with {
+      cur = cur1,
+      match_frames = mrest.push(fr with { guard_accum = ga1, arm_idx = fr.arm_idx + 1 }),
+      work = lt0.work.push(#control(#matchStepArm)),
+    },
+    sg -> if !body_dead {
+      cur2 = we_apply_delta(cur1 with { reachable = true }, sg);
+      lt0 with {
+        cur = cur2,
+        match_frames = mrest.push(fr with { guard_accum = ga1 }),
+        work = lt0.work.push(#control(#matchAfterBody)).push(#evalExpr(body, #none)),
+      }
+    } else {
+      lt0 with {
+        cur = cur1,
+        match_frames = mrest.push(fr with { guard_accum = ga1, arm_idx = fr.arm_idx + 1 }),
+        work = lt0.work.push(#control(#matchStepArm)),
       }
     },
   }
@@ -242,21 +222,19 @@ local match_after_guard(lt: LoopTransfer, body: ExprId) -> LoopTransfer = if lt.
 local match_after_body(lt: LoopTransfer) -> LoopTransfer = if lt.match_frames.len == 0 {
   lt with { work = lt.work.push(#control(#matchStepArm)) }
 } else {
-  idx = lt.match_frames.len - 1;
-  match lt.match_frames[idx] {
-    #outOfBounds -> lt with { work = lt.work.push(#control(#matchStepArm)) },
-    fr -> {
-      (cur1, res) = we_rollback_arm(lt.cur, fr.base_mark);
-      lt with {
-        cur = cur1,
-        match_frames = set_match_frame(
-          lt.match_frames,
-          idx,
-          fr with { arm_deltas = fr.arm_deltas.push(res), arm_idx = fr.arm_idx + 1 },
-        ),
-        work = lt.work.push(#control(#matchStepArm)),
-      }
-    },
+  em: [MatchFrame] = [];
+  ea: [MatchArm] = [];
+  eg: WriteDelta = [];
+  ed: [WriteDelta | #none] = [];
+  mfs = lt.match_frames;
+  lt0 = lt with { match_frames = em };
+  (mrest, fr) = mfs.pop()
+    else #empty -> (em, MatchFrame(arms: ea, arm_idx: 0, base_mark: 0, guard_accum: eg, arm_deltas: ed));
+  (cur1, res) = we_rollback_arm(lt0.cur, fr.base_mark);
+  lt0 with {
+    cur = cur1,
+    match_frames = mrest.push(fr with { arm_deltas = fr.arm_deltas.push(res), arm_idx = fr.arm_idx + 1 }),
+    work = lt0.work.push(#control(#matchStepArm)),
   }
 };
 
@@ -297,17 +275,19 @@ local else_step_arm(lt: LoopTransfer) -> LoopTransfer = if lt.else_frames.len ==
   ee: [ElseFrame] = [];
   eb: [ExprId] = [];
   ed: [WriteDelta | #none] = [];
-  (erest, fr) = lt.else_frames.pop()
+  efs = lt.else_frames;
+  lt0 = lt with { else_frames = ee };
+  (erest, fr) = efs.pop()
     else #empty -> (ee, ElseFrame(bodies: eb, arm_idx: 0, base_mark: 0, arm_deltas: ed));
   if fr.arm_idx >= fr.bodies.len {
-    cur1 = we_finish_branch_join(lt.cur, fr.arm_deltas, #none);
-    lt with { cur = cur1, else_frames = erest }
+    cur1 = we_finish_branch_join(lt0.cur, fr.arm_deltas, #none);
+    lt0 with { cur = cur1, else_frames = erest }
   } else {
     b = fr.bodies[fr.arm_idx] else #outOfBounds -> 0;
-    lt with {
-      cur = lt.cur with { reachable = true },
+    lt0 with {
+      cur = lt0.cur with { reachable = true },
       else_frames = erest.push(fr),
-      work = lt.work.push(#control(#elseAfterArm)).push(#evalExpr(b, #none)),
+      work = lt0.work.push(#control(#elseAfterArm)).push(#evalExpr(b, #none)),
     }
   }
 };
@@ -316,21 +296,18 @@ local else_step_arm(lt: LoopTransfer) -> LoopTransfer = if lt.else_frames.len ==
 local else_after_arm(lt: LoopTransfer) -> LoopTransfer = if lt.else_frames.len == 0 {
   lt with { work = lt.work.push(#control(#elseStepArm)) }
 } else {
-  idx = lt.else_frames.len - 1;
-  match lt.else_frames[idx] {
-    #outOfBounds -> lt with { work = lt.work.push(#control(#elseStepArm)) },
-    fr -> {
-      (cur1, res) = we_rollback_arm(lt.cur, fr.base_mark);
-      lt with {
-        cur = cur1,
-        else_frames = set_else_frame(
-          lt.else_frames,
-          idx,
-          fr with { arm_deltas = fr.arm_deltas.push(res), arm_idx = fr.arm_idx + 1 },
-        ),
-        work = lt.work.push(#control(#elseStepArm)),
-      }
-    },
+  ee: [ElseFrame] = [];
+  eb: [ExprId] = [];
+  ed: [WriteDelta | #none] = [];
+  efs = lt.else_frames;
+  lt0 = lt with { else_frames = ee };
+  (erest, fr) = efs.pop()
+    else #empty -> (ee, ElseFrame(bodies: eb, arm_idx: 0, base_mark: 0, arm_deltas: ed));
+  (cur1, res) = we_rollback_arm(lt0.cur, fr.base_mark);
+  lt0 with {
+    cur = cur1,
+    else_frames = erest.push(fr with { arm_deltas = fr.arm_deltas.push(res), arm_idx = fr.arm_idx + 1 }),
+    work = lt0.work.push(#control(#elseStepArm)),
   }
 };
 

@@ -1,4 +1,4 @@
-//! Strictly iterative `O(V + E)` C-ABI representability analysis over [TypeArena].
+//! Strictly iterative `O(V + E)` C-ABI representability analysis over `TypeArena`.
 //!
 //! Mirrors: crates/zed-check/src/ffi/represent.rs
 
@@ -37,7 +37,7 @@ import types.arena_node.{TypeArena, TypeId, TypeNode};
 
 import types.float_domain.{FloatKind};
 
-/// Classifies a refined [IntDomain] into its smallest C11 fixed-width integer `(bytes, signed)`.
+/// Classifies a refined `IntDomain` into its smallest C11 fixed-width integer `(bytes, signed)`.
 classify_int_domain(dom: IntDomain) -> (int, bool) | #none = match dom.interval {
   #empty -> #none,
   #range(lo, hi) -> match lo {
@@ -141,7 +141,7 @@ local eval_array_repr(
   }
 }
 
-/// Evaluates C-ABI representability for one [TypeId] whose children are already in [memo].
+/// Evaluates C-ABI representability for one `TypeId` whose children are already in [memo].
 local eval_type_repr(ctx: ReprCtx, tid: TypeId, memo: Map(int, CReprSummary)) -> #ok(CReprSummary)
   | #err(FfiViolation) = match ty_arena_get(ctx.arena, tid) {
   #none -> #err(ffi_unrep(ctx.span, ctx.context, "unknown type id", #none, #none)),

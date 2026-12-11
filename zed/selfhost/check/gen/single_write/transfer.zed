@@ -48,7 +48,7 @@ import syntax.ast.ids.{DeclId, ExprId, StmtId};
 /// Returns `true` when dot-metadata indicates a plain non-destructured binding.
 local is_plain_destruct(meta: DotBindMeta | #none) -> bool = match meta {
   #none -> true,
-  m -> match m.destruct { #plain -> true, _ -> false },
+  m -> m.destruct is #plain,
 };
 
 /// Appends index-key expression evaluation tasks in reverse order onto [work].
@@ -307,8 +307,10 @@ check_loop(
   fin = loop {
     initial .lt = lt0;
     while lt.work.len > 0;
-    (wrest, task) = lt.work.pop() else #empty -> (et, #terminateReturn);
-    lt_s = lt with { work = wrest };
+    wk0 = lt.work;
+    lt_w = lt with { work = et };
+    (wrest, task) = wk0.pop() else #empty -> (et, #terminateReturn);
+    lt_s = lt_w with { work = wrest };
     lt' = match task {
       #evalExpr(id, sid) -> eval_expr(lt_s, id, sid),
       #evalStmt(sid) -> eval_stmt(lt_s, sid),

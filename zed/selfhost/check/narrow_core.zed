@@ -61,7 +61,7 @@ flip_cmp(op: CmpOp) -> CmpOp = match op {
   #ge -> #le,
 };
 
-/// Maps a comparison [BinOp] to its raw [CmpOp], or `#none` for non-comparison operators.
+/// Maps a comparison `BinOp` to its raw `CmpOp`, or `#none` for non-comparison operators.
 binop_to_raw_cmp(op: BinOp) -> CmpOp | #none = match op {
   #eq -> #eq,
   #ne -> #ne,
@@ -72,7 +72,7 @@ binop_to_raw_cmp(op: BinOp) -> CmpOp | #none = match op {
   _ -> #none,
 };
 
-/// Resolves [expr_id] to a single variable [DefId] when it is an identifier reference.
+/// Resolves [expr_id] to a single variable `DefId` when it is an identifier reference.
 resolve_single_var(ast: AstArena, resolved: ResolvedUnit, expr_id: ExprId) -> DefId | #none {
   match arena_expr(ast, expr_id) {
     #name(_) -> match resolved.tables.expr_res.get(expr_id) {
@@ -83,7 +83,7 @@ resolve_single_var(ast: AstArena, resolved: ResolvedUnit, expr_id: ExprId) -> De
   }
 }
 
-/// Returns the active [ScalarDomain] of [def_id] in [env], falling back to its effective type.
+/// Returns the active `ScalarDomain` of [def_id] in [env], falling back to its effective type.
 env_scalar_domain(env: TypeEnv, def_id: DefId) -> ScalarDomain = match env.domains.get(def_id.raw) {
   #notFound -> match env_effective_type(env, def_id) {
     #none -> #top,
@@ -99,7 +99,7 @@ apply_narrowed_type(env: TypeEnv, def_id: DefId, narrowed: TypeId) -> TypeEnv {
   } else { env_set_narrowed(env, def_id, narrowed) }
 }
 
-/// Intersects a narrowed [ScalarDomain] back onto [def_id]'s active semantic type.
+/// Intersects a narrowed `ScalarDomain` back onto [def_id]'s active semantic type.
 merge_narrowed_domain(env: TypeEnv, def_id: DefId, dom: ScalarDomain) -> TypeEnv {
   match env_effective_type(env, def_id) {
     #none -> env,
@@ -125,7 +125,7 @@ merge_narrowed_domain(env: TypeEnv, def_id: DefId, dom: ScalarDomain) -> TypeEnv
   }
 }
 
-/// Applies a single-variable [Guard] on [def_id] via `domains.preimage.narrow_guard`.
+/// Applies a single-variable `Guard` on [def_id] via `domains.preimage.narrow_guard`.
 apply_guard_1(env: TypeEnv, def_id: DefId, guard: Guard) -> TypeEnv {
   dom = env_scalar_domain(env, def_id);
   match narrow_guard([dom], guard) {
@@ -139,7 +139,7 @@ apply_guard_1(env: TypeEnv, def_id: DefId, guard: Guard) -> TypeEnv {
   }
 }
 
-/// Applies a two-variable relational [Guard] on `(x_def, y_def)` via `narrow_guard`.
+/// Applies a two-variable relational `Guard` on `(x_def, y_def)` via `narrow_guard`.
 apply_two_var_guard(env: TypeEnv, x_def: DefId, y_def: DefId, guard: Guard) -> TypeEnv {
   if x_def.raw == y_def.raw {
     match guard {

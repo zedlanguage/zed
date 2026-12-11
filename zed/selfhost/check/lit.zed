@@ -279,7 +279,7 @@ f64_bits_to_kind_bits(bits64: int, kind: FloatKind) -> int = match kind {
   #bf16 -> f64_to_bf16_rn(bits64),
 };
 
-/// Builds a singleton [FloatDomain] for `bits64` at precision [kind].
+/// Builds a singleton `FloatDomain` for `bits64` at precision [kind].
 float_singleton_domain(bits64: int, kind: FloatKind) -> FloatDomain {
   kbits = f64_bits_to_kind_bits(bits64, kind);
   FloatDomain(kind:, iv: fiv_singleton(cf_from_bits(kind, kbits)))
@@ -361,7 +361,7 @@ eval_float_bin_bits(op: BinOp, fa: int, fb: int, kind: FloatKind) -> int | #none
 /// Decodes a raw Zed string literal token (`"..."` or `"""..."""`).
 unescape_string_lit(raw: Utf8String) -> Utf8String | #none = decode_string_literal(raw);
 
-/// Parses a Zed rational literal token (`3r`, `0.5r`, `1_000.25r`) into an exact [Rat].
+/// Parses a Zed rational literal token (`3r`, `0.5r`, `1_000.25r`) into an exact `Rat`.
 parse_rat_lit(raw: Utf8String) -> Rat | #none {
   bs0 = strip_underscores(raw);
   bs = if bs0.len > 0 && (bs0[bs0.len - 1] else #outOfBounds -> 0) == 114 { bs0.slice(0, bs0.len - 1) } else {
@@ -402,7 +402,7 @@ parse_rat_lit(raw: Utf8String) -> Rat | #none {
   }
 }
 
-/// Maps every built-in primitive and fixed-width refined integer name to its canonical [TypeId].
+/// Maps every built-in primitive and fixed-width refined integer name to its canonical `TypeId`.
 lower_builtin_type_name(arena: TypeArena, name: Utf8String) -> ArenaId | #none {
   if name == "int" { ArenaId(arena:, id: arena.int_ty) } else if name == "rat" {
     ArenaId(arena:, id: arena.rat_ty)

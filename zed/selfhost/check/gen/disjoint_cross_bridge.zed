@@ -92,34 +92,30 @@ sort_indexed_syms(xs: [IndexedSym], mode: int) -> [IndexedSym] {
       while w < n;
       nxt = loop {
         initial start = 0;
+        initial i = 0;
+        initial j = min(w, n);
         initial .out: [IndexedSym] = [];
-        while start < n;
+        while out.len < n;
         mid = min(start + w, n);
         end = min(start + w * 2, n);
-        out' = loop {
-          initial i = start;
-          initial j = mid;
-          initial .acc = out;
-          while i < mid || j < end;
-          if i >= mid {
-            acc' = acc.push(cur[j] else #outOfBounds -> dflt);
-            j' = j + 1;
-          } else if j >= end {
-            acc' = acc.push(cur[i] else #outOfBounds -> dflt);
-            i' = i + 1;
-          } else {
-            a = cur[i] else #outOfBounds -> dflt;
-            b = cur[j] else #outOfBounds -> dflt;
-            if indexed_sym_le(a, b, mode) {
-              acc' = acc.push(a);
-              i' = i + 1;
-            } else {
-              acc' = acc.push(b);
-              j' = j + 1;
-            };
-          };
-        }.acc;
-        start' = end;
+        take_j = if i >= mid { true } else if j >= end { false } else {
+          a = cur[i] else #outOfBounds -> dflt;
+          b = cur[j] else #outOfBounds -> dflt;
+          !indexed_sym_le(a, b, mode)
+        };
+        out' = out.push(
+          if take_j then (cur[j] else #outOfBounds -> dflt) else (cur[i] else #outOfBounds -> dflt),
+        );
+        ni = if take_j then i else i + 1;
+        nj = if take_j then j + 1 else j;
+        if ni >= mid && nj >= end {
+          start' = end;
+          i' = end;
+          j' = min(end + w, n);
+        } else {
+          i' = ni;
+          j' = nj;
+        };
       }.out;
       cur' = nxt;
       w' = w * 2;
@@ -148,7 +144,8 @@ local sweep_opposing_bridges(
     if cur.len == 0 {
       keys' = keys.push(k);
     };
-    m' = m.set(k, cur.push(b));
+    m0 = m.set(k, ei);
+    m' = m0.set(k, cur.push(b));
   };
   loop i {
     initial .c = collisions;
@@ -219,8 +216,12 @@ sweep_bridge_vs_bridge(
     b = bridges[i] else #outOfBounds -> dflt;
     hk = sym_key(b.e.hi_sym);
     lk = sym_key(b.e.lo_sym);
-    ls' = ls.set(hk, (ls.get(hk) else #notFound -> ei).push(b));
-    rs' = rs.set(lk, (rs.get(lk) else #notFound -> ei).push(b));
+    lb = ls.get(hk) else #notFound -> ei;
+    ls0 = ls.set(hk, ei);
+    ls' = ls0.set(hk, lb.push(b));
+    rb = rs.get(lk) else #notFound -> ei;
+    rs0 = rs.set(lk, ei);
+    rs' = rs0.set(lk, rb.push(b));
     keys' = keys.push(hk);
   };
   cut_keys = sort_dedup_ints(cuts.keys);

@@ -24,15 +24,7 @@ import syntax.ast.ids.{ExprId};
 
 import zir.scan_types.{ScanMonoidOp};
 
-/// Pushes all immediate child expressions of [expr] (including block bindings/tails and lambda bodies).
-///
-/// ## Params
-/// - [ast]: Owning `AstArena`.
-/// - [expr]: Expression node.
-/// - [stack]: Active worklist stack.
-///
-/// ## Returns
-/// Extended expression stack. Pushes optional call-argument values onto [stack].
+/// Pushes optional call-argument values from [args] onto [stack].
 local push_call_args_vals(args: [CallArg], stack: [ExprId]) -> [ExprId] = loop i {
   initial .acc = stack;
   while i < args.len;

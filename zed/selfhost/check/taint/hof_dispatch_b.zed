@@ -130,7 +130,7 @@ apply_callee_sink_demands(
   }.h;
   if param_mask_is_empty(mask0) && !has_def_dem { (b, violations) } else {
     pcount = meta.params.len;
-    s2 = map_sink_demand_slots(meta, args, arg_vals, param_offset, positional, recv_span, call_span);
+    s2 = map_sink_demand_slots(b, meta, args, arg_vals, param_offset, positional, recv_span, call_span);
     s3 = loop pidx {
       initial .sv = s2.sv;
       initial .cm = mask0;

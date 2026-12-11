@@ -1,0 +1,456 @@
+//! Linear `mustConsume(by: [commit, rollback])` static verification over `StoreTxn` handles produced by
+//! `store_begin` / threaded through `store_put` and `store_delete` (`design/03-06 §6.8`).
+//!
+//! Strictly iterative frame-stack machine (zero native recursion).
+//!
+//! Mirrors: crates/zed-check/src/persist_store_wire/linear.rs
+
+import check.persist_store_wire.linear_ctrl.{
+  TxnState,
+  check_lambda_no_txn_capture,
+  push_simple_children,
+  unconsumed_diag,
+};
+
+import check.persist_store_wire.linear_steps.{
+  LinStep,
+  LinWalk,
+  ProdSlot,
+  check_leaked_state,
+  pop_res,
+  prod_slot_none,
+  prod_slot_some,
+  step_block_stmt,
+  step_ctrl_cont,
+  step_loop_stmt,
+};
+
+import check.persist_store_wire.schema_facets.{build_defs_by_name, find_def_in_span};
+
+import check.persist_store_wire.types.{StoreOpCall, StoreWireState};
+
+import check.s3_core.lit_eval.{str_ends_with};
+
+import diag.bag.{DiagBag, diag_bag_push};
+
+import diag.model.{DiagDoc};
+
+import intern.interner.{StringInterner, interner_resolve};
+
+import resolve.lookup.{ResolvedUnit};
+
+import resolve.lookup_tables.{lookup_expr_resolution};
+
+import resolve.model.{DefId};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{AstArena, arena_decl, arena_expr, arena_expr_span};
+
+import syntax.ast.decl_annot.{BindTarget};
+
+import syntax.ast.ids.{DeclId, ExprId};
+
+/// Consumes a transaction argument expression [arg_expr] (marking `#consumed` or diagnosing double-consume).
+local consume_txn_arg(
+  resolved: ResolvedUnit,
+  arg_expr: ExprId,
+  call_span: Span,
+  w: LinWalk,
+) -> LinWalk = match lookup_expr_resolution(resolved.tables, arg_expr) {
+  #resSingle(def_id) -> match w.state.get(def_id.raw) {
+    #live(_) -> w with { state = w.state.set(def_id.raw, #consumed(call_span)) },
+    #consumed(_) -> w with {
+      diags = w.diags.push(
+        unconsumed_diag(
+          call_span,
+          "linear `StoreTxn` consumed more than once (`mustConsume(by: [commit, rollback])`)",
+        ),
+      ),
+    },
+    #notFound -> w with { work = w.work.push(#dropRes).push(#eval(arg_expr)) },
+  },
+  _ -> w with { work = w.work.push(#dropRes).push(#eval(arg_expr)) },
+};
+
+/// Schedules `store_put` / `store_delete`: consumes arg 0, checks remaining args don't leak, produces
+/// `op.span`.
+local step_put_or_delete(resolved: ResolvedUnit, op: StoreOpCall, w: LinWalk) -> LinWalk {
+  wk0 = loop {
+    initial i = op.arg_exprs.len - 1;
+    initial .wk = w.work.push(#pushProd(prod_slot_some(op.span)));
+    while i >= 1;
+    wk' = wk
+      .push(#discardRes("unconsumed `StoreTxn` passed as value"))
+      .push(#eval(op.arg_exprs[i] else #outOfBounds -> -1));
+    i' = i - 1;
+  }.wk;
+  w1 = w with { work = wk0 };
+  if op.arg_exprs.len > 0 {
+    consume_txn_arg(resolved, op.arg_exprs[0] else #outOfBounds -> -1, op.span, w1)
+  } else { w1 }
+}
+
+/// Schedules checking of one `StoreOpCall` expression [op] on [w].
+local step_store_op(resolved: ResolvedUnit, op: StoreOpCall, w: LinWalk) -> LinWalk = match op.kind {
+  #begin -> {
+    w1 = loop {
+      initial i = op.arg_exprs.len - 1;
+      initial .wk = w.work.push(#pushProd(prod_slot_some(op.span)));
+      while i >= 0;
+      wk' = wk.push(#dropRes).push(#eval(op.arg_exprs[i] else #outOfBounds -> -1));
+      i' = i - 1;
+    }.wk;
+    w with { work = w1 }
+  },
+  #put -> step_put_or_delete(resolved, op, w),
+  #delete -> step_put_or_delete(resolved, op, w),
+  #commit -> {
+    w1 = if op.arg_exprs.len > 0 {
+      consume_txn_arg(resolved, op.arg_exprs[0] else #outOfBounds -> -1, op.span, w)
+    } else { w };
+    w1 with { work = w1.work.push(#pushProd(prod_slot_none())) }
+  },
+  #rollback -> {
+    w1 = if op.arg_exprs.len > 0 {
+      consume_txn_arg(resolved, op.arg_exprs[0] else #outOfBounds -> -1, op.span, w)
+    } else { w };
+    w1 with { work = w1.work.push(#pushProd(prod_slot_none())) }
+  },
+  #txnGet -> {
+    d1 = if op.arg_exprs.len > 0 {
+      a0 = op.arg_exprs[0] else #outOfBounds -> -1;
+      match lookup_expr_resolution(resolved.tables, a0) {
+        #resSingle(def_id) -> match w.state.get(def_id.raw) {
+          #consumed(_) -> w.diags.push(
+            unconsumed_diag(
+              op.span,
+              "`StoreTxn` was already consumed by `store_commit`, `store_rollback`, or threaded update",
+            ),
+          ),
+          _ -> w.diags,
+        },
+        _ -> w.diags,
+      }
+    } else { w.diags };
+    wk1 = loop {
+      initial i = op.arg_exprs.len - 1;
+      initial .wk = w.work.push(#pushProd(prod_slot_none()));
+      while i >= 1;
+      wk' = wk.push(#dropRes).push(#eval(op.arg_exprs[i] else #outOfBounds -> -1));
+      i' = i - 1;
+    }.wk;
+    w with { work = wk1, diags = d1 }
+  },
+  _ -> {
+    msg = "`StoreTxn` must be consumed by `store_commit` or `store_rollback`";
+    wk1 = loop {
+      initial i = op.arg_exprs.len - 1;
+      initial .wk = w.work.push(#pushProd(prod_slot_none()));
+      while i >= 0;
+      wk' = wk.push(#discardRes(msg)).push(#eval(op.arg_exprs[i] else #outOfBounds -> -1));
+      i' = i - 1;
+    }.wk;
+    w with { work = wk1 }
+  },
+};
+
+/// Evaluates one `#eval(eid)` expression node on [w].
+local step_eval_expr(
+  sw: StoreWireState,
+  ast: AstArena,
+  resolved: ResolvedUnit,
+  eid: ExprId,
+  w: LinWalk,
+) -> LinWalk {
+  span = match arena_expr_span(ast, eid) { #none -> span_synthetic(), s -> s };
+  match sw.store_ops.get(eid) {
+    #notFound -> match arena_expr(ast, eid) {
+      #none -> w with { res_stack = w.res_stack.push(prod_slot_none()) },
+      #block(blk) -> w with {
+        block_locals = w.block_locals.push([]),
+        work = w.work.push(#blockNextStmt(blk.stmts, 0, blk.tail)),
+      },
+      #if(ix) -> w with {
+        work = w.work.push(#afterIfCond(ix.then_branch, ix.else_branch, span)).push(#eval(ix.cond)),
+      },
+      #match(mx) -> w with { work = w.work.push(#afterMatchScrut(mx.arms, span)).push(#eval(mx.scrutinee)) },
+      #else(ex) -> w with { work = w.work.push(#afterElseBase(ex.arms)).push(#eval(ex.expr)) },
+      #annotated(a) -> w with { work = w.work.push(#eval(a.expr)) },
+      #withFacet(wf) -> w with { work = w.work.push(#eval(wf.base)) },
+      #without(wo) -> w with { work = w.work.push(#eval(wo.base)) },
+      #lambda(lm) -> {
+        d1 = check_lambda_no_txn_capture(ast, resolved, lm.body, w.state, w.diags);
+        w with {
+          state = Map(),
+          diags = d1,
+          work = w.work.push(#afterLambdaBody(w.state)).push(#eval(lm.body)),
+        }
+      },
+      #loop(lp) -> match arena_expr(ast, lp.body) {
+        #block(blk) -> w with {
+          loop_inits = w.loop_inits.push(Set()),
+          work = w.work.push(#loopNextStmt(blk.stmts, 0, blk.tail, w.state)),
+        },
+        _ -> w with { res_stack = w.res_stack.push(prod_slot_none()) },
+      },
+      #name(_) -> match lookup_expr_resolution(resolved.tables, eid) {
+        #resSingle(d) -> match w.state.get(d.raw) {
+          #live(_) -> w with {
+            state = w.state.set(d.raw, #consumed(span)),
+            res_stack = w.res_stack.push(prod_slot_some(span)),
+          },
+          _ -> w with { res_stack = w.res_stack.push(prod_slot_none()) },
+        },
+        _ -> w with { res_stack = w.res_stack.push(prod_slot_none()) },
+      },
+      other -> {
+        subs = push_simple_children(ast, other, []);
+        msg = "linear `StoreTxn` cannot be packed or discarded "
+          ++ "without calling `store_commit` or `store_rollback`";
+        wk1 = loop {
+          initial i = subs.len - 1;
+          initial .wk = w.work.push(#pushProd(prod_slot_none()));
+          while i >= 0;
+          wk' = wk.push(#discardRes(msg)).push(#eval(subs[i] else #outOfBounds -> -1));
+          i' = i - 1;
+        }.wk;
+        w with { work = wk1 }
+      },
+    },
+    op -> step_store_op(resolved, op, w),
+  }
+}
+
+/// Resolves a single-target binding `DefId` within [sspan].
+local resolve_single_bind_def(
+  defs_by_name: Map(int, [(Span, DefId)]),
+  targets: [BindTarget],
+  sspan: Span,
+) -> DefId | #none = if targets.len == 1 {
+  match targets[0] else #outOfBounds -> #wild {
+    #name(sym) -> find_def_in_span(defs_by_name, sym, sspan),
+    #wild -> #none,
+  }
+} else { #none };
+
+/// Handles `#loopInitResult` and `#loopBindResult` continuation steps on [w_pop].
+local step_loop_bind_cont(
+  interner: StringInterner,
+  defs_by_name: Map(int, [(Span, DefId)]),
+  step: LinStep,
+  w_pop: LinWalk,
+) -> LinWalk = match step {
+  #loopInitResult(sym_opt, sspan) -> {
+    (w1, prod) = pop_res(w_pop);
+    if !prod.has { w1 } else {
+      sp = prod.span;
+      match sym_opt {
+        #none -> w1,
+        sym -> match find_def_in_span(defs_by_name, sym, sspan) {
+          #none -> w1,
+          did -> {
+            n = w1.loop_inits.len;
+            li1 = if n > 0 {
+              cur: Set(int) = w1.loop_inits[n - 1] else #outOfBounds -> Set();
+              w1.loop_inits.set(n - 1, cur.insert(did.raw)) else #outOfBounds -> []
+            } else { w1.loop_inits };
+            w1 with { state = w1.state.set(did.raw, #live(sp)), loop_inits = li1 }
+          },
+        },
+      }
+    }
+  },
+  #loopBindResult(targets, sspan) -> {
+    (w1, prod) = pop_res(w_pop);
+    is_primed = targets.len > 0
+      && match targets[0] else #outOfBounds -> #wild {
+        #name(sym) -> match interner_resolve(interner, sym) { #none -> false, s -> str_ends_with(s, "'") },
+        #wild -> false,
+      };
+    if !prod.has || is_primed { w1 } else {
+      sp = prod.span;
+      match resolve_single_bind_def(defs_by_name, targets, sspan) {
+        #none -> w1 with {
+          diags = w1.diags.push(unconsumed_diag(sp, "linear `StoreTxn` leaked inside loop iteration")),
+        },
+        did -> w1 with { state = w1.state.set(did.raw, #live(sp)) },
+      }
+    }
+  },
+  other -> step_ctrl_cont(other, w_pop),
+};
+
+/// Handles block-bind, block-exit, and loop-bind result steps on [w_pop].
+local step_bind_cont(
+  interner: StringInterner,
+  defs_by_name: Map(int, [(Span, DefId)]),
+  step: LinStep,
+  w_pop: LinWalk,
+) -> LinWalk = match step {
+  #blockExit(loc_defs) -> {
+    res = loop i {
+      initial .st = w_pop.state;
+      initial .ds = w_pop.diags;
+      while i < loc_defs.len;
+      d_raw = loc_defs[i] else #outOfBounds -> -1;
+      ds' = match st.get(d_raw) {
+        #live(sp) -> ds.push(
+          unconsumed_diag(
+            sp,
+            "linear `StoreTxn` leaves scope unconsumed (`mustConsume(by: [commit, rollback])`)",
+          ),
+        ),
+        _ -> ds,
+      };
+      st' = st.remove(d_raw);
+    };
+    w_pop with { state = res.st, diags = res.ds }
+  },
+  #bindStmtResult(targets, sspan) -> {
+    (w1, prod) = pop_res(w_pop);
+    if !prod.has { w1 } else {
+      sp = prod.span;
+      match resolve_single_bind_def(defs_by_name, targets, sspan) {
+        #none -> w1 with {
+          diags = w1.diags.push(
+            unconsumed_diag(
+              sp,
+              "linear `StoreTxn` cannot be discarded; call `store_commit` or `store_rollback`",
+            ),
+          ),
+        },
+        did -> {
+          n = w1.block_locals.len;
+          bl1 = if n > 0 {
+            cur: [int] = w1.block_locals[n - 1] else #outOfBounds -> [];
+            w1.block_locals.set(n - 1, cur.push(did.raw)) else #outOfBounds -> []
+          } else { w1.block_locals };
+          w1 with { state = w1.state.set(did.raw, #live(sp)), block_locals = bl1 }
+        },
+      }
+    }
+  },
+  other -> step_loop_bind_cont(interner, defs_by_name, other, w_pop),
+};
+
+/// Runs the strictly iterative linear `StoreTxn` walker on [root] with initial [state0] and [diags0].
+local run_linear_walk(
+  sw: StoreWireState,
+  ast: AstArena,
+  resolved: ResolvedUnit,
+  interner: StringInterner,
+  defs_by_name: Map(int, [(Span, DefId)]),
+  root: ExprId,
+  state0: Map(int, TxnState),
+  diags0: [DiagDoc],
+) -> (Map(int, TxnState), ProdSlot, [DiagDoc]) {
+  w0 = LinWalk(
+    work: [#eval(root)],
+    res_stack: [],
+    state: state0,
+    block_locals: [],
+    loop_inits: [],
+    diags: diags0,
+  );
+  wf = loop {
+    initial .w = w0;
+    while w.work.len > 0;
+    step = w.work[w.work.len - 1] else #outOfBounds -> #dropRes;
+    w_pop = w with { work = w.work.slice(0, w.work.len - 1) };
+    w' = match step {
+      #eval(eid) -> step_eval_expr(sw, ast, resolved, eid, w_pop),
+      #pushProd(sp) -> w_pop with { res_stack = w_pop.res_stack.push(sp) },
+      #dropRes -> pop_res(w_pop)[0],
+      #discardRes(msg) -> {
+        (w1, prod) = pop_res(w_pop);
+        if prod.has then w1 with { diags = w1.diags.push(unconsumed_diag(prod.span, msg)) } else w1
+      },
+      #blockNextStmt(stmts, idx, tail) -> step_block_stmt(ast, stmts, idx, tail, w_pop),
+      #loopNextStmt(stmts, idx, tail, outer) -> step_loop_stmt(ast, stmts, idx, tail, outer, w_pop),
+      other -> step_bind_cont(interner, defs_by_name, other, w_pop),
+    };
+  }.w;
+  (_, top_prod) = pop_res(wf);
+  (wf.state, top_prod, wf.diags)
+}
+
+/// Checks linear `StoreTxn` consumption across all top-level functions, methods, and bindings.
+///
+/// ## Params
+/// - [sw]: Active [StoreWireState].
+/// - [diags]: Accumulating `DiagBag`.
+/// - [ast]: Parsed `AstArena`.
+/// - [top_decls]: Top-level declarations.
+/// - [resolved]: Resolved compilation unit.
+/// - [interner]: Shared `StringInterner`.
+///
+/// ## Returns
+/// Updated `DiagBag`.
+check_unit_store_txn_linearity(
+  sw: StoreWireState,
+  diags: DiagBag,
+  ast: AstArena,
+  top_decls: [DeclId],
+  resolved: ResolvedUnit,
+  interner: StringInterner,
+) -> DiagBag {
+  defs_by_name = build_defs_by_name(resolved);
+  all_ds = loop i {
+    initial .ds: [DiagDoc] = [];
+    while i < top_decls.len;
+    did = loop {
+      initial .c = top_decls[i] else #outOfBounds -> -1;
+      initial done = false;
+      while !done;
+      match arena_decl(ast, c) {
+        #annotated(a) -> {
+          c' = a.decl;
+        },
+        _ -> {
+          done' = true;
+        },
+      };
+    }.c;
+    ds' = match arena_decl(ast, did) {
+      #function(f) -> {
+        (st, _, d1) = run_linear_walk(sw, ast, resolved, interner, defs_by_name, f.body, Map(), ds);
+        check_leaked_state(st, d1)
+      },
+      #method(m) -> {
+        (st, _, d1) = run_linear_walk(sw, ast, resolved, interner, defs_by_name, m.body, Map(), ds);
+        check_leaked_state(st, d1)
+      },
+      #bind(b) -> {
+        (st, prod, d1) = run_linear_walk(sw, ast, resolved, interner, defs_by_name, b.value, Map(), ds);
+        d2 = if prod.has {
+          d1.push(
+            unconsumed_diag(
+              prod.span,
+              "linear `StoreTxn` must be explicitly consumed by `store_commit` or `store_rollback`",
+            ),
+          )
+        } else { d1 };
+        check_leaked_state(st, d2)
+      },
+      #expr(e) -> {
+        (st, prod, d1) = run_linear_walk(sw, ast, resolved, interner, defs_by_name, e, Map(), ds);
+        d2 = if prod.has {
+          d1.push(
+            unconsumed_diag(
+              prod.span,
+              "linear `StoreTxn` must be explicitly consumed by `store_commit` or `store_rollback`",
+            ),
+          )
+        } else { d1 };
+        check_leaked_state(st, d2)
+      },
+      _ -> ds,
+    };
+  }.ds;
+  loop i {
+    initial .bag = diags;
+    while i < all_ds.len;
+    bag' = match all_ds[i] { #outOfBounds -> bag, d -> diag_bag_push(bag, d) };
+  }.bag
+}

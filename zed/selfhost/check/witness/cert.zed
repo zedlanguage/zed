@@ -29,7 +29,7 @@ type CanonicalIdTable = [(int, Utf8String)];
 /// Lookup mode for resolving symbol IDs into canonical UTF-8 spellings.
 local type SymLookup = #slInterner(StringInterner) | #slTable(CanonicalIdTable);
 
-/// Encodes [EdgeInvertibility] into its stable discriminant tag `1..=4`.
+/// Encodes `EdgeInvertibility` into its stable discriminant tag `1..=4`.
 local invertibility_tag(inv: EdgeInvertibility) -> int = match inv {
   #bijective -> 1,
   #injective -> 2,
@@ -37,7 +37,7 @@ local invertibility_tag(inv: EdgeInvertibility) -> int = match inv {
   #backlinked -> 4,
 };
 
-/// Encodes [FacetProofGrade] into its stable discriminant tag `1..=7`.
+/// Encodes `FacetProofGrade` into its stable discriminant tag `1..=7`.
 local grade_tag(g: FacetProofGrade) -> int = match g {
   #axiom -> 1,
   #checkedExhaustive -> 2,
@@ -199,7 +199,7 @@ local hash_u64_slice(h: Hasher, xs: [int]) -> Hasher = h.write_slice(
   (acc, idx) -> acc.write_u64(xs[idx] else #outOfBounds -> 0),
 );
 
-/// Hashes one [WitnessDetail] variant matching `crates/zed-check/src/witness/cert.rs` tags `1..=17`.
+/// Hashes one `WitnessDetail` variant matching `crates/zed-check/src/witness/cert.rs` tags `1..=17`.
 local hash_detail(
   h: Hasher,
   detail: WitnessDetail,

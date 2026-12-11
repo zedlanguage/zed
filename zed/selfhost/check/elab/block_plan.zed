@@ -211,7 +211,7 @@ wild_tuple_atom_slots(typed: TypedUnit, value_expr: ExprId, targets: [BindTarget
         slots = loop i {
           initial .acc: [int] = [];
           while i < targets.len;
-          is_wild = match targets[i] else #outOfBounds -> #wild { #wild -> true, _ -> false };
+          is_wild = (targets[i] else #outOfBounds -> #wild) is #wild;
           if is_wild && tuple_slot_has_loose_atoms(typed.arena, ty, i) {
             acc' = acc.push(i);
           };
