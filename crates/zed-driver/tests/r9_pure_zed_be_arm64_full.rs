@@ -988,6 +988,7 @@ fn arm64_full_behavioral_cpu_oracle_and_negative_verifiers() -> TestRes {
     let b10 = s.bundle(10)?;
     b10.check1(b10.hdr as u64, &[(1, 55), (10, 145), ((-5i64) as u64, -5)])?;
     assert_eq!(s.i64("verify_adversarial_hardening", &[])?, 0x1_FFFF);
+    assert_eq!(s.i64("suite_verify_cr4_sweep", &[])?, 0x3F_FFFF_FFFF);
     assert_eq!(s.bundle(12)?.run_ret(0, &[], &[])?.x0 as i64, 222);
     let wp = s.bundle(13)?.run_ret(0, &[], &[])?;
     assert_eq!((wp.x0, wp.x1), (7, 99));

@@ -1,0 +1,58 @@
+//! `R7` grammar static-method type-receiver resolution and `with store(...)` descriptor skipping.
+//!
+//! Mirrors: crates/zed-resolve/src/walk_r7.rs
+
+import resolve.deps.ast.{ast_expr};
+
+import resolve.deps.intern.{StringInterner, SymId, interner_resolve};
+
+import resolve.model.{Resolution};
+
+import resolve.scopes_core.{env_lookup_value};
+
+import resolve.suggest_tier.{env_lookup_type_checked};
+
+import resolve.walk_ctx.{WalkCtx};
+
+import resolve.walk_unused.{ctx_mark_def_read};
+
+/// Synced `fn` `is_store_descriptor_facet` mirroring Rust implementation.
+is_store_descriptor_facet(interner: StringInterner, facet: SymId) -> bool = match interner_resolve(
+  interner,
+  facet,
+) {
+  #none -> false,
+  name -> name == "store" || name == "commit" || name == "commitMode" || name == "check",
+};
+
+/// Synced `fn` `ctx_try_resolve_grammar_type_receiver` mirroring Rust implementation.
+ctx_try_resolve_grammar_type_receiver(ctx: WalkCtx, receiver: int, method: SymId) -> (WalkCtx, bool) {
+  is_grammar_method = match interner_resolve(ctx.interner, method) {
+    #none -> false,
+    name -> name == "parseText"
+      || name == "parseTextRecovering"
+      || name == "parseBytes"
+      || name == "serializeText"
+      || name == "serializeBytes",
+  };
+  if !is_grammar_method { (ctx, false) } else {
+    match ast_expr(ctx.arena, receiver) {
+      #exprName(sym) -> {
+        vl = env_lookup_value(ctx.env, sym);
+        c0 = ctx with { env = vl[0] };
+        match vl[1] {
+          #none -> match env_lookup_type_checked(c0.env, sym) {
+            #checkedTyFound(ty_def) -> {
+              c1 = ctx_mark_def_read(c0, ty_def);
+              res: Resolution = #resSingle(ty_def);
+              (c1 with { expr_res = c1.expr_res.set(receiver, res) }, true)
+            },
+            _ -> (c0, false),
+          },
+          _ -> (c0, false),
+        }
+      },
+      _ -> (ctx, false),
+    }
+  }
+}

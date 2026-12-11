@@ -183,9 +183,8 @@ impl JitHarness {
 }
 
 fn bytes_lit(s: &str) -> String {
-    s.as_bytes()
-        .iter()
-        .map(u8::to_string)
+    s.bytes()
+        .map(|b| b.to_string())
         .collect::<Vec<_>>()
         .join(", ")
 }
@@ -202,21 +201,17 @@ fn verify_four_way_and_elf_audit(tag: &str, src: &str) -> Result<String, Box<dyn
     let rep = verify_differential(tag, src, &OracleConfig::default())?;
     assert_eq!(rep.max_check_executions, 1, "[{tag}] duplicated check");
     assert_eq!(
-        rep.kernel_canonical, rep.jit_pre_pe_canonical,
-        "[{tag}] kernel vs pre-PE mismatch"
-    );
-    assert_eq!(
-        rep.jit_pre_pe_canonical, rep.jit_post_pe_canonical,
-        "[{tag}] pre-PE vs post-PE mismatch"
-    );
-    assert_eq!(
-        rep.jit_post_pe_canonical, rep.aot_canonical,
-        "[{tag}] post-PE vs AOT mismatch"
+        [
+            &rep.kernel_canonical,
+            &rep.jit_pre_pe_canonical,
+            &rep.jit_post_pe_canonical
+        ],
+        [&rep.aot_canonical; 3],
+        "[{tag}] 4-way mismatch"
     );
     assert!(
         rep.aot_size_bytes < MAX_STANDALONE_AOT_BYTES,
-        "[{tag}] stripped AOT ELF {} B >= 1 MB",
-        rep.aot_size_bytes
+        "[{tag}] ELF >= 1 MB"
     );
 
     let residual = unit.residual().ok_or("missing residual ZIR")?;
@@ -262,7 +257,7 @@ fn verify_four_way_and_elf_audit(tag: &str, src: &str) -> Result<String, Box<dyn
     assert!(out.status.success(), "[{tag}] AOT run failed: {out:?}");
     assert_eq!(String::from_utf8(out.stdout)?.trim(), rep.aot_canonical);
     eprintln!(
-        "[r9_dataframe] 4-way parity OK `{tag}`: out={} stripped_aot={} B",
+        "[r9_dataframe] 4-way `{tag}`={} aot={} B",
         rep.aot_canonical, linked.size_bytes
     );
     Ok(rep.aot_canonical)
@@ -355,7 +350,10 @@ harness_col_stats() -> Vec(f64) {
     local st = col_reduce_stats_f(col_make_f64([10.0, 20.0, 0.0, 30.0, 40.0, 50.0], [1, 1, 0, 1, 1, 1]), 1);
     local q10 = col_quantile_sorted([10.0, 20.0, 30.0, 40.0, 50.0], 0.1) else #domainError -> -1.0;
     local ds = fr_describe_f([10.0, 20.0, 0.0, 30.0, 40.0, 50.0], [1, 1, 0, 1, 1, 1]);
-    [canc, st.sum, st.mean, st.var, st.std, st.min_v, st.max_v, st.median, q10, ds.q25, ds.q50, ds.q75]
+    local inf_s = col_neumaier_sum_f([1.0 / 0.0, 1.0]);
+    local inf_d = fr_describe_f([1.0 / 0.0, 1.0], [1, 1]);
+    local inf_ok = if inf_s > 0.0 && (inf_s - inf_s) != 0.0 && inf_d.mean > 0.0 && (inf_d.mean - inf_d.mean) != 0.0 { 1.0 } else { 0.0 };
+    [canc, st.sum, st.mean, st.var, st.std, st.min_v, st.max_v, st.median, q10, ds.q25, ds.q50, ds.q75, inf_ok]
 }
 
 harness_frame_ops() -> Vec(int) {
@@ -381,13 +379,14 @@ harness_frame_ops() -> Vec(int) {
     local p_first = fr_sort_values_2k([2, 1, 9, 1], [1, 1, 0, 1], [30, 50, 10, 20], [1, 1, 1, 1], true, true, true);
     local ded = fr_drop_duplicates_i([5, 2, 5, 3, 2], [1, 1, 1, 1, 1]);
     local top2 = fr_nlargest_indices([4, 9, 1, 7], [1, 1, 1, 1], 2);
+    local bad_vc = fr_value_counts_i([1, 2], [1]).vals.len + fr_nlargest_indices([1, 2], [1], 1).len + fr_nsmallest_indices([1, 2], [1], 1).len;
     [
         sc.status, hits, miss, sel.col_count, drp1.col_count, drp0.status, drp0.col_count,
         bad_drop.status, ren_dup.status, upd.status, fr_gi(upd.dtypes, 0, -1), bad_add.status,
         fr_gi(p_last, 0, -1), fr_gi(p_last, 1, -1), fr_gi(p_last, 2, -1), fr_gi(p_last, 3, -1),
         fr_gi(p_first, 0, -1), fr_gi(p_first, 1, -1), fr_gi(p_first, 2, -1), fr_gi(p_first, 3, -1),
         ded.len, fr_gi(ded, 0, -1), fr_gi(ded, 1, -1), fr_gi(ded, 2, -1),
-        fr_gi(top2, 0, -1), fr_gi(top2, 1, -1),
+        fr_gi(top2, 0, -1), fr_gi(top2, 1, -1), bad_vc,
     ]
 }
 
@@ -398,26 +397,9 @@ main() -> int = col_self_check() + fr_self_check();
 
     // 1. Kleene 3-valued logic oracle across all 9 (AND, OR) pairs + 3 NOT cases (0=false, 1=true, 2=null).
     let kleene_got = h.ints("harness_col_kleene", &[])?;
-    let mut kleene_exp = Vec::with_capacity(21);
-    for a in [0i64, 1, 2] {
-        for b in [0i64, 1, 2] {
-            kleene_exp.push(if a == 0 || b == 0 {
-                0
-            } else if a == 1 && b == 1 {
-                1
-            } else {
-                2
-            });
-            kleene_exp.push(if a == 1 || b == 1 {
-                1
-            } else if a == 0 && b == 0 {
-                0
-            } else {
-                2
-            });
-        }
-    }
-    kleene_exp.extend_from_slice(&[1, 0, 2]);
+    let kleene_exp = vec![
+        0, 0, 0, 1, 0, 2, 0, 1, 1, 1, 2, 1, 0, 2, 2, 1, 2, 2, 1, 0, 2,
+    ];
     assert_eq!(kleene_got, kleene_exp, "Kleene truth table mismatch");
 
     let casts = h.ints("harness_col_casts_and_nulls", &[])?;
@@ -440,6 +422,7 @@ main() -> int = col_self_check() + fr_self_check();
         20.0,
         30.0,
         40.0,
+        1.0,
     ];
     assert_eq!(st.len(), exp.len());
     for (idx, (&g, &e)) in st.iter().zip(exp.iter()).enumerate() {
@@ -450,7 +433,7 @@ main() -> int = col_self_check() + fr_self_check();
     assert_eq!(
         fr,
         vec![
-            0, 1, -1, 2, 1, 0, 0, -3, -2, 0, 5, -1, 3, 1, 0, 2, 2, 3, 1, 0, 3, 0, 1, 3, 1, 3
+            0, 1, -1, 2, 1, 0, 0, -3, -2, 0, 5, -1, 3, 1, 0, 2, 2, 3, 1, 0, 3, 0, 1, 3, 1, 3, 0
         ]
     );
     Ok(())
@@ -521,7 +504,10 @@ harness_concat_checks() -> Vec(int) {
     local h_dup_r = gj_concat_schema([10, 20], [0, 1], 5, [20], [1], 5, 1, true);
     local h_dup_l = gj_concat_schema([10, 10], [0, 1], 5, [30], [2], 5, 1, true);
     local h_rows = gj_concat_schema([10], [0], 5, [30], [2], 4, 1, true);
-    [vo.status, vo.out_rows, vo.out_cols, vi.status, vi.out_cols, v_bad.status, v_dup_r.status, v_dup_l.status, h_ok.status, h_ok.out_cols, h_dup_r.status, h_dup_l.status, h_rows.status]
+    local g_inf = gj_groupby_agg([1, 1], [0, 0], [1, 1], [1.0 / 0.0, 1.0], [1, 1]);
+    local gs = gj_gf(g_inf.g_sum, 0, 0.0);
+    local inf_ok = if gs > 0.0 && (gs - gs) != 0.0 { 1 } else { 0 };
+    [vo.status, vo.out_rows, vo.out_cols, vi.status, vi.out_cols, v_bad.status, v_dup_r.status, v_dup_l.status, h_ok.status, h_ok.out_cols, h_dup_r.status, h_dup_l.status, h_rows.status, inf_ok]
 }
 
 main() -> int = gj_self_check();
@@ -634,7 +620,7 @@ main() -> int = gj_self_check();
     }
 
     let cc = h.ints("harness_concat_checks", &[])?;
-    assert_eq!(cc, vec![0, 7, 3, 0, 1, -3, -2, -2, 0, 3, -2, -2, -1]);
+    assert_eq!(cc, vec![0, 7, 3, 0, 1, -3, -2, -2, 0, 3, -2, -2, -1, 1]);
     Ok(())
 }
 
@@ -741,7 +727,7 @@ main() -> int = wr_self_check();
         Some(7.0),
         Some(1.0),
     ];
-    for w in [3usize, 5usize] {
+    for w in [3usize, 5usize, 1_000_000_000usize] {
         let got_f = h.floats("harness_rolling_f", &[OwnedWord::int(w as i64)])?;
         let got_v = h.ints("harness_rolling_v", &[OwnedWord::int(w as i64)])?;
         assert_eq!(&got_v[0..4], &[0, 0, -1, -1]);
@@ -815,24 +801,27 @@ fn r9_dataframe_io_codecs_and_matrix_ols_vs_rust_oracle() -> TestRes {
     let bad_key1_json = bytes_lit("[{ : 1 }]");
     let bad_key2_ndj = bytes_lit("{ 123!@#: 1 }\n");
     let bad_inf_csv = bytes_lit("a\nInf9999y\n");
+    let esc_key_json = bytes_lit("[{\"a\\nb\": 1, \"anb\": 2}, {\"anb\": 20, \"a\\nb\": 10}]");
     let src = format!(
         "{}\n\n{}\n\nharness_postel_json5_f() -> Vec(f64) {{\n\
          local j5 = df_read_json([{json5_arr_bytes}], 3);\n\
          local n5 = df_read_ndjson([{json5_ndj_bytes}], 2);\n\
          local tv = iot_read_delim([{bom_crlf_tsv}], 9, true);\n\
+         local ek = df_read_json([{esc_key_json}], 2);\n\
          [df_gf(j5.fv, 0, 0.0), df_gf(j5.fv, 1, 0.0), df_gf(j5.fv, 2, 0.0), df_gf(j5.fv, 3, 0.0), df_gf(j5.fv, 4, 0.0), \
           df_gf(n5.fv, 0, 0.0), df_gf(n5.fv, 1, 0.0), df_gf(n5.fv, 2, 0.0), \
-          iot_gf(tv.fv, 0, 0.0), iot_gf(tv.fv, 1, 0.0), iot_gf(tv.fv, 2, 0.0)]\n\
+          iot_gf(tv.fv, 0, 0.0), iot_gf(tv.fv, 1, 0.0), iot_gf(tv.fv, 2, 0.0), df_gf(ek.fv, 2, 0.0), df_gf(ek.fv, 3, 0.0)]\n\
          }}\n\
          harness_postel_json5_meta() -> Vec(int) {{\n\
          local j5 = df_read_json([{json5_arr_bytes}], 3);\n\
          local n5 = df_read_ndjson([{json5_ndj_bytes}], 2);\n\
          local tv = iot_read_delim([{bom_crlf_tsv}], 9, true);\n\
+         local ek = df_read_json([{esc_key_json}], 2);\n\
          local bad_cmt = df_read_json([91, 47, 42, 123, 97, 58, 49, 125, 93], 1);\n\
          local bi1 = df_read_json([{bad_inf_json}], 1); local bi2 = df_read_json([{bad_inf2_json}], 1);\n\
          local bk1 = df_read_json([{bad_key1_json}], 1); local bk2 = df_read_ndjson([{bad_key2_ndj}], 1);\n\
          local bi3 = iot_read_delim([{bad_inf_csv}], 44, true);\n\
-         [j5.status, j5.n_rows, df_gi(j5.valid, 5, 1), n5.status, n5.n_rows, df_gi(n5.valid, 3, 1), tv.status, tv.n_rows, iot_gi(tv.valid, 3, 1), bad_cmt.status, bi1.status, bi2.status, bk1.status, bk2.status, bi3.status]\n\
+         [j5.status, j5.n_rows, df_gi(j5.valid, 5, 1), n5.status, n5.n_rows, df_gi(n5.valid, 3, 1), tv.status, tv.n_rows, iot_gi(tv.valid, 3, 1), bad_cmt.status, bi1.status, bi2.status, bk1.status, bk2.status, bi3.status, ek.status]\n\
          }}\n\
          harness_strict_json_emit() -> Vec(int) = df_write_json_i(2, 2, [16, 5, -16, 0], [1, 1, 1, 0]);\n\
          harness_strict_ndjson_emit() -> Vec(int) = df_write_ndjson_i(2, 2, [16, 5, -16, 0], [1, 1, 1, 0]);\n\
@@ -956,14 +945,15 @@ main() -> int = df_self_check() + iot_self_check();
     let p_meta = h.ints("harness_postel_json5_meta", &[])?;
     assert_eq!(
         p_meta,
-        vec![0, 2, 0, 0, 2, 0, 0, 2, 0, -1, -1, -1, -1, -1, -2]
+        vec![0, 2, 0, 0, 2, 0, 0, 2, 0, -1, -1, -1, -1, -1, -2, 0]
     );
     let p_f = h.floats("harness_postel_json5_f", &[])?;
     for (i, (&g, &e)) in p_f
         .iter()
         .zip(
             [
-                1000.0, 0.015, 0.5, 16.0, 50.0, 20000.0, 0.5, -16.0, 1000.0, 0.25, -16.0,
+                1000.0, 0.015, 0.5, 16.0, 50.0, 20000.0, 0.5, -16.0, 1000.0, 0.25, -16.0, 10.0,
+                20.0,
             ]
             .iter(),
         )

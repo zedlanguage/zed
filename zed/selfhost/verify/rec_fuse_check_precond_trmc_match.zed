@@ -20,7 +20,7 @@ import verify.rec_fuse_check_precond_pair.{gamma_branches_or_empty, index_of_int
 
 import verify.rec_fuse_check_precond_prim.{EffectKind, OptNodeId, value_def_empty};
 
-import zir.arr.{contains_int, get_int};
+import zir.arr.{contains_int, get_int, slice_ints};
 
 import zir.ir.{ZirModule, zir_const_val};
 
@@ -367,10 +367,13 @@ find_structural_cons_tail(ctx: PrecondCtx, body: RegionId, info: TrmcListFuncInf
         eq_bi = if hit.is_eq then 1 else 0;
         if eq_bi != info.base_bi { #none } else {
           g_ins = node_inputs_or_empty(m, info.gamma_node);
-          lp = if g_ins.len > 1 then index_of_int(g_ins, p0) - 1 else -1;
-          rec_reg = m.regions[info.rec_br] else #outOfBounds -> region_empty();
-          if lp < 0 || lp >= rec_reg.params.len { #none } else {
-            xs = get_int(rec_reg.params, lp, -1);
+          xs = if g_ins.len == 1 { p0 } else if g_ins.len > 1 {
+            g_fwds = slice_ints(g_ins, 1, g_ins.len);
+            lp = index_of_int(g_fwds, p0);
+            rec_reg = m.regions[info.rec_br] else #outOfBounds -> region_empty();
+            if lp >= 0 && lp < rec_reg.params.len then get_int(rec_reg.params, lp, -1) else -1
+          } else { -1 };
+          if xs < 0 { #none } else {
             match extract_cons_unpack(m, ctx.region_orders, info.rec_br, xs, info.call_node) {
               #none -> #none,
               #some(cu) -> {

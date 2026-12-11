@@ -1,0 +1,236 @@
+//! Wasm 2.0 SIMD128 (`0xFD`), WasmGC (`0xFB`), and scalar numeric/conversion instruction type checkers for
+//! `validate_body.zed` (`PortCaps = []`).
+
+import leb128.{get_byte, set_byte};
+
+import validate_mod_types.{WasmModMeta, pk_pos, pk_val, read_u32_pk, ty_count, ty_fld};
+
+/// Mutable abstract stack & control-frame state for single-pass `$O(N)` Wasm bytecode verification.
+struct BodySt { ok: bool, pos: int, stk: [int], sp: int, fk: [int], fr: [int], fh: [int], fu: [int], fd: int }
+
+/// Marks [st] failed in one shared helper (minimizes AOT codegen size).
+fail_body(st: BodySt) -> BodySt = st with { ok = false };
+
+/// Updates [st]'s bytecode cursor [p] in one shared helper (minimizes AOT codegen size).
+set_pos(st: BodySt, p: int) -> BodySt = st with { pos = p };
+
+/// Checks Wasm 2.0 + WasmGC value-type compatibility (`0` = polymorphic bottom).
+ty_compat(got: int, exp: int, m: WasmModMeta) -> bool {
+  if got == 0 || exp == 0 || got == exp { true } else if got < 0 {
+    ti = -(got + 1);
+    tk = if ti >= 0 && ti < ty_count(m) then ty_fld(m, ti, 0, -1) else -1;
+    exp == 110 || exp == 109 || exp == 107 && tk == 1 || exp == 106 && tk == 2
+  } else if got == 108 { exp == 110 || exp == 109 } else { false }
+}
+
+/// Pushes value type [ty] onto [st]'s abstract value stack (`64=void` is a no-op).
+push_ty(st: BodySt, ty: int) -> BodySt = if !st.ok || ty == 64 { st } else {
+  ns = if st.sp < st.stk.len then set_byte(st.stk, st.sp, ty) else st.stk.push(ty);
+  st with { stk = ns, sp = st.sp + 1 }
+};
+
+/// Pops and type-checks one value against [exp] obeying Wasm 2.0 stack polymorphism (`fu[fd] != 0`).
+pop_ty(st: BodySt, exp: int, m: WasmModMeta) -> (BodySt, int) = if !st.ok { (st, 0) } else if exp == 64 {
+  (st, 64)
+} else {
+  h = get_byte(st.fh, st.fd, 0);
+  if st.sp > h {
+    got = get_byte(st.stk, st.sp - 1, 0);
+    if ty_compat(got, exp, m) then (st with { sp = st.sp - 1 }, got) else (fail_body(st), 0)
+  } else if get_byte(st.fu, st.fd, 0) != 0 { (st, exp) } else { (fail_body(st), 0) }
+};
+
+/// Marks the active control frame polymorphic/unreachable (`sp = fh[fd]`, `fu[fd] = 1`).
+mark_unr(st: BodySt) -> BodySt = if !st.ok { st } else {
+  st with { sp = get_byte(st.fh, st.fd, 0), fu = set_byte(st.fu, st.fd, 1) }
+};
+
+/// Pops [exp1] then [exp0] (top-first) and pushes [res] (`binary op`).
+local step_bin(st: BodySt, exp0: int, exp1: int, res: int, m: WasmModMeta) -> BodySt {
+  (s1, _) = pop_ty(st, exp1, m);
+  (s2, _) = pop_ty(s1, exp0, m);
+  push_ty(s2, res)
+}
+
+/// Pops [exp0] and pushes [res] (`unary op`).
+local step_un(st: BodySt, exp0: int, res: int, m: WasmModMeta) -> BodySt {
+  (s1, _) = pop_ty(st, exp0, m);
+  push_ty(s1, res)
+}
+
+/// Type-checks scalar Wasm 2.0 numeric & conversion opcodes (`0x45..=0xC4`).
+step_numeric_op(st: BodySt, op: int, m: WasmModMeta) -> BodySt {
+  if op >= 70 && op <= 79 || op >= 106 && op <= 120 { step_bin(st, 127, 127, 127, m) } else if op >= 81
+    && op <= 90 { step_bin(st, 126, 126, 127, m) } else if op >= 91 && op <= 96 {
+    step_bin(st, 125, 125, 127, m)
+  } else if op >= 97 && op <= 102 { step_bin(st, 124, 124, 127, m) } else if op >= 124 && op <= 138 {
+    step_bin(st, 126, 126, 126, m)
+  } else if op >= 146 && op <= 152 { step_bin(st, 125, 125, 125, m) } else if op >= 160 && op <= 166 {
+    step_bin(st, 124, 124, 124, m)
+  } else {
+    in_t = if op == 69
+      || op >= 103 && op <= 105
+      || op == 172
+      || op == 173
+      || op == 178
+      || op == 179
+      || op == 183
+      || op == 184
+      || op == 190
+      || op == 192
+      || op == 193 then 127 else if op == 80
+      || op >= 121 && op <= 123
+      || op == 167
+      || op == 180
+      || op == 181
+      || op == 185
+      || op == 186
+      || op == 191
+      || op >= 194 && op <= 196 then 126 else if op >= 139 && op <= 145
+      || op == 168
+      || op == 169
+      || op == 174
+      || op == 175
+      || op == 187
+      || op == 188 then 125 else if op >= 153 && op <= 159
+      || op == 170
+      || op == 171
+      || op == 176
+      || op == 177
+      || op == 182
+      || op == 189 then 124 else 0;
+    out_t = if op == 69
+      || op == 80
+      || op >= 103 && op <= 105
+      || op >= 167 && op <= 171
+      || op == 188
+      || op == 192
+      || op == 193 then 127 else if op >= 121 && op <= 123
+      || op >= 172 && op <= 177
+      || op == 189
+      || op >= 194 && op <= 196 then 126 else if op >= 139 && op <= 145
+      || op >= 178 && op <= 182
+      || op == 190 then 125 else if op >= 153 && op <= 159
+      || op >= 183 && op <= 187
+      || op == 191 then 124 else 0;
+    if in_t == 0 then fail_body(st) else step_un(st, in_t, out_t, m)
+  }
+}
+
+/// Validates a Wasm `memarg` `(align, offset)` requiring `m.mem_cnt > 0` and `align <= max_align`.
+check_memarg(bytes: [int], pos: int, end: int, max_align: int, m: WasmModMeta) -> int {
+  al = if m.mem_cnt == 0 then -1 else read_u32_pk(bytes, pos, end);
+  of = if al >= 0 && pk_val(al) <= max_align then read_u32_pk(bytes, pk_pos(al), end) else -1;
+  if of < 0 then -1 else pk_pos(of)
+}
+
+/// Decodes and type-checks one SIMD128 (`0xFD`) instruction at [pos] within `[0..end)`.
+step_simd_op(bytes: [int], pos: int, end: int, st: BodySt, m: WasmModMeta) -> BodySt {
+  pk = read_u32_pk(bytes, pos, end);
+  if pk < 0 { fail_body(st) } else {
+    sub = pk_val(pk);
+    p = pk_pos(pk);
+    if sub == 0 {
+      np = check_memarg(bytes, p, end, 4, m);
+      if np < 0 then fail_body(st) else step_un(set_pos(st, np), 127, 123, m)
+    } else if sub == 11 {
+      np = check_memarg(bytes, p, end, 4, m);
+      if np < 0 then fail_body(st) else step_bin(set_pos(st, np), 127, 123, 64, m)
+    } else if sub == 12 {
+      if p + 16 > end then fail_body(st) else push_ty(set_pos(st, p + 16), 123)
+    } else if sub == 13 {
+      lanes_ok = p + 16 <= end
+        && loop k {
+          initial .ok = true;
+          while k < 16 && ok;
+          if get_byte(bytes, p + k, 32) > 31 {
+            ok' = false;
+          };
+        }.ok;
+      if !lanes_ok then fail_body(st) else step_bin(set_pos(st, p + 16), 123, 123, 123, m)
+    } else if sub == 14 || sub == 78 || sub == 174 || sub == 186 || sub >= 240 && sub <= 243 {
+      step_bin(set_pos(st, p), 123, 123, 123, m)
+    } else if sub == 15 { step_un(set_pos(st, p), 127, 123, m) } else if sub == 20 {
+      step_un(set_pos(st, p), 124, 123, m)
+    } else if sub == 27 || sub == 33 || sub == 34 {
+      lim = if sub == 27 then 4 else 2;
+      if p >= end || get_byte(bytes, p, lim) >= lim { fail_body(st) } else if sub == 34 {
+        step_bin(set_pos(st, p + 1), 123, 124, 123, m)
+      } else { step_un(set_pos(st, p + 1), 123, if sub == 27 then 127 else 124, m) }
+    } else if sub == 109 { step_bin(set_pos(st, p), 123, 127, 123, m) } else if sub == 135
+      || sub == 136
+      || sub == 239 { step_un(set_pos(st, p), 123, 123, m) } else { fail_body(st) }
+  }
+}
+
+/// Unpacks WasmGC packed storage types (`119=i16`, `120=i8`) to stack `i32` (`127`).
+local gc_storage_to_val(t: int) -> int = if t == 119 || t == 120 then 127 else t;
+
+/// Type-checks WasmGC struct instructions (`0=new, 1=new_default, 2=get, 5=set`).
+local step_gc_struct(bytes: [int], sub: int, p: int, end: int, st: BodySt, m: WasmModMeta) -> BodySt {
+  tpk = read_u32_pk(bytes, p, end);
+  ti = if tpk >= 0 then pk_val(tpk) else -1;
+  if tpk < 0 || ti >= ty_count(m) || ty_fld(m, ti, 0, -1) != 1 { fail_body(st) } else if sub == 0 {
+    fo = ty_fld(m, ti, 1, 0);
+    fc = ty_fld(m, ti, 2, 0);
+    s_pop = loop k {
+      initial .cur = set_pos(st, pk_pos(tpk));
+      while k < fc && cur.ok;
+      ft = gc_storage_to_val(get_byte(m.ty_pool, fo + (fc - 1 - k) * 2, 0));
+      cur' = pop_ty(cur, ft, m)[0];
+    }.cur;
+    push_ty(s_pop, -(ti + 1))
+  } else if sub == 1 { push_ty(set_pos(st, pk_pos(tpk)), -(ti + 1)) } else {
+    fpk = read_u32_pk(bytes, pk_pos(tpk), end);
+    fc = ty_fld(m, ti, 2, 0);
+    fo = ty_fld(m, ti, 1, 0);
+    if fpk < 0 || pk_val(fpk) >= fc { fail_body(st) } else {
+      fi = pk_val(fpk);
+      ft = gc_storage_to_val(get_byte(m.ty_pool, fo + fi * 2, 0));
+      fmut = get_byte(m.ty_pool, fo + fi * 2 + 1, 0);
+      if sub == 2 { step_un(set_pos(st, pk_pos(fpk)), -(ti + 1), ft, m) } else if fmut != 1 {
+        fail_body(st)
+      } else { step_bin(set_pos(st, pk_pos(fpk)), -(ti + 1), ft, 64, m) }
+    }
+  }
+}
+
+/// Decodes and type-checks one WasmGC (`0xFB`) instruction at [pos] within `[0..end)`.
+step_gc_op(bytes: [int], pos: int, end: int, st: BodySt, m: WasmModMeta) -> BodySt {
+  gpk = read_u32_pk(bytes, pos, end);
+  if gpk < 0 { fail_body(st) } else {
+    sub = pk_val(gpk);
+    p = pk_pos(gpk);
+    if sub == 0 || sub == 1 || sub == 2 || sub == 5 { step_gc_struct(bytes, sub, p, end, st, m) } else if sub
+      == 6
+      || sub == 7
+      || sub >= 11 && sub <= 14 {
+      tpk = read_u32_pk(bytes, p, end);
+      ti = if tpk >= 0 then pk_val(tpk) else -1;
+      if tpk < 0 || ti >= ty_count(m) || ty_fld(m, ti, 0, -1) != 2 { fail_body(st) } else {
+        np = pk_pos(tpk);
+        et = ty_fld(m, ti, 3, 0);
+        emut = ty_fld(m, ti, 4, 0);
+        is_pk = et == 119 || et == 120;
+        vt = gc_storage_to_val(et);
+        if sub == 6 { step_bin(set_pos(st, np), vt, 127, -(ti + 1), m) } else if sub == 7 {
+          step_un(set_pos(st, np), 127, -(ti + 1), m)
+        } else if sub == 11 {
+          if is_pk then fail_body(st) else step_bin(set_pos(st, np), -(ti + 1), 127, vt, m)
+        } else if sub == 12 || sub == 13 {
+          if !is_pk then fail_body(st) else step_bin(set_pos(st, np), -(ti + 1), 127, 127, m)
+        } else if emut != 1 { fail_body(st) } else {
+          s1 = pop_ty(set_pos(st, np), vt, m)[0];
+          step_bin(s1, -(ti + 1), 127, 64, m)
+        }
+      }
+    } else if sub == 15 { step_un(set_pos(st, p), 106, 127, m) } else if sub == 20 || sub == 22 {
+      tpk = read_u32_pk(bytes, p, end);
+      if tpk < 0 || pk_val(tpk) >= ty_count(m) { fail_body(st) } else {
+        step_un(set_pos(st, pk_pos(tpk)), 110, if sub == 20 then 127 else -(pk_val(tpk) + 1), m)
+      }
+    } else if sub == 28 { step_un(set_pos(st, p), 127, 108, m) } else if sub == 29 || sub == 30 {
+      step_un(set_pos(st, p), 108, 127, m)
+    } else { fail_body(st) }
+  }
+}

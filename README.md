@@ -19,33 +19,27 @@ Zed provides a compiler, standard library, and a tiny task-scheduling runtime en
 
 See the [motivations and design philosophy behind Zed](https://github.com/zedlanguage/zed/wiki/Motivations-and-Design-Philosophy-Behind-Zed).
 
-# Current Implementation Status (`R0`–`R4` Complete, `R5` Active):
+# Current Implementation Status (`R0`–`R7` Complete, `R8`–`R9` Active):
 
-Organized across 22 focused crates in a strictly acyclic 5-layer DAG
-(`zedc check`, `run`, `build`, `test`, `fmt`, `replay`, `pin`, `info`),
-backed by a 4-way differential oracle (`zed-kernel` == pre-PE JIT == post-PE
-JIT == standalone stripped AOT ELF) and `O(n log n)` scaling verification.
-Live milestone progress is tracked in [`docs/plan_dag.md`](docs/plan_dag.md)
-(viewable interactively via [`make-no-mistakes`](https://github.com/zedlanguage/make-no-mistakes)).
-The complete, self-contained language specification lives in
-[`design/README.md`](design/README.md) (with a dense, copy-paste-ready LLM
-authoring prompt in [`design/ZED_AUTHORING_PROMPT.md`](design/ZED_AUTHORING_PROMPT.md)),
-and the workspace architecture,
-build order (`R0`–`R9`), verification discipline, and engineering standards
-are documented in the **[Engineering Zed](https://github.com/zedlanguage/zed/wiki/Engineering-Zed)**
-wiki page (with full coding rules in [`RUST_STANDARDS.md`](RUST_STANDARDS.md)).
+- **Authoring & Language Spec:** The complete 7-part, 34-chapter language specification lives in [`design/README.md`](design/README.md), paired with the dense, copy-paste-ready LLM authoring prompt in **[`design/ZED_AUTHORING_PROMPT.md`](design/ZED_AUTHORING_PROMPT.md)** (also embedded verbatim in `zedc skill --full`).
+- **Compiler & Verification Status:** Rings `R0`–`R7` are **100% complete** across 22 modular Rust crates in a strictly acyclic DAG (Layers 0–4 + tooling), with all 31/31 falsification corpus programs passing 4-way differential parity (`zed-kernel` == pre-PE JIT == post-PE JIT == standalone stripped AOT ELF `< 1 MB`, `0` leaked compiler symbols, `0` host RPATHs, `live_objects() == 0`), `O(n log n)` hardware-PMU scaling (`zed-benchkit`), and Lean 4 (`--trust=0`) certificate soundness proofs.
+- **Self-Hosting Status (`R8`–`R9` Active):** The Rust bootstrap compiler (`crates/`) remains **active on `main`** while the full line-by-line pure-Zed self-hosting port (`zed/selfhost/`), delta-sync, and true self-hosted `stage1 -> stage2 == stage3` fixpoint are completed and verified. Live milestone progress is tracked in [`docs/plan_dag.md`](docs/plan_dag.md) (viewable interactively via [`make-no-mistakes`](https://github.com/zedlanguage/make-no-mistakes)).
+- **Active vs. Planned Targets:** Active (`release`) targets are **`cpu`** (`cranelift` + `pthreads` multicore work-stealing), **`wasm`** (`wami`, `--wasi` / `--standalone`), **`gpu`** (`mlir-llvm` with `--gpu-backend cuda|spirv` for CUDA PTX & Vulkan SPIR-V), **`c-library`** (`--c-library`), and **`--backend mlir-llvm`**. Targets **`mcu`**, **`hdl`**, **`cluster`**, and backend **`pure-zed`** remain planned (failing closed via `TargetBlocker` on the bootstrap CLI).
+- **`zedc` CLI Surface:** Supports `check`, `run`, `build`, `test` (`--distrust`, `--hostile`, `--fault-all`, `--mutate`, `--bench`), `bench` (`--require-pmu`), `fmt` (`110`-col `CanonFmt(DotAssign)`), `doc` (`--test --strict-links`), `explain --json` (`384`-code offline catalog), `skill --full`, `skills`, `spec --json`, `context --budget`, `check-exe`, `diff --json --dry-run` (`capability_escalation`), `query` (`--holes --json`, `--type`, `--refs`, `--calls`, `--by-hash`, `--duplicates`), `view`, `edit`, `dev`, `rewrite`, `targets`, `inspect`, `mem`, `size`, `cover`, `ports`, `proof`, `abi`, `lsp`, `mcp`, `repl`, `live-debug`, `merge-driver`, `replay`, `pin`, `kernel`, and `info`.
+- **Engineering Standards:** Workspace architecture, build order (`R0`–`R9`), verification discipline, and coding rules are documented in [`RUST_STANDARDS.md`](RUST_STANDARDS.md) and the **[Engineering Zed](https://github.com/zedlanguage/zed/wiki/Engineering-Zed)** wiki page.
 
 ---
 
 ## Repository Layout
 
-- [`crates/`](crates/) — 22 modular Rust crates in a strictly acyclic 5-layer DAG (see [Engineering Zed](https://github.com/zedlanguage/zed/wiki/Engineering-Zed) for the full layer map)
+- [`crates/`](crates/) — 22 modular Rust crates in a strictly acyclic DAG (Layers 0–4 compiler/runtime + Layer 5 tooling; see [`design/06-tooling-and-architecture/03-compiler-architecture.md`](design/06-tooling-and-architecture/03-compiler-architecture.md))
 - [`design/`](design/README.md) — complete 7-part language specification, compiler architecture, and the concise LLM authoring prompt ([`design/ZED_AUTHORING_PROMPT.md`](design/ZED_AUTHORING_PROMPT.md))
-- [`docs/`](docs/) — live milestone DAG ([`docs/plan_dag.md`](docs/plan_dag.md)) and project artwork
+- [`docs/`](docs/) — live milestone DAG ([`docs/plan_dag.md`](docs/plan_dag.md)), parity ledger, backlog, and project artwork
 - [`verify/lean/`](verify/lean/) — machine-checked Lean 4 (`--trust=0`) soundness proofs for certificate verification
 - [`zed/grammar/`](zed/grammar/) — PEG lexical, surface syntax, and notation grammars
-- [`zed/prelude/`](zed/prelude/) — standard Zed prelude library (`core.zed`, `math.zed`), embedded at compile time
+- [`zed/prelude/`](zed/prelude/) — standard Zed prelude library (`core.zed`, `math.zed`, `text.zed`, `interval_set.zed`, `algebras.zed`, `linalg.zed`, `codec.zed`, `codec_text.zed`, `codec_bin.zed`), embedded at compile time
 - [`zed/corpus/`](zed/corpus/) — 31 end-to-end reference Zed programs, input/output fixtures, and standalone Rust reference oracle (`zed/corpus/ref/`)
+- [`zed/selfhost/`](zed/selfhost/) & [`zed/backend/`](zed/backend/) — pure-Zed self-hosting compiler port and target emitters (in active `R8`–`R9` bring-up)
 
 ---
 

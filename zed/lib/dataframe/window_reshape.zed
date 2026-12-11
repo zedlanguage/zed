@@ -113,6 +113,8 @@ wr_rolling_sum_mean_std(fv: Vec(f64), valid: Vec(int), w: int) -> WrRollingStats
     local n = fv.len;
     if w <= 0 || valid.len != n {
         WrRollingStats(status: -1, len: 0, sum: [], mean: [], std: [], valid: [])
+    } else if w > n {
+        WrRollingStats(status: 0, len: n, sum: wr_fill_f(n, 0.0), mean: wr_fill_f(n, 0.0), std: wr_fill_f(n, 0.0), valid: wr_fill_i(n, 0))
     } else {
         local lp = loop i {
             initial fc = wr_fill_i(w, 0); initial fs = wr_fill_f(w, 0.0); initial fm = wr_fill_f(w, 0.0);
@@ -167,6 +169,8 @@ wr_rolling_minmax_deque(fv: Vec(f64), valid: Vec(int), w: int) -> WrRollingMinMa
     local n = fv.len;
     if w <= 0 || valid.len != n {
         WrRollingMinMax(status: -1, len: 0, min_v: [], max_v: [], valid: [])
+    } else if w > n {
+        WrRollingMinMax(status: 0, len: n, min_v: wr_fill_f(n, 0.0), max_v: wr_fill_f(n, 0.0), valid: wr_fill_i(n, 0))
     } else {
         local cap = w + 1;
         local lp = loop i {

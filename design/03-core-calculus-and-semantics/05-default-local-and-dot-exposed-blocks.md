@@ -565,8 +565,8 @@ outer binding**, NOT a new exposed block binding. Therefore:
 3. In particular, **all** of the following patterns are **VALID**:
 
 ```zed
-// (a) Form 3 bare-return `loop`: `initial acc` is loop-local, `acc' = ...` updates it,
-//     and the bare final expression `acc` is the loop's return value (no `.acc` field!).
+// (a) Form 3 bare-return `loop`: `initial acc` is loop-local, `acc' = ...` updates it, and the bare final
+// expression `acc` is the loop's return value (no `.acc` field!).
 sum_positive(xs: [int]) -> int = loop i {
   initial acc = 0;
   while i < xs.len();
@@ -575,8 +575,8 @@ sum_positive(xs: [int]) -> int = loop i {
   acc
 };
 
-// (b) Form 3 bare-return `if..else` inside a `loop` updating outer `acc'` on one branch only
-//     (automatic carry-forward: unwritten `acc'` on `else` implicitly carries `acc' = acc`!):
+// (b) Form 3 bare-return `if..else` inside a `loop` updating outer `acc'` on one branch only (automatic
+// carry-forward: unwritten `acc'` on `else` implicitly carries `acc' = acc`!):
 step_sum(xs: [int]) -> int = loop i {
   initial acc = 0;
   while i < xs.len();
@@ -604,11 +604,11 @@ run_trace(xs: [int]) -> { total: int, last_tag: int } = loop i {
   .last_tag = step.tag;
 };
 
-// (d) Form 0 `match` inside a `loop` updating different subsets of loop variables per arm:
-//     outer-scope `x'` mutations do NOT need to match across arms; unwritten vars carry forward!
-//     #badZip -> { err' = 1; i' = i + 1; },            // `p` and `recs` carry forward implicitly
-//     #encryptedArchive -> { err' = 2; i' = i + 1; },  // writing `p' = p;` triggers
-//                                                      // W_REDUNDANT_SELF_NEXT_ASSIGN
+// (d) Form 0 `match` inside a `loop` updating different subsets of loop variables per arm (outer-scope `x'`
+// mutations do NOT need to match across arms; unwritten vars carry forward):
+// - `#badZip -> { err' = 1; i' = i + 1; },` (`p` and `recs` carry forward implicitly)
+// - `#encryptedArchive -> { err' = 2; i' = i + 1; },` (writing `p' = p;` triggers
+//   `W_REDUNDANT_SELF_NEXT_ASSIGN`)
 ```
 
 4. **Mixed multi-target bindings with `x'`:** In `tmp, x' = next_pair(x);`,
@@ -1136,13 +1136,12 @@ res = if c1 {
   .b = 8;  // exposed
 };
 
-// Every reachable leaf exposes the exact set {a, b}.
-// Inner `if c2` lifts Exposed({a, b}) -> outer `then` block lifts Exposed({a, b})
-// -> outer `if c1` lifts Exposed({a, b}) directly into `res`!
-// `res.a` and `res.b` are flat fields; `scale` and `tmp` are completely private.
+// Every reachable leaf exposes the exact set {a, b}. Inner `if c2` lifts Exposed({a, b}) -> outer `then`
+// block lifts Exposed({a, b}) -> outer `if c1` lifts Exposed({a, b}) directly into `res`! `res.a` and `res.b`
+// are flat fields; `scale` and `tmp` are completely private.
 
-// Example B — Branch Form 3: deep nested `if..else` returning union `int | Utf8String | bool`
-//             with bare locals AND outer-scope `acc' = ...` mutation inside a leaf!
+// Example B — Branch Form 3: deep nested `if..else` returning union `int | Utf8String | bool` with bare
+// locals AND outer-scope `acc' = ...` mutation inside a leaf!
 classify_step(xs: [int]) -> int | Utf8String | bool = loop i {
   initial acc = 0;
   while i < xs.len();

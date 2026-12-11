@@ -5,6 +5,10 @@
 //! (`zed_rt_*`), `.rodata` pools, jump tables, and `@cryptosafe` `#secret` taint tracking with strictly
 //! `$O(V + E)$` iterative validation.
 
+import ir_cfg_dom.{build_cfg_dom};
+
+import ir_cfg_verify.{verify_cryptosafe_cfg, verify_ssa_types_and_dom};
+
 import isa_tiers.{
   feat_crypto_pmull,
   feat_dit,
@@ -351,70 +355,51 @@ local check_term_struct(
   (sw_ok, dm)
 } else { (true, dm) };
 
-/// Checks `@cryptosafe` violation rules using exact fixed-point [taint] in `$O(V + E)`.
-local verify_cryptosafe_ir(fn: IrFunc, taint: [int]) -> bool {
-  n = fn.ops.len;
-  loop i {
-    initial .ok = true;
-    initial pending_sec = 0;
-    initial wiped = fill_i(n, 0);
-    while i < n && ok;
-    op = gi(fn.ops, i, 0);
-    im = gi(fn.imm, i, 0);
-    u0 = gi(fn.a0, i, -1);
-    u1 = gi(fn.a1, i, -1);
-    u2 = gi(fn.a2, i, -1);
-    (n0, n1, n2) = ir_op_uses_mask(op, im);
-    t0 = if n0 && u0 >= 0 then gi(taint, u0, 0) else 0;
-    t1 = if n1 && u1 >= 0 then gi(taint, u1, 0) else 0;
-    t2 = if n2 && u2 >= 0 then gi(taint, u2, 0) else 0;
-    arg_t = bitOr(t0, bitOr(t1, t2));
-    c_sec = if op == 40 || op == 42 {
-      loop k {
-        initial .s = false;
-        while k < u1 && !s;
-        if gi(taint, gi(fn.call_args, u2 + k, -1), 0) != 0 {
-          s' = true;
-        };
-      }.s
-    } else { false };
-    u0_t = if u0 >= 0 && u0 < n then gi(taint, u0, 0) else 0;
-    u0_unw = u0 >= 0 && u0 < n && u0_t != 0 && gi(wiped, u0, 0) == 0;
-    wipe_new = op == 46 && u0_unw;
-    ret_excl = if op == 50 && u0_unw then 1 else 0;
-    is_fp = op == 1 || op == 3 || op >= 22 && op <= 34;
-    bad = op == 8
-      || op == 41
-      || op == 43
-      || op == 49
-      || is_fp
-      || op == 48 && u0_t != 0
-      || (op == 36 || op == 37 || op == 38 || op == 44) && arg_t != 0
-      || (op == 40 || op == 42) && c_sec
-      || op == 46 && u0_t == 0
-      || op == 50 && pending_sec - ret_excl != 0
-      || op == 42 && pending_sec != 0;
-    if bad {
-      ok' = false;
-    } else {
-      eff_sec = gi(taint, i, 0);
-      pending_sec' = pending_sec
-        + (if eff_sec != 0 && ir_op_produces_val(op, im) then 1 else 0)
-        - (if wipe_new then 1 else 0);
-      if wipe_new {
-        wiped' = set_i(wiped, u0, 1);
-      };
-    };
-  }.ok
+/// Validates CFG reachability, SSA dominance, register banks, phi bijection, and `@cryptosafe` rules.
+local validate_ir_cfg_and_ct(fn: IrFunc) -> int {
+  cd = build_cfg_dom(fn.num_blocks, fn.ops, fn.blk, fn.a0, fn.a1, fn.a2, fn.imm, fn.switch_targets);
+  if !cd.ok
+    || !verify_ssa_types_and_dom(
+      fn.ops,
+      fn.vty,
+      fn.blk,
+      fn.a0,
+      fn.a1,
+      fn.a2,
+      fn.imm,
+      fn.aux,
+      fn.is_secret,
+      fn.call_args,
+      fn.edge_start,
+      fn.edge_len,
+      fn.edge_dsts,
+      fn.edge_srcs,
+      fn.switch_targets,
+      cd,
+    ) { -1 } else if fn.cryptosafe {
+    taint = propagate_ir_taint_o_ve(
+      fn.ops,
+      fn.a0,
+      fn.a1,
+      fn.a2,
+      fn.imm,
+      fn.is_secret,
+      fn.call_args,
+      fn.edge_dsts,
+      fn.edge_srcs,
+    );
+    if verify_cryptosafe_cfg(fn.ops, fn.a0, fn.a1, fn.a2, fn.imm, fn.call_args, taint, cd) then 0 else -1
+  } else { 0 }
 }
 
-/// Validates a complete [IrFunc] fail-closed in `$O(V + E)` time.
+/// Validates a complete [IrFunc] fail-closed in `$O(V + E)` time (CFG reachability, Cooper–Harvey–Kennedy
+/// `idom` + Euler-tour SSA dominance, register/type-class checking, phi bijection, and `@cryptosafe`).
 ///
 /// ## Params
 /// - [fn]: Candidate CFG Low-ZIR function.
 ///
 /// ## Returns
-/// `0` when valid, or `-1` on any structural, ISA, or `@cryptosafe` violation.
+/// `0` when valid, or `-1` on any structural, dominance, type-class, ISA, or `@cryptosafe` violation.
 validate_ir_func(fn: IrFunc) -> int = if !check_shapes(fn) { -1 } else if fn.cryptosafe
   && !tier_has_features(fn.host_feats, feat_dit()) { -1 } else {
   n = fn.ops.len;
@@ -462,18 +447,7 @@ validate_ir_func(fn: IrFunc) -> int = if !check_shapes(fn) { -1 } else if fn.cry
       };
     };
   };
-  if !st.ok || !st.blk_term || !st.has_ret || st.cur_blk != fn.num_blocks - 1 { -1 } else if fn.cryptosafe {
-    taint = propagate_ir_taint_o_ve(
-      fn.ops,
-      fn.a0,
-      fn.a1,
-      fn.a2,
-      fn.imm,
-      fn.is_secret,
-      fn.call_args,
-      fn.edge_dsts,
-      fn.edge_srcs,
-    );
-    if verify_cryptosafe_ir(fn, taint) then 0 else -1
-  } else { 0 }
+  if !st.ok || !st.blk_term || !st.has_ret || st.cur_blk != fn.num_blocks - 1 { -1 } else {
+    validate_ir_cfg_and_ct(fn)
+  }
 };

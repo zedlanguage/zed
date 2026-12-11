@@ -17,10 +17,14 @@ import opt.symbolic.arena.{
   SymArena,
   sym_arena_carrier,
   sym_bool,
+  sym_cos,
+  sym_exp,
   sym_f32,
   sym_f64,
   sym_int,
+  sym_log,
   sym_rat,
+  sym_sin,
   sym_var,
 };
 
@@ -46,6 +50,8 @@ import opt.symbolic.types.{
 };
 
 import opt.symbolic.zir_lift_ops.{extract_param_carrier, lift_prim_op};
+
+import zir.ad_jvp.shared.{JvpMathCatalog, jvp_math_catalog_lookup_func, jvp_math_catalog_new};
 
 import zir.arr.{get_int};
 
@@ -181,6 +187,46 @@ local lift_const_node(module: ZirModule, nid: int, cid: int, arena: SymArena) ->
   }
 }
 
+/// Helper `lift_math_apply` synced from Rust implementation.
+local lift_math_apply(
+  nid: int,
+  fid: int,
+  inputs: [int],
+  lifted: Map(int, int),
+  arena: SymArena,
+  math: JvpMathCatalog,
+) -> (SymArena, int, SymRefusal) = match jvp_math_catalog_lookup_func(math, fid) {
+  #none -> (arena, 0, ref_unsupported_zir_node(nid, "direct call outside elementary symbolic math catalog")),
+  #some(op) -> if inputs.len == 0 {
+    (arena, 0, ref_unsupported_zir_node(nid, "elementary math call missing unary argument"))
+  } else {
+    arg = lifted.get(get_int(inputs, 0, -1)) else #notFound -> -1;
+    if arg < 0 {
+      (arena, 0, ref_unsupported_zir_node(nid, "elementary math call missing unary argument"))
+    } else {
+      match op {
+        #exp -> {
+          (a1, id) = sym_exp(arena, arg);
+          (a1, id, refusal_ok())
+        },
+        #log -> {
+          (a1, id) = sym_log(arena, arg);
+          (a1, id, refusal_ok())
+        },
+        #sin -> {
+          (a1, id) = sym_sin(arena, arg);
+          (a1, id, refusal_ok())
+        },
+        #cos -> {
+          (a1, id) = sym_cos(arena, arg);
+          (a1, id, refusal_ok())
+        },
+        _ -> (arena, 0, ref_unsupported_zir_node(nid, "math op outside symbolic elementary fragment")),
+      }
+    }
+  },
+};
+
 /// Lifts one ZIR node [nid] belonging to [region] into [arena].
 ///
 /// ## Params
@@ -200,6 +246,7 @@ local lift_node(
   assumptions: BinderAssumptions,
   lifted: Map(int, int),
   arena: SymArena,
+  math: JvpMathCatalog,
 ) -> (SymArena, BinderAssumptions, int, SymRefusal) {
   if nid < 0 || nid >= module.nodes.len {
     (arena, assumptions, 0, ref_unsupported_zir_node(nid, "node missing or belongs to a different region"))
@@ -217,6 +264,11 @@ local lift_node(
         #prim(op) -> {
           inputs = match zir_node_inputs(module, nid) { #none -> [], #some(xs) -> xs };
           (a1, id, err) = lift_prim_op(nid, op, inputs, lifted, arena);
+          (a1, assumptions, id, err)
+        },
+        #apply(#direct(fid)) -> {
+          inputs = match zir_node_inputs(module, nid) { #none -> [], #some(xs) -> xs };
+          (a1, id, err) = lift_math_apply(nid, fid, inputs, lifted, arena, math);
           (a1, assumptions, id, err)
         },
         _ -> (
@@ -238,6 +290,7 @@ local lift_single_value(
   assumptions: BinderAssumptions,
   lifted: Map(int, int),
   arena: SymArena,
+  math: JvpMathCatalog,
 ) -> (SymArena, BinderAssumptions, int, SymRefusal) {
   fact = match zir_edge_fact(module, vid) { #none -> edge_fact_unknown(), #some(f) -> f };
   is_pure = match fact.purity { #pure -> true, _ -> false };
@@ -270,7 +323,7 @@ local lift_single_value(
           ref_unsupported_zir_region(region, "captured outer-region or invalid value handle"),
         )
       },
-      #nodeOutput(nid, _) -> lift_node(module, region, nid, assumptions, lifted, arena),
+      #nodeOutput(nid, _) -> lift_node(module, region, nid, assumptions, lifted, arena, math),
     }
   }
 }
@@ -321,6 +374,7 @@ local lift_value_dag(
   root: int,
   assumptions: BinderAssumptions,
   arena: SymArena,
+  math: JvpMathCatalog,
 ) -> (SymArena, BinderAssumptions, int, SymRefusal) {
   res = loop {
     initial state = fast_set_new();
@@ -334,7 +388,7 @@ local lift_value_dag(
     sp1 = sp - 1;
     top = stk[sp1] else #outOfBounds -> lift_frame_empty();
     if top.ready {
-      (a1, u1, sym, e1) = lift_single_value(module, region, top.vid, assump, lifted, ar);
+      (a1, u1, sym, e1) = lift_single_value(module, region, top.vid, assump, lifted, ar, math);
       ar' = a1;
       assump' = u1;
       if refusal_is_err(e1) {
@@ -397,7 +451,19 @@ local extract_region_assumptions(module: ZirModule, region: int, reg: Region) ->
 ///
 /// ## Returns
 /// [ZirLiftOutcome].
-from_zir_region(module: ZirModule, region: int, arena: SymArena) -> ZirLiftOutcome {
+from_zir_region(
+  module: ZirModule,
+  region: int,
+  arena: SymArena,
+) -> ZirLiftOutcome = from_zir_region_with_math(module, region, arena, jvp_math_catalog_new());
+
+/// Helper `from_zir_region_with_math` synced from Rust implementation.
+from_zir_region_with_math(
+  module: ZirModule,
+  region: int,
+  arena: SymArena,
+  math: JvpMathCatalog,
+) -> ZirLiftOutcome {
   if region < 0 || region >= module.regions.len {
     ZirLiftOutcome(
       arena:,
@@ -416,7 +482,7 @@ from_zir_region(module: ZirModule, region: int, arena: SymArena) -> ZirLiftOutco
       (init_assump, perr) = extract_region_assumptions(module, region, reg);
       if refusal_is_err(perr) { ZirLiftOutcome(arena:, bundle: zir_sym_bundle_empty(), refusal: perr) } else {
         root_vid = get_int(reg.results, 0, 0);
-        (a1, final_assump, expr, lerr) = lift_value_dag(module, region, root_vid, init_assump, arena);
+        (a1, final_assump, expr, lerr) = lift_value_dag(module, region, root_vid, init_assump, arena, math);
         if refusal_is_err(lerr) {
           ZirLiftOutcome(arena: a1, bundle: zir_sym_bundle_empty(), refusal: lerr)
         } else {

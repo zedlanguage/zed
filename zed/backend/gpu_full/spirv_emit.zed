@@ -38,7 +38,7 @@ local spv_int_str(n: int) -> Utf8String {
 /// Returns `true` when [x] is a power of two in `32..=256`.
 local spv_is_valid_reduce_wg(x: int) -> bool = x is int[32, 64, 128, 256];
 
-/// Validates Vulkan compute workgroup sizes and guaranteed 32 KB `maxComputeSharedMemorySize`.
+/// Validates Vulkan compute workgroup sizes, subgroup alignment, and guaranteed 32 KB shared memory.
 spv_validate_spec(spec: SpvKernelSpec) -> int | SpvEmitError {
   lx = spec.local_x;
   ly = spec.local_y;
@@ -52,6 +52,7 @@ spv_validate_spec(spec: SpvKernelSpec) -> int | SpvEmitError {
     || tk < 4
     || tk > 32
     || lx * ly > 1024
+    || lx * ly mod 32 != 0
     || pd < 0
     || pd > 8
     || !spv_is_valid_reduce_wg(rx) { #invalidWorkgroup } else {
@@ -302,12 +303,12 @@ spv_emit_ozaki_residue_gemm_glsl(spec: SpvKernelSpec) -> Utf8String | SpvEmitErr
           ++ "    barrier();\n"
           ++ "  }\n"
           ++ "  if (row < dims.M && col < dims.N) {\n"
-          ++ "    int m = "
+          ++ "    uint um = "
           ++ md
-          ++ ";\n"
-          ++ "    int mag = (acc < 0) ? -acc : acc;\n"
-          ++ "    int rem = mag % m;\n"
-          ++ "    C_res[row * dims.N + col] = (acc < 0 && rem != 0) ? (m - rem) : rem;\n"
+          ++ "u;\n"
+          ++ "    uint mag = (acc < 0) ? (0u - uint(acc)) : uint(acc);\n"
+          ++ "    uint rem = mag % um;\n"
+          ++ "    C_res[row * dims.N + col] = int((acc < 0 && rem != 0u) ? (um - rem) : rem);\n"
           ++ "  }\n"
           ++ "}\n"
       },
@@ -320,6 +321,20 @@ spv_emit_invalid_shader_mutation() -> Utf8String = "#version 450\n"
   ++ "layout(local_size_x = 0, local_size_y = 0, local_size_z = 0) in;\n"
   ++ "void main() {\n"
   ++ "  shared_undeclared[gl_GlobalInvocationID.x] = 1.0;\n"
+  ++ "}\n";
+
+/// Negative-control shader compiling cleanly via `glslc` but violating `OpControlBarrier` uniformity.
+spv_emit_divergent_barrier_mutation() -> Utf8String = "#version 450\n"
+  ++ "layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;\n"
+  ++ "layout(set = 0, binding = 0) buffer OutBuf { float dst[]; };\n"
+  ++ "shared float sdata[32];\n"
+  ++ "void main() {\n"
+  ++ "  uint lid = gl_LocalInvocationID.x;\n"
+  ++ "  sdata[lid] = float(lid);\n"
+  ++ "  if (lid < 16u) {\n"
+  ++ "    barrier();\n"
+  ++ "    dst[lid] = sdata[lid + 16u];\n"
+  ++ "  }\n"
   ++ "}\n";
 
 /// Linear `O(n)` Vulkan GLSL 450 multi-block shader emission batch driver for PMU `1x -> 8x` scaling.

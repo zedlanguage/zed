@@ -35,7 +35,27 @@ local cu_int_str(n: int) -> Utf8String {
   }
 }
 
-/// Validates tile dimensions, bank-conflict padding, 48 KB static SMEM cap, and warp alignment.
+/// Computes worst-case 32-bank column conflict count for `rows x (cols + pad)` 4-byte shared tile.
+local cu_smem_conflicts(rows: int, cols: int, pad: int) -> int {
+  lanes = if rows < 32 then rows else 32;
+  stride_w = cols + pad;
+  loop b {
+    initial .mx = 1;
+    while b < 32;
+    cnt = loop r {
+      initial .c = 0;
+      while r < lanes;
+      if r * stride_w mod 32 == b {
+        c' = c + 1;
+      };
+    }.c;
+    if cnt > mx {
+      mx' = cnt;
+    };
+  }.mx
+}
+
+/// Validates tile dimensions, warp alignment, bank-conflict padding, and 48 KB static SMEM cap.
 cu_validate_spec(spec: CuKernelSpec) -> int | CuEmitError {
   tm = spec.tile_m;
   tn = spec.tile_n;
@@ -50,13 +70,16 @@ cu_validate_spec(spec: CuKernelSpec) -> int | CuEmitError {
     || tk < 4
     || tk > 32
     || tm * tn > 1024
+    || tm * tn mod 32 != 0
     || pa < 0
     || pa > 8
     || pb < 0
     || pb > 8
     || rt < 32
     || rt > 1024
-    || rt mod 32 != 0 { #invalidTileSpec } else {
+    || rt mod 32 != 0
+    || cu_smem_conflicts(tm, tk, pa) > 1
+    || cu_smem_conflicts(tk, tn, pb) > 1 { #invalidTileSpec } else {
     smem = (tm * (tk + pa) + tk * (tn + pb)) * 4;
     if smem > 49152 then #smemLimitExceeded else smem
   }
@@ -275,8 +298,8 @@ cu_emit_quant_fp8_mxfp8(spec: CuKernelSpec) -> Utf8String | CuEmitError {
       k_mx = "extern \"C\" __global__ void zed_mxfp8_dequant_f32(\n"
         ++ "    const uint8_t* __restrict__ payload, const uint8_t* __restrict__ scales_e8m0,\n"
         ++ "    float* __restrict__ out_f32, int num_blocks) {\n"
-        ++ "  int gid = (int)blockIdx.x * (int)blockDim.x + (int)threadIdx.x;\n"
-        ++ "  if (gid < num_blocks * 32) {\n"
+        ++ "  int64_t gid = (int64_t)blockIdx.x * (int64_t)blockDim.x + (int64_t)threadIdx.x;\n"
+        ++ "  if (gid < (int64_t)num_blocks * 32LL) {\n"
         ++ "    float sc = zed_decode_e8m0(scales_e8m0[gid >> 5]);\n"
         ++ "    out_f32[gid] = zed_decode_fp8_e4m3fn(payload[gid]) * sc;\n"
         ++ "  }\n"

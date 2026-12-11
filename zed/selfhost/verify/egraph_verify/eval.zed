@@ -31,7 +31,7 @@ import verify.egraph_verify.uf.{
   EClassUnionFind,
   TermAnalysis,
   ec_uf_class_float,
-  ec_uf_term_or_children_secret,
+  ec_uf_class_secret,
   get_secret,
   get_sort,
   unify_sorts,
@@ -56,7 +56,7 @@ type StepCheckRes = #ok | #err(EGraphVerifyError);
 /// Result of exact constant folding or AC annihilation.
 ///
 /// ## Fields
-/// - [node]: derived constant [CertNode].
+/// - [node]: derived constant `CertNode`.
 /// - [safety]: derived `@cryptosafe` safety class.
 local struct FoldDerived { node: CertNode, safety: CertRewriteSafety }
 
@@ -85,8 +85,8 @@ check_step_safety(
 ) -> StepCheckRes {
   either_secret = secret_taint_is_secret(get_secret(ctx.ta.secret, lhs))
     || secret_taint_is_secret(get_secret(ctx.ta.secret, rhs))
-    || ec_uf_term_or_children_secret(ctx.uf, ctx.terms, lhs)
-    || ec_uf_term_or_children_secret(ctx.uf, ctx.terms, rhs);
+    || secret_taint_is_secret(ec_uf_class_secret(ctx.uf, lhs))
+    || secret_taint_is_secret(ec_uf_class_secret(ctx.uf, rhs));
   either_wipe = get_bool(ctx.ta.has_wipe, lhs, false) || get_bool(ctx.ta.has_wipe, rhs, false);
   match safety {
     #crsSecretSafe -> #ok,
@@ -131,8 +131,10 @@ local eval_ac_mul(
       #cnConstInt(v) -> {
         if v == 0 {
           has_zero' = true;
+          acc' = 0;
+        } else if all_const && !has_zero {
+          acc' = acc * v;
         };
-        acc' = acc * v;
       },
       _ -> {
         all_const' = false;

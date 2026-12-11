@@ -22,6 +22,8 @@ import resolve.deps.ast_ops.{AstAnnot, AstCallArg, AstParam};
 
 import resolve.deps.intern.{SymId};
 
+import resolve.walk_remap.{remap_child_exprs_rev};
+
 import span.types.{span_synthetic};
 
 /// Explicit LIFO worklist item for exhaustive AST import extraction.
@@ -209,6 +211,14 @@ local step_imp_expr_ops(expr: AstExpr, work: [ImpWork]) -> [ImpWork] = match exp
   #exprWithout(wo) -> {
     w1: [ImpWork] = if wo.has_args then push_imp_call_args(wo.args, work) else work;
     ipush(w1, #impExpr(wo.base))
+  },
+  #exprRemap(r) -> {
+    cs = remap_child_exprs_rev(r);
+    loop i {
+      initial .w = work;
+      while i < cs.len;
+      w' = ipush(w, #impExpr(get_int(cs, i, -1)));
+    }.w
   },
   #exprBinary(b) -> ipush(ipush(work, #impExpr(b.rhs)), #impExpr(b.lhs)),
   #exprInfixCall(ic) -> ipush(ipush(work, #impExpr(ic.rhs)), #impExpr(ic.lhs)),

@@ -24,6 +24,8 @@ import resolve.export_hash_core.{HashBindParam, HashWork, dummy_annot, dummy_par
 
 import resolve.export_hash_gen.{hash_step_expr_match_for, hash_with_facet_expr, hash_without_expr};
 
+import resolve.walk_remap.{hash_remap_expr};
+
 import span.types.{span_synthetic};
 
 /// Hashes `DisplayExpr` variants (`0x5A` empty, `0x68` set, `0x85` map).
@@ -153,6 +155,7 @@ local hash_step_expr_range_with(
   },
   #exprWithFacet(x) -> hash_with_facet_expr(x.base, x.facet, x.args, interner, h, work),
   #exprWithout(x) -> hash_without_expr(x.base, x.facet, x.has_args, x.args, interner, h, work),
+  #exprRemap(r) -> hash_remap_expr(r, interner, h, work),
   other -> hash_step_expr_ctrl(other, h, work),
 };
 

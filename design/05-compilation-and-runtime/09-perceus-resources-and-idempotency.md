@@ -14,9 +14,9 @@ Any built-in or user-defined resource type `R` participates in Perceus resource 
 
 ```zed
 interface ResourceSpec(R, Cfg, E) {
-  init:    (cfg: Cfg) -> R | E,
+  init: (cfg: Cfg) -> R | E,
   onError: (r: R, err: FailureAtom) -> (),  // optional (`@borrowed` r); default: no-op (does NOT close!)
-  close:   (r: R) -> (),                     // idempotentWrite: true by default!
+  close: (r: R) -> (),  // idempotentWrite: true by default!
 }
 ```
 
@@ -38,7 +38,7 @@ interface ResourceSpec(R, Cfg, E) {
 
 ### 2.1 Algebraic Distinction: `0 != 1` vs. `1 == 2`
 
-Every external write operation (`writesExternal == true`) carries an explicit boolean effect fact **`idempotentWrite: bool`** (default `false` unless proved or declared via `@idempotent` on a port/resource operation; `ResourceSpec::close` defaults to `idempotentWrite: true`):
+Every external write operation (`writesExternal == true`) carries an explicit boolean effect fact **`idempotentWrite: bool`** (registered as both a prelude facet and a language-defined fact `@idempotentWrite` in `zed-types`, default `false` unless proved or declared via `@idempotentWrite` / `@idempotent`, `@foreign(writesExternal: true, idempotentWrite: true)`, or `with idempotentWrite(#holds)`; `ResourceSpec::close` defaults to `idempotentWrite: true`):
 
 | Effect Class | Algebraic Law (Identical Inputs, No Intervening Conflicting Write) | Examples |
 |---|---|---|
@@ -57,7 +57,7 @@ A composite expression or function `f(args)` is inferred `idempotentWrite == tru
 1. `writesExternal == false` (vacuously pure), **OR**
 2. Every reachable `writesExternal` call inside `f` has `idempotentWrite == true`, **AND**
 3. No argument to any `writesExternal` call depends on a non-`orderIndependentRead` `readsExternal` that may be affected by `f`'s own writes, **AND**
-4. Either `f` performs at most one `writesExternal` call with deterministic arguments, **or** all `writesExternal` calls in `f` target statically disjoint keys/ports (`#distinctKeys`) so repeating the whole sequence is observationally indistinguishable from a single execution (or the operation carries an explicit verified `@idempotent` port contract).
+4. Either `f` performs at most one `writesExternal` call with deterministic arguments, **or** all `writesExternal` calls in `f` target statically disjoint keys/ports (`#distinctKeys`) so repeating the whole sequence is observationally indistinguishable from a single execution (or the operation carries an explicit verified `@idempotentWrite` / `@idempotent` port contract).
 
 In all other cases, `idempotentWrite` fails closed to **`false`**.
 
@@ -82,9 +82,9 @@ Because an idempotent write still mutates external state on its **first** execut
 
 Wherever an operation is guaranteed to execute **at least once** (or has already started executing once) and might safely execute a second time with identical arguments, `idempotentWrite == true` unlocks eight sound compiler and runtime capabilities:
 
-1. **Error Handling & Resilience Policies (`retry`, `hedge`, Fallback Recovery — `R5-01a/resilience`):**
-   - `retry(...)` and `hedge(...)` (issuing a backup request on tail latency) are **statically proved safe** on `idempotentWrite == true` operations (retrying after an ambiguous timeout cannot duplicate side effects).
-   - Applying `retry` or `hedge` to a `writesExternal && !idempotentWrite` operation without an explicit idempotency-key witness fails closed at compile time (`E_NON_IDEMPOTENT_RETRY` / `E_NON_IDEMPOTENT_HEDGE`) with verified repair options.
+1. **Error Handling, EOP Workflows & Resilience Policies (`retry`, `repeat`, `hedge`, Fallback Recovery — `R5-01a/resilience`, `R9-02c/eop-workflows`):**
+   - `retry(...)`, `repeat(...)`, and `hedge(...)` (issuing a backup request on tail latency backed by `CancelGroup`, `SyncRefHandle`, and `TestClock` in [Runtime and Parallelism §3.4](./05-runtime-and-parallelism.md#34-pam-augmented-balanced-trees-inspector-executor-and-pure-speculation)) are **statically proved safe** on operations proved pure or `idempotentWrite == true` (retrying after an ambiguous timeout cannot duplicate side effects).
+   - Applying `retry`, `repeat`, or `hedge` to a `writesExternal && !idempotentWrite` operation without an explicit idempotency-key witness fails closed at compile time (**`E_EOP_NON_IDEMPOTENT_COMBINATOR`** for EOP combinators, alongside `E_NON_IDEMPOTENT_RETRY` / `E_NON_IDEMPOTENT_HEDGE` for port resilience policies) with verified repair options. Similarly, claiming `@idempotentWrite` on a declaration or block performing a non-idempotent external write fails closed (`E_IDEMPOTENT_WRITE_VIOLATION`).
    - Explicit fallback error arms (`op(x) else #timeout -> op(x)`) and multi-path `onError` + `close` cleanup sequences are statically certified duplicate-safe.
 2. **Perceus Resource Teardown (`close` Idempotency):**
    - Because `ResourceSpec::close` is `idempotentWrite == true` by default, explicit early `close`, custom `onError` hooks, and final Perceus `rc == 0` drops compose without double-close failures or exception-masking hazards.

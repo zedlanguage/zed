@@ -12,6 +12,7 @@ use zed_diag::Severity;
 use zed_driver::{CompileConfig, CompiledUnit, compile_source_with_mode};
 use zed_intern::Interner;
 use zed_span::FileId;
+use zed_syntax::format::{CANON_LINE_WIDTH, format_source_canonical_with_mode};
 use zed_syntax::{SyntaxMode, format_module_with_mode, parse_module_with_mode};
 
 type TestRes = Result<(), String>;
@@ -44,8 +45,9 @@ fn diags(u: &CompiledUnit) -> Vec<String> {
 fn extract_zed_fences(md: &str) -> Vec<(usize, String, bool)> {
     let (mut out, mut active, mut buf) = (Vec::new(), None, String::new());
     for (i, line) in md.lines().enumerate() {
+        let indent_len = line.len() - line.trim_start_matches(' ').len();
         let t = line.trim();
-        if let Some((start, is_zed)) = active {
+        if let Some((start, is_zed, base_indent)) = active {
             if t.starts_with("```") {
                 if is_zed {
                     let neg = buf.contains('✗');
@@ -54,11 +56,21 @@ fn extract_zed_fences(md: &str) -> Vec<(usize, String, bool)> {
                 active = None;
                 buf.clear();
             } else if is_zed {
-                buf.push_str(line);
+                let stripped = if base_indent > 0
+                    && line.len() >= base_indent
+                    && line.as_bytes()[..base_indent].iter().all(|&b| b == b' ')
+                {
+                    &line[base_indent..]
+                } else {
+                    line
+                };
+                buf.push_str(stripped);
                 buf.push('\n');
             }
         } else if let Some(rest) = t.strip_prefix("```") {
-            active = Some((i + 1, rest.trim() == "zed"));
+            let tag = rest.trim();
+            let is_zed = tag == "zed" || tag.starts_with("zed ");
+            active = Some((i + 1, is_zed, indent_len));
             buf.clear();
         }
     }
@@ -108,6 +120,41 @@ fn extract_neg_cases(
     Ok(cases)
 }
 
+fn max_line_cols(text: &str) -> (usize, usize) {
+    let (mut worst_line, mut worst_cols) = (0usize, 0usize);
+    for (idx, line) in text.lines().enumerate() {
+        let cols = line.chars().count();
+        if cols > worst_cols {
+            worst_cols = cols;
+            worst_line = idx + 1;
+        }
+    }
+    (worst_line, worst_cols)
+}
+
+fn check_canon_dot_zero_drift(label: &str, src: &str) -> TestRes {
+    let (ln, cols) = max_line_cols(src);
+    if cols > CANON_LINE_WIDTH {
+        return Err(format!(
+            "{label}: line {ln} has {cols} cols (> {CANON_LINE_WIDTH})"
+        ));
+    }
+    let out = format_source_canonical_with_mode(FileId(0), src, SyntaxMode::DotAssign)
+        .map_err(|e| format!("{label}: CanonFmt(DotAssign) error: {e:?}"))?;
+    if out.changed || out.formatted != src {
+        return Err(format!(
+            "{label}: CanonFmt(DotAssign) drift detected\n--- actual ---\n{src}--- expected ---\n{}",
+            out.formatted
+        ));
+    }
+    let out2 = format_source_canonical_with_mode(FileId(0), &out.formatted, SyntaxMode::DotAssign)
+        .map_err(|e| format!("{label}: CanonFmt(DotAssign) reformat error: {e:?}"))?;
+    if out2.formatted != out.formatted {
+        return Err(format!("{label}: CanonFmt(DotAssign) not idempotent"));
+    }
+    Ok(())
+}
+
 fn check_positive(label: &str, src: &str) -> TestRes {
     let unit = compile_dot(label, src)?;
     if unit.has_errors() {
@@ -130,9 +177,9 @@ fn check_positive(label: &str, src: &str) -> TestRes {
     let p2 = parse_module_with_mode(FileId(0), &f1, &mut interner, SyntaxMode::DotAssign);
     let f2 = format_module_with_mode(&p2.arena, &interner, &p2.top_decls, SyntaxMode::DotAssign);
     if f1 != f2 {
-        return Err(format!("{label}: CanonFmt(DotAssign) not idempotent"));
+        return Err(format!("{label}: AST formatter not idempotent"));
     }
-    Ok(())
+    check_canon_dot_zero_drift(label, src)
 }
 
 fn check_negative(line: usize, exp: &str, src: &str) -> TestRes {
@@ -364,22 +411,51 @@ fn t01_authoring_prompt_positive_and_negative_snippets_verify() -> TestRes {
     if check_positive("neg_ctrl.zed", "main() -> int { local x = 1; x }").is_ok() {
         return Err("negative control: legacy block `local` passed positive check".to_owned());
     }
+    if check_canon_dot_zero_drift("neg_drift.zed", "main() -> int  =  1;\n").is_ok() {
+        return Err("negative control: unformatted spacing passed 0-drift check".to_owned());
+    }
+    if check_canon_dot_zero_drift(
+        "neg_wide.zed",
+        &format!("main() -> int = 1;  // {}\n", "x".repeat(100)),
+    )
+    .is_ok()
+    {
+        return Err("negative control: >110-col line passed width check".to_owned());
+    }
     if check_negative(0, "E_RETIRED_LOCAL_BINDING", "main() -> int { x = 1; x }").is_ok() {
         return Err("negative control: clean DotAssign passed negative check".to_owned());
     }
     Ok(())
 }
 
+fn collect_all_doc_md(root: &Path) -> Result<Vec<PathBuf>, String> {
+    let mut files = collect_md(&root.join("design"))?;
+    for rel in [
+        "README.md",
+        "BOOTSTRAP.md",
+        "docs/FUTURE_TODO.md",
+        "docs/reference_software.md",
+    ] {
+        let p = root.join(rel);
+        if p.is_file() {
+            files.push(p);
+        }
+    }
+    Ok(files)
+}
+
 #[test]
 fn t02_all_design_markdown_links_and_anchors_resolve() -> TestRes {
-    let dir = repo_root()?.join("design");
-    let files = collect_md(&dir)?;
-    if files.len() < 40 {
+    let root = repo_root()?;
+    let design_dir = root.join("design");
+    let design_files = collect_md(&design_dir)?;
+    if design_files.len() < 43 {
         return Err(format!(
-            "expected >=40 design .md files, got {}",
-            files.len()
+            "expected >=43 design .md files, got {}",
+            design_files.len()
         ));
     }
+    let files = collect_all_doc_md(&root)?;
     let (mut cache, mut broken, mut checked) = (
         BTreeMap::<PathBuf, BTreeSet<String>>::new(),
         Vec::new(),
@@ -407,7 +483,7 @@ fn t02_all_design_markdown_links_and_anchors_resolve() -> TestRes {
                 let res = norm_path(&if pp.is_empty() {
                     file.clone()
                 } else {
-                    file.parent().unwrap_or(&dir).join(pp)
+                    file.parent().unwrap_or(&design_dir).join(pp)
                 });
                 if !res.exists() {
                     broken.push(format!("{}:{}: missing `{target}`", file.display(), i + 1));
@@ -430,6 +506,18 @@ fn t02_all_design_markdown_links_and_anchors_resolve() -> TestRes {
             }
         }
     }
+    let readme =
+        fs::read_to_string(root.join("README.md")).map_err(|e| format!("read README.md: {e}"))?;
+    let design_readme = fs::read_to_string(design_dir.join("README.md"))
+        .map_err(|e| format!("read design/README.md: {e}"))?;
+    if !readme.contains("design/ZED_AUTHORING_PROMPT.md") {
+        broken
+            .push("README.md missing prominent link to design/ZED_AUTHORING_PROMPT.md".to_owned());
+    }
+    if !design_readme.contains("ZED_AUTHORING_PROMPT.md") {
+        broken
+            .push("design/README.md missing prominent link to ZED_AUTHORING_PROMPT.md".to_owned());
+    }
     if checked < 200 {
         return Err(format!("expected >=200 links, checked {checked}"));
     }
@@ -441,6 +529,86 @@ fn t02_all_design_markdown_links_and_anchors_resolve() -> TestRes {
         ));
     }
     Ok(())
+}
+
+fn has_retired_positional_decl_keyword(line: &str) -> bool {
+    let code = line.split("//").next().unwrap_or("");
+    let mut pos = 0;
+    while let Some(off) = code[pos..].find("positional") {
+        let s = pos + off;
+        let e = s + "positional".len();
+        let prev = s.checked_sub(1).map(|idx| code.as_bytes()[idx]);
+        let next = code.as_bytes().get(e).copied();
+        let is_atom = prev == Some(b'#');
+        let word_before = prev.is_some_and(|c| c.is_ascii_alphanumeric() || c == b'_');
+        let word_after = next.is_some_and(|c| c.is_ascii_alphanumeric() || c == b'_');
+        if !is_atom && !word_before && !word_after {
+            return true;
+        }
+        pos = s + 1;
+    }
+    false
+}
+
+fn has_retired_block_local(src: &str) -> bool {
+    let (mut brace_depth, mut in_struct_hdr) = (0usize, false);
+    for raw in src.lines() {
+        let code = raw.split("//").next().unwrap_or("");
+        let trimmed = code.trim();
+        if brace_depth == 0 && trimmed.starts_with("struct ") {
+            in_struct_hdr = true;
+        }
+        let b = code.as_bytes();
+        let mut i = 0;
+        while i < b.len() {
+            match b[i] {
+                b'{' => {
+                    brace_depth += 1;
+                    i += 1;
+                }
+                b'}' => {
+                    brace_depth = brace_depth.saturating_sub(1);
+                    if brace_depth == 0 {
+                        in_struct_hdr = false;
+                    }
+                    i += 1;
+                }
+                b'l' if brace_depth > 0 && !in_struct_hdr && code[i..].starts_with("local") => {
+                    let prev_ok = i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_');
+                    let next_ok = b
+                        .get(i + 5)
+                        .is_none_or(|&c| !(c.is_ascii_alphanumeric() || c == b'_'));
+                    if prev_ok && next_ok {
+                        return true;
+                    }
+                    i += 5;
+                }
+                _ => i += 1,
+            }
+        }
+    }
+    false
+}
+
+fn has_stale_positional_param_syntax(line: &str) -> bool {
+    let mut pos = 0;
+    while let Some(off) = line[pos..].find("positional ") {
+        let start = pos + off;
+        let prev_ok = start == 0
+            || !line.as_bytes()[start - 1].is_ascii_alphanumeric()
+                && line.as_bytes()[start - 1] != b'#'
+                && line.as_bytes()[start - 1] != b'_';
+        let rest = &line[start + "positional ".len()..];
+        let ident_len = rest
+            .bytes()
+            .take_while(|&c| c.is_ascii_alphanumeric() || c == b'_')
+            .count();
+        if prev_ok && ident_len > 0 && rest[ident_len..].trim_start().starts_with(':') {
+            return true;
+        }
+        pos = start + 1;
+    }
+    false
 }
 
 #[test]
@@ -457,8 +625,11 @@ fn t03_design_public_hygiene_and_retired_syntax_checks() -> TestRes {
         concat!("ast", "ra"),
         concat!("op", "us"),
     ];
+    let root = repo_root()?;
+    let mut files = collect_md(&root.join("design"))?;
+    files.push(root.join("README.md"));
     let mut bad = Vec::new();
-    for file in collect_md(&repo_root()?.join("design"))? {
+    for file in files {
         let txt = fs::read_to_string(&file).map_err(|e| format!("read {}: {e}", file.display()))?;
         for (i, line) in txt.lines().enumerate() {
             let (n, lo) = (i + 1, line.to_ascii_lowercase());
@@ -480,6 +651,12 @@ fn t03_design_public_hygiene_and_retired_syntax_checks() -> TestRes {
             if lo.contains(concat!("gp", "t-")) {
                 bad.push(format!("{}:{n}: forbidden prefix", file.display()));
             }
+            if has_stale_positional_param_syntax(line) {
+                bad.push(format!(
+                    "{}:{n}: stale retired `positional` parameter syntax",
+                    file.display()
+                ));
+            }
         }
     }
     if !bad.is_empty() {
@@ -492,8 +669,82 @@ fn t03_design_public_hygiene_and_retired_syntax_checks() -> TestRes {
     let (neg_m, neg_v) = (concat!("TO", "DO"), concat!("clau", "de"));
     if !has_word(&format!("// {neg_m}: x"), neg_m, true)
         || !has_word(&format!("by {neg_v}"), neg_v, false)
+        || !has_stale_positional_param_syntax("f(positional x: int) = x;")
     {
         return Err("negative control: hygiene detector missed known violation".to_owned());
     }
+    Ok(())
+}
+
+#[test]
+fn t04_all_doc_zed_fences_dot_assign_110_col_and_canon_fmt() -> TestRes {
+    let root = repo_root()?;
+    let files = collect_all_doc_md(&root)?;
+    let (mut total_fences, mut canon_checked, mut errs) = (0usize, 0usize, Vec::new());
+    for file in &files {
+        let rel = file.strip_prefix(&root).unwrap_or(file).display();
+        let md = fs::read_to_string(file).map_err(|e| format!("read {rel}: {e}"))?;
+        for (start, body, is_neg) in extract_zed_fences(&md) {
+            total_fences += 1;
+            let lbl = format!("{rel}:L{start}");
+            let (ln, cols) = max_line_cols(&body);
+            if cols > CANON_LINE_WIDTH {
+                errs.push(format!(
+                    "{lbl}: line {ln} has {cols} cols (> {CANON_LINE_WIDTH})"
+                ));
+            }
+            if is_neg {
+                continue;
+            }
+            for (idx, line) in body.lines().enumerate() {
+                if has_retired_positional_decl_keyword(line) {
+                    errs.push(format!(
+                        "{lbl}: line {} contains retired `positional` keyword: {}",
+                        idx + 1,
+                        line.trim()
+                    ));
+                }
+            }
+            if has_retired_block_local(&body) {
+                errs.push(format!(
+                    "{lbl}: contains retired block-level `local` inside `{{ ... }}`"
+                ));
+            }
+            let mut interner = Interner::new();
+            let parsed =
+                parse_module_with_mode(FileId(0), &body, &mut interner, SyntaxMode::DotAssign);
+            if parsed.errors.is_empty() && !parsed.top_decls.is_empty() {
+                canon_checked += 1;
+                if let Err(e) = check_canon_dot_zero_drift(&lbl, &body) {
+                    errs.push(e);
+                }
+            }
+        }
+    }
+    if total_fences < 70 || canon_checked < 40 {
+        return Err(format!(
+            "unexpected fence counts: total={total_fences}, canon_checked={canon_checked}"
+        ));
+    }
+    if !errs.is_empty() {
+        return Err(format!(
+            "{} doc fence error(s) (checked {canon_checked}/{total_fences}):\n{}",
+            errs.len(),
+            errs.join("\n")
+        ));
+    }
+    if !has_retired_positional_decl_keyword("f(positional x: int) = x;")
+        || has_retired_positional_decl_keyword("struct Param { kind: #positional | #named }")
+    {
+        return Err("negative control: positional detector misclassified input".to_owned());
+    }
+    if !has_retired_block_local("f() -> int { local x = 1; x }")
+        || has_retired_block_local("local f() -> int = 1;\nstruct S { local x: int }")
+    {
+        return Err("negative control: block-local detector misclassified input".to_owned());
+    }
+    eprintln!(
+        "[r9_design_prompt_verify] verified {canon_checked}/{total_fences} parseable `zed` fences at 0-drift CanonFmt(DotAssign) <= {CANON_LINE_WIDTH} cols"
+    );
     Ok(())
 }

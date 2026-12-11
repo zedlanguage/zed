@@ -111,8 +111,8 @@ local try_join3_one(
           p_drop = linear_policy_drop();
           p_keep = linear_policy_keep();
           p_assert = linear_policy_assert_empty();
-          empty_drop = l_empty && f.rp == p_drop && f.lp != p_assert && value_non_atom_pure(m, idx, in1)
-            || r_empty && f.lp == p_drop && f.rp != p_assert && value_non_atom_pure(m, idx, in0);
+          empty_drop = l_empty && f.rp == p_drop && f.lp != p_assert && is_non_atom_collection(m, idx, in1)
+            || r_empty && f.lp == p_drop && f.rp != p_assert && is_non_atom_collection(m, idx, in0);
           if empty_drop {
             (m1, b1, _, empty_m) = batch_emit_prim(m, batch, rid, nid, #mapMake, [], out_fact, sp);
             (m1, finish_join_subst(b1, nid, out0, empty_m))
@@ -136,6 +136,16 @@ local try_join3_one(
     }
   }
 }
+
+/// Helper `is_non_atom_collection` synced from Rust implementation.
+local is_non_atom_collection(m: ZirModule, idx: ModuleIndex, v: int) -> bool = value_non_atom_pure(m, idx, v)
+  && match edge_fact_of(m, v).ty {
+    #map(_, _) -> true,
+    #set(_) -> true,
+    #array(_) -> true,
+    #range(_) -> true,
+    _ -> false,
+  };
 
 /// Sweeps all `#join3` nodes for Law 21 empty-side equivalences.
 local apply_join3_equiv(m: ZirModule, idx: ModuleIndex, config: LawConfig, batch: RewriteBatch) -> (
@@ -228,7 +238,7 @@ local apply_join_nway_equiv(m: ZirModule, idx: ModuleIndex, config: LawConfig, b
             out0 = get_int(outs, 0, -1);
             if (mode == 4 || mode == 5) && is_canonical_range_seq(cur_m, idx, in1) {
               cur_b' = finish_join_subst(b1, p.node, out0, batch_resolve(b1, in1));
-            } else if mode == 6 && value_non_atom_pure(cur_m, idx, in1) {
+            } else if mode == 6 && is_non_atom_collection(cur_m, idx, in1) {
               out_fact = edge_fact_of(cur_m, out0);
               (m2, b2, _, empty_s) = batch_emit_prim(cur_m, b1, p.region, p.node, #seqMake, [], out_fact, sp);
               cur_m' = m2;

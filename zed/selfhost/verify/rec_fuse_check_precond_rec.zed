@@ -41,6 +41,8 @@ import verify.rec_fuse_check_types.{RecFuseCheckError, RecFuseWitness, err_fail,
 
 import zir.arr.{get_int, slice_ints};
 
+import zir.ir.{ZirModule};
+
 import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
 
 /// Result of verifying a `#recDeforest` plan.
@@ -85,6 +87,51 @@ local match_fold_header(ctx: PrecondCtx, body: RegionId, list_slot: int) -> #non
   }
 }
 
+/// Helper `FoldGammaParams` synced from Rust implementation.
+local struct FoldGammaParams { xs_fwd: ValueId, base_acc_param: ValueId, rec_acc_param: ValueId }
+
+/// Helper `resolve_fold_gamma_params` synced from Rust implementation.
+local resolve_fold_gamma_params(
+  m: ZirModule,
+  uc: [int],
+  reg_params: [ValueId],
+  gamma_node: NodeId,
+  base_params: [ValueId],
+  rec_params: [ValueId],
+  list_slot: int,
+) -> #none | #some(FoldGammaParams) {
+  acc_slot = 1 - list_slot;
+  xs_p = get_int(reg_params, list_slot, -1);
+  acc_p = get_int(reg_params, acc_slot, -1);
+  g_ins = node_inputs_or_empty(m, gamma_node);
+  if g_ins.len == 1 {
+    if base_params.len == 0 && rec_params.len == 0 && get_int(uc, xs_p, 0) == 3 {
+      #some(FoldGammaParams(xs_fwd: xs_p, base_acc_param: acc_p, rec_acc_param: acc_p))
+    } else { #none }
+  } else if g_ins.len != 3 || get_int(uc, xs_p, 0) != 2 || get_int(uc, acc_p, 0) != 1 { #none } else {
+    g_fwds = slice_ints(g_ins, 1, 3);
+    lp = index_of_int(g_fwds, xs_p);
+    ap = index_of_int(g_fwds, acc_p);
+    if lp < 0
+      || ap < 0
+      || lp >= rec_params.len
+      || ap >= rec_params.len
+      || lp >= base_params.len
+      || ap >= base_params.len { #none } else {
+      xs_fwd = get_int(rec_params, lp, -1);
+      if get_int(uc, get_int(base_params, lp, -1), 0) == 0 && get_int(uc, xs_fwd, 0) == 2 {
+        #some(
+          FoldGammaParams(
+            xs_fwd:,
+            base_acc_param: get_int(base_params, ap, -1),
+            rec_acc_param: get_int(rec_params, ap, -1),
+          ),
+        )
+      } else { #none }
+    }
+  }
+}
+
 /// Matches the fold consumer's base and recursive branches plus terminal tail self-call.
 local match_fold_branches(
   ctx: PrecondCtx,
@@ -101,66 +148,60 @@ local match_fold_branches(
   rec_br = if is_eq then hdr.br0 else hdr.br1;
   reg = m.regions[body] else #outOfBounds -> region_empty();
   acc_slot = 1 - list_slot;
-  g_ins = node_inputs_or_empty(m, hdr.gamma_node);
-  if g_ins.len != 3 { #none } else {
-    g_fwds = slice_ints(g_ins, 1, 2);
-    list_p = get_int(reg.params, list_slot, -1);
-    acc_p = get_int(reg.params, acc_slot, -1);
-    if get_int(uc, list_p, 0) != 2 || get_int(uc, acc_p, 0) != 1 { #none } else {
-      lp = index_of_int(g_fwds, list_p);
-      ap = index_of_int(g_fwds, acc_p);
-      if lp < 0 || ap < 0 { #none } else {
-        base_reg = m.regions[base_br] else #outOfBounds -> region_empty();
-        rec_reg = m.regions[rec_br] else #outOfBounds -> region_empty();
-        rec_order = topo_nodes(ctx.region_orders, rec_br);
-        if rec_order.len == 0
-          || lp >= rec_reg.params.len
-          || ap >= rec_reg.params.len
-          || lp >= base_reg.params.len
-          || ap >= base_reg.params.len { #none } else {
-          xs_fwd = get_int(rec_reg.params, lp, -1);
-          tail_call = get_int(rec_order, rec_order.len - 1, -1);
-          match extract_cons_unpack(m, ctx.region_orders, rec_br, xs_fwd, tail_call) {
-            #none -> #none,
-            #some(cu) -> {
-              tc_ins = node_inputs_or_empty(m, tail_call);
-              tc_outs = node_outputs_or_empty(m, tail_call);
-              is_self = match (m.nodes[tail_call] else #outOfBounds -> node_empty()).kind {
-                #apply(#direct(c)) -> c == fid,
-                _ -> false,
-              };
-              ok = !region_has_self_call(m, fid, base_br)
-                && base_reg.results.len == 1
-                && get_int(uc, get_int(base_reg.params, lp, -1), 0) == 0
-                && is_self
-                && rec_reg.results.len == 1
-                && tc_outs.len == 1
-                && get_int(tc_outs, 0, -1) == get_int(rec_reg.results, 0, -2)
-                && tc_ins.len == 2
-                && get_int(tc_ins, list_slot, -1) == cu.tl_val
-                && get_int(uc, xs_fwd, 0) == 2
-                && get_int(uc, cu.tl_val, 0) == 1;
-              if ok {
-                #some(
-                  FoldConsumerInfo(
-                    body:,
-                    base_br:,
-                    rec_br:,
-                    acc_slot:,
-                    base_acc_param: get_int(base_reg.params, ap, -1),
-                    rec_acc_param: get_int(rec_reg.params, ap, -1),
-                    hd_node: cu.hd_node,
-                    hd_val: cu.hd_val,
-                    tl_node: cu.tl_node,
-                    tail_call:,
-                    effect:,
-                  ),
-                )
-              } else { #none }
-            },
-          }
+  base_reg = m.regions[base_br] else #outOfBounds -> region_empty();
+  rec_reg = m.regions[rec_br] else #outOfBounds -> region_empty();
+  rec_order = topo_nodes(ctx.region_orders, rec_br);
+  if rec_order.len == 0 { #none } else {
+    match resolve_fold_gamma_params(
+      m,
+      uc,
+      reg.params,
+      hdr.gamma_node,
+      base_reg.params,
+      rec_reg.params,
+      list_slot,
+    ) {
+      #none -> #none,
+      #some(gp) -> {
+        tail_call = get_int(rec_order, rec_order.len - 1, -1);
+        match extract_cons_unpack(m, ctx.region_orders, rec_br, gp.xs_fwd, tail_call) {
+          #none -> #none,
+          #some(cu) -> {
+            tc_ins = node_inputs_or_empty(m, tail_call);
+            tc_outs = node_outputs_or_empty(m, tail_call);
+            is_self = match (m.nodes[tail_call] else #outOfBounds -> node_empty()).kind {
+              #apply(#direct(c)) -> c == fid,
+              _ -> false,
+            };
+            ok = !region_has_self_call(m, fid, base_br)
+              && base_reg.results.len == 1
+              && is_self
+              && rec_reg.results.len == 1
+              && tc_outs.len == 1
+              && get_int(tc_outs, 0, -1) == get_int(rec_reg.results, 0, -2)
+              && tc_ins.len == 2
+              && get_int(tc_ins, list_slot, -1) == cu.tl_val
+              && get_int(uc, cu.tl_val, 0) == 1;
+            if ok {
+              #some(
+                FoldConsumerInfo(
+                  body:,
+                  base_br:,
+                  rec_br:,
+                  acc_slot:,
+                  base_acc_param: gp.base_acc_param,
+                  rec_acc_param: gp.rec_acc_param,
+                  hd_node: cu.hd_node,
+                  hd_val: cu.hd_val,
+                  tl_node: cu.tl_node,
+                  tail_call:,
+                  effect:,
+                ),
+              )
+            } else { #none }
+          },
         }
-      }
+      },
     }
   }
 }

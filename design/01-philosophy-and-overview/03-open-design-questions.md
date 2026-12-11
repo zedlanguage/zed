@@ -22,7 +22,7 @@ The following surface-API items remain open for `R9` ratification against ecosys
 |---:|---|---|---|
 | **S3** | `R9` | **String & untyped JSON prelude helpers** | `stripPrefix` on `Utf8String`, and `JsonValue` helper functions (`field`, `at`, `text`, `number`, `bool`, `entries`, `items`) chained with `?.` for schema-free JSON traversal alongside `Json.decode` for typed decoding. |
 | **S4** | `R9` | **Short-circuit logical implication (`p.implies(q)`)** | Currently `p.implies(q)` desugars to `if p { q } else { true }` (evaluating `q` only where `p` holds). Ratify whether to keep the prelude method special form or replace it with a dedicated law-context form or operator. |
-| **S7** | `R9` | **Ecosystem target & library ordering** | Confirm priority order across remaining `R9` ecosystem milestones (LSP/Agent API CLI wiring, standalone Wasm/MCU/GPU CLI drivers, and `libzed` ecosystem libraries). |
+| **S7** | `R9` | **Ecosystem target & library ordering** | Active milestone targets are `cpu` (`pthreads`), `wasm` (`wami`), `mlir-llvm`, and `gpu` (CUDA PTX + Vulkan SPIR-V), alongside `c-library`; `mcu`, `hdl`, and `cluster` remain planned (`Deferred:`). Confirm post-bootstrap priority order for planned targets and `libzed` ecosystem libraries. |
 
 ---
 

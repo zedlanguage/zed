@@ -145,7 +145,15 @@ local filter_ac_identity(eg: EGraph, taint: TaintState, op: int, args: [int]) ->
       out' = out.push(c);
     };
   }.out;
-  if kept.len < args.len && kept.len > 0 {
+  if kept.len == 0 && args.len > 0 {
+    AcReduceHit(
+      found: true,
+      is_existing: true,
+      existing_cid: get_int(args, 0, 0),
+      new_node: enode_empty(),
+      reason: mr_ac_canon(),
+    )
+  } else if kept.len < args.len {
     if kept.len == 1 {
       AcReduceHit(
         found: true,
@@ -321,23 +329,26 @@ apply_nary_ac_reductions(
     initial .err = sat_err_ok();
     while ri < roots.len && rep.stop_reason == 0 && sat_err_is_ok(err);
     raw_root = get_int(roots, ri, 0);
-    root = uf_find_immutable(g.uf, raw_root);
-    if !taint_is_float(ts, root) {
-      (is_sec, sec_err) = eg_is_secret_imm(g, root);
-      if !eg_err_is_ok(sec_err) {
-        err' = sat_err_egraph(sec_err);
+    nodes = egraph_index_nodes_of(index, raw_root);
+    inner = loop ni {
+      initial .g2 = g;
+      initial .t2 = ts;
+      initial .r2 = rep;
+      initial .m2 = merges;
+      initial .e2 = sat_err_ok();
+      initial skipped = false;
+      while ni < nodes.len && !skipped && r2.stop_reason == 0 && sat_err_is_ok(e2);
+      root = uf_find_immutable(g2.uf, raw_root);
+      if taint_is_float(t2, root) {
+        skipped' = true;
       } else {
-        has_wipe = taint_is_wipe(ts, root);
-        nodes = egraph_index_nodes_of(index, raw_root);
-        inner = loop ni {
-          initial .g2 = g;
-          initial .t2 = ts;
-          initial .r2 = rep;
-          initial .m2 = merges;
-          initial .e2 = sat_err_ok();
-          while ni < nodes.len && r2.stop_reason == 0 && sat_err_is_ok(e2);
-          nd = nodes[ni] else #outOfBounds -> enode_empty();
-          if nd.tag == 9 && nd.children.len >= 3 {
+        nd = nodes[ni] else #outOfBounds -> enode_empty();
+        if nd.tag == 9 && nd.children.len >= 3 {
+          (is_sec, sec_err) = eg_is_secret_imm(g2, root);
+          if !eg_err_is_ok(sec_err) {
+            e2' = sat_err_egraph(sec_err);
+          } else {
+            has_wipe = taint_is_wipe(t2, root);
             red = try_reduce_nary_ac(g2, nd.op, nd.children, is_sec, has_wipe, t2, config.active_flags);
             if red.found {
               step = commit_ac_reduction(g2, t2, r2, m2, config, root, red);
@@ -349,13 +360,13 @@ apply_nary_ac_reductions(
             };
           };
         };
-        g' = inner.g2;
-        ts' = inner.t2;
-        rep' = inner.r2;
-        merges' = inner.m2;
-        err' = inner.e2;
       };
     };
+    g' = inner.g2;
+    ts' = inner.t2;
+    rep' = inner.r2;
+    merges' = inner.m2;
+    err' = inner.e2;
   };
   FoldPassResult(eg: res.g, taint: res.ts, report: res.rep, merges: res.merges, err: res.err)
 }

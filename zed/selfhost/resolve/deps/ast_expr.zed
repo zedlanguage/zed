@@ -241,6 +241,25 @@ struct AstExprFor { gens: [AstForGen], guard: int, body: int }
 /// - [body]: Loop body expression ID.
 struct AstExprLoop { step_var: SymId | #none, body: int }
 
+/// Helper `AstRemapBinder` synced from Rust implementation.
+struct AstRemapBinder { name: SymId | #none, span: Span }
+
+/// Helper `AstRemapOutLevel` synced from Rust implementation.
+struct AstRemapOutLevel { label: SymId | #none, expr: int, span: Span }
+
+/// Helper `AstRemapClause` synced from Rust implementation.
+struct AstRemapClause {
+  source: int,
+  key_binders: [AstRemapBinder],
+  input_tupled: bool,
+  val_binder: AstRemapBinder,
+  out_keys: [AstRemapOutLevel],
+  output_tupled: bool,
+  val_label: SymId | #none,
+  out_val: int,
+  reducer: int,
+}
+
 /// Complete surface expression AST node (`zed_syntax::ast::Expr`).
 ///
 /// ## Variants
@@ -314,6 +333,7 @@ type AstExpr = #exprInt(SymId)
   | #exprWith(AstExprWith)
   | #exprWithFacet(AstExprWithFacet)
   | #exprWithout(AstExprWithout)
+  | #exprRemap(AstRemapClause)
   | #exprBlock(AstExprBlock)
   | #exprIf(AstExprIf)
   | #exprLambda(AstExprLambda)

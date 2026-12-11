@@ -156,6 +156,9 @@ local unfold_child_regions(m: ZirModule, nid: int) -> [int] = if nid < 0 || nid 
     #lambda(body, _, _) -> [body],
     #theta(body) -> [body],
     #gamma(brs) -> region_slice_arr(m, brs),
+    #parBool(_, _, brs) -> region_slice_arr(m, brs),
+    #parFork(_, _, _, brs) -> region_slice_arr(m, brs),
+    #dagSchedule(_, brs, _) -> region_slice_arr(m, brs),
     #elseHandle(body, arms_sp, def_arm) -> {
       arms = else_arms_arr(m, arms_sp);
       with_arms = loop i {

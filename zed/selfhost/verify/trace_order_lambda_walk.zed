@@ -12,7 +12,7 @@ import verify.termination_zir_arith.{
   zir_outputs_or_empty,
 };
 
-import verify.trace_order_scc_rank.{ChildRegionOff, child_regions_with_offsets};
+import verify.trace_order_scc_rank.{ChildRegionOff, child_regions_with_offsets, ctrl_fwd_inputs};
 
 import zir.arr.{get_int, slice_ints};
 
@@ -26,7 +26,7 @@ struct LambdaMeta { body: int, owner: int, param_count: int }
 /// Worklist item `(region_id, owner_func_id)` for [run_lambda_walk].
 local struct WalkItem { rid: int, owner: int }
 
-/// Collected static lambda/closure provenance state across a [ZirModule].
+/// Collected static lambda/closure provenance state across a `ZirModule`.
 struct LambdaWalk {
   func_count: int,
   metas: [LambdaMeta],
@@ -170,7 +170,7 @@ local visit_walk_node(
     _ -> {
       kids = child_regions_with_offsets(module, kind);
       if kids.len == 0 { WalkNodeOut(lw:, work:) } else {
-        fwd = match kind { #gamma(_) -> if ins.len > 1 then slice_ints(ins, 1, ins.len) else [], _ -> ins };
+        fwd = if kind is #dagSchedule then [] else ctrl_fwd_inputs(kind, ins);
         st = loop i {
           initial .cur = lw;
           initial .wk = work;

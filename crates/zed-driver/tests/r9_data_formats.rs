@@ -769,3 +769,225 @@ fn r9_data_formats_text_configs_real_python3_pickle_and_columnar_wire() -> TestR
     assert_eq!(ctx.heap.live_objects(), 0);
     Ok(())
 }
+
+#[test]
+fn r9_data_formats_adversarial_surrogates_toml_yaml_pickle_utf8_and_columnar() -> TestRes {
+    let mut ctx = RtContext::new(DEFAULT_STACK_LIMIT);
+    let (d0, d8, d16, d64, bf, bt) = (iw(0)?, iw(8)?, iw(16)?, iw(64)?, bw(false)?, bw(true)?);
+    let (l32, l128, l1m, i2) = (iw(32)?, iw(128)?, iw(1_000_000)?, iw(2)?);
+
+    // 1. JSON5: reject lone UTF-16 surrogates in BOTH transcoder & strict validator; accept pair.
+    let j5 = CompiledLib::compile(&load_zed_lib("formats/json5.zed")?)?;
+    for bad in [b"\"\\uD800\"".as_slice(), b"\"\\uDC00\"", b"\"\\uD83Dabc\""] {
+        let (f1, f2) = (
+            "json5_transcode_to_rfc8259",
+            "json5_validate_rfc8259_strict",
+        );
+        j5.expect_bytes_err(&mut ctx, f1, bad, &[&d8, &bf], "#json5SyntaxError")?;
+        j5.expect_bytes_err(&mut ctx, f2, bad, &[&d8], "#jsonStrictError")?;
+    }
+    let f_j5 = "json5_transcode_to_rfc8259";
+    j5.expect_bytes_err(
+        &mut ctx,
+        f_j5,
+        b"'\\uD800'",
+        &[&d8, &bf],
+        "#json5SyntaxError",
+    )?;
+    let pair_in = alloc_bytes(&mut ctx, b"\"\\uD83D\\uDE00\"")?;
+    let pair_w = j5.call(&mut ctx, f_j5, &[&pair_in, &d8, &bf])?;
+    let pair_out = take_bytes(&mut ctx, pair_w)?;
+    let pair_c = alloc_bytes(&mut ctx, &pair_out)?;
+    assert_eq!(pair_out, b"\"\\ud83d\\ude00\"");
+    assert_eq!(
+        j5.call_int(&mut ctx, "json5_validate_rfc8259_strict", &[&pair_c, &d8])?,
+        1
+    );
+    let bad_oob = alloc_ints(&mut ctx, &[290, 97, 34])?;
+    j5.expect_surface(&mut ctx, f_j5, &[&bad_oob, &d8, &bf], "#json5SyntaxError")?;
+    release_all(&mut ctx, [pair_in, pair_c, bad_oob])?;
+
+    // 2. TOML 1.0: calendar dates, inline table trailing comma & dup keys, scalar-vs-table redef!
+    let toml = CompiledLib::compile(&load_zed_lib("formats/toml.zed")?)?;
+    let toml_syn: &[&[u8]] = &[
+        b"d = 2024-02-30\n",
+        b"d = 2023-02-29\n",
+        b"d = 9999-99-99\n",
+        b"t = 25:00:00\n",
+        b"d = 2024-01-01T12:34:56ZZZZ\n",
+        b"x = { a = 1, }\n",
+    ];
+    let toml_dup: &[&[u8]] = &[
+        b"x = { a = 1, a = 2 }\n",
+        b"a = 1\n[a]\nb = 2\n",
+        b"a = 1\na.b = 2\n",
+        b"a.b = 1\na = 2\n",
+    ];
+    for (cases, want) in [
+        (toml_syn, "#tomlSyntaxError"),
+        (toml_dup, "#tomlDuplicateKey"),
+    ] {
+        for &raw in cases {
+            toml.expect_bytes_err(&mut ctx, "tcfg_parse_toml", raw, &[], want)?;
+        }
+    }
+    let ok_dt = toml.call_bytes_surface(
+        &mut ctx,
+        "tcfg_parse_toml",
+        b"d = 2024-02-29T23:59:59+02:00\nt = 12:30:45.125\nx = { a = 1, b = 2 }\n",
+        &[],
+    )?;
+    assert_eq!(field_i64(&ok_dt, "entries")?, 3);
+
+    // 3. Text configs: NDJSON surrogates, YAML escaped quote/hash/flow/cycle, INI blank/bracket!
+    let tcfg = CompiledLib::compile(&load_zed_lib("formats/text_configs.zed")?)?;
+    let (a_nd, a_ym) = ([&d8], [&d8, &d64]);
+    for raw in [b"\"\\uD800\"\n".as_slice(), b"\"\\uDC00\"\n"] {
+        tcfg.expect_bytes_err(
+            &mut ctx,
+            "tcfg_parse_ndjson",
+            raw,
+            &a_nd,
+            "#ndjsonSyntaxError",
+        )?;
+    }
+    for raw in [b"a: [1, 2\n".as_slice(), b"a: [1}\n", b"a: ]\n"] {
+        tcfg.expect_bytes_err(
+            &mut ctx,
+            "tcfg_parse_yaml_safe",
+            raw,
+            &a_ym,
+            "#yamlSyntaxError",
+        )?;
+    }
+    tcfg.expect_bytes_err(
+        &mut ctx,
+        "tcfg_parse_yaml_safe",
+        b"a: &a\n  b: *a\n",
+        &a_ym,
+        "#yamlAliasBomb",
+    )?;
+    for raw in [
+        b"[   ]\nk = v\n".as_slice(),
+        b"[a[b]\nk = v\n",
+        b"[a]b]\nk = v\n",
+    ] {
+        tcfg.expect_bytes_err(&mut ctx, "tcfg_parse_ini", raw, &[], "#iniSyntaxError")?;
+    }
+    let y_q = tcfg.call_bytes_surface(
+        &mut ctx,
+        "tcfg_parse_yaml_safe",
+        b"m1: \"hello \\\" # not comment\"\nm2: 'it''s # fine'\n",
+        &a_ym,
+    )?;
+    assert_eq!(field_i64(&y_q, "entries")?, 2);
+
+    // 4. Safe Pickle: mark-stack corruption, whitelist re-reduce, bad UTF-8, sparse LONG_BINPUT!
+    let pkl = CompiledLib::compile(&load_zed_lib("formats/pickle_safe.zed")?)?;
+    let p_args = [&l32, &l32, &l128, &d16];
+    for &(raw, want) in &[
+        (b"N(0t.".as_slice(), "#pickleStackUnderflow"),
+        (b"N(01.", "#pickleStackUnderflow"),
+        (b"(N.", "#pickleStackUnderflow"),
+        (b"\x80\x04\x8C\x02\xFF\xFE.", "#pickleInvalidOpcode"),
+    ] {
+        pkl.expect_bytes_err(&mut ctx, "pkl_decode_safe", raw, &p_args, want)?;
+    }
+    let re_red = b"\x80\x04\x8C\x08builtins\x8C\x07complex\x93K\x01K\x02\x86R)R.";
+    let rr_s = pkl.call_bytes_surface(&mut ctx, "pkl_decode_safe", re_red, &p_args)?;
+    assert_eq!(
+        (
+            field_i64(&rr_s, "root_kind")?,
+            field_i64(&rr_s, "opaque_refs")?
+        ),
+        (10, 1)
+    );
+    let sp_put = b"\x80\x04Nr\x3F\x42\x0F\x00j\x3F\x42\x0F\x00.";
+    let sp_s = pkl.call_bytes_surface(
+        &mut ctx,
+        "pkl_decode_safe",
+        sp_put,
+        &[&l32, &l1m, &l128, &d16],
+    )?;
+    assert_eq!(field_i64(&sp_s, "root_kind")?, 0);
+
+    // 5. BSON & CBOR UTF-8 + Columnar shape/scalar + CSV invalid delimiter!
+    let bson = CompiledLib::compile(&load_zed_lib("formats/bson.zed")?)?;
+    for doc in [
+        b"\x0F\x00\x00\x00\x02s\x00\x04\x00\x00\x00\xED\xA0\x80\x00\x00".as_slice(),
+        b"\x08\x00\x00\x00\x0A\xFF\x00\x00",
+    ] {
+        assert!(
+            bson.call_bytes_surface(&mut ctx, "bson_validate_doc", doc, &[&d8, &d64])?
+                .starts_with('#')
+        );
+    }
+    bson.expect_bytes_err(
+        &mut ctx,
+        "bson_validate_doc",
+        b"\x05\x00\x00\x00\x00",
+        &[&d0, &d64],
+        "#bsonDepthExceeded",
+    )?;
+
+    let mpcb = CompiledLib::compile(&load_zed_lib("formats/msgpack_cbor.zed")?)?;
+    for bad_cb in [b"\x62\xFF\xFE".as_slice(), b"\x63\xED\xA0\x80"] {
+        mpcb.expect_bytes_err(
+            &mut ctx,
+            "mpcb_cbor_validate",
+            bad_cb,
+            &[&bt, &d8, &d16],
+            "#cborNonCanonical",
+        )?;
+        mpcb.expect_bytes_err(
+            &mut ctx,
+            "mpcb_cbor_validate",
+            bad_cb,
+            &[&bf, &d8, &d16],
+            "#cborNonCanonical",
+        )?;
+    }
+    let ok_cb = mpcb.call_bytes_surface(
+        &mut ctx,
+        "mpcb_cbor_validate",
+        b"\x63\xE2\x82\xAC",
+        &[&bt, &d8, &d16],
+    )?;
+    assert_eq!(field_i64(&ok_cb, "items")?, 1);
+
+    let colw = CompiledLib::compile(&load_zed_lib("formats/columnar_wire.zed")?)?;
+    let mk_npy = |sh: &str, pay: &[u8]| -> Vec<u8> {
+        let mut h =
+            format!("{{'descr': '|u1', 'fortran_order': False, 'shape': {sh}, }}").into_bytes();
+        h.resize(h.len() + (64 - (10 + h.len() + 1) % 64) % 64, b' ');
+        h.push(b'\n');
+        [
+            b"\x93NUMPY\x01\x00".as_slice(),
+            &(h.len() as u16).to_le_bytes(),
+            &h,
+            pay,
+        ]
+        .concat()
+    };
+    for (sh, pay, lim, want) in [
+        ("(2 3)", &[0u8; 6][..], &d64, "#npyInvalidHeader"),
+        ("(,)", &[0u8; 6][..], &d64, "#npyInvalidHeader"),
+        ("(2,,3)", &[0u8; 6][..], &d64, "#npyInvalidHeader"),
+        ("()", &[42u8][..], &d0, "#npyShapeOverflow"),
+    ] {
+        colw.expect_bytes_err(&mut ctx, "colw_decode_npy", &mk_npy(sh, pay), &[lim], want)?;
+    }
+
+    let csvt = CompiledLib::compile(&load_zed_lib("formats/csv_tsv.zed")?)?;
+    for bad_sep in [-1i64, 266, 290] {
+        csvt.expect_bytes_err(
+            &mut ctx,
+            "csvt_decode_table",
+            b"a,b\n",
+            &[&i2, &iw(bad_sep)?],
+            "#invalidConfig",
+        )?;
+    }
+    assert_eq!(ctx.heap.live_objects(), 0);
+    Ok(())
+}

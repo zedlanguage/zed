@@ -319,8 +319,24 @@ fn r9_gpu_full_pmu_scaling_and_negative_controls() -> TestRes {
     let spv_src = read_zed_file("zed/backend/gpu_full/spirv_emit.zed")?;
     let emit_src = format!("{cu_src}\n{oz_src}\n{spv_src}\n{EMIT_COMBINED_BENCH_DRIVER}");
     let emit_jit = CompiledUnitJit::compile_src("gpu_full_emit_combined.zed", &emit_src)?;
+    let kv_jit = CompiledUnitJit::compile_file("zed/backend/gpu_full/kernel_verify.zed")?;
 
     run_linear_benches(&qm_jit, &ts_jit, &emit_jit)?;
+    let sym_kv = kv_jit.sym("kv_bench_verify_spirv_linear")?;
+    let r_kv = check_scaling_fresh(
+        "r9_gpu_full_spirv_verify_256_to_2048",
+        256,
+        5,
+        ScalarBenchFixture::new,
+        |fx| run_i64_entry(&kv_jit.jit, sym_kv, fx),
+    )?;
+    r_kv.assert_work(WorkExpectation::Linear { min_ratio: 4.0 })?;
+    assert_report(
+        &r_kv,
+        BytesExpectation::MustAllocate,
+        LINEAR_WORK_CAP,
+        LINEAR_WORK_CAP,
+    )?;
     run_o1_benches(&dlp_jit, &qf_jit)?;
     run_negative_controls()
 }

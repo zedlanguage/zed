@@ -27,7 +27,9 @@ neumaier_sum_f64(xs: [f64]) -> f64 {
         while i < xs.len();
         local x = xs[i] else #outOfBounds -> 0.0;
         local t = sum + x;
-        local delta = if abs_f64(sum) >= abs_f64(x) {
+        local delta = if (t - t) != 0.0 {
+            0.0
+        } else if abs_f64(sum) >= abs_f64(x) {
             (sum - t) + x
         } else {
             (x - t) + sum

@@ -1,7 +1,7 @@
 //! Canonical sum-of-monomials symbolic cost expressions ([CostExpr]).
 //!
 //! Mirrors: crates/zed-verify/src/cost_cert/expr.rs 1-to-1. Every finite [CostExpr] is a canonically sorted
-//! (strictly descending Hardy order), deduplicated sum $\sum c_j m_j$ with strictly positive exact [Rat]
+//! (strictly descending Hardy order), deduplicated sum $\sum c_j m_j$ with strictly positive exact `Rat`
 //! coefficients, bounded by `max_cost_terms() == 256` terms.
 
 import verify.cost_cert.expr_mono.{
@@ -26,7 +26,7 @@ import verify.codec_int.{rat_ceil_zed, rat_floor_zed, rat_from_zed};
 ///
 /// ## Fields
 /// - [coeff]: strictly positive exact rational multiplier ($c > 0$).
-/// - [monomial]: canonical symbolic [CostMonomial].
+/// - [monomial]: canonical symbolic `CostMonomial`.
 struct CostTerm { coeff: Rat, monomial: CostMonomial }
 
 /// Canonical sum-of-monomials symbolic cost expression or `#unbounded`.
@@ -353,7 +353,10 @@ cost_expr_eval_const_u64(expr: CostExpr) -> OptU64 = match expr {
   #unbounded -> #none,
   #sum(ts) -> if ts.len == 0 { #some(0) } else if ts.len == 1 {
     t = ts[0] else #outOfBounds -> cost_term_default();
-    if cost_monomial_is_const(t.monomial) { #some(int_to_u64_or_max(rat_ceil_zed(t.coeff))) } else { #none }
+    if cost_monomial_is_const(t.monomial) {
+      c = rat_ceil_zed(t.coeff);
+      if c >= 0 && c <= u64_max_val() then #some(c) else #none
+    } else { #none }
   } else { #none },
 };
 

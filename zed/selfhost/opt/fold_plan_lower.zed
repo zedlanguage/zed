@@ -1,0 +1,363 @@
+//! Active `FoldPlan` middle-end pass validating flags and matching guarded `Theta` reductions (`R3-04`).
+//!
+//! Mirrors: crates/zed-opt/src/fold_plan_lower.rs
+
+import opt.fold_plan.{Determinism, FoldCarrier};
+
+import opt.fold_plan_flags.{
+  FoldPlanLowerError,
+  ParFoldFlags,
+  infer_par_fold_carrier,
+  par_fold_flags_decode,
+  par_fold_flags_encode,
+  theta_op_code,
+  validate_par_fold_flags,
+};
+
+import opt.fold_plan_zir.{ExtractedFold, extract_fold_plans, prim_op_of};
+
+import opt.laws.index.{ModuleIndex, idx_const_i64, idx_producer, module_index_build};
+
+import opt.laws.op_mask.{node_inputs_arr, node_outputs_arr, region_slice_arr};
+
+import zir.arr.{contains_int, get_int};
+
+import zir.error_show.{zir_error_show};
+
+import zir.hash.util.{default_func_def, default_node, default_region, default_value_def};
+
+import zir.ir.{Region, ZirModule, zir_edge_fact};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+import zir.validate.{validate_module};
+
+/// Synced `struct` `FoldPlanApplyReport` mirroring Rust implementation.
+struct FoldPlanApplyReport {
+  validated_par_folds: int,
+  normalized_par_folds: int,
+  rewritten_thetas: int,
+  total_plans: int,
+  changed: bool,
+}
+
+/// Synced `struct` `ParFoldThetaCandidate` mirroring Rust implementation.
+struct ParFoldThetaCandidate {
+  theta: NodeId,
+  theta_region: RegionId,
+  arr: ValueId,
+  acc_out: ValueId,
+  flags: ParFoldFlags,
+  init_is_identity: bool,
+}
+
+/// Synced `struct` `FoldPlanApplyOut` mirroring Rust implementation.
+struct FoldPlanApplyOut { report: FoldPlanApplyReport, candidates: [ParFoldThetaCandidate] }
+
+/// Synced `struct` `ArrayReduceMatch` mirroring Rust implementation.
+local struct ArrayReduceMatch {
+  matched: bool,
+  theta_region: RegionId,
+  arr: ValueId,
+  len_val: ValueId,
+  acc_out: ValueId,
+}
+
+/// Synced `fn` `encode_par_fold_flags` mirroring Rust implementation.
+encode_par_fold_flags(flags: ParFoldFlags) -> int = par_fold_flags_encode(flags);
+
+/// Synced `fn` `decode_par_fold_flags` mirroring Rust implementation.
+decode_par_fold_flags(raw: int) -> #none | #some(ParFoldFlags) = par_fold_flags_decode(raw);
+
+/// Synced `fn` `infer_fold_carrier` mirroring Rust implementation.
+infer_fold_carrier(module: ZirModule, coll: ValueId, out_vid: ValueId) -> #none
+  | #some(FoldCarrier) = infer_par_fold_carrier(module, coll, out_vid);
+
+/// Synced `fn` `check_par_fold_flags` mirroring Rust implementation.
+check_par_fold_flags(
+  module: ZirModule,
+  raw_flags: int,
+  coll: ValueId,
+  out_vid: ValueId,
+  determinism: Determinism,
+) -> { flags: ParFoldFlags, changed: bool } | FoldPlanLowerError = validate_par_fold_flags(
+  module,
+  raw_flags,
+  coll,
+  out_vid,
+  determinism,
+);
+
+/// Synced `fn` `value_defined_in_region` mirroring Rust implementation.
+value_defined_in_region(module: ZirModule, vid: ValueId, region: RegionId) -> bool = if vid < 0
+  || vid >= module.values.len { false } else {
+  vd = module.values[vid] else #outOfBounds -> default_value_def();
+  match vd.origin {
+    #regionParam(r, _) -> r == region,
+    #nodeOutput(nid, _) -> if nid >= 0 && nid < module.nodes.len {
+      (module.nodes[nid] else #outOfBounds -> default_node()).region == region
+    } else { false },
+  }
+};
+
+/// Synced `fn` `region_in_cryptosafe_func` mirroring Rust implementation.
+local region_in_cryptosafe_func(idx: ModuleIndex, crypto_roots: [RegionId], rid: RegionId) -> bool {
+  if crypto_roots.len == 0 { false } else {
+    root = loop {
+      initial .cur = rid;
+      while get_int(idx.region_parent, cur, -1) >= 0;
+      cur' = get_int(idx.region_parent, cur, -1);
+    }.cur;
+    contains_int(crypto_roots, root)
+  }
+}
+
+/// Synced `fn` `match_lt_array_len` mirroring Rust implementation.
+local match_lt_array_len(
+  module: ZirModule,
+  idx: ModuleIndex,
+  body: RegionId,
+  cont: ValueId,
+  next_idx: ValueId,
+  arr: ValueId,
+) -> ValueId {
+  cont_nid = idx_producer(idx, cont);
+  if cont_nid < 0 || cont_nid >= module.nodes.len { -1 } else {
+    cnd = module.nodes[cont_nid] else #outOfBounds -> default_node();
+    cins = node_inputs_arr(module, cont_nid);
+    is_lt = match cnd.kind { #prim(#lt) -> true, _ -> false };
+    if !is_lt || cins.len != 2 || get_int(cins, 0, -1) != next_idx { -1 } else {
+      len_v = get_int(cins, 1, -1);
+      if value_defined_in_region(module, len_v, body) { -1 } else {
+        len_nid = idx_producer(idx, len_v);
+        if len_nid < 0 || len_nid >= module.nodes.len { -1 } else {
+          lnd = module.nodes[len_nid] else #outOfBounds -> default_node();
+          lins = node_inputs_arr(module, len_nid);
+          is_len = match lnd.kind { #prim(#arrayLen) -> true, _ -> false };
+          if is_len && lins.len == 1 && get_int(lins, 0, -1) == arr then len_v else -1
+        }
+      }
+    }
+  }
+}
+
+/// Synced `fn` `is_const_zero` mirroring Rust implementation.
+local is_const_zero(module: ZirModule, idx: ModuleIndex, vid: ValueId) -> bool = match idx_const_i64(
+  idx,
+  module,
+  vid,
+) {
+  #some(v) -> v == 0,
+  #none -> false,
+};
+
+/// Synced `fn` `theta_region_guards_non_empty` mirroring Rust implementation.
+theta_region_guards_non_empty(
+  module: ZirModule,
+  idx: ModuleIndex,
+  theta_region: RegionId,
+  len_val: ValueId,
+) -> bool {
+  pid = get_int(idx.region_parent, theta_region, -1);
+  if pid < 0 || pid >= module.regions.len { false } else {
+    parent: Region = module.regions[pid] else #outOfBounds -> default_region();
+    loop i {
+      initial .ok = false;
+      while i < parent.nodes.len && !ok;
+      nid = get_int(parent.nodes, i, -1);
+      if nid >= 0 && nid < module.nodes.len {
+        nd = module.nodes[nid] else #outOfBounds -> default_node();
+        ok' = match nd.kind {
+          #gamma(branches) -> {
+            brs = region_slice_arr(module, branches);
+            gins = node_inputs_arr(module, nid);
+            pnid = if gins.len > 0 then idx_producer(idx, get_int(gins, 0, -1)) else -1;
+            if brs.len != 2 || pnid < 0 || pnid >= module.nodes.len { false } else {
+              pnd = module.nodes[pnid] else #outOfBounds -> default_node();
+              pin = node_inputs_arr(module, pnid);
+              if pin.len != 2 { false } else {
+                a = get_int(pin, 0, -1);
+                b = get_int(pin, 1, -1);
+                eq0 = a == len_val && is_const_zero(module, idx, b)
+                  || b == len_val && is_const_zero(module, idx, a);
+                ne_true = match pnd.kind {
+                  #prim(#lt) -> b == len_val && is_const_zero(module, idx, a),
+                  #prim(#gt) -> a == len_val && is_const_zero(module, idx, b),
+                  #prim(#ne) -> eq0,
+                  _ -> false,
+                };
+                eq_true = match pnd.kind { #prim(#eq) -> eq0, _ -> false };
+                ne_true && get_int(brs, 1, -1) == theta_region
+                  || eq_true && get_int(brs, 0, -1) == theta_region
+              }
+            }
+          },
+          _ -> false,
+        };
+      };
+    }.ok
+  }
+}
+
+/// Synced `fn` `check_idx_inc_ok` mirroring Rust implementation.
+local check_idx_inc_ok(
+  module: ZirModule,
+  idx: ModuleIndex,
+  body: RegionId,
+  idx_p: ValueId,
+  next_i: ValueId,
+) -> bool {
+  inc_nid = idx_producer(idx, next_i);
+  if inc_nid < 0 || inc_nid >= module.nodes.len { false } else {
+    ind = module.nodes[inc_nid] else #outOfBounds -> default_node();
+    iins = node_inputs_arr(module, inc_nid);
+    is_add = match ind.kind { #prim(#add) -> true, _ -> false };
+    if ind.region != body || !is_add || iins.len != 2 { false } else {
+      a = get_int(iins, 0, -1);
+      b = get_int(iins, 1, -1);
+      a == idx_p && match idx_const_i64(idx, module, b) { #some(v) -> v == 1, #none -> false }
+        || b == idx_p && match idx_const_i64(idx, module, a) { #some(v) -> v == 1, #none -> false }
+    }
+  }
+}
+
+/// Synced `fn` `match_array_reduce_theta` mirroring Rust implementation.
+local match_array_reduce_theta(module: ZirModule, idx: ModuleIndex, ef: ExtractedFold) -> ArrayReduceMatch {
+  none = ArrayReduceMatch(matched: false, theta_region: -1, arr: -1, len_val: -1, acc_out: -1);
+  if ef.theta < 0 || ef.theta >= module.nodes.len { none } else {
+    tnd = module.nodes[ef.theta] else #outOfBounds -> default_node();
+    match tnd.kind {
+      #theta(body) -> if body < 0 || body >= module.regions.len { none } else {
+        t_in = node_inputs_arr(module, ef.theta);
+        t_out = node_outputs_arr(module, ef.theta);
+        acc_slot = ef.slot;
+        idx_slot = 1 - ef.slot;
+        breg: Region = module.regions[body] else #outOfBounds -> default_region();
+        if t_in.len != 2
+          || t_out.len != 2
+          || get_int(idx.use_counts, get_int(t_out, idx_slot, -1), 1) != 0
+          || !is_const_zero(module, idx, get_int(t_in, idx_slot, -1))
+          || breg.params.len != 2
+          || breg.results.len != 3 { none } else {
+          idx_p = get_int(breg.params, idx_slot, -1);
+          acc_p = get_int(breg.params, acc_slot, -1);
+          next_i = get_int(breg.results, 1 + idx_slot, -1);
+          inc_ok = check_idx_inc_ok(module, idx, body, idx_p, next_i);
+          uins = node_inputs_arr(module, ef.update);
+          elem = if uins.len == 2 {
+            if get_int(uins, 0, -1) == acc_p { get_int(uins, 1, -1) } else if get_int(uins, 1, -1) == acc_p {
+              get_int(uins, 0, -1)
+            } else { -1 }
+          } else { -1 };
+          enid = if inc_ok && elem >= 0 then idx_producer(idx, elem) else -1;
+          if enid < 0 || enid >= module.nodes.len { none } else {
+            end_nd = module.nodes[enid] else #outOfBounds -> default_node();
+            eins = node_inputs_arr(module, enid);
+            is_get = match end_nd.kind { #prim(#arrayGet) -> true, _ -> false };
+            arr = get_int(eins, 0, -1);
+            arr_ok = match zir_edge_fact(module, arr) {
+              #some(ef_a) -> match (ef_a.ty, ef.plan.spec.carrier) {
+                (#array(#int), #int) -> true,
+                (#array(#bool), #bool) -> true,
+                _ -> false,
+              },
+              #none -> false,
+            };
+            if end_nd.region != body
+              || !is_get
+              || eins.len != 2
+              || get_int(eins, 1, -1) != idx_p
+              || value_defined_in_region(module, arr, body)
+              || !arr_ok { none } else {
+              len_v = match_lt_array_len(module, idx, body, get_int(breg.results, 0, -1), next_i, arr);
+              if len_v < 0 { none } else {
+                ArrayReduceMatch(
+                  matched: true,
+                  theta_region: tnd.region,
+                  arr:,
+                  len_val: len_v,
+                  acc_out: get_int(t_out, acc_slot, -1),
+                )
+              }
+            }
+          }
+        }
+      },
+      _ -> none,
+    }
+  }
+}
+
+/// Synced `fn` `match_theta_candidate` mirroring Rust implementation.
+local match_theta_candidate(
+  module: ZirModule,
+  idx: ModuleIndex,
+  crypto_roots: [RegionId],
+  ef: ExtractedFold,
+) -> #none | #some(ParFoldThetaCandidate) {
+  pol_ok = match ef.plan.policy { #canonicalTree -> true, #unorderedAssociative -> true, _ -> false };
+  flag_op = theta_op_code(ef.plan.spec.op);
+  flag_car = match ef.plan.spec.carrier { #int -> 1, #bool -> 3, _ -> 0 };
+  prim_ok = ef.plan.init_is_identity || !(prim_op_of(ef.plan.spec.op, ef.plan.spec.carrier) is #noPrim);
+  if !pol_ok || flag_op == 0 || flag_car == 0 || !prim_ok { #none } else {
+    mt = match_array_reduce_theta(module, idx, ef);
+    if !mt.matched
+      || region_in_cryptosafe_func(idx, crypto_roots, mt.theta_region)
+      || !theta_region_guards_non_empty(module, idx, mt.theta_region, mt.len_val) { #none } else {
+      flags = ParFoldFlags(op: flag_op, policy: 0, carrier: flag_car, empty_returns_atom: false);
+      #some(
+        ParFoldThetaCandidate(
+          theta: ef.theta,
+          theta_region: mt.theta_region,
+          arr: mt.arr,
+          acc_out: mt.acc_out,
+          flags:,
+          init_is_identity: ef.plan.init_is_identity,
+        ),
+      )
+    }
+  }
+}
+
+/// Synced `fn` `push_theta_cand` mirroring Rust implementation.
+local push_theta_cand(
+  out: [ParFoldThetaCandidate],
+  opt: #none | #some(ParFoldThetaCandidate),
+) -> [ParFoldThetaCandidate] = match opt { #none -> out, #some(c) -> out.push(c) };
+
+/// Synced `fn` `apply_fold_plans` mirroring Rust implementation.
+apply_fold_plans(module: ZirModule, determinism: Determinism) -> FoldPlanApplyOut
+  | FoldPlanLowerError = match validate_module(module) {
+  #err(ze) -> #invalidZir(zir_error_show(ze)),
+  #ok -> match extract_fold_plans(module, determinism) {
+    #invalidZir(msg) -> #invalidZir(msg),
+    #invalidCert(msg) -> #invalidZir(msg),
+    extracted -> {
+      idx = module_index_build(module);
+      crypto_roots = loop i {
+        initial .out: [RegionId] = [];
+        while i < module.cryptosafe_funcs.len;
+        fid = get_int(module.cryptosafe_funcs, i, -1);
+        if fid >= 0 && fid < module.funcs.len {
+          out' = out.push((module.funcs[fid] else #outOfBounds -> default_func_def()).body);
+        };
+      }.out;
+      cands = loop i {
+        initial .out: [ParFoldThetaCandidate] = [];
+        while i < extracted.len;
+        out' = match extracted[i] {
+          #outOfBounds -> out,
+          ef -> push_theta_cand(out, match_theta_candidate(module, idx, crypto_roots, ef)),
+        };
+      }.out;
+      rep = FoldPlanApplyReport(
+        validated_par_folds: 0,
+        normalized_par_folds: 0,
+        rewritten_thetas: cands.len,
+        total_plans: extracted.len,
+        changed: cands.len > 0,
+      );
+      FoldPlanApplyOut(report: rep, candidates: cands)
+    },
+  },
+};

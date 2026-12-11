@@ -148,7 +148,7 @@ tls_encode_record(
     else if !tls_valid_content_type(content_type) { #tlsInvalidContentType }
     else if !tls_valid_legacy_version(content_type, legacy_version) { #tlsInvalidVersion }
     else if (content_type == 21 || content_type == 22) && payload.len() == 0 { #tlsEmptyRecord }
-    else if payload.len() > 16640 { #tlsRecordOverflow }
+    else if payload.len() > 16640 || !valid_octets(payload) { #tlsRecordOverflow }
     else {
         local plen = payload.len();
         local hdr = [content_type, bitAnd(shr(legacy_version, 8), 0xFF), bitAnd(legacy_version, 0xFF), bitAnd(shr(plen, 8), 0xFF), bitAnd(plen, 0xFF)];
@@ -163,13 +163,17 @@ tls_decode_record(
     if !cap.can_recv || !cap.peer_bound { #capabilityDenied }
     else if frame.len() < 5 { #tlsTruncated }
     else {
-        local ct = bitAnd(frame[0] else #outOfBounds -> 0, 0xFF);
-        local ver = bitOr(shl(bitAnd(frame[1] else #outOfBounds -> 0, 0xFF), 8), bitAnd(frame[2] else #outOfBounds -> 0, 0xFF));
-        local plen = bitOr(shl(bitAnd(frame[3] else #outOfBounds -> 0, 0xFF), 8), bitAnd(frame[4] else #outOfBounds -> 0, 0xFF));
+        local ct = frame[0] else #outOfBounds -> -1;
+        local vhi = frame[1] else #outOfBounds -> -1;
+        local vlo = frame[2] else #outOfBounds -> -1;
+        local phi = frame[3] else #outOfBounds -> -1;
+        local plo = frame[4] else #outOfBounds -> -1;
+        local ver = vhi * 256 + vlo;
+        local plen = phi * 256 + plo;
         if !tls_valid_content_type(ct) { #tlsInvalidContentType }
-        else if !tls_valid_legacy_version(ct, ver) { #tlsInvalidVersion }
+        else if vhi < 0 || vhi > 255 || vlo < 0 || vlo > 255 || !tls_valid_legacy_version(ct, ver) { #tlsInvalidVersion }
+        else if phi < 0 || phi > 255 || plo < 0 || plo > 255 || plen > 16640 || !valid_octets(frame) { #tlsRecordOverflow }
         else if (ct == 21 || ct == 22) && plen == 0 { #tlsEmptyRecord }
-        else if plen > 16640 { #tlsRecordOverflow }
         else if frame.len() != 5 + plen { #tlsTruncated }
         else {
             local body = for i in 0..<plen { bitAnd(frame[5 + i] else #outOfBounds -> 0, 0xFF) };

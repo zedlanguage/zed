@@ -22,10 +22,10 @@ Streams and files are ordinary morphisms. Pushing a rank-keyed collection into a
 ```zed
 // Word frequencies sorted descending by count, then lexicographically by word
 main(m: MainArgs) {
-  fs     = main::files;
-  text   = fs["input.txt"] else (#ioError | #notFound) -> "";
+  fs = main::files;
+  text = fs["input.txt"] else (#ioError | #notFound) -> "";
   counts = text.split(" ").group(w -> w.lower).count;
-  lines  = counts as (w -> n) into (desc n -> w -> "${w}: ${n}");
+  lines = counts as (w -> n) into (desc n -> w -> "${w}: ${n}");
   m.stdout <- lines.orderedValues;
 }
 ```
@@ -168,18 +168,19 @@ Structs are structural records whose constructors take named fields in any order
 
 ```zed
 struct Point { x: f64, y: f64 }
+
 struct Circle { center: Point, r: f64[> 0.0] }
+
 struct Rect { w: f64[> 0.0], h: f64[> 0.0] }
+
 type Shape = Circle | Rect;
 
 p1 = Point(x: 1.0, y: 2.0);
+
 p2 = p1 with { x = 3.0 };
 
 area(s: Shape) -> f64 {
-  match s {
-    Circle(r:) -> 3.141592653589793 * r * r,
-    Rect(w:, h:) -> w * h,
-  }
+  match s { Circle(r:) -> 3.141592653589793 * r * r, Rect(w:, h:) -> w * h }
 }
 ```
 
@@ -214,6 +215,7 @@ total = readings >< (+);
 
 // 2 — Scatter and gather share one kernel normal form; the planner picks the strategy.
 histA = words.group(w -> w.len).count;
+
 histB = for n in 0..=maxLen { words.where(w -> w.len == n).count };
 
 // 3 — Edit distance: one recurrence executes as memoized pull or wavefront push by demand.
@@ -221,16 +223,13 @@ d[i][j] = min(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + cost(a[i], b[j
   with d[-1][j in -1..<b::len] = j + 1, d[i in 0..][-1] = i + 1;
 
 // 4 — Finite-state text scan automatically parallelized via transition-table prefix scan.
-state[i] = csvStep(state[i - 1], text::codepoints[i])
-  with state[-1] = #outsideQuotes;
+state[i] = csvStep(state[i - 1], text::codepoints[i]) with state[-1] = #outsideQuotes;
 
 // 5 — Speculative parallel search with automatic cancellation on first lower-key hit.
 firstPrime = (for i in n.. { i }).where(isPrime).first;
 
 // 6 — Non-empty chunks eliminate the empty-group / flush-last-group bug statically.
-sessions = clicks
-  .chunkBy(c -> c.userId)
-  .map(s -> Session(start: s.first.time, count: s.count));
+sessions = clicks.chunkBy(c -> c.userId).map(s -> Session(start: s.first.time, count: s.count));
 
 // 7 — Time travel and undo are plain field reads over ::frames (retained only if demanded).
 run = loop t {
@@ -238,26 +237,30 @@ run = loop t {
   initial .doc = empty;
   doc' = doc.patch(edits[t]);
 };
+
 past = run::frames[run::len - 2].doc else #outOfBounds -> empty;
 
 // 8 — Spreadsheet incrementality: editing one input row recomputes only the dirty cone.
-@memoized report = sales
+@memoized
+report = sales
   .join(costs, on: #sku)
   .group(((s, c)) -> s.region)
   .map(rows -> rows.map(((s, c)) -> margin(s, c)).sum);
 
 // 9 — Injection flaws rejected statically by taint facets; sanitizers are auditable.
-// rows = exec(db, "SELECT * WHERE name = " ++ userName);         // ✗ untrusted taint
-rows = exec(db, "SELECT * WHERE name = " ++ sanitize(userName));  // ✓ clean
+// Rejected: `rows = exec(db, "SELECT * WHERE name = " ++ userName);` (untrusted taint)
+rows = exec(db, "SELECT * WHERE name = " ++ sanitize(userName));  // clean
 
 // 10 — Dimensional analysis checked statically with lossless unit algebra.
-energy = m * v * v / 2;              // energy::units == "J" (kg m^2/s^2)
-// bad = energy + force;             // ✗ incompatible units: J vs N
+energy = m * v * v / 2;  // energy::units == "J" (kg m^2/s^2)
+// Rejected: `bad = energy + force;` (incompatible units: J vs N)
 
 // 11 — Embedded grammar: one declaration yields type, parser, and canonical serializer.
 struct Vec3 grammar { "(" x: f64 "," y: f64 "," z: f64 ")" }
+
 v = Vec3.parseText("(1.0, 2.0, 3.0)") else #syntaxError -> Vec3(x: 0.0, y: 0.0, z: 0.0);
-s = v.serializeText;                 // parseText(serializeText(v)) == v
+
+s = v.serializeText;  // parseText(serializeText(v)) == v
 
 // 12 — Demand-pruned multi-output computation: unreferenced fields never execute.
 stats(data: [f64]) {
@@ -266,7 +269,8 @@ stats(data: [f64]) {
   sd = (data.map(x -> (x - mean)^2).sum / n).sqrt;
   return { mean:, sd: };
 }
-m = stats(xs).mean;                  // sd subgraph is pruned statically
+
+m = stats(xs).mean;  // sd subgraph is pruned statically
 
 // 13 — Invert any finite map in one keyspace remap; grouping is reflected in the type.
 whoTeaches = teacherOf as (teacher -> course) into (course -> teacher -> _);
@@ -277,20 +281,30 @@ main(m: MainArgs) {
 }
 
 // 15 — Exhaustive compile-time checking over small finite domains.
-@exhaustive romanDigit(n: int[1..=9]) -> Utf8String {
+@exhaustive
+romanDigit(n: int[1..=9]) -> Utf8String {
   match n {
-    1 -> "I", 2 -> "II", 3 -> "III", 4 -> "IV", 5 -> "V",
-    6 -> "VI", 7 -> "VII", 8 -> "VIII", 9 -> "IX",
+    1 -> "I",
+    2 -> "II",
+    3 -> "III",
+    4 -> "IV",
+    5 -> "V",
+    6 -> "VI",
+    7 -> "VII",
+    8 -> "VIII",
+    9 -> "IX",
   }
 } test { 1 -> "I", 4 -> "IV", 9 -> "IX" }
 
 // 16 — Resilient batch pipelines preserve structured per-item failure provenance.
 out = files.map(read).map(parse).map(transform);
+
 bad = out.where(r -> r is not Row);
 
 // 17 — Window-2 recurrence compiles to a two-slot ring when ::frames is not demanded.
 pos[i in 0..<n] = 2 * pos[i - 1] - pos[i - 2] + accel(pos[i - 1]) * dt^2
   with pos[-1] = p0, pos[-2] = p0 - v0 * dt;
+
 last = pos[n - 1] else #outOfBounds -> p0;
 
 // 18 — Demand-driven indexes: scan-only maps compile to flat arrays with no index built.
@@ -298,11 +312,14 @@ report = logs.map(rowCost).sum;
 
 // 19 — Non-associative recurrence (Kadane) parallelized via (max, +) affine composition.
 cur[i] = max(xs[i], cur[i - 1] + xs[i]) with cur[-1] = 0;
+
 best = cur >< max else #empty -> 0;
 
 // 20 — Generic JSON decoder specialized at compile time via partial evaluation (mix).
 struct User { id: int, name: Utf8String }
+
 u: User | #parseError(..) = Json.decode(text);
+
 ok: User | #parseError(..) = Json.decode("{\"id\": 5, \"name\": \"John\"}");
 ```
 

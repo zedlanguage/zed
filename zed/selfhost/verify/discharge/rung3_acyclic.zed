@@ -89,7 +89,7 @@ local head_of(expr: ProofExpr) -> int = match expr {
   _ -> -1,
 };
 
-/// Pops the final [ProofExpr] from [stk], returning the prefix slice.
+/// Pops the final `ProofExpr` from [stk], returning the prefix slice.
 ///
 /// ## Params
 /// - [stk]: expression traversal stack.
@@ -136,6 +136,48 @@ local push_children(node: ProofExpr, rest: [ProofExpr]) -> [ProofExpr] = match n
   _ -> rest,
 };
 
+/// Helper `VarMultFrame` synced from Rust implementation.
+local type VarMultFrame = #vmEnter(ProofExpr) | #vmShadow(int) | #vmUnshadow(int);
+
+/// Helper `pop_vm_frame` synced from Rust implementation.
+local pop_vm_frame(stk: [VarMultFrame]) -> [VarMultFrame] {
+  n = stk.len;
+  if n <= 1 { [] } else {
+    def_f: VarMultFrame = #vmShadow(0);
+    loop i {
+      initial .out: [VarMultFrame] = [];
+      while i < n - 1;
+      el: VarMultFrame = stk[i] else #outOfBounds -> def_f;
+      out' = out.push(el);
+    }.out
+  }
+}
+
+/// Helper `push_vm_children` synced from Rust implementation.
+local push_vm_children(node: ProofExpr, rest: [VarMultFrame]) -> [VarMultFrame] = match node {
+  #unary(u) -> rest.push(#vmEnter(u.arg)),
+  #binary(b) -> rest.push(#vmEnter(b.lhs)).push(#vmEnter(b.rhs)),
+  #ifExpr(c) -> rest.push(#vmEnter(c.cond)).push(#vmEnter(c.then_branch)).push(#vmEnter(c.else_branch)),
+  #tuple(es) -> loop i {
+    initial .s = rest;
+    while i < es.len;
+    el: ProofExpr = es[i] else #outOfBounds -> default_proof_expr();
+    s' = s.push(#vmEnter(el));
+  }.s,
+  #call(c) -> loop i {
+    initial .s = rest;
+    while i < c.args.len;
+    el: ProofExpr = c.args[i] else #outOfBounds -> default_proof_expr();
+    s' = s.push(#vmEnter(el));
+  }.s,
+  #letExpr(l) -> rest
+    .push(#vmUnshadow(l.name.raw))
+    .push(#vmEnter(l.body))
+    .push(#vmShadow(l.name.raw))
+    .push(#vmEnter(l.value)),
+  _ -> rest,
+};
+
 /// Counts occurrences of every `#var(s)` in [root] iteratively in $O(|root|)$ time.
 ///
 /// Mirrors `rung3.rs::var_multiplicity` 1-to-1.
@@ -146,20 +188,41 @@ local push_children(node: ProofExpr, rest: [ProofExpr]) -> [ProofExpr] = match n
 /// ## Returns
 /// `Map(int, int)` mapping `SymId.raw` to occurrence multiplicity.
 local var_multiplicity(root: ProofExpr) -> Map(int, int) {
+  def_f: VarMultFrame = #vmShadow(0);
   loop {
-    initial stk: [ProofExpr] = [root];
+    initial stk: [VarMultFrame] = [#vmEnter(root)];
+    initial shadowed: Map(int, int) = Map();
     initial .counts: Map(int, int) = Map();
     while stk.len > 0;
-    node: ProofExpr = stk[stk.len - 1] else #outOfBounds -> default_proof_expr();
-    rest = pop_expr(stk);
-    match node {
-      #var(s) -> {
-        prev = counts.get(s.raw) else #notFound -> 0;
-        counts' = counts.set(s.raw, prev + 1);
+    fr: VarMultFrame = stk[stk.len - 1] else #outOfBounds -> def_f;
+    rest = pop_vm_frame(stk);
+    match fr {
+      #vmShadow(sym) -> {
+        prev = shadowed.get(sym) else #notFound -> 0;
+        shadowed' = shadowed.set(sym, prev + 1);
         stk' = rest;
       },
-      _ -> {
-        stk' = push_children(node, rest);
+      #vmUnshadow(sym) -> {
+        prev = shadowed.get(sym) else #notFound -> 0;
+        if prev <= 1 {
+          shadowed' = shadowed.remove(sym);
+        } else {
+          shadowed' = shadowed.set(sym, prev - 1);
+        };
+        stk' = rest;
+      },
+      #vmEnter(node) -> match node {
+        #var(s) -> {
+          sh = shadowed.get(s.raw) else #notFound -> 0;
+          if sh == 0 {
+            prev = counts.get(s.raw) else #notFound -> 0;
+            counts' = counts.set(s.raw, prev + 1);
+          };
+          stk' = rest;
+        },
+        _ -> {
+          stk' = push_vm_children(node, rest);
+        },
       },
     };
   }.counts
@@ -255,7 +318,7 @@ local rhs_vars_non_duplicating(lhs_counts: Map(int, int), rhs_counts: Map(int, i
   }.ok
 }
 
-/// Validates one [RewriteLawSpec] and inserts its head-dependency edges into [g].
+/// Validates one `RewriteLawSpec` and inserts its head-dependency edges into [g].
 ///
 /// ## Params
 /// - [g]: accumulated dependency graph.

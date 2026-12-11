@@ -80,8 +80,8 @@ with a closed repair menu:
 **Normative.** Grouping is the **Widen** move:
 
 ```zed
-// m : K1 ->? V
-// m.group(f) : K2 ->? (K1 ->? V)
+// - `m : K1 ->? V`
+// - `m.group(f) : K2 ->? (K1 ->? V)`
 byDept = employees.group(e -> e.dept);
 ```
 
@@ -432,23 +432,24 @@ exact byte offset in the underlying input.
 ```zed
 type LossyCodec(W, V) = {
   name: Utf8String,
-  decode: (Stream(W | #badEncoding(..) | #syntaxError(..) | #parseError(..)))
-          -> Stream(V | #badEncoding(..) | #syntaxError(..) | #parseError(..)),
-  encode: (Stream(V)) -> Stream(W),
+  decode: Stream(W | #badEncoding(..) | #syntaxError(..) | #parseError(..)) -> Stream(
+    V | #badEncoding(..) | #syntaxError(..) | #parseError(..),
+  ),
+  encode: Stream(V) -> Stream(W),
 };
 
 interface Codec(W, V) {
   name: Utf8String,
-  decode: (Stream(W | #badEncoding(..) | #syntaxError(..) | #parseError(..)))
-          -> Stream(V | #badEncoding(..) | #syntaxError(..) | #parseError(..)),
-  encode: (Stream(V)) -> Stream(W),
+  decode: Stream(W | #badEncoding(..) | #syntaxError(..) | #parseError(..)) -> Stream(
+    V | #badEncoding(..) | #syntaxError(..) | #parseError(..),
+  ),
+  encode: Stream(V) -> Stream(W),
   law roundTrip(vs: Stream(V)) = decode(encode(vs)) == vs,
 }
 
 interface CanonicalCodec(W, V) {
   import Codec(W, V),
-  law canonical(ws: Stream(W), vs: Stream(V)) =
-    (decode(ws) == vs).implies(encode(vs) == ws),
+  law canonical(ws: Stream(W), vs: Stream(V)) = (decode(ws) == vs).implies(encode(vs) == ws),
 }
 ```
 
@@ -490,7 +491,9 @@ Every general-purpose Zed `Codec` follows the robustness principle (**be liberal
 
 ```zed
 type Line = (s: Utf8String where !s.contains("\n") && !s.contains("\r"));
+
 type RawLine = (s: Utf8String where !s.contains("\n"));
+
 type Lines = Stream(Utf8String);
 
 textLines = utf8Text().then(lines());

@@ -151,7 +151,7 @@ capability_canonical(cap: Capability) -> Capability = match cap {
   #capNamed(name) -> if name == "clock" { #capPort("Clock") } else if name == "rand" {
     #capPort("Random")
   } else if name == "proc" { #capPort("Process") } else if name == "net" { #capPort("Socket") } else if name
-    == "fs" { #capPort("Files") } else { cap },
+    == "fs" { #capPort("Files") } else if name == "pmu" || name == "bench" { #capPort("Pmu") } else { cap },
   _ -> cap,
 };
 

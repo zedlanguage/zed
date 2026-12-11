@@ -33,24 +33,14 @@ struct ColBatchDecoded {
     checksum: int = 0,
 }
 
-struct NpyShapeStep { p: int = 0, prod: int = 1, dims: int = 0, ovf: bool = false, bad: bool = false }
+struct NpyShapeStep { p: int = 0, prod: int = 1, dims: int = 0, st: int = 0, ovf: bool = false, bad: bool = false }
 struct RleDecStep { vs: [int] = [], h: int = 2166136261, lim: bool = false }
 struct ColDictBuild { dict: [int] = [], idxs: [int] = [], ovf: bool = false }
 
 local cw_empty() -> [int] = [];
-
-local cw_empty_npy() -> NpyInfo = {
-    version_major: 0, dtype_code: 0, elem_size: 0, fortran_order: false,
-    total_elems: 0, payload_off: 0, payload_len: 0, checksum: 0,
-};
-
-local cw_empty_batch() -> ColBatchDecoded = {
-    magic_kind: 0, encoding: 0, row_count: 0, non_null_count: 0, values: cw_empty(), checksum: 0,
-};
-
-local cw_shstep(p: int, prod: int, dims: int, ovf: bool, bad: bool) -> NpyShapeStep = {
-    p: p, prod: prod, dims: dims, ovf: ovf, bad: bad,
-};
+local cw_empty_npy() -> NpyInfo = { version_major: 0, dtype_code: 0, elem_size: 0, fortran_order: false, total_elems: 0, payload_off: 0, payload_len: 0, checksum: 0 };
+local cw_empty_batch() -> ColBatchDecoded = { magic_kind: 0, encoding: 0, row_count: 0, non_null_count: 0, values: cw_empty(), checksum: 0 };
+local cw_shstep(p: int, prod: int, dims: int, st: int, ovf: bool, bad: bool) -> NpyShapeStep = { p: p, prod: prod, dims: dims, st: st, ovf: ovf, bad: bad };
 
 local cw_b(buf: [int], i: int) -> int =
     if i < 0 || i >= buf.len() { -1 } else { bitAnd(buf[i] else #outOfBounds -> 0, 0xFF) };
@@ -201,10 +191,10 @@ colw_decode_npy(
             } else {
                 local hlen = cw_read_le_u(buf, 8, len_w);
                 local hstart = 8 + len_w;
-                local hend = hstart + hlen;
-                if hlen < 16 || hend > n || cw_b(buf, hend - 1) != 10 {
+                if hlen < 16 || hlen > n - hstart || cw_b(buf, hstart + hlen - 1) != 10 {
                     #npyInvalidHeader
                 } else {
+                    local hend = hstart + hlen;
                     local dtype_code = if cw_find_subseq(buf, hstart, hend, [60, 105, 52]) >= 0 { 1 }
                                        else if cw_find_subseq(buf, hstart, hend, [60, 105, 56]) >= 0 { 2 }
                                        else if cw_find_subseq(buf, hstart, hend, [60, 102, 52]) >= 0 { 3 }
@@ -223,30 +213,34 @@ colw_decode_npy(
                             #npyInvalidHeader
                         } else {
                             local sh = loop {
-                                initial p = lp_l.p + 1; initial prod = 1; initial dims = 0; initial ovf = false; initial bad = false;
+                                initial p = lp_l.p + 1; initial prod = 1; initial dims = 0;
+                                initial st = 0; initial ovf = false; initial bad = false;
                                 while p < rp_l.p && !ovf && !bad;
                                 local b = cw_b(buf, p);
-                                local ns = if b == 32 || b == 44 {
-                                    cw_shstep(p + 1, prod, dims, false, false)
-                                } else if b >= 48 && b <= 57 {
+                                local ns = if b == 32 {
+                                    cw_shstep(p + 1, prod, dims, st, false, false)
+                                } else if b == 44 {
+                                    cw_shstep(p + 1, prod, dims, 2, false, st != 1)
+                                } else if b >= 48 && b <= 57 && st != 1 {
                                     local num = loop {
-                                        initial q = p; initial acc = 0; initial toobig = false;
+                                        initial q = p; initial acc = 0; initial toobig = max_elems < 0;
                                         while q < rp_l.p && cw_b(buf, q) >= 48 && cw_b(buf, q) <= 57 && !toobig;
                                         local nxt = acc * 10 + (cw_b(buf, q) - 48);
                                         toobig' = nxt > max_elems;
                                         acc' = nxt; q' = q + 1;
                                     };
-                                    local np = prod * num.acc;
-                                    cw_shstep(num.q, np, dims + 1, num.toobig || np > max_elems, false)
+                                    local mul_ovf = num.acc > 0 && (max_elems < 0 || prod > ((max_elems div num.acc) else #divByZero -> 0));
+                                    local np = if num.toobig || mul_ovf { 0 } else { prod * num.acc };
+                                    cw_shstep(num.q, np, dims + 1, 1, num.toobig || mul_ovf || np > max_elems, false)
                                 } else {
-                                    cw_shstep(p, prod, dims, false, true)
+                                    cw_shstep(p, prod, dims, st, false, true)
                                 };
-                                p' = ns.p; prod' = ns.prod; dims' = ns.dims; ovf' = ns.ovf; bad' = ns.bad;
+                                p' = ns.p; prod' = ns.prod; dims' = ns.dims; st' = ns.st; ovf' = ns.ovf; bad' = ns.bad;
                             };
+                            local elems = if sh.dims == 0 { 1 } else { sh.prod };
                             if sh.bad { #npyInvalidHeader }
-                            else if sh.ovf { #npyShapeOverflow }
+                            else if sh.ovf || elems > max_elems { #npyShapeOverflow }
                             else {
-                                local elems = if sh.dims == 0 { 1 } else { sh.prod };
                                 local pay_len = n - hend;
                                 if pay_len != elems * esz {
                                     #npyTruncated
@@ -395,7 +389,7 @@ colw_decode_batch(
             };
             local mk = if is_arr { 1 } else { 2 };
             if enc == 0 {
-                if body_off + rows * 4 != end_pos { #colwTruncated }
+                if end_pos - body_off != rows * 4 { #colwTruncated }
                 else {
                     local d = loop i {
                         initial vs: [int] = []; initial h = 2166136261;
@@ -409,10 +403,10 @@ colw_decode_batch(
                 if body_off + 4 > end_pos { #colwTruncated }
                 else {
                     local dlen = cw_read_le_u(buf, body_off, 4);
-                    local idx_off = body_off + 4 + dlen * 4;
                     if dlen > max_rows { #colwLimitExceeded }
-                    else if idx_off + rows * 2 != end_pos { #colwTruncated }
+                    else if dlen * 4 > end_pos - (body_off + 4) || (end_pos - (body_off + 4 + dlen * 4)) != rows * 2 { #colwTruncated }
                     else {
+                        local idx_off = body_off + 4 + dlen * 4;
                         local dict_lp = loop j { initial d: [int] = []; while j < dlen; d' = d.push(cw_read_i32_le(buf, body_off + 4 + j * 4)); };
                         local res = loop i {
                             initial vs: [int] = []; initial h = 2166136261; initial oob = false;
@@ -439,7 +433,7 @@ colw_decode_batch(
                             while r < runs && !lim;
                             local rlen = cw_read_le_u(buf, body_off + 4 + r * 8, 4);
                             local rval = cw_read_i32_le(buf, body_off + 8 + r * 8);
-                            local bad_r = rlen <= 0 || vs.len() + rlen > rows;
+                            local bad_r = rlen <= 0 || rlen > rows - vs.len();
                             local ex: RleDecStep = if bad_r {
                                 { vs: vs, h: h, lim: true }
                             } else {

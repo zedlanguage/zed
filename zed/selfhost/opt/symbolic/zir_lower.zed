@@ -58,12 +58,21 @@ import opt.symbolic.types.{
   ref_carrier_mismatch,
   ref_invalid_sym_id,
   ref_invalid_zir,
-  ref_unsupported_zir_node,
   refusal_is_err,
   refusal_ok,
 };
 
+import opt.symbolic.zir_lower_ext.{
+  MathExternPair,
+  MathLowerState,
+  emit_pow_node,
+  emit_transcendental_node,
+  math_lower_state_new,
+};
+
 import span.types.{Span};
+
+import zir.ad_jvp.shared.{JvpMathCatalog, jvp_math_catalog_new};
 
 import zir.arr.{get_int};
 
@@ -92,8 +101,8 @@ import zir.ir_ops.{ConstVal, PrimOp};
 /// Hard upper bound on indexed parameter table width during ZIR lowering (`65536`).
 max_zir_params() -> int = 65536;
 
-/// Sentinel `NodeId(u32::MAX)` used when refusing symbolic leaves during lowering.
-local synthetic_node_id() -> int = 4294967295;
+/// Helper `ZirLowerMathOutcome` synced from Rust implementation.
+struct ZirLowerMathOutcome { module: ZirModule, extern_map: [MathExternPair], refusal: SymRefusal }
 
 /// Outcome of [to_zir_region] lowering a symbolic expression into a `ZirModule`.
 ///
@@ -260,16 +269,19 @@ local emit_prim_val(b: ModuleBuilder, rid: int, op: PrimOp, args: [int], fact: E
 local emit_sym_node(
   b: ModuleBuilder,
   rid: int,
+  arena: SymArena,
   nd: SymNode,
   carrier: int,
   fact: EdgeFact,
   param_vals: [int],
   lowered: Map(int, int),
+  math: JvpMathCatalog,
+  mst: MathLowerState,
   span: Span,
-) -> (ModuleBuilder, int, SymRefusal) {
+) -> (ModuleBuilder, MathLowerState, int, SymRefusal) {
   bit_mode = carrier == carrier_int();
   t = nd.tag;
-  if t == sn_var() { (b, get_int(param_vals, nd.var_idx, 0), refusal_ok()) } else if t >= sn_const_int()
+  if t == sn_var() { (b, mst, get_int(param_vals, nd.var_idx, 0), refusal_ok()) } else if t >= sn_const_int()
     && t <= sn_const_bool() {
     cval: ConstVal = if t == sn_const_int() { #int(nd.int_val) } else if t == sn_const_rat() {
       #rat(nd.rat_val)
@@ -277,27 +289,25 @@ local emit_sym_node(
       #f32(CanonF32(bits: nd.int_val))
     } else { #bool(nd.bool_val) };
     match builder_emit_const(b, rid, cval, fact, span) {
-      #err(ze) -> (b, 0, ref_invalid_zir(zir_error_show(ze))),
-      (b1, _, vid) -> (b1, vid, refusal_ok()),
+      #err(ze) -> (b, mst, 0, ref_invalid_zir(zir_error_show(ze))),
+      (b1, _, vid) -> (b1, mst, vid, refusal_ok()),
     }
   } else if t == sn_exp() || t == sn_log() || t == sn_sin() || t == sn_cos() {
-    (
-      b,
-      0,
-      ref_unsupported_zir_node(
-        synthetic_node_id(),
-        "transcendental symbolic leaves require R6 AD/math lowering",
-      ),
-    )
+    emit_transcendental_node(b, rid, nd, fact, lowered, math, mst, span)
   } else if t == sn_neg() || t == sn_not() {
     op: PrimOp = if t == sn_neg() { #neg } else if bit_mode { #bitNot } else { #not };
     va = lowered.get(nd.lhs) else #notFound -> 0;
-    emit_prim_val(b, rid, op, [va], fact, span)
+    (b1, vid, e1) = emit_prim_val(b, rid, op, [va], fact, span);
+    (b1, mst, vid, e1)
+  } else if t == sn_pow() {
+    (b1, vid, e1) = emit_pow_node(b, rid, arena, nd.lhs, nd.rhs, fact, lowered, span);
+    (b1, mst, vid, e1)
   } else {
     op = binary_prim_op(t, bit_mode);
     va = lowered.get(nd.lhs) else #notFound -> 0;
     vb = lowered.get(nd.rhs) else #notFound -> 0;
-    emit_prim_val(b, rid, op, [va, vb], fact, span)
+    (b1, vid, e1) = emit_prim_val(b, rid, op, [va, vb], fact, span);
+    (b1, mst, vid, e1)
   }
 }
 
@@ -346,29 +356,98 @@ local emit_lowered_body(
   b: ModuleBuilder,
   rid: int,
   param_vals: [int],
+  math: JvpMathCatalog,
   span: Span,
-) -> ZirLowerOutcome {
+) -> ZirLowerMathOutcome {
   em = loop i {
     initial .cur = b;
+    initial .mst = math_lower_state_new();
     initial .lowered: Map(int, int) = Map();
     initial .err = refusal_ok();
     while i < order.len && !refusal_is_err(err);
     fr = order[i] else #outOfBounds -> lower_frame_empty();
     c = sym_arena_carrier(arena, fr.id) else #none -> carrier_int();
     fact = edge_fact_typed(carrier_to_zir_type(c));
-    (b2, vid, e1) = emit_sym_node(cur, rid, fr.node, c, fact, param_vals, lowered, span);
+    (b2, mst2, vid, e1) = emit_sym_node(
+      cur,
+      rid,
+      arena,
+      fr.node,
+      c,
+      fact,
+      param_vals,
+      lowered,
+      math,
+      mst,
+      span,
+    );
     cur' = b2;
+    mst' = mst2;
     if refusal_is_err(e1) {
       err' = e1;
     } else {
       lowered' = lowered.set(fr.id, vid);
     };
   };
-  if refusal_is_err(em.err) { ZirLowerOutcome(module: zir_module_new(), refusal: em.err) } else {
+  if refusal_is_err(em.err) {
+    ZirLowerMathOutcome(module: zir_module_new(), extern_map: [], refusal: em.err)
+  } else {
     res_vid = em.lowered.get(root) else #notFound -> 0;
     match builder_set_region_results(em.cur, rid, [res_vid]) {
-      #err(ze) -> ZirLowerOutcome(module: zir_module_new(), refusal: ref_invalid_zir(zir_error_show(ze))),
-      fin -> ZirLowerOutcome(module: builder_finish(fin), refusal: refusal_ok()),
+      #err(ze) -> ZirLowerMathOutcome(
+        module: zir_module_new(),
+        extern_map: [],
+        refusal: ref_invalid_zir(zir_error_show(ze)),
+      ),
+      fin -> ZirLowerMathOutcome(
+        module: builder_finish(fin),
+        extern_map: em.mst.extern_map,
+        refusal: refusal_ok(),
+      ),
+    }
+  }
+}
+
+/// Helper `to_zir_region_with_math` synced from Rust implementation.
+to_zir_region_with_math(
+  arena: SymArena,
+  root: int,
+  assumptions: BinderAssumptions,
+  func_name: SymId,
+  span: Span,
+  math: JvpMathCatalog,
+) -> ZirLowerMathOutcome {
+  (order, oerr) = postorder_sym(arena, root);
+  if refusal_is_err(oerr) {
+    ZirLowerMathOutcome(module: zir_module_new(), extern_map: [], refusal: oerr)
+  } else {
+    (has_max, max_var, var_carriers, cerr) = collect_var_carriers(order, assumptions);
+    if refusal_is_err(cerr) {
+      ZirLowerMathOutcome(module: zir_module_new(), extern_map: [], refusal: cerr)
+    } else {
+      var_span = if has_max then max_var + 1 else 0;
+      spec_len = binder_assumptions_specs(assumptions).len;
+      param_count = if spec_len > var_span then spec_len else var_span;
+      if param_count > max_zir_params() {
+        ZirLowerMathOutcome(
+          module: zir_module_new(),
+          extern_map: [],
+          refusal: ref_budget_exceeded("to_zir_region", param_count, max_zir_params()),
+        )
+      } else {
+        params = build_param_specs(param_count, assumptions, var_carriers);
+        match builder_begin_function(builder_new(), func_name, params, true, span) {
+          #err(ze) -> ZirLowerMathOutcome(
+            module: zir_module_new(),
+            extern_map: [],
+            refusal: ref_invalid_zir(zir_error_show(ze)),
+          ),
+          (b0, fid, rid, param_vals) -> {
+            b1 = builder_set_entry(b0, fid);
+            emit_lowered_body(arena, root, order, b1, rid, param_vals, math, span)
+          },
+        }
+      }
     }
   }
 }
@@ -394,28 +473,6 @@ to_zir_region(
   func_name: SymId,
   span: Span,
 ) -> ZirLowerOutcome {
-  (order, oerr) = postorder_sym(arena, root);
-  if refusal_is_err(oerr) { ZirLowerOutcome(module: zir_module_new(), refusal: oerr) } else {
-    (has_max, max_var, var_carriers, cerr) = collect_var_carriers(order, assumptions);
-    if refusal_is_err(cerr) { ZirLowerOutcome(module: zir_module_new(), refusal: cerr) } else {
-      var_span = if has_max then max_var + 1 else 0;
-      spec_len = binder_assumptions_specs(assumptions).len;
-      param_count = if spec_len > var_span then spec_len else var_span;
-      if param_count > max_zir_params() {
-        ZirLowerOutcome(
-          module: zir_module_new(),
-          refusal: ref_budget_exceeded("to_zir_region", param_count, max_zir_params()),
-        )
-      } else {
-        params = build_param_specs(param_count, assumptions, var_carriers);
-        match builder_begin_function(builder_new(), func_name, params, true, span) {
-          #err(ze) -> ZirLowerOutcome(module: zir_module_new(), refusal: ref_invalid_zir(zir_error_show(ze))),
-          (b0, fid, rid, param_vals) -> {
-            b1 = builder_set_entry(b0, fid);
-            emit_lowered_body(arena, root, order, b1, rid, param_vals, span)
-          },
-        }
-      }
-    }
-  }
+  out = to_zir_region_with_math(arena, root, assumptions, func_name, span, jvp_math_catalog_new());
+  ZirLowerOutcome(module: out.module, refusal: out.refusal)
 }

@@ -32,7 +32,7 @@ import opt.hoist.model.{
 
 import span.types.{span_synthetic};
 
-import zir.arr.{get_int};
+import zir.arr.{contains_int, get_int};
 
 import zir.ir.{
   FuncDef,
@@ -47,6 +47,8 @@ import zir.ir.{
 };
 
 import zir.ir_ops.{ElseArm, NodeKind, id_span_empty};
+
+import zir.par_fork.{ParForkPlan};
 
 /// Iterative region hierarchy metadata indexed by `RegionId`.
 ///
@@ -206,12 +208,6 @@ local push_children(
 }
 
 /// Returns `true` when [rk] is a conditional branch or failure-handler region kind.
-///
-/// ## Params
-/// - [rk]: `RegionKind` to classify.
-///
-/// ## Returns
-/// `true` for `#gammaBranch`, `#elseHandler`, `#parBoolBranch`, and `#parForkBranch`.
 local is_conditional_region_kind(rk: RegionKind) -> bool = match rk {
   #gammaBranch -> true,
   #elseHandler -> true,
@@ -221,20 +217,30 @@ local is_conditional_region_kind(rk: RegionKind) -> bool = match rk {
 };
 
 /// Builds the iterative RVSDG region hierarchy and outermost-first preorder list.
-///
-/// ## Params
-/// - [module]: Validated `ZirModule`.
-///
-/// ## Returns
-/// Populated [RegionTree] over all reachable regions in [module].
 build_region_tree(module: ZirModule) -> RegionTree {
   r_len = module.regions.len;
+  def_pf = ParForkPlan(
+    node: -1,
+    branch_quanta: [],
+    guard: #none,
+    spec_mem_headroom_pct: 0,
+    cryptosafe: false,
+  );
+  crypto_pf = loop i {
+    initial .mp: Map(int, bool) = Map();
+    while i < module.par_fork_plans.len;
+    p = module.par_fork_plans[i] else #outOfBounds -> def_pf;
+    if p.cryptosafe {
+      mp' = mp.set(p.node, true);
+    };
+  }.mp;
   // Seed stack with every top-level function body in ascending FuncId order.
   seed = loop f {
     initial .st: [WalkFrame] = [];
     while f < module.funcs.len;
     fd = module.funcs[f] else #outOfBounds -> hoist_empty_func();
-    st' = st.push(WalkFrame(rid: fd.body, parent: -1, owner: -1, depth: 0, crypto: false));
+    is_cs = contains_int(module.cryptosafe_funcs, f);
+    st' = st.push(WalkFrame(rid: fd.body, parent: -1, owner: -1, depth: 0, crypto: is_cs));
   }.st;
   empty_st: [WalkFrame] = [];
   walk = loop {
@@ -265,7 +271,8 @@ build_region_tree(module: ZirModule) -> RegionTree {
         nid = get_int(reg.nodes, i, -1);
         if nid >= 0 && nid < module.nodes.len {
           nd = module.nodes[nid] else #outOfBounds -> hoist_empty_node();
-          st' = push_children(module, fr.rid, nid, nd.kind, my_depth, fr.crypto, st);
+          child_crypto = fr.crypto || crypto_pf.contains(nid);
+          st' = push_children(module, fr.rid, nid, nd.kind, my_depth, child_crypto, st);
         };
       }.st;
     } else {
@@ -420,12 +427,6 @@ region_dominates(ancestor: int, descendant: int, tree: RegionTree) -> bool = loo
 }.found;
 
 /// Returns `true` when [kind] can emit a runtime failure atom if executed speculatively.
-///
-/// ## Params
-/// - [kind]: Structural `NodeKind` to classify.
-///
-/// ## Returns
-/// `true` for fallible primitive operations (`#div`, `#mod`, indexing/conversion ops, `#writeHoleSlot`).
 is_fallible_kind(kind: NodeKind) -> bool = match kind {
   #prim(op) -> match op {
     #div -> true,
@@ -443,23 +444,23 @@ is_fallible_kind(kind: NodeKind) -> bool = match kind {
     #rangeGet -> true,
     #mapInverse -> true,
     #writeHoleSlot -> true,
+    #prefixScan -> true,
+    #reindex -> true,
+    #discard -> true,
+    #group -> true,
+    #seqSort -> true,
+    #seqSliceByKey -> true,
+    #join3 -> true,
+    #joinDiff -> true,
+    #joinNWay -> true,
+    #rangeMake(_) -> true,
+    #rangeSlice -> true,
     _ -> false,
   },
   _ -> false,
 };
 
-/// Computes the canonical domain-separated BLAKE3 digest for a hoisting report.
-///
-/// Matches `crates/zed-opt/src/hoist/region.rs::compute_hoist_digest` bit-for-bit under `Domain::Cert`
-/// (`#cert`).
-///
-/// ## Params
-/// - [witnesses]: Ordered `HoistWitness` entries.
-/// - [lazy_guarded]: Ordered lazy-guarded `NodeId` entries.
-/// - [refusals]: Ordered `HoistRefusal` entries.
-///
-/// ## Returns
-/// 32-byte framed BLAKE3 `Digest`.
+/// Computes the canonical domain-separated BLAKE3 digest for a hoisting report (`Domain::Cert`).
 compute_hoist_digest(witnesses: [HoistWitness], lazy_guarded: [int], refusals: [HoistRefusal]) -> Digest {
   h0 = hasher_new(#cert).write_str(dom_hoist_report_v1()).write_u64(witnesses.len);
   h1 = loop i {

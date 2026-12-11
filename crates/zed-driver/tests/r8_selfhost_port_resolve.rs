@@ -46,7 +46,7 @@ type TestRes = Result<(), Box<dyn Error>>;
 const RESOLVE_ROOT: &str = "zed/selfhost/resolve";
 
 /// Number of `.zed` files in the port (top level, `deps/`, and `tests/`).
-const EXPECTED_FILE_COUNT: usize = 99;
+const EXPECTED_FILE_COUNT: usize = 108;
 
 /// Banned substrings, separated by `|` (checked case-insensitively).
 const BANNED_SUBSTRINGS: &str = concat!(

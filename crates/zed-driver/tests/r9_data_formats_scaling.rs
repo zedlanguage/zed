@@ -334,6 +334,100 @@ fn r9_formats_pickle_npy_columnar_and_magic_sniffer_scaling() -> BenchRes {
     );
     sniff_rep.assert_bytes(BytesExpectation::ExpectZero)?;
     sniff_rep.assert_work(WorkExpectation::Sublinear { max_ratio: 1.5 })?;
+
+    // 4. Sparse Pickle `LONG_BINPUT (max_memo - 1)` MUST be O(1) across `max_memo = 1,024 -> 8,192`!
+    let alloc_raw = |c: &mut RtContext, raw: &[u8]| -> Result<OwnedWord, Box<dyn Error>> {
+        let ws: Vec<OwnedWord> = raw.iter().map(|&b| OwnedWord::int(i64::from(b))).collect();
+        let refs: Vec<&OwnedWord> = ws.iter().collect();
+        let arr = c.heap.alloc_array_owned(&refs)?;
+        for w in ws {
+            c.heap.release(w)?;
+        }
+        Ok(arr)
+    };
+    let pkl_sp = PrecompiledLib::compile("formats/pickle_safe.zed")?;
+    let sym_dec = pkl_sp.sym("pkl_decode_safe")?;
+    let mut sp_ctx = RtContext::new(DEFAULT_STACK_LIMIT);
+    let mk_sp = |c: &mut RtContext, idx: u32| -> Result<OwnedWord, Box<dyn Error>> {
+        let b = idx.to_le_bytes();
+        alloc_raw(
+            c,
+            &[
+                0x80, 4, 0x4E, 0x72, b[0], b[1], b[2], b[3], 0x6A, b[0], b[1], b[2], b[3], 0x2E,
+            ],
+        )
+    };
+    let (sp_sm, sp_lg) = (mk_sp(&mut sp_ctx, 1_023)?, mk_sp(&mut sp_ctx, 8_191)?);
+    let (w32, w1k, w8k, w64, w8) = (
+        OwnedWord::int(32),
+        OwnedWord::int(1_024),
+        OwnedWord::int(8_192),
+        OwnedWord::int(64),
+        OwnedWord::int(8),
+    );
+    let sp_live = sp_ctx.heap.live_objects();
+    let sp_rep = check_scaling(
+        "r9_pickle_sparse_memo_o1_1024_to_8192",
+        1024,
+        3,
+        |sz| sz == 1024,
+        |&sm| {
+            let (b, mm) = if sm { (&sp_sm, &w1k) } else { (&sp_lg, &w8k) };
+            let out = pkl_sp
+                .jit
+                .call_by_name_owned(sym_dec, &mut sp_ctx, &[b, &w32, mm, &w64, &w8])
+                .expect("sparse");
+            let tag = out
+                .as_ref(&sp_ctx.heap)
+                .map_or(0, |r| r.as_word().payload());
+            assert!(sp_ctx.heap.release(out).is_ok() && sp_ctx.heap.live_objects() == sp_live);
+            black_box(tag)
+        },
+    )?;
+    sp_ctx.heap.release(sp_sm)?;
+    sp_ctx.heap.release(sp_lg)?;
+    assert_eq!(sp_ctx.heap.live_objects(), 0);
+    sp_rep.assert_work(WorkExpectation::Sublinear { max_ratio: 1.5 })?;
+
+    // 5. Deeply nested YAML anchors (fixed 300-B lines, `32 -> 256` depth = exact 8x bytes) MUST be O(N)!
+    let tcfg = PrecompiledLib::compile("formats/text_configs.zed")?;
+    let sym_yaml = tcfg.sym("tcfg_parse_yaml_safe")?;
+    let mut y_ctx = RtContext::new(DEFAULT_STACK_LIMIT);
+    let mk_yaml = |c: &mut RtContext, depth: usize| -> Result<OwnedWord, Box<dyn Error>> {
+        let mut s = String::with_capacity(depth * 304);
+        for i in 0..depth {
+            let line = format!("{:i$}k{i}: &a{i} # ", "");
+            s.push_str(&line);
+            for _ in line.len()..299 {
+                s.push('x');
+            }
+            s.push('\n');
+        }
+        alloc_raw(c, s.as_bytes())
+    };
+    let (y_sm, y_lg) = (mk_yaml(&mut y_ctx, 32)?, mk_yaml(&mut y_ctx, 256)?);
+    let (ya_cap, yn_cap) = (OwnedWord::int(64), OwnedWord::int(8_192));
+    let y_live = y_ctx.heap.live_objects();
+    let y_rep = check_scaling(
+        "r9_yaml_nested_anchors_32_to_256",
+        32,
+        3,
+        |sz| sz == 32,
+        |&sm| {
+            let b = if sm { &y_sm } else { &y_lg };
+            let out = tcfg
+                .jit
+                .call_by_name_owned(sym_yaml, &mut y_ctx, &[b, &ya_cap, &yn_cap])
+                .expect("yaml");
+            let tag = out.as_ref(&y_ctx.heap).map_or(0, |r| r.as_word().payload());
+            assert!(y_ctx.heap.release(out).is_ok() && y_ctx.heap.live_objects() == y_live);
+            black_box(tag)
+        },
+    )?;
+    y_ctx.heap.release(y_sm)?;
+    y_ctx.heap.release(y_lg)?;
+    assert_eq!(y_ctx.heap.live_objects(), 0);
+    assert_linear(&y_rep)?;
     Ok(())
 }
 

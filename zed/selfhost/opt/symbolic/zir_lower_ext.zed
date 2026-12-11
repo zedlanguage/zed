@@ -1,0 +1,233 @@
+//! Transcendental math catalog emission and exact small-integer power expansion for `opt.symbolic.zir_lower`.
+//!
+//! Mirrors: crates/zed-opt/src/symbolic/zir_lower.rs
+
+import intern.interner.{sym_id};
+
+import num.int.{int_to_zed};
+
+import num.rat.{rat_is_integer, rat_num};
+
+import opt.symbolic.arena.{SymArena, sym_arena_get};
+
+import opt.symbolic.arena_node.{
+  SymNode,
+  sn_const_f32,
+  sn_const_f64,
+  sn_const_int,
+  sn_const_rat,
+  sn_exp,
+  sn_log,
+  sn_sin,
+};
+
+import opt.symbolic.types.{SymRefusal, ref_invalid_zir, ref_unsupported_zir_node, refusal_is_err, refusal_ok};
+
+import span.types.{Span};
+
+import zir.ad_jvp.shared.{JvpMathCatalog, JvpMathOp, jvp_math_catalog_lookup_op, jvp_math_op_idx};
+
+import zir.arr.{get_int};
+
+import zir.builder.{ModuleBuilder, builder_begin_function, builder_set_region_results, param_spec_new};
+
+import zir.builder_emit.{builder_emit_apply, builder_emit_const, builder_emit_prim};
+
+import zir.error_show.{zir_error_show};
+
+import zir.facts.{EdgeFact, edge_fact_typed};
+
+import zir.ir_ids.{FuncId};
+
+import zir.ir_ops.{PrimOp};
+
+/// Synced `struct` `MathExternPair` mirroring Rust implementation.
+struct MathExternPair { local_fid: FuncId, target_fid: FuncId }
+
+/// Synced `struct` `MathLowerState` mirroring Rust implementation.
+struct MathLowerState { wrappers: Map(int, int), extern_map: [MathExternPair] }
+
+/// Synced `fn` `math_lower_state_new` mirroring Rust implementation.
+math_lower_state_new() -> MathLowerState = MathLowerState(wrappers: Map(), extern_map: []);
+
+/// Synced `fn` `synth_nid` mirroring Rust implementation.
+local synth_nid() -> int = 4294967295;
+
+/// Synced `fn` `emit_prim_one` mirroring Rust implementation.
+local emit_prim_one(b: ModuleBuilder, rid: int, op: PrimOp, args: [int], fact: EdgeFact, span: Span) -> (
+  ModuleBuilder,
+  int,
+  SymRefusal,
+) = match builder_emit_prim(b, rid, op, args, fact, span) {
+  #err(ze) -> (b, 0, ref_invalid_zir(zir_error_show(ze))),
+  (b1, _, vid) -> (b1, vid, refusal_ok()),
+};
+
+/// Synced `fn` `f64_bits_exact_int` mirroring Rust implementation.
+local f64_bits_exact_int(bits: int) -> #none | #some(int) {
+  sign = bitAnd(shr(bits, 63), 1);
+  exp_raw = bitAnd(shr(bits, 52), 2047);
+  frac = bitAnd(bits, 4503599627370495);
+  if exp_raw == 0 && frac == 0 { #some(0) } else if exp_raw == 2047 || exp_raw < 1023 { #none } else {
+    e = exp_raw - 1023;
+    if e < 0 || e > 53 { #none } else if e == 53 {
+      if frac == 0 {
+        mag = shl(1, 53);
+        #some(if sign == 1 then -mag else mag)
+      } else { #none }
+    } else {
+      shift = 52 - e;
+      low_mask = shl(1, shift) - 1;
+      if bitAnd(frac, low_mask) != 0 { #none } else {
+        mag = shl(1, e) + shr(frac, shift);
+        #some(if sign == 1 then -mag else mag)
+      }
+    }
+  }
+}
+
+/// Synced `fn` `f32_bits_exact_int` mirroring Rust implementation.
+local f32_bits_exact_int(bits: int) -> #none | #some(int) {
+  sign = bitAnd(shr(bits, 31), 1);
+  exp_raw = bitAnd(shr(bits, 23), 255);
+  frac = bitAnd(bits, 8388607);
+  if exp_raw == 0 && frac == 0 { #some(0) } else if exp_raw == 255 || exp_raw < 127 { #none } else {
+    e = exp_raw - 127;
+    if e < 0 || e > 24 { #none } else if e == 24 {
+      if frac == 0 {
+        mag = shl(1, 24);
+        #some(if sign == 1 then -mag else mag)
+      } else { #none }
+    } else {
+      shift = 23 - e;
+      low_mask = shl(1, shift) - 1;
+      if bitAnd(frac, low_mask) != 0 { #none } else {
+        mag = shl(1, e) + shr(frac, shift);
+        #some(if sign == 1 then -mag else mag)
+      }
+    }
+  }
+}
+
+/// Synced `fn` `exact_int_exp` mirroring Rust implementation.
+local exact_int_exp(arena: SymArena, id: int) -> #none | #some(int) = match sym_arena_get(arena, id) {
+  #none -> #none,
+  nd -> if nd.tag == sn_const_int() { #some(nd.int_val) } else if nd.tag == sn_const_rat() {
+    if rat_is_integer(nd.rat_val) then #some(int_to_zed(rat_num(nd.rat_val))) else #none
+  } else if nd.tag == sn_const_f64() { f64_bits_exact_int(nd.int_val) } else if nd.tag == sn_const_f32() {
+    f32_bits_exact_int(nd.int_val)
+  } else { #none },
+};
+
+/// Synced `fn` `emit_small_pow_mul` mirroring Rust implementation.
+local emit_small_pow_mul(b: ModuleBuilder, rid: int, base: int, exp0: int, fact: EdgeFact, span: Span) -> (
+  ModuleBuilder,
+  int,
+  SymRefusal,
+) {
+  st = loop {
+    initial .cur_b = b;
+    initial cur = base;
+    initial .acc = -1;
+    initial exp = exp0;
+    initial .err = refusal_ok();
+    while exp > 0 && !refusal_is_err(err);
+    (b1, a1, e1) = if bitAnd(exp, 1) == 1 {
+      if acc < 0 { (cur_b, cur, refusal_ok()) } else {
+        emit_prim_one(cur_b, rid, #mul, [acc, cur], fact, span)
+      }
+    } else { (cur_b, acc, refusal_ok()) };
+    next_exp = shr(exp, 1);
+    if refusal_is_err(e1) {
+      cur_b' = b1;
+      err' = e1;
+    } else if next_exp > 0 {
+      (b2, c2, e2) = emit_prim_one(b1, rid, #mul, [cur, cur], fact, span);
+      cur_b' = b2;
+      acc' = a1;
+      cur' = c2;
+      exp' = next_exp;
+      err' = e2;
+    } else {
+      cur_b' = b1;
+      acc' = a1;
+      exp' = 0;
+    };
+  };
+  (st.cur_b, if st.acc >= 0 then st.acc else base, st.err)
+}
+
+/// Synced `fn` `emit_pow_node` mirroring Rust implementation.
+emit_pow_node(
+  b: ModuleBuilder,
+  rid: int,
+  arena: SymArena,
+  lhs: int,
+  rhs: int,
+  fact: EdgeFact,
+  lowered: Map(int, int),
+  span: Span,
+) -> (ModuleBuilder, int, SymRefusal) {
+  va = lowered.get(lhs) else #notFound -> 0;
+  match exact_int_exp(arena, rhs) {
+    #some(exp) -> if exp >= 2 && exp <= 16 { emit_small_pow_mul(b, rid, va, exp, fact, span) } else {
+      match builder_emit_const(b, rid, #int(exp), edge_fact_typed(#int), span) {
+        #err(ze) -> (b, 0, ref_invalid_zir(zir_error_show(ze))),
+        (b1, _, vb_int) -> emit_prim_one(b1, rid, #pow, [va, vb_int], fact, span),
+      }
+    },
+    #none -> {
+      vb = lowered.get(rhs) else #notFound -> 0;
+      emit_prim_one(b, rid, #pow, [va, vb], fact, span)
+    },
+  }
+}
+
+/// Synced `fn` `emit_transcendental_node` mirroring Rust implementation.
+emit_transcendental_node(
+  b: ModuleBuilder,
+  rid: int,
+  nd: SymNode,
+  fact: EdgeFact,
+  lowered: Map(int, int),
+  math: JvpMathCatalog,
+  mst: MathLowerState,
+  span: Span,
+) -> (ModuleBuilder, MathLowerState, int, SymRefusal) {
+  op: JvpMathOp = if nd.tag == sn_exp() { #exp } else if nd.tag == sn_log() { #log } else if nd.tag
+    == sn_sin() { #sin } else { #cos };
+  match jvp_math_catalog_lookup_op(math, op) {
+    #none -> (
+      b,
+      mst,
+      0,
+      ref_unsupported_zir_node(synth_nid(), "transcendental symbolic leaves require R6 AD/math lowering"),
+    ),
+    #some(dst_fid) -> {
+      op_k = jvp_math_op_idx(op);
+      existing = mst.wrappers.get(op_k) else #notFound -> -1;
+      (b1, mst1, wrap_fid, werr) = if existing >= 0 { (b, mst, existing, refusal_ok()) } else {
+        match builder_begin_function(b, sym_id(4294967295 - op_k), [param_spec_new(fact)], false, span) {
+          #err(ze) -> (b, mst, 0, ref_invalid_zir(zir_error_show(ze))),
+          (ba, sfid, srid, sparams) -> match builder_set_region_results(ba, srid, [get_int(sparams, 0, 0)]) {
+            #err(ze) -> (ba, mst, 0, ref_invalid_zir(zir_error_show(ze))),
+            bb -> {
+              nm = MathLowerState(
+                wrappers: mst.wrappers.set(op_k, sfid),
+                extern_map: mst.extern_map.push(MathExternPair(local_fid: sfid, target_fid: dst_fid)),
+              );
+              (bb, nm, sfid, refusal_ok())
+            },
+          },
+        }
+      };
+      if refusal_is_err(werr) { (b1, mst1, 0, werr) } else {
+        v = lowered.get(nd.lhs) else #notFound -> 0;
+        match builder_emit_apply(b1, rid, #direct(wrap_fid), [v], [fact], span) {
+          #err(ze) -> (b1, mst1, 0, ref_invalid_zir(zir_error_show(ze))),
+          (b2, _, outs) -> (b2, mst1, get_int(outs, 0, 0), refusal_ok()),
+        }
+      }
+    },
+  }
+}

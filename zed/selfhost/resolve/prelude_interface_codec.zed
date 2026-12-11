@@ -1,0 +1,427 @@
+//! Fail-closed framed binary decoder with BLAKE3-256 integrity verification for `PreludeInterface`.
+//!
+//! Mirrors: crates/zed-resolve/src/prelude_interface_codec.rs
+
+import hash.digest.{Digest, digest_eq, digest_from_bytes, digest_len};
+
+import resolve.deps.arr.{get_int};
+
+import resolve.prelude_interface_enc.{compute_interface_integrity_digest};
+
+import resolve.prelude_interface_types.{
+  PreludeDeclInterface,
+  PreludeInterface,
+  PreludeInterfaceError,
+  PreludeUnitInterface,
+  prelude_decl_interface_empty,
+  prelude_decl_kind_from_tag,
+  prelude_interface_assemble,
+  prelude_interface_magic,
+  prelude_interface_version,
+  prelude_unit_interface_empty,
+};
+
+/// Synced `fn` `min_frame_len` mirroring Rust implementation.
+local min_frame_len() -> int = 76;
+
+/// Synced `fn` `decode_utf8_slice` mirroring Rust implementation.
+local decode_utf8_slice(bytes: [int], start: int, end: int) -> #ok(Utf8String) | #bad {
+  st = loop {
+    initial pos = start;
+    initial .out = "";
+    initial .ok = true;
+    while pos < end && ok;
+    b0 = get_int(bytes, pos, -1);
+    if b0 >= 0 && b0 <= 127 {
+      out' = out ++ from_codepoint(b0);
+      pos' = pos + 1;
+    } else if b0 >= 194 && b0 <= 223 && pos + 1 < end {
+      b1 = get_int(bytes, pos + 1, 0);
+      if bitAnd(b1, 192) != 128 {
+        ok' = false;
+      } else {
+        cp = bitOr(shl(bitAnd(b0, 31), 6), bitAnd(b1, 63));
+        out' = out ++ from_codepoint(cp);
+        pos' = pos + 2;
+      };
+    } else if b0 >= 224 && b0 <= 239 && pos + 2 < end {
+      b1 = get_int(bytes, pos + 1, 0);
+      b2 = get_int(bytes, pos + 2, 0);
+      cp = bitOr(bitOr(shl(bitAnd(b0, 15), 12), shl(bitAnd(b1, 63), 6)), bitAnd(b2, 63));
+      if bitAnd(b1, 192) != 128 || bitAnd(b2, 192) != 128 || cp < 2048 || cp >= 55296 && cp <= 57343 {
+        ok' = false;
+      } else {
+        out' = out ++ from_codepoint(cp);
+        pos' = pos + 3;
+      };
+    } else if b0 >= 240 && b0 <= 244 && pos + 3 < end {
+      b1 = get_int(bytes, pos + 1, 0);
+      b2 = get_int(bytes, pos + 2, 0);
+      b3 = get_int(bytes, pos + 3, 0);
+      cp = bitOr(
+        bitOr(shl(bitAnd(b0, 7), 18), shl(bitAnd(b1, 63), 12)),
+        bitOr(shl(bitAnd(b2, 63), 6), bitAnd(b3, 63)),
+      );
+      if bitAnd(b1, 192) != 128
+        || bitAnd(b2, 192) != 128
+        || bitAnd(b3, 192) != 128
+        || cp < 65536
+        || cp > 1114111 {
+        ok' = false;
+      } else {
+        out' = out ++ from_codepoint(cp);
+        pos' = pos + 4;
+      };
+    } else {
+      ok' = false;
+    };
+  };
+  if st.ok then #ok(st.out) else #bad
+}
+
+/// Synced `fn` `read_u16` mirroring Rust implementation.
+local read_u16(bytes: [int], pos: int, limit: int) -> #ok((int, int)) | #err(PreludeInterfaceError) = if pos
+  + 2
+  > limit { #err(#piUnexpectedEof(pos, 2)) } else {
+  v = bitOr(get_int(bytes, pos, 0), shl(get_int(bytes, pos + 1, 0), 8));
+  #ok((v, pos + 2))
+};
+
+/// Synced `fn` `read_u32` mirroring Rust implementation.
+local read_u32(bytes: [int], pos: int, limit: int) -> #ok((int, int)) | #err(PreludeInterfaceError) = if pos
+  + 4
+  > limit { #err(#piUnexpectedEof(pos, 4)) } else {
+  v = bitOr(
+    bitOr(get_int(bytes, pos, 0), shl(get_int(bytes, pos + 1, 0), 8)),
+    bitOr(shl(get_int(bytes, pos + 2, 0), 16), shl(get_int(bytes, pos + 3, 0), 24)),
+  );
+  #ok((v, pos + 4))
+};
+
+/// Synced `fn` `read_count` mirroring Rust implementation.
+local read_count(bytes: [int], pos: int, limit: int) -> #ok((int, int))
+  | #err(PreludeInterfaceError) = match read_u32(bytes, pos, limit) {
+  #err(e) -> #err(e),
+  #ok((n, p1)) -> if n > limit - p1 then #err(#piUnexpectedEof(p1, n)) else #ok((n, p1)),
+};
+
+/// Synced `fn` `read_bool` mirroring Rust implementation.
+local read_bool(bytes: [int], pos: int, limit: int, kind: Utf8String) -> #ok((bool, int))
+  | #err(PreludeInterfaceError) = if pos + 1 > limit { #err(#piUnexpectedEof(pos, 1)) } else {
+  tag = get_int(bytes, pos, -1);
+  if tag == 0 { #ok((false, pos + 1)) } else if tag == 1 { #ok((true, pos + 1)) } else {
+    #err(#piInvalidTag(kind, tag))
+  }
+};
+
+/// Synced `fn` `read_digest` mirroring Rust implementation.
+local read_digest(bytes: [int], pos: int, limit: int) -> #ok((Digest, int))
+  | #err(PreludeInterfaceError) = if pos + digest_len() > limit {
+  #err(#piUnexpectedEof(pos, digest_len()))
+} else { #ok((digest_from_bytes(bytes.slice(pos, pos + digest_len())), pos + digest_len())) };
+
+/// Synced `fn` `read_str` mirroring Rust implementation.
+local read_str(bytes: [int], pos: int, limit: int) -> #ok((Utf8String, int))
+  | #err(PreludeInterfaceError) = match read_u32(bytes, pos, limit) {
+  #err(e) -> #err(e),
+  #ok((n, p1)) -> if p1 + n > limit { #err(#piUnexpectedEof(p1, n)) } else {
+    match decode_utf8_slice(bytes, p1, p1 + n) {
+      #bad -> #err(#piInvalidUtf8(p1)),
+      #ok(s) -> #ok((s, p1 + n)),
+    }
+  },
+};
+
+/// Synced `fn` `read_str_vec` mirroring Rust implementation.
+local read_str_vec(bytes: [int], pos: int, limit: int) -> #ok(([Utf8String], int))
+  | #err(PreludeInterfaceError) = match read_count(bytes, pos, limit) {
+  #err(e) -> #err(e),
+  #ok((cnt, p1)) -> {
+    st = loop i {
+      initial .cur = p1;
+      initial .out: [Utf8String] = [];
+      initial .err: #ok | #err(PreludeInterfaceError) = #ok;
+      while i < cnt && err is #ok;
+      match read_str(bytes, cur, limit) {
+        #err(e) -> {
+          err' = #err(e);
+        },
+        #ok((s, nxt)) -> {
+          out' = out.push(s);
+          cur' = nxt;
+        },
+      };
+    };
+    match st.err { #err(e) -> #err(e), #ok -> #ok((st.out, st.cur)) }
+  },
+};
+
+/// Synced `fn` `read_unit` mirroring Rust implementation.
+local read_unit(bytes: [int], pos: int, limit: int) -> #ok((PreludeUnitInterface, int))
+  | #err(PreludeInterfaceError) = match read_str_vec(bytes, pos, limit) {
+  #err(e) -> #err(e),
+  #ok((path, p1)) -> match read_str(bytes, p1, limit) {
+    #err(e) -> #err(e),
+    #ok((dotted, p2)) -> match read_digest(bytes, p2, limit) {
+      #err(e) -> #err(e),
+      #ok((source_hash, p3)) -> match read_digest(bytes, p3, limit) {
+        #err(e) -> #err(e),
+        #ok((export_address, p4)) -> match read_str_vec(bytes, p4, limit) {
+          #err(e) -> #err(e),
+          #ok((public_values, p5)) -> match read_str_vec(bytes, p5, limit) {
+            #err(e) -> #err(e),
+            #ok((public_types, p6)) -> match read_str_vec(bytes, p6, limit) {
+              #err(e) -> #err(e),
+              #ok((public_structs, p7)) -> match read_str_vec(bytes, p7, limit) {
+                #err(e) -> #err(e),
+                #ok((unary_funcs, p8)) -> match read_str_vec(bytes, p8, limit) {
+                  #err(e) -> #err(e),
+                  #ok((local_values, p9)) -> match read_str_vec(bytes, p9, limit) {
+                    #err(e) -> #err(e),
+                    #ok((local_types, p10)) -> #ok(
+                      (
+                        PreludeUnitInterface(
+                          path:,
+                          dotted:,
+                          source_hash:,
+                          export_address:,
+                          public_values:,
+                          public_types:,
+                          public_structs:,
+                          unary_funcs:,
+                          local_values:,
+                          local_types:,
+                        ),
+                        p10,
+                      ),
+                    ),
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+    },
+  },
+};
+
+/// Synced `fn` `read_decl` mirroring Rust implementation.
+local read_decl(bytes: [int], pos: int, limit: int) -> #ok((PreludeDeclInterface, int))
+  | #err(PreludeInterfaceError) = match read_u16(bytes, pos, limit) {
+  #err(e) -> #err(e),
+  #ok((unit_idx, p1)) -> match read_str(bytes, p1, limit) {
+    #err(e) -> #err(e),
+    #ok((name, p2)) -> if p2 + 1 > limit { #err(#piUnexpectedEof(p2, 1)) } else {
+      ktag = get_int(bytes, p2, -1);
+      match prelude_decl_kind_from_tag(ktag) {
+        #none -> #err(#piInvalidTag("decl_kind", ktag)),
+        #some(kind) -> match read_bool(bytes, p2 + 1, limit, "is_local") {
+          #err(e) -> #err(e),
+          #ok((is_local, p4)) -> match read_bool(bytes, p4, limit, "is_unary") {
+            #err(e) -> #err(e),
+            #ok((is_unary, p5)) -> match read_u32(bytes, p5, limit) {
+              #err(e) -> #err(e),
+              #ok((span_start, p6)) -> match read_u32(bytes, p6, limit) {
+                #err(e) -> #err(e),
+                #ok((span_end, p7)) -> match read_count(bytes, p7, limit) {
+                  #err(e) -> #err(e),
+                  #ok((dcnt, p8)) -> {
+                    st = loop i {
+                      initial .cur = p8;
+                      initial .deps: [int] = [];
+                      initial .err: #ok | #err(PreludeInterfaceError) = #ok;
+                      while i < dcnt && err is #ok;
+                      match read_u32(bytes, cur, limit) {
+                        #err(e) -> {
+                          err' = #err(e);
+                        },
+                        #ok((d, nxt)) -> {
+                          deps' = deps.push(d);
+                          cur' = nxt;
+                        },
+                      };
+                    };
+                    match st.err {
+                      #err(e) -> #err(e),
+                      #ok -> #ok(
+                        (
+                          PreludeDeclInterface(
+                            unit_idx:,
+                            name:,
+                            kind:,
+                            is_local:,
+                            is_unary:,
+                            span_start:,
+                            span_end:,
+                            deps: st.deps,
+                          ),
+                          st.cur,
+                        ),
+                      ),
+                    }
+                  },
+                },
+              },
+            },
+          },
+        },
+      }
+    },
+  },
+};
+
+/// Synced `fn` `check_strictly_sorted` mirroring Rust implementation.
+local check_strictly_sorted(items: [Utf8String], table: Utf8String) -> #ok | #err(PreludeInterfaceError) {
+  bad = loop i {
+    initial .hit = false;
+    while i + 1 < items.len && !hit;
+    a = items[i] else #outOfBounds -> "";
+    b = items[i + 1] else #outOfBounds -> "";
+    if a >= b {
+      hit' = true;
+    };
+  }.hit;
+  if bad then #err(#piUnsortedTable(table)) else #ok
+}
+
+/// Synced `fn` `validate_decoded_tables` mirroring Rust implementation.
+local validate_decoded_tables(units: [PreludeUnitInterface], decls: [PreludeDeclInterface]) -> #ok
+  | #err(PreludeInterfaceError) {
+  u_err = loop i {
+    initial .err: #ok | #err(PreludeInterfaceError) = #ok;
+    while i < units.len && err is #ok;
+    u = units[i] else #outOfBounds -> prelude_unit_interface_empty();
+    err' = match check_strictly_sorted(u.public_values, "public_values") {
+      #err(e) -> #err(e),
+      #ok -> match check_strictly_sorted(u.public_types, "public_types") {
+        #err(e) -> #err(e),
+        #ok -> match check_strictly_sorted(u.public_structs, "public_structs") {
+          #err(e) -> #err(e),
+          #ok -> match check_strictly_sorted(u.unary_funcs, "unary_funcs") {
+            #err(e) -> #err(e),
+            #ok -> match check_strictly_sorted(u.local_values, "local_values") {
+              #err(e) -> #err(e),
+              #ok -> check_strictly_sorted(u.local_types, "local_types"),
+            },
+          },
+        },
+      },
+    };
+  }.err;
+  match u_err {
+    #err(e) -> #err(e),
+    #ok -> loop i {
+      initial .err: #ok | #err(PreludeInterfaceError) = #ok;
+      while i < decls.len && err is #ok;
+      d = decls[i] else #outOfBounds -> prelude_decl_interface_empty();
+      if d.unit_idx < 0 || d.unit_idx >= units.len {
+        err' = #err(#piInvalidIndex("unit_idx", d.unit_idx, units.len));
+      } else if d.span_start > d.span_end {
+        err' = #err(#piInvalidSpan(i, d.span_start, d.span_end));
+      } else {
+        dep_err = loop j {
+          initial .de: #ok | #err(PreludeInterfaceError) = #ok;
+          while j < d.deps.len && de is #ok;
+          dv = get_int(d.deps, j, -1);
+          if j > 0 && get_int(d.deps, j - 1, 0) >= dv {
+            de' = #err(#piUnsortedTable("deps"));
+          } else if dv < 0 || dv >= decls.len {
+            de' = #err(#piInvalidIndex("dep_idx", dv, decls.len));
+          };
+        }.de;
+        err' = dep_err;
+      };
+    }.err,
+  }
+}
+
+/// Synced `fn` `decode_interface` mirroring Rust implementation.
+decode_interface(bytes: [int]) -> #ok(PreludeInterface) | #err(PreludeInterfaceError) {
+  if bytes.len < min_frame_len() { #err(#piUnexpectedEof(bytes.len, min_frame_len())) } else {
+    magic = prelude_interface_magic();
+    magic_ok = loop i {
+      initial .ok = true;
+      while i < 8 && ok;
+      ok' = get_int(bytes, i, -1) == get_int(magic, i, -2);
+    }.ok;
+    if !magic_ok { #err(#piInvalidMagic) } else {
+      ver = bitOr(
+        bitOr(get_int(bytes, 8, 0), shl(get_int(bytes, 9, 0), 8)),
+        bitOr(shl(get_int(bytes, 10, 0), 16), shl(get_int(bytes, 11, 0), 24)),
+      );
+      if ver != prelude_interface_version() {
+        #err(#piUnsupportedVersion(ver, prelude_interface_version()))
+      } else {
+        payload_end = bytes.len - digest_len();
+        payload = bytes.slice(0, payload_end);
+        expected_tag = digest_from_bytes(bytes.slice(payload_end, bytes.len));
+        actual_tag = compute_interface_integrity_digest(payload);
+        if !digest_eq(actual_tag, expected_tag) {
+          #err(#piIntegrityMismatch(expected_tag, actual_tag))
+        } else { decode_interface_body(payload, ver) }
+      }
+    }
+  }
+}
+
+/// Synced `fn` `decode_interface_body` mirroring Rust implementation.
+local decode_interface_body(payload: [int], version: int) -> #ok(PreludeInterface)
+  | #err(PreludeInterfaceError) {
+  lim = payload.len;
+  match read_digest(payload, 12, lim) {
+    #err(e) -> #err(e),
+    #ok((content_hash, p1)) -> match read_count(payload, p1, lim) {
+      #err(e) -> #err(e),
+      #ok((u_cnt, p2)) -> {
+        ust = loop i {
+          initial .cur = p2;
+          initial .units: [PreludeUnitInterface] = [];
+          initial .err: #ok | #err(PreludeInterfaceError) = #ok;
+          while i < u_cnt && err is #ok;
+          match read_unit(payload, cur, lim) {
+            #err(e) -> {
+              err' = #err(e);
+            },
+            #ok((u, nxt)) -> {
+              units' = units.push(u);
+              cur' = nxt;
+            },
+          };
+        };
+        match ust.err {
+          #err(e) -> #err(e),
+          #ok -> match read_count(payload, ust.cur, lim) {
+            #err(e) -> #err(e),
+            #ok((d_cnt, p3)) -> {
+              dst = loop i {
+                initial .cur = p3;
+                initial .decls: [PreludeDeclInterface] = [];
+                initial .err: #ok | #err(PreludeInterfaceError) = #ok;
+                while i < d_cnt && err is #ok;
+                match read_decl(payload, cur, lim) {
+                  #err(e) -> {
+                    err' = #err(e);
+                  },
+                  #ok((d, nxt)) -> {
+                    decls' = decls.push(d);
+                    cur' = nxt;
+                  },
+                };
+              };
+              match dst.err {
+                #err(e) -> #err(e),
+                #ok -> if dst.cur != lim { #err(#piTrailingBytes(lim - dst.cur)) } else {
+                  match validate_decoded_tables(ust.units, dst.decls) {
+                    #err(e) -> #err(e),
+                    #ok -> #ok(prelude_interface_assemble(version, content_hash, ust.units, dst.decls)),
+                  }
+                },
+              }
+            },
+          },
+        }
+      },
+    },
+  }
+}

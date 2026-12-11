@@ -183,6 +183,33 @@ local oze_vec_in_range(xs: [f64], frac_bits: int[0..=30]) -> bool {
   }
 }
 
+/// Verifies that the exact dot-product magnitude fits strictly inside `(-P/2, P/2]` (no CRT wrap).
+local oze_crt_range_ok(ma: [int], mb: [int], moduli: [int]) -> bool {
+  prod = loop j {
+    initial .p = 1;
+    initial .ok = moduli.len > 0;
+    while j < moduli.len && ok;
+    mj = oze_get_i(moduli, j, 0);
+    if mj < 2 {
+      ok' = false;
+    } else {
+      p' = p * mj;
+    };
+  };
+  if !prod.ok { false } else {
+    bound = loop k {
+      initial .s = 0;
+      while k < ma.len;
+      va = oze_get_i(ma, k, 0);
+      vb = oze_get_i(mb, k, 0);
+      aa = if va < 0 then -va else va;
+      ab = if vb < 0 then -vb else vb;
+      s' = s + aa * ab;
+    }.s;
+    2 * bound < prod.p
+  }
+}
+
 /// Cert-gated Ozaki II `f64` dot product (`use_karatsuba_fp8=false` INT8, `true` 2-limb FP8).
 oze_certified_fp64_dot(
   a: [f64],
@@ -200,9 +227,11 @@ oze_certified_fp64_dot(
   } else {
     ma = oze_split_f64_scaled(a, 20);
     mb = oze_split_f64_scaled(b, 20);
-    exact = if use_karatsuba_fp8 { oze_dot_fp8_karatsuba_crt(ma, mb, moduli, invs) } else {
-      oze_dot_int8_crt(ma, mb, moduli, invs)
-    };
-    match exact { #invalidTableShape -> #invalidTableShape, raw -> oze_int_to_f64(raw) * oze_pow2_f64(-40) }
+    if !oze_crt_range_ok(ma, mb, moduli) { #invalidTableShape } else {
+      exact = if use_karatsuba_fp8 { oze_dot_fp8_karatsuba_crt(ma, mb, moduli, invs) } else {
+        oze_dot_int8_crt(ma, mb, moduli, invs)
+      };
+      match exact { #invalidTableShape -> #invalidTableShape, raw -> oze_int_to_f64(raw) * oze_pow2_f64(-40) }
+    }
   }
 }

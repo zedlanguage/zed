@@ -399,7 +399,14 @@ rebuild_module_into_builder(src: ZirModule, aliases: Map(int, int), dead_nodes: 
     cb' = bf.builder;
     wl' = wl.push(CopyJob(orig_rid: fd.body, dst_rid: bf.body_region, dst_params: bf.params));
   };
-  b0 = match src.entry { #none -> seeded.cb, #some(ef) -> ad_builder_set_entry(seeded.cb, ef) };
+  b_entry = match src.entry { #none -> seeded.cb, #some(ef) -> ad_builder_set_entry(seeded.cb, ef) };
+  m_tags = b_entry.inner.module with {
+    intrinsics = src.intrinsics,
+    cryptosafe_funcs = src.cryptosafe_funcs,
+    cpu_tiers = src.cpu_tiers,
+    tier_variants = src.tier_variants,
+  };
+  b0 = b_entry with { inner = b_entry.inner with { module = m_tags } };
   empty_jobs: [CopyJob] = [];
   def_job = CopyJob(orig_rid: -1, dst_rid: -1, dst_params: []);
   loop {

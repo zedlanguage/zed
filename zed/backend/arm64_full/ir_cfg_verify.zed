@@ -1,0 +1,348 @@
+//! Opcode register/type-class verification, `IR_BLOCK_PARAM` bijection, SSA dominance enforcement, and
+//! dominator-tree `@cryptosafe` path-sensitive wipe checking for `arm64_full` (`PortCaps = []`).
+
+import ir_cfg_dom.{CfgDomInfo, build_cfg_dom, dom_inst};
+
+import isa_tiers.{fill_i, gi, set_i};
+
+import phi_moves.{ir_op_uses_mask};
+
+/// Re-exports `build_cfg_dom` for callers importing `ir_cfg_verify`.
+build_cfg_dom_info(
+  nb: int,
+  ops: [int],
+  blk: [int],
+  a0: [int],
+  a1: [int],
+  a2: [int],
+  imm: [int],
+  switch_targets: [int],
+) -> CfgDomInfo = build_cfg_dom(nb, ops, blk, a0, a1, a2, imm, switch_targets);
+
+/// Returns `true` iff vreg type [vt] is an integer/pointer GPR type (`0` or `2`).
+local is_gpr_vt(vt: int) -> bool = vt == 0 || vt == 2;
+
+/// Returns `true` iff vreg [u] belongs to the FP `D`-register bank (`vty == 1`).
+local is_fp_vreg(vty: [int], u: int) -> bool = gi(vty, u, -1) == 1;
+
+/// Returns `true` iff vreg [u] belongs to the GPR bank (`vty == 0 || vty == 2`).
+local is_gpr_vreg(vty: [int], u: int) -> bool = is_gpr_vt(gi(vty, u, -1));
+
+/// Validates exact declared result `vty[i]` for IR opcode `(op, im)` (`0..=50`).
+local op_result_vty_ok(op: int, im: int, vt: int) -> bool {
+  if op == 37 || op == 42 || op == 43 || op >= 47 { vt == -1 } else if op == 44 {
+    if im == 0 || im == 1 then vt == -1 else is_gpr_vt(vt)
+  } else if op == 45 { vt == 3 } else if op == 1 || op == 3 || op >= 22 && op <= 28 || op == 31 || op == 33 {
+    vt == 1
+  } else if op == 4 || op == 39 { vt >= 0 && vt <= 2 } else if op == 40 || op == 41 {
+    vt >= 0 && vt <= 3
+  } else if op >= 16 && op <= 20 || op == 29 || op == 30 || op == 32 || op == 34 || op == 35 || op == 46 {
+    vt == 0
+  } else { is_gpr_vt(vt) }
+}
+
+/// Validates exact operand GPR-vs-FP register-bank compatibility for instruction `(op, im, u0, u1, u2)`.
+local op_operand_banks_ok(vty: [int], op: int, im: int, u0: int, u1: int, u2: int) -> bool {
+  if op >= 5 && op <= 20 || op == 36 || op == 37 || op == 38 || op == 45 || op == 46 {
+    (n0, n1, _) = ir_op_uses_mask(op, im);
+    (!n0 || is_gpr_vreg(vty, u0)) && (!n1 || is_gpr_vreg(vty, u1))
+  } else if op == 21 { is_gpr_vreg(vty, u0) && is_gpr_vreg(vty, u1) && is_gpr_vreg(vty, u2) } else if op >= 22
+    && op <= 30 {
+    (n0, n1, n2) = ir_op_uses_mask(op, im);
+    (!n0 || is_fp_vreg(vty, u0)) && (!n1 || is_fp_vreg(vty, u1)) && (!n2 || is_fp_vreg(vty, u2))
+  } else if op == 31 || op == 33 { is_gpr_vreg(vty, u0) } else if op == 32 || op == 34 {
+    is_fp_vreg(vty, u0)
+  } else if op == 35 { is_gpr_vreg(vty, u0) && (im < 4 || is_gpr_vreg(vty, u1)) } else if op == 41
+    || op == 43
+    || op == 48
+    || op == 49 { is_gpr_vreg(vty, u0) } else if op == 44 {
+    is_gpr_vreg(vty, u0) && (im != 3 || is_gpr_vreg(vty, u1))
+  } else if op == 50 {
+    vt0 = gi(vty, u0, -1);
+    vt0 >= 0 && vt0 <= 3 && (u1 < 0 || vt0 == 3 && is_gpr_vreg(vty, u1))
+  } else { true }
+}
+
+/// Checks exact `IR_BLOCK_PARAM` count bijection, type-bank parity, and source dominance on one CFG edge.
+local check_phi_bijection(
+  vty: [int],
+  blk: [int],
+  cd: CfgDomInfo,
+  cur_b: int,
+  term_i: int,
+  tgt_b: int,
+  eid: int,
+  edge_start: [int],
+  edge_len: [int],
+  edge_dsts: [int],
+  edge_srcs: [int],
+) -> bool {
+  need = gi(cd.bp_cnt, tgt_b, -1);
+  if need < 0 { false } else if need == 0 { eid == -1 || eid >= 0 && gi(edge_len, eid, -1) == 0 } else if eid
+    < 0
+    || eid >= edge_start.len
+    || gi(edge_len, eid, -1) != need { false } else {
+    st = gi(edge_start, eid, 0);
+    loop k {
+      initial .ok = true;
+      while k < need && ok;
+      dv = gi(edge_dsts, st + k, -1);
+      sv = gi(edge_srcs, st + k, -1);
+      d_fp = is_fp_vreg(vty, dv);
+      s_vt = gi(vty, sv, -1);
+      s_fp = s_vt == 1;
+      if s_vt < 0 || s_vt == 3 || d_fp != s_fp || !dom_inst(blk, cd.tin, cd.tout, sv, term_i, cur_b) {
+        ok' = false;
+      };
+    }.ok
+  }
+}
+
+/// Checks exact operand dominance, opcode result `vty`, register banks, and phi/switch edge bijections.
+verify_ssa_types_and_dom(
+  ops: [int],
+  vty: [int],
+  blk: [int],
+  a0: [int],
+  a1: [int],
+  a2: [int],
+  imm: [int],
+  aux: [int],
+  is_secret: [int],
+  call_args: [int],
+  edge_start: [int],
+  edge_len: [int],
+  edge_dsts: [int],
+  edge_srcs: [int],
+  switch_targets: [int],
+  cd: CfgDomInfo,
+) -> bool {
+  n = ops.len;
+  loop i {
+    initial .ok = true;
+    while i < n && ok;
+    op = gi(ops, i, -1);
+    vt = gi(vty, i, -2);
+    ub = gi(blk, i, -1);
+    u0 = gi(a0, i, -1);
+    u1 = gi(a1, i, -1);
+    u2 = gi(a2, i, -1);
+    im = gi(imm, i, 0);
+    ax = gi(aux, i, -1);
+    sec = gi(is_secret, i, -1);
+    (n0, n1, n2) = ir_op_uses_mask(op, im);
+    d_ok = (!n0 || dom_inst(blk, cd.tin, cd.tout, u0, i, ub))
+      && (!n1 || dom_inst(blk, cd.tin, cd.tout, u1, i, ub))
+      && (!n2 || dom_inst(blk, cd.tin, cd.tout, u2, i, ub))
+      && (op != 50 || u1 < 0 || dom_inst(blk, cd.tin, cd.tout, u1, i, ub));
+    ca_ok = if op == 40 || op == 41 || op == 42 || op == 43 {
+      loop k {
+        initial .cok = true;
+        while k < u1 && cok;
+        av = gi(call_args, u2 + k, -1);
+        if av < 0 || av >= n || !dom_inst(blk, cd.tin, cd.tout, av, i, ub) || gi(vty, av, -1) == 3 {
+          cok' = false;
+        };
+      }.cok
+    } else { true };
+    e_ok = if op == 47 {
+      check_phi_bijection(vty, blk, cd, ub, i, u0, im, edge_start, edge_len, edge_dsts, edge_srcs)
+    } else if op == 48 {
+      check_phi_bijection(vty, blk, cd, ub, i, u1, im, edge_start, edge_len, edge_dsts, edge_srcs)
+        && check_phi_bijection(vty, blk, cd, ub, i, u2, ax, edge_start, edge_len, edge_dsts, edge_srcs)
+    } else if op == 49 {
+      gi(cd.bp_cnt, u1, -1) == 0
+        && loop k {
+          initial .sok = true;
+          while k < im && sok;
+          if gi(cd.bp_cnt, gi(switch_targets, u2 + k, -1), -1) != 0 {
+            sok' = false;
+          };
+        }.sok
+    } else { true };
+    if sec != 0 && sec != 1
+      || !op_result_vty_ok(op, im, vt)
+      || !d_ok
+      || !op_operand_banks_ok(vty, op, im, u0, u1, u2)
+      || !ca_ok
+      || !e_ok {
+      ok' = false;
+    };
+  }.ok
+}
+
+/// Checks scalar `@cryptosafe` violation predicates for one IR instruction `(op, im, u0, u1, u2)`.
+local cs_inst_violates(
+  op: int,
+  im: int,
+  u0: int,
+  u1: int,
+  u2: int,
+  call_args: [int],
+  taint: [int],
+  wp: [int],
+  pend: int,
+  u0_t: int,
+  u0_unw: bool,
+) -> bool {
+  (n0, n1, n2) = ir_op_uses_mask(op, im);
+  t0 = if n0 && u0 >= 0 then gi(taint, u0, 0) else 0;
+  t1 = if n1 && u1 >= 0 then gi(taint, u1, 0) else 0;
+  t2 = if n2 && u2 >= 0 then gi(taint, u2, 0) else 0;
+  arg_t = bitOr(t0, bitOr(t1, t2));
+  uaw = op != 46
+    && (n0 && u0 >= 0 && gi(wp, u0, 0) != 0
+      || n1 && u1 >= 0 && gi(wp, u1, 0) != 0
+      || n2 && u2 >= 0 && gi(wp, u2, 0) != 0);
+  c_sec = if op == 40 || op == 42 {
+    loop k {
+      initial .s = false;
+      while k < u1 && !s;
+      av = gi(call_args, u2 + k, -1);
+      if gi(taint, av, 0) != 0 || gi(wp, av, 0) != 0 {
+        s' = true;
+      };
+    }.s
+  } else { false };
+  ret_excl = if op == 50 && u0_unw then 1 else 0;
+  uaw
+    || (op == 12 || op == 13 || op == 14) && t1 != 0
+    || op == 8
+    || op == 41
+    || op == 43
+    || op == 49
+    || op == 1
+    || op == 3
+    || op >= 22 && op <= 34
+    || op == 48 && u0_t != 0
+    || (op == 36 || op == 37 || op == 38 || op == 44) && arg_t != 0
+    || (op == 40 || op == 42) && c_sec
+    || op == 46 && u0_t == 0
+    || op == 50 && pend - ret_excl != 0
+    || op == 42 && pend != 0
+}
+
+/// Evaluates one block [b] during the dominator-tree `@cryptosafe` wipe walk, pushing undo records.
+local step_cs_dom_blk(
+  ops: [int],
+  a0: [int],
+  a1: [int],
+  a2: [int],
+  imm: [int],
+  call_args: [int],
+  taint: [int],
+  cd: CfgDomInfo,
+  b: int,
+  wiped: [int],
+  pending: int,
+  undo_v: [int],
+  utop: int,
+) -> { ok: bool, wp: [int], pend: int, uv: [int], ut: int } {
+  bs = gi(cd.blk_start, b, 0);
+  be = gi(cd.blk_end, b, -1);
+  n = ops.len;
+  loop {
+    initial i = bs;
+    initial .ok = true;
+    initial .wp = wiped;
+    initial .pend = pending;
+    initial .uv = undo_v;
+    initial .ut = utop;
+    while i <= be && ok;
+    op = gi(ops, i, 0);
+    im = gi(imm, i, 0);
+    u0 = gi(a0, i, -1);
+    u1 = gi(a1, i, -1);
+    u2 = gi(a2, i, -1);
+    u0_t = if u0 >= 0 && u0 < n then gi(taint, u0, 0) else 0;
+    u0_unw = u0 >= 0 && u0 < n && u0_t != 0 && gi(wp, u0, 0) == 0;
+    wipe_new = op == 46 && u0_unw;
+    if cs_inst_violates(op, im, u0, u1, u2, call_args, taint, wp, pend, u0_t, u0_unw) {
+      ok' = false;
+    } else {
+      prod = !(op == 37 || op == 42 || op == 43 || op >= 47 || op == 44 && (im == 0 || im == 1));
+      pend' = pend + (if gi(taint, i, 0) != 0 && prod then 1 else 0) - (if wipe_new then 1 else 0);
+      if wipe_new {
+        wp' = set_i(wp, u0, 1);
+        uv' = if ut < uv.len then set_i(uv, ut, u0) else uv.push(u0);
+        ut' = ut + 1;
+      };
+    };
+    i' = i + 1;
+  }
+}
+
+/// Verifies `@cryptosafe` rules and path-sensitive secret zeroization across the dominator tree (`O(N + B)`).
+verify_cryptosafe_cfg(
+  ops: [int],
+  a0: [int],
+  a1: [int],
+  a2: [int],
+  imm: [int],
+  call_args: [int],
+  taint: [int],
+  cd: CfgDomInfo,
+) -> bool {
+  n = ops.len;
+  e: [int] = [];
+  st0 = step_cs_dom_blk(ops, a0, a1, a2, imm, call_args, taint, cd, 0, fill_i(n, 0), 0, e, 0);
+  if !st0.ok { false } else {
+    loop {
+      initial .ok = true;
+      initial wp = st0.wp;
+      initial uv = st0.uv;
+      initial ut = st0.ut;
+      initial st_c = [gi(cd.dom_head, 0, -1)];
+      initial st_p = [st0.pend];
+      initial st_u = [0];
+      initial top = 1;
+      while top > 0 && ok;
+      ch = gi(st_c, top - 1, -1);
+      if ch < 0 {
+        ulim = gi(st_u, top - 1, 0);
+        un = loop {
+          initial .w = wp;
+          initial .t = ut;
+          while t > ulim;
+          v = gi(uv, t - 1, 0);
+          w' = set_i(w, v, 0);
+          t' = t - 1;
+        };
+        wp' = un.w;
+        ut' = un.t;
+        top' = top - 1;
+      } else {
+        sc1 = set_i(st_c, top - 1, gi(cd.dom_next, ch, -1));
+        u_mark = ut;
+        sub = step_cs_dom_blk(
+          ops,
+          a0,
+          a1,
+          a2,
+          imm,
+          call_args,
+          taint,
+          cd,
+          ch,
+          wp,
+          gi(st_p, top - 1, 0),
+          uv,
+          ut,
+        );
+        if !sub.ok {
+          ok' = false;
+        } else {
+          wp' = sub.wp;
+          uv' = sub.uv;
+          ut' = sub.ut;
+          st_c' = if top < sc1.len then set_i(sc1, top, gi(cd.dom_head, ch, -1)) else sc1.push(
+            gi(cd.dom_head, ch, -1),
+          );
+          st_p' = if top < st_p.len then set_i(st_p, top, sub.pend) else st_p.push(sub.pend);
+          st_u' = if top < st_u.len then set_i(st_u, top, u_mark) else st_u.push(u_mark);
+          top' = top + 1;
+        };
+      };
+    }.ok
+  }
+}

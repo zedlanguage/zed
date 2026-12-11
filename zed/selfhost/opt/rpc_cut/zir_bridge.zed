@@ -188,7 +188,7 @@ build_rpc_graph_from_zir(
         g,
         "v" ++ int_to_dec_str(raw),
         auth,
-        secret_values.contains(raw),
+        secret_values.contains(raw) || module.cryptosafe_funcs.len > 0,
         cap_bearing,
       );
       g' = added.graph;

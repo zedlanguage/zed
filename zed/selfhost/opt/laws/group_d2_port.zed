@@ -10,7 +10,7 @@ import opt.laws.clone.{node_span};
 
 import opt.laws.guards.{debug_filter_allows};
 
-import opt.laws.index.{ModuleIndex};
+import opt.laws.index.{ModuleIndex, idx_is_single_use};
 
 import opt.laws.index_batch.{
   RewriteBatch,
@@ -148,7 +148,10 @@ local try_commute_port_pair(
   if !allowed { (m, batch, false) } else {
     (permitted, policy, linear) = check_port_commutation(m, idx, config, n1, pair.p1, n2, pair.p2, in_theta);
     lin_ok = match linear { #some(lw) -> batch_can_accept_linear(batch, lw), #none -> true };
+    s1 = port_state_output_index(pair.op1);
+    threaded = pair.p1.raw == pair.p2.raw && get_int(pair.in2, 0, -1) == get_int(pair.out1, s1, -2);
     blocked = !permitted
+      || threaded && !idx_is_single_use(idx, get_int(pair.out1, s1, -1))
       || has_non_state_data_dep(pair)
       || !is_out_of_canonical_order(m, idx, n1, n2, pair, policy)
       || !lin_ok;
@@ -177,16 +180,21 @@ local extract_port_pair(m: ZirModule, n1: int, n2: int) -> PortPairInfo = if n1 
       (#portCall(p1, op1), #portCall(p2, op2)) -> {
         in1 = node_inputs_arr(m, n1);
         in2 = node_inputs_arr(m, n2);
+        out1 = node_outputs_arr(m, n1);
+        out2 = node_outputs_arr(m, n2);
         PortPairInfo(
-          ok: in1.len > 0 && in2.len > 0,
+          ok: in1.len > 0
+            && in2.len > 0
+            && out1.len > port_state_output_index(op1)
+            && out2.len > port_state_output_index(op2),
           p1:,
           op1:,
           p2:,
           op2:,
           in1:,
           in2:,
-          out1: node_outputs_arr(m, n1),
-          out2: node_outputs_arr(m, n2),
+          out1:,
+          out2:,
           sp1: node_span(m, n1),
           sp2: node_span(m, n2),
         )

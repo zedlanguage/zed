@@ -220,7 +220,7 @@ gj_groupby_agg(k1: Vec(int), k2: Vec(int), kvalid: Vec(int), fv: Vec(f64), fvali
                 local x = gj_gf(fv, row, 0.0);
                 local ok = gj_gi(fvalid, row, 0) != 0 && !(x != x);
                 local t = if ok { sum + x } else { sum };
-                local d = if !ok { 0.0 } else if gj_abs_f(sum) >= gj_abs_f(x) { (sum - t) + x } else { (x - t) + sum };
+                local d = if !ok || (t - t) != 0.0 { 0.0 } else if gj_abs_f(sum) >= gj_abs_f(x) { (sum - t) + x } else { (x - t) + sum };
                 vals' = if ok { vals.push(x) } else { vals };
                 sum' = t;
                 comp' = comp + d;
@@ -235,7 +235,7 @@ gj_groupby_agg(k1: Vec(int), k2: Vec(int), kvalid: Vec(int), fv: Vec(f64), fvali
                 local diff = gj_gf(run.vals, k, 0.0) - mn;
                 local sq = diff * diff;
                 local t = s2 + sq;
-                c2' = c2 + (if gj_abs_f(s2) >= gj_abs_f(sq) { (s2 - t) + sq } else { (sq - t) + s2 });
+                c2' = c2 + (if (t - t) != 0.0 { 0.0 } else if gj_abs_f(s2) >= gj_abs_f(sq) { (s2 - t) + sq } else { (sq - t) + s2 });
                 s2' = t;
             };
             local vr = if cnt > 1 { (ss.s2 + ss.c2) / gj_int_to_f64(cnt - 1) } else { 0.0 };
@@ -376,28 +376,32 @@ gj_merge(
     }
 }
 
-// --- 3. Schema-Reconciled Vertical (`axis=0`) & Horizontal (`axis=1`) `concat` ---
+// --- 3. Schema-Reconciled Vertical (`axis=0`) & Horizontal (`axis=1`) `concat` (O(C log C)) ---
 
-local gj_find_col(names: Vec(int), target: int) -> int =
-    loop i { initial pos = -1; while i < names.len && pos < 0; pos' = if gj_gi(names, i, -1) == target { i } else { -1 }; }.pos;
-
-local gj_has_dup_col(names: Vec(int)) -> bool =
-    loop i {
-        initial bad = false; while i < names.len && !bad;
+local gj_index_cols(names: Vec(int)) -> (Map(int, int), bool) {
+    local lp = loop i {
+        initial m: Map(int, int) = Map(); initial dup = false;
+        while i < names.len && !dup;
         local nm = gj_gi(names, i, -1);
-        bad' = loop j { initial d = false; while j < i && !d; d' = gj_gi(names, j, -1) == nm; }.d;
-    }.bad;
+        local seen = m.contains(nm);
+        dup' = seen;
+        m' = if seen { m } else { m.set(nm, i) };
+    };
+    (lp.m, lp.dup)
+}
 
-/// Plans vertical (`axis=0`, inner/outer) or horizontal (`axis=1`) concat (`status`: `0=ok, -1=shape,
-/// -2=dup col, -3=dtype conflict`; `-1` in `left_src`/`right_src` marks null-filled columns).
+/// Plans vertical (`axis=0`, inner/outer) or horizontal (`axis=1`) concat in O(C log C) (`status`:
+/// `0=ok, -1=shape, -2=dup col, -3=dtype conflict`; `-1` in `left_src`/`right_src` = null-filled).
 gj_concat_schema(
     l_names: Vec(int), l_dtypes: Vec(int), l_rows: int,
     r_names: Vec(int), r_dtypes: Vec(int), r_rows: int,
     axis: int, outer_mode: bool,
 ) -> GjConcatPlan {
+    local l_idx = gj_index_cols(l_names);
+    local r_idx = gj_index_cols(r_names);
     if l_names.len != l_dtypes.len || r_names.len != r_dtypes.len || l_rows < 0 || r_rows < 0 || (axis != 0 && axis != 1) {
         GjConcatPlan(status: -1, axis: axis, out_rows: 0, out_cols: 0, col_names: [], col_dtypes: [], left_src: [], right_src: [])
-    } else if gj_has_dup_col(l_names) || gj_has_dup_col(r_names) {
+    } else if l_idx[1] || r_idx[1] {
         GjConcatPlan(status: -2, axis: axis, out_rows: 0, out_cols: 0, col_names: [], col_dtypes: [], left_src: [], right_src: [])
     } else if axis == 1 {
         if l_rows != r_rows {
@@ -407,9 +411,9 @@ gj_concat_schema(
                 initial ok = 1; initial ns = l_names; initial dts = l_dtypes;
                 initial ls = loop k { initial o: Vec(int) = []; while k < l_names.len; o' = o.push(k); }.o;
                 initial rs = loop k { initial o: Vec(int) = []; while k < l_names.len; o' = o.push(-1); }.o;
-                while i < r_names.len;
+                while i < r_names.len && ok != 0;
                 local rn = gj_gi(r_names, i, -1);
-                ok' = if ok == 0 || gj_find_col(ns, rn) >= 0 { 0 } else { 1 };
+                ok' = if l_idx[0].contains(rn) { 0 } else { 1 };
                 ns' = ns.push(rn); dts' = dts.push(gj_gi(r_dtypes, i, 0)); ls' = ls.push(-1); rs' = rs.push(i);
             };
             if chk.ok == 0 {
@@ -421,17 +425,18 @@ gj_concat_schema(
     } else {
         local p1 = loop i {
             initial ok = 1; initial ns: Vec(int) = []; initial dts: Vec(int) = []; initial ls: Vec(int) = []; initial rs: Vec(int) = [];
-            while i < l_names.len;
-            local ln = gj_gi(l_names, i, -1); local ldt = gj_gi(l_dtypes, i, 0); local rp = gj_find_col(r_names, ln);
+            while i < l_names.len && ok != 0;
+            local ln = gj_gi(l_names, i, -1); local ldt = gj_gi(l_dtypes, i, 0);
+            local rp = r_idx[0][ln] else #notFound -> -1;
             local keep = outer_mode || rp >= 0;
-            ok' = if ok == 0 || (rp >= 0 && gj_gi(r_dtypes, rp, -1) != ldt) { 0 } else { 1 };
+            ok' = if rp >= 0 && gj_gi(r_dtypes, rp, -1) != ldt { 0 } else { 1 };
             ns' = if keep { ns.push(ln) } else { ns }; dts' = if keep { dts.push(ldt) } else { dts };
             ls' = if keep { ls.push(i) } else { ls }; rs' = if keep { rs.push(rp) } else { rs };
         };
         local p2 = loop i {
             initial ns = p1.ns; initial dts = p1.dts; initial ls = p1.ls; initial rs = p1.rs;
-            while outer_mode && i < r_names.len;
-            local rn = gj_gi(r_names, i, -1); local seen = gj_find_col(l_names, rn) >= 0;
+            while outer_mode && p1.ok != 0 && i < r_names.len;
+            local rn = gj_gi(r_names, i, -1); local seen = l_idx[0].contains(rn);
             ns' = if seen { ns } else { ns.push(rn) }; dts' = if seen { dts } else { dts.push(gj_gi(r_dtypes, i, 0)) };
             ls' = if seen { ls } else { ls.push(-1) }; rs' = if seen { rs } else { rs.push(i) };
         };

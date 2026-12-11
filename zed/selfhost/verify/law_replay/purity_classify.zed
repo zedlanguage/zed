@@ -258,7 +258,7 @@ local classify_prim_upper(op: PrimOpUpper) -> PrimPurityClass = match op {
   #strTrim -> #pureTotal,
 };
 
-/// Exhaustively classifies all 108 live [PrimOp] variants (lower 50 inline, upper 58 via
+/// Exhaustively classifies all 122 live [PrimOp] variants (lower 64 inline, upper 58 via
 /// [classify_prim_upper]).
 local classify_prim_purity(op: PrimOp) -> PrimPurityClass = match op {
   #add -> #pureTotal,
@@ -311,6 +311,20 @@ local classify_prim_purity(op: PrimOp) -> PrimPurityClass = match op {
   #mapContains -> #pureTotal,
   #mapKeys -> #pureTotal,
   #mapValues -> #pureTotal,
+  #codecApply -> #impureFailable,
+  #parFold -> #impureFailable,
+  #dbspApply -> #impureFailable,
+  #collPatch -> #impureFailable,
+  #keypathShow -> #pureTotal,
+  #keypathOrigin -> #pureTotal,
+  #keypathOriginShow -> #pureTotal,
+  #keypathShard -> #pureTotal,
+  #keypathEntries -> #impureFailable,
+  #rtCompile -> #impureFailable,
+  #grammarParse -> #impureFailable,
+  #grammarSerialize -> #impureFailable,
+  #grammarParseRecover -> #impureFailable,
+  #storeOp -> #impureFailable,
   hi -> classify_prim_upper(hi),
 };
 

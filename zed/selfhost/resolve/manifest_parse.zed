@@ -220,6 +220,7 @@ parse_libraries_str(input: Utf8String, span: Span) -> #libsOk([LibraryEntry]) | 
   raw_entries = str_split_byte(input, 59);
   res = loop i {
     initial .entries: [LibraryEntry] = [];
+    initial seen_libs: Set(Utf8String) = Set();
     initial .has_err = false;
     initial .msg = "";
     while i < raw_entries.len && !has_err;
@@ -239,7 +240,11 @@ parse_libraries_str(input: Utf8String, span: Span) -> #libsOk([LibraryEntry]) | 
           } else if lib_name == "c" {
             has_err' = true;
             msg' = "library name `c` is reserved for the target C runtime";
+          } else if seen_libs.contains(lib_name) {
+            has_err' = true;
+            msg' = "duplicate library `" ++ lib_name ++ "`";
           } else {
+            seen_libs' = seen_libs.insert(lib_name);
             pairs = str_split_byte(rhs, 44);
             tp = loop j {
               initial .targets: Map(Utf8String, Utf8String) = Map();

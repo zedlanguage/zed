@@ -107,7 +107,11 @@ match_trmc_stage_at(
         s1 = st1_opt.val;
         ctor_ins = rf_node_inputs(m, s2.trmc.ctor_node);
         s2_new_hd = get_int(ctor_ins, 0, -1);
+        self_capture_conflict = st1_fid == s2_fid
+          && s2.base_extra_params.len > 0
+          && rf_node_inputs(m, s2.trmc.gamma_node).len == 1;
         pre_ok = get_int(idx.use_counts, mid_val, 0) == 1
+          && !self_capture_conflict
           && pnd.region == caller_region
           && sym_id_eq(s1.nil_tag, s2.trmc.nil_tag)
           && !(opt_effect_eq(s1.effect, #mayFailPure) && opt_effect_eq(s2.trmc.effect, #mayFailPure))

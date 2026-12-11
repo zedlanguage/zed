@@ -6,6 +6,8 @@
 
 import ds.id.{fill_ints, set_int};
 
+import opt.laws.boundary_repr.{build_boundary_repr_reqs};
+
 import opt.laws.op_mask.{
   classify_node_mask,
   default_keypath,
@@ -58,6 +60,7 @@ struct ModuleIndex {
   value_const: [int],
   region_parent: [int],
   op_mask: int,
+  boundary_reqs: [int],
   purity: PurityCache,
 }
 
@@ -177,6 +180,7 @@ module_index_build(m: ZirModule) -> ModuleIndex {
       rm' = set_int(rm, info.node, ri);
     };
   }.rm;
+  boundary_reqs = build_boundary_repr_reqs(m);
   purity = purity_cache_build(m, vp_vc.vp, vp_vc.vc, remap_by_node);
   ModuleIndex(
     value_producer: vp_vc.vp,
@@ -186,6 +190,7 @@ module_index_build(m: ZirModule) -> ModuleIndex {
     value_const: vp_vc.vc,
     region_parent: reg_scan.rp,
     op_mask: reg_scan.mask,
+    boundary_reqs:,
     purity:,
   )
 }

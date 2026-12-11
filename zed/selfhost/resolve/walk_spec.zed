@@ -4,6 +4,8 @@
 //! `step_interface_decl`, `step_law_decl`, `step_proof_decl`). Export hashing and capability-scan helpers
 //! from `walk_spec.rs` are owned by sibling modules.
 
+import resolve.deps.ast.{AstInheritedIfaceField, ast_interface_imported_field_bindings};
+
 import resolve.deps.ast_decl.{AstDecl, AstIfaceField, AstInterfaceMember, AstStructFieldImport};
 
 import resolve.deps.ast_ops.{AstParam, AstTypeArg, AstTypeParamDecl};
@@ -103,11 +105,26 @@ local push_iface_members(ctx: WalkCtx, members: [AstInterfaceMember], work: [Wor
     w' = match m { #ifLaw(lw) -> push_law_scope(lw.params, lw.body, -1, lw.span, w), _ -> w };
     idx' = ni;
   }.w;
+  // Schedule inherited interface fields on the LIFO stack above laws, below direct fields.
+  inherited = ast_interface_imported_field_bindings(ctx.arena, members);
+  def_inh = AstInheritedIfaceField(name: SymId(raw: 0), ty: -1, span: span_synthetic());
+  w1b = loop {
+    initial idx = inherited.len;
+    initial .w: [Work] = w1;
+    while idx > 0;
+    ni = idx - 1;
+    inf = inherited[ni] else #outOfBounds -> def_inh;
+    w' = wpush(
+      w,
+      #workBindLocal(WorkBindLocal(target: #bindName(inf.name), span: inf.span, must_read: false)),
+    );
+    idx' = ni;
+  }.w;
   // Schedule required fields and inherited interface imports.
   res = loop {
     initial idx = members.len;
     initial .cur = ctx;
-    initial .w: [Work] = w1;
+    initial .w: [Work] = w1b;
     while idx > 0;
     ni = idx - 1;
     m: AstInterfaceMember = members[ni] else #outOfBounds -> dummy_iface_member();

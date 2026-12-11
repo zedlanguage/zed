@@ -59,7 +59,7 @@ import opt.egraph.node_limits.{eg_err_is_ok};
 
 import opt.egraph.node_ops.{enode_canonicalize_imm, enode_eq};
 
-import ds.id.{fill_bools, fill_ints, set_bool, set_int};
+import ds.id.{fill_ints, set_int};
 
 import ds.union_find.{uf_find_immutable};
 
@@ -400,28 +400,31 @@ local align_ac_extracted_pairs(eg: EGraph, raw_args: [int], ext_children: [int],
   [int],
   CertEmitError,
 ) {
+  // Build O(n) forward-star stacks indexed by canonical leader in reverse so pops yield ascending order.
+  idx_st = loop rev {
+    initial .head: Map(int, int) = Map();
+    initial .nxt = fill_ints(ext_children.len, -1);
+    while rev < ext_children.len;
+    j = ext_children.len - 1 - rev;
+    ec = get_int(ext_children, j, 0);
+    leader = uf_find_immutable(eg.uf, get_int(eg.node_class, get_int(rep_nodes, ec, 0), 0));
+    prev = head.get(leader) else #notFound -> -1;
+    nxt' = set_int(nxt, j, prev);
+    head' = head.set(leader, j);
+  };
   res = loop k {
-    initial .used = fill_bools(ext_children.len, false);
+    initial head = idx_st.head;
     initial .reps: [int] = [];
     initial .ecs: [int] = [];
     initial .err = ce_err_ok();
     while ce_err_is_ok(err) && k < raw_args.len;
     rc = get_int(raw_args, k, 0);
     r_leader = uf_find_immutable(eg.uf, rc);
-    // First unused extracted child whose representative lies in the operand's class.
-    pos = loop j {
-      initial .hit = -1;
-      while hit < 0 && j < ext_children.len;
-      ec = get_int(ext_children, j, 0);
-      free = !(used[j] else #outOfBounds -> true);
-      if free && uf_find_immutable(eg.uf, get_int(eg.node_class, get_int(rep_nodes, ec, 0), 0)) == r_leader {
-        hit' = j;
-      };
-    }.hit;
+    pos = head.get(r_leader) else #notFound -> -1;
     if pos < 0 {
       err' = ce_err_not_equivalent();
     } else {
-      used' = set_bool(used, pos, true);
+      head' = head.set(r_leader, get_int(idx_st.nxt, pos, -1));
       reps' = reps.push(class_rep(eg, rc));
       ecs' = ecs.push(get_int(ext_children, pos, 0));
     };

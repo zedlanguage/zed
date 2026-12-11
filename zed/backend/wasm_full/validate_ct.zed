@@ -1,0 +1,246 @@
+//! Post-emit 1-bit `#secret` constant-time WebAssembly bytecode verifier (`PortCaps = []`).
+//!
+//! Operates directly over raw emitted core Wasm binary bytes, propagating 1-bit `#secret` taint across the
+//! value stack, locals, globals, and a virtual linear-memory node (`store -> mem_sec -> load` and symmetric
+//! `call <-> mem_sec`) with monotone loop fixed-point convergence.
+
+import leb128.{decode_uleb32, get_byte, set_byte};
+
+import validate_body.{verify_all_code_bodies};
+
+import validate_ct_ops.{
+  CtBodySt,
+  ct_pop,
+  ct_push,
+  ct_unr,
+  fail_ct,
+  step_ct_gc,
+  step_ct_num,
+  step_ct_simd,
+  step_ct_var_mem,
+};
+
+import validate_mod.{parse_wasm_module_meta};
+
+import validate_mod_types.{WasmModMeta, decode_valtype_at, glob_count, ty_fld};
+
+/// Pushes a structured control frame (`1=block, 2=loop, 3=if`) recording loop entry PC & taint version.
+local ct_push_frame(st: CtBodySt, kind: int, has_res: int, body_pc: int) -> CtBodySt {
+  nd = st.fd + 1;
+  st with {
+    fk = if nd < st.fk.len then set_byte(st.fk, nd, kind) else st.fk.push(kind),
+    fr = if nd < st.fr.len then set_byte(st.fr, nd, has_res) else st.fr.push(has_res),
+    fh = if nd < st.fh.len then set_byte(st.fh, nd, st.sp) else st.fh.push(st.sp),
+    fu = if nd < st.fu.len then set_byte(st.fu, nd, 0) else st.fu.push(0),
+    lpc = if nd < st.lpc.len then set_byte(st.lpc, nd, body_pc) else st.lpc.push(body_pc),
+    lver = if nd < st.lver.len then set_byte(st.lver, nd, st.tver) else st.lver.push(st.tver),
+    fd = nd,
+  }
+}
+
+/// Applies symmetric `call <-> mem_sec` taint transfer for callee signature [ti].
+local step_ct_call_sig(st: CtBodySt, ti: int, is_tail: bool, m: WasmModMeta) -> CtBodySt {
+  pl = ty_fld(m, ti, 2, 0);
+  rl = ty_fld(m, ti, 4, 0);
+  spop = loop k {
+    initial .cur = st;
+    initial .at = 0;
+    while k < pl && cur.ok;
+    (ns, t) = ct_pop(cur);
+    cur' = ns;
+    at' = bitOr(at, t);
+  };
+  nm = spop.cur.mem_sec || spop.at != 0;
+  nv = spop.cur.tver + (if nm && !spop.cur.mem_sec then 1 else 0);
+  s1 = spop.cur with { mem_sec = nm, tver = nv };
+  if is_tail { ct_unr(s1) } else if rl != 0 { ct_push(s1, if nm then 1 else 0) } else { s1 }
+}
+
+/// Steps control-flow & call instructions (`0x00..=0x12`) under `@cryptosafe`.
+local step_ct_ctrl(bytes: [int], op: int, p: int, st: CtBodySt, m: WasmModMeta) -> CtBodySt {
+  if op == 0 { ct_unr(st with { pos = p }) } else if op == 1 { st with { pos = p } } else if op == 2
+    || op == 3
+    || op == 4 {
+    bt = get_byte(bytes, p, 64);
+    has_r = if bt == 64 then 0 else 1;
+    if op == 4 {
+      (s1, cond_t) = ct_pop(st with { pos = p + 1 });
+      if cond_t != 0 { fail_ct(s1) } else { ct_push_frame(s1, 3, has_r, p + 1) }
+    } else { ct_push_frame(st with { pos = p + 1 }, op - 1, has_r, p + 1) }
+  } else if op == 5 {
+    st with {
+      pos = p,
+      fk = set_byte(st.fk, st.fd, 4),
+      sp = get_byte(st.fh, st.fd, 0),
+      fu = set_byte(st.fu, st.fd, 0),
+    }
+  } else if op == 11 {
+    has_r = get_byte(st.fr, st.fd, 0);
+    (s1, rv) = if has_r != 0 then ct_pop(st with { pos = p }) else (st with { pos = p }, 0);
+    if s1.fd == 0 { s1 with { fd = -1 } } else {
+      s2 = s1 with { fd = s1.fd - 1 };
+      if has_r != 0 then ct_push(s2, rv) else s2
+    }
+  } else if op == 12 || op == 13 {
+    match decode_uleb32(bytes, p) {
+      #lebDecodeError -> fail_ct(st),
+      bd -> {
+        tf = st.fd - bd.value;
+        is_lp = get_byte(st.fk, tf, 0) == 2;
+        (s0, ct) = if op == 13 then ct_pop(st with { pos = bd.next_pos }) else (
+          st with { pos = bd.next_pos },
+          0,
+        );
+        if ct != 0 { fail_ct(s0) } else if is_lp && s0.tver != get_byte(s0.lver, tf, -1) {
+          s0 with {
+            pos = get_byte(s0.lpc, tf, bd.next_pos),
+            fd = tf,
+            sp = get_byte(s0.fh, tf, 0),
+            fu = set_byte(s0.fu, tf, 0),
+            lver = set_byte(s0.lver, tf, s0.tver),
+          }
+        } else if op == 12 { ct_unr(s0) } else { s0 }
+      },
+    }
+  } else if op == 14 { fail_ct(st) } else if op == 15 { ct_unr(st with { pos = p }) } else if op == 16
+    || op == 18 {
+    match decode_uleb32(bytes, p) {
+      #lebDecodeError -> fail_ct(st),
+      fd -> step_ct_call_sig(st with { pos = fd.next_pos }, get_byte(m.fn_ty, fd.value, 0), op == 18, m),
+    }
+  } else if op == 17 {
+    match decode_uleb32(bytes, p) {
+      #lebDecodeError -> fail_ct(st),
+      td -> match decode_uleb32(bytes, td.next_pos) {
+        #lebDecodeError -> fail_ct(st),
+        tbd -> {
+          (s0, idx_t) = ct_pop(st with { pos = tbd.next_pos });
+          if idx_t != 0 then fail_ct(s0) else step_ct_call_sig(s0, td.value, false, m)
+        },
+      },
+    }
+  } else { fail_ct(st) }
+}
+
+/// Counts total declared locals and returns `(code_start_pos, total_locals)` for one function body.
+local skip_ct_locals(bytes: [int], pos: int, end: int, param_cnt: int) -> (int, int) = match decode_uleb32(
+  bytes,
+  pos,
+) {
+  #lebDecodeError -> (-1, 0),
+  dc -> {
+    st = loop g {
+      initial .cur = dc.next_pos;
+      initial .tot = param_cnt;
+      initial .ok = dc.next_pos <= end;
+      while g < dc.value && ok;
+      match decode_uleb32(bytes, cur) {
+        #lebDecodeError -> {
+          ok' = false;
+        },
+        lc -> {
+          (_, np) = decode_valtype_at(bytes, lc.next_pos, end, false);
+          if np < 0 {
+            ok' = false;
+          } else {
+            tot' = tot + lc.value;
+            cur' = np;
+          };
+        },
+      };
+    };
+    if st.ok then (st.cur, st.tot) else (-1, 0)
+  },
+};
+
+/// Verifies `@cryptosafe` constant-time independence for one validated function body.
+local verify_one_body_ct(
+  bytes: [int],
+  body_start: int,
+  body_end: int,
+  fn_ty_idx: int,
+  secret_param_mask: int,
+  m: WasmModMeta,
+) -> bool {
+  pl = ty_fld(m, fn_ty_idx, 2, 0);
+  rl = ty_fld(m, fn_ty_idx, 4, 0);
+  (code_p, tot_loc) = skip_ct_locals(bytes, body_start, body_end, pl);
+  if code_p < 0 { false } else {
+    loc0 = loop k {
+      initial .out: [int] = [];
+      while k < tot_loc;
+      sec = if k < pl
+        && (secret_param_mask < 0 || k < 31 && bitAnd(shr(secret_param_mask, k), 1) != 0) then 1 else 0;
+      out' = out.push(sec);
+    }.out;
+    glob0 = loop k {
+      initial .out: [int] = [];
+      while k < glob_count(m);
+      out' = out.push(0);
+    }.out;
+    st0 = CtBodySt(
+      ok: true,
+      pos: code_p,
+      stk: [],
+      sp: 0,
+      loc: loc0,
+      glob: glob0,
+      mem_sec: false,
+      tver: 0,
+      fk: [0],
+      fr: [if rl == 0 then 0 else 1],
+      fh: [0],
+      fu: [0],
+      lpc: [code_p],
+      lver: [0],
+      fd: 0,
+    );
+    fin = loop {
+      initial .st = st0;
+      while st.ok && st.pos < body_end && st.fd >= 0;
+      op = get_byte(bytes, st.pos, -1);
+      p = st.pos + 1;
+      st' = if op >= 0 && op <= 18 { step_ct_ctrl(bytes, op, p, st, m) } else if op >= 26 && op <= 68 {
+        step_ct_var_mem(bytes, op, p, st)
+      } else if op >= 69 && op <= 196 { step_ct_num(op, p, st) } else if op == 251 {
+        step_ct_gc(bytes, p, st, m)
+      } else if op == 253 { step_ct_simd(bytes, p, st) } else { fail_ct(st) };
+    }.st;
+    fin.ok && fin.fd == -1 && fin.pos == body_end
+  }
+}
+
+/// Verifies every function body in core Wasm binary [bytes] against `@cryptosafe` constant-time rules.
+///
+/// ## Params
+/// - [bytes]: Candidate core WebAssembly binary bytes.
+/// - [secret_param_mask]: Bitmask of `#secret` parameters (`-1` marks all parameters `#secret`).
+///
+/// ## Returns
+/// Count of verified constant-time functions, or `#cryptosafeViolation` fail-closed.
+verify_wasm_module_ct(bytes: [int], secret_param_mask: int) -> int | #cryptosafeViolation {
+  m = parse_wasm_module_meta(bytes);
+  if !m.ok || !verify_all_code_bodies(bytes, m) { #cryptosafeViolation } else if m.code_cnt == 0 { 0 } else {
+    st = loop f {
+      initial .cur = m.code_start;
+      initial .ok = true;
+      while f < m.code_cnt && ok;
+      match decode_uleb32(bytes, cur) {
+        #lebDecodeError -> {
+          ok' = false;
+        },
+        bl -> {
+          b_end = bl.next_pos + bl.value;
+          ty_idx = get_byte(m.fn_ty, m.imp_fn_cnt + f, -1);
+          if b_end > m.code_end
+            || !verify_one_body_ct(bytes, bl.next_pos, b_end, ty_idx, secret_param_mask, m) {
+            ok' = false;
+          } else {
+            cur' = b_end;
+          };
+        },
+      };
+    };
+    if st.ok && st.cur == m.code_end then m.code_cnt else #cryptosafeViolation
+  }
+}

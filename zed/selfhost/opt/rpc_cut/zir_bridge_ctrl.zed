@@ -313,13 +313,12 @@ local wire_par_fork_or_dag_edges(
         g' = push_zir_edge(g, ctx, g_val, get_int(outputs, oi, -1), crypto);
       }.g
     } else { graph };
-    g2 = if sched_idx >= 0 {
+    if sched_idx >= 0 {
       match zir_dag_schedule_plan(ctx.module, sched_idx) {
-        #none -> g1,
+        #none -> wire_par_bool_edges(g1, ctx, crypto, branches, fwd, outputs),
         #some(plan) -> wire_dag_plan_chunks(g1, ctx, plan, fwd, outputs),
       }
-    } else { g1 };
-    wire_par_bool_edges(g2, ctx, crypto, branches, fwd, outputs)
+    } else { wire_par_bool_edges(g1, ctx, crypto, branches, fwd, outputs) }
   }
 }
 

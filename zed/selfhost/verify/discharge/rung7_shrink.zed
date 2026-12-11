@@ -4,7 +4,7 @@
 //! Mirrors: crates/zed-verify/src/discharge/rung7_shrink.rs 1-to-1; collection halving implementations live
 //! in `verify.discharge.rung7_shrink_col` and are re-exported here.
 
-import intern.interner.{sym_id};
+import intern.interner.{SymId, sym_id};
 
 import verify.codec_int.{int_abs};
 
@@ -27,10 +27,10 @@ import verify.proof_kernel.expr.{ProofExpr, ProofVal};
 /// - [steps]: exact number of oracle evaluations performed.
 struct ShrinkIntRes { val: int, steps: int }
 
-/// Re-export of [rung7_shrink_col.ShrinkColIntRes].
+/// Re-export of `rung7_shrink_col.ShrinkColIntRes`.
 type ShrinkColIntRes = rung7_shrink_col.ShrinkColIntRes;
 
-/// Re-export of [rung7_shrink_col.ShrinkColValRes].
+/// Re-export of `rung7_shrink_col.ShrinkColValRes`.
 type ShrinkColValRes = rung7_shrink_col.ShrinkColValRes;
 
 /// Result of shrinking a counterexample binder assignment via [shrink_assignment].
@@ -40,10 +40,10 @@ type ShrinkColValRes = rung7_shrink_col.ShrinkColValRes;
 /// - [steps]: total number of oracle evaluations across all binder slots.
 struct ShrinkAssignRes { bindings: [SymValBinding], steps: int }
 
-/// Internal result of shrinking a single binder slot's [ProofVal].
+/// Internal result of shrinking a single binder slot's `ProofVal`.
 ///
 /// ## Fields
-/// - [val]: shrunk in-domain [ProofVal].
+/// - [val]: shrunk in-domain `ProofVal`.
 /// - [steps]: oracle evaluations performed for this slot.
 local struct ShrinkValRes { val: ProofVal, steps: int }
 
@@ -109,7 +109,7 @@ shrink_int_toward(init_val: int, target: int, still_fails: int -> bool) -> Shrin
   }
 }
 
-/// Re-export of [rung7_shrink_col.shrink_collection_halving].
+/// Re-export of `rung7_shrink_col.shrink_collection_halving`.
 ///
 /// ## Params
 /// - [init_items]: initial failing integer collection.
@@ -122,10 +122,10 @@ shrink_collection_halving(
   still_fails: [int] -> bool,
 ) -> ShrinkColIntRes = rung7_shrink_col.shrink_collection_halving(init_items, still_fails);
 
-/// Re-export of [rung7_shrink_col.shrink_collection_halving_vals].
+/// Re-export of `rung7_shrink_col.shrink_collection_halving_vals`.
 ///
 /// ## Params
-/// - [init_items]: initial failing [ProofVal] collection.
+/// - [init_items]: initial failing `ProofVal` collection.
 /// - [still_fails]: predicate returning `true` iff a candidate still falsifies the goal.
 ///
 /// ## Returns
@@ -145,31 +145,15 @@ shrink_collection_halving_vals(
 /// `lo` if `0 < lo`, `hi` if `0 > hi`, otherwise `0`.
 local clamp_zero(lo: int, hi: int) -> int = if 0 < lo then lo else if 0 > hi then hi else 0;
 
-/// Updates slot [idx] of [ProofVal] array [vals] with [v] using an `RC=1` linear `.set`.
-///
-/// ## Params
-/// - [vals]: source value array.
-/// - [idx]: zero-based index to overwrite.
-/// - [v]: replacement [ProofVal].
-///
-/// ## Returns
-/// Updated [ProofVal] array.
-local set_val_slot(vals: [ProofVal], idx: int, v: ProofVal) -> [ProofVal] {
-  if idx >= 0 && idx < vals.len {
-    empty_vs: [ProofVal] = [];
-    vals.set(idx, v) else #outOfBounds -> empty_vs
-  } else { vals }
-}
-
-/// Updates slot [idx] of [SymValBinding] array [bindings] with [v] using an `RC=1` linear `.set`.
+/// Updates slot [idx] of `SymValBinding` array [bindings] with [v] using an `RC=1` linear `.set`.
 ///
 /// ## Params
 /// - [bindings]: source binder assignment array.
 /// - [idx]: zero-based slot index to overwrite.
-/// - [v]: replacement [ProofVal].
+/// - [v]: replacement `ProofVal`.
 ///
 /// ## Returns
-/// Updated [SymValBinding] array.
+/// Updated `SymValBinding` array.
 local set_binding_val(bindings: [SymValBinding], idx: int, v: ProofVal) -> [SymValBinding] {
   if idx >= 0 && idx < bindings.len {
     def_b = SymValBinding(var: sym_id(0), val: default_proof_val());
@@ -186,7 +170,7 @@ local set_binding_val(bindings: [SymValBinding], idx: int, v: ProofVal) -> [SymV
 /// ## Params
 /// - [current]: current counterexample binder assignment.
 /// - [slot]: zero-based slot index to override.
-/// - [cand]: candidate replacement [ProofVal].
+/// - [cand]: candidate replacement `ProofVal`.
 /// - [premises]: obligation premises.
 /// - [goal]: obligation goal proposition.
 ///
@@ -211,6 +195,79 @@ local eval_with_override(
   match eval_implication(premises, goal, env) { #impOk(res) -> !res, #impErr(_) -> false }
 }
 
+/// Helper `shrink_val_with_test` synced from Rust implementation.
+local shrink_val_with_test(
+  dom: BinderDomain,
+  cur: ProofVal,
+  still_fails: ProofVal -> bool,
+) -> ShrinkValRes = match dom {
+  #bdInt -> match cur {
+    #int(n) -> {
+      r = shrink_int_toward(n, 0, c -> still_fails(#int(c)));
+      ShrinkValRes(val: #int(r.val), steps: r.steps)
+    },
+    _ -> ShrinkValRes(val: cur, steps: 0),
+  },
+  #bdIntRange(bounds) -> match cur {
+    #int(n) -> {
+      target = clamp_zero(bounds.lo, bounds.hi);
+      r = shrink_int_toward(n, target, c -> c >= bounds.lo && c <= bounds.hi && still_fails(#int(c)));
+      ShrinkValRes(val: #int(r.val), steps: r.steps)
+    },
+    _ -> ShrinkValRes(val: cur, steps: 0),
+  },
+  #bdBool -> match cur {
+    #bool(b) -> if b {
+      if still_fails(#bool(false)) { ShrinkValRes(val: #bool(false), steps: 1) } else {
+        ShrinkValRes(val: #bool(true), steps: 1)
+      }
+    } else { ShrinkValRes(val: cur, steps: 0) },
+    _ -> ShrinkValRes(val: cur, steps: 0),
+  },
+  #bdFiniteAtoms(atoms) -> match cur {
+    #atom(cur_atom) -> {
+      st = loop i {
+        initial .picked: SymId = cur_atom;
+        initial .steps = 0;
+        initial done = false;
+        while i < atoms.len && !done;
+        cand = atoms[i] else #outOfBounds -> sym_id(0);
+        if cand.raw == cur_atom.raw {
+          done' = true;
+        } else {
+          steps' = steps + 1;
+          if still_fails(#atom(cand)) {
+            picked' = cand;
+            done' = true;
+          };
+        };
+      };
+      ShrinkValRes(val: #atom(st.picked), steps: st.steps)
+    },
+    _ -> ShrinkValRes(val: cur, steps: 0),
+  },
+  #bdFiniteVals(vals) -> {
+    st = loop i {
+      initial .picked: ProofVal = cur;
+      initial .steps = 0;
+      initial done = false;
+      while i < vals.len && !done;
+      cand: ProofVal = vals[i] else #outOfBounds -> default_proof_val();
+      if proof_val_eq(cand, cur) {
+        done' = true;
+      } else {
+        steps' = steps + 1;
+        if still_fails(cand) {
+          picked' = cand;
+          done' = true;
+        };
+      };
+    };
+    ShrinkValRes(val: st.picked, steps: st.steps)
+  },
+  _ -> ShrinkValRes(val: cur, steps: 0),
+};
+
 /// Shrinks each integer or integer-range element of tuple [elems] strictly within [elem_doms].
 ///
 /// Mirrors `shrink_tuple_in_domain` 1-to-1, updating [elems] slot-by-slot so later components shrink relative
@@ -234,55 +291,33 @@ local shrink_tuple_in_domain(
   premises: [ProofExpr],
   goal: ProofExpr,
 ) -> ShrinkValRes {
-  st = loop k {
-    initial .best: [ProofVal] = elems;
+  leaves = rung7_shrink_col.collect_tuple_leaves(elem_doms, elems);
+  def_l = rung7_shrink_col.TupleLeaf(path: [], dom: #bdBool);
+  st = loop i {
+    initial .root: ProofVal = #tuple(elems);
     initial .steps = 0;
-    while k < best.len;
-    ed: BinderDomain = elem_doms[k] else #outOfBounds -> #bdBool;
-    ev: ProofVal = best[k] else #outOfBounds -> default_proof_val();
-    // Snapshot `best` for closure capture before moving `best` into `set_val_slot`.
-    snap = best;
-    res = match ed {
-      #bdInt -> match ev {
-        #int(cur_n) -> {
-          r = shrink_int_toward(
-            cur_n,
-            0,
-            cand -> {
-              tuple_cand = set_val_slot(snap, k, #int(cand));
-              eval_with_override(current, slot, #tuple(tuple_cand), premises, goal)
-            },
-          );
-          ShrinkValRes(val: #int(r.val), steps: r.steps)
-        },
-        _ -> ShrinkValRes(val: ev, steps: 0),
-      },
-      #bdIntRange(bounds) -> match ev {
-        #int(cur_n) -> {
-          t = clamp_zero(bounds.lo, bounds.hi);
-          r = shrink_int_toward(
-            cur_n,
-            t,
-            cand -> {
-              if cand < bounds.lo || cand > bounds.hi { false } else {
-                tuple_cand = set_val_slot(snap, k, #int(cand));
-                eval_with_override(current, slot, #tuple(tuple_cand), premises, goal)
-              }
-            },
-          );
-          ShrinkValRes(val: #int(r.val), steps: r.steps)
-        },
-        _ -> ShrinkValRes(val: ev, steps: 0),
-      },
-      _ -> ShrinkValRes(val: ev, steps: 0),
-    };
-    best' = set_val_slot(best, k, res.val);
+    while i < leaves.len;
+    lf = leaves[i] else #outOfBounds -> def_l;
+    cur_leaf = rung7_shrink_col.read_tuple_path(root, lf.path);
+    snap = root;
+    res = shrink_val_with_test(
+      lf.dom,
+      cur_leaf,
+      cand -> eval_with_override(
+        current,
+        slot,
+        rung7_shrink_col.replace_tuple_path(snap, lf.path, cand),
+        premises,
+        goal,
+      ),
+    );
+    root' = rung7_shrink_col.replace_tuple_path(root, lf.path, res.val);
     steps' = steps + res.steps;
   };
-  ShrinkValRes(val: #tuple(st.best), steps: st.steps)
+  ShrinkValRes(val: st.root, steps: st.steps)
 }
 
-/// Shrinks a single binder slot's value strictly within its declared [BinderDomain].
+/// Shrinks a single binder slot's value strictly within its declared `BinderDomain`.
 ///
 /// Mirrors `shrink_single_slot` 1-to-1 across `#bdInt`, `#bdIntRange`, `#bdFiniteVals`, and `#bdTuple`.
 ///
@@ -305,58 +340,23 @@ local shrink_single_slot(
   def_b = SymValBinding(var: sym_id(0), val: default_proof_val());
   cur_val = (current[slot] else #outOfBounds -> def_b).val;
   match dom {
-    #bdInt -> match cur_val {
-      #int(n) -> {
-        r = shrink_int_halving(n, cand -> eval_with_override(current, slot, #int(cand), premises, goal));
-        ShrinkValRes(val: #int(r.val), steps: r.steps)
-      },
-      _ -> ShrinkValRes(val: cur_val, steps: 0),
-    },
-    #bdIntRange(bounds) -> match cur_val {
-      #int(n) -> {
-        target = clamp_zero(bounds.lo, bounds.hi);
-        r = shrink_int_toward(
-          n,
-          target,
-          cand -> cand >= bounds.lo
-            && cand <= bounds.hi
-            && eval_with_override(current, slot, #int(cand), premises, goal),
-        );
-        ShrinkValRes(val: #int(r.val), steps: r.steps)
-      },
-      _ -> ShrinkValRes(val: cur_val, steps: 0),
-    },
-    #bdFiniteVals(vals) -> {
-      // Scan earlier finite-domain values in declaration order until reaching `cur_val`.
-      st = loop i {
-        initial .picked: ProofVal = cur_val;
-        initial .steps = 0;
-        initial done = false;
-        while i < vals.len && !done;
-        cand: ProofVal = vals[i] else #outOfBounds -> default_proof_val();
-        if proof_val_eq(cand, cur_val) {
-          done' = true;
-        } else {
-          steps' = steps + 1;
-          if eval_with_override(current, slot, cand, premises, goal) {
-            picked' = cand;
-            done' = true;
-          };
-        };
-      };
-      ShrinkValRes(val: st.picked, steps: st.steps)
-    },
     #bdTuple(elem_doms) -> match cur_val {
       #tuple(elems) -> if elem_doms.len == elems.len {
         shrink_tuple_in_domain(slot, elem_doms, elems, current, premises, goal)
-      } else { ShrinkValRes(val: cur_val, steps: 0) },
-      _ -> ShrinkValRes(val: cur_val, steps: 0),
+      } else {
+        shrink_val_with_test(dom, cur_val, cand -> eval_with_override(current, slot, cand, premises, goal))
+      },
+      _ -> shrink_val_with_test(
+        dom,
+        cur_val,
+        cand -> eval_with_override(current, slot, cand, premises, goal),
+      ),
     },
-    _ -> ShrinkValRes(val: cur_val, steps: 0),
+    _ -> shrink_val_with_test(dom, cur_val, cand -> eval_with_override(current, slot, cand, premises, goal)),
   }
 }
 
-/// Shrinks a counterexample assignment strictly within each binder's declared [BinderDomain].
+/// Shrinks a counterexample assignment strictly within each binder's declared `BinderDomain`.
 ///
 /// Mirrors `crates/zed-verify/src/discharge/rung7_shrink.rs::shrink_assignment` 1-to-1.
 ///

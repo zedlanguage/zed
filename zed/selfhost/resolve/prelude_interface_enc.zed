@@ -1,0 +1,100 @@
+//! Deterministic framed binary encoder and BLAKE3-256 integrity digest for `PreludeInterface`.
+//!
+//! Mirrors: crates/zed-resolve/src/prelude_interface_codec.rs
+
+import hash.digest.{Digest};
+
+import hash.hasher.{hasher_new};
+
+import resolve.deps.arr.{get_int};
+
+import resolve.deps.text.{str_byte};
+
+import resolve.prelude_interface_types.{
+  PreludeDeclInterface,
+  PreludeInterface,
+  PreludeUnitInterface,
+  prelude_decl_interface_empty,
+  prelude_decl_kind_to_tag,
+  prelude_interface_integrity_domain,
+  prelude_interface_magic,
+  prelude_unit_interface_empty,
+};
+
+/// Synced `fn` `compute_interface_integrity_digest` mirroring Rust implementation.
+compute_interface_integrity_digest(payload: [int]) -> Digest {
+  hasher_new(#module).write_str(prelude_interface_integrity_domain()).write_bytes(payload).finish
+}
+
+/// Synced `fn` `enc_u16` mirroring Rust implementation.
+local enc_u16(buf: [int], v: int) -> [int] = buf.push(bitAnd(v, 255)).push(bitAnd(shr(v, 8), 255));
+
+/// Synced `fn` `enc_u32` mirroring Rust implementation.
+local enc_u32(buf: [int], v: int) -> [int] = buf
+  .push(bitAnd(v, 255))
+  .push(bitAnd(shr(v, 8), 255))
+  .push(bitAnd(shr(v, 16), 255))
+  .push(bitAnd(shr(v, 24), 255));
+
+/// Synced `fn` `enc_raw` mirroring Rust implementation.
+local enc_raw(buf: [int], xs: [int]) -> [int] = loop i {
+  initial .out = buf;
+  while i < xs.len;
+  out' = out.push(bitAnd(get_int(xs, i, 0), 255));
+}.out;
+
+/// Synced `fn` `enc_str` mirroring Rust implementation.
+local enc_str(buf: [int], s: Utf8String) -> [int] {
+  n = s.byte_len;
+  loop i {
+    initial .out = enc_u32(buf, n);
+    while i < n;
+    out' = out.push(str_byte(s, i));
+  }.out
+}
+
+/// Synced `fn` `enc_str_vec` mirroring Rust implementation.
+local enc_str_vec(buf: [int], items: [Utf8String]) -> [int] = loop i {
+  initial .out = enc_u32(buf, items.len);
+  while i < items.len;
+  out' = enc_str(out, items[i] else #outOfBounds -> "");
+}.out;
+
+/// Synced `fn` `enc_unit` mirroring Rust implementation.
+local enc_unit(buf: [int], u: PreludeUnitInterface) -> [int] {
+  b1 = enc_str(enc_str_vec(buf, u.path), u.dotted);
+  b2 = enc_raw(enc_raw(b1, u.source_hash.bytes), u.export_address.bytes);
+  b3 = enc_str_vec(enc_str_vec(enc_str_vec(b2, u.public_values), u.public_types), u.public_structs);
+  enc_str_vec(enc_str_vec(enc_str_vec(b3, u.unary_funcs), u.local_values), u.local_types)
+}
+
+/// Synced `fn` `enc_decl` mirroring Rust implementation.
+local enc_decl(buf: [int], d: PreludeDeclInterface) -> [int] {
+  b1 = enc_str(enc_u16(buf, d.unit_idx), d.name)
+    .push(prelude_decl_kind_to_tag(d.kind))
+    .push(if d.is_local then 1 else 0)
+    .push(if d.is_unary then 1 else 0);
+  b2 = enc_u32(enc_u32(enc_u32(b1, d.span_start), d.span_end), d.deps.len);
+  loop i {
+    initial .out = b2;
+    while i < d.deps.len;
+    out' = enc_u32(out, get_int(d.deps, i, 0));
+  }.out
+}
+
+/// Synced `fn` `encode_interface` mirroring Rust implementation.
+encode_interface(iface: PreludeInterface) -> [int] {
+  b0 = enc_raw(enc_u32(prelude_interface_magic(), iface.format_version), iface.content_hash.bytes);
+  b1 = loop i {
+    initial .out = enc_u32(b0, iface.units.len);
+    while i < iface.units.len;
+    out' = enc_unit(out, iface.units[i] else #outOfBounds -> prelude_unit_interface_empty());
+  }.out;
+  payload = loop i {
+    initial .out = enc_u32(b1, iface.decls.len);
+    while i < iface.decls.len;
+    out' = enc_decl(out, iface.decls[i] else #outOfBounds -> prelude_decl_interface_empty());
+  }.out;
+  tag = compute_interface_integrity_digest(payload);
+  enc_raw(payload, tag.bytes)
+}

@@ -196,9 +196,15 @@ local replay_termination_cert(subject: Digest, block: WitnessBlock, ctx: ReplayC
           #err(_) -> #err(verify_err(subject, block.kind, "termination cert verification failed")),
         }
       },
-      #zirModule(module, interner) -> match verify_termination_cert_against_zir(cert, module, interner) {
-        #ok(rep) -> #ok(rep.grade),
-        #err(_) -> #err(verify_err(subject, block.kind, "termination ZIR verification failed")),
+      #zirModule(module, interner) -> if !digest_eq(cert.digest, subject) {
+        #err(
+          subject_mismatch(subject, #terminationCert, "TerminationCert.digest disagrees with subject_digest"),
+        )
+      } else {
+        match verify_termination_cert_against_zir(cert, module, interner) {
+          #ok(rep) -> #ok(rep.grade),
+          #err(_) -> #err(verify_err(subject, block.kind, "termination ZIR verification failed")),
+        }
       },
     },
   },

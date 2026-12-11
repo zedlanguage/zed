@@ -21,6 +21,8 @@ import opt.hoist.region.{
 
 import zir.arr.{get_bool, get_int};
 
+import zir.facts.{EdgeFact, edge_fact_unknown};
+
 import zir.ir.{Node, Region, ValueDef, ZirModule, zir_edge_fact, zir_node_outputs};
 
 import zir.ir_ops.{NodeKind};
@@ -101,9 +103,18 @@ hoist_update_output_regions(m: ZirModule, out_vids: [int], target_region: int) -
   if vid >= 0 && vid < cur.values.len {
     vd = cur.values[vid] else #outOfBounds -> hoist_empty_value_def();
     empty_vs: [ValueDef] = [];
-    cur' = cur with {
+    cur1 = cur with {
       values = cur.values.set(vid, vd with { region = target_region }) else #outOfBounds -> empty_vs,
     };
+    cur' = if vid < cur1.edge_facts.len {
+      ef = cur1.edge_facts[vid] else #outOfBounds -> edge_fact_unknown();
+      if ef.alias is #unique {
+        empty_fs: [EdgeFact] = [];
+        cur1 with {
+          edge_facts = cur1.edge_facts.set(vid, ef with { alias = #shared }) else #outOfBounds -> empty_fs,
+        }
+      } else { cur1 }
+    } else { cur1 };
   };
 }.cur;
 

@@ -1,0 +1,299 @@
+//! Deterministic, zero-global-state precompiled `PreludeInterface` (`R2-04` `prelude-load`).
+//!
+//! Mirrors: crates/zed-resolve/src/prelude_interface.rs
+
+import hash.digest.{Digest};
+
+import hash.hasher.{hasher_hash_str};
+
+import resolve.deps.arr.{get_int};
+
+import resolve.deps.ast.{ast_decl_span};
+
+import resolve.deps.intern.{StringInterner, SymId, interner_intern, interner_new, interner_resolve_or_empty};
+
+import resolve.deps.sort.{binary_search_str_contains, sort_dedup_ints, sort_dedup_strs};
+
+import resolve.prelude.{
+  PreludeConfig,
+  prelude_config_add_unit_struct,
+  prelude_config_add_unit_type,
+  prelude_config_add_unit_value,
+  prelude_config_standard,
+  sort_dedup_syms,
+};
+
+import resolve.prelude_interface_codec.{decode_interface};
+
+import resolve.prelude_interface_enc.{compute_interface_integrity_digest, encode_interface};
+
+import resolve.prelude_interface_types.{
+  PreludeDeclInterface,
+  PreludeInterface,
+  PreludeInterfaceError,
+  PreludeUnitInterface,
+  flag_pub_struct,
+  flag_pub_type,
+  flag_pub_value,
+  flag_unary_func,
+  prelude_decl_interface_empty,
+  prelude_interface_assemble,
+  prelude_interface_version,
+  prelude_unit_interface_empty,
+};
+
+import resolve.prelude_interface_verify.{
+  DeclIdentity,
+  decl_identities,
+  populate_decl_deps,
+  resolve_sorted_names,
+  verify_against_unit_sources,
+};
+
+import resolve.prelude_load.{load_prelude_units};
+
+import resolve.prelude_load_core.{LoadedPrelude, PreludeUnitData};
+
+import resolve.prelude_tables.{is_decl_unary_callable};
+
+/// Synced `fn` `compile_one_unit` mirroring Rust implementation.
+local compile_one_unit(
+  u_idx: int,
+  unit: PreludeUnitData,
+  interner: StringInterner,
+  decls: [PreludeDeclInterface],
+) -> (PreludeUnitInterface, [PreludeDeclInterface]) {
+  d_st = loop ti {
+    initial .unary: [Utf8String] = [];
+    initial .ds = decls;
+    while ti < unit.parsed.top_decls.len;
+    raw_id = get_int(unit.parsed.top_decls, ti, -1);
+    is_unary = is_decl_unary_callable(unit.parsed.arena, raw_id);
+    sp = ast_decl_span(unit.parsed.arena, raw_id);
+    idents = decl_identities(unit.parsed.arena, raw_id);
+    inner = loop ii {
+      initial .un = unary;
+      initial .dl = ds;
+      while ii < idents.len;
+      id = idents[ii] else #outOfBounds -> DeclIdentity(sym: SymId(raw: 0), kind: #pdkValue, is_local: false);
+      nm = interner_resolve_or_empty(interner, id.sym);
+      if !id.is_local && is_unary {
+        un' = un.push(nm);
+      };
+      dl' = dl.push(
+        PreludeDeclInterface(
+          unit_idx: u_idx,
+          name: nm,
+          kind: id.kind,
+          is_local: id.is_local,
+          is_unary:,
+          span_start: sp.start.raw,
+          span_end: sp.end.raw,
+          deps: [],
+        ),
+      );
+    };
+    unary' = inner.un;
+    ds' = inner.dl;
+  };
+  u_iface = PreludeUnitInterface(
+    path: unit.path,
+    dotted: unit.dotted,
+    source_hash: hasher_hash_str(#source, unit.source),
+    export_address: unit.export_address,
+    public_values: resolve_sorted_names(unit.public_values, interner),
+    public_types: resolve_sorted_names(unit.public_types, interner),
+    public_structs: resolve_sorted_names(unit.public_structs, interner),
+    unary_funcs: sort_dedup_strs(d_st.unary),
+    local_values: resolve_sorted_names(unit.local_values, interner),
+    local_types: resolve_sorted_names(unit.local_types, interner),
+  );
+  (u_iface, d_st.ds)
+}
+
+/// Synced `fn` `prelude_interface_from_loaded` mirroring Rust implementation.
+prelude_interface_from_loaded(loaded: LoadedPrelude, interner: StringInterner) -> PreludeInterface {
+  built = loop u_idx {
+    initial .units: [PreludeUnitInterface] = [];
+    initial .decls: [PreludeDeclInterface] = [];
+    while u_idx < loaded.units.len;
+    step = match loaded.units[u_idx] {
+      #outOfBounds -> (units, decls),
+      unit -> {
+        cu = compile_one_unit(u_idx, unit, interner, decls);
+        (units.push(cu[0]), cu[1])
+      },
+    };
+    units' = step[0];
+    decls' = step[1];
+  };
+  decls_with_deps = populate_decl_deps(loaded, built.decls);
+  prelude_interface_assemble(prelude_interface_version(), loaded.content_hash, built.units, decls_with_deps)
+}
+
+/// Synced `fn` `prelude_interface_from_units` mirroring Rust implementation.
+prelude_interface_from_units(
+  specs: [([Utf8String], Utf8String, Utf8String)],
+  base_file_id: int,
+) -> PreludeInterface {
+  res = load_prelude_units(specs, interner_new(), base_file_id);
+  prelude_interface_from_loaded(res[1], res[0])
+}
+
+/// Synced `fn` `prelude_interface_encode_binary` mirroring Rust implementation.
+prelude_interface_encode_binary(iface: PreludeInterface) -> [int] = encode_interface(iface);
+
+/// Synced `fn` `prelude_interface_decode_binary` mirroring Rust implementation.
+prelude_interface_decode_binary(bytes: [int]) -> #ok(PreludeInterface)
+  | #err(PreludeInterfaceError) = decode_interface(bytes);
+
+/// Synced `fn` `prelude_interface_verify_sources` mirroring Rust implementation.
+prelude_interface_verify_sources(
+  iface: PreludeInterface,
+  specs: [([Utf8String], Utf8String, Utf8String)],
+) -> #ok | #err(PreludeInterfaceError) = verify_against_unit_sources(iface, specs);
+
+/// Synced `fn` `prelude_interface_contains_public_value` mirroring Rust implementation.
+prelude_interface_contains_public_value(
+  iface: PreludeInterface,
+  name: Utf8String,
+) -> bool = match iface.lookup.get(name) {
+  #notFound -> false,
+  meta -> bitAnd(meta.flags, flag_pub_value()) != 0,
+};
+
+/// Synced `fn` `prelude_interface_contains_public_type` mirroring Rust implementation.
+prelude_interface_contains_public_type(
+  iface: PreludeInterface,
+  name: Utf8String,
+) -> bool = match iface.lookup.get(name) {
+  #notFound -> false,
+  meta -> bitAnd(meta.flags, flag_pub_type()) != 0,
+};
+
+/// Synced `fn` `prelude_interface_contains_public_struct` mirroring Rust implementation.
+prelude_interface_contains_public_struct(
+  iface: PreludeInterface,
+  name: Utf8String,
+) -> bool = match iface.lookup.get(name) {
+  #notFound -> false,
+  meta -> bitAnd(meta.flags, flag_pub_struct()) != 0,
+};
+
+/// Synced `fn` `prelude_interface_contains_public_export` mirroring Rust implementation.
+prelude_interface_contains_public_export(
+  iface: PreludeInterface,
+  name: Utf8String,
+) -> bool = match iface.lookup.get(name) {
+  #notFound -> false,
+  meta -> bitAnd(meta.flags, bitOr(flag_pub_value(), flag_pub_type())) != 0,
+};
+
+/// Synced `fn` `prelude_interface_is_unary_public_func` mirroring Rust implementation.
+prelude_interface_is_unary_public_func(
+  iface: PreludeInterface,
+  name: Utf8String,
+) -> bool = match iface.lookup.get(name) {
+  #notFound -> false,
+  meta -> bitAnd(meta.flags, flag_unary_func()) != 0,
+};
+
+/// Synced `fn` `prelude_interface_lookup_decls` mirroring Rust implementation.
+prelude_interface_lookup_decls(iface: PreludeInterface, name: Utf8String) -> [int] = match iface.lookup.get(
+  name,
+) {
+  #notFound -> [],
+  meta -> iface.decl_id_pool.slice(meta.decl_start, meta.decl_start + meta.decl_len),
+};
+
+/// Synced `fn` `prelude_interface_to_config` mirroring Rust implementation.
+prelude_interface_to_config(iface: PreludeInterface, interner: StringInterner) -> (
+  StringInterner,
+  PreludeConfig,
+) {
+  std = prelude_config_standard(interner);
+  st = loop ui {
+    initial .it = std[0];
+    initial .cfg = std[1];
+    while ui < iface.units.len;
+    u = iface.units[ui] else #outOfBounds -> prelude_unit_interface_empty();
+    t_st = loop ti {
+      initial .it2 = it;
+      initial .c2 = cfg;
+      while ti < u.public_types.len;
+      tnm = u.public_types[ti] else #outOfBounds -> "";
+      ir = interner_intern(it2, tnm);
+      it2' = ir[0];
+      c2' = if binary_search_str_contains(u.public_structs, tnm) {
+        prelude_config_add_unit_struct(c2, ir[1])
+      } else { prelude_config_add_unit_type(c2, ir[1]) };
+    };
+    v_st = loop vi {
+      initial .it2 = t_st.it2;
+      initial .c2 = t_st.c2;
+      while vi < u.public_values.len;
+      vnm = u.public_values[vi] else #outOfBounds -> "";
+      ir = interner_intern(it2, vnm);
+      it2' = ir[0];
+      c2' = prelude_config_add_unit_value(c2, ir[1]);
+    };
+    it' = v_st.it2;
+    cfg' = v_st.c2;
+  };
+  final_cfg = st.cfg with {
+    unit_types = sort_dedup_syms(st.cfg.unit_types),
+    unit_structs = sort_dedup_syms(st.cfg.unit_structs),
+    unit_values = sort_dedup_syms(st.cfg.unit_values),
+  };
+  (st.it, final_cfg)
+}
+
+/// Synced `fn` `prelude_interface_collect_transitive_decls` mirroring Rust implementation.
+prelude_interface_collect_transitive_decls(iface: PreludeInterface, seeds: [Utf8String]) -> [int] {
+  n = iface.decls.len;
+  seeded = loop si {
+    initial .vis: [bool] = for _k in 0..<n { false };
+    initial .q: [int] = [];
+    while si < seeds.len;
+    ds = prelude_interface_lookup_decls(iface, seeds[si] else #outOfBounds -> "");
+    inner = loop di {
+      initial .v = vis;
+      initial .qq = q;
+      while di < ds.len;
+      did = get_int(ds, di, -1);
+      if did >= 0 && did < n && !(v[did] else #outOfBounds -> true) {
+        v' = v.set(did, true) else #outOfBounds -> [];
+        qq' = qq.push(did);
+      };
+    };
+    vis' = inner.v;
+    q' = inner.qq;
+  };
+  walk = loop {
+    initial head = 0;
+    initial vis = seeded.vis;
+    initial q = seeded.q;
+    initial .out: [int] = [];
+    while head < q.len;
+    cur = get_int(q, head, -1);
+    head' = head + 1;
+    out' = out.push(cur);
+    d = iface.decls[cur] else #outOfBounds -> prelude_decl_interface_empty();
+    inner = loop di {
+      initial .v = vis;
+      initial .qq = q;
+      while di < d.deps.len;
+      dep = get_int(d.deps, di, -1);
+      if dep >= 0 && dep < n && !(v[dep] else #outOfBounds -> true) {
+        v' = v.set(dep, true) else #outOfBounds -> [];
+        qq' = qq.push(dep);
+      };
+    };
+    vis' = inner.v;
+    q' = inner.qq;
+  };
+  sort_dedup_ints(walk.out)
+}
+
+/// Synced `fn` `prelude_interface_integrity_digest` mirroring Rust implementation.
+prelude_interface_integrity_digest(payload: [int]) -> Digest = compute_interface_integrity_digest(payload);

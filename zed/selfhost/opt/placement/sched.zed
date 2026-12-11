@@ -427,7 +427,8 @@ schedule_antichain_level(
   sorted_b = sort_bucket(module, metrics, bucket);
   pre = classify_level_prelim(module, sorted_b, metrics, sets, profile);
   use_par = pre.cpu_nt >= 2;
-  heap0 = if use_par then lane_heap_init(profile.cpu_workers) else LaneHeap(ready: [], lane: []);
+  lanes = if profile.cpu_workers < pre.cpu_nt then profile.cpu_workers else pre.cpu_nt;
+  heap0 = if use_par then lane_heap_init(lanes) else LaneHeap(ready: [], lane: []);
   def_fix = FixedAssign(
     is_fixed: false,
     device: #cpuSerial,

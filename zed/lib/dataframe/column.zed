@@ -360,7 +360,7 @@ col_neumaier_sum_f(xs: Vec(f64)) -> f64 {
         while i < xs.len;
         local x = col_gf(xs, i, 0.0);
         local t = sum + x;
-        local delta = if col_abs_f(sum) >= col_abs_f(x) { (sum - t) + x } else { (x - t) + sum };
+        local delta = if col_is_nan(t - t) { 0.0 } else if col_abs_f(sum) >= col_abs_f(x) { (sum - t) + x } else { (x - t) + sum };
         sum' = t;
         comp' = comp + delta;
     };

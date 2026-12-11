@@ -43,7 +43,9 @@ port_member_capability(name: Utf8String) -> Capability | #none = if name == "std
   || name == "stderr"
   || name == "stdin" { #capNamed("stdio") } else if name == "files" || name == "fs" {
   #capPort("Files")
-} else if name == "socket" || name == "net" { #capPort("Socket") } else { #none };
+} else if name == "socket" || name == "net" { #capPort("Socket") } else if name == "pmu" {
+  #capPort("Pmu")
+} else { #none };
 
 /// Maps a facet read identifier (`files`, `args`) to its `Capability`.
 ///
@@ -67,23 +69,44 @@ builtin_call_capability(name: Utf8String) -> Capability | #none = if name == "pr
   || name == "println"
   || name == "eprint"
   || name == "eprintln"
-  || name == "readLine" { #capNamed("stdio") } else if name == "readFile"
+  || name == "readLine"
+  || name == "readStdinBytes" { #capNamed("stdio") } else if name == "readFile"
   || name == "writeFile"
   || name == "openFile"
   || name == "deleteFile"
   || name == "removeFile"
   || name == "mkdir"
   || name == "rmdir"
-  || name == "readDir" { #capPort("Files") } else if name == "now"
+  || name == "readDir"
+  || name == "fileExists" { #capPort("Files") } else if name == "now"
   || name == "wallTime"
+  || name == "clockNow"
   || name == "monotonicNow"
   || name == "systemZone"
   || name == "sleep"
   || name == "clock" { #capPort("Clock") } else if name == "randomBytes" { #capPort("Random") } else if name
   == "connect"
-  || name == "listen" { #capPort("Socket") } else if name == "spawn" || name == "run" || name == "osSpawn" {
-  #capPort("Process")
-} else if name == "getEnv" || name == "envVar" { #capNamed("env") } else { #none };
+  || name == "listen"
+  || name == "netTcpListen"
+  || name == "netTcpConnect"
+  || name == "netTcpAccept"
+  || name == "netTcpSend"
+  || name == "netTcpRecv"
+  || name == "netLocalAddr"
+  || name == "netUdpBind"
+  || name == "netUdpSendTo"
+  || name == "netUdpRecvFrom"
+  || name == "netClose" { #capPort("Socket") } else if name == "spawn"
+  || name == "run"
+  || name == "osSpawn"
+  || name == "runProc" { #capPort("Process") } else if name == "logWrite" { #capNamed("log") } else if name
+  == "getEnv"
+  || name == "envVar" { #capNamed("env") } else if name == "pmu_open"
+  || name == "pmu_start"
+  || name == "pmu_stop_read"
+  || name == "pmu_close"
+  || name == "heap_alloc_bytes"
+  || name == "heap_live_objects" { #capPort("Pmu") } else { #none };
 
 /// Extracts direct capability demands from `@foreign`/`@store`/`@port`/`@capability`/`@requires`.
 ///

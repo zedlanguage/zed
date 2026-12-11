@@ -49,9 +49,9 @@ import verify.rec_fuse_check_types.{
 
 import zir.arr.{get_int, slice_ints};
 
-import zir.ir.{Region};
+import zir.ir.{Region, ZirModule};
 
-import zir.ir_ids.{FuncId, NodeId};
+import zir.ir_ids.{FuncId, NodeId, ValueId};
 
 /// Result of verifying a TRMC list-building function.
 type TrmcListRes = #ok(TrmcListFuncInfo) | #err(RecFuseCheckError);
@@ -158,6 +158,61 @@ verify_trmc_list_func(ctx: PrecondCtx, fid: FuncId, step_index: int) -> TrmcList
   }
 }
 
+/// Helper `Stage2GammaParams` synced from Rust implementation.
+local struct Stage2GammaParams {
+  xs_fwd: ValueId,
+  base_extra: [ValueId],
+  rec_extra: [ValueId],
+  tail_extra: [ValueId],
+}
+
+/// Helper `resolve_stage2_gamma_params` synced from Rust implementation.
+local resolve_stage2_gamma_params(
+  m: ZirModule,
+  uc: [int],
+  body_reg: Region,
+  gamma_node: NodeId,
+  base_reg: Region,
+  rec_reg: Region,
+) -> #none | #some(Stage2GammaParams) {
+  g_ins = node_inputs_or_empty(m, gamma_node);
+  if g_ins.len < 1 || body_reg.params.len < 1 { #none } else {
+    xs_p = get_int(body_reg.params, 0, -1);
+    g_fwds = slice_ints(g_ins, 1, g_ins.len);
+    if g_fwds.len == 0 {
+      if base_reg.params.len == 0 && rec_reg.params.len == 0 && get_int(uc, xs_p, 0) == 3 {
+        extra = slice_ints(body_reg.params, 1, body_reg.params.len);
+        #some(Stage2GammaParams(xs_fwd: xs_p, base_extra: extra, rec_extra: extra, tail_extra: extra))
+      } else { #none }
+    } else if base_reg.params.len < 1 || rec_reg.params.len < 1 { #none } else {
+      extras_one = loop {
+        initial i = 1;
+        initial .ok = true;
+        while i < body_reg.params.len && ok;
+        ok' = get_int(uc, get_int(body_reg.params, i, -1), 0) == 1;
+        i' = i + 1;
+      }.ok;
+      xs_fwd = get_int(rec_reg.params, 0, -1);
+      ok = arr_eq_int(g_fwds, body_reg.params)
+        && get_int(uc, xs_p, 0) == 2
+        && extras_one
+        && get_int(uc, get_int(base_reg.params, 0, -1), 0) == 0
+        && get_int(uc, xs_fwd, 0) == 2;
+      if ok {
+        rec_extra = slice_ints(rec_reg.params, 1, rec_reg.params.len);
+        #some(
+          Stage2GammaParams(
+            xs_fwd:,
+            base_extra: slice_ints(base_reg.params, 1, base_reg.params.len),
+            rec_extra:,
+            tail_extra: rec_extra,
+          ),
+        )
+      } else { #none }
+    }
+  }
+}
+
 /// Matches the stage-2 TRMC mapper `Gamma` forwarding, cons unpack, and recursive-call wiring.
 ///
 /// Mirrors `rec_fuse_check_precond_trmc::match_trmc_stage2_struct`.
@@ -165,42 +220,25 @@ local match_trmc_stage2_struct(ctx: PrecondCtx, trmc: TrmcListFuncInfo, body_reg
   | #some(TrmcStage2Info) {
   m = ctx.module;
   uc = ctx.use_counts;
-  g_ins = node_inputs_or_empty(m, trmc.gamma_node);
   base_reg = m.regions[trmc.base_br] else #outOfBounds -> region_empty();
   rec_reg = m.regions[trmc.rec_br] else #outOfBounds -> region_empty();
-  if g_ins.len < 1 || body_reg.params.len < 1 || base_reg.params.len < 1 || rec_reg.params.len < 1 {
-    #none
-  } else {
-    g_fwds = slice_ints(g_ins, 1, g_ins.len - 1);
-    xs_fwd = get_int(rec_reg.params, 0, -1);
-    match extract_cons_unpack(m, ctx.region_orders, trmc.rec_br, xs_fwd, trmc.call_node) {
+  match resolve_stage2_gamma_params(m, uc, body_reg, trmc.gamma_node, base_reg, rec_reg) {
+    #none -> #none,
+    #some(gp) -> match extract_cons_unpack(m, ctx.region_orders, trmc.rec_br, gp.xs_fwd, trmc.call_node) {
       #none -> #none,
       #some(cu) -> {
         call_ins = node_inputs_or_empty(m, trmc.call_node);
-        extras_one = loop {
-          initial i = 1;
-          initial .ok = true;
-          while i < body_reg.params.len && ok;
-          ok' = get_int(uc, get_int(body_reg.params, i, -1), 0) == 1;
-          i' = i + 1;
-        }.ok;
-        rec_extra = slice_ints(rec_reg.params, 1, rec_reg.params.len - 1);
-        call_extra = if call_ins.len > 0 then slice_ints(call_ins, 1, call_ins.len - 1) else [];
-        ok = arr_eq_int(g_fwds, body_reg.params)
-          && get_int(uc, get_int(body_reg.params, 0, -1), 0) == 2
-          && extras_one
-          && get_int(uc, get_int(base_reg.params, 0, -1), 0) == 0
-          && call_ins.len == body_reg.params.len
+        call_extra = if call_ins.len > 0 then slice_ints(call_ins, 1, call_ins.len) else [];
+        ok = call_ins.len == body_reg.params.len
           && get_int(call_ins, 0, -1) == cu.tl_val
-          && arr_eq_int(call_extra, rec_extra)
-          && get_int(uc, xs_fwd, 0) == 2
+          && arr_eq_int(call_extra, gp.tail_extra)
           && get_int(uc, cu.tl_val, 0) == 1;
         if ok {
           #some(
             TrmcStage2Info(
               trmc:,
-              base_extra_params: slice_ints(base_reg.params, 1, base_reg.params.len - 1),
-              rec_extra_params: rec_extra,
+              base_extra_params: gp.base_extra,
+              rec_extra_params: gp.rec_extra,
               hd_node: cu.hd_node,
               hd_val: cu.hd_val,
               tl_node: cu.tl_node,
@@ -208,7 +246,7 @@ local match_trmc_stage2_struct(ctx: PrecondCtx, trmc: TrmcListFuncInfo, body_reg
           )
         } else { #none }
       },
-    }
+    },
   }
 }
 
@@ -297,31 +335,37 @@ verify_trmc_stage_precond(
         #err(e) -> #err(e),
         #ok(stage1) -> match verify_trmc_stage2_func(ctx, w.stage2_func, stage1.nil_tag, step_index) {
           #err(e) -> #err(e),
-          #ok(stage2) -> match check_trmc_stage_failure_safety(ctx, stage1, stage2, step_index) {
-            #err(e) -> #err(e),
-            #ok -> match check_caller_pair_order_pos(
-              ctx.module,
-              ctx.region_orders,
-              ctx.func_impure,
-              ctx.caller_order,
-              w.caller_region,
-              w.stage1_call,
-              w.stage2_call,
-              stage1.effect,
-              step_index,
-            ) {
+          #ok(stage2) -> if w.stage1_func == w.stage2_func
+            && stage2.base_extra_params.len > 0
+            && node_inputs_or_empty(ctx.module, stage2.trmc.gamma_node).len == 1 {
+            #err(err_trmc(step_index, "self-stage capture conflict"))
+          } else {
+            match check_trmc_stage_failure_safety(ctx, stage1, stage2, step_index) {
               #err(e) -> #err(e),
-              #ok -> #ok(
-                TrmcStagePlan(
-                  caller_func: w.caller_func,
-                  caller_region: w.caller_region,
-                  stage1_call: w.stage1_call,
-                  stage2_call: w.stage2_call,
-                  stage1:,
-                  stage2:,
+              #ok -> match check_caller_pair_order_pos(
+                ctx.module,
+                ctx.region_orders,
+                ctx.func_impure,
+                ctx.caller_order,
+                w.caller_region,
+                w.stage1_call,
+                w.stage2_call,
+                stage1.effect,
+                step_index,
+              ) {
+                #err(e) -> #err(e),
+                #ok -> #ok(
+                  TrmcStagePlan(
+                    caller_func: w.caller_func,
+                    caller_region: w.caller_region,
+                    stage1_call: w.stage1_call,
+                    stage2_call: w.stage2_call,
+                    stage1:,
+                    stage2:,
+                  ),
                 ),
-              ),
-            },
+              },
+            }
           },
         },
       },

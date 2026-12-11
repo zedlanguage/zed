@@ -1,0 +1,331 @@
+//! Core WebAssembly 2.0 + WasmGC + SIMD128 module section dispatcher & structural metadata validator
+//! (`PortCaps = []`).
+
+import leb128.{get_byte};
+
+import validate_mod_types.{
+  WasmModMeta,
+  decode_valtype_at,
+  fail_meta,
+  glob_count,
+  parse_sec_type,
+  pk_pos,
+  pk_val,
+  read_limits,
+  read_u32_pk,
+  read_wasm_name,
+  skip_const_expr,
+  ty_count,
+  ty_fld,
+};
+
+/// Parses one Import entry (`kind`: `0=func, 1=table, 2=mem, 3=global`) at [cur] within `[0..end)`.
+local parse_one_import(bytes: [int], cur: int, end: int, mm: WasmModMeta) -> (WasmModMeta, int) {
+  (_, _, p1) = read_wasm_name(bytes, cur, end);
+  (_, _, p2) = if p1 >= 0 then read_wasm_name(bytes, p1, end) else (0, 0, -1);
+  kind = if p2 >= 0 && p2 < end then get_byte(bytes, p2, -1) else -1;
+  if kind == 0 {
+    pk = read_u32_pk(bytes, p2 + 1, end);
+    ti = if pk >= 0 then pk_val(pk) else -1;
+    if pk < 0 || ti >= ty_count(mm) || ty_fld(mm, ti, 0, -1) != 0 { (fail_meta(mm, 4), -1) } else {
+      (mm with { imp_fn_cnt = mm.imp_fn_cnt + 1, fn_ty = mm.fn_ty.push(ti) }, pk_pos(pk))
+    }
+  } else if kind == 1 {
+    (_, pt) = decode_valtype_at(bytes, p2 + 1, end, false);
+    np = if pt >= 0 then read_limits(bytes, pt, end, 65536) else -1;
+    if np < 0 then (fail_meta(mm, 4), -1) else (mm with { table_cnt = mm.table_cnt + 1 }, np)
+  } else if kind == 2 {
+    np = read_limits(bytes, p2 + 1, end, 65536);
+    if np < 0 || mm.mem_cnt >= 1 then (fail_meta(mm, 4), -1) else (mm with { mem_cnt = mm.mem_cnt + 1 }, np)
+  } else if kind == 3 {
+    (gt, pg) = decode_valtype_at(bytes, p2 + 1, end, false);
+    mu = if pg >= 0 && pg < end then get_byte(bytes, pg, -1) else -1;
+    if pg < 0 || mu != 0 && mu != 1 then (fail_meta(mm, 4), -1) else (
+      mm with { globs = mm.globs.push(gt).push(mu) },
+      pg + 1,
+    )
+  } else { (fail_meta(mm, 4), -1) }
+}
+
+/// Parses Import (`2`), Function (`3`), Table (`4`), Memory (`5`), and Global (`6`) sections.
+local parse_sec_decl(bytes: [int], sid: int, start: int, end: int, m: WasmModMeta) -> WasmModMeta {
+  pk = read_u32_pk(bytes, start, end);
+  if pk < 0 { fail_meta(m, 4) } else {
+    cnt = pk_val(pk);
+    st = loop i {
+      initial .cur = pk_pos(pk);
+      initial .mm = m;
+      while i < cnt && mm.ok;
+      if sid == 2 {
+        (nm, np) = parse_one_import(bytes, cur, end, mm);
+        mm' = nm;
+        cur' = np;
+      } else if sid == 3 {
+        tpk = read_u32_pk(bytes, cur, end);
+        ti = if tpk >= 0 then pk_val(tpk) else -1;
+        if tpk < 0 || ti >= ty_count(mm) || ty_fld(mm, ti, 0, -1) != 0 {
+          mm' = fail_meta(mm, 4);
+        } else {
+          mm' = mm with { def_fn_cnt = mm.def_fn_cnt + 1, fn_ty = mm.fn_ty.push(ti) };
+          cur' = pk_pos(tpk);
+        };
+      } else if sid == 4 {
+        (_, pt) = decode_valtype_at(bytes, cur, end, false);
+        np = if pt >= 0 then read_limits(bytes, pt, end, 65536) else -1;
+        if np < 0 {
+          mm' = fail_meta(mm, 4);
+        } else {
+          mm' = mm with { table_cnt = mm.table_cnt + 1 };
+          cur' = np;
+        };
+      } else if sid == 5 {
+        np = read_limits(bytes, cur, end, 65536);
+        if np < 0 || mm.mem_cnt >= 1 {
+          mm' = fail_meta(mm, 4);
+        } else {
+          mm' = mm with { mem_cnt = mm.mem_cnt + 1 };
+          cur' = np;
+        };
+      } else {
+        (gt, pg) = decode_valtype_at(bytes, cur, end, false);
+        mu = if pg >= 0 && pg < end then get_byte(bytes, pg, -1) else -1;
+        np = if pg >= 0 && (mu == 0 || mu == 1) then skip_const_expr(
+          bytes,
+          pg + 1,
+          end,
+          glob_count(mm),
+        ) else -1;
+        if np < 0 {
+          mm' = fail_meta(mm, 4);
+        } else {
+          mm' = mm with { globs = mm.globs.push(gt).push(mu) };
+          cur' = np;
+        };
+      };
+    };
+    if st.mm.ok && st.cur != end then fail_meta(st.mm, 4) else st.mm
+  }
+}
+
+/// Computes a 61-bit FNV/polynomial hash over `bytes[start .. start + len)` for `$O(1)` duplicate lookup.
+local hash_name_slice(bytes: [int], start: int, len: int) -> int = loop k {
+  initial .h = len * 1315423911 + 2166136261;
+  while k < len;
+  h' = (h * 131 + get_byte(bytes, start + k, 0) + 1) mod 2305843009213693951;
+}.h;
+
+/// Checks whether byte slice `[a .. a + len)` equals `[b .. b + len)` in [bytes].
+local slices_eq(bytes: [int], a: int, b: int, len: int) -> bool = loop k {
+  initial .eq = true;
+  while k < len && eq;
+  if get_byte(bytes, a + k, -1) != get_byte(bytes, b + k, -2) {
+    eq' = false;
+  };
+}.eq;
+
+/// Parses Export (`7`) checking UTF-8 names, `$O(N)` duplicate export rejection, and exact index bounds.
+local parse_sec_export(bytes: [int], start: int, end: int, m: WasmModMeta) -> WasmModMeta {
+  pk = read_u32_pk(bytes, start, end);
+  if pk < 0 { fail_meta(m, 4) } else {
+    cnt = pk_val(pk);
+    tot_fn = m.imp_fn_cnt + m.def_fn_cnt;
+    st = loop i {
+      initial .cur = pk_pos(pk);
+      initial .ok = true;
+      initial seen: Map(int, int) = Map();
+      initial noffs: [int] = [];
+      initial nlens: [int] = [];
+      while i < cnt && ok;
+      (ns, nl, p1) = read_wasm_name(bytes, cur, end);
+      kind = if p1 >= 0 && p1 < end then get_byte(bytes, p1, -1) else -1;
+      h = if p1 >= 0 then hash_name_slice(bytes, ns, nl) else 0;
+      prev = seen.get(h) else #notFound -> -1;
+      dup = p1 < 0
+        || prev >= 0 && get_byte(nlens, prev, -1) == nl && slices_eq(bytes, get_byte(noffs, prev, 0), ns, nl);
+      ix = if !dup && kind >= 0 && kind <= 3 then read_u32_pk(bytes, p1 + 1, end) else -1;
+      lim = if kind == 0 then tot_fn else if kind == 1 then m.table_cnt else if kind
+        == 2 then m.mem_cnt else glob_count(m);
+      if ix < 0 || pk_val(ix) >= lim {
+        ok' = false;
+      } else {
+        seen' = seen.set(h, noffs.len);
+        noffs' = noffs.push(ns);
+        nlens' = nlens.push(nl);
+        cur' = pk_pos(ix);
+      };
+    };
+    if !st.ok || st.cur != end then fail_meta(m, 4) else m with { exp_cnt = cnt }
+  }
+}
+
+/// Parses Element (`9`) active table segments checking init expr and func index bounds.
+local parse_sec_element(bytes: [int], start: int, end: int, m: WasmModMeta) -> WasmModMeta {
+  pk = read_u32_pk(bytes, start, end);
+  if pk < 0 { fail_meta(m, 4) } else {
+    cnt = pk_val(pk);
+    tot_fn = m.imp_fn_cnt + m.def_fn_cnt;
+    st = loop i {
+      initial .cur = pk_pos(pk);
+      initial .ok = true;
+      while i < cnt && ok;
+      flg = if cur < end then get_byte(bytes, cur, -1) else -1;
+      p1 = if flg == 0 && m.table_cnt > 0 then skip_const_expr(bytes, cur + 1, end, glob_count(m)) else -1;
+      fpk = if p1 >= 0 then read_u32_pk(bytes, p1, end) else -1;
+      if fpk < 0 {
+        ok' = false;
+      } else {
+        fc = pk_val(fpk);
+        fs = loop k {
+          initial .p = pk_pos(fpk);
+          initial .fok = true;
+          while k < fc && fok;
+          ipk = read_u32_pk(bytes, p, end);
+          if ipk < 0 || pk_val(ipk) >= tot_fn {
+            fok' = false;
+          } else {
+            p' = pk_pos(ipk);
+          };
+        };
+        ok' = fs.fok;
+        cur' = fs.p;
+      };
+    };
+    if !st.ok || st.cur != end then fail_meta(m, 4) else m
+  }
+}
+
+/// Parses Start (`8`), Element (`9`), Code header (`10`), Data (`11`), and DataCount (`12`) sections.
+local parse_sec_tail(bytes: [int], sid: int, start: int, end: int, m: WasmModMeta) -> WasmModMeta {
+  tot_fn = m.imp_fn_cnt + m.def_fn_cnt;
+  if sid == 8 {
+    pk = read_u32_pk(bytes, start, end);
+    ty = if pk >= 0 && pk_val(pk) < tot_fn then get_byte(m.fn_ty, pk_val(pk), -1) else -1;
+    ok = pk >= 0 && pk_pos(pk) == end && ty >= 0 && ty_fld(m, ty, 2, -1) == 0 && ty_fld(m, ty, 4, -1) == 0;
+    if ok then m else fail_meta(m, 4)
+  } else if sid == 9 { parse_sec_element(bytes, start, end, m) } else if sid == 10 {
+    pk = read_u32_pk(bytes, start, end);
+    if pk < 0 then fail_meta(m, 4) else m with {
+      code_cnt = pk_val(pk),
+      code_start = pk_pos(pk),
+      code_end = end,
+    }
+  } else if sid == 12 {
+    pk = read_u32_pk(bytes, start, end);
+    if pk < 0 || pk_pos(pk) != end then fail_meta(m, 4) else m with { data_decl = pk_val(pk) }
+  } else {
+    pk = read_u32_pk(bytes, start, end);
+    if pk < 0 { fail_meta(m, 4) } else {
+      cnt = pk_val(pk);
+      st = loop i {
+        initial .cur = pk_pos(pk);
+        initial .ok = true;
+        while i < cnt && ok;
+        flg = if cur < end then get_byte(bytes, cur, -1) else -1;
+        p_len = if flg == 0 {
+          if m.mem_cnt == 0 then -1 else skip_const_expr(bytes, cur + 1, end, glob_count(m))
+        } else if flg == 1 { cur + 1 } else { -1 };
+        bpk = if p_len >= 0 then read_u32_pk(bytes, p_len, end) else -1;
+        if bpk < 0 || pk_pos(bpk) + pk_val(bpk) > end {
+          ok' = false;
+        } else {
+          cur' = pk_pos(bpk) + pk_val(bpk);
+        };
+      };
+      if !st.ok || st.cur != end then fail_meta(m, 4) else m with { data_seen = cnt }
+    }
+  }
+}
+
+/// Canonical monotonic ordering rank for non-custom Wasm 2.0 section IDs (`1..=12`).
+local mod_sec_rank(sid: int[1..=12]) -> int = match sid {
+  1 -> 1,
+  2 -> 2,
+  3 -> 3,
+  4 -> 4,
+  5 -> 5,
+  6 -> 6,
+  7 -> 7,
+  8 -> 8,
+  9 -> 9,
+  12 -> 10,
+  10 -> 11,
+  11 -> 12,
+};
+
+/// Constructs the initial empty `WasmModMeta` record.
+local empty_mod_meta() -> WasmModMeta {
+  e: [int] = [];
+  WasmModMeta(
+    ok: true,
+    err_code: 0,
+    sec_cnt: 0,
+    sec_type_cnt: 0,
+    imp_fn_cnt: 0,
+    def_fn_cnt: 0,
+    code_cnt: 0,
+    exp_cnt: 0,
+    table_cnt: 0,
+    mem_cnt: 0,
+    data_decl: -1,
+    data_seen: 0,
+    code_start: -1,
+    code_end: -1,
+    ty_meta: e,
+    ty_pool: e,
+    fn_ty: e,
+    globs: e,
+  )
+}
+
+/// Parses and structurally validates all sections (`0..=12`) of a core WebAssembly module in `$O(N)`.
+parse_wasm_module_meta(bytes: [int]) -> WasmModMeta {
+  init = empty_mod_meta();
+  n = bytes.len;
+  hdr_ok = n >= 8
+    && get_byte(bytes, 0, -1) == 0
+    && get_byte(bytes, 1, -1) == 97
+    && get_byte(bytes, 2, -1) == 115
+    && get_byte(bytes, 3, -1) == 109
+    && get_byte(bytes, 4, -1) == 1
+    && get_byte(bytes, 5, -1) == 0
+    && get_byte(bytes, 6, -1) == 0
+    && get_byte(bytes, 7, -1) == 0;
+  if !hdr_ok { fail_meta(init, 1) } else {
+    st = loop {
+      initial pos = 8;
+      initial prev_rank = 0;
+      initial .mm = init;
+      while pos < n && mm.ok;
+      sid = get_byte(bytes, pos, -1);
+      if sid < 0 || sid > 12 {
+        mm' = fail_meta(mm, 2);
+      } else if sid != 0 && mod_sec_rank(sid) <= prev_rank {
+        mm' = fail_meta(mm, 3);
+      } else {
+        pk = read_u32_pk(bytes, pos + 1, n);
+        if pk < 0 || pk_pos(pk) + pk_val(pk) > n {
+          mm' = fail_meta(mm, 4);
+        } else {
+          s0 = pk_pos(pk);
+          end_pos = s0 + pk_val(pk);
+          nxt_m = if sid == 0 {
+            (_, _, np) = read_wasm_name(bytes, s0, end_pos);
+            if np < 0 then fail_meta(mm, 4) else mm
+          } else if sid == 1 { parse_sec_type(bytes, s0, end_pos, mm) } else if sid >= 2 && sid <= 6 {
+            parse_sec_decl(bytes, sid, s0, end_pos, mm)
+          } else if sid == 7 { parse_sec_export(bytes, s0, end_pos, mm) } else {
+            parse_sec_tail(bytes, sid, s0, end_pos, mm)
+          };
+          if sid != 0 {
+            prev_rank' = mod_sec_rank(sid);
+          };
+          mm' = nxt_m with { sec_cnt = nxt_m.sec_cnt + 1 };
+          pos' = end_pos;
+        };
+      };
+    };
+    fin = st.mm;
+    if !fin.ok { fin } else if fin.def_fn_cnt != fin.code_cnt { fail_meta(fin, 5) } else if fin.data_decl >= 0
+      && fin.data_decl != fin.data_seen { fail_meta(fin, 4) } else { fin }
+  }
+}

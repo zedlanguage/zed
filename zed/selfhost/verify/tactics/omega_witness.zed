@@ -3,6 +3,8 @@
 //! Mirrors: crates/zed-verify/src/tactics/omega_witness.rs (`bounds_for_var`, `pick_int_in_bounds`,
 //! `extract_witness_or_resolve_gray`, `bounded_gray_box_search`).
 
+import ds.id.{fill_ints, set_int};
+
 import verify.codec_int.{int_div_floor};
 
 import verify.linear.{LinearIneq, LinearTerm, ineq_const};
@@ -10,6 +12,8 @@ import verify.linear.{LinearIneq, LinearTerm, ineq_const};
 import verify.tactics.omega_prune.{verify_integer_assignment};
 
 import verify.tactics.omega_state.{SolverState, tracked_row_empty};
+
+import zir.arr.{get_int};
 
 /// Optional exact integer slot used during reverse-elimination assignment.
 ///
@@ -70,22 +74,55 @@ local collect_all_rows(state: SolverState) -> [LinearIneq] = loop i {
   out
 };
 
-/// Computes exact integer interval `(lo, hi)` allowed for [var] given [assigned].
-///
-/// ## Params
-/// - [rows]: All active and eliminated rows from elimination.
-/// - [var]: Target variable being back-substituted.
-/// - [assigned]: Already-assigned values for later-eliminated variables.
-///
-/// ## Returns
-/// Tightest `(OptInt, OptInt)` lower and upper bounds implied by [rows].
-bounds_for_var(rows: [LinearIneq], var: int, assigned: [OptInt]) -> (OptInt, OptInt) {
-  res = loop ri {
-    initial .lo: OptInt = #none;
-    initial .hi: OptInt = #none;
+/// Helper `VarRowIndex` synced from Rust implementation.
+local struct VarRowIndex { head: [int], row_id: [int], next: [int] }
+
+/// Helper `index_rows_by_var` synced from Rust implementation.
+local index_rows_by_var(rows: [LinearIneq], num_vars: int) -> VarRowIndex {
+  st = loop ri {
+    initial .head = fill_ints(num_vars, -1);
+    initial .row_id: [int] = [];
+    initial .next: [int] = [];
     while ri < rows.len;
     row = rows[ri] else #outOfBounds -> ineq_const(0);
-    // Evaluate all other variables in `row`; skip if any other variable is unassigned.
+    inner = loop ti {
+      initial .h = head;
+      initial .rid = row_id;
+      initial .nx = next;
+      while ti < row.terms.len;
+      t = row.terms[ti] else #outOfBounds -> LinearTerm(var: 0, coeff: 0);
+      v = t.var;
+      if v >= 0 && v < num_vars {
+        prev_e = get_int(h, v, -1);
+        already = prev_e >= 0 && get_int(rid, prev_e, -1) == ri;
+        if !already {
+          eid = rid.len;
+          rid' = rid.push(ri);
+          nx' = nx.push(prev_e);
+          h' = set_int(h, v, eid);
+        };
+      };
+    };
+    head' = inner.h;
+    row_id' = inner.rid;
+    next' = inner.nx;
+  };
+  VarRowIndex(head: st.head, row_id: st.row_id, next: st.next)
+}
+
+/// Helper `bounds_for_var_indexed` synced from Rust implementation.
+local bounds_for_var_indexed(rows: [LinearIneq], by_var: VarRowIndex, var: int, assigned: [OptInt]) -> (
+  OptInt,
+  OptInt,
+) {
+  res = loop {
+    initial eid = get_int(by_var.head, var, -1);
+    initial .lo: OptInt = #none;
+    initial .hi: OptInt = #none;
+    while eid >= 0;
+    ri = get_int(by_var.row_id, eid, -1);
+    eid' = get_int(by_var.next, eid, -1);
+    row = rows[ri] else #outOfBounds -> ineq_const(0);
     scan = loop ti {
       initial .target_c: OptInt = #none;
       initial .rest = 0;
@@ -123,6 +160,20 @@ bounds_for_var(rows: [LinearIneq], var: int, assigned: [OptInt]) -> (OptInt, Opt
     };
   };
   (res.lo, res.hi)
+}
+
+/// Computes exact integer interval `(lo, hi)` allowed for [var] given [assigned].
+///
+/// ## Params
+/// - [rows]: All active and eliminated rows from elimination.
+/// - [var]: Target variable being back-substituted.
+/// - [assigned]: Already-assigned values for later-eliminated variables.
+///
+/// ## Returns
+/// Tightest `(OptInt, OptInt)` lower and upper bounds implied by [rows].
+bounds_for_var(rows: [LinearIneq], var: int, assigned: [OptInt]) -> (OptInt, OptInt) {
+  by_var = index_rows_by_var(rows, assigned.len);
+  bounds_for_var_indexed(rows, by_var, var, assigned)
 }
 
 /// Picks a deterministic integer inside `[lo, hi]` (preferring `0` when feasible).
@@ -167,13 +218,14 @@ local unwrap_assigned_env(assigned: [OptInt]) -> [int] = loop i {
 extract_witness_or_resolve_gray(state: SolverState) -> #ok([int]) | #err(OptInt) {
   n = state.problem.domains.len;
   all_rows = collect_all_rows(state);
+  by_var = index_rows_by_var(all_rows, n);
   back = loop step {
     initial .assigned = fill_none_ints(n);
     initial .stuck: OptInt = #none;
     while step < state.elim_order.len && stuck is #none;
     rev_idx = state.elim_order.len - 1 - step;
     var = state.elim_order[rev_idx] else #outOfBounds -> 0;
-    (lo, hi) = bounds_for_var(all_rows, var, assigned);
+    (lo, hi) = bounds_for_var_indexed(all_rows, by_var, var, assigned);
     match pick_int_in_bounds(lo, hi) {
       #some(val) -> {
         assigned' = set_opt_int(assigned, var, #some(val));
@@ -213,12 +265,13 @@ bounded_gray_box_search(state: SolverState) -> #some([int]) | #none {
     last_var = state.elim_order[state.elim_order.len - 1] else #outOfBounds -> 0;
     all_rows = collect_all_rows(state);
     n = state.problem.domains.len;
-    (lo_opt, hi_opt) = bounds_for_var(all_rows, last_var, fill_none_ints(n));
+    by_var = index_rows_by_var(all_rows, n);
+    (lo_opt, hi_opt) = bounds_for_var_indexed(all_rows, by_var, last_var, fill_none_ints(n));
     match pick_int_in_bounds(lo_opt, hi_opt) {
       #none -> #none,
       #some(center) -> {
         max_probes = min(state.budget.max_box_samples, 128);
-        probe_gray_slices(state, all_rows, last_var, center, lo_opt, hi_opt, max_probes)
+        probe_gray_slices(state, all_rows, by_var, last_var, center, lo_opt, hi_opt, max_probes)
       },
     }
   }
@@ -240,6 +293,7 @@ bounded_gray_box_search(state: SolverState) -> #some([int]) | #none {
 local probe_gray_slices(
   state: SolverState,
   all_rows: [LinearIneq],
+  by_var: VarRowIndex,
   last_var: int,
   center: int,
   lo_opt: OptInt,
@@ -262,7 +316,7 @@ local probe_gray_slices(
         while k < state.elim_order.len && ok;
         var = state.elim_order[state.elim_order.len - 1 - k] else #outOfBounds -> 0;
         if var != last_var {
-          (l, u) = bounds_for_var(all_rows, var, assigned);
+          (l, u) = bounds_for_var_indexed(all_rows, by_var, var, assigned);
           match pick_int_in_bounds(l, u) {
             #some(v) -> {
               assigned' = set_opt_int(assigned, var, #some(v));

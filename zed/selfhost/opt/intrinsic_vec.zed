@@ -217,9 +217,10 @@ plan_tier_vectorization(
   elem: SimdElemKind,
   is_cryptosafe: bool,
 ) -> TierVectorPlan | VecError {
+  eff_crypto = is_cryptosafe || module.cryptosafe_funcs.len > 0;
   target_spec = simd_target_for_tier(tier);
   tu = tier_wrapper_tile_and_unroll(tier);
-  active_intrinsics = collect_active_intrinsics(tier, is_cryptosafe);
+  active_intrinsics = collect_active_intrinsics(tier, eff_crypto);
   is_scalar = match target_spec.isa { #scalarOnly -> true, _ -> false };
   if is_scalar {
     TierVectorPlan(
@@ -232,9 +233,9 @@ plan_tier_vectorization(
       slp_plan: opt_slp_plan_none(),
     )
   } else {
-    lp_s = split_loop_res(plan_module_loop_vectorization(module, ddg, target_spec, elem, is_cryptosafe));
+    lp_s = split_loop_res(plan_module_loop_vectorization(module, ddg, target_spec, elem, eff_crypto));
     if lp_s.has_err { lp_s.err } else {
-      sp_s = split_slp_res(plan_module_slp_packs(module, target_spec, is_cryptosafe));
+      sp_s = split_slp_res(plan_module_slp_packs(module, target_spec, eff_crypto));
       if sp_s.has_err { sp_s.err } else {
         TierVectorPlan(
           tier_name: tier.name,

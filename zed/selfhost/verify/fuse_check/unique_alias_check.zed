@@ -12,7 +12,7 @@ import zir.arr.{get_int};
 
 import zir.ir.{ValueDef, ZirModule};
 
-/// Region ownership metadata built in one BFS pass over a [ZirModule].
+/// Region ownership metadata built in one BFS pass over a `ZirModule`.
 ///
 /// Uses `-1` as the absent sentinel in all dense `RegionId`-indexed arrays.
 ///
@@ -110,7 +110,7 @@ local fail_consume_acc(acc: ConsumeAcc) -> ConsumeAcc = ConsumeAcc(
 /// Returns `#gamma` branch ownership info if [rid] is a direct branch of a `#gamma` in [def_reg].
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [owners]: Precomputed [RegionOwners].
 /// - [rid]: Candidate branch `RegionId`.
 /// - [def_reg]: Defining `RegionId` of the unique value.
@@ -159,7 +159,7 @@ local ctrl_in_reg(owners: RegionOwners, rid: int, def_reg: int) -> #some(CtrlInR
 /// Validates a branch consuming site in [opt_ur] belongs to [def_scope] and a `#gamma` in [def_reg].
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [def_reg]: Defining `RegionId`.
 /// - [def_scope]: Non-branch owner of [def_reg] (`-1` if absent).
 /// - [opt_ur]: Optional use `RegionId`.
@@ -183,7 +183,7 @@ local branch_consume_info(
 /// Updates [acc] with one consuming site `(opt_ur, pos)` inside [summarize_consuming_sites].
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [def_reg]: Defining `RegionId`.
 /// - [def_scope]: Non-branch owner of [def_reg].
 /// - [opt_ur]: Optional consuming `RegionId`.
@@ -261,7 +261,7 @@ local step_consume_acc(
 /// Mirrors `unique_alias::summarize_consuming_sites`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [def_reg]: Defining `RegionId`.
 /// - [def_scope]: Non-branch owner of [def_reg].
 /// - [use_sites]: Recorded [UseSite] list for the unique value.
@@ -440,7 +440,7 @@ local borrowed_read_safe_before(
 /// Mirrors `unique_alias::unique_use_sites_conflict`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [vid]: Target `ValueId`.
 /// - [use_sites]: Collected [UseSite] entries for [vid].
 /// - [owners]: Precomputed [RegionOwners].
@@ -453,22 +453,24 @@ unique_use_sites_conflict(m: ZirModule, vid: int, use_sites: [UseSite], owners: 
   vd = m.values[vid] else #outOfBounds -> ValueDef(region: -1, origin: #regionParam(-1, 0), name: #none);
   def_reg = vd.region;
   def_scope = get_int(owners.non_branch_owner, def_reg, -1);
-  def_lam = get_int(owners.lambda_owner, def_reg, -1);
-  match summarize_consuming_sites(m, def_reg, def_scope, use_sites, owners) {
-    #none -> true,
-    #some(summary) -> loop i {
-      initial conflict = false;
-      while i < use_sites.len && !conflict;
-      site = use_sites[i] else #outOfBounds -> #consuming(#none, 0);
-      if site is #borrowed {
-        conflict' = match site {
-          #borrowed(r_read, pos_read) -> {
-            bad_lam = get_int(owners.lambda_owner, r_read, -1) != def_lam;
-            bad_lam || !borrowed_read_safe_before(def_reg, r_read, pos_read, summary, owners)
-          },
+  if def_scope < 0 { true } else {
+    def_lam = get_int(owners.lambda_owner, def_reg, -1);
+    match summarize_consuming_sites(m, def_reg, def_scope, use_sites, owners) {
+      #none -> true,
+      #some(summary) -> loop i {
+        initial conflict = false;
+        while i < use_sites.len && !conflict;
+        site = use_sites[i] else #outOfBounds -> #consuming(#none, 0);
+        if site is #borrowed {
+          conflict' = match site {
+            #borrowed(r_read, pos_read) -> {
+              bad_lam = get_int(owners.lambda_owner, r_read, -1) != def_lam;
+              bad_lam || !borrowed_read_safe_before(def_reg, r_read, pos_read, summary, owners)
+            },
+          };
         };
-      };
-      conflict
-    },
+        conflict
+      },
+    }
   }
 };

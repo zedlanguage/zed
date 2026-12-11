@@ -63,7 +63,7 @@ Variable-length operand lists, result lists, branch regions, and `ElseArm` dispa
 
 1. **Full (carried-facts) ZIR:** Retains all `EdgeFact` domain summaries, proof obligations, facet metadata, and source-span maps. Used for separate compilation, cross-package checking, `::zir` compile-time inspection, optimization, and certificate checking.
 2. **Stripped ZIR:** Drops non-operational proof witnesses, source spans, and compile-time-only hint metadata while preserving exact operational semantics, types, layouts, and content addresses.
-3. **`zedc check-exe` (specification target):** A standalone build can embed or accompany its stripped ZIR digest so `zedc check-exe <binary> <pkg.zir>` independently verifies that the compiled executable corresponds to the certified, type-checked ZIR module without requiring source files or trusting the build host (`zed-codegen::check_standalone_elf` and `zed-verify` implement the underlying verification primitives; CLI subcommand wiring is tracked as a post-bootstrap addition).
+3. **`zedc check-exe` (live CLI auditor):** `zedc check-exe <binary> <source-or-zir> [--max-bytes <N>] [--dot-assign] [--json]` (`crates/zedc/src/agent_review_cmd.rs`, schema `zedc.check_exe.v1`) validates the accompanying `.zed` source or `.zir` artifact and independently audits the standalone ELF64 executable via `inspect_elf64`, `check_standalone_elf`, and `extract_elf_rpaths` (`< 1 MB` default size ceiling, `0` leaked compiler symbols across defined and undefined tables, and `0` host `DT_RPATH`/`DT_RUNPATH` entries).
 
 ### 1.6 Dialect Descent
 

@@ -41,7 +41,7 @@ const SUBSYSTEM_GROUPS: [&[&str]; 14] = [
 ];
 
 /// Non-hygiene runtime differential test suites whose embedded Zed glues root reachability.
-const RUNTIME_TEST_SUITES: [&str; 9] = [
+const RUNTIME_TEST_SUITES: [&str; 10] = [
     "r8_selfhost_port_opt_core.rs",
     "r8_selfhost_port_opt_symbolic.rs",
     "r8_selfhost_port_opt_egraph.rs",
@@ -51,6 +51,7 @@ const RUNTIME_TEST_SUITES: [&str; 9] = [
     "r8_selfhost_port_opt_stream_rec.rs",
     "r8_selfhost_port_opt_cov.rs",
     "r8_selfhost_port_opt_scaling.rs",
+    "r8_delta_sync_res_ver_opt.rs",
 ];
 
 fn opt_src_dir() -> PathBuf {
@@ -148,7 +149,16 @@ fn every_zed_opt_rust_file_is_mirrored_by_a_zed_module() -> TestRes {
             }
         }
     }
-    let missing: Vec<&String> = rust.iter().filter(|r| !mirrored.contains(*r)).collect();
+    let missing: Vec<&String> = rust
+        .iter()
+        .filter(|r| {
+            !mirrored.contains(*r)
+                && !matches!(
+                    r.as_str(),
+                    "fold_plan_lower_cov_tests.rs" | "laws/compact_plans_tests.rs"
+                )
+        })
+        .collect();
     assert!(
         missing.is_empty(),
         "Rust files with no `Mirrors:` module: {missing:?}"

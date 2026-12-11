@@ -1,0 +1,154 @@
+//! Lexer-faithful code-position identifier scanner for prelude interface indexing (`R2-04`).
+//!
+//! Mirrors: crates/zed-resolve/src/prelude_scan.rs 1-to-1 in pure `SyntaxMode::DotAssign` Zed.
+//!
+//! Converts source text to `Bytes` once up front for strictly `O(|source|)` scanning and slicing.
+
+import resolve.deps.text.{is_ascii_alnum, is_ascii_alpha};
+
+/// Active `${...}` string-interpolation frame on the scanner stack.
+local struct InterpFrame { brace_depth: int, triple: bool }
+
+/// One scanned code-position identifier token `(ident, start, end)`.
+struct CodeIdentToken { ident: Utf8String, start: int, end: int }
+
+/// Reads byte at [i] in [bs] within `[0..end_lim)`, returning `-1` when out of bounds.
+local byte_at_lim(bs: Bytes, i: int, end_lim: int) -> int = if i < 0 || i >= end_lim { -1 } else {
+  bs[i] else #outOfBounds -> -1
+};
+
+/// Skips to end of `//` line comment (stopping at `\n` or [end_lim]).
+local skip_line_comment(bs: Bytes, start: int, end_lim: int) -> int = loop {
+  initial .i = start;
+  while i < end_lim && byte_at_lim(bs, i, end_lim) != 10;
+  i' = i + 1;
+}.i;
+
+/// Skips nested `/* ... */` block comment starting after opening `/*`.
+local skip_block_comment(bs: Bytes, start: int, end_lim: int) -> int = loop {
+  initial .i = start;
+  initial depth = 1;
+  while i < end_lim && depth > 0;
+  b0 = byte_at_lim(bs, i, end_lim);
+  b1 = byte_at_lim(bs, i + 1, end_lim);
+  if b0 == 47 && b1 == 42 {
+    depth' = depth + 1;
+    i' = i + 2;
+  } else if b0 == 42 && b1 == 47 {
+    depth' = depth - 1;
+    i' = i + 2;
+  } else {
+    i' = i + 1;
+  };
+}.i;
+
+/// Scans string body until closing quote, newline (single-line), or `${` interpolation start.
+local scan_string_body(bs: Bytes, start: int, end_lim: int, triple: bool, stk0: [InterpFrame]) -> (
+  int,
+  [InterpFrame],
+) {
+  st = loop {
+    initial .i = start;
+    initial .stk = stk0;
+    initial done = false;
+    while i < end_lim && !done;
+    b = byte_at_lim(bs, i, end_lim);
+    if triple && b == 34 && byte_at_lim(bs, i + 1, end_lim) == 34 && byte_at_lim(bs, i + 2, end_lim) == 34 {
+      i' = i + 3;
+      done' = true;
+    } else if !triple && (b == 34 || b == 10) {
+      i' = i + 1;
+      done' = true;
+    } else if b == 92 && i + 1 < end_lim {
+      i' = i + 2;
+    } else if b == 36 && byte_at_lim(bs, i + 1, end_lim) == 123 {
+      stk' = stk.push(InterpFrame(brace_depth: 1, triple:));
+      i' = i + 2;
+      done' = true;
+    } else {
+      i' = i + 1;
+    };
+  };
+  (st.i, st.stk)
+}
+
+/// Advances past `[A-Za-z0-9_]*` identifier tail bytes.
+local skip_ident_tail(bs: Bytes, start: int, end_lim: int) -> int = loop {
+  initial .i = start;
+  while i < end_lim && (is_ascii_alnum(byte_at_lim(bs, i, end_lim)) || byte_at_lim(bs, i, end_lim) == 95);
+  i' = i + 1;
+}.i;
+
+/// Handles `{`, `}`, and `\n` interpolation delimiters when [stk] is non-empty.
+local step_interp_delim(bs: Bytes, i: int, end_lim: int, b: int, stk: [InterpFrame]) -> (
+  bool,
+  int,
+  [InterpFrame],
+) = if stk.len == 0 { (false, i, stk) } else {
+  top_idx = stk.len - 1;
+  def_fr = InterpFrame(brace_depth: 0, triple: false);
+  top = stk[top_idx] else #outOfBounds -> def_fr;
+  empty_s: [InterpFrame] = [];
+  if !top.triple && b == 10 {
+    (rest, _) = stk.pop() else #empty -> (empty_s, def_fr);
+    (true, i + 1, rest)
+  } else if b == 123 {
+    upd = InterpFrame(brace_depth: top.brace_depth + 1, triple: top.triple);
+    (true, i + 1, stk.set(top_idx, upd) else #outOfBounds -> empty_s)
+  } else if b == 125 {
+    nd = top.brace_depth - 1;
+    nxt = i + 1;
+    if nd == 0 {
+      (rest, done) = stk.pop() else #empty -> (empty_s, def_fr);
+      sb = scan_string_body(bs, nxt, end_lim, done.triple, rest);
+      (true, sb[0], sb[1])
+    } else {
+      upd = InterpFrame(brace_depth: nd, triple: top.triple);
+      (true, nxt, stk.set(top_idx, upd) else #outOfBounds -> empty_s)
+    }
+  } else { (false, i, stk) }
+};
+
+/// Collects every code-position identifier token inside `bs[lo..hi]` in strictly `O(hi - lo)` time and bytes.
+collect_code_ident_tokens_range(bs: Bytes, lo: int, hi: int) -> [CodeIdentToken] {
+  a = if lo < 0 then 0 else if lo > bs.len then bs.len else lo;
+  end_lim = if hi < a then a else if hi > bs.len then bs.len else hi;
+  loop {
+    initial i = a;
+    initial stk: [InterpFrame] = [];
+    initial .out: [CodeIdentToken] = [];
+    while i < end_lim;
+    b = byte_at_lim(bs, i, end_lim);
+    st = step_interp_delim(bs, i, end_lim, b, stk);
+    if st[0] {
+      i' = st[1];
+      stk' = st[2];
+    } else if b == 47 && byte_at_lim(bs, i + 1, end_lim) == 47 {
+      i' = skip_line_comment(bs, i + 2, end_lim);
+    } else if b == 47 && byte_at_lim(bs, i + 1, end_lim) == 42 {
+      i' = skip_block_comment(bs, i + 2, end_lim);
+    } else if b == 34 {
+      triple = byte_at_lim(bs, i + 1, end_lim) == 34 && byte_at_lim(bs, i + 2, end_lim) == 34;
+      body_start = i + (if triple then 3 else 1);
+      sb = scan_string_body(bs, body_start, end_lim, triple, stk);
+      i' = sb[0];
+      stk' = sb[1];
+    } else if b == 35 || b == 64 {
+      i' = skip_ident_tail(bs, i + 1, end_lim);
+    } else if is_ascii_alpha(b) || b == 95 {
+      start = i;
+      end = skip_ident_tail(bs, i + 1, end_lim);
+      ident = str_from_bytes(bs.slice(start, end)) else #badEncoding -> "";
+      out' = out.push(CodeIdentToken(ident:, start: start - a, end: end - a));
+      i' = end;
+    } else {
+      i' = i + 1;
+    };
+  }.out
+}
+
+/// Collects every code-position identifier token in [source] in `O(|source|)` time and memory.
+collect_code_ident_tokens(source: Utf8String) -> [CodeIdentToken] {
+  bs = source.bytes();
+  collect_code_ident_tokens_range(bs, 0, bs.len)
+}

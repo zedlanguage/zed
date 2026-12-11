@@ -67,22 +67,22 @@ zir_regions_or_empty(module: ZirModule, sp: IdSpan) -> [int] = match zir_region_
   #none -> [],
 };
 
-/// Returns [ElseArm] entries for pool span [sp] in [module], or `[]` when out of bounds.
+/// Returns `ElseArm` entries for pool span [sp] in [module], or `[]` when out of bounds.
 zir_else_arms_or_empty(module: ZirModule, sp: IdSpan) -> [ElseArm] = match zir_else_arms(module, sp) {
   #some(xs) -> xs,
   #none -> [],
 };
 
-/// Returns the [EdgeFact] of [vid] in [module], or [edge_fact_unknown] when out of bounds.
+/// Returns the `EdgeFact` of [vid] in [module], or `edge_fact_unknown` when out of bounds.
 zir_edge_fact_or_unknown(module: ZirModule, vid: int) -> EdgeFact = match zir_edge_fact(module, vid) {
   #some(ef) -> ef,
   #none -> edge_fact_unknown(),
 };
 
-/// Synthetic fallback [Region] for unreachable `#outOfBounds` array defaults.
+/// Synthetic fallback `Region` for unreachable `#outOfBounds` array defaults.
 zir_empty_region() -> Region = Region(kind: #function, params: [], nodes: [], results: []);
 
-/// Synthetic fallback [Node] for unreachable `#outOfBounds` array defaults.
+/// Synthetic fallback `Node` for unreachable `#outOfBounds` array defaults.
 zir_empty_node() -> Node = Node(
   region: 0,
   kind: #returnNode,
@@ -90,19 +90,19 @@ zir_empty_node() -> Node = Node(
   outputs: IdSpan(start: 0, len: 0),
 );
 
-/// Synthetic fallback [FuncDef] for unreachable `#outOfBounds` array defaults.
+/// Synthetic fallback `FuncDef` for unreachable `#outOfBounds` array defaults.
 zir_empty_func() -> FuncDef = FuncDef(name: sym_id(0), body: 0, exported: false, span: span_synthetic());
 
-/// Synthetic fallback [ValueDef] for unreachable `#outOfBounds` array defaults.
+/// Synthetic fallback `ValueDef` for unreachable `#outOfBounds` array defaults.
 zir_empty_value_def() -> ValueDef = ValueDef(region: 0, origin: #regionParam(0, 0), name: #none);
 
-/// Converts a live `zir.facts.OptInt` into an [OptIntVal].
+/// Converts a live `zir.facts.OptInt` into an `OptIntVal`.
 local opt_int_to_val(o: OptInt) -> OptIntVal = match o {
   #none -> OptIntVal(has: false, val: 0),
   #some(v) -> OptIntVal(has: true, val: v),
 };
 
-/// Optional `(lo, hi)` integer interval bounds extracted from a [DomainSummary].
+/// Optional `(lo, hi)` integer interval bounds extracted from a `DomainSummary`.
 ///
 /// ## Fields
 /// - [lo]: optional inclusive lower bound.
@@ -137,7 +137,13 @@ local fallback_open_interval(dom: DomainSummary) -> IntBoundPair {
   none_iv = OptIntVal(has: false, val: 0);
   match dom.interval {
     #none -> IntBoundPair(lo: none_iv, hi: none_iv),
-    iv -> IntBoundPair(lo: opt_int_to_val(iv.lo), hi: opt_int_to_val(iv.hi)),
+    iv -> {
+      lo = opt_int_to_val(iv.lo);
+      hi = opt_int_to_val(iv.hi);
+      if lo.has && hi.has && lo.val > hi.val { IntBoundPair(lo: none_iv, hi: none_iv) } else {
+        IntBoundPair(lo:, hi:)
+      }
+    },
   }
 }
 
@@ -150,36 +156,39 @@ local fallback_open_interval(dom: DomainSummary) -> IntBoundPair {
 /// ## Returns
 /// [IntBoundPair] carrying optional inclusive lower and upper bounds.
 domain_int_bounds(dom: DomainSummary) -> IntBoundPair {
-  closed = match dom.interval {
-    #none -> false,
-    iv -> {
-      lo = opt_int_to_val(iv.lo);
-      hi = opt_int_to_val(iv.hi);
-      lo.has && hi.has && lo.val <= hi.val
-    },
-  };
-  if closed { fallback_open_interval(dom) } else {
-    is_sing = match dom.congruence { #none -> false, cg -> cg.modulus == 0 };
-    if is_sing {
-      match dom.congruence {
-        #none -> fallback_open_interval(dom),
-        cg -> IntBoundPair(lo: OptIntVal(has: true, val: cg.rem), hi: OptIntVal(has: true, val: cg.rem)),
-      }
-    } else {
-      match dom.finite_set {
-        #some(fs) -> if fs.len > 0 {
-          first = get_int(fs, 0, 0);
-          st = loop i {
-            initial .lo = first;
-            initial .hi = first;
-            while i < fs.len;
-            v = get_int(fs, i, 0);
-            lo' = if v < lo then v else lo;
-            hi' = if v > hi then v else hi;
-          };
-          IntBoundPair(lo: OptIntVal(has: true, val: st.lo), hi: OptIntVal(has: true, val: st.hi))
-        } else { fallback_open_interval(dom) },
-        #none -> fallback_open_interval(dom),
+  none_iv = OptIntVal(has: false, val: 0);
+  if dom.is_bottom { IntBoundPair(lo: none_iv, hi: none_iv) } else {
+    closed = match dom.interval {
+      #none -> false,
+      iv -> {
+        lo = opt_int_to_val(iv.lo);
+        hi = opt_int_to_val(iv.hi);
+        lo.has && hi.has && lo.val <= hi.val
+      },
+    };
+    if closed { fallback_open_interval(dom) } else {
+      is_sing = match dom.congruence { #none -> false, cg -> cg.modulus == 0 };
+      if is_sing {
+        match dom.congruence {
+          #none -> fallback_open_interval(dom),
+          cg -> IntBoundPair(lo: OptIntVal(has: true, val: cg.rem), hi: OptIntVal(has: true, val: cg.rem)),
+        }
+      } else {
+        match dom.finite_set {
+          #some(fs) -> if fs.len > 0 {
+            first = get_int(fs, 0, 0);
+            st = loop i {
+              initial .lo = first;
+              initial .hi = first;
+              while i < fs.len;
+              v = get_int(fs, i, 0);
+              lo' = if v < lo then v else lo;
+              hi' = if v > hi then v else hi;
+            };
+            IntBoundPair(lo: OptIntVal(has: true, val: st.lo), hi: OptIntVal(has: true, val: st.hi))
+          } else { fallback_open_interval(dom) },
+          #none -> fallback_open_interval(dom),
+        }
       }
     }
   }

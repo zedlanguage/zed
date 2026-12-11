@@ -1,0 +1,170 @@
+//! `ParFoldFlags` bit-level encoding/decoding, carrier inference, and determinism validation (`R3-04`).
+//!
+//! Mirrors: crates/zed-opt/src/fold_plan_lower.rs
+
+import opt.fold_plan.{Determinism, FoldCarrier, FoldPlanError, MonoidOp, PolicyRequest, fold_plan_new};
+
+import zir.facts.{ZirType};
+
+import zir.ir.{ZirModule, zir_edge_fact};
+
+import zir.ir_ids.{ValueId};
+
+/// Synced `struct` `ParFoldFlags` mirroring Rust implementation.
+struct ParFoldFlags { op: int, policy: int, carrier: int, empty_returns_atom: bool }
+
+/// Synced `type` `FoldPlanLowerError` mirroring Rust implementation.
+type FoldPlanLowerError = #invalidZir(Utf8String) | #invalidFoldPlan(FoldPlanError);
+
+/// Synced `fn` `par_fold_flags_encode` mirroring Rust implementation.
+par_fold_flags_encode(flags: ParFoldFlags) -> int {
+  b0 = bitOr(bitOr(bitAnd(flags.op, 15), shl(bitAnd(flags.policy, 3), 4)), shl(bitAnd(flags.carrier, 3), 6));
+  if flags.empty_returns_atom then bitOr(b0, 256) else b0
+}
+
+/// Synced `fn` `par_fold_flags_decode` mirroring Rust implementation.
+par_fold_flags_decode(raw: int) -> #none | #some(ParFoldFlags) {
+  if raw < 0 || bitAnd(raw, 511) != raw { #none } else {
+    op = bitAnd(raw, 15);
+    policy = bitAnd(shr(raw, 4), 3);
+    carrier = bitAnd(shr(raw, 6), 3);
+    if op < 1 || op > 9 || policy > 2 { #none } else {
+      #some(ParFoldFlags(op:, policy:, carrier:, empty_returns_atom: bitAnd(raw, 256) != 0))
+    }
+  }
+}
+
+/// Synced `fn` `op_from_code` mirroring Rust implementation.
+local op_from_code(code: int) -> #none | #some(MonoidOp) = match code {
+  1 -> #some(#add),
+  2 -> #some(#mul),
+  3 -> #some(#min),
+  4 -> #some(#max),
+  5 -> #some(#and),
+  6 -> #some(#or),
+  7 -> #some(#bitAnd),
+  8 -> #some(#bitOr),
+  9 -> #some(#bitXor),
+  _ -> #none,
+};
+
+/// Synced `fn` `theta_op_code` mirroring Rust implementation.
+theta_op_code(op: MonoidOp) -> int = match op {
+  #add -> 1,
+  #mul -> 2,
+  #and -> 5,
+  #or -> 6,
+  #bitAnd -> 7,
+  #bitOr -> 8,
+  #bitXor -> 9,
+  _ -> 0,
+};
+
+/// Synced `fn` `zir_scalar_carrier` mirroring Rust implementation.
+local zir_scalar_carrier(ty: ZirType) -> #none | #some(FoldCarrier) = match ty {
+  #int -> #some(#int),
+  #f64 -> #some(#f64),
+  #bool -> #some(#bool),
+  _ -> #none,
+};
+
+/// Synced `fn` `infer_par_fold_carrier` mirroring Rust implementation.
+infer_par_fold_carrier(module: ZirModule, coll: ValueId, out_vid: ValueId) -> #none | #some(FoldCarrier) {
+  from_coll: #none | #some(FoldCarrier) = match zir_edge_fact(module, coll) {
+    #none -> #none,
+    #some(ef) -> match ef.ty {
+      #array(e) -> zir_scalar_carrier(e),
+      #set(e) -> zir_scalar_carrier(e),
+      #range(e) -> zir_scalar_carrier(e),
+      #map(_, v) -> zir_scalar_carrier(v),
+      _ -> #none,
+    },
+  };
+  match from_coll {
+    #some(c) -> #some(c),
+    #none -> match zir_edge_fact(module, out_vid) {
+      #none -> #none,
+      #some(ef) -> match ef.ty {
+        #union(ms) -> {
+          st = loop i {
+            initial .has = false;
+            initial .found: FoldCarrier = #int;
+            initial .ok = true;
+            while i < ms.len && ok;
+            mt: ZirType = ms[i] else #outOfBounds -> #unknown;
+            if !(mt is #atomAny) && !(mt is #atomSym) {
+              match zir_scalar_carrier(mt) {
+                #none -> {
+                  ok' = false;
+                },
+                #some(c) -> if has && found != c {
+                  ok' = false;
+                } else {
+                  has' = true;
+                  found' = c;
+                },
+              };
+            };
+          };
+          if st.ok && st.has then #some(st.found) else #none
+        },
+        other -> zir_scalar_carrier(other),
+      },
+    },
+  }
+}
+
+/// Synced `fn` `validate_par_fold_flags` mirroring Rust implementation.
+validate_par_fold_flags(
+  module: ZirModule,
+  raw_flags: int,
+  coll: ValueId,
+  out_vid: ValueId,
+  determinism: Determinism,
+) -> { flags: ParFoldFlags, changed: bool } | FoldPlanLowerError = match par_fold_flags_decode(raw_flags) {
+  #none -> #invalidFoldPlan(
+    #policyRejected(#canonicalTree, #add, #int, "ParFold flags operand must be a valid ParFoldFlags const"),
+  ),
+  #some(flags) -> match op_from_code(flags.op) {
+    #none -> #invalidFoldPlan(
+      #policyRejected(#canonicalTree, #add, #int, "ParFold combiner opcode out of range"),
+    ),
+    #some(op) -> {
+      carrier: FoldCarrier = if flags.carrier == 1 { #int } else if flags.carrier == 2 {
+        #f64
+      } else if flags.carrier == 3 { #bool } else {
+        match infer_par_fold_carrier(module, coll, out_vid) {
+          #some(c) -> c,
+          #none -> if flags.policy == 1 || flags.policy == 2 { #f64 } else if op is #and || op is #or {
+            #bool
+          } else { #int },
+        }
+      };
+      req: PolicyRequest = #explicit(
+        if flags.policy == 1 { #compensatedFloat } else if flags.policy == 2 { #exactAccumulator } else {
+          #canonicalTree
+        },
+      );
+      match fold_plan_new(op, carrier, req, determinism) {
+        #unsupportedCombiner(o, c) -> #invalidFoldPlan(#unsupportedCombiner(o, c)),
+        #policyRejected(p, o, c, r) -> #invalidFoldPlan(#policyRejected(p, o, c, r)),
+        #carrierMismatch(e, f) -> #invalidFoldPlan(#carrierMismatch(e, f)),
+        plan -> {
+          canon_pol = match plan.policy { #compensatedFloat -> 1, #exactAccumulator -> 2, _ -> 0 };
+          canon_car = match plan.spec.carrier { #int -> 1, #f64 -> 2, #bool -> 3, _ -> 0 };
+          canonical = ParFoldFlags(
+            op: flags.op,
+            policy: canon_pol,
+            carrier: canon_car,
+            empty_returns_atom: flags.empty_returns_atom,
+          );
+          changed = canonical.op != flags.op
+            || canonical.policy != flags.policy
+            || canonical.carrier != flags.carrier
+            || canonical.empty_returns_atom != flags.empty_returns_atom;
+          { flags: canonical, changed: }
+        },
+      }
+    },
+  },
+};

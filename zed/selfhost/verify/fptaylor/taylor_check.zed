@@ -61,7 +61,7 @@ import num.rat.{Rat, rat_is_negative, rat_is_positive, rat_zero};
 
 import verify.codec_int.{rat_cmp_int, safe_shl};
 
-/// Verified symbolic Taylor error-bound report for one [FpTaylorDag].
+/// Verified symbolic Taylor error-bound report for one `FpTaylorDag`.
 ///
 /// Mirrors `crates/zed-verify/src/fptaylor/taylor.rs::FpTaylorReport` 1-to-1.
 ///
@@ -167,7 +167,7 @@ local upsert_witness_sorted(entries: [WitnessEntry], entry: WitnessEntry) -> [Wi
 /// - [adjoints]: per-node reverse-mode adjoint intervals.
 ///
 /// ## Returns
-/// Deterministic sorted [WitnessPoint] selecting `domain.hi` when `|adj.hi| >= |adj.lo|`.
+/// Deterministic sorted `WitnessPoint` selecting `domain.hi` when `|adj.hi| >= |adj.lo|`.
 worst_case_corner(dag: FpTaylorDag, adjoints: [DyadicInterval]) -> WitnessPoint {
   inputs = loop idx {
     initial .acc: [WitnessEntry] = [];
@@ -430,23 +430,36 @@ validate_node_operands(id: int, node: FpNode) -> UnitRes = match node.op {
   },
 };
 
+/// Helper `neg_abs_is_lossless` synced from Rust implementation.
+local neg_abs_is_lossless(src: FpFormat, dst: FpFormat) -> bool = match dst {
+  #fmtExact -> true,
+  #fmtF64 -> match src { #fmtF16 -> true, #fmtBf16 -> true, #fmtF32 -> true, #fmtF64 -> true, _ -> false },
+  #fmtF32 -> match src { #fmtF16 -> true, #fmtBf16 -> true, #fmtF32 -> true, _ -> false },
+  #fmtF16 -> match src { #fmtF16 -> true, _ -> false },
+  #fmtBf16 -> match src { #fmtBf16 -> true, _ -> false },
+  #fmtFixed(df) -> match src {
+    #fmtFixed(sf) -> sf.signed == df.signed && sf.int_bits == df.int_bits && sf.frac_bits == df.frac_bits,
+    _ -> false,
+  },
+};
+
 /// Resolves validated relative and absolute rounding error bounds `(rel, abs_err)` for [node].
-///
-/// Rejects invalid `Fixed(m, n)` bit widths, negative `extra_rel_err` / `extra_abs_err`, and dyadic exponent
-/// overflow. Mirrors `crates/zed-verify/src/fptaylor/taylor.rs::node_rounding_params`.
-///
-/// ## Params
-/// - [id]: node index for diagnostics.
-/// - [node]: DAG node.
-///
-/// ## Returns
-/// `#ok(RoundParams)` or `#err(FpTaylorError)`.
-node_rounding_params(id: int, node: FpNode) -> RoundParamsRes {
+node_rounding_params(id: int, node: FpNode, dag: FpTaylorDag) -> RoundParamsRes {
   invalid_fixed = match node.format { #fmtFixed(fmt) -> !fixed_format_is_valid(fmt), _ -> false };
   if invalid_fixed {
     #err(#invalidParameter(InvalidParamErr(node: id, reason: "invalid Fixed(m, n) bit widths")))
   } else {
-    free = fp_node_is_rounding_free(node);
+    free = match node.op {
+      #opNeg(a) -> neg_abs_is_lossless(
+        (dag.nodes[a] else #outOfBounds -> fp_node_default()).format,
+        node.format,
+      ),
+      #opAbs(a) -> neg_abs_is_lossless(
+        (dag.nodes[a] else #outOfBounds -> fp_node_default()).format,
+        node.format,
+      ),
+      _ -> fp_node_is_rounding_free(node),
+    };
     base_rel = if free { dyadic_zero() } else {
       match fp_format_unit_roundoff_neg_exp2(node.format) {
         #none -> dyadic_zero(),

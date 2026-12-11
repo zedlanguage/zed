@@ -1,0 +1,201 @@
+//! Core types, constants, and error variants for `PreludeInterface` (`R2-04` `prelude-load`).
+//!
+//! Mirrors: crates/zed-resolve/src/prelude_interface.rs
+
+import hash.digest.{Digest, digest_zero};
+
+/// Synced `fn` `prelude_interface_magic` mirroring Rust implementation.
+prelude_interface_magic() -> [int] = [90, 69, 68, 80, 82, 69, 76, 49];
+
+/// Synced `fn` `prelude_interface_version` mirroring Rust implementation.
+prelude_interface_version() -> int = 1;
+
+/// Synced `fn` `prelude_interface_integrity_domain` mirroring Rust implementation.
+prelude_interface_integrity_domain() -> Utf8String = "zed-prelude-interface-bin-v1";
+
+/// Synced `type` `PreludeDeclKind` mirroring Rust implementation.
+type PreludeDeclKind = #pdkValue | #pdkTypeAlias | #pdkStruct;
+
+/// Synced `fn` `prelude_decl_kind_to_tag` mirroring Rust implementation.
+prelude_decl_kind_to_tag(kind: PreludeDeclKind) -> int = match kind {
+  #pdkValue -> 0,
+  #pdkTypeAlias -> 1,
+  #pdkStruct -> 2,
+};
+
+/// Synced `fn` `prelude_decl_kind_from_tag` mirroring Rust implementation.
+prelude_decl_kind_from_tag(tag: int) -> #none | #some(PreludeDeclKind) = match tag {
+  0 -> #some(#pdkValue),
+  1 -> #some(#pdkTypeAlias),
+  2 -> #some(#pdkStruct),
+  _ -> #none,
+};
+
+/// Synced `struct` `PreludeDeclInterface` mirroring Rust implementation.
+struct PreludeDeclInterface {
+  unit_idx: int,
+  name: Utf8String,
+  kind: PreludeDeclKind,
+  is_local: bool,
+  is_unary: bool,
+  span_start: int,
+  span_end: int,
+  deps: [int],
+}
+
+/// Synced `struct` `PreludeUnitInterface` mirroring Rust implementation.
+struct PreludeUnitInterface {
+  path: [Utf8String],
+  dotted: Utf8String,
+  source_hash: Digest,
+  export_address: Digest,
+  public_values: [Utf8String],
+  public_types: [Utf8String],
+  public_structs: [Utf8String],
+  unary_funcs: [Utf8String],
+  local_values: [Utf8String],
+  local_types: [Utf8String],
+}
+
+/// Synced `struct` `ExportMeta` mirroring Rust implementation.
+struct ExportMeta { flags: int, decl_start: int, decl_len: int }
+
+/// Synced `struct` `PreludeInterface` mirroring Rust implementation.
+struct PreludeInterface {
+  format_version: int,
+  content_hash: Digest,
+  units: [PreludeUnitInterface],
+  decls: [PreludeDeclInterface],
+  decl_id_pool: [int],
+  lookup: Map(Utf8String, ExportMeta),
+}
+
+/// Synced `type` `PreludeInterfaceError` mirroring Rust implementation.
+type PreludeInterfaceError = #piInvalidMagic
+  | #piUnsupportedVersion(int, int)
+  | #piUnexpectedEof(int, int)
+  | #piInvalidUtf8(int)
+  | #piInvalidTag(Utf8String, int)
+  | #piTrailingBytes(int)
+  | #piIntegrityMismatch(Digest, Digest)
+  | #piUnsortedTable(Utf8String)
+  | #piInvalidIndex(Utf8String, int, int)
+  | #piInvalidSpan(int, int, int)
+  | #piUnitCountMismatch(int, int)
+  | #piUnitPathMismatch(Utf8String, Utf8String)
+  | #piSourceHashMismatch(Utf8String, Digest, Digest)
+  | #piContentHashMismatch(Digest, Digest);
+
+/// Synced `fn` `prelude_unit_interface_empty` mirroring Rust implementation.
+prelude_unit_interface_empty() -> PreludeUnitInterface = PreludeUnitInterface(
+  path: [],
+  dotted: "",
+  source_hash: digest_zero(),
+  export_address: digest_zero(),
+  public_values: [],
+  public_types: [],
+  public_structs: [],
+  unary_funcs: [],
+  local_values: [],
+  local_types: [],
+);
+
+/// Synced `fn` `prelude_decl_interface_empty` mirroring Rust implementation.
+prelude_decl_interface_empty() -> PreludeDeclInterface = PreludeDeclInterface(
+  unit_idx: 0,
+  name: "",
+  kind: #pdkValue,
+  is_local: false,
+  is_unary: false,
+  span_start: 0,
+  span_end: 0,
+  deps: [],
+);
+
+/// Synced `fn` `flag_pub_value` mirroring Rust implementation.
+flag_pub_value() -> int = 1;
+
+/// Synced `fn` `flag_pub_type` mirroring Rust implementation.
+flag_pub_type() -> int = 2;
+
+/// Synced `fn` `flag_pub_struct` mirroring Rust implementation.
+flag_pub_struct() -> int = 4;
+
+/// Synced `fn` `flag_unary_func` mirroring Rust implementation.
+flag_unary_func() -> int = 8;
+
+/// Synced `fn` `mark_flags` mirroring Rust implementation.
+local mark_flags(lookup: Map(Utf8String, ExportMeta), names: [Utf8String], flag: int) -> Map(
+  Utf8String,
+  ExportMeta,
+) = loop i {
+  initial .m = lookup;
+  while i < names.len;
+  nm = names[i] else #outOfBounds -> "";
+  m' = match m.get(nm) {
+    #notFound -> m.set(nm, ExportMeta(flags: flag, decl_start: 0, decl_len: 0)),
+    meta -> m.set(nm, meta with { flags = bitOr(meta.flags, flag) }),
+  };
+}.m;
+
+/// Synced `fn` `prelude_interface_assemble` mirroring Rust implementation.
+prelude_interface_assemble(
+  format_version: int,
+  content_hash: Digest,
+  units: [PreludeUnitInterface],
+  decls: [PreludeDeclInterface],
+) -> PreludeInterface {
+  // Group declaration indices by name using a flat forward-star over `decls` for guaranteed O(N) assembly.
+  grp = loop i {
+    initial .names: [Utf8String] = [];
+    initial .head: Map(Utf8String, int) = Map();
+    initial .tail: Map(Utf8String, int) = Map();
+    initial .nxt: [int] = [];
+    while i < decls.len;
+    d = decls[i] else #outOfBounds -> prelude_decl_interface_empty();
+    prev_tail = tail.get(d.name) else #notFound -> -1;
+    nxt1 = nxt.push(-1);
+    if prev_tail < 0 {
+      names' = names.push(d.name);
+      head' = head.set(d.name, i);
+      tail' = tail.set(d.name, i);
+      nxt' = nxt1;
+    } else {
+      tail' = tail.set(d.name, i);
+      nxt' = nxt1.set(prev_tail, i) else #outOfBounds -> [];
+    };
+  };
+  pooled = loop ni {
+    initial .pool: [int] = [];
+    initial .lk: Map(Utf8String, ExportMeta) = Map();
+    while ni < grp.names.len;
+    nm = grp.names[ni] else #outOfBounds -> "";
+    start = pool.len;
+    p2 = loop {
+      initial cur = grp.head.get(nm) else #notFound -> -1;
+      initial .p = pool;
+      while cur >= 0;
+      p' = p.push(cur);
+      cur' = grp.nxt[cur] else #outOfBounds -> -1;
+    }.p;
+    lk' = lk.set(nm, ExportMeta(flags: 0, decl_start: start, decl_len: p2.len - start));
+    pool' = p2;
+  };
+  lk_final = loop u {
+    initial .m = pooled.lk;
+    while u < units.len;
+    unit = units[u] else #outOfBounds -> prelude_unit_interface_empty();
+    m1 = mark_flags(m, unit.public_values, flag_pub_value());
+    m2 = mark_flags(m1, unit.public_types, flag_pub_type());
+    m3 = mark_flags(m2, unit.public_structs, flag_pub_struct());
+    m' = mark_flags(m3, unit.unary_funcs, flag_unary_func());
+  }.m;
+  PreludeInterface(
+    format_version:,
+    content_hash:,
+    units:,
+    decls:,
+    decl_id_pool: pooled.pool,
+    lookup: lk_final,
+  )
+}

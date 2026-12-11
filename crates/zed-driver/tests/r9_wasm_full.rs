@@ -37,19 +37,27 @@ use zed_syntax::format_source_canonical_with_mode;
 
 type TestRes = Result<(), Box<dyn Error>>;
 
-const WASM_FULL_MODULES: [&str; 13] = [
+const WASM_FULL_MODULES: [&str; 21] = [
     "zed/backend/wasm_full/leb128.zed",
+    "zed/backend/wasm_full/validate_mod_types.zed",
+    "zed/backend/wasm_full/validate_mod.zed",
+    "zed/backend/wasm_full/validate_body_ext.zed",
+    "zed/backend/wasm_full/validate_body.zed",
+    "zed/backend/wasm_full/validate_ct_ops.zed",
+    "zed/backend/wasm_full/validate_ct.zed",
     "zed/backend/wasm_full/sections.zed",
     "zed/backend/wasm_full/wasmgc.zed",
     "zed/backend/wasm_full/simd128.zed",
     "zed/backend/wasm_full/wasip2_browser.zed",
     "zed/backend/wasm_full/wasip2.zed",
     "zed/backend/wasm_full/lower_ir.zed",
+    "zed/backend/wasm_full/lower_validate.zed",
     "zed/backend/wasm_full/lower.zed",
     "zed/backend/wasm_full/lower_demos.zed",
     "zed/backend/wasm_full/corpus_fft.zed",
     "zed/backend/wasm_full/corpus_dp.zed",
     "zed/backend/wasm_full/corpus_apps.zed",
+    "zed/backend/wasm_full/cr4_probes.zed",
     "zed/backend/wasm_full/facade.zed",
 ];
 
@@ -265,49 +273,42 @@ fn val_to_i64s(v: &Value, label: &str) -> Result<Vec<i64>, Box<dyn Error>> {
 }
 
 fn u8_js(bytes: &[u8]) -> String {
-    let inner: Vec<String> = bytes.iter().map(u8::to_string).collect();
-    format!("new Uint8Array([{}])", inner.join(","))
+    let s: Vec<String> = bytes.iter().map(u8::to_string).collect();
+    format!("new Uint8Array([{}])", s.join(","))
 }
-
 fn i8_js(vals: &[i8]) -> String {
-    let inner: Vec<String> = vals.iter().map(i8::to_string).collect();
-    format!("new Int8Array([{}])", inner.join(","))
+    let s: Vec<String> = vals.iter().map(i8::to_string).collect();
+    format!("new Int8Array([{}])", s.join(","))
 }
-
 fn run_node(script: &str) -> Result<String, Box<dyn Error>> {
     let out = Command::new("node").arg("-e").arg(script).output()?;
     if !out.status.success() {
         return Err(format!(
-            "node failed ({}):\nstdout: {}\nstderr: {}",
+            "node({}): {}",
             out.status,
-            String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         )
         .into());
     }
     Ok(String::from_utf8(out.stdout)?.trim().to_owned())
 }
-
 fn wasm_opt_ok(label: &str, bytes: &[u8]) -> TestRes {
     let file = WasmTempFile::write(label, bytes)?;
+    let args = [
+        "--enable-simd",
+        "--enable-gc",
+        "--enable-reference-types",
+        "--enable-tail-call",
+        "--enable-bulk-memory",
+        "-o",
+        "/dev/null",
+    ];
     let out = Command::new("wasm-opt")
-        .args([
-            "--enable-simd",
-            "--enable-gc",
-            "--enable-reference-types",
-            "--enable-tail-call",
-            "--enable-bulk-memory",
-            "-o",
-            "/dev/null",
-        ])
+        .args(args)
         .arg(file.path())
         .output()?;
     if !out.status.success() {
-        return Err(format!(
-            "wasm-opt failed for {label}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        )
-        .into());
+        return Err(format!("wasm-opt {label}: {}", String::from_utf8_lossy(&out.stderr)).into());
     }
     Ok(())
 }
@@ -363,10 +364,12 @@ fn verify_4way_and_elf(label: &str, src: &str) -> Result<String, Box<dyn Error>>
         compile_source_with_mode(label, src, CompileConfig::default(), SyntaxMode::DotAssign)?;
     let tmp = std::env::temp_dir().join(format!("zed-r9-wf-aot-{}-{label}", std::process::id()));
     let mut cfg = BuildConfig::new(&tmp);
-    cfg.opt_level = OptLevel::Speed;
-    cfg.enable_proof_opts = true;
-    cfg.strip = true;
-    cfg.emit_dwarf = false;
+    (
+        cfg.opt_level,
+        cfg.enable_proof_opts,
+        cfg.strip,
+        cfg.emit_dwarf,
+    ) = (OptLevel::Speed, true, true, false);
     let _ = build_aot(&unit, &cfg)?;
     let elf = fs::read(&tmp)?;
     let _ = fs::remove_file(&tmp);
@@ -375,22 +378,18 @@ fn verify_4way_and_elf(label: &str, src: &str) -> Result<String, Box<dyn Error>>
         COMPILER_SYMBOL_DENYLIST,
         Some(MAX_STANDALONE_AOT_BYTES),
     )?;
-    assert!(
-        extract_elf_rpaths(&elf)?.is_empty(),
-        "{label}: unexpected rpaths in stripped AOT ELF"
-    );
+    assert!(extract_elf_rpaths(&elf)?.is_empty(), "{label}: rpaths");
     let info = inspect_elf64(&elf)?;
-    for sym in info
+    let syms = info
         .defined
         .iter()
         .map(|s| s.name.as_str())
-        .chain(info.undefined.iter().map(String::as_str))
-    {
-        for bad in COMPILER_SYMBOL_DENYLIST {
-            if sym.contains(bad) {
-                return Err(format!("{label}: disallowed compiler symbol `{sym}`").into());
-            }
-        }
+        .chain(info.undefined.iter().map(String::as_str));
+    for sym in syms {
+        assert!(
+            !COMPILER_SYMBOL_DENYLIST.iter().any(|b| sym.contains(b)),
+            "{label}: bad sym `{sym}`"
+        );
     }
     eprintln!(
         "r9_wasm_full[{label}]: 4-way PASS canonical={} elf={}B syms=0 rpaths=0",
@@ -403,25 +402,14 @@ fn verify_4way_and_elf(label: &str, src: &str) -> Result<String, Box<dyn Error>>
 #[test]
 fn wasm_full_hygiene_canon_fmt_manifest_and_deny_warnings() -> TestRes {
     let manifest_src = fs::read_to_string(repo_root().join("zed/backend/wasm_full/zed.manifest"))?;
-    let manifest = parse_manifest(FileId(0), &manifest_src)
-        .map_err(|e| format!("manifest parse failed: {e:?}"))?;
-    assert!(
-        manifest.grants.is_empty(),
-        "zed/backend/wasm_full/zed.manifest must keep PortCaps = []"
-    );
-
+    let manifest = parse_manifest(FileId(0), &manifest_src).map_err(|e| format!("{e:?}"))?;
+    assert!(manifest.grants.is_empty(), "PortCaps = [] required");
     for (idx, rel) in WASM_FULL_MODULES.iter().enumerate() {
         let full_path = repo_root().join(rel);
         let src = fs::read_to_string(&full_path)?;
-        let loc = src.lines().count();
-        assert!(loc <= 500, "{rel} exceeds 500 LOC cap ({loc})");
-        for (line_idx, line) in src.lines().enumerate() {
-            let cols = line.chars().count();
-            assert!(
-                cols <= 110,
-                "{rel}:{} exceeds 110 cols ({cols}): {line}",
-                line_idx + 1
-            );
+        assert!(src.lines().count() <= 500, "{rel} > 500 LOC");
+        for (lno, line) in src.lines().enumerate() {
+            assert!(line.chars().count() <= 110, "{rel}:{} > 110 cols", lno + 1);
         }
         let fmt1 = format_source_canonical_with_mode(
             FileId(u32::try_from(idx)?),
@@ -454,24 +442,35 @@ fn wasm_full_hygiene_canon_fmt_manifest_and_deny_warnings() -> TestRes {
 #[test]
 fn wasm_full_4way_differential_parity_and_stripped_elf_audit() -> TestRes {
     let linked = link_wasm_full_facade()?;
-    let cone_core = format!(
+    let cone_gc_simd_wasi = format!(
         "{linked}\n\nmain() -> int {{\n  \
          s4 = wf_emit_simd_i4(false, false) else #cryptosafeViolation -> [];\n  \
          w2 = wf_emit_wasip2_component(7, false) else (#permissionDenied | #cryptosafeViolation) -> [];\n  \
-         wf_emit_wasmgc_demo().len + wf_emit_simd_f64x2().len + s4.len + w2.len \
-         + wf_emit_tail_call().len + wf_emit_br_table().len \
-         + wf_emit_cryptosafe_select().len + wf_emit_f64().len\n}}\n"
+         wf_emit_wasmgc_demo().len + wf_emit_simd_f64x2().len + s4.len + w2.len\n}}\n"
     );
-    let c1 = verify_4way_and_elf("wasm_full_core", &cone_core)?;
-    assert!(c1.starts_with("int:"), "expected int output, got {c1}");
-
+    let cone_lower = format!(
+        "{linked}\n\nmain() -> int = wf_emit_tail_call().len + wf_emit_br_table().len \
+         + wf_emit_cryptosafe_select().len + wf_emit_f64().len;\n"
+    );
     let cone_corpus = format!(
         "{linked}\n\nmain() -> int = wf_emit_corpus_fft().len + wf_emit_corpus_shortest_path().len \
-         + wf_emit_corpus_knapsack_gc().len + wf_emit_corpus_json().len \
-         + wf_emit_corpus_i4().len + wf_adversarial_hardening_mask();\n"
+         + wf_emit_corpus_knapsack_gc().len + wf_emit_corpus_json().len + wf_emit_corpus_i4().len;\n"
     );
-    let c2 = verify_4way_and_elf("wasm_full_corpus_adv", &cone_corpus)?;
-    assert!(c2.starts_with("int:"), "expected int output, got {c2}");
+    let cone_val = format!(
+        "{linked}\n\nmain() -> int = match wf_validate_core(wf_emit_cr4_poly_demo()) \
+         {{ (#wasmBadHeader | #wasmBadSection | #wasmBadOrder | #wasmTruncated | #wasmFuncCodeMismatch) -> 0, n -> n }} \
+         + match wf_validate_core(wf_emit_cr4_call_indirect_demo()) \
+         {{ (#wasmBadHeader | #wasmBadSection | #wasmBadOrder | #wasmTruncated | #wasmFuncCodeMismatch) -> 0, n -> n }};\n"
+    );
+    for (lbl, src) in [
+        ("wasm_full_gc_simd_wasi", cone_gc_simd_wasi),
+        ("wasm_full_lower_ct", cone_lower),
+        ("wasm_full_corpus", cone_corpus),
+        ("wasm_full_validate_bin", cone_val),
+    ] {
+        let c = verify_4way_and_elf(lbl, &src)?;
+        assert!(c.starts_with("int:"), "{lbl}: expected int output, got {c}");
+    }
     Ok(())
 }
 
@@ -497,10 +496,14 @@ fn verify_leb128_roundtrips(env: &JitEnv) -> TestRes {
         i64::from(i32::MAX),
     ];
     let s64_vals = [0, -64, -65, -123_456, i64::MIN, i64::MAX];
-    check_leb_roundtrip(env, "wf_encode_uleb32", "wf_decode_uleb32", &u32_vals)?;
-    check_leb_roundtrip(env, "wf_encode_uleb64", "wf_decode_uleb64", &u64_vals)?;
-    check_leb_roundtrip(env, "wf_encode_sleb32", "wf_decode_sleb32", &s32_vals)?;
-    check_leb_roundtrip(env, "wf_encode_sleb64", "wf_decode_sleb64", &s64_vals)?;
+    for (e, d, vs) in [
+        ("wf_encode_uleb32", "wf_decode_uleb32", &u32_vals[..]),
+        ("wf_encode_uleb64", "wf_decode_uleb64", &u64_vals[..]),
+        ("wf_encode_sleb32", "wf_decode_sleb32", &s32_vals[..]),
+        ("wf_encode_sleb64", "wf_decode_sleb64", &s64_vals[..]),
+    ] {
+        check_leb_roundtrip(env, e, d, vs)?;
+    }
     env.expect_atom("wf_encode_uleb32", &[Word::int(-1)], "lebBoundsError")?;
     env.expect_atom_arr("wf_decode_uleb32", &[128], "lebDecodeError")?;
     let over_s64 = [128, 128, 128, 128, 128, 128, 128, 128, 128, 2];
@@ -508,7 +511,6 @@ fn verify_leb128_roundtrips(env: &JitEnv) -> TestRes {
 }
 
 fn verify_wasmgc_simd_and_wasip2_live(env: &JitEnv) -> TestRes {
-    // 1. WasmGC typed heap module (`rec`, `struct`, `array`, `ref.test`, `ref.cast`, `i31`)
     let gc_bytes = env.emit("wf_emit_wasmgc_demo", &[])?;
     wasm_opt_ok("wasmgc_demo", &gc_bytes)?;
     for n in [0_i64, 4, 10] {
@@ -517,8 +519,6 @@ fn verify_wasmgc_simd_and_wasip2_live(env: &JitEnv) -> TestRes {
             (4 * n + 26).to_string()
         );
     }
-
-    // 2. SIMD128 `f64x2.{add,sub,mul,div,sqrt}` + `v128.{const,load,store}`
     let f64x2_bytes = env.emit("wf_emit_simd_f64x2", &[])?;
     wasm_opt_ok("simd_f64x2", &f64x2_bytes)?;
     assert_eq!(
@@ -531,18 +531,18 @@ fn verify_wasmgc_simd_and_wasip2_live(env: &JitEnv) -> TestRes {
         )?,
         "7"
     );
-
-    // 3. SIMD128 `i4` & `t1_58` quantized LUT kernels + fail-closed `@cryptosafe`
-    let no_cs = [Word::bool(false), Word::bool(false)];
-    let yes_cs = [Word::bool(true), Word::bool(true)];
-    let i4_bytes = env.emit("wf_emit_simd_i4", &no_cs)?;
-    let t158_bytes = env.emit("wf_emit_simd_t158", &no_cs)?;
+    let (no_cs, yes_cs) = (
+        [Word::bool(false), Word::bool(false)],
+        [Word::bool(true), Word::bool(true)],
+    );
+    let (i4_bytes, t158_bytes) = (
+        env.emit("wf_emit_simd_i4", &no_cs)?,
+        env.emit("wf_emit_simd_t158", &no_cs)?,
+    );
     wasm_opt_ok("simd_i4", &i4_bytes)?;
     wasm_opt_ok("simd_t158", &t158_bytes)?;
     env.expect_atom("wf_emit_simd_i4", &yes_cs, "cryptosafeViolation")?;
     env.expect_atom("wf_emit_simd_t158", &yes_cs, "cryptosafeViolation")?;
-
-    // 4. WASI Preview 2 Component Model binary (`00 61 73 6d 0d 00 01 00`, LIVE host calls!)
     let cm_hdr = [0x00, 0x61, 0x73, 0x6d, 0x0d, 0x00, 0x01, 0x00];
     let comp_bytes = env.emit(
         "wf_emit_wasip2_component",
@@ -704,38 +704,32 @@ fn verify_lower_demos_live(env: &JitEnv) -> TestRes {
         wasm_opt_ok(lbl, bytes)?;
     }
 
-    // Tail-call depth 100,000 in O(1) stack frames on Wasmtime!
-    assert_eq!(
-        wt_invoke("tc", &tc, &["tail-call=y"], "sum_entry", &["100000"])?,
-        "5000050000"
-    );
-    // Dual Linear-Memory vs WasmGC parity in Wasmtime!
+    for (l, b, fl, f, a, want) in [
+        (
+            "tc",
+            &tc,
+            &["tail-call=y"][..],
+            "sum_entry",
+            &["100000"][..],
+            "5000050000",
+        ),
+        ("sw", &sw, &[], "switch_dense", &["2"], "30"),
+        ("sw", &sw, &[], "switch_dense", &["9"], "99"),
+        ("ct", &ct, &[], "ct_pick", &["1", "42", "99"], "42"),
+        ("ct", &ct, &[], "ct_pick", &["0", "42", "99"], "99"),
+        ("fp", &fp, &[], "hypot_trunc", &["3.0", "4.0"], "5"),
+    ] {
+        assert_eq!(wt_invoke(l, b, fl, f, a)?, want);
+    }
     for n in [0_i64, 1, 7, 25] {
         let want = (2 * n + 5 + n * (3 * n - 1) / 2).to_string();
+        let ns = n.to_string();
+        assert_eq!(wt_invoke("lin", &lin, &[], "pair_arr_sum", &[&ns])?, want);
         assert_eq!(
-            wt_invoke("lin", &lin, &[], "pair_arr_sum", &[&n.to_string()])?,
-            want
-        );
-        assert_eq!(
-            wt_invoke("gc", &gc, &["gc=y"], "pair_arr_sum", &[&n.to_string()])?,
+            wt_invoke("gc", &gc, &["gc=y"], "pair_arr_sum", &[&ns])?,
             want
         );
     }
-    // Dense br_table & @cryptosafe select & f64 hypot in Wasmtime!
-    assert_eq!(wt_invoke("sw", &sw, &[], "switch_dense", &["2"])?, "30");
-    assert_eq!(wt_invoke("sw", &sw, &[], "switch_dense", &["9"])?, "99");
-    assert_eq!(
-        wt_invoke("ct", &ct, &[], "ct_pick", &["1", "42", "99"])?,
-        "42"
-    );
-    assert_eq!(
-        wt_invoke("ct", &ct, &[], "ct_pick", &["0", "42", "99"])?,
-        "99"
-    );
-    assert_eq!(
-        wt_invoke("fp", &fp, &[], "hypot_trunc", &["3.0", "4.0"])?,
-        "5"
-    );
 
     // Live V8 Node parity for ALL 6 lowered demo modules (including canonical NaN bit pattern)!
     let js = format!(
@@ -814,14 +808,9 @@ fn wasm_full_3_corpus_apps_5way_parity_and_mutated_negative_controls() -> TestRe
             "wf_ref_shortest_path",
             &[Word::int(src), Word::int(extra_w)],
         )?;
+        let (ss, es) = (src.to_string(), extra_w.to_string());
         assert_eq!(
-            wt_invoke(
-                "sp",
-                &sp_wasm,
-                &[],
-                "shortest_path_dp",
-                &[&src.to_string(), &extra_w.to_string()]
-            )?,
+            wt_invoke("sp", &sp_wasm, &[], "shortest_path_dp", &[&ss, &es])?,
             o.to_string()
         );
         dp_js.push_str(&format!(
@@ -830,14 +819,9 @@ fn wasm_full_3_corpus_apps_5way_parity_and_mutated_negative_controls() -> TestRe
     }
     for cap in [0_i64, 5, 10, 15, 22, 30] {
         let o = env.i64("wf_ref_knapsack", &[Word::int(cap)])?;
+        let cs = cap.to_string();
         assert_eq!(
-            wt_invoke(
-                "ks",
-                &ks_wasm,
-                &["gc=y"],
-                "knapsack_gc",
-                &[&cap.to_string()]
-            )?,
+            wt_invoke("ks", &ks_wasm, &["gc=y"], "knapsack_gc", &[&cs])?,
             o.to_string()
         );
         dp_js.push_str(&format!("assert.equal(ks.knapsack_gc({cap}), {o}n);\n"));
@@ -962,29 +946,54 @@ console.log('V8_ALL_3_CORPUS_APPS_5WAY_PASS');
         wt_mut, "42",
         "5-way parity MUST catch valid-binary semantic mutation"
     );
-    // 4. Adversarial Wasm backend hardening bitmask + extra LEB128 boundary checks!
-    assert_eq!(
-        adv_mask, 4095,
-        "wasm adversarial bitmask failed: {adv_mask:#x}"
+    // 4. Adversarial Wasm CR1-CR4 hardening bitmasks + live poly/call_indirect + LEB128 checks!
+    assert_eq!(adv_mask, 4095, "wasm adv mask failed: {adv_mask:#x}");
+    let cr4_mask = env.i64("wf_cr4_sweep_mask", &[])?;
+    assert_eq!(cr4_mask, 0x3F_FFFF, "wasm CR4 mask failed: {cr4_mask:#x}");
+    let (poly_m, ci_m) = (
+        env.emit("wf_emit_cr4_poly_demo", &[])?,
+        env.emit("wf_emit_cr4_call_indirect_demo", &[])?,
     );
-    check_leb_roundtrip(
-        &env,
-        "wf_encode_sleb64",
-        "wf_decode_sleb64",
-        &[
-            63,
-            64,
-            -64,
-            -65,
-            -(1_i64 << 62),
-            (1_i64 << 62) - 1,
-            i64::MIN,
-            i64::MAX,
-        ],
-    )?;
-    let bad_s64_b9 = [128, 128, 128, 128, 128, 128, 128, 128, 128, 0x7E];
-    env.expect_atom_arr("wf_decode_sleb64", &bad_s64_b9, "lebDecodeError")?;
-    let bad_u64_b9 = [128, 128, 128, 128, 128, 128, 128, 128, 128, 1];
-    env.expect_atom_arr("wf_decode_uleb64", &bad_u64_b9, "lebDecodeError")?;
+    wasm_opt_ok("cr4_poly", &poly_m)?;
+    wasm_opt_ok("cr4_ci", &ci_m)?;
+    assert_eq!(
+        wt_invoke("cr4_poly", &poly_m, &[], "poly_eval", &["0"])?,
+        "77"
+    );
+    assert_eq!(
+        wt_invoke("cr4_poly", &poly_m, &[], "poly_eval", &["5"])?,
+        "15"
+    );
+    assert_eq!(
+        wt_invoke("cr4_ci", &ci_m, &[], "dispatch", &["1", "7"])?,
+        "21"
+    );
+    assert_eq!(
+        run_node(&format!(
+            "const a=require('node:assert/strict');\
+             const p=new WebAssembly.Instance(new WebAssembly.Module({})).exports;\
+             const c=new WebAssembly.Instance(new WebAssembly.Module({})).exports;\
+             a.equal(p.poly_eval(0),77n);a.equal(p.poly_eval(5),15n);\
+             a.equal(c.dispatch(0,7n),17n);a.equal(c.dispatch(1,7n),21n);console.log('V8_CR4_OK');",
+            u8_js(&poly_m),
+            u8_js(&ci_m)
+        ))?,
+        "V8_CR4_OK"
+    );
+    let s64_edge = [
+        63,
+        64,
+        -64,
+        -65,
+        -(1_i64 << 62),
+        (1_i64 << 62) - 1,
+        i64::MIN,
+        i64::MAX,
+    ];
+    check_leb_roundtrip(&env, "wf_encode_sleb64", "wf_decode_sleb64", &s64_edge)?;
+    let bad_s64 = [128, 128, 128, 128, 128, 128, 128, 128, 128, 0x7E];
+    let bad_u64 = [128, 128, 128, 128, 128, 128, 128, 128, 128, 1];
+    env.expect_atom_arr("wf_decode_sleb64", &bad_s64, "lebDecodeError")?;
+    env.expect_atom_arr("wf_decode_uleb64", &bad_u64, "lebDecodeError")?;
     Ok(())
 }

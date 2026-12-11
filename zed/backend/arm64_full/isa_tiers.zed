@@ -284,11 +284,11 @@ op_required_features(op: int) -> int = if op < 0 || op > op_max_valid() then -1 
 
 /// Checks whether opcode [op] belongs to the `@cryptosafe` ARMv8.4-DIT whitelist in `$O(1)$`.
 ///
-/// Explicitly rejects variable-latency division (`SDIV=13`, `UDIV=14`), scalar FP ops (`38..=55`),
-/// conditional branches (`B_COND=67`, `CBZ=68`, `CBNZ=69`), indirect jumps (`BR=70`, `BLR=71`), and `BRK=73`.
-/// Fixed-latency GPR ALU, `MUL`/`MADD`, `CSEL`/`CSET`, `MOV*`, `LDR`/`STR`/`STP`/`LDP` (with public addresses
-/// verified separately), `CLZ`/`RBIT`/`REV`/`CNT`/`ADDV`/`UMOV`/`TBL`/`PMULL`, `B`/`BL`/`RET`, `MSR DIT`, and
-/// `NOP` are admitted.
+/// Explicitly rejects variable-latency division (`SDIV=13`, `UDIV=14`), scalar FP ops (`38..=55`), SIMD/NEON
+/// `V`-register ops (`59..=64`: `CNT`, `ADDV`, `UMOV`, `TBL`, `SDOT`, `PMULL`), conditional branches
+/// (`B_COND=67`, `CBZ=68`, `CBNZ=69`), indirect jumps (`BR=70`, `BLR=71`), and `BRK=73`. Fixed-latency GPR
+/// ALU, `MUL`/`MADD`, `CSEL`/`CSET`, `MOV*`, `LDR`/`STR`/`STP`/`LDP` (with public addresses and frame
+/// discipline verified separately), `CLZ`/`RBIT`/`REV`, `B`/`BL`/`RET`, `MSR DIT`, and `NOP` are admitted.
 ///
 /// ## Params
 /// - [op]: Canonical AArch64 opcode ID.
@@ -296,7 +296,8 @@ op_required_features(op: int) -> int = if op < 0 || op > op_max_valid() then -1 
 /// ## Returns
 /// `true` iff [op] is in the constant-time ARMv8.4-DIT instruction whitelist.
 op_is_dit_whitelisted(op: int) -> bool = if op < 0 || op > op_max_valid() then false else if op == 13
-  || op == 14 then false else if op >= 38 && op <= 55 then false else if op == 67
+  || op == 14 then false else if op >= 38 && op <= 55 then false else if op >= 59
+  && op <= 64 then false else if op == 67
   || op == 68
   || op == 69
   || op == 70

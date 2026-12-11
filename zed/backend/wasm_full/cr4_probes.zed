@@ -1,0 +1,361 @@
+//! Blind CR1–CR4 adversarial soundness & security sweep probes for `zed/backend/wasm_full/`
+//! (`PortCaps = []`).
+//!
+//! Covers LEB128 overlong/unused-bit bounds, Wasm 2.0 stack height & type-polymorphism after
+//! `unreachable`/`br`/`return`, `br_table` depth & label-arity agreement, linear-memory natural alignment &
+//! limits, `call_indirect` table & type-index validation, duplicate exports, immutable `global.set`, and
+//! `@cryptosafe` 1-bit `#secret` bytecode constant-time verification.
+
+import leb128.{append_bytes, decode_sleb32, decode_sleb64, decode_uleb32, decode_uleb64};
+
+import lower.{lower_zir_module};
+
+import lower_demos.{emit_lower_cryptosafe_select_module};
+
+import lower_ir.{ZirFunc, ZirModule};
+
+import sections.{
+  VAL_I32,
+  VAL_I64,
+  VAL_V128,
+  emit_code_section,
+  emit_element_section,
+  emit_export_section,
+  emit_function_section,
+  emit_global_section,
+  emit_memory_section,
+  emit_table_section,
+  emit_type_section,
+  encode_code_body,
+  encode_export_entry,
+  encode_func_type,
+  encode_i32_global,
+  validate_core_module,
+  wasm_core_header,
+};
+
+import validate_ct.{verify_wasm_module_ct};
+
+import wasmgc.{emit_zed_std_gc_rec_group};
+
+/// Wraps single-function [params], [res], [body] (with optional memory/table/global sections) into raw bytes.
+local mk_raw_mod(
+  params: [int],
+  res: [int],
+  body: [int],
+  with_mem: bool,
+  with_tbl: bool,
+  with_imm_glob: bool,
+) -> [int] {
+  s_ty = emit_type_section(1, encode_func_type(params, res));
+  s_fn = emit_function_section([0]);
+  s_tb = if with_tbl then emit_table_section(1, 2) else [];
+  s_me = if with_mem then emit_memory_section(1, 2) else [];
+  s_gl = if with_imm_glob then emit_global_section(1, encode_i32_global(false, 7)) else [];
+  s_el = if with_tbl then emit_element_section(0, [0]) else [];
+  s_cd = emit_code_section(1, encode_code_body(body));
+  m0 = append_bytes(append_bytes(wasm_core_header(), s_ty), s_fn);
+  m1 = append_bytes(append_bytes(append_bytes(m0, s_tb), s_me), s_gl);
+  append_bytes(append_bytes(m1, s_el), s_cd)
+}
+
+/// Returns `true` iff `validate_core_module(bytes)` fails closed.
+local core_rejected(bytes: [int]) -> bool = match validate_core_module(bytes) {
+  (#wasmBadHeader | #wasmBadSection | #wasmBadOrder | #wasmTruncated | #wasmFuncCodeMismatch) -> true,
+  _ -> false,
+};
+
+/// Returns `true` iff `verify_wasm_module_ct(bytes, mask)` fails closed with `#cryptosafeViolation`.
+local ct_rejected(bytes: [int], mask: int) -> bool = match verify_wasm_module_ct(bytes, mask) {
+  #cryptosafeViolation -> true,
+  _ -> false,
+};
+
+/// Emits a valid live-executable Wasm 2.0 stack-polymorphism demo exporting `poly_eval(x: i32) -> i64`.
+///
+/// Exercises polymorphic dead ops after `return`, `br`, and `unreachable` (`0 -> 77`, `x != 0 -> x + 10`),
+/// verified live against `wasm-opt`, `wasmtime`, and V8.
+emit_cr4_poly_stack_demo() -> [int] {
+  s_ty = emit_type_section(1, encode_func_type([VAL_I32()], [VAL_I64()]));
+  s_fn = emit_function_section([0]);
+  s_ex = emit_export_section(1, encode_export_entry("poly_eval", 0, 0));
+  // if (local.get 0 == 0) { return 77; i64.add (poly!); drop; } block (result i64) { i64.extend_i32_s(x) +
+  // 10; br 0; unreachable; i32.add; } end
+  body = [
+    0,
+    32,
+    0,
+    69,
+    4,
+    64,
+    66,
+    205,
+    0,
+    15,
+    124,
+    26,
+    11,
+    2,
+    126,
+    32,
+    0,
+    172,
+    66,
+    10,
+    124,
+    12,
+    0,
+    0,
+    106,
+    26,
+    11,
+    11,
+  ];
+  s_cd = emit_code_section(1, encode_code_body(body));
+  m0 = append_bytes(append_bytes(wasm_core_header(), s_ty), s_fn);
+  append_bytes(append_bytes(m0, s_ex), s_cd)
+}
+
+/// Emits a valid live-executable `call_indirect` demo exporting `dispatch(idx: i32, x: i64) -> i64`.
+///
+/// Table `0` holds `[add10, mul3]`: `dispatch(0, x) == x + 10`, `dispatch(1, x) == x * 3`.
+emit_cr4_call_indirect_demo() -> [int] {
+  t0 = encode_func_type([VAL_I64()], [VAL_I64()]);
+  t1 = encode_func_type([VAL_I32(), VAL_I64()], [VAL_I64()]);
+  s_ty = emit_type_section(2, append_bytes(t0, t1));
+  s_fn = emit_function_section([0, 0, 1]);
+  s_tb = emit_table_section(2, 2);
+  s_ex = emit_export_section(1, encode_export_entry("dispatch", 0, 2));
+  s_el = emit_element_section(0, [0, 1]);
+  b0 = encode_code_body([0, 32, 0, 66, 10, 124, 11]);
+  b1 = encode_code_body([0, 32, 0, 66, 3, 126, 11]);
+  b2 = encode_code_body([0, 32, 1, 32, 0, 17, 0, 0, 11]);
+  s_cd = emit_code_section(3, append_bytes(append_bytes(b0, b1), b2));
+  m0 = append_bytes(append_bytes(wasm_core_header(), s_ty), s_fn);
+  m1 = append_bytes(append_bytes(append_bytes(m0, s_tb), s_ex), s_el);
+  append_bytes(m1, s_cd)
+}
+
+/// Runs CR4 LEB128 + stack/type-polymorphism probes (`bits 0..=9`, `1023` when all 10 pass).
+local verify_cr4_leb_stack() -> int {
+  // 0: 6-byte overlong u32/i32 rejected.
+  b0 = match decode_uleb32([128, 128, 128, 128, 128, 0], 0) { #lebDecodeError -> 1, _ -> 0 }
+    * match decode_sleb32([128, 128, 128, 128, 128, 0], 0) { #lebDecodeError -> 1, _ -> 0 };
+  // 1: 5th-byte unused-bit SLEB32 (`0x70`) & ULEB32 (`0x10`) rejected.
+  b1 = match decode_sleb32([128, 128, 128, 128, 112], 0) { #lebDecodeError -> 1, _ -> 0 }
+    * match decode_uleb32([128, 128, 128, 128, 16], 0) { #lebDecodeError -> 1, _ -> 0 };
+  // 2: 11-byte overlong i64/u64 rejected.
+  ov11 = [128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 0];
+  b2 = match decode_sleb64(ov11, 0) { #lebDecodeError -> 1, _ -> 0 }
+    * match decode_uleb64(ov11, 0) { #lebDecodeError -> 1, _ -> 0 };
+  // 3: 10th-byte unused-bit SLEB64 (`0x7E`, `0x02`) & ULEB64 (`0x01`) rejected.
+  b3 = match decode_sleb64([128, 128, 128, 128, 128, 128, 128, 128, 128, 126], 0) {
+    #lebDecodeError -> 1,
+    _ -> 0,
+  }
+    * match decode_uleb64([128, 128, 128, 128, 128, 128, 128, 128, 128, 1], 0) {
+      #lebDecodeError -> 1,
+      _ -> 0,
+    };
+  // 4: Stack underflow (`i64.add` on empty stack).
+  b4 = if core_rejected(mk_raw_mod([], [VAL_I64()], [0, 124, 11], false, false, false)) then 1 else 0;
+  // 5: Stack type-class mismatch (`i32.const 1; i64.const 2; i64.add` & Low-ZIR lowering rejection).
+  bad_zir = ZirModule(
+    funcs: [
+      ZirFunc(
+        export_name: "bad",
+        param_types: [],
+        ret_type: VAL_I64(),
+        local_types: [],
+        ops: [1, 2, 10],
+        arg0: [1, 2, 0],
+        arg1: [0, 0, 0],
+      ),
+    ],
+    use_gc: false,
+    mem_pages: 0,
+    data_bytes: [],
+    br_tables: [],
+    is_cryptosafe: false,
+  );
+  zir_rej = match lower_zir_module(bad_zir) { #wasmInvalidZirOp -> true, _ -> false };
+  b5 = if core_rejected(mk_raw_mod([], [VAL_I64()], [0, 65, 1, 66, 2, 124, 11], false, false, false))
+    && zir_rej then 1 else 0;
+  // 6: Leftover unconsumed values after `unreachable` (`unreachable; i32.const 1; i32.const 2; end`).
+  b6 = if core_rejected(mk_raw_mod([], [], [0, 0, 65, 1, 65, 2, 11], false, false, false)) then 1 else 0;
+  // 7: Non-void `if` missing `else` branch.
+  b7 = if core_rejected(
+    mk_raw_mod([VAL_I32()], [VAL_I64()], [0, 32, 0, 4, 126, 66, 1, 11, 11], false, false, false),
+  ) then 1 else 0;
+  // 8: `return_call` return-type mismatch (callee returns `i32`, caller returns `i64`).
+  rc_ty = emit_type_section(
+    2,
+    append_bytes(encode_func_type([], [VAL_I32()]), encode_func_type([], [VAL_I64()])),
+  );
+  rc_fn = emit_function_section([0, 1]);
+  rc_cd = emit_code_section(
+    2,
+    append_bytes(encode_code_body([0, 65, 1, 11]), encode_code_body([0, 18, 0, 11])),
+  );
+  rc_mod = append_bytes(append_bytes(append_bytes(wasm_core_header(), rc_ty), rc_fn), rc_cd);
+  b8 = if core_rejected(rc_mod) then 1 else 0;
+  // 9: Valid stack-polymorphism positive control passes `validate_core_module`.
+  b9 = if !core_rejected(emit_cr4_poly_stack_demo()) then 1 else 0;
+  b0 + b1 * 2 + b2 * 4 + b3 * 8 + b4 * 16 + b5 * 32 + b6 * 64 + b7 * 128 + b8 * 256 + b9 * 512
+}
+
+/// Runs CR4 `br_table`, memory alignment/limits, `call_indirect`, and export/global probes (`bits 0..=5`,
+/// `63`).
+local verify_cr4_mem_table() -> int {
+  // 0: `br_table` depth out of bounds (`br_table [5] default=0` at depth 0).
+  b0 = if core_rejected(
+    mk_raw_mod([VAL_I32()], [], [0, 32, 0, 14, 1, 5, 0, 11], false, false, false),
+  ) then 1 else 0;
+  // 1: `br_table` target label-type mismatch (depth 0 = i64 block vs depth 1 = void block).
+  bt_mm = mk_raw_mod(
+    [VAL_I32()],
+    [],
+    [0, 2, 64, 2, 126, 32, 0, 14, 1, 0, 1, 11, 26, 11, 11],
+    false,
+    false,
+    false,
+  );
+  b1 = if core_rejected(bt_mm) then 1 else 0;
+  // 2: Linear-memory over-alignment (`i32.load align=3`, `i32.load8_u align=1`, `v128.load align=5`).
+  al_i32 = mk_raw_mod([VAL_I32()], [VAL_I32()], [0, 32, 0, 40, 3, 0, 11], true, false, false);
+  al_u8 = mk_raw_mod([VAL_I32()], [VAL_I32()], [0, 32, 0, 45, 1, 0, 11], true, false, false);
+  al_v128 = mk_raw_mod([VAL_I32()], [VAL_V128()], [0, 32, 0, 253, 0, 5, 0, 11], true, false, false);
+  b2 = if core_rejected(al_i32) && core_rejected(al_u8) && core_rejected(al_v128) then 1 else 0;
+  // 3: Load without memory section + invalid memory limits (`min > max` and `min > 65536`).
+  no_mem = mk_raw_mod([VAL_I32()], [VAL_I32()], [0, 32, 0, 40, 2, 0, 11], false, false, false);
+  bad_lim1 = append_bytes(wasm_core_header(), [5, 4, 1, 1, 5, 2]);
+  bad_lim2 = append_bytes(wasm_core_header(), [5, 5, 1, 0, 129, 128, 4]);
+  b3 = if core_rejected(no_mem) && core_rejected(bad_lim1) && core_rejected(bad_lim2) then 1 else 0;
+  // 4: `call_indirect` bad table index, bad type index, GC non-func type, and valid positive control!
+  ci_bad_tbl = mk_raw_mod([VAL_I32()], [], [0, 32, 0, 17, 0, 1, 11], false, true, false);
+  ci_bad_ty = mk_raw_mod([VAL_I32()], [], [0, 32, 0, 17, 5, 0, 11], false, true, false);
+  gc_ci_ty = emit_type_section(
+    2,
+    append_bytes(emit_zed_std_gc_rec_group(), encode_func_type([VAL_I32()], [])),
+  );
+  gc_ci = append_bytes(
+    append_bytes(
+      append_bytes(append_bytes(wasm_core_header(), gc_ci_ty), emit_function_section([3])),
+      emit_table_section(1, 1),
+    ),
+    emit_code_section(1, encode_code_body([0, 32, 0, 17, 0, 0, 11])),
+  );
+  b4 = if core_rejected(ci_bad_tbl)
+    && core_rejected(ci_bad_ty)
+    && core_rejected(gc_ci)
+    && !core_rejected(emit_cr4_call_indirect_demo()) then 1 else 0;
+  // 5: Duplicate export names AND `global.set` on immutable global rejected.
+  dup_ex = append_bytes(
+    append_bytes(
+      append_bytes(
+        append_bytes(wasm_core_header(), emit_type_section(1, encode_func_type([], []))),
+        emit_function_section([0]),
+      ),
+      emit_export_section(2, append_bytes(encode_export_entry("f", 0, 0), encode_export_entry("f", 0, 0))),
+    ),
+    emit_code_section(1, encode_code_body([0, 11])),
+  );
+  imm_gset = mk_raw_mod([], [], [0, 65, 9, 36, 0, 11], false, false, true);
+  b5 = if core_rejected(dup_ex) && core_rejected(imm_gset) then 1 else 0;
+  b0 + b1 * 2 + b2 * 4 + b3 * 8 + b4 * 16 + b5 * 32
+}
+
+/// Runs CR4 `@cryptosafe` Wasm constant-time probes `bits 0..=2` (`7` when all 3 pass).
+local verify_cr4_ct_lo() -> int {
+  z_if = ZirModule(
+    funcs: [
+      ZirFunc(
+        export_name: "f",
+        param_types: [VAL_I32()],
+        ret_type: VAL_I64(),
+        local_types: [],
+        ops: [4, 56, 2, 57, 2, 58],
+        arg0: [0, 126, 1, 0, 2, 0],
+        arg1: [0, 0, 0, 0, 0, 0],
+      ),
+    ],
+    use_gc: false,
+    mem_pages: 0,
+    data_bytes: [],
+    br_tables: [],
+    is_cryptosafe: true,
+  );
+  b0 = match lower_zir_module(z_if) { #cryptosafeViolation -> 1, _ -> 0 };
+  z_br = ZirModule(
+    funcs: [
+      ZirFunc(
+        export_name: "f",
+        param_types: [VAL_I32()],
+        ret_type: VAL_I64(),
+        local_types: [],
+        ops: [54, 4, 60, 58, 2],
+        arg0: [64, 0, 0, 0, 7],
+        arg1: [0, 0, 0, 0, 0],
+      ),
+    ],
+    use_gc: false,
+    mem_pages: 0,
+    data_bytes: [],
+    br_tables: [],
+    is_cryptosafe: true,
+  );
+  b1 = match lower_zir_module(z_br) { #cryptosafeViolation -> 1, _ -> 0 };
+  mem_sec = mk_raw_mod([VAL_I32()], [VAL_I64()], [0, 32, 0, 41, 3, 0, 11], true, false, false);
+  b2 = if ct_rejected(mem_sec, 1) then 1 else 0;
+  b0 + b1 * 2 + b2 * 4
+}
+
+/// Runs CR4 `@cryptosafe` Wasm constant-time probes (`bits 0..=5`, `63` when all 6 pass).
+local verify_cr4_ct_wasm() -> int {
+  lo = verify_cr4_ct_lo();
+  launder = mk_raw_mod(
+    [VAL_I32()],
+    [],
+    [0, 65, 0, 32, 0, 54, 2, 0, 2, 64, 65, 0, 40, 2, 0, 13, 0, 11, 11],
+    true,
+    false,
+    false,
+  );
+  c_ty = emit_type_section(
+    2,
+    append_bytes(encode_func_type([VAL_I32()], []), encode_func_type([], [VAL_I32()])),
+  );
+  c_fn = emit_function_section([0, 1, 0]);
+  c_b0 = encode_code_body([0, 11]);
+  c_b1 = encode_code_body([0, 65, 1, 11]);
+  c_b2 = encode_code_body([0, 32, 0, 16, 0, 2, 64, 16, 1, 13, 0, 11, 11]);
+  call_mem = append_bytes(
+    append_bytes(append_bytes(wasm_core_header(), c_ty), c_fn),
+    emit_code_section(3, append_bytes(append_bytes(c_b0, c_b1), c_b2)),
+  );
+  b3 = if ct_rejected(launder, 1) && ct_rejected(call_mem, 1) then 1 else 0;
+  ci_sec = emit_cr4_call_indirect_demo();
+  div_m = mk_raw_mod([VAL_I32(), VAL_I32()], [VAL_I32()], [0, 32, 0, 32, 1, 109, 11], false, false, false);
+  rem_m = mk_raw_mod([VAL_I64(), VAL_I64()], [VAL_I64()], [0, 32, 0, 32, 1, 130, 11], false, false, false);
+  b4 = if ct_rejected(ci_sec, 1) && ct_rejected(div_m, 0) && ct_rejected(rem_m, 0) then 1 else 0;
+  sh_m = mk_raw_mod([VAL_I64(), VAL_I64()], [VAL_I64()], [0, 32, 0, 32, 1, 134, 11], false, false, false);
+  sw_m = mk_raw_mod(
+    [VAL_V128(), VAL_V128()],
+    [VAL_V128()],
+    [0, 32, 0, 32, 1, 253, 14, 11],
+    false,
+    false,
+    false,
+  );
+  ct_pos = !ct_rejected(emit_lower_cryptosafe_select_module(), -1);
+  b5 = if ct_rejected(sh_m, 2) && ct_rejected(sw_m, 2) && ct_pos then 1 else 0;
+  lo + b3 * 8 + b4 * 16 + b5 * 32
+}
+
+/// Runs all 22 Wasm CR4 soundness & security probes (`4194303 == 0x3F_FFFF` when all 22 pass!).
+verify_wasm_cr4_sweep() -> int {
+  m0 = verify_cr4_leb_stack();
+  m1 = verify_cr4_mem_table();
+  m2 = verify_cr4_ct_wasm();
+  m0 + shl(m1, 10) + shl(m2, 16)
+}

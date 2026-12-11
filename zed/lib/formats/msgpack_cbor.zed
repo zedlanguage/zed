@@ -278,6 +278,30 @@ local mc_cstep(
     sp: sp, items: items, peak: peak, hash: hash, err: err,
 };
 
+local mc_valid_utf8(buf: [int], s: int, e: int) -> bool {
+    local lp = loop {
+        initial p = s; initial ok = true;
+        while p < e && ok;
+        local b0 = mc_b(buf, p);
+        local u = if b0 < 0 || b0 > 0xF4 || b0 == 0xC0 || b0 == 0xC1 || (b0 >= 0x80 && b0 < 0xC2) { -1 }
+            else if b0 < 0x80 { 1 }
+            else if b0 < 0xE0 {
+                local b1 = mc_b(buf, p + 1);
+                if p + 1 < e && b1 >= 0x80 && b1 <= 0xBF { 2 } else { -1 }
+            } else if b0 < 0xF0 {
+                local b1 = mc_b(buf, p + 1); local b2 = mc_b(buf, p + 2);
+                if p + 2 < e && b1 >= 0x80 && b1 <= 0xBF && b2 >= 0x80 && b2 <= 0xBF
+                    && !(b0 == 0xE0 && b1 < 0xA0) && !(b0 == 0xED && b1 >= 0xA0) { 3 } else { -1 }
+            } else {
+                local b1 = mc_b(buf, p + 1); local b2 = mc_b(buf, p + 2); local b3 = mc_b(buf, p + 3);
+                if p + 3 < e && b1 >= 0x80 && b1 <= 0xBF && b2 >= 0x80 && b2 <= 0xBF && b3 >= 0x80 && b3 <= 0xBF
+                    && !(b0 == 0xF0 && b1 < 0x90) && !(b0 == 0xF4 && b1 >= 0x90) { 4 } else { -1 }
+            };
+        ok' = u > 0; p' = if u > 0 { p + u } else { p };
+    };
+    lp.ok
+}
+
 local mc_cbor_step_item(
     buf: [int], n: int, canonical: bool, max_depth: int, max_items: int, s: CborStep,
 ) -> CborStep {
@@ -310,9 +334,16 @@ local mc_cbor_step_item(
                 if non_min || (maj == 7 && ai == 24 && arg < 32) {
                     mc_cstep(pos, s.rem_st, s.is_map, s.k_start, s.pk_off, s.pk_len, sp, s.items, s.peak, s.hash, 2)
                 } else {
-                    local adv = 1 + extra + (if maj == 2 || maj == 3 { arg } else { 0 });
-                    local children = if maj == 4 { arg } else if maj == 5 { arg * 2 } else if maj == 6 { 1 } else { 0 };
-                    if pos + adv > n { mc_cstep(pos, s.rem_st, s.is_map, s.k_start, s.pk_off, s.pk_len, sp, s.items, s.peak, s.hash, 1) }
+                    local pay_len = if maj == 2 || maj == 3 { arg } else { 0 };
+                    local too_big_pay = (maj == 2 || maj == 3) && (arg < 0 || arg > n - pos - 1 - extra);
+                    local adv = 1 + extra + (if too_big_pay { 0 } else { pay_len });
+                    local bad_utf8 = maj == 3 && !too_big_pay && !mc_valid_utf8(buf, pos + 1 + extra, pos + adv);
+                    local too_many = (maj == 4 && (arg < 0 || arg > max_items))
+                        || (maj == 5 && (arg < 0 || arg > max_items div 2));
+                    local children = if too_many { max_items + 1 }
+                        else if maj == 4 { arg } else if maj == 5 { arg * 2 } else if maj == 6 { 1 } else { 0 };
+                    if too_big_pay || adv > n - pos { mc_cstep(pos, s.rem_st, s.is_map, s.k_start, s.pk_off, s.pk_len, sp, s.items, s.peak, s.hash, 1) }
+                    else if bad_utf8 { mc_cstep(pos, s.rem_st, s.is_map, s.k_start, s.pk_off, s.pk_len, sp, s.items, s.peak, s.hash, 2) }
                     else if children > 0 && (sp >= max_depth || children > max_items) {
                         mc_cstep(pos, s.rem_st, s.is_map, s.k_start, s.pk_off, s.pk_len, sp, s.items, s.peak, s.hash, 3)
                     } else {

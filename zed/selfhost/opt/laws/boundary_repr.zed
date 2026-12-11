@@ -1,0 +1,224 @@
+//! Boundary `ValueRepr` compatibility precomputation and substitution guards for algebraic law rewrites.
+//!
+//! Mirrors: crates/zed-opt/src/laws/guards.rs
+
+import ds.id.{fill_ints, set_int};
+
+import opt.laws.op_mask.{
+  default_else_arm,
+  edge_fact_of,
+  else_arms_arr,
+  node_inputs_arr,
+  node_outputs_arr,
+  region_slice_arr,
+};
+
+import zir.arr.{get_int, slice_ints};
+
+import zir.facts.{ValueRepr, ZirType, edge_fact_typed};
+
+import zir.facts_repr.{edge_fact_value_repr};
+
+import zir.hash.util.{default_func_def, default_node, default_region, default_value_def};
+
+import zir.ir.{Region, ValueDef, ZirModule};
+
+import zir.ir_ops.{NodeKind};
+
+/// Synced `fn` `req_heap` mirroring Rust implementation.
+local req_heap() -> int = 1;
+
+/// Synced `fn` `req_unboxed` mirroring Rust implementation.
+local req_unboxed() -> int = 2;
+
+/// Synced `fn` `val_repr_of` mirroring Rust implementation.
+local val_repr_of(m: ZirModule, vid: int) -> ValueRepr = if vid >= 0 && vid < m.edge_facts.len {
+  edge_fact_value_repr(edge_fact_of(m, vid))
+} else { #mixed };
+
+/// Synced `fn` `req_bit` mirroring Rust implementation.
+local req_bit(repr: ValueRepr) -> int = match repr {
+  #heapRc -> req_heap(),
+  #unboxedScalar -> req_unboxed(),
+  #mixed -> 0,
+};
+
+/// Synced `fn` `record_constrained` mirroring Rust implementation.
+local record_constrained(reqs: [int], m: ZirModule, targets: [int], partners: [int]) -> [int] {
+  lim = if targets.len < partners.len then targets.len else partners.len;
+  loop i {
+    initial .r = reqs;
+    while i < lim;
+    t = get_int(targets, i, -1);
+    p = get_int(partners, i, -1);
+    if t >= 0 && t < r.len {
+      r' = set_int(r, t, bitOr(get_int(r, t, 0), req_bit(val_repr_of(m, p))));
+    };
+  }.r
+}
+
+/// Synced `fn` `record_indirect_apply_reqs` mirroring Rust implementation.
+local record_indirect_apply_reqs(reqs: [int], m: ZirModule, inputs: [int], outputs: [int]) -> [int] {
+  if inputs.len == 0 { reqs } else {
+    callee = get_int(inputs, 0, -1);
+    args = slice_ints(inputs, 1, inputs.len);
+    r1 = match edge_fact_of(m, callee).ty {
+      #func(params, _) -> {
+        lim = if args.len < params.len then args.len else params.len;
+        loop i {
+          initial .r = reqs;
+          while i < lim;
+          v = get_int(args, i, -1);
+          ty: ZirType = params[i] else #outOfBounds -> #unknown;
+          if v >= 0 && v < r.len {
+            r' = set_int(r, v, bitOr(get_int(r, v, 0), req_bit(edge_fact_value_repr(edge_fact_typed(ty)))));
+          };
+        }.r
+      },
+      _ -> reqs,
+    };
+    if callee >= 0 && callee < m.values.len {
+      vd: ValueDef = m.values[callee] else #outOfBounds -> default_value_def();
+      match vd.origin {
+        #nodeOutput(lam_nid, _) -> if lam_nid >= 0 && lam_nid < m.nodes.len {
+          match (m.nodes[lam_nid] else #outOfBounds -> default_node()).kind {
+            #lambda(body, param_count, _) -> if body >= 0 && body < m.regions.len {
+              reg: Region = m.regions[body] else #outOfBounds -> default_region();
+              r2 = record_constrained(r1, m, args, slice_ints(reg.params, 0, param_count));
+              record_constrained(r2, m, reg.results, outputs)
+            } else { r1 },
+            _ -> r1,
+          }
+        } else { r1 },
+        _ -> r1,
+      }
+    } else { r1 }
+  }
+}
+
+/// Synced `fn` `record_region_io` mirroring Rust implementation.
+local record_region_io(
+  reqs: [int],
+  m: ZirModule,
+  rid: int,
+  param_skip: int,
+  inputs: [int],
+  outputs: [int],
+) -> [int] = if rid >= 0 && rid < m.regions.len {
+  reg: Region = m.regions[rid] else #outOfBounds -> default_region();
+  ps = if param_skip < reg.params.len then slice_ints(reg.params, param_skip, reg.params.len) else [];
+  r1 = record_constrained(reqs, m, inputs, ps);
+  record_constrained(r1, m, reg.results, outputs)
+} else { reqs };
+
+/// Synced `fn` `record_branches_io` mirroring Rust implementation.
+local record_branches_io(
+  reqs: [int],
+  m: ZirModule,
+  brs: [int],
+  inputs: [int],
+  outputs: [int],
+) -> [int] = loop i {
+  initial .r = reqs;
+  while i < brs.len;
+  r' = record_region_io(r, m, get_int(brs, i, -1), 0, inputs, outputs);
+}.r;
+
+/// Synced `fn` `record_node_boundary_reqs` mirroring Rust implementation.
+local record_node_boundary_reqs(
+  reqs: [int],
+  m: ZirModule,
+  kind: NodeKind,
+  inputs: [int],
+  outputs: [int],
+) -> [int] = match kind {
+  #apply(#direct(fid)) -> if fid >= 0 && fid < m.funcs.len {
+    body = (m.funcs[fid] else #outOfBounds -> default_func_def()).body;
+    record_region_io(reqs, m, body, 0, inputs, outputs)
+  } else { reqs },
+  #apply(#indirect) -> record_indirect_apply_reqs(reqs, m, inputs, outputs),
+  #lambda(body, param_count, _) -> record_region_io(reqs, m, body, param_count, inputs, []),
+  #gamma(brs) -> record_branches_io(
+    reqs,
+    m,
+    region_slice_arr(m, brs),
+    slice_ints(inputs, 1, inputs.len),
+    outputs,
+  ),
+  #theta(body) -> if body >= 0 && body < m.regions.len {
+    reg: Region = m.regions[body] else #outOfBounds -> default_region();
+    carried = slice_ints(reg.results, 1, reg.results.len);
+    r1 = record_constrained(reqs, m, inputs, reg.params);
+    r2 = record_constrained(r1, m, carried, reg.params);
+    record_constrained(r2, m, carried, outputs)
+  } else { reqs },
+  #elseHandle(body, arms_sp, def_arm) -> {
+    r1 = record_region_io(reqs, m, body, 0, inputs, outputs);
+    arms = else_arms_arr(m, arms_sp);
+    r2 = loop i {
+      initial .r = r1;
+      while i < arms.len;
+      h_rid = (arms[i] else #outOfBounds -> default_else_arm()).handler;
+      r' = record_region_io(r, m, h_rid, 1, inputs, outputs);
+    }.r;
+    match def_arm { #some(dr) -> record_region_io(r2, m, dr, 1, inputs, outputs), #none -> r2 }
+  },
+  #parBool(_, _, brs) -> record_branches_io(reqs, m, region_slice_arr(m, brs), inputs, outputs),
+  #parFork(_, _, _, brs) -> record_branches_io(reqs, m, region_slice_arr(m, brs), inputs, outputs),
+  #dagSchedule(_, brs, _) -> record_branches_io(reqs, m, region_slice_arr(m, brs), inputs, outputs),
+  _ -> reqs,
+};
+
+/// Synced `fn` `build_boundary_repr_reqs` mirroring Rust implementation.
+build_boundary_repr_reqs(m: ZirModule) -> [int] = loop rid {
+  initial .reqs = fill_ints(m.values.len, 0);
+  while rid < m.regions.len;
+  reg: Region = m.regions[rid] else #outOfBounds -> default_region();
+  reqs' = loop ni {
+    initial .r = reqs;
+    while ni < reg.nodes.len;
+    nid = get_int(reg.nodes, ni, -1);
+    if nid >= 0 && nid < m.nodes.len {
+      nd = m.nodes[nid] else #outOfBounds -> default_node();
+      r' = record_node_boundary_reqs(r, m, nd.kind, node_inputs_arr(m, nid), node_outputs_arr(m, nid));
+    };
+  }.r;
+}.reqs;
+
+/// Synced `fn` `subst_preserves_boundary_repr` mirroring Rust implementation.
+subst_preserves_boundary_repr(m: ZirModule, boundary_reqs: [int], old_v: int, new_v: int) -> bool {
+  reqs = get_int(boundary_reqs, old_v, 0);
+  match val_repr_of(m, new_v) {
+    #mixed -> true,
+    #unboxedScalar -> bitAnd(reqs, req_heap()) == 0,
+    #heapRc -> bitAnd(reqs, req_unboxed()) == 0,
+  }
+}
+
+/// Synced `fn` `region_inline_preserves_boundary_repr` mirroring Rust implementation.
+region_inline_preserves_boundary_repr(
+  m: ZirModule,
+  boundary_reqs: [int],
+  rid: int,
+  args: [int],
+  outputs: [int],
+) -> bool = if rid < 0 || rid >= m.regions.len { false } else {
+  reg: Region = m.regions[rid] else #outOfBounds -> default_region();
+  lim = if outputs.len < reg.results.len then outputs.len else reg.results.len;
+  loop i {
+    initial .ok = true;
+    while i < lim && ok;
+    ov = get_int(outputs, i, -1);
+    rv = get_int(reg.results, i, -1);
+    actual = if rv >= 0 && rv < m.values.len {
+      vd: ValueDef = m.values[rv] else #outOfBounds -> default_value_def();
+      match vd.origin {
+        #regionParam(pr, pidx) -> if pr == rid && pidx >= 0 && pidx < args.len {
+          get_int(args, pidx, rv)
+        } else { rv },
+        _ -> rv,
+      }
+    } else { rv };
+    ok' = subst_preserves_boundary_repr(m, boundary_reqs, ov, actual);
+  }.ok
+};

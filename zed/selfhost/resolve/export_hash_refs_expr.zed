@@ -36,6 +36,8 @@ import resolve.export_hash_core.{
 
 import resolve.export_hash_refs_gen.{push_ref_for, push_ref_loop, push_ref_without};
 
+import resolve.walk_remap.{push_ref_remap};
+
 import resolve.export_hash_refs_util.{
   push_call_arg_refs,
   push_callable_refs,
@@ -330,6 +332,7 @@ push_ref_expr(
     (r[0], r[1].push(#rwExpr(x.base)))
   },
   #exprWithout(x) -> push_ref_without(x.base, x.has_args, x.args, alpha, out, work),
+  #exprRemap(r) -> (out, push_ref_remap(r, work)),
   other -> push_ref_expr_member(arena, other, alpha, env, out, work),
 };
 

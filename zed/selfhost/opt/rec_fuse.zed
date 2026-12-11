@@ -57,7 +57,9 @@ import verify.rec_fuse_check_types.{
 
 import zir.hash.{alpha_hash_module};
 
-import zir.ir.{ZirModule};
+import zir.ir.{Node, ZirModule};
+
+import zir.ir_ops.{id_span_empty};
 
 import zir.validate.{validate_module};
 
@@ -417,7 +419,26 @@ optimize_rec_fuse(m: ZirModule, interner: StringInterner, config: RecFuseConfig)
   #ok -> match alpha_hash_module(m, interner) {
     #err(e) -> #invalidZir(e),
     before_digest -> {
-      any_enabled = config.enable_deforest || config.enable_trmc_stage_fuse || config.enable_container_fuse;
+      has_unclonable_par = loop nid {
+        initial .hit = false;
+        while nid < m.nodes.len && !hit;
+        nd = m.nodes[nid]
+          else #outOfBounds -> Node(
+            region: -1,
+            kind: #returnNode,
+            inputs: id_span_empty(),
+            outputs: id_span_empty(),
+          );
+        hit' = match nd.kind {
+          #parBool(_, _, _) -> true,
+          #parFork(_, _, _, _) -> true,
+          #dagSchedule(_, _, _) -> true,
+          _ -> false,
+        };
+      }.hit;
+      any_enabled = (config.enable_deforest || config.enable_trmc_stage_fuse || config.enable_container_fuse)
+        && m.cryptosafe_funcs.len == 0
+        && !has_unclonable_par;
       is_release = match config.opt_level { #release -> true, #fast -> false };
       ran = if is_release && config.max_fusions > 0 && any_enabled {
         run_incremental_fusion(m, before_digest, interner, config)

@@ -1,6 +1,8 @@
 //! Multi-function 10-workload ELF64/Mach-O 64 object suite, behavioral oracle bundle exporter, and negative
 //! `Meets`/`CT` verifier check harness for `arm64_full` (`PortCaps = []`).
 
+import cr4_probes.{verify_arm64_cr4_sweep};
+
 import ct_verify.{verify_ct_dit};
 
 import encode.{encode_inst, mk_inst};
@@ -229,14 +231,8 @@ verify_negative_verifiers() -> int {
   v_ok + ir_ok
 }
 
-/// Checks hardened adversarial `ct_verify`, `mop_verify`, `ir`, `lower`, and `obj_emit` corner cases.
-///
-/// ## Returns
-/// Bitmask of passing adversarial checks (`17` checks -> `131071` when all 17 pass).
-verify_adversarial_hardening() -> int {
-  dit1 = encode_inst(mk_inst(74, 0, 0, 0, 0, 1, 0, 0));
-  dit0 = encode_inst(mk_inst(74, 0, 0, 0, 0, 0, 0, 0));
-  ret = encode_inst(mk_inst(72, 0, 30, 0, 0, 0, 0, 0));
+/// Runs adversarial `ct_verify` probes `r0..r4` (`31` when all 5 pass).
+local verify_adv_ct_lo(dit1: int, dit0: int, ret: int) -> int {
   clr1 = encode_inst(mk_inst(17, 1, 1, 1, 0, 0, 0, 0));
   clr2 = encode_inst(mk_inst(17, 2, 2, 2, 0, 0, 0, 0));
   clr3 = encode_inst(mk_inst(17, 3, 3, 3, 0, 0, 0, 0));
@@ -297,6 +293,17 @@ verify_adversarial_hardening() -> int {
     ],
     1,
   );
+  (if !r0.ok && r0.error_code == 4 then 1 else 0)
+    + (if !r1.ok && r1.error_code == 4 then 2 else 0)
+    + (if !r2.ok && r2.error_code == 4 then 4 else 0)
+    + (if !r3.ok && r3.error_code == 4 then 8 else 0)
+    + (if !r4.ok && r4.error_code == 4 then 16 else 0)
+}
+
+/// Runs adversarial `ct_verify` probes `r5..r8` (`480` when all 4 pass).
+local verify_adv_ct_hi(dit1: int, dit0: int, ret: int) -> int {
+  clr1 = encode_inst(mk_inst(17, 1, 1, 1, 0, 0, 0, 0));
+  clr2 = encode_inst(mk_inst(17, 2, 2, 2, 0, 0, 0, 0));
   r5 = verify_ct_dit(
     [
       dit1,
@@ -341,6 +348,21 @@ verify_adversarial_hardening() -> int {
     ],
     1,
   );
+  (if !r5.ok && r5.error_code == 4 then 32 else 0)
+    + (if !r6.ok && r6.error_code == 6 then 64 else 0)
+    + (if !r7.ok then 128 else 0)
+    + (if !r8.ok && r8.error_code == 4 then 256 else 0)
+}
+
+/// Checks hardened adversarial `ct_verify`, `mop_verify`, `ir`, `lower`, and `obj_emit` corner cases.
+///
+/// ## Returns
+/// Bitmask of passing adversarial checks (`17` checks -> `131071` when all 17 pass).
+verify_adversarial_hardening() -> int {
+  dit1 = encode_inst(mk_inst(74, 0, 0, 0, 0, 1, 0, 0));
+  dit0 = encode_inst(mk_inst(74, 0, 0, 0, 0, 0, 0, 0));
+  ret = encode_inst(mk_inst(72, 0, 30, 0, 0, 0, 0, 0));
+  ct_bits = verify_adv_ct_lo(dit1, dit0, ret) + verify_adv_ct_hi(dit1, dit0, ret);
   ir_bits = loop k {
     initial .m = 0;
     while k < 6;
@@ -374,15 +396,6 @@ verify_adversarial_hardening() -> int {
   ra_sw = arm64_regalloc_cfg(prog_adv_switch_backedge());
   sw_ok = gi(ra_sw.vreg_phys, 1, -1) >= 0 && gi(ra_sw.vreg_phys, 1, -1) != gi(ra_sw.vreg_phys, 6, -1);
   ct_tail = verify_ct_dit(arm64_compile_cfg_fn(prog_adv_cs_tail2(false)).words, 4);
-  ct_bits = (if !r0.ok && r0.error_code == 4 then 1 else 0)
-    + (if !r1.ok && r1.error_code == 4 then 2 else 0)
-    + (if !r2.ok && r2.error_code == 4 then 4 else 0)
-    + (if !r3.ok && r3.error_code == 4 then 8 else 0)
-    + (if !r4.ok && r4.error_code == 4 then 16 else 0)
-    + (if !r5.ok && r5.error_code == 4 then 32 else 0)
-    + (if !r6.ok && r6.error_code == 6 then 64 else 0)
-    + (if !r7.ok then 128 else 0)
-    + (if !r8.ok && r8.error_code == 4 then 256 else 0);
   extra_bits = (if !m_div.ok && m_div.error_code == 4 && !m_sp.ok && m_sp.error_code == 2 then 32768 else 0)
     + (if im512.status == 0
       && im512.frame_bytes == 512
@@ -414,6 +427,12 @@ suite_emit_all_76_words() -> [int] = emit_all_76_sample_words();
 /// ## Returns
 /// Re-encoded word or `-1`.
 suite_probe_bitflip(w: int) -> int = probe_bitflip_bijection(w);
+
+/// Re-exports `verify_arm64_cr4_sweep` (all 38 CR4 IR/Meets/CT probes) for suite invocations.
+///
+/// ## Returns
+/// 38-bit pass bitmask (`274877906943 == 0x3F_FFFF_FFFF` when all 38 probes pass).
+suite_verify_cr4_sweep() -> int = verify_arm64_cr4_sweep();
 
 /// Entrypoint verifying the full 10-function suite and negative checks.
 ///

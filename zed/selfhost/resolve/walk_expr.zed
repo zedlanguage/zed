@@ -51,7 +51,11 @@ import resolve.walk_push.{
   wpush,
 };
 
-import resolve.walk_push_gen.{push_display_expr, push_else, push_for, push_lambda, push_match};
+import resolve.walk_push_gen.{push_display_expr, push_else, push_for, push_lambda_with_pats, push_match};
+
+import resolve.walk_r7.{ctx_try_resolve_grammar_type_receiver, is_store_descriptor_facet};
+
+import resolve.walk_remap.{push_remap};
 
 import resolve.walk_ref.{
   ctx_check_push_target_root,
@@ -142,8 +146,9 @@ ctx_step_method_call(
 ) -> (WalkCtx, [Work]) = match unit_qualifier_receiver(ctx, receiver) {
   #none -> {
     c1 = record_ufcs_resolution(ctx, call_id, method);
-    w1 = wpush(push_call_args(call_id, args, work), #workExpr(receiver));
-    (c1, w1)
+    w1 = push_call_args(call_id, args, work);
+    gr = ctx_try_resolve_grammar_type_receiver(c1, receiver, method);
+    if gr[1] { (gr[0], w1) } else { (gr[0], wpush(w1, #workExpr(receiver))) }
   },
   target_unit -> {
     c1 = ctx with { expr_res = ctx.expr_res.set(receiver, #resUnitQual(target_unit)) };
@@ -340,14 +345,20 @@ local step_expr_compound(ctx: WalkCtx, expr_id: int, expr: AstExpr, span: Span, 
     w1 = push_block(blk.stmts, blk.tail, work);
     (ctx_enter_block_with_local_fns(ctx, blk.stmts, span), w1)
   },
-  #exprLambda(lm) -> (ctx, push_lambda(lm.params, lm.body, span, work)),
+  #exprLambda(lm) -> (ctx, push_lambda_with_pats(ctx.arena, expr_id, lm.params, lm.body, span, work)),
   #exprIf(ef) -> (ctx, push_if(ef.cond, ef.then_branch, ef.else_branch, work)),
   #exprWith(ew) -> (ctx, push_with(ew.base, ew.updates, work)),
-  #exprWithFacet(wf) -> (ctx, wpush(push_call_args(expr_id, wf.args, work), #workExpr(wf.base))),
+  #exprWithFacet(wf) -> {
+    w1: [Work] = if is_store_descriptor_facet(ctx.interner, wf.facet) { work } else {
+      push_call_args(expr_id, wf.args, work)
+    };
+    (ctx, wpush(w1, #workExpr(wf.base)))
+  },
   #exprWithout(wo) -> {
     w1: [Work] = if wo.has_args then push_call_args(expr_id, wo.args, work) else work;
     (ctx, wpush(w1, #workExpr(wo.base)))
   },
+  #exprRemap(rm) -> (ctx, push_remap(rm, span, work)),
   #exprElse(el) -> (ctx, push_else(el.expr, el.arms, work)),
   #exprMatch(mt) -> (ctx, push_match(mt.scrutinee, mt.arms, work)),
   #exprFor(fr) -> (ctx, push_for(fr.gens, fr.guard, fr.body, span, work)),

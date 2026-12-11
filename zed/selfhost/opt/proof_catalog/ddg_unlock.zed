@@ -35,6 +35,7 @@ import opt.proof_catalog.ddg_unlock_types.{
   OptTraceOrderCert,
   ddg_unlock_digest_domain,
   hp_unlock_empty,
+  is_branch_grounded,
   lb_unlock_empty,
 };
 
@@ -188,6 +189,8 @@ local classify_ddg_ranks(module: ZirModule, grounded_disjoint: Map(int, int)) ->
       };
       rank_ok = match r.edge_rank {
         #tier1Static -> true,
+        #tier2VersionedRead(_) -> true,
+        #tier2BranchInduced -> is_branch_grounded(module, r.value),
         #tier2DisjointWrite(wid) -> grounded_disjoint.contains(wid)
           && (grounded_disjoint.get(wid) else #notFound -> -1) == r.value,
         _ -> false,

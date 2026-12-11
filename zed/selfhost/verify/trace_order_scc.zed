@@ -8,29 +8,27 @@ import ds.id.{NodeId, fill_bools, node_id, set_bool};
 
 import ds.scc.{tarjan_scc};
 
-import intern.interner.{sym_id};
-
 import verify.termination_error.{int_map_get};
 
 import verify.termination_zir_arith.{
-  zir_else_arms_or_empty,
   zir_empty_func,
   zir_empty_node,
   zir_empty_region,
   zir_empty_value_def,
   zir_inputs_or_empty,
-  zir_regions_or_empty,
 };
 
 import verify.trace_order_error.{TraceOrderError};
 
 import verify.trace_order_lambda_walk.{LambdaMeta, LambdaWalk, higher_order_closure_args, run_lambda_walk};
 
+import verify.trace_order_scc_rank.{ChildRegionOff, child_regions_with_offsets};
+
 import zir.arr.{contains_int, get_bool, get_int};
 
 import zir.ir.{Region, ZirModule};
 
-import zir.ir_ops.{ElseArm, NodeKind};
+import zir.ir_ops.{NodeKind};
 
 /// Result of scanning the unified `FuncId U Lambda` module call graph.
 ///
@@ -137,31 +135,19 @@ local scan_node_calls(
 };
 
 /// Queues non-lambda nested regions owned by node kind [kind] onto [w].
-local push_node_child_regions(module: ZirModule, w: [int], kind: NodeKind) -> [int] {
-  def_arm = ElseArm(atom: sym_id(0), handler: 0);
-  match kind {
-    #gamma(sp) -> {
-      brs = zir_regions_or_empty(module, sp);
-      loop k {
-        initial .wk = w;
-        while k < brs.len;
-        wk' = wk.push(get_int(brs, k, 0));
-      }.wk
-    },
-    #theta(body) -> w.push(body),
-    #elseHandle(body, arms_sp, default_arm) -> {
-      arms = zir_else_arms_or_empty(module, arms_sp);
-      w1 = loop k {
-        initial .wk = w.push(body);
-        while k < arms.len;
-        arm = arms[k] else #outOfBounds -> def_arm;
-        wk' = wk.push(arm.handler);
-      }.wk;
-      match default_arm { #some(d) -> w1.push(d), #none -> w1 }
-    },
-    _ -> w,
-  }
-}
+local push_node_child_regions(module: ZirModule, w: [int], kind: NodeKind) -> [int] = match kind {
+  #lambda(_, _, _) -> w,
+  _ -> {
+    kids = child_regions_with_offsets(module, kind);
+    def_c = ChildRegionOff(rid: 0, off: 0, inv_theta: false);
+    loop k {
+      initial .wk = w;
+      while k < kids.len;
+      c = kids[k] else #outOfBounds -> def_c;
+      wk' = wk.push(c.rid);
+    }.wk
+  },
+};
 
 /// Scans region [root] (and nested non-lambda regions) to emit call edges from vertex [src].
 local scan_call_region(

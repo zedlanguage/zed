@@ -104,12 +104,15 @@ local is_map_reduce_eligible(
     is_reidx = match r_nd.kind { #prim(#reindex) -> true, _ -> false };
     if r_nd.region != rid || !is_reidx || !remap_ok { false } else {
       val_fn = get_int(r_in, 2, -1);
+      step_fn = get_int(inputs, 2, -1);
       v_arity_ok = match lambda_arity(m, idx, val_fn) { #some((1, 1)) -> true, _ -> false };
+      s_arity_ok = match lambda_arity(m, idx, step_fn) { #some((2, 1)) -> true, _ -> false };
       v_body = lambda_body_of(m, idx, val_fn);
       v_arity_ok
+        && s_arity_ok
         && v_body >= 0
         && region_cannot_fail(idx, v_body)
-        && is_pure_total_lambda_val(m, idx, get_int(inputs, 2, -1))
+        && is_pure_total_lambda_val(m, idx, step_fn)
         && debug_filter_allows(#mapReduceFusion, [sp_r, sp_n], config)
     }
   }
@@ -209,7 +212,7 @@ local try_map_reduce_one(
 ) -> (ZirModule, RewriteBatch) {
   inputs = node_inputs_arr(m, nid);
   outputs = node_outputs_arr(m, nid);
-  if inputs.len < 3 || outputs.len != 1 { (m, batch) } else {
+  if inputs.len < 4 || outputs.len != 1 { (m, batch) } else {
     in0 = get_int(inputs, 0, -1);
     r_nid = idx_producer(idx, in0);
     if r_nid < 0 { (m, batch) } else {
@@ -221,7 +224,7 @@ local try_map_reduce_one(
       } else {
         match const_i64(m, idx, get_int(inputs, 1, -1)) {
           #none -> (m, batch),
-          #some(orig_flags) -> {
+          #some(orig_flags) -> if bitAnd(orig_flags, 16) == 0 { (m, batch) } else {
             val_fn = get_int(r_in, 2, -1);
             strat_ok = is_identity_lambda(m, idx, val_fn) || bitAnd(orig_flags, scan_strategy_mask()) == 0;
             if !strat_ok { (m, batch) } else {
@@ -290,8 +293,6 @@ apply_map_reduce_fusion(m: ZirModule, idx: ModuleIndex, config: LawConfig, batch
   };
   (res.cur_m, res.cur_b)
 }
-
-// --- Public Re-Exports of Shared Group B2 Helpers ---
 
 /// Re-exports `const_i64` from `opt.laws.group_b2_helpers`.
 b2_const_i64(m: ZirModule, idx: ModuleIndex, vid: int) -> #none | #some(int) = const_i64(m, idx, vid);

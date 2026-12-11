@@ -13,9 +13,11 @@ import resolve.deps.ast_decl.{AstDeclIndexedDef};
 
 import resolve.imports.{bind_single_import, import_decl_to_spec};
 
+import resolve.scopes_core.{env_is_bound_in_current_scope};
+
 import resolve.walk_aux.{ctx_step_pat, ctx_step_type};
 
-import resolve.walk_bind.{decl_span_or};
+import resolve.walk_bind.{ctx_bind_nested_value, decl_span_or};
 
 import resolve.walk_ctx.{WalkCtx, Work, arena_decl_dot_meta, dummy_work};
 
@@ -203,7 +205,12 @@ local step_decl(ctx: WalkCtx, decl_id: int, is_top: bool, work: [Work]) -> (Walk
       ),
       #declIndexedDef(ix) -> step_indexed_def_decl(ctx, decl_id, ix, is_top, span, work),
       #declPush(ps) -> ctx_step_decl_push(ctx, decl_id, ps.target, ps.value, is_top, span, work),
-      #declSignature(sg) -> (ctx, wpush(work, #workType(sg.ty))),
+      #declSignature(sg) -> {
+        c1 = if !is_top && !env_is_bound_in_current_scope(ctx.env, sg.name) {
+          ctx_bind_nested_value(ctx, sg.name, #dkValue, sg.local_kw, span, false, decl_id)[0]
+        } else { ctx };
+        (c1, wpush(work, #workType(sg.ty)))
+      },
       #declUnitAnnot(a) -> (ctx, push_annot_args(a, work)),
       #declExpr(e) -> (ctx, wpush(work, #workExpr(e))),
       #declImport(imp) -> if !is_top {

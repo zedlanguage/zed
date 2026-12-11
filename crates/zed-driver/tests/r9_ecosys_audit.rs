@@ -66,7 +66,7 @@ use zed_rt::{
 use zed_span::{BytePos, FileId, Span};
 use zed_syntax::ast_eq::check_modules_structurally_equal_with_mode;
 use zed_syntax::corpus::{EXPECTED_CORPUS_COUNT, load_corpus};
-use zed_syntax::{parse_module, parse_module_with_mode};
+use zed_syntax::parse_module_with_mode;
 
 const EXPECTED_CORE_MODS: &str = "core/brand sys/cli codec/base text/diag core/ds sys/fs algo/graph core/hash core/intern text/log math/num sys/parallel sys/proc text/text";
 const EXPECTED_PUSHDOWN_MODS: &str = "algo/incremental algo/peg algo/fixpoint algo/egraph math/tensor_ad sys/cache algo/diff_patch proto/json_rpc";
@@ -680,7 +680,8 @@ fn collect_live_corpus_and_pushdown() -> Result<LiveCorpusPushdown, Box<dyn std:
                 present_stems.insert(stem.to_owned());
                 let body = fs::read_to_string(&p)?;
                 let mut interner = Interner::new();
-                let parsed = parse_module(FileId(0), &body, &mut interner);
+                let parsed =
+                    parse_module_with_mode(FileId(0), &body, &mut interner, SyntaxMode::DotAssign);
                 assert!(
                     parsed.errors.is_empty(),
                     "libzed/src/{stem}.zed: {:?}",

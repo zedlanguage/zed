@@ -199,8 +199,84 @@ ir_op_uses_mask(op: int, im: int) -> (bool, bool, bool) {
   (n0, n1, op == 21 || op == 27)
 }
 
-/// Computes exact monotone fixed-point 1-bit `#secret` taint across all SSA operands, call args, and
-/// cyclic/backward phi edges in strictly `$O(V + E)` time and memory (zero pass cap).
+/// Builds the `$O(V + E)` forward taint-dependency adjacency lists including virtual memory node `n`.
+local build_taint_adj(
+  ops: [int],
+  a0: [int],
+  a1: [int],
+  a2: [int],
+  imm: [int],
+  call_args: [int],
+  edge_dsts: [int],
+  edge_srcs: [int],
+) -> { hd: [int], nx: [int], to: [int] } {
+  n = ops.len;
+  num_nodes = n + 1;
+  g1 = loop i {
+    initial .hd = fill_i(num_nodes, -1);
+    initial .nx: [int] = [];
+    initial .to: [int] = [];
+    while i < n;
+    op = gi(ops, i, 0);
+    im = gi(imm, i, 0);
+    if op != 46 {
+      (n0, n1, n2) = ir_op_uses_mask(op, im);
+      (h1, x1, t1) = if n0 then add_taint_edge(hd, nx, to, gi(a0, i, -1), i) else (hd, nx, to);
+      (h2, x2, t2) = if n1 then add_taint_edge(h1, x1, t1, gi(a1, i, -1), i) else (h1, x1, t1);
+      (h3, x3, t3) = if n2 then add_taint_edge(h2, x2, t2, gi(a2, i, -1), i) else (h2, x2, t2);
+      (hm1, xm1, tm1) = if op == 37 {
+        (ha, xa, ta) = add_taint_edge(h3, x3, t3, gi(a1, i, -1), n);
+        add_taint_edge(ha, xa, ta, gi(a0, i, -1), n)
+      } else if op == 36 || op == 38 { add_taint_edge(h3, x3, t3, n, i) } else if op == 40
+        || op == 41
+        || op == 44 {
+        (ha, xa, ta) = add_taint_edge(h3, x3, t3, i, n);
+        add_taint_edge(ha, xa, ta, n, i)
+      } else { (h3, x3, t3) };
+      if op == 40 || op == 41 || op == 42 || op == 43 {
+        u1 = gi(a1, i, 0);
+        u2 = gi(a2, i, 0);
+        cg = loop k {
+          initial .h = hm1;
+          initial .x = xm1;
+          initial .t = tm1;
+          while k < u1;
+          av = gi(call_args, u2 + k, -1);
+          (nh, nx2, nt) = add_taint_edge(h, x, t, av, i);
+          (nh2, nx3, nt2) = if op == 40 || op == 41 then add_taint_edge(nh, nx2, nt, av, n) else (
+            nh,
+            nx2,
+            nt,
+          );
+          h' = nh2;
+          x' = nx3;
+          t' = nt2;
+        };
+        hd' = cg.h;
+        nx' = cg.x;
+        to' = cg.t;
+      } else {
+        hd' = hm1;
+        nx' = xm1;
+        to' = tm1;
+      };
+    };
+  };
+  loop k {
+    initial .hd = g1.hd;
+    initial .nx = g1.nx;
+    initial .to = g1.to;
+    while k < edge_dsts.len;
+    (nh, nx2, nt) = add_taint_edge(hd, nx, to, gi(edge_srcs, k, -1), gi(edge_dsts, k, -1));
+    hd' = nh;
+    nx' = nx2;
+    to' = nt;
+  }
+}
+
+/// Computes exact monotone fixed-point 1-bit `#secret` taint across all SSA operands, call args,
+/// cyclic/backward phi edges, and virtual memory node (`store -> mem_node -> load` and symmetric
+/// `call <-> mem_node`) in strictly `$O(V + E)` time and memory (zero pass cap).
 ///
 /// ## Params
 /// - [ops]: Per-instruction IR opcodes.
@@ -227,52 +303,10 @@ propagate_ir_taint_o_ve(
   edge_srcs: [int],
 ) -> [int] {
   n = ops.len;
-  g1 = loop i {
-    initial .hd = fill_i(n, -1);
-    initial .nx: [int] = [];
-    initial .to: [int] = [];
-    while i < n;
-    op = gi(ops, i, 0);
-    if op != 46 {
-      (n0, n1, n2) = ir_op_uses_mask(op, gi(imm, i, 0));
-      (h1, x1, t1) = if n0 then add_taint_edge(hd, nx, to, gi(a0, i, -1), i) else (hd, nx, to);
-      (h2, x2, t2) = if n1 then add_taint_edge(h1, x1, t1, gi(a1, i, -1), i) else (h1, x1, t1);
-      (h3, x3, t3) = if n2 then add_taint_edge(h2, x2, t2, gi(a2, i, -1), i) else (h2, x2, t2);
-      if op == 40 || op == 41 || op == 42 || op == 43 {
-        u1 = gi(a1, i, 0);
-        u2 = gi(a2, i, 0);
-        cg = loop k {
-          initial .h = h3;
-          initial .x = x3;
-          initial .t = t3;
-          while k < u1;
-          (nh, nx2, nt) = add_taint_edge(h, x, t, gi(call_args, u2 + k, -1), i);
-          h' = nh;
-          x' = nx2;
-          t' = nt;
-        };
-        hd' = cg.h;
-        nx' = cg.x;
-        to' = cg.t;
-      } else {
-        hd' = h3;
-        nx' = x3;
-        to' = t3;
-      };
-    };
-  };
-  g2 = loop k {
-    initial .hd = g1.hd;
-    initial .nx = g1.nx;
-    initial .to = g1.to;
-    while k < edge_dsts.len;
-    (nh, nx2, nt) = add_taint_edge(hd, nx, to, gi(edge_srcs, k, -1), gi(edge_dsts, k, -1));
-    hd' = nh;
-    nx' = nx2;
-    to' = nt;
-  };
+  num_nodes = n + 1;
+  g2 = build_taint_adj(ops, a0, a1, a2, imm, call_args, edge_dsts, edge_srcs);
   seed = loop i {
-    initial .taint = fill_i(n, 0);
+    initial .taint = fill_i(num_nodes, 0);
     initial .wl: [int] = [];
     while i < n;
     if gi(is_secret, i, 0) != 0 && gi(ops, i, 0) != 46 {
@@ -280,7 +314,7 @@ propagate_ir_taint_o_ve(
       wl' = wl.push(i);
     };
   };
-  loop {
+  full = loop {
     initial .taint = seed.taint;
     initial wl = seed.wl;
     initial wtop = seed.wl.len;
@@ -293,7 +327,8 @@ propagate_ir_taint_o_ve(
       initial .qt = wtop - 1;
       while e >= 0;
       v = gi(g2.to, e, -1);
-      if v >= 0 && gi(tt, v, 1) == 0 && gi(ops, v, 0) != 46 {
+      is_wipe = v >= 0 && v < n && gi(ops, v, 0) == 46;
+      if v >= 0 && v < num_nodes && gi(tt, v, 1) == 0 && !is_wipe {
         tt' = set_i(tt, v, 1);
         q' = if qt < q.len then set_i(q, qt, v) else q.push(v);
         qt' = qt + 1;
@@ -303,5 +338,6 @@ propagate_ir_taint_o_ve(
     taint' = prop.tt;
     wl' = prop.q;
     wtop' = prop.qt;
-  }.taint
+  }.taint;
+  full.slice(0, n)
 }

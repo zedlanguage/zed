@@ -76,6 +76,8 @@ import lower_ir.{
   zb_new,
 };
 
+import lower_validate.{validate_zir_module_strict};
+
 import sections.{
   BLOCK_VOID,
   VAL_I64,
@@ -155,7 +157,7 @@ local lower_gc_op(buf: [int], op: int, a0: int, a1: int, use_gc: bool) -> [int]
 local lower_mem_op(buf: [int], op: int, offset: int, has_mem: bool, is_cryptosafe: bool) -> [int]
   | #cryptosafeViolation
   | #wasmInvalidZirOp {
-  if !has_mem || offset < 0 { #wasmInvalidZirOp } else if is_cryptosafe
+  if !has_mem || offset < 0 || offset > WASM_MAX_U32() { #wasmInvalidZirOp } else if is_cryptosafe
     && (op == ZIR_F64_LOAD || op == ZIR_F64_STORE) { #cryptosafeViolation } else {
     wop = if op == ZIR_I64_LOAD then 41 else if op == ZIR_I64_STORE then 55 else if op
       == ZIR_I32_LOAD then 40 else if op == ZIR_I32_STORE then 54 else if op
@@ -415,9 +417,14 @@ lower_zir_module(m: ZirModule) -> [int] | LowerErr {
       == 3 { #wasmInvalidBrTable } else if cd_st.err == 4 { #wasmInvalidZirOp } else {
       sec_cd = emit_code_section(nf, cd_st.out);
       sec_da = emit_data_section(0, m.data_bytes);
-      b0 = append_bytes(append_bytes(wasm_core_header(), sec_ty), sec_fn);
-      b1 = append_bytes(append_bytes(b0, sec_me), sec_ex);
-      append_bytes(append_bytes(b1, sec_cd), sec_da)
+      zv = validate_zir_module_strict(m);
+      if zv == 1 { #cryptosafeViolation } else if zv == 2 { #wasmGcRequired } else if zv == 3 {
+        #wasmInvalidBrTable
+      } else if zv != 0 { #wasmInvalidZirOp } else {
+        b0 = append_bytes(append_bytes(wasm_core_header(), sec_ty), sec_fn);
+        b1 = append_bytes(append_bytes(b0, sec_me), sec_ex);
+        append_bytes(append_bytes(b1, sec_cd), sec_da)
+      }
     }
   }
 }

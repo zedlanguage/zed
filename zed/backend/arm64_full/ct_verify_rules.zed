@@ -1,0 +1,207 @@
+//! Instruction-level frame-locking, `SP`/`X29 (FP)` anti-aliasing, stack bounds, and epilogue discipline
+//! helpers for the ARMv8.4-DIT `@cryptosafe` verifier (`PortCaps = []`).
+
+import encode.{ArmInst};
+
+/// Returns `true` iff bit [r] (`0..=30`) is set in 31-bit secret mask [taint_mask].
+reg_is_sec(taint_mask: int, r: int) -> bool = r >= 0 && r < 31 && bitAnd(shr(taint_mask, r), 1) != 0;
+
+/// Updates bit [r] (`0..=30`) in 31-bit secret mask [taint_mask] (`r == 31` XZR is always public).
+set_reg_sec(taint_mask: int, r: int, sec: bool) -> int = if r < 0 || r >= 31 { taint_mask } else if sec {
+  bitOr(taint_mask, shl(1, r))
+} else { bitAnd(taint_mask, bitXor(2147483647, shl(1, r))) };
+
+/// Returns `true` iff [op] writes its `rd` register (GPR destination, excluding stores/compares/branches).
+local op_writes_rd(op: int) -> bool = op <= 3
+  || op >= 5 && op <= 8
+  || op >= 10 && op <= 28
+  || op == 30
+  || op == 32
+  || op == 35
+  || op == 37
+  || op >= 56 && op <= 58;
+
+/// Returns `true` iff [inst] is an authorized prologue instruction that does NOT lock the frame.
+is_ct_prologue_op(inst: ArmInst, sp_d: int, fp_saved: int, fp_set: bool) -> bool {
+  op = inst.op;
+  scaled = if inst.shift == 12 then inst.imm * 4096 else inst.imm;
+  if op == 1 && inst.rd == 31 && inst.rn == 31 && scaled > 0 { true } else if op == 34
+    && inst.rn == 31
+    && inst.rd == 29
+    && inst.ra == 30
+    && inst.imm < 0
+    && fp_saved == 0 { true } else if op == 36
+    && inst.rn == 31
+    && inst.rd == 29
+    && inst.ra == 30
+    && inst.imm >= 0
+    && sp_d < 0
+    && fp_saved == 0 { true } else if op == 29
+    && inst.rn == 31
+    && (inst.rd == 29 || inst.rd == 30 || inst.rd >= 19 && inst.rd <= 28)
+    && sp_d < 0 { true } else if op == 0 && inst.rd == 29 && inst.rn == 31 && !fp_set && sp_d < 0 {
+    true
+  } else if op == 74 && inst.imm == 1 || op == 75 { true } else { false }
+}
+
+/// Returns `true` iff [inst] enters the `@cryptosafe` epilogue (restoring `x29`/`x30` or raising `sp`).
+is_ct_epilogue_entry(inst: ArmInst) -> bool {
+  op = inst.op;
+  scaled = if inst.shift == 12 then inst.imm * 4096 else inst.imm;
+  op == 0 && inst.rd == 31 && inst.rn == 31 && scaled > 0
+    || op == 35 && inst.rn == 31 && inst.rd == 29 && inst.ra == 30 && inst.imm > 0
+    || op == 37 && inst.rn == 31 && inst.rd == 29 && inst.ra == 30
+    || op == 28 && inst.rn == 31 && (inst.rd == 29 || inst.rd == 30)
+}
+
+/// Returns `true` iff [inst] is permitted once `in_epilogue == true` (restores, wipes, `MSR DIT #0`, exit).
+is_ct_epilogue_allowed(inst: ArmInst, sp_d: int, fp_saved: int) -> bool {
+  op = inst.op;
+  scaled = if inst.shift == 12 then inst.imm * 4096 else inst.imm;
+  if op == 0 && inst.rd == 31 && inst.rn == 31 && scaled > 0 && sp_d + scaled <= 0 { true } else if op == 35
+    && inst.rn == 31
+    && inst.rd == 29
+    && inst.ra == 30
+    && inst.imm > 0
+    && sp_d + inst.imm <= 0
+    && fp_saved == 3 { true } else if op == 37
+    && inst.rn == 31
+    && inst.rd == 29
+    && inst.ra == 30
+    && sp_d < 0
+    && fp_saved == 3 { true } else if op == 28
+    && inst.rn == 31
+    && (inst.rd == 29 || inst.rd == 30 || inst.rd >= 19 && inst.rd <= 28)
+    && sp_d < 0 { true } else if op == 29 && inst.rn == 31 && inst.rd == 31 && sp_d < 0 { true } else if op
+    == 17
+    && inst.rd == inst.rn
+    && inst.rn == inst.rm
+    && inst.rd != 29
+    && inst.rd != 30
+    && inst.rd != 31 { true } else if op == 74 && inst.imm == 0 || op == 75 || op == 72 { true } else if op
+    == 65
+    && sp_d == 0
+    && fp_saved == 0 { true } else { false }
+}
+
+/// Checks `SP (31)` / `X29 (FP)` anti-aliasing and relocation rules for one `@cryptosafe` instruction.
+///
+/// Returns `0` ok, `2` non-DIT / forbidden shift, `4` SP/FP pointer aliasing, or `5` frame/epilogue
+/// violation.
+check_ct_sp_fp_aliasing(
+  inst: ArmInst,
+  sp_d: int,
+  fp_saved: int,
+  fp_set: bool,
+  frame_locked: bool,
+  in_epilogue: bool,
+  is_reloc_pc: bool,
+) -> int {
+  op = inst.op;
+  scaled = if inst.shift == 12 then inst.imm * 4096 else inst.imm;
+  // 1. Forbid `ADR` completely and unrelocated `ADRP`.
+  if op == 26 || op == 27 && !is_reloc_pc { 5 } else if (op == 0 || op == 1) && inst.rd == 31 {
+    if inst.rn != 31 { 4 } else if scaled <= 0 { 5 } else if op == 1 && (frame_locked || in_epilogue) {
+      5
+    } else if op == 0 && sp_d + scaled > 0 { 5 } else { 0 }
+  } else if (op == 0 || op == 1) && inst.rn == 31 {
+    // Only the single prologue `ADD x29, sp, #off` may read `SP` into a non-SP register.
+    ok_fp_init = op == 0 && inst.rd == 29 && !frame_locked && !in_epilogue && !fp_set && sp_d < 0;
+    if ok_fp_init then 0 else 4
+  } else if (op == 0 || op == 1) && (inst.rn == 29 || inst.rd == 29) { 4 } else if op >= 2 && op <= 4 {
+    // Forbid `ADDS`/`SUBS`/`CMP` immediate on `SP (31)` or `X29 (29)` (prevents flags binary search!).
+    if inst.rn == 31 || inst.rn == 29 || inst.rd == 29 then 4 else 0
+  } else if op >= 5 && op <= 21 || op >= 56 && op <= 58 {
+    // Register ALU/logic/mul/shift/CSEL/CLZ/RBIT/REV: forbid reading or writing `X29 (FP)`.
+    reads_fp = inst.rn == 29 || op <= 21 && inst.rm == 29 || op == 12 && inst.ra == 29;
+    if reads_fp || op_writes_rd(op) && inst.rd == 29 then 4 else 0
+  } else if op >= 22 && op <= 27 { if inst.rd == 29 then 4 else 0 } else if op >= 28 && op <= 37 {
+    check_ct_mem_frame(inst, sp_d, fp_saved, frame_locked, in_epilogue)
+  } else { 0 }
+}
+
+/// Checks `@cryptosafe` memory instruction frame bounds, `X29`/`SP` rules, and pair writeback signs.
+local check_ct_mem_frame(
+  inst: ArmInst,
+  sp_d: int,
+  fp_saved: int,
+  frame_locked: bool,
+  in_epilogue: bool,
+) -> int {
+  op = inst.op;
+  // Forbid ALL `[x29 + ...]` loads/stores (closes both `[fp + disp >= 0]` and dual-pointer stack aliasing)
+  // and forbid indexed `[sp, xm, LSL #3]` loads/stores.
+  if inst.rn == 29 || (op == 30 || op == 31) && (inst.rn == 31 || inst.rm == 29) { 4 } else if op == 34 {
+    // `STP_PRE`: only authorized prologue `STP x29, x30, [sp, #-frame]!` before `frame_locked`.
+    ok_p = inst.rn == 31
+      && inst.rd == 29
+      && inst.ra == 30
+      && inst.imm < 0
+      && !frame_locked
+      && !in_epilogue
+      && fp_saved == 0;
+    if ok_p then 0 else 5
+  } else if op == 35 {
+    // `LDP_POST`: only authorized epilogue `LDP x29, x30, [sp], #+frame` when `fp_saved == 3`.
+    ok_l = inst.rn == 31
+      && inst.rd == 29
+      && inst.ra == 30
+      && inst.imm > 0
+      && sp_d + inst.imm <= 0
+      && fp_saved == 3;
+    if ok_l then 0 else 5
+  } else if op == 36 {
+    // `STP_OFF`: writing `x29` only allowed as prologue `(x29, x30)` save; otherwise forbid `x29`.
+    if inst.rd == 29 || inst.ra == 29 {
+      ok_p = inst.rn == 31
+        && inst.rd == 29
+        && inst.ra == 30
+        && inst.imm >= 0
+        && !frame_locked
+        && !in_epilogue
+        && sp_d < 0
+        && fp_saved == 0;
+      if ok_p then 0 else 5
+    } else { 0 }
+  } else if op == 37 {
+    // `LDP_OFF`: restoring `x29` only allowed as epilogue `(x29, x30)` restore from `[sp]`.
+    if inst.rd == 29 || inst.ra == 29 {
+      ok_l = inst.rn == 31 && inst.rd == 29 && inst.ra == 30 && inst.imm >= 0 && sp_d < 0 && fp_saved == 3;
+      if ok_l then 0 else 5
+    } else { 0 }
+  } else if op == 29 || op == 33 {
+    // `STR_UOFF`/`STUR`: storing `x29` only allowed in prologue `[sp + off]` with `STR_UOFF`.
+    if inst.rd == 29 {
+      ok_s = op == 29
+        && inst.rn == 31
+        && !frame_locked
+        && !in_epilogue
+        && sp_d < 0
+        && bitAnd(fp_saved, 1) == 0;
+      if ok_s then 0 else 5
+    } else if inst.rd == 30 && inst.rn == 31 && !frame_locked && !in_epilogue && sp_d < 0 {
+      0
+    } else if inst.rd == 30 { 5 } else { 0 }
+  } else if op == 28 || op == 32 {
+    if inst.rd == 29 {
+      ok_l = op == 28 && inst.rn == 31 && sp_d < 0 && bitAnd(fp_saved, 1) != 0;
+      if ok_l then 0 else 5
+    } else if inst.rd == 30 {
+      ok_l = op == 28 && inst.rn == 31 && sp_d < 0 && bitAnd(fp_saved, 2) != 0;
+      if ok_l then 0 else 5
+    } else { 0 }
+  } else { if inst.rd == 29 then 4 else 0 }
+}
+
+/// Updates 2-bit saved FP/LR bitmask (`bit0=x29, bit1=x30`) for stack memory op [inst].
+next_ct_fp_saved(inst: ArmInst, fp_saved: int) -> int {
+  op = inst.op;
+  if inst.rn != 31 { fp_saved } else if (op == 34 || op == 36) && inst.rd == 29 && inst.ra == 30 {
+    bitOr(fp_saved, 3)
+  } else if (op == 35 || op == 37) && inst.rd == 29 && inst.ra == 30 { bitAnd(fp_saved, 0) } else if op == 29
+    && inst.rd == 29 { bitOr(fp_saved, 1) } else if op == 29 && inst.rd == 30 {
+    bitOr(fp_saved, 2)
+  } else if op == 28 && inst.rd == 29 { bitAnd(fp_saved, 2) } else if op == 28 && inst.rd == 30 {
+    bitAnd(fp_saved, 1)
+  } else { fp_saved }
+}

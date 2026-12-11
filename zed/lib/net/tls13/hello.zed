@@ -22,9 +22,21 @@ hello_message(kind: int, body: [int]) -> [int] =
 /// Constructs a TLS extension.
 local hello_extension(kind: int, data: [int]) -> [int] =
     hello_cat(hello_cat(hello_length(kind), hello_length(data.len())), data);
+/// Checks RFC 8446 §4.1.3 forbidden ServerHello randoms (HRR magic and DOWNGRD sentinels).
+local hello_forbidden_server_random(r: [int]) -> bool {
+    local tail = hello_slice(r, 24, 8);
+    r == [
+        207, 33, 173, 116, 229, 154, 97, 17, 190, 29, 140, 2, 30, 101, 184, 145,
+        194, 162, 17, 22, 122, 187, 140, 94, 7, 158, 9, 226, 200, 168, 51, 156,
+    ]
+        || tail == [0x44, 0x4F, 0x57, 0x4E, 0x47, 0x52, 0x44, 0x01]
+        || tail == [0x44, 0x4F, 0x57, 0x4E, 0x47, 0x52, 0x44, 0x00]
+}
+
 /// Encodes a client or server hello with a single negotiated suite and group.
 tls_write_hello(server: bool, random: [int], sid: [int], share: [int]) -> [int] | #tlsIllegalParameter {
-    if random.len() != 32 || sid.len() > 32 || share.len() != 32 || !valid_octets(random) || !valid_octets(sid) || !valid_octets(share) { #tlsIllegalParameter }
+    if random.len() != 32 || sid.len() > 32 || share.len() != 32 || !valid_octets(random) || !valid_octets(sid) || !valid_octets(share)
+        || (server && hello_forbidden_server_random(random)) { #tlsIllegalParameter }
     else {
         local prefix = hello_cat(hello_cat([3,3], random).push(sid.len()), sid);
         local sel = if server { [0x13,3,0] } else { [0,2,0x13,3,1,0] };
@@ -104,7 +116,7 @@ local hello_parse_body(b: [int]) -> TlsHello | #tlsIllegalParameter {
     local ext = comp + (if server { 1 } else { 2 });
     if b.len() < 44 || b.len() > 16384 || !valid_octets(b) || octets_at(b,1) * 65536 + hello_u16(b,2) != b.len() - 4
         || hello_u16(b,4) != 771 || sid < 0 || sid > 32 || size < 2 || ext + 2 > b.len() { #tlsIllegalParameter }
-    else if server && hello_slice(b,6,32) == [207,33,173,116,229,154,97,17,190,29,140,2,30,101,184,145,194,162,17,22,122,187,140,94,7,158,9,226,200,168,51,156] { #tlsIllegalParameter }
+    else if server && hello_forbidden_server_random(hello_slice(b,6,32)) { #tlsIllegalParameter }
     else if !hello_has_pair(b,suites,size,0x1303) || octets_at(b,ext - 1) != 0
         || (!server && octets_at(b,comp) != 1) || hello_u16(b,ext) != b.len() - ext - 2 { #tlsIllegalParameter }
     else {

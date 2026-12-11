@@ -4,7 +4,7 @@ This directory contains the authoritative specification and implementation archi
 
 Every document in this specification is synchronized with the executable artifacts in this repository:
 
-- **LLM & Quick-Reference Authoring Prompt (Post-`R9-04` Idiomatic Zed):** [`ZED_AUTHORING_PROMPT.md`](ZED_AUTHORING_PROMPT.md)
+- **LLM & Quick-Reference Authoring Prompt (Post-`R9-04` Idiomatic Zed, also served verbatim via `zedc skill --full`):** [`ZED_AUTHORING_PROMPT.md`](ZED_AUTHORING_PROMPT.md)
 - **Normative PEG Grammars:** [`../zed/grammar/lexical.peg`](../zed/grammar/lexical.peg), [`../zed/grammar/syntax.peg`](../zed/grammar/syntax.peg), and [`../zed/grammar/notation.peg`](../zed/grammar/notation.peg)
 - **Standard Prelude (in Zed):** [`../zed/prelude/`](../zed/prelude/) (`core.zed`, `math.zed`, `text.zed`, `interval_set.zed`, `algebras.zed`, `linalg.zed`, `codec.zed`, `codec_text.zed`, `codec_bin.zed`)
 - **Reference Corpus (31 End-to-End Programs):** [`../zed/corpus/`](../zed/corpus/)

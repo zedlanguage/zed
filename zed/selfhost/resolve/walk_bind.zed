@@ -7,7 +7,7 @@
 
 import resolve.deps.arr.{get_int};
 
-import resolve.deps.ast.{AstArena, ast_decl, ast_decl_span, ast_stmt};
+import resolve.deps.ast.{AstArena, ast_decl, ast_decl_param_pat, ast_decl_span, ast_stmt};
 
 import resolve.deps.ast_decl.{AstTestCase};
 
@@ -257,7 +257,11 @@ schedule_callable(
     while idx > 0;
     ni = idx - 1;
     p: AstParam = params[ni] else #outOfBounds -> dummy_callable_param();
-    w' = wpush(w, #workBindParam(p));
+    pat_id = ast_decl_param_pat(arena, decl_id, ni);
+    w' = if pat_id >= 0 {
+      wp = wpush(w, #workPat(pat_id, false));
+      if p.ty >= 0 then wpush(wp, #workType(p.ty)) else wp
+    } else { wpush(w, #workBindParam(p)) };
     idx' = ni;
   }.w;
   w9 = wpush(w8, #workEnterScope(kind, span));

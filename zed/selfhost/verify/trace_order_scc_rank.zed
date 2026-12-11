@@ -27,13 +27,13 @@ import zir.ddg_rank.{VersionRank};
 
 import zir.ir.{Region, ZirModule};
 
-import zir.ir_ops.{ElseArm, NodeKind};
+import zir.ir_ops.{ElseArm, IdSpan, NodeKind};
 
 /// Indexed map of SSA `ValueId -> VersionRank`.
 ///
 /// ## Fields
 /// - [val_to_slot]: `IntMap` from `ValueId` to index in [ranks].
-/// - [ranks]: dense array of [VersionRank] values.
+/// - [ranks]: dense array of `VersionRank` values.
 struct RankMap { val_to_slot: IntMap, ranks: [VersionRank] }
 
 /// Child RVSDG region paired with its parameter offset and `Theta` invariant flag.
@@ -63,6 +63,28 @@ rank_map_get(rm: RankMap, vid: int) -> #none | #some(VersionRank) {
   if slot < 0 { #none } else { #some(rm.ranks[slot] else #outOfBounds -> VersionRank(epoch: 0, step: 0)) }
 }
 
+/// Helper `branch_children_off` synced from Rust implementation.
+local branch_children_off(module: ZirModule, sp: IdSpan) -> [ChildRegionOff] {
+  brs = zir_regions_or_empty(module, sp);
+  loop i {
+    initial .out: [ChildRegionOff] = [];
+    while i < brs.len;
+    out' = out.push(ChildRegionOff(rid: get_int(brs, i, 0), off: 0, inv_theta: false));
+  }.out
+}
+
+/// Helper `ctrl_fwd_inputs` synced from Rust implementation.
+ctrl_fwd_inputs(kind: NodeKind, ins: [int]) -> [int] = match kind {
+  #gamma(_) -> if ins.len > 1 then slice_ints(ins, 1, ins.len) else [],
+  #parFork(_, fm, _, _) -> if fm is #guarded {
+    if ins.len > 1 then slice_ints(ins, 1, ins.len) else []
+  } else { ins },
+  #dagSchedule(fm, _, _) -> if fm is #guarded {
+    if ins.len > 1 then slice_ints(ins, 1, ins.len) else []
+  } else { ins },
+  _ -> ins,
+};
+
 /// Extracts child RVSDG regions and parameter forwarding offsets for [kind].
 ///
 /// Mirrors `crates/zed-verify/src/trace_order_scc.rs::child_regions_with_offsets`.
@@ -74,14 +96,10 @@ rank_map_get(rm: RankMap, vid: int) -> #none | #some(VersionRank) {
 /// ## Returns
 /// Array of [ChildRegionOff].
 child_regions_with_offsets(module: ZirModule, kind: NodeKind) -> [ChildRegionOff] = match kind {
-  #gamma(sp) -> {
-    brs = zir_regions_or_empty(module, sp);
-    loop i {
-      initial .out: [ChildRegionOff] = [];
-      while i < brs.len;
-      out' = out.push(ChildRegionOff(rid: get_int(brs, i, 0), off: 0, inv_theta: false));
-    }.out
-  },
+  #gamma(sp) -> branch_children_off(module, sp),
+  #parBool(_, _, sp) -> branch_children_off(module, sp),
+  #parFork(_, _, _, sp) -> branch_children_off(module, sp),
+  #dagSchedule(_, sp, _) -> branch_children_off(module, sp),
   #theta(body) -> [ChildRegionOff(rid: body, off: 0, inv_theta: true)],
   #lambda(body, param_count, _) -> [ChildRegionOff(rid: body, off: param_count, inv_theta: false)],
   #elseHandle(body, arms_sp, default_arm) -> {
@@ -149,16 +167,17 @@ local check_region_param_slice(
 
 /// Checks child-region parameter forwarding rank order for node [nid].
 local verify_child_param_order(module: ZirModule, nid: int, kind: NodeKind, rm: RankMap) -> TraceCheckRes {
-  ins = zir_inputs_or_empty(module, nid);
-  fwd = match kind { #gamma(_) -> if ins.len > 1 then slice_ints(ins, 1, ins.len) else [], _ -> ins };
-  kids = child_regions_with_offsets(module, kind);
-  def_c = ChildRegionOff(rid: 0, off: 0, inv_theta: false);
-  loop i {
-    initial .err: TraceCheckRes = #ok;
-    while i < kids.len && match err { #ok -> true, _ -> false };
-    c = kids[i] else #outOfBounds -> def_c;
-    err' = check_region_param_slice(module, c.rid, fwd, c.off, rm);
-  }.err
+  if kind is #dagSchedule { #ok } else {
+    fwd = ctrl_fwd_inputs(kind, zir_inputs_or_empty(module, nid));
+    kids = child_regions_with_offsets(module, kind);
+    def_c = ChildRegionOff(rid: 0, off: 0, inv_theta: false);
+    loop i {
+      initial .err: TraceCheckRes = #ok;
+      while i < kids.len && match err { #ok -> true, _ -> false };
+      c = kids[i] else #outOfBounds -> def_c;
+      err' = check_region_param_slice(module, c.rid, fwd, c.off, rm);
+    }.err
+  }
 }
 
 /// Computes maximum upstream rank across direct inputs and `#loadParam` source.

@@ -100,27 +100,35 @@ local match_dual_fold(
   out_ty: ZirType,
   sp_n: Span,
 ) -> (bool, int, [int]) {
-  shape_ok = inputs.len >= 3 && outputs.len == 1 && !b2_is_collection_type(out_ty) && !is_float_type(out_ty);
+  shape_ok = inputs.len >= 3
+    && outputs.len == 1
+    && !(out_ty is #unknown)
+    && !b2_is_collection_type(out_ty)
+    && !is_float_type(out_ty);
   if !shape_ok { (false, -1, []) } else {
-    flags = match b2_const_i64(m, idx, get_int(inputs, 1, -1)) { #some(f) -> f, #none -> 0 };
-    spec = b2_classify_scan_monoid(m, idx, get_int(inputs, 2, -1), flags, out_ty);
-    in0 = get_int(inputs, 0, -1);
-    elem_safe = !type_admits_atom(out_ty) && elem_type_atom_free(m, in0);
-    monoid_ok = spec.found && spec.exact && spec.associative && spec.commutative && elem_safe;
-    rev_nid = if monoid_ok then idx_producer(idx, in0) else -1;
-    if rev_nid < 0 || batch_is_dead(batch, rev_nid) || !node_is_prim(m, rev_nid, #seqSort) {
-      (false, -1, [])
-    } else {
-      match input_const_i64(m, idx, rev_nid, 1) {
-        #none -> (false, -1, []),
-        #some(rev_flags) -> {
-          rev_in = node_inputs_arr(m, rev_nid);
-          ok = bitAnd(rev_flags, sort_flag_reverse_only()) != 0
-            && bitAnd(rev_flags, sort_flag_has_key_fn() + sort_flag_elide_noop()) == 0
-            && debug_filter_allows(#orderReversalDualFold, [node_span(m, rev_nid), sp_n], config);
-          (ok, rev_nid, rev_in)
-        },
-      }
+    match b2_const_i64(m, idx, get_int(inputs, 1, -1)) {
+      #none -> (false, -1, []),
+      #some(flags) -> {
+        spec = b2_classify_scan_monoid(m, idx, get_int(inputs, 2, -1), flags, out_ty);
+        in0 = get_int(inputs, 0, -1);
+        elem_safe = !type_admits_atom(out_ty) && elem_type_atom_free(m, in0);
+        monoid_ok = spec.found && spec.exact && spec.associative && spec.commutative && elem_safe;
+        rev_nid = if monoid_ok then idx_producer(idx, in0) else -1;
+        if rev_nid < 0 || batch_is_dead(batch, rev_nid) || !node_is_prim(m, rev_nid, #seqSort) {
+          (false, -1, [])
+        } else {
+          match input_const_i64(m, idx, rev_nid, 1) {
+            #none -> (false, -1, []),
+            #some(rev_flags) -> {
+              rev_in = node_inputs_arr(m, rev_nid);
+              ok = bitAnd(rev_flags, sort_flag_reverse_only()) != 0
+                && bitAnd(rev_flags, sort_flag_has_key_fn() + sort_flag_elide_noop()) == 0
+                && debug_filter_allows(#orderReversalDualFold, [node_span(m, rev_nid), sp_n], config);
+              (ok, rev_nid, rev_in)
+            },
+          }
+        }
+      },
     }
   }
 }

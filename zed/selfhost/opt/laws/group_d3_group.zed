@@ -4,7 +4,7 @@
 //! Mirrors: crates/zed-opt/src/laws/group_d3_group.rs 1-to-1 in pure `SyntaxMode::DotAssign` Zed directly
 //! over live `ZirModule` and `zir.facts_repr.edge_fact_value_repr`.
 
-import intern.interner.{SymId};
+import intern.interner.{SymId, sym_id};
 
 import opt.laws.clone.{node_span, set_region_results};
 
@@ -48,7 +48,7 @@ import span.types.{Span};
 
 import zir.arr.{get_int};
 
-import zir.facts.{EdgeFact, ZirType, edge_fact_typed, edge_fact_unknown};
+import zir.facts.{EdgeFact, ZirRecordField, ZirType, edge_fact_typed, edge_fact_unknown};
 
 import zir.facts_repr.{edge_fact_value_repr};
 
@@ -117,6 +117,69 @@ local group_lookup_eligible(
     && debug_filter_allows(#lookupThroughGroup, spans, config)
 };
 
+/// Helper `type_may_contain_float` synced from Rust implementation.
+local type_may_contain_float(ty: ZirType) -> bool {
+  def_t: ZirType = #unit;
+  def_f = ZirRecordField(field: sym_id(0), ty: #unit);
+  empty_s: [ZirType] = [];
+  loop {
+    initial stk: [ZirType] = [ty];
+    initial .hit = false;
+    while stk.len > 0 && !hit;
+    (rest, cur) = stk.pop() else #empty -> (empty_s, def_t);
+    match cur {
+      #f64 -> {
+        hit' = true;
+        stk' = rest;
+      },
+      #f32 -> {
+        hit' = true;
+        stk' = rest;
+      },
+      #unknown -> {
+        hit' = true;
+        stk' = rest;
+      },
+      #tuple(es) -> {
+        stk' = loop i {
+          initial .s = rest;
+          while i < es.len;
+          s' = s.push(es[i] else #outOfBounds -> def_t);
+        }.s;
+      },
+      #union(es) -> {
+        stk' = loop i {
+          initial .s = rest;
+          while i < es.len;
+          s' = s.push(es[i] else #outOfBounds -> def_t);
+        }.s;
+      },
+      #record(fs) -> {
+        stk' = loop i {
+          initial .s = rest;
+          while i < fs.len;
+          s' = s.push((fs[i] else #outOfBounds -> def_f).ty);
+        }.s;
+      },
+      #array(e) -> {
+        stk' = rest.push(e);
+      },
+      #set(e) -> {
+        stk' = rest.push(e);
+      },
+      #range(e) -> {
+        stk' = rest.push(e);
+      },
+      #map(k, v) -> {
+        stk' = rest.push(k).push(v);
+      },
+      _ -> {
+        stk' = rest;
+      },
+    };
+  }.hit
+}
+
 /// Attempts Law 25 on one `#mapGet` (`try_lookup_group_one`).
 local try_lookup_group_one(
   m: ZirModule,
@@ -133,37 +196,44 @@ local try_lookup_group_one(
   shape_ok = inputs.len == 2 && outputs.len == 1 && idx_is_single_use(idx, in0) && grp_nid >= 0;
   g_in = node_inputs_arr(m, grp_nid);
   if !shape_ok || g_in.len != 2 { (m, batch) } else {
-    match (config.not_found_atom, group_source_bucket_type(edge_fact_of(m, get_int(g_in, 0, -1)))) {
-      (#some(nf_sym), #some(src_ty)) -> {
-        sp_get = node_span(m, nid);
-        sp_grp = node_span(m, grp_nid);
-        key = get_int(inputs, 1, -1);
-        if !group_lookup_eligible(m, idx, config, batch, rid, grp_nid, g_in, key, [sp_grp, sp_get]) {
-          (m, batch)
-        } else {
-          out0 = get_int(outputs, 0, -1);
-          out_fact = edge_fact_of(m, out0);
-          disc_fact = group_bucket_fact(out_fact, src_ty);
-          kfn = get_int(g_in, 1, -1);
-          (m1, b1, pred_lam) = emit_group_eq_pred(m, batch, rid, nid, kfn, key, sp_grp, sp_get);
-          d_args = [batch_resolve(b1, get_int(g_in, 0, -1)), pred_lam];
-          (m2, b2, d_nid, d_val) = batch_emit_prim(m1, b1, rid, nid, #discard, d_args, disc_fact, sp_get);
-          d_info = NodeRemapInfo(
-            node: d_nid,
-            op: #discard(false),
-            cert: #none,
-            lineage: #preserve,
-            empty_level_policy: #preserveEmpty,
-            may_collide: false,
-          );
-          m3 = m2 with { remaps = m2.remaps.push(d_info) };
-          (m4, b3, guarded) = emit_empty_guarded_discard(m3, b2, rid, nid, d_val, out_fact, nf_sym, sp_get);
-          b3a = batch_mark_dead(batch_substitute(b3, out0, guarded), nid);
-          b4 = batch_add_matched(batch_mark_dead(b3a, grp_nid), grp_nid);
-          (m4, batch_record_fire(b4, nid, #lookupThroughGroup, #fuse(nid, grp_nid), #none))
-        }
-      },
-      _ -> (m, batch),
+    key = get_int(inputs, 1, -1);
+    key_float = type_may_contain_float(edge_fact_of(m, key).ty)
+      || match edge_fact_of(m, get_int(g_in, 1, -1)).ty {
+        #func(_, res) -> res.len > 0 && type_may_contain_float(res[0] else #outOfBounds -> #unit),
+        _ -> false,
+      };
+    if key_float { (m, batch) } else {
+      match (config.not_found_atom, group_source_bucket_type(edge_fact_of(m, get_int(g_in, 0, -1)))) {
+        (#some(nf_sym), #some(src_ty)) -> {
+          sp_get = node_span(m, nid);
+          sp_grp = node_span(m, grp_nid);
+          if !group_lookup_eligible(m, idx, config, batch, rid, grp_nid, g_in, key, [sp_grp, sp_get]) {
+            (m, batch)
+          } else {
+            out0 = get_int(outputs, 0, -1);
+            out_fact = edge_fact_of(m, out0);
+            disc_fact = group_bucket_fact(out_fact, src_ty);
+            kfn = get_int(g_in, 1, -1);
+            (m1, b1, pred_lam) = emit_group_eq_pred(m, batch, rid, nid, kfn, key, sp_grp, sp_get);
+            d_args = [batch_resolve(b1, get_int(g_in, 0, -1)), pred_lam];
+            (m2, b2, d_nid, d_val) = batch_emit_prim(m1, b1, rid, nid, #discard, d_args, disc_fact, sp_get);
+            d_info = NodeRemapInfo(
+              node: d_nid,
+              op: #discard(false),
+              cert: #none,
+              lineage: #preserve,
+              empty_level_policy: #preserveEmpty,
+              may_collide: false,
+            );
+            m3 = m2 with { remaps = m2.remaps.push(d_info) };
+            (m4, b3, guarded) = emit_empty_guarded_discard(m3, b2, rid, nid, d_val, out_fact, nf_sym, sp_get);
+            b3a = batch_mark_dead(batch_substitute(b3, out0, guarded), nid);
+            b4 = batch_add_matched(batch_mark_dead(b3a, grp_nid), grp_nid);
+            (m4, batch_record_fire(b4, nid, #lookupThroughGroup, #fuse(nid, grp_nid), #none))
+          }
+        },
+        _ -> (m, batch),
+      }
     }
   }
 }

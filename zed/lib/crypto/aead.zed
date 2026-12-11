@@ -26,6 +26,16 @@ aead_le32_at(buf: [int], off: int) -> int {
     bitOr(bitOr(b0, shl(b1, 8)), bitOr(shl(b2, 16), shl(b3, 24)))
 }
 
+/// Checks that every element is a valid octet (`0..=255`).
+local aead_valid_octets(b: [int]) -> bool {
+    local lp = loop {
+        initial i = 0;
+        while i < b.len() && (b[i] else #outOfBounds -> -1) is int[0..=255];
+        i' = i + 1;
+    };
+    lp.i == b.len()
+}
+
 /// Compares octet strings without early exit on byte values.
 @cryptosafe
 aead_ct_eq_bytes(a: [int], b: [int]) -> int {
@@ -35,9 +45,11 @@ aead_ct_eq_bytes(a: [int], b: [int]) -> int {
         local lp = loop i {
             initial diff = 0;
             while i < a.len();
-            local av = bitAnd(a[i] else #outOfBounds -> 0, 0xFF);
-            local bv = bitAnd(b[i] else #outOfBounds -> 0, 0xFF);
-            diff' = bitOr(diff, bitXor(av, bv));
+            local av = a[i] else #outOfBounds -> 0;
+            local bv = b[i] else #outOfBounds -> 0;
+            local lo = bitXor(bitAnd(av, 0xFFFF_FFFF), bitAnd(bv, 0xFFFF_FFFF));
+            local hi = bitXor(bitAnd(shr(av, 32), 0xFFFF_FFFF), bitAnd(shr(bv, 32), 0xFFFF_FFFF));
+            diff' = bitOr(diff, bitOr(lo, hi));
         };
         bitAnd(shr(0x1_0000_0000 - bitAnd(lp.diff, 0xFFFF_FFFF), 32), 1)
     }
@@ -120,9 +132,10 @@ chacha20_xor(
 ) -> [int] | #invalidKey | #counterOverflow {
     local n = input.len();
     local n_blocks = (n + 63) div 64;
-    if key32.len() != 32 || nonce12.len() != 12 {
+    if key32.len() != 32 || nonce12.len() != 12
+        || !aead_valid_octets(key32) || !aead_valid_octets(nonce12) || !aead_valid_octets(input) {
         #invalidKey
-    } else if counter < 0 || counter + n_blocks > 0x1_0000_0000 {
+    } else if counter < 0 || counter >= 0x1_0000_0000 || counter + n_blocks > 0x1_0000_0000 {
         #counterOverflow
     } else {
         local lp = loop b {
@@ -348,7 +361,8 @@ aead_chacha20_poly1305_seal(
     plaintext: [int],
 ) -> AeadSealed | #invalidKey | #counterOverflow {
     local n_blocks = (plaintext.len() + 63) div 64;
-    if key32.len() != 32 || nonce12.len() != 12 {
+    if key32.len() != 32 || nonce12.len() != 12 || !aead_valid_octets(key32)
+        || !aead_valid_octets(nonce12) || !aead_valid_octets(aad) || !aead_valid_octets(plaintext) {
         #invalidKey
     } else if 1 + n_blocks > 0x1_0000_0000 {
         #counterOverflow
@@ -371,7 +385,9 @@ aead_chacha20_poly1305_open(
     tag: [int],
 ) -> [int] | #authFailed | #counterOverflow {
     local n_blocks = (ciphertext.len() + 63) div 64;
-    if key32.len() != 32 || nonce12.len() != 12 || tag.len() != 16 {
+    if key32.len() != 32 || nonce12.len() != 12 || tag.len() != 16 || !aead_valid_octets(key32)
+        || !aead_valid_octets(nonce12) || !aead_valid_octets(aad)
+        || !aead_valid_octets(ciphertext) || !aead_valid_octets(tag) {
         #authFailed
     } else if 1 + n_blocks > 0x1_0000_0000 {
         #counterOverflow

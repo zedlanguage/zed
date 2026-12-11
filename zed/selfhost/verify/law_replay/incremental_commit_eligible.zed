@@ -25,7 +25,13 @@ import zir.facts.{edge_fact_unknown};
 
 import zir.hash.util.{default_node, default_region, default_value_def};
 
+import hash.digest.{digest_zero};
+
+import span.types.{span_synthetic};
+
 import zir.ir.{ZirModule};
+
+import zir.patch.{patch_domain_prune_all, patch_plan_make, splice_plan_empty};
 
 /// Optional `RegionId` used for exact `Option<RegionId>` equality checks.
 local type OptRid = #none | #some(int);
@@ -48,7 +54,7 @@ local opt_rid_eq(a: OptRid, b: OptRid) -> bool = match a {
 /// Mirrors `incremental_commit.rs::is_unique_value`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [vid]: Target `ValueId`.
 ///
 /// ## Returns
@@ -61,7 +67,7 @@ is_unique_value(m: ZirModule, vid: int) -> bool = if vid >= 0 && vid < m.edge_fa
 /// Returns `#some(node.region)` when [nid] is in bounds of `m.nodes`, else `#none`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [nid]: Candidate `NodeId`.
 ///
 /// ## Returns
@@ -73,7 +79,7 @@ local node_region_opt(m: ZirModule, nid: int) -> OptRid = if nid >= 0 && nid < m
 /// Returns `#some(vdef.region)` when [vid] is in bounds of `m.values`, else `#none`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [vid]: Candidate `ValueId`.
 ///
 /// ## Returns
@@ -82,15 +88,50 @@ local value_region_opt(m: ZirModule, vid: int) -> OptRid = if vid >= 0 && vid < 
   #some((m.values[vid] else #outOfBounds -> default_value_def()).region)
 } else { #none };
 
+/// Helper `has_metadata_value_deps` synced from Rust implementation.
+local has_metadata_value_deps(m: ZirModule) -> bool {
+  if m.keypaths.len != 0 { true } else {
+    def_pp = patch_plan_make(
+      #patch,
+      #map,
+      #unknown,
+      #unknown,
+      #none,
+      patch_domain_prune_all(),
+      [],
+      #none,
+      span_synthetic(),
+      digest_zero(),
+    );
+    has_p = loop i {
+      initial .hit = false;
+      while i < m.patch_plans.len && !hit;
+      if (m.patch_plans[i] else #outOfBounds -> def_pp).dynamic_delta is #some {
+        hit' = true;
+      };
+    }.hit;
+    if has_p { true } else {
+      def_sp = splice_plan_empty(#rankArray, #int, #int, span_synthetic());
+      loop i {
+        initial .hit = false;
+        while i < m.splice_plans.len && !hit;
+        if (m.splice_plans[i] else #outOfBounds -> def_sp).inner.dynamic_delta is #some {
+          hit' = true;
+        };
+      }.hit
+    }
+  }
+}
+
 /// Checks whether substituting [old_v] could introduce a cross-region use outside [rv_reg].
 ///
 /// Mirrors `IncrementalReplayState::subst_reaches_other_region`.
 ///
 /// ## Params
-/// - [st]: Active [IncrementalReplayState].
+/// - [st]: Active `IncrementalReplayState`.
 /// - [old_v]: Replaced `ValueId`.
 /// - [rv_reg]: Defining region of the replacement value.
-/// - [batch]: Active [ReplayBatch].
+/// - [batch]: Active `ReplayBatch`.
 ///
 /// ## Returns
 /// `true` if any live user or region result lies outside [rv_reg] (or keypaths exist).
@@ -99,7 +140,7 @@ local subst_reaches_other_region(
   old_v: int,
   rv_reg: OptRid,
   batch: ReplayBatch,
-) -> bool = if st.module.keypaths.len != 0 { true } else {
+) -> bool = if has_metadata_value_deps(st.module) { true } else {
   empty_users: [int] = [];
   users = if old_v >= 0 && old_v < st.value_users.len {
     st.value_users[old_v] else #outOfBounds -> empty_users
@@ -132,7 +173,7 @@ local subst_reaches_other_region(
 /// Records [delta] additional uses of [v] in [added] and reports whether total uses exceed `1`.
 ///
 /// ## Params
-/// - [idx]: Active [ReplayIndex].
+/// - [idx]: Active `ReplayIndex`.
 /// - [added]: Per-`ValueId` accumulated additional use count map.
 /// - [v]: Target unique `ValueId`.
 /// - [delta]: Additional uses introduced by the batch.
@@ -150,8 +191,8 @@ local bump_unique_uses(idx: ReplayIndex, added: Map(int, int), v: int, delta: in
 /// Mirrors `IncrementalReplayState::batch_may_create_multi_use_unique`.
 ///
 /// ## Params
-/// - [st]: Active [IncrementalReplayState].
-/// - [batch]: Active [ReplayBatch] with flattened `subst`.
+/// - [st]: Active `IncrementalReplayState`.
+/// - [batch]: Active `ReplayBatch` with flattened `subst`.
 ///
 /// ## Returns
 /// `true` when Tier 3 must run full unique-alias conflict analysis and downgrade.
@@ -210,7 +251,7 @@ batch_may_create_multi_use_unique(st: IncrementalReplayState, batch: ReplayBatch
 /// Mirrors `IncrementalReplayState::record_tier1_rid`.
 ///
 /// ## Params
-/// - [st]: Active [IncrementalReplayState].
+/// - [st]: Active `IncrementalReplayState`.
 /// - [rid]: Candidate `RegionId`.
 /// - [out]: Deduplicated touched function-region list.
 ///
@@ -230,8 +271,8 @@ local record_tier1_rid(st: IncrementalReplayState, rid: int, out: [int]) -> #som
 /// Validates all newly emitted nodes in [batch] for Tier-1 eligibility and records their regions.
 ///
 /// ## Params
-/// - [st]: Active [IncrementalReplayState].
-/// - [batch]: Active [ReplayBatch].
+/// - [st]: Active `IncrementalReplayState`.
+/// - [batch]: Active `ReplayBatch`.
 ///
 /// ## Returns
 /// `#some(touched_rids)` or `#none`.
@@ -280,8 +321,8 @@ local check_tier1_emitted(st: IncrementalReplayState, batch: ReplayBatch) -> #so
 /// Mirrors `IncrementalReplayState::eligible_tier1`.
 ///
 /// ## Params
-/// - [st]: Active [IncrementalReplayState].
-/// - [batch]: Active [ReplayBatch] with flattened `subst`.
+/// - [st]: Active `IncrementalReplayState`.
+/// - [batch]: Active `ReplayBatch` with flattened `subst`.
 ///
 /// ## Returns
 /// `#some(touched_rids)` when eligible, else `#none`.
@@ -289,7 +330,7 @@ eligible_tier1(st: IncrementalReplayState, batch: ReplayBatch) -> #some([int])
   | #none = if !st.all_func_digests_valid
   || batch.alias_downgraded
   || batch.created_regions.len != 0
-  || st.module.keypaths.len != 0
+  || has_metadata_value_deps(st.module)
   || st.module.remaps.len != batch.orig_remaps_len
   || batch_may_create_multi_use_unique(st, batch) { #none } else {
   match check_tier1_emitted(st, batch) {
@@ -362,8 +403,8 @@ local add_owner_func(owner_tbl: [int], rid: int, funcs: [int]) -> #some([int]) |
 /// Mirrors `IncrementalReplayState::eligible_in_place_funcs`.
 ///
 /// ## Params
-/// - [st]: Active [IncrementalReplayState].
-/// - [batch]: Active [ReplayBatch] with flattened `subst`.
+/// - [st]: Active `IncrementalReplayState`.
+/// - [batch]: Active `ReplayBatch` with flattened `subst`.
 /// - [check_remaps]: `true` for deferred-digest commits, `false` for Tier-2 commits.
 ///
 /// ## Returns
@@ -433,8 +474,8 @@ local eligible_in_place_funcs(st: IncrementalReplayState, batch: ReplayBatch, ch
 /// Mirrors `IncrementalReplayState::eligible_tier2`.
 ///
 /// ## Params
-/// - [st]: Active [IncrementalReplayState].
-/// - [batch]: Active [ReplayBatch] with flattened `subst`.
+/// - [st]: Active `IncrementalReplayState`.
+/// - [batch]: Active `ReplayBatch` with flattened `subst`.
 ///
 /// ## Returns
 /// `#some(touched_funcs)` or `#none`.
@@ -448,8 +489,8 @@ eligible_tier2(st: IncrementalReplayState, batch: ReplayBatch) -> #some([int])
 /// Mirrors `IncrementalReplayState::eligible_deferred`.
 ///
 /// ## Params
-/// - [st]: Active [IncrementalReplayState].
-/// - [batch]: Active [ReplayBatch] with flattened `subst`.
+/// - [st]: Active `IncrementalReplayState`.
+/// - [batch]: Active `ReplayBatch` with flattened `subst`.
 ///
 /// ## Returns
 /// `#some(touched_funcs)` or `#none`.

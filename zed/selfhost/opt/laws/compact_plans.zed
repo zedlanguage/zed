@@ -6,9 +6,13 @@
 
 import ds.id.{set_int};
 
+import hash.digest.{digest_zero};
+
 import opt.laws.index_batch.{RewriteBatch, batch_resolve};
 
 import opt.laws.op_mask.{default_else_arm, else_arms_arr, region_slice_arr};
+
+import span.types.{span_synthetic};
 
 import zir.arr.{get_int};
 
@@ -20,16 +24,16 @@ import zir.ir_ops.{ElseArm, ForkMode, IdSpan, JoinMode, NodeKind, OptRegionId};
 
 import zir.par_fork.{DagChunkMeta, DagSchedulePlan, ParForkPlan, work_quantum_zero};
 
+import zir.patch.{
+  DynamicPatchSpec,
+  PatchPlan,
+  SplicePlan,
+  patch_domain_prune_all,
+  patch_plan_make,
+  splice_plan_empty,
+};
+
 /// Marks [child] reachable in [region_map] if unvisited, assigning [next_r] and enqueuing it.
-///
-/// ## Params
-/// - [child]: Candidate `RegionId`.
-/// - [region_map]: `old_rid -> new_rid` (`-1` when unvisited).
-/// - [next_r]: Next sequential destination `RegionId`.
-/// - [queue]: BFS queue of reachable source `RegionId`s.
-///
-/// ## Returns
-/// Triple `(updated_region_map, updated_next_r, updated_queue)`.
 visit_region(child: int, region_map: [int], next_r: int, queue: [int]) -> ([int], int, [int]) = if child >= 0
   && child < region_map.len
   && get_int(region_map, child, -1) < 0 {
@@ -301,19 +305,57 @@ remap_par_fork_plans(
   out with { par_fork_plans = plans2 }
 }
 
-/// Preserves module-level side tables (`ddg_ranks`, attached loop/frame/patch/splice/stream plans, and
-/// intrinsic/`@cryptosafe`/`--cpu-tiers` metadata) across compaction.
-///
-/// Mirrors `compact_plans.rs::preserve_module_side_tables`.
-///
-/// ## Params
-/// - [src]: Source `ZirModule`.
-/// - [subst]: Flattened substitution table.
-/// - [value_map]: `old_vid -> new_vid` (`-1` when dead).
-/// - [out]: Destination `ZirModule`.
-///
-/// ## Returns
-/// Updated `ZirModule` with all module side tables preserved.
+/// Helper `remap_dynamic_spec_opt` synced from Rust implementation.
+local remap_dynamic_spec_opt(subst: [int], value_map: [int], spec: DynamicPatchSpec) -> #none
+  | #some(DynamicPatchSpec) {
+  dsrc = map_live_value(subst, value_map, spec.delta_src);
+  if dsrc < 0 { #none } else {
+    (b_edge, p_edge): (#none | #some(int), #none | #some(int)) = match spec.base_version_edge {
+      #none -> (#none, #none),
+      #some(b) -> match spec.post_version_edge {
+        #none -> (#none, #none),
+        #some(p) -> {
+          nb = map_live_value(subst, value_map, b);
+          np = map_live_value(subst, value_map, p);
+          if nb >= 0 && np >= 0 && nb != np && nb != dsrc && np != dsrc { (#some(nb), #some(np)) } else {
+            (#none, #none)
+          }
+        },
+      },
+    };
+    #some(spec with { delta_src = dsrc, base_version_edge = b_edge, post_version_edge = p_edge })
+  }
+}
+
+/// Helper `push_remapped_patch` synced from Rust implementation.
+local push_remapped_patch(
+  acc: [PatchPlan],
+  pl: PatchPlan,
+  subst: [int],
+  value_map: [int],
+) -> [PatchPlan] = match pl.dynamic_delta {
+  #none -> acc.push(pl),
+  #some(spec) -> match remap_dynamic_spec_opt(subst, value_map, spec) {
+    #none -> acc,
+    #some(rs) -> acc.push(pl with { dynamic_delta = #some(rs) }),
+  },
+};
+
+/// Helper `push_remapped_splice` synced from Rust implementation.
+local push_remapped_splice(
+  acc: [SplicePlan],
+  sp: SplicePlan,
+  subst: [int],
+  value_map: [int],
+) -> [SplicePlan] = match sp.inner.dynamic_delta {
+  #none -> acc.push(sp),
+  #some(spec) -> match remap_dynamic_spec_opt(subst, value_map, spec) {
+    #none -> acc,
+    #some(rs) -> acc.push(SplicePlan(inner: sp.inner with { dynamic_delta = #some(rs) })),
+  },
+};
+
+/// Preserves `ddg_ranks`, attached plans, and module tags across compaction (`preserve_module_side_tables`).
 preserve_module_side_tables(src: ZirModule, subst: [int], value_map: [int], out: ZirModule) -> ZirModule {
   ranks2 = loop i {
     initial .acc = out.ddg_ranks;
@@ -335,12 +377,35 @@ preserve_module_side_tables(src: ZirModule, subst: [int], value_map: [int], out:
       };
     };
   }.acc;
+  def_pp = patch_plan_make(
+    #patch,
+    #map,
+    #unknown,
+    #unknown,
+    #none,
+    patch_domain_prune_all(),
+    [],
+    #none,
+    span_synthetic(),
+    digest_zero(),
+  );
+  def_sp = splice_plan_empty(#rankArray, #int, #int, span_synthetic());
+  pps = loop i {
+    initial .acc: [PatchPlan] = out.patch_plans;
+    while i < src.patch_plans.len;
+    acc' = push_remapped_patch(acc, src.patch_plans[i] else #outOfBounds -> def_pp, subst, value_map);
+  }.acc;
+  sps = loop i {
+    initial .acc: [SplicePlan] = out.splice_plans;
+    while i < src.splice_plans.len;
+    acc' = push_remapped_splice(acc, src.splice_plans[i] else #outOfBounds -> def_sp, subst, value_map);
+  }.acc;
   out with {
     ddg_ranks = ranks2,
     theta_plans = src.theta_plans,
     frame_plans = src.frame_plans,
-    patch_plans = src.patch_plans,
-    splice_plans = src.splice_plans,
+    patch_plans = pps,
+    splice_plans = sps,
     stream_plans = src.stream_plans,
     intrinsics = src.intrinsics,
     cryptosafe_funcs = src.cryptosafe_funcs,

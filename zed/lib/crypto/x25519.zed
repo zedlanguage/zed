@@ -261,11 +261,36 @@ x25519_basepoint() -> [int] = for i in 0..<32 { if i == 0 { 9 } else { 0 } };
 
 // --- 3. Constant-Time Montgomery Ladder (RFC 7748 §5) ---
 
+/// Checks that every element is a valid octet (`0..=255`).
+local x25519_valid_octets(b: [int]) -> bool {
+    local lp = loop {
+        initial i = 0;
+        while i < b.len() && (b[i] else #outOfBounds -> -1) is int[0..=255];
+        i' = i + 1;
+    };
+    lp.i == b.len()
+}
+
+/// Branchless constant-time check returning `1` iff all 32 bytes are zero.
+@cryptosafe
+local x25519_is_all_zero(b: [int]) -> int {
+    local lp = loop i {
+        initial acc = 0;
+        while i < 32;
+        acc' = bitOr(acc, bitAnd(b[i] else #outOfBounds -> 0, 0xFF));
+    };
+    bitAnd(shr(0x1_0000_0000 - bitAnd(lp.acc, 0xFFFF_FFFF), 32), 1)
+}
+
 /// Constant-time 255-step RFC 7748 §5 Montgomery ladder scalar multiplication (`32`-byte I/O).
-/// Fails closed with `#invalidKey` if either `scalar_bytes` or `u_bytes` is not 32 bytes.
+/// Fails closed with `#invalidKey` if either `scalar_bytes` or `u_bytes` is not 32 valid octets.
 @cryptosafe
 x25519_scalarmult(scalar_bytes: [int], u_bytes: [int]) -> [int] | #invalidKey {
-    if scalar_bytes.len() != 32 || u_bytes.len() != 32 {
+    if scalar_bytes.len() != 32
+        || u_bytes.len() != 32
+        || !x25519_valid_octets(scalar_bytes)
+        || !x25519_valid_octets(u_bytes)
+    {
         #invalidKey
     } else {
         local k = x25519_clamp_scalar(scalar_bytes);
@@ -316,9 +341,13 @@ x25519_scalarmult(scalar_bytes: [int], u_bytes: [int]) -> [int] | #invalidKey {
     }
 }
 
-/// Computes a shared secret with the supplied peer u-coordinate.
-@cryptosafe
-x25519(scalar: [int], u: [int]) -> [int] | #invalidKey = x25519_scalarmult(scalar, u);
+/// Computes an RFC 7748 §6.1 shared secret, rejecting low-order all-zero outputs (`#invalidKey`).
+x25519(scalar: [int], u: [int]) -> [int] | #invalidKey {
+    match x25519_scalarmult(scalar, u) {
+        #invalidKey -> #invalidKey,
+        out -> if x25519_is_all_zero(out) == 1 { #invalidKey } else { out },
+    }
+}
 
 /// Computes the public u-coordinate of the supplied scalar.
 @cryptosafe

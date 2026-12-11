@@ -78,9 +78,13 @@ dlp_validate_dtype(dev: DlDevice, dtype: DlDataType) -> int | #invalidDtype | #u
   if r == -1 then #invalidDtype else if r == -2 then #unsupportedDeviceDtype else 1
 }
 
-/// Computes canonical C row-major element strides for [shape] (`ndim <= 32`).
+/// Maximum signed 64-bit integer (`2^63 - 1`) capping C/GPU DLPack v1.0 `int64_t` geometry fields.
+local dlp_max_i64() -> int = 9223372036854775807;
+
+/// Computes canonical C row-major element strides for [shape] (`ndim <= 32`, overflow-checked).
 dlp_c_strides(shape: [int]) -> [int] | #invalidShape {
   n = shape.len;
+  lim = dlp_max_i64();
   if n > 32 { #invalidShape } else if n == 0 { [] } else {
     init = loop i {
       initial out: [int] = [];
@@ -95,20 +99,26 @@ dlp_c_strides(shape: [int]) -> [int] | #invalidShape {
       while k < n && !bad;
       idx = n - 1 - k;
       d = dlp_get_i(shape, idx, -1);
-      if d < 0 {
+      if d < 0 || d > lim {
         bad' = true;
       } else {
         cur' = dlp_set_i(cur, idx, acc);
-        acc' = acc * (if d == 0 then 1 else d);
+        nxt = acc * (if d == 0 then 1 else d);
+        if nxt > lim {
+          bad' = true;
+        } else {
+          acc' = nxt;
+        };
       };
     };
     if st.bad then #invalidShape else st.cur
   }
 }
 
-/// Computes canonical Fortran column-major element strides for [shape] (`ndim <= 32`).
+/// Computes canonical Fortran column-major element strides for [shape] (`ndim <= 32`, overflow-checked).
 dlp_f_strides(shape: [int]) -> [int] | #invalidShape {
   n = shape.len;
+  lim = dlp_max_i64();
   if n > 32 { #invalidShape } else {
     st = loop i {
       initial .out: [int] = [];
@@ -116,11 +126,16 @@ dlp_f_strides(shape: [int]) -> [int] | #invalidShape {
       initial .bad = false;
       while i < n && !bad;
       d = dlp_get_i(shape, i, -1);
-      if d < 0 {
+      if d < 0 || d > lim {
         bad' = true;
       } else {
         out' = out.push(acc);
-        acc' = acc * (if d == 0 then 1 else d);
+        nxt = acc * (if d == 0 then 1 else d);
+        if nxt > lim {
+          bad' = true;
+        } else {
+          acc' = nxt;
+        };
       };
     };
     if st.bad then #invalidShape else st.out
@@ -196,23 +211,86 @@ dlp_is_f_contiguous(shape: [int], strides: [int]) -> bool {
   }
 }
 
-/// Returns `true` when any non-singleton axis has `stride == 0` (broadcast aliasing).
-dlp_has_broadcast_alias(shape: [int], strides: [int]) -> bool = loop i {
-  initial aliased = false;
-  while i < shape.len && !aliased;
-  if dlp_get_i(shape, i, 0) > 1 && dlp_get_i(strides, i, 1) == 0 {
-    aliased' = true;
+/// Returns `true` when any two distinct multi-indices alias the same element offset (zero-stride broadcast OR
+/// overlapping strides such as `shape=[4,4], strides=[2,1]`, sorted in `O(ndim^2)` with `ndim <= 32`).
+dlp_has_broadcast_alias(shape: [int], strides: [int]) -> bool {
+  filt = loop i {
+    initial .ds: [int] = [];
+    initial .ss: [int] = [];
+    initial .has_zero = false;
+    while i < shape.len;
+    d = dlp_get_i(shape, i, 0);
+    s = dlp_get_i(strides, i, 0);
+    if d == 0 {
+      has_zero' = true;
+    } else if d > 1 {
+      ds' = ds.push(d);
+      ss' = ss.push(s);
+    };
   };
-  aliased
-};
+  if filt.has_zero || filt.ds.len == 0 { false } else {
+    m = filt.ds.len;
+    sorted = loop i {
+      initial .sd = filt.ds;
+      initial .ss = filt.ss;
+      while i < m;
+      kd = dlp_get_i(sd, i, 1);
+      ks = dlp_get_i(ss, i, 0);
+      ins = loop {
+        initial j = i - 1;
+        initial .cd = sd;
+        initial .cs = ss;
+        while j >= 0 && dlp_get_i(cs, j, 0) > ks;
+        cd' = dlp_set_i(cd, j + 1, dlp_get_i(cd, j, 1));
+        cs' = dlp_set_i(cs, j + 1, dlp_get_i(cs, j, 0));
+        j' = j - 1;
+      };
+      pos = loop {
+        initial p = i - 1;
+        while p >= 0 && dlp_get_i(ss, p, 0) > ks;
+        p' = p - 1;
+        p
+      }
+        + 1;
+      sd' = dlp_set_i(ins.cd, pos, kd);
+      ss' = dlp_set_i(ins.cs, pos, ks);
+    };
+    loop j {
+      initial reach = 0;
+      initial aliased = false;
+      while j < m && !aliased;
+      dj = dlp_get_i(sorted.sd, j, 1);
+      sj = dlp_get_i(sorted.ss, j, 0);
+      if sj <= reach {
+        aliased' = true;
+      } else {
+        reach' = reach + (dj - 1) * sj;
+      };
+      aliased
+    }
+  }
+}
 
-/// Computes exact required backing buffer byte span and element count for `(dtype, shape, strides)`.
+/// Computes required element byte alignment (`1..=16`) for DLPack [dtype].
+local dlp_elem_align(dtype: DlDataType) -> int {
+  ibits = dtype.bits * dtype.lanes;
+  if ibits < 8 || ibits mod 8 != 0 { 1 } else {
+    ib = ibits div 8;
+    if ib >= 16 then 16 else if ib == 8 then 8 else if ib == 4 then 4 else if ib == 2 then 2 else 1
+  }
+}
+
+/// Computes exact required backing buffer byte span and element count for `(dtype, shape, strides)` with
+/// strict 64-bit overflow and `byte_offset` element-alignment enforcement.
 dlp_span_and_elems(dtype: DlDataType, shape: [int], strides: [int], byte_offset: int) -> (int, int)
   | #invalidShape
   | #invalidStride {
   n = shape.len;
-  if n > 32 || byte_offset < 0 || dtype.bits < 1 || dtype.lanes < 1 { #invalidShape } else if strides.len
-    != n { #invalidStride } else {
+  lim = dlp_max_i64();
+  al = dlp_elem_align(dtype);
+  if n > 32 || byte_offset < 0 || byte_offset > lim || dtype.bits < 1 || dtype.lanes < 1 {
+    #invalidShape
+  } else if strides.len != n || byte_offset mod al != 0 { #invalidStride } else {
     scan = loop i {
       initial .elems = 1;
       initial .max_idx = 0;
@@ -222,16 +300,24 @@ dlp_span_and_elems(dtype: DlDataType, shape: [int], strides: [int], byte_offset:
       while i < n && !bad_shape && !bad_stride;
       d = dlp_get_i(shape, i, -1);
       s = dlp_get_i(strides, i, -1);
-      if d < 0 {
+      if d < 0 || d > lim {
         bad_shape' = true;
-      } else if s < 0 {
+      } else if s < 0 || s > lim {
         bad_stride' = true;
       } else if d == 0 {
         has_zero' = true;
         elems' = 0;
       } else {
-        elems' = elems * d;
-        max_idx' = max_idx + (d - 1) * s;
+        ne = elems * d;
+        nm = max_idx + (d - 1) * s;
+        if ne > lim {
+          bad_shape' = true;
+        } else if nm > lim {
+          bad_stride' = true;
+        } else {
+          elems' = ne;
+          max_idx' = nm;
+        };
       };
     };
     if scan.bad_shape { #invalidShape } else if scan.bad_stride { #invalidStride } else if scan.has_zero {
@@ -240,7 +326,8 @@ dlp_span_and_elems(dtype: DlDataType, shape: [int], strides: [int], byte_offset:
       item_bits = dtype.bits * dtype.lanes;
       span_elems = if n == 0 then 1 else scan.max_idx + 1;
       payload_bytes = (span_elems * item_bits + 7) div 8;
-      (byte_offset + payload_bytes, scan.elems)
+      tot_bytes = byte_offset + payload_bytes;
+      if tot_bytes > lim then #invalidStride else (tot_bytes, scan.elems)
     }
   }
 }
@@ -259,6 +346,7 @@ dlp_build_managed(
   if dev_ok < 0 { #invalidDevice } else {
     dt_chk = dlp_validate_dtype(device, dtype) else #invalidDtype -> -1 else #unsupportedDeviceDtype -> -2;
     if dt_chk == -1 { #invalidDtype } else if dt_chk == -2 { #unsupportedDeviceDtype } else if flags < 0
+      || flags > 7
       || backing_bytes < 0 { #invalidDlPackHeader } else {
       str_res: [int] | #invalidShape = if strides_in.len == 0 { dlp_c_strides(shape) } else { strides_in };
       match str_res {

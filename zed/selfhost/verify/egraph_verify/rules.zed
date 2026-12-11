@@ -9,7 +9,7 @@ import verify.egraph_verify.error.{EGraphVerifyError, RuleMismatchErr, StepPairE
 
 import verify.egraph_verify.eval.{StepCheckRes, StepVerifyCtx, check_step_safety};
 
-import verify.egraph_verify.policy.{CertPat, VerifiedCustomRule, VerifyPolicy};
+import verify.egraph_verify.policy.{VerifiedCustomRule};
 
 import verify.egraph_verify.rules_match.{match_builtin_rule};
 
@@ -236,35 +236,6 @@ local discarded_builtin_wipe(terms: [CertNode], has_wipe: [bool], rule_id: int, 
   }
 }
 
-/// Looks up a caller-authorized [VerifiedCustomRule] by [rule_id].
-///
-/// ## Params
-/// - [rules]: policy custom rules.
-/// - [rule_id]: target rule identifier.
-///
-/// ## Returns
-/// `#some(rule)` or `#none`.
-local find_custom_rule(rules: [VerifiedCustomRule], rule_id: int) -> #none | #some(VerifiedCustomRule) {
-  empty_pat = CertPat(nodes: [], root: 0);
-  def_r = VerifiedCustomRule(
-    rule_id: -1,
-    lhs: empty_pat,
-    rhs: empty_pat,
-    safety: #crsPublicOnly,
-    guard: #crgAlways,
-    required_flag_bit: #none,
-  );
-  found = loop i {
-    initial .idx = -1;
-    while i < rules.len && idx < 0;
-    r = rules[i] else #outOfBounds -> def_r;
-    if r.rule_id == rule_id {
-      idx' = i;
-    };
-  }.idx;
-  if found >= 0 then #some(rules[found] else #outOfBounds -> def_r) else #none
-}
-
 /// Independently verifies one `CertJustification::Rule` step against the trusted built-in rule kernel
 /// (`1..=19`, `100`) or caller-authorized `policy.custom_rules`.
 ///
@@ -272,12 +243,16 @@ local find_custom_rule(rules: [VerifiedCustomRule], rule_id: int) -> #none | #so
 ///
 /// ## Params
 /// - [ctx]: shared step verification context.
-/// - [policy]: caller verification policy.
+/// - [custom_rules]: pre-indexed map of caller-authorized custom rules keyed by `rule_id`.
 /// - [args]: rule step arguments.
 ///
 /// ## Returns
 /// `#ok` or `#err(EGraphVerifyError)`.
-verify_rule_step(ctx: StepVerifyCtx, policy: VerifyPolicy, args: RuleStepArgs) -> StepCheckRes {
+verify_rule_step(
+  ctx: StepVerifyCtx,
+  custom_rules: Map(int, VerifiedCustomRule),
+  args: RuleStepArgs,
+) -> StepCheckRes {
   pair = StepPairErr(step: args.step_idx, lhs: args.lhs, rhs: args.rhs);
   if get_bool(ctx.ta.has_wipe, args.lhs, false) != get_bool(ctx.ta.has_wipe, args.rhs, false) {
     #err(#egWipeElisionViolation(pair))
@@ -302,9 +277,9 @@ verify_rule_step(ctx: StepVerifyCtx, policy: VerifyPolicy, args: RuleStepArgs) -
           }
         },
       },
-      #none -> match find_custom_rule(policy.custom_rules, args.rule_id) {
-        #none -> #err(#egUnknownRule(args.step_idx, args.rule_id)),
-        #some(custom) -> {
+      #none -> match custom_rules.get(args.rule_id) {
+        #notFound -> #err(#egUnknownRule(args.step_idx, args.rule_id)),
+        custom -> {
           (has_flag, req_bit) = match custom.required_flag_bit { #some(b) -> (true, b), #none -> (false, 0) };
           meta = RuleMeta(safety: custom.safety, guard: custom.guard, has_flag:, required_flag_bit: req_bit);
           match verify_rule_guards(ctx, args, meta) {

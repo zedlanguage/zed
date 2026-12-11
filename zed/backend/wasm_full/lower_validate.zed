@@ -1,0 +1,402 @@
+//! Direct `$O(N)` Low-ZIR type/stack-polymorphism, export-uniqueness, and `@cryptosafe` 1-bit `#secret` taint
+//! validator for `zed/backend/wasm_full/lower.zed` (`PortCaps = []`).
+
+import leb128.{get_byte, set_byte};
+
+import lower_ir.{
+  ZIR_BLOCK,
+  ZIR_BR,
+  ZIR_BR_IF,
+  ZIR_BR_TABLE,
+  ZIR_CALL,
+  ZIR_CT_MASK_FROM_BOOL,
+  ZIR_DROP,
+  ZIR_ELSE,
+  ZIR_END,
+  ZIR_F64_ADD,
+  ZIR_F64_CANON_NAN,
+  ZIR_F64_CONST,
+  ZIR_F64_CONVERT_I64_S,
+  ZIR_F64_GT,
+  ZIR_F64_LOAD,
+  ZIR_F64_LT,
+  ZIR_F64_SQRT,
+  ZIR_F64_STORE,
+  ZIR_GC_ARRAY_GET,
+  ZIR_GC_ARRAY_GET_U,
+  ZIR_GC_ARRAY_LEN,
+  ZIR_GC_ARRAY_NEW_DEFAULT,
+  ZIR_GC_ARRAY_SET,
+  ZIR_GC_I31_GET_S,
+  ZIR_GC_I31_NEW,
+  ZIR_GC_REF_CAST,
+  ZIR_GC_REF_TEST,
+  ZIR_GC_STRUCT_GET,
+  ZIR_GC_STRUCT_NEW,
+  ZIR_GC_STRUCT_SET,
+  ZIR_I32_ADD,
+  ZIR_I32_CONST,
+  ZIR_I32_EQZ,
+  ZIR_I32_LOAD,
+  ZIR_I32_LOAD8_U,
+  ZIR_I32_SHL,
+  ZIR_I32_SHR_U,
+  ZIR_I32_STORE,
+  ZIR_I32_STORE8,
+  ZIR_I32_WRAP_I64,
+  ZIR_I64_ADD,
+  ZIR_I64_CONST,
+  ZIR_I64_DIV_S,
+  ZIR_I64_EQZ,
+  ZIR_I64_EXTEND_I32_S,
+  ZIR_I64_EXTEND_I32_U,
+  ZIR_I64_GE_S,
+  ZIR_I64_LOAD,
+  ZIR_I64_REM_S,
+  ZIR_I64_SHL,
+  ZIR_I64_SHR_U,
+  ZIR_I64_STORE,
+  ZIR_I64_TRUNC_F64_S,
+  ZIR_IF,
+  ZIR_LOCAL_GET,
+  ZIR_LOCAL_SET,
+  ZIR_LOCAL_TEE,
+  ZIR_LOOP,
+  ZIR_RETURN,
+  ZIR_RETURN_CALL,
+  ZIR_SELECT,
+  ZirFunc,
+  ZirModule,
+  zb_finish,
+  zb_new,
+};
+
+import sections.{BLOCK_VOID, VAL_F64, VAL_I32, VAL_I64};
+
+/// Mutable Low-ZIR abstract stack & 1-bit `#secret` taint state.
+local struct ZvSt {
+  err: int,
+  ty_s: [int],
+  sec_s: [int],
+  sp: int,
+  loc_s: [int],
+  mem_s: bool,
+  fk: [int],
+  fr: [int],
+  fh: [int],
+  fu: [int],
+  fd: int,
+}
+
+/// Validates one Low-ZIR value type code (`-3..=-1` GC ref when `use_gc`, or `i32`/`i64`/`f64`/`void`).
+local zir_ty_ok(t: int, use_gc: bool, allow_void: bool) -> bool = if t == BLOCK_VOID() {
+  allow_void
+} else if t < 0 { use_gc && t >= -3 } else { t == VAL_I32() || t == VAL_I64() || t == VAL_F64() };
+
+/// Checks type compatibility (`0` polymorphic bottom, `-1..-3` concrete GC refs match `110` anyref).
+local zv_compat(got: int, exp: int) -> bool = got == 0 || exp == 0 || got == exp || got < 0 && exp == 110;
+
+/// Pushes `(ty, sec)` onto [st] (`64=void` is a no-op).
+local zv_push(st: ZvSt, ty: int, sec: int) -> ZvSt = if st.err != 0 || ty == BLOCK_VOID() { st } else {
+  nt = if st.sp < st.ty_s.len then set_byte(st.ty_s, st.sp, ty) else st.ty_s.push(ty);
+  ns = if st.sp < st.sec_s.len then set_byte(st.sec_s, st.sp, sec) else st.sec_s.push(sec);
+  st with { ty_s = nt, sec_s = ns, sp = st.sp + 1 }
+};
+
+/// Pops and checks one value against [exp], returning `(new_st, got_ty, got_sec)`.
+local zv_pop(st: ZvSt, exp: int) -> (ZvSt, int, int) = if st.err != 0 { (st, 0, 0) } else if exp
+  == BLOCK_VOID() { (st, BLOCK_VOID(), 0) } else {
+  h = get_byte(st.fh, st.fd, 0);
+  if st.sp > h {
+    gt = get_byte(st.ty_s, st.sp - 1, 0);
+    gs = get_byte(st.sec_s, st.sp - 1, 0);
+    if zv_compat(gt, exp) then (st with { sp = st.sp - 1 }, gt, gs) else (st with { err = 4 }, 0, 0)
+  } else if get_byte(st.fu, st.fd, 0) != 0 { (st, exp, 0) } else { (st with { err = 4 }, 0, 0) }
+};
+
+/// Marks active control frame polymorphic/unreachable.
+local zv_unr(st: ZvSt) -> ZvSt = if st.err != 0 { st } else {
+  st with { sp = get_byte(st.fh, st.fd, 0), fu = set_byte(st.fu, st.fd, 1) }
+};
+
+/// Returns label target type for relative depth [d] (`loop` takes void).
+local zv_lbl_ty(st: ZvSt, d: int) -> int {
+  tf = st.fd - d;
+  if get_byte(st.fk, tf, 0) == 2 then BLOCK_VOID() else get_byte(st.fr, tf, BLOCK_VOID())
+}
+
+/// Validates one Low-ZIR control or call instruction (`54..=64`).
+local step_zv_ctrl(st: ZvSt, op: int, a0: int, a1: int, m: ZirModule, fn_ret: int) -> ZvSt {
+  cs = m.is_cryptosafe;
+  if op == ZIR_BLOCK || op == ZIR_LOOP || op == ZIR_IF {
+    (s0, _, tc) = if op == ZIR_IF then zv_pop(st, VAL_I32()) else (st, 0, 0);
+    if op == ZIR_IF && cs && tc != 0 { s0 with { err = 1 } } else {
+      nd = s0.fd + 1;
+      s0 with {
+        fk = if nd < s0.fk.len then set_byte(s0.fk, nd, op - 53) else s0.fk.push(op - 53),
+        fr = if nd < s0.fr.len then set_byte(s0.fr, nd, a0) else s0.fr.push(a0),
+        fh = if nd < s0.fh.len then set_byte(s0.fh, nd, s0.sp) else s0.fh.push(s0.sp),
+        fu = if nd < s0.fu.len then set_byte(s0.fu, nd, 0) else s0.fu.push(0),
+        fd = nd,
+      }
+    }
+  } else if op == ZIR_ELSE {
+    res = get_byte(st.fr, st.fd, BLOCK_VOID());
+    (s1, _, _) = zv_pop(st, res);
+    if s1.err != 0 || s1.sp != get_byte(s1.fh, s1.fd, -1) { s1 with { err = 4 } } else {
+      s1 with {
+        fk = set_byte(s1.fk, s1.fd, 4),
+        fu = set_byte(s1.fu, s1.fd, 0),
+        sp = get_byte(s1.fh, s1.fd, 0),
+      }
+    }
+  } else if op == ZIR_END {
+    res = get_byte(st.fr, st.fd, BLOCK_VOID());
+    if get_byte(st.fk, st.fd, 0) == 3 && res != BLOCK_VOID() { st with { err = 4 } } else {
+      (s1, _, ts) = zv_pop(st, res);
+      if s1.err != 0 || s1.sp != get_byte(s1.fh, s1.fd, -1) { s1 with { err = 4 } } else {
+        zv_push(s1 with { fd = s1.fd - 1 }, res, ts)
+      }
+    }
+  } else if op == ZIR_BR || op == ZIR_BR_IF {
+    (s0, _, tc) = if op == ZIR_BR_IF then zv_pop(st, VAL_I32()) else (st, 0, 0);
+    if op == ZIR_BR_IF && cs && tc != 0 { s0 with { err = 1 } } else {
+      lt = zv_lbl_ty(s0, a0);
+      (s1, _, ts) = zv_pop(s0, lt);
+      if op == ZIR_BR then zv_unr(s1) else zv_push(s1, lt, ts)
+    }
+  } else if op == ZIR_BR_TABLE {
+    tbl = m.br_tables[a0] else #outOfBounds -> [];
+    def_lt = zv_lbl_ty(st, a1);
+    same = loop k {
+      initial .ok = true;
+      while k < tbl.len && ok;
+      if zv_lbl_ty(st, get_byte(tbl, k, 0)) != def_lt {
+        ok' = false;
+      };
+    }.ok;
+    if !same { st with { err = 3 } } else {
+      (s1, _, _) = zv_pop(st, VAL_I32());
+      (s2, _, _) = zv_pop(s1, def_lt);
+      zv_unr(s2)
+    }
+  } else if op == ZIR_RETURN { zv_unr(zv_pop(st, fn_ret)[0]) } else {
+    callee = m.funcs[a0] else #outOfBounds -> zb_finish("", [], BLOCK_VOID(), [], zb_new());
+    pl = callee.param_types.len;
+    spop = loop k {
+      initial .cur = st;
+      initial .at = 0;
+      while k < pl && cur.err == 0;
+      pt = get_byte(callee.param_types, pl - 1 - k, 0);
+      (ns, _, ts) = zv_pop(cur, pt);
+      cur' = ns;
+      at' = bitOr(at, ts);
+    };
+    s1 = spop.cur with { mem_s = spop.cur.mem_s || spop.at != 0 };
+    if op == ZIR_RETURN_CALL { if callee.ret_type != fn_ret then s1 with { err = 4 } else zv_unr(s1) } else {
+      zv_push(s1, callee.ret_type, if s1.mem_s then 1 else 0)
+    }
+  }
+}
+
+/// Validates scalar, memory, local, and WasmGC Low-ZIR instructions with 1-bit `#secret` taint.
+local step_zv_val(st: ZvSt, op: int, a0: int, locs: [int], cs: bool) -> ZvSt {
+  if op == ZIR_I32_CONST { zv_push(st, VAL_I32(), 0) } else if op == ZIR_I64_CONST {
+    zv_push(st, VAL_I64(), 0)
+  } else if op == ZIR_F64_CONST { zv_push(st, VAL_F64(), 0) } else if op == ZIR_LOCAL_GET {
+    zv_push(st, get_byte(locs, a0, 0), get_byte(st.loc_s, a0, 0))
+  } else if op == ZIR_LOCAL_SET || op == ZIR_LOCAL_TEE {
+    lt = get_byte(locs, a0, 0);
+    (s1, _, ts) = zv_pop(st, lt);
+    s2 = s1 with { loc_s = set_byte(s1.loc_s, a0, bitOr(get_byte(s1.loc_s, a0, 0), ts)) };
+    if op == ZIR_LOCAL_TEE then zv_push(s2, lt, ts) else s2
+  } else if op == ZIR_DROP { zv_pop(st, 0)[0] } else if op == ZIR_SELECT {
+    (s1, _, tc) = zv_pop(st, VAL_I32());
+    (s2, t2, ts2) = zv_pop(s1, 0);
+    (s3, t1, ts1) = zv_pop(s2, 0);
+    if !zv_compat(t1, t2) && !zv_compat(t2, t1) { s3 with { err = 4 } } else {
+      zv_push(s3, if t1 == 0 then t2 else t1, bitOr(tc, bitOr(ts1, ts2)))
+    }
+  } else if op == ZIR_CT_MASK_FROM_BOOL {
+    (s1, _, ts) = zv_pop(st, VAL_I32());
+    zv_push(s1, VAL_I64(), ts)
+  } else if op >= ZIR_I64_ADD && op <= ZIR_I64_GE_S {
+    if op == ZIR_I64_EQZ {
+      (s1, _, ts) = zv_pop(st, VAL_I64());
+      zv_push(s1, VAL_I32(), ts)
+    } else {
+      (s1, _, t1) = zv_pop(st, VAL_I64());
+      (s2, _, t0) = zv_pop(s1, VAL_I64());
+      is_sh = op >= ZIR_I64_SHL && op <= ZIR_I64_SHR_U;
+      res_t = if op <= ZIR_I64_SHR_U then VAL_I64() else VAL_I32();
+      if cs && (op == ZIR_I64_DIV_S || op == ZIR_I64_REM_S || is_sh && t1 != 0) { s2 with { err = 1 } } else {
+        zv_push(s2, res_t, bitOr(t0, t1))
+      }
+    }
+  } else if op >= ZIR_I32_ADD && op <= ZIR_I32_EQZ {
+    if op == ZIR_I32_EQZ {
+      (s1, _, ts) = zv_pop(st, VAL_I32());
+      zv_push(s1, VAL_I32(), ts)
+    } else {
+      (s1, _, t1) = zv_pop(st, VAL_I32());
+      (s2, _, t0) = zv_pop(s1, VAL_I32());
+      is_sh = op == ZIR_I32_SHL || op == ZIR_I32_SHR_U;
+      if cs && is_sh && t1 != 0 then s2 with { err = 1 } else zv_push(s2, VAL_I32(), bitOr(t0, t1))
+    }
+  } else if op == ZIR_I32_WRAP_I64 {
+    (s1, _, ts) = zv_pop(st, VAL_I64());
+    zv_push(s1, VAL_I32(), ts)
+  } else if op == ZIR_I64_EXTEND_I32_S || op == ZIR_I64_EXTEND_I32_U {
+    (s1, _, ts) = zv_pop(st, VAL_I32());
+    zv_push(s1, VAL_I64(), ts)
+  } else if op >= ZIR_F64_ADD && op <= ZIR_F64_CANON_NAN {
+    if op == ZIR_F64_SQRT { zv_push(zv_pop(st, VAL_F64())[0], VAL_F64(), 0) } else if op
+      == ZIR_F64_CONVERT_I64_S { zv_push(zv_pop(st, VAL_I64())[0], VAL_F64(), 0) } else if op
+      == ZIR_I64_TRUNC_F64_S { zv_push(zv_pop(st, VAL_F64())[0], VAL_I64(), 0) } else if op
+      == ZIR_F64_CANON_NAN {
+      if get_byte(locs, a0, 0) != VAL_F64() then st with { err = 4 } else zv_push(st, VAL_F64(), 0)
+    } else {
+      (s1, _, _) = zv_pop(st, VAL_F64());
+      (s2, _, _) = zv_pop(s1, VAL_F64());
+      zv_push(s2, if op >= ZIR_F64_LT && op <= ZIR_F64_GT then VAL_I32() else VAL_F64(), 0)
+    }
+  } else if op >= ZIR_I64_LOAD && op <= ZIR_F64_STORE {
+    vt = if op == ZIR_I64_LOAD || op == ZIR_I64_STORE then VAL_I64() else if op == ZIR_F64_LOAD
+      || op == ZIR_F64_STORE then VAL_F64() else VAL_I32();
+    is_st = op == ZIR_I64_STORE || op == ZIR_I32_STORE || op == ZIR_I32_STORE8 || op == ZIR_F64_STORE;
+    if is_st {
+      (s1, _, tv) = zv_pop(st, vt);
+      (s2, _, ta) = zv_pop(s1, VAL_I32());
+      if cs && ta != 0 then s2 with { err = 1 } else s2 with { mem_s = s2.mem_s || tv != 0 }
+    } else {
+      (s1, _, ta) = zv_pop(st, VAL_I32());
+      if cs && ta != 0 then s1 with { err = 1 } else zv_push(s1, vt, if s1.mem_s then 1 else 0)
+    }
+  } else { step_zv_gc(st, op, a0, cs) }
+}
+
+/// Validates WasmGC Low-ZIR instructions (`80..=91`).
+local step_zv_gc(st: ZvSt, op: int, a0: int, cs: bool) -> ZvSt {
+  if op == ZIR_GC_STRUCT_NEW {
+    (s1, _, t1) = zv_pop(st, VAL_I64());
+    (s2, _, t0) = zv_pop(s1, VAL_I64());
+    zv_push(s2, -1, bitOr(t0, t1))
+  } else if op == ZIR_GC_STRUCT_GET {
+    (s1, _, ts) = zv_pop(st, -1);
+    zv_push(s1, VAL_I64(), bitOr(ts, if s1.mem_s then 1 else 0))
+  } else if op == ZIR_GC_STRUCT_SET {
+    (s1, _, tv) = zv_pop(st, VAL_I64());
+    (s2, _, _) = zv_pop(s1, -1);
+    s2 with { mem_s = s2.mem_s || tv != 0 }
+  } else if op == ZIR_GC_ARRAY_NEW_DEFAULT {
+    (s1, _, ts) = zv_pop(st, VAL_I32());
+    zv_push(s1, -(a0 + 1), ts)
+  } else if op == ZIR_GC_ARRAY_GET || op == ZIR_GC_ARRAY_GET_U {
+    (s1, _, ti) = zv_pop(st, VAL_I32());
+    (s2, _, tr) = zv_pop(s1, -(a0 + 1));
+    rt = if op == ZIR_GC_ARRAY_GET then VAL_I64() else VAL_I32();
+    if cs && ti != 0 then s2 with { err = 1 } else zv_push(s2, rt, bitOr(tr, if s2.mem_s then 1 else 0))
+  } else if op == ZIR_GC_ARRAY_SET {
+    vt = if a0 == 1 then VAL_I64() else VAL_I32();
+    (s1, _, tv) = zv_pop(st, vt);
+    (s2, _, ti) = zv_pop(s1, VAL_I32());
+    (s3, _, _) = zv_pop(s2, -(a0 + 1));
+    if cs && ti != 0 then s3 with { err = 1 } else s3 with { mem_s = s3.mem_s || tv != 0 }
+  } else if op == ZIR_GC_ARRAY_LEN {
+    (s1, _, ts) = zv_pop(st, 110);
+    zv_push(s1, VAL_I32(), ts)
+  } else if op == ZIR_GC_I31_NEW {
+    (s1, _, ts) = zv_pop(st, VAL_I32());
+    zv_push(s1, 108, ts)
+  } else if op == ZIR_GC_I31_GET_S {
+    (s1, _, ts) = zv_pop(st, 108);
+    zv_push(s1, VAL_I32(), ts)
+  } else if op == ZIR_GC_REF_TEST || op == ZIR_GC_REF_CAST {
+    (s1, _, ts) = zv_pop(st, 110);
+    zv_push(s1, if op == ZIR_GC_REF_TEST then VAL_I32() else -(a0 + 1), ts)
+  } else { st with { err = 4 } }
+}
+
+/// Validates all function signatures, stack typing/polymorphism, and `@cryptosafe` taint of [m] in `$O(N)`.
+///
+/// Returns `0` ok, `1` `#cryptosafeViolation`, `2` `#wasmGcRequired`, `3` `#wasmInvalidBrTable`, `4`
+/// `#wasmInvalidZirOp`.
+validate_zir_module_strict(m: ZirModule) -> int {
+  nf = m.funcs.len;
+  loop fi {
+    initial .err = 0;
+    while fi < nf && err == 0;
+    f = m.funcs[fi] else #outOfBounds -> zb_finish("", [], BLOCK_VOID(), [], zb_new());
+    sig_err = if !zir_ty_ok(f.ret_type, m.use_gc, true) {
+      if f.ret_type < 0 && !m.use_gc then 2 else 4
+    } else {
+      p_err = loop k {
+        initial .e = 0;
+        while k < f.param_types.len && e == 0;
+        t = get_byte(f.param_types, k, 0);
+        if !zir_ty_ok(t, m.use_gc, false) {
+          e' = if t < 0 && !m.use_gc then 2 else 4;
+        };
+      }.e;
+      if p_err != 0 { p_err } else {
+        loop k {
+          initial .e = 0;
+          while k < f.local_types.len && e == 0;
+          t = get_byte(f.local_types, k, 0);
+          if !zir_ty_ok(t, m.use_gc, false) {
+            e' = if t < 0 && !m.use_gc then 2 else 4;
+          };
+        }.e
+      }
+    };
+    if sig_err != 0 {
+      err' = sig_err;
+    } else {
+      locs = loop k {
+        initial .out = f.param_types;
+        while k < f.local_types.len;
+        out' = out.push(get_byte(f.local_types, k, 0));
+      }.out;
+      loc_s = loop k {
+        initial .out: [int] = [];
+        while k < locs.len;
+        out' = out.push(if m.is_cryptosafe && k < f.param_types.len then 1 else 0);
+      }.out;
+      st0 = ZvSt(
+        err: 0,
+        ty_s: [],
+        sec_s: [],
+        sp: 0,
+        loc_s:,
+        mem_s: false,
+        fk: [0],
+        fr: [f.ret_type],
+        fh: [0],
+        fu: [0],
+        fd: 0,
+      );
+      fin = loop i {
+        initial .st = st0;
+        while i < f.ops.len && st.err == 0;
+        op = get_byte(f.ops, i, -1);
+        a0 = get_byte(f.arg0, i, 0);
+        a1 = get_byte(f.arg1, i, 0);
+        st' = if op >= 54 && op <= 64 then step_zv_ctrl(st, op, a0, a1, m, f.ret_type) else step_zv_val(
+          st,
+          op,
+          a0,
+          locs,
+          m.is_cryptosafe,
+        );
+      }.st;
+      if fin.err != 0 {
+        err' = fin.err;
+      } else {
+        (end_st, _, _) = zv_pop(fin, f.ret_type);
+        if end_st.err != 0 || end_st.sp != 0 || end_st.fd != 0 {
+          err' = 4;
+        };
+      };
+    };
+  }.err
+}

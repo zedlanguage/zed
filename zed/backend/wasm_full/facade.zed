@@ -22,6 +22,8 @@ import corpus_dp.{
 
 import corpus_fft.{emit_corpus_fft_module, ref_ntt8_spectral};
 
+import cr4_probes.{emit_cr4_call_indirect_demo, emit_cr4_poly_stack_demo, verify_wasm_cr4_sweep};
+
 import leb128.{
   decode_sleb32,
   decode_sleb64,
@@ -298,6 +300,15 @@ wf_adversarial_hardening_mask() -> int {
     + match lower_zir_module(mk_adv_m([], 64, [85], [1], [0], true, [])) { #wasmInvalidZirOp -> 1, _ -> 0 };
   w0 + w1 + w2 + w3 + w4 + w5 + w6 + w7 + w8 + w9 + w10 + (if g_bad == 4 then 2048 else 0)
 }
+
+/// Runs all 22 CR4 Wasm soundness & `@cryptosafe` probes (`4194303 == 0x3F_FFFF` when all pass).
+wf_cr4_sweep_mask() -> int = verify_wasm_cr4_sweep();
+
+/// Emits the live-executable Wasm 2.0 stack-polymorphism demo (`poly_eval`).
+wf_emit_cr4_poly_demo() -> [int] = emit_cr4_poly_stack_demo();
+
+/// Emits the live-executable `call_indirect` table dispatch demo (`dispatch`).
+wf_emit_cr4_call_indirect_demo() -> [int] = emit_cr4_call_indirect_demo();
 
 /// Runs the full self-check across every module in `zed/backend/wasm_full/`.
 wf_all_self_checks() -> int = wasm_full_self_check();

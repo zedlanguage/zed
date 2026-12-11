@@ -1,10 +1,12 @@
 //! Deterministic $O(n \log n)$ collection halving shrinkers for Rung 7 property testing.
 //!
 //! Mirrors: crates/zed-verify/src/discharge/rung7_shrink.rs 1-to-1 (`shrink_collection_halving` for `[int]`
-//! and `shrink_collection_halving_vals` for `[ProofVal]`). Drops the second half, then the first half, then
+//! and `shrink_collection_halving_vals` for ``ProofVal``). Drops the second half, then the first half, then
 //! middle-half and quarters — never performing quadratic single-element deletion.
 
 import verify.discharge.expr_ops.{default_proof_val};
+
+import verify.discharge.types.{BinderDomain};
 
 import verify.proof_kernel.expr.{ProofVal};
 
@@ -17,10 +19,10 @@ import zir.arr.{get_int, slice_ints};
 /// - [steps]: exact number of predicate evaluations performed.
 struct ShrinkColIntRes { items: [int], steps: int }
 
-/// Result of shrinking a [ProofVal] collection via [shrink_collection_halving_vals].
+/// Result of shrinking a `ProofVal` collection via [shrink_collection_halving_vals].
 ///
 /// ## Fields
-/// - [items]: minimal still-failing [ProofVal] collection found by halving.
+/// - [items]: minimal still-failing `ProofVal` collection found by halving.
 /// - [steps]: exact number of predicate evaluations performed.
 struct ShrinkColValRes { items: [ProofVal], steps: int }
 
@@ -32,7 +34,7 @@ struct ShrinkColValRes { items: [ProofVal], steps: int }
 /// - [steps]: number of predicate calls consumed during the probe pass.
 local struct ProbeIntRes { shrunk: bool, items: [int], steps: int }
 
-/// Internal probe outcome for quarter/triple reduction passes on `[ProofVal]`.
+/// Internal probe outcome for quarter/triple reduction passes on ``ProofVal``.
 ///
 /// ## Fields
 /// - [shrunk]: `true` when a strictly shorter failing candidate was found.
@@ -184,10 +186,10 @@ shrink_collection_halving(init_items: [int], still_fails: [int] -> bool) -> Shri
   }
 }
 
-/// Copies the half-open slice `[start..end)` from [ProofVal] array [items].
+/// Copies the half-open slice `[start..end)` from `ProofVal` array [items].
 ///
 /// ## Params
-/// - [items]: source [ProofVal] collection.
+/// - [items]: source `ProofVal` collection.
 /// - [start]: inclusive start offset.
 /// - [end]: exclusive end offset.
 ///
@@ -204,10 +206,10 @@ local slice_vals(items: [ProofVal], start: int, end: int) -> [ProofVal] {
   }.out
 }
 
-/// Builds a new [ProofVal] array by deleting `[lo..hi)` from [items].
+/// Builds a new `ProofVal` array by deleting `[lo..hi)` from [items].
 ///
 /// ## Params
-/// - [items]: source [ProofVal] collection.
+/// - [items]: source `ProofVal` collection.
 /// - [lo]: inclusive start index of deleted window.
 /// - [hi]: exclusive end index of deleted window.
 ///
@@ -228,10 +230,10 @@ local drop_range_vals(items: [ProofVal], lo: int, hi: int) -> [ProofVal] {
   }.out
 }
 
-/// Probes dropping middle-half and each quarter of [ProofVal] array [cur] (`cur.len >= 4`).
+/// Probes dropping middle-half and each quarter of `ProofVal` array [cur] (`cur.len >= 4`).
 ///
 /// ## Params
-/// - [cur]: current failing [ProofVal] collection of length `>= 4`.
+/// - [cur]: current failing `ProofVal` collection of length `>= 4`.
 /// - [still_fails]: failure oracle returning `true` when a candidate still falsifies.
 ///
 /// ## Returns
@@ -257,10 +259,10 @@ local try_quarters_vals(cur: [ProofVal], still_fails: [ProofVal] -> bool) -> Pro
   ProbeValRes(shrunk: st.shrunk, items: st.best, steps: st.steps)
 }
 
-/// Probes all 2-element subsequences of a 3-element [ProofVal] collection [cur].
+/// Probes all 2-element subsequences of a 3-element `ProofVal` collection [cur].
 ///
 /// ## Params
-/// - [cur]: current failing 3-element [ProofVal] collection.
+/// - [cur]: current failing 3-element `ProofVal` collection.
 /// - [still_fails]: failure oracle returning `true` when a candidate still falsifies.
 ///
 /// ## Returns
@@ -281,13 +283,13 @@ local try_triples_vals(cur: [ProofVal], still_fails: [ProofVal] -> bool) -> Prob
   }
 }
 
-/// Deterministic $O(n \log n)$ halving shrinker over [ProofVal] collections.
+/// Deterministic $O(n \log n)$ halving shrinker over `ProofVal` collections.
 ///
 /// Mirrors `crates/zed-verify/src/discharge/rung7_shrink.rs::shrink_collection_halving` instantiated at
 /// `T = ProofVal`.
 ///
 /// ## Params
-/// - [init_items]: initial failing [ProofVal] collection.
+/// - [init_items]: initial failing `ProofVal` collection.
 /// - [still_fails]: predicate returning `true` iff a candidate still falsifies the goal.
 ///
 /// ## Returns
@@ -338,4 +340,106 @@ shrink_collection_halving_vals(init_items: [ProofVal], still_fails: [ProofVal] -
     };
     ShrinkColValRes(items: st.cur, steps: st.steps)
   }
+}
+
+/// Helper `TupleFrame` synced from Rust implementation.
+local struct TupleFrame { elems: [ProofVal], idx: int }
+
+/// Helper `TupleLeaf` synced from Rust implementation.
+struct TupleLeaf { path: [int], dom: BinderDomain }
+
+/// Helper `TupleWork` synced from Rust implementation.
+local struct TupleWork { path: [int], dom: BinderDomain, val: ProofVal }
+
+/// Helper `set_val_at` synced from Rust implementation.
+local set_val_at(vals: [ProofVal], idx: int, v: ProofVal) -> [ProofVal] {
+  if idx >= 0 && idx < vals.len {
+    empty_vs: [ProofVal] = [];
+    vals.set(idx, v) else #outOfBounds -> empty_vs
+  } else { vals }
+}
+
+/// Helper `replace_tuple_path` synced from Rust implementation.
+replace_tuple_path(root: ProofVal, path: [int], replacement: ProofVal) -> ProofVal {
+  down = loop i {
+    initial .frames: [TupleFrame] = [];
+    initial cur: ProofVal = root;
+    initial .abort = false;
+    while i < path.len && !abort;
+    idx = get_int(path, i, 0);
+    match cur {
+      #tuple(elems) -> {
+        frames' = frames.push(TupleFrame(elems:, idx:));
+        cur' = elems[idx] else #outOfBounds -> default_proof_val();
+      },
+      _ -> {
+        abort' = true;
+      },
+    };
+  };
+  if down.abort { replacement } else {
+    def_fr = TupleFrame(elems: [], idx: 0);
+    loop k {
+      initial .acc: ProofVal = replacement;
+      while k < down.frames.len;
+      fr = down.frames[down.frames.len - 1 - k] else #outOfBounds -> def_fr;
+      acc' = #tuple(set_val_at(fr.elems, fr.idx, acc));
+    }.acc
+  }
+}
+
+/// Helper `read_tuple_path` synced from Rust implementation.
+read_tuple_path(root: ProofVal, path: [int]) -> ProofVal {
+  loop i {
+    initial .leaf: ProofVal = root;
+    while i < path.len;
+    idx = get_int(path, i, 0);
+    leaf' = match leaf { #tuple(xs) -> xs[idx] else #outOfBounds -> default_proof_val(), other -> other };
+  }.leaf
+}
+
+/// Helper `collect_tuple_leaves` synced from Rust implementation.
+collect_tuple_leaves(elem_doms: [BinderDomain], elems: [ProofVal]) -> [TupleLeaf] {
+  def_w = TupleWork(path: [], dom: #bdBool, val: default_proof_val());
+  init_work = loop k {
+    initial .w: [TupleWork] = [];
+    while k < elems.len;
+    idx = elems.len - 1 - k;
+    d: BinderDomain = elem_doms[idx] else #outOfBounds -> #bdBool;
+    v: ProofVal = elems[idx] else #outOfBounds -> default_proof_val();
+    w' = w.push(TupleWork(path: [idx], dom: d, val: v));
+  }.w;
+  loop {
+    initial work: [TupleWork] = init_work;
+    initial .paths: [TupleLeaf] = [];
+    while work.len > 0;
+    empty_w: [TupleWork] = [];
+    (w_rest, top) = work.pop() else #empty -> (empty_w, def_w);
+    match top.dom {
+      #bdTuple(sub_doms) -> match top.val {
+        #tuple(sub_vals) -> if sub_doms.len == sub_vals.len {
+          base_path: [int] = top.path;
+          work' = loop k {
+            initial .w = w_rest;
+            while k < sub_vals.len;
+            j = sub_vals.len - 1 - k;
+            sd: BinderDomain = sub_doms[j] else #outOfBounds -> #bdBool;
+            sv: ProofVal = sub_vals[j] else #outOfBounds -> default_proof_val();
+            w' = w.push(TupleWork(path: base_path.push(j), dom: sd, val: sv));
+          }.w;
+        } else {
+          paths' = paths.push(TupleLeaf(path: top.path, dom: top.dom));
+          work' = w_rest;
+        },
+        _ -> {
+          paths' = paths.push(TupleLeaf(path: top.path, dom: top.dom));
+          work' = w_rest;
+        },
+      },
+      _ -> {
+        paths' = paths.push(TupleLeaf(path: top.path, dom: top.dom));
+        work' = w_rest;
+      },
+    };
+  }.paths
 }

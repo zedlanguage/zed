@@ -23,6 +23,8 @@ import opt.egraph.rules.{
   pls_contains,
 };
 
+import verify.egraph_verify.term.{max_cert_chain_len};
+
 import verify.egraph_verify.types.{
   EGraphCert,
   TraceOrderPreservationWitness,
@@ -37,8 +39,6 @@ import verify.trace_order_error.{TraceOrderError};
 import verify.trace_order_types.{TraceOrderCert};
 
 import zir.ir.{ZirModule};
-
-// --- Emission Config, Trace Context & Structured Errors ---
 
 /// Maps `ProofLawSet` capability flags to a `CertLawFlags` bitmask (`0..=15`).
 ///
@@ -71,6 +71,7 @@ struct CertEmitConfig {
   var_sort_vals: [int],
   max_steps: int,
   max_terms: int,
+  max_chain_len: int,
 }
 
 /// Returns the default [CertEmitConfig] (`EXACT_DEFAULT`, `500_000` steps, `250_000` terms).
@@ -81,6 +82,7 @@ cert_emit_config_default() -> CertEmitConfig = CertEmitConfig(
   var_sort_vals: [],
   max_steps: cert_max_steps(),
   max_terms: cert_max_terms(),
+  max_chain_len: max_cert_chain_len(),
 );
 
 /// Constructs a [CertEmitConfig] from a `ProofLawSet`.

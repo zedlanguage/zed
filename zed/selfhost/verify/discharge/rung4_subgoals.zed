@@ -236,8 +236,9 @@ build_validated_induction_subgoals(ctx: IndCtx, hint: InductionHint) -> OptIndSu
   #ihStructural(s) -> build_structural_subgoals(ctx, s.var, s.base_val, s.step_expr),
   #ihParkFixpoint(p) -> build_reach_subgoals(ctx, p.state_var, p.reach, p.bottom, p.step_expr, #sgNone),
   #ihHoareLoop(h) -> {
-    g = if h.is_until then negate_cond(h.guard) else h.guard;
-    build_reach_subgoals(ctx, h.state_var, h.reach, h.init_expr, h.step_expr, #sgSome(g))
+    // `while` is pre-tested (`(p && guard) => p(step)`); `until` is post-tested (`p => p(step)`).
+    step_guard: OptStepGuard = if h.is_until then #sgNone else #sgSome(h.guard);
+    build_reach_subgoals(ctx, h.state_var, h.reach, h.init_expr, h.step_expr, step_guard)
   },
   #ihFunctional(f) -> build_functional_subgoals(ctx, f.var, f.base_cond, f.rec_arg),
 };

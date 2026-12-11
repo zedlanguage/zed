@@ -321,56 +321,55 @@ fr_drop_duplicates_i(keys: Vec(int), valid: Vec(int)) -> Vec(int) {
 }
 
 fr_nlargest_indices(keys: Vec(int), valid: Vec(int), k: int) -> Vec(int) {
-    local perm = fr_sort_values_2k(keys, valid, keys, valid, false, false, false);
-    loop i {
-        initial out: Vec(int) = [];
-        while i < perm.len && out.len < k;
-        local idx = fr_gi(perm, i, 0);
-        out' = if fr_gi(valid, idx, 0) != 0 { out.push(idx) } else { out };
-    }.out
+    if keys.len == 0 || valid.len != keys.len || k <= 0 { [] } else {
+        local perm = fr_sort_values_2k(keys, valid, keys, valid, false, false, false);
+        loop i {
+            initial out: Vec(int) = [];
+            while i < perm.len && out.len < k;
+            local idx = fr_gi(perm, i, 0);
+            out' = if fr_gi(valid, idx, 0) != 0 { out.push(idx) } else { out };
+        }.out
+    }
 }
 
 fr_nsmallest_indices(keys: Vec(int), valid: Vec(int), k: int) -> Vec(int) {
-    local perm = fr_sort_values_2k(keys, valid, keys, valid, true, true, false);
-    loop i {
-        initial out: Vec(int) = [];
-        while i < perm.len && out.len < k;
-        local idx = fr_gi(perm, i, 0);
-        out' = if fr_gi(valid, idx, 0) != 0 { out.push(idx) } else { out };
-    }.out
+    if keys.len == 0 || valid.len != keys.len || k <= 0 { [] } else {
+        local perm = fr_sort_values_2k(keys, valid, keys, valid, true, true, false);
+        loop i {
+            initial out: Vec(int) = [];
+            while i < perm.len && out.len < k;
+            local idx = fr_gi(perm, i, 0);
+            out' = if fr_gi(valid, idx, 0) != 0 { out.push(idx) } else { out };
+        }.out
+    }
 }
 
 /// O(N log N) `value_counts`: distinct non-null values sorted by descending count (ties ascending).
 fr_value_counts_i(keys: Vec(int), valid: Vec(int)) -> FrValueCounts {
-    local perm = fr_sort_values_2k(keys, valid, keys, valid, true, true, false);
-    local runs = loop i {
-        initial vs: Vec(int) = [];
-        initial cs: Vec(int) = [];
-        while i < perm.len;
-        local idx = fr_gi(perm, i, 0);
-        if fr_gi(valid, idx, 0) == 0 {
-            vs' = vs; cs' = cs;
-        } else {
-            local v = fr_gi(keys, idx, 0);
-            local m = vs.len;
-            if m > 0 && fr_gi(vs, m - 1, 0) == v {
-                vs' = vs; cs' = fr_si(cs, m - 1, fr_gi(cs, m - 1, 0) + 1);
+    if keys.len == 0 || valid.len != keys.len { FrValueCounts(vals: [], counts: []) } else {
+        local perm = fr_sort_values_2k(keys, valid, keys, valid, true, true, false);
+        local runs = loop i {
+            initial vs: Vec(int) = []; initial cs: Vec(int) = [];
+            while i < perm.len;
+            local idx = fr_gi(perm, i, 0);
+            if fr_gi(valid, idx, 0) == 0 {
+                vs' = vs; cs' = cs;
             } else {
-                vs' = vs.push(v); cs' = cs.push(1);
-            }
+                local v = fr_gi(keys, idx, 0); local m = vs.len;
+                if m > 0 && fr_gi(vs, m - 1, 0) == v { vs' = vs; cs' = fr_si(cs, m - 1, fr_gi(cs, m - 1, 0) + 1); }
+                else { vs' = vs.push(v); cs' = cs.push(1); }
+            };
         };
-    };
-    local ones = fr_fill_i(runs.vs.len, 1);
-    local ord = fr_sort_values_2k(runs.cs, ones, runs.vs, ones, false, true, false);
-    local out = loop i {
-        initial ov: Vec(int) = [];
-        initial oc: Vec(int) = [];
-        while i < ord.len;
-        local j = fr_gi(ord, i, 0);
-        ov' = ov.push(fr_gi(runs.vs, j, 0));
-        oc' = oc.push(fr_gi(runs.cs, j, 0));
-    };
-    FrValueCounts(vals: out.ov, counts: out.oc)
+        local ones = fr_fill_i(runs.vs.len, 1);
+        local ord = fr_sort_values_2k(runs.cs, ones, runs.vs, ones, false, true, false);
+        local out = loop i {
+            initial ov: Vec(int) = []; initial oc: Vec(int) = [];
+            while i < ord.len;
+            local j = fr_gi(ord, i, 0);
+            ov' = ov.push(fr_gi(runs.vs, j, 0)); oc' = oc.push(fr_gi(runs.cs, j, 0));
+        };
+        FrValueCounts(vals: out.ov, counts: out.oc)
+    }
 }
 
 local fr_q_at(srt: Vec(f64), num: int) -> f64 {
@@ -403,7 +402,7 @@ fr_describe_f(fv: Vec(f64), valid: Vec(int)) -> FrDescribe {
             while i < n;
             local x = fr_gf(clean, i, 0.0);
             local t = sum + x;
-            comp' = comp + (if fr_abs_f(sum) >= fr_abs_f(x) { (sum - t) + x } else { (x - t) + sum });
+            comp' = comp + (if (t - t) != 0.0 { 0.0 } else if fr_abs_f(sum) >= fr_abs_f(x) { (sum - t) + x } else { (x - t) + sum });
             sum' = t;
         };
         local mn = (s.sum + s.comp) / fr_int_to_f64(n);
@@ -413,7 +412,7 @@ fr_describe_f(fv: Vec(f64), valid: Vec(int)) -> FrDescribe {
             local d = fr_gf(clean, i, 0.0) - mn;
             local x = d * d;
             local t = sum + x;
-            comp' = comp + (if fr_abs_f(sum) >= fr_abs_f(x) { (sum - t) + x } else { (x - t) + sum });
+            comp' = comp + (if (t - t) != 0.0 { 0.0 } else if fr_abs_f(sum) >= fr_abs_f(x) { (sum - t) + x } else { (x - t) + sum });
             sum' = t;
         };
         local sd = if n > 1 { fr_sqrt_f64((ss.sum + ss.comp) / fr_int_to_f64(n - 1)) } else { 0.0 };

@@ -153,6 +153,7 @@ oz_verify_bilinear_form(
   if dim_l < 1
     || dim_l > 4
     || rank < 1
+    || rank > 16
     || scale < 1
     || u_flat.len != dim_l * rank
     || v_flat.len != dim_l * rank
@@ -282,9 +283,12 @@ oz_verify_table_cert(
     match oz_sku_accum_bits(sku_id, alpha_id) {
       #targetBlocker -> #targetBlocker,
       acc_bits -> {
+        max_m_cnt = if alpha_id == 4 then 24 else 16;
         bad_shape = moduli.len < 1
+          || moduli.len > max_m_cnt
           || garner_invs.len != moduli.len
           || k_max < 1
+          || k_max > oz_kmax_for(alpha_id)
           || retention_bits < 1
           || scale < 1;
         if bad_shape { #invalidTableShape } else if dim_l < oz_limbs_for(alpha_id) {

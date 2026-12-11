@@ -44,7 +44,9 @@ ct_eq_bytes(a: [int], b: [int]) -> int {
             while i < a.len();
             local av = a[i] else #outOfBounds -> 0;
             local bv = b[i] else #outOfBounds -> 0;
-            diff' = bitOr(diff, bitXor(bitAnd(av, 0xFF), bitAnd(bv, 0xFF)));
+            local lo = bitXor(bitAnd(av, 0xFFFF_FFFF), bitAnd(bv, 0xFFFF_FFFF));
+            local hi = bitXor(bitAnd(shr(av, 32), 0xFFFF_FFFF), bitAnd(shr(bv, 32), 0xFFFF_FFFF));
+            diff' = bitOr(diff, bitOr(lo, hi));
         };
         ct_is_zero_u32(lp.diff)
     }

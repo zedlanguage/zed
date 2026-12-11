@@ -40,7 +40,7 @@ t ::= b                             // base: int, rat, f16, bf16, f32, f64, bool
     | N(a1, ..., an)                // named type application (empty args omitted when arity 0)
     | Set(t)                        // self-map set (`t ->? t` with `v == k`)
     | _                             // top type (every value)
-    | ?                             // typed hole (prints narrowest derived type in repair menu)
+    | ?                             // typed hole (`E_TYPED_HOLE`; `zedc query --holes --json [--dot-assign]`)
     | #_ | (..) | {..}              // universal atom; universal tuple; universal struct
     | t for X in t1 | ... | tn      // carrier-bounded polymorphic type variable
 ```

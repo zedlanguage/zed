@@ -1,4 +1,4 @@
-//! Step-by-step independent equational proof replayer for [EGraphCert] in `verify.egraph_verify`.
+//! Step-by-step independent equational proof replayer for `EGraphCert` in `verify.egraph_verify`.
 //!
 //! Mirrors: crates/zed-verify/src/egraph_verify/replay.rs 1-to-1 in strictly iterative $O(|\text{cert}|)$
 //! time.
@@ -16,7 +16,13 @@ import verify.egraph_verify.eval.{
   verify_constant_fold_step,
 };
 
-import verify.egraph_verify.policy.{BoundSorts, VerifyPolicy, bound_sorts_default};
+import verify.egraph_verify.policy.{
+  BoundSorts,
+  CertPat,
+  VerifiedCustomRule,
+  VerifyPolicy,
+  bound_sorts_default,
+};
 
 import verify.egraph_verify.rules.{RuleStepArgs, verify_rule_step};
 
@@ -98,7 +104,7 @@ local check_limits_and_policy(cert: EGraphCert, policy: VerifyPolicy) -> StepChe
   }
 }
 
-/// Checks whether two [CertNode]s have the exact same operator head and arity.
+/// Checks whether two `CertNode`s have the exact same operator head and arity.
 ///
 /// ## Params
 /// - [a]: first node.
@@ -208,11 +214,32 @@ local verify_chain_step(idx: int, lhs: int, rhs: int, step_ids: [int], proved: [
   }
 }
 
-/// Verifies a single [CertStep] at index [idx].
+/// Helper `build_custom_rule_map` synced from Rust implementation.
+local build_custom_rule_map(rules: [VerifiedCustomRule]) -> Map(int, VerifiedCustomRule) {
+  empty_pat = CertPat(nodes: [], root: 0);
+  def_r = VerifiedCustomRule(
+    rule_id: -1,
+    lhs: empty_pat,
+    rhs: empty_pat,
+    safety: #crsPublicOnly,
+    guard: #crgAlways,
+    required_flag_bit: #none,
+  );
+  loop i {
+    initial .m: Map(int, VerifiedCustomRule) = Map();
+    while i < rules.len;
+    r = rules[i] else #outOfBounds -> def_r;
+    if !m.contains(r.rule_id) {
+      m' = m.set(r.rule_id, r);
+    };
+  }.m
+}
+
+/// Verifies a single `CertStep` at index [idx].
 ///
 /// ## Params
 /// - [ctx]: shared step verification context.
-/// - [policy]: caller verification policy.
+/// - [custom_rules]: pre-indexed map of caller-authorized custom rules keyed by `rule_id`.
 /// - [idx]: current step index.
 /// - [step]: proof step to check.
 /// - [proved]: previously verified step pairs `0..idx`.
@@ -221,7 +248,7 @@ local verify_chain_step(idx: int, lhs: int, rhs: int, step_ids: [int], proved: [
 /// `#ok` or `#err(EGraphVerifyError)`.
 local verify_single_step(
   ctx: StepVerifyCtx,
-  policy: VerifyPolicy,
+  custom_rules: Map(int, VerifiedCustomRule),
   idx: int,
   step: CertStep,
   proved: [ProvedPair],
@@ -235,7 +262,7 @@ local verify_single_step(
       } else { #ok },
       #cjRule(r) -> verify_rule_step(
         ctx,
-        policy,
+        custom_rules,
         RuleStepArgs(
           step_idx: idx,
           lhs: step.lhs,
@@ -269,6 +296,7 @@ local replay_cert_steps(
   ta: TermAnalysis,
   uf0: EClassUnionFind,
 ) -> #ok(ReplayOut) | #err(EGraphVerifyError) {
+  custom_map = build_custom_rule_map(policy.custom_rules);
   def_step = CertStep(lhs: 0, rhs: 0, justification: #cjReflexivity);
   st = loop idx {
     initial .uf = uf0;
@@ -290,7 +318,7 @@ local replay_cert_steps(
           },
           #some(_) -> {
             ctx = StepVerifyCtx(terms: cert.terms, ta:, uf:, flags: cert.active_flags);
-            match verify_single_step(ctx, policy, idx, step, proved) {
+            match verify_single_step(ctx, custom_map, idx, step, proved) {
               #err(e) -> {
                 err' = #err(e);
               },
@@ -354,7 +382,7 @@ local verify_endpoints(cert: EGraphCert, proved: [ProvedPair]) -> StepCheckRes {
   }
 }
 
-/// Finalizes the [EGraphVerifyReport] after steps and endpoints pass verification.
+/// Finalizes the `EGraphVerifyReport` after steps and endpoints pass verification.
 ///
 /// ## Params
 /// - [cert]: verified certificate.
@@ -421,7 +449,7 @@ verify_egraph_cert_bound(
               ),
             )
           } else {
-            uf0 = ec_uf_from_analysis(ta);
+            uf0 = ec_uf_from_analysis(cert.terms, ta);
             match replay_cert_steps(cert, policy, ta, uf0) {
               #err(e) -> #err(e),
               #ok(ro) -> match verify_endpoints(cert, ro.proved) {

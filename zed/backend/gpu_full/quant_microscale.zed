@@ -106,10 +106,13 @@ qm_e8m0_decode_f64(byte: int) -> f64 | #invalidScale {
   }
 }
 
-/// Encodes finite `f64` [x] to `fp4` E2M1 code (`0..=15`) with ties-to-even.
+/// Returns `true` strictly for IEEE negative zero (`-0.0`).
+local qm_is_neg_zero(x: f64) -> bool = x == 0.0 && 1.0 / x < 0.0;
+
+/// Encodes finite `f64` [x] to `fp4` E2M1 code (`0..=15`) with ties-to-even and `-0.0` sign preservation.
 local qm_fp4_encode(x: f64) -> int {
-  neg = x < 0.0;
-  ax = if neg then -x else x;
+  neg = x < 0.0 || qm_is_neg_zero(x);
+  ax = if x < 0.0 then -x else x;
   mc = if ax <= 0.25 { 0 } else if ax < 0.75 { 1 } else if ax <= 1.25 { 2 } else if ax < 1.75 { 3 } else if ax
     <= 2.5 { 4 } else if ax < 3.5 { 5 } else if ax <= 5.0 { 6 } else { 7 };
   if neg then 8 + mc else mc
@@ -123,9 +126,9 @@ local qm_fp4_decode(code: int[0..=15]) -> f64 {
   if neg then -mag else mag
 }
 
-/// Encodes finite `f64` [x] to `fp8` E4M3FN byte (`0..=255`, bias 7, max `±448.0`, no Inf).
+/// Encodes finite `f64` [x] to `fp8` E4M3FN byte (`0..=255`, bias 7, max `±448.0`, preserving `-0.0`).
 local qm_fp8_e4m3fn_encode(x: f64) -> int {
-  if x == 0.0 { 0 } else {
+  if x == 0.0 { if qm_is_neg_zero(x) then 128 else 0 } else {
     neg = x < 0.0;
     sbit = if neg then 128 else 0;
     ax = if neg then -x else x;
@@ -182,18 +185,22 @@ qm_mxfp4_quantize_pack(vals: [f64]) -> QmMxBlock | #invalidBlock {
   if vals.len != 32 { #invalidBlock } else {
     scan = qm_scan_block32(vals);
     if scan[1] { #invalidBlock } else {
-      raw_e = if scan[0] == 0.0 then 0 else qm_floor_log2(scan[0]) - 2;
-      ce = if raw_e < -127 then -127 else if raw_e > 127 then 127 else raw_e;
-      inv_s = qm_pow2_f64(-ce);
-      packed = loop p {
-        initial out: [int] = [];
-        while p < 16;
-        c0 = qm_fp4_encode(qm_get_f(vals, p * 2) * inv_s);
-        c1 = qm_fp4_encode(qm_get_f(vals, p * 2 + 1) * inv_s);
-        out' = out.push(c0 + shl(c1, 4));
-        out
-      };
-      QmMxBlock(kind: 0, e8m0_scale: ce + 127, packed_bytes: packed)
+      mx = scan[0];
+      e0 = if mx == 0.0 then 0 else qm_floor_log2(mx) - 2;
+      raw_e = if mx > 0.0 && e0 <= 127 && mx > 6.0 * qm_pow2_f64(e0) then e0 + 1 else e0;
+      if raw_e > 127 { #invalidBlock } else {
+        ce = if raw_e < -127 then -127 else raw_e;
+        inv_s = qm_pow2_f64(-ce);
+        packed = loop p {
+          initial out: [int] = [];
+          while p < 16;
+          c0 = qm_fp4_encode(qm_get_f(vals, p * 2) * inv_s);
+          c1 = qm_fp4_encode(qm_get_f(vals, p * 2 + 1) * inv_s);
+          out' = out.push(c0 + shl(c1, 4));
+          out
+        };
+        QmMxBlock(kind: 0, e8m0_scale: ce + 127, packed_bytes: packed)
+      }
     }
   }
 }
@@ -224,16 +231,20 @@ qm_mxfp8_quantize_pack(vals: [f64]) -> QmMxBlock | #invalidBlock {
   if vals.len != 32 { #invalidBlock } else {
     scan = qm_scan_block32(vals);
     if scan[1] { #invalidBlock } else {
-      raw_e = if scan[0] == 0.0 then 0 else qm_floor_log2(scan[0]) - 8;
-      ce = if raw_e < -127 then -127 else if raw_e > 127 then 127 else raw_e;
-      inv_s = qm_pow2_f64(-ce);
-      packed = loop i {
-        initial out: [int] = [];
-        while i < 32;
-        out' = out.push(qm_fp8_e4m3fn_encode(qm_get_f(vals, i) * inv_s));
-        out
-      };
-      QmMxBlock(kind: 1, e8m0_scale: ce + 127, packed_bytes: packed)
+      mx = scan[0];
+      e0 = if mx == 0.0 then 0 else qm_floor_log2(mx) - 8;
+      raw_e = if mx > 0.0 && e0 <= 127 && mx > 448.0 * qm_pow2_f64(e0) then e0 + 1 else e0;
+      if raw_e > 127 { #invalidBlock } else {
+        ce = if raw_e < -127 then -127 else raw_e;
+        inv_s = qm_pow2_f64(-ce);
+        packed = loop i {
+          initial out: [int] = [];
+          while i < 32;
+          out' = out.push(qm_fp8_e4m3fn_encode(qm_get_f(vals, i) * inv_s));
+          out
+        };
+        QmMxBlock(kind: 1, e8m0_scale: ce + 127, packed_bytes: packed)
+      }
     }
   }
 }

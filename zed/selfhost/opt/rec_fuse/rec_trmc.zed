@@ -206,10 +206,12 @@ find_cons_tail_node(
   if !dm.has || !sym_id_eq(dm.nil_tag, nil_tag) || bi_eq != base_bi { #none } else {
     g_ins = rf_node_inputs(m, gamma_node);
     g_fwds = slice_ints(g_ins, 1, g_ins.len);
-    lp = index_of_int(g_fwds, p0);
-    if lp < 0 { #none } else {
+    xs_fwd = if g_fwds.len == 0 { p0 } else {
+      lp = index_of_int(g_fwds, p0);
       rec_reg = m.regions[rec_br] else #outOfBounds -> rf_empty_region();
-      xs_fwd = get_int(rec_reg.params, lp, -1);
+      if lp >= 0 then get_int(rec_reg.params, lp, -1) else -1
+    };
+    if xs_fwd < 0 { #none } else {
       cu = extract_cons_unpack(m, idx.region_orders, rec_br, xs_fwd, call_node);
       call_ins = rf_node_inputs(m, call_node);
       if cu.has && call_ins.len > 0 && get_int(call_ins, 0, -1) == cu.tl_val { #some(cu.tl_node) } else {

@@ -24,6 +24,8 @@ import resolve.grants_caps.{
   record_resolution_callees,
 };
 
+import resolve.walk_remap.{remap_child_exprs_rev};
+
 import resolve.grants_caps_base.{
   ScanWork,
   builtin_call_capability,
@@ -375,6 +377,15 @@ step_scan_expr(ctx: ScanCtx, id: int, acc: ScanAcc) -> ScanAcc = match ast_expr(
       #exprWithout(wo) -> {
         a1 = if wo.has_args then scan_call_args(ctx, id, wo.args, a) else a;
         a1 with { work = a1.work.push(#scanExpr(wo.base)) }
+      },
+      #exprRemap(r) -> {
+        cs = remap_child_exprs_rev(r);
+        w2 = loop i {
+          initial .w = a.work;
+          while i < cs.len;
+          w' = w.push(#scanExpr(get_int(cs, i, -1)));
+        }.w;
+        a with { work = w2 }
       },
       #exprRecord(fields) -> scan_record_fields(ctx, id, fields, a),
       other -> a with { work = push_expr_children(other, a.work) },

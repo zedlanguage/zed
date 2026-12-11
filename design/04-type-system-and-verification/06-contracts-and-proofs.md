@@ -16,9 +16,10 @@ A **proposition** is a closed boolean Zed expression universally quantified over
 
 ```zed
 law addComm(a: int, b: int) = a + b == b + a;
+
 law sortIdempotent(xs: [int]) = xs.sort(asc x -> x).sort(asc x -> x) == xs.sort(asc x -> x);
-law noOverdraft(s: Account, t: Txn where t.amount > 0) =
-  (apply(s, t) else #rejected -> s).balance >= 0;
+
+law noOverdraft(s: Account, t: Txn where t.amount > 0) = (apply(s, t) else #rejected -> s).balance >= 0;
 ```
 
 *Normative rules:*
@@ -128,9 +129,9 @@ Records `Assumed(site)` beside the highest grade achieved by rungs 1–8. A waiv
 Proofs are erased compile-time values of the prelude union `Proof`, checked rule-by-rule by `zed-verify` following the LCF discipline (a bug in any tactic can never forge a `Proof`):
 
 ```zed
-// Proof variants (rungs 1..=9): #eval (rung 1 enum), #domain (rung 2 Farkas/Chvátal witness),
-// #rewrite (equational step), #chain (transitivity), #cases (exhaustive split), #induction (`ih` in `step`),
-// #use (proved law), #implies (assume hypothesis), #reflect (verified reflection), #assume (rung 9 waiver).
+// Proof variants (rungs 1..=9): #eval (rung 1 enum), #domain (rung 2 Farkas/Chvátal witness), #rewrite
+// (equational step), #chain (transitivity), #cases (exhaustive split), #induction (`ih` in `step`), #use
+// (proved law), #implies (assume hypothesis), #reflect (verified reflection), #assume (rung 9 waiver).
 type Proof = #eval
   | #domain(cert: LinearCert)
   | #rewrite(rule: LawId, at: Path, bindings: Bindings)
@@ -277,8 +278,8 @@ type Shape = #scalar(name: Utf8String, constraints: Constraints(_))
 
 struct Field { key: _, name: Utf8String, valueType: Type, default: Zir | #none, facets: [Zir] }
 
-// Note: `#positional` in `Param.kind` is an introspection atom distinguishing unnamed arrow
-// parameter slots from named slots (distinct from the retired `positional` declaration keyword).
+// Note: `#positional` in `Param.kind` is an introspection atom distinguishing unnamed arrow parameter slots
+// from named slots (distinct from the retired `positional` declaration keyword).
 struct Param { name: Utf8String | #none, kind: #positional | #named, valueType: Type, default: Zir | #none }
 ```
 

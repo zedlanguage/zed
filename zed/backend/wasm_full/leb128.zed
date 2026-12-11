@@ -114,18 +114,20 @@ decode_hex_bytes(s: Utf8String) -> [int] {
   }.out
 }
 
-/// Appends unsigned LEB128 bytes for non-negative [val] directly onto [buf].
-push_uleb_unchecked(buf: [int], val: int) -> [int] = loop t {
-  initial rem = val;
-  initial .out = buf;
-  initial done = false;
-  while !done && t < 12;
-  b7 = rem mod 128;
-  nxt = rem div 128;
-  rem' = nxt;
-  out' = out.push(if nxt == 0 then b7 else b7 + 128);
-  done' = nxt == 0;
-}.out;
+/// Appends unsigned LEB128 bytes for non-negative [val] directly onto [buf] (clamps negative to `0`).
+push_uleb_unchecked(buf: [int], val: int) -> [int] = if val <= 0 { buf.push(0) } else {
+  loop t {
+    initial rem = val;
+    initial .out = buf;
+    initial done = false;
+    while !done && t < 12;
+    b7 = rem mod 128;
+    nxt = rem div 128;
+    rem' = nxt;
+    out' = out.push(if nxt == 0 then b7 else b7 + 128);
+    done' = nxt == 0;
+  }.out
+};
 
 /// Appends signed LEB128 bytes for [val] directly onto [buf].
 push_sleb_unchecked(buf: [int], val: int) -> [int] = loop t {

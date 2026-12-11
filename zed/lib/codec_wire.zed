@@ -43,18 +43,23 @@ json_skip_ws(raw: [int], start: int) -> int {
     lp.cur
 }
 
+local cw_is_cont(b: int) -> bool = b >= 0x80 && b <= 0xBF;
+
 // RFC 3629 §4 UTF-8 validator: returns code point byte length (1..4) or -1.
 local cw_utf8_step(raw: [int], p: int, n: int) -> int {
     local b0 = if p >= 0 && p < n { raw[p] else #outOfBounds -> -1 } else { -1 };
     if b0 < 0 || b0 > 0xF4 || b0 == 0xC0 || b0 == 0xC1 || (b0 >= 0x80 && b0 < 0xC2) { -1 }
     else if b0 < 0x80 { 1 }
-    else if b0 < 0xE0 { if p + 1 < n && bitAnd(raw[p + 1] else #outOfBounds -> 0, 0xC0) == 0x80 { 2 } else { -1 } }
+    else if b0 < 0xE0 { if p + 1 < n && cw_is_cont(raw[p + 1] else #outOfBounds -> -1) { 2 } else { -1 } }
     else if b0 < 0xF0 {
-        local b1 = raw[p + 1] else #outOfBounds -> 0;
-        if p + 2 < n && bitAnd(b1, 0xC0) == 0x80 && bitAnd(raw[p + 2] else #outOfBounds -> 0, 0xC0) == 0x80 && !(b0 == 0xE0 && b1 < 0xA0) && !(b0 == 0xED && b1 >= 0xA0) { 3 } else { -1 }
+        local b1 = raw[p + 1] else #outOfBounds -> -1;
+        if p + 2 < n && cw_is_cont(b1) && cw_is_cont(raw[p + 2] else #outOfBounds -> -1)
+            && !(b0 == 0xE0 && b1 < 0xA0) && !(b0 == 0xED && b1 >= 0xA0) { 3 } else { -1 }
     } else {
-        local b1 = raw[p + 1] else #outOfBounds -> 0;
-        if p + 3 < n && bitAnd(b1, 0xC0) == 0x80 && bitAnd(raw[p + 2] else #outOfBounds -> 0, 0xC0) == 0x80 && bitAnd(raw[p + 3] else #outOfBounds -> 0, 0xC0) == 0x80 && !(b0 == 0xF0 && b1 < 0x90) && !(b0 == 0xF4 && b1 >= 0x90) { 4 } else { -1 }
+        local b1 = raw[p + 1] else #outOfBounds -> -1;
+        if p + 3 < n && cw_is_cont(b1) && cw_is_cont(raw[p + 2] else #outOfBounds -> -1)
+            && cw_is_cont(raw[p + 3] else #outOfBounds -> -1)
+            && !(b0 == 0xF0 && b1 < 0x90) && !(b0 == 0xF4 && b1 >= 0x90) { 4 } else { -1 }
     }
 }
 
@@ -253,7 +258,7 @@ json_validate_bytes(
                     if (top == 1 && b_after == 93) || (top == 2 && b_after == 125) {
                         jstep(p, mode, stack, sp, vals, peak, false, 1)
                     } else {
-                        jstep(p + 1, nm, stack, sp, vals, peak, false, 0)
+                        jstep(p_after, nm, stack, sp, vals, peak, false, 0)
                     }
                 } else if (top == 1 && b == 93) || (top == 2 && b == 125) {
                     jstep(p + 1, 1, stack, sp - 1, vals, peak, false, 0)

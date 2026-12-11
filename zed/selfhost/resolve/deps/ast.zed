@@ -10,7 +10,16 @@
 
 import resolve.deps.arr.{get_span};
 
-import resolve.deps.ast_decl.{AstArrayDim, AstDecl, AstStructLaw, AstTypeBound, AstTypeFacet, DotBindMeta};
+import resolve.deps.ast_decl.{
+  AstArrayDim,
+  AstDecl,
+  AstIfaceLaw,
+  AstInterfaceMember,
+  AstStructLaw,
+  AstTypeBound,
+  AstTypeFacet,
+  DotBindMeta,
+};
 
 import resolve.deps.ast_expr.{AstExpr};
 
@@ -76,6 +85,8 @@ struct AstArena {
   any_payload_atoms: Set(int),
   array_dims_map: Map(int, [AstArrayDim]),
   arrow_upper_map: Map(int, int),
+  expr_param_pats: Map(int, int),
+  decl_param_pats: Map(int, int),
 }
 
 /// Constructs an empty [AstArena] with [mode].
@@ -110,6 +121,8 @@ ast_arena_new(mode: SyntaxMode) -> AstArena = AstArena(
   any_payload_atoms: Set(),
   array_dims_map: Map(),
   arrow_upper_map: Map(),
+  expr_param_pats: Map(),
+  decl_param_pats: Map(),
 );
 
 /// Appends [decl] with [span] into [arena], returning `(updated_arena, decl_id)`.
@@ -291,3 +304,134 @@ ast_type_span(arena: AstArena, id: int) -> Span = get_span(arena.type_spans, id,
 /// ## Returns
 /// Recorded `Span` or synthetic span.
 ast_pat_span(arena: AstArena, id: int) -> Span = get_span(arena.pat_spans, id, span_synthetic());
+
+/// Helper `param_pat_key` synced from Rust implementation.
+local param_pat_key(owner_id: int, param_idx: int) -> int = owner_id * 65536 + param_idx;
+
+/// Helper `ast_set_expr_param_pat` synced from Rust implementation.
+ast_set_expr_param_pat(arena: AstArena, expr_id: int, param_idx: int, pat_id: int) -> AstArena = arena with {
+  expr_param_pats = arena.expr_param_pats.set(param_pat_key(expr_id, param_idx), pat_id),
+};
+
+/// Helper `ast_expr_param_pat` synced from Rust implementation.
+ast_expr_param_pat(arena: AstArena, expr_id: int, param_idx: int) -> int = arena.expr_param_pats.get(
+  param_pat_key(expr_id, param_idx),
+)
+  else #notFound -> -1;
+
+/// Helper `ast_set_decl_param_pat` synced from Rust implementation.
+ast_set_decl_param_pat(arena: AstArena, decl_id: int, param_idx: int, pat_id: int) -> AstArena = arena with {
+  decl_param_pats = arena.decl_param_pats.set(param_pat_key(decl_id, param_idx), pat_id),
+};
+
+/// Helper `ast_decl_param_pat` synced from Rust implementation.
+ast_decl_param_pat(arena: AstArena, decl_id: int, param_idx: int) -> int = arena.decl_param_pats.get(
+  param_pat_key(decl_id, param_idx),
+)
+  else #notFound -> -1;
+
+/// Helper `AstInheritedIfaceField` synced from Rust implementation.
+struct AstInheritedIfaceField { name: SymId, ty: int, span: Span }
+
+/// Helper `build_interface_member_map` synced from Rust implementation.
+local build_interface_member_map(arena: AstArena) -> Map(int, [AstInterfaceMember]) = loop i {
+  initial .mp: Map(int, [AstInterfaceMember]) = Map();
+  while i < arena.decls.len;
+  mp' = match arena.decls[i] {
+    #outOfBounds -> mp,
+    #declInterface(iface) -> mp.set(iface.name.raw, iface.members),
+    _ -> mp,
+  };
+}.mp;
+
+/// Helper `step_inherited_member` synced from Rust implementation.
+local step_inherited_member(
+  member: AstInterfaceMember,
+  imp_span: Span,
+  sk: [int],
+  sn: Set(int),
+  acc: [AstInheritedIfaceField],
+) -> ([int], Set(int), [AstInheritedIfaceField]) = match member {
+  #ifField(f) -> if !sn.contains(f.name.raw) {
+    (sk, sn.insert(f.name.raw), acc.push(AstInheritedIfaceField(name: f.name, ty: f.ty, span: imp_span)))
+  } else { (sk, sn, acc) },
+  #ifImport(sub) -> if sub.path.len == 1 {
+    (sk.push((sub.path[0] else #outOfBounds -> SymId(raw: -1)).raw), sn, acc)
+  } else { (sk, sn, acc) },
+  #ifLaw(_) -> (sk, sn, acc),
+};
+
+/// Helper `ast_interface_imported_field_bindings` synced from Rust implementation.
+ast_interface_imported_field_bindings(
+  arena: AstArena,
+  members: [AstInterfaceMember],
+) -> [AstInheritedIfaceField] {
+  seed = loop i {
+    initial .seen: Set(int) = Set();
+    initial .has_imp = false;
+    while i < members.len;
+    m = members[i]
+      else #outOfBounds -> #ifLaw(
+        AstIfaceLaw(name: SymId(raw: 0), params: [], body: -1, span: span_synthetic()),
+      );
+    seen' = match m { #ifField(f) -> seen.insert(f.name.raw), _ -> seen };
+    if match m { #ifImport(imp) -> imp.path.len == 1, _ -> false } {
+      has_imp' = true;
+    };
+  };
+  if !seed.has_imp { [] } else {
+    by_name = build_interface_member_map(arena);
+    def_m: AstInterfaceMember = #ifLaw(
+      AstIfaceLaw(name: SymId(raw: 0), params: [], body: -1, span: span_synthetic()),
+    );
+    loop i {
+      initial seen = seed.seen;
+      initial visited: Set(int) = Set();
+      initial .out: [AstInheritedIfaceField] = [];
+      while i < members.len;
+      m = members[i] else #outOfBounds -> def_m;
+      if m is #ifImport {
+        imp_opt = match m {
+          #ifImport(imp) -> if imp.path.len == 1 {
+            (true, (imp.path[0] else #outOfBounds -> SymId(raw: -1)).raw, imp.span)
+          } else { (false, -1, span_synthetic()) },
+        };
+        if imp_opt[0] {
+          tgt = imp_opt[1];
+          imp_sp = imp_opt[2];
+          walk = loop {
+            initial stk: [int] = [tgt];
+            initial .vis = visited;
+            initial .sn = seen;
+            initial .acc = out;
+            while stk.len > 0;
+            empty_s: [int] = [];
+            (rest, cur_id) = stk.pop() else #empty -> (empty_s, -1);
+            if cur_id >= 0 && !vis.contains(cur_id) {
+              vis' = vis.insert(cur_id);
+              ms: [AstInterfaceMember] = by_name.get(cur_id) else #notFound -> [];
+              step = loop k {
+                initial .sk = rest;
+                initial .s2 = sn;
+                initial .a2 = acc;
+                while k < ms.len;
+                st3 = step_inherited_member(ms[k] else #outOfBounds -> def_m, imp_sp, sk, s2, a2);
+                sk' = st3[0];
+                s2' = st3[1];
+                a2' = st3[2];
+              };
+              stk' = step.sk;
+              sn' = step.s2;
+              acc' = step.a2;
+            } else {
+              stk' = rest;
+            };
+          };
+          visited' = walk.vis;
+          seen' = walk.sn;
+          out' = walk.acc;
+        };
+      };
+    }.out
+  }
+}

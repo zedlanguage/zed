@@ -1,0 +1,345 @@
+//! Single-pass `$O(N)` WebAssembly 2.0 + SIMD128 + WasmGC + Tail-Call function-body stack & type-polymorphism
+//! verifier (`PortCaps = []`).
+
+import leb128.{decode_sleb32, decode_sleb64, get_byte, set_byte};
+
+import validate_body_ext.{
+  BodySt,
+  check_memarg,
+  fail_body,
+  mark_unr,
+  pop_ty,
+  push_ty,
+  set_pos,
+  step_gc_op,
+  step_numeric_op,
+  step_simd_op,
+  ty_compat,
+};
+
+import validate_mod_types.{
+  WasmModMeta,
+  decode_valtype_at,
+  glob_count,
+  pk_pos,
+  pk_val,
+  read_u32_pk,
+  ty_count,
+  ty_fld,
+};
+
+/// Pushes a new structured control frame (`kind`: `1=block, 2=loop, 3=if`, result type [res]) onto [st].
+local push_frame(st: BodySt, kind: int, res: int) -> BodySt = if !st.ok { st } else {
+  nd = st.fd + 1;
+  nfk = if nd < st.fk.len then set_byte(st.fk, nd, kind) else st.fk.push(kind);
+  nfr = if nd < st.fr.len then set_byte(st.fr, nd, res) else st.fr.push(res);
+  nfh = if nd < st.fh.len then set_byte(st.fh, nd, st.sp) else st.fh.push(st.sp);
+  nfu = if nd < st.fu.len then set_byte(st.fu, nd, 0) else st.fu.push(0);
+  st with { fk = nfk, fr = nfr, fh = nfh, fu = nfu, fd = nd }
+};
+
+/// Returns the branch label target type for relative label [depth] (`0..=st.fd`; `loop` takes void `64`).
+local label_ty_at(st: BodySt, depth: int) -> int {
+  tf = st.fd - depth;
+  if get_byte(st.fk, tf, 0) == 2 then 64 else get_byte(st.fr, tf, 64)
+}
+
+/// Pops callee parameter types `[p_len-1 .. 0]` and pushes callee result types for func type [ti].
+local step_call_sig(st: BodySt, ti: int, is_tail: bool, fn_ty_idx: int, m: WasmModMeta) -> BodySt {
+  if !st.ok || ti < 0 || ti >= ty_count(m) || ty_fld(m, ti, 0, -1) != 0 { fail_body(st) } else {
+    po = ty_fld(m, ti, 1, 0);
+    pl = ty_fld(m, ti, 2, 0);
+    ro = ty_fld(m, ti, 3, 0);
+    rl = ty_fld(m, ti, 4, 0);
+    s1 = loop k {
+      initial .cur = st;
+      while k < pl && cur.ok;
+      cur' = pop_ty(cur, get_byte(m.ty_pool, po + pl - 1 - k, 0), m)[0];
+    }.cur;
+    if !s1.ok { s1 } else if is_tail {
+      c_ro = ty_fld(m, fn_ty_idx, 3, 0);
+      c_rl = ty_fld(m, fn_ty_idx, 4, 0);
+      same = rl == c_rl
+        && loop k {
+          initial .eq = true;
+          while k < rl && eq;
+          if !ty_compat(get_byte(m.ty_pool, ro + k, 0), get_byte(m.ty_pool, c_ro + k, 0), m) {
+            eq' = false;
+          };
+        }.eq;
+      if same then mark_unr(s1) else fail_body(s1)
+    } else {
+      loop k {
+        initial .cur = s1;
+        while k < rl && cur.ok;
+        cur' = push_ty(cur, get_byte(m.ty_pool, ro + k, 64));
+      }.cur
+    }
+  }
+}
+
+/// Validates `br_table` (`0x0E`) depth bounds and identical label-type agreement across all targets.
+local step_br_table(bytes: [int], p: int, end: int, st: BodySt, m: WasmModMeta) -> BodySt {
+  cpk = read_u32_pk(bytes, p, end);
+  if cpk < 0 { fail_body(st) } else {
+    cnt = pk_val(cpk);
+    ts = loop k {
+      initial .cur = pk_pos(cpk);
+      initial .ok = true;
+      initial .first_lt = -1;
+      while k < cnt && ok;
+      tpk = read_u32_pk(bytes, cur, end);
+      if tpk < 0 || pk_val(tpk) > st.fd {
+        ok' = false;
+      } else {
+        lt = label_ty_at(st, pk_val(tpk));
+        if first_lt >= 0 && first_lt != lt {
+          ok' = false;
+        } else {
+          first_lt' = lt;
+          cur' = pk_pos(tpk);
+        };
+      };
+    };
+    dpk = if ts.ok then read_u32_pk(bytes, ts.cur, end) else -1;
+    if dpk < 0 || pk_val(dpk) > st.fd { fail_body(st) } else {
+      def_lt = label_ty_at(st, pk_val(dpk));
+      if ts.first_lt >= 0 && ts.first_lt != def_lt { fail_body(st) } else {
+        s1 = pop_ty(set_pos(st, pk_pos(dpk)), 127, m)[0];
+        mark_unr(pop_ty(s1, def_lt, m)[0])
+      }
+    }
+  }
+}
+
+/// Validates structured control-flow & call instructions (`0x00..=0x12`).
+local step_ctrl_op(
+  bytes: [int],
+  op: int,
+  p: int,
+  end: int,
+  st: BodySt,
+  fn_ty_idx: int,
+  m: WasmModMeta,
+) -> BodySt {
+  if op == 0 { mark_unr(set_pos(st, p)) } else if op == 1 { set_pos(st, p) } else if op == 2
+    || op == 3
+    || op == 4 {
+    bt = if p < end then get_byte(bytes, p, -1) else -1;
+    if !(bt == 64 || bt >= 123 && bt <= 127) { fail_body(st) } else {
+      s0 = if op == 4 then pop_ty(set_pos(st, p + 1), 127, m)[0] else set_pos(st, p + 1);
+      push_frame(s0, op - 1, bt)
+    }
+  } else if op == 5 {
+    if st.fd <= 0 || get_byte(st.fk, st.fd, 0) != 3 { fail_body(st) } else {
+      s1 = pop_ty(set_pos(st, p), get_byte(st.fr, st.fd, 64), m)[0];
+      if !s1.ok || s1.sp != get_byte(s1.fh, s1.fd, -1) { fail_body(s1) } else {
+        s1 with {
+          fk = set_byte(s1.fk, s1.fd, 4),
+          fu = set_byte(s1.fu, s1.fd, 0),
+          sp = get_byte(s1.fh, s1.fd, 0),
+        }
+      }
+    }
+  } else if op == 11 {
+    res = get_byte(st.fr, st.fd, 64);
+    if get_byte(st.fk, st.fd, 0) == 3 && res != 64 { fail_body(st) } else {
+      s1 = pop_ty(set_pos(st, p), res, m)[0];
+      if !s1.ok || s1.sp != get_byte(s1.fh, s1.fd, -1) { fail_body(s1) } else if s1.fd == 0 {
+        s1 with { fd = -1 }
+      } else { push_ty(s1 with { fd = s1.fd - 1 }, res) }
+    }
+  } else if op == 12 || op == 13 {
+    bpk = read_u32_pk(bytes, p, end);
+    if bpk < 0 || pk_val(bpk) > st.fd { fail_body(st) } else {
+      lt = label_ty_at(st, pk_val(bpk));
+      s0 = set_pos(st, pk_pos(bpk));
+      if op == 12 { mark_unr(pop_ty(s0, lt, m)[0]) } else {
+        s1 = pop_ty(s0, 127, m)[0];
+        push_ty(pop_ty(s1, lt, m)[0], lt)
+      }
+    }
+  } else if op == 14 { step_br_table(bytes, p, end, st, m) } else if op == 15 {
+    ro = ty_fld(m, fn_ty_idx, 3, 0);
+    rl = ty_fld(m, fn_ty_idx, 4, 0);
+    s1 = loop k {
+      initial .cur = set_pos(st, p);
+      while k < rl && cur.ok;
+      cur' = pop_ty(cur, get_byte(m.ty_pool, ro + rl - 1 - k, 0), m)[0];
+    }.cur;
+    mark_unr(s1)
+  } else if op == 16 || op == 18 {
+    fpk = read_u32_pk(bytes, p, end);
+    if fpk < 0 || pk_val(fpk) >= m.fn_ty.len { fail_body(st) } else {
+      step_call_sig(set_pos(st, pk_pos(fpk)), get_byte(m.fn_ty, pk_val(fpk), -1), op == 18, fn_ty_idx, m)
+    }
+  } else if op == 17 {
+    tpk = read_u32_pk(bytes, p, end);
+    bpk = if tpk >= 0 then read_u32_pk(bytes, pk_pos(tpk), end) else -1;
+    if bpk < 0 || pk_val(bpk) >= m.table_cnt { fail_body(st) } else {
+      step_call_sig(pop_ty(set_pos(st, pk_pos(bpk)), 127, m)[0], pk_val(tpk), false, fn_ty_idx, m)
+    }
+  } else { fail_body(st) }
+}
+
+/// Returns `(max_align, val_type, is_store)` for Wasm linear memory load/store opcodes (`0x28..=0x3E`).
+local mem_op_info(op: int) -> (int, int, bool) {
+  if op == 40 { (2, 127, false) } else if op == 41 { (3, 126, false) } else if op == 42 {
+    (2, 125, false)
+  } else if op == 43 { (3, 124, false) } else if op == 44 || op == 45 { (0, 127, false) } else if op == 46
+    || op == 47 { (1, 127, false) } else if op == 48 || op == 49 { (0, 126, false) } else if op == 50
+    || op == 51 { (1, 126, false) } else if op == 52 || op == 53 { (2, 126, false) } else if op == 54 {
+    (2, 127, true)
+  } else if op == 55 { (3, 126, true) } else if op == 56 { (2, 125, true) } else if op == 57 {
+    (3, 124, true)
+  } else if op == 58 { (0, 127, true) } else if op == 59 { (1, 127, true) } else if op == 60 {
+    (0, 126, true)
+  } else if op == 61 { (1, 126, true) } else { (2, 126, true) }
+}
+
+/// Validates parametric, local/global, memory, and constant instructions (`0x1A..=0x44`).
+local step_var_mem_const(
+  bytes: [int],
+  op: int,
+  p: int,
+  end: int,
+  st: BodySt,
+  locals: [int],
+  m: WasmModMeta,
+) -> BodySt {
+  if op == 26 { pop_ty(set_pos(st, p), 0, m)[0] } else if op == 27 {
+    s1 = pop_ty(set_pos(st, p), 127, m)[0];
+    (s2, t2) = pop_ty(s1, 0, m);
+    (s3, t1) = pop_ty(s2, 0, m);
+    if !s3.ok || !ty_compat(t1, t2, m) && !ty_compat(t2, t1, m) { fail_body(s3) } else {
+      push_ty(s3, if t1 == 0 then t2 else t1)
+    }
+  } else if op >= 32 && op <= 34 {
+    lpk = read_u32_pk(bytes, p, end);
+    if lpk < 0 || pk_val(lpk) >= locals.len { fail_body(st) } else {
+      lt = get_byte(locals, pk_val(lpk), 0);
+      s0 = set_pos(st, pk_pos(lpk));
+      if op == 32 { push_ty(s0, lt) } else if op == 33 { pop_ty(s0, lt, m)[0] } else {
+        push_ty(pop_ty(s0, lt, m)[0], lt)
+      }
+    }
+  } else if op == 35 || op == 36 {
+    gpk = read_u32_pk(bytes, p, end);
+    if gpk < 0 || pk_val(gpk) >= glob_count(m) { fail_body(st) } else {
+      gi = pk_val(gpk);
+      gt = get_byte(m.globs, gi * 2, 0);
+      s0 = set_pos(st, pk_pos(gpk));
+      if op == 35 { push_ty(s0, gt) } else if get_byte(m.globs, gi * 2 + 1, 0) != 1 { fail_body(s0) } else {
+        pop_ty(s0, gt, m)[0]
+      }
+    }
+  } else if op >= 40 && op <= 62 {
+    (ma, vt, is_st) = mem_op_info(op);
+    np = check_memarg(bytes, p, end, ma, m);
+    if np < 0 { fail_body(st) } else if is_st { pop_ty(pop_ty(set_pos(st, np), vt, m)[0], 127, m)[0] } else {
+      push_ty(pop_ty(set_pos(st, np), 127, m)[0], vt)
+    }
+  } else if op == 63 || op == 64 {
+    if p >= end || get_byte(bytes, p, -1) != 0 || m.mem_cnt == 0 { fail_body(st) } else if op == 63 {
+      push_ty(set_pos(st, p + 1), 127)
+    } else { push_ty(pop_ty(set_pos(st, p + 1), 127, m)[0], 127) }
+  } else if op == 65 {
+    match decode_sleb32(bytes, p) {
+      #lebDecodeError -> fail_body(st),
+      d -> if d.next_pos > end then fail_body(st) else push_ty(set_pos(st, d.next_pos), 127),
+    }
+  } else if op == 66 {
+    match decode_sleb64(bytes, p) {
+      #lebDecodeError -> fail_body(st),
+      d -> if d.next_pos > end then fail_body(st) else push_ty(set_pos(st, d.next_pos), 126),
+    }
+  } else if op == 67 { if p + 4 > end then fail_body(st) else push_ty(set_pos(st, p + 4), 125) } else if op
+    == 68 { if p + 8 > end then fail_body(st) else push_ty(set_pos(st, p + 8), 124) } else { fail_body(st) }
+}
+
+/// Decodes function parameters + declared local groups into a dense `locals` type array.
+local build_func_locals(bytes: [int], pos: int, end: int, fn_ty_idx: int, m: WasmModMeta) -> ([int], int) {
+  po = ty_fld(m, fn_ty_idx, 1, 0);
+  pl = ty_fld(m, fn_ty_idx, 2, 0);
+  p_init = loop k {
+    initial .out: [int] = [];
+    while k < pl;
+    out' = out.push(get_byte(m.ty_pool, po + k, 0));
+  }.out;
+  dpk = read_u32_pk(bytes, pos, end);
+  if dpk < 0 { ([], -1) } else {
+    dc = pk_val(dpk);
+    st = loop g {
+      initial .cur = pk_pos(dpk);
+      initial .locs = p_init;
+      initial .ok = true;
+      while g < dc && ok;
+      lpk = read_u32_pk(bytes, cur, end);
+      if lpk < 0 {
+        ok' = false;
+      } else {
+        lc = pk_val(lpk);
+        (lt, np) = decode_valtype_at(bytes, pk_pos(lpk), end, false);
+        gc_ok = lt >= 0 || -(lt + 1) < ty_count(m);
+        if np < 0 || !gc_ok || locs.len + lc > 65536 {
+          ok' = false;
+        } else {
+          locs' = loop r {
+            initial .lo = locs;
+            while r < lc;
+            lo' = lo.push(lt);
+          }.lo;
+          cur' = np;
+        };
+      };
+    };
+    if st.ok then (st.locs, st.cur) else ([], -1)
+  }
+}
+
+/// Validates a single function body in `[body_start..body_end)` for signature type [fn_ty_idx].
+local verify_one_body(bytes: [int], body_start: int, body_end: int, fn_ty_idx: int, m: WasmModMeta) -> bool {
+  (locals, code_p) = build_func_locals(bytes, body_start, body_end, fn_ty_idx, m);
+  rl = ty_fld(m, fn_ty_idx, 4, 0);
+  if code_p < 0 || rl > 1 { false } else {
+    fn_res = if rl == 0 then 64 else get_byte(m.ty_pool, ty_fld(m, fn_ty_idx, 3, 0), 64);
+    st0 = BodySt(ok: true, pos: code_p, stk: [], sp: 0, fk: [0], fr: [fn_res], fh: [0], fu: [0], fd: 0);
+    fin = loop {
+      initial .st = st0;
+      while st.ok && st.pos < body_end && st.fd >= 0;
+      op = get_byte(bytes, st.pos, -1);
+      p = st.pos + 1;
+      st' = if op >= 0 && op <= 18 { step_ctrl_op(bytes, op, p, body_end, st, fn_ty_idx, m) } else if op >= 26
+        && op <= 68 { step_var_mem_const(bytes, op, p, body_end, st, locals, m) } else if op >= 69
+        && op <= 196 { step_numeric_op(set_pos(st, p), op, m) } else if op == 251 {
+        step_gc_op(bytes, p, body_end, st, m)
+      } else if op == 253 { step_simd_op(bytes, p, body_end, st, m) } else { fail_body(st) };
+    }.st;
+    fin.ok && fin.fd == -1 && fin.pos == body_end
+  }
+}
+
+/// Validates every function body in the Code section of [bytes] against parsed metadata [m] in `$O(N)`.
+verify_all_code_bodies(bytes: [int], m: WasmModMeta) -> bool = if m.code_cnt == 0 {
+  true
+} else if m.code_start < 0 || m.code_end < m.code_start { false } else {
+  st = loop f {
+    initial .cur = m.code_start;
+    initial .ok = true;
+    while f < m.code_cnt && ok;
+    bpk = read_u32_pk(bytes, cur, m.code_end);
+    if bpk < 0 {
+      ok' = false;
+    } else {
+      b0 = pk_pos(bpk);
+      b_end = b0 + pk_val(bpk);
+      ty_idx = get_byte(m.fn_ty, m.imp_fn_cnt + f, -1);
+      if b_end > m.code_end || ty_idx < 0 || !verify_one_body(bytes, b0, b_end, ty_idx, m) {
+        ok' = false;
+      } else {
+        cur' = b_end;
+      };
+    };
+  };
+  st.ok && st.cur == m.code_end
+};

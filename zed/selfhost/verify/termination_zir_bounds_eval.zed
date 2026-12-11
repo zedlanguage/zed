@@ -54,7 +54,7 @@ struct ParamBoundsPair { lbs: IntMap, ubs: IntMap }
 /// - [param]: parameter index.
 ///
 /// ## Returns
-/// [OptIntVal] carrying the bound, or `has: false`.
+/// `OptIntVal` carrying the bound, or `has: false`.
 mp_bound_get(entries: [MemberParamBound], member: int, param: int) -> OptIntVal {
   def_e = MemberParamBound(member: -1, param: -1, bound: 0);
   st = loop i {
@@ -117,14 +117,14 @@ mp_bound_remove(entries: [MemberParamBound], member: int, param: int) -> [Member
   }.out
 }
 
-/// Removes [key] from an [IntMap] [m] if present.
+/// Removes [key] from an `IntMap` [m] if present.
 ///
 /// ## Params
 /// - [m]: integer map.
 /// - [key]: key to remove.
 ///
 /// ## Returns
-/// Filtered [IntMap] without [key].
+/// Filtered `IntMap` without [key].
 int_map_remove(m: IntMap, key: int) -> IntMap {
   loop i {
     initial .out = int_map_new();
@@ -231,20 +231,33 @@ caller_param_bounds(
       };
     };
   };
-  // Tighten boundary-endpoint disequalities (`x != lo => x >= lo + 1`, `x != hi => x <= hi - 1`).
-  n_st = loop i {
+  // Tighten boundary-endpoint disequalities to fixpoint (`x != lo => x >= lo + 1`, `x != hi => x <= hi - 1`).
+  n_st = loop {
     initial .lbs = g_st.lbs;
     initial .ubs = g_st.ubs;
-    while i < raw_neq_guards.len;
-    vt = raw_neq_guards[i] else #outOfBounds -> def_vt;
-    lo_eq = match int_map_get(lbs, vt.var) { #notFound -> false, v -> v == vt.target };
-    if lo_eq {
-      lbs' = tighten_lb(lbs, vt.var, vt.target + 1);
+    initial changed = true;
+    while changed;
+    sw = loop i {
+      initial .cur_l = lbs;
+      initial .cur_u = ubs;
+      initial .ch = false;
+      while i < raw_neq_guards.len;
+      vt = raw_neq_guards[i] else #outOfBounds -> def_vt;
+      lo_eq = match int_map_get(cur_l, vt.var) { #notFound -> false, v -> v == vt.target };
+      if lo_eq {
+        cur_l' = tighten_lb(cur_l, vt.var, vt.target + 1);
+      };
+      hi_eq = match int_map_get(cur_u, vt.var) { #notFound -> false, v -> v == vt.target };
+      if hi_eq {
+        cur_u' = tighten_ub(cur_u, vt.var, vt.target - 1);
+      };
+      if lo_eq || hi_eq {
+        ch' = true;
+      };
     };
-    hi_eq = match int_map_get(ubs, vt.var) { #notFound -> false, v -> v == vt.target };
-    if hi_eq {
-      ubs' = tighten_ub(ubs, vt.var, vt.target - 1);
-    };
+    lbs' = sw.cur_l;
+    ubs' = sw.cur_u;
+    changed' = sw.ch;
   };
   ParamBoundsPair(lbs: n_st.lbs, ubs: n_st.ubs)
 }
@@ -260,7 +273,7 @@ caller_param_bounds(
 /// - [cand_ret_lo]: surviving intra-SCC return lower bounds.
 ///
 /// ## Returns
-/// [OptIntVal] with proved lower bound, or `has: false`.
+/// `OptIntVal` with proved lower bound, or `has: false`.
 eval_arg_lb(arg: FlatArg, lbs: IntMap, ubs: IntMap, cand_ret_lo: IntMap) -> OptIntVal {
   none_iv = OptIntVal(has: false, val: 0);
   match arg {
@@ -311,7 +324,7 @@ eval_arg_lb(arg: FlatArg, lbs: IntMap, ubs: IntMap, cand_ret_lo: IntMap) -> OptI
 /// - [ubs]: caller parameter upper bounds.
 ///
 /// ## Returns
-/// [OptIntVal] with proved upper bound, or `has: false`.
+/// `OptIntVal` with proved upper bound, or `has: false`.
 eval_arg_ub(arg: FlatArg, lbs: IntMap, ubs: IntMap) -> OptIntVal {
   none_iv = OptIntVal(has: false, val: 0);
   match arg {
@@ -359,7 +372,7 @@ eval_arg_ub(arg: FlatArg, lbs: IntMap, ubs: IntMap) -> OptIntVal {
 /// - [cand_hi]: surviving `(member, param) -> hi` bounds.
 ///
 /// ## Returns
-/// Updated [ZirCallSite] with `.guards` populated.
+/// Updated `ZirCallSite` with `.guards` populated.
 materialize_site_guards(
   u: int,
   site: ZirCallSite,

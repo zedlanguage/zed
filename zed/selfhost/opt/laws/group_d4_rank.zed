@@ -129,7 +129,8 @@ local match_reverse_sort_pair(
   flags: int,
   sp: Span,
 ) -> (bool, int, [int]) {
-  rev_ok = bitAnd(flags, sort_flag_reverse_only()) != 0 && bitAnd(flags, sort_flag_has_key_fn()) == 0;
+  rev_ok = bitAnd(flags, sort_flag_reverse_only()) != 0
+    && bitAnd(flags, sort_flag_has_key_fn() + sort_flag_elide_noop()) == 0;
   inner = if rev_ok then idx_producer(idx, get_int(inputs, 0, -1)) else -1;
   if inner < 0 || batch_is_dead(batch, inner) || !node_is_prim(m, inner, #seqSort) { (false, -1, []) } else {
     match input_const_i64(m, idx, inner, 1) {
@@ -137,7 +138,7 @@ local match_reverse_sort_pair(
       #some(i_flags) -> {
         i_in = node_inputs_arr(m, inner);
         ok = bitAnd(i_flags, sort_flag_reverse_only()) != 0
-          && bitAnd(i_flags, sort_flag_has_key_fn()) == 0
+          && bitAnd(i_flags, sort_flag_has_key_fn() + sort_flag_elide_noop()) == 0
           && same_concrete_carrier(m, out_v, get_int(i_in, 0, -1))
           && debug_filter_allows(#rankPassBijection, [node_span(m, inner), sp], config);
         (ok, inner, i_in)

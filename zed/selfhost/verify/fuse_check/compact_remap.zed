@@ -25,6 +25,19 @@ import zir.ir_ops.{ElseArm, IdSpan, NodeKind};
 
 import zir.keypath.{KeyPath, KeyStep, ValueKeyPath};
 
+import zir.patch.{
+  DynamicPatchSpec,
+  PatchPlan,
+  SplicePlan,
+  patch_domain_prune_all,
+  patch_plan_make,
+  splice_plan_empty,
+};
+
+import span.types.{span_synthetic};
+
+import hash.digest.{digest_zero};
+
 /// Pre-to-post dense arena ID mappings computed in Pass 1 of compaction.
 ///
 /// Uses `-1` for unreachable/dropped entries.
@@ -36,18 +49,18 @@ import zir.keypath.{KeyPath, KeyStep, ValueKeyPath};
 /// - [reachable_regions]: BFS-ordered live `old RegionId` list.
 struct CompactMaps { region_map: [int], node_map: [int], value_map: [int], reachable_regions: [int] }
 
-/// Pair returning updated output [ZirModule] and remapped [NodeKind].
+/// Pair returning updated output `ZirModule` and remapped `NodeKind`.
 ///
 /// ## Fields
-/// - [out]: Extended output [ZirModule] (pools appended).
-/// - [kind]: Remapped [NodeKind].
+/// - [out]: Extended output `ZirModule` (pools appended).
+/// - [kind]: Remapped `NodeKind`.
 struct RemapKindOut { out: ZirModule, kind: NodeKind }
 
-/// Pair returning updated output [ZirModule] and remapped region-pool [IdSpan].
+/// Pair returning updated output `ZirModule` and remapped region-pool `IdSpan`.
 ///
 /// ## Fields
-/// - [out]: Extended output [ZirModule].
-/// - [span]: New [IdSpan] inside `out.region_pool`.
+/// - [out]: Extended output `ZirModule`.
+/// - [span]: New `IdSpan` inside `out.region_pool`.
 struct RemapSpanOut { out: ZirModule, span: IdSpan }
 
 /// Remaps a `RegionId` through `maps.region_map`, keeping [r] if unmapped.
@@ -68,11 +81,11 @@ compact_map_reg_id(maps: CompactMaps, r: int) -> int {
 /// Mirrors `compact::remap_edge_fact`.
 ///
 /// ## Params
-/// - [fact]: Original [EdgeFact].
+/// - [fact]: Original `EdgeFact`.
 /// - [region_map]: Dense `old -> new` region map.
 ///
 /// ## Returns
-/// Updated [EdgeFact].
+/// Updated `EdgeFact`.
 remap_edge_fact(fact: EdgeFact, region_map: [int]) -> EdgeFact = match fact.alias {
   #region(old_r) -> {
     nr = get_int(region_map, old_r, -1);
@@ -92,13 +105,13 @@ remap_edge_fact(fact: EdgeFact, region_map: [int]) -> EdgeFact = match fact.alia
 /// Remaps a slice of region IDs from `m.region_pool` into `out.region_pool`.
 ///
 /// ## Params
-/// - [m]: Source [ZirModule].
-/// - [branches]: Source pool [IdSpan].
+/// - [m]: Source `ZirModule`.
+/// - [branches]: Source pool `IdSpan`.
 /// - [maps]: Computed [CompactMaps].
-/// - [out]: Output [ZirModule].
+/// - [out]: Output `ZirModule`.
 ///
 /// ## Returns
-/// [RemapSpanOut] with updated [ZirModule] and new pool [IdSpan].
+/// [RemapSpanOut] with updated `ZirModule` and new pool `IdSpan`.
 local remap_region_span(m: ZirModule, branches: IdSpan, maps: CompactMaps, out: ZirModule) -> RemapSpanOut {
   brs = gamma_brs(m, branches);
   start = out.region_pool.len;
@@ -118,13 +131,13 @@ local remap_region_span(m: ZirModule, branches: IdSpan, maps: CompactMaps, out: 
 /// Mirrors `compact::remap_node_kind` and also remaps `#parFork` and `#dagSchedule`.
 ///
 /// ## Params
-/// - [m]: Source [ZirModule].
-/// - [kind]: Original [NodeKind].
+/// - [m]: Source `ZirModule`.
+/// - [kind]: Original `NodeKind`.
 /// - [maps]: Computed [CompactMaps].
-/// - [out]: Output [ZirModule].
+/// - [out]: Output `ZirModule`.
 ///
 /// ## Returns
-/// [RemapKindOut] carrying updated [ZirModule] and remapped [NodeKind].
+/// [RemapKindOut] carrying updated `ZirModule` and remapped `NodeKind`.
 remap_node_kind(
   m: ZirModule,
   kind: NodeKind,
@@ -176,7 +189,7 @@ remap_node_kind(
 /// Mirrors the `map_live` closure of `compact::remap_metadata`.
 ///
 /// ## Params
-/// - [batch]: Flattened [EditBatch].
+/// - [batch]: Flattened `EditBatch`.
 /// - [maps]: Computed [CompactMaps].
 /// - [v]: Old `ValueId`.
 ///
@@ -190,15 +203,15 @@ local map_live(batch: EditBatch, maps: CompactMaps, v: int) -> #some(int) | #non
   if mapped >= 0 then #some(mapped) else #none
 }
 
-/// Remaps one [ValueKeyPath] into compacted value coordinates.
+/// Remaps one `ValueKeyPath` into compacted value coordinates.
 ///
 /// The annotated value maps through `maps.value_map` directly; the source and every `#dynamicKey` step map
 /// through [map_live]. Any dropped dependency drops the whole keypath.
 ///
 /// ## Params
-/// - [batch]: Flattened [EditBatch].
+/// - [batch]: Flattened `EditBatch`.
 /// - [maps]: Computed [CompactMaps].
-/// - [kp]: Source [ValueKeyPath].
+/// - [kp]: Source `ValueKeyPath`.
 ///
 /// ## Returns
 /// `#some(remapped keypath)` or `#none` when it does not survive.
@@ -248,19 +261,114 @@ local remap_one_keypath(batch: EditBatch, maps: CompactMaps, kp: ValueKeyPath) -
   }
 }
 
-/// Remaps surviving `NodeRemapInfo` and [ValueKeyPath] metadata into [out].
+/// Helper `remap_dynamic_spec_opt` synced from Rust implementation.
+local remap_dynamic_spec_opt(batch: EditBatch, maps: CompactMaps, spec: DynamicPatchSpec) -> #some(
+  DynamicPatchSpec,
+)
+  | #none = match map_live(batch, maps, spec.delta_src) {
+  #none -> #none,
+  #some(delta_src) -> {
+    (b_edge, p_edge): (#none | #some(int), #none | #some(int)) = match spec.base_version_edge {
+      #none -> (#none, #none),
+      #some(b) -> match spec.post_version_edge {
+        #none -> (#none, #none),
+        #some(p) -> match map_live(batch, maps, b) {
+          #none -> (#none, #none),
+          #some(nb) -> match map_live(batch, maps, p) {
+            #none -> (#none, #none),
+            #some(np) -> if nb != np && nb != delta_src && np != delta_src { (#some(nb), #some(np)) } else {
+              (#none, #none)
+            },
+          },
+        },
+      },
+    };
+    #some(spec with { delta_src = delta_src, base_version_edge = b_edge, post_version_edge = p_edge })
+  },
+};
+
+/// Helper `push_remapped_patch` synced from Rust implementation.
+local push_remapped_patch(
+  acc: [PatchPlan],
+  pl: PatchPlan,
+  batch: EditBatch,
+  maps: CompactMaps,
+) -> [PatchPlan] = match pl.dynamic_delta {
+  #none -> acc.push(pl),
+  #some(spec) -> match remap_dynamic_spec_opt(batch, maps, spec) {
+    #none -> acc,
+    #some(rs) -> acc.push(pl with { dynamic_delta = #some(rs) }),
+  },
+};
+
+/// Helper `push_remapped_splice` synced from Rust implementation.
+local push_remapped_splice(
+  acc: [SplicePlan],
+  sp: SplicePlan,
+  batch: EditBatch,
+  maps: CompactMaps,
+) -> [SplicePlan] = match sp.inner.dynamic_delta {
+  #none -> acc.push(sp),
+  #some(spec) -> match remap_dynamic_spec_opt(batch, maps, spec) {
+    #none -> acc,
+    #some(rs) -> acc.push(SplicePlan(inner: sp.inner with { dynamic_delta = #some(rs) })),
+  },
+};
+
+/// Helper `copy_attached_plans_local` synced from Rust implementation.
+local copy_attached_plans_local(
+  m: ZirModule,
+  batch: EditBatch,
+  maps: CompactMaps,
+  out: ZirModule,
+) -> ZirModule {
+  def_pp = patch_plan_make(
+    #patch,
+    #map,
+    #unknown,
+    #unknown,
+    #none,
+    patch_domain_prune_all(),
+    [],
+    #none,
+    span_synthetic(),
+    digest_zero(),
+  );
+  def_sp = splice_plan_empty(#rankArray, #int, #int, span_synthetic());
+  pps = loop i {
+    initial .acc: [PatchPlan] = out.patch_plans;
+    while i < m.patch_plans.len;
+    pl = m.patch_plans[i] else #outOfBounds -> def_pp;
+    acc' = push_remapped_patch(acc, pl, batch, maps);
+  }.acc;
+  sps = loop i {
+    initial .acc: [SplicePlan] = out.splice_plans;
+    while i < m.splice_plans.len;
+    sp = m.splice_plans[i] else #outOfBounds -> def_sp;
+    acc' = push_remapped_splice(acc, sp, batch, maps);
+  }.acc;
+  out with {
+    theta_plans = m.theta_plans,
+    frame_plans = m.frame_plans,
+    stream_plans = m.stream_plans,
+    patch_plans = pps,
+    splice_plans = sps,
+  }
+}
+
+/// Remaps surviving `NodeRemapInfo` and `ValueKeyPath` metadata into [out].
 ///
 /// Mirrors `compact::remap_metadata`: remap records are deduplicated per new `NodeId`, and keypaths survive
 /// only when their value, source, and dynamic-key dependencies all survive.
 ///
 /// ## Params
-/// - [m]: Source [ZirModule].
-/// - [batch]: Flattened [EditBatch].
+/// - [m]: Source `ZirModule`.
+/// - [batch]: Flattened `EditBatch`.
 /// - [maps]: Computed [CompactMaps].
-/// - [out]: Materialized output [ZirModule].
+/// - [out]: Materialized output `ZirModule`.
 ///
 /// ## Returns
-/// Output [ZirModule] with remapped `remaps` and `keypaths`.
+/// Output `ZirModule` with remapped `remaps` and `keypaths`.
 remap_metadata(m: ZirModule, batch: EditBatch, maps: CompactMaps, out: ZirModule) -> ZirModule {
   res = loop i {
     initial seen = fill_bools(out.nodes.len, false);
@@ -284,5 +392,5 @@ remap_metadata(m: ZirModule, batch: EditBatch, maps: CompactMaps, out: ZirModule
     acc' = match remap_one_keypath(batch, maps, kp) { #some(nk) -> acc.push(nk), #none -> acc };
     acc
   };
-  out with { remaps = res.remaps, keypaths = kps }
+  copy_attached_plans_local(m, batch, maps, out with { remaps = res.remaps, keypaths = kps })
 }

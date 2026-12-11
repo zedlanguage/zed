@@ -1,0 +1,475 @@
+//! Static compile-time metadata tables for the embedded standard Zed prelude (`R2-04`).
+//!
+//! Mirrors: crates/zed-resolve/src/prelude_tables.rs
+
+import resolve.deps.arr.{get_int};
+
+import resolve.deps.ast.{AstArena, ast_decl};
+
+import resolve.deps.ast_ops.{AstParam};
+
+import resolve.deps.intern.{SymId};
+
+import resolve.deps.sort.{binary_search_str_contains};
+
+import resolve.prelude_names.{embedded_prelude_export_names};
+
+import span.types.{span_synthetic};
+
+/// Synced `fn` `embedded_prelude_unary_funcs` mirroring Rust implementation.
+embedded_prelude_unary_funcs() -> [Utf8String] = [
+  "alg_abs",
+  "alg_neg",
+  "ascii_str",
+  "bin_delimited",
+  "bin_f32",
+  "bin_f64",
+  "bin_fixed_size",
+  "bin_i16",
+  "bin_i32",
+  "bin_i64",
+  "bin_is_big_endian",
+  "bin_length_prefix_width",
+  "bin_u16",
+  "bin_u32",
+  "bin_u64",
+  "bin_uleb128_size",
+  "bin_zigzag_decode",
+  "bin_zigzag_encode",
+  "bitreverse",
+  "bool_not",
+  "bswap",
+  "byte_to_hex",
+  "bytes_to_hex",
+  "ceil_f64",
+  "cexp",
+  "cholesky",
+  "clog",
+  "clz",
+  "codec_class_rank",
+  "codec_class_tier",
+  "codec_error_pos",
+  "codec_is_canonical",
+  "codec_is_lossless",
+  "conj",
+  "cos",
+  "csqrt",
+  "csv",
+  "ctz",
+  "cube",
+  "dec_digit",
+  "det",
+  "exp",
+  "expm1",
+  "fabs",
+  "factorial",
+  "flip_ordering",
+  "floor_f64",
+  "frobeniusNorm",
+  "hex_nibble",
+  "hex_nibble_upper",
+  "identity",
+  "ilog2",
+  "im",
+  "int_to_dec",
+  "interval_set_count",
+  "interval_set_is_empty",
+  "interval_set_len",
+  "interval_set_singleton",
+  "inv",
+  "invertibility_rank",
+  "is_eq",
+  "is_err",
+  "is_even",
+  "is_gt",
+  "is_lt",
+  "is_none",
+  "is_odd",
+  "is_ok",
+  "is_some",
+  "isqrt",
+  "log",
+  "log1p",
+  "norm2",
+  "normSq",
+  "ordering_to_int",
+  "popcount",
+  "re",
+  "round_even",
+  "sanitize",
+  "sign",
+  "sin",
+  "sqrt",
+  "square",
+  "swap_pair",
+  "tan",
+  "textDelimited",
+  "text_escape_needed",
+  "text_is_strict_invalid",
+  "text_newline_bytes",
+  "text_tsv_forbidden_strict",
+  "text_tsv_needs_escape",
+  "trace",
+  "transpose",
+  "trunc_f64",
+  "tsv",
+  "vfsList",
+];
+
+/// Synced `fn` `unit_0_core_exports` mirroring Rust implementation.
+local unit_0_core_exports() -> [Utf8String] = [
+  "BoolOption",
+  "IntOption",
+  "IntResult",
+  "Ordering",
+  "Pair",
+  "StrOption",
+  "StrResult",
+  "always",
+  "and_then_option",
+  "bitreverse",
+  "bool_not",
+  "bswap",
+  "checked_div",
+  "clz",
+  "compare",
+  "ctz",
+  "div_or",
+  "err_message",
+  "flip_ordering",
+  "identity",
+  "is_eq",
+  "is_err",
+  "is_gt",
+  "is_lt",
+  "is_none",
+  "is_ok",
+  "is_some",
+  "map_option",
+  "map_result",
+  "mod_or",
+  "ordering_to_int",
+  "popcount",
+  "result_or",
+  "rotl",
+  "rotr",
+  "swap_pair",
+  "unwrap_or",
+];
+
+/// Synced `fn` `unit_1_math_exports` mirroring Rust implementation.
+local unit_1_math_exports() -> [Utf8String] = [
+  "abs_diff",
+  "ceil_f64",
+  "clamp",
+  "copysign",
+  "cube",
+  "fabs",
+  "factorial",
+  "floor_f64",
+  "fma",
+  "gcd",
+  "in_range",
+  "is_even",
+  "is_odd",
+  "lcm",
+  "lerp",
+  "max_ieee",
+  "midpoint",
+  "min_ieee",
+  "pow_int",
+  "round_even",
+  "sat_sub",
+  "sign",
+  "sqrt",
+  "square",
+  "trunc_f64",
+];
+
+/// Synced `fn` `unit_2_codec_exports` mirroring Rust implementation.
+local unit_2_codec_exports() -> [Utf8String] = [
+  "BadEncoding",
+  "CanonicalCodec",
+  "Codec",
+  "CodecClass",
+  "CodecError",
+  "CodecLayer",
+  "CodecOpenRule",
+  "InvertibilityTier",
+  "LossyCodec",
+  "ParseError",
+  "SyntaxError",
+  "codec_bad_encoding",
+  "codec_class_meet",
+  "codec_class_rank",
+  "codec_class_tier",
+  "codec_compose_offset",
+  "codec_error_pos",
+  "codec_is_canonical",
+  "codec_is_lossless",
+  "codec_rebase_bad_encoding",
+  "codec_then_layer",
+  "decode",
+  "encode",
+  "invertibility_meet",
+  "invertibility_rank",
+  "then",
+  "via",
+];
+
+/// Synced `fn` `unit_3_codec_bin_exports` mirroring Rust implementation.
+local unit_3_codec_bin_exports() -> [Utf8String] = [
+  "BinWidth",
+  "Endian",
+  "bin_base64",
+  "bin_delimited",
+  "bin_f32",
+  "bin_f64",
+  "bin_fixed_size",
+  "bin_hex",
+  "bin_i16",
+  "bin_i32",
+  "bin_i64",
+  "bin_i8",
+  "bin_is_big_endian",
+  "bin_length_prefix_width",
+  "bin_length_prefixed",
+  "bin_sleb128",
+  "bin_u16",
+  "bin_u32",
+  "bin_u64",
+  "bin_u8",
+  "bin_uleb128",
+  "bin_uleb128_size",
+  "bin_zigzag_decode",
+  "bin_zigzag_encode",
+  "bzip2",
+  "gzip",
+  "rar",
+  "rarArchive",
+  "rarCompressed",
+  "tar",
+  "vfsList",
+  "vfsRead",
+  "xz",
+  "zipArchive",
+];
+
+/// Synced `fn` `unit_4_codec_text_exports` mirroring Rust implementation.
+local unit_4_codec_text_exports() -> [Utf8String] = [
+  "CsvQuote",
+  "InvalidMode",
+  "NewlineMode",
+  "TsvMode",
+  "csv",
+  "escaped",
+  "lines",
+  "linesCrlf",
+  "rawLines",
+  "textDelimited",
+  "textLines",
+  "text_csv_needs_quote",
+  "text_escape_needed",
+  "text_is_strict_invalid",
+  "text_newline_bytes",
+  "text_tsv_forbidden_strict",
+  "text_tsv_needs_escape",
+  "tsv",
+  "utf16Text",
+  "utf16Units",
+  "utf32Text",
+  "utf8Text",
+  "utf8TextReplace",
+];
+
+/// Synced `fn` `unit_5_algebras_exports` mirroring Rust implementation.
+local unit_5_algebras_exports() -> [Utf8String] = [
+  "Complex",
+  "ComplexF64",
+  "ComplexInt",
+  "Oct",
+  "OctF64",
+  "OctInt",
+  "Quat",
+  "QuatF64",
+  "QuatInt",
+  "alg_abs",
+  "alg_add",
+  "alg_div",
+  "alg_eq",
+  "alg_mul",
+  "alg_neg",
+  "alg_pow",
+  "alg_scale",
+  "alg_sub",
+  "cexp",
+  "clog",
+  "complex",
+  "conj",
+  "cos",
+  "cpow",
+  "csqrt",
+  "exp",
+  "expm1",
+  "hypot",
+  "ilog",
+  "ilog2",
+  "im",
+  "inv",
+  "iroot",
+  "isqrt",
+  "log",
+  "log1p",
+  "normSq",
+  "oct",
+  "oct8",
+  "quat",
+  "quat4",
+  "re",
+  "sin",
+  "tan",
+];
+
+/// Synced `fn` `unit_6_linalg_exports` mirroring Rust implementation.
+local unit_6_linalg_exports() -> [Utf8String] = [
+  "Banded",
+  "Diagonal",
+  "Hermitian",
+  "LinalgError",
+  "LowerTriangular",
+  "Orthogonal",
+  "Spd",
+  "Symmetric",
+  "Unitary",
+  "UpperTriangular",
+  "batched_matmul",
+  "cholesky",
+  "cross3",
+  "cross7",
+  "det",
+  "dot",
+  "frobeniusNorm",
+  "inv",
+  "matmul",
+  "matvec",
+  "norm2",
+  "outer",
+  "solve",
+  "trace",
+  "transpose",
+];
+
+/// Synced `fn` `unit_7_interval_set_exports` mirroring Rust implementation.
+local unit_7_interval_set_exports() -> [Utf8String] = [
+  "interval_set_contains",
+  "interval_set_count",
+  "interval_set_diff",
+  "interval_set_empty",
+  "interval_set_from_range",
+  "interval_set_intersect",
+  "interval_set_is_disjoint",
+  "interval_set_is_empty",
+  "interval_set_is_subset",
+  "interval_set_len",
+  "interval_set_singleton",
+  "interval_set_sym_diff",
+  "interval_set_union",
+];
+
+/// Synced `fn` `unit_8_text_exports` mirroring Rust implementation.
+local unit_8_text_exports() -> [Utf8String] = [
+  "ascii_str",
+  "byte_to_hex",
+  "bytes_to_hex",
+  "dec_digit",
+  "hex_nibble",
+  "hex_nibble_upper",
+  "int_to_dec",
+  "sanitize",
+];
+
+/// Synced `fn` `embedded_prelude_unit_exports` mirroring Rust implementation.
+embedded_prelude_unit_exports() -> [[Utf8String]] = [
+  unit_0_core_exports(),
+  unit_1_math_exports(),
+  unit_2_codec_exports(),
+  unit_3_codec_bin_exports(),
+  unit_4_codec_text_exports(),
+  unit_5_algebras_exports(),
+  unit_6_linalg_exports(),
+  unit_7_interval_set_exports(),
+  unit_8_text_exports(),
+];
+
+/// Synced `fn` `embedded_prelude_unit_dep_masks` mirroring Rust implementation.
+embedded_prelude_unit_dep_masks() -> [int] = [1, 2, 4, 12, 28, 98, 98, 128, 256];
+
+/// Synced `fn` `is_embedded_prelude_export` mirroring Rust implementation.
+is_embedded_prelude_export(name: Utf8String) -> bool = binary_search_str_contains(
+  embedded_prelude_export_names(),
+  name,
+);
+
+/// Synced `fn` `is_embedded_prelude_unary_func` mirroring Rust implementation.
+is_embedded_prelude_unary_func(name: Utf8String) -> bool = binary_search_str_contains(
+  embedded_prelude_unary_funcs(),
+  name,
+);
+
+/// Synced `fn` `embedded_prelude_unit_mask` mirroring Rust implementation.
+embedded_prelude_unit_mask(needed_exports: [Utf8String]) -> int {
+  units = embedded_prelude_unit_exports();
+  dep_masks = embedded_prelude_unit_dep_masks();
+  empty_us: [Utf8String] = [];
+  loop i {
+    initial .mask = 0;
+    while i < needed_exports.len;
+    nm = needed_exports[i] else #outOfBounds -> "";
+    mask' = loop u {
+      initial .m = mask;
+      while u < units.len;
+      exports: [Utf8String] = units[u] else #outOfBounds -> empty_us;
+      if binary_search_str_contains(exports, nm) {
+        m' = bitOr(m, get_int(dep_masks, u, 0));
+      };
+    }.m;
+  }.mask
+}
+
+/// Synced `fn` `params_unary_callable` mirroring Rust implementation.
+local params_unary_callable(params: [AstParam]) -> bool = params.len > 0
+  && loop i {
+    initial .ok = true;
+    while i + 1 < params.len && ok;
+    p: AstParam = params[i + 1]
+      else #outOfBounds -> AstParam(
+        name: SymId(raw: 0),
+        ty: -1,
+        default_expr: -1,
+        is_pos: false,
+        span: span_synthetic(),
+      );
+    ok' = p.default_expr >= 0;
+  }.ok;
+
+/// Synced `fn` `is_decl_unary_callable` mirroring Rust implementation.
+is_decl_unary_callable(arena: AstArena, raw_id: int) -> bool {
+  inner = loop {
+    initial .id = raw_id;
+    initial done = false;
+    while !done;
+    match ast_decl(arena, id) {
+      #declAnnotated(a) -> {
+        id' = a.decl;
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  }.id;
+  match ast_decl(arena, inner) {
+    #declFunction(f) -> params_unary_callable(f.params),
+    #declMethod(m) -> params_unary_callable(m.params),
+    _ -> false,
+  }
+}

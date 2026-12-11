@@ -43,7 +43,7 @@ import opt.egraph.rules.{EGraphRewriteRule};
 
 import ds.id.{fill_ints};
 
-import verify.egraph_verify.term.{CertNode};
+import verify.egraph_verify.term.{CertNode, max_cert_chain_len};
 
 import verify.egraph_verify.types.{CertJustification, CertStep, EGraphCert, TraceOrderPreservationWitness};
 
@@ -75,6 +75,7 @@ struct CertEmitter {
   edge_step: [int],
   steps: [CertStep],
   max_steps: int,
+  max_chain_len: int,
   active_flags: int,
   extra_secret_vars: [int],
   var_sort_ids: [int],
@@ -97,6 +98,9 @@ struct CertEmitter {
 em_new(eg: EGraph, rules: [EGraphRewriteRule], rule_map: int ->? int, cfg: CertEmitConfig) -> CertEmitter {
   edges = eg_proof_edges(eg);
   (ids, vals) = sorted_var_sorts(cfg.var_sort_ids, cfg.var_sort_vals);
+  clamped_chain = if cfg.max_chain_len < 2 { 2 } else if cfg.max_chain_len > max_cert_chain_len() {
+    max_cert_chain_len()
+  } else { cfg.max_chain_len };
   CertEmitter(
     lca: pti_build(eg),
     edges:,
@@ -107,6 +111,7 @@ em_new(eg: EGraph, rules: [EGraphRewriteRule], rule_map: int ->? int, cfg: CertE
     edge_step: fill_ints(edges.len, -1),
     steps: [],
     max_steps: cfg.max_steps,
+    max_chain_len: clamped_chain,
     active_flags: cfg.active_flags,
     extra_secret_vars: cfg.extra_secret_vars,
     var_sort_ids: ids,
@@ -238,6 +243,64 @@ em_push_step(em: CertEmitter, lhs: int, rhs: int, just: CertJustification) -> (
   }
 }
 
+/// Helper `em_chain_steps_capped` synced from Rust implementation.
+em_chain_steps_capped(em: CertEmitter, lhs: int, rhs: int, ids: [int], max_len: int) -> (
+  CertEmitter,
+  int,
+  CertEmitError,
+) {
+  lim = if max_len < 2 then 2 else max_len;
+  kept = loop i {
+    initial .out: [int] = [];
+    while i < ids.len;
+    sid = get_int(ids, i, 0);
+    s = em.steps[sid] else #outOfBounds -> cert_step_empty();
+    if s.lhs != s.rhs {
+      out' = out.push(sid);
+    };
+  }.out;
+  red = loop {
+    initial .cur_em = em;
+    initial .cur = kept;
+    initial .err = ce_err_ok();
+    while ce_err_is_ok(err) && cur.len > lim;
+    pass = loop {
+      initial off = 0;
+      initial .pe = cur_em;
+      initial .nxt: [int] = [];
+      initial .perr = ce_err_ok();
+      while ce_err_is_ok(perr) && off < cur.len;
+      end = if off + lim < cur.len then off + lim else cur.len;
+      if end - off == 1 {
+        nxt' = nxt.push(get_int(cur, off, 0));
+      } else {
+        chunk = loop k {
+          initial .c: [int] = [];
+          while off + k < end;
+          c' = c.push(get_int(cur, off + k, 0));
+        }.c;
+        c_lhs = (pe.steps[get_int(chunk, 0, 0)] else #outOfBounds -> cert_step_empty()).lhs;
+        c_rhs = (pe.steps[get_int(chunk, chunk.len - 1, 0)] else #outOfBounds -> cert_step_empty()).rhs;
+        (pe1, csid, ce) = em_push_step(pe, c_lhs, c_rhs, cj_chain(chunk));
+        pe' = pe1;
+        perr' = ce;
+        if ce_err_is_ok(ce) {
+          nxt' = nxt.push(csid);
+        };
+      };
+      off' = end;
+    };
+    cur_em' = pass.pe;
+    cur' = pass.nxt;
+    err' = pass.perr;
+  };
+  if !ce_err_is_ok(red.err) { (red.cur_em, -1, red.err) } else if red.cur.len == 0 {
+    (red.cur_em, -1, ce_err_ok())
+  } else if red.cur.len == 1 { (red.cur_em, get_int(red.cur, 0, -1), ce_err_ok()) } else {
+    em_push_step(red.cur_em, lhs, rhs, cj_chain(red.cur))
+  }
+}
+
 /// Chains [ids] into one step proving `lhs == rhs`, dropping reflexive steps (`chain_steps`).
 ///
 /// ## Params
@@ -253,19 +316,7 @@ em_push_step(em: CertEmitter, lhs: int, rhs: int, just: CertJustification) -> (
 /// ## Fails
 /// `LimitExceeded("steps", ..)` when the `Chain` step cannot be pushed.
 em_chain_steps(em: CertEmitter, lhs: int, rhs: int, ids: [int]) -> (CertEmitter, int, CertEmitError) {
-  // Keep only steps whose endpoints differ.
-  kept = loop i {
-    initial .out: [int] = [];
-    while i < ids.len;
-    sid = get_int(ids, i, 0);
-    s = em.steps[sid] else #outOfBounds -> cert_step_empty();
-    if s.lhs != s.rhs {
-      out' = out.push(sid);
-    };
-  }.out;
-  if kept.len == 0 { (em, -1, ce_err_ok()) } else if kept.len == 1 {
-    (em, get_int(kept, 0, -1), ce_err_ok())
-  } else { em_push_step(em, lhs, rhs, cj_chain(kept)) }
+  em_chain_steps_capped(em, lhs, rhs, ids, em.max_chain_len)
 }
 
 /// Makes the final step prove `(init_tid, fin_tid)`, or clears all steps when they are equal

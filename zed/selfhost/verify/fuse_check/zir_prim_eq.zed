@@ -68,10 +68,10 @@ type PrimOpHi = #mapValues
   | #strUpper
   | #strTrim;
 
-/// Encodes `(tag, payload)` for all 108 [PrimOp] variants for `O(1)` equality testing.
+/// Encodes `(tag, payload)` for all 122 [PrimOp] variants for `O(1)` equality testing.
 ///
-/// Tags `0..=48` are assigned here; the remaining variants narrow to [PrimOpHi] and are keyed by
-/// [prim_op_key_hi].
+/// Tags `0..=48` and `108..=121` are assigned here; the remaining variants narrow to [PrimOpHi] and are keyed
+/// by [prim_op_key_hi].
 ///
 /// ## Params
 /// - [op]: Primitive operation.
@@ -128,6 +128,20 @@ local prim_op_key(op: PrimOp) -> (int, int) = match op {
   #mapLen -> (46, 0),
   #mapContains -> (47, 0),
   #mapKeys -> (48, 0),
+  #codecApply -> (108, 0),
+  #parFold -> (109, 0),
+  #dbspApply -> (110, 0),
+  #collPatch -> (111, 0),
+  #keypathShow -> (112, 0),
+  #keypathOrigin -> (113, 0),
+  #keypathOriginShow -> (114, 0),
+  #keypathShard -> (115, 0),
+  #keypathEntries -> (116, 0),
+  #rtCompile -> (117, 0),
+  #grammarParse -> (118, 0),
+  #grammarSerialize -> (119, 0),
+  #grammarParseRecover -> (120, 0),
+  #storeOp -> (121, 0),
   // Every remaining variant narrows to `PrimOpHi`.
   hi -> prim_op_key_hi(hi),
 };
@@ -201,7 +215,7 @@ local prim_op_key_hi(op: PrimOpHi) -> (int, int) = match op {
   #strTrim -> (107, 0),
 };
 
-/// Tests exact equality of two [PrimOp] values across all 108 live variants.
+/// Tests exact equality of two [PrimOp] values across all 122 live variants.
 ///
 /// ## Params
 /// - [a]: Left primitive op.

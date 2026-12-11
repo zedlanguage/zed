@@ -227,10 +227,10 @@ pbw_encode_packed_varints(out: [int], fnum: int, vals: [int]) -> [int] | #pbwInv
 
 /// Decodes a packed repeated varint slice `[off .. off + len)`; fails closed on truncation or >64-bit varint.
 pbw_decode_packed_varints(buf: [int], off: int, len: int) -> [int] | #pbwTruncated | #pbwVarintOverflow {
-    local end_pos = off + len;
-    if off < 0 || len < 0 || end_pos > buf.len() {
+    if off < 0 || len < 0 || off > buf.len() || len > buf.len() - off {
         #pbwTruncated
     } else {
+        local end_pos = off + len;
         local lp = loop {
             initial p = off;
             initial out: [int] = [];

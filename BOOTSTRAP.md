@@ -2,6 +2,8 @@
 
 This document specifies the reproducible bootstrap chain, verification commands, trusted computing base (TCB) audit criteria, pre-extraction performance baseline, and `rust-bootstrap` retirement boundary for the self-hosted Zed compiler (`Zed0`).
 
+> **Current Status:** The Rust bootstrap compiler (`stage0` under `crates/`) remains **active on `main`** while the full line-by-line pure-Zed compiler port (`zed/selfhost/`), delta-sync, and true self-hosted `stage1 -> stage2 == stage3` fixpoint are being completed and audited. The `zed/bootstrap/` harness and schema below define the release-chain contract and pre-retirement verification gates; Rust retirement executes only once all seven criteria in [§7](#7-rust-bootstrap-retirement-boundary) pass on the full self-hosted compiler.
+
 See [Self-Hosting and Bootstrap Architecture](design/06-tooling-and-architecture/02-self-hosting-and-bootstrap.md) for the normative specification.
 
 ---
@@ -10,7 +12,7 @@ See [Self-Hosting and Bootstrap Architecture](design/06-tooling-and-architecture
 
 Compiled executables are **never** committed to git history. Instead:
 
-1. The Rust bootstrap compiler (`stage0` / `Zed0` host) is permanently preserved at tag `rust-bootstrap-v0.1`.
+1. When retirement criteria pass, the Rust bootstrap compiler (`stage0` / `Zed0` host) is permanently preserved at tag `rust-bootstrap-v0.1`.
 2. The first sealed self-hosted compiler chain is tagged `zed0-v0.1`.
 3. Every release publishes a machine-verifiable [`zed.bootstrap.zed0.v1`](#6-manifest-schema-zedbootstrapzed0v1) JSON manifest recording full 256-bit BLAKE3 digests for every stage in the linear append-only chain anchored back to `stage0`.
 4. Every stripped standalone native executable emitted by the bootstrap pipeline stays strictly below `1,048,576` bytes (`< 1 MB`), with zero compiler symbols (defined or undefined), zero host `DT_RPATH` / `DT_RUNPATH` entries, zero DWARF debug bytes, and zero unexpected `DT_NEEDED` dynamic libraries.
@@ -108,7 +110,7 @@ ZED_BENCH_REQUIRE_PMU=1 cargo test --offline --profile bench-test --all-features
 
 ## 6. Manifest Schema (`zed.bootstrap.zed0.v1`)
 
-`zed/bootstrap/manifest.zed` emits strict RFC-8259 JSON conforming to schema `zed.bootstrap.zed0.v1`:
+`zed/bootstrap/manifest.zed` emits strict RFC-8259 JSON conforming to schema `zed.bootstrap.zed0.v1` (illustrated below with a sealed target-release payload):
 
 ```json
 {
@@ -149,4 +151,4 @@ ZED_BENCH_REQUIRE_PMU=1 cargo test --offline --profile bench-test --all-features
 
 ## 7. `rust-bootstrap` Retirement Boundary
 
-With all seven retirement criteria satisfied simultaneously (70/70 equivalence, 31/31 corpus parity, zero open soundness defects, 1-to-16 core baseline recorded, `TraceOrderCert` + Lean 4 `--trust=0` proof kernel replay, self-hosted `libzed` runtime core, and post-link TCB machine-code verification + hermetic `stage2 == stage3` & DDC `stage2_A == stage2_B`), `stage0` (`Zed0` host Rust compiler) is sealed at tag `rust-bootstrap-v0.1`, and all subsequent toolchain releases extend the append-only `zed0-v0.1` chain.
+`stage0` (the host Rust bootstrap compiler under `crates/`) remains active on `main` until all seven retirement criteria pass simultaneously on the full pure-Zed self-hosted compiler (`zed/selfhost/`): 70/70 equivalence, 31/31 corpus parity, zero open soundness defects, 1-to-16 core baseline recorded, `TraceOrderCert` + Lean 4 `--trust=0` proof kernel replay, self-hosted `libzed` runtime core, and post-link TCB machine-code verification + hermetic `stage2 == stage3` & DDC `stage2_A == stage2_B`. Once all seven gates pass, `stage0` will be sealed at tag `rust-bootstrap-v0.1`, and subsequent toolchain releases will extend the append-only `zed0-v0.1` chain.

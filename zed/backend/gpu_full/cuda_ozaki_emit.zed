@@ -83,8 +83,9 @@ local cu_oz_table_valid(moduli: [int], invs: [int]) -> bool {
   }
 }
 
-/// Validates [spec] for cert gate, moduli/Garner-inverse table bounds, and CTA tile dimensions.
+/// Validates [spec] for cert gate, moduli/Garner-inverse table bounds, warp alignment, and SMEM cap.
 cu_oz_validate_spec(spec: CuOzakiSpec) -> int | CuOzakiError {
+  smem = spec.tile_m * (spec.tile_k + spec.pad_a) + spec.tile_k * (spec.tile_n + spec.pad_b);
   if !spec.cert_verified { #unverifiedOzakiCert } else if !cu_oz_table_valid(spec.moduli, spec.garner_invs) {
     #invalidOzakiTable
   } else if spec.tile_m < 4
@@ -94,10 +95,12 @@ cu_oz_validate_spec(spec: CuOzakiSpec) -> int | CuOzakiError {
     || spec.tile_k < 4
     || spec.tile_k > 32
     || spec.tile_m * spec.tile_n > 1024
+    || spec.tile_m * spec.tile_n mod 32 != 0
     || spec.pad_a < 0
     || spec.pad_a > 8
     || spec.pad_b < 0
-    || spec.pad_b > 8 { #invalidTileSpec } else { spec.moduli.len }
+    || spec.pad_b > 8
+    || smem > 49152 { #invalidTileSpec } else { spec.moduli.len }
 }
 
 /// Emits portable device 128-bit unsigned arithmetic for bit-exact Ozaki II Garner CRT reconstruction.

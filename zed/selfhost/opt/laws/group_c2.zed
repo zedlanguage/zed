@@ -7,6 +7,8 @@
 
 import intern.interner.{SymId};
 
+import opt.laws.boundary_repr.{region_inline_preserves_boundary_repr, subst_preserves_boundary_repr};
+
 import opt.laws.clone.{inline_region_into, node_span};
 
 import opt.laws.group_c2_commute.{apply_strict_context_commute, subst_zip, try_const_gamma_one};
@@ -188,6 +190,7 @@ local try_bubble_one(
     }.ok;
     blocked = is_hard_bubbling_boundary(m, idx, nid, f.pos)
       || !siblings_safe
+      || !subst_preserves_boundary_repr(m, idx.boundary_reqs, get_int(outputs, 0, -1), f.val)
       || !debug_filter_allows(#failureBubbling, [node_span(m, nid)], config);
     if blocked { batch } else {
       b1 = batch_mark_dead(batch_substitute(batch, get_int(outputs, 0, -1), f.val), nid);
@@ -249,6 +252,13 @@ local handler_for(m: ZirModule, c: ElseCand, sym: SymId) -> int {
   if h >= 0 { h } else { match c.default_arm { #some(d) -> d, #none -> -1 } }
 }
 
+/// Helper `resolve_all_vals` synced from Rust implementation.
+local resolve_all_vals(batch: RewriteBatch, vs: [int]) -> [int] = loop i {
+  initial .out: [int] = [];
+  while i < vs.len;
+  out' = out.push(batch_resolve(batch, get_int(vs, i, -1)));
+}.out;
+
 /// Attempts Law 17 on `#elseHandle` candidate [c] (`try_else_recovery_one`).
 local try_else_recovery_one(
   m: ZirModule,
@@ -265,12 +275,20 @@ local try_else_recovery_one(
     #none
   };
   h_rid = match atom_opt { #some(sym) -> handler_for(m, c, sym), #none -> -1 };
-  if allowed && is_pure_total_region(idx, c.body) && body.results.len == 1 && h_rid >= 0 {
+  resolved_in = resolve_all_vals(batch, inputs);
+  h_check_args = if body.results.len == 1 then [get_int(body.results, 0, -1)].concat(resolved_in) else [];
+  if allowed
+    && is_pure_total_region(idx, c.body)
+    && body.results.len == 1
+    && h_rid >= 0
+    && region_inline_preserves_boundary_repr(m, idx.boundary_reqs, h_rid, h_check_args, outputs) {
     (m1, b1, b_inlined) = inline_region_into(m, batch, idx, c.body, c.region, c.node, inputs);
     h_args = [get_int(b_inlined, 0, -1)].concat(inputs);
     (m2, b2, h_res) = inline_region_into(m1, b1, idx, h_rid, c.region, c.node, h_args);
     (m2, finish_else_elim(b2, c.node, outputs, h_res))
-  } else if allowed && region_cannot_fail(idx, c.body) {
+  } else if allowed
+    && region_cannot_fail(idx, c.body)
+    && region_inline_preserves_boundary_repr(m, idx.boundary_reqs, c.body, resolved_in, outputs) {
     (m1, b1, b_res) = inline_region_into(m, batch, idx, c.body, c.region, c.node, inputs);
     (m1, finish_else_elim(b1, c.node, outputs, b_res))
   } else { (m, batch) }

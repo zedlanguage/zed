@@ -17,7 +17,11 @@ import verify.trace_order_types.{TraceOrderCert};
 
 import zir.error.{ZirError};
 
+import zir.ir.{Node, Region, ValueDef, ZirModule};
+
 import zir.ir_ids.{ValueId};
+
+import zir.ir_ops.{id_span_empty};
 
 /// Canonical BLAKE3 domain tag for `DdgUnlockReport.report_digest`.
 ddg_unlock_digest_domain() -> Utf8String = "zed.opt.ddg_unlock_report.v1";
@@ -155,3 +159,31 @@ ddg_report_empty() -> DdgUnlockReport = DdgUnlockReport(
   runtime_guarded_lookbacks: 0,
   report_digest: digest_zero(),
 );
+
+/// Helper `is_branch_grounded` synced from Rust implementation.
+is_branch_grounded(module: ZirModule, value: ValueId) -> bool = if value < 0 || value >= module.values.len {
+  false
+} else {
+  def_vd = ValueDef(region: -1, origin: #regionParam(-1, 0), name: #none);
+  def_reg = Region(kind: #function, params: [], nodes: [], results: []);
+  def_nd = Node(region: -1, kind: #returnNode, inputs: id_span_empty(), outputs: id_span_empty());
+  vd = module.values[value] else #outOfBounds -> def_vd;
+  in_br = if vd.region >= 0 && vd.region < module.regions.len {
+    reg = module.regions[vd.region] else #outOfBounds -> def_reg;
+    match reg.kind {
+      #gammaBranch -> true,
+      #elseBody -> true,
+      #elseHandler -> true,
+      #parBoolBranch -> true,
+      _ -> false,
+    }
+  } else { false };
+  from_br = match vd.origin {
+    #regionParam(_, _) -> false,
+    #nodeOutput(nid, _) -> if nid >= 0 && nid < module.nodes.len {
+      nd = module.nodes[nid] else #outOfBounds -> def_nd;
+      match nd.kind { #gamma(_) -> true, #elseHandle(_, _, _) -> true, #parBool(_, _, _) -> true, _ -> false }
+    } else { false },
+  };
+  in_br || from_br
+};

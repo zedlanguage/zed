@@ -241,7 +241,12 @@ local run_sat_iteration(cfg: SchedulerConfig, eg: EGraph, comp: [CompiledRule], 
   (g2, rep3, imerges, aerr) = apply_iteration(cfg, eg, index, taint, c2, batches, rep2);
   if !sat_err_is_ok(aerr) { (g2, c2, rep3, aerr) } else if rep3.stop_reason != 0 {
     rb_end = eg_rebuild(g2);
-    (rb_end.eg, c2, rep3, sat_err_ok())
+    if !eg_err_is_ok(rb_end.err) {
+      (sr, se) = map_limit_stop(rb_end.err);
+      if !sat_err_is_ok(se) { (rb_end.eg, c2, rep3, se) } else {
+        (rb_end.eg, c2, rep3 with { stop_reason = sr }, sat_err_ok())
+      }
+    } else { (rb_end.eg, c2, rep3, sat_err_ok()) }
   } else {
     rb = eg_rebuild(g2);
     if !eg_err_is_ok(rb.err) {

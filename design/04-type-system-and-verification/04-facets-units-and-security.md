@@ -36,11 +36,11 @@ A user-defined facet is an ordinary compile-time value of the prelude struct `Fa
 
 ```zed
 struct Lattice(E) {
-  le:     (E, E) -> bool,
-  join:   (E, E) -> E,
-  top:    E,
-  meet:   ((E, E) -> E | #empty) | #none,
-  widen:  (E, E) -> E = join,
+  le: (E, E) -> bool,
+  join: (E, E) -> E,
+  top: E,
+  meet: ((E, E) -> E | #empty) | #none,
+  widen: (E, E) -> E = join,
   narrow: (E, E) -> E = (a, b) -> b,
   law reflexive(a: E) = le(a, a),
   law antisymmetric(a: E, b: E) = (le(a, b) && le(b, a)).implies(a == b),
@@ -50,67 +50,71 @@ struct Lattice(E) {
   law joinLeast(a: E, b: E, c: E) = (le(a, c) && le(b, c)).implies(le(join(a, b), c)),
   law meetGreatest(a: E, b: E, c: E) = match meet {
     #none -> true,
-    m     -> match m(a, b) {
+    m -> match m(a, b) {
       #empty -> !(le(c, a) && le(c, b)),
-      d      -> le(d, a) && le(d, b) && (le(c, a) && le(c, b)).implies(le(c, d)),
+      d -> le(d, a) && le(d, b) && (le(c, a) && le(c, b)).implies(le(c, d)),
     },
   },
   law widenAbove(a: E, b: E) = le(a, widen(a, b)) && le(b, widen(a, b)),
   law narrowBetween(a: E, b: E) = le(b, a).implies(le(b, narrow(a, b)) && le(narrow(a, b), a)),
 }
 
-type UnaryOp  = #neg | #abs | #not;
+type UnaryOp = #neg | #abs | #not;
+
 type BinaryOp = #add | #sub | #mul | #div | #mod | #and | #or;
 
 struct Facet(E, V) {
-  kind:        #semantic | #evidence | #hint,
-  lattice:     Lattice(E),
-  holds:       ((E, V) -> bool) | #none where (holds is #none) == (kind != #evidence) = #none,
-  evalUnary:   (UnaryOp, V) -> V,
-  evalBinary:  (BinaryOp, V, V) -> V,
-  transfer:    (UnaryOp, (E,)) -> E | (BinaryOp, (E, E)) -> E,
-  abstract:    ((Zir, Zir, (Zir) -> E) -> E) | #none = #none,
-  project1:    (UnaryOp, (E, E), int[0..=1]) -> E =
-    (op, (a, _), i) -> if i == 1 { transfer(op, (a,)) } else { lattice.top },
-  project2:    (BinaryOp, (E, E, E), int[0..=2]) -> E =
-    (op, (a, b, _), i) -> if i == 2 { transfer(op, (a, b)) } else { lattice.top },
-  shares:      (E) -> #constant(V) | #none = e -> #none,
-  show:        ((E, Zir) -> Zir) | #none = #none,
-  reject:      ((E, E, Zir) -> Rejection(_)) | #none = #none,
+  kind: #semantic | #evidence | #hint,
+  lattice: Lattice(E),
+  holds: ((E, V) -> bool) | #none where holds is #none == (kind != #evidence) = #none,
+  evalUnary: (UnaryOp, V) -> V,
+  evalBinary: (BinaryOp, V, V) -> V,
+  transfer: ((UnaryOp, (E,)) -> E) | ((BinaryOp, (E, E)) -> E),
+  abstract: ((Zir, Zir, Zir -> E) -> E) | #none = #none,
+  project1: (UnaryOp, (E, E), int[0..=1]) -> E = (op, (a, _), i) -> if i == 1 { transfer(op, (a,)) } else {
+    lattice.top
+  },
+  project2: (BinaryOp, (E, E, E), int[0..=2]) -> E = (op, (a, b, _), i) -> if i == 2 {
+    transfer(op, (a, b))
+  } else { lattice.top },
+  shares: E -> #constant(V) | #none = e -> #none,
+  show: ((E, Zir) -> Zir) | #none = #none,
+  reject: ((E, E, Zir) -> Rejection(_)) | #none = #none,
   printedForm: #annotation | #with = #with,
-  typeChange:  (Type) -> Type = t -> t,
-  removable:   bool = false,
-  repeatable:  bool where !(repeatable && removable) = false,
-  law transferMono1(op: UnaryOp, a: E, c: E) =
-    lattice.le(a, c).implies(lattice.le(transfer(op, (a,)), transfer(op, (c,)))),
-  law transferMono2(op: BinaryOp, a: E, b: E, c: E, d: E) =
-    (lattice.le(a, c) && lattice.le(b, d)).implies(lattice.le(transfer(op, (a, b)), transfer(op, (c, d)))),
-  law projectMono1(op: UnaryOp, a: E, r: E, c: E, s: E, i: int[0..=1]) =
-    (lattice.le(a, c) && lattice.le(r, s)).implies(
-      lattice.le(project1(op, (a, r), i), project1(op, (c, s), i)),
-    ),
-  law projectMono2(op: BinaryOp, a: E, b: E, r: E, c: E, d: E, s: E, i: int[0..=2]) =
-    (lattice.le(a, c) && lattice.le(b, d) && lattice.le(r, s)).implies(
-      lattice.le(project2(op, (a, b, r), i), project2(op, (c, d, s), i)),
-    ),
+  typeChange: Type -> Type = t -> t,
+  removable: bool = false,
+  repeatable: bool where !(repeatable && removable) = false,
+  law transferMono1(op: UnaryOp, a: E, c: E) = lattice
+    .le(a, c)
+    .implies(lattice.le(transfer(op, (a,)), transfer(op, (c,)))),
+  law transferMono2(op: BinaryOp, a: E, b: E, c: E, d: E) = (lattice.le(a, c) && lattice.le(b, d)).implies(
+    lattice.le(transfer(op, (a, b)), transfer(op, (c, d))),
+  ),
+  law projectMono1(op: UnaryOp, a: E, r: E, c: E, s: E, i: int[0..=1]) = {
+    le = lattice.le;
+    (le(a, c) && le(r, s)).implies(le(project1(op, (a, r), i), project1(op, (c, s), i)))
+  },
+  law projectMono2(op: BinaryOp, a: E, b: E, r: E, c: E, d: E, s: E, i: int[0..=2]) = (lattice.le(a, c)
+    && lattice.le(b, d)
+    && lattice.le(r, s)).implies(lattice.le(project2(op, (a, b, r), i), project2(op, (c, d, s), i))),
   law topSound(x: V) = match holds { #none -> true, h -> h(lattice.top, x) },
   law transferSound1(op: UnaryOp, a: E, x: V) = match holds {
     #none -> true,
-    h     -> h(a, x).implies(h(transfer(op, (a,)), evalUnary(op, x))),
+    h -> h(a, x).implies(h(transfer(op, (a,)), evalUnary(op, x))),
   },
   law transferSound2(op: BinaryOp, a: E, b: E, x: V, y: V) = match holds {
     #none -> true,
-    h     -> (h(a, x) && h(b, y)).implies(h(transfer(op, (a, b)), evalBinary(op, x, y))),
+    h -> (h(a, x) && h(b, y)).implies(h(transfer(op, (a, b)), evalBinary(op, x, y))),
   },
   law projectSound1(op: UnaryOp, a: E, r: E, x: V) = match holds {
     #none -> true,
-    h     -> (h(a, x) && h(r, evalUnary(op, x))).implies(
+    h -> (h(a, x) && h(r, evalUnary(op, x))).implies(
       h(project1(op, (a, r), 0), x) && h(project1(op, (a, r), 1), evalUnary(op, x)),
     ),
   },
   law projectSound2(op: BinaryOp, a: E, b: E, r: E, x: V, y: V) = match holds {
     #none -> true,
-    h     -> (h(a, x) && h(b, y) && h(r, evalBinary(op, x, y))).implies(
+    h -> (h(a, x) && h(b, y) && h(r, evalBinary(op, x, y))).implies(
       h(project2(op, (a, b, r), 0), x)
         && h(project2(op, (a, b, r), 1), y)
         && h(project2(op, (a, b, r), 2), evalBinary(op, x, y)),
@@ -119,33 +123,30 @@ struct Facet(E, V) {
   law meetSound(a: E, b: E, x: V) = match (holds, lattice.meet) {
     (#none, _) -> true,
     (_, #none) -> true,
-    (h, m)     -> (h(a, x) && h(b, x)).implies(match m(a, b) { #empty -> false, c -> h(c, x) }),
+    (h, m) -> (h(a, x) && h(b, x)).implies(match m(a, b) { #empty -> false, c -> h(c, x) }),
   },
   law sharesSound(e: E, x: V) = match (holds, shares(e)) {
-    (#none, _)        -> true,
-    (_, #none)        -> true,
+    (#none, _) -> true,
+    (_, #none) -> true,
     (h, #constant(c)) -> h(e, x).implies(x == c),
   },
 }
 
 struct Reduction(E, R, V) {
-  of:     Facet(E, V),
-  from:   Facet(R, V),
+  of: Facet(E, V),
+  from: Facet(R, V),
   reduce: (E, R) -> E,
-  law reduceMono(e: E, e2: E, r: R, r2: R) =
-    (of.lattice.le(e, e2) && from.lattice.le(r, r2)).implies(of.lattice.le(reduce(e, r), reduce(e2, r2))),
+  law reduceMono(e: E, e2: E, r: R, r2: R) = (of.lattice.le(e, e2) && from.lattice.le(r, r2)).implies(
+    of.lattice.le(reduce(e, r), reduce(e2, r2)),
+  ),
   law reduceSound(e: E, r: R, x: V) = match (of.holds, from.holds) {
     (#none, _) -> true,
     (_, #none) -> true,
-    (h, g)     -> (h(e, x) && g(r, x)).implies(h(reduce(e, r), x)),
+    (h, g) -> (h(e, x) && g(r, x)).implies(h(reduce(e, r), x)),
   },
 }
 
-struct Rejection(W) {
-  site:    Zir,
-  witness: W,
-  menu:    [Zir],
-}
+struct Rejection(W) { site: Zir, witness: W, menu: [Zir] }
 ```
 
 **Example (user evidence facet):**
@@ -208,18 +209,18 @@ User checker tables are specialized once per content-addressed declaration via `
 
 ### 2.4 Prelude Facets vs Language-Defined Facts
 
-All `24` prelude facets are registered in `crates/zed-types/src/facet/prelude.rs` (`PRELUDE_ROWS`, `PRELUDE_FACET_COUNT = 24`), and `34` of the `35` language-defined facts below are registered in `crates/zed-types/src/facet/prelude_facts.rs` (`LANG_FACTS`, while `@intrinsic` is validated directly in `crates/zed-check/src/intrinsics.rs` and `crates/zed-zir/src/intrinsics.rs`). The table below records both the normative category and the live compiler enforcement status of every entry:
+All `25` prelude facets are registered in `crates/zed-types/src/facet/prelude.rs` (`PRELUDE_ROWS`, `PRELUDE_FACET_COUNT = 25`), and `35` of the `36` language-defined facts below are registered in `crates/zed-types/src/facet/prelude_facts.rs` (`LANG_FACTS`, while `@intrinsic` is validated directly in `crates/zed-check/src/intrinsics.rs` and `crates/zed-zir/src/intrinsics.rs`). The table below records both the normative category and the live compiler enforcement status of every entry:
 
 | Category | Names & Live Compiler Enforcement Status |
 |---|---|
-| **Prelude facets (`24`, `zed-types/src/facet/prelude.rs`)** | **Enforced in `zed-check` (and downstream passes where noted) (`23`):** `units` & `assumedUnits` (`unit_check/`, `algebras/`, `linalg/`, `tensor/`, `cost_check/units.rs`), `taint` (`taint/`, `effects/`, `ffi/`, `zed-stage/src/bta/`), `inexact` & `precision` (`inexact/`, `approx/compat.rs`), `order` (`order_facet/`, `unit_check/user_facet.rs`), `names` (level-name propagation & introspection in `group.rs`, `introspect/queries.rs`, `effects/facts.rs`), `reducer` (`gen/indexed_piecewise.rs`), `bits` & `endian` (`zed-syntax/src/user_grammar/parse_facets.rs`, `ffi/unit_fields.rs` for `bits`, `effects/facts.rs`), `layout` (`layout/`, `ffi/unit.rs`), `store` (`store_schema/`, `order_facet/capability.rs`, `effects/`, `taint/`, `zed-stage/src/spec/eval_facts.rs`), `mustConsume` (`ports_consume.rs`, `gen.rs`, lowered in `elab/`), `associative` / `commutative` / `idempotent` / `injective` (`obligations/`, `effects/idempotent_ast.rs`, `ports_consume/facets.rs`, `witness/body_verify.rs`, `zed-verify/src/discharge/`), `cost` / `fused` / `noalloc` / `preallocated` / `stack` (`cost_check/`, `descent/`, `zed-verify/src/cost_cert.rs`), `memoized` (`obligations/call_loc*`, `effects/facts.rs`, `zed-stage/src/reactive/model.rs`, `zed-rt/src/memo.rs`).<br>**Registered in `zed-types` + runtime arena API only (no surface AST annotation handler in `zed-check`) (`1`):** `memoizationArena` (`zed-rt/src/memo/{arena,concurrent}.rs::MemoArena` / `ConcurrentMemoArena`, `zed-driver/src/dirty_cone/`). |
+| **Prelude facets (`25`, `zed-types/src/facet/prelude.rs`)** | **Enforced in `zed-check` (and downstream passes where noted) (`24`):** `units` & `assumedUnits` (`unit_check/`, `algebras/`, `linalg/`, `tensor/`, `cost_check/units.rs`), `taint` (`taint/`, `effects/`, `ffi/`, `zed-stage/src/bta/`), `inexact` & `precision` (`inexact/`, `approx/compat.rs`), `order` (`order_facet/`, `unit_check/user_facet.rs`), `names` (level-name propagation & introspection in `group.rs`, `introspect/queries.rs`, `effects/facts.rs`), `reducer` (`gen/indexed_piecewise.rs`), `bits` & `endian` (`zed-syntax/src/user_grammar/parse_facets.rs`, `ffi/unit_fields.rs` for `bits`, `effects/facts.rs`), `layout` (`layout/`, `ffi/unit.rs`), `store` (`store_schema/`, `order_facet/capability.rs`, `effects/`, `taint/`, `zed-stage/src/spec/eval_facts.rs`), `mustConsume` (`ports_consume.rs`, `gen.rs`, lowered in `elab/`), `associative` / `commutative` / `idempotent` / `idempotentWrite` / `injective` (`obligations/`, `effects/{idempotent,idempotent_ast,idempotent_wire}.rs`, `ports_consume/facets.rs`, `witness/body_verify.rs`, `zed-verify/src/discharge/`), `cost` / `fused` / `noalloc` / `preallocated` / `stack` (`cost_check/`, `descent/`, `zed-verify/src/cost_cert.rs`), `memoized` (`obligations/call_loc*`, `effects/facts.rs`, `zed-stage/src/reactive/model.rs`, `zed-rt/src/memo.rs`).<br>**Registered in `zed-types` + runtime arena API only (no surface AST annotation handler in `zed-check`) (`1`):** `memoizationArena` (`zed-rt/src/memo/{arena,concurrent}.rs::MemoArena` / `ConcurrentMemoArena`, `zed-driver/src/dirty_cone/`). |
 | **Language-defined: Trust (`7`)** | **Enforced in `zed-check` (`5`):** `@assume` (`obligations/`, `witness/body_verify.rs`, `facet/stage.rs`, `zed-verify/src/discharge/`), `@sanitizer` (`taint/{transfer,sinks}.rs`, `effects/facts.rs`), `@cryptosafe` (end-to-end across `zed-check`, `zed-stage/src/spec/crypto.rs`, `zed-codegen`, `zed-verify`), `@foreign` (`ffi/`, `effects/`, `taint/`, `order_facet/nonblocking.rs`, `zed-codegen/src/ffi_call/`), `@stateless` (`order_facet/nonblocking.rs`).<br>**Registered in `zed-types` + IR/model API only; parsed/reserved in surface `zed-check` (`2`):** `@borrowed` (modeled in `zed-check/src/ffi/model.rs::ParamOwnership::Borrowed`, `zed-zir` `AliasClass::Borrowed`, `zed-codegen/src/ffi_call/plan_types.rs`), `@fair` (modeled in `zed-verify/src/discharge/lattice.rs`). |
 | **Language-defined: Build (`6`)** | **Enforced in `zed-syntax` / `zed-check` / `zed-driver` / `zed-codegen` (`4`):** `@hash` (`zed-syntax/src/parser/decl.rs`, `zed-driver/src/{pin_ops,pin_workflow,workspace_loader,workspace_diags}.rs`, `zed-stage/src/bta/`), `@export` (`ffi/`, `facet/attach.rs::validate_export_repeatable_set`, `elab/reach.rs`, `zed-codegen/src/ffi_export/`), `@intrinsic` (end-to-end across `zed-check/src/intrinsics.rs`, `elab/lower_intrinsic.rs`, `zed-zir/src/intrinsics.rs`, `zed-codegen/src/intrinsics*.rs`), `@deprecated` (`obligations/{deprecated,deprecated_repair}.rs`, `W_DEPRECATED`).<br>**Enforced in pure-Zed `zed/tooling/` (`1`):** `@docHidden` (`zed/tooling/doc_cover/doc_gen.zed`; registered in `zed-types`, parsed/reserved in Rust `zed-check`).<br>**Registered in `zed-types`; parsed/reserved in Rust `zed-check` (`1`):** `@name` (declaration introspection `T::name` / `f::name` is handled by `introspect/queries.rs::read_decl_name`). |
 | **Language-defined: Proof & Verification (`8`)** | **Enforced in `zed-check` (`6`):** `@measure` (`descent/{annots,numeric_measure,facts_expr,loops/variant}.rs`; also accepts `@decreases`), `@fuel` (`descent/`, lowered in `zed-codegen/src/ssa_lower_fuel/`), `@exhaustive` (`obligations/{check,check_diag,surface_poly}.rs`), `@ensure` & `@invariant` (`infer_decl.rs`, `infer_local_decl.rs`, `obligations/`, `erased/`), `@equivalent` (end-to-end across `cost_check/equiv.rs`, `intrinsics/query_walk.rs`, `zed-stage/src/{mix/equiv*,intrinsics_stage.rs}`).<br>**Enforced in `zed-stage` (`1`):** `@decides` (`zed-stage/src/decides.rs` post-`mix` normalizer registry + `zed-check/src/theories/chain*.rs`; registered in `zed-types`, no surface AST `@decides` decl-scanner in `zed-check`).<br>**Registered in `zed-types`; parsed/reserved as standalone annotation in `zed-check` (`1`):** `@exact` (exact precision is checked via `#exact` inside `with precision(#exact)` / `with inexact(false)` in `inexact/ast_parse.rs`). |
 | **Language-defined: Numerics & Approximation (`3`)** | **Enforced in `zed-check` (`2`):** `@approx` (`approx/`, `inexact/ast_parse.rs`, `error_bounds/annot.rs`, `zed-codegen/src/approx_math/`), `@checked` (`infer_decl.rs`, `infer_local_decl.rs`).<br>**Registered in `zed-types` + modeled in pure-Zed `zed/backend/` (`1`):** `@exactEmulate` (`zed/backend/approx_quant.zed` Ozaki II dispatch planner; parsed/reserved in Rust `zed-check`). |
-| **Language-defined: Effects & Runtime (`11`)** | **Enforced in `zed-check` (`5`):** `@log` (`obligations/call_loc*`, `block_check/`, `ports_consume/facets.rs`), `@nonblocking` (`ports.rs`, `ports_consume/`, `order_facet/{analyze,nonblocking}.rs`), `@timeout` (`ports.rs`, `ports_consume/facets.rs`, `cost_check/diag.rs`, `zed-codegen/src/atom_table.rs`), `@after` (`effects/{demand_cone_state,par_bool_diag,idempotent_ops}.rs`), `@retry` (`ports_consume/facets.rs`, `effects/idempotent_ops.rs`).<br>**Registered in `zed-types` + FFI plan model only (`1`):** `@thread` (`zed-codegen/src/ffi_call/plan_types.rs::ForeignExecutionModel::DedicatedThread`; parsed/reserved as surface AST annotation in `zed-check`).<br>**Registered in `zed-types`; parsed/reserved in Rust `zed-check` (`5`):** `@durable`, `@target` (distinct from enforced `target::has_intrinsic` / `target::intrinsics` queries in §3), `@require`, `@recovery`, `@concurrency`. |
+| **Language-defined: Effects & Runtime (`12`)** | **Enforced in `zed-check` (`6`):** `@log` (`obligations/call_loc*`, `block_check/`, `ports_consume/facets.rs`), `@nonblocking` (`ports.rs`, `ports_consume/`, `order_facet/{analyze,nonblocking}.rs`), `@timeout` (`ports.rs`, `ports_consume/facets.rs`, `cost_check/diag.rs`, `zed-codegen/src/atom_table.rs`), `@after` (`effects/{demand_cone_state,par_bool_diag,idempotent_ops}.rs`), `@retry` (`ports_consume/facets.rs`, `effects/idempotent_ops.rs`), `@idempotentWrite` (`effects/{idempotent,idempotent_ast,idempotent_wire}.rs`, gating EOP `retry`/`repeat`/`hedge` combinators with `E_EOP_NON_IDEMPOTENT_COMBINATOR`).<br>**Registered in `zed-types` + FFI plan model only (`1`):** `@thread` (`zed-codegen/src/ffi_call/plan_types.rs::ForeignExecutionModel::DedicatedThread`; parsed/reserved as surface AST annotation in `zed-check`).<br>**Registered in `zed-types`; parsed/reserved in Rust `zed-check` (`5`):** `@durable`, `@target` (distinct from enforced `target::has_intrinsic` / `target::intrinsics` queries in §3), `@require`, `@recovery`, `@concurrency`. |
 
-*Note on additional enforced annotations:* Beyond the `24` prelude facets and `35` language-defined facts in the table above, `zed-check` also parses and enforces specialized surface/FFI/specification annotations documented in their respective chapters: `@pure`, `@total`, `@erased`, `@grants`, `@onAbort`, `@idempotentWrite` (alias of `@idempotent` on external-write declarations, plus `@foreign(idempotentWrite: true)` in `effects/idempotent_ast.rs`), `@packed`, `@align`, `@wireLayout`, `@monotone`, and `@orderIndependent` (`crates/zed-check/src/{descent,effects,erased,ffi,fix_check,order_facet,ports_consume,taint}/`).
+*Note on additional enforced annotations:* Beyond the `25` prelude facets and `36` language-defined facts in the table above, `zed-check` also parses and enforces specialized surface/FFI/specification annotations documented in their respective chapters: `@pure`, `@total`, `@erased`, `@grants`, `@onAbort`, `@foreign(idempotentWrite: true)`, `@packed`, `@align`, `@wireLayout`, `@monotone`, and `@orderIndependent` (`crates/zed-check/src/{descent,effects,erased,ffi,fix_check,order_facet,ports_consume,taint}/`).
 
 *Note on `mustConsume`:* `mustConsume` is a `#semantic`, non-removable (`removable: false`) linear resource facet (`with mustConsume(by: [f1, ..., fk], else: "...")`) enforcing that every value carrying it is consumed exactly once by one of the listed explicit consumer transitions (allowing fallible or multi-path finalizers such as `commit` / `rollback` returning `T | #atom` without introducing surface move sigils or mutable borrow syntax). Dropping an unconsumed `mustConsume` value or aliasing it across two consumers is rejected at compile time (`E_UNCONSUMED_RESOURCE`) surfacing the author's `else:` guidance and closed `RepairOption`s calling each listed consumer; an optional `with onAbort(fn)` pairing specifies teardown solely for Step-2 abnormal stop-release unwinding ([FFI and Interoperability §4.1](../05-compilation-and-runtime/06-ffi-and-interoperability.md#41-pure-zed-tokens-with-custom-releases-and-linear-mustconsume-protocols)).
 
@@ -347,17 +348,17 @@ Every unit name must be declared at top level in scope by a compile-time-constan
 
 ```zed
 struct UnitDef {
-  name:     UnitName,
-  unit:     UnitText | #base,
-  factor:   rat = 1r,
-  piPower:  int = 0,
-  offset:   rat = 0r,
-  ascii:    UnitName | #none = #none,
-  symbols:  [UnitName] = [],
-  words:    [UnitName] = [],
+  name: UnitName,
+  unit: UnitText | #base,
+  factor: rat = 1r,
+  piPower: int = 0,
+  offset: rat = 0r,
+  ascii: UnitName | #none = #none,
+  symbols: [UnitName] = [],
+  words: [UnitName] = [],
   prefixes: [UnitName] = [],
-  law positive()        = factor > 0r,
-  law baseIsOne()       = (unit == #base).implies(factor == 1r && piPower == 0 && offset == 0r),
+  law positive() = factor > 0r,
+  law baseIsOne() = (unit == #base).implies(factor == 1r && piPower == 0 && offset == 0r),
   law pointUnprefixed() = (offset != 0r).implies(prefixes == []),
 }
 

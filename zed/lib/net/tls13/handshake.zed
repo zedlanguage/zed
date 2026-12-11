@@ -68,7 +68,8 @@ tls_server_signing_input(hs: TlsSession, der: [int]) -> [int] | #tlsHandshakeFai
 }
 /// Encodes a detached RSA-PSS CertificateVerify signature and the server Finished.
 tls_server_flight(cap: TlsNetCap, hs: TlsSession, der: [int], signature: [int]) -> TlsServerFlight | #tlsHandshakeFailure {
-    if !cap.can_send || !cap.peer_bound || hs.phase != 3 || der.len() > 15000 || signature.len() < 256 || signature.len() > 512 { #tlsHandshakeFailure }
+    if !cap.can_send || !cap.peer_bound || hs.phase != 3 || der.len() == 0 || der.len() > 15000
+        || signature.len() < 256 || signature.len() > 512 || !valid_octets(der) || !valid_octets(signature) { #tlsHandshakeFailure }
     else {
         local prefix = tls_server_certificate_messages(der);
         local cv = hello_message(15,tls_append_bytes([8,4,shr(signature.len(),8),bitAnd(signature.len(),255)],signature));

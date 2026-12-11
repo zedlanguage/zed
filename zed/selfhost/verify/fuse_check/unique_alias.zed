@@ -85,7 +85,7 @@ local record_gamma_branches(brs: [int], nid: int, pos: int, bfs: OwnerBfs) -> Ow
 /// Enqueues unvisited direct child regions of node [nid] at `(rid, pos)` during BFS.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [rid]: Parent `RegionId`.
 /// - [nid]: Owning control `NodeId`.
 /// - [pos]: Position of [nid] in [rid].
@@ -116,7 +116,14 @@ local enqueue_node_children(
     child = get_int(children, ci, -1);
     if child >= 0 && child < nb.len && get_int(nb, child, -1) < 0 {
       creg = m.regions[child] else #outOfBounds -> region_empty();
-      child_nb = match creg.kind { #thetaBody -> child, #lambda -> child, _ -> owner };
+      child_nb = match creg.kind {
+        #thetaBody -> child,
+        #lambda -> child,
+        #parBoolBranch -> child,
+        #parForkBranch -> child,
+        #dagChunk -> child,
+        _ -> owner,
+      };
       child_lo = match creg.kind { #lambda -> child, _ -> lam_owner };
       nb' = set_int(nb, child, child_nb);
       lo' = set_int(lo, child, child_lo);
@@ -139,15 +146,15 @@ local enqueue_node_children(
   }
 }
 
-/// Computes [RegionOwners] for every reachable region in [m] via `O(V + E)` iterative BFS.
+/// Computes `RegionOwners` for every reachable region in [m] via `O(V + E)` iterative BFS.
 ///
 /// Mirrors `unique_alias::build_region_owners`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 ///
 /// ## Returns
-/// Populated [RegionOwners].
+/// Populated `RegionOwners`.
 local build_region_owners(m: ZirModule) -> RegionOwners {
   r_len = m.regions.len;
   empty_q: [int] = [];
@@ -224,13 +231,13 @@ local build_region_owners(m: ZirModule) -> RegionOwners {
   )
 }
 
-/// Appends one [UseSite] to `sites[vid]` when [vid] is marked unique in [is_unique].
+/// Appends one `UseSite` to `sites[vid]` when [vid] is marked unique in [is_unique].
 ///
 /// ## Params
-/// - [sites]: Map from `ValueId` to its recorded [UseSite] array.
+/// - [sites]: Map from `ValueId` to its recorded `UseSite` array.
 /// - [is_unique]: Dense `ValueId -> bool` unique mask.
 /// - [vid]: Target `ValueId`.
-/// - [site]: Recorded [UseSite].
+/// - [site]: Recorded `UseSite`.
 ///
 /// ## Returns
 /// Updated `sites` map.
@@ -247,11 +254,11 @@ local push_site_if_unique(sites: Map(int, [UseSite]), is_unique: [bool], vid: in
 /// Mirrors the region loop of `unique_alias::collect_use_sites` in `O(V + E)` time.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [is_unique]: Dense boolean mask of `AliasClass::Unique` values.
 ///
 /// ## Returns
-/// Map from unique `ValueId` to its ordered [UseSite] list.
+/// Map from unique `ValueId` to its ordered `UseSite` list.
 local collect_region_use_sites(m: ZirModule, is_unique: [bool]) -> Map(int, [UseSite]) = loop rid {
   initial sites: Map(int, [UseSite]) = Map();
   while rid < m.regions.len;
@@ -303,7 +310,7 @@ local collect_region_use_sites(m: ZirModule, is_unique: [bool]) -> Map(int, [Use
 /// the node input, so it is not a second use.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [kp_val]: Keypath-annotated `ValueId`.
 /// - [src]: Keypath source `ValueId`.
 ///
@@ -331,12 +338,12 @@ local keypath_source_is_producer_input(m: ZirModule, kp_val: int, src: int) -> b
 /// Mirrors the `module.keypaths` loop of `unique_alias::collect_use_sites`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [is_unique]: Dense boolean mask of `AliasClass::Unique` values.
 /// - [sites]: Use sites collected from regions.
 ///
 /// ## Returns
-/// Updated map from unique `ValueId` to its [UseSite] list.
+/// Updated map from unique `ValueId` to its `UseSite` list.
 local push_keypath_sites(m: ZirModule, is_unique: [bool], sites: Map(int, [UseSite])) -> Map(
   int,
   [UseSite],
@@ -369,11 +376,11 @@ local push_keypath_sites(m: ZirModule, is_unique: [bool], sites: Map(int, [UseSi
 /// Mirrors `unique_alias::collect_use_sites` in `O(V + E)` time: region uses first, then keypath uses.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [is_unique]: Dense boolean mask of `AliasClass::Unique` values.
 ///
 /// ## Returns
-/// Map from unique `ValueId` to its ordered [UseSite] list.
+/// Map from unique `ValueId` to its ordered `UseSite` list.
 local collect_use_sites(m: ZirModule, is_unique: [bool]) -> Map(int, [UseSite]) = push_keypath_sites(
   m,
   is_unique,
@@ -387,7 +394,7 @@ local collect_use_sites(m: ZirModule, is_unique: [bool]) -> Map(int, [UseSite]) 
 /// `unique_alias::find_multi_use_unique_values`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 ///
 /// ## Returns
 /// Deterministic ascending list of conflicting unique `ValueId`s.
@@ -434,10 +441,10 @@ find_multi_use_unique_values(m: ZirModule) -> [int] {
 /// `unique_alias::downgrade_shared_container_aliases`.
 ///
 /// ## Params
-/// - [m]: Input [ZirModule].
+/// - [m]: Input `ZirModule`.
 ///
 /// ## Returns
-/// Updated [ZirModule] with conflicting unique edges downgraded to `#shared`.
+/// Updated `ZirModule` with conflicting unique edges downgraded to `#shared`.
 downgrade_shared_container_aliases(m: ZirModule) -> ZirModule {
   bad = find_multi_use_unique_values(m);
   if bad.len == 0 { m } else {

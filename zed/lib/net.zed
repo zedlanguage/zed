@@ -422,10 +422,10 @@ http_uint_ascii(n: int) -> [int] {
     if n <= 0 {
         [48]
     } else {
-        local lp = loop step {
+        local lp = loop {
             initial cur = n;
             initial rev: [int] = [];
-            while step < 12 && cur > 0;
+            while cur > 0;
             rev' = rev.push(48 + (cur mod 10));
             cur' = cur div 10;
         };

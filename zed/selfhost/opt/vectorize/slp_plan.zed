@@ -291,11 +291,12 @@ plan_module_slp_packs_with_guards(
 ) -> SlpPackPlan | VecError = match validate_module(module) {
   #err(ze) -> #invalidZir(zir_error_show(ze)),
   #ok -> {
+    eff_crypto = is_cryptosafe || module.cryptosafe_funcs.len > 0;
     non_affine = collect_non_affine_nodes(module, non_affine_nodes);
     acc = loop rid {
       initial .cur = SlpAcc(packs: [], packed_nodes: 0, skipped_nodes: 0);
       while rid < module.regions.len;
-      cur' = pack_single_region(module, rid, target, is_cryptosafe, non_affine, cur);
+      cur' = pack_single_region(module, rid, target, eff_crypto, non_affine, cur);
     }.cur;
     SlpPackPlan(
       target:,

@@ -8,19 +8,19 @@
 //! - [is_const_zero] recognizes `+0.0`, `-0.0`, `+0.0f32`, `-0.0f32`, exact `0/1`, and `0`.
 //! - [is_const_one] recognizes `1.0`, `1.0f32`, exact `1/1`, and `1`.
 
+import intern.interner.{sym_id};
+
 import num.float.{F32_SIGN_MASK, F64_SIGN_MASK, canon_f64_to_bits};
 
 import num.float32.{canon_f32_to_bits};
 
 import num.rat.{rat_eq, rat_is_zero, rat_one};
 
-import zir.ad_jvp.shared.{type_has_atom_union};
-
 import zir.ad_jvp.shared_ty.{zir_type_eq};
 
 import zir.arr.{get_int};
 
-import zir.facts.{ZirType};
+import zir.facts.{ZirRecordField, ZirType};
 
 import zir.ir.{ZirModule, zir_edge_fact};
 
@@ -91,7 +91,68 @@ is_const_one(consts: Map(int, ConstVal), v: int) -> bool = if !consts.contains(v
 ///
 /// ## Returns
 /// `true` when any nested atom appears inside `Atom`, `Union`, `Tuple`, `Record`, or `Array`.
-has_atom_union(ty: ZirType) -> bool = type_has_atom_union(ty);
+has_atom_union(ty: ZirType) -> bool {
+  def_t: ZirType = #unit;
+  def_f = ZirRecordField(field: sym_id(0), ty: #unit);
+  empty_s: [ZirType] = [];
+  loop {
+    initial stk: [ZirType] = [ty];
+    initial .hit = false;
+    while stk.len > 0 && !hit;
+    (rest, cur) = stk.pop() else #empty -> (empty_s, def_t);
+    match cur {
+      #atomAny -> {
+        hit' = true;
+        stk' = rest;
+      },
+      #atomSym(_) -> {
+        hit' = true;
+        stk' = rest;
+      },
+      #unknown -> {
+        hit' = true;
+        stk' = rest;
+      },
+      #union(ms) -> {
+        stk' = loop i {
+          initial .s = rest;
+          while i < ms.len;
+          s' = s.push(ms[i] else #outOfBounds -> def_t);
+        }.s;
+      },
+      #tuple(ms) -> {
+        stk' = loop i {
+          initial .s = rest;
+          while i < ms.len;
+          s' = s.push(ms[i] else #outOfBounds -> def_t);
+        }.s;
+      },
+      #record(fs) -> {
+        stk' = loop i {
+          initial .s = rest;
+          while i < fs.len;
+          f = fs[i] else #outOfBounds -> def_f;
+          s' = s.push(f.ty);
+        }.s;
+      },
+      #array(e) -> {
+        stk' = rest.push(e);
+      },
+      #set(e) -> {
+        stk' = rest.push(e);
+      },
+      #range(e) -> {
+        stk' = rest.push(e);
+      },
+      #map(k, v) -> {
+        stk' = rest.push(k).push(v);
+      },
+      _ -> {
+        stk' = rest;
+      },
+    };
+  }.hit
+}
 
 /// Returns `true` iff any `ValueId` in [vals] has an atom-bearing `ZirType` (`any_atom_union`).
 ///

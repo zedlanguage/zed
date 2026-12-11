@@ -2,7 +2,7 @@
 //! $R_2$ (`design/04-05 §4.3`).
 //!
 //! Mirrors: crates/zed-verify/src/fptaylor/taylor.rs (`analyze_fptaylor_dag` and `verify_fptaylor_dag`)
-//! 1-to-1 using outward-rounded [DyadicInterval] passes and fail-closed overflow and range checks.
+//! 1-to-1 using outward-rounded `DyadicInterval` passes and fail-closed overflow and range checks.
 
 import verify.fptaylor.dyadic.{dyadic_add_hi, dyadic_div_hi, dyadic_mul_hi, dyadic_to_rat_hi};
 
@@ -90,7 +90,7 @@ local forward_step(dag: FpTaylorDag, idx: int, st: ForwardTables) -> ForwardRes 
   node = dag.nodes[idx] else #outOfBounds -> fp_node_default();
   match validate_node_operands(idx, node) {
     #err(e) -> #err(e),
-    #ok -> match node_rounding_params(idx, node) {
+    #ok -> match node_rounding_params(idx, node, dag) {
       #err(e) -> #err(e),
       #ok(rp) -> match eval_exact_node(idx, node.op, st.vals) {
         #err(e) -> #err(e),

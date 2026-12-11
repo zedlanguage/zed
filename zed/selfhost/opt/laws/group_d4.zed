@@ -307,7 +307,7 @@ local inner_already_sorted(m: ZirModule, idx: ModuleIndex, v: int, flags: int) -
   src = idx_producer(idx, v);
   if src < 0 || !node_is_prim(m, src, #seqSort) { false } else {
     match input_const_i64(m, idx, src, 1) {
-      #some(sf) -> bitAnd(sf, sort_flag_reverse_only() + sort_flag_has_key_fn()) == 0
+      #some(sf) -> bitAnd(sf, sort_flag_reverse_only() + sort_flag_has_key_fn() + sort_flag_elide_noop()) == 0
         && bitAnd(sf, sort_flag_desc()) == bitAnd(flags, sort_flag_desc()),
       #none -> false,
     }

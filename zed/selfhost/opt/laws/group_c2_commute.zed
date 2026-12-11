@@ -6,6 +6,8 @@
 //! of `apply_const_gamma_elim`) 1-to-1 in pure `SyntaxMode::DotAssign` Zed with the nested-`#gamma`
 //! branch-pool fix (cloning all branches before reserving `region_pool` span).
 
+import opt.laws.boundary_repr.{region_inline_preserves_boundary_repr};
+
 import opt.laws.clone.{clone_region_tree, inline_region_into, node_span, set_region_results};
 
 import opt.laws.guards.{
@@ -329,9 +331,14 @@ try_const_gamma_one(
   outputs = node_outputs_arr(m, nid);
   brs = region_slice_arr(m, branches);
   chosen = chosen_branch(m, idx, inputs, brs);
-  if chosen < 0 || !debug_filter_allows(#conditionalCommuting, [node_span(m, nid)], config) {
-    (m, batch)
-  } else {
+  resolved_fwd = loop i {
+    initial .out: [int] = [];
+    while i + 1 < inputs.len;
+    out' = out.push(batch_resolve(batch, get_int(inputs, i + 1, -1)));
+  }.out;
+  if chosen < 0
+    || !region_inline_preserves_boundary_repr(m, idx.boundary_reqs, chosen, resolved_fwd, outputs)
+    || !debug_filter_allows(#conditionalCommuting, [node_span(m, nid)], config) { (m, batch) } else {
     (m1, b1, res) = inline_region_into(m, batch, idx, chosen, rid, nid, inputs.slice(1, inputs.len));
     b2 = batch_mark_dead(subst_zip(b1, outputs, res), nid);
     (m1, batch_record_fire(b2, nid, #conditionalCommuting, #controlRewrite(nid, #none), #none))

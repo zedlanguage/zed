@@ -1,0 +1,198 @@
+//! Construction helpers and source/content-hash verification for `PreludeInterface` (`R2-04`).
+//!
+//! Mirrors: crates/zed-resolve/src/prelude_interface_verify.rs
+
+import hash.digest.{Digest, digest_eq};
+
+import hash.hasher.{hasher_hash_str};
+
+import resolve.deps.arr.{get_int};
+
+import resolve.deps.ast.{AstArena, ast_decl};
+
+import resolve.deps.intern.{StringInterner, SymId, interner_resolve_or_empty};
+
+import resolve.deps.sort.{sort_dedup_ints, sort_dedup_strs};
+
+import resolve.deps.text.{str_byte};
+
+import resolve.prelude_interface_types.{
+  PreludeDeclInterface,
+  PreludeDeclKind,
+  PreludeInterface,
+  PreludeInterfaceError,
+  PreludeUnitInterface,
+  prelude_decl_interface_empty,
+  prelude_unit_interface_empty,
+};
+
+import resolve.prelude_load_core.{LoadedPrelude, compute_prelude_bundle_hash};
+
+import resolve.prelude_scan.{CodeIdentToken, collect_code_ident_tokens_range};
+
+/// Synced `struct` `DeclIdentity` mirroring Rust implementation.
+struct DeclIdentity { sym: SymId, kind: PreludeDeclKind, is_local: bool }
+
+/// Synced `fn` `resolve_sorted_names` mirroring Rust implementation.
+resolve_sorted_names(syms: [SymId], interner: StringInterner) -> [Utf8String] {
+  raw = loop i {
+    initial .out: [Utf8String] = [];
+    while i < syms.len;
+    s = syms[i] else #outOfBounds -> SymId(raw: 0);
+    out' = out.push(interner_resolve_or_empty(interner, s));
+  }.out;
+  sort_dedup_strs(raw)
+}
+
+/// Synced `fn` `decl_identities` mirroring Rust implementation.
+decl_identities(arena: AstArena, raw_id: int) -> [DeclIdentity] {
+  inner = loop {
+    initial .id = raw_id;
+    initial done = false;
+    while !done;
+    match ast_decl(arena, id) {
+      #declAnnotated(a) -> {
+        id' = a.decl;
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  }.id;
+  match ast_decl(arena, inner) {
+    #declFunction(f) -> [DeclIdentity(sym: f.name, kind: #pdkValue, is_local: f.local_kw)],
+    #declMethod(m) -> [DeclIdentity(sym: m.name, kind: #pdkValue, is_local: m.local_kw)],
+    #declSignature(s) -> [DeclIdentity(sym: s.name, kind: #pdkValue, is_local: s.local_kw)],
+    #declStruct(st) -> [DeclIdentity(sym: st.name, kind: #pdkStruct, is_local: st.local_kw)],
+    #declTypeAlias(ta) -> [DeclIdentity(sym: ta.name, kind: #pdkTypeAlias, is_local: ta.local_kw)],
+    #declBind(b) -> loop i {
+      initial .out: [DeclIdentity] = [];
+      while i < b.targets.len;
+      t = b.targets[i] else #outOfBounds -> #bindWild;
+      out' = match t {
+        #bindName(sym) -> out.push(DeclIdentity(sym:, kind: #pdkValue, is_local: b.local_kw)),
+        #bindWild -> out,
+      };
+    }.out,
+    _ -> [],
+  }
+}
+
+/// Synced `fn` `populate_decl_deps` mirroring Rust implementation.
+populate_decl_deps(loaded: LoadedPrelude, decls: [PreludeDeclInterface]) -> [PreludeDeclInterface] {
+  // Build flat O(D) forward-star index from `decl.name` to declaration indices.
+  idx_st = loop i {
+    initial .head: Map(Utf8String, int) = Map();
+    initial .nxt: [int] = [];
+    while i < decls.len;
+    d = decls[i] else #outOfBounds -> prelude_decl_interface_empty();
+    prev = head.get(d.name) else #notFound -> -1;
+    nxt' = nxt.push(prev);
+    head' = head.set(d.name, i);
+  };
+  unit_bytes = loop u {
+    initial .ubs: [Bytes] = [];
+    while u < loaded.units.len;
+    src = match loaded.units[u] { #outOfBounds -> "", unit -> unit.source };
+    ubs' = ubs.push(src.bytes());
+  }.ubs;
+  empty_bs = "".bytes();
+  loop i {
+    initial .out: [PreludeDeclInterface] = [];
+    while i < decls.len;
+    d = decls[i] else #outOfBounds -> prelude_decl_interface_empty();
+    deps = if d.unit_idx < 0 || d.unit_idx >= unit_bytes.len { [] } else {
+      bs = unit_bytes[d.unit_idx] else #outOfBounds -> empty_bs;
+      toks = collect_code_ident_tokens_range(bs, d.span_start, d.span_end);
+      raw_deps = loop ti {
+        initial .acc: [int] = [];
+        while ti < toks.len;
+        tok = toks[ti] else #outOfBounds -> CodeIdentToken(ident: "", start: 0, end: 0);
+        acc' = loop {
+          initial cur = idx_st.head.get(tok.ident) else #notFound -> -1;
+          initial .a = acc;
+          while cur >= 0;
+          if cur != i {
+            a' = a.push(cur);
+          };
+          cur' = get_int(idx_st.nxt, cur, -1);
+        }.a;
+      }.acc;
+      sort_dedup_ints(raw_deps)
+    };
+    out' = out.push(d with { deps = deps });
+  }.out
+}
+
+/// Synced `fn` `is_utf8_char_boundary` mirroring Rust implementation.
+local is_utf8_char_boundary(src: Utf8String, off: int) -> bool = if off == 0 || off == src.byte_len {
+  true
+} else if off < 0 || off > src.byte_len { false } else {
+  // A byte is NOT a UTF-8 char boundary iff it is a continuation byte (`0x80..=0xBF`, top two bits `10`).
+  bitAnd(str_byte(src, off), 192) != 128
+};
+
+/// Synced `fn` `validate_decl_spans` mirroring Rust implementation.
+local validate_decl_spans(
+  decls: [PreludeDeclInterface],
+  specs: [([Utf8String], Utf8String, Utf8String)],
+) -> #ok | #err(PreludeInterfaceError) = loop i {
+  initial .err: #ok | #err(PreludeInterfaceError) = #ok;
+  while i < decls.len && err is #ok;
+  d = decls[i] else #outOfBounds -> prelude_decl_interface_empty();
+  if d.unit_idx < 0 || d.unit_idx >= specs.len {
+    err' = #err(#piInvalidIndex("unit_idx", d.unit_idx, specs.len));
+  } else {
+    src = (specs[d.unit_idx] else #outOfBounds -> ([], "", ""))[2];
+    if d.span_start > d.span_end
+      || d.span_end > src.byte_len
+      || !is_utf8_char_boundary(src, d.span_start)
+      || !is_utf8_char_boundary(src, d.span_end) {
+      err' = #err(#piInvalidSpan(i, d.span_start, d.span_end));
+    };
+  };
+}.err;
+
+/// Synced `fn` `str_arr_eq` mirroring Rust implementation.
+local str_arr_eq(a: [Utf8String], b: [Utf8String]) -> bool = a.len == b.len
+  && loop i {
+    initial .ok = true;
+    while i < a.len && ok;
+    ok' = (a[i] else #outOfBounds -> "") == (b[i] else #outOfBounds -> "");
+  }.ok;
+
+/// Synced `fn` `verify_against_unit_sources` mirroring Rust implementation.
+verify_against_unit_sources(iface: PreludeInterface, specs: [([Utf8String], Utf8String, Utf8String)]) -> #ok
+  | #err(PreludeInterfaceError) {
+  if iface.units.len != specs.len { #err(#piUnitCountMismatch(specs.len, iface.units.len)) } else {
+    st = loop i {
+      initial .entries: [(Utf8String, Utf8String, Digest)] = [];
+      initial .err: #ok | #err(PreludeInterfaceError) = #ok;
+      while i < specs.len && err is #ok;
+      u = iface.units[i] else #outOfBounds -> prelude_unit_interface_empty();
+      sp = specs[i] else #outOfBounds -> ([], "", "");
+      if u.dotted != sp[1] || !str_arr_eq(u.path, sp[0]) {
+        err' = #err(#piUnitPathMismatch(sp[1], u.dotted));
+      } else {
+        actual_src = hasher_hash_str(#source, sp[2]);
+        if !digest_eq(u.source_hash, actual_src) {
+          err' = #err(#piSourceHashMismatch(sp[1], u.source_hash, actual_src));
+        } else {
+          entries' = entries.push((sp[1], sp[2], u.export_address));
+        };
+      };
+    };
+    match st.err {
+      #err(e) -> #err(e),
+      #ok -> match validate_decl_spans(iface.decls, specs) {
+        #err(e) -> #err(e),
+        #ok -> {
+          expected_bundle = compute_prelude_bundle_hash(st.entries);
+          if !digest_eq(iface.content_hash, expected_bundle) {
+            #err(#piContentHashMismatch(expected_bundle, iface.content_hash))
+          } else { #ok }
+        },
+      },
+    }
+  }
+}

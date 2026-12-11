@@ -1,0 +1,156 @@
+//! Lexical resolution, alpha-normalized export hashing, and reference scanning for `Expr::Remap`.
+//!
+//! Mirrors: crates/zed-resolve/src/walk_remap.rs
+
+import hash.hasher.{FramedHasher};
+
+import resolve.deps.ast_expr.{AstRemapBinder, AstRemapClause, AstRemapOutLevel};
+
+import resolve.deps.ast_ops.{BindTarget};
+
+import resolve.deps.intern.{StringInterner, SymId, interner_resolve_or_empty};
+
+import resolve.export_hash_core.{HashWork, RefWork};
+
+import resolve.walk_ctx.{Work, WorkBindLocal};
+
+import resolve.walk_push.{wpush};
+
+import span.types.{Span, span_synthetic};
+
+/// Synced `fn` `binder_target` mirroring Rust implementation.
+local binder_target(b: AstRemapBinder) -> BindTarget = match b.name {
+  #none -> #bindWild,
+  sym -> #bindName(sym),
+};
+
+/// Synced `fn` `dummy_remap_binder` mirroring Rust implementation.
+local dummy_remap_binder() -> AstRemapBinder = AstRemapBinder(name: #none, span: span_synthetic());
+
+/// Synced `fn` `dummy_remap_level` mirroring Rust implementation.
+local dummy_remap_level() -> AstRemapOutLevel = AstRemapOutLevel(
+  label: #none,
+  expr: -1,
+  span: span_synthetic(),
+);
+
+/// Synced `fn` `remap_child_exprs_rev` mirroring Rust implementation.
+remap_child_exprs_rev(r: AstRemapClause) -> [int] {
+  base: [int] = if r.reducer >= 0 then [r.reducer, r.out_val] else [r.out_val];
+  with_keys = loop {
+    initial idx = r.out_keys.len;
+    initial .out = base;
+    while idx > 0;
+    ni = idx - 1;
+    lv = r.out_keys[ni] else #outOfBounds -> dummy_remap_level();
+    out' = out.push(lv.expr);
+    idx' = ni;
+  }.out;
+  with_keys.push(r.source)
+}
+
+/// Synced `fn` `push_remap` mirroring Rust implementation.
+push_remap(r: AstRemapClause, span: Span, work: [Work]) -> [Work] {
+  w0: [Work] = if r.reducer >= 0 then wpush(work, #workExpr(r.reducer)) else work;
+  w1 = wpush(wpush(w0, #workExitScope), #workExpr(r.out_val));
+  w2 = loop {
+    initial idx = r.out_keys.len;
+    initial .w = w1;
+    while idx > 0;
+    ni = idx - 1;
+    lv = r.out_keys[ni] else #outOfBounds -> dummy_remap_level();
+    w' = wpush(w, #workExpr(lv.expr));
+    idx' = ni;
+  }.w;
+  w3 = wpush(
+    w2,
+    #workBindLocal(
+      WorkBindLocal(target: binder_target(r.val_binder), span: r.val_binder.span, must_read: false),
+    ),
+  );
+  w4 = loop {
+    initial idx = r.key_binders.len;
+    initial .w = w3;
+    while idx > 0;
+    ni = idx - 1;
+    b = r.key_binders[ni] else #outOfBounds -> dummy_remap_binder();
+    w' = wpush(w, #workBindLocal(WorkBindLocal(target: binder_target(b), span: b.span, must_read: false)));
+    idx' = ni;
+  }.w;
+  wpush(wpush(w4, #workEnterScope(#skLambda, span)), #workExpr(r.source))
+}
+
+/// Synced `fn` `hash_remap_expr` mirroring Rust implementation.
+hash_remap_expr(r: AstRemapClause, interner: StringInterner, h: FramedHasher, work: [HashWork]) -> (
+  FramedHasher,
+  [HashWork],
+) {
+  h0 = h
+    .write_tag(0x5E)
+    .write_bool(r.input_tupled)
+    .write_bool(r.output_tupled)
+    .write_u64(r.key_binders.len)
+    .write_u64(r.out_keys.len)
+    .write_bool(r.reducer >= 0);
+  h1 = loop i {
+    initial .ch = h0;
+    while i < r.out_keys.len;
+    lv = r.out_keys[i] else #outOfBounds -> dummy_remap_level();
+    ch' = match lv.label {
+      #none -> ch.write_bool(false),
+      lbl -> ch.write_bool(true).write_str(interner_resolve_or_empty(interner, lbl)),
+    };
+  }.ch;
+  h2 = match r.val_label {
+    #none -> h1.write_bool(false),
+    lbl -> h1.write_bool(true).write_str(interner_resolve_or_empty(interner, lbl)),
+  };
+  w0: [HashWork] = if r.reducer >= 0 then work.push(#hwExpr(r.reducer)) else work;
+  w1 = w0.push(#hwPopScope).push(#hwExpr(r.out_val));
+  w2 = loop {
+    initial idx = r.out_keys.len;
+    initial .w = w1;
+    while idx > 0;
+    ni = idx - 1;
+    lv = r.out_keys[ni] else #outOfBounds -> dummy_remap_level();
+    w' = w.push(#hwExpr(lv.expr));
+    idx' = ni;
+  }.w;
+  w3 = match r.val_binder.name { #none -> w2, sym -> w2.push(#hwBindLocal(sym)) };
+  w4 = loop {
+    initial idx = r.key_binders.len;
+    initial .w = w3;
+    while idx > 0;
+    ni = idx - 1;
+    b = r.key_binders[ni] else #outOfBounds -> dummy_remap_binder();
+    w' = match b.name { #none -> w, sym -> w.push(#hwBindLocal(sym)) };
+    idx' = ni;
+  }.w;
+  (h2, w4.push(#hwPushScope).push(#hwExpr(r.source)))
+}
+
+/// Synced `fn` `push_ref_remap` mirroring Rust implementation.
+push_ref_remap(r: AstRemapClause, work: [RefWork]) -> [RefWork] {
+  w0: [RefWork] = if r.reducer >= 0 then work.push(#rwExpr(r.reducer)) else work;
+  w1 = w0.push(#rwPopScope).push(#rwExpr(r.out_val));
+  w2 = loop {
+    initial idx = r.out_keys.len;
+    initial .w = w1;
+    while idx > 0;
+    ni = idx - 1;
+    lv = r.out_keys[ni] else #outOfBounds -> dummy_remap_level();
+    w' = w.push(#rwExpr(lv.expr));
+    idx' = ni;
+  }.w;
+  w3 = match r.val_binder.name { #none -> w2, sym -> w2.push(#rwBind(sym)) };
+  w4 = loop {
+    initial idx = r.key_binders.len;
+    initial .w = w3;
+    while idx > 0;
+    ni = idx - 1;
+    b = r.key_binders[ni] else #outOfBounds -> dummy_remap_binder();
+    w' = match b.name { #none -> w, sym -> w.push(#rwBind(sym)) };
+    idx' = ni;
+  }.w;
+  w4.push(#rwPushScope).push(#rwExpr(r.source))
+}

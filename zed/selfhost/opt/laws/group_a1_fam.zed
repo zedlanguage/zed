@@ -5,7 +5,7 @@
 
 import opt.laws.clone.{node_span, set_region_results};
 
-import opt.laws.guards.{debug_filter_allows, is_float_type, is_pure_total_lambda_val};
+import opt.laws.guards.{debug_filter_allows, is_float_type, is_pure_total_lambda_val, lambda_arity};
 
 import opt.laws.index.{
   ModuleIndex,
@@ -200,40 +200,44 @@ local fuse_lambda_affine(
   rid: int,
   anchor: int,
   mt: FamReindexMatch,
-) -> (ZirModule, RewriteBatch, bool, int) = if !is_pure_total_lambda_val(m, idx, mt.fam_val)
-  || mt.slope != 1 && mt.slope != -1 { (m, batch, false, -1) } else {
-  cap_fam = batch_resolve(batch, mt.fam_val);
-  fam_fact = edge_fact_of(m, cap_fam);
-  int_fact = edge_fact_typed(#int);
-  (m1, b1, body, params) = batch_create_region(m, batch, #lambda, [int_fact, fam_fact]);
-  (m2, b2, _, off_v) = batch_emit_const(m1, b1, body, -1, #int(mt.offset), int_fact, mt.sp_r);
-  (m3, b3, _, shifted) = batch_emit_prim(
-    m2,
-    b2,
-    body,
-    -1,
-    #sub,
-    [get_int(params, 0, -1), off_v],
-    int_fact,
-    mt.sp_r,
-  );
-  (m4, b4, inv_k) = if mt.slope == -1 {
-    (m_n, b_n, _, neg_v) = batch_emit_prim(m3, b3, body, -1, #neg, [shifted], int_fact, mt.sp_r);
-    (m_n, b_n, neg_v)
-  } else { (m3, b3, shifted) };
-  (m5, b5, _, res) = batch_emit_apply_indirect(
-    m4,
-    b4,
-    body,
-    -1,
-    [get_int(params, 1, -1), inv_k],
-    edge_fact_unknown(),
-    mt.sp_r,
-  );
-  m6 = set_region_results(m5, body, [res]);
-  (m7, b6, _, lam_v) = batch_emit_lambda(m6, b5, rid, anchor, body, [cap_fam], [#int], [#unknown], mt.sp_r);
-  (m7, b6, true, lam_v)
-};
+) -> (ZirModule, RewriteBatch, bool, int) {
+  arity_ok = match lambda_arity(m, idx, mt.fam_val) { #some((1, 1)) -> true, _ -> false };
+  if !is_pure_total_lambda_val(m, idx, mt.fam_val) || !arity_ok || mt.slope != 1 && mt.slope != -1 {
+    (m, batch, false, -1)
+  } else {
+    cap_fam = batch_resolve(batch, mt.fam_val);
+    fam_fact = edge_fact_of(m, cap_fam);
+    int_fact = edge_fact_typed(#int);
+    (m1, b1, body, params) = batch_create_region(m, batch, #lambda, [int_fact, fam_fact]);
+    (m2, b2, _, off_v) = batch_emit_const(m1, b1, body, -1, #int(mt.offset), int_fact, mt.sp_r);
+    (m3, b3, _, shifted) = batch_emit_prim(
+      m2,
+      b2,
+      body,
+      -1,
+      #sub,
+      [get_int(params, 0, -1), off_v],
+      int_fact,
+      mt.sp_r,
+    );
+    (m4, b4, inv_k) = if mt.slope == -1 {
+      (m_n, b_n, _, neg_v) = batch_emit_prim(m3, b3, body, -1, #neg, [shifted], int_fact, mt.sp_r);
+      (m_n, b_n, neg_v)
+    } else { (m3, b3, shifted) };
+    (m5, b5, _, res) = batch_emit_apply_indirect(
+      m4,
+      b4,
+      body,
+      -1,
+      [get_int(params, 1, -1), inv_k],
+      edge_fact_unknown(),
+      mt.sp_r,
+    );
+    m6 = set_region_results(m5, body, [res]);
+    (m7, b6, _, lam_v) = batch_emit_lambda(m6, b5, rid, anchor, body, [cap_fam], [#int], [#unknown], mt.sp_r);
+    (m7, b6, true, lam_v)
+  }
+}
 
 /// Implementation of Law 3 (`FamReindexFusion`): `reindex(fam(D, g), r) ≡ fam(r(D), g ∘ r⁻¹)`.
 ///

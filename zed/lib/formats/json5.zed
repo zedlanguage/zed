@@ -15,12 +15,19 @@ local j5_step(pos: int, mode: int, stack: [int], sp: int, out: [int], vals: int,
 };
 
 local j5_b(buf: [int], i: int) -> int =
-    if i < 0 || i >= buf.len() { -1 } else { bitAnd(buf[i] else #outOfBounds -> 0, 0xFF) };
+    if i < 0 || i >= buf.len() { -1 } else { local v = buf[i] else #outOfBounds -> -1; if v < 0 || v > 255 { -2 } else { v } };
 local j5_get(v: [int], i: int, def: int) -> int = v[i] else #outOfBounds -> def;
 local j5_is_digit(b: int) -> bool = b >= 48 && b <= 57;
 local j5_hex_val(b: int) -> int =
     if b >= 48 && b <= 57 { b - 48 } else if b >= 65 && b <= 70 { b - 55 } else if b >= 97 && b <= 102 { b - 87 } else { -1 };
+local j5_hex4(buf: [int], p: int) -> int {
+    local d0 = j5_hex_val(j5_b(buf, p)); local d1 = j5_hex_val(j5_b(buf, p + 1));
+    local d2 = j5_hex_val(j5_b(buf, p + 2)); local d3 = j5_hex_val(j5_b(buf, p + 3));
+    if d0 < 0 || d1 < 0 || d2 < 0 || d3 < 0 { -1 } else { d0 * 4096 + d1 * 256 + d2 * 16 + d3 }
+}
 local j5_hex_char(n: int) -> int = if n < 10 { 48 + n } else { 87 + n };
+local j5_emit_u4(out: [int], cp: int) -> [int] =
+    out.push(92).push(117).push(j5_hex_char(shr(cp, 12))).push(j5_hex_char(bitAnd(shr(cp, 8), 15))).push(j5_hex_char(bitAnd(shr(cp, 4), 15))).push(j5_hex_char(bitAnd(cp, 15)));
 local j5_is_id_start(b: int) -> bool = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 || b == 36 || b >= 128;
 local j5_is_id_cont(b: int) -> bool = j5_is_id_start(b) || j5_is_digit(b);
 local j5_append(dst: [int], src: [int]) -> [int] {
@@ -138,22 +145,22 @@ local j5_transcode_string(buf: [int], start: int, dst: [int]) -> J5StrRes {
         local is_u = is_esc && e1 == 117;
         local xh0 = if is_x { j5_hex_val(j5_b(buf, p + 2)) } else { 0 };
         local xh1 = if is_x { j5_hex_val(j5_b(buf, p + 3)) } else { 0 };
-        local uh0 = if is_u { j5_hex_val(j5_b(buf, p + 2)) } else { 0 };
-        local uh1 = if is_u { j5_hex_val(j5_b(buf, p + 3)) } else { 0 };
-        local uh2 = if is_u { j5_hex_val(j5_b(buf, p + 4)) } else { 0 };
-        local uh3 = if is_u { j5_hex_val(j5_b(buf, p + 5)) } else { 0 };
+        local ucp = if is_u { j5_hex4(buf, p + 2) } else { 0 };
+        local is_hi = is_u && ucp >= 0xD800 && ucp <= 0xDBFF; local is_lo = is_u && ucp >= 0xDC00 && ucp <= 0xDFFF;
+        local lo_cp = if is_hi && j5_b(buf, p + 6) == 92 && j5_b(buf, p + 7) == 117 { j5_hex4(buf, p + 8) } else { -1 };
+        local pair_ok = !is_hi || (lo_cp >= 0xDC00 && lo_cp <= 0xDFFF);
         local bad_zero = is_esc && e1 == 48 && p + 2 < n && j5_is_digit(j5_b(buf, p + 2));
         local bad_oct = is_esc && e1 >= 49 && e1 <= 57;
         local u8_e = if is_esc && e1 >= 128 { j5_utf8_step(buf, p + 1, n) } else { 1 };
         local u8 = if !eof && !is_end && !is_ctl && !is_esc && b >= 128 { j5_utf8_step(buf, p, n) } else { 1 };
-        local bad_esc = is_esc && (e1 < 0 || u8_e < 0 || (is_x && (xh0 < 0 || xh1 < 0)) || (is_u && (uh0 < 0 || uh1 < 0 || uh2 < 0 || uh3 < 0)) || bad_zero || bad_oct);
+        local bad_esc = is_esc && (e1 < 0 || u8_e < 0 || (is_x && (xh0 < 0 || xh1 < 0)) || (is_u && (ucp < 0 || is_lo || !pair_ok)) || bad_zero || bad_oct);
         err' = if eof || is_ctl || bad_esc || u8 < 0 { 1 } else { 0 };
         done' = is_end;
         out' = if eof || is_ctl || bad_esc || u8 < 0 { out }
                else if is_end { out.push(34) }
                else if is_cont_crlf || is_cont_nl || is_cont_ls { out }
                else if is_x { j5_emit_rfc8259_byte(out, xh0 * 16 + xh1) }
-               else if is_u { out.push(92).push(117).push(j5_hex_char(uh0)).push(j5_hex_char(uh1)).push(j5_hex_char(uh2)).push(j5_hex_char(uh3)) }
+               else if is_u { if is_hi { j5_emit_u4(j5_emit_u4(out, ucp), lo_cp) } else { j5_emit_u4(out, ucp) } }
                else if is_esc {
                    if e1 == 34 || e1 == 92 || e1 == 98 || e1 == 102 || e1 == 110 || e1 == 114 || e1 == 116 { out.push(92).push(e1) }
                    else if e1 == 118 { j5_emit_rfc8259_byte(out, 11) }
@@ -165,7 +172,8 @@ local j5_transcode_string(buf: [int], start: int, dst: [int]) -> J5StrRes {
                else if u8 > 1 { j5_push_span(out, buf, p, u8) }
                else { out.push(b) };
         p' = if is_end { p + 1 } else if is_cont_crlf { p + 3 } else if is_cont_ls { p + 4 }
-             else if is_x { p + 4 } else if is_u { p + 6 } else if is_esc { p + 1 + u8_e } else { p + u8 };
+             else if is_x { p + 4 } else if is_hi { p + 12 } else if is_u { p + 6 }
+             else if is_esc { p + 1 + u8_e } else { p + u8 };
     };
     { next_pos: lp.p, out: lp.out, err: if lp.err != 0 || !lp.done { 1 } else { 0 } }
 }
@@ -364,11 +372,15 @@ local j5_strict_scan_str(buf: [int], start: int) -> int {
             local e1 = if is_esc { j5_b(buf, p + 1) } else { -1 };
             local simple = e1 == 34 || e1 == 92 || e1 == 47 || e1 == 98 || e1 == 102 || e1 == 110 || e1 == 114 || e1 == 116;
             local is_u = is_esc && e1 == 117;
-            local u_ok = !is_u || (j5_hex_val(j5_b(buf, p + 2)) >= 0 && j5_hex_val(j5_b(buf, p + 3)) >= 0 && j5_hex_val(j5_b(buf, p + 4)) >= 0 && j5_hex_val(j5_b(buf, p + 5)) >= 0);
+            local ucp = if is_u { j5_hex4(buf, p + 2) } else { 0 };
+            local is_hi = is_u && ucp >= 0xD800 && ucp <= 0xDBFF;
+            local is_lo = is_u && ucp >= 0xDC00 && ucp <= 0xDFFF;
+            local lo_cp = if is_hi && j5_b(buf, p + 6) == 92 && j5_b(buf, p + 7) == 117 { j5_hex4(buf, p + 8) } else { -1 };
+            local u_ok = !is_u || (ucp >= 0 && !is_lo && (!is_hi || (lo_cp >= 0xDC00 && lo_cp <= 0xDFFF)));
             local u8 = if !eof && !is_end && !is_esc && b >= 128 { j5_utf8_step(buf, p, n) } else { 1 };
             err' = eof || b < 32 || u8 < 0 || (is_esc && ((!simple && !is_u) || !u_ok));
             done' = is_end;
-            p' = if is_end { p + 1 } else if is_u { p + 6 } else if is_esc { p + 2 } else { p + u8 };
+            p' = if is_end { p + 1 } else if is_hi { p + 12 } else if is_u { p + 6 } else if is_esc { p + 2 } else { p + u8 };
         };
         if lp.err || !lp.done { -1 } else { lp.p }
     }
@@ -377,28 +389,15 @@ local j5_strict_scan_str(buf: [int], start: int) -> int {
 local j5_strict_scan_num(buf: [int], start: int) -> int {
     local n = buf.len();
     local p0 = if j5_b(buf, start) == 45 { start + 1 } else { start };
-    if !j5_is_digit(j5_b(buf, p0)) { -1 }
-    else {
-        local p1 = if j5_b(buf, p0) == 48 { p0 + 1 } else {
-            local l1 = loop { initial q = p0 + 1; while q < n && j5_is_digit(j5_b(buf, q)); q' = q + 1; };
-            l1.q
-        };
-        local has_dot = j5_b(buf, p1) == 46;
-        local p2 = if has_dot {
-            if !j5_is_digit(j5_b(buf, p1 + 1)) { -1 }
-            else {
-                local l2 = loop { initial q = p1 + 2; while q < n && j5_is_digit(j5_b(buf, q)); q' = q + 1; };
-                l2.q
-            }
+    if !j5_is_digit(j5_b(buf, p0)) { -1 } else {
+        local p1 = if j5_b(buf, p0) == 48 { p0 + 1 } else { loop { initial q = p0 + 1; while q < n && j5_is_digit(j5_b(buf, q)); q' = q + 1; }.q };
+        local p2 = if j5_b(buf, p1) == 46 {
+            if !j5_is_digit(j5_b(buf, p1 + 1)) { -1 } else { loop { initial q = p1 + 2; while q < n && j5_is_digit(j5_b(buf, q)); q' = q + 1; }.q }
         } else { p1 };
         if p2 < 0 { -1 }
         else if j5_b(buf, p2) == 101 || j5_b(buf, p2) == 69 {
             local ep = if j5_b(buf, p2 + 1) == 43 || j5_b(buf, p2 + 1) == 45 { p2 + 2 } else { p2 + 1 };
-            if !j5_is_digit(j5_b(buf, ep)) { -1 }
-            else {
-                local l3 = loop { initial q = ep + 1; while q < n && j5_is_digit(j5_b(buf, q)); q' = q + 1; };
-                l3.q
-            }
+            if !j5_is_digit(j5_b(buf, ep)) { -1 } else { loop { initial q = ep + 1; while q < n && j5_is_digit(j5_b(buf, q)); q' = q + 1; }.q }
         } else { p2 }
     }
 }

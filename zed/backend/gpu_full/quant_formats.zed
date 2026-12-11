@@ -224,9 +224,11 @@ qf_unpack_i4_byte(byte: int[0..=255]) -> [int] {
   [if lo_u >= 8 then lo_u - 16 else lo_u, if hi_u >= 8 then hi_u - 16 else hi_u]
 }
 
-/// Quantizes `f64` [x] to symmetric signed `i8` (`[-127, 127]`) under positive [scale].
+/// Quantizes finite `f64` [x] to symmetric signed `i8` (`[-127, 127]`) under positive finite [scale].
 qf_quant_i8(x: f64, scale: f64) -> int | QfError {
-  if x != x || !(scale > 0.0) || scale == 1.0 / 0.0 { #invalidCode } else {
+  if x != x || x == 1.0 / 0.0 || x == -1.0 / 0.0 || !(scale > 0.0) || scale == 1.0 / 0.0 {
+    #invalidCode
+  } else {
     neg = x < 0.0;
     ax = (if neg then -x else x) / scale;
     q = if ax >= 127.0 then 127 else qf_round_ties_even(ax, 127);

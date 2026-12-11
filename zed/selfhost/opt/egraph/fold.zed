@@ -209,16 +209,19 @@ apply_const_folds(
     initial .err = sat_err_ok();
     while ri < roots.len && rep.stop_reason == 0 && sat_err_is_ok(err);
     raw_root = get_int(roots, ri, 0);
-    root = uf_find_immutable(g.uf, raw_root);
-    if !taint_is_float(ts, root) && !taint_is_wipe(ts, root) {
-      nodes = egraph_index_nodes_of(index, raw_root);
-      inner = loop ni {
-        initial .g2 = g;
-        initial .t2 = ts;
-        initial .r2 = rep;
-        initial .m2 = merges;
-        initial .e2 = sat_err_ok();
-        while ni < nodes.len && r2.stop_reason == 0 && sat_err_is_ok(e2);
+    nodes = egraph_index_nodes_of(index, raw_root);
+    inner = loop ni {
+      initial .g2 = g;
+      initial .t2 = ts;
+      initial .r2 = rep;
+      initial .m2 = merges;
+      initial .e2 = sat_err_ok();
+      initial skipped = false;
+      while ni < nodes.len && !skipped && r2.stop_reason == 0 && sat_err_is_ok(e2);
+      root = uf_find_immutable(g2.uf, raw_root);
+      if taint_is_float(t2, root) || taint_is_wipe(t2, root) {
+        skipped' = true;
+      } else {
         nd = nodes[ni] else #outOfBounds -> enode_empty();
         (can_fold, folded) = eval_exact_const_node(g2, nd);
         if can_fold {
@@ -230,12 +233,12 @@ apply_const_folds(
           e2' = step.err;
         };
       };
-      g' = inner.g2;
-      ts' = inner.t2;
-      rep' = inner.r2;
-      merges' = inner.m2;
-      err' = inner.e2;
     };
+    g' = inner.g2;
+    ts' = inner.t2;
+    rep' = inner.r2;
+    merges' = inner.m2;
+    err' = inner.e2;
   };
   FoldPassResult(eg: res.g, taint: res.ts, report: res.rep, merges: res.merges, err: res.err)
 }

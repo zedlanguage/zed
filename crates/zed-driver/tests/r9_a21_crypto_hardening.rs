@@ -327,3 +327,306 @@ main() -> int = 0;
     );
     Ok(())
 }
+
+#[test]
+fn adversarial_x25519_aead_tls13_net_codec_math_hardening() -> TestRes {
+    use zed_driver::format_word_surface;
+    use zed_rt::{OwnedWord, Word};
+
+    let compile_jit =
+        |name: &str, src: &str| -> Result<(zed_driver::CompiledUnit, JitModule), Box<dyn Error>> {
+            let unit = compile_source(name, src, CompileConfig::default())?;
+            assert!(
+                !unit.has_errors(),
+                "{name}:\n{}",
+                unit.render_diagnostics(DiagFormat::Plain)
+            );
+            let elab = unit.elaborated().ok_or("missing elab")?;
+            let jit = JitModule::compile(
+                &elab.module,
+                &elab.rc_plan,
+                JitConfig {
+                    atoms: unit.atoms,
+                    opt_level: OptLevel::Speed,
+                    ..JitConfig::default()
+                },
+            )?;
+            Ok((unit, jit))
+        };
+    let alloc_i64s = |ctx: &mut RtContext, xs: &[i64]| -> Result<OwnedWord, Box<dyn Error>> {
+        let mut ws = Vec::with_capacity(xs.len());
+        for &v in xs {
+            ws.push(OwnedWord::from_scalar(Word::int(v))?);
+        }
+        let refs: Vec<&OwnedWord> = ws.iter().collect();
+        let arr = ctx.heap.alloc_array_owned(&refs)?;
+        for w in ws {
+            ctx.heap.release(w)?;
+        }
+        Ok(arr)
+    };
+    let call_surf = |jit: &JitModule,
+                     int: &Interner,
+                     ctx: &mut RtContext,
+                     f: &str,
+                     args: &[&OwnedWord]|
+     -> Result<String, Box<dyn Error>> {
+        let sym = int.get(f).ok_or_else(|| format!("missing `{f}`"))?;
+        let out = jit.call_by_name_owned(sym, ctx, args)?;
+        let s = format_word_surface(ctx, out.as_ref(&ctx.heap)?, int);
+        ctx.heap.release(out)?;
+        Ok(s)
+    };
+
+    let mut ctx = RtContext::new(DEFAULT_STACK_LIMIT);
+
+    // 1. X25519 RFC 7748 §6.1: low-order points (all-zero shared secret) and non-octets MUST fail closed!
+    let (xu, xj) = compile_jit("adv_x25519.zed", &read_zed("zed/lib/crypto/x25519.zed")?)?;
+    let sk = alloc_i64s(&mut ctx, &(1..=32).collect::<Vec<i64>>())?;
+    let low_order_pts: &[[i64; 32]] = &[
+        [0; 32],
+        {
+            let mut a = [0; 32];
+            a[0] = 1;
+            a
+        },
+        [
+            0xe0, 0xeb, 0x7a, 0x7c, 0x3b, 0x41, 0xb8, 0xae, 0x16, 0x56, 0xe3, 0xfa, 0xf1, 0x9f,
+            0xc4, 0x6a, 0xda, 0x09, 0x8d, 0xeb, 0x9c, 0x32, 0xb1, 0xfd, 0x86, 0x62, 0x05, 0x16,
+            0x5f, 0x49, 0xb8, 0x00,
+        ],
+        [
+            0xec, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+            0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+            0xff, 0xff, 0xff, 0x7f,
+        ],
+    ];
+    for pt in low_order_pts {
+        let uw = alloc_i64s(&mut ctx, pt)?;
+        assert_eq!(
+            call_surf(&xj, &xu.interner, &mut ctx, "x25519", &[&sk, &uw])?,
+            "#invalidKey"
+        );
+        ctx.heap.release(uw)?;
+    }
+    let bad_oct = alloc_i64s(&mut ctx, &{
+        let mut a = [9; 32];
+        a[0] = 265;
+        a
+    })?;
+    assert_eq!(
+        call_surf(&xj, &xu.interner, &mut ctx, "x25519", &[&sk, &bad_oct])?,
+        "#invalidKey"
+    );
+    assert_eq!(
+        call_surf(
+            &xj,
+            &xu.interner,
+            &mut ctx,
+            "x25519_public_key",
+            &[&bad_oct]
+        )?,
+        "#invalidKey"
+    );
+    ctx.heap.release(sk)?;
+    ctx.heap.release(bad_oct)?;
+
+    // 2. AEAD & crypto.zed: counter == 2^32 on empty input, non-octet tag/key/ct forgery!
+    let (cu, cj) = compile_jit("adv_crypto.zed", &read_zed("zed/lib/crypto.zed")?)?;
+    let (z0, z256) = (alloc_i64s(&mut ctx, &[0])?, alloc_i64s(&mut ctx, &[256])?);
+    assert_eq!(
+        call_surf(&cj, &cu.interner, &mut ctx, "ct_eq_bytes", &[&z0, &z256])?,
+        "0"
+    );
+    let (au, aj) = compile_jit("adv_aead.zed", &read_zed("zed/lib/crypto/aead.zed")?)?;
+    assert_eq!(
+        call_surf(
+            &aj,
+            &au.interner,
+            &mut ctx,
+            "aead_ct_eq_bytes",
+            &[&z0, &z256]
+        )?,
+        "0"
+    );
+    ctx.heap.release(z0)?;
+    ctx.heap.release(z256)?;
+    let (k32, n12, emp) = (
+        alloc_i64s(&mut ctx, &[7; 32])?,
+        alloc_i64s(&mut ctx, &[3; 12])?,
+        alloc_i64s(&mut ctx, &[])?,
+    );
+    let ctr_2p32 = OwnedWord::int(0x1_0000_0000);
+    assert_eq!(
+        call_surf(
+            &aj,
+            &au.interner,
+            &mut ctx,
+            "chacha20_xor",
+            &[&k32, &ctr_2p32, &n12, &emp]
+        )?,
+        "#counterOverflow"
+    );
+    let bad_k32 = alloc_i64s(&mut ctx, &{
+        let mut a = [7; 32];
+        a[0] = 263;
+        a
+    })?;
+    assert_eq!(
+        call_surf(
+            &aj,
+            &au.interner,
+            &mut ctx,
+            "aead_chacha20_poly1305_seal",
+            &[&bad_k32, &n12, &emp, &emp]
+        )?,
+        "#invalidKey"
+    );
+    let sealed_w = aj.call_by_name_owned(
+        au.interner
+            .get("aead_chacha20_poly1305_seal")
+            .ok_or("missing seal")?,
+        &mut ctx,
+        &[&k32, &n12, &emp, &emp],
+    )?;
+    let mut tag_ints = Vec::new();
+    for (sid, fv) in ctx
+        .heap
+        .inspect_record_fields(sealed_w.as_ref(&ctx.heap)?)?
+    {
+        if au.interner.resolve(zed_intern::SymId(sid)) == Some("tag") {
+            let items = match ctx.heap.inspect_obj_tag(fv)? {
+                ObjTag::PVecRoot => ctx.heap.inspect_pvec_items(fv)?,
+                ObjTag::Array => ctx.heap.inspect_array_items(fv)?,
+                ObjTag::PamSeq => ctx.heap.inspect_pam_seq_items(fv)?,
+                other => return Err(format!("unexpected tag {other:?}").into()),
+            };
+            tag_ints = items.into_iter().filter_map(|x| x.as_int()).collect();
+        }
+    }
+    ctx.heap.release(sealed_w)?;
+    assert_eq!(tag_ints.len(), 16);
+    tag_ints[0] += 256;
+    let forged_tag = alloc_i64s(&mut ctx, &tag_ints)?;
+    assert_eq!(
+        call_surf(
+            &aj,
+            &au.interner,
+            &mut ctx,
+            "aead_chacha20_poly1305_open",
+            &[&k32, &n12, &emp, &emp, &forged_tag]
+        )?,
+        "#authFailed"
+    );
+    for w in [k32, n12, emp, bad_k32, forged_tag] {
+        ctx.heap.release(w)?;
+    }
+
+    // 3. TLS 1.3 RFC 8446 §4.1.3 downgrade sentinels & non-octet record framing + handshake empty DER!
+    let strip_imports = |s: &str| -> String {
+        s.lines()
+            .filter(|l| {
+                !l.trim_start().starts_with("import ") && !l.trim_start().starts_with("main(")
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let tls_src = format!(
+        "{}\n\n{}\n\n{}\n\n{}\n\n{}\n\n{}\n\n{}\n\n{}\n\n{}\n",
+        strip_imports(&read_zed("zed/lib/crypto.zed")?),
+        strip_imports(&read_zed("zed/lib/crypto/aead.zed")?),
+        strip_imports(&read_zed("zed/lib/crypto/x25519.zed")?),
+        strip_imports(&read_zed("zed/lib/net/tls13.zed")?),
+        strip_imports(&read_zed("zed/lib/net/tls13/hello.zed")?),
+        strip_imports(&read_zed("zed/lib/net/tls13/x509.zed")?),
+        "tls_server_signature_input(t: [int]) -> [int] = t;\ntls_verify_server_signature(_k: [int], _t: [int], _s: [int]) -> bool = false;\n",
+        strip_imports(&read_zed("zed/lib/net/tls13/handshake.zed")?),
+        r#"
+adv_tls_checks() -> [int] {
+    local dg1 = [
+        1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,
+        0x44,0x4F,0x57,0x4E,0x47,0x52,0x44,0x01,
+    ];
+    local dg0 = [
+        1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,
+        0x44,0x4F,0x57,0x4E,0x47,0x52,0x44,0x00,
+    ];
+    local sh_good = tls_write_hello(true, for i in 0..<32 { i + 1 }, [], for i in 0..<32 { i + 2 })
+        else #tlsIllegalParameter -> tls_empty_bytes();
+    local sh_dg1 = for i in 0..<sh_good.len() {
+        if i >= 30 && i < 38 { dg1[i - 6] } else { sh_good[i] else #outOfBounds -> 0 }
+    };
+    local r_dg1 = match tls_read_hello(sh_dg1, true) { #tlsIllegalParameter -> 1, _ -> 0 };
+    local w_dg0 = match tls_write_hello(true, dg0, [], for i in 0..<32 { i + 2 }) { #tlsIllegalParameter -> 1, _ -> 0 };
+    local cap: TlsNetCap = { can_send: true, can_recv: true, peer_bound: true };
+    local s3 = tls_session_init() with { phase = 3 };
+    local sig256 = for _i in 0..<256 { 1 };
+    local empty_der = match tls_server_flight(cap, s3, [], sig256) { #tlsHandshakeFailure -> 1, _ -> 0 };
+    local bad_rec = match tls_decode_record(cap, [279, 3, 3, 0, 1, 65]) {
+        #tlsInvalidContentType -> 1, _ -> 0
+    };
+    [r_dg1, w_dg0, empty_der, bad_rec]
+}
+main() -> int = 0;
+"#
+    );
+    let (tu, tj) = compile_jit("adv_tls13.zed", &tls_src)?;
+    assert_eq!(
+        call_surf(&tj, &tu.interner, &mut ctx, "adv_tls_checks", &[])?,
+        "[1, 1, 1, 1]"
+    );
+
+    // 4. net.zed `http_uint_ascii` >= 10^12, codec_wire.zed UTF-8 continuation > 255, math.zed Neumaier +inf!
+    let (nu, nj) = compile_jit("adv_net.zed", &read_zed("zed/lib/net.zed")?)?;
+    let big_n = OwnedWord::int(1_000_000_000_000);
+    let big_s = nj.call_by_name_owned(
+        nu.interner.get("http_uint_ascii").ok_or("missing")?,
+        &mut ctx,
+        &[&big_n],
+    )?;
+    let big_bytes: Vec<u8> = match ctx.heap.inspect_obj_tag(big_s.as_ref(&ctx.heap)?)? {
+        ObjTag::PVecRoot => ctx.heap.inspect_pvec_items(big_s.as_ref(&ctx.heap)?)?,
+        ObjTag::Array => ctx.heap.inspect_array_items(big_s.as_ref(&ctx.heap)?)?,
+        ObjTag::PamSeq => ctx.heap.inspect_pam_seq_items(big_s.as_ref(&ctx.heap)?)?,
+        other => return Err(format!("unexpected {other:?}").into()),
+    }
+    .into_iter()
+    .map(|x| u8::try_from(x.as_int().unwrap_or(0)))
+    .collect::<Result<_, _>>()?;
+    ctx.heap.release(big_s)?;
+    assert_eq!(big_bytes, b"1000000000000");
+
+    let (cwu, cwj) = compile_jit("adv_cw.zed", &read_zed("zed/lib/codec_wire.zed")?)?;
+    let bad_cont = alloc_i64s(&mut ctx, &[34, 0xC2, 0x180, 34])?;
+    let d8 = OwnedWord::int(8);
+    assert_eq!(
+        call_surf(
+            &cwj,
+            &cwu.interner,
+            &mut ctx,
+            "json_validate_bytes",
+            &[&bad_cont, &d8]
+        )?,
+        "#jsonSyntaxError"
+    );
+    ctx.heap.release(bad_cont)?;
+
+    let (mu, mj) = compile_jit("adv_math.zed", &read_zed("zed/lib/math.zed")?)?;
+    let inf_ws = [OwnedWord::f64(f64::INFINITY), OwnedWord::f64(1.0)];
+    let inf_arr = ctx.heap.alloc_array_owned(&[&inf_ws[0], &inf_ws[1]])?;
+    let nsum = mj.call_by_name_owned(
+        mu.interner.get("neumaier_sum_f64").ok_or("missing")?,
+        &mut ctx,
+        &[&inf_arr],
+    )?;
+    let nval = nsum.as_ref(&ctx.heap)?.as_f64().ok_or("expected f64")?;
+    ctx.heap.release(nsum)?;
+    ctx.heap.release(inf_arr)?;
+    assert!(
+        nval.is_infinite() && nval.is_sign_positive(),
+        "expected +inf, got {nval}"
+    );
+
+    assert_eq!(ctx.heap.live_objects(), 0);
+    Ok(())
+}

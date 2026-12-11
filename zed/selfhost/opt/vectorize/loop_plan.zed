@@ -289,11 +289,11 @@ plan_module_loop_vectorization(
   target: SimdTargetSpec,
   elem: SimdElemKind,
   is_cryptosafe: bool,
-) -> LoopVecPlan | VecError = if (is_cryptosafe || target.is_cryptosafe_target) && simd_elem_is_float(elem) {
-  #cryptosafeFloatForbidden(elem)
-} else if !target.supports_f64 && match elem { #f64 -> true, _ -> false } {
-  #unsupportedF64Target(target.isa)
-} else {
+) -> LoopVecPlan | VecError = if (is_cryptosafe
+  || module.cryptosafe_funcs.len > 0
+  || target.is_cryptosafe_target)
+  && simd_elem_is_float(elem) { #cryptosafeFloatForbidden(elem) } else if !target.supports_f64
+  && match elem { #f64 -> true, _ -> false } { #unsupportedF64Target(target.isa) } else {
   vf = simd_target_lanes_for(target, elem);
   if vf < 2 { #scalarTargetUnsupported(target.isa) } else {
     match validate_module(module) {

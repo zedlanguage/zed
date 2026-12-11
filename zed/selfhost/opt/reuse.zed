@@ -239,7 +239,8 @@ optimize_reuse(module: ZirModule, interner: StringInterner, config: ReuseOptConf
   #ok -> match alpha_hash_module(module, interner) {
     #err(e) -> #invalidZir(e),
     before_digest -> {
-      run_trmc = config.enable_trmc && !(config.opt_level is #fast);
+      crypto_clean = module.cryptosafe_funcs.len == 0;
+      run_trmc = config.enable_trmc && !(config.opt_level is #fast) && crypto_clean;
       trmc_res = if run_trmc { lower_trmc_module(module) } else {
         empty_trmc: [TrmcLoweredFunc] = [];
         (module, empty_trmc)
@@ -253,7 +254,7 @@ optimize_reuse(module: ZirModule, interner: StringInterner, config: ReuseOptConf
             rc_plan,
             plan,
             interner,
-            config.enable_unique_alias_writeback,
+            config.enable_unique_alias_writeback && crypto_clean,
           ) {
             #invalidZir(e) -> #invalidZir(e),
             #reuseLoop(e) -> #reuseLoop(e),

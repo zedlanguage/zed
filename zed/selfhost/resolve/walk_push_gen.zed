@@ -4,7 +4,7 @@
 //! Mirrors the context-free scheduling helpers in `crates/zed-resolve/src/walk_gen.rs` and
 //! `crates/zed-resolve/src/walk_spec.rs` 1-to-1, keeping every module strictly under 500 LOC.
 
-import resolve.deps.ast.{AstArena};
+import resolve.deps.ast.{AstArena, ast_expr_param_pat};
 
 import resolve.deps.ast_decl.{AstStructLaw};
 
@@ -230,6 +230,32 @@ push_display_expr(display: AstDisplayExpr, work: [Work]) -> [Work] = match displ
     idx' = ni;
   }.w,
 };
+
+/// Helper `push_lambda_with_pats` synced from Rust implementation.
+push_lambda_with_pats(
+  arena: AstArena,
+  expr_id: int,
+  params: [AstParam],
+  body: int,
+  span: Span,
+  work: [Work],
+) -> [Work] {
+  w1 = wpush(wpush(work, #workExitScope), #workExpr(body));
+  w2 = loop {
+    initial idx = params.len;
+    initial .w: [Work] = w1;
+    while idx > 0;
+    ni = idx - 1;
+    p: AstParam = params[ni] else #outOfBounds -> dummy_param();
+    pat_id = ast_expr_param_pat(arena, expr_id, ni);
+    w' = if pat_id >= 0 {
+      wp = wpush(w, #workPat(pat_id, false));
+      if p.ty >= 0 then wpush(wp, #workType(p.ty)) else wp
+    } else { wpush(w, #workBindParam(p)) };
+    idx' = ni;
+  }.w;
+  wpush(w2, #workEnterScope(#skLambda, span))
+}
 
 /// Schedules a lambda scope, parameters, and body expression onto [work].
 ///

@@ -121,13 +121,24 @@ local is_branch_grounded(module: ZirModule, value: int) -> bool = match module.v
   def -> {
     in_branch_region = match module.regions[def.region] {
       #outOfBounds -> false,
-      reg -> match reg.kind { #gammaBranch -> true, #elseBody -> true, #elseHandler -> true, _ -> false },
+      reg -> match reg.kind {
+        #gammaBranch -> true,
+        #parBoolBranch -> true,
+        #elseBody -> true,
+        #elseHandler -> true,
+        _ -> false,
+      },
     };
     from_branch_node = match def.origin {
       #regionParam(_, _) -> false,
       #nodeOutput(node, _) -> match module.nodes[node] {
         #outOfBounds -> false,
-        nd -> match nd.kind { #gamma(_) -> true, #elseHandle(_, _, _) -> true, _ -> false },
+        nd -> match nd.kind {
+          #gamma(_) -> true,
+          #parBool(_, _, _) -> true,
+          #elseHandle(_, _, _) -> true,
+          _ -> false,
+        },
       },
     };
     in_branch_region || from_branch_node

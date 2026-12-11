@@ -41,6 +41,7 @@ import verify.discharge.types.{
 import verify.discharge.types_ops.{
   binder_domain_contains_parametric,
   binder_domain_finite_cardinality,
+  binder_domain_is_empty,
   binder_domain_is_unbounded,
 };
 
@@ -86,7 +87,7 @@ local eval_ground_only(premises: [ProofExpr], goal: ProofExpr) -> RungOutcome {
   }
 }
 
-/// Converts a materialized finite [ObligationBinder] list into an optional `#eval` witness.
+/// Converts a materialized finite `ObligationBinder` list into an optional `#eval` witness.
 ///
 /// Mirrors `rung1.rs::build_eval_witness` 1-to-1; returns `#ptNone` when any binder uses a tuple or
 /// parametric domain not directly expressible in `EvalDomain`.
@@ -350,30 +351,38 @@ local prepare_finite_domains(finite_binders: [ObligationBinder], max_eval_points
   }.ok;
   if !card_ok {
     .ok = false;
-    .vacuous = false;
     .domains = [];
   } else {
     mat = loop i {
       initial next_idx = 0;
       initial .doms: [[ProofVal]] = [];
       initial .ok = true;
-      initial .vac = false;
-      while ok && !vac && i < finite_binders.len;
+      while ok && i < finite_binders.len;
       b = finite_binders[i] else #outOfBounds -> def_b;
       m = materialize_finite_domain(b.domain, max_eval_points, next_idx);
       next_idx' = m.next_index;
       if !m.ok {
         ok' = false;
-      } else if m.vals.len == 0 {
-        vac' = true;
       } else {
         doms' = doms.push(m.vals);
       };
     };
     .ok = mat.ok;
-    .vacuous = mat.vac;
     .domains = mat.doms;
   }
+}
+
+/// Helper `any_empty_binder_domain` synced from Rust implementation.
+local any_empty_binder_domain(binders: [ObligationBinder]) -> bool {
+  def_b = ObligationBinder(var: sym_id(0), domain: #bdInt, explicit_bmc_bound: #bmcNone);
+  loop i {
+    initial .found = false;
+    while !found && i < binders.len;
+    b = binders[i] else #outOfBounds -> def_b;
+    if binder_domain_is_empty(b.domain) {
+      found' = true;
+    };
+  }.found
 }
 
 /// Executes Rung 1 in strict spec order (`design/04-06 §3`).
@@ -389,7 +398,7 @@ local prepare_finite_domains(finite_binders: [ObligationBinder], max_eval_points
 /// - [config]: discharge configuration.
 ///
 /// ## Returns
-/// [RungOutcome] from Rung 1.
+/// `RungOutcome` from Rung 1.
 run_rung1(
   binders: [ObligationBinder],
   premises: [ProofExpr],
@@ -399,33 +408,39 @@ run_rung1(
 ) -> RungOutcome {
   if binders.len == 0 { eval_ground_only(premises, goal) } else {
     def_b = ObligationBinder(var: sym_id(0), domain: #bdInt, explicit_bmc_bound: #bmcNone);
-    split = loop i {
-      initial .has_param = false;
-      initial .fin: [ObligationBinder] = [];
-      initial .inf: [ObligationBinder] = [];
-      while i < binders.len;
+    has_param = loop i {
+      initial .hp = false;
+      while !hp && i < binders.len;
       b = binders[i] else #outOfBounds -> def_b;
       if binder_domain_contains_parametric(b.domain) {
-        has_param' = true;
+        hp' = true;
       };
-      if binder_domain_is_unbounded(b.domain) {
-        inf' = inf.push(b);
-      } else {
-        fin' = fin.push(b);
+    }.hp;
+    if has_param && !parametric_naturality_safe { #roOpen } else if any_empty_binder_domain(binders) {
+      grade = #ogCheckedExhaustive(
+        CheckedExhaustiveGrade(
+          domain_digest: compute_obligation_digest(binders, premises, goal),
+          checked_points: 0,
+        ),
+      );
+      #roProved(ProvedOutcome(grade:, witness: #ptNone))
+    } else {
+      split = loop i {
+        initial .fin: [ObligationBinder] = [];
+        initial .inf: [ObligationBinder] = [];
+        while i < binders.len;
+        b = binders[i] else #outOfBounds -> def_b;
+        if binder_domain_is_unbounded(b.domain) {
+          inf' = inf.push(b);
+        } else {
+          fin' = fin.push(b);
+        };
       };
-    };
-    if split.has_param && !parametric_naturality_safe || split.fin.len == 0 { #roOpen } else {
-      prep = prepare_finite_domains(split.fin, config.max_eval_points);
-      if !prep.ok { #roOpen } else if prep.vacuous {
-        grade = #ogCheckedExhaustive(
-          CheckedExhaustiveGrade(
-            domain_digest: compute_obligation_digest(binders, premises, goal),
-            checked_points: 0,
-          ),
-        );
-        #roProved(ProvedOutcome(grade:, witness: #ptNone))
-      } else if split.inf.len == 0 { enumerate_all_finite(split.fin, prep.domains, premises, goal) } else {
-        enumerate_mixed_to_rung2(split.fin, split.inf, prep.domains, premises, goal, config)
+      if split.fin.len == 0 { #roOpen } else {
+        prep = prepare_finite_domains(split.fin, config.max_eval_points);
+        if !prep.ok { #roOpen } else if split.inf.len == 0 {
+          enumerate_all_finite(split.fin, prep.domains, premises, goal)
+        } else { enumerate_mixed_to_rung2(split.fin, split.inf, prep.domains, premises, goal, config) }
       }
     }
   }

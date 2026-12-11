@@ -12,7 +12,7 @@ import verify.rec_fuse_check_precond.{PrecondCtx, classify_region_effect, region
 import verify.rec_fuse_check_precond_fold.{ExtractedFoldTheta, extract_array_fold_theta, match_gt_zero_node};
 
 import verify.rec_fuse_check_precond_pair.{
-  check_caller_pair_order,
+  check_caller_pair_order_pos,
   gamma_branches_or_empty,
   index_of_int,
   is_strictly_forced_in_region,
@@ -361,10 +361,11 @@ local verify_theta_stream_inner(
       step_index,
     ) {
       #err(e) -> #err(e),
-      #ok(cons) -> match check_caller_pair_order(
+      #ok(cons) -> match check_caller_pair_order_pos(
         ctx.module,
         ctx.region_orders,
         ctx.func_impure,
+        ctx.caller_order,
         w.caller_region,
         w.producer_node,
         w.consumer_node,

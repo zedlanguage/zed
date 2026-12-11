@@ -275,7 +275,11 @@ local df_parse_key(bs: Vec(int), lo: int, hi: int) -> DfKeyOut {
                     initial p = s + 1; initial esc = false; initial ok = true; initial out: Vec(int) = [];
                     while i < e - s && p < e - 1 && ok;
                     local b = df_gi(bs, p, 0);
-                    if esc { esc' = false; ok' = true; out' = out.push(b); p' = p + 1; }
+                    if esc {
+                        local ch = if b == 110 { 10 } else if b == 114 { 13 } else if b == 116 { 9 }
+                            else if b == 98 { 8 } else if b == 102 { 12 } else { b };
+                        esc' = false; ok' = true; out' = out.push(ch); p' = p + 1;
+                    }
                     else if b == 92 { esc' = true; ok' = true; out' = out; p' = p + 1; }
                     else if b == b0 { esc' = false; ok' = false; out' = out; p' = p + 1; }
                     else { esc' = false; ok' = true; out' = out.push(b); p' = p + 1; };
