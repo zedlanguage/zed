@@ -1,463 +1,486 @@
-// Self-hosted pattern-match switch planner, bounded range expander,
-// first-arm-wins deduplicator, strictly iterative balanced `O(log K)`
-// binary-search tree builder, and zero-allocation evaluators
-// (`zed/compiler/match_switch/plan.zed`), bound onto `libzed.core.ds`.
+//! Self-hosted pattern-match switch planner, bounded range expander, first-arm-wins deduplicator, strictly
+//! iterative balanced `O(log K)` binary-search tree builder, and zero-allocation evaluators
+//! (`zed/compiler/match_switch/plan.zed`), bound onto `libzed.core.ds`.
 
 import libzed.core.ds as lds;
+
 import match_switch.lut.{ms_arm_word_tag, ms_try_pack_lut};
+
 import match_switch.model.{
-    MsSwitchInput,
-    MsSwitchPlan,
-    ms_checked_span_le,
-    ms_dense_span,
-    ms_empty_pat,
-    ms_err_bad_arm_idx,
-    ms_err_bad_pattern_kind,
-    ms_err_bad_scrut_kind,
-    ms_err_empty_switch,
-    ms_err_ok,
-    ms_err_range_empty,
-    ms_err_range_too_wide,
-    ms_err_too_many_keys,
-    ms_expected_scrut_tag,
-    ms_fail_plan,
-    ms_gi,
-    ms_lut_none,
-    ms_max_br_table_span,
-    ms_max_expanded_keys,
-    ms_max_linear_cases,
-    ms_max_range_width,
-    ms_mix,
-    ms_pat_exact,
-    ms_pat_range_half_open,
-    ms_pat_range_incl,
-    ms_scrut_atom,
-    ms_scrut_int,
-    ms_si,
-    ms_strat_binary_search,
-    ms_strat_branchless_ct,
-    ms_strat_const_lut,
-    ms_strat_jump_table,
-    ms_strat_linear_chain,
+  MsSwitchInput,
+  MsSwitchPlan,
+  ms_checked_span_le,
+  ms_dense_span,
+  ms_empty_pat,
+  ms_err_bad_arm_idx,
+  ms_err_bad_pattern_kind,
+  ms_err_bad_scrut_kind,
+  ms_err_empty_switch,
+  ms_err_ok,
+  ms_err_range_empty,
+  ms_err_range_too_wide,
+  ms_err_too_many_keys,
+  ms_expected_scrut_tag,
+  ms_fail_plan,
+  ms_gi,
+  ms_lut_none,
+  ms_max_br_table_span,
+  ms_max_expanded_keys,
+  ms_max_linear_cases,
+  ms_max_range_width,
+  ms_mix,
+  ms_pat_exact,
+  ms_pat_range_half_open,
+  ms_pat_range_incl,
+  ms_scrut_atom,
+  ms_scrut_int,
+  ms_si,
+  ms_strat_binary_search,
+  ms_strat_branchless_ct,
+  ms_strat_const_lut,
+  ms_strat_jump_table,
+  ms_strat_linear_chain,
 };
 
 // --- 1. Bounded Range Expansion & First-Arm-Wins Canonicalization ---
 
-local mp_expand_patterns(inp: MsSwitchInput) -> (int, int, [int], [int], bool, int, int) = {
-    local max_k = ms_max_expanded_keys();
-    local max_w = ms_max_range_width();
-    local n_pats = inp.patterns.len;
-    local n_arms = inp.arms.len;
-    local lp = loop i {
-        initial err = ms_err_ok();
-        initial bad = -1;
-        initial ks: [int] = [];
-        initial as_: [int] = [];
-        initial mono = true;
-        initial min_k = 0;
-        initial max_v = 0;
-        while i < n_pats && err == 0;
-        local p = inp.patterns[i] else #outOfBounds -> ms_empty_pat();
-        local step = if p.arm_idx < 0 || p.arm_idx >= n_arms {
-            (ms_err_bad_arm_idx(), p.arm_idx, ks, as_, mono, min_k, max_v)
-        } else if p.kind == ms_pat_exact() {
-            if ks.len >= max_k {
-                (ms_err_too_many_keys(), ks.len + 1, ks, as_, mono, min_k, max_v)
-            } else {
-                local is_first = ks.len == 0;
-                local prev = if is_first { p.lo } else { ms_gi(ks, ks.len - 1, p.lo) };
-                (
-                    ms_err_ok(), -1, ks.push(p.lo), as_.push(p.arm_idx),
-                    mono && (is_first || p.lo >= prev),
-                    if is_first || p.lo < min_k { p.lo } else { min_k },
-                    if is_first || p.lo > max_v { p.lo } else { max_v },
-                )
-            }
-        } else if p.kind == ms_pat_range_incl() || p.kind == ms_pat_range_half_open() {
-            local empty_r = if p.kind == ms_pat_range_half_open() {
-                p.hi <= p.lo
-            } else {
-                p.hi < p.lo
-            };
-            if empty_r {
-                (ms_err_range_empty(), i, ks, as_, mono, min_k, max_v)
-            } else {
-                local hi_eff = if p.kind == ms_pat_range_half_open() { p.hi - 1 } else { p.hi };
-                local w = ms_checked_span_le(p.lo, hi_eff, max_w);
-                if w < 0 {
-                    (ms_err_range_too_wide(), i, ks, as_, mono, min_k, max_v)
-                } else if ks.len + w > max_k {
-                    (ms_err_too_many_keys(), ks.len + w, ks, as_, mono, min_k, max_v)
-                } else {
-                    local is_first = ks.len == 0;
-                    local prev = if is_first { p.lo } else { ms_gi(ks, ks.len - 1, p.lo) };
-                    local ex = loop off {
-                        while off < w;
-                        initial cks = ks;
-                        initial cas = as_;
-                        cks' = cks.push(p.lo + off);
-                        cas' = cas.push(p.arm_idx);
-                    };
-                    (
-                        ms_err_ok(), -1, ex.cks, ex.cas,
-                        mono && (is_first || p.lo >= prev),
-                        if is_first || p.lo < min_k { p.lo } else { min_k },
-                        if is_first || hi_eff > max_v { hi_eff } else { max_v },
-                    )
-                }
-            }
+/// Expands exact and bounded range patterns in [inp], tracking monotonicity and min/max key bounds.
+local mp_expand_patterns(inp: MsSwitchInput) -> (int, int, [int], [int], bool, int, int) {
+  max_k = ms_max_expanded_keys();
+  max_w = ms_max_range_width();
+  n_pats = inp.patterns.len;
+  n_arms = inp.arms.len;
+  lp = loop i {
+    initial .err = ms_err_ok();
+    initial .bad = -1;
+    initial .ks: [int] = [];
+    initial .as_: [int] = [];
+    initial .mono = true;
+    initial .min_k = 0;
+    initial .max_v = 0;
+    while i < n_pats && err == 0;
+    p = inp.patterns[i] else #outOfBounds -> ms_empty_pat();
+    step = if p.arm_idx < 0 || p.arm_idx >= n_arms {
+      (ms_err_bad_arm_idx(), p.arm_idx, ks, as_, mono, min_k, max_v)
+    } else if p.kind == ms_pat_exact() {
+      if ks.len >= max_k { (ms_err_too_many_keys(), ks.len + 1, ks, as_, mono, min_k, max_v) } else {
+        is_first = ks.len == 0;
+        prev = if is_first { p.lo } else { ms_gi(ks, ks.len - 1, p.lo) };
+        (
+          ms_err_ok(),
+          -1,
+          ks.push(p.lo),
+          as_.push(p.arm_idx),
+          mono && (is_first || p.lo >= prev),
+          if is_first || p.lo < min_k { p.lo } else { min_k },
+          if is_first || p.lo > max_v { p.lo } else { max_v },
+        )
+      }
+    } else if p.kind == ms_pat_range_incl() || p.kind == ms_pat_range_half_open() {
+      empty_r = if p.kind == ms_pat_range_half_open() { p.hi <= p.lo } else { p.hi < p.lo };
+      if empty_r { (ms_err_range_empty(), i, ks, as_, mono, min_k, max_v) } else {
+        hi_eff = if p.kind == ms_pat_range_half_open() { p.hi - 1 } else { p.hi };
+        w = ms_checked_span_le(p.lo, hi_eff, max_w);
+        if w < 0 { (ms_err_range_too_wide(), i, ks, as_, mono, min_k, max_v) } else if ks.len + w > max_k {
+          (ms_err_too_many_keys(), ks.len + w, ks, as_, mono, min_k, max_v)
         } else {
-            (ms_err_bad_pattern_kind(), p.kind, ks, as_, mono, min_k, max_v)
-        };
-        err' = step[0]; bad' = step[1]; ks' = step[2]; as_' = step[3];
-        mono' = step[4]; min_k' = step[5]; max_v' = step[6];
-    };
-    (lp.err, lp.bad, lp.ks, lp.as_, lp.mono, lp.min_k, lp.max_v)
-};
+          is_first = ks.len == 0;
+          prev = if is_first { p.lo } else { ms_gi(ks, ks.len - 1, p.lo) };
+          ex = loop off {
+            while off < w;
+            initial .cks = ks;
+            initial .cas = as_;
+            cks' = cks.push(p.lo + off);
+            cas' = cas.push(p.arm_idx);
+          };
+          (
+            ms_err_ok(),
+            -1,
+            ex.cks,
+            ex.cas,
+            mono && (is_first || p.lo >= prev),
+            if is_first || p.lo < min_k { p.lo } else { min_k },
+            if is_first || hi_eff > max_v { hi_eff } else { max_v },
+          )
+        }
+      }
+    } else { (ms_err_bad_pattern_kind(), p.kind, ks, as_, mono, min_k, max_v) };
+    err' = step[0];
+    bad' = step[1];
+    ks' = step[2];
+    as_' = step[3];
+    mono' = step[4];
+    min_k' = step[5];
+    max_v' = step[6];
+  };
+  (lp.err, lp.bad, lp.ks, lp.as_, lp.mono, lp.min_k, lp.max_v)
+}
 
-// Strictly `O(K)` single-pass dedup for already-monotonic keys (first arm wins).
-local mp_dedup_sorted(ks: [int], as_: [int]) -> ([int], [int]) = {
-    local n = ks.len;
-    local lp = loop i {
-        while i < n;
-        initial ok: [int] = [];
-        initial oa: [int] = [];
-        local k = ms_gi(ks, i, 0);
-        local a = ms_gi(as_, i, -1);
-        local dup = ok.len > 0 && ms_gi(ok, ok.len - 1, 0) == k;
-        ok' = if dup { ok } else { ok.push(k) };
-        oa' = if dup { oa } else { oa.push(a) };
-    };
-    (lp.ok, lp.oa)
-};
+/// Strictly `O(K)` single-pass dedup for already-monotonic keys (first arm wins).
+local mp_dedup_sorted(ks: [int], as_: [int]) -> ([int], [int]) {
+  n = ks.len;
+  lp = loop i {
+    while i < n;
+    initial .ok: [int] = [];
+    initial .oa: [int] = [];
+    k = ms_gi(ks, i, 0);
+    a = ms_gi(as_, i, -1);
+    dup = ok.len > 0 && ms_gi(ok, ok.len - 1, 0) == k;
+    ok' = if dup { ok } else { ok.push(k) };
+    oa' = if dup { oa } else { oa.push(a) };
+  };
+  (lp.ok, lp.oa)
+}
 
-// Strictly `O(K + span)` dense bucket sort + first-arm-wins dedup (`span <= 4096`).
-local mp_bucket_dedup_sort(ks: [int], as_: [int], lo: int, span: int) -> ([int], [int]) = {
-    local slots = loop i {
-        while i < ks.len;
-        initial tbl = lds.fill_ints(span, -1);
-        local off = ms_gi(ks, i, lo) - lo;
-        local cur = ms_gi(tbl, off, -1);
-        tbl' = if cur < 0 { ms_si(tbl, off, ms_gi(as_, i, -1)) } else { tbl };
-    }.tbl;
-    local lp = loop off {
-        while off < span;
-        initial ok: [int] = [];
-        initial oa: [int] = [];
-        local a = ms_gi(slots, off, -1);
-        ok' = if a >= 0 { ok.push(lo + off) } else { ok };
-        oa' = if a >= 0 { oa.push(a) } else { oa };
-    };
-    (lp.ok, lp.oa)
-};
+/// Strictly `O(K + span)` dense bucket sort and first-arm-wins dedup for `span <= 4096`.
+local mp_bucket_dedup_sort(ks: [int], as_: [int], lo: int, span: int) -> ([int], [int]) {
+  slots = loop i {
+    while i < ks.len;
+    initial .tbl = lds.fill_ints(span, -1);
+    off = ms_gi(ks, i, lo) - lo;
+    cur = ms_gi(tbl, off, -1);
+    tbl' = if cur < 0 { ms_si(tbl, off, ms_gi(as_, i, -1)) } else { tbl };
+  }.tbl;
+  lp = loop off {
+    while off < span;
+    initial .ok: [int] = [];
+    initial .oa: [int] = [];
+    a = ms_gi(slots, off, -1);
+    ok' = if a >= 0 { ok.push(lo + off) } else { ok };
+    oa' = if a >= 0 { oa.push(a) } else { oa };
+  };
+  (lp.ok, lp.oa)
+}
 
-// Strictly iterative bottom-up stable merge sort (`O(K log K)`) for unsorted sparse keys.
-local mp_merge_run(
-    ks: [int], as_: [int], left: int, mid: int, right: int, out_k0: [int], out_a0: [int],
-) -> ([int], [int]) = {
-    local lp = loop {
-        initial l = left;
-        initial r = mid;
-        initial ok = out_k0;
-        initial oa = out_a0;
-        while l < mid || r < right;
-        local take_l = if l >= mid { false }
-        else if r >= right { true }
-        else { ms_gi(ks, l, 0) <= ms_gi(ks, r, 0) };
-        ok' = ok.push(if take_l { ms_gi(ks, l, 0) } else { ms_gi(ks, r, 0) });
-        oa' = oa.push(if take_l { ms_gi(as_, l, -1) } else { ms_gi(as_, r, -1) });
-        l' = if take_l { l + 1 } else { l };
-        r' = if take_l { r } else { r + 1 };
-    };
-    (lp.ok, lp.oa)
-};
+/// Merges two adjacent sorted `(key, arm)` runs `[left..mid)` and `[mid..right)` stably.
+local mp_merge_run(ks: [int], as_: [int], left: int, mid: int, right: int, out_k0: [int], out_a0: [int]) -> (
+  [int],
+  [int],
+) {
+  lp = loop {
+    initial .l = left;
+    initial .r = mid;
+    initial .ok = out_k0;
+    initial .oa = out_a0;
+    while l < mid || r < right;
+    take_l = if l >= mid { false } else if r >= right { true } else { ms_gi(ks, l, 0) <= ms_gi(ks, r, 0) };
+    ok' = ok.push(if take_l { ms_gi(ks, l, 0) } else { ms_gi(ks, r, 0) });
+    oa' = oa.push(if take_l { ms_gi(as_, l, -1) } else { ms_gi(as_, r, -1) });
+    l' = if take_l { l + 1 } else { l };
+    r' = if take_l { r } else { r + 1 };
+  };
+  (lp.ok, lp.oa)
+}
 
-local mp_stable_sort_dedup(ks0: [int], as0: [int]) -> ([int], [int]) = {
-    local n = ks0.len;
-    local sorted = loop {
-        initial width = 1;
-        initial ks = ks0;
-        initial as_ = as0;
-        while width < n;
-        local pass = loop {
-            initial left = 0;
-            initial ok: [int] = [];
-            initial oa: [int] = [];
-            while left < n;
-            local mid = if left + width < n { left + width } else { n };
-            local right = if left + width * 2 < n { left + width * 2 } else { n };
-            local mg = mp_merge_run(ks, as_, left, mid, right, ok, oa);
-            ok' = mg[0]; oa' = mg[1]; left' = right;
-        };
-        ks' = pass.ok; as_' = pass.oa; width' = width * 2;
+/// Bottom-up iterative stable `O(K log K)` sort and first-arm-wins deduplication over sparse keys.
+local mp_stable_sort_dedup(ks0: [int], as0: [int]) -> ([int], [int]) {
+  n = ks0.len;
+  sorted = loop {
+    initial .width = 1;
+    initial .ks = ks0;
+    initial .as_ = as0;
+    while width < n;
+    pass = loop {
+      initial .left = 0;
+      initial .ok: [int] = [];
+      initial .oa: [int] = [];
+      while left < n;
+      mid = if left + width < n { left + width } else { n };
+      right = if left + width * 2 < n { left + width * 2 } else { n };
+      mg = mp_merge_run(ks, as_, left, mid, right, ok, oa);
+      ok' = mg[0];
+      oa' = mg[1];
+      left' = right;
     };
-    mp_dedup_sorted(sorted.ks, sorted.as_)
-};
+    ks' = pass.ok;
+    as_' = pass.oa;
+    width' = width * 2;
+  };
+  mp_dedup_sorted(sorted.ks, sorted.as_)
+}
 
 // --- 2. Strictly Iterative Balanced `O(log K)` Binary-Search Tree Builder ---
 
-// Builds a flat primitive `[pivot_or_key, arm_idx, left, right]` balanced tree
-// (`left < 0` marks a leaf) in strictly iterative `O(K)` time with ZERO recursion.
-local mp_build_bsearch_tree(ks: [int], as_: [int]) -> ([int], int) =
-    if ks.len == 0 {
-        ([], -1)
-    } else {
-        local lp = loop {
-            initial flat: [int] = [];
-            initial s_lo: [int] = [0];
-            initial s_hi: [int] = [ks.len];
-            initial s_par: [int] = [-1];
-            initial s_rhs: [bool] = [false];
-            initial head = 0;
-            while head < s_lo.len;
-            local lo = ms_gi(s_lo, head, 0);
-            local hi = ms_gi(s_hi, head, 0);
-            local par = ms_gi(s_par, head, -1);
-            local is_r = s_rhs[head] else #outOfBounds -> false;
-            local my_id = flat.len div 4;
-            local cnt = hi - lo;
-            local f1 = if cnt <= 1 {
-                flat.push(ms_gi(ks, lo, 0)).push(ms_gi(as_, lo, -1)).push(-1).push(-1)
-            } else {
-                local mid = lo + (cnt div 2);
-                flat.push(ms_gi(ks, mid, 0)).push(-1).push(-1).push(-1)
-            };
-            local f2 = if par >= 0 {
-                ms_si(f1, par * 4 + (if is_r { 3 } else { 2 }), my_id)
-            } else {
-                f1
-            };
-            local st = if cnt <= 1 {
-                (s_lo, s_hi, s_par, s_rhs)
-            } else {
-                local mid = lo + (cnt div 2);
-                (
-                    s_lo.push(lo).push(mid),
-                    s_hi.push(mid).push(hi),
-                    s_par.push(my_id).push(my_id),
-                    s_rhs.push(false).push(true),
-                )
-            };
-            flat' = f2; s_lo' = st[0]; s_hi' = st[1]; s_par' = st[2]; s_rhs' = st[3];
-            head' = head + 1;
-        };
-        (lp.flat, 0)
+/// Builds a flat balanced binary-search tree `[pivot_or_key, arm_idx, left, right]` iteratively in `O(K)`.
+local mp_build_bsearch_tree(ks: [int], as_: [int]) -> ([int], int) = if ks.len == 0 { ([], -1) } else {
+  lp = loop {
+    initial .flat: [int] = [];
+    initial .s_lo: [int] = [0];
+    initial .s_hi: [int] = [ks.len];
+    initial .s_par: [int] = [-1];
+    initial .s_rhs: [bool] = [false];
+    initial .head = 0;
+    while head < s_lo.len;
+    lo = ms_gi(s_lo, head, 0);
+    hi = ms_gi(s_hi, head, 0);
+    par = ms_gi(s_par, head, -1);
+    is_r = s_rhs[head] else #outOfBounds -> false;
+    my_id = flat.len div 4;
+    cnt = hi - lo;
+    f1 = if cnt <= 1 { flat.push(ms_gi(ks, lo, 0)).push(ms_gi(as_, lo, -1)).push(-1).push(-1) } else {
+      mid = lo + cnt div 2;
+      flat.push(ms_gi(ks, mid, 0)).push(-1).push(-1).push(-1)
     };
-
-local mp_build_jt_targets(ks: [int], as_: [int], lo: int, span: int) -> [int] =
-    loop i {
-        while i < ks.len;
-        initial jt = lds.fill_ints(span, -1);
-        local off = ms_gi(ks, i, lo) - lo;
-        jt' = ms_si(jt, off, ms_gi(as_, i, -1));
-    }.jt;
-
-local mp_plan_digest(
-    strat: int, lkind: int, guard: bool, lo: int, span: int, ks: [int], as_: [int],
-) -> int = {
-    local h0 = ms_mix(
-        ms_mix(ms_mix(ms_mix(216613626, strat), lkind), if guard { 1 } else { 0 }),
-        ms_mix(lo, span),
-    );
-    loop i {
-        while i < ks.len;
-        initial h = ms_mix(h0, ks.len);
-        h' = ms_mix(ms_mix(h, ms_gi(ks, i, 0)), ms_gi(as_, i, -1));
-    }.h
+    f2 = if par >= 0 { ms_si(f1, par * 4 + if is_r { 3 } else { 2 }, my_id) } else { f1 };
+    st = if cnt <= 1 { (s_lo, s_hi, s_par, s_rhs) } else {
+      mid = lo + cnt div 2;
+      (
+        s_lo.push(lo).push(mid),
+        s_hi.push(mid).push(hi),
+        s_par.push(my_id).push(my_id),
+        s_rhs.push(false).push(true),
+      )
+    };
+    flat' = f2;
+    s_lo' = st[0];
+    s_hi' = st[1];
+    s_par' = st[2];
+    s_rhs' = st[3];
+    head' = head + 1;
+  };
+  (lp.flat, 0)
 };
+
+/// Populates a dense jump-table target arm array over `[lo..lo + span)`.
+local mp_build_jt_targets(ks: [int], as_: [int], lo: int, span: int) -> [int] = loop i {
+  while i < ks.len;
+  initial .jt = lds.fill_ints(span, -1);
+  off = ms_gi(ks, i, lo) - lo;
+  jt' = ms_si(jt, off, ms_gi(as_, i, -1));
+}.jt;
+
+/// Computes a deterministic 31-bit structural digest for a planned switch strategy and key-arm table.
+local mp_plan_digest(strat: int, lkind: int, guard: bool, lo: int, span: int, ks: [int], as_: [int]) -> int {
+  h0 = ms_mix(ms_mix(ms_mix(ms_mix(216613626, strat), lkind), if guard { 1 } else { 0 }), ms_mix(lo, span));
+  loop i {
+    while i < ks.len;
+    initial .h = ms_mix(h0, ks.len);
+    h' = ms_mix(ms_mix(h, ms_gi(ks, i, 0)), ms_gi(as_, i, -1));
+  }.h
+}
 
 // --- 3. Canonical Match Switch Planner Entrypoint ---
 
-ms_plan_switch(inp: MsSwitchInput) -> MsSwitchPlan =
-    if inp.scrut_kind != ms_scrut_int() && inp.scrut_kind != ms_scrut_atom() {
-        ms_fail_plan(ms_err_bad_scrut_kind(), inp.scrut_kind)
-    } else if inp.patterns.len == 0 {
-        ms_fail_plan(ms_err_empty_switch(), 0)
+/// Constructs a base [`MsSwitchPlan`] populated with strategy metadata, case vectors, and digest.
+local mp_base_plan(
+  strategy: int,
+  lut_kind: int,
+  guard: bool,
+  exp_tag: int,
+  lo: int,
+  span: int,
+  block_count: int,
+  ks: [int],
+  as_: [int],
+  default_tag: int,
+  default_payload: int,
+) -> MsSwitchPlan = MsSwitchPlan(
+  ok: true,
+  err_code: ms_err_ok(),
+  bad_id: -1,
+  strategy:,
+  lut_kind:,
+  needs_tag_guard: guard,
+  expected_tag: exp_tag,
+  lo:,
+  span:,
+  block_count:,
+  case_keys: ks,
+  case_arms: as_,
+  lut_u64: [],
+  lut_tags: [],
+  lut_str_blob: [],
+  default_desc: 0,
+  default_tag:,
+  default_payload:,
+  jt_targets: [],
+  bsearch_flat: [],
+  bsearch_root: -1,
+  digest: mp_plan_digest(
+    strategy,
+    if lut_kind == ms_lut_none() { -1 } else { lut_kind },
+    guard,
+    lo,
+    span,
+    ks,
+    as_,
+  ),
+);
+
+/// Selects `ConstLut`, `JumpTable`, `BinarySearch`, or `LinearChain` lowering for non-CT switches.
+local mp_plan_non_ct(
+  inp: MsSwitchInput,
+  ks: [int],
+  as_: [int],
+  lo: int,
+  hi: int,
+  guard: bool,
+  exp_tag: int,
+  def_tag: int,
+  def_payload: int,
+) -> MsSwitchPlan {
+  k_cnt = ks.len;
+  d_span = ms_dense_span(lo, hi, k_cnt);
+  if d_span > 0 {
+    lut = ms_try_pack_lut(inp, ks, as_, lo, d_span);
+    if lut[0] != 0 { ms_fail_plan(lut[0], lut[1]) } else if lut[2] != ms_lut_none() {
+      p = mp_base_plan(ms_strat_const_lut(), lut[2], guard, exp_tag, lo, d_span, 4, ks, as_, lut[7], lut[8]);
+      p with { lut_u64 = lut[3], lut_tags = lut[4], lut_str_blob = lut[5], default_desc = lut[6] }
     } else {
-        local exp = mp_expand_patterns(inp);
-        if exp[0] != 0 {
-            ms_fail_plan(exp[0], exp[1])
-        } else {
-            local raw_ks = exp[2];
-            local raw_as = exp[3];
-            local is_mono = exp[4];
-            local min_k = exp[5];
-            local max_k = exp[6];
-            local span_all = ms_checked_span_le(min_k, max_k, ms_max_br_table_span());
-            local ded = if is_mono {
-                mp_dedup_sorted(raw_ks, raw_as)
-            } else if span_all > 0 {
-                mp_bucket_dedup_sort(raw_ks, raw_as, min_k, span_all)
-            } else {
-                mp_stable_sort_dedup(raw_ks, raw_as)
-            };
-            local ks = ded[0];
-            local as_ = ded[1];
-            local k_cnt = ks.len;
-            local lo = ms_gi(ks, 0, 0);
-            local hi = ms_gi(ks, k_cnt - 1, 0);
-            local guard = inp.scrut_boxed;
-            local exp_tag = if guard { ms_expected_scrut_tag(inp.scrut_kind) } else { -1 };
-            local def = inp.default_arm;
-            local def_tag = ms_arm_word_tag(def);
-            if inp.cryptosafe || inp.secret_scrut {
-                MsSwitchPlan(
-                    ok: true, err_code: ms_err_ok(), bad_id: -1,
-                    strategy: ms_strat_branchless_ct(), lut_kind: ms_lut_none(),
-                    needs_tag_guard: guard, expected_tag: exp_tag, lo: lo, span: 0,
-                    block_count: 1, case_keys: ks, case_arms: as_,
-                    lut_u64: [], lut_tags: [], lut_str_blob: [],
-                    default_desc: 0, default_tag: def_tag, default_payload: def.val_payload,
-                    jt_targets: [], bsearch_flat: [], bsearch_root: -1,
-                    digest: mp_plan_digest(ms_strat_branchless_ct(), -1, guard, lo, 0, ks, as_),
-                )
-            } else {
-                local d_span = ms_dense_span(lo, hi, k_cnt);
-                if d_span > 0 {
-                    local lut = ms_try_pack_lut(inp, ks, as_, lo, d_span);
-                    if lut[0] != 0 {
-                        ms_fail_plan(lut[0], lut[1])
-                    } else if lut[2] != ms_lut_none() {
-                        MsSwitchPlan(
-                            ok: true, err_code: ms_err_ok(), bad_id: -1,
-                            strategy: ms_strat_const_lut(), lut_kind: lut[2],
-                            needs_tag_guard: guard, expected_tag: exp_tag,
-                            lo: lo, span: d_span, block_count: 4,
-                            case_keys: ks, case_arms: as_,
-                            lut_u64: lut[3], lut_tags: lut[4], lut_str_blob: lut[5],
-                            default_desc: lut[6], default_tag: lut[7], default_payload: lut[8],
-                            jt_targets: [], bsearch_flat: [], bsearch_root: -1,
-                            digest: mp_plan_digest(ms_strat_const_lut(), lut[2], guard, lo, d_span, ks, as_),
-                        )
-                    } else {
-                        local jt = mp_build_jt_targets(ks, as_, lo, d_span);
-                        MsSwitchPlan(
-                            ok: true, err_code: ms_err_ok(), bad_id: -1,
-                            strategy: ms_strat_jump_table(), lut_kind: ms_lut_none(),
-                            needs_tag_guard: guard, expected_tag: exp_tag,
-                            lo: lo, span: d_span, block_count: 3 + inp.arms.len,
-                            case_keys: ks, case_arms: as_,
-                            lut_u64: [], lut_tags: [], lut_str_blob: [],
-                            default_desc: 0, default_tag: def_tag, default_payload: def.val_payload,
-                            jt_targets: jt, bsearch_flat: [], bsearch_root: -1,
-                            digest: mp_plan_digest(ms_strat_jump_table(), -1, guard, lo, d_span, ks, as_),
-                        )
-                    }
-                } else if k_cnt > ms_max_linear_cases() {
-                    local bs = mp_build_bsearch_tree(ks, as_);
-                    MsSwitchPlan(
-                        ok: true, err_code: ms_err_ok(), bad_id: -1,
-                        strategy: ms_strat_binary_search(), lut_kind: ms_lut_none(),
-                        needs_tag_guard: guard, expected_tag: exp_tag,
-                        lo: lo, span: 0, block_count: (bs[0].len div 4) + 2,
-                        case_keys: ks, case_arms: as_,
-                        lut_u64: [], lut_tags: [], lut_str_blob: [],
-                        default_desc: 0, default_tag: def_tag, default_payload: def.val_payload,
-                        jt_targets: [], bsearch_flat: bs[0], bsearch_root: bs[1],
-                        digest: mp_plan_digest(ms_strat_binary_search(), -1, guard, lo, 0, ks, as_),
-                    )
-                } else {
-                    MsSwitchPlan(
-                        ok: true, err_code: ms_err_ok(), bad_id: -1,
-                        strategy: ms_strat_linear_chain(), lut_kind: ms_lut_none(),
-                        needs_tag_guard: guard, expected_tag: exp_tag,
-                        lo: lo, span: 0, block_count: k_cnt * 2 + 2,
-                        case_keys: ks, case_arms: as_,
-                        lut_u64: [], lut_tags: [], lut_str_blob: [],
-                        default_desc: 0, default_tag: def_tag, default_payload: def.val_payload,
-                        jt_targets: [], bsearch_flat: [], bsearch_root: -1,
-                        digest: mp_plan_digest(ms_strat_linear_chain(), -1, guard, lo, 0, ks, as_),
-                    )
-                }
-            }
-        }
-    };
+      jt = mp_build_jt_targets(ks, as_, lo, d_span);
+      p = mp_base_plan(
+        ms_strat_jump_table(),
+        ms_lut_none(),
+        guard,
+        exp_tag,
+        lo,
+        d_span,
+        3 + inp.arms.len,
+        ks,
+        as_,
+        def_tag,
+        def_payload,
+      );
+      p with { jt_targets = jt }
+    }
+  } else if k_cnt > ms_max_linear_cases() {
+    bs = mp_build_bsearch_tree(ks, as_);
+    p = mp_base_plan(
+      ms_strat_binary_search(),
+      ms_lut_none(),
+      guard,
+      exp_tag,
+      lo,
+      0,
+      bs[0].len div 4 + 2,
+      ks,
+      as_,
+      def_tag,
+      def_payload,
+    );
+    p with { bsearch_flat = bs[0], bsearch_root = bs[1] }
+  } else {
+    mp_base_plan(
+      ms_strat_linear_chain(),
+      ms_lut_none(),
+      guard,
+      exp_tag,
+      lo,
+      0,
+      k_cnt * 2 + 2,
+      ks,
+      as_,
+      def_tag,
+      def_payload,
+    )
+  }
+}
+
+/// Builds the canonical [`MsSwitchPlan`] for [inp], selecting CT, LUT, jump-table, binary-search, or linear
+/// lowering.
+ms_plan_switch(inp: MsSwitchInput) -> MsSwitchPlan = if inp.scrut_kind != ms_scrut_int()
+  && inp.scrut_kind != ms_scrut_atom() {
+  ms_fail_plan(ms_err_bad_scrut_kind(), inp.scrut_kind)
+} else if inp.patterns.len == 0 { ms_fail_plan(ms_err_empty_switch(), 0) } else {
+  exp = mp_expand_patterns(inp);
+  if exp[0] != 0 { ms_fail_plan(exp[0], exp[1]) } else {
+    span_all = ms_checked_span_le(exp[5], exp[6], ms_max_br_table_span());
+    ded = if exp[4] { mp_dedup_sorted(exp[2], exp[3]) } else if span_all > 0 {
+      mp_bucket_dedup_sort(exp[2], exp[3], exp[5], span_all)
+    } else { mp_stable_sort_dedup(exp[2], exp[3]) };
+    ks = ded[0];
+    as_ = ded[1];
+    lo = ms_gi(ks, 0, 0);
+    hi = ms_gi(ks, ks.len - 1, 0);
+    guard = inp.scrut_boxed;
+    exp_tag = if guard { ms_expected_scrut_tag(inp.scrut_kind) } else { -1 };
+    def = inp.default_arm;
+    def_tag = ms_arm_word_tag(def);
+    if inp.cryptosafe || inp.secret_scrut {
+      mp_base_plan(
+        ms_strat_branchless_ct(),
+        ms_lut_none(),
+        guard,
+        exp_tag,
+        lo,
+        0,
+        1,
+        ks,
+        as_,
+        def_tag,
+        def.val_payload,
+      )
+    } else { mp_plan_non_ct(inp, ks, as_, lo, hi, guard, exp_tag, def_tag, def.val_payload) }
+  }
+};
 
 // --- 4. Zero-Allocation `O(1)` & `O(log K)` Evaluators ---
 
-ms_eval_lut_o1(plan: MsSwitchPlan, scrut_tag: int, scrut_val: int) -> int =
-    if plan.needs_tag_guard && scrut_tag != plan.expected_tag {
-        plan.default_payload
-    } else if plan.span > 0 && scrut_val >= plan.lo && scrut_val <= plan.lo + (plan.span - 1) {
-        ms_gi(plan.lut_u64, scrut_val - plan.lo, plan.default_payload)
-    } else {
-        plan.default_payload
-    };
+/// Evaluates a `.rodata` LUT payload in `O(1)` with optional boxed runtime tag guard.
+ms_eval_lut_o1(plan: MsSwitchPlan, scrut_tag: int, scrut_val: int) -> int = if plan.needs_tag_guard
+  && scrut_tag != plan.expected_tag { plan.default_payload } else if plan.span > 0
+  && scrut_val >= plan.lo
+  && scrut_val <= plan.lo + (plan.span - 1) {
+  ms_gi(plan.lut_u64, scrut_val - plan.lo, plan.default_payload)
+} else { plan.default_payload };
 
-ms_eval_lut_tag_o1(plan: MsSwitchPlan, scrut_tag: int, scrut_val: int) -> int =
-    if plan.needs_tag_guard && scrut_tag != plan.expected_tag {
-        plan.default_tag
-    } else if plan.span > 0 && scrut_val >= plan.lo && scrut_val <= plan.lo + (plan.span - 1) {
-        ms_gi(plan.lut_tags, scrut_val - plan.lo, plan.default_tag)
-    } else {
-        plan.default_tag
-    };
+/// Evaluates a `.rodata` boxed-word LUT tag in `O(1)` with optional boxed runtime tag guard.
+ms_eval_lut_tag_o1(plan: MsSwitchPlan, scrut_tag: int, scrut_val: int) -> int = if plan.needs_tag_guard
+  && scrut_tag != plan.expected_tag { plan.default_tag } else if plan.span > 0
+  && scrut_val >= plan.lo
+  && scrut_val <= plan.lo + (plan.span - 1) {
+  ms_gi(plan.lut_tags, scrut_val - plan.lo, plan.default_tag)
+} else { plan.default_tag };
 
-ms_eval_jt_o1(plan: MsSwitchPlan, scrut_tag: int, scrut_val: int) -> int =
-    if plan.needs_tag_guard && scrut_tag != plan.expected_tag {
-        -1
-    } else if plan.span > 0 && scrut_val >= plan.lo && scrut_val <= plan.lo + (plan.span - 1) {
-        ms_gi(plan.jt_targets, scrut_val - plan.lo, -1)
-    } else {
-        -1
-    };
+/// Evaluates a dense jump-table target arm index in `O(1)` (`-1` on miss).
+ms_eval_jt_o1(plan: MsSwitchPlan, scrut_tag: int, scrut_val: int) -> int = if plan.needs_tag_guard
+  && scrut_tag != plan.expected_tag { -1 } else if plan.span > 0
+  && scrut_val >= plan.lo
+  && scrut_val <= plan.lo + (plan.span - 1) { ms_gi(plan.jt_targets, scrut_val - plan.lo, -1) } else { -1 };
 
-// Descends up to 4 levels of flat primitive tree `flat` with immediate early exit at any
-// leaf (`0 B` heap allocation, zero recursion). Return encoding:
-// `>= 0`: next internal node id; `-1`: miss; `<= -2`: matched `arm_idx = -(ret + 2)`.
-local mp_bs_step1(flat: [int], cur: int, val: int) -> int =
-    if cur < 0 {
-        cur
-    } else {
-        local b = cur * 4;
-        local lf = ms_gi(flat, b + 2, -1);
-        local pv = ms_gi(flat, b, 0);
-        if lf < 0 {
-            if val == pv { -(ms_gi(flat, b + 1, -1) + 2) } else { -1 }
-        } else if val < pv {
-            lf
-        } else {
-            ms_gi(flat, b + 3, -1)
-        }
-    };
+/// Descends one level in flat binary-search tree [flat] (`>=0` next node, `-1` miss, `<=-2` hit).
+local mp_bs_step1(flat: [int], cur: int, val: int) -> int = if cur < 0 { cur } else {
+  b = cur * 4;
+  lf = ms_gi(flat, b + 2, -1);
+  pv = ms_gi(flat, b, 0);
+  if lf < 0 { if val == pv { -(ms_gi(flat, b + 1, -1) + 2) } else { -1 } } else if val < pv { lf } else {
+    ms_gi(flat, b + 3, -1)
+  }
+};
 
-local mp_bs_step4(flat: [int], cur: int, val: int) -> int = {
-    local c1 = mp_bs_step1(flat, cur, val);
-    if c1 < 0 {
-        c1
-    } else {
-        local c2 = mp_bs_step1(flat, c1, val);
-        if c2 < 0 {
-            c2
-        } else {
-            local c3 = mp_bs_step1(flat, c2, val);
-            if c3 < 0 { c3 } else { mp_bs_step1(flat, c3, val) }
-        }
+/// Unrolls 4 zero-allocation flat binary-search steps from node [cur].
+local mp_bs_step4(flat: [int], cur: int, val: int) -> int {
+  c1 = mp_bs_step1(flat, cur, val);
+  if c1 < 0 { c1 } else {
+    c2 = mp_bs_step1(flat, c1, val);
+    if c2 < 0 { c2 } else {
+      c3 = mp_bs_step1(flat, c2, val);
+      if c3 < 0 { c3 } else { mp_bs_step1(flat, c3, val) }
     }
+  }
+}
+
+/// Strictly non-recursive `O(log K)` zero-allocation binary-search evaluator (16 levels <= 65,536 keys).
+ms_eval_bsearch_ologk(plan: MsSwitchPlan, scrut_tag: int, scrut_val: int) -> int = if plan.needs_tag_guard
+  && scrut_tag != plan.expected_tag
+  || plan.bsearch_root < 0 { -1 } else {
+  fl = plan.bsearch_flat;
+  r1 = mp_bs_step4(fl, plan.bsearch_root, scrut_val);
+  r2 = if r1 < 0 { r1 } else { mp_bs_step4(fl, r1, scrut_val) };
+  r3 = if r2 < 0 { r2 } else { mp_bs_step4(fl, r2, scrut_val) };
+  r4 = if r3 < 0 { r3 } else { mp_bs_step4(fl, r3, scrut_val) };
+  if r4 <= -2 { -(r4 + 2) } else { -1 }
 };
 
-// Strictly non-recursive `O(log K)` zero-allocation binary-search evaluator
-// (16 levels cover up to `65,536` keys > `MAX_SWITCH_EXPANDED_KEYS = 4096`).
-ms_eval_bsearch_ologk(plan: MsSwitchPlan, scrut_tag: int, scrut_val: int) -> int =
-    if (plan.needs_tag_guard && scrut_tag != plan.expected_tag) || plan.bsearch_root < 0 {
-        -1
-    } else {
-        local fl = plan.bsearch_flat;
-        local r1 = mp_bs_step4(fl, plan.bsearch_root, scrut_val);
-        local r2 = if r1 < 0 { r1 } else { mp_bs_step4(fl, r1, scrut_val) };
-        local r3 = if r2 < 0 { r2 } else { mp_bs_step4(fl, r2, scrut_val) };
-        local r4 = if r3 < 0 { r3 } else { mp_bs_step4(fl, r3, scrut_val) };
-        if r4 <= -2 { -(r4 + 2) } else { -1 }
-    };
-
-ms_eval_scan(plan: MsSwitchPlan, scrut_tag: int, scrut_val: int) -> int = {
-    local tag_ok = !plan.needs_tag_guard || scrut_tag == plan.expected_tag;
-    local n = plan.case_keys.len;
-    loop i {
-        while i < n;
-        initial found = -1;
-        local k = ms_gi(plan.case_keys, i, 0);
-        local a = ms_gi(plan.case_arms, i, -1);
-        found' = if tag_ok && found < 0 && scrut_val == k { a } else { found };
-    }.found
-};
+/// Evaluates linear-chain or constant-time scan [plan] for `(scrut_tag, scrut_val)`.
+ms_eval_scan(plan: MsSwitchPlan, scrut_tag: int, scrut_val: int) -> int {
+  tag_ok = !plan.needs_tag_guard || scrut_tag == plan.expected_tag;
+  n = plan.case_keys.len;
+  loop i {
+    while i < n;
+    initial .found = -1;
+    k = ms_gi(plan.case_keys, i, 0);
+    a = ms_gi(plan.case_arms, i, -1);
+    found' = if tag_ok && found < 0 && scrut_val == k { a } else { found };
+  }.found
+}

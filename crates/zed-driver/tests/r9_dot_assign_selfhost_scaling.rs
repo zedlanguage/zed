@@ -26,8 +26,8 @@ use zed_benchkit::{
 };
 use zed_codegen::{JitConfig, JitModule, OptLevel};
 use zed_driver::{
-    CompileConfig, DiagFormat, PackageConfig, compile_source, link_workspace_to_source,
-    load_workspace_from_file, render_diagnostics,
+    CompileConfig, DiagFormat, PackageConfig, SyntaxMode, compile_source_with_mode,
+    link_workspace_to_source, load_workspace_from_file, render_diagnostics,
 };
 use zed_intern::SymId;
 use zed_rt::{OwnedWord, RtContext};
@@ -56,7 +56,11 @@ fn repo_root() -> PathBuf {
 
 fn compile_bench_jit() -> Result<CompiledDaBenchJit, Box<dyn Error>> {
     let entry = repo_root().join("zed/compiler/dot_assign.zed");
-    let ws = load_workspace_from_file(&entry, &PackageConfig::default())?;
+    let dot_pkg = PackageConfig {
+        syntax_mode: SyntaxMode::DotAssign,
+        ..PackageConfig::default()
+    };
+    let ws = load_workspace_from_file(&entry, &dot_pkg)?;
     if ws.has_errors() {
         return Err(
             render_diagnostics(ws.diagnostics.as_slice(), &ws.sources, DiagFormat::Plain).into(),
@@ -64,17 +68,17 @@ fn compile_bench_jit() -> Result<CompiledDaBenchJit, Box<dyn Error>> {
     }
     let suffix = r#"
 da_probe_block(src: [int]) -> int = {
-    local c = da_compile_and_check(src, true);
-    local f = da_format_source(src);
+    c = da_compile_and_check(src, true);
+    f = da_format_source(src);
     c.exposed_count + f.out.len
 };
 da_probe_if(src: [int]) -> int = {
-    local c = da_compile_and_check(src, true);
-    local f = da_format_source(src);
+    c = da_compile_and_check(src, true);
+    f = da_format_source(src);
     c.error_count + f.out.len
 };
 da_probe_loop(src: [int]) -> int = {
-    local c = da_compile_and_check(src, true);
+    c = da_compile_and_check(src, true);
     c.error_count + c.warn_count
 };
 da_probe_unused(src: [int]) -> int = da_compile_and_check(src, false).warn_count;
@@ -82,7 +86,12 @@ da_probe_meta_o1(code: int) -> int = da_diag_meta_o1(code);
 main() -> int = 0;
 "#;
     let combined = format!("{}\n\n{suffix}", link_workspace_to_source(&ws));
-    let unit = compile_source("da_bench_jit", &combined, CompileConfig::default())?;
+    let unit = compile_source_with_mode(
+        "da_bench_jit",
+        &combined,
+        CompileConfig::default(),
+        SyntaxMode::DotAssign,
+    )?;
     assert!(
         !unit.has_errors(),
         "bench JIT compile failed:\n{}",

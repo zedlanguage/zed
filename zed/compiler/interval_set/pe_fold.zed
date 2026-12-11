@@ -1,401 +1,390 @@
-// Self-hosted `O(V + E)` compile-time partial-evaluation folding pass for static
-// `IntervalSet` construction, `.union`/`.intersect`/`.diff`, cardinality, and
-// membership (`x in s`, `x not in s`, `s.contains(x)`, `x is int[...]`) with dead
-// setup pruning and atom-bubbling soundness guard (`zed/compiler/interval_set/pe_fold.zed`,
-// mirrors `crates/zed-stage/src/interval_set_pe.rs`, `design/05-04 §5c.1`).
+//! Self-hosted `O(V + E)` compile-time partial-evaluation folding pass for static `IntervalSet` construction,
+//! `.union`/`.intersect`/`.diff`, cardinality, and membership (`x in s`, `x not in s`, `s.contains(x)`,
+//! `x is int[...]`) with dead setup pruning and atom-bubbling soundness guard
+//! (`zed/compiler/interval_set/pe_fold.zed`, mirrors `crates/zed-stage/src/interval_set_pe.rs`,
+//! `design/05-04 §5c.1`).
 
 import interval_set.algebra as isa;
+
 import interval_set.plan as isp;
 
 // --- PE IR Operation & Static Value Kind Tags ---
 
 is_pe_const_int() -> int = 0;
+
 is_pe_range_incl() -> int = 1;
+
 is_pe_range_half_open() -> int = 2;
+
 is_pe_array_make() -> int = 3;
+
 is_pe_set_make() -> int = 4;
+
 is_pe_set_union() -> int = 5;
+
 is_pe_set_intersect() -> int = 6;
+
 is_pe_set_diff() -> int = 7;
+
 is_pe_set_contains() -> int = 8;
+
 is_pe_range_contains() -> int = 9;
+
 is_pe_not() -> int = 10;
+
 is_pe_set_len() -> int = 11;
+
 is_pe_interval_count() -> int = 12;
+
 is_pe_runtime_param() -> int = 13;
+
 // Pre-lowered static type test (`x is int[...]`): does NOT bubble atoms on non-Int.
 is_pe_type_test() -> int = 14;
 
 // Rewritten output operation tags.
 is_pe_rw_none() -> int = 0;
+
 is_pe_rw_const_bool() -> int = 1;
+
 is_pe_rw_const_int() -> int = 2;
+
 is_pe_rw_test_spec() -> int = 3;
 
-// Scrutinee type facts (strictly guards P0-1 atom-bubbling soundness!).
-// `0 = GuaranteedInt` (atom-free `ZirType::Int`): safe to rewrite `SetContains` -> `TestSpec`.
-// `1 = MaybeAtomOrMixed` (`int | #err`, `Unknown`, etc.): MUST NOT fold `SetContains`!
+// Scrutinee type facts (strictly guards P0-1 atom-bubbling soundness!). `0 = GuaranteedInt` (atom-free
+// `ZirType::Int`): safe to rewrite `SetContains` -> `TestSpec`. `1 = MaybeAtomOrMixed` (`int | #err`,
+// `Unknown`, etc.): MUST NOT fold `SetContains`!
 is_pe_ty_int() -> int = 0;
+
 is_pe_ty_maybe_atom() -> int = 1;
 
 // Static value tags tracked per SSA node during forward `O(V + E)` pass.
 local pe_sv_dyn() -> int = 0;
+
 local pe_sv_int() -> int = 1;
+
 local pe_sv_range() -> int = 2;
+
 local pe_sv_set() -> int = 3;
+
 local pe_sv_array() -> int = 4;
 
+/// Single SSA IR node in a partial-evaluation [`IsPeGraph`].
 struct IsPeNode {
-    op: int,
-    a: int,
-    b: int,
-    arg_start: int,
-    arg_len: int,
-    imm: int,
-    scrut_ty: int,
-    constant_time: bool,
+  op: int,
+  a: int,
+  b: int,
+  arg_start: int,
+  arg_len: int,
+  imm: int,
+  scrut_ty: int,
+  constant_time: bool,
 }
 
-struct IsPeGraph {
-    nodes: [IsPeNode],
-    args: [int],
-    roots: [int],
-}
+/// Flat-vector SSA IR graph submitted to [`is_pe_fold_graph`].
+struct IsPeGraph { nodes: [IsPeNode], args: [int], roots: [int] }
 
+/// Output of [`is_pe_fold_graph`] containing rewrite metadata, pruned counts, and pooled specs.
 struct IsPeResult {
-    ok: bool,
-    folded_count: int,
-    pruned_count: int,
-    live_flags: [int],
-    rw_kind: [int],
-    rw_imm: [int],
-    rw_scrut: [int],
-    rw_negated: [int],
-    rw_ct: [int],
-    rw_strat: [int],
-    spec_offs: [int],
-    spec_lens: [int],
-    spec_pool: [int],
+  ok: bool,
+  folded_count: int,
+  pruned_count: int,
+  live_flags: [int],
+  rw_kind: [int],
+  rw_imm: [int],
+  rw_scrut: [int],
+  rw_negated: [int],
+  rw_ct: [int],
+  rw_strat: [int],
+  spec_offs: [int],
+  spec_lens: [int],
+  spec_pool: [int],
 }
 
+/// Sentinel invalid [`IsPeNode`] returned on `#outOfBounds`.
 local pe_empty_node() -> IsPeNode = IsPeNode(
-    op: -1, a: -1, b: -1, arg_start: 0, arg_len: 0, imm: 0,
-    scrut_ty: 1, constant_time: false,
+  op: -1,
+  a: -1,
+  b: -1,
+  arg_start: 0,
+  arg_len: 0,
+  imm: 0,
+  scrut_ty: 1,
+  constant_time: false,
 );
 
+/// Fetches node [i] from [ns], or [`pe_empty_node`] on `#outOfBounds`.
 local pe_gn(ns: [IsPeNode], i: int) -> IsPeNode = ns[i] else #outOfBounds -> pe_empty_node();
 
-local pe_slice(pool: [int], off: int, len: int) -> [int] =
-    loop i {
-        while i < len;
-        initial out: [int] = [];
-        out' = out.push(isa.is_gi(pool, off + i, 0));
-    }.out;
+/// Copies [len] integers starting at [off] from [pool].
+local pe_slice(pool: [int], off: int, len: int) -> [int] = loop i {
+  while i < len;
+  initial .out: [int] = [];
+  out' = out.push(isa.is_gi(pool, off + i, 0));
+}.out;
 
-local pe_append(pool: [int], xs: [int]) -> [int] =
-    loop i {
-        while i < xs.len;
-        initial out = pool;
-        out' = out.push(isa.is_gi(xs, i, 0));
-    }.out;
+/// Appends every element of [xs] onto [pool].
+local pe_append(pool: [int], xs: [int]) -> [int] = loop i {
+  while i < xs.len;
+  initial .out = pool;
+  out' = out.push(isa.is_gi(xs, i, 0));
+}.out;
 
-// Collects all static intervals referenced by an `IntervalSetMake` / `ArrayMake` argument list.
+/// Collects and normalizes all static intervals referenced by an `IntervalSetMake` / `ArrayMake` argument
+/// list.
 local pe_collect_args(
-    args: [int],
-    arg_start: int,
-    arg_len: int,
-    sv_kind: [int],
-    sv_int: [int],
-    sv_off: [int],
-    sv_len: [int],
-    pool: [int],
-) -> (bool, [int]) = {
-    local r = loop i {
-        while i < arg_len;
-        initial ok = true;
-        initial raw: [int] = [];
-        local aid = isa.is_gi(args, arg_start + i, -1);
-        local sk = isa.is_gi(sv_kind, aid, pe_sv_dyn());
-        local step_ok = sk == pe_sv_int() || sk == pe_sv_range()
-            || sk == pe_sv_set() || sk == pe_sv_array();
-        ok' = ok && step_ok;
-        raw' = if !ok || !step_ok {
-            raw
-        } else if sk == pe_sv_int() {
-            local v = isa.is_gi(sv_int, aid, 0);
-            raw.push(v).push(v)
-        } else {
-            local off = isa.is_gi(sv_off, aid, 0);
-            local ln = isa.is_gi(sv_len, aid, 0);
-            pe_append(raw, pe_slice(pool, off, ln))
-        };
+  args: [int],
+  arg_start: int,
+  arg_len: int,
+  sv_kind: [int],
+  sv_int: [int],
+  sv_off: [int],
+  sv_len: [int],
+  pool: [int],
+) -> (bool, [int]) {
+  r = loop i {
+    while i < arg_len;
+    initial .ok = true;
+    initial .raw: [int] = [];
+    aid = isa.is_gi(args, arg_start + i, -1);
+    sk = isa.is_gi(sv_kind, aid, pe_sv_dyn());
+    step_ok = sk == pe_sv_int() || sk == pe_sv_range() || sk == pe_sv_set() || sk == pe_sv_array();
+    ok' = ok && step_ok;
+    raw' = if !ok || !step_ok { raw } else if sk == pe_sv_int() {
+      v = isa.is_gi(sv_int, aid, 0);
+      raw.push(v).push(v)
+    } else {
+      off = isa.is_gi(sv_off, aid, 0);
+      ln = isa.is_gi(sv_len, aid, 0);
+      pe_append(raw, pe_slice(pool, off, ln))
     };
-    (r.ok, if r.ok { isa.is_normalize(r.raw) } else { [] })
-};
+  };
+  (r.ok, if r.ok { isa.is_normalize(r.raw) } else { [] })
+}
 
-// Backward `O(V + E)` liveness sweep pruning dead `IntervalSet` setup nodes whose
-// consumers were folded into static `TestIntervalSet` / `Const` nodes.
-local pe_compute_live(
-    g: IsPeGraph,
-    eliminable: [int],
-    rw_kind: [int],
-    rw_scrut: [int],
-) -> ([int], int) = {
-    local n = g.nodes.len;
-    local init_live = loop i {
-        while i < g.roots.len;
-        initial lv = isa.is_fill(n, 0);
-        lv' = isa.is_si(lv, isa.is_gi(g.roots, i, -1), 1);
-    }.lv;
-    local live = loop k {
-        while k < n;
-        initial lv = init_live;
-        local nid = n - 1 - k;
-        local is_lv = isa.is_gi(lv, nid, 0) != 0;
-        local rwk = isa.is_gi(rw_kind, nid, is_pe_rw_none());
-        local nd = pe_gn(g.nodes, nid);
-        lv' = if !is_lv {
-            lv
-        } else if rwk == is_pe_rw_const_bool() || rwk == is_pe_rw_const_int() {
-            lv
-        } else if rwk == is_pe_rw_test_spec() {
-            isa.is_si(lv, isa.is_gi(rw_scrut, nid, -1), 1)
-        } else {
-            local l1 = if nd.a >= 0 { isa.is_si(lv, nd.a, 1) } else { lv };
-            local l2 = if nd.b >= 0 { isa.is_si(l1, nd.b, 1) } else { l1 };
-            if nd.arg_len > 0 {
-                loop j {
-                    while j < nd.arg_len;
-                    initial cur = l2;
-                    cur' = isa.is_si(cur, isa.is_gi(g.args, nd.arg_start + j, -1), 1);
-                }.cur
-            } else {
-                l2
-            }
-        };
-    }.lv;
-    local pruned = loop i {
-        while i < n;
-        initial cnt = 0;
-        cnt' = if isa.is_gi(eliminable, i, 0) != 0 && isa.is_gi(live, i, 0) == 0 {
-            cnt + 1
-        } else {
-            cnt
-        };
-    }.cnt;
-    (live, pruned)
-};
-
-// Runs full `O(V + E)` forward static propagation + `TestIntervalSet` rewriting + DCE.
-is_pe_fold_graph(g: IsPeGraph) -> IsPeResult = {
-    local n = g.nodes.len;
-    local fwd = loop i {
-        while i < n;
-        initial sv_kind = isa.is_fill(n, pe_sv_dyn());
-        initial sv_int = isa.is_fill(n, 0);
-        initial sv_off = isa.is_fill(n, 0);
-        initial sv_len = isa.is_fill(n, 0);
-        initial elim = isa.is_fill(n, 0);
-        initial rw_kind = isa.is_fill(n, is_pe_rw_none());
-        initial rw_imm = isa.is_fill(n, 0);
-        initial rw_scrut = isa.is_fill(n, -1);
-        initial rw_neg = isa.is_fill(n, 0);
-        initial rw_ct = isa.is_fill(n, 0);
-        initial rw_strat = isa.is_fill(n, -1);
-        initial spec_offs = isa.is_fill(n, 0);
-        initial spec_lens = isa.is_fill(n, 0);
-        initial pool: [int] = [];
-        initial folded = 0;
-
-        local nd = pe_gn(g.nodes, i);
-        local op = nd.op;
-        local ka = isa.is_gi(sv_kind, nd.a, pe_sv_dyn());
-        local kb = isa.is_gi(sv_kind, nd.b, pe_sv_dyn());
-
-        local is_const_int = op == is_pe_const_int();
-        local is_rng = (op == is_pe_range_incl() || op == is_pe_range_half_open())
-            && ka == pe_sv_int() && kb == pe_sv_int();
-        local is_arr = op == is_pe_array_make();
-        local is_set = op == is_pe_set_make();
-        local is_arr_or_set = is_arr || is_set;
-        local col = if is_arr_or_set {
-            pe_collect_args(g.args, nd.arg_start, nd.arg_len, sv_kind, sv_int, sv_off, sv_len, pool)
-        } else {
-            (false, [])
-        };
-        local a_is_set_or_rng = ka == pe_sv_set() || ka == pe_sv_range();
-        local b_is_set_or_rng = kb == pe_sv_set() || kb == pe_sv_range();
-        local a_static_col = a_is_set_or_rng || ka == pe_sv_int() || ka == pe_sv_array();
-        local b_static_col = b_is_set_or_rng || kb == pe_sv_int() || kb == pe_sv_array();
-        local is_alg = (op == is_pe_set_union() || op == is_pe_set_intersect() || op == is_pe_set_diff())
-            && a_static_col && b_static_col && (a_is_set_or_rng || b_is_set_or_rng);
-        local alg_res = if is_alg {
-            local sa = if ka == pe_sv_int() {
-                isa.is_singleton(isa.is_gi(sv_int, nd.a, 0))
-            } else {
-                pe_slice(pool, isa.is_gi(sv_off, nd.a, 0), isa.is_gi(sv_len, nd.a, 0))
-            };
-            local sb = if kb == pe_sv_int() {
-                isa.is_singleton(isa.is_gi(sv_int, nd.b, 0))
-            } else {
-                pe_slice(pool, isa.is_gi(sv_off, nd.b, 0), isa.is_gi(sv_len, nd.b, 0))
-            };
-            if op == is_pe_set_union() { isa.is_union(sa, sb) }
-            else if op == is_pe_set_intersect() { isa.is_intersect(sa, sb) }
-            else { isa.is_diff(sa, sb) }
-        } else {
-            []
-        };
-        local rng_ivs = if is_rng {
-            local lo = isa.is_gi(sv_int, nd.a, 0);
-            local hi = isa.is_gi(sv_int, nd.b, 0);
-            if op == is_pe_range_incl() { isa.is_from_closed(lo, hi) }
-            else { isa.is_from_half_open(lo, hi) }
-        } else {
-            []
-        };
-
-        // Membership fold: BOTH `SetContains` and `RangeContains` on a static set/range MUST
-        // prove `scrut_ty == is_pe_ty_int()` (atom-bubbling soundness!); only pre-lowered
-        // `is_pe_type_test()` (`x is int[...]`) safely folds over non-Int / maybe-atom scrutinees.
-        local is_mem = (op == is_pe_set_contains() || op == is_pe_range_contains()
-            || op == is_pe_type_test()) && a_is_set_or_rng;
-        local mem_static_x = is_mem && kb == pe_sv_int();
-        local mem_safe_dyn = is_mem && !mem_static_x
-            && (op == is_pe_type_test() || nd.scrut_ty == is_pe_ty_int());
-        local mem_ivs = if is_mem {
-            pe_slice(pool, isa.is_gi(sv_off, nd.a, 0), isa.is_gi(sv_len, nd.a, 0))
-        } else {
-            []
-        };
-
-        // `Not` fuses into a prior folded `TestSpec` or constant bool!
-        local not_test = op == is_pe_not()
-            && isa.is_gi(rw_kind, nd.a, is_pe_rw_none()) == is_pe_rw_test_spec();
-        local not_const = op == is_pe_not()
-            && isa.is_gi(rw_kind, nd.a, is_pe_rw_none()) == is_pe_rw_const_bool();
-        local want_size = (op == is_pe_set_len() || op == is_pe_interval_count()) && a_is_set_or_rng;
-        local raw_size = if want_size {
-            local sa = pe_slice(pool, isa.is_gi(sv_off, nd.a, 0), isa.is_gi(sv_len, nd.a, 0));
-            if op == is_pe_set_len() { isa.is_total_len_checked(sa) } else { isa.is_interval_count(sa) }
-        } else {
-            -1
-        };
-        local is_size = want_size && raw_size >= 0;
-        local size_val = if is_size { raw_size } else { 0 };
-
-        local new_pool_ivs = if is_rng { rng_ivs }
-            else if is_arr_or_set && col[0] { col[1] }
-            else if is_alg { alg_res }
-            else { [] };
-        local wrote_pool = is_rng || (is_arr_or_set && col[0]) || is_alg;
-        local new_off = pool.len;
-        pool' = if wrote_pool { pe_append(pool, new_pool_ivs) } else { pool };
-
-        sv_kind' = if is_const_int || is_size {
-            isa.is_si(sv_kind, i, pe_sv_int())
-        } else if is_rng {
-            isa.is_si(sv_kind, i, pe_sv_range())
-        } else if is_arr && col[0] {
-            isa.is_si(sv_kind, i, pe_sv_array())
-        } else if (is_set && col[0]) || is_alg {
-            isa.is_si(sv_kind, i, pe_sv_set())
-        } else {
-            sv_kind
-        };
-        sv_int' = if is_const_int {
-            isa.is_si(sv_int, i, nd.imm)
-        } else if is_size {
-            isa.is_si(sv_int, i, size_val)
-        } else {
-            sv_int
-        };
-        sv_off' = if wrote_pool { isa.is_si(sv_off, i, new_off) } else { sv_off };
-        sv_len' = if wrote_pool { isa.is_si(sv_len, i, new_pool_ivs.len) } else { sv_len };
-        elim' = if is_const_int || is_rng || (is_arr_or_set && col[0]) || is_alg
-            || mem_static_x || mem_safe_dyn || not_test || not_const || is_size {
-            isa.is_si(elim, i, 1)
-        } else {
-            elim
-        };
-
-        local mem_plan_st = if mem_safe_dyn {
-            isp.is_classify_strategy(mem_ivs, false, nd.constant_time).strategy
-        } else {
-            -1
-        };
-        local not_neg = if not_test {
-            if isa.is_gi(rw_neg, nd.a, 0) == 0 { 1 } else { 0 }
-        } else {
-            0
-        };
-
-        rw_kind' = if mem_static_x || not_const {
-            isa.is_si(rw_kind, i, is_pe_rw_const_bool())
-        } else if is_size {
-            isa.is_si(rw_kind, i, is_pe_rw_const_int())
-        } else if mem_safe_dyn || not_test {
-            isa.is_si(rw_kind, i, is_pe_rw_test_spec())
-        } else {
-            rw_kind
-        };
-        rw_imm' = if mem_static_x {
-            isa.is_si(rw_imm, i, if isa.is_contains_0b(mem_ivs, isa.is_gi(sv_int, nd.b, 0)) { 1 } else { 0 })
-        } else if not_const {
-            isa.is_si(rw_imm, i, if isa.is_gi(rw_imm, nd.a, 0) == 0 { 1 } else { 0 })
-        } else if is_size {
-            isa.is_si(rw_imm, i, size_val)
-        } else {
-            rw_imm
-        };
-        rw_scrut' = if mem_safe_dyn {
-            isa.is_si(rw_scrut, i, nd.b)
-        } else if not_test {
-            isa.is_si(rw_scrut, i, isa.is_gi(rw_scrut, nd.a, -1))
-        } else {
-            rw_scrut
-        };
-        rw_neg' = if not_test { isa.is_si(rw_neg, i, not_neg) } else { rw_neg };
-        rw_ct' = if mem_safe_dyn {
-            isa.is_si(rw_ct, i, if nd.constant_time { 1 } else { 0 })
-        } else if not_test {
-            isa.is_si(rw_ct, i, isa.is_gi(rw_ct, nd.a, 0))
-        } else {
-            rw_ct
-        };
-        rw_strat' = if mem_safe_dyn {
-            isa.is_si(rw_strat, i, mem_plan_st)
-        } else if not_test {
-            isa.is_si(rw_strat, i, isa.is_gi(rw_strat, nd.a, -1))
-        } else {
-            rw_strat
-        };
-        spec_offs' = if mem_safe_dyn {
-            isa.is_si(spec_offs, i, isa.is_gi(sv_off, nd.a, 0))
-        } else if not_test {
-            isa.is_si(spec_offs, i, isa.is_gi(spec_offs, nd.a, 0))
-        } else {
-            spec_offs
-        };
-        spec_lens' = if mem_safe_dyn {
-            isa.is_si(spec_lens, i, isa.is_gi(sv_len, nd.a, 0))
-        } else if not_test {
-            isa.is_si(spec_lens, i, isa.is_gi(spec_lens, nd.a, 0))
-        } else {
-            spec_lens
-        };
-        folded' = if mem_static_x || mem_safe_dyn || not_test || not_const || is_size {
-            folded + 1
-        } else {
-            folded
-        };
+/// Backward `O(V + E)` liveness sweep pruning dead `IntervalSet` setup nodes after static folding.
+local pe_compute_live(g: IsPeGraph, eliminable: [int], rw_kind: [int], rw_scrut: [int]) -> ([int], int) {
+  n = g.nodes.len;
+  init_live = loop i {
+    while i < g.roots.len;
+    initial .lv = isa.is_fill(n, 0);
+    lv' = isa.is_si(lv, isa.is_gi(g.roots, i, -1), 1);
+  }.lv;
+  live = loop k {
+    while k < n;
+    initial .lv = init_live;
+    nid = n - 1 - k;
+    is_lv = isa.is_gi(lv, nid, 0) != 0;
+    rwk = isa.is_gi(rw_kind, nid, is_pe_rw_none());
+    nd = pe_gn(g.nodes, nid);
+    lv' = if !is_lv { lv } else if rwk == is_pe_rw_const_bool() || rwk == is_pe_rw_const_int() {
+      lv
+    } else if rwk == is_pe_rw_test_spec() { isa.is_si(lv, isa.is_gi(rw_scrut, nid, -1), 1) } else {
+      l1 = if nd.a >= 0 { isa.is_si(lv, nd.a, 1) } else { lv };
+      l2 = if nd.b >= 0 { isa.is_si(l1, nd.b, 1) } else { l1 };
+      if nd.arg_len > 0 {
+        loop j {
+          while j < nd.arg_len;
+          initial .cur = l2;
+          cur' = isa.is_si(cur, isa.is_gi(g.args, nd.arg_start + j, -1), 1);
+        }.cur
+      } else { l2 }
     };
-    local dce = pe_compute_live(g, fwd.elim, fwd.rw_kind, fwd.rw_scrut);
-    IsPeResult(
-        ok: true, folded_count: fwd.folded, pruned_count: dce[1],
-        live_flags: dce[0], rw_kind: fwd.rw_kind, rw_imm: fwd.rw_imm,
-        rw_scrut: fwd.rw_scrut, rw_negated: fwd.rw_neg, rw_ct: fwd.rw_ct,
-        rw_strat: fwd.rw_strat, spec_offs: fwd.spec_offs, spec_lens: fwd.spec_lens,
-        spec_pool: fwd.pool,
-    )
-};
+  }.lv;
+  pruned = loop i {
+    while i < n;
+    initial .cnt = 0;
+    cnt' = if isa.is_gi(eliminable, i, 0) != 0 && isa.is_gi(live, i, 0) == 0 { cnt + 1 } else { cnt };
+  }.cnt;
+  (live, pruned)
+}
+
+/// Evaluates static set algebra (`union`, `intersect`, or `diff`) over nodes `(na, nb)`.
+local pe_eval_alg(
+  op: int,
+  ka: int,
+  kb: int,
+  na: int,
+  nb: int,
+  sv_int: [int],
+  sv_off: [int],
+  sv_len: [int],
+  pool: [int],
+) -> [int] {
+  sa = if ka == pe_sv_int() { isa.is_singleton(isa.is_gi(sv_int, na, 0)) } else {
+    pe_slice(pool, isa.is_gi(sv_off, na, 0), isa.is_gi(sv_len, na, 0))
+  };
+  sb = if kb == pe_sv_int() { isa.is_singleton(isa.is_gi(sv_int, nb, 0)) } else {
+    pe_slice(pool, isa.is_gi(sv_off, nb, 0), isa.is_gi(sv_len, nb, 0))
+  };
+  if op == is_pe_set_union() { isa.is_union(sa, sb) } else if op == is_pe_set_intersect() {
+    isa.is_intersect(sa, sb)
+  } else { isa.is_diff(sa, sb) }
+}
+
+/// Evaluates static inclusive or half-open range over constant integer nodes `(na, nb)`.
+local pe_eval_rng(op: int, na: int, nb: int, sv_int: [int]) -> [int] {
+  lo = isa.is_gi(sv_int, na, 0);
+  hi = isa.is_gi(sv_int, nb, 0);
+  if op == is_pe_range_incl() { isa.is_from_closed(lo, hi) } else { isa.is_from_half_open(lo, hi) }
+}
+
+/// Evaluates static `set_len` or `interval_count` query on static set node [na].
+local pe_eval_size(op: int, na: int, sv_off: [int], sv_len: [int], pool: [int]) -> int {
+  sa = pe_slice(pool, isa.is_gi(sv_off, na, 0), isa.is_gi(sv_len, na, 0));
+  if op == is_pe_set_len() { isa.is_total_len_checked(sa) } else { isa.is_interval_count(sa) }
+}
+
+/// Computes the propagated static value tag for a folded PE node, or `-1` when dynamic.
+local pe_node_kind_next(
+  is_const_int: bool,
+  is_size: bool,
+  is_rng: bool,
+  is_arr: bool,
+  is_set: bool,
+  col_ok: bool,
+  is_alg: bool,
+) -> int = if is_const_int || is_size { pe_sv_int() } else if is_rng { pe_sv_range() } else if is_arr
+  && col_ok { pe_sv_array() } else if is_set && col_ok || is_alg { pe_sv_set() } else { -1 };
+
+/// Forward partial-evaluation state threaded across topological SSA nodes.
+local struct PeFwdAcc {
+  sv_kind: [int],
+  sv_int: [int],
+  sv_off: [int],
+  sv_len: [int],
+  elim: [int],
+  rw_kind: [int],
+  rw_imm: [int],
+  rw_scrut: [int],
+  rw_neg: [int],
+  rw_ct: [int],
+  rw_strat: [int],
+  spec_offs: [int],
+  spec_lens: [int],
+  pool: [int],
+  folded: int,
+}
+
+/// Processes node [i] of [g] during the forward static propagation and rewrite pass.
+local pe_fold_step(g: IsPeGraph, i: int, s: PeFwdAcc) -> PeFwdAcc {
+  nd = pe_gn(g.nodes, i);
+  op = nd.op;
+  ka = isa.is_gi(s.sv_kind, nd.a, pe_sv_dyn());
+  kb = isa.is_gi(s.sv_kind, nd.b, pe_sv_dyn());
+  is_const_int = op == is_pe_const_int();
+  is_rng = (op == is_pe_range_incl() || op == is_pe_range_half_open())
+    && ka == pe_sv_int()
+    && kb == pe_sv_int();
+  is_arr = op == is_pe_array_make();
+  is_set = op == is_pe_set_make();
+  col = if is_arr || is_set {
+    pe_collect_args(g.args, nd.arg_start, nd.arg_len, s.sv_kind, s.sv_int, s.sv_off, s.sv_len, s.pool)
+  } else { (false, []) };
+  a_sr = ka == pe_sv_set() || ka == pe_sv_range();
+  b_sr = kb == pe_sv_set() || kb == pe_sv_range();
+  is_alg = (op == is_pe_set_union() || op == is_pe_set_intersect() || op == is_pe_set_diff())
+    && (a_sr || ka == pe_sv_int() || ka == pe_sv_array())
+    && (b_sr || kb == pe_sv_int() || kb == pe_sv_array())
+    && (a_sr || b_sr);
+  is_mem = (op == is_pe_set_contains() || op == is_pe_range_contains() || op == is_pe_type_test()) && a_sr;
+  mem_static_x = is_mem && kb == pe_sv_int();
+  mem_safe_dyn = is_mem && !mem_static_x && (op == is_pe_type_test() || nd.scrut_ty == is_pe_ty_int());
+  mem_ivs = if is_mem { pe_slice(s.pool, isa.is_gi(s.sv_off, nd.a, 0), isa.is_gi(s.sv_len, nd.a, 0)) } else {
+    []
+  };
+  not_test = op == is_pe_not() && isa.is_gi(s.rw_kind, nd.a, is_pe_rw_none()) == is_pe_rw_test_spec();
+  not_const = op == is_pe_not() && isa.is_gi(s.rw_kind, nd.a, is_pe_rw_none()) == is_pe_rw_const_bool();
+  raw_size = if (op == is_pe_set_len() || op == is_pe_interval_count()) && a_sr {
+    pe_eval_size(op, nd.a, s.sv_off, s.sv_len, s.pool)
+  } else { -1 };
+  is_size = raw_size >= 0;
+  size_val = if is_size { raw_size } else { 0 };
+  wrote_pool = is_rng || (is_arr || is_set) && col[0] || is_alg;
+  new_ivs = if is_rng { pe_eval_rng(op, nd.a, nd.b, s.sv_int) } else if (is_arr || is_set) && col[0] {
+    col[1]
+  } else if is_alg { pe_eval_alg(op, ka, kb, nd.a, nd.b, s.sv_int, s.sv_off, s.sv_len, s.pool) } else { [] };
+  nk = pe_node_kind_next(is_const_int, is_size, is_rng, is_arr, is_set, col[0], is_alg);
+  did_fold = mem_static_x || mem_safe_dyn || not_test || not_const || is_size;
+  s with {
+    pool = if wrote_pool { pe_append(s.pool, new_ivs) } else { s.pool },
+    sv_kind = if nk >= 0 { isa.is_si(s.sv_kind, i, nk) } else { s.sv_kind },
+    sv_int = if is_const_int { isa.is_si(s.sv_int, i, nd.imm) } else if is_size {
+      isa.is_si(s.sv_int, i, size_val)
+    } else { s.sv_int },
+    sv_off = if wrote_pool { isa.is_si(s.sv_off, i, s.pool.len) } else { s.sv_off },
+    sv_len = if wrote_pool { isa.is_si(s.sv_len, i, new_ivs.len) } else { s.sv_len },
+    elim = if is_const_int || wrote_pool || did_fold { isa.is_si(s.elim, i, 1) } else { s.elim },
+    rw_kind = if mem_static_x || not_const {
+      isa.is_si(s.rw_kind, i, is_pe_rw_const_bool())
+    } else if is_size { isa.is_si(s.rw_kind, i, is_pe_rw_const_int()) } else if mem_safe_dyn || not_test {
+      isa.is_si(s.rw_kind, i, is_pe_rw_test_spec())
+    } else { s.rw_kind },
+    rw_imm = if mem_static_x {
+      isa.is_si(s.rw_imm, i, if isa.is_contains_0b(mem_ivs, isa.is_gi(s.sv_int, nd.b, 0)) { 1 } else { 0 })
+    } else if not_const {
+      isa.is_si(s.rw_imm, i, if isa.is_gi(s.rw_imm, nd.a, 0) == 0 { 1 } else { 0 })
+    } else if is_size { isa.is_si(s.rw_imm, i, size_val) } else { s.rw_imm },
+    rw_scrut = if mem_safe_dyn { isa.is_si(s.rw_scrut, i, nd.b) } else if not_test {
+      isa.is_si(s.rw_scrut, i, isa.is_gi(s.rw_scrut, nd.a, -1))
+    } else { s.rw_scrut },
+    rw_neg = if not_test {
+      isa.is_si(s.rw_neg, i, if isa.is_gi(s.rw_neg, nd.a, 0) == 0 { 1 } else { 0 })
+    } else { s.rw_neg },
+    rw_ct = if mem_safe_dyn { isa.is_si(s.rw_ct, i, if nd.constant_time { 1 } else { 0 }) } else if not_test {
+      isa.is_si(s.rw_ct, i, isa.is_gi(s.rw_ct, nd.a, 0))
+    } else { s.rw_ct },
+    rw_strat = if mem_safe_dyn {
+      isa.is_si(s.rw_strat, i, isp.is_classify_strategy(mem_ivs, false, nd.constant_time).strategy)
+    } else if not_test { isa.is_si(s.rw_strat, i, isa.is_gi(s.rw_strat, nd.a, -1)) } else { s.rw_strat },
+    spec_offs = if mem_safe_dyn { isa.is_si(s.spec_offs, i, isa.is_gi(s.sv_off, nd.a, 0)) } else if not_test {
+      isa.is_si(s.spec_offs, i, isa.is_gi(s.spec_offs, nd.a, 0))
+    } else { s.spec_offs },
+    spec_lens = if mem_safe_dyn { isa.is_si(s.spec_lens, i, isa.is_gi(s.sv_len, nd.a, 0)) } else if not_test {
+      isa.is_si(s.spec_lens, i, isa.is_gi(s.spec_lens, nd.a, 0))
+    } else { s.spec_lens },
+    folded = if did_fold { s.folded + 1 } else { s.folded },
+  }
+}
+
+/// Runs full `O(V + E)` forward static propagation, `TestIntervalSet` rewriting, and DCE on [g].
+is_pe_fold_graph(g: IsPeGraph) -> IsPeResult {
+  n = g.nodes.len;
+  s0 = PeFwdAcc(
+    sv_kind: isa.is_fill(n, pe_sv_dyn()),
+    sv_int: isa.is_fill(n, 0),
+    sv_off: isa.is_fill(n, 0),
+    sv_len: isa.is_fill(n, 0),
+    elim: isa.is_fill(n, 0),
+    rw_kind: isa.is_fill(n, is_pe_rw_none()),
+    rw_imm: isa.is_fill(n, 0),
+    rw_scrut: isa.is_fill(n, -1),
+    rw_neg: isa.is_fill(n, 0),
+    rw_ct: isa.is_fill(n, 0),
+    rw_strat: isa.is_fill(n, -1),
+    spec_offs: isa.is_fill(n, 0),
+    spec_lens: isa.is_fill(n, 0),
+    pool: [],
+    folded: 0,
+  );
+  fwd = loop i {
+    while i < n;
+    initial .acc = s0;
+    acc' = pe_fold_step(g, i, acc);
+  }.acc;
+  dce = pe_compute_live(g, fwd.elim, fwd.rw_kind, fwd.rw_scrut);
+  IsPeResult(
+    ok: true,
+    folded_count: fwd.folded,
+    pruned_count: dce[1],
+    live_flags: dce[0],
+    rw_kind: fwd.rw_kind,
+    rw_imm: fwd.rw_imm,
+    rw_scrut: fwd.rw_scrut,
+    rw_negated: fwd.rw_neg,
+    rw_ct: fwd.rw_ct,
+    rw_strat: fwd.rw_strat,
+    spec_offs: fwd.spec_offs,
+    spec_lens: fwd.spec_lens,
+    spec_pool: fwd.pool,
+  )
+}

@@ -1,256 +1,418 @@
-// Minimal Cranelift C-ABI FFI codegen shim in pure Zed (`zed/compiler/clif_shim.zed`),
-// bound directly onto external `libzed.math.num`:
-// 1. Typed IR-to-CLIF opcode command buffer validator and fixed-width 32-byte serializer
-// 2. 16-byte `Word` ABI calling-convention mapper (`ValRepr` -> CLIF register & spill plan)
-// 3. `zed_rt_*` runtime symbol table manifest (20 core runtime C-ABI entries)
-// 4. Deterministic ELF64 object / stripped standalone entry-shim layout plan builder
+//! Minimal Cranelift C-ABI FFI codegen shim in pure Zed (`zed/compiler/clif_shim.zed`), bound directly onto
+//! external `libzed.math.num`:
+//! 1. Typed IR-to-CLIF opcode command buffer validator and fixed-width 32-byte serializer
+//! 2. 16-byte `Word` ABI calling-convention mapper (`ValRepr` -> CLIF register & spill plan)
+//! 3. `zed_rt_*` runtime symbol table manifest (20 core runtime C-ABI entries)
+//! 4. Deterministic ELF64 object / stripped standalone entry-shim layout plan builder
 
 import libzed.math.num as lnum;
 
 // --- 1. Typed IR-to-CLIF Opcode Command Buffer Serializer ---
 
 clif_ty_void() -> int = 0;
+
 clif_ty_i8() -> int = 1;
+
 clif_ty_i16() -> int = 2;
+
 clif_ty_i32() -> int = 3;
+
 clif_ty_i64() -> int = 4;
+
 clif_ty_f32() -> int = 5;
+
 clif_ty_f64() -> int = 6;
+
 clif_ty_f64x2() -> int = 7;
+
 clif_ty_f32x4() -> int = 8;
 
 clif_op_iconst() -> int = 1;
+
 clif_op_iadd() -> int = 2;
+
 clif_op_isub() -> int = 3;
+
 clif_op_imul() -> int = 4;
+
 clif_op_sdiv() -> int = 5;
+
 clif_op_icmp() -> int = 6;
+
 clif_op_brif() -> int = 7;
+
 clif_op_jump() -> int = 8;
+
 clif_op_call() -> int = 9;
+
 clif_op_return() -> int = 10;
+
 clif_op_load() -> int = 11;
+
 clif_op_store() -> int = 12;
+
 clif_op_fadd() -> int = 13;
+
 clif_op_fmul() -> int = 14;
+
 clif_op_fma() -> int = 15;
+
 clif_op_select() -> int = 16;
+
 clif_op_trap() -> int = 17;
+
+/// Fixed serialized byte width of one [`ClifCmd`] record (`32`).
 clif_cmd_width_bytes() -> int = 32;
 
+/// Fixed-width Cranelift IR command record validated by [`clif_cmd_encode`].
 struct ClifCmd { opcode: int = 1, ty: int = 4, dst: int = 0, a0: int = 0, a1: int = 0 }
 
+/// Returns `true` iff [opcode] is a floating-point CLIF operation (`fadd`, `fmul`, `fma`).
 clif_op_is_float(opcode: int) -> bool = opcode >= 13 && opcode <= 15;
+
+/// Returns `true` iff CLIF type code [ty] is a scalar or vector float type.
 clif_ty_is_float(ty: int) -> bool = ty >= 5 && ty <= 8;
-clif_op_is_control(opcode: int) -> bool =
-    opcode == 7 || opcode == 8 || opcode == 10 || opcode == 12 || opcode == 17;
 
+/// Returns `true` iff [opcode] is a void-typed control or store instruction.
+clif_op_is_control(opcode: int) -> bool = opcode == 7
+  || opcode == 8
+  || opcode == 10
+  || opcode == 12
+  || opcode == 17;
+
+/// Validates `(opcode, ty)` against CLIF operand-type rules, returning `#codegenRejected` on mismatch.
 clif_cmd_validate(opcode: int, ty: int) -> int | #codegenRejected {
-    if opcode < 1 || opcode > 17 || ty < 0 || ty > 8 { #codegenRejected }
-    else if clif_op_is_float(opcode) && !clif_ty_is_float(ty) { #codegenRejected }
-    else if opcode >= 1 && opcode <= 5 && (ty < 1 || ty > 4) { #codegenRejected }
-    else if clif_op_is_control(opcode) && ty != 0 { #codegenRejected }
-    else if !clif_op_is_control(opcode) && opcode != 9 && ty == 0 { #codegenRejected }
-    else { opcode * 16 + ty }
+  if opcode < 1 || opcode > 17 || ty < 0 || ty > 8 { #codegenRejected } else if clif_op_is_float(opcode)
+    && !clif_ty_is_float(ty) { #codegenRejected } else if opcode >= 1 && opcode <= 5 && (ty < 1 || ty > 4) {
+    #codegenRejected
+  } else if clif_op_is_control(opcode) && ty != 0 { #codegenRejected } else if !clif_op_is_control(opcode)
+    && opcode != 9
+    && ty == 0 { #codegenRejected } else { opcode * 16 + ty }
 }
 
+/// Validates and encodes a [`ClifCmd`] record, failing closed with `#codegenRejected` if ill-typed.
 clif_cmd_encode(opcode: int, ty: int, dst: int, a0: int, a1: int) -> ClifCmd | #codegenRejected {
-    local check = clif_cmd_validate(opcode, ty) else #codegenRejected -> -1;
-    if check < 0 || dst < 0 { #codegenRejected } else { { opcode: opcode, ty: ty, dst: dst, a0: a0, a1: a1 } }
+  check = clif_cmd_validate(opcode, ty) else #codegenRejected -> -1;
+  if check < 0 || dst < 0 { #codegenRejected } else { { opcode: opcode, ty: ty, dst: dst, a0: a0, a1: a1 } }
 }
 
+/// Folds [`ClifCmd`] [cmd] into running deterministic command-buffer checksum [prev].
 clif_cmd_digest(prev: int, cmd: ClifCmd) -> int {
-    local w0 = cmd.opcode * 31 + cmd.ty;
-    local w1 = cmd.dst * 17 + cmd.a0 * 13 + cmd.a1 * 7;
-    (prev * 131 + w0 * 37 + w1 + 19) mod 1000000007
+  w0 = cmd.opcode * 31 + cmd.ty;
+  w1 = cmd.dst * 17 + cmd.a0 * 13 + cmd.a1 * 7;
+  (prev * 131 + w0 * 37 + w1 + 19) mod 1000000007
 }
 
 // --- 2. 16-Byte `Word` ABI Calling Convention Mapper ---
 
 repr_unit() -> int = 0;
+
 repr_bool() -> int = 1;
+
 repr_i64() -> int = 2;
+
 repr_f32() -> int = 3;
+
 repr_f64() -> int = 4;
+
 repr_atom() -> int = 5;
+
 repr_boxed_word() -> int = 6;
+
 isa_x86_64_sysv() -> int = 1;
+
 isa_aarch64_aapcs() -> int = 2;
+
 isa_riscv64_lp64d() -> int = 3;
+
 isa_wasm32() -> int = 4;
 
-abi_reg_count(repr: int) -> int =
-    if repr == 0 { 0 } else if repr == 6 { 2 } else if repr >= 1 && repr <= 5 { 1 } else { -1 };
+/// Returns the number of ABI registers required for value representation [repr] (or `-1`).
+abi_reg_count(repr: int) -> int = if repr == 0 { 0 } else if repr == 6 { 2 } else if repr >= 1 && repr <= 5 {
+  1
+} else { -1 };
 
-abi_primary_clif_ty(repr: int) -> int =
-    if repr == 0 { 0 } else if repr == 1 { 1 } else if repr == 2 || repr == 5 || repr == 6 { 4 }
-    else if repr == 3 { 5 } else if repr == 4 { 6 } else { -1 };
+/// Maps value representation [repr] to its primary CLIF register type (or `-1`).
+abi_primary_clif_ty(repr: int) -> int = if repr == 0 { 0 } else if repr == 1 { 1 } else if repr == 2
+  || repr == 5
+  || repr == 6 { 4 } else if repr == 3 { 5 } else if repr == 4 { 6 } else { -1 };
 
-abi_secondary_clif_ty(repr: int) -> int =
-    if repr == 6 { 4 } else if repr >= 0 && repr <= 5 { 0 } else { -1 };
-abi_slot_bytes(repr: int) -> int =
-    if repr == 0 { 0 } else if repr == 6 { 16 } else if repr >= 1 && repr <= 5 { 8 } else { -1 };
-abi_slot_align(repr: int) -> int =
-    if repr == 0 { 1 } else if repr >= 1 && repr <= 6 { 8 } else { -1 };
-isa_gp_arg_regs(isa: int) -> int =
-    if isa == 1 { 6 } else if isa == 2 || isa == 3 { 8 } else if isa == 4 { 0 } else { -1 };
-isa_fp_arg_regs(isa: int) -> int =
-    if isa >= 1 && isa <= 3 { 8 } else if isa == 4 { 0 } else { -1 };
+/// Maps value representation [repr] to its secondary CLIF register type for 16-byte `Word` pairs.
+abi_secondary_clif_ty(repr: int) -> int = if repr == 6 { 4 } else if repr >= 0 && repr <= 5 { 0 } else { -1 };
 
+/// Returns the stack-slot byte size for value representation [repr] (or `-1`).
+abi_slot_bytes(repr: int) -> int = if repr == 0 { 0 } else if repr == 6 { 16 } else if repr >= 1
+  && repr <= 5 { 8 } else { -1 };
+
+/// Returns the stack-slot alignment in bytes for value representation [repr] (or `-1`).
+abi_slot_align(repr: int) -> int = if repr == 0 { 1 } else if repr >= 1 && repr <= 6 { 8 } else { -1 };
+
+/// Returns the number of general-purpose argument registers available on [isa] (or `-1`).
+isa_gp_arg_regs(isa: int) -> int = if isa == 1 { 6 } else if isa == 2 || isa == 3 { 8 } else if isa == 4 {
+  0
+} else { -1 };
+
+/// Returns the number of floating-point argument registers available on [isa] (or `-1`).
+isa_fp_arg_regs(isa: int) -> int = if isa >= 1 && isa <= 3 { 8 } else if isa == 4 { 0 } else { -1 };
+
+/// Register allocation and 16-byte-aligned stack spill plan returned by [`abi_plan_call`].
 struct AbiCallPlan { gp_in_regs: int = 0, fp_in_regs: int = 0, stack_slots: int = 0, stack_bytes: int = 0 }
 
+/// Plans GP/FP register assignment and stack spill bytes for a call on [isa].
 abi_plan_call(isa: int, n_words: int, n_i64: int, n_f64: int) -> AbiCallPlan | #codegenRejected {
-    local max_gp = isa_gp_arg_regs(isa);
-    local max_fp = isa_fp_arg_regs(isa);
-    if max_gp < 0 || n_words < 0 || n_i64 < 0 || n_f64 < 0 {
-        #codegenRejected
-    } else {
-        local need_gp = 1 + n_words * 2 + n_i64;
-        local used_gp = min(need_gp, max_gp);
-        local used_fp = min(n_f64, max_fp);
-        local total_spill = (need_gp - used_gp) + (n_f64 - used_fp);
-        local aligned_bytes = (lnum.ceil_div(total_spill * 8, 16) else #divByZero -> 0) * 16;
-        { gp_in_regs: used_gp, fp_in_regs: used_fp, stack_slots: total_spill, stack_bytes: aligned_bytes }
-    }
+  max_gp = isa_gp_arg_regs(isa);
+  max_fp = isa_fp_arg_regs(isa);
+  if max_gp < 0 || n_words < 0 || n_i64 < 0 || n_f64 < 0 { #codegenRejected } else {
+    need_gp = 1 + n_words * 2 + n_i64;
+    used_gp = min(need_gp, max_gp);
+    used_fp = min(n_f64, max_fp);
+    total_spill = need_gp - used_gp + (n_f64 - used_fp);
+    aligned_bytes = (lnum.ceil_div(total_spill * 8, 16) else #divByZero -> 0) * 16;
+    { gp_in_regs: used_gp, fp_in_regs: used_fp, stack_slots: total_spill, stack_bytes: aligned_bytes }
+  }
 }
 
 // --- 3. `zed_rt_*` Runtime Symbol Table Manifest ---
 
+/// Total number of core `zed_rt_*` runtime symbols in the C-ABI manifest (`20`).
 rt_sym_count() -> int = 20;
 
+/// Returns the C-ABI parameter count for runtime symbol [id] (`0..20`), or `#codegenRejected`.
 rt_sym_param_count(id: int) -> int | #codegenRejected {
-    if id < 0 || id >= 20 { #codegenRejected }
-    else if id <= 4 || id == 7 || id == 9 || id == 11 || id == 13 || id == 14 { 3 }
-    else if id == 5 || id == 6 || id == 15 || id == 16 || id == 19 { 1 }
-    else if id == 8 { 2 }
-    else if id == 10 { 5 }
-    else if id == 12 || id == 18 { 4 }
-    else { 6 }
+  if id < 0 || id >= 20 { #codegenRejected } else if id <= 4
+    || id == 7
+    || id == 9
+    || id == 11
+    || id == 13
+    || id == 14 { 3 } else if id == 5 || id == 6 || id == 15 || id == 16 || id == 19 { 1 } else if id == 8 {
+    2
+  } else if id == 10 { 5 } else if id == 12 || id == 18 { 4 } else { 6 }
 }
 
+/// Returns the C-ABI return-register count for runtime symbol [id] (`0..20`), or `#codegenRejected`.
 rt_sym_ret_count(id: int) -> int | #codegenRejected {
-    if id < 0 || id >= 20 { #codegenRejected }
-    else if id <= 4 || id == 6 || id == 8 { 0 }
-    else if id == 7 || id == 11 || id == 19 { 1 }
-    else { 2 }
+  if id < 0 || id >= 20 { #codegenRejected } else if id <= 4 || id == 6 || id == 8 { 0 } else if id == 7
+    || id == 11
+    || id == 19 { 1 } else { 2 }
 }
 
-rt_sym_returns_word(id: int) -> bool { (rt_sym_ret_count(id) else #codegenRejected -> -1) == 2 }
+/// Returns `true` iff runtime symbol [id] returns a 2-register 16-byte `Word`.
+rt_sym_returns_word(id: int) -> bool {
+  (rt_sym_ret_count(id) else #codegenRejected -> -1) == 2
+}
+
+/// Returns `true` iff runtime symbol [id] performs host port I/O.
 rt_sym_is_port_io(id: int) -> bool = id >= 13 && id <= 16;
+
+/// Returns `true` iff runtime symbol [id] is a reference-counting helper.
 rt_sym_is_rc(id: int) -> bool = id >= 0 && id <= 4;
 
+/// Maps runtime symbol [id] (`0..20`) to its exact exported C symbol name, or `#codegenRejected`.
 rt_sym_name(id: int) -> Utf8String | #codegenRejected = match id {
-    0 -> "zed_rt_inc_rc", 1 -> "zed_rt_dec_rc", 2 -> "zed_rt_promote_rc_atomic",
-    3 -> "zed_rt_inc_rc_atomic", 4 -> "zed_rt_dec_rc_atomic", 5 -> "zed_rt_stack_enter",
-    6 -> "zed_rt_stack_leave", 7 -> "zed_rt_fuel_enter", 8 -> "zed_rt_fuel_exit",
-    9 -> "zed_rt_str_new", 10 -> "zed_rt_str_concat", 11 -> "zed_rt_closure_fn_ptr",
-    12 -> "zed_rt_closure_capture", 13 -> "zed_rt_port_stdout_write", 14 -> "zed_rt_port_stderr_write",
-    15 -> "zed_rt_port_stdin_read_line", 16 -> "zed_rt_port_clock_monotonic_ns",
-    17 -> "zed_rt_par_bool_run", 18 -> "zed_rt_par_bool_combine_full_scan",
-    19 -> "zed_rt_ctx_is_cancelled", _ -> #codegenRejected,
+  0 -> "zed_rt_inc_rc",
+  1 -> "zed_rt_dec_rc",
+  2 -> "zed_rt_promote_rc_atomic",
+  3 -> "zed_rt_inc_rc_atomic",
+  4 -> "zed_rt_dec_rc_atomic",
+  5 -> "zed_rt_stack_enter",
+  6 -> "zed_rt_stack_leave",
+  7 -> "zed_rt_fuel_enter",
+  8 -> "zed_rt_fuel_exit",
+  9 -> "zed_rt_str_new",
+  10 -> "zed_rt_str_concat",
+  11 -> "zed_rt_closure_fn_ptr",
+  12 -> "zed_rt_closure_capture",
+  13 -> "zed_rt_port_stdout_write",
+  14 -> "zed_rt_port_stderr_write",
+  15 -> "zed_rt_port_stdin_read_line",
+  16 -> "zed_rt_port_clock_monotonic_ns",
+  17 -> "zed_rt_par_bool_run",
+  18 -> "zed_rt_par_bool_combine_full_scan",
+  19 -> "zed_rt_ctx_is_cancelled",
+  _ -> #codegenRejected,
 };
 
-rt_manifest_checksum() -> int =
-    loop i {
-        while i < 20;
-        initial sum = 0;
-        local p = rt_sym_param_count(i) else #codegenRejected -> 0;
-        local r = rt_sym_ret_count(i) else #codegenRejected -> 0;
-        sum' = sum + (i + 1) * (p * 10 + r);
-    }.sum;
+/// Computes the deterministic weighted signature checksum across all 20 `zed_rt_*` manifest entries.
+rt_manifest_checksum() -> int = loop i {
+  while i < 20;
+  initial .sum = 0;
+  p = rt_sym_param_count(i) else #codegenRejected -> 0;
+  r = rt_sym_ret_count(i) else #codegenRejected -> 0;
+  sum' = sum + (i + 1) * (p * 10 + r);
+}.sum;
 
 // --- 4. Deterministic ELF64 Object & Entry-Shim Plan Builder ---
 
 elf_ehdr_bytes() -> int = 64;
+
 elf_shdr_bytes() -> int = 64;
+
 elf_sym_bytes() -> int = 24;
+
 elf_rela_bytes() -> int = 24;
+
 elf_entry_shim_bytes() -> int = 96;
+
 elf_max_stripped_bytes() -> int = 1000000;
 
+/// Maps ISA code [isa] (`1=x86_64, 2=aarch64, 3=riscv64`) to its ELF `e_machine` constant.
 elf_machine_for_isa(isa: int) -> int | #codegenRejected = match isa {
-    1 -> 62, 2 -> 183, 3 -> 243, _ -> #codegenRejected,
+  1 -> 62,
+  2 -> 183,
+  3 -> 243,
+  _ -> #codegenRejected,
 };
 
-elf_align_up(offset: int, align: int) -> int =
-    if align <= 1 { offset } else { (lnum.ceil_div(offset, align) else #divByZero -> offset) * align };
+/// Rounds [offset] upward to the nearest multiple of [align].
+elf_align_up(offset: int, align: int) -> int = if align <= 1 { offset } else {
+  (lnum.ceil_div(offset, align) else #divByZero -> offset) * align
+};
 
+/// Deterministic ELF64 section-offset and size plan returned by [`elf_build_plan`].
 struct ElfPlan {
-    machine: int = 62, text_off: int = 64, rodata_off: int = 64, rela_off: int = 64,
-    note_off: int = 64, total_bytes: int = 64, section_count: int = 6, plan_hash: int = 0,
+  machine: int = 62,
+  text_off: int = 64,
+  rodata_off: int = 64,
+  rela_off: int = 64,
+  note_off: int = 64,
+  total_bytes: int = 64,
+  section_count: int = 6,
+  plan_hash: int = 0,
 }
 
+/// Builds a deterministic ELF64 layout plan enforcing zero compiler symbols and `< 1 MB` stripped size.
 elf_build_plan(
-    isa: int, code_bytes: int, rodata_bytes: int, reloc_count: int,
-    func_count: int, strip_symbols: bool, compiler_sym_count: int,
+  isa: int,
+  code_bytes: int,
+  rodata_bytes: int,
+  reloc_count: int,
+  func_count: int,
+  strip_symbols: bool,
+  compiler_sym_count: int,
 ) -> ElfPlan | #codegenRejected {
-    local mach = elf_machine_for_isa(isa) else #codegenRejected -> -1;
-    if mach < 0 || code_bytes < 0 || rodata_bytes < 0 || reloc_count < 0 || func_count < 1 || compiler_sym_count != 0 {
-        #codegenRejected
-    } else {
-        local text_off = elf_align_up(64, 16);
-        local rodata_off = elf_align_up(text_off + code_bytes + 96, 16);
-        local rela_off = elf_align_up(rodata_off + rodata_bytes, 8);
-        local note_off = elf_align_up(rela_off + reloc_count * 24, 4);
-        local sym_sz = if strip_symbols { 0 } else { (func_count + 20) * 24 + func_count * 24 };
-        local sec_cnt = if strip_symbols { 5 } else { 8 };
-        local total = elf_align_up(note_off + 32 + sym_sz, 8) + sec_cnt * 64;
-        if strip_symbols && total >= 1000000 { #codegenRejected } else {
-            local h = (mach * 97 + text_off * 7 + rodata_off * 11 + rela_off * 13 + total * 19 + sec_cnt) mod 1000000007;
-            { machine: mach, text_off: text_off, rodata_off: rodata_off, rela_off: rela_off, note_off: note_off, total_bytes: total, section_count: sec_cnt, plan_hash: h }
-        }
+  mach = elf_machine_for_isa(isa) else #codegenRejected -> -1;
+  if mach < 0
+    || code_bytes < 0
+    || rodata_bytes < 0
+    || reloc_count < 0
+    || func_count < 1
+    || compiler_sym_count != 0 { #codegenRejected } else {
+    text_off = elf_align_up(64, 16);
+    rodata_off = elf_align_up(text_off + code_bytes + 96, 16);
+    rela_off = elf_align_up(rodata_off + rodata_bytes, 8);
+    note_off = elf_align_up(rela_off + reloc_count * 24, 4);
+    sym_sz = if strip_symbols { 0 } else { (func_count + 20) * 24 + func_count * 24 };
+    sec_cnt = if strip_symbols { 5 } else { 8 };
+    total = elf_align_up(note_off + 32 + sym_sz, 8) + sec_cnt * 64;
+    if strip_symbols && total >= 1000000 { #codegenRejected } else {
+      h = (mach * 97 + text_off * 7 + rodata_off * 11 + rela_off * 13 + total * 19 + sec_cnt) mod 1000000007;
+      {
+        machine: mach,
+        text_off: text_off,
+        rodata_off: rodata_off,
+        rela_off: rela_off,
+        note_off: note_off,
+        total_bytes: total,
+        section_count: sec_cnt,
+        plan_hash: h,
+      }
     }
+  }
 }
 
 // --- 5. Benchmark Entrypoints & End-to-End Self-Check ---
 
+/// Linear `O(N)` zero-allocation CLIF command-digest scaling benchmark over [n] synthetic commands.
 clif_bench_serialize_linear(n: int) -> int {
-    local count = if n < 0 { 0 } else { n };
-    loop i {
-        while i < count;
-        initial digest = 17;
-        local w0 = ((i mod 4) + 1) * 31 + 4;
-        local w1 = (i + 1) * 17 + i * 13 + (i + 2) * 7;
-        digest' = (digest * 131 + w0 * 37 + w1 + 19) mod 1000000007;
-    }.digest
+  count = if n < 0 { 0 } else { n };
+  loop i {
+    while i < count;
+    initial .digest = 17;
+    w0 = (i mod 4 + 1) * 31 + 4;
+    w1 = (i + 1) * 17 + i * 13 + (i + 2) * 7;
+    digest' = (digest * 131 + w0 * 37 + w1 + 19) mod 1000000007;
+  }.digest
 }
 
+/// Linear `O(N)` allocating benchmark materializing [n] [`ClifCmd`] entries.
 clif_bench_cmd_buffer(n: int) -> [ClifCmd] {
-    local count = if n < 0 { 0 } else { n };
-    for i in 0..<count { { opcode: (i mod 4) + 1, ty: 4, dst: i + 1, a0: i, a1: i + 2 } }
+  count = if n < 0 { 0 } else { n };
+  for i in 0..<count { { opcode: i mod 4 + 1, ty: 4, dst: i + 1, a0: i, a1: i + 2 } }
 }
 
+/// Constant-time `O(1)` zero-allocation runtime manifest lookup benchmark driven by [n].
 clif_bench_o1_manifest_lookup(n: int) -> int {
-    local idx = (if n < 0 { -n } else { n }) mod 20;
-    local p = rt_sym_param_count(idx) else #codegenRejected -> 0;
-    local r = rt_sym_ret_count(idx) else #codegenRejected -> 0;
-    p * 16 + r * 4 + abi_reg_count(repr_boxed_word())
+  idx = if n < 0 { -n } else { n } mod 20;
+  p = rt_sym_param_count(idx) else #codegenRejected -> 0;
+  r = rt_sym_ret_count(idx) else #codegenRejected -> 0;
+  p * 16 + r * 4 + abi_reg_count(repr_boxed_word())
 }
 
+/// Returns a zeroed sentinel [`ClifCmd`].
 clif_cmd_zero() -> ClifCmd = { opcode: 0, ty: 0, dst: 0, a0: 0, a1: 0 };
-abi_plan_sentinel(gp: int) -> AbiCallPlan = { gp_in_regs: gp, fp_in_regs: 0, stack_slots: 0, stack_bytes: 0 };
-elf_plan_sentinel(mach: int) -> ElfPlan = { machine: mach, text_off: 0, rodata_off: 0, rela_off: 0, note_off: 0, total_bytes: 0, section_count: 0, plan_hash: 0 };
 
+/// Returns a sentinel [`AbiCallPlan`] tagged with GP register count [gp].
+abi_plan_sentinel(gp: int) -> AbiCallPlan = { gp_in_regs: gp, fp_in_regs: 0, stack_slots: 0, stack_bytes: 0 };
+
+/// Returns a sentinel [`ElfPlan`] tagged with machine id [mach].
+elf_plan_sentinel(mach: int) -> ElfPlan = {
+  machine: mach,
+  text_off: 0,
+  rodata_off: 0,
+  rela_off: 0,
+  note_off: 0,
+  total_bytes: 0,
+  section_count: 0,
+  plan_hash: 0,
+};
+
+/// End-to-end self-check verifying CLIF encoding, ABI planning, manifest checksum, and ELF invariants.
 clif_shim_self_check() -> int {
-    local c_ok = clif_cmd_validate(clif_op_iadd(), clif_ty_i64()) else #codegenRejected -> -1;
-    local c_flt_bad = clif_cmd_validate(clif_op_fma(), clif_ty_i64()) else #codegenRejected -> -1;
-    local c_ctrl_ok = clif_cmd_validate(clif_op_return(), clif_ty_void()) else #codegenRejected -> -1;
-    local c_ctrl_bad = clif_cmd_validate(clif_op_brif(), clif_ty_i64()) else #codegenRejected -> -1;
-    local cmd0 = clif_cmd_encode(clif_op_iconst(), clif_ty_i64(), 0, 42, 0) else #codegenRejected -> clif_cmd_zero();
-    local cmd1 = clif_cmd_encode(clif_op_iadd(), clif_ty_i64(), 1, 0, 0) else #codegenRejected -> clif_cmd_zero();
-    local d1 = clif_cmd_digest(clif_cmd_digest(17, cmd0), cmd1);
-    local cmd_ok = if c_ok > 0 && c_flt_bad == -1 && c_ctrl_ok > 0 && c_ctrl_bad == -1 && cmd0.opcode == 1 && cmd1.opcode == 2 && d1 > 0 { 1 } else { 0 };
-    local plan_x64 = abi_plan_call(isa_x86_64_sysv(), 3, 1, 2) else #codegenRejected -> abi_plan_sentinel(0);
-    local plan_arm = abi_plan_call(isa_aarch64_aapcs(), 3, 1, 2) else #codegenRejected -> abi_plan_sentinel(0);
-    local plan_bad = abi_plan_call(99, 1, 0, 0) else #codegenRejected -> abi_plan_sentinel(-1);
-    local abi_ok = if abi_reg_count(repr_boxed_word()) == 2 && abi_slot_bytes(repr_boxed_word()) == 16 && plan_x64.gp_in_regs == 6 && plan_x64.stack_slots == 2 && plan_x64.stack_bytes == 16 && plan_arm.gp_in_regs == 8 && plan_arm.stack_slots == 0 && plan_bad.gp_in_regs == -1 { 1 } else { 0 };
-    local m_sum = rt_manifest_checksum();
-    local sym_ok = if rt_sym_count() == 20 && rt_sym_returns_word(5) && !rt_sym_returns_word(0) && rt_sym_is_port_io(13) && rt_sym_is_rc(2) && m_sum > 0 { 1 } else { 0 };
-    local ep_strip = elf_build_plan(isa_x86_64_sysv(), 4096, 512, 12, 8, true, 0) else #codegenRejected -> elf_plan_sentinel(0);
-    local ep_leak = elf_build_plan(isa_x86_64_sysv(), 4096, 512, 12, 8, true, 1) else #codegenRejected -> elf_plan_sentinel(-1);
-    local ep_huge = elf_build_plan(isa_x86_64_sysv(), 1200000, 0, 0, 1, true, 0) else #codegenRejected -> elf_plan_sentinel(-1);
-    local elf_ok = if ep_strip.machine == 62 && ep_strip.total_bytes < 1000000 && ep_strip.section_count == 5 && ep_leak.machine == -1 && ep_huge.machine == -1 { 1 } else { 0 };
-    (cmd_ok + abi_ok + sym_ok + elf_ok) * 10000 + m_sum
+  c_ok = clif_cmd_validate(clif_op_iadd(), clif_ty_i64()) else #codegenRejected -> -1;
+  c_flt_bad = clif_cmd_validate(clif_op_fma(), clif_ty_i64()) else #codegenRejected -> -1;
+  c_ctrl_ok = clif_cmd_validate(clif_op_return(), clif_ty_void()) else #codegenRejected -> -1;
+  c_ctrl_bad = clif_cmd_validate(clif_op_brif(), clif_ty_i64()) else #codegenRejected -> -1;
+  cmd0 = clif_cmd_encode(clif_op_iconst(), clif_ty_i64(), 0, 42, 0) else #codegenRejected -> clif_cmd_zero();
+  cmd1 = clif_cmd_encode(clif_op_iadd(), clif_ty_i64(), 1, 0, 0) else #codegenRejected -> clif_cmd_zero();
+  d1 = clif_cmd_digest(clif_cmd_digest(17, cmd0), cmd1);
+  cmd_ok = if c_ok > 0
+    && c_flt_bad == -1
+    && c_ctrl_ok > 0
+    && c_ctrl_bad == -1
+    && cmd0.opcode == 1
+    && cmd1.opcode == 2
+    && d1 > 0 { 1 } else { 0 };
+  plan_x64 = abi_plan_call(isa_x86_64_sysv(), 3, 1, 2) else #codegenRejected -> abi_plan_sentinel(0);
+  plan_arm = abi_plan_call(isa_aarch64_aapcs(), 3, 1, 2) else #codegenRejected -> abi_plan_sentinel(0);
+  plan_bad = abi_plan_call(99, 1, 0, 0) else #codegenRejected -> abi_plan_sentinel(-1);
+  abi_ok = if abi_reg_count(repr_boxed_word()) == 2
+    && abi_slot_bytes(repr_boxed_word()) == 16
+    && plan_x64.gp_in_regs == 6
+    && plan_x64.stack_slots == 2
+    && plan_x64.stack_bytes == 16
+    && plan_arm.gp_in_regs == 8
+    && plan_arm.stack_slots == 0
+    && plan_bad.gp_in_regs == -1 { 1 } else { 0 };
+  m_sum = rt_manifest_checksum();
+  sym_ok = if rt_sym_count() == 20
+    && rt_sym_returns_word(5)
+    && !rt_sym_returns_word(0)
+    && rt_sym_is_port_io(13)
+    && rt_sym_is_rc(2)
+    && m_sum > 0 { 1 } else { 0 };
+  ep_strip = elf_build_plan(isa_x86_64_sysv(), 4096, 512, 12, 8, true, 0)
+    else #codegenRejected -> elf_plan_sentinel(0);
+  ep_leak = elf_build_plan(isa_x86_64_sysv(), 4096, 512, 12, 8, true, 1)
+    else #codegenRejected -> elf_plan_sentinel(-1);
+  ep_huge = elf_build_plan(isa_x86_64_sysv(), 1200000, 0, 0, 1, true, 0)
+    else #codegenRejected -> elf_plan_sentinel(-1);
+  elf_ok = if ep_strip.machine == 62
+    && ep_strip.total_bytes < 1000000
+    && ep_strip.section_count == 5
+    && ep_leak.machine == -1
+    && ep_huge.machine == -1 { 1 } else { 0 };
+  (cmd_ok + abi_ok + sym_ok + elf_ok) * 10000 + m_sum
 }
 
+/// Executable entry point delegating to [`clif_shim_self_check`].
 main() -> int = clif_shim_self_check();

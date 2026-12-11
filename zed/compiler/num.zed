@@ -1,80 +1,154 @@
-// Self-hosted Layer-0 exact unbounded integer arithmetic, canonical rationals,
-// exact gcd/lcm/crt, interval helpers, and IEEE 754 totalOrder (`zed/compiler/num.zed`),
-// bound directly onto external `libzed.math.num`.
+//! Self-hosted Layer-0 exact unbounded integer arithmetic, canonical rationals, exact gcd/lcm/crt, interval
+//! helpers, and IEEE 754 totalOrder (`zed/compiler/num.zed`), bound directly onto external `libzed.math.num`.
 
 import libzed.math.num as ln;
+
 import libzed.math.num.{Bound, EgcdResult, IntInterval, Rat};
 
-CrtResult(rem: int, modulus: int) -> ln.CrtResult = ln.CrtResult(rem: rem, modulus: modulus);
+/// Constructs a Chinese Remainder Theorem result `(rem, modulus)`.
+CrtResult(rem: int, modulus: int) -> ln.CrtResult = ln.CrtResult(rem:, modulus:);
 
 // --- Exact Unbounded Integer Division & Number Theory ---
 
+/// Computes exact mathematical floor division `floor(a / b)`.
 floor_div(a: int, b: int) -> int | #divByZero = ln.floor_div(a, b);
+
+/// Computes exact mathematical ceiling division `ceil(a / b)`.
 ceil_div(a: int, b: int) -> int | #divByZero = ln.ceil_div(a, b);
+
+/// Computes exact non-negative Euclidean remainder `a mod m`.
 rem_euclid(a: int, m: int) -> int | #divByZero = ln.rem_euclid(a, m);
+
+/// Computes extended GCD `(g, x, y)` satisfying `a*x + b*y = g`.
 egcd(a: int, b: int) -> EgcdResult = ln.egcd(a, b);
+
+/// Computes the canonical non-negative greatest common divisor of [a] and [b].
 gcd_canon(a: int, b: int) -> int = gcd(a, b);
+
+/// Computes the canonical non-negative least common multiple of [a] and [b].
 lcm_canon(a: int, b: int) -> int = lcm(a, b);
+
+/// Computes the multiplicative inverse of [a] modulo [m], or `#noInverse`.
 mod_inv(a: int, m: int) -> int | #noInverse = ln.mod_inv(a, m);
-crt(r1: int, m1: int, r2: int, m2: int) -> ln.CrtResult | #incompatibleModuli =
-    ln.crt(r1, m1, r2, m2);
-pow_mod(base: int, exp: int, modulus: int) -> int | #divByZero | #negativeExponent =
-    ln.pow_mod(base, exp, modulus);
+
+/// Combines congruences `x == r1 (mod m1)` and `x == r2 (mod m2)` via CRT.
+crt(r1: int, m1: int, r2: int, m2: int) -> ln.CrtResult | #incompatibleModuli = ln.crt(r1, m1, r2, m2);
+
+/// Computes modular exponentiation `base^exp mod modulus` in `O(log exp)`.
+pow_mod(base: int, exp: int, modulus: int) -> int | #divByZero | #negativeExponent = ln.pow_mod(
+  base,
+  exp,
+  modulus,
+);
 
 // --- Exact Canonical Rationals ---
 
+/// Lifts exact integer [n] into a canonical [`Rat`].
 rat_from_int(n: int) -> Rat = ln.rat_from_int(n);
+
+/// Returns canonical rational `0/1`.
 rat_zero() -> Rat = ln.rat_from_int(0);
+
+/// Returns canonical rational `1/1`.
 rat_one() -> Rat = ln.rat_from_int(1);
+
+/// Constructs reduced rational `num / den`, returning `#divByZero` if [den] is `0`.
 rat_new(num: int, den: int) -> Rat | #divByZero = ln.rat_new(num, den);
+
+/// Negates rational [a].
 rat_neg(a: Rat) -> Rat = ln.rat_neg(a);
+
+/// Returns the absolute value `|a|`.
 rat_abs(a: Rat) -> Rat = ln.rat_abs(a);
+
+/// Returns `true` iff canonical rationals [a] and [b] are equal.
 rat_eq(a: Rat, b: Rat) -> bool = ln.rat_eq(a, b);
+
+/// Compares canonical rationals [a] and [b].
 rat_cmp(a: Rat, b: Rat) -> Ordering = ln.rat_cmp(a, b);
+
+/// Returns the smaller of rationals [a] and [b].
 rat_min(a: Rat, b: Rat) -> Rat = if is_gt(ln.rat_cmp(a, b)) { b } else { a };
+
+/// Returns the larger of rationals [a] and [b].
 rat_max(a: Rat, b: Rat) -> Rat = if is_lt(ln.rat_cmp(a, b)) { b } else { a };
+
+/// Adds exact rationals [a] and [b].
 rat_add(a: Rat, b: Rat) -> Rat = ln.rat_add(a, b);
+
+/// Subtracts exact rational [b] from [a].
 rat_sub(a: Rat, b: Rat) -> Rat = ln.rat_sub(a, b);
+
+/// Multiplies exact rationals [a] and [b].
 rat_mul(a: Rat, b: Rat) -> Rat = ln.rat_mul(a, b);
+
+/// Divides exact rational [a] by [b], returning `#divByZero` if `b == 0`.
 rat_div(a: Rat, b: Rat) -> Rat | #divByZero = ln.rat_div(a, b);
+
+/// Computes the reciprocal `1 / a`, returning `#divByZero` if `a == 0`.
 rat_inv(a: Rat) -> Rat | #divByZero = ln.rat_div(ln.rat_from_int(1), a);
 
 // --- Exact Integer Intervals ---
 
+/// Returns the empty [`IntInterval`].
 iv_empty() -> IntInterval = ln.iv_empty();
+
+/// Constructs closed integer interval `[lo..=hi]`.
 iv_range(lo: int, hi: int) -> IntInterval = ln.iv_range(lo, hi);
+
+/// Returns `true` iff integer interval [iv] contains no integers.
 iv_is_empty(iv: IntInterval) -> bool = ln.iv_is_empty(iv);
+
+/// Returns `true` iff integer [x] lies within [iv].
 iv_contains(iv: IntInterval, x: int) -> bool = ln.iv_contains(iv, x);
+
+/// Computes the smallest enclosing hull of intervals [a] and [b].
 iv_join(a: IntInterval, b: IntInterval) -> IntInterval = ln.iv_join(a, b);
+
+/// Computes the intersection of intervals [a] and [b].
 iv_meet(a: IntInterval, b: IntInterval) -> IntInterval = ln.iv_meet(a, b);
 
 // --- IEEE 754 Canonical totalOrder Helpers ---
 
+/// Returns `true` iff [x] is IEEE 754 NaN.
 f64_is_nan(x: f64) -> bool = ln.f64_is_nan(x);
-f64_is_pos_inf(x: f64) -> bool = x == (1.0 / 0.0);
-f64_is_neg_inf(x: f64) -> bool = x == (-1.0 / 0.0);
+
+/// Returns `true` iff [x] is `+infinity`.
+f64_is_pos_inf(x: f64) -> bool = x == 1.0 / 0.0;
+
+/// Returns `true` iff [x] is `-infinity`.
+f64_is_neg_inf(x: f64) -> bool = x == -1.0 / 0.0;
+
+/// Returns `true` iff [x] is `+infinity` or `-infinity`.
 f64_is_inf(x: f64) -> bool = ln.f64_is_inf(x);
-f64_is_neg_zero(x: f64) -> bool = x == 0.0 && (1.0 / x) < 0.0;
+
+/// Returns `true` iff [x] is IEEE 754 negative zero (`-0.0`).
+f64_is_neg_zero(x: f64) -> bool = x == 0.0 && 1.0 / x < 0.0;
+
+/// Compares [a] and [b] using IEEE 754 canonical `totalOrder`.
 f64_total_cmp(a: f64, b: f64) -> Ordering = ln.f64_total_cmp(a, b);
+
+/// Returns `true` iff [a] and [b] are equal under IEEE 754 `totalOrder`.
 f64_total_eq(a: f64, b: f64) -> bool = is_eq(ln.f64_total_cmp(a, b));
+
+/// Returns the smaller of [a] and [b] under IEEE 754 `totalOrder`.
 f64_total_min(a: f64, b: f64) -> f64 = if is_gt(ln.f64_total_cmp(a, b)) { b } else { a };
+
+/// Returns the larger of [a] and [b] under IEEE 754 `totalOrder`.
 f64_total_max(a: f64, b: f64) -> f64 = if is_lt(ln.f64_total_cmp(a, b)) { b } else { a };
+
+/// Returns `true` iff finite floats [a] and [b] differ by at most [eps].
 f64_approx_eq(a: f64, b: f64, eps: f64) -> bool = ln.f64_approx_eq(a, b, eps);
 
-// Exact binary `int -> f64` conversion for `|n| <= 2^53` in O(log |n|).
-int_to_f64(n: int) -> f64 =
-    if n == 0 {
-        0.0
-    } else if n < 0 {
-        -int_to_f64(-n)
-    } else {
-        loop {
-            initial rem = n;
-            initial bit_val = 1.0;
-            initial acc = 0.0;
-            while rem > 0;
-            acc' = if (rem mod 2) != 0 { acc + bit_val } else { acc };
-            bit_val' = bit_val * 2.0;
-            rem' = rem div 2;
-        }.acc
-    };
+/// Exact binary `int -> f64` conversion for `|n| <= 2^53` in `O(log |n|)`.
+int_to_f64(n: int) -> f64 = if n == 0 { 0.0 } else if n < 0 { -int_to_f64(-n) } else {
+  loop {
+    initial .rem = n;
+    initial .bit_val = 1.0;
+    initial .acc = 0.0;
+    while rem > 0;
+    acc' = if rem mod 2 != 0 { acc + bit_val } else { acc };
+    bit_val' = bit_val * 2.0;
+    rem' = rem div 2;
+  }.acc
+};

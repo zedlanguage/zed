@@ -21,10 +21,10 @@ use zed_benchkit::{
     BenchError, BytesExpectation, CountingAllocator, PREFERRED_RATIO, ScalingReport,
     WorkExpectation, black_box, check_scaling,
 };
-use zed_check::{check_module_source, elaborate_unit_checked};
+use zed_check::{CheckConfig, check_module_source_with_config, elaborate_unit_checked};
 use zed_codegen::{AtomTable, JitConfig, JitModule, OptLevel};
 use zed_driver::{
-    DiagFormat, PackageConfig, link_workspace_to_source, load_workspace_from_file,
+    DiagFormat, PackageConfig, SyntaxMode, link_workspace_to_source, load_workspace_from_file,
     render_diagnostics,
 };
 use zed_intern::Interner;
@@ -54,7 +54,11 @@ fn compile_opt_jit(src: &str) -> Result<JitModule, Box<dyn Error>> {
     fs::write(dir.join("zed.manifest"), "version = \"0.1.0\";\n")?;
     let entry = dir.join("entry.zed");
     fs::write(&entry, src)?;
-    let ws = load_workspace_from_file(&entry, &PackageConfig::default())?;
+    let pkg = PackageConfig {
+        syntax_mode: SyntaxMode::DotAssign,
+        ..PackageConfig::default()
+    };
+    let ws = load_workspace_from_file(&entry, &pkg)?;
     let _ = fs::remove_dir_all(&dir);
     assert!(
         !ws.has_errors(),
@@ -63,7 +67,12 @@ fn compile_opt_jit(src: &str) -> Result<JitModule, Box<dyn Error>> {
     );
     let linked = link_workspace_to_source(&ws);
     let mut interner = Interner::new();
-    let (parsed, resolved, typed) = check_module_source(FileId(0), &linked, &mut interner);
+    let cfg = CheckConfig {
+        dot_assign: true,
+        ..CheckConfig::default()
+    };
+    let (parsed, resolved, typed) =
+        check_module_source_with_config(FileId(0), &linked, &mut interner, cfg);
     assert!(
         parsed.errors.is_empty(),
         "parse errors: {:?}",

@@ -18,8 +18,8 @@ use zed_benchkit::{
 };
 use zed_codegen::{AtomTable, JitConfig, JitModule, OptLevel};
 use zed_driver::{
-    CompileConfig, DiagFormat, PackageConfig, compile_source, link_workspace_to_source,
-    load_workspace_from_file, render_diagnostics,
+    CompileConfig, DiagFormat, PackageConfig, SyntaxMode, compile_source_with_mode,
+    link_workspace_to_source, load_workspace_from_file, render_diagnostics,
 };
 use zed_rt::{OwnedWord, RtContext};
 use zed_zir::FuncId;
@@ -63,7 +63,11 @@ fn link_driver_bench_source(tag: &str, src: &str) -> Result<String, Box<dyn Erro
     fs::write(dir.join("zed.manifest"), "version = \"0.1.0\";\n")?;
     let entry = dir.join("entry.zed");
     fs::write(&entry, format!("{}\n{body}", imports.join("\n")))?;
-    let ws = load_workspace_from_file(&entry, &PackageConfig::default())?;
+    let pkg = PackageConfig {
+        syntax_mode: SyntaxMode::DotAssign,
+        ..PackageConfig::default()
+    };
+    let ws = load_workspace_from_file(&entry, &pkg)?;
     let _ = fs::remove_dir_all(&dir);
     assert!(
         !ws.has_errors(),
@@ -75,7 +79,12 @@ fn link_driver_bench_source(tag: &str, src: &str) -> Result<String, Box<dyn Erro
 
 fn compile_zed_jit(tag: &str, src: &str) -> Result<(JitModule, FuncId), Box<dyn Error>> {
     let linked = link_driver_bench_source(tag, src)?;
-    let mut unit = compile_source(tag, &linked, CompileConfig::default())?;
+    let mut unit = compile_source_with_mode(
+        tag,
+        &linked,
+        CompileConfig::default(),
+        SyntaxMode::DotAssign,
+    )?;
     assert!(
         !unit.has_errors(),
         "bench compile error for {tag}:\n{}",
@@ -103,7 +112,12 @@ fn compile_zed_jit_named(
     names: &[&str],
 ) -> Result<(JitModule, Vec<FuncId>), Box<dyn Error>> {
     let linked = link_driver_bench_source(tag, src)?;
-    let mut unit = compile_source(tag, &linked, CompileConfig::default())?;
+    let mut unit = compile_source_with_mode(
+        tag,
+        &linked,
+        CompileConfig::default(),
+        SyntaxMode::DotAssign,
+    )?;
     assert!(
         !unit.has_errors(),
         "bench compile error for {tag}:\n{}",
@@ -206,12 +220,12 @@ fn r8_driver_port_hardware_pmu_scaling_and_negative_controls() -> BenchRes {
 {dag_src}
 
 main(n: int) -> int = {{
-    local prep = loop i {{
+    prep = loop i {{
         while i < n;
-        initial units: [DagUnitInput] = [];
-        initial edges: [(int, int)] = [];
-        initial direct: [int] = [];
-        initial granted: [int] = [];
+        initial .units: [DagUnitInput] = [];
+        initial .edges: [(int, int)] = [];
+        initial .direct: [int] = [];
+        initial .granted: [int] = [];
         units' = units.push(DagUnitInput(
             unit_id: i, iface_lo: i * 17 + 3, iface_hi: i * 19 + 5,
             body_lo: i * 23 + 7, body_hi: i * 29 + 11, reexports_deps: true,
@@ -220,10 +234,10 @@ main(n: int) -> int = {{
         direct' = direct.push(if i == 0 {{ drv_cap_fs() }} else {{ 0 }});
         granted' = granted.push(drv_cap_fs());
     }};
-    local cost_ok = if cost_check_pipeline(cost_default_compiler_specs(), true, false).len == 0 {{ 1 }} else {{ 0 }};
+    cost_ok = if cost_check_pipeline(cost_default_compiler_specs(), true, false).len == 0 {{ 1 }} else {{ 0 }};
     match graph_analyze_imports(n, prep.edges) {{
         #graphAcyclic(tg) -> {{
-            local g_ok = match drv_verify_grants_topo(n, tg.topo_order, tg.fwd_adj, prep.direct, prep.granted) {{
+            g_ok = match drv_verify_grants_topo(n, tg.topo_order, tg.fwd_adj, prep.direct, prep.granted) {{
                 #grantsOk(reqs) -> if reqs.len == n {{ 1 }} else {{ 0 }},
                 _ -> 0,
             }};
@@ -271,10 +285,10 @@ main(n: int) -> int = {{
 {dag_src}
 
 setup_workspace_dag(n: int) -> CompileDag = {{
-    local prep = loop i {{
+    prep = loop i {{
         while i < n;
-        initial units: [DagUnitInput] = [];
-        initial edges: [(int, int)] = [];
+        initial .units: [DagUnitInput] = [];
+        initial .edges: [(int, int)] = [];
         units' = units.push(DagUnitInput(
             unit_id: i, iface_lo: i * 17 + 3, iface_hi: i * 19 + 5,
             body_lo: i * 23 + 7, body_hi: i * 29 + 11, reexports_deps: true,
@@ -302,8 +316,8 @@ setup_workspace_dag(n: int) -> CompileDag = {{
 }};
 
 bench_body_edit_cutoff(d: CompileDag, uid: int, seq: int) -> int = {{
-    local ilo = uid * 17 + 3;
-    local ihi = uid * 19 + 5;
+    ilo = uid * 17 + 3;
+    ihi = uid * 19 + 5;
     match dag_apply_edit(d, uid, ilo, ihi, seq * 31 + 1, seq * 37 + 2) {{
         #editOk(rep) -> if rep.checked_units.len == 1 && rep.early_cutoff && rep.max_check_exec == 1 {{ 1 }} else {{ 0 }},
         _ -> -1,
@@ -401,10 +415,10 @@ main() -> int = 0;
 {zedc_src}
 
 main(n: int) -> int = {{
-    local cid = (n mod 19) + 1;
-    local d1 = cli_dispatch_cmd_o1(cid, 1, 5, 1, false, true, true);
-    local d2 = zedc_o1_dispatch_probe(cid, true, false, true);
-    local bad = cli_dispatch_cmd_o1(99, 0, 0, 0, false, false, false);
+    cid = (n mod 19) + 1;
+    d1 = cli_dispatch_cmd_o1(cid, 1, 5, 1, false, true, true);
+    d2 = zedc_o1_dispatch_probe(cid, true, false, true);
+    bad = cli_dispatch_cmd_o1(99, 0, 0, 0, false, false, false);
     if d1 == 0 && d2 == 0 && bad == 2 {{ 1 }} else {{ 0 }}
 }};
 "#

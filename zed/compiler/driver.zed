@@ -1,214 +1,210 @@
-// Self-hosted compiler driver configuration, 5-layer stage pipeline
-// (`L0 -> L1 -> L2 -> L3 -> RT/Codegen`), deterministic exit-code policy
-// preserving `P13(2)` remark exclusion, and plain/JSON result rendering
-// (`zed/compiler/driver.zed`), bound onto external `libzed.text.text`.
+//! Self-hosted compiler driver configuration, 5-layer stage pipeline (`L0 -> L1 -> L2 -> L3 -> RT/Codegen`),
+//! deterministic exit-code policy preserving `P13(2)` remark exclusion, and plain/JSON result rendering
+//! (`zed/compiler/driver.zed`), bound onto external `libzed.text.text`.
 
 import libzed.text.text as lt;
 
 // --- Driver Configuration & Validation ---
 
-// `opt_level`: 0 = fast, 1 = speed.
-// `diag_format`: 0 = plain, 1 = ansi, 2 = json.
-// `remark_filter`: 0 = none, 1 = all, 2 = opt, 3 = reuse, 4 = tailcall, 5 = reactive.
+/// Compiler driver configuration (`opt_level`: `0=fast, 1=speed`; `diag_format`: `0=plain, 1=ansi, 2=json`;
+/// `remark_filter`: `0=none, 1=all, 2=opt, 3=reuse, 4=tailcall, 5=reactive`).
 struct DriverConfig {
-    opt_level: int,
-    strip: bool,
-    emit_dwarf: bool,
-    verify_pins: bool,
-    deny_warnings: bool,
-    remark_filter: int,
-    cost_required: bool,
-    diag_format: int,
-    stack_limit: int,
+  opt_level: int,
+  strip: bool,
+  emit_dwarf: bool,
+  verify_pins: bool,
+  deny_warnings: bool,
+  remark_filter: int,
+  cost_required: bool,
+  diag_format: int,
+  stack_limit: int,
 }
 
+/// Returns the default self-hosted compiler [`DriverConfig`].
 driver_default_config() -> DriverConfig = DriverConfig(
-    opt_level: 0,
-    strip: true,
-    emit_dwarf: true,
-    verify_pins: false,
-    deny_warnings: false,
-    remark_filter: 0,
-    cost_required: true,
-    diag_format: 0,
-    stack_limit: 65536,
+  opt_level: 0,
+  strip: true,
+  emit_dwarf: true,
+  verify_pins: false,
+  deny_warnings: false,
+  remark_filter: 0,
+  cost_required: true,
+  diag_format: 0,
+  stack_limit: 65536,
 );
 
-driver_validate_config(cfg: DriverConfig) -> bool =
-    (cfg.opt_level == 0 || cfg.opt_level == 1)
-        && cfg.remark_filter >= 0
-        && cfg.remark_filter <= 5
-        && cfg.diag_format >= 0
-        && cfg.diag_format <= 2
-        && cfg.stack_limit > 0
-        && cfg.stack_limit <= 1048576;
+/// Validates that all enumeration and budget fields of [cfg] lie within legal bounds.
+driver_validate_config(cfg: DriverConfig) -> bool = (cfg.opt_level == 0 || cfg.opt_level == 1)
+  && cfg.remark_filter >= 0
+  && cfg.remark_filter <= 5
+  && cfg.diag_format >= 0
+  && cfg.diag_format <= 2
+  && cfg.stack_limit > 0
+  && cfg.stack_limit <= 1048576;
 
 // --- 5-Layer Pipeline Stage Registry (`L0 -> L1 -> L2 -> L3 -> RT/Codegen`) ---
 
+/// Returns the total number of compilation pipeline layers (`5`).
 driver_stage_count() -> int = 5;
 
+/// Maps pipeline [stage] index `0..=4` to its canonical layer name, or `#invalidStage`.
 driver_stage_name(stage: int) -> Utf8String | #invalidStage = match stage {
-    0 -> "L0_base_hash_diag",
-    1 -> "L1_syntax_fmt_kernel",
-    2 -> "L2_resolve_types_check",
-    3 -> "L3_stage_opt_verify",
-    4 -> "RT_codegen_elf",
-    _ -> #invalidStage,
+  0 -> "L0_base_hash_diag",
+  1 -> "L1_syntax_fmt_kernel",
+  2 -> "L2_resolve_types_check",
+  3 -> "L3_stage_opt_verify",
+  4 -> "RT_codegen_elf",
+  _ -> #invalidStage,
 };
 
-// Exhaustive cost ceiling per pipeline layer (2 = O(n)/O(V+E), 3 = O(n log n)).
+/// Returns the maximum permitted complexity class for [stage] (`2 = O(n)/O(V+E)`, `3 = O(n log n)`).
 driver_stage_max_cost_class(stage: int) -> int | #invalidStage = match stage {
-    0 -> 2,
-    1 -> 2,
-    2 -> 3,
-    3 -> 3,
-    4 -> 2,
-    _ -> #invalidStage,
+  0 -> 2,
+  1 -> 2,
+  2 -> 3,
+  3 -> 3,
+  4 -> 2,
+  _ -> #invalidStage,
 };
 
 // --- Driver Result & Deterministic Exit-Code Policy (0=OK, 1=CompileErr, 2=UsageErr) ---
 
+/// Aggregated compilation pipeline metrics and deterministic exit code returned by [`driver_build_result`].
 struct DriverPipelineResult {
-    exit_code: int,
-    units_compiled: int,
-    units_checked: int,
-    units_cutoff: int,
-    max_check_exec: int,
-    error_count: int,
-    warning_count: int,
-    remark_count: int,
-    cost_violations: int,
-    pin_mismatches: int,
-    grant_violations: int,
-    has_cycle: bool,
+  exit_code: int,
+  units_compiled: int,
+  units_checked: int,
+  units_cutoff: int,
+  max_check_exec: int,
+  error_count: int,
+  warning_count: int,
+  remark_count: int,
+  cost_violations: int,
+  pin_mismatches: int,
+  grant_violations: int,
+  has_cycle: bool,
 }
 
-// Preserves `P13(2)`: `remark_count` NEVER triggers exit code 1 even under `deny_warnings`.
+/// Computes deterministic exit code (`0=OK`, `1=CompileErr`, `2=UsageErr`) preserving `P13(2)`:
+/// [remark_count] NEVER triggers exit code `1` even when `cfg.deny_warnings` is enabled.
 driver_compute_exit_code(
-    cfg: DriverConfig,
-    error_count: int,
-    warning_count: int,
-    remark_count: int,
-    cost_violations: int,
-    pin_mismatches: int,
-    grant_violations: int,
-    has_cycle: bool,
-) -> int =
-    if !driver_validate_config(cfg)
-        || error_count < 0
-        || warning_count < 0
-        || remark_count < 0
-        || cost_violations < 0
-        || pin_mismatches < 0
-        || grant_violations < 0
-    {
-        2
-    } else if error_count > 0
-        || (cfg.deny_warnings && warning_count > 0)
-        || (cfg.cost_required && cost_violations > 0)
-        || (cfg.verify_pins && pin_mismatches > 0)
-        || grant_violations > 0
-        || has_cycle
-    {
-        1
-    } else {
-        0
-    };
+  cfg: DriverConfig,
+  error_count: int,
+  warning_count: int,
+  remark_count: int,
+  cost_violations: int,
+  pin_mismatches: int,
+  grant_violations: int,
+  has_cycle: bool,
+) -> int = if !driver_validate_config(cfg)
+  || error_count < 0
+  || warning_count < 0
+  || remark_count < 0
+  || cost_violations < 0
+  || pin_mismatches < 0
+  || grant_violations < 0 { 2 } else if error_count > 0
+  || cfg.deny_warnings && warning_count > 0
+  || cfg.cost_required && cost_violations > 0
+  || cfg.verify_pins && pin_mismatches > 0
+  || grant_violations > 0
+  || has_cycle { 1 } else { 0 };
 
+/// Builds a validated [`DriverPipelineResult`], enforcing `max_check_exec <= 1` zero-duplication policy.
 driver_build_result(
-    cfg: DriverConfig,
-    units_compiled: int,
-    units_checked: int,
-    units_cutoff: int,
-    max_check_exec: int,
-    error_count: int,
-    warning_count: int,
-    remark_count: int,
-    cost_violations: int,
-    pin_mismatches: int,
-    grant_violations: int,
-    has_cycle: bool,
-) -> DriverPipelineResult = {
-    local code = driver_compute_exit_code(
-        cfg,
-        error_count,
-        warning_count,
-        remark_count,
-        cost_violations,
-        pin_mismatches,
-        grant_violations,
-        has_cycle,
-    );
-    local safe_exec = if max_check_exec < 0 { 0 } else { max_check_exec };
-    DriverPipelineResult(
-        exit_code: if safe_exec > 1 && code == 0 { 1 } else { code },
-        units_compiled: units_compiled,
-        units_checked: units_checked,
-        units_cutoff: units_cutoff,
-        max_check_exec: safe_exec,
-        error_count: error_count,
-        warning_count: warning_count,
-        remark_count: if cfg.remark_filter == 0 { 0 } else { remark_count },
-        cost_violations: cost_violations,
-        pin_mismatches: pin_mismatches,
-        grant_violations: grant_violations,
-        has_cycle: has_cycle,
-    )
-};
+  cfg: DriverConfig,
+  units_compiled: int,
+  units_checked: int,
+  units_cutoff: int,
+  max_check_exec: int,
+  error_count: int,
+  warning_count: int,
+  remark_count: int,
+  cost_violations: int,
+  pin_mismatches: int,
+  grant_violations: int,
+  has_cycle: bool,
+) -> DriverPipelineResult {
+  code = driver_compute_exit_code(
+    cfg,
+    error_count,
+    warning_count,
+    remark_count,
+    cost_violations,
+    pin_mismatches,
+    grant_violations,
+    has_cycle,
+  );
+  safe_exec = if max_check_exec < 0 { 0 } else { max_check_exec };
+  DriverPipelineResult(
+    exit_code: if safe_exec > 1 && code == 0 { 1 } else { code },
+    units_compiled:,
+    units_checked:,
+    units_cutoff:,
+    max_check_exec: safe_exec,
+    error_count:,
+    warning_count:,
+    remark_count: if cfg.remark_filter == 0 { 0 } else { remark_count },
+    cost_violations:,
+    pin_mismatches:,
+    grant_violations:,
+    has_cycle:,
+  )
+}
 
 // --- Deterministic Summary Formatting ---
 
+/// Formats signed integer [n] in decimal via `libzed.text.text.int_to_dec`.
 local drv_int_to_dec(n: int) -> Utf8String = lt.int_to_dec(n);
 
-driver_summary_plain(res: DriverPipelineResult) -> Utf8String =
-    "driver exit="
-        ++ drv_int_to_dec(res.exit_code)
-        ++ " units="
-        ++ drv_int_to_dec(res.units_compiled)
-        ++ " checked="
-        ++ drv_int_to_dec(res.units_checked)
-        ++ " cutoff="
-        ++ drv_int_to_dec(res.units_cutoff)
-        ++ " max_check_executions="
-        ++ drv_int_to_dec(res.max_check_exec)
-        ++ " errors="
-        ++ drv_int_to_dec(res.error_count)
-        ++ " warnings="
-        ++ drv_int_to_dec(res.warning_count)
-        ++ " remarks="
-        ++ drv_int_to_dec(res.remark_count);
+/// Renders [`DriverPipelineResult`] [res] as a deterministic single-line plain-text summary.
+driver_summary_plain(res: DriverPipelineResult) -> Utf8String = "driver exit="
+  ++ drv_int_to_dec(res.exit_code)
+  ++ " units="
+  ++ drv_int_to_dec(res.units_compiled)
+  ++ " checked="
+  ++ drv_int_to_dec(res.units_checked)
+  ++ " cutoff="
+  ++ drv_int_to_dec(res.units_cutoff)
+  ++ " max_check_executions="
+  ++ drv_int_to_dec(res.max_check_exec)
+  ++ " errors="
+  ++ drv_int_to_dec(res.error_count)
+  ++ " warnings="
+  ++ drv_int_to_dec(res.warning_count)
+  ++ " remarks="
+  ++ drv_int_to_dec(res.remark_count);
 
-driver_summary_json(res: DriverPipelineResult) -> Utf8String =
-    "{\"schema\":\"zed.driver.v1\",\"exit_code\":"
-        ++ drv_int_to_dec(res.exit_code)
-        ++ ",\"units_compiled\":"
-        ++ drv_int_to_dec(res.units_compiled)
-        ++ ",\"units_checked\":"
-        ++ drv_int_to_dec(res.units_checked)
-        ++ ",\"units_cutoff\":"
-        ++ drv_int_to_dec(res.units_cutoff)
-        ++ ",\"max_check_executions\":"
-        ++ drv_int_to_dec(res.max_check_exec)
-        ++ ",\"errors\":"
-        ++ drv_int_to_dec(res.error_count)
-        ++ ",\"warnings\":"
-        ++ drv_int_to_dec(res.warning_count)
-        ++ ",\"remarks\":"
-        ++ drv_int_to_dec(res.remark_count)
-        ++ ",\"cost_violations\":"
-        ++ drv_int_to_dec(res.cost_violations)
-        ++ ",\"pin_mismatches\":"
-        ++ drv_int_to_dec(res.pin_mismatches)
-        ++ ",\"grant_violations\":"
-        ++ drv_int_to_dec(res.grant_violations)
-        ++ ",\"has_cycle\":"
-        ++ (if res.has_cycle { "true" } else { "false" })
-        ++ "}";
+/// Renders [`DriverPipelineResult`] [res] as a deterministic `zed.driver.v1` JSON object.
+driver_summary_json(res: DriverPipelineResult) -> Utf8String = "{\"schema\":\"zed.driver.v1\",\"exit_code\":"
+  ++ drv_int_to_dec(res.exit_code)
+  ++ ",\"units_compiled\":"
+  ++ drv_int_to_dec(res.units_compiled)
+  ++ ",\"units_checked\":"
+  ++ drv_int_to_dec(res.units_checked)
+  ++ ",\"units_cutoff\":"
+  ++ drv_int_to_dec(res.units_cutoff)
+  ++ ",\"max_check_executions\":"
+  ++ drv_int_to_dec(res.max_check_exec)
+  ++ ",\"errors\":"
+  ++ drv_int_to_dec(res.error_count)
+  ++ ",\"warnings\":"
+  ++ drv_int_to_dec(res.warning_count)
+  ++ ",\"remarks\":"
+  ++ drv_int_to_dec(res.remark_count)
+  ++ ",\"cost_violations\":"
+  ++ drv_int_to_dec(res.cost_violations)
+  ++ ",\"pin_mismatches\":"
+  ++ drv_int_to_dec(res.pin_mismatches)
+  ++ ",\"grant_violations\":"
+  ++ drv_int_to_dec(res.grant_violations)
+  ++ ",\"has_cycle\":"
+  ++ if res.has_cycle { "true" } else { "false" }
+  ++ "}";
 
-// O(1) zero-allocation stage-budget and P13(2) exit-policy probe.
-driver_o1_policy_probe(seed: int) -> int = {
-    local st = seed mod 5;
-    local cap = driver_stage_max_cost_class(st) else #invalidStage -> 0;
-    local bad = match driver_stage_max_cost_class(9) { #invalidStage -> 1, _ -> 0 };
-    cap + bad
-};
+/// Zero-allocation `O(1)` stage-budget and `P13(2)` exit-policy probe driven by [seed].
+driver_o1_policy_probe(seed: int) -> int {
+  st = seed mod 5;
+  cap = driver_stage_max_cost_class(st) else #invalidStage -> 0;
+  bad = match driver_stage_max_cost_class(9) { #invalidStage -> 1, _ -> 0 };
+  cap + bad
+}

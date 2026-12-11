@@ -1,432 +1,370 @@
-// Overflow-free canonical sorted, disjoint, non-adjacent closed `i64` interval
-// set algebra (`zed/compiler/interval_set/algebra.zed`, `design/05-04 §5c.1`).
-// Flat primitive representation: `[lo_0, hi_0, lo_1, hi_1, ...]` (`len = 2 * K`).
-// Bound onto `libzed.core.ds`; zero ambient capabilities (`PortCaps = []`).
+//! Overflow-free canonical sorted, disjoint, non-adjacent closed `i64` interval set algebra
+//! (`zed/compiler/interval_set/algebra.zed`, `design/05-04 §5c.1`). Flat primitive representation:
+//! `[lo_0, hi_0, lo_1, hi_1, ...]` (`len = 2 * K`). Bound onto `libzed.core.ds`; zero ambient capabilities
+//! (`PortCaps = []`).
 
 import libzed.core.ds as lds;
 
 // --- Constants & Perceus-Unique Array Helpers ---
 
+/// Minimum signed 64-bit integer (`-2^63`).
 is_i64_min() -> int = -9223372036854775807 - 1;
+
+/// Maximum signed 64-bit integer (`2^63 - 1`).
 is_i64_max() -> int = 9223372036854775807;
 
+/// Runtime boxed tag for integer values (`2`).
 is_rt_tag_int() -> int = 2;
 
-is_gi(xs: [int], idx: int, def: int) -> int =
-    xs[idx] else #outOfBounds -> def;
+/// Reads integer [idx] from [xs], returning [def] on `#outOfBounds`.
+is_gi(xs: [int], idx: int, def: int) -> int = xs[idx] else #outOfBounds -> def;
 
-is_si(xs: [int], idx: int, val: int) -> [int] =
-    if idx >= 0 && idx < xs.len {
-        xs.set(idx, val) else #outOfBounds -> lds.fill_ints(0, 0)
-    } else {
-        xs
-    };
+/// Updates integer [idx] of [xs] to [val] in-place when Perceus-unique.
+is_si(xs: [int], idx: int, val: int) -> [int] = if idx >= 0 && idx < xs.len {
+  xs.set(idx, val) else #outOfBounds -> lds.fill_ints(0, 0)
+} else { xs };
 
+/// Allocates an integer vector of length [n] filled with [v].
 is_fill(n: int, v: int) -> [int] = lds.fill_ints(n, v);
 
-is_mix(h: int, x: int) -> int = {
-    local x0 = bitAnd(x, 2147483647);
-    local x1 = bitAnd(shr(x, 32), 2147483647);
-    local h1 = bitAnd((bitXor(h, x0) * 16777619) + 1469598103, 2147483647);
-    bitAnd((bitXor(h1, x1) * 16777619) + 1469598103, 2147483647)
-};
+/// Mixes signed 64-bit value [x] into 31-bit deterministic digest [h].
+is_mix(h: int, x: int) -> int {
+  x0 = bitAnd(x, 2147483647);
+  x1 = bitAnd(shr(x, 32), 2147483647);
+  h1 = bitAnd(bitXor(h, x0) * 16777619 + 1469598103, 2147483647);
+  bitAnd(bitXor(h1, x1) * 16777619 + 1469598103, 2147483647)
+}
 
 // --- Overflow-Free Closed Interval Primitives Over `[i64::MIN, i64::MAX]` ---
 
+/// Returns the canonical empty interval set `[]`.
 is_empty() -> [int] = [];
+
+/// Returns the universal `i64` interval set `[i64::MIN, i64::MAX]`.
 is_universal() -> [int] = [is_i64_min(), is_i64_max()];
+
+/// Returns singleton interval set `[v..=v]`.
 is_singleton(v: int) -> [int] = [v, v];
 
-is_from_closed(lo: int, hi: int) -> [int] =
-    if lo <= hi { [lo, hi] } else { [] };
+/// Constructs canonical closed interval `[lo..=hi]`, or empty when `lo > hi`.
+is_from_closed(lo: int, hi: int) -> [int] = if lo <= hi { [lo, hi] } else { [] };
 
-is_from_half_open(lo: int, hi: int) -> [int] =
-    if hi == is_i64_min() || lo >= hi { [] } else { [lo, hi - 1] };
+/// Constructs canonical half-open interval `[lo..<hi)` safely avoiding `i64::MIN - 1` underflow.
+is_from_half_open(lo: int, hi: int) -> [int] = if hi == is_i64_min() || lo >= hi { [] } else { [lo, hi - 1] };
 
+/// Returns the number of disjoint closed intervals in [ivs].
 is_interval_count(ivs: [int]) -> int = ivs.len div 2;
+
+/// Returns `true` iff interval set [ivs] is empty.
 is_is_empty(ivs: [int]) -> bool = ivs.len < 2;
 
-is_is_universal(ivs: [int]) -> bool =
-    ivs.len == 2 && is_gi(ivs, 0, 0) == is_i64_min() && is_gi(ivs, 1, 0) == is_i64_max();
+/// Returns `true` iff [ivs] covers every signed 64-bit integer `[i64::MIN..=i64::MAX]`.
+is_is_universal(ivs: [int]) -> bool = ivs.len == 2
+  && is_gi(ivs, 0, 0) == is_i64_min()
+  && is_gi(ivs, 1, 0) == is_i64_max();
 
-// Returns `true` when sorted `[_, hi_a]` and `[lo_b, _]` overlap or touch (`hi_a + 1 >= lo_b`).
-is_touches_or_overlaps(hi_a: int, lo_b: int) -> bool =
-    hi_a == is_i64_max() || hi_a + 1 >= lo_b;
+/// Returns `true` when sorted `[_, hi_a]` and `[lo_b, _]` overlap or touch (`hi_a + 1 >= lo_b`).
+is_touches_or_overlaps(hi_a: int, lo_b: int) -> bool = hi_a == is_i64_max() || hi_a + 1 >= lo_b;
 
-// Overflow-free span check: returns `hi - lo + 1` when `lo <= hi && span <= max_span`, else `-1`.
-is_checked_span_le(lo: int, hi: int, max_span: int) -> int =
-    if max_span <= 0 || lo > hi {
-        -1
-    } else {
-        local md = max_span - 1;
-        if lo < 0 && hi >= 0 {
-            if hi <= md && lo >= hi - md { (hi - lo) + 1 } else { -1 }
-        } else {
-            local d = hi - lo;
-            if d >= 0 && d <= md { d + 1 } else { -1 }
-        }
-    };
-
-// Overflow-free gap check: returns `true` when `next_lo - pref_hi > min_gap` (`min_gap >= 0`).
-is_checked_gap_gt(pref_hi: int, next_lo: int, min_gap: int) -> bool =
-    if next_lo <= pref_hi {
-        false
-    } else if pref_hi < 0 && next_lo >= 0 {
-        if next_lo > min_gap { true }
-        else if pref_hi < next_lo - min_gap { true }
-        else { (next_lo - pref_hi) > min_gap }
-    } else {
-        (next_lo - pref_hi) > min_gap
-    };
-
-// Overflow-free signed offset `x - base` when `x >= base && x - base < limit` (`limit <= 4096`).
-is_checked_offset_lt(x: int, base: int, limit: int) -> int =
-    if limit <= 0 || x < base {
-        -1
-    } else {
-        local md = limit - 1;
-        if base < 0 && x >= 0 {
-            if x <= md && base >= x - md { x - base } else { -1 }
-        } else {
-            local d = x - base;
-            if d >= 0 && d <= md { d } else { -1 }
-        }
-    };
-
-// Exact total integer count when `<= i64::MAX`, or `-1` on signed 64-bit overflow.
-is_total_len_checked(ivs: [int]) -> int = {
-    local k = ivs.len div 2;
-    local imax = is_i64_max();
-    local imin = is_i64_min();
-    loop i {
-        while i < k;
-        initial acc = 0;
-        local lo = is_gi(ivs, i * 2, 0);
-        local hi = is_gi(ivs, i * 2 + 1, -1);
-        local w = if lo > hi {
-            0
-        } else if lo < 0 && hi >= 0 {
-            if lo == imin {
-                -1
-            } else {
-                local neg_part = -lo;
-                if neg_part >= imax || hi > (imax - 1) - neg_part { -1 } else { neg_part + hi + 1 }
-            }
-        } else {
-            local d = hi - lo;
-            if d == imax { -1 } else { d + 1 }
-        };
-        acc' = if acc < 0 || w < 0 || w > imax - acc { -1 } else { acc + w };
-    }.acc
+/// Overflow-free span check: returns `hi - lo + 1` when `lo <= hi && span <= max_span`, else `-1`.
+is_checked_span_le(lo: int, hi: int, max_span: int) -> int = if max_span <= 0 || lo > hi { -1 } else {
+  md = max_span - 1;
+  if lo < 0 && hi >= 0 { if hi <= md && lo >= hi - md { hi - lo + 1 } else { -1 } } else {
+    d = hi - lo;
+    if d >= 0 && d <= md { d + 1 } else { -1 }
+  }
 };
 
-// Total integer count saturating at `i64::MAX` (exact for all sets with len <= `i64::MAX`).
-is_total_len_sat(ivs: [int]) -> int = {
-    local chk = is_total_len_checked(ivs);
-    if chk < 0 { is_i64_max() } else { chk }
+/// Overflow-free gap check: returns `true` when `next_lo - pref_hi > min_gap` (`min_gap >= 0`).
+is_checked_gap_gt(pref_hi: int, next_lo: int, min_gap: int) -> bool = if next_lo <= pref_hi {
+  false
+} else if pref_hi < 0 && next_lo >= 0 {
+  if next_lo > min_gap { true } else if pref_hi < next_lo - min_gap { true } else {
+    next_lo - pref_hi > min_gap
+  }
+} else { next_lo - pref_hi > min_gap };
+
+/// Overflow-free signed offset `x - base` when `x >= base && x - base < limit` (`limit <= 4096`).
+is_checked_offset_lt(x: int, base: int, limit: int) -> int = if limit <= 0 || x < base { -1 } else {
+  md = limit - 1;
+  if base < 0 && x >= 0 { if x <= md && base >= x - md { x - base } else { -1 } } else {
+    d = x - base;
+    if d >= 0 && d <= md { d } else { -1 }
+  }
 };
+
+/// Exact total integer count when `<= i64::MAX`, or `-1` on signed 64-bit overflow.
+is_total_len_checked(ivs: [int]) -> int {
+  k = ivs.len div 2;
+  imax = is_i64_max();
+  imin = is_i64_min();
+  loop i {
+    while i < k;
+    initial .acc = 0;
+    lo = is_gi(ivs, i * 2, 0);
+    hi = is_gi(ivs, i * 2 + 1, -1);
+    w = if lo > hi { 0 } else if lo < 0 && hi >= 0 {
+      if lo == imin { -1 } else {
+        neg_part = -lo;
+        if neg_part >= imax || hi > imax - 1 - neg_part { -1 } else { neg_part + hi + 1 }
+      }
+    } else {
+      d = hi - lo;
+      if d == imax { -1 } else { d + 1 }
+    };
+    acc' = if acc < 0 || w < 0 || w > imax - acc { -1 } else { acc + w };
+  }.acc
+}
+
+/// Total integer count saturating at `i64::MAX` (exact for all sets with len `<= i64::MAX`).
+is_total_len_sat(ivs: [int]) -> int {
+  chk = is_total_len_checked(ivs);
+  if chk < 0 { is_i64_max() } else { chk }
+}
 
 // --- Canonical `O(K log K)` Normalization (Monotonic Fast Path + Bottom-Up Merge Sort) ---
 
-local is_push_coalesced(out: [int], lo: int, hi: int) -> [int] =
-    if out.len >= 2 {
-        local last_hi_idx = out.len - 1;
-        local last_hi = is_gi(out, last_hi_idx, 0);
-        if is_touches_or_overlaps(last_hi, lo) {
-            if hi > last_hi { is_si(out, last_hi_idx, hi) } else { out }
-        } else {
-            out.push(lo).push(hi)
-        }
-    } else {
-        out.push(lo).push(hi)
+/// Appends `[lo..=hi]` onto canonical [out], coalescing if it touches or overlaps the tail.
+local is_push_coalesced(out: [int], lo: int, hi: int) -> [int] = if out.len >= 2 {
+  last_hi_idx = out.len - 1;
+  last_hi = is_gi(out, last_hi_idx, 0);
+  if is_touches_or_overlaps(last_hi, lo) {
+    if hi > last_hi { is_si(out, last_hi_idx, hi) } else { out }
+  } else { out.push(lo).push(hi) }
+} else { out.push(lo).push(hi) };
+
+/// Lexicographic ordering predicate `(a_lo, a_hi) <= (b_lo, b_hi)`.
+local is_pair_le(a_lo: int, a_hi: int, b_lo: int, b_hi: int) -> bool = a_lo < b_lo
+  || a_lo == b_lo && a_hi <= b_hi;
+
+/// Merges two adjacent sorted interval runs `[l0..mid)` and `[mid..r0)` from [src] into [dst].
+local is_merge_runs(src: [int], dst: [int], l0: int, mid: int, r0: int) -> [int] = loop {
+  initial .i = l0;
+  initial .j = mid;
+  initial .w = l0;
+  initial .out = dst;
+  while w < r0;
+  take_l = if i >= mid { false } else if j >= r0 { true } else {
+    is_pair_le(is_gi(src, i * 2, 0), is_gi(src, i * 2 + 1, 0), is_gi(src, j * 2, 0), is_gi(src, j * 2 + 1, 0))
+  };
+  lo = if take_l { is_gi(src, i * 2, 0) } else { is_gi(src, j * 2, 0) };
+  hi = if take_l { is_gi(src, i * 2 + 1, 0) } else { is_gi(src, j * 2 + 1, 0) };
+  o1 = is_si(out, w * 2, lo);
+  out' = is_si(o1, w * 2 + 1, hi);
+  i' = if take_l { i + 1 } else { i };
+  j' = if take_l { j } else { j + 1 };
+  w' = w + 1;
+}.out;
+
+/// Bottom-up iterative `O(K log K)` merge sort over flat interval pairs [clean].
+local is_sort_pairs(clean: [int]) -> [int] {
+  k = clean.len div 2;
+  if k <= 1 { clean } else {
+    st = loop {
+      initial .width = 1;
+      initial .cur = clean;
+      initial .tmp = is_fill(k * 2, 0);
+      while width < k;
+      merged = loop {
+        initial .left = 0;
+        initial .dst = tmp;
+        while left < k;
+        mid = if left + width < k { left + width } else { k };
+        right = if left + width * 2 < k { left + width * 2 } else { k };
+        dst' = is_merge_runs(cur, dst, left, mid, right);
+        left' = left + width * 2;
+      }.dst;
+      width' = width * 2;
+      cur' = merged;
+      tmp' = cur;
     };
+    st.cur
+  }
+}
 
-local is_pair_le(a_lo: int, a_hi: int, b_lo: int, b_hi: int) -> bool =
-    a_lo < b_lo || (a_lo == b_lo && a_hi <= b_hi);
+/// Sorts and coalesces flat `[lo_0, hi_0, ...]` into canonical disjoint non-adjacent intervals.
+is_normalize(raw: [int]) -> [int] {
+  raw_k = raw.len div 2;
+  flt = loop i {
+    while i < raw_k;
+    initial .clean: [int] = [];
+    initial .sorted = true;
+    initial .prev_lo = is_i64_min();
+    initial .prev_hi = is_i64_min();
+    initial .has_prev = false;
+    lo = is_gi(raw, i * 2, 0);
+    hi = is_gi(raw, i * 2 + 1, -1);
+    keep = lo <= hi;
+    clean' = if keep { clean.push(lo).push(hi) } else { clean };
+    sorted' = if keep && has_prev && !is_pair_le(prev_lo, prev_hi, lo, hi) { false } else { sorted };
+    prev_lo' = if keep { lo } else { prev_lo };
+    prev_hi' = if keep { hi } else { prev_hi };
+    has_prev' = has_prev || keep;
+  };
+  ordered = if flt.sorted { flt.clean } else { is_sort_pairs(flt.clean) };
+  k = ordered.len div 2;
+  loop i {
+    while i < k;
+    initial .out: [int] = [];
+    out' = is_push_coalesced(out, is_gi(ordered, i * 2, 0), is_gi(ordered, i * 2 + 1, 0));
+  }.out
+}
 
-local is_merge_runs(
-    src: [int],
-    dst: [int],
-    l0: int,
-    mid: int,
-    r0: int,
-) -> [int] =
-    loop {
-        initial i = l0;
-        initial j = mid;
-        initial w = l0;
-        initial out = dst;
-        while w < r0;
-        local take_l = if i >= mid {
-            false
-        } else if j >= r0 {
-            true
-        } else {
-            is_pair_le(
-                is_gi(src, i * 2, 0), is_gi(src, i * 2 + 1, 0),
-                is_gi(src, j * 2, 0), is_gi(src, j * 2 + 1, 0),
-            )
-        };
-        local lo = if take_l { is_gi(src, i * 2, 0) } else { is_gi(src, j * 2, 0) };
-        local hi = if take_l { is_gi(src, i * 2 + 1, 0) } else { is_gi(src, j * 2 + 1, 0) };
-        local o1 = is_si(out, w * 2, lo);
-        out' = is_si(o1, w * 2 + 1, hi);
-        i' = if take_l { i + 1 } else { i };
-        j' = if take_l { j } else { j + 1 };
-        w' = w + 1;
-    }.out;
-
-local is_sort_pairs(clean: [int]) -> [int] = {
-    local k = clean.len div 2;
-    if k <= 1 {
-        clean
-    } else {
-        local st = loop {
-            initial width = 1;
-            initial cur = clean;
-            initial tmp = is_fill(k * 2, 0);
-            while width < k;
-            local merged = loop {
-                initial left = 0;
-                initial dst = tmp;
-                while left < k;
-                local mid = if left + width < k { left + width } else { k };
-                local right = if left + width * 2 < k { left + width * 2 } else { k };
-                dst' = is_merge_runs(cur, dst, left, mid, right);
-                left' = left + width * 2;
-            }.dst;
-            width' = width * 2;
-            cur' = merged;
-            tmp' = cur;
-        };
-        st.cur
-    }
+/// Validates that [ivs] is strictly canonical (`len` even, `lo <= hi`, `hi_i + 1 < lo_{i+1}`).
+is_is_canonical(ivs: [int]) -> bool = if bitAnd(ivs.len, 1) != 0 { false } else {
+  k = ivs.len div 2;
+  loop i {
+    while i < k;
+    initial .ok = true;
+    initial .prev_hi = is_i64_min();
+    lo = is_gi(ivs, i * 2, 0);
+    hi = is_gi(ivs, i * 2 + 1, -1);
+    step_ok = lo <= hi && (i == 0 || !is_touches_or_overlaps(prev_hi, lo));
+    ok' = ok && step_ok;
+    prev_hi' = hi;
+  }.ok
 };
-
-// Sorts & coalesces flat `[lo_0, hi_0, ...]` into canonical disjoint non-adjacent intervals.
-is_normalize(raw: [int]) -> [int] = {
-    local raw_k = raw.len div 2;
-    local flt = loop i {
-        while i < raw_k;
-        initial clean: [int] = [];
-        initial sorted = true;
-        initial prev_lo = is_i64_min();
-        initial prev_hi = is_i64_min();
-        initial has_prev = false;
-        local lo = is_gi(raw, i * 2, 0);
-        local hi = is_gi(raw, i * 2 + 1, -1);
-        local keep = lo <= hi;
-        clean' = if keep { clean.push(lo).push(hi) } else { clean };
-        sorted' = if keep && has_prev && !is_pair_le(prev_lo, prev_hi, lo, hi) {
-            false
-        } else {
-            sorted
-        };
-        prev_lo' = if keep { lo } else { prev_lo };
-        prev_hi' = if keep { hi } else { prev_hi };
-        has_prev' = has_prev || keep;
-    };
-    local ordered = if flt.sorted { flt.clean } else { is_sort_pairs(flt.clean) };
-    local k = ordered.len div 2;
-    loop i {
-        while i < k;
-        initial out: [int] = [];
-        out' = is_push_coalesced(out, is_gi(ordered, i * 2, 0), is_gi(ordered, i * 2 + 1, 0));
-    }.out
-};
-
-// Validates that `ivs` is strictly canonical (`len` even, `lo <= hi`, `hi_i + 1 < lo_{i+1}`).
-is_is_canonical(ivs: [int]) -> bool =
-    if bitAnd(ivs.len, 1) != 0 {
-        false
-    } else {
-        local k = ivs.len div 2;
-        loop i {
-            while i < k;
-            initial ok = true;
-            initial prev_hi = is_i64_min();
-            local lo = is_gi(ivs, i * 2, 0);
-            local hi = is_gi(ivs, i * 2 + 1, -1);
-            local step_ok = lo <= hi && (i == 0 || !is_touches_or_overlaps(prev_hi, lo));
-            ok' = ok && step_ok;
-            prev_hi' = hi;
-        }.ok
-    };
 
 // --- Strict `O(K_1 + K_2)` Two-Pointer Set Algebra ---
 
-is_union(a: [int], b: [int]) -> [int] = {
-    local ka = a.len div 2;
-    local kb = b.len div 2;
-    loop {
-        initial i = 0;
-        initial j = 0;
-        initial out: [int] = [];
-        while i < ka || j < kb;
-        local take_a = if i >= ka {
-            false
-        } else if j >= kb {
-            true
-        } else {
-            is_gi(a, i * 2, 0) <= is_gi(b, j * 2, 0)
-        };
-        local lo = if take_a { is_gi(a, i * 2, 0) } else { is_gi(b, j * 2, 0) };
-        local hi = if take_a { is_gi(a, i * 2 + 1, 0) } else { is_gi(b, j * 2 + 1, 0) };
-        out' = is_push_coalesced(out, lo, hi);
-        i' = if take_a { i + 1 } else { i };
-        j' = if take_a { j } else { j + 1 };
-    }.out
-};
+/// Computes `O(K_1 + K_2)` two-pointer canonical union of [a] and [b].
+is_union(a: [int], b: [int]) -> [int] {
+  ka = a.len div 2;
+  kb = b.len div 2;
+  loop {
+    initial .i = 0;
+    initial .j = 0;
+    initial .out: [int] = [];
+    while i < ka || j < kb;
+    take_a = if i >= ka { false } else if j >= kb { true } else { is_gi(a, i * 2, 0) <= is_gi(b, j * 2, 0) };
+    lo = if take_a { is_gi(a, i * 2, 0) } else { is_gi(b, j * 2, 0) };
+    hi = if take_a { is_gi(a, i * 2 + 1, 0) } else { is_gi(b, j * 2 + 1, 0) };
+    out' = is_push_coalesced(out, lo, hi);
+    i' = if take_a { i + 1 } else { i };
+    j' = if take_a { j } else { j + 1 };
+  }.out
+}
 
-is_intersect(a: [int], b: [int]) -> [int] = {
-    local ka = a.len div 2;
-    local kb = b.len div 2;
-    loop {
-        initial i = 0;
-        initial j = 0;
-        initial out: [int] = [];
-        while i < ka && j < kb;
-        local alo = is_gi(a, i * 2, 0);
-        local ahi = is_gi(a, i * 2 + 1, 0);
-        local blo = is_gi(b, j * 2, 0);
-        local bhi = is_gi(b, j * 2 + 1, 0);
-        local lo = if alo > blo { alo } else { blo };
-        local hi = if ahi < bhi { ahi } else { bhi };
-        out' = if lo <= hi { out.push(lo).push(hi) } else { out };
-        i' = if ahi < bhi { i + 1 } else { i };
-        j' = if ahi < bhi { j } else { j + 1 };
-    }.out
-};
+/// Computes `O(K_1 + K_2)` two-pointer canonical intersection of [a] and [b].
+is_intersect(a: [int], b: [int]) -> [int] {
+  ka = a.len div 2;
+  kb = b.len div 2;
+  loop {
+    initial .i = 0;
+    initial .j = 0;
+    initial .out: [int] = [];
+    while i < ka && j < kb;
+    alo = is_gi(a, i * 2, 0);
+    ahi = is_gi(a, i * 2 + 1, 0);
+    blo = is_gi(b, j * 2, 0);
+    bhi = is_gi(b, j * 2 + 1, 0);
+    lo = if alo > blo { alo } else { blo };
+    hi = if ahi < bhi { ahi } else { bhi };
+    out' = if lo <= hi { out.push(lo).push(hi) } else { out };
+    i' = if ahi < bhi { i + 1 } else { i };
+    j' = if ahi < bhi { j } else { j + 1 };
+  }.out
+}
 
-// Single flat `O(K_1 + K_2)` loop subtraction `a \ b` without `i64::MIN`/`i64::MAX` overflow.
-is_diff(a: [int], b: [int]) -> [int] = {
-    local ka = a.len div 2;
-    local kb = b.len div 2;
-    if ka == 0 || kb == 0 {
-        a
-    } else {
-        local imax = is_i64_max();
-        loop {
-            initial i = 0;
-            initial j = 0;
-            initial cur_lo = 0;
-            initial active = false;
-            initial out: [int] = [];
-            while i < ka;
-            local alo = if active { cur_lo } else { is_gi(a, i * 2, 0) };
-            local ahi = is_gi(a, i * 2 + 1, 0);
-            local skip_b = j < kb && is_gi(b, j * 2 + 1, 0) < alo;
-            local overlap_b = !skip_b && j < kb && is_gi(b, j * 2, 0) <= ahi;
-            local blo = if overlap_b { is_gi(b, j * 2, 0) } else { 0 };
-            local bhi = if overlap_b { is_gi(b, j * 2 + 1, 0) } else { 0 };
-            local emit_left = overlap_b && blo > alo;
-            local exhausted = overlap_b && (bhi >= ahi || bhi == imax);
-            out' = if skip_b {
-                out
-            } else if overlap_b {
-                if emit_left { out.push(alo).push(blo - 1) } else { out }
-            } else {
-                out.push(alo).push(ahi)
-            };
-            i' = if skip_b {
-                i
-            } else if overlap_b {
-                if exhausted { i + 1 } else { i }
-            } else {
-                i + 1
-            };
-            j' = if skip_b {
-                j + 1
-            } else if overlap_b {
-                if exhausted { j } else { j + 1 }
-            } else {
-                j
-            };
-            cur_lo' = if overlap_b && !exhausted { bhi + 1 } else { alo };
-            active' = if skip_b { true } else if overlap_b { !exhausted } else { false };
-        }.out
-    }
-};
+/// Single flat `O(K_1 + K_2)` loop subtraction `a \ b` without `i64::MIN`/`i64::MAX` overflow.
+is_diff(a: [int], b: [int]) -> [int] {
+  ka = a.len div 2;
+  kb = b.len div 2;
+  if ka == 0 || kb == 0 { a } else {
+    imax = is_i64_max();
+    loop {
+      initial .i = 0;
+      initial .j = 0;
+      initial .cur_lo = 0;
+      initial .active = false;
+      initial .out: [int] = [];
+      while i < ka;
+      alo = if active { cur_lo } else { is_gi(a, i * 2, 0) };
+      ahi = is_gi(a, i * 2 + 1, 0);
+      skip_b = j < kb && is_gi(b, j * 2 + 1, 0) < alo;
+      overlap_b = !skip_b && j < kb && is_gi(b, j * 2, 0) <= ahi;
+      blo = if overlap_b { is_gi(b, j * 2, 0) } else { 0 };
+      bhi = if overlap_b { is_gi(b, j * 2 + 1, 0) } else { 0 };
+      emit_left = overlap_b && blo > alo;
+      exhausted = overlap_b && (bhi >= ahi || bhi == imax);
+      out' = if skip_b { out } else if overlap_b {
+        if emit_left { out.push(alo).push(blo - 1) } else { out }
+      } else { out.push(alo).push(ahi) };
+      i' = if skip_b { i } else if overlap_b { if exhausted { i + 1 } else { i } } else { i + 1 };
+      j' = if skip_b { j + 1 } else if overlap_b { if exhausted { j } else { j + 1 } } else { j };
+      cur_lo' = if overlap_b && !exhausted { bhi + 1 } else { alo };
+      active' = if skip_b { true } else if overlap_b { !exhausted } else { false };
+    }.out
+  }
+}
 
 // --- Zero-Allocation `O(1)` Linear (`K <= 4`) & `O(log K)` Binary-Search Contains ---
 
-local is_hit_at(ivs: [int], idx: int, x: int) -> bool = {
-    local b = idx * 2;
-    b + 1 < ivs.len && x >= is_gi(ivs, b, 1) && x <= is_gi(ivs, b + 1, 0)
-};
+/// Tests whether [x] lies inside interval slot [idx] of [ivs].
+local is_hit_at(ivs: [int], idx: int, x: int) -> bool {
+  b = idx * 2;
+  b + 1 < ivs.len && x >= is_gi(ivs, b, 1) && x <= is_gi(ivs, b + 1, 0)
+}
 
-// Branchless unrolled linear check for `K <= 4` (`0 B` heap allocation).
-is_contains_linear_4(ivs: [int], x: int) -> bool =
-    is_hit_at(ivs, 0, x)
-        || is_hit_at(ivs, 1, x)
-        || is_hit_at(ivs, 2, x)
-        || is_hit_at(ivs, 3, x);
+/// Branchless unrolled linear check for `K <= 4` (`0 B` heap allocation).
+is_contains_linear_4(ivs: [int], x: int) -> bool = is_hit_at(ivs, 0, x)
+  || is_hit_at(ivs, 1, x)
+  || is_hit_at(ivs, 2, x)
+  || is_hit_at(ivs, 3, x);
 
-// Single-`int` state binary-search step (`st = (lo << 20) + hi`, `-2` = hit, `-1` = miss).
-local is_bs_step1(ivs: [int], st: int, x: int) -> int =
-    if st < 0 {
-        st
-    } else {
-        local lo = shr(st, 20);
-        local hi = bitAnd(st, 1048575);
-        if lo >= hi {
-            -1
-        } else {
-            local mid = lo + shr(hi - lo, 1);
-            local m_lo = is_gi(ivs, mid * 2, 0);
-            if x < m_lo {
-                if lo < mid { shl(lo, 20) + mid } else { -1 }
-            } else {
-                local m_hi = is_gi(ivs, mid * 2 + 1, 0);
-                if x <= m_hi { -2 }
-                else if mid + 1 < hi { shl(mid + 1, 20) + hi }
-                else { -1 }
-            }
-        }
-    };
-
-local is_bs_step4(ivs: [int], st: int, x: int) -> int = {
-    local s1 = is_bs_step1(ivs, st, x);
-    if s1 < 0 { s1 } else {
-        local s2 = is_bs_step1(ivs, s1, x);
-        if s2 < 0 { s2 } else {
-            local s3 = is_bs_step1(ivs, s2, x);
-            if s3 < 0 { s3 } else { is_bs_step1(ivs, s3, x) }
-        }
+/// Single-`int` state binary-search step (`st = (lo << 20) + hi`, `-2` = hit, `-1` = miss).
+local is_bs_step1(ivs: [int], st: int, x: int) -> int = if st < 0 { st } else {
+  lo = shr(st, 20);
+  hi = bitAnd(st, 1048575);
+  if lo >= hi { -1 } else {
+    mid = lo + shr(hi - lo, 1);
+    m_lo = is_gi(ivs, mid * 2, 0);
+    if x < m_lo { if lo < mid { shl(lo, 20) + mid } else { -1 } } else {
+      m_hi = is_gi(ivs, mid * 2 + 1, 0);
+      if x <= m_hi { -2 } else if mid + 1 < hi { shl(mid + 1, 20) + hi } else { -1 }
     }
+  }
 };
 
-// Unbounded `O(log K)` fallback for `K >= 65,536` (never truncates large interval sets).
-local is_contains_bsearch_loop(ivs: [int], k: int, x: int) -> bool =
-    loop {
-        initial lo = 0;
-        initial hi = k;
-        initial hit = false;
-        while lo < hi && !hit;
-        local mid = lo + shr(hi - lo, 1);
-        local m_lo = is_gi(ivs, mid * 2, 0);
-        local m_hi = is_gi(ivs, mid * 2 + 1, 0);
-        hit' = x >= m_lo && x <= m_hi;
-        lo' = if x > m_hi { mid + 1 } else { lo };
-        hi' = if x < m_lo { mid } else { hi };
-    }.hit;
-
-// Zero-allocation `O(log K)` dynamic membership (`0 B` for `K <= 65,535`, unbounded fallback).
-is_contains_bsearch_0b(ivs: [int], x: int) -> bool = {
-    local k = ivs.len div 2;
-    if k == 0 {
-        false
-    } else if k < 65536 {
-        local s0 = is_bs_step4(ivs, k, x);
-        local s1 = if s0 < 0 { s0 } else { is_bs_step4(ivs, s0, x) };
-        local s2 = if s1 < 0 { s1 } else { is_bs_step4(ivs, s1, x) };
-        local s3 = if s2 < 0 { s2 } else { is_bs_step4(ivs, s2, x) };
-        s3 == -2
-    } else {
-        is_contains_bsearch_loop(ivs, k, x)
+/// Unrolls 4 zero-allocation binary-search steps from packed state [st].
+local is_bs_step4(ivs: [int], st: int, x: int) -> int {
+  s1 = is_bs_step1(ivs, st, x);
+  if s1 < 0 { s1 } else {
+    s2 = is_bs_step1(ivs, s1, x);
+    if s2 < 0 { s2 } else {
+      s3 = is_bs_step1(ivs, s2, x);
+      if s3 < 0 { s3 } else { is_bs_step1(ivs, s3, x) }
     }
-};
+  }
+}
 
-// Unified dynamic membership: inline linear for `K <= 4`, `O(log K)` bsearch for `K > 4`.
-is_contains_0b(ivs: [int], x: int) -> bool =
-    if ivs.len <= 8 { is_contains_linear_4(ivs, x) } else { is_contains_bsearch_0b(ivs, x) };
+/// Unbounded `O(log K)` fallback for `K >= 65,536` (never truncates large interval sets).
+local is_contains_bsearch_loop(ivs: [int], k: int, x: int) -> bool = loop {
+  initial .lo = 0;
+  initial .hi = k;
+  initial .hit = false;
+  while lo < hi && !hit;
+  mid = lo + shr(hi - lo, 1);
+  m_lo = is_gi(ivs, mid * 2, 0);
+  m_hi = is_gi(ivs, mid * 2 + 1, 0);
+  hit' = x >= m_lo && x <= m_hi;
+  lo' = if x > m_hi { mid + 1 } else { lo };
+  hi' = if x < m_lo { mid } else { hi };
+}.hit;
+
+/// Zero-allocation `O(log K)` dynamic membership (`0 B` for `K <= 65,535`, unbounded fallback).
+is_contains_bsearch_0b(ivs: [int], x: int) -> bool {
+  k = ivs.len div 2;
+  if k == 0 { false } else if k < 65536 {
+    s0 = is_bs_step4(ivs, k, x);
+    s1 = if s0 < 0 { s0 } else { is_bs_step4(ivs, s0, x) };
+    s2 = if s1 < 0 { s1 } else { is_bs_step4(ivs, s1, x) };
+    s3 = if s2 < 0 { s2 } else { is_bs_step4(ivs, s2, x) };
+    s3 == -2
+  } else { is_contains_bsearch_loop(ivs, k, x) }
+}
+
+/// Unified dynamic membership: inline linear for `K <= 4`, `O(log K)` bsearch for `K > 4`.
+is_contains_0b(ivs: [int], x: int) -> bool = if ivs.len <= 8 { is_contains_linear_4(ivs, x) } else {
+  is_contains_bsearch_0b(ivs, x)
+};

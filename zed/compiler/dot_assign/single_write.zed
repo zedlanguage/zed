@@ -1,410 +1,454 @@
-// Self-hosted universal auto carry-forward and 3-point single-mutation lattice
-// verifier (`zed/compiler/dot_assign/single_write.zed`, `design/03-05 §3`),
-// emitting `E_DUPLICATE_NEXT_STATE_ASSIGN` and `W_REDUNDANT_SELF_NEXT_ASSIGN`,
-// bound onto `libzed.core.ds`.
+//! Self-hosted universal auto carry-forward and 3-point single-mutation lattice verifier
+//! (`zed/compiler/dot_assign/single_write.zed`, `design/03-05 §3`), emitting `E_DUPLICATE_NEXT_STATE_ASSIGN`
+//! and `W_REDUNDANT_SELF_NEXT_ASSIGN`, bound onto `libzed.core.ds`.
 
 import libzed.core.ds as lds;
+
 import dot_assign.model.{
-    DaAst, DaDiagPair, da_append, da_diag_dup_next_assign, da_diag_redundant_self_next, da_gb, da_gi,
-    da_nd_bin, da_nd_block, da_nd_call, da_nd_decl_bind, da_nd_decl_fn,
-    da_nd_else_fail, da_nd_field, da_nd_for, da_nd_ident, da_nd_if, da_nd_index,
-    da_nd_loop, da_nd_match, da_nd_mut_call, da_nd_range, da_nd_rec_lit,
-    da_nd_stmt_bind, da_nd_stmt_break, da_nd_stmt_expr, da_nd_stmt_idx,
-    da_nd_stmt_init, da_nd_stmt_push, da_nd_stmt_return, da_nd_stmt_until,
-    da_nd_stmt_while, da_nd_tup_lit, da_nd_unary,
+  DaAst,
+  DaDiagPair,
+  da_append,
+  da_diag_dup_next_assign,
+  da_diag_redundant_self_next,
+  da_gb,
+  da_gi,
+  da_nd_bin,
+  da_nd_block,
+  da_nd_call,
+  da_nd_decl_bind,
+  da_nd_decl_fn,
+  da_nd_else_fail,
+  da_nd_field,
+  da_nd_for,
+  da_nd_ident,
+  da_nd_if,
+  da_nd_index,
+  da_nd_loop,
+  da_nd_match,
+  da_nd_mut_call,
+  da_nd_range,
+  da_nd_rec_lit,
+  da_nd_stmt_bind,
+  da_nd_stmt_break,
+  da_nd_stmt_expr,
+  da_nd_stmt_idx,
+  da_nd_stmt_init,
+  da_nd_stmt_push,
+  da_nd_stmt_return,
+  da_nd_stmt_until,
+  da_nd_stmt_while,
+  da_nd_tup_lit,
+  da_nd_unary,
 };
+
 import dot_assign.check.{da_static_bool, da_unwrap_expr};
 
-/// Lattice transfer output for one AST subtree inside a loop body.
-/// `writes` maps outer loop variable `sym_id -> 1 (WrittenOnce) | 2 (Conflict)`.
+/// Lattice transfer output for one AST subtree inside a loop body. `writes` maps outer loop variable
+/// `sym_id -> 1 (WrittenOnce) | 2 (Conflict)`.
 struct SwState {
-    writes: lds.DenseIntMap,
-    shadows: lds.DenseIntMap,
-    dirty: [int],
-    anc_hits: [int],
-    fall: bool,
-    diags: [int],
-    diag_pos: [int],
+  writes: lds.DenseIntMap,
+  shadows: lds.DenseIntMap,
+  dirty: [int],
+  anc_hits: [int],
+  fall: bool,
+  diags: [int],
+  diag_pos: [int],
 }
 
-local sw_get(m: lds.DenseIntMap, k: int) -> int =
-    lds.dense_map_get(m, k) else #notFound -> 0;
+/// Reads lattice write level for symbol [k] from [m] (`0=Unwritten, 1=WrittenOnce, 2=Conflict`).
+local sw_get(m: lds.DenseIntMap, k: int) -> int = lds.dense_map_get(m, k) else #notFound -> 0;
 
-local sw_add_diag(st: SwState, code: int, pos: int) -> SwState =
-    st with { diags = st.diags.push(code), diag_pos = st.diag_pos.push(pos) };
+/// Appends diagnostic `(code, pos)` onto [`SwState`] [st].
+local sw_add_diag(st: SwState, code: int, pos: int) -> SwState = st with {
+  diags = st.diags.push(code),
+  diag_pos = st.diag_pos.push(pos),
+};
 
 /// Records a write to `base_sym` on lattice `{0, 1, 2}`, handling `in_multi` and enclosing loops.
 local sw_record_write(
-    st: SwState, owned: lds.DenseIntMap, anc: lds.DenseIntMap,
-    base_sym: int, pos: int, in_multi: bool, allow_multi_idx: bool,
-) -> SwState =
-    if base_sym < 0 || lds.dense_map_contains(st.shadows, base_sym) {
-        st
-    } else if lds.dense_map_contains(owned, base_sym) {
-        local cur = sw_get(st.writes, base_sym);
-        if in_multi && !allow_multi_idx {
-            if cur < 2 {
-                local st1 = st with {
-                    writes = lds.dense_map_set(st.writes, base_sym, 2),
-                    dirty = st.dirty.push(base_sym),
-                };
-                sw_add_diag(st1, da_diag_dup_next_assign(), pos)
-            } else { st }
-        } else if cur == 0 {
-            st with {
-                writes = lds.dense_map_set(st.writes, base_sym, 1),
-                dirty = st.dirty.push(base_sym),
-            }
-        } else if cur == 1 {
-            local st1 = st with {
-                writes = lds.dense_map_set(st.writes, base_sym, 2),
-                dirty = st.dirty.push(base_sym),
-            };
-            sw_add_diag(st1, da_diag_dup_next_assign(), pos)
-        } else { st }
-    } else if lds.dense_map_contains(anc, base_sym) {
-        st with { anc_hits = st.anc_hits.push(base_sym) }
-    } else {
-        st
-    };
+  st: SwState,
+  owned: lds.DenseIntMap,
+  anc: lds.DenseIntMap,
+  base_sym: int,
+  pos: int,
+  in_multi: bool,
+  allow_multi_idx: bool,
+) -> SwState = if base_sym < 0 || lds.dense_map_contains(st.shadows, base_sym) {
+  st
+} else if lds.dense_map_contains(owned, base_sym) {
+  cur = sw_get(st.writes, base_sym);
+  if in_multi && !allow_multi_idx {
+    if cur < 2 {
+      st1 = st with { writes = lds.dense_map_set(st.writes, base_sym, 2), dirty = st.dirty.push(base_sym) };
+      sw_add_diag(st1, da_diag_dup_next_assign(), pos)
+    } else { st }
+  } else if cur == 0 {
+    st with { writes = lds.dense_map_set(st.writes, base_sym, 1), dirty = st.dirty.push(base_sym) }
+  } else if cur == 1 {
+    st1 = st with { writes = lds.dense_map_set(st.writes, base_sym, 2), dirty = st.dirty.push(base_sym) };
+    sw_add_diag(st1, da_diag_dup_next_assign(), pos)
+  } else { st }
+} else if lds.dense_map_contains(anc, base_sym) { st with { anc_hits = st.anc_hits.push(base_sym) } } else {
+  st
+};
 
 /// Pointwise `max` join over reachable mutually exclusive arms in `O(|b.dirty|)`.
-local sw_join(a: SwState, b: SwState) -> SwState = {
-    local ah = if b.anc_hits.len == 0 { a.anc_hits }
-        else if a.anc_hits.len == 0 { b.anc_hits }
-        else { da_append(a.anc_hits, b.anc_hits) };
-    if !a.fall && !b.fall {
-        a with { anc_hits = ah, diags = b.diags, diag_pos = b.diag_pos, fall = false }
-    } else if !a.fall {
-        b with { anc_hits = ah }
-    } else if !b.fall {
-        a with { anc_hits = ah, diags = b.diags, diag_pos = b.diag_pos, fall = true }
-    } else {
-        local lp = loop i {
-            initial m = a.writes; initial dr = a.dirty;
-            while i < b.dirty.len;
-            local sym = da_gi(b.dirty, i, -1);
-            local va = sw_get(m, sym);
-            local vb = sw_get(b.writes, sym);
-            if sym >= 0 && vb > va {
-                m' = lds.dense_map_set(m, sym, vb); dr' = dr.push(sym);
-            } else {
-                m' = m; dr' = dr;
-            };
-        };
-        SwState(
-            writes: lp.m, shadows: a.shadows, dirty: lp.dr, anc_hits: ah, fall: true,
-            diags: b.diags, diag_pos: b.diag_pos,
-        )
-    }
-};
-
-local sw_collect_loop_vars(ast: DaAst, blk: int) -> lds.DenseIntMap = {
-    local ist = da_gi(ast.a, blk, 0);
-    local cnt = da_gi(ast.b, blk, 0);
-    local cap = if cnt > 8 { ast.syms.starts.len } else { 0 };
-    loop i {
-        initial m = lds.dense_map_new(cap);
-        while i < cnt;
-        local sid = da_gi(ast.items, ist + i, -1);
-        local tg = da_gi(ast.tags, sid, 0);
-        if tg == da_nd_stmt_init() {
-            local t0 = da_gi(ast.a, sid, 0);
-            local tc = da_gi(ast.b, sid, 0);
-            m' = loop j {
-                initial acc = m;
-                while j < tc;
-                local sym = da_gi(ast.items, t0 + j * 3 + 1, -1);
-                acc' = if sym >= 0 { lds.dense_map_set(acc, sym, 1) } else { acc };
-            }.acc;
-        } else {
-            m' = m;
-        };
-    }.m
-};
-
-local sw_build_child_anc(
-    owned: lds.DenseIntMap, anc: lds.DenseIntMap, shadows: lds.DenseIntMap,
-    inner_vars: lds.DenseIntMap, iter_sym: int,
-) -> lds.DenseIntMap =
-    if owned.count == 0 && anc.count == 0 {
-        owned
-    } else {
-        local n1 = if owned.present.len > anc.present.len {
-            owned.present.len
-        } else { anc.present.len };
-        loop i {
-            initial m = lds.dense_map_new(0);
-            while i < n1;
-            local live = (lds.dense_map_contains(owned, i) || lds.dense_map_contains(anc, i))
-                && !lds.dense_map_contains(shadows, i)
-                && !lds.dense_map_contains(inner_vars, i)
-                && i != iter_sym;
-            m' = if live { lds.dense_map_set(m, i, 1) } else { m };
-        }.m
+local sw_join(a: SwState, b: SwState) -> SwState {
+  ah = if b.anc_hits.len == 0 { a.anc_hits } else if a.anc_hits.len == 0 { b.anc_hits } else {
+    da_append(a.anc_hits, b.anc_hits)
+  };
+  if !a.fall && !b.fall {
+    a with { anc_hits = ah, diags = b.diags, diag_pos = b.diag_pos, fall = false }
+  } else if !a.fall { b with { anc_hits = ah } } else if !b.fall {
+    a with { anc_hits = ah, diags = b.diags, diag_pos = b.diag_pos, fall = true }
+  } else {
+    lp = loop i {
+      initial .m = a.writes;
+      initial .dr = a.dirty;
+      while i < b.dirty.len;
+      sym = da_gi(b.dirty, i, -1);
+      va = sw_get(m, sym);
+      vb = sw_get(b.writes, sym);
+      if sym >= 0 && vb > va {
+        m' = lds.dense_map_set(m, sym, vb);
+        dr' = dr.push(sym);
+      };
     };
+    SwState(
+      writes: lp.m,
+      shadows: a.shadows,
+      dirty: lp.dr,
+      anc_hits: ah,
+      fall: true,
+      diags: b.diags,
+      diag_pos: b.diag_pos,
+    )
+  }
+}
 
-local sw_mut_root_sym(ast: DaAst, nid: int) -> int = {
-    local u = da_unwrap_expr(ast, nid);
-    local tg = da_gi(ast.tags, u, 0);
-    if tg == da_nd_ident() { da_gi(ast.a, u, -1) }
-    else if tg == da_nd_index() || tg == da_nd_field() { sw_mut_root_sym(ast, da_gi(ast.a, u, -1)) }
-    else { -1 }
+/// Collects all loop state variables declared by `initial` statements in loop body [blk].
+local sw_collect_loop_vars(ast: DaAst, blk: int) -> lds.DenseIntMap {
+  ist = da_gi(ast.a, blk, 0);
+  cnt = da_gi(ast.b, blk, 0);
+  cap = if cnt > 8 { ast.syms.starts.len } else { 0 };
+  loop i {
+    initial .m = lds.dense_map_new(cap);
+    while i < cnt;
+    sid = da_gi(ast.items, ist + i, -1);
+    tg = da_gi(ast.tags, sid, 0);
+    if tg == da_nd_stmt_init() {
+      t0 = da_gi(ast.a, sid, 0);
+      tc = da_gi(ast.b, sid, 0);
+      m' = loop j {
+        initial .acc = m;
+        while j < tc;
+        sym = da_gi(ast.items, t0 + j * 3 + 1, -1);
+        acc' = if sym >= 0 { lds.dense_map_set(acc, sym, 1) } else { acc };
+      }.acc;
+    };
+  }.m
+}
+
+/// Builds the visible ancestor loop-variable map for a nested loop, excluding shadowed and inner vars.
+local sw_build_child_anc(
+  owned: lds.DenseIntMap,
+  anc: lds.DenseIntMap,
+  shadows: lds.DenseIntMap,
+  inner_vars: lds.DenseIntMap,
+  iter_sym: int,
+) -> lds.DenseIntMap = if owned.count == 0 && anc.count == 0 { owned } else {
+  n1 = if owned.present.len > anc.present.len { owned.present.len } else { anc.present.len };
+  loop i {
+    initial .m = lds.dense_map_new(0);
+    while i < n1;
+    live = (lds.dense_map_contains(owned, i) || lds.dense_map_contains(anc, i))
+      && !lds.dense_map_contains(shadows, i)
+      && !lds.dense_map_contains(inner_vars, i)
+      && i != iter_sym;
+    m' = if live { lds.dense_map_set(m, i, 1) } else { m };
+  }.m
 };
 
+/// Extracts the root receiver variable symbol targeted by a `* .` mutating call expression [nid].
+local sw_mut_root_sym(ast: DaAst, nid: int) -> int {
+  u = da_unwrap_expr(ast, nid);
+  tg = da_gi(ast.tags, u, 0);
+  if tg == da_nd_ident() { da_gi(ast.a, u, -1) } else if tg == da_nd_index() || tg == da_nd_field() {
+    sw_mut_root_sym(ast, da_gi(ast.a, u, -1))
+  } else { -1 }
+}
+
+/// Propagates the 3-point single-mutation lattice across expression subtree [nid].
 local sw_transfer_expr(
-    ast: DaAst, nid: int, owned: lds.DenseIntMap, anc: lds.DenseIntMap,
-    st: SwState, in_multi: bool,
-) -> SwState = {
-    local u = da_unwrap_expr(ast, nid);
-    if u < 0 || !st.fall {
-        st
-    } else {
-        local tg = da_gi(ast.tags, u, 0);
-        local pos = da_gi(ast.starts, u, 0);
-        if tg == da_nd_unary() || tg == da_nd_field() {
-            sw_transfer_expr(ast, da_gi(ast.a, u, -1), owned, anc, st, in_multi)
-        } else if tg == da_nd_bin() || tg == da_nd_range() || tg == da_nd_index() {
-            local s1 = sw_transfer_expr(ast, da_gi(ast.a, u, -1), owned, anc, st, in_multi);
-            local op = da_gi(ast.flags, u, 0);
-            if tg == da_nd_bin() && (op == 55 || op == 56) {
-                local s2 = sw_transfer_expr(
-                    ast, da_gi(ast.b, u, -1), owned, anc, s1 with { dirty = [] }, in_multi,
-                );
-                sw_join(s1, s2)
-            } else {
-                sw_transfer_expr(ast, da_gi(ast.b, u, -1), owned, anc, s1, in_multi)
-            }
-        } else if tg == da_nd_call() {
-            local s0 = sw_transfer_expr(ast, da_gi(ast.a, u, -1), owned, anc, st, in_multi);
-            local ist = da_gi(ast.b, u, 0); local cnt = da_gi(ast.c, u, 0);
-            loop i {
-                initial acc = s0;
-                while i < cnt && acc.fall;
-                local vn = da_gi(ast.items, ist + i * 3 + 1, -1);
-                acc' = if vn >= 0 { sw_transfer_expr(ast, vn, owned, anc, acc, in_multi) } else { acc };
-            }.acc
-        } else if tg == da_nd_mut_call() {
-            local recv = da_gi(ast.a, u, -1);
-            local root = sw_mut_root_sym(ast, recv);
-            local s1 = sw_transfer_expr(ast, recv, owned, anc, st, in_multi);
-            local ist = da_gi(ast.c, u, 0); local cnt = da_gi(ast.d, u, 0);
-            local s2 = loop i {
-                initial acc = s1;
-                while i < cnt && acc.fall;
-                local vn = da_gi(ast.items, ist + i * 3 + 1, -1);
-                acc' = if vn >= 0 { sw_transfer_expr(ast, vn, owned, anc, acc, in_multi) } else { acc };
-            }.acc;
-            local is_idx = da_gi(ast.tags, da_unwrap_expr(ast, recv), 0) == da_nd_index();
-            sw_record_write(s2, owned, anc, root, pos, in_multi, is_idx)
-        } else if tg == da_nd_rec_lit() {
-            local ist = da_gi(ast.a, u, 0); local cnt = da_gi(ast.b, u, 0);
-            loop i {
-                initial acc = st;
-                while i < cnt && acc.fall;
-                acc' = sw_transfer_expr(
-                    ast, da_gi(ast.items, ist + i * 2 + 1, -1), owned, anc, acc, in_multi,
-                );
-            }.acc
-        } else if tg == da_nd_tup_lit() {
-            local ist = da_gi(ast.a, u, 0); local cnt = da_gi(ast.b, u, 0);
-            loop i {
-                initial acc = st;
-                while i < cnt && acc.fall;
-                acc' = sw_transfer_expr(ast, da_gi(ast.items, ist + i, -1), owned, anc, acc, in_multi);
-            }.acc
-        } else if tg == da_nd_else_fail() {
-            local s1 = sw_transfer_expr(ast, da_gi(ast.a, u, -1), owned, anc, st, in_multi);
-            local s2 = sw_transfer_expr(
-                ast, da_gi(ast.c, u, -1), owned, anc, s1 with { dirty = [] }, in_multi,
-            );
-            sw_join(s1, s2)
-        } else if tg == da_nd_if() {
-            sw_transfer_if(ast, u, owned, anc, st, in_multi)
-        } else if tg == da_nd_match() {
-            sw_transfer_match(ast, u, owned, anc, st, in_multi)
-        } else if tg == da_nd_block() {
-            sw_transfer_block(ast, u, owned, anc, st, in_multi)
-        } else if tg == da_nd_loop() {
-            sw_transfer_nested_loop(ast, u, owned, anc, st)
-        } else if tg == da_nd_for() {
-            local isym = da_gi(ast.a, u, -1);
-            local s1 = sw_transfer_expr(ast, da_gi(ast.b, u, -1), owned, anc, st, in_multi);
-            local sh = if isym >= 0 { lds.dense_map_set(s1.shadows, isym, 1) } else { s1.shadows };
-            local s2 = sw_transfer_block(
-                ast, da_gi(ast.c, u, -1), owned, anc, s1 with { shadows = sh }, true,
-            );
-            s2 with { shadows = s1.shadows }
-        } else {
-            st
-        }
-    }
-};
+  ast: DaAst,
+  nid: int,
+  owned: lds.DenseIntMap,
+  anc: lds.DenseIntMap,
+  st: SwState,
+  in_multi: bool,
+) -> SwState {
+  u = da_unwrap_expr(ast, nid);
+  if u < 0 || !st.fall { st } else {
+    tg = da_gi(ast.tags, u, 0);
+    pos = da_gi(ast.starts, u, 0);
+    if tg == da_nd_unary() || tg == da_nd_field() {
+      sw_transfer_expr(ast, da_gi(ast.a, u, -1), owned, anc, st, in_multi)
+    } else if tg == da_nd_bin() || tg == da_nd_range() || tg == da_nd_index() {
+      s1 = sw_transfer_expr(ast, da_gi(ast.a, u, -1), owned, anc, st, in_multi);
+      op = da_gi(ast.flags, u, 0);
+      if tg == da_nd_bin() && (op == 55 || op == 56) {
+        s2 = sw_transfer_expr(ast, da_gi(ast.b, u, -1), owned, anc, s1 with { dirty = [] }, in_multi);
+        sw_join(s1, s2)
+      } else { sw_transfer_expr(ast, da_gi(ast.b, u, -1), owned, anc, s1, in_multi) }
+    } else if tg == da_nd_call() {
+      s0 = sw_transfer_expr(ast, da_gi(ast.a, u, -1), owned, anc, st, in_multi);
+      ist = da_gi(ast.b, u, 0);
+      cnt = da_gi(ast.c, u, 0);
+      loop i {
+        initial .acc = s0;
+        while i < cnt && acc.fall;
+        vn = da_gi(ast.items, ist + i * 3 + 1, -1);
+        acc' = if vn >= 0 { sw_transfer_expr(ast, vn, owned, anc, acc, in_multi) } else { acc };
+      }.acc
+    } else if tg == da_nd_mut_call() {
+      recv = da_gi(ast.a, u, -1);
+      root = sw_mut_root_sym(ast, recv);
+      s1 = sw_transfer_expr(ast, recv, owned, anc, st, in_multi);
+      ist = da_gi(ast.c, u, 0);
+      cnt = da_gi(ast.d, u, 0);
+      s2 = loop i {
+        initial .acc = s1;
+        while i < cnt && acc.fall;
+        vn = da_gi(ast.items, ist + i * 3 + 1, -1);
+        acc' = if vn >= 0 { sw_transfer_expr(ast, vn, owned, anc, acc, in_multi) } else { acc };
+      }.acc;
+      is_idx = da_gi(ast.tags, da_unwrap_expr(ast, recv), 0) == da_nd_index();
+      sw_record_write(s2, owned, anc, root, pos, in_multi, is_idx)
+    } else if tg == da_nd_rec_lit() {
+      ist = da_gi(ast.a, u, 0);
+      cnt = da_gi(ast.b, u, 0);
+      loop i {
+        initial .acc = st;
+        while i < cnt && acc.fall;
+        acc' = sw_transfer_expr(ast, da_gi(ast.items, ist + i * 2 + 1, -1), owned, anc, acc, in_multi);
+      }.acc
+    } else if tg == da_nd_tup_lit() {
+      ist = da_gi(ast.a, u, 0);
+      cnt = da_gi(ast.b, u, 0);
+      loop i {
+        initial .acc = st;
+        while i < cnt && acc.fall;
+        acc' = sw_transfer_expr(ast, da_gi(ast.items, ist + i, -1), owned, anc, acc, in_multi);
+      }.acc
+    } else if tg == da_nd_else_fail() {
+      s1 = sw_transfer_expr(ast, da_gi(ast.a, u, -1), owned, anc, st, in_multi);
+      s2 = sw_transfer_expr(ast, da_gi(ast.c, u, -1), owned, anc, s1 with { dirty = [] }, in_multi);
+      sw_join(s1, s2)
+    } else if tg == da_nd_if() { sw_transfer_if(ast, u, owned, anc, st, in_multi) } else if tg
+      == da_nd_match() { sw_transfer_match(ast, u, owned, anc, st, in_multi) } else if tg == da_nd_block() {
+      sw_transfer_block(ast, u, owned, anc, st, in_multi)
+    } else if tg == da_nd_loop() { sw_transfer_nested_loop(ast, u, owned, anc, st) } else if tg
+      == da_nd_for() {
+      isym = da_gi(ast.a, u, -1);
+      s1 = sw_transfer_expr(ast, da_gi(ast.b, u, -1), owned, anc, st, in_multi);
+      sh = if isym >= 0 { lds.dense_map_set(s1.shadows, isym, 1) } else { s1.shadows };
+      s2 = sw_transfer_block(ast, da_gi(ast.c, u, -1), owned, anc, s1 with { shadows = sh }, true);
+      s2 with { shadows = s1.shadows }
+    } else { st }
+  }
+}
 
+/// Propagates single-mutation lattice across `if` node [u] with static-boolean dead-branch pruning.
 local sw_transfer_if(
-    ast: DaAst, u: int, owned: lds.DenseIntMap, anc: lds.DenseIntMap,
-    st: SwState, in_multi: bool,
-) -> SwState = {
-    local cid = da_gi(ast.a, u, -1);
-    local sc = sw_transfer_expr(ast, cid, owned, anc, st, in_multi);
-    local sb = da_static_bool(ast, cid);
-    local tn = da_gi(ast.b, u, -1); local en = da_gi(ast.c, u, -1);
-    if sb == 0 {
-        if en >= 0 { sw_transfer_expr(ast, en, owned, anc, sc, in_multi) } else { sc }
-    } else if sb == 1 {
-        sw_transfer_expr(ast, tn, owned, anc, sc, in_multi)
-    } else {
-        local st_t = sw_transfer_expr(ast, tn, owned, anc, sc, in_multi);
-        local st_e = if en >= 0 {
-            local sc2 = sc with { dirty = [], anc_hits = [], diags = st_t.diags, diag_pos = st_t.diag_pos };
-            sw_transfer_expr(ast, en, owned, anc, sc2, in_multi)
-        } else {
-            sc with { dirty = [], anc_hits = [], diags = st_t.diags, diag_pos = st_t.diag_pos }
-        };
-        sw_join(st_t, st_e)
-    }
-};
+  ast: DaAst,
+  u: int,
+  owned: lds.DenseIntMap,
+  anc: lds.DenseIntMap,
+  st: SwState,
+  in_multi: bool,
+) -> SwState {
+  cid = da_gi(ast.a, u, -1);
+  sc = sw_transfer_expr(ast, cid, owned, anc, st, in_multi);
+  sb = da_static_bool(ast, cid);
+  tn = da_gi(ast.b, u, -1);
+  en = da_gi(ast.c, u, -1);
+  if sb == 0 { if en >= 0 { sw_transfer_expr(ast, en, owned, anc, sc, in_multi) } else { sc } } else if sb
+    == 1 { sw_transfer_expr(ast, tn, owned, anc, sc, in_multi) } else {
+    st_t = sw_transfer_expr(ast, tn, owned, anc, sc, in_multi);
+    st_e = if en >= 0 {
+      sc2 = sc with { dirty = [], anc_hits = [], diags = st_t.diags, diag_pos = st_t.diag_pos };
+      sw_transfer_expr(ast, en, owned, anc, sc2, in_multi)
+    } else { sc with { dirty = [], anc_hits = [], diags = st_t.diags, diag_pos = st_t.diag_pos } };
+    sw_join(st_t, st_e)
+  }
+}
 
+/// Propagates single-mutation lattice across `match` node [u] joining all mutually exclusive arms.
 local sw_transfer_match(
-    ast: DaAst, u: int, owned: lds.DenseIntMap, anc: lds.DenseIntMap,
-    st: SwState, in_multi: bool,
-) -> SwState = {
-    local s0 = sw_transfer_expr(ast, da_gi(ast.a, u, -1), owned, anc, st, in_multi);
-    local ist = da_gi(ast.b, u, 0); local cnt = da_gi(ast.c, u, 0);
-    if cnt == 0 { s0 } else {
-        loop i {
-            initial acc = s0 with { fall = false };
-            while i < cnt;
-            local ab = da_gi(ast.items, ist + i * 2 + 1, -1);
-            local arm_in = s0 with {
-                dirty = if i == 0 { s0.dirty } else { [] },
-                anc_hits = if i == 0 { s0.anc_hits } else { [] },
-                diags = acc.diags, diag_pos = acc.diag_pos,
-            };
-            local ar = sw_transfer_expr(ast, ab, owned, anc, arm_in, in_multi);
-            acc' = if i == 0 { ar } else { sw_join(acc, ar) };
-        }.acc
-    }
-};
-
-local sw_transfer_nested_loop(
-    ast: DaAst, u: int, owned: lds.DenseIntMap, anc: lds.DenseIntMap, st: SwState,
-) -> SwState = {
-    local body = da_gi(ast.b, u, -1);
-    local inner_vars = sw_collect_loop_vars(ast, body);
-    local child_anc = sw_build_child_anc(owned, anc, st.shadows, inner_vars, da_gi(ast.a, u, -1));
-    local zcap = if inner_vars.count > 8 { ast.syms.starts.len } else { 0 };
-    local zmap = lds.dense_map_new(zcap);
-    // Single O(N) pass: checks inner loop vars AND collects enclosing-loop writes in `anc_hits`.
-    local res = sw_transfer_block(
-        ast, body, inner_vars, child_anc,
-        SwState(
-            writes: zmap, shadows: zmap, dirty: [], anc_hits: [],
-            fall: true, diags: st.diags, diag_pos: st.diag_pos,
-        ),
-        false,
-    );
-    local pos = da_gi(ast.starts, u, 0);
+  ast: DaAst,
+  u: int,
+  owned: lds.DenseIntMap,
+  anc: lds.DenseIntMap,
+  st: SwState,
+  in_multi: bool,
+) -> SwState {
+  s0 = sw_transfer_expr(ast, da_gi(ast.a, u, -1), owned, anc, st, in_multi);
+  ist = da_gi(ast.b, u, 0);
+  cnt = da_gi(ast.c, u, 0);
+  if cnt == 0 { s0 } else {
     loop i {
-        initial acc = st with { diags = res.diags, diag_pos = res.diag_pos };
-        while i < res.anc_hits.len;
-        local sym = da_gi(res.anc_hits, i, -1);
-        if sym >= 0 && lds.dense_map_contains(owned, sym) {
-            if sw_get(acc.writes, sym) < 2 {
-                local s1 = acc with {
-                    writes = lds.dense_map_set(acc.writes, sym, 2),
-                    dirty = acc.dirty.push(sym),
-                };
-                acc' = sw_add_diag(s1, da_diag_dup_next_assign(), pos);
-            } else { acc' = acc; };
-        } else if sym >= 0 && lds.dense_map_contains(anc, sym) {
-            acc' = acc with { anc_hits = acc.anc_hits.push(sym) };
-        } else { acc' = acc; };
+      initial .acc = s0 with { fall = false };
+      while i < cnt;
+      ab = da_gi(ast.items, ist + i * 2 + 1, -1);
+      arm_in = s0 with {
+        dirty = if i == 0 { s0.dirty } else { [] },
+        anc_hits = if i == 0 { s0.anc_hits } else { [] },
+        diags = acc.diags,
+        diag_pos = acc.diag_pos,
+      };
+      ar = sw_transfer_expr(ast, ab, owned, anc, arm_in, in_multi);
+      acc' = if i == 0 { ar } else { sw_join(acc, ar) };
     }.acc
-};
+  }
+}
 
+/// Checks nested `loop` node [u] in one `O(N)` pass while reporting any outer-loop writes as conflicts.
+local sw_transfer_nested_loop(
+  ast: DaAst,
+  u: int,
+  owned: lds.DenseIntMap,
+  anc: lds.DenseIntMap,
+  st: SwState,
+) -> SwState {
+  body = da_gi(ast.b, u, -1);
+  inner_vars = sw_collect_loop_vars(ast, body);
+  child_anc = sw_build_child_anc(owned, anc, st.shadows, inner_vars, da_gi(ast.a, u, -1));
+  zcap = if inner_vars.count > 8 { ast.syms.starts.len } else { 0 };
+  zmap = lds.dense_map_new(zcap);
+  // Single O(N) pass: checks inner loop vars AND collects enclosing-loop writes in `anc_hits`.
+  res = sw_transfer_block(
+    ast,
+    body,
+    inner_vars,
+    child_anc,
+    SwState(
+      writes: zmap,
+      shadows: zmap,
+      dirty: [],
+      anc_hits: [],
+      fall: true,
+      diags: st.diags,
+      diag_pos: st.diag_pos,
+    ),
+    false,
+  );
+  pos = da_gi(ast.starts, u, 0);
+  loop i {
+    initial .acc = st with { diags = res.diags, diag_pos = res.diag_pos };
+    while i < res.anc_hits.len;
+    sym = da_gi(res.anc_hits, i, -1);
+    if sym >= 0 && lds.dense_map_contains(owned, sym) {
+      if sw_get(acc.writes, sym) < 2 {
+        s1 = acc with { writes = lds.dense_map_set(acc.writes, sym, 2), dirty = acc.dirty.push(sym) };
+        acc' = sw_add_diag(s1, da_diag_dup_next_assign(), pos);
+      };
+    } else if sym >= 0 && lds.dense_map_contains(anc, sym) {
+      acc' = acc with { anc_hits = acc.anc_hits.push(sym) };
+    };
+  }.acc
+}
+
+/// Propagates single-mutation lattice sequentially across block [blk], detecting redundant `x' = x;`.
 local sw_transfer_block(
-    ast: DaAst, blk: int, owned: lds.DenseIntMap, anc: lds.DenseIntMap,
-    st0: SwState, in_multi: bool,
-) -> SwState = {
-    local ist = da_gi(ast.a, blk, 0); local cnt = da_gi(ast.b, blk, 0);
-    local tail = da_gi(ast.c, blk, -1);
-    local lp = loop i {
-        initial st = st0;
-        while i < cnt && st.fall;
-        local sid = da_gi(ast.items, ist + i, -1);
-        local tg = da_gi(ast.tags, sid, 0);
-        local spos = da_gi(ast.starts, sid, 0);
-        if tg == da_nd_stmt_bind() {
-            local rhs = da_gi(ast.c, sid, -1);
-            local s1 = sw_transfer_expr(ast, rhs, owned, anc, st, in_multi);
-            local t0 = da_gi(ast.a, sid, 0); local tc = da_gi(ast.b, sid, 0);
-            local ru = da_unwrap_expr(ast, rhs);
-            st' = loop j {
-                initial acc = s1;
-                while j < tc;
-                local sym = da_gi(ast.items, t0 + j * 3 + 1, -1);
-                if sym >= 0 && da_gb(ast.syms.is_primed, sym, false) {
-                    local base = da_gi(ast.syms.base_syms, sym, -1);
-                    local is_self = tc == 1 && da_gi(ast.tags, ru, 0) == da_nd_ident()
-                        && da_gi(ast.a, ru, -1) == base
-                        && lds.dense_map_contains(owned, base)
-                        && !lds.dense_map_contains(acc.shadows, base);
-                    local a1 = if is_self {
-                        sw_add_diag(acc, da_diag_redundant_self_next(), spos)
-                    } else { acc };
-                    acc' = sw_record_write(a1, owned, anc, base, spos, in_multi, false);
-                } else if sym >= 0 {
-                    acc' = acc with { shadows = lds.dense_map_set(acc.shadows, sym, 1) };
-                } else { acc' = acc; };
-            }.acc;
-        } else if tg == da_nd_stmt_push() {
-            local s1 = sw_transfer_expr(ast, da_gi(ast.c, sid, -1), owned, anc, st, in_multi);
-            local ke = da_gi(ast.d, sid, -1);
-            local s2 = if ke >= 0 { sw_transfer_expr(ast, ke, owned, anc, s1, in_multi) } else { s1 };
-            local tsym = da_gi(ast.a, sid, -1);
-            if tsym >= 0 && da_gb(ast.syms.is_primed, tsym, false) {
-                local bsym = da_gi(ast.syms.base_syms, tsym, -1);
-                st' = sw_record_write(s2, owned, anc, bsym, spos, in_multi, false);
-            } else { st' = s2; };
-        } else if tg == da_nd_stmt_init() || tg == da_nd_stmt_idx() {
-            st' = sw_transfer_expr(ast, da_gi(ast.c, sid, -1), owned, anc, st, in_multi);
-        } else if tg == da_nd_stmt_while() || tg == da_nd_stmt_until() || tg == da_nd_stmt_expr() {
-            st' = sw_transfer_expr(ast, da_gi(ast.a, sid, -1), owned, anc, st, in_multi);
-        } else if tg == da_nd_stmt_break() {
-            st' = st with { fall = false };
-        } else if tg == da_nd_stmt_return() {
-            local rv = da_gi(ast.a, sid, -1);
-            local s1 = if rv >= 0 { sw_transfer_expr(ast, rv, owned, anc, st, in_multi) } else { st };
-            st' = s1 with { fall = false };
-        } else { st' = st; };
-    }.st;
-    local st_end = if lp.fall && tail >= 0 {
-        sw_transfer_expr(ast, tail, owned, anc, lp, in_multi)
-    } else { lp };
-    st_end with { shadows = st0.shadows }
-};
+  ast: DaAst,
+  blk: int,
+  owned: lds.DenseIntMap,
+  anc: lds.DenseIntMap,
+  st0: SwState,
+  in_multi: bool,
+) -> SwState {
+  ist = da_gi(ast.a, blk, 0);
+  cnt = da_gi(ast.b, blk, 0);
+  tail = da_gi(ast.c, blk, -1);
+  lp = loop i {
+    initial .st = st0;
+    while i < cnt && st.fall;
+    sid = da_gi(ast.items, ist + i, -1);
+    tg = da_gi(ast.tags, sid, 0);
+    spos = da_gi(ast.starts, sid, 0);
+    if tg == da_nd_stmt_bind() {
+      rhs = da_gi(ast.c, sid, -1);
+      s1 = sw_transfer_expr(ast, rhs, owned, anc, st, in_multi);
+      t0 = da_gi(ast.a, sid, 0);
+      tc = da_gi(ast.b, sid, 0);
+      ru = da_unwrap_expr(ast, rhs);
+      st' = loop j {
+        initial .acc = s1;
+        while j < tc;
+        sym = da_gi(ast.items, t0 + j * 3 + 1, -1);
+        if sym >= 0 && da_gb(ast.syms.is_primed, sym, false) {
+          base = da_gi(ast.syms.base_syms, sym, -1);
+          is_self = tc == 1
+            && da_gi(ast.tags, ru, 0) == da_nd_ident()
+            && da_gi(ast.a, ru, -1) == base
+            && lds.dense_map_contains(owned, base)
+            && !lds.dense_map_contains(acc.shadows, base);
+          a1 = if is_self { sw_add_diag(acc, da_diag_redundant_self_next(), spos) } else { acc };
+          acc' = sw_record_write(a1, owned, anc, base, spos, in_multi, false);
+        } else if sym >= 0 {
+          acc' = acc with { shadows = lds.dense_map_set(acc.shadows, sym, 1) };
+        };
+      }.acc;
+    } else if tg == da_nd_stmt_push() {
+      s1 = sw_transfer_expr(ast, da_gi(ast.c, sid, -1), owned, anc, st, in_multi);
+      ke = da_gi(ast.d, sid, -1);
+      s2 = if ke >= 0 { sw_transfer_expr(ast, ke, owned, anc, s1, in_multi) } else { s1 };
+      tsym = da_gi(ast.a, sid, -1);
+      if tsym >= 0 && da_gb(ast.syms.is_primed, tsym, false) {
+        bsym = da_gi(ast.syms.base_syms, tsym, -1);
+        st' = sw_record_write(s2, owned, anc, bsym, spos, in_multi, false);
+      } else {
+        st' = s2;
+      };
+    } else if tg == da_nd_stmt_init() || tg == da_nd_stmt_idx() {
+      st' = sw_transfer_expr(ast, da_gi(ast.c, sid, -1), owned, anc, st, in_multi);
+    } else if tg == da_nd_stmt_while() || tg == da_nd_stmt_until() || tg == da_nd_stmt_expr() {
+      st' = sw_transfer_expr(ast, da_gi(ast.a, sid, -1), owned, anc, st, in_multi);
+    } else if tg == da_nd_stmt_break() {
+      st' = st with { fall = false };
+    } else if tg == da_nd_stmt_return() {
+      rv = da_gi(ast.a, sid, -1);
+      s1 = if rv >= 0 { sw_transfer_expr(ast, rv, owned, anc, st, in_multi) } else { st };
+      st' = s1 with { fall = false };
+    };
+  }.st;
+  st_end = if lp.fall && tail >= 0 { sw_transfer_expr(ast, tail, owned, anc, lp, in_multi) } else { lp };
+  st_end with { shadows = st0.shadows }
+}
 
 /// Runs single-mutation lattice & redundant self-assignment analysis on all loops in `ast`.
-da_check_single_writes(ast: DaAst, diags: [int], dpos: [int]) -> DaDiagPair = {
-    local empty = lds.dense_map_new(0);
-    local lp = loop i {
-        initial st = SwState(
-            writes: empty, shadows: empty, dirty: [], anc_hits: [],
-            fall: true, diags: diags, diag_pos: dpos,
-        );
-        while i < ast.decls.len;
-        local did = da_gi(ast.decls, i, -1);
-        local tg = da_gi(ast.tags, did, 0);
-        local root = if tg == da_nd_decl_fn() { da_gi(ast.d, did, -1) }
-            else if tg == da_nd_decl_bind() { da_gi(ast.c, da_gi(ast.a, did, -1), -1) }
-            else { -1 };
-        local s1 = if root >= 0 {
-            sw_transfer_expr(
-                ast, root, empty, empty, st with { dirty = [], anc_hits = [], fall = true }, false,
-            )
-        } else { st };
-        st' = s1 with { writes = empty, shadows = empty, dirty = [], anc_hits = [], fall = true };
-    }.st;
-    DaDiagPair(diags: lp.diags, pos: lp.diag_pos)
-};
+da_check_single_writes(ast: DaAst, diags: [int], dpos: [int]) -> DaDiagPair {
+  empty = lds.dense_map_new(0);
+  lp = loop i {
+    initial .st = SwState(
+      writes: empty,
+      shadows: empty,
+      dirty: [],
+      anc_hits: [],
+      fall: true,
+      diags:,
+      diag_pos: dpos,
+    );
+    while i < ast.decls.len;
+    did = da_gi(ast.decls, i, -1);
+    tg = da_gi(ast.tags, did, 0);
+    root = if tg == da_nd_decl_fn() { da_gi(ast.d, did, -1) } else if tg == da_nd_decl_bind() {
+      da_gi(ast.c, da_gi(ast.a, did, -1), -1)
+    } else { -1 };
+    s1 = if root >= 0 {
+      sw_transfer_expr(ast, root, empty, empty, st with { dirty = [], anc_hits = [], fall = true }, false)
+    } else { st };
+    st' = s1 with { writes = empty, shadows = empty, dirty = [], anc_hits = [], fall = true };
+  }.st;
+  DaDiagPair(diags: lp.diags, pos: lp.diag_pos)
+}

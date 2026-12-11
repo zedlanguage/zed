@@ -21,8 +21,8 @@ use zed_benchkit::{
 };
 use zed_codegen::{JitConfig, JitModule, OptLevel};
 use zed_driver::{
-    CompileConfig, DiagFormat, PackageConfig, compile_source, link_workspace_to_source,
-    load_workspace_from_file, render_diagnostics,
+    CompileConfig, DiagFormat, PackageConfig, SyntaxMode, compile_source_with_mode,
+    link_workspace_to_source, load_workspace_from_file, render_diagnostics,
 };
 use zed_intern::SymId;
 use zed_rt::{OwnedWord, RtContext};
@@ -50,7 +50,11 @@ fn repo_root() -> PathBuf {
 
 fn compile_selfhost_bench_jit() -> Result<CompiledBenchJit, Box<dyn Error>> {
     let entry = repo_root().join("zed/compiler/tree_shake.zed");
-    let ws = load_workspace_from_file(&entry, &PackageConfig::default())?;
+    let dot_pkg = PackageConfig {
+        syntax_mode: SyntaxMode::DotAssign,
+        ..PackageConfig::default()
+    };
+    let ws = load_workspace_from_file(&entry, &dot_pkg)?;
     if ws.has_errors() {
         return Err(
             render_diagnostics(ws.diagnostics.as_slice(), &ws.sources, DiagFormat::Plain).into(),
@@ -60,7 +64,12 @@ fn compile_selfhost_bench_jit() -> Result<CompiledBenchJit, Box<dyn Error>> {
         "{}\n\n{BENCH_HARNESS_SUFFIX}",
         link_workspace_to_source(&ws)
     );
-    let unit = compile_source("ts_bench_jit", &linked, CompileConfig::default())?;
+    let unit = compile_source_with_mode(
+        "ts_bench_jit",
+        &linked,
+        CompileConfig::default(),
+        SyntaxMode::DotAssign,
+    )?;
     assert!(
         !unit.has_errors(),
         "bench JIT compile failed:\n{}",

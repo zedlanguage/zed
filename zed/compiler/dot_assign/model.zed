@@ -1,6 +1,6 @@
-// Core data model, diagnostic code catalog, O(1) interning table, and flat-arena
-// AST/result structures for the self-hosted default-local / dot-exposed compiler
-// mirror (`zed/compiler/dot_assign/model.zed`), bound onto `libzed.core.ds`.
+//! Core data model, diagnostic code catalog, O(1) interning table, and flat-arena
+//! AST/result structures for the self-hosted default-local / dot-exposed compiler
+//! mirror (`zed/compiler/dot_assign/model.zed`), bound onto `libzed.core.ds`.
 
 import libzed.core.ds as lds;
 
@@ -54,9 +54,9 @@ da_diag_is_warning(code: int) -> bool = code == 14 || code == 15;
 
 /// Returns the canonical closed repair-menu arity for `code` in `O(1)` (`0` allocs).
 da_diag_repair_arity(code: int) -> int = match code {
-    1 -> 1, 2 -> 1, 3 -> 2, 4 -> 1, 5 -> 2, 6 -> 1, 7 -> 1, 8 -> 2,
-    9 -> 2, 10 -> 2, 11 -> 2, 12 -> 1, 13 -> 2, 14 -> 3, 15 -> 1,
-    16 -> 1, 17 -> 2, 18 -> 1, 19 -> 1, 20 -> 1, _ -> 0,
+  1 -> 1, 2 -> 1, 3 -> 2, 4 -> 1, 5 -> 2, 6 -> 1, 7 -> 1, 8 -> 2,
+  9 -> 2, 10 -> 2, 11 -> 2, 12 -> 1, 13 -> 2, 14 -> 3, 15 -> 1,
+  16 -> 1, 17 -> 2, 18 -> 1, 19 -> 1, 20 -> 1, _ -> 0,
 };
 
 /// Canonical formatter wrap width matching Rust `CANON_LINE_WIDTH = 110`.
@@ -186,58 +186,58 @@ da_ty_empty() -> int = 32;
 
 /// Token stream produced by `da_lex`.
 struct DaToks {
-    kinds: [int],
-    starts: [int],
-    ends: [int],
-    cmts: [int],
-    err_count: int,
+  kinds: [int],
+  starts: [int],
+  ends: [int],
+  cmts: [int],
+  err_count: int,
 }
 
 /// Compact open-addressing byte-slice interner giving O(1) dense `SymId`s.
 struct DaSymPool {
-    starts: [int],
-    ends: [int],
-    hashes: [int],
-    is_primed: [bool],
-    base_syms: [int],
-    is_under: [bool],
-    buckets: [int],
+  starts: [int],
+  ends: [int],
+  hashes: [int],
+  is_primed: [bool],
+  base_syms: [int],
+  is_under: [bool],
+  buckets: [int],
 }
 
 /// Flat-arena AST with parallel metadata arrays and collected syntax diagnostics.
 struct DaAst {
-    tags: [int],
-    flags: [int],
-    a: [int],
-    b: [int],
-    c: [int],
-    d: [int],
-    starts: [int],
-    ends: [int],
-    items: [int],
-    decls: [int],
-    syms: DaSymPool,
-    diags: [int],
-    diag_pos: [int],
-    err_count: int,
+  tags: [int],
+  flags: [int],
+  a: [int],
+  b: [int],
+  c: [int],
+  d: [int],
+  starts: [int],
+  ends: [int],
+  items: [int],
+  decls: [int],
+  syms: DaSymPool,
+  diags: [int],
+  diag_pos: [int],
+  err_count: int,
 }
 
 /// Combined checker, single-write, and unused-value analysis result.
 struct DaCheckOut {
-    diags: [int],
-    diag_pos: [int],
-    error_count: int,
-    warn_count: int,
-    root_shape: int,
-    root_ty_mask: int,
-    exposed_count: int,
+  diags: [int],
+  diag_pos: [int],
+  error_count: int,
+  warn_count: int,
+  root_shape: int,
+  root_ty_mask: int,
+  exposed_count: int,
 }
 
 /// Canonical formatter output (`status == 0` means verified idempotent).
 struct DaFmtOut {
-    status: int,
-    changed: int,
-    out: [int],
+  status: int,
+  changed: int,
+  out: [int],
 }
 
 /// Updated symbol pool paired with the interned `SymId`.
@@ -265,147 +265,149 @@ da_gb(v: [bool], i: int, def: bool) -> bool = v[i] else #outOfBounds -> def;
 
 /// Appends byte slice `src[s..e]` onto `dst` in `O(e - s)`.
 da_push_slice(dst: [int], src: [int], s: int, e: int) -> [int] =
-    loop i {
-        initial acc = dst;
-        while i < e - s;
-        acc' = acc.push(da_gi(src, s + i, 32));
-    }.acc;
+  loop i {
+    initial .acc = dst;
+    while i < e - s;
+    acc' = acc.push(da_gi(src, s + i, 32));
+  }.acc;
 
 /// Appends all elements of `src` onto `dst` in `O(src.len)`.
 da_append(dst: [int], src: [int]) -> [int] =
-    loop i {
-        initial acc = dst;
-        while i < src.len;
-        acc' = acc.push(da_gi(src, i, 0));
-    }.acc;
+  loop i {
+    initial .acc = dst;
+    while i < src.len;
+    acc' = acc.push(da_gi(src, i, 0));
+  }.acc;
 
 /// Compares `s1[a1..b1]` and `s2[a2..b2]` for exact byte equality.
 da_slice_eq(s1: [int], a1: int, b1: int, s2: [int], a2: int, b2: int) -> bool =
-    if b1 - a1 != b2 - a2 {
-        false
-    } else {
-        loop i {
-            initial ok = true;
-            while i < b1 - a1 && ok;
-            ok' = da_gi(s1, a1 + i, -1) == da_gi(s2, a2 + i, -2);
-        }.ok
-    };
+  if b1 - a1 != b2 - a2 {
+    false
+  } else {
+    loop i {
+      initial .ok = true;
+      while i < b1 - a1 && ok;
+      ok' = da_gi(s1, a1 + i, -1) == da_gi(s2, a2 + i, -2);
+    }.ok
+  };
 
 /// Checks if `src[s..e]` equals ASCII byte vector `w`.
 da_eq_word(src: [int], s: int, e: int, w: [int]) -> bool =
-    da_slice_eq(src, s, e, w, 0, w.len);
+  da_slice_eq(src, s, e, w, 0, w.len);
 
 /// Computes a 30-bit FNV-style hash of `src[s..e]` in `O(e - s)`.
 da_hash_slice(src: [int], s: int, e: int) -> int =
-    loop i {
-        initial h = 2166136261;
-        while i < e - s;
-        local b = da_gi(src, s + i, 0);
-        h' = bitAnd(bitXor(h, b) * 16777619, 1073741823);
-    }.h;
+  loop i {
+    initial .h = 2166136261;
+    while i < e - s;
+    b = da_gi(src, s + i, 0);
+    h' = bitAnd(bitXor(h, b) * 16777619, 1073741823);
+  }.h;
 
 /// Creates an empty symbol interner with 64 initial open-addressing buckets.
 da_sym_pool_new() -> DaSymPool = DaSymPool(
-    starts: [], ends: [], hashes: [], is_primed: [],
-    base_syms: [], is_under: [], buckets: lds.fill_ints(64, -1),
+  starts: [], ends: [], hashes: [], is_primed: [],
+  base_syms: [], is_under: [], buckets: lds.fill_ints(64, -1),
 );
 
+/// Rehashes symbol interner [pool] into a power-of-two bucket table of size [new_cap].
 local da_sym_rehash(pool: DaSymPool, new_cap: int) -> DaSymPool = {
-    local mask = new_cap - 1;
-    local nb = loop i {
-        initial bks = lds.fill_ints(new_cap, -1);
-        while i < pool.starts.len;
-        local h = da_gi(pool.hashes, i, 0);
-        local slot = loop p {
-            initial idx = bitAnd(h, mask);
-            while p < new_cap && da_gi(bks, idx, -1) != -1;
-            idx' = bitAnd(idx + 1, mask);
-        }.idx;
-        bks' = bks.set(slot, i) else #outOfBounds -> bks;
-    }.bks;
-    pool with { buckets = nb }
+  mask = new_cap - 1;
+  nb = loop i {
+    initial .bks = lds.fill_ints(new_cap, -1);
+    while i < pool.starts.len;
+    h = da_gi(pool.hashes, i, 0);
+    slot = loop p {
+      initial .idx = bitAnd(h, mask);
+      while p < new_cap && da_gi(bks, idx, -1) != -1;
+      idx' = bitAnd(idx + 1, mask);
+    }.idx;
+    bks' = bks.set(slot, i) else #outOfBounds -> bks;
+  }.bks;
+  pool with { buckets = nb }
 };
 
+/// Interns raw byte slice `src[s..e]` into [pool] with precomputed [primed] and [base_id] metadata.
 local da_intern_raw(
-    pool: DaSymPool, src: [int], s: int, e: int, primed: bool, base_id: int,
+  pool: DaSymPool, src: [int], s: int, e: int, primed: bool, base_id: int,
 ) -> DaPoolSym = {
-    local p0 = if (pool.starts.len + 1) * 2 >= pool.buckets.len {
-        da_sym_rehash(pool, pool.buckets.len * 2)
+  p0 = if (pool.starts.len + 1) * 2 >= pool.buckets.len {
+    da_sym_rehash(pool, pool.buckets.len * 2)
+  } else {
+    pool
+  };
+  cap = p0.buckets.len;
+  mask = cap - 1;
+  h = da_hash_slice(src, s, e);
+  probe = loop step {
+    initial .idx = bitAnd(h, mask);
+    initial .found = -1;
+    initial .done = false;
+    while step < cap && !done;
+    cur = da_gi(p0.buckets, idx, -1);
+    if cur == -1 {
+      found' = -1; done' = true;
+    } else if da_gi(p0.hashes, cur, -1) == h
+      && da_slice_eq(src, da_gi(p0.starts, cur, 0), da_gi(p0.ends, cur, 0), src, s, e)
+    {
+      found' = cur; done' = true;
     } else {
-        pool
+      idx' = bitAnd(idx + 1, mask); found' = -1; done' = false;
     };
-    local cap = p0.buckets.len;
-    local mask = cap - 1;
-    local h = da_hash_slice(src, s, e);
-    local probe = loop step {
-        initial idx = bitAnd(h, mask);
-        initial found = -1;
-        initial done = false;
-        while step < cap && !done;
-        local cur = da_gi(p0.buckets, idx, -1);
-        if cur == -1 {
-            idx' = idx; found' = -1; done' = true;
-        } else if da_gi(p0.hashes, cur, -1) == h
-            && da_slice_eq(src, da_gi(p0.starts, cur, 0), da_gi(p0.ends, cur, 0), src, s, e)
-        {
-            idx' = idx; found' = cur; done' = true;
-        } else {
-            idx' = bitAnd(idx + 1, mask); found' = -1; done' = false;
-        };
+  };
+  if probe.found >= 0 {
+    DaPoolSym(pool: p0, sym: probe.found)
+  } else {
+    under = e > s && da_gi(src, s, 0) == 95;
+    sid = p0.starts.len;
+    b2 = p0.buckets.set(probe.idx, sid) else #outOfBounds -> p0.buckets;
+    p3 = p0 with {
+      starts = p0.starts.push(s),
+      ends = p0.ends.push(e),
+      hashes = p0.hashes.push(h),
+      is_primed = p0.is_primed.push(primed),
+      base_syms = p0.base_syms.push(if primed { base_id } else { sid }),
+      is_under = p0.is_under.push(under),
+      buckets = b2,
     };
-    if probe.found >= 0 {
-        DaPoolSym(pool: p0, sym: probe.found)
-    } else {
-        local under = e > s && da_gi(src, s, 0) == 95;
-        local sid = p0.starts.len;
-        local b2 = p0.buckets.set(probe.idx, sid) else #outOfBounds -> p0.buckets;
-        local p3 = p0 with {
-            starts = p0.starts.push(s),
-            ends = p0.ends.push(e),
-            hashes = p0.hashes.push(h),
-            is_primed = p0.is_primed.push(primed),
-            base_syms = p0.base_syms.push(if primed { base_id } else { sid }),
-            is_under = p0.is_under.push(under),
-            buckets = b2,
-        };
-        DaPoolSym(pool: p3, sym: sid)
-    }
+    DaPoolSym(pool: p3, sym: sid)
+  }
 };
 
 /// Interns `src[s..e]` in `O(1)` amortized time (strictly iterative), returning `DaPoolSym`.
 da_intern(pool: DaSymPool, src: [int], s: int, e: int) -> DaPoolSym = {
-    local primed = e > s + 1 && da_gi(src, e - 1, 0) == 39;
-    if primed {
-        local pre = da_intern_raw(pool, src, s, e - 1, false, -1);
-        da_intern_raw(pre.pool, src, s, e, true, pre.sym)
-    } else {
-        da_intern_raw(pool, src, s, e, false, -1)
-    }
+  primed = e > s + 1 && da_gi(src, e - 1, 0) == 39;
+  if primed {
+    pre = da_intern_raw(pool, src, s, e - 1, false, -1);
+    da_intern_raw(pre.pool, src, s, e, true, pre.sym)
+  } else {
+    da_intern_raw(pool, src, s, e, false, -1)
+  }
 };
 
 /// Creates an empty `DaAst` arena.
 da_ast_new() -> DaAst = DaAst(
-    tags: [], flags: [], a: [], b: [], c: [], d: [],
-    starts: [], ends: [], items: [], decls: [],
-    syms: da_sym_pool_new(), diags: [], diag_pos: [], err_count: 0,
+  tags: [], flags: [], a: [], b: [], c: [], d: [],
+  starts: [], ends: [], items: [], decls: [],
+  syms: da_sym_pool_new(), diags: [], diag_pos: [], err_count: 0,
 );
 
 /// Appends a diagnostic `(code, byte_pos)` onto `ast`, updating `err_count` for errors.
 da_ast_push_diag(ast: DaAst, code: int, pos: int) -> DaAst = ast with {
-    diags = ast.diags.push(code),
-    diag_pos = ast.diag_pos.push(pos),
-    err_count = if da_diag_is_warning(code) { ast.err_count } else { ast.err_count + 1 },
+  diags = ast.diags.push(code),
+  diag_pos = ast.diag_pos.push(pos),
+  err_count = if da_diag_is_warning(code) { ast.err_count } else { ast.err_count + 1 },
 };
 
 /// Pushes an AST node onto `ast`, returning `DaAstId`.
 da_ast_push_node(
-    ast: DaAst, tag: int, flags: int, a: int, b: int, c: int, d: int, s: int, e: int,
+  ast: DaAst, tag: int, flags: int, a: int, b: int, c: int, d: int, s: int, e: int,
 ) -> DaAstId = {
-    local id = ast.tags.len;
-    local na = ast with {
-        tags = ast.tags.push(tag), flags = ast.flags.push(flags),
-        a = ast.a.push(a), b = ast.b.push(b), c = ast.c.push(c), d = ast.d.push(d),
-        starts = ast.starts.push(s), ends = ast.ends.push(e),
-    };
-    DaAstId(ast: na, id: id)
+  id = ast.tags.len;
+  na = ast with {
+    tags = ast.tags.push(tag), flags = ast.flags.push(flags),
+    a = ast.a.push(a), b = ast.b.push(b), c = ast.c.push(c), d = ast.d.push(d),
+    starts = ast.starts.push(s), ends = ast.ends.push(e),
+  };
+  DaAstId(ast: na, id:)
 };

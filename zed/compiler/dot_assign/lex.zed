@@ -1,368 +1,474 @@
-// Self-hosted dot-assign lexer and lookahead helpers (`zed/compiler/dot_assign/lex.zed`),
-// supporting default-local / dot-exposed syntax, primed loop identifiers (`x'`),
-// contextual `then`, strings/atoms/annotations, and `O(1)` delimiter matching.
+//! Self-hosted dot-assign lexer and lookahead helpers (`zed/compiler/dot_assign/lex.zed`), supporting
+//! default-local / dot-exposed syntax, primed loop identifiers (`x'`), contextual `then`,
+//! strings/atoms/annotations, and `O(1)` delimiter matching.
 
 import libzed.core.ds as lds;
+
 import dot_assign.model.{
-    DaToks, da_eq_word, da_gi, da_tk_andand, da_tk_annot, da_tk_atom, da_tk_bad,
-    da_tk_bang, da_tk_colon, da_tk_coloncolon, da_tk_comma, da_tk_dot, da_tk_eof,
-    da_tk_eq, da_tk_eqeq, da_tk_ge, da_tk_gt, da_tk_ident, da_tk_int, da_tk_kw_break,
-    da_tk_kw_else, da_tk_kw_false, da_tk_kw_for, da_tk_kw_if, da_tk_kw_in,
-    da_tk_kw_initial, da_tk_kw_local, da_tk_kw_loop, da_tk_kw_match, da_tk_kw_return,
-    da_tk_kw_struct, da_tk_kw_true, da_tk_kw_until, da_tk_kw_while, da_tk_kw_with,
-    da_tk_larrow, da_tk_lbrace, da_tk_lbrack, da_tk_le, da_tk_lparen, da_tk_lt,
-    da_tk_minus, da_tk_neq, da_tk_oror, da_tk_par_and, da_tk_par_or, da_tk_plus,
-    da_tk_range_ex, da_tk_range_in, da_tk_rarrow, da_tk_rbrace, da_tk_rbrack,
-    da_tk_rparen, da_tk_semi, da_tk_slash, da_tk_star, da_tk_stardot, da_tk_str,
-    da_tk_wild,
+  DaToks,
+  da_eq_word,
+  da_gi,
+  da_tk_andand,
+  da_tk_annot,
+  da_tk_atom,
+  da_tk_bad,
+  da_tk_bang,
+  da_tk_colon,
+  da_tk_coloncolon,
+  da_tk_comma,
+  da_tk_dot,
+  da_tk_eof,
+  da_tk_eq,
+  da_tk_eqeq,
+  da_tk_ge,
+  da_tk_gt,
+  da_tk_ident,
+  da_tk_int,
+  da_tk_kw_break,
+  da_tk_kw_else,
+  da_tk_kw_false,
+  da_tk_kw_for,
+  da_tk_kw_if,
+  da_tk_kw_in,
+  da_tk_kw_initial,
+  da_tk_kw_local,
+  da_tk_kw_loop,
+  da_tk_kw_match,
+  da_tk_kw_return,
+  da_tk_kw_struct,
+  da_tk_kw_true,
+  da_tk_kw_until,
+  da_tk_kw_while,
+  da_tk_kw_with,
+  da_tk_larrow,
+  da_tk_lbrace,
+  da_tk_lbrack,
+  da_tk_le,
+  da_tk_lparen,
+  da_tk_lt,
+  da_tk_minus,
+  da_tk_neq,
+  da_tk_oror,
+  da_tk_par_and,
+  da_tk_par_or,
+  da_tk_plus,
+  da_tk_range_ex,
+  da_tk_range_in,
+  da_tk_rarrow,
+  da_tk_rbrace,
+  da_tk_rbrack,
+  da_tk_rparen,
+  da_tk_semi,
+  da_tk_slash,
+  da_tk_star,
+  da_tk_stardot,
+  da_tk_str,
+  da_tk_wild,
 };
 
+/// Returns `true` iff byte [b] is ASCII horizontal or vertical whitespace.
 local lex_is_ws(b: int) -> bool = b == 32 || b == 9 || b == 10 || b == 13;
+
+/// Returns `true` iff byte [b] is an ASCII decimal digit (`'0'..'9'`).
 local lex_is_dig(b: int) -> bool = b >= 48 && b <= 57;
-local lex_is_id0(b: int) -> bool = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95;
+
+/// Returns `true` iff byte [b] may start an identifier (`A-Z`, `a-z`, or `_`).
+local lex_is_id0(b: int) -> bool = b >= 65 && b <= 90 || b >= 97 && b <= 122 || b == 95;
+
+/// Returns `true` iff byte [b] may continue an identifier.
 local lex_is_id(b: int) -> bool = lex_is_id0(b) || lex_is_dig(b);
 
-local lex_kw_kind(src: [int], s: int, e: int) -> int =
-    if e - s == 1 && da_gi(src, s, 0) == 95 { da_tk_wild() }
-    else if da_eq_word(src, s, e, [108, 111, 99, 97, 108]) { da_tk_kw_local() }
-    else if da_eq_word(src, s, e, [105, 102]) { da_tk_kw_if() }
-    else if da_eq_word(src, s, e, [101, 108, 115, 101]) { da_tk_kw_else() }
-    else if da_eq_word(src, s, e, [105, 110, 105, 116, 105, 97, 108]) { da_tk_kw_initial() }
-    else if da_eq_word(src, s, e, [119, 104, 105, 108, 101]) { da_tk_kw_while() }
-    else if da_eq_word(src, s, e, [117, 110, 116, 105, 108]) { da_tk_kw_until() }
-    else if da_eq_word(src, s, e, [98, 114, 101, 97, 107]) { da_tk_kw_break() }
-    else if da_eq_word(src, s, e, [114, 101, 116, 117, 114, 110]) { da_tk_kw_return() }
-    else if da_eq_word(src, s, e, [108, 111, 111, 112]) { da_tk_kw_loop() }
-    else if da_eq_word(src, s, e, [102, 111, 114]) { da_tk_kw_for() }
-    else if da_eq_word(src, s, e, [105, 110]) { da_tk_kw_in() }
-    else if da_eq_word(src, s, e, [109, 97, 116, 99, 104]) { da_tk_kw_match() }
-    else if da_eq_word(src, s, e, [119, 105, 116, 104]) { da_tk_kw_with() }
-    else if da_eq_word(src, s, e, [115, 116, 114, 117, 99, 116]) { da_tk_kw_struct() }
-    else if da_eq_word(src, s, e, [116, 114, 117, 101]) { da_tk_kw_true() }
-    else if da_eq_word(src, s, e, [102, 97, 108, 115, 101]) { da_tk_kw_false() }
-    else { da_tk_ident() };
+/// Classifies identifier slice `src[s..e]` into a reserved keyword, wildcard `_`, or `ident` token kind.
+local lex_kw_kind(src: [int], s: int, e: int) -> int = if e - s == 1 && da_gi(src, s, 0) == 95 {
+  da_tk_wild()
+} else if da_eq_word(src, s, e, [108, 111, 99, 97, 108]) { da_tk_kw_local() } else if da_eq_word(
+  src,
+  s,
+  e,
+  [105, 102],
+) { da_tk_kw_if() } else if da_eq_word(src, s, e, [101, 108, 115, 101]) {
+  da_tk_kw_else()
+} else if da_eq_word(src, s, e, [105, 110, 105, 116, 105, 97, 108]) { da_tk_kw_initial() } else if da_eq_word(
+  src,
+  s,
+  e,
+  [119, 104, 105, 108, 101],
+) { da_tk_kw_while() } else if da_eq_word(src, s, e, [117, 110, 116, 105, 108]) {
+  da_tk_kw_until()
+} else if da_eq_word(src, s, e, [98, 114, 101, 97, 107]) { da_tk_kw_break() } else if da_eq_word(
+  src,
+  s,
+  e,
+  [114, 101, 116, 117, 114, 110],
+) { da_tk_kw_return() } else if da_eq_word(src, s, e, [108, 111, 111, 112]) {
+  da_tk_kw_loop()
+} else if da_eq_word(src, s, e, [102, 111, 114]) { da_tk_kw_for() } else if da_eq_word(
+  src,
+  s,
+  e,
+  [105, 110],
+) { da_tk_kw_in() } else if da_eq_word(src, s, e, [109, 97, 116, 99, 104]) {
+  da_tk_kw_match()
+} else if da_eq_word(src, s, e, [119, 105, 116, 104]) { da_tk_kw_with() } else if da_eq_word(
+  src,
+  s,
+  e,
+  [115, 116, 114, 117, 99, 116],
+) { da_tk_kw_struct() } else if da_eq_word(src, s, e, [116, 114, 117, 101]) {
+  da_tk_kw_true()
+} else if da_eq_word(src, s, e, [102, 97, 108, 115, 101]) { da_tk_kw_false() } else { da_tk_ident() };
 
-local lex_skip_block_comment(src: [int], p0: int) -> int =
-    loop step {
-        initial p = p0;
-        initial dep = 1;
-        while step <= src.len - p0 && p < src.len && dep > 0;
-        local b0 = da_gi(src, p, 0);
-        local b1 = da_gi(src, p + 1, 0);
-        if b0 == 47 && b1 == 42 { p' = p + 2; dep' = dep + 1; }
-        else if b0 == 42 && b1 == 47 { p' = p + 2; dep' = dep - 1; }
-        else { p' = p + 1; dep' = dep; };
-    }.p;
+/// Skips a nested `/* ... */` block comment starting immediately after `/*` at [p0].
+local lex_skip_block_comment(src: [int], p0: int) -> int = loop step {
+  initial .p = p0;
+  initial .dep = 1;
+  while step <= src.len - p0 && p < src.len && dep > 0;
+  b0 = da_gi(src, p, 0);
+  b1 = da_gi(src, p + 1, 0);
+  if b0 == 47 && b1 == 42 {
+    p' = p + 2;
+    dep' = dep + 1;
+  } else if b0 == 42 && b1 == 47 {
+    p' = p + 2;
+    dep' = dep - 1;
+  } else {
+    p' = p + 1;
+  };
+}.p;
 
-local lex_three(b0: int, b1: int, b2: int) -> int =
-    if b0 == 38 && b1 == 38 && b2 == 38 { da_tk_par_and() }
-    else if b0 == 124 && b1 == 124 && b2 == 124 { da_tk_par_or() }
-    else if b0 == 46 && b1 == 46 && b2 == 60 { da_tk_range_ex() }
-    else if b0 == 46 && b1 == 46 && b2 == 61 { da_tk_range_in() }
-    else { 0 };
+/// Matches a 3-byte operator (`&&&`, `|||`, `..<`, `..=`), returning `0` if unmatched.
+local lex_three(b0: int, b1: int, b2: int) -> int = if b0 == 38 && b1 == 38 && b2 == 38 {
+  da_tk_par_and()
+} else if b0 == 124 && b1 == 124 && b2 == 124 { da_tk_par_or() } else if b0 == 46 && b1 == 46 && b2 == 60 {
+  da_tk_range_ex()
+} else if b0 == 46 && b1 == 46 && b2 == 61 { da_tk_range_in() } else { 0 };
 
-local lex_two(b0: int, b1: int) -> int =
-    if b0 == 61 && b1 == 61 { da_tk_eqeq() }
-    else if b0 == 33 && b1 == 61 { da_tk_neq() }
-    else if b0 == 60 && b1 == 61 { da_tk_le() }
-    else if b0 == 62 && b1 == 61 { da_tk_ge() }
-    else if b0 == 60 && b1 == 45 { da_tk_larrow() }
-    else if b0 == 45 && b1 == 62 { da_tk_rarrow() }
-    else if b0 == 38 && b1 == 38 { da_tk_andand() }
-    else if b0 == 124 && b1 == 124 { da_tk_oror() }
-    else if b0 == 58 && b1 == 58 { da_tk_coloncolon() }
-    else if b0 == 42 && b1 == 46 { da_tk_stardot() }
-    else { 0 };
+/// Matches a 2-byte operator (`==`, `!=`, `<=`, `>=`, `<-`, `->`, `&&`, `||`, `::`, `*.`), or `0`.
+local lex_two(b0: int, b1: int) -> int = if b0 == 61 && b1 == 61 { da_tk_eqeq() } else if b0 == 33
+  && b1 == 61 { da_tk_neq() } else if b0 == 60 && b1 == 61 { da_tk_le() } else if b0 == 62 && b1 == 61 {
+  da_tk_ge()
+} else if b0 == 60 && b1 == 45 { da_tk_larrow() } else if b0 == 45 && b1 == 62 { da_tk_rarrow() } else if b0
+  == 38
+  && b1 == 38 { da_tk_andand() } else if b0 == 124 && b1 == 124 { da_tk_oror() } else if b0 == 58
+  && b1 == 58 { da_tk_coloncolon() } else if b0 == 42 && b1 == 46 { da_tk_stardot() } else { 0 };
 
+/// Matches a single-byte punctuation token or returns `da_tk_bad()`.
 local lex_one(b: int) -> int = match b {
-    40 -> da_tk_lparen(), 41 -> da_tk_rparen(),
-    123 -> da_tk_lbrace(), 125 -> da_tk_rbrace(),
-    91 -> da_tk_lbrack(), 93 -> da_tk_rbrack(),
-    46 -> da_tk_dot(), 44 -> da_tk_comma(),
-    58 -> da_tk_colon(), 59 -> da_tk_semi(),
-    61 -> da_tk_eq(), 60 -> da_tk_lt(), 62 -> da_tk_gt(),
-    43 -> da_tk_plus(), 45 -> da_tk_minus(),
-    42 -> da_tk_star(), 47 -> da_tk_slash(),
-    33 -> da_tk_bang(), _ -> da_tk_bad(),
+  40 -> da_tk_lparen(),
+  41 -> da_tk_rparen(),
+  123 -> da_tk_lbrace(),
+  125 -> da_tk_rbrace(),
+  91 -> da_tk_lbrack(),
+  93 -> da_tk_rbrack(),
+  46 -> da_tk_dot(),
+  44 -> da_tk_comma(),
+  58 -> da_tk_colon(),
+  59 -> da_tk_semi(),
+  61 -> da_tk_eq(),
+  60 -> da_tk_lt(),
+  62 -> da_tk_gt(),
+  43 -> da_tk_plus(),
+  45 -> da_tk_minus(),
+  42 -> da_tk_star(),
+  47 -> da_tk_slash(),
+  33 -> da_tk_bang(),
+  _ -> da_tk_bad(),
 };
+
+/// Scans a `//` line comment starting at [p] up to the terminating LF or EOF.
+local lex_scan_line_comment(src: [int], p: int) -> int {
+  n = src.len;
+  loop j {
+    initial .k = p + 2;
+    while j < n - p && k < n && da_gi(src, k, 10) != 10;
+    k' = k + 1;
+  }.k
+}
+
+/// Scans identifier continuation bytes starting at [start].
+local lex_scan_ident_end(src: [int], start: int) -> int {
+  n = src.len;
+  loop j {
+    initial .k = start;
+    while j < n - start + 1 && k < n && lex_is_id(da_gi(src, k, 0));
+    k' = k + 1;
+  }.k
+}
+
+/// Scans decimal integer literal digits and `_` separators starting at [p].
+local lex_scan_int_end(src: [int], p: int) -> int {
+  n = src.len;
+  loop j {
+    initial .k = p + 1;
+    while j < n - p && k < n && (lex_is_dig(da_gi(src, k, 0)) || da_gi(src, k, 0) == 95);
+    k' = k + 1;
+  }.k
+}
+
+/// Scans a double-quoted string literal starting at [p], returning `(closed, end_offset)`.
+local lex_scan_string(src: [int], p: int) -> { closed: bool, k: int } {
+  n = src.len;
+  loop j {
+    initial .k = p + 1;
+    initial .closed = false;
+    while j < n - p && k < n && !closed;
+    c = da_gi(src, k, 0);
+    if c == 92 {
+      k' = k + 2;
+      closed' = false;
+    } else if c == 34 {
+      k' = k + 1;
+      closed' = true;
+    } else {
+      k' = k + 1;
+      closed' = false;
+    };
+  }
+}
 
 /// Lexes UTF-8/ASCII byte vector `src` into a flat `DaToks` stream in `O(N)`.
-da_lex(src: [int]) -> DaToks = {
-    local n = src.len;
-    local lp = loop step {
-        initial p = 0;
-        initial ks: [int] = [];
-        initial ss: [int] = [];
-        initial es: [int] = [];
-        initial cs: [int] = [];
-        initial err = 0;
-        while step <= n + 1 && p < n;
-        local b0 = da_gi(src, p, 0);
-        local b1 = da_gi(src, p + 1, 0);
-        local b2 = da_gi(src, p + 2, 0);
-        local k3 = lex_three(b0, b1, b2);
-        local k2 = lex_two(b0, b1);
-        if lex_is_ws(b0) {
-            p' = p + 1; ks' = ks; ss' = ss; es' = es; cs' = cs; err' = err;
-        } else if b0 == 47 && b1 == 47 {
-            local q = loop j {
-                initial k = p + 2;
-                while j < n - p && k < n && da_gi(src, k, 10) != 10;
-                k' = k + 1;
-            }.k;
-            p' = q; ks' = ks; ss' = ss; es' = es; cs' = cs.push(p); err' = err;
-        } else if b0 == 47 && b1 == 42 {
-            p' = lex_skip_block_comment(src, p + 2);
-            ks' = ks; ss' = ss; es' = es; cs' = cs.push(p); err' = err;
-        } else if lex_is_id0(b0) {
-            local q0 = loop j {
-                initial k = p + 1;
-                while j < n - p && k < n && lex_is_id(da_gi(src, k, 0));
-                k' = k + 1;
-            }.k;
-            local q = if da_gi(src, q0, 0) == 39 { q0 + 1 } else { q0 };
-            local kw = lex_kw_kind(src, p, q);
-            p' = q; ks' = ks.push(kw); ss' = ss.push(p); es' = es.push(q);
-            cs' = cs; err' = err;
-        } else if lex_is_dig(b0) {
-            local q = loop j {
-                initial k = p + 1;
-                while j < n - p && k < n
-                    && (lex_is_dig(da_gi(src, k, 0)) || da_gi(src, k, 0) == 95);
-                k' = k + 1;
-            }.k;
-            p' = q; ks' = ks.push(da_tk_int()); ss' = ss.push(p); es' = es.push(q);
-            cs' = cs; err' = err;
-        } else if b0 == 34 {
-            local sr = loop j {
-                initial k = p + 1;
-                initial closed = false;
-                while j < n - p && k < n && !closed;
-                local c = da_gi(src, k, 0);
-                if c == 92 { k' = k + 2; closed' = false; }
-                else if c == 34 { k' = k + 1; closed' = true; }
-                else { k' = k + 1; closed' = false; };
-            };
-            p' = sr.k; ks' = ks.push(da_tk_str()); ss' = ss.push(p); es' = es.push(sr.k);
-            cs' = cs; err' = if sr.closed { err } else { err + 1 };
-        } else if (b0 == 35 || b0 == 64) && lex_is_id0(b1) {
-            local q = loop j {
-                initial k = p + 2;
-                while j < n - p && k < n && lex_is_id(da_gi(src, k, 0));
-                k' = k + 1;
-            }.k;
-            local tk = if b0 == 35 { da_tk_atom() } else { da_tk_annot() };
-            p' = q; ks' = ks.push(tk); ss' = ss.push(p); es' = es.push(q);
-            cs' = cs; err' = err;
-        } else if k3 != 0 {
-            p' = p + 3; ks' = ks.push(k3); ss' = ss.push(p); es' = es.push(p + 3);
-            cs' = cs; err' = err;
-        } else if k2 != 0 {
-            p' = p + 2; ks' = ks.push(k2); ss' = ss.push(p); es' = es.push(p + 2);
-            cs' = cs; err' = err;
-        } else {
-            local k1 = lex_one(b0);
-            p' = p + 1; ks' = ks.push(k1); ss' = ss.push(p); es' = es.push(p + 1);
-            cs' = cs; err' = if k1 == da_tk_bad() { err + 1 } else { err };
-        };
+da_lex(src: [int]) -> DaToks {
+  n = src.len;
+  lp = loop step {
+    initial .p = 0;
+    initial .ks: [int] = [];
+    initial .ss: [int] = [];
+    initial .es: [int] = [];
+    initial .cs: [int] = [];
+    initial .err = 0;
+    while step <= n + 1 && p < n;
+    b0 = da_gi(src, p, 0);
+    b1 = da_gi(src, p + 1, 0);
+    k3 = lex_three(b0, b1, da_gi(src, p + 2, 0));
+    k2 = lex_two(b0, b1);
+    if lex_is_ws(b0) {
+      p' = p + 1;
+    } else if b0 == 47 && b1 == 47 {
+      p' = lex_scan_line_comment(src, p);
+      cs' = cs.push(p);
+    } else if b0 == 47 && b1 == 42 {
+      p' = lex_skip_block_comment(src, p + 2);
+      cs' = cs.push(p);
+    } else if lex_is_id0(b0) {
+      q0 = lex_scan_ident_end(src, p + 1);
+      q = if da_gi(src, q0, 0) == 39 { q0 + 1 } else { q0 };
+      p' = q;
+      ks' = ks.push(lex_kw_kind(src, p, q));
+      ss' = ss.push(p);
+      es' = es.push(q);
+    } else if lex_is_dig(b0) {
+      q = lex_scan_int_end(src, p);
+      p' = q;
+      ks' = ks.push(da_tk_int());
+      ss' = ss.push(p);
+      es' = es.push(q);
+    } else if b0 == 34 {
+      sr = lex_scan_string(src, p);
+      p' = sr.k;
+      ks' = ks.push(da_tk_str());
+      ss' = ss.push(p);
+      es' = es.push(sr.k);
+      err' = if sr.closed { err } else { err + 1 };
+    } else if (b0 == 35 || b0 == 64) && lex_is_id0(b1) {
+      q = lex_scan_ident_end(src, p + 2);
+      p' = q;
+      ks' = ks.push(if b0 == 35 { da_tk_atom() } else { da_tk_annot() });
+      ss' = ss.push(p);
+      es' = es.push(q);
+    } else if k3 != 0 || k2 != 0 {
+      w = if k3 != 0 { 3 } else { 2 };
+      p' = p + w;
+      ks' = ks.push(if k3 != 0 { k3 } else { k2 });
+      ss' = ss.push(p);
+      es' = es.push(p + w);
+    } else {
+      k1 = lex_one(b0);
+      p' = p + 1;
+      ks' = ks.push(k1);
+      ss' = ss.push(p);
+      es' = es.push(p + 1);
+      err' = if k1 == da_tk_bad() { err + 1 } else { err };
     };
-    DaToks(
-        kinds: lp.ks.push(da_tk_eof()),
-        starts: lp.ss.push(n),
-        ends: lp.es.push(n),
-        cmts: lp.cs,
-        err_count: lp.err,
-    )
-};
+  };
+  DaToks(
+    kinds: lp.ks.push(da_tk_eof()),
+    starts: lp.ss.push(n),
+    ends: lp.es.push(n),
+    cmts: lp.cs,
+    err_count: lp.err,
+  )
+}
 
 /// Precomputes `O(1)` matching closer index for every `(`, `{`, `[` in `t` in `O(N)`.
-da_build_delim_map(t: DaToks) -> [int] = {
-    local n = t.kinds.len;
-    loop i {
-        initial pairs = lds.fill_ints(n, -1);
-        initial stk = lds.fill_ints(n, -1);
-        initial top = 0;
-        while i < n;
-        local k = da_gi(t.kinds, i, 0);
-        if k == da_tk_lparen() || k == da_tk_lbrace() || k == da_tk_lbrack() {
-            pairs' = pairs;
-            stk' = stk.set(top, i) else #outOfBounds -> stk;
-            top' = top + 1;
-        } else if (k == da_tk_rparen() || k == da_tk_rbrace() || k == da_tk_rbrack())
-            && top > 0
-        {
-            local open = da_gi(stk, top - 1, -1);
-            pairs' = pairs.set(open, i) else #outOfBounds -> pairs;
-            stk' = stk;
-            top' = top - 1;
-        } else {
-            pairs' = pairs; stk' = stk; top' = top;
-        };
-    }.pairs
-};
+da_build_delim_map(t: DaToks) -> [int] {
+  n = t.kinds.len;
+  loop i {
+    initial .pairs = lds.fill_ints(n, -1);
+    initial .stk = lds.fill_ints(n, -1);
+    initial .top = 0;
+    while i < n;
+    k = da_gi(t.kinds, i, 0);
+    if k == da_tk_lparen() || k == da_tk_lbrace() || k == da_tk_lbrack() {
+      stk' = stk.set(top, i) else #outOfBounds -> stk;
+      top' = top + 1;
+    } else if (k == da_tk_rparen() || k == da_tk_rbrace() || k == da_tk_rbrack()) && top > 0 {
+      open = da_gi(stk, top - 1, -1);
+      pairs' = pairs.set(open, i) else #outOfBounds -> pairs;
+      top' = top - 1;
+    };
+  }.pairs
+}
 
 /// Returns `true` iff token at `pos` is contextual identifier `then`.
-da_is_then_word(src: [int], t: DaToks, pos: int) -> bool =
-    da_gi(t.kinds, pos, 0) == da_tk_ident()
-        && da_eq_word(
-            src, da_gi(t.starts, pos, 0), da_gi(t.ends, pos, 0), [116, 104, 101, 110],
-        );
+da_is_then_word(src: [int], t: DaToks, pos: int) -> bool = da_gi(t.kinds, pos, 0) == da_tk_ident()
+  && da_eq_word(src, da_gi(t.starts, pos, 0), da_gi(t.ends, pos, 0), [116, 104, 101, 110]);
 
 /// Scans a type annotation after `:` looking for `=` before statement delimiters.
-da_scan_type_to_eq(t: DaToks, dm: [int], start: int) -> bool = {
-    local n = t.kinds.len;
-    loop step {
-        initial j = start;
-        initial res = -1;
-        while step <= n && j < n && res < 0;
-        local k = da_gi(t.kinds, j, 0);
-        if k == da_tk_lparen() || k == da_tk_lbrace() || k == da_tk_lbrack() {
-            local cl = da_gi(dm, j, -1);
-            if cl < 0 { j' = j + 1; res' = 0; } else { j' = cl + 1; res' = -1; };
-        } else if k == da_tk_eq() {
-            j' = j; res' = 1;
-        } else if k == da_tk_semi() || k == da_tk_rbrace() || k == da_tk_rparen()
-            || k == da_tk_rbrack() || k == da_tk_eof()
-        {
-            j' = j; res' = 0;
-        } else {
-            j' = j + 1; res' = -1;
-        };
-    }.res == 1
-};
+da_scan_type_to_eq(t: DaToks, dm: [int], start: int) -> bool {
+  n = t.kinds.len;
+  loop step {
+    initial .j = start;
+    initial .res = -1;
+    while step <= n && j < n && res < 0;
+    k = da_gi(t.kinds, j, 0);
+    if k == da_tk_lparen() || k == da_tk_lbrace() || k == da_tk_lbrack() {
+      cl = da_gi(dm, j, -1);
+      if cl < 0 {
+        j' = j + 1;
+        res' = 0;
+      } else {
+        j' = cl + 1;
+        res' = -1;
+      };
+    } else if k == da_tk_eq() {
+      res' = 1;
+    } else if k == da_tk_semi()
+      || k == da_tk_rbrace()
+      || k == da_tk_rparen()
+      || k == da_tk_rbrack()
+      || k == da_tk_eof() {
+      res' = 0;
+    } else {
+      j' = j + 1;
+      res' = -1;
+    };
+  }.res
+    == 1
+}
 
 /// `O(1)` check that `(` at `lparen` begins a 2+-element tuple destructuring (`a, ...`).
-da_has_tuple_comma(t: DaToks, lparen: int) -> bool = {
-    local p = if da_gi(t.kinds, lparen + 1, 0) == da_tk_dot() {
-        lparen + 2
-    } else {
-        lparen + 1
-    };
-    local pk = da_gi(t.kinds, p, 0);
-    if pk == da_tk_rparen() || pk == da_tk_eof() {
-        false
-    } else {
-        da_gi(t.kinds, p + 1, 0) == da_tk_comma()
-    }
-};
+da_has_tuple_comma(t: DaToks, lparen: int) -> bool {
+  p = if da_gi(t.kinds, lparen + 1, 0) == da_tk_dot() { lparen + 2 } else { lparen + 1 };
+  pk = da_gi(t.kinds, p, 0);
+  if pk == da_tk_rparen() || pk == da_tk_eof() { false } else { da_gi(t.kinds, p + 1, 0) == da_tk_comma() }
+}
 
 /// `O(1)` lookahead for `'.'? '(' BindTarget ',' ... ')' (':' Type)? '='`.
-da_looks_like_tuple_destruct(t: DaToks, dm: [int], pos: int) -> bool = {
-    local has_dot = da_gi(t.kinds, pos, 0) == da_tk_dot();
-    local lp = if has_dot { pos + 1 } else { pos };
-    if da_gi(t.kinds, lp, 0) != da_tk_lparen() || !da_has_tuple_comma(t, lp) {
-        false
-    } else if has_dot {
-        true
-    } else {
-        local cl = da_gi(dm, lp, -1);
-        if cl < 0 {
-            false
-        } else {
-            local nk = da_gi(t.kinds, cl + 1, 0);
-            nk == da_tk_eq() || (nk == da_tk_colon() && da_scan_type_to_eq(t, dm, cl + 2))
-        }
+da_looks_like_tuple_destruct(t: DaToks, dm: [int], pos: int) -> bool {
+  has_dot = da_gi(t.kinds, pos, 0) == da_tk_dot();
+  lp = if has_dot { pos + 1 } else { pos };
+  if da_gi(t.kinds, lp, 0) != da_tk_lparen() || !da_has_tuple_comma(t, lp) { false } else if has_dot {
+    true
+  } else {
+    cl = da_gi(dm, lp, -1);
+    if cl < 0 { false } else {
+      nk = da_gi(t.kinds, cl + 1, 0);
+      nk == da_tk_eq() || nk == da_tk_colon() && da_scan_type_to_eq(t, dm, cl + 2)
     }
-};
+  }
+}
 
 /// `O(1)` lookahead for `'.'? '{' ... '}' (':' Type)? '='`.
-da_looks_like_rec_destruct(t: DaToks, dm: [int], pos: int) -> bool = {
-    local has_dot = da_gi(t.kinds, pos, 0) == da_tk_dot();
-    local lb = if has_dot { pos + 1 } else { pos };
-    if da_gi(t.kinds, lb, 0) != da_tk_lbrace() {
-        false
-    } else if has_dot {
-        true
-    } else {
-        local cl = da_gi(dm, lb, -1);
-        if cl < 0 {
-            false
-        } else {
-            local nk = da_gi(t.kinds, cl + 1, 0);
-            nk == da_tk_eq() || (nk == da_tk_colon() && da_scan_type_to_eq(t, dm, cl + 2))
-        }
+da_looks_like_rec_destruct(t: DaToks, dm: [int], pos: int) -> bool {
+  has_dot = da_gi(t.kinds, pos, 0) == da_tk_dot();
+  lb = if has_dot { pos + 1 } else { pos };
+  if da_gi(t.kinds, lb, 0) != da_tk_lbrace() { false } else if has_dot { true } else {
+    cl = da_gi(dm, lb, -1);
+    if cl < 0 { false } else {
+      nk = da_gi(t.kinds, cl + 1, 0);
+      nk == da_tk_eq() || nk == da_tk_colon() && da_scan_type_to_eq(t, dm, cl + 2)
     }
-};
+  }
+}
 
 /// `O(1)`-per-bracket lookahead for `[.]name ('[' ... ']')+ '='`.
-da_looks_like_indexed_def(t: DaToks, dm: [int], pos: int) -> bool = {
-    local p0 = if da_gi(t.kinds, pos, 0) == da_tk_dot() { pos + 1 } else { pos };
-    if da_gi(t.kinds, p0, 0) != da_tk_ident()
-        || da_gi(t.kinds, p0 + 1, 0) != da_tk_lbrack()
-    {
-        false
-    } else {
-        local lp = loop step {
-            initial i = p0 + 1;
-            initial ok = true;
-            while step < 16 && ok && da_gi(t.kinds, i, 0) == da_tk_lbrack();
-            local cl = da_gi(dm, i, -1);
-            if cl < 0 { i' = i; ok' = false; } else { i' = cl + 1; ok' = true; };
-        };
-        lp.ok && da_gi(t.kinds, lp.i, 0) == da_tk_eq()
-    }
-};
+da_looks_like_indexed_def(t: DaToks, dm: [int], pos: int) -> bool {
+  p0 = if da_gi(t.kinds, pos, 0) == da_tk_dot() { pos + 1 } else { pos };
+  if da_gi(t.kinds, p0, 0) != da_tk_ident() || da_gi(t.kinds, p0 + 1, 0) != da_tk_lbrack() { false } else {
+    lp = loop step {
+      initial .i = p0 + 1;
+      initial .ok = true;
+      while step < 16 && ok && da_gi(t.kinds, i, 0) == da_tk_lbrack();
+      cl = da_gi(dm, i, -1);
+      if cl < 0 {
+        ok' = false;
+      } else {
+        i' = cl + 1;
+        ok' = true;
+      };
+    };
+    lp.ok && da_gi(t.kinds, lp.i, 0) == da_tk_eq()
+  }
+}
 
 /// `O(1)`-per-bracket lookahead for `target ('[' ... ']')* '<-'`.
-da_looks_like_push_from(t: DaToks, dm: [int], pos: int) -> bool =
-    if da_gi(t.kinds, pos, 0) != da_tk_ident() {
-        false
+da_looks_like_push_from(t: DaToks, dm: [int], pos: int) -> bool = if da_gi(t.kinds, pos, 0) != da_tk_ident() {
+  false
+} else {
+  p1 = loop step {
+    initial .i = pos + 1;
+    while step < 16 && da_gi(t.kinds, i, 0) == da_tk_dot() && da_gi(t.kinds, i + 1, 0) == da_tk_ident();
+    i' = i + 2;
+  }.i;
+  p2 = if da_gi(t.kinds, p1, 0) == da_tk_coloncolon() && da_gi(t.kinds, p1 + 1, 0) == da_tk_ident() {
+    p1 + 2
+  } else { p1 };
+  lp = loop step {
+    initial .i = p2;
+    initial .ok = true;
+    while step < 16 && ok && da_gi(t.kinds, i, 0) == da_tk_lbrack();
+    cl = da_gi(dm, i, -1);
+    if cl < 0 {
+      ok' = false;
     } else {
-        local p1 = loop step {
-            initial i = pos + 1;
-            while step < 16 && da_gi(t.kinds, i, 0) == da_tk_dot()
-                && da_gi(t.kinds, i + 1, 0) == da_tk_ident();
-            i' = i + 2;
-        }.i;
-        local p2 = if da_gi(t.kinds, p1, 0) == da_tk_coloncolon()
-            && da_gi(t.kinds, p1 + 1, 0) == da_tk_ident()
-        { p1 + 2 } else { p1 };
-        local lp = loop step {
-            initial i = p2;
-            initial ok = true;
-            while step < 16 && ok && da_gi(t.kinds, i, 0) == da_tk_lbrack();
-            local cl = da_gi(dm, i, -1);
-            if cl < 0 { i' = i; ok' = false; } else { i' = cl + 1; ok' = true; };
-        };
-        lp.ok && da_gi(t.kinds, lp.i, 0) == da_tk_larrow()
+      i' = cl + 1;
+      ok' = true;
     };
+  };
+  lp.ok && da_gi(t.kinds, lp.i, 0) == da_tk_larrow()
+};
 
 /// `O(1)` lookahead for `[.]ack = target <- value;`.
-da_looks_like_ack_push(t: DaToks, dm: [int], pos: int) -> bool = {
-    local p0 = if da_gi(t.kinds, pos, 0) == da_tk_dot() { pos + 1 } else { pos };
-    da_gi(t.kinds, p0, 0) == da_tk_ident()
-        && da_gi(t.kinds, p0 + 1, 0) == da_tk_eq()
-        && da_looks_like_push_from(t, dm, p0 + 2)
-};
+da_looks_like_ack_push(t: DaToks, dm: [int], pos: int) -> bool {
+  p0 = if da_gi(t.kinds, pos, 0) == da_tk_dot() { pos + 1 } else { pos };
+  da_gi(t.kinds, p0, 0) == da_tk_ident()
+    && da_gi(t.kinds, p0 + 1, 0) == da_tk_eq()
+    && da_looks_like_push_from(t, dm, p0 + 2)
+}
 
 /// Lookahead for `[.]t1 (, [.]t2)* (':' Type)? '='` plain binding.
-da_looks_like_plain_bind(t: DaToks, dm: [int], pos: int) -> bool = {
-    local p0 = if da_gi(t.kinds, pos, 0) == da_tk_dot() { pos + 1 } else { pos };
-    local k0 = da_gi(t.kinds, p0, 0);
-    if k0 != da_tk_ident() && k0 != da_tk_wild() {
-        false
-    } else {
-        local k1 = da_gi(t.kinds, p0 + 1, 0);
-        if k1 == da_tk_eq() {
-            true
-        } else if k1 == da_tk_colon() {
-            da_scan_type_to_eq(t, dm, p0 + 2)
-        } else if k1 == da_tk_comma() {
-            local lp = loop step {
-                initial i = p0 + 1;
-                initial ok = true;
-                while step < 64 && ok && da_gi(t.kinds, i, 0) == da_tk_comma();
-                local j = if da_gi(t.kinds, i + 1, 0) == da_tk_dot() { i + 2 } else { i + 1 };
-                local kj = da_gi(t.kinds, j, 0);
-                if kj == da_tk_ident() || kj == da_tk_wild() {
-                    i' = j + 1; ok' = true;
-                } else {
-                    i' = j; ok' = false;
-                };
-            };
-            lp.ok && da_gi(t.kinds, lp.i, 0) == da_tk_eq()
+da_looks_like_plain_bind(t: DaToks, dm: [int], pos: int) -> bool {
+  p0 = if da_gi(t.kinds, pos, 0) == da_tk_dot() { pos + 1 } else { pos };
+  k0 = da_gi(t.kinds, p0, 0);
+  if k0 != da_tk_ident() && k0 != da_tk_wild() { false } else {
+    k1 = da_gi(t.kinds, p0 + 1, 0);
+    if k1 == da_tk_eq() { true } else if k1 == da_tk_colon() { da_scan_type_to_eq(t, dm, p0 + 2) } else if k1
+      == da_tk_comma() {
+      lp = loop step {
+        initial .i = p0 + 1;
+        initial .ok = true;
+        while step < 64 && ok && da_gi(t.kinds, i, 0) == da_tk_comma();
+        j = if da_gi(t.kinds, i + 1, 0) == da_tk_dot() { i + 2 } else { i + 1 };
+        kj = da_gi(t.kinds, j, 0);
+        if kj == da_tk_ident() || kj == da_tk_wild() {
+          i' = j + 1;
+          ok' = true;
         } else {
-            false
-        }
-    }
-};
+          i' = j;
+          ok' = false;
+        };
+      };
+      lp.ok && da_gi(t.kinds, lp.i, 0) == da_tk_eq()
+    } else { false }
+  }
+}

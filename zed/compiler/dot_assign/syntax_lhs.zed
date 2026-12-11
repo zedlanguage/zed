@@ -1,27 +1,42 @@
-// Non-recursive LHS binding, tuple/record destructuring, `initial` target, and
-// type-skip helpers (`zed/compiler/dot_assign/syntax_lhs.zed`) shared by `syntax.zed`.
+//! Non-recursive LHS binding, tuple/record destructuring, `initial` target, and type-skip helpers
+//! (`zed/compiler/dot_assign/syntax_lhs.zed`) shared by `syntax.zed`.
 
 import dot_assign.model.{
-    DaAst, DaAstId, DaLhsAtom, DaToks, da_ast_push_diag, da_diag_dot_on_state_update,
-    da_diag_dot_wildcard, da_diag_empty_dot, da_diag_redundant_dot, da_diag_syntax,
-    da_diag_top_level_dot, da_gb, da_gi, da_intern, da_tk_annot, da_tk_colon, da_tk_comma,
-    da_tk_dot, da_tk_eof, da_tk_eq, da_tk_ident, da_tk_lbrace, da_tk_lbrack, da_tk_lparen,
-    da_tk_rbrace, da_tk_rparen, da_tk_semi, da_tk_wild,
+  DaAst,
+  DaAstId,
+  DaLhsAtom,
+  DaToks,
+  da_ast_push_diag,
+  da_diag_dot_on_state_update,
+  da_diag_dot_wildcard,
+  da_diag_empty_dot,
+  da_diag_redundant_dot,
+  da_diag_syntax,
+  da_diag_top_level_dot,
+  da_gb,
+  da_gi,
+  da_intern,
+  da_tk_annot,
+  da_tk_colon,
+  da_tk_comma,
+  da_tk_dot,
+  da_tk_eof,
+  da_tk_eq,
+  da_tk_ident,
+  da_tk_lbrace,
+  da_tk_lbrack,
+  da_tk_lparen,
+  da_tk_rbrace,
+  da_tk_rparen,
+  da_tk_semi,
+  da_tk_wild,
 };
 
 /// Result of skipping a type annotation after `:` or `->`.
 struct TypeSkipRes { pos: int, ts: int, te: int }
 
 /// Result of parsing a plain, tuple, record, or `initial` LHS target list.
-struct LhsRes {
-    ast: DaAst,
-    pos: int,
-    td: [int],
-    cnt: int,
-    shape: int,
-    whole_exp: bool,
-    s0: int,
-}
+struct LhsRes { ast: DaAst, pos: int, td: [int], cnt: int, shape: int, whole_exp: bool, s0: int }
 
 /// Token kind at `p` in `t`.
 lhs_kind(t: DaToks, p: int) -> int = da_gi(t.kinds, p, 0);
@@ -33,214 +48,247 @@ lhs_start(t: DaToks, p: int) -> int = da_gi(t.starts, p, 0);
 lhs_end(t: DaToks, p: int) -> int = da_gi(t.ends, p, 0);
 
 /// Interns the token slice at `p` into `ast.syms`.
-lhs_intern(src: [int], t: DaToks, ast: DaAst, p: int) -> DaAstId = {
-    local r = da_intern(ast.syms, src, lhs_start(t, p), lhs_end(t, p));
-    DaAstId(ast: ast with { syms = r.pool }, id: r.sym)
-};
+lhs_intern(src: [int], t: DaToks, ast: DaAst, p: int) -> DaAstId {
+  r = da_intern(ast.syms, src, lhs_start(t, p), lhs_end(t, p));
+  DaAstId(ast: ast with { syms = r.pool }, id: r.sym)
+}
 
 /// Skips a chain of `@annot` / `@annot(...)` prefixes in `O(annots)` using `dm`.
-lhs_skip_annots(t: DaToks, dm: [int], p0: int) -> int =
-    loop step {
-        initial j = p0;
-        while step < 32 && lhs_kind(t, j) == da_tk_annot();
-        if lhs_kind(t, j + 1) == da_tk_lparen() {
-            local cl = da_gi(dm, j + 1, -1);
-            j' = if cl >= 0 { cl + 1 } else { j + 1 };
-        } else { j' = j + 1; };
-    }.j;
+lhs_skip_annots(t: DaToks, dm: [int], p0: int) -> int = loop step {
+  initial .j = p0;
+  while step < 32 && lhs_kind(t, j) == da_tk_annot();
+  if lhs_kind(t, j + 1) == da_tk_lparen() {
+    cl = da_gi(dm, j + 1, -1);
+    j' = if cl >= 0 { cl + 1 } else { j + 1 };
+  } else {
+    j' = j + 1;
+  };
+}.j;
 
 /// Skips a type expression starting at `p0` using `O(1)` delimiter jumps `dm`.
-lhs_skip_type(t: DaToks, dm: [int], p0: int) -> TypeSkipRes = {
-    local ts = lhs_start(t, p0);
-    local end_p = loop step {
-        initial j = p0;
-        initial done = false;
-        while step < t.kinds.len && !done;
-        local k = lhs_kind(t, j);
-        if k == da_tk_lparen() || k == da_tk_lbrace() || k == da_tk_lbrack() {
-            local cl = da_gi(dm, j, -1);
-            if cl < 0 { j' = j + 1; done' = true; } else { j' = cl + 1; done' = false; };
-        } else if k == da_tk_eq() || k == da_tk_comma() || k == da_tk_rparen()
-            || k == da_tk_rbrace() || k == da_tk_semi() || k == da_tk_eof()
-        {
-            j' = j; done' = true;
-        } else {
-            j' = j + 1; done' = false;
-        };
-    }.j;
-    local te = if end_p > p0 { lhs_end(t, end_p - 1) } else { ts };
-    TypeSkipRes(pos: end_p, ts: ts, te: te)
-};
+lhs_skip_type(t: DaToks, dm: [int], p0: int) -> TypeSkipRes {
+  ts = lhs_start(t, p0);
+  end_p = loop step {
+    initial .j = p0;
+    initial .done = false;
+    while step < t.kinds.len && !done;
+    k = lhs_kind(t, j);
+    if k == da_tk_lparen() || k == da_tk_lbrace() || k == da_tk_lbrack() {
+      cl = da_gi(dm, j, -1);
+      if cl < 0 {
+        j' = j + 1;
+        done' = true;
+      } else {
+        j' = cl + 1;
+        done' = false;
+      };
+    } else if k == da_tk_eq()
+      || k == da_tk_comma()
+      || k == da_tk_rparen()
+      || k == da_tk_rbrace()
+      || k == da_tk_semi()
+      || k == da_tk_eof() {
+      done' = true;
+    } else {
+      j' = j + 1;
+      done' = false;
+    };
+  }.j;
+  te = if end_p > p0 { lhs_end(t, end_p - 1) } else { ts };
+  TypeSkipRes(pos: end_p, ts:, te:)
+}
 
 /// Returns `true` iff `{` at `lb` starts an empty or `field: expr` record display.
-lhs_looks_like_rec_lit(t: DaToks, dm: [int], lb: int) -> bool = {
-    local cl = da_gi(dm, lb, -1);
-    if lhs_kind(t, lb) != da_tk_lbrace() || cl < 0 {
-        false
-    } else if cl == lb + 1 {
-        true
-    } else {
-        lhs_kind(t, lb + 1) == da_tk_ident() && lhs_kind(t, lb + 2) == da_tk_colon()
-    }
-};
+lhs_looks_like_rec_lit(t: DaToks, dm: [int], lb: int) -> bool {
+  cl = da_gi(dm, lb, -1);
+  if lhs_kind(t, lb) != da_tk_lbrace() || cl < 0 { false } else if cl == lb + 1 { true } else {
+    lhs_kind(t, lb + 1) == da_tk_ident() && lhs_kind(t, lb + 2) == da_tk_colon()
+  }
+}
 
 /// Binary operator Pratt precedence table (`-1` if not binary).
 lhs_bin_prec(k: int) -> int = match k {
-    56 -> 2, 58 -> 2, 55 -> 4, 57 -> 4,
-    44 -> 6, 45 -> 6, 46 -> 8, 47 -> 8, 48 -> 8, 49 -> 8,
-    60 -> 10, 61 -> 10, 50 -> 14, 51 -> 14, 52 -> 16, 53 -> 16, _ -> -1,
+  56 -> 2,
+  58 -> 2,
+  55 -> 4,
+  57 -> 4,
+  44 -> 6,
+  45 -> 6,
+  46 -> 8,
+  47 -> 8,
+  48 -> 8,
+  49 -> 8,
+  60 -> 10,
+  61 -> 10,
+  50 -> 14,
+  51 -> 14,
+  52 -> 16,
+  53 -> 16,
+  _ -> -1,
 };
 
 /// Parses one bind target (`[.]IDENT | [.]_`), enforcing top-level/wildcard/primed rules.
 lhs_one_target(
-    src: [int], t: DaToks, ast: DaAst, pos: int,
-    has_dot: bool, outer_dot: bool, top: bool,
-) -> DaLhsAtom = {
-    local k = lhs_kind(t, pos);
-    local s = lhs_start(t, pos);
-    if k == da_tk_ident() {
-        local it = lhs_intern(src, t, ast, pos);
-        local a1 = if top && has_dot {
-            da_ast_push_diag(it.ast, da_diag_top_level_dot(), s)
-        } else if !top && outer_dot && has_dot {
-            da_ast_push_diag(it.ast, da_diag_redundant_dot(), s)
-        } else if !top && has_dot && da_gb(it.ast.syms.is_primed, it.id, false) {
-            da_ast_push_diag(it.ast, da_diag_dot_on_state_update(), s)
-        } else {
-            it.ast
-        };
-        local exp = if top { 0 } else if outer_dot || has_dot { 1 } else { 0 };
-        DaLhsAtom(ast: a1, pos: pos + 1, sym: it.id, exp: exp)
-    } else if k == da_tk_wild() {
-        local dcode = if top { da_diag_top_level_dot() } else { da_diag_dot_wildcard() };
-        local a1 = if has_dot { da_ast_push_diag(ast, dcode, s) } else { ast };
-        DaLhsAtom(ast: a1, pos: pos + 1, sym: -1, exp: 0)
-    } else {
-        DaLhsAtom(ast: da_ast_push_diag(ast, da_diag_syntax(), s), pos: pos + 1, sym: -1, exp: 0)
-    }
-};
+  src: [int],
+  t: DaToks,
+  ast: DaAst,
+  pos: int,
+  has_dot: bool,
+  outer_dot: bool,
+  top: bool,
+) -> DaLhsAtom {
+  k = lhs_kind(t, pos);
+  s = lhs_start(t, pos);
+  if k == da_tk_ident() {
+    it = lhs_intern(src, t, ast, pos);
+    a1 = if top && has_dot { da_ast_push_diag(it.ast, da_diag_top_level_dot(), s) } else if !top
+      && outer_dot
+      && has_dot { da_ast_push_diag(it.ast, da_diag_redundant_dot(), s) } else if !top
+      && has_dot
+      && da_gb(it.ast.syms.is_primed, it.id, false) {
+      da_ast_push_diag(it.ast, da_diag_dot_on_state_update(), s)
+    } else { it.ast };
+    exp = if top { 0 } else if outer_dot || has_dot { 1 } else { 0 };
+    DaLhsAtom(ast: a1, pos: pos + 1, sym: it.id, exp:)
+  } else if k == da_tk_wild() {
+    dcode = if top { da_diag_top_level_dot() } else { da_diag_dot_wildcard() };
+    a1 = if has_dot { da_ast_push_diag(ast, dcode, s) } else { ast };
+    DaLhsAtom(ast: a1, pos: pos + 1, sym: -1, exp: 0)
+  } else { DaLhsAtom(ast: da_ast_push_diag(ast, da_diag_syntax(), s), pos: pos + 1, sym: -1, exp: 0) }
+}
 
 /// Parses tuple destructuring LHS `[.](t1, t2, ...)`.
-lhs_parse_tuple(src: [int], t: DaToks, ast: DaAst, pos: int, top: bool) -> LhsRes = {
-    local s0 = lhs_start(t, pos);
-    local outer_dot = lhs_kind(t, pos) == da_tk_dot();
-    local p0 = if outer_dot { pos + 2 } else { pos + 1 };
-    local lp = loop step {
-        initial p = p0;
-        initial a0 = ast;
-        initial td: [int] = [];
-        initial cnt = 0;
-        initial any_exp = false;
-        initial done = false;
-        while step < t.kinds.len && !done;
-        local k = lhs_kind(t, p);
-        if k == da_tk_rparen() || k == da_tk_eof() {
-            p' = if k == da_tk_rparen() { p + 1 } else { p };
-            a0' = a0; td' = td; cnt' = cnt; any_exp' = any_exp; done' = true;
-        } else {
-            local idot = k == da_tk_dot();
-            local np = if idot { p + 1 } else { p };
-            local tr = lhs_one_target(src, t, a0, np, idot, outer_dot, top);
-            local sep = lhs_kind(t, tr.pos) == da_tk_comma();
-            p' = if sep { tr.pos + 1 } else { tr.pos };
-            a0' = tr.ast; td' = td.push(-1).push(tr.sym).push(tr.exp);
-            cnt' = cnt + 1; any_exp' = any_exp || tr.exp != 0; done' = false;
-        };
+lhs_parse_tuple(src: [int], t: DaToks, ast: DaAst, pos: int, top: bool) -> LhsRes {
+  s0 = lhs_start(t, pos);
+  outer_dot = lhs_kind(t, pos) == da_tk_dot();
+  p0 = if outer_dot { pos + 2 } else { pos + 1 };
+  lp = loop step {
+    initial .p = p0;
+    initial .a0 = ast;
+    initial .td: [int] = [];
+    initial .cnt = 0;
+    initial .any_exp = false;
+    initial .done = false;
+    while step < t.kinds.len && !done;
+    k = lhs_kind(t, p);
+    if k == da_tk_rparen() || k == da_tk_eof() {
+      p' = if k == da_tk_rparen() { p + 1 } else { p };
+      done' = true;
+    } else {
+      idot = k == da_tk_dot();
+      np = if idot { p + 1 } else { p };
+      tr = lhs_one_target(src, t, a0, np, idot, outer_dot, top);
+      sep = lhs_kind(t, tr.pos) == da_tk_comma();
+      p' = if sep { tr.pos + 1 } else { tr.pos };
+      a0' = tr.ast;
+      td' = td.push(-1).push(tr.sym).push(tr.exp);
+      cnt' = cnt + 1;
+      any_exp' = any_exp || tr.exp != 0;
+      done' = false;
     };
-    local a1 = if outer_dot && !lp.any_exp {
-        da_ast_push_diag(lp.a0, da_diag_empty_dot(), s0)
-    } else { lp.a0 };
-    LhsRes(ast: a1, pos: lp.p, td: lp.td, cnt: lp.cnt, shape: 1, whole_exp: outer_dot, s0: s0)
-};
+  };
+  a1 = if outer_dot && !lp.any_exp { da_ast_push_diag(lp.a0, da_diag_empty_dot(), s0) } else { lp.a0 };
+  LhsRes(ast: a1, pos: lp.p, td: lp.td, cnt: lp.cnt, shape: 1, whole_exp: outer_dot, s0:)
+}
 
 /// Parses record destructuring LHS `[.]{ a, .b, c: .x }`.
-lhs_parse_rec(src: [int], t: DaToks, ast: DaAst, pos: int, top: bool) -> LhsRes = {
-    local s0 = lhs_start(t, pos);
-    local outer_dot = lhs_kind(t, pos) == da_tk_dot();
-    local p0 = if outer_dot { pos + 2 } else { pos + 1 };
-    local lp = loop step {
-        initial p = p0;
-        initial a0 = ast;
-        initial td: [int] = [];
-        initial cnt = 0;
-        initial any_exp = false;
-        initial done = false;
-        while step < t.kinds.len && !done;
-        local k = lhs_kind(t, p);
-        if k == da_tk_rbrace() || k == da_tk_eof() {
-            p' = if k == da_tk_rbrace() { p + 1 } else { p };
-            a0' = a0; td' = td; cnt' = cnt; any_exp' = any_exp; done' = true;
-        } else {
-            local idot = k == da_tk_dot();
-            local fp = if idot { p + 1 } else { p };
-            if lhs_kind(t, fp + 1) == da_tk_colon() {
-                local fit = lhs_intern(src, t, a0, fp);
-                local a_f = if idot {
-                    local dc = if top { da_diag_top_level_dot() } else { da_diag_syntax() };
-                    da_ast_push_diag(fit.ast, dc, lhs_start(t, p))
-                } else { fit.ast };
-                local rdot = lhs_kind(t, fp + 2) == da_tk_dot();
-                local np = if rdot { fp + 3 } else { fp + 2 };
-                local tr = lhs_one_target(src, t, a_f, np, rdot, outer_dot, top);
-                local sep = lhs_kind(t, tr.pos) == da_tk_comma();
-                p' = if sep { tr.pos + 1 } else { tr.pos };
-                a0' = tr.ast; td' = td.push(fit.id).push(tr.sym).push(tr.exp + 2);
-                cnt' = cnt + 1; any_exp' = any_exp || tr.exp != 0; done' = false;
-            } else {
-                local tr = lhs_one_target(src, t, a0, fp, idot, outer_dot, top);
-                local sep = lhs_kind(t, tr.pos) == da_tk_comma();
-                p' = if sep { tr.pos + 1 } else { tr.pos };
-                a0' = tr.ast; td' = td.push(tr.sym).push(tr.sym).push(tr.exp);
-                cnt' = cnt + 1; any_exp' = any_exp || tr.exp != 0; done' = false;
-            };
-        };
+lhs_parse_rec(src: [int], t: DaToks, ast: DaAst, pos: int, top: bool) -> LhsRes {
+  s0 = lhs_start(t, pos);
+  outer_dot = lhs_kind(t, pos) == da_tk_dot();
+  p0 = if outer_dot { pos + 2 } else { pos + 1 };
+  lp = loop step {
+    initial .p = p0;
+    initial .a0 = ast;
+    initial .td: [int] = [];
+    initial .cnt = 0;
+    initial .any_exp = false;
+    initial .done = false;
+    while step < t.kinds.len && !done;
+    k = lhs_kind(t, p);
+    if k == da_tk_rbrace() || k == da_tk_eof() {
+      p' = if k == da_tk_rbrace() { p + 1 } else { p };
+      done' = true;
+    } else {
+      idot = k == da_tk_dot();
+      fp = if idot { p + 1 } else { p };
+      if lhs_kind(t, fp + 1) == da_tk_colon() {
+        fit = lhs_intern(src, t, a0, fp);
+        a_f = if idot {
+          dc = if top { da_diag_top_level_dot() } else { da_diag_syntax() };
+          da_ast_push_diag(fit.ast, dc, lhs_start(t, p))
+        } else { fit.ast };
+        rdot = lhs_kind(t, fp + 2) == da_tk_dot();
+        np = if rdot { fp + 3 } else { fp + 2 };
+        tr = lhs_one_target(src, t, a_f, np, rdot, outer_dot, top);
+        sep = lhs_kind(t, tr.pos) == da_tk_comma();
+        p' = if sep { tr.pos + 1 } else { tr.pos };
+        a0' = tr.ast;
+        td' = td.push(fit.id).push(tr.sym).push(tr.exp + 2);
+        cnt' = cnt + 1;
+        any_exp' = any_exp || tr.exp != 0;
+        done' = false;
+      } else {
+        tr = lhs_one_target(src, t, a0, fp, idot, outer_dot, top);
+        sep = lhs_kind(t, tr.pos) == da_tk_comma();
+        p' = if sep { tr.pos + 1 } else { tr.pos };
+        a0' = tr.ast;
+        td' = td.push(tr.sym).push(tr.sym).push(tr.exp);
+        cnt' = cnt + 1;
+        any_exp' = any_exp || tr.exp != 0;
+        done' = false;
+      };
     };
-    local a1 = if outer_dot && !lp.any_exp {
-        da_ast_push_diag(lp.a0, da_diag_empty_dot(), s0)
-    } else { lp.a0 };
-    LhsRes(ast: a1, pos: lp.p, td: lp.td, cnt: lp.cnt, shape: 2, whole_exp: outer_dot, s0: s0)
-};
+  };
+  a1 = if outer_dot && !lp.any_exp { da_ast_push_diag(lp.a0, da_diag_empty_dot(), s0) } else { lp.a0 };
+  LhsRes(ast: a1, pos: lp.p, td: lp.td, cnt: lp.cnt, shape: 2, whole_exp: outer_dot, s0:)
+}
 
 /// Parses plain comma-separated LHS `[.]a, [.]b`.
-lhs_parse_plain(src: [int], t: DaToks, ast: DaAst, pos: int, top: bool) -> LhsRes = {
-    local s0 = lhs_start(t, pos);
-    local lp = loop step {
-        initial p = pos;
-        initial a0 = ast;
-        initial td: [int] = [];
-        initial cnt = 0;
-        initial done = false;
-        while step < 64 && !done;
-        local idot = lhs_kind(t, p) == da_tk_dot();
-        local np = if idot { p + 1 } else { p };
-        local tr = lhs_one_target(src, t, a0, np, idot, false, top);
-        local sep = lhs_kind(t, tr.pos) == da_tk_comma();
-        p' = if sep { tr.pos + 1 } else { tr.pos };
-        a0' = tr.ast; td' = td.push(-1).push(tr.sym).push(tr.exp); cnt' = cnt + 1; done' = !sep;
-    };
-    LhsRes(ast: lp.a0, pos: lp.p, td: lp.td, cnt: lp.cnt, shape: 0, whole_exp: false, s0: s0)
-};
+lhs_parse_plain(src: [int], t: DaToks, ast: DaAst, pos: int, top: bool) -> LhsRes {
+  s0 = lhs_start(t, pos);
+  lp = loop step {
+    initial .p = pos;
+    initial .a0 = ast;
+    initial .td: [int] = [];
+    initial .cnt = 0;
+    initial .done = false;
+    while step < 64 && !done;
+    idot = lhs_kind(t, p) == da_tk_dot();
+    np = if idot { p + 1 } else { p };
+    tr = lhs_one_target(src, t, a0, np, idot, false, top);
+    sep = lhs_kind(t, tr.pos) == da_tk_comma();
+    p' = if sep { tr.pos + 1 } else { tr.pos };
+    a0' = tr.ast;
+    td' = td.push(-1).push(tr.sym).push(tr.exp);
+    cnt' = cnt + 1;
+    done' = !sep;
+  };
+  LhsRes(ast: lp.a0, pos: lp.p, td: lp.td, cnt: lp.cnt, shape: 0, whole_exp: false, s0:)
+}
 
 /// Parses `initial` target list (`initial .x`, `initial .a, b`, `initial .arr[k]`).
-lhs_parse_initial(src: [int], t: DaToks, dm: [int], ast: DaAst, pos: int) -> LhsRes = {
-    local s0 = lhs_start(t, pos);
-    local lp = loop step {
-        initial p = pos + 1;
-        initial a0 = ast;
-        initial td: [int] = [];
-        initial cnt = 0;
-        initial done = false;
-        while step < 32 && !done;
-        local idot = lhs_kind(t, p) == da_tk_dot();
-        local np = if idot { p + 1 } else { p };
-        local tr = lhs_one_target(src, t, a0, np, idot, false, false);
-        local p1 = if lhs_kind(t, tr.pos) == da_tk_lbrack() {
-            local cl = da_gi(dm, tr.pos, -1);
-            if cl >= 0 { cl + 1 } else { tr.pos }
-        } else { tr.pos };
-        local sep = lhs_kind(t, p1) == da_tk_comma();
-        p' = if sep { p1 + 1 } else { p1 };
-        a0' = tr.ast; td' = td.push(-1).push(tr.sym).push(tr.exp); cnt' = cnt + 1; done' = !sep;
-    };
-    LhsRes(ast: lp.a0, pos: lp.p, td: lp.td, cnt: lp.cnt, shape: 0, whole_exp: false, s0: s0)
-};
+lhs_parse_initial(src: [int], t: DaToks, dm: [int], ast: DaAst, pos: int) -> LhsRes {
+  s0 = lhs_start(t, pos);
+  lp = loop step {
+    initial .p = pos + 1;
+    initial .a0 = ast;
+    initial .td: [int] = [];
+    initial .cnt = 0;
+    initial .done = false;
+    while step < 32 && !done;
+    idot = lhs_kind(t, p) == da_tk_dot();
+    np = if idot { p + 1 } else { p };
+    tr = lhs_one_target(src, t, a0, np, idot, false, false);
+    p1 = if lhs_kind(t, tr.pos) == da_tk_lbrack() {
+      cl = da_gi(dm, tr.pos, -1);
+      if cl >= 0 { cl + 1 } else { tr.pos }
+    } else { tr.pos };
+    sep = lhs_kind(t, p1) == da_tk_comma();
+    p' = if sep { p1 + 1 } else { p1 };
+    a0' = tr.ast;
+    td' = td.push(-1).push(tr.sym).push(tr.exp);
+    cnt' = cnt + 1;
+    done' = !sep;
+  };
+  LhsRes(ast: lp.a0, pos: lp.p, td: lp.td, cnt: lp.cnt, shape: 0, whole_exp: false, s0:)
+}

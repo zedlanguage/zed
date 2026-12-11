@@ -30,16 +30,15 @@ use zed_codegen::ffi_call::extract_elf_rpaths;
 use zed_codegen::{COMPILER_SYMBOL_DENYLIST, check_standalone_elf};
 use zed_driver::{
     BuildConfig, CompileConfig, DiagFormat, MAX_STANDALONE_AOT_BYTES, OracleConfig, PackageConfig,
-    RunConfig, SyntaxMode, build_aot, compile_source, compile_source_with_mode,
-    compile_workspace_file, discover_libzed_root, format_source, inspect_elf64,
-    link_workspace_to_source, load_workspace_from_file, render_diagnostics, run_workspace_jit,
-    verify_differential,
+    RunConfig, SyntaxMode, build_aot, compile_source_with_mode, compile_workspace_file,
+    discover_libzed_root, format_source_with_mode, inspect_elf64, link_workspace_to_source,
+    load_workspace_from_file, render_diagnostics, run_workspace_jit, verify_differential_with_mode,
 };
 use zed_intern::Interner;
 use zed_resolve::parse_manifest;
 use zed_span::FileId;
-use zed_syntax::ast_eq::ast_structurally_equal;
-use zed_syntax::parse_module;
+use zed_syntax::ast_eq::check_modules_structurally_equal_with_mode;
+use zed_syntax::parse_module_with_mode;
 
 type TestRes = Result<(), Box<dyn Error>>;
 
@@ -164,15 +163,27 @@ fn audit_stripped_elf_strict(tag: &str, elf_bytes: &[u8]) -> TestRes {
     Ok(())
 }
 
+fn dot_assign_pkg() -> PackageConfig {
+    PackageConfig {
+        syntax_mode: SyntaxMode::DotAssign,
+        ..PackageConfig::default()
+    }
+}
+
 fn verify_workspace_4way(tag: &str, entry_path: &Path, expected: &str) -> TestRes {
-    let ws = load_workspace_from_file(entry_path, &PackageConfig::default())?;
+    let ws = load_workspace_from_file(entry_path, &dot_assign_pkg())?;
     assert!(
         !ws.has_errors(),
         "[{tag}] workspace load errors:\n{}",
         render_diagnostics(ws.diagnostics.as_slice(), &ws.sources, DiagFormat::Plain)
     );
     let linked = link_workspace_to_source(&ws);
-    let rep = verify_differential(tag, &linked, &OracleConfig::default())?;
+    let rep = verify_differential_with_mode(
+        tag,
+        &linked,
+        &OracleConfig::default(),
+        SyntaxMode::DotAssign,
+    )?;
     assert_eq!(
         rep.kernel_canonical, rep.jit_pre_pe_canonical,
         "[{tag}] kernel != Pre-PE JIT"
@@ -196,7 +207,12 @@ fn verify_workspace_4way(tag: &str, entry_path: &Path, expected: &str) -> TestRe
         "[{tag}] stripped AOT ELF {} B >= 1 MB",
         rep.aot_size_bytes
     );
-    let unit = compile_source(tag, &linked, CompileConfig::default())?;
+    let unit = compile_source_with_mode(
+        tag,
+        &linked,
+        CompileConfig::default(),
+        SyntaxMode::DotAssign,
+    )?;
     assert!(
         !unit.has_errors(),
         "[{tag}] compile errors:\n{}",
@@ -207,12 +223,7 @@ fn verify_workspace_4way(tag: &str, entry_path: &Path, expected: &str) -> TestRe
     let built = build_aot(&unit, &BuildConfig::new(&bin_path))?;
     let elf_bytes = fs::read(&built.binary.path)?;
     audit_stripped_elf_strict(tag, &elf_bytes)?;
-    let jit_out = run_workspace_jit(
-        entry_path,
-        PackageConfig::default(),
-        &RunConfig::default(),
-        None,
-    )?;
+    let jit_out = run_workspace_jit(entry_path, dot_assign_pkg(), &RunConfig::default(), None)?;
     assert_eq!(
         jit_out.canonical, expected,
         "[{tag}] workspace JIT mismatch"
@@ -236,23 +247,32 @@ fn verify_single_compiler_file(rel: &str) -> TestRes {
     let loc = src.lines().count();
     assert!(loc <= 500, "{rel} exceeds 500 LOC ceiling ({loc})");
     let mut i1 = Interner::new();
-    let p1 = parse_module(FileId(0), &src, &mut i1);
+    let p1 = parse_module_with_mode(FileId(0), &src, &mut i1, SyntaxMode::DotAssign);
     assert!(p1.errors.is_empty(), "{rel} parse errors: {:?}", p1.errors);
-    let fmt1 = format_source(rel, &src)?.formatted;
-    let fmt2 = format_source(rel, &fmt1)?.formatted;
+    let fmt1 = format_source_with_mode(rel, &src, SyntaxMode::DotAssign)?.formatted;
+    let fmt2 = format_source_with_mode(rel, &fmt1, SyntaxMode::DotAssign)?.formatted;
     assert_eq!(fmt1, fmt2, "{rel} formatter is not idempotent");
     let mut i2 = Interner::new();
-    let p2 = parse_module(FileId(1), &fmt1, &mut i2);
+    let p2 = parse_module_with_mode(FileId(1), &fmt1, &mut i2, SyntaxMode::DotAssign);
     assert!(
         p2.errors.is_empty(),
         "{rel} formatted reparse errors: {:?}",
         p2.errors
     );
     assert!(
-        ast_structurally_equal(&p1.arena, &i1, &p1.top_decls, &p2.arena, &i2, &p2.top_decls),
+        check_modules_structurally_equal_with_mode(
+            &p1.arena,
+            &i1,
+            &p1.top_decls,
+            &p2.arena,
+            &i2,
+            &p2.top_decls,
+            SyntaxMode::DotAssign,
+        )
+        .is_ok(),
         "{rel} formatter altered AST semantics"
     );
-    let cw = compile_workspace_file(&abs, PackageConfig::default())?;
+    let cw = compile_workspace_file(&abs, dot_assign_pkg())?;
     assert!(
         !cw.has_errors() && cw.diagnostics.warning_count() == 0,
         "{rel} workspace check errors/warnings:\n{}",
@@ -453,7 +473,7 @@ fn r9_zedc_rebind_workspace_ext_security_symlink_traversal_and_grants() -> TestR
         &granted_main,
         "import libzed.sys.fs as lfs;\nmain() -> int = match lfs.normalize_path_u8([47, 97, 47, 98]) { #pathTraversal -> -1, p -> p.len };\n",
     )?;
-    let granted_ws = load_workspace_from_file(&granted_main, &PackageConfig::default())?;
+    let granted_ws = load_workspace_from_file(&granted_main, &dot_assign_pkg())?;
     assert!(
         !granted_ws.has_errors(),
         "explicitly granted libzed.src.sys.fs should load cleanly:\n{}",
@@ -463,12 +483,7 @@ fn r9_zedc_rebind_workspace_ext_security_symlink_traversal_and_grants() -> TestR
             DiagFormat::Plain
         )
     );
-    let out = run_workspace_jit(
-        &granted_main,
-        PackageConfig::default(),
-        &RunConfig::default(),
-        None,
-    )?;
+    let out = run_workspace_jit(&granted_main, dot_assign_pkg(), &RunConfig::default(), None)?;
     assert_eq!(out.canonical, "int:4");
     assert_eq!(out.live_objects, 0);
     Ok(())
@@ -508,24 +523,24 @@ import libzed.vfs.core as lvfs;
 import libzed.codec.archive as larch;
 
 main() -> (int, int, int, int, int, int, int, int) = {
-    local txt = [104, 105, 10, 111, 107];
-    local lc = line_index_col_at(line_index_build(txt), txt, 3);
-    local sp = diag_span(0, 2, 5);
-    local uf1 = uf_union(uf_new(4), 0, 2)[0];
-    local eg = egcd(30, 12);
-    local hx = digest_to_hex(blake3_u8([97, 98, 99]));
-    local dj = render_diag_json(DiagDoc("E01", #error, "ok", sp, [], [], []));
-    local cyc_ok = match detect_import_cycles(3, [(0, 1), (1, 2)]) { #acyclic(o) -> o.len, _ -> 0 };
-    local bt = bta_join(0, 2);
-    local c1 = lcache.flat_cache_insert(lcache.flat_cache_new(8), 11, 22, 77);
-    local c_hit = lcache.flat_cache_get_o1(c1, 11, 22);
-    local g0 = leg.eg_new(16);
-    local na = leg.eg_add_node(g0, leg.eg_op_const(), -1, -1, 5);
-    local nb = leg.eg_add_node(na[0], leg.eg_op_var(), -1, -1, 1);
-    local gm = leg.eg_union(nb[0], na[1], nb[1], 1);
-    local vctx = lvfs.vfs_teardown_context(lvfs.vfs_context_default());
-    local vclean = if lvfs.vfs_context_is_clean(vctx) { 1 } else { 0 };
-    local zip_magic = larch.detect_archive([80, 75, 3, 4, 0, 0]);
+    txt = [104, 105, 10, 111, 107];
+    lc = line_index_col_at(line_index_build(txt), txt, 3);
+    sp = diag_span(0, 2, 5);
+    uf1 = uf_union(uf_new(4), 0, 2)[0];
+    eg = egcd(30, 12);
+    hx = digest_to_hex(blake3_u8([97, 98, 99]));
+    dj = render_diag_json(DiagDoc("E01", #error, "ok", sp, [], [], []));
+    cyc_ok = match detect_import_cycles(3, [(0, 1), (1, 2)]) { #acyclic(o) -> o.len, _ -> 0 };
+    bt = bta_join(0, 2);
+    c1 = lcache.flat_cache_insert(lcache.flat_cache_new(8), 11, 22, 77);
+    c_hit = lcache.flat_cache_get_o1(c1, 11, 22);
+    g0 = leg.eg_new(16);
+    na = leg.eg_add_node(g0, leg.eg_op_const(), -1, -1, 5);
+    nb = leg.eg_add_node(na[0], leg.eg_op_var(), -1, -1, 1);
+    gm = leg.eg_union(nb[0], na[1], nb[1], 1);
+    vctx = lvfs.vfs_teardown_context(lvfs.vfs_context_default());
+    vclean = if lvfs.vfs_context_is_clean(vctx) { 1 } else { 0 };
+    zip_magic = larch.detect_archive([80, 75, 3, 4, 0, 0]);
     (
         lc.line * 10 + lc.col,
         if uf_connected(uf1, 0, 2) && eg.g == 6 { 1 } else { 0 },
@@ -582,19 +597,19 @@ import zedc.{CliExecInput, zedc_execute};
 import clif_shim.{elf_align_up};
 
 main() -> (int, int, int, int, int) = {
-    local h_ok = if b3_hash_raw_bytes_hex(Bytes(97, 98, 99)) == "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85" { 1 } else { 0 };
-    local dag_ok = match graph_analyze_imports(3, [(1, 0), (2, 1)]) {
+    h_ok = if b3_hash_raw_bytes_hex(Bytes(97, 98, 99)) == "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85" { 1 } else { 0 };
+    dag_ok = match graph_analyze_imports(3, [(1, 0), (2, 1)]) {
         #graphAcyclic(tg) -> {
-            local gr = match drv_verify_grants_topo(3, tg.topo_order, tg.fwd_adj, [drv_cap_fs(), 0, 0], [drv_cap_fs(), drv_cap_fs(), drv_cap_fs()]) {
+            gr = match drv_verify_grants_topo(3, tg.topo_order, tg.fwd_adj, [drv_cap_fs(), 0, 0], [drv_cap_fs(), drv_cap_fs(), drv_cap_fs()]) {
                 #grantsOk(_) -> 1,
                 _ -> 0,
             };
-            local us = [
+            us = [
                 DagUnitInput(unit_id: 0, iface_lo: 1, iface_hi: 2, body_lo: 3, body_hi: 4, reexports_deps: true),
                 DagUnitInput(unit_id: 1, iface_lo: 5, iface_hi: 6, body_lo: 7, body_hi: 8, reexports_deps: true),
                 DagUnitInput(unit_id: 2, iface_lo: 9, iface_hi: 10, body_lo: 11, body_hi: 12, reexports_deps: false),
             ];
-            local cut = match dag_init_from_topo(3, tg.topo_order, tg.topo_rank, tg.fwd_adj, tg.rev_adj, us) {
+            cut = match dag_init_from_topo(3, tg.topo_order, tg.topo_rank, tg.fwd_adj, tg.rev_adj, us) {
                 #dagOk(d0) -> match dag_apply_edit(d0, 0, 1, 2, 99, 100) {
                     #editOk(rep) -> if rep.checked_units.len == 1 && rep.early_cutoff { 1 } else { 0 },
                     _ -> 0,
@@ -605,10 +620,10 @@ main() -> (int, int, int, int, int) = {
         },
         _ -> 0,
     };
-    local sum_json = driver_summary_json(driver_build_result(driver_default_config(), 3, 1, 1, 1, 0, 0, 0, 0, 0, 0, false));
-    local cli_ok = match cli_parse_argv([Bytes(105, 110, 102, 111)]) {
+    sum_json = driver_summary_json(driver_build_result(driver_default_config(), 3, 1, 1, 1, 0, 0, 0, 0, 0, 0, false));
+    cli_ok = match cli_parse_argv([Bytes(105, 110, 102, 111)]) {
         #cliOk(p) -> {
-            local r = zedc_execute(CliExecInput(
+            r = zedc_execute(CliExecInput(
                 cmd_id: p.cmd_id, file_path: Bytes(), output_path: Bytes(), json: false, diag_format: 0,
                 check_flag: false, repin_flag: false, deny_warnings: false, remark_filter: 0,
                 emit_kind: 1, target_id: -1, backend_id: -1, expect_hash: Bytes(), actual_hash: Bytes(),

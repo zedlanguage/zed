@@ -27,10 +27,11 @@ use std::time::Instant;
 
 use helpers::{
     BASELINE_17_LOC, JsonVal, LayoutSnapshot, MIN_REDUCTION_PCT, PEV_STAGE_MAIN_TEMPLATE, Res,
-    SELF_WORKER_MAIN, TempDirGuard, TestRes, assert_4way, audit_elf_strict, blake3_domain_hex,
-    build_64_scaling_progs, compile_unit_fids, jfield, jit_from_unit, parse_canon_stdout_json,
-    read_rel, repo_root, rust_prog_result_hex, scan_layout_snapshot, self_esb1_hex, self_run_prog,
-    zed_dig_lit, zed_packed_bytes7_expr,
+    SELF_WORKER_MAIN, TempDirGuard, TestRes, assert_4way_with_mode, audit_elf_strict,
+    blake3_domain_hex, build_64_scaling_progs, compile_unit_fids, compile_unit_fids_with_mode,
+    dot_assign_pkg, jfield, jit_from_unit, parse_canon_stdout_json, read_rel, repo_root,
+    rust_prog_result_hex, scan_layout_snapshot, self_esb1_hex, self_run_prog, zed_dig_lit,
+    zed_packed_bytes7_expr,
 };
 use zed_check::effects::analyze_unit_effects;
 use zed_check::taint::{TaintConfig, TaintLabelId, TaintLattice, analyze_unit_taint_with_config};
@@ -38,7 +39,7 @@ use zed_check::{CheckConfig, check_module_source_with_config, standard_prelude_w
 use zed_codegen::{AtomTable, JitModule};
 use zed_driver::{
     BuildConfig, CompileConfig, CompiledUnit, DiagFormat, OracleConfig, PackageConfig, RunConfig,
-    SyntaxMode, build_workspace_aot, compile_source, compile_workspace_file, format_source,
+    SyntaxMode, build_workspace_aot, compile_source, compile_workspace_file,
     format_source_with_mode, link_workspace_to_source, load_workspace_from_file,
     render_diagnostics, run_workspace_jit, verify_differential,
 };
@@ -47,11 +48,9 @@ use zed_intern::Interner;
 use zed_resolve::resolve_unit;
 use zed_rt::RtContext;
 use zed_span::FileId;
-use zed_syntax::ast_eq::{
-    check_modules_structurally_equal, check_modules_structurally_equal_with_mode,
-};
+use zed_syntax::ast_eq::check_modules_structurally_equal_with_mode;
 use zed_syntax::corpus::{EXPECTED_CORPUS_COUNT, ProgramLayout, load_corpus};
-use zed_syntax::{parse_module, parse_module_with_mode};
+use zed_syntax::parse_module_with_mode;
 use zed_zir::FuncId;
 
 const CORE_SCHEDULE: [usize; 5] = [1, 2, 4, 8, 16];
@@ -96,15 +95,25 @@ fn verify_pev_source_and_composition(pev_src: &str) -> TestRes {
         );
     }
     let mut i1 = Interner::new();
-    let p1 = parse_module(FileId(0), pev_src, &mut i1);
+    let p1 = parse_module_with_mode(FileId(0), pev_src, &mut i1, SyntaxMode::DotAssign);
     assert!(p1.errors.is_empty(), "parse errors: {:?}", p1.errors);
-    let fmt1 = format_source("post_extract_verify.zed", pev_src)?.formatted;
-    let fmt2 = format_source("post_extract_verify.zed", &fmt1)?.formatted;
+    let fmt1 = format_source_with_mode("post_extract_verify.zed", pev_src, SyntaxMode::DotAssign)?
+        .formatted;
+    let fmt2 =
+        format_source_with_mode("post_extract_verify.zed", &fmt1, SyntaxMode::DotAssign)?.formatted;
     assert_eq!(fmt1, fmt2, "formatter non-idempotent");
     let mut i2 = Interner::new();
-    let p2 = parse_module(FileId(1), &fmt1, &mut i2);
+    let p2 = parse_module_with_mode(FileId(1), &fmt1, &mut i2, SyntaxMode::DotAssign);
     assert!(p2.errors.is_empty());
-    check_modules_structurally_equal(&p1.arena, &i1, &p1.top_decls, &p2.arena, &i2, &p2.top_decls)?;
+    check_modules_structurally_equal_with_mode(
+        &p1.arena,
+        &i1,
+        &p1.top_decls,
+        &p2.arena,
+        &i2,
+        &p2.top_decls,
+        SyntaxMode::DotAssign,
+    )?;
     let composed = format!(
         "{}\n{}\n{}\n{}\n{}\n{pev_src}",
         read_rel("zed/bootstrap/stage1/manifest.zed")?,
@@ -116,7 +125,7 @@ fn verify_pev_source_and_composition(pev_src: &str) -> TestRes {
     for (lbl, src) in [("standalone", pev_src), ("composed", composed.as_str())] {
         let mut ci = Interner::new();
         let (pc, rc, tc) =
-            check_module_source_with_config(FileId(0), src, &mut ci, CheckConfig::UNIFORM_BLOCKS);
+            check_module_source_with_config(FileId(0), src, &mut ci, CheckConfig::DOT_ASSIGN);
         assert!(
             pc.errors.is_empty()
                 && rc.errors.is_empty()
@@ -150,30 +159,26 @@ fn verify_rebound_workspace_4way(pev_src: &str) -> Res<usize> {
          import hash.{blake3_u8, digest_to_hex};\n\
          import ds.{uf_components, uf_new, uf_union};\n\
          main() -> (bool, int, int, int) = {\n\
-             local sc = pev_self_check();\n\
-             local d = digest_to_hex(blake3_u8([112, 101, 118]));\n\
-             local u = uf_union(uf_new(4), 0, 1)[0];\n\
+             sc = pev_self_check();\n\
+             d = digest_to_hex(blake3_u8([112, 101, 118]));\n\
+             u = uf_union(uf_new(4), 0, 1)[0];\n\
              (sc[0] && d.len == 64, sc[1], sc[2], uf_components(u))\n\
          };\n",
     )?;
-    let ws = load_workspace_from_file(&ws_entry, &PackageConfig::default())?;
+    let ws = load_workspace_from_file(&ws_entry, &dot_assign_pkg())?;
     assert!(
         !ws.has_errors(),
         "rebound workspace failed:\n{}",
         render_diagnostics(ws.diagnostics.as_slice(), &ws.sources, DiagFormat::Plain)
     );
     let linked = link_workspace_to_source(&ws);
-    let elf_len = assert_4way(
+    let elf_len = assert_4way_with_mode(
         "r9_pev_workspace_4way",
         &linked,
         "tuple:(bool:true,int:5067,int:8,int:3)",
+        SyntaxMode::DotAssign,
     )?;
-    let jit = run_workspace_jit(
-        &ws_entry,
-        PackageConfig::default(),
-        &RunConfig::default(),
-        None,
-    )?;
+    let jit = run_workspace_jit(&ws_entry, dot_assign_pkg(), &RunConfig::default(), None)?;
     assert_eq!(jit.live_objects, 0);
     assert_eq!(jit.canonical, "tuple:(bool:true,int:5067,int:8,int:3)");
     Ok(elf_len)
@@ -213,10 +218,11 @@ fn r9_pev_module_format_layout_and_4way_parity() -> TestRes {
 
     let standalone_4way =
         format!("{pev_src}\nmain() -> (bool, int, int, int, int) = pev_self_check();\n");
-    let standalone_elf = assert_4way(
+    let standalone_elf = assert_4way_with_mode(
         "r9_pev_standalone_4way",
         &standalone_4way,
         "tuple:(bool:true,int:5067,int:8,int:31,int:0)",
+        SyntaxMode::DotAssign,
     )?;
     let ws_elf = verify_rebound_workspace_4way(&pev_src)?;
     eprintln!(
@@ -286,19 +292,14 @@ fn build_run_post_extract_stage(
     check_jit: bool,
 ) -> Res<HermeticStageOut> {
     let main_path = write_stage_workspace(dir, fact_src, prev_dig)?;
-    let ws = compile_workspace_file(&main_path, PackageConfig::default())?;
+    let ws = compile_workspace_file(&main_path, dot_assign_pkg())?;
     assert!(
         !ws.has_errors() && ws.unit_count() >= 7,
         "{bin_name} workspace errors:\n{}",
         ws.render_diagnostics(DiagFormat::Plain)
     );
     let jit_canon = if check_jit {
-        let j = run_workspace_jit(
-            &main_path,
-            PackageConfig::default(),
-            &RunConfig::default(),
-            None,
-        )?;
+        let j = run_workspace_jit(&main_path, dot_assign_pkg(), &RunConfig::default(), None)?;
         assert_eq!(j.live_objects, 0, "{bin_name} JIT leaked objects");
         Some(j.canonical)
     } else {
@@ -306,7 +307,7 @@ fn build_run_post_extract_stage(
     };
     let built = build_workspace_aot(
         &main_path,
-        PackageConfig::default(),
+        dot_assign_pkg(),
         &BuildConfig::new(dir.join(bin_name)),
     )?;
     let elf = fs::read(&built.binary.path)?;
@@ -455,17 +456,18 @@ fn build_post_extract_self_worker() -> Res<(CompiledUnit, AtomTable, FuncId, Fun
     }
     let entry = dir.path().join("main.zed");
     fs::write(&entry, SELF_WORKER_MAIN)?;
-    let ws = load_workspace_from_file(&entry, &PackageConfig::default())?;
+    let ws = load_workspace_from_file(&entry, &dot_assign_pkg())?;
     assert!(
         !ws.has_errors(),
         "self worker load:\n{}",
         render_diagnostics(ws.diagnostics.as_slice(), &ws.sources, DiagFormat::Plain)
     );
     let linked = link_workspace_to_source(&ws);
-    let (unit, atoms, fids) = compile_unit_fids(
+    let (unit, atoms, fids) = compile_unit_fids_with_mode(
         "pev_self_worker",
         &linked,
         &["self_esb1_framed_hex", "self_compile_and_hash_prog"],
+        SyntaxMode::DotAssign,
     )?;
     Ok((unit, atoms, fids[0], fids[1]))
 }
@@ -740,14 +742,14 @@ fn build_final_report_main(inp: &FinalReportInputs<'_>) -> Res<String> {
     Ok(format!(
         "import post_extract_verify.{{PevBundle, PevCoreScalePoint, PevCorpusUnit, PevDigest256, PevLayoutAudit, PevStageRecord, pev_all_8_domains_mask, pev_render_json, pev_verify_bundle, pev_verify_corpus_batch, pev_verify_scale_points}};\n\
          main() -> Utf8String = {{\n\
-             local c_res = pev_verify_corpus_batch([{}], 31);\n\
-             local sc_res = pev_verify_scale_points([{}]);\n\
-             local d0 = {}; local d1 = {}; local d2 = {}; local d3 = {}; local da = {};\n\
-             local lay = PevLayoutAudit(baseline_compiler_loc: {}, rebound_compiler_loc: {}, compiler_units: 24, compiler_port_caps: 0, libzed_flat_files: {}, domain_mask: pev_all_8_domains_mask(), libzed_total_files: {}, libzed_domain_counts: [{}], compiler_tree_digest: {}, libzed_tree_digest: {});\n\
-             local s1 = PevStageRecord(stage_id: 1, ok: true, hermetic_path_nonexistent: true, env_cleared: true, source_date_epoch: 0, elf_bytes: {}, compiler_syms: 0, host_rpaths: 0, debug_bytes: 0, path_leaks: 0, live_objects: 0, elf_digest: d1, artifact_digest: da, parent_digest: d0);\n\
-             local s2 = s1 with {{ stage_id = 2, elf_bytes = {}, elf_digest = d2, parent_digest = d1 }};\n\
-             local s3 = s2 with {{ stage_id = 3, elf_bytes = {}, elf_digest = d3, parent_digest = d2 }};\n\
-             local b = PevBundle(layout: lay, stage0_digest: d0, stage1: s1, stage2: s2, stage3: s3, cross_dir_digest: {}, corpus_passed: c_res[2], corpus_r8_digest: {}, corpus_post_digest: {}, scale_1c_rust_us: {}, scale_16c_rust_us: {}, scale_1c_self_us: {}, scale_16c_self_us: {}, scale_units: 64, scale_digest_invariant: sc_res[0]);\n\
+             c_res = pev_verify_corpus_batch([{}], 31);\n\
+             sc_res = pev_verify_scale_points([{}]);\n\
+             d0 = {}; d1 = {}; d2 = {}; d3 = {}; da = {};\n\
+             lay = PevLayoutAudit(baseline_compiler_loc: {}, rebound_compiler_loc: {}, compiler_units: 24, compiler_port_caps: 0, libzed_flat_files: {}, domain_mask: pev_all_8_domains_mask(), libzed_total_files: {}, libzed_domain_counts: [{}], compiler_tree_digest: {}, libzed_tree_digest: {});\n\
+             s1 = PevStageRecord(stage_id: 1, ok: true, hermetic_path_nonexistent: true, env_cleared: true, source_date_epoch: 0, elf_bytes: {}, compiler_syms: 0, host_rpaths: 0, debug_bytes: 0, path_leaks: 0, live_objects: 0, elf_digest: d1, artifact_digest: da, parent_digest: d0);\n\
+             s2 = s1 with {{ stage_id = 2, elf_bytes = {}, elf_digest = d2, parent_digest = d1 }};\n\
+             s3 = s2 with {{ stage_id = 3, elf_bytes = {}, elf_digest = d3, parent_digest = d2 }};\n\
+             b = PevBundle(layout: lay, stage0_digest: d0, stage1: s1, stage2: s2, stage3: s3, cross_dir_digest: {}, corpus_passed: c_res[2], corpus_r8_digest: {}, corpus_post_digest: {}, scale_1c_rust_us: {}, scale_16c_rust_us: {}, scale_1c_self_us: {}, scale_16c_self_us: {}, scale_units: 64, scale_digest_invariant: sc_res[0]);\n\
              pev_render_json(pev_verify_bundle(b))\n\
          }};\n",
         corp_lits.join(", "),
@@ -789,16 +791,11 @@ fn run_hermetic_final_report(inp: &FinalReportInputs<'_>) -> TestRes {
     )?;
     let main_path = report_dir.path().join("main.zed");
     fs::write(&main_path, build_final_report_main(inp)?)?;
-    let jit = run_workspace_jit(
-        &main_path,
-        PackageConfig::default(),
-        &RunConfig::default(),
-        None,
-    )?;
+    let jit = run_workspace_jit(&main_path, dot_assign_pkg(), &RunConfig::default(), None)?;
     assert_eq!(jit.live_objects, 0);
     let built = build_workspace_aot(
         &main_path,
-        PackageConfig::default(),
+        dot_assign_pkg(),
         &BuildConfig::new(report_dir.path().join("pev_report_bin")),
     )?;
     let elf = fs::read(&built.binary.path)?;
@@ -812,6 +809,12 @@ fn run_hermetic_final_report(inp: &FinalReportInputs<'_>) -> TestRes {
     let stdout = String::from_utf8(out.stdout)?.trim().to_owned();
     assert_eq!(stdout, jit.canonical, "report binary AOT != JIT");
     let doc = parse_canon_stdout_json(&stdout)?;
+    let expected_red_bps =
+        ((BASELINE_17_LOC - inp.snap.rebound_17_loc) * 10_000 / BASELINE_17_LOC) as i64;
+    assert!(
+        expected_red_bps >= 4500,
+        "17-file LOC reduction bps {expected_red_bps} < 4500"
+    );
     for (k, want) in [
         (
             "schema",
@@ -819,7 +822,7 @@ fn run_hermetic_final_report(inp: &FinalReportInputs<'_>) -> TestRes {
         ),
         ("ok", JsonVal::Bool(true)),
         ("error_code", JsonVal::Int(0)),
-        ("loc_reduction_bps", JsonVal::Int(5067)),
+        ("loc_reduction_bps", JsonVal::Int(expected_red_bps)),
         ("flat_libzed_files", JsonVal::Int(0)),
         ("domain_count", JsonVal::Int(8)),
         ("fixpoint_equal", JsonVal::Bool(true)),

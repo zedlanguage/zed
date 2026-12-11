@@ -1,75 +1,115 @@
-// Self-hosted Layer-0 structured diagnostics, closed repair menus, O(K + E)
-// non-overlapping fix plans, sanitization, and plain / ANSI / JSON renderers
-// (`zed/compiler/diag.zed`), bound directly onto external `libzed.text.diag`,
-// `libzed.codec.base`, `libzed.text.text`, and `libzed.core.brand`.
+//! Self-hosted Layer-0 structured diagnostics, closed repair menus, O(K + E) non-overlapping fix plans,
+//! sanitization, and plain / ANSI / JSON renderers (`zed/compiler/diag.zed`), bound directly onto external
+//! `libzed.text.diag`, `libzed.codec.base`, `libzed.text.text`, and `libzed.core.brand`.
 
 import libzed.core.brand as lb;
+
 import libzed.codec.base as lc;
+
 import libzed.text.diag as ld;
+
 import libzed.text.diag.{DiagBag, FixPlan, FixPlanEntry, RepairSafety, Severity};
+
 import libzed.text.text as lt;
+
 import libzed.text.text.{Span};
 
 // --- Type Aliases & Compatible Surface Constructors ---
 
+/// Diagnostic source span alias bound to `libzed.text.text.Span`.
 type DiagSpan = Span;
 
+/// Constructs a diagnostic [`Span`] for [file] over byte range `[start, end)`.
 diag_span(file: int, start: int, end: int) -> Span = lt.span_new(lb.file_idx(file), start, end);
+
+/// Returns `true` iff spans [a] and [b] share the same file and overlap.
 diag_span_overlaps(a: Span, b: Span) -> bool = lt.span_overlaps(a, b);
 
-TextEdit(span: Span, replacement: Utf8String) -> ld.TextEdit =
-    ld.TextEdit(span: span, replacement: replacement);
+/// Constructs a text edit replacing [span] with [replacement].
+TextEdit(span: Span, replacement: Utf8String) -> ld.TextEdit = ld.TextEdit(span:, replacement:);
 
-Repair(title: Utf8String, safety: RepairSafety, edits: [ld.TextEdit]) -> ld.RepairOption =
-    ld.RepairOption(title: title, safety: safety, edits: edits);
-
-DiagLabel(span: Span, message: Utf8String, primary: bool) -> ld.DiagLabel =
-    ld.DiagLabel(span: span, message: message, primary: primary);
-
-DiagDoc(
-    code: Utf8String,
-    severity: Severity,
-    title: Utf8String,
-    primary_span: Span,
-    labels: [ld.DiagLabel],
-    notes: [Utf8String],
-    repairs: [ld.RepairOption],
-) -> ld.DiagDoc = ld.DiagDoc(
-    code: code,
-    severity: severity,
-    title: title,
-    primary_span: primary_span,
-    labels: labels,
-    notes: notes,
-    repairs: repairs,
+/// Constructs a closed diagnostic repair option with [title], [safety], and [edits].
+Repair(title: Utf8String, safety: RepairSafety, edits: [ld.TextEdit]) -> ld.RepairOption = ld.RepairOption(
+  title:,
+  safety:,
+  edits:,
 );
+
+/// Constructs a diagnostic annotation label on [span] with [message] and [primary] flag.
+DiagLabel(span: Span, message: Utf8String, primary: bool) -> ld.DiagLabel = ld.DiagLabel(
+  span:,
+  message:,
+  primary:,
+);
+
+/// Constructs a complete structured diagnostic document.
+DiagDoc(
+  code: Utf8String,
+  severity: Severity,
+  title: Utf8String,
+  primary_span: Span,
+  labels: [ld.DiagLabel],
+  notes: [Utf8String],
+  repairs: [ld.RepairOption],
+) -> ld.DiagDoc = ld.DiagDoc(code:, severity:, title:, primary_span:, labels:, notes:, repairs:);
 
 // --- Sanitization, JSON Escaping & Severity/Safety Ordering ---
 
+/// Sanitizes untrusted byte slice [bs] for safe terminal diagnostic rendering.
 sanitize_diag_u8(bs: [int]) -> Utf8String = ld.sanitize_u8(bs);
+
+/// Escapes byte slice [bs] as a RFC 8259 JSON string payload.
 json_escape_u8(bs: [int]) -> Utf8String = lc.json_escape_u8(bs);
 
+/// Returns the lowercase textual label for diagnostic severity [s].
 severity_label(s: Severity) -> Utf8String = ld.severity_label(s);
+
+/// Returns the total ordering rank for diagnostic severity [s].
 severity_rank(s: Severity) -> int = ld.severity_rank(s);
+
+/// Returns the canonical label for repair safety tier [s].
 repair_safety_label(s: RepairSafety) -> Utf8String = ld.repair_safety_label(s);
+
+/// Returns the total ordering rank for repair safety tier [s].
 repair_safety_rank(s: RepairSafety) -> int = ld.repair_safety_rank(s);
 
 // --- Diagnostic Bag, O(K + E) FixPlan, and Deterministic Renderers ---
 
+/// Constructs an empty diagnostic bag.
 diag_bag_new() -> DiagBag = ld.diag_bag_new();
+
+/// Returns the total diagnostic count in [b].
 diag_bag_len(b: DiagBag) -> int = ld.diag_bag_len(b);
+
+/// Appends diagnostic [doc] to bag [b].
 diag_bag_push(b: DiagBag, doc: ld.DiagDoc) -> DiagBag = ld.diag_bag_push(b, doc);
+
+/// Returns the count of error-level diagnostics in [b].
 diag_bag_error_count(b: DiagBag) -> int = ld.diag_bag_error_count(b);
+
+/// Returns the count of warning-level diagnostics in [b].
 diag_bag_warning_count(b: DiagBag) -> int = ld.diag_bag_warning_count(b);
+
+/// Returns `true` iff bag [b] contains at least one error diagnostic.
 diag_bag_has_errors(b: DiagBag) -> bool = ld.diag_bag_has_errors(b);
-diag_bag_has_fatal(b: DiagBag, deny_warnings: bool) -> bool =
-    ld.diag_bag_has_fatal(b, deny_warnings);
 
-build_fix_plan(bag: DiagBag, max_safety: RepairSafety) -> FixPlan =
-    ld.build_fix_plan(bag, max_safety);
+/// Returns `true` iff bag [b] fails compilation under [deny_warnings].
+diag_bag_has_fatal(b: DiagBag, deny_warnings: bool) -> bool = ld.diag_bag_has_fatal(b, deny_warnings);
 
+/// Builds a conflict-free `O(K + E)` fix plan from [bag] up to [max_safety].
+build_fix_plan(bag: DiagBag, max_safety: RepairSafety) -> FixPlan = ld.build_fix_plan(bag, max_safety);
+
+/// Renders diagnostic [doc] in deterministic plain text.
 render_diag_plain(doc: ld.DiagDoc) -> Utf8String = ld.render_diag_plain(doc, lt.source_map_new());
+
+/// Renders diagnostic [doc] with ANSI color styling.
 render_diag_ansi(doc: ld.DiagDoc) -> Utf8String = ld.render_diag_ansi(doc, lt.source_map_new());
+
+/// Renders diagnostic [doc] in structured JSON.
 render_diag_json(doc: ld.DiagDoc) -> Utf8String = ld.render_diag_json(doc, lt.source_map_new());
+
+/// Renders every diagnostic in [bag] in deterministic plain text.
 render_bag_plain(bag: DiagBag) -> Utf8String = ld.render_bag_plain(bag, lt.source_map_new());
+
+/// Renders every diagnostic in [bag] as a structured JSON report.
 render_bag_json(bag: DiagBag) -> Utf8String = ld.render_bag_json(bag, lt.source_map_new());

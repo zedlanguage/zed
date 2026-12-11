@@ -23,13 +23,14 @@ use std::fs;
 use helpers::{
     BOOTSTRAP_TS_FILES, COMPILER_TS_FILES, TempDirGuard, TestRes, assert_3way_rust_zed_parity,
     assert_4way_and_elf, build_cyclic_dead_and_diamond_closure_zir, build_multi_entry_library_zir,
-    encode_zir_module, fmt_equiv_lit, fmt_fn_lit, fmt_node_lit, fmt_reg_lit,
-    link_compiler_tree_shake_src, read_rel, repo_root, run_jit_canonical,
-    run_zed_module_shake_canonical, verify_exec_trace_order_proved, verify_zed_file_hygiene,
+    detect_external_mode, dot_assign_pkg, encode_zir_module, fmt_equiv_lit, fmt_fn_lit,
+    fmt_node_lit, fmt_reg_lit, link_compiler_tree_shake_src, read_rel, repo_root,
+    run_jit_canonical, run_zed_module_shake_canonical, verify_exec_trace_order_proved,
+    verify_zed_file_hygiene,
 };
 use zed_check::{CheckConfig, check_module_source_with_config};
 use zed_driver::{
-    BuildConfig, CompileConfig, DiagFormat, PackageConfig, RunConfig, compile_source,
+    BuildConfig, CompileConfig, DiagFormat, RunConfig, SyntaxMode, compile_source_with_mode,
     compile_workspace_file, emit_aot_object, inspect_elf64, link_workspace_to_source,
     load_workspace_from_file, run_workspace_jit,
 };
@@ -57,7 +58,7 @@ fn selfhost_files_parse_format_uniform_check_trace_order_and_manifest() -> TestR
         "zed.manifest must hold PortCaps = []"
     );
     for rel in COMPILER_TS_FILES {
-        let cw = compile_workspace_file(&repo_root().join(rel), PackageConfig::default())?;
+        let cw = compile_workspace_file(&repo_root().join(rel), dot_assign_pkg())?;
         assert!(
             !cw.has_errors() && cw.diagnostics.warning_count() == 0,
             "{rel} workspace errors/warnings:\n{}",
@@ -75,12 +76,16 @@ fn selfhost_files_parse_format_uniform_check_trace_order_and_manifest() -> TestR
         ),
     ] {
         let src = read_rel(rel)?;
+        let mode = detect_external_mode(&src);
         let mut interner = Interner::new();
         let (pc, rc, tc) = check_module_source_with_config(
             FileId(0),
             &src,
             &mut interner,
-            CheckConfig::UNIFORM_BLOCKS,
+            CheckConfig {
+                dot_assign: mode == SyntaxMode::DotAssign,
+                ..CheckConfig::UNIFORM_BLOCKS
+            },
         );
         assert!(pc.errors.is_empty() && rc.errors.is_empty() && tc.diags.is_empty());
         verify_exec_trace_order_proved(rel, &format!("{src}\n\nmain() -> int = {check_fn}();\n"))?;
@@ -217,7 +222,7 @@ fn selfhost_cryptosafe_equiv_const_str_post_pe_and_remap_algebra() -> TestRes {
     let probe = format!(
         "{compiler_src}\n\n\
          main() -> (int, int, int, int, int, int) = {{\n\
-             local m = ts_mk_module(0,\n\
+             m = ts_mk_module(0,\n\
                  [ts_mk_func(1, 0, true, true, false, false), ts_mk_func(2, 1, true, false, false, false),\n\
                   ts_mk_func(3, 2, false, true, true, false), ts_mk_func(4, 3, false, false, false, false),\n\
                   ts_mk_func(5, 4, false, false, false, false)],\n\
@@ -228,11 +233,11 @@ fn selfhost_cryptosafe_equiv_const_str_post_pe_and_remap_algebra() -> TestRes {
                   ts_mk_node(4, 1, 1, 0, 0, false)],\n\
                  [], [], [10, 20], [30, 40], [0, 2],\n\
                  [ts_mk_equiv(0, 3, true), ts_mk_equiv(0, 4, false)]);\n\
-             local r_exec = ts_shake_post_pe_residual(m, -1, 1, []);\n\
-             local r_tgt = ts_shake_post_pe_residual(m, 1, 1, []);\n\
-             local r_def = ts_defensive_codegen_shake(m, false);\n\
-             local comp = ts_remap_compose([0, -1, 1, 2], [0, -1, 1]);\n\
-             local inv = ts_remap_invert(comp, 2);\n\
+             r_exec = ts_shake_post_pe_residual(m, -1, 1, []);\n\
+             r_tgt = ts_shake_post_pe_residual(m, 1, 1, []);\n\
+             r_def = ts_defensive_codegen_shake(m, false);\n\
+             comp = ts_remap_compose([0, -1, 1, 2], [0, -1, 1]);\n\
+             inv = ts_remap_invert(comp, 2);\n\
              (r_exec.stats.funcs_after, r_exec.stats.consts_removed, r_exec.stats.equivs_removed,\n\
               r_tgt.stats.funcs_after, r_def.stats.funcs_removed, inv[1] else #outOfBounds -> -1)\n\
          }};\n"
@@ -261,11 +266,16 @@ fn verify_multi_mod_dead_symbol_pruning() -> TestRes {
          local dead_branch_fn(x: int) -> int = x * 999;\n\
          main() -> int = if false { dead_branch_fn(5) } else { live_add(32) };\n",
     )?;
-    let loaded = load_workspace_from_file(&entry, &PackageConfig::default())?;
+    let loaded = load_workspace_from_file(&entry, &dot_assign_pkg())?;
     assert!(!loaded.has_errors());
     let linked = link_workspace_to_source(&loaded);
     assert_4way_and_elf("r9_ts_multi_mod_4way", &linked, "int:42")?;
-    let unit = compile_source("r9_ts_multi_mod_obj", &linked, CompileConfig::default())?;
+    let unit = compile_source_with_mode(
+        "r9_ts_multi_mod_obj",
+        &linked,
+        CompileConfig::default(),
+        SyntaxMode::DotAssign,
+    )?;
     let obj = emit_aot_object(&unit, &BuildConfig::new(ws.path().join("multi_mod_bin")))?;
     let info = inspect_elf64(&obj.bytes)?;
     let fn_syms: Vec<&str> = info
@@ -278,12 +288,7 @@ fn verify_multi_mod_dead_symbol_pruning() -> TestRes {
         })
         .collect();
     assert!(fn_syms.len() <= 2, "dead symbols leaked: {fn_syms:?}");
-    let jit_ws = run_workspace_jit(
-        &entry,
-        PackageConfig::default(),
-        &RunConfig::default(),
-        None,
-    )?;
+    let jit_ws = run_workspace_jit(&entry, dot_assign_pkg(), &RunConfig::default(), None)?;
     assert_eq!(jit_ws.canonical, "int:42");
     assert_eq!(jit_ws.live_objects, 0);
     Ok(())
@@ -314,7 +319,8 @@ fn selfhost_4way_differential_parity_and_stripped_aot_elf_audit() -> TestRes {
 
 // --- Test 5: Fail-Closed Negative Controls Across Compiler & Bootstrap Mirrors ---
 
-fn build_neg_probe_src(use_facade: bool, shake_fn: &str) -> String {
+fn build_neg_probe_src(use_facade: bool, is_dot_assign: bool, shake_fn: &str) -> String {
+    let lp = if is_dot_assign { "" } else { "local " };
     let mk_m = |entry: i64, f: &str, n: &str, cr: &str, cd: &str| -> String {
         if use_facade {
             format!("ts_mk_module({entry}, [{f}], [base_r], [{n}], [{cr}], [{cd}], [], [], [], [])")
@@ -336,9 +342,9 @@ fn build_neg_probe_src(use_facade: bool, shake_fn: &str) -> String {
     let n_eq = fmt_node_lit(use_facade, (0, 13, 88, 0, 0, false));
     format!(
         "main() -> (int, int, int, int, int, int, int, int) = {{\n\
-             local base_f = {bf}; local base_r = {br}; local ok_n = {ok_n};\n\
-             local m_entry = {}; local m_reg = {}; local m_call = {}; local m_const = {};\n\
-             local m_str = {}; local m_eq = {}; local m_pool = {}; local m_ok = {};\n\
+             {lp}base_f = {bf}; {lp}base_r = {br}; {lp}ok_n = {ok_n};\n\
+             {lp}m_entry = {}; {lp}m_reg = {}; {lp}m_call = {}; {lp}m_const = {};\n\
+             {lp}m_str = {}; {lp}m_eq = {}; {lp}m_pool = {}; {lp}m_ok = {};\n\
              ({shake_fn}(m_entry, 0, [], true).err_code, {shake_fn}(m_reg, 0, [], true).err_code,\n\
               {shake_fn}(m_call, 0, [], true).err_code, {shake_fn}(m_const, 0, [], true).err_code,\n\
               {shake_fn}(m_str, 0, [], true).err_code, {shake_fn}(m_eq, 0, [], true).err_code,\n\
@@ -364,7 +370,8 @@ fn selfhost_negative_controls_fail_closed() -> TestRes {
         ("neg_compiler", &compiler_src, true, "ts_tree_shake_module"),
         ("neg_bootstrap", &boot_src, false, "bs_tree_shake_module"),
     ] {
-        let src = format!("{base}\n\n{}", build_neg_probe_src(use_facade, sfn));
+        let is_da = detect_external_mode(base) == SyntaxMode::DotAssign;
+        let src = format!("{base}\n\n{}", build_neg_probe_src(use_facade, is_da, sfn));
         let canonical = run_jit_canonical(tag, &src)?;
         assert_eq!(canonical, expected, "[{tag}] error codes mismatch");
     }
@@ -373,7 +380,13 @@ fn selfhost_negative_controls_fail_closed() -> TestRes {
 
 // --- Test 6: Hardening Regressions (P0-1 CSR Equiv, P0-2 `full_scan`, P0-3 Validation/Policy) ---
 
-fn build_full_scan_and_csr_equiv_probe(use_facade: bool, sfn: &str, reach_fn: &str) -> String {
+fn build_full_scan_and_csr_equiv_probe(
+    use_facade: bool,
+    is_dot_assign: bool,
+    sfn: &str,
+    reach_fn: &str,
+) -> String {
+    let lp = if is_dot_assign { "" } else { "local " };
     let f = |id: i64, br: i64, ex: bool| fmt_fn_lit(use_facade, (id, br, ex, ex, false, false));
     let r = |k: i64, s: i64, e: i64, p: bool| fmt_reg_lit(use_facade, (k, s, e, p));
     let n = |rg: i64, k: i64, t: i64, cs: i64, cl: i64, fs: bool| {
@@ -434,15 +447,15 @@ fn build_full_scan_and_csr_equiv_probe(use_facade: bool, sfn: &str, reach_fn: &s
         )
     };
     let cone_check = if use_facade {
-        "local c = ts_run_live_cone(m, [0]); local c_ok = c.ok && c.live_funcs.len == 4;"
+        format!("{lp}c = ts_run_live_cone(m, [0]); {lp}c_ok = c.ok && c.live_funcs.len == 4;")
     } else {
-        "local c_ok = true;"
+        format!("{lp}c_ok = true;")
     };
     format!(
         "main() -> (bool, int, bool, bool, bool, int, int, bool) = {{\n\
-             local m = {m_lit};\n\
-             local r1 = {sfn}(m, 0, [], false);\n\
-             local r2 = {sfn}(r1.module, 0, [], false);\n\
+             {lp}m = {m_lit};\n\
+             {lp}r1 = {sfn}(m, 0, [], false);\n\
+             {lp}r2 = {sfn}(r1.module, 0, [], false);\n\
              {cone_check}\n\
              (r1.ok && r2.ok && c_ok, r1.stats.funcs_after,\n\
               {reach_fn}(r1.stats.func_remap, 1) && {reach_fn}(r1.stats.func_remap, 3),\n\
@@ -453,7 +466,13 @@ fn build_full_scan_and_csr_equiv_probe(use_facade: bool, sfn: &str, reach_fn: &s
     )
 }
 
-fn build_fastpath_and_validation_probe(use_facade: bool, sfn: &str, vfn: &str) -> String {
+fn build_fastpath_and_validation_probe(
+    use_facade: bool,
+    is_dot_assign: bool,
+    sfn: &str,
+    vfn: &str,
+) -> String {
+    let lp = if is_dot_assign { "" } else { "local " };
     let f0 = fmt_fn_lit(use_facade, (1, 0, true, true, false, false));
     let f1 = fmt_fn_lit(use_facade, (2, 1, true, true, false, false));
     let r0 = fmt_reg_lit(use_facade, (0, 0, 1, false));
@@ -486,15 +505,15 @@ fn build_fastpath_and_validation_probe(use_facade: bool, sfn: &str, vfn: &str) -
     };
     format!(
         "main() -> (int, int, bool, int, int, int, int, bool) = {{\n\
-             local m_oob = {};\n\
-             local m_own = {};\n\
-             local m_dead_ch = {};\n\
-             local m_pruned = {};\n\
-             local r_oob = {sfn}(m_oob, 0, [], true);\n\
-             local r_own = {sfn}(m_own, 0, [], true);\n\
-             local r_ch = {sfn}(m_dead_ch, 0, [], true);\n\
-             local r_pr = {sfn}(m_pruned, 0, [], true);\n\
-             local r0_pr = (r_pr.module.regions[0] else #outOfBounds -> {r_pr}).pruned_branch;\n\
+             {lp}m_oob = {};\n\
+             {lp}m_own = {};\n\
+             {lp}m_dead_ch = {};\n\
+             {lp}m_pruned = {};\n\
+             {lp}r_oob = {sfn}(m_oob, 0, [], true);\n\
+             {lp}r_own = {sfn}(m_own, 0, [], true);\n\
+             {lp}r_ch = {sfn}(m_dead_ch, 0, [], true);\n\
+             {lp}r_pr = {sfn}(m_pruned, 0, [], true);\n\
+             {lp}r0_pr = (r_pr.module.regions[0] else #outOfBounds -> {r_pr}).pruned_branch;\n\
              (r_oob.err_code, r_own.err_code, r_ch.ok, r_ch.module.child_regions.len,\n\
               {vfn}({}), {vfn}({}), {vfn}({}), r_pr.ok && !r0_pr && {cone_oob})\n\
          }};\n",
@@ -537,9 +556,10 @@ fn selfhost_full_scan_csr_equiv_and_post_pe_regressions() -> TestRes {
             "bs_ts_is_reachable",
         ),
     ] {
+        let is_da = detect_external_mode(base) == SyntaxMode::DotAssign;
         let src = format!(
             "{base}\n\n{}",
-            build_full_scan_and_csr_equiv_probe(fac, sfn, rfn)
+            build_full_scan_and_csr_equiv_probe(fac, is_da, sfn, rfn)
         );
         assert_eq!(run_jit_canonical(tag, &src)?, exp_fs, "[{tag}] mismatch");
     }
@@ -549,7 +569,7 @@ fn selfhost_full_scan_csr_equiv_and_post_pe_regressions() -> TestRes {
     let pe_probe = format!(
         "{compiler_src}\n\n\
          main() -> (int, int, int, int, int, int, int) = {{\n\
-             local m = ts_mk_module(0,\n\
+             m = ts_mk_module(0,\n\
                  [ts_mk_func(1, 0, true, true, false, false), ts_mk_func(2, 1, true, false, false, false),\n\
                   ts_mk_func(3, 2, false, false, false, false)],\n\
                  [ts_mk_region(0, 0, 1, false), ts_mk_region(0, 1, 2, false), ts_mk_region(0, 2, 3, false)],\n\
@@ -597,20 +617,26 @@ fn selfhost_fastpath_validation_and_cone_bounds_regressions() -> TestRes {
             "bs_ts_check_valid",
         ),
     ] {
+        let is_da = detect_external_mode(base) == SyntaxMode::DotAssign;
         let src = format!(
             "{base}\n\n{}",
-            build_fastpath_and_validation_probe(fac, sfn, vfn)
+            build_fastpath_and_validation_probe(fac, is_da, sfn, vfn)
         );
         assert_eq!(run_jit_canonical(tag, &src)?, exp_val, "[{tag}] mismatch");
     }
 
     // 4. `cone_plan.zed`: mismatched `func_crypto` / `name_ids` lengths fail closed (`err_code == 8`).
+    let lp = if detect_external_mode(&boot_cone) == SyntaxMode::DotAssign {
+        ""
+    } else {
+        "local "
+    };
     let cone_bad = format!(
         "{boot_cone}\n\n\
          main() -> (int, int) = {{\n\
-             local g1 = BsConeGraph(func_count: 2, name_ids: [1, 2], edge_off: [0, 0, 0],\n\
+             {lp}g1 = BsConeGraph(func_count: 2, name_ids: [1, 2], edge_off: [0, 0, 0],\n\
                  edge_dst: [], edge_dead: [], func_crypto: [false]);\n\
-             local g2 = BsConeGraph(func_count: 2, name_ids: [1], edge_off: [0, 0, 0],\n\
+             {lp}g2 = BsConeGraph(func_count: 2, name_ids: [1], edge_off: [0, 0, 0],\n\
                  edge_dst: [], edge_dead: [], func_crypto: []);\n\
              (bs_plan_live_cone(g1, [0]).err_code, bs_plan_live_cone(g2, [0]).err_code)\n\
          }};\n"

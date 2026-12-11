@@ -221,7 +221,11 @@ fn compile_and_hash_checked_unit(
         fs::write(dir.0.join("zed.manifest"), "version = \"0.1.0\";\n")?;
         let entry = dir.0.join("entry.zed");
         fs::write(&entry, &probe)?;
-        let ws = zed_driver::load_workspace_from_file(&entry, &PackageConfig::default())?;
+        let dot_pkg = PackageConfig {
+            syntax_mode: SyntaxMode::DotAssign,
+            ..PackageConfig::default()
+        };
+        let ws = zed_driver::load_workspace_from_file(&entry, &dot_pkg)?;
         assert!(
             !ws.has_errors(),
             "[{label}] workspace load failed:\n{}",
@@ -235,18 +239,8 @@ fn compile_and_hash_checked_unit(
     } else {
         probe
     };
-    let src_mode = if domain == 1 || label == "zed/rt/libzed.zed" {
-        SyntaxMode::DotAssign
-    } else {
-        SyntaxMode::Legacy
-    };
-    let compile_mode = if has_libzed {
-        SyntaxMode::DotAssign
-    } else {
-        src_mode
-    };
-    let compiled =
-        compile_source_with_mode(label, &linked, CompileConfig::default(), compile_mode)?;
+    let src_mode = SyntaxMode::DotAssign;
+    let compiled = compile_source_with_mode(label, &linked, CompileConfig::default(), src_mode)?;
     assert!(
         !compiled.has_errors() && compiled.residual().is_some(),
         "[{label}] compile_source failed (errs={}):\n{}",
@@ -788,14 +782,7 @@ fn verify_repo_78_units_cross_core_invariance() -> TestRes {
                         if idx >= units_ref.len() {
                             break;
                         }
-                        let mode = if units_ref[idx].0.starts_with("corpus/")
-                            || units_ref[idx].0.starts_with("libzed/src/")
-                            || units_ref[idx].0 == "zed/rt/libzed.zed"
-                        {
-                            SyntaxMode::DotAssign
-                        } else {
-                            SyntaxMode::Legacy
-                        };
+                        let mode = SyntaxMode::DotAssign;
                         let mut i = Interner::new();
                         let p = parse_module_with_mode(FileId(0), &units_ref[idx].1, &mut i, mode);
                         assert!(p.errors.is_empty());

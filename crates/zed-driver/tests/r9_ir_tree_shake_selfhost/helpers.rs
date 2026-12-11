@@ -10,16 +10,17 @@ use zed_codegen::ffi_call::extract_elf_rpaths;
 use zed_codegen::{COMPILER_SYMBOL_DENYLIST, check_standalone_elf};
 use zed_driver::{
     BuildConfig, CompileConfig, DiagFormat, MAX_STANDALONE_AOT_BYTES, OracleConfig, PackageConfig,
-    RunConfig, build_aot, compile_source, emit_module_ddg_ranks, format_source,
-    format_source_verified, inspect_elf64, link_workspace_to_source, load_workspace_from_file,
-    render_diagnostics, run_jit, verify_differential,
+    RunConfig, SyntaxMode, build_aot, compile_source_with_mode, emit_module_ddg_ranks,
+    format_source_verified_with_mode, format_source_with_mode, inspect_elf64,
+    link_workspace_to_source, load_workspace_from_file, render_diagnostics, run_jit,
+    verify_differential_with_mode,
 };
 use zed_intern::Interner;
 use zed_num::Int;
 use zed_span::{FileId, Span};
 use zed_stage::{TreeShakeRoots, executable_entry_roots, shake_residual_zir};
-use zed_syntax::ast_eq::ast_structurally_equal;
-use zed_syntax::parse_module;
+use zed_syntax::ast_eq::check_modules_structurally_equal_with_mode;
+use zed_syntax::parse_module_with_mode;
 use zed_verify::{Grade, verify_trace_order_cert};
 use zed_zir::{
     ApplyTarget, ConstVal, DynamicPatchSpec, EdgeFact, FuncId, ModuleBuilder, NodeKind, ParamSpec,
@@ -76,9 +77,29 @@ pub fn read_rel(rel: &str) -> Result<String, Box<dyn Error>> {
     Ok(fs::read_to_string(repo_root().join(rel))?)
 }
 
+pub fn dot_assign_pkg() -> PackageConfig {
+    PackageConfig {
+        syntax_mode: SyntaxMode::DotAssign,
+        ..PackageConfig::default()
+    }
+}
+
+pub fn detect_external_mode(src: &str) -> SyntaxMode {
+    if src.contains("initial .") {
+        return SyntaxMode::DotAssign;
+    }
+    let mut i = Interner::new();
+    let p = parse_module_with_mode(FileId(0), src, &mut i, SyntaxMode::DotAssign);
+    if p.errors.is_empty() && !src.contains("\n    local ") && !src.contains("\n  local ") {
+        SyntaxMode::DotAssign
+    } else {
+        SyntaxMode::Legacy
+    }
+}
+
 pub fn link_compiler_tree_shake_src() -> Result<String, Box<dyn Error>> {
     let entry = repo_root().join("zed/compiler/tree_shake.zed");
-    let ws = load_workspace_from_file(&entry, &PackageConfig::default())?;
+    let ws = load_workspace_from_file(&entry, &dot_assign_pkg())?;
     if ws.has_errors() {
         return Err(
             render_diagnostics(ws.diagnostics.as_slice(), &ws.sources, DiagFormat::Plain).into(),
@@ -88,7 +109,8 @@ pub fn link_compiler_tree_shake_src() -> Result<String, Box<dyn Error>> {
 }
 
 pub fn run_jit_canonical(tag: &str, src: &str) -> Result<String, Box<dyn Error>> {
-    let unit = compile_source(tag, src, CompileConfig::default())?;
+    let mode = detect_external_mode(src);
+    let unit = compile_source_with_mode(tag, src, CompileConfig::default(), mode)?;
     assert!(
         !unit.has_errors(),
         "[{tag}] compile error:\n{}",
@@ -133,13 +155,14 @@ pub fn audit_stripped_elf_strict(tag: &str, elf_bytes: &[u8]) -> TestRes {
 }
 
 pub fn assert_4way_and_elf(tag: &str, src: &str, expected: &str) -> TestRes {
-    let rep = verify_differential(tag, src, &OracleConfig::default())?;
+    let mode = detect_external_mode(src);
+    let rep = verify_differential_with_mode(tag, src, &OracleConfig::default(), mode)?;
     assert_eq!(rep.kernel_canonical, rep.jit_pre_pe_canonical);
     assert_eq!(rep.jit_pre_pe_canonical, rep.jit_post_pe_canonical);
     assert_eq!(rep.jit_post_pe_canonical, rep.aot_canonical);
     assert_eq!(rep.aot_canonical, expected, "[{tag}] output mismatch");
     assert!(rep.max_check_executions <= 1 && rep.aot_size_bytes < MAX_STANDALONE_AOT_BYTES);
-    let unit = compile_source(tag, src, CompileConfig::default())?;
+    let unit = compile_source_with_mode(tag, src, CompileConfig::default(), mode)?;
     assert!(
         !unit.has_errors(),
         "[{tag}] {}",
@@ -162,24 +185,39 @@ pub fn verify_zed_file_hygiene(rel: &str) -> TestRes {
         let cols = line.chars().count();
         assert!(cols <= 110, "{rel}:{} exceeds 110 cols ({cols})", idx + 1);
     }
+    let mode = if rel.starts_with("zed/compiler/") {
+        SyntaxMode::DotAssign
+    } else {
+        detect_external_mode(&src)
+    };
     let mut i1 = Interner::new();
-    let p1 = parse_module(FileId(0), &src, &mut i1);
+    let p1 = parse_module_with_mode(FileId(0), &src, &mut i1, mode);
     assert!(p1.errors.is_empty(), "{rel} parse errors: {:?}", p1.errors);
-    let fmt1 = format_source_verified(rel, &src)?.formatted;
-    let fmt2 = format_source(rel, &fmt1)?.formatted;
+    let fmt1 = format_source_verified_with_mode(rel, &src, mode)?.formatted;
+    let fmt2 = format_source_with_mode(rel, &fmt1, mode)?.formatted;
     assert_eq!(fmt1, fmt2, "{rel} formatter is not idempotent");
     let mut i2 = Interner::new();
-    let p2 = parse_module(FileId(1), &fmt1, &mut i2);
+    let p2 = parse_module_with_mode(FileId(1), &fmt1, &mut i2, mode);
     assert!(p2.errors.is_empty(), "{rel} reparse errors");
     assert!(
-        ast_structurally_equal(&p1.arena, &i1, &p1.top_decls, &p2.arena, &i2, &p2.top_decls),
+        check_modules_structurally_equal_with_mode(
+            &p1.arena,
+            &i1,
+            &p1.top_decls,
+            &p2.arena,
+            &i2,
+            &p2.top_decls,
+            mode,
+        )
+        .is_ok(),
         "{rel} formatter altered AST"
     );
     Ok(())
 }
 
 pub fn verify_exec_trace_order_proved(tag: &str, src: &str) -> TestRes {
-    let unit = compile_source(tag, src, CompileConfig::default())?;
+    let mode = detect_external_mode(src);
+    let unit = compile_source_with_mode(tag, src, CompileConfig::default(), mode)?;
     assert!(
         !unit.has_errors(),
         "[{tag}] {}",
@@ -425,11 +463,16 @@ pub fn run_zed_module_shake_canonical(
 ) -> Result<String, Box<dyn Error>> {
     let mod_lit = format_encoded_module_lit(enc, use_facade);
     let roots_lit: Vec<String> = explicit_roots.iter().map(i64::to_string).collect();
+    let lp = if detect_external_mode(base_src) == SyntaxMode::DotAssign {
+        ""
+    } else {
+        "local "
+    };
     let full = format!(
         "{base_src}\n\n\
          main() -> (bool, int, int, int, int, int, [int]) = {{\n\
-             local m = {mod_lit};\n\
-             local r = {shake_fn}(m, {policy}, [{}], {strict_roots});\n\
+             {lp}m = {mod_lit};\n\
+             {lp}r = {shake_fn}(m, {policy}, [{}], {strict_roots});\n\
              (r.ok, r.stats.funcs_before, r.stats.funcs_after, r.stats.funcs_removed, \
               r.stats.regions_removed, r.module.entry, r.stats.func_remap)\n\
          }};\n",

@@ -1,10 +1,9 @@
-// Self-hosted Layer-2 bidirectional type checker, occurrence-typing &
-// preimage-narrowing engine, uniform 4-form block checker, failure-atom
-// bubbling & exhaustiveness checker, and single-pass AST-to-ZIR elaborator
-// (`zed/compiler/check.zed`).
+//! Self-hosted Layer-2 bidirectional type checker, occurrence-typing and preimage-narrowing engine,
+//! uniform 4-form block checker, failure-atom bubbling and exhaustiveness checker, and single-pass
+//! AST-to-ZIR elaborator (`zed/compiler/check.zed`).
 
-// --- Value + Failure-Atom Type Bitmask Algebra ---
-
+// Bitmasks: `ty_never=0`, `unit=1`, `bool=2`, `int=4`, `str=8`, `rec=16`, `all_vals=31`;
+// failure atoms: `div_by_zero=256`, `not_found=512`, `out_of_bounds=1024`, `invalid=2048`, `err=4096`.
 ty_never() -> int = 0;
 ty_unit() -> int = 1;
 ty_bool() -> int = 2;
@@ -19,394 +18,479 @@ atom_invalid() -> int = 2048;
 atom_err() -> int = 4096;
 ty_all_atoms() -> int = 7936;
 ty_all() -> int = 7967;
-
+/// Projects value-type bits from bitmask [m].
 ty_val_part(m: int) -> int = bitAnd(m, 31);
+/// Projects failure-atom bits from bitmask [m].
 ty_atom_part(m: int) -> int = bitAnd(m, 7936);
+/// Computes set-theoretic union `a | b`.
 ty_join(a: int, b: int) -> int = bitOr(a, b);
+/// Computes set-theoretic intersection `a & b`.
 ty_meet(a: int, b: int) -> int = bitAnd(a, b);
+/// Strips bits in [remove] from type bitmask [m].
 ty_strip(m: int, remove: int) -> int = bitAnd(m, bitXor(7967, bitAnd(remove, 7967)));
+/// Returns `true` iff [sub] is a semantic subtype of [sup].
 ty_is_sub(sub: int, sup: int) -> bool = bitAnd(sub, bitXor(7967, bitAnd(sup, 7967))) == 0;
-
 // --- Uniform 4-Form Block Checker (R6-00) ---
-
+/// Statement node inside a block (`1=local, 2=exposed, 3=effect, 4=pure_discard`).
 struct BlockStmt { kind: int, sym: int, expr: int }
-bs_local(sym: int, expr: int) -> BlockStmt = BlockStmt(kind: 1, sym: sym, expr: expr);
-bs_exposed(sym: int, expr: int) -> BlockStmt = BlockStmt(kind: 2, sym: sym, expr: expr);
-bs_effect(expr: int) -> BlockStmt = BlockStmt(kind: 3, sym: 0, expr: expr);
-bs_pure_discard(expr: int) -> BlockStmt = BlockStmt(kind: 4, sym: 0, expr: expr);
-
-type BlockForm = #form0_effect | #form1_value | #form2_record([int]) | #err_empty_block | #err_mixed_exposed_tail;
+bs_local(sym: int, expr: int) -> BlockStmt = BlockStmt(kind: 1, sym:, expr:);
+bs_exposed(sym: int, expr: int) -> BlockStmt = BlockStmt(kind: 2, sym:, expr:);
+bs_effect(expr: int) -> BlockStmt = BlockStmt(kind: 3, sym: 0, expr:);
+bs_pure_discard(expr: int) -> BlockStmt = BlockStmt(kind: 4, sym: 0, expr:);
+/// Classified block shape under Zed's uniform 4-form block rules.
+type BlockForm =
+  #form0_effect | #form1_value | #form2_record([int]) | #err_empty_block | #err_mixed_exposed_tail;
+/// Result of checking branch shape agreement across `if`/`match` arms.
 type BranchShapeRes = #form3_ok | #err_branch_shape_mismatch;
 
+/// Inserts [v] into sorted deduplicated integer vector [xs].
 insert_sorted_int(xs: [int], v: int) -> [int] = {
-    local sim = loop i {
-        while i < xs.len;
-        initial out: [int] = []; initial placed = false;
-        local cur = xs[i] else #outOfBounds -> 0;
-        local put = !placed && v <= cur;
-        out' = if put { if v == cur { out.push(v) } else { out.push(v).push(cur) } } else { out.push(cur) };
-        placed' = placed || put;
-    };
-    if sim.placed { sim.out } else { sim.out.push(v) }
+  sim = loop i {
+    while i < xs.len;
+    initial .out: [int] = []; initial .placed = false;
+    cur = xs[i] else #outOfBounds -> 0;
+    put = !placed && v <= cur;
+    out' = if put { if v == cur { out.push(v) } else { out.push(v).push(cur) } } else { out.push(cur) };
+    placed' = placed || put;
+  };
+  if sim.placed { sim.out } else { sim.out.push(v) }
 };
 
+/// Returns `true` iff integer arrays [a] and [b] have equal length and elements.
 int_arrays_eq(a: [int], b: [int]) -> bool =
-    if a.len != b.len { false } else {
-        loop i {
-            while i < a.len;
-            initial eq = true;
-            eq' = eq && (a[i] else #outOfBounds -> -1) == (b[i] else #outOfBounds -> -2);
-        }.eq
-    };
+  if a.len != b.len { false } else {
+    loop i {
+      while i < a.len;
+      initial .eq = true;
+      eq' = eq && (a[i] else #outOfBounds -> -1) == (b[i] else #outOfBounds -> -2);
+    }.eq
+  };
 
+/// Classifies [stmts] and [has_tail] into a [`BlockForm`] verdict.
 check_block_form(stmts: [BlockStmt], has_tail: bool) -> BlockForm = {
-    local sim = loop i {
-        while i < stmts.len;
-        initial exposed: [int] = []; initial has_effect = false;
-        local st = stmts[i] else #outOfBounds -> BlockStmt(kind: 4, sym: 0, expr: 0);
-        exposed' = if st.kind == 2 { insert_sorted_int(exposed, st.sym) } else { exposed };
-        has_effect' = has_effect || st.kind == 3;
-    };
-    if has_tail { if sim.exposed.len > 0 { #err_mixed_exposed_tail } else { #form1_value } }
-    else if sim.exposed.len > 0 { #form2_record(sim.exposed) }
-    else if sim.has_effect { #form0_effect }
-    else { #err_empty_block }
+  sim = loop i {
+    while i < stmts.len;
+    initial .exposed: [int] = []; initial .has_effect = false;
+    st = stmts[i] else #outOfBounds -> BlockStmt(kind: 4, sym: 0, expr: 0);
+    exposed' = if st.kind == 2 { insert_sorted_int(exposed, st.sym) } else { exposed };
+    has_effect' = has_effect || st.kind == 3;
+  };
+  if has_tail { if sim.exposed.len > 0 { #err_mixed_exposed_tail } else { #form1_value } }
+  else if sim.exposed.len > 0 { #form2_record(sim.exposed) }
+  else if sim.has_effect { #form0_effect }
+  else { #err_empty_block }
 };
 
+/// Verifies that branch forms [a] and [b] share the same shape and exact sorted exposed field set.
 check_branch_shape_agreement(a: BlockForm, b: BlockForm) -> BranchShapeRes = match a {
-    #form0_effect -> match b { #form0_effect -> #form3_ok, _ -> #err_branch_shape_mismatch },
-    #form1_value -> match b { #form1_value -> #form3_ok, _ -> #err_branch_shape_mismatch },
-    #form2_record(fa) -> match b {
-        #form2_record(fb) -> if int_arrays_eq(fa, fb) { #form3_ok } else { #err_branch_shape_mismatch },
-        _ -> #err_branch_shape_mismatch,
-    },
+  #form0_effect -> match b { #form0_effect -> #form3_ok, _ -> #err_branch_shape_mismatch },
+  #form1_value -> match b { #form1_value -> #form3_ok, _ -> #err_branch_shape_mismatch },
+  #form2_record(fa) -> match b {
+    #form2_record(fb) -> if int_arrays_eq(fa, fb) { #form3_ok } else { #err_branch_shape_mismatch },
     _ -> #err_branch_shape_mismatch,
+  },
+  _ -> #err_branch_shape_mismatch,
 };
 
 // --- Failure-Atom Bubbling & Match Exhaustiveness ---
 
+/// Result of binary operator atom-bubbling type check.
 type BubbleRes = #bubbled(int) | #opTypeErr((int, int));
+/// Result of match exhaustiveness checking.
 type ExhaustRes = #exhaustive | #nonExhaustive(int);
 
+/// Bubbles failure atoms from [lhs] and [rhs] while validating value bits against [expect_val].
 bubble_binary_atoms(lhs: int, rhs: int, expect_val: int, out_val: int, extra_atoms: int) -> BubbleRes = {
-    local lv = bitAnd(lhs, 31); local rv = bitAnd(rhs, 31);
-    local ex_c = bitXor(7967, bitAnd(expect_val, 7967));
-    if lv != 0 && bitAnd(lv, ex_c) != 0 { #opTypeErr((lv, expect_val)) }
-    else if rv != 0 && bitAnd(rv, ex_c) != 0 { #opTypeErr((rv, expect_val)) }
-    else {
-        local atoms = bitOr(bitAnd(lhs, 7936), bitAnd(rhs, 7936));
-        if lv == 0 || rv == 0 { #bubbled(atoms) } else { #bubbled(bitOr(out_val, bitOr(atoms, extra_atoms))) }
-    }
+  lv = bitAnd(lhs, 31); rv = bitAnd(rhs, 31);
+  ex_c = bitXor(7967, bitAnd(expect_val, 7967));
+  if lv != 0 && bitAnd(lv, ex_c) != 0 { #opTypeErr((lv, expect_val)) }
+  else if rv != 0 && bitAnd(rv, ex_c) != 0 { #opTypeErr((rv, expect_val)) }
+  else {
+    atoms = bitOr(bitAnd(lhs, 7936), bitAnd(rhs, 7936));
+    if lv == 0 || rv == 0 { #bubbled(atoms) } else { #bubbled(bitOr(out_val, bitOr(atoms, extra_atoms))) }
+  }
 };
 
+/// Verifies that [handled_mask] (or [has_wild]) exhaustively covers every variant in [scrut_ty].
 check_exhaustiveness(scrut_ty: int, handled_mask: int, has_wild: bool) -> ExhaustRes =
-    if has_wild { #exhaustive } else {
-        local missing = bitAnd(scrut_ty, bitXor(7967, bitAnd(handled_mask, 7967)));
-        if missing == 0 { #exhaustive } else { #nonExhaustive(missing) }
-    };
+  if has_wild { #exhaustive } else {
+    missing = bitAnd(scrut_ty, bitXor(7967, bitAnd(handled_mask, 7967)));
+    if missing == 0 { #exhaustive } else { #nonExhaustive(missing) }
+  };
 
 // --- Flat AST Arena & Versioned Collision-Free Checking Environment ---
 
+/// Single `match` arm pairing a pattern bitmask with body expression index.
 struct MatchArm { pat_mask: int, body: int }
+/// Flat AST node stored inside [`AstArena`].
 struct AstNode { tag: int, a: int, b: int, c: int, arms: [MatchArm], stmts: [BlockStmt] }
+/// Flat-vector AST arena for the self-hosted checker.
 struct AstArena { nodes: [AstNode] }
+/// Updated arena and allocated node index returned by [`ast_add`].
 struct AstAddRes { ast: AstArena, id: int }
 
-ast_node(tag: int, a: int, b: int, c: int) -> AstNode = AstNode(tag: tag, a: a, b: b, c: c, arms: [], stmts: []);
-e_int(n: int) -> AstNode = AstNode(tag: 1, a: n, b: 0, c: 0, arms: [], stmts: []);
-e_bool(v: bool) -> AstNode = AstNode(tag: 2, a: if v { 1 } else { 0 }, b: 0, c: 0, arms: [], stmts: []);
-e_atom(t: int) -> AstNode = AstNode(tag: 3, a: t, b: 0, c: 0, arms: [], stmts: []);
-e_var(sym: int) -> AstNode = AstNode(tag: 4, a: sym, b: 0, c: 0, arms: [], stmts: []);
-e_proj(rec_sym: int, field_id: int) -> AstNode = AstNode(tag: 5, a: rec_sym, b: field_id, c: 0, arms: [], stmts: []);
-e_add(l: int, r: int) -> AstNode = AstNode(tag: 6, a: l, b: r, c: 0, arms: [], stmts: []);
-e_div(l: int, r: int) -> AstNode = AstNode(tag: 7, a: l, b: r, c: 0, arms: [], stmts: []);
-e_eq(l: int, r: int) -> AstNode = AstNode(tag: 8, a: l, b: r, c: 0, arms: [], stmts: []);
-e_is(target: int, mask: int) -> AstNode = AstNode(tag: 9, a: target, b: mask, c: 0, arms: [], stmts: []);
-e_not(inner: int) -> AstNode = AstNode(tag: 10, a: inner, b: 0, c: 0, arms: [], stmts: []);
-e_and(l: int, r: int) -> AstNode = AstNode(tag: 11, a: l, b: r, c: 0, arms: [], stmts: []);
-e_if(cond: int, thn: int, els: int) -> AstNode = AstNode(tag: 12, a: cond, b: thn, c: els, arms: [], stmts: []);
-e_else(expr: int, mask: int, fallback: int) -> AstNode = AstNode(tag: 13, a: expr, b: mask, c: fallback, arms: [], stmts: []);
-e_match(scrut: int, arms: [MatchArm], has_wild: bool) -> AstNode = AstNode(tag: 14, a: scrut, b: if has_wild { 1 } else { 0 }, c: 0, arms: arms, stmts: []);
-e_block(stmts: [BlockStmt], tail: int, has_tail: bool) -> AstNode = AstNode(tag: 15, a: tail, b: if has_tail { 1 } else { 0 }, c: 0, arms: [], stmts: stmts);
-
+ast_node(tag: int, a: int, b: int, c: int) -> AstNode = AstNode(tag:, a:, b:, c:, arms: [], stmts: []);
+e_int(n: int) -> AstNode = ast_node(1, n, 0, 0);
+e_bool(v: bool) -> AstNode = ast_node(2, if v { 1 } else { 0 }, 0, 0);
+e_atom(t: int) -> AstNode = ast_node(3, t, 0, 0);
+e_var(sym: int) -> AstNode = ast_node(4, sym, 0, 0);
+e_proj(rec_sym: int, field_id: int) -> AstNode = ast_node(5, rec_sym, field_id, 0);
+e_add(l: int, r: int) -> AstNode = ast_node(6, l, r, 0);
+e_div(l: int, r: int) -> AstNode = ast_node(7, l, r, 0);
+e_eq(l: int, r: int) -> AstNode = ast_node(8, l, r, 0);
+e_is(target: int, mask: int) -> AstNode = ast_node(9, target, mask, 0);
+e_not(inner: int) -> AstNode = ast_node(10, inner, 0, 0);
+e_and(l: int, r: int) -> AstNode = ast_node(11, l, r, 0);
+e_if(cond: int, thn: int, els: int) -> AstNode = ast_node(12, cond, thn, els);
+e_else(expr: int, mask: int, fallback: int) -> AstNode = ast_node(13, expr, mask, fallback);
+e_match(scrut: int, arms: [MatchArm], has_wild: bool) -> AstNode =
+  AstNode(tag: 14, a: scrut, b: if has_wild { 1 } else { 0 }, c: 0, arms:, stmts: []);
+e_block(stmts: [BlockStmt], tail: int, has_tail: bool) -> AstNode =
+  AstNode(tag: 15, a: tail, b: if has_tail { 1 } else { 0 }, c: 0, arms: [], stmts:);
+/// Creates an empty [`AstArena`].
 ast_new() -> AstArena = AstArena(nodes: []);
-ast_add(ast: AstArena, node: AstNode) -> AstAddRes = AstAddRes(ast: AstArena(nodes: ast.nodes.push(node)), id: ast.nodes.len);
-ast_get(ast: AstArena, id: int) -> AstNode = ast.nodes[id] else #outOfBounds -> AstNode(tag: 0, a: 0, b: 0, c: 0, arms: [], stmts: []);
-
+/// Appends [node] to [ast] and returns the updated arena and new node id.
+ast_add(ast: AstArena, node: AstNode) -> AstAddRes =
+  AstAddRes(ast: AstArena(nodes: ast.nodes.push(node)), id: ast.nodes.len);
+/// Fetches node [id] from [ast], returning a sentinel tag-0 node on `#outOfBounds`.
+ast_get(ast: AstArena, id: int) -> AstNode =
+  ast.nodes[id] else #outOfBounds -> ast_node(0, 0, 0, 0);
+/// Zigzag-encodes signed integer [x] to a non-negative integer.
 zz_nat(x: int) -> int = bin_zigzag_encode(x);
-
+/// Cantor-pairs signed integers [a] and [b] into a collision-free non-negative key.
 pair_key(a: int, b: int) -> int = {
-    local x = bin_zigzag_encode(a); local y = bin_zigzag_encode(b); local s = x + y;
-    shr(s * (s + 1), 1) + y
+  x = bin_zigzag_encode(a); y = bin_zigzag_encode(b); s = x + y;
+  shr(s * (s + 1), 1) + y
 };
-
+/// Versioned lexical type and alias-preimage checking environment.
 struct CheckEnv { entries: Map(int, int), next_ver: int }
+/// Creates an empty [`CheckEnv`].
 check_env_new() -> CheckEnv = CheckEnv(entries: Map(), next_ver: 1);
-
+/// Binds variable [sym] to type mask [ty] at a fresh version in [env].
 env_bind_var(env: CheckEnv, sym: int, ty: int) -> CheckEnv = {
-    local b = bin_zigzag_encode(sym) * 5; local v = env.next_ver;
-    CheckEnv(entries: env.entries.set(b, ty).set(b + 1, v).set(b + 2, -1).set(b + 3, -1), next_ver: v + 1)
+  b = bin_zigzag_encode(sym) * 5; v = env.next_ver;
+  CheckEnv(entries: env.entries.set(b, ty).set(b + 1, v).set(b + 2, -1).set(b + 3, -1), next_ver: v + 1)
 };
-
+/// Binds alias [sym] tracking [orig_sym]'s version for sound preimage narrowing.
 env_bind_alias(env: CheckEnv, sym: int, orig_sym: int, ty: int) -> CheckEnv = {
-    local b = bin_zigzag_encode(sym) * 5; local v = env.next_ver;
-    local orig_ver = env.entries[bin_zigzag_encode(orig_sym) * 5 + 1] else #notFound -> -1;
-    CheckEnv(entries: env.entries.set(b, ty).set(b + 1, v).set(b + 2, orig_sym).set(b + 3, orig_ver), next_ver: v + 1)
+  b = bin_zigzag_encode(sym) * 5; v = env.next_ver;
+  orig_ver = env.entries[bin_zigzag_encode(orig_sym) * 5 + 1] else #notFound -> -1;
+  es = env.entries.set(b, ty).set(b + 1, v).set(b + 2, orig_sym).set(b + 3, orig_ver);
+  CheckEnv(entries: es, next_ver: v + 1)
 };
-
+/// Binds record field `(rec_sym, field_id)` to type mask [ty] in [env].
 env_bind_field(env: CheckEnv, rec_sym: int, field_id: int, ty: int) -> CheckEnv =
-    CheckEnv(entries: env.entries.set(pair_key(rec_sym, field_id) * 5 + 4, ty), next_ver: env.next_ver);
-
+  CheckEnv(entries: env.entries.set(pair_key(rec_sym, field_id) * 5 + 4, ty), next_ver: env.next_ver);
+/// Looks up variable [sym]'s current type mask in [env] (or `-1` if unbound).
 env_var_ty(env: CheckEnv, sym: int) -> int = env.entries[bin_zigzag_encode(sym) * 5] else #notFound -> -1;
-env_field_ty(env: CheckEnv, rec_sym: int, field_id: int) -> int = env.entries[pair_key(rec_sym, field_id) * 5 + 4] else #notFound -> -1;
+/// Looks up record field `(rec_sym, field_id)`'s current type mask in [env] (or `-1`).
+env_field_ty(env: CheckEnv, rec_sym: int, field_id: int) -> int =
+  env.entries[pair_key(rec_sym, field_id) * 5 + 4] else #notFound -> -1;
 
+/// Narrows [sym] and its unshadowed alias preimage by [mask] according to [is_true].
 narrow_var_and_preimage(env: CheckEnv, sym: int, mask: int, is_true: bool) -> CheckEnv = {
-    local b = bin_zigzag_encode(sym) * 5;
-    local cur = env.entries[b] else #notFound -> -1;
-    if cur < 0 { env } else {
-        local m1 = env.entries.set(b, if is_true { bitAnd(cur, mask) } else { bitAnd(cur, bitXor(7967, bitAnd(mask, 7967))) });
-        local orig = m1[b + 2] else #notFound -> -1;
-        local ov = m1[b + 3] else #notFound -> -1;
-        local ob = bin_zigzag_encode(orig) * 5;
-        local m2 = if ov >= 0 && (m1[ob + 1] else #notFound -> -2) == ov {
-            local oc = m1[ob] else #notFound -> -1;
-            if oc >= 0 { m1.set(ob, if is_true { bitAnd(oc, mask) } else { bitAnd(oc, bitXor(7967, bitAnd(mask, 7967))) }) } else { m1 }
-        } else { m1 };
-        CheckEnv(entries: m2, next_ver: env.next_ver)
-    }
+  b = bin_zigzag_encode(sym) * 5;
+  cur = env.entries[b] else #notFound -> -1;
+  if cur < 0 { env } else {
+    nt = if is_true { bitAnd(cur, mask) } else { ty_strip(cur, mask) };
+    m1 = env.entries.set(b, nt);
+    orig = m1[b + 2] else #notFound -> -1;
+    ov = m1[b + 3] else #notFound -> -1;
+    ob = bin_zigzag_encode(orig) * 5;
+    m2 = if ov >= 0 && (m1[ob + 1] else #notFound -> -2) == ov {
+      oc = m1[ob] else #notFound -> -1;
+      if oc >= 0 { m1.set(ob, if is_true { bitAnd(oc, mask) } else { ty_strip(oc, mask) }) } else { m1 }
+    } else { m1 };
+    CheckEnv(entries: m2, next_ver: env.next_ver)
+  }
 };
 
+/// Narrows variable or record-field expression [target_eid] by [mask] in [env].
 narrow_target(ast: AstArena, env: CheckEnv, target_eid: int, mask: int, is_true: bool) -> CheckEnv = {
-    local t = ast_get(ast, target_eid);
-    if t.tag == 4 { narrow_var_and_preimage(env, t.a, mask, is_true) }
-    else if t.tag == 5 {
-        local cur = env_field_ty(env, t.a, t.b);
-        if cur < 0 { env } else { env_bind_field(env, t.a, t.b, if is_true { bitAnd(cur, mask) } else { bitAnd(cur, bitXor(7967, bitAnd(mask, 7967))) }) }
-    } else { env }
+  t = ast_get(ast, target_eid);
+  if t.tag == 4 { narrow_var_and_preimage(env, t.a, mask, is_true) }
+  else if t.tag == 5 {
+    cur = env_field_ty(env, t.a, t.b);
+    if cur < 0 { env }
+    else { env_bind_field(env, t.a, t.b, if is_true { bitAnd(cur, mask) } else { ty_strip(cur, mask) }) }
+  } else { env }
 };
-
+/// Applies occurrence narrowing from boolean condition [cond_eid] for branch polarity [branch_is_true].
 narrow_env(ast: AstArena, env: CheckEnv, cond_eid: int, branch_is_true: bool, fuel: int) -> CheckEnv =
-    if fuel <= 0 { env } else {
-        local c = ast_get(ast, cond_eid);
-        if c.tag == 9 { narrow_target(ast, env, c.a, c.b, branch_is_true) }
-        else if c.tag == 10 { narrow_env(ast, env, c.a, !branch_is_true, fuel - 1) }
-        else if c.tag == 11 && branch_is_true { narrow_env(ast, narrow_env(ast, env, c.a, branch_is_true, fuel - 1), c.b, branch_is_true, fuel - 1) }
-        else { env }
-    };
-
+  if fuel <= 0 { env } else {
+    c = ast_get(ast, cond_eid);
+    if c.tag == 9 { narrow_target(ast, env, c.a, c.b, branch_is_true) }
+    else if c.tag == 10 { narrow_env(ast, env, c.a, !branch_is_true, fuel - 1) }
+    else if c.tag == 11 && branch_is_true {
+      e1 = narrow_env(ast, env, c.a, branch_is_true, fuel - 1);
+      narrow_env(ast, e1, c.b, branch_is_true, fuel - 1)
+    } else { env }
+  };
 // --- Unified Single-Pass Bidirectional Checker & AST-to-ZIR Elaborator ---
-
+/// Elaborated ZIR instruction node emitted by [`elab_to_zir`].
 struct ZirNode { tag: int, a: int, b: int, c: int }
+/// Flat-vector ZIR builder tracking emitted nodes and inferred types.
 struct ZirBuilder { nodes: [ZirNode], types: [int] }
+/// Single-step result returned by bidirectional elaboration helpers.
 struct ElabStep { ok: bool, builder: ZirBuilder, id: int, ty: int, err_code: int, err_info: int }
-
+/// Creates an empty [`ZirBuilder`].
 zir_builder_new() -> ZirBuilder = ZirBuilder(nodes: [], types: []);
-step_err(b: ZirBuilder, code: int, info: int) -> ElabStep = ElabStep(ok: false, builder: b, id: -1, ty: 0, err_code: code, err_info: info);
-
+/// Constructs a failed [`ElabStep`] carrying error [code] and diagnostic [info].
+step_err(b: ZirBuilder, code: int, info: int) -> ElabStep =
+  ElabStep(ok: false, builder: b, id: -1, ty: 0, err_code: code, err_info: info);
+/// Emits one [`ZirNode`] with inferred type [ty] into builder [b].
 step_emit(b: ZirBuilder, tag: int, a: int, arg_b: int, c: int, ty: int) -> ElabStep = {
-    local id = b.nodes.len;
-    ElabStep(ok: true, builder: ZirBuilder(nodes: b.nodes.push(ZirNode(tag: tag, a: a, b: arg_b, c: c)), types: b.types.push(ty)), id: id, ty: ty, err_code: 0, err_info: 0)
+  id = b.nodes.len;
+  nb = ZirBuilder(nodes: b.nodes.push(ZirNode(tag:, a:, b: arg_b, c:)), types: b.types.push(ty));
+  ElabStep(ok: true, builder: nb, id:, ty:, err_code: 0, err_info: 0)
 };
 
+/// Elaborates literal, variable, or field-projection leaf node [n].
 elab_leaf(env: CheckEnv, b: ZirBuilder, n: AstNode) -> ElabStep =
-    if n.tag == 1 { step_emit(b, 1, n.a, 0, 0, 4) }
-    else if n.tag == 2 { step_emit(b, 2, n.a, 0, 0, 2) }
-    else if n.tag == 3 { step_emit(b, 3, n.a, 0, 0, n.a) }
-    else if n.tag == 4 {
-        local t = env_var_ty(env, n.a);
-        if t < 0 { step_err(b, 1, n.a) } else { step_emit(b, 4, n.a, 0, 0, t) }
-    } else {
-        local t = env_field_ty(env, n.a, n.b);
-        if t < 0 { step_err(b, 1, n.b) } else { step_emit(b, 5, n.a, n.b, 0, t) }
-    };
+  if n.tag == 1 { step_emit(b, 1, n.a, 0, 0, 4) }
+  else if n.tag == 2 { step_emit(b, 2, n.a, 0, 0, 2) }
+  else if n.tag == 3 { step_emit(b, 3, n.a, 0, 0, n.a) }
+  else if n.tag == 4 {
+    t = env_var_ty(env, n.a);
+    if t < 0 { step_err(b, 1, n.a) } else { step_emit(b, 4, n.a, 0, 0, t) }
+  } else {
+    t = env_field_ty(env, n.a, n.b);
+    if t < 0 { step_err(b, 1, n.b) } else { step_emit(b, 5, n.a, n.b, 0, t) }
+  };
 
-elab_binop(ast: AstArena, env: CheckEnv, b: ZirBuilder, tag: int, l_id: int, r_id: int, fuel: int) -> ElabStep = {
-    local l = elab_step(ast, env, b, l_id, fuel - 1);
-    if !l.ok { l } else {
-        local r = elab_step(ast, env, l.builder, r_id, fuel - 1);
-        if !r.ok { r }
-        else if tag == 8 { step_emit(r.builder, 8, l.id, r.id, 0, bitOr(2, bitOr(bitAnd(l.ty, 7936), bitAnd(r.ty, 7936)))) }
-        else {
-            match bubble_binary_atoms(l.ty, r.ty, 4, 4, if tag == 7 { 256 } else { 0 }) {
-                #opTypeErr(bad) -> step_err(r.builder, 2, bad[0]),
-                #bubbled(out_ty) -> step_emit(r.builder, tag, l.id, r.id, 0, out_ty),
-            }
-        }
+/// Elaborates arithmetic or equality binary operation with failure-atom bubbling.
+elab_binop(
+  ast: AstArena, env: CheckEnv, b: ZirBuilder, tag: int, l_id: int, r_id: int, fuel: int,
+) -> ElabStep = {
+  l = elab_step(ast, env, b, l_id, fuel - 1);
+  if !l.ok { l } else {
+    r = elab_step(ast, env, l.builder, r_id, fuel - 1);
+    if !r.ok { r }
+    else if tag == 8 {
+      step_emit(r.builder, 8, l.id, r.id, 0, bitOr(2, bitOr(bitAnd(l.ty, 7936), bitAnd(r.ty, 7936))))
+    } else {
+      match bubble_binary_atoms(l.ty, r.ty, 4, 4, if tag == 7 { 256 } else { 0 }) {
+        #opTypeErr(bad) -> step_err(r.builder, 2, bad[0]),
+        #bubbled(out_ty) -> step_emit(r.builder, tag, l.id, r.id, 0, out_ty),
+      }
     }
+  }
 };
 
+/// Elaborates [eid] and checks that its inferred type is a subtype of `bool`.
 elab_bool(ast: AstArena, env: CheckEnv, b: ZirBuilder, eid: int, fuel: int) -> ElabStep = {
-    local r = elab_step(ast, env, b, eid, fuel - 1);
-    if !r.ok || bitAnd(r.ty, bitXor(7967, 2)) == 0 { r } else { step_err(r.builder, 3, r.ty) }
+  r = elab_step(ast, env, b, eid, fuel - 1);
+  if !r.ok || bitAnd(r.ty, bitXor(7967, 2)) == 0 { r } else { step_err(r.builder, 3, r.ty) }
 };
 
+/// Elaborates binary, type-test (`is`), logical-not, and short-circuit `&&` operator nodes.
 elab_op(ast: AstArena, env: CheckEnv, b: ZirBuilder, n: AstNode, fuel: int) -> ElabStep =
-    if n.tag <= 8 { elab_binop(ast, env, b, n.tag, n.a, n.b, fuel) }
-    else if n.tag == 9 {
-        local t = elab_step(ast, env, b, n.a, fuel - 1);
-        if !t.ok { t } else { step_emit(t.builder, 9, t.id, n.b, 0, 2) }
-    } else if n.tag == 10 {
-        local t = elab_bool(ast, env, b, n.a, fuel);
-        if !t.ok { t } else { step_emit(t.builder, 10, t.id, 0, 0, 2) }
-    } else {
-        local l = elab_bool(ast, env, b, n.a, fuel);
-        if !l.ok { l } else {
-            local r = elab_bool(ast, narrow_env(ast, env, n.a, ast.nodes.len != 4611686018427387903, ast.nodes.len + 16), l.builder, n.b, fuel);
-            if !r.ok { r } else { step_emit(r.builder, 11, l.id, r.id, 0, 2) }
-        }
-    };
+  if n.tag <= 8 { elab_binop(ast, env, b, n.tag, n.a, n.b, fuel) }
+  else if n.tag == 9 {
+    t = elab_step(ast, env, b, n.a, fuel - 1);
+    if !t.ok { t } else { step_emit(t.builder, 9, t.id, n.b, 0, 2) }
+  } else if n.tag == 10 {
+    t = elab_bool(ast, env, b, n.a, fuel);
+    if !t.ok { t } else { step_emit(t.builder, 10, t.id, 0, 0, 2) }
+  } else {
+    l = elab_bool(ast, env, b, n.a, fuel);
+    if !l.ok { l } else {
+      e_rhs = narrow_env(ast, env, n.a, ast.nodes.len != 4611686018427387903, ast.nodes.len + 16);
+      r = elab_bool(ast, e_rhs, l.builder, n.b, fuel);
+      if !r.ok { r } else { step_emit(r.builder, 11, l.id, r.id, 0, 2) }
+    }
+  };
 
-elab_stmts(ast: AstArena, env: CheckEnv, b: ZirBuilder, stmts: [BlockStmt], idx: int, tail_eid: int, form_code: int, fuel: int) -> ElabStep =
-    if idx >= stmts.len {
-        if form_code == 1 { elab_step(ast, env, b, tail_eid, fuel - 1) } else { step_emit(b, 1, 0, 0, 0, if form_code == 2 { 16 } else { 1 }) }
-    } else {
-        local st = stmts[idx] else #outOfBounds -> BlockStmt(kind: 4, sym: 0, expr: 0);
-        local rhs = elab_step(ast, env, b, st.expr, fuel - 1);
-        if !rhs.ok { rhs } else if st.kind == 1 || st.kind == 2 {
-            local rn = ast_get(ast, st.expr);
-            local ne = if st.kind == 1 && rn.tag == 4 { env_bind_alias(env, st.sym, rn.a, rhs.ty) } else { env_bind_var(env, st.sym, rhs.ty) };
-            local rest = elab_stmts(ast, ne, rhs.builder, stmts, idx + 1, tail_eid, form_code, fuel);
-            if !rest.ok { rest } else { step_emit(rest.builder, 14, st.sym, rhs.id, rest.id, if form_code == 2 { 16 } else { rest.ty }) }
-        } else { elab_stmts(ast, env, rhs.builder, stmts, idx + 1, tail_eid, form_code, fuel) }
-    };
+/// Elaborates a validated block statement list starting at [idx], binding locals and aliases.
+elab_stmts(
+  ast: AstArena, env: CheckEnv, b: ZirBuilder,
+  stmts: [BlockStmt], idx: int, tail_eid: int, form_code: int, fuel: int,
+) -> ElabStep =
+  if idx >= stmts.len {
+    if form_code == 1 { elab_step(ast, env, b, tail_eid, fuel - 1) }
+    else { step_emit(b, 1, 0, 0, 0, if form_code == 2 { 16 } else { 1 }) }
+  } else {
+    st = stmts[idx] else #outOfBounds -> BlockStmt(kind: 4, sym: 0, expr: 0);
+    rhs = elab_step(ast, env, b, st.expr, fuel - 1);
+    if !rhs.ok { rhs } else if st.kind == 1 || st.kind == 2 {
+      rn = ast_get(ast, st.expr);
+      ne = if st.kind == 1 && rn.tag == 4 { env_bind_alias(env, st.sym, rn.a, rhs.ty) }
+        else { env_bind_var(env, st.sym, rhs.ty) };
+      rest = elab_stmts(ast, ne, rhs.builder, stmts, idx + 1, tail_eid, form_code, fuel);
+      if !rest.ok { rest }
+      else { step_emit(rest.builder, 14, st.sym, rhs.id, rest.id, if form_code == 2 { 16 } else { rest.ty }) }
+    } else { elab_stmts(ast, env, rhs.builder, stmts, idx + 1, tail_eid, form_code, fuel) }
+  };
 
-elab_match_arms(ast: AstArena, env: CheckEnv, b: ZirBuilder, scrut_zid: int, scrut_eid: int, arms: [MatchArm], idx: int, cov: int, fuel: int) -> (ElabStep, int) =
-    if idx >= arms.len { (step_err(b, 4, 7967), cov) } else {
-        local arm = arms[idx] else #outOfBounds -> MatchArm(pat_mask: 0, body: 0);
-        local rem_env = if cov != 0 { narrow_target(ast, env, scrut_eid, cov, ast.nodes.len == 4611686018427387903) } else { env };
-        local arm_env = if arm.pat_mask != 0 { narrow_target(ast, rem_env, scrut_eid, arm.pat_mask, ast.nodes.len != 4611686018427387903) } else { rem_env };
-        local body_r = elab_step(ast, arm_env, b, arm.body, fuel - 1);
-        local next_cov = if arm.pat_mask == 0 { 7967 } else { bitOr(cov, arm.pat_mask) };
-        if !body_r.ok || idx + 1 >= arms.len || arm.pat_mask == 0 { (body_r, next_cov) } else {
-            local test_r = step_emit(body_r.builder, 9, scrut_zid, arm.pat_mask, 0, 2);
-            local rest = elab_match_arms(ast, env, test_r.builder, scrut_zid, scrut_eid, arms, idx + 1, next_cov, fuel);
-            if !rest[0].ok { rest } else { (step_emit(rest[0].builder, 12, test_r.id, body_r.id, rest[0].id, bitOr(body_r.ty, rest[0].ty)), rest[1]) }
-        }
-    };
+/// Elaborates `match` arms sequentially, narrowing residual scrutinee types and tracking coverage [cov].
+elab_match_arms(
+  ast: AstArena, env: CheckEnv, b: ZirBuilder,
+  scrut_zid: int, scrut_eid: int, arms: [MatchArm], idx: int, cov: int, fuel: int,
+) -> (ElabStep, int) =
+  if idx >= arms.len { (step_err(b, 4, 7967), cov) } else {
+    arm = arms[idx] else #outOfBounds -> MatchArm(pat_mask: 0, body: 0);
+    is_f = ast.nodes.len == 4611686018427387903;
+    rem_env = if cov != 0 { narrow_target(ast, env, scrut_eid, cov, is_f) } else { env };
+    arm_env = if arm.pat_mask != 0 {
+      narrow_target(ast, rem_env, scrut_eid, arm.pat_mask, !is_f)
+    } else { rem_env };
+    body_r = elab_step(ast, arm_env, b, arm.body, fuel - 1);
+    next_cov = if arm.pat_mask == 0 { 7967 } else { bitOr(cov, arm.pat_mask) };
+    if !body_r.ok || idx + 1 >= arms.len || arm.pat_mask == 0 { (body_r, next_cov) } else {
+      test_r = step_emit(body_r.builder, 9, scrut_zid, arm.pat_mask, 0, 2);
+      rest = elab_match_arms(ast, env, test_r.builder, scrut_zid, scrut_eid, arms, idx + 1, next_cov, fuel);
+      if !rest[0].ok { rest } else {
+        m_ty = bitOr(body_r.ty, rest[0].ty);
+        (step_emit(rest[0].builder, 12, test_r.id, body_r.id, rest[0].id, m_ty), rest[1])
+      }
+    }
+  };
 
+/// Elaborates `if`, `else #atom`, `match`, and 4-form block control-flow AST nodes.
 elab_ctrl(ast: AstArena, env: CheckEnv, b: ZirBuilder, n: AstNode, eid: int, fuel: int) -> ElabStep =
-    if n.tag == 12 {
-        local c = elab_bool(ast, env, b, n.a, fuel);
-        if !c.ok { c } else {
-            local nf = ast.nodes.len + 16;
-            local t = elab_step(ast, narrow_env(ast, env, n.a, ast.nodes.len != 4611686018427387903, nf), c.builder, n.b, fuel - 1);
-            if !t.ok { t } else {
-                local f = elab_step(ast, narrow_env(ast, env, n.a, ast.nodes.len == 4611686018427387903, nf), t.builder, n.c, fuel - 1);
-                if !f.ok { f } else { step_emit(f.builder, 12, c.id, t.id, f.id, bitOr(t.ty, f.ty)) }
-            }
+  if n.tag == 12 {
+    c = elab_bool(ast, env, b, n.a, fuel);
+    if !c.ok { c } else {
+      nf = ast.nodes.len + 16;
+      is_f = ast.nodes.len == 4611686018427387903;
+      t = elab_step(ast, narrow_env(ast, env, n.a, !is_f, nf), c.builder, n.b, fuel - 1);
+      if !t.ok { t } else {
+        f = elab_step(ast, narrow_env(ast, env, n.a, is_f, nf), t.builder, n.c, fuel - 1);
+        if !f.ok { f } else { step_emit(f.builder, 12, c.id, t.id, f.id, bitOr(t.ty, f.ty)) }
+      }
+    }
+  } else if n.tag == 13 {
+    if n.b <= 0 || bitAnd(n.b, 31) != 0 || bitAnd(n.b, bitXor(7967, 7936)) != 0 { step_err(b, 8, n.b) } else {
+      e = elab_step(ast, env, b, n.a, fuel - 1);
+      if !e.ok { e } else {
+        f = elab_step(ast, env, e.builder, n.c, fuel - 1);
+        if !f.ok { f } else { step_emit(f.builder, 13, e.id, n.b, f.id, bitOr(ty_strip(e.ty, n.b), f.ty)) }
+      }
+    }
+  } else if n.tag == 14 {
+    sc = elab_step(ast, env, b, n.a, fuel - 1);
+    if !sc.ok { sc }
+    else if n.arms.len == 0 {
+      if sc.ty == 0 { step_emit(sc.builder, 3, 4096, 0, 0, 0) } else { step_err(sc.builder, 4, sc.ty) }
+    } else {
+      z0 = if ast.nodes.len == 4611686018427387903 { 1 } else { 0 };
+      mr = elab_match_arms(ast, env, sc.builder, sc.id, n.a, n.arms, z0, z0, fuel);
+      if !mr[0].ok { mr[0] } else {
+        match check_exhaustiveness(sc.ty, mr[1], n.b != 0) {
+          #exhaustive -> mr[0],
+          #nonExhaustive(miss) -> step_err(mr[0].builder, 4, miss),
         }
-    } else if n.tag == 13 {
-        if n.b <= 0 || bitAnd(n.b, 31) != 0 || bitAnd(n.b, bitXor(7967, 7936)) != 0 { step_err(b, 8, n.b) } else {
-            local e = elab_step(ast, env, b, n.a, fuel - 1);
-            if !e.ok { e } else {
-                local f = elab_step(ast, env, e.builder, n.c, fuel - 1);
-                if !f.ok { f } else { step_emit(f.builder, 13, e.id, n.b, f.id, bitOr(bitAnd(e.ty, bitXor(7967, bitAnd(n.b, 7967))), f.ty)) }
-            }
-        }
-    } else if n.tag == 14 {
-        local sc = elab_step(ast, env, b, n.a, fuel - 1);
-        if !sc.ok { sc }
-        else if n.arms.len == 0 { if sc.ty == 0 { step_emit(sc.builder, 3, 4096, 0, 0, 0) } else { step_err(sc.builder, 4, sc.ty) } }
-        else {
-            local z0 = if ast.nodes.len == 4611686018427387903 { 1 } else { 0 };
-            local mr = elab_match_arms(ast, env, sc.builder, sc.id, n.a, n.arms, z0, z0, fuel);
-            if !mr[0].ok { mr[0] } else {
-                match check_exhaustiveness(sc.ty, mr[1], n.b != 0) {
-                    #exhaustive -> mr[0],
-                    #nonExhaustive(miss) -> step_err(mr[0].builder, 4, miss),
-                }
-            }
-        }
-    } else if n.tag == 15 {
-        local z0 = if ast.nodes.len == 4611686018427387903 { 1 } else { 0 };
-        local fc = match check_block_form(n.stmts, n.b != 0) {
-            #err_empty_block -> -5, #err_mixed_exposed_tail -> -6,
-            #form0_effect -> z0, #form1_value -> z0 + 1, #form2_record(_) -> z0 + 2,
-        };
-        if fc < 0 { step_err(b, 0 - fc, eid) } else { elab_stmts(ast, env, b, n.stmts, z0, n.a, fc, fuel) }
-    } else { step_err(b, 9, n.tag) };
-
-elab_step(ast: AstArena, env: CheckEnv, b: ZirBuilder, eid: int, fuel: int) -> ElabStep =
-    if fuel <= 0 { step_err(b, 2, eid) } else {
-        local n = ast_get(ast, eid);
-        if n.tag < 1 || n.tag > 15 { step_err(b, 9, n.tag) }
-        else if n.tag <= 5 { elab_leaf(env, b, n) }
-        else if n.tag <= 11 { elab_op(ast, env, b, n, fuel) }
-        else { elab_ctrl(ast, env, b, n, eid, fuel) }
+      }
+    }
+  } else if n.tag == 15 {
+    z0 = if ast.nodes.len == 4611686018427387903 { 1 } else { 0 };
+    fc = match check_block_form(n.stmts, n.b != 0) {
+      #err_empty_block -> -5, #err_mixed_exposed_tail -> -6,
+      #form0_effect -> z0, #form1_value -> z0 + 1, #form2_record(_) -> z0 + 2,
     };
+    if fc < 0 { step_err(b, 0 - fc, eid) } else { elab_stmts(ast, env, b, n.stmts, z0, n.a, fc, fuel) }
+  } else { step_err(b, 9, n.tag) };
 
+/// Dispatches bidirectional elaboration on AST expression [eid] bounded by [fuel].
+elab_step(ast: AstArena, env: CheckEnv, b: ZirBuilder, eid: int, fuel: int) -> ElabStep =
+  if fuel <= 0 { step_err(b, 2, eid) } else {
+    n = ast_get(ast, eid);
+    if n.tag < 1 || n.tag > 15 { step_err(b, 9, n.tag) }
+    else if n.tag <= 5 { elab_leaf(env, b, n) }
+    else if n.tag <= 11 { elab_op(ast, env, b, n, fuel) }
+    else { elab_ctrl(ast, env, b, n, eid, fuel) }
+  };
+
+/// Result of synthesis or checking (`#synthOk(ty_mask)` or `#synthErr((code, info))`).
 type SynthRes = #synthOk(int) | #synthErr((int, int));
+/// Completed single-pass elaborated ZIR unit returned by [`elab_to_zir`].
 struct ZirUnit { nodes: [ZirNode], types: [int], root: int, root_ty: int }
+/// Result of AST-to-ZIR elaboration (`#elabOk` or `#elabErr`).
 type ElabRes = #elabOk(ZirUnit) | #elabErr((int, int));
 
+/// Synthesizes the inferred type bitmask for expression [eid] in [env].
 synth_expr(ast: AstArena, env: CheckEnv, eid: int) -> SynthRes = {
-    local r = elab_step(ast, env, ZirBuilder(nodes: [], types: []), eid, ast.nodes.len * 2 + 64);
-    if r.ok { #synthOk(r.ty) } else { #synthErr((r.err_code, r.err_info)) }
+  r = elab_step(ast, env, ZirBuilder(nodes: [], types: []), eid, ast.nodes.len * 2 + 64);
+  if r.ok { #synthOk(r.ty) } else { #synthErr((r.err_code, r.err_info)) }
 };
-
+/// Checks that expression [eid] synthesizes a semantic subtype of [expected].
 check_expr(ast: AstArena, env: CheckEnv, eid: int, expected: int) -> SynthRes =
-    match synth_expr(ast, env, eid) {
-        #synthErr(e) -> #synthErr(e),
-        #synthOk(actual) -> if bitAnd(actual, bitXor(7967, bitAnd(expected, 7967))) == 0 { #synthOk(actual) } else { #synthErr((7, actual)) },
-    };
-
+  match synth_expr(ast, env, eid) {
+    #synthErr(e) -> #synthErr(e),
+    #synthOk(actual) -> if ty_is_sub(actual, expected) { #synthOk(actual) } else { #synthErr((7, actual)) },
+  };
+/// Elaborates [root_eid] into a typed [`ZirUnit`] in a single bidirectional pass.
 elab_to_zir(ast: AstArena, env: CheckEnv, root_eid: int) -> ElabRes = {
-    local r = elab_step(ast, env, ZirBuilder(nodes: [], types: []), root_eid, ast.nodes.len * 2 + 64);
-    if !r.ok { #elabErr((r.err_code, r.err_info)) }
-    else { #elabOk(ZirUnit(nodes: r.builder.nodes, types: r.builder.types, root: r.id, root_ty: r.ty)) }
+  r = elab_step(ast, env, ZirBuilder(nodes: [], types: []), root_eid, ast.nodes.len * 2 + 64);
+  if !r.ok { #elabErr((r.err_code, r.err_info)) }
+  else { #elabOk(ZirUnit(nodes: r.builder.nodes, types: r.builder.types, root: r.id, root_ty: r.ty)) }
 };
-
 // --- Pure Reference Evaluator for Elaborated ZIR ---
-
+/// Runtime value produced by [`eval_zir`].
 type ZirVal = #rv_int(int) | #rv_bool(bool) | #rv_atom(int);
-
+/// Maps tagged runtime pair [v] to its type bitmask bit.
 val_tag_bit(v: (int, int)) -> int = if v[0] == 1 { 4 } else if v[0] == 2 { 2 } else { v[1] };
-val_to_zir(v: (int, int)) -> ZirVal = if v[0] == 1 { #rv_int(v[1]) } else if v[0] == 2 { #rv_bool(v[1] != 0) } else { #rv_atom(v[1]) };
-zir_to_val(v: ZirVal) -> (int, int) = match v { #rv_int(n) -> (1, n), #rv_bool(b) -> (2, if b { 1 } else { 0 }), #rv_atom(a) -> (3, a) };
-
-eval_binop(nodes: [ZirNode], tag: int, l_id: int, r_id: int, vars: Map(int, ZirVal), fields: Map((int, int), ZirVal), fuel: int) -> (int, int) = {
-    local l = eval_step(nodes, l_id, vars, fields, fuel - 1);
-    if l[0] == 3 { l } else {
-        local r = eval_step(nodes, r_id, vars, fields, fuel - 1);
-        if r[0] == 3 { r }
-        else if tag == 8 { (2, if l[0] == r[0] && l[1] == r[1] { 1 } else { 0 }) }
-        else if l[0] != 1 || r[0] != 1 { (3, 2048) }
-        else if tag == 6 { (1, l[1] + r[1]) }
-        else { local rv = r[1]; if rv == 0 { (3, 256) } else { (1, l[1] div rv) } }
-    }
+/// Converts tagged pair [v] into a [`ZirVal`].
+val_to_zir(v: (int, int)) -> ZirVal =
+  if v[0] == 1 { #rv_int(v[1]) } else if v[0] == 2 { #rv_bool(v[1] != 0) } else { #rv_atom(v[1]) };
+/// Converts [`ZirVal`] [v] into a tagged `(kind, payload)` pair.
+zir_to_val(v: ZirVal) -> (int, int) = match v {
+  #rv_int(n) -> (1, n), #rv_bool(b) -> (2, if b { 1 } else { 0 }), #rv_atom(a) -> (3, a),
 };
-
+/// Evaluates binary arithmetic or equality ZIR node with atom bubbling.
+eval_binop(
+  nodes: [ZirNode], tag: int, l_id: int, r_id: int,
+  vars: Map(int, ZirVal), fields: Map((int, int), ZirVal), fuel: int,
+) -> (int, int) = {
+  l = eval_step(nodes, l_id, vars, fields, fuel - 1);
+  if l[0] == 3 { l } else {
+    r = eval_step(nodes, r_id, vars, fields, fuel - 1);
+    if r[0] == 3 { r }
+    else if tag == 8 { (2, if l[0] == r[0] && l[1] == r[1] { 1 } else { 0 }) }
+    else if l[0] != 1 || r[0] != 1 { (3, 2048) }
+    else if tag == 6 { (1, l[1] + r[1]) }
+    else { rv = r[1]; if rv == 0 { (3, 256) } else { (1, l[1] div rv) } }
+  }
+};
+/// Evaluates literal, variable, or field-projection ZIR leaf node [n].
 eval_leaf(n: ZirNode, vars: Map(int, ZirVal), fields: Map((int, int), ZirVal)) -> (int, int) =
-    if n.tag <= 3 { (n.tag, n.a) }
-    else if n.tag == 4 { zir_to_val(vars[n.a] else #notFound -> #rv_atom(512)) }
-    else { zir_to_val(fields[(n.a, n.b)] else #notFound -> #rv_atom(512)) };
-
-eval_ctrl(nodes: [ZirNode], n: ZirNode, vars: Map(int, ZirVal), fields: Map((int, int), ZirVal), fuel: int) -> (int, int) =
-    if n.tag == 14 {
-        local rv = eval_step(nodes, n.b, vars, fields, fuel - 1);
-        eval_step(nodes, n.c, vars.set(n.a, val_to_zir(rv)), fields, fuel - 1)
-    } else if n.tag == 13 {
-        local e = eval_step(nodes, n.a, vars, fields, fuel - 1);
-        if e[0] == 3 && bitAnd(e[1], n.b) != 0 { eval_step(nodes, n.c, vars, fields, fuel - 1) } else { e }
-    } else {
-        local c = eval_step(nodes, n.a, vars, fields, fuel - 1);
-        if c[0] == 3 { c } else if c[0] != 2 { (3, 2048) }
-        else if n.tag == 11 { if c[1] != 0 { eval_step(nodes, n.b, vars, fields, fuel - 1) } else { (2, 0) } }
-        else { eval_step(nodes, if c[1] != 0 { n.b } else { n.c }, vars, fields, fuel - 1) }
-    };
-
-eval_step(nodes: [ZirNode], zid: int, vars: Map(int, ZirVal), fields: Map((int, int), ZirVal), fuel: int) -> (int, int) =
-    if fuel <= 0 { (3, 4096) } else {
-        local n = nodes[zid] else #outOfBounds -> ZirNode(tag: 0, a: 4096, b: 0, c: 0);
-        if n.tag < 1 || n.tag > 14 { (3, 2048) }
-        else if n.tag <= 5 { eval_leaf(n, vars, fields) }
-        else if n.tag <= 8 { eval_binop(nodes, n.tag, n.a, n.b, vars, fields, fuel) }
-        else if n.tag == 9 { local v = eval_step(nodes, n.a, vars, fields, fuel - 1); (2, if bitAnd(val_tag_bit(v), n.b) != 0 { 1 } else { 0 }) }
-        else if n.tag == 10 {
-            local v = eval_step(nodes, n.a, vars, fields, fuel - 1);
-            if v[0] == 3 { v } else if v[0] == 2 { (2, if v[1] == 0 { 1 } else { 0 }) } else { (3, 2048) }
-        } else { eval_ctrl(nodes, n, vars, fields, fuel) }
-    };
-
+  if n.tag <= 3 { (n.tag, n.a) }
+  else if n.tag == 4 { zir_to_val(vars[n.a] else #notFound -> #rv_atom(512)) }
+  else { zir_to_val(fields[(n.a, n.b)] else #notFound -> #rv_atom(512)) };
+/// Evaluates `let`, `else #atom`, `&&`, and `if` ZIR control nodes.
+eval_ctrl(
+  nodes: [ZirNode], n: ZirNode, vars: Map(int, ZirVal), fields: Map((int, int), ZirVal), fuel: int,
+) -> (int, int) =
+  if n.tag == 14 {
+    rv = eval_step(nodes, n.b, vars, fields, fuel - 1);
+    eval_step(nodes, n.c, vars.set(n.a, val_to_zir(rv)), fields, fuel - 1)
+  } else if n.tag == 13 {
+    e = eval_step(nodes, n.a, vars, fields, fuel - 1);
+    if e[0] == 3 && bitAnd(e[1], n.b) != 0 { eval_step(nodes, n.c, vars, fields, fuel - 1) } else { e }
+  } else {
+    c = eval_step(nodes, n.a, vars, fields, fuel - 1);
+    if c[0] == 3 { c } else if c[0] != 2 { (3, 2048) }
+    else if n.tag == 11 {
+      if c[1] != 0 { eval_step(nodes, n.b, vars, fields, fuel - 1) } else { (2, 0) }
+    } else { eval_step(nodes, if c[1] != 0 { n.b } else { n.c }, vars, fields, fuel - 1) }
+  };
+/// Evaluates ZIR node [zid] bounded by [fuel].
+eval_step(
+  nodes: [ZirNode], zid: int, vars: Map(int, ZirVal), fields: Map((int, int), ZirVal), fuel: int,
+) -> (int, int) =
+  if fuel <= 0 { (3, 4096) } else {
+    n = nodes[zid] else #outOfBounds -> ZirNode(tag: 0, a: 4096, b: 0, c: 0);
+    if n.tag < 1 || n.tag > 14 { (3, 2048) }
+    else if n.tag <= 5 { eval_leaf(n, vars, fields) }
+    else if n.tag <= 8 { eval_binop(nodes, n.tag, n.a, n.b, vars, fields, fuel) }
+    else if n.tag == 9 {
+      v = eval_step(nodes, n.a, vars, fields, fuel - 1);
+      (2, if bitAnd(val_tag_bit(v), n.b) != 0 { 1 } else { 0 })
+    } else if n.tag == 10 {
+      v = eval_step(nodes, n.a, vars, fields, fuel - 1);
+      if v[0] == 3 { v } else if v[0] == 2 { (2, if v[1] == 0 { 1 } else { 0 }) } else { (3, 2048) }
+    } else { eval_ctrl(nodes, n, vars, fields, fuel) }
+  };
+/// Evaluates elaborated [`ZirUnit`] [unit] under variable and field bindings [vars] and [fields].
 eval_zir(unit: ZirUnit, vars: Map(int, ZirVal), fields: Map((int, int), ZirVal)) -> ZirVal =
-    val_to_zir(eval_step(unit.nodes, unit.root, vars, fields, unit.nodes.len * 2 + 64));
+  val_to_zir(eval_step(unit.nodes, unit.root, vars, fields, unit.nodes.len * 2 + 64));

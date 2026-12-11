@@ -1,358 +1,425 @@
-// Self-hosted canonical 110-column DotAssign formatter (`zed/compiler/dot_assign/format.zed`,
-// `design/03-05 §5.3`). Emits bare locals, flush `.x` / `.(a, b)` / `.{ a, b }`,
-// canonical `pl: pl -> pl:` argument punning, `IfStyle::{Block, ThenElse}` preservation,
-// and fail-closed idempotence verification matching Rust `zed-syntax::format`.
+//! Self-hosted canonical 110-column DotAssign formatter (`zed/compiler/dot_assign/format.zed`,
+//! `design/03-05 §5.3`). Emits bare locals, flush `.x` / `.(a, b)` / `.{ a, b }`, canonical `pl: pl -> pl:`
+//! argument punning, `IfStyle::{Block, ThenElse}` preservation, and fail-closed idempotence verification
+//! matching Rust `zed-syntax::format`.
 
 import dot_assign.model.{
-    DaAst, DaFmtOut, da_canon_width, da_gi, da_nd_annot, da_nd_atom, da_nd_bin, da_nd_block,
-    da_nd_bool, da_nd_call, da_nd_decl_bind, da_nd_decl_fn, da_nd_decl_struct, da_nd_else_fail,
-    da_nd_field, da_nd_for, da_nd_group, da_nd_ident, da_nd_if, da_nd_index, da_nd_int,
-    da_nd_loop, da_nd_match, da_nd_mut_call, da_nd_range, da_nd_rec_lit, da_nd_stmt_bind,
-    da_nd_stmt_break, da_nd_stmt_expr, da_nd_stmt_idx, da_nd_stmt_init, da_nd_stmt_push,
-    da_nd_stmt_return, da_nd_stmt_until, da_nd_stmt_while, da_nd_str, da_nd_tup_lit,
-    da_nd_unary, da_push_slice, da_slice_eq,
+  DaAst,
+  DaFmtOut,
+  da_canon_width,
+  da_gi,
+  da_nd_annot,
+  da_nd_atom,
+  da_nd_bin,
+  da_nd_block,
+  da_nd_bool,
+  da_nd_call,
+  da_nd_decl_bind,
+  da_nd_decl_fn,
+  da_nd_decl_struct,
+  da_nd_else_fail,
+  da_nd_field,
+  da_nd_for,
+  da_nd_group,
+  da_nd_ident,
+  da_nd_if,
+  da_nd_index,
+  da_nd_int,
+  da_nd_loop,
+  da_nd_match,
+  da_nd_mut_call,
+  da_nd_range,
+  da_nd_rec_lit,
+  da_nd_stmt_bind,
+  da_nd_stmt_break,
+  da_nd_stmt_expr,
+  da_nd_stmt_idx,
+  da_nd_stmt_init,
+  da_nd_stmt_push,
+  da_nd_stmt_return,
+  da_nd_stmt_until,
+  da_nd_stmt_while,
+  da_nd_str,
+  da_nd_tup_lit,
+  da_nd_unary,
+  da_push_slice,
+  da_slice_eq,
 };
+
 import dot_assign.syntax.{da_parse_module};
 
-local f_lit(o: [int], bs: [int]) -> [int] =
-    loop i { initial a = o; while i < bs.len; a' = a.push(da_gi(bs, i, 32)); }.a;
+/// Appends literal ASCII byte slice [bs] onto output buffer [o].
+local f_lit(o: [int], bs: [int]) -> [int] = loop i {
+  initial .a = o;
+  while i < bs.len;
+  a' = a.push(da_gi(bs, i, 32));
+}.a;
 
-local f_indent(o: [int], ind: int) -> [int] =
-    loop i { initial a = o; while i < ind; a' = a.push(32); }.a;
+/// Appends [ind] ASCII spaces onto output buffer [o].
+local f_indent(o: [int], ind: int) -> [int] = loop i {
+  initial .a = o;
+  while i < ind;
+  a' = a.push(32);
+}.a;
 
-local f_sym(o: [int], src: [int], ast: DaAst, sid: int) -> [int] =
-    if sid < 0 { o.push(95) } else {
-        da_push_slice(o, src, da_gi(ast.syms.starts, sid, 0), da_gi(ast.syms.ends, sid, 0))
-    };
+/// Appends interned symbol [sid] (or `_` when negative) from [src] onto [o].
+local f_sym(o: [int], src: [int], ast: DaAst, sid: int) -> [int] = if sid < 0 { o.push(95) } else {
+  da_push_slice(o, src, da_gi(ast.syms.starts, sid, 0), da_gi(ast.syms.ends, sid, 0))
+};
 
+/// Returns the canonical binding-power precedence of binary operator token [op].
 local f_bin_prec(op: int) -> int = match op {
-    56 -> 2, 58 -> 2, 55 -> 4, 57 -> 4,
-    44 -> 6, 45 -> 6, 46 -> 8, 47 -> 8, 48 -> 8, 49 -> 8,
-    60 -> 10, 61 -> 10, 50 -> 14, 51 -> 14, 52 -> 16, 53 -> 16, _ -> 0,
+  56 -> 2,
+  58 -> 2,
+  55 -> 4,
+  57 -> 4,
+  44 -> 6,
+  45 -> 6,
+  46 -> 8,
+  47 -> 8,
+  48 -> 8,
+  49 -> 8,
+  60 -> 10,
+  61 -> 10,
+  50 -> 14,
+  51 -> 14,
+  52 -> 16,
+  53 -> 16,
+  _ -> 0,
 };
 
+/// Maps binary operator token [op] to its canonical ASCII punctuation bytes.
 local f_op_bytes(op: int) -> [int] = match op {
-    44 -> [61, 61], 45 -> [33, 61], 46 -> [60], 47 -> [60, 61], 48 -> [62], 49 -> [62, 61],
-    50 -> [43], 51 -> [45], 52 -> [42], 53 -> [47], 55 -> [38, 38], 56 -> [124, 124],
-    57 -> [38, 38, 38], 58 -> [124, 124, 124], _ -> [63],
+  44 -> [61, 61],
+  45 -> [33, 61],
+  46 -> [60],
+  47 -> [60, 61],
+  48 -> [62],
+  49 -> [62, 61],
+  50 -> [43],
+  51 -> [45],
+  52 -> [42],
+  53 -> [47],
+  55 -> [38, 38],
+  56 -> [124, 124],
+  57 -> [38, 38, 38],
+  58 -> [124, 124, 124],
+  _ -> [63],
 };
 
-local f_unwrap(ast: DaAst, nid: int) -> int =
-    loop step {
-        initial cur = nid;
-        while step < 32 && da_gi(ast.tags, cur, 0) == da_nd_group();
-        cur' = da_gi(ast.a, cur, -1);
-    }.cur;
+/// Strips redundant parenthesized group wrappers around AST node [nid].
+local f_unwrap(ast: DaAst, nid: int) -> int = loop step {
+  initial .cur = nid;
+  while step < 32 && da_gi(ast.tags, cur, 0) == da_nd_group();
+  cur' = da_gi(ast.a, cur, -1);
+}.cur;
 
-local f_emit_expr(o: [int], src: [int], ast: DaAst, nid: int, min_p: int, ind: int) -> [int] = {
-    local u = f_unwrap(ast, nid);
-    local tg = da_gi(ast.tags, u, 0);
-    local fl = da_gi(ast.flags, u, 0);
-    local a = da_gi(ast.a, u, -1);
-    local b = da_gi(ast.b, u, -1);
-    local c = da_gi(ast.c, u, -1);
-    if tg == da_nd_int() || tg == da_nd_bool() || tg == da_nd_str()
-        || tg == da_nd_atom() || tg == da_nd_ident()
-    {
-        da_push_slice(o, src, da_gi(ast.starts, u, 0), da_gi(ast.ends, u, 0))
-    } else if tg == da_nd_unary() {
-        local need = 18 < min_p;
-        local o1 = if need { o.push(40) } else { o };
-        local o2 = f_emit_expr(o1.push(if fl == 51 { 45 } else { 33 }), src, ast, a, 18, ind);
-        if need { o2.push(41) } else { o2 }
-    } else if tg == da_nd_bin() {
-        local bp = f_bin_prec(fl);
-        local need = bp < min_p;
-        local o1 = if need { o.push(40) } else { o };
-        local lu = f_unwrap(ast, a);
-        local lmin = if fl == 56 && da_gi(ast.tags, lu, 0) == da_nd_if()
-            && da_gi(ast.flags, lu, 0) == 1
-        { bp + 1 } else { bp };
-        local o2 = f_emit_expr(o1, src, ast, a, lmin, ind);
-        local o3 = f_lit(o2.push(32), f_op_bytes(fl)).push(32);
-        local o4 = f_emit_expr(o3, src, ast, b, bp + 1, ind);
-        if need { o4.push(41) } else { o4 }
-    } else if tg == da_nd_range() {
-        local o1 = f_emit_expr(o, src, ast, a, 10, ind);
-        local sep = if fl == 1 { [46, 46, 61] } else { [46, 46, 60] };
-        f_emit_expr(f_lit(o1, sep), src, ast, b, 11, ind)
-    } else if tg == da_nd_field() {
-        f_sym(f_emit_expr(o, src, ast, a, 24, ind).push(46), src, ast, b)
-    } else if tg == da_nd_index() {
-        f_emit_expr(f_emit_expr(o, src, ast, a, 24, ind).push(91), src, ast, b, 0, ind).push(93)
-    } else if tg == da_nd_call() {
-        f_emit_call(o, src, ast, a, b, c, ind)
-    } else if tg == da_nd_mut_call() {
-        local o1 = f_sym(f_lit(f_emit_expr(o, src, ast, a, 24, ind), [42, 46]), src, ast, b);
-        f_emit_call_args(o1.push(40), src, ast, c, da_gi(ast.d, u, 0), ind).push(41)
-    } else if tg == da_nd_annot() {
-        local o1 = f_sym(o, src, ast, a).push(32);
-        f_emit_expr(o1, src, ast, b, min_p, ind)
-    } else if tg == da_nd_else_fail() {
-        local need = 1 < min_p;
-        local o1 = if need { o.push(40) } else { o };
-        local o2 = f_emit_expr(o1, src, ast, a, 1, ind);
-        local o3 = f_lit(f_sym(f_lit(o2, [32, 101, 108, 115, 101, 32]), src, ast, b), [32, 45, 62, 32]);
-        local o4 = f_emit_expr(o3, src, ast, c, 1, ind);
-        if need { o4.push(41) } else { o4 }
-    } else if tg == da_nd_if() {
-        f_emit_if(o, src, ast, fl, a, b, c, min_p, ind)
-    } else if tg == da_nd_block() {
-        f_emit_block(o, src, ast, a, b, c, ind)
-    } else if tg == da_nd_loop() {
-        local o1 = f_lit(o, [108, 111, 111, 112, 32]);
-        local o2 = if a >= 0 { f_sym(o1, src, ast, a).push(32) } else { o1 };
-        f_emit_expr(o2, src, ast, b, 0, ind)
-    } else if tg == da_nd_for() {
-        local o1 = f_lit(f_sym(f_lit(o, [102, 111, 114, 32]), src, ast, a), [32, 105, 110, 32]);
-        local o2 = f_emit_expr(o1, src, ast, b, 0, ind).push(32);
-        f_emit_expr(o2, src, ast, c, 0, ind)
-    } else if tg == da_nd_rec_lit() {
-        f_emit_rec_lit(o, src, ast, a, b, ind)
-    } else if tg == da_nd_tup_lit() {
-        f_emit_tup_lit(o, src, ast, a, b, ind)
-    } else {
-        da_push_slice(o, src, da_gi(ast.starts, u, 0), da_gi(ast.ends, u, 0))
-    }
-};
+/// Emits expression node [nid] into [o] with minimum precedence [min_p] and indentation [ind].
+local f_emit_expr(o: [int], src: [int], ast: DaAst, nid: int, min_p: int, ind: int) -> [int] {
+  u = f_unwrap(ast, nid);
+  tg = da_gi(ast.tags, u, 0);
+  fl = da_gi(ast.flags, u, 0);
+  a = da_gi(ast.a, u, -1);
+  b = da_gi(ast.b, u, -1);
+  c = da_gi(ast.c, u, -1);
+  if tg == da_nd_int()
+    || tg == da_nd_bool()
+    || tg == da_nd_str()
+    || tg == da_nd_atom()
+    || tg == da_nd_ident() {
+    da_push_slice(o, src, da_gi(ast.starts, u, 0), da_gi(ast.ends, u, 0))
+  } else if tg == da_nd_unary() {
+    need = 18 < min_p;
+    o1 = if need { o.push(40) } else { o };
+    o2 = f_emit_expr(o1.push(if fl == 51 { 45 } else { 33 }), src, ast, a, 18, ind);
+    if need { o2.push(41) } else { o2 }
+  } else if tg == da_nd_bin() {
+    bp = f_bin_prec(fl);
+    need = bp < min_p;
+    o1 = if need { o.push(40) } else { o };
+    lu = f_unwrap(ast, a);
+    lmin = if fl == 56 && da_gi(ast.tags, lu, 0) == da_nd_if() && da_gi(ast.flags, lu, 0) == 1 {
+      bp + 1
+    } else { bp };
+    o2 = f_emit_expr(o1, src, ast, a, lmin, ind);
+    o3 = f_lit(o2.push(32), f_op_bytes(fl)).push(32);
+    o4 = f_emit_expr(o3, src, ast, b, bp + 1, ind);
+    if need { o4.push(41) } else { o4 }
+  } else if tg == da_nd_range() {
+    o1 = f_emit_expr(o, src, ast, a, 10, ind);
+    sep = if fl == 1 { [46, 46, 61] } else { [46, 46, 60] };
+    f_emit_expr(f_lit(o1, sep), src, ast, b, 11, ind)
+  } else if tg == da_nd_field() {
+    f_sym(f_emit_expr(o, src, ast, a, 24, ind).push(46), src, ast, b)
+  } else if tg == da_nd_index() {
+    f_emit_expr(f_emit_expr(o, src, ast, a, 24, ind).push(91), src, ast, b, 0, ind).push(93)
+  } else if tg == da_nd_call() { f_emit_call(o, src, ast, a, b, c, ind) } else if tg == da_nd_mut_call() {
+    o1 = f_sym(f_lit(f_emit_expr(o, src, ast, a, 24, ind), [42, 46]), src, ast, b);
+    f_emit_call_args(o1.push(40), src, ast, c, da_gi(ast.d, u, 0), ind).push(41)
+  } else if tg == da_nd_annot() {
+    o1 = f_sym(o, src, ast, a).push(32);
+    f_emit_expr(o1, src, ast, b, min_p, ind)
+  } else if tg == da_nd_else_fail() {
+    need = 1 < min_p;
+    o1 = if need { o.push(40) } else { o };
+    o2 = f_emit_expr(o1, src, ast, a, 1, ind);
+    o3 = f_lit(f_sym(f_lit(o2, [32, 101, 108, 115, 101, 32]), src, ast, b), [32, 45, 62, 32]);
+    o4 = f_emit_expr(o3, src, ast, c, 1, ind);
+    if need { o4.push(41) } else { o4 }
+  } else if tg == da_nd_if() { f_emit_if(o, src, ast, fl, a, b, c, min_p, ind) } else if tg == da_nd_block() {
+    f_emit_block(o, src, ast, a, b, c, ind)
+  } else if tg == da_nd_loop() {
+    o1 = f_lit(o, [108, 111, 111, 112, 32]);
+    o2 = if a >= 0 { f_sym(o1, src, ast, a).push(32) } else { o1 };
+    f_emit_expr(o2, src, ast, b, 0, ind)
+  } else if tg == da_nd_for() {
+    o1 = f_lit(f_sym(f_lit(o, [102, 111, 114, 32]), src, ast, a), [32, 105, 110, 32]);
+    o2 = f_emit_expr(o1, src, ast, b, 0, ind).push(32);
+    f_emit_expr(o2, src, ast, c, 0, ind)
+  } else if tg == da_nd_rec_lit() { f_emit_rec_lit(o, src, ast, a, b, ind) } else if tg == da_nd_tup_lit() {
+    f_emit_tup_lit(o, src, ast, a, b, ind)
+  } else { da_push_slice(o, src, da_gi(ast.starts, u, 0), da_gi(ast.ends, u, 0)) }
+}
 
 /// Emits call expression, canonicalizing same-name named arguments `pl: pl -> pl:`.
-local f_emit_call(o: [int], src: [int], ast: DaAst, cal: int, ist: int, cnt: int, ind: int) -> [int] = {
-    local o1 = f_emit_expr(o, src, ast, cal, 24, ind).push(40);
-    f_emit_call_args(o1, src, ast, ist, cnt, ind).push(41)
+local f_emit_call(o: [int], src: [int], ast: DaAst, cal: int, ist: int, cnt: int, ind: int) -> [int] {
+  o1 = f_emit_expr(o, src, ast, cal, 24, ind).push(40);
+  f_emit_call_args(o1, src, ast, ist, cnt, ind).push(41)
+}
+
+/// Emits [cnt] call arguments starting at [ist], applying canonical `x: x -> x:` punning.
+local f_emit_call_args(o: [int], src: [int], ast: DaAst, ist: int, cnt: int, ind: int) -> [int] = loop i {
+  initial .acc = o;
+  while i < cnt;
+  a1 = if i > 0 { acc.push(44).push(32) } else { acc };
+  lsym = da_gi(ast.items, ist + i * 3, -1);
+  vn = da_gi(ast.items, ist + i * 3 + 1, -1);
+  if lsym >= 0 {
+    vu = if vn >= 0 { f_unwrap(ast, vn) } else { -1 };
+    is_pun = vn < 0 || da_gi(ast.tags, vu, 0) == da_nd_ident() && da_gi(ast.a, vu, -1) == lsym;
+    a2 = f_sym(a1, src, ast, lsym).push(58);
+    acc' = if is_pun { a2 } else { f_emit_expr(a2.push(32), src, ast, vn, 0, ind) };
+  } else {
+    acc' = f_emit_expr(a1, src, ast, vn, 0, ind);
+  };
+}.acc;
+
+/// Emits an `if` expression preserving [style] (`ThenElse` vs `Block`).
+local f_emit_if(
+  o: [int],
+  src: [int],
+  ast: DaAst,
+  style: int,
+  cond: int,
+  thn: int,
+  els: int,
+  min_p: int,
+  ind: int,
+) -> [int] = if style == 1 {
+  need = 2 < min_p;
+  o1 = if need { o.push(40) } else { o };
+  o2 = f_emit_expr(f_lit(o1, [105, 102, 32]), src, ast, cond, 0, ind);
+  o3 = f_emit_expr(f_lit(o2, [32, 116, 104, 101, 110, 32]), src, ast, thn, 2, ind);
+  o4 = if els >= 0 { f_emit_expr(f_lit(o3, [32, 101, 108, 115, 101, 32]), src, ast, els, 2, ind) } else {
+    o3
+  };
+  if need { o4.push(41) } else { o4 }
+} else {
+  o1 = f_emit_expr(f_lit(o, [105, 102, 32]), src, ast, cond, 0, ind).push(32);
+  o2 = f_emit_expr(o1, src, ast, thn, 0, ind);
+  if els >= 0 { f_emit_expr(f_lit(o2, [32, 101, 108, 115, 101, 32]), src, ast, els, 0, ind) } else { o2 }
 };
 
-local f_emit_call_args(o: [int], src: [int], ast: DaAst, ist: int, cnt: int, ind: int) -> [int] =
+/// Emits a record literal `{ k: v, ... }` from `ast.items` slice `[ist, ist + cnt*2)`.
+local f_emit_rec_lit(o: [int], src: [int], ast: DaAst, ist: int, cnt: int, ind: int) -> [int] = if cnt == 0 {
+  f_lit(o, [123, 125])
+} else {
+  o1 = loop i {
+    initial .acc = f_lit(o, [123, 32]);
+    while i < cnt;
+    a1 = if i > 0 { acc.push(44).push(32) } else { acc };
+    fs = da_gi(ast.items, ist + i * 2, -1);
+    vn = da_gi(ast.items, ist + i * 2 + 1, -1);
+    acc' = f_emit_expr(f_sym(a1, src, ast, fs).push(58).push(32), src, ast, vn, 0, ind);
+  }.acc;
+  f_lit(o1, [32, 125])
+};
+
+/// Emits a tuple literal `(e0, e1, ...)` from `ast.items` slice `[ist, ist + cnt)`.
+local f_emit_tup_lit(o: [int], src: [int], ast: DaAst, ist: int, cnt: int, ind: int) -> [int] {
+  o1 = loop i {
+    initial .acc = o.push(40);
+    while i < cnt;
+    a1 = if i > 0 { acc.push(44).push(32) } else { acc };
+    acc' = f_emit_expr(a1, src, ast, da_gi(ast.items, ist + i, -1), 0, ind);
+  }.acc;
+  o1.push(41)
+}
+
+/// Emits binding LHS targets for statement [sid] with flush `.x` / `.(a, b)` / `.{ a, b }` markers.
+local f_emit_bind_lhs(o: [int], src: [int], ast: DaAst, sid: int) -> [int] {
+  fl = da_gi(ast.flags, sid, 0);
+  shape = bitAnd(fl, 3);
+  whole = bitAnd(fl, 4) != 0;
+  ist = da_gi(ast.a, sid, 0);
+  cnt = da_gi(ast.b, sid, 0);
+  if shape == 0 {
     loop i {
-        initial acc = o;
-        while i < cnt;
-        local a1 = if i > 0 { acc.push(44).push(32) } else { acc };
-        local lsym = da_gi(ast.items, ist + i * 3, -1);
-        local vn = da_gi(ast.items, ist + i * 3 + 1, -1);
-        if lsym >= 0 {
-            local vu = if vn >= 0 { f_unwrap(ast, vn) } else { -1 };
-            local is_pun = vn < 0
-                || (da_gi(ast.tags, vu, 0) == da_nd_ident() && da_gi(ast.a, vu, -1) == lsym);
-            local a2 = f_sym(a1, src, ast, lsym).push(58);
-            acc' = if is_pun { a2 } else { f_emit_expr(a2.push(32), src, ast, vn, 0, ind) };
-        } else {
-            acc' = f_emit_expr(a1, src, ast, vn, 0, ind);
-        };
-    }.acc;
-
-local f_emit_if(
-    o: [int], src: [int], ast: DaAst, style: int, cond: int, thn: int, els: int, min_p: int, ind: int,
-) -> [int] =
-    if style == 1 {
-        local need = 2 < min_p;
-        local o1 = if need { o.push(40) } else { o };
-        local o2 = f_emit_expr(f_lit(o1, [105, 102, 32]), src, ast, cond, 0, ind);
-        local o3 = f_emit_expr(f_lit(o2, [32, 116, 104, 101, 110, 32]), src, ast, thn, 2, ind);
-        local o4 = if els >= 0 {
-            f_emit_expr(f_lit(o3, [32, 101, 108, 115, 101, 32]), src, ast, els, 2, ind)
-        } else { o3 };
-        if need { o4.push(41) } else { o4 }
-    } else {
-        local o1 = f_emit_expr(f_lit(o, [105, 102, 32]), src, ast, cond, 0, ind).push(32);
-        local o2 = f_emit_expr(o1, src, ast, thn, 0, ind);
-        if els >= 0 {
-            f_emit_expr(f_lit(o2, [32, 101, 108, 115, 101, 32]), src, ast, els, 0, ind)
-        } else { o2 }
-    };
-
-local f_emit_rec_lit(o: [int], src: [int], ast: DaAst, ist: int, cnt: int, ind: int) -> [int] =
-    if cnt == 0 { f_lit(o, [123, 125]) } else {
-        local o1 = loop i {
-            initial acc = f_lit(o, [123, 32]);
-            while i < cnt;
-            local a1 = if i > 0 { acc.push(44).push(32) } else { acc };
-            local fs = da_gi(ast.items, ist + i * 2, -1);
-            local vn = da_gi(ast.items, ist + i * 2 + 1, -1);
-            acc' = f_emit_expr(f_sym(a1, src, ast, fs).push(58).push(32), src, ast, vn, 0, ind);
-        }.acc;
-        f_lit(o1, [32, 125])
-    };
-
-local f_emit_tup_lit(o: [int], src: [int], ast: DaAst, ist: int, cnt: int, ind: int) -> [int] = {
-    local o1 = loop i {
-        initial acc = o.push(40);
-        while i < cnt;
-        local a1 = if i > 0 { acc.push(44).push(32) } else { acc };
-        acc' = f_emit_expr(a1, src, ast, da_gi(ast.items, ist + i, -1), 0, ind);
+      initial .acc = o;
+      while i < cnt;
+      a1 = if i > 0 { acc.push(44).push(32) } else { acc };
+      sym = da_gi(ast.items, ist + i * 3 + 1, -1);
+      exp = bitAnd(da_gi(ast.items, ist + i * 3 + 2, 0), 1) != 0;
+      a2 = if exp && sym >= 0 { a1.push(46) } else { a1 };
+      acc' = f_sym(a2, src, ast, sym);
+    }.acc
+  } else if shape == 1 {
+    o0 = if whole { f_lit(o, [46, 40]) } else { o.push(40) };
+    o1 = loop i {
+      initial .acc = o0;
+      while i < cnt;
+      a1 = if i > 0 { acc.push(44).push(32) } else { acc };
+      sym = da_gi(ast.items, ist + i * 3 + 1, -1);
+      exp = bitAnd(da_gi(ast.items, ist + i * 3 + 2, 0), 1) != 0;
+      a2 = if !whole && exp && sym >= 0 { a1.push(46) } else { a1 };
+      acc' = f_sym(a2, src, ast, sym);
     }.acc;
     o1.push(41)
+  } else {
+    o0 = if whole { f_lit(o, [46, 123, 32]) } else { f_lit(o, [123, 32]) };
+    o1 = loop i {
+      initial .acc = o0;
+      while i < cnt;
+      a1 = if i > 0 { acc.push(44).push(32) } else { acc };
+      fs = da_gi(ast.items, ist + i * 3, -1);
+      ts = da_gi(ast.items, ist + i * 3 + 1, -1);
+      tf = da_gi(ast.items, ist + i * 3 + 2, 0);
+      exp = bitAnd(tf, 1) != 0;
+      ren = bitAnd(tf, 2) != 0;
+      if ren {
+        a2 = f_sym(a1, src, ast, fs).push(58).push(32);
+        a3 = if !whole && exp && ts >= 0 { a2.push(46) } else { a2 };
+        acc' = f_sym(a3, src, ast, ts);
+      } else {
+        a2 = if !whole && exp { a1.push(46) } else { a1 };
+        acc' = f_sym(a2, src, ast, fs);
+      };
+    }.acc;
+    f_lit(o1, [32, 125])
+  }
+}
+
+/// Emits a single block or loop statement [sid] into [o] at indentation [ind].
+local f_emit_stmt(o: [int], src: [int], ast: DaAst, sid: int, ind: int) -> [int] {
+  tg = da_gi(ast.tags, sid, 0);
+  if tg == da_nd_stmt_bind() {
+    o1 = f_emit_bind_lhs(o, src, ast, sid);
+    fl = da_gi(ast.flags, sid, 0);
+    tp = da_gi(ast.d, sid, 0);
+    o2 = if bitAnd(fl, 8) != 0 {
+      da_push_slice(o1.push(58).push(32), src, tp div 1073741824, tp mod 1073741824)
+    } else { o1 };
+    f_emit_expr(f_lit(o2, [32, 61, 32]), src, ast, da_gi(ast.c, sid, -1), 0, ind).push(59)
+  } else if tg == da_nd_stmt_init() {
+    o1 = f_emit_bind_lhs(f_lit(o, [105, 110, 105, 116, 105, 97, 108, 32]), src, ast, sid);
+    f_emit_expr(f_lit(o1, [32, 61, 32]), src, ast, da_gi(ast.c, sid, -1), 0, ind).push(59)
+  } else if tg == da_nd_stmt_push() {
+    fl = da_gi(ast.flags, sid, 0);
+    o1 = if bitAnd(fl, 1) != 0 {
+      p0 = if bitAnd(fl, 2) != 0 { o.push(46) } else { o };
+      f_lit(f_sym(p0, src, ast, da_gi(ast.b, sid, -1)), [32, 61, 32])
+    } else { o };
+    o2 = f_sym(o1, src, ast, da_gi(ast.a, sid, -1));
+    ke = da_gi(ast.d, sid, -1);
+    o3 = if ke >= 0 { f_emit_expr(o2.push(91), src, ast, ke, 0, ind).push(93) } else { o2 };
+    f_emit_expr(f_lit(o3, [32, 60, 45, 32]), src, ast, da_gi(ast.c, sid, -1), 0, ind).push(59)
+  } else if tg == da_nd_stmt_while() {
+    f_emit_expr(f_lit(o, [119, 104, 105, 108, 101, 32]), src, ast, da_gi(ast.a, sid, -1), 0, ind).push(59)
+  } else if tg == da_nd_stmt_until() {
+    f_emit_expr(f_lit(o, [117, 110, 116, 105, 108, 32]), src, ast, da_gi(ast.a, sid, -1), 0, ind).push(59)
+  } else if tg == da_nd_stmt_break() { f_lit(o, [98, 114, 101, 97, 107, 59]) } else if tg
+    == da_nd_stmt_return() {
+    rv = da_gi(ast.a, sid, -1);
+    if rv >= 0 {
+      f_emit_expr(f_lit(o, [114, 101, 116, 117, 114, 110, 32]), src, ast, rv, 0, ind).push(59)
+    } else { f_lit(o, [114, 101, 116, 117, 114, 110, 59]) }
+  } else if tg == da_nd_stmt_expr() {
+    f_emit_expr(o, src, ast, da_gi(ast.a, sid, -1), 0, ind).push(59)
+  } else { da_push_slice(o, src, da_gi(ast.starts, sid, 0), da_gi(ast.ends, sid, 0)) }
+}
+
+/// Emits a `{ ... }` block with [cnt] statements and optional [tail] expression.
+local f_emit_block(
+  o: [int],
+  src: [int],
+  ast: DaAst,
+  ist: int,
+  cnt: int,
+  tail: int,
+  ind: int,
+) -> [int] = if cnt == 0 && tail >= 0 {
+  f_lit(f_emit_expr(f_lit(o, [123, 32]), src, ast, tail, 0, ind), [32, 125])
+} else {
+  ni = ind + 2;
+  o1 = loop i {
+    initial .acc = o.push(123).push(10);
+    while i < cnt;
+    a1 = f_indent(acc, ni);
+    acc' = f_emit_stmt(a1, src, ast, da_gi(ast.items, ist + i, -1), ni).push(10);
+  }.acc;
+  o2 = if tail >= 0 { f_emit_expr(f_indent(o1, ni), src, ast, tail, 0, ni).push(10) } else { o1 };
+  f_indent(o2, ind).push(125)
 };
 
-local f_emit_bind_lhs(o: [int], src: [int], ast: DaAst, sid: int) -> [int] = {
-    local fl = da_gi(ast.flags, sid, 0);
-    local shape = bitAnd(fl, 3);
-    local whole = bitAnd(fl, 4) != 0;
-    local ist = da_gi(ast.a, sid, 0);
-    local cnt = da_gi(ast.b, sid, 0);
-    if shape == 0 {
-        loop i {
-            initial acc = o;
-            while i < cnt;
-            local a1 = if i > 0 { acc.push(44).push(32) } else { acc };
-            local sym = da_gi(ast.items, ist + i * 3 + 1, -1);
-            local exp = bitAnd(da_gi(ast.items, ist + i * 3 + 2, 0), 1) != 0;
-            local a2 = if exp && sym >= 0 { a1.push(46) } else { a1 };
-            acc' = f_sym(a2, src, ast, sym);
-        }.acc
-    } else if shape == 1 {
-        local o0 = if whole { f_lit(o, [46, 40]) } else { o.push(40) };
-        local o1 = loop i {
-            initial acc = o0;
-            while i < cnt;
-            local a1 = if i > 0 { acc.push(44).push(32) } else { acc };
-            local sym = da_gi(ast.items, ist + i * 3 + 1, -1);
-            local exp = bitAnd(da_gi(ast.items, ist + i * 3 + 2, 0), 1) != 0;
-            local a2 = if !whole && exp && sym >= 0 { a1.push(46) } else { a1 };
-            acc' = f_sym(a2, src, ast, sym);
-        }.acc;
-        o1.push(41)
-    } else {
-        local o0 = if whole { f_lit(o, [46, 123, 32]) } else { f_lit(o, [123, 32]) };
-        local o1 = loop i {
-            initial acc = o0;
-            while i < cnt;
-            local a1 = if i > 0 { acc.push(44).push(32) } else { acc };
-            local fs = da_gi(ast.items, ist + i * 3, -1);
-            local ts = da_gi(ast.items, ist + i * 3 + 1, -1);
-            local tf = da_gi(ast.items, ist + i * 3 + 2, 0);
-            local exp = bitAnd(tf, 1) != 0;
-            local ren = bitAnd(tf, 2) != 0;
-            if ren {
-                local a2 = f_sym(a1, src, ast, fs).push(58).push(32);
-                local a3 = if !whole && exp && ts >= 0 { a2.push(46) } else { a2 };
-                acc' = f_sym(a3, src, ast, ts);
-            } else {
-                local a2 = if !whole && exp { a1.push(46) } else { a1 };
-                acc' = f_sym(a2, src, ast, fs);
-            };
-        }.acc;
-        f_lit(o1, [32, 125])
+/// Emits top-level declaration [did] (`fn`, binding, or `struct`) at `<= 110` cols.
+local f_emit_decl(o: [int], src: [int], ast: DaAst, did: int) -> [int] {
+  tg = da_gi(ast.tags, did, 0);
+  fl = da_gi(ast.flags, did, 0);
+  o0 = if bitAnd(fl, 1) != 0 { f_lit(o, [108, 111, 99, 97, 108, 32]) } else { o };
+  if tg == da_nd_decl_fn() {
+    ist = da_gi(ast.b, did, 0);
+    pc = da_gi(ast.c, did, 0);
+    o1 = f_sym(o0, src, ast, da_gi(ast.a, did, -1)).push(40);
+    o2 = loop i {
+      initial .acc = o1;
+      while i < pc;
+      a1 = if i > 0 { acc.push(44).push(32) } else { acc };
+      base = ist + i * 3;
+      ps = da_gi(ast.items, base, -1);
+      ts = da_gi(ast.items, base + 1, 0);
+      te = da_gi(ast.items, base + 2, 0);
+      a2 = f_sym(a1, src, ast, ps);
+      acc' = if te > ts { da_push_slice(a2.push(58).push(32), src, ts, te) } else { a2 };
+    }.acc.push(41);
+    rs = da_gi(ast.items, ist + pc * 3, 0);
+    re = da_gi(ast.items, ist + pc * 3 + 1, 0);
+    o3 = if bitAnd(fl, 2) != 0 { da_push_slice(f_lit(o2, [32, 45, 62, 32]), src, rs, re) } else { o2 };
+    body = da_gi(ast.d, did, -1);
+    if bitAnd(fl, 4) != 0 { f_emit_expr(o3.push(32), src, ast, body, 0, 0).push(10) } else {
+      one_line = f_emit_expr(f_lit(o3, [32, 61, 32]), src, ast, body, 0, 0).push(59);
+      if one_line.len - o.len <= da_canon_width() { one_line.push(10) } else {
+        f_emit_expr(f_lit(o3, [32, 61, 10, 32, 32]), src, ast, body, 0, 2).push(59).push(10)
+      }
     }
-};
-
-local f_emit_stmt(o: [int], src: [int], ast: DaAst, sid: int, ind: int) -> [int] = {
-    local tg = da_gi(ast.tags, sid, 0);
-    if tg == da_nd_stmt_bind() {
-        local o1 = f_emit_bind_lhs(o, src, ast, sid);
-        local fl = da_gi(ast.flags, sid, 0);
-        local tp = da_gi(ast.d, sid, 0);
-        local o2 = if bitAnd(fl, 8) != 0 {
-            da_push_slice(o1.push(58).push(32), src, tp div 1073741824, tp mod 1073741824)
-        } else { o1 };
-        f_emit_expr(f_lit(o2, [32, 61, 32]), src, ast, da_gi(ast.c, sid, -1), 0, ind).push(59)
-    } else if tg == da_nd_stmt_init() {
-        local o1 = f_emit_bind_lhs(f_lit(o, [105, 110, 105, 116, 105, 97, 108, 32]), src, ast, sid);
-        f_emit_expr(f_lit(o1, [32, 61, 32]), src, ast, da_gi(ast.c, sid, -1), 0, ind).push(59)
-    } else if tg == da_nd_stmt_push() {
-        local fl = da_gi(ast.flags, sid, 0);
-        local o1 = if bitAnd(fl, 1) != 0 {
-            local p0 = if bitAnd(fl, 2) != 0 { o.push(46) } else { o };
-            f_lit(f_sym(p0, src, ast, da_gi(ast.b, sid, -1)), [32, 61, 32])
-        } else { o };
-        local o2 = f_sym(o1, src, ast, da_gi(ast.a, sid, -1));
-        local ke = da_gi(ast.d, sid, -1);
-        local o3 = if ke >= 0 { f_emit_expr(o2.push(91), src, ast, ke, 0, ind).push(93) } else { o2 };
-        f_emit_expr(f_lit(o3, [32, 60, 45, 32]), src, ast, da_gi(ast.c, sid, -1), 0, ind).push(59)
-    } else if tg == da_nd_stmt_while() {
-        f_emit_expr(f_lit(o, [119, 104, 105, 108, 101, 32]), src, ast, da_gi(ast.a, sid, -1), 0, ind).push(59)
-    } else if tg == da_nd_stmt_until() {
-        f_emit_expr(f_lit(o, [117, 110, 116, 105, 108, 32]), src, ast, da_gi(ast.a, sid, -1), 0, ind).push(59)
-    } else if tg == da_nd_stmt_break() {
-        f_lit(o, [98, 114, 101, 97, 107, 59])
-    } else if tg == da_nd_stmt_return() {
-        local rv = da_gi(ast.a, sid, -1);
-        if rv >= 0 {
-            f_emit_expr(f_lit(o, [114, 101, 116, 117, 114, 110, 32]), src, ast, rv, 0, ind).push(59)
-        } else { f_lit(o, [114, 101, 116, 117, 114, 110, 59]) }
-    } else if tg == da_nd_stmt_expr() {
-        f_emit_expr(o, src, ast, da_gi(ast.a, sid, -1), 0, ind).push(59)
-    } else {
-        da_push_slice(o, src, da_gi(ast.starts, sid, 0), da_gi(ast.ends, sid, 0))
-    }
-};
-
-local f_emit_block(o: [int], src: [int], ast: DaAst, ist: int, cnt: int, tail: int, ind: int) -> [int] =
-    if cnt == 0 && tail >= 0 {
-        f_lit(f_emit_expr(f_lit(o, [123, 32]), src, ast, tail, 0, ind), [32, 125])
-    } else {
-        local ni = ind + 2;
-        local o1 = loop i {
-            initial acc = o.push(123).push(10);
-            while i < cnt;
-            local a1 = f_indent(acc, ni);
-            acc' = f_emit_stmt(a1, src, ast, da_gi(ast.items, ist + i, -1), ni).push(10);
-        }.acc;
-        local o2 = if tail >= 0 {
-            f_emit_expr(f_indent(o1, ni), src, ast, tail, 0, ni).push(10)
-        } else { o1 };
-        f_indent(o2, ind).push(125)
-    };
-
-local f_emit_decl(o: [int], src: [int], ast: DaAst, did: int) -> [int] = {
-    local tg = da_gi(ast.tags, did, 0);
-    local fl = da_gi(ast.flags, did, 0);
-    local o0 = if bitAnd(fl, 1) != 0 { f_lit(o, [108, 111, 99, 97, 108, 32]) } else { o };
-    if tg == da_nd_decl_fn() {
-        local ist = da_gi(ast.b, did, 0);
-        local pc = da_gi(ast.c, did, 0);
-        local o1 = f_sym(o0, src, ast, da_gi(ast.a, did, -1)).push(40);
-        local o2 = loop i {
-            initial acc = o1;
-            while i < pc;
-            local a1 = if i > 0 { acc.push(44).push(32) } else { acc };
-            local base = ist + i * 3;
-            local ps = da_gi(ast.items, base, -1);
-            local ts = da_gi(ast.items, base + 1, 0);
-            local te = da_gi(ast.items, base + 2, 0);
-            local a2 = f_sym(a1, src, ast, ps);
-            acc' = if te > ts { da_push_slice(a2.push(58).push(32), src, ts, te) } else { a2 };
-        }.acc.push(41);
-        local rs = da_gi(ast.items, ist + pc * 3, 0);
-        local re = da_gi(ast.items, ist + pc * 3 + 1, 0);
-        local o3 = if bitAnd(fl, 2) != 0 {
-            da_push_slice(f_lit(o2, [32, 45, 62, 32]), src, rs, re)
-        } else { o2 };
-        local body = da_gi(ast.d, did, -1);
-        if bitAnd(fl, 4) != 0 {
-            f_emit_expr(o3.push(32), src, ast, body, 0, 0).push(10)
-        } else {
-            local one_line = f_emit_expr(f_lit(o3, [32, 61, 32]), src, ast, body, 0, 0).push(59);
-            if one_line.len - o.len <= da_canon_width() {
-                one_line.push(10)
-            } else {
-                f_emit_expr(f_lit(o3, [32, 61, 10, 32, 32]), src, ast, body, 0, 2).push(59).push(10)
-            }
-        }
-    } else if tg == da_nd_decl_bind() {
-        f_emit_stmt(o0, src, ast, da_gi(ast.a, did, -1), 0).push(10)
-    } else {
-        da_push_slice(o, src, da_gi(ast.starts, did, 0), da_gi(ast.ends, did, 0)).push(10)
-    }
-};
+  } else if tg == da_nd_decl_bind() { f_emit_stmt(o0, src, ast, da_gi(ast.a, did, -1), 0).push(10) } else {
+    da_push_slice(o, src, da_gi(ast.starts, did, 0), da_gi(ast.ends, did, 0)).push(10)
+  }
+}
 
 /// Canonically formats `src` under `DotAssign` mode at `110` cols with idempotence check.
-da_format_canonical(src: [int]) -> DaFmtOut = {
-    local a1 = da_parse_module(src);
-    if a1.err_count != 0 {
-        DaFmtOut(status: 1, changed: 0, out: [])
-    } else {
-        local rendered = loop i {
-            initial o: [int] = [];
-            while i < a1.decls.len;
-            local o1 = if i > 0 { o.push(10) } else { o };
-            o' = f_emit_decl(o1, src, a1, da_gi(a1.decls, i, -1));
-        }.o;
-        local a2 = da_parse_module(rendered);
-        if a2.err_count != 0 {
-            DaFmtOut(status: 2, changed: 0, out: [])
-        } else {
-            local same = da_slice_eq(src, 0, src.len, rendered, 0, rendered.len);
-            DaFmtOut(status: 0, changed: if same { 0 } else { 1 }, out: rendered)
-        }
+da_format_canonical(src: [int]) -> DaFmtOut {
+  a1 = da_parse_module(src);
+  if a1.err_count != 0 { DaFmtOut(status: 1, changed: 0, out: []) } else {
+    rendered = loop i {
+      initial .o: [int] = [];
+      while i < a1.decls.len;
+      o1 = if i > 0 { o.push(10) } else { o };
+      o' = f_emit_decl(o1, src, a1, da_gi(a1.decls, i, -1));
+    }.o;
+    a2 = da_parse_module(rendered);
+    if a2.err_count != 0 { DaFmtOut(status: 2, changed: 0, out: []) } else {
+      same = da_slice_eq(src, 0, src.len, rendered, 0, rendered.len);
+      DaFmtOut(status: 0, changed: if same { 0 } else { 1 }, out: rendered)
     }
-};
+  }
+}

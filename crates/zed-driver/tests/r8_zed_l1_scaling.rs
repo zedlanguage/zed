@@ -33,8 +33,8 @@ use zed_benchkit::{
 };
 use zed_codegen::{AtomTable, JitConfig, JitModule, OptLevel};
 use zed_driver::{
-    CompileConfig, DiagFormat, PackageConfig, compile_source, link_workspace_to_source,
-    load_workspace_from_file, render_diagnostics,
+    CompileConfig, DiagFormat, PackageConfig, SyntaxMode, compile_source_with_mode,
+    link_workspace_to_source, load_workspace_from_file, render_diagnostics,
 };
 use zed_rt::{OwnedWord, RtContext};
 use zed_zir::FuncId;
@@ -61,7 +61,11 @@ fn compile_l1_jit(
     fs::write(dir.join("zed.manifest"), "version = \"0.1.0\";\n")?;
     let entry_path = dir.join("entry.zed");
     fs::write(&entry_path, format!("{base}\n\n{driver_main}\n"))?;
-    let ws = load_workspace_from_file(&entry_path, &PackageConfig::default())?;
+    let pkg = PackageConfig {
+        syntax_mode: SyntaxMode::DotAssign,
+        ..PackageConfig::default()
+    };
+    let ws = load_workspace_from_file(&entry_path, &pkg)?;
     let _ = fs::remove_dir_all(&dir);
     assert!(
         !ws.has_errors(),
@@ -69,7 +73,12 @@ fn compile_l1_jit(
         render_diagnostics(ws.diagnostics.as_slice(), &ws.sources, DiagFormat::Plain)
     );
     let src = link_workspace_to_source(&ws);
-    let mut unit = compile_source(module_file, &src, CompileConfig::default())?;
+    let mut unit = compile_source_with_mode(
+        module_file,
+        &src,
+        CompileConfig::default(),
+        SyntaxMode::DotAssign,
+    )?;
     assert!(
         !unit.has_errors(),
         "compile errors in `{module_file}`:\n{}",

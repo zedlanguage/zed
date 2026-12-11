@@ -1,336 +1,410 @@
-// Self-hosted Layer-1 Zed kernel evaluator: 7-generator demand-driven TermArena
-// evaluator (`fam`, `reindex`, `discard`, `fold`, `fix`, `gen`, `port`) with
-// explicit iterative execution frames in pure Zed.
+//! Self-hosted Layer-1 Zed kernel evaluator (`zed/compiler/kernel.zed`): 7-generator demand-driven
+//! `TermArena` evaluator (`fam`, `reindex`, `discard`, `fold`, `fix`, `gen`, `port`) with explicit iterative
+//! execution frames in pure Zed.
 
 // --- Kernel term kinds ---
 k_const() -> int = 1;
+
 k_var() -> int = 2;
+
 k_binop() -> int = 3;
+
 k_if() -> int = 4;
+
 k_fam() -> int = 5;
+
 k_reindex() -> int = 6;
+
 k_discard() -> int = 7;
+
 k_fold() -> int = 8;
+
 k_fix() -> int = 9;
+
 k_gen() -> int = 10;
+
 k_port() -> int = 11;
+
 k_atom() -> int = 12;
+
 k_else() -> int = 13;
 
 // --- Binary / fold / port opcodes ---
 kop_add() -> int = 1;
+
 kop_sub() -> int = 2;
+
 kop_mul() -> int = 3;
+
 kop_div() -> int = 4;
+
 kop_mod() -> int = 5;
+
 kop_eq() -> int = 6;
+
 kop_lt() -> int = 7;
 
 kfold_sum() -> int = 1;
+
 kfold_prod() -> int = 2;
+
 kfold_max() -> int = 3;
 
 katom_none() -> int = 0;
+
 katom_div_by_zero() -> int = 1;
+
 katom_step_limit() -> int = 2;
+
 katom_bad_term() -> int = 3;
 
 kport_read() -> int = 1;
+
 kport_write() -> int = 2;
 
 // --- Explicit iterative frame phases ---
 ph_eval() -> int = 0;
+
 ph_binop_lhs() -> int = 1;
+
 ph_binop_rhs() -> int = 2;
+
 ph_if_cond() -> int = 3;
+
 ph_else_body() -> int = 4;
+
 ph_fold_next() -> int = 5;
+
 ph_fold_pred() -> int = 6;
+
 ph_fold_elem() -> int = 7;
+
 ph_fix_step() -> int = 8;
+
 ph_gen_step() -> int = 9;
+
 ph_port_arg() -> int = 10;
 
-struct TermNode {
-    kind: int,
-    op: int,
-    a: int,
-    b: int,
-    c: int,
+/// Single kernel AST term node stored inside [`TermArena`].
+struct TermNode { kind: int, op: int, a: int, b: int, c: int }
+
+/// Flat-vector arena holding kernel term nodes.
+struct TermArena { nodes: [TermNode] }
+
+/// Updated [`TermArena`] and newly allocated node id returned by [`term_push`].
+struct TermPush { arena: TermArena, id: int }
+
+/// Result of executing a binary kernel operator (`val` plus failure `atom` code).
+struct KopRes { val: int, atom: int }
+
+/// Explicit heap-allocated continuation frame for iterative kernel evaluation.
+struct EvalFrame { phase: int, node_id: int, env_val: int, acc: int, idx: int, limit: int }
+
+/// Fused demand-driven `fam`/`reindex`/`discard` pipeline parameters.
+struct FamPipeline { limit: int, body_id: int, scale: int, bias: int, pred_id: int }
+
+/// Single transition result produced by the iterative kernel step machine.
+struct MachineStep { stack: [EvalFrame], has_ret: bool, ret_val: int, ret_atom: int, port_log: int }
+
+/// Final evaluation verdict returned by [`eval_term_iterative`].
+struct KernelOutcome { ok: bool, value: int, atom_code: int, port_log_sum: int, steps: int }
+
+/// Constructs an empty [`TermArena`].
+term_arena_empty() -> TermArena {
+  empty: [TermNode] = [];
+  TermArena(nodes: empty)
 }
 
-struct TermArena {
-    nodes: [TermNode],
+/// Appends node [nd] to [arena], returning the updated arena and node index.
+term_push(arena: TermArena, nd: TermNode) -> TermPush {
+  id = arena.nodes.len;
+  TermPush(arena: TermArena(nodes: arena.nodes.push(nd)), id:)
 }
 
-struct TermPush {
-    arena: TermArena,
-    id: int,
-}
+/// Fetches node [id] from [arena], or a sentinel `#badTerm` atom node on `#outOfBounds`.
+term_at(arena: TermArena, id: int) -> TermNode = arena.nodes[id]
+  else #outOfBounds -> TermNode(kind: k_atom(), op: katom_bad_term(), a: -1, b: -1, c: -1);
 
-struct KopRes {
-    val: int,
-    atom: int,
-}
-
-struct EvalFrame {
-    phase: int,
-    node_id: int,
-    env_val: int,
-    acc: int,
-    idx: int,
-    limit: int,
-}
-
-struct FamPipeline {
-    limit: int,
-    body_id: int,
-    scale: int,
-    bias: int,
-    pred_id: int,
-}
-
-struct MachineStep {
-    stack: [EvalFrame],
-    has_ret: bool,
-    ret_val: int,
-    ret_atom: int,
-    port_log: int,
-}
-
-struct KernelOutcome {
-    ok: bool,
-    value: int,
-    atom_code: int,
-    port_log_sum: int,
-    steps: int,
-}
-
-term_arena_empty() -> TermArena = {
-    local empty: [TermNode] = [];
-    TermArena(nodes: empty)
+/// Evaluates binary kernel opcode [op] on [lhs] and [rhs] with exact division-by-zero trapping.
+apply_kop(op: int, lhs: int, rhs: int) -> KopRes = if op == kop_add() {
+  KopRes(val: lhs + rhs, atom: katom_none())
+} else if op == kop_sub() { KopRes(val: lhs - rhs, atom: katom_none()) } else if op == kop_mul() {
+  KopRes(val: lhs * rhs, atom: katom_none())
+} else if op == kop_div() {
+  if rhs == 0 { KopRes(val: 0, atom: katom_div_by_zero()) } else {
+    KopRes(val: lhs div rhs, atom: katom_none())
+  }
+} else if op == kop_mod() {
+  if rhs == 0 { KopRes(val: 0, atom: katom_div_by_zero()) } else {
+    KopRes(val: lhs mod rhs else #divByZero -> 0, atom: katom_none())
+  }
+} else if op == kop_eq() { KopRes(val: if lhs == rhs { 1 } else { 0 }, atom: katom_none()) } else if op
+  == kop_lt() { KopRes(val: if lhs < rhs { 1 } else { 0 }, atom: katom_none()) } else {
+  KopRes(val: 0, atom: katom_bad_term())
 };
 
-term_push(arena: TermArena, nd: TermNode) -> TermPush = {
-    local id = arena.nodes.len;
-    TermPush(arena: TermArena(nodes: arena.nodes.push(nd)), id: id)
-};
+/// Returns the monoid identity element for fold operator [fold_op] (`sum`, `prod`, or `max`).
+fold_identity(fold_op: int) -> int = if fold_op == kfold_prod() { 1 } else if fold_op == kfold_max() {
+  -1000000000
+} else { 0 };
 
-term_at(arena: TermArena, id: int) -> TermNode =
-    arena.nodes[id] else #outOfBounds -> TermNode(kind: k_atom(), op: katom_bad_term(), a: -1, b: -1, c: -1);
+/// Combines accumulator [acc] with element [elem] under fold operator [fold_op].
+fold_combine(fold_op: int, acc: int, elem: int) -> int = if fold_op == kfold_prod() {
+  acc * elem
+} else if fold_op == kfold_max() { if elem > acc { elem } else { acc } } else { acc + elem };
 
-apply_kop(op: int, lhs: int, rhs: int) -> KopRes =
-    if op == kop_add() {
-        KopRes(val: lhs + rhs, atom: katom_none())
-    } else if op == kop_sub() {
-        KopRes(val: lhs - rhs, atom: katom_none())
-    } else if op == kop_mul() {
-        KopRes(val: lhs * rhs, atom: katom_none())
-    } else if op == kop_div() {
-        if rhs == 0 {
-            KopRes(val: 0, atom: katom_div_by_zero())
-        } else {
-            KopRes(val: lhs div rhs, atom: katom_none())
-        }
-    } else if op == kop_mod() {
-        if rhs == 0 {
-            KopRes(val: 0, atom: katom_div_by_zero())
-        } else {
-            KopRes(val: (lhs mod rhs) else #divByZero -> 0, atom: katom_none())
-        }
-    } else if op == kop_eq() {
-        KopRes(val: if lhs == rhs { 1 } else { 0 }, atom: katom_none())
-    } else if op == kop_lt() {
-        KopRes(val: if lhs < rhs { 1 } else { 0 }, atom: katom_none())
-    } else {
-        KopRes(val: 0, atom: katom_bad_term())
-    };
+/// Unwraps a demand-driven `discard(reindex(fam(n, body), a, b), pred)` pipeline into [`FamPipeline`].
+unwrap_fam_pipeline(arena: TermArena, src_id: int, scale: int, bias: int, pred_id: int) -> FamPipeline {
+  nd = term_at(arena, src_id);
+  if nd.kind == k_fam() { FamPipeline(limit: nd.a, body_id: nd.b, scale:, bias:, pred_id:) } else if nd.kind
+    == k_reindex() {
+    unwrap_fam_pipeline(arena, nd.a, scale * nd.b, bias * nd.b + nd.c, pred_id)
+  } else if nd.kind == k_discard() { unwrap_fam_pipeline(arena, nd.a, scale, bias, nd.b) } else {
+    FamPipeline(limit: 0, body_id: -1, scale: 1, bias: 0, pred_id: -1)
+  }
+}
 
-fold_identity(fold_op: int) -> int =
-    if fold_op == kfold_prod() {
-        1
-    } else if fold_op == kfold_max() {
-        -1000000000
-    } else {
-        0
-    };
+/// Constructs an explicit [`EvalFrame`] with full state fields.
+mk_frame(phase: int, nid: int, env_val: int, acc: int, idx: int, limit: int) -> EvalFrame = EvalFrame(
+  phase:,
+  node_id: nid,
+  env_val:,
+  acc:,
+  idx:,
+  limit:,
+);
 
-fold_combine(fold_op: int, acc: int, elem: int) -> int =
-    if fold_op == kfold_prod() {
-        acc * elem
-    } else if fold_op == kfold_max() {
-        if elem > acc { elem } else { acc }
-    } else {
-        acc + elem
-    };
-
-// Demand-driven fusion unwrap of `discard(reindex(fam(n, body), a, b), pred)`.
-unwrap_fam_pipeline(arena: TermArena, src_id: int, scale: int, bias: int, pred_id: int) -> FamPipeline = {
-    local nd = term_at(arena, src_id);
-    if nd.kind == k_fam() {
-        FamPipeline(limit: nd.a, body_id: nd.b, scale: scale, bias: bias, pred_id: pred_id)
-    } else if nd.kind == k_reindex() {
-        unwrap_fam_pipeline(arena, nd.a, scale * nd.b, bias * nd.b + nd.c, pred_id)
-    } else if nd.kind == k_discard() {
-        unwrap_fam_pipeline(arena, nd.a, scale, bias, nd.b)
-    } else {
-        FamPipeline(limit: 0, body_id: -1, scale: 1, bias: 0, pred_id: -1)
-    }
-};
-
-mk_frame(phase: int, nid: int, env_val: int, acc: int, idx: int, limit: int) -> EvalFrame =
-    EvalFrame(phase: phase, node_id: nid, env_val: env_val, acc: acc, idx: idx, limit: limit);
-
+/// Constructs an initial evaluation frame for node [nid] under environment value [env_val].
 mk_eval(nid: int, env_val: int) -> EvalFrame = mk_frame(ph_eval(), nid, env_val, 0, 0, 0);
 
-step_ret(st: [EvalFrame], val: int, atom: int, plog: int) -> MachineStep =
-    MachineStep(stack: st, has_ret: true, ret_val: val, ret_atom: atom, port_log: plog);
+/// Constructs a returning [`MachineStep`] delivering `(val, atom)` to the parent frame.
+step_ret(st: [EvalFrame], val: int, atom: int, plog: int) -> MachineStep = MachineStep(
+  stack: st,
+  has_ret: true,
+  ret_val: val,
+  ret_atom: atom,
+  port_log: plog,
+);
 
-step_cont(st: [EvalFrame], plog: int) -> MachineStep =
-    MachineStep(stack: st, has_ret: false, ret_val: 0, ret_atom: katom_none(), port_log: plog);
+/// Constructs a continuing [`MachineStep`] advancing to the top frame on [st].
+step_cont(st: [EvalFrame], plog: int) -> MachineStep = MachineStep(
+  stack: st,
+  has_ret: false,
+  ret_val: 0,
+  ret_atom: katom_none(),
+  port_log: plog,
+);
 
-step_eval_node(arena: TermArena, rest: [EvalFrame], fr: EvalFrame, port_in: int, plog: int) -> MachineStep = {
-    local nd = term_at(arena, fr.node_id);
-    if nd.kind == k_const() {
-        step_ret(rest, nd.a, katom_none(), plog)
-    } else if nd.kind == k_var() {
-        step_ret(rest, fr.env_val, katom_none(), plog)
-    } else if nd.kind == k_atom() {
-        step_ret(rest, 0, nd.op, plog)
-    } else if nd.kind == k_binop() {
-        step_cont(rest.push(mk_frame(ph_binop_lhs(), fr.node_id, fr.env_val, 0, 0, 0)).push(mk_eval(nd.a, fr.env_val)), plog)
-    } else if nd.kind == k_if() {
-        step_cont(rest.push(mk_frame(ph_if_cond(), fr.node_id, fr.env_val, 0, 0, 0)).push(mk_eval(nd.a, fr.env_val)), plog)
-    } else if nd.kind == k_else() {
-        step_cont(rest.push(mk_frame(ph_else_body(), fr.node_id, fr.env_val, 0, 0, 0)).push(mk_eval(nd.a, fr.env_val)), plog)
-    } else if nd.kind == k_fold() {
-        local pipe = unwrap_fam_pipeline(arena, nd.a, 1, 0, -1);
-        if pipe.body_id < 0 {
-            step_ret(rest, 0, katom_bad_term(), plog)
-        } else {
-            step_cont(rest.push(mk_frame(ph_fold_next(), fr.node_id, fr.env_val, fold_identity(nd.op), 0, pipe.limit)), plog)
-        }
-    } else if nd.kind == k_fix() {
-        if nd.c <= 0 {
-            step_ret(rest, 0, katom_step_limit(), plog)
-        } else {
-            step_cont(rest.push(mk_frame(ph_fix_step(), fr.node_id, fr.env_val, nd.a, 0, nd.c)).push(mk_eval(nd.b, nd.a)), plog)
-        }
-    } else if nd.kind == k_gen() {
-        if nd.c <= 0 {
-            step_ret(rest, nd.a, katom_none(), plog)
-        } else {
-            step_cont(rest.push(mk_frame(ph_gen_step(), fr.node_id, fr.env_val, nd.a, 0, nd.c)).push(mk_eval(nd.b, nd.a)), plog)
-        }
-    } else if nd.kind == k_port() {
-        if nd.op == kport_read() {
-            step_ret(rest, port_in, katom_none(), plog + 1)
-        } else if nd.op == kport_write() {
-            step_cont(rest.push(mk_frame(ph_port_arg(), fr.node_id, fr.env_val, 0, 0, 0)).push(mk_eval(nd.a, fr.env_val)), plog)
-        } else {
-            step_ret(rest, 0, katom_bad_term(), plog)
-        }
-    } else {
-        step_ret(rest, 0, katom_bad_term(), plog)
+/// Dispatches initial evaluation of node `fr.node_id` in [arena].
+step_eval_node(arena: TermArena, rest: [EvalFrame], fr: EvalFrame, port_in: int, plog: int) -> MachineStep {
+  nd = term_at(arena, fr.node_id);
+  if nd.kind == k_const() { step_ret(rest, nd.a, katom_none(), plog) } else if nd.kind == k_var() {
+    step_ret(rest, fr.env_val, katom_none(), plog)
+  } else if nd.kind == k_atom() { step_ret(rest, 0, nd.op, plog) } else if nd.kind == k_binop() {
+    step_cont(
+      rest.push(mk_frame(ph_binop_lhs(), fr.node_id, fr.env_val, 0, 0, 0)).push(mk_eval(nd.a, fr.env_val)),
+      plog,
+    )
+  } else if nd.kind == k_if() {
+    step_cont(
+      rest.push(mk_frame(ph_if_cond(), fr.node_id, fr.env_val, 0, 0, 0)).push(mk_eval(nd.a, fr.env_val)),
+      plog,
+    )
+  } else if nd.kind == k_else() {
+    step_cont(
+      rest.push(mk_frame(ph_else_body(), fr.node_id, fr.env_val, 0, 0, 0)).push(mk_eval(nd.a, fr.env_val)),
+      plog,
+    )
+  } else if nd.kind == k_fold() {
+    pipe = unwrap_fam_pipeline(arena, nd.a, 1, 0, -1);
+    if pipe.body_id < 0 { step_ret(rest, 0, katom_bad_term(), plog) } else {
+      step_cont(
+        rest.push(mk_frame(ph_fold_next(), fr.node_id, fr.env_val, fold_identity(nd.op), 0, pipe.limit)),
+        plog,
+      )
     }
+  } else if nd.kind == k_fix() {
+    if nd.c <= 0 { step_ret(rest, 0, katom_step_limit(), plog) } else {
+      step_cont(
+        rest.push(mk_frame(ph_fix_step(), fr.node_id, fr.env_val, nd.a, 0, nd.c)).push(mk_eval(nd.b, nd.a)),
+        plog,
+      )
+    }
+  } else if nd.kind == k_gen() {
+    if nd.c <= 0 { step_ret(rest, nd.a, katom_none(), plog) } else {
+      step_cont(
+        rest.push(mk_frame(ph_gen_step(), fr.node_id, fr.env_val, nd.a, 0, nd.c)).push(mk_eval(nd.b, nd.a)),
+        plog,
+      )
+    }
+  } else if nd.kind == k_port() {
+    if nd.op == kport_read() { step_ret(rest, port_in, katom_none(), plog + 1) } else if nd.op
+      == kport_write() {
+      step_cont(
+        rest.push(mk_frame(ph_port_arg(), fr.node_id, fr.env_val, 0, 0, 0)).push(mk_eval(nd.a, fr.env_val)),
+        plog,
+      )
+    } else { step_ret(rest, 0, katom_bad_term(), plog) }
+  } else { step_ret(rest, 0, katom_bad_term(), plog) }
+}
+
+/// Advances a demand-driven `fold` frame [fr] to its next index or returns its final accumulator.
+step_fold_advance(arena: TermArena, rest: [EvalFrame], fr: EvalFrame, plog: int) -> MachineStep = if fr.idx
+  >= fr.limit { step_ret(rest, fr.acc, katom_none(), plog) } else {
+  nd = term_at(arena, fr.node_id);
+  pipe = unwrap_fam_pipeline(arena, nd.a, 1, 0, -1);
+  mapped = fr.idx * pipe.scale + pipe.bias;
+  if pipe.pred_id >= 0 {
+    step_cont(
+      rest
+        .push(mk_frame(ph_fold_pred(), fr.node_id, mapped, fr.acc, fr.idx, fr.limit))
+        .push(mk_eval(pipe.pred_id, mapped)),
+      plog,
+    )
+  } else {
+    step_cont(
+      rest
+        .push(mk_frame(ph_fold_elem(), fr.node_id, mapped, fr.acc, fr.idx, fr.limit))
+        .push(mk_eval(pipe.body_id, mapped)),
+      plog,
+    )
+  }
 };
 
-step_fold_advance(arena: TermArena, rest: [EvalFrame], fr: EvalFrame, plog: int) -> MachineStep =
-    if fr.idx >= fr.limit {
-        step_ret(rest, fr.acc, katom_none(), plog)
+/// Resumes continuation frame [fr] with child return `(ret_val, ret_atom)`.
+step_resume_frame(
+  arena: TermArena,
+  rest: [EvalFrame],
+  fr: EvalFrame,
+  ret_val: int,
+  ret_atom: int,
+  plog: int,
+) -> MachineStep {
+  nd = term_at(arena, fr.node_id);
+  if ret_atom != katom_none() {
+    if fr.phase == ph_else_body() && nd.op == ret_atom {
+      step_cont(rest.push(mk_eval(nd.b, fr.env_val)), plog)
+    } else { step_ret(rest, 0, ret_atom, plog) }
+  } else if fr.phase == ph_binop_lhs() {
+    step_cont(
+      rest
+        .push(mk_frame(ph_binop_rhs(), fr.node_id, fr.env_val, ret_val, 0, 0))
+        .push(mk_eval(nd.b, fr.env_val)),
+      plog,
+    )
+  } else if fr.phase == ph_binop_rhs() {
+    res = apply_kop(nd.op, fr.acc, ret_val);
+    step_ret(rest, res.val, res.atom, plog)
+  } else if fr.phase == ph_if_cond() {
+    target = if ret_val != 0 { nd.b } else { nd.c };
+    step_cont(rest.push(mk_eval(target, fr.env_val)), plog)
+  } else if fr.phase == ph_else_body() { step_ret(rest, ret_val, katom_none(), plog) } else if fr.phase
+    == ph_fold_pred() {
+    pipe = unwrap_fam_pipeline(arena, nd.a, 1, 0, -1);
+    if ret_val != 0 {
+      step_cont(
+        rest
+          .push(mk_frame(ph_fold_elem(), fr.node_id, fr.env_val, fr.acc, fr.idx, fr.limit))
+          .push(mk_eval(pipe.body_id, fr.env_val)),
+        plog,
+      )
     } else {
-        local nd = term_at(arena, fr.node_id);
-        local pipe = unwrap_fam_pipeline(arena, nd.a, 1, 0, -1);
-        local mapped = fr.idx * pipe.scale + pipe.bias;
-        if pipe.pred_id >= 0 {
-            step_cont(rest.push(mk_frame(ph_fold_pred(), fr.node_id, mapped, fr.acc, fr.idx, fr.limit)).push(mk_eval(pipe.pred_id, mapped)), plog)
-        } else {
-            step_cont(rest.push(mk_frame(ph_fold_elem(), fr.node_id, mapped, fr.acc, fr.idx, fr.limit)).push(mk_eval(pipe.body_id, mapped)), plog)
-        }
-    };
-
-step_resume_frame(arena: TermArena, rest: [EvalFrame], fr: EvalFrame, ret_val: int, ret_atom: int, plog: int) -> MachineStep = {
-    local nd = term_at(arena, fr.node_id);
-    if ret_atom != katom_none() {
-        if fr.phase == ph_else_body() && nd.op == ret_atom {
-            step_cont(rest.push(mk_eval(nd.b, fr.env_val)), plog)
-        } else {
-            step_ret(rest, 0, ret_atom, plog)
-        }
-    } else if fr.phase == ph_binop_lhs() {
-        step_cont(rest.push(mk_frame(ph_binop_rhs(), fr.node_id, fr.env_val, ret_val, 0, 0)).push(mk_eval(nd.b, fr.env_val)), plog)
-    } else if fr.phase == ph_binop_rhs() {
-        local res = apply_kop(nd.op, fr.acc, ret_val);
-        step_ret(rest, res.val, res.atom, plog)
-    } else if fr.phase == ph_if_cond() {
-        local target = if ret_val != 0 { nd.b } else { nd.c };
-        step_cont(rest.push(mk_eval(target, fr.env_val)), plog)
-    } else if fr.phase == ph_else_body() {
-        step_ret(rest, ret_val, katom_none(), plog)
-    } else if fr.phase == ph_fold_pred() {
-        local pipe = unwrap_fam_pipeline(arena, nd.a, 1, 0, -1);
-        if ret_val != 0 {
-            step_cont(rest.push(mk_frame(ph_fold_elem(), fr.node_id, fr.env_val, fr.acc, fr.idx, fr.limit)).push(mk_eval(pipe.body_id, fr.env_val)), plog)
-        } else {
-            step_cont(rest.push(mk_frame(ph_fold_next(), fr.node_id, fr.env_val, fr.acc, fr.idx + 1, fr.limit)), plog)
-        }
-    } else if fr.phase == ph_fold_elem() {
-        local next_acc = fold_combine(nd.op, fr.acc, ret_val);
-        step_cont(rest.push(mk_frame(ph_fold_next(), fr.node_id, fr.env_val, next_acc, fr.idx + 1, fr.limit)), plog)
-    } else if fr.phase == ph_fix_step() {
-        if ret_val == fr.acc {
-            step_ret(rest, ret_val, katom_none(), plog)
-        } else if fr.idx + 1 >= fr.limit {
-            step_ret(rest, 0, katom_step_limit(), plog)
-        } else {
-            step_cont(rest.push(mk_frame(ph_fix_step(), fr.node_id, fr.env_val, ret_val, fr.idx + 1, fr.limit)).push(mk_eval(nd.b, ret_val)), plog)
-        }
-    } else if fr.phase == ph_gen_step() {
-        if fr.idx + 1 >= fr.limit {
-            step_ret(rest, ret_val, katom_none(), plog)
-        } else {
-            step_cont(rest.push(mk_frame(ph_gen_step(), fr.node_id, fr.env_val, ret_val, fr.idx + 1, fr.limit)).push(mk_eval(nd.b, ret_val)), plog)
-        }
-    } else if fr.phase == ph_port_arg() {
-        step_ret(rest, ret_val, katom_none(), plog + ret_val)
-    } else {
-        step_ret(rest, ret_val, katom_none(), plog)
+      step_cont(
+        rest.push(mk_frame(ph_fold_next(), fr.node_id, fr.env_val, fr.acc, fr.idx + 1, fr.limit)),
+        plog,
+      )
     }
-};
+  } else if fr.phase == ph_fold_elem() {
+    next_acc = fold_combine(nd.op, fr.acc, ret_val);
+    step_cont(
+      rest.push(mk_frame(ph_fold_next(), fr.node_id, fr.env_val, next_acc, fr.idx + 1, fr.limit)),
+      plog,
+    )
+  } else if fr.phase == ph_fix_step() {
+    if ret_val == fr.acc { step_ret(rest, ret_val, katom_none(), plog) } else if fr.idx + 1 >= fr.limit {
+      step_ret(rest, 0, katom_step_limit(), plog)
+    } else {
+      step_cont(
+        rest
+          .push(mk_frame(ph_fix_step(), fr.node_id, fr.env_val, ret_val, fr.idx + 1, fr.limit))
+          .push(mk_eval(nd.b, ret_val)),
+        plog,
+      )
+    }
+  } else if fr.phase == ph_gen_step() {
+    if fr.idx + 1 >= fr.limit { step_ret(rest, ret_val, katom_none(), plog) } else {
+      step_cont(
+        rest
+          .push(mk_frame(ph_gen_step(), fr.node_id, fr.env_val, ret_val, fr.idx + 1, fr.limit))
+          .push(mk_eval(nd.b, ret_val)),
+        plog,
+      )
+    }
+  } else if fr.phase == ph_port_arg() { step_ret(rest, ret_val, katom_none(), plog + ret_val) } else {
+    step_ret(rest, ret_val, katom_none(), plog)
+  }
+}
 
-// Strictly iterative explicit-frame machine evaluating all 7 kernel generators.
+/// Strictly iterative explicit-frame machine evaluating all 7 kernel generators up to [max_steps].
 eval_machine(
-    arena: TermArena,
-    stack: [EvalFrame],
-    has_ret: bool,
-    ret_val: int,
-    ret_atom: int,
-    port_in: int,
-    port_log: int,
-    steps: int,
-    max_steps: int,
-) -> KernelOutcome =
-    if steps >= max_steps {
-        KernelOutcome(ok: false, value: 0, atom_code: katom_step_limit(), port_log_sum: port_log, steps: steps)
-    } else if stack.len == 0 {
-        KernelOutcome(ok: ret_atom == katom_none(), value: ret_val, atom_code: ret_atom, port_log_sum: port_log, steps: steps)
-    } else {
-        match stack.pop() {
-            #empty -> KernelOutcome(ok: ret_atom == katom_none(), value: ret_val, atom_code: ret_atom, port_log_sum: port_log, steps: steps),
-            (rest, fr) -> {
-                local nxt = if !has_ret && fr.phase == ph_eval() {
-                    step_eval_node(arena, rest, fr, port_in, port_log)
-                } else if !has_ret && fr.phase == ph_fold_next() {
-                    step_fold_advance(arena, rest, fr, port_log)
-                } else {
-                    step_resume_frame(arena, rest, fr, ret_val, ret_atom, port_log)
-                };
-                eval_machine(arena, nxt.stack, nxt.has_ret, nxt.ret_val, nxt.ret_atom, port_in, nxt.port_log, steps + 1, max_steps)
-            },
-        }
-    };
-
-eval_term_iterative(arena: TermArena, root: int, env_val: int, port_in: int, max_steps: int) -> KernelOutcome = {
-    local empty: [EvalFrame] = [];
-    eval_machine(arena, empty.push(mk_eval(root, env_val)), false, 0, katom_none(), port_in, 0, 0, max_steps)
+  arena: TermArena,
+  stack: [EvalFrame],
+  has_ret: bool,
+  ret_val: int,
+  ret_atom: int,
+  port_in: int,
+  port_log: int,
+  steps: int,
+  max_steps: int,
+) -> KernelOutcome = if steps >= max_steps {
+  KernelOutcome(ok: false, value: 0, atom_code: katom_step_limit(), port_log_sum: port_log, steps:)
+} else if stack.len == 0 {
+  KernelOutcome(
+    ok: ret_atom == katom_none(),
+    value: ret_val,
+    atom_code: ret_atom,
+    port_log_sum: port_log,
+    steps:,
+  )
+} else {
+  match stack.pop() {
+    #empty -> KernelOutcome(
+      ok: ret_atom == katom_none(),
+      value: ret_val,
+      atom_code: ret_atom,
+      port_log_sum: port_log,
+      steps:,
+    ),
+    (rest, fr) -> {
+      nxt = if !has_ret && fr.phase == ph_eval() {
+        step_eval_node(arena, rest, fr, port_in, port_log)
+      } else if !has_ret && fr.phase == ph_fold_next() { step_fold_advance(arena, rest, fr, port_log) } else {
+        /// Resumes continuation frame [fr] with child return `(ret_val, ret_atom)`.
+        step_resume_frame(arena, rest, fr, ret_val, ret_atom, port_log)
+      };
+      eval_machine(
+        arena,
+        nxt.stack,
+        nxt.has_ret,
+        nxt.ret_val,
+        nxt.ret_atom,
+        port_in,
+        nxt.port_log,
+        steps + 1,
+        max_steps,
+      )
+    },
+  }
 };
+
+/// Evaluates [root] in [arena] under initial [env_val], [port_in], and step budget [max_steps].
+eval_term_iterative(
+  arena: TermArena,
+  root: int,
+  env_val: int,
+  port_in: int,
+  max_steps: int,
+) -> KernelOutcome {
+  empty: [EvalFrame] = [];
+  eval_machine(arena, empty.push(mk_eval(root, env_val)), false, 0, katom_none(), port_in, 0, 0, max_steps)
+}

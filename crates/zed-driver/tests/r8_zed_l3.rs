@@ -32,13 +32,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use zed_check::CheckConfig;
 use zed_driver::{
     CompileConfig, DiagFormat, MAX_STANDALONE_AOT_BYTES, OracleConfig, PackageConfig, RunConfig,
-    compile_source, compile_workspace_file, link_workspace_to_source, load_workspace_from_file,
-    render_diagnostics, run_jit, verify_compiled_trace_order, verify_differential,
+    SyntaxMode, compile_source_with_mode, compile_workspace_file, link_workspace_to_source,
+    load_workspace_from_file, render_diagnostics, run_jit, verify_compiled_trace_order,
+    verify_differential_with_mode,
 };
 use zed_intern::Interner;
 use zed_num::{CanonF64, Int};
 use zed_span::{FileId, Span};
-use zed_syntax::parse_module;
+use zed_syntax::parse_module_with_mode;
 use zed_verify::egraph_verify::{
     CertAcOp, CertJustification, CertLawFlags, CertNode, CertRewriteSafety, CertStep, CertTermId,
     CertUnaryOp, EGraphCert, VerifyPolicy, verify_egraph_cert,
@@ -66,6 +67,13 @@ fn read_l3_module(name: &str) -> Result<String, Box<dyn Error>> {
     Ok(fs::read_to_string(l3_module_path(name))?)
 }
 
+fn dot_assign_pkg() -> PackageConfig {
+    PackageConfig {
+        syntax_mode: SyntaxMode::DotAssign,
+        ..PackageConfig::default()
+    }
+}
+
 fn link_l3_workspace(tag: &str, extras: &[&str], src: &str) -> Result<String, Box<dyn Error>> {
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let seq = SEQ.fetch_add(1, Ordering::Relaxed);
@@ -78,7 +86,7 @@ fn link_l3_workspace(tag: &str, extras: &[&str], src: &str) -> Result<String, Bo
     }
     let entry = dir.join("entry.zed");
     fs::write(&entry, src)?;
-    let ws = load_workspace_from_file(&entry, &PackageConfig::default())?;
+    let ws = load_workspace_from_file(&entry, &dot_assign_pkg())?;
     let _ = fs::remove_dir_all(&dir);
     assert!(
         !ws.has_errors(),
@@ -93,7 +101,12 @@ fn link_l3_source(tag: &str, src: &str) -> Result<String, Box<dyn Error>> {
 }
 
 fn assert_4way_linked(tag: &str, linked: &str, want: &str) -> TestRes {
-    let rep = verify_differential(tag, linked, &OracleConfig::default())?;
+    let rep = verify_differential_with_mode(
+        tag,
+        linked,
+        &OracleConfig::default(),
+        SyntaxMode::DotAssign,
+    )?;
     assert_eq!(rep.kernel_canonical, rep.jit_pre_pe_canonical, "{tag}");
     assert_eq!(rep.jit_pre_pe_canonical, rep.jit_post_pe_canonical, "{tag}");
     assert_eq!(rep.jit_post_pe_canonical, rep.aot_canonical, "{tag}");
@@ -108,7 +121,12 @@ fn assert_4way_parity(tag: &str, src: &str, want: &str) -> TestRes {
 }
 
 fn run_zed_int(tag: &str, src: &str) -> Result<i64, Box<dyn Error>> {
-    let unit = compile_source(tag, &link_l3_source(tag, src)?, CompileConfig::default())?;
+    let unit = compile_source_with_mode(
+        tag,
+        &link_l3_source(tag, src)?,
+        CompileConfig::default(),
+        SyntaxMode::DotAssign,
+    )?;
     assert!(
         !unit.has_errors(),
         "[{tag}] compile errors:\n{}",
@@ -130,13 +148,14 @@ fn r8_zed_l3_all_three_modules_parse_and_check_cleanly_under_uniform_blocks() ->
         let path = l3_module_path(file);
         let src = fs::read_to_string(&path)?;
         assert!(!src.is_empty(), "{file} unexpectedly empty");
-        let parsed = parse_module(FileId(0), &src, &mut Interner::new());
+        let parsed =
+            parse_module_with_mode(FileId(0), &src, &mut Interner::new(), SyntaxMode::DotAssign);
         assert!(
             parsed.errors.is_empty(),
             "[{file}] parse errors: {:?}",
             parsed.errors
         );
-        let cw = compile_workspace_file(&path, PackageConfig::default())?;
+        let cw = compile_workspace_file(&path, dot_assign_pkg())?;
         assert!(
             cw.diagnostics.is_empty(),
             "[{file}] diags:\n{}",
@@ -153,7 +172,7 @@ fn r8_zed_l3_stage_4way_parity_dag_tarjan_bta_and_mix() -> TestRes {
 main() -> (int, int, int, int, int, int, int, int) = {
     // 1. Acyclic 5-node diamond DAG with peDirty on node 0:
     //    0(check,dirty) -> 1(mix), 2(factWave); 1 -> 3(spec); 2 -> 3, 4(check); 3 -> 4
-    local dag_ok = compile_dag_schedule(
+    dag_ok = compile_dag_schedule(
         5,
         [0, 2, 3, 5, 6, 6],
         [1, 2, 3, 3, 4, 4],
@@ -161,7 +180,7 @@ main() -> (int, int, int, int, int, int, int, int) = {
         [1, 0, 0, 0, 0],
     );
     // 2. Cyclic 3-node wait graph (0 -> 1 -> 2 -> 0) fails closed with status -1.
-    local dag_cyc = compile_dag_schedule(
+    dag_cyc = compile_dag_schedule(
         3,
         [0, 1, 2, 3],
         [1, 2, 0],
@@ -169,14 +188,14 @@ main() -> (int, int, int, int, int, int, int, int) = {
         [0, 0, 0],
     );
     // 3. Tarjan Wait-SCC: acyclic vs mixed (2-cycle {1,2} + self-loop {3}).
-    local tj_ok = tarjan_wait_scc(4, [0, 1, 2, 3, 3], [1, 2, 3]);
-    local tj_dl = tarjan_wait_scc(
+    tj_ok = tarjan_wait_scc(4, [0, 1, 2, 3, 3], [1, 2, 3]);
+    tj_dl = tarjan_wait_scc(
         4,
         [0, 1, 2, 3, 4],
         [1, 2, 1, 3],
     );
     // 4. BTA propagation: 0=static -> 1(eff)->dynamic, 2=untrusted -> 3, 4=secret -> 5(cs).
-    local bta = bta_propagate(
+    bta = bta_propagate(
         6,
         [0, 1, 1, 2, 2, 3, 3],
         [1, 3, 5],
@@ -186,7 +205,7 @@ main() -> (int, int, int, int, int, int, int, int) = {
     );
     // 5. Memoized mix: 0=Const(0), 1=Param(x), 2=Add(1,0)->x, 3=Const(2),
     //    4=Add(2,3), 5=Add(1,3)[CSE hit!], 6=Const(3), 7=Const(4), 8=Mul(6,7)->12.
-    local mx_ok = mix_partial_eval(
+    mx_ok = mix_partial_eval(
         9,
         [0, 1, 2, 0, 2, 2, 0, 0, 4],
         [0, 0, 1, 0, 2, 1, 0, 0, 6],
@@ -197,14 +216,14 @@ main() -> (int, int, int, int, int, int, int, int) = {
         StageLimits(max_work: 32, max_mem: 16),
     );
     // 6. Fail-closed StageLimits & #secret static-input refusal:
-    local mx_sec = mix_partial_eval(
+    mx_sec = mix_partial_eval(
         1, [1], [0], [0], [0], [3], [1], StageLimits(max_work: 8, max_mem: 8),
     );
-    local mx_work = mix_partial_eval(
+    mx_work = mix_partial_eval(
         3, [0, 0, 2], [0, 0, 0], [0, 0, 1], [1, 2, 0], [0, 0, 0], [0, 0, 0],
         StageLimits(max_work: 2, max_mem: 8),
     );
-    local mx_mem = mix_partial_eval(
+    mx_mem = mix_partial_eval(
         2, [1, 1], [0, 0], [0, 0], [0, 0], [1, 1], [0, 0],
         StageLimits(max_work: 8, max_mem: 1),
     );
@@ -235,7 +254,12 @@ main() -> (int, int, int, int, int, int, int, int) = {
 
     // Also verify Rust `zed-verify` certifies the compiled `stage.zed` ZIR module's TraceOrderCert!
     let linked_stage = link_l3_source("r8_l3_stage_cert", &combined)?;
-    let cu = compile_source("r8_l3_stage_cert", &linked_stage, CompileConfig::default())?;
+    let cu = compile_source_with_mode(
+        "r8_l3_stage_cert",
+        &linked_stage,
+        CompileConfig::default(),
+        SyntaxMode::DotAssign,
+    )?;
     let rep = verify_compiled_trace_order(&cu, false)?;
     assert!(rep.tier1_count > 0);
     Ok(())
@@ -247,49 +271,49 @@ fn r8_zed_l3_opt_4way_parity_egraph_rewrite_extract_and_fusion() -> TestRes {
     let driver = r#"
 main() -> (int, int, int, int, int, int, int) = {
     // 1. Flat-arena e-graph algebraic simplification: ((x + 0) * 1) + (0 * y) -> x
-    local eg0 = egraph_new();
-    local z = egraph_add(eg0, 0, -1, -1, 0);
-    local o = egraph_add(z.eg, 0, -1, -1, 1);
-    local x = egraph_add(o.eg, 1, -1, -1, 10);
-    local y = egraph_add(x.eg, 1, -1, -1, 20);
-    local x_add_0 = egraph_add(y.eg, 2, x.id, z.id, 0);
-    local mul_1 = egraph_add(x_add_0.eg, 4, x_add_0.id, o.id, 0);
-    local mul_0 = egraph_add(mul_1.eg, 4, y.id, z.id, 0);
-    local root_alg = egraph_add(mul_0.eg, 2, mul_1.id, mul_0.id, 0);
+    eg0 = egraph_new();
+    z = egraph_add(eg0, 0, -1, -1, 0);
+    o = egraph_add(z.eg, 0, -1, -1, 1);
+    x = egraph_add(o.eg, 1, -1, -1, 10);
+    y = egraph_add(x.eg, 1, -1, -1, 20);
+    x_add_0 = egraph_add(y.eg, 2, x.id, z.id, 0);
+    mul_1 = egraph_add(x_add_0.eg, 4, x_add_0.id, o.id, 0);
+    mul_0 = egraph_add(mul_1.eg, 4, y.id, z.id, 0);
+    root_alg = egraph_add(mul_0.eg, 2, mul_1.id, mul_0.id, 0);
 
     // 2. Constant folding & double negation: (3 + 4) * 5 -> 35; Neg(Neg(x)) -> x; Sub(y, y) -> 0
-    local c3 = egraph_add(root_alg.eg, 0, -1, -1, 3);
-    local c4 = egraph_add(c3.eg, 0, -1, -1, 4);
-    local c5 = egraph_add(c4.eg, 0, -1, -1, 5);
-    local add34 = egraph_add(c5.eg, 2, c3.id, c4.id, 0);
-    local mul35 = egraph_add(add34.eg, 4, add34.id, c5.id, 0);
-    local n1 = egraph_add(mul35.eg, 5, x.id, -1, 0);
-    local n2 = egraph_add(n1.eg, 5, n1.id, -1, 0);
-    local sub_yy = egraph_add(n2.eg, 3, y.id, y.id, 0);
+    c3 = egraph_add(root_alg.eg, 0, -1, -1, 3);
+    c4 = egraph_add(c3.eg, 0, -1, -1, 4);
+    c5 = egraph_add(c4.eg, 0, -1, -1, 5);
+    add34 = egraph_add(c5.eg, 2, c3.id, c4.id, 0);
+    mul35 = egraph_add(add34.eg, 4, add34.id, c5.id, 0);
+    n1 = egraph_add(mul35.eg, 5, x.id, -1, 0);
+    n2 = egraph_add(n1.eg, 5, n1.id, -1, 0);
+    sub_yy = egraph_add(n2.eg, 3, y.id, y.id, 0);
 
     // 3. Safety guards: Mul(Wipe(x), 0) MUST NOT elide Wipe; Mul(FloatAdd(x, y), 0) MUST NOT collapse!
-    local wp = egraph_add(sub_yy.eg, 6, x.id, -1, 0);
-    local wp_mul0 = egraph_add(wp.eg, 4, wp.id, z.id, 0);
-    local fa = egraph_add(wp_mul0.eg, 7, x.id, y.id, 0);
-    local fa_mul0 = egraph_add(fa.eg, 4, fa.id, z.id, 0);
+    wp = egraph_add(sub_yy.eg, 6, x.id, -1, 0);
+    wp_mul0 = egraph_add(wp.eg, 4, wp.id, z.id, 0);
+    fa = egraph_add(wp_mul0.eg, 7, x.id, y.id, 0);
+    fa_mul0 = egraph_add(fa.eg, 4, fa.id, z.id, 0);
 
     // 4. Congruence closure on commutative Add(x, y) vs Add(y, x).
-    local axy = egraph_add(fa_mul0.eg, 2, x.id, y.id, 0);
-    local ayx = egraph_add(axy.eg, 2, y.id, x.id, 0);
+    axy = egraph_add(fa_mul0.eg, 2, x.id, y.id, 0);
+    ayx = egraph_add(axy.eg, 2, y.id, x.id, 0);
 
-    local sat = egraph_saturate(ayx.eg, 6);
-    local ex_alg = egraph_extract(sat, root_alg.id);
-    local ex_35 = egraph_extract(sat, mul35.id);
-    local ex_dn = egraph_extract(sat, n2.id);
-    local ex_sub = egraph_extract(sat, sub_yy.id);
-    local ex_wp = egraph_extract(sat, wp_mul0.id);
-    local ex_fa = egraph_extract(sat, fa_mul0.id);
-    local comm_same = if uf_find_root(sat.parent, axy.id) == uf_find_root(sat.parent, ayx.id) { 1 } else { 0 };
+    sat = egraph_saturate(ayx.eg, 6);
+    ex_alg = egraph_extract(sat, root_alg.id);
+    ex_35 = egraph_extract(sat, mul35.id);
+    ex_dn = egraph_extract(sat, n2.id);
+    ex_sub = egraph_extract(sat, sub_yy.id);
+    ex_wp = egraph_extract(sat, wp_mul0.id);
+    ex_fa = egraph_extract(sat, fa_mul0.id);
+    comm_same = if uf_find_root(sat.parent, axy.id) == uf_find_root(sat.parent, ayx.id) { 1 } else { 0 };
 
     // 5. Builder loop fusion: MapAdd(3) -> MapMul(2) -> MapAdd(5) -> SumFold => 1 fused stage, 2*x + 11
-    local f1 = fuse_builder_chain([0, 1, 0, 3], [3, 2, 5, 0]);
+    f1 = fuse_builder_chain([0, 1, 0, 3], [3, 2, 5, 0]);
     // With Barrier in middle: MapAdd(1) -> Barrier -> MapMul(3) -> SumFold => 3 stages, 1 elim
-    local f2 = fuse_builder_chain([0, 4, 1, 3], [1, 0, 3, 0]);
+    f2 = fuse_builder_chain([0, 4, 1, 3], [1, 0, 3, 0]);
 
     (
         ex_alg.root_cost * 100 + ex_alg.best_op * 10 + ex_alg.best_aux,
@@ -323,19 +347,19 @@ fn r8_zed_l3_verify_4way_parity_trace_order_farkas_bilinear_and_egraph() -> Test
     let driver = r#"
 main() -> (int, int, int, int, int, int) = {
     // 1. TraceOrderCert ranks + exact hyperplane `n . d_k >= 1` + scoped StreamPlan `Delta(C) > 0`
-    local tr_ok = verify_trace_order_ranks(
+    tr_ok = verify_trace_order_ranks(
         3, 3, [0, 1, 2], [1, 2, 3], [0, 0, 1], [0, 1, 0], [-1, 0, 1], [0, 1, 0], [0, 0, 1],
     );
-    local tr_bad = verify_trace_order_ranks(
+    tr_bad = verify_trace_order_ranks(
         2, 2, [0, 1], [1, 2], [1, 0], [0, 0], [-1, 0], [0, 0], [0, 0],
     );
-    local hp_ok = verify_hyperplane_witness([1, 1], [1, 0, 0, 1], 2, 0, 0, [0, 0]);
-    local hp_zero = verify_hyperplane_witness([1, -1], [1, 1], 1, 0, 0, [0]);
-    local sp_ok = verify_stream_plan_delta_positive(2, [1, 0], [0, 0], [1, 0], [1, 0]);
+    hp_ok = verify_hyperplane_witness([1, 1], [1, 0, 0, 1], 2, 0, 0, [0, 0]);
+    hp_zero = verify_hyperplane_witness([1, -1], [1, 1], 1, 0, 0, [0]);
+    sp_ok = verify_stream_plan_delta_positive(2, [1, 0], [0, 0], [1, 0], [1, 0]);
     // Nested-scope cycle where the ONLY delay is in scope 1 (inner), zero delay at scope 0:
     // 0(Delay1, scope=1, in=3) -> 1(Leave, scope=0, in=0) -> 2(Map, scope=0, in=1) -> 3(Enter, scope=1, in=2)
     // Passes back-edge check (stage 0 is a Delay) and is rejected by top-down Tarjan peeler with -22!
-    local sp_bad = verify_stream_plan_delta_positive(
+    sp_bad = verify_stream_plan_delta_positive(
         4, [1, 3, 0, 2], [1, 0, 0, 1], [1, 0, 0, 0], [3, 0, 1, 2],
     );
 
@@ -343,7 +367,7 @@ main() -> (int, int, int, int, int, int) = {
     //    Step 0: Prem(0) -> `2x <= 1`; Step 1: Combine(0,1,0,1,div=2) -> `2x <= 0`?
     //    No: 1*Prem(0) + 1*Prem(0) = `4x <= 2`, div by 4 -> floor(2/4)=0 -> `x <= 0`.
     //    Step 2: NegatedGoal -> `-x <= -1`; Step 3: Combine(1,1,2,1) -> `0 <= -1` (EntailsGoal = 1)!
-    local fk_ok = verify_farkas_cert(
+    fk_ok = verify_farkas_cert(
         1, [1], 1, [2], [1], true, [1], 0,
         [0, 2, 1, 2],
         [0, 0, 0, 1],
@@ -354,7 +378,7 @@ main() -> (int, int, int, int, int, int) = {
         [0, 4, 0, 0],
     );
     // Adversarial Farkas: non-divisible cut (2x <= 1 divided by 3 -> -39)
-    local fk_bad_div = verify_farkas_cert(
+    fk_bad_div = verify_farkas_cert(
         1, [1], 1, [2], [1], false, [0], 0,
         [0, 2], [0, 0], [0, 1], [0, 0], [0, 1], [0, 1], [0, 3],
     );
@@ -363,7 +387,7 @@ main() -> (int, int, int, int, int, int) = {
     //    r0 = a0*b0 -> c0(+1), c1(-1)
     //    r1 = a1*b1 -> c0(-1), c1(-1)
     //    r2 = (a0+a1)*(b0+b1) -> c1(+1)
-    local bi_ok = verify_bilinear_cert(
+    bi_ok = verify_bilinear_cert(
         2, 2, 2, 3, 1,
         [0, 0, 1, 1], [0, 1, 0, 1], [0, 1, 1, 0], [1, 1, 1, -1],
         [0, 1, 2, 2], [0, 1, 0, 1], [1, 1, 1, 1],
@@ -371,7 +395,7 @@ main() -> (int, int, int, int, int, int) = {
         [0, 0, 1, 1, 2], [0, 1, 0, 1, 1], [1, -1, -1, -1, 1],
     );
     // Tampered Gauss cert (wrong target sign on (1,1,0): +1 instead of -1) -> -56
-    local bi_bad = verify_bilinear_cert(
+    bi_bad = verify_bilinear_cert(
         2, 2, 2, 3, 1,
         [0, 0, 1, 1], [0, 1, 0, 1], [0, 1, 1, 0], [1, 1, 1, 1],
         [0, 1, 2, 2], [0, 1, 0, 1], [1, 1, 1, 1],
@@ -381,14 +405,14 @@ main() -> (int, int, int, int, int, int) = {
 
     // 4. EGraphCert replay: terms 0=Const(0), 1=Const(1), 2=Var(x), 3=Add(2,0), 4=Mul(3,1)
     //    step 0: MulOne(4, 3); step 1: AddZero(3, 2); step 2: Trans(4, 2) via (0, 1) -> status 0!
-    local eg_ok = verify_egraph_cert(
+    eg_ok = verify_egraph_cert(
         3, 7,
         [0, 0, 1, 2, 4], [-1, -1, -1, 2, 3], [-1, -1, -1, 0, 1], [0, 1, 7, 0, 0],
         4, 2,
         [4, 3, 4], [3, 2, 2], [2, 1, 9], [-1, -1, 0], [-1, -1, 1],
     );
     // Adversarial Wipe elision: 0=Const(0), 1=Var(s), 2=Wipe(1), 3=Mul(2,0) -> try MulZero(3, 0) => -61!
-    local eg_wipe = verify_egraph_cert(
+    eg_wipe = verify_egraph_cert(
         1, 7,
         [0, 1, 6, 4], [-1, -1, 1, 2], [-1, -1, -1, 0], [0, 9, 0, 0],
         3, 0,
@@ -920,14 +944,14 @@ fn r8_zed_l3_opt_emitted_cert_replayed_by_self_hosted_verify_4way() -> TestRes {
 import verify.{ver_fill, verify_egraph_cert};
 
 main() -> (int, int, int) = {
-    local eg0 = egraph_new();
-    local z = egraph_add(eg0, 0, -1, -1, 0);
-    local x = egraph_add(z.eg, 1, -1, -1, 42);
-    local add0 = egraph_add(x.eg, 2, x.id, z.id, 0);
-    local sat = egraph_saturate(add0.eg, 4);
-    local ext = egraph_extract(sat, add0.id);
-    local neg_ones = ver_fill(sat.cert_rule.len, -1);
-    local rep = verify_egraph_cert(
+    eg0 = egraph_new();
+    z = egraph_add(eg0, 0, -1, -1, 0);
+    x = egraph_add(z.eg, 1, -1, -1, 42);
+    add0 = egraph_add(x.eg, 2, x.id, z.id, 0);
+    sat = egraph_saturate(add0.eg, 4);
+    ext = egraph_extract(sat, add0.id);
+    neg_ones = ver_fill(sat.cert_rule.len, -1);
+    rep = verify_egraph_cert(
         1, 7, sat.ops, sat.c1, sat.c2, sat.aux, add0.id, ext.best_node,
         sat.cert_lhs, sat.cert_rhs, sat.cert_rule, neg_ones, neg_ones,
     );
@@ -949,24 +973,24 @@ fn r8_zed_l3_round2_soundness_regressions() -> TestRes {
     // missing Delay input -> -20; invalid EGraphCert opcode `8` -> -62.
     let p01 = format!(
         "{ver_src}\nmain() -> int = {{\n\
-        local a = verify_stream_plan_delta_positive(2,[0,0],[0,0],[1,0],[1,0]);\n\
-        local b = verify_stream_plan_delta_positive(2,[0,1],[0,0],[0,0],[-1,0]);\n\
-        local c = verify_stream_plan_delta_positive(2,[1,0],[0,0],[1],[1,0]);\n\
-        local d = verify_stream_plan_delta_positive(1,[4],[0],[0],[-1]);\n\
-        local e = verify_stream_plan_delta_positive(1,[1],[0],[1],[-1]);\n\
-        local f = verify_egraph_cert(3,3,[8],[-1],[-1],[0],0,0,[],[],[],[],[]).status;\n\
+        a = verify_stream_plan_delta_positive(2,[0,0],[0,0],[1,0],[1,0]);\n\
+        b = verify_stream_plan_delta_positive(2,[0,1],[0,0],[0,0],[-1,0]);\n\
+        c = verify_stream_plan_delta_positive(2,[1,0],[0,0],[1],[1,0]);\n\
+        d = verify_stream_plan_delta_positive(1,[4],[0],[0],[-1]);\n\
+        e = verify_stream_plan_delta_positive(1,[1],[0],[1],[-1]);\n\
+        f = verify_egraph_cert(3,3,[8],[-1],[-1],[0],0,0,[],[],[],[],[]).status;\n\
         if a==-20 && b==-20 && c==-20 && d==-20 && e==-20 && f==-62 {{ 0 }} else {{ -1 }} }};\n"
     );
     assert_eq!(run_zed_int("r8_l3_p01_verify_reg", &p01)?, 0);
     // P0-2 (`opt.zed`): float-tainted AddZero / MulOne / DoubleNeg MUST NOT collapse in union-find.
     let p02 = format!(
         "{opt_src}\nmain() -> int = {{\n\
-        local z = egraph_add(egraph_new(),0,-1,-1,0); local o = egraph_add(z.eg,0,-1,-1,1);\n\
-        local x = egraph_add(o.eg,1,-1,-1,10); local y = egraph_add(x.eg,1,-1,-1,20);\n\
-        local fa = egraph_add(y.eg,7,x.id,y.id,0); local a0 = egraph_add(fa.eg,2,fa.id,z.id,0);\n\
-        local m1 = egraph_add(a0.eg,4,fa.id,o.id,0); local n1 = egraph_add(m1.eg,5,fa.id,-1,0);\n\
-        local n2 = egraph_add(n1.eg,5,n1.id,-1,0); local sat = egraph_saturate(n2.eg,4);\n\
-        local rf = uf_find_root(sat.parent,fa.id);\n\
+        z = egraph_add(egraph_new(),0,-1,-1,0); o = egraph_add(z.eg,0,-1,-1,1);\n\
+        x = egraph_add(o.eg,1,-1,-1,10); y = egraph_add(x.eg,1,-1,-1,20);\n\
+        fa = egraph_add(y.eg,7,x.id,y.id,0); a0 = egraph_add(fa.eg,2,fa.id,z.id,0);\n\
+        m1 = egraph_add(a0.eg,4,fa.id,o.id,0); n1 = egraph_add(m1.eg,5,fa.id,-1,0);\n\
+        n2 = egraph_add(n1.eg,5,n1.id,-1,0); sat = egraph_saturate(n2.eg,4);\n\
+        rf = uf_find_root(sat.parent,fa.id);\n\
         if uf_find_root(sat.parent,a0.id)!=rf && uf_find_root(sat.parent,m1.id)!=rf && uf_find_root(sat.parent,n2.id)!=rf {{ 0 }} else {{ -1 }} }};\n"
     );
     assert_eq!(run_zed_int("r8_l3_p02_opt_reg", &p02)?, 0);
@@ -975,11 +999,11 @@ fn r8_zed_l3_round2_soundness_regressions() -> TestRes {
     // forward/OOB binary operand -> -4, and OOB edge_dst ignored safely.
     let p03 = format!(
         "{stage_src}\nmain() -> int = {{\n\
-        local sec = mix_partial_eval(5,[1,0,0,2,4],[0,0,0,0,0],[0,0,0,1,2],[0,0,1,0,0],[3,0,0,3,3],[0,0,0,0,0],StageLimits(max_work:16,max_mem:16));\n\
-        local cse = mix_partial_eval(9,[1,1,0,0,0,2,2,2,2],[0,0,0,0,0,0,1,0,0],[0,0,0,0,0,2,3,4,3],[0,0,1010,1,2147483648,0,0,0,0],[1,1,0,0,0,1,1,1,1],[0,0,0,0,0,0,0,0,0],StageLimits(max_work:32,max_mem:32));\n\
-        local bad = mix_partial_eval(2,[1,2],[0,0],[0,1],[0,0],[1,1],[0,0],StageLimits(max_work:8,max_mem:8));\n\
-        local dag = compile_dag_schedule(2,[0,2,2],[1,99],[0,0],[0,0]);\n\
-        local bta = bta_propagate(2,[0,2,2],[1,99],[3,0],[0,0],[0,0]);\n\
+        sec = mix_partial_eval(5,[1,0,0,2,4],[0,0,0,0,0],[0,0,0,1,2],[0,0,1,0,0],[3,0,0,3,3],[0,0,0,0,0],StageLimits(max_work:16,max_mem:16));\n\
+        cse = mix_partial_eval(9,[1,1,0,0,0,2,2,2,2],[0,0,0,0,0,0,1,0,0],[0,0,0,0,0,2,3,4,3],[0,0,1010,1,2147483648,0,0,0,0],[1,1,0,0,0,1,1,1,1],[0,0,0,0,0,0,0,0,0],StageLimits(max_work:32,max_mem:32));\n\
+        bad = mix_partial_eval(2,[1,2],[0,0],[0,1],[0,0],[1,1],[0,0],StageLimits(max_work:8,max_mem:8));\n\
+        dag = compile_dag_schedule(2,[0,2,2],[1,99],[0,0],[0,0]);\n\
+        bta = bta_propagate(2,[0,2,2],[1,99],[3,0],[0,0],[0,0]);\n\
         if sec.status==0 && sec.folded_nodes==2 && sec.residual_nodes==3 && cse.status==0 && cse.cache_hits==0 && cse.residual_nodes==6 && bad.status==-4 && dag.status==0 && dag.settled_count==2 && bta.blocked_secret==2 {{ 0 }} else {{ -1 }} }};\n"
     );
     assert_eq!(run_zed_int("r8_l3_p03_stage_reg", &p03)?, 0);

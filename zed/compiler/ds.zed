@@ -1,76 +1,163 @@
-// Self-hosted Layer-0 flat-arena containers, bitsets, union-find, CSR directed
-// graphs, Kahn topoSort, iterative Tarjan SCC, Bourdoncle WTO, Cooper-Harvey-Kennedy
-// dominators + frontiers, and 8-bit LSD radix sort (`zed/compiler/ds.zed`), bound
-// directly onto external `libzed.core.brand`, `libzed.core.ds`, and `libzed.algo.graph`.
+//! Self-hosted Layer-0 flat-arena containers, bitsets, union-find, CSR directed graphs, Kahn topoSort,
+//! iterative Tarjan SCC, Bourdoncle WTO, Cooper-Harvey-Kennedy dominators + frontiers, and 8-bit LSD radix
+//! sort (`zed/compiler/ds.zed`), bound directly onto external `libzed.core.brand`, `libzed.core.ds`, and
+//! `libzed.algo.graph`.
 
 import libzed.core.brand as lb;
+
 import libzed.core.brand.{ArenaIdx};
+
 import libzed.core.ds as lds;
+
 import libzed.core.ds.{BitSet, IntArena, StrArena, UnionFind};
+
 import libzed.algo.graph as lg;
+
 import libzed.algo.graph.{DiGraph, DomResult, SccResult, TopoResult, WtoElem, WtoWorkItem};
 
 // --- Branded Arena Handles & Array Primitives ---
 
+/// Branded flat-arena index alias bound to `libzed.core.brand.ArenaIdx`.
 type ArenaId = ArenaIdx;
 
+/// Wraps raw integer index [raw] as a branded [`ArenaId`].
 arena_id(raw: int) -> ArenaId = lb.arena_idx(raw);
+
+/// Extracts the raw integer index from [id].
 arena_id_raw(id: ArenaId) -> int = lb.arena_raw(id);
 
+/// Allocates an integer array of length [n] filled with [v].
 fill_ints(n: int, v: int) -> [int] = lds.fill_ints(n, v);
+
+/// Allocates a boolean array of length [n] filled with [v].
 fill_bools(n: int, v: bool) -> [bool] = lds.fill_bools(n, v);
+
+/// Allocates the ascending sequence `[0, 1, ..., n - 1]`.
 iota_ints(n: int) -> [int] = lds.iota_ints(n);
 
 // --- Flat Arenas ---
 
+/// Constructs an empty [`IntArena`].
 int_arena_new() -> IntArena = lds.int_arena_new();
-int_arena_len(a: IntArena) -> int = lds.int_arena_len(a);
-int_arena_push(a: IntArena, val: int) -> (IntArena, ArenaId) = lds.int_arena_push(a, val);
-int_arena_get(a: IntArena, id: ArenaId) -> int | #outOfBounds = lds.int_arena_get(a, id);
-int_arena_set(a: IntArena, id: ArenaId, val: int) -> IntArena | #outOfBounds =
-    lds.int_arena_set(a, id, val);
 
+/// Returns the number of entries in [a].
+int_arena_len(a: IntArena) -> int = lds.int_arena_len(a);
+
+/// Appends [val] to [a], returning `(next_arena, new_id)`.
+int_arena_push(a: IntArena, val: int) -> (IntArena, ArenaId) = lds.int_arena_push(a, val);
+
+/// Reads slot [id] from [a], returning `#outOfBounds` if invalid.
+int_arena_get(a: IntArena, id: ArenaId) -> int | #outOfBounds = lds.int_arena_get(a, id);
+
+/// Replaces slot [id] in [a] with [val], returning `#outOfBounds` if invalid.
+int_arena_set(a: IntArena, id: ArenaId, val: int) -> IntArena | #outOfBounds = lds.int_arena_set(a, id, val);
+
+/// Constructs an empty [`StrArena`].
 str_arena_new() -> StrArena = lds.str_arena_new();
+
+/// Returns the number of strings stored in [a].
 str_arena_len(a: StrArena) -> int = lds.str_arena_len(a);
+
+/// Appends [val] to [a], returning `(next_arena, new_id)`.
 str_arena_push(a: StrArena, val: Utf8String) -> (StrArena, ArenaId) = lds.str_arena_push(a, val);
+
+/// Reads string at [id] from [a], returning `#outOfBounds` if invalid.
 str_arena_get(a: StrArena, id: ArenaId) -> Utf8String | #outOfBounds = lds.str_arena_get(a, id);
 
 // --- Word-Packed BitSet & Union-Find ---
 
+/// Allocates a zeroed word-packed [`BitSet`] with capacity [num_bits].
 bitset_new(num_bits: int) -> BitSet = lds.bitset_new(num_bits);
+
+/// Sets bit [idx] in [bs].
 bitset_set(bs: BitSet, idx: int) -> BitSet = lds.bitset_set(bs, idx);
+
+/// Clears bit [idx] in [bs].
 bitset_clear(bs: BitSet, idx: int) -> BitSet = lds.bitset_clear(bs, idx);
+
+/// Tests whether bit [idx] is set in [bs].
 bitset_test(bs: BitSet, idx: int) -> bool = lds.bitset_test(bs, idx);
+
+/// Returns the population count of set bits in [bs].
 bitset_count(bs: BitSet) -> int = lds.bitset_count(bs);
+
+/// Computes bitwise union `a | b`.
 bitset_union(a: BitSet, b: BitSet) -> BitSet = lds.bitset_union(a, b);
+
+/// Computes bitwise intersection `a & b`.
 bitset_inter(a: BitSet, b: BitSet) -> BitSet = lds.bitset_inter(a, b);
+
+/// Computes bitwise difference `a \ b`.
 bitset_diff(a: BitSet, b: BitSet) -> BitSet = lds.bitset_diff(a, b);
+
+/// Returns sorted indices of all set bits in [bs].
 bitset_ones(bs: BitSet) -> [int] = lds.bitset_ones(bs);
 
+/// Creates a disjoint-set [`UnionFind`] over `[0..n)`.
 uf_new(n: int) -> UnionFind = lds.uf_new(n);
+
+/// Returns the current number of disjoint components in [uf].
 uf_components(uf: UnionFind) -> int = lds.uf_components(uf);
+
+/// Finds the canonical root of [x] without mutating [uf].
 uf_find_root(uf: UnionFind, x: int) -> int = lds.uf_find_root(uf, x);
+
+/// Finds the canonical root of [x] with path compression.
 uf_find(uf: UnionFind, x: int) -> (UnionFind, int) = lds.uf_find(uf, x);
+
+/// Unions components containing [a] and [b], returning `(next_uf, merged)`.
 uf_union(uf: UnionFind, a: int, b: int) -> (UnionFind, bool) = lds.uf_union(uf, a, b);
+
+/// Returns `true` iff [a] and [b] belong to the same component in [uf].
 uf_connected(uf: UnionFind, a: int, b: int) -> bool = lds.uf_connected(uf, a, b);
 
 // --- CSR DiGraph, TopoSort, Tarjan SCC, Bourdoncle WTO, Dominators & Radix Sort ---
 
+/// Constructs an edgeless CSR [`DiGraph`] with [node_count] vertices.
 digraph_empty(node_count: int) -> DiGraph = lg.digraph_empty(node_count);
-digraph_from_edges(node_count: int, srcs: [int], dsts: [int]) -> DiGraph =
-    lg.digraph_from_edges(node_count, srcs, dsts);
+
+/// Builds a CSR [`DiGraph`] over [node_count] vertices from edge arrays [srcs] and [dsts].
+digraph_from_edges(node_count: int, srcs: [int], dsts: [int]) -> DiGraph = lg.digraph_from_edges(
+  node_count,
+  srcs,
+  dsts,
+);
+
+/// Returns the vertex count of [g].
 digraph_node_count(g: DiGraph) -> int = lg.digraph_node_count(g);
+
+/// Returns the directed edge count of [g].
 digraph_edge_count(g: DiGraph) -> int = lg.digraph_edge_count(g);
+
+/// Returns outgoing neighbor ids of vertex [u] in [g].
 digraph_out_neighbors(g: DiGraph, u: int) -> [int] = lg.digraph_out_neighbors(g, u);
+
+/// Returns the transpose graph of [g].
 digraph_reverse(g: DiGraph) -> DiGraph = lg.digraph_reverse(g);
 
+/// Computes Kahn topological ordering (or cycle witness) of [g].
 topoSort(g: DiGraph) -> TopoResult = lg.topo_sort(g);
+
+/// Returns the vertices belonging to strongly connected component [cid] in [res].
 scc_nodes_of(res: SccResult, cid: int) -> [int] = lg.scc_nodes_of(res, cid);
+
+/// Computes strongly connected components of [g] via iterative Tarjan's algorithm.
 tarjan_scc(g: DiGraph) -> SccResult = lg.tarjan_scc(g);
+
+/// Computes Bourdoncle weak topological ordering of [g] rooted at [entry].
 bourdoncle_wto(g: DiGraph, entry: int) -> [WtoElem] = lg.bourdoncle_wto(g, entry);
+
+/// Computes immediate dominators and dominance frontiers of [g] from [entry].
 compute_dominators(g: DiGraph, entry: int) -> DomResult = lg.compute_dominators(g, entry);
+
+/// Returns `true` iff vertex [a] dominates vertex [b] in [dom].
 dominates(dom: DomResult, a: int, b: int) -> bool = lg.dominates(dom, a, b);
+
+/// Returns the dominance frontier vertices of [v] in [dom].
 dom_frontier(dom: DomResult, v: int) -> [int] = lg.dom_frontier(dom, v);
 
+/// Sorts `(keys, vals)` stably by non-negative integer keys via 8-bit LSD radix sort.
 radix_sort_pairs(keys: [int], vals: [int]) -> ([int], [int]) = lds.radix_sort_pairs(keys, vals);
+
+/// Sorts non-negative integer array [xs] stably via 8-bit LSD radix sort.
 radix_sort_nonneg(xs: [int]) -> [int] = lds.radix_sort_nonneg(xs);

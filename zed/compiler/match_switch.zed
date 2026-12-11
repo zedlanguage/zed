@@ -1,260 +1,318 @@
-// Self-hosted pattern-match switch planner facade, 98-arm `diag_ascii_byte`
-// `.rodata` UTF-8 string LUT constructor, benchmark fixtures, and zero-alloc
-// dispatch probes (`zed/compiler/match_switch.zed`), bound onto `libzed.core.ds`.
+//! Self-hosted pattern-match switch planner facade, 98-arm `diag_ascii_byte` `.rodata` UTF-8 string LUT
+//! constructor, benchmark fixtures, and zero-alloc dispatch probes (`zed/compiler/match_switch.zed`), bound
+//! onto `libzed.core.ds`.
 
 import match_switch.model.{
-    MsArmSpec,
-    MsPattern,
-    MsSwitchInput,
-    MsSwitchPlan,
-    ms_err_bad_arm_idx,
-    ms_err_range_empty,
-    ms_err_range_too_wide,
-    ms_gi,
-    ms_lut_utf8_str,
-    ms_pat_exact,
-    ms_pat_range_half_open,
-    ms_pat_range_incl,
-    ms_rt_tag_int,
-    ms_scrut_int,
-    ms_strat_binary_search,
-    ms_strat_branchless_ct,
-    ms_strat_const_lut,
-    ms_strat_jump_table,
-    ms_strat_linear_chain,
-    ms_unpack_str_len,
-    ms_unpack_str_off,
-    ms_vk_effectful,
-    ms_vk_int,
-    ms_vk_utf8_str,
+  MsArmSpec,
+  MsPattern,
+  MsSwitchInput,
+  MsSwitchPlan,
+  ms_err_bad_arm_idx,
+  ms_err_range_empty,
+  ms_err_range_too_wide,
+  ms_gi,
+  ms_lut_utf8_str,
+  ms_pat_exact,
+  ms_pat_range_half_open,
+  ms_pat_range_incl,
+  ms_rt_tag_int,
+  ms_scrut_int,
+  ms_strat_binary_search,
+  ms_strat_branchless_ct,
+  ms_strat_const_lut,
+  ms_strat_jump_table,
+  ms_strat_linear_chain,
+  ms_unpack_str_len,
+  ms_unpack_str_off,
+  ms_vk_effectful,
+  ms_vk_int,
+  ms_vk_utf8_str,
 };
+
 import match_switch.plan.{
-    ms_eval_bsearch_ologk,
-    ms_eval_jt_o1,
-    ms_eval_lut_o1,
-    ms_eval_lut_tag_o1,
-    ms_eval_scan,
-    ms_plan_switch,
+  ms_eval_bsearch_ologk,
+  ms_eval_jt_o1,
+  ms_eval_lut_o1,
+  ms_eval_lut_tag_o1,
+  ms_eval_scan,
+  ms_plan_switch,
 };
 
 // --- Public Facade Constructors & Evaluators (Unmangled Entry Exports) ---
 
-ms_mk_pat(kind: int, arm_idx: int, lo: int, hi: int) -> MsPattern =
-    MsPattern(kind: kind, arm_idx: arm_idx, lo: lo, hi: hi);
+/// Constructs an [`MsPattern`] clause `(kind, arm_idx, lo, hi)`.
+ms_mk_pat(kind: int, arm_idx: int, lo: int, hi: int) -> MsPattern = MsPattern(kind:, arm_idx:, lo:, hi:);
 
+/// Constructs an [`MsArmSpec`] arm descriptor.
 ms_mk_arm(
-    arm_idx: int, is_const: bool, val_kind: int, val_tag: int,
-    val_payload: int, str_off: int, str_len: int, rc_sig: int,
+  arm_idx: int,
+  is_const: bool,
+  val_kind: int,
+  val_tag: int,
+  val_payload: int,
+  str_off: int,
+  str_len: int,
+  rc_sig: int,
 ) -> MsArmSpec = MsArmSpec(
-    arm_idx: arm_idx, is_const: is_const, val_kind: val_kind, val_tag: val_tag,
-    val_payload: val_payload, str_off: str_off, str_len: str_len, rc_sig: rc_sig,
+  arm_idx:,
+  is_const:,
+  val_kind:,
+  val_tag:,
+  val_payload:,
+  str_off:,
+  str_len:,
+  rc_sig:,
 );
 
+/// Constructs an [`MsSwitchInput`] bundling scrutinee metadata, patterns, arms, default, and string blob.
 ms_mk_input(
-    scrut_kind: int, scrut_boxed: bool, cryptosafe: bool, secret_scrut: bool,
-    out_boxed: bool, patterns: [MsPattern], arms: [MsArmSpec],
-    default_arm: MsArmSpec, str_blob: [int],
+  scrut_kind: int,
+  scrut_boxed: bool,
+  cryptosafe: bool,
+  secret_scrut: bool,
+  out_boxed: bool,
+  patterns: [MsPattern],
+  arms: [MsArmSpec],
+  default_arm: MsArmSpec,
+  str_blob: [int],
 ) -> MsSwitchInput = MsSwitchInput(
-    scrut_kind: scrut_kind, scrut_boxed: scrut_boxed, cryptosafe: cryptosafe,
-    secret_scrut: secret_scrut, out_boxed: out_boxed, patterns: patterns,
-    arms: arms, default_arm: default_arm, str_blob: str_blob,
+  scrut_kind:,
+  scrut_boxed:,
+  cryptosafe:,
+  secret_scrut:,
+  out_boxed:,
+  patterns:,
+  arms:,
+  default_arm:,
+  str_blob:,
 );
 
+/// Compiles switch specification [inp] into a verified [`MsSwitchPlan`].
 ms_compile_switch(inp: MsSwitchInput) -> MsSwitchPlan = ms_plan_switch(inp);
+
+/// Queries a `.rodata` LUT [plan] payload for `(tag, val)` in `O(1)` with zero allocs.
 ms_query_lut_o1(plan: MsSwitchPlan, tag: int, val: int) -> int = ms_eval_lut_o1(plan, tag, val);
-ms_query_lut_tag_o1(plan: MsSwitchPlan, tag: int, val: int) -> int =
-    ms_eval_lut_tag_o1(plan, tag, val);
+
+/// Queries a `.rodata` boxed-word LUT [plan] tag for `(tag, val)` in `O(1)` with zero allocs.
+ms_query_lut_tag_o1(plan: MsSwitchPlan, tag: int, val: int) -> int = ms_eval_lut_tag_o1(plan, tag, val);
+
+/// Queries a jump-table [plan] target arm for `(tag, val)` in `O(1)` with zero allocs.
 ms_query_jt_o1(plan: MsSwitchPlan, tag: int, val: int) -> int = ms_eval_jt_o1(plan, tag, val);
-ms_query_bsearch_ologk(plan: MsSwitchPlan, tag: int, val: int) -> int =
-    ms_eval_bsearch_ologk(plan, tag, val);
+
+/// Queries a balanced binary-search [plan] arm for `(tag, val)` in `O(log K)` with zero allocs.
+ms_query_bsearch_ologk(plan: MsSwitchPlan, tag: int, val: int) -> int = ms_eval_bsearch_ologk(plan, tag, val);
+
+/// Evaluates a linear-chain or constant-time scan [plan] for `(tag, val)`.
 ms_query_scan(plan: MsSwitchPlan, tag: int, val: int) -> int = ms_eval_scan(plan, tag, val);
 
 // --- Canonical 98-Arm `diag_ascii_byte` Input Builder (Matches Rust Suite) ---
 
-// Builds the exact 98-arm `diag_ascii_byte` switch (`9->"\t"`, `10->"\n"`,
-// `13->"\r"`, `32..=126->chr(b)`, `_->"?"`).
-ms_build_diag_ascii_input(cryptosafe: bool) -> MsSwitchInput = {
-    // Byte blob: [9, 10, 13, 32..126, 63('?')] -> 99 single-byte UTF-8 entries.
-    local init_pats: [MsPattern] = [
-        ms_mk_pat(ms_pat_exact(), 0, 9, 9),
-        ms_mk_pat(ms_pat_exact(), 1, 10, 10),
-        ms_mk_pat(ms_pat_exact(), 2, 13, 13),
-    ];
-    local init_arms: [MsArmSpec] = [
-        ms_mk_arm(0, true, ms_vk_utf8_str(), 0, 0, 0, 1, 0),
-        ms_mk_arm(1, true, ms_vk_utf8_str(), 0, 0, 1, 1, 0),
-        ms_mk_arm(2, true, ms_vk_utf8_str(), 0, 0, 2, 1, 0),
-    ];
-    local built = loop i {
-        while i < 95;
-        initial ps = init_pats;
-        initial as_ = init_arms;
-        initial blob: [int] = [9, 10, 13];
-        local ch = 32 + i;
-        local aid = 3 + i;
-        ps' = ps.push(ms_mk_pat(ms_pat_exact(), aid, ch, ch));
-        as_' = as_.push(ms_mk_arm(aid, true, ms_vk_utf8_str(), 0, 0, blob.len, 1, 0));
-        blob' = blob.push(ch);
-    };
-    local def_off = built.blob.len;
-    local final_blob = built.blob.push(63);
-    local def_arm = ms_mk_arm(-1, true, ms_vk_utf8_str(), 0, 0, def_off, 1, 0);
-    ms_mk_input(
-        ms_scrut_int(), false, cryptosafe, false, true,
-        built.ps, built.as_, def_arm, final_blob,
-    )
-};
+/// Builds the exact 98-arm `diag_ascii_byte` switch (`9->"\t"`, `10->"\n"`, `13->"\r"`, `32..=126`,
+/// `_->"?"`).
+ms_build_diag_ascii_input(cryptosafe: bool) -> MsSwitchInput {
+  // Byte blob: [9, 10, 13, 32..126, 63('?')] -> 99 single-byte UTF-8 entries.
+  init_pats: [MsPattern] = [
+    ms_mk_pat(ms_pat_exact(), 0, 9, 9),
+    ms_mk_pat(ms_pat_exact(), 1, 10, 10),
+    ms_mk_pat(ms_pat_exact(), 2, 13, 13),
+  ];
+  init_arms: [MsArmSpec] = [
+    ms_mk_arm(0, true, ms_vk_utf8_str(), 0, 0, 0, 1, 0),
+    ms_mk_arm(1, true, ms_vk_utf8_str(), 0, 0, 1, 1, 0),
+    ms_mk_arm(2, true, ms_vk_utf8_str(), 0, 0, 2, 1, 0),
+  ];
+  built = loop i {
+    while i < 95;
+    initial .ps = init_pats;
+    initial .as_ = init_arms;
+    initial .blob: [int] = [9, 10, 13];
+    ch = 32 + i;
+    aid = 3 + i;
+    ps' = ps.push(ms_mk_pat(ms_pat_exact(), aid, ch, ch));
+    as_' = as_.push(ms_mk_arm(aid, true, ms_vk_utf8_str(), 0, 0, blob.len, 1, 0));
+    blob' = blob.push(ch);
+  };
+  def_off = built.blob.len;
+  final_blob = built.blob.push(63);
+  def_arm = ms_mk_arm(-1, true, ms_vk_utf8_str(), 0, 0, def_off, 1, 0);
+  ms_mk_input(ms_scrut_int(), false, cryptosafe, false, true, built.ps, built.as_, def_arm, final_blob)
+}
 
-// Decodes the first byte of the `.rodata` UTF-8 string selected by `plan` for `key`.
-ms_diag_ascii_byte_at(plan: MsSwitchPlan, key: int) -> int = {
-    local sd = ms_eval_lut_o1(plan, ms_rt_tag_int(), key);
-    local off = ms_unpack_str_off(sd);
-    local len = ms_unpack_str_len(sd);
-    if len == 1 { ms_gi(plan.lut_str_blob, off, -1) } else { -1 }
-};
+/// Decodes the single ASCII byte of the `.rodata` UTF-8 string selected by [plan] for [key].
+ms_diag_ascii_byte_at(plan: MsSwitchPlan, key: int) -> int {
+  sd = ms_eval_lut_o1(plan, ms_rt_tag_int(), key);
+  off = ms_unpack_str_off(sd);
+  len = ms_unpack_str_len(sd);
+  if len == 1 { ms_gi(plan.lut_str_blob, off, -1) } else { -1 }
+}
 
 // --- Benchmark Graph Builders & O(1)/O(log K)/O(K) PMU Scaling Probes ---
 
-ms_bench_build_dense_lut_input(k: int) -> MsSwitchInput = {
-    local n = if k < 4 { 4 } else { k };
-    local built = loop i {
-        while i < n;
-        initial ps: [MsPattern] = [];
-        initial as_: [MsArmSpec] = [];
-        ps' = ps.push(ms_mk_pat(ms_pat_exact(), i, i, i));
-        as_' = as_.push(ms_mk_arm(i, true, ms_vk_int(), ms_rt_tag_int(), i * 7 + 3, 0, 0, 0));
-    };
-    local def = ms_mk_arm(-1, true, ms_vk_int(), ms_rt_tag_int(), -1, 0, 0, 0);
-    ms_mk_input(ms_scrut_int(), false, false, false, false, built.ps, built.as_, def, [])
-};
+/// Builds a dense [k]-arm constant integer switch input targeting `ConstLut`.
+ms_bench_build_dense_lut_input(k: int) -> MsSwitchInput {
+  n = if k < 4 { 4 } else { k };
+  built = loop i {
+    while i < n;
+    initial .ps: [MsPattern] = [];
+    initial .as_: [MsArmSpec] = [];
+    ps' = ps.push(ms_mk_pat(ms_pat_exact(), i, i, i));
+    as_' = as_.push(ms_mk_arm(i, true, ms_vk_int(), ms_rt_tag_int(), i * 7 + 3, 0, 0, 0));
+  };
+  def = ms_mk_arm(-1, true, ms_vk_int(), ms_rt_tag_int(), -1, 0, 0, 0);
+  ms_mk_input(ms_scrut_int(), false, false, false, false, built.ps, built.as_, def, [])
+}
 
-ms_bench_build_dense_jt_input(k: int) -> MsSwitchInput = {
-    local n = if k < 4 { 4 } else { k };
-    local built = loop i {
-        while i < n;
-        initial ps: [MsPattern] = [];
-        initial as_: [MsArmSpec] = [];
-        ps' = ps.push(ms_mk_pat(ms_pat_exact(), i, i, i));
-        as_' = as_.push(ms_mk_arm(i, false, ms_vk_effectful(), 0, i * 3 + 1, 0, 0, 0));
-    };
-    local def = ms_mk_arm(-1, false, ms_vk_effectful(), 0, -1, 0, 0, 0);
-    ms_mk_input(ms_scrut_int(), false, false, false, false, built.ps, built.as_, def, [])
-};
+/// Builds a dense [k]-arm effectful switch input targeting `JumpTable`.
+ms_bench_build_dense_jt_input(k: int) -> MsSwitchInput {
+  n = if k < 4 { 4 } else { k };
+  built = loop i {
+    while i < n;
+    initial .ps: [MsPattern] = [];
+    initial .as_: [MsArmSpec] = [];
+    ps' = ps.push(ms_mk_pat(ms_pat_exact(), i, i, i));
+    as_' = as_.push(ms_mk_arm(i, false, ms_vk_effectful(), 0, i * 3 + 1, 0, 0, 0));
+  };
+  def = ms_mk_arm(-1, false, ms_vk_effectful(), 0, -1, 0, 0, 0);
+  ms_mk_input(ms_scrut_int(), false, false, false, false, built.ps, built.as_, def, [])
+}
 
-ms_bench_build_sparse_bsearch_input(k: int) -> MsSwitchInput = {
-    local n = if k < 8 { 8 } else { k };
-    local built = loop i {
-        while i < n;
-        initial ps: [MsPattern] = [];
-        initial as_: [MsArmSpec] = [];
-        local key = i * 100000;
-        ps' = ps.push(ms_mk_pat(ms_pat_exact(), i, key, key));
-        as_' = as_.push(ms_mk_arm(i, true, ms_vk_int(), ms_rt_tag_int(), i * 5 + 2, 0, 0, 0));
-    };
-    local def = ms_mk_arm(-1, true, ms_vk_int(), ms_rt_tag_int(), -1, 0, 0, 0);
-    ms_mk_input(ms_scrut_int(), false, false, false, false, built.ps, built.as_, def, [])
-};
+/// Builds a widely separated [k]-arm sparse switch input targeting `BinarySearch`.
+ms_bench_build_sparse_bsearch_input(k: int) -> MsSwitchInput {
+  n = if k < 8 { 8 } else { k };
+  built = loop i {
+    while i < n;
+    initial .ps: [MsPattern] = [];
+    initial .as_: [MsArmSpec] = [];
+    key = i * 100000;
+    ps' = ps.push(ms_mk_pat(ms_pat_exact(), i, key, key));
+    as_' = as_.push(ms_mk_arm(i, true, ms_vk_int(), ms_rt_tag_int(), i * 5 + 2, 0, 0, 0));
+  };
+  def = ms_mk_arm(-1, true, ms_vk_int(), ms_rt_tag_int(), -1, 0, 0, 0);
+  ms_mk_input(ms_scrut_int(), false, false, false, false, built.ps, built.as_, def, [])
+}
 
-ms_bench_plan_dense_lut(k: int) -> MsSwitchPlan =
-    ms_plan_switch(ms_bench_build_dense_lut_input(k));
+/// Plans a dense [k]-arm `ConstLut` benchmark switch.
+ms_bench_plan_dense_lut(k: int) -> MsSwitchPlan = ms_plan_switch(ms_bench_build_dense_lut_input(k));
 
-ms_bench_plan_dense_jt(k: int) -> MsSwitchPlan =
-    ms_plan_switch(ms_bench_build_dense_jt_input(k));
+/// Plans a dense [k]-arm `JumpTable` benchmark switch.
+ms_bench_plan_dense_jt(k: int) -> MsSwitchPlan = ms_plan_switch(ms_bench_build_dense_jt_input(k));
 
-ms_bench_plan_sparse_bsearch(k: int) -> MsSwitchPlan =
-    ms_plan_switch(ms_bench_build_sparse_bsearch_input(k));
+/// Plans a sparse [k]-arm `BinarySearch` benchmark switch.
+ms_bench_plan_sparse_bsearch(k: int) -> MsSwitchPlan = ms_plan_switch(ms_bench_build_sparse_bsearch_input(k));
 
-// Linear O(K) planning probe over pre-built `MsSwitchInput` (zero setup noise).
-ms_probe_plan_ok(inp: MsSwitchInput) -> int = {
-    local p = ms_plan_switch(inp);
-    if p.ok { p.case_keys.len + p.lut_u64.len + p.jt_targets.len + p.bsearch_flat.len } else { -1 }
-};
+/// Linear `O(K)` planning probe over pre-built [inp] (zero setup noise).
+ms_probe_plan_ok(inp: MsSwitchInput) -> int {
+  p = ms_plan_switch(inp);
+  if p.ok { p.case_keys.len + p.lut_u64.len + p.jt_targets.len + p.bsearch_flat.len } else { -1 }
+}
 
-// Pure O(1) zero-allocation `.rodata` LUT query probe (no Zed loop wrapper -> 0 B alloc).
-ms_probe_lut_o1(plan: MsSwitchPlan, key: int) -> int =
-    ms_eval_lut_o1(plan, ms_rt_tag_int(), key);
+/// Pure `O(1)` zero-allocation `.rodata` LUT query probe (`0 B` alloc).
+ms_probe_lut_o1(plan: MsSwitchPlan, key: int) -> int = ms_eval_lut_o1(plan, ms_rt_tag_int(), key);
 
-// Pure O(1) zero-allocation jump-table arm query probe (no Zed loop wrapper -> 0 B alloc).
-ms_probe_jt_o1(plan: MsSwitchPlan, key: int) -> int =
-    ms_eval_jt_o1(plan, ms_rt_tag_int(), key);
+/// Pure `O(1)` zero-allocation jump-table arm query probe (`0 B` alloc).
+ms_probe_jt_o1(plan: MsSwitchPlan, key: int) -> int = ms_eval_jt_o1(plan, ms_rt_tag_int(), key);
 
-// Pure O(log K) zero-allocation iterative balanced binary-search probe.
-ms_probe_bsearch_ologk(plan: MsSwitchPlan, key: int) -> int =
-    ms_eval_bsearch_ologk(plan, ms_rt_tag_int(), key);
+/// Pure `O(log K)` zero-allocation iterative balanced binary-search probe.
+ms_probe_bsearch_ologk(plan: MsSwitchPlan, key: int) -> int = ms_eval_bsearch_ologk(
+  plan,
+  ms_rt_tag_int(),
+  key,
+);
 
 // --- End-to-End Self-Check Covering All 5 Strategies, Ranges & Negative Controls ---
 
-ms_self_check() -> int = {
-    // 1. 98-arm `diag_ascii_byte` -> 4-block `.rodata` Utf8Str LUT.
-    local diag_p = ms_plan_switch(ms_build_diag_ascii_input(false));
-    local diag_cs = ms_plan_switch(ms_build_diag_ascii_input(true));
-    local diag_ok = diag_p.ok
-        && diag_p.strategy == ms_strat_const_lut()
-        && diag_p.lut_kind == ms_lut_utf8_str()
-        && diag_p.block_count == 4
-        && diag_p.span == 118
-        && ms_diag_ascii_byte_at(diag_p, 9) == 9
-        && ms_diag_ascii_byte_at(diag_p, 65) == 65
-        && ms_diag_ascii_byte_at(diag_p, 126) == 126
-        && ms_diag_ascii_byte_at(diag_p, 0) == 63
-        && ms_diag_ascii_byte_at(diag_p, -1) == 63
-        && ms_diag_ascii_byte_at(diag_p, 1000) == 63
-        && diag_cs.ok && diag_cs.strategy == ms_strat_branchless_ct();
+/// Constructs a boxed-scrutinee overlapping-range fixture exercising first-arm-wins precedence.
+local ms_make_range_input() -> MsSwitchInput = ms_mk_input(
+  ms_scrut_int(),
+  true,
+  false,
+  false,
+  false,
+  [
+    ms_mk_pat(ms_pat_range_incl(), 0, 0, 5),
+    ms_mk_pat(ms_pat_range_incl(), 1, 3, 8),
+    ms_mk_pat(ms_pat_range_half_open(), 2, 10, 13),
+  ],
+  [
+    ms_mk_arm(0, true, ms_vk_int(), ms_rt_tag_int(), 10, 0, 0, 0),
+    ms_mk_arm(1, true, ms_vk_int(), ms_rt_tag_int(), 20, 0, 0, 0),
+    ms_mk_arm(2, true, ms_vk_int(), ms_rt_tag_int(), 30, 0, 0, 0),
+  ],
+  ms_mk_arm(-1, true, ms_vk_int(), ms_rt_tag_int(), -1, 0, 0, 0),
+  [],
+);
 
-    // 2. Bounded range expansion + shadowed first-arm-wins (`0..=5 -> 10`, `3..=8 -> 20`).
-    local rng_in = ms_mk_input(
-        ms_scrut_int(), true, false, false, false,
-        [
-            ms_mk_pat(ms_pat_range_incl(), 0, 0, 5),
-            ms_mk_pat(ms_pat_range_incl(), 1, 3, 8),
-            ms_mk_pat(ms_pat_range_half_open(), 2, 10, 13),
-        ],
-        [
-            ms_mk_arm(0, true, ms_vk_int(), ms_rt_tag_int(), 10, 0, 0, 0),
-            ms_mk_arm(1, true, ms_vk_int(), ms_rt_tag_int(), 20, 0, 0, 0),
-            ms_mk_arm(2, true, ms_vk_int(), ms_rt_tag_int(), 30, 0, 0, 0),
-        ],
-        ms_mk_arm(-1, true, ms_vk_int(), ms_rt_tag_int(), -1, 0, 0, 0),
-        [],
-    );
-    local rng_p = ms_plan_switch(rng_in);
-    local rng_ok = rng_p.ok
-        && rng_p.strategy == ms_strat_const_lut()
-        && rng_p.needs_tag_guard
-        && ms_eval_lut_o1(rng_p, ms_rt_tag_int(), 4) == 10
-        && ms_eval_lut_o1(rng_p, ms_rt_tag_int(), 7) == 20
-        && ms_eval_lut_o1(rng_p, ms_rt_tag_int(), 12) == 30
-        && ms_eval_lut_o1(rng_p, ms_rt_tag_int(), 13) == -1
-        && ms_eval_lut_o1(rng_p, 1, 4) == -1;
+/// Verifies the 98-arm `diag_ascii_byte` LUT/CT plans and overlapping-range precedence on [rng_in].
+local ms_check_diag_and_ranges(rng_in: MsSwitchInput) -> bool {
+  diag_p = ms_plan_switch(ms_build_diag_ascii_input(false));
+  diag_cs = ms_plan_switch(ms_build_diag_ascii_input(true));
+  diag_ok = diag_p.ok
+    && diag_p.strategy == ms_strat_const_lut()
+    && diag_p.lut_kind == ms_lut_utf8_str()
+    && diag_p.block_count == 4
+    && diag_p.span == 118
+    && ms_diag_ascii_byte_at(diag_p, 9) == 9
+    && ms_diag_ascii_byte_at(diag_p, 65) == 65
+    && ms_diag_ascii_byte_at(diag_p, 126) == 126
+    && ms_diag_ascii_byte_at(diag_p, 0) == 63
+    && ms_diag_ascii_byte_at(diag_p, -1) == 63
+    && ms_diag_ascii_byte_at(diag_p, 1000) == 63
+    && diag_cs.ok
+    && diag_cs.strategy == ms_strat_branchless_ct();
+  rng_p = ms_plan_switch(rng_in);
+  rng_ok = rng_p.ok
+    && rng_p.strategy == ms_strat_const_lut()
+    && rng_p.needs_tag_guard
+    && ms_eval_lut_o1(rng_p, ms_rt_tag_int(), 4) == 10
+    && ms_eval_lut_o1(rng_p, ms_rt_tag_int(), 7) == 20
+    && ms_eval_lut_o1(rng_p, ms_rt_tag_int(), 12) == 30
+    && ms_eval_lut_o1(rng_p, ms_rt_tag_int(), 13) == -1
+    && ms_eval_lut_o1(rng_p, 1, 4) == -1;
+  diag_ok && rng_ok
+}
 
-    // 3. Dense effectful jump table + sparse binary search + tiny linear chain.
-    local jt_p = ms_bench_plan_dense_jt(16);
-    local bs_p = ms_bench_plan_sparse_bsearch(32);
-    local lin_in = ms_mk_input(
-        ms_scrut_int(), false, false, false, false,
-        [ms_mk_pat(ms_pat_exact(), 0, 0, 0), ms_mk_pat(ms_pat_exact(), 1, 100000, 100000)],
-        [
-            ms_mk_arm(0, true, ms_vk_int(), ms_rt_tag_int(), 1, 0, 0, 0),
-            ms_mk_arm(1, true, ms_vk_int(), ms_rt_tag_int(), 2, 0, 0, 0),
-        ],
-        ms_mk_arm(-1, true, ms_vk_int(), ms_rt_tag_int(), -1, 0, 0, 0),
-        [],
-    );
-    local lin_p = ms_plan_switch(lin_in);
-    local strat_ok = jt_p.ok && jt_p.strategy == ms_strat_jump_table()
-        && ms_eval_jt_o1(jt_p, ms_rt_tag_int(), 15) == 15
-        && bs_p.ok && bs_p.strategy == ms_strat_binary_search()
-        && ms_eval_bsearch_ologk(bs_p, ms_rt_tag_int(), 3100000) == 31
-        && ms_eval_bsearch_ologk(bs_p, ms_rt_tag_int(), 999) == -1
-        && lin_p.ok && lin_p.strategy == ms_strat_linear_chain();
+/// Verifies jump-table, binary-search, linear-chain strategies and fail-closed negative controls.
+local ms_check_strats_and_neg(rng_in: MsSwitchInput) -> bool {
+  jt_p = ms_bench_plan_dense_jt(16);
+  bs_p = ms_bench_plan_sparse_bsearch(32);
+  lin_in = ms_mk_input(
+    ms_scrut_int(),
+    false,
+    false,
+    false,
+    false,
+    [ms_mk_pat(ms_pat_exact(), 0, 0, 0), ms_mk_pat(ms_pat_exact(), 1, 100000, 100000)],
+    [
+      ms_mk_arm(0, true, ms_vk_int(), ms_rt_tag_int(), 1, 0, 0, 0),
+      ms_mk_arm(1, true, ms_vk_int(), ms_rt_tag_int(), 2, 0, 0, 0),
+    ],
+    ms_mk_arm(-1, true, ms_vk_int(), ms_rt_tag_int(), -1, 0, 0, 0),
+    [],
+  );
+  lin_p = ms_plan_switch(lin_in);
+  strat_ok = jt_p.ok
+    && jt_p.strategy == ms_strat_jump_table()
+    && ms_eval_jt_o1(jt_p, ms_rt_tag_int(), 15) == 15
+    && bs_p.ok
+    && bs_p.strategy == ms_strat_binary_search()
+    && ms_eval_bsearch_ologk(bs_p, ms_rt_tag_int(), 3100000) == 31
+    && ms_eval_bsearch_ologk(bs_p, ms_rt_tag_int(), 999) == -1
+    && lin_p.ok
+    && lin_p.strategy == ms_strat_linear_chain();
+  bad_inv = ms_plan_switch(rng_in with { patterns = [ms_mk_pat(ms_pat_range_incl(), 0, 9, 2)] });
+  bad_wide = ms_plan_switch(rng_in with { patterns = [ms_mk_pat(ms_pat_range_incl(), 0, 0, 500)] });
+  bad_arm = ms_plan_switch(rng_in with { patterns = [ms_mk_pat(ms_pat_exact(), 99, 1, 1)] });
+  neg_ok = !bad_inv.ok
+    && bad_inv.err_code == ms_err_range_empty()
+    && !bad_wide.ok
+    && bad_wide.err_code == ms_err_range_too_wide()
+    && !bad_arm.ok
+    && bad_arm.err_code == ms_err_bad_arm_idx();
+  strat_ok && neg_ok
+}
 
-    // 4. Fail-closed negative controls: inverted range, huge range > 256, OOB arm.
-    local bad_inv = ms_plan_switch(rng_in with { patterns = [ms_mk_pat(ms_pat_range_incl(), 0, 9, 2)] });
-    local bad_wide = ms_plan_switch(rng_in with { patterns = [ms_mk_pat(ms_pat_range_incl(), 0, 0, 500)] });
-    local bad_arm = ms_plan_switch(rng_in with { patterns = [ms_mk_pat(ms_pat_exact(), 99, 1, 1)] });
-    local neg_ok = !bad_inv.ok && bad_inv.err_code == ms_err_range_empty()
-        && !bad_wide.ok && bad_wide.err_code == ms_err_range_too_wide()
-        && !bad_arm.ok && bad_arm.err_code == ms_err_bad_arm_idx();
-
-    if diag_ok && rng_ok && strat_ok && neg_ok { 1 } else { 0 }
-};
+/// Runs the end-to-end match-switch planner self-check across all 5 strategies (`1` = pass).
+ms_self_check() -> int {
+  rng_in = ms_make_range_input();
+  if ms_check_diag_and_ranges(rng_in) && ms_check_strats_and_neg(rng_in) { 1 } else { 0 }
+}

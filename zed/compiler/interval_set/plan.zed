@@ -1,460 +1,490 @@
-// Adaptive 5-tier + `@cryptosafe` zero-shift CT interval-set strategy planner,
-// binary `ZEDIS\x01\x00\x00` codec, and zero-allocation `O(1)` / `O(log K)`
-// evaluators (`zed/compiler/interval_set/plan.zed`, `design/05-04 §5c.2`).
+//! Adaptive 5-tier + `@cryptosafe` zero-shift CT interval-set strategy planner, binary `ZEDIS\x01\x00\x00`
+//! codec, and zero-allocation `O(1)` / `O(log K)` evaluators (`zed/compiler/interval_set/plan.zed`,
+//! `design/05-04 §5c.2`).
 
 import interval_set.algebra as isa;
 
 // --- Strategy Tag & Threshold Constants (Exact Match to `crates/zed-zir/src/interval_set.rs`) ---
 
 is_strat_trivial() -> int = 0;
+
 is_strat_bitmask64() -> int = 1;
+
 is_strat_linear() -> int = 2;
+
 is_strat_rodata_bitset() -> int = 3;
+
 is_strat_dense_prefix_split() -> int = 4;
+
 is_strat_binary_search() -> int = 5;
+
 is_strat_branchless_ct() -> int = 6;
 
 is_bitmask64_max_span() -> int = 64;
+
 is_linear_max_intervals() -> int = 4;
+
 is_rodata_bitset_max_span() -> int = 4096;
+
 is_dense_prefix_min_intervals() -> int = 3;
+
 is_dense_prefix_min_gap() -> int = 64;
 
-// Flat self-hosted lowering plan covering all 6 tiers (including `DensePrefixSplit`).
-// 64-bit masks are split into non-negative 32-bit halves `(mask_lo, mask_hi)` in
-// `[0..=0xFFFF_FFFF]` so bit 63 never triggers signed `i64` overflow or `BigInt` promotion.
+/// Flat lowering plan covering all 6 tiers (64-bit masks split into non-negative 32-bit halves).
 struct IsLoweringPlan {
-    ok: bool,
-    strategy: int,
-    negated: bool,
-    constant_time: bool,
-    trivial_val: bool,
-    base: int,
-    mask_lo: int,
-    mask_hi: int,
-    span: int,
-    bitset_bytes: [int],
-    intervals: [int],
-    bsearch_flat: [int],
-    bsearch_root: int,
-    split_hi: int,
-    prefix_strat: int,
-    prefix_base: int,
-    prefix_mask_lo: int,
-    prefix_mask_hi: int,
-    prefix_span: int,
-    prefix_bytes: [int],
-    tail_strat: int,
-    tail_base: int,
-    tail_mask_lo: int,
-    tail_mask_hi: int,
-    tail_span: int,
-    tail_bytes: [int],
-    tail_intervals: [int],
-    tail_bsearch_flat: [int],
-    tail_bsearch_root: int,
-    digest: int,
+  ok: bool,
+  strategy: int,
+  negated: bool,
+  constant_time: bool,
+  trivial_val: bool,
+  base: int,
+  mask_lo: int,
+  mask_hi: int,
+  span: int,
+  bitset_bytes: [int],
+  intervals: [int],
+  bsearch_flat: [int],
+  bsearch_root: int,
+  split_hi: int,
+  prefix_strat: int,
+  prefix_base: int,
+  prefix_mask_lo: int,
+  prefix_mask_hi: int,
+  prefix_span: int,
+  prefix_bytes: [int],
+  tail_strat: int,
+  tail_base: int,
+  tail_mask_lo: int,
+  tail_mask_hi: int,
+  tail_span: int,
+  tail_bytes: [int],
+  tail_intervals: [int],
+  tail_bsearch_flat: [int],
+  tail_bsearch_root: int,
+  digest: int,
 }
 
+/// Constructs an empty [`IsLoweringPlan`] initialized with strategy [strat], [neg], and [ct].
 local isp_empty_plan(strat: int, neg: bool, ct: bool) -> IsLoweringPlan = IsLoweringPlan(
-    ok: true, strategy: strat, negated: neg, constant_time: ct, trivial_val: false,
-    base: 0, mask_lo: 0, mask_hi: 0, span: 0, bitset_bytes: [], intervals: [],
-    bsearch_flat: [], bsearch_root: -1, split_hi: 0,
-    prefix_strat: 0, prefix_base: 0, prefix_mask_lo: 0, prefix_mask_hi: 0,
-    prefix_span: 0, prefix_bytes: [],
-    tail_strat: 0, tail_base: 0, tail_mask_lo: 0, tail_mask_hi: 0,
-    tail_span: 0, tail_bytes: [], tail_intervals: [],
-    tail_bsearch_flat: [], tail_bsearch_root: -1, digest: 0,
+  ok: true,
+  strategy: strat,
+  negated: neg,
+  constant_time: ct,
+  trivial_val: false,
+  base: 0,
+  mask_lo: 0,
+  mask_hi: 0,
+  span: 0,
+  bitset_bytes: [],
+  intervals: [],
+  bsearch_flat: [],
+  bsearch_root: -1,
+  split_hi: 0,
+  prefix_strat: 0,
+  prefix_base: 0,
+  prefix_mask_lo: 0,
+  prefix_mask_hi: 0,
+  prefix_span: 0,
+  prefix_bytes: [],
+  tail_strat: 0,
+  tail_base: 0,
+  tail_mask_lo: 0,
+  tail_mask_hi: 0,
+  tail_span: 0,
+  tail_bytes: [],
+  tail_intervals: [],
+  tail_bsearch_flat: [],
+  tail_bsearch_root: -1,
+  digest: 0,
 );
 
-local isp_slice_ivs(ivs: [int], start_k: int, end_k: int) -> [int] =
-    loop i {
-        while i < end_k - start_k;
-        initial out: [int] = [];
-        local idx = (start_k + i) * 2;
-        out' = out.push(isa.is_gi(ivs, idx, 0)).push(isa.is_gi(ivs, idx + 1, 0));
-    }.out;
+/// Slices canonical intervals `[start_k..end_k)` from flat pair vector [ivs].
+local isp_slice_ivs(ivs: [int], start_k: int, end_k: int) -> [int] = loop i {
+  while i < end_k - start_k;
+  initial .out: [int] = [];
+  idx = (start_k + i) * 2;
+  out' = out.push(isa.is_gi(ivs, idx, 0)).push(isa.is_gi(ivs, idx + 1, 0));
+}.out;
 
 // --- Bitmask64 & Compact `.rodata` Bitset Builders ---
 
-local isp_build_bitmask64(ivs: [int], base: int) -> (int, int) = {
-    local k = ivs.len div 2;
-    local res = loop i {
-        while i < k;
-        initial mlo = 0;
-        initial mhi = 0;
-        local s = isa.is_gi(ivs, i * 2, base) - base;
-        local e = isa.is_gi(ivs, i * 2 + 1, base) - base;
-        local inner = loop {
-            initial b = s;
-            initial lo = mlo;
-            initial hi = mhi;
-            while b <= e;
-            lo' = if b >= 0 && b < 32 { bitOr(lo, shl(1, b)) } else { lo };
-            hi' = if b >= 32 && b < 64 { bitOr(hi, shl(1, b - 32)) } else { hi };
-            b' = b + 1;
-        };
-        mlo' = inner.lo;
-        mhi' = inner.hi;
+/// Packs intervals [ivs] relative to [base] into `(mask_lo, mask_hi)` 32-bit halves.
+local isp_build_bitmask64(ivs: [int], base: int) -> (int, int) {
+  k = ivs.len div 2;
+  res = loop i {
+    while i < k;
+    initial .mlo = 0;
+    initial .mhi = 0;
+    s = isa.is_gi(ivs, i * 2, base) - base;
+    e = isa.is_gi(ivs, i * 2 + 1, base) - base;
+    inner = loop {
+      initial .b = s;
+      initial .lo = mlo;
+      initial .hi = mhi;
+      while b <= e;
+      lo' = if b >= 0 && b < 32 { bitOr(lo, shl(1, b)) } else { lo };
+      hi' = if b >= 32 && b < 64 { bitOr(hi, shl(1, b - 32)) } else { hi };
+      b' = b + 1;
     };
-    (res.mlo, res.mhi)
-};
+    mlo' = inner.lo;
+    mhi' = inner.hi;
+  };
+  (res.mlo, res.mhi)
+}
 
-local isp_build_rodata_bitset(ivs: [int], base: int, span: int) -> [int] = {
-    local nbytes = (span + 7) div 8;
-    local k = ivs.len div 2;
-    loop i {
-        while i < k;
-        initial bs = isa.is_fill(nbytes, 0);
-        local s = isa.is_gi(ivs, i * 2, base) - base;
-        local e = isa.is_gi(ivs, i * 2 + 1, base) - base;
-        bs' = loop {
-            initial b = s;
-            initial cur = bs;
-            while b <= e;
-            local bi = shr(b, 3);
-            local old = isa.is_gi(cur, bi, 0);
-            local bit = bitAnd(b, 7);
-            local msk = if bit >= 0 { shl(1, bit) } else { 0 };
-            cur' = isa.is_si(cur, bi, bitOr(old, msk));
-            b' = b + 1;
-        }.cur;
-    }.bs
-};
+/// Builds a compact `.rodata` bitset byte table covering `[base..base + span)` for [ivs].
+local isp_build_rodata_bitset(ivs: [int], base: int, span: int) -> [int] {
+  nbytes = (span + 7) div 8;
+  k = ivs.len div 2;
+  loop i {
+    while i < k;
+    initial .bs = isa.is_fill(nbytes, 0);
+    s = isa.is_gi(ivs, i * 2, base) - base;
+    e = isa.is_gi(ivs, i * 2 + 1, base) - base;
+    bs' = loop {
+      initial .b = s;
+      initial .cur = bs;
+      while b <= e;
+      bi = shr(b, 3);
+      old = isa.is_gi(cur, bi, 0);
+      bit = bitAnd(b, 7);
+      msk = if bit >= 0 { shl(1, bit) } else { 0 };
+      cur' = isa.is_si(cur, bi, bitOr(old, msk));
+      b' = b + 1;
+    }.cur;
+  }.bs
+}
 
-// --- Strictly Iterative Balanced `O(log K)` Binary-Search Tree Builder ---
-// Flat node layout (`4` ints/node): `[lo, hi, left_id, right_id]` (`-1` = empty child).
+// --- Strictly Iterative Balanced `O(log K)` Binary-Search Tree Builder --- Flat node layout (`4` ints/node):
+// `[lo, hi, left_id, right_id]` (`-1` = empty child).
 
-local isp_pop(xs: [int], d: int) -> ([int], int) = {
-    local emp: [int] = [];
-    xs.pop() else #empty -> (emp, d)
-};
+/// Pops the trailing element from stack [xs], returning `([], d)` on `#empty`.
+local isp_pop(xs: [int], d: int) -> ([int], int) {
+  emp: [int] = [];
+  xs.pop() else #empty -> (emp, d)
+}
 
-isp_build_bsearch_flat(ivs: [int]) -> ([int], int) = {
-    local k = ivs.len div 2;
-    if k == 0 {
-        ([], -1)
-    } else {
-        local st = loop {
-            initial s_lo: [int] = [0];
-            initial s_hi: [int] = [k];
-            initial s_par: [int] = [-1];
-            initial s_side: [int] = [0];
-            initial flat: [int] = [];
-            initial root = -1;
-            while s_lo.len > 0;
-            local p0 = isp_pop(s_lo, 0);
-            local p1 = isp_pop(s_hi, 0);
-            local p2 = isp_pop(s_par, -1);
-            local p3 = isp_pop(s_side, 0);
-            local lo = p0[1];
-            local hi = p1[1];
-            local par = p2[1];
-            local side = p3[1];
-            local id = flat.len div 4;
-            local mid = lo + ((hi - lo) div 2);
-            local m_lo = isa.is_gi(ivs, mid * 2, 0);
-            local m_hi = isa.is_gi(ivs, mid * 2 + 1, 0);
-            local f1 = flat.push(m_lo).push(m_hi).push(-1).push(-1);
-            local f2 = if par >= 0 { isa.is_si(f1, par * 4 + 2 + side, id) } else { f1 };
-            local has_r = mid + 1 < hi;
-            local has_l = lo < mid;
-            local r0 = if has_r { p0[0].push(mid + 1) } else { p0[0] };
-            local r1 = if has_r { p1[0].push(hi) } else { p1[0] };
-            local r2 = if has_r { p2[0].push(id) } else { p2[0] };
-            local r3 = if has_r { p3[0].push(1) } else { p3[0] };
-            s_lo' = if has_l { r0.push(lo) } else { r0 };
-            s_hi' = if has_l { r1.push(mid) } else { r1 };
-            s_par' = if has_l { r2.push(id) } else { r2 };
-            s_side' = if has_l { r3.push(0) } else { r3 };
-            flat' = f2;
-            root' = if par < 0 { id } else { root };
-        };
-        (st.flat, st.root)
-    }
-};
+/// Builds a strictly iterative balanced flat binary-search tree `[lo, hi, left, right]` over [ivs].
+isp_build_bsearch_flat(ivs: [int]) -> ([int], int) {
+  k = ivs.len div 2;
+  if k == 0 { ([], -1) } else {
+    st = loop {
+      initial .s_lo: [int] = [0];
+      initial .s_hi: [int] = [k];
+      initial .s_par: [int] = [-1];
+      initial .s_side: [int] = [0];
+      initial .flat: [int] = [];
+      initial .root = -1;
+      while s_lo.len > 0;
+      p0 = isp_pop(s_lo, 0);
+      p1 = isp_pop(s_hi, 0);
+      p2 = isp_pop(s_par, -1);
+      p3 = isp_pop(s_side, 0);
+      lo = p0[1];
+      hi = p1[1];
+      par = p2[1];
+      side = p3[1];
+      id = flat.len div 4;
+      mid = lo + (hi - lo) div 2;
+      m_lo = isa.is_gi(ivs, mid * 2, 0);
+      m_hi = isa.is_gi(ivs, mid * 2 + 1, 0);
+      f1 = flat.push(m_lo).push(m_hi).push(-1).push(-1);
+      f2 = if par >= 0 { isa.is_si(f1, par * 4 + 2 + side, id) } else { f1 };
+      has_r = mid + 1 < hi;
+      has_l = lo < mid;
+      r0 = if has_r { p0[0].push(mid + 1) } else { p0[0] };
+      r1 = if has_r { p1[0].push(hi) } else { p1[0] };
+      r2 = if has_r { p2[0].push(id) } else { p2[0] };
+      r3 = if has_r { p3[0].push(1) } else { p3[0] };
+      s_lo' = if has_l { r0.push(lo) } else { r0 };
+      s_hi' = if has_l { r1.push(mid) } else { r1 };
+      s_par' = if has_l { r2.push(id) } else { r2 };
+      s_side' = if has_l { r3.push(0) } else { r3 };
+      flat' = f2;
+      root' = if par < 0 { id } else { root };
+    };
+    (st.flat, st.root)
+  }
+}
 
 // --- Exact Dense-Prefix Split Detection (Matches Rust `find_dense_prefix_split`) ---
 
-is_find_dense_prefix_split(ivs: [int]) -> int = {
-    local k = ivs.len div 2;
-    if k <= is_linear_max_intervals() {
-        -1
-    } else {
-        local base = isa.is_gi(ivs, 0, 0);
-        local last_hi = isa.is_gi(ivs, (k - 1) * 2 + 1, 0);
-        if isa.is_checked_span_le(base, last_hi, is_rodata_bitset_max_span()) > 0 {
-            -1
-        } else {
-            loop {
-                initial p = is_dense_prefix_min_intervals();
-                initial best = -1;
-                initial stop = false;
-                while p < k && !stop;
-                local pref_hi = isa.is_gi(ivs, (p - 1) * 2 + 1, 0);
-                local pref_span = isa.is_checked_span_le(base, pref_hi, is_rodata_bitset_max_span());
-                local too_wide = pref_span < 0;
-                local next_lo = isa.is_gi(ivs, p * 2, 0);
-                local good_gap = !too_wide
-                    && isa.is_checked_gap_gt(pref_hi, next_lo, is_dense_prefix_min_gap());
-                best' = if good_gap { p } else { best };
-                stop' = too_wide;
-                p' = p + 1;
-            }.best
-        }
+/// Finds the largest dense-prefix split index in [ivs], or `-1` when no dense prefix qualifies.
+is_find_dense_prefix_split(ivs: [int]) -> int {
+  k = ivs.len div 2;
+  if k <= is_linear_max_intervals() { -1 } else {
+    base = isa.is_gi(ivs, 0, 0);
+    last_hi = isa.is_gi(ivs, (k - 1) * 2 + 1, 0);
+    if isa.is_checked_span_le(base, last_hi, is_rodata_bitset_max_span()) > 0 { -1 } else {
+      loop {
+        initial .p = is_dense_prefix_min_intervals();
+        initial .best = -1;
+        initial .stop = false;
+        while p < k && !stop;
+        pref_hi = isa.is_gi(ivs, (p - 1) * 2 + 1, 0);
+        pref_span = isa.is_checked_span_le(base, pref_hi, is_rodata_bitset_max_span());
+        too_wide = pref_span < 0;
+        next_lo = isa.is_gi(ivs, p * 2, 0);
+        good_gap = !too_wide && isa.is_checked_gap_gt(pref_hi, next_lo, is_dense_prefix_min_gap());
+        best' = if good_gap { p } else { best };
+        stop' = too_wide;
+        p' = p + 1;
+      }.best
     }
-};
+  }
+}
 
 // --- Unified Strategy Classifier (Exact Parity with `crates/zed-zir/src/interval_set.rs`) ---
 
-local isp_digest(strat: int, neg: bool, ct: bool, ivs: [int]) -> int = {
-    local h0 = isa.is_mix(
-        isa.is_mix(isa.is_mix(1469598103, strat), if neg { 1 } else { 0 }),
-        if ct { 2 } else { 0 },
-    );
-    loop i {
-        while i < ivs.len;
-        initial h = h0;
-        h' = isa.is_mix(h, isa.is_gi(ivs, i, 0));
-    }.h
-};
+/// Computes a deterministic 31-bit plan digest over strategy, flags, and canonical [ivs].
+local isp_digest(strat: int, neg: bool, ct: bool, ivs: [int]) -> int {
+  h0 = isa.is_mix(isa.is_mix(isa.is_mix(1469598103, strat), if neg { 1 } else { 0 }), if ct { 2 } else { 0 });
+  loop i {
+    while i < ivs.len;
+    initial .h = h0;
+    h' = isa.is_mix(h, isa.is_gi(ivs, i, 0));
+  }.h
+}
 
-local isp_classify_nosplit(ivs: [int], negated: bool) -> IsLoweringPlan = {
-    local k = ivs.len div 2;
-    if k == 0 {
-        isp_empty_plan(is_strat_trivial(), negated, false) with {
-            trivial_val = negated,
-            digest = isp_digest(is_strat_trivial(), negated, false, ivs),
+/// Classifies non-split canonical [ivs] into `Trivial`, `Bitmask64`, `Linear`, `RodataBitset`, or
+/// `BinarySearch`.
+local isp_classify_nosplit(ivs: [int], negated: bool) -> IsLoweringPlan {
+  k = ivs.len div 2;
+  if k == 0 {
+    isp_empty_plan(is_strat_trivial(), negated, false) with {
+      trivial_val = negated,
+      digest = isp_digest(is_strat_trivial(), negated, false, ivs),
+    }
+  } else if isa.is_is_universal(ivs) {
+    isp_empty_plan(is_strat_trivial(), negated, false) with {
+      trivial_val = !negated,
+      intervals = ivs,
+      digest = isp_digest(is_strat_trivial(), negated, false, ivs),
+    }
+  } else {
+    base = isa.is_gi(ivs, 0, 0);
+    last_hi = isa.is_gi(ivs, (k - 1) * 2 + 1, 0);
+    bm_span = isa.is_checked_span_le(base, last_hi, is_bitmask64_max_span());
+    if bm_span > 0 {
+      m = isp_build_bitmask64(ivs, base);
+      isp_empty_plan(is_strat_bitmask64(), negated, false) with {
+        base = base,
+        mask_lo = m[0],
+        mask_hi = m[1],
+        span = bm_span,
+        intervals = ivs,
+        digest = isp_digest(is_strat_bitmask64(), negated, false, ivs),
+      }
+    } else if k <= is_linear_max_intervals() {
+      isp_empty_plan(is_strat_linear(), negated, false) with {
+        base = base,
+        intervals = ivs,
+        digest = isp_digest(is_strat_linear(), negated, false, ivs),
+      }
+    } else {
+      rd_span = isa.is_checked_span_le(base, last_hi, is_rodata_bitset_max_span());
+      if rd_span > 0 {
+        bs = isp_build_rodata_bitset(ivs, base, rd_span);
+        isp_empty_plan(is_strat_rodata_bitset(), negated, false) with {
+          base = base,
+          span = rd_span,
+          bitset_bytes = bs,
+          intervals = ivs,
+          digest = isp_digest(is_strat_rodata_bitset(), negated, false, ivs),
         }
+      } else {
+        bs_tree = isp_build_bsearch_flat(ivs);
+        isp_empty_plan(is_strat_binary_search(), negated, false) with {
+          base = base,
+          intervals = ivs,
+          bsearch_flat = bs_tree[0],
+          bsearch_root = bs_tree[1],
+          digest = isp_digest(is_strat_binary_search(), negated, false, ivs),
+        }
+      }
+    }
+  }
+}
+
+/// Classifies canonical [ivs], preferring `DensePrefixSplit` when a dense prefix + gap exists.
+local isp_classify_root(ivs: [int], negated: bool) -> IsLoweringPlan {
+  split_idx = is_find_dense_prefix_split(ivs);
+  if split_idx > 0 {
+    k = ivs.len div 2;
+    pref_ivs = isp_slice_ivs(ivs, 0, split_idx);
+    tail_ivs = isp_slice_ivs(ivs, split_idx, k);
+    split_hi = isa.is_gi(pref_ivs, pref_ivs.len - 1, 0);
+    p_base = isa.is_gi(pref_ivs, 0, 0);
+    p_bm = isa.is_checked_span_le(p_base, split_hi, is_bitmask64_max_span());
+    p_span = isa.is_checked_span_le(p_base, split_hi, is_rodata_bitset_max_span());
+    p_is_bm = p_bm > 0;
+    p_mask = if p_is_bm { isp_build_bitmask64(pref_ivs, p_base) } else { (0, 0) };
+    p_bytes = if p_is_bm { [] } else { isp_build_rodata_bitset(pref_ivs, p_base, p_span) };
+    tp = isp_classify_nosplit(tail_ivs, false);
+    isp_empty_plan(is_strat_dense_prefix_split(), negated, false) with {
+      base = p_base,
+      intervals = ivs,
+      split_hi = split_hi,
+      prefix_strat = if p_is_bm { is_strat_bitmask64() } else { is_strat_rodata_bitset() },
+      prefix_base = p_base,
+      prefix_mask_lo = p_mask[0],
+      prefix_mask_hi = p_mask[1],
+      prefix_span = p_span,
+      prefix_bytes = p_bytes,
+      tail_strat = tp.strategy,
+      tail_base = tp.base,
+      tail_mask_lo = tp.mask_lo,
+      tail_mask_hi = tp.mask_hi,
+      tail_span = tp.span,
+      tail_bytes = tp.bitset_bytes,
+      tail_intervals = tp.intervals,
+      tail_bsearch_flat = tp.bsearch_flat,
+      tail_bsearch_root = tp.bsearch_root,
+      digest = isp_digest(is_strat_dense_prefix_split(), negated, false, ivs),
+    }
+  } else { isp_classify_nosplit(ivs, negated) }
+}
+
+/// Normalizes [raw_ivs] and classifies its lowering plan, enforcing zero-shift CT under [constant_time].
+is_classify_strategy(raw_ivs: [int], negated: bool, constant_time: bool) -> IsLoweringPlan {
+  ivs = isa.is_normalize(raw_ivs);
+  if constant_time {
+    if ivs.len == 0 {
+      isp_empty_plan(is_strat_trivial(), negated, true) with {
+        trivial_val = negated,
+        digest = isp_digest(is_strat_trivial(), negated, true, ivs),
+      }
     } else if isa.is_is_universal(ivs) {
-        isp_empty_plan(is_strat_trivial(), negated, false) with {
-            trivial_val = !negated,
-            intervals = ivs,
-            digest = isp_digest(is_strat_trivial(), negated, false, ivs),
-        }
+      isp_empty_plan(is_strat_trivial(), negated, true) with {
+        trivial_val = !negated,
+        intervals = ivs,
+        digest = isp_digest(is_strat_trivial(), negated, true, ivs),
+      }
     } else {
-        local base = isa.is_gi(ivs, 0, 0);
-        local last_hi = isa.is_gi(ivs, (k - 1) * 2 + 1, 0);
-        local bm_span = isa.is_checked_span_le(base, last_hi, is_bitmask64_max_span());
-        if bm_span > 0 {
-            local m = isp_build_bitmask64(ivs, base);
-            isp_empty_plan(is_strat_bitmask64(), negated, false) with {
-                base = base, mask_lo = m[0], mask_hi = m[1], span = bm_span,
-                intervals = ivs,
-                digest = isp_digest(is_strat_bitmask64(), negated, false, ivs),
-            }
-        } else if k <= is_linear_max_intervals() {
-            isp_empty_plan(is_strat_linear(), negated, false) with {
-                base = base, intervals = ivs,
-                digest = isp_digest(is_strat_linear(), negated, false, ivs),
-            }
-        } else {
-            local rd_span = isa.is_checked_span_le(base, last_hi, is_rodata_bitset_max_span());
-            if rd_span > 0 {
-                local bs = isp_build_rodata_bitset(ivs, base, rd_span);
-                isp_empty_plan(is_strat_rodata_bitset(), negated, false) with {
-                    base = base, span = rd_span, bitset_bytes = bs, intervals = ivs,
-                    digest = isp_digest(is_strat_rodata_bitset(), negated, false, ivs),
-                }
-            } else {
-                local bs_tree = isp_build_bsearch_flat(ivs);
-                isp_empty_plan(is_strat_binary_search(), negated, false) with {
-                    base = base, intervals = ivs,
-                    bsearch_flat = bs_tree[0], bsearch_root = bs_tree[1],
-                    digest = isp_digest(is_strat_binary_search(), negated, false, ivs),
-                }
-            }
-        }
+      isp_empty_plan(is_strat_branchless_ct(), negated, true) with {
+        base = isa.is_gi(ivs, 0, 0),
+        intervals = ivs,
+        digest = isp_digest(is_strat_branchless_ct(), negated, true, ivs),
+      }
     }
-};
-
-local isp_classify_root(ivs: [int], negated: bool) -> IsLoweringPlan = {
-    local split_idx = is_find_dense_prefix_split(ivs);
-    if split_idx > 0 {
-        local k = ivs.len div 2;
-        local pref_ivs = isp_slice_ivs(ivs, 0, split_idx);
-        local tail_ivs = isp_slice_ivs(ivs, split_idx, k);
-        local split_hi = isa.is_gi(pref_ivs, pref_ivs.len - 1, 0);
-        local p_base = isa.is_gi(pref_ivs, 0, 0);
-        local p_bm = isa.is_checked_span_le(p_base, split_hi, is_bitmask64_max_span());
-        local p_span = isa.is_checked_span_le(p_base, split_hi, is_rodata_bitset_max_span());
-        local p_is_bm = p_bm > 0;
-        local p_mask = if p_is_bm { isp_build_bitmask64(pref_ivs, p_base) } else { (0, 0) };
-        local p_bytes = if p_is_bm {
-            []
-        } else {
-            isp_build_rodata_bitset(pref_ivs, p_base, p_span)
-        };
-        local tp = isp_classify_nosplit(tail_ivs, false);
-        isp_empty_plan(is_strat_dense_prefix_split(), negated, false) with {
-            base = p_base, intervals = ivs, split_hi = split_hi,
-            prefix_strat = if p_is_bm { is_strat_bitmask64() } else { is_strat_rodata_bitset() },
-            prefix_base = p_base, prefix_mask_lo = p_mask[0], prefix_mask_hi = p_mask[1],
-            prefix_span = p_span, prefix_bytes = p_bytes,
-            tail_strat = tp.strategy, tail_base = tp.base,
-            tail_mask_lo = tp.mask_lo, tail_mask_hi = tp.mask_hi,
-            tail_span = tp.span, tail_bytes = tp.bitset_bytes,
-            tail_intervals = tp.intervals,
-            tail_bsearch_flat = tp.bsearch_flat, tail_bsearch_root = tp.bsearch_root,
-            digest = isp_digest(is_strat_dense_prefix_split(), negated, false, ivs),
-        }
-    } else {
-        isp_classify_nosplit(ivs, negated)
-    }
-};
-
-// Public strategy planner: normalizes raw intervals and enforces `@cryptosafe`/`#secret`
-// zero-shift branchless CT exclusion (even when `span <= 64`, matching Rust Round-2 P0-4!).
-is_classify_strategy(raw_ivs: [int], negated: bool, constant_time: bool) -> IsLoweringPlan = {
-    local ivs = isa.is_normalize(raw_ivs);
-    if constant_time {
-        if ivs.len == 0 {
-            isp_empty_plan(is_strat_trivial(), negated, true) with {
-                trivial_val = negated,
-                digest = isp_digest(is_strat_trivial(), negated, true, ivs),
-            }
-        } else if isa.is_is_universal(ivs) {
-            isp_empty_plan(is_strat_trivial(), negated, true) with {
-                trivial_val = !negated, intervals = ivs,
-                digest = isp_digest(is_strat_trivial(), negated, true, ivs),
-            }
-        } else {
-            isp_empty_plan(is_strat_branchless_ct(), negated, true) with {
-                base = isa.is_gi(ivs, 0, 0), intervals = ivs,
-                digest = isp_digest(is_strat_branchless_ct(), negated, true, ivs),
-            }
-        }
-    } else {
-        isp_classify_root(ivs, negated)
-    }
-};
+  } else { isp_classify_root(ivs, negated) }
+}
 
 // --- Canonical `ZEDIS\x01\x00\x00` Binary Spec Codec (Byte-Identical to Rust `zed-zir`) ---
 
-local isp_push_u32_le(buf: [int], v: int) -> [int] =
-    buf.push(bitAnd(v, 255))
-        .push(bitAnd(shr(v, 8), 255))
-        .push(bitAnd(shr(v, 16), 255))
-        .push(bitAnd(shr(v, 24), 255));
+/// Appends unsigned 32-bit integer [v] in little-endian byte order onto [buf].
+local isp_push_u32_le(buf: [int], v: int) -> [int] = buf
+  .push(bitAnd(v, 255))
+  .push(bitAnd(shr(v, 8), 255))
+  .push(bitAnd(shr(v, 16), 255))
+  .push(bitAnd(shr(v, 24), 255));
 
-local isp_push_i64_le(buf: [int], v: int) -> [int] = {
-    local lo = isp_push_u32_le(buf, v);
-    isp_push_u32_le(lo, shr(v, 32))
-};
+/// Appends signed 64-bit integer [v] in little-endian byte order onto [buf].
+local isp_push_i64_le(buf: [int], v: int) -> [int] {
+  lo = isp_push_u32_le(buf, v);
+  isp_push_u32_le(lo, shr(v, 32))
+}
 
-is_encode_spec_bytes(raw_ivs: [int], negated: bool, constant_time: bool) -> [int] = {
-    local ivs = isa.is_normalize(raw_ivs);
-    local k = ivs.len div 2;
-    local flags = (if negated { 1 } else { 0 }) + (if constant_time { 2 } else { 0 });
-    // Magic `ZEDIS\x01\x00\x00` = [90, 69, 68, 73, 83, 1, 0, 0]
-    local hdr = isp_push_u32_le([90, 69, 68, 73, 83, 1, 0, 0, flags, 0, 0, 0], k);
-    loop i {
-        while i < k;
-        initial out = hdr;
-        local b1 = isp_push_i64_le(out, isa.is_gi(ivs, i * 2, 0));
-        out' = isp_push_i64_le(b1, isa.is_gi(ivs, i * 2 + 1, 0));
-    }.out
-};
+/// Encodes canonical `ZEDIS\x01\x00\x00` binary spec bytes matching `crates/zed-zir`.
+is_encode_spec_bytes(raw_ivs: [int], negated: bool, constant_time: bool) -> [int] {
+  ivs = isa.is_normalize(raw_ivs);
+  k = ivs.len div 2;
+  flags = if negated { 1 } else { 0 } + if constant_time { 2 } else { 0 };
+  // Magic `ZEDIS\x01\x00\x00` = [90, 69, 68, 73, 83, 1, 0, 0]
+  hdr = isp_push_u32_le([90, 69, 68, 73, 83, 1, 0, 0, flags, 0, 0, 0], k);
+  loop i {
+    while i < k;
+    initial .out = hdr;
+    b1 = isp_push_i64_le(out, isa.is_gi(ivs, i * 2, 0));
+    out' = isp_push_i64_le(b1, isa.is_gi(ivs, i * 2 + 1, 0));
+  }.out
+}
 
 // --- Zero-Allocation `O(1)` & `O(log K)` Evaluators (Zero Zed `loop` -> `0 B` Alloc) ---
 
-is_eval_bitmask64_o1(base: int, mask_lo: int, mask_hi: int, x: int) -> bool = {
-    local u = isa.is_checked_offset_lt(x, base, 64);
-    if u < 0 { false }
-    else if u < 32 { bitAnd(shr(mask_lo, u), 1) != 0 }
-    else { bitAnd(shr(mask_hi, u - 32), 1) != 0 }
+/// Evaluates 64-bit split bitmask `(mask_lo, mask_hi)` relative to [base] on [x] in `O(1)`.
+is_eval_bitmask64_o1(base: int, mask_lo: int, mask_hi: int, x: int) -> bool {
+  u = isa.is_checked_offset_lt(x, base, 64);
+  if u < 0 { false } else if u < 32 { bitAnd(shr(mask_lo, u), 1) != 0 } else {
+    bitAnd(shr(mask_hi, u - 32), 1) != 0
+  }
+}
+
+/// Evaluates `.rodata` bitset [bytes] over `[base..base + span)` on [x] in `O(1)`.
+is_eval_rodata_bitset_o1(base: int, span: int, bytes: [int], x: int) -> bool {
+  u = isa.is_checked_offset_lt(x, base, span);
+  if u < 0 { false } else {
+    bit = bitAnd(u, 7);
+    if bit >= 0 { bitAnd(shr(isa.is_gi(bytes, shr(u, 3), 0), bit), 1) != 0 } else { false }
+  }
+}
+
+/// Advances one node in flat binary-search tree [flat] from [cur] for key [x] (`-2` = hit, `-1` = miss).
+local isp_bs_step1(flat: [int], cur: int, x: int) -> int = if cur < 0 { cur } else {
+  b = cur * 4;
+  lo = isa.is_gi(flat, b, 0);
+  if x < lo { isa.is_gi(flat, b + 2, -1) } else {
+    hi = isa.is_gi(flat, b + 1, 0);
+    if x <= hi { -2 } else { isa.is_gi(flat, b + 3, -1) }
+  }
 };
 
-is_eval_rodata_bitset_o1(base: int, span: int, bytes: [int], x: int) -> bool = {
-    local u = isa.is_checked_offset_lt(x, base, span);
-    if u < 0 {
-        false
-    } else {
-        local bit = bitAnd(u, 7);
-        if bit >= 0 { bitAnd(shr(isa.is_gi(bytes, shr(u, 3), 0), bit), 1) != 0 } else { false }
+/// Unrolls 4 zero-allocation flat binary-search steps from node [cur].
+local isp_bs_step4(flat: [int], cur: int, x: int) -> int {
+  s1 = isp_bs_step1(flat, cur, x);
+  if s1 < 0 { s1 } else {
+    s2 = isp_bs_step1(flat, s1, x);
+    if s2 < 0 { s2 } else {
+      s3 = isp_bs_step1(flat, s2, x);
+      if s3 < 0 { s3 } else { isp_bs_step1(flat, s3, x) }
     }
+  }
+}
+
+/// Evaluates balanced flat binary-search tree `(flat, root)` on [x] in `O(log K)` with zero allocs.
+is_eval_bsearch_ologk(flat: [int], root: int, x: int) -> bool = if root < 0 { false } else {
+  s0 = isp_bs_step4(flat, root, x);
+  s1 = if s0 < 0 { s0 } else { isp_bs_step4(flat, s0, x) };
+  s2 = if s1 < 0 { s1 } else { isp_bs_step4(flat, s1, x) };
+  s3 = if s2 < 0 { s2 } else { isp_bs_step4(flat, s2, x) };
+  if s3 < 0 { s3 == -2 } else {
+    loop {
+      initial .cur = s3;
+      while cur >= 0;
+      cur' = isp_bs_step1(flat, cur, x);
+    }.cur
+      == -2
+  }
 };
 
-local isp_bs_step1(flat: [int], cur: int, x: int) -> int =
-    if cur < 0 {
-        cur
-    } else {
-        local b = cur * 4;
-        local lo = isa.is_gi(flat, b, 0);
-        if x < lo {
-            isa.is_gi(flat, b + 2, -1)
-        } else {
-            local hi = isa.is_gi(flat, b + 1, 0);
-            if x <= hi { -2 } else { isa.is_gi(flat, b + 3, -1) }
-        }
-    };
+/// Evaluates un-negated membership of integer [x] against lowering plan [p].
+local isp_eval_raw_plan(p: IsLoweringPlan, x: int) -> bool = if p.strategy == is_strat_trivial() {
+  if p.negated { !p.trivial_val } else { p.trivial_val }
+} else if p.strategy == is_strat_bitmask64() {
+  is_eval_bitmask64_o1(p.base, p.mask_lo, p.mask_hi, x)
+} else if p.strategy == is_strat_linear() { isa.is_contains_linear_4(p.intervals, x) } else if p.strategy
+  == is_strat_rodata_bitset() {
+  is_eval_rodata_bitset_o1(p.base, p.span, p.bitset_bytes, x)
+} else if p.strategy == is_strat_dense_prefix_split() {
+  if x <= p.split_hi {
+    if p.prefix_strat == is_strat_bitmask64() {
+      is_eval_bitmask64_o1(p.prefix_base, p.prefix_mask_lo, p.prefix_mask_hi, x)
+    } else { is_eval_rodata_bitset_o1(p.prefix_base, p.prefix_span, p.prefix_bytes, x) }
+  } else if p.tail_strat == is_strat_bitmask64() {
+    is_eval_bitmask64_o1(p.tail_base, p.tail_mask_lo, p.tail_mask_hi, x)
+  } else if p.tail_strat == is_strat_linear() {
+    isa.is_contains_linear_4(p.tail_intervals, x)
+  } else if p.tail_strat == is_strat_rodata_bitset() {
+    is_eval_rodata_bitset_o1(p.tail_base, p.tail_span, p.tail_bytes, x)
+  } else { is_eval_bsearch_ologk(p.tail_bsearch_flat, p.tail_bsearch_root, x) }
+} else if p.strategy == is_strat_binary_search() {
+  is_eval_bsearch_ologk(p.bsearch_flat, p.bsearch_root, x)
+} else { isa.is_contains_0b(p.intervals, x) };
 
-local isp_bs_step4(flat: [int], cur: int, x: int) -> int = {
-    local s1 = isp_bs_step1(flat, cur, x);
-    if s1 < 0 { s1 } else {
-        local s2 = isp_bs_step1(flat, s1, x);
-        if s2 < 0 { s2 } else {
-            local s3 = isp_bs_step1(flat, s2, x);
-            if s3 < 0 { s3 } else { isp_bs_step1(flat, s3, x) }
-        }
-    }
+/// Evaluates any lowered plan [p] on boxed `(scrut_tag, x)` (non-Int returns `p.negated`).
+is_eval_plan(p: IsLoweringPlan, scrut_tag: int, x: int) -> bool = if scrut_tag != isa.is_rt_tag_int() {
+  p.negated
+} else {
+  raw = isp_eval_raw_plan(p, x);
+  if p.negated { !raw } else { raw }
 };
-
-is_eval_bsearch_ologk(flat: [int], root: int, x: int) -> bool =
-    if root < 0 {
-        false
-    } else {
-        local s0 = isp_bs_step4(flat, root, x);
-        local s1 = if s0 < 0 { s0 } else { isp_bs_step4(flat, s0, x) };
-        local s2 = if s1 < 0 { s1 } else { isp_bs_step4(flat, s1, x) };
-        local s3 = if s2 < 0 { s2 } else { isp_bs_step4(flat, s2, x) };
-        if s3 < 0 {
-            s3 == -2
-        } else {
-            loop {
-                initial cur = s3;
-                while cur >= 0;
-                cur' = isp_bs_step1(flat, cur, x);
-            }.cur == -2
-        }
-    };
-
-local isp_eval_raw_plan(p: IsLoweringPlan, x: int) -> bool =
-    if p.strategy == is_strat_trivial() {
-        if p.negated { !p.trivial_val } else { p.trivial_val }
-    } else if p.strategy == is_strat_bitmask64() {
-        is_eval_bitmask64_o1(p.base, p.mask_lo, p.mask_hi, x)
-    } else if p.strategy == is_strat_linear() {
-        isa.is_contains_linear_4(p.intervals, x)
-    } else if p.strategy == is_strat_rodata_bitset() {
-        is_eval_rodata_bitset_o1(p.base, p.span, p.bitset_bytes, x)
-    } else if p.strategy == is_strat_dense_prefix_split() {
-        if x <= p.split_hi {
-            if p.prefix_strat == is_strat_bitmask64() {
-                is_eval_bitmask64_o1(p.prefix_base, p.prefix_mask_lo, p.prefix_mask_hi, x)
-            } else {
-                is_eval_rodata_bitset_o1(p.prefix_base, p.prefix_span, p.prefix_bytes, x)
-            }
-        } else if p.tail_strat == is_strat_bitmask64() {
-            is_eval_bitmask64_o1(p.tail_base, p.tail_mask_lo, p.tail_mask_hi, x)
-        } else if p.tail_strat == is_strat_linear() {
-            isa.is_contains_linear_4(p.tail_intervals, x)
-        } else if p.tail_strat == is_strat_rodata_bitset() {
-            is_eval_rodata_bitset_o1(p.tail_base, p.tail_span, p.tail_bytes, x)
-        } else {
-            is_eval_bsearch_ologk(p.tail_bsearch_flat, p.tail_bsearch_root, x)
-        }
-    } else if p.strategy == is_strat_binary_search() {
-        is_eval_bsearch_ologk(p.bsearch_flat, p.bsearch_root, x)
-    } else {
-        isa.is_contains_0b(p.intervals, x)
-    };
-
-// Evaluates any lowered plan on boxed `(scrut_tag, x)` (non-Int -> `plan.negated`).
-is_eval_plan(p: IsLoweringPlan, scrut_tag: int, x: int) -> bool =
-    if scrut_tag != isa.is_rt_tag_int() {
-        p.negated
-    } else {
-        local raw = isp_eval_raw_plan(p, x);
-        if p.negated { !raw } else { raw }
-    };

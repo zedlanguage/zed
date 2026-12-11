@@ -1,387 +1,358 @@
-// Self-hosted Layer-2 lexical name resolver, multi-unit import table,
-// O(V + E) CSR import-DAG cycle detector & transitive capability grant checker
-// (backed by `libzed.core.ds` and `libzed.algo.graph`), and UFCS / overload resolver
-// (`zed/compiler/resolve.zed`).
+//! Self-hosted Layer-2 lexical name resolver, multi-unit import table, O(V + E) CSR import-DAG cycle detector
+//! & transitive capability grant checker (backed by `libzed.core.ds` and `libzed.algo.graph`), and UFCS /
+//! overload resolver (`zed/compiler/resolve.zed`).
 
 import libzed.core.ds as lds;
+
 import libzed.algo.graph as lg;
 
 // --- Lexical Scope Stack with Amortized O(1) Undo Trail ---
 
-struct LexEnv {
-    bindings: Map(int, int),
-    undo_syms: [int],
-    undo_prev: [int],
-    marks: [int],
-}
+/// Lexical scope stack backed by an amortized `O(1)` undo trail.
+struct LexEnv { bindings: Map(int, int), undo_syms: [int], undo_prev: [int], marks: [int] }
 
+/// Constructs an empty [`LexEnv`].
 lex_new() -> LexEnv = LexEnv(bindings: Map(), undo_syms: [], undo_prev: [], marks: []);
+
+/// Returns the current lexical scope nesting depth of [env].
 lex_depth(env: LexEnv) -> int = env.marks.len;
 
-lex_enter_scope(env: LexEnv) -> LexEnv =
-    env with { marks = env.marks.push(env.undo_syms.len) };
+/// Pushes a new lexical scope marker onto [env].
+lex_enter_scope(env: LexEnv) -> LexEnv = env with { marks = env.marks.push(env.undo_syms.len) };
 
-lex_bind(env: LexEnv, sym: int, def_id: int) -> LexEnv = {
-    local prev = env.bindings[sym] else #notFound -> -1;
-    LexEnv(
-        bindings: env.bindings.set(sym, def_id),
-        undo_syms: env.undo_syms.push(sym),
-        undo_prev: env.undo_prev.push(prev),
-        marks: env.marks,
-    )
+/// Binds symbol [sym] to definition [def_id] in [env], recording its undo trail entry.
+lex_bind(env: LexEnv, sym: int, def_id: int) -> LexEnv {
+  prev = env.bindings[sym] else #notFound -> -1;
+  LexEnv(
+    bindings: env.bindings.set(sym, def_id),
+    undo_syms: env.undo_syms.push(sym),
+    undo_prev: env.undo_prev.push(prev),
+    marks: env.marks,
+  )
+}
+
+/// Pops the innermost lexical scope from [env], rolling back shadowed bindings.
+lex_pop_scope(env: LexEnv) -> LexEnv = if env.marks.len == 0 { env } else {
+  mp = env.marks.pop() else #empty -> (env.marks, 0);
+  count = max(0, env.undo_syms.len - mp[1]);
+  sim = loop k {
+    while k < count;
+    initial .b = env.bindings;
+    initial .us = env.undo_syms;
+    initial .up = env.undo_prev;
+    ps = us.pop() else #empty -> (us, -1);
+    pp = up.pop() else #empty -> (up, -1);
+    b' = if ps[1] < 0 { b } else { b.set(ps[1], pp[1]) };
+    us' = ps[0];
+    up' = pp[0];
+  };
+  LexEnv(bindings: sim.b, undo_syms: sim.us, undo_prev: sim.up, marks: mp[0])
 };
 
-lex_pop_scope(env: LexEnv) -> LexEnv =
-    if env.marks.len == 0 {
-        env
-    } else {
-        local mp = env.marks.pop() else #empty -> (env.marks, 0);
-        local count = max(0, env.undo_syms.len - mp[1]);
-        local sim = loop k {
-            while k < count;
-            initial b = env.bindings;
-            initial us = env.undo_syms;
-            initial up = env.undo_prev;
-            local ps = us.pop() else #empty -> (us, -1);
-            local pp = up.pop() else #empty -> (up, -1);
-            b' = if ps[1] < 0 { b } else { b.set(ps[1], pp[1]) };
-            us' = ps[0];
-            up' = pp[0];
-        };
-        LexEnv(bindings: sim.b, undo_syms: sim.us, undo_prev: sim.up, marks: mp[0])
-    };
-
-lex_lookup(env: LexEnv, sym: int) -> int | #unbound = {
-    local v = env.bindings[sym] else #notFound -> -1;
-    if v < 0 { #unbound } else { v }
-};
+/// Looks up symbol [sym] in [env], returning `#unbound` when absent.
+lex_lookup(env: LexEnv, sym: int) -> int | #unbound {
+  v = env.bindings[sym] else #notFound -> -1;
+  if v < 0 { #unbound } else { v }
+}
 
 // --- Unit Export & Selective / Qualified Import Table ---
 
-struct ExportEntry {
-    def_id: int,
-    is_public: bool,
-    kind: int,
-}
+/// Export metadata for a symbol defined in a compilation unit.
+struct ExportEntry { def_id: int, is_public: bool, kind: int }
 
-struct UnitTable {
-    units: Map(int, Map(int, ExportEntry)),
-}
+/// Per-unit symbol export registry mapping `unit_id -> (sym -> ExportEntry)`.
+struct UnitTable { units: Map(int, Map(int, ExportEntry)) }
 
+/// Constructs an empty [`UnitTable`].
 unit_table_new() -> UnitTable = UnitTable(units: Map());
 
+/// Registers symbol [sym] (`def_id`, [is_public], [kind]) in [unit_id] of [tbl].
 unit_define_export(
-    tbl: UnitTable,
-    unit_id: int,
-    sym: int,
-    def_id: int,
-    is_public: bool,
-    kind: int,
-) -> UnitTable = {
-    local empty_exps: Map(int, ExportEntry) = Map();
-    local cur = tbl.units[unit_id] else #notFound -> empty_exps;
-    local entry = ExportEntry(def_id: def_id, is_public: is_public, kind: kind);
-    UnitTable(units: tbl.units.set(unit_id, cur.set(sym, entry)))
-};
+  tbl: UnitTable,
+  unit_id: int,
+  sym: int,
+  def_id: int,
+  is_public: bool,
+  kind: int,
+) -> UnitTable {
+  empty_exps: Map(int, ExportEntry) = Map();
+  cur = tbl.units[unit_id] else #notFound -> empty_exps;
+  entry = ExportEntry(def_id:, is_public:, kind:);
+  UnitTable(units: tbl.units.set(unit_id, cur.set(sym, entry)))
+}
 
+/// Outcome of selective symbol import lookup from a [`UnitTable`].
 type ImportLookupRes = #imported(int) | #unknownUnit | #notExported | #privateExport;
 
-resolve_selective_import(tbl: UnitTable, target_unit: int, sym: int) -> ImportLookupRes =
-    if !(target_unit in tbl.units) {
-        #unknownUnit
-    } else {
-        local empty_exps: Map(int, ExportEntry) = Map();
-        local exps = tbl.units[target_unit] else #notFound -> empty_exps;
-        if !(sym in exps) {
-            #notExported
-        } else {
-            local e = exps[sym] else #notFound -> ExportEntry(def_id: -1, is_public: false, kind: 0);
-            if !e.is_public { #privateExport } else { #imported(e.def_id) }
-        }
-    };
+/// Resolves selective import of [sym] from [target_unit] in [tbl], failing closed on private items.
+resolve_selective_import(tbl: UnitTable, target_unit: int, sym: int) -> ImportLookupRes = if !(target_unit
+  in tbl.units) { #unknownUnit } else {
+  empty_exps: Map(int, ExportEntry) = Map();
+  exps = tbl.units[target_unit] else #notFound -> empty_exps;
+  if !(sym in exps) { #notExported } else {
+    e = exps[sym] else #notFound -> ExportEntry(def_id: -1, is_public: false, kind: 0);
+    if !e.is_public { #privateExport } else { #imported(e.def_id) }
+  }
+};
 
+/// Outcome of importing a list of symbols into a lexical environment.
 type ScopeImportRes = #importOk(LexEnv) | #importFailed((int, int));
 
-// Imports `syms` from `target_unit` into `env`; fails closed on private or missing symbols.
-// Error codes: 1 = unknown unit, 2 = not exported, 3 = private local export.
-import_into_scope(env: LexEnv, tbl: UnitTable, target_unit: int, syms: [int]) -> ScopeImportRes = {
-    local sim = loop i {
-        while i < syms.len;
-        initial cur = env;
-        initial err_sym = -1;
-        initial err_code = 0;
-        local sym = syms[i] else #outOfBounds -> -1;
-        local next_step = if err_code != 0 {
-            (cur, err_sym, err_code)
-        } else {
-            match resolve_selective_import(tbl, target_unit, sym) {
-                #imported(did) -> (lex_bind(cur, sym, did), -1, 0),
-                #unknownUnit -> (cur, sym, 1),
-                #notExported -> (cur, sym, 2),
-                #privateExport -> (cur, sym, 3),
-            }
-        };
-        cur' = next_step[0];
-        err_sym' = next_step[1];
-        err_code' = next_step[2];
+/// Imports [syms] from [target_unit] into [env], failing closed on private or missing symbols (error codes:
+/// `1=unknown unit`, `2=not exported`, `3=private export`).
+import_into_scope(env: LexEnv, tbl: UnitTable, target_unit: int, syms: [int]) -> ScopeImportRes {
+  sim = loop i {
+    while i < syms.len;
+    initial .cur = env;
+    initial .err_sym = -1;
+    initial .err_code = 0;
+    sym = syms[i] else #outOfBounds -> -1;
+    next_step = if err_code != 0 { (cur, err_sym, err_code) } else {
+      match resolve_selective_import(tbl, target_unit, sym) {
+        #imported(did) -> (lex_bind(cur, sym, did), -1, 0),
+        #unknownUnit -> (cur, sym, 1),
+        #notExported -> (cur, sym, 2),
+        #privateExport -> (cur, sym, 3),
+      }
     };
-    if sim.err_code != 0 { #importFailed((sim.err_sym, sim.err_code)) } else { #importOk(sim.cur) }
-};
+    cur' = next_step[0];
+    err_sym' = next_step[1];
+    err_code' = next_step[2];
+  };
+  if sim.err_code != 0 { #importFailed((sim.err_sym, sim.err_code)) } else { #importOk(sim.cur) }
+}
 
 // --- O(V + E) Acyclic Import-DAG Cycle Detector (`libzed.algo.graph`) ---
 
+/// Result of import-DAG acyclicity analysis (`#acyclic(topo_order)` or `#importCycle(nodes)`).
 type ImportDagRes = #acyclic([int]) | #importCycle([int]);
 
-local build_import_graph(num_units: int, edges: [(int, int)]) -> (lg.DiGraph, [int]) = {
-    local sim = loop i {
-        while i < edges.len;
-        initial srcs: [int] = [];
-        initial dsts: [int] = [];
-        initial self_lp = lds.fill_ints(num_units, 0);
-        local e = edges[i] else #outOfBounds -> (-1, -1);
-        local u = e[0];
-        local v = e[1];
-        local valid = u >= 0 && u < num_units && v >= 0 && v < num_units;
-        srcs' = if valid { srcs.push(u) } else { srcs };
-        dsts' = if valid { dsts.push(v) } else { dsts };
-        self_lp' = if valid && u == v {
-            self_lp.set(u, 1) else #outOfBounds -> self_lp
-        } else {
-            self_lp
-        };
-    };
-    (lg.digraph_from_edges(num_units, sim.srcs, sim.dsts), sim.self_lp)
-};
+/// Builds a CSR `DiGraph` and self-loop flag array from unit import [edges].
+local build_import_graph(num_units: int, edges: [(int, int)]) -> (lg.DiGraph, [int]) {
+  sim = loop i {
+    while i < edges.len;
+    initial .srcs: [int] = [];
+    initial .dsts: [int] = [];
+    initial .self_lp = lds.fill_ints(num_units, 0);
+    e = edges[i] else #outOfBounds -> (-1, -1);
+    u = e[0];
+    v = e[1];
+    valid = u >= 0 && u < num_units && v >= 0 && v < num_units;
+    srcs' = if valid { srcs.push(u) } else { srcs };
+    dsts' = if valid { dsts.push(v) } else { dsts };
+    self_lp' = if valid && u == v { self_lp.set(u, 1) else #outOfBounds -> self_lp } else { self_lp };
+  };
+  (lg.digraph_from_edges(num_units, sim.srcs, sim.dsts), sim.self_lp)
+}
 
-local tarjan_detect(num_units: int, g: lg.DiGraph, self_lp: [int]) -> ImportDagRes = {
-    local scc = lg.tarjan_scc(g);
-    local cyc = loop u {
-        while u < num_units;
-        initial acc: [int] = [];
-        local cid = scc.comp_of[u] else #outOfBounds -> -1;
-        local lo = scc.comp_offsets[cid] else #outOfBounds -> 0;
-        local hi = scc.comp_offsets[cid + 1] else #outOfBounds -> lo;
-        local is_c = hi - lo > 1 || (self_lp[u] else #outOfBounds -> 0) != 0;
-        acc' = if is_c { acc.push(u) } else { acc };
-    }.acc;
-    if cyc.len > 0 {
-        #importCycle(cyc)
-    } else {
-        local m = scc.comp_nodes.len;
-        local ord = loop k {
-            while k < m;
-            initial out: [int] = [];
-            out' = out.push(scc.comp_nodes[m - 1 - k] else #outOfBounds -> 0);
-        }.out;
-        #acyclic(ord)
-    }
-};
+/// Runs Tarjan SCC on [g] to detect multi-node or self-loop cycles, or returns topological order.
+local tarjan_detect(num_units: int, g: lg.DiGraph, self_lp: [int]) -> ImportDagRes {
+  scc = lg.tarjan_scc(g);
+  cyc = loop u {
+    while u < num_units;
+    initial .acc: [int] = [];
+    cid = scc.comp_of[u] else #outOfBounds -> -1;
+    lo = scc.comp_offsets[cid] else #outOfBounds -> 0;
+    hi = scc.comp_offsets[cid + 1] else #outOfBounds -> lo;
+    is_c = hi - lo > 1 || (self_lp[u] else #outOfBounds -> 0) != 0;
+    acc' = if is_c { acc.push(u) } else { acc };
+  }.acc;
+  if cyc.len > 0 { #importCycle(cyc) } else {
+    m = scc.comp_nodes.len;
+    ord = loop k {
+      while k < m;
+      initial .out: [int] = [];
+      out' = out.push(scc.comp_nodes[m - 1 - k] else #outOfBounds -> 0);
+    }.out;
+    #acyclic(ord)
+  }
+}
 
-detect_import_cycles(num_units: int, edges: [(int, int)]) -> ImportDagRes =
-    if num_units < 0 {
-        #importCycle([])
-    } else {
-        local n = if edges.len == 4611686018427387903 { 0 } else { num_units };
-        local built = build_import_graph(n, edges);
-        tarjan_detect(n, built[0], built[1])
-    };
+/// Detects import cycles across [num_units] units and [edges] in `O(V + E)`.
+detect_import_cycles(num_units: int, edges: [(int, int)]) -> ImportDagRes = if num_units < 0 {
+  #importCycle([])
+} else {
+  n = if edges.len == 4611686018427387903 { 0 } else { num_units };
+  built = build_import_graph(n, edges);
+  tarjan_detect(n, built[0], built[1])
+};
 
 // --- O(V + E) Transitive Explicit Capability Grant Checker ---
 
+/// Capability bitmask for `stdio` (`1`).
 cap_stdio() -> int = 1;
+
+/// Capability bitmask for `fs` (`2`).
 cap_fs() -> int = 2;
+
+/// Capability bitmask for `clock` (`4`).
 cap_clock() -> int = 4;
+
+/// Capability bitmask for `proc` (`8`).
 cap_proc() -> int = 8;
+
+/// Capability bitmask for `net` (`16`).
 cap_net() -> int = 16;
+
+/// Capability bitmask for `log` (`32`).
 cap_log() -> int = 32;
+
+/// Bitmask covering all 6 explicit port capabilities (`63`).
 cap_all() -> int = 63;
 
-struct GrantViolation {
-    unit_id: int,
-    required_mask: int,
-    granted_mask: int,
-    missing_mask: int,
-}
+/// Per-unit missing capability grant violation reported by [`check_grants`].
+struct GrantViolation { unit_id: int, required_mask: int, granted_mask: int, missing_mask: int }
 
+/// Verdict returned by transitive explicit capability grant checking.
 type GrantCheckRes = #grantsOk([int])
-                   | #grantsRefused([GrantViolation])
-                   | #grantCycle([int])
-                   | #grantInvalidInput;
+  | #grantsRefused([GrantViolation])
+  | #grantCycle([int])
+  | #grantInvalidInput;
 
-cap_masks_valid(num_units: int, direct_caps: [int], granted_caps: [int]) -> bool =
-    if num_units < 0 || direct_caps.len != num_units || granted_caps.len != num_units {
-        false
-    } else {
-        loop u {
-            while u < num_units;
-            initial ok = true;
-            local d = direct_caps[u] else #outOfBounds -> -1;
-            local g = granted_caps[u] else #outOfBounds -> -1;
-            ok' = ok && d >= 0 && d <= 63 && g >= 0 && g <= 63;
-        }.ok
-    };
-
-check_grants_core(
-    num_units: int,
-    edges: [(int, int)],
-    direct_caps: [int],
-    granted_caps: [int],
-) -> GrantCheckRes =
-    if !cap_masks_valid(num_units, direct_caps, granted_caps) {
-        #grantInvalidInput
-    } else {
-        local built = build_import_graph(num_units, edges);
-        local g = built[0];
-        match tarjan_detect(num_units, g, built[1]) {
-            #importCycle(cyc) -> #grantCycle(cyc),
-            #acyclic(order) -> {
-                local prop = loop k {
-                    while k < order.len;
-                    initial req = direct_caps;
-                    local u = order[order.len - 1 - k] else #outOfBounds -> 0;
-                    local base = req[u] else #outOfBounds -> 0;
-                    local lo = g.offsets[u] else #outOfBounds -> 0;
-                    local hi = g.offsets[u + 1] else #outOfBounds -> lo;
-                    local merged = loop {
-                        initial ei = lo;
-                        initial acc = base;
-                        while ei < hi;
-                        local v = g.targets[ei] else #outOfBounds -> 0;
-                        acc' = bitOr(acc, req[v] else #outOfBounds -> 0);
-                        ei' = ei + 1;
-                    }.acc;
-                    req' = req.set(u, merged) else #outOfBounds -> req;
-                }.req;
-                local bad = loop u {
-                    while u < num_units;
-                    initial acc: [GrantViolation] = [];
-                    local r = prop[u] else #outOfBounds -> 0;
-                    local gr = granted_caps[u] else #outOfBounds -> 0;
-                    local miss = bitAnd(r, bitXor(63, gr));
-                    acc' = if miss != 0 {
-                        acc.push(GrantViolation(
-                            unit_id: u,
-                            required_mask: r,
-                            granted_mask: gr,
-                            missing_mask: miss,
-                        ))
-                    } else {
-                        acc
-                    };
-                }.acc;
-                if bad.len == 0 { #grantsOk(prop) } else { #grantsRefused(bad) }
-            },
-        }
-    };
-
-check_grants(
-    num_units: int,
-    edges: [(int, int)],
-    direct_caps: [int],
-    granted_caps: [int],
-) -> GrantCheckRes = {
-    local n = if edges.len == 4611686018427387903 { 0 } else { num_units };
-    check_grants_core(n, edges, direct_caps, granted_caps)
+/// Validates that [direct_caps] and [granted_caps] have length [num_units] and valid 6-bit masks.
+cap_masks_valid(num_units: int, direct_caps: [int], granted_caps: [int]) -> bool = if num_units < 0
+  || direct_caps.len != num_units
+  || granted_caps.len != num_units { false } else {
+  loop u {
+    while u < num_units;
+    initial .ok = true;
+    d = direct_caps[u] else #outOfBounds -> -1;
+    g = granted_caps[u] else #outOfBounds -> -1;
+    ok' = ok && d >= 0 && d <= 63 && g >= 0 && g <= 63;
+  }.ok
 };
+
+/// Core `O(V + E)` bottom-up capability propagation and grant verifier over an acyclic import DAG.
+check_grants_core(
+  num_units: int,
+  edges: [(int, int)],
+  direct_caps: [int],
+  granted_caps: [int],
+) -> GrantCheckRes = if !cap_masks_valid(num_units, direct_caps, granted_caps) { #grantInvalidInput } else {
+  built = build_import_graph(num_units, edges);
+  g = built[0];
+  match tarjan_detect(num_units, g, built[1]) {
+    #importCycle(cyc) -> #grantCycle(cyc),
+    #acyclic(order) -> {
+      prop = loop k {
+        while k < order.len;
+        initial .req = direct_caps;
+        u = order[order.len - 1 - k] else #outOfBounds -> 0;
+        base = req[u] else #outOfBounds -> 0;
+        lo = g.offsets[u] else #outOfBounds -> 0;
+        hi = g.offsets[u + 1] else #outOfBounds -> lo;
+        merged = loop {
+          initial .ei = lo;
+          initial .acc = base;
+          while ei < hi;
+          v = g.targets[ei] else #outOfBounds -> 0;
+          acc' = bitOr(acc, req[v] else #outOfBounds -> 0);
+          ei' = ei + 1;
+        }.acc;
+        req' = req.set(u, merged) else #outOfBounds -> req;
+      }.req;
+      bad = loop u {
+        while u < num_units;
+        initial .acc: [GrantViolation] = [];
+        r = prop[u] else #outOfBounds -> 0;
+        gr = granted_caps[u] else #outOfBounds -> 0;
+        miss = bitAnd(r, bitXor(63, gr));
+        acc' = if miss != 0 {
+          acc.push(GrantViolation(unit_id: u, required_mask: r, granted_mask: gr, missing_mask: miss))
+        } else { acc };
+      }.acc;
+      if bad.len == 0 { #grantsOk(prop) } else { #grantsRefused(bad) }
+    },
+  }
+};
+
+/// Verifies that every unit's explicit grants cover its transitive import capability requirements.
+check_grants(num_units: int, edges: [(int, int)], direct_caps: [int], granted_caps: [int]) -> GrantCheckRes {
+  n = if edges.len == 4611686018427387903 { 0 } else { num_units };
+  check_grants_core(n, edges, direct_caps, granted_caps)
+}
 
 // --- UFCS & Disjoint Overload Resolution ---
 
-struct OverloadCand {
-    def_id: int,
-    param_masks: [int],
-    allow_ufcs: bool,
-}
+/// Single overload candidate pairing definition id, parameter carrier masks, and UFCS eligibility.
+struct OverloadCand { def_id: int, param_masks: [int], allow_ufcs: bool }
 
-struct OverloadTable {
-    by_name: Map(int, [OverloadCand]),
-}
+/// Symbol-keyed table of overload candidates for direct and UFCS call resolution.
+struct OverloadTable { by_name: Map(int, [OverloadCand]) }
 
+/// Constructs an empty [`OverloadTable`].
 overload_new() -> OverloadTable = OverloadTable(by_name: Map());
 
+/// Registers overload candidate `(def_id, param_masks, allow_ufcs)` under symbol [sym] in [tbl].
 overload_add(
-    tbl: OverloadTable,
-    sym: int,
-    def_id: int,
-    param_masks: [int],
-    allow_ufcs: bool,
-) -> OverloadTable = {
-    local empty_cands: [OverloadCand] = [];
-    local cur = tbl.by_name[sym] else #notFound -> empty_cands;
-    local cand = OverloadCand(def_id: def_id, param_masks: param_masks, allow_ufcs: allow_ufcs);
-    OverloadTable(by_name: tbl.by_name.set(sym, cur.push(cand)))
+  tbl: OverloadTable,
+  sym: int,
+  def_id: int,
+  param_masks: [int],
+  allow_ufcs: bool,
+) -> OverloadTable {
+  empty_cands: [OverloadCand] = [];
+  cur = tbl.by_name[sym] else #notFound -> empty_cands;
+  cand = OverloadCand(def_id:, param_masks:, allow_ufcs:);
+  OverloadTable(by_name: tbl.by_name.set(sym, cur.push(cand)))
+}
+
+/// Returns `true` iff every argument carrier mask in [arg_masks] is a subset of [param_masks].
+cand_matches_args(param_masks: [int], arg_masks: [int]) -> bool = if param_masks.len != arg_masks.len {
+  false
+} else {
+  loop i {
+    while i < param_masks.len;
+    initial .ok = true;
+    pm = param_masks[i] else #outOfBounds -> 0;
+    am = arg_masks[i] else #outOfBounds -> 0;
+    valid = am > 0 && am <= 262143 && pm > 0 && pm <= 262143;
+    ok' = ok && valid && bitAnd(am, bitXor(262143, pm)) == 0;
+  }.ok
 };
 
-cand_matches_args(param_masks: [int], arg_masks: [int]) -> bool =
-    if param_masks.len != arg_masks.len {
-        false
-    } else {
-        loop i {
-            while i < param_masks.len;
-            initial ok = true;
-            local pm = param_masks[i] else #outOfBounds -> 0;
-            local am = arg_masks[i] else #outOfBounds -> 0;
-            local valid = am > 0 && am <= 262143 && pm > 0 && pm <= 262143;
-            ok' = ok && valid && bitAnd(am, bitXor(262143, pm)) == 0;
-        }.ok
-    };
-
+/// Result of direct or UFCS overload call resolution.
 type CallResolveRes = #resolved(int) | #ambiguous(int) | #noMatch;
 
-resolve_call_candidates(
-    cands: [OverloadCand],
-    arg_masks: [int],
-    require_ufcs: bool,
-) -> CallResolveRes = {
-    local sim = loop i {
-        while i < cands.len;
-        initial hits = 0;
-        initial last_def = -1;
-        local c = cands[i] else #outOfBounds -> OverloadCand(
-            def_id: -1,
-            param_masks: [],
-            allow_ufcs: false,
-        );
-        local eligible = (!require_ufcs || c.allow_ufcs) && cand_matches_args(c.param_masks, arg_masks);
-        hits' = if eligible { hits + 1 } else { hits };
-        last_def' = if eligible { c.def_id } else { last_def };
-    };
-    if sim.hits == 1 {
-        #resolved(sim.last_def)
-    } else if sim.hits > 1 {
-        #ambiguous(sim.hits)
-    } else {
-        #noMatch
-    }
-};
+/// Selects the unique matching candidate from [cands] for [arg_masks], failing closed on ambiguity.
+resolve_call_candidates(cands: [OverloadCand], arg_masks: [int], require_ufcs: bool) -> CallResolveRes {
+  sim = loop i {
+    while i < cands.len;
+    initial .hits = 0;
+    initial .last_def = -1;
+    c = cands[i] else #outOfBounds -> OverloadCand(def_id: -1, param_masks: [], allow_ufcs: false);
+    eligible = (!require_ufcs || c.allow_ufcs) && cand_matches_args(c.param_masks, arg_masks);
+    hits' = if eligible { hits + 1 } else { hits };
+    last_def' = if eligible { c.def_id } else { last_def };
+  };
+  if sim.hits == 1 { #resolved(sim.last_def) } else if sim.hits > 1 { #ambiguous(sim.hits) } else { #noMatch }
+}
 
-resolve_direct_call(tbl: OverloadTable, sym: int, arg_masks: [int]) -> CallResolveRes = {
-    local empty_cands: [OverloadCand] = [];
-    resolve_call_candidates(tbl.by_name[sym] else #notFound -> empty_cands, arg_masks, false)
-};
+/// Resolves a direct call `sym(args...)` in [tbl] against argument carrier masks [arg_masks].
+resolve_direct_call(tbl: OverloadTable, sym: int, arg_masks: [int]) -> CallResolveRes {
+  empty_cands: [OverloadCand] = [];
+  resolve_call_candidates(tbl.by_name[sym] else #notFound -> empty_cands, arg_masks, false)
+}
 
-resolve_ufcs_call(
-    tbl: OverloadTable,
-    method_sym: int,
-    recv_mask: int,
-    arg_masks: [int],
-) -> CallResolveRes = {
-    local empty_cands: [OverloadCand] = [];
-    resolve_call_candidates(
-        tbl.by_name[method_sym] else #notFound -> empty_cands,
-        [recv_mask] ++ arg_masks,
-        true,
-    )
-};
+/// Resolves a UFCS method call `recv.method_sym(args...)` in [tbl] with receiver mask [recv_mask].
+resolve_ufcs_call(tbl: OverloadTable, method_sym: int, recv_mask: int, arg_masks: [int]) -> CallResolveRes {
+  empty_cands: [OverloadCand] = [];
+  resolve_call_candidates(
+    tbl.by_name[method_sym] else #notFound -> empty_cands,
+    [recv_mask] ++ arg_masks,
+    true,
+  )
+}
 
-check_overload_disjoint(a_masks: [int], b_masks: [int]) -> bool =
-    if a_masks.len != b_masks.len {
-        true
-    } else {
-        loop i {
-            while i < a_masks.len;
-            initial sep = false;
-            local am = a_masks[i] else #outOfBounds -> 0;
-            local bm = b_masks[i] else #outOfBounds -> 0;
-            sep' = sep || bitAnd(am, bm) == 0;
-        }.sep
-    };
+/// Returns `true` iff two overload signatures [a_masks] and [b_masks] are pairwise disjoint.
+check_overload_disjoint(a_masks: [int], b_masks: [int]) -> bool = if a_masks.len != b_masks.len {
+  true
+} else {
+  loop i {
+    while i < a_masks.len;
+    initial .sep = false;
+    am = a_masks[i] else #outOfBounds -> 0;
+    bm = b_masks[i] else #outOfBounds -> 0;
+    sep' = sep || bitAnd(am, bm) == 0;
+  }.sep
+};

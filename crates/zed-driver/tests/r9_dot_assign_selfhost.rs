@@ -19,12 +19,12 @@ mod helpers;
 use helpers::{
     BOOTSTRAP_FMT_FILE, COMPILER_DA_FILES, STANDALONE_DA_FILE, TestRes, alloc_byte_vec,
     assert_4way_and_elf, call_jit_ints, call_jit_string, compile_checked_unit, compile_unit_jit,
-    link_dot_assign_src, read_rel, repo_root, strip_main, verify_exec_trace_order_proved,
-    verify_zed_file_hygiene,
+    detect_external_mode, dot_assign_pkg, link_dot_assign_src, read_rel, repo_root, strip_main,
+    verify_exec_trace_order_proved, verify_zed_file_hygiene,
 };
 use zed_check::{CheckConfig, check_module_source_with_config};
 use zed_codegen::JitModule;
-use zed_driver::{CompiledUnit, DiagFormat, PackageConfig, compile_workspace_file};
+use zed_driver::{CompiledUnit, DiagFormat, compile_workspace_file};
 use zed_intern::Interner;
 use zed_resolve::parse_manifest;
 use zed_rt::{OwnedWord, RtContext};
@@ -63,20 +63,20 @@ impl SelfhostJit {
         let driver = format!(
             "{linked}\n\n\
              probe_check(src: [int], deny: int) -> [int] = {{\n\
-                 local r = da_compile_and_check(src, deny != 0);\n\
-                 local out: [int] = [\n\
+                 r = da_compile_and_check(src, deny != 0);\n\
+                 out: [int] = [\n\
                      r.error_count, r.warn_count, r.root_shape, r.root_ty_mask, r.exposed_count,\n\
                  ];\n\
                  loop i {{\n\
-                     initial o = out;\n\
+                     initial .o = out;\n\
                      while i < r.diags.len;\n\
                      o' = o.push(r.diags[i] else #outOfBounds -> -1);\n\
                  }}.o\n\
              }};\n\
              probe_fmt_out(src: [int]) -> [int] = da_format_source(src).out;\n\
              probe_fmt_meta(src: [int]) -> [int] = {{\n\
-                 local r1 = da_format_source(src);\n\
-                 local r2 = da_format_source(r1.out);\n\
+                 r1 = da_format_source(src);\n\
+                 r2 = da_format_source(r1.out);\n\
                  [r1.status, r1.changed, r2.status, r2.changed]\n\
              }};\n\
              main() -> int = da_self_check();\n"
@@ -127,7 +127,7 @@ fn selfhost_dot_assign_hygiene_manifest_uniform_check_and_trace_order() -> TestR
     );
 
     for rel in COMPILER_DA_FILES {
-        let cw = compile_workspace_file(&repo_root().join(rel), PackageConfig::default())?;
+        let cw = compile_workspace_file(&repo_root().join(rel), dot_assign_pkg())?;
         assert!(
             !cw.has_errors() && cw.diagnostics.warning_count() == 0,
             "{rel} workspace errors/warnings:\n{}",
@@ -140,12 +140,16 @@ fn selfhost_dot_assign_hygiene_manifest_uniform_check_and_trace_order() -> TestR
         (BOOTSTRAP_FMT_FILE, "0"),
     ] {
         let src = read_rel(rel)?;
+        let mode = detect_external_mode(&src);
         let mut interner = Interner::new();
         let (pc, rc, tc) = check_module_source_with_config(
             FileId(0),
             &src,
             &mut interner,
-            CheckConfig::UNIFORM_BLOCKS,
+            CheckConfig {
+                dot_assign: mode == SyntaxMode::DotAssign,
+                ..CheckConfig::UNIFORM_BLOCKS
+            },
         );
         assert!(
             pc.errors.is_empty() && rc.errors.is_empty() && tc.diags.is_empty(),
@@ -199,16 +203,22 @@ fn rust_vs_zed_syntax_and_canonical_formatter_byte_parity() -> TestRes {
     }
 
     // Verify `zed/bootstrap_full/compiler/format.zed` punning `pl: pl -> pl:` + idempotence.
+    let bf_raw = read_rel(BOOTSTRAP_FMT_FILE)?;
+    let lp = if detect_external_mode(&bf_raw) == SyntaxMode::DotAssign {
+        ""
+    } else {
+        "local "
+    };
     let bf_src = format!(
         "{}\n\n\
          probe_bf_out(src: Vec(int)) -> Vec(int) = fmt_format_canonical(src).out;\n\
          probe_bf_meta(src: Vec(int)) -> Vec(int) = {{\n\
-             local r1 = fmt_format_canonical(src);\n\
-             local r2 = fmt_format_canonical(r1.out);\n\
+             {lp}r1 = fmt_format_canonical(src);\n\
+             {lp}r2 = fmt_format_canonical(r1.out);\n\
              [r1.status, r1.changed, r2.status, r2.changed]\n\
          }};\n\
          main() -> int = 0;\n",
-        strip_main(&read_rel(BOOTSTRAP_FMT_FILE)?)
+        strip_main(&bf_raw)
     );
     let bf_unit = compile_checked_unit("bootstrap_fmt_pun", &bf_src)?;
     let bf_jit = compile_unit_jit(&bf_unit)?;
@@ -429,16 +439,22 @@ fn selfhost_four_way_differential_parity_and_under_1mb_stripped_elf() -> TestRes
     let bs_src = read_rel(STANDALONE_DA_FILE)?;
     assert_4way_and_elf("dot_assign_bs_self_check", &bs_src, "int:1")?;
 
+    let bf_raw = read_rel(BOOTSTRAP_FMT_FILE)?;
+    let lp = if detect_external_mode(&bf_raw) == SyntaxMode::DotAssign {
+        ""
+    } else {
+        "local "
+    };
     let bf_pun_src = format!(
         "{}\n\nmain() -> int = {{\n  \
-           local s = [102, 40, 97, 58, 32, 105, 110, 116, 41, 32, 45, 62, 32, 105, 110, 116, \
+           {lp}s = [102, 40, 97, 58, 32, 105, 110, 116, 41, 32, 45, 62, 32, 105, 110, 116, \
                       32, 61, 32, 103, 40, 97, 58, 32, 97, 41, 59];\n  \
-           local r1 = fmt_format_canonical(s);\n  \
-           local r2 = fmt_format_canonical(r1.out);\n  \
+           {lp}r1 = fmt_format_canonical(s);\n  \
+           {lp}r2 = fmt_format_canonical(r1.out);\n  \
            if r1.status == 0 && r1.changed == 1 && r2.status == 0 && r2.changed == 0 {{ 1 }} \
            else {{ 0 }}\n\
          }};\n",
-        strip_main(&read_rel(BOOTSTRAP_FMT_FILE)?)
+        strip_main(&bf_raw)
     );
     assert_4way_and_elf("dot_assign_bs_fmt_pun_4way", &bf_pun_src, "int:1")?;
 
@@ -531,16 +547,22 @@ fn selfhost_round2_nested_loop_for_mut_and_syntax_regressions() -> TestRes {
 
 #[test]
 fn selfhost_round2_bootstrap_mirror_regressions() -> TestRes {
+    let bs_raw = read_rel(STANDALONE_DA_FILE)?;
+    let (lp, dot) = if detect_external_mode(&bs_raw) == SyntaxMode::DotAssign {
+        ("", ".")
+    } else {
+        ("local ", "")
+    };
     let bs_drv = format!(
         "{}\n\n\
          probe_bs_verify(src: [int]) -> [int] = {{\n  \
-           local s = bs_da_verify_source(src, false);\n  \
-           loop i {{ initial o = [s.error_count, s.warn_count]; while i < s.diags.len; \
+           {lp}s = bs_da_verify_source(src, false);\n  \
+           loop i {{ initial {dot}o = [s.error_count, s.warn_count]; while i < s.diags.len; \
                      o' = o.push(s.diags[i] else #outOfBounds -> 0); }}.o\n\
          }};\n\
          probe_bs_pun(src: [int]) -> [int] = bs_da_pun_named_args(src).out;\n\
          main() -> int = 0;\n",
-        strip_main(&read_rel(STANDALONE_DA_FILE)?)
+        strip_main(&bs_raw)
     );
     let unit = compile_checked_unit("bs_da_regress", &bs_drv)?;
     let jit = compile_unit_jit(&unit)?;

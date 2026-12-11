@@ -1,122 +1,162 @@
-// Top-level module and function-declaration parser facade for the self-hosted
-// dot-assign compiler (`zed/compiler/dot_assign/syntax.zed`).
+//! Top-level module and function-declaration parser facade for the self-hosted dot-assign compiler
+//! (`zed/compiler/dot_assign/syntax.zed`).
 
 import dot_assign.model.{
-    DaAst, DaToks, da_append, da_ast_new, da_ast_push_diag, da_ast_push_node,
-    da_diag_syntax, da_diag_top_level_dot, da_gi, da_nd_decl_bind, da_nd_decl_fn,
-    da_nd_decl_struct, da_nd_stmt_bind, da_tk_colon, da_tk_comma, da_tk_dot,
-    da_tk_eof, da_tk_eq, da_tk_ident, da_tk_kw_local, da_tk_kw_struct,
-    da_tk_lparen, da_tk_rarrow, da_tk_rparen, da_tk_semi,
+  DaAst,
+  DaToks,
+  da_append,
+  da_ast_new,
+  da_ast_push_diag,
+  da_ast_push_node,
+  da_diag_syntax,
+  da_diag_top_level_dot,
+  da_gi,
+  da_nd_decl_bind,
+  da_nd_decl_fn,
+  da_nd_decl_struct,
+  da_nd_stmt_bind,
+  da_tk_colon,
+  da_tk_comma,
+  da_tk_dot,
+  da_tk_eof,
+  da_tk_eq,
+  da_tk_ident,
+  da_tk_kw_local,
+  da_tk_kw_struct,
+  da_tk_lparen,
+  da_tk_rarrow,
+  da_tk_rparen,
+  da_tk_semi,
 };
+
 import dot_assign.lex.{
-    da_build_delim_map, da_lex, da_looks_like_ack_push, da_looks_like_indexed_def,
-    da_looks_like_plain_bind, da_looks_like_rec_destruct, da_looks_like_tuple_destruct,
+  da_build_delim_map,
+  da_lex,
+  da_looks_like_ack_push,
+  da_looks_like_indexed_def,
+  da_looks_like_plain_bind,
+  da_looks_like_rec_destruct,
+  da_looks_like_tuple_destruct,
 };
+
 import dot_assign.syntax_lhs.{
-    TypeSkipRes, lhs_end, lhs_intern, lhs_kind, lhs_parse_plain, lhs_parse_rec,
-    lhs_parse_tuple, lhs_skip_type, lhs_start,
+  TypeSkipRes,
+  lhs_end,
+  lhs_intern,
+  lhs_kind,
+  lhs_parse_plain,
+  lhs_parse_rec,
+  lhs_parse_tuple,
+  lhs_skip_type,
+  lhs_start,
 };
+
 import dot_assign.syntax_core.{
-    ParseRes, sc_finish_bind, sc_parse_block, sc_parse_expr, sc_parse_indexed, sc_parse_push,
+  ParseRes,
+  sc_finish_bind,
+  sc_parse_block,
+  sc_parse_expr,
+  sc_parse_indexed,
+  sc_parse_push,
 };
 
-local p_parse_fn(
-    src: [int], t: DaToks, dm: [int], ast: DaAst, pos: int, is_loc: bool, s0: int,
-) -> ParseRes = {
-    local nit = lhs_intern(src, t, ast, pos);
-    local plp = loop step {
-        initial p = pos + 2; initial a0 = nit.ast;
-        initial pd: [int] = []; initial pc = 0; initial done = false;
-        while step < t.kinds.len && !done;
-        local k = lhs_kind(t, p);
-        if k == da_tk_rparen() || k == da_tk_eof() {
-            p' = if k == da_tk_rparen() { p + 1 } else { p };
-            a0' = a0; pd' = pd; pc' = pc; done' = true;
-        } else {
-            local pit = lhs_intern(src, t, a0, p);
-            local tr = if lhs_kind(t, p + 1) == da_tk_colon() {
-                lhs_skip_type(t, dm, p + 2)
-            } else { TypeSkipRes(pos: p + 1, ts: 0, te: 0) };
-            local sep = lhs_kind(t, tr.pos) == da_tk_comma();
-            p' = if sep { tr.pos + 1 } else { tr.pos };
-            a0' = pit.ast; pd' = pd.push(pit.id).push(tr.ts).push(tr.te);
-            pc' = pc + 1; done' = false;
-        };
+/// Parses a top-level function declaration starting at token [pos] with visibility [is_loc].
+local p_parse_fn(src: [int], t: DaToks, dm: [int], ast: DaAst, pos: int, is_loc: bool, s0: int) -> ParseRes {
+  nit = lhs_intern(src, t, ast, pos);
+  plp = loop step {
+    initial .p = pos + 2;
+    initial .a0 = nit.ast;
+    initial .pd: [int] = [];
+    initial .pc = 0;
+    initial .done = false;
+    while step < t.kinds.len && !done;
+    k = lhs_kind(t, p);
+    if k == da_tk_rparen() || k == da_tk_eof() {
+      p' = if k == da_tk_rparen() { p + 1 } else { p };
+      done' = true;
+    } else {
+      pit = lhs_intern(src, t, a0, p);
+      tr = if lhs_kind(t, p + 1) == da_tk_colon() { lhs_skip_type(t, dm, p + 2) } else {
+        TypeSkipRes(pos: p + 1, ts: 0, te: 0)
+      };
+      sep = lhs_kind(t, tr.pos) == da_tk_comma();
+      p' = if sep { tr.pos + 1 } else { tr.pos };
+      a0' = pit.ast;
+      pd' = pd.push(pit.id).push(tr.ts).push(tr.te);
+      pc' = pc + 1;
+      done' = false;
     };
-    local hr = lhs_kind(t, plp.p) == da_tk_rarrow();
-    local rtr = if hr { lhs_skip_type(t, dm, plp.p + 1) }
-        else { TypeSkipRes(pos: plp.p, ts: 0, te: 0) };
-    local heq = lhs_kind(t, rtr.pos) == da_tk_eq();
-    local body = if heq { sc_parse_expr(src, t, dm, plp.a0, rtr.pos + 1, 0, false) }
-        else { sc_parse_block(src, t, dm, plp.a0, rtr.pos, false) };
-    local pe = if lhs_kind(t, body.pos) == da_tk_semi() { body.pos + 1 } else { body.pos };
-    local ist = body.ast.items.len;
-    local its = da_append(body.ast.items, plp.pd).push(rtr.ts).push(rtr.te);
-    local a1 = body.ast with { items = its };
-    local fl = (if is_loc { 1 } else { 0 }) + (if hr { 2 } else { 0 }) + (if !heq { 4 } else { 0 });
-    local r = da_ast_push_node(
-        a1, da_nd_decl_fn(), fl, nit.id, ist, plp.pc, body.node, s0, lhs_end(t, pe - 1),
-    );
-    ParseRes(ast: r.ast, pos: pe, node: r.id)
-};
+  };
+  hr = lhs_kind(t, plp.p) == da_tk_rarrow();
+  rtr = if hr { lhs_skip_type(t, dm, plp.p + 1) } else { TypeSkipRes(pos: plp.p, ts: 0, te: 0) };
+  heq = lhs_kind(t, rtr.pos) == da_tk_eq();
+  body = if heq { sc_parse_expr(src, t, dm, plp.a0, rtr.pos + 1, 0, false) } else {
+    sc_parse_block(src, t, dm, plp.a0, rtr.pos, false)
+  };
+  pe = if lhs_kind(t, body.pos) == da_tk_semi() { body.pos + 1 } else { body.pos };
+  ist = body.ast.items.len;
+  its = da_append(body.ast.items, plp.pd).push(rtr.ts).push(rtr.te);
+  a1 = body.ast with { items = its };
+  fl = if is_loc { 1 } else { 0 } + if hr { 2 } else { 0 } + if !heq { 4 } else { 0 };
+  r = da_ast_push_node(a1, da_nd_decl_fn(), fl, nit.id, ist, plp.pc, body.node, s0, lhs_end(t, pe - 1));
+  ParseRes(ast: r.ast, pos: pe, node: r.id)
+}
 
-local push_top_bind(ast: DaAst, lf: int, node: int, s0: int, e1: int) -> DaAst = {
-    local dr = da_ast_push_node(ast, da_nd_decl_bind(), lf, node, -1, -1, -1, s0, e1);
-    dr.ast with { decls = dr.ast.decls.push(dr.id) }
-};
+/// Wraps top-level binding [node] into a module declaration node appended to [ast].
+local push_top_bind(ast: DaAst, lf: int, node: int, s0: int, e1: int) -> DaAst {
+  dr = da_ast_push_node(ast, da_nd_decl_bind(), lf, node, -1, -1, -1, s0, e1);
+  dr.ast with { decls = dr.ast.decls.push(dr.id) }
+}
 
 /// Parses a complete `DotAssign` module from byte vector `src` into a flat `DaAst`.
-da_parse_module(src: [int]) -> DaAst = {
-    local t = da_lex(src);
-    local dm = da_build_delim_map(t);
-    local init_ast = if t.err_count > 0 {
-        da_ast_push_diag(da_ast_new(), da_diag_syntax(), 0)
-    } else { da_ast_new() };
-    loop step {
-        initial p = 0; initial ast = init_ast;
-        while step < t.kinds.len && lhs_kind(t, p) != da_tk_eof();
-        local s0 = lhs_start(t, p);
-        local is_loc = lhs_kind(t, p) == da_tk_kw_local();
-        local p1 = if is_loc { p + 1 } else { p };
-        local tdot = lhs_kind(t, p1) == da_tk_dot();
-        local a0 = if tdot {
-            da_ast_push_diag(ast, da_diag_top_level_dot(), lhs_start(t, p1))
-        } else { ast };
-        local p2 = if tdot { p1 + 1 } else { p1 };
-        local lf = if is_loc { 1 } else { 0 };
-        if lhs_kind(t, p2) == da_tk_kw_struct() {
-            local cl = da_gi(dm, p2 + 2, p2 + 2);
-            local nit = lhs_intern(src, t, a0, p2 + 1);
-            local dr = da_ast_push_node(
-                nit.ast, da_nd_decl_struct(), lf, nit.id, p2 + 2, cl, -1, s0, lhs_end(t, cl),
-            );
-            p' = cl + 1; ast' = dr.ast with { decls = dr.ast.decls.push(dr.id) };
-        } else if lhs_kind(t, p2) == da_tk_ident() && lhs_kind(t, p2 + 1) == da_tk_lparen() {
-            local fr = p_parse_fn(src, t, dm, a0, p2, is_loc, s0);
-            p' = fr.pos; ast' = fr.ast with { decls = fr.ast.decls.push(fr.node) };
-        } else if da_looks_like_tuple_destruct(t, dm, p2) {
-            local tb = sc_finish_bind(
-                src, t, dm, lhs_parse_tuple(src, t, a0, p2, true), da_nd_stmt_bind(),
-            );
-            p' = tb.pos; ast' = push_top_bind(tb.ast, lf, tb.node, s0, lhs_end(t, tb.pos - 1));
-        } else if da_looks_like_rec_destruct(t, dm, p2) {
-            local rb = sc_finish_bind(
-                src, t, dm, lhs_parse_rec(src, t, a0, p2, true), da_nd_stmt_bind(),
-            );
-            p' = rb.pos; ast' = push_top_bind(rb.ast, lf, rb.node, s0, lhs_end(t, rb.pos - 1));
-        } else if da_looks_like_ack_push(t, dm, p2) {
-            local ps = sc_parse_push(src, t, dm, a0, p2, true);
-            p' = ps.pos; ast' = push_top_bind(ps.ast, lf, ps.node, s0, lhs_end(t, ps.pos - 1));
-        } else if da_looks_like_indexed_def(t, dm, p2) {
-            local ix = sc_parse_indexed(src, t, dm, a0, p2);
-            p' = ix.pos; ast' = push_top_bind(ix.ast, lf, ix.node, s0, lhs_end(t, ix.pos - 1));
-        } else if da_looks_like_plain_bind(t, dm, p2) {
-            local pb = sc_finish_bind(
-                src, t, dm, lhs_parse_plain(src, t, a0, p2, true), da_nd_stmt_bind(),
-            );
-            p' = pb.pos; ast' = push_top_bind(pb.ast, lf, pb.node, s0, lhs_end(t, pb.pos - 1));
-        } else {
-            p' = p2 + 1; ast' = da_ast_push_diag(a0, da_diag_syntax(), lhs_start(t, p2));
-        };
-    }.ast
-};
+da_parse_module(src: [int]) -> DaAst {
+  t = da_lex(src);
+  dm = da_build_delim_map(t);
+  init_ast = if t.err_count > 0 { da_ast_push_diag(da_ast_new(), da_diag_syntax(), 0) } else { da_ast_new() };
+  loop step {
+    initial .p = 0;
+    initial .ast = init_ast;
+    while step < t.kinds.len && lhs_kind(t, p) != da_tk_eof();
+    s0 = lhs_start(t, p);
+    is_loc = lhs_kind(t, p) == da_tk_kw_local();
+    p1 = if is_loc { p + 1 } else { p };
+    tdot = lhs_kind(t, p1) == da_tk_dot();
+    a0 = if tdot { da_ast_push_diag(ast, da_diag_top_level_dot(), lhs_start(t, p1)) } else { ast };
+    p2 = if tdot { p1 + 1 } else { p1 };
+    lf = if is_loc { 1 } else { 0 };
+    if lhs_kind(t, p2) == da_tk_kw_struct() {
+      cl = da_gi(dm, p2 + 2, p2 + 2);
+      nit = lhs_intern(src, t, a0, p2 + 1);
+      dr = da_ast_push_node(nit.ast, da_nd_decl_struct(), lf, nit.id, p2 + 2, cl, -1, s0, lhs_end(t, cl));
+      p' = cl + 1;
+      ast' = dr.ast with { decls = dr.ast.decls.push(dr.id) };
+    } else if lhs_kind(t, p2) == da_tk_ident() && lhs_kind(t, p2 + 1) == da_tk_lparen() {
+      fr = p_parse_fn(src, t, dm, a0, p2, is_loc, s0);
+      p' = fr.pos;
+      ast' = fr.ast with { decls = fr.ast.decls.push(fr.node) };
+    } else if da_looks_like_tuple_destruct(t, dm, p2) {
+      tb = sc_finish_bind(src, t, dm, lhs_parse_tuple(src, t, a0, p2, true), da_nd_stmt_bind());
+      p' = tb.pos;
+      ast' = push_top_bind(tb.ast, lf, tb.node, s0, lhs_end(t, tb.pos - 1));
+    } else if da_looks_like_rec_destruct(t, dm, p2) {
+      rb = sc_finish_bind(src, t, dm, lhs_parse_rec(src, t, a0, p2, true), da_nd_stmt_bind());
+      p' = rb.pos;
+      ast' = push_top_bind(rb.ast, lf, rb.node, s0, lhs_end(t, rb.pos - 1));
+    } else if da_looks_like_ack_push(t, dm, p2) {
+      ps = sc_parse_push(src, t, dm, a0, p2, true);
+      p' = ps.pos;
+      ast' = push_top_bind(ps.ast, lf, ps.node, s0, lhs_end(t, ps.pos - 1));
+    } else if da_looks_like_indexed_def(t, dm, p2) {
+      ix = sc_parse_indexed(src, t, dm, a0, p2);
+      p' = ix.pos;
+      ast' = push_top_bind(ix.ast, lf, ix.node, s0, lhs_end(t, ix.pos - 1));
+    } else if da_looks_like_plain_bind(t, dm, p2) {
+      pb = sc_finish_bind(src, t, dm, lhs_parse_plain(src, t, a0, p2, true), da_nd_stmt_bind());
+      p' = pb.pos;
+      ast' = push_top_bind(pb.ast, lf, pb.node, s0, lhs_end(t, pb.pos - 1));
+    } else {
+      p' = p2 + 1;
+      ast' = da_ast_push_diag(a0, da_diag_syntax(), lhs_start(t, p2));
+    };
+  }.ast
+}

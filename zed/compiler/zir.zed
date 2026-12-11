@@ -1,481 +1,417 @@
-// Self-hosted Layer-1 Zed ZIR module: canonical RVSDG ZirModule, Region, Node,
-// alpha-invariant structural hashing, O(V + E) structural validator, and
-// Perceus RC liveness / borrow / insert / reuse / balance verifier
-// (`zed/compiler/zir.zed`), bound onto external `libzed.core.ds`.
+//! Self-hosted Layer-1 Zed ZIR module (`zed/compiler/zir.zed`): canonical RVSDG `ZirModule`, `ZirRegion`,
+//! `ZirNode`, alpha-invariant structural hashing, `O(V + E)` structural validator, and Perceus RC liveness,
+//! borrow, insert, reuse, and conservation verifier, bound onto external `libzed.core.ds`.
 
 import libzed.core.ds as lds;
 
-// --- ZIR node kinds ---
+// --- ZIR node kinds, value representation classes, and validation error codes ---
+/// Node kind constant: integer constant (`1`).
 zir_const() -> int = 1;
+/// Node kind constant: region parameter (`2`).
 zir_param() -> int = 2;
+/// Node kind constant: integer addition (`3`).
 zir_add() -> int = 3;
+/// Node kind constant: integer subtraction (`4`).
 zir_sub() -> int = 4;
+/// Node kind constant: integer multiplication (`5`).
 zir_mul() -> int = 5;
+/// Node kind constant: heap allocation (`6`).
 zir_alloc() -> int = 6;
+/// Node kind constant: borrowed use (`7`).
 zir_use_borrow() -> int = 7;
+/// Node kind constant: consuming use (`8`).
 zir_use_consume() -> int = 8;
+/// Node kind constant: region return (`9`).
 zir_ret() -> int = 9;
-
-// --- Value representation classes ---
+/// Value representation class: unboxed scalar (`0`).
 repr_scalar() -> int = 0;
+/// Value representation class: RC-managed heap object (`1`).
 repr_heap() -> int = 1;
-
-// --- Validation error codes ---
+/// Validation code: OK (`0`).
 zerr_ok() -> int = 0;
+/// Validation code: invalid region `[node_start, node_end)` span (`1`).
 zerr_bad_region_span() -> int = 1;
+/// Validation code: node or operand crosses region boundary (`2`).
 zerr_region_mismatch() -> int = 2;
+/// Validation code: operand node index out of bounds (`3`).
 zerr_operand_oob() -> int = 3;
+/// Validation code: non-topological backward/cyclic operand reference (`4`).
 zerr_non_topological_ref() -> int = 4;
+/// Validation code: region result node outside region span (`5`).
 zerr_bad_result() -> int = 5;
+/// Validation code: unrecognized node kind tag (`6`).
 zerr_bad_kind() -> int = 6;
+/// Validation code: unrecognized representation class (`7`).
 zerr_bad_repr() -> int = 7;
 
-struct ZirNode {
-    region: int,
-    kind: int,
-    imm: int,
-    in0: int,
-    in1: int,
-    repr: int,
-}
-
-struct ZirRegion {
-    param_count: int,
-    node_start: int,
-    node_end: int,
-    result_node: int,
-}
-
-struct ZirModule {
-    regions: [ZirRegion],
-    nodes: [ZirNode],
-}
-
-struct ZirValidation {
-    ok: bool,
-    error_code: int,
-    bad_node: int,
-    node_count: int,
-}
-
+/// Single RVSDG ZIR node inside a flat [`ZirModule`] arena.
+struct ZirNode { region: int, kind: int, imm: int, in0: int, in1: int, repr: int }
+/// Contiguous slice of [`ZirNode`] entries forming one RVSDG region.
+struct ZirRegion { param_count: int, node_start: int, node_end: int, result_node: int }
+/// Complete flat-arena ZIR module containing regions and nodes.
+struct ZirModule { regions: [ZirRegion], nodes: [ZirNode] }
+/// Structural validation verdict returned by [`validate_zir`].
+struct ZirValidation { ok: bool, error_code: int, bad_node: int, node_count: int }
+/// Perceus RC planning and balance verification summary returned by [`plan_and_verify_rc`].
 struct RcPlanReport {
-    valid: bool,
-    dup_count: int,
-    drop_count: int,
-    reuse_count: int,
-    borrowed_params: int,
-    owned_params: int,
-    balance_ok: bool,
-    live_at_exit: int,
+  valid: bool, dup_count: int, drop_count: int, reuse_count: int,
+  borrowed_params: int, owned_params: int, balance_ok: bool, live_at_exit: int,
 }
 
+/// Constructs an empty [`ZirModule`].
 zir_empty() -> ZirModule = {
-    local rs: [ZirRegion] = [];
-    local ns: [ZirNode] = [];
-    ZirModule(regions: rs, nodes: ns)
+  rs: [ZirRegion] = [];
+  ns: [ZirNode] = [];
+  ZirModule(regions: rs, nodes: ns)
 };
 
+/// Returns `nodes[idx]` or a sentinel invalid [`ZirNode`] on `#outOfBounds`.
 znode_at(nodes: [ZirNode], idx: int) -> ZirNode =
-    nodes[idx] else #outOfBounds -> ZirNode(region: -1, kind: 0, imm: 0, in0: -1, in1: -1, repr: 0);
+  nodes[idx] else #outOfBounds -> ZirNode(region: -1, kind: 0, imm: 0, in0: -1, in1: -1, repr: 0);
 
+/// Returns `regions[idx]` or a sentinel empty [`ZirRegion`] on `#outOfBounds`.
 zreg_at(regions: [ZirRegion], idx: int) -> ZirRegion =
-    regions[idx] else #outOfBounds -> ZirRegion(param_count: 0, node_start: 0, node_end: 0, result_node: -1);
+  regions[idx] else #outOfBounds -> ZirRegion(param_count: 0, node_start: 0, node_end: 0, result_node: -1);
 
 // --- 1. Strictly Iterative O(V + E) Structural Validator ---
+/// Validates that operand [op_id] is absent (`-1`) or a topological intra-region node in [owner_reg].
 check_operand(op_id: int, owner_reg: int, reg_start: int, cur_idx: int, nodes: [ZirNode]) -> int =
-    if op_id == -1 {
-        zerr_ok()
-    } else if op_id < 0 || op_id >= nodes.len {
-        zerr_operand_oob()
-    } else if op_id < reg_start {
-        zerr_region_mismatch()
-    } else if op_id >= cur_idx {
-        zerr_non_topological_ref()
-    } else if znode_at(nodes, op_id).region != owner_reg {
-        zerr_region_mismatch()
-    } else {
-        zerr_ok()
-    };
+  if op_id == -1 { zerr_ok() }
+  else if op_id < 0 || op_id >= nodes.len { zerr_operand_oob() }
+  else if op_id < reg_start { zerr_region_mismatch() }
+  else if op_id >= cur_idx { zerr_non_topological_ref() }
+  else if znode_at(nodes, op_id).region != owner_reg { zerr_region_mismatch() }
+  else { zerr_ok() };
 
-validate_nodes_in_region(nodes: [ZirNode], reg_id: int, reg_start: int, idx: int, end_idx: int) -> ZirValidation =
-    if idx >= end_idx {
-        ZirValidation(ok: true, error_code: zerr_ok(), bad_node: -1, node_count: nodes.len)
+/// Tail-recursively validates all nodes in `[idx, end_idx)` of region [reg_id].
+validate_nodes_in_region(
+  nodes: [ZirNode], reg_id: int, reg_start: int, idx: int, end_idx: int,
+) -> ZirValidation =
+  if idx >= end_idx { ZirValidation(ok: true, error_code: zerr_ok(), bad_node: -1, node_count: nodes.len) }
+  else {
+    nd = znode_at(nodes, idx);
+    if nd.kind < zir_const() || nd.kind > zir_ret() {
+      ZirValidation(ok: false, error_code: zerr_bad_kind(), bad_node: idx, node_count: nodes.len)
+    } else if nd.repr != repr_scalar() && nd.repr != repr_heap() {
+      ZirValidation(ok: false, error_code: zerr_bad_repr(), bad_node: idx, node_count: nodes.len)
+    } else if nd.region != reg_id {
+      ZirValidation(ok: false, error_code: zerr_region_mismatch(), bad_node: idx, node_count: nodes.len)
     } else {
-        local nd = znode_at(nodes, idx);
-        if nd.kind < zir_const() || nd.kind > zir_ret() {
-            ZirValidation(ok: false, error_code: zerr_bad_kind(), bad_node: idx, node_count: nodes.len)
-        } else if nd.repr != repr_scalar() && nd.repr != repr_heap() {
-            ZirValidation(ok: false, error_code: zerr_bad_repr(), bad_node: idx, node_count: nodes.len)
-        } else if nd.region != reg_id {
-            ZirValidation(ok: false, error_code: zerr_region_mismatch(), bad_node: idx, node_count: nodes.len)
-        } else {
-            local e0 = check_operand(nd.in0, reg_id, reg_start, idx, nodes);
-            if e0 != zerr_ok() {
-                ZirValidation(ok: false, error_code: e0, bad_node: idx, node_count: nodes.len)
-            } else {
-                local e1 = check_operand(nd.in1, reg_id, reg_start, idx, nodes);
-                if e1 != zerr_ok() {
-                    ZirValidation(ok: false, error_code: e1, bad_node: idx, node_count: nodes.len)
-                } else {
-                    validate_nodes_in_region(nodes, reg_id, reg_start, idx + 1, end_idx)
-                }
-            }
-        }
-    };
+      e0 = check_operand(nd.in0, reg_id, reg_start, idx, nodes);
+      if e0 != zerr_ok() {
+        ZirValidation(ok: false, error_code: e0, bad_node: idx, node_count: nodes.len)
+      } else {
+        e1 = check_operand(nd.in1, reg_id, reg_start, idx, nodes);
+        if e1 != zerr_ok() {
+          ZirValidation(ok: false, error_code: e1, bad_node: idx, node_count: nodes.len)
+        } else { validate_nodes_in_region(nodes, reg_id, reg_start, idx + 1, end_idx) }
+      }
+    }
+  };
 
+/// Tail-recursively validates region spans, result handles, and contained nodes starting at [r_idx].
 validate_regions_loop(m: ZirModule, r_idx: int) -> ZirValidation =
-    if r_idx >= m.regions.len {
-        ZirValidation(ok: true, error_code: zerr_ok(), bad_node: -1, node_count: m.nodes.len)
+  if r_idx >= m.regions.len {
+    ZirValidation(ok: true, error_code: zerr_ok(), bad_node: -1, node_count: m.nodes.len)
+  } else {
+    reg = zreg_at(m.regions, r_idx);
+    if reg.node_start < 0 || reg.node_end < reg.node_start || reg.node_end > m.nodes.len {
+      ZirValidation(ok: false, error_code: zerr_bad_region_span(), bad_node: r_idx, node_count: m.nodes.len)
+    } else if reg.result_node < reg.node_start || reg.result_node >= reg.node_end {
+      ZirValidation(
+        ok: false, error_code: zerr_bad_result(), bad_node: reg.result_node, node_count: m.nodes.len,
+      )
     } else {
-        local reg = zreg_at(m.regions, r_idx);
-        if reg.node_start < 0 || reg.node_end < reg.node_start || reg.node_end > m.nodes.len {
-            ZirValidation(ok: false, error_code: zerr_bad_region_span(), bad_node: r_idx, node_count: m.nodes.len)
-        } else if reg.result_node < reg.node_start || reg.result_node >= reg.node_end {
-            ZirValidation(ok: false, error_code: zerr_bad_result(), bad_node: reg.result_node, node_count: m.nodes.len)
-        } else {
-            local nr = validate_nodes_in_region(m.nodes, r_idx, reg.node_start, reg.node_start, reg.node_end);
-            if !nr.ok {
-                nr
-            } else {
-                validate_regions_loop(m, r_idx + 1)
-            }
-        }
-    };
+      nr = validate_nodes_in_region(m.nodes, r_idx, reg.node_start, reg.node_start, reg.node_end);
+      if !nr.ok { nr } else { validate_regions_loop(m, r_idx + 1) }
+    }
+  };
 
+/// Runs full `O(V + E)` structural validation across all regions and nodes of [m].
 validate_zir(m: ZirModule) -> ZirValidation = validate_regions_loop(m, 0);
 
 // --- 2. Strictly Iterative O(V + E) Alpha-Invariant Structural Hasher ---
+/// Mixes running structural hash [acc] with integer token [x].
 mix_hash(acc: int, x: int) -> int = {
-    local m1 = bitXor(acc * 1315423911 + 2654435761, x + 1000003);
-    local m2 = bitXor(m1, shr(abs(m1), 13));
-    abs(m2) mod 1000000007
+  m1 = bitXor(acc * 1315423911 + 2654435761, x + 1000003);
+  m2 = bitXor(m1, shr(abs(m1), 13));
+  abs(m2) mod 1000000007
 };
 
+/// Pads or initializes an integer vector of length [n] filled with [val].
 init_int_vec(n: int, val: int, acc: [int]) -> [int] =
-    if acc.len == 0 {
-        lds.fill_ints(n, val)
-    } else if acc.len >= n {
-        acc
-    } else {
-        acc.concat(lds.fill_ints(n - acc.len, val))
-    };
+  if acc.len == 0 { lds.fill_ints(n, val) }
+  else if acc.len >= n { acc }
+  else { acc.concat(lds.fill_ints(n - acc.len, val)) };
 
-struct AlphaDfs {
-    rank: [int],
-    order: [int],
-}
+/// Canonical DFS visitation ranks and node order for one ZIR region.
+struct AlphaDfs { rank: [int], order: [int] }
 
-// Iterative DFS canonicalization from region result_node: allocates strictly O(|V_r|)
-// per-region rank storage indexed by `nid - base`, keeping multi-region hashing O(V + E).
-alpha_dfs_loop(nodes: [ZirNode], base: int, reg_end: int, stack: [int], rank: [int], order: [int], next_r: int) -> AlphaDfs =
-    if stack.len == 0 {
-        AlphaDfs(rank: rank, order: order)
-    } else {
-        match stack.pop() {
-            #empty -> AlphaDfs(rank: rank, order: order),
-            (rest, nid) -> if nid < base || nid >= reg_end {
-                alpha_dfs_loop(nodes, base, reg_end, rest, rank, order, next_r)
-            } else {
-                local slot = nid - base;
-                local cur_r = rank[slot] else #outOfBounds -> -1;
-                if cur_r >= 0 {
-                    alpha_dfs_loop(nodes, base, reg_end, rest, rank, order, next_r)
-                } else {
-                    local nd = znode_at(nodes, nid);
-                    local rank2 = rank.set(slot, next_r) else #outOfBounds -> rank;
-                    local order2 = order.push(nid);
-                    local st1 = if nd.in1 >= base { rest.push(nd.in1) } else { rest };
-                    local st2 = if nd.in0 >= base { st1.push(nd.in0) } else { st1 };
-                    alpha_dfs_loop(nodes, base, reg_end, st2, rank2, order2, next_r + 1)
-                }
-            },
+/// Runs iterative `O(|V_r|)` DFS from a region's result node to assign alpha-invariant canonical ranks.
+alpha_dfs_loop(
+  nodes: [ZirNode], base: int, reg_end: int, stack: [int], rank: [int], order: [int], next_r: int,
+) -> AlphaDfs =
+  if stack.len == 0 { AlphaDfs(rank:, order:) } else {
+    match stack.pop() {
+      #empty -> AlphaDfs(rank:, order:),
+      (rest, nid) -> if nid < base || nid >= reg_end {
+        alpha_dfs_loop(nodes, base, reg_end, rest, rank, order, next_r)
+      } else {
+        slot = nid - base;
+        cur_r = rank[slot] else #outOfBounds -> -1;
+        if cur_r >= 0 { alpha_dfs_loop(nodes, base, reg_end, rest, rank, order, next_r) } else {
+          nd = znode_at(nodes, nid);
+          rank2 = rank.set(slot, next_r) else #outOfBounds -> rank;
+          order2 = order.push(nid);
+          st1 = if nd.in1 >= base { rest.push(nd.in1) } else { rest };
+          st2 = if nd.in0 >= base { st1.push(nd.in0) } else { st1 };
+          alpha_dfs_loop(nodes, base, reg_end, st2, rank2, order2, next_r + 1)
         }
-    };
+      },
+    }
+  };
 
+/// Hashes canonically ordered region nodes using alpha-invariant operand ranks.
 alpha_hash_order(nodes: [ZirNode], base: int, rank: [int], order: [int], idx: int, acc: int) -> int =
-    if idx >= order.len {
-        acc
-    } else {
-        local nid = order[idx] else #outOfBounds -> -1;
-        local nd = znode_at(nodes, nid);
-        local r0 = if nd.in0 >= base { rank[nd.in0 - base] else #outOfBounds -> -1 } else { -1 };
-        local r1 = if nd.in1 >= base { rank[nd.in1 - base] else #outOfBounds -> -1 } else { -1 };
-        local h1 = mix_hash(acc, nd.kind * 17 + nd.repr * 3 + nd.imm);
-        local h2 = mix_hash(h1, r0 * 31 + r1);
-        alpha_hash_order(nodes, base, rank, order, idx + 1, h2)
-    };
+  if idx >= order.len { acc } else {
+    nid = order[idx] else #outOfBounds -> -1;
+    nd = znode_at(nodes, nid);
+    r0 = if nd.in0 >= base { rank[nd.in0 - base] else #outOfBounds -> -1 } else { -1 };
+    r1 = if nd.in1 >= base { rank[nd.in1 - base] else #outOfBounds -> -1 } else { -1 };
+    h1 = mix_hash(acc, nd.kind * 17 + nd.repr * 3 + nd.imm);
+    h2 = mix_hash(h1, r0 * 31 + r1);
+    alpha_hash_order(nodes, base, rank, order, idx + 1, h2)
+  };
 
+/// Hashes all regions of [m] starting at [r_idx] into running digest [acc].
 alpha_hash_regions(m: ZirModule, r_idx: int, acc: int) -> int =
-    if r_idx >= m.regions.len {
-        acc
-    } else {
-        local reg = zreg_at(m.regions, r_idx);
-        local reg_len = reg.node_end - reg.node_start;
-        local empty_r: [int] = [];
-        local empty_s: [int] = [];
-        local empty_o: [int] = [];
-        local ranks0 = init_int_vec(if reg_len > 0 { reg_len } else { 0 }, -1, empty_r);
-        local res = alpha_dfs_loop(m.nodes, reg.node_start, reg.node_end, empty_s.push(reg.result_node), ranks0, empty_o, 0);
-        local h_reg = alpha_hash_order(m.nodes, reg.node_start, res.rank, res.order, 0, mix_hash(acc, reg.param_count));
-        alpha_hash_regions(m, r_idx + 1, h_reg)
-    };
+  if r_idx >= m.regions.len { acc } else {
+    reg = zreg_at(m.regions, r_idx);
+    reg_len = reg.node_end - reg.node_start;
+    empty_r: [int] = [];
+    empty_s: [int] = [];
+    empty_o: [int] = [];
+    ranks0 = init_int_vec(if reg_len > 0 { reg_len } else { 0 }, -1, empty_r);
+    res = alpha_dfs_loop(
+      m.nodes, reg.node_start, reg.node_end, empty_s.push(reg.result_node), ranks0, empty_o, 0,
+    );
+    h_reg = alpha_hash_order(m.nodes, reg.node_start, res.rank, res.order, 0, mix_hash(acc, reg.param_count));
+    alpha_hash_regions(m, r_idx + 1, h_reg)
+  };
 
+/// Computes the `O(V + E)` alpha-invariant structural hash of [m].
 alpha_hash_zir(m: ZirModule) -> int = alpha_hash_regions(m, 0, 5381);
 
 // --- 3. Strictly Iterative O(V + E) Perceus RC Liveness, Borrow, Insert, Reuse & Verify ---
+/// Increments `xs[idx]` by `1` when in bounds.
 inc_slot(xs: [int], idx: int) -> [int] =
-    if idx < 0 || idx >= xs.len {
-        xs
-    } else {
-        local cur = xs[idx] else #outOfBounds -> 0;
-        xs.set(idx, cur + 1) else #outOfBounds -> xs
-    };
+  if idx < 0 || idx >= xs.len { xs } else {
+    cur = xs[idx] else #outOfBounds -> 0;
+    xs.set(idx, cur + 1) else #outOfBounds -> xs
+  };
 
+/// Updates `xs[idx]` to `max(xs[idx], site)` when in bounds.
 set_max_slot(xs: [int], idx: int, site: int) -> [int] =
-    if idx < 0 || idx >= xs.len {
-        xs
-    } else {
-        local cur = xs[idx] else #outOfBounds -> -1;
-        if site > cur {
-            xs.set(idx, site) else #outOfBounds -> xs
-        } else {
-            xs
-        }
-    };
+  if idx < 0 || idx >= xs.len { xs } else {
+    cur = xs[idx] else #outOfBounds -> -1;
+    if site > cur { xs.set(idx, site) else #outOfBounds -> xs } else { xs }
+  };
 
-struct RcScan {
-    uses: [int],
-    consume_uses: [int],
-    last_use: [int],
-}
+/// Per-slot use counts and final-use indices collected by [`rc_scan_uses`].
+struct RcScan { uses: [int], consume_uses: [int], last_use: [int] }
 
-// Pass 1 & 2: Compute total uses, consuming uses, and exact last-use site per local region slot (`idx - base`).
+/// Pass 1 & 2: computes total uses, consuming uses, and exact last-use site per local slot (`idx - base`).
 rc_scan_uses(
-    nodes: [ZirNode],
-    base: int,
-    idx: int,
-    end_idx: int,
-    uses: [int],
-    consume_uses: [int],
-    last_use: [int],
+  nodes: [ZirNode], base: int, idx: int, end_idx: int, uses: [int], consume_uses: [int], last_use: [int],
 ) -> RcScan =
-    if idx >= end_idx {
-        RcScan(uses: uses, consume_uses: consume_uses, last_use: last_use)
-    } else {
-        local nd = znode_at(nodes, idx);
-        local is_consume = nd.kind != zir_use_borrow();
-        local s0 = if nd.in0 >= base { nd.in0 - base } else { -1 };
-        local s1 = if nd.in1 >= base { nd.in1 - base } else { -1 };
-        local u2 = inc_slot(inc_slot(uses, s0), s1);
-        local c2 = if is_consume { inc_slot(inc_slot(consume_uses, s0), s1) } else { consume_uses };
-        local l2 = set_max_slot(set_max_slot(last_use, s0, idx), s1, idx);
-        rc_scan_uses(nodes, base, idx + 1, end_idx, u2, c2, l2)
-    };
+  if idx >= end_idx { RcScan(uses:, consume_uses:, last_use:) } else {
+    nd = znode_at(nodes, idx);
+    is_consume = nd.kind != zir_use_borrow();
+    s0 = if nd.in0 >= base { nd.in0 - base } else { -1 };
+    s1 = if nd.in1 >= base { nd.in1 - base } else { -1 };
+    u2 = inc_slot(inc_slot(uses, s0), s1);
+    c2 = if is_consume { inc_slot(inc_slot(consume_uses, s0), s1) } else { consume_uses };
+    l2 = set_max_slot(set_max_slot(last_use, s0, idx), s1, idx);
+    rc_scan_uses(nodes, base, idx + 1, end_idx, u2, c2, l2)
+  };
 
-// Pass 2b: Canonical slot-death schedule (`dying_at[slot]`):
-// unused owned heap values (`uc == 0`) die at def (`idx`), used ones die strictly after
-// their final use (`lu > idx`), preventing both premature reuse (UAF) and double-free tokens.
+/// Pass 2b: computes canonical slot-death counts (`dying_at`), avoiding premature reuse and double-free.
 rc_mark_deaths(
-    nodes: [ZirNode],
-    base: int,
-    idx: int,
-    end_idx: int,
-    result_node: int,
-    uses: [int],
-    consume_uses: [int],
-    last_use: [int],
-    dying_at: [int],
+  nodes: [ZirNode], base: int, idx: int, end_idx: int, result_node: int,
+  uses: [int], consume_uses: [int], last_use: [int], dying_at: [int],
 ) -> [int] =
-    if idx >= end_idx {
-        dying_at
-    } else {
-        local nd = znode_at(nodes, idx);
-        local slot = idx - base;
-        local is_heap = nd.repr == repr_heap();
-        local uc = uses[slot] else #outOfBounds -> 0;
-        local cc = consume_uses[slot] else #outOfBounds -> 0;
-        local is_borrowed_param = nd.kind == zir_param() && cc == 0 && idx != result_node;
-        local lu = last_use[slot] else #outOfBounds -> -1;
-        local next_dying = if is_heap && !is_borrowed_param && idx != result_node {
-            if uc == 0 {
-                inc_slot(dying_at, slot)
-            } else if lu > idx {
-                inc_slot(dying_at, lu - base)
-            } else {
-                dying_at
-            }
-        } else {
-            dying_at
-        };
-        rc_mark_deaths(nodes, base, idx + 1, end_idx, result_node, uses, consume_uses, last_use, next_dying)
-    };
+  if idx >= end_idx { dying_at } else {
+    nd = znode_at(nodes, idx);
+    slot = idx - base;
+    is_heap = nd.repr == repr_heap();
+    uc = uses[slot] else #outOfBounds -> 0;
+    cc = consume_uses[slot] else #outOfBounds -> 0;
+    is_borrowed_param = nd.kind == zir_param() && cc == 0 && idx != result_node;
+    lu = last_use[slot] else #outOfBounds -> -1;
+    next_dying = if is_heap && !is_borrowed_param && idx != result_node {
+      if uc == 0 { inc_slot(dying_at, slot) }
+      else if lu > idx { inc_slot(dying_at, lu - base) }
+      else { dying_at }
+    } else { dying_at };
+    rc_mark_deaths(nodes, base, idx + 1, end_idx, result_node, uses, consume_uses, last_use, next_dying)
+  };
 
-// Pass 3 & 4: Compute exact Dup / Drop / TryReuse counts and verify conservation (`live_at_exit == 0`).
+/// Pass 3 & 4: computes exact Dup/Drop/TryReuse counts and verifies RC conservation (`live_at_exit == 0`).
 rc_plan_loop(
-    nodes: [ZirNode],
-    base: int,
-    idx: int,
-    end_idx: int,
-    result_node: int,
-    consume_uses: [int],
-    dying_at: [int],
-    dups: int,
-    drops: int,
-    reuses: int,
-    borrowed: int,
-    owned_p: int,
-    free_slots: int,
-    rc_bal: int,
+  nodes: [ZirNode], base: int, idx: int, end_idx: int, result_node: int,
+  consume_uses: [int], dying_at: [int],
+  dups: int, drops: int, reuses: int, borrowed: int, owned_p: int, free_slots: int, rc_bal: int,
 ) -> RcPlanReport =
-    if idx >= end_idx {
-        RcPlanReport(
-            valid: true,
-            dup_count: dups,
-            drop_count: drops,
-            reuse_count: reuses,
-            borrowed_params: borrowed,
-            owned_params: owned_p,
-            balance_ok: rc_bal == 0,
-            live_at_exit: rc_bal,
+  if idx >= end_idx {
+    RcPlanReport(
+      valid: true, dup_count: dups, drop_count: drops, reuse_count: reuses,
+      borrowed_params: borrowed, owned_params: owned_p, balance_ok: rc_bal == 0, live_at_exit: rc_bal,
+    )
+  } else {
+    nd = znode_at(nodes, idx);
+    slot = idx - base;
+    is_heap = nd.repr == repr_heap();
+    cc = consume_uses[slot] else #outOfBounds -> 0;
+    died_here = dying_at[slot] else #outOfBounds -> 0;
+    is_res = idx == result_node;
+    if !is_heap {
+      rc_plan_loop(
+        nodes, base, idx + 1, end_idx, result_node, consume_uses, dying_at,
+        dups, drops, reuses, borrowed, owned_p, free_slots + died_here, rc_bal,
+      )
+    } else if nd.kind == zir_param() {
+      if cc == 0 && !is_res {
+        rc_plan_loop(
+          nodes, base, idx + 1, end_idx, result_node, consume_uses, dying_at,
+          dups, drops, reuses, borrowed + 1, owned_p, free_slots + died_here, rc_bal,
         )
+      } else {
+        need_copies = cc + (if is_res { 1 } else { 0 });
+        add_dup = if need_copies > 1 { need_copies - 1 } else { 0 };
+        add_drop = if need_copies == 0 { 1 } else { 0 };
+        net = 1 + add_dup - add_drop - need_copies;
+        rc_plan_loop(
+          nodes, base, idx + 1, end_idx, result_node, consume_uses, dying_at,
+          dups + add_dup, drops + add_drop, reuses, borrowed, owned_p + 1,
+          free_slots + died_here, rc_bal + net,
+        )
+      }
     } else {
-        local nd = znode_at(nodes, idx);
-        local slot = idx - base;
-        local is_heap = nd.repr == repr_heap();
-        local cc = consume_uses[slot] else #outOfBounds -> 0;
-        local died_here = dying_at[slot] else #outOfBounds -> 0;
-        local is_res = idx == result_node;
-        if !is_heap {
-            rc_plan_loop(nodes, base, idx + 1, end_idx, result_node, consume_uses, dying_at, dups, drops, reuses, borrowed, owned_p, free_slots + died_here, rc_bal)
-        } else if nd.kind == zir_param() {
-            if cc == 0 && !is_res {
-                rc_plan_loop(nodes, base, idx + 1, end_idx, result_node, consume_uses, dying_at, dups, drops, reuses, borrowed + 1, owned_p, free_slots + died_here, rc_bal)
-            } else {
-                local need_copies = cc + (if is_res { 1 } else { 0 });
-                local add_dup = if need_copies > 1 { need_copies - 1 } else { 0 };
-                local add_drop = if need_copies == 0 { 1 } else { 0 };
-                local net = 1 + add_dup - add_drop - need_copies;
-                rc_plan_loop(nodes, base, idx + 1, end_idx, result_node, consume_uses, dying_at, dups + add_dup, drops + add_drop, reuses, borrowed, owned_p + 1, free_slots + died_here, rc_bal + net)
-            }
-        } else {
-            local did_reuse = if nd.kind == zir_alloc() && free_slots > 0 { 1 } else { 0 };
-            local need_copies = cc + (if is_res { 1 } else { 0 });
-            local add_dup = if need_copies > 1 { need_copies - 1 } else { 0 };
-            local add_drop = if need_copies == 0 { 1 } else { 0 };
-            local net = 1 + add_dup - add_drop - need_copies;
-            rc_plan_loop(nodes, base, idx + 1, end_idx, result_node, consume_uses, dying_at, dups + add_dup, drops + add_drop, reuses + did_reuse, borrowed, owned_p, free_slots - did_reuse + died_here, rc_bal + net)
-        }
-    };
-
-rc_plan_regions(m: ZirModule, r_idx: int, acc: RcPlanReport) -> RcPlanReport =
-    if r_idx >= m.regions.len {
-        acc
-    } else {
-        local reg = zreg_at(m.regions, r_idx);
-        local reg_len = reg.node_end - reg.node_start;
-        local n_loc = if reg_len > 0 { reg_len } else { 0 };
-        local e0: [int] = [];
-        local e1: [int] = [];
-        local e2: [int] = [];
-        local e3: [int] = [];
-        local u0 = init_int_vec(n_loc, 0, e0);
-        local c0 = init_int_vec(n_loc, 0, e1);
-        local l0 = init_int_vec(n_loc, -1, e2);
-        local d0 = init_int_vec(n_loc, 0, e3);
-        local scanned = rc_scan_uses(m.nodes, reg.node_start, reg.node_start, reg.node_end, u0, c0, l0);
-        local deaths = rc_mark_deaths(m.nodes, reg.node_start, reg.node_start, reg.node_end, reg.result_node, scanned.uses, scanned.consume_uses, scanned.last_use, d0);
-        local cur = rc_plan_loop(m.nodes, reg.node_start, reg.node_start, reg.node_end, reg.result_node, scanned.consume_uses, deaths, 0, 0, 0, 0, 0, 0, 0);
-        local merged = RcPlanReport(
-            valid: acc.valid && cur.valid,
-            dup_count: acc.dup_count + cur.dup_count,
-            drop_count: acc.drop_count + cur.drop_count,
-            reuse_count: acc.reuse_count + cur.reuse_count,
-            borrowed_params: acc.borrowed_params + cur.borrowed_params,
-            owned_params: acc.owned_params + cur.owned_params,
-            balance_ok: acc.balance_ok && cur.balance_ok,
-            live_at_exit: acc.live_at_exit + cur.live_at_exit,
-        );
-        rc_plan_regions(m, r_idx + 1, merged)
-    };
-
-plan_and_verify_rc(m: ZirModule) -> RcPlanReport = {
-    local val = validate_zir(m);
-    if !val.ok || m.regions.len == 0 {
-        RcPlanReport(valid: false, dup_count: 0, drop_count: 0, reuse_count: 0, borrowed_params: 0, owned_params: 0, balance_ok: false, live_at_exit: -1)
-    } else {
-        local init_rep = RcPlanReport(valid: true, dup_count: 0, drop_count: 0, reuse_count: 0, borrowed_params: 0, owned_params: 0, balance_ok: true, live_at_exit: 0);
-        rc_plan_regions(m, 0, init_rep)
+      did_reuse = if nd.kind == zir_alloc() && free_slots > 0 { 1 } else { 0 };
+      need_copies = cc + (if is_res { 1 } else { 0 });
+      add_dup = if need_copies > 1 { need_copies - 1 } else { 0 };
+      add_drop = if need_copies == 0 { 1 } else { 0 };
+      net = 1 + add_dup - add_drop - need_copies;
+      rc_plan_loop(
+        nodes, base, idx + 1, end_idx, result_node, consume_uses, dying_at,
+        dups + add_dup, drops + add_drop, reuses + did_reuse, borrowed, owned_p,
+        free_slots - did_reuse + died_here, rc_bal + net,
+      )
     }
+  };
+
+/// Aggregates Perceus RC planning and balance metrics across all regions of [m] from [r_idx].
+rc_plan_regions(m: ZirModule, r_idx: int, acc: RcPlanReport) -> RcPlanReport =
+  if r_idx >= m.regions.len { acc } else {
+    reg = zreg_at(m.regions, r_idx);
+    reg_len = reg.node_end - reg.node_start;
+    n_loc = if reg_len > 0 { reg_len } else { 0 };
+    e0: [int] = []; e1: [int] = []; e2: [int] = []; e3: [int] = [];
+    u0 = init_int_vec(n_loc, 0, e0);
+    c0 = init_int_vec(n_loc, 0, e1);
+    l0 = init_int_vec(n_loc, -1, e2);
+    d0 = init_int_vec(n_loc, 0, e3);
+    scanned = rc_scan_uses(m.nodes, reg.node_start, reg.node_start, reg.node_end, u0, c0, l0);
+    deaths = rc_mark_deaths(
+      m.nodes, reg.node_start, reg.node_start, reg.node_end, reg.result_node,
+      scanned.uses, scanned.consume_uses, scanned.last_use, d0,
+    );
+    cur = rc_plan_loop(
+      m.nodes, reg.node_start, reg.node_start, reg.node_end, reg.result_node,
+      scanned.consume_uses, deaths, 0, 0, 0, 0, 0, 0, 0,
+    );
+    merged = RcPlanReport(
+      valid: acc.valid && cur.valid, dup_count: acc.dup_count + cur.dup_count,
+      drop_count: acc.drop_count + cur.drop_count, reuse_count: acc.reuse_count + cur.reuse_count,
+      borrowed_params: acc.borrowed_params + cur.borrowed_params,
+      owned_params: acc.owned_params + cur.owned_params,
+      balance_ok: acc.balance_ok && cur.balance_ok, live_at_exit: acc.live_at_exit + cur.live_at_exit,
+    );
+    rc_plan_regions(m, r_idx + 1, merged)
+  };
+
+/// Validates [m] and computes its verified Perceus RC plan across all regions.
+plan_and_verify_rc(m: ZirModule) -> RcPlanReport = {
+  val = validate_zir(m);
+  if !val.ok || m.regions.len == 0 {
+    RcPlanReport(
+      valid: false, dup_count: 0, drop_count: 0, reuse_count: 0,
+      borrowed_params: 0, owned_params: 0, balance_ok: false, live_at_exit: -1,
+    )
+  } else {
+    init_rep = RcPlanReport(
+      valid: true, dup_count: 0, drop_count: 0, reuse_count: 0,
+      borrowed_params: 0, owned_params: 0, balance_ok: true, live_at_exit: 0,
+    );
+    rc_plan_regions(m, 0, init_rep)
+  }
 };
 
 // --- Fast packed-Bytes ZIR structural validator (zero-alloc O(V + E) for PMU scaling) ---
-// Format: 4 bytes per node: [kind, repr, in0_delta, in1_delta] (0 = none, d > 0 => idx - d).
+/// Validates packed 4-byte ZIR records `[kind, repr, in0_delta, in1_delta]` in `O(V + E)` with zero allocs.
 validate_packed_zir_loop(bs: Bytes, idx: int, n_nodes: int, acc: int) -> int =
-    if idx >= n_nodes {
-        acc
-    } else {
-        local off = idx * 4;
-        local kind = bs.get(off) else #outOfBounds -> 0;
-        local repr = bs.get(off + 1) else #outOfBounds -> 0;
-        local d0 = bs.get(off + 2) else #outOfBounds -> 0;
-        local d1 = bs.get(off + 3) else #outOfBounds -> 0;
-        local ok_kind = kind >= zir_const() && kind <= zir_ret();
-        local ok_repr = repr == repr_scalar() || repr == repr_heap();
-        local ok_in0 = d0 == 0 || d0 <= idx;
-        local ok_in1 = d1 == 0 || d1 <= idx;
-        if !ok_kind || !ok_repr || !ok_in0 || !ok_in1 {
-            -1
-        } else {
-            validate_packed_zir_loop(bs, idx + 1, n_nodes, acc + kind + repr + d0 + d1)
-        }
-    };
+  if idx >= n_nodes { acc } else {
+    off = idx * 4;
+    kind = bs.get(off) else #outOfBounds -> 0;
+    repr = bs.get(off + 1) else #outOfBounds -> 0;
+    d0 = bs.get(off + 2) else #outOfBounds -> 0;
+    d1 = bs.get(off + 3) else #outOfBounds -> 0;
+    ok_kind = kind >= zir_const() && kind <= zir_ret();
+    ok_repr = repr == repr_scalar() || repr == repr_heap();
+    ok_in0 = d0 == 0 || d0 <= idx;
+    ok_in1 = d1 == 0 || d1 <= idx;
+    if !ok_kind || !ok_repr || !ok_in0 || !ok_in1 { -1 }
+    else { validate_packed_zir_loop(bs, idx + 1, n_nodes, acc + kind + repr + d0 + d1) }
+  };
 
+/// Entry point validating packed 4-byte-per-node ZIR buffer [bs], returning `-1` on any error.
 validate_packed_zir_bytes(bs: Bytes) -> int =
-    if (bs.len mod 4) != 0 {
-        -1
-    } else {
-        validate_packed_zir_loop(bs, 0, bs.len div 4, 0)
-    };
+  if (bs.len mod 4) != 0 { -1 } else { validate_packed_zir_loop(bs, 0, bs.len div 4, 0) };
 
+/// Decodes [n_nodes] packed 4-byte records from [bs] into a [`ZirNode`] vector.
 decode_packed_nodes(bs: Bytes, idx: int, n_nodes: int, acc: [ZirNode]) -> [ZirNode] =
-    if idx >= n_nodes {
-        acc
-    } else {
-        local off = idx * 4;
-        local kind = bs.get(off) else #outOfBounds -> 1;
-        local repr = bs.get(off + 1) else #outOfBounds -> 0;
-        local d0 = bs.get(off + 2) else #outOfBounds -> 0;
-        local d1 = bs.get(off + 3) else #outOfBounds -> 0;
-        local in0 = if d0 == 0 { -1 } else { idx - d0 };
-        local in1 = if d1 == 0 { -1 } else { idx - d1 };
-        local nd = ZirNode(region: 0, kind: kind, imm: idx mod 16, in0: in0, in1: in1, repr: repr);
-        decode_packed_nodes(bs, idx + 1, n_nodes, acc.push(nd))
-    };
+  if idx >= n_nodes { acc } else {
+    off = idx * 4;
+    kind = bs.get(off) else #outOfBounds -> 1;
+    repr = bs.get(off + 1) else #outOfBounds -> 0;
+    d0 = bs.get(off + 2) else #outOfBounds -> 0;
+    d1 = bs.get(off + 3) else #outOfBounds -> 0;
+    in0 = if d0 == 0 { -1 } else { idx - d0 };
+    in1 = if d1 == 0 { -1 } else { idx - d1 };
+    nd = ZirNode(region: 0, kind:, imm: idx mod 16, in0:, in1:, repr:);
+    decode_packed_nodes(bs, idx + 1, n_nodes, acc.push(nd))
+  };
 
+/// Decodes packed 4-byte-per-node ZIR buffer [bs] into a single-region [`ZirModule`].
 decode_packed_zir(bs: Bytes) -> ZirModule = {
-    local n_nodes = bs.len div 4;
-    local empty_n: [ZirNode] = [];
-    local nodes = decode_packed_nodes(bs, 0, n_nodes, empty_n);
-    local empty_r: [ZirRegion] = [];
-    local reg = ZirRegion(param_count: 1, node_start: 0, node_end: n_nodes, result_node: if n_nodes > 0 { n_nodes - 1 } else { 0 });
-    ZirModule(regions: empty_r.push(reg), nodes: nodes)
+  n_nodes = bs.len div 4;
+  empty_n: [ZirNode] = [];
+  nodes = decode_packed_nodes(bs, 0, n_nodes, empty_n);
+  empty_r: [ZirRegion] = [];
+  res_nd = if n_nodes > 0 { n_nodes - 1 } else { 0 };
+  reg = ZirRegion(param_count: 1, node_start: 0, node_end: n_nodes, result_node: res_nd);
+  ZirModule(regions: empty_r.push(reg), nodes:)
 };
 
+/// Decodes, validates, alpha-hashes, and RC-verifies packed ZIR buffer [bs], returning a packed summary.
 validate_and_rc_packed_zir(bs: Bytes) -> int =
-    if (bs.len mod 4) != 0 {
-        -1
-    } else {
-        local m = decode_packed_zir(bs);
-        local v = validate_zir(m);
-        if !v.ok {
-            -v.error_code
-        } else {
-            local h = alpha_hash_zir(m);
-            local rc = plan_and_verify_rc(m);
-            if !rc.valid || !rc.balance_ok || rc.live_at_exit != 0 {
-                -100
-            } else {
-                v.node_count * 10000 + rc.dup_count * 100 + rc.reuse_count * 10 + (h mod 10)
-            }
-        }
-    };
+  if (bs.len mod 4) != 0 { -1 } else {
+    m = decode_packed_zir(bs);
+    v = validate_zir(m);
+    if !v.ok { -v.error_code } else {
+      h = alpha_hash_zir(m);
+      rc = plan_and_verify_rc(m);
+      if !rc.valid || !rc.balance_ok || rc.live_at_exit != 0 { -100 }
+      else { v.node_count * 10000 + rc.dup_count * 100 + rc.reuse_count * 10 + (h mod 10) }
+    }
+  };

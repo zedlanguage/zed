@@ -28,13 +28,13 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use zed_driver::{
-    CompileConfig, DiagFormat, MAX_STANDALONE_AOT_BYTES, OracleConfig, PackageConfig,
-    compile_source, format_source, link_workspace_to_source, load_workspace_from_file,
-    render_diagnostics, verify_differential,
+    CompileConfig, DiagFormat, MAX_STANDALONE_AOT_BYTES, OracleConfig, PackageConfig, SyntaxMode,
+    compile_source_with_mode, format_source_with_mode, link_workspace_to_source,
+    load_workspace_from_file, render_diagnostics, verify_differential_with_mode,
 };
 use zed_intern::Interner;
 use zed_span::FileId;
-use zed_syntax::parse_module;
+use zed_syntax::parse_module_with_mode;
 
 type TestRes = Result<(), Box<dyn Error>>;
 
@@ -73,7 +73,11 @@ fn link_l1_source(
     fs::write(dir.join("zed.manifest"), "version = \"0.1.0\";\n")?;
     let entry = dir.join("entry.zed");
     fs::write(&entry, format!("{module_src}\n\n{driver_main}\n"))?;
-    let ws = load_workspace_from_file(&entry, &PackageConfig::default())?;
+    let pkg = PackageConfig {
+        syntax_mode: SyntaxMode::DotAssign,
+        ..PackageConfig::default()
+    };
+    let ws = load_workspace_from_file(&entry, &pkg)?;
     let _ = fs::remove_dir_all(&dir);
     assert!(
         !ws.has_errors(),
@@ -85,13 +89,15 @@ fn link_l1_source(
 
 fn assert_4way_l1(tag: &str, module_src: &str, driver_main: &str, expected: &str) -> TestRes {
     let full = link_l1_source(tag, module_src, driver_main)?;
-    let compiled = compile_source(tag, &full, CompileConfig::default())?;
+    let compiled =
+        compile_source_with_mode(tag, &full, CompileConfig::default(), SyntaxMode::DotAssign)?;
     assert!(
         !compiled.has_errors(),
         "compile errors in `{tag}`:\n{}",
         compiled.render_diagnostics(zed_driver::DiagFormat::Plain)
     );
-    let rep = verify_differential(tag, &full, &OracleConfig::default())?;
+    let rep =
+        verify_differential_with_mode(tag, &full, &OracleConfig::default(), SyntaxMode::DotAssign)?;
     assert_eq!(rep.kernel_canonical, rep.jit_pre_pe_canonical);
     assert_eq!(rep.jit_pre_pe_canonical, rep.jit_post_pe_canonical);
     assert_eq!(rep.jit_post_pe_canonical, rep.aot_canonical);
@@ -116,21 +122,31 @@ fn r8_zed_l1_all_4_modules_parse_format_and_check_cleanly() -> TestRes {
         let src = read_l1_module(name)?;
         assert!(!src.is_empty(), "empty L1 module {name}");
         let mut interner = Interner::new();
-        let parsed = parse_module(FileId(idx as u32 + 1), &src, &mut interner);
+        let parsed = parse_module_with_mode(
+            FileId(idx as u32 + 1),
+            &src,
+            &mut interner,
+            SyntaxMode::DotAssign,
+        );
         assert!(
             parsed.errors.is_empty(),
             "parse errors in `{name}`: {:?}",
             parsed.errors
         );
-        let fmt1 = format_source(name, &src)?;
-        let fmt2 = format_source(name, &fmt1.formatted)?;
+        let fmt1 = format_source_with_mode(name, &src, SyntaxMode::DotAssign)?;
+        let fmt2 = format_source_with_mode(name, &fmt1.formatted, SyntaxMode::DotAssign)?;
         assert_eq!(
             fmt1.formatted, fmt2.formatted,
             "formatter not idempotent on `{name}`"
         );
         // Rebound module passes zed-check under default uniform 4-form blocks via workspace linker.
         let with_stub = link_l1_source(name, &src, "main() -> int = 0;")?;
-        let cu = compile_source(name, &with_stub, CompileConfig::default())?;
+        let cu = compile_source_with_mode(
+            name,
+            &with_stub,
+            CompileConfig::default(),
+            SyntaxMode::DotAssign,
+        )?;
         assert!(
             !cu.has_errors(),
             "zed-check errors in `{name}`:\n{}",
@@ -153,14 +169,14 @@ fn r8_zed_l1_syntax_lex_pratt_parse_and_format_4way_parity() -> TestRes {
     let driver = format!(
         r#"
 main() -> (int, int, int, bool, Utf8String) = {{
-    local src = {sample_lit};
-    local lexed = lex_bytes(src);
-    local arena = parse_bytes(src);
-    local formatted = format_ast(src, arena);
-    local bad = parse_bytes({bad_lit});
-    local e_unclosed = parse_bytes({unclosed_lit}).error_count >= 1;
-    local e_missing_rp = parse_bytes({missing_rp_lit}).error_count >= 1;
-    local e_bare_hash = parse_bytes({bare_hash_lit}).error_count >= 1;
+    src = {sample_lit};
+    lexed = lex_bytes(src);
+    arena = parse_bytes(src);
+    formatted = format_ast(src, arena);
+    bad = parse_bytes({bad_lit});
+    e_unclosed = parse_bytes({unclosed_lit}).error_count >= 1;
+    e_missing_rp = parse_bytes({missing_rp_lit}).error_count >= 1;
+    e_bare_hash = parse_bytes({bare_hash_lit}).error_count >= 1;
     (lexed.error_count, arena.error_count, bad.error_count, e_unclosed && e_missing_rp && e_bare_hash, formatted)
 }};
 "#
@@ -176,16 +192,21 @@ main() -> (int, int, int, bool, Utf8String) = {{
     let rt_driver = format!(
         r#"
 main() -> (int, int, bool) = {{
-    local a1 = parse_bytes({sample_lit});
-    local a2 = parse_bytes({fmt_lit});
-    local c1 = ast_checksum_loop(a1, 0, 17);
-    local c2 = ast_checksum_loop(a2, 0, 17);
+    a1 = parse_bytes({sample_lit});
+    a2 = parse_bytes({fmt_lit});
+    c1 = ast_checksum_loop(a1, 0, 17);
+    c2 = ast_checksum_loop(a2, 0, 17);
     (a1.nodes.len, a2.nodes.len, a1.error_count == 0 && a2.error_count == 0 && c1 == c2)
 }};
 "#
     );
     let full_rt = link_l1_source("r8_l1_syntax_rt", &syntax_src, &rt_driver)?;
-    let rep_rt = verify_differential("r8_l1_syntax_roundtrip", &full_rt, &OracleConfig::default())?;
+    let rep_rt = verify_differential_with_mode(
+        "r8_l1_syntax_roundtrip",
+        &full_rt,
+        &OracleConfig::default(),
+        SyntaxMode::DotAssign,
+    )?;
     assert_eq!(rep_rt.kernel_canonical, rep_rt.aot_canonical);
     assert!(
         rep_rt.aot_canonical.ends_with(",bool:true)"),
@@ -197,45 +218,45 @@ main() -> (int, int, bool) = {{
 
 const KERNEL_DRIVER_MAIN: &str = r#"
 main() -> (int, int, int, int, int, int, bool) = {
-    local a0 = term_arena_empty();
-    local p0 = term_push(a0, TermNode(kind: k_var(), op: 0, a: 0, b: 0, c: 0));
-    local p1 = term_push(p0.arena, TermNode(kind: k_binop(), op: kop_mul(), a: p0.id, b: p0.id, c: 0));
-    local p2 = term_push(p1.arena, TermNode(kind: k_fam(), op: 0, a: 6, b: p1.id, c: 0));
-    local p3 = term_push(p2.arena, TermNode(kind: k_reindex(), op: 0, a: p2.id, b: 2, c: 1));
-    local p4 = term_push(p3.arena, TermNode(kind: k_const(), op: 0, a: 10, b: 0, c: 0));
-    local p5 = term_push(p4.arena, TermNode(kind: k_binop(), op: kop_lt(), a: p0.id, b: p4.id, c: 0));
-    local p6 = term_push(p5.arena, TermNode(kind: k_discard(), op: 0, a: p3.id, b: p5.id, c: 0));
-    local p7 = term_push(p6.arena, TermNode(kind: k_fold(), op: kfold_sum(), a: p6.id, b: 0, c: 0));
-    local p8 = term_push(p7.arena, TermNode(kind: k_const(), op: 0, a: 16, b: 0, c: 0));
-    local p9 = term_push(p8.arena, TermNode(kind: k_const(), op: 0, a: 2, b: 0, c: 0));
-    local p10 = term_push(p9.arena, TermNode(kind: k_binop(), op: kop_lt(), a: p0.id, b: p8.id, c: 0));
-    local p11 = term_push(p10.arena, TermNode(kind: k_binop(), op: kop_mul(), a: p0.id, b: p9.id, c: 0));
-    local p12 = term_push(p11.arena, TermNode(kind: k_if(), op: 0, a: p10.id, b: p11.id, c: p0.id));
-    local p13 = term_push(p12.arena, TermNode(kind: k_fix(), op: 0, a: 1, b: p12.id, c: 20));
-    local p14 = term_push(p13.arena, TermNode(kind: k_const(), op: 0, a: 1, b: 0, c: 0));
-    local p15 = term_push(p14.arena, TermNode(kind: k_binop(), op: kop_add(), a: p11.id, b: p14.id, c: 0));
-    local p16 = term_push(p15.arena, TermNode(kind: k_gen(), op: 0, a: 2, b: p15.id, c: 4));
-    local p17 = term_push(p16.arena, TermNode(kind: k_port(), op: kport_read(), a: 0, b: 0, c: 0));
-    local p18 = term_push(p17.arena, TermNode(kind: k_const(), op: 0, a: 5, b: 0, c: 0));
-    local p19 = term_push(p18.arena, TermNode(kind: k_binop(), op: kop_add(), a: p17.id, b: p18.id, c: 0));
-    local p20 = term_push(p19.arena, TermNode(kind: k_port(), op: kport_write(), a: p19.id, b: 0, c: 0));
-    local p21 = term_push(p20.arena, TermNode(kind: k_const(), op: 0, a: 0, b: 0, c: 0));
-    local p22 = term_push(p21.arena, TermNode(kind: k_binop(), op: kop_div(), a: p4.id, b: p21.id, c: 0));
-    local p23 = term_push(p22.arena, TermNode(kind: k_const(), op: 0, a: 99, b: 0, c: 0));
-    local p24 = term_push(p23.arena, TermNode(kind: k_else(), op: katom_div_by_zero(), a: p22.id, b: p23.id, c: 0));
-    local p25 = term_push(p24.arena, TermNode(kind: k_fix(), op: 0, a: 1, b: p15.id, c: 3));
-    local p26 = term_push(p25.arena, TermNode(kind: k_fold(), op: kfold_sum(), a: p4.id, b: 0, c: 0));
+    a0 = term_arena_empty();
+    p0 = term_push(a0, TermNode(kind: k_var(), op: 0, a: 0, b: 0, c: 0));
+    p1 = term_push(p0.arena, TermNode(kind: k_binop(), op: kop_mul(), a: p0.id, b: p0.id, c: 0));
+    p2 = term_push(p1.arena, TermNode(kind: k_fam(), op: 0, a: 6, b: p1.id, c: 0));
+    p3 = term_push(p2.arena, TermNode(kind: k_reindex(), op: 0, a: p2.id, b: 2, c: 1));
+    p4 = term_push(p3.arena, TermNode(kind: k_const(), op: 0, a: 10, b: 0, c: 0));
+    p5 = term_push(p4.arena, TermNode(kind: k_binop(), op: kop_lt(), a: p0.id, b: p4.id, c: 0));
+    p6 = term_push(p5.arena, TermNode(kind: k_discard(), op: 0, a: p3.id, b: p5.id, c: 0));
+    p7 = term_push(p6.arena, TermNode(kind: k_fold(), op: kfold_sum(), a: p6.id, b: 0, c: 0));
+    p8 = term_push(p7.arena, TermNode(kind: k_const(), op: 0, a: 16, b: 0, c: 0));
+    p9 = term_push(p8.arena, TermNode(kind: k_const(), op: 0, a: 2, b: 0, c: 0));
+    p10 = term_push(p9.arena, TermNode(kind: k_binop(), op: kop_lt(), a: p0.id, b: p8.id, c: 0));
+    p11 = term_push(p10.arena, TermNode(kind: k_binop(), op: kop_mul(), a: p0.id, b: p9.id, c: 0));
+    p12 = term_push(p11.arena, TermNode(kind: k_if(), op: 0, a: p10.id, b: p11.id, c: p0.id));
+    p13 = term_push(p12.arena, TermNode(kind: k_fix(), op: 0, a: 1, b: p12.id, c: 20));
+    p14 = term_push(p13.arena, TermNode(kind: k_const(), op: 0, a: 1, b: 0, c: 0));
+    p15 = term_push(p14.arena, TermNode(kind: k_binop(), op: kop_add(), a: p11.id, b: p14.id, c: 0));
+    p16 = term_push(p15.arena, TermNode(kind: k_gen(), op: 0, a: 2, b: p15.id, c: 4));
+    p17 = term_push(p16.arena, TermNode(kind: k_port(), op: kport_read(), a: 0, b: 0, c: 0));
+    p18 = term_push(p17.arena, TermNode(kind: k_const(), op: 0, a: 5, b: 0, c: 0));
+    p19 = term_push(p18.arena, TermNode(kind: k_binop(), op: kop_add(), a: p17.id, b: p18.id, c: 0));
+    p20 = term_push(p19.arena, TermNode(kind: k_port(), op: kport_write(), a: p19.id, b: 0, c: 0));
+    p21 = term_push(p20.arena, TermNode(kind: k_const(), op: 0, a: 0, b: 0, c: 0));
+    p22 = term_push(p21.arena, TermNode(kind: k_binop(), op: kop_div(), a: p4.id, b: p21.id, c: 0));
+    p23 = term_push(p22.arena, TermNode(kind: k_const(), op: 0, a: 99, b: 0, c: 0));
+    p24 = term_push(p23.arena, TermNode(kind: k_else(), op: katom_div_by_zero(), a: p22.id, b: p23.id, c: 0));
+    p25 = term_push(p24.arena, TermNode(kind: k_fix(), op: 0, a: 1, b: p15.id, c: 3));
+    p26 = term_push(p25.arena, TermNode(kind: k_fold(), op: kfold_sum(), a: p4.id, b: 0, c: 0));
 
-    local arena = p26.arena;
-    local r_fold = eval_term_iterative(arena, p7.id, 0, 0, 1000);
-    local r_fix = eval_term_iterative(arena, p13.id, 0, 0, 1000);
-    local r_gen = eval_term_iterative(arena, p16.id, 0, 0, 1000);
-    local r_port = eval_term_iterative(arena, p20.id, 0, 37, 1000);
-    local r_else = eval_term_iterative(arena, p24.id, 0, 0, 1000);
-    local r_raw_div = eval_term_iterative(arena, p22.id, 0, 0, 1000);
-    local r_fix_lim = eval_term_iterative(arena, p25.id, 0, 0, 1000);
-    local r_bad_fold = eval_term_iterative(arena, p26.id, 0, 0, 1000);
-    local all_ok = r_fold.ok && r_fix.ok && r_gen.ok && r_port.ok && r_else.ok
+    arena = p26.arena;
+    r_fold = eval_term_iterative(arena, p7.id, 0, 0, 1000);
+    r_fix = eval_term_iterative(arena, p13.id, 0, 0, 1000);
+    r_gen = eval_term_iterative(arena, p16.id, 0, 0, 1000);
+    r_port = eval_term_iterative(arena, p20.id, 0, 37, 1000);
+    r_else = eval_term_iterative(arena, p24.id, 0, 0, 1000);
+    r_raw_div = eval_term_iterative(arena, p22.id, 0, 0, 1000);
+    r_fix_lim = eval_term_iterative(arena, p25.id, 0, 0, 1000);
+    r_bad_fold = eval_term_iterative(arena, p26.id, 0, 0, 1000);
+    all_ok = r_fold.ok && r_fix.ok && r_gen.ok && r_port.ok && r_else.ok
         && !r_raw_div.ok && r_raw_div.atom_code == katom_div_by_zero()
         && !r_fix_lim.ok && r_fix_lim.atom_code == katom_step_limit()
         && !r_bad_fold.ok && r_bad_fold.atom_code == katom_bad_term();
@@ -261,40 +282,40 @@ fn r8_zed_l1_domains_lattices_crt_units_and_shapes_4way_parity() -> TestRes {
     let driver = r#"
 main() -> (int, int, int, int, int, int, bool) = {
     // 1. Interval arithmetic, join, meet, widening, excludes_zero.
-    local a = iv_closed(-3, 5);
-    local b = iv_closed(2, 10);
-    local ab_meet = iv_meet(a, b);
-    local ab_mul = iv_mul(a, b);
-    local ab_widen = iv_widen(iv_closed(0, 4), iv_closed(0, 8));
+    a = iv_closed(-3, 5);
+    b = iv_closed(2, 10);
+    ab_meet = iv_meet(a, b);
+    ab_mul = iv_mul(a, b);
+    ab_widen = iv_widen(iv_closed(0, 4), iv_closed(0, 8));
 
     // 2. CRT congruence meet: x == 2 (mod 6) AND x == 5 (mod 9) => x == 14 (mod 18)!
-    local c1 = cong_new(2, 6);
-    local c2 = cong_new(5, 9);
-    local cm = cong_meet(c1, c2);
+    c1 = cong_new(2, 6);
+    c2 = cong_new(5, 9);
+    cm = cong_meet(c1, c2);
     // Conflict: x == 1 (mod 4) AND x == 2 (mod 6) => bottom!
-    local c_bad = cong_meet(cong_new(1, 4), cong_new(2, 6));
+    c_bad = cong_meet(cong_new(1, 4), cong_new(2, 6));
 
     // 3. Reduced product: [1..=10] & (x == 3 mod 4) => [3..=7], and negative [-4..=0] & (x == 3 mod 4) => [-1..=-1].
-    local rp = dom_reduce(IntDomain(iv: iv_closed(1, 10), cong: cong_new(3, 4)));
-    local rp_neg = dom_reduce(IntDomain(iv: iv_closed(-4, 0), cong: cong_new(-1, 4)));
+    rp = dom_reduce(IntDomain(iv: iv_closed(1, 10), cong: cong_new(3, 4)));
+    rp_neg = dom_reduce(IntDomain(iv: iv_closed(-4, 0), cong: cong_new(-1, 4)));
 
     // 4. Finite-set sorted union & intersection.
-    local fs_u = fset_join([1, 3, 5, 9], [2, 3, 5, 8]);
-    local fs_i = fset_meet([1, 3, 5, 9], [2, 3, 5, 8]);
+    fs_u = fset_join([1, 3, 5, 9], [2, 3, 5, 8]);
+    fs_i = fset_meet([1, 3, 5, 9], [2, 3, 5, 8]);
 
     // 5. Rational units: velocity (m/s) * time (s) / length (m) == dimensionless 1.
-    local meter = UnitVec(m: rat_norm(1, 1), s: rat_norm(0, 1), kg: rat_norm(0, 1));
-    local sec = UnitVec(m: rat_norm(0, 1), s: rat_norm(1, 1), kg: rat_norm(0, 1));
-    local vel = unit_div(meter, sec);
-    local dist = unit_mul(vel, sec);
-    local ratio = unit_div(dist, meter);
+    meter = UnitVec(m: rat_norm(1, 1), s: rat_norm(0, 1), kg: rat_norm(0, 1));
+    sec = UnitVec(m: rat_norm(0, 1), s: rat_norm(1, 1), kg: rat_norm(0, 1));
+    vel = unit_div(meter, sec);
+    dist = unit_mul(vel, sec);
+    ratio = unit_div(dist, meter);
 
     // 6. Tensor shape broadcast: [2, 1, 5] & [3, 5] => ok [2, 3, 5]; mismatch & negative dims => fail.
-    local sh_ok = shape_broadcast([2, 1, 5], [3, 5]);
-    local sh_bad = shape_broadcast([2, 4], [3, 4]);
-    local sh_neg = shape_broadcast([-2], [-2]);
+    sh_ok = shape_broadcast([2, 1, 5], [3, 5]);
+    sh_bad = shape_broadcast([2, 4], [3, 4]);
+    sh_neg = shape_broadcast([-2], [-2]);
 
-    local flags = !ab_meet.is_bot
+    flags = !ab_meet.is_bot
         && iv_excludes_zero(ab_meet)
         && !iv_excludes_zero(a)
         && ab_widen.has_lo && !ab_widen.has_hi
@@ -318,7 +339,7 @@ main() -> (int, int, int, int, int, int, bool) = {
 
 const ZIR_DRIVER_MAIN: &str = r#"
 main() -> (bool, bool, int, int, int, int, bool) = {
-    local m_a = ZirModule(
+    m_a = ZirModule(
         regions: [ZirRegion(param_count: 1, node_start: 0, node_end: 7, result_node: 6)],
         nodes: [
             ZirNode(region: 0, kind: zir_param(), imm: 0, in0: -1, in1: -1, repr: repr_heap()),
@@ -330,7 +351,7 @@ main() -> (bool, bool, int, int, int, int, bool) = {
             ZirNode(region: 0, kind: zir_use_consume(), imm: 0, in0: 5, in1: 5, repr: repr_heap()),
         ],
     );
-    local m_b = ZirModule(
+    m_b = ZirModule(
         regions: [ZirRegion(param_count: 1, node_start: 0, node_end: 8, result_node: 7)],
         nodes: [
             ZirNode(region: 0, kind: zir_const(), imm: 999, in0: -1, in1: -1, repr: repr_scalar()),
@@ -343,19 +364,19 @@ main() -> (bool, bool, int, int, int, int, bool) = {
             ZirNode(region: 0, kind: zir_use_consume(), imm: 0, in0: 6, in1: 6, repr: repr_heap()),
         ],
     );
-    local m_bad = ZirModule(
+    m_bad = ZirModule(
         regions: [ZirRegion(param_count: 0, node_start: 0, node_end: 2, result_node: 1)],
         nodes: [
             ZirNode(region: 0, kind: zir_add(), imm: 0, in0: 1, in1: -1, repr: repr_scalar()),
             ZirNode(region: 0, kind: zir_const(), imm: 1, in0: -1, in1: -1, repr: repr_scalar()),
         ],
     );
-    local m_bad_repr = ZirModule(
+    m_bad_repr = ZirModule(
         regions: [ZirRegion(param_count: 0, node_start: 0, node_end: 1, result_node: 0)],
         nodes: [ZirNode(region: 0, kind: zir_const(), imm: 1, in0: -1, in1: -1, repr: 9)],
     );
     // Negative control for premature reuse: n0 (alloc) is STILL LIVE at n1 (alloc) because n2 uses both.
-    local m_live_overlap = ZirModule(
+    m_live_overlap = ZirModule(
         regions: [ZirRegion(param_count: 0, node_start: 0, node_end: 3, result_node: 2)],
         nodes: [
             ZirNode(region: 0, kind: zir_alloc(), imm: 1, in0: -1, in1: -1, repr: repr_heap()),
@@ -364,7 +385,7 @@ main() -> (bool, bool, int, int, int, int, bool) = {
         ],
     );
     // Regression P0-1a: borrowed-only allocs MUST NOT reuse while live at n2 (reuse=0, drop=2).
-    local m_borrow_only = ZirModule(
+    m_borrow_only = ZirModule(
         regions: [ZirRegion(param_count: 0, node_start: 0, node_end: 3, result_node: 2)],
         nodes: [
             ZirNode(region: 0, kind: zir_alloc(), imm: 1, in0: -1, in1: -1, repr: repr_heap()),
@@ -373,7 +394,7 @@ main() -> (bool, bool, int, int, int, int, bool) = {
         ],
     );
     // Regression P0-1b: n0 & n1 die strictly after n2 (2 tokens, zero double-free -> n3 & n4 reuse, n5 does not).
-    local m_borrow_after = ZirModule(
+    m_borrow_after = ZirModule(
         regions: [ZirRegion(param_count: 0, node_start: 0, node_end: 8, result_node: 7)],
         nodes: [
             ZirNode(region: 0, kind: zir_alloc(), imm: 1, in0: -1, in1: -1, repr: repr_heap()),
@@ -387,7 +408,7 @@ main() -> (bool, bool, int, int, int, int, bool) = {
         ],
     );
     // Regression P0-2: multi-region module exercising O(|V_r|) per-region tables + unaligned packed bytes rejection.
-    local m_multi = ZirModule(
+    m_multi = ZirModule(
         regions: [
             ZirRegion(param_count: 1, node_start: 0, node_end: 3, result_node: 2),
             ZirRegion(param_count: 0, node_start: 3, node_end: 7, result_node: 6),
@@ -403,23 +424,23 @@ main() -> (bool, bool, int, int, int, int, bool) = {
         ],
     );
 
-    local va = validate_zir(m_a);
-    local vb = validate_zir(m_b);
-    local vbad = validate_zir(m_bad);
-    local vrepr = validate_zir(m_bad_repr);
-    local vmulti = validate_zir(m_multi);
-    local ha = alpha_hash_zir(m_a);
-    local hb = alpha_hash_zir(m_b);
-    local hmulti = alpha_hash_zir(m_multi);
-    local rc = plan_and_verify_rc(m_a);
-    local rc_live = plan_and_verify_rc(m_live_overlap);
-    local rc_bo = plan_and_verify_rc(m_borrow_only);
-    local rc_ba = plan_and_verify_rc(m_borrow_after);
-    local rc_multi = plan_and_verify_rc(m_multi);
-    local bad_trunc = Bytes(1, 0, 0);
-    local trunc_ok = validate_packed_zir_bytes(bad_trunc) == -1 && validate_and_rc_packed_zir(bad_trunc) == -1;
-    local alpha_eq = ha == hb && ha > 0 && hmulti > 0;
-    local inv_ok = va.ok && vb.ok && vmulti.ok
+    va = validate_zir(m_a);
+    vb = validate_zir(m_b);
+    vbad = validate_zir(m_bad);
+    vrepr = validate_zir(m_bad_repr);
+    vmulti = validate_zir(m_multi);
+    ha = alpha_hash_zir(m_a);
+    hb = alpha_hash_zir(m_b);
+    hmulti = alpha_hash_zir(m_multi);
+    rc = plan_and_verify_rc(m_a);
+    rc_live = plan_and_verify_rc(m_live_overlap);
+    rc_bo = plan_and_verify_rc(m_borrow_only);
+    rc_ba = plan_and_verify_rc(m_borrow_after);
+    rc_multi = plan_and_verify_rc(m_multi);
+    bad_trunc = Bytes(1, 0, 0);
+    trunc_ok = validate_packed_zir_bytes(bad_trunc) == -1 && validate_and_rc_packed_zir(bad_trunc) == -1;
+    alpha_eq = ha == hb && ha > 0 && hmulti > 0;
+    inv_ok = va.ok && vb.ok && vmulti.ok
         && !vbad.ok && vbad.error_code == zerr_non_topological_ref()
         && !vrepr.ok && vrepr.error_code == zerr_bad_repr()
         && rc.valid && rc.balance_ok && rc.live_at_exit == 0

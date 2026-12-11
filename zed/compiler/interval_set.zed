@@ -1,241 +1,342 @@
-// Public self-hosted `IntervalSet` compiler facade (`zed/compiler/interval_set.zed`,
-// `R9-04b/interval-sets-selfhost`, `design/05-04 §5c`), bound onto `libzed.core.ds`
-// with zero ambient host capabilities (`PortCaps = []`).
+//! Public self-hosted `IntervalSet` compiler facade (`zed/compiler/interval_set.zed`,
+//! `R9-04b/interval-sets-selfhost`, `design/05-04 §5c`), bound onto `libzed.core.ds` with zero ambient host
+//! capabilities (`PortCaps = []`).
 
 import interval_set.algebra as isa;
+
 import interval_set.plan as isp;
+
 import interval_set.pe_fold as ispe;
 
 // --- Public Algebra, Strategy Classification, Codec & PE Folding Facade ---
 
+/// Normalizes raw `[lo_0, hi_0, ...]` intervals into canonical sorted disjoint form.
 is_compile_normalize(raw: [int]) -> [int] = isa.is_normalize(raw);
+
+/// Computes `O(K_1 + K_2)` canonical union of interval sets [a] and [b].
 is_compile_union(a: [int], b: [int]) -> [int] = isa.is_union(a, b);
+
+/// Computes `O(K_1 + K_2)` canonical intersection of interval sets [a] and [b].
 is_compile_intersect(a: [int], b: [int]) -> [int] = isa.is_intersect(a, b);
+
+/// Computes `O(K_1 + K_2)` canonical difference `a \ b`.
 is_compile_diff(a: [int], b: [int]) -> [int] = isa.is_diff(a, b);
+
+/// Returns total integer cardinality of [ivs], saturating at `i64::MAX`.
 is_compile_total_len(ivs: [int]) -> int = isa.is_total_len_sat(ivs);
+
+/// Returns exact total integer cardinality of [ivs], or `-1` on signed 64-bit overflow.
 is_compile_total_len_checked(ivs: [int]) -> int = isa.is_total_len_checked(ivs);
+
+/// Tests whether integer [x] belongs to canonical interval set [ivs] with zero heap allocation.
 is_compile_contains(ivs: [int], x: int) -> bool = isa.is_contains_0b(ivs, x);
+
+/// Constructs a canonical half-open interval `[lo..<hi)` without `i64::MIN` underflow.
 is_compile_from_half_open(lo: int, hi: int) -> [int] = isa.is_from_half_open(lo, hi);
+
+/// Builds a strictly iterative flat balanced binary-search tree over canonical [ivs].
 is_compile_build_bsearch_flat(ivs: [int]) -> ([int], int) = isp.isp_build_bsearch_flat(ivs);
-is_compile_eval_bsearch(flat: [int], root: int, x: int) -> bool =
-    isp.is_eval_bsearch_ologk(flat, root, x);
 
-is_compile_plan(raw_ivs: [int], negated: bool, constant_time: bool) -> isp.IsLoweringPlan =
-    isp.is_classify_strategy(raw_ivs, negated, constant_time);
+/// Evaluates static flat binary-search tree `(flat, root)` on [x] in `O(log K)` with zero allocs.
+is_compile_eval_bsearch(flat: [int], root: int, x: int) -> bool = isp.is_eval_bsearch_ologk(flat, root, x);
 
-is_compile_eval(plan: isp.IsLoweringPlan, scrut_tag: int, x: int) -> bool =
-    isp.is_eval_plan(plan, scrut_tag, x);
+/// Classifies normalized [raw_ivs] into the optimal adaptive lowering tier under [negated]/[constant_time].
+is_compile_plan(
+  raw_ivs: [int],
+  negated: bool,
+  constant_time: bool,
+) -> isp.IsLoweringPlan = isp.is_classify_strategy(raw_ivs, negated, constant_time);
 
-is_compile_encode_spec(raw_ivs: [int], negated: bool, constant_time: bool) -> [int] =
-    isp.is_encode_spec_bytes(raw_ivs, negated, constant_time);
-
-is_compile_pe_fold(g: ispe.IsPeGraph) -> ispe.IsPeResult = ispe.is_pe_fold_graph(g);
-
-is_mk_pe_node(
-    op: int, a: int, b: int, arg_start: int, arg_len: int,
-    imm: int, scrut_ty: int, ct: bool,
-) -> ispe.IsPeNode = ispe.IsPeNode(
-    op: op, a: a, b: b, arg_start: arg_start, arg_len: arg_len,
-    imm: imm, scrut_ty: scrut_ty, constant_time: ct,
+/// Evaluates lowered [plan] on boxed `(scrut_tag, x)`.
+is_compile_eval(plan: isp.IsLoweringPlan, scrut_tag: int, x: int) -> bool = isp.is_eval_plan(
+  plan,
+  scrut_tag,
+  x,
 );
 
-is_mk_pe_graph(nodes: [ispe.IsPeNode], args: [int], roots: [int]) -> ispe.IsPeGraph =
-    ispe.IsPeGraph(nodes: nodes, args: args, roots: roots);
+/// Encodes canonical `ZEDIS\x01\x00\x00` binary spec bytes for [raw_ivs].
+is_compile_encode_spec(
+  raw_ivs: [int],
+  negated: bool,
+  constant_time: bool,
+) -> [int] = isp.is_encode_spec_bytes(raw_ivs, negated, constant_time);
+
+/// Runs the `O(V + E)` partial-evaluation folding and dead-setup-pruning pass on [g].
+is_compile_pe_fold(g: ispe.IsPeGraph) -> ispe.IsPeResult = ispe.is_pe_fold_graph(g);
+
+/// Constructs a PE graph IR node for [`is_compile_pe_fold`].
+is_mk_pe_node(
+  op: int,
+  a: int,
+  b: int,
+  arg_start: int,
+  arg_len: int,
+  imm: int,
+  scrut_ty: int,
+  ct: bool,
+) -> ispe.IsPeNode = ispe.IsPeNode(op:, a:, b:, arg_start:, arg_len:, imm:, scrut_ty:, constant_time: ct);
+
+/// Constructs a flat PE graph from [nodes], flattened [args], and live [roots].
+is_mk_pe_graph(nodes: [ispe.IsPeNode], args: [int], roots: [int]) -> ispe.IsPeGraph = ispe.IsPeGraph(
+  nodes:,
+  args:,
+  roots:,
+);
 
 // --- Luke's Exact `text_escape_needed` Canonical Interval Set (`107` Codepoints) ---
-// `0..<32, 92, 127, 128..=159, 8234..=8238, 8294..=8297, 64976..=65007`
-// Coalesces `127` + `128..=159` -> `127..=159` (`6` disjoint intervals -> `DensePrefixSplit`!).
+// `0..<32, 92, 127, 128..=159, 8234..=8238, 8294..=8297, 64976..=65007` Coalesces `127` + `128..=159` ->
+// `127..=159` (`6` disjoint intervals -> `DensePrefixSplit`!).
 
-is_build_text_escape_raw() -> [int] =
-    [0, 31, 92, 92, 127, 127, 128, 159, 8234, 8238, 8294, 8297, 64976, 65007];
+/// Returns raw interval endpoints for the canonical 107-codepoint `text_escape_needed` set.
+is_build_text_escape_raw() -> [int] = [
+  0,
+  31,
+  92,
+  92,
+  127,
+  127,
+  128,
+  159,
+  8234,
+  8238,
+  8294,
+  8297,
+  64976,
+  65007,
+];
 
-is_plan_text_escape(ct: bool) -> isp.IsLoweringPlan =
-    isp.is_classify_strategy(is_build_text_escape_raw(), false, ct);
+/// Plans the `text_escape_needed` interval set under constant-time mode [ct].
+is_plan_text_escape(ct: bool) -> isp.IsLoweringPlan = isp.is_classify_strategy(
+  is_build_text_escape_raw(),
+  false,
+  ct,
+);
 
-is_eval_text_escape(plan: isp.IsLoweringPlan, cp: int) -> bool =
-    isp.is_eval_plan(plan, isa.is_rt_tag_int(), cp);
+/// Evaluates planned `text_escape_needed` [plan] on Unicode scalar [cp].
+is_eval_text_escape(plan: isp.IsLoweringPlan, cp: int) -> bool = isp.is_eval_plan(
+  plan,
+  isa.is_rt_tag_int(),
+  cp,
+);
 
-is_text_escape_legacy(cp: int) -> bool =
-    (cp >= 0 && cp < 32)
-        || cp == 92
-        || cp == 127
-        || (cp >= 128 && cp <= 159)
-        || (cp >= 8234 && cp <= 8238)
-        || (cp >= 8294 && cp <= 8297)
-        || (cp >= 64976 && cp <= 65007);
+/// Legacy branch-chain oracle for `text_escape_needed` on scalar [cp].
+is_text_escape_legacy(cp: int) -> bool = cp >= 0 && cp < 32
+  || cp == 92
+  || cp == 127
+  || cp >= 128 && cp <= 159
+  || cp >= 8234 && cp <= 8238
+  || cp >= 8294 && cp <= 8297
+  || cp >= 64976 && cp <= 65007;
 
 // --- Benchmark Builders & Zero-Allocation `O(1)` / `O(log K)` / `O(K)` Probes ---
 
-is_bench_build_bitmask64_plan(k: int) -> isp.IsLoweringPlan = {
-    local n = if k < 2 { 2 } else if k > 16 { 16 } else { k };
-    local raw = loop i {
-        while i < n;
-        initial out: [int] = [];
-        local lo = i * 4;
-        out' = out.push(lo).push(lo + 1);
-    }.out;
-    isp.is_classify_strategy(raw, false, false)
-};
+/// Builds a `Bitmask64` benchmark plan with [k] disjoint intervals inside span `<= 64`.
+is_bench_build_bitmask64_plan(k: int) -> isp.IsLoweringPlan {
+  n = if k < 2 { 2 } else if k > 16 { 16 } else { k };
+  raw = loop i {
+    while i < n;
+    initial .out: [int] = [];
+    lo = i * 4;
+    out' = out.push(lo).push(lo + 1);
+  }.out;
+  isp.is_classify_strategy(raw, false, false)
+}
 
-is_bench_build_dense_bitset_plan(k: int) -> isp.IsLoweringPlan = {
-    local n = if k < 8 { 8 } else if k > 64 { 64 } else { k };
-    local raw = loop i {
-        while i < n;
-        initial out: [int] = [];
-        local lo = i * 32;
-        out' = out.push(lo).push(lo + 10);
-    }.out;
-    isp.is_classify_strategy(raw, false, false)
-};
+/// Builds a `.rodata` dense bitset benchmark plan with [k] intervals inside span `<= 4096`.
+is_bench_build_dense_bitset_plan(k: int) -> isp.IsLoweringPlan {
+  n = if k < 8 { 8 } else if k > 64 { 64 } else { k };
+  raw = loop i {
+    while i < n;
+    initial .out: [int] = [];
+    lo = i * 32;
+    out' = out.push(lo).push(lo + 10);
+  }.out;
+  isp.is_classify_strategy(raw, false, false)
+}
 
-is_bench_build_sparse_ivs(k: int) -> [int] = {
-    local n = if k < 8 { 8 } else { k };
-    loop i {
-        while i < n;
-        initial out: [int] = [];
-        local lo = i * 100000;
-        out' = out.push(lo).push(lo + 5);
-    }.out
-};
+/// Builds [k] widely separated sparse intervals forcing binary-search lowering.
+is_bench_build_sparse_ivs(k: int) -> [int] {
+  n = if k < 8 { 8 } else { k };
+  loop i {
+    while i < n;
+    initial .out: [int] = [];
+    lo = i * 100000;
+    out' = out.push(lo).push(lo + 5);
+  }.out
+}
 
-is_bench_build_sparse_plan(k: int) -> isp.IsLoweringPlan =
-    isp.is_classify_strategy(is_bench_build_sparse_ivs(k), false, false);
+/// Plans a sparse binary-search benchmark set of [k] disjoint intervals.
+is_bench_build_sparse_plan(k: int) -> isp.IsLoweringPlan = isp.is_classify_strategy(
+  is_bench_build_sparse_ivs(k),
+  false,
+  false,
+);
 
-is_bench_build_shifted_ivs(k: int, off: int) -> [int] = {
-    local n = if k < 8 { 8 } else { k };
-    loop i {
-        while i < n;
-        initial out: [int] = [];
-        local lo = i * 100 + off;
-        out' = out.push(lo).push(lo + 30);
-    }.out
-};
+/// Builds [k] canonical intervals shifted by [off] for linear merge-algebra benchmarks.
+is_bench_build_shifted_ivs(k: int, off: int) -> [int] {
+  n = if k < 8 { 8 } else { k };
+  loop i {
+    while i < n;
+    initial .out: [int] = [];
+    lo = i * 100 + off;
+    out' = out.push(lo).push(lo + 30);
+  }.out
+}
 
-// Pure `O(1)` zero-allocation `.rodata` bitset probe (`0 B` heap alloc).
-is_probe_bitset_o1(plan: isp.IsLoweringPlan, x: int) -> int =
-    if isp.is_eval_rodata_bitset_o1(plan.base, plan.span, plan.bitset_bytes, x) { 1 } else { 0 };
+/// Pure `O(1)` zero-allocation `.rodata` bitset probe (`0 B` heap alloc).
+is_probe_bitset_o1(plan: isp.IsLoweringPlan, x: int) -> int = if isp.is_eval_rodata_bitset_o1(
+  plan.base,
+  plan.span,
+  plan.bitset_bytes,
+  x,
+) { 1 } else { 0 };
 
-// Pure `O(1)` zero-allocation 64-bit bitmask probe (`0 B` heap alloc).
-is_probe_bitmask64_o1(plan: isp.IsLoweringPlan, x: int) -> int =
-    if isp.is_eval_bitmask64_o1(plan.base, plan.mask_lo, plan.mask_hi, x) { 1 } else { 0 };
+/// Pure `O(1)` zero-allocation 64-bit bitmask probe (`0 B` heap alloc).
+is_probe_bitmask64_o1(plan: isp.IsLoweringPlan, x: int) -> int = if isp.is_eval_bitmask64_o1(
+  plan.base,
+  plan.mask_lo,
+  plan.mask_hi,
+  x,
+) { 1 } else { 0 };
 
-// Pure `O(log K)` zero-allocation static balanced binary-search probe (`0 B` heap alloc).
-is_probe_static_bsearch_ologk(plan: isp.IsLoweringPlan, x: int) -> int =
-    if isp.is_eval_bsearch_ologk(plan.bsearch_flat, plan.bsearch_root, x) { 1 } else { 0 };
+/// Pure `O(log K)` zero-allocation static balanced binary-search probe (`0 B` heap alloc).
+is_probe_static_bsearch_ologk(plan: isp.IsLoweringPlan, x: int) -> int = if isp.is_eval_bsearch_ologk(
+  plan.bsearch_flat,
+  plan.bsearch_root,
+  x,
+) { 1 } else { 0 };
 
-// Pure `O(log K)` zero-allocation dynamic `IntervalSet` binary-search probe (`0 B` heap alloc).
-is_probe_dyn_bsearch_ologk(ivs: [int], x: int) -> int =
-    if isa.is_contains_0b(ivs, x) { 1 } else { 0 };
+/// Pure `O(log K)` zero-allocation dynamic `IntervalSet` binary-search probe (`0 B` heap alloc).
+is_probe_dyn_bsearch_ologk(ivs: [int], x: int) -> int = if isa.is_contains_0b(ivs, x) { 1 } else { 0 };
 
-// Strict `O(K_1 + K_2)` merge algebra probe (`union` + `intersect` + `diff`).
-is_probe_algebra_linear(a: [int], b: [int]) -> int = {
-    local u = isa.is_union(a, b);
-    local inter = isa.is_intersect(a, b);
-    local d = isa.is_diff(a, b);
-    u.len + inter.len + d.len
-};
+/// Strict `O(K_1 + K_2)` merge algebra probe (`union` + `intersect` + `diff`).
+is_probe_algebra_linear(a: [int], b: [int]) -> int {
+  u = isa.is_union(a, b);
+  inter = isa.is_intersect(a, b);
+  d = isa.is_diff(a, b);
+  u.len + inter.len + d.len
+}
 
-// Strict `O(V + E)` PE folding graph builder & probe.
-is_bench_build_pe_graph(k: int) -> ispe.IsPeGraph = {
-    local n = if k < 8 { 8 } else { k };
-    // Nodes: for each i in 0..n: ConstInt(lo), ConstInt(hi), RangeIncl -> 3*n nodes,
-    // then IntervalSetMake (3*n), RuntimeParam(3*n+1), SetContains(3*n+2), Not(3*n+3).
-    local built = loop i {
-        while i < n;
-        initial ns: [ispe.IsPeNode] = [];
-        initial arg_ids: [int] = [];
-        local base_id = i * 3;
-        local lo = i * 100000;
-        local n1 = ns.push(is_mk_pe_node(ispe.is_pe_const_int(), -1, -1, 0, 0, lo, 0, false));
-        local n2 = n1.push(is_mk_pe_node(ispe.is_pe_const_int(), -1, -1, 0, 0, lo + 5, 0, false));
-        ns' = n2.push(is_mk_pe_node(ispe.is_pe_range_incl(), base_id, base_id + 1, 0, 0, 0, 0, false));
-        arg_ids' = arg_ids.push(base_id + 2);
-    };
-    local set_id = n * 3;
-    local p_id = set_id + 1;
-    local c_id = set_id + 2;
-    local not_id = set_id + 3;
-    local ns_final = built.ns
-        .push(is_mk_pe_node(ispe.is_pe_set_make(), -1, -1, 0, n, 0, 0, false))
-        .push(is_mk_pe_node(ispe.is_pe_runtime_param(), -1, -1, 0, 0, 0, 0, false))
-        .push(is_mk_pe_node(ispe.is_pe_set_contains(), set_id, p_id, 0, 0, 0, ispe.is_pe_ty_int(), false))
-        .push(is_mk_pe_node(ispe.is_pe_not(), c_id, -1, 0, 0, 0, 0, false));
-    is_mk_pe_graph(ns_final, built.arg_ids, [not_id])
-};
+/// Builds a synthetic `O(K)` PE folding benchmark graph containing [k] static intervals.
+is_bench_build_pe_graph(k: int) -> ispe.IsPeGraph {
+  n = if k < 8 { 8 } else { k };
+  // Nodes: for each i in 0..n: ConstInt(lo), ConstInt(hi), RangeIncl -> 3*n nodes, then IntervalSetMake
+  // (3*n), RuntimeParam(3*n+1), SetContains(3*n+2), Not(3*n+3).
+  built = loop i {
+    while i < n;
+    initial .ns: [ispe.IsPeNode] = [];
+    initial .arg_ids: [int] = [];
+    base_id = i * 3;
+    lo = i * 100000;
+    n1 = ns.push(is_mk_pe_node(ispe.is_pe_const_int(), -1, -1, 0, 0, lo, 0, false));
+    n2 = n1.push(is_mk_pe_node(ispe.is_pe_const_int(), -1, -1, 0, 0, lo + 5, 0, false));
+    ns' = n2.push(is_mk_pe_node(ispe.is_pe_range_incl(), base_id, base_id + 1, 0, 0, 0, 0, false));
+    arg_ids' = arg_ids.push(base_id + 2);
+  };
+  set_id = n * 3;
+  p_id = set_id + 1;
+  c_id = set_id + 2;
+  not_id = set_id + 3;
+  ns_final = built.ns
+    .push(is_mk_pe_node(ispe.is_pe_set_make(), -1, -1, 0, n, 0, 0, false))
+    .push(is_mk_pe_node(ispe.is_pe_runtime_param(), -1, -1, 0, 0, 0, 0, false))
+    .push(is_mk_pe_node(ispe.is_pe_set_contains(), set_id, p_id, 0, 0, 0, ispe.is_pe_ty_int(), false))
+    .push(is_mk_pe_node(ispe.is_pe_not(), c_id, -1, 0, 0, 0, 0, false));
+  is_mk_pe_graph(ns_final, built.arg_ids, [not_id])
+}
 
-is_probe_pe_fold_linear(g: ispe.IsPeGraph) -> int = {
-    local r = ispe.is_pe_fold_graph(g);
-    r.folded_count * 10000 + r.pruned_count
-};
+/// Runs linear `O(V + E)` PE folding probe on [g] and returns packed `(folded, pruned)` counts.
+is_probe_pe_fold_linear(g: ispe.IsPeGraph) -> int {
+  r = ispe.is_pe_fold_graph(g);
+  r.folded_count * 10000 + r.pruned_count
+}
 
 // --- End-to-End Self-Check Covering All 6 Tiers, Algebra, PE Fold & P0-1/P0-4 Guards ---
 
-is_self_check() -> int = {
-    // 1. Luke's `text_escape_needed` -> `DensePrefixSplit` (prefix `0..=159` `.rodata`, tail linear).
-    local esc_p = is_plan_text_escape(false);
-    local esc_ct = is_plan_text_escape(true);
-    local esc_ok = esc_p.strategy == isp.is_strat_dense_prefix_split()
-        && esc_p.prefix_strat == isp.is_strat_rodata_bitset()
-        && esc_p.split_hi == 159
-        && esc_p.prefix_span == 160
-        && esc_p.prefix_bytes.len == 20
-        && esc_p.tail_strat == isp.is_strat_linear()
-        && isa.is_total_len_sat(esc_p.intervals) == 107
-        && is_eval_text_escape(esc_p, 0)
-        && is_eval_text_escape(esc_p, 92)
-        && is_eval_text_escape(esc_p, 127)
-        && is_eval_text_escape(esc_p, 8236)
-        && is_eval_text_escape(esc_p, 65007)
-        && !is_eval_text_escape(esc_p, 65)
-        && !is_eval_text_escape(esc_p, 65008)
-        && !is_eval_text_escape(esc_p, isa.is_i64_min())
-        && !is_eval_text_escape(esc_p, isa.is_i64_max())
-        && esc_ct.strategy == isp.is_strat_branchless_ct();
+/// Verifies `text_escape_needed` planning and all 6 adaptive lowering tiers.
+local is_check_escape_and_tiers() -> bool {
+  esc_p = is_plan_text_escape(false);
+  esc_ct = is_plan_text_escape(true);
+  esc_ok = esc_p.strategy == isp.is_strat_dense_prefix_split()
+    && esc_p.prefix_strat == isp.is_strat_rodata_bitset()
+    && esc_p.split_hi == 159
+    && esc_p.prefix_span == 160
+    && esc_p.prefix_bytes.len == 20
+    && esc_p.tail_strat == isp.is_strat_linear()
+    && isa.is_total_len_sat(esc_p.intervals) == 107
+    && is_eval_text_escape(esc_p, 0)
+    && is_eval_text_escape(esc_p, 92)
+    && is_eval_text_escape(esc_p, 127)
+    && is_eval_text_escape(esc_p, 8236)
+    && is_eval_text_escape(esc_p, 65007)
+    && !is_eval_text_escape(esc_p, 65)
+    && !is_eval_text_escape(esc_p, 65008)
+    && !is_eval_text_escape(esc_p, isa.is_i64_min())
+    && !is_eval_text_escape(esc_p, isa.is_i64_max())
+    && esc_ct.strategy == isp.is_strat_branchless_ct();
+  p_emp = isp.is_classify_strategy([], false, false);
+  p_uni = isp.is_classify_strategy(isa.is_universal(), false, false);
+  p_bm = isp.is_classify_strategy([0, 31, 34, 34, 60, 62], false, false);
+  p_bm_ct = isp.is_classify_strategy([0, 31, 34, 34, 60, 62], false, true);
+  p_lin = isp.is_classify_strategy([0, 10, 1000, 1010, 50000, 50000], false, false);
+  p_rd = isp.is_classify_strategy([0, 31, 34, 34, 92, 92, 127, 159, 200, 255], false, false);
+  p_bs = is_bench_build_sparse_plan(12);
+  tier_ok = p_emp.strategy == isp.is_strat_trivial()
+    && !p_emp.trivial_val
+    && p_uni.strategy == isp.is_strat_trivial()
+    && p_uni.trivial_val
+    && p_bm.strategy == isp.is_strat_bitmask64()
+    && isp.is_eval_plan(p_bm, 2, 34)
+    && !isp.is_eval_plan(p_bm, 2, 35)
+    && !isp.is_eval_plan(p_bm, 1, 34)
+    && p_bm_ct.strategy == isp.is_strat_branchless_ct()
+    && p_lin.strategy == isp.is_strat_linear()
+    && p_rd.strategy == isp.is_strat_rodata_bitset()
+    && p_bs.strategy == isp.is_strat_binary_search()
+    && isp.is_eval_plan(p_bs, 2, 1100003)
+    && !isp.is_eval_plan(p_bs, 2, 1100006);
+  esc_ok && tier_ok
+}
 
-    // 2. All 6 tiers + `@cryptosafe` span <= 64 MUST choose `BranchlessCt` (NOT `Bitmask64`!).
-    local p_emp = isp.is_classify_strategy([], false, false);
-    local p_uni = isp.is_classify_strategy(isa.is_universal(), false, false);
-    local p_bm = isp.is_classify_strategy([0, 31, 34, 34, 60, 62], false, false);
-    local p_bm_ct = isp.is_classify_strategy([0, 31, 34, 34, 60, 62], false, true);
-    local p_lin = isp.is_classify_strategy([0, 10, 1000, 1010, 50000, 50000], false, false);
-    local p_rd = isp.is_classify_strategy([0, 31, 34, 34, 92, 92, 127, 159, 200, 255], false, false);
-    local p_bs = is_bench_build_sparse_plan(12);
-    local tier_ok = p_emp.strategy == isp.is_strat_trivial() && !p_emp.trivial_val
-        && p_uni.strategy == isp.is_strat_trivial() && p_uni.trivial_val
-        && p_bm.strategy == isp.is_strat_bitmask64()
-        && isp.is_eval_plan(p_bm, 2, 34) && !isp.is_eval_plan(p_bm, 2, 35)
-        && !isp.is_eval_plan(p_bm, 1, 34)
-        && p_bm_ct.strategy == isp.is_strat_branchless_ct()
-        && p_lin.strategy == isp.is_strat_linear()
-        && p_rd.strategy == isp.is_strat_rodata_bitset()
-        && p_bs.strategy == isp.is_strat_binary_search()
-        && isp.is_eval_plan(p_bs, 2, 1100003) && !isp.is_eval_plan(p_bs, 2, 1100006);
+/// Verifies canonical interval algebra and PE folding including the atom-bubbling soundness guard.
+local is_check_alg_and_pe() -> bool {
+  a = isa.is_normalize([10, 20, 0, 5, 6, 9]);
+  b = isa.is_normalize([5, 15, 25, 30]);
+  u = isa.is_union(a, b);
+  inter = isa.is_intersect(a, b);
+  d = isa.is_diff(a, b);
+  alg_ok = a.len == 2
+    && isa.is_gi(a, 0, -1) == 0
+    && isa.is_gi(a, 1, -1) == 20
+    && u.len == 4
+    && inter.len == 2
+    && isa.is_gi(inter, 0, -1) == 5
+    && isa.is_gi(inter, 1, -1) == 15
+    && d.len == 4
+    && isa.is_gi(d, 1, -1) == 4
+    && isa.is_gi(d, 2, -1) == 16
+    && isa.is_from_half_open(isa.is_i64_min(), isa.is_i64_min()).len == 0;
+  g_ok = is_bench_build_pe_graph(8);
+  r_ok = ispe.is_pe_fold_graph(g_ok);
+  g_atom = is_mk_pe_graph(
+    [
+      is_mk_pe_node(ispe.is_pe_const_int(), -1, -1, 0, 0, 0, 0, false),
+      is_mk_pe_node(ispe.is_pe_const_int(), -1, -1, 0, 0, 5, 0, false),
+      is_mk_pe_node(ispe.is_pe_range_incl(), 0, 1, 0, 0, 0, 0, false),
+      is_mk_pe_node(ispe.is_pe_set_make(), -1, -1, 0, 1, 0, 0, false),
+      is_mk_pe_node(ispe.is_pe_runtime_param(), -1, -1, 0, 0, 0, ispe.is_pe_ty_maybe_atom(), false),
+      is_mk_pe_node(ispe.is_pe_set_contains(), 3, 4, 0, 0, 0, ispe.is_pe_ty_maybe_atom(), false),
+    ],
+    [2],
+    [5],
+  );
+  r_atom = ispe.is_pe_fold_graph(g_atom);
+  pe_ok = r_ok.folded_count == 2
+    && r_ok.pruned_count == 26
+    && r_atom.folded_count == 0
+    && r_atom.pruned_count == 0;
+  alg_ok && pe_ok
+}
 
-    // 3. Algebra + extreme boundaries (`i64::MIN`, `i64::MAX`).
-    local a = isa.is_normalize([10, 20, 0, 5, 6, 9]);
-    local b = isa.is_normalize([5, 15, 25, 30]);
-    local u = isa.is_union(a, b);
-    local inter = isa.is_intersect(a, b);
-    local d = isa.is_diff(a, b);
-    local alg_ok = a.len == 2 && isa.is_gi(a, 0, -1) == 0 && isa.is_gi(a, 1, -1) == 20
-        && u.len == 4 && inter.len == 2 && isa.is_gi(inter, 0, -1) == 5 && isa.is_gi(inter, 1, -1) == 15
-        && d.len == 4 && isa.is_gi(d, 1, -1) == 4 && isa.is_gi(d, 2, -1) == 16
-        && isa.is_from_half_open(isa.is_i64_min(), isa.is_i64_min()).len == 0;
-
-    // 4. PE folding + P0-1 atom-bubbling guard (`MaybeAtomOrMixed` MUST NOT fold!).
-    local g_ok = is_bench_build_pe_graph(8);
-    local r_ok = ispe.is_pe_fold_graph(g_ok);
-    local g_atom = is_mk_pe_graph([
-        is_mk_pe_node(ispe.is_pe_const_int(), -1, -1, 0, 0, 0, 0, false),
-        is_mk_pe_node(ispe.is_pe_const_int(), -1, -1, 0, 0, 5, 0, false),
-        is_mk_pe_node(ispe.is_pe_range_incl(), 0, 1, 0, 0, 0, 0, false),
-        is_mk_pe_node(ispe.is_pe_set_make(), -1, -1, 0, 1, 0, 0, false),
-        is_mk_pe_node(ispe.is_pe_runtime_param(), -1, -1, 0, 0, 0, ispe.is_pe_ty_maybe_atom(), false),
-        is_mk_pe_node(ispe.is_pe_set_contains(), 3, 4, 0, 0, 0, ispe.is_pe_ty_maybe_atom(), false),
-    ], [2], [5]);
-    local r_atom = ispe.is_pe_fold_graph(g_atom);
-    local pe_ok = r_ok.folded_count == 2 && r_ok.pruned_count == 26
-        && r_atom.folded_count == 0 && r_atom.pruned_count == 0;
-
-    if esc_ok && tier_ok && alg_ok && pe_ok { 1 } else { 0 }
-};
+/// Runs the full `IntervalSet` self-check across tiers, algebra, and PE folding (`1` = pass).
+is_self_check() -> int = if is_check_escape_and_tiers() && is_check_alg_and_pe() { 1 } else { 0 };

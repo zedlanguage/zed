@@ -19,8 +19,8 @@ use zed_benchkit::{
 };
 use zed_codegen::{AtomTable, JitConfig, JitModule, OptLevel};
 use zed_driver::{
-    CompileConfig, DiagFormat, PackageConfig, compile_source, link_workspace_to_source,
-    load_workspace_from_file, render_diagnostics,
+    CompileConfig, DiagFormat, PackageConfig, SyntaxMode, compile_source_with_mode,
+    link_workspace_to_source, load_workspace_from_file, render_diagnostics,
 };
 use zed_rt::{OwnedWord, RtContext};
 use zed_zir::FuncId;
@@ -54,7 +54,11 @@ fn compile_l0_jit(
     raw.push_str(entry_src);
     let entry_path = dir.join("entry.zed");
     fs::write(&entry_path, &raw)?;
-    let ws = load_workspace_from_file(&entry_path, &PackageConfig::default())?;
+    let pkg = PackageConfig {
+        syntax_mode: SyntaxMode::DotAssign,
+        ..PackageConfig::default()
+    };
+    let ws = load_workspace_from_file(&entry_path, &pkg)?;
     let _ = fs::remove_dir_all(&dir);
     assert!(
         !ws.has_errors(),
@@ -62,7 +66,8 @@ fn compile_l0_jit(
         render_diagnostics(ws.diagnostics.as_slice(), &ws.sources, DiagFormat::Plain)
     );
     let full = link_workspace_to_source(&ws);
-    let mut unit = compile_source(tag, &full, CompileConfig::default())?;
+    let mut unit =
+        compile_source_with_mode(tag, &full, CompileConfig::default(), SyntaxMode::DotAssign)?;
     assert!(
         !unit.has_errors(),
         "{tag} compile error:\n{}",
@@ -166,20 +171,20 @@ fn l0_span_line_index_scaling() -> BenchRes {
         SPAN_SRC,
         r#"
 main(n: int) -> int = {
-    local bs = loop {
+    bs = loop {
         initial i = 0;
-        initial out = [];
+        initial .out = [];
         while i < n;
         out' = out.push(if (i mod 16) == 15 { 10 } else { 97 + (i mod 26) });
         i' = i + 1;
     }.out;
-    local idx = line_index_build(bs);
-    local q_cnt = n div 16;
+    idx = line_index_build(bs);
+    q_cnt = n div 16;
     loop {
         initial q = 0;
-        initial acc = line_index_line_count(idx);
+        initial .acc = line_index_line_count(idx);
         while q < q_cnt;
-        local off = ((q * 37) mod n) else #divByZero -> 0;
+        off = ((q * 37) mod n) else #divByZero -> 0;
         acc' = acc + line_no_raw(line_index_line_at(idx, off));
         q' = q + 1;
     }.acc
@@ -203,19 +208,19 @@ fn l0_ds_radix_and_uf_scaling() -> BenchRes {
         DS_SRC,
         r#"
 main(n: int) -> int = {
-    local ks = loop {
+    ks = loop {
         initial i = 0;
-        initial out = [];
+        initial .out = [];
         while i < n;
         out' = out.push(((i * 97 + 13) mod 4096) else #divByZero -> 0);
         i' = i + 1;
     }.out;
-    local sorted = radix_sort_nonneg(ks);
-    local uf = loop {
+    sorted = radix_sort_nonneg(ks);
+    uf = loop {
         initial i = 0;
-        initial cur = uf_new(n);
+        initial .cur = uf_new(n);
         while i + 1 < n;
-        local step = uf_union(cur, i, i + 1);
+        step = uf_union(cur, i, i + 1);
         cur' = step[0];
         i' = i + 2;
     }.cur;
@@ -240,19 +245,19 @@ fn l0_ds_tarjan_scc_and_toposort_scaling() -> BenchRes {
         DS_SRC,
         r#"
 main(n: int) -> int = {
-    local edges = loop {
+    edges = loop {
         initial i = 0;
-        initial ss = [];
-        initial ds = [];
+        initial .ss = [];
+        initial .ds = [];
         while i + 1 < n;
-        local next_v = if (i mod 8) == 7 { i - 7 } else { i + 1 };
+        next_v = if (i mod 8) == 7 { i - 7 } else { i + 1 };
         ss' = ss.push(i);
         ds' = ds.push(next_v);
         i' = i + 1;
     };
-    local g = digraph_from_edges(n, edges.ss, edges.ds);
-    local scc = tarjan_scc(g);
-    local tlen = match topoSort(g) {
+    g = digraph_from_edges(n, edges.ss, edges.ds);
+    scc = tarjan_scc(g);
+    tlen = match topoSort(g) {
         #acyclic(o) -> o.len,
         #cyclic(r) -> r.len,
     };
@@ -277,20 +282,20 @@ fn l0_ds_bourdoncle_wto_disjoint_2cycles_scaling() -> BenchRes {
         DS_SRC,
         r#"
 main(n: int) -> int = {
-    local edges = loop {
+    edges = loop {
         initial i = 0;
-        initial ss = [];
-        initial ds = [];
+        initial .ss = [];
+        initial .ds = [];
         while i < n;
-        local back = if (i mod 2) == 1 { i - 1 } else if i + 1 < n { i + 1 } else { i };
-        local s1 = ss.push(i);
-        local d1 = ds.push(back);
-        local has_fwd = (i mod 2) == 1 && i + 1 < n;
+        back = if (i mod 2) == 1 { i - 1 } else if i + 1 < n { i + 1 } else { i };
+        s1 = ss.push(i);
+        d1 = ds.push(back);
+        has_fwd = (i mod 2) == 1 && i + 1 < n;
         ss' = if has_fwd { s1.push(i) } else { s1 };
         ds' = if has_fwd { d1.push(i + 1) } else { d1 };
         i' = i + 1;
     };
-    local g = digraph_from_edges(n, edges.ss, edges.ds);
+    g = digraph_from_edges(n, edges.ss, edges.ds);
     bourdoncle_wto(g, 0).len
 };
 "#,
@@ -312,15 +317,15 @@ fn l0_hash_blake3_and_dethash_scaling() -> BenchRes {
         HASH_SRC,
         r#"
 main(n: int) -> int = {
-    local bs = loop {
+    bs = loop {
         initial i = 0;
-        initial out = [];
+        initial .out = [];
         while i < n;
         out' = out.push(i mod 251);
         i' = i + 1;
     }.out;
-    local d = blake3_u8(bs);
-    local dh = det_hash_u8(1, bs);
+    d = blake3_u8(bs);
+    dh = det_hash_u8(1, bs);
     (d.words[0] else #outOfBounds -> 0) + bitAnd(dh, 65535)
 };
 "#,
@@ -342,13 +347,13 @@ fn l0_diag_fix_plan_o_k_scaling() -> BenchRes {
         DIAG_SRC,
         r#"
 main(n: int) -> int = {
-    local bag = loop {
+    bag = loop {
         initial i = 0;
-        initial cur = diag_bag_new();
+        initial .cur = diag_bag_new();
         while i < n;
-        local pos = (n - 1 - i) * 4;
-        local sp = diag_span(0, pos, pos + 2);
-        local doc = DiagDoc(
+        pos = (n - 1 - i) * 4;
+        sp = diag_span(0, pos, pos + 2);
+        doc = DiagDoc(
             code: "E_BENCH",
             severity: #error,
             title: "t",
@@ -360,7 +365,7 @@ main(n: int) -> int = {
         cur' = diag_bag_push(cur, doc);
         i' = i + 1;
     }.cur;
-    local fp = build_fix_plan(bag, #machineSafe);
+    fp = build_fix_plan(bag, #machineSafe);
     fp.entries.len + fp.skipped_overlapping
 };
 "#,
@@ -382,13 +387,13 @@ fn l0_intern_symspell_insert_scaling() -> BenchRes {
         INTERN_SRC,
         r#"
 main(n: int) -> int = {
-    local st = loop {
+    st = loop {
         initial i = 0;
-        initial sp = spelling_new();
+        initial .sp = spelling_new();
         while i < n;
-        local b0 = 97 + ((i div 26) mod 26);
-        local b1 = 97 + (i mod 26);
-        local word = [105, 100, 95, b0, b1];
+        b0 = 97 + ((i div 26) mod 26);
+        b1 = 97 + (i mod 26);
+        word = [105, 100, 95, b0, b1];
         sp' = spelling_insert(sp, sym_id(i), word);
         i' = i + 1;
     }.sp;
@@ -416,11 +421,11 @@ local run_num_o1(k: int, n: int, acc: int) -> int =
     if k <= 0 {
         acc
     } else {
-        local a = 240 + (n mod 17) + k;
-        local b = 46 + (k mod 11);
-        local q = floor_div(-a, b) else #divByZero -> 0;
-        local g = gcd_canon(a, b);
-        local ord = if is_lt(f64_total_cmp(-0.0, 0.0)) { 1 } else { 0 };
+        a = 240 + (n mod 17) + k;
+        b = 46 + (k mod 11);
+        q = floor_div(-a, b) else #divByZero -> 0;
+        g = gcd_canon(a, b);
+        ord = if is_lt(f64_total_cmp(-0.0, 0.0)) { 1 } else { 0 };
         run_num_o1(k - 1, n, acc + q + g + ord)
     };
 

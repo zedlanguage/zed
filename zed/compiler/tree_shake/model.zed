@@ -1,247 +1,292 @@
-// Core IR data model, policy/error constants, and Perceus-unique flat-arena
-// helpers for self-hosted IR tree-shaking (`zed/compiler/tree_shake/model.zed`),
-// bound onto external `libzed.core.ds`.
+//! Core IR data model, policy/error constants, and Perceus-unique flat-arena helpers for self-hosted IR
+//! tree-shaking (`zed/compiler/tree_shake/model.zed`), bound onto external `libzed.core.ds`.
 
 import libzed.core.ds as lds;
 
 // --- Root Policies, Node Kinds & Fail-Closed Error Codes ---
 
+/// Root policy retaining the module entry point and all exported functions.
 ts_root_entry_and_exported() -> int = 0;
+
+/// Root policy retaining the module entry point and explicitly exported functions.
 ts_root_entry_and_explicit_exports() -> int = 1;
+
+/// Root policy retaining only the caller-provided explicit root function IDs.
 ts_root_explicit() -> int = 2;
 
+/// IR node kind tag for constant-pool loads.
 ts_nk_const() -> int = 0;
+
+/// IR node kind tag for string-pool loads.
 ts_nk_str() -> int = 1;
+
+/// IR node kind tag for primitive operations.
 ts_nk_prim() -> int = 2;
+
+/// IR node kind tag for direct function applications.
 ts_nk_apply_direct() -> int = 3;
+
+/// IR node kind tag for indirect function applications.
 ts_nk_apply_indirect() -> int = 4;
+
+/// IR node kind tag for lambda allocations.
 ts_nk_lambda() -> int = 5;
+
+/// IR node kind tag for gamma (branch) regions.
 ts_nk_gamma() -> int = 6;
+
+/// IR node kind tag for theta (loop) regions.
 ts_nk_theta() -> int = 7;
+
+/// IR node kind tag for `else` error-handler regions.
 ts_nk_else_handle() -> int = 8;
+
+/// IR node kind tag for parallel boolean evaluation.
 ts_nk_par_bool() -> int = 9;
+
+/// IR node kind tag for parallel fork regions.
 ts_nk_par_fork() -> int = 10;
+
+/// IR node kind tag for DAG schedule regions.
 ts_nk_dag_schedule() -> int = 11;
+
+/// IR node kind tag for dynamic patch calls.
 ts_nk_patch_dynamic() -> int = 12;
+
+/// IR node kind tag for `@equivalent` dispatch sites.
 ts_nk_equiv_dispatch() -> int = 13;
+
+/// IR node kind tag for effect port calls.
 ts_nk_port_call() -> int = 14;
+
+/// IR node kind tag for function returns.
 ts_nk_return() -> int = 15;
 
+/// Error code indicating success.
 ts_err_ok() -> int = 0;
+
+/// Error code for an out-of-bounds module entry function ID.
 ts_err_entry_oob() -> int = 1;
+
+/// Error code for an out-of-bounds function ID reference.
 ts_err_func_oob() -> int = 2;
+
+/// Error code for an out-of-bounds or mismatched region ID reference.
 ts_err_region_oob() -> int = 3;
+
+/// Error code for an out-of-bounds node range or node ID reference.
 ts_err_node_oob() -> int = 4;
+
+/// Error code for an out-of-bounds constant-pool index.
 ts_err_const_oob() -> int = 5;
+
+/// Error code for an out-of-bounds string-pool index.
 ts_err_str_oob() -> int = 6;
+
+/// Error code for malformed or out-of-bounds `@equivalent` CSR metadata.
 ts_err_equiv_oob() -> int = 7;
+
+/// Error code for malformed child-region pool slices or length mismatches.
 ts_err_pool_oob() -> int = 8;
+
+/// Error code for an unknown root-retention policy tag.
 ts_err_bad_policy() -> int = 9;
 
 // --- Canonical Flat-Arena IR Graph Structures ---
 
+/// Function descriptor in a flat-arena `TsModule`.
 struct TsFunc {
-    name_id: int,
-    body_region: int,
-    exported: bool,
-    explicit_export: bool,
-    cryptosafe: bool,
-    is_spec_clone: bool,
+  name_id: int,
+  body_region: int,
+  exported: bool,
+  explicit_export: bool,
+  cryptosafe: bool,
+  is_spec_clone: bool,
 }
 
-struct TsRegion {
-    kind: int,
-    node_start: int,
-    node_end: int,
-    pruned_branch: bool,
-}
+/// Structured region spanning `nodes[node_start..node_end]`.
+struct TsRegion { kind: int, node_start: int, node_end: int, pruned_branch: bool }
 
-struct TsNode {
-    region: int,
-    kind: int,
-    target: int,
-    child_start: int,
-    child_len: int,
-    full_scan: bool,
-}
+/// Flat-arena IR node belonging to `region` with optional child-region slice.
+struct TsNode { region: int, kind: int, target: int, child_start: int, child_len: int, full_scan: bool }
 
-struct TsEquivArm {
-    equiv_id: int,
-    arm_func: int,
-    live_selected: bool,
-}
+/// One `@equivalent` implementation arm belonging to CSR group `equiv_id`.
+struct TsEquivArm { equiv_id: int, arm_func: int, live_selected: bool }
 
-// `equiv_off` is a CSR offset table (`len == group_count + 1`, or `[]` when no
-// `@equivalent` groups exist): group `g` owns `equiv_arms[equiv_off[g]..equiv_off[g+1]]`,
-// enabling `O(deg(g))` reachability and `O(V_live + E_live)` sparse cone lookup.
+/// Self-contained flat-arena IR module with CSR-indexed `@equivalent` dispatch groups. `equiv_off` has
+/// `group_count + 1` entries (or `[]` when empty) so group `g` owns
+/// `equiv_arms[equiv_off[g]..equiv_off[g+1]]`, enabling `O(deg(g))` reachability and sparse cone lookup.
 struct TsModule {
-    entry: int,
-    funcs: [TsFunc],
-    regions: [TsRegion],
-    nodes: [TsNode],
-    child_regions: [int],
-    child_dead: [bool],
-    const_pool: [int],
-    str_pool: [int],
-    equiv_off: [int],
-    equiv_arms: [TsEquivArm],
+  entry: int,
+  funcs: [TsFunc],
+  regions: [TsRegion],
+  nodes: [TsNode],
+  child_regions: [int],
+  child_dead: [bool],
+  const_pool: [int],
+  str_pool: [int],
+  equiv_off: [int],
+  equiv_arms: [TsEquivArm],
 }
 
+/// Dense reachability bitsets, live counts, and validation status produced by `ts_compute_reachability`.
 struct TsReach {
-    ok: bool,
-    err_code: int,
-    bad_id: int,
-    kept_all_fallback: bool,
-    funcs: [bool],
-    regions: [bool],
-    nodes: [bool],
-    consts: [bool],
-    strs: [bool],
-    equiv_groups: [bool],
-    equivs: [bool],
-    live_funcs: int,
-    live_regions: int,
-    live_nodes: int,
-    live_consts: int,
-    live_strs: int,
-    live_equiv_groups: int,
-    live_equivs: int,
-    skipped_dead_edges: int,
-    saw_pruned_region: bool,
+  ok: bool,
+  err_code: int,
+  bad_id: int,
+  kept_all_fallback: bool,
+  funcs: [bool],
+  regions: [bool],
+  nodes: [bool],
+  consts: [bool],
+  strs: [bool],
+  equiv_groups: [bool],
+  equivs: [bool],
+  live_funcs: int,
+  live_regions: int,
+  live_nodes: int,
+  live_consts: int,
+  live_strs: int,
+  live_equiv_groups: int,
+  live_equivs: int,
+  skipped_dead_edges: int,
+  saw_pruned_region: bool,
 }
 
+/// Entity elimination counts and dense old-to-new ID remap tables produced by compaction.
 struct TsStats {
-    funcs_before: int,
-    funcs_after: int,
-    funcs_removed: int,
-    regions_removed: int,
-    nodes_removed: int,
-    consts_removed: int,
-    strs_removed: int,
-    equivs_removed: int,
-    kept_all_fallback: bool,
-    func_remap: [int],
-    region_remap: [int],
-    node_remap: [int],
-    const_remap: [int],
-    str_remap: [int],
-    equiv_remap: [int],
+  funcs_before: int,
+  funcs_after: int,
+  funcs_removed: int,
+  regions_removed: int,
+  nodes_removed: int,
+  consts_removed: int,
+  strs_removed: int,
+  equivs_removed: int,
+  kept_all_fallback: bool,
+  func_remap: [int],
+  region_remap: [int],
+  node_remap: [int],
+  const_remap: [int],
+  str_remap: [int],
+  equiv_remap: [int],
 }
 
-struct TsShakeResult {
-    ok: bool,
-    err_code: int,
-    bad_id: int,
-    module: TsModule,
-    stats: TsStats,
-    digest: int,
-}
+/// End-to-end result of tree-shaking a `TsModule`, including compacted module, stats, and digest.
+struct TsShakeResult { ok: bool, err_code: int, bad_id: int, module: TsModule, stats: TsStats, digest: int }
 
+/// Result of sparse root-seeded live-cone reachability over a `TsModule`.
 struct TsConeResult {
-    ok: bool,
-    err_code: int,
-    bad_id: int,
-    live_funcs: [int],
-    live_regions_count: int,
-    live_nodes_count: int,
+  ok: bool,
+  err_code: int,
+  bad_id: int,
+  live_funcs: [int],
+  live_regions_count: int,
+  live_nodes_count: int,
 }
 
 // --- Perceus-Unique Linear-Ownership Array & Sentinel Helpers ---
 
-ts_gi(xs: [int], idx: int, def: int) -> int =
-    xs[idx] else #outOfBounds -> def;
+/// Bounds-checked integer slice read returning `def` when `idx` is out of range.
+ts_gi(xs: [int], idx: int, def: int) -> int = xs[idx] else #outOfBounds -> def;
 
-ts_gb(xs: [bool], idx: int, def: bool) -> bool =
-    xs[idx] else #outOfBounds -> def;
+/// Bounds-checked boolean slice read returning `def` when `idx` is out of range.
+ts_gb(xs: [bool], idx: int, def: bool) -> bool = xs[idx] else #outOfBounds -> def;
 
-// Avoid referencing `xs` inside `#outOfBounds` so `RC(xs) == 1` mutates in-place.
-ts_si(xs: [int], idx: int, val: int) -> [int] =
-    if idx >= 0 && idx < xs.len {
-        xs.set(idx, val) else #outOfBounds -> lds.fill_ints(0, 0)
-    } else {
-        xs
-    };
+/// Linear-ownership integer slice write; avoids referencing `xs` in `#outOfBounds` so `RC(xs) == 1` updates
+/// in place.
+ts_si(xs: [int], idx: int, val: int) -> [int] = if idx >= 0 && idx < xs.len {
+  xs.set(idx, val) else #outOfBounds -> lds.fill_ints(0, 0)
+} else { xs };
 
-ts_sb(xs: [bool], idx: int, val: bool) -> [bool] =
-    if idx >= 0 && idx < xs.len {
-        xs.set(idx, val) else #outOfBounds -> lds.fill_bools(0, false)
-    } else {
-        xs
-    };
+/// Linear-ownership boolean slice write preserving Perceus in-place mutation when `RC(xs) == 1`.
+ts_sb(xs: [bool], idx: int, val: bool) -> [bool] = if idx >= 0 && idx < xs.len {
+  xs.set(idx, val) else #outOfBounds -> lds.fill_bools(0, false)
+} else { xs };
 
+/// Returns a sentinel empty `TsFunc` used as an out-of-bounds fallback.
 ts_empty_func() -> TsFunc = TsFunc(
-    name_id: -1, body_region: -1, exported: false,
-    explicit_export: false, cryptosafe: false, is_spec_clone: false,
+  name_id: -1,
+  body_region: -1,
+  exported: false,
+  explicit_export: false,
+  cryptosafe: false,
+  is_spec_clone: false,
 );
 
-ts_empty_region() -> TsRegion =
-    TsRegion(kind: 0, node_start: 0, node_end: 0, pruned_branch: false);
+/// Returns a sentinel empty `TsRegion` used as an out-of-bounds fallback.
+ts_empty_region() -> TsRegion = TsRegion(kind: 0, node_start: 0, node_end: 0, pruned_branch: false);
 
+/// Returns a sentinel empty `TsNode` used as an out-of-bounds fallback.
 ts_empty_node() -> TsNode = TsNode(
-    region: -1, kind: 2, target: -1, child_start: 0, child_len: 0, full_scan: false,
+  region: -1,
+  kind: 2,
+  target: -1,
+  child_start: 0,
+  child_len: 0,
+  full_scan: false,
 );
 
-ts_empty_equiv() -> TsEquivArm =
-    TsEquivArm(equiv_id: -1, arm_func: -1, live_selected: false);
+/// Returns a sentinel empty `TsEquivArm` used as an out-of-bounds fallback.
+ts_empty_equiv() -> TsEquivArm = TsEquivArm(equiv_id: -1, arm_func: -1, live_selected: false);
 
+/// Returns an empty `TsModule` with `entry == -1` and empty entity tables.
 ts_empty_module() -> TsModule = TsModule(
-    entry: -1, funcs: [], regions: [], nodes: [], child_regions: [],
-    child_dead: [], const_pool: [], str_pool: [], equiv_off: [], equiv_arms: [],
+  entry: -1,
+  funcs: [],
+  regions: [],
+  nodes: [],
+  child_regions: [],
+  child_dead: [],
+  const_pool: [],
+  str_pool: [],
+  equiv_off: [],
+  equiv_arms: [],
 );
 
-ts_equiv_group_count(m: TsModule) -> int =
-    if m.equiv_off.len > 1 { m.equiv_off.len - 1 } else { 0 };
+/// Returns the number of CSR-indexed `@equivalent` dispatch groups in `m`.
+ts_equiv_group_count(m: TsModule) -> int = if m.equiv_off.len > 1 { m.equiv_off.len - 1 } else { 0 };
 
-// Checks O(1) top-level module table invariants (never scans dead entities).
-ts_check_module_bounds(m: TsModule) -> (int, int) =
-    if m.entry != -1 && (m.entry < 0 || m.entry >= m.funcs.len) {
-        (ts_err_entry_oob(), m.entry)
-    } else if m.child_dead.len != 0 && m.child_dead.len != m.child_regions.len {
-        (ts_err_pool_oob(), m.child_dead.len)
-    } else if m.equiv_off.len == 0 && m.equiv_arms.len != 0 {
-        (ts_err_equiv_oob(), m.equiv_arms.len)
-    } else if m.equiv_off.len == 1 && m.equiv_arms.len != 0 {
-        (ts_err_equiv_oob(), m.equiv_arms.len)
-    } else if m.equiv_off.len > 0
-        && (ts_gi(m.equiv_off, 0, -1) != 0
-            || ts_gi(m.equiv_off, m.equiv_off.len - 1, -1) != m.equiv_arms.len)
-    {
-        (ts_err_equiv_oob(), m.equiv_off.len)
-    } else {
-        (ts_err_ok(), -1)
+/// Checks `O(1)` top-level module table invariants (never scans dead entities).
+ts_check_module_bounds(m: TsModule) -> (int, int) = if m.entry != -1
+  && (m.entry < 0 || m.entry >= m.funcs.len) { (ts_err_entry_oob(), m.entry) } else if m.child_dead.len != 0
+  && m.child_dead.len != m.child_regions.len { (ts_err_pool_oob(), m.child_dead.len) } else if m.equiv_off.len
+  == 0
+  && m.equiv_arms.len != 0 { (ts_err_equiv_oob(), m.equiv_arms.len) } else if m.equiv_off.len == 1
+  && m.equiv_arms.len != 0 { (ts_err_equiv_oob(), m.equiv_arms.len) } else if m.equiv_off.len > 0
+  && (ts_gi(m.equiv_off, 0, -1) != 0 || ts_gi(m.equiv_off, m.equiv_off.len - 1, -1) != m.equiv_arms.len) {
+  (ts_err_equiv_oob(), m.equiv_off.len)
+} else { (ts_err_ok(), -1) };
+
+/// Pushes non-pruned child regions of `nd`, propagating `next_pres = preserve_dead || nd.full_scan` onto the
+/// parallel `r_pres` stack and counting skipped dead edges.
+ts_push_child_regions(m: TsModule, nd: TsNode, preserve_dead: bool, r_stack0: [int], r_pres0: [bool]) -> (
+  int,
+  int,
+  [int],
+  [bool],
+  int,
+) {
+  start = nd.child_start;
+  len_c = nd.child_len;
+  pool_len = m.child_regions.len;
+  next_pres = preserve_dead || nd.full_scan;
+  if len_c == 0 { (ts_err_ok(), -1, r_stack0, r_pres0, 0) } else if start < 0
+    || len_c < 0
+    || start + len_c > pool_len { (ts_err_pool_oob(), start, r_stack0, r_pres0, 0) } else {
+    lp = loop off {
+      while off < len_c;
+      initial .rs = r_stack0;
+      initial .rp = r_pres0;
+      initial .skipped = 0;
+      idx = start + off;
+      is_dead = m.child_dead.len == pool_len && ts_gb(m.child_dead, idx, false);
+      keep = next_pres || !is_dead;
+      child_r = ts_gi(m.child_regions, idx, -1);
+      rs' = if keep { rs.push(child_r) } else { rs };
+      rp' = if keep { rp.push(next_pres) } else { rp };
+      skipped' = if keep { skipped } else { skipped + 1 };
     };
-
-// Pushes non-pruned child regions of `nd`, propagating `next_pres = preserve_dead || nd.full_scan`
-// onto the parallel `r_pres` stack and counting skipped dead edges.
-ts_push_child_regions(
-    m: TsModule,
-    nd: TsNode,
-    preserve_dead: bool,
-    r_stack0: [int],
-    r_pres0: [bool],
-) -> (int, int, [int], [bool], int) = {
-    local start = nd.child_start;
-    local len_c = nd.child_len;
-    local pool_len = m.child_regions.len;
-    local next_pres = preserve_dead || nd.full_scan;
-    if len_c == 0 {
-        (ts_err_ok(), -1, r_stack0, r_pres0, 0)
-    } else if start < 0 || len_c < 0 || start + len_c > pool_len {
-        (ts_err_pool_oob(), start, r_stack0, r_pres0, 0)
-    } else {
-        local lp = loop off {
-            while off < len_c;
-            initial rs = r_stack0;
-            initial rp = r_pres0;
-            initial skipped = 0;
-            local idx = start + off;
-            local is_dead = m.child_dead.len == pool_len && ts_gb(m.child_dead, idx, false);
-            local keep = next_pres || !is_dead;
-            local child_r = ts_gi(m.child_regions, idx, -1);
-            rs' = if keep { rs.push(child_r) } else { rs };
-            rp' = if keep { rp.push(next_pres) } else { rp };
-            skipped' = if keep { skipped } else { skipped + 1 };
-        };
-        (ts_err_ok(), -1, lp.rs, lp.rp, lp.skipped)
-    }
-};
+    (ts_err_ok(), -1, lp.rs, lp.rp, lp.skipped)
+  }
+}

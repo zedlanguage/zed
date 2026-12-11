@@ -1,312 +1,286 @@
-// Fail-closed `@intrinsic("<id>")` declaration validator and strictly iterative
-// `@equivalent`-gated `target::has_intrinsic` / `target::intrinsics` checker
-// (`zed/compiler/intrinsics/query_check.zed`, `design/05-04 §5b.1 & §5b.5`).
-// Mirrors `crates/zed-check/src/intrinsics.rs` and `query_walk.rs` across ALL
-// AST container expression kinds (`PortCaps = []`).
+//! Fail-closed `@intrinsic("<id>")` declaration validator and strictly iterative `@equivalent`-gated
+//! `target::has_intrinsic` / `target::intrinsics` checker (`zed/compiler/intrinsics/query_check.zed`,
+//! `design/05-04 §5b.1 & §5b.5`). Mirrors `crates/zed-check/src/intrinsics.rs` and `query_walk.rs` across ALL
+//! AST container expression kinds (`PortCaps = []`).
 
 import intrinsics.catalog as tic;
 
 // --- Diagnostic Error Codes (Exact Match to `crates/zed-check/src/intrinsics.rs`) ---
 
 ti_diag_ok() -> int = 0;
+
 ti_diag_intrinsic_restricted() -> int = 1;
+
 ti_diag_signature_mismatch() -> int = 2;
+
 ti_diag_query_requires_equiv() -> int = 3;
 
 // --- AST Expression Node Tags Covering Every Container Kind ---
 
 ti_expr_other() -> int = 0;
+
 ti_expr_annot_equiv() -> int = 1;
+
 ti_expr_annot_other() -> int = 2;
+
 ti_expr_target_has_intrinsic() -> int = 3;
+
 ti_expr_target_intrinsics() -> int = 4;
+
 ti_expr_unary_not() -> int = 5;
+
 ti_expr_unary_other() -> int = 6;
+
 ti_expr_bin_and_or() -> int = 7;
+
 ti_expr_bin_other() -> int = 8;
+
 ti_expr_if() -> int = 9;
+
 ti_expr_match() -> int = 10;
+
 ti_expr_block() -> int = 11;
+
 ti_expr_lambda() -> int = 12;
+
 ti_expr_loop() -> int = 13;
+
 ti_expr_record() -> int = 14;
+
 ti_expr_tuple() -> int = 15;
+
 ti_expr_array() -> int = 16;
+
 ti_expr_else_handle() -> int = 17;
+
 ti_expr_call() -> int = 18;
+
 ti_expr_index_or_field() -> int = 19;
+
 ti_expr_match_arm() -> int = 20;
 
-// Flat AST node: `a, b, c` are primary child expr IDs (`-1` = absent);
-// `extra_start..extra_start+extra_len` lists additional children (block stmts, match arms,
-// record/tuple/array elements, call args, loop fields); `imm` holds `IntrinsicId` for queries.
-struct TiExprNode {
-    kind: int,
-    a: int,
-    b: int,
-    c: int,
-    extra_start: int,
-    extra_len: int,
-    imm: int,
-}
+/// Flat AST expression node (`a, b, c` primary child ids; `extra_start..extra_start+extra_len` extras).
+struct TiExprNode { kind: int, a: int, b: int, c: int, extra_start: int, extra_len: int, imm: int }
 
+/// Declaration header and body root submitted to [`ti_check_decl_full`].
 struct TiDeclSpec {
-    has_intrinsic: bool,
-    trusted_unit: bool,
-    is_func_decl: bool,
-    intrinsic_id: int,
-    arity: int,
-    p0: int,
-    p1: int,
-    p2: int,
-    ret: int,
-    body_expr: int,
+  has_intrinsic: bool,
+  trusted_unit: bool,
+  is_func_decl: bool,
+  intrinsic_id: int,
+  arity: int,
+  p0: int,
+  p1: int,
+  p2: int,
+  ret: int,
+  body_expr: int,
 }
 
+/// Aggregated `@intrinsic` and `@equivalent` validation counts returned by [`ti_check_decl_full`].
 struct TiCheckReport {
-    ok: bool,
-    err_count: int,
-    restricted_errs: int,
-    sig_mismatch_errs: int,
-    equiv_guard_errs: int,
-    first_bad_node: int,
+  ok: bool,
+  err_count: int,
+  restricted_errs: int,
+  sig_mismatch_errs: int,
+  equiv_guard_errs: int,
+  first_bad_node: int,
 }
 
+/// Sentinel empty [`TiExprNode`] returned on `#outOfBounds`.
 local q_empty_node() -> TiExprNode = TiExprNode(
-    kind: 0, a: -1, b: -1, c: -1, extra_start: 0, extra_len: 0, imm: -1,
+  kind: 0,
+  a: -1,
+  b: -1,
+  c: -1,
+  extra_start: 0,
+  extra_len: 0,
+  imm: -1,
 );
 
-local q_gn(nodes: [TiExprNode], i: int) -> TiExprNode =
-    nodes[i] else #outOfBounds -> q_empty_node();
+/// Fetches node [i] from [nodes], or [`q_empty_node`] on `#outOfBounds`.
+local q_gn(nodes: [TiExprNode], i: int) -> TiExprNode = nodes[i] else #outOfBounds -> q_empty_node();
 
-local q_pop(xs: [int], d: int) -> ([int], int) = {
-    local emp: [int] = [];
-    xs.pop() else #empty -> (emp, d)
-};
+/// Pops the trailing element from stack [xs], returning `([], d)` on `#empty`.
+local q_pop(xs: [int], d: int) -> ([int], int) {
+  emp: [int] = [];
+  xs.pop() else #empty -> (emp, d)
+}
 
 // --- 1. Fail-Closed `@intrinsic("<id>")` Declaration Validator ---
 
-ti_check_intrinsic_decl(d: TiDeclSpec) -> int =
-    if !d.has_intrinsic {
-        ti_diag_ok()
-    } else if !d.trusted_unit {
-        ti_diag_intrinsic_restricted()
-    } else if !d.is_func_decl {
-        ti_diag_signature_mismatch()
-    } else {
-        local sig = tic.ti_sig_for_id(d.intrinsic_id);
-        if !sig.valid || d.arity != sig.arity || d.ret != sig.ret {
-            ti_diag_signature_mismatch()
-        } else {
-            local p0_ok = d.arity < 1 || d.p0 == sig.p0;
-            local p1_ok = d.arity < 2 || d.p1 == sig.p1;
-            local p2_ok = d.arity < 3 || d.p2 == sig.p2;
-            if p0_ok && p1_ok && p2_ok { ti_diag_ok() } else { ti_diag_signature_mismatch() }
-        }
-    };
+/// Validates `@intrinsic` declaration [d] against trusted-unit and exact catalog signature rules.
+ti_check_intrinsic_decl(d: TiDeclSpec) -> int = if !d.has_intrinsic { ti_diag_ok() } else if !d.trusted_unit {
+  ti_diag_intrinsic_restricted()
+} else if !d.is_func_decl { ti_diag_signature_mismatch() } else {
+  sig = tic.ti_sig_for_id(d.intrinsic_id);
+  if !sig.valid || d.arity != sig.arity || d.ret != sig.ret { ti_diag_signature_mismatch() } else {
+    p0_ok = d.arity < 1 || d.p0 == sig.p0;
+    p1_ok = d.arity < 2 || d.p1 == sig.p1;
+    p2_ok = d.arity < 3 || d.p2 == sig.p2;
+    if p0_ok && p1_ok && p2_ok { ti_diag_ok() } else { ti_diag_signature_mismatch() }
+  }
+};
 
 // --- 2. Strictly Iterative Explicit-Stack `@equivalent` Query Walk ---
 
-local q_push_child(se: [int], sg: [int], eid: int, guard: int) -> ([int], [int]) =
-    if eid >= 0 { (se.push(eid), sg.push(guard)) } else { (se, sg) };
+/// Pushes child expression [eid] with `@equivalent` guard flag [guard] onto `(se, sg)`.
+local q_push_child(se: [int], sg: [int], eid: int, guard: int) -> ([int], [int]) = if eid >= 0 {
+  (se.push(eid), sg.push(guard))
+} else { (se, sg) };
 
-local q_push_extras(
-    se: [int],
-    sg: [int],
-    extras: [int],
-    start: int,
-    len: int,
-    guard: int,
-) -> ([int], [int]) = {
-    local r = loop i {
-        while i < len;
-        initial e_stk = se;
-        initial g_stk = sg;
-        local cid = tic.ti_gi(extras, start + i, -1);
-        e_stk' = if cid >= 0 { e_stk.push(cid) } else { e_stk };
-        g_stk' = if cid >= 0 { g_stk.push(guard) } else { g_stk };
-    };
-    (r.e_stk, r.g_stk)
+/// Pushes [len] extra children from `extras[start..start+len]` onto `(se, sg)` with [guard].
+local q_push_extras(se: [int], sg: [int], extras: [int], start: int, len: int, guard: int) -> ([int], [int]) {
+  r = loop i {
+    while i < len;
+    initial .e_stk = se;
+    initial .g_stk = sg;
+    cid = tic.ti_gi(extras, start + i, -1);
+    e_stk' = if cid >= 0 { e_stk.push(cid) } else { e_stk };
+    g_stk' = if cid >= 0 { g_stk.push(guard) } else { g_stk };
+  };
+  (r.e_stk, r.g_stk)
+}
+
+/// Returns `true` iff [nd] is a single-tail empty `{ expr }` wrapper block.
+local q_is_single_tail_block(nd: TiExprNode) -> bool = nd.kind == ti_expr_block()
+  && nd.extra_len == 0
+  && nd.a >= 0
+  && nd.b < 0
+  && nd.c < 0;
+
+/// Iteratively peels stacked `Annotated` and single-tail empty `Block` wrappers under `@equivalent`,
+/// returning `-2` fail-closed on cycle.
+local q_unwrap_equiv_target(nodes: [TiExprNode], start_id: int) -> int = if start_id < 0
+  || start_id >= nodes.len { -1 } else {
+  cap = nodes.len + 1;
+  r = loop {
+    initial .cur = start_id;
+    initial .steps = 0;
+    initial .done = false;
+    while !done && steps < cap;
+    ok = cur >= 0 && cur < nodes.len;
+    nd = if ok { q_gn(nodes, cur) } else { q_empty_node() };
+    peel = ok
+      && (nd.kind == ti_expr_annot_equiv() || nd.kind == ti_expr_annot_other() || q_is_single_tail_block(nd));
+    cur' = if peel { nd.a } else { cur };
+    steps' = steps + 1;
+    done' = !peel;
+  };
+  if r.done { r.cur } else { -2 }
 };
 
-local q_is_single_tail_block(nd: TiExprNode) -> bool =
-    nd.kind == ti_expr_block() && nd.extra_len == 0 && nd.a >= 0 && nd.b < 0 && nd.c < 0;
+/// Pushes a `Match` arm under `@equivalent`, arming guard `arm.a` (`1`) and un-arming body `arm.b` (`0`).
+local q_push_equiv_match_arm(se: [int], sg: [int], nodes: [TiExprNode], arm_id: int) -> (
+  [int],
+  [int],
+) = if arm_id < 0 || arm_id >= nodes.len { (se, sg) } else {
+  arm = q_gn(nodes, arm_id);
+  if arm.kind == ti_expr_match_arm() {
+    p1 = q_push_child(se, sg, arm.a, 1);
+    q_push_child(p1[0], p1[1], arm.b, 0)
+  } else { q_push_child(se, sg, arm_id, 0) }
+};
 
-// Iteratively peels stacked `Annotated` and single-tail empty `Block` wrappers under `@equivalent`
-// (mirrors `crates/zed-check/src/intrinsics/query_walk.rs::push_equiv_annotated_expr`).
-// Returns `-2` on cycle (fail-closed) or the unwrapped target node ID.
-local q_unwrap_equiv_target(nodes: [TiExprNode], start_id: int) -> int =
-    if start_id < 0 || start_id >= nodes.len {
-        -1
-    } else {
-        local cap = nodes.len + 1;
-        local r = loop {
-            initial cur = start_id;
-            initial steps = 0;
-            initial done = false;
-            while !done && steps < cap;
-            local ok = cur >= 0 && cur < nodes.len;
-            local nd = if ok { q_gn(nodes, cur) } else { q_empty_node() };
-            local peel = ok && (nd.kind == ti_expr_annot_equiv()
-                || nd.kind == ti_expr_annot_other() || q_is_single_tail_block(nd));
-            cur' = if peel { nd.a } else { cur };
-            steps' = steps + 1;
-            done' = !peel;
-        };
-        if r.done { r.cur } else { -2 }
-    };
-
-// Pushes a `Match` arm under `@equivalent`: arms `MatchArm.a` (guard) with `1`, `MatchArm.b`
-// (body) with `0`, matching `query_walk.rs:188-194`. Non-arm child pushes with `0`.
-local q_push_equiv_match_arm(
-    se: [int],
-    sg: [int],
-    nodes: [TiExprNode],
-    arm_id: int,
-) -> ([int], [int]) =
-    if arm_id < 0 || arm_id >= nodes.len {
-        (se, sg)
-    } else {
-        local arm = q_gn(nodes, arm_id);
-        if arm.kind == ti_expr_match_arm() {
-            local p1 = q_push_child(se, sg, arm.a, 1);
-            q_push_child(p1[0], p1[1], arm.b, 0)
-        } else {
-            q_push_child(se, sg, arm_id, 0)
-        }
-    };
-
+/// Pushes [len] extra `Match` arms starting at [start] under `@equivalent` guard rules.
 local q_push_equiv_match_extras(
-    se: [int],
-    sg: [int],
-    nodes: [TiExprNode],
-    extras: [int],
-    start: int,
-    len: int,
-) -> ([int], [int]) = {
-    local r = loop i {
-        while i < len;
-        initial e_stk = se;
-        initial g_stk = sg;
-        local p = q_push_equiv_match_arm(e_stk, g_stk, nodes, tic.ti_gi(extras, start + i, -1));
-        e_stk' = p[0];
-        g_stk' = p[1];
+  se: [int],
+  sg: [int],
+  nodes: [TiExprNode],
+  extras: [int],
+  start: int,
+  len: int,
+) -> ([int], [int]) {
+  r = loop i {
+    while i < len;
+    initial .e_stk = se;
+    initial .g_stk = sg;
+    p = q_push_equiv_match_arm(e_stk, g_stk, nodes, tic.ti_gi(extras, start + i, -1));
+    e_stk' = p[0];
+    g_stk' = p[1];
+  };
+  (r.e_stk, r.g_stk)
+}
+
+/// Walks all expressions reachable from [root_expr] in `O(V + E)` without recursion, rejecting unguarded
+/// `target::has_intrinsic` / `target::intrinsics` queries across all container kinds.
+ti_walk_target_queries(nodes: [TiExprNode], extras: [int], root_expr: int) -> (int, int, int) = if root_expr
+  < 0
+  || root_expr >= nodes.len { (0, 0, -1) } else {
+  budget = nodes.len * 8 + 16;
+  st = loop {
+    initial .s_expr: [int] = [root_expr];
+    initial .s_guard: [int] = [0];
+    initial .equiv_errs = 0;
+    initial .sig_errs = 0;
+    initial .first_bad = -1;
+    initial .steps = 0;
+    while s_expr.len > 0 && steps < budget;
+    pe = q_pop(s_expr, -1);
+    pg = q_pop(s_guard, 0);
+    eid = pe[1];
+    in_eq = pg[1] != 0;
+    valid_id = eid >= 0 && eid < nodes.len;
+    nd = if valid_id { q_gn(nodes, eid) } else { q_empty_node() };
+    k = nd.kind;
+
+    is_has = valid_id && k == ti_expr_target_has_intrinsic();
+    is_set = valid_id && k == ti_expr_target_intrinsics();
+    eq_fail = (is_has || is_set) && !in_eq;
+    id_fail = is_has && !tic.ti_sig_for_id(nd.imm).valid;
+
+    // `@equivalent` unwraps stacked annotations and single-tail empty blocks before arming `If.cond`,
+    // `Match.scrutinee`, and `MatchArm.guard` (never branch bodies).
+    tgt_id = if valid_id && k == ti_expr_annot_equiv() { q_unwrap_equiv_target(nodes, nd.a) } else { -1 };
+    unwrap_cyc = valid_id && k == ti_expr_annot_equiv() && tgt_id == -2;
+    inner_nd = if tgt_id >= 0 && tgt_id < nodes.len { q_gn(nodes, tgt_id) } else { q_empty_node() };
+    eq_if = valid_id && k == ti_expr_annot_equiv() && tgt_id >= 0 && inner_nd.kind == ti_expr_if();
+    eq_match = valid_id && k == ti_expr_annot_equiv() && tgt_id >= 0 && inner_nd.kind == ti_expr_match();
+
+    next_stk = if !valid_id || is_has || is_set || unwrap_cyc { (pe[0], pg[0]) } else if eq_if {
+      p1 = q_push_child(pe[0], pg[0], inner_nd.a, 1);
+      p2 = q_push_child(p1[0], p1[1], inner_nd.b, 0);
+      p3 = q_push_child(p2[0], p2[1], inner_nd.c, 0);
+      q_push_extras(p3[0], p3[1], extras, inner_nd.extra_start, inner_nd.extra_len, 0)
+    } else if eq_match {
+      p1 = q_push_child(pe[0], pg[0], inner_nd.a, 1);
+      p2 = q_push_equiv_match_arm(p1[0], p1[1], nodes, inner_nd.b);
+      p3 = q_push_equiv_match_arm(p2[0], p2[1], nodes, inner_nd.c);
+      q_push_equiv_match_extras(p3[0], p3[1], nodes, extras, inner_nd.extra_start, inner_nd.extra_len)
+    } else if k == ti_expr_annot_equiv() { q_push_child(pe[0], pg[0], tgt_id, 0) } else {
+      g_a = if k == ti_expr_annot_other()
+        || k == ti_expr_unary_not()
+        || k == ti_expr_bin_and_or()
+        || q_is_single_tail_block(nd) { if in_eq { 1 } else { 0 } } else { 0 };
+      g_b = if k == ti_expr_bin_and_or() && in_eq { 1 } else { 0 };
+      p1 = q_push_child(pe[0], pg[0], nd.a, g_a);
+      p2 = q_push_child(p1[0], p1[1], nd.b, g_b);
+      p3 = q_push_child(p2[0], p2[1], nd.c, 0);
+      q_push_extras(p3[0], p3[1], extras, nd.extra_start, nd.extra_len, 0)
     };
-    (r.e_stk, r.g_stk)
+    s_expr' = next_stk[0];
+    s_guard' = next_stk[1];
+    equiv_errs' = if eq_fail || unwrap_cyc { equiv_errs + 1 } else { equiv_errs };
+    sig_errs' = if id_fail { sig_errs + 1 } else { sig_errs };
+    first_bad' = if first_bad < 0 && (eq_fail || id_fail || unwrap_cyc) { eid } else { first_bad };
+    steps' = steps + 1;
+  };
+  cycle_err = if st.s_expr.len > 0 { 1 } else { 0 };
+  (st.equiv_errs + cycle_err, st.sig_errs, st.first_bad)
 };
 
-// Walks all expressions reachable from `root_expr` in `O(V + E)` without recursion,
-// rejecting any `target::has_intrinsic` / `target::intrinsics` outside an `@equivalent`
-// switch condition or `match` arm guard across ALL container kinds.
-ti_walk_target_queries(
-    nodes: [TiExprNode],
-    extras: [int],
-    root_expr: int,
-) -> (int, int, int) =
-    if root_expr < 0 || root_expr >= nodes.len {
-        (0, 0, -1)
-    } else {
-        local budget = nodes.len * 8 + 16;
-        local st = loop {
-            initial s_expr: [int] = [root_expr];
-            initial s_guard: [int] = [0];
-            initial equiv_errs = 0;
-            initial sig_errs = 0;
-            initial first_bad = -1;
-            initial steps = 0;
-            while s_expr.len > 0 && steps < budget;
-            local pe = q_pop(s_expr, -1);
-            local pg = q_pop(s_guard, 0);
-            local eid = pe[1];
-            local in_eq = pg[1] != 0;
-            local valid_id = eid >= 0 && eid < nodes.len;
-            local nd = if valid_id { q_gn(nodes, eid) } else { q_empty_node() };
-            local k = nd.kind;
-
-            local is_has = valid_id && k == ti_expr_target_has_intrinsic();
-            local is_set = valid_id && k == ti_expr_target_intrinsics();
-            local eq_fail = (is_has || is_set) && !in_eq;
-            local id_fail = is_has && !tic.ti_sig_for_id(nd.imm).valid;
-
-            // `@equivalent` unwraps stacked annotations and single-tail empty blocks before
-            // arming `If.cond`, `Match.scrutinee`, and `MatchArm.guard` (never branch bodies).
-            local tgt_id = if valid_id && k == ti_expr_annot_equiv() {
-                q_unwrap_equiv_target(nodes, nd.a)
-            } else {
-                -1
-            };
-            local unwrap_cyc = valid_id && k == ti_expr_annot_equiv() && tgt_id == -2;
-            local inner_nd = if tgt_id >= 0 && tgt_id < nodes.len {
-                q_gn(nodes, tgt_id)
-            } else {
-                q_empty_node()
-            };
-            local eq_if = valid_id && k == ti_expr_annot_equiv()
-                && tgt_id >= 0 && inner_nd.kind == ti_expr_if();
-            local eq_match = valid_id && k == ti_expr_annot_equiv()
-                && tgt_id >= 0 && inner_nd.kind == ti_expr_match();
-
-            local next_stk = if !valid_id || is_has || is_set || unwrap_cyc {
-                (pe[0], pg[0])
-            } else if eq_if {
-                local p1 = q_push_child(pe[0], pg[0], inner_nd.a, 1);
-                local p2 = q_push_child(p1[0], p1[1], inner_nd.b, 0);
-                local p3 = q_push_child(p2[0], p2[1], inner_nd.c, 0);
-                q_push_extras(p3[0], p3[1], extras, inner_nd.extra_start, inner_nd.extra_len, 0)
-            } else if eq_match {
-                local p1 = q_push_child(pe[0], pg[0], inner_nd.a, 1);
-                local p2 = q_push_equiv_match_arm(p1[0], p1[1], nodes, inner_nd.b);
-                local p3 = q_push_equiv_match_arm(p2[0], p2[1], nodes, inner_nd.c);
-                q_push_equiv_match_extras(
-                    p3[0], p3[1], nodes, extras, inner_nd.extra_start, inner_nd.extra_len,
-                )
-            } else if k == ti_expr_annot_equiv() {
-                q_push_child(pe[0], pg[0], tgt_id, 0)
-            } else {
-                local g_a = if k == ti_expr_annot_other() || k == ti_expr_unary_not()
-                    || k == ti_expr_bin_and_or() || q_is_single_tail_block(nd) {
-                    if in_eq { 1 } else { 0 }
-                } else {
-                    0
-                };
-                local g_b = if k == ti_expr_bin_and_or() && in_eq { 1 } else { 0 };
-                local p1 = q_push_child(pe[0], pg[0], nd.a, g_a);
-                local p2 = q_push_child(p1[0], p1[1], nd.b, g_b);
-                local p3 = q_push_child(p2[0], p2[1], nd.c, 0);
-                q_push_extras(p3[0], p3[1], extras, nd.extra_start, nd.extra_len, 0)
-            };
-            s_expr' = next_stk[0];
-            s_guard' = next_stk[1];
-            equiv_errs' = if eq_fail || unwrap_cyc { equiv_errs + 1 } else { equiv_errs };
-            sig_errs' = if id_fail { sig_errs + 1 } else { sig_errs };
-            first_bad' = if first_bad < 0 && (eq_fail || id_fail || unwrap_cyc) {
-                eid
-            } else {
-                first_bad
-            };
-            steps' = steps + 1;
-        };
-        local cycle_err = if st.s_expr.len > 0 { 1 } else { 0 };
-        (st.equiv_errs + cycle_err, st.sig_errs, st.first_bad)
-    };
-
-// Validates a complete declaration (`@intrinsic` contract + `@equivalent` query walk).
-ti_check_decl_full(
-    d: TiDeclSpec,
-    nodes: [TiExprNode],
-    extras: [int],
-) -> TiCheckReport = {
-    local d_err = ti_check_intrinsic_decl(d);
-    local rest_e = if d_err == ti_diag_intrinsic_restricted() { 1 } else { 0 };
-    local d_sig_e = if d_err == ti_diag_signature_mismatch() { 1 } else { 0 };
-    local q = ti_walk_target_queries(nodes, extras, d.body_expr);
-    local total = rest_e + d_sig_e + q[0] + q[1];
-    TiCheckReport(
-        ok: total == 0,
-        err_count: total,
-        restricted_errs: rest_e,
-        sig_mismatch_errs: d_sig_e + q[1],
-        equiv_guard_errs: q[0],
-        first_bad_node: q[2],
-    )
-};
+/// Validates complete declaration [d] (`@intrinsic` contract + `@equivalent` query walk).
+ti_check_decl_full(d: TiDeclSpec, nodes: [TiExprNode], extras: [int]) -> TiCheckReport {
+  d_err = ti_check_intrinsic_decl(d);
+  rest_e = if d_err == ti_diag_intrinsic_restricted() { 1 } else { 0 };
+  d_sig_e = if d_err == ti_diag_signature_mismatch() { 1 } else { 0 };
+  q = ti_walk_target_queries(nodes, extras, d.body_expr);
+  total = rest_e + d_sig_e + q[0] + q[1];
+  TiCheckReport(
+    ok: total == 0,
+    err_count: total,
+    restricted_errs: rest_e,
+    sig_mismatch_errs: d_sig_e + q[1],
+    equiv_guard_errs: q[0],
+    first_bad_node: q[2],
+  )
+}

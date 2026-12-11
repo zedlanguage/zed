@@ -1,155 +1,231 @@
-// Public self-hosted `@intrinsic` compiler facade (`zed/compiler/intrinsics.zed`,
-// `R9-04b/target-intrinsics-selfhost`, `design/05-04 §5b.1–§5b.5`), bound onto
-// `libzed.core.ds` with zero ambient host capabilities (`PortCaps = []`).
+//! Public self-hosted `@intrinsic` compiler facade (`zed/compiler/intrinsics.zed`,
+//! `R9-04b/target-intrinsics-selfhost`, `design/05-04 §5b.1–§5b.5`), bound onto `libzed.core.ds` with zero
+//! ambient host capabilities (`PortCaps = []`).
 
 import intrinsics.catalog as tic;
+
 import intrinsics.query_check as tiq;
+
 import intrinsics.stage as tis;
 
 // --- Public Catalog, Query-Check & Staging Facade ---
 
+/// Returns the required ISA feature bitmask for `(arch, id)` (`-1` for pure-Zed fallback only).
 ti_compile_req_mask(arch: int, id: int) -> int = tic.ti_required_feature_mask(arch, id);
+
+/// Looks up canonical signature and constant-time metadata for intrinsic [id].
 ti_compile_sig(id: int) -> tic.TiSig = tic.ti_sig_for_id(id);
+
+/// Returns the baseline CPU tier descriptor for architecture [arch].
 ti_compile_tier_baseline(arch: int) -> tic.TiCpuTier = tic.ti_tier_baseline(arch);
+
+/// Resolves named microarchitecture tier [slug] for architecture [arch].
 ti_compile_tier_named(arch: int, slug: int) -> tic.TiCpuTier = tic.ti_tier_named(arch, slug);
+
+/// Derives a host CPU tier descriptor from [arch] and detected feature bitmask [mask].
 ti_compile_tier_from_host(arch: int, mask: int) -> tic.TiCpuTier = tic.ti_tier_from_host_mask(arch, mask);
+
+/// Selects the highest matching tier index in [reqs] satisfied by [host_mask].
 ti_compile_select_tier(host_mask: int, reqs: [int]) -> int = tic.ti_select_tier_arr(host_mask, reqs);
 
+/// Computes effective native vs fallback lowering for `(arch, tier_mask, id)` with `DIT_DOIT` gating.
 ti_compile_effective_lowering(
-    arch: int, tier_mask: int, ct_dit_active: bool, id: int, in_cryptosafe: bool,
+  arch: int,
+  tier_mask: int,
+  ct_dit_active: bool,
+  id: int,
+  in_cryptosafe: bool,
 ) -> tic.TiLowering = tic.ti_effective_lowering(arch, tier_mask, ct_dit_active, id, in_cryptosafe);
 
-ti_compile_check_decl(d: tiq.TiDeclSpec, nodes: [tiq.TiExprNode], extras: [int]) -> tiq.TiCheckReport =
-    tiq.ti_check_decl_full(d, nodes, extras);
+/// Runs full `@intrinsic` declaration validation and iterative `@equivalent` query checking on [d].
+ti_compile_check_decl(
+  d: tiq.TiDeclSpec,
+  nodes: [tiq.TiExprNode],
+  extras: [int],
+) -> tiq.TiCheckReport = tiq.ti_check_decl_full(d, nodes, extras);
 
+/// Runs `O(T * (V + E))` multi-tier intrinsic specialization and fallback tree-shaking on [m].
 ti_compile_stage(m: tis.TiStageModule) -> tis.TiStageReport = tis.ti_stage_module(m);
 
-ti_mk_expr(kind: int, a: int, b: int, c: int, es: int, el: int, imm: int) -> tiq.TiExprNode =
-    tiq.TiExprNode(kind: kind, a: a, b: b, c: c, extra_start: es, extra_len: el, imm: imm);
+/// Constructs a query-checker AST node (`TiExprNode`).
+ti_mk_expr(kind: int, a: int, b: int, c: int, es: int, el: int, imm: int) -> tiq.TiExprNode = tiq.TiExprNode(
+  kind:,
+  a:,
+  b:,
+  c:,
+  extra_start: es,
+  extra_len: el,
+  imm:,
+);
 
+/// Constructs an `@intrinsic` declaration specification (`TiDeclSpec`).
 ti_mk_decl(
-    has_i: bool, trusted: bool, is_fn: bool, id: int, ar: int,
-    p0: int, p1: int, p2: int, ret: int, body: int,
+  has_i: bool,
+  trusted: bool,
+  is_fn: bool,
+  id: int,
+  ar: int,
+  p0: int,
+  p1: int,
+  p2: int,
+  ret: int,
+  body: int,
 ) -> tiq.TiDeclSpec = tiq.TiDeclSpec(
-    has_intrinsic: has_i, trusted_unit: trusted, is_func_decl: is_fn,
-    intrinsic_id: id, arity: ar, p0: p0, p1: p1, p2: p2, ret: ret, body_expr: body,
+  has_intrinsic: has_i,
+  trusted_unit: trusted,
+  is_func_decl: is_fn,
+  intrinsic_id: id,
+  arity: ar,
+  p0:,
+  p1:,
+  p2:,
+  ret:,
+  body_expr: body,
 );
 
-ti_mk_stage_node(op: int, a: int, b: int, c: int) -> tis.TiStageNode =
-    tis.TiStageNode(op: op, a: a, b: b, c: c);
+/// Constructs a stage-IR node (`TiStageNode`).
+ti_mk_stage_node(op: int, a: int, b: int, c: int) -> tis.TiStageNode = tis.TiStageNode(op:, a:, b:, c:);
 
+/// Constructs a stage-IR function descriptor (`TiStageFunc`).
 ti_mk_stage_func(
-    fid: int, is_i: bool, iid: int, cs: bool, ent: bool, exp: bool, ns: int, nl: int,
+  fid: int,
+  is_i: bool,
+  iid: int,
+  cs: bool,
+  ent: bool,
+  exp: bool,
+  ns: int,
+  nl: int,
 ) -> tis.TiStageFunc = tis.TiStageFunc(
-    func_id: fid, is_intrinsic: is_i, intrinsic_id: iid, is_cryptosafe: cs,
-    is_entry: ent, exported: exp, node_start: ns, node_len: nl,
+  func_id: fid,
+  is_intrinsic: is_i,
+  intrinsic_id: iid,
+  is_cryptosafe: cs,
+  is_entry: ent,
+  exported: exp,
+  node_start: ns,
+  node_len: nl,
 );
 
+/// Constructs a multi-tier staging module (`TiStageModule`).
 ti_mk_stage_mod(
-    funcs: [tis.TiStageFunc], nodes: [tis.TiStageNode], tiers: [tic.TiCpuTier],
-) -> tis.TiStageModule = tis.TiStageModule(funcs: funcs, nodes: nodes, tiers: tiers);
+  funcs: [tis.TiStageFunc],
+  nodes: [tis.TiStageNode],
+  tiers: [tic.TiCpuTier],
+) -> tis.TiStageModule = tis.TiStageModule(funcs:, nodes:, tiers:);
 
 // --- Zero-Allocation `O(1)` & Linear `O(N)` PMU Scaling Fixtures & Probes ---
 
-// Pure `O(1)` zero-allocation tier selection probe (`0 B` heap alloc).
-ti_probe_tier_select_o1(host_mask: int, r0: int, r1: int, r2: int) -> int =
-    tic.ti_select_tier_0b(host_mask, r0, r1, r2, 0, 3);
+/// Pure `O(1)` zero-allocation tier selection probe (`0 B` heap alloc).
+ti_probe_tier_select_o1(host_mask: int, r0: int, r1: int, r2: int) -> int = tic.ti_select_tier_0b(
+  host_mask,
+  r0,
+  r1,
+  r2,
+  0,
+  3,
+);
 
-// Pure `O(1)` zero-allocation intrinsic lowering lookup probe (`0 B` heap alloc).
-ti_probe_lowering_o1(arch: int, tier_mask: int, id: int) -> int =
-    if tic.ti_tier_supports(arch, tier_mask, id) { 1 } else { 0 };
+/// Pure `O(1)` zero-allocation intrinsic lowering lookup probe (`0 B` heap alloc).
+ti_probe_lowering_o1(arch: int, tier_mask: int, id: int) -> int = if tic.ti_tier_supports(
+  arch,
+  tier_mask,
+  id,
+) { 1 } else { 0 };
 
-// Builds a `2 + n`-function multi-tier staging module: 2 intrinsic fallback bodies
-// (`bit.popcount` + `math.fma`) and `n` tier-sensitive caller functions across `baseline, v3`.
-ti_bench_build_stage_mod(n: int) -> tis.TiStageModule = {
-    local cnt = if n < 4 { 4 } else { n };
-    local f0 = ti_mk_stage_func(0, true, 0, false, false, true, 0, 0);
-    local f1 = ti_mk_stage_func(1, true, 8, false, false, true, 0, 0);
-    local built = loop i {
-        while i < cnt;
-        initial fs: [tis.TiStageFunc] = [f0, f1];
-        initial ns: [tis.TiStageNode] = [];
-        local base = ns.len;
-        local n1 = ns.push(ti_mk_stage_node(tis.ti_st_query(), 0, -1, -1))
-            .push(ti_mk_stage_node(tis.ti_st_gamma(), 0, 2, 3))
-            .push(ti_mk_stage_node(tis.ti_st_direct_call(), 0, -1, -1))
-            .push(ti_mk_stage_node(tis.ti_st_direct_call(), 1, -1, -1));
-        ns' = n1;
-        fs' = fs.push(ti_mk_stage_func(i + 2, false, -1, false, i == 0, i == 0, base, 4));
-    };
-    ti_mk_stage_mod(built.fs, built.ns, [tic.ti_tier_baseline(0), tic.ti_tier_named(0, 1)])
-};
+/// Builds a `2 + n`-function multi-tier staging module (`baseline, v3`) for scaling benchmarks.
+ti_bench_build_stage_mod(n: int) -> tis.TiStageModule {
+  cnt = if n < 4 { 4 } else { n };
+  f0 = ti_mk_stage_func(0, true, 0, false, false, true, 0, 0);
+  f1 = ti_mk_stage_func(1, true, 8, false, false, true, 0, 0);
+  built = loop i {
+    while i < cnt;
+    initial .fs: [tis.TiStageFunc] = [f0, f1];
+    initial .ns: [tis.TiStageNode] = [];
+    base = ns.len;
+    n1 = ns
+      .push(ti_mk_stage_node(tis.ti_st_query(), 0, -1, -1))
+      .push(ti_mk_stage_node(tis.ti_st_gamma(), 0, 2, 3))
+      .push(ti_mk_stage_node(tis.ti_st_direct_call(), 0, -1, -1))
+      .push(ti_mk_stage_node(tis.ti_st_direct_call(), 1, -1, -1));
+    ns' = n1;
+    fs' = fs.push(ti_mk_stage_func(i + 2, false, -1, false, i == 0, i == 0, base, 4));
+  };
+  ti_mk_stage_mod(built.fs, built.ns, [tic.ti_tier_baseline(0), tic.ti_tier_named(0, 1)])
+}
 
-// Strict `O(T * (V + E))` linear multi-tier specialization + fallback shake probe.
-ti_probe_stage_linear(m: tis.TiStageModule) -> int = {
-    local r = tis.ti_stage_module(m);
-    if r.ok {
-        r.pruned_queries + r.pruned_gammas + r.tier_variants_created + r.fallbacks_retained
-    } else {
-        -1
-    }
-};
+/// Strict `O(T * (V + E))` linear multi-tier specialization and fallback tree-shake probe.
+ti_probe_stage_linear(m: tis.TiStageModule) -> int {
+  r = tis.ti_stage_module(m);
+  if r.ok { r.pruned_queries + r.pruned_gammas + r.tier_variants_created + r.fallbacks_retained } else { -1 }
+}
 
 // --- End-to-End Self-Check Covering Catalog, `@equivalent`, Staging & `DIT_DOIT` ---
 
-ti_self_check() -> int = {
-    // 1. Catalog + `@cryptosafe` `DIT_DOIT` gating across x86-64, AArch64, ArmSoftfp, Wasm32, RISC-V.
-    local x64_v3 = tic.ti_tier_named(0, 1);
-    local x64_base = tic.ti_tier_baseline(0);
-    local cat_ok = tic.ti_tier_supports(0, x64_v3.req_mask, 0)
-        && !tic.ti_tier_supports(0, x64_base.req_mask, 0)
-        && tic.ti_tier_supports(0, x64_v3.req_mask, 8)
-        && !tic.ti_tier_supports(2, 0, 7)
-        && tic.ti_tier_supports(3, 0, 0)
-        && !tic.ti_tier_supports(3, 0, 24)
-        && tic.ti_tier_supports(3, tic.ti_feat_wasm_simd128(), 24)
-        && tic.ti_effective_lowering(0, x64_v3.req_mask, true, 0, true).is_native
-        && !tic.ti_effective_lowering(0, x64_v3.req_mask, false, 0, true).is_native
-        && !tic.ti_effective_lowering(0, x64_v3.req_mask, true, 7, true).is_native
-        && tic.ti_select_tier_0b(x64_v3.req_mask, 1, 1023, 16383, 0, 3) == 1;
+/// Runs the end-to-end `@intrinsic` self-check covering catalog, `@equivalent`, staging, and `DIT_DOIT`.
+ti_self_check() -> int {
+  // 1. Catalog + `@cryptosafe` `DIT_DOIT` gating across x86-64, AArch64, ArmSoftfp, Wasm32, RISC-V.
+  x64_v3 = tic.ti_tier_named(0, 1);
+  x64_base = tic.ti_tier_baseline(0);
+  cat_ok = tic.ti_tier_supports(0, x64_v3.req_mask, 0)
+    && !tic.ti_tier_supports(0, x64_base.req_mask, 0)
+    && tic.ti_tier_supports(0, x64_v3.req_mask, 8)
+    && !tic.ti_tier_supports(2, 0, 7)
+    && tic.ti_tier_supports(3, 0, 0)
+    && !tic.ti_tier_supports(3, 0, 24)
+    && tic.ti_tier_supports(3, tic.ti_feat_wasm_simd128(), 24)
+    && tic.ti_effective_lowering(0, x64_v3.req_mask, true, 0, true).is_native
+    && !tic.ti_effective_lowering(0, x64_v3.req_mask, false, 0, true).is_native
+    && !tic.ti_effective_lowering(0, x64_v3.req_mask, true, 7, true).is_native
+    && tic.ti_select_tier_0b(x64_v3.req_mask, 1, 1023, 16383, 0, 3) == 1;
 
-    // 2. `@intrinsic` decl validation + `@equivalent` query check (allow in cond, reject in body/block).
-    local d_ok = ti_mk_decl(true, true, true, 0, 1, 0, -1, -1, 0, 0);
-    local d_user = ti_mk_decl(true, false, true, 0, 1, 0, -1, -1, 0, -1);
-    local d_bad_sig = ti_mk_decl(true, true, true, 8, 2, 1, 1, -1, 1, -1);
-    local ok_nodes = [
-        ti_mk_expr(tiq.ti_expr_annot_equiv(), 1, -1, -1, 0, 0, -1),
-        ti_mk_expr(tiq.ti_expr_if(), 2, 3, 3, 0, 0, -1),
-        ti_mk_expr(tiq.ti_expr_target_has_intrinsic(), -1, -1, -1, 0, 0, 0),
-        ti_mk_expr(tiq.ti_expr_other(), -1, -1, -1, 0, 0, -1),
-    ];
-    local bad_nodes = [
-        ti_mk_expr(tiq.ti_expr_block(), 1, -1, -1, 0, 0, -1),
-        ti_mk_expr(tiq.ti_expr_target_has_intrinsic(), -1, -1, -1, 0, 0, 0),
-    ];
-    local chk_ok = tiq.ti_check_decl_full(d_ok, ok_nodes, []).ok
-        && tiq.ti_check_decl_full(d_user, [], []).restricted_errs == 1
-        && tiq.ti_check_decl_full(d_bad_sig, [], []).sig_mismatch_errs == 1
-        && tiq.ti_check_decl_full(
-            ti_mk_decl(false, false, true, -1, 0, -1, -1, -1, 0, 0),
-            bad_nodes, [],
-        ).equiv_guard_errs == 1;
+  // 2. `@intrinsic` decl validation + `@equivalent` query check (allow in cond, reject in body/block).
+  d_ok = ti_mk_decl(true, true, true, 0, 1, 0, -1, -1, 0, 0);
+  d_user = ti_mk_decl(true, false, true, 0, 1, 0, -1, -1, 0, -1);
+  d_bad_sig = ti_mk_decl(true, true, true, 8, 2, 1, 1, -1, 1, -1);
+  ok_nodes = [
+    ti_mk_expr(tiq.ti_expr_annot_equiv(), 1, -1, -1, 0, 0, -1),
+    ti_mk_expr(tiq.ti_expr_if(), 2, 3, 3, 0, 0, -1),
+    ti_mk_expr(tiq.ti_expr_target_has_intrinsic(), -1, -1, -1, 0, 0, 0),
+    ti_mk_expr(tiq.ti_expr_other(), -1, -1, -1, 0, 0, -1),
+  ];
+  bad_nodes = [
+    ti_mk_expr(tiq.ti_expr_block(), 1, -1, -1, 0, 0, -1),
+    ti_mk_expr(tiq.ti_expr_target_has_intrinsic(), -1, -1, -1, 0, 0, 0),
+  ];
+  chk_ok = tiq.ti_check_decl_full(d_ok, ok_nodes, []).ok
+    && tiq.ti_check_decl_full(d_user, [], []).restricted_errs == 1
+    && tiq.ti_check_decl_full(d_bad_sig, [], []).sig_mismatch_errs == 1
+    && tiq.ti_check_decl_full(
+      ti_mk_decl(false, false, true, -1, 0, -1, -1, -1, 0, 0),
+      bad_nodes,
+      [],
+    ).equiv_guard_errs
+      == 1;
 
-    // 3. Staging: single-tier v3 prunes native-only `popcount` fallback, retains `FuncRef` `bswap`,
-    //    and multi-tier `baseline, v3` synthesizes 2 variants + retains baseline fallback.
-    local m_single = ti_mk_stage_mod(
-        [
-            ti_mk_stage_func(0, true, 0, false, false, true, 0, 0),
-            ti_mk_stage_func(1, true, 5, false, false, true, 0, 0),
-            ti_mk_stage_func(2, false, -1, false, true, true, 0, 2),
-        ],
-        [
-            ti_mk_stage_node(tis.ti_st_direct_call(), 0, -1, -1),
-            ti_mk_stage_node(tis.ti_st_func_ref(), 1, -1, -1),
-        ],
-        [x64_v3],
-    );
-    local r_single = tis.ti_stage_module(m_single);
-    local r_multi = tis.ti_stage_module(ti_bench_build_stage_mod(4));
-    local st_ok = r_single.ok && r_single.fallbacks_pruned == 1 && r_single.fallbacks_retained == 1
-        && r_multi.ok && r_multi.specialized_funcs == 4 && r_multi.tier_variants_created == 8
-        && r_multi.pruned_queries == 8 && r_multi.pruned_gammas == 8
-        && r_multi.fallbacks_pruned == 1 && r_multi.fallbacks_retained == 1;
+  // 3. Staging: single-tier v3 prunes native-only `popcount` fallback, retains `FuncRef` `bswap`, and
+  //    multi-tier `baseline, v3` synthesizes 2 variants + retains baseline fallback.
+  m_single = ti_mk_stage_mod(
+    [
+      ti_mk_stage_func(0, true, 0, false, false, true, 0, 0),
+      ti_mk_stage_func(1, true, 5, false, false, true, 0, 0),
+      ti_mk_stage_func(2, false, -1, false, true, true, 0, 2),
+    ],
+    [ti_mk_stage_node(tis.ti_st_direct_call(), 0, -1, -1), ti_mk_stage_node(tis.ti_st_func_ref(), 1, -1, -1)],
+    [x64_v3],
+  );
+  r_single = tis.ti_stage_module(m_single);
+  r_multi = tis.ti_stage_module(ti_bench_build_stage_mod(4));
+  st_ok = r_single.ok
+    && r_single.fallbacks_pruned == 1
+    && r_single.fallbacks_retained == 1
+    && r_multi.ok
+    && r_multi.specialized_funcs == 4
+    && r_multi.tier_variants_created == 8
+    && r_multi.pruned_queries == 8
+    && r_multi.pruned_gammas == 8
+    && r_multi.fallbacks_pruned == 1
+    && r_multi.fallbacks_retained == 1;
 
-    if cat_ok && chk_ok && st_ok { 1 } else { 0 }
-};
+  if cat_ok && chk_ok && st_ok { 1 } else { 0 }
+}

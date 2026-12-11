@@ -1,97 +1,164 @@
-// Self-hosted Layer-0 source spans, UTF-8 boundary helpers, O(log L) line/column
-// index, and immutable source map (`zed/compiler/span.zed`), bound directly onto
-// external `libzed.core.brand` and `libzed.text.text`.
+//! Self-hosted Layer-0 source spans, UTF-8 boundary helpers, O(log L) line/column index, and immutable source
+//! map (`zed/compiler/span.zed`), bound directly onto external `libzed.core.brand` and `libzed.text.text`.
 
 import libzed.core.brand as lb;
+
 import libzed.core.brand.{ByteOff, FileIdx, LineIdx};
+
 import libzed.text.text as lt;
+
 import libzed.text.text.{LineIndex, SourceMap, Span};
 
 // --- Brand Aliases & Constructors ---
 
+/// Branded source-file identifier alias bound to `libzed.core.brand.FileIdx`.
 type FileId = FileIdx;
+
+/// Branded UTF-8 byte offset alias bound to `libzed.core.brand.ByteOff`.
 type BytePos = ByteOff;
+
+/// Branded 0-based line number alias bound to `libzed.core.brand.LineIdx`.
 type LineNo = LineIdx;
 
+/// Wraps raw integer index [raw] as a branded [`FileId`].
 file_id(raw: int) -> FileId = lb.file_idx(raw);
+
+/// Extracts the raw integer index from [id].
 file_id_raw(id: FileId) -> int = lb.file_raw(id);
+
+/// Returns `true` iff [id] is a valid non-negative file identifier.
 file_id_is_valid(id: FileId) -> bool = lb.file_is_valid(id);
 
+/// Wraps raw byte offset [raw] as a branded [`BytePos`].
 byte_pos(raw: int) -> BytePos = lb.byte_off(raw);
+
+/// Extracts the raw byte offset from [pos].
 byte_pos_raw(pos: BytePos) -> int = lb.byte_off_raw(pos);
 
+/// Wraps raw line index [raw] as a branded [`LineNo`].
 line_no(raw: int) -> LineNo = lb.line_idx(raw);
+
+/// Extracts the raw line index from [ln].
 line_no_raw(ln: LineNo) -> int = lb.line_raw(ln);
 
-LineCol(line: int, col: int) -> lt.LineCol = lt.LineCol(line: line, col: col);
+/// Constructs a 1-based `(line, col)` position record.
+LineCol(line: int, col: int) -> lt.LineCol = lt.LineCol(line:, col:);
 
-SourceFile(id: FileId, name: Utf8String, content: [int], lines: LineIndex) -> lt.SourceFile =
-    lt.SourceFile(id: id, name: name, content: content, lines: lines);
+/// Constructs an immutable `SourceFile` record with prebuilt [lines].
+SourceFile(id: FileId, name: Utf8String, content: [int], lines: LineIndex) -> lt.SourceFile = lt.SourceFile(
+  id:,
+  name:,
+  content:,
+  lines:,
+);
 
 // --- Source Spans ---
 
+/// Constructs a byte [`Span`] in [file] over `[start, end)`.
 span_new(file: FileId, start: int, end: int) -> Span = lt.span_new(file, start, end);
+
+/// Returns the canonical empty synthetic span `(file=0, 0..0)`.
 span_synthetic() -> Span = lt.span_new(lb.file_idx(0), 0, 0);
+
+/// Returns the byte length of [sp].
 span_len(sp: Span) -> int = lt.span_len(sp);
+
+/// Returns `true` iff [sp] has zero byte length.
 span_is_empty(sp: Span) -> bool = lt.span_is_empty(sp);
+
+/// Merges two spans [a] and [b] into their enclosing hull.
 span_merge(a: Span, b: Span) -> Span = lt.span_merge(a, b);
+
+/// Returns `true` iff byte offset [pos] lies inside [sp].
 span_contains_pos(sp: Span, pos: int) -> bool = lt.span_contains_off(sp, pos);
+
+/// Returns `true` iff spans [a] and [b] overlap in the same file.
 span_overlaps(a: Span, b: Span) -> bool = lt.span_overlaps(a, b);
+
+/// Compares spans [a] and [b] deterministically by `(file, start, end)`.
 span_cmp(a: Span, b: Span) -> Ordering = lt.span_cmp(a, b);
 
 // --- RFC 3629 UTF-8 Helpers ---
 
+/// Returns `true` iff byte [b] is a UTF-8 continuation byte (`0x80..=0xBF`).
 utf8_is_cont(b: int) -> bool = lt.utf8_is_cont(b);
+
+/// Returns the expected UTF-8 sequence byte width for lead byte [b] (or `0` if invalid).
 utf8_lead_len(b: int) -> int = lt.utf8_lead_len(b);
+
+/// Validates byte slice [bs] against RFC 3629 UTF-8 rules.
 utf8_validate_u8(bs: [int]) -> #ok | #badUtf8(at: int) = lt.utf8_validate_u8(bs);
+
+/// Floors byte index [idx] in [bs] down to the nearest UTF-8 scalar boundary.
 utf8_floor_boundary(bs: [int], idx: int) -> int = lt.utf8_floor_boundary(bs, idx);
+
+/// Rounds byte index [idx] in [bs] up to the nearest UTF-8 scalar boundary.
 utf8_ceil_boundary(bs: [int], idx: int) -> int = lt.utf8_ceil_boundary(bs, idx);
-utf8_scalar_count_range(bs: [int], lo: int, hi: int) -> int =
-    lt.utf8_scalar_count_range(bs, lo, hi);
+
+/// Counts UTF-8 scalar values in byte range `[lo, hi)` of [bs].
+utf8_scalar_count_range(bs: [int], lo: int, hi: int) -> int = lt.utf8_scalar_count_range(bs, lo, hi);
+
+/// Normalizes CRLF/CR line endings in [bs] to LF (`0x0A`).
 normalize_newlines_u8(bs: [int]) -> [int] = lt.normalize_newlines_u8(bs);
 
 // --- LineIndex & SourceMap ---
 
+/// Builds an `O(log L)` [`LineIndex`] over byte slice [bs].
 line_index_build(bs: [int]) -> LineIndex = lt.line_index_build(bs);
+
+/// Returns the total line count indexed by [idx].
 line_index_line_count(idx: LineIndex) -> int = lt.line_index_line_count(idx);
+
+/// Maps byte [offset] to its 0-based [`LineNo`] in `O(log L)`.
 line_index_line_at(idx: LineIndex, offset: int) -> LineNo = lt.line_index_line_at(idx, offset);
-line_index_col_at(idx: LineIndex, bs: [int], offset: int) -> lt.LineCol =
-    lt.line_index_col_at(idx, bs, offset);
 
-// Returns byte range `[start, end)` of 0-based line `li` excluding trailing LF.
-line_index_line_range(idx: LineIndex, bs: [int], li: int) -> (int, int) =
-    if li < 0 || li >= idx.line_starts.len {
-        (0, 0)
-    } else {
-        local lo = idx.line_starts[li] else #outOfBounds -> 0;
-        local raw_hi = if li + 1 < idx.line_starts.len {
-            idx.line_starts[li + 1] else #outOfBounds -> idx.byte_len
-        } else {
-            idx.byte_len
-        };
-        local hi = if raw_hi > lo && (bs[raw_hi - 1] else #outOfBounds -> 0) == 10 {
-            raw_hi - 1
-        } else {
-            raw_hi
-        };
-        (lo, hi)
-    };
+/// Maps byte [offset] in [bs] to its 1-based `(line, col)` coordinate.
+line_index_col_at(idx: LineIndex, bs: [int], offset: int) -> lt.LineCol = lt.line_index_col_at(
+  idx,
+  bs,
+  offset,
+);
 
+/// Returns byte range `[start, end)` of 0-based line [li] excluding trailing LF.
+line_index_line_range(idx: LineIndex, bs: [int], li: int) -> (int, int) = if li < 0
+  || li >= idx.line_starts.len { (0, 0) } else {
+  lo = idx.line_starts[li] else #outOfBounds -> 0;
+  raw_hi = if li + 1 < idx.line_starts.len {
+    idx.line_starts[li + 1] else #outOfBounds -> idx.byte_len
+  } else { idx.byte_len };
+  hi = if raw_hi > lo && (bs[raw_hi - 1] else #outOfBounds -> 0) == 10 { raw_hi - 1 } else { raw_hi };
+  (lo, hi)
+};
+
+/// Constructs an empty immutable [`SourceMap`].
 source_map_new() -> SourceMap = lt.source_map_new();
-source_map_len(sm: SourceMap) -> int = lt.source_map_len(sm);
-source_map_add(sm: SourceMap, name: Utf8String, content: [int]) -> (SourceMap, FileId) =
-    lt.source_map_add(sm, name, content);
-source_map_get(sm: SourceMap, fid: FileId) -> lt.SourceFile | #outOfBounds =
-    lt.source_map_get(sm, fid);
-source_map_line_col(sm: SourceMap, fid: FileId, pos: BytePos) -> lt.LineCol | #outOfBounds =
-    lt.source_map_line_col(sm, fid, pos);
 
-source_map_span_bytes(sm: SourceMap, sp: Span) -> [int] | #outOfBounds =
-    match lt.source_map_get(sm, sp.file) {
-        #outOfBounds -> #outOfBounds,
-        sf -> {
-            local s = clamp(lb.byte_off_raw(sp.start), 0, sf.content.len);
-            local e = clamp(lb.byte_off_raw(sp.end), s, sf.content.len);
-            sf.content.slice(s, e)
-        },
-    };
+/// Returns the number of registered source files in [sm].
+source_map_len(sm: SourceMap) -> int = lt.source_map_len(sm);
+
+/// Registers source file [name] with bytes [content] into [sm], returning `(next_sm, file_id)`.
+source_map_add(sm: SourceMap, name: Utf8String, content: [int]) -> (SourceMap, FileId) = lt.source_map_add(
+  sm,
+  name,
+  content,
+);
+
+/// Looks up registered file [fid] in [sm], returning `#outOfBounds` if missing.
+source_map_get(sm: SourceMap, fid: FileId) -> lt.SourceFile | #outOfBounds = lt.source_map_get(sm, fid);
+
+/// Resolves `(fid, pos)` in [sm] to a 1-based `(line, col)` coordinate.
+source_map_line_col(sm: SourceMap, fid: FileId, pos: BytePos) -> lt.LineCol
+  | #outOfBounds = lt.source_map_line_col(sm, fid, pos);
+
+/// Slices the clamped source bytes covered by span [sp] from [sm].
+source_map_span_bytes(sm: SourceMap, sp: Span) -> [int] | #outOfBounds = match lt.source_map_get(
+  sm,
+  sp.file,
+) {
+  #outOfBounds -> #outOfBounds,
+  sf -> {
+    s = clamp(lb.byte_off_raw(sp.start), 0, sf.content.len);
+    e = clamp(lb.byte_off_raw(sp.end), s, sf.content.len);
+    sf.content.slice(s, e)
+  },
+};

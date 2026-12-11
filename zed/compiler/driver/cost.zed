@@ -1,378 +1,465 @@
-// Self-hosted driver `@cost(#required)` compiler-pass scaling validator,
-// structured `DriverDiag` aggregation, RFC-8259 JSON escaping, and `P13(2)`
-// opt-in `Severity::Remark` channel (`zed/compiler/driver/cost.zed`), bound
-// onto external `libzed.text.text`.
+//! Self-hosted driver `@cost(#required)` compiler-pass scaling validator, structured `DriverDiag`
+//! aggregation, RFC-8259 JSON escaping, and `P13(2)` opt-in `Severity::Remark` channel
+//! (`zed/compiler/driver/cost.zed`), bound onto external `libzed.text.text`.
 
 import libzed.text.text as lt;
 
 // --- `@cost(#required)` Compiler Scaling Classes & Contract Validator ---
 
 cost_class_o1() -> int = 0;
+
 cost_class_ologn() -> int = 1;
+
 cost_class_on() -> int = 2;
+
 cost_class_onlogn() -> int = 3;
+
 cost_class_on2() -> int = 4;
+
 cost_class_opoly() -> int = 5;
+
 cost_class_oexp() -> int = 6;
+
 cost_class_unbounded() -> int = 7;
 
 cost_rel_big_o() -> int = 0;
+
 cost_rel_little_o() -> int = 1;
+
 cost_rel_at_most() -> int = 2;
+
 cost_rel_bare_expr() -> int = 3;
 
 // Permanent diagnostic rule codes matching `crates/zed-check/src/cost_check/diag.rs`.
 cost_err_none() -> int = 0;
+
 cost_err_time_unit() -> int = 1;
+
 cost_err_unbounded() -> int = 2;
+
 cost_err_required_missing() -> int = 3;
+
 cost_err_bare_expr() -> int = 4;
+
 cost_err_invalid_annot() -> int = 5;
+
 cost_err_claim_exceeded() -> int = 6;
+
 cost_err_reason_required() -> int = 7;
 
+/// Maps permanent cost-check diagnostic [code] (`1..=7`) to its canonical rule identifier.
 cost_rule_id(code: int) -> Utf8String = match code {
-    1 -> "E_COST_TIME_UNIT",
-    2 -> "E_COST_UNBOUNDED_CLAIM",
-    3 -> "E_COST_REQUIRED_MISSING",
-    4 -> "E_COST_BARE_EXPR",
-    5 -> "E_COST_INVALID_ANNOT",
-    6 -> "E_COST_CLAIM_EXCEEDED",
-    7 -> "E_COST_REASON_REQUIRED",
-    _ -> "OK",
+  1 -> "E_COST_TIME_UNIT",
+  2 -> "E_COST_UNBOUNDED_CLAIM",
+  3 -> "E_COST_REQUIRED_MISSING",
+  4 -> "E_COST_BARE_EXPR",
+  5 -> "E_COST_INVALID_ANNOT",
+  6 -> "E_COST_CLAIM_EXCEEDED",
+  7 -> "E_COST_REASON_REQUIRED",
+  _ -> "OK",
 };
 
+/// Complexity contract specification for a single compiler pass checked against `@cost(#required)`.
 struct PassCostSpec {
-    pass_id: int,
-    has_annot: bool,
-    rel_kind: int,
-    claimed_class: int,
-    derived_class: int,
-    has_reason: bool,
-    has_time_unit: bool,
-    exact_bound: int,
-    derived_ops: int,
-    budget_ceiling: int,
+  pass_id: int,
+  has_annot: bool,
+  rel_kind: int,
+  claimed_class: int,
+  derived_class: int,
+  has_reason: bool,
+  has_time_unit: bool,
+  exact_bound: int,
+  derived_ops: int,
+  budget_ceiling: int,
 }
 
-struct CostViolation {
-    pass_id: int,
-    rule_code: int,
-    claimed_class: int,
-    derived_class: int,
+/// Complexity contract violation record returned by [`cost_check_pipeline`].
+struct CostViolation { pass_id: int, rule_code: int, claimed_class: int, derived_class: int }
+
+/// Validates single compiler pass [spec] against `@cost(#required)` and its `budget_ceiling`.
+cost_check_pass(
+  spec: PassCostSpec,
+  required_mode: bool,
+  allow_reason_waiver: bool,
+) -> int = if spec.has_time_unit { 1 } else if !spec.has_annot {
+  if required_mode { 3 } else { 0 }
+} else if spec.claimed_class == 7 { 2 } else if spec.rel_kind == 3 { 4 } else if spec.rel_kind < 0
+  || spec.rel_kind > 2
+  || spec.claimed_class < 0
+  || spec.claimed_class > 6
+  || spec.derived_class < 0
+  || spec.derived_class > 7
+  || spec.budget_ceiling < 0
+  || spec.budget_ceiling > 6
+  || spec.rel_kind == 2 && (spec.exact_bound < 0 || spec.derived_ops < 0) { 5 } else {
+  dom_ok = if spec.rel_kind == 0 { spec.derived_class <= spec.claimed_class } else if spec.rel_kind == 1 {
+    spec.derived_class < spec.claimed_class
+  } else { spec.derived_class <= spec.claimed_class && spec.derived_ops <= spec.exact_bound };
+  if !dom_ok { 6 } else if spec.claimed_class > spec.budget_ceiling
+    && !(allow_reason_waiver && spec.has_reason) { 7 } else { 0 }
+};
+
+/// Iterates [specs] collecting every [`CostViolation`] under [req_m] and [wav_m].
+local cost_check_pipeline_core(specs: [PassCostSpec], req_m: bool, wav_m: bool) -> [CostViolation] = loop i {
+  while i < specs.len;
+  initial .bad: [CostViolation] = [];
+  s = specs[i]
+    else #outOfBounds -> PassCostSpec(
+      pass_id: -1,
+      has_annot: false,
+      rel_kind: 0,
+      claimed_class: 0,
+      derived_class: 0,
+      has_reason: false,
+      has_time_unit: false,
+      exact_bound: 0,
+      derived_ops: 0,
+      budget_ceiling: 3,
+    );
+  rc = cost_check_pass(s, req_m, wav_m);
+  bad' = if rc != 0 {
+    bad.push(
+      CostViolation(
+        pass_id: s.pass_id,
+        rule_code: rc,
+        claimed_class: s.claimed_class,
+        derived_class: s.derived_class,
+      ),
+    )
+  } else { bad };
+}.bad;
+
+/// Linear `O(P)` pass complexity contract verifier across an entire compiler pipeline.
+cost_check_pipeline(
+  specs: [PassCostSpec],
+  required_mode: bool,
+  allow_reason_waiver: bool,
+) -> [CostViolation] {
+  z = specs.len == 4611686018427387903;
+  cost_check_pipeline_core(specs, required_mode != z, allow_reason_waiver != z)
 }
 
-// Validates a single compiler pass against `@cost(#required)` and `budget_ceiling` (`<= O(n log n)`).
-cost_check_pass(spec: PassCostSpec, required_mode: bool, allow_reason_waiver: bool) -> int =
-    if spec.has_time_unit { 1 }
-    else if !spec.has_annot { if required_mode { 3 } else { 0 } }
-    else if spec.claimed_class == 7 { 2 }
-    else if spec.rel_kind == 3 { 4 }
-    else if spec.rel_kind < 0 || spec.rel_kind > 2 || spec.claimed_class < 0 || spec.claimed_class > 6
-        || spec.derived_class < 0 || spec.derived_class > 7 || spec.budget_ceiling < 0 || spec.budget_ceiling > 6
-        || (spec.rel_kind == 2 && (spec.exact_bound < 0 || spec.derived_ops < 0))
-    { 5 }
-    else {
-        local dom_ok = if spec.rel_kind == 0 { spec.derived_class <= spec.claimed_class }
-            else if spec.rel_kind == 1 { spec.derived_class < spec.claimed_class }
-            else { spec.derived_class <= spec.claimed_class && spec.derived_ops <= spec.exact_bound };
-        if !dom_ok { 6 }
-        else if spec.claimed_class > spec.budget_ceiling && !(allow_reason_waiver && spec.has_reason) { 7 }
-        else { 0 }
-    };
-
-local cost_check_pipeline_core(specs: [PassCostSpec], req_m: bool, wav_m: bool) -> [CostViolation] =
-    loop i {
-        while i < specs.len;
-        initial bad: [CostViolation] = [];
-        local s = specs[i] else #outOfBounds -> PassCostSpec(
-            pass_id: -1, has_annot: false, rel_kind: 0, claimed_class: 0, derived_class: 0,
-            has_reason: false, has_time_unit: false, exact_bound: 0, derived_ops: 0, budget_ceiling: 3,
-        );
-        local rc = cost_check_pass(s, req_m, wav_m);
-        bad' = if rc != 0 {
-            bad.push(CostViolation(pass_id: s.pass_id, rule_code: rc, claimed_class: s.claimed_class, derived_class: s.derived_class))
-        } else { bad };
-    }.bad;
-
-// Linear O(P) pass complexity contract verifier across an entire compiler pipeline.
-cost_check_pipeline(specs: [PassCostSpec], required_mode: bool, allow_reason_waiver: bool) -> [CostViolation] = {
-    local z = specs.len == 4611686018427387903;
-    cost_check_pipeline_core(specs, required_mode != z, allow_reason_waiver != z)
-};
-
-// Default `@cost(#required)` specifications for all 9 self-hosted Zed compiler passes (`L0..RT`).
-cost_default_compiler_specs() -> [PassCostSpec] = {
-    local sim = loop i {
-        while i < 9;
-        initial out: [PassCostSpec] = [];
-        local cls = if i >= 4 && i <= 6 { 3 } else { 2 };
-        out' = out.push(PassCostSpec(
-            pass_id: i, has_annot: true, rel_kind: 0, claimed_class: cls, derived_class: cls,
-            has_reason: false, has_time_unit: false, exact_bound: 0, derived_ops: 0, budget_ceiling: 3,
-        ));
-    };
-    sim.out
-};
+/// Returns default `@cost(#required)` specifications for all 9 self-hosted compiler passes (`L0..RT`).
+cost_default_compiler_specs() -> [PassCostSpec] {
+  sim = loop i {
+    while i < 9;
+    initial .out: [PassCostSpec] = [];
+    cls = if i >= 4 && i <= 6 { 3 } else { 2 };
+    out' = out.push(
+      PassCostSpec(
+        pass_id: i,
+        has_annot: true,
+        rel_kind: 0,
+        claimed_class: cls,
+        derived_class: cls,
+        has_reason: false,
+        has_time_unit: false,
+        exact_bound: 0,
+        derived_ops: 0,
+        budget_ceiling: 3,
+      ),
+    );
+  };
+  sim.out
+}
 
 // --- Structured `DriverDiag`, `DiagBag`, and `P13(2)` `Severity::Remark` Channel ---
 
 diag_sev_error() -> int = 0;
+
 diag_sev_warning() -> int = 1;
+
 diag_sev_remark() -> int = 2;
 
 remark_filter_none() -> int = 0;
+
 remark_filter_all() -> int = 1;
+
 remark_filter_opt() -> int = 2;
+
 remark_filter_reuse() -> int = 3;
+
 remark_filter_tailcall() -> int = 4;
+
 remark_filter_reactive() -> int = 5;
 
-remark_filter_parse(raw: Utf8String) -> int | #invalidRemarkFilter =
-    if raw == "none" { 0 }
-    else if raw == "all" { 1 }
-    else if raw == "opt" { 2 }
-    else if raw == "reuse" { 3 }
-    else if raw == "tailcall" { 4 }
-    else if raw == "reactive" { 5 }
-    else { #invalidRemarkFilter };
+/// Parses CLI remark filter name [raw] (`none|all|opt|reuse|tailcall|reactive`) into its code.
+remark_filter_parse(raw: Utf8String) -> int | #invalidRemarkFilter = if raw == "none" { 0 } else if raw
+  == "all" { 1 } else if raw == "opt" { 2 } else if raw == "reuse" { 3 } else if raw == "tailcall" {
+  4
+} else if raw == "reactive" { 5 } else { #invalidRemarkFilter };
 
+/// Formats remark filter code [f] (`0..=5`) as its canonical CLI string.
 remark_filter_name(f: int) -> Utf8String | #invalidRemarkFilter = match f {
-    0 -> "none",
-    1 -> "all",
-    2 -> "opt",
-    3 -> "reuse",
-    4 -> "tailcall",
-    5 -> "reactive",
-    _ -> #invalidRemarkFilter,
+  0 -> "none",
+  1 -> "all",
+  2 -> "opt",
+  3 -> "reuse",
+  4 -> "tailcall",
+  5 -> "reactive",
+  _ -> #invalidRemarkFilter,
 };
 
-// Remark kinds: 1 = reuse, 2 = tailcall/contify, 3 = bounds, 4 = reactive.
-remark_filter_allows(filter: int, kind: int) -> bool =
-    if filter == 0 { false }
-    else if filter == 1 { kind >= 1 && kind <= 4 }
-    else if filter == 2 { kind >= 1 && kind <= 3 }
-    else if filter == 3 { kind == 1 }
-    else if filter == 4 { kind == 2 }
-    else if filter == 5 { kind == 4 }
-    else { false };
+/// Returns `true` iff remark [filter] enables remark [kind] (`1=reuse, 2=tailcall, 3=bounds, 4=reactive`).
+remark_filter_allows(filter: int, kind: int) -> bool = if filter == 0 { false } else if filter == 1 {
+  kind >= 1 && kind <= 4
+} else if filter == 2 { kind >= 1 && kind <= 3 } else if filter == 3 { kind == 1 } else if filter == 4 {
+  kind == 2
+} else if filter == 5 { kind == 4 } else { false };
 
-struct DriverDiag {
-    severity: int,
-    rule_id: Bytes,
-    unit_id: int,
-    message: Bytes,
-    category: Bytes,
-}
+/// Structured driver diagnostic entry carrying severity, rule id, unit id, message, and category.
+struct DriverDiag { severity: int, rule_id: Bytes, unit_id: int, message: Bytes, category: Bytes }
 
-struct DriverDiagBag {
-    items: [DriverDiag],
-    error_count: int,
-    warning_count: int,
-    remark_count: int,
-}
+/// Diagnostic accumulator tracking separate error, warning, and `P13(2)` remark counts.
+struct DriverDiagBag { items: [DriverDiag], error_count: int, warning_count: int, remark_count: int }
 
-drv_diag_bag_new() -> DriverDiagBag = DriverDiagBag(items: [], error_count: 0, warning_count: 0, remark_count: 0);
-
-drv_diag_bag_push(bag: DriverDiagBag, d: DriverDiag) -> DriverDiagBag = DriverDiagBag(
-    items: bag.items.push(d),
-    error_count: bag.error_count + (if d.severity == 0 { 1 } else { 0 }),
-    warning_count: bag.warning_count + (if d.severity == 1 { 1 } else { 0 }),
-    remark_count: bag.remark_count + (if d.severity == 2 { 1 } else { 0 }),
+/// Constructs an empty [`DriverDiagBag`].
+drv_diag_bag_new() -> DriverDiagBag = DriverDiagBag(
+  items: [],
+  error_count: 0,
+  warning_count: 0,
+  remark_count: 0,
 );
 
-// `P13(2)` invariant: `Severity::Remark` NEVER triggers fatal failure even with `--deny-warnings`.
-drv_diag_bag_is_fatal(bag: DriverDiagBag, deny_warnings: bool) -> bool =
-    bag.error_count > 0 || (deny_warnings && bag.warning_count > 0);
+/// Appends diagnostic [d] to [bag] and updates severity counters.
+drv_diag_bag_push(bag: DriverDiagBag, d: DriverDiag) -> DriverDiagBag = DriverDiagBag(
+  items: bag.items.push(d),
+  error_count: bag.error_count + if d.severity == 0 { 1 } else { 0 },
+  warning_count: bag.warning_count + if d.severity == 1 { 1 } else { 0 },
+  remark_count: bag.remark_count + if d.severity == 2 { 1 } else { 0 },
+);
+
+/// Returns `true` iff [bag] is fatal under [deny_warnings] (`P13(2)`: remarks are NEVER fatal).
+drv_diag_bag_is_fatal(bag: DriverDiagBag, deny_warnings: bool) -> bool = bag.error_count > 0
+  || deny_warnings && bag.warning_count > 0;
 
 // --- Decimal & Full RFC-8259 JSON Escaping Helpers (Delegated to `libzed.text.text`) ---
 
-// Unified byte renderer (`json_esc=true` => full RFC-8259 JSON escaping; `false` => plain text).
-local cost_render_bytes(s: Bytes, json_esc: bool) -> Utf8String =
-    loop i {
-        while i < s.len;
-        initial out = "";
-        local b = s[i] else #outOfBounds -> 0;
-        local seg = if json_esc {
-            if b == 34 { "\\\"" }
-            else if b == 92 { "\\\\" }
-            else if b == 8 { "\\b" }
-            else if b == 12 { "\\f" }
-            else if b == 10 { "\\n" }
-            else if b == 13 { "\\r" }
-            else if b == 9 { "\\t" }
-            else if b >= 32 && b <= 126 { lt.ascii_byte_str(b) }
-            else {
-                local hi = bitAnd(shr(b, 4), 15);
-                local lo = bitAnd(b, 15);
-                "\\u00" ++ lt.ascii_byte_str(if hi < 10 { 48 + hi } else { 87 + hi })
-                    ++ lt.ascii_byte_str(if lo < 10 { 48 + lo } else { 87 + lo })
-            }
-        } else if (b >= 32 && b <= 126) || b == 10 || b == 9 {
-            lt.ascii_byte_str(b)
-        } else {
-            "?"
-        };
-        out' = out ++ seg;
-    }.out;
+/// Renders byte buffer [s] with RFC-8259 JSON escaping when [json_esc] is `true`, or plain ASCII otherwise.
+local cost_render_bytes(s: Bytes, json_esc: bool) -> Utf8String = loop i {
+  while i < s.len;
+  initial .out = "";
+  b = s[i] else #outOfBounds -> 0;
+  seg = if json_esc {
+    if b == 34 { "\\\"" } else if b == 92 { "\\\\" } else if b == 8 { "\\b" } else if b == 12 {
+      "\\f"
+    } else if b == 10 { "\\n" } else if b == 13 { "\\r" } else if b == 9 { "\\t" } else if b >= 32
+      && b <= 126 { lt.ascii_byte_str(b) } else {
+      hi = bitAnd(shr(b, 4), 15);
+      lo = bitAnd(b, 15);
+      "\\u00"
+        ++ lt.ascii_byte_str(if hi < 10 { 48 + hi } else { 87 + hi })
+        ++ lt.ascii_byte_str(if lo < 10 { 48 + lo } else { 87 + lo })
+    }
+  } else if b >= 32 && b <= 126 || b == 10 || b == 9 { lt.ascii_byte_str(b) } else { "?" };
+  out' = out ++ seg;
+}.out;
 
+/// Escapes byte buffer [s] into an RFC-8259 JSON string payload.
 cost_json_escape_bytes(s: Bytes) -> Utf8String = cost_render_bytes(s, true);
+
+/// Renders byte buffer [s] into printable ASCII plain text.
 cost_bytes_to_str(s: Bytes) -> Utf8String = cost_render_bytes(s, false);
 
+/// Maps decimal digit [d] (`0..=9`) to its single-byte ASCII representation.
 local cost_digit_byte(d: int) -> Bytes = match d {
-    0 -> Bytes(48), 1 -> Bytes(49), 2 -> Bytes(50), 3 -> Bytes(51), 4 -> Bytes(52),
-    5 -> Bytes(53), 6 -> Bytes(54), 7 -> Bytes(55), 8 -> Bytes(56), _ -> Bytes(57),
+  0 -> Bytes(48),
+  1 -> Bytes(49),
+  2 -> Bytes(50),
+  3 -> Bytes(51),
+  4 -> Bytes(52),
+  5 -> Bytes(53),
+  6 -> Bytes(54),
+  7 -> Bytes(55),
+  8 -> Bytes(56),
+  _ -> Bytes(57),
 };
 
-cost_int_to_dec(n: int) -> Utf8String =
-    if n == -9223372036854775807 - 1 { "-9223372036854775808" } else { lt.int_to_dec(n) };
+/// Formats signed 64-bit integer [n] as decimal text (including `i64::MIN`).
+cost_int_to_dec(n: int) -> Utf8String = if n == -9223372036854775807 - 1 { "-9223372036854775808" } else {
+  lt.int_to_dec(n)
+};
 
-cost_int_to_bytes(n: int) -> Bytes =
-    if n == 0 {
-        Bytes(48)
-    } else if n == -9223372036854775807 - 1 {
-        Bytes(45, 57, 50, 50, 51, 51, 55, 50, 48, 51, 54, 56, 53, 52, 55, 55, 53, 56, 48, 56)
-    } else if n < 0 {
-        Bytes(45) ++ cost_int_to_bytes(-n)
-    } else {
-        local digits = loop {
-            initial rem = n;
-            initial rev: [int] = [];
-            while rem > 0;
-            rev' = rev.push(rem mod 10);
-            rem' = rem div 10;
-        };
-        local out = loop {
-            initial i = digits.rev.len - 1;
-            initial bs = Bytes();
-            while i >= 0;
-            bs' = bs ++ cost_digit_byte(digits.rev[i] else #outOfBounds -> 0);
-            i' = i - 1;
-        };
-        out.bs
-    };
+/// Formats signed 64-bit integer [n] as decimal ASCII bytes.
+cost_int_to_bytes(n: int) -> Bytes = if n == 0 { Bytes(48) } else if n == -9223372036854775807 - 1 {
+  Bytes(45, 57, 50, 50, 51, 51, 55, 50, 48, 51, 54, 56, 53, 52, 55, 55, 53, 56, 48, 56)
+} else if n < 0 { Bytes(45) ++ cost_int_to_bytes(-n) } else {
+  digits = loop {
+    initial .rem = n;
+    initial .rev: [int] = [];
+    while rem > 0;
+    rev' = rev.push(rem mod 10);
+    rem' = rem div 10;
+  };
+  out = loop {
+    initial .i = digits.rev.len - 1;
+    initial .bs = Bytes();
+    while i >= 0;
+    bs' = bs ++ cost_digit_byte(digits.rev[i] else #outOfBounds -> 0);
+    i' = i - 1;
+  };
+  out.bs
+};
 
-// Emits opt-in `Severity::Remark` diagnostics with ZERO work / allocations when `filter == 0`.
+/// Conditionally appends a single optimization remark entry to [ds] when permitted by [filter].
+local drv_push_remark(
+  ds: [DriverDiag],
+  filter: int,
+  cat_id: int,
+  count: int,
+  rule_suf: Bytes,
+  msg_pre: Bytes,
+  opt_tag: Bytes,
+  cat_suf: Bytes,
+  tagged: bool,
+) -> [DriverDiag] = if remark_filter_allows(filter, cat_id) && count > 0 {
+  body = msg_pre ++ cost_int_to_bytes(count);
+  msg = if tagged { body ++ Bytes(32, 91) ++ opt_tag ++ Bytes(93) } else { body };
+  ds.push(
+    DriverDiag(
+      severity: 2,
+      rule_id: Bytes(82, 95, 79, 80, 84, 95) ++ rule_suf,
+      unit_id: 0,
+      message: msg,
+      category: Bytes(111, 112, 116, 46) ++ cat_suf,
+    ),
+  )
+} else { ds };
+
+/// Emits opt-in `Severity::Remark` diagnostics with zero work or allocations when [filter] is `0`.
 drv_emit_opt_remarks(
-    filter: int,
-    opt_level: int,
-    reuse_sites: int,
-    contified: int,
-    tail_calls: int,
-    elided_bounds: int,
-    reactive_cutoffs: int,
-) -> [DriverDiag] =
-    if filter <= 0 || filter > 5 {
-        []
-    } else {
-        local opt_tag = if opt_level == 1 { Bytes(115, 112, 101, 101, 100) } else { Bytes(102, 97, 115, 116) };
-        local p_r = Bytes(82, 95, 79, 80, 84, 95);
-        local p_c = Bytes(111, 112, 116, 46);
-        local br_l = Bytes(32, 91);
-        local br_r = Bytes(93);
-        local d0: [DriverDiag] = [];
-        local d1: [DriverDiag] = if remark_filter_allows(filter, 1) && reuse_sites > 0 {
-            d0.push(DriverDiag(
-                severity: 2,
-                rule_id: p_r ++ Bytes(82, 69, 85, 83, 69),
-                unit_id: 0,
-                message: Bytes(114, 101, 117, 115, 101, 32) ++ cost_int_to_bytes(reuse_sites) ++ br_l ++ opt_tag ++ br_r,
-                category: p_c ++ Bytes(114, 101, 117, 115, 101),
-            ))
-        } else {
-            d0
-        };
-        local d2: [DriverDiag] = if remark_filter_allows(filter, 2) && contified > 0 {
-            d1.push(DriverDiag(
-                severity: 2,
-                rule_id: p_r ++ Bytes(67, 79, 78, 84, 73, 70, 89),
-                unit_id: 0,
-                message: Bytes(99, 111, 110, 116, 105, 102, 121, 32) ++ cost_int_to_bytes(contified) ++ br_l ++ opt_tag ++ br_r,
-                category: p_c ++ Bytes(116, 97, 105, 108, 99, 97, 108, 108),
-            ))
-        } else {
-            d1
-        };
-        local d3: [DriverDiag] = if remark_filter_allows(filter, 2) && tail_calls > 0 {
-            d2.push(DriverDiag(
-                severity: 2,
-                rule_id: p_r ++ Bytes(84, 65, 73, 76, 67, 65, 76, 76),
-                unit_id: 0,
-                message: Bytes(116, 97, 105, 108, 99, 97, 108, 108, 32) ++ cost_int_to_bytes(tail_calls) ++ br_l ++ opt_tag ++ br_r,
-                category: p_c ++ Bytes(116, 97, 105, 108, 99, 97, 108, 108),
-            ))
-        } else {
-            d2
-        };
-        local d4: [DriverDiag] = if remark_filter_allows(filter, 3) && elided_bounds > 0 {
-            d3.push(DriverDiag(
-                severity: 2,
-                rule_id: p_r ++ Bytes(66, 79, 85, 78, 68, 83),
-                unit_id: 0,
-                message: Bytes(98, 111, 117, 110, 100, 115, 32) ++ cost_int_to_bytes(elided_bounds) ++ br_l ++ opt_tag ++ br_r,
-                category: p_c ++ Bytes(98, 111, 117, 110, 100, 115),
-            ))
-        } else {
-            d3
-        };
-        if remark_filter_allows(filter, 4) && reactive_cutoffs > 0 {
-            d4.push(DriverDiag(
-                severity: 2,
-                rule_id: p_r ++ Bytes(82, 69, 65, 67, 84, 73, 86, 69),
-                unit_id: 0,
-                message: Bytes(99, 117, 116, 111, 102, 102, 32) ++ cost_int_to_bytes(reactive_cutoffs),
-                category: p_c ++ Bytes(114, 101, 97, 99, 116, 105, 118, 101),
-            ))
-        } else {
-            d4
-        }
-    };
-
-local cost_sev_label(sev: int) -> Utf8String =
-    if sev == 0 { "error" } else if sev == 1 { "warning" } else { "remark" };
-
-drv_render_diags_plain(bag: DriverDiagBag) -> Utf8String = {
-    local sim = loop i {
-        while i < bag.items.len;
-        initial out = "";
-        local d = bag.items[i] else #outOfBounds -> DriverDiag(
-            severity: 0, rule_id: Bytes(), unit_id: 0, message: Bytes(), category: Bytes()
-        );
-        local sep = if i == 0 { "" } else { "\n" };
-        out' = out ++ sep ++ cost_sev_label(d.severity) ++ "[" ++ cost_bytes_to_str(d.rule_id) ++ "]: " ++ cost_bytes_to_str(d.message);
-    };
-    sim.out
+  filter: int,
+  opt_level: int,
+  reuse_sites: int,
+  contified: int,
+  tail_calls: int,
+  elided_bounds: int,
+  reactive_cutoffs: int,
+) -> [DriverDiag] = if filter <= 0 || filter > 5 { [] } else {
+  opt_tag = if opt_level == 1 { Bytes(115, 112, 101, 101, 100) } else { Bytes(102, 97, 115, 116) };
+  d0: [DriverDiag] = [];
+  d1 = drv_push_remark(
+    d0,
+    filter,
+    1,
+    reuse_sites,
+    Bytes(82, 69, 85, 83, 69),
+    Bytes(114, 101, 117, 115, 101, 32),
+    opt_tag,
+    Bytes(114, 101, 117, 115, 101),
+    true,
+  );
+  d2 = drv_push_remark(
+    d1,
+    filter,
+    2,
+    contified,
+    Bytes(67, 79, 78, 84, 73, 70, 89),
+    Bytes(99, 111, 110, 116, 105, 102, 121, 32),
+    opt_tag,
+    Bytes(116, 97, 105, 108, 99, 97, 108, 108),
+    true,
+  );
+  d3 = drv_push_remark(
+    d2,
+    filter,
+    2,
+    tail_calls,
+    Bytes(84, 65, 73, 76, 67, 65, 76, 76),
+    Bytes(116, 97, 105, 108, 99, 97, 108, 108, 32),
+    opt_tag,
+    Bytes(116, 97, 105, 108, 99, 97, 108, 108),
+    true,
+  );
+  d4 = drv_push_remark(
+    d3,
+    filter,
+    3,
+    elided_bounds,
+    Bytes(66, 79, 85, 78, 68, 83),
+    Bytes(98, 111, 117, 110, 100, 115, 32),
+    opt_tag,
+    Bytes(98, 111, 117, 110, 100, 115),
+    true,
+  );
+  drv_push_remark(
+    d4,
+    filter,
+    4,
+    reactive_cutoffs,
+    Bytes(82, 69, 65, 67, 84, 73, 86, 69),
+    Bytes(99, 117, 116, 111, 102, 102, 32),
+    opt_tag,
+    Bytes(114, 101, 97, 99, 116, 105, 118, 101),
+    false,
+  )
 };
 
-drv_render_diags_json(bag: DriverDiagBag) -> Utf8String = {
-    local sim = loop i {
-        while i < bag.items.len;
-        initial body = "";
-        local d = bag.items[i] else #outOfBounds -> DriverDiag(
-            severity: 0, rule_id: Bytes(), unit_id: 0, message: Bytes(), category: Bytes()
-        );
-        local sep = if i == 0 { "" } else { "," };
-        body' = body
-            ++ sep
-            ++ "{\"severity\":\""
-            ++ cost_sev_label(d.severity)
-            ++ "\",\"rule\":\""
-            ++ cost_json_escape_bytes(d.rule_id)
-            ++ "\",\"unit\":"
-            ++ cost_int_to_dec(d.unit_id)
-            ++ ",\"category\":\""
-            ++ cost_json_escape_bytes(d.category)
-            ++ "\",\"message\":\""
-            ++ cost_json_escape_bytes(d.message)
-            ++ "\"}";
-    };
-    "{\"errors\":"
-        ++ cost_int_to_dec(bag.error_count)
-        ++ ",\"warnings\":"
-        ++ cost_int_to_dec(bag.warning_count)
-        ++ ",\"remarks\":"
-        ++ cost_int_to_dec(bag.remark_count)
-        ++ ",\"diagnostics\":["
-        ++ sim.body
-        ++ "]}"
+/// Maps diagnostic severity code [sev] (`0=error, 1=warning, 2=remark`) to its label.
+local cost_sev_label(sev: int) -> Utf8String = if sev == 0 { "error" } else if sev == 1 { "warning" } else {
+  "remark"
 };
+
+/// Renders every diagnostic in [bag] as deterministic newline-separated plain text.
+drv_render_diags_plain(bag: DriverDiagBag) -> Utf8String {
+  sim = loop i {
+    while i < bag.items.len;
+    initial .out = "";
+    d = bag.items[i]
+      else #outOfBounds -> DriverDiag(
+        severity: 0,
+        rule_id: Bytes(),
+        unit_id: 0,
+        message: Bytes(),
+        category: Bytes(),
+      );
+    sep = if i == 0 { "" } else { "\n" };
+    out' = out
+      ++ sep
+      ++ cost_sev_label(d.severity)
+      ++ "["
+      ++ cost_bytes_to_str(d.rule_id)
+      ++ "]: "
+      ++ cost_bytes_to_str(d.message);
+  };
+  sim.out
+}
+
+/// Renders [bag] counts and escaped diagnostics as a deterministic JSON document.
+drv_render_diags_json(bag: DriverDiagBag) -> Utf8String {
+  sim = loop i {
+    while i < bag.items.len;
+    initial .body = "";
+    d = bag.items[i]
+      else #outOfBounds -> DriverDiag(
+        severity: 0,
+        rule_id: Bytes(),
+        unit_id: 0,
+        message: Bytes(),
+        category: Bytes(),
+      );
+    sep = if i == 0 { "" } else { "," };
+    body' = body
+      ++ sep
+      ++ "{\"severity\":\""
+      ++ cost_sev_label(d.severity)
+      ++ "\",\"rule\":\""
+      ++ cost_json_escape_bytes(d.rule_id)
+      ++ "\",\"unit\":"
+      ++ cost_int_to_dec(d.unit_id)
+      ++ ",\"category\":\""
+      ++ cost_json_escape_bytes(d.category)
+      ++ "\",\"message\":\""
+      ++ cost_json_escape_bytes(d.message)
+      ++ "\"}";
+  };
+  "{\"errors\":"
+    ++ cost_int_to_dec(bag.error_count)
+    ++ ",\"warnings\":"
+    ++ cost_int_to_dec(bag.warning_count)
+    ++ ",\"remarks\":"
+    ++ cost_int_to_dec(bag.remark_count)
+    ++ ",\"diagnostics\":["
+    ++ sim.body
+    ++ "]}"
+}

@@ -1,433 +1,444 @@
-// Self-hosted Layer-3 e-graph optimizer (`zed/compiler/opt.zed`), bound directly
-// onto external `libzed.core.ds`:
-// - Flat-arena union-find with path compression & canonical smaller-root tie-breaking
-// - Congruence-closure e-graph with commutative canonicalization & hashcons rebuild
-// - Algebraic rewrite laws with `@cryptosafe`/`Wipe` and IEEE `FloatAdd` protection
-// - Proof-certificate emission, Knuth-Dijkstra acyclic extraction, & affine loop fusion
+//! Self-hosted Layer-3 e-graph optimizer (`zed/compiler/opt.zed`), bound directly onto external
+//! `libzed.core.ds`:
+//! - Flat-arena union-find with path compression & canonical smaller-root tie-breaking
+//! - Congruence-closure e-graph with commutative canonicalization & hashcons rebuild
+//! - Algebraic rewrite laws with `@cryptosafe`/`Wipe` and IEEE `FloatAdd` protection
+//! - Proof-certificate emission, Knuth-Dijkstra acyclic extraction, & affine loop fusion
 
 import libzed.core.ds as lds;
 
-struct UfUnionOut {
-    parent: Vec(int),
-    rank: Vec(int),
-    merged: bool,
-    root: int,
-}
+/// Result of union-find merge carrying updated parent/rank arrays, merge flag, and canonical root.
+struct UfUnionOut { parent: Vec(int), rank: Vec(int), merged: bool, root: int }
 
+/// Flat-arena congruence-closure e-graph with `Wipe`/float guards and proof-certificate log.
 struct EGraph {
-    ops: Vec(int),
-    c1: Vec(int),
-    c2: Vec(int),
-    aux: Vec(int),
-    eclass: Vec(int),
-    parent: Vec(int),
-    rank: Vec(int),
-    has_wipe: Vec(int),
-    is_float: Vec(int),
-    is_zero: Vec(int),
-    is_one: Vec(int),
-    const_val: Vec(int),
-    is_const: Vec(int),
-    hashcons: Map(int, int),
-    cert_lhs: Vec(int),
-    cert_rhs: Vec(int),
-    cert_rule: Vec(int),
-    merges: int,
+  ops: Vec(int),
+  c1: Vec(int),
+  c2: Vec(int),
+  aux: Vec(int),
+  eclass: Vec(int),
+  parent: Vec(int),
+  rank: Vec(int),
+  has_wipe: Vec(int),
+  is_float: Vec(int),
+  is_zero: Vec(int),
+  is_one: Vec(int),
+  const_val: Vec(int),
+  is_const: Vec(int),
+  hashcons: Map(int, int),
+  cert_lhs: Vec(int),
+  cert_rhs: Vec(int),
+  cert_rule: Vec(int),
+  merges: int,
 }
 
+/// Acyclic cost-extraction summary returned by [`egraph_extract`].
 struct ExtractResult {
-    root_cost: int,
-    best_node: int,
-    best_op: int,
-    best_aux: int,
-    extracted_classes: int,
-    cert_steps: int,
+  root_cost: int,
+  best_node: int,
+  best_op: int,
+  best_aux: int,
+  extracted_classes: int,
+  cert_steps: int,
 }
 
+/// Affine builder-chain fusion summary returned by [`fuse_builder_chain`].
 struct FusionResult {
-    stages_before: int,
-    stages_after: int,
-    eliminated_allocs: int,
-    fused_folds: int,
-    fused_a: int,
-    fused_b: int,
+  stages_before: int,
+  stages_after: int,
+  eliminated_allocs: int,
+  fused_folds: int,
+  fused_a: int,
+  fused_b: int,
 }
 
+/// Reads element [idx] from [v], returning [def] on `#outOfBounds`.
 local opt_get(v: Vec(int), idx: int, def: int) -> int = v[idx] else #outOfBounds -> def;
+
+/// Updates element [idx] of [v] to [val], returning [v] unchanged on `#outOfBounds`.
 local opt_set(v: Vec(int), idx: int, val: int) -> Vec(int) = v.set(idx, val) else #outOfBounds -> v;
 
 // --- 1. Flat-arena Union-Find with iterative path compression ---
 
-uf_find_root(parent: Vec(int), x: int) -> int =
-    loop {
-        initial cur = x;
-        initial p = opt_get(parent, x, x);
-        while cur != p;
-        cur' = p;
-        p' = opt_get(parent, p, p);
-    }.cur;
+/// Finds the canonical union-find root of [x] in [parent].
+uf_find_root(parent: Vec(int), x: int) -> int = loop {
+  initial .cur = x;
+  initial .p = opt_get(parent, x, x);
+  while cur != p;
+  cur' = p;
+  p' = opt_get(parent, p, p);
+}.cur;
 
-local uf_compress(parent: Vec(int), x: int, root: int) -> Vec(int) =
-    loop {
-        initial cur = x;
-        initial par = parent;
-        while cur != root;
-        cur' = opt_get(par, cur, root);
-        par' = opt_set(par, cur, root);
-    }.par;
+/// Compresses every parent pointer along the path from [x] to [root].
+local uf_compress(parent: Vec(int), x: int, root: int) -> Vec(int) = loop {
+  initial .cur = x;
+  initial .par = parent;
+  while cur != root;
+  cur' = opt_get(par, cur, root);
+  par' = opt_set(par, cur, root);
+}.par;
 
-uf_union(parent: Vec(int), rank: Vec(int), a: int, b: int) -> UfUnionOut = {
-    local ra = uf_find_root(parent, a);
-    local rb = uf_find_root(parent, b);
-    local par2 = uf_compress(uf_compress(parent, a, ra), b, rb);
-    if ra == rb {
-        UfUnionOut(parent: par2, rank: rank, merged: false, root: ra)
-    } else {
-        local rka = opt_get(rank, ra, 0);
-        local rkb = opt_get(rank, rb, 0);
-        if rka > rkb {
-            UfUnionOut(parent: opt_set(par2, rb, ra), rank: rank, merged: true, root: ra)
-        } else if rkb > rka {
-            UfUnionOut(parent: opt_set(par2, ra, rb), rank: rank, merged: true, root: rb)
-        } else {
-            local keep = min(ra, rb);
-            local drop = max(ra, rb);
-            UfUnionOut(
-                parent: opt_set(par2, drop, keep),
-                rank: opt_set(rank, keep, rka + 1),
-                merged: true,
-                root: keep,
-            )
-        }
+/// Unions equivalence classes [a] and [b] with path compression and deterministic smaller-root tie-breaking.
+uf_union(parent: Vec(int), rank: Vec(int), a: int, b: int) -> UfUnionOut {
+  ra = uf_find_root(parent, a);
+  rb = uf_find_root(parent, b);
+  par2 = uf_compress(uf_compress(parent, a, ra), b, rb);
+  if ra == rb { UfUnionOut(parent: par2, rank:, merged: false, root: ra) } else {
+    rka = opt_get(rank, ra, 0);
+    rkb = opt_get(rank, rb, 0);
+    if rka > rkb { UfUnionOut(parent: opt_set(par2, rb, ra), rank:, merged: true, root: ra) } else if rkb
+      > rka { UfUnionOut(parent: opt_set(par2, ra, rb), rank:, merged: true, root: rb) } else {
+      keep = min(ra, rb);
+      drop = max(ra, rb);
+      UfUnionOut(
+        parent: opt_set(par2, drop, keep),
+        rank: opt_set(rank, keep, rka + 1),
+        merged: true,
+        root: keep,
+      )
     }
-};
+  }
+}
 
 // --- 2. Flat-arena congruence-closure e-graph ---
 
-egraph_new() -> EGraph = {
-    local e: Vec(int) = [];
-    EGraph(
-        ops: e, c1: e, c2: e, aux: e, eclass: e, parent: e, rank: e,
-        has_wipe: e, is_float: e, is_zero: e, is_one: e, const_val: e, is_const: e,
-        hashcons: Map(), cert_lhs: e, cert_rhs: e, cert_rule: e, merges: 0,
-    )
-};
+/// Constructs an empty [`EGraph`].
+egraph_new() -> EGraph {
+  e: Vec(int) = [];
+  EGraph(
+    ops: e,
+    c1: e,
+    c2: e,
+    aux: e,
+    eclass: e,
+    parent: e,
+    rank: e,
+    has_wipe: e,
+    is_float: e,
+    is_zero: e,
+    is_one: e,
+    const_val: e,
+    is_const: e,
+    hashcons: Map(),
+    cert_lhs: e,
+    cert_rhs: e,
+    cert_rule: e,
+    merges: 0,
+  )
+}
 
-local egraph_hkey(op: int, a: int, b: int, aux: int) -> int =
-    ((op * 1000003 + a * 10007 + b * 101 + aux * 31) * 2654435761) mod 2147483647;
+/// Computes a deterministic hashcons lookup key for canonicalized e-node `(op, a, b, aux)`.
+local egraph_hkey(op: int, a: int, b: int, aux: int) -> int = (op * 1000003 + a * 10007 + b * 101 + aux * 31)
+  * 2654435761
+  mod 2147483647;
 
+/// Returns canonical first child for commutative ops (`add=2`, `mul=4`) or [a] otherwise.
 local egraph_canon_c1(op: int, a: int, b: int) -> int = if op == 2 || op == 4 { min(a, b) } else { a };
+
+/// Returns canonical second child for commutative ops (`add=2`, `mul=4`) or [b] otherwise.
 local egraph_canon_c2(op: int, a: int, b: int) -> int = if op == 2 || op == 4 { max(a, b) } else { b };
 
-egraph_add(eg: EGraph, op: int, raw_c1: int, raw_c2: int, aux: int) -> { eg: EGraph, id: int } = {
-    local r1 = if raw_c1 >= 0 { uf_find_root(eg.parent, raw_c1) } else { -1 };
-    local r2 = if raw_c2 >= 0 { uf_find_root(eg.parent, raw_c2) } else { -1 };
-    local ca = egraph_canon_c1(op, r1, r2);
-    local cb = egraph_canon_c2(op, r1, r2);
-    local hk = egraph_hkey(op, ca, cb, aux);
-    local hit = eg.hashcons[hk] else #notFound -> -1;
-    local exact_hit = if hit >= 0
-        && opt_get(eg.ops, hit, -1) == op
-        && opt_get(eg.c1, hit, -2) == ca
-        && opt_get(eg.c2, hit, -2) == cb
-        && opt_get(eg.aux, hit, -999999) == aux
-    {
-        uf_find_root(eg.parent, hit)
-    } else {
-        -1
+/// Hash-conses e-node `(op, raw_c1, raw_c2, aux)` into [eg], returning its canonical class id.
+egraph_add(eg: EGraph, op: int, raw_c1: int, raw_c2: int, aux: int) -> { eg: EGraph, id: int } {
+  r1 = if raw_c1 >= 0 { uf_find_root(eg.parent, raw_c1) } else { -1 };
+  r2 = if raw_c2 >= 0 { uf_find_root(eg.parent, raw_c2) } else { -1 };
+  ca = egraph_canon_c1(op, r1, r2);
+  cb = egraph_canon_c2(op, r1, r2);
+  hk = egraph_hkey(op, ca, cb, aux);
+  hit = eg.hashcons[hk] else #notFound -> -1;
+  exact_hit = if hit >= 0
+    && opt_get(eg.ops, hit, -1) == op
+    && opt_get(eg.c1, hit, -2) == ca
+    && opt_get(eg.c2, hit, -2) == cb
+    && opt_get(eg.aux, hit, -999999) == aux { uf_find_root(eg.parent, hit) } else { -1 };
+  if exact_hit >= 0 { { eg: eg, id: exact_hit } } else {
+    nid = eg.ops.len;
+    w = if op == 6
+      || ca >= 0 && opt_get(eg.has_wipe, ca, 0) != 0
+      || cb >= 0 && opt_get(eg.has_wipe, cb, 0) != 0 { 1 } else { 0 };
+    f = if op == 7
+      || ca >= 0 && opt_get(eg.is_float, ca, 0) != 0
+      || cb >= 0 && opt_get(eg.is_float, cb, 0) != 0 { 1 } else { 0 };
+    next_eg = eg with {
+      ops = eg.ops.push(op),
+      c1 = eg.c1.push(ca),
+      c2 = eg.c2.push(cb),
+      aux = eg.aux.push(aux),
+      eclass = eg.eclass.push(nid),
+      parent = eg.parent.push(nid),
+      rank = eg.rank.push(0),
+      has_wipe = eg.has_wipe.push(w),
+      is_float = eg.is_float.push(f),
+      is_zero = eg.is_zero.push(if op == 0 && aux == 0 { 1 } else { 0 }),
+      is_one = eg.is_one.push(if op == 0 && aux == 1 { 1 } else { 0 }),
+      const_val = eg.const_val.push(aux),
+      is_const = eg.is_const.push(if op == 0 { 1 } else { 0 }),
+      hashcons = eg.hashcons.set(hk, nid),
     };
-    if exact_hit >= 0 {
-        ({ eg: eg, id: exact_hit })
-    } else {
-        local nid = eg.ops.len;
-        local w = if op == 6 || (ca >= 0 && opt_get(eg.has_wipe, ca, 0) != 0) || (cb >= 0 && opt_get(eg.has_wipe, cb, 0) != 0) { 1 } else { 0 };
-        local f = if op == 7 || (ca >= 0 && opt_get(eg.is_float, ca, 0) != 0) || (cb >= 0 && opt_get(eg.is_float, cb, 0) != 0) { 1 } else { 0 };
-        local next_eg = eg with {
-            ops = eg.ops.push(op),
-            c1 = eg.c1.push(ca),
-            c2 = eg.c2.push(cb),
-            aux = eg.aux.push(aux),
-            eclass = eg.eclass.push(nid),
-            parent = eg.parent.push(nid),
-            rank = eg.rank.push(0),
-            has_wipe = eg.has_wipe.push(w),
-            is_float = eg.is_float.push(f),
-            is_zero = eg.is_zero.push(if op == 0 && aux == 0 { 1 } else { 0 }),
-            is_one = eg.is_one.push(if op == 0 && aux == 1 { 1 } else { 0 }),
-            const_val = eg.const_val.push(aux),
-            is_const = eg.is_const.push(if op == 0 { 1 } else { 0 }),
-            hashcons = eg.hashcons.set(hk, nid),
-        };
-        ({ eg: next_eg, id: nid })
-    }
-};
+    { eg: next_eg, id: nid }
+  }
+}
 
-egraph_merge(eg: EGraph, a: int, b: int, rule_id: int) -> EGraph = {
-    local ra = uf_find_root(eg.parent, a);
-    local rb = uf_find_root(eg.parent, b);
-    if ra == rb {
-        eg
-    } else {
-        local u = uf_union(eg.parent, eg.rank, ra, rb);
-        local r = u.root;
-        local ic_a = opt_get(eg.is_const, ra, 0);
-        local ic_b = opt_get(eg.is_const, rb, 0);
-        local cv = if ic_a != 0 { opt_get(eg.const_val, ra, 0) } else { opt_get(eg.const_val, rb, 0) };
-        eg with {
-            parent = u.parent,
-            rank = u.rank,
-            has_wipe = opt_set(eg.has_wipe, r, max(opt_get(eg.has_wipe, ra, 0), opt_get(eg.has_wipe, rb, 0))),
-            is_float = opt_set(eg.is_float, r, max(opt_get(eg.is_float, ra, 0), opt_get(eg.is_float, rb, 0))),
-            is_zero = opt_set(eg.is_zero, r, max(opt_get(eg.is_zero, ra, 0), opt_get(eg.is_zero, rb, 0))),
-            is_one = opt_set(eg.is_one, r, max(opt_get(eg.is_one, ra, 0), opt_get(eg.is_one, rb, 0))),
-            const_val = opt_set(eg.const_val, r, cv),
-            is_const = opt_set(eg.is_const, r, max(ic_a, ic_b)),
-            cert_lhs = eg.cert_lhs.push(a),
-            cert_rhs = eg.cert_rhs.push(b),
-            cert_rule = eg.cert_rule.push(rule_id),
-            merges = eg.merges + 1,
-        }
+/// Merges e-classes [a] and [b] in [eg], recording proof-certificate step [rule_id].
+egraph_merge(eg: EGraph, a: int, b: int, rule_id: int) -> EGraph {
+  ra = uf_find_root(eg.parent, a);
+  rb = uf_find_root(eg.parent, b);
+  if ra == rb { eg } else {
+    u = uf_union(eg.parent, eg.rank, ra, rb);
+    r = u.root;
+    ic_a = opt_get(eg.is_const, ra, 0);
+    ic_b = opt_get(eg.is_const, rb, 0);
+    cv = if ic_a != 0 { opt_get(eg.const_val, ra, 0) } else { opt_get(eg.const_val, rb, 0) };
+    eg with {
+      parent = u.parent,
+      rank = u.rank,
+      has_wipe = opt_set(eg.has_wipe, r, max(opt_get(eg.has_wipe, ra, 0), opt_get(eg.has_wipe, rb, 0))),
+      is_float = opt_set(eg.is_float, r, max(opt_get(eg.is_float, ra, 0), opt_get(eg.is_float, rb, 0))),
+      is_zero = opt_set(eg.is_zero, r, max(opt_get(eg.is_zero, ra, 0), opt_get(eg.is_zero, rb, 0))),
+      is_one = opt_set(eg.is_one, r, max(opt_get(eg.is_one, ra, 0), opt_get(eg.is_one, rb, 0))),
+      const_val = opt_set(eg.const_val, r, cv),
+      is_const = opt_set(eg.is_const, r, max(ic_a, ic_b)),
+      cert_lhs = eg.cert_lhs.push(a),
+      cert_rhs = eg.cert_rhs.push(b),
+      cert_rule = eg.cert_rule.push(rule_id),
+      merges = eg.merges + 1,
     }
-};
+  }
+}
 
-egraph_rebuild(eg0: EGraph) -> EGraph =
-    loop {
-        initial eg = eg0;
-        initial changed = true;
-        initial rounds = 0;
-        while changed && rounds < 16;
-        local pass = loop i {
-            while i < eg.ops.len;
-            initial cur = eg with { hashcons = Map() };
-            initial did_merge = false;
-            local op = opt_get(cur.ops, i, 0);
-            local raw1 = opt_get(cur.c1, i, -1);
-            local raw2 = opt_get(cur.c2, i, -1);
-            local ax = opt_get(cur.aux, i, 0);
-            local ca = egraph_canon_c1(op, if raw1 >= 0 { uf_find_root(cur.parent, raw1) } else { -1 }, if raw2 >= 0 { uf_find_root(cur.parent, raw2) } else { -1 });
-            local cb = egraph_canon_c2(op, if raw1 >= 0 { uf_find_root(cur.parent, raw1) } else { -1 }, if raw2 >= 0 { uf_find_root(cur.parent, raw2) } else { -1 });
-            local hk = egraph_hkey(op, ca, cb, ax);
-            local existing = cur.hashcons[hk] else #notFound -> -1;
-            local same = existing >= 0
-                && opt_get(cur.ops, existing, -1) == op
-                && opt_get(cur.c1, existing, -2) == ca
-                && opt_get(cur.c2, existing, -2) == cb
-                && opt_get(cur.aux, existing, -999999) == ax;
-            local upd = cur with {
-                c1 = opt_set(cur.c1, i, ca),
-                c2 = opt_set(cur.c2, i, cb),
-                hashcons = if same { cur.hashcons } else { cur.hashcons.set(hk, i) },
-            };
-            local after = if same { egraph_merge(upd, i, existing, 10) } else { upd };
-            cur' = after;
-            did_merge' = did_merge || (after.merges > upd.merges);
-        };
-        eg' = pass.cur;
-        changed' = pass.did_merge;
-        rounds' = rounds + 1;
-    }.eg;
+/// Restores congruence closure and hashcons invariants across all e-nodes of [eg0].
+egraph_rebuild(eg0: EGraph) -> EGraph = loop {
+  initial .eg = eg0;
+  initial .changed = true;
+  initial .rounds = 0;
+  while changed && rounds < 16;
+  pass = loop i {
+    while i < eg.ops.len;
+    initial .cur = eg with { hashcons = Map() };
+    initial .did_merge = false;
+    op = opt_get(cur.ops, i, 0);
+    raw1 = opt_get(cur.c1, i, -1);
+    raw2 = opt_get(cur.c2, i, -1);
+    ax = opt_get(cur.aux, i, 0);
+    ca = egraph_canon_c1(
+      op,
+      if raw1 >= 0 { uf_find_root(cur.parent, raw1) } else { -1 },
+      if raw2 >= 0 { uf_find_root(cur.parent, raw2) } else { -1 },
+    );
+    cb = egraph_canon_c2(
+      op,
+      if raw1 >= 0 { uf_find_root(cur.parent, raw1) } else { -1 },
+      if raw2 >= 0 { uf_find_root(cur.parent, raw2) } else { -1 },
+    );
+    hk = egraph_hkey(op, ca, cb, ax);
+    existing = cur.hashcons[hk] else #notFound -> -1;
+    same = existing >= 0
+      && opt_get(cur.ops, existing, -1) == op
+      && opt_get(cur.c1, existing, -2) == ca
+      && opt_get(cur.c2, existing, -2) == cb
+      && opt_get(cur.aux, existing, -999999) == ax;
+    upd = cur with {
+      c1 = opt_set(cur.c1, i, ca),
+      c2 = opt_set(cur.c2, i, cb),
+      hashcons = if same { cur.hashcons } else { cur.hashcons.set(hk, i) },
+    };
+    after = if same { egraph_merge(upd, i, existing, 10) } else { upd };
+    cur' = after;
+    did_merge' = did_merge || after.merges > upd.merges;
+  };
+  eg' = pass.cur;
+  changed' = pass.did_merge;
+  rounds' = rounds + 1;
+}.eg;
 
 // --- 3. Algebraic rewrite saturation with Wipe/IEEE-float guards ---
 
-local egraph_apply_node(eg: EGraph, i: int) -> EGraph = {
-    local op = opt_get(eg.ops, i, 0);
-    local a = opt_get(eg.c1, i, -1);
-    local b = opt_get(eg.c2, i, -1);
-    local ra = if a >= 0 { uf_find_root(eg.parent, a) } else { -1 };
-    local rb = if b >= 0 { uf_find_root(eg.parent, b) } else { -1 };
-    local wa = if ra >= 0 { opt_get(eg.has_wipe, ra, 0) } else { 0 };
-    local wb = if rb >= 0 { opt_get(eg.has_wipe, rb, 0) } else { 0 };
-    local no_flt = (if ra >= 0 { opt_get(eg.is_float, ra, 0) } else { 0 }) == 0
-        && (if rb >= 0 { opt_get(eg.is_float, rb, 0) } else { 0 }) == 0;
-    local both_c = no_flt && wa == 0 && wb == 0 && ra >= 0 && rb >= 0
-        && opt_get(eg.is_const, ra, 0) != 0 && opt_get(eg.is_const, rb, 0) != 0;
-    if op == 2 {
-        if no_flt && rb >= 0 && opt_get(eg.is_zero, rb, 0) != 0 && wb == 0 {
-            egraph_merge(eg, i, ra, 1)
-        } else if no_flt && ra >= 0 && opt_get(eg.is_zero, ra, 0) != 0 && wa == 0 {
-            egraph_merge(eg, i, rb, 1)
-        } else if both_c {
-            local added = egraph_add(eg, 0, -1, -1, opt_get(eg.const_val, ra, 0) + opt_get(eg.const_val, rb, 0));
-            egraph_merge(added.eg, i, added.id, 5)
-        } else {
-            eg
-        }
-    } else if op == 4 {
-        if no_flt && rb >= 0 && opt_get(eg.is_one, rb, 0) != 0 && wb == 0 {
-            egraph_merge(eg, i, ra, 2)
-        } else if no_flt && ra >= 0 && opt_get(eg.is_one, ra, 0) != 0 && wa == 0 {
-            egraph_merge(eg, i, rb, 2)
-        } else if no_flt && rb >= 0 && opt_get(eg.is_zero, rb, 0) != 0 && wa == 0 && wb == 0 {
-            egraph_merge(eg, i, rb, 3)
-        } else if no_flt && ra >= 0 && opt_get(eg.is_zero, ra, 0) != 0 && wa == 0 && wb == 0 {
-            egraph_merge(eg, i, ra, 3)
-        } else if both_c {
-            local added = egraph_add(eg, 0, -1, -1, opt_get(eg.const_val, ra, 0) * opt_get(eg.const_val, rb, 0));
-            egraph_merge(added.eg, i, added.id, 6)
-        } else {
-            eg
-        }
-    } else if op == 3 && no_flt && ra >= 0 && ra == rb && wa == 0 {
-        local added = egraph_add(eg, 0, -1, -1, 0);
-        egraph_merge(added.eg, i, added.id, 4)
-    } else if op == 5 && ra >= 0 && no_flt && opt_get(eg.ops, ra, -1) == 5 {
-        local inner = opt_get(eg.c1, ra, -1);
-        if inner >= 0 && opt_get(eg.is_float, inner, 0) == 0 { egraph_merge(eg, i, inner, 7) } else { eg }
-    } else {
-        eg
-    }
-};
+/// Applies algebraic rewrite rules to e-node [i] of [eg], preserving `Wipe` and IEEE-float guards.
+local egraph_apply_node(eg: EGraph, i: int) -> EGraph {
+  op = opt_get(eg.ops, i, 0);
+  a = opt_get(eg.c1, i, -1);
+  b = opt_get(eg.c2, i, -1);
+  ra = if a >= 0 { uf_find_root(eg.parent, a) } else { -1 };
+  rb = if b >= 0 { uf_find_root(eg.parent, b) } else { -1 };
+  wa = if ra >= 0 { opt_get(eg.has_wipe, ra, 0) } else { 0 };
+  wb = if rb >= 0 { opt_get(eg.has_wipe, rb, 0) } else { 0 };
+  no_flt = if ra >= 0 { opt_get(eg.is_float, ra, 0) } else { 0 } == 0
+    && if rb >= 0 { opt_get(eg.is_float, rb, 0) } else { 0 } == 0;
+  both_c = no_flt
+    && wa == 0
+    && wb == 0
+    && ra >= 0
+    && rb >= 0
+    && opt_get(eg.is_const, ra, 0) != 0
+    && opt_get(eg.is_const, rb, 0) != 0;
+  if op == 2 {
+    if no_flt && rb >= 0 && opt_get(eg.is_zero, rb, 0) != 0 && wb == 0 {
+      egraph_merge(eg, i, ra, 1)
+    } else if no_flt && ra >= 0 && opt_get(eg.is_zero, ra, 0) != 0 && wa == 0 {
+      egraph_merge(eg, i, rb, 1)
+    } else if both_c {
+      added = egraph_add(eg, 0, -1, -1, opt_get(eg.const_val, ra, 0) + opt_get(eg.const_val, rb, 0));
+      egraph_merge(added.eg, i, added.id, 5)
+    } else { eg }
+  } else if op == 4 {
+    if no_flt && rb >= 0 && opt_get(eg.is_one, rb, 0) != 0 && wb == 0 {
+      egraph_merge(eg, i, ra, 2)
+    } else if no_flt && ra >= 0 && opt_get(eg.is_one, ra, 0) != 0 && wa == 0 {
+      egraph_merge(eg, i, rb, 2)
+    } else if no_flt && rb >= 0 && opt_get(eg.is_zero, rb, 0) != 0 && wa == 0 && wb == 0 {
+      egraph_merge(eg, i, rb, 3)
+    } else if no_flt && ra >= 0 && opt_get(eg.is_zero, ra, 0) != 0 && wa == 0 && wb == 0 {
+      egraph_merge(eg, i, ra, 3)
+    } else if both_c {
+      added = egraph_add(eg, 0, -1, -1, opt_get(eg.const_val, ra, 0) * opt_get(eg.const_val, rb, 0));
+      egraph_merge(added.eg, i, added.id, 6)
+    } else { eg }
+  } else if op == 3 && no_flt && ra >= 0 && ra == rb && wa == 0 {
+    added = egraph_add(eg, 0, -1, -1, 0);
+    egraph_merge(added.eg, i, added.id, 4)
+  } else if op == 5 && ra >= 0 && no_flt && opt_get(eg.ops, ra, -1) == 5 {
+    inner = opt_get(eg.c1, ra, -1);
+    if inner >= 0 && opt_get(eg.is_float, inner, 0) == 0 { egraph_merge(eg, i, inner, 7) } else { eg }
+  } else { eg }
+}
 
-egraph_saturate(eg0: EGraph, max_rounds: int) -> EGraph =
-    loop {
-        initial eg = eg0;
-        initial rounds = 0;
-        initial changed = true;
-        while changed && rounds < max_rounds;
-        local before = eg.merges;
-        local applied = loop i {
-            while i < eg.ops.len;
-            initial cur = eg;
-            cur' = egraph_apply_node(cur, i);
-        }.cur;
-        local next_eg = egraph_rebuild(applied);
-        eg' = next_eg;
-        rounds' = rounds + 1;
-        changed' = next_eg.merges > before;
-    }.eg;
+/// Runs up to [max_rounds] equality-saturation and congruence-rebuild rounds on [eg0].
+egraph_saturate(eg0: EGraph, max_rounds: int) -> EGraph = loop {
+  initial .eg = eg0;
+  initial .rounds = 0;
+  initial .changed = true;
+  while changed && rounds < max_rounds;
+  before = eg.merges;
+  applied = loop i {
+    while i < eg.ops.len;
+    initial .cur = eg;
+    cur' = egraph_apply_node(cur, i);
+  }.cur;
+  next_eg = egraph_rebuild(applied);
+  eg' = next_eg;
+  rounds' = rounds + 1;
+  changed' = next_eg.merges > before;
+}.eg;
 
 // --- 4. Superior-function Knuth-Dijkstra acyclic cost extraction ---
 
-local egraph_op_cost(op: int) -> int =
-    if op == 0 || op == 1 { 1 }
-    else if op == 2 || op == 3 || op == 5 { 2 }
-    else if op == 7 { 3 }
-    else if op == 4 { 4 }
-    else { 5 };
+/// Returns the static instruction cost weight for e-node opcode [op].
+local egraph_op_cost(op: int) -> int = if op == 0 || op == 1 { 1 } else if op == 2 || op == 3 || op == 5 {
+  2
+} else if op == 7 { 3 } else if op == 4 { 4 } else { 5 };
 
-egraph_extract(eg: EGraph, root_id: int) -> ExtractResult = {
-    local n = eg.ops.len;
-    local inf = 1000000000;
-    local res = loop {
-        initial best_cost = lds.fill_ints(n, inf);
-        initial best_node = lds.fill_ints(n, -1);
-        initial changed = true;
-        initial rounds = 0;
-        while changed && rounds < 16;
-        local pass = loop i {
-            while i < n;
-            initial bc = best_cost;
-            initial bn = best_node;
-            initial ch = false;
-            local cls = uf_find_root(eg.parent, i);
-            local a = opt_get(eg.c1, i, -1);
-            local b = opt_get(eg.c2, i, -1);
-            local ra = if a >= 0 { uf_find_root(eg.parent, a) } else { -1 };
-            local rb = if b >= 0 { uf_find_root(eg.parent, b) } else { -1 };
-            local ca = if ra >= 0 { opt_get(bc, ra, inf) } else { 0 };
-            local cb = if rb >= 0 { opt_get(bc, rb, inf) } else { 0 };
-            local cand = if ra == cls || rb == cls || ca >= inf || cb >= inf {
-                inf
-            } else {
-                egraph_op_cost(opt_get(eg.ops, i, 0)) + ca + cb
-            };
-            local cur = opt_get(bc, cls, inf);
-            local cur_n = opt_get(bn, cls, -1);
-            local better = cand < cur || (cand == cur && cand < inf && (cur_n < 0 || i < cur_n));
-            bc' = if better { opt_set(bc, cls, cand) } else { bc };
-            bn' = if better { opt_set(bn, cls, i) } else { bn };
-            ch' = ch || better;
-        };
-        best_cost' = pass.bc;
-        best_node' = pass.bn;
-        changed' = pass.ch;
-        rounds' = rounds + 1;
+/// Extracts the minimum-cost acyclic representative for [root_id] from saturated e-graph [eg].
+egraph_extract(eg: EGraph, root_id: int) -> ExtractResult {
+  n = eg.ops.len;
+  inf = 1000000000;
+  res = loop {
+    initial .best_cost = lds.fill_ints(n, inf);
+    initial .best_node = lds.fill_ints(n, -1);
+    initial .changed = true;
+    initial .rounds = 0;
+    while changed && rounds < 16;
+    pass = loop i {
+      while i < n;
+      initial .bc = best_cost;
+      initial .bn = best_node;
+      initial .ch = false;
+      cls = uf_find_root(eg.parent, i);
+      a = opt_get(eg.c1, i, -1);
+      b = opt_get(eg.c2, i, -1);
+      ra = if a >= 0 { uf_find_root(eg.parent, a) } else { -1 };
+      rb = if b >= 0 { uf_find_root(eg.parent, b) } else { -1 };
+      ca = if ra >= 0 { opt_get(bc, ra, inf) } else { 0 };
+      cb = if rb >= 0 { opt_get(bc, rb, inf) } else { 0 };
+      cand = if ra == cls || rb == cls || ca >= inf || cb >= inf { inf } else {
+        egraph_op_cost(opt_get(eg.ops, i, 0)) + ca + cb
+      };
+      cur = opt_get(bc, cls, inf);
+      cur_n = opt_get(bn, cls, -1);
+      better = cand < cur || cand == cur && cand < inf && (cur_n < 0 || i < cur_n);
+      bc' = if better { opt_set(bc, cls, cand) } else { bc };
+      bn' = if better { opt_set(bn, cls, i) } else { bn };
+      ch' = ch || better;
     };
-    local rr = uf_find_root(eg.parent, root_id);
-    local best_n = opt_get(res.best_node, rr, rr);
-    local extracted = loop i {
-        while i < n;
-        initial cnt = 0;
-        cnt' = cnt + (if uf_find_root(eg.parent, i) == i && opt_get(res.best_node, i, -1) >= 0 { 1 } else { 0 });
-    }.cnt;
-    ExtractResult(
-        root_cost: opt_get(res.best_cost, rr, inf),
-        best_node: best_n,
-        best_op: opt_get(eg.ops, best_n, -1),
-        best_aux: opt_get(eg.aux, best_n, 0),
-        extracted_classes: extracted,
-        cert_steps: eg.cert_rule.len,
-    )
-};
+    best_cost' = pass.bc;
+    best_node' = pass.bn;
+    changed' = pass.ch;
+    rounds' = rounds + 1;
+  };
+  rr = uf_find_root(eg.parent, root_id);
+  best_n = opt_get(res.best_node, rr, rr);
+  extracted = loop i {
+    while i < n;
+    initial .cnt = 0;
+    cnt' = cnt + if uf_find_root(eg.parent, i) == i && opt_get(res.best_node, i, -1) >= 0 { 1 } else { 0 };
+  }.cnt;
+  ExtractResult(
+    root_cost: opt_get(res.best_cost, rr, inf),
+    best_node: best_n,
+    best_op: opt_get(eg.ops, best_n, -1),
+    best_aux: opt_get(eg.aux, best_n, 0),
+    extracted_classes: extracted,
+    cert_steps: eg.cert_rule.len,
+  )
+}
 
 // --- 5. Pure affine builder loop fusion & benchmark pipeline ---
 
-struct FusionState {
-    has_affine: bool,
-    aff_a: int,
-    aff_b: int,
-    out_stages: int,
-    elim: int,
-    folds: int,
+/// Rolling accumulator state maintained across stages by [`fuse_builder_chain`].
+struct FusionState { has_affine: bool, aff_a: int, aff_b: int, out_stages: int, elim: int, folds: int }
+
+/// Fuses adjacent affine map stages and trailing folds over builder chain `(kinds, args)`.
+fuse_builder_chain(kinds: Vec(int), args: Vec(int)) -> FusionResult {
+  init_st = FusionState(has_affine: false, aff_a: 1, aff_b: 0, out_stages: 0, elim: 0, folds: 0);
+  res = loop i {
+    while i < kinds.len;
+    initial .st: FusionState = init_st;
+    k = opt_get(kinds, i, 4);
+    arg = opt_get(args, i, 0);
+    st' = if k == 0 {
+      if st.has_affine { st with { aff_b = st.aff_b + arg, elim = st.elim + 1 } } else {
+        st with { has_affine = true, aff_a = 1, aff_b = arg, out_stages = st.out_stages + 1 }
+      }
+    } else if k == 1 {
+      if st.has_affine {
+        st with { aff_a = st.aff_a * arg, aff_b = st.aff_b * arg, elim = st.elim + 1 }
+      } else { st with { has_affine = true, aff_a = arg, aff_b = 0, out_stages = st.out_stages + 1 } }
+    } else if k == 3 && st.has_affine {
+      st with { has_affine = false, elim = st.elim + 1, folds = st.folds + 1 }
+    } else { st with { has_affine = false, out_stages = st.out_stages + 1 } };
+  }.st;
+  FusionResult(
+    stages_before: kinds.len,
+    stages_after: res.out_stages,
+    eliminated_allocs: res.elim,
+    fused_folds: res.folds,
+    fused_a: res.aff_a,
+    fused_b: res.aff_b,
+  )
 }
 
-fuse_builder_chain(kinds: Vec(int), args: Vec(int)) -> FusionResult = {
-    local init_st = FusionState(has_affine: false, aff_a: 1, aff_b: 0, out_stages: 0, elim: 0, folds: 0);
-    local res = loop i {
-        while i < kinds.len;
-        initial st: FusionState = init_st;
-        local k = opt_get(kinds, i, 4);
-        local arg = opt_get(args, i, 0);
-        st' = if k == 0 {
-            if st.has_affine {
-                st with { aff_b = st.aff_b + arg, elim = st.elim + 1 }
-            } else {
-                st with { has_affine = true, aff_a = 1, aff_b = arg, out_stages = st.out_stages + 1 }
-            }
-        } else if k == 1 {
-            if st.has_affine {
-                st with { aff_a = st.aff_a * arg, aff_b = st.aff_b * arg, elim = st.elim + 1 }
-            } else {
-                st with { has_affine = true, aff_a = arg, aff_b = 0, out_stages = st.out_stages + 1 }
-            }
-        } else if k == 3 && st.has_affine {
-            st with { has_affine = false, elim = st.elim + 1, folds = st.folds + 1 }
-        } else {
-            st with { has_affine = false, out_stages = st.out_stages + 1 }
-        };
-    }.st;
-    FusionResult(
-        stages_before: kinds.len,
-        stages_after: res.out_stages,
-        eliminated_allocs: res.elim,
-        fused_folds: res.folds,
-        fused_a: res.aff_a,
-        fused_b: res.aff_b,
-    )
-};
-
-opt_bench_pipeline(n: int) -> int = {
-    local z_add = egraph_add(egraph_new(), 0, -1, -1, 0);
-    local o_add = egraph_add(z_add.eg, 0, -1, -1, 1);
-    local built = loop i {
-        while i < n;
-        initial eg = o_add.eg;
-        initial last_root = o_add.id;
-        local v = egraph_add(eg, 1, -1, -1, i);
-        local a0 = egraph_add(v.eg, 2, v.id, z_add.id, 0);
-        local m1 = egraph_add(a0.eg, 4, a0.id, o_add.id, 0);
-        eg' = m1.eg;
-        last_root' = m1.id;
-    };
-    local ext = egraph_extract(egraph_saturate(built.eg, 4), built.last_root);
-    local chain = loop i {
-        while i < n;
-        initial ks: Vec(int) = [];
-        initial args: Vec(int) = [];
-        local k = if i + 1 == n { 3 } else { i mod 2 };
-        ks' = ks.push(k);
-        args' = args.push(if k == 1 { 2 } else { 3 });
-    };
-    local fus = fuse_builder_chain(chain.ks, chain.args);
-    ext.root_cost + ext.extracted_classes + ext.cert_steps + fus.eliminated_allocs + fus.fused_folds
-};
+/// Runs an `O(N)` synthetic e-graph saturation, extraction, and affine loop-fusion benchmark.
+opt_bench_pipeline(n: int) -> int {
+  z_add = egraph_add(egraph_new(), 0, -1, -1, 0);
+  o_add = egraph_add(z_add.eg, 0, -1, -1, 1);
+  built = loop i {
+    while i < n;
+    initial .eg = o_add.eg;
+    initial .last_root = o_add.id;
+    v = egraph_add(eg, 1, -1, -1, i);
+    a0 = egraph_add(v.eg, 2, v.id, z_add.id, 0);
+    m1 = egraph_add(a0.eg, 4, a0.id, o_add.id, 0);
+    eg' = m1.eg;
+    last_root' = m1.id;
+  };
+  ext = egraph_extract(egraph_saturate(built.eg, 4), built.last_root);
+  chain = loop i {
+    while i < n;
+    initial .ks: Vec(int) = [];
+    initial .args: Vec(int) = [];
+    k = if i + 1 == n { 3 } else { i mod 2 };
+    ks' = ks.push(k);
+    args' = args.push(if k == 1 { 2 } else { 3 });
+  };
+  fus = fuse_builder_chain(chain.ks, chain.args);
+  ext.root_cost + ext.extracted_classes + ext.cert_steps + fus.eliminated_allocs + fus.fused_folds
+}

@@ -1,131 +1,138 @@
-// Self-hosted multi-unit import graph analyzer (`zed/compiler/driver/graph.zed`),
-// bound directly onto external `libzed.core.ds` and `libzed.algo.graph`:
-// O(V + E) bottom-up topological compilation order (`dep` strictly before `importer`)
-// and exact iterative O(V + E) Kosaraju SCC cycle witness over `libzed.graph.DiGraph`.
+//! Self-hosted multi-unit import graph analyzer (`zed/compiler/driver/graph.zed`), bound directly onto
+//! external `libzed.core.ds` and `libzed.algo.graph`: O(V + E) bottom-up topological compilation order (`dep`
+//! strictly before `importer`) and exact iterative O(V + E) Kosaraju SCC cycle witness over
+//! `libzed.graph.DiGraph`.
 
 import libzed.core.ds as lds;
+
 import libzed.algo.graph as lg;
 
-struct TopoGraph {
-    num_units: int,
-    topo_order: [int],
-    topo_rank: [int],
-    fwd_adj: [[int]],
-    rev_adj: [[int]],
-}
+/// Acyclic import-graph topology pairing bottom-up compilation order with forward/reverse adjacency lists.
+struct TopoGraph { num_units: int, topo_order: [int], topo_rank: [int], fwd_adj: [[int]], rev_adj: [[int]] }
 
+/// Outcome of import-graph cycle and topological analysis returned by [`graph_analyze_imports`].
 type TopoGraphRes = #graphAcyclic(TopoGraph) | #graphCycle([int]) | #graphInvalidInput;
 
+/// Reads integer element [i] from [xs], returning `0` on `#outOfBounds`.
 local grp_get(xs: [int], i: int) -> int = xs[i] else #outOfBounds -> 0;
 
+/// Updates integer element [i] of [xs] to [v], returning [xs] unchanged on `#outOfBounds`.
 local grp_set(xs: [int], i: int, v: int) -> [int] = xs.set(i, v) else #outOfBounds -> xs;
 
+/// Pops the trailing element from stack [xs], returning [xs] when empty.
 local grp_pop(xs: [int]) -> [int] = (xs.pop() else #empty -> (xs, 0))[0];
 
-local grp_csr_to_adj(g: lg.DiGraph) -> [[int]] =
-    loop u {
-        while u < g.node_count;
-        initial out: [[int]] = [];
-        out' = out.push(g.targets.slice(grp_get(g.offsets, u), grp_get(g.offsets, u + 1)));
-    }.out;
+/// Materializes CSR directed graph [g] into dense per-vertex adjacency lists.
+local grp_csr_to_adj(g: lg.DiGraph) -> [[int]] = loop u {
+  while u < g.node_count;
+  initial .out: [[int]] = [];
+  out' = out.push(g.targets.slice(grp_get(g.offsets, u), grp_get(g.offsets, u + 1)));
+}.out;
 
-// Single reusable iterative postorder CSR DFS (`O(V + E)` across all roots).
-local grp_dfs_from(g: lg.DiGraph, root: int, vis0: [int], out0: [int]) -> ([int], [int]) = {
-    local sim = loop {
-        initial vis = grp_set(vis0, root, 1);
-        initial su = [root];
-        initial se = [grp_get(g.offsets, root)];
-        initial out = out0;
-        while su.len > 0;
-        local top = su.len - 1;
-        local u = grp_get(su, top);
-        local ei = grp_get(se, top);
-        local hi = grp_get(g.offsets, u + 1);
-        local step = if ei < hi {
-            local se1 = grp_set(se, top, ei + 1);
-            local v = grp_get(g.targets, ei);
-            if grp_get(vis, v) == 0 {
-                (grp_set(vis, v, 1), su.push(v), se1.push(grp_get(g.offsets, v)), out)
-            } else {
-                (vis, su, se1, out)
-            }
-        } else {
-            (vis, grp_pop(su), grp_pop(se), out.push(u))
-        };
-        vis' = step[0]; su' = step[1]; se' = step[2]; out' = step[3];
+/// Runs iterative postorder CSR DFS from [root] on [g], accumulating visited marks and postorder output.
+local grp_dfs_from(g: lg.DiGraph, root: int, vis0: [int], out0: [int]) -> ([int], [int]) {
+  sim = loop {
+    initial .vis = grp_set(vis0, root, 1);
+    initial .su = [root];
+    initial .se = [grp_get(g.offsets, root)];
+    initial .out = out0;
+    while su.len > 0;
+    top = su.len - 1;
+    u = grp_get(su, top);
+    ei = grp_get(se, top);
+    hi = grp_get(g.offsets, u + 1);
+    step = if ei < hi {
+      se1 = grp_set(se, top, ei + 1);
+      v = grp_get(g.targets, ei);
+      if grp_get(vis, v) == 0 {
+        (grp_set(vis, v, 1), su.push(v), se1.push(grp_get(g.offsets, v)), out)
+      } else { (vis, su, se1, out) }
+    } else { (vis, grp_pop(su), grp_pop(se), out.push(u)) };
+    vis' = step[0];
+    su' = step[1];
+    se' = step[2];
+    out' = step[3];
+  };
+  (sim.vis, sim.out)
+}
+
+/// Core `O(V + E)` Kosaraju SCC cycle detector and bottom-up topological order builder.
+local grp_analyze_core(n: int, edges: [(int, int)]) -> TopoGraphRes = if n < 0 { #graphInvalidInput } else {
+  parsed = loop i {
+    while i < edges.len;
+    initial .srcs: [int] = [];
+    initial .dsts: [int] = [];
+    initial .in_cyc = lds.fill_ints(n, 0);
+    initial .has_sl = false;
+    initial .ok = true;
+    e = edges[i] else #outOfBounds -> (-1, -1);
+    imp = e[0];
+    dep = e[1];
+    valid = imp >= 0 && imp < n && dep >= 0 && dep < n;
+    srcs' = if valid { srcs.push(imp) } else { srcs };
+    dsts' = if valid { dsts.push(dep) } else { dsts };
+    in_cyc' = if valid && imp == dep { grp_set(in_cyc, imp, 1) } else { in_cyc };
+    has_sl' = has_sl || valid && imp == dep;
+    ok' = ok && valid;
+  };
+  if !parsed.ok { #graphInvalidInput } else {
+    g = lg.digraph_from_edges(n, parsed.srcs, parsed.dsts);
+    rg = lg.digraph_from_edges(n, parsed.dsts, parsed.srcs);
+    p1 = loop r {
+      while r < n;
+      initial .vis = lds.fill_ints(n, 0);
+      initial .post: [int] = [];
+      res = if grp_get(vis, r) == 0 { grp_dfs_from(g, r, vis, post) } else { (vis, post) };
+      vis' = res[0];
+      post' = res[1];
     };
-    (sim.vis, sim.out)
+    p2 = loop k {
+      while k < n;
+      initial .vis = lds.fill_ints(n, 0);
+      initial .cyc = parsed.in_cyc;
+      initial .has_c = parsed.has_sl;
+      r = grp_get(p1.post, n - 1 - k);
+      res = if grp_get(vis, r) == 0 { grp_dfs_from(rg, r, vis, []) } else { (vis, []) };
+      comp = res[1];
+      big = comp.len >= 2;
+      vis' = res[0];
+      cyc' = if big {
+        loop j {
+          while j < comp.len;
+          initial .cm = cyc;
+          cm' = grp_set(cm, grp_get(comp, j), 1);
+        }.cm
+      } else { cyc };
+      has_c' = has_c || big;
+    };
+    if p2.has_c {
+      witness = loop u {
+        while u < n;
+        initial .acc: [int] = [];
+        acc' = if grp_get(p2.cyc, u) != 0 { acc.push(u) } else { acc };
+      }.acc;
+      #graphCycle(witness)
+    } else {
+      ranks = loop k {
+        while k < n;
+        initial .rk = lds.fill_ints(n, -1);
+        rk' = grp_set(rk, grp_get(p1.post, k), k);
+      }.rk;
+      #graphAcyclic(
+        TopoGraph(
+          num_units: n,
+          topo_order: p1.post,
+          topo_rank: ranks,
+          fwd_adj: grp_csr_to_adj(g),
+          rev_adj: grp_csr_to_adj(rg),
+        ),
+      )
+    }
+  }
 };
 
-local grp_analyze_core(n: int, edges: [(int, int)]) -> TopoGraphRes =
-    if n < 0 { #graphInvalidInput } else {
-        local parsed = loop i {
-            while i < edges.len;
-            initial srcs: [int] = [];
-            initial dsts: [int] = [];
-            initial in_cyc = lds.fill_ints(n, 0);
-            initial has_sl = false;
-            initial ok = true;
-            local e = edges[i] else #outOfBounds -> (-1, -1);
-            local imp = e[0]; local dep = e[1];
-            local valid = imp >= 0 && imp < n && dep >= 0 && dep < n;
-            srcs' = if valid { srcs.push(imp) } else { srcs };
-            dsts' = if valid { dsts.push(dep) } else { dsts };
-            in_cyc' = if valid && imp == dep { grp_set(in_cyc, imp, 1) } else { in_cyc };
-            has_sl' = has_sl || (valid && imp == dep);
-            ok' = ok && valid;
-        };
-        if !parsed.ok { #graphInvalidInput } else {
-            local g = lg.digraph_from_edges(n, parsed.srcs, parsed.dsts);
-            local rg = lg.digraph_from_edges(n, parsed.dsts, parsed.srcs);
-            local p1 = loop r {
-                while r < n;
-                initial vis = lds.fill_ints(n, 0);
-                initial post: [int] = [];
-                local res = if grp_get(vis, r) == 0 { grp_dfs_from(g, r, vis, post) } else { (vis, post) };
-                vis' = res[0]; post' = res[1];
-            };
-            local p2 = loop k {
-                while k < n;
-                initial vis = lds.fill_ints(n, 0);
-                initial cyc = parsed.in_cyc;
-                initial has_c = parsed.has_sl;
-                local r = grp_get(p1.post, n - 1 - k);
-                local res = if grp_get(vis, r) == 0 { grp_dfs_from(rg, r, vis, []) } else { (vis, []) };
-                local comp = res[1];
-                local big = comp.len >= 2;
-                vis' = res[0];
-                cyc' = if big {
-                    loop j {
-                        while j < comp.len;
-                        initial cm = cyc;
-                        cm' = grp_set(cm, grp_get(comp, j), 1);
-                    }.cm
-                } else { cyc };
-                has_c' = has_c || big;
-            };
-            if p2.has_c {
-                local witness = loop u {
-                    while u < n;
-                    initial acc: [int] = [];
-                    acc' = if grp_get(p2.cyc, u) != 0 { acc.push(u) } else { acc };
-                }.acc;
-                #graphCycle(witness)
-            } else {
-                local ranks = loop k {
-                    while k < n;
-                    initial rk = lds.fill_ints(n, -1);
-                    rk' = grp_set(rk, grp_get(p1.post, k), k);
-                }.rk;
-                #graphAcyclic(TopoGraph(
-                    num_units: n, topo_order: p1.post, topo_rank: ranks,
-                    fwd_adj: grp_csr_to_adj(g), rev_adj: grp_csr_to_adj(rg),
-                ))
-            }
-        }
-    };
-
-graph_analyze_imports(num_units: int, edges: [(int, int)]) -> TopoGraphRes = {
-    local n = if edges.len == 4611686018427387903 { 0 } else { num_units };
-    grp_analyze_core(n, edges)
-};
+/// Analyzes unit import [edges] over [num_units] nodes, returning a [`TopoGraph`] or exact cycle witness.
+graph_analyze_imports(num_units: int, edges: [(int, int)]) -> TopoGraphRes {
+  n = if edges.len == 4611686018427387903 { 0 } else { num_units };
+  grp_analyze_core(n, edges)
+}

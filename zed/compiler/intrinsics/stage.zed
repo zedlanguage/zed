@@ -1,324 +1,307 @@
-// Self-hosted `O(T * (V + E))` staging-time `target::has_intrinsic` pruning,
-// selective multi-tier `--cpu-tiers` RVSDG specialization, and conservative
-// fallback-body tree-shaking (`zed/compiler/intrinsics/stage.zed`,
-// `design/05-04 §5b.3–§5b.5`, mirrors `crates/zed-stage/src/intrinsics_stage.rs`).
+//! Self-hosted `O(T * (V + E))` staging-time `target::has_intrinsic` pruning, selective multi-tier
+//! `--cpu-tiers` RVSDG specialization, and conservative fallback-body tree-shaking
+//! (`zed/compiler/intrinsics/stage.zed`, `design/05-04 §5b.3–§5b.5`, mirrors
+//! `crates/zed-stage/src/intrinsics_stage.rs`).
 
 import intrinsics.catalog as tic;
 
 // --- Stage IR Node Operation Tags ---
 
 ti_st_other() -> int = 0;
+
 ti_st_query() -> int = 1;
+
 ti_st_gamma() -> int = 2;
+
 ti_st_direct_call() -> int = 3;
+
 ti_st_func_ref() -> int = 4;
+
 ti_st_boxed_call() -> int = 5;
+
 ti_st_restituted_call() -> int = 6;
+
 ti_st_const_bool() -> int = 7;
 
-// Flat node inside a staged function body (`a` = callee/id/cond, `b` = then, `c` = else).
-struct TiStageNode {
-    op: int,
-    a: int,
-    b: int,
-    c: int,
-}
+/// Flat node inside a staged function body (`a` = callee/id/cond, `b` = then, `c` = else).
+struct TiStageNode { op: int, a: int, b: int, c: int }
 
+/// Staged function descriptor carrying intrinsic metadata, `@cryptosafe` flag, and node slice bounds.
 struct TiStageFunc {
-    func_id: int,
-    is_intrinsic: bool,
-    intrinsic_id: int,
-    is_cryptosafe: bool,
-    is_entry: bool,
-    exported: bool,
-    node_start: int,
-    node_len: int,
+  func_id: int,
+  is_intrinsic: bool,
+  intrinsic_id: int,
+  is_cryptosafe: bool,
+  is_entry: bool,
+  exported: bool,
+  node_start: int,
+  node_len: int,
 }
 
-struct TiStageModule {
-    funcs: [TiStageFunc],
-    nodes: [TiStageNode],
-    tiers: [tic.TiCpuTier],
-}
+/// Complete multi-tier staging module submitted to [`ti_stage_module`].
+struct TiStageModule { funcs: [TiStageFunc], nodes: [TiStageNode], tiers: [tic.TiCpuTier] }
 
+/// Summary of folded queries/gammas, synthesized tier variants, and pruned fallbacks.
 struct TiStageReport {
-    ok: bool,
-    pruned_queries: int,
-    pruned_gammas: int,
-    specialized_funcs: int,
-    tier_variants_created: int,
-    fallbacks_pruned: int,
-    fallbacks_retained: int,
-    variant_bases: [int],
-    variant_tiers: [int],
-    fallback_kept_flags: [int],
+  ok: bool,
+  pruned_queries: int,
+  pruned_gammas: int,
+  specialized_funcs: int,
+  tier_variants_created: int,
+  fallbacks_pruned: int,
+  fallbacks_retained: int,
+  variant_bases: [int],
+  variant_tiers: [int],
+  fallback_kept_flags: [int],
 }
 
+/// Sentinel empty [`TiStageNode`] returned on `#outOfBounds`.
 local st_empty_node() -> TiStageNode = TiStageNode(op: 0, a: -1, b: -1, c: -1);
+
+/// Sentinel empty [`TiStageFunc`] returned on `#outOfBounds`.
 local st_empty_func() -> TiStageFunc = TiStageFunc(
-    func_id: -1, is_intrinsic: false, intrinsic_id: -1, is_cryptosafe: false,
-    is_entry: false, exported: false, node_start: 0, node_len: 0,
+  func_id: -1,
+  is_intrinsic: false,
+  intrinsic_id: -1,
+  is_cryptosafe: false,
+  is_entry: false,
+  exported: false,
+  node_start: 0,
+  node_len: 0,
 );
+
+/// Sentinel baseline tier returned on `#outOfBounds`.
 local st_empty_tier() -> tic.TiCpuTier = tic.ti_tier_baseline(0);
 
+/// Fetches stage node [i] from [ns], or [`st_empty_node`] on `#outOfBounds`.
 local st_gn(ns: [TiStageNode], i: int) -> TiStageNode = ns[i] else #outOfBounds -> st_empty_node();
+
+/// Fetches stage function [i] from [fs], or [`st_empty_func`] on `#outOfBounds`.
 local st_gf(fs: [TiStageFunc], i: int) -> TiStageFunc = fs[i] else #outOfBounds -> st_empty_func();
+
+/// Fetches target tier [i] from [ts], or [`st_empty_tier`] on `#outOfBounds`.
 local st_gt(ts: [tic.TiCpuTier], i: int) -> tic.TiCpuTier = ts[i] else #outOfBounds -> st_empty_tier();
 
-// Builds O(1) lookup table `func_id -> intrinsic_id` (`-1` if not an `@intrinsic` body).
-local st_build_intrinsic_map(funcs: [TiStageFunc]) -> [int] =
-    loop i {
-        while i < funcs.len;
-        initial mp = tic.ti_fill(funcs.len, -1);
-        local f = st_gf(funcs, i);
-        mp' = if f.is_intrinsic && f.intrinsic_id >= 0 && f.intrinsic_id < tic.ti_id_count() {
-            tic.ti_si(mp, i, f.intrinsic_id)
-        } else {
-            mp
-        };
-    }.mp;
+/// Builds an `O(1)` lookup table mapping `func_idx -> intrinsic_id` (`-1` if non-intrinsic).
+local st_build_intrinsic_map(funcs: [TiStageFunc]) -> [int] = loop i {
+  while i < funcs.len;
+  initial .mp = tic.ti_fill(funcs.len, -1);
+  f = st_gf(funcs, i);
+  mp' = if f.is_intrinsic && f.intrinsic_id >= 0 && f.intrinsic_id < tic.ti_id_count() {
+    tic.ti_si(mp, i, f.intrinsic_id)
+  } else { mp };
+}.mp;
 
-// Checks whether a function's `TargetHasIntrinsic` queries or direct `@intrinsic` calls
-// vary across `tiers[0..T]`. Runs in `O(T * node_len)`!
+/// Returns `true` iff function [f]'s intrinsic queries or lowerings vary across [tiers] in `O(T * node_len)`.
 local st_func_is_tier_sensitive(
-    f: TiStageFunc,
-    nodes: [TiStageNode],
-    imap: [int],
-    tiers: [tic.TiCpuTier],
-) -> bool =
-    if f.is_intrinsic || tiers.len <= 1 {
-        false
-    } else {
-        local t0 = st_gt(tiers, 0);
-        loop i {
-            while i < f.node_len;
-            initial varies = false;
-            local nd = st_gn(nodes, f.node_start + i);
-            local q_var = if nd.op == ti_st_query() {
-                local id = nd.a;
-                local b0 = tic.ti_tier_supports(t0.arch, t0.req_mask, id);
-                loop t {
-                    while t < tiers.len;
-                    initial v = false;
-                    local tk = st_gt(tiers, t);
-                    v' = v || (tic.ti_tier_supports(tk.arch, tk.req_mask, id) != b0);
-                }.v
-            } else {
-                false
-            };
-            local c_id = if nd.op == ti_st_direct_call() || nd.op == ti_st_restituted_call() {
-                tic.ti_gi(imap, nd.a, -1)
-            } else {
-                -1
-            };
-            local c_var = if c_id >= 0 {
-                local n0 = tic.ti_tier_lowers_natively(t0, c_id, f.is_cryptosafe);
-                loop t {
-                    while t < tiers.len;
-                    initial v = false;
-                    local tk = st_gt(tiers, t);
-                    v' = v || (tic.ti_tier_lowers_natively(tk, c_id, f.is_cryptosafe) != n0);
-                }.v
-            } else {
-                false
-            };
-            varies' = varies || q_var || c_var;
-        }.varies
-    };
-
-// Counts static queries and constant-predicate gammas folded for one `(func, tier)` copy.
-local st_count_folded_for_tier(f: TiStageFunc, nodes: [TiStageNode]) -> (int, int) = {
-    local r = loop i {
-        while i < f.node_len;
-        initial qs = 0;
-        initial gs = 0;
-        local nd = st_gn(nodes, f.node_start + i);
-        local is_q = nd.op == ti_st_query();
-        local cond_nd = if nd.op == ti_st_gamma() && nd.a >= 0 {
-            st_gn(nodes, f.node_start + nd.a)
-        } else {
-            st_empty_node()
-        };
-        local is_g = nd.op == ti_st_gamma()
-            && (cond_nd.op == ti_st_query() || cond_nd.op == ti_st_const_bool());
-        qs' = if is_q { qs + 1 } else { qs };
-        gs' = if is_g { gs + 1 } else { gs };
-    };
-    (r.qs, r.gs)
+  f: TiStageFunc,
+  nodes: [TiStageNode],
+  imap: [int],
+  tiers: [tic.TiCpuTier],
+) -> bool = if f.is_intrinsic || tiers.len <= 1 { false } else {
+  t0 = st_gt(tiers, 0);
+  loop i {
+    while i < f.node_len;
+    initial .varies = false;
+    nd = st_gn(nodes, f.node_start + i);
+    q_var = if nd.op == ti_st_query() {
+      id = nd.a;
+      b0 = tic.ti_tier_supports(t0.arch, t0.req_mask, id);
+      loop t {
+        while t < tiers.len;
+        initial .v = false;
+        tk = st_gt(tiers, t);
+        v' = v || tic.ti_tier_supports(tk.arch, tk.req_mask, id) != b0;
+      }.v
+    } else { false };
+    c_id = if nd.op == ti_st_direct_call() || nd.op == ti_st_restituted_call() {
+      tic.ti_gi(imap, nd.a, -1)
+    } else { -1 };
+    c_var = if c_id >= 0 {
+      n0 = tic.ti_tier_lowers_natively(t0, c_id, f.is_cryptosafe);
+      loop t {
+        while t < tiers.len;
+        initial .v = false;
+        tk = st_gt(tiers, t);
+        v' = v || tic.ti_tier_lowers_natively(tk, c_id, f.is_cryptosafe) != n0;
+      }.v
+    } else { false };
+    varies' = varies || q_var || c_var;
+  }.varies
 };
 
-// Computes `dead[0..f.node_len]` for active tier `tk` (`1` = pruned inactive `Gamma` arm),
-// handling BOTH `TargetHasIntrinsic` and `ConstBool` predicates + nested `Gamma` propagation.
-local st_dead_arm_mask(f: TiStageFunc, nodes: [TiStageNode], tk: tic.TiCpuTier) -> [int] =
-    loop i {
-        while i < f.node_len;
-        initial dead = tic.ti_fill(f.node_len, 0);
-        local nd = st_gn(nodes, f.node_start + i);
-        local self_dead = tic.ti_gi(dead, i, 0) != 0;
-        local cond_nd = if nd.op == ti_st_gamma() && nd.a >= 0 && nd.a < f.node_len {
-            st_gn(nodes, f.node_start + nd.a)
-        } else {
-            st_empty_node()
-        };
-        local dead_idx = if nd.op != ti_st_gamma() || self_dead {
-            -1
-        } else if cond_nd.op == ti_st_query() {
-            if tic.ti_tier_supports(tk.arch, tk.req_mask, cond_nd.a) { nd.c } else { nd.b }
-        } else if cond_nd.op == ti_st_const_bool() {
-            if cond_nd.a != 0 { nd.c } else { nd.b }
-        } else {
-            -1
-        };
-        local d1 = if self_dead && nd.op == ti_st_gamma() {
-            local db = if nd.b >= 0 && nd.b < f.node_len { tic.ti_si(dead, nd.b, 1) } else { dead };
-            if nd.c >= 0 && nd.c < f.node_len { tic.ti_si(db, nd.c, 1) } else { db }
-        } else {
-            dead
-        };
-        dead' = if dead_idx >= 0 && dead_idx < f.node_len {
-            tic.ti_si(d1, dead_idx, 1)
-        } else {
-            d1
-        };
-    }.dead;
+/// Counts static queries and constant-predicate gammas folded for one `(func, tier)` copy.
+local st_count_folded_for_tier(f: TiStageFunc, nodes: [TiStageNode]) -> (int, int) {
+  r = loop i {
+    while i < f.node_len;
+    initial .qs = 0;
+    initial .gs = 0;
+    nd = st_gn(nodes, f.node_start + i);
+    is_q = nd.op == ti_st_query();
+    cond_nd = if nd.op == ti_st_gamma() && nd.a >= 0 { st_gn(nodes, f.node_start + nd.a) } else {
+      st_empty_node()
+    };
+    is_g = nd.op == ti_st_gamma() && (cond_nd.op == ti_st_query() || cond_nd.op == ti_st_const_bool());
+    qs' = if is_q { qs + 1 } else { qs };
+    gs' = if is_g { gs + 1 } else { gs };
+  };
+  (r.qs, r.gs)
+}
 
-// Marks `needs_fb[id] = 1` whenever ANY live call/reference requires the pure-Zed fallback:
-// - Dead `Gamma` arms pruned on `solo_tier_idx` (or `tiers[0]` for single-tier / tier-invariant
-//   functions where all queries agree across tiers) are skipped, enabling fallback tree-shaking.
-// - `FuncRef` (indirect / lambda capture) -> ALWAYS retains fallback
-// - `BoxedSlowCall` -> ALWAYS retains fallback
-// - `RestitutedCall` / `DirectCall` -> retains fallback if ANY active tier does NOT lower
-//   `id` natively (including `@cryptosafe` without `DIT_DOIT` or non-CT FP ops!).
+/// Computes dead-arm flags for [f] under active tier [tk] (`1` = pruned inactive `Gamma` arm).
+local st_dead_arm_mask(f: TiStageFunc, nodes: [TiStageNode], tk: tic.TiCpuTier) -> [int] = loop i {
+  while i < f.node_len;
+  initial .dead = tic.ti_fill(f.node_len, 0);
+  nd = st_gn(nodes, f.node_start + i);
+  self_dead = tic.ti_gi(dead, i, 0) != 0;
+  cond_nd = if nd.op == ti_st_gamma() && nd.a >= 0 && nd.a < f.node_len {
+    st_gn(nodes, f.node_start + nd.a)
+  } else { st_empty_node() };
+  dead_idx = if nd.op != ti_st_gamma() || self_dead { -1 } else if cond_nd.op == ti_st_query() {
+    if tic.ti_tier_supports(tk.arch, tk.req_mask, cond_nd.a) { nd.c } else { nd.b }
+  } else if cond_nd.op == ti_st_const_bool() { if cond_nd.a != 0 { nd.c } else { nd.b } } else { -1 };
+  d1 = if self_dead && nd.op == ti_st_gamma() {
+    db = if nd.b >= 0 && nd.b < f.node_len { tic.ti_si(dead, nd.b, 1) } else { dead };
+    if nd.c >= 0 && nd.c < f.node_len { tic.ti_si(db, nd.c, 1) } else { db }
+  } else { dead };
+  dead' = if dead_idx >= 0 && dead_idx < f.node_len { tic.ti_si(d1, dead_idx, 1) } else { d1 };
+}.dead;
+
+/// Marks intrinsic fallbacks needed by live calls, `FuncRef`s, `BoxedSlowCall`s, or non-native tiers in [f].
 local st_mark_needed_fallbacks_for_func(
-    f: TiStageFunc,
-    nodes: [TiStageNode],
-    imap: [int],
-    tiers: [tic.TiCpuTier],
-    solo_tier_idx: int,
-    needs_fb: [int],
-) -> [int] = {
-    local mask_tier = if solo_tier_idx >= 0 { st_gt(tiers, solo_tier_idx) } else { st_gt(tiers, 0) };
-    local dead = st_dead_arm_mask(f, nodes, mask_tier);
-    loop i {
-        while i < f.node_len;
-        initial fb = needs_fb;
-        local is_dead = tic.ti_gi(dead, i, 0) != 0;
-        local nd = st_gn(nodes, f.node_start + i);
-        local op = nd.op;
-        local cid = if !is_dead && (op == ti_st_direct_call() || op == ti_st_func_ref()
-            || op == ti_st_boxed_call() || op == ti_st_restituted_call()) {
-            tic.ti_gi(imap, nd.a, -1)
-        } else {
-            -1
-        };
-        local force_keep = cid >= 0 && (op == ti_st_func_ref() || op == ti_st_boxed_call());
-        local non_native = if cid >= 0 && !force_keep && tic.ti_gi(fb, cid, 0) == 0 {
-            if solo_tier_idx >= 0 {
-                !tic.ti_tier_lowers_natively(st_gt(tiers, solo_tier_idx), cid, f.is_cryptosafe)
-            } else {
-                loop t {
-                    while t < tiers.len;
-                    initial miss = false;
-                    miss' = miss
-                        || !tic.ti_tier_lowers_natively(st_gt(tiers, t), cid, f.is_cryptosafe);
-                }.miss
-            }
-        } else {
-            false
-        };
-        fb' = if cid >= 0 && (force_keep || non_native) { tic.ti_si(fb, cid, 1) } else { fb };
-    }.fb
+  f: TiStageFunc,
+  nodes: [TiStageNode],
+  imap: [int],
+  tiers: [tic.TiCpuTier],
+  solo_tier_idx: int,
+  needs_fb: [int],
+) -> [int] {
+  mask_tier = if solo_tier_idx >= 0 { st_gt(tiers, solo_tier_idx) } else { st_gt(tiers, 0) };
+  dead = st_dead_arm_mask(f, nodes, mask_tier);
+  loop i {
+    while i < f.node_len;
+    initial .fb = needs_fb;
+    is_dead = tic.ti_gi(dead, i, 0) != 0;
+    nd = st_gn(nodes, f.node_start + i);
+    op = nd.op;
+    cid = if !is_dead
+      && (op == ti_st_direct_call()
+        || op == ti_st_func_ref()
+        || op == ti_st_boxed_call()
+        || op == ti_st_restituted_call()) { tic.ti_gi(imap, nd.a, -1) } else { -1 };
+    force_keep = cid >= 0 && (op == ti_st_func_ref() || op == ti_st_boxed_call());
+    non_native = if cid >= 0 && !force_keep && tic.ti_gi(fb, cid, 0) == 0 {
+      if solo_tier_idx >= 0 {
+        !tic.ti_tier_lowers_natively(st_gt(tiers, solo_tier_idx), cid, f.is_cryptosafe)
+      } else {
+        loop t {
+          while t < tiers.len;
+          initial .miss = false;
+          miss' = miss || !tic.ti_tier_lowers_natively(st_gt(tiers, t), cid, f.is_cryptosafe);
+        }.miss
+      }
+    } else { false };
+    fb' = if cid >= 0 && (force_keep || non_native) { tic.ti_si(fb, cid, 1) } else { fb };
+  }.fb
+}
+
+/// Computes retained/pruned intrinsic fallback body counts and per-function keep flags across [tiers].
+local st_shake_fallbacks(
+  funcs: [TiStageFunc],
+  nodes: [TiStageNode],
+  imap: [int],
+  tiers: [tic.TiCpuTier],
+  sens_flags: [int],
+) -> { kept_flags: [int], pruned: int, retained: int } {
+  n_tiers = tiers.len;
+  fb_needed = loop i {
+    while i < funcs.len;
+    initial .fb = tic.ti_fill(tic.ti_id_count(), 0);
+    f = st_gf(funcs, i);
+    is_sens = tic.ti_gi(sens_flags, i, 0) != 0;
+    fb' = if f.is_intrinsic { fb } else if is_sens {
+      loop t {
+        while t < n_tiers;
+        initial .cur = fb;
+        cur' = st_mark_needed_fallbacks_for_func(f, nodes, imap, tiers, t, cur);
+      }.cur
+    } else { st_mark_needed_fallbacks_for_func(f, nodes, imap, tiers, -1, fb) };
+  }.fb;
+  loop i {
+    while i < funcs.len;
+    initial .pruned = 0;
+    initial .retained = 0;
+    initial .kept_flags = tic.ti_fill(funcs.len, 1);
+    f = st_gf(funcs, i);
+    keep_fb = !f.is_intrinsic || f.is_entry || tic.ti_gi(fb_needed, f.intrinsic_id, 0) != 0;
+    pruned' = if f.is_intrinsic && !keep_fb { pruned + 1 } else { pruned };
+    retained' = if f.is_intrinsic && keep_fb { retained + 1 } else { retained };
+    kept_flags' = if f.is_intrinsic && !keep_fb { tic.ti_si(kept_flags, i, 0) } else { kept_flags };
+  }
+}
+
+/// Runs full `O(T * (V + E))` multi-tier specialization and dead fallback-body tree-shaking on [m].
+ti_stage_module(m: TiStageModule) -> TiStageReport = if m.tiers.len == 0 {
+  TiStageReport(
+    ok: false,
+    pruned_queries: 0,
+    pruned_gammas: 0,
+    specialized_funcs: 0,
+    tier_variants_created: 0,
+    fallbacks_pruned: 0,
+    fallbacks_retained: 0,
+    variant_bases: [],
+    variant_tiers: [],
+    fallback_kept_flags: [],
+  )
+} else {
+  imap = st_build_intrinsic_map(m.funcs);
+  n_tiers = m.tiers.len;
+  multi = n_tiers > 1;
+  spec = loop i {
+    while i < m.funcs.len;
+    initial .sens_flags = tic.ti_fill(m.funcs.len, 0);
+    initial .pq = 0;
+    initial .pg = 0;
+    initial .spec_cnt = 0;
+    initial .var_cnt = 0;
+    initial .vb: [int] = [];
+    initial .vt: [int] = [];
+    f = st_gf(m.funcs, i);
+    is_sens = multi && st_func_is_tier_sensitive(f, m.nodes, imap, m.tiers);
+    fld = st_count_folded_for_tier(f, m.nodes);
+    mult = if is_sens { n_tiers } else if fld[0] > 0 || fld[1] > 0 { 1 } else { 0 };
+    sens_flags' = if is_sens { tic.ti_si(sens_flags, i, 1) } else { sens_flags };
+    pq' = pq + fld[0] * mult;
+    pg' = pg + fld[1] * mult;
+    spec_cnt' = if is_sens { spec_cnt + 1 } else { spec_cnt };
+    var_cnt' = if is_sens { var_cnt + n_tiers } else { var_cnt };
+    vb' = if is_sens {
+      loop t {
+        while t < n_tiers;
+        initial .o = vb;
+        o' = o.push(f.func_id);
+      }.o
+    } else { vb };
+    vt' = if is_sens {
+      loop t {
+        while t < n_tiers;
+        initial .o = vt;
+        o' = o.push(t);
+      }.o
+    } else { vt };
+  };
+  shake = st_shake_fallbacks(m.funcs, m.nodes, imap, m.tiers, spec.sens_flags);
+  TiStageReport(
+    ok: true,
+    pruned_queries: spec.pq,
+    pruned_gammas: spec.pg,
+    specialized_funcs: spec.spec_cnt,
+    tier_variants_created: spec.var_cnt,
+    fallbacks_pruned: shake.pruned,
+    fallbacks_retained: shake.retained,
+    variant_bases: spec.vb,
+    variant_tiers: spec.vt,
+    fallback_kept_flags: shake.kept_flags,
+  )
 };
-
-// Runs full `O(T * (V + E))` multi-tier specialization + dead fallback-body tree-shaking.
-ti_stage_module(m: TiStageModule) -> TiStageReport =
-    if m.tiers.len == 0 {
-        TiStageReport(
-            ok: false, pruned_queries: 0, pruned_gammas: 0, specialized_funcs: 0,
-            tier_variants_created: 0, fallbacks_pruned: 0, fallbacks_retained: 0,
-            variant_bases: [], variant_tiers: [], fallback_kept_flags: [],
-        )
-    } else {
-        local imap = st_build_intrinsic_map(m.funcs);
-        local n_tiers = m.tiers.len;
-        local multi = n_tiers > 1;
-        local spec = loop i {
-            while i < m.funcs.len;
-            initial sens_flags = tic.ti_fill(m.funcs.len, 0);
-            initial pq = 0;
-            initial pg = 0;
-            initial spec_cnt = 0;
-            initial var_cnt = 0;
-            initial vb: [int] = [];
-            initial vt: [int] = [];
-            local f = st_gf(m.funcs, i);
-            local is_sens = multi && st_func_is_tier_sensitive(f, m.nodes, imap, m.tiers);
-            local fld = st_count_folded_for_tier(f, m.nodes);
-            local mult = if is_sens { n_tiers } else if fld[0] > 0 || fld[1] > 0 { 1 } else { 0 };
-            sens_flags' = if is_sens { tic.ti_si(sens_flags, i, 1) } else { sens_flags };
-            pq' = pq + fld[0] * mult;
-            pg' = pg + fld[1] * mult;
-            spec_cnt' = if is_sens { spec_cnt + 1 } else { spec_cnt };
-            var_cnt' = if is_sens { var_cnt + n_tiers } else { var_cnt };
-            vb' = if is_sens {
-                loop t { while t < n_tiers; initial o = vb; o' = o.push(f.func_id); }.o
-            } else {
-                vb
-            };
-            vt' = if is_sens {
-                loop t { while t < n_tiers; initial o = vt; o' = o.push(t); }.o
-            } else {
-                vt
-            };
-        };
-
-        // Mark all `@intrinsic` fallback bodies still required by any live caller or variant.
-        local fb_needed = loop i {
-            while i < m.funcs.len;
-            initial fb = tic.ti_fill(tic.ti_id_count(), 0);
-            local f = st_gf(m.funcs, i);
-            local is_sens = tic.ti_gi(spec.sens_flags, i, 0) != 0;
-            fb' = if f.is_intrinsic {
-                fb
-            } else if is_sens {
-                loop t {
-                    while t < n_tiers;
-                    initial cur = fb;
-                    cur' = st_mark_needed_fallbacks_for_func(f, m.nodes, imap, m.tiers, t, cur);
-                }.cur
-            } else {
-                // Tier-invariant function must lower safely across all configured tiers.
-                st_mark_needed_fallbacks_for_func(f, m.nodes, imap, m.tiers, -1, fb)
-            };
-        }.fb;
-
-        local shake = loop i {
-            while i < m.funcs.len;
-            initial pruned = 0;
-            initial retained = 0;
-            initial kept_flags = tic.ti_fill(m.funcs.len, 1);
-            local f = st_gf(m.funcs, i);
-            local keep_fb = !f.is_intrinsic || f.is_entry
-                || tic.ti_gi(fb_needed, f.intrinsic_id, 0) != 0;
-            pruned' = if f.is_intrinsic && !keep_fb { pruned + 1 } else { pruned };
-            retained' = if f.is_intrinsic && keep_fb { retained + 1 } else { retained };
-            kept_flags' = if f.is_intrinsic && !keep_fb {
-                tic.ti_si(kept_flags, i, 0)
-            } else {
-                kept_flags
-            };
-        };
-
-        TiStageReport(
-            ok: true,
-            pruned_queries: spec.pq,
-            pruned_gammas: spec.pg,
-            specialized_funcs: spec.spec_cnt,
-            tier_variants_created: spec.var_cnt,
-            fallbacks_pruned: shake.pruned,
-            fallbacks_retained: shake.retained,
-            variant_bases: spec.vb,
-            variant_tiers: spec.vt,
-            fallback_kept_flags: shake.kept_flags,
-        )
-    };

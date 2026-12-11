@@ -1,210 +1,247 @@
-// Self-hosted Layer-1 Zed domains module: exact interval, stride/congruence
-// (with Extended Euclidean / CRT meet), reduced product, canonical finite-set,
-// and rational unit/shape domain lattices (`zed/compiler/domains.zed`), bound
-// directly onto external `libzed.math.num` and `libzed.algo.fixpoint`.
+//! Self-hosted Layer-1 Zed domains module: exact interval, stride/congruence (with Extended Euclidean / CRT
+//! meet), reduced product, canonical finite-set, and rational unit/shape domain lattices
+//! (`zed/compiler/domains.zed`), bound directly onto external `libzed.math.num` and `libzed.algo.fixpoint`.
 
 import libzed.algo.fixpoint as lfp;
+
 import libzed.math.num as ln;
 
 // --- 1. Exact Interval Lattice (backed by `libzed.num.IntInterval`) ---
 
-struct Interval {
-    is_bot: bool,
-    has_lo: bool,
-    lo: int,
-    has_hi: bool,
-    hi: int,
-}
+/// Closed or half-bounded integer interval lattice element.
+struct Interval { is_bot: bool, has_lo: bool, lo: int, has_hi: bool, hi: int }
 
-local to_lib_iv(iv: Interval) -> ln.IntInterval =
-    if iv.is_bot {
-        ln.iv_empty()
-    } else {
-        ln.IntInterval(
-            lo: if iv.has_lo { #finite(v: iv.lo) } else { #negInf },
-            hi: if iv.has_hi { #finite(v: iv.hi) } else { #posInf },
-        )
-    };
+/// Converts compiler [`Interval`] [iv] into `libzed.math.num.IntInterval`.
+local to_lib_iv(iv: Interval) -> ln.IntInterval = if iv.is_bot { ln.iv_empty() } else {
+  ln.IntInterval(
+    lo: if iv.has_lo { #finite(v: iv.lo) } else { #negInf },
+    hi: if iv.has_hi { #finite(v: iv.hi) } else { #posInf },
+  )
+};
 
-local from_lib_iv(iv: ln.IntInterval) -> Interval =
-    if ln.iv_is_empty(iv) {
-        Interval(is_bot: true, has_lo: false, lo: 0, has_hi: false, hi: 0)
-    } else {
-        local has_lo = match iv.lo { #finite(_) -> true, _ -> false };
-        local lo = match iv.lo { #finite(v) -> v, _ -> 0 };
-        local has_hi = match iv.hi { #finite(_) -> true, _ -> false };
-        local hi = match iv.hi { #finite(v) -> v, _ -> 0 };
-        Interval(is_bot: false, has_lo: has_lo, lo: lo, has_hi: has_hi, hi: hi)
-    };
+/// Converts `libzed.math.num.IntInterval` [iv] into compiler [`Interval`].
+local from_lib_iv(iv: ln.IntInterval) -> Interval = if ln.iv_is_empty(iv) {
+  Interval(is_bot: true, has_lo: false, lo: 0, has_hi: false, hi: 0)
+} else {
+  has_lo = match iv.lo { #finite(_) -> true, _ -> false };
+  lo = match iv.lo { #finite(v) -> v, _ -> 0 };
+  has_hi = match iv.hi { #finite(_) -> true, _ -> false };
+  hi = match iv.hi { #finite(v) -> v, _ -> 0 };
+  Interval(is_bot: false, has_lo:, lo:, has_hi:, hi:)
+};
 
+/// Returns the unbounded top interval `(-inf, +inf)`.
 iv_top() -> Interval = from_lib_iv(ln.iv_top());
-iv_bot() -> Interval = from_lib_iv(ln.iv_empty());
-iv_const(c: int) -> Interval = from_lib_iv(ln.iv_singleton(c));
-iv_at_least(lo: int) -> Interval = Interval(is_bot: false, has_lo: true, lo: lo, has_hi: false, hi: 0);
-iv_at_most(hi: int) -> Interval = Interval(is_bot: false, has_lo: false, lo: 0, has_hi: true, hi: hi);
-iv_closed(lo: int, hi: int) -> Interval = from_lib_iv(ln.iv_range(lo, hi));
-iv_contains(iv: Interval, x: int) -> bool = ln.iv_contains(to_lib_iv(iv), x);
-iv_excludes_zero(iv: Interval) -> bool = !iv_contains(iv, 0);
-iv_join(a: Interval, b: Interval) -> Interval = from_lib_iv(ln.iv_join(to_lib_iv(a), to_lib_iv(b)));
-iv_meet(a: Interval, b: Interval) -> Interval = from_lib_iv(ln.iv_meet(to_lib_iv(a), to_lib_iv(b)));
-iv_add(a: Interval, b: Interval) -> Interval = from_lib_iv(ln.iv_add(to_lib_iv(a), to_lib_iv(b)));
-iv_sub(a: Interval, b: Interval) -> Interval = from_lib_iv(ln.iv_sub(to_lib_iv(a), to_lib_iv(b)));
-iv_widen(prev: Interval, next: Interval) -> Interval =
-    from_lib_iv(ln.iv_widen(to_lib_iv(prev), to_lib_iv(next)));
 
-iv_mul(a: Interval, b: Interval) -> Interval =
-    if a.is_bot || b.is_bot {
-        iv_bot()
-    } else if a.has_lo && a.has_hi && b.has_lo && b.has_hi {
-        local p1 = a.lo * b.lo;
-        local p2 = a.lo * b.hi;
-        local p3 = a.hi * b.lo;
-        local p4 = a.hi * b.hi;
-        iv_closed(min(min(p1, p2), min(p3, p4)), max(max(p1, p2), max(p3, p4)))
-    } else {
-        iv_top()
-    };
+/// Returns the empty bottom interval.
+iv_bot() -> Interval = from_lib_iv(ln.iv_empty());
+
+/// Returns singleton interval `[c..=c]`.
+iv_const(c: int) -> Interval = from_lib_iv(ln.iv_singleton(c));
+
+/// Returns lower-bounded interval `[lo..+inf)`.
+iv_at_least(lo: int) -> Interval = Interval(is_bot: false, has_lo: true, lo:, has_hi: false, hi: 0);
+
+/// Returns upper-bounded interval `(-inf..=hi]`.
+iv_at_most(hi: int) -> Interval = Interval(is_bot: false, has_lo: false, lo: 0, has_hi: true, hi:);
+
+/// Returns closed interval `[lo..=hi]` (or bottom when `lo > hi`).
+iv_closed(lo: int, hi: int) -> Interval = from_lib_iv(ln.iv_range(lo, hi));
+
+/// Returns `true` iff integer [x] lies in [iv].
+iv_contains(iv: Interval, x: int) -> bool = ln.iv_contains(to_lib_iv(iv), x);
+
+/// Returns `true` iff `0` is provably absent from [iv].
+iv_excludes_zero(iv: Interval) -> bool = !iv_contains(iv, 0);
+
+/// Computes interval lattice join (smallest enclosing hull) of [a] and [b].
+iv_join(a: Interval, b: Interval) -> Interval = from_lib_iv(ln.iv_join(to_lib_iv(a), to_lib_iv(b)));
+
+/// Computes interval lattice meet (intersection) of [a] and [b].
+iv_meet(a: Interval, b: Interval) -> Interval = from_lib_iv(ln.iv_meet(to_lib_iv(a), to_lib_iv(b)));
+
+/// Computes sound interval addition `a + b`.
+iv_add(a: Interval, b: Interval) -> Interval = from_lib_iv(ln.iv_add(to_lib_iv(a), to_lib_iv(b)));
+
+/// Computes sound interval subtraction `a - b`.
+iv_sub(a: Interval, b: Interval) -> Interval = from_lib_iv(ln.iv_sub(to_lib_iv(a), to_lib_iv(b)));
+
+/// Applies standard interval widening from [prev] to [next].
+iv_widen(prev: Interval, next: Interval) -> Interval = from_lib_iv(
+  ln.iv_widen(to_lib_iv(prev), to_lib_iv(next)),
+);
+
+/// Computes sound interval multiplication `a * b`.
+iv_mul(a: Interval, b: Interval) -> Interval = if a.is_bot || b.is_bot { iv_bot() } else if a.has_lo
+  && a.has_hi
+  && b.has_lo
+  && b.has_hi {
+  p1 = a.lo * b.lo;
+  p2 = a.lo * b.hi;
+  p3 = a.hi * b.lo;
+  p4 = a.hi * b.hi;
+  iv_closed(min(min(p1, p2), min(p3, p4)), max(max(p1, p2), max(p3, p4)))
+} else { iv_top() };
 
 // --- 2. Exact Stride / Congruence & Granger Reduced Product (`libzed.{num,fixpoint}`) ---
 
-struct Congruence {
-    is_bot: bool,
-    modulus: int,
-    rem: int,
-}
+/// Modular congruence lattice element `x == rem (mod modulus)`.
+struct Congruence { is_bot: bool, modulus: int, rem: int }
 
+/// Extended GCD result alias bound to `libzed.math.num.EgcdResult`.
 type ExtGcd = ln.EgcdResult;
 
+/// Returns `|x|`.
 dom_abs(x: int) -> int = abs(x);
+
+/// Returns canonical non-negative `gcd(a, b)`.
 dom_gcd(a: int, b: int) -> int = gcd(a, b);
+
+/// Computes extended GCD of [a] and [b].
 ext_gcd(a: int, b: int) -> ln.EgcdResult = ln.egcd(a, b);
+
+/// Computes non-negative Euclidean remainder `x mod m` (or `0` when `m == 0`).
 euclid_rem(x: int, m: int) -> int = ln.rem_euclid(x, m) else #divByZero -> 0;
 
-local to_lib_cg(c: Congruence) -> ln.Congruence =
-    if c.is_bot { ln.cong_bottom() } else { ln.cong_mod(c.rem, c.modulus) };
-
-local from_lib_cg(c: ln.Congruence) -> Congruence =
-    if ln.cong_is_empty(c) {
-        Congruence(is_bot: true, modulus: 0, rem: 0)
-    } else {
-        Congruence(is_bot: false, modulus: c.modulus, rem: c.rem)
-    };
-
-cong_top() -> Congruence = from_lib_cg(ln.cong_top());
-cong_bot() -> Congruence = from_lib_cg(ln.cong_bottom());
-cong_const(c: int) -> Congruence = from_lib_cg(ln.cong_const(c));
-cong_new(rem: int, modulus: int) -> Congruence = from_lib_cg(ln.cong_mod(rem, modulus));
-cong_meet(a: Congruence, b: Congruence) -> Congruence =
-    from_lib_cg(ln.cong_meet(to_lib_cg(a), to_lib_cg(b)));
-
-cong_join(a: Congruence, b: Congruence) -> Congruence =
-    if a.is_bot {
-        b
-    } else if b.is_bot {
-        a
-    } else {
-        cong_new(a.rem, gcd(gcd(a.modulus, b.modulus), abs(a.rem - b.rem)))
-    };
-
-struct IntDomain {
-    iv: Interval,
-    cong: Congruence,
-}
-
-dom_reduce(d: IntDomain) -> IntDomain = {
-    local r = lfp.scalar_reduce_granger(to_lib_iv(d.iv), to_lib_cg(d.cong));
-    IntDomain(iv: from_lib_iv(r.iv), cong: from_lib_cg(r.cg))
+/// Converts compiler [`Congruence`] [c] into `libzed.math.num.Congruence`.
+local to_lib_cg(c: Congruence) -> ln.Congruence = if c.is_bot { ln.cong_bottom() } else {
+  ln.cong_mod(c.rem, c.modulus)
 };
+
+/// Converts `libzed.math.num.Congruence` [c] into compiler [`Congruence`].
+local from_lib_cg(c: ln.Congruence) -> Congruence = if ln.cong_is_empty(c) {
+  Congruence(is_bot: true, modulus: 0, rem: 0)
+} else { Congruence(is_bot: false, modulus: c.modulus, rem: c.rem) };
+
+/// Returns the top congruence `0 (mod 1)`.
+cong_top() -> Congruence = from_lib_cg(ln.cong_top());
+
+/// Returns the empty bottom congruence.
+cong_bot() -> Congruence = from_lib_cg(ln.cong_bottom());
+
+/// Returns singleton constant congruence `c (mod 0)`.
+cong_const(c: int) -> Congruence = from_lib_cg(ln.cong_const(c));
+
+/// Constructs canonical congruence `rem (mod modulus)`.
+cong_new(rem: int, modulus: int) -> Congruence = from_lib_cg(ln.cong_mod(rem, modulus));
+
+/// Computes exact CRT congruence meet of [a] and [b].
+cong_meet(a: Congruence, b: Congruence) -> Congruence = from_lib_cg(ln.cong_meet(to_lib_cg(a), to_lib_cg(b)));
+
+/// Computes congruence join of [a] and [b].
+cong_join(a: Congruence, b: Congruence) -> Congruence = if a.is_bot { b } else if b.is_bot { a } else {
+  cong_new(a.rem, gcd(gcd(a.modulus, b.modulus), abs(a.rem - b.rem)))
+};
+
+/// Reduced-product scalar domain pairing [`Interval`] and [`Congruence`].
+struct IntDomain { iv: Interval, cong: Congruence }
+
+/// Applies Granger reduced-product tightening between interval and congruence components of [d].
+dom_reduce(d: IntDomain) -> IntDomain {
+  r = lfp.scalar_reduce_granger(to_lib_iv(d.iv), to_lib_cg(d.cong));
+  IntDomain(iv: from_lib_iv(r.iv), cong: from_lib_cg(r.cg))
+}
 
 // --- 3. Canonical Sorted Finite-Set Lattice (`O(N)` two-pointer merge) ---
 
-local fset_union_loop(a: [int], b: [int], ia: int, ib: int, acc: [int]) -> [int] =
-    if ia >= a.len && ib >= b.len {
-        acc
-    } else if ia >= a.len {
-        fset_union_loop(a, b, ia, ib + 1, acc.push(b[ib] else #outOfBounds -> 0))
-    } else if ib >= b.len {
-        fset_union_loop(a, b, ia + 1, ib, acc.push(a[ia] else #outOfBounds -> 0))
-    } else {
-        local va = a[ia] else #outOfBounds -> 0;
-        local vb = b[ib] else #outOfBounds -> 0;
-        if va < vb {
-            fset_union_loop(a, b, ia + 1, ib, acc.push(va))
-        } else if vb < va {
-            fset_union_loop(a, b, ia, ib + 1, acc.push(vb))
-        } else {
-            fset_union_loop(a, b, ia + 1, ib + 1, acc.push(va))
-        }
-    };
+/// Two-pointer sorted union helper over [a] and [b] from `(ia, ib)`.
+local fset_union_loop(a: [int], b: [int], ia: int, ib: int, acc: [int]) -> [int] = if ia >= a.len
+  && ib >= b.len { acc } else if ia >= a.len {
+  fset_union_loop(a, b, ia, ib + 1, acc.push(b[ib] else #outOfBounds -> 0))
+} else if ib >= b.len { fset_union_loop(a, b, ia + 1, ib, acc.push(a[ia] else #outOfBounds -> 0)) } else {
+  va = a[ia] else #outOfBounds -> 0;
+  vb = b[ib] else #outOfBounds -> 0;
+  if va < vb { fset_union_loop(a, b, ia + 1, ib, acc.push(va)) } else if vb < va {
+    fset_union_loop(a, b, ia, ib + 1, acc.push(vb))
+  } else { fset_union_loop(a, b, ia + 1, ib + 1, acc.push(va)) }
+};
 
-local fset_meet_loop(a: [int], b: [int], ia: int, ib: int, acc: [int]) -> [int] =
-    if ia >= a.len || ib >= b.len {
-        acc
-    } else {
-        local va = a[ia] else #outOfBounds -> 0;
-        local vb = b[ib] else #outOfBounds -> 0;
-        if va < vb {
-            fset_meet_loop(a, b, ia + 1, ib, acc)
-        } else if vb < va {
-            fset_meet_loop(a, b, ia, ib + 1, acc)
-        } else {
-            fset_meet_loop(a, b, ia + 1, ib + 1, acc.push(va))
-        }
-    };
+/// Two-pointer sorted intersection helper over [a] and [b] from `(ia, ib)`.
+local fset_meet_loop(a: [int], b: [int], ia: int, ib: int, acc: [int]) -> [int] = if ia >= a.len
+  || ib >= b.len { acc } else {
+  va = a[ia] else #outOfBounds -> 0;
+  vb = b[ib] else #outOfBounds -> 0;
+  if va < vb { fset_meet_loop(a, b, ia + 1, ib, acc) } else if vb < va {
+    fset_meet_loop(a, b, ia, ib + 1, acc)
+  } else { fset_meet_loop(a, b, ia + 1, ib + 1, acc.push(va)) }
+};
 
+/// Computes `O(N)` canonical sorted union of finite sets [a] and [b].
 fset_join(a: [int], b: [int]) -> [int] = fset_union_loop(a, b, 0, 0, []);
+
+/// Computes `O(N)` canonical sorted intersection of finite sets [a] and [b].
 fset_meet(a: [int], b: [int]) -> [int] = fset_meet_loop(a, b, 0, 0, []);
 
 // --- 4. Exact Rational Units & Tensor Shape Broadcast (`libzed.math.num`) ---
 
+/// Exact rational dimensional exponent alias bound to `libzed.math.num.Rat`.
 type RatExp = ln.Rat;
 
+/// Normalizes rational `num / den`, returning `0` on `#divByZero`.
 rat_norm(num: int, den: int) -> ln.Rat = ln.rat_new(num, den) else #divByZero -> ln.rat_from_int(0);
+
+/// Adds exact rational exponents [a] and [b].
 rat_add(a: ln.Rat, b: ln.Rat) -> ln.Rat = ln.rat_add(a, b);
+
+/// Subtracts exact rational exponent [b] from [a].
 rat_sub(a: ln.Rat, b: ln.Rat) -> ln.Rat = ln.rat_sub(a, b);
+
+/// Scales rational exponent [a] by integer [k].
 rat_mul_int(a: ln.Rat, k: int) -> ln.Rat = ln.rat_mul(a, ln.rat_from_int(k));
 
-struct UnitVec {
-    m: ln.Rat,
-    s: ln.Rat,
-    kg: ln.Rat,
-}
+/// SI base dimensional exponent vector `(meters, seconds, kilograms)`.
+struct UnitVec { m: ln.Rat, s: ln.Rat, kg: ln.Rat }
 
-unit_one() -> UnitVec =
-    UnitVec(m: ln.rat_from_int(0), s: ln.rat_from_int(0), kg: ln.rat_from_int(0));
-unit_mul(a: UnitVec, b: UnitVec) -> UnitVec =
-    UnitVec(m: ln.rat_add(a.m, b.m), s: ln.rat_add(a.s, b.s), kg: ln.rat_add(a.kg, b.kg));
-unit_div(a: UnitVec, b: UnitVec) -> UnitVec =
-    UnitVec(m: ln.rat_sub(a.m, b.m), s: ln.rat_sub(a.s, b.s), kg: ln.rat_sub(a.kg, b.kg));
-unit_pow(a: UnitVec, k: int) -> UnitVec =
-    UnitVec(m: rat_mul_int(a.m, k), s: rat_mul_int(a.s, k), kg: rat_mul_int(a.kg, k));
+/// Returns dimensionless unit vector `(0, 0, 0)`.
+unit_one() -> UnitVec = UnitVec(m: ln.rat_from_int(0), s: ln.rat_from_int(0), kg: ln.rat_from_int(0));
+
+/// Multiplies dimensional unit vectors [a] and [b] by adding exponents.
+unit_mul(a: UnitVec, b: UnitVec) -> UnitVec = UnitVec(
+  m: ln.rat_add(a.m, b.m),
+  s: ln.rat_add(a.s, b.s),
+  kg: ln.rat_add(a.kg, b.kg),
+);
+
+/// Divides dimensional unit vector [a] by [b] by subtracting exponents.
+unit_div(a: UnitVec, b: UnitVec) -> UnitVec = UnitVec(
+  m: ln.rat_sub(a.m, b.m),
+  s: ln.rat_sub(a.s, b.s),
+  kg: ln.rat_sub(a.kg, b.kg),
+);
+
+/// Raises dimensional unit vector [a] to integer power [k].
+unit_pow(a: UnitVec, k: int) -> UnitVec = UnitVec(
+  m: rat_mul_int(a.m, k),
+  s: rat_mul_int(a.s, k),
+  kg: rat_mul_int(a.kg, k),
+);
+
+/// Returns `true` iff [u] is dimensionless (`m == s == kg == 0`).
 unit_is_one(u: UnitVec) -> bool = u.m.num == 0 && u.s.num == 0 && u.kg.num == 0;
 
-struct ShapeResult {
-    ok: bool,
-    dims: [int],
-}
+/// Verdict returned by [`shape_broadcast`].
+struct ShapeResult { ok: bool, dims: [int] }
 
-shape_broadcast(a: [int], b: [int]) -> ShapeResult = {
-    local has_neg = loop {
-        initial i = 0;
-        initial bad = false;
-        while i < a.len && !bad;
-        bad' = (a[i] else #outOfBounds -> 0) < 0;
-        i' = i + 1;
-    }.bad || loop {
-        initial j = 0;
-        initial bad = false;
-        while j < b.len && !bad;
-        bad' = (b[j] else #outOfBounds -> 0) < 0;
-        j' = j + 1;
+/// Computes NumPy/Zed tensor broadcast shape of [a] and [b], failing closed on negative or mismatched axes.
+shape_broadcast(a: [int], b: [int]) -> ShapeResult {
+  has_neg = loop {
+    initial .i = 0;
+    initial .bad = false;
+    while i < a.len && !bad;
+    bad' = (a[i] else #outOfBounds -> 0) < 0;
+    i' = i + 1;
+  }.bad
+    || loop {
+      initial .j = 0;
+      initial .bad = false;
+      while j < b.len && !bad;
+      bad' = (b[j] else #outOfBounds -> 0) < 0;
+      j' = j + 1;
     }.bad;
-    if has_neg {
-        ShapeResult(ok: false, dims: [])
-    } else {
-        match ln.broadcast_shapes(ln.shape_new(a), ln.shape_new(b)) {
-            #shapeMismatch -> ShapeResult(ok: false, dims: []),
-            sh -> ShapeResult(ok: true, dims: sh.dims),
-        }
+  if has_neg { ShapeResult(ok: false, dims: []) } else {
+    match ln.broadcast_shapes(ln.shape_new(a), ln.shape_new(b)) {
+      #shapeMismatch -> ShapeResult(ok: false, dims: []),
+      sh -> ShapeResult(ok: true, dims: sh.dims),
     }
-};
+  }
+}

@@ -1,197 +1,232 @@
-// Core data model, strategy/error constants, overflow-safe span arithmetic,
-// and Perceus-unique arena helpers for self-hosted pattern-match switch
-// planning (`zed/compiler/match_switch/model.zed`), bound onto `libzed.core.ds`.
+//! Core data model, strategy/error constants, overflow-safe span arithmetic, and Perceus-unique arena helpers
+//! for self-hosted pattern-match switch planning (`zed/compiler/match_switch/model.zed`), bound onto
+//! `libzed.core.ds`.
 
 import libzed.core.ds as lds;
 
 // --- Strategy, LUT Kind, Pattern Kind, Value Kind & Error Tag Constants ---
 
 ms_strat_const_lut() -> int = 0;
+
 ms_strat_jump_table() -> int = 1;
+
 ms_strat_binary_search() -> int = 2;
+
 ms_strat_linear_chain() -> int = 3;
+
 ms_strat_branchless_ct() -> int = 4;
 
 ms_lut_none() -> int = -1;
+
 ms_lut_scalar8() -> int = 0;
+
 ms_lut_boxed16() -> int = 1;
+
 ms_lut_utf8_str() -> int = 2;
 
 ms_pat_exact() -> int = 0;
+
 ms_pat_range_incl() -> int = 1;
+
 ms_pat_range_half_open() -> int = 2;
 
 ms_scrut_int() -> int = 0;
+
 ms_scrut_atom() -> int = 1;
 
 // Runtime boxed word tag constants matching `crates/zed-rt/src/lib.rs`.
 ms_rt_tag_unit() -> int = 0;
+
 ms_rt_tag_bool() -> int = 1;
+
 ms_rt_tag_int() -> int = 2;
+
 ms_rt_tag_f64() -> int = 3;
+
 ms_rt_tag_atom() -> int = 4;
 
 // Arm value kinds: 0=Int, 1=Bool, 2=Atom, 3=F64Bits, 4=Utf8Str, 5=Effectful/General.
 ms_vk_int() -> int = 0;
+
 ms_vk_bool() -> int = 1;
+
 ms_vk_atom() -> int = 2;
+
 ms_vk_f64() -> int = 3;
+
 ms_vk_utf8_str() -> int = 4;
+
 ms_vk_effectful() -> int = 5;
 
 // Fail-closed planner error codes.
 ms_err_ok() -> int = 0;
+
 ms_err_bad_pattern_kind() -> int = 1;
+
 ms_err_range_empty() -> int = 2;
+
 ms_err_range_too_wide() -> int = 3;
+
 ms_err_too_many_keys() -> int = 4;
+
 ms_err_bad_arm_idx() -> int = 5;
+
 ms_err_bad_str_slice() -> int = 6;
+
 ms_err_bad_scrut_kind() -> int = 7;
+
 ms_err_empty_switch() -> int = 8;
 
 // Planning thresholds matching Rust `crates/zed-codegen/src/match_{plan/range,gen}.rs`.
 ms_max_range_width() -> int = 256;
+
 ms_max_expanded_keys() -> int = 4096;
+
 ms_max_br_table_span() -> int = 4096;
+
 ms_min_dense_cases() -> int = 3;
+
 ms_max_linear_cases() -> int = 4;
 
 // --- Canonical Match Switch Input & Output Plan Structures ---
 
-struct MsPattern {
-    kind: int,
-    arm_idx: int,
-    lo: int,
-    hi: int,
-}
+/// Single match-switch pattern clause (`kind`: exact, inclusive range, or half-open range).
+struct MsPattern { kind: int, arm_idx: int, lo: int, hi: int }
 
+/// Match arm constant/effectfulness descriptor used by LUT packing and switch lowering.
 struct MsArmSpec {
-    arm_idx: int,
-    is_const: bool,
-    val_kind: int,
-    val_tag: int,
-    val_payload: int,
-    str_off: int,
-    str_len: int,
-    rc_sig: int,
+  arm_idx: int,
+  is_const: bool,
+  val_kind: int,
+  val_tag: int,
+  val_payload: int,
+  str_off: int,
+  str_len: int,
+  rc_sig: int,
 }
 
+/// Complete switch lowering input pairing scrutinee flags, patterns, arms, default arm, and UTF-8 blob.
 struct MsSwitchInput {
-    scrut_kind: int,
-    scrut_boxed: bool,
-    cryptosafe: bool,
-    secret_scrut: bool,
-    out_boxed: bool,
-    patterns: [MsPattern],
-    arms: [MsArmSpec],
-    default_arm: MsArmSpec,
-    str_blob: [int],
+  scrut_kind: int,
+  scrut_boxed: bool,
+  cryptosafe: bool,
+  secret_scrut: bool,
+  out_boxed: bool,
+  patterns: [MsPattern],
+  arms: [MsArmSpec],
+  default_arm: MsArmSpec,
+  str_blob: [int],
 }
 
-// Flat primitive balanced binary-search tree encoding (`4` ints/node in `bsearch_flat`):
-// `[pivot_or_key, arm_idx, left, right]` where `left < 0` marks a leaf node.
-// Strictly iterative (zero recursion) and unboxed for `0 B` `O(log K)` lookup.
+/// Planned switch lowering result carrying strategy, optional `.rodata` LUT, jump table, or flat bsearch
+/// tree.
 struct MsSwitchPlan {
-    ok: bool,
-    err_code: int,
-    bad_id: int,
-    strategy: int,
-    lut_kind: int,
-    needs_tag_guard: bool,
-    expected_tag: int,
-    lo: int,
-    span: int,
-    block_count: int,
-    case_keys: [int],
-    case_arms: [int],
-    lut_u64: [int],
-    lut_tags: [int],
-    lut_str_blob: [int],
-    default_desc: int,
-    default_tag: int,
-    default_payload: int,
-    jt_targets: [int],
-    bsearch_flat: [int],
-    bsearch_root: int,
-    digest: int,
+  ok: bool,
+  err_code: int,
+  bad_id: int,
+  strategy: int,
+  lut_kind: int,
+  needs_tag_guard: bool,
+  expected_tag: int,
+  lo: int,
+  span: int,
+  block_count: int,
+  case_keys: [int],
+  case_arms: [int],
+  lut_u64: [int],
+  lut_tags: [int],
+  lut_str_blob: [int],
+  default_desc: int,
+  default_tag: int,
+  default_payload: int,
+  jt_targets: [int],
+  bsearch_flat: [int],
+  bsearch_root: int,
+  digest: int,
 }
 
 // --- Perceus-Unique Array, Sentinel & Overflow-Free Span Helpers ---
 
-ms_gi(xs: [int], idx: int, def: int) -> int =
-    xs[idx] else #outOfBounds -> def;
+/// Reads integer [idx] from [xs], returning [def] on `#outOfBounds`.
+ms_gi(xs: [int], idx: int, def: int) -> int = xs[idx] else #outOfBounds -> def;
 
-ms_gb(xs: [bool], idx: int, def: bool) -> bool =
-    xs[idx] else #outOfBounds -> def;
+/// Reads boolean [idx] from [xs], returning [def] on `#outOfBounds`.
+ms_gb(xs: [bool], idx: int, def: bool) -> bool = xs[idx] else #outOfBounds -> def;
 
-// Avoid referencing `xs` inside `#outOfBounds` so `RC(xs) == 1` mutates in-place.
-ms_si(xs: [int], idx: int, val: int) -> [int] =
-    if idx >= 0 && idx < xs.len {
-        xs.set(idx, val) else #outOfBounds -> lds.fill_ints(0, 0)
-    } else {
-        xs
-    };
+/// Updates integer [idx] of [xs] to [val] in-place when Perceus-unique.
+ms_si(xs: [int], idx: int, val: int) -> [int] = if idx >= 0 && idx < xs.len {
+  xs.set(idx, val) else #outOfBounds -> lds.fill_ints(0, 0)
+} else { xs };
 
-ms_empty_pat() -> MsPattern =
-    MsPattern(kind: -1, arm_idx: -1, lo: 0, hi: 0);
+/// Sentinel invalid [`MsPattern`] returned on `#outOfBounds`.
+ms_empty_pat() -> MsPattern = MsPattern(kind: -1, arm_idx: -1, lo: 0, hi: 0);
 
+/// Sentinel non-constant [`MsArmSpec`] returned on `#outOfBounds`.
 ms_empty_arm() -> MsArmSpec = MsArmSpec(
-    arm_idx: -1, is_const: false, val_kind: 5, val_tag: 0,
-    val_payload: 0, str_off: 0, str_len: 0, rc_sig: 0,
+  arm_idx: -1,
+  is_const: false,
+  val_kind: 5,
+  val_tag: 0,
+  val_payload: 0,
+  str_off: 0,
+  str_len: 0,
+  rc_sig: 0,
 );
 
+/// Constructs a failed [`MsSwitchPlan`] reporting error [code] at offending element [bad].
 ms_fail_plan(code: int, bad: int) -> MsSwitchPlan = MsSwitchPlan(
-    ok: false, err_code: code, bad_id: bad,
-    strategy: ms_strat_linear_chain(), lut_kind: ms_lut_none(),
-    needs_tag_guard: false, expected_tag: -1, lo: 0, span: 0, block_count: 0,
-    case_keys: [], case_arms: [], lut_u64: [], lut_tags: [], lut_str_blob: [],
-    default_desc: 0, default_tag: 0, default_payload: 0,
-    jt_targets: [], bsearch_flat: [], bsearch_root: -1, digest: 0,
+  ok: false,
+  err_code: code,
+  bad_id: bad,
+  strategy: ms_strat_linear_chain(),
+  lut_kind: ms_lut_none(),
+  needs_tag_guard: false,
+  expected_tag: -1,
+  lo: 0,
+  span: 0,
+  block_count: 0,
+  case_keys: [],
+  case_arms: [],
+  lut_u64: [],
+  lut_tags: [],
+  lut_str_blob: [],
+  default_desc: 0,
+  default_tag: 0,
+  default_payload: 0,
+  jt_targets: [],
+  bsearch_flat: [],
+  bsearch_root: -1,
+  digest: 0,
 );
 
-ms_mix(h: int, x: int) -> int =
-    bitAnd((bitXor(h, x) * 16777619) + 1469598103, 2147483647);
+/// Mixes integer [x] into running 31-bit deterministic digest [h].
+ms_mix(h: int, x: int) -> int = bitAnd(bitXor(h, x) * 16777619 + 1469598103, 2147483647);
 
-// Overflow-free inclusive span check over full signed 64-bit `[i64::MIN, i64::MAX]`.
-// Returns `hi - lo + 1` when `lo <= hi && hi - lo + 1 <= max_span`, or `-1` otherwise.
-ms_checked_span_le(lo: int, hi: int, max_span: int) -> int =
-    if max_span <= 0 || lo > hi {
-        -1
-    } else {
-        local max_diff = max_span - 1;
-        if lo < 0 && hi >= 0 {
-            if hi <= max_diff && lo >= hi - max_diff {
-                (hi - lo) + 1
-            } else {
-                -1
-            }
-        } else {
-            local diff = hi - lo;
-            if diff >= 0 && diff <= max_diff { diff + 1 } else { -1 }
-        }
-    };
+/// Overflow-free inclusive span check returning `hi - lo + 1` when `<= max_span`, else `-1`.
+ms_checked_span_le(lo: int, hi: int, max_span: int) -> int = if max_span <= 0 || lo > hi { -1 } else {
+  max_diff = max_span - 1;
+  if lo < 0 && hi >= 0 { if hi <= max_diff && lo >= hi - max_diff { hi - lo + 1 } else { -1 } } else {
+    diff = hi - lo;
+    if diff >= 0 && diff <= max_diff { diff + 1 } else { -1 }
+  }
+};
 
-// Overflow-free density test matching Rust `should_use_br_table`:
-// `count >= 3 && span <= 4096 && (count * 4 >= span || span <= 16)`.
-ms_dense_span(lo: int, hi: int, count: int) -> int =
-    if count < ms_min_dense_cases() {
-        -1
-    } else {
-        local span = ms_checked_span_le(lo, hi, ms_max_br_table_span());
-        if span > 0 && (count * 4 >= span || span <= 16) { span } else { -1 }
-    };
+/// Overflow-free density predicate matching Rust `should_use_br_table`, returning `span` or `-1`.
+ms_dense_span(lo: int, hi: int, count: int) -> int = if count < ms_min_dense_cases() { -1 } else {
+  span = ms_checked_span_le(lo, hi, ms_max_br_table_span());
+  if span > 0 && (count * 4 >= span || span <= 16) { span } else { -1 }
+};
 
-ms_expected_scrut_tag(scrut_kind: int) -> int =
-    if scrut_kind == ms_scrut_int() {
-        ms_rt_tag_int()
-    } else if scrut_kind == ms_scrut_atom() {
-        ms_rt_tag_atom()
-    } else {
-        -1
-    };
+/// Maps scrutinee kind [scrut_kind] (`int` or `atom`) to its expected boxed runtime tag.
+ms_expected_scrut_tag(scrut_kind: int) -> int = if scrut_kind == ms_scrut_int() {
+  ms_rt_tag_int()
+} else if scrut_kind == ms_scrut_atom() { ms_rt_tag_atom() } else { -1 };
 
-// Packs `(off << 32) | len` into a single zero-relocation 64-bit descriptor.
+/// Packs `(off << 32) | len` into a single zero-relocation 64-bit UTF-8 string descriptor.
 ms_pack_str_desc(off: int, len: int) -> int = off * 4294967296 + len;
+
+/// Extracts the byte offset from packed string descriptor [sd].
 ms_unpack_str_off(sd: int) -> int = sd div 4294967296;
+
+/// Extracts the byte length from packed string descriptor [sd].
 ms_unpack_str_len(sd: int) -> int = sd mod 4294967296;

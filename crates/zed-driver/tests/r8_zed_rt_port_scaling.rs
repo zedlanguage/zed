@@ -46,26 +46,19 @@ impl CompiledUnitJit {
             .join(rel);
         let src = fs::read_to_string(&path)?;
         let (linked, mode) = if src.contains("import libzed.") {
-            let ws = load_workspace_from_file(&path, &PackageConfig::default())?;
+            let dot_pkg = PackageConfig {
+                syntax_mode: SyntaxMode::DotAssign,
+                ..PackageConfig::default()
+            };
+            let ws = load_workspace_from_file(&path, &dot_pkg)?;
             assert!(
                 !ws.has_errors(),
                 "workspace load errors in `{rel}`:\n{}",
                 render_diagnostics(ws.diagnostics.as_slice(), &ws.sources, DiagFormat::Plain)
             );
-            let mut linked = link_workspace_to_source(&ws);
-            if ws.syntax_mode == SyntaxMode::DotAssign {
-                linked = linked
-                    .replace("initial sum = 0;", "initial .sum = 0;")
-                    .replace("initial digest = 17;", "initial .digest = 17;");
-            }
-            (linked, ws.syntax_mode)
+            (link_workspace_to_source(&ws), ws.syntax_mode)
         } else {
-            let mode = if rel == "zed/rt/libzed.zed" {
-                SyntaxMode::DotAssign
-            } else {
-                SyntaxMode::Legacy
-            };
-            (src, mode)
+            (src, SyntaxMode::DotAssign)
         };
         let unit = compile_source_with_mode(rel, &linked, CompileConfig::default(), mode)?;
         assert!(!unit.has_errors(), "compile errors in `{rel}`");

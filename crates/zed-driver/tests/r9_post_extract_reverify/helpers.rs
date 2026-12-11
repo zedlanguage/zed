@@ -15,7 +15,8 @@ use zed_codegen::{
 };
 use zed_driver::{
     BuildConfig, CompileConfig, CompiledUnit, DiagFormat, MAX_STANDALONE_AOT_BYTES, OracleConfig,
-    build_aot, compile_source, inspect_elf64, verify_differential,
+    PackageConfig, SyntaxMode, build_aot, compile_source_with_mode, inspect_elf64,
+    verify_differential_with_mode,
 };
 use zed_hash::Hasher;
 use zed_resolve::parse_manifest;
@@ -190,15 +191,22 @@ pub fn audit_elf_strict(tag: &str, elf_bytes: &[u8]) -> TestRes {
     Ok(())
 }
 
-pub fn assert_4way(tag: &str, src: &str, want: &str) -> Res<usize> {
-    let rep = verify_differential(tag, src, &OracleConfig::default())?;
+pub fn dot_assign_pkg() -> PackageConfig {
+    PackageConfig {
+        syntax_mode: SyntaxMode::DotAssign,
+        ..PackageConfig::default()
+    }
+}
+
+pub fn assert_4way_with_mode(tag: &str, src: &str, want: &str, mode: SyntaxMode) -> Res<usize> {
+    let rep = verify_differential_with_mode(tag, src, &OracleConfig::default(), mode)?;
     assert_eq!(rep.kernel_canonical, rep.jit_pre_pe_canonical);
     assert_eq!(rep.jit_pre_pe_canonical, rep.jit_post_pe_canonical);
     assert_eq!(rep.jit_post_pe_canonical, rep.aot_canonical);
     assert_eq!(rep.aot_canonical, want, "[{tag}] unexpected result");
     assert!(rep.max_check_executions <= 1);
     assert!(rep.aot_size_bytes < MAX_STANDALONE_AOT_BYTES);
-    let unit = compile_source(tag, src, CompileConfig::default())?;
+    let unit = compile_source_with_mode(tag, src, CompileConfig::default(), mode)?;
     let dir = TempDirGuard::new(tag)?;
     let built = build_aot(&unit, &BuildConfig::new(dir.path().join("aot_bin")))?;
     let elf = fs::read(&built.binary.path)?;
@@ -211,7 +219,16 @@ pub fn compile_unit_fids(
     src: &str,
     names: &[&str],
 ) -> Res<(CompiledUnit, AtomTable, Vec<FuncId>)> {
-    let mut unit = compile_source(tag, src, CompileConfig::default())?;
+    compile_unit_fids_with_mode(tag, src, names, SyntaxMode::Legacy)
+}
+
+pub fn compile_unit_fids_with_mode(
+    tag: &str,
+    src: &str,
+    names: &[&str],
+    mode: SyntaxMode,
+) -> Res<(CompiledUnit, AtomTable, Vec<FuncId>)> {
+    let mut unit = compile_source_with_mode(tag, src, CompileConfig::default(), mode)?;
     assert!(
         !unit.has_errors(),
         "compile `{tag}` failed:\n{}",
@@ -550,16 +567,16 @@ import fixpoint.{
 import hash.{blake3_u8};
 
 local compile_one(src: Bytes) -> (bool, int, int, int, [int], int) = {
-    local fe = s1_frontend_compile(src);
+    fe = s1_frontend_compile(src);
     if !fe.ok { (false, 0, 0, 0, [], 0) }
     else {
-        local z0 = s1_elab_to_zir(fe.fn_count, fe.fn_meta, fe.ast_flat, fe.main_fn_id);
+        z0 = s1_elab_to_zir(fe.fn_count, fe.fn_meta, fe.ast_flat, fe.main_fn_id);
         if s1_validate_zir(z0) != 0 { (false, 0, 0, 0, [], 0) }
         else {
-            local z1 = s1_opt_zir(z0);
-            local obls = s1_verify_zir_cert(z1);
-            local cg = s1_codegen_clif_and_elf(z1, 0, 0);
-            local ev = s1_eval_zir(z1);
+            z1 = s1_opt_zir(z0);
+            obls = s1_verify_zir_cert(z1);
+            cg = s1_codegen_clif_and_elf(z1, 0, 0);
+            ev = s1_eval_zir(z1);
             if obls > 0 && cg.ok && ev[0] {
                 (true, ev[1], z1.nodes.len, obls, cg.artifact_bytes, cg.elf_planned_bytes)
             } else {
@@ -570,40 +587,40 @@ local compile_one(src: Bytes) -> (bool, int, int, int, [int], int) = {
 };
 
 local check_trap(src: Bytes) -> bool = {
-    local fe = s1_frontend_compile(src);
+    fe = s1_frontend_compile(src);
     if !fe.ok { false }
     else {
-        local z0 = s1_elab_to_zir(fe.fn_count, fe.fn_meta, fe.ast_flat, fe.main_fn_id);
+        z0 = s1_elab_to_zir(fe.fn_count, fe.fn_meta, fe.ast_flat, fe.main_fn_id);
         s1_validate_zir(z0) == 0 && !s1_eval_zir(z0)[0] && !s1_eval_zir(s1_opt_zir(z0))[0]
     }
 };
 
 main() -> Utf8String = {
-    local r_fa = compile_one(__P_FACT__);
-    local r_fi = compile_one(__P_FIB__);
-    local r_la = compile_one(__P_LAZY__);
-    local r_eu = compile_one(__P_EUC__);
-    local r_pu = compile_one(__P_PURE0__);
-    local trapped = check_trap(__P_MUL0__);
-    local ok_all = r_fa[0] && r_fi[0] && r_la[0] && r_eu[0] && r_pu[0] && trapped;
-    local tot_nodes = r_fa[2] + r_fi[2] + r_la[2] + r_eu[2] + r_pu[2];
-    local tot_obls = r_fa[3] + r_fi[3] + r_la[3] + r_eu[3] + r_pu[3];
-    local art = r_fa[4] ++ r_fi[4] ++ r_la[4] ++ r_eu[4] ++ r_pu[4];
-    local evs = [r_fa[1], r_fi[1], r_la[1], r_eu[1], r_pu[1], if trapped { 1 } else { 0 }];
-    local framed = fp_frame_stage_bundle(ok_all, art, evs, tot_nodes, tot_obls);
-    local dig = s1_b3_words_to_hex_bytes(blake3_u8(framed).words);
-    local cur = FixpointStageArtifact(
+    r_fa = compile_one(__P_FACT__);
+    r_fi = compile_one(__P_FIB__);
+    r_la = compile_one(__P_LAZY__);
+    r_eu = compile_one(__P_EUC__);
+    r_pu = compile_one(__P_PURE0__);
+    trapped = check_trap(__P_MUL0__);
+    ok_all = r_fa[0] && r_fi[0] && r_la[0] && r_eu[0] && r_pu[0] && trapped;
+    tot_nodes = r_fa[2] + r_fi[2] + r_la[2] + r_eu[2] + r_pu[2];
+    tot_obls = r_fa[3] + r_fi[3] + r_la[3] + r_eu[3] + r_pu[3];
+    art = r_fa[4] ++ r_fi[4] ++ r_la[4] ++ r_eu[4] ++ r_pu[4];
+    evs = [r_fa[1], r_fi[1], r_la[1], r_eu[1], r_pu[1], if trapped { 1 } else { 0 }];
+    framed = fp_frame_stage_bundle(ok_all, art, evs, tot_nodes, tot_obls);
+    dig = s1_b3_words_to_hex_bytes(blake3_u8(framed).words);
+    cur = FixpointStageArtifact(
         stage_id: 3, ok: ok_all, zir_nodes: tot_nodes, verified_obls: tot_obls,
         elf_planned_bytes: r_fa[5] + r_fi[5], artifact_len: framed.len, artifact_digest_hex: dig,
         eval_fact: r_fa[1], eval_fib: r_fi[1], eval_lazy: r_la[1], eval_euc: r_eu[1],
         eval_pure0: r_pu[1], mul0_trapped: trapped,
     );
-    local prev_dig = __PREV_DIG__;
-    local s2 = cur with {
+    prev_dig = __PREV_DIG__;
+    s2 = cur with {
         stage_id = 2,
         artifact_digest_hex = if prev_dig.len == 0 { cur.artifact_digest_hex } else { prev_dig },
     };
-    local env = FixpointHermeticEnv(
+    env = FixpointHermeticEnv(
         path_is_nonexistent: true, env_cleared: true, source_date_epoch: 0,
         elf_bytes: cur.elf_planned_bytes, compiler_sym_leaks: 0, host_rpath_count: 0, debug_bytes: 0,
     );
@@ -618,32 +635,32 @@ import backend.{s1_codegen_clif_and_elf, s1_elab_to_zir, s1_eval_zir, s1_opt_zir
 import hash.{blake3_u8};
 
 self_esb1_framed_hex(bs: Bytes) -> Bytes = {
-    local h = [
+    h = [
         0, 4, 0, 0, 0, 0, 0, 0, 0, 101, 115, 98, 49, 9,
         bitAnd(bs.len, 255), bitAnd(shr(bs.len, 8), 255),
         bitAnd(shr(bs.len, 16), 255), bitAnd(shr(bs.len, 24), 255), 0, 0, 0, 0,
     ];
-    local s = loop i {
+    s = loop i {
         while i < bs.len;
-        initial a = h;
+        initial .a = h;
         a' = a.push(bs[i] else #outOfBounds -> 0);
     };
     s1_b3_words_to_hex_bytes(blake3_u8(s.a).words)
 };
 
 self_compile_and_hash_prog(src: Bytes) -> (int, int, Bytes) = {
-    local fe = s1_frontend_compile(src);
+    fe = s1_frontend_compile(src);
     if !fe.ok { (0, -1, Bytes()) }
     else {
-        local z0 = s1_elab_to_zir(fe.fn_count, fe.fn_meta, fe.ast_flat, fe.main_fn_id);
-        local z1 = s1_opt_zir(z0);
-        local obls = s1_verify_zir_cert(z1);
-        local cg = s1_codegen_clif_and_elf(z1, 0, 0);
-        local ev = s1_eval_zir(z1);
+        z0 = s1_elab_to_zir(fe.fn_count, fe.fn_meta, fe.ast_flat, fe.main_fn_id);
+        z1 = s1_opt_zir(z0);
+        obls = s1_verify_zir_cert(z1);
+        cg = s1_codegen_clif_and_elf(z1, 0, 0);
+        ev = s1_eval_zir(z1);
         if obls <= 0 || !cg.ok || !ev[0] { (0, -2, Bytes()) }
         else {
-            local v = ev[1];
-            local tail = Bytes(
+            v = ev[1];
+            tail = Bytes(
                 58,
                 v mod 256, shr(v, 8) mod 256, shr(v, 16) mod 256,
                 shr(v, 24) mod 256, shr(v, 32) mod 256, shr(v, 40) mod 256,

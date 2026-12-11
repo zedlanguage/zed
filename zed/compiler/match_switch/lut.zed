@@ -1,196 +1,206 @@
-// Zero-relocation `.rodata` constant lookup-table (`LUT`) packer for
-// self-hosted pattern-match switch lowering (`zed/compiler/match_switch/lut.zed`),
-// mirroring Rust `crates/zed-codegen/src/match_gen/lut.rs` (`Scalar8`,
-// `BoxedWord16`, and deduplicated packed `(off << 32 | len)` `Utf8Str`).
+//! Zero-relocation `.rodata` constant lookup-table (`LUT`) packer for self-hosted pattern-match switch
+//! lowering (`zed/compiler/match_switch/lut.zed`), mirroring Rust `crates/zed-codegen/src/match_gen/lut.rs`
+//! (`Scalar8`, `BoxedWord16`, and deduplicated packed `(off << 32 | len)` `Utf8Str`).
 
 import libzed.core.ds as lds;
+
 import match_switch.model.{
-    MsArmSpec,
-    MsSwitchInput,
-    ms_empty_arm,
-    ms_err_bad_str_slice,
-    ms_err_ok,
-    ms_gi,
-    ms_lut_boxed16,
-    ms_lut_none,
-    ms_lut_scalar8,
-    ms_lut_utf8_str,
-    ms_mix,
-    ms_pack_str_desc,
-    ms_rt_tag_atom,
-    ms_rt_tag_bool,
-    ms_rt_tag_f64,
-    ms_rt_tag_int,
-    ms_si,
-    ms_vk_atom,
-    ms_vk_bool,
-    ms_vk_effectful,
-    ms_vk_f64,
-    ms_vk_int,
-    ms_vk_utf8_str,
+  MsArmSpec,
+  MsSwitchInput,
+  ms_empty_arm,
+  ms_err_bad_str_slice,
+  ms_err_ok,
+  ms_gi,
+  ms_lut_boxed16,
+  ms_lut_none,
+  ms_lut_scalar8,
+  ms_lut_utf8_str,
+  ms_mix,
+  ms_pack_str_desc,
+  ms_rt_tag_atom,
+  ms_rt_tag_bool,
+  ms_rt_tag_f64,
+  ms_rt_tag_int,
+  ms_si,
+  ms_vk_atom,
+  ms_vk_bool,
+  ms_vk_effectful,
+  ms_vk_f64,
+  ms_vk_int,
+  ms_vk_utf8_str,
 };
 
-ms_arm_word_tag(a: MsArmSpec) -> int =
-    if a.val_kind == ms_vk_int() { ms_rt_tag_int() }
-    else if a.val_kind == ms_vk_bool() { ms_rt_tag_bool() }
-    else if a.val_kind == ms_vk_atom() { ms_rt_tag_atom() }
-    else if a.val_kind == ms_vk_f64() { ms_rt_tag_f64() }
-    else { a.val_tag };
+/// Maps arm value kind of [a] to its runtime boxed `Word` tag.
+ms_arm_word_tag(a: MsArmSpec) -> int = if a.val_kind == ms_vk_int() { ms_rt_tag_int() } else if a.val_kind
+  == ms_vk_bool() { ms_rt_tag_bool() } else if a.val_kind == ms_vk_atom() {
+  ms_rt_tag_atom()
+} else if a.val_kind == ms_vk_f64() { ms_rt_tag_f64() } else { a.val_tag };
 
-local lut_bytes_eq(a: [int], a_off: int, b: [int], b_off: int, len: int) -> bool =
-    loop i {
-        initial eq = true;
-        while i < len && eq;
-        eq' = ms_gi(a, a_off + i, -1) == ms_gi(b, b_off + i, -2);
-    }.eq;
+/// Compares [len] bytes at `a[a_off..]` and `b[b_off..]` for exact equality.
+local lut_bytes_eq(a: [int], a_off: int, b: [int], b_off: int, len: int) -> bool = loop i {
+  initial .eq = true;
+  while i < len && eq;
+  eq' = ms_gi(a, a_off + i, -1) == ms_gi(b, b_off + i, -2);
+}.eq;
 
-local lut_hash_slice(blob: [int], off: int, len: int) -> int =
-    loop i {
-        while i < len;
-        initial h = 216613626;
-        h' = ms_mix(h, ms_gi(blob, off + i, 0));
-    }.h;
+/// Computes a 31-bit deterministic FNV-style hash of `blob[off..off+len]`.
+local lut_hash_slice(blob: [int], off: int, len: int) -> int = loop i {
+  while i < len;
+  initial .h = 216613626;
+  h' = ms_mix(h, ms_gi(blob, off + i, 0));
+}.h;
 
-// Interns a UTF-8 slice into `out_blob` via open-addressed hash table (`O(len)` amortized).
-local lut_intern_str(
-    src: [int], off: int, len: int,
-    out_blob: [int], ht_desc: [int], cap: int,
-) -> (int, [int], [int]) = {
-    local mask = cap - 1;
-    local h0 = bitAnd(lut_hash_slice(src, off, len) * 2654435761, mask);
-    local lp = loop step {
-        initial idx = h0;
-        initial found_desc = -1;
-        initial slot = -1;
-        initial done = false;
-        while step < cap && !done;
-        local cur = ms_gi(ht_desc, idx, -1);
-        local hit = if cur < 0 {
-            false
-        } else {
-            local co = cur div 4294967296;
-            local cl = cur mod 4294967296;
-            cl == len && lut_bytes_eq(out_blob, co, src, off, len)
-        };
-        found_desc' = if hit { cur } else { found_desc };
-        slot' = if cur < 0 { idx } else { slot };
-        done' = hit || cur < 0;
-        idx' = bitAnd(idx + 1, mask);
+/// Interns UTF-8 slice `src[off..off+len]` into [out_blob] via open-addressed hash table [ht_desc].
+local lut_intern_str(src: [int], off: int, len: int, out_blob: [int], ht_desc: [int], cap: int) -> (
+  int,
+  [int],
+  [int],
+) {
+  mask = cap - 1;
+  h0 = bitAnd(lut_hash_slice(src, off, len) * 2654435761, mask);
+  lp = loop step {
+    initial .idx = h0;
+    initial .found_desc = -1;
+    initial .slot = -1;
+    initial .done = false;
+    while step < cap && !done;
+    cur = ms_gi(ht_desc, idx, -1);
+    hit = if cur < 0 { false } else {
+      co = cur div 4294967296;
+      cl = cur mod 4294967296;
+      cl == len && lut_bytes_eq(out_blob, co, src, off, len)
     };
-    if lp.found_desc >= 0 {
-        (lp.found_desc, out_blob, ht_desc)
-    } else {
-        local new_off = out_blob.len;
-        local sd = ms_pack_str_desc(new_off, len);
-        local nb = loop i {
-            while i < len;
-            initial b = out_blob;
-            b' = b.push(ms_gi(src, off + i, 0));
-        }.b;
-        local nh = if lp.slot >= 0 { ms_si(ht_desc, lp.slot, sd) } else { ht_desc };
-        (sd, nb, nh)
-    }
-};
+    found_desc' = if hit { cur } else { found_desc };
+    slot' = if cur < 0 { idx } else { slot };
+    done' = hit || cur < 0;
+    idx' = bitAnd(idx + 1, mask);
+  };
+  if lp.found_desc >= 0 { (lp.found_desc, out_blob, ht_desc) } else {
+    new_off = out_blob.len;
+    sd = ms_pack_str_desc(new_off, len);
+    nb = loop i {
+      while i < len;
+      initial .b = out_blob;
+      b' = b.push(ms_gi(src, off + i, 0));
+    }.b;
+    nh = if lp.slot >= 0 { ms_si(ht_desc, lp.slot, sd) } else { ht_desc };
+    (sd, nb, nh)
+  }
+}
 
-local lut_next_pow2(n: int) -> int =
-    loop {
-        initial p = 16;
-        while p < n;
-        p' = p * 2;
-    }.p;
+/// Returns the smallest power of two `>= max(16, n)`.
+local lut_next_pow2(n: int) -> int = loop {
+  initial .p = 16;
+  while p < n;
+  p' = p * 2;
+}.p;
 
-// Packs a zero-relocation `.rodata` LUT when all active arms & default are pure-constant
-// with uniform `rc_sig`. Returns `(err, bad_id, lut_kind, u64_tbl, tags, blob, def_d, def_t, def_p)`.
-ms_try_pack_lut(
-    inp: MsSwitchInput, ks: [int], as_: [int], lo: int, span: int,
-) -> (int, int, int, [int], [int], [int], int, int, int) = {
-    local def = inp.default_arm;
-    local n_arms = inp.arms.len;
-    local def_bad_str = def.val_kind == ms_vk_utf8_str()
-        && (def.str_off < 0 || def.str_len < 0 || def.str_off + def.str_len > inp.str_blob.len);
-    if def_bad_str {
-        (ms_err_bad_str_slice(), -1, ms_lut_none(), [], [], [], 0, 0, 0)
-    } else if !def.is_const || def.val_kind == ms_vk_effectful() {
-        (ms_err_ok(), -1, ms_lut_none(), [], [], [], 0, 0, 0)
-    } else {
-        local chk = loop i {
-            initial ok = true;
-            initial err = ms_err_ok();
-            initial bad = -1;
-            initial same_kind = true;
-            initial any_str = def.val_kind == ms_vk_utf8_str();
-            initial all_str = def.val_kind == ms_vk_utf8_str();
-            while i < ks.len && ok && err == 0;
-            local aid = ms_gi(as_, i, -1);
-            local arm = inp.arms[aid] else #outOfBounds -> ms_empty_arm();
-            local bad_s = arm.val_kind == ms_vk_utf8_str()
-                && (arm.str_off < 0 || arm.str_len < 0
-                    || arm.str_off + arm.str_len > inp.str_blob.len);
-            err' = if bad_s { ms_err_bad_str_slice() } else { ms_err_ok() };
-            bad' = if bad_s { aid } else { -1 };
-            ok' = arm.is_const && arm.val_kind != ms_vk_effectful() && arm.rc_sig == def.rc_sig;
-            same_kind' = same_kind && arm.val_kind == def.val_kind;
-            any_str' = any_str || arm.val_kind == ms_vk_utf8_str();
-            all_str' = all_str && arm.val_kind == ms_vk_utf8_str();
-        };
-        if chk.err != 0 {
-            (chk.err, chk.bad, ms_lut_none(), [], [], [], 0, 0, 0)
-        } else if !chk.ok {
-            (ms_err_ok(), -1, ms_lut_none(), [], [], [], 0, 0, 0)
-        } else if chk.all_str && inp.out_boxed {
-            local ht_cap = lut_next_pow2((n_arms + 2) * 4);
-            local ht0 = lds.fill_ints(ht_cap, -1);
-            local d_in = lut_intern_str(inp.str_blob, def.str_off, def.str_len, [], ht0, ht_cap);
-            local def_desc = d_in[0];
-            local arm_descs = loop i {
-                while i < n_arms;
-                initial ds: [int] = [];
-                initial blob = d_in[1];
-                initial ht = d_in[2];
-                local a = inp.arms[i] else #outOfBounds -> ms_empty_arm();
-                local st = if a.is_const && a.val_kind == ms_vk_utf8_str()
-                    && a.str_off >= 0 && a.str_len >= 0 && a.str_off + a.str_len <= inp.str_blob.len
-                {
-                    lut_intern_str(inp.str_blob, a.str_off, a.str_len, blob, ht, ht_cap)
-                } else {
-                    (def_desc, blob, ht)
-                };
-                ds' = ds.push(st[0]); blob' = st[1]; ht' = st[2];
-            };
-            local tbl = loop i {
-                while i < ks.len;
-                initial t = lds.fill_ints(span, def_desc);
-                local off = ms_gi(ks, i, lo) - lo;
-                local sd = ms_gi(arm_descs.ds, ms_gi(as_, i, 0), def_desc);
-                t' = ms_si(t, off, sd);
-            }.t;
-            (ms_err_ok(), -1, ms_lut_utf8_str(), tbl, [], arm_descs.blob, def_desc, 0, def_desc)
-        } else if chk.same_kind && !chk.any_str {
-            local tbl = loop i {
-                while i < ks.len;
-                initial t = lds.fill_ints(span, def.val_payload);
-                local off = ms_gi(ks, i, lo) - lo;
-                local a = inp.arms[ms_gi(as_, i, 0)] else #outOfBounds -> ms_empty_arm();
-                t' = ms_si(t, off, a.val_payload);
-            }.t;
-            (
-                ms_err_ok(), -1, ms_lut_scalar8(), tbl, [], [],
-                0, ms_arm_word_tag(def), def.val_payload,
-            )
-        } else if inp.out_boxed && !chk.any_str {
-            local def_t = ms_arm_word_tag(def);
-            local lp = loop i {
-                while i < ks.len;
-                initial ts = lds.fill_ints(span, def_t);
-                initial ps = lds.fill_ints(span, def.val_payload);
-                local off = ms_gi(ks, i, lo) - lo;
-                local a = inp.arms[ms_gi(as_, i, 0)] else #outOfBounds -> ms_empty_arm();
-                ts' = ms_si(ts, off, ms_arm_word_tag(a));
-                ps' = ms_si(ps, off, a.val_payload);
-            };
-            (ms_err_ok(), -1, ms_lut_boxed16(), lp.ps, lp.ts, [], 0, def_t, def.val_payload)
-        } else {
-            (ms_err_ok(), -1, ms_lut_none(), [], [], [], 0, 0, 0)
-        }
-    }
-};
+/// Packs a deduplicated `.rodata` UTF-8 string blob and `(off << 32 | len)` descriptor table.
+local lut_pack_utf8_str(inp: MsSwitchInput, ks: [int], as_: [int], lo: int, span: int) -> (
+  int,
+  int,
+  int,
+  [int],
+  [int],
+  [int],
+  int,
+  int,
+  int,
+) {
+  def = inp.default_arm;
+  n_arms = inp.arms.len;
+  ht_cap = lut_next_pow2((n_arms + 2) * 4);
+  ht0 = lds.fill_ints(ht_cap, -1);
+  d_in = lut_intern_str(inp.str_blob, def.str_off, def.str_len, [], ht0, ht_cap);
+  def_desc = d_in[0];
+  arm_descs = loop i {
+    while i < n_arms;
+    initial .ds: [int] = [];
+    initial .blob = d_in[1];
+    initial .ht = d_in[2];
+    a = inp.arms[i] else #outOfBounds -> ms_empty_arm();
+    st = if a.is_const
+      && a.val_kind == ms_vk_utf8_str()
+      && a.str_off >= 0
+      && a.str_len >= 0
+      && a.str_off + a.str_len <= inp.str_blob.len {
+      lut_intern_str(inp.str_blob, a.str_off, a.str_len, blob, ht, ht_cap)
+    } else { (def_desc, blob, ht) };
+    ds' = ds.push(st[0]);
+    blob' = st[1];
+    ht' = st[2];
+  };
+  tbl = loop i {
+    while i < ks.len;
+    initial .t = lds.fill_ints(span, def_desc);
+    off = ms_gi(ks, i, lo) - lo;
+    sd = ms_gi(arm_descs.ds, ms_gi(as_, i, 0), def_desc);
+    t' = ms_si(t, off, sd);
+  }.t;
+  (ms_err_ok(), -1, ms_lut_utf8_str(), tbl, [], arm_descs.blob, def_desc, 0, def_desc)
+}
+
+/// Packs a zero-relocation `.rodata` LUT (`Scalar8`, `BoxedWord16`, or `Utf8Str`) when all active arms and
+/// default are pure-constant with uniform `rc_sig`.
+ms_try_pack_lut(inp: MsSwitchInput, ks: [int], as_: [int], lo: int, span: int) -> (
+  int,
+  int,
+  int,
+  [int],
+  [int],
+  [int],
+  int,
+  int,
+  int,
+) {
+  def = inp.default_arm;
+  def_bad_str = def.val_kind == ms_vk_utf8_str()
+    && (def.str_off < 0 || def.str_len < 0 || def.str_off + def.str_len > inp.str_blob.len);
+  if def_bad_str { (ms_err_bad_str_slice(), -1, ms_lut_none(), [], [], [], 0, 0, 0) } else if !def.is_const
+    || def.val_kind == ms_vk_effectful() { (ms_err_ok(), -1, ms_lut_none(), [], [], [], 0, 0, 0) } else {
+    chk = loop i {
+      initial .ok = true;
+      initial .err = ms_err_ok();
+      initial .bad = -1;
+      initial .same_kind = true;
+      initial .any_str = def.val_kind == ms_vk_utf8_str();
+      initial .all_str = def.val_kind == ms_vk_utf8_str();
+      while i < ks.len && ok && err == 0;
+      aid = ms_gi(as_, i, -1);
+      arm = inp.arms[aid] else #outOfBounds -> ms_empty_arm();
+      bad_s = arm.val_kind == ms_vk_utf8_str()
+        && (arm.str_off < 0 || arm.str_len < 0 || arm.str_off + arm.str_len > inp.str_blob.len);
+      err' = if bad_s { ms_err_bad_str_slice() } else { ms_err_ok() };
+      bad' = if bad_s { aid } else { -1 };
+      ok' = arm.is_const && arm.val_kind != ms_vk_effectful() && arm.rc_sig == def.rc_sig;
+      same_kind' = same_kind && arm.val_kind == def.val_kind;
+      any_str' = any_str || arm.val_kind == ms_vk_utf8_str();
+      all_str' = all_str && arm.val_kind == ms_vk_utf8_str();
+    };
+    if chk.err != 0 { (chk.err, chk.bad, ms_lut_none(), [], [], [], 0, 0, 0) } else if !chk.ok {
+      (ms_err_ok(), -1, ms_lut_none(), [], [], [], 0, 0, 0)
+    } else if chk.all_str && inp.out_boxed { lut_pack_utf8_str(inp, ks, as_, lo, span) } else if chk.same_kind
+      && !chk.any_str {
+      tbl = loop i {
+        while i < ks.len;
+        initial .t = lds.fill_ints(span, def.val_payload);
+        off = ms_gi(ks, i, lo) - lo;
+        a = inp.arms[ms_gi(as_, i, 0)] else #outOfBounds -> ms_empty_arm();
+        t' = ms_si(t, off, a.val_payload);
+      }.t;
+      (ms_err_ok(), -1, ms_lut_scalar8(), tbl, [], [], 0, ms_arm_word_tag(def), def.val_payload)
+    } else if inp.out_boxed && !chk.any_str {
+      def_t = ms_arm_word_tag(def);
+      lp = loop i {
+        while i < ks.len;
+        initial .ts = lds.fill_ints(span, def_t);
+        initial .ps = lds.fill_ints(span, def.val_payload);
+        off = ms_gi(ks, i, lo) - lo;
+        a = inp.arms[ms_gi(as_, i, 0)] else #outOfBounds -> ms_empty_arm();
+        ts' = ms_si(ts, off, ms_arm_word_tag(a));
+        ps' = ms_si(ps, off, a.val_payload);
+      };
+      (ms_err_ok(), -1, ms_lut_boxed16(), lp.ps, lp.ts, [], 0, def_t, def.val_payload)
+    } else { (ms_err_ok(), -1, ms_lut_none(), [], [], [], 0, 0, 0) }
+  }
+}
