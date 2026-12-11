@@ -22,7 +22,7 @@ pub(super) fn run(
     args: &TestArgs,
     opts: &CacheOptions,
     prop: &PropertyOptions,
-) -> Result<(TestSuiteReport, usize)> {
+) -> Result<(TestSuiteReport, usize, Option<MutantSummary>)> {
     let mode = crate::syntax_mode_flag(args.dot_assign);
     let suite = harness::open(&args.file, mode, false)?;
     let keys = UnitKeys::new(&suite.unit, mode, args.stack_limit)?;
@@ -70,9 +70,13 @@ pub(super) fn run(
     }
     let passed = cases.iter().filter(|c| c.passed).count();
     let failed = cases.len() - passed;
-    if args.mutate && failed == 0 {
-        let _ = run_cached_mutations_with_suite(&suite, &keys, &cache, args, prop)?;
-    }
+    let mutations = if args.mutate && failed == 0 {
+        Some(run_cached_mutations_with_suite(
+            &suite, &keys, &cache, args, prop,
+        )?)
+    } else {
+        None
+    };
     Ok((
         TestSuiteReport {
             passed,
@@ -80,6 +84,7 @@ pub(super) fn run(
             cases,
         },
         hits,
+        mutations,
     ))
 }
 
@@ -230,6 +235,11 @@ fn run_cached_mutations_with_suite(
         if let Some(verdict) = key.and_then(|k| cache.read_mutant(k, &mut mem_cache)) {
             summary.cached_hits += 1;
             summary.record(verdict);
+            if verdict == MutantVerdict::Survived {
+                summary
+                    .surviving_sites
+                    .push((site.rule, site.start, site.replacement));
+            }
             continue;
         }
         let verdict = evaluate_mutant(&label, &mutated, mode, m_base, args, prop, &mut summary);
@@ -237,6 +247,11 @@ fn run_cached_mutations_with_suite(
             cache.write_mutant(k, verdict, site.rule, &mut mem_cache)?;
         }
         summary.record(verdict);
+        if verdict == MutantVerdict::Survived {
+            summary
+                .surviving_sites
+                .push((site.rule, site.start, site.replacement));
+        }
     }
     Ok(summary)
 }

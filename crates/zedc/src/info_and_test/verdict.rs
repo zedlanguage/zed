@@ -138,6 +138,7 @@ pub(crate) struct MutantSummary {
     pub skipped: usize,
     pub cached_hits: usize,
     pub jit_compiles: usize,
+    pub surviving_sites: Vec<(&'static str, usize, &'static str)>,
 }
 
 impl MutantSummary {

@@ -11,20 +11,18 @@ pub(crate) use property::PropertyOptions;
 pub(crate) use verdict::CacheOptions;
 
 use std::fmt::Write as _;
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Result, bail};
 use clap::Args;
 use zed_driver::{
-    DEFAULT_STACK_LIMIT, JsonWriter, RunConfig, TestSuiteReport, discover_libzed_root,
-    discover_package_root, embedded_prelude_hash, run_tests_source,
+    DEFAULT_STACK_LIMIT, JsonWriter, TestSuiteReport, discover_libzed_root, discover_package_root,
+    embedded_prelude_hash,
 };
-use zed_syntax::ast::{BinOp, Expr, ExprId};
 
 use crate::abi_and_proof::verify_proof_artifact;
 use crate::bench_cmd::{BenchArgs, TestBenchOptions, cmd_bench};
-use crate::commands::read_source;
+use crate::info_and_test::verdict::MutantSummary;
 
 /// CLI arguments for `zedc info`.
 #[derive(Debug, Args)]
@@ -151,13 +149,9 @@ pub(crate) fn test_with_bench_options(
         let proof_path = default_proof_path(&args.file);
         return verify_proof_artifact(&args.file, &proof_path, args.dot_assign, args.json);
     }
-    let cfg = RunConfig {
-        stack_limit: args.stack_limit,
-        ..RunConfig::default()
-    };
-    let (filtered, hits) = runner::run(&args, &cache, &properties)?;
+    let (filtered, hits, mutations) = runner::run(&args, &cache, &properties)?;
     if args.mutate {
-        return run_mutation_report(&args.file, &filtered, &cfg, args.json);
+        return render_mutation_report(&filtered, mutations.as_ref(), hits, args.json);
     }
     let test_out = render_test_report(&filtered, args.json, hits)?;
     if !bench.bench {
@@ -239,114 +233,34 @@ fn render_test_report(report: &TestSuiteReport, json: bool, hits: usize) -> Resu
     Ok(out)
 }
 
-#[derive(Clone, Debug)]
-struct MutationSite {
-    rule: &'static str,
-    start: usize,
-    end: usize,
-    replacement: &'static str,
-}
-
-fn collect_mutation_sites(source: &str) -> Vec<MutationSite> {
-    let mut interner = zed_intern::Interner::new();
-    let parsed = zed_syntax::parse_module(zed_span::FileId(0), source, &mut interner);
-    let mut sites = Vec::new();
-    let total = parsed.arena.expr_count();
-    for raw in 0..total {
-        let eid = ExprId(raw as u32);
-        let Some(Expr::Binary { op, lhs, rhs }) = parsed.arena.expr(eid) else {
-            continue;
-        };
-        let (Some(lsp), Some(rsp)) = (parsed.arena.expr_span(*lhs), parsed.arena.expr_span(*rhs))
-        else {
-            continue;
-        };
-        let (lo, hi) = (lsp.end.as_usize(), rsp.start.as_usize());
-        if lo >= hi || hi > source.len() {
-            continue;
-        }
-        if let Some((rule, tok, repl)) = mutation_pair(*op)
-            && let Some(rel) = source[lo..hi].find(tok)
-        {
-            sites.push(MutationSite {
-                rule,
-                start: lo + rel,
-                end: lo + rel + tok.len(),
-                replacement: repl,
-            });
-        }
-    }
-    sites.sort_by_key(|s| (s.start, s.end));
-    sites.dedup_by_key(|s| (s.start, s.end));
-    sites
-}
-
-const fn mutation_pair(op: BinOp) -> Option<(&'static str, &'static str, &'static str)> {
-    match op {
-        BinOp::Lt => Some(("H1", "<", "<=")),
-        BinOp::Le => Some(("H1", "<=", "<")),
-        BinOp::Gt => Some(("H1", ">", ">=")),
-        BinOp::Ge => Some(("H1", ">=", ">")),
-        BinOp::Eq => Some(("H1", "==", "!=")),
-        BinOp::Ne => Some(("H1", "!=", "==")),
-        BinOp::And => Some(("H7", "&&", "||")),
-        BinOp::Or => Some(("H7", "||", "&&")),
-        BinOp::Add => Some(("H10", "+", "-")),
-        BinOp::Sub => Some(("H10", "-", "+")),
-        _ => None,
-    }
-}
-
-fn run_mutation_report(
-    file: &Path,
+fn render_mutation_report(
     baseline: &TestSuiteReport,
-    cfg: &RunConfig,
+    summary: Option<&MutantSummary>,
+    hits: usize,
     json: bool,
 ) -> Result<String> {
     if baseline.failed > 0 {
-        return render_test_report(baseline, json, 0);
+        return render_test_report(baseline, json, hits);
     }
-    let (label, source) = read_source(file)?;
-    let sites = collect_mutation_sites(&source);
-    let mut killed = 0usize;
-    let mut survived = 0usize;
-    let mut skipped = 0usize;
-    let mut surviving_sites = Vec::new();
-    for site in &sites {
-        let mut mutated = String::with_capacity(source.len() + 4);
-        mutated.push_str(&source[..site.start]);
-        mutated.push_str(site.replacement);
-        mutated.push_str(&source[site.end..]);
-        match run_tests_source(&label, &mutated, cfg) {
-            Ok(rep) if rep.failed > 0 => killed += 1,
-            Ok(_) => {
-                survived += 1;
-                surviving_sites.push((site.rule, site.start, site.replacement));
-            }
-            Err(_) => skipped += 1,
-        }
-    }
+    let empty = MutantSummary::default();
+    let s = summary.unwrap_or(&empty);
     if json {
         let mut w = JsonWriter::with_capacity(256);
         w.begin_obj();
         w.field_str("schema", "zedc.mutate.v1");
-        w.field_u64("total", sites.len() as u64);
-        w.field_u64("killed", killed as u64);
-        w.field_u64("survived", survived as u64);
-        w.field_u64("skipped", skipped as u64);
+        w.field_u64("total", s.total as u64);
+        w.field_u64("killed", s.killed as u64);
+        w.field_u64("survived", s.survived as u64);
+        w.field_u64("skipped", s.skipped as u64);
         w.end_obj();
         return Ok(w.finish());
     }
     let mut out = format!(
         "mutation summary: {} total, {} killed, {} survived, {} skipped",
-        sites.len(),
-        killed,
-        survived,
-        skipped
+        s.total, s.killed, s.survived, s.skipped
     );
-    for (rule, off, repl) in surviving_sites {
+    for &(rule, off, repl) in &s.surviving_sites {
         let _ = write!(out, "\n  SURVIVED [{rule}] byte {off} -> `{repl}`");
     }
-    let _ = fs::metadata(file);
     Ok(out)
 }

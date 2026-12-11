@@ -161,19 +161,31 @@ fn parse_decl_map(
             parsed.errors.len()
         );
     }
-    let mut order = Vec::with_capacity(parsed.top_decls.len());
+    // Canonicalize before declaration slicing so pure formatting/whitespace
+    // noise never triggers spurious 3-way merge conflicts.
+    let canonical = format_source_canonical_with_mode(FileId(0), source, mode)
+        .map_or_else(|_| source.to_owned(), |fmt| fmt.formatted);
+    let mut canon_interner = Interner::new();
+    let canon_parsed =
+        zed_syntax::parse_module_with_mode(FileId(0), &canonical, &mut canon_interner, mode);
+    let (src_text, active_parsed, active_interner) = if canon_parsed.errors.is_empty() {
+        (canonical.as_str(), canon_parsed, canon_interner)
+    } else {
+        (source, parsed, interner)
+    };
+    let mut order = Vec::with_capacity(active_parsed.top_decls.len());
     let mut map: FxHashMap<String, String> = FxHashMap::default();
-    for (idx, &raw) in parsed.top_decls.iter().enumerate() {
-        let Some(sp) = parsed.arena.decl_span(raw) else {
+    for (idx, &raw) in active_parsed.top_decls.iter().enumerate() {
+        let Some(sp) = active_parsed.arena.decl_span(raw) else {
             continue;
         };
-        let lo = sp.start.as_usize().min(source.len());
-        let hi = sp.end.as_usize().min(source.len());
+        let lo = sp.start.as_usize().min(src_text.len());
+        let hi = sp.end.as_usize().min(src_text.len());
         if lo >= hi {
             continue;
         }
-        let key = decl_merge_key(&parsed.arena, raw, &interner, idx);
-        let text = source[lo..hi].trim().to_owned();
+        let key = decl_merge_key(&active_parsed.arena, raw, &active_interner, idx);
+        let text = src_text[lo..hi].trim().to_owned();
         if !map.contains_key(&key) {
             order.push(key.clone());
         }
