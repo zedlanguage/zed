@@ -79,6 +79,15 @@ import kernel.value.{merge_failure_atoms};
 import kernel.value_types.{ValArena, ValId, val_family_raw, val_get, val_is_atom};
 
 /// Materializes [val] into a concrete `Value::Family` when it is a non-`PMap`/`PVec`/`PBytes` lazy family.
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [h]: [EvalHooks].
+/// - [val]: [ValId].
+/// - [op_name]: `Utf8String`.
+///
+/// ## Returns
+/// [EvalBreakValRes] result.
 local materialize_lazy_non_coll(
   s: EvalSession,
   h: EvalHooks,
@@ -106,6 +115,15 @@ local materialize_lazy_non_coll(
 };
 
 /// Materializes every lazy non-collection argument in [args].
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [h]: [EvalHooks].
+/// - [args]: Array of [ValId].
+/// - [op_name]: `Utf8String`.
+///
+/// ## Returns
+/// `#ok( s: EvalSession, args: [ValId], ) | #brk(s: EvalSession, brk: EvalBreak)` result.
 local prepare_lazy_args(s: EvalSession, h: EvalHooks, args: [ValId], op_name: Utf8String) -> #ok(
   s: EvalSession,
   args: [ValId],
@@ -134,6 +152,15 @@ local prepare_lazy_args(s: EvalSession, h: EvalHooks, args: [ValId], op_name: Ut
 }
 
 /// Normalizes key arguments for `MapGet`/`MapSet`/`MapRemove`/`SetInsert`/`SetRemove`/`MapMake`/`SetMake`.
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [h]: [EvalHooks].
+/// - [prim]: [Prim].
+/// - [args]: Array of [ValId].
+///
+/// ## Returns
+/// `#ok( s: EvalSession, args: [ValId], ) | #brk(s: EvalSession, brk: EvalBreak)` result.
 local normalize_coll_keys(s: EvalSession, h: EvalHooks, prim: Prim, args: [ValId]) -> #ok(
   s: EvalSession,
   args: [ValId],
@@ -175,7 +202,14 @@ local normalize_coll_keys(s: EvalSession, h: EvalHooks, prim: Prim, args: [ValId
   _ -> #ok(s, args),
 };
 
-/// Invokes a 1-or-2-argument closure `(key, elem)` from a `CollStore` callback (`key_cb`).
+/// Invokes a 1-or-2-argument closure `(key, elem)` from a [CollStore] callback (`key_cb`).
+///
+/// ## Params
+/// - [s_base]: [EvalSession].
+/// - [h]: [EvalHooks].
+///
+/// ## Returns
+/// `(CollStore, ValId, ValId, ValId) -> CollRes` result.
 local make_key_cb(s_base: EvalSession, h: EvalHooks) -> (CollStore, ValId, ValId, ValId) -> CollRes = (
   st: CollStore,
   kf: ValId,
@@ -197,7 +231,7 @@ local make_key_cb(s_base: EvalSession, h: EvalHooks) -> (CollStore, ValId, ValId
   }
 };
 
-/// Invokes an arbitrary closure `fn_val(call_args...)` from a `CollStore` callback (`call_cb`).
+/// Invokes an arbitrary closure `fn_val(call_args...)` from a [CollStore] callback (`call_cb`).
 local make_call_cb(s_base: EvalSession, h: EvalHooks) -> (CollStore, ValId, [ValId]) -> CollRes = (
   st: CollStore,
   fn_v: ValId,
@@ -211,7 +245,7 @@ local make_call_cb(s_base: EvalSession, h: EvalHooks) -> (CollStore, ValId, [Val
   }
 };
 
-/// Invokes a binary step closure `(acc, elem)` from a `ValArena` callback (`step_cb`).
+/// Invokes a binary step closure `(acc, elem)` from a [ValArena] callback (`step_cb`).
 local make_step_cb(s_base: EvalSession, h: EvalHooks) -> (ValArena, ValId, ValId, ValId) -> ValRes = (
   va: ValArena,
   step_fn: ValId,
@@ -226,7 +260,7 @@ local make_step_cb(s_base: EvalSession, h: EvalHooks) -> (ValArena, ValId, ValId
   }
 };
 
-/// Converts a `CollRes` back into an `EvalBreakOutcomeRes`, syncing `FamilyArena` with `CollStore`.
+/// Converts a [CollRes] back into an [EvalBreakOutcomeRes], syncing `FamilyArena` with [CollStore].
 local finish_coll_res(s: EvalSession, res: CollRes) -> EvalBreakOutcomeRes = match res {
   #err(e) -> #brk(s, #err(e)),
   #ok(st1, v) -> #ok(s with { store = st1, families = family_sync_store(s.families, st1) }, #value(v)),
@@ -284,7 +318,7 @@ local eval_r3_slice_by_key(s: EvalSession, h: EvalHooks, args: [ValId]) -> EvalB
   }
 };
 
-/// Handles `Prim::PrefixScan` bridging `EvalSession` closures to `eval_prefix_scan_elems`.
+/// Handles `Prim::PrefixScan` bridging [EvalSession] closures to `eval_prefix_scan_elems`.
 local eval_r3_prefix_scan(s: EvalSession, h: EvalHooks, args: [ValId]) -> EvalBreakOutcomeRes = if args.len
   != 3
   && args.len != 4 { #brk(s, #err(#typeMismatch(#prefixScan))) } else {
@@ -336,7 +370,13 @@ local eval_r3_prefix_scan(s: EvalSession, h: EvalHooks, args: [ValId]) -> EvalBr
   }
 };
 
-/// Wraps an `EvalBreakValRes` into an `EvalBreakOutcomeRes`.
+/// Wraps an [EvalBreakValRes] into an [EvalBreakOutcomeRes].
+///
+/// ## Params
+/// - [res]: [EvalBreakValRes].
+///
+/// ## Returns
+/// [EvalBreakOutcomeRes] result.
 local val_brk_to_out(res: EvalBreakValRes) -> EvalBreakOutcomeRes = match res {
   #brk(s1, b) -> #brk(s1, b),
   #ok(s1, v) -> #ok(s1, #value(v)),
@@ -384,7 +424,16 @@ local eval_session_coll_ext(
   },
 };
 
-/// Dispatches all `is_coll_prim()` and `is_r3_prim()` primitives for `EvalSession` (`eval_prim_coll_r3`).
+/// Dispatches all `is_coll_prim()` and `is_r3_prim()` primitives for [EvalSession] (`eval_prim_coll_r3`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [h]: [EvalHooks].
+/// - [prim]: [Prim].
+/// - [args]: Array of [ValId].
+///
+/// ## Returns
+/// [EvalOutcomeRes] result.
 eval_prim_coll_r3(s: EvalSession, h: EvalHooks, prim: Prim, args: [ValId]) -> EvalOutcomeRes {
   res: EvalBreakOutcomeRes = if prim_is_coll_prim(prim) { eval_session_coll_ext(s, h, prim, args) } else {
     match prim {

@@ -2,6 +2,8 @@
 //! descriptors inside `zed/selfhost/kernel` (`zed/selfhost/kernel/type_test_dec.zed`).
 //!
 //! Mirrors `crates/zed-kernel/src/type_test_dec.rs` 1-to-1.
+//!
+//! Mirrors: crates/zed-kernel/src/type_test_dec.rs
 
 import kernel.coll_store.{CollStore, coll_store_pbytes_root, coll_store_pvec_root};
 
@@ -26,9 +28,18 @@ import num.int.convert.{int_to_i64};
 import num.int.ops.{int_rem_positive};
 
 /// Shared 8-byte wire magic matching `zed_zir::type_test::TYPE_TEST_SPEC_MAGIC` (`b"ZEDTY\x01\x00\x00"`).
+///
+/// ## Returns
+/// `[int]` result.
 kernel_type_test_magic() -> [int] = [90, 69, 68, 84, 89, 1, 0, 0];
 
 /// Returns `true` when raw byte array [raw] begins with [kernel_type_test_magic].
+///
+/// ## Params
+/// - [raw]: `[int]`.
+///
+/// ## Returns
+/// `bool` result.
 has_type_test_magic(raw: [int]) -> bool {
   magic = kernel_type_test_magic();
   if raw.len < 8 { false } else {
@@ -43,9 +54,30 @@ has_type_test_magic(raw: [int]) -> bool {
 }
 
 /// Decoded field entry `(sym_raw, pred_node)` of a `Record` type-test node.
+///
+/// ## Fields
+/// - [sym_raw]: `int` field.
+/// - [pred_node]: `int` field.
 struct KRecordField { sym_raw: int, pred_node: int }
 
 /// Decoded node in a `ZEDTY\x01\x00\x00` descriptor (`type_test_dec.rs::KTypeNode`).
+///
+/// ## Variants
+/// - [#carrier]: Carries `code: int`.
+/// - [#boolLit]: Carries `expected: bool`.
+/// - [#intBound]: Carries `has_lo: bool, lo: int, has_hi: bool, hi: int`.
+/// - [#intMod]: Carries `modulus: int, rem: int`.
+/// - [#intSet]: Carries `ivs: [ClosedI64]`.
+/// - [#floatBound]: Carries `has_lo: bool, lo_bits: int, has_hi: bool, hi_bits: int, may_nan: bool`.
+/// - [#atomTag]: Carries `sym_raw: int`.
+/// - [#atomBare]: Carries `sym_raw: int`.
+/// - [#atomPayload]: Carries `tag: int, payload: int`.
+/// - [#tuple]: Carries `elem_nodes: [int]`.
+/// - [#record]: Carries `fields: [KRecordField], open: bool`.
+/// - [#array]: Carries `elem_node: int`.
+/// - [#union]: Carries `items: [int]`.
+/// - [#inter]: Carries `items: [int]`.
+/// - [#not]: Carries `inner: int`.
 type KTypeNode = #carrier(code: int)
   | #boolLit(expected: bool)
   | #intBound(has_lo: bool, lo: int, has_hi: bool, hi: int)
@@ -63,9 +95,21 @@ type KTypeNode = #carrier(code: int)
   | #not(inner: int);
 
 /// Decoded `ZEDTY\x01\x00\x00` type-test descriptor (`type_test_dec.rs::KTypeSpec`).
+///
+/// ## Fields
+/// - [negated]: `bool` field.
+/// - [root]: `int` field.
+/// - [nodes]: Array of [KTypeNode] field.
 struct KTypeSpec { negated: bool, root: int, nodes: [KTypeNode] }
 
-/// Reads one unsigned byte at `b[c]`, returning `(val, c + 1)` or `#none`.
+/// Reads one unsigned byte at `b[c]`, returning `(val, c + 1)` or [#none].
+///
+/// ## Params
+/// - [b]: `[int]`.
+/// - [c]: `int`.
+///
+/// ## Returns
+/// `(int, int)`, or [#none] when absent.
 local read_u8(b: [int], c: int) -> (int, int) | #none = if c < 0 || c >= b.len { #none } else {
   (bitAnd(b[c] else #outOfBounds -> 0, 0xFF), c + 1)
 };
@@ -232,7 +276,7 @@ local decode_node_scalar(tag: int, b: [int], c1: int) -> (KTypeNode, int) | #non
   }
 };
 
-/// Decodes one `KTypeNode` from `b[c..]` (`type_test_dec.rs::decode_node`).
+/// Decodes one [KTypeNode] from `b[c..]` (`type_test_dec.rs::decode_node`).
 local decode_node(b: [int], c: int, count: int) -> (KTypeNode, int) | #none = match read_u8(b, c) {
   #none -> #none,
   (tag, c1) -> if tag <= 5 { decode_node_scalar(tag, b, c1) } else if tag == 6 {
@@ -261,6 +305,12 @@ local decode_node(b: [int], c: int, count: int) -> (KTypeNode, int) | #none = ma
 };
 
 /// Decodes a complete `ZEDTY\x01\x00\x00` binary descriptor (`type_test_dec.rs::decode_spec`).
+///
+/// ## Params
+/// - [bytes]: `[int]`.
+///
+/// ## Returns
+/// [KTypeSpec], or [#none] when absent.
 decode_type_spec(bytes: [int]) -> KTypeSpec | #none = if bytes.len < 17 || !has_type_test_magic(bytes) {
   #none
 } else {
@@ -380,7 +430,7 @@ matches_carrier(store: CollStore, families: FamilyArena, code: int, val: ValId) 
   } else if code == 15 { match v { #atom(_, _) -> true, _ -> false } } else { code == 16 }
 }
 
-/// Tests whether [val] is an `#int` within optional `[lo, hi]` bounds (`matches_int_bound`).
+/// Tests whether [val] is an [#int] within optional `[lo, hi]` bounds (`matches_int_bound`).
 matches_int_bound(
   va: ValArena,
   val: ValId,
@@ -394,7 +444,7 @@ matches_int_bound(
   _ -> false,
 };
 
-/// Tests whether [val] is an `#int` congruent to `rem (mod modulus)` (`matches_int_mod`).
+/// Tests whether [val] is an [#int] congruent to `rem (mod modulus)` (`matches_int_mod`).
 matches_int_mod(va: ValArena, val: ValId, modulus: int, rem: int) -> bool = match val_get(va, val) {
   #int(n) -> if modulus <= 0 { false } else {
     match int_rem_positive(n, int_from_zed(modulus)) {
@@ -412,13 +462,13 @@ matches_int_mod(va: ValArena, val: ValId, modulus: int, rem: int) -> bool = matc
   _ -> false,
 };
 
-/// Tests whether [val] is an `#int` inside canonical closed `i64` interval set [ivs] (`matches_int_set`).
+/// Tests whether [val] is an [#int] inside canonical closed `i64` interval set [ivs] (`matches_int_set`).
 matches_int_set(va: ValArena, val: ValId, ivs: [ClosedI64]) -> bool = match val_get(va, val) {
   #int(n) -> match int_to_i64(n) { #none -> false, x -> kernel_intervals_contains(ivs, x) },
   _ -> false,
 };
 
-/// Tests whether [val] is an `#f64` inside IEEE 754 `totalOrder` bounds (`matches_float_bound`).
+/// Tests whether [val] is an [#f64] inside IEEE 754 `totalOrder` bounds (`matches_float_bound`).
 matches_float_bound(
   va: ValArena,
   val: ValId,

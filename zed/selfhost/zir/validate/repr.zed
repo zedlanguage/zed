@@ -76,11 +76,11 @@ check_boundary_reprs(m: ZirModule) -> #ok | #err(ZirError) {
   empty_v: [ValueId] = [];
   loop rid {
     initial .res: #ok | #err(ZirError) = #ok;
-    while rid < m.regions.len && match res { #ok -> true, _ -> false };
+    while rid < m.regions.len && match res { #ok -> true, #err(_) -> false };
     nodes: [NodeId] = match region_at(m, rid) { #some(reg) -> reg.nodes, #none -> empty_v };
     res' = loop ni {
       initial .r2: #ok | #err(ZirError) = #ok;
-      while ni < nodes.len && match r2 { #ok -> true, _ -> false };
+      while ni < nodes.len && match r2 { #ok -> true, #err(_) -> false };
       nid = get_int(nodes, ni, 0);
       r2' = match node_at(m, nid) {
         #none -> #ok,
@@ -208,7 +208,7 @@ local check_branch_slices(
   br_ids: [RegionId] = match zir_region_pool_slice(m, branches) { #some(xs) -> xs, #none -> empty_r };
   loop i {
     initial .res: #ok | #err(ZirError) = #ok;
-    while i < br_ids.len && match res { #ok -> true, _ -> false };
+    while i < br_ids.len && match res { #ok -> true, #err(_) -> false };
     res' = match region_at(m, get_int(br_ids, i, 0)) {
       #none -> #ok,
       #some(breg) -> match check_val_slices(m, rid, nid, p_role, fwd, breg.params) {
@@ -353,7 +353,7 @@ local check_vals_against_types(
   tys: [ZirType],
 ) -> #ok | #err(ZirError) = loop slot {
   initial .res: #ok | #err(ZirError) = #ok;
-  while slot < min(vals.len, tys.len) && match res { #ok -> true, _ -> false };
+  while slot < min(vals.len, tys.len) && match res { #ok -> true, #err(_) -> false };
   ty = tys[slot] else #outOfBounds -> #unknown;
   // Rust `ty.value_repr(None)`. `edge_fact_typed` sets `domain = #none`, so this equals
   // `zir_type_value_repr(ty, #none)`; the direct call with a literal `#none` makes zedc fail in staging with

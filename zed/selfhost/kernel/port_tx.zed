@@ -2,6 +2,8 @@
 //! transaction stack for [MemoryPorts] (`zed/selfhost/kernel/port_tx.zed`).
 //!
 //! Mirrors the output push and transaction half of `crates/zed-kernel/src/port.rs` 1-to-1.
+//!
+//! Mirrors: crates/zed-kernel/src/port.rs
 
 import intern.interner.{SymId};
 
@@ -28,6 +30,15 @@ import kernel.value_ord_traits.{val_eq};
 import kernel.value_types.{ValArena, ValId, val_atom};
 
 /// Commits one [BufferedPush] directly into [ports]'s live output state (`commit_single`).
+///
+/// ## Params
+/// - [ports]: [MemoryPorts].
+/// - [va]: [ValArena].
+/// - [push]: [BufferedPush].
+/// - [atoms]: [BuiltinAtoms].
+///
+/// ## Returns
+/// [PortsValRes] result.
 ports_commit_single(
   ports: MemoryPorts,
   va: ValArena,
@@ -51,49 +62,36 @@ ports_commit_single(
       (ports.scripted_acks.set(push.port.raw, q1), pop_v)
     } else { (ports.scripted_acks, opt_val_none()) };
     if ack_pop.valid && !val_eq(va_ok, ack_pop.val, ok_atom) {
-      p1 = MemoryPorts(
-        pmaps: ports.pmaps,
-        commutes_map: ports.commutes_map,
-        inputs: ports.inputs,
-        scripted_reads: ports.scripted_reads,
-        lookups: ports.lookups,
-        interchangeable_seeds: ports.interchangeable_seeds,
-        outputs: ports.outputs,
-        scripted_acks: acks1,
-        tx_stack: ports.tx_stack,
-        pending_counts: ports.pending_counts,
-      );
-      #ok(va_ok, p1, ack_pop.val)
+      #ok(va_ok, ports with { scripted_acks = acks1 }, ack_pop.val)
     } else {
       (pm1, wk1) = if is_dk && push.key.valid {
         pmap_insert(ports.pmaps, va_ok, st.written_keys_root, push.key.val, push.key.val)
       } else { (ports.pmaps, st.written_keys_root) };
-      st1 = OutputPortState(
-        commutes: st.commutes,
-        is_log: st.is_log,
-        has_cap: st.has_cap,
-        capacity: st.capacity,
-        entries: st.entries.push(PortEntry(keypath: push.keypath, key: push.key, value: push.value)),
-        written_keys_root: wk1,
-      );
-      p1 = MemoryPorts(
-        pmaps: pm1,
-        commutes_map: ports.commutes_map,
-        inputs: ports.inputs,
-        scripted_reads: ports.scripted_reads,
-        lookups: ports.lookups,
-        interchangeable_seeds: ports.interchangeable_seeds,
-        outputs: ports.outputs.set(push.port.raw, st1),
-        scripted_acks: acks1,
-        tx_stack: ports.tx_stack,
-        pending_counts: ports.pending_counts,
-      );
+      // Clear `outputs[port]` before pushing so `st.entries` updates in place at `RC=1`.
+      outs0 = ports.outputs.set(push.port.raw, default_output_state());
+      st1 = st with {
+        entries = st.entries.push(PortEntry(keypath: push.keypath, key: push.key, value: push.value)),
+        written_keys_root = wk1,
+      };
+      p1 = ports with { pmaps = pm1, outputs = outs0.set(push.port.raw, st1), scripted_acks = acks1 };
       #ok(va_ok, p1, ok_atom)
     }
   }
 };
 
 /// Pushes `(key, value)` to output [port], buffering if inside a transaction (`PortHost::push`).
+///
+/// ## Params
+/// - [ports]: [MemoryPorts].
+/// - [va]: [ValArena].
+/// - [port]: `SymId`.
+/// - [key]: [OptVal].
+/// - [value]: [ValId].
+/// - [keypath]: Array of [ValId].
+/// - [atoms]: [BuiltinAtoms].
+///
+/// ## Returns
+/// [PortsValRes] result.
 ports_push(
   ports: MemoryPorts,
   va: ValArena,
@@ -136,6 +134,12 @@ ports_push(
 };
 
 /// Starts a rollback-capable port transaction (`PortHost::begin_tx`).
+///
+/// ## Params
+/// - [ports]: [MemoryPorts].
+///
+/// ## Returns
+/// `(MemoryPorts, PortTxMark)` result.
 ports_begin_tx(ports: MemoryPorts) -> (MemoryPorts, PortTxMark) {
   mark = PortTxMark(depth: ports.tx_stack.len);
   empty_bp: [BufferedPush] = [];
@@ -155,6 +159,13 @@ ports_begin_tx(ports: MemoryPorts) -> (MemoryPorts, PortTxMark) {
 }
 
 /// Pops frames down to [mark], decrementing pending counts and returning popped pushes in FIFO order.
+///
+/// ## Params
+/// - [ports]: [MemoryPorts].
+/// - [mark]: [PortTxMark].
+///
+/// ## Returns
+/// `(MemoryPorts, [BufferedPush])` result.
 ports_pop_tx_frames(ports: MemoryPorts, mark: PortTxMark) -> (MemoryPorts, [BufferedPush]) {
   empty_bp: [BufferedPush] = [];
   dbp = BufferedPush(port: SymId(raw: 0), keypath: [], key: opt_val_none(), value: ValId(raw: 0));
@@ -196,18 +207,41 @@ ports_pop_tx_frames(ports: MemoryPorts, mark: PortTxMark) -> (MemoryPorts, [Buff
 }
 
 /// Discards every push recorded since [mark] (`PortHost::rollback_tx`).
+///
+/// ## Params
+/// - [ports]: [MemoryPorts].
+/// - [mark]: [PortTxMark].
+///
+/// ## Returns
+/// [MemoryPorts] result.
 ports_rollback_tx(ports: MemoryPorts, mark: PortTxMark) -> MemoryPorts {
   (p1, _) = ports_pop_tx_frames(ports, mark);
   p1
 }
 
 /// Pops buffered pushes since [mark] in FIFO order (`PortHost::take_tx`).
+///
+/// ## Params
+/// - [ports]: [MemoryPorts].
+/// - [mark]: [PortTxMark].
+///
+/// ## Returns
+/// `(MemoryPorts, [BufferedPush])` result.
 ports_take_tx(ports: MemoryPorts, mark: PortTxMark) -> (MemoryPorts, [BufferedPush]) = ports_pop_tx_frames(
   ports,
   mark,
 );
 
 /// Replays committed [pushes] into the parent transaction or live output log (`apply_committed`).
+///
+/// ## Params
+/// - [ports]: [MemoryPorts].
+/// - [va]: [ValArena].
+/// - [pushes]: Array of [BufferedPush].
+/// - [atoms]: [BuiltinAtoms].
+///
+/// ## Returns
+/// [PortsCommitRes] result.
 ports_apply_committed(
   ports: MemoryPorts,
   va: ValArena,
@@ -274,6 +308,13 @@ ports_apply_committed(
 }
 
 /// Returns the remaining write capacity of a bounded output port, if bounded (`remaining_capacity`).
+///
+/// ## Params
+/// - [ports]: [MemoryPorts].
+/// - [port]: `SymId`.
+///
+/// ## Returns
+/// [OptCap] result.
 ports_remaining_capacity(ports: MemoryPorts, port: SymId) -> OptCap = if !(port.raw in ports.outputs) {
   OptCap(valid: false, cap: 0)
 } else {

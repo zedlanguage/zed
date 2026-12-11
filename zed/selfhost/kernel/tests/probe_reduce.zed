@@ -29,6 +29,13 @@ import num.int.{int_add};
 import num.int.convert.{int_to_i64};
 
 /// Probes `CanonicalTreeFold`, `CompensatedSum`, `fold_values_prim`, and `diff_values_equal`.
+///
+/// ## Params
+/// - [xs]: `[int]`.
+/// - [f_bits]: `[int]`.
+///
+/// ## Returns
+/// `[int]` result.
 probe_reduce_diff(xs: [int], f_bits: [int]) -> [int] {
   (_, atoms) = builtin_atoms_from_interner(interner_new());
   b = loop i {
@@ -102,7 +109,13 @@ probe_reduce_diff(xs: [int], f_bits: [int]) -> [int] {
   [tf_val, cs_bits].concat(fp_int).concat(deqs)
 }
 
-/// Focused 4-way probe for `CompensatedSum` Neumaier summation without `CollStore`/`prim` fan-in.
+/// Focused 4-way probe for `CompensatedSum` Neumaier summation without [CollStore]/`prim` fan-in.
+///
+/// ## Params
+/// - [f_bits]: `[int]`.
+///
+/// ## Returns
+/// `[int]` result.
 probe_compensated_sum_only(f_bits: [int]) -> [int] {
   cs = loop i {
     initial .acc = compensated_sum_new();

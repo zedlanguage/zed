@@ -60,7 +60,7 @@ import zir.rc_restitute_gamma_idx.{OptRegionUseIndex, region_use_index_build};
 
 import zir.rc_restitute_else.{plan_else_node};
 
-import zir.arr.{get_int, sort_dedup_ints};
+import zir.arr.{concat_ints, get_int, sort_dedup_ints};
 
 import zir.ir_ids.{NodeId, RegionId, ValueId};
 
@@ -147,7 +147,7 @@ local collect_owned_in_region(m: ZirModule, rid: RegionId, borrows: BorrowPlan, 
       vs
     },
   };
-  outer = moved.concat(rest);
+  outer = concat_ints(moved, rest);
   owned = loop i {
     initial o = o2;
     while i < outer.len;
@@ -270,7 +270,7 @@ local plan_gamma_node(
     while b < brs.len;
     br = get_int(brs, b, -1);
     extra = c.moved_child_uses.get(br) else #notFound -> empty_v;
-    seen = liveness_top_captures(c.liveness, br).concat(extra);
+    seen = concat_ints(liveness_top_captures(c.liveness, br), extra);
     cs' = loop i {
       initial cc = cs;
       while i < seen.len;

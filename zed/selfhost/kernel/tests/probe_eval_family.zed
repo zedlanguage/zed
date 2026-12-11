@@ -24,6 +24,13 @@ import kernel.value_types.{TermId, val_i64};
 
 /// Builds lazy `Fam`, chained `Map`, `Discard`, `Reindex`, `Take`/`Drop`/`Slice`, `At`/`ContainsKey`/
 /// `Count`/`Union`/`First`/`Last`/`OrderedValues`/`Sum`, and unbounded range query terms (`build_fam_terms`).
+///
+/// ## Params
+/// - [c0]: [EvalCtx].
+/// - [n]: `int`.
+///
+/// ## Returns
+/// `(EvalCtx, TermId, TermId, TermId)` result.
 local build_fam_terms(c0: EvalCtx, n: int) -> (EvalCtx, TermId, TermId, TermId) {
   (c1, sk) = ctx_sym(c0, "k");
   (c2, sv) = ctx_sym(c1, "v");
@@ -72,6 +79,12 @@ local build_fam_terms(c0: EvalCtx, n: int) -> (EvalCtx, TermId, TermId, TermId) 
 
 /// Probes all lazy family operations, progressive slicing, infinite range demand, `UnboundedFamily`, and
 /// `KeyCollision` (`probe_eval_fam_ops`).
+///
+/// ## Params
+/// - [n]: `int`.
+///
+/// ## Returns
+/// `[int]` result.
 probe_eval_fam_ops(n: int) -> [int] {
   (c, t_ok, t_inf, t_col) = build_fam_terms(ctx_new(), n);
   r_ok = encode_eval_res(kernel_eval_with_interner(c.ta, c.va, t_ok, Map(), c.atoms, c.it));
@@ -81,6 +94,13 @@ probe_eval_fam_ops(n: int) -> [int] {
 }
 
 /// Builds flat prim, closure (`Seq`/`CanonicalTree`/`Compensated`), and depth-2 nested fold terms.
+///
+/// ## Params
+/// - [c0]: [EvalCtx].
+/// - [n]: `int`.
+///
+/// ## Returns
+/// `(EvalCtx, TermId)` result.
 local build_fold_terms(c0: EvalCtx, n: int) -> (EvalCtx, TermId) {
   (c1, sa) = ctx_sym(c0, "a");
   (c2, sb) = ctx_sym(c1, "b");
@@ -115,6 +135,13 @@ local build_fold_terms(c0: EvalCtx, n: int) -> (EvalCtx, TermId) {
 
 /// Builds R3 evaluator-callback primitive terms (`Refine`, `Find`, `Any`, `All`, `Group`, `SeqSort`,
 /// `SeqChunkBy`, `SeqSliceByKey`, `PrefixScan`, `CodecApply`, `Eq` over lazy families).
+///
+/// ## Params
+/// - [c0]: [EvalCtx].
+/// - [n]: `int`.
+///
+/// ## Returns
+/// `(EvalCtx, TermId)` result.
 local build_r3_terms(c0: EvalCtx, n: int) -> (EvalCtx, TermId) {
   (c1, sk) = ctx_sym(c0, "k");
   (c2, sv) = ctx_sym(c1, "v");
@@ -155,6 +182,12 @@ local build_r3_terms(c0: EvalCtx, n: int) -> (EvalCtx, TermId) {
 }
 
 /// Probes flat/nested/compensated folds and all R3 closure callbacks (`probe_eval_fold_and_r3`).
+///
+/// ## Params
+/// - [n]: `int`.
+///
+/// ## Returns
+/// `[int]` result.
 probe_eval_fold_and_r3(n: int) -> [int] {
   (c1, t_fold) = build_fold_terms(ctx_new(), n);
   r_fold = encode_eval_res(kernel_eval(c1.ta, c1.va, t_fold, Map(), c1.atoms));

@@ -33,7 +33,7 @@ import intern.interner.{StringInterner, SymId, interner_intern};
 
 import span.types.{Span};
 
-import zir.arr.{get_int};
+import zir.arr.{concat_ints, get_int};
 
 import zir.ir_ids.{FuncId, RegionId, ValueId};
 
@@ -74,15 +74,25 @@ build_exit_fn(em: RecEmitter, plan: EulerTourPlan, tys: EulerTypes, it: StringIn
   (it4, s_mid) = interner_intern(it3, "member_idx");
   (it5, s_tag) = interner_intern(it4, "tag_idx");
   (cspecs, it6) = callable_param_specs(plan.op_kind, tys, it5);
-  params = [
-    param_spec_named(s_res, tys.res_stack_f),
-    param_spec_named(s_node, tys.node_f),
-    param_spec_named(s_mid, tys.int_f),
-    param_spec_named(s_tag, tys.int_f),
-  ].concat(cspecs);
+  params = loop i {
+    initial .acc: [ParamSpec] = [
+      param_spec_named(s_res, tys.res_stack_f),
+      param_spec_named(s_node, tys.node_f),
+      param_spec_named(s_mid, tys.int_f),
+      param_spec_named(s_tag, tys.int_f),
+    ];
+    while i < cspecs.len;
+    acc' = match cspecs[i] { #outOfBounds -> acc, sp -> acc.push(sp) };
+  }.acc;
   (e0, fid, body, p) = rec_begin_function(em, fname, params, false, span);
   callables = rec_tail_from(p, 4);
-  br_specs = rec_specs_of([tys.res_stack_f, tys.node_f, tys.int_f].concat(callable_facts(plan.op_kind, tys)));
+  cfs = callable_facts(plan.op_kind, tys);
+  br_facts = loop i {
+    initial .acc: [EdgeFact] = [tys.res_stack_f, tys.node_f, tys.int_f];
+    while i < cfs.len;
+    acc' = match cfs[i] { #outOfBounds -> acc, f -> acc.push(f) };
+  }.acc;
+  br_specs = rec_specs_of(br_facts);
   // One Gamma branch per member, selected by member_idx.
   (e1, member_branches) = loop m_idx {
     initial e = e0;
@@ -98,7 +108,7 @@ build_exit_fn(em: RecEmitter, plan: EulerTourPlan, tys: EulerTypes, it: StringIn
     };
     (e, brs)
   };
-  forwarded = [get_int(p, 0, 0), get_int(p, 1, 0), get_int(p, 3, 0)].concat(callables);
+  forwarded = concat_ints([get_int(p, 0, 0), get_int(p, 1, 0), get_int(p, 3, 0)], callables);
   (e2, out) = rec_emit_gamma(e1, body, get_int(p, 2, 0), forwarded, member_branches, [tys.res_stack_f], span);
   (rec_set_region_results(e2, body, [get_int(out, 0, 0)]), it6, fid)
 }

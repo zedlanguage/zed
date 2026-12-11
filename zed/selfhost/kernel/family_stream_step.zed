@@ -3,6 +3,8 @@
 //!
 //! Mirrors `crates/zed-kernel/src/family_stream_step.rs` 1-to-1 with `O(1)` indexed concrete/reindex cursor
 //! steps and `O(1)` OS stack space.
+//!
+//! Mirrors: crates/zed-kernel/src/family_stream_step.rs
 
 import intern.interner.{SymId};
 
@@ -38,6 +40,17 @@ import kernel.value_types.{FamilyEntry, FamilyId, RecordEntry, ValId, int_range_
 import num.int.{int_from_zed};
 
 /// Explicit heap work frame for iterative cursor stepping (`family_stream_step.rs::StepFrame`).
+///
+/// ## Variants
+/// - [#advance]: Carries `cid: CursorId`.
+/// - [#finishFam]: Carries `fam_id: FamilyId`.
+/// - [#finishMap]: Carries `map_id: FamilyId`.
+/// - [#finishDiscard]: Carries `disc_id: FamilyId, source: CursorId`.
+/// - [#finishTake]: Carries `cid: CursorId`.
+/// - [#finishDropSkip]: Carries `cur_id: CursorId, source: CursorId, left: int`.
+/// - [#finishSliceSkip]: Carries `cur_id: CursorId, source: CursorId, left: int`.
+/// - [#finishSliceYield]: Carries `cid: CursorId`.
+/// - [#finishActiveFix]: Carries `fix_id: FamilyId`.
 type StepFrame = #advance(cid: CursorId)
   | #finishFam(fam_id: FamilyId)
   | #finishMap(map_id: FamilyId)
@@ -49,30 +62,72 @@ type StepFrame = #advance(cid: CursorId)
   | #finishActiveFix(fix_id: FamilyId);
 
 /// Optional yielded `(key, val)` pair passed between cursor work frames.
+///
+/// ## Fields
+/// - [has]: `bool` field.
+/// - [key]: [ValId] field.
+/// - [val]: [ValId] field.
 struct OptEntry { has: bool, key: ValId, val: ValId }
 
 /// Constructs an absent [OptEntry].
+///
+/// ## Returns
+/// [OptEntry] result.
 local opt_entry_none() -> OptEntry = OptEntry(has: false, key: ValId(raw: 0), val: ValId(raw: 0));
 
 /// Constructs a present [OptEntry].
+///
+/// ## Params
+/// - [key]: [ValId].
+/// - [val]: [ValId].
+///
+/// ## Returns
+/// [OptEntry] result.
 local opt_entry_some(key: ValId, val: ValId) -> OptEntry = OptEntry(has: true, key:, val:);
 
 /// Result of stepping one `#advance(cid)` frame.
+///
+/// ## Variants
+/// - [#ready]: Carries `s: EvalSession, cur: StreamCursor, item: OptEntry, stack: [StepFrame]`.
+/// - [#push]: Carries `s: EvalSession, cur: StreamCursor, stack: [StepFrame]`.
+/// - [#brk]: Carries `s: EvalSession, brk: EvalBreak`.
 type AdvanceRes = #ready(s: EvalSession, cur: StreamCursor, item: OptEntry, stack: [StepFrame])
   | #push(s: EvalSession, cur: StreamCursor, stack: [StepFrame])
   | #brk(s: EvalSession, brk: EvalBreak);
 
 /// Result of stepping one `#finish*` frame.
+///
+/// ## Variants
+/// - [#ok]: Carries `s: EvalSession, cur: StreamCursor, item: OptEntry, stack: [StepFrame]`.
+/// - [#brk]: Carries `s: EvalSession, brk: EvalBreak`.
 type FinishRes = #ok(s: EvalSession, cur: StreamCursor, item: OptEntry, stack: [StepFrame])
   | #brk(s: EvalSession, brk: EvalBreak);
 
 /// Replaces node [cid] inside [cursor].
+///
+/// ## Params
+/// - [cursor]: [StreamCursor].
+/// - [cid]: [CursorId].
+/// - [node]: [CursorNode].
+///
+/// ## Returns
+/// [StreamCursor] result.
 local cursor_set(cursor: StreamCursor, cid: CursorId, node: CursorNode) -> StreamCursor = if cid.raw >= 0
   && cid.raw < cursor.nodes.len {
   cursor with { nodes = cursor.nodes.set(cid.raw, node) else #outOfBounds -> [] }
 } else { cursor };
 
 /// Evaluates and caches one streaming `Map` cursor entry (`eval_map_cursor_entry`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [h]: [EvalHooks].
+/// - [map_id]: [FamilyId].
+/// - [key]: [ValId].
+/// - [src_val]: [ValId].
+///
+/// ## Returns
+/// [EvalBreakValRes] result.
 local eval_map_cursor_entry(
   s: EvalSession,
   h: EvalHooks,
@@ -106,6 +161,16 @@ local eval_map_cursor_entry(
 }
 
 /// Evaluates and caches one streaming `Discard` cursor entry (`eval_discard_cursor_entry`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [h]: [EvalHooks].
+/// - [disc_id]: [FamilyId].
+/// - [key]: [ValId].
+/// - [src_val]: [ValId].
+///
+/// ## Returns
+/// [EvalBreakOptValRes] result.
 local eval_discard_cursor_entry(
   s: EvalSession,
   h: EvalHooks,
@@ -148,6 +213,16 @@ local eval_discard_cursor_entry(
 }
 
 /// Advances wrapper cursor nodes (`step_cursor_advance_wrap`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [cursor]: [StreamCursor].
+/// - [cid]: [CursorId].
+/// - [node]: [CursorNode].
+/// - [stack]: Array of [StepFrame].
+///
+/// ## Returns
+/// [AdvanceRes] result.
 local step_cursor_advance_wrap(
   s: EvalSession,
   cursor: StreamCursor,
@@ -180,6 +255,16 @@ local step_cursor_advance_wrap(
 };
 
 /// Advances one cursor node (`step_cursor_advance`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [h]: [EvalHooks].
+/// - [cursor]: [StreamCursor].
+/// - [cid]: [CursorId].
+/// - [stack]: Array of [StepFrame].
+///
+/// ## Returns
+/// [AdvanceRes] result.
 local step_cursor_advance(
   s: EvalSession,
   h: EvalHooks,
@@ -350,6 +435,13 @@ local struct CursorStepSt {
 }
 
 /// Steps [next_cursor_item] once.
+///
+/// ## Params
+/// - [st]: [CursorStepSt].
+/// - [h]: [EvalHooks].
+///
+/// ## Returns
+/// [CursorStepSt] result.
 local step_next_cursor(st: CursorStepSt, h: EvalHooks) -> CursorStepSt {
   empty_f: [StepFrame] = [];
   (rest, fr) = st.stack.pop() else #empty -> (empty_f, #advance(st.cur.root));
@@ -367,6 +459,14 @@ local step_next_cursor(st: CursorStepSt, h: EvalHooks) -> CursorStepSt {
 }
 
 /// Advances [cursor] iteratively to yield its next canonical `(key, val)` entry (`next_cursor_item`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [h]: [EvalHooks].
+/// - [cursor]: [StreamCursor].
+///
+/// ## Returns
+/// [EvalBreakCursorItemRes] result.
 next_cursor_item(s: EvalSession, h: EvalHooks, cursor: StreamCursor) -> EvalBreakCursorItemRes {
   st = loop {
     initial .cur = CursorStepSt(

@@ -85,6 +85,9 @@ import kernel.value_types.{val_arena_new, val_i64};
 import num.int.{int_is_negative};
 
 /// Smoke-links all Half 1 kernel core subsystems and returns `true` when invariants hold.
+///
+/// ## Returns
+/// `bool` result.
 kernel_core_smoke() -> bool {
   (it0, atoms) = builtin_atoms_from_interner(interner_new());
   va0 = val_arena_new();

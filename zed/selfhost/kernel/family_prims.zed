@@ -3,6 +3,8 @@
 //! (`zed/selfhost/kernel/family_prims.zed`).
 //!
 //! Mirrors `crates/zed-kernel/src/family_prims.rs` 1-to-1.
+//!
+//! Mirrors: crates/zed-kernel/src/family_prims.rs
 
 import kernel.eval_frames.{break_to_outcome};
 
@@ -63,6 +65,14 @@ import num.int.{int_from_zed};
 import num.int.convert.{int_to_i64};
 
 /// Evaluates `Prim::At` (`eval_prim_at`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [h]: [EvalHooks].
+/// - [args]: Array of [ValId].
+///
+/// ## Returns
+/// [EvalBreakOutcomeRes] result.
 local eval_prim_at(s: EvalSession, h: EvalHooks, args: [ValId]) -> EvalBreakOutcomeRes = if args.len != 2 {
   #brk(s, #err(#typeMismatch(#at)))
 } else {
@@ -105,6 +115,14 @@ local eval_prim_at(s: EvalSession, h: EvalHooks, args: [ValId]) -> EvalBreakOutc
 };
 
 /// Evaluates `Prim::ContainsKey` (`eval_prim_contains_key`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [h]: [EvalHooks].
+/// - [args]: Array of [ValId].
+///
+/// ## Returns
+/// [EvalBreakOutcomeRes] result.
 local eval_prim_contains_key(s: EvalSession, h: EvalHooks, args: [ValId]) -> EvalBreakOutcomeRes = if args.len
   != 2 { #brk(s, #err(#typeMismatch(#containsKey))) } else {
   raw_key = args[0] else #outOfBounds -> ValId(raw: 0);
@@ -147,6 +165,14 @@ local eval_prim_contains_key(s: EvalSession, h: EvalHooks, args: [ValId]) -> Eva
 };
 
 /// Evaluates `Prim::Count` (`eval_prim_count`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [h]: [EvalHooks].
+/// - [args]: Array of [ValId].
+///
+/// ## Returns
+/// [EvalBreakOutcomeRes] result.
 local eval_prim_count(s: EvalSession, h: EvalHooks, args: [ValId]) -> EvalBreakOutcomeRes = if args.len != 1 {
   #brk(s, #err(#typeMismatch(#count)))
 } else {
@@ -183,6 +209,14 @@ local eval_prim_count(s: EvalSession, h: EvalHooks, args: [ValId]) -> EvalBreakO
 };
 
 /// Evaluates `Prim::Union` (`eval_prim_union`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [h]: [EvalHooks].
+/// - [args]: Array of [ValId].
+///
+/// ## Returns
+/// [EvalBreakOutcomeRes] result.
 local eval_prim_union(s: EvalSession, h: EvalHooks, args: [ValId]) -> EvalBreakOutcomeRes = if args.len != 2 {
   #brk(s, #err(#typeMismatch(#union)))
 } else {
@@ -223,6 +257,14 @@ local eval_prim_union(s: EvalSession, h: EvalHooks, args: [ValId]) -> EvalBreakO
 };
 
 /// Evaluates `Prim::First` (`eval_prim_first`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [h]: [EvalHooks].
+/// - [args]: Array of [ValId].
+///
+/// ## Returns
+/// [EvalBreakOutcomeRes] result.
 local eval_prim_first(s: EvalSession, h: EvalHooks, args: [ValId]) -> EvalBreakOutcomeRes = if args.len != 1 {
   #brk(s, #err(#typeMismatch(#first)))
 } else {
@@ -282,6 +324,14 @@ local eval_prim_first(s: EvalSession, h: EvalHooks, args: [ValId]) -> EvalBreakO
 };
 
 /// Evaluates `Prim::Last` (`eval_prim_last`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [h]: [EvalHooks].
+/// - [args]: Array of [ValId].
+///
+/// ## Returns
+/// [EvalBreakOutcomeRes] result.
 local eval_prim_last(s: EvalSession, h: EvalHooks, args: [ValId]) -> EvalBreakOutcomeRes = if args.len != 1 {
   #brk(s, #err(#typeMismatch(#last)))
 } else {
@@ -318,8 +368,17 @@ local eval_prim_last(s: EvalSession, h: EvalHooks, args: [ValId]) -> EvalBreakOu
   }
 };
 
-/// Dispatches family-oriented kernel primitives and translates `EvalBreak` to `EvalOutcomeRes`
+/// Dispatches family-oriented kernel primitives and translates `EvalBreak` to [EvalOutcomeRes]
 /// (`eval_family_prim`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [h]: [EvalHooks].
+/// - [prim]: [Prim].
+/// - [args]: Array of [ValId].
+///
+/// ## Returns
+/// [EvalOutcomeRes] result.
 eval_family_prim(s: EvalSession, h: EvalHooks, prim: Prim, args: [ValId]) -> EvalOutcomeRes {
   res: EvalBreakOutcomeRes = match prim {
     #at -> eval_prim_at(s, h, args),

@@ -70,7 +70,7 @@ local modes_of(c: VerifyCtx, vals: [ValueId]) -> [ShareMode] = loop i {
 verify_func_summaries(c: VerifyCtx) -> ShareCheck = verify_check_of(
   loop fid {
     initial err: #none | #some(ShareError) = #none;
-    while fid < c.m.funcs.len && match err { #none -> true, _ -> false };
+    while fid < c.m.funcs.len && match err { #none -> true, #some(_) -> false };
     err' = match share_plan_func_summary(c.plan, fid) {
       #none -> #some(#funcSummaryMismatch(fid, "missing function summary entry")),
       #some(sum) -> {
@@ -131,7 +131,7 @@ verify_promote_sites(c: VerifyCtx) -> ShareCheck {
   dummy = PromoteSite(region: -1, node: #none, slot: -1, value: -1, kind: #parallelRegionEntry);
   e1 = loop i {
     initial err: #none | #some(ShareError) = #none;
-    while i + 1 < xs.len && match err { #none -> true, _ -> false };
+    while i + 1 < xs.len && match err { #none -> true, #some(_) -> false };
     a = xs[i] else #outOfBounds -> dummy;
     b = xs[i + 1] else #outOfBounds -> dummy;
     if promote_site_cmp(a, b) >= 0 {
@@ -141,7 +141,7 @@ verify_promote_sites(c: VerifyCtx) -> ShareCheck {
   };
   e2 = loop i {
     initial err = e1;
-    while i < xs.len && match err { #none -> true, _ -> false };
+    while i < xs.len && match err { #none -> true, #some(_) -> false };
     site = xs[i] else #outOfBounds -> dummy;
     err' = match c.m.values[site.value] {
       #outOfBounds -> #some(#invalidPromoteSite(site, "value out of bounds")),
@@ -179,7 +179,7 @@ local check_required_sites(c: VerifyCtx, xs: [PromoteSite], dummy: PromoteSite) 
   required = collect_required_promote_sites(c.m, c.roots, c.meta, modes_of(c, all_vals));
   missing = loop i {
     initial err: #none | #some(ShareError) = #none;
-    while i < required.len && match err { #none -> true, _ -> false };
+    while i < required.len && match err { #none -> true, #some(_) -> false };
     req = required[i] else #outOfBounds -> dummy;
     if !sites_contain(xs, req) {
       err' = #some(#missingPromoteSite(req));
@@ -190,7 +190,7 @@ local check_required_sites(c: VerifyCtx, xs: [PromoteSite], dummy: PromoteSite) 
   extra = if xs.len == required.len { missing } else {
     loop i {
       initial err = missing;
-      while i < xs.len && match err { #none -> true, _ -> false };
+      while i < xs.len && match err { #none -> true, #some(_) -> false };
       site = xs[i] else #outOfBounds -> dummy;
       if !sites_contain(required, site) {
         err' = #some(

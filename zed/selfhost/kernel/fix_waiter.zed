@@ -16,9 +16,21 @@ import kernel.value_types.{ValId};
 import num.error.{Ord, ord_is_eq, ord_is_gt, ord_is_lt};
 
 /// Committed output-port pushes associated with one defined key of a `fix` cone.
+///
+/// ## Fields
+/// - [key]: [ValId] field.
+/// - [pushes]: Array of [BufferedPush] field.
 struct CommittedPortBatch { key: ValId, pushes: [BufferedPush] }
 
 /// Flat linked-list waiter graph (`O(1)` edge append, zero nested-array copies) (`fix.rs::WaiterGraph`).
+///
+/// ## Fields
+/// - [cone]: `Map(Utf8String, ValId)` field.
+/// - [waiter_head]: `Map(Utf8String, int)` field.
+/// - [waiter_next]: `[int]` field.
+/// - [waiter_val]: Array of [ValId] field.
+/// - [remaining]: `Map(Utf8String, int)` field.
+/// - [in_ready]: `Map(Utf8String, bool)` field.
 struct WaiterGraph {
   cone: Map(Utf8String, ValId),
   waiter_head: Map(Utf8String, int),
@@ -29,6 +41,13 @@ struct WaiterGraph {
 }
 
 /// Initializes a [WaiterGraph] seeded with [target] (`WaiterGraph::new`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [target]: [ValId].
+///
+/// ## Returns
+/// `(WaiterGraph, [ValId])` result.
 waiter_graph_new(s: EvalSession, target: ValId) -> (WaiterGraph, [ValId]) {
   ks = val_cache_key(s.store.vals, target);
   wg = WaiterGraph(
@@ -43,6 +62,16 @@ waiter_graph_new(s: EvalSession, target: ValId) -> (WaiterGraph, [ValId]) {
 }
 
 /// Registers deferred [key] waiting on undefined [undef] dependencies (`WaiterGraph::register_deferred`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [wg]: [WaiterGraph].
+/// - [key]: [ValId].
+/// - [undef]: Array of [ValId].
+/// - [ready]: Array of [ValId].
+///
+/// ## Returns
+/// `(WaiterGraph, [ValId])` result.
 waiter_graph_register_deferred(
   s: EvalSession,
   wg: WaiterGraph,
@@ -98,6 +127,15 @@ waiter_graph_register_deferred(
 }
 
 /// Marks [key] defined and wakes waiters whose remaining count drops to zero (`WaiterGraph::mark_defined`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [wg]: [WaiterGraph].
+/// - [key]: [ValId].
+/// - [ready]: Array of [ValId].
+///
+/// ## Returns
+/// `( WaiterGraph, [ValId], )` result.
 waiter_graph_mark_defined(s: EvalSession, wg: WaiterGraph, key: ValId, ready: [ValId]) -> (
   WaiterGraph,
   [ValId],
@@ -140,6 +178,13 @@ waiter_graph_mark_defined(s: EvalSession, wg: WaiterGraph, key: ValId, ready: [V
 }
 
 /// Collects remaining unresolved keys in `wg.cone` sorted canonically for `UndefinedCycle`.
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [wg]: [WaiterGraph].
+///
+/// ## Returns
+/// Array of [ValId] values.
 waiter_graph_cycle_keys(s: EvalSession, wg: WaiterGraph) -> [ValId] {
   ks = wg.cone.keys;
   raw = loop i {
@@ -152,17 +197,41 @@ waiter_graph_cycle_keys(s: EvalSession, wg: WaiterGraph) -> [ValId] {
 }
 
 /// Canonical total order matching `fix_bounded.rs::CanonKey::cmp`.
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [a]: [ValId].
+/// - [b]: [ValId].
+///
+/// ## Returns
+/// `Ord` result.
 local canon_key_cmp(s: EvalSession, a: ValId, b: ValId) -> Ord {
   o = session_cmp_keys(s, a, b);
   if ord_is_eq(o) then val_cmp(s.store.vals, a, b) else o
 }
 
 /// Updates `xs[idx] = val` in place without keeping an `RC=2` alias in the fallback arm.
+///
+/// ## Params
+/// - [xs]: Array of [ValId].
+/// - [idx]: `int`.
+/// - [val]: [ValId].
+///
+/// ## Returns
+/// Array of [ValId] values.
 local set_val_id(xs: [ValId], idx: int, val: ValId) -> [ValId] = if idx >= 0 && idx < xs.len {
   xs.set(idx, val) else #outOfBounds -> []
 } else { xs };
 
 /// Pushes [key] onto a binary min-heap [heap] ordered by `canon_key_cmp` (`O(log n)`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [heap]: Array of [ValId].
+/// - [key]: [ValId].
+///
+/// ## Returns
+/// Array of [ValId] values.
 min_heap_push(s: EvalSession, heap: [ValId], key: ValId) -> [ValId] {
   h0 = heap.push(key);
   loop {
@@ -184,6 +253,13 @@ min_heap_push(s: EvalSession, heap: [ValId], key: ValId) -> [ValId] {
 }
 
 /// Pops the minimum key from non-empty binary min-heap [heap] (`O(log n)`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [heap]: Array of [ValId].
+///
+/// ## Returns
+/// `([ValId], ValId)` result.
 min_heap_pop(s: EvalSession, heap: [ValId]) -> ([ValId], ValId) {
   empty_v: [ValId] = [];
   top = heap[0] else #outOfBounds -> ValId(raw: 0);
@@ -220,6 +296,14 @@ min_heap_pop(s: EvalSession, heap: [ValId]) -> ([ValId], ValId) {
 }
 
 /// Pushes every newly woken key in [woken] onto [heap].
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [heap]: Array of [ValId].
+/// - [woken]: Array of [ValId].
+///
+/// ## Returns
+/// Array of [ValId] values.
 min_heap_push_all(s: EvalSession, heap: [ValId], woken: [ValId]) -> [ValId] = loop i {
   initial .h = heap;
   while i < woken.len;
@@ -227,6 +311,13 @@ min_heap_push_all(s: EvalSession, heap: [ValId], woken: [ValId]) -> [ValId] = lo
 }.h;
 
 /// Sorts [batches] canonically by `key` via iterative bottom-up merge sort.
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [batches]: Array of [CommittedPortBatch].
+///
+/// ## Returns
+/// Array of [CommittedPortBatch] values.
 sort_port_batches(s: EvalSession, batches: [CommittedPortBatch]) -> [CommittedPortBatch] {
   n = batches.len;
   if n <= 1 { batches } else {

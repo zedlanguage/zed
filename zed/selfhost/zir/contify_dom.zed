@@ -58,7 +58,7 @@ import intern.interner.{sym_id};
 
 /// Helper returning `true` iff [opt] is `#none`.
 local opt_skip_is_none(opt: OptSkipReason) -> bool {
-  match opt { #none -> true, _ -> false }
+  match opt { #none -> true, #some(_) -> false }
 }
 
 /// Counts how many entries in [sk] are `#some(_)`.

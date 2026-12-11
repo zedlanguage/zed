@@ -2,6 +2,8 @@
 //! (`zed/selfhost/kernel/family_stream.zed`).
 //!
 //! Mirrors `crates/zed-kernel/src/family_stream.rs` 1-to-1 in `O(depth)` time and `O(1)` OS stack space.
+//!
+//! Mirrors: crates/zed-kernel/src/family_stream.rs
 
 import kernel.eval_hooks.{
   EvalBreakCursorRes,
@@ -25,6 +27,15 @@ import kernel.value_ord.{canonical_sorted_entries, map_has_symbol_key};
 import kernel.value_types.{FamilyEntry, FamilyId, ValArena};
 
 /// One deferred wrapper layer recorded while walking to a leaf cursor source.
+///
+/// ## Variants
+/// - [#fam]: Carries `fid: FamilyId`.
+/// - [#map]: Carries `fid: FamilyId`.
+/// - [#discard]: Carries `fid: FamilyId`.
+/// - [#take]: Carries `limit: int`.
+/// - [#drop]: Carries `skip: int`.
+/// - [#slice]: Carries `start: int, remaining: int`.
+/// - [#activeFix]: Carries `fid: FamilyId`.
 type OpenWrap = #fam(fid: FamilyId)
   | #map(fid: FamilyId)
   | #discard(fid: FamilyId)
@@ -34,6 +45,19 @@ type OpenWrap = #fam(fid: FamilyId)
   | #activeFix(fid: FamilyId);
 
 /// Classification of one node during cursor opening (`family_stream.rs::CursorOpen`).
+///
+/// ## Variants
+/// - [#missing]: Unit variant `#missing`.
+/// - [#ready]: Carries `node: CursorNode`.
+/// - [#fam]: Carries `domain: FamilyId`.
+/// - [#map]: Carries `source: FamilyId`.
+/// - [#discard]: Carries `source: FamilyId`.
+/// - [#take]: Carries `source: FamilyId, limit: int`.
+/// - [#drop]: Carries `source: FamilyId, skip: int`.
+/// - [#slice]: Carries `source: FamilyId, start: int, end: int`.
+/// - [#reindex]: Unit variant `#reindex`.
+/// - [#activeFix]: Carries `domain: OptFamilyId`.
+/// - [#fix]: Unit variant `#fix`.
 type CursorOpen = #missing
   | #ready(node: CursorNode)
   | #fam(domain: FamilyId)
@@ -47,9 +71,20 @@ type CursorOpen = #missing
   | #fix;
 
 /// Result of opening a materialized leaf cursor node.
+///
+/// ## Variants
+/// - [#ok]: Carries `s: EvalSession, node: CursorNode`.
+/// - [#brk]: Carries `s: EvalSession, brk: EvalBreak`.
 type OpenNodeRes = #ok(s: EvalSession, node: CursorNode) | #brk(s: EvalSession, brk: EvalBreak);
 
 /// Assembles [leaf] and outer [wraps] into a flat [StreamCursor] arena (`assemble_cursor_arena`).
+///
+/// ## Params
+/// - [leaf]: [CursorNode].
+/// - [wraps]: Array of [OpenWrap].
+///
+/// ## Returns
+/// [StreamCursor] result.
 local assemble_cursor_arena(leaf: CursorNode, wraps: [OpenWrap]) -> StreamCursor {
   d_wrap: OpenWrap = #take(0);
   st = loop i {
@@ -73,9 +108,23 @@ local assemble_cursor_arena(leaf: CursorNode, wraps: [OpenWrap]) -> StreamCursor
 }
 
 /// Returns `true` when any entry key in [entries] contains an interned symbol.
+///
+/// ## Params
+/// - [va]: [ValArena].
+/// - [entries]: Array of [FamilyEntry].
+///
+/// ## Returns
+/// `bool` result.
 local entries_have_symbol(va: ValArena, entries: [FamilyEntry]) -> bool = map_has_symbol_key(va, entries);
 
 /// Classifies one [FamilyId] for stream cursor construction (`classify_cursor_open`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [fid]: [FamilyId].
+///
+/// ## Returns
+/// [CursorOpen] result.
 local classify_cursor_open(s: EvalSession, fid: FamilyId) -> CursorOpen {
   nd = family_get(s.families, fid);
   if !nd.valid { #missing } else {
@@ -110,6 +159,14 @@ local classify_cursor_open(s: EvalSession, fid: FamilyId) -> CursorOpen {
 }
 
 /// Materializes a `Reindex` node and opens its leaf cursor (`open_reindex_cursor_node`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [h]: [EvalHooks].
+/// - [fid]: [FamilyId].
+///
+/// ## Returns
+/// [OpenNodeRes] result.
 local open_reindex_cursor_node(
   s: EvalSession,
   h: EvalHooks,
@@ -131,6 +188,14 @@ local open_reindex_cursor_node(
 };
 
 /// Materializes an inactive `DefinednessFix` node and opens its leaf cursor (`open_fix_cursor_node`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [h]: [EvalHooks].
+/// - [fid]: [FamilyId].
+///
+/// ## Returns
+/// [OpenNodeRes] result.
 local open_fix_cursor_node(
   s: EvalSession,
   h: EvalHooks,
@@ -146,12 +211,27 @@ local open_fix_cursor_node(
 };
 
 /// One step outcome while walking wrapper nodes in [open_cursor].
+///
+/// ## Variants
+/// - [#cont]: Carries `cur: FamilyId, wraps: [OpenWrap]`.
+/// - [#empty]: Carries `s: EvalSession`.
+/// - [#leaf]: Carries `s: EvalSession, node: CursorNode, wraps: [OpenWrap]`.
+/// - [#brk]: Carries `s: EvalSession, brk: EvalBreak`.
 type OpenStep = #cont(cur: FamilyId, wraps: [OpenWrap])
   | #empty(s: EvalSession)
   | #leaf(s: EvalSession, node: CursorNode, wraps: [OpenWrap])
   | #brk(s: EvalSession, brk: EvalBreak);
 
 /// Advances one classification step while building a stream cursor (`step_open_cursor`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [h]: [EvalHooks].
+/// - [cur]: [FamilyId].
+/// - [wraps]: Array of [OpenWrap].
+///
+/// ## Returns
+/// [OpenStep] result.
 local step_open_cursor(
   s: EvalSession,
   h: EvalHooks,
@@ -183,6 +263,14 @@ local step_open_cursor(
 };
 
 /// Loop state for [open_cursor].
+///
+/// ## Fields
+/// - [s]: [EvalSession] field.
+/// - [cur]: [FamilyId] field.
+/// - [wraps]: Array of [OpenWrap] field.
+/// - [mode]: `int` field.
+/// - [leaf]: [CursorNode] field.
+/// - [brk_v]: [EvalBreak] field.
 local struct OpenCursorLoopSt {
   s: EvalSession,
   cur: FamilyId,
@@ -193,6 +281,13 @@ local struct OpenCursorLoopSt {
 }
 
 /// Steps [open_cursor] once.
+///
+/// ## Params
+/// - [st]: [OpenCursorLoopSt].
+/// - [h]: [EvalHooks].
+///
+/// ## Returns
+/// [OpenCursorLoopSt] result.
 local step_open_cursor_loop(st: OpenCursorLoopSt, h: EvalHooks) -> OpenCursorLoopSt = match step_open_cursor(
   st.s,
   h,
@@ -206,6 +301,14 @@ local step_open_cursor_loop(st: OpenCursorLoopSt, h: EvalHooks) -> OpenCursorLoo
 };
 
 /// Opens a demand-driven flat-arena [StreamCursor] over [fid_in] (`open_cursor`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [h]: [EvalHooks].
+/// - [fid_in]: [FamilyId].
+///
+/// ## Returns
+/// [EvalBreakCursorRes] result.
 open_cursor(s: EvalSession, h: EvalHooks, fid_in: FamilyId) -> EvalBreakCursorRes {
   st = loop {
     initial .cur = OpenCursorLoopSt(

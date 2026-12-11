@@ -36,7 +36,13 @@ import num.int.convert.{int_to_i64};
 
 import num.rat.{rat_den, rat_num};
 
-/// Encodes one `ValRes` scalar result as `[tag, payload...]` for exact Rust comparison.
+/// Encodes one [ValRes] scalar result as `[tag, payload...]` for exact Rust comparison.
+///
+/// ## Params
+/// - [res]: [ValRes].
+///
+/// ## Returns
+/// `[int]` result.
 enc_val_res(res: ValRes) -> [int] = match res {
   #err(_) -> [-99],
   #ok(va, vid) -> match val_get(va, vid) {
@@ -54,7 +60,14 @@ enc_val_res(res: ValRes) -> [int] = match res {
         v = xs[i] else #outOfBounds -> ValId(raw: 0);
         out' = match val_get(va, v) {
           #int(n) -> out.push(int_to_i64(n) else #none -> -98),
-          #str(s) -> out.concat(probe_str_bytes(s)),
+          #str(s) -> {
+            bs = probe_str_bytes(s);
+            loop j {
+              initial .acc = out;
+              while j < bs.len;
+              acc' = acc.push(bs[j] else #outOfBounds -> 0);
+            }.acc
+          },
           _ -> out.push(-97),
         };
       }.out;
@@ -65,6 +78,15 @@ enc_val_res(res: ValRes) -> [int] = match res {
 };
 
 /// Probes scalar arithmetic, bitwise (including BigInt), float, rational, and boolean primitives.
+///
+/// ## Params
+/// - [a]: `int`.
+/// - [b]: `int`.
+/// - [f1_bits]: `int`.
+/// - [f2_bits]: `int`.
+///
+/// ## Returns
+/// `[int]` result.
 probe_prim_scalar(a: int, b: int, f1_bits: int, f2_bits: int) -> [int] {
   (_, atoms) = builtin_atoms_from_interner(interner_new());
   (va0, ia) = val_i64(val_arena_new(), a);
@@ -86,7 +108,12 @@ probe_prim_scalar(a: int, b: int, f1_bits: int, f2_bits: int) -> [int] {
     initial .out: [int] = [];
     while i < i_ops.len;
     p = i_ops[i] else #outOfBounds -> #add;
-    out' = out.concat(enc_val_res(eval_prim_scalar(va9, p, [ia, ib], atoms)));
+    chunk = enc_val_res(eval_prim_scalar(va9, p, [ia, ib], atoms));
+    out' = loop j {
+      initial .acc = out;
+      while j < chunk.len;
+      acc' = acc.push(chunk[j] else #outOfBounds -> 0);
+    }.acc;
   }.out;
   o_un = enc_val_res(eval_prim_scalar(va9, #neg, [ia], atoms))
     .concat(enc_val_res(eval_prim_scalar(va9, #bitNot, [ia], atoms)))
@@ -107,6 +134,13 @@ probe_prim_scalar(a: int, b: int, f1_bits: int, f2_bits: int) -> [int] {
 }
 
 /// Probes `eval_prim_cast` across `f64 -> f32` rounding and int/f64/str conversions.
+///
+/// ## Params
+/// - [f_bits]: `int`.
+/// - [n]: `int`.
+///
+/// ## Returns
+/// `[int]` result.
 probe_prim_cast(f_bits: int, n: int) -> [int] {
   (_, atoms) = builtin_atoms_from_interner(interner_new());
   (va0, vf) = val_f64(val_arena_new(), canon_f64_from_bits(f_bits));
@@ -119,6 +153,14 @@ probe_prim_cast(f_bits: int, n: int) -> [int] {
 }
 
 /// Probes `eval_prim_str` and `eval_prim_str_ext` including RFC 3629 UTF-8 validation.
+///
+/// ## Params
+/// - [text]: `Utf8String`.
+/// - [sep]: `Utf8String`.
+/// - [raw_bytes]: `[int]`.
+///
+/// ## Returns
+/// `[int]` result.
 probe_prim_str(text: Utf8String, sep: Utf8String, raw_bytes: [int]) -> [int] {
   (_, atoms) = builtin_atoms_from_interner(interner_new());
   (va0, vs) = val_str(val_arena_new(), text);

@@ -143,11 +143,11 @@ solver_check_non_token_origins(s: ParametricSolver) -> #ok | #err(ZirError) {
   // Pass 1: check every node output against is_non_token_output.
   e1 = loop nid {
     initial err: #none | #some(ZirError) = #none;
-    while nid < s.m.nodes.len && match err { #none -> true, _ -> false };
+    while nid < s.m.nodes.len && match err { #none -> true, #some(_) -> false };
     outs: [ValueId] = match zir_node_outputs(s.m, nid) { #some(xs) -> xs, #none -> empty_v };
     err' = loop slot {
       initial e = err;
-      while slot < outs.len && match e { #none -> true, _ -> false };
+      while slot < outs.len && match e { #none -> true, #some(_) -> false };
       ov = get_int(outs, slot, -1);
       if get_bool(s.state, ov, false) && is_non_token_output(s.m, nid, slot) {
         vdef = s.m.values[ov] else #outOfBounds -> default_value_def();
@@ -163,7 +163,7 @@ solver_check_non_token_origins(s: ParametricSolver) -> #ok | #err(ZirError) {
       // Pass 2: check every ElseHandler exception-atom param 0.
       e2 = loop rid {
         initial err: #none | #some(ZirError) = #none;
-        while rid < s.m.regions.len && match err { #none -> true, _ -> false };
+        while rid < s.m.regions.len && match err { #none -> true, #some(_) -> false };
         reg = s.m.regions[rid] else #outOfBounds -> default_region();
         is_eh = match reg.kind { #elseHandler -> true, _ -> false };
         if is_eh && reg.params.len > 0 {

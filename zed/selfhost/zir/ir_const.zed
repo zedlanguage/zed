@@ -10,7 +10,15 @@ import zir.arr.{OptInt};
 
 import zir.ir_ids.{FuncId};
 
-/// Mixes `@memoized` function IDs into `base` under tag `0xA8`, or returns `base` if empty.
+/// Mixes `@memoized` function IDs into [base] under tag `0xA8`, or returns [base] unchanged when [funcs] is
+/// empty.
+///
+/// ## Params
+/// - [base]: Pre-mixed module BLAKE3 digest.
+/// - [funcs]: Sorted `@memoized` [FuncId] handles to mix into the digest.
+///
+/// ## Returns
+/// Updated `Digest` incorporating `@memoized` metadata, or [base] when [funcs] is empty.
 mix_memoized_digest(base: Digest, funcs: [FuncId]) -> Digest {
   if funcs.len == 0 { base } else {
     // Domain tag `0xA8 = 168` followed by base digest, count, and each `FuncId`.
@@ -25,7 +33,15 @@ mix_memoized_digest(base: Digest, funcs: [FuncId]) -> Digest {
   }
 }
 
-/// Appends every surviving remapped `FuncId` from `src` onto `dst` through `func_remap`.
+/// Appends every surviving remapped [FuncId] from [src] onto [dst] through [func_remap].
+///
+/// ## Params
+/// - [src]: Original `FuncId` list before tree-shaking or compaction.
+/// - [func_remap]: Dense old-to-new [OptInt] mapping table (`#none` drops pruned functions).
+/// - [dst]: Owned destination buffer appended in place (`RC=1`).
+///
+/// ## Returns
+/// Extended `[FuncId]` containing [dst] followed by surviving remapped entries from [src].
 remap_func_id_list(src: [FuncId], func_remap: [OptInt], dst: [FuncId]) -> [FuncId] {
   loop i {
     initial .acc = dst;

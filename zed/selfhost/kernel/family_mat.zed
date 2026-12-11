@@ -1,6 +1,8 @@
 //! Iterative heap-framed family and value materialization (`zed/selfhost/kernel/family_mat.zed`).
 //!
 //! Mirrors `crates/zed-kernel/src/family_mat.rs` 1-to-1 without native stack recursion.
+//!
+//! Mirrors: crates/zed-kernel/src/family_mat.rs
 
 import intern.interner.{SymId};
 
@@ -46,6 +48,16 @@ import kernel.value_types.{
 };
 
 /// Iterative materialization work frame (`family_mat.rs::MatFrame`).
+///
+/// ## Variants
+/// - [#tuple]: Carries `items: [ValId], pos: int, out: [ValId]`.
+/// - [#atom]: Carries `name: SymId, items: [ValId], pos: int, out: [ValId]`.
+/// - [#keyPath]: Carries `items: [ValId], pos: int, out: [ValId]`.
+/// - [#record]: Carries `entries: [RecordEntry], pos: int, cur_key: OptSym, out: [RecordEntry]`.
+/// - [#familyMap]: Carries
+///   `entries: [FamilyEntry], pos: int, pending_val: OptVal, cur_key: OptVal, out: [FamilyEntry]`.
+/// - [#lazyFamily]: Carries
+///   `fid: FamilyId, cursor: StreamCursor, cur_key: OptVal, out: [FamilyEntry], wrap_value: bool`.
 type MatFrame = #tuple(items: [ValId], pos: int, out: [ValId])
   | #atom(name: SymId, items: [ValId], pos: int, out: [ValId])
   | #keyPath(items: [ValId], pos: int, out: [ValId])
@@ -54,16 +66,33 @@ type MatFrame = #tuple(items: [ValId], pos: int, out: [ValId])
   | #lazyFamily(fid: FamilyId, cursor: StreamCursor, cur_key: OptVal, out: [FamilyEntry], wrap_value: bool);
 
 /// Result of entering a value into the materialization stack.
+///
+/// ## Variants
+/// - [#done]: Carries `s: EvalSession, val: ValId, stack: [MatFrame]`.
+/// - [#pushed]: Carries `s: EvalSession, stack: [MatFrame]`.
+/// - [#brk]: Carries `s: EvalSession, brk: EvalBreak`.
 type EnterMatRes = #done(s: EvalSession, val: ValId, stack: [MatFrame])
   | #pushed(s: EvalSession, stack: [MatFrame])
   | #brk(s: EvalSession, brk: EvalBreak);
 
 /// Result of advancing one [MatFrame].
+///
+/// ## Variants
+/// - [#child]: Carries `s: EvalSession, child: ValId, stack: [MatFrame]`.
+/// - [#doneFrame]: Carries `s: EvalSession, val: ValId, stack: [MatFrame]`.
+/// - [#brk]: Carries `s: EvalSession, brk: EvalBreak`.
 type StepMatRes = #child(s: EvalSession, child: ValId, stack: [MatFrame])
   | #doneFrame(s: EvalSession, val: ValId, stack: [MatFrame])
   | #brk(s: EvalSession, brk: EvalBreak);
 
 /// Delivers materialized [val] into the top parent frame of [stack], or marks root completion.
+///
+/// ## Params
+/// - [stack]: Array of [MatFrame].
+/// - [val]: [ValId].
+///
+/// ## Returns
+/// `([MatFrame], OptVal)` result.
 local deliver_mat(stack: [MatFrame], val: ValId) -> ([MatFrame], OptVal) = if stack.len == 0 {
   (stack, opt_val_some(val))
 } else {
@@ -89,6 +118,16 @@ local deliver_mat(stack: [MatFrame], val: ValId) -> ([MatFrame], OptVal) = if st
 };
 
 /// Enters a `Value::Lazy(fid)` handle into materialization (`enter_mat_lazy`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [h]: [EvalHooks].
+/// - [fid]: [FamilyId].
+/// - [keep_unbounded]: `bool`.
+/// - [stack]: Array of [MatFrame].
+///
+/// ## Returns
+/// [EnterMatRes] result.
 local enter_mat_lazy(
   s: EvalSession,
   h: EvalHooks,
@@ -154,6 +193,16 @@ local enter_mat_lazy(
 };
 
 /// Enters any [ValId] into the materialization work stack (`enter_mat`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [h]: [EvalHooks].
+/// - [val]: [ValId].
+/// - [keep_unbounded]: `bool`.
+/// - [stack]: Array of [MatFrame].
+///
+/// ## Returns
+/// [EnterMatRes] result.
 local enter_mat(
   s: EvalSession,
   h: EvalHooks,
@@ -170,7 +219,19 @@ local enter_mat(
   _ -> #done(s, val, stack),
 };
 
-/// Advances a `#lazyFamily` frame by one cursor item (`step_mat_lazy_frame`).
+/// Advances a [#lazyFamily] frame by one cursor item (`step_mat_lazy_frame`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [h]: [EvalHooks].
+/// - [fid]: [FamilyId].
+/// - [cursor]: [StreamCursor].
+/// - [out]: Array of [FamilyEntry].
+/// - [wrap_value]: `bool`.
+/// - [stack]: Array of [MatFrame].
+///
+/// ## Returns
+/// [StepMatRes] result.
 local step_mat_lazy_frame(
   s: EvalSession,
   h: EvalHooks,
@@ -196,6 +257,15 @@ local step_mat_lazy_frame(
 };
 
 /// Advances one [MatFrame] (`step_mat_frame`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [h]: [EvalHooks].
+/// - [frame]: [MatFrame].
+/// - [stack]: Array of [MatFrame].
+///
+/// ## Returns
+/// [StepMatRes] result.
 local step_mat_frame(s: EvalSession, h: EvalHooks, frame: MatFrame, stack: [MatFrame]) -> StepMatRes {
   dr = RecordEntry(key: SymId(raw: 0), val: ValId(raw: 0));
   df = FamilyEntry(key: ValId(raw: 0), val: ValId(raw: 0));
@@ -302,6 +372,14 @@ local drive_materialize(
 }
 
 /// Iteratively materializes a finite [FamilyId] into a sorted `[FamilyEntry]` map (`materialize_family_id`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [h]: [EvalHooks].
+/// - [fid]: [FamilyId].
+///
+/// ## Returns
+/// [EvalBreakMapRes] result.
 materialize_family_id(
   s: EvalSession,
   h: EvalHooks,
@@ -339,6 +417,15 @@ materialize_family_id(
 };
 
 /// Materializes all lazy families inside [val], preserving unbounded handles when [keep_unbounded] is `true`.
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [h]: [EvalHooks].
+/// - [val]: [ValId].
+/// - [keep_unbounded]: `bool`.
+///
+/// ## Returns
+/// [EvalBreakValRes] result.
 materialize_value_with_mode(
   s: EvalSession,
   h: EvalHooks,
@@ -353,6 +440,14 @@ materialize_value_with_mode(
 };
 
 /// Materializes all finite lazy families and persistent sequences inside [val] (`materialize_value`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [h]: [EvalHooks].
+/// - [val]: [ValId].
+///
+/// ## Returns
+/// [EvalBreakValRes] result.
 materialize_value(s: EvalSession, h: EvalHooks, val: ValId) -> EvalBreakValRes = materialize_value_with_mode(
   s,
   h,
@@ -362,6 +457,14 @@ materialize_value(s: EvalSession, h: EvalHooks, val: ValId) -> EvalBreakValRes =
 
 /// Materializes finite lazy handles inside [val] while preserving unbounded lazy handles
 /// (`materialize_finite_lazy_deep`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [h]: [EvalHooks].
+/// - [val]: [ValId].
+///
+/// ## Returns
+/// [EvalBreakValRes] result.
 materialize_finite_lazy_deep(
   s: EvalSession,
   h: EvalHooks,
@@ -370,6 +473,14 @@ materialize_finite_lazy_deep(
 
 /// Normalizes a lookup/insert key by materializing finite lazy sub-values when present
 /// (`normalize_key_if_lazy`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [h]: [EvalHooks].
+/// - [key]: [ValId].
+///
+/// ## Returns
+/// [EvalBreakValRes] result.
 normalize_key_if_lazy(s: EvalSession, h: EvalHooks, key: ValId) -> EvalBreakValRes = if value_has_lazy(
   s.store.vals,
   key,

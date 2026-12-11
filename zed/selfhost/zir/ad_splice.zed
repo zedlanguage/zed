@@ -16,7 +16,7 @@ import zir.ad_splice_kind.{
   splice_u32_idx,
 };
 
-import zir.arr.{get_int};
+import zir.arr.{concat_ints, get_int};
 
 import zir.error.{ZirError};
 
@@ -178,7 +178,7 @@ extract_func_subgraph(src: ZirModule, root: FuncId, extra_roots: [FuncId]) -> (Z
           }.found
         };
         sub_res = if hit_extra {
-          seeds = [root].concat(extra_roots);
+          seeds = concat_ints([root], extra_roots);
           collect_src_subgraph(src, seeds, empty_ext)
         } else { #ok((lf0, lr0)) };
         match sub_res {

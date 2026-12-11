@@ -36,6 +36,14 @@ import kernel.tests.probe_coll_remap.{coll_res_ints};
 import kernel.value_types.{ValId, val_i64, val_tuple};
 
 /// Builds a `Map` value from parallel integer key/value arrays inside [st].
+///
+/// ## Params
+/// - [st]: [CollStore].
+/// - [ks]: `[int]`.
+/// - [vs]: `[int]`.
+///
+/// ## Returns
+/// `(CollStore, ValId)` result.
 alloc_int_map(st: CollStore, ks: [int], vs: [int]) -> (CollStore, ValId) {
   (_, atoms) = builtin_atoms_from_interner(interner_new());
   b = loop i {
@@ -56,6 +64,13 @@ alloc_int_map(st: CollStore, ks: [int], vs: [int]) -> (CollStore, ValId) {
 }
 
 /// Builds a `PVec` of `(lo, hi)` tuple pairs from flat `[lo0, hi0, ...]`.
+///
+/// ## Params
+/// - [st]: [CollStore].
+/// - [flat]: `[int]`.
+///
+/// ## Returns
+/// `(CollStore, ValId)` result.
 alloc_pair_pvec(st: CollStore, flat: [int]) -> (CollStore, ValId) {
   b = loop {
     initial i = 0;
@@ -73,7 +88,16 @@ alloc_pair_pvec(st: CollStore, flat: [int]) -> (CollStore, ValId) {
   store_pvec_vals(s1, b.ps)
 }
 
-/// Probes `Join3` (inner/left/full/`#assertEmpty`) and `JoinDiff` (all 4 modes + same-root shortcut).
+/// Probes `Join3` (inner/left/full/[#assertEmpty]) and `JoinDiff` (all 4 modes + same-root shortcut).
+///
+/// ## Params
+/// - [lk]: `[int]`.
+/// - [lv]: `[int]`.
+/// - [rk]: `[int]`.
+/// - [rv]: `[int]`.
+///
+/// ## Returns
+/// `[int]` result.
 probe_join3_diff(lk: [int], lv: [int], rk: [int], rv: [int]) -> [int] {
   (_, atoms) = builtin_atoms_from_interner(interner_new());
   (st1, lm) = alloc_int_map(coll_store_new(), lk, lv);
@@ -98,6 +122,17 @@ probe_join3_diff(lk: [int], lv: [int], rk: [int], rv: [int]) -> [int] {
 }
 
 /// Probes all 7 `JoinNway` modes: `joinN`, `zipN`, closed/half-open interval join, and range algebra.
+///
+/// ## Params
+/// - [lk]: `[int]`.
+/// - [lv]: `[int]`.
+/// - [rk]: `[int]`.
+/// - [rv]: `[int]`.
+/// - [iv_a]: `[int]`.
+/// - [iv_b]: `[int]`.
+///
+/// ## Returns
+/// `[int]` result.
 probe_join_nway(lk: [int], lv: [int], rk: [int], rv: [int], iv_a: [int], iv_b: [int]) -> [int] {
   (_, atoms) = builtin_atoms_from_interner(interner_new());
   (st1, lm) = alloc_int_map(coll_store_new(), lk, lv);

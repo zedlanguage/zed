@@ -23,6 +23,8 @@ import zir.codec_bin_dec_reader.{
   bin_reader_read_u8,
 };
 
+import zir.arr.{concat_ints};
+
 import zir.codec_bin_wire.{write_u32, write_u64};
 
 import zir.error.{CodecError};
@@ -212,7 +214,7 @@ write_key_extractor(out: [int], ke: KeyExtractorOp) -> [int] = match ke {
   #affineKey(slope, offset) -> write_u64(write_u64(out.push(1), slope), offset),
   #modBucket(modulus) -> write_u64(out.push(2), modulus),
   #valueAsKey -> out.push(3),
-  #customKey(op_hash) -> out.push(4).concat(op_hash.as_bytes),
+  #customKey(op_hash) -> concat_ints(out.push(4), op_hash.as_bytes),
 };
 
 /// Decodes a [KeyExtractorOp](stream_ir_ops.zed) from [r].
@@ -300,7 +302,7 @@ write_witness(out: [int], witness: OptStreamWitness) -> [int] = match witness {
       #assumed -> 5,
       #unknown -> 6,
     };
-    o1.push(g).push(if w.requires_collision_atom then 1 else 0).concat(w.cert_digest.as_bytes)
+    concat_ints(o1.push(g).push(if w.requires_collision_atom then 1 else 0), w.cert_digest.as_bytes)
   },
 };
 

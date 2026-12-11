@@ -82,16 +82,16 @@ eval_trmc_reference(input: [int], prog: ValueHoleProgram) -> ValueHoleEvalResult
     initial pending: [int] = [];
     initial failure: #none | #some(int) = #none;
     initial depth = 1;
-    while i < input.len && match failure { #none -> true, _ -> false };
+    while i < input.len && match failure { #none -> true, #some(_) -> false };
     action = apply_op(prog.op, input[i] else #outOfBounds -> 0);
     // Constructors are allocated only after a successful descent.
-    pending' = match action { #keep(y) -> pending.push(y), _ -> pending };
-    failure' = match action { #fail(a) -> #some(a), _ -> #none };
+    pending' = match action { #keep(y) -> pending.push(y), (#skip | #fail(_)) -> pending };
+    failure' = match action { #fail(a) -> #some(a), (#keep(_) | #skip) -> #none };
     depth' = i + 2;
     (pending, failure, depth)
   };
   out: #ok([int]) | #err(int) = match failure { #some(a) -> #err(a), #none -> #ok(pending) };
-  n = match failure { #none -> pending.len, _ -> 0 };
+  n = match failure { #none -> pending.len, #some(_) -> 0 };
   ValueHoleEvalResult(
     outcome: out,
     stats: ValueHoleEvalStats(

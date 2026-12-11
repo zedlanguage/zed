@@ -5,6 +5,13 @@ import num.int.{int_from_zed};
 import num.rat.{Rat, rat_new, rat_zero};
 
 /// Constructs a `Rat` from `(num, den)`, falling back to `0` on any `NumError`.
+///
+/// ## Params
+/// - [n]: `int`.
+/// - [d]: `int`.
+///
+/// ## Returns
+/// `Rat` result.
 probe_rat(n: int, d: int) -> Rat = match rat_new(int_from_zed(n), int_from_zed(d)) {
   #divByZero -> rat_zero(),
   #nonPositiveModulus -> rat_zero(),
@@ -18,6 +25,13 @@ probe_rat(n: int, d: int) -> Rat = match rat_new(int_from_zed(n), int_from_zed(d
 };
 
 /// Folds [xs] into the running checksum [h] modulo `1000000007`.
+///
+/// ## Params
+/// - [h]: `int`.
+/// - [xs]: `[int]`.
+///
+/// ## Returns
+/// `int` result.
 probe_fold(h: int, xs: [int]) -> int = loop i {
   initial .acc = h;
   while i < xs.len;
@@ -27,6 +41,12 @@ probe_fold(h: int, xs: [int]) -> int = loop i {
 }.acc;
 
 /// Converts UTF-8 string [s] to an unsigned byte list `[int]` terminated by `-1`.
+///
+/// ## Params
+/// - [s]: `Utf8String`.
+///
+/// ## Returns
+/// `[int]` result.
 probe_str_bytes(s: Utf8String) -> [int] = loop i {
   initial .out: [int] = [];
   while i < s.byte_len;

@@ -3,6 +3,8 @@
 //!
 //! Mirrors `crates/zed-kernel/src/fix.rs` 1-to-1 (`Rounds`/`Chaotic` runners split to `kernel.fix_schedules`
 //! and waiter graph/heap split to `kernel.fix_waiter`).
+//!
+//! Mirrors: crates/zed-kernel/src/fix.rs
 
 import kernel.eval_hooks.{
   EvalBreakAttemptRes,
@@ -66,12 +68,27 @@ import kernel.value_ord_traits.{val_eq};
 import kernel.value_types.{FamilyEntry, FamilyId, ValId};
 
 /// Stack item for iterative `Pull` schedule DFS (`fix.rs::PullStep`).
+///
+/// ## Variants
+/// - [#tryKey]: Carries `key: ValId`.
+/// - [#retryKey]: Carries `key: ValId`.
 type PullStep = #tryKey(key: ValId) | #retryKey(key: ValId);
 
 /// Unpacked definedness-`fix` spec lookup result.
+///
+/// ## Variants
+/// - [#ok]: Carries `spec: DefinednessSpec`.
+/// - [#err]: Unit variant `#err`.
 type ReadSpecRes = #ok(spec: DefinednessSpec) | #err;
 
 /// Reads the immutable [DefinednessSpec] of [fix_id] (`read_definedness_spec`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [fix_id]: [FamilyId].
+///
+/// ## Returns
+/// [ReadSpecRes] result.
 local read_definedness_spec(s: EvalSession, fix_id: FamilyId) -> ReadSpecRes {
   nd = family_get(s.families, fix_id);
   if !nd.valid { #err } else {
@@ -86,6 +103,16 @@ local read_definedness_spec(s: EvalSession, fix_id: FamilyId) -> ReadSpecRes {
 
 /// Evaluates one candidate key [key] of [fix_id] inside a rollback-capable port + cache transaction
 /// (`attempt_definedness_key`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [h]: [EvalHooks].
+/// - [fix_id]: [FamilyId].
+/// - [spec]: [DefinednessSpec].
+/// - [key]: [ValId].
+///
+/// ## Returns
+/// [EvalBreakAttemptRes] result.
 attempt_definedness_key(
   s: EvalSession,
   h: EvalHooks,
@@ -134,7 +161,15 @@ attempt_definedness_key(
   },
 };
 
-/// Collects sorted cycle keys from a `gray` map on cycle detection in `Pull` schedule.
+/// Collects sorted cycle keys from a [gray] map on cycle detection in `Pull` schedule.
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [gray]: `Map(Utf8String, ValId)`.
+/// - [cur]: [ValId].
+///
+/// ## Returns
+/// Array of [ValId] values.
 local gray_cycle_keys(s: EvalSession, gray: Map(Utf8String, ValId), cur: ValId) -> [ValId] {
   g1 = gray.set(val_cache_key(s.store.vals, cur), cur);
   ks = g1.keys;
@@ -146,7 +181,17 @@ local gray_cycle_keys(s: EvalSession, gray: Map(Utf8String, ValId), cur: ValId) 
   session_sort_keys(s, raw)
 }
 
-/// Checks deferred dependencies against `gray` for cycles and returns undefined dependencies.
+/// Checks deferred dependencies against [gray] for cycles and returns undefined dependencies.
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [fix_id]: [FamilyId].
+/// - [cur]: [ValId].
+/// - [deps]: Array of [ValId].
+/// - [gray]: `Map(Utf8String, ValId)`.
+///
+/// ## Returns
+/// `(bool, [ValId])` result.
 local check_pull_deps(
   s: EvalSession,
   fix_id: FamilyId,
@@ -170,6 +215,14 @@ local check_pull_deps(
 }
 
 /// Loop state for [run_definedness_pull].
+///
+/// ## Fields
+/// - [s]: [EvalSession] field.
+/// - [batches]: Array of [CommittedPortBatch] field.
+/// - [stack]: Array of [PullStep] field.
+/// - [gray]: `Map(Utf8String, ValId)` field.
+/// - [has_brk]: `bool` field.
+/// - [brk_v]: [EvalBreak] field.
 local struct PullLoopSt {
   s: EvalSession,
   batches: [CommittedPortBatch],
@@ -180,6 +233,16 @@ local struct PullLoopSt {
 }
 
 /// Steps [run_definedness_pull] once.
+///
+/// ## Params
+/// - [st]: [PullLoopSt].
+/// - [h]: [EvalHooks].
+/// - [fix_id]: [FamilyId].
+/// - [spec]: [DefinednessSpec].
+/// - [target]: [ValId].
+///
+/// ## Returns
+/// [PullLoopSt] result.
 local step_fix_pull(
   st: PullLoopSt,
   h: EvalHooks,
@@ -233,6 +296,16 @@ local step_fix_pull(
 }
 
 /// Evaluates the demanded cone under `FixSchedule::Pull` (`run_definedness_pull`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [h]: [EvalHooks].
+/// - [fix_id]: [FamilyId].
+/// - [spec]: [DefinednessSpec].
+/// - [target]: [ValId].
+///
+/// ## Returns
+/// [ConeRunRes] result.
 local run_definedness_pull(
   s: EvalSession,
   h: EvalHooks,
@@ -256,6 +329,15 @@ local run_definedness_pull(
 }
 
 /// Resolves [target_key] in a definedness `fix` family (`resolve_definedness_key`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [h]: [EvalHooks].
+/// - [fix_id]: [FamilyId].
+/// - [target_key]: [ValId].
+///
+/// ## Returns
+/// [EvalBreakValRes] result.
 resolve_definedness_key(
   s: EvalSession,
   h: EvalHooks,
@@ -319,9 +401,24 @@ resolve_definedness_key(
 };
 
 /// Loop state for [materialize_definedness_fix].
+///
+/// ## Fields
+/// - [s]: [EvalSession] field.
+/// - [out]: Array of [FamilyEntry] field.
+/// - [has_brk]: `bool` field.
+/// - [brk_v]: [EvalBreak] field.
 local struct MatFixLoopSt { s: EvalSession, out: [FamilyEntry], has_brk: bool, brk_v: EvalBreak }
 
 /// Steps [materialize_definedness_fix] once for key [k].
+///
+/// ## Params
+/// - [st]: [MatFixLoopSt].
+/// - [h]: [EvalHooks].
+/// - [fix_id]: [FamilyId].
+/// - [k]: [ValId].
+///
+/// ## Returns
+/// [MatFixLoopSt] result.
 local step_mat_fix(
   st: MatFixLoopSt,
   h: EvalHooks,
@@ -334,6 +431,14 @@ local step_mat_fix(
 
 /// Materializes a finite definedness `fix` family by resolving every key in its domain
 /// (`materialize_definedness_fix`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [h]: [EvalHooks].
+/// - [fix_id]: [FamilyId].
+///
+/// ## Returns
+/// [EvalBreakMapRes] result.
 materialize_definedness_fix(s: EvalSession, h: EvalHooks, fix_id: FamilyId) -> EvalBreakMapRes {
   nd = family_get(s.families, fix_id);
   if !nd.valid { #brk(s, #err(#notYetRunnable("fix"))) } else {

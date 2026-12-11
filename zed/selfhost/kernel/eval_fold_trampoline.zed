@@ -3,6 +3,8 @@
 //! (`zed/selfhost/kernel/eval_fold_trampoline.zed`).
 //!
 //! Mirrors `crates/zed-kernel/src/eval_fold_trampoline.rs` 1-to-1 with zero native stack recursion.
+//!
+//! Mirrors: crates/zed-kernel/src/eval_fold_trampoline.rs
 
 import kernel.error.{OptVal};
 
@@ -31,6 +33,17 @@ import kernel.value_types.{FamilyId, ValId, val_f64, val_get};
 import num.float.{F64_SIGN_MASK, canon_f64_from_bits, canon_f64_get};
 
 /// Records fold provenance when active and returns `#next(#apply(result))` (`finish_fold_immediate`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [fold_tid]: [OptTermId].
+/// - [fid]: [FamilyId].
+/// - [folded_keys]: Array of [ValId].
+/// - [result]: [ValId].
+/// - [frames]: Array of [Frame].
+///
+/// ## Returns
+/// [EvalBreakFrameRes] result.
 local finish_fold_immediate(
   s: EvalSession,
   fold_tid: OptTermId,
@@ -47,6 +60,15 @@ local finish_fold_immediate(
 
 /// Evaluates `FoldPolicy::Compensated` for a validated float-addition closure
 /// (`eval_compensated_closure_fold`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [values]: Array of [ValId].
+/// - [identity]: [OptVal].
+/// - [all_f64]: `bool`.
+///
+/// ## Returns
+/// [EvalBreakValRes] result.
 local eval_compensated_closure_fold(
   s: EvalSession,
   values: [ValId],
@@ -76,7 +98,17 @@ local eval_compensated_closure_fold(
   }
 }
 
-/// Invokes binary closure [func] with `(a, b)` on [frames], translating errors to `EvalBreakFrameRes`.
+/// Invokes binary closure [func] with `(a, b)` on [frames], translating errors to [EvalBreakFrameRes].
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [func]: [ValId].
+/// - [a]: [ValId].
+/// - [b]: [ValId].
+/// - [frames]: Array of [Frame].
+///
+/// ## Returns
+/// [EvalBreakFrameRes] result.
 local invoke_fold_pair(
   s: EvalSession,
   func: ValId,
@@ -89,6 +121,20 @@ local invoke_fold_pair(
 };
 
 /// Starts a flat (`depth == 1`) closure-based `Fold` on the trampoline (`start_fold_flat_closure`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [h]: [EvalHooks].
+/// - [fold_tid]: [OptTermId].
+/// - [fid]: [FamilyId].
+/// - [func]: [ValId].
+/// - [consumes_atoms]: `bool`.
+/// - [identity]: [OptVal].
+/// - [policy]: [FoldPolicy].
+/// - [frames]: Array of [Frame].
+///
+/// ## Returns
+/// [EvalBreakFrameRes] result.
 start_fold_flat_closure(
   s: EvalSession,
   h: EvalHooks,
@@ -162,6 +208,15 @@ start_fold_flat_closure(
 };
 
 /// Advances a balanced-tree flat closure fold (`step_fold_tree`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [st]: [FoldFlatState].
+/// - [cur_in]: [ValId].
+/// - [frames]: Array of [Frame].
+///
+/// ## Returns
+/// [EvalBreakFrameRes] result.
 local step_fold_tree(
   s: EvalSession,
   st: FoldFlatState,
@@ -221,6 +276,15 @@ local step_fold_tree(
 };
 
 /// Advances a flat closure fold frame (`step_fold_flat`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [st]: [FoldFlatState].
+/// - [val]: [ValId].
+/// - [frames]: Array of [Frame].
+///
+/// ## Returns
+/// [EvalBreakFrameRes] result.
 step_fold_flat(
   s: EvalSession,
   st: FoldFlatState,

@@ -6,7 +6,7 @@
 //!
 //! Mirrors: crates/zed-zir/src/reuse_loop_trmc_emit.rs
 
-import zir.arr.{get_int, slice_ints};
+import zir.arr.{concat_ints, get_int, slice_ints};
 
 import zir.builder.{ParamSpec, param_spec_new};
 
@@ -255,7 +255,7 @@ emit_trmc_branch_rec(
     (e4, cell) = emit_box_alloc_zeroed(ctx, e3, nr, sc1);
     state = [get_int(rp, fwd_len + k, 0), get_int(rp, fwd_len + k + 1, 0), get_int(rp, fwd_len + k + 2, 0)];
     (e5, step_out) = emit_trmc_rec_step(ctx, e4, nr, state, cell, sp);
-    res = [get_int(step_out, 0, 0)].concat(next_args).concat(slice_ints(step_out, 1, 4));
+    res = concat_ints(concat_ints([get_int(step_out, 0, 0)], next_args), slice_ints(step_out, 1, 4));
     (trmc_emitter_set_region_results(e5, nr, res), sc1, nr)
   }
 }

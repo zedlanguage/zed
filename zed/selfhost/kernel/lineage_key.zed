@@ -25,12 +25,27 @@ import num.int.{int_to_string};
 import num.rat.{rat_den, rat_num};
 
 /// Forensic failure entry keyed by exact [FactAddr].
+///
+/// ## Fields
+/// - [addr]: [FactAddr] field.
+/// - [atom]: `SymId` field.
 struct FailureAddrRec { addr: FactAddr, atom: SymId }
 
 /// Deduplicated forensic failure entry keyed by `(KeyPath, SymId)`.
+///
+/// ## Fields
+/// - [keypath]: [KeyPath] field.
+/// - [atom]: `SymId` field.
 struct FailureKeyRec { keypath: KeyPath, atom: SymId }
 
 /// Computes an injective structural string key for [vid] (`O(1)` fast path for scalar keys).
+///
+/// ## Params
+/// - [va]: [ValArena].
+/// - [vid]: [ValId].
+///
+/// ## Returns
+/// `Utf8String` result.
 val_struct_key(va: ValArena, vid: ValId) -> Utf8String = match val_get(va, vid) {
   #unit -> "U",
   #unboundKey -> "X",
@@ -46,6 +61,13 @@ val_struct_key(va: ValArena, vid: ValId) -> Utf8String = match val_get(va, vid) 
 };
 
 /// Computes an injective length-delimited structural map key for [kp].
+///
+/// ## Params
+/// - [va]: [ValArena].
+/// - [kp]: [KeyPath].
+///
+/// ## Returns
+/// `Utf8String` result.
 keypath_struct_key(va: ValArena, kp: KeyPath) -> Utf8String = loop i {
   initial .out = int_dec_str(kp.steps.len) ++ ":";
   while i < kp.steps.len;
@@ -66,12 +88,26 @@ keypath_struct_key(va: ValArena, kp: KeyPath) -> Utf8String = loop i {
   out' = out ++ int_dec_str(part.byte_len) ++ ":" ++ part ++ ";";
 }.out;
 
-/// Computes an injective structural map key for `(kp, digest)` (`FactAddr`).
+/// Computes an injective structural map key for `(kp, digest)` ([FactAddr]).
+///
+/// ## Params
+/// - [va]: [ValArena].
+/// - [addr]: [FactAddr].
+///
+/// ## Returns
+/// `Utf8String` result.
 fact_addr_struct_key(va: ValArena, addr: FactAddr) -> Utf8String = addr.static_node_addr.to_hex
   ++ "|"
   ++ keypath_struct_key(va, addr.dynamic_keypath);
 
 /// Inserts [d] into ascending sorted unique [digests] by `digest_cmp`.
+///
+/// ## Params
+/// - [digests]: `[Digest]`.
+/// - [d]: `Digest`.
+///
+/// ## Returns
+/// `[Digest]` result.
 insert_sorted_digest(digests: [Digest], d: Digest) -> [Digest] {
   st = loop i {
     initial .out: [Digest] = [];
@@ -97,6 +133,13 @@ insert_sorted_digest(digests: [Digest], d: Digest) -> [Digest] {
 }
 
 /// Sorts and deduplicates [kps] in canonical ascending `keypath_cmp` order.
+///
+/// ## Params
+/// - [va]: [ValArena].
+/// - [kps]: Array of [KeyPath].
+///
+/// ## Returns
+/// Array of [KeyPath] values.
 sort_dedup_keypaths(va: ValArena, kps: [KeyPath]) -> [KeyPath] {
   n = kps.len;
   if n <= 1 { kps } else {
@@ -145,6 +188,14 @@ sort_dedup_keypaths(va: ValArena, kps: [KeyPath]) -> [KeyPath] {
 }
 
 /// Sorts [addrs] in canonical ascending `fact_addr_cmp` order (`(static_node_addr, dynamic_keypath)`).
+///
+/// ## Params
+/// - [va]: [ValArena].
+/// - [addrs]: Array of [FactAddr].
+/// - [dummy_d]: `Digest`.
+///
+/// ## Returns
+/// Array of [FactAddr] values.
 sort_fact_addrs(va: ValArena, addrs: [FactAddr], dummy_d: Digest) -> [FactAddr] {
   n = addrs.len;
   if n <= 1 { addrs } else {
@@ -185,6 +236,14 @@ sort_fact_addrs(va: ValArena, addrs: [FactAddr], dummy_d: Digest) -> [FactAddr] 
 
 /// Compares two [FailureAddrRec] entries by `(dynamic_keypath, static_node_addr)` matching
 /// `BTreeMap<(KeyPath, Digest), SymId>`.
+///
+/// ## Params
+/// - [va]: [ValArena].
+/// - [a]: [FailureAddrRec].
+/// - [b]: [FailureAddrRec].
+///
+/// ## Returns
+/// `bool` result.
 failure_addr_le(va: ValArena, a: FailureAddrRec, b: FailureAddrRec) -> bool {
   ko = keypath_cmp(va, a.addr.dynamic_keypath, b.addr.dynamic_keypath);
   if !ord_is_eq(ko) { ord_is_lt(ko) } else {
@@ -193,6 +252,14 @@ failure_addr_le(va: ValArena, a: FailureAddrRec, b: FailureAddrRec) -> bool {
 }
 
 /// Sorts [recs] by `(dynamic_keypath, static_node_addr)` ascending.
+///
+/// ## Params
+/// - [va]: [ValArena].
+/// - [recs]: Array of [FailureAddrRec].
+/// - [dummy_d]: `Digest`.
+///
+/// ## Returns
+/// Array of [FailureAddrRec] values.
 sort_failure_addr_recs(va: ValArena, recs: [FailureAddrRec], dummy_d: Digest) -> [FailureAddrRec] {
   n = recs.len;
   if n <= 1 { recs } else {
@@ -235,6 +302,13 @@ sort_failure_addr_recs(va: ValArena, recs: [FailureAddrRec], dummy_d: Digest) ->
 }
 
 /// Sorts and deduplicates [recs] by `(keypath, atom.raw)` ascending.
+///
+/// ## Params
+/// - [va]: [ValArena].
+/// - [recs]: Array of [FailureKeyRec].
+///
+/// ## Returns
+/// Array of [FailureKeyRec] values.
 sort_dedup_failure_key_recs(va: ValArena, recs: [FailureKeyRec]) -> [FailureKeyRec] {
   n = recs.len;
   if n <= 1 { recs } else {

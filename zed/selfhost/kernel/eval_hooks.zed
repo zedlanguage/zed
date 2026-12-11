@@ -33,36 +33,80 @@ import kernel.value_types.{FamilyEntry, FamilyId, TermId, ValId};
 import num.int.{Int};
 
 /// Fallible session result carrying an [EvalOutcome].
+///
+/// ## Variants
+/// - [#ok]: Carries `s: EvalSession, out: EvalOutcome`.
+/// - [#err]: Carries `err: KernelError`.
 type EvalOutcomeRes = #ok(s: EvalSession, out: EvalOutcome) | #err(err: KernelError);
 
 /// Fallible session result carrying a finalized [ValId].
+///
+/// ## Variants
+/// - [#ok]: Carries `s: EvalSession, val: ValId`.
+/// - [#err]: Carries `err: KernelError`.
 type EvalValRes = #ok(s: EvalSession, val: ValId) | #err(err: KernelError);
 
 /// Fallible session result carrying a [StepTarget] and updated [Frame] stack.
+///
+/// ## Variants
+/// - [#ok]: Carries `s: EvalSession, target: StepTarget, frames: [Frame]`.
+/// - [#err]: Carries `err: KernelError`.
 type StepTargetRes = #ok(s: EvalSession, target: StepTarget, frames: [Frame]) | #err(err: KernelError);
 
 /// Fallible session result carrying a [FrameResult] and updated [Frame] stack.
+///
+/// ## Variants
+/// - [#ok]: Carries `s: EvalSession, res: FrameResult, frames: [Frame]`.
+/// - [#err]: Carries `err: KernelError`.
 type FrameStepRes = #ok(s: EvalSession, res: FrameResult, frames: [Frame]) | #err(err: KernelError);
 
 /// Break-propagating session result carrying a [ValId].
+///
+/// ## Variants
+/// - [#ok]: Carries `s: EvalSession, val: ValId`.
+/// - [#brk]: Carries `s: EvalSession, brk: EvalBreak`.
 type EvalBreakValRes = #ok(s: EvalSession, val: ValId) | #brk(s: EvalSession, brk: EvalBreak);
 
 /// Break-propagating session result carrying a `bool`.
+///
+/// ## Variants
+/// - [#ok]: Carries `s: EvalSession, flag: bool`.
+/// - [#brk]: Carries `s: EvalSession, brk: EvalBreak`.
 type EvalBreakBoolRes = #ok(s: EvalSession, flag: bool) | #brk(s: EvalSession, brk: EvalBreak);
 
 /// Break-propagating session result carrying unit.
+///
+/// ## Variants
+/// - [#ok]: Carries `s: EvalSession`.
+/// - [#brk]: Carries `s: EvalSession, brk: EvalBreak`.
 type EvalBreakUnitRes = #ok(s: EvalSession) | #brk(s: EvalSession, brk: EvalBreak);
 
 /// Break-propagating session result carrying an [OptVal].
+///
+/// ## Variants
+/// - [#ok]: Carries `s: EvalSession, val: OptVal`.
+/// - [#brk]: Carries `s: EvalSession, brk: EvalBreak`.
 type EvalBreakOptValRes = #ok(s: EvalSession, val: OptVal) | #brk(s: EvalSession, brk: EvalBreak);
 
 /// Break-propagating session result carrying an exact `Int`.
+///
+/// ## Variants
+/// - [#ok]: Carries `s: EvalSession, num: Int`.
+/// - [#brk]: Carries `s: EvalSession, brk: EvalBreak`.
 type EvalBreakIntRes = #ok(s: EvalSession, num: Int) | #brk(s: EvalSession, brk: EvalBreak);
 
 /// Break-propagating session result carrying a [StreamCursor].
+///
+/// ## Variants
+/// - [#ok]: Carries `s: EvalSession, cursor: StreamCursor`.
+/// - [#brk]: Carries `s: EvalSession, brk: EvalBreak`.
 type EvalBreakCursorRes = #ok(s: EvalSession, cursor: StreamCursor) | #brk(s: EvalSession, brk: EvalBreak);
 
 /// Break-propagating session result carrying one optional `(key, value)` cursor entry.
+///
+/// ## Variants
+/// - [#ok]: Carries `s: EvalSession, cursor: StreamCursor, has_item: bool, key: ValId, val: ValId,`.
+/// - [#brk]: Carries `s: EvalSession, brk: EvalBreak`.
 type EvalBreakCursorItemRes = #ok(
   s: EvalSession,
   cursor: StreamCursor,
@@ -73,20 +117,60 @@ type EvalBreakCursorItemRes = #ok(
   | #brk(s: EvalSession, brk: EvalBreak);
 
 /// Break-propagating session result carrying a materialized `[FamilyEntry]` map.
+///
+/// ## Variants
+/// - [#ok]: Carries `s: EvalSession, entries: [FamilyEntry]`.
+/// - [#brk]: Carries `s: EvalSession, brk: EvalBreak`.
 type EvalBreakMapRes = #ok(s: EvalSession, entries: [FamilyEntry]) | #brk(s: EvalSession, brk: EvalBreak);
 
 /// Break-propagating session result carrying a [FrameResult] and updated [Frame] stack.
+///
+/// ## Variants
+/// - [#ok]: Carries `s: EvalSession, res: FrameResult, frames: [Frame]`.
+/// - [#brk]: Carries `s: EvalSession, brk: EvalBreak, frames: [Frame]`.
 type EvalBreakFrameRes = #ok(s: EvalSession, res: FrameResult, frames: [Frame])
   | #brk(s: EvalSession, brk: EvalBreak, frames: [Frame]);
 
 /// Break-propagating session result carrying an [EvalOutcome].
+///
+/// ## Variants
+/// - [#ok]: Carries `s: EvalSession, out: EvalOutcome`.
+/// - [#brk]: Carries `s: EvalSession, brk: EvalBreak`.
 type EvalBreakOutcomeRes = #ok(s: EvalSession, out: EvalOutcome) | #brk(s: EvalSession, brk: EvalBreak);
 
 /// Break-propagating session result carrying a definedness-`fix` [AttemptResult].
+///
+/// ## Variants
+/// - [#ok]: Carries `s: EvalSession, res: AttemptResult`.
+/// - [#brk]: Carries `s: EvalSession, brk: EvalBreak`.
 type EvalBreakAttemptRes = #ok(s: EvalSession, res: AttemptResult) | #brk(s: EvalSession, brk: EvalBreak);
 
 /// Record of evaluator, family, stream, fixpoint, and generator hooks resolving mutual module calls in `O(1)`
 /// without import cycles.
+///
+/// ## Fields
+/// - [eval_term_internal]: `(EvalSession, EvalHooks, TermId) -> EvalOutcomeRes` field.
+/// - [demand_lookup]: `(EvalSession, EvalHooks, FamilyId, ValId) -> EvalBreakValRes` field.
+/// - [family_contains_key]: `(EvalSession, EvalHooks, FamilyId, ValId) -> EvalBreakBoolRes` field.
+/// - [open_cursor]: `(EvalSession, EvalHooks, FamilyId) -> EvalBreakCursorRes` field.
+/// - [next_cursor_item]: `(EvalSession, EvalHooks, StreamCursor) -> EvalBreakCursorItemRes` field.
+/// - [materialize_family_id]: `(EvalSession, EvalHooks, FamilyId) -> EvalBreakMapRes` field.
+/// - [materialize_value_with_mode]: `(EvalSession, EvalHooks, ValId, bool) -> EvalBreakValRes` field.
+/// - [ensure_reindex_materialized]: `(EvalSession, EvalHooks, FamilyId) -> EvalBreakUnitRes` field.
+/// - [ensure_gen_frame]: `(EvalSession, EvalHooks, FamilyId, int) -> EvalBreakOptValRes` field.
+/// - [resolve_definedness_key]: `(EvalSession, EvalHooks, FamilyId, ValId) -> EvalBreakValRes` field.
+/// - [materialize_definedness_fix]: `(EvalSession, EvalHooks, FamilyId) -> EvalBreakMapRes` field.
+/// - [attempt_definedness_key]:
+///   `(EvalSession, EvalHooks, FamilyId, DefinednessSpec, ValId) -> EvalBreakAttemptRes` field.
+/// - [eval_prim_coll_r3]: `(EvalSession, EvalHooks, Prim, [ValId]) -> EvalOutcomeRes` field.
+/// - [eval_family_prim]: `(EvalSession, EvalHooks, Prim, [ValId]) -> EvalOutcomeRes` field.
+/// - [count_family_domain]: `(EvalSession, EvalHooks, FamilyId) -> EvalBreakIntRes` field.
+/// - [last_family_value]: `(EvalSession, EvalHooks, FamilyId) -> EvalBreakValRes` field.
+/// - [eval_fold_prim]: Hook dispatching primitive-operator folds (`EvalBreakValRes`).
+/// - [start_fold_closure]: Hook launching closure-based folds on the trampoline (`EvalBreakFrameRes`).
+/// - [start_lattice_fix]:
+///   `(EvalSession, EvalHooks, SymId, ValId, TermId, ValId, [Frame]) -> EvalBreakFrameRes` field.
+/// - [step_apply_generator_frame]: `(EvalSession, EvalHooks, Frame, ValId, [Frame]) -> FrameStepRes` field.
 struct EvalHooks {
   eval_term_internal: (EvalSession, EvalHooks, TermId) -> EvalOutcomeRes,
   demand_lookup: (EvalSession, EvalHooks, FamilyId, ValId) -> EvalBreakValRes,
@@ -131,72 +215,175 @@ struct EvalHooks {
 }
 
 /// Calls `h.eval_term_internal`.
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [h]: [EvalHooks].
+/// - [tid]: [TermId].
+///
+/// ## Returns
+/// [EvalOutcomeRes] result.
 call_eval_term_internal(s: EvalSession, h: EvalHooks, tid: TermId) -> EvalOutcomeRes {
   f = h.eval_term_internal;
   f(s, h, tid)
 }
 
 /// Calls `h.demand_lookup`.
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [h]: [EvalHooks].
+/// - [fid]: [FamilyId].
+/// - [key]: [ValId].
+///
+/// ## Returns
+/// [EvalBreakValRes] result.
 call_demand_lookup(s: EvalSession, h: EvalHooks, fid: FamilyId, key: ValId) -> EvalBreakValRes {
   f = h.demand_lookup;
   f(s, h, fid, key)
 }
 
 /// Calls `h.family_contains_key`.
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [h]: [EvalHooks].
+/// - [fid]: [FamilyId].
+/// - [key]: [ValId].
+///
+/// ## Returns
+/// [EvalBreakBoolRes] result.
 call_family_contains_key(s: EvalSession, h: EvalHooks, fid: FamilyId, key: ValId) -> EvalBreakBoolRes {
   f = h.family_contains_key;
   f(s, h, fid, key)
 }
 
 /// Calls `h.open_cursor`.
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [h]: [EvalHooks].
+/// - [fid]: [FamilyId].
+///
+/// ## Returns
+/// [EvalBreakCursorRes] result.
 call_open_cursor(s: EvalSession, h: EvalHooks, fid: FamilyId) -> EvalBreakCursorRes {
   f = h.open_cursor;
   f(s, h, fid)
 }
 
 /// Calls `h.next_cursor_item`.
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [h]: [EvalHooks].
+/// - [cur]: [StreamCursor].
+///
+/// ## Returns
+/// [EvalBreakCursorItemRes] result.
 call_next_cursor_item(s: EvalSession, h: EvalHooks, cur: StreamCursor) -> EvalBreakCursorItemRes {
   f = h.next_cursor_item;
   f(s, h, cur)
 }
 
 /// Calls `h.materialize_family_id`.
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [h]: [EvalHooks].
+/// - [fid]: [FamilyId].
+///
+/// ## Returns
+/// [EvalBreakMapRes] result.
 call_materialize_family_id(s: EvalSession, h: EvalHooks, fid: FamilyId) -> EvalBreakMapRes {
   f = h.materialize_family_id;
   f(s, h, fid)
 }
 
 /// Calls `h.materialize_value_with_mode`.
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [h]: [EvalHooks].
+/// - [val]: [ValId].
+/// - [keep_ub]: `bool`.
+///
+/// ## Returns
+/// [EvalBreakValRes] result.
 call_materialize_value_with_mode(s: EvalSession, h: EvalHooks, val: ValId, keep_ub: bool) -> EvalBreakValRes {
   f = h.materialize_value_with_mode;
   f(s, h, val, keep_ub)
 }
 
 /// Calls `h.ensure_reindex_materialized`.
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [h]: [EvalHooks].
+/// - [fid]: [FamilyId].
+///
+/// ## Returns
+/// [EvalBreakUnitRes] result.
 call_ensure_reindex_materialized(s: EvalSession, h: EvalHooks, fid: FamilyId) -> EvalBreakUnitRes {
   f = h.ensure_reindex_materialized;
   f(s, h, fid)
 }
 
 /// Calls `h.ensure_gen_frame`.
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [h]: [EvalHooks].
+/// - [fid]: [FamilyId].
+/// - [idx]: `int`.
+///
+/// ## Returns
+/// [EvalBreakOptValRes] result.
 call_ensure_gen_frame(s: EvalSession, h: EvalHooks, fid: FamilyId, idx: int) -> EvalBreakOptValRes {
   f = h.ensure_gen_frame;
   f(s, h, fid, idx)
 }
 
 /// Calls `h.resolve_definedness_key`.
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [h]: [EvalHooks].
+/// - [fid]: [FamilyId].
+/// - [key]: [ValId].
+///
+/// ## Returns
+/// [EvalBreakValRes] result.
 call_resolve_definedness_key(s: EvalSession, h: EvalHooks, fid: FamilyId, key: ValId) -> EvalBreakValRes {
   f = h.resolve_definedness_key;
   f(s, h, fid, key)
 }
 
 /// Calls `h.materialize_definedness_fix`.
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [h]: [EvalHooks].
+/// - [fid]: [FamilyId].
+///
+/// ## Returns
+/// [EvalBreakMapRes] result.
 call_materialize_definedness_fix(s: EvalSession, h: EvalHooks, fid: FamilyId) -> EvalBreakMapRes {
   f = h.materialize_definedness_fix;
   f(s, h, fid)
 }
 
 /// Calls `h.attempt_definedness_key`.
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [h]: [EvalHooks].
+/// - [fid]: [FamilyId].
+/// - [spec]: [DefinednessSpec].
+/// - [key]: [ValId].
+///
+/// ## Returns
+/// [EvalBreakAttemptRes] result.
 call_attempt_definedness_key(
   s: EvalSession,
   h: EvalHooks,
@@ -209,6 +396,15 @@ call_attempt_definedness_key(
 }
 
 /// Calls `h.eval_prim_coll_r3`.
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [h]: [EvalHooks].
+/// - [prim]: [Prim].
+/// - [args]: Array of [ValId].
+///
+/// ## Returns
+/// [EvalOutcomeRes] result.
 call_eval_prim_coll_r3(s: EvalSession, h: EvalHooks, prim: Prim, args: [ValId]) -> EvalOutcomeRes {
   f = h.eval_prim_coll_r3;
   f(s, h, prim, args)

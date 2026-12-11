@@ -3,6 +3,8 @@
 //!
 //! Mirrors `crates/zed-kernel/src/coll_prims.rs` 1-to-1, delegating map/set helpers to
 //! `kernel.coll_map_prims` and connected components to `kernel.remap_classes`.
+//!
+//! Mirrors: crates/zed-kernel/src/coll_prims.rs
 
 import kernel.coll_bytes_prims.{eval_bytes_prim, eval_range_prim};
 
@@ -41,6 +43,15 @@ import kernel.value_types.{ValArena, ValId, val_atom, val_get, val_is_atom};
 import num.int.convert.{int_to_i64};
 
 /// Evaluates `Prim::Classes(mode)` over [CollStore].
+///
+/// ## Params
+/// - [store]: [CollStore].
+/// - [mode]: [ClassesMode].
+/// - [args]: Array of [ValId].
+/// - [interner]: [OptInterner].
+///
+/// ## Returns
+/// [CollRes] result.
 eval_classes(store: CollStore, mode: ClassesMode, args: [ValId], interner: OptInterner) -> CollRes {
   prim: Prim = #classes(mode);
   if args.len != 1 { #err(#typeMismatch(prim)) } else {
@@ -55,6 +66,15 @@ eval_classes(store: CollStore, mode: ClassesMode, args: [ValId], interner: OptIn
 }
 
 /// Evaluates `Prim::CodecApply(op, param, val)` using an explicit codec callback [codec_eval].
+///
+/// ## Params
+/// - [store]: [CollStore].
+/// - [args]: Array of [ValId].
+/// - [atoms]: [BuiltinAtoms].
+/// - [codec_eval]: `(ValArena, int, int, ValId, BuiltinAtoms) -> ValRes`.
+///
+/// ## Returns
+/// [CollRes] result.
 eval_codec_apply(
   store: CollStore,
   args: [ValId],
@@ -93,6 +113,14 @@ eval_codec_apply(
 };
 
 /// Expands `IntervalSetMake` arguments (unpacking a single `Tuple` or `PVec` operand).
+///
+/// ## Params
+/// - [store]: [CollStore].
+/// - [args]: Array of [ValId].
+/// - [atoms]: [BuiltinAtoms].
+///
+/// ## Returns
+/// [CollRes] result.
 eval_interval_set_make_store(store: CollStore, args: [ValId], atoms: BuiltinAtoms) -> CollRes {
   items: [ValId] = if args.len == 1 {
     a0 = args[0] else #outOfBounds -> ValId(raw: 0);
@@ -109,6 +137,16 @@ eval_interval_set_make_store(store: CollStore, args: [ValId], atoms: BuiltinAtom
 }
 
 /// Top-level collection primitive dispatcher over [CollStore] (`coll_prims.rs::eval_coll_prim`).
+///
+/// ## Params
+/// - [store]: [CollStore].
+/// - [prim]: [Prim].
+/// - [args]: Array of [ValId].
+/// - [atoms]: [BuiltinAtoms].
+/// - [interner]: [OptInterner].
+///
+/// ## Returns
+/// [CollRes] result.
 eval_coll_prim(
   store: CollStore,
   prim: Prim,

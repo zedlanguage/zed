@@ -31,6 +31,13 @@ import kernel.value_types.{FamilyEntry, ValId, val_arena_new, val_get, val_i64};
 import num.int.convert.{int_to_i64};
 
 /// Probes persistent AVL `PMapArena` insert, update, remove, rank, and snapshot persistence.
+///
+/// ## Params
+/// - [keys]: `[int]`.
+/// - [rem]: `[int]`.
+///
+/// ## Returns
+/// `[int]` result.
 probe_pmap_ops(keys: [int], rem: [int]) -> [int] {
   st = loop i {
     initial .va = val_arena_new();
@@ -77,6 +84,14 @@ probe_pmap_ops(keys: [int], rem: [int]) -> [int] {
 }
 
 /// Probes persistent chunk-tree `PSeqArena` across `PVec` and `PBytes` chunk boundaries.
+///
+/// ## Params
+/// - [n]: `int`.
+/// - [lo]: `int`.
+/// - [hi]: `int`.
+///
+/// ## Returns
+/// `[int]` result.
 probe_pseq_ops(n: int, lo: int, hi: int) -> [int] {
   xs = loop i {
     initial .out: [int] = [];

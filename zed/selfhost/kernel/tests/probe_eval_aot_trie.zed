@@ -7,6 +7,12 @@ import kernel.value_types.{val_arena_new, val_i64};
 
 /// Probes `family_trie` (`val_cache_key`) key separation and determinism under 4-way `< 1 MB` AOT parity
 /// (`probe_fw_trie`).
+///
+/// ## Params
+/// - [n]: `int`.
+///
+/// ## Returns
+/// `[int]` result.
 probe_fw_trie(n: int) -> [int] {
   (va0, k0) = val_i64(val_arena_new(), n);
   (va1, k1) = val_i64(va0, n + 1);

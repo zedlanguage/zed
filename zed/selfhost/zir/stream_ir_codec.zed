@@ -30,7 +30,7 @@ import zir.stream_ir_codec_ops.{read_effect, read_order, write_effect, write_ord
 
 import zir.stream_ir_validate.{validate_stream_plan};
 
-import zir.arr.{get_int};
+import zir.arr.{concat_ints, get_int};
 
 /// Magic bytes (`"ZSTP"` = `[90, 83, 84, 80]`) identifying a canonical [StreamPlan](stream_ir.zed) binary
 /// payload.
@@ -146,7 +146,7 @@ local read_stages(r0: BinReader, stage_count: int) -> #ok((BinReader, [StreamSta
     initial r = r0;
     initial acc: [StreamStage] = [];
     initial err: #none | #some(CodecError) = #none;
-    while i < stage_count && match err { #none -> true, _ -> false };
+    while i < stage_count && match err { #none -> true, #some(_) -> false };
     match read_one_stage(r) {
       #err(e) -> {
         err' = #some(e);
@@ -174,7 +174,7 @@ local read_outputs(r0: BinReader, out_count: int) -> #ok((BinReader, [StreamStag
     initial r = r0;
     initial acc: [StreamStageId] = [];
     initial err: #none | #some(CodecError) = #none;
-    while i < out_count && match err { #none -> true, _ -> false };
+    while i < out_count && match err { #none -> true, #some(_) -> false };
     match bin_reader_read_u32(r) {
       #err(e) -> {
         err' = #some(e);
@@ -248,7 +248,7 @@ decode_stream_plan(bytes: [int]) -> #ok(StreamPlan) | #err(CodecError) {
 /// Extended byte buffer (`u32_le(raw.len) || encode_stream_plan(plan)`).
 write_stream_plan(out: [int], plan: StreamPlan) -> [int] {
   raw = encode_stream_plan(plan);
-  write_len(out, raw.len).concat(raw)
+  concat_ints(write_len(out, raw.len), raw)
 }
 
 /// Reads one length-prefixed [StreamPlan](stream_ir.zed) from [r] and validates it fail-closed.
@@ -302,7 +302,7 @@ read_stream_plans(r: BinReader) -> #ok((BinReader, [StreamPlan]))
       initial cur_r = r1;
       initial acc: [StreamPlan] = [];
       initial err: #none | #some(CodecError) = #none;
-      while i < count && match err { #none -> true, _ -> false };
+      while i < count && match err { #none -> true, #some(_) -> false };
       match read_stream_plan(cur_r) {
         #err(e) -> {
           err' = #some(e);

@@ -3,6 +3,8 @@
 //!
 //! Mirrors the core half of `crates/zed-kernel/src/port.rs` 1-to-1; push/commit/transaction operations live
 //! in `kernel.port_tx`.
+//!
+//! Mirrors: crates/zed-kernel/src/port.rs
 
 import intern.interner.{StringInterner, SymId};
 
@@ -35,24 +37,50 @@ import kernel.value_types.{Commutes, FamilyEntry, PureRegionCtx, ValArena, ValId
 import num.error.{ord_is_gt};
 
 /// A single committed entry written to an output port (`port.rs::PortEntry`).
+///
+/// ## Fields
+/// - [keypath]: Array of [ValId] field.
+/// - [key]: [OptVal] field.
+/// - [value]: [ValId] field.
 struct PortEntry { keypath: [ValId], key: OptVal, value: ValId }
 
 /// An uncommitted port push buffered during a speculative `fix` attempt (`port.rs::BufferedPush`).
+///
+/// ## Fields
+/// - [port]: `SymId` field.
+/// - [keypath]: Array of [ValId] field.
+/// - [key]: [OptVal] field.
+/// - [value]: [ValId] field.
 struct BufferedPush { port: SymId, keypath: [ValId], key: OptVal, value: ValId }
 
 /// Opaque transaction checkpoint returned by `ports_begin_tx` (`port.rs::PortTxMark`).
+///
+/// ## Fields
+/// - [depth]: `int` field.
 struct PortTxMark { depth: int }
 
 /// Monomorphic optional [Commutes] lookup result.
+///
+/// ## Fields
+/// - [valid]: `bool` field.
+/// - [commutes]: [Commutes] field.
 struct OptCommutes { valid: bool, commutes: Commutes }
 
 /// Monomorphic optional remaining capacity (`valid == false` means unbounded or unknown).
+///
+/// ## Fields
+/// - [valid]: `bool` field.
+/// - [cap]: `int` field.
 struct OptCap { valid: bool, cap: int }
 
 /// Amortized `O(1)` FIFO queue of [ValId]s for scripted reads and acks.
+///
+/// ## Fields
+/// - [items]: Array of [ValId] field.
+/// - [head]: `int` field.
 struct ValQueue { items: [ValId], head: int }
 
-/// Per-output-port state including capacity, committed entries, and `#distinctKeys` written set.
+/// Per-output-port state including capacity, committed entries, and [#distinctKeys] written set.
 struct OutputPortState {
   commutes: Commutes,
   is_log: bool,
@@ -77,6 +105,10 @@ struct MemoryPorts {
 }
 
 /// Fallible port operation result returning updated `(va, ports, val)`.
+///
+/// ## Variants
+/// - [#ok]: Carries `va: ValArena, ports: MemoryPorts, val: ValId`.
+/// - [#err]: Carries `err: KernelError`.
 type PortsValRes = #ok(va: ValArena, ports: MemoryPorts, val: ValId) | #err(err: KernelError);
 
 /// Fallible port commit result returning updated `(va, ports)`.
@@ -192,7 +224,7 @@ ports_add_lookup(
   )
 }
 
-/// Registers an `#interchangeable` deterministic keypath-derived input port (`add_interchangeable`).
+/// Registers an [#interchangeable] deterministic keypath-derived input port (`add_interchangeable`).
 ports_add_interchangeable(ports: MemoryPorts, port: SymId, seed: int) -> MemoryPorts = MemoryPorts(
   pmaps: ports.pmaps,
   commutes_map: ports.commutes_map.set(port.raw, #interchangeable),
@@ -413,7 +445,7 @@ ports_read(
   keypath: [ValId],
 ) -> PortsValRes = ports_read_with_interner(ports, va, port, keypath, opt_interner_none());
 
-/// Looks up [key] in lookup or `#interchangeable` port with optional [interner].
+/// Looks up [key] in lookup or [#interchangeable] port with optional [interner].
 ports_lookup_with_interner(
   ports: MemoryPorts,
   va: ValArena,
@@ -437,7 +469,7 @@ ports_lookup_with_interner(
   }
 } else { #err(#unknownPort(port)) };
 
-/// Default synchronous port/store/policy call returning `#ioError` (`PortHost::sync`).
+/// Default synchronous port/store/policy call returning [#ioError] (`PortHost::sync`).
 ports_sync(
   ports: MemoryPorts,
   va: ValArena,

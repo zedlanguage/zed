@@ -45,6 +45,14 @@ import span.types.{Span};
 import zir.ir_ids.{RegionId, ValueId};
 
 /// Applies [finish] to the lowered outputs [vals] of a region.
+///
+/// ## Params
+/// - [rw]: [Rewriter].
+/// - [finish]: [RegionFinish].
+/// - [vals]: Array of [ValueId].
+///
+/// ## Returns
+/// [Rewriter].
 rewriter_apply_region_finish(rw: Rewriter, finish: RegionFinish, vals: [ValueId]) -> Rewriter = match finish {
   #setResults(dst_region) -> rewriter_set_region_results(rw, dst_region, vals),
   #setElseBodyResults(dst_region, wrap_exit, span) -> {
@@ -75,6 +83,18 @@ rewriter_apply_region_finish(rw: Rewriter, finish: RegionFinish, vals: [ValueId]
 /// Splits the entry values [enter_vals] of host group [group_id] into direct values, the optional state tag,
 /// and slot values, then lowers the entry as a single inlined member, a join `Gamma`, a `Theta` loop, or a
 /// guarded loop entry.
+///
+/// ## Params
+/// - [rw]: [Rewriter].
+/// - [group_id]: `int`.
+/// - [dst_region]: [RegionId].
+/// - [outer_exit]: [ExitId].
+/// - [enter_vals]: Array of [ValueId].
+/// - [span]: `Span`.
+/// - [next]: [RegionFinish].
+///
+/// ## Returns
+/// [Rewriter].
 local rewriter_dispatch_host_group(
   rw: Rewriter,
   group_id: int,
@@ -137,6 +157,13 @@ local rewriter_dispatch_host_group(
 }
 
 /// Returns unnamed param specs for [direct_facts] followed by [slot_facts].
+///
+/// ## Params
+/// - [direct_facts]: Array of [EdgeFact].
+/// - [slot_facts]: Array of [EdgeFact].
+///
+/// ## Returns
+/// Returns Array of [ParamSpec].
 local unnamed_specs(direct_facts: [EdgeFact], slot_facts: [EdgeFact]) -> [ParamSpec] {
   def_ef: EdgeFact = edge_fact_unknown();
   head = loop i {
@@ -153,6 +180,20 @@ local unnamed_specs(direct_facts: [EdgeFact], slot_facts: [EdgeFact]) -> [ParamS
 
 /// Emits the join dispatch `Gamma` selecting a group member by [tag_val]: an optional direct branch first,
 /// then one branch per member whose body inlines that member.
+///
+/// ## Params
+/// - [rw]: [Rewriter].
+/// - [group_id]: `int`.
+/// - [dst_region]: [RegionId].
+/// - [outer_exit]: [ExitId].
+/// - [tag_val]: [ValueId].
+/// - [direct_vals]: Array of [ValueId].
+/// - [slot_vals]: Array of [ValueId].
+/// - [span]: `Span`.
+/// - [next]: [RegionFinish].
+///
+/// ## Returns
+/// [Rewriter].
 local rewriter_emit_join_dispatch_gamma(
   rw: Rewriter,
   group_id: int,

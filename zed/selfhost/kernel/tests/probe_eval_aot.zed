@@ -38,6 +38,12 @@ import kernel.value_types.{
 
 /// Probes `eval_types`, `eval_fuel` (`tail_reaches_restore_env`, `dummy_fuel_scope`), and `eval_frames`
 /// (`seq_term_len_and_item`) under 4-way `< 1 MB` AOT parity (`probe_fw_eval_frames_fuel`).
+///
+/// ## Params
+/// - [n]: `int`.
+///
+/// ## Returns
+/// `[int]` result.
 probe_fw_eval_frames_fuel(n: int) -> [int] {
   cfg = eval_config_default();
   ft0 = func_fuel_table_new();
@@ -72,6 +78,12 @@ probe_fw_eval_frames_fuel(n: int) -> [int] {
 
 /// Probes `fix_tx` (`is_fix_pending`, `value_contains_fix_pending`, `restore_env_binding`) and `family` arena
 /// defaults under 4-way `< 1 MB` AOT parity (`probe_fw_fix_tx_pending`).
+///
+/// ## Params
+/// - [n]: `int`.
+///
+/// ## Returns
+/// `[int]` result.
 probe_fw_fix_tx_pending(n: int) -> [int] {
   (va0, vn) = val_i64(val_arena_new(), n);
   (va1, pa) = val_atom(va0, SymId(raw: FIX_PENDING_SYM_RAW));

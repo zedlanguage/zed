@@ -306,7 +306,7 @@ local run_tarjan(
     initial sc = sc_init;
     initial wl = wl0;
     initial err: #none | #some(StreamIrError) = #none;
-    while sc.dfs_nodes.len > 0 && match err { #none -> true, _ -> false };
+    while sc.dfs_nodes.len > 0 && match err { #none -> true, #some(_) -> false };
     top = sc.dfs_nodes.len - 1;
     u = get_int(sc.dfs_nodes, top, 0);
     edge_idx = get_int(sc.dfs_edges, top, 0);
@@ -391,7 +391,7 @@ local peel_level(
     initial sc = sc1;
     initial wl = wl0;
     initial err: #none | #some(StreamIrError) = #none;
-    while i < nodes.len && match err { #none -> true, _ -> false };
+    while i < nodes.len && match err { #none -> true, #some(_) -> false };
     start = get_int(nodes, i, 0);
     if get_int(sc.visit_epoch, start, 0) != ep {
       match run_tarjan(sc, stages, g, start, ep, min_depth, wl) {
@@ -433,7 +433,7 @@ validate_stream_cycles(plan: StreamPlan, has_back_edge: bool) -> #ok | #err(Stre
       initial sc = tarjan_scratch_new(n);
       initial wl: [[int]] = [all_nodes];
       initial err: #none | #some(StreamIrError) = #none;
-      while wl.len > 0 && match err { #none -> true, _ -> false };
+      while wl.len > 0 && match err { #none -> true, #some(_) -> false };
       (wl_rest, nodes): ([[int]], [int]) = match wl.pop() {
         #empty -> (empty_int_lists(), empty_ints()),
         p -> p,

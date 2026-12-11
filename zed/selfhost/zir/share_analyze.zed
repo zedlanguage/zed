@@ -284,12 +284,13 @@ local wire_node(
 /// Per-value shared flags at the least fixpoint.
 local solve_monotone(s: ShareSolver) -> [bool] {
   g = digraph_builder_build(s.gb);
+  empty_i: [int] = [];
   (fin, _wl) = loop it {
     initial shared = s.shared;
     initial wl = s.worklist;
     while wl.len > 0;
-    // Pop from the end, as `Vec::pop` does.
-    (rest, u) = wl.pop() else #empty -> (wl, -1);
+    // Pop from the end, as `Vec::pop` does (empty fallback keeps `wl` at `RC=1`).
+    (rest, u) = wl.pop() else #empty -> (empty_i, -1);
     succs = digraph_successors(g, node_id(u));
     (shared', wl') = loop k {
       initial sh = shared;

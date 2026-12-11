@@ -3,6 +3,8 @@
 //!
 //! Extracted from `crates/zed-kernel/src/fix.rs` to keep every module under 500 LOC and every function under
 //! 80 LOC.
+//!
+//! Mirrors: crates/zed-kernel/src/fix.rs
 
 import hash.util.{SplitMix64, splitmix64_new};
 
@@ -30,16 +32,37 @@ import kernel.port.{BufferedPush};
 import kernel.value_types.{FamilyId, ValId};
 
 /// Result of running one definedness `fix` schedule over a demanded cone.
+///
+/// ## Variants
+/// - [#ok]: Carries `s: EvalSession, batches: [CommittedPortBatch]`.
+/// - [#brk]: Carries `s: EvalSession, brk: EvalBreak`.
 type ConeRunRes = #ok(s: EvalSession, batches: [CommittedPortBatch]) | #brk(s: EvalSession, brk: EvalBreak);
 
 /// Pending definition buffered during one synchronous Jacobi round.
+///
+/// ## Fields
+/// - [key]: [ValId] field.
+/// - [val]: [ValId] field.
+/// - [pushes]: Array of [BufferedPush] field.
 struct RoundDef { key: ValId, val: ValId, pushes: [BufferedPush] }
 
 /// Result of evaluating all keys in one synchronous Jacobi round.
+///
+/// ## Variants
+/// - [#ok]: Carries `s: EvalSession, wg: WaiterGraph, next_rdy: [ValId], defs: [RoundDef]`.
+/// - [#brk]: Carries `s: EvalSession, brk: EvalBreak`.
 type RoundEvalRes = #ok(s: EvalSession, wg: WaiterGraph, next_rdy: [ValId], defs: [RoundDef])
   | #brk(s: EvalSession, brk: EvalBreak);
 
 /// Loop state for [step_definedness_round].
+///
+/// ## Fields
+/// - [s]: [EvalSession] field.
+/// - [wg]: [WaiterGraph] field.
+/// - [nrdy]: Array of [ValId] field.
+/// - [defs]: Array of [RoundDef] field.
+/// - [has_brk]: `bool` field.
+/// - [brk_v]: [EvalBreak] field.
 local struct RoundInnerSt {
   s: EvalSession,
   wg: WaiterGraph,
@@ -50,6 +73,16 @@ local struct RoundInnerSt {
 }
 
 /// Steps [step_definedness_round] once for key [key].
+///
+/// ## Params
+/// - [st]: [RoundInnerSt].
+/// - [h]: [EvalHooks].
+/// - [fix_id]: [FamilyId].
+/// - [spec]: [DefinednessSpec].
+/// - [key]: [ValId].
+///
+/// ## Returns
+/// [RoundInnerSt] result.
 local step_round_key(
   st: RoundInnerSt,
   h: EvalHooks,
@@ -72,6 +105,17 @@ local step_round_key(
 };
 
 /// Evaluates all keys in [cur_round] before committing any of them (`step_definedness_round`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [h]: [EvalHooks].
+/// - [fix_id]: [FamilyId].
+/// - [spec]: [DefinednessSpec].
+/// - [wg_in]: [WaiterGraph].
+/// - [cur_round]: Array of [ValId].
+///
+/// ## Returns
+/// [RoundEvalRes] result.
 local step_definedness_round(
   s: EvalSession,
   h: EvalHooks,
@@ -96,6 +140,14 @@ local step_definedness_round(
 }
 
 /// Loop state for [run_definedness_rounds].
+///
+/// ## Fields
+/// - [s]: [EvalSession] field.
+/// - [batches]: Array of [CommittedPortBatch] field.
+/// - [wg]: [WaiterGraph] field.
+/// - [ready]: Array of [ValId] field.
+/// - [has_brk]: `bool` field.
+/// - [brk_v]: [EvalBreak] field.
 local struct RoundsLoopSt {
   s: EvalSession,
   batches: [CommittedPortBatch],
@@ -106,6 +158,14 @@ local struct RoundsLoopSt {
 }
 
 /// Commits one [RoundDef] into [st].
+///
+/// ## Params
+/// - [st]: [RoundsLoopSt].
+/// - [fix_id]: [FamilyId].
+/// - [rd]: [RoundDef].
+///
+/// ## Returns
+/// [RoundsLoopSt] result.
 local commit_round_def(st: RoundsLoopSt, fix_id: FamilyId, rd: RoundDef) -> RoundsLoopSt {
   s3 = session_insert_defined_entry(st.s, fix_id, rd.key, rd.val);
   bs3 = if rd.pushes.len > 0 || s3.provenance.active {
@@ -116,6 +176,15 @@ local commit_round_def(st: RoundsLoopSt, fix_id: FamilyId, rd: RoundDef) -> Roun
 }
 
 /// Steps [run_definedness_rounds] once per wave.
+///
+/// ## Params
+/// - [st]: [RoundsLoopSt].
+/// - [h]: [EvalHooks].
+/// - [fix_id]: [FamilyId].
+/// - [spec]: [DefinednessSpec].
+///
+/// ## Returns
+/// [RoundsLoopSt] result.
 local step_rounds_wave(
   st: RoundsLoopSt,
   h: EvalHooks,
@@ -135,6 +204,16 @@ local step_rounds_wave(
 }
 
 /// Evaluates the demanded cone under `FixSchedule::Rounds` (`run_definedness_rounds`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [h]: [EvalHooks].
+/// - [fix_id]: [FamilyId].
+/// - [spec]: [DefinednessSpec].
+/// - [target]: [ValId].
+///
+/// ## Returns
+/// [ConeRunRes] result.
 run_definedness_rounds(
   s: EvalSession,
   h: EvalHooks,
@@ -161,6 +240,13 @@ run_definedness_rounds(
 }
 
 /// Swap-removes element [idx] from non-empty array [xs] in `O(1)`.
+///
+/// ## Params
+/// - [xs]: Array of [ValId].
+/// - [idx]: `int`.
+///
+/// ## Returns
+/// `([ValId], ValId)` result.
 local swap_remove_val(xs: [ValId], idx: int) -> ([ValId], ValId) {
   empty_v: [ValId] = [];
   chosen = xs[idx] else #outOfBounds -> ValId(raw: 0);
@@ -169,6 +255,15 @@ local swap_remove_val(xs: [ValId], idx: int) -> ([ValId], ValId) {
 }
 
 /// Loop state for [run_definedness_chaotic].
+///
+/// ## Fields
+/// - [s]: [EvalSession] field.
+/// - [batches]: Array of [CommittedPortBatch] field.
+/// - [wg]: [WaiterGraph] field.
+/// - [ready]: Array of [ValId] field.
+/// - [rng]: `SplitMix64` field.
+/// - [has_brk]: `bool` field.
+/// - [brk_v]: [EvalBreak] field.
 local struct ChaoticLoopSt {
   s: EvalSession,
   batches: [CommittedPortBatch],
@@ -180,6 +275,15 @@ local struct ChaoticLoopSt {
 }
 
 /// Steps [run_definedness_chaotic] once.
+///
+/// ## Params
+/// - [st]: [ChaoticLoopSt].
+/// - [h]: [EvalHooks].
+/// - [fix_id]: [FamilyId].
+/// - [spec]: [DefinednessSpec].
+///
+/// ## Returns
+/// [ChaoticLoopSt] result.
 local step_chaotic_key(
   st: ChaoticLoopSt,
   h: EvalHooks,
@@ -215,6 +319,17 @@ local step_chaotic_key(
 }
 
 /// Evaluates the demanded cone under `FixSchedule::Chaotic(seed)` (`run_definedness_chaotic`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [h]: [EvalHooks].
+/// - [fix_id]: [FamilyId].
+/// - [spec]: [DefinednessSpec].
+/// - [target]: [ValId].
+/// - [seed]: `int`.
+///
+/// ## Returns
+/// [ConeRunRes] result.
 run_definedness_chaotic(
   s: EvalSession,
   h: EvalHooks,

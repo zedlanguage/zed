@@ -64,7 +64,7 @@ struct BucketedGroupEdges { has_internal: [bool], ext_calls: [[TailCallSite]] }
 
 /// Helper returning `true` iff [opt] is `#none`.
 local opt_skip_is_none(opt: OptSkipReason) -> bool {
-  match opt { #none -> true, _ -> false }
+  match opt { #none -> true, #some(_) -> false }
 }
 
 /// Returns bounds-checked node inputs for [nid], or an empty `[int]` slice.
@@ -475,7 +475,7 @@ group_control_shape(
       #some(ec0.apply_node, st)
     } else { #none }
   } else { #none };
-  no_single = match single_entry { #none -> true, _ -> false };
+  no_single = match single_entry { #none -> true, #some(_) -> false };
   has_direct = no_single && region_has_direct_exit(m, flow, host_region, id, member_group, single_call_site);
   GroupControlShape(kind:, single_entry:, has_direct_exit: has_direct)
 }

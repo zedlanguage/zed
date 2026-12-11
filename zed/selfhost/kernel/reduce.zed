@@ -4,6 +4,8 @@
 //! Mirrors `crates/zed-kernel/src/reduce.rs` 1-to-1: runs iteratively in `O(n)` time and `O(log n)` stack
 //! space using binary-decomposition power-of-two blocks, validating every non-atom element before merging
 //! failure atoms.
+//!
+//! Mirrors: crates/zed-kernel/src/reduce.rs
 
 import kernel.error.{BuiltinAtoms, KernelError, OptVal, ValRes, opt_val_none, opt_val_some};
 
@@ -32,21 +34,48 @@ import kernel.value_types.{
 import num.float.{CanonF64, F64_SIGN_MASK, canon_f64_from_bits, canon_f64_get, canon_f64_new};
 
 /// One power-of-two subtree block in [CanonicalTreeFold].
+///
+/// ## Fields
+/// - [height]: `int` field.
+/// - [val]: [ValId] field.
 struct TreeFoldBlock { height: int, val: ValId }
 
 /// Iterative binary-decomposition canonical balanced tree reducer (`reduce.rs::CanonicalTreeFold`).
+///
+/// ## Fields
+/// - [blocks]: Array of [TreeFoldBlock] field.
 struct CanonicalTreeFold { blocks: [TreeFoldBlock] }
 
 /// Result of pushing a value into [CanonicalTreeFold].
+///
+/// ## Variants
+/// - [#ok]: Carries `va: ValArena, tree: CanonicalTreeFold`.
+/// - [#err]: Carries `err: KernelError`.
 type TreePushRes = #ok(va: ValArena, tree: CanonicalTreeFold) | #err(err: KernelError);
 
 /// Result of finishing or querying a prefix of [CanonicalTreeFold].
+///
+/// ## Variants
+/// - [#ok]: Carries `va: ValArena, opt_val: OptVal`.
+/// - [#err]: Carries `err: KernelError`.
 type TreeFinishRes = #ok(va: ValArena, opt_val: OptVal) | #err(err: KernelError);
 
 /// Creates an empty [CanonicalTreeFold].
+///
+/// ## Returns
+/// [CanonicalTreeFold] result.
 canonical_tree_fold_new() -> CanonicalTreeFold = CanonicalTreeFold(blocks: []);
 
 /// Pushes [val] into [tree], merging equal-height power-of-two blocks via [combine].
+///
+/// ## Params
+/// - [va]: [ValArena].
+/// - [tree]: [CanonicalTreeFold].
+/// - [val]: [ValId].
+/// - [combine]: `(ValArena, ValId, ValId) -> ValRes`.
+///
+/// ## Returns
+/// [TreePushRes] result.
 canonical_tree_fold_push_with(
   va: ValArena,
   tree: CanonicalTreeFold,
@@ -84,6 +113,14 @@ canonical_tree_fold_push_with(
 }
 
 /// Combines all blocks in [tree] right-to-left (smallest upward) via [combine].
+///
+/// ## Params
+/// - [va]: [ValArena].
+/// - [tree]: [CanonicalTreeFold].
+/// - [combine]: `(ValArena, ValId, ValId) -> ValRes`.
+///
+/// ## Returns
+/// [TreeFinishRes] result.
 canonical_tree_fold_finish_with(
   va: ValArena,
   tree: CanonicalTreeFold,
@@ -116,6 +153,14 @@ canonical_tree_fold_finish_with(
 }
 
 /// Evaluates the current prefix reduction of [tree] without mutating it (`current_prefix`).
+///
+/// ## Params
+/// - [va]: [ValArena].
+/// - [tree]: [CanonicalTreeFold].
+/// - [combine]: `(ValArena, ValId, ValId) -> ValRes`.
+///
+/// ## Returns
+/// [TreeFinishRes] result.
 canonical_tree_fold_current_prefix_with(
   va: ValArena,
   tree: CanonicalTreeFold,
@@ -123,21 +168,48 @@ canonical_tree_fold_current_prefix_with(
 ) -> TreeFinishRes = canonical_tree_fold_finish_with(va, tree, combine);
 
 /// One power-of-two block in [CompensatedSum].
+///
+/// ## Fields
+/// - [height]: `int` field.
+/// - [sum]: `f64` field.
+/// - [comp]: `f64` field.
 struct CompBlock { height: int, sum: f64, comp: f64 }
 
 /// Neumaier compensated summation over the canonical balanced tree (`reduce.rs::CompensatedSum`).
+///
+/// ## Fields
+/// - [blocks]: Array of [CompBlock] field.
 struct CompensatedSum { blocks: [CompBlock] }
 
 /// Monomorphic optional `CanonF64` result from `compensated_sum_finish`.
+///
+/// ## Fields
+/// - [valid]: `bool` field.
+/// - [val]: `CanonF64` field.
 struct OptCanonF64 { valid: bool, val: CanonF64 }
 
 /// Creates an empty [CompensatedSum].
+///
+/// ## Returns
+/// [CompensatedSum] result.
 compensated_sum_new() -> CompensatedSum = CompensatedSum(blocks: []);
 
 /// Computes `|x|` for IEEE `f64` without losing `-0.0` handling elsewhere.
+///
+/// ## Params
+/// - [x]: `f64`.
+///
+/// ## Returns
+/// `f64` result.
 f64_abs(x: f64) -> f64 = if x < 0.0 then -x else if x == 0.0 then 0.0 else x;
 
 /// Returns `true` when [x] is finite (neither NaN nor ±Inf).
+///
+/// ## Params
+/// - [x]: `f64`.
+///
+/// ## Returns
+/// `bool` result.
 f64_is_finite(x: f64) -> bool = x == x && x != 1.0 / 0.0 && x != -1.0 / 0.0;
 
 /// Combines two Neumaier compensated pairs `(s1, c1)` and `(s2, c2)`.
@@ -168,6 +240,12 @@ compensated_sum_push(cs: CompensatedSum, value: f64) -> CompensatedSum {
 }
 
 /// Finishes [cs] right-to-left preserving IEEE `-0.0` when compensation is zero (`CompensatedSum::finish`).
+///
+/// ## Params
+/// - [cs]: [CompensatedSum].
+///
+/// ## Returns
+/// [OptCanonF64] result.
 compensated_sum_finish(cs: CompensatedSum) -> OptCanonF64 {
   n = cs.blocks.len;
   if n == 0 { OptCanonF64(valid: false, val: canon_f64_new(0.0)) } else {
@@ -229,7 +307,7 @@ fold_canonical_tree_prim(va: ValArena, prim: Prim, values: [ValId], atoms: Built
   }
 }
 
-/// Folds `Value::F64` [values] using `CompensatedSum` or `CanonicalTreeFold`.
+/// Folds `Value::F64` [values] using [CompensatedSum] or [CanonicalTreeFold].
 fold_f64_values(
   va: ValArena,
   prim: Prim,
@@ -253,7 +331,7 @@ fold_f64_values(
   _ -> fold_canonical_tree_prim(va, prim, values, atoms),
 };
 
-/// Folds `Value::Str` [values] linearly with `#concat`.
+/// Folds `Value::Str` [values] linearly with [#concat].
 fold_concat_strings(va: ValArena, values: [ValId]) -> ValRes {
   joined = loop i {
     initial .out = "";

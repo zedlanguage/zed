@@ -3,6 +3,8 @@
 //!
 //! Mirrors `crates/zed-kernel/src/eval_memo.rs` 1-to-1 with iterative value resolution and exact BLAKE3
 //! `(Domain::Value, 0x5B, fn_id, args.len, try_value_digest(arg)...)` argument keying.
+//!
+//! Mirrors: crates/zed-kernel/src/eval_memo.rs
 
 import hash.digest.{Digest};
 
@@ -42,9 +44,23 @@ import kernel.value_types.{
 import num.error.{int_dec_str};
 
 /// Outcome of probing the kernel `@memoized` table on closure invocation (`eval_memo.rs::MemoLookup`).
+///
+/// ## Variants
+/// - [#notMemoized]: Unit variant `#notMemoized`.
+/// - [#hit]: Carries `val: ValId`.
+/// - [#miss]: Carries `fn_id: int, key_digest: Digest`.
+/// - [#skip]: Unit variant `#skip`.
 type MemoLookup = #notMemoized | #hit(val: ValId) | #miss(fn_id: int, key_digest: Digest) | #skip;
 
 /// Work item for iterative memo-key resolution (`eval_memo.rs::MemoResolveStep`).
+///
+/// ## Variants
+/// - [#enter]: Carries `val: ValId`.
+/// - [#finishTuple]: Carries `n: int`.
+/// - [#finishKeyPath]: Carries `n: int`.
+/// - [#finishAtom]: Carries `name: SymId, n: int`.
+/// - [#finishRecord]: Carries `keys: [SymId]`.
+/// - [#finishFamily]: Carries `n: int`.
 local type MemoStep = #enter(val: ValId)
   | #finishTuple(n: int)
   | #finishKeyPath(n: int)
@@ -53,6 +69,13 @@ local type MemoStep = #enter(val: ValId)
   | #finishFamily(n: int);
 
 /// Returns `true` for scalar values needing no lazy resolution before memo-key hashing.
+///
+/// ## Params
+/// - [va]: [ValArena].
+/// - [v]: [ValId].
+///
+/// ## Returns
+/// `bool` result.
 local is_memo_scalar(va: ValArena, v: ValId) -> bool = match val_get(va, v) {
   #unit -> true,
   #bool(_) -> true,
@@ -68,6 +91,13 @@ local is_memo_scalar(va: ValArena, v: ValId) -> bool = match val_get(va, v) {
 };
 
 /// Appends all items of [xs] onto [stack] in `O(|xs|)` time without `.concat` copying.
+///
+/// ## Params
+/// - [stack]: Array of [ValId].
+/// - [xs]: Array of [ValId].
+///
+/// ## Returns
+/// Array of [ValId] values.
 local push_val_slice(stack: [ValId], xs: [ValId]) -> [ValId] = loop i {
   initial .s = stack;
   while i < xs.len;
@@ -75,6 +105,13 @@ local push_val_slice(stack: [ValId], xs: [ValId]) -> [ValId] = loop i {
 }.s;
 
 /// Pops the top [n] values off [out] in original left-to-right order in `O(n)` total time.
+///
+/// ## Params
+/// - [out]: Array of [ValId].
+/// - [n]: `int`.
+///
+/// ## Returns
+/// `([ValId], [ValId])` result.
 local pop_n_vals(out: [ValId], n: int) -> ([ValId], [ValId]) {
   empty_v: [ValId] = [];
   popped = loop k {
@@ -93,7 +130,14 @@ local pop_n_vals(out: [ValId], n: int) -> ([ValId], [ValId]) {
   (popped.rem, elems)
 }
 
-/// Iteratively checks whether [root] contains any `#closure` value (`eval_memo.rs::value_contains_closure`).
+/// Iteratively checks whether [root] contains any [#closure] value (`eval_memo.rs::value_contains_closure`).
+///
+/// ## Params
+/// - [va]: [ValArena].
+/// - [root]: [ValId].
+///
+/// ## Returns
+/// `bool` result.
 value_contains_closure(va: ValArena, root: ValId) -> bool {
   empty_v: [ValId] = [];
   dr = RecordEntry(key: SymId(raw: 0), val: ValId(raw: 0));
@@ -140,6 +184,13 @@ value_contains_closure(va: ValArena, root: ValId) -> bool {
 }
 
 /// Pushes `#enter(v)` items onto [work] in reverse order so [vals] evaluate left-to-right.
+///
+/// ## Params
+/// - [work]: Array of [MemoStep].
+/// - [vals]: Array of [ValId].
+///
+/// ## Returns
+/// Array of [MemoStep] values.
 local push_enter_vals_rev(work: [MemoStep], vals: [ValId]) -> [MemoStep] = loop i {
   initial .w = work;
   while i < vals.len;
@@ -147,6 +198,16 @@ local push_enter_vals_rev(work: [MemoStep], vals: [ValId]) -> [MemoStep] = loop 
 }.w;
 
 /// Pushes child work for one `#enter(val)` step of [resolve_for_memo_hash].
+///
+/// ## Params
+/// - [store]: [CollStore].
+/// - [va]: [ValArena].
+/// - [val]: [ValId].
+/// - [work]: Array of [MemoStep].
+/// - [out]: Array of [ValId].
+///
+/// ## Returns
+/// `( bool, ValArena, [MemoStep], [ValId], )` result.
 local push_memo_val(store: CollStore, va: ValArena, val: ValId, work: [MemoStep], out: [ValId]) -> (
   bool,
   ValArena,
@@ -209,6 +270,14 @@ local push_memo_val(store: CollStore, va: ValArena, val: ValId, work: [MemoStep]
 };
 
 /// Finishes one compound reconstruction frame of [resolve_for_memo_hash].
+///
+/// ## Params
+/// - [step]: [MemoStep].
+/// - [va]: [ValArena].
+/// - [out]: Array of [ValId].
+///
+/// ## Returns
+/// `(bool, ValArena, [ValId])` result.
 local finish_memo_step(step: MemoStep, va: ValArena, out: [ValId]) -> (bool, ValArena, [ValId]) = match step {
   #finishTuple(n) -> if out.len < n { (false, va, out) } else {
     (rem, elems) = pop_n_vals(out, n);
@@ -253,6 +322,14 @@ local finish_memo_step(step: MemoStep, va: ValArena, out: [ValId]) -> (bool, Val
 };
 
 /// Resolves `PVec`/`PBytes` lazily inside [root] for canonical memo hashing (`resolve_for_memo_hash`).
+///
+/// ## Params
+/// - [store]: [CollStore].
+/// - [va]: [ValArena].
+/// - [root]: [ValId].
+///
+/// ## Returns
+/// `( bool, ValArena, ValId, )` result.
 local resolve_for_memo_hash(store: CollStore, va: ValArena, root: ValId) -> (
   bool,
   ValArena,
@@ -291,6 +368,15 @@ local resolve_for_memo_hash(store: CollStore, va: ValArena, root: ValId) -> (
 };
 
 /// Computes the canonical BLAKE3 memoization key digest for `(fn_id, args)` (`eval_memo.rs::hash_memo_args`).
+///
+/// ## Params
+/// - [store]: [CollStore].
+/// - [fn_id]: `int`.
+/// - [args]: Array of [ValId].
+/// - [interner]: [OptInterner].
+///
+/// ## Returns
+/// `( ValArena, Digest | #none, )` result.
 local hash_memo_args(store: CollStore, fn_id: int, args: [ValId], interner: OptInterner) -> (
   ValArena,
   Digest | #none,
@@ -321,11 +407,26 @@ local hash_memo_args(store: CollStore, fn_id: int, args: [ValId], interner: OptI
 }
 
 /// Builds a canonical string map key for `(fn_id, key_digest)`.
+///
+/// ## Params
+/// - [fn_id]: `int`.
+/// - [key_digest]: `Digest`.
+///
+/// ## Returns
+/// `Utf8String` result.
 local memo_cache_key(fn_id: int, key_digest: Digest) -> Utf8String = int_dec_str(fn_id)
   ++ ":"
   ++ key_digest.to_hex;
 
 /// Probes [s]'s `@memoized` cache for closure body [body] and [args] (`EvalSession::lookup_memo_call`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [body]: [TermId].
+/// - [args]: Array of [ValId].
+///
+/// ## Returns
+/// `( EvalSession, MemoLookup, )` result.
 session_lookup_memo_call(s: EvalSession, body: TermId, args: [ValId]) -> (
   EvalSession,
   MemoLookup,
@@ -358,6 +459,15 @@ session_lookup_memo_call(s: EvalSession, body: TermId, args: [ValId]) -> (
 
 /// Stores a completed `@memoized` result [val] under `(fn_id, key_digest)`
 /// (`EvalSession::store_memo_result`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [fn_id]: `int`.
+/// - [key_digest]: `Digest`.
+/// - [val]: [ValId].
+///
+/// ## Returns
+/// [EvalSession] result.
 session_store_memo_result(
   s: EvalSession,
   fn_id: int,

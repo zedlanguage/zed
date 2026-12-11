@@ -54,9 +54,25 @@ SLICE_KEY_FLAG_KEY_FN_MAY_FAIL = 16;
 SLICE_KEY_FLAG_KEY_PROJ_IDENTITY = 32;
 
 /// Parsed `(bounds, key_fn_opt)` arguments for `SeqSliceByKey`.
+///
+/// ## Variants
+/// - [#ok]: Carries `va: ValArena, bounds: KeySliceBounds, key_fn: OptVal`.
+/// - [#err]: Carries `err: KernelError`.
 type ParseKeySliceRes = #ok(va: ValArena, bounds: KeySliceBounds, key_fn: OptVal) | #err(err: KernelError);
 
 /// Parses `SeqSliceByKey` trailing arguments (`family_discard.rs::parse_key_slice_args`).
+///
+/// ## Params
+/// - [va]: [ValArena].
+/// - [rest]: Array of [ValId].
+/// - [has_kf]: `bool`.
+/// - [is_range]: `bool`.
+/// - [inclusive_hi]: `bool`.
+/// - [is_desc]: `bool`.
+/// - [prim]: [Prim].
+///
+/// ## Returns
+/// [ParseKeySliceRes] result.
 parse_key_slice_args(
   va: ValArena,
   rest: [ValId],
@@ -98,6 +114,17 @@ parse_key_slice_args(
 }
 
 /// Binary-searches a `PVec` root by [bounds] and slices the matching range in `O(log n)`.
+///
+/// ## Params
+/// - [store]: [CollStore].
+/// - [root]: `int`.
+/// - [bounds]: [KeySliceBounds].
+/// - [kf_opt]: [OptVal].
+/// - [interner]: [OptInterner].
+/// - [key_cb]: `(CollStore, ValId, ValId, ValId) -> CollRes`.
+///
+/// ## Returns
+/// [CollRes] result.
 slice_pvec_by_key_with(
   store: CollStore,
   root: int,
@@ -139,6 +166,19 @@ slice_pvec_by_key_with(
 }
 
 /// Executes the validated `SeqSliceByKey` dispatch once bounds and key function are parsed.
+///
+/// ## Params
+/// - [s1]: [CollStore].
+/// - [coll]: [ValId].
+/// - [bounds]: [KeySliceBounds].
+/// - [kf_opt]: [OptVal].
+/// - [may_fail]: `bool`.
+/// - [id_proj]: `bool`.
+/// - [interner]: [OptInterner].
+/// - [key_cb]: `(CollStore, ValId, ValId, ValId) -> CollRes`.
+///
+/// ## Returns
+/// [CollRes] result.
 dispatch_slice_by_key(
   s1: CollStore,
   coll: ValId,
@@ -193,6 +233,16 @@ dispatch_slice_by_key(
 }
 
 /// Evaluates `SeqSliceByKey(coll, flags, bounds... [, key_fn])` (`seq_prims.rs::eval_seq_slice_by_key`).
+///
+/// ## Params
+/// - [store]: [CollStore].
+/// - [args]: Array of [ValId].
+/// - [atoms]: [BuiltinAtoms].
+/// - [interner]: [OptInterner].
+/// - [key_cb]: `(CollStore, ValId, ValId, ValId) -> CollRes`.
+///
+/// ## Returns
+/// [CollRes] result.
 eval_seq_slice_by_key_with(
   store: CollStore,
   args: [ValId],

@@ -55,7 +55,7 @@ local default_call() -> TailCallSite {
 
 /// Helper returning `true` iff [opt] is `#none`.
 local opt_skip_is_none(opt: OptSkipReason) -> bool {
-  match opt { #none -> true, _ -> false }
+  match opt { #none -> true, #some(_) -> false }
 }
 
 /// Updates slot [idx] of `[OptSkipReason]` without creating an `RC=2` fallback copy.

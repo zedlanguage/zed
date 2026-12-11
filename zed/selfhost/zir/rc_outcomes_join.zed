@@ -207,7 +207,11 @@ join_gamma_present(region_atoms: [AtomSet], branches: [RegionId], br_present: [[
     initial .acc: [SymId] = [];
     while i < br_present.len;
     p: [SymId] = br_present[i] else #outOfBounds -> [];
-    acc' = acc.concat(p);
+    acc' = loop j {
+      initial .a = acc;
+      while j < p.len;
+      a' = a.push(p[j] else #outOfBounds -> sym_id(0));
+    }.a;
   }.acc;
   candidates = sym_set_from(all_tags);
   loop ci {

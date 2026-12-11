@@ -9,7 +9,7 @@
 //!
 //! Mirrors: crates/zed-zir/src/reuse_loop_trmc_emit.rs
 
-import zir.arr.{get_int, slice_ints};
+import zir.arr.{concat_ints, get_int, slice_ints};
 
 import zir.builder.{ParamSpec};
 
@@ -94,8 +94,8 @@ emit_trmc_lowered_func(
   (e1, _, init_root) = trmc_emitter_emit_const(e, new_body, #unit, unk, sp);
   (e2, _, init_hole) = trmc_emitter_emit_const(e1, new_body, #unit, unk, sp);
   (e3, _, init_has_root) = trmc_emitter_emit_const(e2, new_body, #bool(false), b_fact, sp);
-  theta_inits = new_params.concat([init_root, init_hole, init_has_root]);
-  theta_out_facts = trmc_value_facts(m, target.orig_reg.params).concat([unk, unk, b_fact]);
+  theta_inits = new_params.push(init_root).push(init_hole).push(init_has_root);
+  theta_out_facts = trmc_value_facts(m, target.orig_reg.params).push(unk).push(unk).push(b_fact);
   theta_specs = trmc_fact_specs(theta_out_facts);
   (e4, tb, tp) = trmc_emitter_create_region(e3, #thetaBody, theta_specs);
   (e5, sc1) = clone_prefix_into_theta(ctx, e4, tb, slice_ints(tp, 0, k), scratch);
@@ -161,9 +161,18 @@ emit_trmc_theta_gamma(
   (e1, mapped_pred) = trmc_emitter_map_val(e, scratch.vmap, get_int(orig_gamma_ins, 0, -1));
   fwd_olds = slice_ints(orig_gamma_ins, 1, orig_gamma_ins.len);
   (e2, mapped_fwds) = trmc_map_vals(e1, scratch.vmap, fwd_olds);
-  g_fwd_vals = mapped_fwds.concat(tp);
-  g_param_specs = trmc_fact_specs(trmc_value_facts(ctx.module, fwd_olds).concat(theta_out_facts));
-  g_out_facts = [edge_fact_typed(#bool)].concat(theta_out_facts);
+  g_fwd_vals = concat_ints(mapped_fwds, tp);
+  g_in_facts = loop i {
+    initial .acc = trmc_value_facts(ctx.module, fwd_olds);
+    while i < theta_out_facts.len;
+    acc' = acc.push(theta_out_facts[i] else #outOfBounds -> edge_fact_typed(#unknown));
+  }.acc;
+  g_param_specs = trmc_fact_specs(g_in_facts);
+  g_out_facts = loop i {
+    initial .acc = [edge_fact_typed(#bool)];
+    while i < theta_out_facts.len;
+    acc' = acc.push(theta_out_facts[i] else #outOfBounds -> edge_fact_typed(#unknown));
+  }.acc;
   rec_bi = ctx.cand.recursive_branch_index;
   base_bi = 1 - rec_bi;
   fwd_len = mapped_fwds.len;
@@ -288,7 +297,7 @@ emit_trmc_branch_base(
     (e5, _, cont_f) = trmc_emitter_emit_const(e4, nb, #bool(false), b_fact, sp);
     (e6, _, unit_h) = trmc_emitter_emit_const(e5, nb, #unit, unk, sp);
     tail = [final_root, unit_h, get_int(state, 2, 0)];
-    res = [cont_f].concat(slice_ints(bp, fwd_len, fwd_len + k)).concat(tail);
+    res = concat_ints(concat_ints([cont_f], slice_ints(bp, fwd_len, fwd_len + k)), tail);
     (trmc_emitter_set_region_results(e6, nb, res), sc1, nb)
   }
 }

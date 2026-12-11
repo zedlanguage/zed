@@ -2,6 +2,8 @@
 //! helpers (`zed/selfhost/kernel/eval_state.zed`).
 //!
 //! Mirrors `EvalSession` state ownership from `crates/zed-kernel/src/eval.rs` 1-to-1.
+//!
+//! Mirrors: crates/zed-kernel/src/eval.rs
 
 import hash.digest.{Digest, digest_zero};
 
@@ -57,6 +59,10 @@ import kernel.value_types.{FamilyId, PureRegionCtx, PureRegionKind, ValArena, Va
 import num.error.{Ord, ord_is_gt};
 
 /// Result of a host-supplied persistent `StoreOp` evaluator callback.
+///
+/// ## Variants
+/// - [#ok]: Carries `va: ValArena, st: Map(Utf8String, ValId`.
+/// - [#err]: Carries `err: KernelError`.
 type StoreEvalRes = #ok(va: ValArena, st: Map(Utf8String, ValId), val: ValId) | #err(err: KernelError);
 
 /// Mutable evaluation session owning the lexical environment, lazy family arena, collection store, port host,
@@ -158,6 +164,17 @@ local default_port_sync(
 ) -> PortsValRes = ports_sync(ports, va, port, op, args, kp, atoms);
 
 /// Creates a fresh [EvalSession] (`EvalSession::new`).
+///
+/// ## Params
+/// - [arena]: [TermArena].
+/// - [vals]: [ValArena].
+/// - [env]: `Map(int, ValId)`.
+/// - [ports]: [MemoryPorts].
+/// - [atoms]: [BuiltinAtoms].
+/// - [config]: [EvalConfig].
+///
+/// ## Returns
+/// [EvalSession] result.
 eval_session_new(
   arena: TermArena,
   vals: ValArena,
@@ -203,16 +220,37 @@ eval_session_new(
 );
 
 /// Attaches a canonical `StringInterner` to [s] (`EvalSession::with_interner`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [interner]: `StringInterner`.
+///
+/// ## Returns
+/// [EvalSession] result.
 eval_session_with_interner(s: EvalSession, interner: StringInterner) -> EvalSession = s with {
   interner = opt_interner_some(interner),
 };
 
 /// Attaches opt-in provenance tracking anchored at [root_addr] (`EvalSession::with_provenance`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [root_addr]: `Digest`.
+///
+/// ## Returns
+/// [EvalSession] result.
 eval_session_with_provenance(s: EvalSession, root_addr: Digest) -> EvalSession = s with {
   provenance = OptProvenance(active: true, tracker: prov_new(root_addr)),
 };
 
 /// Attaches a per-function `@fuel(n)` table to [s] (`EvalSession::with_func_fuel`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [table]: [FuncFuelTable].
+///
+/// ## Returns
+/// [EvalSession] result.
 eval_session_with_func_fuel(
   s: EvalSession,
   table: FuncFuelTable,
@@ -290,7 +328,7 @@ eval_session_lineage(s: EvalSession) -> LineageMap = if s.provenance.active {
 /// Consumes one global evaluation fuel unit if configured (`EvalSession::consume_fuel`).
 type FuelTickRes = #ok(s: EvalSession) | #err(err: KernelError);
 
-/// Decrements `s.fuel_left` if a fuel budget is active, failing with `#outOfFuel` at zero.
+/// Decrements `s.fuel_left` if a fuel budget is active, failing with [#outOfFuel] at zero.
 session_consume_fuel(s: EvalSession) -> FuelTickRes = if !s.has_fuel { #ok(s) } else if s.fuel_left <= 0 {
   #err(#outOfFuel)
 } else { #ok(s with { fuel_left = s.fuel_left - 1 }) };
@@ -376,7 +414,7 @@ session_make_pvec(s: EvalSession, elems: [ValId]) -> (EvalSession, ValId) {
   (s with { store = st1, families = fa1 }, lv)
 }
 
-/// Returns the missing-key atom (`#outOfBounds` vs `#notFound`) for [fid] (`miss_atom_for`).
+/// Returns the missing-key atom ([#outOfBounds] vs [#notFound]) for [fid] (`miss_atom_for`).
 session_miss_atom_for(s: EvalSession, fid: FamilyId) -> (EvalSession, ValId) {
   sym = if family_is_interval_domain(s.store, s.families, fid) { s.atoms.out_of_bounds } else {
     s.atoms.not_found
@@ -427,7 +465,7 @@ session_sort_keys(s: EvalSession, keys: [ValId]) -> [ValId] {
   }
 }
 
-/// Wraps a `ValArena` update back into [s].
+/// Wraps a [ValArena] update back into [s].
 session_with_va(s: EvalSession, va: ValArena) -> EvalSession = s with {
   store = CollStore(
     vals: va,
@@ -438,7 +476,7 @@ session_with_va(s: EvalSession, va: ValArena) -> EvalSession = s with {
   ),
 };
 
-/// Wraps a `CollStore` update back into [s] and synchronizes `s.families`.
+/// Wraps a [CollStore] update back into [s] and synchronizes `s.families`.
 session_with_store(s: EvalSession, st: CollStore) -> EvalSession = s with {
   store = st,
   families = family_sync_store(s.families, st),

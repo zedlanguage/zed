@@ -32,6 +32,14 @@ import zir.arr.{slice_ints};
 import zir.ir_ids.{ValueId};
 
 /// Routes the outputs [vals] of a finished node to [deliver].
+///
+/// ## Params
+/// - [rw]: Active contification [Rewriter].
+/// - [deliver]: Target delivery mode ([DeliverTarget]).
+/// - [vals]: Emitted output [ValueId] list.
+///
+/// ## Returns
+/// Updated [Rewriter].
 rewriter_deliver_outputs(rw: Rewriter, deliver: DeliverTarget, vals: [ValueId]) -> Rewriter = match deliver {
   #bindOldNode(nid) -> rewriter_bind_old_outputs(rw, nid, vals),
   #parentTail -> rewriter_deliver_to_parent_tail(rw, vals),
@@ -40,6 +48,13 @@ rewriter_deliver_outputs(rw: Rewriter, deliver: DeliverTarget, vals: [ValueId]) 
 
 /// Emits the node deferred by [frame] and delivers or binds its outputs; failures are recorded and yield
 /// empty outputs.
+///
+/// ## Params
+/// - [rw]: Active contification [Rewriter].
+/// - [frame]: Deferred [FinishFrame] popped after lowering its child regions.
+///
+/// ## Returns
+/// Updated [Rewriter].
 rewriter_finish_work_frame(rw: Rewriter, frame: FinishFrame) -> Rewriter {
   empty_vals: [ValueId] = [];
   match frame {
@@ -97,6 +112,13 @@ rewriter_finish_work_frame(rw: Rewriter, frame: FinishFrame) -> Rewriter {
 
 /// Emits a deferred `ElseHandle`; a tail-capturing one delivers its outputs to the parent tail, any other
 /// binds them to the source node's outputs.
+///
+/// ## Params
+/// - [rw]: Active contification [Rewriter].
+/// - [eh]: Deferred [ElseHandleFinish] descriptor.
+///
+/// ## Returns
+/// Updated [Rewriter].
 local rewriter_finish_else_handle(rw: Rewriter, eh: ElseHandleFinish) -> Rewriter {
   empty_vals: [ValueId] = [];
   (rw1, outs) = match builder_emit_else_handle(
@@ -118,6 +140,13 @@ local rewriter_finish_else_handle(rw: Rewriter, eh: ElseHandleFinish) -> Rewrite
 }
 
 /// Emits a deferred loop `Theta` and delivers its trailing `tl.outer_count` outputs (the outer-exit part).
+///
+/// ## Params
+/// - [rw]: Active contification [Rewriter].
+/// - [tl]: Deferred [ThetaLoopFinish] descriptor.
+///
+/// ## Returns
+/// Updated [Rewriter].
 local rewriter_finish_theta_loop(rw: Rewriter, tl: ThetaLoopFinish) -> Rewriter {
   empty_vals: [ValueId] = [];
   (rw1, outs) = match builder_emit_theta(

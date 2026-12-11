@@ -3,6 +3,8 @@
 //!
 //! Mirrors `crates/zed-kernel/src/join_nway_prims.rs` 1-to-1, delegating sweep-line and span algorithms to
 //! `kernel.join_nway_sweep`.
+//!
+//! Mirrors: crates/zed-kernel/src/join_nway_prims.rs
 
 import kernel.coll_store.{CollRes, CollStore, coll_from_val_res};
 
@@ -59,12 +61,28 @@ NWAY_RANGE_INTERSECT = 5;
 NWAY_RANGE_DIFF = 6;
 
 /// Result of parsing one side of an interval overlap join.
+///
+/// ## Variants
+/// - [#ok]: Carries `store: CollStore, items: [IvTriple]`.
+/// - [#err]: Carries `err: KernelError`.
 type IvSideRes = #ok(store: CollStore, items: [IvTriple]) | #err(err: KernelError);
 
 /// Result of parsing half-open spans from one side of `rangeUnion/Intersect/Diff`.
+///
+/// ## Variants
+/// - [#ok]: Carries `store: CollStore, spans: [ValSpan]`.
+/// - [#err]: Carries `err: KernelError`.
 type SpanSideRes = #ok(store: CollStore, spans: [ValSpan]) | #err(err: KernelError);
 
 /// Returns `true` if every map in [maps] has an identical key domain to [first].
+///
+/// ## Params
+/// - [va]: [ValArena].
+/// - [first]: Array of [FamilyEntry].
+/// - [maps]: `[[FamilyEntry]]`.
+///
+/// ## Returns
+/// `bool` result.
 maps_share_domain(va: ValArena, first: [FamilyEntry], maps: [[FamilyEntry]]) -> bool {
   empty_es: [FamilyEntry] = [];
   df = FamilyEntry(key: ValId(raw: 0), val: ValId(raw: 0));
@@ -88,6 +106,15 @@ maps_share_domain(va: ValArena, first: [FamilyEntry], maps: [[FamilyEntry]]) -> 
 }
 
 /// Evaluates `joinN` (`assert_equal = false`) or `zipN` (`assert_equal = true`).
+///
+/// ## Params
+/// - [store]: [CollStore].
+/// - [colls]: Array of [ValId].
+/// - [assert_equal]: `bool`.
+/// - [atoms]: [BuiltinAtoms].
+///
+/// ## Returns
+/// [CollRes] result.
 eval_nway_inner(store: CollStore, colls: [ValId], assert_equal: bool, atoms: BuiltinAtoms) -> CollRes {
   empty_es: [FamilyEntry] = [];
   mat = loop i {
@@ -153,6 +180,15 @@ eval_nway_inner(store: CollStore, colls: [ValId], assert_equal: bool, atoms: Bui
 }
 
 /// Extracts and filters non-empty `(lo, hi, val)` triples from [coll].
+///
+/// ## Params
+/// - [store]: [CollStore].
+/// - [coll]: [ValId].
+/// - [half_open]: `bool`.
+/// - [interner]: [OptInterner].
+///
+/// ## Returns
+/// [IvSideRes] result.
 parse_interval_side(
   store: CollStore,
   coll: ValId,
@@ -212,6 +248,15 @@ parse_interval_side(
 };
 
 /// Evaluates closed or half-open interval overlap join on `(lhs, rhs)`.
+///
+/// ## Params
+/// - [store]: [CollStore].
+/// - [colls]: Array of [ValId].
+/// - [half_open]: `bool`.
+/// - [interner]: [OptInterner].
+///
+/// ## Returns
+/// [CollRes] result.
 eval_interval_join(
   store: CollStore,
   colls: [ValId],
@@ -243,6 +288,14 @@ eval_interval_join(
 };
 
 /// Extracts and canonicalizes half-open `[lo, hi)` pairs from [coll].
+///
+/// ## Params
+/// - [store]: [CollStore].
+/// - [coll]: [ValId].
+/// - [interner]: [OptInterner].
+///
+/// ## Returns
+/// [SpanSideRes] result.
 parse_span_side(
   store: CollStore,
   coll: ValId,
@@ -298,6 +351,15 @@ parse_span_side(
 };
 
 /// Evaluates `rangeUnion`, `rangeIntersect`, or `rangeDiff` on `(lhs, rhs)`.
+///
+/// ## Params
+/// - [store]: [CollStore].
+/// - [colls]: Array of [ValId].
+/// - [mode]: `int`.
+/// - [interner]: [OptInterner].
+///
+/// ## Returns
+/// [CollRes] result.
 eval_range_algebra(
   store: CollStore,
   colls: [ValId],
@@ -335,6 +397,15 @@ eval_range_algebra(
 };
 
 /// Evaluates `Prim::JoinNWay(mode, coll0, coll1, ...)` across all 7 modes.
+///
+/// ## Params
+/// - [store]: [CollStore].
+/// - [args]: Array of [ValId].
+/// - [atoms]: [BuiltinAtoms].
+/// - [interner]: [OptInterner].
+///
+/// ## Returns
+/// [CollRes] result.
 eval_join_nway(store: CollStore, args: [ValId], atoms: BuiltinAtoms, interner: OptInterner) -> CollRes {
   prim: Prim = #joinNWay;
   if args.len < 3 { #err(#typeMismatch(prim)) } else {

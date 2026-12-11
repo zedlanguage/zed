@@ -29,6 +29,13 @@ import kernel.tests.probe_eval_util.{
 import kernel.value_types.{TermId, val_family_raw};
 
 /// Builds a monotone `Lattice` fixpoint ascending `0 -> 1 -> ... -> n` via `min(x + 1, n)` and `max` join.
+///
+/// ## Params
+/// - [c0]: [EvalCtx].
+/// - [n]: `int`.
+///
+/// ## Returns
+/// `(EvalCtx, TermId)` result.
 local build_lattice_fix(c0: EvalCtx, n: int) -> (EvalCtx, TermId) {
   (c1, sx) = ctx_sym(c0, "x");
   (c2, sa) = ctx_sym(c1, "a");
@@ -47,6 +54,13 @@ local build_lattice_fix(c0: EvalCtx, n: int) -> (EvalCtx, TermId) {
 }
 
 /// Builds a `DefinednessFix` Fibonacci/reverse-order dependency DAG over `0..n`.
+///
+/// ## Params
+/// - [c0]: [EvalCtx].
+/// - [n]: `int`.
+///
+/// ## Returns
+/// `(EvalCtx, TermId)` result.
 local build_definedness_dag(c0: EvalCtx, n: int) -> (EvalCtx, TermId) {
   (c1, sf) = ctx_sym(c0, "f");
   (c2, sk) = ctx_sym(c1, "k");
@@ -69,7 +83,13 @@ local build_definedness_dag(c0: EvalCtx, n: int) -> (EvalCtx, TermId) {
   ctx_term(c17, #fix(sf, t_ef, t_step, #definedness(sk, t_dom)))
 }
 
-/// Builds a 2-key mutual `DefinednessFix` cycle (`f[0] = f[1]`, `f[1] = f[0]`) triggering `#undefinedCycle`.
+/// Builds a 2-key mutual `DefinednessFix` cycle (`f[0] = f[1]`, `f[1] = f[0]`) triggering [#undefinedCycle].
+///
+/// ## Params
+/// - [c0]: [EvalCtx].
+///
+/// ## Returns
+/// `(EvalCtx, TermId)` result.
 local build_definedness_cycle(c0: EvalCtx) -> (EvalCtx, TermId) {
   (c1, sf) = ctx_sym(c0, "f");
   (c2, sk) = ctx_sym(c1, "k");
@@ -87,6 +107,14 @@ local build_definedness_cycle(c0: EvalCtx) -> (EvalCtx, TermId) {
 }
 
 /// Builds a reverse-dependent `DefinednessFix` pushing to a bounded-capacity port (`fix_bounded`).
+///
+/// ## Params
+/// - [c0]: [EvalCtx].
+/// - [n]: `int`.
+/// - [cap]: `int`.
+///
+/// ## Returns
+/// `(EvalCtx, TermId, KernelPortsPair)` result.
 local build_bounded_port_fix(c0: EvalCtx, n: int, cap: int) -> (EvalCtx, TermId, KernelPortsPair) {
   (c1, sf) = ctx_sym(c0, "f");
   (c2, sk) = ctx_sym(c1, "k");
@@ -112,10 +140,21 @@ local build_bounded_port_fix(c0: EvalCtx, n: int, cap: int) -> (EvalCtx, TermId,
 }
 
 /// Carrier pairing a bounded port symbol and capacity limit for [build_bounded_port_fix].
+///
+/// ## Fields
+/// - [port]: `SymId` field.
+/// - [cap]: `int` field.
 struct KernelPortsPair { port: SymId, cap: int }
 
 /// Probes `Lattice` fix, `DefinednessFix` under `Pull`/`Rounds`/`Chaotic`, `UndefinedCycle`, and
 /// bounded-capacity port canonical replay (`probe_eval_fix_all`).
+///
+/// ## Params
+/// - [n]: `int`.
+/// - [sched_id]: `int`.
+///
+/// ## Returns
+/// `[int]` result.
 probe_eval_fix_all(n: int, sched_id: int) -> [int] {
   sched: FixSchedule = if sched_id == 0 { #pull } else if sched_id == 1 { #rounds } else { #chaotic(42) };
   cfg = EvalConfig(has_fuel: false, fuel: 0, fix_schedule: sched);
@@ -139,8 +178,17 @@ probe_eval_fix_all(n: int, sched_id: int) -> [int] {
   r_lat.concat(r_dag).concat(r_cyc).concat(r_bnd)
 }
 
-/// Builds a `Gen` term under guard position [pos] stepping `s' = s + step + 1` (`while s < n` for `#before`,
-/// `until s >= n` for `#after`).
+/// Builds a `Gen` term under guard position [pos] stepping `s' = s + step + 1` (`while s < n` for [#before],
+/// `until s >= n` for [#after]).
+///
+/// ## Params
+/// - [c0]: [EvalCtx].
+/// - [n]: `int`.
+/// - [pos]: [GuardPos].
+/// - [with_step_var]: `bool`.
+///
+/// ## Returns
+/// `(EvalCtx, TermId)` result.
 local build_gen_term(c0: EvalCtx, n: int, pos: GuardPos, with_step_var: bool) -> (EvalCtx, TermId) {
   (c1, ss) = ctx_sym(c0, "st");
   (c2, si) = ctx_sym(c1, "step");
@@ -161,6 +209,12 @@ local build_gen_term(c0: EvalCtx, n: int, pos: GuardPos, with_step_var: bool) ->
 
 /// Probes `Gen` with `Before` and `After` guards, optional `step_var`, failure-atom guard termination, and
 /// on-demand `At`/`Take`/`Slice`/`Count`/`Last` (`probe_eval_gen_ops`).
+///
+/// ## Params
+/// - [n]: `int`.
+///
+/// ## Returns
+/// `[int]` result.
 probe_eval_gen_ops(n: int) -> [int] {
   (c1, t_gb) = build_gen_term(ctx_new(), n, #before, true);
   (c2, t_ga) = build_gen_term(c1, n, #after, false);

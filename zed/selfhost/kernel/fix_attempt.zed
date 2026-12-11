@@ -2,6 +2,8 @@
 //! (`zed/selfhost/kernel/fix_attempt.zed`).
 //!
 //! Extracted from `crates/zed-kernel/src/fix_tx.rs` to keep every module under 500 LOC.
+//!
+//! Mirrors: crates/zed-kernel/src/fix_tx.rs
 
 import kernel.eval_hooks.{
   EvalBreakAttemptRes,
@@ -35,6 +37,14 @@ import kernel.value_ord_traits.{val_eq};
 import kernel.value_types.{FamilyId, ValArena, ValId};
 
 /// Checks whether [deps] already contains a value equal to [key].
+///
+/// ## Params
+/// - [va]: [ValArena].
+/// - [deps]: Array of [ValId].
+/// - [key]: [ValId].
+///
+/// ## Returns
+/// `bool` result.
 local deps_contains(va: ValArena, deps: [ValId], key: ValId) -> bool = loop i {
   initial .hit = false;
   while i < deps.len && !hit;
@@ -44,6 +54,17 @@ local deps_contains(va: ValArena, deps: [ValId], key: ValId) -> bool = loop i {
 }.hit;
 
 /// Finalizes a speculative definedness-`fix` attempt (`finish_attempt_result`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [fix_id]: [FamilyId].
+/// - [tx_mark]: [PortTxMark].
+/// - [journal_mark]: `int`.
+/// - [deps]: Array of [ValId].
+/// - [result]: [EvalOutcomeRes].
+///
+/// ## Returns
+/// [EvalBreakAttemptRes] result.
 session_finish_attempt_result(
   s: EvalSession,
   fix_id: FamilyId,
@@ -84,6 +105,15 @@ session_finish_attempt_result(
 };
 
 /// Evaluates `fix_id[key]` when [fix_id] is currently active on `s.active_fixes` (`lookup_active_fix_value`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [h]: [EvalHooks].
+/// - [fix_id]: [FamilyId].
+/// - [key]: [ValId].
+///
+/// ## Returns
+/// [EvalBreakValRes] result.
 session_lookup_active_fix_value(
   s: EvalSession,
   h: EvalHooks,

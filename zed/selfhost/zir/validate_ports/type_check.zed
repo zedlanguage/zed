@@ -131,11 +131,12 @@ local step_zir_type_eq(ta: ZirType, tb: ZirType, rest: [TypePair]) -> ([TypePair
 /// ## Returns
 /// `true` iff [a] and [b] are structurally identical.
 zir_type_eq(a: ZirType, b: ZirType) -> bool {
+  empty_p: [TypePair] = [];
   loop _step {
     initial stk: [TypePair] = [TypePair(a:, b:)];
     initial eq = true;
     while stk.len > 0 && eq;
-    (rest, p) = stk.pop() else #empty -> (stk, TypePair(a: #unknown, b: #unknown));
+    (rest, p) = stk.pop() else #empty -> (empty_p, TypePair(a: #unknown, b: #unknown));
     (nxt, ok) = step_zir_type_eq(p.a, p.b, rest);
     stk' = nxt;
     eq' = ok;
@@ -161,8 +162,22 @@ local push_fields(stk: [ZirType], fields: [ZirRecordField]) -> [ZirType] {
   }
 }
 
-/// Returns `true` iff [ty] contains a `#function` (directly or nested inside containers) whose signature
-/// mentions `#state(_)`, mirroring `type_check::fn_type_has_state`.
+/// Appends all types in [src] onto [dst] in-place (`RC=1`) without intermediate concat buffers.
+///
+/// ## Params
+/// - [dst]: Owned destination type stack.
+/// - [src]: Source types to append.
+///
+/// ## Returns
+/// Updated `[ZirType]`.
+local push_types(dst: [ZirType], src: [ZirType]) -> [ZirType] = loop i {
+  initial .acc = dst;
+  while i < src.len;
+  acc' = acc.push(src[i] else #outOfBounds -> #unknown);
+}.acc;
+
+/// Returns `true` iff [ty] is a `#func` or compound type whose nested `#func` mentions `#state(_)`, mirroring
+/// `type_check::fn_type_has_state`.
 ///
 /// ## Params
 /// - [ty]: Root `ZirType` to inspect.
@@ -182,11 +197,12 @@ fn_type_has_state(ty: ZirType) -> bool {
     _ -> false,
   };
   if !is_compound { false } else {
+    empty_t: [ZirType] = [];
     loop _step {
       initial stk: [ZirType] = [ty];
       initial hit = false;
       while stk.len > 0 && !hit;
-      (rest, cur) = stk.pop() else #empty -> (stk, #unknown);
+      (rest, cur) = stk.pop() else #empty -> (empty_t, #unknown);
       match cur {
         #func(_, _) -> if type_has_state(cur) {
           hit' = true;
@@ -207,10 +223,10 @@ fn_type_has_state(ty: ZirType) -> bool {
           stk' = rest.push(k).push(v);
         },
         #tuple(elems) -> {
-          stk' = rest.concat(elems);
+          stk' = push_types(rest, elems);
         },
         #union(elems) -> {
-          stk' = rest.concat(elems);
+          stk' = push_types(rest, elems);
         },
         #record(fields) -> {
           stk' = push_fields(rest, fields);
@@ -261,18 +277,19 @@ state_slot_type_mismatch(val_ty: OptZirType, slot_ty: ZirType) -> bool {
 /// ## Returns
 /// `true` iff `#unknown` occurs anywhere in the signature.
 fn_sig_has_unknown(params: [ZirType], results: [ZirType]) -> bool {
+  empty_t: [ZirType] = [];
   loop _step {
-    initial stk = params.concat(results);
+    initial stk = push_types(params, results);
     initial hit = false;
     while stk.len > 0 && !hit;
-    (rest, cur) = stk.pop() else #empty -> (stk, #unit);
+    (rest, cur) = stk.pop() else #empty -> (empty_t, #unit);
     match cur {
       #unknown -> {
         hit' = true;
         stk' = rest;
       },
       #func(ft_params, ft_results) -> {
-        stk' = rest.concat(ft_params).concat(ft_results);
+        stk' = push_types(push_types(rest, ft_params), ft_results);
       },
       #array(inner) -> {
         stk' = rest.push(inner);
@@ -287,10 +304,10 @@ fn_sig_has_unknown(params: [ZirType], results: [ZirType]) -> bool {
         stk' = rest.push(k).push(v);
       },
       #tuple(elems) -> {
-        stk' = rest.concat(elems);
+        stk' = push_types(rest, elems);
       },
       #union(elems) -> {
-        stk' = rest.concat(elems);
+        stk' = push_types(rest, elems);
       },
       #record(fields) -> {
         stk' = push_fields(rest, fields);
@@ -388,11 +405,12 @@ local check_fn_sig_lists(stk: [TypePair], xs: [ZirType], ys: [ZirType]) -> ([Typ
 /// ## Returns
 /// `true` iff all `State`-bearing function positions agree.
 fn_state_types_compatible(a: ZirType, b: ZirType) -> bool {
+  empty_p: [TypePair] = [];
   loop _step {
     initial stk: [TypePair] = [TypePair(a:, b:)];
     initial ok = true;
     while stk.len > 0 && ok;
-    (rest, p) = stk.pop() else #empty -> (stk, TypePair(a: #unknown, b: #unknown));
+    (rest, p) = stk.pop() else #empty -> (empty_p, TypePair(a: #unknown, b: #unknown));
     (nxt, step_ok) = match p.a {
       #func(fa_params, fa_results) -> match p.b {
         #func(fb_params, fb_results) -> if fa_params.len != fb_params.len

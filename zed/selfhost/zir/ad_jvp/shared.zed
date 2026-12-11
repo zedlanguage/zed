@@ -37,31 +37,74 @@ import num.rat.{rat_from_int};
 import span.types.{span_synthetic};
 
 /// Floating-point semantics mode (`StrictIeee` keeps IEEE behavior at kinks; `Reals` uses real calculus).
+///
+/// ## Variants
+/// - [#strictIeee]: Preserves IEEE 754 `NaN`/signed-zero semantics at kinks.
+/// - [#reals]: Uses real-analysis derivative rules.
 type JvpMode = #strictIeee | #reals;
 
 /// Policy at non-differentiable points: emit the given atom, or use a zero subgradient.
+///
+/// ## Variants
+/// - [#notDifferentiableAtom]: Emits the specified failure atom symbol at kink points.
+/// - [#zeroSubgradient]: Emits scalar `0` at kink points.
 type JvpKinkPolicy = #notDifferentiableAtom(SymId) | #zeroSubgradient;
 
 /// Elementary math operation with a known derivative rule.
+///
+/// ## Variants
+/// - [#sin]: Unary sine (`cos` companion).
+/// - [#cos]: Unary cosine (`sin` companion).
+/// - [#tan]: Unary tangent (`cos` companion).
+/// - [#exp]: Unary natural exponential.
+/// - [#log]: Unary natural logarithm.
+/// - [#sqrt]: Unary square root.
+/// - [#fma]: Ternary fused multiply-add.
+/// - [#min]: Binary minimum (kink at equality).
+/// - [#max]: Binary maximum (kink at equality).
 type JvpMathOp = #sin | #cos | #tan | #exp | #log | #sqrt | #fma | #min | #max;
 
 /// Optional [JvpMathOp].
+///
+/// ## Variants
+/// - [#none]: No math catalog operation.
+/// - [#some]: Present [JvpMathOp].
 type OptMathOp = #none | #some(JvpMathOp);
 
 /// One `(func, op)` catalog binding, as yielded by `iter_funcs`.
+///
+/// ## Fields
+/// - [func]: Registered [FuncId].
+/// - [op]: Associated [JvpMathOp].
 struct MathCatalogEntry { func: FuncId, op: JvpMathOp }
 
-/// Catalog of elementary math functions: `by_func` maps a function to its op, `by_op` maps an op index
-/// ([jvp_math_op_idx]) to its function.
+/// Catalog of elementary math functions mapping between `FuncId` and [JvpMathOp].
+///
+/// ## Fields
+/// - [by_func]: Maps `FuncId` to its registered [JvpMathOp].
+/// - [by_op]: Maps [jvp_math_op_idx] to its registered [FuncId].
 struct JvpMathCatalog { by_func: Map(int, JvpMathOp), by_op: Map(int, FuncId) }
 
 /// Scalar carrier type of a differentiable leaf.
+///
+/// ## Variants
+/// - [#f64]: IEEE 754 binary64.
+/// - [#f32]: IEEE 754 binary32.
+/// - [#rat]: Exact arbitrary-precision rational.
 type ScalarCarrier = #f64 | #f32 | #rat;
 
 /// Optional [ScalarCarrier].
+///
+/// ## Variants
+/// - [#none]: Non-differentiable scalar or compound type.
+/// - [#some]: Present [ScalarCarrier].
 type OptScalarCarrier = #none | #some(ScalarCarrier);
 
 /// Optional [ZirType].
+///
+/// ## Variants
+/// - [#none]: Absent type.
+/// - [#some]: Present [ZirType].
 type OptZirType = #none | #some(ZirType);
 
 /// Number of arguments taken by [op] (Rust `JvpMathOp::arity`).
@@ -236,38 +279,44 @@ scalar_carrier_of(ty: ZirType) -> OptScalarCarrier = match ty {
 
 /// Returns `true` iff [ty] reaches an `f64`, `f32`, or `rat` leaf through tuples, unions, records, arrays, or
 /// function signatures (Rust `is_differentiable_zir_type`, iterative).
-is_differentiable_zir_type(ty: ZirType) -> bool = loop {
-  initial stk: [ZirType] = [ty];
-  initial .found = false;
-  while stk.len > 0 && !found;
-  (rest, cur) = stk.pop() else #empty -> (stk, #unit);
-  found' = match cur { #f64 -> true, #f32 -> true, #rat -> true, _ -> false };
-  stk' = match cur {
-    #tuple(elems) -> push_types(rest, elems),
-    #union(elems) -> push_types(rest, elems),
-    #record(fields) -> push_field_types(rest, fields),
-    #array(elem) -> rest.push(elem),
-    #func(params, results) -> push_types(push_types(rest, params), results),
-    _ -> rest,
-  };
-}.found;
+is_differentiable_zir_type(ty: ZirType) -> bool {
+  empty_t: [ZirType] = [];
+  loop {
+    initial stk: [ZirType] = [ty];
+    initial .found = false;
+    while stk.len > 0 && !found;
+    (rest, cur) = stk.pop() else #empty -> (empty_t, #unit);
+    found' = match cur { #f64 -> true, #f32 -> true, #rat -> true, _ -> false };
+    stk' = match cur {
+      #tuple(elems) -> push_types(rest, elems),
+      #union(elems) -> push_types(rest, elems),
+      #record(fields) -> push_field_types(rest, fields),
+      #array(elem) -> rest.push(elem),
+      #func(params, results) -> push_types(push_types(rest, params), results),
+      _ -> rest,
+    };
+  }.found
+}
 
 /// Returns `true` iff [ty] carries an atom arm anywhere through tuples, unions, records, or arrays (Rust
 /// `type_has_atom_union`, iterative).
-type_has_atom_union(ty: ZirType) -> bool = loop {
-  initial stk: [ZirType] = [ty];
-  initial .found = false;
-  while stk.len > 0 && !found;
-  (rest, cur) = stk.pop() else #empty -> (stk, #unit);
-  found' = match cur { #atomAny -> true, #atomSym(_) -> true, _ -> false };
-  stk' = match cur {
-    #tuple(elems) -> push_types(rest, elems),
-    #union(elems) -> push_types(rest, elems),
-    #record(fields) -> push_field_types(rest, fields),
-    #array(elem) -> rest.push(elem),
-    _ -> rest,
-  };
-}.found;
+type_has_atom_union(ty: ZirType) -> bool {
+  empty_t: [ZirType] = [];
+  loop {
+    initial stk: [ZirType] = [ty];
+    initial .found = false;
+    while stk.len > 0 && !found;
+    (rest, cur) = stk.pop() else #empty -> (empty_t, #unit);
+    found' = match cur { #atomAny -> true, #atomSym(_) -> true, _ -> false };
+    stk' = match cur {
+      #tuple(elems) -> push_types(rest, elems),
+      #union(elems) -> push_types(rest, elems),
+      #record(fields) -> push_field_types(rest, fields),
+      #array(elem) -> rest.push(elem),
+      _ -> rest,
+    };
+  }.found
+}
 
 /// Work frame of the iterative [attach_not_diff_atom] rebuild.
 local type AttachFrame = #enter(ZirType) | #tuple(int) | #record([SymId]) | #array | #union(int);
@@ -278,16 +327,18 @@ attach_not_diff_atom(ty: ZirType, not_diff_atom: #none | #some(SymId)) -> ZirTyp
   #none -> ty,
   #some(sym) -> if !is_differentiable_zir_type(ty) { ty } else {
     atom: ZirType = #atomSym(sym);
+    empty_f: [AttachFrame] = [];
+    empty_t: [ZirType] = [];
     st = loop {
       initial frames: [AttachFrame] = [#enter(ty)];
       initial .vals: [ZirType] = [];
       while frames.len > 0;
-      (rest, frame) = frames.pop() else #empty -> (frames, #array);
+      (rest, frame) = frames.pop() else #empty -> (empty_f, #array);
       (f2, v2) = step_attach(frame, atom, rest, vals);
       frames' = f2;
       vals' = v2;
     };
-    (_, last) = st.vals.pop() else #empty -> (st.vals, #unit);
+    (_, last) = st.vals.pop() else #empty -> (empty_t, #unit);
     last
   },
 };
@@ -307,7 +358,8 @@ local step_attach(frame: AttachFrame, atom: ZirType, frames: [AttachFrame], vals
     (frames, pre.push(#record(zip_rec_fields(names, tail))))
   },
   #array -> {
-    (rest, elem) = vals.pop() else #empty -> (vals, #unit);
+    empty_t: [ZirType] = [];
+    (rest, elem) = vals.pop() else #empty -> (empty_t, #unit);
     (frames, rest.push(#array(elem)))
   },
   #union(len) -> {

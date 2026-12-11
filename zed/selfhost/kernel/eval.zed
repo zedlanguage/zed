@@ -3,6 +3,8 @@
 //!
 //! Mirrors `crates/zed-kernel/src/eval.rs` 1-to-1: flat heap `[Frame]` worklist with `O(1)` tail-call frame
 //! reuse so arbitrarily deep expressions and calls never overflow the OS stack.
+//!
+//! Mirrors: crates/zed-kernel/src/eval.rs
 
 import intern.interner.{SymId};
 
@@ -73,6 +75,12 @@ import kernel.value_coll_sort.{val_record_get, val_record_new};
 import kernel.value_types.{Closure, RecordEntry, TermId, ValId, val_get, val_is_atom};
 
 /// Returns `true` when [prim] supports zero-clone borrowed variable indexing (`VarIndex`).
+///
+/// ## Params
+/// - [prim]: [Prim].
+///
+/// ## Returns
+/// `bool` result.
 local is_var_index_prim(prim: Prim) -> bool = match prim {
   #tupleGet -> true,
   #at -> true,
@@ -82,6 +90,12 @@ local is_var_index_prim(prim: Prim) -> bool = match prim {
 };
 
 /// Returns `true` when [prim] executes directly on the flat higher-order trampoline.
+///
+/// ## Params
+/// - [prim]: [Prim].
+///
+/// ## Returns
+/// `bool` result.
 local is_trampoline_prim(prim: Prim) -> bool = match prim {
   #refine -> true,
   #find -> true,
@@ -91,7 +105,16 @@ local is_trampoline_prim(prim: Prim) -> bool = match prim {
   _ -> false,
 };
 
-/// Evaluates one `Term` node into a [StepTarget] (`step_eval_term`).
+/// Evaluates one [Term] node into a [StepTarget] (`step_eval_term`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [tid]: [TermId].
+/// - [term]: [Term].
+/// - [frames]: Array of [Frame].
+///
+/// ## Returns
+/// [StepTargetRes] result.
 local step_eval_term(s: EvalSession, tid: TermId, term: Term, frames: [Frame]) -> StepTargetRes = match term {
   #lit(val) -> #ok(s, #apply(val), frames),
   #var(sym) -> {
@@ -128,6 +151,15 @@ local step_eval_term(s: EvalSession, tid: TermId, term: Term, frames: [Frame]) -
 };
 
 /// Evaluates `Frame::ElseExpr` (`apply_else_frame`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [tid]: [TermId].
+/// - [val]: [ValId].
+/// - [frames]: Array of [Frame].
+///
+/// ## Returns
+/// [FrameStepRes] result.
 local apply_else_frame(s: EvalSession, tid: TermId, val: ValId, frames: [Frame]) -> FrameStepRes = match (
   term_get(s.arena, tid),
   val_get(s.store.vals, val),
@@ -148,6 +180,15 @@ local apply_else_frame(s: EvalSession, tid: TermId, val: ValId, frames: [Frame])
 };
 
 /// Evaluates `Frame::MatchScrutinee` (`apply_match_frame`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [tid]: [TermId].
+/// - [val]: [ValId].
+/// - [frames]: Array of [Frame].
+///
+/// ## Returns
+/// [FrameStepRes] result.
 local apply_match_frame(
   s: EvalSession,
   tid: TermId,
@@ -164,6 +205,15 @@ local apply_match_frame(
 };
 
 /// Evaluates `Frame::AppCallee` (`apply_app_callee`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [val]: [ValId].
+/// - [tid]: [TermId].
+/// - [frames]: Array of [Frame].
+///
+/// ## Returns
+/// [FrameStepRes] result.
 local apply_app_callee(
   s: EvalSession,
   val: ValId,
@@ -182,6 +232,17 @@ local apply_app_callee(
 };
 
 /// Completes sequential evaluation of compound/prim/app terms (`finish_seq`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [h]: [EvalHooks].
+/// - [tid]: [TermId].
+/// - [callee]: [OptVal].
+/// - [vals]: Array of [ValId].
+/// - [frames]: Array of [Frame].
+///
+/// ## Returns
+/// [FrameStepRes] result.
 local finish_seq(
   s: EvalSession,
   h: EvalHooks,
@@ -229,6 +290,16 @@ local finish_seq(
 };
 
 /// Steps one continuation [Frame] on the core trampoline (`step_apply_frame`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [h]: [EvalHooks].
+/// - [frame]: [Frame].
+/// - [val]: [ValId].
+/// - [frames]: Array of [Frame].
+///
+/// ## Returns
+/// [FrameStepRes] result.
 local step_apply_frame(
   s: EvalSession,
   h: EvalHooks,
@@ -287,6 +358,15 @@ local step_apply_frame(
 };
 
 /// Loop state for [eval_term_internal].
+///
+/// ## Fields
+/// - [s]: [EvalSession] field.
+/// - [frames]: Array of [Frame] field.
+/// - [target]: [StepTarget] field.
+/// - [done]: `bool` field.
+/// - [has_err]: `bool` field.
+/// - [err_v]: [KernelError] field.
+/// - [out]: [EvalOutcome] field.
 local struct EvalLoopSt {
   s: EvalSession,
   frames: [Frame],
@@ -326,6 +406,14 @@ local step_eval_loop(st: EvalLoopSt, h: EvalHooks) -> EvalLoopSt {
 }
 
 /// Core explicit iterative stack-machine evaluator loop (zero native recursion) (`eval_term_internal`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [h]: [EvalHooks].
+/// - [root]: [TermId].
+///
+/// ## Returns
+/// [EvalOutcomeRes] result.
 eval_term_internal(s: EvalSession, h: EvalHooks, root: TermId) -> EvalOutcomeRes {
   st = loop {
     initial .cur = EvalLoopSt(
@@ -345,6 +433,14 @@ eval_term_internal(s: EvalSession, h: EvalHooks, root: TermId) -> EvalOutcomeRes
 }
 
 /// Evaluates [root] without forcing top-level lazy families (`EvalSession::eval_raw`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [h]: [EvalHooks].
+/// - [root]: [TermId].
+///
+/// ## Returns
+/// [EvalValRes] result.
 eval_session_eval_raw_with_hooks(
   s: EvalSession,
   h: EvalHooks,
@@ -356,6 +452,14 @@ eval_session_eval_raw_with_hooks(
 };
 
 /// Evaluates [root] and materializes any finite lazy family in the result (`EvalSession::eval`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [h]: [EvalHooks].
+/// - [root]: [TermId].
+///
+/// ## Returns
+/// [EvalValRes] result.
 eval_session_eval_with_hooks(
   s: EvalSession,
   h: EvalHooks,

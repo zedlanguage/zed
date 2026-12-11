@@ -9,9 +9,21 @@ import zir.facts.{ZirRecordField, ZirType};
 import intern.interner.{SymId, sym_id};
 
 /// Pair of types queued for iterative structural comparison in [zir_type_eq].
+///
+/// ## Fields
+/// - [a]: Left [ZirType] operand.
+/// - [b]: Right [ZirType] operand.
 local struct TypePair { a: ZirType, b: ZirType }
 
 /// Pushes the pairwise elements of [xs] and [ys] (equal length) onto [stk].
+///
+/// ## Params
+/// - [stk]: Owned [TypePair] work stack.
+/// - [xs]: Left [ZirType] slice.
+/// - [ys]: Right [ZirType] slice of equal length.
+///
+/// ## Returns
+/// Extended `[TypePair]` stack.
 local push_type_pairs(stk: [TypePair], xs: [ZirType], ys: [ZirType]) -> [TypePair] = loop i {
   initial .out = stk;
   while i < xs.len;
@@ -20,7 +32,15 @@ local push_type_pairs(stk: [TypePair], xs: [ZirType], ys: [ZirType]) -> [TypePai
   out' = out.push(TypePair(a:, b:));
 }.out;
 
-/// Pushes the field type pairs of [fa] and [fb] onto [stk]; `false` when names or lengths differ.
+/// Pushes the field type pairs of [fa] and [fb] onto [stk]; returns `false` when names or lengths differ.
+///
+/// ## Params
+/// - [stk]: Owned [TypePair] work stack.
+/// - [fa]: Left record fields.
+/// - [fb]: Right record fields.
+///
+/// ## Returns
+/// Pair `(updated_stack, matched)`.
 local push_record_pairs(stk: [TypePair], fa: [ZirRecordField], fb: [ZirRecordField]) -> ([TypePair], bool) {
   if fa.len != fb.len { (stk, false) } else {
     r = loop i {
@@ -84,12 +104,20 @@ local step_type_eq(ta: ZirType, tb: ZirType, rest: [TypePair]) -> ([TypePair], b
 };
 
 /// Structural equality on [ZirType] matching the derived Rust `PartialEq`, using an explicit work stack.
+///
+/// ## Params
+/// - [a]: Left [ZirType].
+/// - [b]: Right [ZirType].
+///
+/// ## Returns
+/// `true` iff [a] and [b] have identical structure, field names, and symbol IDs.
 zir_type_eq(a: ZirType, b: ZirType) -> bool {
+  empty_p: [TypePair] = [];
   loop {
     initial stk: [TypePair] = [TypePair(a:, b:)];
     initial .eq = true;
     while stk.len > 0 && eq;
-    (rest, p) = stk.pop() else #empty -> ([], TypePair(a: #unknown, b: #unknown));
+    (rest, p) = stk.pop() else #empty -> (empty_p, TypePair(a: #unknown, b: #unknown));
     (nxt, ok) = step_type_eq(p.a, p.b, rest);
     stk' = nxt;
     eq' = ok;
@@ -97,6 +125,13 @@ zir_type_eq(a: ZirType, b: ZirType) -> bool {
 }
 
 /// Splits the last [count] items off [vals], returning `(prefix, tail)` in original order.
+///
+/// ## Params
+/// - [vals]: Source [ZirType] stack.
+/// - [count]: Number of trailing items to detach.
+///
+/// ## Returns
+/// Pair `(prefix, tail)`.
 split_tail_types(vals: [ZirType], count: int) -> ([ZirType], [ZirType]) {
   start = if vals.len >= count then vals.len - count else 0;
   prefix = loop i {
@@ -115,6 +150,13 @@ split_tail_types(vals: [ZirType], count: int) -> ([ZirType], [ZirType]) {
 }
 
 /// Zips field names [names] with types [tys] into record fields.
+///
+/// ## Params
+/// - [names]: Ordered field `SymId` list.
+/// - [tys]: Matching [ZirType] list.
+///
+/// ## Returns
+/// Zipped `[ZirRecordField]` list truncated to `min(names.len, tys.len)`.
 zip_rec_fields(names: [SymId], tys: [ZirType]) -> [ZirRecordField] {
   n = if names.len <= tys.len then names.len else tys.len;
   loop i {
@@ -126,7 +168,13 @@ zip_rec_fields(names: [SymId], tys: [ZirType]) -> [ZirRecordField] {
   }.out
 }
 
-/// Returns the field names of [fields] in order.
+/// Returns the field names of [fields] in declaration order.
+///
+/// ## Params
+/// - [fields]: Source `[ZirRecordField]` entries.
+///
+/// ## Returns
+/// Extracted `[SymId]` field names.
 record_field_names(fields: [ZirRecordField]) -> [SymId] = loop i {
   initial .out: [SymId] = [];
   while i < fields.len;
@@ -134,7 +182,14 @@ record_field_names(fields: [ZirRecordField]) -> [SymId] = loop i {
   out' = out.push(f.field);
 }.out;
 
-/// Appends every type in [xs] onto work stack [stk].
+/// Appends every type in [xs] onto work stack [stk] in place (`RC=1`).
+///
+/// ## Params
+/// - [stk]: Owned [ZirType] work stack.
+/// - [xs]: Types to append.
+///
+/// ## Returns
+/// Extended `[ZirType]` stack.
 push_types(stk: [ZirType], xs: [ZirType]) -> [ZirType] = loop i {
   initial .out = stk;
   while i < xs.len;
@@ -142,7 +197,14 @@ push_types(stk: [ZirType], xs: [ZirType]) -> [ZirType] = loop i {
   out' = out.push(t);
 }.out;
 
-/// Appends every field type of [fields] onto work stack [stk].
+/// Appends every field type of [fields] onto work stack [stk] in place (`RC=1`).
+///
+/// ## Params
+/// - [stk]: Owned [ZirType] work stack.
+/// - [fields]: Source record fields whose `ty` values are appended.
+///
+/// ## Returns
+/// Extended `[ZirType]` stack.
 push_field_types(stk: [ZirType], fields: [ZirRecordField]) -> [ZirType] = loop i {
   initial .out = stk;
   while i < fields.len;

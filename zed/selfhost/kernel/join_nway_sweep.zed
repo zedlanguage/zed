@@ -2,6 +2,8 @@
 //! range-algebra span operations (`zed/selfhost/kernel/join_nway_sweep.zed`).
 //!
 //! Mirrors the algorithmic sweep and range-algebra core of `crates/zed-kernel/src/join_nway_prims.rs`.
+//!
+//! Mirrors: crates/zed-kernel/src/join_nway_prims.rs
 
 import kernel.error.{OptInterner};
 
@@ -20,18 +22,43 @@ RANGE_ALG_UNION = 4;
 RANGE_ALG_INTERSECT = 5;
 
 /// Parsed interval join entry `(lo, hi, orig_idx, payload)`.
+///
+/// ## Fields
+/// - [lo]: [ValId] field.
+/// - [hi]: [ValId] field.
+/// - [idx]: `int` field.
+/// - [val]: [ValId] field.
 struct IvTriple { lo: ValId, hi: ValId, idx: int, val: ValId }
 
 /// Coordinate-compressed integer rank pair `(lo_rank, hi_rank)`.
+///
+/// ## Fields
+/// - [lo]: `int` field.
+/// - [hi]: `int` field.
 struct RankPair { lo: int, hi: int }
 
 /// Min-heap expiry entry `(hi_rank, r_idx)` for `sweep_interval_overlaps`.
+///
+/// ## Fields
+/// - [hi_rank]: `int` field.
+/// - [r_idx]: `int` field.
 struct ExpiryItem { hi_rank: int, r_idx: int }
 
 /// Canonical half-open range span `(lo, hi)`.
+///
+/// ## Fields
+/// - [lo]: [ValId] field.
+/// - [hi]: [ValId] field.
 struct ValSpan { lo: ValId, hi: ValId }
 
 /// Returns `true` when [a] strictly precedes [b] in the expiry min-heap.
+///
+/// ## Params
+/// - [a]: [ExpiryItem].
+/// - [b]: [ExpiryItem].
+///
+/// ## Returns
+/// `bool` result.
 expiry_lt(a: ExpiryItem, b: ExpiryItem) -> bool = if a.hi_rank != b.hi_rank { a.hi_rank < b.hi_rank } else {
   a.r_idx < b.r_idx
 };
@@ -52,6 +79,13 @@ local set_val_span(xs: [ValSpan], idx: int, val: ValSpan) -> [ValSpan] = if idx 
 } else { xs };
 
 /// Pushes [item] onto binary min-heap [heap] in `O(log n)` time.
+///
+/// ## Params
+/// - [heap]: Array of [ExpiryItem].
+/// - [item]: [ExpiryItem].
+///
+/// ## Returns
+/// Array of [ExpiryItem] values.
 heap_push(heap: [ExpiryItem], item: ExpiryItem) -> [ExpiryItem] {
   d = ExpiryItem(hi_rank: 0, r_idx: 0);
   h0 = heap.push(item);
@@ -198,7 +232,7 @@ compress_interval_ranks(va: ValArena, l_iv: [IvTriple], r_iv: [IvTriple], intern
 /// Active interval list + min-heap expiry queue state during sweep.
 struct SweepActive { prev: [int], next: [int], head: int, tail: int, cursor: int, expiry: [ExpiryItem] }
 
-/// Inserts newly-starting right intervals and expires ended right intervals at `lr_lo`.
+/// Inserts newly-starting right intervals and expires ended right intervals at [lr_lo].
 sweep_advance_active(act: SweepActive, r_ranks: [RankPair], lr_lo: int, half_open: bool) -> SweepActive {
   m = r_ranks.len;
   dr = RankPair(lo: 0, hi: 0);
@@ -376,8 +410,14 @@ canonicalize_spans(va: ValArena, spans: [ValSpan], interner: OptInterner) -> [Va
 /// Computes canonical union, intersection, or difference of two canonical half-open span arrays.
 range_algebra_spans(va: ValArena, a: [ValSpan], b: [ValSpan], mode: int, interner: OptInterner) -> [ValSpan] {
   ds = ValSpan(lo: ValId(raw: 0), hi: ValId(raw: 0));
-  if mode == RANGE_ALG_UNION { canonicalize_spans(va, a.concat(b), interner) } else if mode
-    == RANGE_ALG_INTERSECT {
+  if mode == RANGE_ALG_UNION {
+    both = loop i {
+      initial .acc = a;
+      while i < b.len;
+      acc' = acc.push(b[i] else #outOfBounds -> ds);
+    }.acc;
+    canonicalize_spans(va, both, interner)
+  } else if mode == RANGE_ALG_INTERSECT {
     loop {
       initial i = 0;
       initial j = 0;

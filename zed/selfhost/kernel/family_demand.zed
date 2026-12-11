@@ -2,6 +2,8 @@
 //! over lazy families (`zed/selfhost/kernel/family_demand.zed`).
 //!
 //! Mirrors `crates/zed-kernel/src/family_demand.rs` 1-to-1 in `O(depth)` time and `O(1)` OS stack space.
+//!
+//! Mirrors: crates/zed-kernel/src/family_demand.rs
 
 import kernel.eval_hooks.{
   EvalBreakBoolRes,
@@ -52,6 +54,17 @@ import kernel.value_types.{FamilyId, ValId};
 import num.error.{ord_is_lt};
 
 /// Handles non-delegating [ContainsTag] variants (`Reindex`, `Take`/`Slice`, `Drop`, `Gen`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [h]: [EvalHooks].
+/// - [cur]: [FamilyId].
+/// - [tag]: [ContainsTag].
+/// - [key]: [ValId].
+/// - [stack]: Array of [DemandFrame].
+///
+/// ## Returns
+/// `#cont(s: EvalSession, next: FamilyId) | #done(res: DemandStepRes)` result.
 local step_contains_special(
   s: EvalSession,
   h: EvalHooks,
@@ -99,9 +112,24 @@ local step_contains_special(
 };
 
 /// Loop state for [step_contains].
+///
+/// ## Fields
+/// - [s]: [EvalSession] field.
+/// - [cur]: [FamilyId] field.
+/// - [done]: `bool` field.
+/// - [out]: [DemandStepRes] field.
 local struct ContainsLoopSt { s: EvalSession, cur: FamilyId, done: bool, out: DemandStepRes }
 
 /// Steps [step_contains] once.
+///
+/// ## Params
+/// - [st]: [ContainsLoopSt].
+/// - [h]: [EvalHooks].
+/// - [key]: [ValId].
+/// - [stack]: Array of [DemandFrame].
+///
+/// ## Returns
+/// [ContainsLoopSt] result.
 local step_contains_loop(
   st: ContainsLoopSt,
   h: EvalHooks,
@@ -116,6 +144,16 @@ local step_contains_loop(
 }
 
 /// Steps one `#contains(fid)` frame (`step_contains`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [h]: [EvalHooks].
+/// - [fid_in]: [FamilyId].
+/// - [key]: [ValId].
+/// - [stack]: Array of [DemandFrame].
+///
+/// ## Returns
+/// [DemandStepRes] result.
 local step_contains(
   s: EvalSession,
   h: EvalHooks,
@@ -129,9 +167,24 @@ local step_contains(
 }.cur.out;
 
 /// Loop state for [push_map_chain_lookup].
+///
+/// ## Fields
+/// - [cur]: [FamilyId] field.
+/// - [layers]: Array of [MapLayer] field.
+/// - [done]: `bool` field.
+/// - [hit]: `bool` field.
+/// - [hit_val]: [ValId] field.
 local struct MapChainSt { cur: FamilyId, layers: [MapLayer], done: bool, hit: bool, hit_val: ValId }
 
 /// Steps [push_map_chain_lookup] once.
+///
+/// ## Params
+/// - [st]: [MapChainSt].
+/// - [s]: [EvalSession].
+/// - [key]: [ValId].
+///
+/// ## Returns
+/// [MapChainSt] result.
 local step_map_chain(st: MapChainSt, s: EvalSession, key: ValId) -> MapChainSt {
   nd = family_get(s.families, st.cur);
   if !nd.valid { st with { done = true } } else {
@@ -151,6 +204,15 @@ local step_map_chain(st: MapChainSt, s: EvalSession, key: ValId) -> MapChainSt {
 }
 
 /// Unwinds consecutive uncached `Map` views in `O(depth)` (`push_map_chain_lookup`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [first]: [MapLayer].
+/// - [key]: [ValId].
+/// - [stack]: Array of [DemandFrame].
+///
+/// ## Returns
+/// [DemandStepRes] result.
 local push_map_chain_lookup(
   s: EvalSession,
   first: MapLayer,
@@ -180,6 +242,17 @@ local push_map_chain_lookup(
 }
 
 /// Steps one deferred [LookupAction] (`step_lookup_action`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [h]: [EvalHooks].
+/// - [fid]: [FamilyId].
+/// - [key]: [ValId].
+/// - [action]: [LookupAction].
+/// - [stack]: Array of [DemandFrame].
+///
+/// ## Returns
+/// [DemandStepRes] result.
 local step_lookup_action(
   s: EvalSession,
   h: EvalHooks,
@@ -224,6 +297,16 @@ local step_lookup_action(
 };
 
 /// Steps one `#lookup(fid)` frame (`step_lookup`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [h]: [EvalHooks].
+/// - [fid]: [FamilyId].
+/// - [key]: [ValId].
+/// - [stack]: Array of [DemandFrame].
+///
+/// ## Returns
+/// [DemandStepRes] result.
 local step_lookup(
   s: EvalSession,
   h: EvalHooks,
@@ -242,6 +325,13 @@ local step_lookup(
 };
 
 /// Loop state for [run_demand].
+///
+/// ## Fields
+/// - [s]: [EvalSession] field.
+/// - [stack]: Array of [DemandFrame] field.
+/// - [res]: [DemandResult] field.
+/// - [has_brk]: `bool` field.
+/// - [brk_v]: [EvalBreak] field.
 local struct DemandLoopSt {
   s: EvalSession,
   stack: [DemandFrame],
@@ -251,6 +341,15 @@ local struct DemandLoopSt {
 }
 
 /// Steps [run_demand] once.
+///
+/// ## Params
+/// - [st]: [DemandLoopSt].
+/// - [h]: [EvalHooks].
+/// - [initial_fr]: [DemandFrame].
+/// - [key]: [ValId].
+///
+/// ## Returns
+/// [DemandLoopSt] result.
 local step_run_demand(st: DemandLoopSt, h: EvalHooks, initial_fr: DemandFrame, key: ValId) -> DemandLoopSt {
   empty_f: [DemandFrame] = [];
   (rest, fr) = st.stack.pop() else #empty -> (empty_f, initial_fr);
@@ -267,6 +366,15 @@ local step_run_demand(st: DemandLoopSt, h: EvalHooks, initial_fr: DemandFrame, k
 }
 
 /// Iterative worklist driver shared by [family_contains_key] and [demand_lookup] (`run_demand`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [h]: [EvalHooks].
+/// - [initial_fr]: [DemandFrame].
+/// - [key]: [ValId].
+///
+/// ## Returns
+/// `( EvalSession, DemandResult, bool, EvalBreak, )` result.
 local run_demand(s: EvalSession, h: EvalHooks, initial_fr: DemandFrame, key: ValId) -> (
   EvalSession,
   DemandResult,
@@ -288,12 +396,30 @@ local run_demand(s: EvalSession, h: EvalHooks, initial_fr: DemandFrame, key: Val
 }
 
 /// Iteratively evaluates `key in fid` in `O(depth)` time and `O(1)` OS stack space (`family_contains_key`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [h]: [EvalHooks].
+/// - [fid]: [FamilyId].
+/// - [key]: [ValId].
+///
+/// ## Returns
+/// [EvalBreakBoolRes] result.
 family_contains_key(s: EvalSession, h: EvalHooks, fid: FamilyId, key: ValId) -> EvalBreakBoolRes {
   (s1, res, has_brk, brk_v) = run_demand(s, h, #contains(fid), key);
   if has_brk { #brk(s1, brk_v) } else { #ok(s1, match res { #bool(b) -> b, #val(_) -> false }) }
 }
 
 /// Iteratively evaluates a demand-driven lookup `fid[key]` (`demand_lookup`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [h]: [EvalHooks].
+/// - [fid]: [FamilyId].
+/// - [key]: [ValId].
+///
+/// ## Returns
+/// [EvalBreakValRes] result.
 demand_lookup(s: EvalSession, h: EvalHooks, fid: FamilyId, key: ValId) -> EvalBreakValRes {
   (s1, res, has_brk, brk_v) = run_demand(s, h, #lookup(fid), key);
   if has_brk { #brk(s1, brk_v) } else {

@@ -110,11 +110,16 @@ local record_capture(
           owner_nid = active_owner[vdef.region] else #outOfBounds -> -1;
           if owner_nid < 0 { deps } else {
             // Avoid consecutive duplicate producer entries matching Rust `list.last() != Some(&def_nid)`.
+            empty_ns: [NodeId] = [];
             match deps.get(owner_nid) {
               #notFound -> deps.set(owner_nid, [def_nid]),
               list -> if list.len > 0 && (list[list.len - 1] else #outOfBounds -> -1) == def_nid {
                 deps
-              } else { deps.set(owner_nid, list.push(def_nid)) },
+              } else {
+                // Clear slot before pushing so `list` stays `RC=1`.
+                cleared = deps.set(owner_nid, empty_ns);
+                cleared.set(owner_nid, list.push(def_nid))
+              },
             }
           }
         },
@@ -205,11 +210,18 @@ local collect_region_keypath_deps(m: ZirModule) -> int ->? [ValueId] {
         owner = m.values[kp.value] else #outOfBounds -> def_v;
         rid = owner.region;
         deps = keypath_deps(kp);
+        empty_vs: [ValueId] = [];
         tbl' = loop j {
           initial .t = tbl;
           while j < deps.len;
           dep = deps[j] else #outOfBounds -> -1;
-          t' = match t.get(rid) { #notFound -> t.set(rid, [dep]), xs -> t.set(rid, xs.push(dep)) };
+          t' = match t.get(rid) {
+            #notFound -> t.set(rid, [dep]),
+            xs -> {
+              cleared = t.set(rid, empty_vs);
+              cleared.set(rid, xs.push(dep))
+            },
+          };
         }.t;
       };
     }.tbl

@@ -3,6 +3,8 @@
 //!
 //! Extracted from `crates/zed-kernel/src/family_discard.rs` (`as_range_val`, `slice_range_by_key`,
 //! `bsearch_range_part`) to keep every module under 500 LOC.
+//!
+//! Mirrors: crates/zed-kernel/src/family_discard.rs
 
 import kernel.diff_eq.{KeySliceBounds};
 
@@ -29,9 +31,20 @@ import num.int.{Int, int_add, int_cmp, int_from_zed, int_one, int_sub};
 import num.int.ops.{int_div_floor_nonzero};
 
 /// Monomorphic optional [IntRange].
+///
+/// ## Fields
+/// - [valid]: `bool` field.
+/// - [range]: [IntRange] field.
 struct OptRange { valid: bool, range: IntRange }
 
 /// Extracts an [IntRange] from `Value::Range` or `Lazy(Range)` (`as_range_val`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [coll]: [ValId].
+///
+/// ## Returns
+/// [OptRange] result.
 as_range_val(s: EvalSession, coll: ValId) -> OptRange = match val_get(s.store.vals, coll) {
   #range(r) -> OptRange(valid: true, range: r),
   #lazy(fid) -> match family_get(s.families, fid).node {
@@ -42,6 +55,14 @@ as_range_val(s: EvalSession, coll: ValId) -> OptRange = match val_get(s.store.va
 };
 
 /// Builds a `PVec` of integers `[start ..< hi_excl)` (`make_int_range_pvec`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [start]: `Int`.
+/// - [hi_excl]: `Int`.
+///
+/// ## Returns
+/// `(EvalSession, ValId)` result.
 local make_int_range_pvec(s: EvalSession, start: Int, hi_excl: Int) -> (EvalSession, ValId) {
   st = loop {
     initial .cur_s = s;
@@ -57,12 +78,26 @@ local make_int_range_pvec(s: EvalSession, start: Int, hi_excl: Int) -> (EvalSess
 }
 
 /// Range binary-search partition predicate mode (`RangeBoundPred`).
+///
+/// ## Variants
+/// - [#ascLo]: Carries `lo: ValId`.
+/// - [#ascHi]: Carries `hi: ValId, inc: bool`.
+/// - [#descHi]: Carries `hi: ValId, inc: bool`.
+/// - [#descLo]: Carries `lo: ValId`.
 type RangePredKind = #ascLo(lo: ValId)
   | #ascHi(hi: ValId, inc: bool)
   | #descHi(hi: ValId, inc: bool)
   | #descLo(lo: ValId);
 
 /// Evaluates [pred] against [key] under [s].
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [pred]: [RangePredKind].
+/// - [key]: [ValId].
+///
+/// ## Returns
+/// `bool` result.
 local test_range_pred(s: EvalSession, pred: RangePredKind, key: ValId) -> bool = match pred {
   #ascLo(lo) -> ord_is_lt(session_cmp_keys(s, key, lo)),
   #ascHi(hi, inc) -> {
@@ -77,11 +112,27 @@ local test_range_pred(s: EvalSession, pred: RangePredKind, key: ValId) -> bool =
 };
 
 /// Result of one binary-search partition over an integer interval.
+///
+/// ## Variants
+/// - [#pos]: Carries `s: EvalSession, idx: Int`.
+/// - [#early]: Carries `s: EvalSession, out: EvalOutcome`.
+/// - [#brk]: Carries `s: EvalSession, brk: EvalBreak`.
 type RangePartRes = #pos(s: EvalSession, idx: Int)
   | #early(s: EvalSession, out: EvalOutcome)
   | #brk(s: EvalSession, brk: EvalBreak);
 
 /// Evaluates a single midpoint probe inside [bsearch_range_part].
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [h]: [EvalHooks].
+/// - [elem]: [ValId].
+/// - [key_fn]: [OptVal].
+/// - [two_arg]: `bool`.
+/// - [pred]: [RangePredKind].
+///
+/// ## Returns
+/// Search step: [#goRight], [#goLeft], [#early] with [EvalOutcome], or [#brk] with [EvalBreak].
 local probe_range_mid(
   s: EvalSession,
   h: EvalHooks,
@@ -112,6 +163,18 @@ local probe_range_mid(
 };
 
 /// Binary-searches `[start, end_excl)` using optional [key_fn] and [pred] (`bsearch_range_part`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [h]: [EvalHooks].
+/// - [start]: `Int`.
+/// - [end_excl]: `Int`.
+/// - [key_fn]: [OptVal].
+/// - [two_arg]: `bool`.
+/// - [pred]: [RangePredKind].
+///
+/// ## Returns
+/// [RangePartRes] result.
 local bsearch_range_part(
   s: EvalSession,
   h: EvalHooks,
@@ -160,6 +223,16 @@ local bsearch_range_part(
 }
 
 /// Evaluates `SeqSliceByKey` over a finite [IntRange] in `O(log n)` (`slice_range_by_key`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [h]: [EvalHooks].
+/// - [rng]: [IntRange].
+/// - [bounds]: [KeySliceBounds].
+/// - [key_fn]: [OptVal].
+///
+/// ## Returns
+/// [EvalBreakOutcomeRes] result.
 slice_range_by_key(
   s: EvalSession,
   h: EvalHooks,

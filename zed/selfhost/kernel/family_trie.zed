@@ -31,9 +31,21 @@ import num.int.{int_to_string};
 import num.rat.{rat_den, rat_num};
 
 /// Work item for exact injective structural value cache key serialization.
+///
+/// ## Variants
+/// - [#val]: Carries [ValId].
+/// - [#lit]: Carries `Utf8String`.
 type KeyEncWork = #val(ValId) | #lit(Utf8String);
 
-/// Pushes a reversed list of `#val` items separated by `","` onto [work].
+/// Pushes a reversed list of [#val] items separated by `","` onto [work].
+///
+/// ## Params
+/// - [xs]: Array of [ValId].
+/// - [work]: Array of [KeyEncWork].
+/// - [close_tok]: `Utf8String`.
+///
+/// ## Returns
+/// Array of [KeyEncWork] values.
 local push_enc_vals_rev(xs: [ValId], work: [KeyEncWork], close_tok: Utf8String) -> [KeyEncWork] {
   w0 = work.push(#lit(close_tok));
   loop i {
@@ -47,6 +59,15 @@ local push_enc_vals_rev(xs: [ValId], work: [KeyEncWork], close_tok: Utf8String) 
 }
 
 /// Encodes one compound [ValId] variant for [val_cache_key_compound].
+///
+/// ## Params
+/// - [va]: [ValArena].
+/// - [vid]: [ValId].
+/// - [rest]: Array of [KeyEncWork].
+/// - [out]: `Utf8String`.
+///
+/// ## Returns
+/// `( [KeyEncWork], Utf8String, )` result.
 local step_enc_compound(va: ValArena, vid: ValId, rest: [KeyEncWork], out: Utf8String) -> (
   [KeyEncWork],
   Utf8String,
@@ -99,6 +120,15 @@ local step_enc_compound(va: ValArena, vid: ValId, rest: [KeyEncWork], out: Utf8S
 };
 
 /// Encodes one [ValId] step for [val_cache_key_compound].
+///
+/// ## Params
+/// - [va]: [ValArena].
+/// - [vid]: [ValId].
+/// - [rest]: Array of [KeyEncWork].
+/// - [out]: `Utf8String`.
+///
+/// ## Returns
+/// `( [KeyEncWork], Utf8String, )` result.
 local step_enc_val(va: ValArena, vid: ValId, rest: [KeyEncWork], out: Utf8String) -> (
   [KeyEncWork],
   Utf8String,
@@ -163,7 +193,14 @@ local val_cache_key_compound(va: ValArena, vid: ValId) -> Utf8String {
 }
 
 /// Computes an exact injective structural cache key for [vid] matching `Value` `Eq`/`Hash` (`O(1)` fast path
-/// for scalar and `#lazy` keys, iterative serialization for compound keys).
+/// for scalar and [#lazy] keys, iterative serialization for compound keys).
+///
+/// ## Params
+/// - [va]: [ValArena].
+/// - [vid]: [ValId].
+///
+/// ## Returns
+/// `Utf8String` result.
 val_cache_key(va: ValArena, vid: ValId) -> Utf8String = match val_get(va, vid) {
   #unit -> "U",
   #unboundKey -> "X",
@@ -180,15 +217,31 @@ val_cache_key(va: ValArena, vid: ValId) -> Utf8String = match val_get(va, vid) {
 };
 
 /// Trie node used for `O(n log n)` bulk keypath insertion without quadratic sorted-array shifts.
+///
+/// ## Fields
+/// - [is_branch]: `bool` field.
+/// - [key]: [ValId] field.
+/// - [leaf_val]: [ValId] field.
+/// - [children]: `Map(Utf8String, int)` field.
 struct KpTrieNode { is_branch: bool, key: ValId, leaf_val: ValId, children: Map(Utf8String, int) }
 
 /// Mutable arena-backed trie of nested families for `reindex` and `insert_keypath`.
+///
+/// ## Fields
+/// - [nodes]: Array of [KpTrieNode] field.
 struct KpTrie { nodes: [KpTrieNode] }
 
 /// Tagged result of inserting into a [KpTrie].
+///
+/// ## Variants
+/// - [#ok]: Carries `va: ValArena, trie: KpTrie`.
+/// - [#err]: Carries `va: ValArena, err: KernelError`.
 type KpTrieRes = #ok(va: ValArena, trie: KpTrie) | #err(va: ValArena, err: KernelError);
 
 /// Creates an empty root-branch [KpTrie].
+///
+/// ## Returns
+/// [KpTrie] result.
 kp_trie_new() -> KpTrie = KpTrie(
   nodes: [KpTrieNode(is_branch: true, key: ValId(raw: 0), leaf_val: ValId(raw: 0), children: Map())],
 );
@@ -210,6 +263,15 @@ local kp_collision_err(va: ValArena, path: [ValId], last: ValId) -> KpTrieRes = 
 };
 
 /// Merges every entry of [inc] iteratively into branch node [root_cid].
+///
+/// ## Params
+/// - [va]: [ValArena].
+/// - [trie]: [KpTrie].
+/// - [root_cid]: `int`.
+/// - [inc]: Array of [FamilyEntry].
+///
+/// ## Returns
+/// [KpTrieRes] result.
 kp_trie_merge_family_into(va: ValArena, trie: KpTrie, root_cid: int, inc: [FamilyEntry]) -> KpTrieRes {
   empty_w: [(int, [FamilyEntry])] = [];
   empty_fe: [FamilyEntry] = [];
@@ -315,6 +377,15 @@ local kp_trie_insert_leaf(va: ValArena, trie: KpTrie, nid: int, path: [ValId], l
 }
 
 /// Inserts one `(path, leaf)` entry into [trie] (`O(path.len)` amortized, exact `KeyCollision` semantics).
+///
+/// ## Params
+/// - [va]: [ValArena].
+/// - [trie]: [KpTrie].
+/// - [path]: Array of [ValId].
+/// - [leaf]: [ValId].
+///
+/// ## Returns
+/// [KpTrieRes] result.
 kp_trie_insert(va: ValArena, trie: KpTrie, path: [ValId], leaf: ValId) -> KpTrieRes = if path.len == 0 {
   #ok(va, trie)
 } else {
@@ -349,9 +420,20 @@ kp_trie_insert(va: ValArena, trie: KpTrie, path: [ValId], leaf: ValId) -> KpTrie
 };
 
 /// Work item for bottom-up iterative conversion of [KpTrie] into canonical `[FamilyEntry]`.
+///
+/// ## Variants
+/// - [#enter]: Carries `int`.
+/// - [#finish]: Carries `int, [int]`.
 type TrieEmitWork = #enter(int) | #finish(int, [int]);
 
 /// Materializes [trie] into a canonically sorted `[FamilyEntry]` map in `O(N log N)` iterative time.
+///
+/// ## Params
+/// - [va]: [ValArena].
+/// - [trie]: [KpTrie].
+///
+/// ## Returns
+/// `(ValArena, [FamilyEntry])` result.
 kp_trie_to_entries(va: ValArena, trie: KpTrie) -> (ValArena, [FamilyEntry]) {
   empty_w: [TrieEmitWork] = [];
   st = loop {

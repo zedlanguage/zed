@@ -22,6 +22,12 @@ import kernel.value_types.{ClosedI64, ValId, val_arena_new, val_bytes, val_get, 
 import num.int.convert.{int_to_i64};
 
 /// Unpacks flat `[lo0, hi0, ...]` into `[ClosedI64]`.
+///
+/// ## Params
+/// - [flat]: `[int]`.
+///
+/// ## Returns
+/// Array of [ClosedI64] values.
 unpack_ivs(flat: [int]) -> [ClosedI64] = loop {
   initial i = 0;
   initial .out: [ClosedI64] = [];
@@ -33,6 +39,12 @@ unpack_ivs(flat: [int]) -> [ClosedI64] = loop {
 }.out;
 
 /// Packs `[ClosedI64]` into `[lo0, hi0, ..., -1]`.
+///
+/// ## Params
+/// - [ivs]: Array of [ClosedI64].
+///
+/// ## Returns
+/// `[int]` result.
 pack_ivs(ivs: [ClosedI64]) -> [int] = loop i {
   initial .out: [int] = [];
   while i < ivs.len;
@@ -41,6 +53,15 @@ pack_ivs(ivs: [ClosedI64]) -> [int] = loop i {
 }.out.push(-1);
 
 /// Probes `interval_set` coalescing, algebra, total_len, contains, and `ZEDIS` spec decode.
+///
+/// ## Params
+/// - [a_flat]: `[int]`.
+/// - [b_flat]: `[int]`.
+/// - [probes]: `[int]`.
+/// - [spec_bytes]: `[int]`.
+///
+/// ## Returns
+/// `[int]` result.
 probe_interval_set_ops(a_flat: [int], b_flat: [int], probes: [int], spec_bytes: [int]) -> [int] {
   ca = coalesce_kernel_intervals(unpack_ivs(a_flat));
   cb = coalesce_kernel_intervals(unpack_ivs(b_flat));

@@ -2,6 +2,8 @@
 //! primitive evaluation (`zed/selfhost/kernel/coll_bytes_prims.zed`).
 //!
 //! Mirrors the `Bytes*` and `Range*` halves of `crates/zed-kernel/src/coll_seq_prims.rs` 1-to-1.
+//!
+//! Mirrors: crates/zed-kernel/src/coll_seq_prims.rs
 
 import kernel.coll_seq_prims.{EnsureRootRes, clamp_slice_bounds, is_int_val};
 
@@ -48,6 +50,13 @@ import num.int.{int_add, int_cmp, int_is_negative, int_zero};
 import num.int.convert.{int_to_i64};
 
 /// Returns `true` when [vid] is a byte sequence (`Bytes` or `Lazy(PBytes)`).
+///
+/// ## Params
+/// - [store]: [CollStore].
+/// - [vid]: [ValId].
+///
+/// ## Returns
+/// `bool` result.
 is_bytes_val(store: CollStore, vid: ValId) -> bool = match val_get(store.vals, vid) {
   #bytes(_) -> true,
   #lazy(_) -> coll_store_is_pbytes(store, vid),
@@ -55,9 +64,24 @@ is_bytes_val(store: CollStore, vid: ValId) -> bool = match val_get(store.vals, v
 };
 
 /// Returns `true` when [vid] holds a `Value::Range`.
+///
+/// ## Params
+/// - [va]: [ValArena].
+/// - [vid]: [ValId].
+///
+/// ## Returns
+/// `bool` result.
 is_range_val(va: ValArena, vid: ValId) -> bool = match val_get(va, vid) { #range(_) -> true, _ -> false };
 
 /// Ensures [vid] has a `PBytes` root in `store.pbytes` (materializing `Bytes` if needed).
+///
+/// ## Params
+/// - [store]: [CollStore].
+/// - [vid]: [ValId].
+/// - [prim]: [Prim].
+///
+/// ## Returns
+/// [EnsureRootRes] result.
 ensure_pbytes_root(store: CollStore, vid: ValId, prim: Prim) -> EnsureRootRes = match val_get(
   store.vals,
   vid,
@@ -83,6 +107,14 @@ ensure_pbytes_root(store: CollStore, vid: ValId, prim: Prim) -> EnsureRootRes = 
 };
 
 /// Evaluates `BytesMake(b0, b1, ...)`.
+///
+/// ## Params
+/// - [va]: [ValArena].
+/// - [args]: Array of [ValId].
+/// - [atoms]: [BuiltinAtoms].
+///
+/// ## Returns
+/// [ValRes] result.
 eval_bytes_make(va: ValArena, args: [ValId], atoms: BuiltinAtoms) -> ValRes {
   scan = loop i {
     initial .found: [ValId] = [];
@@ -131,6 +163,14 @@ eval_bytes_make(va: ValArena, args: [ValId], atoms: BuiltinAtoms) -> ValRes {
 }
 
 /// Evaluates `BytesGet(bs, idx)`.
+///
+/// ## Params
+/// - [store]: [CollStore].
+/// - [args]: Array of [ValId].
+/// - [atoms]: [BuiltinAtoms].
+///
+/// ## Returns
+/// [CollRes] result.
 eval_bytes_get(store: CollStore, args: [ValId], atoms: BuiltinAtoms) -> CollRes {
   prim: Prim = #bytesGet;
   if args.len != 2 { #err(#typeMismatch(prim)) } else {
@@ -187,6 +227,14 @@ eval_bytes_get(store: CollStore, args: [ValId], atoms: BuiltinAtoms) -> CollRes 
 }
 
 /// Evaluates `BytesSlice(bs, start, end)`.
+///
+/// ## Params
+/// - [store]: [CollStore].
+/// - [args]: Array of [ValId].
+/// - [atoms]: [BuiltinAtoms].
+///
+/// ## Returns
+/// [CollRes] result.
 eval_bytes_slice(store: CollStore, args: [ValId], atoms: BuiltinAtoms) -> CollRes {
   prim: Prim = #bytesSlice;
   if args.len != 3 { #err(#typeMismatch(prim)) } else {
@@ -233,6 +281,14 @@ eval_bytes_slice(store: CollStore, args: [ValId], atoms: BuiltinAtoms) -> CollRe
 }
 
 /// Evaluates `BytesConcat(lhs, rhs)`.
+///
+/// ## Params
+/// - [store]: [CollStore].
+/// - [args]: Array of [ValId].
+/// - [atoms]: [BuiltinAtoms].
+///
+/// ## Returns
+/// [CollRes] result.
 eval_bytes_concat(store: CollStore, args: [ValId], atoms: BuiltinAtoms) -> CollRes {
   prim: Prim = #bytesConcat;
   if args.len != 2 { #err(#typeMismatch(prim)) } else {
@@ -266,6 +322,15 @@ eval_bytes_concat(store: CollStore, args: [ValId], atoms: BuiltinAtoms) -> CollR
 }
 
 /// Evaluates `BytesMake`, `BytesLen`, `BytesGet`, `BytesSlice`, and `BytesConcat`.
+///
+/// ## Params
+/// - [store]: [CollStore].
+/// - [prim]: [Prim].
+/// - [args]: Array of [ValId].
+/// - [atoms]: [BuiltinAtoms].
+///
+/// ## Returns
+/// [CollRes] result.
 eval_bytes_prim(store: CollStore, prim: Prim, args: [ValId], atoms: BuiltinAtoms) -> CollRes = match prim {
   #bytesMake -> coll_from_val_res(store, eval_bytes_make(store.vals, args, atoms)),
   #bytesLen -> if args.len != 1 { #err(#typeMismatch(prim)) } else {

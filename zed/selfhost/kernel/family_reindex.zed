@@ -3,6 +3,8 @@
 //!
 //! Extracted from `crates/zed-kernel/src/family_fold.rs` (`ensure_reindex_materialized`) to keep every module
 //! under 500 LOC.
+//!
+//! Mirrors: crates/zed-kernel/src/family_fold.rs
 
 import intern.interner.{SymId};
 
@@ -33,6 +35,21 @@ import kernel.lineage_hooks.{OptTermId};
 import kernel.value_types.{FamilyId, RecordEntry, TermId, ValId, val_get};
 
 /// Processes one flattened `(path, leaf)` entry during [ensure_reindex_materialized].
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [h]: [EvalHooks].
+/// - [fid]: [FamilyId].
+/// - [source]: [FamilyId].
+/// - [kv]: `SymId`.
+/// - [vv]: [OptSym].
+/// - [new_key]: [TermId].
+/// - [new_val]: [OptTermId].
+/// - [fe]: [FlatKeyPathEntry].
+/// - [trie]: [KpTrie].
+///
+/// ## Returns
+/// `#ok(s: EvalSession, trie: KpTrie) | #brk(s: EvalSession, brk: EvalBreak)` result.
 local step_reindex_entry(
   s: EvalSession,
   h: EvalHooks,
@@ -91,9 +108,29 @@ local step_reindex_entry(
 }
 
 /// Loop state for [ensure_reindex_materialized].
+///
+/// ## Fields
+/// - [s]: [EvalSession] field.
+/// - [trie]: [KpTrie] field.
+/// - [has_brk]: `bool` field.
+/// - [brk_v]: [EvalBreak] field.
 local struct ReindexLoopSt { s: EvalSession, trie: KpTrie, has_brk: bool, brk_v: EvalBreak }
 
 /// Steps [ensure_reindex_materialized] once for flattened entry [fe].
+///
+/// ## Params
+/// - [st]: [ReindexLoopSt].
+/// - [h]: [EvalHooks].
+/// - [fid]: [FamilyId].
+/// - [source]: [FamilyId].
+/// - [kv]: `SymId`.
+/// - [vv]: [OptSym].
+/// - [new_key]: [TermId].
+/// - [new_val]: [OptTermId].
+/// - [fe]: [FlatKeyPathEntry].
+///
+/// ## Returns
+/// [ReindexLoopSt] result.
 local step_reindex_loop(
   st: ReindexLoopSt,
   h: EvalHooks,
@@ -110,6 +147,14 @@ local step_reindex_loop(
 };
 
 /// Materializes a key-transforming `Reindex` node in place once (`ensure_reindex_materialized`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [h]: [EvalHooks].
+/// - [fid]: [FamilyId].
+///
+/// ## Returns
+/// [EvalBreakUnitRes] result.
 ensure_reindex_materialized(s: EvalSession, h: EvalHooks, fid: FamilyId) -> EvalBreakUnitRes {
   nd = family_get(s.families, fid);
   if !nd.valid { #brk(s, #err(#typeMismatch(#at))) } else {

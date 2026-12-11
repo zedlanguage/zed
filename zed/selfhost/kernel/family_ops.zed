@@ -3,6 +3,8 @@
 //!
 //! Mirrors `crates/zed-kernel/src/family_ops.rs` 1-to-1 with iterative worklists and linear two-pointer
 //! disjoint union.
+//!
+//! Mirrors: crates/zed-kernel/src/family_ops.rs
 
 import kernel.error.{KernelError, OptInterner};
 
@@ -19,16 +21,36 @@ import num.error.{Ord, ord_is_eq, ord_is_gt, ord_is_lt};
 import num.int.{int_eq, int_from_zed, int_sub};
 
 /// Tagged result for fallible extensional map operations (`#ok(va, entries) | #err(err)`).
+///
+/// ## Variants
+/// - [#ok]: Carries `va: ValArena, entries: [FamilyEntry]`.
+/// - [#err]: Carries `err: KernelError`.
 type FamMapRes = #ok(va: ValArena, entries: [FamilyEntry]) | #err(err: KernelError);
 
 /// Flattened `(path, leaf)` pair produced by [flatten_keypaths].
+///
+/// ## Fields
+/// - [path]: Array of [ValId] field.
+/// - [leaf]: [ValId] field.
 struct FlatKeyPathEntry { path: [ValId], leaf: ValId }
 
 /// Monomorphic optional result of [cut_unbound_keypath].
+///
+/// ## Fields
+/// - [valid]: `bool` field.
+/// - [kept]: Array of [ValId] field.
+/// - [hit_unbound]: `bool` field.
 struct OptCutKeyPath { valid: bool, kept: [ValId], hit_unbound: bool }
 
 /// Returns `true` when sorted [entries] is non-empty and its keys form a contiguous integer interval
 /// `[a..=b]` in `O(1)` time (`family_ops.rs::is_contiguous_int_interval`).
+///
+/// ## Params
+/// - [va]: [ValArena].
+/// - [entries]: Array of [FamilyEntry].
+///
+/// ## Returns
+/// `bool` result.
 is_contiguous_int_interval(va: ValArena, entries: [FamilyEntry]) -> bool = if entries.len == 0 {
   false
 } else {
@@ -42,6 +64,15 @@ is_contiguous_int_interval(va: ValArena, entries: [FamilyEntry]) -> bool = if en
 };
 
 /// Compares two keypaths lexicographically using `cmp_keys_opt`.
+///
+/// ## Params
+/// - [va]: [ValArena].
+/// - [pa]: Array of [ValId].
+/// - [pb]: Array of [ValId].
+/// - [interner]: [OptInterner].
+///
+/// ## Returns
+/// `Ord` result.
 local cmp_keypath_vec(va: ValArena, pa: [ValId], pb: [ValId], interner: OptInterner) -> Ord {
   n = if pa.len < pb.len then pa.len else pb.len;
   st = loop i {
@@ -58,6 +89,18 @@ local cmp_keypath_vec(va: ValArena, pa: [ValId], pb: [ValId], interner: OptInter
 }
 
 /// Merges two adjacent sorted [FlatKeyPathEntry] runs.
+///
+/// ## Params
+/// - [va]: [ValArena].
+/// - [cur]: Array of [FlatKeyPathEntry].
+/// - [lo]: `int`.
+/// - [mid]: `int`.
+/// - [hi]: `int`.
+/// - [interner]: [OptInterner].
+/// - [out]: Array of [FlatKeyPathEntry].
+///
+/// ## Returns
+/// Array of [FlatKeyPathEntry] values.
 local merge_flat_kp_run(
   va: ValArena,
   cur: [FlatKeyPathEntry],
@@ -89,6 +132,14 @@ local merge_flat_kp_run(
 }
 
 /// Sorts [items] lexicographically by `path` under optional [interner].
+///
+/// ## Params
+/// - [va]: [ValArena].
+/// - [items]: Array of [FlatKeyPathEntry].
+/// - [interner]: [OptInterner].
+///
+/// ## Returns
+/// Array of [FlatKeyPathEntry] values.
 sort_flat_keypaths(va: ValArena, items: [FlatKeyPathEntry], interner: OptInterner) -> [FlatKeyPathEntry] {
   n = items.len;
   if n <= 1 { items } else {
@@ -112,10 +163,22 @@ sort_flat_keypaths(va: ValArena, items: [FlatKeyPathEntry], interner: OptInterne
 }
 
 /// Stack frame for iterative [flatten_keypaths].
+///
+/// ## Fields
+/// - [prefix]: Array of [ValId] field.
+/// - [entries]: Array of [FamilyEntry] field.
 struct FlattenFrame { prefix: [ValId], entries: [FamilyEntry] }
 
-/// Flattens a nested extensional family into sorted `(path, leaf)` pairs, emitting `#unboundKey` for empty
+/// Flattens a nested extensional family into sorted `(path, leaf)` pairs, emitting [#unboundKey] for empty
 /// inner families (`family_ops.rs::flatten_keypaths`).
+///
+/// ## Params
+/// - [va]: [ValArena].
+/// - [root]: Array of [FamilyEntry].
+/// - [interner]: [OptInterner].
+///
+/// ## Returns
+/// `(ValArena, [FlatKeyPathEntry])` result.
 flatten_keypaths(va: ValArena, root: [FamilyEntry], interner: OptInterner) -> (ValArena, [FlatKeyPathEntry]) {
   (va1, ub_id) = val_unbound_key(va);
   empty_st: [FlattenFrame] = [];
@@ -156,7 +219,14 @@ flatten_keypaths(va: ValArena, root: [FamilyEntry], interner: OptInterner) -> (V
   (va1, sort_flat_keypaths(va1, raw, interner))
 }
 
-/// Cuts a raw reindex key at its first `#unboundKey` component (`family_ops.rs::cut_unbound_keypath`).
+/// Cuts a raw reindex key at its first [#unboundKey] component (`family_ops.rs::cut_unbound_keypath`).
+///
+/// ## Params
+/// - [va]: [ValArena].
+/// - [raw_key]: [ValId].
+///
+/// ## Returns
+/// [OptCutKeyPath] result.
 cut_unbound_keypath(va: ValArena, raw_key: ValId) -> OptCutKeyPath = match val_get(va, raw_key) {
   #unboundKey -> OptCutKeyPath(valid: false, kept: [], hit_unbound: false),
   #keyPath(parts) -> {
@@ -182,6 +252,15 @@ cut_unbound_keypath(va: ValArena, raw_key: ValId) -> OptCutKeyPath = match val_g
 };
 
 /// Stack frame for iterative linear two-pointer [disjoint_union_maps].
+///
+/// ## Fields
+/// - [has_parent]: `bool` field.
+/// - [parent_key]: [ValId] field.
+/// - [lhs]: Array of [FamilyEntry] field.
+/// - [rhs]: Array of [FamilyEntry] field.
+/// - [li]: `int` field.
+/// - [ri]: `int` field.
+/// - [out]: Array of [FamilyEntry] field.
 struct DisjointMergeFrame {
   has_parent: bool,
   parent_key: ValId,
@@ -193,11 +272,26 @@ struct DisjointMergeFrame {
 }
 
 /// One step outcome of iterative disjoint family merge (`step_disjoint_merge`).
+///
+/// ## Variants
+/// - [#cont]: Carries `va: ValArena, stack: [DisjointMergeFrame]`.
+/// - [#done]: Carries `va: ValArena, result: [FamilyEntry]`.
+/// - [#err]: Carries `err: KernelError`.
 type DisjointStep = #cont(va: ValArena, stack: [DisjointMergeFrame])
   | #done(va: ValArena, result: [FamilyEntry])
   | #err(err: KernelError);
 
 /// Advances one merge frame of `disjoint_union_maps` (`step_disjoint_merge`).
+///
+/// ## Params
+/// - [cur_va]: [ValArena].
+/// - [rest]: Array of [DisjointMergeFrame].
+/// - [fr]: [DisjointMergeFrame].
+/// - [d_fr]: [DisjointMergeFrame].
+/// - [df]: [FamilyEntry].
+///
+/// ## Returns
+/// [DisjointStep] result.
 local step_disjoint_merge(
   cur_va: ValArena,
   rest: [DisjointMergeFrame],
@@ -245,6 +339,14 @@ local step_disjoint_merge(
 
 /// Computes the disjoint keypath union `lhs ⊎ rhs` of two canonically sorted extensional families in
 /// `O(|lhs| + |rhs|)` iterative time (`family_ops.rs::disjoint_union_maps`).
+///
+/// ## Params
+/// - [va]: [ValArena].
+/// - [lhs]: Array of [FamilyEntry].
+/// - [rhs]: Array of [FamilyEntry].
+///
+/// ## Returns
+/// [FamMapRes] result.
 disjoint_union_maps(va: ValArena, lhs: [FamilyEntry], rhs: [FamilyEntry]) -> FamMapRes {
   empty_f: [DisjointMergeFrame] = [];
   empty_fe: [FamilyEntry] = [];
@@ -288,6 +390,15 @@ disjoint_union_maps(va: ValArena, lhs: [FamilyEntry], rhs: [FamilyEntry]) -> Fam
 }
 
 /// Inserts a single `(path, leaf)` pair into sorted extensional [root] (`family_ops.rs::insert_keypath`).
+///
+/// ## Params
+/// - [va]: [ValArena].
+/// - [root]: Array of [FamilyEntry].
+/// - [path]: Array of [ValId].
+/// - [leaf]: [ValId].
+///
+/// ## Returns
+/// [FamMapRes] result.
 insert_keypath(va: ValArena, root: [FamilyEntry], path: [ValId], leaf: ValId) -> FamMapRes {
   t0 = kp_trie_new();
   match kp_trie_merge_family_into(va, t0, 0, root) {

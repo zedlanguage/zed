@@ -84,7 +84,7 @@ parse_remaps_body(lex: TextLexer, m: ZirModule, interner: StringInterner) -> (
     initial it = interner;
     initial done = false;
     initial err: #none | #some(CodecError) = #none;
-    while !done && match err { #none -> true, _ -> false };
+    while !done && match err { #none -> true, #some(_) -> false };
     (c1, is_r) = text_lexer_peek_rparen(cur);
     if is_r {
       cur' = c1;
@@ -349,7 +349,7 @@ local parse_cert_tree_loop(lex: TextLexer, start_cur: ZirInjectivityCert, intern
     initial it = interner;
     initial done_c: OptInjectivityCert = #none;
     initial err: #none | #some(CodecError) = #none;
-    while match done_c { #none -> true, _ -> false } && match err { #none -> true, _ -> false };
+    while match done_c { #none -> true, #some(_) -> false } && match err { #none -> true, #some(_) -> false };
     (l1, is_r) = text_lexer_peek_rparen(l);
     if is_r {
       match text_lexer_expect_rparen(l1) {

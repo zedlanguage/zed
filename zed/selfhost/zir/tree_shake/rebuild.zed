@@ -135,7 +135,7 @@ local rebuild_regions(m: ZirModule, maps: RemapTables, shaken: ZirModule) -> #ok
       _ -> (regs, err),
     };
   };
-  match st.err { #some(e) -> #err(e), #none -> #ok(shaken with { regions = shaken.regions.concat(st.regs) }) }
+  match st.err { #some(e) -> #err(e), #none -> #ok(shaken with { regions = st.regs }) }
 }
 
 /// Remaps one live `Region`, in the Rust order `params`, `nodes`, `results`.
@@ -214,12 +214,7 @@ local rebuild_values_and_facts(m: ZirModule, maps: RemapTables, shaken: ZirModul
       _ -> (vals, facts, err),
     };
   };
-  match st.err {
-    #some(e) -> #err(e),
-    #none -> #ok(
-      shaken with { values = shaken.values.concat(st.vals), edge_facts = shaken.edge_facts.concat(st.facts) },
-    ),
-  }
+  match st.err { #some(e) -> #err(e), #none -> #ok(shaken with { values = st.vals, edge_facts = st.facts }) }
 }
 
 /// Remaps one live `ValueDef` and its `EdgeFact`.

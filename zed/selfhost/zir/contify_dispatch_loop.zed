@@ -42,7 +42,16 @@ import span.types.{Span};
 
 import zir.ir_ids.{RegionId, ValueId};
 
-/// Returns `raw - 1` emitted into [br_loop] (the loop branch receives the dispatch tag shifted by one).
+/// `raw - 1` emitted into [br_loop] (the loop branch receives the dispatch tag shifted by one).
+///
+/// ## Params
+/// - [rw]: [Rewriter].
+/// - [br_loop]: [RegionId].
+/// - [raw]: [ValueId].
+/// - [span]: `Span`.
+///
+/// ## Returns
+/// `( Rewriter, ValueId, )`.
 local rewriter_emit_loop_state_sub1(rw: Rewriter, br_loop: RegionId, raw: ValueId, span: Span) -> (
   Rewriter,
   ValueId,
@@ -53,6 +62,16 @@ local rewriter_emit_loop_state_sub1(rw: Rewriter, br_loop: RegionId, raw: ValueI
 }
 
 /// Returns the guarded-entry predicate: [tag_val] itself for a single-state group, else `tag_val != 0`.
+///
+/// ## Params
+/// - [rw]: [Rewriter].
+/// - [dst_region]: [RegionId].
+/// - [tag_val]: [ValueId].
+/// - [multi_state]: `bool`.
+/// - [span]: `Span`.
+///
+/// ## Returns
+/// `(Rewriter, ValueId)`.
 local rewriter_emit_loop_entry_pred(
   rw: Rewriter,
   dst_region: RegionId,
@@ -69,6 +88,18 @@ local rewriter_emit_loop_entry_pred(
 
 /// Appends one sentinel per fact of [facts] to `(vals, val_facts)`, or the given value of [given] at the same
 /// index when present.
+///
+/// ## Params
+/// - [rw]: [Rewriter].
+/// - [dst_region]: [RegionId].
+/// - [facts]: Array of [EdgeFact].
+/// - [given]: Array of [ValueId].
+/// - [span]: `Span`.
+/// - [vals]: Array of [ValueId].
+/// - [val_facts]: Array of [EdgeFact].
+///
+/// ## Returns
+/// `(Rewriter, [ValueId], [EdgeFact])`.
 local push_carried(
   rw: Rewriter,
   dst_region: RegionId,
@@ -98,6 +129,20 @@ local push_carried(
 }
 
 /// Builds the initial carried tuple `[state?, slots..., outer sentinels...]` and its facts.
+///
+/// ## Params
+/// - [rw]: [Rewriter].
+/// - [dst_region]: [RegionId].
+/// - [has_state]: `bool`.
+/// - [dynamic_state]: [OptValueId].
+/// - [const_state]: `int`.
+/// - [slot_facts]: Array of [EdgeFact].
+/// - [init_slots]: Array of [ValueId].
+/// - [outer_facts]: Array of [EdgeFact].
+/// - [span]: `Span`.
+///
+/// ## Returns
+/// `(Rewriter, [ValueId], [EdgeFact])`.
 local rewriter_build_theta_init(
   rw: Rewriter,
   dst_region: RegionId,
@@ -124,6 +169,20 @@ local rewriter_build_theta_init(
 
 /// Lowers a tail entry into loop group [group_id] as a `Theta` whose body runs the group members, delivering
 /// the outer-exit part of the loop outputs to [deliver].
+///
+/// ## Params
+/// - [rw]: [Rewriter].
+/// - [group_id]: `int`.
+/// - [dst_region]: [RegionId].
+/// - [dynamic_state]: [OptValueId].
+/// - [const_state]: `int`.
+/// - [init_slots]: Array of [ValueId].
+/// - [outer_exit]: [ExitId].
+/// - [span]: `Span`.
+/// - [deliver]: [DeliverTarget].
+///
+/// ## Returns
+/// [Rewriter].
 rewriter_push_theta_loop(
   rw: Rewriter,
   group_id: int,
@@ -194,6 +253,20 @@ rewriter_push_theta_loop(
 }
 
 /// Emits the member-dispatch `Gamma` inside a multi-state loop body, selecting the member by [state_param].
+///
+/// ## Params
+/// - [rw]: [Rewriter].
+/// - [theta_body]: [RegionId].
+/// - [members]: `[int]`.
+/// - [slot_facts]: Array of [EdgeFact].
+/// - [state_param]: [ValueId].
+/// - [p_slots]: Array of [ValueId].
+/// - [loop_exit]: [ExitId].
+/// - [span]: `Span`.
+/// - [rotate_fin]: [RegionFinish].
+///
+/// ## Returns
+/// [Rewriter].
 local rewriter_push_theta_state_dispatch(
   rw: Rewriter,
   theta_body: RegionId,
@@ -251,6 +324,20 @@ local rewriter_push_theta_state_dispatch(
 
 /// Emits the guarded entry into loop group [group_id] that may also exit directly: a two-way `Gamma` whose
 /// direct branch forwards the outer-exit values and whose loop branch runs the `Theta` loop.
+///
+/// ## Params
+/// - [rw]: [Rewriter].
+/// - [group_id]: `int`.
+/// - [dst_region]: [RegionId].
+/// - [outer_exit]: [ExitId].
+/// - [tag_val]: [ValueId].
+/// - [direct_vals]: Array of [ValueId].
+/// - [slot_vals]: Array of [ValueId].
+/// - [span]: `Span`.
+/// - [next]: [RegionFinish].
+///
+/// ## Returns
+/// [Rewriter].
 rewriter_emit_guarded_loop_entry(
   rw: Rewriter,
   group_id: int,

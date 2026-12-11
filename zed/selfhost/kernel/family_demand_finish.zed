@@ -2,6 +2,8 @@
 //! (`zed/selfhost/kernel/family_demand_finish.zed`).
 //!
 //! Extracted from `crates/zed-kernel/src/family_demand.rs` to keep every module under 500 LOC.
+//!
+//! Mirrors: crates/zed-kernel/src/family_demand.rs
 
 import intern.interner.{SymId};
 
@@ -37,15 +39,46 @@ import kernel.term.{DiscardMode};
 import kernel.value_types.{FamilyId, RecordEntry, TermId, ValId};
 
 /// Unpacked `Map` layer descriptor for `O(depth)` map-chain unwinding.
+///
+/// ## Fields
+/// - [fid]: [FamilyId] field.
+/// - [source]: [FamilyId] field.
+/// - [key_var]: `SymId` field.
+/// - [val_var]: [OptSym] field.
+/// - [new_val]: [TermId] field.
 struct MapLayer { fid: FamilyId, source: FamilyId, key_var: SymId, val_var: OptSym, new_val: TermId }
 
 /// Unpacked `Discard` layer descriptor for iterative demand frames.
+///
+/// ## Fields
+/// - [fid]: [FamilyId] field.
+/// - [source]: [FamilyId] field.
+/// - [kv]: `SymId` field.
+/// - [vv]: `SymId` field.
+/// - [pred]: [TermId] field.
+/// - [mode]: [DiscardMode] field.
 struct DiscardSpec { fid: FamilyId, source: FamilyId, kv: SymId, vv: SymId, pred: TermId, mode: DiscardMode }
 
 /// Intermediate value passed up the iterative demand work stack.
+///
+/// ## Variants
+/// - [#bool]: Carries `b: bool`.
+/// - [#val]: Carries `v: ValId`.
 type DemandResult = #bool(b: bool) | #val(v: ValId);
 
 /// Explicit heap work frame for `run_demand` (`family_demand.rs::DemandFrame`).
+///
+/// ## Variants
+/// - [#contains]: Carries `fid: FamilyId`.
+/// - [#lookup]: Carries `fid: FamilyId`.
+/// - [#finishFam]: Carries `fid: FamilyId, domain: FamilyId, key_var: SymId, body: TermId`.
+/// - [#finishMapChain]: Carries `layers: [MapLayer], base: FamilyId`.
+/// - [#finishMapApply]: Carries `layer: MapLayer`.
+/// - [#finishDiscardContains]: Carries `spec: DiscardSpec`.
+/// - [#finishDiscardContainsEval]: Carries `spec: DiscardSpec`.
+/// - [#finishDiscardLookup]: Carries `spec: DiscardSpec`.
+/// - [#finishDiscardLookupEval]: Carries `spec: DiscardSpec`.
+/// - [#finishDropLookup]: Carries `source: FamilyId`.
 type DemandFrame = #contains(fid: FamilyId)
   | #lookup(fid: FamilyId)
   | #finishFam(fid: FamilyId, domain: FamilyId, key_var: SymId, body: TermId)
@@ -57,12 +90,28 @@ type DemandFrame = #contains(fid: FamilyId)
   | #finishDiscardLookupEval(spec: DiscardSpec)
   | #finishDropLookup(source: FamilyId);
 
-/// Result of one iterative demand step (`#ready` produces a result, `#push` defers to pushed frames).
+/// Result of one iterative demand step ([#ready] produces a result, [#push] defers to pushed frames).
+///
+/// ## Variants
+/// - [#ready]: Carries `s: EvalSession, res: DemandResult, stack: [DemandFrame]`.
+/// - [#push]: Carries `s: EvalSession, stack: [DemandFrame]`.
+/// - [#brk]: Carries `s: EvalSession, brk: EvalBreak`.
 type DemandStepRes = #ready(s: EvalSession, res: DemandResult, stack: [DemandFrame])
   | #push(s: EvalSession, stack: [DemandFrame])
   | #brk(s: EvalSession, brk: EvalBreak);
 
 /// Finishes discard and drop demand continuations (`step_discard_drop_finish`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [h]: [EvalHooks].
+/// - [frame]: [DemandFrame].
+/// - [res]: [DemandResult].
+/// - [key]: [ValId].
+/// - [stack]: Array of [DemandFrame].
+///
+/// ## Returns
+/// [DemandStepRes] result.
 local step_discard_drop_finish(
   s: EvalSession,
   h: EvalHooks,
@@ -132,6 +181,17 @@ local step_discard_drop_finish(
 };
 
 /// Finishes `Fam`/`Map` or delegates discard/drop continuations (`step_demand_finish`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [h]: [EvalHooks].
+/// - [frame]: [DemandFrame].
+/// - [res]: [DemandResult].
+/// - [key]: [ValId].
+/// - [stack]: Array of [DemandFrame].
+///
+/// ## Returns
+/// [DemandStepRes] result.
 step_demand_finish(
   s: EvalSession,
   h: EvalHooks,

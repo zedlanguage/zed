@@ -3,6 +3,8 @@
 //!
 //! Mirrors `crates/zed-kernel/src/keypath_hash.rs` 1-to-1 with zero native recursion and exact bit-for-bit
 //! BLAKE3 digest parity against Rust `zed-kernel`.
+//!
+//! Mirrors: crates/zed-kernel/src/keypath_hash.rs
 
 import hash.digest.{Digest, digest_cmp};
 
@@ -69,7 +71,7 @@ limbs_to_le_u8(limbs: [int]) -> [int] {
   }
 }
 
-/// Converts any exact `Int` (both `#small` and `#big`) into Rust `BigInt::to_signed_bytes_le()`.
+/// Converts any exact `Int` (both [#small] and [#big]) into Rust `BigInt::to_signed_bytes_le()`.
 int_to_signed_bytes_le(value: Int) -> [int] = match value.repr {
   #small(small) -> if small == 0 { [0] } else {
     buf = loop i {
@@ -284,7 +286,7 @@ hash_leaf_value(node: ValNode) -> Digest {
   h1.finish
 }
 
-/// Pops the top `count` digests from [results] preserving push order in `O(count)` total time.
+/// Pops the top [count] digests from [results] preserving push order in `O(count)` total time.
 pop_digests(results: [Digest], count: int) -> ([Digest], [Digest]) {
   take = if results.len > count then count else results.len;
   empty_d: [Digest] = [];
@@ -387,7 +389,7 @@ finish_value_digest_step(task: ValueHashWork, interner: OptInterner, results: [D
   }
 }
 
-/// Pushes reversed child `#enter` frames onto [work].
+/// Pushes reversed child [#enter] frames onto [work].
 push_vh_rev(xs: [ValId], work: [ValueHashWork]) -> [ValueHashWork] = loop i {
   initial .w = work;
   while i < xs.len;
@@ -464,9 +466,21 @@ value_digest_iter(va: ValArena, root: ValId, interner: OptInterner) -> Digest {
 }
 
 /// Tagged result for fallible value digest computation (`#ok(digest) | #err(err)`).
+///
+/// ## Variants
+/// - [#ok]: Carries finalized BLAKE3 `Digest`.
+/// - [#err]: Carries [KernelError] (`#unboundedFamily`).
 type DigestRes = #ok(digest: Digest) | #err(err: KernelError);
 
-/// Computes the canonical BLAKE3 digest of [root], rejecting any `#lazy` handle (`try_value_digest`).
+/// Computes the canonical BLAKE3 digest of [root], rejecting any [#lazy] handle (`try_value_digest`).
+///
+/// ## Params
+/// - [va]: Owning [ValArena].
+/// - [root]: Target [ValId].
+/// - [interner]: Optional [OptInterner] for symbol spellings.
+///
+/// ## Returns
+/// [DigestRes] carrying the digest or [#err] on lazy handles.
 try_value_digest(va: ValArena, root: ValId, interner: OptInterner) -> DigestRes = if value_has_lazy(
   va,
   root,

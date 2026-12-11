@@ -16,7 +16,7 @@ import zir.ir.{ZirModule, zir_const_val, zir_edge_fact, zir_node_inputs, zir_nod
 
 import zir.rc_reuse.layout.{ReuseLayout};
 
-import zir.arr.{get_int};
+import zir.arr.{concat_ints, get_int};
 
 import zir.ir_ids.{NodeId, ValueId};
 
@@ -38,6 +38,20 @@ is_range_ctor(m: ZirModule, nid: NodeId) -> bool = match m.nodes[nid] {
   },
 };
 
+/// Appends all types in [src] onto [dst] in-place (`RC=1`) without intermediate concat buffers.
+///
+/// ## Params
+/// - [dst]: Owned destination type stack.
+/// - [src]: Source [ZirType] elements.
+///
+/// ## Returns
+/// Updated `[ZirType]` containing [dst] followed by [src].
+local push_types(dst: [ZirType], src: [ZirType]) -> [ZirType] = loop i {
+  initial .acc = dst;
+  while i < src.len;
+  acc' = acc.push(src[i] else #outOfBounds -> #unit);
+}.acc;
+
 /// Tests whether [ty] admits an atom: an `#atom` or `#unknown` reachable through unions (Rust
 /// `indep_type_admits_atom`).
 ///
@@ -47,17 +61,17 @@ is_range_ctor(m: ZirModule, nid: NodeId) -> bool = match m.nodes[nid] {
 /// ## Returns
 /// `true` when an atom may inhabit [ty].
 local indep_type_admits_atom(ty: ZirType) -> bool {
+  empty_t: [ZirType] = [];
   (found, _) = loop _step {
     initial found = false;
     initial stack: [ZirType] = [ty];
     while !found && stack.len > 0;
-    cur = stack[stack.len - 1] else #outOfBounds -> #unit;
-    rest = stack.slice(0, stack.len - 1);
+    (rest, cur) = stack.pop() else #empty -> (empty_t, #unit);
     (found', stack') = match cur {
       #atomAny -> (true, rest),
       #atomSym(_) -> (true, rest),
       #unknown -> (true, rest),
-      #union(arms) -> (false, rest.concat(arms)),
+      #union(arms) -> (false, push_types(rest, arms)),
       _ -> (false, rest),
     };
     (found, stack)
@@ -104,7 +118,7 @@ local indep_range_has_atom_edge(m: ZirModule, nid: NodeId) -> bool {
   empty_v: [ValueId] = [];
   ins = match zir_node_inputs(m, nid) { #some(xs) -> xs, #none -> empty_v };
   outs = match zir_node_outputs(m, nid) { #some(xs) -> xs, #none -> empty_v };
-  edges = ins.concat(outs);
+  edges = concat_ints(ins, outs);
   loop i {
     initial any = false;
     while !any && i < edges.len;
@@ -214,14 +228,14 @@ local type_node_allows(ty: ZirType, layout: ReuseLayout) -> bool = match (ty, la
 edge_fact_allows_layout(fact: EdgeFact, layout: ReuseLayout) -> bool {
   is_range = match layout { #range -> true, _ -> false };
   if !edge_fact_needs_rc(fact) || is_range && indep_type_admits_atom(fact.ty) { false } else {
+    empty_t: [ZirType] = [];
     (found, _) = loop _step {
       initial found = false;
       initial stack: [ZirType] = [fact.ty];
       while !found && stack.len > 0;
-      cur = stack[stack.len - 1] else #outOfBounds -> #unit;
-      rest = stack.slice(0, stack.len - 1);
+      (rest, cur) = stack.pop() else #empty -> (empty_t, #unit);
       (found', stack') = match cur {
-        #union(arms) -> (false, rest.concat(arms)),
+        #union(arms) -> (false, push_types(rest, arms)),
         _ -> (type_node_allows(cur, layout), rest),
       };
       (found, stack)

@@ -33,7 +33,7 @@ import num.int.{int_to_zed};
 
 import num.rat.{Rat};
 
-import zir.arr.{get_int};
+import zir.arr.{concat_ints, get_int};
 
 /// Default [ZirInjectivityCert](remap.zed) returned only by the unreachable `#empty` arm of a guarded pop.
 ///
@@ -79,7 +79,11 @@ collect_remap_syms(m: ZirModule, syms: SymEncoder) -> SymEncoder {
       #uniqueField(uf) -> sym_encoder_record(enc, uf.field),
       _ -> enc,
     };
-    stk' = rest.concat(cert.sub_witnesses);
+    stk' = loop j {
+      initial .s = rest;
+      while j < cert.sub_witnesses.len;
+      s' = match cert.sub_witnesses[j] { #outOfBounds -> s, sub -> s.push(sub) };
+    }.s;
     enc
   }
 }
@@ -162,11 +166,11 @@ write_cert_iter(out: [int], root: ZirInjectivityCert, syms: SymEncoder) -> [int]
     initial buf = out;
     while stk.len > 0;
     (rest, cert) = stk.pop() else #empty -> (empty_stk, root);
-    b1 = write_u32(buf, cert.catalog_version)
+    b0 = write_u32(buf, cert.catalog_version)
       .push(zir_catalog_entry_number(cert.entry))
       .push(encode_inv(cert.invertibility))
-      .push(if cert.requires_collision_atom then 1 else 0)
-      .concat(cert.digest.as_bytes);
+      .push(if cert.requires_collision_atom then 1 else 0);
+    b1 = concat_ints(b0, cert.digest.as_bytes);
     buf' = write_len(write_detail(b1, cert.detail, syms), cert.sub_witnesses.len);
     // Push children in reverse so the preorder matches the Rust stack iteration.
     stk' = loop i {

@@ -3,6 +3,8 @@
 //!
 //! Mirrors `crates/zed-kernel/src/family_demand_ops.rs` 1-to-1 (progressive `Take`/`Slice` scan cache split
 //! to `kernel.family_slice_cache`).
+//!
+//! Mirrors: crates/zed-kernel/src/family_demand_ops.rs
 
 import intern.interner.{SymId};
 
@@ -33,6 +35,15 @@ import num.error.{ord_is_lt};
 import num.int.{int_add, int_cmp, int_from_zed, int_one};
 
 /// Classification of one `family_contains_key` step (`family_demand_ops.rs::ContainsTag`).
+///
+/// ## Variants
+/// - [#known]: Carries `flag: bool`.
+/// - [#delegate]: Carries `next: FamilyId`.
+/// - [#discard]: Carries `source: FamilyId, kv: SymId, vv: SymId, pred: TermId, mode: DiscardMode`.
+/// - [#reindex]: Carries `tag: int`.
+/// - [#takeSlice]: Carries `source: FamilyId, start: int, end: int`.
+/// - [#drop]: Carries `tag: int`.
+/// - [#gen]: Carries `tag: int`.
 type ContainsTag = #known(flag: bool)
   | #delegate(next: FamilyId)
   | #discard(source: FamilyId, kv: SymId, vv: SymId, pred: TermId, mode: DiscardMode)
@@ -42,6 +53,15 @@ type ContainsTag = #known(flag: bool)
   | #gen(tag: int);
 
 /// Classification of one deferred `demand_lookup` action (`family_demand_ops.rs::LookupAction`).
+///
+/// ## Variants
+/// - [#fam]: Carries `domain: FamilyId, key_var: SymId, body: TermId`.
+/// - [#map]: Carries `source: FamilyId, key_var: SymId, val_var: OptSym, new_val: TermId`.
+/// - [#reindex]: Carries `tag: int`.
+/// - [#discard]: Carries `source: FamilyId, kv: SymId, vv: SymId, pred: TermId, mode: DiscardMode`.
+/// - [#takeSlice]: Carries `source: FamilyId, start: int, end: int`.
+/// - [#dropScan]: Carries `tag: int`.
+/// - [#gen]: Carries `tag: int`.
 type LookupAction = #fam(domain: FamilyId, key_var: SymId, body: TermId)
   | #map(source: FamilyId, key_var: SymId, val_var: OptSym, new_val: TermId)
   | #reindex(tag: int)
@@ -51,9 +71,22 @@ type LookupAction = #fam(domain: FamilyId, key_var: SymId, body: TermId)
   | #gen(tag: int);
 
 /// Top-level plan for one `demand_lookup` step (`family_demand_ops.rs::LookupPlan`).
+///
+/// ## Variants
+/// - [#ready]: Carries `s: EvalSession, val: ValId`.
+/// - [#fix]: Carries `tag: int`.
+/// - [#defer]: Carries `action: LookupAction`.
 type LookupPlan = #ready(s: EvalSession, val: ValId) | #fix(tag: int) | #defer(action: LookupAction);
 
 /// Classifies one key-membership step on [fid] (`classify_contains_key`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [fid]: [FamilyId].
+/// - [key]: [ValId].
+///
+/// ## Returns
+/// [ContainsTag] result.
 classify_contains_key(s: EvalSession, fid: FamilyId, key: ValId) -> ContainsTag {
   nd = family_get(s.families, fid);
   if !nd.valid { #known(false) } else {
@@ -89,6 +122,13 @@ classify_contains_key(s: EvalSession, fid: FamilyId, key: ValId) -> ContainsTag 
 }
 
 /// Strips domain-preserving `Fam`/`Map`/`DefinednessFix` wrappers (`domain_source_of`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [fid]: [FamilyId].
+///
+/// ## Returns
+/// [FamilyId] result.
 domain_source_of(s: EvalSession, fid: FamilyId) -> FamilyId = loop {
   initial .cur = fid;
   initial done = false;
@@ -117,10 +157,22 @@ domain_source_of(s: EvalSession, fid: FamilyId) -> FamilyId = loop {
 }.cur;
 
 /// Recorded range-window transform `(skip, has_take, take_len)`.
+///
+/// ## Fields
+/// - [skip]: `int` field.
+/// - [has_take]: `bool` field.
+/// - [take_len]: `int` field.
 struct RangeWinOp { skip: int, has_take: bool, take_len: int }
 
 /// Collapses a chain of `Fam`/`Map`/`Drop`/`Take`/`Slice` over a `Range` into one [IntRange]
 /// (`try_range_domain`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [fid]: [FamilyId].
+///
+/// ## Returns
+/// [OptRange] result.
 try_range_domain(s: EvalSession, fid: FamilyId) -> OptRange {
   d_rng = IntRange(start: int_from_zed(0), end: #none, inclusive: false);
   walk = loop {
@@ -196,6 +248,14 @@ try_range_domain(s: EvalSession, fid: FamilyId) -> OptRange {
 }
 
 /// Classifies one `demand_lookup` step (`classify_lookup`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [fid]: [FamilyId].
+/// - [key]: [ValId].
+///
+/// ## Returns
+/// [LookupPlan] result.
 classify_lookup(s: EvalSession, fid: FamilyId, key: ValId) -> LookupPlan {
   nd = family_get(s.families, fid);
   if !nd.valid {
@@ -272,6 +332,15 @@ classify_lookup(s: EvalSession, fid: FamilyId, key: ValId) -> LookupPlan {
 }
 
 /// Materializes `Reindex` node [fid] once and looks up [key] (`finish_reindex_lookup`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [h]: [EvalHooks].
+/// - [fid]: [FamilyId].
+/// - [key]: [ValId].
+///
+/// ## Returns
+/// [EvalBreakValRes] result.
 finish_reindex_lookup(
   s: EvalSession,
   h: EvalHooks,

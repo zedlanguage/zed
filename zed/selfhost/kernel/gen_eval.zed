@@ -2,6 +2,8 @@
 //! borrowing, and transactional undo (`zed/selfhost/kernel/gen_eval.zed`).
 //!
 //! Mirrors `crates/zed-kernel/src/gen_eval.rs` 1-to-1 with `O(log n)` persistent frame storage.
+//!
+//! Mirrors: crates/zed-kernel/src/gen_eval.rs
 
 import intern.interner.{SymId};
 
@@ -38,6 +40,15 @@ import kernel.value_types.{FamilyId, TermId, ValId, val_get};
 import num.int.{int_from_zed};
 
 /// Unpacked metadata needed to advance one generation step (`gen_eval.rs::GenStepInfo`).
+///
+/// ## Fields
+/// - [state_var]: `SymId` field.
+/// - [step_var]: [OptSym] field.
+/// - [step]: [TermId] field.
+/// - [guard]: [TermId] field.
+/// - [guard_pos]: [GuardPos] field.
+/// - [step_t]: `int` field.
+/// - [last_frame]: [ValId] field.
 struct GenStepInfo {
   state_var: SymId,
   step_var: OptSym,
@@ -49,9 +60,22 @@ struct GenStepInfo {
 }
 
 /// Probe classification for `ensure_gen_frame` (`gen_eval.rs::GenProbe`).
+///
+/// ## Variants
+/// - [#done]: Carries `val: OptVal`.
+/// - [#atom]: Carries `val: ValId`.
+/// - [#advance]: Carries `info: GenStepInfo`.
 type GenProbe = #done(val: OptVal) | #atom(val: ValId) | #advance(info: GenStepInfo);
 
 /// Probes whether frame [target_idx] of [gen_id] is cached, finished, or must advance (`probe_gen_frame`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [gen_id]: [FamilyId].
+/// - [target_idx]: `int`.
+///
+/// ## Returns
+/// [GenProbe] result.
 local probe_gen_frame(s: EvalSession, gen_id: FamilyId, target_idx: int) -> GenProbe {
   nd = family_get(s.families, gen_id);
   if !nd.valid { #done(opt_val_none()) } else {
@@ -79,6 +103,14 @@ local probe_gen_frame(s: EvalSession, gen_id: FamilyId, target_idx: int) -> GenP
 }
 
 /// Appends one committed frame to `Gen` node [gen_id] with transactional snapshot (`push_gen_frame`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [gen_id]: [FamilyId].
+/// - [frame]: [ValId].
+///
+/// ## Returns
+/// [EvalSession] result.
 local push_gen_frame(s: EvalSession, gen_id: FamilyId, frame: ValId) -> EvalSession {
   s1 = session_journal_gen_snapshot(s, gen_id);
   nd = family_get(s1.families, gen_id);
@@ -98,6 +130,14 @@ local push_gen_frame(s: EvalSession, gen_id: FamilyId, frame: ValId) -> EvalSess
 }
 
 /// Marks `Gen` node [gen_id] as terminated with [end_val] (`set_gen_finished`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [gen_id]: [FamilyId].
+/// - [end_val]: [GenEnd].
+///
+/// ## Returns
+/// [EvalSession] result.
 local set_gen_finished(s: EvalSession, gen_id: FamilyId, end_val: GenEnd) -> EvalSession {
   s1 = session_journal_gen_snapshot(s, gen_id);
   nd = family_get(s1.families, gen_id);
@@ -117,6 +157,17 @@ local set_gen_finished(s: EvalSession, gen_id: FamilyId, end_val: GenEnd) -> Eva
 }
 
 /// Evaluates a `Gen` `guard` or `step` expression borrowing [gen_id]'s captures (`eval_gen_expr`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [h]: [EvalHooks].
+/// - [gen_id]: [FamilyId].
+/// - [info]: [GenStepInfo].
+/// - [state_val]: [ValId].
+/// - [expr]: [TermId].
+///
+/// ## Returns
+/// [EvalBreakValRes] result.
 local eval_gen_expr(
   s: EvalSession,
   h: EvalHooks,
@@ -148,6 +199,14 @@ local eval_gen_expr(
 }
 
 /// Records `GenFrame` provenance for step `info.step_t` when active and outside fix discovery.
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [info]: [GenStepInfo].
+/// - [next]: [ValId].
+///
+/// ## Returns
+/// [EvalSession] result.
 local record_gen_step_prov(
   s: EvalSession,
   info: GenStepInfo,
@@ -164,6 +223,15 @@ local record_gen_step_prov(
 } else { s };
 
 /// Advances one `GuardPos::Before` generation step.
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [h]: [EvalHooks].
+/// - [gen_id]: [FamilyId].
+/// - [info]: [GenStepInfo].
+///
+/// ## Returns
+/// [EvalBreakBoolRes] result.
 local advance_gen_before(
   s: EvalSession,
   h: EvalHooks,
@@ -189,6 +257,15 @@ local advance_gen_before(
 };
 
 /// Advances one `GuardPos::After` generation step.
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [h]: [EvalHooks].
+/// - [gen_id]: [FamilyId].
+/// - [info]: [GenStepInfo].
+///
+/// ## Returns
+/// [EvalBreakBoolRes] result.
 local advance_gen_after(
   s: EvalSession,
   h: EvalHooks,
@@ -217,9 +294,25 @@ local advance_gen_after(
 }
 
 /// Loop state for [ensure_gen_frame].
+///
+/// ## Fields
+/// - [s]: [EvalSession] field.
+/// - [done]: `bool` field.
+/// - [out]: [OptVal] field.
+/// - [has_brk]: `bool` field.
+/// - [brk_val]: [EvalBreak] field.
 local struct GenFrameLoopSt { s: EvalSession, done: bool, out: OptVal, has_brk: bool, brk_val: EvalBreak }
 
 /// Steps [ensure_gen_frame] once.
+///
+/// ## Params
+/// - [st]: [GenFrameLoopSt].
+/// - [h]: [EvalHooks].
+/// - [gen_id]: [FamilyId].
+/// - [target_idx]: `int`.
+///
+/// ## Returns
+/// [GenFrameLoopSt] result.
 local step_gen_frame_loop(
   st: GenFrameLoopSt,
   h: EvalHooks,
@@ -246,6 +339,15 @@ local step_gen_frame_loop(
 };
 
 /// Advances a lazy `Gen` node on demand up to [target_idx] (`gen_eval.rs::ensure_gen_frame`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [h]: [EvalHooks].
+/// - [gen_id]: [FamilyId].
+/// - [target_idx]: `int`.
+///
+/// ## Returns
+/// [EvalBreakOptValRes] result.
 ensure_gen_frame(s: EvalSession, h: EvalHooks, gen_id: FamilyId, target_idx: int) -> EvalBreakOptValRes {
   st = loop {
     initial .cur = GenFrameLoopSt(

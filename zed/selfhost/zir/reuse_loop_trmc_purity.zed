@@ -28,6 +28,8 @@ import intern.interner.{sym_id};
 
 import span.types.{span_synthetic};
 
+import zir.arr.{concat_ints};
+
 import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
 
 /// Returns the direct child regions of [kind]; a lookup error yields no children, like the ignored
@@ -131,7 +133,7 @@ local scan_nodes_impurity(
     hit' = hit || h;
     ces' = if is_edge then ces.push(callee) else ces;
     crs' = if is_edge then crs.push(fi) else crs;
-    st' = st.concat(child_regions(m, kind));
+    st' = concat_ints(st, child_regions(m, kind));
   };
   (r.hit, r.ces, r.crs, r.st)
 }
@@ -241,7 +243,8 @@ local scan_nodes_total_pure(m: ZirModule, self_fid: FuncId, nids: [NodeId], stk:
     nid = nids[i] else #outOfBounds -> -1;
     ok_n = node_is_total_pure(m, self_fid, nid);
     ok' = ok_n;
-    st' = if ok_n then st.concat(
+    st' = if ok_n then concat_ints(
+      st,
       child_regions(m, (m.nodes[nid] else #outOfBounds -> def_empty_node()).kind),
     ) else st;
   };
@@ -356,7 +359,7 @@ local region_contains_prim(m: ZirModule, root: RegionId, pred: PrimOp -> bool) -
     kind = (m.nodes[nids[i] else #outOfBounds -> -1] else #outOfBounds -> def_empty_node()).kind;
     hit_n = match kind { #prim(op) -> pred(op), _ -> false };
     hit' = hit_n;
-    st' = if hit_n { st } else { st.concat(child_regions(m, kind)) };
+    st' = if hit_n { st } else { concat_ints(st, child_regions(m, kind)) };
   };
   found' = r.hit;
   stk' = r.st;
@@ -381,7 +384,7 @@ local region_contains_box_alloc_layout(m: ZirModule, root: RegionId, expected_la
       is_box = match kind { #prim(op) -> match op { #boxAllocZeroed -> true, _ -> false }, _ -> false };
       hit_n = is_box && match alloc_layout(m, nid) { #none -> false, l -> reuse_layout_key(l) == want };
       hit' = hit_n;
-      st' = if hit_n { st } else { st.concat(child_regions(m, kind)) };
+      st' = if hit_n { st } else { concat_ints(st, child_regions(m, kind)) };
     };
     found' = r.hit;
     stk' = r.st;

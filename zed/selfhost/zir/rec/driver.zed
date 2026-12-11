@@ -29,9 +29,39 @@ import intern.interner.{StringInterner, interner_intern};
 
 import span.types.{Span};
 
-import zir.arr.{get_int};
+import zir.facts.{EdgeFact};
+
+import zir.arr.{concat_ints, get_int};
 
 import zir.ir_ids.{FuncId, RegionId, ValueId};
+
+/// Appends all [ParamSpec] entries in [src] onto [dst] in-place (`RC=1`).
+///
+/// ## Params
+/// - [dst]: Owned destination list.
+/// - [src]: Source specs to append.
+///
+/// ## Returns
+/// Updated `[ParamSpec]`.
+local push_specs(dst: [ParamSpec], src: [ParamSpec]) -> [ParamSpec] = loop i {
+  initial .acc = dst;
+  while i < src.len;
+  acc' = match src[i] { #outOfBounds -> acc, sp -> acc.push(sp) };
+}.acc;
+
+/// Appends all [EdgeFact] entries in [src] onto [dst] in-place (`RC=1`).
+///
+/// ## Params
+/// - [dst]: Owned destination list.
+/// - [src]: Source facts to append.
+///
+/// ## Returns
+/// Updated `[EdgeFact]`.
+local push_facts(dst: [EdgeFact], src: [EdgeFact]) -> [EdgeFact] = loop i {
+  initial .acc = dst;
+  while i < src.len;
+  acc' = match src[i] { #outOfBounds -> acc, f -> acc.push(f) };
+}.acc;
 
 /// Returns `xs[k..]`, or `[]` when [xs] is shorter than [k] (Rust would panic there).
 ///
@@ -141,7 +171,7 @@ build_driver_fn(
   (it1, fname) = interner_intern(it, "__zed_rec_euler_driver");
   (it2, root_sym) = interner_intern(it1, "root");
   (cspecs, it3) = callable_param_specs(plan.op_kind, tys, it2);
-  params: [ParamSpec] = [param_spec_named(root_sym, tys.node_f)].concat(cspecs);
+  params: [ParamSpec] = push_specs([param_spec_named(root_sym, tys.node_f)], cspecs);
   (e0, fid, body, p) = rec_begin_function(em, fname, params, true, span);
   root = get_int(p, 0, 0);
   callables = rec_tail_from(p, 1);
@@ -153,8 +183,8 @@ build_driver_fn(
   (e5, res0) = rec_emit_prim(e4, body, #arrayMake, [], tys.res_stack_f, span);
   (e6, tag_maps) = build_member_tag_maps(e5, body, plan, tys, span);
   (e7, theta_body) = build_theta_body(e6, plan.op_kind, tys, enter_fn, exit_fn, span);
-  carried = [work0, res0, tag_maps].concat(callables);
-  loop_facts = [tys.work_f, tys.res_stack_f, tys.tag_maps_f].concat(callable_facts(plan.op_kind, tys));
+  carried = concat_ints([work0, res0, tag_maps], callables);
+  loop_facts = push_facts([tys.work_f, tys.res_stack_f, tys.tag_maps_f], callable_facts(plan.op_kind, tys));
   (e8, loop_out) = rec_emit_theta(e7, body, theta_body, carried, loop_facts, span);
   // The final result is the sole element left on the result stack.
   (e9, final_val) = rec_emit_prim(e8, body, #arrayGet, [get_int(loop_out, 1, 0), zero], tys.res_elem_f, span);
@@ -183,18 +213,15 @@ local build_theta_body(
   span: Span,
 ) -> (RecEmitter, RegionId) {
   cfs = callable_facts(op, tys);
-  specs = [
-    param_spec_new(tys.work_f),
-    param_spec_new(tys.res_stack_f),
-    param_spec_new(tys.tag_maps_f),
-  ].concat(
-    loop i {
-      initial acc: [ParamSpec] = [];
-      while i < cfs.len;
-      acc' = match cfs[i] { #outOfBounds -> acc, cf -> acc.push(param_spec_new(cf)) };
-      acc
-    },
-  );
+  specs = loop i {
+    initial .acc: [ParamSpec] = [
+      param_spec_new(tys.work_f),
+      param_spec_new(tys.res_stack_f),
+      param_spec_new(tys.tag_maps_f),
+    ];
+    while i < cfs.len;
+    acc' = match cfs[i] { #outOfBounds -> acc, cf -> acc.push(param_spec_new(cf)) };
+  }.acc;
   (e0, body, p) = rec_create_region(em, #thetaBody, specs);
   work = get_int(p, 0, 0);
   res_stack = get_int(p, 1, 0);
@@ -204,19 +231,15 @@ local build_theta_body(
   // fr = [work_rest, phase, member_idx, node, cached_tag_idx].
   (e2, zero) = rec_emit_const(e1, body, #int(0), tys.int_f, span);
   (e3, is_exit) = rec_emit_prim(e2, body, #ne, [get_int(fr, 1, 0), zero], tys.bool_f, span);
-  forwarded = [
-    get_int(fr, 0, 0),
-    res_stack,
-    get_int(fr, 3, 0),
-    get_int(fr, 2, 0),
-    get_int(fr, 4, 0),
-    tag_maps,
-  ].concat(callables);
+  forwarded = concat_ints(
+    [get_int(fr, 0, 0), res_stack, get_int(fr, 3, 0), get_int(fr, 2, 0), get_int(fr, 4, 0), tag_maps],
+    callables,
+  );
   (e4, step_out) = emit_theta_dispatch_gamma(e3, body, op, is_exit, forwarded, tys, enter_fn, exit_fn, span);
   // Continue while the work stack is non-empty.
   (e5, work_len) = rec_emit_prim(e4, body, #arrayLen, [get_int(step_out, 0, 0)], tys.int_f, span);
   (e6, cont) = rec_emit_prim(e5, body, #gt, [work_len, zero], tys.bool_f, span);
-  results = [cont, get_int(step_out, 0, 0), get_int(step_out, 1, 0), tag_maps].concat(callables);
+  results = concat_ints([cont, get_int(step_out, 0, 0), get_int(step_out, 1, 0), tag_maps], callables);
   (rec_set_region_results(e6, body, results), body)
 }
 
@@ -274,7 +297,8 @@ local emit_theta_dispatch_gamma(
   span: Span,
 ) -> (RecEmitter, [ValueId]) {
   // Branch parameters mirror [forwarded]: six carrier facts, then the callable tables.
-  fwd_facts = [tys.work_f, tys.res_stack_f, tys.node_f, tys.int_f, tys.int_f, tys.tag_maps_f].concat(
+  fwd_facts = push_facts(
+    [tys.work_f, tys.res_stack_f, tys.node_f, tys.int_f, tys.int_f, tys.tag_maps_f],
     callable_facts(op, tys),
   );
   fwd_specs = loop i {
@@ -290,7 +314,8 @@ local emit_theta_dispatch_gamma(
   e2 = rec_set_region_results(e1, br_enter, [get_int(enter_work, 0, 0), get_int(pe, 1, 0)]);
   // Exit branch: exit_fn(res, node, member_idx, tag_idx, callables...) -> res; work passes through.
   (e3, br_exit, px) = rec_create_region(e2, #gammaBranch, fwd_specs);
-  exit_args = [get_int(px, 1, 0), get_int(px, 2, 0), get_int(px, 3, 0), get_int(px, 4, 0)].concat(
+  exit_args = concat_ints(
+    [get_int(px, 1, 0), get_int(px, 2, 0), get_int(px, 3, 0), get_int(px, 4, 0)],
     rec_tail_from(px, 6),
   );
   (e4, exit_res) = rec_emit_apply(e3, br_exit, #direct(exit_fn), exit_args, [tys.res_stack_f], span);

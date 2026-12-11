@@ -117,7 +117,7 @@ zir_detail_eq(a: ZirWitnessDetail, b: ZirWitnessDetail) -> bool = match a {
       && ints_eq(ba.basis_masks, bb.basis_masks)
       && ints_eq(ba.inverse_masks, bb.inverse_masks)
       && match ba.outer_affine {
-        #none -> match bb.outer_affine { #none -> true, _ -> false },
+        #none -> match bb.outer_affine { #none -> true, #some(_, _) -> false },
         #some(sa, oa) -> match bb.outer_affine { #some(sb, ob) -> sa == sb && oa == ob, #none -> false },
       },
     _ -> false,
@@ -302,7 +302,7 @@ validate_remap_entry(m: ZirModule, info: NodeRemapInfo) -> #ok | #err(ZirError) 
         got_in = match zir_node_inputs(m, info.node) { #some(ins) -> ins.len, #none -> 0 };
         if got_in != exp_in {
           #some(#invalidRemap(info.node, "reindex input count does not match has_val_fn flag"))
-        } else if match info.cert { #none -> true, _ -> false } {
+        } else if match info.cert { #none -> true, #some(_) -> false } {
           #some(#invalidRemap(info.node, "reindex node must carry a verified injectivity certificate"))
         } else { #none }
       },

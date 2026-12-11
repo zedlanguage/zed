@@ -2,6 +2,8 @@
 //! borrowed variable indexing (`zed/selfhost/kernel/eval_dispatch.zed`).
 //!
 //! Mirrors `crates/zed-kernel/src/eval_dispatch.rs` 1-to-1.
+//!
+//! Mirrors: crates/zed-kernel/src/eval_dispatch.rs
 
 import intern.interner.{SymId};
 
@@ -61,9 +63,21 @@ import num.int.{int_from_zed};
 import num.int.convert.{int_to_i64};
 
 /// Result of parsing a non-negative integer sequence index (`parse_seq_index`).
+///
+/// ## Variants
+/// - [#ok]: Carries `valid: bool, idx: int`.
+/// - [#err]: Carries `err: KernelError`.
 type ParseSeqIdxRes = #ok(valid: bool, idx: int) | #err(err: KernelError);
 
 /// Parses a `Value::Int` sequence index into a non-negative `int` (`parse_seq_index`).
+///
+/// ## Params
+/// - [va]: [ValArena].
+/// - [idx_val]: [ValId].
+/// - [prim]: [Prim].
+///
+/// ## Returns
+/// [ParseSeqIdxRes] result.
 local parse_seq_index(va: ValArena, idx_val: ValId, prim: Prim) -> ParseSeqIdxRes = match val_get(
   va,
   idx_val,
@@ -77,6 +91,15 @@ local parse_seq_index(va: ValArena, idx_val: ValId, prim: Prim) -> ParseSeqIdxRe
 
 /// Enters control-flow terms (`Range`, `If`, `Else`, `Match`, `ParBool`, `ParFork`, `DagSchedule`) or
 /// delegates to `step_eval_generator` (`step_eval_control`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [tid]: [TermId].
+/// - [term]: [Term].
+/// - [frames]: Array of [Frame].
+///
+/// ## Returns
+/// [StepTargetRes] result.
 step_eval_control(s: EvalSession, tid: TermId, term: Term, frames: [Frame]) -> StepTargetRes = match term {
   #range(start, end_opt, inclusive) -> {
     eo = match end_opt { #none -> opt_term_id_none(), t -> opt_term_id_some(t) };
@@ -101,6 +124,15 @@ step_eval_control(s: EvalSession, tid: TermId, term: Term, frames: [Frame]) -> S
 };
 
 /// Applies one `Frame::ParBool` evaluation result (`apply_par_bool_frame`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [frame]: [Frame].
+/// - [val]: [ValId].
+/// - [frames]: Array of [Frame].
+///
+/// ## Returns
+/// [FrameStepRes] result.
 apply_par_bool_frame(
   s: EvalSession,
   frame: Frame,
@@ -149,9 +181,23 @@ apply_par_bool_frame(
 };
 
 /// Loop state for [eval_lazy_order_prim].
+///
+/// ## Fields
+/// - [s]: [EvalSession] field.
+/// - [mat]: Array of [ValId] field.
+/// - [has_brk]: `bool` field.
+/// - [brk_v]: [EvalBreak] field.
 local struct LazyOrdMatSt { s: EvalSession, mat: [ValId], has_brk: bool, brk_v: EvalBreak }
 
 /// Steps [eval_lazy_order_prim] once for argument [a].
+///
+/// ## Params
+/// - [st]: [LazyOrdMatSt].
+/// - [h]: [EvalHooks].
+/// - [a]: [ValId].
+///
+/// ## Returns
+/// [LazyOrdMatSt] result.
 local step_lazy_ord_mat(
   st: LazyOrdMatSt,
   h: EvalHooks,
@@ -162,6 +208,15 @@ local step_lazy_ord_mat(
 };
 
 /// Materializes finite lazy arguments before invoking ordering primitives (`eval_lazy_order_prim`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [h]: [EvalHooks].
+/// - [prim]: [Prim].
+/// - [args]: Array of [ValId].
+///
+/// ## Returns
+/// [EvalBreakOutcomeRes] result.
 local eval_lazy_order_prim(s: EvalSession, h: EvalHooks, prim: Prim, args: [ValId]) -> EvalBreakOutcomeRes {
   st = loop i {
     initial .cur = LazyOrdMatSt(s:, mat: [], has_brk: false, brk_v: #err(#outOfFuel));
@@ -277,6 +332,15 @@ local is_order_prim(prim: Prim) -> bool = match prim {
 };
 
 /// Top-level primitive dispatcher (`eval_prim_dispatch`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [h]: [EvalHooks].
+/// - [prim]: [Prim].
+/// - [args]: Array of [ValId].
+///
+/// ## Returns
+/// [EvalOutcomeRes] result.
 eval_prim_dispatch(s: EvalSession, h: EvalHooks, prim: Prim, args: [ValId]) -> EvalOutcomeRes {
   has_pend = session_in_fix_discovery(s)
     && loop i {
@@ -371,6 +435,17 @@ local try_var_index_fast_hit(s1: EvalSession, prim: Prim, base: ValId, idx_val: 
 };
 
 /// Borrowed variable-index fast path (`TupleGet`, `At`, `MapGet`, `BytesGet`) (`apply_var_index_fast`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [h]: [EvalHooks].
+/// - [prim]: [Prim].
+/// - [var]: `SymId`.
+/// - [idx_in]: [ValId].
+/// - [frames]: Array of [Frame].
+///
+/// ## Returns
+/// [FrameStepRes] result.
 apply_var_index_fast(
   s: EvalSession,
   h: EvalHooks,

@@ -2,6 +2,8 @@
 //!
 //! Mirrors `crates/zed-kernel/src/term_hash_nodes.rs` and `eval_par_fork.rs::hash_par_term` 1-to-1 across all
 //! 26 `Term` variants and all `Pattern` variants for bit-exact BLAKE3 parity.
+//!
+//! Mirrors: crates/zed-kernel/src/term_hash_nodes.rs
 
 import hash.digest.{Digest};
 
@@ -40,6 +42,10 @@ type TermWork = #enter(TermId) | #pushBind(SymId) | #popBinds(int) | #finish(Ter
 
 /// Child hash result pairing its digest with the outermost captured binder depth (`CLOSED_BIND_POS` when
 /// closed).
+///
+/// ## Fields
+/// - [digest]: `Digest` field.
+/// - [min_pos]: `int` field.
 struct TermHashRes { digest: Digest, min_pos: int }
 
 /// Hashes [sym] with tag `1` + UTF-8 spelling when [interner] is present, else tag `0` + `u32`.
@@ -118,7 +124,7 @@ push_bound_child(work: [TermWork], child: TermId, binds: [SymId]) -> [TermWork] 
   }
 }
 
-/// Appends a `#finish` work item for [tid].
+/// Appends a [#finish] work item for [tid].
 push_finish_term(
   tid: TermId,
   h: Hasher,
@@ -127,7 +133,7 @@ push_finish_term(
   work: [TermWork],
 ) -> [TermWork] = work.push(#finish(tid, h.finish, child_count, entry_depth));
 
-/// Pushes reversed child `#enter` items onto [work].
+/// Pushes reversed child [#enter] items onto [work].
 push_enter_terms_rev(ts: [TermId], work: [TermWork]) -> [TermWork] = loop i {
   initial .w = work;
   while i < ts.len;

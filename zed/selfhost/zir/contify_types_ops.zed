@@ -104,11 +104,11 @@ val_flow_merge(a: ValFlow, b: ValFlow) -> ValFlow {
 /// ## Returns
 /// `true` iff both carry the same variant and payload.
 val_flow_eq(a: ValFlow, b: ValFlow) -> bool {
-  // Explicit match avoids `==` on payload-bearing tagged unions.
+  // Exhaustive match avoids `==` on payload-bearing tagged unions without silent catch-alls.
   match a {
-    #none -> match b { #none -> true, _ -> false },
-    #many -> match b { #many -> true, _ -> false },
-    #lambda(la) -> match b { #lambda(lb) -> la == lb, _ -> false },
+    #none -> match b { #none -> true, (#many | #lambda(_)) -> false },
+    #many -> match b { #many -> true, (#none | #lambda(_)) -> false },
+    #lambda(la) -> match b { #lambda(lb) -> la == lb, (#none | #many) -> false },
   }
 }
 
@@ -272,7 +272,10 @@ local insert_member(seen: SeenTypes, out: [ZirType], ty: ZirType) -> (SeenTypes,
     j = bucket[i] else #outOfBounds -> -1;
     hit' = zir_type_ref_eq(out[j] else #outOfBounds -> def_ty, ty);
   }.hit;
-  if found { (seen, out) } else { (seen.set(key, bucket.push(out.len)), out.push(ty)) }
+  if found { (seen, out) } else {
+    cleared = seen.set(key, empty_ids);
+    (cleared.set(key, bucket.push(out.len)), out.push(ty))
+  }
 }
 
 /// Pushes the non-union leaves of [ty] onto [out] in left-to-right order, skipping duplicates.

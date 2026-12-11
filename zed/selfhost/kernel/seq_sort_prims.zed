@@ -3,6 +3,8 @@
 //!
 //! Mirrors the sorting/chunking/key-slicing half of `crates/zed-kernel/src/seq_prims.rs` and
 //! `family_discard.rs::{parse_key_slice_args, slice_pvec_by_key}` 1-to-1.
+//!
+//! Mirrors: crates/zed-kernel/src/seq_prims.rs
 
 import kernel.coll_store.{CollRes, CollStore, ValidatedArg, coll_propagate_args};
 
@@ -35,6 +37,19 @@ SORT_FLAG_HAS_KEY_FN = 4;
 SORT_FLAG_ELIDE_NOOP = 8;
 
 /// Merges two adjacent sorted [FamilyEntry] runs stably by key (ascending or descending).
+///
+/// ## Params
+/// - [va]: [ValArena].
+/// - [cur]: Array of [FamilyEntry].
+/// - [lo]: `int`.
+/// - [mid]: `int`.
+/// - [hi]: `int`.
+/// - [is_desc]: `bool`.
+/// - [interner]: [OptInterner].
+/// - [out]: Array of [FamilyEntry].
+///
+/// ## Returns
+/// Array of [FamilyEntry] values.
 merge_sort_keyed_run(
   va: ValArena,
   cur: [FamilyEntry],
@@ -71,6 +86,15 @@ merge_sort_keyed_run(
 }
 
 /// Stable `O(n log n)` bottom-up merge sort over keyed [FamilyEntry] pairs.
+///
+/// ## Params
+/// - [va]: [ValArena].
+/// - [keyed]: Array of [FamilyEntry].
+/// - [is_desc]: `bool`.
+/// - [interner]: [OptInterner].
+///
+/// ## Returns
+/// Array of [FamilyEntry] values.
 stable_sort_keyed_entries(
   va: ValArena,
   keyed: [FamilyEntry],
@@ -99,6 +123,15 @@ stable_sort_keyed_entries(
 }
 
 /// Evaluates `SeqSort(coll, flags [, key_fn])` using stable `O(n log n)` merge sort + [key_cb].
+///
+/// ## Params
+/// - [store]: [CollStore].
+/// - [args]: Array of [ValId].
+/// - [interner]: [OptInterner].
+/// - [key_cb]: `(CollStore, ValId, ValId, ValId) -> CollRes`.
+///
+/// ## Returns
+/// [CollRes] result.
 eval_seq_sort_with(
   store: CollStore,
   args: [ValId],
@@ -136,6 +169,18 @@ eval_seq_sort_with(
 }
 
 /// Executes key extraction and stable merge sort for `eval_seq_sort_with`.
+///
+/// ## Params
+/// - [store]: [CollStore].
+/// - [coll]: [ValId].
+/// - [is_desc]: `bool`.
+/// - [has_kf]: `bool`.
+/// - [kf_opt]: [OptVal].
+/// - [interner]: [OptInterner].
+/// - [key_cb]: `(CollStore, ValId, ValId, ValId) -> CollRes`.
+///
+/// ## Returns
+/// [CollRes] result.
 eval_seq_sort_body(
   store: CollStore,
   coll: ValId,
@@ -201,6 +246,16 @@ eval_seq_sort_body(
 };
 
 /// Runs contiguous chunk grouping over already-extracted [entries].
+///
+/// ## Params
+/// - [s1]: [CollStore].
+/// - [entries]: Array of [FamilyEntry].
+/// - [kf]: [ValId].
+/// - [interner]: [OptInterner].
+/// - [key_cb]: `(CollStore, ValId, ValId, ValId) -> CollRes`.
+///
+/// ## Returns
+/// [CollRes] result.
 run_seq_chunk_entries(
   s1: CollStore,
   entries: [FamilyEntry],
@@ -254,6 +309,16 @@ run_seq_chunk_entries(
 }
 
 /// Evaluates `SeqChunkBy(coll, key_fn)` using [key_cb].
+///
+/// ## Params
+/// - [store]: [CollStore].
+/// - [args]: Array of [ValId].
+/// - [atoms]: [BuiltinAtoms].
+/// - [interner]: [OptInterner].
+/// - [key_cb]: `(CollStore, ValId, ValId, ValId) -> CollRes`.
+///
+/// ## Returns
+/// [CollRes] result.
 eval_seq_chunk_by_with(
   store: CollStore,
   args: [ValId],

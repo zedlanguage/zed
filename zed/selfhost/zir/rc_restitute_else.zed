@@ -45,7 +45,7 @@ import zir.rc_restitute_else.site.{ElseSite, arms_use, check_else_handlers_sound
 
 import intern.interner.{SymId, sym_id};
 
-import zir.arr.{get_int, sort_dedup_ints};
+import zir.arr.{concat_ints, get_int, sort_dedup_ints};
 
 import zir.ir_ids.{NodeId, RegionId, ValueId};
 
@@ -115,7 +115,7 @@ local plan_else_outer_restitutions(c: RegionRestituteCtx, acc: RestituteAcc, sit
   // Rust re-sorts only when the body has child uses; both inputs are sorted, so sorting always is equal.
   body_outer = match c.moved_child_uses.get(site.body) {
     #notFound -> tops,
-    extra -> sort_dedup_ints(tops.concat(extra)),
+    extra -> sort_dedup_ints(concat_ints(tops, extra)),
   };
   loop i {
     initial a = acc;

@@ -3,8 +3,10 @@
 //!
 //! Mirrors `crates/zed-kernel/src/term_prim.rs` 1-to-1, including exact Rust `Debug` names for canonical
 //! BLAKE3 term hashing (`term_hash_nodes.rs::hash_prim`).
+//!
+//! Mirrors: crates/zed-kernel/src/term_prim.rs
 
-/// Static graph input encoding mode for `Prim` `#classes`.
+/// Static graph input encoding mode for [Prim] [#classes].
 ///
 /// Mirrors `zed_kernel::term_prim::ClassesMode`.
 ///

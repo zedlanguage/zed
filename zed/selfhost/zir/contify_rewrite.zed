@@ -78,6 +78,13 @@ import zir.ir_ids.{FuncId, NodeId, ValueId};
 
 /// Rewrites [module] according to [planned] in a single iterative `O(V + E)` pass, returning the first
 /// recorded error if any.
+///
+/// ## Params
+/// - [module]: [ZirModule].
+/// - [planned]: [PlannedContify].
+///
+/// ## Returns
+/// `ZirModule | #err(ZirError)`.
 rewrite_module(module: ZirModule, planned: PlannedContify) -> ZirModule | #err(ZirError) = match rewriter_new(
   module,
   planned,
@@ -103,6 +110,9 @@ rewrite_module(module: ZirModule, planned: PlannedContify) -> ZirModule | #err(Z
 };
 
 /// Returns the empty function definition used for out-of-range reads.
+///
+/// ## Returns
+/// [FuncDef].
 local empty_func_def() -> FuncDef = FuncDef(
   name: sym_id(0),
   body: 0,
@@ -112,6 +122,13 @@ local empty_func_def() -> FuncDef = FuncDef(
 
 /// Builds a [Rewriter] for [src]: begins one destination function per source function (mapping each body
 /// region) and sets the entry function.
+///
+/// ## Params
+/// - [src]: [ZirModule].
+/// - [planned]: [PlannedContify].
+///
+/// ## Returns
+/// `Rewriter | #err(ZirError)`.
 rewriter_new(src: ZirModule, planned: PlannedContify) -> Rewriter | #err(ZirError) {
   def_fn = empty_func_def();
   fin = loop i {
@@ -181,6 +198,12 @@ rewriter_new(src: ZirModule, planned: PlannedContify) -> Rewriter | #err(ZirErro
 }
 
 /// Lowers every source function body into its destination body, draining the work stack after each.
+///
+/// ## Params
+/// - [rw]: [Rewriter].
+///
+/// ## Returns
+/// [Rewriter].
 local rewriter_rewrite_all_functions(rw: Rewriter) -> Rewriter {
   def_fn = empty_func_def();
   loop fid {
@@ -212,6 +235,12 @@ local rewriter_rewrite_all_functions(rw: Rewriter) -> Rewriter {
 }
 
 /// Pops and runs work frames until the stack is empty.
+///
+/// ## Params
+/// - [rw]: [Rewriter].
+///
+/// ## Returns
+/// [Rewriter].
 local rewriter_drain_stack(rw: Rewriter) -> Rewriter = loop {
   initial .cur = rw;
   while cur.stack.len > 0;
@@ -226,6 +255,13 @@ local rewriter_drain_stack(rw: Rewriter) -> Rewriter = loop {
 
 /// On first entry to [rf], records the undo and keypath marks and applies the initial bindings (queueing
 /// their keypaths unless the region is inlined).
+///
+/// ## Params
+/// - [rw]: [Rewriter].
+/// - [rf]: [RegionFrame].
+///
+/// ## Returns
+/// `(Rewriter, RegionFrame)`.
 local rewriter_enter_region(rw: Rewriter, rf: RegionFrame) -> (Rewriter, RegionFrame) {
   empty_bindings: [(ValueId, ValueId)] = [];
   if rf.entered { (rw, rf) } else {
@@ -248,6 +284,13 @@ local rewriter_enter_region(rw: Rewriter, rf: RegionFrame) -> (Rewriter, RegionF
 
 /// Completes region frame [rf]: flushes its keypaths, computes its exit values, unwinds its bindings
 /// (deferred under a host-group dispatch), and applies its finish.
+///
+/// ## Params
+/// - [rw]: [Rewriter].
+/// - [rf]: [RegionFrame].
+///
+/// ## Returns
+/// [Rewriter].
 local rewriter_finish_region(rw: Rewriter, rf: RegionFrame) -> Rewriter {
   empty_vals: [ValueId] = [];
   rw1 = rewriter_flush_keypaths_since(rw, rf.kp_mark);
@@ -284,6 +327,13 @@ local rewriter_finish_region(rw: Rewriter, rf: RegionFrame) -> Rewriter {
 
 /// Advances region frame `rf` by one node, or completes it once every node is lowered. A missing source node
 /// drops the frame, as the Rust source does.
+///
+/// ## Params
+/// - [rw]: [Rewriter].
+/// - [rf0]: [RegionFrame].
+///
+/// ## Returns
+/// [Rewriter].
 local rewriter_step_region(rw: Rewriter, rf0: RegionFrame) -> Rewriter {
   (rw1, rf) = rewriter_enter_region(rw, rf0);
   if rf.cursor >= rf.nodes.len { rewriter_finish_region(rw1, rf) } else {
@@ -304,6 +354,16 @@ local rewriter_step_region(rw: Rewriter, rf0: RegionFrame) -> Rewriter {
 }
 
 /// Copies leaf node [nid] of [kind] into the destination region and resumes [rf].
+///
+/// ## Params
+/// - [rw]: [Rewriter].
+/// - [rf]: [RegionFrame].
+/// - [nid]: [NodeId].
+/// - [kind]: [NodeKind].
+/// - [span]: `Span`.
+///
+/// ## Returns
+/// [Rewriter].
 local rewriter_copy_leaf(
   rw: Rewriter,
   rf: RegionFrame,
@@ -316,6 +376,17 @@ local rewriter_copy_leaf(
 );
 
 /// Routes source node [nid] of [kind] to its lowering step; leaf nodes are copied and the frame resumes.
+///
+/// ## Params
+/// - [rw]: [Rewriter].
+/// - [rf]: [RegionFrame].
+/// - [nid]: [NodeId].
+/// - [kind]: [NodeKind].
+/// - [is_tail]: `bool`.
+/// - [span]: `Span`.
+///
+/// ## Returns
+/// [Rewriter].
 local rewriter_dispatch_node(
   rw: Rewriter,
   rf: RegionFrame,

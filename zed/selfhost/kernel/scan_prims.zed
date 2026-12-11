@@ -4,6 +4,8 @@
 //! Mirrors `crates/zed-kernel/src/scan_prims.rs` 1-to-1 across all 15 built-in fast operators, arbitrary
 //! closure steps via callback, linear and canonical-tree inclusive/exclusive scans, and strict failure-atom
 //! bubbling.
+//!
+//! Mirrors: crates/zed-kernel/src/scan_prims.rs
 
 import kernel.coll_seq_prims.{clamp_slice_bounds};
 
@@ -93,9 +95,22 @@ FAST_OP_F64_MAX = 14;
 FAST_OP_STR_CONCAT = 15;
 
 /// Decoded prefix-scan configuration flags (`scan_prims.rs::ScanCfg`).
+///
+/// ## Fields
+/// - [exclusive]: `bool` field.
+/// - [canonical_tree]: `bool` field.
+/// - [has_init]: `bool` field.
+/// - [fast_op]: `int` field.
+/// - [allow_atom_acc]: `bool` field.
 struct ScanCfg { exclusive: bool, canonical_tree: bool, has_init: bool, fast_op: int, allow_atom_acc: bool }
 
 /// Decodes a packed prefix-scan integer [flags] word into [ScanCfg].
+///
+/// ## Params
+/// - [flags]: `int`.
+///
+/// ## Returns
+/// [ScanCfg] result.
 scan_cfg_decode(flags: int) -> ScanCfg = ScanCfg(
   exclusive: bitAnd(flags, 3) == SCAN_DIR_EXCLUSIVE,
   canonical_tree: bitAnd(shr(flags, 2), 3) == SCAN_STRAT_CANONICAL_TREE,
@@ -105,6 +120,10 @@ scan_cfg_decode(flags: int) -> ScanCfg = ScanCfg(
 );
 
 /// Result of extracting an `i64` integer operand (`#ok(n) | #err(e)`).
+///
+/// ## Variants
+/// - [#ok]: Carries `n: int`.
+/// - [#err]: Carries `err: KernelError`.
 type I64Res = #ok(n: int) | #err(err: KernelError);
 
 /// Extracts a signed 64-bit integer from `Value::Int` or returns `#typeMismatch(prim)`.

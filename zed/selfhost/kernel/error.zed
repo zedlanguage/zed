@@ -2,6 +2,8 @@
 //!
 //! Mirrors `crates/zed-kernel/src/error.rs` 1-to-1 with all 20 `KernelError` variants and all 20
 //! `BuiltinAtoms` symbols interned explicitly without global state.
+//!
+//! Mirrors: crates/zed-kernel/src/error.rs
 
 import intern.interner.{StringInterner, SymId, interner_intern, interner_new};
 
@@ -15,6 +17,28 @@ import num.error.{int_dec_str};
 ///
 /// Faults such as unbound variables, type mismatches, key collisions, fuel exhaustion, and undefined fixpoint
 /// cycles are returned as errors rather than failure atoms so `else` handlers cannot silently absorb them.
+///
+/// ## Variants
+/// - [#invalidTerm]: Carries [TermId].
+/// - [#unboundVar]: Carries `SymId`.
+/// - [#typeMismatch]: Carries [Prim].
+/// - [#arityMismatch]: Carries `int, int`.
+/// - [#exponentOverflow]: Unit variant `#exponentOverflow`.
+/// - [#invalidCondition]: Carries `Utf8String`.
+/// - [#invalidSelector]: Unit variant `#invalidSelector`.
+/// - [#notCallable]: Unit variant `#notCallable`.
+/// - [#missingField]: Carries `SymId`.
+/// - [#keyCollision]: Carries [ValId].
+/// - [#invalidDepth]: Carries `int, int`.
+/// - [#undefinedCycle]: Carries Array of [ValId].
+/// - [#unboundedFamily]: Carries `Utf8String`.
+/// - [#outOfFuel]: Unit variant `#outOfFuel`.
+/// - [#nonExhaustiveMatch]: Unit variant `#nonExhaustiveMatch`.
+/// - [#disallowedPortInPureRegion]: Carries `SymId, Commutes, PureRegionKind`.
+/// - [#portAckMismatch]: Carries `SymId, ValId`.
+/// - [#distinctKeysCollision]: Carries `SymId, ValId`.
+/// - [#unknownPort]: Carries `SymId`.
+/// - [#notYetRunnable]: Carries `Utf8String`.
 type KernelError = #invalidTerm(TermId)
   | #unboundVar(SymId)
   | #typeMismatch(Prim)
@@ -201,22 +225,52 @@ kernel_error_display(err: KernelError) -> Utf8String = match err {
 };
 
 /// Tagged result for fallible kernel operations returning an updated [ValArena] and [ValId].
+///
+/// ## Variants
+/// - [#ok]: Carries `va: ValArena, val: ValId`.
+/// - [#err]: Carries `err: KernelError`.
 type ValRes = #ok(va: ValArena, val: ValId) | #err(err: KernelError);
 
 /// Monomorphic optional `StringInterner` avoiding `UnboxedScalar | HeapRc` boundary unions.
+///
+/// ## Fields
+/// - [has]: `bool` field.
+/// - [it]: `StringInterner` field.
 struct OptInterner { has: bool, it: StringInterner }
 
 /// Constructs an absent [OptInterner].
+///
+/// ## Returns
+/// [OptInterner] result.
 opt_interner_none() -> OptInterner = OptInterner(has: false, it: interner_new());
 
 /// Constructs a present [OptInterner] wrapping [it].
+///
+/// ## Params
+/// - [it]: `StringInterner`.
+///
+/// ## Returns
+/// [OptInterner] result.
 opt_interner_some(it: StringInterner) -> OptInterner = OptInterner(has: true, it:);
 
 /// Monomorphic optional [ValId] avoiding `UnboxedScalar | HeapRc` boundary unions.
+///
+/// ## Fields
+/// - [valid]: `bool` field.
+/// - [val]: [ValId] field.
 struct OptVal { valid: bool, val: ValId }
 
 /// Constructs an absent [OptVal].
+///
+/// ## Returns
+/// [OptVal] result.
 opt_val_none() -> OptVal = OptVal(valid: false, val: ValId(raw: 0));
 
 /// Constructs a present [OptVal] wrapping [val].
+///
+/// ## Params
+/// - [val]: [ValId].
+///
+/// ## Returns
+/// [OptVal] result.
 opt_val_some(val: ValId) -> OptVal = OptVal(valid: true, val:);

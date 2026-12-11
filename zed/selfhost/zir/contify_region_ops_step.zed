@@ -41,6 +41,16 @@ import span.types.{Span};
 import zir.ir_ids.{NodeId, RegionId, ValueId};
 
 /// Applies `map_or_unit` to the inputs of source node [nid] from index [start] onward.
+///
+/// ## Params
+/// - [rw]: [Rewriter].
+/// - [nid]: [NodeId].
+/// - [start]: `int`.
+/// - [dst_region]: [RegionId].
+/// - [span]: `Span`.
+///
+/// ## Returns
+/// `(Rewriter, [ValueId])`.
 local rewriter_map_inputs_or_unit(
   rw: Rewriter,
   nid: NodeId,
@@ -63,6 +73,15 @@ local rewriter_map_inputs_or_unit(
 
 /// Returns the output facts of control node [nid]: the active exit's facts when it captures the region tail,
 /// else its own remapped output facts.
+///
+/// ## Params
+/// - [rw]: [Rewriter].
+/// - [rf]: [RegionFrame].
+/// - [nid]: [NodeId].
+/// - [is_capture]: `bool`.
+///
+/// ## Returns
+/// Returns Array of [EdgeFact].
 local rewriter_control_out_facts(
   rw: Rewriter,
   rf: RegionFrame,
@@ -75,6 +94,17 @@ local rewriter_control_out_facts(
 /// Lowers a `Gamma` node: maps the predicate and forwarded inputs, creates one mapped branch per source
 /// branch, and schedules the finish frame above the branch frames. A tail `Gamma` under a non-direct exit
 /// captures the region exit and delivers its outputs to the parent tail.
+///
+/// ## Params
+/// - [rw]: [Rewriter].
+/// - [rf]: [RegionFrame].
+/// - [nid]: [NodeId].
+/// - [branches]: [IdSpan].
+/// - [is_tail]: `bool`.
+/// - [span]: `Span`.
+///
+/// ## Returns
+/// [Rewriter].
 rewriter_step_gamma(
   rw: Rewriter,
   rf: RegionFrame,
@@ -131,6 +161,19 @@ rewriter_step_gamma(
 /// Lowers an `ElseHandle` node: maps every input, creates the mapped body, arm handlers, and default handler,
 /// and schedules the finish frame above the child frames. A tail `ElseHandle` under a non-direct exit
 /// captures the region exit.
+///
+/// ## Params
+/// - [rw]: [Rewriter].
+/// - [rf]: [RegionFrame].
+/// - [nid]: [NodeId].
+/// - [body]: [RegionId].
+/// - [arms]: [IdSpan].
+/// - [default_arm]: [OptRegionId].
+/// - [is_tail]: `bool`.
+/// - [span]: `Span`.
+///
+/// ## Returns
+/// [Rewriter].
 rewriter_step_else_handle(
   rw: Rewriter,
   rf: RegionFrame,
@@ -183,6 +226,16 @@ rewriter_step_else_handle(
 
 /// Lowers a `Theta` node: maps the carried inputs, creates the mapped `ThetaBody`, and schedules the finish
 /// frame above the body frame.
+///
+/// ## Params
+/// - [rw]: [Rewriter].
+/// - [rf]: [RegionFrame].
+/// - [nid]: [NodeId].
+/// - [body]: [RegionId].
+/// - [span]: `Span`.
+///
+/// ## Returns
+/// [Rewriter].
 rewriter_step_theta(rw: Rewriter, rf: RegionFrame, nid: NodeId, body: RegionId, span: Span) -> Rewriter {
   (rw1, carried) = rewriter_map_inputs_or_unit(rw, nid, 0, rf.dst_region, span);
   out_facts = rewriter_remap_node_out_facts(rw1, nid, rf.dst_region);

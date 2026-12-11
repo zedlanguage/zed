@@ -2,6 +2,8 @@
 //! (`zed/selfhost/kernel/eval_fuel_gen.zed`).
 //!
 //! Extracted from `crates/zed-kernel/src/eval_fuel.rs` to keep every module under 500 LOC.
+//!
+//! Mirrors: crates/zed-kernel/src/eval_fuel.rs
 
 import kernel.error.{OptVal, opt_val_none, opt_val_some};
 
@@ -16,6 +18,13 @@ import kernel.eval_types.{Frame, OptFuncFuel};
 import kernel.value_types.{TermId};
 
 /// Charges one step against the active fueled SCC when stepping a `Term::Gen` (`charge_active_scc_gen_step`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [step_tid]: [TermId].
+///
+/// ## Returns
+/// [EvalBreakUnitRes] result.
 session_charge_gen_step(s: EvalSession, step_tid: TermId) -> EvalBreakUnitRes = if !s.func_fuel.active {
   #ok(s)
 } else {
@@ -41,6 +50,12 @@ session_charge_gen_step(s: EvalSession, step_tid: TermId) -> EvalBreakUnitRes = 
 };
 
 /// Returns the exhaustion atom if the currently executing fueled SCC frame has tripped (`tripped_fuel_atom`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+///
+/// ## Returns
+/// `(EvalSession, OptVal)` result.
 session_tripped_fuel_atom(s: EvalSession) -> (EvalSession, OptVal) = if !s.func_fuel.active
   || !s.func_fuel.state.has_current_scc { (s, opt_val_none()) } else {
   st = s.func_fuel.state;
@@ -56,6 +71,13 @@ session_tripped_fuel_atom(s: EvalSession) -> (EvalSession, OptVal) = if !s.func_
 
 /// Unwinds [frames] to the enclosing activation boundary if the active fueled SCC tripped
 /// (`take_tripped_fuel_unwind`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [frames]: Array of [Frame].
+///
+/// ## Returns
+/// `(EvalSession, [Frame], OptVal)` result.
 session_take_tripped_fuel_unwind(s: EvalSession, frames: [Frame]) -> (EvalSession, [Frame], OptVal) {
   (s1, ov) = session_tripped_fuel_atom(s);
   if !ov.valid { (s1, frames, opt_val_none()) } else {

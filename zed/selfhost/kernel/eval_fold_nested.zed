@@ -2,6 +2,8 @@
 //!
 //! Extracted from `crates/zed-kernel/src/eval_fold_trampoline.rs` to keep every module under 500 LOC and
 //! every function under 80 LOC.
+//!
+//! Mirrors: crates/zed-kernel/src/eval_fold_trampoline.rs
 
 import kernel.error.{OptVal, opt_val_none, opt_val_some};
 
@@ -28,6 +30,18 @@ import kernel.value_coll_sort.{val_family_new};
 import kernel.value_types.{FamilyEntry, ValId};
 
 /// Launches one leaf fold inside a multi-level nested closure fold (`start_fold_nested_leaf`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [h]: [EvalHooks].
+/// - [st]: [FoldNestedState].
+/// - [k]: [ValId].
+/// - [v]: [ValId].
+/// - [cur_depth]: `int`.
+/// - [frames]: Array of [Frame].
+///
+/// ## Returns
+/// [EvalBreakFrameRes] result.
 local start_fold_nested_leaf(
   s: EvalSession,
   h: EvalHooks,
@@ -65,6 +79,12 @@ local start_fold_nested_leaf(
 }
 
 /// Step outcome for one iteration of [drive_fold_nested_trampoline].
+///
+/// ## Variants
+/// - [#cont]: Carries `s: EvalSession, st: FoldNestedState`.
+/// - [#done]: Carries `s: EvalSession, val: ValId`.
+/// - [#leaf]: Carries `s: EvalSession, st: FoldNestedState, k: ValId, v: ValId, depth: int`.
+/// - [#brk]: Carries `s: EvalSession, brk: EvalBreak`.
 type NestedStep = #cont(s: EvalSession, st: FoldNestedState)
   | #done(s: EvalSession, val: ValId)
   | #leaf(s: EvalSession, st: FoldNestedState, k: ValId, v: ValId, depth: int)
@@ -72,6 +92,16 @@ type NestedStep = #cont(s: EvalSession, st: FoldNestedState)
 
 /// Completes an exhausted nested fold frame and bubbles its family into its parent
 /// (`finish_nested_top_frame`).
+///
+/// ## Params
+/// - [cs]: [EvalSession].
+/// - [st]: [FoldNestedState].
+/// - [rest]: Array of [FoldNestedFrame].
+/// - [top]: [FoldNestedFrame].
+/// - [d_fr]: [FoldNestedFrame].
+///
+/// ## Returns
+/// [NestedStep] result.
 local finish_nested_top_frame(
   cs: EvalSession,
   st: FoldNestedState,
@@ -98,6 +128,16 @@ local finish_nested_top_frame(
 }
 
 /// Advances one entry or frame completion in the nested closure fold stack (`step_nested_frame`).
+///
+/// ## Params
+/// - [cs]: [EvalSession].
+/// - [h]: [EvalHooks].
+/// - [st]: [FoldNestedState].
+/// - [d_fr]: [FoldNestedFrame].
+/// - [df]: [FamilyEntry].
+///
+/// ## Returns
+/// [NestedStep] result.
 local step_nested_frame(
   cs: EvalSession,
   h: EvalHooks,
@@ -140,6 +180,16 @@ local step_nested_frame(
 };
 
 /// Loop state for [drive_fold_nested_trampoline].
+///
+/// ## Fields
+/// - [s]: [EvalSession] field.
+/// - [st]: [FoldNestedState] field.
+/// - [mode]: `int` field.
+/// - [out_v]: [ValId] field.
+/// - [leaf_k]: [ValId] field.
+/// - [leaf_v]: [ValId] field.
+/// - [leaf_depth]: `int` field.
+/// - [brk_v]: [EvalBreak] field.
 local struct NestedTrampSt {
   s: EvalSession,
   st: FoldNestedState,
@@ -152,6 +202,13 @@ local struct NestedTrampSt {
 }
 
 /// Steps [drive_fold_nested_trampoline] once.
+///
+/// ## Params
+/// - [lp]: [NestedTrampSt].
+/// - [h]: [EvalHooks].
+///
+/// ## Returns
+/// [NestedTrampSt] result.
 local step_nested_tramp(lp: NestedTrampSt, h: EvalHooks) -> NestedTrampSt {
   empty_fe: [FamilyEntry] = [];
   d_fr = FoldNestedFrame(entries: empty_fe, pos: 0, depth: 1, out: empty_fe, cur_key: opt_val_none());
@@ -172,6 +229,15 @@ local step_nested_tramp(lp: NestedTrampSt, h: EvalHooks) -> NestedTrampSt {
 }
 
 /// Drives the multi-level nested closure fold stack iteratively (`drive_fold_nested_trampoline`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [h]: [EvalHooks].
+/// - [st0]: [FoldNestedState].
+/// - [frames]: Array of [Frame].
+///
+/// ## Returns
+/// [EvalBreakFrameRes] result.
 local drive_fold_nested_trampoline(
   s: EvalSession,
   h: EvalHooks,
@@ -198,6 +264,16 @@ local drive_fold_nested_trampoline(
 }
 
 /// Resumes a multi-level nested closure fold after one leaf fold completes (`step_fold_nested`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [h]: [EvalHooks].
+/// - [st]: [FoldNestedState].
+/// - [folded]: [ValId].
+/// - [frames]: Array of [Frame].
+///
+/// ## Returns
+/// [EvalBreakFrameRes] result.
 step_fold_nested(
   s: EvalSession,
   h: EvalHooks,
@@ -221,6 +297,21 @@ step_fold_nested(
 }
 
 /// Starts a closure-based `Term::Fold` on the flat trampoline (`start_fold_closure`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [h]: [EvalHooks].
+/// - [fold_tid]: [OptTermId].
+/// - [source]: [ValId].
+/// - [func]: [ValId].
+/// - [consumes_atoms]: `bool`.
+/// - [identity]: [OptVal].
+/// - [depth]: `int`.
+/// - [policy]: [FoldPolicy].
+/// - [frames]: Array of [Frame].
+///
+/// ## Returns
+/// [EvalBreakFrameRes] result.
 start_fold_closure(
   s: EvalSession,
   h: EvalHooks,

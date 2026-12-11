@@ -3,6 +3,8 @@
 //! (`zed/selfhost/kernel/lineage_trace.zed`).
 //!
 //! Mirrors the traversal and forensic query half of `crates/zed-kernel/src/lineage.rs` 1-to-1.
+//!
+//! Mirrors: crates/zed-kernel/src/lineage.rs
 
 import hash.digest.{Digest, digest_cmp};
 
@@ -27,12 +29,32 @@ import kernel.lineage_key.{
 import kernel.value_types.{ValArena};
 
 /// DFS frame for iterative 3-color `trace_back`.
+///
+/// ## Fields
+/// - [addr]: [FactAddr] field.
+/// - [idx]: `int` field.
 struct TraceFrame { addr: FactAddr, idx: int }
 
 /// Mutable step state threaded across `trace_back_seed` helpers.
+///
+/// ## Fields
+/// - [roots]: Array of [KeyPath] field.
+/// - [cycles]: Array of [KeyPath] field.
+/// - [color]: `Map(Utf8String, int)` field.
+/// - [stack]: Array of [TraceFrame] field.
 struct TraceState { roots: [KeyPath], cycles: [KeyPath], color: Map(Utf8String, int), stack: [TraceFrame] }
 
 /// Steps one exact upstream [FactAddr] edge in 3-color DFS (`step_trace_exact`).
+///
+/// ## Params
+/// - [lm]: [LineageMap].
+/// - [va]: [ValArena].
+/// - [cur]: [FactAddr].
+/// - [nxt]: [FactAddr].
+/// - [st]: [TraceState].
+///
+/// ## Returns
+/// [TraceState] result.
 step_trace_exact(lm: LineageMap, va: ValArena, cur: FactAddr, nxt: FactAddr, st: TraceState) -> TraceState {
   nk = fact_addr_struct_key(va, nxt);
   if !(nk in lm.entries) {
@@ -58,6 +80,16 @@ step_trace_exact(lm: LineageMap, va: ValArena, cur: FactAddr, nxt: FactAddr, st:
 }
 
 /// Steps one bare upstream [KeyPath] edge in 3-color DFS (`step_trace_source`).
+///
+/// ## Params
+/// - [lm]: [LineageMap].
+/// - [va]: [ValArena].
+/// - [cur]: [FactAddr].
+/// - [src_kp]: [KeyPath].
+/// - [st]: [TraceState].
+///
+/// ## Returns
+/// [TraceState] result.
 step_trace_source(
   lm: LineageMap,
   va: ValArena,
@@ -107,6 +139,14 @@ step_trace_source(
 }
 
 /// Iteratively traces [seed] backward through recorded lineage edges using 3-color DFS.
+///
+/// ## Params
+/// - [lm]: [LineageMap].
+/// - [va]: [ValArena].
+/// - [seed]: [FactAddr].
+///
+/// ## Returns
+/// Array of [KeyPath] values.
 trace_back_seed(lm: LineageMap, va: ValArena, seed: FactAddr) -> [KeyPath] {
   dk = keypath_root();
   da = FactAddr(static_node_addr: seed.static_node_addr, dynamic_keypath: dk);
@@ -169,6 +209,14 @@ trace_back_seed(lm: LineageMap, va: ValArena, seed: FactAddr) -> [KeyPath] {
 }
 
 /// Traces exact [addr] backward to its root source keypaths (`LineageMap::trace_back_addr`).
+///
+/// ## Params
+/// - [lm]: [LineageMap].
+/// - [va]: [ValArena].
+/// - [addr]: [FactAddr].
+///
+/// ## Returns
+/// Array of [KeyPath] values.
 lineage_trace_back_addr(lm: LineageMap, va: ValArena, addr: FactAddr) -> [KeyPath] = if !lineage_get_addr(
   lm,
   va,
@@ -176,6 +224,14 @@ lineage_trace_back_addr(lm: LineageMap, va: ValArena, addr: FactAddr) -> [KeyPat
 ).valid { [] } else { trace_back_seed(lm, va, addr) };
 
 /// Traces latest entry at [target] backward to its root source keypaths (`LineageMap::trace_back`).
+///
+/// ## Params
+/// - [lm]: [LineageMap].
+/// - [va]: [ValArena].
+/// - [target]: [KeyPath].
+///
+/// ## Returns
+/// Array of [KeyPath] values.
 lineage_trace_back(lm: LineageMap, va: ValArena, target: KeyPath) -> [KeyPath] {
   tk = keypath_struct_key(va, target);
   if !(tk in lm.latest_by_keypath) { [] } else {
@@ -186,6 +242,13 @@ lineage_trace_back(lm: LineageMap, va: ValArena, target: KeyPath) -> [KeyPath] {
 }
 
 /// Returns all recorded `(FactAddr, SymId)` failure entries in canonical `(keypath, node_addr)` order.
+///
+/// ## Params
+/// - [lm]: [LineageMap].
+/// - [va]: [ValArena].
+///
+/// ## Returns
+/// Array of [FailureAddrRec] values.
 lineage_failures_by_addr(lm: LineageMap, va: ValArena) -> [FailureAddrRec] {
   ks = lm.failures.keys;
   dz = hasher_new(#value).finish;
@@ -199,6 +262,13 @@ lineage_failures_by_addr(lm: LineageMap, va: ValArena) -> [FailureAddrRec] {
 }
 
 /// Returns deduplicated `(KeyPath, SymId)` failure entries in canonical ascending order (`failures`).
+///
+/// ## Params
+/// - [lm]: [LineageMap].
+/// - [va]: [ValArena].
+///
+/// ## Returns
+/// Array of [FailureKeyRec] values.
 lineage_failures(lm: LineageMap, va: ValArena) -> [FailureKeyRec] {
   by_a = lineage_failures_by_addr(lm, va);
   dz = hasher_new(#value).finish;

@@ -53,9 +53,21 @@ import num.error.{Ord};
 import num.float.{canon_f64_from_bits};
 
 /// Encodes `Ord` to `-1`, `0`, or `1`.
+///
+/// ## Params
+/// - [o]: `Ord`.
+///
+/// ## Returns
+/// `int` result.
 enc_ord(o: Ord) -> int = match o { #lt -> -1, #eq -> 0, #gt -> 1 };
 
 /// Encodes `SurfaceOrdering | #none` to an integer tag.
+///
+/// ## Params
+/// - [so]: `SurfaceOrdering | #none`.
+///
+/// ## Returns
+/// `int` result.
 enc_surf(so: SurfaceOrdering | #none) -> int = match so {
   #none -> -9,
   #less -> -1,
@@ -65,6 +77,14 @@ enc_surf(so: SurfaceOrdering | #none) -> int = match so {
 };
 
 /// Probes pairwise `val_cmp`, `canonical_value_cmp`, `val_debug`, and `try_value_digest`.
+///
+/// ## Params
+/// - [f1_bits]: `int`.
+/// - [f2_bits]: `int`.
+/// - [f3_bits]: `int`.
+///
+/// ## Returns
+/// `[int]` result.
 probe_value_ord(f1_bits: int, f2_bits: int, f3_bits: int) -> [int] {
   (it0, atoms) = builtin_atoms_from_interner(interner_new());
   (it1, sz) = interner_intern(it0, "zeta");

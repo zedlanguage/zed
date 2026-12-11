@@ -31,7 +31,7 @@ import zir.validate_ports.consume_types.{
 
 import zir.validate_ports.state_graph_ext.{canon_val};
 
-import zir.arr.{get_int};
+import zir.arr.{concat_ints, get_int};
 
 import zir.ir_ids.{RegionId, ValueId};
 
@@ -378,7 +378,7 @@ check_theta(c: ReadCtx, st0: ConsumeState, site: Site, body: RegionId, fwd: [Val
 ) {
   sub = consume_sum_of(st0, body);
   // Outer values moved in the body are reported here once and not passed up to an enclosing loop.
-  leaked = sub.consumed_outer.keys().concat(sub.returned_outer.keys());
+  leaked = concat_ints(sub.consumed_outer.keys(), sub.returned_outer.keys());
   vs0 = loop i {
     initial vs = st0.viols;
     while i < leaked.len;
@@ -478,7 +478,10 @@ check_lambda(
   empty_v: [ValueId] = [];
   caps = if cap_off <= creg.params.len then creg.params.slice(cap_off, creg.params.len) else empty_v;
   sub = consume_sum_of(st, body);
-  cand = ins.concat(caps).concat(sub.consumed_outer.keys()).concat(sub.returned_outer.keys());
+  cand = concat_ints(
+    concat_ints(concat_ints(ins, caps), sub.consumed_outer.keys()),
+    sub.returned_outer.keys(),
+  );
   // Deduplicate like the Rust `bad` hash set, then report each tagged member once.
   bad = loop i {
     initial b: ValSet = Map();

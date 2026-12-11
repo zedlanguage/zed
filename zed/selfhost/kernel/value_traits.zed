@@ -3,6 +3,8 @@
 //!
 //! Mirrors `crates/zed-kernel/src/value_traits.rs` and `crates/zed-kernel/src/value_into.rs` 1-to-1 using
 //! explicit heap worklists (zero native recursion).
+//!
+//! Mirrors: crates/zed-kernel/src/value_traits.rs
 
 import intern.interner.{SymId};
 
@@ -37,6 +39,12 @@ import num.rat.{Rat};
 /// Returns `true` when [node] is a scalar leaf carrying no nested child [ValId] handles.
 ///
 /// Mirrors `value_traits.rs::is_scalar_value`.
+///
+/// ## Params
+/// - [node]: [ValNode].
+///
+/// ## Returns
+/// `bool` result.
 val_node_is_scalar(node: ValNode) -> bool = match node {
   #unit -> true,
   #bool(_) -> true,
@@ -53,11 +61,25 @@ val_node_is_scalar(node: ValNode) -> bool = match node {
 };
 
 /// Returns `true` when value [id] in [va] is a scalar leaf.
+///
+/// ## Params
+/// - [va]: [ValArena].
+/// - [id]: [ValId].
+///
+/// ## Returns
+/// `bool` result.
 val_is_scalar(va: ValArena, id: ValId) -> bool = val_node_is_scalar(val_get(va, id));
 
 /// Returns `true` when [id] is a container holding at least one child value.
 ///
 /// Mirrors `value_traits.rs::is_nonempty_container`.
+///
+/// ## Params
+/// - [va]: [ValArena].
+/// - [id]: [ValId].
+///
+/// ## Returns
+/// `bool` result.
 val_is_nonempty_container(va: ValArena, id: ValId) -> bool = match val_get(va, id) {
   #atom(_, xs) -> xs.len > 0,
   #tuple(xs) -> xs.len > 0,
@@ -71,6 +93,13 @@ val_is_nonempty_container(va: ValArena, id: ValId) -> bool = match val_get(va, i
 /// Returns `true` when any direct child of [id] is itself a non-empty container.
 ///
 /// Mirrors `value_traits.rs::has_nested_container`.
+///
+/// ## Params
+/// - [va]: [ValArena].
+/// - [id]: [ValId].
+///
+/// ## Returns
+/// `bool` result.
 val_has_nested_container(va: ValArena, id: ValId) -> bool = match val_get(va, id) {
   #atom(_, xs) -> any_nonempty_val(va, xs),
   #tuple(xs) -> any_nonempty_val(va, xs),
@@ -179,7 +208,7 @@ type DeepCloneTask = #enter(ValId)
   | #finishFamily(int)
   | #finishClosure([SymId], int, [SymId]);
 
-/// Pops the top `n` cloned [ValId]s from [results] preserving order in `O(n)` total time.
+/// Pops the top [n] cloned [ValId]s from [results] preserving order in `O(n)` total time.
 pop_cloned_slice(results: [ValId], n: int) -> ([ValId], [ValId]) {
   take = if results.len > n then n else results.len;
   empty_v: [ValId] = [];
@@ -199,7 +228,7 @@ pop_cloned_slice(results: [ValId], n: int) -> ([ValId], [ValId]) {
   (popped.rem, ordered)
 }
 
-/// Pushes reversed [ValId] children as `#enter` tasks onto [work].
+/// Pushes reversed [ValId] children as [#enter] tasks onto [work].
 push_enter_vals_rev(xs: [ValId], work: [DeepCloneTask]) -> [DeepCloneTask] = loop i {
   initial .w = work;
   while i < xs.len;
@@ -207,7 +236,7 @@ push_enter_vals_rev(xs: [ValId], work: [DeepCloneTask]) -> [DeepCloneTask] = loo
   w' = w.push(#enter(v));
 }.w;
 
-/// Extracts symbol keys from [entries] and pushes reversed values as `#enter` tasks.
+/// Extracts symbol keys from [entries] and pushes reversed values as [#enter] tasks.
 push_enter_recs(entries: [RecordEntry], work: [DeepCloneTask]) -> ([SymId], [DeepCloneTask]) {
   d = RecordEntry(key: SymId(raw: 0), val: ValId(raw: 0));
   keys = loop i {
@@ -233,7 +262,7 @@ zip_cloned_records(ks: [SymId], vals: [ValId]) -> [RecordEntry] = loop i {
   out' = out.push(RecordEntry(key: k, val: v));
 }.out;
 
-/// Expands one `#enter` task for `val_deep_clone`, updating `(va, work, results)`.
+/// Expands one [#enter] task for `val_deep_clone`, updating `(va, work, results)`.
 step_clone_enter(va: ValArena, vid: ValId, rest: [DeepCloneTask], results: [ValId]) -> (
   ValArena,
   [DeepCloneTask],
@@ -366,91 +395,91 @@ val_deep_clone(va: ValArena, root: ValId) -> (ValArena, ValId) {
   (st.cur_va, final_id)
 }
 
-/// Extracts `Int` payload (`value_into.rs::into_int`), or `#mismatch`.
+/// Extracts `Int` payload (`value_into.rs::into_int`), or [#mismatch].
 val_as_int(va: ValArena, id: ValId) -> Int | #mismatch = match val_get(va, id) {
   #int(n) -> n,
   _ -> #mismatch,
 };
 
-/// Extracts `Rat` payload (`value_into.rs::into_rat`), or `#mismatch`.
+/// Extracts `Rat` payload (`value_into.rs::into_rat`), or [#mismatch].
 val_as_rat(va: ValArena, id: ValId) -> Rat | #mismatch = match val_get(va, id) {
   #rat(r) -> r,
   _ -> #mismatch,
 };
 
-/// Extracts `CanonF64` payload, or `#mismatch`.
+/// Extracts `CanonF64` payload, or [#mismatch].
 val_as_f64(va: ValArena, id: ValId) -> CanonF64 | #mismatch = match val_get(va, id) {
   #f64(f) -> f,
   _ -> #mismatch,
 };
 
-/// Extracts `bool` payload, or `#mismatch`.
+/// Extracts `bool` payload, or [#mismatch].
 val_as_bool(va: ValArena, id: ValId) -> bool | #mismatch = match val_get(va, id) {
   #bool(b) -> b,
   _ -> #mismatch,
 };
 
-/// Extracts `Utf8String` payload (`value_into.rs::into_str`), or `#mismatch`.
+/// Extracts `Utf8String` payload (`value_into.rs::into_str`), or [#mismatch].
 val_as_str(va: ValArena, id: ValId) -> Utf8String | #mismatch = match val_get(va, id) {
   #str(s) -> s,
   _ -> #mismatch,
 };
 
-/// Extracts byte array payload (`value_into.rs::into_bytes`), or `#mismatch`.
+/// Extracts byte array payload (`value_into.rs::into_bytes`), or [#mismatch].
 val_as_bytes(va: ValArena, id: ValId) -> [int] | #mismatch = match val_get(va, id) {
   #bytes(bs) -> bs,
   _ -> #mismatch,
 };
 
-/// Extracts tuple element handles (`value_into.rs::into_tuple`), or `#mismatch`.
+/// Extracts tuple element handles (`value_into.rs::into_tuple`), or [#mismatch].
 val_as_tuple(va: ValArena, id: ValId) -> [ValId] | #mismatch = match val_get(va, id) {
   #tuple(xs) -> xs,
   _ -> #mismatch,
 };
 
-/// Extracts keypath component handles (`value_into.rs::into_keypath`), or `#mismatch`.
+/// Extracts keypath component handles (`value_into.rs::into_keypath`), or [#mismatch].
 val_as_keypath(va: ValArena, id: ValId) -> [ValId] | #mismatch = match val_get(va, id) {
   #keyPath(xs) -> xs,
   _ -> #mismatch,
 };
 
-/// Extracts sorted record entries (`value_into.rs::into_record`), or `#mismatch`.
+/// Extracts sorted record entries (`value_into.rs::into_record`), or [#mismatch].
 val_as_record(va: ValArena, id: ValId) -> [RecordEntry] | #mismatch = match val_get(va, id) {
   #record(fs) -> fs,
   _ -> #mismatch,
 };
 
-/// Extracts sorted materialized family entries (`value_into.rs::into_family`), or `#mismatch`.
+/// Extracts sorted materialized family entries (`value_into.rs::into_family`), or [#mismatch].
 val_as_family(va: ValArena, id: ValId) -> [FamilyEntry] | #mismatch = match val_get(va, id) {
   #family(es) -> es,
   _ -> #mismatch,
 };
 
-/// Extracts [Closure] (`value_into.rs::into_closure`), or `#mismatch`.
+/// Extracts [Closure] (`value_into.rs::into_closure`), or [#mismatch].
 val_as_closure(va: ValArena, id: ValId) -> Closure | #mismatch = match val_get(va, id) {
   #closure(cl) -> cl,
   _ -> #mismatch,
 };
 
-/// Extracts [IntRange] (`value_into.rs::into_range`), or `#mismatch`.
+/// Extracts [IntRange] (`value_into.rs::into_range`), or [#mismatch].
 val_as_range(va: ValArena, id: ValId) -> IntRange | #mismatch = match val_get(va, id) {
   #range(r) -> r,
   _ -> #mismatch,
 };
 
-/// Extracts canonical `[ClosedI64]` intervals, or `#mismatch`.
+/// Extracts canonical `[ClosedI64]` intervals, or [#mismatch].
 val_as_interval_set(va: ValArena, id: ValId) -> [ClosedI64] | #mismatch = match val_get(va, id) {
   #intervalSet(ivs) -> ivs,
   _ -> #mismatch,
 };
 
-/// Extracts `(name, payload)` from an atom (`value_into.rs::into_atom`), or `#mismatch`.
+/// Extracts `(name, payload)` from an atom (`value_into.rs::into_atom`), or [#mismatch].
 val_as_atom(va: ValArena, id: ValId) -> (SymId, [ValId]) | #mismatch = match val_get(va, id) {
   #atom(name, payload) -> (name, payload),
   _ -> #mismatch,
 };
 
-/// Extracts [FamilyId] from a lazy handle, or `#mismatch`.
+/// Extracts [FamilyId] from a lazy handle, or [#mismatch].
 val_as_lazy(va: ValArena, id: ValId) -> FamilyId | #mismatch = match val_get(va, id) {
   #lazy(fid) -> fid,
   _ -> #mismatch,

@@ -289,6 +289,13 @@ local zir_type_is_leaf(ty: ZirType) -> bool = match ty {
   #state(_) -> true,
 };
 
+/// Appends all types in [items] onto [stack] in-place (`RC=1`) without intermediate concat buffers.
+local push_types(stack: [ZirType], items: [ZirType]) -> [ZirType] = loop i {
+  initial .acc = stack;
+  while i < items.len;
+  acc' = acc.push(items[i] else #outOfBounds -> #unknown);
+}.acc;
+
 /// Walks the type tree rooted at [root] with an explicit stack and rejects duplicate record field names,
 /// mirroring `check_type_well_formed`.
 ///
@@ -312,25 +319,12 @@ check_type_well_formed(vid: ValueId, root: ZirType) -> #ok | #err(ZirError) {
     // Children are appended in declaration order, so the last one is visited first.
     (next, d) = match ty {
       #record(fields) -> push_record_fields(rest, fields),
-      #tuple(items) -> (rest.concat(items), false),
-      #union(items) -> (rest.concat(items), false),
-      #array(elem) -> (rest.push(elem), false),
-      #set(elem) -> (rest.push(elem), false),
-      #range(elem) -> (rest.push(elem), false),
+      (#tuple(items) | #union(items)) -> (push_types(rest, items), false),
+      (#array(elem) | #set(elem) | #range(elem)) -> (rest.push(elem), false),
       #map(k, v) -> (rest.push(k).push(v), false),
-      #func(params, results) -> (rest.concat(params).concat(results), false),
-      #unknown -> (rest, false),
-      #unit -> (rest, false),
-      #bool -> (rest, false),
-      #int -> (rest, false),
-      #rat -> (rest, false),
-      #f64 -> (rest, false),
-      #f32 -> (rest, false),
-      #str -> (rest, false),
-      #bytes -> (rest, false),
-      #atomAny -> (rest, false),
-      #atomSym(_) -> (rest, false),
-      #state(_) -> (rest, false),
+      #func(params, results) -> (push_types(push_types(rest, params), results), false),
+      (#unknown | #unit | #bool | #int | #rat | #f64) -> (rest, false),
+      (#f32 | #str | #bytes | #atomAny | #atomSym(_) | #state(_)) -> (rest, false),
     };
     stack' = next;
     dup' = d;

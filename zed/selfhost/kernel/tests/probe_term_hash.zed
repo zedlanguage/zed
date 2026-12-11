@@ -27,6 +27,15 @@ import kernel.tests.probe_fold.{probe_str_bytes};
 import kernel.value_types.{val_arena_new, val_atom_payload, val_i64, val_tuple};
 
 /// Builds `let x = lit(a) in (\y -> (x + y) + z)` under variable names `(nx, ny, nz)`.
+///
+/// ## Params
+/// - [nx]: `Utf8String`.
+/// - [ny]: `Utf8String`.
+/// - [nz]: `Utf8String`.
+/// - [a]: `int`.
+///
+/// ## Returns
+/// `[int]` result.
 build_alpha_term(nx: Utf8String, ny: Utf8String, nz: Utf8String, a: int) -> [int] {
   (it0, sx) = interner_intern(interner_new(), nx);
   (it1, sy) = interner_intern(it0, ny);
@@ -53,6 +62,13 @@ build_alpha_term(nx: Utf8String, ny: Utf8String, nz: Utf8String, a: int) -> [int
 }
 
 /// Probes `term_node_digest` across `ParBool`, `ParFork`, `DagSchedule`, `Record`, and `Match`.
+///
+/// ## Params
+/// - [a]: `int`.
+/// - [b]: `int`.
+///
+/// ## Returns
+/// `[int]` result.
 probe_term_hash_complex(a: int, b: int) -> [int] {
   (it0, sx) = interner_intern(interner_new(), "x");
   (it1, sy) = interner_intern(it0, "y");
@@ -83,17 +99,25 @@ probe_term_hash_complex(a: int, b: int) -> [int] {
 }
 
 /// Probes `term_prim` metadata and `error` display strings.
+///
+/// ## Returns
+/// `[int]` result.
 probe_term_prim_meta() -> [int] {
   ps = [#add, #mapMake, #join3, #codecApply, #intervalSetMake, #strSplit, #prefixScan];
   flags = loop i {
     initial .out: [int] = [];
     while i < ps.len;
     p = ps[i] else #outOfBounds -> #add;
-    out' = out
+    o0 = out
       .push(if prim_is_coll_prim(p) then 1 else 0)
       .push(if prim_is_r3_prim(p) then 1 else 0)
-      .push(if prim_is_associative_fold(p) then 1 else 0)
-      .concat(probe_str_bytes(prim_debug_name(p)));
+      .push(if prim_is_associative_fold(p) then 1 else 0);
+    nm = probe_str_bytes(prim_debug_name(p));
+    out' = loop j {
+      initial .acc = o0;
+      while j < nm.len;
+      acc' = acc.push(nm[j] else #outOfBounds -> 0);
+    }.acc;
   }.out;
   e1 = probe_str_bytes(kernel_error_display(#outOfFuel));
   e2 = probe_str_bytes(kernel_error_display(#typeMismatch(#add)));
@@ -101,6 +125,13 @@ probe_term_prim_meta() -> [int] {
 }
 
 /// Combined term-hash differential probe for Rust-vs-Zed comparison.
+///
+/// ## Params
+/// - [a]: `int`.
+/// - [b]: `int`.
+///
+/// ## Returns
+/// `[int]` result.
 probe_term_hash(a: int, b: int) -> [int] = build_alpha_term("x", "y", "z", a)
   .concat(build_alpha_term("p", "q", "z", a))
   .concat(probe_term_hash_complex(a, b))

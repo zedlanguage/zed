@@ -34,7 +34,14 @@ import zir.linalg_ad_meta.{
   zir_structured_kind_tag,
 };
 
-/// Returns the attached `ZirLinalgTag` for `func` in `m`, or `#none`.
+/// Returns the attached [ZirLinalgTag] for [func] in [m], or `#none`.
+///
+/// ## Params
+/// - [m]: [ZirModule].
+/// - [func]: [FuncId].
+///
+/// ## Returns
+/// `#none | #some(ZirLinalgTag)`.
 zir_linalg_tag_of(m: ZirModule, func: FuncId) -> #none | #some(ZirLinalgTag) {
   idx = loop i {
     initial .found = -1;
@@ -47,7 +54,13 @@ zir_linalg_tag_of(m: ZirModule, func: FuncId) -> #none | #some(ZirLinalgTag) {
   if idx < 0 { #none } else { match m.linalg_tags[idx] { #outOfBounds -> #none, t -> #some(t) } }
 }
 
-/// Returns `true` iff any attached AD/symbolic site in `m` is still unlowered.
+/// `true` iff any attached AD/symbolic site in [m] is still unlowered.
+///
+/// ## Params
+/// - [m]: [ZirModule].
+///
+/// ## Returns
+/// `bool`.
 zir_has_pending_ad_sites(m: ZirModule) -> bool {
   loop i {
     initial .pending = false;
@@ -59,19 +72,41 @@ zir_has_pending_ad_sites(m: ZirModule) -> bool {
   }.pending
 }
 
-/// Records a `ZirLinalgTag` on builder `b`.
+/// Records a [ZirLinalgTag] on builder [b].
+///
+/// ## Params
+/// - [b]: [ModuleBuilder].
+/// - [tag]: [ZirLinalgTag].
+///
+/// ## Returns
+/// [ModuleBuilder].
 builder_record_linalg_tag(b: ModuleBuilder, tag: ZirLinalgTag) -> ModuleBuilder {
   m = b.module;
   b with { module = m with { linalg_tags = m.linalg_tags.push(tag) } }
 }
 
-/// Records a `ZirAdSite` on builder `b`.
+/// Records a [ZirAdSite] on builder [b].
+///
+/// ## Params
+/// - [b]: [ModuleBuilder].
+/// - [site]: [ZirAdSite].
+///
+/// ## Returns
+/// [ModuleBuilder].
 builder_record_ad_site(b: ModuleBuilder, site: ZirAdSite) -> ModuleBuilder {
   m = b.module;
   b with { module = m with { ad_sites = m.ad_sites.push(site) } }
 }
 
-/// Copies and remaps `linalg_tags` and `ad_sites` from `src` onto `b`.
+/// Copies and remaps `linalg_tags` and `ad_sites` from [src] onto [b].
+///
+/// ## Params
+/// - [b]: [ModuleBuilder].
+/// - [src]: [ZirModule].
+/// - [func_map]: Array of [FuncId].
+///
+/// ## Returns
+/// [ModuleBuilder].
 builder_copy_linalg_ad_metadata(b: ModuleBuilder, src: ZirModule, func_map: [FuncId]) -> ModuleBuilder {
   seen_l0 = loop i {
     initial .s: int ->? bool = Map();
@@ -121,7 +156,14 @@ builder_copy_linalg_ad_metadata(b: ModuleBuilder, src: ZirModule, func_map: [Fun
   }.cur
 }
 
-/// Copies module-level function, tier, and FFI side-table tags from `src` onto `b`.
+/// Copies module-level function, tier, and FFI side-table tags from [src] onto [b].
+///
+/// ## Params
+/// - [b]: [ModuleBuilder].
+/// - [src]: [ZirModule].
+///
+/// ## Returns
+/// [ModuleBuilder].
 builder_copy_module_tags(b: ModuleBuilder, src: ZirModule) -> ModuleBuilder {
   m = b.module with {
     cryptosafe_funcs = src.cryptosafe_funcs,
@@ -134,7 +176,13 @@ builder_copy_module_tags(b: ModuleBuilder, src: ZirModule) -> ModuleBuilder {
   b with { module = m }
 }
 
-/// Validates that every `FuncId` in `linalg_tags` and `ad_sites` lies in bounds.
+/// Validates that every [FuncId] in `linalg_tags` and `ad_sites` lies in bounds.
+///
+/// ## Params
+/// - [m]: [ZirModule].
+///
+/// ## Returns
+/// `#ok | #err(ZirError)`.
 validate_linalg_ad_metadata(m: ZirModule) -> #ok | #err(ZirError) {
   fcnt = m.funcs.len;
   c1 = loop i {
@@ -169,13 +217,28 @@ validate_linalg_ad_metadata(m: ZirModule) -> #ok | #err(ZirError) {
   }
 }
 
-/// Writes an optional non-negative integer into `h` via `write_option`.
+/// Writes an optional non-negative integer into [h] via `write_option`.
+///
+/// ## Params
+/// - [h]: `FramedHasher`.
+/// - [v]: [OptInt].
+///
+/// ## Returns
+/// `FramedHasher`.
 local hash_opt_usize(h: FramedHasher, v: OptInt) -> FramedHasher = match v {
   #none -> h.write_option(false, hn -> hn),
   #some(n) -> h.write_option(true, hh -> hh.write_u64(n)),
 };
 
-/// Writes an optional function digest for `fid` into `h`.
+/// Writes an optional function digest for [fid] into [h].
+///
+/// ## Params
+/// - [h]: `FramedHasher`.
+/// - [func_digests]: `int ->? Digest`.
+/// - [fid]: [FuncId].
+///
+/// ## Returns
+/// `FramedHasher`.
 local write_opt_func_digest(
   h: FramedHasher,
   func_digests: int ->? Digest,
@@ -185,7 +248,14 @@ local write_opt_func_digest(
   d -> h.write_option(true, hh -> hh.write_digest(d)),
 };
 
-/// Writes one `ZirLinalgOp` payload into `h` matching Rust `hash_linalg_op`.
+/// Writes one [ZirLinalgOp] payload into [h] matching Rust `hash_linalg_op`.
+///
+/// ## Params
+/// - [h]: `FramedHasher`.
+/// - [op]: [ZirLinalgOp].
+///
+/// ## Returns
+/// `FramedHasher`.
 local hash_linalg_op(h: FramedHasher, op: ZirLinalgOp) -> FramedHasher = match op {
   #matmulDense(m, k, n, sw) -> {
     h1 = hash_opt_usize(hash_opt_usize(hash_opt_usize(h.write_tag(1), m), k), n);
@@ -222,7 +292,15 @@ local hash_linalg_op(h: FramedHasher, op: ZirLinalgOp) -> FramedHasher = match o
   #inv -> h.write_tag(11),
 };
 
-/// Hashes one `ZirLinalgTag` under tag `0x59` (`89`).
+/// Hashes one [ZirLinalgTag] under tag `0x59` (`89`).
+///
+/// ## Params
+/// - [tag]: [ZirLinalgTag].
+/// - [interner]: `StringInterner`.
+/// - [func_digests]: `int ->? Digest`.
+///
+/// ## Returns
+/// `Digest`.
 local hash_linalg_tag(tag: ZirLinalgTag, interner: StringInterner, func_digests: int ->? Digest) -> Digest {
   h0 = write_opt_func_digest(hasher_new(#zir).write_tag(89), func_digests, tag.func);
   h1 = hash_linalg_op(h0, tag.op);
@@ -235,7 +313,14 @@ local hash_linalg_tag(tag: ZirLinalgTag, interner: StringInterner, func_digests:
     .write_str(interner_resolve_or_empty(interner, tag.singular_atom)).finish
 }
 
-/// Hashes one `ZirAdSite` under tag `0x5A` (`90`).
+/// Hashes one [ZirAdSite] under tag `0x5A` (`90`).
+///
+/// ## Params
+/// - [site]: [ZirAdSite].
+/// - [func_digests]: `int ->? Digest`.
+///
+/// ## Returns
+/// `Digest`.
 local hash_ad_site(site: ZirAdSite, func_digests: int ->? Digest) -> Digest {
   h0 = write_opt_func_digest(hasher_new(#zir).write_tag(90), func_digests, site.func);
   h1 = write_opt_func_digest(h0, func_digests, site.primal_func)
@@ -246,7 +331,14 @@ local hash_ad_site(site: ZirAdSite, func_digests: int ->? Digest) -> Digest {
   hash_opt_usize(hash_opt_usize(h1, site.checkpoints), site.steps).write_bool(site.lowered).finish
 }
 
-/// Writes `ds.len` as `u64` followed by each digest in `ds`.
+/// Writes `ds.len` as `u64` followed by each digest in [ds].
+///
+/// ## Params
+/// - [h]: `FramedHasher`.
+/// - [ds]: `[Digest]`.
+///
+/// ## Returns
+/// `FramedHasher`.
 local write_digest_vec(h: FramedHasher, ds: [Digest]) -> FramedHasher {
   loop i {
     initial .acc = h.write_u64(ds.len);
@@ -255,7 +347,16 @@ local write_digest_vec(h: FramedHasher, ds: [Digest]) -> FramedHasher {
   }.acc
 }
 
-/// Mixes `linalg_tags` and `ad_sites` of `m` into `base` under tag `0xA8`.
+/// Mixes `linalg_tags` and `ad_sites` of [m] into [base] under tag `0xA8`.
+///
+/// ## Params
+/// - [base]: `Digest`.
+/// - [m]: [ZirModule].
+/// - [interner]: `StringInterner`.
+/// - [func_digests]: `int ->? Digest`.
+///
+/// ## Returns
+/// `Digest`.
 mix_linalg_ad_digest(
   base: Digest,
   m: ZirModule,
@@ -282,7 +383,15 @@ mix_linalg_ad_digest(
   }
 }
 
-/// Compacts and remaps `linalg_tags` and `ad_sites` through `func_remap`.
+/// Compacts and remaps `linalg_tags` and `ad_sites` through [func_remap].
+///
+/// ## Params
+/// - [m]: [ZirModule].
+/// - [func_remap]: Array of [OptInt].
+/// - [out]: [ZirModule].
+///
+/// ## Returns
+/// [ZirModule].
 remap_linalg_ad_metadata(m: ZirModule, func_remap: [OptInt], out: ZirModule) -> ZirModule {
   tags = loop i {
     initial .acc = out.linalg_tags;
@@ -312,7 +421,13 @@ remap_linalg_ad_metadata(m: ZirModule, func_remap: [OptInt], out: ZirModule) -> 
   out with { linalg_tags = tags, ad_sites = sites }
 }
 
-/// Returns a synthetic `SymId` cursor strictly above every prior spliced helper in `dst`.
+/// Returns a synthetic `SymId` cursor strictly above every prior spliced helper in [dst].
+///
+/// ## Params
+/// - [dst]: [ZirModule].
+///
+/// ## Returns
+/// `int`.
 ad_helper_sym_seed(dst: ZirModule) -> int {
   base = ad_spliced_helper_sym_base();
   lim = ad_spliced_helper_sym_limit();
@@ -327,7 +442,14 @@ ad_helper_sym_seed(dst: ZirModule) -> int {
   if mx >= u32_max() then u32_max() else mx + 1
 }
 
-/// Looks up old `fid` in `func_remap`, returning `#none` when pruned or out of range.
+/// Looks up old [fid] in [func_remap], returning `#none` when pruned or out of range.
+///
+/// ## Params
+/// - [func_remap]: Array of [OptInt].
+/// - [fid]: `int`.
+///
+/// ## Returns
+/// [OptInt].
 local remapped_func(func_remap: [OptInt], fid: int) -> OptInt = if fid < 0 { #none } else {
   func_remap[fid] else #outOfBounds -> #none
 };

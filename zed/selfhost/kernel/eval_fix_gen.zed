@@ -2,6 +2,8 @@
 //! (`zed/selfhost/kernel/eval_fix_gen.zed`).
 //!
 //! Mirrors `crates/zed-kernel/src/eval_fix_gen.rs` 1-to-1.
+//!
+//! Mirrors: crates/zed-kernel/src/eval_fix_gen.rs
 
 import intern.interner.{SymId};
 
@@ -62,9 +64,23 @@ import kernel.value_ord.{value_has_lazy};
 import kernel.value_types.{FamilyEntry, FamilyId, TermId, ValId, val_get, val_is_atom};
 
 /// Loop state for [materialize_current_keypath].
+///
+/// ## Fields
+/// - [s]: [EvalSession] field.
+/// - [out]: Array of [ValId] field.
+/// - [has_brk]: `bool` field.
+/// - [brk_v]: [EvalBreak] field.
 local struct MatKpLoopSt { s: EvalSession, out: [ValId], has_brk: bool, brk_v: EvalBreak }
 
 /// Steps [materialize_current_keypath] once for component [item].
+///
+/// ## Params
+/// - [st]: [MatKpLoopSt].
+/// - [h]: [EvalHooks].
+/// - [item]: [ValId].
+///
+/// ## Returns
+/// [MatKpLoopSt] result.
 local step_mat_kp(st: MatKpLoopSt, h: EvalHooks, item: ValId) -> MatKpLoopSt = if value_has_lazy(
   st.s.store.vals,
   item,
@@ -76,6 +92,13 @@ local step_mat_kp(st: MatKpLoopSt, h: EvalHooks, item: ValId) -> MatKpLoopSt = i
 } else { st with { out = st.out.push(item) } };
 
 /// Materializes all lazy components of `session_current_keypath(s)` (`materialize_current_keypath`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [h]: [EvalHooks].
+///
+/// ## Returns
+/// `#ok(s: EvalSession, kp: [ValId]) | #brk(s: EvalSession, brk: EvalBreak)` result.
 local materialize_current_keypath(s: EvalSession, h: EvalHooks) -> #ok(s: EvalSession, kp: [ValId])
   | #brk(s: EvalSession, brk: EvalBreak) {
   kp = session_current_keypath(s);
@@ -88,12 +111,29 @@ local materialize_current_keypath(s: EvalSession, h: EvalHooks) -> #ok(s: EvalSe
 }
 
 /// Materializes [val] if it contains any lazy handles (`materialize_if_lazy`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [h]: [EvalHooks].
+/// - [val]: [ValId].
+///
+/// ## Returns
+/// `#ok(s: EvalSession, val: ValId) | #brk(s: EvalSession, brk: EvalBreak)` result.
 local materialize_if_lazy(s: EvalSession, h: EvalHooks, val: ValId) -> #ok(s: EvalSession, val: ValId)
   | #brk(s: EvalSession, brk: EvalBreak) = if value_has_lazy(s.store.vals, val) {
   materialize_value(s, h, val)
 } else { #ok(s, val) };
 
 /// Evaluates `Frame::PortRead` (`apply_port_read`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [h]: [EvalHooks].
+/// - [port]: `SymId`.
+/// - [frames]: Array of [Frame].
+///
+/// ## Returns
+/// [EvalBreakFrameRes] result.
 local apply_port_read(
   s: EvalSession,
   h: EvalHooks,
@@ -108,6 +148,16 @@ local apply_port_read(
 };
 
 /// Evaluates `Frame::PortLookupKey` (`apply_port_lookup_key`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [h]: [EvalHooks].
+/// - [port]: `SymId`.
+/// - [val]: [ValId].
+/// - [frames]: Array of [Frame].
+///
+/// ## Returns
+/// [EvalBreakFrameRes] result.
 local apply_port_lookup_key(
   s: EvalSession,
   h: EvalHooks,
@@ -134,6 +184,17 @@ local apply_port_lookup_key(
 };
 
 /// Evaluates `Frame::PortPushVal` (`apply_port_push_val`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [h]: [EvalHooks].
+/// - [port]: `SymId`.
+/// - [key_opt]: [OptVal].
+/// - [val]: [ValId].
+/// - [frames]: Array of [Frame].
+///
+/// ## Returns
+/// [EvalBreakFrameRes] result.
 local apply_port_push_val(
   s: EvalSession,
   h: EvalHooks,
@@ -319,6 +380,14 @@ local apply_port_sync_args(
 };
 
 /// Evaluates `Term::Port(op)` (`step_eval_port`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [op]: [PortOp].
+/// - [frames]: Array of [Frame].
+///
+/// ## Returns
+/// [StepTargetRes] result.
 step_eval_port(s: EvalSession, op: PortOp, frames: [Frame]) -> StepTargetRes = match op {
   #read(port) -> match check_port_in_pure_regions(s.pure_stack, port, false, s.ports) {
     #err(e) -> #err(e),
@@ -348,6 +417,14 @@ step_eval_port(s: EvalSession, op: PortOp, frames: [Frame]) -> StepTargetRes = m
 };
 
 /// Enters `Term::Fix`, `Term::Gen`, or `Term::Port` (`step_eval_fix_gen_port`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [term]: [Term].
+/// - [frames]: Array of [Frame].
+///
+/// ## Returns
+/// [StepTargetRes] result.
 step_eval_fix_gen_port(s: EvalSession, term: Term, frames: [Frame]) -> StepTargetRes = match term {
   #fix(sv, init, step, kind) -> #ok(s, #eval(init), frames.push(#fixInit(sv, step, kind))),
   #gen(sv, stv, init, step, guard, gp) -> {
@@ -359,6 +436,16 @@ step_eval_fix_gen_port(s: EvalSession, term: Term, frames: [Frame]) -> StepTarge
 };
 
 /// Applies `Fix`, `Gen`, and `Port` continuation frames (`step_apply_fix_gen_frame`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [h]: [EvalHooks].
+/// - [frame]: [Frame].
+/// - [val]: [ValId].
+/// - [frames]: Array of [Frame].
+///
+/// ## Returns
+/// [FrameStepRes] result.
 step_apply_fix_gen_frame(
   s: EvalSession,
   h: EvalHooks,

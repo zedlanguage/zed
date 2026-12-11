@@ -29,6 +29,12 @@ import kernel.value_types.{val_arena_new, val_i64};
 import span.types.{span_synthetic};
 
 /// Probes `KeyPath`, `FactAddr`, `Origin`, Widen/Repack/Truncate, digests, shard, and PRNG seed.
+///
+/// ## Params
+/// - [seed_tag]: `int`.
+///
+/// ## Returns
+/// `[int]` result.
 probe_keypath_ops(seed_tag: int) -> [int] {
   (it0, sf) = interner_intern(interner_new(), "fieldA");
   (va0, vk) = val_i64(val_arena_new(), seed_tag);
@@ -52,6 +58,12 @@ probe_keypath_ops(seed_tag: int) -> [int] {
 }
 
 /// Focused 4-way probe for `KeyPath` structural transforms, BLAKE3 digests, sharding, and PRNG seed.
+///
+/// ## Params
+/// - [seed_tag]: `int`.
+///
+/// ## Returns
+/// `[int]` result.
 probe_keypath_digest_only(seed_tag: int) -> [int] {
   (it0, sf) = interner_intern(interner_new(), "fieldA");
   (va0, vk) = val_i64(val_arena_new(), seed_tag);

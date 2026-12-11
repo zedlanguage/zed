@@ -2,6 +2,8 @@
 //! dispatched through `Prim::TestIntervalSet` (`zed/selfhost/kernel/type_test.zed`).
 //!
 //! Mirrors `crates/zed-kernel/src/type_test.rs` 1-to-1 with zero native recursion.
+//!
+//! Mirrors: crates/zed-kernel/src/type_test.rs
 
 import intern.interner.{SymId};
 
@@ -30,7 +32,16 @@ import kernel.value_coll_sort.{val_record_get};
 
 import kernel.value_types.{RecordEntry, ValArena, ValId, val_bool, val_get, val_tuple};
 
-/// Iterative stack frame for evaluating a `KTypeSpec` node DAG (`type_test.rs::Task`).
+/// Iterative stack frame for evaluating a [KTypeSpec] node DAG (`type_test.rs::Task`).
+///
+/// ## Variants
+/// - [#eval]: Carries `node: int, val: ValId`.
+/// - [#not]: Unit variant `#not`.
+/// - [#any]: Carries `node: int, next_idx: int, val: ValId`.
+/// - [#all]: Carries `node: int, next_idx: int, val: ValId`.
+/// - [#tupleElems]: Carries `node: int, next_idx: int, items: [ValId]`.
+/// - [#recordFields]: Carries `node: int, next_idx: int, entries: [RecordEntry]`.
+/// - [#arrayElems]: Carries `elem_node: int, next_idx: int, items: [ValId]`.
 local type TypeTask = #eval(node: int, val: ValId)
   | #not
   | #any(node: int, next_idx: int, val: ValId)
@@ -39,10 +50,27 @@ local type TypeTask = #eval(node: int, val: ValId)
   | #recordFields(node: int, next_idx: int, entries: [RecordEntry])
   | #arrayElems(elem_node: int, next_idx: int, items: [ValId]);
 
-/// Outcome of stepping one `#eval` node inside [eval_spec_iter].
+/// Outcome of stepping one [#eval] node inside [eval_spec_iter].
+///
+/// ## Fields
+/// - [has_leaf]: `bool` field.
+/// - [leaf]: `bool` field.
+/// - [va]: [ValArena] field.
+/// - [stack]: Array of [TypeTask] field.
 local struct EvalNodeStep { has_leaf: bool, leaf: bool, va: ValArena, stack: [TypeTask] }
 
 /// Evaluates record and array compound type-test nodes (`step_eval_record_or_array`).
+///
+/// ## Params
+/// - [store]: [CollStore].
+/// - [va]: [ValArena].
+/// - [nd]: [KTypeNode].
+/// - [node]: `int`.
+/// - [val]: [ValId].
+/// - [stack]: Array of [TypeTask].
+///
+/// ## Returns
+/// [EvalNodeStep] result.
 local step_eval_record_or_array(
   store: CollStore,
   va: ValArena,
@@ -113,6 +141,17 @@ local step_eval_record_or_array(
 };
 
 /// Evaluates compound nodes (`AtomPayload`, `Tuple`, `Union`, `Inter`, `Record`, `Array`).
+///
+/// ## Params
+/// - [store]: [CollStore].
+/// - [va]: [ValArena].
+/// - [nd]: [KTypeNode].
+/// - [node]: `int`.
+/// - [val]: [ValId].
+/// - [stack]: Array of [TypeTask].
+///
+/// ## Returns
+/// [EvalNodeStep] result.
 local step_eval_compound(
   store: CollStore,
   va: ValArena,
@@ -169,7 +208,19 @@ local step_eval_compound(
   other -> step_eval_record_or_array(store, va, other, node, val, stack),
 };
 
-/// Evaluates one `KTypeNode` leaf or pushes its child work (`type_test.rs::step_eval_node`).
+/// Evaluates one [KTypeNode] leaf or pushes its child work (`type_test.rs::step_eval_node`).
+///
+/// ## Params
+/// - [store]: [CollStore].
+/// - [families]: [FamilyArena].
+/// - [va]: [ValArena].
+/// - [spec]: [KTypeSpec].
+/// - [node]: `int`.
+/// - [val]: [ValId].
+/// - [stack]: Array of [TypeTask].
+///
+/// ## Returns
+/// [EvalNodeStep] result.
 local step_eval_node(
   store: CollStore,
   families: FamilyArena,
@@ -237,6 +288,15 @@ local step_eval_node(
 }
 
 /// Steps one continuation frame (`Any`, `All`, `TupleElems`, `RecordFields`, `ArrayElems`).
+///
+/// ## Params
+/// - [spec]: [KTypeSpec].
+/// - [task]: [TypeTask].
+/// - [result]: `bool`.
+/// - [stack]: Array of [TypeTask].
+///
+/// ## Returns
+/// `( bool, [TypeTask], )` result.
 local step_continuation(spec: KTypeSpec, task: TypeTask, result: bool, stack: [TypeTask]) -> (
   bool,
   [TypeTask],
@@ -303,6 +363,15 @@ local step_continuation(spec: KTypeSpec, task: TypeTask, result: bool, stack: [T
 };
 
 /// Evaluates decoded [spec] iteratively against [root_val] (`type_test.rs::eval_spec_iter`).
+///
+/// ## Params
+/// - [store]: [CollStore].
+/// - [families]: [FamilyArena].
+/// - [spec]: [KTypeSpec].
+/// - [root_val]: [ValId].
+///
+/// ## Returns
+/// `( ValArena, bool, )` result.
 local eval_spec_iter(store: CollStore, families: FamilyArena, spec: KTypeSpec, root_val: ValId) -> (
   ValArena,
   bool,
@@ -339,6 +408,15 @@ local eval_spec_iter(store: CollStore, families: FamilyArena, spec: KTypeSpec, r
 
 /// Evaluates a `ZEDTY\x01\x00\x00` binary descriptor [bytes] against [target]
 /// (`type_test.rs::eval_type_test`).
+///
+/// ## Params
+/// - [store]: [CollStore].
+/// - [families]: [FamilyArena].
+/// - [bytes]: `[int]`.
+/// - [target]: [ValId].
+///
+/// ## Returns
+/// [CollRes] result.
 eval_type_test(
   store: CollStore,
   families: FamilyArena,
@@ -355,6 +433,14 @@ eval_type_test(
 
 /// Dispatches `Prim::TestIntervalSet` to either dynamic `ZEDTY\x01\x00\x00` type-test evaluation or canonical
 /// `ZEDIS\x01\x00\x00` interval-set testing (`type_test.rs::eval_test_or_interval_set`).
+///
+/// ## Params
+/// - [store]: [CollStore].
+/// - [families]: [FamilyArena].
+/// - [args]: Array of [ValId].
+///
+/// ## Returns
+/// [CollRes] result.
 eval_test_or_interval_set(store: CollStore, families: FamilyArena, args: [ValId]) -> CollRes = if args.len
   >= 1 {
   a0 = args[0] else #outOfBounds -> ValId(raw: 0);
@@ -369,7 +455,14 @@ eval_test_or_interval_set(store: CollStore, families: FamilyArena, args: [ValId]
   }
 } else { coll_from_val_res(store, eval_test_interval_set(store.vals, args)) };
 
-/// Store-only wrapper for [eval_test_or_interval_set] synchronizing an empty `FamilyArena` with [store].
+/// Store-only wrapper for [eval_test_or_interval_set] synchronizing an empty [FamilyArena] with [store].
+///
+/// ## Params
+/// - [store]: [CollStore].
+/// - [args]: Array of [ValId].
+///
+/// ## Returns
+/// [CollRes] result.
 eval_test_or_interval_set_store(store: CollStore, args: [ValId]) -> CollRes = eval_test_or_interval_set(
   store,
   family_sync_store(family_arena_new(), store),

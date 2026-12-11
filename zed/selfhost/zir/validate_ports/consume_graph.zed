@@ -466,12 +466,13 @@ propagate_must_consume_tags(
     w' = if get_int(seeds, i, -1) >= 0 then w.push(i) else w;
     w
   };
+  empty_i: [int] = [];
   node_spec = loop _step {
     initial ns = seeds;
     initial work = work0;
     while work.len > 0;
-    // Pop from the end, exactly as `Vec::pop`.
-    (rest, u) = work.pop() else #empty -> (work, -1);
+    // Pop from the end, exactly as `Vec::pop` (empty fallback keeps `work` at `RC=1`).
+    (rest, u) = work.pop() else #empty -> (empty_i, -1);
     sp = get_int(ns, u, -1);
     (ns', work') = loop k {
       initial ns2 = ns;

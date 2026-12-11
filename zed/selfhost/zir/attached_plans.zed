@@ -40,31 +40,66 @@ coll_patch_flag_map() -> int = 16;
 /// Mode flag bit `5` on `#collPatch`: delta may contain `#update` callbacks.
 coll_patch_flag_may_update() -> int = 32;
 
-/// Attaches a validated `ThetaLoopPlan` to builder `b`.
+/// Attaches a validated [ThetaLoopPlan] to builder [b].
+///
+/// ## Params
+/// - [b]: Owned [ModuleBuilder].
+/// - [plan]: Validated [ThetaLoopPlan] to append.
+///
+/// ## Returns
+/// Updated [ModuleBuilder].
 builder_attach_theta_plan(b: ModuleBuilder, plan: ThetaLoopPlan) -> ModuleBuilder {
   m = b.module;
   b with { module = m with { theta_plans = m.theta_plans.push(plan) } }
 }
 
-/// Attaches a validated `FrameWindowPlan` to builder `b`.
+/// Attaches a validated [FrameWindowPlan] to builder [b].
+///
+/// ## Params
+/// - [b]: Owned [ModuleBuilder].
+/// - [plan]: Validated [FrameWindowPlan] to append.
+///
+/// ## Returns
+/// Updated [ModuleBuilder].
 builder_attach_frame_plan(b: ModuleBuilder, plan: FrameWindowPlan) -> ModuleBuilder {
   m = b.module;
   b with { module = m with { frame_plans = m.frame_plans.push(plan) } }
 }
 
-/// Attaches a validated `PatchPlan` to builder `b`.
+/// Attaches a validated [PatchPlan] to builder [b].
+///
+/// ## Params
+/// - [b]: Owned [ModuleBuilder].
+/// - [plan]: Validated [PatchPlan] to append.
+///
+/// ## Returns
+/// Updated [ModuleBuilder].
 builder_attach_patch_plan(b: ModuleBuilder, plan: PatchPlan) -> ModuleBuilder {
   m = b.module;
   b with { module = m with { patch_plans = m.patch_plans.push(plan) } }
 }
 
-/// Attaches a validated `SplicePlan` to builder `b`.
+/// Attaches a validated [SplicePlan] to builder [b].
+///
+/// ## Params
+/// - [b]: Owned [ModuleBuilder].
+/// - [plan]: Validated [SplicePlan] to append.
+///
+/// ## Returns
+/// Updated [ModuleBuilder].
 builder_attach_splice_plan(b: ModuleBuilder, plan: SplicePlan) -> ModuleBuilder {
   m = b.module;
   b with { module = m with { splice_plans = m.splice_plans.push(plan) } }
 }
 
-/// Attaches a validated `StreamPlan` to builder `b`.
+/// Attaches a validated [StreamPlan] to builder [b].
+///
+/// ## Params
+/// - [b]: Owned [ModuleBuilder].
+/// - [plan]: Validated [StreamPlan] to append.
+///
+/// ## Returns
+/// Updated [ModuleBuilder].
 builder_attach_stream_plan(b: ModuleBuilder, plan: StreamPlan) -> ModuleBuilder {
   m = b.module;
   b with { module = m with { stream_plans = m.stream_plans.push(plan) } }
@@ -148,7 +183,16 @@ local remap_dynamic_spec_opt(
   }
 }
 
-/// Copies and remaps all specialized attached plan tables from `src` into `dst`.
+/// Copies and remaps all specialized attached plan tables from [src] into [dst].
+///
+/// ## Params
+/// - [src]: Source [ZirModule].
+/// - [dst]: Destination [ZirModule].
+/// - [map_val]: Remapping callback for `ValueId`s (`#none` drops unmapped dynamic plans).
+/// - [map_func]: Remapping callback for `FuncId`s.
+///
+/// ## Returns
+/// Updated [ZirModule] with all surviving attached plans copied.
 copy_attached_plans(
   src: ZirModule,
   dst: ZirModule,
@@ -227,7 +271,13 @@ local push_dyn_spec_deps(acc: [ValueId], spec: DynamicPatchSpec) -> [ValueId] {
   match spec.post_version_edge { #none -> a2, #some(v) -> a2.push(v) }
 }
 
-/// Collects all `ValueId`s referenced by keypaths or dynamic patch/splice plans.
+/// Collects all [ValueId]s referenced by keypaths or dynamic patch/splice plans in [m].
+///
+/// ## Params
+/// - [m]: Target [ZirModule].
+///
+/// ## Returns
+/// List of referenced [ValueId] dependencies in module table order.
 collect_metadata_value_deps(m: ZirModule) -> [ValueId] {
   kdeps = loop i {
     initial .acc: [ValueId] = [];
@@ -265,7 +315,14 @@ collect_metadata_value_deps(m: ZirModule) -> [ValueId] {
   }.acc
 }
 
-/// Returns `true` unless `inputs[2]` proves `#update` callbacks cannot occur.
+/// Returns `true` unless `inputs[2]` statically proves `#update` callbacks cannot occur.
+///
+/// ## Params
+/// - [m]: Target [ZirModule].
+/// - [inputs]: `#collPatch` operand [ValueId] slice.
+///
+/// ## Returns
+/// `true` when `#update` callbacks may execute (conservative fallback on non-constant flags).
 coll_patch_may_update(m: ZirModule, inputs: [ValueId]) -> bool {
   if inputs.len <= 2 { true } else {
     vid = inputs[2] else #outOfBounds -> -1;

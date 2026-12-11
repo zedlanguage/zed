@@ -143,7 +143,7 @@ local parse_u64_list_clause(lex: TextLexer, kw: Utf8String) -> (TextLexer, [int]
         initial vals: [int] = [];
         initial done = false;
         initial err: #none | #some(CodecError) = #none;
-        while !done && match err { #none -> true, _ -> false };
+        while !done && match err { #none -> true, #some(_) -> false };
         (c1, is_r) = text_lexer_peek_rparen(cur);
         if is_r {
           cur' = c1;
@@ -264,7 +264,7 @@ local read_u64_vec(r: BinReader) -> (BinReader, [int]) | #err(CodecError) = matc
       initial cur = r1;
       initial xs: [int] = [];
       initial err: #none | #some(CodecError) = #none;
-      while i < count && match err { #none -> true, _ -> false };
+      while i < count && match err { #none -> true, #some(_) -> false };
       match bin_reader_read_u64(cur) {
         #err(e) -> {
           err' = #some(e);

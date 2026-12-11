@@ -126,12 +126,12 @@ remap_metadata_and_plans(m: ZirModule, maps: RemapTables, shaken: ZirModule) -> 
             #err(e) -> #err(e),
             #ok(sps) -> {
               next = shaken with {
-                keypaths = shaken.keypaths.concat(kps),
-                remaps = shaken.remaps.concat(rms),
-                ddg_ranks = shaken.ddg_ranks.concat(ddgs),
-                par_fork_plans = shaken.par_fork_plans.concat(pfs),
-                patch_plans = shaken.patch_plans.concat(pps),
-                splice_plans = shaken.splice_plans.concat(sps),
+                keypaths = kps,
+                remaps = rms,
+                ddg_ranks = ddgs,
+                par_fork_plans = pfs,
+                patch_plans = pps,
+                splice_plans = sps,
                 theta_plans = m.theta_plans,
                 frame_plans = m.frame_plans,
                 stream_plans = m.stream_plans,

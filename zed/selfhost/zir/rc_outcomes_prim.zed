@@ -82,6 +82,20 @@ local value_is_int(m: ZirModule, v: int) -> bool = match zir_edge_fact(m, v) {
   #none -> false,
 };
 
+/// Appends all types in [src] onto [dst] in-place (`RC=1`) without intermediate concat buffers.
+///
+/// ## Params
+/// - [dst]: Owned destination type stack.
+/// - [src]: Source slice of [ZirType] elements.
+///
+/// ## Returns
+/// Updated `[ZirType]` containing [dst] followed by [src].
+local push_types(dst: [ZirType], src: [ZirType]) -> [ZirType] = loop i {
+  initial .acc = dst;
+  while i < src.len;
+  acc' = acc.push(src[i] else #outOfBounds -> #unit);
+}.acc;
+
 /// Extracts the unique concrete atom of a union type whose other leaves are non-atom (Rust
 /// `rc_outcomes_join::extract_sole_union_atom`).
 ///
@@ -99,7 +113,7 @@ extract_sole_union_atom(ty: ZirType) -> #none | #some(SymId) = match ty {
       initial .found: #none | #some(SymId) = #none;
       while stk.len > 0 && good;
       (rest, cur) = stk.pop() else #empty -> (empty_t, #unit);
-      stk' = match cur { #union(nested) -> rest.concat(nested), _ -> rest };
+      stk' = match cur { #union(nested) -> push_types(rest, nested), _ -> rest };
       good' = match cur {
         #atomSym(sym) -> match found { #some(prev) -> prev.raw == sym.raw, #none -> true },
         #atomAny -> false,
@@ -130,7 +144,7 @@ zir_type_is_non_atom(ty: ZirType) -> bool {
     initial .leaf = false;
     while stk.len > 0 && good;
     (rest, cur) = stk.pop() else #empty -> (empty_t, #unit);
-    stk' = match cur { #union(arms) -> rest.concat(arms), _ -> rest };
+    stk' = match cur { #union(arms) -> push_types(rest, arms), _ -> rest };
     match cur {
       #unknown -> {
         good' = false;

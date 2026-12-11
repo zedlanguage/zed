@@ -9,6 +9,12 @@ import num.int.convert.{int_to_i64};
 
 /// Probes `family_ops` (`is_contiguous_int_interval`, `disjoint_union_maps`) including collision rejection
 /// under 4-way `< 1 MB` AOT parity (`probe_fw_family_ops`).
+///
+/// ## Params
+/// - [n]: `int`.
+///
+/// ## Returns
+/// `[int]` result.
 probe_fw_family_ops(n: int) -> [int] {
   (va0, k0) = val_i64(val_arena_new(), 0);
   (va1, k1) = val_i64(va0, 1);

@@ -3,6 +3,8 @@
 //!
 //! Mirrors `crates/zed-kernel/src/value_debug.rs` 1-to-1 in both compact (`alt = false`, `{:?}`) and pretty
 //! alternate (`alt = true`, `{:#?}`) modes with zero native recursion.
+//!
+//! Mirrors: crates/zed-kernel/src/value_debug.rs
 
 import intern.interner.{SymId};
 
@@ -19,6 +21,12 @@ import num.int.{Int, int_to_string};
 import num.rat.{Rat, rat_den, rat_num};
 
 /// Returns `levels * 4` ASCII space characters for pretty-debug indentation.
+///
+/// ## Params
+/// - [levels]: `int`.
+///
+/// ## Returns
+/// `Utf8String` result.
 indent_spaces(levels: int) -> Utf8String = loop i {
   initial .out = "";
   while i < levels;
@@ -26,6 +34,12 @@ indent_spaces(levels: int) -> Utf8String = loop i {
 }.out;
 
 /// Formats a Rust-style quoted string literal escaping control bytes, backslash, and quotes.
+///
+/// ## Params
+/// - [s]: `Utf8String`.
+///
+/// ## Returns
+/// `Utf8String` result.
 debug_escape_str(s: Utf8String) -> Utf8String {
   n = s.len;
   body = loop i {
@@ -40,6 +54,14 @@ debug_escape_str(s: Utf8String) -> Utf8String {
 }
 
 /// Formats an `Int` in compact or alternate Rust `Debug` style (`Int(Small(n))` / `Int(Big(...))`).
+///
+/// ## Params
+/// - [n]: `Int`.
+/// - [alt]: `bool`.
+/// - [indent]: `int`.
+///
+/// ## Returns
+/// `Utf8String` result.
 debug_int_leaf(n: Int, alt: bool, indent: int) -> Utf8String = match n.repr {
   #small(v) -> if !alt { "Int(Small(" ++ int_dec_str(v) ++ "))" } else {
     i1 = indent_spaces(indent + 1);
@@ -56,6 +78,14 @@ debug_int_leaf(n: Int, alt: bool, indent: int) -> Utf8String = match n.repr {
 };
 
 /// Formats a `Rat` leaf in compact or alternate Rust `Debug` style.
+///
+/// ## Params
+/// - [r]: `Rat`.
+/// - [alt]: `bool`.
+/// - [indent]: `int`.
+///
+/// ## Returns
+/// `Utf8String` result.
 debug_rat_leaf(r: Rat, alt: bool, indent: int) -> Utf8String {
   ns = debug_int_leaf(rat_num(r), alt, indent + 1);
   ds = debug_int_leaf(rat_den(r), alt, indent + 1);
@@ -67,6 +97,14 @@ debug_rat_leaf(r: Rat, alt: bool, indent: int) -> Utf8String {
 }
 
 /// Formats a `CanonF64` leaf in compact or alternate Rust `Debug` style.
+///
+/// ## Params
+/// - [x]: `CanonF64`.
+/// - [alt]: `bool`.
+/// - [indent]: `int`.
+///
+/// ## Returns
+/// `Utf8String` result.
 debug_f64_leaf(x: CanonF64, alt: bool, indent: int) -> Utf8String {
   s = canon_f64_to_string(x);
   if !alt { "CanonF64(" ++ s ++ ")" } else {
@@ -77,6 +115,14 @@ debug_f64_leaf(x: CanonF64, alt: bool, indent: int) -> Utf8String {
 }
 
 /// Formats a byte list `[int]` in Rust `Debug` style.
+///
+/// ## Params
+/// - [bs]: `[int]`.
+/// - [alt]: `bool`.
+/// - [indent]: `int`.
+///
+/// ## Returns
+/// `Utf8String` result.
 debug_bytes_leaf(bs: [int], alt: bool, indent: int) -> Utf8String {
   if bs.len == 0 { "[]" } else if !alt {
     inner = loop i {
@@ -101,6 +147,14 @@ debug_bytes_leaf(bs: [int], alt: bool, indent: int) -> Utf8String {
 }
 
 /// Formats an [IntRange] leaf in compact or alternate Rust `Debug` style.
+///
+/// ## Params
+/// - [r]: [IntRange].
+/// - [alt]: `bool`.
+/// - [indent]: `int`.
+///
+/// ## Returns
+/// `Utf8String` result.
 debug_range_leaf(r: IntRange, alt: bool, indent: int) -> Utf8String {
   inc = if r.inclusive then "true" else "false";
   if !alt {
@@ -140,6 +194,14 @@ debug_range_leaf(r: IntRange, alt: bool, indent: int) -> Utf8String {
 }
 
 /// Formats an interval-set `[ClosedI64]` leaf in compact or alternate Rust `Debug` style.
+///
+/// ## Params
+/// - [ivs]: Array of [ClosedI64].
+/// - [alt]: `bool`.
+/// - [indent]: `int`.
+///
+/// ## Returns
+/// `Utf8String` result.
 debug_ivs_leaf(ivs: [ClosedI64], alt: bool, indent: int) -> Utf8String {
   d = ClosedI64(lo: 0, hi: 0);
   if ivs.len == 0 { "[]" } else if !alt {
@@ -245,7 +307,7 @@ push_container_tuple(
   (o1, s1, next_i)
 };
 
-/// Executes one `#val` step of the debug worklist.
+/// Executes one [#val] step of the debug worklist.
 step_debug_val(va: ValArena, vid: ValId, out: Utf8String, stack: [DebugOp], indent: int, alt: bool) -> (
   Utf8String,
   [DebugOp],
@@ -310,7 +372,7 @@ step_debug_val(va: ValArena, vid: ValId, out: Utf8String, stack: [DebugOp], inde
   }
 }
 
-/// Executes one `#closure` step of the debug worklist.
+/// Executes one [#closure] step of the debug worklist.
 step_debug_closure(cl: Closure, out: Utf8String, stack: [DebugOp], indent: int, alt: bool) -> (
   Utf8String,
   [DebugOp],

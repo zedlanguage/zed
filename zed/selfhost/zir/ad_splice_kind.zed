@@ -4,7 +4,7 @@
 
 import span.types.{u32_max};
 
-import zir.arr.{get_int, sort_ints};
+import zir.arr.{concat_ints, get_int, sort_ints};
 
 import zir.error.{ZirError};
 
@@ -201,19 +201,19 @@ local push_src_child_regions(src: ZirModule, kind: NodeKind, stack: [RegionId]) 
   #theta(body) -> #ok(stack.push(body)),
   #gamma(branches) -> match zir_region_pool_slice(src, branches) {
     #none -> #err(#poolRangeOutOfBounds("region_pool", branches.start, branches.len, src.region_pool.len)),
-    #some(xs) -> #ok(stack.concat(xs)),
+    #some(xs) -> #ok(concat_ints(stack, xs)),
   },
   #parBool(_, _, branches) -> match zir_region_pool_slice(src, branches) {
     #none -> #err(#poolRangeOutOfBounds("region_pool", branches.start, branches.len, src.region_pool.len)),
-    #some(xs) -> #ok(stack.concat(xs)),
+    #some(xs) -> #ok(concat_ints(stack, xs)),
   },
   #parFork(_, _, _, branches) -> match zir_region_pool_slice(src, branches) {
     #none -> #err(#poolRangeOutOfBounds("region_pool", branches.start, branches.len, src.region_pool.len)),
-    #some(xs) -> #ok(stack.concat(xs)),
+    #some(xs) -> #ok(concat_ints(stack, xs)),
   },
   #dagSchedule(_, chunks, _) -> match zir_region_pool_slice(src, chunks) {
     #none -> #err(#poolRangeOutOfBounds("region_pool", chunks.start, chunks.len, src.region_pool.len)),
-    #some(xs) -> #ok(stack.concat(xs)),
+    #some(xs) -> #ok(concat_ints(stack, xs)),
   },
   #elseHandle(body, arms, default_arm) -> match zir_else_arms(src, arms) {
     #none -> #err(#poolRangeOutOfBounds("else_arm_pool", arms.start, arms.len, src.else_arm_pool.len)),
@@ -299,7 +299,8 @@ local drain_src_regions(
     initial .failed = false;
     initial .err: ZirError = #emptyGraph;
     while rstack.len > 0 && !failed;
-    (r_rest, rid) = rstack.pop() else #empty -> (rstack, -1);
+    empty_r: [RegionId] = [];
+    (r_rest, rid) = rstack.pop() else #empty -> (empty_r, -1);
     if rid < 0 || rid >= src.regions.len {
       failed' = true;
       err' = #regionOutOfBounds(rid, src.regions.len);
@@ -362,7 +363,8 @@ collect_src_subgraph(src: ZirModule, seeds: [FuncId], extern_map: Map(int, int))
     initial .failed = false;
     initial .err: ZirError = #emptyGraph;
     while fq.len > 0 && !failed;
-    (q_rest, fid) = fq.pop() else #empty -> (fq, -1);
+    empty_f: [FuncId] = [];
+    (q_rest, fid) = fq.pop() else #empty -> (empty_f, -1);
     match splice_check_func_in_bounds(src, fid) {
       #err(e) -> {
         failed' = true;

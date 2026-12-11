@@ -5,7 +5,7 @@
 //! Mirrors: crates/zed-zir/src/validate_ports/state_graph.rs (`canon_val`, `resolve_known_lambda`,
 //! `CallableInfo`, `collect_callable_regions`, `compute_region_postorder`, `build_callable_sccs`).
 
-import zir.arr.{get_int};
+import zir.arr.{concat_ints, get_int};
 
 import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
 
@@ -231,7 +231,7 @@ local push_post_children(m: ZirModule, rid: RegionId, skip_lambda: bool, stk: [P
     nid = get_int(reg.nodes, ni, -1);
     nd = m.nodes[nid] else #outOfBounds -> default_node();
     skip = skip_lambda && match nd.kind { #lambda(_, _, _) -> true, _ -> false };
-    acc' = if skip { acc } else { acc.concat(child_region_ids(m, nd.kind)) };
+    acc' = if skip { acc } else { concat_ints(acc, child_region_ids(m, nd.kind)) };
   }.acc;
   // Push children in reverse order so the stack pops them left to right.
   loop ci {

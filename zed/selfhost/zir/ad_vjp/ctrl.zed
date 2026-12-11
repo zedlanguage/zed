@@ -68,7 +68,7 @@ import zir.ad_vjp.types.{
 
 import span.types.{span_synthetic};
 
-import zir.arr.{OptInt, fill_opt_ints, set_opt_int};
+import zir.arr.{OptInt, concat_ints, fill_opt_ints, set_opt_int};
 
 import intern.interner.{sym_id};
 
@@ -87,7 +87,7 @@ local expand_transitive_direct_callees(src: ZirModule, funcs0: IntIntMap, queue0
     initial .funcs = funcs0;
     initial queue = queue0;
     while queue.len > 0;
-    (q_rest, fid) = queue.pop() else #empty -> (queue, -1);
+    (q_rest, fid) = queue.pop() else #empty -> (empty_ids, -1);
     r0: [int] = if fid >= 0 && fid < src.funcs.len {
       [(src.funcs[fid] else #outOfBounds -> empty_f).body]
     } else { empty_ids };
@@ -96,7 +96,7 @@ local expand_transitive_direct_callees(src: ZirModule, funcs0: IntIntMap, queue0
       initial .fq = q_rest;
       initial rstack = r0;
       while rstack.len > 0;
-      (r_rest, rid) = rstack.pop() else #empty -> (rstack, -1);
+      (r_rest, rid) = rstack.pop() else #empty -> (empty_ids, -1);
       reg = if rid >= 0 && rid < src.regions.len { src.regions[rid] else #outOfBounds -> empty_r } else {
         empty_r
       };
@@ -115,7 +115,7 @@ local expand_transitive_direct_callees(src: ZirModule, funcs0: IntIntMap, queue0
             },
             other -> {
               kids = for_each_child_region(src, other);
-              rs1' = rs1.concat(kids);
+              rs1' = concat_ints(rs1, kids);
             },
           };
         };

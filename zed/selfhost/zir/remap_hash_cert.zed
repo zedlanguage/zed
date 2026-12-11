@@ -28,13 +28,30 @@ import zir.remap.{
 /// Canonical certificate domain tag string matching `CERT_HASH_DOMAIN_TAG`.
 local CERT_HASH_DOMAIN_TAG = "zed.zir.injectivity_cert.v1";
 
-/// Computes a canonical, interning-order-independent `#cert` digest for `root`.
+/// Computes a canonical, interning-order-independent `#cert` digest for [root].
+///
+/// ## Params
+/// - [root]: Root [ZirInjectivityCert] to hash.
+/// - [interner]: Interner resolving symbol spellings into α-invariant strings.
+///
+/// ## Returns
+/// Finalized BLAKE3 `Digest`.
 hash_cert_canonical(root: ZirInjectivityCert, interner: StringInterner) -> Digest {
   h0 = hasher_new(#cert).write_str(CERT_HASH_DOMAIN_TAG);
   hash_cert_iter(h0, root, interner, false).finish
 }
 
-/// Iteratively hashes `root` and all nested `sub_witnesses` in preorder into `h`.
+/// Iteratively hashes [root] and all nested `sub_witnesses` in preorder into [h].
+///
+/// ## Params
+/// - [h]: Active `Hasher`.
+/// - [root]: Root [ZirInjectivityCert].
+/// - [interner]: Interner resolving symbol spellings.
+/// - [include_embedded_digest]: `true` to mix `cert.digest` (module α-hash mode), `false` for cert-digest
+///   computation.
+///
+/// ## Returns
+/// Updated `Hasher`.
 hash_cert_iter(
   h: Hasher,
   root: ZirInjectivityCert,
@@ -65,7 +82,13 @@ hash_cert_iter(
   }
 }
 
-/// Maps `ZirEdgeInvertibility` to its canonical hash tag byte (`1..=4`).
+/// Maps [inv] to its canonical hash tag byte (`1..=4`).
+///
+/// ## Params
+/// - [inv]: [ZirEdgeInvertibility] tier.
+///
+/// ## Returns
+/// Canonical byte tag in `1..=4`.
 local invertibility_tag(inv: ZirEdgeInvertibility) -> int = match inv {
   #bijective -> 1,
   #injective -> 2,
@@ -73,7 +96,13 @@ local invertibility_tag(inv: ZirEdgeInvertibility) -> int = match inv {
   #backlinked -> 4,
 };
 
-/// Maps `ZirProofGrade` to its canonical hash tag byte (`1..=7`).
+/// Maps [g] to its canonical hash tag byte (`1..=7`).
+///
+/// ## Params
+/// - [g]: [ZirProofGrade] tier.
+///
+/// ## Returns
+/// Canonical byte tag in `1..=7`.
 local grade_tag(g: ZirProofGrade) -> int = match g {
   #axiom -> 1,
   #checkedExhaustive -> 2,

@@ -88,7 +88,7 @@ read_remaps(r: BinReader, syms: [SymId], m: ZirModule) -> (BinReader, ZirModule)
       initial cur = r1;
       initial remaps = m.remaps;
       initial err: #none | #some(CodecError) = #none;
-      while i < count && match err { #none -> true, _ -> false };
+      while i < count && match err { #none -> true, #some(_) -> false };
       match read_one_remap(cur, syms) {
         #err(e) -> {
           err' = #some(e);
@@ -251,7 +251,7 @@ read_cert_iter(r: BinReader, syms: [SymId]) -> (BinReader, ZirInjectivityCert) |
     initial pending = 1;
     initial result: #none | #some(ZirInjectivityCert) = #none;
     initial err: #none | #some(CodecError) = #none;
-    while match result { #none -> true, _ -> false } && match err { #none -> true, _ -> false };
+    while match result { #none -> true, #some(_) -> false } && match err { #none -> true, #some(_) -> false };
     match read_cert_header(cur_r, syms, pending) {
       #err(e) -> {
         err' = #some(e);
@@ -267,8 +267,8 @@ read_cert_iter(r: BinReader, syms: [SymId]) -> (BinReader, ZirInjectivityCert) |
           initial inner_err: #none | #some(CodecError) = #none;
           initial push_child = false;
           while !push_child
-            && match done_res { #none -> true, _ -> false }
-            && match inner_err { #none -> true, _ -> false };
+            && match done_res { #none -> true, #some(_) -> false }
+            && match inner_err { #none -> true, #some(_) -> false };
           if cf.remaining > 0 {
             if ps.len >= max_type_depth() {
               inner_err' = #some(#typeTooDeep(r1.pos, max_type_depth()));
@@ -279,7 +279,8 @@ read_cert_iter(r: BinReader, syms: [SymId]) -> (BinReader, ZirInjectivityCert) |
           } else if ps.len == 0 {
             done_res' = #some(cf.cert);
           } else {
-            (rest, par) = ps.pop() else #empty -> (ps, empty_cert_frame());
+            empty_cf: [CertFrame] = [];
+            (rest, par) = ps.pop() else #empty -> (empty_cf, empty_cert_frame());
             ps' = rest;
             next_c = par.cert with { sub_witnesses = par.cert.sub_witnesses.push(cf.cert) };
             cf' = CertFrame(cert: next_c, remaining: par.remaining - 1);
@@ -437,7 +438,7 @@ local read_perm_detail(r: BinReader) -> (BinReader, ZirWitnessDetail)
       initial cur = r1;
       initial xs: [int] = [];
       initial err: #none | #some(CodecError) = #none;
-      while i < len && match err { #none -> true, _ -> false };
+      while i < len && match err { #none -> true, #some(_) -> false };
       match bin_reader_read_u32(cur) {
         #err(e) -> {
           err' = #some(e);

@@ -412,7 +412,7 @@ local read_fused_stage_kind(r: BinReader) -> #ok((BinReader, StreamStageKind))
         initial cur_r = r2;
         initial acc: [FusedChainStep] = [];
         initial err: #none | #some(CodecError) = #none;
-        while i < count && match err { #none -> true, _ -> false };
+        while i < count && match err { #none -> true, #some(_) -> false };
         match read_fused_step(cur_r) {
           #err(e) -> {
             err' = #some(e);

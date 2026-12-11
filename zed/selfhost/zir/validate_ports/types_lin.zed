@@ -26,7 +26,7 @@ import zir.validate_ports.types.{
   port_err,
 };
 
-import zir.arr.{get_int};
+import zir.arr.{concat_ints, get_int};
 
 import zir.ir_ids.{NodeId, RegionId, ValueId};
 
@@ -134,7 +134,7 @@ lin_ctx_consume_all(c: LinCtx, consumed: TokenSet, toks: TokenSet, reason: Utf8S
     res = loop i {
       initial cur = big;
       initial err: #none | #some(ZirError) = #none;
-      while i < ks.len && match err { #none -> true, _ -> false };
+      while i < ks.len && match err { #none -> true, #some(_) -> false };
       k = get_int(ks, i, 0);
       tok = linear_token_from_key(k);
       match lin_ctx_consume(c, cur, tok, linear_token_error_val(tok), reason) {
@@ -259,13 +259,13 @@ child_used_owned(c: LinCtx, s: TokenSummary, include_ret: bool, fwd: [ValueId], 
   match u1_res {
     #err(e) -> #err(e),
     #ok(used0) -> {
-      pidxs = if include_ret { s.consumed_param_indices.concat(s.returned_param_indices) } else {
+      pidxs = if include_ret { concat_ints(s.consumed_param_indices, s.returned_param_indices) } else {
         s.consumed_param_indices
       };
       res = loop i {
         initial used = used0;
         initial err: #none | #some(ZirError) = #none;
-        while i < pidxs.len && match err { #none -> true, _ -> false };
+        while i < pidxs.len && match err { #none -> true, #some(_) -> false };
         pidx = get_int(pidxs, i, -1);
         k = pidx - off;
         if k >= 0 && k < fwd.len {
@@ -311,7 +311,7 @@ child_used_poly_owned(
   (used0, pv0) = if include_ret {
     lin_ctx_consume_poly_all(c, s.consumed_outer, s.returned_outer, poly_viols, MSG_ALIAS_CHILD)
   } else { (s.consumed_outer, poly_viols) };
-  pidxs = if include_ret { s.consumed_param_indices.concat(s.returned_param_indices) } else {
+  pidxs = if include_ret { concat_ints(s.consumed_param_indices, s.returned_param_indices) } else {
     s.consumed_param_indices
   };
   loop i {

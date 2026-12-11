@@ -2,6 +2,8 @@
 //! persistent `MapSet`/`MapRemove`/`SetInsert`/`SetRemove` chains (`zed/selfhost/kernel/pmap.zed`).
 //!
 //! Mirrors `crates/zed-kernel/src/pmap.rs` 1-to-1 with `ValId` handles in `ValArena`.
+//!
+//! Mirrors: crates/zed-kernel/src/pmap.rs
 
 import kernel.value_ord_traits.{val_cmp};
 
@@ -28,12 +30,22 @@ struct PMapNode { key: ValId, val: ValId, left: int, right: int, height: int, si
 /// Flat arena of immutable path-copied AVL nodes indexed by zero-based `int` handles.
 ///
 /// Mirrors `crates/zed-kernel/src/pmap.rs::PMapArena`.
+///
+/// ## Fields
+/// - [nodes]: Array of [PMapNode] field.
 struct PMapArena { nodes: [PMapNode] }
 
 /// Ancestor step recorded during AVL descent for bottom-up path rebuilding.
+///
+/// ## Fields
+/// - [id]: `int` field.
+/// - [went_left]: `bool` field.
 struct PMapStep { id: int, went_left: bool }
 
 /// Dummy fallback node for out-of-bounds guards.
+///
+/// ## Returns
+/// [PMapNode] result.
 pmap_dummy_node() -> PMapNode = PMapNode(
   key: ValId(raw: 0),
   val: ValId(raw: 0),
@@ -44,18 +56,52 @@ pmap_dummy_node() -> PMapNode = PMapNode(
 );
 
 /// Creates an empty [PMapArena].
+///
+/// ## Returns
+/// [PMapArena] result.
 pmap_arena_new() -> PMapArena = PMapArena(nodes: []);
 
 /// Reads the [PMapNode] at index [id].
+///
+/// ## Params
+/// - [arena]: [PMapArena].
+/// - [id]: `int`.
+///
+/// ## Returns
+/// [PMapNode] result.
 pmap_node(arena: PMapArena, id: int) -> PMapNode = arena.nodes[id] else #outOfBounds -> pmap_dummy_node();
 
 /// Returns the AVL height of subtree [id] (`0` for `PMAP_EMPTY`).
+///
+/// ## Params
+/// - [arena]: [PMapArena].
+/// - [id]: `int`.
+///
+/// ## Returns
+/// `int` result.
 pmap_height(arena: PMapArena, id: int) -> int = if id == PMAP_EMPTY then 0 else pmap_node(arena, id).height;
 
 /// Returns the entry cardinality of subtree [id] in `O(1)` time.
+///
+/// ## Params
+/// - [arena]: [PMapArena].
+/// - [id]: `int`.
+///
+/// ## Returns
+/// `int` result.
 pmap_len(arena: PMapArena, id: int) -> int = if id == PMAP_EMPTY then 0 else pmap_node(arena, id).size;
 
 /// Allocates a new immutable [PMapNode] and returns `(updated_arena, node_id)`.
+///
+/// ## Params
+/// - [arena]: [PMapArena].
+/// - [key]: [ValId].
+/// - [val]: [ValId].
+/// - [left]: `int`.
+/// - [right]: `int`.
+///
+/// ## Returns
+/// `(PMapArena, int)` result.
 pmap_alloc(arena: PMapArena, key: ValId, val: ValId, left: int, right: int) -> (PMapArena, int) {
   hl = pmap_height(arena, left);
   hr = pmap_height(arena, right);
@@ -67,6 +113,16 @@ pmap_alloc(arena: PMapArena, key: ValId, val: ValId, left: int, right: int) -> (
 }
 
 /// Balances `(key, val, left, right)` with single or double AVL rotations (`|hl - hr| <= 2`).
+///
+/// ## Params
+/// - [arena]: [PMapArena].
+/// - [key]: [ValId].
+/// - [val]: [ValId].
+/// - [left]: `int`.
+/// - [right]: `int`.
+///
+/// ## Returns
+/// `(PMapArena, int)` result.
 pmap_balance(arena: PMapArena, key: ValId, val: ValId, left: int, right: int) -> (PMapArena, int) {
   bf = pmap_height(arena, left) - pmap_height(arena, right);
   if bf > 1 {
@@ -95,6 +151,14 @@ pmap_balance(arena: PMapArena, key: ValId, val: ValId, left: int, right: int) ->
 }
 
 /// Rebuilds and rebalances an AVL spine bottom-up from [cur] along [path].
+///
+/// ## Params
+/// - [arena]: [PMapArena].
+/// - [cur]: `int`.
+/// - [path]: Array of [PMapStep].
+///
+/// ## Returns
+/// `(PMapArena, int)` result.
 pmap_rebuild_path(arena: PMapArena, cur: int, path: [PMapStep]) -> (PMapArena, int) {
   empty_s: [PMapStep] = [];
   st = loop {
@@ -117,6 +181,16 @@ pmap_rebuild_path(arena: PMapArena, cur: int, path: [PMapStep]) -> (PMapArena, i
 /// Persistent `O(log n)` insert/update returning `(updated_arena, new_root)`.
 ///
 /// Mirrors `pmap.rs::PMapArena::insert`.
+///
+/// ## Params
+/// - [arena]: [PMapArena].
+/// - [va]: [ValArena].
+/// - [root]: `int`.
+/// - [key]: [ValId].
+/// - [val]: [ValId].
+///
+/// ## Returns
+/// `(PMapArena, int)` result.
 pmap_insert(arena: PMapArena, va: ValArena, root: int, key: ValId, val: ValId) -> (PMapArena, int) {
   walk = loop {
     initial .cur = root;
@@ -146,6 +220,13 @@ pmap_insert(arena: PMapArena, va: ValArena, root: int, key: ValId, val: ValId) -
 }
 
 /// Removes the minimum entry from non-empty subtree [root], returning `(arena, key, val, new_root)`.
+///
+/// ## Params
+/// - [arena]: [PMapArena].
+/// - [root]: `int`.
+///
+/// ## Returns
+/// `(PMapArena, ValId, ValId, int)` result.
 pmap_pop_min(arena: PMapArena, root: int) -> (PMapArena, ValId, ValId, int) {
   walk = loop {
     initial .cur = root;
@@ -162,6 +243,15 @@ pmap_pop_min(arena: PMapArena, root: int) -> (PMapArena, ValId, ValId, int) {
 /// Persistent `O(log n)` removal returning `(updated_arena, new_root)`.
 ///
 /// Mirrors `pmap.rs::PMapArena::remove`.
+///
+/// ## Params
+/// - [arena]: [PMapArena].
+/// - [va]: [ValArena].
+/// - [root]: `int`.
+/// - [key]: [ValId].
+///
+/// ## Returns
+/// `(PMapArena, int)` result.
 pmap_remove(arena: PMapArena, va: ValArena, root: int, key: ValId) -> (PMapArena, int) {
   walk = loop {
     initial .cur = root;
@@ -192,9 +282,18 @@ pmap_remove(arena: PMapArena, va: ValArena, root: int, key: ValId) -> (PMapArena
   }
 }
 
-/// Iterative `O(log n)` lookup returning mapped [ValId] or `#none`.
+/// Iterative `O(log n)` lookup returning mapped [ValId] or [#none].
 ///
 /// Mirrors `pmap.rs::PMapArena::get`.
+///
+/// ## Params
+/// - [arena]: [PMapArena].
+/// - [va]: [ValArena].
+/// - [root]: `int`.
+/// - [key]: [ValId].
+///
+/// ## Returns
+/// [ValId], or [#none] when absent.
 pmap_get(arena: PMapArena, va: ValArena, root: int, key: ValId) -> ValId | #none = loop {
   initial cur = root;
   initial .found: ValId | #none = #none;
@@ -211,6 +310,15 @@ pmap_get(arena: PMapArena, va: ValArena, root: int, key: ValId) -> ValId | #none
 }.found;
 
 /// Returns `true` when [key] is present in persistent map [root].
+///
+/// ## Params
+/// - [arena]: [PMapArena].
+/// - [va]: [ValArena].
+/// - [root]: `int`.
+/// - [key]: [ValId].
+///
+/// ## Returns
+/// `bool` result.
 pmap_contains_key(arena: PMapArena, va: ValArena, root: int, key: ValId) -> bool = match pmap_get(
   arena,
   va,
@@ -221,9 +329,18 @@ pmap_contains_key(arena: PMapArena, va: ValArena, root: int, key: ValId) -> bool
   _ -> true,
 };
 
-/// Iterative `O(log n)` 0-based rank of [key] in sorted key order, or `#none` if absent.
+/// Iterative `O(log n)` 0-based rank of [key] in sorted key order, or [#none] if absent.
 ///
 /// Mirrors `pmap.rs::PMapArena::rank_of`.
+///
+/// ## Params
+/// - [arena]: [PMapArena].
+/// - [va]: [ValArena].
+/// - [root]: `int`.
+/// - [key]: [ValId].
+///
+/// ## Returns
+/// `int`, or [#none] when absent.
 pmap_rank_of(arena: PMapArena, va: ValArena, root: int, key: ValId) -> int | #none = loop {
   initial cur = root;
   initial rank = 0;
@@ -241,7 +358,7 @@ pmap_rank_of(arena: PMapArena, va: ValArena, root: int, key: ValId) -> int | #no
   };
 }.found;
 
-/// Iterative `O(log n)` minimum entry of [root], or `#none` if empty.
+/// Iterative `O(log n)` minimum entry of [root], or [#none] if empty.
 pmap_first(arena: PMapArena, root: int) -> FamilyEntry | #none = if root == PMAP_EMPTY { #none } else {
   cur = loop {
     initial .c = root;
@@ -252,7 +369,7 @@ pmap_first(arena: PMapArena, root: int) -> FamilyEntry | #none = if root == PMAP
   FamilyEntry(key: n.key, val: n.val)
 };
 
-/// Iterative `O(log n)` maximum entry of [root], or `#none` if empty.
+/// Iterative `O(log n)` maximum entry of [root], or [#none] if empty.
 pmap_last(arena: PMapArena, root: int) -> FamilyEntry | #none = if root == PMAP_EMPTY { #none } else {
   cur = loop {
     initial .c = root;
@@ -264,6 +381,10 @@ pmap_last(arena: PMapArena, root: int) -> FamilyEntry | #none = if root == PMAP_
 };
 
 /// Iterative build task for `O(n)` balanced tree construction from sorted entries.
+///
+/// ## Variants
+/// - [#split]: Carries `int, int`.
+/// - [#join]: Carries `int`.
 type PMapBuildTask = #split(int, int) | #join(int);
 
 /// Builds a balanced persistent AVL tree from strictly ascending [items] in `O(n)` iterative time.

@@ -3,6 +3,8 @@
 //!
 //! Mirrors `crates/zed-kernel/src/eval_fuel.rs` 1-to-1 with `O(1)` tail-call frame reuse and exact native
 //! JIT/AOT step parity (`design/03-04 §4.5`).
+//!
+//! Mirrors: crates/zed-kernel/src/eval_fuel.rs
 
 import intern.interner.{SymId};
 
@@ -25,12 +27,24 @@ import kernel.term.{TermArena, term_get};
 import kernel.value_types.{RecordEntry, TermId, ValId, val_get, val_is_atom};
 
 /// Result of checking per-function/SCC `@fuel(n)` on closure entry (`eval_fuel.rs::FuelCallAction`).
+///
+/// ## Variants
+/// - [#proceed]: Carries `tag: int`.
+/// - [#pushBoundary]: Carries `frame: Frame`.
+/// - [#exhausted]: Carries `val: ValId`.
 type FuelCallAction = #proceed(tag: int) | #pushBoundary(frame: Frame) | #exhausted(val: ValId);
 
 /// Monomorphic optional `current_scc` token for `swap_fuel_scc`.
+///
+/// ## Fields
+/// - [valid]: `bool` field.
+/// - [scc_id]: `int` field.
 struct OptScc { valid: bool, scc_id: int }
 
 /// Dummy [ActiveFuelScope] for total array fallback paths.
+///
+/// ## Returns
+/// [ActiveFuelScope] result.
 dummy_fuel_scope() -> ActiveFuelScope = ActiveFuelScope(
   scc_id: -1,
   rem: 0,
@@ -39,6 +53,9 @@ dummy_fuel_scope() -> ActiveFuelScope = ActiveFuelScope(
 );
 
 /// Dummy [FuncFuelEntry] for total map fallback paths.
+///
+/// ## Returns
+/// [FuncFuelEntry] result.
 local dummy_fuel_entry() -> FuncFuelEntry = FuncFuelEntry(scc_id: -1, limit: 0, exhaust_atom: SymId(raw: 0));
 
 /// Returns `true` when [tid] is a self-application `v(v)` (`is_self_app`).
@@ -72,7 +89,13 @@ local is_z_plumbing_body(arena: TermArena, body: TermId) -> bool = match term_ge
   _ -> false,
 };
 
-/// Returns `true` when [frames] reaches `#restoreEnv` with only `#restoreBind` above it.
+/// Returns `true` when [frames] reaches [#restoreEnv] with only [#restoreBind] above it.
+///
+/// ## Params
+/// - [frames]: Array of [Frame].
+///
+/// ## Returns
+/// `bool` result.
 tail_reaches_restore_env(frames: [Frame]) -> bool = loop i {
   initial .done = false;
   initial .hit = false;
@@ -124,10 +147,25 @@ local is_loop_backedge(frames: [Frame], step_body: TermId) -> bool {
 }
 
 /// Updates `scopes[idx] = sc` in place without an `RC=2` fallback alias.
+///
+/// ## Params
+/// - [scopes]: Array of [ActiveFuelScope].
+/// - [idx]: `int`.
+/// - [sc]: [ActiveFuelScope].
+///
+/// ## Returns
+/// Array of [ActiveFuelScope] values.
 set_fuel_scope(scopes: [ActiveFuelScope], idx: int, sc: ActiveFuelScope) -> [ActiveFuelScope] = if idx >= 0
   && idx < scopes.len { scopes.set(idx, sc) else #outOfBounds -> [] } else { scopes };
 
 /// Exits one [FuelBoundary] on [s] (`exit_fuel_boundary`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [boundary]: [FuelBoundary].
+///
+/// ## Returns
+/// [EvalSession] result.
 session_exit_fuel_boundary(s: EvalSession, boundary: FuelBoundary) -> EvalSession = if !s.func_fuel.active {
   s
 } else {
@@ -167,6 +205,13 @@ local unwind_single_frame(s: EvalSession, frame: Frame) -> EvalSession = match f
 };
 
 /// Unwinds all remaining frames on the stack when exiting `eval_term_internal` (`unwind_all_eval_frames`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [frames]: Array of [Frame].
+///
+/// ## Returns
+/// [EvalSession] result.
 session_unwind_all_eval_frames(s: EvalSession, frames: [Frame]) -> EvalSession {
   empty_f: [Frame] = [];
   loop {
@@ -180,6 +225,14 @@ session_unwind_all_eval_frames(s: EvalSession, frames: [Frame]) -> EvalSession {
 }
 
 /// Unwinds [frames] back to the enclosing activation boundary for [target_scc].
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [frames]: Array of [Frame].
+/// - [target_scc]: `int`.
+///
+/// ## Returns
+/// `(EvalSession, [Frame])` result.
 unwind_current_scc_activation(s: EvalSession, frames: [Frame], target_scc: int) -> (EvalSession, [Frame]) {
   empty_f: [Frame] = [];
   st = loop {
@@ -318,6 +371,15 @@ local build_callee_env(captures: [RecordEntry], params: [SymId], args: [ValId]) 
 
 /// Invokes [callee] on [args] directly on the trampoline with `@memoized`, `@fuel(n)`, and `O(1)` tail-call
 /// reuse (`invoke_closure_with_fuel`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [callee]: [ValId].
+/// - [args]: Array of [ValId].
+/// - [frames]: Array of [Frame].
+///
+/// ## Returns
+/// [FrameStepRes] result.
 invoke_closure_with_fuel(
   s: EvalSession,
   callee: ValId,

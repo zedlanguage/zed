@@ -25,7 +25,7 @@ import zir.validate_ports.types_lin.{
   lin_ctx_consume_poly_all,
 };
 
-import zir.arr.{get_bool, get_int};
+import zir.arr.{concat_ints, get_bool, get_int};
 
 import zir.ir_ids.{ValueId};
 
@@ -135,7 +135,7 @@ local absorb_dag_chunks(c: LinCtx, st: LinState, plan: DagSchedulePlan, outer: [
     initial inter_fixed = token_set_empty();
     initial inter_poly = token_set_empty();
     initial err: #none | #some(ZirError) = #none;
-    while ci < plan.chunks.len && match err { #none -> true, _ -> false };
+    while ci < plan.chunks.len && match err { #none -> true, #some(_) -> false };
     meta = plan.chunks[ci] else #outOfBounds -> empty_chunk_meta();
     (sub, cur1) = lin_take_sum(cur, meta.region);
     match collect_dag_chunk_fixed(c, plan, meta, sub.fixed, outer, inter_fixed) {
@@ -194,7 +194,7 @@ local check_dag_output_sources(
     initial inter_fixed = inter_fixed0;
     initial inter_poly = inter_poly0;
     initial err: #none | #some(ZirError) = #none;
-    while oi < plan.output_sources.len && match err { #none -> true, _ -> false };
+    while oi < plan.output_sources.len && match err { #none -> true, #some(_) -> false };
     src = plan.output_sources[oi] else #outOfBounds -> DagOutputSource(chunk_idx: -1, result_idx: -1);
     (chunk, ridx) = (src.chunk_idx, src.result_idx);
     v = dag_chunk_result_val(c.m, plan, chunk, ridx);
@@ -249,12 +249,12 @@ local collect_dag_chunk_fixed(
 ) {
   #err(e) -> #err(e),
   #ok(used0) -> {
-    pidxs = sub.consumed_param_indices.concat(sub.returned_param_indices);
+    pidxs = concat_ints(sub.consumed_param_indices, sub.returned_param_indices);
     (used_f, inter_f, first_err) = loop i {
       initial used = used0;
       initial inter = inter0;
       initial err: #none | #some(ZirError) = #none;
-      while i < pidxs.len && match err { #none -> true, _ -> false };
+      while i < pidxs.len && match err { #none -> true, #some(_) -> false };
       pidx = get_int(pidxs, i, -1);
       // A missing source maps to outer slot `-1`, which resolves to no value and is skipped.
       src: DagInputSource = if pidx >= 0 {
@@ -318,7 +318,7 @@ local collect_dag_chunk_poly(
   pv0: PolyViolTable,
 ) -> (TokenSet, TokenSet, PolyViolTable) {
   (used0, pv1) = lin_ctx_consume_poly_all(c, sub.consumed_outer, sub.returned_outer, pv0, MSG_ALIAS_CHILD);
-  pidxs = sub.consumed_param_indices.concat(sub.returned_param_indices);
+  pidxs = concat_ints(sub.consumed_param_indices, sub.returned_param_indices);
   loop i {
     initial used = used0;
     initial inter = inter0;

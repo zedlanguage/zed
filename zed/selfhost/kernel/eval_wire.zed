@@ -3,6 +3,8 @@
 //!
 //! Mirrors `crates/zed-kernel/src/lib.rs` (`eval`, `eval_with_ports`, `eval_with_interner`,
 //! `eval_with_ports_and_interner`, `eval_with_provenance`) 1-to-1.
+//!
+//! Mirrors: crates/zed-kernel/src/lib.rs
 
 import hash.digest.{Digest};
 
@@ -61,9 +63,16 @@ import kernel.term.{TermArena};
 import kernel.value_types.{TermId, ValArena, ValId};
 
 /// Result of [kernel_eval_with_provenance], carrying the session, materialized value, and [LineageMap].
+///
+/// ## Variants
+/// - [#ok]: Carries `s: EvalSession, val: ValId, lineage: LineageMap`.
+/// - [#err]: Carries `err: KernelError`.
 type EvalProvRes = #ok(s: EvalSession, val: ValId, lineage: LineageMap) | #err(err: KernelError);
 
 /// Constructs the full 109-primitive [EvalHooks] record wiring all Half-1 and Half-2 kernel modules.
+///
+/// ## Returns
+/// [EvalHooks] result.
 eval_hooks_full() -> EvalHooks = EvalHooks(
   eval_term_internal:,
   demand_lookup:,
@@ -88,6 +97,13 @@ eval_hooks_full() -> EvalHooks = EvalHooks(
 );
 
 /// Evaluates [root] under [s] with full 109-primitive hooks and materializes finite lazy values.
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [root]: [TermId].
+///
+/// ## Returns
+/// [EvalValRes] result.
 eval_session_eval(s: EvalSession, root: TermId) -> EvalValRes = eval_session_eval_with_hooks(
   s,
   eval_hooks_full(),
@@ -95,6 +111,13 @@ eval_session_eval(s: EvalSession, root: TermId) -> EvalValRes = eval_session_eva
 );
 
 /// Evaluates [root] under [s] with full 109-primitive hooks without forcing top-level lazy families.
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [root]: [TermId].
+///
+/// ## Returns
+/// [EvalValRes] result.
 eval_session_eval_raw(s: EvalSession, root: TermId) -> EvalValRes = eval_session_eval_raw_with_hooks(
   s,
   eval_hooks_full(),
@@ -102,6 +125,16 @@ eval_session_eval_raw(s: EvalSession, root: TermId) -> EvalValRes = eval_session
 );
 
 /// Evaluates [root] over [arena] with an empty [MemoryPorts] host and default [EvalConfig] (`lib.rs::eval`).
+///
+/// ## Params
+/// - [arena]: [TermArena].
+/// - [vals]: [ValArena].
+/// - [root]: [TermId].
+/// - [env]: `Map(int, ValId)`.
+/// - [atoms]: [BuiltinAtoms].
+///
+/// ## Returns
+/// [EvalValRes] result.
 kernel_eval(
   arena: TermArena,
   vals: ValArena,
@@ -119,6 +152,18 @@ kernel_eval(
 );
 
 /// Evaluates [root] over [arena] with explicit [ports] and [config] (`lib.rs::eval_with_ports`).
+///
+/// ## Params
+/// - [arena]: [TermArena].
+/// - [vals]: [ValArena].
+/// - [root]: [TermId].
+/// - [env]: `Map(int, ValId)`.
+/// - [ports]: [MemoryPorts].
+/// - [atoms]: [BuiltinAtoms].
+/// - [config]: [EvalConfig].
+///
+/// ## Returns
+/// [EvalValRes] result.
 kernel_eval_with_ports(
   arena: TermArena,
   vals: ValArena,
@@ -130,6 +175,17 @@ kernel_eval_with_ports(
 ) -> EvalValRes = eval_session_eval(eval_session_new(arena, vals, env, ports, atoms, config), root);
 
 /// Evaluates [root] over [arena] with canonical UTF-8 [interner] resolution (`lib.rs::eval_with_interner`).
+///
+/// ## Params
+/// - [arena]: [TermArena].
+/// - [vals]: [ValArena].
+/// - [root]: [TermId].
+/// - [env]: `Map(int, ValId)`.
+/// - [atoms]: [BuiltinAtoms].
+/// - [interner]: `StringInterner`.
+///
+/// ## Returns
+/// [EvalValRes] result.
 kernel_eval_with_interner(
   arena: TermArena,
   vals: ValArena,
@@ -149,6 +205,19 @@ kernel_eval_with_interner(
 );
 
 /// Evaluates [root] with explicit [ports], [config], and [interner] (`lib.rs::eval_with_ports_and_interner`).
+///
+/// ## Params
+/// - [arena]: [TermArena].
+/// - [vals]: [ValArena].
+/// - [root]: [TermId].
+/// - [env]: `Map(int, ValId)`.
+/// - [ports]: [MemoryPorts].
+/// - [atoms]: [BuiltinAtoms].
+/// - [config]: [EvalConfig].
+/// - [interner]: `StringInterner`.
+///
+/// ## Returns
+/// [EvalValRes] result.
 kernel_eval_with_ports_and_interner(
   arena: TermArena,
   vals: ValArena,
@@ -164,6 +233,19 @@ kernel_eval_with_ports_and_interner(
 );
 
 /// Evaluates [root] with provenance tracking anchored at [root_addr] (`lib.rs::eval_with_provenance`).
+///
+/// ## Params
+/// - [arena]: [TermArena].
+/// - [vals]: [ValArena].
+/// - [root]: [TermId].
+/// - [env]: `Map(int, ValId)`.
+/// - [ports]: [MemoryPorts].
+/// - [atoms]: [BuiltinAtoms].
+/// - [config]: [EvalConfig].
+/// - [root_addr]: `Digest`.
+///
+/// ## Returns
+/// [EvalProvRes] result.
 kernel_eval_with_provenance(
   arena: TermArena,
   vals: ValArena,

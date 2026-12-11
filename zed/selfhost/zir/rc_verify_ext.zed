@@ -51,7 +51,8 @@ type ExtResult = #ok(VerifyExt) | #err(RcPlanError);
 local push_under(mp: Map(int, [ValueId]), k: int, v: ValueId) -> Map(int, [ValueId]) {
   empty_v: [ValueId] = [];
   cur = match mp.get(k) { #notFound -> empty_v, xs -> xs };
-  mp.set(k, cur.push(v))
+  cleared = mp.set(k, empty_v);
+  cleared.set(k, cur.push(v))
 }
 
 /// Marks [v] dead on entry to every handler of [arms] and to [default_arm].

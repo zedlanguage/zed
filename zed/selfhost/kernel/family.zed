@@ -3,6 +3,8 @@
 //!
 //! Mirrors `crates/zed-kernel/src/family.rs` 1-to-1 and synchronizes `FamilyId` slots directly with Half 1's
 //! `CollStore` (`PMap`, `PVec`, `PBytes`) so zero conversion or duplication occurs across the core/eval seam.
+//!
+//! Mirrors: crates/zed-kernel/src/family.rs
 
 import intern.interner.{SymId};
 
@@ -38,42 +40,98 @@ import kernel.value_types.{
 };
 
 /// Evaluation schedule for definedness `fix` regions (`fix.rs::FixSchedule`).
+///
+/// ## Variants
+/// - [#pull]: Unit variant `#pull`.
+/// - [#rounds]: Unit variant `#rounds`.
+/// - [#chaotic]: Carries `seed: int`.
 type FixSchedule = #pull | #rounds | #chaotic(seed: int);
 
 /// Memoized decision for one key of a lazy `Discard` node (`family.rs::DiscardDecision`).
+///
+/// ## Variants
+/// - [#drop]: Unit variant `#drop`.
+/// - [#keep]: Carries `val: ValId`.
+/// - [#boundary]: Carries `val: ValId`.
 type DiscardDecision = #drop | #keep(val: ValId) | #boundary(val: ValId);
 
 /// Termination state of a lazy `Gen` node (`family.rs::GenEnd`).
+///
+/// ## Variants
+/// - [#stopped]: Unit variant `#stopped`.
+/// - [#atom]: Carries `val: ValId`.
 type GenEnd = #stopped | #atom(val: ValId);
 
 /// Monomorphic optional [GenEnd].
+///
+/// ## Fields
+/// - [valid]: `bool` field.
+/// - [end]: [GenEnd] field.
 struct OptGenEnd { valid: bool, end: GenEnd }
 
 /// Constructs an absent [OptGenEnd].
+///
+/// ## Returns
+/// [OptGenEnd] result.
 opt_gen_end_none() -> OptGenEnd = OptGenEnd(valid: false, end: #stopped);
 
 /// Constructs a present [OptGenEnd].
+///
+/// ## Params
+/// - [end]: [GenEnd].
+///
+/// ## Returns
+/// [OptGenEnd] result.
 opt_gen_end_some(end: GenEnd) -> OptGenEnd = OptGenEnd(valid: true, end:);
 
 /// Monomorphic optional materialized `[FamilyEntry]` map.
+///
+/// ## Fields
+/// - [valid]: `bool` field.
+/// - [entries]: Array of [FamilyEntry] field.
 struct OptFamMap { valid: bool, entries: [FamilyEntry] }
 
 /// Constructs an absent [OptFamMap].
+///
+/// ## Returns
+/// [OptFamMap] result.
 opt_fam_map_none() -> OptFamMap = OptFamMap(valid: false, entries: []);
 
 /// Constructs a present [OptFamMap].
+///
+/// ## Params
+/// - [entries]: Array of [FamilyEntry].
+///
+/// ## Returns
+/// [OptFamMap] result.
 opt_fam_map_some(entries: [FamilyEntry]) -> OptFamMap = OptFamMap(valid: true, entries:);
 
 /// Monomorphic optional [FamilyId].
+///
+/// ## Fields
+/// - [valid]: `bool` field.
+/// - [fid]: [FamilyId] field.
 struct OptFamilyId { valid: bool, fid: FamilyId }
 
 /// Constructs an absent [OptFamilyId].
+///
+/// ## Returns
+/// [OptFamilyId] result.
 opt_family_id_none() -> OptFamilyId = OptFamilyId(valid: false, fid: FamilyId(raw: 0));
 
 /// Constructs a present [OptFamilyId].
+///
+/// ## Params
+/// - [fid]: [FamilyId].
+///
+/// ## Returns
+/// [OptFamilyId] result.
 opt_family_id_some(fid: FamilyId) -> OptFamilyId = OptFamilyId(valid: true, fid:);
 
 /// Compact index handle into `StreamCursor.nodes` (`family_stream.rs::CursorId`).
+///
+/// ## Fields
+/// - [raw]: `int` field.
 struct CursorId { raw: int }
 
 /// Iterative stream cursor node (`family_stream.rs::CursorNode`).
@@ -321,7 +379,7 @@ family_ensure_id(store: CollStore, fa: FamilyArena, vid: ValId) -> (
   _ -> (store, fa, opt_family_id_none()),
 };
 
-/// Returns `true` if misses on [fid] should report `#outOfBounds` rather than `#notFound`
+/// Returns `true` if misses on [fid] should report [#outOfBounds] rather than [#notFound]
 /// (`FamilyArena::is_interval_domain`).
 family_is_interval_domain(store: CollStore, fa: FamilyArena, fid: FamilyId) -> bool {
   st = loop {
@@ -417,7 +475,7 @@ family_origin_keypath(fa: FamilyArena, fid: FamilyId) -> [ValId] {
   fa.origin_keypaths.get(fid.raw) else #notFound -> empty_v
 }
 
-/// Returns `OptVal` cached for a `Drop` node, along with whether it was cached.
+/// Returns [OptVal] cached for a `Drop` node, along with whether it was cached.
 struct OptDropCache { hit: bool, first_kept: OptVal }
 
 /// Looks up the cached first-kept key for a `Drop` node.

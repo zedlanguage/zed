@@ -63,13 +63,13 @@ type_has_state(ty: ZirType) -> bool = match ty {
           stk' = rest.push(k).push(v);
         },
         (#tuple(elems) | #union(elems)) -> {
-          stk' = rest.concat(elems);
+          stk' = push_types(rest, elems);
         },
         #record(fields) -> {
           stk' = push_record_field_tys(rest, fields);
         },
         #func(params, results) -> {
-          stk' = rest.concat(params).concat(results);
+          stk' = push_types(push_types(rest, params), results);
         },
         _ -> {
           stk' = rest;
@@ -78,6 +78,20 @@ type_has_state(ty: ZirType) -> bool = match ty {
     }.hit
   },
 };
+
+/// Appends every type in [items] onto type worklist [stk] in-place (`RC=1`).
+///
+/// ## Params
+/// - [stk]: Active `ZirType` worklist.
+/// - [items]: Types to append.
+///
+/// ## Returns
+/// Extended `ZirType` worklist.
+local push_types(stk: [ZirType], items: [ZirType]) -> [ZirType] = loop i {
+  initial .out = stk;
+  while i < items.len;
+  out' = out.push(items[i] else #outOfBounds -> #unknown);
+}.out;
 
 /// Appends every field type in [fields] onto type worklist [stk].
 ///
@@ -119,7 +133,7 @@ is_state_value_ty(ty: ZirType) -> bool = match ty {
           stk' = rest;
         },
         #union(elems) -> {
-          stk' = rest.concat(elems);
+          stk' = push_types(rest, elems);
         },
         _ -> {
           stk' = rest;

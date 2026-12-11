@@ -2,6 +2,8 @@
 //! evaluation (`zed/selfhost/kernel/eval_group_lattice.zed`).
 //!
 //! Extracted from `crates/zed-kernel/src/eval_trampoline.rs` to keep every module under 500 LOC.
+//!
+//! Mirrors: crates/zed-kernel/src/eval_trampoline.rs
 
 import intern.interner.{SymId};
 
@@ -48,6 +50,14 @@ import kernel.value_types.{FamilyEntry, TermId, ValId, val_get, val_is_atom};
 import num.int.{int_from_zed};
 
 /// Materializes a family, range, tuple, or `PVec` into `[FamilyEntry]` for `Prim::Group`.
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [h]: [EvalHooks].
+/// - [val]: [ValId].
+///
+/// ## Returns
+/// [EvalBreakMapRes] result.
 local materialize_group_entries(s: EvalSession, h: EvalHooks, val: ValId) -> EvalBreakMapRes = match val_get(
   s.store.vals,
   val,
@@ -96,6 +106,15 @@ local materialize_group_entries(s: EvalSession, h: EvalHooks, val: ValId) -> Eva
 };
 
 /// Starts `Prim::Group` on the flat trampoline (`start_prim_group`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [h]: [EvalHooks].
+/// - [args]: Array of [ValId].
+/// - [frames]: Array of [Frame].
+///
+/// ## Returns
+/// [EvalBreakFrameRes] result.
 start_prim_group(
   s: EvalSession,
   h: EvalHooks,
@@ -152,7 +171,14 @@ start_prim_group(
   }
 };
 
-/// Materializes all `GroupStepState` flat bucket lists into the canonical outer `Value::Family`.
+/// Materializes all [GroupStepState] flat bucket lists into the canonical outer `Value::Family`.
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [st]: [GroupStepState].
+///
+/// ## Returns
+/// `(EvalSession, ValId)` result.
 local finish_group_buckets(s: EvalSession, st: GroupStepState) -> (EvalSession, ValId) {
   df = FamilyEntry(key: ValId(raw: 0), val: ValId(raw: 0));
   lp = loop i {
@@ -177,11 +203,29 @@ local finish_group_buckets(s: EvalSession, st: GroupStepState) -> (EvalSession, 
 }
 
 /// Updates `xs[idx] = val` in place without an `RC=2` fallback alias.
+///
+/// ## Params
+/// - [xs]: `[int]`.
+/// - [idx]: `int`.
+/// - [val]: `int`.
+///
+/// ## Returns
+/// `[int]` result.
 local set_bucket_int(xs: [int], idx: int, val: int) -> [int] = if idx >= 0 && idx < xs.len {
   xs.set(idx, val) else #outOfBounds -> []
 } else { xs };
 
 /// Steps one `GroupStep` entry in `O(1)` using flat linked-list buckets (`step_group_entry`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [h]: [EvalHooks].
+/// - [st]: [GroupStepState].
+/// - [gv]: [ValId].
+/// - [frames]: Array of [Frame].
+///
+/// ## Returns
+/// [EvalBreakFrameRes] result.
 step_group_entry(
   s: EvalSession,
   h: EvalHooks,
@@ -230,6 +274,18 @@ step_group_entry(
 };
 
 /// Starts a monotone join-semilattice `fix` on the flat trampoline (`start_lattice_fix`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [h]: [EvalHooks].
+/// - [self_var]: `SymId`.
+/// - [init_val]: [ValId].
+/// - [step]: [TermId].
+/// - [join]: [ValId].
+/// - [frames]: Array of [Frame].
+///
+/// ## Returns
+/// [EvalBreakFrameRes] result.
 start_lattice_fix(
   s: EvalSession,
   h: EvalHooks,
@@ -258,6 +314,15 @@ start_lattice_fix(
 };
 
 /// Applies `Frame::LatticeStep`, invoking `join(current, next_raw)` (`step_lattice_step`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [st]: [LatticeFixState].
+/// - [next_raw]: [ValId].
+/// - [frames]: Array of [Frame].
+///
+/// ## Returns
+/// [FrameStepRes] result.
 step_lattice_step(
   s: EvalSession,
   st: LatticeFixState,
@@ -271,6 +336,16 @@ step_lattice_step(
 );
 
 /// Applies `Frame::LatticeJoin`, looping until `joined == current` (`step_lattice_join`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [h]: [EvalHooks].
+/// - [st]: [LatticeFixState].
+/// - [joined_raw]: [ValId].
+/// - [frames]: Array of [Frame].
+///
+/// ## Returns
+/// [EvalBreakFrameRes] result.
 step_lattice_join(
   s: EvalSession,
   h: EvalHooks,

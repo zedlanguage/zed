@@ -388,28 +388,47 @@ local viol_le(a: ConsumeViolation, b: ConsumeViolation) -> bool = if a.region !=
   kind_cmp(a.kind, b.kind) <= 0
 };
 
-/// Stable merge of two sorted runs.
+/// Merges sorted runs `cur[lo..mid]` and `cur[mid..hi]` directly onto [out] in `O(hi - lo)` time at `RC=1`.
 ///
 /// ## Params
-/// - [a]: Left sorted run (wins ties).
-/// - [b]: Right sorted run.
+/// - [out]: Owned destination violation buffer.
+/// - [cur]: Current pass array.
+/// - [lo]: Start index of left run.
+/// - [mid]: End of left run / start of right run.
+/// - [hi]: End index of right run.
 ///
 /// ## Returns
-/// Sorted concatenation.
-local merge_runs(a: [ConsumeViolation], b: [ConsumeViolation]) -> [ConsumeViolation] {
-  (out, i, j) = loop k {
-    initial acc: [ConsumeViolation] = [];
-    initial i = 0;
-    initial j = 0;
-    while i < a.len && j < b.len;
-    x = a[i] else #outOfBounds -> unreachable_viol();
-    y = b[j] else #outOfBounds -> unreachable_viol();
+/// Extended `[ConsumeViolation]` with the merged run appended.
+local merge_runs_into(
+  out: [ConsumeViolation],
+  cur: [ConsumeViolation],
+  lo: int,
+  mid: int,
+  hi: int,
+) -> [ConsumeViolation] = loop {
+  initial .acc = out;
+  initial i = lo;
+  initial j = mid;
+  while i < mid || j < hi;
+  if i < mid && j < hi {
+    x = cur[i] else #outOfBounds -> unreachable_viol();
+    y = cur[j] else #outOfBounds -> unreachable_viol();
     // Taking from the left run on ties keeps the sort stable.
-    (acc', i', j') = if viol_le(x, y) then (acc.push(x), i + 1, j) else (acc.push(y), i, j + 1);
-    (acc, i, j)
+    if viol_le(x, y) {
+      acc' = acc.push(x);
+      i' = i + 1;
+    } else {
+      acc' = acc.push(y);
+      j' = j + 1;
+    };
+  } else if i < mid {
+    acc' = acc.push(cur[i] else #outOfBounds -> unreachable_viol());
+    i' = i + 1;
+  } else {
+    acc' = acc.push(cur[j] else #outOfBounds -> unreachable_viol());
+    j' = j + 1;
   };
-  out.concat(a.slice(i, a.len)).concat(b.slice(j, b.len))
-}
+}.acc;
 
 /// Fallback violation for the out-of-bounds reads that cannot occur during merging.
 ///
@@ -438,14 +457,14 @@ sort_consume_violations(xs: [ConsumeViolation]) -> [ConsumeViolation] = loop pas
   initial cur = xs;
   initial width = 1;
   while width < cur.len;
-  // Merge adjacent runs of length `width` left to right.
+  // Merge adjacent runs of length `width` left to right in `O(n)` total pushes.
   cur' = loop r {
     initial acc: [ConsumeViolation] = [];
     initial lo = 0;
     while lo < cur.len;
     mid = min(lo + width, cur.len);
     hi = min(lo + 2 * width, cur.len);
-    acc' = acc.concat(merge_runs(cur.slice(lo, mid), cur.slice(mid, hi)));
+    acc' = merge_runs_into(acc, cur, lo, mid, hi);
     lo' = hi;
     acc
   };

@@ -3,6 +3,8 @@
 //!
 //! Mirrors `crates/zed-kernel/src/term_hash.rs` 1-to-1 with closed-subterm DAG memoization and zero native
 //! recursion.
+//!
+//! Mirrors: crates/zed-kernel/src/term_hash.rs
 
 import hash.digest.{Digest};
 
@@ -20,6 +22,15 @@ import kernel.value_types.{TermId, ValArena};
 
 /// Derives an alpha-invariant, arena-layout-independent static node digest for [tid] anchored beneath
 /// [root_addr] using numeric `SymId` framing (`term_hash.rs::term_node_digest`).
+///
+/// ## Params
+/// - [va]: [ValArena].
+/// - [ta]: [TermArena].
+/// - [tid]: [TermId].
+/// - [root_addr]: `Digest`.
+///
+/// ## Returns
+/// `Digest` result.
 term_node_digest(
   va: ValArena,
   ta: TermArena,
@@ -31,6 +42,16 @@ term_node_digest(
 /// [root_addr], optionally resolving free variables and atoms via [interner].
 ///
 /// Mirrors `crates/zed-kernel/src/term_hash.rs::term_node_digest_with_interner`.
+///
+/// ## Params
+/// - [va]: [ValArena].
+/// - [ta]: [TermArena].
+/// - [tid]: [TermId].
+/// - [root_addr]: `Digest`.
+/// - [interner]: [OptInterner].
+///
+/// ## Returns
+/// `Digest` result.
 term_node_digest_with_interner(
   va: ValArena,
   ta: TermArena,

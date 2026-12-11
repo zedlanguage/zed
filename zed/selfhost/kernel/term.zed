@@ -3,6 +3,8 @@
 //!
 //! Mirrors `crates/zed-kernel/src/term.rs` 1-to-1 with all 26 `Term` variants, all `Pattern` variants,
 //! `Pattern::match_payload` multi-argument atom projection, and flat `PatArena`/`TermArena`.
+//!
+//! Mirrors: crates/zed-kernel/src/term.rs
 
 import intern.interner.{SymId};
 
@@ -15,9 +17,18 @@ import kernel.value_types.{PatId, TermId, ValArena, ValId, val_get, val_tuple};
 import span.types.{Span, span_synthetic};
 
 /// Witness attached to a `Reindex` term (`term.rs::ReindexWitness`).
+///
+/// ## Variants
+/// - [#identity]: Unit variant `#identity`.
+/// - [#residue]: Unit variant `#residue`.
+/// - [#catalog]: Carries `SymId`.
 type ReindexWitness = #identity | #residue | #catalog(SymId);
 
 /// Selection mode for a `Discard` term (`term.rs::DiscardMode`).
+///
+/// ## Variants
+/// - [#shallow]: Unit variant `#shallow`.
+/// - [#topDown]: Unit variant `#topDown`.
 type DiscardMode = #shallow | #topDown;
 
 /// Binary reduction operator for a `Fold` term (`term.rs::FoldOp`).
@@ -28,9 +39,21 @@ type DiscardMode = #shallow | #topDown;
 type FoldOp = #prim(Prim) | #func(TermId, bool);
 
 /// Reduction evaluation policy for a `Fold` term (`term.rs::FoldPolicy`).
+///
+/// ## Variants
+/// - [#default]: Unit variant `#default`.
+/// - [#canonicalTree]: Unit variant `#canonicalTree`.
+/// - [#compensated]: Unit variant `#compensated`.
+/// - [#unordered]: Unit variant `#unordered`.
 type FoldPolicy = #default | #canonicalTree | #compensated | #unordered;
 
 /// Returns the canonical hash tag byte (`0..=3`) for [policy] (`FoldPolicy::to_tag`).
+///
+/// ## Params
+/// - [policy]: [FoldPolicy].
+///
+/// ## Returns
+/// `int` result.
 fold_policy_to_tag(policy: FoldPolicy) -> int = match policy {
   #default -> 0,
   #canonicalTree -> 1,
@@ -46,15 +69,35 @@ fold_policy_to_tag(policy: FoldPolicy) -> int = match policy {
 type FixKind = #lattice(TermId) | #definedness(SymId, TermId | #none);
 
 /// Guard placement for a `Gen` term (`term.rs::GuardPos`).
+///
+/// ## Variants
+/// - [#before]: Unit variant `#before`.
+/// - [#after]: Unit variant `#after`.
 type GuardPos = #before | #after;
 
 /// Parallel boolean operator kind for `ParBool` (`term.rs::ParBoolOp`).
+///
+/// ## Variants
+/// - [#and]: Unit variant `#and`.
+/// - [#or]: Unit variant `#or`.
 type ParBoolOp = #and | #or;
 
 /// Join / cancellation semantics for `ParFork` (`term.rs::ParForkJoinMode`).
+///
+/// ## Variants
+/// - [#all]: Unit variant `#all`.
+/// - [#cancelOnFalse]: Unit variant `#cancelOnFalse`.
+/// - [#cancelOnTrue]: Unit variant `#cancelOnTrue`.
+/// - [#speculativeSelect]: Unit variant `#speculativeSelect`.
 type ParForkJoinMode = #all | #cancelOnFalse | #cancelOnTrue | #speculativeSelect;
 
 /// Returns the canonical hash tag byte (`0..=3`) for [mode] (`ParForkJoinMode::to_tag`).
+///
+/// ## Params
+/// - [mode]: [ParForkJoinMode].
+///
+/// ## Returns
+/// `int` result.
 par_fork_join_mode_to_tag(mode: ParForkJoinMode) -> int = match mode {
   #all -> 0,
   #cancelOnFalse -> 1,
@@ -86,7 +129,7 @@ type PortOp = #read(SymId)
 /// ## Variants
 /// - [#wildcard]: Matches any value without binding.
 /// - [#bind]: Matches any value and binds `SymId`.
-/// - [#lit]: Matches literal `ValId` under surface equality.
+/// - [#lit]: Matches literal [ValId] under surface equality.
 /// - [#atom]: Matches atom `(name, payload_pats)`.
 /// - [#anyAtom]: Matches any atom, optionally binding `SymId`.
 /// - [#tuple]: Matches fixed-length tuple elementwise.
@@ -105,9 +148,41 @@ type PatNode = #wildcard
 struct MatchArm { pattern: PatId, body: TermId }
 
 /// Named field pair `(field, expr)` used by `Record` and `RecordWith` terms.
+///
+/// ## Fields
+/// - [name]: `SymId` field.
+/// - [term]: [TermId] field.
 struct TermField { name: SymId, term: TermId }
 
 /// Core term AST including all seven Zed kernel generators (all 26 variants of `term.rs::Term`).
+///
+/// ## Variants
+/// - [#lit]: Carries [ValId].
+/// - [#var]: Carries `SymId`.
+/// - [#letBind]: Carries `SymId, TermId, TermId`.
+/// - [#lambda]: Carries `[SymId], TermId`.
+/// - [#app]: Carries `TermId, [TermId]`.
+/// - [#tuple]: Carries Array of [TermId].
+/// - [#record]: Carries Array of [TermField].
+/// - [#recordWith]: Carries `TermId, [TermField]`.
+/// - [#atom]: Carries `SymId, [TermId]`.
+/// - [#keyPath]: Carries Array of [TermId].
+/// - [#field]: Carries `TermId, SymId`.
+/// - [#range]: Carries `TermId, TermId | #none, bool`.
+/// - [#prim]: Carries `Prim, [TermId]`.
+/// - [#ifExpr]: Carries `TermId, TermId, TermId`.
+/// - [#elseExpr]: Carries `TermId, [SymId], SymId | #none, TermId`.
+/// - [#matchExpr]: Carries `TermId, [MatchArm]`.
+/// - [#fam]: Carries `TermId, SymId, TermId`.
+/// - [#reindex]: Carries `TermId, SymId, SymId | #none, TermId, TermId | #none, ReindexWitness`.
+/// - [#discard]: Carries `TermId, SymId, SymId, TermId, DiscardMode`.
+/// - [#fold]: Carries `TermId, FoldOp, TermId | #none, int, FoldPolicy`.
+/// - [#fix]: Carries `SymId, TermId, TermId, FixKind`.
+/// - [#gen]: Carries `SymId, SymId | #none, TermId, TermId, TermId, GuardPos`.
+/// - [#port]: Carries [PortOp].
+/// - [#parBool]: Carries `ParBoolOp, bool, [TermId]`.
+/// - [#parFork]: Carries `ParForkJoinMode, [TermId]`.
+/// - [#dagSchedule]: Carries `[KernelDagChunk], [SymId]`.
 type Term = #lit(ValId)
   | #var(SymId)
   | #letBind(SymId, TermId, TermId)
@@ -146,49 +221,126 @@ type Term = #lit(ValId)
 struct TermArena { terms: [Term], spans: [Span], pats: [PatNode] }
 
 /// Creates an empty [TermArena].
+///
+/// ## Returns
+/// [TermArena] result.
 term_arena_new() -> TermArena = TermArena(terms: [], spans: [], pats: []);
 
 /// Allocates [term] with a synthetic span and returns `(updated_arena, id)`.
+///
+/// ## Params
+/// - [ta]: [TermArena].
+/// - [term]: [Term].
+///
+/// ## Returns
+/// `(TermArena, TermId)` result.
 term_alloc(ta: TermArena, term: Term) -> (TermArena, TermId) = term_alloc_spanned(ta, term, span_synthetic());
 
 /// Allocates [term] with explicit source [span] and returns `(updated_arena, id)`.
+///
+/// ## Params
+/// - [ta]: [TermArena].
+/// - [term]: [Term].
+/// - [span]: `Span`.
+///
+/// ## Returns
+/// `(TermArena, TermId)` result.
 term_alloc_spanned(ta: TermArena, term: Term, span: Span) -> (TermArena, TermId) {
   id = TermId(raw: ta.terms.len);
   (ta with { terms = ta.terms.push(term), spans = ta.spans.push(span) }, id)
 }
 
-/// Looks up the [Term] at [id], or `#none` if out of bounds.
+/// Looks up the [Term] at [id], or [#none] if out of bounds.
+///
+/// ## Params
+/// - [ta]: [TermArena].
+/// - [id]: [TermId].
+///
+/// ## Returns
+/// [Term], or [#none] when absent.
 term_get(ta: TermArena, id: TermId) -> Term | #none = if id.raw >= 0 && id.raw < ta.terms.len {
   ta.terms[id.raw] else #outOfBounds -> #none
 } else { #none };
 
-/// Looks up the source `Span` associated with [id], or `#none` if out of bounds.
+/// Looks up the source `Span` associated with [id], or [#none] if out of bounds.
+///
+/// ## Params
+/// - [ta]: [TermArena].
+/// - [id]: [TermId].
+///
+/// ## Returns
+/// `Span`, or [#none] when absent.
 term_span(ta: TermArena, id: TermId) -> Span | #none = if id.raw >= 0 && id.raw < ta.spans.len {
   ta.spans[id.raw] else #outOfBounds -> #none
 } else { #none };
 
 /// Returns the number of allocated terms in [ta].
+///
+/// ## Params
+/// - [ta]: [TermArena].
+///
+/// ## Returns
+/// `int` result.
 term_len(ta: TermArena) -> int = ta.terms.len;
 
 /// Returns `true` when [ta] holds zero terms.
+///
+/// ## Params
+/// - [ta]: [TermArena].
+///
+/// ## Returns
+/// `bool` result.
 term_is_empty(ta: TermArena) -> bool = ta.terms.len == 0;
 
 /// Allocates [pat] inside `ta.pats` and returns `(updated_arena, pat_id)`.
+///
+/// ## Params
+/// - [ta]: [TermArena].
+/// - [pat]: [PatNode].
+///
+/// ## Returns
+/// `(TermArena, PatId)` result.
 pat_alloc(ta: TermArena, pat: PatNode) -> (TermArena, PatId) {
   id = PatId(raw: ta.pats.len);
   (ta with { pats = ta.pats.push(pat) }, id)
 }
 
-/// Reads [PatNode] at [id], defaulting to `#wildcard` if out of bounds.
+/// Reads [PatNode] at [id], defaulting to [#wildcard] if out of bounds.
+///
+/// ## Params
+/// - [ta]: [TermArena].
+/// - [id]: [PatId].
+///
+/// ## Returns
+/// [PatNode] result.
 pat_get(ta: TermArena, id: PatId) -> PatNode = ta.pats[id.raw] else #outOfBounds -> #wildcard;
 
 /// Single variable binding emitted by iterative pattern matching.
+///
+/// ## Fields
+/// - [sym]: `SymId` field.
+/// - [val]: [ValId] field.
 struct PatBind { sym: SymId, val: ValId }
 
 /// Work item for iterative pattern matching.
+///
+/// ## Fields
+/// - [pat]: [PatId] field.
+/// - [val]: [ValId] field.
 struct PatWork { pat: PatId, val: ValId }
 
 /// Projects a multi-argument atom payload against [pats] matching `Pattern::match_payload`.
+///
+/// ## Params
+/// - [va]: [ValArena].
+/// - [ta]: [TermArena].
+/// - [pats]: Array of [PatId].
+/// - [vals]: Array of [ValId].
+/// - [binds]: Array of [PatBind].
+/// - [work]: Array of [PatWork].
+///
+/// ## Returns
+/// `(ValArena, [PatBind], [PatWork], bool)` result.
 match_atom_payload(
   va: ValArena,
   ta: TermArena,
@@ -212,6 +364,16 @@ match_atom_payload(
 }
 
 /// Zips equal-length [pats] and [vals] in reverse onto [work].
+///
+/// ## Params
+/// - [va]: [ValArena].
+/// - [pats]: Array of [PatId].
+/// - [vals]: Array of [ValId].
+/// - [binds]: Array of [PatBind].
+/// - [work]: Array of [PatWork].
+///
+/// ## Returns
+/// `( ValArena, [PatBind], [PatWork], bool, )` result.
 push_pat_val_zip(va: ValArena, pats: [PatId], vals: [ValId], binds: [PatBind], work: [PatWork]) -> (
   ValArena,
   [PatBind],
@@ -231,18 +393,18 @@ push_pat_val_zip(va: ValArena, pats: [PatId], vals: [ValId], binds: [PatBind], w
   }
 }
 
-/// Iteratively matches [val] against [root_pat], collecting bound `(sym, val)` pairs or `#noMatch`.
+/// Iteratively matches [val] against [root_pat], collecting bound `(sym, val)` pairs or [#noMatch].
 ///
 /// Mirrors `term.rs::Pattern::match_payload` and kernel match-arm testing.
 ///
 /// ## Params
-/// - [va]: Active value arena (may allocate a projected tuple for multi-arg atom `#bind`).
+/// - [va]: Active value arena (may allocate a projected tuple for multi-arg atom [#bind]).
 /// - [ta]: Term arena holding [PatNode] definitions.
 /// - [root_pat]: Root pattern handle.
 /// - [val]: Scrutinee value handle.
 ///
 /// ## Returns
-/// `(updated_va, bindings)` on match, or `#noMatch`.
+/// `(updated_va, bindings)` on match, or [#noMatch].
 match_pattern(va: ValArena, ta: TermArena, root_pat: PatId, val: ValId) -> (ValArena, [PatBind]) | #noMatch {
   empty_w: [PatWork] = [];
   st = loop {

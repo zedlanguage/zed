@@ -13,6 +13,16 @@ import kernel.value_types.{FamilyEntry, RecordEntry, ValArena, ValId, val_family
 import num.error.{ord_is_eq, ord_is_gt, ord_is_lt};
 
 /// Merges two adjacent sorted [RecordEntry] runs inside [cur] (`[lo..mid)` and `[mid..hi)`).
+///
+/// ## Params
+/// - [cur]: Array of [RecordEntry].
+/// - [lo]: `int`.
+/// - [mid]: `int`.
+/// - [hi]: `int`.
+/// - [out]: Array of [RecordEntry].
+///
+/// ## Returns
+/// Array of [RecordEntry] values.
 merge_rec_run(cur: [RecordEntry], lo: int, mid: int, hi: int, out: [RecordEntry]) -> [RecordEntry] {
   d = RecordEntry(key: SymId(raw: 0), val: ValId(raw: 0));
   loop {
@@ -32,6 +42,12 @@ merge_rec_run(cur: [RecordEntry], lo: int, mid: int, hi: int, out: [RecordEntry]
 }
 
 /// Sorts [entries] stably by `SymId.raw` and deduplicates keeping the last entry per symbol.
+///
+/// ## Params
+/// - [entries]: Array of [RecordEntry].
+///
+/// ## Returns
+/// Array of [RecordEntry] values.
 sort_dedup_records(entries: [RecordEntry]) -> [RecordEntry] {
   n = entries.len;
   if n <= 1 { entries } else {
@@ -65,12 +81,26 @@ sort_dedup_records(entries: [RecordEntry]) -> [RecordEntry] {
 }
 
 /// Allocates a canonical `Value::Record` sorted and deduplicated by `SymId.raw`.
+///
+/// ## Params
+/// - [va]: [ValArena].
+/// - [entries]: Array of [RecordEntry].
+///
+/// ## Returns
+/// `(ValArena, ValId)` result.
 val_record_new(va: ValArena, entries: [RecordEntry]) -> (ValArena, ValId) = val_record_raw(
   va,
   sort_dedup_records(entries),
 );
 
 /// Binary-searches sorted [entries] for [key] in `O(log n)` time.
+///
+/// ## Params
+/// - [entries]: Array of [RecordEntry].
+/// - [key]: `SymId`.
+///
+/// ## Returns
+/// [ValId], or [#none] when absent.
 val_record_get(entries: [RecordEntry], key: SymId) -> ValId | #none {
   d = RecordEntry(key: SymId(raw: 0), val: ValId(raw: 0));
   st = loop {
@@ -92,6 +122,17 @@ val_record_get(entries: [RecordEntry], key: SymId) -> ValId | #none {
 }
 
 /// Merges two adjacent sorted [FamilyEntry] runs by `val_cmp`.
+///
+/// ## Params
+/// - [va]: [ValArena].
+/// - [cur]: Array of [FamilyEntry].
+/// - [lo]: `int`.
+/// - [mid]: `int`.
+/// - [hi]: `int`.
+/// - [out]: Array of [FamilyEntry].
+///
+/// ## Returns
+/// Array of [FamilyEntry] values.
 merge_fam_run(
   va: ValArena,
   cur: [FamilyEntry],
@@ -120,6 +161,13 @@ merge_fam_run(
 }
 
 /// Sorts [entries] stably by `val_cmp` and deduplicates keeping the last entry per key.
+///
+/// ## Params
+/// - [va]: [ValArena].
+/// - [entries]: Array of [FamilyEntry].
+///
+/// ## Returns
+/// Array of [FamilyEntry] values.
 sort_dedup_family(va: ValArena, entries: [FamilyEntry]) -> [FamilyEntry] {
   n = entries.len;
   if n <= 1 { entries } else {
@@ -153,12 +201,27 @@ sort_dedup_family(va: ValArena, entries: [FamilyEntry]) -> [FamilyEntry] {
 }
 
 /// Allocates a canonical `Value::Family` sorted and deduplicated by `val_cmp`.
+///
+/// ## Params
+/// - [va]: [ValArena].
+/// - [entries]: Array of [FamilyEntry].
+///
+/// ## Returns
+/// `(ValArena, ValId)` result.
 val_family_new(va: ValArena, entries: [FamilyEntry]) -> (ValArena, ValId) = val_family_raw(
   va,
   sort_dedup_family(va, entries),
 );
 
 /// Binary-searches canonical sorted [entries] for [key] under `val_cmp` in `O(log n)` time.
+///
+/// ## Params
+/// - [va]: [ValArena].
+/// - [entries]: Array of [FamilyEntry].
+/// - [key]: [ValId].
+///
+/// ## Returns
+/// [ValId], or [#none] when absent.
 val_family_get(va: ValArena, entries: [FamilyEntry], key: ValId) -> ValId | #none {
   d = FamilyEntry(key: ValId(raw: 0), val: ValId(raw: 0));
   st = loop {

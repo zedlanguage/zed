@@ -148,7 +148,7 @@ local check_directed_edges(s: ParametricSolver, rid: RegionId, nid: NodeId, edge
   | #err(ZirError) {
   first_err = loop ei {
     initial err: #none | #some(ZirError) = #none;
-    while ei < edges.len && match err { #none -> true, _ -> false };
+    while ei < edges.len && match err { #none -> true, #some(_) -> false };
     e = edges[ei] else #outOfBounds -> ParDirectedEdge(src: -1, dst: -1, is_output_edge: false);
     err' = match solver_check_fn_state_transfer(s, rid, nid, e.src, e.dst) {
       #err(x) -> #some(x),
@@ -242,7 +242,7 @@ absorb_branches(c: LinCtx, st: LinState, brs: [RegionId], fwd: [ValueId], is_boo
   (st_end, first_err) = loop bi {
     initial cur = st;
     initial err: #none | #some(ZirError) = #none;
-    while bi < brs.len && match err { #none -> true, _ -> false };
+    while bi < brs.len && match err { #none -> true, #some(_) -> false };
     br = get_int(brs, bi, -1);
     // A boolean branch result must never be a polymorphic state slot.
     bres = if is_bool_reduce {

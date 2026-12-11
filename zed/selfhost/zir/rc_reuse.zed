@@ -247,13 +247,21 @@ local pair_node(
 /// The updated accumulator.
 local record_pick(acc: PairAcc, nid: NodeId, cand: ReuseCandidate) -> PairAcc {
   op: RcOp = #tryReuse(cand.from, nid);
-  pre2 = match acc.pre.get(nid) { #notFound -> acc.pre, cur -> acc.pre.set(nid, cur.push(op)) };
+  empty_ops: [RcOp] = [];
+  pre2 = match acc.pre.get(nid) {
+    #notFound -> acc.pre,
+    cur -> {
+      cleared = acc.pre.set(nid, empty_ops);
+      cleared.set(nid, cur.push(op))
+    },
+  };
   empty_i: [int] = [];
   match cand.source {
     #entry(idx) -> acc with { pre = pre2, removed_entry = acc.removed_entry.push(idx) },
     #post(src, idx) -> {
       cur = acc.removed_post.get(src) else #notFound -> empty_i;
-      acc with { pre = pre2, removed_post = acc.removed_post.set(src, cur.push(idx)) }
+      rp0 = acc.removed_post.set(src, empty_i);
+      acc with { pre = pre2, removed_post = rp0.set(src, cur.push(idx)) }
     },
   }
 }

@@ -131,9 +131,13 @@ restitution_plan_push_owned_outer(
   vid: ValueId,
 ) -> RestitutionPlan = match plan.region_owned_outer.get(rid) {
   #notFound -> plan,
-  vs -> plan with {
-    region_owned_outer = plan.region_owned_outer.set(rid, vs.push(vid)),
-    owned_outer_idx = plan.owned_outer_idx.set(pair_key(plan, rid, vid), true),
+  vs -> {
+    empty_v: [ValueId] = [];
+    cleared = plan.region_owned_outer.set(rid, empty_v);
+    plan with {
+      region_owned_outer = cleared.set(rid, vs.push(vid)),
+      owned_outer_idx = plan.owned_outer_idx.set(pair_key(plan, rid, vid), true),
+    }
   },
 };
 
@@ -152,9 +156,13 @@ restitution_plan_push_restituted(
   entry: RestituteEntry,
 ) -> RestitutionPlan = match plan.region_restituted.get(rid) {
   #notFound -> plan,
-  rs -> plan with {
-    restituted_idx = plan.restituted_idx.set(pair_key(plan, rid, entry.value), true),
-    region_restituted = plan.region_restituted.set(rid, rs.push(entry)),
+  rs -> {
+    empty_r: [RestituteEntry] = [];
+    cleared = plan.region_restituted.set(rid, empty_r);
+    plan with {
+      restituted_idx = plan.restituted_idx.set(pair_key(plan, rid, entry.value), true),
+      region_restituted = cleared.set(rid, rs.push(entry)),
+    }
   },
 };
 
@@ -238,7 +246,8 @@ restitution_plan_insert_dead(
 node_set_insert(sets: Map(int, Map(int, bool)), key: NodeId, vid: ValueId) -> Map(int, Map(int, bool)) {
   empty_s: Map(int, bool) = Map();
   cur = sets.get(key) else #notFound -> empty_s;
-  sets.set(key, cur.set(vid, true))
+  cleared = sets.set(key, empty_s);
+  cleared.set(key, cur.set(vid, true))
 }
 
 /// Appends [vid] to the moved-outer list of [nid] (Rust `moved_outer.entry(nid).or_default().push(vid)`).
@@ -253,7 +262,8 @@ node_set_insert(sets: Map(int, Map(int, bool)), key: NodeId, vid: ValueId) -> Ma
 restitution_plan_push_moved_outer(plan: RestitutionPlan, nid: NodeId, vid: ValueId) -> RestitutionPlan {
   empty_v: [ValueId] = [];
   cur = plan.moved_outer.get(nid) else #notFound -> empty_v;
-  plan with { moved_outer = plan.moved_outer.set(nid, cur.push(vid)) }
+  cleared = plan.moved_outer.set(nid, empty_v);
+  plan with { moved_outer = cleared.set(nid, cur.push(vid)) }
 }
 
 /// Tests a mode for `#owned`.

@@ -83,7 +83,8 @@ eval_param_row_region(ctx: RowEvalCtx, root_rid: RegionId, tracked_vid: ValueId)
       },
     };
   };
-  (_, last) = done.results.pop() else #empty -> (done.results, empty_s);
+  empty_rows: [[SymId]] = [];
+  (_, last) = done.results.pop() else #empty -> (empty_rows, empty_s);
   last
 }
 

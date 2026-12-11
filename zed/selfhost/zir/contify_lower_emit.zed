@@ -22,6 +22,15 @@ import span.types.{Span};
 import zir.ir_ids.{RegionId, ValueId};
 
 /// Emits a zero-allocation sentinel constant compatible with [fact] into [dst_region].
+///
+/// ## Params
+/// - [rw]: [Rewriter].
+/// - [dst_region]: [RegionId].
+/// - [fact]: [EdgeFact].
+/// - [span]: `Span`.
+///
+/// ## Returns
+/// `( Rewriter, ValueId, )`.
 rewriter_emit_sentinel_const(rw: Rewriter, dst_region: RegionId, fact: EdgeFact, span: Span) -> (
   Rewriter,
   ValueId,
@@ -40,6 +49,16 @@ rewriter_emit_sentinel_const(rw: Rewriter, dst_region: RegionId, fact: EdgeFact,
 
 /// Emits the dispatch tag [tag_val] of group [group_id] (`Bool` when the tag fact is `Bool`, else `Int`), or
 /// nothing when the group needs no tag.
+///
+/// ## Params
+/// - [rw]: [Rewriter].
+/// - [dst_region]: [RegionId].
+/// - [group_id]: `int`.
+/// - [tag_val]: `int`.
+/// - [span]: `Span`.
+///
+/// ## Returns
+/// `(Rewriter, #none | #some(ValueId))`.
 local rewriter_emit_tag_const(
   rw: Rewriter,
   dst_region: RegionId,
@@ -56,6 +75,17 @@ local rewriter_emit_tag_const(
 };
 
 /// Pushes the emitted tag of [group_id] onto [vals] when the group has one.
+///
+/// ## Params
+/// - [rw]: [Rewriter].
+/// - [dst_region]: [RegionId].
+/// - [group_id]: `int`.
+/// - [tag_val]: `int`.
+/// - [span]: `Span`.
+/// - [vals]: Array of [ValueId].
+///
+/// ## Returns
+/// `(Rewriter, [ValueId])`.
 local push_tag(
   rw: Rewriter,
   dst_region: RegionId,
@@ -69,6 +99,16 @@ local push_tag(
 };
 
 /// Pushes one sentinel constant per fact in [facts] onto [vals].
+///
+/// ## Params
+/// - [rw]: [Rewriter].
+/// - [dst_region]: [RegionId].
+/// - [facts]: Array of [EdgeFact].
+/// - [span]: `Span`.
+/// - [vals]: Array of [ValueId].
+///
+/// ## Returns
+/// `( Rewriter, [ValueId], )`.
 local push_sentinels(rw: Rewriter, dst_region: RegionId, facts: [EdgeFact], span: Span, vals: [ValueId]) -> (
   Rewriter,
   [ValueId],
@@ -87,6 +127,16 @@ local push_sentinels(rw: Rewriter, dst_region: RegionId, facts: [EdgeFact], span
 }
 
 /// Wraps a direct return [raw_vals] into the exit tuple required by [exit_id].
+///
+/// ## Params
+/// - [rw]: [Rewriter].
+/// - [dst_region]: [RegionId].
+/// - [raw_vals]: Array of [ValueId].
+/// - [exit_id]: [ExitId].
+/// - [span]: `Span`.
+///
+/// ## Returns
+/// `(Rewriter, [ValueId])`.
 rewriter_emit_exit_for_direct(
   rw: Rewriter,
   dst_region: RegionId,
@@ -118,6 +168,18 @@ rewriter_emit_exit_for_direct(
 
 /// Emits the exit tuple for a tail call targeting `(target_group, target_state)` with [real_args], wrapped
 /// for every exit between [active_exit] and the target group's exit.
+///
+/// ## Params
+/// - [rw]: [Rewriter].
+/// - [dst_region]: [RegionId].
+/// - [target_group]: `int`.
+/// - [target_state]: `int`.
+/// - [real_args]: Array of [ValueId].
+/// - [active_exit]: [ExitId].
+/// - [span]: `Span`.
+///
+/// ## Returns
+/// `(Rewriter, [ValueId])`.
 rewriter_emit_exit_for_group_call(
   rw: Rewriter,
   dst_region: RegionId,
@@ -165,6 +227,18 @@ rewriter_emit_exit_for_group_call(
 }
 
 /// Builds the `EnterGroup` call tuple `[outer sentinels (if has_direct_exit), tag?, padded args...]`.
+///
+/// ## Params
+/// - [rw]: [Rewriter].
+/// - [dst_region]: [RegionId].
+/// - [group_id]: `int`.
+/// - [outer_exit]: [ExitId].
+/// - [target_state]: `int`.
+/// - [real_args]: Array of [ValueId].
+/// - [span]: `Span`.
+///
+/// ## Returns
+/// `(Rewriter, [ValueId])`.
 local rewriter_emit_enter_group_call(
   rw: Rewriter,
   dst_region: RegionId,
@@ -186,6 +260,18 @@ local rewriter_emit_enter_group_call(
 }
 
 /// Builds the `LoopBody` call tuple `[outer sentinels..., true, state (if multi), padded args...]`.
+///
+/// ## Params
+/// - [rw]: [Rewriter].
+/// - [dst_region]: [RegionId].
+/// - [group_id]: `int`.
+/// - [outer_exit]: [ExitId].
+/// - [target_state]: `int`.
+/// - [real_args]: Array of [ValueId].
+/// - [span]: `Span`.
+///
+/// ## Returns
+/// `(Rewriter, [ValueId])`.
 local rewriter_emit_loop_body_call(
   rw: Rewriter,
   dst_region: RegionId,
@@ -210,6 +296,16 @@ local rewriter_emit_loop_body_call(
 
 /// Appends the exit wrapping of one [WrapStep] onto [vals]: `Enter` adds tag 0 and slot sentinels; `Loop`
 /// adds `false`, state 0 (if multi), and slot sentinels.
+///
+/// ## Params
+/// - [rw]: [Rewriter].
+/// - [dst_region]: [RegionId].
+/// - [step]: [WrapStep].
+/// - [span]: `Span`.
+/// - [vals]: Array of [ValueId].
+///
+/// ## Returns
+/// `( Rewriter, [ValueId], )`.
 local wrap_one_step(rw: Rewriter, dst_region: RegionId, step: WrapStep, span: Span, vals: [ValueId]) -> (
   Rewriter,
   [ValueId],
@@ -230,6 +326,16 @@ local wrap_one_step(rw: Rewriter, dst_region: RegionId, step: WrapStep, span: Sp
 };
 
 /// Wraps [vals] for every step of [wrappers_outer_last], outermost step first.
+///
+/// ## Params
+/// - [rw]: [Rewriter].
+/// - [dst_region]: [RegionId].
+/// - [vals]: Array of [ValueId].
+/// - [wrappers_outer_last]: Array of [WrapStep].
+/// - [span]: `Span`.
+///
+/// ## Returns
+/// `(Rewriter, [ValueId])`.
 rewriter_wrap_direct_chain(
   rw: Rewriter,
   dst_region: RegionId,
@@ -252,6 +358,17 @@ rewriter_wrap_direct_chain(
 }
 
 /// Appends [real_args] onto [out], padding missing slots of group [group_id] with sentinels.
+///
+/// ## Params
+/// - [rw]: [Rewriter].
+/// - [dst_region]: [RegionId].
+/// - [group_id]: `int`.
+/// - [real_args]: Array of [ValueId].
+/// - [span]: `Span`.
+/// - [out]: Array of [ValueId].
+///
+/// ## Returns
+/// `(Rewriter, [ValueId])`.
 rewriter_append_padded_args(
   rw: Rewriter,
   dst_region: RegionId,

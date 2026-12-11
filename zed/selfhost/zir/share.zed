@@ -422,16 +422,23 @@ share_plan_stats(p: SharePlan, m: ZirModule) -> ShareStats {
     };
     n
   };
-  // Classify every module value by its RC specialization.
+  // Classify every module value by its RC specialization exhaustively.
   (scal, loc, shr) = loop v {
     initial c_s = 0;
     initial c_l = 0;
     initial c_a = 0;
     while v < m.values.len;
-    kind = share_plan_rc_kind(p, m, v);
-    c_s' = c_s + match kind { #none -> 1, _ -> 0 };
-    c_l' = c_l + match kind { #nonAtomic -> 1, _ -> 0 };
-    c_a' = c_a + match kind { #atomic -> 1, _ -> 0 };
+    match share_plan_rc_kind(p, m, v) {
+      #none -> {
+        c_s' = c_s + 1;
+      },
+      #nonAtomic -> {
+        c_l' = c_l + 1;
+      },
+      #atomic -> {
+        c_a' = c_a + 1;
+      },
+    };
     (c_s, c_l, c_a)
   };
   ShareStats(

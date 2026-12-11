@@ -4,6 +4,9 @@
 //! Mirrors the core enums and structs of
 //! `crates/zed-kernel/src/{eval,eval_frames,eval_fuel, eval_trampoline,eval_fold_trampoline,fix,fix_tx}.rs`
 //! cleanly below `kernel.eval_state`.
+//!
+//! Mirrors:
+//! crates/zed-kernel/src/{eval,eval_frames,eval_fuel,eval_trampoline,eval_fold_trampoline,fix,fix_tx}.rs
 
 import hash.digest.{Digest};
 
@@ -35,22 +38,49 @@ import kernel.term_prim.{Prim};
 import kernel.value_types.{FamilyEntry, FamilyId, TermId, ValId};
 
 /// Configuration for a kernel evaluation session (`eval.rs::EvalConfig`).
+///
+/// ## Fields
+/// - [has_fuel]: `bool` field.
+/// - [fuel]: `int` field.
+/// - [fix_schedule]: [FixSchedule] field.
 struct EvalConfig { has_fuel: bool, fuel: int, fix_schedule: FixSchedule }
 
-/// Creates the default [EvalConfig] (unlimited fuel, `#pull` fixpoint schedule).
+/// Creates the default [EvalConfig] (unlimited fuel, [#pull] fixpoint schedule).
+///
+/// ## Returns
+/// [EvalConfig] result.
 eval_config_default() -> EvalConfig = EvalConfig(has_fuel: false, fuel: 0, fix_schedule: #pull);
 
-/// Internal evaluation outcome distinguishing values from definedness-`fix` suspensions (`EvalOutcome`).
+/// Internal evaluation outcome distinguishing values from definedness-`fix` suspensions ([EvalOutcome]).
+///
+/// ## Variants
+/// - [#value]: Carries `val: ValId`.
+/// - [#undefinedDep]: Carries `fix_id: FamilyId, key: ValId`.
 type EvalOutcome = #value(val: ValId) | #undefinedDep(fix_id: FamilyId, key: ValId);
 
 /// Internal control-flow break propagated through family demand, cursors, materialization, folds, `gen`, and
 /// `fix` (`eval_frames.rs::EvalBreak`).
+///
+/// ## Variants
+/// - [#err]: Carries `err: KernelError`.
+/// - [#undefinedDep]: Carries `fix_id: FamilyId, key: ValId`.
+/// - [#genAtom]: Carries `val: ValId`.
 type EvalBreak = #err(err: KernelError) | #undefinedDep(fix_id: FamilyId, key: ValId) | #genAtom(val: ValId);
 
 /// Per-function `@fuel(n)` SCC metadata (`eval_fuel.rs::FuncFuelEntry`).
+///
+/// ## Fields
+/// - [scc_id]: `int` field.
+/// - [limit]: `int` field.
+/// - [exhaust_atom]: `SymId` field.
 struct FuncFuelEntry { scc_id: int, limit: int, exhaust_atom: SymId }
 
 /// Per-function and per-loop `@fuel(n)` runtime budget table (`eval_fuel.rs::FuncFuelTable`).
+///
+/// ## Fields
+/// - [fn_bodies]: `Map(int, FuncFuelEntry)` field.
+/// - [loop_step_bodies]: `Map(int, int)` field.
+/// - [gen_terms]: `Map(int, int)` field.
 struct FuncFuelTable {
   fn_bodies: Map(int, FuncFuelEntry),
   loop_step_bodies: Map(int, int),
@@ -58,6 +88,9 @@ struct FuncFuelTable {
 }
 
 /// Creates an empty [FuncFuelTable].
+///
+/// ## Returns
+/// [FuncFuelTable] result.
 func_fuel_table_new() -> FuncFuelTable = FuncFuelTable(
   fn_bodies: Map(),
   loop_step_bodies: Map(),
@@ -65,14 +98,33 @@ func_fuel_table_new() -> FuncFuelTable = FuncFuelTable(
 );
 
 /// Returns `true` when [table] carries no `@fuel(n)` entries.
+///
+/// ## Params
+/// - [table]: [FuncFuelTable].
+///
+/// ## Returns
+/// `bool` result.
 func_fuel_table_is_empty(table: FuncFuelTable) -> bool = table.fn_bodies.keys.len == 0
   && table.loop_step_bodies.keys.len == 0
   && table.gen_terms.keys.len == 0;
 
 /// Active `@fuel(n)` SCC frame (`eval_fuel.rs::ActiveFuelScope`).
+///
+/// ## Fields
+/// - [scc_id]: `int` field.
+/// - [rem]: `int` field.
+/// - [tripped]: `bool` field.
+/// - [exhaust_atom]: `SymId` field.
 struct ActiveFuelScope { scc_id: int, rem: int, tripped: bool, exhaust_atom: SymId }
 
 /// Active per-session `@fuel(n)` runtime stack (`eval_fuel.rs::FuncFuelState`).
+///
+/// ## Fields
+/// - [table]: [FuncFuelTable] field.
+/// - [scopes]: Array of [ActiveFuelScope] field.
+/// - [scope_idx]: `Map(int, int)` field.
+/// - [has_current_scc]: `bool` field.
+/// - [current_scc]: `int` field.
 struct FuncFuelState {
   table: FuncFuelTable,
   scopes: [ActiveFuelScope],
@@ -82,6 +134,12 @@ struct FuncFuelState {
 }
 
 /// Creates a fresh [FuncFuelState] for [table].
+///
+/// ## Params
+/// - [table]: [FuncFuelTable].
+///
+/// ## Returns
+/// [FuncFuelState] result.
 func_fuel_state_new(table: FuncFuelTable) -> FuncFuelState = FuncFuelState(
   table:,
   scopes: [],
@@ -91,22 +149,50 @@ func_fuel_state_new(table: FuncFuelTable) -> FuncFuelState = FuncFuelState(
 );
 
 /// Monomorphic optional [FuncFuelState].
+///
+/// ## Fields
+/// - [active]: `bool` field.
+/// - [state]: [FuncFuelState] field.
 struct OptFuncFuel { active: bool, state: FuncFuelState }
 
 /// Per-function `@memoized` registration table mapping closure body `TermId.raw` to dense `fn_id`
 /// (`eval_memo.rs::FuncMemoTable`).
+///
+/// ## Fields
+/// - [fn_bodies]: `Map(int, int)` field.
 struct FuncMemoTable { fn_bodies: Map(int, int) }
 
 /// Creates an empty [FuncMemoTable].
+///
+/// ## Returns
+/// [FuncMemoTable] result.
 func_memo_table_new() -> FuncMemoTable = FuncMemoTable(fn_bodies: Map());
 
 /// Returns `true` when [table] registers zero `@memoized` functions.
+///
+/// ## Params
+/// - [table]: [FuncMemoTable].
+///
+/// ## Returns
+/// `bool` result.
 func_memo_table_is_empty(table: FuncMemoTable) -> bool = table.fn_bodies.keys.len == 0;
 
 /// Active per-session `@memoized` cache (`eval_memo.rs::FuncMemoState`).
+///
+/// ## Fields
+/// - [table]: [FuncMemoTable] field.
+/// - [cache]: `Map(Utf8String, ValId)` field.
+/// - [hits]: `int` field.
+/// - [misses]: `int` field.
 struct FuncMemoState { table: FuncMemoTable, cache: Map(Utf8String, ValId), hits: int, misses: int }
 
 /// Creates a fresh [FuncMemoState] for [table].
+///
+/// ## Params
+/// - [table]: [FuncMemoTable].
+///
+/// ## Returns
+/// [FuncMemoState] result.
 func_memo_state_new(table: FuncMemoTable) -> FuncMemoState = FuncMemoState(
   table:,
   cache: Map(),
@@ -115,35 +201,77 @@ func_memo_state_new(table: FuncMemoTable) -> FuncMemoState = FuncMemoState(
 );
 
 /// Monomorphic optional [FuncMemoState].
+///
+/// ## Fields
+/// - [active]: `bool` field.
+/// - [state]: [FuncMemoState] field.
 struct OptFuncMemo { active: bool, state: FuncMemoState }
 
 /// Fuel scope / call boundary marker on the evaluation stack (`eval_frames.rs::FuelBoundary`).
+///
+/// ## Variants
+/// - [#exitScope]: Carries `scc_id: int, has_prev: bool, prev_scc: int`.
+/// - [#exitReentry]: Carries `scc_id: int, has_prev: bool, prev_scc: int`.
+/// - [#afterCall]: Carries `caller_scc: int`.
 type FuelBoundary = #exitScope(scc_id: int, has_prev: bool, prev_scc: int)
   | #exitReentry(scc_id: int, has_prev: bool, prev_scc: int)
   | #afterCall(caller_scc: int);
 
 /// Active definedness-`fix` stack entry `(fix_id, key)`.
+///
+/// ## Fields
+/// - [fix_id]: [FamilyId] field.
+/// - [key]: [ValId] field.
 struct ActiveFixEntry { fix_id: FamilyId, key: ValId }
 
 /// Active multi-dependency collector during one definedness `fix` attempt (`fix_tx.rs::FixDiscovery`).
+///
+/// ## Fields
+/// - [fix_id]: [FamilyId] field.
+/// - [deps]: Array of [ValId] field.
+/// - [seen]: `Map(Utf8String, bool)` field.
 struct FixDiscovery { fix_id: FamilyId, deps: [ValId], seen: Map(Utf8String, bool) }
 
 /// Monomorphic optional [FixDiscovery].
+///
+/// ## Fields
+/// - [active]: `bool` field.
+/// - [disc]: [FixDiscovery] field.
 struct OptFixDiscovery { active: bool, disc: FixDiscovery }
 
 /// Creates an absent [OptFixDiscovery].
+///
+/// ## Returns
+/// [OptFixDiscovery] result.
 opt_fix_disc_none() -> OptFixDiscovery = OptFixDiscovery(
   active: false,
   disc: FixDiscovery(fix_id: FamilyId(raw: 0), deps: [], seen: Map()),
 );
 
 /// Monomorphic optional definedness-`fix` key attempt trace (`with_fix_trace`).
+///
+/// ## Fields
+/// - [active]: `bool` field.
+/// - [trace]: Array of [ValId] field.
 struct OptFixTrace { active: bool, trace: [ValId] }
 
 /// Monomorphic optional [ProvenanceTracker].
+///
+/// ## Fields
+/// - [active]: `bool` field.
+/// - [tracker]: [ProvenanceTracker] field.
 struct OptProvenance { active: bool, tracker: ProvenanceTracker }
 
 /// Undo record for speculative `fix` cache and `gen` mutations (`fix_tx.rs::CacheUndo`).
+///
+/// ## Variants
+/// - [#famInsert]: Carries `fid: FamilyId, key: Utf8String`.
+/// - [#mapInsert]: Carries `fid: FamilyId, key: Utf8String`.
+/// - [#discardInsert]: Carries `fid: FamilyId, key: Utf8String`.
+/// - [#reindexMaterialized]: Carries `fid: FamilyId`.
+/// - [#dropFirstKept]: Carries `fid: FamilyId`.
+/// - [#fixDefinedInsert]: Carries `fid: FamilyId, key: Utf8String`.
+/// - [#genTruncate]: Carries `fid: FamilyId, prev_frames: int, prev_finished: OptGenEnd`.
 type CacheUndo = #famInsert(fid: FamilyId, key: Utf8String)
   | #mapInsert(fid: FamilyId, key: Utf8String)
   | #discardInsert(fid: FamilyId, key: Utf8String)
@@ -153,6 +281,13 @@ type CacheUndo = #famInsert(fid: FamilyId, key: Utf8String)
   | #genTruncate(fid: FamilyId, prev_frames: int, prev_finished: OptGenEnd);
 
 /// Unpacked immutable specification of a definedness `fix` node (`fix.rs::DefinednessSpec`).
+///
+/// ## Fields
+/// - [self_var]: `SymId` field.
+/// - [key_var]: `SymId` field.
+/// - [domain]: [OptFamilyId] field.
+/// - [step]: [TermId] field.
+/// - [schedule]: [FixSchedule] field.
 struct DefinednessSpec {
   self_var: SymId,
   key_var: SymId,
@@ -162,18 +297,51 @@ struct DefinednessSpec {
 }
 
 /// Outcome of one transactional definedness-`fix` attempt (`fix_tx.rs::AttemptResult`).
+///
+/// ## Variants
+/// - [#defined]: Carries `val: ValId, pushes: [BufferedPush]`.
+/// - [#deferred]: Carries `deps: [ValId]`.
 type AttemptResult = #defined(val: ValId, pushes: [BufferedPush]) | #deferred(deps: [ValId]);
 
 /// Evaluated fold operator (`eval.rs::FoldOpEval`).
+///
+/// ## Variants
+/// - [#prim]: Carries `prim: Prim`.
+/// - [#closure]: Carries `func: ValId, consumes_atoms: bool`.
 type FoldOpEval = #prim(prim: Prim) | #closure(func: ValId, consumes_atoms: bool);
 
 /// Cursor-based higher-order predicate mode (`eval_trampoline.rs::CursorPredMode`).
+///
+/// ## Variants
+/// - [#find]: Unit variant `#find`.
+/// - [#any]: Unit variant `#any`.
+/// - [#all]: Unit variant `#all`.
 type CursorPredMode = #find | #any | #all;
 
 /// Trampoline state for `Find`, `Any`, and `All` (`eval_trampoline.rs::CursorPredState`).
+///
+/// ## Fields
+/// - [mode]: [CursorPredMode] field.
+/// - [cursor]: [StreamCursor] field.
+/// - [pred]: [ValId] field.
+/// - [cur_val]: [ValId] field.
 struct CursorPredState { mode: CursorPredMode, cursor: StreamCursor, pred: ValId, cur_val: ValId }
 
 /// Trampoline state for `Prim::Group` (`eval_trampoline.rs::GroupStepState`) with `O(1)` flat bucket lists.
+///
+/// ## Fields
+/// - [entries]: Array of [FamilyEntry] field.
+/// - [pos]: `int` field.
+/// - [key_fn]: [ValId] field.
+/// - [two_arg]: `bool` field.
+/// - [cur_k]: [ValId] field.
+/// - [cur_v]: [ValId] field.
+/// - [bucket_keys]: Array of [ValId] field.
+/// - [bucket_head]: `[int]` field.
+/// - [bucket_tail]: `[int]` field.
+/// - [bucket_by_ks]: `Map(Utf8String, int)` field.
+/// - [item_entry]: Array of [FamilyEntry] field.
+/// - [item_next]: `[int]` field.
 struct GroupStepState {
   entries: [FamilyEntry],
   pos: int,
@@ -190,19 +358,44 @@ struct GroupStepState {
 }
 
 /// Trampoline state for monotone lattice `fix` (`eval_trampoline.rs::LatticeFixState`).
+///
+/// ## Fields
+/// - [self_var]: `SymId` field.
+/// - [current]: [ValId] field.
+/// - [step]: [TermId] field.
+/// - [join]: [ValId] field.
 struct LatticeFixState { self_var: SymId, current: ValId, step: TermId, join: ValId }
 
 /// Phase for balanced-tree flat closure fold (`eval_fold_trampoline.rs::FoldTreePhase`).
+///
+/// ## Variants
+/// - [#push]: Carries `height: int`.
+/// - [#finish]: Carries `tag: int`.
 type FoldTreePhase = #push(height: int) | #finish(tag: int);
 
 /// Power-of-two block `(height, val)` in flat closure tree fold.
+///
+/// ## Fields
+/// - [height]: `int` field.
+/// - [val]: [ValId] field.
 struct FoldTreeBlock { height: int, val: ValId }
 
 /// Mode for flat closure fold (`eval_fold_trampoline.rs::FoldFlatMode`).
+///
+/// ## Variants
+/// - [#seq]: Carries `values: [ValId], pos: int`.
+/// - [#tree]: Carries `blocks: [FoldTreeBlock], values: [ValId], pos: int, phase: FoldTreePhase`.
 type FoldFlatMode = #seq(values: [ValId], pos: int)
   | #tree(blocks: [FoldTreeBlock], values: [ValId], pos: int, phase: FoldTreePhase);
 
 /// Trampoline state for flat (`depth == 1`) closure fold (`eval_fold_trampoline.rs::FoldFlatState`).
+///
+/// ## Fields
+/// - [mode]: [FoldFlatMode] field.
+/// - [func]: [ValId] field.
+/// - [fold_tid]: [OptTermId] field.
+/// - [fid]: [FamilyId] field.
+/// - [folded_keys]: Array of [ValId] field.
 struct FoldFlatState {
   mode: FoldFlatMode,
   func: ValId,
@@ -227,6 +420,10 @@ struct FoldNestedState {
 }
 
 /// Next step of the core trampoline loop (`eval.rs::StepTarget`).
+///
+/// ## Variants
+/// - [#eval]: Carries `tid: TermId`.
+/// - [#apply]: Carries `val: ValId`.
 type StepTarget = #eval(tid: TermId) | #apply(val: ValId);
 
 /// Result of stepping one continuation frame (`eval.rs::FrameResult`).

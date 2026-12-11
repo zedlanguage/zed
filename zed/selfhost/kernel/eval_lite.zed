@@ -40,7 +40,16 @@ import kernel.term_prim.{Prim};
 
 import kernel.value_types.{TermId, ValId};
 
-/// Minimal collection-prim callback used by [eval_hooks_lite] (`SeqMake` + `#typeMismatch` fallback).
+/// Minimal collection-prim callback used by [eval_hooks_lite] (`SeqMake` + [#typeMismatch] fallback).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [_h]: [EvalHooks].
+/// - [prim]: [Prim].
+/// - [args]: Array of [ValId].
+///
+/// ## Returns
+/// [EvalOutcomeRes] result.
 local lite_coll_r3(s: EvalSession, _h: EvalHooks, prim: Prim, args: [ValId]) -> EvalOutcomeRes = match prim {
   #seqMake -> {
     (s1, pv) = session_make_pvec(s, args);
@@ -50,6 +59,9 @@ local lite_coll_r3(s: EvalSession, _h: EvalHooks, prim: Prim, args: [ValId]) -> 
 };
 
 /// Constructs lightweight [EvalHooks] wiring every Half-2 evaluator, family, stream, fix, and gen module.
+///
+/// ## Returns
+/// [EvalHooks] result.
 eval_hooks_lite() -> EvalHooks = EvalHooks(
   eval_term_internal:,
   demand_lookup:,
@@ -74,6 +86,13 @@ eval_hooks_lite() -> EvalHooks = EvalHooks(
 );
 
 /// Evaluates [root] under [s] using [eval_hooks_lite], materializing finite lazy results.
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [root]: [TermId].
+///
+/// ## Returns
+/// [EvalValRes] result.
 eval_session_eval_lite(s: EvalSession, root: TermId) -> EvalValRes = eval_session_eval_with_hooks(
   s,
   eval_hooks_lite(),
@@ -81,6 +100,13 @@ eval_session_eval_lite(s: EvalSession, root: TermId) -> EvalValRes = eval_sessio
 );
 
 /// Evaluates [root] under [s] using [eval_hooks_lite] without forcing top-level lazy families.
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [root]: [TermId].
+///
+/// ## Returns
+/// [EvalValRes] result.
 eval_session_eval_raw_lite(s: EvalSession, root: TermId) -> EvalValRes = eval_session_eval_raw_with_hooks(
   s,
   eval_hooks_lite(),

@@ -22,7 +22,7 @@ import zir.validate_ports.state_graph_ext.{canon_val, node_get, value_get};
 
 import ds.id.{fill_bools, fill_ints, set_bool, set_int};
 
-import zir.arr.{get_bool, get_int};
+import zir.arr.{concat_ints, get_bool, get_int};
 
 import zir.ir_ids.{RegionId, ValueId};
 
@@ -42,12 +42,13 @@ import zir.hash.util.{default_func_def, default_region};
 /// ## Returns
 /// Pair `(next_owner, callees)`.
 local claim_func_regions(m: ZirModule, fidx: int, body: RegionId, owner0: [int]) -> ([int], [int]) {
+  empty_r: [RegionId] = [];
   (owner, cl, _stk) = loop _step {
     initial owner = owner0;
     initial cl: [int] = [];
     initial stk: [RegionId] = [body];
     while stk.len > 0;
-    (rest, rid) = stk.pop() else #empty -> (stk, -1);
+    (rest, rid) = stk.pop() else #empty -> (empty_r, -1);
     // A region already claimed (or out of range) is skipped, like `reg_owner[rid] != usize::MAX`.
     if get_int(owner, rid, 0) != -1 {
       stk' = rest;
@@ -114,12 +115,13 @@ local func_postorder_from(m: ZirModule, callees: [[int]], start: int, vis0: [boo
   [bool],
   [RegionId],
 ) {
+  empty_f: [FnFrame] = [];
   (vis, ord, _stk) = loop _step {
     initial vis = vis0;
     initial ord = ord0;
     initial stk: [FnFrame] = [FnFrame(fidx: start, expanded: false)];
     while stk.len > 0;
-    (rest, fr) = stk.pop() else #empty -> (stk, FnFrame(fidx: -1, expanded: true));
+    (rest, fr) = stk.pop() else #empty -> (empty_f, FnFrame(fidx: -1, expanded: true));
     if fr.expanded {
       fdef = m.funcs[fr.fidx] else #outOfBounds -> default_func_def();
       ord' = ord.push(fdef.body);
@@ -429,7 +431,7 @@ collect_and_check_region_slots(c: ReadCtx, rid: RegionId, viols: [ConsumeViolati
       ins: [ValueId] = match zir_node_inputs(c.m, nid) { #some(xs) -> xs, #none -> empty_v };
       // Pad to the Return's width, then fill only slots that are still untagged.
       merged' = loop j {
-        initial mg = merged.concat(fill_ints(max(0, ins.len - merged.len), -1));
+        initial mg = concat_ints(merged, fill_ints(max(0, ins.len - merged.len), -1));
         while j < ins.len;
         mg' = if get_int(mg, j, -1) < 0 then set_int(mg, j, read_ctx_spec_of(c, get_int(ins, j, -1))) else mg;
         mg

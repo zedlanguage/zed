@@ -2,6 +2,8 @@
 //!
 //! Mirrors `crates/zed-kernel/src/family_queries.rs` 1-to-1: computes `count` and `last` without forcing
 //! unnecessary `Fam`/`Map` entry bodies.
+//!
+//! Mirrors: crates/zed-kernel/src/family_queries.rs
 
 import kernel.error.{OptVal, opt_val_none, opt_val_some};
 
@@ -38,18 +40,44 @@ import num.error.{ord_is_lt};
 import num.int.{Int, int_cmp, int_from_zed, int_sub, int_zero};
 
 /// Monomorphic optional exact `Int`.
+///
+/// ## Fields
+/// - [valid]: `bool` field.
+/// - [num]: `Int` field.
 struct OptInt { valid: bool, num: Int }
 
 /// Constructs an absent [OptInt].
+///
+/// ## Returns
+/// [OptInt] result.
 local opt_int_none() -> OptInt = OptInt(valid: false, num: int_zero());
 
 /// Constructs a present [OptInt].
+///
+/// ## Params
+/// - [num]: `Int`.
+///
+/// ## Returns
+/// [OptInt] result.
 local opt_int_some(num: Int) -> OptInt = OptInt(valid: true, num:);
 
 /// Recorded window operation along a domain-length chain for iterative [known_domain_len].
+///
+/// ## Variants
+/// - [#take]: Carries `limit: int`.
+/// - [#drop]: Carries `skip: int`.
+/// - [#slice]: Carries `start: int, end: int`.
 type LenWrap = #take(limit: int) | #drop(skip: int) | #slice(start: int, end: int);
 
 /// Applies recorded window wrappers in reverse order onto a base domain cardinality (`apply_len_wraps`).
+///
+/// ## Params
+/// - [base]: [OptInt].
+/// - [is_inf]: `bool`.
+/// - [wraps]: Array of [LenWrap].
+///
+/// ## Returns
+/// [OptInt] result.
 local apply_len_wraps(base: OptInt, is_inf: bool, wraps: [LenWrap]) -> OptInt {
   dw: LenWrap = #take(0);
   st = loop i {
@@ -92,6 +120,13 @@ local apply_len_wraps(base: OptInt, is_inf: bool, wraps: [LenWrap]) -> OptInt {
 }
 
 /// Computes a known domain cardinality iteratively without forcing entry bodies (`known_domain_len`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [fid_in]: [FamilyId].
+///
+/// ## Returns
+/// [OptInt] result.
 local known_domain_len(s: EvalSession, fid_in: FamilyId) -> OptInt {
   walk = loop {
     initial cur = fid_in;
@@ -157,6 +192,14 @@ local known_domain_len(s: EvalSession, fid_in: FamilyId) -> OptInt {
 }
 
 /// Loop state for [count_family_domain].
+///
+/// ## Fields
+/// - [s]: [EvalSession] field.
+/// - [cur]: [StreamCursor] field.
+/// - [count]: `int` field.
+/// - [done]: `bool` field.
+/// - [has_brk]: `bool` field.
+/// - [brk_v]: [EvalBreak] field.
 local struct CountDomSt {
   s: EvalSession,
   cur: StreamCursor,
@@ -167,6 +210,13 @@ local struct CountDomSt {
 }
 
 /// Steps [count_family_domain] once per cursor item.
+///
+/// ## Params
+/// - [st]: [CountDomSt].
+/// - [h]: [EvalHooks].
+///
+/// ## Returns
+/// [CountDomSt] result.
 local step_count_dom(st: CountDomSt, h: EvalHooks) -> CountDomSt = match call_next_cursor_item(
   st.s,
   h,
@@ -180,6 +230,14 @@ local step_count_dom(st: CountDomSt, h: EvalHooks) -> CountDomSt = match call_ne
 
 /// Computes the cardinality of a finite family without forcing `Fam`/`Map` entry bodies
 /// (`count_family_domain`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [h]: [EvalHooks].
+/// - [fid]: [FamilyId].
+///
+/// ## Returns
+/// [EvalBreakIntRes] result.
 count_family_domain(s: EvalSession, h: EvalHooks, fid: FamilyId) -> EvalBreakIntRes = if family_is_unbounded(
   s.families,
   fid,
@@ -208,10 +266,22 @@ count_family_domain(s: EvalSession, h: EvalHooks, fid: FamilyId) -> EvalBreakInt
 };
 
 /// Result of querying the canonical maximum key of a family without forcing entries.
+///
+/// ## Variants
+/// - [#unknown]: Carries `s: EvalSession`.
+/// - [#empty]: Carries `s: EvalSession`.
+/// - [#key]: Carries `s: EvalSession, key: ValId`.
 type KnownLastKey = #unknown(s: EvalSession) | #empty(s: EvalSession) | #key(s: EvalSession, key: ValId);
 
 /// Finds the canonical last key of `Concrete`/`PMap`/`Range`/`Fam`/`Map` without forcing entries
 /// (`known_last_key`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [fid_in]: [FamilyId].
+///
+/// ## Returns
+/// [KnownLastKey] result.
 local known_last_key(s: EvalSession, fid_in: FamilyId) -> KnownLastKey {
   st = loop {
     initial .cs = s;
@@ -273,6 +343,14 @@ local known_last_key(s: EvalSession, fid_in: FamilyId) -> KnownLastKey {
 }
 
 /// Loop state for [last_family_value].
+///
+/// ## Fields
+/// - [s]: [EvalSession] field.
+/// - [cur]: [StreamCursor] field.
+/// - [last]: [OptVal] field.
+/// - [done]: `bool` field.
+/// - [has_brk]: `bool` field.
+/// - [brk_v]: [EvalBreak] field.
 local struct LastFamSt {
   s: EvalSession,
   cur: StreamCursor,
@@ -283,6 +361,13 @@ local struct LastFamSt {
 }
 
 /// Steps [last_family_value] once per cursor item.
+///
+/// ## Params
+/// - [st]: [LastFamSt].
+/// - [h]: [EvalHooks].
+///
+/// ## Returns
+/// [LastFamSt] result.
 local step_last_fam(st: LastFamSt, h: EvalHooks) -> LastFamSt = match call_next_cursor_item(st.s, h, st.cur) {
   #brk(s3, b) -> st with { s = s3, has_brk = true, brk_v = b },
   #ok(s3, c3, has_it, _, v) -> if has_it { st with { s = s3, cur = c3, last = opt_val_some(v) } } else {
@@ -291,6 +376,14 @@ local step_last_fam(st: LastFamSt, h: EvalHooks) -> LastFamSt = match call_next_
 };
 
 /// Evaluates `last(fid)` by demanding ONLY the canonical last key when known (`last_family_value`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [h]: [EvalHooks].
+/// - [fid]: [FamilyId].
+///
+/// ## Returns
+/// [EvalBreakValRes] result.
 last_family_value(s: EvalSession, h: EvalHooks, fid: FamilyId) -> EvalBreakValRes = if family_is_unbounded(
   s.families,
   fid,

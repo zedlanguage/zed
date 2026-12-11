@@ -149,7 +149,11 @@ local collect_else_candidates(
     while i < arm_presents.len && i < arm_entry_ok.len;
     if get_bool(arm_entry_ok, i, false) {
       p: [SymId] = arm_presents[i] else #outOfBounds -> empty_s;
-      acc' = acc.concat(p);
+      acc' = loop j {
+        initial .a = acc;
+        while j < p.len;
+        a' = a.push(p[j] else #outOfBounds -> sym_id(0));
+      }.a;
     };
   }.acc;
   sym_set_from(c1)

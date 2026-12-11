@@ -64,7 +64,7 @@ solver_solve_all(s: ParametricSolver) -> #ok | #err(ZirError) {
   (s1, err) = loop si {
     initial cur = s;
     initial err: #none | #some(ZirError) = #none;
-    while si < n_scc && match err { #none -> true, _ -> false };
+    while si < n_scc && match err { #none -> true, #some(_) -> false };
     match solve_scc(cur, si) {
       #ok(nxt) -> {
         cur' = nxt;
@@ -81,7 +81,7 @@ solver_solve_all(s: ParametricSolver) -> #ok | #err(ZirError) {
       // Escaping lambdas are checked once every SCC has its final state flags.
       lam_err = loop cid {
         initial le: #none | #some(ZirError) = #none;
-        while cid < s1.idx.callables.len && match le { #none -> true, _ -> false };
+        while cid < s1.idx.callables.len && match le { #none -> true, #some(_) -> false };
         le' = match solver_check_escaping_lambda_state(s1, cid) { #err(e) -> #some(e), #ok -> #none };
         le
       };
@@ -149,12 +149,12 @@ local check_outer_lam_refs(s: ParametricSolver, comp: [int], tbl: PolyViolTable)
   (vt, err) = loop ci {
     initial vt = tbl;
     initial err: #none | #some(ZirError) = #none;
-    while ci < comp.len && match err { #none -> true, _ -> false };
+    while ci < comp.len && match err { #none -> true, #some(_) -> false };
     refs = s.idx.callable_outer_lam_refs.get(get_int(comp, ci, -1)) else #notFound -> empty_refs;
     (vt', err') = loop ri {
       initial v2 = vt;
       initial e2: #none | #some(ZirError) = #none;
-      while ri < refs.len && match e2 { #none -> true, _ -> false };
+      while ri < refs.len && match e2 { #none -> true, #some(_) -> false };
       r = refs[ri] else #outOfBounds -> OuterLamRef(lam_reg: -1, lam_nid: -1, value: -1);
       if get_bool(s.state, r.value, false) {
         e2' = #some(port_err(r.lam_reg, r.lam_nid, r.value, MSG_LAM_OUTER));
@@ -191,13 +191,13 @@ local summarize_scc_regions(s: ParametricSolver, comp: [int], tbl: PolyViolTable
     initial cur = s;
     initial vt = tbl;
     initial err: #none | #some(ZirError) = #none;
-    while ci < comp.len && match err { #none -> true, _ -> false };
+    while ci < comp.len && match err { #none -> true, #some(_) -> false };
     regs: [RegionId] = cur.idx.callable_regions[get_int(comp, ci, -1)] else #outOfBounds -> empty_r;
     (cur', vt', err') = loop ri {
       initial c = cur;
       initial v2 = vt;
       initial e2: #none | #some(ZirError) = #none;
-      while ri < regs.len && match e2 { #none -> true, _ -> false };
+      while ri < regs.len && match e2 { #none -> true, #some(_) -> false };
       rid = get_int(regs, ri, -1);
       match summarize_region(c.m, c.idx, c.summaries, rid, c.state, c.val_poly_slot, c.region_sums, v2) {
         #err(e) -> {

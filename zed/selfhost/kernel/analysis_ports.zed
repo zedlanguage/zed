@@ -2,6 +2,8 @@
 //! captured closures (`zed/selfhost/kernel/analysis_ports.zed`).
 //!
 //! Mirrors `crates/zed-kernel/src/analysis_ports.rs` 1-to-1 in `O(V + E)` iterative time.
+//!
+//! Mirrors: crates/zed-kernel/src/analysis_ports.rs
 
 import intern.interner.{SymId};
 
@@ -16,13 +18,33 @@ import kernel.value_coll_sort.{val_record_get};
 import kernel.value_types.{PatId, RecordEntry, TermId, ValArena, val_get};
 
 /// Worklist state `(tid, call_pos, cap_idx)` for eager port-push reachability.
+///
+/// ## Fields
+/// - [tid]: [TermId] field.
+/// - [call_pos]: `bool` field.
+/// - [cap_idx]: `int` field.
 struct EagerPushItem { tid: TermId, call_pos: bool, cap_idx: int }
 
 /// Computes a dense integer memo key for `(tid, call_pos, cap_idx)`.
+///
+/// ## Params
+/// - [item]: [EagerPushItem].
+///
+/// ## Returns
+/// `int` result.
 eager_visit_key(item: EagerPushItem) -> int = (item.tid.raw * 2 + (if item.call_pos then 1 else 0)) * 1048576
   + item.cap_idx;
 
 /// Pushes eager control-flow and general term children onto [work].
+///
+/// ## Params
+/// - [term]: [Term].
+/// - [call_pos]: `bool`.
+/// - [cap_idx]: `int`.
+/// - [work]: Array of [EagerPushItem].
+///
+/// ## Returns
+/// Array of [EagerPushItem] values.
 push_eager_control_children(
   term: Term,
   call_pos: bool,
@@ -86,6 +108,12 @@ push_eager_control_children(
 };
 
 /// State transition emitted by one step of the eager port-push traversal.
+///
+/// ## Fields
+/// - [found]: `bool` field.
+/// - [work]: Array of [EagerPushItem] field.
+/// - [defs_map]: `Map(int, [TermId])` field.
+/// - [caps_list]: `[[RecordEntry]]` field.
 struct EagerStepOut {
   found: bool,
   work: [EagerPushItem],
@@ -94,6 +122,17 @@ struct EagerStepOut {
 }
 
 /// Expands a called `#var(sym)` against let-definitions and captured closures.
+///
+/// ## Params
+/// - [va]: [ValArena].
+/// - [sym]: `SymId`.
+/// - [item]: [EagerPushItem].
+/// - [rest]: Array of [EagerPushItem].
+/// - [defs_map]: `Map(int, [TermId])`.
+/// - [caps_list]: `[[RecordEntry]]`.
+///
+/// ## Returns
+/// [EagerStepOut] result.
 step_eager_var_call(
   va: ValArena,
   sym: SymId,
@@ -127,6 +166,18 @@ step_eager_var_call(
 }
 
 /// Processes one visited term node for `has_eager_port_push_with_captures`.
+///
+/// ## Params
+/// - [va]: [ValArena].
+/// - [ports]: [MemoryPorts].
+/// - [item]: [EagerPushItem].
+/// - [term]: [Term].
+/// - [rest]: Array of [EagerPushItem].
+/// - [defs_map]: `Map(int, [TermId])`.
+/// - [caps_list]: `[[RecordEntry]]`.
+///
+/// ## Returns
+/// [EagerStepOut] result.
 step_eager_push_term(
   va: ValArena,
   ports: MemoryPorts,
@@ -170,10 +221,11 @@ step_eager_push_term(
     },
     #letBind(name, value, body) -> {
       prev = defs_map.get(name.raw) else #notFound -> empty_t;
+      cleared = defs_map.set(name.raw, empty_t);
       w1 = rest
         .push(EagerPushItem(tid: value, call_pos: false, cap_idx: item.cap_idx))
         .push(EagerPushItem(tid: body, call_pos: item.call_pos, cap_idx: item.cap_idx));
-      EagerStepOut(found: false, work: w1, defs_map: defs_map.set(name.raw, prev.push(value)), caps_list:)
+      EagerStepOut(found: false, work: w1, defs_map: cleared.set(name.raw, prev.push(value)), caps_list:)
     },
     #app(callee, args) -> {
       w0 = rest.push(EagerPushItem(tid: callee, call_pos: true, cap_idx: item.cap_idx));
@@ -196,6 +248,16 @@ step_eager_push_term(
 
 /// Returns `true` if [root] contains a non-`log` port push that may execute eagerly, following invoked
 /// lambdas, `Let`-bound lambdas, and captured closures (`has_eager_port_push_with_captures`).
+///
+/// ## Params
+/// - [va]: [ValArena].
+/// - [ta]: [TermArena].
+/// - [root]: [TermId].
+/// - [ports]: [MemoryPorts].
+/// - [captures]: Array of [RecordEntry].
+///
+/// ## Returns
+/// `bool` result.
 has_eager_port_push_with_captures(
   va: ValArena,
   ta: TermArena,
@@ -236,6 +298,15 @@ has_eager_port_push_with_captures(
 
 /// Returns `true` if [root] contains a non-`log` port push that may execute during evaluation
 /// (`analysis_ports.rs::has_eager_port_push`).
+///
+/// ## Params
+/// - [va]: [ValArena].
+/// - [ta]: [TermArena].
+/// - [root]: [TermId].
+/// - [ports]: [MemoryPorts].
+///
+/// ## Returns
+/// `bool` result.
 has_eager_port_push(
   va: ValArena,
   ta: TermArena,

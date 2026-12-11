@@ -3,6 +3,8 @@
 //!
 //! Mirrors `crates/zed-kernel/src/prim_str.rs` 1-to-1 across all 7 string primitives, supporting both
 //! materialized `Value::Bytes` and persistent `PBytes` handles via [CollStore].
+//!
+//! Mirrors: crates/zed-kernel/src/prim_str.rs
 
 import kernel.coll_store.{
   CollRes,
@@ -25,9 +27,19 @@ import num.int.{Int, int_is_negative};
 import num.int.convert.{int_to_i64};
 
 /// Tagged result of strict RFC 3629 UTF-8 byte decoding (`#ok(text) | #badEncoding`).
+///
+/// ## Variants
+/// - [#ok]: Carries `text: Utf8String`.
+/// - [#badEncoding]: Carries `pos: int`.
 type Utf8DecodeRes = #ok(text: Utf8String) | #badEncoding(pos: int);
 
 /// Converts a validated Unicode scalar [cp] into a single-character `Utf8String` safely.
+///
+/// ## Params
+/// - [cp]: `int`.
+///
+/// ## Returns
+/// `Utf8String` result.
 scalar_to_str(cp: int) -> Utf8String = if cp >= 0 {
   if cp <= 55295 { from_codepoint(cp) } else if cp >= 57344 {
     if cp <= 1114111 then from_codepoint(cp) else ""
@@ -38,6 +50,12 @@ scalar_to_str(cp: int) -> Utf8String = if cp >= 0 {
 ///
 /// Rejects overlong sequences, UTF-16 surrogates (`0xD800..=0xDFFF`), codepoints above `0x10FFFF`, truncated
 /// tails, and invalid continuation bytes.
+///
+/// ## Params
+/// - [raw]: `[int]`.
+///
+/// ## Returns
+/// [Utf8DecodeRes] result.
 decode_utf8_strict(raw: [int]) -> Utf8DecodeRes {
   n = raw.len;
   st = loop {
@@ -110,17 +128,46 @@ decode_utf8_strict(raw: [int]) -> Utf8DecodeRes {
 }
 
 /// Returns `true` when [vid] holds a `Value::Str`.
+///
+/// ## Params
+/// - [va]: [ValArena].
+/// - [vid]: [ValId].
+///
+/// ## Returns
+/// `bool` result.
 is_str_val(va: ValArena, vid: ValId) -> bool = match val_get(va, vid) { #str(_) -> true, _ -> false };
 
 /// Returns `true` when [vid] holds a `Value::Int`.
+///
+/// ## Params
+/// - [va]: [ValArena].
+/// - [vid]: [ValId].
+///
+/// ## Returns
+/// `bool` result.
 is_int_val(va: ValArena, vid: ValId) -> bool = match val_get(va, vid) { #int(_) -> true, _ -> false };
 
 /// Clamps an exact `Int` slice endpoint into `0..=total`.
+///
+/// ## Params
+/// - [x]: `Int`.
+/// - [total]: `int`.
+///
+/// ## Returns
+/// `int` result.
 clamp_str_endpoint(x: Int, total: int) -> int = if int_is_negative(x) { 0 } else {
   match int_to_i64(x) { #none -> total, n -> if n < 0 then 0 else if n > total then total else n }
 };
 
 /// Evaluates `Prim::StrFromCodepoint(cp)`.
+///
+/// ## Params
+/// - [va]: [ValArena].
+/// - [args]: Array of [ValId].
+/// - [atoms]: [BuiltinAtoms].
+///
+/// ## Returns
+/// [ValRes] result.
 eval_str_from_codepoint(va: ValArena, args: [ValId], atoms: BuiltinAtoms) -> ValRes {
   if args.len != 1 { #err(#typeMismatch(#strFromCodepoint)) } else {
     cp_val = args[0] else #outOfBounds -> ValId(raw: 0);
@@ -146,6 +193,14 @@ eval_str_from_codepoint(va: ValArena, args: [ValId], atoms: BuiltinAtoms) -> Val
 }
 
 /// Evaluates `Prim::StrCharAt(s, idx)`.
+///
+/// ## Params
+/// - [store]: [CollStore].
+/// - [args]: Array of [ValId].
+/// - [atoms]: [BuiltinAtoms].
+///
+/// ## Returns
+/// [CollRes] result.
 eval_str_char_at(store: CollStore, args: [ValId], atoms: BuiltinAtoms) -> CollRes {
   prim: Prim = #strCharAt;
   if args.len != 2 { #err(#typeMismatch(prim)) } else {
@@ -189,6 +244,14 @@ eval_str_char_at(store: CollStore, args: [ValId], atoms: BuiltinAtoms) -> CollRe
 }
 
 /// Evaluates `Prim::StrSlice(s, start, end)`.
+///
+/// ## Params
+/// - [store]: [CollStore].
+/// - [args]: Array of [ValId].
+/// - [atoms]: [BuiltinAtoms].
+///
+/// ## Returns
+/// [CollRes] result.
 eval_str_slice(store: CollStore, args: [ValId], atoms: BuiltinAtoms) -> CollRes {
   prim: Prim = #strSlice;
   if args.len != 3 { #err(#typeMismatch(prim)) } else {
@@ -231,6 +294,14 @@ eval_str_slice(store: CollStore, args: [ValId], atoms: BuiltinAtoms) -> CollRes 
 }
 
 /// Evaluates `Prim::StrByteAt(s, idx)`.
+///
+/// ## Params
+/// - [store]: [CollStore].
+/// - [args]: Array of [ValId].
+/// - [atoms]: [BuiltinAtoms].
+///
+/// ## Returns
+/// [CollRes] result.
 eval_str_byte_at(store: CollStore, args: [ValId], atoms: BuiltinAtoms) -> CollRes {
   prim: Prim = #strByteAt;
   if args.len != 2 { #err(#typeMismatch(prim)) } else {
@@ -274,6 +345,13 @@ eval_str_byte_at(store: CollStore, args: [ValId], atoms: BuiltinAtoms) -> CollRe
 }
 
 /// Evaluates `Prim::StrByteLen(s)`.
+///
+/// ## Params
+/// - [va]: [ValArena].
+/// - [args]: Array of [ValId].
+///
+/// ## Returns
+/// [ValRes] result.
 eval_str_byte_len(va: ValArena, args: [ValId]) -> ValRes {
   if args.len != 1 { #err(#typeMismatch(#strByteLen)) } else {
     s_val = args[0] else #outOfBounds -> ValId(raw: 0);
@@ -290,6 +368,13 @@ eval_str_byte_len(va: ValArena, args: [ValId]) -> ValRes {
 }
 
 /// Evaluates `Prim::StrBytes(s)`.
+///
+/// ## Params
+/// - [va]: [ValArena].
+/// - [args]: Array of [ValId].
+///
+/// ## Returns
+/// [ValRes] result.
 eval_str_bytes(va: ValArena, args: [ValId]) -> ValRes {
   if args.len != 1 { #err(#typeMismatch(#strBytes)) } else {
     s_val = args[0] else #outOfBounds -> ValId(raw: 0);
@@ -312,6 +397,14 @@ eval_str_bytes(va: ValArena, args: [ValId]) -> ValRes {
 }
 
 /// Evaluates `Prim::StrFromBytes(bs)` supporting both `Value::Bytes` and `PBytes` handles.
+///
+/// ## Params
+/// - [store]: [CollStore].
+/// - [args]: Array of [ValId].
+/// - [atoms]: [BuiltinAtoms].
+///
+/// ## Returns
+/// [CollRes] result.
 eval_str_from_bytes(store: CollStore, args: [ValId], atoms: BuiltinAtoms) -> CollRes {
   prim: Prim = #strFromBytes;
   if args.len != 1 { #err(#typeMismatch(prim)) } else {
@@ -336,6 +429,15 @@ eval_str_from_bytes(store: CollStore, args: [ValId], atoms: BuiltinAtoms) -> Col
 }
 
 /// Evaluates any of the 7 core string primitives against [store] (`prim_str.rs::eval_str_prim`).
+///
+/// ## Params
+/// - [store]: [CollStore].
+/// - [prim]: [Prim].
+/// - [args]: Array of [ValId].
+/// - [atoms]: [BuiltinAtoms].
+///
+/// ## Returns
+/// [CollRes] result.
 eval_str_prim_store(
   store: CollStore,
   prim: Prim,
@@ -353,6 +455,15 @@ eval_str_prim_store(
 };
 
 /// Evaluates a standalone core string primitive over materialized [va] (`prim_str.rs::eval_prim_str`).
+///
+/// ## Params
+/// - [va]: [ValArena].
+/// - [prim]: [Prim].
+/// - [args]: Array of [ValId].
+/// - [atoms]: [BuiltinAtoms].
+///
+/// ## Returns
+/// [ValRes] result.
 eval_prim_str(
   va: ValArena,
   prim: Prim,

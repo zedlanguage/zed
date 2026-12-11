@@ -54,6 +54,17 @@ import num.int.{int_to_string};
 import num.int.convert.{int_to_i64};
 
 /// Probes eager-push static analysis for direct, log-exempt, lambda, and captured-closure calls.
+///
+/// ## Params
+/// - [va]: [ValArena].
+/// - [ports]: [MemoryPorts].
+/// - [p_out]: `SymId`.
+/// - [p_log]: `SymId`.
+/// - [sx]: `SymId`.
+/// - [v1]: [ValId].
+///
+/// ## Returns
+/// `[int]` result.
 probe_eager_flags(
   va: ValArena,
   ports: MemoryPorts,
@@ -83,8 +94,15 @@ probe_eager_flags(
   ]
 }
 
-/// Probes `port_policy` (pure-region checks + BLAKE3 `0x49` derivation), `MemoryPorts` tx/capacity, and
+/// Probes `port_policy` (pure-region checks + BLAKE3 `0x49` derivation), [MemoryPorts] tx/capacity, and
 /// `has_eager_port_push`.
+///
+/// ## Params
+/// - [seed]: `int`.
+/// - [kp_int]: `int`.
+///
+/// ## Returns
+/// `[int]` result.
 probe_ports_and_analysis(seed: int, kp_int: int) -> [int] {
   (it0, atoms) = builtin_atoms_from_interner(interner_new());
   (it1, p_in) = interner_intern(it0, "in_port");

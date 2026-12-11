@@ -2,6 +2,8 @@
 //!
 //! Mirrors the `format_value_diag` section of `crates/zed-kernel/src/keypath_hash.rs` 1-to-1 with zero native
 //! recursion.
+//!
+//! Mirrors: crates/zed-kernel/src/keypath_hash.rs
 
 import intern.interner.{StringInterner, SymId, interner_resolve_or_empty};
 
@@ -22,9 +24,24 @@ import num.int.{int_to_string};
 import num.rat.{rat_to_string};
 
 /// Worklist task for iterative diagnostic value formatting (`keypath_hash.rs::DiagTask`).
+///
+/// ## Variants
+/// - [#val]: Carries [ValId].
+/// - [#text]: Carries `Utf8String`.
+/// - [#fieldPrefix]: Carries `Utf8String`.
 type DiagTask = #val(ValId) | #text(Utf8String) | #fieldPrefix(Utf8String);
 
 /// Pushes a joined diagnostic sequence `open e0, e1, ... close` onto [stack].
+///
+/// ## Params
+/// - [out]: `Utf8String`.
+/// - [open]: `Utf8String`.
+/// - [close]: `Utf8String`.
+/// - [items]: Array of [ValId].
+/// - [stack]: Array of [DiagTask].
+///
+/// ## Returns
+/// `( Utf8String, [DiagTask], )` result.
 push_joined_diag(out: Utf8String, open: Utf8String, close: Utf8String, items: [ValId], stack: [DiagTask]) -> (
   Utf8String,
   [DiagTask],
@@ -42,6 +59,16 @@ push_joined_diag(out: Utf8String, open: Utf8String, close: Utf8String, items: [V
 }
 
 /// Renders one `ValNode` onto the diagnostic output and worklist.
+///
+/// ## Params
+/// - [va]: [ValArena].
+/// - [vid]: [ValId].
+/// - [interner]: `StringInterner`.
+/// - [out]: `Utf8String`.
+/// - [rest]: Array of [DiagTask].
+///
+/// ## Returns
+/// `( Utf8String, [DiagTask], )` result.
 step_diag_val(va: ValArena, vid: ValId, interner: StringInterner, out: Utf8String, rest: [DiagTask]) -> (
   Utf8String,
   [DiagTask],
@@ -88,6 +115,14 @@ step_diag_val(va: ValArena, vid: ValId, interner: StringInterner, out: Utf8Strin
 };
 
 /// Iteratively formats [root] for diagnostic provenance strings (`keypath_hash.rs::format_value_diag`).
+///
+/// ## Params
+/// - [va]: [ValArena].
+/// - [root]: [ValId].
+/// - [interner]: `StringInterner`.
+///
+/// ## Returns
+/// `Utf8String` result.
 format_value_diag(va: ValArena, root: ValId, interner: StringInterner) -> Utf8String {
   empty_d: [DiagTask] = [];
   loop {

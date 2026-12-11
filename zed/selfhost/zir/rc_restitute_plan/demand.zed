@@ -356,25 +356,27 @@ region_demands_owned(
   borrows: BorrowPlan,
   root_rid: RegionId,
   ov: ValueId,
-) -> bool = loop _step {
-  initial stack: [RegionId] = [root_rid];
-  initial found = false;
-  while stack.len > 0 && !found;
-  rid = get_int(stack, stack.len - 1, -1);
-  rest = stack.slice(0, stack.len - 1);
-  match m.regions[rid] {
-    #outOfBounds -> {
-      stack' = rest;
-    },
-    reg -> if ids_contain(reg.results, ov) {
-      found' = true;
-    } else {
-      (hit, pushed) = scan_region_demand(m, liveness, borrows, reg.nodes, ov, rest);
-      (found', stack') = (hit, pushed);
-    },
-  };
-  found
-};
+) -> bool {
+  empty_r: [RegionId] = [];
+  loop _step {
+    initial stack: [RegionId] = [root_rid];
+    initial found = false;
+    while stack.len > 0 && !found;
+    (rest, rid) = stack.pop() else #empty -> (empty_r, -1);
+    match m.regions[rid] {
+      #outOfBounds -> {
+        stack' = rest;
+      },
+      reg -> if ids_contain(reg.results, ov) {
+        found' = true;
+      } else {
+        (hit, pushed) = scan_region_demand(m, liveness, borrows, reg.nodes, ov, rest);
+        (found', stack') = (hit, pushed);
+      },
+    };
+    found
+  }
+}
 
 /// Scans the nodes of one region for an owned use of [ov], pushing `Gamma` branches and `ElseHandle` bodies
 /// that use [ov] (the node loop of Rust `region_demands_owned`).

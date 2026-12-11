@@ -3,7 +3,7 @@
 //!
 //! Mirrors: crates/zed-zir/src/reuse_loop_trmc.rs
 
-import zir.arr.{contains_int, get_bool, get_int};
+import zir.arr.{concat_ints, contains_int, get_bool, get_int};
 
 import zir.ir.{Region, ZirModule, zir_node_inputs};
 
@@ -25,6 +25,14 @@ local region_at(m: ZirModule, rid: RegionId) -> Region {
 local region_exists(m: ZirModule, rid: RegionId) -> bool = rid >= 0 && rid < m.regions.len;
 
 /// Returns `true` iff node [nid] is `Apply { target: Direct(fid) }`.
+///
+/// ## Params
+/// - [m]: Target [ZirModule].
+/// - [fid]: Enclosing [FuncId] checked for self-recursion.
+/// - [nid]: Candidate [NodeId].
+///
+/// ## Returns
+/// `true` iff [nid] is a direct self-call to [fid].
 node_is_self_call(m: ZirModule, fid: FuncId, nid: NodeId) -> bool = match trmc_node_kind(m, nid) {
   #some(kind) -> match kind {
     #apply(t) -> match t { #direct(c) -> c == fid, #indirect -> false },
@@ -35,98 +43,157 @@ node_is_self_call(m: ZirModule, fid: FuncId, nid: NodeId) -> bool = match trmc_n
 
 /// Appends the direct child regions of node [nid] to [stk] (Rust `push_node_children`); a missing node or a
 /// lookup error adds nothing.
+///
+/// ## Params
+/// - [m]: Target [ZirModule].
+/// - [nid]: Node whose child regions are collected.
+/// - [stk]: Owned [RegionId] stack updated in place (`RC=1`).
+///
+/// ## Returns
+/// Extended `[RegionId]` stack.
 push_node_children(m: ZirModule, nid: NodeId, stk: [RegionId]) -> [RegionId] = match trmc_node_kind(m, nid) {
-  #some(kind) -> match collect_child_regions(m, kind) { #err(_) -> stk, rs -> stk.concat(rs) },
+  #some(kind) -> match collect_child_regions(m, kind) { #err(_) -> stk, rs -> concat_ints(stk, rs) },
   #none -> stk,
 };
 
 /// Returns `true` iff any node in the subtree of [root] other than [allowed_node] reads [target], or any
 /// nested region (not [root] itself) yields [target] (Rust `region_uses_value_except`).
+///
+/// ## Params
+/// - [m]: Target [ZirModule].
+/// - [root]: Root [RegionId] to search iteratively.
+/// - [target]: [ValueId] whose uses are sought.
+/// - [allowed_node]: Optional [NodeId] excluded from the use check.
+///
+/// ## Returns
+/// `true` when any disallowed use of [target] is found.
 region_uses_value_except(
   m: ZirModule,
   root: RegionId,
   target: ValueId,
   allowed_node: #none | #some(NodeId),
-) -> bool = loop {
-  initial stk: [RegionId] = [root];
-  initial .hit = false;
-  while stk.len > 0 && !hit;
-  (rest, rid) = stk.pop() else #empty -> ([], -1);
-  reg = region_at(m, rid);
-  res_hit = region_exists(m, rid) && rid != root && contains_int(reg.results, target);
-  r = loop i {
-    initial .h = res_hit;
-    initial .st: [RegionId] = rest;
-    while i < reg.nodes.len && !h;
-    nid = get_int(reg.nodes, i, -1);
-    allowed = match allowed_node { #some(a) -> a == nid, #none -> false };
-    reads = match zir_node_inputs(m, nid) { #some(ins) -> contains_int(ins, target), #none -> false };
-    h_n = !allowed && reads;
-    h' = h_n;
-    st' = if h_n { st } else { push_node_children(m, nid, st) };
-  };
-  stk' = r.st;
-  hit' = r.h;
-}.hit;
+) -> bool {
+  empty_r: [RegionId] = [];
+  loop {
+    initial stk: [RegionId] = [root];
+    initial .hit = false;
+    while stk.len > 0 && !hit;
+    (rest, rid) = stk.pop() else #empty -> (empty_r, -1);
+    reg = region_at(m, rid);
+    res_hit = region_exists(m, rid) && rid != root && contains_int(reg.results, target);
+    r = loop i {
+      initial .h = res_hit;
+      initial .st: [RegionId] = rest;
+      while i < reg.nodes.len && !h;
+      nid = get_int(reg.nodes, i, -1);
+      allowed = match allowed_node { #some(a) -> a == nid, #none -> false };
+      reads = match zir_node_inputs(m, nid) { #some(ins) -> contains_int(ins, target), #none -> false };
+      h_n = !allowed && reads;
+      h' = h_n;
+      st' = if h_n { st } else { push_node_children(m, nid, st) };
+    };
+    stk' = r.st;
+    hit' = r.h;
+  }.hit
+}
 
 /// Returns `true` iff the subtree of [root] defines a keypath value, or holds a remapped, `Return` or
 /// `PortCall` node (Rust `region_has_trmc_forbidden_node`).
+///
+/// ## Params
+/// - [m]: Target [ZirModule].
+/// - [root]: Root [RegionId] to scan.
+/// - [remap_nodes]: Dense boolean mask marking remapped nodes.
+/// - [keypath_regions]: Dense boolean mask marking regions defining keypath values.
+///
+/// ## Returns
+/// `true` iff any TRMC-forbidden construct appears inside [root].
 region_has_trmc_forbidden_node(
   m: ZirModule,
   root: RegionId,
   remap_nodes: [bool],
   keypath_regions: [bool],
-) -> bool = loop {
-  initial stk: [RegionId] = [root];
-  initial .hit = false;
-  while stk.len > 0 && !hit;
-  (rest, rid) = stk.pop() else #empty -> ([], -1);
-  nodes = region_at(m, rid).nodes;
-  r = loop i {
-    initial .h = get_bool(keypath_regions, rid, false);
-    initial .st: [RegionId] = rest;
-    while i < nodes.len && !h;
-    nid = get_int(nodes, i, -1);
-    kind_bad = match trmc_node_kind(m, nid) {
-      #some(kind) -> match kind { #returnNode -> true, #portCall(_, _) -> true, _ -> false },
-      #none -> false,
+) -> bool {
+  empty_r: [RegionId] = [];
+  loop {
+    initial stk: [RegionId] = [root];
+    initial .hit = false;
+    while stk.len > 0 && !hit;
+    (rest, rid) = stk.pop() else #empty -> (empty_r, -1);
+    nodes = region_at(m, rid).nodes;
+    r = loop i {
+      initial .h = get_bool(keypath_regions, rid, false);
+      initial .st: [RegionId] = rest;
+      while i < nodes.len && !h;
+      nid = get_int(nodes, i, -1);
+      kind_bad = match trmc_node_kind(m, nid) {
+        #some(kind) -> match kind { #returnNode -> true, #portCall(_, _) -> true, _ -> false },
+        #none -> false,
+      };
+      h_n = get_bool(remap_nodes, nid, false) || kind_bad;
+      h' = h_n;
+      st' = if h_n { st } else { push_node_children(m, nid, st) };
     };
-    h_n = get_bool(remap_nodes, nid, false) || kind_bad;
-    h' = h_n;
-    st' = if h_n { st } else { push_node_children(m, nid, st) };
-  };
-  stk' = r.st;
-  hit' = r.h;
-}.hit;
+    stk' = r.st;
+    hit' = r.h;
+  }.hit
+}
 
 /// Returns `true` iff any node in the subtree of [root] is `Apply { target: Direct(fid) }` (Rust
 /// `region_has_self_call`).
-region_has_self_call(m: ZirModule, fid: FuncId, root: RegionId) -> bool = loop {
-  initial stk: [RegionId] = [root];
-  initial .hit = false;
-  while stk.len > 0 && !hit;
-  (rest, rid) = stk.pop() else #empty -> ([], -1);
-  nodes = region_at(m, rid).nodes;
-  r = loop i {
-    initial .h = false;
-    initial .st: [RegionId] = rest;
-    while i < nodes.len && !h;
-    nid = get_int(nodes, i, -1);
-    h_n = node_is_self_call(m, fid, nid);
-    h' = h_n;
-    st' = if h_n { st } else { push_node_children(m, nid, st) };
-  };
-  stk' = r.st;
-  hit' = r.h;
-}.hit;
+///
+/// ## Params
+/// - [m]: Target [ZirModule].
+/// - [fid]: Target [FuncId].
+/// - [root]: Root [RegionId] to walk iteratively.
+///
+/// ## Returns
+/// `true` iff a direct call to [fid] exists in [root].
+region_has_self_call(m: ZirModule, fid: FuncId, root: RegionId) -> bool {
+  empty_r: [RegionId] = [];
+  loop {
+    initial stk: [RegionId] = [root];
+    initial .hit = false;
+    while stk.len > 0 && !hit;
+    (rest, rid) = stk.pop() else #empty -> (empty_r, -1);
+    nodes = region_at(m, rid).nodes;
+    r = loop i {
+      initial .h = false;
+      initial .st: [RegionId] = rest;
+      while i < nodes.len && !h;
+      nid = get_int(nodes, i, -1);
+      h_n = node_is_self_call(m, fid, nid);
+      h' = h_n;
+      st' = if h_n { st } else { push_node_children(m, nid, st) };
+    };
+    stk' = r.st;
+    hit' = r.h;
+  }.hit
+}
 
 /// Returns `true` iff node [nid] is a direct self-call of [fid] or holds one in a child region (Rust
 /// `region_or_node_has_self_call`).
+///
+/// ## Params
+/// - [m]: Target [ZirModule].
+/// - [fid]: Target [FuncId].
+/// - [nid]: Candidate [NodeId].
+///
+/// ## Returns
+/// `true` when [nid] or a descendant calls [fid] directly.
 region_or_node_has_self_call(m: ZirModule, fid: FuncId, nid: NodeId) -> bool = node_is_self_call(m, fid, nid)
   || node_children_have_self_call(m, fid, nid);
 
 /// Returns `true` iff a child region of node [nid] holds a direct self-call of [fid] (Rust
 /// `node_children_have_self_call`).
+///
+/// ## Params
+/// - [m]: Target [ZirModule].
+/// - [fid]: Target [FuncId].
+/// - [nid]: Parent [NodeId].
+///
+/// ## Returns
+/// `true` when any child region of [nid] contains a direct call to [fid].
 node_children_have_self_call(m: ZirModule, fid: FuncId, nid: NodeId) -> bool {
   children = push_node_children(m, nid, []);
   loop i {

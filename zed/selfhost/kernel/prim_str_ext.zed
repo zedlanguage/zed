@@ -4,6 +4,8 @@
 //! Mirrors `crates/zed-kernel/src/prim_str_ext.rs` 1-to-1: produces persistent `PVec` handles in [CollStore]
 //! mode (`eval_str_ext_prim_store`) and materialized `Value::Family` results in standalone mode
 //! (`eval_prim_str_ext`).
+//!
+//! Mirrors: crates/zed-kernel/src/prim_str_ext.rs
 
 import intern.unicode_case.{utf8_decode_scalars};
 
@@ -28,9 +30,23 @@ import kernel.term_prim.{Prim};
 import kernel.value_types.{ValArena, ValId, val_get, val_i64, val_is_atom, val_str};
 
 /// Returns `true` when [vid] holds a `Value::Str`.
+///
+/// ## Params
+/// - [va]: [ValArena].
+/// - [vid]: [ValId].
+///
+/// ## Returns
+/// `bool` result.
 is_str_val(va: ValArena, vid: ValId) -> bool = match val_get(va, vid) { #str(_) -> true, _ -> false };
 
 /// Stores `[ValId]` elements into [store]'s persistent `PVec` arena and returns a `Value::Lazy`.
+///
+/// ## Params
+/// - [store]: [CollStore].
+/// - [vals]: Array of [ValId].
+///
+/// ## Returns
+/// `(CollStore, ValId)` result.
 store_pvec_vals(store: CollStore, vals: [ValId]) -> (CollStore, ValId) {
   raw_ids = loop i {
     initial .out: [int] = [];
@@ -49,6 +65,13 @@ store_pvec_vals(store: CollStore, vals: [ValId]) -> (CollStore, ValId) {
 }
 
 /// Evaluates `Prim::StrCodepoints(s)` returning a persistent `PVec` of `Value::Int` codepoints.
+///
+/// ## Params
+/// - [store]: [CollStore].
+/// - [args]: Array of [ValId].
+///
+/// ## Returns
+/// [CollRes] result.
 eval_str_codepoints(store: CollStore, args: [ValId]) -> CollRes {
   prim: Prim = #strCodepoints;
   if args.len != 1 { #err(#typeMismatch(prim)) } else {
@@ -83,6 +106,14 @@ eval_str_codepoints(store: CollStore, args: [ValId]) -> CollRes {
 }
 
 /// Evaluates `Prim::StrSplit(s, sep)` returning a persistent `PVec` of `Value::Str` segments.
+///
+/// ## Params
+/// - [store]: [CollStore].
+/// - [args]: Array of [ValId].
+/// - [atoms]: [BuiltinAtoms].
+///
+/// ## Returns
+/// [CollRes] result.
 eval_str_split(store: CollStore, args: [ValId], atoms: BuiltinAtoms) -> CollRes {
   prim: Prim = #strSplit;
   if args.len != 2 { #err(#typeMismatch(prim)) } else {
@@ -139,6 +170,14 @@ eval_str_split(store: CollStore, args: [ValId], atoms: BuiltinAtoms) -> CollRes 
 }
 
 /// Evaluates `StrLower`, `StrUpper`, or `StrTrim` on a unary `Value::Str`.
+///
+/// ## Params
+/// - [va]: [ValArena].
+/// - [prim]: [Prim].
+/// - [args]: Array of [ValId].
+///
+/// ## Returns
+/// [ValRes] result.
 eval_str_unary_transform(va: ValArena, prim: Prim, args: [ValId]) -> ValRes {
   if args.len != 1 { #err(#typeMismatch(prim)) } else {
     s_val = args[0] else #outOfBounds -> ValId(raw: 0);
@@ -156,6 +195,15 @@ eval_str_unary_transform(va: ValArena, prim: Prim, args: [ValId]) -> ValRes {
 }
 
 /// Evaluates an extended string primitive against [store] (`prim_str_ext.rs::eval_str_ext_prim`).
+///
+/// ## Params
+/// - [store]: [CollStore].
+/// - [prim]: [Prim].
+/// - [args]: Array of [ValId].
+/// - [atoms]: [BuiltinAtoms].
+///
+/// ## Returns
+/// [CollRes] result.
 eval_str_ext_prim_store(
   store: CollStore,
   prim: Prim,
@@ -172,6 +220,15 @@ eval_str_ext_prim_store(
 
 /// Evaluates a standalone extended string primitive (`prim_str_ext.rs::eval_prim_str_ext`), materializing any
 /// returned `PVec` into a `0..n`-indexed `Value::Family`.
+///
+/// ## Params
+/// - [va]: [ValArena].
+/// - [prim]: [Prim].
+/// - [args]: Array of [ValId].
+/// - [atoms]: [BuiltinAtoms].
+///
+/// ## Returns
+/// [ValRes] result.
 eval_prim_str_ext(
   va: ValArena,
   prim: Prim,

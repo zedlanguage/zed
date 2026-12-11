@@ -101,7 +101,7 @@ summarize_region(
   (st_nodes, node_err) = loop ni {
     initial cur = LinState(acc: region_accum_empty(), sums:, pv: poly_viols);
     initial err: #none | #some(ZirError) = #none;
-    while ni < region.nodes.len && match err { #none -> true, _ -> false };
+    while ni < region.nodes.len && match err { #none -> true, #some(_) -> false };
     // Errors inside a node are attributed to that node.
     match check_node_linearity(c0 with { nid = get_int(region.nodes, ni, -1) }, cur) {
       #err(e) -> {
@@ -146,7 +146,7 @@ local check_exit_values(c: LinCtx, st: LinState, vals: [ValueId]) -> #ok(LinStat
     initial seen_poly = token_set_empty();
     initial pv = st.pv;
     initial err: #none | #some(ZirError) = #none;
-    while i < vals.len && match err { #none -> true, _ -> false };
+    while i < vals.len && match err { #none -> true, #some(_) -> false };
     raw_v = get_int(vals, i, -1);
     tok: LinearToken = #val(canon_val(c.m, raw_v));
     if token_set_contains(st.acc.consumed_fixed, tok) {
@@ -328,7 +328,7 @@ local consume_apply_args(c: LinCtx, st: LinState, args: [ValueId]) -> #ok(LinSta
   (st_end, first_err) = loop i {
     initial cur = st;
     initial err: #none | #some(ZirError) = #none;
-    while i < args.len && match err { #none -> true, _ -> false };
+    while i < args.len && match err { #none -> true, #some(_) -> false };
     v = get_int(args, i, -1);
     if get_bool(c.state, v, false) {
       match lin_ctx_consume(c, cur.acc.consumed_fixed, #val(canon_val(c.m, v)), v, MSG_FORK) {

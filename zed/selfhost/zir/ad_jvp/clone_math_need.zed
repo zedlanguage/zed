@@ -26,9 +26,18 @@ import intern.interner.{sym_id};
 import span.types.{span_synthetic};
 
 /// One needed primal math helper or transitive callee to clone verbatim.
+///
+/// ## Fields
+/// - [func]: Source [FuncId] to clone verbatim into the differentiated module.
+/// - [op]: Optional [OptMathOp] tag (`#some(op)` for catalog math functions, `#none` for transitive helpers).
 struct MathCloneNeed { func: FuncId, op: OptMathOp }
 
-/// Internal seeding accumulator for `collect_needed_math_clones`.
+/// Internal seeding accumulator for [collect_needed_math_clones].
+///
+/// ## Fields
+/// - [seen]: Set of already-seeded source `FuncId`s preventing duplicate work.
+/// - [entries]: Map from seeded `FuncId` to optional catalog [OptMathOp].
+/// - [queue]: BFS worklist of seeded `FuncId`s awaiting transitive callee expansion.
 local struct SeedAcc { seen: Map(int, bool), entries: Map(int, OptMathOp), queue: [int] }
 
 /// Returns a default `FuncDef` for unreachable bounds fallbacks.
@@ -106,12 +115,13 @@ local seed_from_targets(src: ZirModule, target_funcs: [int], config: JvpConfig, 
       },
     };
   };
+  empty_i: [int] = [];
   loop {
     initial .acc = init.acc;
     initial reg_seen = init.reg_seen;
     initial reg_stack = init.reg_stack;
     while reg_stack.len > 0;
-    (rest, rid) = reg_stack.pop() else #empty -> (reg_stack, -1);
+    (rest, rid) = reg_stack.pop() else #empty -> (empty_i, -1);
     reg = src.regions[rid] else #outOfBounds -> empty_reg();
     step = loop j {
       initial .a = acc;
@@ -161,12 +171,12 @@ local expand_transitive_math_callees(src: ZirModule, config: JvpConfig, acc0: Se
     initial .acc = acc0;
     initial reg_seen: Map(int, bool) = Map();
     while acc.queue.len > 0;
-    (q_rest, fid) = acc.queue.pop() else #empty -> (acc.queue, -1);
+    empty_s: [int] = [];
+    (q_rest, fid) = acc.queue.pop() else #empty -> (empty_s, -1);
     a0 = acc with { queue = q_rest };
     body = if fid >= 0 && fid < src.funcs.len {
       (src.funcs[fid] else #outOfBounds -> empty_func()).body
     } else { -1 };
-    empty_s: [int] = [];
     rs0 = if body >= 0 && !reg_seen.contains(body) then reg_seen.set(body, true) else reg_seen;
     stk0: [int] = if body >= 0 && !reg_seen.contains(body) then [body] else empty_s;
     inner = loop {
@@ -174,7 +184,7 @@ local expand_transitive_math_callees(src: ZirModule, config: JvpConfig, acc0: Se
       initial .rs = rs0;
       initial stk: [int] = stk0;
       while stk.len > 0;
-      (s_rest, rid) = stk.pop() else #empty -> (stk, -1);
+      (s_rest, rid) = stk.pop() else #empty -> (empty_s, -1);
       reg = src.regions[rid] else #outOfBounds -> empty_reg();
       nstep = loop j {
         initial .a1 = a;
@@ -220,6 +230,16 @@ local expand_transitive_math_callees(src: ZirModule, config: JvpConfig, acc0: Se
 }
 
 /// Computes the exact sorted set of primal math helpers and transitive callees needed for JVP.
+///
+/// ## Params
+/// - [src]: Source [ZirModule].
+/// - [root]: Optional root function ([OptInt]); `#none` seeds the entire math catalog, `#some(_)` scans
+///   [target_funcs].
+/// - [target_funcs]: Reachable target `FuncId`s being differentiated.
+/// - [config]: Active [JvpConfig] carrying the math catalog.
+///
+/// ## Returns
+/// Deterministically sorted `[MathCloneNeed]` entries in ascending `FuncId` order.
 collect_needed_math_clones(
   src: ZirModule,
   root: OptInt,

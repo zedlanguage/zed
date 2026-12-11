@@ -3,6 +3,8 @@
 //!
 //! Mirrors `crates/zed-kernel/src/family_fold.rs` 1-to-1 (`Reindex` materialization split to
 //! `kernel.family_reindex`).
+//!
+//! Mirrors: crates/zed-kernel/src/family_fold.rs
 
 import intern.interner.{SymId};
 
@@ -49,10 +51,21 @@ import kernel.value_ord.{canonical_sorted_entries, map_has_symbol_key};
 import kernel.value_types.{Closure, FamilyEntry, FamilyId, TermId, ValId, val_get, val_is_atom};
 
 /// Result of collecting all `(values, folded_keys)` from a finite family for folding.
+///
+/// ## Variants
+/// - [#ok]: Carries `s: EvalSession, vals: [ValId], keys: [ValId]`.
+/// - [#brk]: Carries `s: EvalSession, brk: EvalBreak`.
 type FoldCollectRes = #ok(s: EvalSession, vals: [ValId], keys: [ValId])
   | #brk(s: EvalSession, brk: EvalBreak);
 
 /// Recognizes a pure binary addition closure `(a, b) -> a + b` or `(a, b) -> b + a` (`is_float_add_closure`).
+///
+/// ## Params
+/// - [arena]: [TermArena].
+/// - [cl]: [Closure].
+///
+/// ## Returns
+/// `bool` result.
 is_float_add_closure(arena: TermArena, cl: Closure) -> bool = if cl.params.len != 2 { false } else {
   p0 = cl.params[0] else #outOfBounds -> SymId(raw: 0);
   p1 = cl.params[1] else #outOfBounds -> SymId(raw: 0);
@@ -72,12 +85,29 @@ is_float_add_closure(arena: TermArena, cl: Closure) -> bool = if cl.params.len !
 };
 
 /// Returns [entries] in canonical key order under optional `s.interner` (`ordered_map_entries`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [entries]: Array of [FamilyEntry].
+///
+/// ## Returns
+/// Array of [FamilyEntry] values.
 ordered_map_entries(s: EvalSession, entries: [FamilyEntry]) -> [FamilyEntry] = if s.interner.has
   && map_has_symbol_key(s.store.vals, entries) {
   canonical_sorted_entries(s.store.vals, entries, s.interner.it)
 } else { entries };
 
 /// Extracts a nested child family map for multi-depth folding (`extract_nested_child_map`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [h]: [EvalHooks].
+/// - [val]: [ValId].
+/// - [target_depth]: `int`.
+/// - [current_depth]: `int`.
+///
+/// ## Returns
+/// [EvalBreakMapRes] result.
 extract_nested_child_map(
   s: EvalSession,
   h: EvalHooks,
@@ -107,6 +137,13 @@ local struct FoldCollectSt {
 }
 
 /// Steps [collect_fold_entries] once per cursor item.
+///
+/// ## Params
+/// - [st]: [FoldCollectSt].
+/// - [h]: [EvalHooks].
+///
+/// ## Returns
+/// [FoldCollectSt] result.
 local step_collect_fold(st: FoldCollectSt, h: EvalHooks) -> FoldCollectSt = match call_next_cursor_item(
   st.s,
   h,
@@ -124,6 +161,14 @@ local step_collect_fold(st: FoldCollectSt, h: EvalHooks) -> FoldCollectSt = matc
 };
 
 /// Streams all values (and keys when provenance is active) of finite [fid] (`collect_fold_entries`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [h]: [EvalHooks].
+/// - [fid]: [FamilyId].
+///
+/// ## Returns
+/// [FoldCollectRes] result.
 collect_fold_entries(s: EvalSession, h: EvalHooks, fid: FamilyId) -> FoldCollectRes = if family_is_unbounded(
   s.families,
   fid,
@@ -189,6 +234,10 @@ local fold_flat_prim(
 };
 
 /// Step result for iterative multi-depth primitive fold.
+///
+/// ## Variants
+/// - [#cont]: Carries `s: EvalSession, stack: [FoldNestedFrame], pushed: int`.
+/// - [#brk]: Carries `s: EvalSession, pushed: int, brk: EvalBreak`.
 type NestedStepRes = #cont(s: EvalSession, stack: [FoldNestedFrame], pushed: int)
   | #brk(s: EvalSession, pushed: int, brk: EvalBreak);
 
@@ -342,6 +391,19 @@ local drive_fold_nested(
 }
 
 /// Evaluates a primitive `Fold` at nesting depth [depth] (`eval_fold_prim`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [h]: [EvalHooks].
+/// - [fold_tid]: [OptTermId].
+/// - [source]: [ValId].
+/// - [prim]: [Prim].
+/// - [identity]: [OptVal].
+/// - [depth]: `int`.
+/// - [policy]: [FoldPolicy].
+///
+/// ## Returns
+/// [EvalBreakValRes] result.
 eval_fold_prim(
   s: EvalSession,
   h: EvalHooks,
@@ -365,6 +427,10 @@ eval_fold_prim(
 };
 
 /// Result of validating a closure `Fold` before entering its trampoline (`validate_closure_fold`).
+///
+/// ## Variants
+/// - [#ok]: Carries `s: EvalSession, short_circuit: OptVal`.
+/// - [#brk]: Carries `s: EvalSession, brk: EvalBreak`.
 type ValidateFoldRes = #ok(s: EvalSession, short_circuit: OptVal) | #brk(s: EvalSession, brk: EvalBreak);
 
 /// Validates closure callable/arity/policy and short-circuits failure atoms (`validate_closure_fold`).

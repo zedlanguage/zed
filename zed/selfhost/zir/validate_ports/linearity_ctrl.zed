@@ -50,7 +50,7 @@ import zir.validate_ports.types_lin.{
   lin_ctx_record_poly_viol,
 };
 
-import zir.arr.{get_bool, get_int};
+import zir.arr.{concat_ints, get_bool, get_int};
 
 import zir.ir_ids.{RegionId, ValueId};
 
@@ -74,8 +74,11 @@ import zir.ir_ops.{ElseArm, IdSpan, OptRegionId};
 /// `#some(token)`, or `#none` when both sets are empty.
 local first_token(a: TokenSet, b: TokenSet) -> #some(LinearToken) | #none {
   // Map key order stands in for Rust's hash-set iteration order; any member is a valid witness.
-  keys = a.keys().concat(b.keys());
-  if keys.len > 0 { #some(linear_token_from_key(keys[0] else #outOfBounds -> 0)) } else { #none }
+  ak = a.keys();
+  if ak.len > 0 { #some(linear_token_from_key(ak[0] else #outOfBounds -> 0)) } else {
+    bk = b.keys();
+    if bk.len > 0 { #some(linear_token_from_key(bk[0] else #outOfBounds -> 0)) } else { #none }
+  }
 }
 
 /// Records [reason] on every `#val` token of [toks], skipping `#rootPort` tokens.
@@ -128,16 +131,16 @@ check_theta_lin(c: LinCtx, st: LinState, body: RegionId, ins: [ValueId]) -> #ok(
       pv1 = record_val_tokens(
         c,
         st1.pv,
-        sub.poly.consumed_outer.keys().concat(sub.poly.returned_outer.keys()),
+        concat_ints(sub.poly.consumed_outer.keys(), sub.poly.returned_outer.keys()),
         MSG_THETA_OUTER,
       );
       cond = get_int(breg.results, 0, -1);
       pv2 = if cond >= 0 then lin_ctx_record_poly_viol(c, pv1, cond, MSG_BAD_OUT) else pv1;
-      fixed_idx = sub.fixed.consumed_param_indices.concat(sub.fixed.returned_param_indices);
+      fixed_idx = concat_ints(sub.fixed.consumed_param_indices, sub.fixed.returned_param_indices);
       match first_unit_input(c, fixed_idx, ins) {
         #some(fv) -> #err(lin_ctx_err(c, fv, MSG_BAD_IN)),
         #none -> {
-          poly_idx = sub.poly.consumed_param_indices.concat(sub.poly.returned_param_indices);
+          poly_idx = concat_ints(sub.poly.consumed_param_indices, sub.poly.returned_param_indices);
           pv3 = record_unit_params(c, pv2, poly_idx, ins, breg.params);
           match child_used_owned(c, sub.fixed, true, ins, 0) {
             #err(e) -> #err(e),
@@ -288,7 +291,7 @@ local else_arm_union(c: LinCtx, st: LinState, handlers: [RegionId], fwd: [ValueI
     initial pu = token_set_empty();
     initial cur = st;
     initial err: #none | #some(ZirError) = #none;
-    while hi < handlers.len && match err { #none -> true, _ -> false };
+    while hi < handlers.len && match err { #none -> true, #some(_) -> false };
     match lin_child_used(c, cur, get_int(handlers, hi, -1), fwd, 1) {
       #err(e) -> {
         err' = #some(e);
@@ -392,7 +395,7 @@ local consume_fwd_params(c: LinCtx, set0: TokenSet, idxs: [int], fwd: [ValueId])
   (set_end, first_err) = loop i {
     initial set = set0;
     initial err: #none | #some(ZirError) = #none;
-    while i < idxs.len && match err { #none -> true, _ -> false };
+    while i < idxs.len && match err { #none -> true, #some(_) -> false };
     fv = get_int(fwd, get_int(idxs, i, -1), -1);
     if fv >= 0 {
       match lin_ctx_consume(c, set, #val(canon_val(c.m, fv)), fv, MSG_ALIAS_CHILD) {

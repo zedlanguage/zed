@@ -35,7 +35,7 @@ import zir.validate_ports.types.{
 
 import ds.id.{set_bool};
 
-import zir.arr.{get_bool, get_int};
+import zir.arr.{concat_ints, get_bool, get_int};
 
 import zir.ir_ids.{NodeId, RegionId, ValueId};
 
@@ -70,13 +70,13 @@ local scc_values(s: ParametricSolver, comp: [int]) -> [ValueId] = loop ci {
     reg = s.m.regions[get_int(regs, ri, -1)] else #outOfBounds -> default_region();
     // Region parameters first, then the outputs of each node in order.
     a' = loop ni {
-      initial b = a.concat(reg.params);
+      initial b = concat_ints(a, reg.params);
       while ni < reg.nodes.len;
       outs: [ValueId] = match zir_node_outputs(s.m, get_int(reg.nodes, ni, -1)) {
         #some(o) -> o,
         #none -> [],
       };
-      b' = b.concat(outs);
+      b' = concat_ints(b, outs);
       b
     };
     a
@@ -111,7 +111,7 @@ solver_materialize_and_check_scc(s: ParametricSolver, scc_idx: int, comp: [int])
   };
   first_err = loop ci {
     initial err: #none | #some(ZirError) = #none;
-    while ci < comp.len && match err { #none -> true, _ -> false };
+    while ci < comp.len && match err { #none -> true, #some(_) -> false };
     cid = get_int(comp, ci, -1);
     err' = match check_lambda_sig_types(s1, cid) {
       #err(e) -> #some(e),
@@ -119,7 +119,7 @@ solver_materialize_and_check_scc(s: ParametricSolver, scc_idx: int, comp: [int])
         regs: [RegionId] = s1.idx.callable_regions[cid] else #outOfBounds -> [];
         loop ri {
           initial rerr: #none | #some(ZirError) = #none;
-          while ri < regs.len && match rerr { #none -> true, _ -> false };
+          while ri < regs.len && match rerr { #none -> true, #some(_) -> false };
           rerr' = match check_region_state_types(s1, scc_idx, get_int(regs, ri, -1)) {
             #err(e) -> #some(e),
             #ok -> #none,
@@ -150,7 +150,7 @@ local check_scc_inherited_violations(s: ParametricSolver, vals: [ValueId]) -> #o
   (s_end, first_err) = loop i {
     initial cur = s;
     initial err: #none | #some(ZirError) = #none;
-    while i < vals.len && match err { #none -> true, _ -> false };
+    while i < vals.len && match err { #none -> true, #some(_) -> false };
     res = check_fixed_root_violation(cur, get_int(vals, i, -1));
     cur' = match res { #ok(nxt) -> nxt, #err(_) -> cur };
     err' = match res { #ok(_) -> #none, #err(e) -> #some(e) };
@@ -206,11 +206,15 @@ local check_lambda_sig_types(s: ParametricSolver, cid: int) -> #ok | #err(ZirErr
         n_p = min(info.call_param_count, min(breg.params.len, ft_params.len));
         n_r = min(info.result_count, min(breg.results.len, ft_results.len));
         // Parameters are checked before results, as in Rust's chained iterator.
-        vals = breg.params.slice(0, n_p).concat(breg.results.slice(0, n_r));
-        tys = ft_params.slice(0, n_p).concat(ft_results.slice(0, n_r));
+        vals = concat_ints(breg.params.slice(0, n_p), breg.results.slice(0, n_r));
+        tys = loop ti {
+          initial .acc = ft_params.slice(0, n_p);
+          while ti < n_r;
+          acc' = acc.push(ft_results[ti] else #outOfBounds -> #unknown);
+        }.acc;
         first_err = loop i {
           initial err: #none | #some(ZirError) = #none;
-          while i < vals.len && match err { #none -> true, _ -> false };
+          while i < vals.len && match err { #none -> true, #some(_) -> false };
           v = get_int(vals, i, -1);
           ty = tys[i] else #outOfBounds -> #unknown;
           msg = if i < n_p then MSG_BAD_IN else MSG_BAD_OUT;
@@ -247,7 +251,7 @@ local check_region_state_types(s: ParametricSolver, scc_idx: int, rid: RegionId)
   reg = s.m.regions[rid] else #outOfBounds -> default_region();
   first_err = loop ni {
     initial err: #none | #some(ZirError) = #none;
-    while ni < reg.nodes.len && match err { #none -> true, _ -> false };
+    while ni < reg.nodes.len && match err { #none -> true, #some(_) -> false };
     err' = match check_node_state_types(s, scc_idx, rid, reg, get_int(reg.nodes, ni, -1)) {
       #err(e) -> #some(e),
       #ok -> #none,
@@ -307,7 +311,7 @@ local check_node_state_types(
       all = match default_arm { #some(d) -> hs.push(d), #none -> hs };
       loop hi {
         initial res: #ok | #err(ZirError) = #ok;
-        while hi < all.len && match res { #ok -> true, _ -> false };
+        while hi < all.len && match res { #ok -> true, #err(_) -> false };
         // The body sees the node inputs at parameter 0; each handler sees them after the failure value.
         res' = check_child_state_types(
           s,
@@ -324,9 +328,9 @@ local check_node_state_types(
       }
     },
     #lambda(body, param_count, _) -> check_lambda_captures(s, rid, nid, body, param_count, ins),
-    #prim(_) -> check_no_fn_state(s, rid, nid, ins.concat(outs)),
-    #portCall(_, _) -> check_no_fn_state(s, rid, nid, ins.concat(outs)),
-    #constVal(_) -> check_no_fn_state(s, rid, nid, ins.concat(outs)),
+    #prim(_) -> check_no_fn_state(s, rid, nid, concat_ints(ins, outs)),
+    #portCall(_, _) -> check_no_fn_state(s, rid, nid, concat_ints(ins, outs)),
+    #constVal(_) -> check_no_fn_state(s, rid, nid, concat_ints(ins, outs)),
     #apply(target) -> solver_check_apply_state_types(s, scc_idx, rid, nid, target, ins, outs),
     #returnNode -> #ok,
   }
@@ -360,7 +364,7 @@ local check_lambda_captures(
   n = min(ins.len, max(0, breg.params.len - param_count));
   loop i {
     initial res: #ok | #err(ZirError) = #ok;
-    while i < n && match res { #ok -> true, _ -> false };
+    while i < n && match res { #ok -> true, #err(_) -> false };
     res' = solver_check_fn_state_transfer(
       s,
       rid,

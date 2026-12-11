@@ -113,7 +113,7 @@ local validate_ids_and_inputs(stages: [StreamStage]) -> #ok(bool) | #err(StreamI
   (has_back, err_fin) = loop idx {
     initial back = false;
     initial err: #none | #some(StreamIrError) = #none;
-    while idx < n && match err { #none -> true, _ -> false };
+    while idx < n && match err { #none -> true, #some(_) -> false };
     st = stages[idx] else #outOfBounds -> empty_stage();
     // Top-down SCC peeling revisits each edge at most once per scope level.
     if st.scope > max_wave_scope_depth() {
@@ -209,7 +209,7 @@ local validate_fused_steps(sid: int, steps: [FusedChainStep]) -> #ok(#none | #so
   (active_fin, err_fin) = loop i {
     initial active: #none | #some(StreamEffect) = #none;
     initial err: #none | #some(StreamIrError) = #none;
-    while i < steps.len && match err { #none -> true, _ -> false };
+    while i < steps.len && match err { #none -> true, #some(_) -> false };
     step = steps[i] else #outOfBounds -> #whereStep(#alwaysTrue, #pure);
     eff = fused_chain_step_effect(step);
     if stream_effect_is_impure(eff) {
@@ -441,7 +441,7 @@ validate_stream_plan(plan: StreamPlan) -> #ok | #err(StreamIrError) {
       // Pass 2: verify operator configs and hierarchical wave-scope discipline per stage.
       stage_err = loop i {
         initial err: #none | #some(StreamIrError) = #none;
-        while i < n && match err { #none -> true, _ -> false };
+        while i < n && match err { #none -> true, #some(_) -> false };
         st = plan.stages[i] else #outOfBounds -> empty_stage();
         res: #ok | #err(StreamIrError) = match validate_stage_kind(st, plan.stages) {
           #err(e) -> #err(e),
@@ -456,7 +456,7 @@ validate_stream_plan(plan: StreamPlan) -> #ok | #err(StreamIrError) {
           // Pass 3: verify all observable plan output IDs are in bounds.
           out_err = loop i {
             initial err: #none | #some(StreamIrError) = #none;
-            while i < plan.outputs.len && match err { #none -> true, _ -> false };
+            while i < plan.outputs.len && match err { #none -> true, #some(_) -> false };
             oid = get_int(plan.outputs, i, -1);
             if oid < 0 || oid >= n {
               err' = #some(#invalidOutput(oid));

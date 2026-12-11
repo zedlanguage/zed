@@ -2,6 +2,8 @@
 //! capture, and zero-clone lexical variable lookup (`zed/selfhost/kernel/fix_tx.zed`).
 //!
 //! Mirrors `crates/zed-kernel/src/fix_tx.rs` 1-to-1.
+//!
+//! Mirrors: crates/zed-kernel/src/fix_tx.rs
 
 import intern.interner.{SymId};
 
@@ -36,12 +38,25 @@ import kernel.value_types.{FamilyEntry, FamilyId, RecordEntry, TermId, ValArena,
 FIX_PENDING_SYM_RAW = 4294967295;
 
 /// Returns `true` when [vid] is the internal multi-dependency discovery sentinel (`is_fix_pending`).
+///
+/// ## Params
+/// - [va]: [ValArena].
+/// - [vid]: [ValId].
+///
+/// ## Returns
+/// `bool` result.
 is_fix_pending(va: ValArena, vid: ValId) -> bool = match val_get(va, vid) {
   #atom(name, _) -> name.raw == FIX_PENDING_SYM_RAW,
   _ -> false,
 };
 
 /// Allocates the internal discovery placeholder atom (`fix_pending_atom`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+///
+/// ## Returns
+/// `(EvalSession, ValId)` result.
 session_fix_pending_atom(s: EvalSession) -> (EvalSession, ValId) = session_alloc_val(
   s,
   #atom(SymId(raw: FIX_PENDING_SYM_RAW), []),
@@ -49,6 +64,13 @@ session_fix_pending_atom(s: EvalSession) -> (EvalSession, ValId) = session_alloc
 
 /// Iteratively checks whether [root] or any nested compound sub-value contains `FIX_PENDING_SYM`
 /// (`value_contains_fix_pending`).
+///
+/// ## Params
+/// - [va]: [ValArena].
+/// - [root]: [ValId].
+///
+/// ## Returns
+/// `bool` result.
 value_contains_fix_pending(va: ValArena, root: ValId) -> bool {
   empty_v: [ValId] = [];
   dr = RecordEntry(key: SymId(raw: 0), val: ValId(raw: 0));
@@ -106,11 +128,26 @@ value_contains_fix_pending(va: ValArena, root: ValId) -> bool {
 }
 
 /// Restores a single lexical variable binding in [env] (`restore_env_binding`).
+///
+/// ## Params
+/// - [env]: `Map(int, ValId)`.
+/// - [key]: `SymId`.
+/// - [prev]: [OptVal].
+///
+/// ## Returns
+/// `Map(int, ValId)` result.
 restore_env_binding(env: Map(int, ValId), key: SymId, prev: OptVal) -> Map(int, ValId) = if prev.valid {
   env.set(key.raw, prev.val)
 } else { env.remove(key.raw) };
 
 /// Looks up [sym] in `s.env` first, then in the active family's arena-owned captures (`lookup_var_ref`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [sym]: `SymId`.
+///
+/// ## Returns
+/// [OptVal] result.
 session_lookup_var(s: EvalSession, sym: SymId) -> OptVal = if sym.raw in s.env {
   opt_val_some(s.env.get(sym.raw) else #notFound -> ValId(raw: 0))
 } else if s.active_cap_fids.len == 0 { opt_val_none() } else {
@@ -125,6 +162,14 @@ session_lookup_var(s: EvalSession, sym: SymId) -> OptVal = if sym.raw in s.env {
 
 /// Computes and caches intrinsic free variables for [root] and captures bindings excluding [bound] into a
 /// `Map(int, ValId)` (`capture_free_vars`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [root]: [TermId].
+/// - [bound]: `[SymId]`.
+///
+/// ## Returns
+/// `(EvalSession, Map(int, ValId))` result.
 session_capture_free_vars(s: EvalSession, root: TermId, bound: [SymId]) -> (EvalSession, Map(int, ValId)) {
   (memo1, fvs) = free_vars_memoized(s.arena, root, s.intrinsic_fv_cache);
   s1 = s with { intrinsic_fv_cache = memo1 };
@@ -144,6 +189,14 @@ session_capture_free_vars(s: EvalSession, root: TermId, bound: [SymId]) -> (Eval
 }
 
 /// Captures free variables of [root] excluding [bound] into canonical sorted `[RecordEntry]` for `Closure`.
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [root]: [TermId].
+/// - [bound]: `[SymId]`.
+///
+/// ## Returns
+/// `( EvalSession, [RecordEntry], )` result.
 session_capture_closure_records(s: EvalSession, root: TermId, bound: [SymId]) -> (
   EvalSession,
   [RecordEntry],
@@ -161,6 +214,13 @@ session_capture_closure_records(s: EvalSession, root: TermId, bound: [SymId]) ->
 }
 
 /// Returns `true` when [fid] is currently active on `s.active_fixes` (`is_fix_active`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [fid]: [FamilyId].
+///
+/// ## Returns
+/// `bool` result.
 session_is_fix_active(s: EvalSession, fid: FamilyId) -> bool {
   da = ActiveFixEntry(fix_id: FamilyId(raw: -1), key: ValId(raw: 0));
   loop i {
@@ -174,6 +234,12 @@ session_is_fix_active(s: EvalSession, fid: FamilyId) -> bool {
 
 /// Returns `true` once the current or any enclosing `fix` attempt has discovered an undefined dependency
 /// (`in_fix_discovery`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+///
+/// ## Returns
+/// `bool` result.
 session_in_fix_discovery(s: EvalSession) -> bool = s.outer_pending_count > 0
   || s.fix_discovery.active && s.fix_discovery.disc.deps.len > 0;
 

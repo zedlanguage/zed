@@ -31,6 +31,14 @@ import kernel.tests.probe_coll_remap.{alloc_int_pvec, coll_res_ints};
 import kernel.value_types.{ValArena, ValId, val_i64};
 
 /// Probes `eval_prefix_scan_elems`, `eval_seq_*`, `SeqSort`, `SeqChunkBy`, and `SeqSliceByKey`.
+///
+/// ## Params
+/// - [xs]: `[int]`.
+/// - [lo]: `int`.
+/// - [hi]: `int`.
+///
+/// ## Returns
+/// `[int]` result.
 probe_scan_seq(xs: [int], lo: int, hi: int) -> [int] {
   (_, atoms) = builtin_atoms_from_interner(interner_new());
   st0 = coll_store_new();

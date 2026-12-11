@@ -3,6 +3,8 @@
 //!
 //! Mirrors `crates/zed-kernel/src/analysis.rs` 1-to-1 in `O(V + E)` time over shared DAGs with explicit heap
 //! worklists and zero native recursion.
+//!
+//! Mirrors: crates/zed-kernel/src/analysis.rs
 
 import intern.interner.{SymId};
 
@@ -59,6 +61,12 @@ collect_pattern_bindings(ta: TermArena, root_pat: PatId) -> [SymId] {
 }
 
 /// Extracts all direct child [TermId]s of generator terms (`analysis.rs::collect_generator_children`).
+///
+/// ## Params
+/// - [term]: [Term].
+///
+/// ## Returns
+/// Array of [TermId] values.
 collect_generator_children(term: Term) -> [TermId] = match term {
   #fam(domain, _, body) -> [domain, body],
   #reindex(source, _, _, new_key, opt_nv, _) -> match opt_nv {
@@ -85,13 +93,23 @@ collect_generator_children(term: Term) -> [TermId] = match term {
 };
 
 /// Extracts all direct child [TermId]s of [term] (`analysis.rs::collect_term_children`).
+///
+/// ## Params
+/// - [term]: [Term].
+///
+/// ## Returns
+/// Array of [TermId] values.
 collect_term_children(term: Term) -> [TermId] = match term {
   #lit(_) -> [],
   #var(_) -> [],
   #letBind(_, val, body) -> [val, body],
   #lambda(_, body) -> [body],
   #field(target, _) -> [target],
-  #app(callee, args) -> [callee].concat(args),
+  #app(callee, args) -> loop i {
+    initial .out: [TermId] = [callee];
+    while i < args.len;
+    out' = out.push(args[i] else #outOfBounds -> TermId(raw: 0));
+  }.out,
   #tuple(xs) -> xs,
   #keyPath(xs) -> xs,
   #atom(_, xs) -> xs,
@@ -129,6 +147,13 @@ collect_term_children(term: Term) -> [TermId] = match term {
 };
 
 /// Returns `true` when [sym] appears in [xs].
+///
+/// ## Params
+/// - [sym]: `SymId`.
+/// - [xs]: `[SymId]`.
+///
+/// ## Returns
+/// `bool` result.
 sym_in_list(sym: SymId, xs: [SymId]) -> bool = loop i {
   initial .hit = false;
   while i < xs.len && !hit;
@@ -139,6 +164,15 @@ sym_in_list(sym: SymId, xs: [SymId]) -> bool = loop i {
 }.hit;
 
 /// Inserts every raw symbol from `memo[id]` (except those in [exclude]) into [dst].
+///
+/// ## Params
+/// - [dst]: `Map(int, bool)`.
+/// - [memo]: `Map(int, [int])`.
+/// - [id]: [TermId].
+/// - [exclude]: `[SymId]`.
+///
+/// ## Returns
+/// `Map(int, bool)` result.
 union_fv_set(dst: Map(int, bool), memo: Map(int, [int]), id: TermId, exclude: [SymId]) -> Map(int, bool) {
   src: [int] = memo.get(id.raw) else #notFound -> [];
   loop i {
@@ -152,6 +186,13 @@ union_fv_set(dst: Map(int, bool), memo: Map(int, [int]), id: TermId, exclude: [S
 }
 
 /// Combines memoized free variables for generator terms (`analysis.rs::combine_gen_term_fvs`).
+///
+/// ## Params
+/// - [term]: [Term].
+/// - [memo]: `Map(int, [int])`.
+///
+/// ## Returns
+/// `Map(int, bool)` result.
 combine_gen_fvs(term: Term, memo: Map(int, [int])) -> Map(int, bool) {
   empty_s: Map(int, bool) = Map();
   match term {
@@ -201,6 +242,14 @@ combine_gen_fvs(term: Term, memo: Map(int, [int])) -> Map(int, bool) {
 }
 
 /// Combines memoized free variables for [term] (`analysis.rs::combine_term_fvs`).
+///
+/// ## Params
+/// - [ta]: [TermArena].
+/// - [term]: [Term].
+/// - [memo]: `Map(int, [int])`.
+///
+/// ## Returns
+/// `[int]` result.
 combine_term_fvs(ta: TermArena, term: Term, memo: Map(int, [int])) -> [int] {
   empty_s: Map(int, bool) = Map();
   res_set: Map(int, bool) = match term {
@@ -253,9 +302,21 @@ combine_term_fvs(ta: TermArena, term: Term, memo: Map(int, [int])) -> [int] {
 }
 
 /// Phase step for iterative DAG-memoized free-variable traversal.
+///
+/// ## Variants
+/// - [#enter]: Carries [TermId].
+/// - [#finish]: Carries [TermId].
 type FvPhase = #enter(TermId) | #finish(TermId);
 
 /// Computes and memoizes intrinsic free variables for [root] in `O(V + E)` iterative time.
+///
+/// ## Params
+/// - [ta]: [TermArena].
+/// - [root]: [TermId].
+/// - [memo]: `Map(int, [int])`.
+///
+/// ## Returns
+/// `(Map(int, [int]), [int])` result.
 free_vars_memoized(ta: TermArena, root: TermId, memo: Map(int, [int])) -> (Map(int, [int]), [int]) {
   if root.raw in memo { (memo, memo.get(root.raw) else #notFound -> []) } else {
     empty_ph: [FvPhase] = [];
@@ -310,6 +371,14 @@ free_vars_memoized(ta: TermArena, root: TermId, memo: Map(int, [int])) -> (Map(i
 
 /// Computes the deterministic ascending sorted list of free variables in [root], excluding variables in
 /// [initial_bound], in `O(V + E)` time over shared DAGs (`analysis.rs::free_vars`).
+///
+/// ## Params
+/// - [ta]: [TermArena].
+/// - [root]: [TermId].
+/// - [initial_bound]: `[SymId]`.
+///
+/// ## Returns
+/// `[SymId]` result.
 free_vars(ta: TermArena, root: TermId, initial_bound: [SymId]) -> [SymId] {
   empty_m: Map(int, [int]) = Map();
   (_memo, raws) = free_vars_memoized(ta, root, empty_m);

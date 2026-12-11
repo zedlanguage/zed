@@ -2,6 +2,8 @@
 //! `canonical_value_cmp` (`zed/selfhost/kernel/value_ord_sort.zed`).
 //!
 //! Mirrors the sorting and entry-query helpers of `crates/zed-kernel/src/value_ord.rs`.
+//!
+//! Mirrors: crates/zed-kernel/src/value_ord.rs
 
 import kernel.error.{OptInterner, OptVal};
 
@@ -18,20 +20,41 @@ import kernel.value_types.{FamilyEntry, ValArena, ValId, val_variant_rank};
 import num.error.{Ord, ord_cmp_int, ord_is_eq, ord_is_gt, ord_is_lt};
 
 /// Monomorphic optional [FamilyEntry] avoiding `UnboxedScalar | HeapRc` boundary unions.
+///
+/// ## Fields
+/// - [valid]: `bool` field.
+/// - [entry]: [FamilyEntry] field.
 struct OptFamilyEntry { valid: bool, entry: FamilyEntry }
 
 /// Constructs an absent [OptFamilyEntry].
+///
+/// ## Returns
+/// [OptFamilyEntry] result.
 opt_family_entry_none() -> OptFamilyEntry = OptFamilyEntry(
   valid: false,
   entry: FamilyEntry(key: ValId(raw: 0), val: ValId(raw: 0)),
 );
 
 /// Constructs a present [OptFamilyEntry].
+///
+/// ## Params
+/// - [entry]: [FamilyEntry].
+///
+/// ## Returns
+/// [OptFamilyEntry] result.
 opt_family_entry_some(entry: FamilyEntry) -> OptFamilyEntry = OptFamilyEntry(valid: true, entry:);
 
 /// Returns the minimum entry of sorted [entries] in canonical order (`O(1)` fast path when no symbols).
 ///
 /// Mirrors `value_ord.rs::canonical_first_entry`.
+///
+/// ## Params
+/// - [va]: [ValArena].
+/// - [entries]: Array of [FamilyEntry].
+/// - [interner]: [OptInterner].
+///
+/// ## Returns
+/// [OptFamilyEntry] result.
 canonical_first_entry(va: ValArena, entries: [FamilyEntry], interner: OptInterner) -> OptFamilyEntry {
   if entries.len == 0 { opt_family_entry_none() } else {
     d = FamilyEntry(key: ValId(raw: 0), val: ValId(raw: 0));
@@ -55,6 +78,14 @@ canonical_first_entry(va: ValArena, entries: [FamilyEntry], interner: OptInterne
 /// Returns the maximum entry of sorted [entries] in canonical order (`O(1)` fast path when no symbols).
 ///
 /// Mirrors `value_ord.rs::canonical_last_entry`.
+///
+/// ## Params
+/// - [va]: [ValArena].
+/// - [entries]: Array of [FamilyEntry].
+/// - [interner]: [OptInterner].
+///
+/// ## Returns
+/// [OptFamilyEntry] result.
 canonical_last_entry(va: ValArena, entries: [FamilyEntry], interner: OptInterner) -> OptFamilyEntry {
   if entries.len == 0 { opt_family_entry_none() } else {
     d = FamilyEntry(key: ValId(raw: 0), val: ValId(raw: 0));
@@ -78,6 +109,19 @@ canonical_last_entry(va: ValArena, entries: [FamilyEntry], interner: OptInterner
 /// Compares two port entry tuples `(keypath, key, value)` under optional [interner].
 ///
 /// Mirrors `value_ord.rs::cmp_port_entry`.
+///
+/// ## Params
+/// - [va]: [ValArena].
+/// - [kp_a]: Array of [ValId].
+/// - [key_a]: [OptVal].
+/// - [val_a]: [ValId].
+/// - [kp_b]: Array of [ValId].
+/// - [key_b]: [OptVal].
+/// - [val_b]: [ValId].
+/// - [interner]: [OptInterner].
+///
+/// ## Returns
+/// `Ord` result.
 cmp_port_entry_vals(
   va: ValArena,
   kp_a: [ValId],
@@ -111,6 +155,14 @@ cmp_port_entry_vals(
 }
 
 /// Re-exports canonical sorting under optional [interner] for convenience.
+///
+/// ## Params
+/// - [va]: [ValArena].
+/// - [entries]: Array of [FamilyEntry].
+/// - [interner]: [OptInterner].
+///
+/// ## Returns
+/// Array of [FamilyEntry] values.
 sort_entries_canonical(
   va: ValArena,
   entries: [FamilyEntry],

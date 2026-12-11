@@ -167,7 +167,7 @@ lin_absorb_exclusive(c: LinCtx, st: LinState, brs: [RegionId], fwd: [ValueId], r
     initial up_acc = token_set_empty();
     initial cur = st;
     initial err: #none | #some(ZirError) = #none;
-    while bi < brs.len && match err { #none -> true, _ -> false };
+    while bi < brs.len && match err { #none -> true, #some(_) -> false };
     br = brs[bi] else #outOfBounds -> -1;
     match lin_child_used(c, cur, br, fwd, 0) {
       #err(e) -> {

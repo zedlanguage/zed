@@ -2,6 +2,8 @@
 //! scalar primitives and folds (`zed/selfhost/kernel/prim_carrier.zed`).
 //!
 //! Mirrors the carrier-validation and `f64_pow_int` half of `crates/zed-kernel/src/prim.rs` 1-to-1.
+//!
+//! Mirrors: crates/zed-kernel/src/prim.rs
 
 import kernel.error.{KernelError};
 
@@ -18,9 +20,19 @@ import num.int.{Int, int_from_bigint, int_from_zed, int_neg, int_one, int_sub, i
 import num.int.bigint.{LIMB_MASK, limbs_add, limbs_norm, limbs_sub};
 
 /// Two's-complement representation of an arbitrary-precision `Int` in base-`2^30` limbs.
+///
+/// ## Fields
+/// - [sign_neg]: `bool` field.
+/// - [limbs]: `[int]` field.
 struct IntTwoComp { sign_neg: bool, limbs: [int] }
 
 /// Converts any `Int` into its sign-extended base-`2^30` two's-complement limb form.
+///
+/// ## Params
+/// - [x]: `Int`.
+///
+/// ## Returns
+/// [IntTwoComp] result.
 int_to_two_comp(x: Int) -> IntTwoComp {
   sl = int_to_signed_limbs(x);
   if !sl.neg { IntTwoComp(sign_neg: false, limbs: sl.limbs) } else {
@@ -36,6 +48,13 @@ int_to_two_comp(x: Int) -> IntTwoComp {
 }
 
 /// Converts a two's-complement base-`2^30` limb representation back into a normalized `Int`.
+///
+/// ## Params
+/// - [sign_neg]: `bool`.
+/// - [limbs]: `[int]`.
+///
+/// ## Returns
+/// `Int` result.
 int_from_two_comp(sign_neg: bool, limbs: [int]) -> Int = if !sign_neg {
   int_from_bigint(false, limbs_norm(limbs))
 } else {
@@ -49,9 +68,23 @@ int_from_two_comp(sign_neg: bool, limbs: [int]) -> Int = if !sign_neg {
 };
 
 /// Exact arbitrary-precision two's-complement bitwise NOT (`!x == -x - 1`).
+///
+/// ## Params
+/// - [x]: `Int`.
+///
+/// ## Returns
+/// `Int` result.
 int_bit_not(x: Int) -> Int = int_sub(int_neg(x), int_one());
 
 /// Arbitrary-precision limb-by-limb two's-complement bitwise op (`0=AND, 1=OR, 2=XOR`).
+///
+/// ## Params
+/// - [a]: `Int`.
+/// - [b]: `Int`.
+/// - [op]: `int`.
+///
+/// ## Returns
+/// `Int` result.
 int_bit_binop_big(a: Int, b: Int, op: int) -> Int {
   ta = int_to_two_comp(a);
   tb = int_to_two_comp(b);
@@ -73,6 +106,14 @@ int_bit_binop_big(a: Int, b: Int, op: int) -> Int {
 }
 
 /// Exact arbitrary-precision two's-complement bitwise binary op (`op: 0=AND, 1=OR, 2=XOR`).
+///
+/// ## Params
+/// - [a]: `Int`.
+/// - [b]: `Int`.
+/// - [op]: `int`.
+///
+/// ## Returns
+/// `Int` result.
 int_bit_binop(a: Int, b: Int, op: int) -> Int = match a.repr {
   #small(xa) -> match b.repr {
     #small(xb) -> int_from_zed(
@@ -84,21 +125,61 @@ int_bit_binop(a: Int, b: Int, op: int) -> Int = match a.repr {
 };
 
 /// Exact arbitrary-precision bitwise AND (`a & b`).
+///
+/// ## Params
+/// - [a]: `Int`.
+/// - [b]: `Int`.
+///
+/// ## Returns
+/// `Int` result.
 int_bit_and(a: Int, b: Int) -> Int = int_bit_binop(a, b, 0);
 
 /// Exact arbitrary-precision bitwise OR (`a | b`).
+///
+/// ## Params
+/// - [a]: `Int`.
+/// - [b]: `Int`.
+///
+/// ## Returns
+/// `Int` result.
 int_bit_or(a: Int, b: Int) -> Int = int_bit_binop(a, b, 1);
 
 /// Exact arbitrary-precision bitwise XOR (`a ^ b`).
+///
+/// ## Params
+/// - [a]: `Int`.
+/// - [b]: `Int`.
+///
+/// ## Returns
+/// `Int` result.
 int_bit_xor(a: Int, b: Int) -> Int = int_bit_binop(a, b, 2);
 
 /// Homogeneous value carrier recognized by built-in binary primitives and folds (`prim.rs::CarrierKind`).
+///
+/// ## Variants
+/// - [#int]: Unit variant `#int`.
+/// - [#rat]: Unit variant `#rat`.
+/// - [#f64]: Unit variant `#f64`.
+/// - [#bool]: Unit variant `#bool`.
+/// - [#str]: Unit variant `#str`.
+/// - [#numericTuple]: Carries `sig: Utf8String`.
 type CarrierKind = #int | #rat | #f64 | #bool | #str | #numericTuple(sig: Utf8String);
 
 /// Tagged result for carrier validation.
+///
+/// ## Variants
+/// - [#ok]: Carries `kind: CarrierKind`.
+/// - [#err]: Carries `err: KernelError`.
 type CarrierRes = #ok(kind: CarrierKind) | #err(err: KernelError);
 
 /// Compares two [CarrierKind] values for exact structural equality.
+///
+/// ## Params
+/// - [a]: [CarrierKind].
+/// - [b]: [CarrierKind].
+///
+/// ## Returns
+/// `bool` result.
 carrier_kind_eq(a: CarrierKind, b: CarrierKind) -> bool = match a {
   #int -> match b { #int -> true, _ -> false },
   #rat -> match b { #rat -> true, _ -> false },
@@ -109,9 +190,21 @@ carrier_kind_eq(a: CarrierKind, b: CarrierKind) -> bool = match a {
 };
 
 /// Worklist item for iterative numeric tuple carrier signature construction.
+///
+/// ## Variants
+/// - [#item]: Carries [ValId].
+/// - [#mark]: Carries `Utf8String`.
 type TupleCarrierWork = #item(ValId) | #mark(Utf8String);
 
 /// Iteratively validates and encodes the exact numeric carrier shape of a (possibly nested) tuple.
+///
+/// ## Params
+/// - [va]: [ValArena].
+/// - [prim]: [Prim].
+/// - [items]: Array of [ValId].
+///
+/// ## Returns
+/// [CarrierRes] result.
 validate_numeric_tuple_carrier(va: ValArena, prim: Prim, items: [ValId]) -> CarrierRes {
   empty_w: [TupleCarrierWork] = [];
   init_w = loop i {
@@ -166,6 +259,14 @@ validate_numeric_tuple_carrier(va: ValArena, prim: Prim, items: [ValId]) -> Carr
 /// Validates that a non-atom value [val] belongs to a legal carrier for [prim].
 ///
 /// Mirrors `prim.rs::validate_prim_carrier`.
+///
+/// ## Params
+/// - [va]: [ValArena].
+/// - [prim]: [Prim].
+/// - [val]: [ValId].
+///
+/// ## Returns
+/// [CarrierRes] result.
 validate_prim_carrier(va: ValArena, prim: Prim, val: ValId) -> CarrierRes = match prim {
   #add -> match val_get(va, val) {
     #int(_) -> #ok(#int),
@@ -216,11 +317,25 @@ validate_prim_carrier(va: ValArena, prim: Prim, val: ValId) -> CarrierRes = matc
 };
 
 /// Accurate Zed-strict `f64 ^ int` enforcing `NaN ^ 0 == NaN` (`prim.rs::f64_pow_int`).
+///
+/// ## Params
+/// - [base]: `CanonF64`.
+/// - [exp]: `Int`.
+///
+/// ## Returns
+/// `CanonF64` result.
 f64_pow_int(base: CanonF64, exp: Int) -> CanonF64 = if canon_f64_is_nan(base) { base } else {
   canon_f64_new(float_pow_int(canon_f64_get(base), exp))
 };
 
 /// Returns `true` when [val] is iteratively orderable for `<`/`<=`/`>`/`>=` carrier checks.
+///
+/// ## Params
+/// - [va]: [ValArena].
+/// - [val]: [ValId].
+///
+/// ## Returns
+/// `bool` result.
 is_orderable_carrier(va: ValArena, val: ValId) -> bool {
   empty_v: [ValId] = [];
   loop {
@@ -263,6 +378,15 @@ is_orderable_carrier(va: ValArena, val: ValId) -> bool {
 }
 
 /// Validates a non-atom operand of a binary scalar primitive prior to atom propagation.
+///
+/// ## Params
+/// - [va]: [ValArena].
+/// - [prim]: [Prim].
+/// - [arg_idx]: `int`.
+/// - [val]: [ValId].
+///
+/// ## Returns
+/// `bool` result.
 validate_binary_arg_for_atom_prop(va: ValArena, prim: Prim, arg_idx: int, val: ValId) -> bool = match prim {
   #pow -> if arg_idx == 0 {
     match val_get(va, val) { #int(_) -> true, #rat(_) -> true, #f64(_) -> true, _ -> false }

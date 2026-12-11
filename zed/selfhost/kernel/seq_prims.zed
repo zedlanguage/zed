@@ -3,6 +3,8 @@
 //!
 //! Mirrors the core sequence half of `crates/zed-kernel/src/seq_prims.rs` 1-to-1; sorting, chunking, and
 //! key-bounded slicing live in `kernel.seq_sort_prims`.
+//!
+//! Mirrors: crates/zed-kernel/src/seq_prims.rs
 
 import kernel.coll_bytes_prims.{eval_bytes_prim, eval_range_slice};
 
@@ -42,9 +44,20 @@ import kernel.value_ord.{canonical_sorted_entries, map_has_symbol_key};
 import kernel.value_types.{FamilyEntry, ValArena, ValId, val_bytes, val_get, val_is_atom};
 
 /// Extracted ordered element sequence result (`#ok(va, elems) | #err(e)`).
+///
+/// ## Variants
+/// - [#ok]: Carries `va: ValArena, elems: [ValId]`.
+/// - [#err]: Carries `err: KernelError`.
 type ElemsRes = #ok(va: ValArena, elems: [ValId]) | #err(err: KernelError);
 
 /// Returns `true` when [vid] is a sliceable collection carrier in [store].
+///
+/// ## Params
+/// - [store]: [CollStore].
+/// - [vid]: [ValId].
+///
+/// ## Returns
+/// `bool` result.
 is_sliceable(store: CollStore, vid: ValId) -> bool = match val_get(store.vals, vid) {
   #tuple(_) -> true,
   #bytes(_) -> true,
@@ -57,6 +70,16 @@ is_sliceable(store: CollStore, vid: ValId) -> bool = match val_get(store.vals, v
 };
 
 /// Extracts canonical ordered `(key, value)` entries from [val] (`seq_prims.rs::extract_ordered_kv`).
+///
+/// ## Params
+/// - [store]: [CollStore].
+/// - [prim]: [Prim].
+/// - [op_name]: `Utf8String`.
+/// - [val]: [ValId].
+/// - [interner]: [OptInterner].
+///
+/// ## Returns
+/// [MatEntriesRes] result.
 extract_ordered_kv(
   store: CollStore,
   prim: Prim,
@@ -79,6 +102,12 @@ extract_ordered_kv(
 };
 
 /// Extracts values from sorted `[FamilyEntry]` pairs.
+///
+/// ## Params
+/// - [es]: Array of [FamilyEntry].
+///
+/// ## Returns
+/// Array of [ValId] values.
 entries_vals(es: [FamilyEntry]) -> [ValId] {
   df = FamilyEntry(key: ValId(raw: 0), val: ValId(raw: 0));
   loop i {
@@ -89,6 +118,16 @@ entries_vals(es: [FamilyEntry]) -> [ValId] {
 }
 
 /// Extracts canonical ordered values from [val] (`seq_prims.rs::extract_ordered_elems`).
+///
+/// ## Params
+/// - [store]: [CollStore].
+/// - [prim]: [Prim].
+/// - [op_name]: `Utf8String`.
+/// - [val]: [ValId].
+/// - [interner]: [OptInterner].
+///
+/// ## Returns
+/// [ElemsRes] result.
 extract_ordered_elems(
   store: CollStore,
   prim: Prim,
@@ -113,12 +152,27 @@ extract_ordered_elems(
 };
 
 /// Evaluates `SeqMake(e0, e1, ...)`.
+///
+/// ## Params
+/// - [store]: [CollStore].
+/// - [args]: Array of [ValId].
+///
+/// ## Returns
+/// [CollRes] result.
 eval_seq_make(store: CollStore, args: [ValId]) -> CollRes {
   (s1, lv) = store_pvec_vals(store, args);
   #ok(s1, lv)
 }
 
 /// Evaluates `SeqConcat(lhs, rhs)`.
+///
+/// ## Params
+/// - [store]: [CollStore].
+/// - [args]: Array of [ValId].
+/// - [atoms]: [BuiltinAtoms].
+///
+/// ## Returns
+/// [CollRes] result.
 eval_seq_concat(store: CollStore, args: [ValId], atoms: BuiltinAtoms) -> CollRes = eval_array_prim(
   store,
   #arrayConcat,
@@ -127,6 +181,14 @@ eval_seq_concat(store: CollStore, args: [ValId], atoms: BuiltinAtoms) -> CollRes
 );
 
 /// Evaluates `SeqOrderedValues(coll)`.
+///
+/// ## Params
+/// - [store]: [CollStore].
+/// - [args]: Array of [ValId].
+/// - [interner]: [OptInterner].
+///
+/// ## Returns
+/// [CollRes] result.
 eval_seq_ordered_values(store: CollStore, args: [ValId], interner: OptInterner) -> CollRes = if args.len
   != 1 { #err(#typeMismatch(#seqOrderedValues)) } else {
   coll = args[0] else #outOfBounds -> ValId(raw: 0);
@@ -149,6 +211,17 @@ eval_seq_ordered_values(store: CollStore, args: [ValId], interner: OptInterner) 
 };
 
 /// Propagates atoms for `SeqSlice` / `SeqRangeSummary` `(seq, a1, a2)` arguments.
+///
+/// ## Params
+/// - [store]: [CollStore].
+/// - [prim]: [Prim].
+/// - [seq]: [ValId].
+/// - [a1]: [ValId].
+/// - [a2]: [ValId].
+/// - [atoms]: [BuiltinAtoms].
+///
+/// ## Returns
+/// [CollRes] result.
 propagate_seq_slice_args(
   store: CollStore,
   prim: Prim,
@@ -173,6 +246,15 @@ propagate_seq_slice_args(
 }
 
 /// Evaluates `SeqSlice(seq, a1, a2)`.
+///
+/// ## Params
+/// - [store]: [CollStore].
+/// - [args]: Array of [ValId].
+/// - [atoms]: [BuiltinAtoms].
+/// - [interner]: [OptInterner].
+///
+/// ## Returns
+/// [CollRes] result.
 eval_seq_slice(store: CollStore, args: [ValId], atoms: BuiltinAtoms, interner: OptInterner) -> CollRes {
   prim: Prim = #seqSlice;
   if args.len != 3 { #err(#typeMismatch(prim)) } else {
@@ -228,6 +310,15 @@ eval_seq_slice(store: CollStore, args: [ValId], atoms: BuiltinAtoms, interner: O
 }
 
 /// Evaluates `SeqRangeSummary(seq, a1, a2 [, carrier_hint])`.
+///
+/// ## Params
+/// - [store]: [CollStore].
+/// - [args]: Array of [ValId].
+/// - [atoms]: [BuiltinAtoms].
+/// - [interner]: [OptInterner].
+///
+/// ## Returns
+/// [CollRes] result.
 eval_seq_range_summary(
   store: CollStore,
   args: [ValId],
@@ -284,6 +375,13 @@ eval_seq_range_summary(
 }
 
 /// Reverses a byte slice into a new `Value::Bytes` inside [store].
+///
+/// ## Params
+/// - [store]: [CollStore].
+/// - [bs]: `[int]`.
+///
+/// ## Returns
+/// [CollRes] result.
 reverse_bytes_val(store: CollStore, bs: [int]) -> CollRes {
   rev = loop i {
     initial .out: [int] = [];
@@ -295,6 +393,15 @@ reverse_bytes_val(store: CollStore, bs: [int]) -> CollRes {
 }
 
 /// Reverses a general ordered collection into a `PVec`.
+///
+/// ## Params
+/// - [store]: [CollStore].
+/// - [prim]: [Prim].
+/// - [coll]: [ValId].
+/// - [interner]: [OptInterner].
+///
+/// ## Returns
+/// [CollRes] result.
 reverse_ordered_elems(
   store: CollStore,
   prim: Prim,
@@ -321,6 +428,15 @@ reverse_ordered_elems(
 };
 
 /// Reverses a `Bytes`, `PBytes`, or general ordered collection (`eval_seq_reverse_only`).
+///
+/// ## Params
+/// - [store]: [CollStore].
+/// - [prim]: [Prim].
+/// - [coll]: [ValId].
+/// - [interner]: [OptInterner].
+///
+/// ## Returns
+/// [CollRes] result.
 eval_seq_reverse_only(
   store: CollStore,
   prim: Prim,

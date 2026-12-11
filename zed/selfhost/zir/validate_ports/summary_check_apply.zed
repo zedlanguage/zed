@@ -179,7 +179,7 @@ local check_apply_same_scc(
   n_in = min(args.len, min(cinfo.call_param_count, creg.params.len));
   in_err = loop i {
     initial err: #none | #some(ZirError) = #none;
-    while i < n_in && match err { #none -> true, _ -> false };
+    while i < n_in && match err { #none -> true, #some(_) -> false };
     arg = get_int(args, i, -1);
     pv = get_int(creg.params, i, -1);
     err' = match solver_check_fn_state_transfer(s, rid, nid, arg, pv) {
@@ -196,7 +196,7 @@ local check_apply_same_scc(
     #none -> {
       out_err = loop j {
         initial err: #none | #some(ZirError) = #none;
-        while j < n_out && match err { #none -> true, _ -> false };
+        while j < n_out && match err { #none -> true, #some(_) -> false };
         rv = get_int(creg.results, j, -1);
         ov = get_int(outs, j, -1);
         err' = match solver_check_fn_state_transfer(s, rid, nid, rv, ov) {
@@ -248,7 +248,7 @@ local check_apply_summary(
   n_in = min(min(args.len, sum.param_slots.len), min(cinfo.call_param_count, creg.params.len));
   in_err = loop i {
     initial err: #none | #some(ZirError) = #none;
-    while i < n_in && match err { #none -> true, _ -> false };
+    while i < n_in && match err { #none -> true, #some(_) -> false };
     arg = get_int(args, i, -1);
     slot = sum.param_slots[i] else #outOfBounds -> #concreteNonState;
     // For a parameter the argument is both the probe and the value blamed.
@@ -261,7 +261,7 @@ local check_apply_summary(
     #none -> {
       out_err = loop j {
         initial err: #none | #some(ZirError) = #none;
-        while j < n_out && match err { #none -> true, _ -> false };
+        while j < n_out && match err { #none -> true, #some(_) -> false };
         ov = get_int(outs, j, -1);
         slot = sum.result_slots[j] else #outOfBounds -> #concreteNonState;
         // For a result the call output is the probe and the value blamed.
@@ -358,17 +358,18 @@ local check_apply_fn_sig(
   results: [ZirType],
   opaque: bool,
 ) -> #ok | #err(ZirError) {
-  // Arguments come first, then outputs, as in Rust.
-  vals = args.concat(outs);
+  // Arguments come first, then outputs, as in Rust — indexed directly without intermediate concat.
+  total = args.len + outs.len;
   first_err = loop i {
     initial err: #none | #some(ZirError) = #none;
-    while i < vals.len && match err { #none -> true, _ -> false };
+    while i < total && match err { #none -> true, #some(_) -> false };
     is_arg = i < args.len;
     k = if is_arg then i else i - args.len;
+    v = if is_arg then get_int(args, k, -1) else get_int(outs, k, -1);
     tys = if is_arg then params else results;
     slot_ty: OptZirType = if k < tys.len { #some(tys[k] else #outOfBounds -> #unknown) } else { #none };
     msg = if is_arg then MSG_BAD_IN else MSG_BAD_OUT;
-    err' = match solver_check_fn_sig_slot(s, rid, nid, get_int(vals, i, -1), slot_ty, opaque, msg) {
+    err' = match solver_check_fn_sig_slot(s, rid, nid, v, slot_ty, opaque, msg) {
       #err(e) -> #some(e),
       #ok -> #none,
     };

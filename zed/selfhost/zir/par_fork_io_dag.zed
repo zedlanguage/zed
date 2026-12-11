@@ -163,8 +163,11 @@ local build_dag_adj(index: int, n: int, edges: [DagChunkEdge]) -> DagAdj | #err(
       row_u = adj[u] else #outOfBounds -> empty_row;
       row_v = preds[v] else #outOfBounds -> empty_row;
       deg_v = indeg[v] else #outOfBounds -> 0;
-      adj' = set_int_list(adj, u, row_u.push(v));
-      preds' = set_int_list(preds, v, row_v.push(u));
+      // Clear slots before push so `row_u` and `row_v` mutate in place at `RC=1`.
+      adj0 = set_int_list(adj, u, empty_row);
+      preds0 = set_int_list(preds, v, empty_row);
+      adj' = set_int_list(adj0, u, row_u.push(v));
+      preds' = set_int_list(preds0, v, row_v.push(u));
       indeg' = set_int(indeg, v, deg_v + 1);
     };
   };

@@ -3,6 +3,8 @@
 //!
 //! Mirrors `crates/zed-kernel/src/join_prims.rs` 1-to-1: default + custom region handlers, `#assertEmpty`,
 //! `left > both > right` error priority, all 4 diff modes, and `O(1)` same-root `PMap` short-circuiting.
+//!
+//! Mirrors: crates/zed-kernel/src/join_prims.rs
 
 import kernel.coll_store.{CollRes, CollStore, coll_from_val_res};
 
@@ -55,6 +57,15 @@ JOIN3_FLAG_HAS_HANDLERS = 1024;
 JOIN3_FLAG_LEFT_SEMI = 2048;
 
 /// Decoded `Join3` configuration (`join_prims.rs::Join3Cfg`).
+///
+/// ## Fields
+/// - [left_pol]: `int` field.
+/// - [both_pol]: `int` field.
+/// - [right_pol]: `int` field.
+/// - [left_abs]: `int` field.
+/// - [right_abs]: `int` field.
+/// - [has_handlers]: `bool` field.
+/// - [left_semi]: `bool` field.
 struct Join3Cfg {
   left_pol: int,
   both_pol: int,
@@ -66,6 +77,12 @@ struct Join3Cfg {
 }
 
 /// Decodes a packed `Join3` [flags] word into [Join3Cfg].
+///
+/// ## Params
+/// - [flags]: `int`.
+///
+/// ## Returns
+/// [Join3Cfg] result.
 join3_cfg_decode(flags: int) -> Join3Cfg = Join3Cfg(
   left_pol: bitAnd(flags, 3),
   both_pol: bitAnd(shr(flags, 2), 3),
@@ -77,13 +94,37 @@ join3_cfg_decode(flags: int) -> Join3Cfg = Join3Cfg(
 );
 
 /// Optional custom region handlers `(on_left, on_both, on_right)` for `Join3`.
+///
+/// ## Fields
+/// - [active]: `bool` field.
+/// - [on_left]: [ValId] field.
+/// - [on_both]: [ValId] field.
+/// - [on_right]: [ValId] field.
 struct Join3Handlers { active: bool, on_left: ValId, on_both: ValId, on_right: ValId }
 
-/// Returns the absence atom (`#notFound` or `#none`) for [abs_tag].
+/// Returns the absence atom ([#notFound] or [#none]) for [abs_tag].
+///
+/// ## Params
+/// - [va]: [ValArena].
+/// - [abs_tag]: `int`.
+/// - [atoms]: [BuiltinAtoms].
+///
+/// ## Returns
+/// `(ValArena, ValId)` result.
 absence_atom(va: ValArena, abs_tag: int, atoms: BuiltinAtoms) -> (ValArena, ValId) = if abs_tag
   == ABS_NOT_FOUND { val_atom(va, atoms.not_found) } else { val_atom(va, atoms.none) };
 
 /// Materializes and canonically sorts `[FamilyEntry]` for `Join3` / `JoinDiff`.
+///
+/// ## Params
+/// - [store]: [CollStore].
+/// - [prim]: [Prim].
+/// - [op_name]: `Utf8String`.
+/// - [val]: [ValId].
+/// - [interner]: [OptInterner].
+///
+/// ## Returns
+/// [MatEntriesRes] result.
 sorted_entries_of(
   store: CollStore,
   prim: Prim,
@@ -96,6 +137,18 @@ sorted_entries_of(
 };
 
 /// Emits one left-only `Join3` output entry.
+///
+/// ## Params
+/// - [store]: [CollStore].
+/// - [k]: [ValId].
+/// - [v_a]: [ValId].
+/// - [cfg]: [Join3Cfg].
+/// - [handlers]: [Join3Handlers].
+/// - [atoms]: [BuiltinAtoms].
+/// - [call_cb]: `(CollStore, ValId, [ValId]) -> CollRes`.
+///
+/// ## Returns
+/// [CollRes] result.
 emit_join3_left(
   store: CollStore,
   k: ValId,
@@ -117,6 +170,18 @@ emit_join3_left(
 } else { #ok(store, v_a) };
 
 /// Emits one both-present `Join3` output entry.
+///
+/// ## Params
+/// - [store]: [CollStore].
+/// - [k]: [ValId].
+/// - [v_a]: [ValId].
+/// - [v_b]: [ValId].
+/// - [cfg]: [Join3Cfg].
+/// - [handlers]: [Join3Handlers].
+/// - [call_cb]: `(CollStore, ValId, [ValId]) -> CollRes`.
+///
+/// ## Returns
+/// [CollRes] result.
 emit_join3_both(
   store: CollStore,
   k: ValId,
@@ -134,6 +199,18 @@ emit_join3_both(
 };
 
 /// Emits one right-only `Join3` output entry.
+///
+/// ## Params
+/// - [store]: [CollStore].
+/// - [k]: [ValId].
+/// - [v_b]: [ValId].
+/// - [cfg]: [Join3Cfg].
+/// - [handlers]: [Join3Handlers].
+/// - [atoms]: [BuiltinAtoms].
+/// - [call_cb]: `(CollStore, ValId, [ValId]) -> CollRes`.
+///
+/// ## Returns
+/// [CollRes] result.
 emit_join3_right(
   store: CollStore,
   k: ValId,

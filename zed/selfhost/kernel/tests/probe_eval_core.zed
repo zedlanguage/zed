@@ -43,6 +43,13 @@ import kernel.tests.probe_eval_util.{
 import kernel.value_types.{FamilyEntry, TermId, ValId, val_i64};
 
 /// Builds a Z-combinator tail-recursive sum `0 + 1 + ... + n` term for `O(1)` tail-call reuse testing.
+///
+/// ## Params
+/// - [c0]: [EvalCtx].
+/// - [n]: `int`.
+///
+/// ## Returns
+/// `(EvalCtx, TermId, TermId)` result.
 local build_tail_sum(c0: EvalCtx, n: int) -> (EvalCtx, TermId, TermId) {
   (c1, s_f) = ctx_sym(c0, "f");
   (c2, s_x) = ctx_sym(c1, "x");
@@ -76,7 +83,14 @@ local build_tail_sum(c0: EvalCtx, n: int) -> (EvalCtx, TermId, TermId) {
 }
 
 /// Builds a term exercising `Record`, `RecordWith`, `Field`, `Tuple`, `KeyPath`, `Else`, `Match`, and
-/// borrowed `VarIndex` fast paths (`#at`, `#mapGet`, `#bytesGet`).
+/// borrowed `VarIndex` fast paths ([#at], [#mapGet], [#bytesGet]).
+///
+/// ## Params
+/// - [c0]: [EvalCtx].
+/// - [x]: `int`.
+///
+/// ## Returns
+/// `(EvalCtx, TermId)` result.
 local build_core_forms(c0: EvalCtx, x: int) -> (EvalCtx, TermId) {
   (c1, sa) = ctx_sym(c0, "a");
   (c2, sb) = ctx_sym(c1, "b");
@@ -115,6 +129,13 @@ local build_core_forms(c0: EvalCtx, x: int) -> (EvalCtx, TermId) {
 
 /// Probes trampoline `Let`/`Lam`/`App`/deep tail-call, `RecordWith`/`Field`/`Else`/`Match`/`KeyPath`, and
 /// global fuel exhaustion (`probe_eval_trampoline`).
+///
+/// ## Params
+/// - [n]: `int`.
+/// - [fuel_cap]: `int`.
+///
+/// ## Returns
+/// `[int]` result.
 probe_eval_trampoline(n: int, fuel_cap: int) -> [int] {
   (c1, t_sum, _) = build_tail_sum(ctx_new(), n);
   r_sum = encode_eval_res(kernel_eval(c1.ta, c1.va, t_sum, Map(), c1.atoms));
@@ -128,6 +149,13 @@ probe_eval_trampoline(n: int, fuel_cap: int) -> [int] {
 }
 
 /// Builds a `ParFork` term under join `mode` and a `DagSchedule` term (`build_par_dag`).
+///
+/// ## Params
+/// - [c0]: [EvalCtx].
+/// - [mode_tag]: `int`.
+///
+/// ## Returns
+/// `(EvalCtx, TermId)` result.
 local build_par_dag(c0: EvalCtx, mode_tag: int) -> (EvalCtx, TermId) {
   (c1, s_a) = ctx_sym(c0, "ca");
   (c2, s_b) = ctx_sym(c1, "cb");
@@ -154,6 +182,14 @@ local build_par_dag(c0: EvalCtx, mode_tag: int) -> (EvalCtx, TermId) {
 
 /// Probes `@fuel(n)` per-function SCC budgets, `ParBool`/`ParFork`/`DagSchedule`, `Port` ops, and
 /// `Provenance` lineage capture (`probe_eval_fuel_and_par`).
+///
+/// ## Params
+/// - [n]: `int`.
+/// - [fn_fuel]: `int`.
+/// - [mode_tag]: `int`.
+///
+/// ## Returns
+/// `[int]` result.
 probe_eval_fuel_and_par(n: int, fn_fuel: int, mode_tag: int) -> [int] {
   (c1, t_sum, t_body) = build_tail_sum(ctx_new(), n);
   (c2, s_exh) = ctx_sym(c1, "fuelExhausted");

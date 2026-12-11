@@ -57,6 +57,18 @@ import kernel.value_types.{ValArena, ValId, val_arena_new, val_i64};
 import span.types.{span_synthetic};
 
 /// Probes `ProvenanceTracker` recording across `entry`, `reindex`, `discard`, and `fold` hooks.
+///
+/// ## Params
+/// - [va]: [ValArena].
+/// - [d0]: `Digest`.
+/// - [vk0]: [ValId].
+/// - [vk1]: [ValId].
+/// - [vk2]: [ValId].
+/// - [vk3]: [ValId].
+/// - [kp0]: [KeyPath].
+///
+/// ## Returns
+/// `[int]` result.
 probe_prov_hooks(
   va: ValArena,
   d0: Digest,
@@ -96,6 +108,9 @@ probe_prov_hooks(
 }
 
 /// Probes `LineageMap` (multi-hop, diamond, swap-cycle, overwrite cleanup, failures) and `ProvenanceTracker`.
+///
+/// ## Returns
+/// `[int]` result.
 probe_lineage_ops() -> [int] {
   (_, atoms) = builtin_atoms_from_interner(interner_new());
   (va0, vk0) = val_i64(val_arena_new(), 0);

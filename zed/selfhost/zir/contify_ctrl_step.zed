@@ -60,6 +60,14 @@ import span.types.{Span};
 import zir.ir_ids.{NodeId, RegionId, ValueId};
 
 /// Returns the first remapped output fact of source node [nid], or the unknown fact.
+///
+/// ## Params
+/// - [rw]: [Rewriter].
+/// - [nid]: [NodeId].
+/// - [dst_region]: [RegionId].
+///
+/// ## Returns
+/// [EdgeFact].
 local rewriter_first_out_fact(
   rw: Rewriter,
   nid: NodeId,
@@ -69,6 +77,16 @@ local rewriter_first_out_fact(
 
 /// Lowers a `LoadParam`: skipped for a contified lambda param, bound to the mapped caller value inside an
 /// inlined body, else re-emitted in the destination region.
+///
+/// ## Params
+/// - [rw]: [Rewriter].
+/// - [rf]: [RegionFrame].
+/// - [nid]: [NodeId].
+/// - [index]: `int`.
+/// - [span]: `Span`.
+///
+/// ## Returns
+/// [Rewriter].
 rewriter_step_load_param(rw: Rewriter, rf: RegionFrame, nid: NodeId, index: int, span: Span) -> Rewriter {
   empty_vals: [ValueId] = [];
   params = rewriter_src_region_params(rw, rf.src_region);
@@ -97,6 +115,15 @@ rewriter_step_load_param(rw: Rewriter, rf: RegionFrame, nid: NodeId, index: int,
 
 /// Lowers a `Return`: re-emitted only in a non-inlined, non-capturing region whose exit is direct and whose
 /// tail was not already handled.
+///
+/// ## Params
+/// - [rw]: [Rewriter].
+/// - [rf]: [RegionFrame].
+/// - [nid]: [NodeId].
+/// - [span]: `Span`.
+///
+/// ## Returns
+/// [Rewriter].
 rewriter_step_return(rw: Rewriter, rf: RegionFrame, nid: NodeId, span: Span) -> Rewriter {
   emit_ret = !rf.inlined && !rf.tail_handled && !rf.in_capture && exit_table_is_direct(rw.exits, rf.exit_id);
   rw1 = if emit_ret {
@@ -111,6 +138,18 @@ rewriter_step_return(rw: Rewriter, rf: RegionFrame, nid: NodeId, span: Span) -> 
 
 /// Lowers a `Lambda`: a contified one is dropped; any other gets a fresh `Lambda` body region whose lowering
 /// is scheduled below the deferred lambda finish frame.
+///
+/// ## Params
+/// - [rw]: [Rewriter].
+/// - [rf]: [RegionFrame].
+/// - [nid]: [NodeId].
+/// - [body]: [RegionId].
+/// - [param_count]: `int`.
+/// - [result_count]: `int`.
+/// - [span]: `Span`.
+///
+/// ## Returns
+/// [Rewriter].
 rewriter_step_lambda(
   rw: Rewriter,
   rf: RegionFrame,
@@ -151,6 +190,15 @@ rewriter_step_lambda(
 
 /// Lowers a tail indirect `Apply`: a call whose callee is a contified lambda is inlined (single call) or
 /// lowered into its host group; any other call is copied.
+///
+/// ## Params
+/// - [rw]: [Rewriter].
+/// - [rf]: [RegionFrame].
+/// - [nid]: [NodeId].
+/// - [span]: `Span`.
+///
+/// ## Returns
+/// [Rewriter].
 rewriter_step_tail_indirect_apply(rw: Rewriter, rf: RegionFrame, nid: NodeId, span: Span) -> Rewriter {
   empty_vals: [ValueId] = [];
   def_vf: ValFlow = #none;
@@ -187,6 +235,15 @@ rewriter_step_tail_indirect_apply(rw: Rewriter, rf: RegionFrame, nid: NodeId, sp
 
 /// Inlines the body of single-call lambda [target] at the region tail, binding its params to the mapped call
 /// arguments (contified lambda arguments stay unbound).
+///
+/// ## Params
+/// - [rw]: [Rewriter].
+/// - [rf]: [RegionFrame].
+/// - [target]: `int`.
+/// - [raw_args]: Array of [ValueId].
+///
+/// ## Returns
+/// [Rewriter].
 local rewriter_inline_single_call_tail(
   rw: Rewriter,
   rf: RegionFrame,
@@ -215,6 +272,17 @@ local rewriter_inline_single_call_tail(
 /// Lowers a tail call to group member [target]: the group's unique external entry becomes a `Theta` loop, any
 /// other entry emits the exit values selecting the member state. A lambda without a group drops the frame, as
 /// the Rust source does.
+///
+/// ## Params
+/// - [rw]: [Rewriter].
+/// - [rf]: [RegionFrame].
+/// - [nid]: [NodeId].
+/// - [target]: `int`.
+/// - [raw_args]: Array of [ValueId].
+/// - [span]: `Span`.
+///
+/// ## Returns
+/// [Rewriter].
 local rewriter_lower_group_tail_call(
   rw: Rewriter,
   rf: RegionFrame,

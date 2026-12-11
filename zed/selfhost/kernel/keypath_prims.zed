@@ -4,6 +4,8 @@
 //!
 //! Mirrors `crates/zed-kernel/src/keypath_prims.rs` 1-to-1 with zero native recursion and exact BLAKE3 prefix
 //! sharding parity.
+//!
+//! Mirrors: crates/zed-kernel/src/keypath_prims.rs
 
 import hash.hasher.{hasher_new};
 
@@ -56,12 +58,28 @@ local STEP_SITE_RANK: int = 4;
 local STEP_SEQ_KEY: int = 5;
 
 /// Extracts a signed 64-bit integer from [vid], defaulting to `0`.
+///
+/// ## Params
+/// - [va]: [ValArena].
+/// - [vid]: [ValId].
+///
+/// ## Returns
+/// `int` result.
 local val_i64_or_zero(va: ValArena, vid: ValId) -> int = match val_get(va, vid) {
   #int(n) -> int_to_i64(n) else #none -> 0,
   _ -> 0,
 };
 
 /// Formats a flat sequence of `(step_kind, step_val)` pairs into `"[...]"` (`format_step_pairs`).
+///
+/// ## Params
+/// - [va]: [ValArena].
+/// - [interner]: [OptInterner].
+/// - [pairs]: Array of [ValId].
+/// - [prim]: [Prim].
+///
+/// ## Returns
+/// [#ok] carrying ` text: Utf8String, `, or [#err] carrying `err: KernelError`.
 local format_step_pairs(va: ValArena, interner: OptInterner, pairs: [ValId], prim: Prim) -> #ok(
   text: Utf8String,
 )
@@ -98,6 +116,15 @@ local format_step_pairs(va: ValArena, interner: OptInterner, pairs: [ValId], pri
 }
 
 /// Materializes slice `args[skip..]` via `materialize_value`.
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [h]: [EvalHooks].
+/// - [args]: Array of [ValId].
+/// - [skip]: `int`.
+///
+/// ## Returns
+/// `#ok( s: EvalSession, vals: [ValId], ) | #brk(s: EvalSession, brk: EvalBreak)` result.
 local materialize_tail(s: EvalSession, h: EvalHooks, args: [ValId], skip: int) -> #ok(
   s: EvalSession,
   vals: [ValId],
@@ -128,6 +155,14 @@ local materialize_tail(s: EvalSession, h: EvalHooks, args: [ValId], skip: int) -
 }
 
 /// Evaluates `Prim::KeypathShow` (`keypath_prims.rs::eval_keypath_show`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [h]: [EvalHooks].
+/// - [args]: Array of [ValId].
+///
+/// ## Returns
+/// [EvalBreakValRes] result.
 local eval_keypath_show(s: EvalSession, h: EvalHooks, args: [ValId]) -> EvalBreakValRes = if args.len == 0
   || (args.len - 1) mod 2 != 0 { #brk(s, #err(#arityMismatch(1, args.len))) } else {
   match materialize_tail(s, h, args, 1) {
@@ -143,6 +178,14 @@ local eval_keypath_show(s: EvalSession, h: EvalHooks, args: [ValId]) -> EvalBrea
 };
 
 /// Evaluates `Prim::KeypathOrigin` (`keypath_prims.rs::eval_keypath_origin`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [h]: [EvalHooks].
+/// - [args]: Array of [ValId].
+///
+/// ## Returns
+/// [EvalBreakValRes] result.
 local eval_keypath_origin(s: EvalSession, h: EvalHooks, args: [ValId]) -> EvalBreakValRes = if args.len < 3
   || (args.len - 3) mod 2 != 0 { #brk(s, #err(#arityMismatch(3, args.len))) } else {
   val = args[0] else #outOfBounds -> ValId(raw: 0);
@@ -168,6 +211,13 @@ local eval_keypath_origin(s: EvalSession, h: EvalHooks, args: [ValId]) -> EvalBr
 };
 
 /// Evaluates `Prim::KeypathOriginShow` (`keypath_prims.rs::eval_keypath_origin_show`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [args]: Array of [ValId].
+///
+/// ## Returns
+/// [EvalBreakValRes] result.
 local eval_keypath_origin_show(s: EvalSession, args: [ValId]) -> EvalBreakValRes = if args.len != 1 {
   #brk(s, #err(#typeMismatch(#keypathOriginShow)))
 } else {
@@ -183,6 +233,14 @@ local eval_keypath_origin_show(s: EvalSession, args: [ValId]) -> EvalBreakValRes
 };
 
 /// Evaluates `Prim::KeypathShard` (`keypath_prims.rs::eval_keypath_shard`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [h]: [EvalHooks].
+/// - [args]: Array of [ValId].
+///
+/// ## Returns
+/// [EvalBreakValRes] result.
 local eval_keypath_shard(s: EvalSession, h: EvalHooks, args: [ValId]) -> EvalBreakValRes = if args.len != 3 {
   #brk(s, #err(#typeMismatch(#keypathShard)))
 } else {
@@ -237,6 +295,14 @@ local eval_keypath_shard(s: EvalSession, h: EvalHooks, args: [ValId]) -> EvalBre
 };
 
 /// Formats a vector of path keys `[k0, k1, ...]` into `"[k0, k1, ...]"`.
+///
+/// ## Params
+/// - [va]: [ValArena].
+/// - [keys]: Array of [ValId].
+/// - [it]: `StringInterner`.
+///
+/// ## Returns
+/// `Utf8String` result.
 local format_val_path(va: ValArena, keys: [ValId], it: StringInterner) -> Utf8String {
   body = loop i {
     initial .out = "[";
@@ -249,9 +315,21 @@ local format_val_path(va: ValArena, keys: [ValId], it: StringInterner) -> Utf8St
 }
 
 /// Work frame for iterative nested family keypath enumeration.
+///
+/// ## Fields
+/// - [prefix]: Array of [ValId] field.
+/// - [is_map]: `bool` field.
+/// - [entries]: Array of [FamilyEntry] field.
 local struct NestedPathFrame { prefix: [ValId], is_map: bool, entries: [FamilyEntry] }
 
 /// Iteratively collects canonical leaf keypaths for a materialized `Family` (`collect_nested_family_paths`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [root_entries]: Array of [FamilyEntry].
+///
+/// ## Returns
+/// `(EvalSession, [ValId])` result.
 local collect_nested_family_paths(s: EvalSession, root_entries: [FamilyEntry]) -> (EvalSession, [ValId]) {
   it = if s.interner.has then s.interner.it else interner_new();
   empty_f: [NestedPathFrame] = [];
@@ -300,6 +378,14 @@ local collect_nested_family_paths(s: EvalSession, root_entries: [FamilyEntry]) -
 }
 
 /// Allocates `"[start]" .. "[last]"` string values for contiguous index ranges.
+///
+/// ## Params
+/// - [va]: [ValArena].
+/// - [start]: `int`.
+/// - [count]: `int`.
+///
+/// ## Returns
+/// `(ValArena, [ValId])` result.
 local make_index_paths(va: ValArena, start: int, count: int) -> (ValArena, [ValId]) {
   st = loop i {
     initial .cur_va = va;
@@ -375,6 +461,15 @@ local eval_keypath_entries(s: EvalSession, h: EvalHooks, args: [ValId]) -> EvalB
 };
 
 /// Dispatches `Prim::{KeypathShow, KeypathOrigin, KeypathOriginShow, KeypathShard, KeypathEntries}`.
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [h]: [EvalHooks].
+/// - [prim]: [Prim].
+/// - [args]: Array of [ValId].
+///
+/// ## Returns
+/// [EvalBreakValRes] result.
 eval_keypath_prim(s: EvalSession, h: EvalHooks, prim: Prim, args: [ValId]) -> EvalBreakValRes = match prim {
   #keypathShow -> eval_keypath_show(s, h, args),
   #keypathOrigin -> eval_keypath_origin(s, h, args),

@@ -23,7 +23,15 @@ import num.int.{int_from_zed};
 
 import num.int.convert.{int_to_i64};
 
-/// Encodes a slice of `ValId` elements (ints or int-tuples) with leading `[tag, len]`.
+/// Encodes a slice of [ValId] elements (ints or int-tuples) with leading `[tag, len]`.
+///
+/// ## Params
+/// - [st]: [CollStore].
+/// - [tag]: `int`.
+/// - [xs]: Array of [ValId].
+///
+/// ## Returns
+/// `[int]` result.
 enc_val_list(st: CollStore, tag: int, xs: [ValId]) -> [int] = loop i {
   initial .out: [int] = [tag, xs.len];
   while i < xs.len;
@@ -56,6 +64,14 @@ enc_val_list(st: CollStore, tag: int, xs: [ValId]) -> [int] = loop i {
 }.out;
 
 /// Encodes `[FamilyEntry]` pairs with leading `[tag, len]`.
+///
+/// ## Params
+/// - [st]: [CollStore].
+/// - [tag]: `int`.
+/// - [es]: Array of [FamilyEntry].
+///
+/// ## Returns
+/// `[int]` result.
 enc_fam_list(st: CollStore, tag: int, es: [FamilyEntry]) -> [int] {
   df = FamilyEntry(key: ValId(raw: 0), val: ValId(raw: 0));
   loop i {
@@ -68,8 +84,14 @@ enc_fam_list(st: CollStore, tag: int, es: [FamilyEntry]) -> [int] {
   }.out
 }
 
-/// Extracts an integer list from a `CollRes` (materializing `PVec`, `PBytes`, `Family`, `Tuple`, or scalar
+/// Extracts an integer list from a [CollRes] (materializing `PVec`, `PBytes`, `Family`, `Tuple`, or scalar
 /// `Int`).
+///
+/// ## Params
+/// - [res]: [CollRes].
+///
+/// ## Returns
+/// `[int]` result.
 coll_res_ints(res: CollRes) -> [int] = match res {
   #err(_) -> [-99],
   #ok(st, vid) -> match val_get(st.vals, vid) {
@@ -98,6 +120,13 @@ coll_res_ints(res: CollRes) -> [int] = match res {
 };
 
 /// Allocates a `PVec` of integers inside [st].
+///
+/// ## Params
+/// - [st]: [CollStore].
+/// - [xs]: `[int]`.
+///
+/// ## Returns
+/// `(CollStore, ValId)` result.
 alloc_int_pvec(st: CollStore, xs: [int]) -> (CollStore, ValId) {
   b = loop i {
     initial .va = st.vals;
@@ -112,6 +141,13 @@ alloc_int_pvec(st: CollStore, xs: [int]) -> (CollStore, ValId) {
 }
 
 /// Probes `Map*`, `Set*`, `Array*`, `Bytes*`, `Range*`, and codec primitives.
+///
+/// ## Params
+/// - [ks]: `[int]`.
+/// - [vs]: `[int]`.
+///
+/// ## Returns
+/// `[int]` result.
 probe_coll_ops(ks: [int], vs: [int]) -> [int] {
   (_, atoms) = builtin_atoms_from_interner(interner_new());
   st0 = coll_store_new();
@@ -162,6 +198,14 @@ probe_coll_ops(ks: [int], vs: [int]) -> [int] {
 }
 
 /// Probes `SetUnion/Inter/Diff`, `MapInverse`, `MapImage`, `ArrayToFamily`, and all 4 `Classes` modes.
+///
+/// ## Params
+/// - [a]: `[int]`.
+/// - [b]: `[int]`.
+/// - [edges_flat]: `[int]`.
+///
+/// ## Returns
+/// `[int]` result.
 probe_remap_classes(a: [int], b: [int], edges_flat: [int]) -> [int] {
   (_, atoms) = builtin_atoms_from_interner(interner_new());
   st0 = coll_store_new();

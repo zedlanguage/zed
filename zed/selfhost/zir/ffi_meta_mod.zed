@@ -18,19 +18,41 @@ import zir.ir.{ZirModule};
 
 import zir.ir_ids.{FuncId};
 
-/// Records one `@foreign` import side-table entry on builder `b`.
+/// Records one `@foreign` import side-table entry on builder [b].
+///
+/// ## Params
+/// - [b]: [ModuleBuilder].
+/// - [imp]: [ZirForeignImport].
+///
+/// ## Returns
+/// [ModuleBuilder].
 builder_record_foreign_import(b: ModuleBuilder, imp: ZirForeignImport) -> ModuleBuilder {
   m = b.module;
   b with { module = m with { foreign_imports = m.foreign_imports.push(imp) } }
 }
 
-/// Records one `@export("c")` side-table entry on builder `b`.
+/// Records one `@export("c")` side-table entry on builder [b].
+///
+/// ## Params
+/// - [b]: [ModuleBuilder].
+/// - [exp]: [ZirCExport].
+///
+/// ## Returns
+/// [ModuleBuilder].
 builder_record_c_export(b: ModuleBuilder, exp: ZirCExport) -> ModuleBuilder {
   m = b.module;
   b with { module = m with { c_exports = m.c_exports.push(exp) } }
 }
 
-/// Copies and remaps FFI import and C export side-tables from `src` onto `b`.
+/// Copies and remaps FFI import and C export side-tables from [src] onto [b].
+///
+/// ## Params
+/// - [b]: [ModuleBuilder].
+/// - [src]: [ZirModule].
+/// - [func_remap]: Array of [OptInt].
+///
+/// ## Returns
+/// [ModuleBuilder].
 builder_copy_ffi_metadata_from(b: ModuleBuilder, src: ZirModule, func_remap: [OptInt]) -> ModuleBuilder {
   b1 = loop i {
     initial .cur = b;
@@ -66,7 +88,14 @@ builder_copy_ffi_metadata_from(b: ModuleBuilder, src: ZirModule, func_remap: [Op
   }.cur
 }
 
-/// Returns the `@foreign` import descriptor for `fid` in `m`, or `#none`.
+/// Returns the `@foreign` import descriptor for [fid] in [m], or `#none`.
+///
+/// ## Params
+/// - [m]: [ZirModule].
+/// - [fid]: [FuncId].
+///
+/// ## Returns
+/// `#none | #some(ZirForeignImport)`.
 zir_foreign_import_of(m: ZirModule, fid: FuncId) -> #none | #some(ZirForeignImport) {
   idx = loop i {
     initial .found = -1;
@@ -79,12 +108,26 @@ zir_foreign_import_of(m: ZirModule, fid: FuncId) -> #none | #some(ZirForeignImpo
   if idx < 0 { #none } else { match m.foreign_imports[idx] { #outOfBounds -> #none, imp -> #some(imp) } }
 }
 
-/// Returns `true` iff `fid` is a `@foreign` import function in `m`.
+/// `true` iff [fid] is a `@foreign` import function in [m].
+///
+/// ## Params
+/// - [m]: [ZirModule].
+/// - [fid]: [FuncId].
+///
+/// ## Returns
+/// `bool`.
 zir_is_foreign_import(m: ZirModule, fid: FuncId) -> bool {
   match zir_foreign_import_of(m, fid) { #none -> false, #some(_) -> true }
 }
 
-/// Returns the `@export("c")` descriptor for `fid` in `m`, or `#none`.
+/// Returns the `@export("c")` descriptor for [fid] in [m], or `#none`.
+///
+/// ## Params
+/// - [m]: [ZirModule].
+/// - [fid]: [FuncId].
+///
+/// ## Returns
+/// `#none | #some(ZirCExport)`.
 zir_c_export_of(m: ZirModule, fid: FuncId) -> #none | #some(ZirCExport) {
   idx = loop i {
     initial .found = -1;
@@ -97,7 +140,13 @@ zir_c_export_of(m: ZirModule, fid: FuncId) -> #none | #some(ZirCExport) {
   if idx < 0 { #none } else { match m.c_exports[idx] { #outOfBounds -> #none, exp -> #some(exp) } }
 }
 
-/// Validates that every `FuncId` in `foreign_imports` and `c_exports` is in bounds.
+/// Validates that every [FuncId] in `foreign_imports` and `c_exports` is in bounds.
+///
+/// ## Params
+/// - [m]: [ZirModule].
+///
+/// ## Returns
+/// `#ok | #err(ZirError)`.
 validate_ffi_metadata(m: ZirModule) -> #ok | #err(ZirError) {
   fcnt = m.funcs.len;
   c1 = loop i {
@@ -131,7 +180,14 @@ validate_ffi_metadata(m: ZirModule) -> #ok | #err(ZirError) {
   }
 }
 
-/// Mixes FFI import and C export side-tables of `m` into `base` under tag `0xA8`.
+/// Mixes FFI import and C export side-tables of [m] into [base] under tag `0xA8`.
+///
+/// ## Params
+/// - [base]: `Digest`.
+/// - [m]: [ZirModule].
+///
+/// ## Returns
+/// `Digest`.
 mix_ffi_digest(base: Digest, m: ZirModule) -> Digest {
   if m.foreign_imports.len == 0 && m.c_exports.len == 0 { base } else {
     h0 = hasher_new(#zir).write_tag(168).write_digest(base).write_u64(m.foreign_imports.len);
@@ -188,7 +244,15 @@ mix_ffi_digest(base: Digest, m: ZirModule) -> Digest {
   }
 }
 
-/// Compacts and remaps FFI import and C export side-tables through `func_remap`.
+/// Compacts and remaps FFI import and C export side-tables through [func_remap].
+///
+/// ## Params
+/// - [m]: [ZirModule].
+/// - [func_remap]: Array of [OptInt].
+/// - [shaken]: [ZirModule].
+///
+/// ## Returns
+/// [ZirModule].
 remap_ffi_metadata(m: ZirModule, func_remap: [OptInt], shaken: ZirModule) -> ZirModule {
   imps = loop i {
     initial .acc = shaken.foreign_imports;
@@ -215,7 +279,14 @@ remap_ffi_metadata(m: ZirModule, func_remap: [OptInt], shaken: ZirModule) -> Zir
   shaken with { foreign_imports = imps, c_exports = exps }
 }
 
-/// Looks up old `fid` in `func_remap`, returning `#none` when pruned or out of range.
+/// Looks up old [fid] in [func_remap], returning `#none` when pruned or out of range.
+///
+/// ## Params
+/// - [func_remap]: Array of [OptInt].
+/// - [fid]: `int`.
+///
+/// ## Returns
+/// [OptInt].
 local remapped_func(func_remap: [OptInt], fid: int) -> OptInt = if fid < 0 { #none } else {
   func_remap[fid] else #outOfBounds -> #none
 };

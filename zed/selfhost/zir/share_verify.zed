@@ -162,7 +162,7 @@ local check_plan_sizes(m: ZirModule, plan: SharePlan) -> ShareCheck = if plan.va
 local verify_region_flags(c: VerifyCtx) -> ShareCheck = verify_check_of(
   loop rid {
     initial err: #none | #some(ShareError) = #none;
-    while rid < c.m.regions.len && match err { #none -> true, _ -> false };
+    while rid < c.m.regions.len && match err { #none -> true, #some(_) -> false };
     expected = get_bool(c.meta.region_parallel, rid, false);
     got = share_plan_is_region_parallel(c.plan, rid);
     if got != expected {
@@ -189,7 +189,7 @@ local verify_roots(c: VerifyCtx) -> ShareCheck {
   nodes = share_id_set_sorted(c.roots.parallel_nodes);
   e1 = loop i {
     initial err: #none | #some(ShareError) = #none;
-    while i < values.len && match err { #none -> true, _ -> false };
+    while i < values.len && match err { #none -> true, #some(_) -> false };
     v = get_int(values, i, -1);
     rid = match c.m.values[v] { #outOfBounds -> 0, d -> d.region };
     err' = verify_err_of(verify_require_shared(c, rid, #none, v, "explicit shared_values root"));
@@ -197,7 +197,7 @@ local verify_roots(c: VerifyCtx) -> ShareCheck {
   };
   e2 = loop fid {
     initial err = e1;
-    while fid < c.m.funcs.len && match err { #none -> true, _ -> false };
+    while fid < c.m.funcs.len && match err { #none -> true, #some(_) -> false };
     if get_bool(c.meta.func_is_parallel_entry, fid, false) {
       err' = match c.m.funcs[fid] {
         #outOfBounds -> #none,
@@ -208,7 +208,7 @@ local verify_roots(c: VerifyCtx) -> ShareCheck {
   };
   e3 = loop i {
     initial err = e2;
-    while i < regions.len && match err { #none -> true, _ -> false };
+    while i < regions.len && match err { #none -> true, #some(_) -> false };
     err' = verify_err_of(
       verify_region_boundary_shared(c, get_int(regions, i, -1), "parallel_regions boundary"),
     );
@@ -217,7 +217,7 @@ local verify_roots(c: VerifyCtx) -> ShareCheck {
   verify_check_of(
     loop i {
       initial err = e3;
-      while i < nodes.len && match err { #none -> true, _ -> false };
+      while i < nodes.len && match err { #none -> true, #some(_) -> false };
       err' = verify_err_of(verify_parallel_node(c, get_int(nodes, i, -1)));
       err
     },
@@ -269,7 +269,7 @@ local require_all_shared(
 ) -> ShareCheck = verify_check_of(
   loop i {
     initial err: #none | #some(ShareError) = #none;
-    while i < vals.len && match err { #none -> true, _ -> false };
+    while i < vals.len && match err { #none -> true, #some(_) -> false };
     err' = verify_err_of(verify_require_shared(c, rid, nid, get_int(vals, i, -1), reason));
     err
   },
@@ -315,7 +315,7 @@ local verify_all_nodes(c: VerifyCtx) -> ShareCheck {
   verify_check_of(
     loop nid {
       initial err: #none | #some(ShareError) = #none;
-      while nid < c.m.nodes.len && match err { #none -> true, _ -> false };
+      while nid < c.m.nodes.len && match err { #none -> true, #some(_) -> false };
       err' = match c.m.nodes[nid] {
         #outOfBounds -> #none,
         node -> {
@@ -347,7 +347,7 @@ local verify_all_nodes(c: VerifyCtx) -> ShareCheck {
 local verify_region_results(c: VerifyCtx) -> ShareCheck = verify_check_of(
   loop rid {
     initial err: #none | #some(ShareError) = #none;
-    while rid < c.m.regions.len && match err { #none -> true, _ -> false };
+    while rid < c.m.regions.len && match err { #none -> true, #some(_) -> false };
     err' = match c.m.regions[rid] {
       #outOfBounds -> #none,
       reg -> verify_err_of(verify_outer_refs(c, rid, #none, reg.results)),
@@ -377,7 +377,7 @@ local verify_outer_refs(
 ) -> ShareCheck = verify_check_of(
   loop i {
     initial err: #none | #some(ShareError) = #none;
-    while i < vals.len && match err { #none -> true, _ -> false };
+    while i < vals.len && match err { #none -> true, #some(_) -> false };
     err' = verify_err_of(verify_outer_ref(c, rid, nid, get_int(vals, i, -1)));
     err
   },

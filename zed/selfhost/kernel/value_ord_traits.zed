@@ -2,6 +2,8 @@
 //! (`val_det_hash`) for kernel values (`zed/selfhost/kernel/value_ord_traits.zed`).
 //!
 //! Mirrors `crates/zed-kernel/src/value_ord_traits.rs` 1-to-1 with zero native recursion.
+//!
+//! Mirrors: crates/zed-kernel/src/value_ord_traits.rs
 
 import hash.det.{DetHasher, det_hasher_new};
 
@@ -30,12 +32,33 @@ import num.int.{Int, int_cmp, int_hash_tokens};
 import num.rat.{rat_cmp, rat_den, rat_num};
 
 /// Compares two UTF-8 strings lexicographically by Unicode scalar / UTF-8 byte order.
+///
+/// ## Params
+/// - [a]: `Utf8String`.
+/// - [b]: `Utf8String`.
+///
+/// ## Returns
+/// `Ord` result.
 cmp_str(a: Utf8String, b: Utf8String) -> Ord = if a < b then #lt else if a > b then #gt else #eq;
 
 /// Compares two booleans (`false < true`).
+///
+/// ## Params
+/// - [a]: `bool`.
+/// - [b]: `bool`.
+///
+/// ## Returns
+/// `Ord` result.
 cmp_bool(a: bool, b: bool) -> Ord = if a == b then #eq else if b then #lt else #gt;
 
 /// Compares two integer arrays lexicographically.
+///
+/// ## Params
+/// - [a]: `[int]`.
+/// - [b]: `[int]`.
+///
+/// ## Returns
+/// `Ord` result.
 cmp_int_slice(a: [int], b: [int]) -> Ord {
   n = if a.len < b.len then a.len else b.len;
   res = loop i {
@@ -51,6 +74,13 @@ cmp_int_slice(a: [int], b: [int]) -> Ord {
 }
 
 /// Compares two `SymId` arrays lexicographically by numeric `raw` handle.
+///
+/// ## Params
+/// - [a]: `[SymId]`.
+/// - [b]: `[SymId]`.
+///
+/// ## Returns
+/// `Ord` result.
 cmp_sym_slice(a: [SymId], b: [SymId]) -> Ord {
   n = if a.len < b.len then a.len else b.len;
   res = loop i {
@@ -66,6 +96,13 @@ cmp_sym_slice(a: [SymId], b: [SymId]) -> Ord {
 }
 
 /// Compares two canonical `[ClosedI64]` interval-set arrays lexicographically by `(lo, hi)`.
+///
+/// ## Params
+/// - [a]: Array of [ClosedI64].
+/// - [b]: Array of [ClosedI64].
+///
+/// ## Returns
+/// `Ord` result.
 cmp_interval_slice(a: [ClosedI64], b: [ClosedI64]) -> Ord {
   n = if a.len < b.len then a.len else b.len;
   res = loop i {
@@ -83,6 +120,13 @@ cmp_interval_slice(a: [ClosedI64], b: [ClosedI64]) -> Ord {
 }
 
 /// Fast-path comparison for distinct variants and scalar/empty-atom values.
+///
+/// ## Params
+/// - [a]: [ValNode].
+/// - [b]: [ValNode].
+///
+/// ## Returns
+/// `Ord | #compound` result.
 cmp_scalar_fast(a: ValNode, b: ValNode) -> Ord | #compound {
   da = val_node_rank(a);
   db = val_node_rank(b);
@@ -108,9 +152,22 @@ cmp_scalar_fast(a: ValNode, b: ValNode) -> Ord | #compound {
 }
 
 /// Explicit work item for iterative [val_cmp].
+///
+/// ## Variants
+/// - [#vals]: Carries `ValId, ValId`.
+/// - [#syms]: Carries `SymId, SymId`.
+/// - [#ints]: Carries `int, int`.
 type ValCmpWork = #vals(ValId, ValId) | #syms(SymId, SymId) | #ints(int, int);
 
 /// Pushes a reversed pair-wise slice comparison onto [stack].
+///
+/// ## Params
+/// - [xs]: Array of [ValId].
+/// - [ys]: Array of [ValId].
+/// - [stack]: Array of [ValCmpWork].
+///
+/// ## Returns
+/// Array of [ValCmpWork] values.
 push_val_slice_cmp(xs: [ValId], ys: [ValId], stack: [ValCmpWork]) -> [ValCmpWork] {
   s0 = stack.push(#ints(xs.len, ys.len));
   n = if xs.len < ys.len then xs.len else ys.len;
@@ -124,7 +181,15 @@ push_val_slice_cmp(xs: [ValId], ys: [ValId], stack: [ValCmpWork]) -> [ValCmpWork
   }.st
 }
 
-/// Pushes a reversed `RecordEntry` slice comparison onto [stack].
+/// Pushes a reversed [RecordEntry] slice comparison onto [stack].
+///
+/// ## Params
+/// - [xs]: Array of [RecordEntry].
+/// - [ys]: Array of [RecordEntry].
+/// - [stack]: Array of [ValCmpWork].
+///
+/// ## Returns
+/// Array of [ValCmpWork] values.
 push_rec_cmp(xs: [RecordEntry], ys: [RecordEntry], stack: [ValCmpWork]) -> [ValCmpWork] {
   s0 = stack.push(#ints(xs.len, ys.len));
   n = if xs.len < ys.len then xs.len else ys.len;
@@ -138,7 +203,15 @@ push_rec_cmp(xs: [RecordEntry], ys: [RecordEntry], stack: [ValCmpWork]) -> [ValC
   }.st
 }
 
-/// Pushes a reversed `FamilyEntry` slice comparison onto [stack].
+/// Pushes a reversed [FamilyEntry] slice comparison onto [stack].
+///
+/// ## Params
+/// - [xs]: Array of [FamilyEntry].
+/// - [ys]: Array of [FamilyEntry].
+/// - [stack]: Array of [ValCmpWork].
+///
+/// ## Returns
+/// Array of [ValCmpWork] values.
 push_fam_cmp(xs: [FamilyEntry], ys: [FamilyEntry], stack: [ValCmpWork]) -> [ValCmpWork] {
   s0 = stack.push(#ints(xs.len, ys.len));
   n = if xs.len < ys.len then xs.len else ys.len;
@@ -153,6 +226,14 @@ push_fam_cmp(xs: [FamilyEntry], ys: [FamilyEntry], stack: [ValCmpWork]) -> [ValC
 }
 
 /// Performs one iterative comparison step between nodes [a] and [b].
+///
+/// ## Params
+/// - [a]: [ValNode].
+/// - [b]: [ValNode].
+/// - [stack]: Array of [ValCmpWork].
+///
+/// ## Returns
+/// `(Ord, [ValCmpWork])` result.
 cmp_val_step(a: ValNode, b: ValNode, stack: [ValCmpWork]) -> (Ord, [ValCmpWork]) = match cmp_scalar_fast(
   a,
   b,
@@ -181,6 +262,14 @@ cmp_val_step(a: ValNode, b: ValNode, stack: [ValCmpWork]) -> (Ord, [ValCmpWork])
 /// Iteratively compares two semantic values [lhs] and [rhs] under `Ord for Value`.
 ///
 /// Mirrors `value_ord_traits.rs::Ord::cmp` with numeric `SymId` ordering and zero recursion.
+///
+/// ## Params
+/// - [va]: [ValArena].
+/// - [lhs]: [ValId].
+/// - [rhs]: [ValId].
+///
+/// ## Returns
+/// `Ord` result.
 val_cmp(va: ValArena, lhs: ValId, rhs: ValId) -> Ord {
   if lhs.raw == rhs.raw { #eq } else {
     na = val_get(va, lhs);
@@ -216,9 +305,24 @@ val_cmp(va: ValArena, lhs: ValId, rhs: ValId) -> Ord {
 }
 
 /// Returns `true` iff [lhs] and [rhs] are structurally equal under `Eq for Value`.
+///
+/// ## Params
+/// - [va]: [ValArena].
+/// - [lhs]: [ValId].
+/// - [rhs]: [ValId].
+///
+/// ## Returns
+/// `bool` result.
 val_eq(va: ValArena, lhs: ValId, rhs: ValId) -> bool = ord_is_eq(val_cmp(va, lhs, rhs));
 
 /// Feeds an exact `Int` into [h] using canonical `IntHashTokens` matching `zed_num::Int::hash`.
+///
+/// ## Params
+/// - [h]: `DetHasher`.
+/// - [n]: `Int`.
+///
+/// ## Returns
+/// `DetHasher` result.
 det_hash_int(h: DetHasher, n: Int) -> DetHasher {
   toks = int_hash_tokens(n);
   h1 = h.write_u8(toks.sign_tag).write_u64(toks.u64_digits.len);
@@ -231,6 +335,13 @@ det_hash_int(h: DetHasher, n: Int) -> DetHasher {
 }
 
 /// Feeds an [IntRange] into [h] using its canonical extensional key.
+///
+/// ## Params
+/// - [h]: `DetHasher`.
+/// - [r]: [IntRange].
+///
+/// ## Returns
+/// `DetHasher` result.
 det_hash_range(h: DetHasher, r: IntRange) -> DetHasher = match int_range_extensional_key(r) {
   #empty -> h.write_u8(0),
   #open(s) -> det_hash_int(h.write_u8(1), s).write_u8(0),
@@ -238,9 +349,21 @@ det_hash_range(h: DetHasher, r: IntRange) -> DetHasher = match int_range_extensi
 };
 
 /// Work item for iterative deterministic 64-bit value hashing.
+///
+/// ## Variants
+/// - [#val]: Carries [ValId].
+/// - [#sym]: Carries `SymId`.
+/// - [#len]: Carries `int`.
 type ValHashItem = #val(ValId) | #sym(SymId) | #len(int);
 
-/// Hashes a scalar [ValNode] into [h] when possible, returning `#compound` for containers.
+/// Hashes a scalar [ValNode] into [h] when possible, returning [#compound] for containers.
+///
+/// ## Params
+/// - [h]: `DetHasher`.
+/// - [node]: [ValNode].
+///
+/// ## Returns
+/// `DetHasher | #compound` result.
 det_hash_scalar(h: DetHasher, node: ValNode) -> DetHasher | #compound = match node {
   #unit -> h.write_u8(0),
   #unboundKey -> h.write_u8(16),
@@ -262,6 +385,13 @@ det_hash_scalar(h: DetHasher, node: ValNode) -> DetHasher | #compound = match no
 };
 
 /// Pushes reversed value items onto a hash worklist.
+///
+/// ## Params
+/// - [xs]: Array of [ValId].
+/// - [stack]: Array of [ValHashItem].
+///
+/// ## Returns
+/// Array of [ValHashItem] values.
 push_hash_vals_rev(xs: [ValId], stack: [ValHashItem]) -> [ValHashItem] = loop i {
   initial .st = stack;
   while i < xs.len;
@@ -270,6 +400,13 @@ push_hash_vals_rev(xs: [ValId], stack: [ValHashItem]) -> [ValHashItem] = loop i 
 }.st;
 
 /// Pushes reversed record entries onto a hash worklist.
+///
+/// ## Params
+/// - [xs]: Array of [RecordEntry].
+/// - [stack]: Array of [ValHashItem].
+///
+/// ## Returns
+/// Array of [ValHashItem] values.
 push_hash_recs_rev(xs: [RecordEntry], stack: [ValHashItem]) -> [ValHashItem] = loop i {
   initial .st = stack;
   while i < xs.len;

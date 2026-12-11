@@ -15,6 +15,13 @@ import kernel.value_types.{TermId, val_family_raw};
 
 /// Builds a compact multi-generator kernel program combining `Fam`, `Map`, `Discard`, `Fold`, `Fix`, `Gen`,
 /// and `ParFork` for 4-way `< 1 MB` stripped AOT ELF verification (`build_four_way_term`).
+///
+/// ## Params
+/// - [c0]: [EvalCtx].
+/// - [n]: `int`.
+///
+/// ## Returns
+/// `(EvalCtx, TermId)` result.
 local build_four_way_term(c0: EvalCtx, n: int) -> (EvalCtx, TermId) {
   (c1, sk) = ctx_sym(c0, "k");
   (c2, sv) = ctx_sym(c1, "v");
@@ -56,6 +63,12 @@ local build_four_way_term(c0: EvalCtx, n: int) -> (EvalCtx, TermId) {
 
 /// Evaluates the multi-generator program through `eval_session_eval_lite` under `Pull` and `Rounds`
 /// schedules, plus a raw lazy family check via `eval_session_eval_raw_lite` (`probe_eval_four_way`).
+///
+/// ## Params
+/// - [n]: `int`.
+///
+/// ## Returns
+/// `[int]` result.
 probe_eval_four_way(n: int) -> [int] {
   (c, root) = build_four_way_term(ctx_new(), n);
   s_pull = eval_session_new(c.ta, c.va, Map(), memory_ports_new(), c.atoms, eval_config_default());

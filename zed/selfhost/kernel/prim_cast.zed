@@ -3,6 +3,8 @@
 //!
 //! Mirrors `crates/zed-kernel/src/prim_cast.rs` 1-to-1 with exact IEEE 754 binary64 -> binary32
 //! single-rounding conversion (`f64_bits_to_f32_bits`).
+//!
+//! Mirrors: crates/zed-kernel/src/prim_cast.rs
 
 import kernel.error.{BuiltinAtoms, ValRes};
 
@@ -42,6 +44,12 @@ import num.rat.{rat_den, rat_num};
 ///
 /// Mirrors Rust `f64 as f32` + `CanonF32::new` across normals, subnormals, exact halfway ties, underflow to
 /// signed zero, overflow to signed infinity, and canonical quiet NaN.
+///
+/// ## Params
+/// - [bits64]: `int`.
+///
+/// ## Returns
+/// `int` result.
 f64_bits_to_f32_bits(bits64: int) -> int {
   sign = bitAnd(shr(bits64, 63), 1);
   s32 = shl(sign, 31);
@@ -77,6 +85,14 @@ f64_bits_to_f32_bits(bits64: int) -> int {
 }
 
 /// Evaluates `Prim::CastToInt` on a non-atom value [val].
+///
+/// ## Params
+/// - [va]: [ValArena].
+/// - [val]: [ValId].
+/// - [atoms]: [BuiltinAtoms].
+///
+/// ## Returns
+/// [ValRes] result.
 eval_cast_to_int(va: ValArena, val: ValId, atoms: BuiltinAtoms) -> ValRes = match val_get(va, val) {
   #int(_) -> #ok(va, val),
   #f64(f) -> match f64_to_int_trunc(canon_f64_get(f)) {
@@ -107,6 +123,14 @@ eval_cast_to_int(va: ValArena, val: ValId, atoms: BuiltinAtoms) -> ValRes = matc
 };
 
 /// Evaluates `Prim::CastToF64` on a non-atom value [val].
+///
+/// ## Params
+/// - [va]: [ValArena].
+/// - [val]: [ValId].
+/// - [atoms]: [BuiltinAtoms].
+///
+/// ## Returns
+/// [ValRes] result.
 eval_cast_to_f64(va: ValArena, val: ValId, atoms: BuiltinAtoms) -> ValRes = match val_get(va, val) {
   #f64(f) -> {
     (va1, v) = val_f64(va, canon_f64_new(canon_f64_get(f)));
@@ -134,6 +158,13 @@ eval_cast_to_f64(va: ValArena, val: ValId, atoms: BuiltinAtoms) -> ValRes = matc
 };
 
 /// Evaluates `Prim::CastToF32` on a non-atom value [val], storing widened `f64::from(f32)`.
+///
+/// ## Params
+/// - [va]: [ValArena].
+/// - [val]: [ValId].
+///
+/// ## Returns
+/// [ValRes] result.
 eval_cast_to_f32(va: ValArena, val: ValId) -> ValRes {
   bits_res: int | #bad = match val_get(va, val) {
     #f64(f) -> canon_f32_to_bits(canon_f32_from_bits(f64_bits_to_f32_bits(canon_f64_to_bits(f)))),
@@ -151,6 +182,14 @@ eval_cast_to_f32(va: ValArena, val: ValId) -> ValRes {
 }
 
 /// Evaluates `Prim::CastToStr` (`is_f32 = false`) or `Prim::CastF32ToStr` (`is_f32 = true`).
+///
+/// ## Params
+/// - [va]: [ValArena].
+/// - [val]: [ValId].
+/// - [is_f32]: `bool`.
+///
+/// ## Returns
+/// [ValRes] result.
 eval_cast_to_str(va: ValArena, val: ValId, is_f32: bool) -> ValRes {
   prim: Prim = if is_f32 then #castF32ToStr else #castToStr;
   match val_get(va, val) {
@@ -180,6 +219,15 @@ eval_cast_to_str(va: ValArena, val: ValId, is_f32: bool) -> ValRes {
 
 /// Evaluates a standalone cast primitive (`CastToInt`, `CastToF64`, `CastToF32`, `CastToStr`, `CastF32ToStr`)
 /// over evaluated [args] (`prim_cast.rs::eval_prim_cast`).
+///
+/// ## Params
+/// - [va]: [ValArena].
+/// - [prim]: [Prim].
+/// - [args]: Array of [ValId].
+/// - [atoms]: [BuiltinAtoms].
+///
+/// ## Returns
+/// [ValRes] result.
 eval_prim_cast(va: ValArena, prim: Prim, args: [ValId], atoms: BuiltinAtoms) -> ValRes {
   if args.len != 1 { #err(#typeMismatch(prim)) } else {
     val = args[0] else #outOfBounds -> ValId(raw: 0);

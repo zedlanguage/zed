@@ -309,13 +309,16 @@ builder_emit_node(
               m2 = ores.cur.module;
               nd = Node(region:, kind:, inputs: in_span, outputs: out_span);
               def_reg: Region = Region(kind: #function, params: [], nodes: [], results: []);
-              old_reg = m2.regions[region] else #outOfBounds -> def_reg;
+              // Clear `regions[region]` before push so `old_reg.nodes` stays uniquely owned (`RC=1`).
+              regs = m2.regions;
+              old_reg = regs[region] else #outOfBounds -> def_reg;
+              regs0 = set_region(regs, region, def_reg);
               upd_reg = old_reg with { nodes = old_reg.nodes.push(nid) };
               m3 = m2 with {
                 value_pool = vp2,
                 nodes = m2.nodes.push(nd),
                 node_spans = m2.node_spans.push(span),
-                regions = set_region(m2.regions, region, upd_reg),
+                regions = set_region(regs0, region, upd_reg),
               };
               (ores.cur with { module = m3 }, nid, ores.oids)
             },

@@ -247,7 +247,14 @@ local identity_contains_missing(root: ScanIdentity) -> bool {
     initial .found = false;
     while stack.len > 0 && !found;
     (rest, id) = stack.pop() else #empty -> (empty_stk, #noIdentity);
-    stack' = match id { #tuple(xs) -> rest.concat(xs), _ -> rest };
+    stack' = match id {
+      #tuple(xs) -> loop j {
+        initial .s = rest;
+        while j < xs.len;
+        s' = s.push(xs[j] else #outOfBounds -> #noIdentity);
+      }.s,
+      _ -> rest,
+    };
     found' = match id { #noIdentity -> true, _ -> false };
   }.found
 }

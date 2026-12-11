@@ -57,6 +57,7 @@ run_euler_tour(
   #err(e) -> #err(e),
   #ok -> {
     tag_tables = build_tag_tables(plan);
+    empty_w: [EvalFrame] = [];
     st = loop {
       initial .work: [EvalFrame] = [#enter(root)];
       initial .seen: Map(int, bool) = Map();
@@ -69,7 +70,7 @@ run_euler_tour(
       initial .acc: EulerTreeArena = out;
       initial .err: #none | #some(RecZirError) = #none;
       while work.len > 0 && match err { #none -> true, #some(_) -> false };
-      (rest, frame) = work.pop() else #empty -> (work, #enter(root));
+      (rest, frame) = work.pop() else #empty -> (empty_w, #enter(root));
       match frame {
         #enter(nid) -> match enter_frame(plan, arena, tag_tables, rest, seen, nid) {
           #err(e) -> {
@@ -205,11 +206,12 @@ local variant_at(plan: EulerTourPlan, member_idx: int, vidx: int) -> EulerVarian
 /// ## Returns
 /// `(remaining stack, popped results in push order)`.
 local pop_results(res: [int], count: int) -> ([int], [int]) {
+  empty_i: [int] = [];
   r = loop i {
     initial .rest = res;
     initial .rev: [int] = [];
     while i < count && rest.len > 0;
-    (s, x) = rest.pop() else #empty -> (rest, 0);
+    (s, x) = rest.pop() else #empty -> (empty_i, 0);
     rest' = s;
     rev' = rev.push(x);
   };

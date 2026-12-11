@@ -331,8 +331,11 @@ emit_node(
   actual = if fits then raw else 0;
   nodes = if fits then m.nodes.push(Node(region:, kind:, inputs: in_span, outputs: out_span)) else m.nodes;
   regions = if region < 0 || region >= m.regions.len { m.regions } else {
-    old = m.regions[region] else #outOfBounds -> empty_region(#function);
-    set_region(m.regions, region, old with { nodes = old.nodes.push(actual) })
+    def_reg = empty_region(#function);
+    regs = m.regions;
+    old = regs[region] else #outOfBounds -> def_reg;
+    regs0 = set_region(regs, region, def_reg);
+    set_region(regs0, region, old with { nodes = old.nodes.push(actual) })
   };
   a5 = a4 with { module = m with { nodes = nodes, node_spans = m.node_spans.push(span), regions = regions } };
   (if fits then a5 else appender_record(a5, #capacityOverflow("nodes")), actual, out_ids)

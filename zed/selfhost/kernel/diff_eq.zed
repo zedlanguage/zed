@@ -4,6 +4,8 @@
 //! Mirrors `crates/zed-kernel/src/diff_eq.rs` 1-to-1: distinguishes fixed-arity `Tuple` from sequence
 //! (`PVec`), compares `f64` by exact canonical bit pattern (`-0.0 != +0.0`, `NaN == NaN`), and resolves
 //! independently allocated persistent containers (`PVec`, `PBytes`, `PMap`, `Family`).
+//!
+//! Mirrors: crates/zed-kernel/src/diff_eq.rs
 
 import intern.interner.{SymId};
 
@@ -56,6 +58,13 @@ import num.int.{int_cmp, int_zero};
 import num.rat.{rat_cmp, rat_zero};
 
 /// Normalized structural view of a value for `Map.diff` equality.
+///
+/// ## Variants
+/// - [#tuple]: Carries `xs: [ValId]`.
+/// - [#seq]: Carries `xs: [ValId]`.
+/// - [#bytes]: Carries `bs: [int]`.
+/// - [#map]: Carries `es: [FamilyEntry]`.
+/// - [#other]: Carries `val: ValId`.
 type NormDiffVal = #tuple(xs: [ValId])
   | #seq(xs: [ValId])
   | #bytes(bs: [int])
@@ -63,9 +72,21 @@ type NormDiffVal = #tuple(xs: [ValId])
   | #other(val: ValId);
 
 /// Pair of values queued for iterative `diff_values_equal` comparison.
+///
+/// ## Fields
+/// - [a]: [ValId] field.
+/// - [b]: [ValId] field.
 struct ValPair { a: ValId, b: ValId }
 
-/// Returns `true` when two `FamilyId` handles share the exact same persistent container root.
+/// Returns `true` when two [FamilyId] handles share the exact same persistent container root.
+///
+/// ## Params
+/// - [store]: [CollStore].
+/// - [fa]: [FamilyId].
+/// - [fb]: [FamilyId].
+///
+/// ## Returns
+/// `bool` result.
 same_lazy_root(store: CollStore, fa: FamilyId, fb: FamilyId) -> bool = if fa.raw == fb.raw { true } else {
   pva = coll_store_pvec_root(store, fa);
   pvb = coll_store_pvec_root(store, fb);
@@ -81,6 +102,14 @@ same_lazy_root(store: CollStore, fa: FamilyId, fb: FamilyId) -> bool = if fa.raw
 };
 
 /// Normalizes [vid] for `Map.diff` equality without collapsing `PVec` into `Tuple`.
+///
+/// ## Params
+/// - [store]: [CollStore].
+/// - [vid]: [ValId].
+/// - [interner]: [OptInterner].
+///
+/// ## Returns
+/// [NormDiffVal] result.
 normalize_diff_val(store: CollStore, vid: ValId, interner: OptInterner) -> NormDiffVal = match val_get(
   store.vals,
   vid,
@@ -104,6 +133,14 @@ normalize_diff_val(store: CollStore, vid: ValId, interner: OptInterner) -> NormD
 };
 
 /// Pushes zipped element pairs from [xs] and [ys] onto [stack] if lengths match.
+///
+/// ## Params
+/// - [xs]: Array of [ValId].
+/// - [ys]: Array of [ValId].
+/// - [stack]: Array of [ValPair].
+///
+/// ## Returns
+/// `(bool, [ValPair])` result.
 push_diff_pairs(xs: [ValId], ys: [ValId], stack: [ValPair]) -> (bool, [ValPair]) = if xs.len != ys.len {
   (false, stack)
 } else {
@@ -118,6 +155,15 @@ push_diff_pairs(xs: [ValId], ys: [ValId], stack: [ValPair]) -> (bool, [ValPair])
 };
 
 /// Compares two non-container `NormDiffVal::Other` leaves, pushing child pairs for atoms/records.
+///
+/// ## Params
+/// - [va]: [ValArena].
+/// - [a]: [ValId].
+/// - [b]: [ValId].
+/// - [stack]: Array of [ValPair].
+///
+/// ## Returns
+/// `(bool, [ValPair])` result.
 step_other_diff_eq(va: ValArena, a: ValId, b: ValId, stack: [ValPair]) -> (bool, [ValPair]) {
   na = val_get(va, a);
   nb = val_get(va, b);
@@ -164,6 +210,16 @@ step_other_diff_eq(va: ValArena, a: ValId, b: ValId, stack: [ValPair]) -> (bool,
 }
 
 /// Compares two sorted map entry slices by key, pushing value pairs onto [stack].
+///
+/// ## Params
+/// - [va]: [ValArena].
+/// - [ma]: Array of [FamilyEntry].
+/// - [mb]: Array of [FamilyEntry].
+/// - [interner]: [OptInterner].
+/// - [stack]: Array of [ValPair].
+///
+/// ## Returns
+/// `(bool, [ValPair])` result.
 push_diff_map_pairs(
   va: ValArena,
   ma: [FamilyEntry],
@@ -188,6 +244,15 @@ push_diff_map_pairs(
 };
 
 /// Returns `true` iff [lhs] and [rhs] are canonically equal for `Map.diff` (`diff_values_equal`).
+///
+/// ## Params
+/// - [store]: [CollStore].
+/// - [lhs]: [ValId].
+/// - [rhs]: [ValId].
+/// - [interner]: [OptInterner].
+///
+/// ## Returns
+/// `bool` result.
 diff_values_equal(store: CollStore, lhs: ValId, rhs: ValId, interner: OptInterner) -> bool {
   empty_p: [ValPair] = [];
   d_pair = ValPair(a: ValId(raw: 0), b: ValId(raw: 0));
@@ -251,6 +316,12 @@ empty_range_summary_identity(va: ValArena, elems: [ValId], carrier_hint: int, pr
 }
 
 /// Key-interval bounds for `SeqSliceByKey` (`diff_eq.rs::KeySliceBounds`).
+///
+/// ## Fields
+/// - [lo]: [ValId] field.
+/// - [hi]: [OptVal] field.
+/// - [inclusive_hi]: `bool` field.
+/// - [is_desc]: `bool` field.
 struct KeySliceBounds { lo: ValId, hi: OptVal, inclusive_hi: bool, is_desc: bool }
 
 /// Returns `true` when [key] lies within [bounds] under optional [interner].
@@ -261,7 +332,7 @@ key_in_bounds(va: ValArena, key: ValId, bounds: KeySliceBounds, interner: OptInt
   if ord_is_lt(o) then true else if ord_is_eq(o) then bounds.inclusive_hi else false
 };
 
-/// Result of a partition binary search (`#pos` index, `#early` atom short-circuit, or `#err`).
+/// Result of a partition binary search ([#pos] index, [#early] atom short-circuit, or [#err]).
 type BSearchPartRes = #pos(store: CollStore, idx: int)
   | #early(store: CollStore, atom_val: ValId)
   | #err(err: KernelError);

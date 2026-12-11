@@ -96,7 +96,8 @@ push_direct_children(m: ZirModule, kind: NodeKind) -> [RegionId] {
 map_list_push(mp: Map(int, [int]), k: int, v: int) -> Map(int, [int]) {
   empty_v: [int] = [];
   cur = match mp.get(k) { #notFound -> empty_v, xs -> xs };
-  mp.set(k, cur.push(v))
+  cleared = mp.set(k, empty_v);
+  cleared.set(k, cur.push(v))
 }
 
 /// Returns the list stored under [k], or an empty list.
@@ -251,12 +252,14 @@ local walk_postorder_and_euler(m: ZirModule, children: Map(int, [RegionId]), par
     body = match m.funcs[fi] { #outOfBounds -> -1, f -> f.body };
     // A body already reached (shared or nested) starts no new walk.
     if body >= 0 && !get_bool(acc.visited, body, true) {
+      empty_s: [(RegionId, bool)] = [];
       acc' = loop _step {
         initial a = acc with { visited = set_bool(acc.visited, body, true) };
         initial stack: [(RegionId, bool)] = [(body, false)];
         while stack.len > 0;
-        (rid, expanded) = stack[stack.len - 1] else #outOfBounds -> (-1, true);
-        (a', stack') = walk_visit(m, children, parent, a, stack.slice(0, stack.len - 1), rid, expanded);
+        (rest, top) = stack.pop() else #empty -> (empty_s, (-1, true));
+        (rid, expanded) = top;
+        (a', stack') = walk_visit(m, children, parent, a, rest, rid, expanded);
         a
       };
     };

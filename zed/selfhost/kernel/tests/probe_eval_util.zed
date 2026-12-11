@@ -30,27 +30,57 @@ import num.float.{canon_f64_from_bits, canon_f64_to_bits};
 import num.int.convert.{int_to_i64};
 
 /// Mutable builder bundle holding interner, builtin atoms, term arena, and value arena.
+///
+/// ## Fields
+/// - [it]: `StringInterner` field.
+/// - [atoms]: [BuiltinAtoms] field.
+/// - [ta]: [TermArena] field.
+/// - [va]: [ValArena] field.
 struct EvalCtx { it: StringInterner, atoms: BuiltinAtoms, ta: TermArena, va: ValArena }
 
-/// Creates a fresh [EvalCtx] initialized with standard `BuiltinAtoms`.
+/// Creates a fresh [EvalCtx] initialized with standard [BuiltinAtoms].
+///
+/// ## Returns
+/// [EvalCtx] result.
 ctx_new() -> EvalCtx {
   (it, atoms) = builtin_atoms_from_interner(interner_new());
   EvalCtx(it:, atoms:, ta: term_arena_new(), va: val_arena_new())
 }
 
 /// Interns [name] into [c] and returns `(updated_ctx, sym)`.
+///
+/// ## Params
+/// - [c]: [EvalCtx].
+/// - [name]: `Utf8String`.
+///
+/// ## Returns
+/// `(EvalCtx, SymId)` result.
 ctx_sym(c: EvalCtx, name: Utf8String) -> (EvalCtx, SymId) {
   (it1, sym) = interner_intern(c.it, name);
   (c with { it = it1 }, sym)
 }
 
 /// Allocates [term] inside `c.ta` and returns `(updated_ctx, tid)`.
+///
+/// ## Params
+/// - [c]: [EvalCtx].
+/// - [term]: [Term].
+///
+/// ## Returns
+/// `(EvalCtx, TermId)` result.
 ctx_term(c: EvalCtx, term: Term) -> (EvalCtx, TermId) {
   (ta1, tid) = term_alloc(c.ta, term);
   (c with { ta = ta1 }, tid)
 }
 
 /// Allocates an integer literal term for [n].
+///
+/// ## Params
+/// - [c]: [EvalCtx].
+/// - [n]: `int`.
+///
+/// ## Returns
+/// `(EvalCtx, TermId)` result.
 ctx_int(c: EvalCtx, n: int) -> (EvalCtx, TermId) {
   (va1, v) = val_i64(c.va, n);
   (ta1, tid) = term_alloc(c.ta, #lit(v));
@@ -58,6 +88,13 @@ ctx_int(c: EvalCtx, n: int) -> (EvalCtx, TermId) {
 }
 
 /// Allocates a boolean literal term for [b].
+///
+/// ## Params
+/// - [c]: [EvalCtx].
+/// - [b]: `bool`.
+///
+/// ## Returns
+/// `(EvalCtx, TermId)` result.
 ctx_bool(c: EvalCtx, b: bool) -> (EvalCtx, TermId) {
   (va1, v) = val_bool(c.va, b);
   (ta1, tid) = term_alloc(c.ta, #lit(v));
@@ -65,6 +102,13 @@ ctx_bool(c: EvalCtx, b: bool) -> (EvalCtx, TermId) {
 }
 
 /// Allocates an IEEE-754 float literal term from raw [bits].
+///
+/// ## Params
+/// - [c]: [EvalCtx].
+/// - [bits]: `int`.
+///
+/// ## Returns
+/// `(EvalCtx, TermId)` result.
 ctx_f64_bits(c: EvalCtx, bits: int) -> (EvalCtx, TermId) {
   (va1, v) = val_f64(c.va, canon_f64_from_bits(bits));
   (ta1, tid) = term_alloc(c.ta, #lit(v));
@@ -72,6 +116,13 @@ ctx_f64_bits(c: EvalCtx, bits: int) -> (EvalCtx, TermId) {
 }
 
 /// Allocates a zero-payload atom literal term for [sym].
+///
+/// ## Params
+/// - [c]: [EvalCtx].
+/// - [sym]: `SymId`.
+///
+/// ## Returns
+/// `(EvalCtx, TermId)` result.
 ctx_atom_lit(c: EvalCtx, sym: SymId) -> (EvalCtx, TermId) {
   (va1, v) = val_atom(c.va, sym);
   (ta1, tid) = term_alloc(c.ta, #lit(v));
@@ -79,6 +130,12 @@ ctx_atom_lit(c: EvalCtx, sym: SymId) -> (EvalCtx, TermId) {
 }
 
 /// Maps every [KernelError] variant to a unique negative integer observation tag (`-101..-120`).
+///
+/// ## Params
+/// - [err]: [KernelError].
+///
+/// ## Returns
+/// `int` result.
 encode_err_code(err: KernelError) -> int = match err {
   #invalidTerm(_) -> -101,
   #unboundVar(_) -> -102,
@@ -103,9 +160,20 @@ encode_err_code(err: KernelError) -> int = match err {
 };
 
 /// Work item for iterative deterministic value encoding.
+///
+/// ## Variants
+/// - [#val]: Carries `v: ValId`.
+/// - [#raw]: Carries `n: int`.
 type ObsWork = #val(v: ValId) | #raw(n: int);
 
 /// Pushes [vals] onto [work] in reverse order so they emit left-to-right.
+///
+/// ## Params
+/// - [work]: Array of [ObsWork].
+/// - [vals]: Array of [ValId].
+///
+/// ## Returns
+/// Array of [ObsWork] values.
 local push_vals_rev(work: [ObsWork], vals: [ValId]) -> [ObsWork] = loop i {
   initial .w = work;
   while i < vals.len;
@@ -114,6 +182,15 @@ local push_vals_rev(work: [ObsWork], vals: [ValId]) -> [ObsWork] = loop i {
 }.w;
 
 /// Encodes one non-trivial compound value node into `(updated_out, updated_work)`.
+///
+/// ## Params
+/// - [va]: [ValArena].
+/// - [v]: [ValId].
+/// - [out]: `[int]`.
+/// - [work]: Array of [ObsWork].
+///
+/// ## Returns
+/// `( [int], [ObsWork], )` result.
 local encode_val_step(va: ValArena, v: ValId, out: [int], work: [ObsWork]) -> (
   [int],
   [ObsWork],
@@ -151,7 +228,14 @@ local encode_val_step(va: ValArena, v: ValId, out: [int], work: [ObsWork]) -> (
   },
   #str(s) -> {
     bs = probe_str_bytes(s);
-    (out.push(10).concat(bs), work)
+    (
+      loop i {
+        initial .o = out.push(10);
+        while i < bs.len;
+        o' = o.push(bs[i] else #outOfBounds -> 0);
+      }.o,
+      work,
+    )
   },
   #keyPath(steps) -> (out.push(11).push(steps.len), push_vals_rev(work, steps)),
   #lazy(fid) -> (out.push(12).push(fid.raw), work),
@@ -170,6 +254,13 @@ local encode_val_step(va: ValArena, v: ValId, out: [int], work: [ObsWork]) -> (
 };
 
 /// Iteratively encodes [root] from [va] into a canonical integer observation vector (`encode_val_obs`).
+///
+/// ## Params
+/// - [va]: [ValArena].
+/// - [root]: [ValId].
+///
+/// ## Returns
+/// `[int]` result.
 encode_val_obs(va: ValArena, root: ValId) -> [int] {
   empty_w: [ObsWork] = [];
   dw: ObsWork = #raw(0);
@@ -192,7 +283,13 @@ encode_val_obs(va: ValArena, root: ValId) -> [int] {
   }.out
 }
 
-/// Encodes an [EvalValRes] as `[0, <val_obs...>]` on `#ok` or `[err_code]` on `#err`.
+/// Encodes an [EvalValRes] as `[0, <val_obs...>]` on [#ok] or `[err_code]` on [#err].
+///
+/// ## Params
+/// - [res]: [EvalValRes].
+///
+/// ## Returns
+/// `[int]` result.
 encode_eval_res(res: EvalValRes) -> [int] = match res {
   #err(e) -> [encode_err_code(e)],
   #ok(s, v) -> [0].concat(encode_val_obs(s.store.vals, v)),

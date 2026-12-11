@@ -71,7 +71,7 @@ check_branch_state_types(
     brs: [RegionId] = match zir_region_pool_slice(s.m, branches) { #some(b) -> b, #none -> [] };
     loop bi {
       initial res: #ok | #err(ZirError) = #ok;
-      while bi < brs.len && match res { #ok -> true, _ -> false };
+      while bi < brs.len && match res { #ok -> true, #err(_) -> false };
       res' = check_child_state_types(s, rid, nid, get_int(brs, bi, -1), fwd, outs, 0, 0, false);
       res
     }
@@ -142,7 +142,7 @@ check_child_state_types(
   creg = s.m.regions[child] else #outOfBounds -> default_region();
   in_err = loop i {
     initial err: #none | #some(ZirError) = #none;
-    while i < fwd.len && match err { #none -> true, _ -> false };
+    while i < fwd.len && match err { #none -> true, #some(_) -> false };
     fv = get_int(fwd, i, -1);
     pv = get_int(creg.params, p_off + i, -1);
     if pv >= 0 {
@@ -168,7 +168,7 @@ check_child_state_types(
     #some(e) -> #err(e),
     #none -> loop j {
       initial res: #ok | #err(ZirError) = #ok;
-      while r_off + j < creg.results.len && match res { #ok -> true, _ -> false };
+      while r_off + j < creg.results.len && match res { #ok -> true, #err(_) -> false };
       res' = check_child_result(
         s,
         rid,

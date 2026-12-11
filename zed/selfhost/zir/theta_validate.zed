@@ -212,7 +212,7 @@ local validate_stops_and_step_count(plan: ThetaLoopPlan) -> #ok | #err(ThetaErro
   (has_non_presb, stop_err) = loop idx {
     initial non_p = false;
     initial err: #none | #some(ThetaError) = #none;
-    while idx < plan.stops.len && match err { #none -> true, _ -> false };
+    while idx < plan.stops.len && match err { #none -> true, #some(_) -> false };
     s = plan.stops[idx] else #outOfBounds -> empty_stop();
     is_while = match s.kind { #whileBefore -> true, #untilAfter -> false };
     if is_while && s.reads_primed {
@@ -248,7 +248,7 @@ local validate_gen_vars(plan: ThetaLoopPlan) -> #ok | #err(ThetaError) {
   demanded = match plan.demanded_bound { #none -> 0, #some(d) -> d };
   res = loop idx {
     initial err: #none | #some(ThetaError) = #none;
-    while idx < plan.gen_vars.len && match err { #none -> true, _ -> false };
+    while idx < plan.gen_vars.len && match err { #none -> true, #some(_) -> false };
     gv = plan.gen_vars[idx] else #outOfBounds -> empty_gen_var();
     is_zero_ring = match gv.retention { #fixedRing(k) -> k == 0, _ -> false };
     is_full = match gv.retention { #fullHistory -> true, _ -> false };
@@ -284,7 +284,7 @@ local validate_checkpoints(plan: ThetaLoopPlan) -> #ok([int]) | #err(ThetaError)
   (assigned_f, err_opt) = loop idx {
     initial assigned = fill_ints(plan.step_locals.len, -1);
     initial err: #none | #some(ThetaError) = #none;
-    while idx < plan.checkpoints.len && match err { #none -> true, _ -> false };
+    while idx < plan.checkpoints.len && match err { #none -> true, #some(_) -> false };
     cp = plan.checkpoints[idx] else #outOfBounds -> empty_checkpoint();
     expected = idx + 1;
     if cp.level != expected {
@@ -325,7 +325,7 @@ local check_checkpoint_deps(cp: ThetaCheckpointSlot, cap: int) -> #ok | #err(The
   (seen_f, dep_err) = loop di {
     initial seen = bitset_with_capacity(cap);
     initial err: #none | #some(ThetaError) = #none;
-    while di < cp.depends_on_levels.len && match err { #none -> true, _ -> false };
+    while di < cp.depends_on_levels.len && match err { #none -> true, #some(_) -> false };
     dep = get_int(cp.depends_on_levels, di, 0);
     if dep <= 0 || dep >= cp.level {
       err' = #some(#cyclicCheckpointDep(cp.level, dep));
@@ -358,7 +358,7 @@ local assign_checkpoint_slots(cp: ThetaCheckpointSlot, assigned: [int]) -> #ok([
   (a_out, err_opt) = loop si {
     initial a = assigned;
     initial err: #none | #some(ThetaError) = #none;
-    while si < cp.new_step_locals.len && match err { #none -> true, _ -> false };
+    while si < cp.new_step_locals.len && match err { #none -> true, #some(_) -> false };
     slot = get_int(cp.new_step_locals, si, -1);
     if slot < 0 || slot >= a.len {
       err' = #some(#checkpointSlotOutOfBounds(cp.level, slot));
@@ -391,7 +391,7 @@ local validate_step_locals(plan: ThetaLoopPlan, assigned: [int]) -> #ok | #err(T
   has_breaks = theta_plan_has_breaks(plan);
   res = loop idx {
     initial err: #none | #some(ThetaError) = #none;
-    while idx < plan.step_locals.len && match err { #none -> true, _ -> false };
+    while idx < plan.step_locals.len && match err { #none -> true, #some(_) -> false };
     sl = plan.step_locals[idx] else #outOfBounds -> empty_step_local();
     exp_lvl = level_opt(get_int(assigned, idx, -1));
     if sl.slot != idx {
@@ -444,7 +444,7 @@ local validate_key_only_split(plan: ThetaLoopPlan) -> #ok | #err(ThetaError) {
       res = loop i {
         initial seen = bitset_with_capacity(plan.step_locals.len);
         initial err: #none | #some(ThetaError) = #none;
-        while i < sp.key_only_slots.len && match err { #none -> true, _ -> false };
+        while i < sp.key_only_slots.len && match err { #none -> true, #some(_) -> false };
         slot = get_int(sp.key_only_slots, i, -1);
         if slot < 0 || slot >= plan.step_locals.len {
           err' = #some(#keyOnlySplitInvalidSlot(slot));

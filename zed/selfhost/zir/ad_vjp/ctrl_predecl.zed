@@ -54,7 +54,7 @@ import zir.ad_vjp.types.{vjp_config_not_diff_atom};
 
 import span.types.{span_synthetic};
 
-import zir.arr.{OptInt, set_opt_int, sort_ints};
+import zir.arr.{OptInt, concat_ints, set_opt_int, sort_ints};
 
 import intern.interner.{SymId, sym_id};
 
@@ -129,7 +129,7 @@ local expand_clone_transitive(src: ZirModule, cands0: [CloneCand]) -> [CloneCand
     initial seen = seeded.seen;
     initial queue = seeded.q;
     while queue.len > 0;
-    (q_rest, fid) = queue.pop() else #empty -> (queue, -1);
+    (q_rest, fid) = queue.pop() else #empty -> (empty_ids, -1);
     r0: [int] = match func_body(src, fid) { #none -> empty_ids, #some(fb) -> [fb[0].body] };
     step = loop {
       initial .o = out;
@@ -137,7 +137,7 @@ local expand_clone_transitive(src: ZirModule, cands0: [CloneCand]) -> [CloneCand
       initial .fq = q_rest;
       initial rstack = r0;
       while rstack.len > 0;
-      (r_rest, rid) = rstack.pop() else #empty -> (rstack, -1);
+      (r_rest, rid) = rstack.pop() else #empty -> (empty_ids, -1);
       reg = if rid >= 0 && rid < src.regions.len { src.regions[rid] else #outOfBounds -> empty_r } else {
         empty_r
       };
@@ -157,7 +157,7 @@ local expand_clone_transitive(src: ZirModule, cands0: [CloneCand]) -> [CloneCand
               fq1' = fq1.push(callee);
             },
             other -> {
-              rs1' = rs1.concat(for_each_child_region(src, other));
+              rs1' = concat_ints(rs1, for_each_child_region(src, other));
             },
           };
         };

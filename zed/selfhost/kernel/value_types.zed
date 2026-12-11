@@ -3,6 +3,8 @@
 //!
 //! Mirrors the core data definitions of `crates/zed-kernel/src/{value,term,port_policy}.rs` so all downstream
 //! kernel modules form a strictly acyclic import DAG without recursive value boxing.
+//!
+//! Mirrors: crates/zed-kernel/src/{value,term,port_policy}.rs
 
 import intern.interner.{SymId};
 
@@ -125,7 +127,7 @@ struct ClosedI64 { lo: int, hi: int }
 ///
 /// ## Fields
 /// - [start]: Inclusive lower bound.
-/// - [end]: Optional upper bound (`#none` denotes an open unbounded range `start..`).
+/// - [end]: Optional upper bound ([#none] denotes an open unbounded range `start..`).
 /// - [inclusive]: `true` for `..=`, `false` for `..<`.
 struct IntRange { start: Int, end: Int | #none, inclusive: bool }
 
@@ -172,7 +174,7 @@ int_range_closed(start: Int, end: Int) -> IntRange = IntRange(start:, end:, incl
 /// - [r]: Integer range.
 ///
 /// ## Returns
-/// `true` iff `r.end` is `#none`.
+/// `true` iff `r.end` is [#none].
 int_range_is_unbounded(r: IntRange) -> bool = match r.end { #none -> true, _ -> false };
 
 /// Returns `true` when [key] lies inside [r].
@@ -190,13 +192,13 @@ int_range_contains_int(r: IntRange, key: Int) -> bool = if ord_is_lt(int_cmp(key
   }
 };
 
-/// Returns the finite cardinality of [r], or `#none` when unbounded.
+/// Returns the finite cardinality of [r], or [#none] when unbounded.
 ///
 /// ## Params
 /// - [r]: Integer range.
 ///
 /// ## Returns
-/// Non-negative exact cardinality or `#none`.
+/// Non-negative exact cardinality or [#none].
 int_range_len(r: IntRange) -> Int | #none = match r.end {
   #none -> #none,
   end -> {
@@ -215,26 +217,26 @@ int_range_len(r: IntRange) -> Int | #none = match r.end {
 /// `true` iff finite length is zero.
 int_range_is_empty(r: IntRange) -> bool = match int_range_len(r) { #none -> false, n -> int_is_zero(n) };
 
-/// Returns the `index`-th integer in ascending order (`index >= 0`), or `#none` if past the end.
+/// Returns the [index]-th integer in ascending order (`index >= 0`), or [#none] if past the end.
 ///
 /// ## Params
 /// - [r]: Integer range.
 /// - [index]: Non-negative ordinal index.
 ///
 /// ## Returns
-/// Element integer or `#none`.
+/// Element integer or [#none].
 int_range_nth(r: IntRange, index: int) -> Int | #none = if index < 0 { #none } else {
   cand = int_add(r.start, int_from_zed(index));
   if int_range_contains_int(r, cand) then cand else #none
 };
 
-/// Returns the last integer in a finite non-empty range, or `#none` if empty or unbounded.
+/// Returns the last integer in a finite non-empty range, or [#none] if empty or unbounded.
 ///
 /// ## Params
 /// - [r]: Integer range.
 ///
 /// ## Returns
-/// Maximum member integer or `#none`.
+/// Maximum member integer or [#none].
 int_range_last(r: IntRange) -> Int | #none = match r.end {
   #none -> #none,
   end -> {
@@ -249,7 +251,7 @@ int_range_last(r: IntRange) -> Int | #none = match r.end {
 /// - [r]: Integer range.
 ///
 /// ## Returns
-/// `#empty`, `#open(start)`, or `#closed(start, last)`.
+/// [#empty], `#open(start)`, or `#closed(start, last)`.
 int_range_extensional_key(r: IntRange) -> ExtRangeKey = match r.end {
   #none -> #open(r.start),
   _ -> match int_range_last(r) { #none -> #empty, last -> #closed(r.start, last) },
@@ -366,7 +368,7 @@ val_alloc(va: ValArena, node: ValNode) -> (ValArena, ValId) {
   (ValArena(nodes: va.nodes.push(node)), id)
 }
 
-/// Reads the [ValNode] stored at [id], falling back to `#unit` if out of bounds.
+/// Reads the [ValNode] stored at [id], falling back to [#unit] if out of bounds.
 ///
 /// ## Params
 /// - [va]: Active value arena.
@@ -436,10 +438,10 @@ val_family_raw(va: ValArena, entries: [FamilyEntry]) -> (ValArena, ValId) = val_
 /// Allocates a pre-sorted `Value::Record(entries)` directly in [va].
 val_record_raw(va: ValArena, entries: [RecordEntry]) -> (ValArena, ValId) = val_alloc(va, #record(entries));
 
-/// Returns `true` when [id] holds a `#atom` value.
+/// Returns `true` when [id] holds a [#atom] value.
 val_is_atom(va: ValArena, id: ValId) -> bool = match val_get(va, id) { #atom(_, _) -> true, _ -> false };
 
-/// Returns `true` when [id] is a family-like value (`#family`, `#range`, or `#lazy`).
+/// Returns `true` when [id] is a family-like value ([#family], [#range], or [#lazy]).
 val_is_family_like(va: ValArena, id: ValId) -> bool = match val_get(va, id) {
   #family(_) -> true,
   #range(_) -> true,

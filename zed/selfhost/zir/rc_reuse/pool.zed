@@ -104,11 +104,14 @@ reuse_pool_push(pool: ReusePool, cand: ReuseCandidate) -> ReusePool {
   exact = pool.by_exact.get(ek) else #notFound -> empty;
   class = pool.by_class.get(ck) else #notFound -> empty;
   if id > STAMP_MAX { pool } else {
+    // Clear map slots before pushing so `exact` and `class` stay `RC=1`.
+    ex0 = pool.by_exact.set(ek, empty);
+    cl0 = pool.by_class.set(ck, empty);
     pool with {
       candidates = pool.candidates.push(cand),
       taken = pool.taken.push(false),
-      by_exact = pool.by_exact.set(ek, exact.push(id)),
-      by_class = pool.by_class.set(ck, class.push(id)),
+      by_exact = ex0.set(ek, exact.push(id)),
+      by_class = cl0.set(ck, class.push(id)),
     }
   }
 }

@@ -2,6 +2,8 @@
 //! `Prim::Classes` (`zed/selfhost/kernel/remap_classes.zed`).
 //!
 //! Mirrors the `classes` connected-component half of `crates/zed-kernel/src/remap_prims.rs` 1-to-1.
+//!
+//! Mirrors: crates/zed-kernel/src/remap_prims.rs
 
 import kernel.coll_store.{CollStore, coll_store_resolve_pvec};
 
@@ -16,21 +18,52 @@ import kernel.value_coll_sort.{val_family_new};
 import kernel.value_types.{FamilyEntry, ValArena, ValId, val_family_raw, val_get, val_unit};
 
 /// Edge connecting two graph vertices for `classes` connected-component computation.
+///
+/// ## Fields
+/// - [a]: [ValId] field.
+/// - [b]: [ValId] field.
 struct ClassEdge { a: ValId, b: ValId }
 
 /// Extracted graph vertices and edges for `classes`.
+///
+/// ## Variants
+/// - [#ok]: Carries `va: ValArena, nodes: [ValId], edges: [ClassEdge]`.
+/// - [#err]: Carries `err: KernelError`.
 type GraphExtractRes = #ok(va: ValArena, nodes: [ValId], edges: [ClassEdge]) | #err(err: KernelError);
 
 /// Updates `xs[idx] = val` in place without an `RC=2` fallback alias.
+///
+/// ## Params
+/// - [xs]: `[int]`.
+/// - [idx]: `int`.
+/// - [val]: `int`.
+///
+/// ## Returns
+/// `[int]` result.
 local set_uf_int(xs: [int], idx: int, val: int) -> [int] = if idx >= 0 && idx < xs.len {
   xs.set(idx, val) else #outOfBounds -> []
 } else { xs };
 
 /// Updates `bs[idx] = val` in place without an `RC=2` fallback alias.
+///
+/// ## Params
+/// - [bs]: `[[FamilyEntry]]`.
+/// - [idx]: `int`.
+/// - [val]: Array of [FamilyEntry].
+///
+/// ## Returns
+/// `[[FamilyEntry]]` result.
 local set_fam_bucket(bs: [[FamilyEntry]], idx: int, val: [FamilyEntry]) -> [[FamilyEntry]] = if idx >= 0
   && idx < bs.len { bs.set(idx, val) else #outOfBounds -> [] } else { bs };
 
 /// Finds root of [x] in disjoint-set forest [parent] with path halving.
+///
+/// ## Params
+/// - [parent]: `[int]`.
+/// - [x]: `int`.
+///
+/// ## Returns
+/// `([int], int)` result.
 uf_find(parent: [int], x: int) -> ([int], int) {
   st = loop {
     initial .p = parent;
@@ -45,6 +78,15 @@ uf_find(parent: [int], x: int) -> ([int], int) {
 }
 
 /// Builds `Map(min_key, Set(members))` connected components in `O((V + E) log V)` (`build_min_key_classes`).
+///
+/// ## Params
+/// - [va]: [ValArena].
+/// - [nodes]: Array of [ValId].
+/// - [edges]: Array of [ClassEdge].
+/// - [interner]: [OptInterner].
+///
+/// ## Returns
+/// `( ValArena, ValId, )` result.
 build_min_key_classes(va: ValArena, nodes: [ValId], edges: [ClassEdge], interner: OptInterner) -> (
   ValArena,
   ValId,
@@ -103,6 +145,13 @@ build_min_key_classes(va: ValArena, nodes: [ValId], edges: [ClassEdge], interner
 }
 
 /// Extracts a 2-element pair from a `Tuple` or `PVec`.
+///
+/// ## Params
+/// - [store]: [CollStore].
+/// - [val]: [ValId].
+///
+/// ## Returns
+/// `[ValId] | #bad` result.
 extract_pair_items(store: CollStore, val: ValId) -> [ValId] | #bad = match val_get(store.vals, val) {
   #tuple(xs) -> if xs.len == 2 then xs else #bad,
   #lazy(_) -> {
@@ -113,6 +162,14 @@ extract_pair_items(store: CollStore, val: ValId) -> [ValId] | #bad = match val_g
 };
 
 /// Extracts graph nodes and edges from a `PairSeq` collection.
+///
+/// ## Params
+/// - [store]: [CollStore].
+/// - [prim]: [Prim].
+/// - [links]: [ValId].
+///
+/// ## Returns
+/// [GraphExtractRes] result.
 extract_graph_pair_seq(store: CollStore, prim: Prim, links: ValId) -> GraphExtractRes {
   items_opt: [ValId] | #bad = match val_get(store.vals, links) {
     #tuple(xs) -> xs,
@@ -148,6 +205,14 @@ extract_graph_pair_seq(store: CollStore, prim: Prim, links: ValId) -> GraphExtra
 }
 
 /// Extracts graph nodes and edges from an `AdjMap` collection.
+///
+/// ## Params
+/// - [store]: [CollStore].
+/// - [prim]: [Prim].
+/// - [links]: [ValId].
+///
+/// ## Returns
+/// [GraphExtractRes] result.
 extract_graph_adj_map(
   store: CollStore,
   prim: Prim,
@@ -203,6 +268,14 @@ extract_graph_adj_map(
 };
 
 /// Extracts graph nodes and edges from [links] under [mode] (`extract_class_graph`).
+///
+/// ## Params
+/// - [store]: [CollStore].
+/// - [mode]: [ClassesMode].
+/// - [links]: [ValId].
+///
+/// ## Returns
+/// [GraphExtractRes] result.
 extract_class_graph(store: CollStore, mode: ClassesMode, links: ValId) -> GraphExtractRes {
   prim: Prim = #classes(mode);
   d_fe = FamilyEntry(key: ValId(raw: 0), val: ValId(raw: 0));
@@ -252,6 +325,15 @@ extract_class_graph(store: CollStore, mode: ClassesMode, links: ValId) -> GraphE
 }
 
 /// Evaluates `Prim::Classes(mode)` on [links] under optional [interner].
+///
+/// ## Params
+/// - [store]: [CollStore].
+/// - [mode]: [ClassesMode].
+/// - [links]: [ValId].
+/// - [interner]: [OptInterner].
+///
+/// ## Returns
+/// `( ValArena, ValId, ) | KernelError` result.
 eval_classes_core(store: CollStore, mode: ClassesMode, links: ValId, interner: OptInterner) -> (
   ValArena,
   ValId,

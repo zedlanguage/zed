@@ -47,7 +47,7 @@ import zir.rc_verify_dismantle.{verify_else_shell_parent_step, verify_residual_i
 
 import zir.rc_verify_ops.{OpsResult, apply_ops};
 
-import zir.arr.{get_int};
+import zir.arr.{concat_ints, get_int};
 
 import zir.ir_ids.{NodeId, RegionId, ValueId};
 
@@ -149,9 +149,10 @@ local verify_node_child_captures(
       initial acc: [ValueId] = [];
       while c < children.len;
       child = get_int(children, c, -1);
-      acc' = acc
-        .concat(indep_top_captures(ctx.indep_live, child))
-        .concat(map_list_get(moved_child_uses, child));
+      acc' = concat_ints(
+        concat_ints(acc, indep_top_captures(ctx.indep_live, child)),
+        map_list_get(moved_child_uses, child),
+      );
       acc
     };
     loop i {

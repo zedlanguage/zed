@@ -23,7 +23,7 @@ import ds.scc.{tarjan_scc};
 
 import intern.interner.{SymId, sym_id};
 
-import zir.arr.{get_int, sort_dedup_ints};
+import zir.arr.{concat_ints, get_int, sort_dedup_ints};
 
 import zir.ir.{FuncDef, ZirModule, zir_else_arms, zir_region_pool_slice};
 
@@ -361,14 +361,17 @@ push_control_children(m: ZirModule, kind: NodeKind, stk: [RegionId]) -> [RegionI
   empty_r: [RegionId] = [];
   empty_a: [ElseArm] = [];
   match kind {
-    #gamma(sp) -> stk.concat(match zir_region_pool_slice(m, sp) { #some(xs) -> xs, #none -> empty_r }),
-    #parBool(_, _, sp) -> stk.concat(
+    #gamma(sp) -> concat_ints(stk, match zir_region_pool_slice(m, sp) { #some(xs) -> xs, #none -> empty_r }),
+    #parBool(_, _, sp) -> concat_ints(
+      stk,
       match zir_region_pool_slice(m, sp) { #some(xs) -> xs, #none -> empty_r },
     ),
-    #parFork(_, _, _, sp) -> stk.concat(
+    #parFork(_, _, _, sp) -> concat_ints(
+      stk,
       match zir_region_pool_slice(m, sp) { #some(xs) -> xs, #none -> empty_r },
     ),
-    #dagSchedule(_, sp, _) -> stk.concat(
+    #dagSchedule(_, sp, _) -> concat_ints(
+      stk,
       match zir_region_pool_slice(m, sp) { #some(xs) -> xs, #none -> empty_r },
     ),
     #theta(body) -> stk.push(body),

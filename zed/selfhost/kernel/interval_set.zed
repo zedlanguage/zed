@@ -4,6 +4,8 @@
 //! Mirrors `crates/zed-kernel/src/interval_set.rs` 1-to-1: `O(K log K)` coalescing, `O(log K)` membership
 //! (linear for `K <= 4`, binary search for `K > 4`), `O(K_1 + K_2)` union/intersect/diff, and strict
 //! `ZEDIS\x01\x00\x00` binary spec decoding.
+//!
+//! Mirrors: crates/zed-kernel/src/interval_set.rs
 
 import kernel.error.{BuiltinAtoms, KernelError, ValRes};
 
@@ -30,9 +32,19 @@ import num.int.{I64_MAX, I64_MIN, Int, int_add, int_from_zed, int_zero};
 import num.int.convert.{int_to_i64};
 
 /// Magic 8-byte header matching `KERNEL_INTERVAL_SET_MAGIC` (`b"ZEDIS\x01\x00\x00"`).
+///
+/// ## Returns
+/// `[int]` result.
 kernel_interval_set_magic() -> [int] = [90, 69, 68, 73, 83, 1, 0, 0];
 
 /// Returns `true` when closed intervals [a] and [b] overlap or touch without `i64::MAX` overflow.
+///
+/// ## Params
+/// - [a]: [ClosedI64].
+/// - [b]: [ClosedI64].
+///
+/// ## Returns
+/// `bool` result.
 intervals_touch_or_overlap(a: ClosedI64, b: ClosedI64) -> bool {
   a_hi_plus = if a.hi == I64_MAX then I64_MAX else a.hi + 1;
   b_hi_plus = if b.hi == I64_MAX then I64_MAX else b.hi + 1;
@@ -278,7 +290,7 @@ read_i64_le(bs: [int], off: int) -> int {
 /// - [bytes]: Raw unsigned byte array (`0..=255`).
 ///
 /// ## Returns
-/// `(negated, intervals)` or `#none` when header, flags, length, or canonical ordering is invalid.
+/// `(negated, intervals)` or [#none] when header, flags, length, or canonical ordering is invalid.
 decode_spec_bytes(bytes: [int]) -> (bool, [ClosedI64]) | #none {
   if bytes.len < 16 { #none } else {
     magic = kernel_interval_set_magic();
@@ -354,7 +366,13 @@ collect_interval_value(
     #none -> #err(#typeMismatch(prim)),
     x -> #ok(out.push(ClosedI64(lo: x, hi: x))),
   },
-  #intervalSet(ivs) -> #ok(out.concat(ivs)),
+  #intervalSet(ivs) -> #ok(
+    loop i {
+      initial .acc = out;
+      while i < ivs.len;
+      acc' = acc.push(ivs[i] else #outOfBounds -> ClosedI64(lo: 0, hi: 0));
+    }.acc,
+  ),
   #range(r) -> if int_range_is_unbounded(r) { #err(#unboundedFamily("IntervalSet")) } else {
     match int_range_last(r) {
       #none -> #ok(out),

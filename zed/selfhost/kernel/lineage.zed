@@ -3,6 +3,8 @@
 //!
 //! Mirrors the core map, insertion, and lookup half of `crates/zed-kernel/src/lineage.rs` 1-to-1; iterative
 //! 3-color DFS `trace_back` and failure forensics live in `kernel.lineage_trace`.
+//!
+//! Mirrors: crates/zed-kernel/src/lineage.rs
 
 import hash.digest.{Digest};
 
@@ -38,21 +40,47 @@ import kernel.value_types.{ValArena};
 import span.types.{span_synthetic};
 
 /// Monomorphic optional `SymId` for failure atom tagging on [LineageEntry].
+///
+/// ## Fields
+/// - [valid]: `bool` field.
+/// - [sym]: `SymId` field.
 struct OptSym { valid: bool, sym: SymId }
 
 /// Constructs an absent [OptSym].
+///
+/// ## Returns
+/// [OptSym] result.
 opt_sym_none() -> OptSym = OptSym(valid: false, sym: SymId(raw: 0));
 
 /// Constructs a present [OptSym].
+///
+/// ## Params
+/// - [sym]: `SymId`.
+///
+/// ## Returns
+/// [OptSym] result.
 opt_sym_some(sym: SymId) -> OptSym = OptSym(valid: true, sym:);
 
 /// Single recorded provenance entry inside [LineageMap] (`lineage.rs::LineageEntry`).
+///
+/// ## Fields
+/// - [target]: [KeyPath] field.
+/// - [sources]: Array of [KeyPath] field.
+/// - [origin]: [Origin] field.
+/// - [failure_atom]: [OptSym] field.
 struct LineageEntry { target: KeyPath, sources: [KeyPath], origin: Origin, failure_atom: OptSym }
 
 /// Monomorphic optional [LineageEntry].
+///
+/// ## Fields
+/// - [valid]: `bool` field.
+/// - [entry]: [LineageEntry] field.
 struct OptLineageEntry { valid: bool, entry: LineageEntry }
 
 /// Dummy [LineageEntry] used only for total fallback paths.
+///
+/// ## Returns
+/// [LineageEntry] result.
 dummy_lineage_entry() -> LineageEntry {
   dz = hasher_new(#value).finish;
   LineageEntry(
@@ -64,6 +92,15 @@ dummy_lineage_entry() -> LineageEntry {
 }
 
 /// Deterministic on-demand lineage map keyed by exact [FactAddr] (`lineage.rs::LineageMap`).
+///
+/// ## Fields
+/// - [entries]: `Map(Utf8String, LineageEntry)` field.
+/// - [source_addrs]: `Map(Utf8String, [FactAddr])` field.
+/// - [by_keypath]: `Map(Utf8String, [Digest])` field.
+/// - [latest_by_keypath]: `Map(Utf8String, Digest)` field.
+/// - [reverse]: `Map(Utf8String, Map(Utf8String, FactAddr))` field.
+/// - [reverse_addr]: `Map(Utf8String, Map(Utf8String, FactAddr))` field.
+/// - [failures]: `Map(Utf8String, FailureAddrRec)` field.
 struct LineageMap {
   entries: Map(Utf8String, LineageEntry),
   source_addrs: Map(Utf8String, [FactAddr]),
@@ -75,6 +112,9 @@ struct LineageMap {
 }
 
 /// Creates an empty [LineageMap] (`LineageMap::new`).
+///
+/// ## Returns
+/// [LineageMap] result.
 lineage_new() -> LineageMap = LineageMap(
   entries: Map(),
   source_addrs: Map(),
@@ -86,13 +126,34 @@ lineage_new() -> LineageMap = LineageMap(
 );
 
 /// Returns the number of recorded [FactAddr] entries (`LineageMap::len`).
+///
+/// ## Params
+/// - [lm]: [LineageMap].
+///
+/// ## Returns
+/// `int` result.
 lineage_len(lm: LineageMap) -> int = lm.entries.keys.len;
 
 /// Returns `true` when no lineage entries were recorded (`LineageMap::is_empty`).
+///
+/// ## Params
+/// - [lm]: [LineageMap].
+///
+/// ## Returns
+/// `bool` result.
 lineage_is_empty(lm: LineageMap) -> bool = lm.entries.keys.len == 0;
 
 /// Inherits prior upstream edges when a re-recorded entry references itself (`inherit_self_edges`). Replaces
 /// any self-referential keypath edge in [sources] with [prev_sources] without duplicates.
+///
+/// ## Params
+/// - [va]: [ValArena].
+/// - [target]: [KeyPath].
+/// - [sources]: Array of [KeyPath].
+/// - [prev_sources]: Array of [KeyPath].
+///
+/// ## Returns
+/// Array of [KeyPath] values.
 merge_non_self_kps(va: ValArena, target: KeyPath, sources: [KeyPath], prev_sources: [KeyPath]) -> [KeyPath] {
   dk = keypath_root();
   kept = loop i {
@@ -118,7 +179,16 @@ merge_non_self_kps(va: ValArena, target: KeyPath, sources: [KeyPath], prev_sourc
   }.out
 }
 
-/// Replaces any self-referential `FactAddr` edge in [exact_sources] with [prev_a] without duplicates.
+/// Replaces any self-referential [FactAddr] edge in [exact_sources] with [prev_a] without duplicates.
+///
+/// ## Params
+/// - [va]: [ValArena].
+/// - [addr]: [FactAddr].
+/// - [exact_sources]: Array of [FactAddr].
+/// - [prev_a]: Array of [FactAddr].
+///
+/// ## Returns
+/// Array of [FactAddr] values.
 merge_non_self_addrs(
   va: ValArena,
   addr: FactAddr,
@@ -151,6 +221,17 @@ merge_non_self_addrs(
 
 /// Replaces self-referential edges in [entry] and [exact_sources] with previously recorded upstream
 /// dependencies when overwriting an existing [addr_key].
+///
+/// ## Params
+/// - [lm]: [LineageMap].
+/// - [va]: [ValArena].
+/// - [addr_key]: `Utf8String`.
+/// - [addr]: [FactAddr].
+/// - [entry]: [LineageEntry].
+/// - [exact_sources]: Array of [FactAddr].
+///
+/// ## Returns
+/// `(LineageEntry, [FactAddr])` result.
 inherit_self_edges(
   lm: LineageMap,
   va: ValArena,
@@ -196,6 +277,15 @@ inherit_self_edges(
 }
 
 /// Removes stale reverse edges before overwriting an existing [addr_key] (`remove_old_reverse_edges`).
+///
+/// ## Params
+/// - [lm]: [LineageMap].
+/// - [va]: [ValArena].
+/// - [addr_key]: `Utf8String`.
+/// - [dummy_d]: `Digest`.
+///
+/// ## Returns
+/// `( Map(Utf8String, Map(Utf8String, FactAddr)), Map(Utf8String, Map(Utf8String, FactAddr)), )` result.
 remove_old_reverse_edges(lm: LineageMap, va: ValArena, addr_key: Utf8String, dummy_d: Digest) -> (
   Map(Utf8String, Map(Utf8String, FactAddr)),
   Map(Utf8String, Map(Utf8String, FactAddr)),
@@ -266,7 +356,8 @@ lineage_record_with_addrs(
     while i < e1.sources.len;
     sk = keypath_struct_key(va, e1.sources[i] else #outOfBounds -> dk);
     sub = r.get(sk) else #notFound -> empty_sub;
-    r' = r.set(sk, sub.set(addr_key, addr));
+    cleared = r.set(sk, empty_sub);
+    r' = cleared.set(sk, sub.set(addr_key, addr));
   }.r;
   (rev_a1, src_a1) = if exact1.len > 0 {
     ra = loop i {
@@ -274,17 +365,19 @@ lineage_record_with_addrs(
       while i < exact1.len;
       sak = fact_addr_struct_key(va, exact1[i] else #outOfBounds -> da);
       sub = r.get(sak) else #notFound -> empty_sub;
-      r' = r.set(sak, sub.set(addr_key, addr));
+      cleared = r.set(sak, empty_sub);
+      r' = cleared.set(sak, sub.set(addr_key, addr));
     }.r;
     (ra, lm.source_addrs.set(addr_key, exact1))
   } else { (rev_a0, lm.source_addrs.remove(addr_key)) };
   tk = keypath_struct_key(va, e1.target);
   empty_ds: [Digest] = [];
   ds0 = lm.by_keypath.get(tk) else #notFound -> empty_ds;
+  bk0 = lm.by_keypath.set(tk, empty_ds);
   LineageMap(
     entries: lm.entries.set(addr_key, e1),
     source_addrs: src_a1,
-    by_keypath: lm.by_keypath.set(tk, insert_sorted_digest(ds0, addr.static_node_addr)),
+    by_keypath: bk0.set(tk, insert_sorted_digest(ds0, addr.static_node_addr)),
     latest_by_keypath: lm.latest_by_keypath.set(tk, addr.static_node_addr),
     reverse: rev1,
     reverse_addr: rev_a1,

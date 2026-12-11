@@ -2,6 +2,8 @@
 //! (`zed/selfhost/kernel/eval_gen.zed`).
 //!
 //! Mirrors `crates/zed-kernel/src/eval_gen.rs` 1-to-1.
+//!
+//! Mirrors: crates/zed-kernel/src/eval_gen.rs
 
 import intern.interner.{SymId};
 
@@ -49,6 +51,12 @@ import kernel.value_coll_sort.{sort_dedup_records};
 import kernel.value_types.{RecordEntry, TermId, ValId, val_family_raw, val_is_atom};
 
 /// Converts a capture `Map(int, ValId)` to canonical sorted `[RecordEntry]` for eager port-push analysis.
+///
+/// ## Params
+/// - [m]: `Map(int, ValId)`.
+///
+/// ## Returns
+/// Array of [RecordEntry] values.
 local caps_to_records(m: Map(int, ValId)) -> [RecordEntry] {
   ks = m.keys;
   raw = loop i {
@@ -62,6 +70,17 @@ local caps_to_records(m: Map(int, ValId)) -> [RecordEntry] {
 }
 
 /// Evaluates `Frame::FamDomain` (`apply_fam_domain`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [h]: [EvalHooks].
+/// - [val]: [ValId].
+/// - [key_var]: `SymId`.
+/// - [body]: [TermId].
+/// - [frames]: Array of [Frame].
+///
+/// ## Returns
+/// [EvalBreakFrameRes] result.
 local apply_fam_domain(
   s: EvalSession,
   h: EvalHooks,
@@ -107,6 +126,16 @@ local apply_fam_domain(
 };
 
 /// Allocates a `Map` or `Reindex` node and eagerly materializes it when [eager] is `true`.
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [h]: [EvalHooks].
+/// - [node]: [LazyFamilyNode].
+/// - [eager]: `bool`.
+/// - [frames]: Array of [Frame].
+///
+/// ## Returns
+/// [EvalBreakFrameRes] result.
 local finish_reindex_alloc(
   s: EvalSession,
   h: EvalHooks,
@@ -134,6 +163,20 @@ local finish_reindex_alloc(
 }
 
 /// Evaluates `Frame::ReindexSource` (`apply_reindex_source`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [h]: [EvalHooks].
+/// - [val]: [ValId].
+/// - [key_var]: `SymId`.
+/// - [val_var]: [OptSym].
+/// - [new_key]: [TermId].
+/// - [new_val]: [OptTermId].
+/// - [witness]: [ReindexWitness].
+/// - [frames]: Array of [Frame].
+///
+/// ## Returns
+/// [EvalBreakFrameRes] result.
 local apply_reindex_source(
   s: EvalSession,
   h: EvalHooks,
@@ -203,6 +246,19 @@ local apply_reindex_source(
 };
 
 /// Evaluates `Frame::DiscardSource` (`apply_discard_source`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [h]: [EvalHooks].
+/// - [val]: [ValId].
+/// - [key_var]: `SymId`.
+/// - [val_var]: `SymId`.
+/// - [pred]: [TermId].
+/// - [mode]: [DiscardMode].
+/// - [frames]: Array of [Frame].
+///
+/// ## Returns
+/// [EvalBreakFrameRes] result.
 local apply_discard_source(
   s: EvalSession,
   h: EvalHooks,
@@ -230,6 +286,20 @@ local apply_discard_source(
 };
 
 /// Dispatches `Term::Fold` into primitive or closure fold evaluation (`run_fold_eval`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [h]: [EvalHooks].
+/// - [fold_tid]: [OptTermId].
+/// - [source]: [ValId].
+/// - [op_kind]: [FoldOpEval].
+/// - [identity]: [OptVal].
+/// - [depth]: `int`.
+/// - [policy]: [FoldPolicy].
+/// - [frames]: Array of [Frame].
+///
+/// ## Returns
+/// [EvalBreakFrameRes] result.
 local run_fold_eval(
   s: EvalSession,
   h: EvalHooks,
@@ -260,6 +330,20 @@ local run_fold_eval(
 };
 
 /// Evaluates an optional `Fold` identity term before calling [run_fold_eval] (`apply_fold_with_op`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [h]: [EvalHooks].
+/// - [fold_tid]: [TermId].
+/// - [source]: [ValId].
+/// - [op_kind]: [FoldOpEval].
+/// - [identity]: [OptTermId].
+/// - [depth]: `int`.
+/// - [policy]: [FoldPolicy].
+/// - [frames]: Array of [Frame].
+///
+/// ## Returns
+/// [EvalBreakFrameRes] result.
 local apply_fold_with_op(
   s: EvalSession,
   h: EvalHooks,
@@ -277,6 +361,20 @@ local apply_fold_with_op(
 };
 
 /// Evaluates `Frame::FoldSource` (`apply_fold_source`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [h]: [EvalHooks].
+/// - [fold_tid]: [TermId].
+/// - [val]: [ValId].
+/// - [op]: [FoldOp].
+/// - [identity]: [OptTermId].
+/// - [depth]: `int`.
+/// - [policy]: [FoldPolicy].
+/// - [frames]: Array of [Frame].
+///
+/// ## Returns
+/// [EvalBreakFrameRes] result.
 local apply_fold_source(
   s: EvalSession,
   h: EvalHooks,
@@ -300,6 +398,15 @@ local apply_fold_source(
 
 /// Enters `Term::Fam`, `Term::Reindex`, `Term::Discard`, `Term::Fold`, or `Fix`/`Gen`/`Port`
 /// (`step_eval_generator`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [tid]: [TermId].
+/// - [term]: [Term].
+/// - [frames]: Array of [Frame].
+///
+/// ## Returns
+/// [StepTargetRes] result.
 step_eval_generator(s: EvalSession, tid: TermId, term: Term, frames: [Frame]) -> StepTargetRes = match term {
   #fam(domain, kv, body) -> #ok(s, #eval(domain), frames.push(#famDomain(kv, body))),
   #reindex(source, kv, vv, nk, nv, wit) -> {
@@ -321,6 +428,16 @@ step_eval_generator(s: EvalSession, tid: TermId, term: Term, frames: [Frame]) ->
 
 /// Applies `Fam`, `Reindex`, `Discard`, `Fold`, and `Fix`/`Gen`/`Port` continuation frames
 /// (`step_apply_generator_frame`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [h]: [EvalHooks].
+/// - [frame]: [Frame].
+/// - [val]: [ValId].
+/// - [frames]: Array of [Frame].
+///
+/// ## Returns
+/// [FrameStepRes] result.
 step_apply_generator_frame(
   s: EvalSession,
   h: EvalHooks,

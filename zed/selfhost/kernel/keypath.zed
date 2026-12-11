@@ -4,6 +4,8 @@
 //! Mirrors `crates/zed-kernel/src/keypath.rs` 1-to-1: all 7 `KeyStep` variants, Widen/Repack/Truncate legal
 //! remap moves, canonical BLAKE3 digests, deterministic prefix sharding, PRNG seed derivation, `FactAddr`
 //! ordering/digests, and opaque `Origin` diagnostic formatting.
+//!
+//! Mirrors: crates/zed-kernel/src/keypath.rs
 
 import hash.digest.{Digest, digest_cmp};
 
@@ -46,6 +48,12 @@ type KeyStep = #key(ValId)
   | #seqKey(int);
 
 /// Returns discriminant rank (`0..=6`) of [step].
+///
+/// ## Params
+/// - [step]: [KeyStep].
+///
+/// ## Returns
+/// `int` result.
 key_step_rank(step: KeyStep) -> int = match step {
   #key(_) -> 0,
   #rank(_) -> 1,
@@ -57,6 +65,14 @@ key_step_rank(step: KeyStep) -> int = match step {
 };
 
 /// Compares two [KeyStep]s in canonical total order (`Ord for KeyStep`).
+///
+/// ## Params
+/// - [va]: [ValArena].
+/// - [a]: [KeyStep].
+/// - [b]: [KeyStep].
+///
+/// ## Returns
+/// `Ord` result.
 key_step_cmp(va: ValArena, a: KeyStep, b: KeyStep) -> Ord {
   ra = key_step_rank(a);
   rb = key_step_rank(b);
@@ -78,6 +94,14 @@ key_step_cmp(va: ValArena, a: KeyStep, b: KeyStep) -> Ord {
 }
 
 /// Returns `true` iff [a] and [b] are equal [KeyStep] coordinates.
+///
+/// ## Params
+/// - [va]: [ValArena].
+/// - [a]: [KeyStep].
+/// - [b]: [KeyStep].
+///
+/// ## Returns
+/// `bool` result.
 key_step_eq(va: ValArena, a: KeyStep, b: KeyStep) -> bool = ord_is_eq(key_step_cmp(va, a, b));
 
 /// Formats [step] as a diagnostic fragment (`keypath.rs::KeyStep::show`).
@@ -119,6 +143,9 @@ hash_key_step(h: Hasher, va: ValArena, step: KeyStep, interner: StringInterner) 
 };
 
 /// Immutable sequence of [KeyStep] coordinates (`keypath.rs::KeyPath`).
+///
+/// ## Fields
+/// - [steps]: Array of [KeyStep] field.
 struct KeyPath { steps: [KeyStep] }
 
 /// Returns the empty root keypath `[]`.
@@ -127,7 +154,7 @@ keypath_root() -> KeyPath = KeyPath(steps: []);
 /// Constructs a [KeyPath] from ordered [steps].
 keypath_from_steps(steps: [KeyStep]) -> KeyPath = KeyPath(steps:);
 
-/// Constructs a [KeyPath] from [val], flattening `#keyPath` components into `#key` steps.
+/// Constructs a [KeyPath] from [val], flattening [#keyPath] components into [#key] steps.
 keypath_from_value(va: ValArena, val: ValId) -> KeyPath = match val_get(va, val) {
   #keyPath(parts) -> KeyPath(
     steps: loop i {
@@ -140,7 +167,7 @@ keypath_from_value(va: ValArena, val: ValId) -> KeyPath = match val_get(va, val)
   _ -> KeyPath(steps: [#key(val)]),
 };
 
-/// Converts a keypath consisting solely of `#key` steps back into a `ValId`, or `#none`.
+/// Converts a keypath consisting solely of [#key] steps back into a [ValId], or [#none].
 keypath_to_key_value(va: ValArena, kp: KeyPath) -> (ValArena, ValId) | #none {
   scan = loop i {
     initial .keys: [ValId] = [];
@@ -168,7 +195,7 @@ keypath_len(kp: KeyPath) -> int = kp.steps.len;
 /// Returns `true` when [kp] is the empty root keypath `[]`.
 keypath_is_empty(kp: KeyPath) -> bool = kp.steps.len == 0;
 
-/// Returns the innermost [KeyStep] of [kp], or `#none` if empty.
+/// Returns the innermost [KeyStep] of [kp], or [#none] if empty.
 keypath_last(kp: KeyPath) -> KeyStep | #none = if kp.steps.len == 0 { #none } else {
   kp.steps[kp.steps.len - 1] else #outOfBounds -> #none
 };
@@ -177,9 +204,15 @@ keypath_last(kp: KeyPath) -> KeyStep | #none = if kp.steps.len == 0 { #none } el
 keypath_child(kp: KeyPath, step: KeyStep) -> KeyPath = KeyPath(steps: kp.steps.push(step));
 
 /// Returns a new [KeyPath] concatenating [kp] followed by [suffix].
-keypath_concat(kp: KeyPath, suffix: KeyPath) -> KeyPath = KeyPath(steps: kp.steps.concat(suffix.steps));
+keypath_concat(kp: KeyPath, suffix: KeyPath) -> KeyPath = KeyPath(
+  steps: loop i {
+    initial .acc = kp.steps;
+    while i < suffix.steps.len;
+    acc' = acc.push(suffix.steps[i] else #outOfBounds -> #rank(0));
+  }.acc,
+);
 
-/// Returns the immediate parent keypath, or `#none` when [kp] is root.
+/// Returns the immediate parent keypath, or [#none] when [kp] is root.
 keypath_parent(kp: KeyPath) -> KeyPath | #none = if kp.steps.len == 0 { #none } else {
   KeyPath(steps: kp.steps.slice(0, kp.steps.len - 1))
 };
@@ -205,7 +238,7 @@ keypath_starts_with(va: ValArena, kp: KeyPath, prefix: KeyPath) -> bool = if pre
   }.ok
 };
 
-/// Strips leading [prefix] from [kp], returning the remaining suffix or `#none`.
+/// Strips leading [prefix] from [kp], returning the remaining suffix or [#none].
 keypath_strip_prefix(va: ValArena, kp: KeyPath, prefix: KeyPath) -> KeyPath | #none = if keypath_starts_with(
   va,
   kp,
@@ -213,9 +246,15 @@ keypath_strip_prefix(va: ValArena, kp: KeyPath, prefix: KeyPath) -> KeyPath | #n
 ) { KeyPath(steps: kp.steps.slice(prefix.steps.len, kp.steps.len)) } else { #none };
 
 /// Legal remap **Widen**: prepends [outer] before all steps of [kp].
-keypath_widen(kp: KeyPath, outer: KeyStep) -> KeyPath = KeyPath(steps: [outer].concat(kp.steps));
+keypath_widen(kp: KeyPath, outer: KeyStep) -> KeyPath = KeyPath(
+  steps: loop i {
+    initial .acc: [KeyStep] = [outer];
+    while i < kp.steps.len;
+    acc' = acc.push(kp.steps[i] else #outOfBounds -> #rank(0));
+  }.acc,
+);
 
-/// Legal remap **Repack**: permutes coordinates by strict bijection [perm], or `#none` if invalid.
+/// Legal remap **Repack**: permutes coordinates by strict bijection [perm], or [#none] if invalid.
 keypath_repack(kp: KeyPath, perm: [int]) -> KeyPath | #none {
   n = kp.steps.len;
   if perm.len != n { #none } else {
@@ -271,7 +310,7 @@ keypath_digest(va: ValArena, kp: KeyPath, interner: StringInterner) -> Digest {
   h1.finish
 }
 
-/// Computes the canonical digest of [kp], rejecting unmaterialized `#lazy` handles (`try_digest`).
+/// Computes the canonical digest of [kp], rejecting unmaterialized [#lazy] handles (`try_digest`).
 keypath_try_digest(va: ValArena, kp: KeyPath, interner: StringInterner) -> DigestRes {
   has_lazy = loop i {
     initial .hit = false;
