@@ -1,7 +1,7 @@
 //! Worklist frame union [PFrame], iterative parser machine [PMach], and shared allocation helpers for
 //! `zed/selfhost/stage1_driver/`.
 //!
-//! Pure module (`PortCaps = []`). Shared by `parse_delim`, `parse_ctrl`, and `parse_expr`.
+//! Pure module (`PortCaps = []`). Shared by `parse_delim`, `parse_ctrl`, `parse_match`, and `parse_expr`.
 
 import intern.interner.{SymId};
 
@@ -11,9 +11,9 @@ import syntax.ast.{arena_alloc_expr};
 
 import syntax.ast.expr.{Expr};
 
-import syntax.ast.expr_ops.{BinOp, CallArg, FieldUpdate, RecordField, UnaryOp};
+import syntax.ast.expr_ops.{BinOp, CallArg, ElseArm, FieldUpdate, MatchArm, RecordField, UnaryOp};
 
-import syntax.ast.ids.{ExprId, StmtId};
+import syntax.ast.ids.{ExprId, PatId, StmtId};
 
 import syntax.token.{tok_describe};
 
@@ -23,14 +23,16 @@ import stage1_driver.parse_stmt_lhs.{ParsedBindLhs, ParsedInitLhs};
 
 import stage1_driver.types.{CompileErr, err_parse};
 
-/// Explicit worklist frame for 100% iterative expression and block parsing.
+/// Explicit worklist frame for 100% iterative expression, pattern-match, and block parsing.
 ///
 /// ## Variants
 /// - `#expr`, `#afterAtom`: Primary/prefix entry and postfix/binary precedence loop.
 /// - `#mkUnary`, `#mkBin`: Operator node constructors.
-/// - `#parenItem`, `#arrItem`, `#recNext`, `#recPush`, `#callNext`, `#callPush`, `#mkIndex`, `#withNext`,
-///   `#withPush`: Delimiter and aggregate builders.
+/// - `#parenItem`, `#arrItem`, `#recNext`, `#recPush`, `#callNext`, `#callPush`, `#mcallNext`, `#mcallPush`,
+///   `#mkIndex`, `#withNext`, `#withPush`: Delimiter, method-call, and aggregate builders.
 /// - `#ifCond`, `#ifThen`, `#mkIf`, `#mkLoop`: Conditional and loop frames.
+/// - `#matchScrut`, `#matchArmNext`, `#matchArmGuard`, `#matchArmBody`, `#elseArmBody`: `match` and
+///   `else #atom -> fallback` frames.
 /// - `#blockNext`, `#afterBlockExpr`, `#mkBind`, `#mkInit`, `#mkWhile`, `#mkUntil`, `#mkRet`: Block statement
 ///   frames.
 type PFrame = #expr(int, bool)
@@ -43,6 +45,8 @@ type PFrame = #expr(int, bool)
   | #recPush(Span, [RecordField], SymId, Span)
   | #callNext(ExprId, Span, [CallArg])
   | #callPush(ExprId, Span, [CallArg], SymId | #none, Span)
+  | #mcallNext(ExprId, SymId, Span, [CallArg])
+  | #mcallPush(ExprId, SymId, Span, [CallArg], SymId | #none, Span)
   | #mkIndex(ExprId, Span)
   | #withNext(ExprId, Span, [FieldUpdate])
   | #withPush(ExprId, Span, [FieldUpdate], SymId)
@@ -50,6 +54,11 @@ type PFrame = #expr(int, bool)
   | #ifThen(Span, ExprId, bool)
   | #mkIf(Span, ExprId, ExprId, bool)
   | #mkLoop(Span, SymId | #none)
+  | #matchScrut(Span)
+  | #matchArmNext(Span, ExprId, [MatchArm])
+  | #matchArmGuard(Span, ExprId, [MatchArm], PatId, Span)
+  | #matchArmBody(Span, ExprId, [MatchArm], PatId, ExprId | #none, Span)
+  | #elseArmBody(Span, ExprId, [ElseArm], PatId, Span)
   | #blockNext(Span, [StmtId])
   | #afterBlockExpr(Span, [StmtId])
   | #mkBind(Span, [StmtId], ParsedBindLhs, Span)

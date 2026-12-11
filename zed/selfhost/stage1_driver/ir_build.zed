@@ -6,7 +6,22 @@
 
 import bytes_util.{gi, si};
 
-import ir.{IR_BLOCK_PARAM, IR_BR_IF, IR_CONST_I64, IR_JMP, IR_PARAM, IR_RET, IR_WIPE, IrFunc, TY_I64};
+import ir.{
+  IR_BLOCK_PARAM,
+  IR_BR_IF,
+  IR_CALL_WORD,
+  IR_CONST_I64,
+  IR_JMP,
+  IR_LOAD_I64,
+  IR_PARAM,
+  IR_RET,
+  IR_RET_WORD,
+  IR_STORE_I64,
+  IR_WIPE,
+  IR_WORD_HI,
+  IrFunc,
+  TY_I64,
+};
 
 import isa_tiers.{TIER_BASELINE_MASK, TIER_V3_PLUS_MASK};
 
@@ -294,6 +309,85 @@ irb_emit_ret_checked(b: IrBuilder, ret_vreg: int, wipe_vregs: [int]) -> IrBuilde
   } else { b };
   (b2, _rid) = irb_emit(b1, IR_RET, TY_I64, ret_vreg, 0, 0, 0, 0);
   irb_close_block(b2)
+}
+
+/// Emits `IR_WIPE` for every secret parameter vreg in [wipe_vregs], then emits `IR_RET_WORD(lo, hi)`
+/// returning a 16-byte `(rax, rdx)` pair and closes the current block.
+///
+/// ## Params
+/// - [b]: Active [IrBuilder].
+/// - [lo_vreg]: Low word (`rax`) vreg ID (tag or field 0).
+/// - [hi_vreg]: High word (`rdx`) vreg ID (payload or field 1).
+/// - [wipe_vregs]: Secret parameter vreg IDs to wipe when `b.cryptosafe` is `true`.
+///
+/// ## Returns
+/// Closed [IrBuilder].
+irb_emit_ret_word_checked(b: IrBuilder, lo_vreg: int, hi_vreg: int, wipe_vregs: [int]) -> IrBuilder {
+  b1 = if b.cryptosafe {
+    loop k {
+      initial .cur = b;
+      while k < wipe_vregs.len;
+      w = gi(wipe_vregs, k, -1);
+      if w >= 0 {
+        em = irb_emit(cur, IR_WIPE, TY_I64, w, 0, 0, 0, 0);
+        (nxt, _wid) = em;
+        cur' = nxt;
+      };
+    }.cur
+  } else { b };
+  (b2, _rid) = irb_emit(b1, IR_RET_WORD, TY_I64, lo_vreg, hi_vreg, 0, 0, 0);
+  irb_close_block(b2)
+}
+
+/// Emits a 2-word SysV call `IR_CALL_WORD` immediately followed by `IR_WORD_HI`, returning `(b, lo, hi)`.
+///
+/// ## Params
+/// - [b]: Active [IrBuilder].
+/// - [sym_idx]: Target function symbol index.
+/// - [args]: Argument vreg IDs.
+///
+/// ## Returns
+/// Triple `(updated_builder, lo_vreg, hi_vreg)`.
+irb_emit_call_word(b: IrBuilder, sym_idx: int, args: [int]) -> (IrBuilder, int, int) {
+  (b1, astart, alen) = irb_push_call_args(b, args);
+  (b2, lo) = irb_emit(b1, IR_CALL_WORD, TY_I64, sym_idx, astart, alen, 0, 0);
+  (b3, hi) = irb_emit(b2, IR_WORD_HI, TY_I64, lo, 0, 0, 0, 0);
+  (b3, lo, hi)
+}
+
+/// Emits an 8-byte memory load `IR_LOAD_I64(base, disp)`.
+///
+/// ## Params
+/// - [b]: Active [IrBuilder].
+/// - [base_vreg]: Base address vreg.
+/// - [disp]: Signed 32-bit byte displacement.
+///
+/// ## Returns
+/// Pair `(updated_builder, loaded_vreg)`.
+irb_load_i64(b: IrBuilder, base_vreg: int, disp: int) -> (IrBuilder, int) = irb_emit(
+  b,
+  IR_LOAD_I64,
+  TY_I64,
+  base_vreg,
+  0,
+  0,
+  disp,
+  0,
+);
+
+/// Emits an 8-byte memory store `IR_STORE_I64(base, val, disp)`.
+///
+/// ## Params
+/// - [b]: Active [IrBuilder].
+/// - [base_vreg]: Base address vreg.
+/// - [val_vreg]: Value vreg to store.
+/// - [disp]: Signed 32-bit byte displacement.
+///
+/// ## Returns
+/// Updated [IrBuilder].
+irb_store_i64(b: IrBuilder, base_vreg: int, val_vreg: int, disp: int) -> IrBuilder {
+  (b1, _sid) = irb_emit(b, IR_STORE_I64, TY_I64, base_vreg, val_vreg, 0, disp, 0);
+  b1
 }
 
 /// Finalizes [b] into an immutable `IrFunc` ready for `x64_full`'s `compile_and_verify_fn`.

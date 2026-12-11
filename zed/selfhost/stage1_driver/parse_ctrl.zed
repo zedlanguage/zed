@@ -1,21 +1,22 @@
 //! Iterative parser step handlers for `if`/`else`, `loop`, and block statements in
 //! `zed/selfhost/stage1_driver/`.
 //!
-//! Pure module (`PortCaps = []`). Contains zero recursion and zero higher-order callbacks.
+//! Pure module (`PortCaps = []`). Enforces symmetric `if ... then ... else ...` vs `if ... { ... }` chains
+//! (`E_MIXED_IF_BRANCH_FORM`) and `DotAssign` single-binding blocks `{ .x = 1 }` with zero recursion.
 
 import span.types.{Span};
 
-import syntax.ast.{arena_alloc_expr, arena_alloc_stmt};
+import syntax.ast.{arena_alloc_expr, arena_alloc_stmt, arena_expr};
 
 import syntax.ast.decl.{StmtBind, StmtInitial};
 
 import syntax.ast.dot_assign.{dot_bind_meta_plain, dot_bind_meta_tuple};
 
-import syntax.ast.dot_assign_arena.{arena_set_if_style, arena_set_stmt_dot_meta};
+import syntax.ast.dot_assign_arena.{arena_if_style, arena_set_if_style, arena_set_stmt_dot_meta};
 
 import syntax.ast.expr.{ExprBlock, ExprIf, ExprLoop};
 
-import syntax.ast.ids.{StmtId};
+import syntax.ast.ids.{ExprId, StmtId};
 
 import syntax.token.{tok_describe};
 
@@ -31,11 +32,55 @@ import stage1_driver.parse_core.{
 
 import stage1_driver.parse_frames.{PFrame, PMach, any_true, emit_expr, expect_semi, pop_expr};
 
-import stage1_driver.parse_stmt_lhs.{fp_parse_bind_lhs, fp_parse_init_lhs};
+import stage1_driver.parse_stmt_lhs.{ParsedBindLhs, fp_parse_bind_lhs, fp_parse_init_lhs};
 
 import stage1_driver.types.{CompileErr, err_parse};
 
-/// Steps `#ifCond`, `#ifThen`, `#mkIf`, and `#mkLoop` frames.
+/// Steps `#ifThen(sp, cond, is_te)` after parsing the `then` branch expression or block.
+local step_if_then_parse(m: PMach, sp: Span, cond: ExprId, is_te: bool) -> PMach
+  | CompileErr = match pop_expr(m) {
+  #err(e) -> #err(e),
+  (es, then_e) -> match fp_cur(m.p) {
+    #kw(#else) -> {
+      p1 = fp_bump(m.p);
+      if is_te {
+        if match fp_cur(p1) { #lBrace -> fp_looks_like_block(p1), _ -> false } {
+          err_parse("cannot mix `if ... then` with braced `else { ... }` block")
+        } else {
+          m with {
+            p = p1,
+            exprs = es,
+            frames = m.frames.push(#mkIf(sp, cond, then_e, true)).push(#expr(1, false)),
+          }
+        }
+      } else {
+        match fp_cur(p1) {
+          #kw(#if) -> m with {
+            p = p1,
+            exprs = es,
+            frames = m.frames.push(#mkIf(sp, cond, then_e, false)).push(#expr(1, false)),
+          },
+          #lBrace -> m with {
+            p = fp_bump(p1),
+            exprs = es,
+            frames = m.frames.push(#mkIf(sp, cond, then_e, false)).push(#blockNext(fp_span(p1), [])),
+          },
+          k -> err_parse("expected `{` or `if` after `else`, found `" ++ tok_describe(k) ++ "`"),
+        }
+      }
+    },
+    _ -> if is_te { err_parse("`if ... then` expression requires an `else` branch") } else {
+      emit_expr(
+        m with { exprs = es },
+        #if(ExprIf(cond:, then_branch: then_e, else_branch: #none)),
+        fp_merge(sp, fp_span(m.p)),
+      )
+    },
+  },
+};
+
+/// Steps `#ifCond`, `#ifThen`, `#mkIf`, and `#mkLoop` frames, enforcing branch-form symmetry across nested
+/// `else if` chains.
 local step_if_loop_parse(m: PMach, frame: PFrame) -> PMach | CompileErr = match frame {
   #ifCond(sp, _mp, _sb) -> match pop_expr(m) {
     #err(e) -> #err(e),
@@ -54,56 +99,29 @@ local step_if_loop_parse(m: PMach, frame: PFrame) -> PMach | CompileErr = match 
       }
     } else { err_parse("expected `then` or `{` after `if` condition") },
   },
-  #ifThen(sp, cond, is_te) -> match pop_expr(m) {
-    #err(e) -> #err(e),
-    (es, then_e) -> match fp_cur(m.p) {
-      #kw(#else) -> {
-        p1 = fp_bump(m.p);
-        if is_te {
-          if match fp_cur(p1) { #lBrace -> fp_looks_like_block(p1), _ -> false } {
-            err_parse("cannot mix `if ... then` with braced `else { ... }` block")
-          } else {
-            m with {
-              p = p1,
-              exprs = es,
-              frames = m.frames.push(#mkIf(sp, cond, then_e, true)).push(#expr(1, false)),
-            }
-          }
-        } else {
-          match fp_cur(p1) {
-            #kw(#if) -> m with {
-              p = p1,
-              exprs = es,
-              frames = m.frames.push(#mkIf(sp, cond, then_e, false)).push(#expr(1, false)),
-            },
-            #lBrace -> m with {
-              p = fp_bump(p1),
-              exprs = es,
-              frames = m.frames.push(#mkIf(sp, cond, then_e, false)).push(#blockNext(fp_span(p1), [])),
-            },
-            k -> err_parse("expected `{` or `if` after `else`, found `" ++ tok_describe(k) ++ "`"),
-          }
-        }
-      },
-      _ -> if is_te { err_parse("`if ... then` expression requires an `else` branch") } else {
-        emit_expr(
-          m with { exprs = es },
-          #if(ExprIf(cond:, then_branch: then_e, else_branch: #none)),
-          fp_merge(sp, fp_span(m.p)),
-        )
-      },
-    },
-  },
+  #ifThen(sp, cond, is_te) -> step_if_then_parse(m, sp, cond, is_te),
   #mkIf(sp, cond, then_e, is_te) -> match pop_expr(m) {
     #err(e) -> #err(e),
     (es, else_e) -> {
-      (a1, eid) = arena_alloc_expr(
-        m.p.arena,
-        #if(ExprIf(cond:, then_branch: then_e, else_branch: else_e)),
-        fp_merge(sp, fp_span(m.p)),
-      );
-      a2 = if is_te then arena_set_if_style(a1, eid, #thenElse) else a1;
-      m with { p = m.p with { arena = a2 }, exprs = es.push(eid) }
+      nested_bad = match arena_expr(m.p.arena, else_e) {
+        #if(_) -> {
+          st_else = arena_if_style(m.p.arena, else_e);
+          is_te && match st_else { #thenElse -> false, _ -> true }
+            || !is_te && match st_else { #thenElse -> true, _ -> false }
+        },
+        _ -> false,
+      };
+      if nested_bad {
+        err_parse("cannot mix `if ... then` and braced `if { ... }` in `else if` chain")
+      } else {
+        (a1, eid) = arena_alloc_expr(
+          m.p.arena,
+          #if(ExprIf(cond:, then_branch: then_e, else_branch: else_e)),
+          fp_merge(sp, fp_span(m.p)),
+        );
+        a2 = if is_te then arena_set_if_style(a1, eid, #thenElse) else a1;
+        m with { p = m.p with { arena = a2 }, exprs = es.push(eid) }
+      }
     },
   },
   #mkLoop(sp, step_var) -> match pop_expr(m) {
@@ -132,16 +150,16 @@ local step_block_next(m: PMach, sp: Span, stmts: [StmtId]) -> PMach | CompileErr
       #err(e) -> #err(e),
       (p2, lhs) -> m with {
         p = p2,
-        frames = m.frames.push(#mkInit(sp, stmts, lhs, ssp)).push(#expr(1, false)),
+        frames = m.frames.push(#mkInit(sp, stmts, lhs, ssp)).push(#expr(0, false)),
       },
     },
     #kw(#while) -> m with {
       p = fp_bump(m.p),
-      frames = m.frames.push(#mkWhile(sp, stmts, ssp)).push(#expr(1, false)),
+      frames = m.frames.push(#mkWhile(sp, stmts, ssp)).push(#expr(0, false)),
     },
     #kw(#until) -> m with {
       p = fp_bump(m.p),
-      frames = m.frames.push(#mkUntil(sp, stmts, ssp)).push(#expr(1, false)),
+      frames = m.frames.push(#mkUntil(sp, stmts, ssp)).push(#expr(0, false)),
     },
     #kw(#break) -> match expect_semi(fp_bump(m.p), "`break`") {
       #err(e) -> #err(e),
@@ -152,17 +170,17 @@ local step_block_next(m: PMach, sp: Span, stmts: [StmtId]) -> PMach | CompileErr
     },
     #kw(#return) -> m with {
       p = fp_bump(m.p),
-      frames = m.frames.push(#mkRet(sp, stmts, ssp)).push(#expr(1, false)),
+      frames = m.frames.push(#mkRet(sp, stmts, ssp)).push(#expr(0, false)),
     },
     _ -> if fp_looks_like_bind(m.p) {
       match fp_parse_bind_lhs(m.p) {
         #err(e) -> #err(e),
         (p2, lhs) -> m with {
           p = p2,
-          frames = m.frames.push(#mkBind(sp, stmts, lhs, ssp)).push(#expr(1, false)),
+          frames = m.frames.push(#mkBind(sp, stmts, lhs, ssp)).push(#expr(0, false)),
         },
       }
-    } else { m with { frames = m.frames.push(#afterBlockExpr(sp, stmts)).push(#expr(1, false)) } },
+    } else { m with { frames = m.frames.push(#afterBlockExpr(sp, stmts)).push(#expr(0, false)) } },
   }
 }
 
@@ -213,6 +231,40 @@ local step_ctrl_stmt_done(m: PMach, frame: PFrame) -> PMach | CompileErr = match
   _ -> err_parse("internal parser stmt-done dispatch error"),
 };
 
+/// Completes `#mkBind(sp, stmts, lhs, ssp)` after parsing a block binding's RHS expression.
+local step_mk_bind(m: PMach, sp: Span, stmts: [StmtId], lhs: ParsedBindLhs, ssp: Span) -> PMach
+  | CompileErr = match pop_expr(m) {
+  #err(e) -> #err(e),
+  (es, rhs) -> {
+    is_single_close = stmts.len == 0 && match fp_cur(m.p) { #rBrace -> true, _ -> false };
+    is_loc = !any_true(lhs.exposed);
+    node = #bind(StmtBind(is_local: is_loc, targets: lhs.targets, ty: lhs.ty, value: rhs));
+    meta = if lhs.is_tuple then dot_bind_meta_tuple(false, lhs.exposed) else dot_bind_meta_plain(lhs.exposed);
+    if is_single_close {
+      (a1, sid) = arena_alloc_stmt(m.p.arena, node, fp_merge(ssp, fp_span(m.p)));
+      a2 = arena_set_stmt_dot_meta(a1, sid, meta);
+      emit_expr(
+        m with { p = fp_bump(m.p with { arena = a2 }), exprs = es },
+        #block(ExprBlock(stmts: [sid], tail: #none)),
+        fp_merge(sp, fp_span(m.p)),
+      )
+    } else {
+      match expect_semi(m.p, "binding") {
+        #err(e) -> #err(e),
+        p2 -> {
+          (a1, sid) = arena_alloc_stmt(p2.arena, node, fp_merge(ssp, fp_span(p2)));
+          a2 = arena_set_stmt_dot_meta(a1, sid, meta);
+          m with {
+            p = p2 with { arena = a2 },
+            exprs = es,
+            frames = m.frames.push(#blockNext(sp, stmts.push(sid))),
+          }
+        },
+      }
+    }
+  },
+};
+
 /// Steps `if`/`else`, `loop`, and block statement parser frames.
 ///
 /// ## Params
@@ -246,26 +298,7 @@ step_ctrl_frames(m: PMach, frame: PFrame) -> PMach | CompileErr = match frame {
       k -> err_parse("expected `;` or `}` after expression in block, found `" ++ tok_describe(k) ++ "`"),
     },
   },
-  #mkBind(sp, stmts, lhs, ssp) -> match pop_expr(m) {
-    #err(e) -> #err(e),
-    (es, rhs) -> match expect_semi(m.p, "binding") {
-      #err(e) -> #err(e),
-      p2 -> {
-        is_loc = !any_true(lhs.exposed);
-        node = #bind(StmtBind(is_local: is_loc, targets: lhs.targets, ty: lhs.ty, value: rhs));
-        (a1, sid) = arena_alloc_stmt(p2.arena, node, fp_merge(ssp, fp_span(p2)));
-        meta = if lhs.is_tuple then dot_bind_meta_tuple(false, lhs.exposed) else dot_bind_meta_plain(
-          lhs.exposed,
-        );
-        a2 = arena_set_stmt_dot_meta(a1, sid, meta);
-        m with {
-          p = p2 with { arena = a2 },
-          exprs = es,
-          frames = m.frames.push(#blockNext(sp, stmts.push(sid))),
-        }
-      },
-    },
-  },
+  #mkBind(sp, stmts, lhs, ssp) -> step_mk_bind(m, sp, stmts, lhs, ssp),
   #mkInit(sp, stmts, lhs, ssp) -> match pop_expr(m) {
     #err(e) -> #err(e),
     (es, rhs) -> match expect_semi(m.p, "`initial`") {

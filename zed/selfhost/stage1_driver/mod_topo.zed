@@ -1,0 +1,270 @@
+//! Pure import extraction, path splitting/joining utilities, and strictly iterative `O(V + E)` Kahn
+//! topological sort with fail-closed `#importCycle` rejection for `zed/selfhost/stage1_driver/`.
+//!
+//! Pure module (`PortCaps = []`). Contains zero recursion and zero host filesystem I/O.
+
+import bytes_util.{fill_ints, gi, si};
+
+import intern.interner.{StringInterner, SymId, interner_resolve_or_empty};
+
+import span.source_file.{utf8_byte_slice};
+
+import syntax.ast.{AstArena, arena_decl};
+
+import syntax.ast.ids.{DeclId};
+
+import stage1_driver.const_eval.{unwrap_decl_annots};
+
+import stage1_driver.types.{CompileErr, err_check, err_import_cycle};
+
+/// One parsed `import` declaration extracted from a compilation unit.
+///
+/// ## Fields
+/// - [mod_name]: Dot-joined module identifier (e.g. `"math_ops"` or `"sub.math_ops"`).
+/// - [rel_path]: Relative `.zed` path (e.g. `"math_ops.zed"` or `"sub/math_ops.zed"`).
+/// - [is_selective]: `true` for `import foo.{a, b};`, `false` for whole-unit `import foo;`.
+/// - [names]: Imported symbol names when [is_selective] is `true`.
+struct ImportSpec { mod_name: Utf8String, rel_path: Utf8String, is_selective: bool, names: [Utf8String] }
+
+/// Deduplicated directed dependency edge lists `dep -> importer` and in-degrees for Kahn sort.
+local struct DepGraph { in_deg: [int], edge_from: [int], edge_to: [int] }
+
+/// Joins path segments [segs] with separator [sep].
+local join_segs(it: StringInterner, segs: [SymId], sep: Utf8String) -> Utf8String = loop i {
+  initial .out = "";
+  while i < segs.len;
+  seg = match segs[i] { #outOfBounds -> "", s -> interner_resolve_or_empty(it, s) };
+  out' = if i == 0 then seg else out ++ sep ++ seg;
+}.out;
+
+/// Sanitizes a dotted module name [name] into an ELF-safe symbol prefix (`'.'` / `'/'` -> `'_'`).
+///
+/// ## Params
+/// - [name]: Dotted module identifier.
+///
+/// ## Returns
+/// Sanitized symbol prefix safe for ELF64 `.symtab` names.
+sanitize_mod_prefix(name: Utf8String) -> Utf8String {
+  blen = name.byte_len;
+  st = loop i {
+    initial .out = "";
+    initial .seg_start = 0;
+    while i < blen;
+    b = name.byte_at(i) else #outOfBounds -> 0;
+    if b == 46 || b == 47 {
+      piece = utf8_byte_slice(name, seg_start, i) else #none -> "";
+      out' = out ++ piece ++ "_";
+      seg_start' = i + 1;
+    };
+  };
+  tail = utf8_byte_slice(name, st.seg_start, blen) else #none -> "";
+  st.out ++ tail
+}
+
+/// Extracts all top-level [ImportSpec] declarations from [top_decls] in `O(D)`.
+///
+/// ## Params
+/// - [arena]: Parsed `AstArena`.
+/// - [it]: Interner owning import symbols.
+/// - [top_decls]: Top-level declaration handles.
+///
+/// ## Returns
+/// Ordered list of [ImportSpec]s.
+extract_imports(arena: AstArena, it: StringInterner, top_decls: [DeclId]) -> [ImportSpec] = loop i {
+  initial .out: [ImportSpec] = [];
+  while i < top_decls.len;
+  (inner_id, _cs) = unwrap_decl_annots(arena, it, gi(top_decls, i, -1));
+  nxt = match arena_decl(arena, inner_id) {
+    #import(imp) -> {
+      mname = join_segs(it, imp.path, ".");
+      rpath = join_segs(it, imp.path, "/") ++ ".zed";
+      spec = match imp.kind {
+        #selective(sel) -> {
+          nms = loop k {
+            initial .ns: [Utf8String] = [];
+            while k < sel.names.len;
+            ns' = match sel.names[k] {
+              #outOfBounds -> ns,
+              sym -> ns.push(interner_resolve_or_empty(it, sym)),
+            };
+          }.ns;
+          ImportSpec(mod_name: mname, rel_path: rpath, is_selective: true, names: nms)
+        },
+        #unit(_) -> ImportSpec(mod_name: mname, rel_path: rpath, is_selective: false, names: []),
+      };
+      out.push(spec)
+    },
+    _ -> out,
+  };
+  out' = nxt;
+}.out;
+
+/// Splits a filesystem path [path] into `(parent_dir, stem_without_zed)` purely over UTF-8 bytes.
+///
+/// ## Params
+/// - [path]: Input `.zed` file path.
+///
+/// ## Returns
+/// Pair `(dir_prefix, file_stem)` where `dir_prefix` is `""` when no `/` is present.
+split_path_dir_stem(path: Utf8String) -> (Utf8String, Utf8String) {
+  blen = path.byte_len;
+  last_slash = loop i {
+    initial .pos = -1;
+    while i < blen;
+    if (path.byte_at(i) else #outOfBounds -> 0) == 47 {
+      pos' = i;
+    };
+  }.pos;
+  dir = if last_slash >= 0 then (utf8_byte_slice(path, 0, last_slash) else #none -> "") else "";
+  fname = utf8_byte_slice(path, last_slash + 1, blen) else #none -> path;
+  flen = fname.byte_len;
+  has_zed = flen > 4
+    && (fname.byte_at(flen - 4) else #outOfBounds -> 0) == 46
+    && (fname.byte_at(flen - 3) else #outOfBounds -> 0) == 122
+    && (fname.byte_at(flen - 2) else #outOfBounds -> 0) == 101
+    && (fname.byte_at(flen - 1) else #outOfBounds -> 0) == 100;
+  stem = if has_zed then (utf8_byte_slice(fname, 0, flen - 4) else #none -> fname) else fname;
+  (dir, stem)
+}
+
+/// Joins directory prefix [dir] and relative path [rel] with `/`.
+///
+/// ## Params
+/// - [dir]: Directory prefix (empty for current working directory).
+/// - [rel]: Relative file path (e.g. `"math_ops.zed"`).
+///
+/// ## Returns
+/// Joined filesystem path.
+join_dir_rel(dir: Utf8String, rel: Utf8String) -> Utf8String = if dir == "" then rel else dir ++ "/" ++ rel;
+
+/// Builds deduplicated directed edges `dep -> importer` and rejects self-imports / missing modules.
+local build_dep_graph(n: int, id_by_name: Map(Utf8String, int), imports_per_unit: [[ImportSpec]]) -> DepGraph
+  | CompileErr {
+  st = loop u {
+    initial .in_deg = fill_ints(n, 0);
+    initial .edge_from: [int] = [];
+    initial .edge_to: [int] = [];
+    initial .err: CompileErr | #none = #none;
+    while u < n && match err { #none -> true, _ -> false };
+    empty_imps: [ImportSpec] = [];
+    imps = imports_per_unit[u] else #outOfBounds -> empty_imps;
+    inner = loop k {
+      initial .seen_dep: Set(int) = Set();
+      initial .deg = gi(in_deg, u, 0);
+      initial .ef = edge_from;
+      initial .et = edge_to;
+      initial .ierr: CompileErr | #none = #none;
+      while k < imps.len && match ierr { #none -> true, _ -> false };
+      mname = match imps[k] { #outOfBounds -> "", sp -> sp.mod_name };
+      match id_by_name.get(mname) {
+        #notFound -> {
+          ierr' = err_check("missing imported module `" ++ mname ++ "`");
+        },
+        dep_id -> if dep_id == u {
+          ierr' = err_import_cycle("self-import cycle in module `" ++ mname ++ "`");
+        } else if !seen_dep.contains(dep_id) {
+          seen_dep' = seen_dep.insert(dep_id);
+          deg' = deg + 1;
+          ef' = ef.push(dep_id);
+          et' = et.push(u);
+        },
+      };
+    };
+    match inner.ierr {
+      #none -> {
+        in_deg' = si(in_deg, u, inner.deg);
+        edge_from' = inner.ef;
+        edge_to' = inner.et;
+      },
+      e -> {
+        err' = e;
+      },
+    };
+  };
+  match st.err { #none -> DepGraph(in_deg: st.in_deg, edge_from: st.edge_from, edge_to: st.edge_to), e -> e }
+}
+
+/// Runs iterative `O(V + E)` Kahn topological sort over [names] (dependencies first), failing closed with
+/// `#importCycle` whenever any cycle exists.
+///
+/// ## Params
+/// - [names]: Module names indexed by `0..<n`.
+/// - [id_by_name]: `O(1)` name-to-index map.
+/// - [imports_per_unit]: Extracted [ImportSpec] list per unit.
+///
+/// ## Returns
+/// Dependency-first topological unit index order, or fail-closed [CompileErr].
+kahn_topo_sort(
+  names: [Utf8String],
+  id_by_name: Map(Utf8String, int),
+  imports_per_unit: [[ImportSpec]],
+) -> [int] | CompileErr = match build_dep_graph(names.len, id_by_name, imports_per_unit) {
+  #err(e) -> #err(e),
+  graph -> {
+    n = names.len;
+    m = graph.edge_from.len;
+    cnt = loop e {
+      initial .c = fill_ints(n + 1, 0);
+      while e < m;
+      src = gi(graph.edge_from, e, 0);
+      c' = si(c, src + 1, gi(c, src + 1, 0) + 1);
+    }.c;
+    offs = loop v {
+      initial .o = cnt;
+      while v < n;
+      o' = si(o, v + 1, gi(o, v + 1, 0) + gi(o, v, 0));
+    }.o;
+    csr = loop e {
+      initial .t = fill_ints(m, 0);
+      initial .cur = offs;
+      while e < m;
+      src = gi(graph.edge_from, e, 0);
+      pos = gi(cur, src, 0);
+      t' = si(t, pos, gi(graph.edge_to, e, 0));
+      cur' = si(cur, src, pos + 1);
+    }.t;
+    q0 = loop v {
+      initial .q: [int] = [];
+      while v < n;
+      if gi(graph.in_deg, v, 0) == 0 {
+        q' = q.push(v);
+      };
+    }.q;
+    kahn = loop {
+      initial .deg = graph.in_deg;
+      initial .q = q0;
+      initial .head = 0;
+      initial .order: [int] = [];
+      while head < q.len;
+      u = gi(q, head, 0);
+      head' = head + 1;
+      order' = order.push(u);
+      lo = gi(offs, u, 0);
+      hi = gi(offs, u + 1, lo);
+      upd = loop k {
+        initial .d = deg;
+        initial .qq = q;
+        while lo + k < hi;
+        v = gi(csr, lo + k, 0);
+        nd = gi(d, v, 1) - 1;
+        d' = si(d, v, nd);
+        if nd == 0 {
+          qq' = qq.push(v);
+        };
+      };
+      deg' = upd.d;
+      q' = upd.qq;
+    };
+    if kahn.order.len < n {
+      cyc_names = loop v {
+        initial .s = "";
+        while v < n;
+        if gi(kahn.deg, v, 0) > 0 {
+          nm = names[v] else #outOfBounds -> "?";
+          s' = if s == "" then nm else s ++ " <-> " ++ nm;
+        };
+      }.s;
+      err_import_cycle("cyclic module imports detected: " ++ cyc_names)
+    } else { kahn.order }
+  },
+};

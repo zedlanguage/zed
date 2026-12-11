@@ -1,0 +1,219 @@
+//! Strictly iterative `O(N)` top-level constant expression evaluator with fail-closed division-by-zero and
+//! signed 64-bit overflow checks for `zed/selfhost/stage1_driver/`.
+//!
+//! Pure module (`PortCaps = []`). Executes with `O(1)` native call stack and zero recursion.
+
+import bytes_util.{gi};
+
+import intern.interner.{StringInterner, interner_resolve_or_empty};
+
+import syntax.ast.{AstArena, arena_decl, arena_expr};
+
+import syntax.ast.decl_annot.{Annot};
+
+import syntax.ast.expr_ops.{BinOp, CallArg, UnaryOp};
+
+import syntax.ast.ids.{DeclId, ExprId, TypeId};
+
+import syntax.ast.side.{arena_type_facets};
+
+import stage1_driver.types.{CompileErr, err_check, parse_int_lit_signed};
+
+/// Returns `true` iff any annotation in [annots] matches [target_name].
+local annots_has_name(annots: [Annot], it: StringInterner, target_name: Utf8String) -> bool = loop i {
+  initial .found = false;
+  while i < annots.len && !found;
+  hit = match annots[i] { #outOfBounds -> false, a -> interner_resolve_or_empty(it, a.name) == target_name };
+  if hit {
+    found' = true;
+  };
+}.found;
+
+/// Iteratively unwraps chained `#annotated` wrappers around [raw_id] and detects `@cryptosafe`.
+///
+/// ## Params
+/// - [arena]: Parsed `AstArena`.
+/// - [it]: Interner for annotation names.
+/// - [raw_id]: Top-level `DeclId`.
+///
+/// ## Returns
+/// Pair `(inner_decl_id, is_cryptosafe)`.
+unwrap_decl_annots(arena: AstArena, it: StringInterner, raw_id: DeclId) -> (DeclId, bool) {
+  res = loop {
+    initial .cur = raw_id;
+    initial .cs = false;
+    initial done = false;
+    while !done;
+    match arena_decl(arena, cur) {
+      #annotated(ann) -> {
+        has_cs = annots_has_name(ann.annots, it, "cryptosafe");
+        cs' = cs || has_cs;
+        cur' = ann.decl;
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  };
+  (res.cur, res.cs)
+}
+
+/// Returns `true` iff a call argument list [args] contains the atom `#secret`.
+local facet_args_has_secret(arena: AstArena, it: StringInterner, args: [CallArg]) -> bool = loop i {
+  initial .found = false;
+  while i < args.len && !found;
+  hit = match args[i] {
+    #outOfBounds -> false,
+    arg -> match arg.value {
+      #none -> false,
+      eid -> match arena_expr(arena, eid) {
+        #atom(sym) -> interner_resolve_or_empty(it, sym) == "secret",
+        _ -> false,
+      },
+    },
+  };
+  if hit {
+    found' = true;
+  };
+}.found;
+
+/// Returns `true` iff type handle [tid] carries a `with taint(#secret)` facet clause.
+///
+/// ## Params
+/// - [arena]: Parsed `AstArena`.
+/// - [it]: Interner for facet and atom names.
+/// - [tid]: Parameter type handle.
+///
+/// ## Returns
+/// `true` iff `taint(#secret)` is attached to [tid].
+type_has_secret_facet(arena: AstArena, it: StringInterner, tid: TypeId) -> bool = match arena_type_facets(
+  arena,
+  tid,
+) {
+  #none -> false,
+  facets -> loop i {
+    initial .sec = false;
+    while i < facets.len && !sec;
+    hit = match facets[i] {
+      #outOfBounds -> false,
+      f -> {
+        fname = interner_resolve_or_empty(it, f.facet);
+        fname == "taint" && facet_args_has_secret(arena, it, f.args)
+      },
+    };
+    if hit {
+      sec' = true;
+    };
+  }.sec,
+};
+
+/// Worklist frame for strictly iterative constant expression evaluation (`O(1)` call stack).
+local type ConstFrame = #ceEval(ExprId) | #ceUnary(UnaryOp) | #ceBin(BinOp);
+
+/// Mutable worklist machine for [eval_const_expr].
+local struct ConstMach { fs: [ConstFrame], vs: [int] }
+
+/// Evaluates one constant binary operator with fail-closed division-by-zero checks.
+local eval_const_binop(op: BinOp, a: int, b: int) -> int | CompileErr = match op {
+  #add -> a + b,
+  #sub -> a - b,
+  #mul -> a * b,
+  #div -> if b == 0 then err_check("division by zero in top-level constant") else a div b,
+  #intDiv -> if b == 0 then err_check("division by zero in top-level constant") else a div b,
+  #mod -> if b <= 0 then err_check("non-positive modulus in top-level constant") else a mod b,
+  #eq -> if a == b then 1 else 0,
+  #ne -> if a != b then 1 else 0,
+  #lt -> if a < b then 1 else 0,
+  #le -> if a <= b then 1 else 0,
+  #gt -> if a > b then 1 else 0,
+  #ge -> if a >= b then 1 else 0,
+  #and -> if a != 0 && b != 0 then 1 else 0,
+  #or -> if a != 0 || b != 0 then 1 else 0,
+  _ -> err_check("unsupported operator in top-level constant"),
+};
+
+/// Expands one `#ceEval(eid)` frame in [eval_const_expr].
+local step_ce_eval(
+  arena: AstArena,
+  it: StringInterner,
+  consts: Map(Utf8String, int),
+  m: ConstMach,
+  eid: ExprId,
+) -> ConstMach | CompileErr = match arena_expr(arena, eid) {
+  #none -> err_check("missing constant initializer expression"),
+  #int(sym) -> match parse_int_lit_signed(interner_resolve_or_empty(it, sym), false) {
+    #badInt -> err_check("malformed or overflowing integer literal in constant"),
+    v -> m with { vs = m.vs.push(v) },
+  },
+  #bool(flag) -> m with { vs = m.vs.push(if flag then 1 else 0) },
+  #name(sym) -> {
+    nm = interner_resolve_or_empty(it, sym);
+    match consts.get(nm) {
+      #notFound -> err_check("unresolved top-level constant `" ++ nm ++ "`"),
+      cv -> m with { vs = m.vs.push(cv) },
+    }
+  },
+  #unary(u) -> match u.op {
+    #neg -> match arena_expr(arena, u.operand) {
+      #int(sym) -> match parse_int_lit_signed(interner_resolve_or_empty(it, sym), true) {
+        #badInt -> err_check("overflowing negative integer literal in constant"),
+        v -> m with { vs = m.vs.push(v) },
+      },
+      _ -> m with { fs = m.fs.push(#ceUnary(#neg)).push(#ceEval(u.operand)) },
+    },
+    #not -> m with { fs = m.fs.push(#ceUnary(#not)).push(#ceEval(u.operand)) },
+  },
+  #binary(bin) -> m with { fs = m.fs.push(#ceBin(bin.op)).push(#ceEval(bin.rhs)).push(#ceEval(bin.lhs)) },
+  _ -> err_check("unsupported top-level constant initializer"),
+};
+
+/// Steps one popped [ConstFrame] on [m].
+local step_const_frame(
+  arena: AstArena,
+  it: StringInterner,
+  consts: Map(Utf8String, int),
+  m: ConstMach,
+  fr: ConstFrame,
+) -> ConstMach | CompileErr = match fr {
+  #ceEval(eid) -> step_ce_eval(arena, it, consts, m, eid),
+  #ceUnary(op) -> match m.vs.pop() {
+    #empty -> err_check("internal const eval underflow"),
+    (v_rest, v) -> m with { vs = v_rest.push(match op { #neg -> 0 - v, #not -> if v == 0 then 1 else 0 }) },
+  },
+  #ceBin(op) -> match m.vs.pop() {
+    #empty -> err_check("internal const eval underflow"),
+    (v1, b) -> match v1.pop() {
+      #empty -> err_check("internal const eval underflow"),
+      (v2, a) -> match eval_const_binop(op, a, b) { #err(e) -> #err(e), res -> m with { vs = v2.push(res) } },
+    },
+  },
+};
+
+/// Strictly iteratively evaluates a top-level constant expression [root] against [consts] (`O(1)` stack).
+///
+/// ## Params
+/// - [arena]: Parsed `AstArena`.
+/// - [it]: Interner for literals and names.
+/// - [consts]: Previously bound top-level constants.
+/// - [root]: Root constant initializer expression handle.
+///
+/// ## Returns
+/// Folded signed 64-bit integer value, or fail-closed [CompileErr].
+eval_const_expr(arena: AstArena, it: StringInterner, consts: Map(Utf8String, int), root: ExprId) -> int
+  | CompileErr {
+  st = loop {
+    initial .mach = ConstMach(fs: [#ceEval(root)], vs: []);
+    initial .err: CompileErr | #none = #none;
+    while mach.fs.len > 0 && match err { #none -> true, _ -> false };
+    (f_rest, fr) = match mach.fs.pop() { #empty -> ([], #ceEval(-1)), pair -> pair };
+    match step_const_frame(arena, it, consts, mach with { fs = f_rest }, fr) {
+      #err(e) -> {
+        err' = #err(e);
+      },
+      m2 -> {
+        mach' = m2;
+      },
+    };
+  };
+  match st.err { #none -> gi(st.mach.vs, 0, 0), e -> e }
+}

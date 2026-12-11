@@ -1,8 +1,15 @@
 //! Operating-system file I/O boundary for `zed/selfhost/stage1_driver/`: UTF-8 source reading via Zed's
-//! `port(Fs)` `readFile` and raw binary ELF64 `.o` emission via ISO C11/POSIX `libc` (`@foreign("c")`).
+//! `port(Fs)` (`readFile`), iterative multi-module sibling `.zed` closure loading via C11 `<stdio.h>`
+//! (`fopen`/`fgetc`/`fclose`), and raw binary ELF64 `.o` emission via ISO C11/POSIX `libc` (`@foreign("c")`).
 //!
-//! Isolated impure boundary (`grants`: `fs, foreign(c)`). Every allocated C buffer and file descriptor is
-//! deterministically released on both success and failure paths.
+//! Isolated impure boundary (`grants`: `fs, foreign(c)`). Every allocated C buffer, `FILE*`, and file
+//! descriptor is deterministically released on both success and failure paths.
+
+import stage1_driver.mod_topo.{extract_imports, join_dir_rel, split_path_dir_stem};
+
+import stage1_driver.parse_decl.{parse_stage1_module};
+
+import stage1_driver.types.{CompileErr};
 
 @foreign("c", "malloc")
 c_malloc: (n: i64) -> i64 | #lost;
@@ -22,6 +29,15 @@ c_write: (fd: i32, buf: i64, count: i64) -> i64 | #lost;
 @foreign("c", "close")
 c_close: (fd: i32) -> i32 | #lost;
 
+@foreign("c", "fopen")
+c_fopen: (path: i64, mode: i64) -> i64 | #lost;
+
+@foreign("c", "fgetc")
+c_fgetc: (fp: i64) -> i32 | #lost;
+
+@foreign("c", "fclose")
+c_fclose: (fp: i64) -> i32 | #lost;
+
 /// Reads a UTF-8 `.zed` source file at [path] using Zed's capability-gated `port(Fs)` (`readFile`).
 ///
 /// ## Params
@@ -37,6 +53,13 @@ read_source_file(path: Utf8String) -> Utf8String | #ioErr(Utf8String) = match re
   #timeout -> #ioErr("timed out reading: " ++ path),
   text -> text,
 };
+
+/// Loaded multi-module source closure from disk ready for pure `mod_graph` compilation.
+///
+/// ## Fields
+/// - [sources]: Map from dotted module name to UTF-8 `.zed` source text.
+/// - [entry_name]: Dotted module name of the requested entry file.
+struct DiskWorkspace { sources: Map(Utf8String, Utf8String), entry_name: Utf8String }
 
 /// Returns `true` iff [path] is non-empty and contains no interior NUL byte (`0`).
 local path_is_c_safe(path: Utf8String) -> bool {
@@ -54,12 +77,6 @@ local path_is_c_safe(path: Utf8String) -> bool {
 }
 
 /// Narrows an arbitrary `int` [x] into the C11 signed 64-bit integer range (`i64`).
-///
-/// ## Params
-/// - [x]: Candidate integer value.
-///
-/// ## Returns
-/// [x] narrowed to `i64`, or `0` if out of range.
 local clamp_i64(x: int) -> i64 = if x >= -9223372036854775807 && x <= 9223372036854775807 then x else 0;
 
 /// Allocates a NUL-terminated C string copy of [path] in heap memory (`0` on allocation failure).
@@ -68,7 +85,10 @@ local alloc_c_string(path: Utf8String) -> i64 {
   sz = clamp_i64(blen + 1);
   if sz <= 0 { 0 } else {
     ptr = c_malloc(sz) else #lost -> 0;
-    if ptr == 0 { 0 } else {
+    if ptr <= 0 { 0 } else if ptr > 9223372036854775807 - blen {
+      _ = c_free(ptr) else #lost -> ();
+      0
+    } else {
       st = loop i {
         initial .ok = true;
         while i < blen && ok;
@@ -97,7 +117,10 @@ local alloc_c_bytes(bytes: [int[0..=255]]) -> i64 {
   sz = clamp_i64(if n > 0 then n else 1);
   if sz <= 0 { 0 } else {
     ptr = c_malloc(sz) else #lost -> 0;
-    if ptr == 0 { 0 } else {
+    if ptr <= 0 { 0 } else if ptr > 9223372036854775807 - n {
+      _ = c_free(ptr) else #lost -> ();
+      0
+    } else {
       st = loop i {
         initial .ok = true;
         while i < n && ok;
@@ -116,22 +139,129 @@ local alloc_c_bytes(bytes: [int[0..=255]]) -> i64 {
   }
 }
 
-/// Writes all [len] bytes from C buffer [buf_ptr] into POSIX descriptor [fd], handling short writes.
-local write_all_fd(fd: i32, buf_ptr: i64, len: int) -> bool = loop {
-  initial off = 0;
-  initial .ok = true;
-  while off < len && ok;
-  src = clamp_i64(buf_ptr + off);
-  rem = clamp_i64(len - off);
-  nw = c_write(fd, src, rem) else #lost -> -1;
-  if nw <= 0 {
-    ok' = false;
-  } else {
-    off' = off + nw;
+/// Reads a UTF-8 `.zed` file at [path] via C11 `fopen`/`fgetc`/`fclose` for multi-module loop loading.
+local read_file_c_utf8(path: Utf8String) -> Utf8String | #ioErr(Utf8String) {
+  if !path_is_c_safe(path) { #ioErr("invalid input path") } else {
+    pbuf = alloc_c_string(path);
+    if pbuf == 0 { #ioErr("failed to allocate input path buffer") } else {
+      mbuf = alloc_c_string("rb");
+      if mbuf == 0 {
+        _ = c_free(pbuf) else #lost -> ();
+        #ioErr("failed to allocate fopen mode buffer")
+      } else {
+        fp = c_fopen(pbuf, mbuf) else #lost -> 0;
+        _ = c_free(mbuf) else #lost -> ();
+        _ = c_free(pbuf) else #lost -> ();
+        if fp == 0 { #ioErr("file not found: " ++ path) } else {
+          raw = loop {
+            initial .bs = Bytes();
+            initial done = false;
+            while !done;
+            ch = c_fgetc(fp) else #lost -> -1;
+            if ch >= 0 && ch <= 255 {
+              bs' = bs ++ Bytes(ch);
+            } else {
+              done' = true;
+            };
+          }.bs;
+          _ = c_fclose(fp) else #lost -> -1;
+          match str_from_bytes(raw) {
+            #badEncoding -> #ioErr("invalid UTF-8 in source file: " ++ path),
+            s -> s,
+          }
+        }
+      }
+    }
+  }
+}
+
+/// Enqueues unvisited imported modules from parsed [text] onto `(q_mods, q_paths)` purely.
+local enqueue_parsed_imports(
+  text: Utf8String,
+  base_dir: Utf8String,
+  srcs: Map(Utf8String, Utf8String),
+  q_mods: [Utf8String],
+  q_paths: [Utf8String],
+) -> ([Utf8String], [Utf8String], CompileErr | #none) = match parse_stage1_module(text) {
+  #err(e) -> (q_mods, q_paths, #err(e)),
+  (it, arena, decls) -> {
+    imps = extract_imports(arena, it, decls);
+    enq = loop k {
+      initial .qm = q_mods;
+      initial .qp = q_paths;
+      while k < imps.len;
+      step = match imps[k] {
+        #outOfBounds -> (qm, qp),
+        sp -> if !srcs.contains(sp.mod_name) {
+          (qm.push(sp.mod_name), qp.push(join_dir_rel(base_dir, sp.rel_path)))
+        } else { (qm, qp) },
+      };
+      (qm', qp') = step;
+    };
+    (enq.qm, enq.qp, #none)
+  },
+};
+
+/// Reads [entry_path] and iteratively loads all transitively imported sibling `.zed` files under the same
+/// base directory in `O(V + E)` without looping on cyclic imports (cycles are preserved for `#importCycle`
+/// rejection in `mod_topo.kahn_topo_sort`).
+///
+/// ## Params
+/// - [entry_path]: Filesystem path of the entry `.zed` module.
+///
+/// ## Returns
+/// [DiskWorkspace] on success, or `#ioErr` / [CompileErr] fail-closed.
+load_workspace_from_disk(entry_path: Utf8String) -> DiskWorkspace | #ioErr(Utf8String) | CompileErr {
+  (base_dir, entry_mod) = split_path_dir_stem(entry_path);
+  st = loop {
+    initial .q_mods: [Utf8String] = [entry_mod];
+    initial .q_paths: [Utf8String] = [entry_path];
+    initial .head = 0;
+    initial .srcs: Map(Utf8String, Utf8String) = Map();
+    initial .io_err: Utf8String = "";
+    initial .cmp_err: CompileErr | #none = #none;
+    while head < q_mods.len && io_err == "" && match cmp_err { #none -> true, _ -> false };
+    mname = q_mods[head] else #outOfBounds -> "";
+    fpath = q_paths[head] else #outOfBounds -> "";
+    head' = head + 1;
+    step = if srcs.contains(mname) { (q_mods, q_paths, srcs, io_err, cmp_err) } else {
+      match read_file_c_utf8(fpath) {
+        #ioErr(msg) -> (q_mods, q_paths, srcs, msg, cmp_err),
+        text -> {
+          srcs2 = srcs.set(mname, text);
+          (qm2, qp2, ce2) = enqueue_parsed_imports(text, base_dir, srcs2, q_mods, q_paths);
+          (qm2, qp2, srcs2, io_err, ce2)
+        },
+      }
+    };
+    (q_mods', q_paths', srcs', io_err', cmp_err') = step;
   };
-}.ok;
+  if st.io_err != "" { #ioErr(st.io_err) } else {
+    match st.cmp_err { #none -> DiskWorkspace(sources: st.srcs, entry_name: entry_mod), e -> e }
+  }
+}
+
+/// Writes all [len] bytes from C buffer [buf_ptr] into POSIX descriptor [fd], handling short writes.
+local write_all_fd(fd: i32, buf_ptr: i64, len: int) -> bool = if buf_ptr <= 0
+  || buf_ptr > 9223372036854775807 - len { false } else {
+  loop {
+    initial off = 0;
+    initial .ok = true;
+    while off < len && ok;
+    src = clamp_i64(buf_ptr + off);
+    rem = clamp_i64(len - off);
+    nw = c_write(fd, src, rem) else #lost -> -1;
+    if nw <= 0 {
+      ok' = false;
+    } else {
+      off' = off + nw;
+    };
+  }.ok
+};
 
 /// Writes raw binary bytes [bytes] (such as an ELF64 `.o` file) to [path] with mode `0644`.
+///
+/// Allocates both path and data buffers before invoking `creat` so memory failure never truncates [path].
 ///
 /// ## Params
 /// - [path]: Destination filesystem path.
@@ -143,13 +273,16 @@ write_binary_file(path: Utf8String, bytes: [int[0..=255]]) -> #ok | #ioErr(Utf8S
   if !path_is_c_safe(path) { #ioErr("invalid output path") } else {
     pbuf = alloc_c_string(path);
     if pbuf == 0 { #ioErr("failed to allocate output path buffer") } else {
-      fd = c_creat(pbuf, 420) else #lost -> -1;
-      _ = c_free(pbuf) else #lost -> ();
-      if fd < 0 { #ioErr("failed to create output file: " ++ path) } else {
-        dbuf = alloc_c_bytes(bytes);
-        if dbuf == 0 {
-          _ = c_close(fd) else #lost -> -1;
-          #ioErr("failed to allocate output data buffer")
+      dbuf = alloc_c_bytes(bytes);
+      if dbuf == 0 {
+        _ = c_free(pbuf) else #lost -> ();
+        #ioErr("failed to allocate output data buffer")
+      } else {
+        fd = c_creat(pbuf, 420) else #lost -> -1;
+        _ = c_free(pbuf) else #lost -> ();
+        if fd < 0 {
+          _ = c_free(dbuf) else #lost -> ();
+          #ioErr("failed to create output file: " ++ path)
         } else {
           wrote = write_all_fd(fd, dbuf, bytes.len);
           _ = c_free(dbuf) else #lost -> ();

@@ -1,61 +1,58 @@
-//! Pure end-to-end `stage1` compiler pipeline (`PortCaps = []`) bridging `zed/selfhost/syntax/` into
-//! `zed/backend/x64_full/{ir,pipeline,elf64}.zed` to emit verified Linux x86-64 ELF64 `.o` bytes.
+//! Pure end-to-end multi-module `stage1` compiler pipeline (`PortCaps = []`) bridging `zed/selfhost/syntax/`
+//! and `mod_graph` into `zed/backend/x64_full/{ir,pipeline,elf64}.zed` to emit verified Linux x86-64 ELF64
+//! `.o` bytes.
 //!
-//! Pure module (`PortCaps = []`). Exposes [compile_source_to_elf64_obj], [check_source],
-//! [bench_compile_source_elf_len], and [stage1_pure_self_check] with zero ambient host capabilities.
+//! Pure module (`PortCaps = []`). Exposes [compile_workspace_to_elf64_obj], [check_workspace],
+//! [compile_source_to_elf64_obj], [check_source], [bench_compile_source_elf_len],
+//! [bench_compile_workspace_elf_len], and [stage1_pure_self_check] with zero ambient host capabilities.
 
 import bytes_util.{gi};
 
-import elf64.{Elf64Input, compose_units, elf64_emit_object};
-
-import intern.interner.{StringInterner};
+import elf64.{ComposedText, Elf64Input, compose_units, elf64_emit_object};
 
 import ir.{IrFunc};
 
 import ir_validate.{ir_validate};
 
-import lower.{UnitImage};
+import lower.{RELOC_SYM_RODATA, UnitImage};
 
 import pipeline.{compile_and_verify_fn};
 
-import syntax.ast.{AstArena};
-
-import stage1_driver.check.{build_module_env};
-
 import stage1_driver.classify.{bench_o1_classify_probe};
 
-import stage1_driver.lower_expr.{lower_fn_to_ir};
+import stage1_driver.lower_expr.{lower_fn_to_ir_with_exts};
 
-import stage1_driver.parse_decl.{parse_stage1_module};
+import stage1_driver.lower_frames.{ExtPool, ext_pool_new};
 
-import stage1_driver.types.{
-  CheckSummary,
-  CompileErr,
-  FnSig,
-  ModuleEnv,
-  empty_fn_sig,
-  err_backend,
-  err_crypto,
-};
+import stage1_driver.mod_graph.{WorkspaceEnv, build_workspace_env};
 
-/// Lowers every function in [mod_env] to Low-ZIR `IrFunc` values in source order.
-local lower_all_fns(arena: AstArena, it: StringInterner, mod_env: ModuleEnv) -> [IrFunc] | CompileErr {
+import stage1_driver.types.{CheckSummary, CompileErr, FnSig, empty_fn_sig, err_backend, err_crypto};
+
+/// Lowers every function across all topologically ordered modules in [ws] to Low-ZIR `IrFunc` values,
+/// threading the lazy external runtime symbol table [ExtPool].
+local lower_workspace_fns(ws: WorkspaceEnv) -> ([IrFunc], ExtPool) | CompileErr {
   st = loop i {
     initial .irs: [IrFunc] = [];
+    initial .exts = ext_pool_new();
     initial .err: CompileErr | #none = #none;
-    while i < mod_env.fns.len && match err { #none -> true, _ -> false };
-    sig = mod_env.fns[i] else #outOfBounds -> empty_fn_sig();
-    r = lower_fn_to_ir(arena, it, mod_env, sig);
-    match r {
-      #err(e) -> {
-        err' = #err(e);
+    while i < ws.fns.len && match err { #none -> true, _ -> false };
+    sig = ws.fns[i] else #outOfBounds -> empty_fn_sig();
+    match ws.units[sig.unit_idx] {
+      #outOfBounds -> {
+        err' = err_backend("missing parsed unit for function `" ++ sig.name ++ "`");
       },
-      irf -> {
-        irs' = irs.push(irf);
+      unit -> match lower_fn_to_ir_with_exts(unit.arena, unit.it, unit.scope, sig, exts) {
+        #err(e) -> {
+          err' = #err(e);
+        },
+        (irf, ex2) -> {
+          irs' = irs.push(irf);
+          exts' = ex2;
+        },
       },
     };
   };
-  match st.err { #none -> st.irs, e -> e }
+  match st.err { #none -> (st.irs, st.exts), e -> e }
 }
 
 /// Compiles and independently verifies one lowered `IrFunc` via `x64_full`'s `compile_and_verify_fn`.
@@ -76,155 +73,192 @@ local compile_one_verified(irf: IrFunc, sig: FnSig) -> UnitImage | CompileErr = 
   cert -> cert.unit,
 };
 
-/// Narrows validated `0..=255` integer bytes into `[int[0..=255]]`.
-local to_u8_bytes(raw: [int]) -> [int[0..=255]] = loop i {
-  initial .out: [int[0..=255]] = [];
-  while i < raw.len;
-  b = gi(raw, i, 0);
-  clamped = if b >= 0 && b <= 255 then b else 0;
-  out' = out.push(clamped);
-}.out;
+/// Validates every byte in [raw] lies strictly in `0..=255` (fail-closed; never silently clamps).
+local to_u8_bytes_checked(raw: [int]) -> [int[0..=255]] | CompileErr {
+  st = loop i {
+    initial .out: [int[0..=255]] = [];
+    initial .ok = true;
+    while i < raw.len && ok;
+    b = gi(raw, i, -1);
+    if b >= 0 && b <= 255 {
+      out' = out.push(b);
+    } else {
+      ok' = false;
+    };
+  };
+  if st.ok then st.out else err_backend("emitted ELF64 byte out of 0..=255 range")
+}
 
-/// Compiles all lowered `IrFunc`s in [irs], composes them, and emits one relocatable ELF64 `.o`.
-local emit_units_elf64(mod_env: ModuleEnv, irs: [IrFunc]) -> [int[0..=255]] | CompileErr {
+/// Explicitly validates all composed relocation offsets and target symbol indices before ELF64 emission.
+local validate_composed_relocs(comp: ComposedText, total_global_syms: int) -> bool = loop i {
+  initial .ok = true;
+  while i < comp.reloc_offs.len && ok;
+  roff = gi(comp.reloc_offs, i, -1);
+  rsym = gi(comp.reloc_syms, i, -2);
+  sym_ok = rsym == RELOC_SYM_RODATA || rsym >= 0 && rsym < total_global_syms;
+  if roff < 0 || roff + 4 > comp.code.len || !sym_ok {
+    ok' = false;
+  };
+}.ok;
+
+/// Compiles all lowered `IrFunc`s in [irs], composes them, validates relocations, and emits one ELF64 `.o`.
+local emit_units_elf64(fns: [FnSig], irs: [IrFunc], exts: ExtPool) -> [int[0..=255]] | CompileErr {
   compiled = loop i {
     initial .units: [UnitImage] = [];
     initial .names: [Utf8String] = [];
     initial .err: CompileErr | #none = #none;
     while i < irs.len && match err { #none -> true, _ -> false };
-    sig = mod_env.fns[i] else #outOfBounds -> empty_fn_sig();
+    sig = fns[i] else #outOfBounds -> empty_fn_sig();
     match irs[i] {
       #outOfBounds -> {
         err' = err_backend("missing lowered IR function");
       },
-      irf -> {
-        cu = compile_one_verified(irf, sig);
-        match cu {
-          #err(e) -> {
-            err' = #err(e);
-          },
-          u -> {
-            units' = units.push(u);
-            names' = names.push(sig.export_name);
-          },
-        };
+      irf -> match compile_one_verified(irf, sig) {
+        #err(e) -> {
+          err' = #err(e);
+        },
+        u -> {
+          units' = units.push(u);
+          names' = names.push(sig.export_name);
+        },
       },
     };
   };
   match compiled.err {
     #none -> {
       comp = compose_units(compiled.units);
-      inp = Elf64Input(
-        code: comp.code,
-        rodata: [],
-        fn_offs: comp.fn_offs,
-        fn_lens: comp.fn_lens,
-        fn_names: compiled.names,
-        ext_names: [],
-        ro_sym_names: [],
-        ro_sym_offs: [],
-        ro_sym_lens: [],
-        reloc_offs: comp.reloc_offs,
-        reloc_kinds: comp.reloc_kinds,
-        reloc_syms: comp.reloc_syms,
-        reloc_addends: comp.reloc_addends,
-      );
-      match elf64_emit_object(inp) {
-        #elfError -> err_backend("elf64_emit_object rejected composed object"),
-        elf -> to_u8_bytes(elf),
+      total_g = compiled.names.len + exts.names.len;
+      if !validate_composed_relocs(comp, total_g) {
+        err_backend("invalid composed relocation offset or symbol index")
+      } else {
+        inp = Elf64Input(
+          code: comp.code,
+          rodata: [],
+          fn_offs: comp.fn_offs,
+          fn_lens: comp.fn_lens,
+          fn_names: compiled.names,
+          ext_names: exts.names,
+          ro_sym_names: [],
+          ro_sym_offs: [],
+          ro_sym_lens: [],
+          reloc_offs: comp.reloc_offs,
+          reloc_kinds: comp.reloc_kinds,
+          reloc_syms: comp.reloc_syms,
+          reloc_addends: comp.reloc_addends,
+        );
+        match elf64_emit_object(inp) {
+          #elfError -> err_backend("elf64_emit_object rejected composed object"),
+          elf -> to_u8_bytes_checked(elf),
+        }
       }
     },
     e -> e,
   }
 }
 
-/// Compiles UTF-8 Zed source [src] end-to-end through `syntax.lexer`, real `AstArena` parsing, semantic
-/// checks, iterative AST-to-Low-ZIR lowering, `x64_full` regalloc/codegen/`mop_verify`, and
+/// Compiles a multi-module workspace [sources] starting from [entry_name] through topological sort, cycle
+/// checking (`#importCycle`), type checking, iterative lowering, `x64_full` `verify_machine_code`, and
 /// `elf64_emit_object`.
+///
+/// ## Params
+/// - [sources]: Map from dotted module name to UTF-8 `.zed` source text.
+/// - [entry_name]: Dotted name of the entry compilation unit.
+///
+/// ## Returns
+/// Linkable Linux x86-64 ELF64 `.o` bytes (`[int[0..=255]]`) or fail-closed [CompileErr].
+compile_workspace_to_elf64_obj(sources: Map(Utf8String, Utf8String), entry_name: Utf8String) -> [int[0..=255]]
+  | CompileErr = match build_workspace_env(sources, entry_name) {
+  #err(e) -> #err(e),
+  ws -> match lower_workspace_fns(ws) {
+    #err(e) -> #err(e),
+    (irs, exts) -> emit_units_elf64(ws.fns, irs, exts),
+  },
+};
+
+/// Parses, topologically orders, typechecks, lowers, and validates Low-ZIR (`ir_validate`) for every module
+/// reachable from [entry_name] in [sources].
+///
+/// ## Params
+/// - [sources]: Map from dotted module name to UTF-8 `.zed` source text.
+/// - [entry_name]: Dotted name of the entry compilation unit.
+///
+/// ## Returns
+/// Populated [CheckSummary] or fail-closed [CompileErr].
+check_workspace(sources: Map(Utf8String, Utf8String), entry_name: Utf8String) -> CheckSummary
+  | CompileErr = match build_workspace_env(sources, entry_name) {
+  #err(e) -> #err(e),
+  ws -> match lower_workspace_fns(ws) {
+    #err(e) -> #err(e),
+    (irs, _exts) -> {
+      val_st = loop i {
+        initial .blks = 0;
+        initial .insts = 0;
+        initial .cs = 0;
+        initial .err: CompileErr | #none = #none;
+        while i < irs.len && match err { #none -> true, _ -> false };
+        sig = ws.fns[i] else #outOfBounds -> empty_fn_sig();
+        step = match irs[i] {
+          #outOfBounds -> (blks, insts, cs, err),
+          irf -> match ir_validate(irf) {
+            #invalidIr -> (blks, insts, cs, err_backend("invalid Low-ZIR in `" ++ sig.name ++ "`")),
+            #cryptoViolation -> (
+              blks,
+              insts,
+              cs,
+              err_crypto("@cryptosafe violation in `" ++ sig.name ++ "`"),
+            ),
+            _taint -> (
+              blks + irf.num_blocks,
+              insts + irf.ops.len,
+              cs + (if sig.is_cryptosafe then 1 else 0),
+              err,
+            ),
+          },
+        };
+        (blks', insts', cs', err') = step;
+      };
+      match val_st.err {
+        #none -> CheckSummary(
+          fn_count: ws.fns.len,
+          struct_count: ws.structs.len,
+          const_count: ws.total_consts,
+          total_blocks: val_st.blks,
+          total_insts: val_st.insts,
+          cryptosafe_count: val_st.cs,
+          has_main: ws.entry_has_main,
+        ),
+        e -> e,
+      }
+    },
+  },
+};
+
+/// Compiles a single UTF-8 Zed source module [src] end-to-end into verified Linux x86-64 ELF64 `.o` bytes.
 ///
 /// ## Params
 /// - [src]: UTF-8 Zed source text (`DotAssign`).
 ///
 /// ## Returns
 /// Linkable Linux x86-64 ELF64 `.o` bytes (`[int[0..=255]]`) or fail-closed [CompileErr].
-compile_source_to_elf64_obj(src: Utf8String) -> [int[0..=255]] | CompileErr = match parse_stage1_module(src) {
-  #err(e) -> #err(e),
-  (it, arena, top_decls) -> match build_module_env(arena, it, top_decls) {
-    #err(e) -> #err(e),
-    mod_env -> match lower_all_fns(arena, it, mod_env) {
-      #err(e) -> #err(e),
-      irs -> emit_units_elf64(mod_env, irs),
-    },
-  },
-};
+compile_source_to_elf64_obj(src: Utf8String) -> [int[0..=255]] | CompileErr = compile_workspace_to_elf64_obj(
+  Map().set("__main", src),
+  "__main",
+);
 
-/// Parses, semantically checks, lowers, and validates Low-ZIR (`ir_validate`) for every function in [src].
+/// Parses, semantically checks, lowers, and validates Low-ZIR (`ir_validate`) for a single module [src].
 ///
 /// ## Params
 /// - [src]: UTF-8 Zed source text (`DotAssign`).
 ///
 /// ## Returns
 /// Populated [CheckSummary] or fail-closed [CompileErr].
-check_source(src: Utf8String) -> CheckSummary | CompileErr = match parse_stage1_module(src) {
-  #err(e) -> #err(e),
-  (it, arena, top_decls) -> match build_module_env(arena, it, top_decls) {
-    #err(e) -> #err(e),
-    mod_env -> match lower_all_fns(arena, it, mod_env) {
-      #err(e) -> #err(e),
-      irs -> {
-        val_st = loop i {
-          initial .blks = 0;
-          initial .insts = 0;
-          initial .cs = 0;
-          initial .err: CompileErr | #none = #none;
-          while i < irs.len && match err { #none -> true, _ -> false };
-          sig = mod_env.fns[i] else #outOfBounds -> empty_fn_sig();
-          step = match irs[i] {
-            #outOfBounds -> (blks, insts, cs, err),
-            irf -> match ir_validate(irf) {
-              #invalidIr -> (blks, insts, cs, err_backend("invalid Low-ZIR in `" ++ sig.name ++ "`")),
-              #cryptoViolation -> (
-                blks,
-                insts,
-                cs,
-                err_crypto("@cryptosafe violation in `" ++ sig.name ++ "`"),
-              ),
-              _taint -> (
-                blks + irf.num_blocks,
-                insts + irf.ops.len,
-                cs + (if sig.is_cryptosafe then 1 else 0),
-                err,
-              ),
-            },
-          };
-          (blks', insts', cs', err') = step;
-        };
-        match val_st.err {
-          #none -> CheckSummary(
-            fn_count: mod_env.fns.len,
-            struct_count: mod_env.structs.len,
-            const_count: mod_env.consts.len,
-            total_blocks: val_st.blks,
-            total_insts: val_st.insts,
-            cryptosafe_count: val_st.cs,
-            has_main: mod_env.fn_by_name.contains("main"),
-          ),
-          e -> e,
-        }
-      },
-    },
-  },
-};
+check_source(src: Utf8String) -> CheckSummary | CompileErr = check_workspace(
+  Map().set("__main", src),
+  "__main",
+);
 
-/// Pure benchmark helper compiling [src] into an ELF64 `.o` and returning its byte length (or negative on
-/// error).
-///
-/// ## Params
-/// - [src]: UTF-8 Zed source text.
-///
-/// ## Returns
-/// Emitted ELF64 `.o` byte length (`> 0`), or negative error code on failure.
-bench_compile_source_elf_len(src: Utf8String) -> int = match compile_source_to_elf64_obj(src) {
+/// Maps a [CompileErr] to a distinct negative integer status code for pure benchmark wrappers.
+local err_to_neg_code(err: CompileErr) -> int = match err {
   #err(d) -> match d.kind {
     #parse -> -1,
     #check -> -2,
@@ -232,7 +266,36 @@ bench_compile_source_elf_len(src: Utf8String) -> int = match compile_source_to_e
     #backend -> -4,
     #crypto -> -5,
     #format -> -6,
+    #importCycle -> -7,
   },
+};
+
+/// Pure benchmark helper compiling single module [src] into an ELF64 `.o` and returning its byte length.
+///
+/// ## Params
+/// - [src]: UTF-8 Zed source text.
+///
+/// ## Returns
+/// Emitted ELF64 `.o` byte length (`> 0`), or negative error code on failure.
+bench_compile_source_elf_len(src: Utf8String) -> int = match compile_source_to_elf64_obj(src) {
+  #err(d) -> err_to_neg_code(#err(d)),
+  elf -> elf.len,
+};
+
+/// Pure benchmark helper compiling a pre-built multi-module workspace [sources] from [entry_name] into an
+/// ELF64 `.o` and returning its byte length (zero setup noise inside measured closure).
+///
+/// ## Params
+/// - [sources]: Pre-built map from dotted module name to UTF-8 `.zed` source.
+/// - [entry_name]: Entry module name.
+///
+/// ## Returns
+/// Emitted ELF64 `.o` byte length (`> 0`), or negative error code on failure.
+bench_compile_workspace_elf_len(
+  sources: Map(Utf8String, Utf8String),
+  entry_name: Utf8String,
+) -> int = match compile_workspace_to_elf64_obj(sources, entry_name) {
+  #err(d) -> err_to_neg_code(#err(d)),
   elf -> elf.len,
 };
 

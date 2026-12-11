@@ -1,0 +1,262 @@
+//! Unary, binary arithmetic (with Euclidean `div`/`mod` & compile-time zero-divisor rejection), comparison,
+//! and short-circuit / `@cryptosafe` logical operator step handlers for `zed/selfhost/stage1_driver/`.
+//!
+//! Pure module (`PortCaps = []`). Contains zero recursion and zero higher-order callbacks.
+
+import inst.{CC_E, CC_NE};
+
+import ir.{IR_AND, IR_CMP, IR_NEG, IR_OR, TY_I64};
+
+import syntax.ast.expr_ops.{BinOp};
+
+import syntax.ast.ids.{ExprId};
+
+import stage1_driver.ir_build.{
+  irb_block_param,
+  irb_const_i64,
+  irb_emit,
+  irb_emit_br_placeholder,
+  irb_emit_jmp_placeholder,
+  irb_open_block,
+  irb_patch_br_else,
+  irb_patch_jmp_phi,
+};
+
+import stage1_driver.lower_frames.{LowerFrame, LowerRo, LowerVal, Machine};
+
+import stage1_driver.lower_pat.{emit_euc_div, emit_euc_mod};
+
+import stage1_driver.lower_util.{
+  bin_op_to_arith_ir,
+  bin_op_to_cmp_cc,
+  expect_bool_vreg,
+  expect_int_vreg,
+  lower_val_type,
+  pop_val,
+};
+
+import stage1_driver.s1_types.{s1_is_bool_compat, s1_is_int_compat, s1_type_is_tagged};
+
+import stage1_driver.types.{CompileErr, err_check, err_lower};
+
+/// Schedules RHS of `&&`/`||` (branchless under `@cryptosafe`, short-circuit CFG otherwise).
+local step_log_lhs(
+  ro: LowerRo,
+  m: Machine,
+  vl: int,
+  rhs: ExprId,
+  is_and: bool,
+) -> Machine = if ro.is_cryptosafe {
+  m with { frames = m.frames.push(#logCt(is_and, vl)).push(#eval(rhs, false)) }
+} else if is_and {
+  rhs_blk = m.st.b.block_start.len;
+  (b1, br_idx) = irb_emit_br_placeholder(m.st.b, vl, rhs_blk);
+  (b2, _rb) = irb_open_block(b1);
+  m with {
+    st = m.st with { b = b2 },
+    frames = m.frames.push(#logJoin(true, br_idx, -1, 0)).push(#eval(rhs, false)),
+  }
+} else {
+  t_blk = m.st.b.block_start.len;
+  (b1, br_idx) = irb_emit_br_placeholder(m.st.b, vl, t_blk);
+  (b2, _tb) = irb_open_block(b1);
+  (b3, ot) = irb_const_i64(b2, 1);
+  (b4, j_true) = irb_emit_jmp_placeholder(b3);
+  e_blk = b4.block_start.len;
+  b5 = irb_patch_br_else(b4, br_idx, e_blk);
+  (b6, _eb) = irb_open_block(b5);
+  m with {
+    st = m.st with { b = b6 },
+    frames = m.frames.push(#logJoin(false, br_idx, j_true, ot)).push(#eval(rhs, false)),
+  }
+};
+
+/// Steps logical `&&`/`||` completion frames (`#logCt`, `#logJoin`).
+local step_log_done(m: Machine, frame: LowerFrame) -> Machine | CompileErr = match frame {
+  #logCt(is_and, vl) -> match pop_val(m) {
+    #err(e) -> #err(e),
+    (vs, rv) -> match expect_bool_vreg(rv, "logical rhs") {
+      #err(e) -> #err(e),
+      vr -> {
+        (b0, z) = irb_const_i64(m.st.b, 0);
+        (b1, bl) = irb_emit(b0, IR_CMP, TY_I64, vl, z, CC_NE, 0, 0);
+        (b2, br) = irb_emit(b1, IR_CMP, TY_I64, vr, z, CC_NE, 0, 0);
+        (b3, out) = irb_emit(b2, if is_and then IR_AND else IR_OR, TY_I64, bl, br, 0, 0, 0);
+        m with { st = m.st with { b = b3 }, vals = vs.push(#val(out, #bool)) }
+      },
+    },
+  },
+  #logJoin(is_and, br_idx, j_short, v_short) -> match pop_val(m) {
+    #err(e) -> #err(e),
+    (vs, rv) -> match expect_bool_vreg(rv, "logical rhs") {
+      #err(e) -> #err(e),
+      vr -> {
+        (b0, z) = irb_const_i64(m.st.b, 0);
+        (b1, bn) = irb_emit(b0, IR_CMP, TY_I64, vr, z, CC_NE, 0, 0);
+        (b2, j_rhs) = irb_emit_jmp_placeholder(b1);
+        (b3, j_other, v_other) = if is_and {
+          eb = b2.block_start.len;
+          bx = irb_patch_br_else(b2, br_idx, eb);
+          (by, _fb) = irb_open_block(bx);
+          (bz, zf) = irb_const_i64(by, 0);
+          (bw, jf) = irb_emit_jmp_placeholder(bz);
+          (bw, jf, zf)
+        } else { (b2, j_short, v_short) };
+        (bj0, jblk) = irb_open_block(b3);
+        (bj1, pv) = irb_block_param(bj0);
+        bj2 = irb_patch_jmp_phi(bj1, j_rhs, jblk, [pv], [bn]);
+        bj3 = irb_patch_jmp_phi(bj2, j_other, jblk, [pv], [v_other]);
+        m with { st = m.st with { b = bj3 }, vals = vs.push(#val(pv, #bool)) }
+      },
+    },
+  },
+  _ -> err_lower("internal logical dispatch error"),
+};
+
+/// Completes binary integer arithmetic `#binOp` with Euclidean `div`/`mod` and constant zero rejection.
+local step_bin_arith(
+  m: Machine,
+  vs: [LowerVal],
+  op: BinOp,
+  ar: int,
+  lhs_lv: LowerVal,
+  rv: LowerVal,
+) -> Machine | CompileErr = match expect_int_vreg(lhs_lv, "arithmetic lhs") {
+  #err(e) -> #err(e),
+  vl -> match expect_int_vreg(rv, "arithmetic rhs") {
+    #err(e) -> #err(e),
+    vr -> {
+      is_div = match op { #div -> true, #intDiv -> true, _ -> false };
+      is_mod = match op { #mod -> true, _ -> false };
+      c_rhs = m.st.consts.get(vr) else #notFound -> 1;
+      rhs_is_c = m.st.consts.contains(vr);
+      if is_div && rhs_is_c && c_rhs == 0 {
+        err_check("division by zero: divisor is statically zero")
+      } else if is_mod && rhs_is_c && c_rhs <= 0 {
+        err_check("division by zero: modulus must be strictly positive")
+      } else if is_div {
+        (b1, out) = emit_euc_div(m.st.b, vl, vr);
+        m with { st = m.st with { b = b1 }, vals = vs.push(#val(out, #int)) }
+      } else if is_mod {
+        (b1, out) = emit_euc_mod(m.st.b, vl, vr);
+        m with { st = m.st with { b = b1 }, vals = vs.push(#val(out, #int)) }
+      } else {
+        (b1, out) = irb_emit(m.st.b, ar, TY_I64, vl, vr, 0, 0, 0);
+        c2 = if m.st.consts.contains(vl) && rhs_is_c {
+          cl = m.st.consts.get(vl) else #notFound -> 0;
+          fv = match op { #add -> cl + c_rhs, #sub -> cl - c_rhs, #mul -> cl * c_rhs, _ -> 0 };
+          m.st.consts.set(out, fv)
+        } else { m.st.consts };
+        m with { st = m.st with { b = b1, consts = c2 }, vals = vs.push(#val(out, #int)) }
+      }
+    },
+  },
+};
+
+/// Completes binary comparison `#binOp` (`==`, `!=`, `<`, `<=`, `>`, `>=`) with strict type checking.
+local step_bin_cmp(m: Machine, vs: [LowerVal], op: BinOp, cc: int, lhs_lv: LowerVal, rv: LowerVal) -> Machine
+  | CompileErr {
+  is_eq = match op { #eq -> true, #ne -> true, _ -> false };
+  lt = lower_val_type(lhs_lv);
+  rt = lower_val_type(rv);
+  if is_eq && s1_type_is_tagged(lt) && s1_type_is_tagged(rt) {
+    match lhs_lv {
+      #tagged(tl, _pl, _) -> match rv {
+        #tagged(tr, _pr, _) -> {
+          (b1, out) = irb_emit(m.st.b, IR_CMP, TY_I64, tl, tr, cc, 0, 0);
+          m with { st = m.st with { b = b1 }, vals = vs.push(#val(out, #bool)) }
+        },
+        _ -> err_check("type mismatch in equality comparison"),
+      },
+      _ -> err_check("type mismatch in equality comparison"),
+    }
+  } else if is_eq && s1_is_bool_compat(lt) && s1_is_bool_compat(rt) && !s1_is_int_compat(lt) {
+    match expect_bool_vreg(lhs_lv, "bool eq lhs") {
+      #err(e) -> #err(e),
+      vl -> match expect_bool_vreg(rv, "bool eq rhs") {
+        #err(e) -> #err(e),
+        vr -> {
+          (b1, out) = irb_emit(m.st.b, IR_CMP, TY_I64, vl, vr, cc, 0, 0);
+          m with { st = m.st with { b = b1 }, vals = vs.push(#val(out, #bool)) }
+        },
+      },
+    }
+  } else {
+    match expect_int_vreg(lhs_lv, "comparison lhs") {
+      #err(e) -> #err(e),
+      vl -> match expect_int_vreg(rv, "comparison rhs") {
+        #err(e) -> #err(e),
+        vr -> {
+          (b1, out) = irb_emit(m.st.b, IR_CMP, TY_I64, vl, vr, cc, 0, 0);
+          m with { st = m.st with { b = b1 }, vals = vs.push(#val(out, #bool)) }
+        },
+      },
+    }
+  }
+}
+
+/// Steps unary and binary operator completion frames (`#unary`, `#binRhs`, `#binOp`, `#logCt`, `#logJoin`).
+///
+/// ## Params
+/// - [ro]: Read-only [LowerRo].
+/// - [m]: Active [Machine].
+/// - [frame]: Popped operator [LowerFrame].
+///
+/// ## Returns
+/// Updated [Machine] or fail-closed [CompileErr].
+step_ops(ro: LowerRo, m: Machine, frame: LowerFrame) -> Machine | CompileErr = match frame {
+  #unary(op) -> match pop_val(m) {
+    #err(e) -> #err(e),
+    (vs, lv) -> match op {
+      #neg -> match expect_int_vreg(lv, "unary `-`") {
+        #err(e) -> #err(e),
+        v -> {
+          (b1, out) = irb_emit(m.st.b, IR_NEG, TY_I64, v, 0, 0, 0, 0);
+          c2 = if m.st.consts.contains(v) then m.st.consts.set(
+            out,
+            0 - (m.st.consts.get(v) else #notFound -> 0),
+          ) else m.st.consts;
+          m with { st = m.st with { b = b1, consts = c2 }, vals = vs.push(#val(out, #int)) }
+        },
+      },
+      #not -> match expect_bool_vreg(lv, "unary `!`") {
+        #err(e) -> #err(e),
+        v -> {
+          (b1, z) = irb_const_i64(m.st.b, 0);
+          (b2, out) = irb_emit(b1, IR_CMP, TY_I64, v, z, CC_E, 0, 0);
+          m with { st = m.st with { b = b2 }, vals = vs.push(#val(out, #bool)) }
+        },
+      },
+    },
+  },
+  #binRhs(op, rhs) -> match pop_val(m) {
+    #err(e) -> #err(e),
+    (vs, lv) -> match op {
+      #and -> match expect_bool_vreg(lv, "logical `&&` lhs") {
+        #err(e) -> #err(e),
+        vl -> step_log_lhs(ro, m with { vals = vs }, vl, rhs, true),
+      },
+      #or -> match expect_bool_vreg(lv, "logical `||` lhs") {
+        #err(e) -> #err(e),
+        vl -> step_log_lhs(ro, m with { vals = vs }, vl, rhs, false),
+      },
+      _ -> m with { vals = vs, frames = m.frames.push(#binOp(op, lv)).push(#eval(rhs, false)) },
+    },
+  },
+  #binOp(op, lhs_lv) -> match pop_val(m) {
+    #err(e) -> #err(e),
+    (vs, rv) -> {
+      ar = bin_op_to_arith_ir(op);
+      cc = bin_op_to_cmp_cc(op);
+      if ar >= 0 then step_bin_arith(m, vs, op, ar, lhs_lv, rv) else if cc >= 0 then step_bin_cmp(
+        m,
+        vs,
+        op,
+        cc,
+        lhs_lv,
+        rv,
+      ) else err_lower("unsupported binary operator in stage1")
+    },
+  },
+  _ -> step_log_done(m, frame),
+};

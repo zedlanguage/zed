@@ -1,0 +1,328 @@
+//! Strictly iterative pattern parser (`_`, names, literals, tagged atoms `#some(v)`, or-patterns `(p1 | p2)`,
+//! and tuple patterns) and `match` / `else #atom -> fallback` parser step handlers for
+//! `zed/selfhost/stage1_driver/`.
+//!
+//! Pure module (`PortCaps = []`). Contains zero recursion and zero higher-order callbacks.
+
+import intern.interner.{SymId};
+
+import span.types.{Span};
+
+import syntax.ast.{arena_alloc_pat};
+
+import syntax.ast.expr.{ExprElse, ExprMatch};
+
+import syntax.ast.expr_ops.{ElseArm, MatchArm};
+
+import syntax.ast.ids.{ExprId, PatId};
+
+import syntax.ast.ty_pat.{Pat, PatAtom, PatInt};
+
+import syntax.token.{tok_describe};
+
+import stage1_driver.parse_core.{FastP, fp_bump, fp_cur, fp_intern_span, fp_is_word, fp_merge, fp_span};
+
+import stage1_driver.parse_frames.{PFrame, PMach, emit_expr, pop_expr};
+
+import stage1_driver.types.{CompileErr, err_parse};
+
+/// Worklist frame for strictly iterative pattern parsing (`O(1)` native stack).
+local type PatFrame = #patStart | #patAtomArg(SymId, Span, [PatId]) | #patParen(Span, [PatId], bool);
+
+/// Iterative pattern parser machine.
+local struct PatMach { p: FastP, frames: [PatFrame], pats: [PatId] }
+
+/// Pops the top `PatId` from [pm].
+local pop_pat(pm: PatMach) -> ([PatId], PatId) | CompileErr = match pm.pats.pop() {
+  #empty -> err_parse("internal pattern stack underflow"),
+  pair -> pair,
+};
+
+/// Allocates pattern [node] at [sp] and pushes its `PatId` onto `pm.pats`.
+local emit_pat(pm: PatMach, node: Pat, sp: Span) -> PatMach {
+  (a2, pid) = arena_alloc_pat(pm.p.arena, node, sp);
+  pm with { p = pm.p with { arena = a2 }, pats = pm.pats.push(pid) }
+}
+
+/// Steps `#patStart` primary pattern dispatch.
+local step_pat_start(pm: PatMach) -> PatMach | CompileErr {
+  p = pm.p;
+  sp = fp_span(p);
+  match fp_cur(p) {
+    #underscore -> emit_pat(pm with { p = fp_bump(p) }, #wild, sp),
+    #ident(sym) -> emit_pat(pm with { p = fp_bump(p) }, #name(sym), sp),
+    #kw(#true) -> emit_pat(pm with { p = fp_bump(p) }, #bool(true), sp),
+    #kw(#false) -> emit_pat(pm with { p = fp_bump(p) }, #bool(false), sp),
+    #intLit -> {
+      (p1, sym) = fp_intern_span(p, sp);
+      emit_pat(pm with { p = fp_bump(p1) }, #int(PatInt(neg: false, text: sym)), sp)
+    },
+    #minus -> {
+      p1 = fp_bump(p);
+      match fp_cur(p1) {
+        #intLit -> {
+          sp1 = fp_span(p1);
+          (p2, sym) = fp_intern_span(p1, sp1);
+          emit_pat(pm with { p = fp_bump(p2) }, #int(PatInt(neg: true, text: sym)), fp_merge(sp, sp1))
+        },
+        k -> err_parse("expected integer after `-` in pattern, found `" ++ tok_describe(k) ++ "`"),
+      }
+    },
+    #atom(sym) -> {
+      p1 = fp_bump(p);
+      match fp_cur(p1) {
+        #lParen -> {
+          p2 = fp_bump(p1);
+          match fp_cur(p2) {
+            #rParen -> emit_pat(
+              pm with { p = fp_bump(p2) },
+              #atom(PatAtom(name: sym, fields: [], ordered: [])),
+              fp_merge(sp, fp_span(p2)),
+            ),
+            _ -> pm with { p = p2, frames = pm.frames.push(#patAtomArg(sym, sp, [])).push(#patStart) },
+          }
+        },
+        _ -> emit_pat(pm with { p = p1 }, #atom(PatAtom(name: sym, fields: [], ordered: [])), sp),
+      }
+    },
+    #lParen -> {
+      p1 = fp_bump(p);
+      pm with { p = p1, frames = pm.frames.push(#patParen(sp, [], false)).push(#patStart) }
+    },
+    k -> err_parse("unexpected token `" ++ tok_describe(k) ++ "` in pattern"),
+  }
+}
+
+/// Steps one popped [PatFrame] on [pm].
+local step_pat_mach(pm: PatMach, frame: PatFrame) -> PatMach | CompileErr = match frame {
+  #patStart -> step_pat_start(pm),
+  #patAtomArg(sym, sp, acc) -> match pop_pat(pm) {
+    #err(e) -> #err(e),
+    (ps, sub) -> {
+      acc2 = acc.push(sub);
+      match fp_cur(pm.p) {
+        #comma -> {
+          p1 = fp_bump(pm.p);
+          match fp_cur(p1) {
+            #rParen -> emit_pat(
+              pm with { p = fp_bump(p1), pats = ps },
+              #atom(PatAtom(name: sym, fields: [], ordered: acc2)),
+              fp_merge(sp, fp_span(p1)),
+            ),
+            _ -> pm with {
+              p = p1,
+              pats = ps,
+              frames = pm.frames.push(#patAtomArg(sym, sp, acc2)).push(#patStart),
+            },
+          }
+        },
+        #rParen -> emit_pat(
+          pm with { p = fp_bump(pm.p), pats = ps },
+          #atom(PatAtom(name: sym, fields: [], ordered: acc2)),
+          fp_merge(sp, fp_span(pm.p)),
+        ),
+        k -> err_parse("expected `,` or `)` in atom pattern, found `" ++ tok_describe(k) ++ "`"),
+      }
+    },
+  },
+  #patParen(sp, acc, is_or) -> match pop_pat(pm) {
+    #err(e) -> #err(e),
+    (ps, sub) -> {
+      acc2 = acc.push(sub);
+      match fp_cur(pm.p) {
+        #pipe -> {
+          if !is_or && acc2.len > 1 { err_parse("cannot mix `,` and `|` in pattern") } else {
+            pm with {
+              p = fp_bump(pm.p),
+              pats = ps,
+              frames = pm.frames.push(#patParen(sp, acc2, true)).push(#patStart),
+            }
+          }
+        },
+        #comma -> {
+          if is_or { err_parse("cannot mix `|` and `,` in pattern") } else {
+            p1 = fp_bump(pm.p);
+            match fp_cur(p1) {
+              #rParen -> emit_pat(
+                pm with { p = fp_bump(p1), pats = ps },
+                #tuple(acc2),
+                fp_merge(sp, fp_span(p1)),
+              ),
+              _ -> pm with {
+                p = p1,
+                pats = ps,
+                frames = pm.frames.push(#patParen(sp, acc2, false)).push(#patStart),
+              },
+            }
+          }
+        },
+        #rParen -> if is_or {
+          emit_pat(pm with { p = fp_bump(pm.p), pats = ps }, #or(acc2), fp_merge(sp, fp_span(pm.p)))
+        } else if acc2.len == 1 { pm with { p = fp_bump(pm.p), pats = ps.push(sub) } } else {
+          emit_pat(pm with { p = fp_bump(pm.p), pats = ps }, #tuple(acc2), fp_merge(sp, fp_span(pm.p)))
+        },
+        k -> err_parse("expected `|`, `,`, or `)` in pattern, found `" ++ tok_describe(k) ++ "`"),
+      }
+    },
+  },
+};
+
+/// Iteratively parses one surface Zed pattern starting at `p.pos` with `O(1)` stack depth.
+///
+/// ## Params
+/// - [p]: Active [FastP].
+///
+/// ## Returns
+/// Pair `(updated_parser, PatId)` or fail-closed [CompileErr].
+fp_parse_pat(p: FastP) -> (FastP, PatId) | CompileErr {
+  run = loop {
+    initial .pm = PatMach(p:, frames: [#patStart], pats: []);
+    initial .err: CompileErr | #none = #none;
+    while pm.frames.len > 0 && match err { #none -> true, _ -> false };
+    popped = pm.frames.pop();
+    (rest, fr) = match popped { #empty -> ([], #patStart), pair -> pair };
+    step = step_pat_mach(pm with { frames = rest }, fr);
+    match step {
+      #err(e) -> {
+        err' = #err(e);
+      },
+      pm2 -> {
+        pm' = pm2;
+      },
+    };
+  };
+  match run.err {
+    #none -> match run.pm.pats.pop() {
+      #empty -> err_parse("missing parsed pattern result"),
+      (_r, pid) -> (run.pm.p, pid),
+    },
+    e -> e,
+  }
+}
+
+/// Steps `#matchArmNext` inside `match scrut { pat [where g] -> body, ... }`.
+local step_match_arm_next(m: PMach, sp: Span, scrut: ExprId, arms: [MatchArm]) -> PMach
+  | CompileErr = match fp_cur(m.p) {
+  #rBrace -> emit_expr(
+    m with { p = fp_bump(m.p) },
+    #match(ExprMatch(scrutinee: scrut, arms:)),
+    fp_merge(sp, fp_span(m.p)),
+  ),
+  #eof -> err_parse("unclosed `{` in `match` expression"),
+  _ -> {
+    asp = fp_span(m.p);
+    match fp_parse_pat(m.p) {
+      #err(e) -> #err(e),
+      (p1, pid) -> if fp_is_word(p1, "where") {
+        m with {
+          p = fp_bump(p1),
+          frames = m.frames.push(#matchArmGuard(sp, scrut, arms, pid, asp)).push(#expr(0, true)),
+        }
+      } else {
+        match fp_cur(p1) {
+          #arrow -> m with {
+            p = fp_bump(p1),
+            frames = m.frames.push(#matchArmBody(sp, scrut, arms, pid, #none, asp)).push(#expr(0, false)),
+          },
+          k -> err_parse("expected `->` or `where` after match pattern, found `" ++ tok_describe(k) ++ "`"),
+        }
+      },
+    }
+  },
+};
+
+/// Steps `#elseArmBody(sp, base, arms, pid, asp)` after parsing one `else #atom -> body` fallback.
+local step_else_arm_body(m: PMach, sp: Span, base: ExprId, arms: [ElseArm], pid: PatId, asp: Span) -> PMach
+  | CompileErr = match pop_expr(m) {
+  #err(e) -> #err(e),
+  (es, body) -> {
+    arm = ElseArm(pat: pid, body:, span: fp_merge(asp, fp_span(m.p)));
+    arms2 = arms.push(arm);
+    match fp_cur(m.p) {
+      #kw(#else) -> {
+        p1 = fp_bump(m.p);
+        match fp_cur(p1) {
+          #atom(_) -> match fp_parse_pat(p1) {
+            #err(e) -> #err(e),
+            (p2, pid2) -> match fp_cur(p2) {
+              #arrow -> m with {
+                p = fp_bump(p2),
+                exprs = es,
+                frames = m.frames
+                  .push(#elseArmBody(sp, base, arms2, pid2, fp_span(m.p)))
+                  .push(#expr(1, false)),
+              },
+              k -> err_parse("expected `->` after `else` atom pattern, found `" ++ tok_describe(k) ++ "`"),
+            },
+          },
+          _ -> emit_expr(
+            m with { exprs = es },
+            #else(ExprElse(expr: base, arms: arms2)),
+            fp_merge(sp, fp_span(m.p)),
+          ),
+        }
+      },
+      _ -> emit_expr(
+        m with { exprs = es },
+        #else(ExprElse(expr: base, arms: arms2)),
+        fp_merge(sp, fp_span(m.p)),
+      ),
+    }
+  },
+};
+
+/// Steps `match` and `else #atom -> fallback` parser frames.
+///
+/// ## Params
+/// - [m]: Active [PMach].
+/// - [frame]: Popped match/else [PFrame].
+///
+/// ## Returns
+/// Updated [PMach] or fail-closed [CompileErr].
+step_match_else_frames(m: PMach, frame: PFrame) -> PMach | CompileErr = match frame {
+  #matchScrut(sp) -> match pop_expr(m) {
+    #err(e) -> #err(e),
+    (es, scrut) -> match fp_cur(m.p) {
+      #lBrace -> m with {
+        p = fp_bump(m.p),
+        exprs = es,
+        frames = m.frames.push(#matchArmNext(sp, scrut, [])),
+      },
+      k -> err_parse("expected `{` after `match` scrutinee, found `" ++ tok_describe(k) ++ "`"),
+    },
+  },
+  #matchArmNext(sp, scrut, arms) -> step_match_arm_next(m, sp, scrut, arms),
+  #matchArmGuard(sp, scrut, arms, pid, asp) -> match pop_expr(m) {
+    #err(e) -> #err(e),
+    (es, g_eid) -> match fp_cur(m.p) {
+      #arrow -> m with {
+        p = fp_bump(m.p),
+        exprs = es,
+        frames = m.frames.push(#matchArmBody(sp, scrut, arms, pid, g_eid, asp)).push(#expr(0, false)),
+      },
+      k -> err_parse("expected `->` after `where` guard, found `" ++ tok_describe(k) ++ "`"),
+    },
+  },
+  #matchArmBody(sp, scrut, arms, pid, guard, asp) -> match pop_expr(m) {
+    #err(e) -> #err(e),
+    (es, body) -> {
+      arm = MatchArm(pat: pid, guard:, body:, span: fp_merge(asp, fp_span(m.p)));
+      arms2 = arms.push(arm);
+      match fp_cur(m.p) {
+        #comma -> m with {
+          p = fp_bump(m.p),
+          exprs = es,
+          frames = m.frames.push(#matchArmNext(sp, scrut, arms2)),
+        },
+        #rBrace -> emit_expr(
+          m with { p = fp_bump(m.p), exprs = es },
+          #match(ExprMatch(scrutinee: scrut, arms: arms2)),
+          fp_merge(sp, fp_span(m.p)),
+        ),
+        k -> err_parse("expected `,` or `}` after match arm, found `" ++ tok_describe(k) ++ "`"),
+      }
+    },
+  },
+  #elseArmBody(sp, base, arms, pid, asp) -> step_else_arm_body(m, sp, base, arms, pid, asp),
+  _ -> err_parse("internal parser match/else dispatch error"),
+};

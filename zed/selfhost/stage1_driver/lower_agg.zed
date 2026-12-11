@@ -1,14 +1,15 @@
-//! Strictly non-recursive leaf helpers for scalarized structs, records, tuples, field access, and
-//! direct/tail/bitwise call emission in `zed/selfhost/stage1_driver/`.
+//! Strictly non-recursive helpers for scalarized structs, heap-backed `[int]` arrays, `.push` method calls,
+//! `.len` / field access, and bounds-checked array & tuple indexing in `zed/selfhost/stage1_driver/`.
 //!
-//! Pure module (`PortCaps = []`). Contains zero recursion and zero higher-order callbacks; invoked by the
-//! iterative worklist machine in `lower_expr.zed`.
+//! Pure module (`PortCaps = []`). Contains zero recursion and zero higher-order callbacks.
 
 import bytes_util.{gi};
 
+import inst.{CC_GE, CC_L};
+
 import intern.interner.{SymId, interner_resolve_or_empty};
 
-import ir.{IR_AND, IR_CALL, IR_OR, IR_SAR, IR_SHL, IR_TAIL_CALL, IR_XOR, TY_I64};
+import ir.{IR_ADD, IR_AND, IR_CALL, IR_CMP, IR_SHL, TY_I64};
 
 import syntax.ast.{arena_expr};
 
@@ -16,39 +17,74 @@ import syntax.ast.expr_ops.{CallArg};
 
 import syntax.ast.ids.{ExprId};
 
-import stage1_driver.ir_build.{irb_close_block, irb_emit, irb_push_call_args};
-
-import stage1_driver.lower_frames.{AggVal, LowerRo, LowerSt, LowerVal};
-
-import stage1_driver.lower_util.{is_pure_bitwise_builtin};
-
-import stage1_driver.types.{
-  CompileErr,
-  StructLayout,
-  empty_fn_sig,
-  empty_struct_layout,
-  err_check,
-  err_lower,
-  parse_int_lit,
+import stage1_driver.ir_build.{
+  irb_block_param,
+  irb_const_i64,
+  irb_emit,
+  irb_emit_br_placeholder,
+  irb_emit_jmp_placeholder,
+  irb_load_i64,
+  irb_open_block,
+  irb_patch_br_else,
+  irb_patch_jmp_phi,
+  irb_push_call_args,
+  irb_store_i64,
 };
 
-/// Finishes a struct constructor call `StructName(...)` from evaluated argument vregs [vals].
+import stage1_driver.lower_frames.{AggVal, LowerRo, LowerSt, LowerVal, ext_pool_intern};
+
+import stage1_driver.lower_util.{expect_int_vreg, expect_scalar_vreg, lower_val_type};
+
+import stage1_driver.s1_types.{S1Type, atom_tag_id, s1_assignable, s1_type_describe};
+
+import stage1_driver.types.{CompileErr, StructLayout, err_check, err_lower, parse_int_lit};
+
+/// Builds a fresh [AggVal] for struct [sl] from ordered scalar vregs [slots].
+///
+/// ## Params
+/// - [sl]: Resolved [StructLayout].
+/// - [slots]: Scalar vregs parallel to `sl.fields`.
+///
+/// ## Returns
+/// Populated scalarized [AggVal].
+make_struct_agg(sl: StructLayout, slots: [int]) -> AggVal {
+  built = loop k {
+    initial .fm: Map(Utf8String, int) = Map();
+    initial .ft: Map(Utf8String, S1Type) = Map();
+    while k < sl.fields.len;
+    fnm = sl.fields[k] else #outOfBounds -> "";
+    fty = sl.field_types[k] else #outOfBounds -> #int;
+    fm' = fm.set(fnm, gi(slots, k, 0));
+    ft' = ft.set(fnm, fty);
+  };
+  AggVal(
+    fields: built.fm,
+    field_types: built.ft,
+    slot_names: sl.fields,
+    slots:,
+    slot_types: sl.field_types,
+    ty: #struct(sl.name),
+  )
+}
+
+/// Finishes a struct constructor call `StructName(...)`, validating field names, duplicates, and types.
 ///
 /// ## Params
 /// - [ro]: Read-only [LowerRo].
 /// - [sl]: Resolved [StructLayout].
-/// - [args]: Parsed call arguments.
-/// - [vals]: Evaluated scalar vreg IDs matching [args].
+/// - [args]: Parsed `CallArg`s.
+/// - [vals]: Evaluated [LowerVal]s parallel to [args].
 ///
 /// ## Returns
 /// Scalarized `#agg(...)` or fail-closed [CompileErr].
-finish_struct_ctor(ro: LowerRo, sl: StructLayout, args: [CallArg], vals: [int]) -> LowerVal | CompileErr {
+finish_struct_ctor(ro: LowerRo, sl: StructLayout, args: [CallArg], vals: [LowerVal]) -> LowerVal
+  | CompileErr {
   if args.len != sl.fields.len { err_check("wrong field count constructing `" ++ sl.name ++ "`") } else {
     built = loop k {
       initial .fm: Map(Utf8String, int) = Map();
       initial .err: CompileErr | #none = #none;
       while k < args.len && match err { #none -> true, _ -> false };
-      v = gi(vals, k, 0);
+      lv = vals[k] else #outOfBounds -> #void;
       fname = match args[k] {
         #outOfBounds -> "",
         a -> match a.label {
@@ -56,10 +92,36 @@ finish_struct_ctor(ro: LowerRo, sl: StructLayout, args: [CallArg], vals: [int]) 
           lsym -> interner_resolve_or_empty(ro.it, lsym),
         },
       };
-      if !sl.field_index.contains(fname) {
-        err' = err_check("unknown field `" ++ fname ++ "` on struct `" ++ sl.name ++ "`");
-      } else {
-        fm' = fm.set(fname, v);
+      match sl.field_index.get(fname) {
+        #notFound -> {
+          err' = err_check("unknown field `" ++ fname ++ "` on struct `" ++ sl.name ++ "`");
+        },
+        fpos -> if fm.contains(fname) {
+          err' = err_check("duplicate field `" ++ fname ++ "` constructing `" ++ sl.name ++ "`");
+        } else {
+          want_ft = sl.field_types[fpos] else #outOfBounds -> #int;
+          got_ft = lower_val_type(lv);
+          if !s1_assignable(got_ft, want_ft) {
+            err' = err_check(
+              "type mismatch for field `"
+                ++ fname
+                ++ "`: expected `"
+                ++ s1_type_describe(want_ft)
+                ++ "`, got `"
+                ++ s1_type_describe(got_ft)
+                ++ "`",
+            );
+          } else {
+            match expect_scalar_vreg(lv, "struct field `" ++ fname ++ "`") {
+              #err(e) -> {
+                err' = #err(e);
+              },
+              v -> {
+                fm' = fm.set(fname, v);
+              },
+            };
+          };
+        },
       };
     };
     match built.err {
@@ -70,97 +132,167 @@ finish_struct_ctor(ro: LowerRo, sl: StructLayout, args: [CallArg], vals: [int]) 
           fnm = sl.fields[k] else #outOfBounds -> "";
           out' = out.push(built.fm.get(fnm) else #notFound -> 0);
         }.out;
-        #agg(AggVal(fields: built.fm, slots: ordered))
+        #agg(make_struct_agg(sl, ordered))
       },
       e -> e,
     }
   }
 }
 
-/// Completes a direct function call, tail call (`IR_TAIL_CALL`), bitwise builtin, or struct constructor once
-/// all argument vregs [avs] have been evaluated.
+/// Allocates and initializes a heap-backed `[int]` array literal `[e0, e1, ...]` via `zed_s1_alloc`.
 ///
 /// ## Params
 /// - [ro]: Read-only [LowerRo].
 /// - [st]: Active [LowerSt].
-/// - [cname]: Surface callee name.
-/// - [args]: Original `CallArg` list (for struct field labels).
-/// - [avs]: Evaluated scalar argument vregs.
-/// - [in_tail]: `true` when in strict function tail-return position.
+/// - [vals]: Evaluated element [LowerVal]s.
 ///
 /// ## Returns
-/// Pair `(updated_st, call_result_val)` or fail-closed [CompileErr].
-finish_call_emit(ro: LowerRo, st: LowerSt, cname: Utf8String, args: [CallArg], avs: [int], in_tail: bool) -> (
-  LowerSt,
-  LowerVal,
-)
-  | CompileErr = if is_pure_bitwise_builtin(cname) {
-  if avs.len != 2 { err_check("bitwise builtin `" ++ cname ++ "` expects 2 arguments") } else {
-    op = if cname == "bitAnd" then IR_AND else if cname == "bitOr" then IR_OR else if cname
-      == "bitXor" then IR_XOR else if cname == "shl" then IR_SHL else IR_SAR;
-    (b1, out) = irb_emit(st.b, op, TY_I64, gi(avs, 0, 0), gi(avs, 1, 0), 0, 0, 0);
-    (st with { b = b1 }, #val(out))
-  }
-} else {
-  match ro.mod_env.struct_by_name.get(cname) {
-    #notFound -> match ro.mod_env.fn_by_name.get(cname) {
-      #notFound -> err_check("unresolved function `" ++ cname ++ "`"),
-      fidx -> {
-        sig = ro.mod_env.fns[fidx] else #outOfBounds -> empty_fn_sig();
-        if avs.len != sig.arity { err_check("wrong arity calling `" ++ cname ++ "`") } else {
-          (b1, astart, alen) = irb_push_call_args(st.b, avs);
-          if in_tail && !ro.is_cryptosafe && alen <= 6 {
-            (b2, _tid) = irb_emit(b1, IR_TAIL_CALL, TY_I64, fidx, astart, alen, 0, 0);
-            (st with { b = irb_close_block(b2), terminated = true }, #term)
-          } else {
-            (b2, cid) = irb_emit(b1, IR_CALL, TY_I64, fidx, astart, alen, 0, 0);
-            (st with { b = b2 }, #val(cid))
-          }
-        }
+/// Pair `(updated_st, #arr(ptr, #int, len))` or fail-closed [CompileErr].
+finish_array_lit(ro: LowerRo, st: LowerSt, vals: [LowerVal]) -> (LowerSt, LowerVal) | CompileErr {
+  n = vals.len;
+  (ex2, alloc_sym) = ext_pool_intern(st.exts, ro.mod_env.fns.len, "zed_s1_alloc");
+  (b1, nw) = irb_const_i64(st.b, n + 1);
+  (b2, astart, alen) = irb_push_call_args(b1, [nw]);
+  (b3, ptr) = irb_emit(b2, IR_CALL, TY_I64, alloc_sym, astart, alen, 0, 0);
+  (b4, lv_n) = irb_const_i64(b3, n);
+  b5 = irb_store_i64(b4, ptr, lv_n, 0);
+  fill = loop k {
+    initial .b = b5;
+    initial .err: CompileErr | #none = #none;
+    while k < n && match err { #none -> true, _ -> false };
+    match expect_int_vreg(vals[k] else #outOfBounds -> #void, "array literal element") {
+      #err(e) -> {
+        err' = #err(e);
       },
-    },
-    sidx -> {
-      sl = ro.mod_env.structs[sidx] else #outOfBounds -> empty_struct_layout();
-      match finish_struct_ctor(ro, sl, args, avs) { #err(e) -> #err(e), av -> (st, av) }
-    },
-  }
-};
+      ev -> {
+        b' = irb_store_i64(b, ptr, ev, (k + 1) * 8);
+      },
+    };
+  };
+  match fill.err { #none -> (st with { b = fill.b, exts = ex2 }, #arr(ptr, #int, n)), e -> e }
+}
 
-/// Projects named field [field_sym] from scalarized aggregate [lv].
+/// Lowers supported array method calls (`xs.push(v)`).
 ///
 /// ## Params
 /// - [ro]: Read-only [LowerRo].
+/// - [st]: Active [LowerSt].
+/// - [recv]: Evaluated receiver [LowerVal].
+/// - [method]: Method name.
+/// - [avs]: Evaluated argument [LowerVal]s.
+///
+/// ## Returns
+/// Pair `(updated_st, method_result)` or fail-closed [CompileErr].
+finish_method_call(ro: LowerRo, st: LowerSt, recv: LowerVal, method: Utf8String, avs: [LowerVal]) -> (
+  LowerSt,
+  LowerVal,
+)
+  | CompileErr = match recv {
+  #arr(ptr, ety, _slen) -> if method == "push" {
+    if avs.len != 1 { err_check("`push` expects 1 argument") } else {
+      match expect_int_vreg(avs[0] else #outOfBounds -> #void, "`push` value") {
+        #err(e) -> #err(e),
+        vv -> {
+          (ex2, push_sym) = ext_pool_intern(st.exts, ro.mod_env.fns.len, "zed_s1_arr_push");
+          (b1, astart, alen) = irb_push_call_args(st.b, [ptr, vv]);
+          (b2, nptr) = irb_emit(b1, IR_CALL, TY_I64, push_sym, astart, alen, 0, 0);
+          (st with { b = b2, exts = ex2 }, #arr(nptr, ety, -1))
+        },
+      }
+    }
+  } else { err_check("unknown array method `" ++ method ++ "`") },
+  _ -> err_lower("method call `" ++ method ++ "` requires array receiver in stage1"),
+};
+
+/// Projects named field [field_sym] from scalarized aggregate [lv] or `.len` from `[int]` array.
+///
+/// ## Params
+/// - [ro]: Read-only [LowerRo].
+/// - [st]: Active [LowerSt].
 /// - [lv]: Evaluated receiver [LowerVal].
 /// - [field_sym]: Field name `SymId`.
 ///
 /// ## Returns
-/// `#val(field_vreg)` or fail-closed [CompileErr].
-finish_field_access(ro: LowerRo, lv: LowerVal, field_sym: SymId) -> LowerVal | CompileErr = match lv {
-  #agg(ag) -> {
-    fnm = interner_resolve_or_empty(ro.it, field_sym);
-    match ag.fields.get(fnm) { #notFound -> err_check("unknown field `" ++ fnm ++ "`"), v -> #val(v) }
-  },
-  _ -> err_lower("field access requires struct, record, or loop result"),
-};
+/// Pair `(updated_st, projected_val)` or fail-closed [CompileErr].
+finish_field_access(ro: LowerRo, st: LowerSt, lv: LowerVal, field_sym: SymId) -> (LowerSt, LowerVal)
+  | CompileErr {
+  fnm = interner_resolve_or_empty(ro.it, field_sym);
+  match lv {
+    #agg(ag) -> match ag.fields.get(fnm) {
+      #notFound -> err_check("unknown field `" ++ fnm ++ "`"),
+      v -> (st, #val(v, ag.field_types.get(fnm) else #notFound -> #int)),
+    },
+    #arr(ptr, _ety, _slen) -> if fnm == "len" {
+      (b1, len_v) = irb_load_i64(st.b, ptr, 0);
+      (st with { b = b1 }, #val(len_v, #int))
+    } else { err_check("unknown array property `" ++ fnm ++ "`") },
+    _ -> err_check("field access `" ++ fnm ++ "` requires struct, record, loop result, or array"),
+  }
+}
 
-/// Projects constant integer slot [index_eid] from scalarized tuple [lv].
+/// Lowers tuple constant indexing (`pair[0]`) and runtime bounds-checked `[int]` array indexing (`xs[i]`).
 ///
 /// ## Params
 /// - [ro]: Read-only [LowerRo].
-/// - [lv]: Evaluated tuple receiver [LowerVal].
-/// - [index_eid]: Constant integer index expression handle.
+/// - [st]: Active [LowerSt].
+/// - [recv]: Evaluated receiver [LowerVal].
+/// - [idx_val]: Evaluated index [LowerVal].
+/// - [index_eid]: Original index expression handle (for constant tuple index lookup).
 ///
 /// ## Returns
-/// `#val(slot_vreg)` or fail-closed [CompileErr].
-finish_tuple_index(ro: LowerRo, lv: LowerVal, index_eid: ExprId) -> LowerVal | CompileErr = match lv {
+/// Pair `(updated_st, indexed_val)` or fail-closed [CompileErr].
+finish_index_access(ro: LowerRo, st: LowerSt, recv: LowerVal, idx_val: LowerVal, index_eid: ExprId) -> (
+  LowerSt,
+  LowerVal,
+)
+  | CompileErr = match recv {
   #agg(ag) -> match arena_expr(ro.arena, index_eid) {
     #int(sym) -> match parse_int_lit(interner_resolve_or_empty(ro.it, sym)) {
       #badInt -> err_lower("invalid tuple index literal"),
       idx -> if idx < 0 || idx >= ag.slots.len { err_check("tuple index out of bounds") } else {
-        #val(gi(ag.slots, idx, 0))
+        (st, #val(gi(ag.slots, idx, 0), ag.slot_types[idx] else #outOfBounds -> #int))
       },
     },
     _ -> err_lower("stage1 tuple index must be an integer literal"),
   },
-  _ -> err_lower("indexing requires tuple value in stage1"),
+  #arr(ptr, ety, slen) -> match expect_int_vreg(idx_val, "array index") {
+    #err(e) -> #err(e),
+    iv -> {
+      static_hit = if slen >= 0 then (st.consts.get(iv) else #notFound -> -999999) else -999999;
+      if slen >= 0 && static_hit >= 0 && static_hit < slen {
+        (b1, ev) = irb_load_i64(st.b, ptr, (static_hit + 1) * 8);
+        (st with { b = b1 }, #val(ev, ety))
+      } else {
+        (b0, len_v) = irb_load_i64(st.b, ptr, 0);
+        (b1, z) = irb_const_i64(b0, 0);
+        (b2, ge0) = irb_emit(b1, IR_CMP, TY_I64, iv, z, CC_GE, 0, 0);
+        (b3, ltl) = irb_emit(b2, IR_CMP, TY_I64, iv, len_v, CC_L, 0, 0);
+        (b4, inb) = irb_emit(b3, IR_AND, TY_I64, ge0, ltl, 0, 0, 0);
+        ok_blk = b4.block_start.len;
+        (b5, br_idx) = irb_emit_br_placeholder(b4, inb, ok_blk);
+        (b6, _ob) = irb_open_block(b5);
+        (b7, one) = irb_const_i64(b6, 1);
+        (b8, i1) = irb_emit(b7, IR_ADD, TY_I64, iv, one, 0, 0, 0);
+        (b9, sh3) = irb_const_i64(b8, 3);
+        (b10, boff) = irb_emit(b9, IR_SHL, TY_I64, i1, sh3, 0, 0, 0);
+        (b11, addr) = irb_emit(b10, IR_ADD, TY_I64, ptr, boff, 0, 0, 0);
+        (b12, elem_v) = irb_load_i64(b11, addr, 0);
+        (b13, tag_ok) = irb_const_i64(b12, 0);
+        (b14, j_ok) = irb_emit_jmp_placeholder(b13);
+        oob_blk = b14.block_start.len;
+        b15 = irb_patch_br_else(b14, br_idx, oob_blk);
+        (b16, _oob) = irb_open_block(b15);
+        (b17, tag_oob) = irb_const_i64(b16, atom_tag_id("outOfBounds"));
+        (b18, pay_oob) = irb_const_i64(b17, 0);
+        (b19, j_oob) = irb_emit_jmp_placeholder(b18);
+        (b20, jblk) = irb_open_block(b19);
+        (b21, p_tag) = irb_block_param(b20);
+        (b22, p_pay) = irb_block_param(b21);
+        b23 = irb_patch_jmp_phi(b22, j_ok, jblk, [p_tag, p_pay], [tag_ok, elem_v]);
+        b24 = irb_patch_jmp_phi(b23, j_oob, jblk, [p_tag, p_pay], [tag_oob, pay_oob]);
+        (st with { b = b24 }, #tagged(p_tag, p_pay, #union([ety, #atom("outOfBounds")])))
+      }
+    },
+  },
+  _ -> err_check("indexing requires tuple or array receiver in stage1"),
 };

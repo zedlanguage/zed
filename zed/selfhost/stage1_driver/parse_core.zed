@@ -1,7 +1,9 @@
-//! Linear token cursor and `O(1)`-depth lookahead helpers over real `syntax.lexer` tokens populating
-//! `syntax.ast.AstArena` (`zed/selfhost/stage1_driver/`).
+//! Linear token cursor with `O(N)` precomputed bracket-jump table and `O(1)`-per-group lookahead helpers over
+//! real `syntax.lexer` tokens populating `syntax.ast.AstArena` (`zed/selfhost/stage1_driver/`).
 //!
 //! Pure module (`PortCaps = []`). Contains zero recursion and zero higher-order function pointers.
+
+import bytes_util.{fill_ints, gi, si};
 
 import intern.interner.{StringInterner, SymId, interner_intern, interner_resolve_or_empty};
 
@@ -20,10 +22,45 @@ import syntax.token.{Token, TokenKind};
 /// ## Fields
 /// - [source]: Raw UTF-8 source text for slicing numeric/string lexemes.
 /// - [tokens]: Complete token stream ending in `#eof`.
+/// - [jump]: Precomputed `O(N)` bracket-match table (`jump[open_pos] = close_pos`, else `-1`).
 /// - [pos]: Current token cursor index (`0 <= pos < tokens.len`).
 /// - [arena]: Flat owning `AstArena` under construction.
 /// - [it]: Symbol interner shared with `syntax.lexer`.
-struct FastP { source: Utf8String, tokens: [Token], pos: int, arena: AstArena, it: StringInterner }
+struct FastP {
+  source: Utf8String,
+  tokens: [Token],
+  jump: [int],
+  pos: int,
+  arena: AstArena,
+  it: StringInterner,
+}
+
+/// Precomputes the matching-delimiter jump table for [tokens] in a single strictly linear `O(N)` pass.
+///
+/// ## Params
+/// - [tokens]: Lexed token slice.
+///
+/// ## Returns
+/// Integer vector `jump` of length `tokens.len` where `jump[open] = close` (or `-1` if unmatched).
+fp_build_jump_table(tokens: [Token]) -> [int] {
+  n = tokens.len;
+  loop i {
+    initial .jmp = fill_ints(n, -1);
+    initial .stk: [int] = [];
+    while i < n;
+    k = (tokens[i] else #outOfBounds -> Token(kind: #eof, span: span_synthetic())).kind;
+    step = match k {
+      #lParen -> (jmp, stk.push(i)),
+      #lBracket -> (jmp, stk.push(i)),
+      #lBrace -> (jmp, stk.push(i)),
+      #rParen -> match stk.pop() { #empty -> (jmp, stk), (rest, open_i) -> (si(jmp, open_i, i), rest) },
+      #rBracket -> match stk.pop() { #empty -> (jmp, stk), (rest, open_i) -> (si(jmp, open_i, i), rest) },
+      #rBrace -> match stk.pop() { #empty -> (jmp, stk), (rest, open_i) -> (si(jmp, open_i, i), rest) },
+      _ -> (jmp, stk),
+    };
+    (jmp', stk') = step;
+  }.jmp
+}
 
 /// Returns the token at offset `p.pos + off`, or `#eof` when out of bounds.
 ///
@@ -102,7 +139,7 @@ fp_intern_span(p: FastP, sp: Span) -> (FastP, SymId) {
 ///
 /// ## Params
 /// - [p]: Active [FastP].
-/// - [word]: Expected identifier text (e.g. `"then"`).
+/// - [word]: Expected identifier text (e.g. `"then"`, `"where"`).
 ///
 /// ## Returns
 /// `true` iff current token spells [word].
@@ -137,40 +174,24 @@ fp_tok_binop(k: TokenKind) -> (BinOp, int) | #none = match k {
   _ -> #none,
 };
 
-/// Finds the matching closing delimiter index for an opening `(`, `[`, or `{` at [open_pos].
+/// Looks up the precomputed matching closing delimiter index for `(`, `[`, or `{` at [open_pos] in `O(1)`.
 ///
 /// ## Params
-/// - [tokens]: Token stream.
+/// - [p]: Active [FastP] carrying `jump`.
 /// - [open_pos]: Index of opening delimiter.
 ///
 /// ## Returns
 /// Matching closing delimiter index, or `-1` if unclosed.
-fp_find_close(tokens: [Token], open_pos: int) -> int = loop {
-  initial i = open_pos;
-  initial depth = 0;
-  initial .found = -1;
-  while i < tokens.len && found < 0;
-  k = (tokens[i] else #outOfBounds -> Token(kind: #eof, span: span_synthetic())).kind;
-  delta = match k {
-    #lParen -> 1,
-    #lBracket -> 1,
-    #lBrace -> 1,
-    #rParen -> -1,
-    #rBracket -> -1,
-    #rBrace -> -1,
-    _ -> 0,
-  };
-  nd = depth + delta;
-  if nd == 0 && delta < 0 {
-    found' = i;
-  } else {
-    depth' = nd;
-    i' = i + 1;
-  };
-}.found;
+fp_find_close(p: FastP, open_pos: int) -> int = gi(p.jump, open_pos, -1);
+
+/// Advances [j] past one balanced delimiter group in `O(1)` using `p.jump`, or by `+1` otherwise.
+local fp_step_flat(p: FastP, j: int) -> int {
+  cl = gi(p.jump, j, -1);
+  if cl > j then cl + 1 else j + 1
+}
 
 /// Classifies whether `{ ... }` at `p.pos` is a statement/expression block (`true`) or a record literal
-/// (`false`).
+/// (`false`), skipping nested delimiters in `O(1)` via `p.jump`.
 ///
 /// ## Params
 /// - [p]: Active [FastP] positioned at `#lBrace`.
@@ -178,7 +199,7 @@ fp_find_close(tokens: [Token], open_pos: int) -> int = loop {
 /// ## Returns
 /// `true` when `{ ... }` should parse as a block, `false` for a record literal `{ x: 1, y: }`.
 fp_looks_like_block(p: FastP) -> bool {
-  close = fp_find_close(p.tokens, p.pos);
+  close = fp_find_close(p, p.pos);
   if close < 0 || close == p.pos + 1 { true } else {
     k1 = fp_tok_at(p, 1).kind;
     k2 = fp_tok_at(p, 2).kind;
@@ -187,28 +208,17 @@ fp_looks_like_block(p: FastP) -> bool {
         #colon -> {
           loop {
             initial j = p.pos + 3;
-            initial d = 0;
             initial .saw_eq = false;
             initial done = false;
             while j < close && !done;
             tk = (p.tokens[j] else #outOfBounds -> Token(kind: #eof, span: span_synthetic())).kind;
-            delta = match tk {
-              #lParen -> 1,
-              #lBracket -> 1,
-              #lBrace -> 1,
-              #rParen -> -1,
-              #rBracket -> -1,
-              #rBrace -> -1,
-              _ -> 0,
-            };
-            if d == 0 && match tk { #eq -> true, #semi -> true, _ -> false } {
+            if match tk { #eq -> true, #semi -> true, _ -> false } {
               saw_eq' = true;
               done' = true;
-            } else if d == 0 && match tk { #comma -> true, _ -> false } {
+            } else if match tk { #comma -> true, _ -> false } {
               done' = true;
             } else {
-              d' = d + delta;
-              j' = j + 1;
+              j' = fp_step_flat(p, j);
             };
           }.saw_eq
             == false
@@ -221,8 +231,8 @@ fp_looks_like_block(p: FastP) -> bool {
   }
 }
 
-/// Returns `true` iff the statement starting at `p.pos` is a binding (`[.]x [: T] =`, `([.]a, [.]b) =`,
-/// `a, b =`, or `_ =`).
+/// Returns `true` iff the statement starting at `p.pos` is a binding (`[.]x [: T] =`, `[.] (a, b) =`,
+/// `a, b =`, or `_ =`), skipping nested delimiters in `O(1)` via `p.jump`.
 ///
 /// ## Params
 /// - [p]: Active [FastP] at statement start inside a block.
@@ -233,7 +243,7 @@ fp_looks_like_bind(p: FastP) -> bool = match fp_cur(p) {
   #dot -> true,
   #underscore -> match fp_tok_at(p, 1).kind { #eq -> true, #comma -> true, _ -> false },
   #lParen -> {
-    cl = fp_find_close(p.tokens, p.pos);
+    cl = fp_find_close(p, p.pos);
     if cl < 0 { false } else {
       nxt = (p.tokens[cl + 1] else #outOfBounds -> Token(kind: #eof, span: span_synthetic())).kind;
       match nxt { #eq -> true, #colon -> true, _ -> false }
@@ -244,28 +254,17 @@ fp_looks_like_bind(p: FastP) -> bool = match fp_cur(p) {
     #comma -> true,
     #colon -> loop {
       initial j = p.pos + 2;
-      initial d = 0;
       initial .hit = false;
       initial done = false;
       while j < p.tokens.len && !done;
       tk = (p.tokens[j] else #outOfBounds -> Token(kind: #eof, span: span_synthetic())).kind;
-      delta = match tk {
-        #lParen -> 1,
-        #lBracket -> 1,
-        #lBrace -> 1,
-        #rParen -> -1,
-        #rBracket -> -1,
-        #rBrace -> -1,
-        _ -> 0,
-      };
-      if d == 0 && match tk { #eq -> true, _ -> false } {
+      if match tk { #eq -> true, _ -> false } {
         hit' = true;
         done' = true;
-      } else if d == 0 && match tk { #semi -> true, #rBrace -> true, #eof -> true, _ -> false } {
+      } else if match tk { #semi -> true, #rBrace -> true, #eof -> true, _ -> false } {
         done' = true;
       } else {
-        d' = d + delta;
-        j' = j + 1;
+        j' = fp_step_flat(p, j);
       };
     }.hit,
     _ -> false,

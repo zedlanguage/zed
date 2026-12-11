@@ -1,10 +1,11 @@
 //! Pinned hardware-PMU `1x -> 8x` dual-metric scaling benchmarks (`RetiredInstructions` and
-//! `CountingAllocator`) and fail-closed negative controls for the real Pure-Zed `stage1` compiler
-//! driver (`zed/selfhost/stage1_driver/`, bridging `zed/selfhost/` -> `zed/backend/x64_full/`).
+//! `CountingAllocator`) and fail-closed negative controls for the upgraded multi-module Pure-Zed `stage1`
+//! compiler driver (`zed/selfhost/stage1_driver/`, bridging `zed/selfhost/` -> `zed/backend/x64_full/`).
 
 #![forbid(unsafe_code)]
 
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt::Write as _;
 use std::fs;
@@ -108,11 +109,17 @@ impl CompiledStage1Jit {
             &entry,
             r#"
 import stage1_driver.classify.{bench_o1_classify_probe};
-import stage1_driver.compiler.{bench_compile_source_elf_len};
+import stage1_driver.compiler.{bench_compile_source_elf_len, bench_compile_workspace_elf_len};
 
 run_compile_elf(src: Utf8String) -> int = bench_compile_source_elf_len(src);
+run_compile_ws(srcs: Map(Utf8String, Utf8String), entry_name: Utf8String) -> int = bench_compile_workspace_elf_len(
+  srcs,
+  entry_name,
+);
 run_o1_classify(k: int) -> int = bench_o1_classify_probe(k);
-main() -> int = run_compile_elf("f0(x: int) -> int = x + 1;\n") + run_o1_classify(7);
+main() -> int = run_compile_elf("f0(x: int) -> int = x + 1;\n")
+  + run_compile_ws(Map().set("m0", "main() -> int = 1;\n"), "m0")
+  + run_o1_classify(7);
 "#,
         )?;
         let pkg_cfg = PackageConfig {
@@ -154,10 +161,9 @@ main() -> int = run_compile_elf("f0(x: int) -> int = x + 1;\n") + run_o1_classif
     }
 }
 
-/// Builds a synthetic valid `DotAssign` `.zed` program with exactly `n` real functions (arithmetic,
-/// `if`/`else`, `while` loop, and helper calls) strictly outside measured benchmark closures.
+/// Builds a synthetic valid `DotAssign` `.zed` program with `n` functions strictly outside measured closures.
 fn synth_n_fn_zed_source(n: usize) -> String {
-    let mut out = String::with_capacity(n * 192);
+    let mut out = String::with_capacity(n * 224);
     for i in 0..n {
         let _ = writeln!(
             out,
@@ -165,6 +171,39 @@ fn synth_n_fn_zed_source(n: usize) -> String {
         );
     }
     out
+}
+
+/// Builds a pre-constructed multi-module DAG of `n_mods` sibling `.zed` modules (`m_0 <- m_1 <- ... <-
+/// m_{n-1}`) exercising imports, structs/`with`, tagged atoms + `match`, `loop`, and `if/then/else`
+/// strictly outside measured closures.
+fn synth_n_mod_workspace(n_mods: usize) -> (BTreeMap<Value, Value>, String) {
+    let mut map = BTreeMap::new();
+    for i in 0..n_mods {
+        let mut src = String::with_capacity(512);
+        if i > 0 {
+            let _ = writeln!(src, "import m_{}.{{step_{}}};", i - 1, i - 1);
+        }
+        let _ = writeln!(src, "type Opt_{i} = #some(int) | #none;");
+        let _ = writeln!(src, "struct Box_{i} {{ a: int, b: int }}");
+        let _ = writeln!(
+            src,
+            "wrap_{i}(x: int) -> Opt_{i} = if x > 0 then #some(x + {i}) else #none;"
+        );
+        let prev_call = if i > 0 {
+            format!("step_{}(q.a)", i - 1)
+        } else {
+            "q.a".to_owned()
+        };
+        let _ = writeln!(
+            src,
+            "step_{i}(x: int) -> int {{\n  p = Box_{i}(a: x, b: {i});\n  q = p with {{ a = p.a + p.b }};\n  v = match wrap_{i}(q.a) {{ #some(k) -> k, #none -> 1 }};\n  acc = loop {{\n    initial j = 0;\n    initial s = v;\n    while j < 3;\n    s' = s + j;\n    j' = j + 1;\n    s\n  }};\n  acc + {prev_call}\n}}"
+        );
+        if i + 1 == n_mods {
+            let _ = writeln!(src, "main() -> int = step_{i}(7);");
+        }
+        map.insert(Value::Str(format!("m_{i}")), Value::Str(src));
+    }
+    (map, format!("m_{}", n_mods - 1))
 }
 
 struct StrBenchFixture {
@@ -193,12 +232,45 @@ impl Drop for StrBenchFixture {
         if let Some(w) = self.arg.borrow_mut().take() {
             let mut ctx = self.ctx.borrow_mut();
             let _ = ctx.heap.release(w);
-            assert_eq!(
-                ctx.heap.live_objects(),
-                0,
-                "StrBenchFixture leaked heap objects on drop"
-            );
+            assert_eq!(ctx.heap.live_objects(), 0, "StrBenchFixture leaked heap");
         }
+    }
+}
+
+struct MultiModFixture {
+    ctx: RefCell<RtContext>,
+    map_word: RefCell<Option<OwnedWord>>,
+    entry_word: RefCell<Option<OwnedWord>>,
+    baseline_live: u64,
+}
+
+impl MultiModFixture {
+    fn new(n_mods: usize) -> Self {
+        let (map, entry) = synth_n_mod_workspace(n_mods);
+        let mut ctx = RtContext::new(DEFAULT_STACK_LIMIT);
+        let mw = kernel_to_word(&mut ctx, &Value::Family(map)).ok();
+        let ew = kernel_to_word(&mut ctx, &Value::Str(entry)).ok();
+        assert!(mw.is_some() && ew.is_some(), "alloc multi-mod words failed");
+        let baseline_live = ctx.heap.live_objects();
+        Self {
+            ctx: RefCell::new(ctx),
+            map_word: RefCell::new(mw),
+            entry_word: RefCell::new(ew),
+            baseline_live,
+        }
+    }
+}
+
+impl Drop for MultiModFixture {
+    fn drop(&mut self) {
+        let mut ctx = self.ctx.borrow_mut();
+        if let Some(w) = self.map_word.borrow_mut().take() {
+            let _ = ctx.heap.release(w);
+        }
+        if let Some(w) = self.entry_word.borrow_mut().take() {
+            let _ = ctx.heap.release(w);
+        }
+        assert_eq!(ctx.heap.live_objects(), 0, "MultiModFixture leaked heap");
     }
 }
 
@@ -222,9 +294,8 @@ fn invoke_str_to_int(jit: &JitModule, sym: SymId, fx: &StrBenchFixture, min_val:
     let Some(arg_w) = arg_guard.as_ref() else {
         return u64::MAX;
     };
-    let refs = [arg_w];
-    let res = jit.call_by_name_owned(sym, &mut ctx, &refs);
-    assert!(res.is_ok(), "JIT stage1 compile call failed");
+    let res = jit.call_by_name_owned(sym, &mut ctx, &[arg_w]);
+    assert!(res.is_ok(), "JIT stage1 single-file compile call failed");
     if let Ok(out) = res {
         let val = out
             .as_ref(&ctx.heap)
@@ -232,14 +303,37 @@ fn invoke_str_to_int(jit: &JitModule, sym: SymId, fx: &StrBenchFixture, min_val:
             .and_then(|w| w.as_word().as_int())
             .unwrap_or(i64::MIN);
         assert!(val >= min_val, "unexpected ELF length {val} < {min_val}");
-        let rel = ctx.heap.release(out);
-        assert!(rel.is_ok(), "heap release failed");
+        assert!(ctx.heap.release(out).is_ok());
         let live = ctx.heap.live_objects();
-        assert_eq!(
-            live, fx.baseline_live,
-            "heap leak during PMU scaling: live={live} != baseline={}",
-            fx.baseline_live
+        assert_eq!(live, fx.baseline_live, "heap leak during PMU scaling");
+        black_box(val as u64 ^ live)
+    } else {
+        u64::MAX
+    }
+}
+
+fn invoke_ws_to_int(jit: &JitModule, sym: SymId, fx: &MultiModFixture, min_val: i64) -> u64 {
+    let mut ctx = fx.ctx.borrow_mut();
+    let mg = fx.map_word.borrow();
+    let eg = fx.entry_word.borrow();
+    let (Some(mw), Some(ew)) = (mg.as_ref(), eg.as_ref()) else {
+        return u64::MAX;
+    };
+    let res = jit.call_by_name_owned(sym, &mut ctx, &[mw, ew]);
+    assert!(res.is_ok(), "JIT stage1 multi-mod compile call failed");
+    if let Ok(out) = res {
+        let val = out
+            .as_ref(&ctx.heap)
+            .ok()
+            .and_then(|w| w.as_word().as_int())
+            .unwrap_or(i64::MIN);
+        assert!(
+            val >= min_val,
+            "unexpected multi-mod ELF length {val} < {min_val}"
         );
+        assert!(ctx.heap.release(out).is_ok());
+        let live = ctx.heap.live_objects();
+        assert_eq!(live, fx.baseline_live, "heap leak during multi-mod scaling");
         black_box(val as u64 ^ live)
     } else {
         u64::MAX
@@ -248,8 +342,7 @@ fn invoke_str_to_int(jit: &JitModule, sym: SymId, fx: &StrBenchFixture, min_val:
 
 fn invoke_int(jit: &JitModule, sym: SymId, fx: &IntBenchFixture) -> u64 {
     let mut ctx = fx.ctx.borrow_mut();
-    let refs = [&fx.arg];
-    let res = jit.call_by_name_owned(sym, &mut ctx, &refs);
+    let res = jit.call_by_name_owned(sym, &mut ctx, &[&fx.arg]);
     assert!(res.is_ok(), "JIT O(1) probe failed");
     if let Ok(out) = res {
         let val = out
@@ -258,10 +351,8 @@ fn invoke_int(jit: &JitModule, sym: SymId, fx: &IntBenchFixture) -> u64 {
             .and_then(|w| w.as_word().as_int())
             .unwrap_or(i64::MIN);
         assert!(val >= 0, "unexpected probe return {val}");
-        let rel = ctx.heap.release(out);
-        assert!(rel.is_ok(), "heap release failed");
-        let live = ctx.heap.live_objects();
-        assert_eq!(live, 0, "heap leak during O(1) PMU scaling");
+        assert!(ctx.heap.release(out).is_ok());
+        assert_eq!(ctx.heap.live_objects(), 0, "heap leak during O(1) scaling");
         black_box(val as u64)
     } else {
         u64::MAX
@@ -308,8 +399,25 @@ fn assert_report(
 fn r8_stage1_real_compiler_pmu_scaling_and_negative_controls() -> TestRes {
     let s1 = CompiledStage1Jit::build()?;
 
-    // (a) Full end-to-end pure-Zed compile pipeline: `8 -> 64` functions (`.zed` -> lexer -> AstArena ->
-    //     check -> Low-ZIR -> regalloc -> x86-64 codegen -> mop_verify -> ELF64 `.o`), `O(N)` linear!
+    // (a) Full multi-module parse -> Kahn topo sort -> check -> lower -> `x64_full` verify -> ELF64 emit
+    //     scaling across `4 -> 32` modules (8x DAG of structs, tagged-atom `match`, `loop`, `if/then/else`).
+    let sym_ws = s1.sym("run_compile_ws")?;
+    let r_ws = check_scaling(
+        "stage1_multimodule_workspace_4_to_32_mods",
+        4,
+        3,
+        MultiModFixture::new,
+        |fx| invoke_ws_to_int(&s1.jit, sym_ws, fx, 512),
+    )?;
+    r_ws.assert_work(WorkExpectation::Linear { min_ratio: 5.0 })?;
+    assert_report(
+        &r_ws,
+        BytesExpectation::MustAllocate,
+        LINEAR_WORK_CAP,
+        PREFERRED_RATIO,
+    )?;
+
+    // (b) Single-module `8 -> 64` function full compile -> verify -> ELF64 pipeline (`O(N)` linear).
     let sym_compile = s1.sym("run_compile_elf")?;
     let r_compile = check_scaling(
         "stage1_compile_source_to_elf64_8_to_64_fns",
@@ -326,7 +434,7 @@ fn r8_stage1_real_compiler_pmu_scaling_and_negative_controls() -> TestRes {
         PREFERRED_RATIO,
     )?;
 
-    // (b) O(1) zero-allocation keyword + Low-ZIR opcode property lookup (`64 -> 512`, 256 calls/sample).
+    // (c) O(1) zero-allocation keyword + Low-ZIR opcode property lookup (`64 -> 512`, 256 calls/sample).
     let sym_o1 = s1.sym("run_o1_classify")?;
     let r_o1 = check_scaling(
         "stage1_o1_keyword_opcode_classify_64_to_512",
@@ -343,10 +451,7 @@ fn r8_stage1_real_compiler_pmu_scaling_and_negative_controls() -> TestRes {
     )?;
     assert_report(&r_o1, BytesExpectation::ExpectZero, O1_CAP, O1_CAP)?;
 
-    // (c) Fail-closed negative controls:
-    //     1. `WorkLimitExceeded` on quadratic O(n^2) loop;
-    //     2. `UnexpectedAllocation` on allocating compile report under `ExpectZero`;
-    //     3. `SublinearLimitExceeded` on linear compile report under `Sublinear { max_ratio: 2.0 }`.
+    // (d) Fail-closed negative controls: WorkLimitExceeded (O(N^2)), UnexpectedAllocation, SublinearLimit.
     let quad_err = check_scaling(
         "stage1_neg_ctrl_quadratic",
         96,
@@ -374,20 +479,13 @@ fn r8_stage1_real_compiler_pmu_scaling_and_negative_controls() -> TestRes {
         }
         other => return Err(format!("expected WorkLimitExceeded, got {other:?}").into()),
     }
-
-    assert!(
-        matches!(
-            r_compile.assert_bytes(BytesExpectation::ExpectZero),
-            Err(BenchError::UnexpectedAllocation { .. })
-        ),
-        "allocating stage1 compile workload must fail ExpectZero"
-    );
-    assert!(
-        matches!(
-            r_compile.assert_work(WorkExpectation::Sublinear { max_ratio: 2.0 }),
-            Err(BenchError::SublinearLimitExceeded { .. })
-        ),
-        "linear stage1 compile workload must fail Sublinear(2.0)"
-    );
+    assert!(matches!(
+        r_ws.assert_bytes(BytesExpectation::ExpectZero),
+        Err(BenchError::UnexpectedAllocation { .. })
+    ));
+    assert!(matches!(
+        r_ws.assert_work(WorkExpectation::Sublinear { max_ratio: 2.0 }),
+        Err(BenchError::SublinearLimitExceeded { .. })
+    ));
     Ok(())
 }

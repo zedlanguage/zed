@@ -1,43 +1,31 @@
-//! Strictly iterative `O(N)` worklist AST-to-Low-ZIR lowering engine for `zed/selfhost/stage1_driver/`.
+//! Strictly iterative `O(N)` worklist AST-to-Low-ZIR lowering driver for `zed/selfhost/stage1_driver/`.
 //!
 //! Pure module (`PortCaps = []`). Executes with `O(1)` native call stack, zero mutual recursion, and zero
-//! higher-order function pointers across expressions, blocks, `if`/`else`, `loop`/`while`/`until`/`break`,
-//! calls, tail calls, `@cryptosafe` branchless `IR_SELECT`, and scalarized structs/tuples.
+//! higher-order function pointers across expressions, blocks, `if`/`else`, `match`, `else #atom ->`, `loop`,
+//! calls, tail calls, `@cryptosafe` `IR_SELECT`, tagged atoms, structs/records, tuples, and `[int]` arrays.
 
 import bytes_util.{gi};
 
-import inst.{CC_E, CC_NE};
-
 import intern.interner.{StringInterner, interner_resolve_or_empty};
 
-import ir.{IR_AND, IR_CMP, IR_NEG, IR_OR, IrFunc, TY_I64};
+import ir.{IrFunc};
 
-import syntax.ast.{AstArena, arena_decl, arena_expr};
+import syntax.ast.{AstArena, arena_decl, arena_expr, arena_pat};
 
-import syntax.ast.expr.{ExprIf, ExprLoop};
+import syntax.ast.expr.{ExprElse, ExprIf, ExprLoop};
 
 import syntax.ast.ids.{ExprId};
 
-import stage1_driver.ir_build.{
-  irb_block_param,
-  irb_const_i64,
-  irb_emit,
-  irb_emit_br_placeholder,
-  irb_emit_jmp_placeholder,
-  irb_emit_ret_checked,
-  irb_finish,
-  irb_new,
-  irb_open_block,
-  irb_param,
-  irb_patch_br_else,
-  irb_patch_jmp_phi,
-};
+import stage1_driver.ir_build.{IrBuilder, irb_const_i64, irb_finish, irb_new, irb_param};
 
-import stage1_driver.lower_ctrl.{partition_loop_stmts};
+import stage1_driver.lower_agg.{make_struct_agg};
+
+import stage1_driver.lower_call.{emit_fn_return};
 
 import stage1_driver.lower_frames.{
   BlockStepFrame,
   CallArgsFrame,
+  ExtPool,
   LoopInitFrame,
   LowerFrame,
   LowerRo,
@@ -48,21 +36,35 @@ import stage1_driver.lower_frames.{
   TupleElemsFrame,
   dummy_lframe,
   dummy_lval,
+  ext_pool_new,
 };
 
-import stage1_driver.lower_steps.{step_agg_call_frames, step_loop_frames};
+import stage1_driver.lower_loop_util.{partition_loop_stmts};
+
+import stage1_driver.lower_match.{step_match_else_frames};
+
+import stage1_driver.lower_ops.{step_ops};
+
+import stage1_driver.lower_steps.{step_agg_call_frames};
 
 import stage1_driver.lower_steps_ctrl.{step_block_frames, step_if_frames};
 
-import stage1_driver.lower_util.{
-  bin_op_to_arith_ir,
-  bin_op_to_cmp_cc,
-  expect_scalar_vreg,
-  is_pure_ct_expr,
-  pop_val,
-};
+import stage1_driver.lower_steps_loop.{step_loop_frames};
 
-import stage1_driver.types.{CompileErr, FnSig, ModuleEnv, err_check, err_lower, err_parse, parse_int_lit};
+import stage1_driver.lower_util.{is_pure_ct_expr};
+
+import stage1_driver.s1_types.{atom_tag_id, s1_type_is_tagged};
+
+import stage1_driver.types.{
+  CompileErr,
+  FnSig,
+  ModuleEnv,
+  empty_struct_layout,
+  err_check,
+  err_lower,
+  err_parse,
+  parse_int_lit_signed,
+};
 
 /// Schedules `#if` lowering as either branchless `@cryptosafe` `IR_SELECT` or multi-block CFG.
 local step_eval_if(ro: LowerRo, m: Machine, ife: ExprIf, in_tail: bool) -> Machine {
@@ -82,19 +84,22 @@ local step_eval_loop(ro: LowerRo, m: Machine, lp: ExprLoop, in_tail: bool) -> Ma
   | CompileErr = match arena_expr(ro.arena, lp.body) {
   #block(blk) -> {
     parts = partition_loop_stmts(ro, blk.stmts);
-    (b1, names0, init_vs0, has_step) = match lp.step_var {
-      #none -> (m.st.b, [], [], false),
+    (b1, names0, init_vs0, eflags0, has_step, sname) = match lp.step_var {
+      #none -> (m.st.b, [], [], [], false, ""),
       sym -> {
+        snm = interner_resolve_or_empty(ro.it, sym);
         (bx, z) = irb_const_i64(m.st.b, 0);
-        (bx, [interner_resolve_or_empty(ro.it, sym)], [z], true)
+        (bx, [snm], [#val(z, #int)], [false], true, snm)
       },
     };
     lif = LoopInitFrame(
       parts:,
       idx: 0,
       names: names0,
-      init_vs: init_vs0,
+      init_vals: init_vs0,
+      exposed_flags: eflags0,
       has_step:,
+      step_name: sname,
       tail: blk.tail,
       in_tail:,
     );
@@ -103,21 +108,124 @@ local step_eval_loop(ro: LowerRo, m: Machine, lp: ExprLoop, in_tail: bool) -> Ma
   _ -> err_lower("loop body must be a block"),
 };
 
+/// Schedules `#else` lowering, intercepting `a div b else #divByZero -> fb` before `IR_DIV` traps.
+local step_eval_else(ro: LowerRo, m: Machine, ee: ExprElse, in_tail: bool) -> Machine {
+  is_div_zero = match ee.arms[0] {
+    #outOfBounds -> false,
+    a0 -> match a0.pat {
+      #none -> false,
+      pid -> match arena_pat(ro.arena, pid) {
+        #atom(pa) -> interner_resolve_or_empty(ro.it, pa.name) == "divByZero",
+        _ -> false,
+      },
+    },
+  };
+  if is_div_zero {
+    fb_e = match ee.arms[0] { #outOfBounds -> -1, a0 -> a0.body };
+    match arena_expr(ro.arena, ee.expr) {
+      #binary(bin) -> if match bin.op { #intDiv -> true, #div -> true, _ -> false } {
+        m with { frames = m.frames.push(#elseDivRhs(bin.rhs, fb_e, in_tail)).push(#eval(bin.lhs, false)) }
+      } else { m with { frames = m.frames.push(#elseEval(ee.arms, in_tail)).push(#eval(ee.expr, false)) } },
+      _ -> m with { frames = m.frames.push(#elseEval(ee.arms, in_tail)).push(#eval(ee.expr, false)) },
+    }
+  } else { m with { frames = m.frames.push(#elseEval(ee.arms, in_tail)).push(#eval(ee.expr, false)) } }
+}
+
+/// Expands a compound `#eval(eid, in_tail)` expression (calls, blocks, control flow, aggregates, postfix).
+local step_eval_compound(ro: LowerRo, m: Machine, eid: ExprId, in_tail: bool) -> Machine
+  | CompileErr = match arena_expr(ro.arena, eid) {
+  #call(c) -> match arena_expr(ro.arena, c.callee) {
+    #name(sym) -> {
+      cf = CallArgsFrame(
+        callee_name: interner_resolve_or_empty(ro.it, sym),
+        is_atom_ctor: false,
+        args: c.args,
+        idx: 0,
+        acc_vals: [],
+        in_tail:,
+      );
+      m with { frames = m.frames.push(#callArgs(cf)) }
+    },
+    #atom(sym) -> {
+      cf = CallArgsFrame(
+        callee_name: interner_resolve_or_empty(ro.it, sym),
+        is_atom_ctor: true,
+        args: c.args,
+        idx: 0,
+        acc_vals: [],
+        in_tail:,
+      );
+      m with { frames = m.frames.push(#callArgs(cf)) }
+    },
+    _ -> err_lower("indirect call callee not supported in stage1"),
+  },
+  #methodCall(mc) -> m with {
+    frames = m.frames
+      .push(#mcallRecv(interner_resolve_or_empty(ro.it, mc.method), mc.args))
+      .push(#eval(mc.receiver, false)),
+  },
+  #block(blk) -> {
+    bf = BlockStepFrame(
+      stmts: blk.stmts,
+      idx: 0,
+      exposed: Map(),
+      exp_types: Map(),
+      exp_names: [],
+      exp_slots: [],
+      exp_slot_types: [],
+      tail: blk.tail,
+      in_tail:,
+    );
+    m with { frames = m.frames.push(#blockStep(bf)) }
+  },
+  #if(ife) -> step_eval_if(ro, m, ife, in_tail),
+  #match(em) -> m with {
+    frames = m.frames.push(#matchScrut(em.arms, in_tail)).push(#eval(em.scrutinee, false)),
+  },
+  #else(ee) -> step_eval_else(ro, m, ee, in_tail),
+  #loop(lp) -> step_eval_loop(ro, m, lp, in_tail),
+  #tuple(elems) -> m with {
+    frames = m.frames.push(#tupElems(TupleElemsFrame(elems:, idx: 0, acc_vals: [], is_array: false))),
+  },
+  #array(elems) -> m with {
+    frames = m.frames.push(#tupElems(TupleElemsFrame(elems:, idx: 0, acc_vals: [], is_array: true))),
+  },
+  #record(rfs) -> m with {
+    frames = m.frames.push(
+      #recFields(RecFieldsFrame(rfields: rfs, idx: 0, fm: Map(), ft: Map(), sn: [], sl: [], st: [])),
+    ),
+  },
+  #field(f) -> m with { frames = m.frames.push(#field(f.field)).push(#eval(f.receiver, false)) },
+  #index(ix) -> m with { frames = m.frames.push(#indexRecv(ix.index)).push(#eval(ix.receiver, false)) },
+  #with(w) -> m with { frames = m.frames.push(#withBase(w.updates)).push(#eval(w.base, false)) },
+  #annotated(ann) -> m with { frames = m.frames.push(#eval(ann.expr, in_tail)) },
+  _ -> err_lower("unsupported expression form in stage1"),
+};
+
 /// Expands one `#eval(eid, in_tail)` frame onto [m].
 local step_eval(ro: LowerRo, m: Machine, eid: ExprId, in_tail: bool) -> Machine
   | CompileErr = match arena_expr(ro.arena, eid) {
   #none -> err_lower("invalid expression handle"),
   #error -> err_parse("malformed expression"),
-  #int(sym) -> match parse_int_lit(interner_resolve_or_empty(ro.it, sym)) {
-    #badInt -> err_parse("malformed integer literal"),
+  #int(sym) -> match parse_int_lit_signed(interner_resolve_or_empty(ro.it, sym), false) {
+    #badInt -> err_parse("malformed or overflowing integer literal"),
     val -> {
       (b1, v) = irb_const_i64(m.st.b, val);
-      m with { st = m.st with { b = b1 }, vals = m.vals.push(#val(v)) }
+      m with {
+        st = m.st with { b = b1, consts = m.st.consts.set(v, val) },
+        vals = m.vals.push(#val(v, #int)),
+      }
     },
   },
   #bool(flag) -> {
     (b1, v) = irb_const_i64(m.st.b, if flag then 1 else 0);
-    m with { st = m.st with { b = b1 }, vals = m.vals.push(#val(v)) }
+    m with { st = m.st with { b = b1 }, vals = m.vals.push(#val(v, #bool)) }
+  },
+  #atom(sym) -> {
+    anm = interner_resolve_or_empty(ro.it, sym);
+    (b1, tv) = irb_const_i64(m.st.b, atom_tag_id(anm));
+    (b2, zv) = irb_const_i64(b1, 0);
+    m with { st = m.st with { b = b2 }, vals = m.vals.push(#tagged(tv, zv, #atom(anm))) }
   },
   #name(sym) -> {
     nm = interner_resolve_or_empty(ro.it, sym);
@@ -126,166 +234,33 @@ local step_eval(ro: LowerRo, m: Machine, eid: ExprId, in_tail: bool) -> Machine
         #notFound -> err_check("unresolved identifier `" ++ nm ++ "`"),
         cv -> {
           (b1, v) = irb_const_i64(m.st.b, cv);
-          m with { st = m.st with { b = b1 }, vals = m.vals.push(#val(v)) }
+          m with {
+            st = m.st with { b = b1, consts = m.st.consts.set(v, cv) },
+            vals = m.vals.push(#val(v, #int)),
+          }
         },
       },
       lv -> m with { vals = m.vals.push(lv) },
     }
   },
-  #unary(u) -> m with { frames = m.frames.push(#unary(u.op)).push(#eval(u.operand, false)) },
+  #unary(u) -> match u.op {
+    #neg -> match arena_expr(ro.arena, u.operand) {
+      #int(sym) -> match parse_int_lit_signed(interner_resolve_or_empty(ro.it, sym), true) {
+        #badInt -> err_parse("overflowing negative integer literal"),
+        val -> {
+          (b1, v) = irb_const_i64(m.st.b, val);
+          m with {
+            st = m.st with { b = b1, consts = m.st.consts.set(v, val) },
+            vals = m.vals.push(#val(v, #int)),
+          }
+        },
+      },
+      _ -> m with { frames = m.frames.push(#unary(#neg)).push(#eval(u.operand, false)) },
+    },
+    #not -> m with { frames = m.frames.push(#unary(#not)).push(#eval(u.operand, false)) },
+  },
   #binary(bin) -> m with { frames = m.frames.push(#binRhs(bin.op, bin.rhs)).push(#eval(bin.lhs, false)) },
-  #call(c) -> match arena_expr(ro.arena, c.callee) {
-    #name(sym) -> {
-      cf = CallArgsFrame(
-        callee_name: interner_resolve_or_empty(ro.it, sym),
-        args: c.args,
-        idx: 0,
-        acc_vs: [],
-        in_tail:,
-      );
-      m with { frames = m.frames.push(#callArgs(cf)) }
-    },
-    _ -> err_lower("indirect call callee not supported in stage1"),
-  },
-  #block(blk) -> {
-    bf = BlockStepFrame(stmts: blk.stmts, idx: 0, exposed: Map(), exp_slots: [], tail: blk.tail, in_tail:);
-    m with { frames = m.frames.push(#blockStep(bf)) }
-  },
-  #if(ife) -> step_eval_if(ro, m, ife, in_tail),
-  #loop(lp) -> step_eval_loop(ro, m, lp, in_tail),
-  #tuple(elems) -> m with { frames = m.frames.push(#tupElems(TupleElemsFrame(elems:, idx: 0, acc_vs: []))) },
-  #record(rfs) -> m with {
-    frames = m.frames.push(#recFields(RecFieldsFrame(rfields: rfs, idx: 0, fm: Map(), sl: []))),
-  },
-  #field(f) -> m with { frames = m.frames.push(#field(f.field)).push(#eval(f.receiver, false)) },
-  #index(ix) -> m with { frames = m.frames.push(#index(ix.index)).push(#eval(ix.receiver, false)) },
-  #with(w) -> m with { frames = m.frames.push(#withBase(w.updates)).push(#eval(w.base, false)) },
-  #annotated(ann) -> m with { frames = m.frames.push(#eval(ann.expr, in_tail)) },
-  _ -> err_lower("unsupported expression form in stage1"),
-};
-
-/// Schedules RHS of `&&`/`||` (branchless under `@cryptosafe`, short-circuit CFG otherwise).
-local step_log_lhs(
-  ro: LowerRo,
-  m: Machine,
-  vl: int,
-  rhs: ExprId,
-  is_and: bool,
-) -> Machine = if ro.is_cryptosafe {
-  m with { frames = m.frames.push(#logCt(is_and, vl)).push(#eval(rhs, false)) }
-} else if is_and {
-  rhs_blk = m.st.b.block_start.len;
-  (b1, br_idx) = irb_emit_br_placeholder(m.st.b, vl, rhs_blk);
-  (b2, _rb) = irb_open_block(b1);
-  m with {
-    st = m.st with { b = b2 },
-    frames = m.frames.push(#logJoin(true, br_idx, -1, 0)).push(#eval(rhs, false)),
-  }
-} else {
-  t_blk = m.st.b.block_start.len;
-  (b1, br_idx) = irb_emit_br_placeholder(m.st.b, vl, t_blk);
-  (b2, _tb) = irb_open_block(b1);
-  (b3, ot) = irb_const_i64(b2, 1);
-  (b4, j_true) = irb_emit_jmp_placeholder(b3);
-  e_blk = b4.block_start.len;
-  b5 = irb_patch_br_else(b4, br_idx, e_blk);
-  (b6, _eb) = irb_open_block(b5);
-  m with {
-    st = m.st with { b = b6 },
-    frames = m.frames.push(#logJoin(false, br_idx, j_true, ot)).push(#eval(rhs, false)),
-  }
-};
-
-/// Steps logical `&&`/`||` completion frames (`#logCt`, `#logJoin`).
-local step_log_done(m: Machine, frame: LowerFrame) -> Machine | CompileErr = match frame {
-  #logCt(is_and, vl) -> match pop_val(m) {
-    #err(e) -> #err(e),
-    (vs, rv) -> match expect_scalar_vreg(rv, "logical rhs") {
-      #err(e) -> #err(e),
-      vr -> {
-        (b0, z) = irb_const_i64(m.st.b, 0);
-        (b1, bl) = irb_emit(b0, IR_CMP, TY_I64, vl, z, CC_NE, 0, 0);
-        (b2, br) = irb_emit(b1, IR_CMP, TY_I64, vr, z, CC_NE, 0, 0);
-        (b3, out) = irb_emit(b2, if is_and then IR_AND else IR_OR, TY_I64, bl, br, 0, 0, 0);
-        m with { st = m.st with { b = b3 }, vals = vs.push(#val(out)) }
-      },
-    },
-  },
-  #logJoin(is_and, br_idx, j_short, v_short) -> match pop_val(m) {
-    #err(e) -> #err(e),
-    (vs, rv) -> match expect_scalar_vreg(rv, "logical rhs") {
-      #err(e) -> #err(e),
-      vr -> {
-        (b0, z) = irb_const_i64(m.st.b, 0);
-        (b1, bn) = irb_emit(b0, IR_CMP, TY_I64, vr, z, CC_NE, 0, 0);
-        (b2, j_rhs) = irb_emit_jmp_placeholder(b1);
-        (b3, j_other, v_other) = if is_and {
-          eb = b2.block_start.len;
-          bx = irb_patch_br_else(b2, br_idx, eb);
-          (by, _fb) = irb_open_block(bx);
-          (bz, zf) = irb_const_i64(by, 0);
-          (bw, jf) = irb_emit_jmp_placeholder(bz);
-          (bw, jf, zf)
-        } else { (b2, j_short, v_short) };
-        (bj0, jblk) = irb_open_block(b3);
-        (bj1, pv) = irb_block_param(bj0);
-        bj2 = irb_patch_jmp_phi(bj1, j_rhs, jblk, [pv], [bn]);
-        bj3 = irb_patch_jmp_phi(bj2, j_other, jblk, [pv], [v_other]);
-        m with { st = m.st with { b = bj3 }, vals = vs.push(#val(pv)) }
-      },
-    },
-  },
-  _ -> err_lower("internal logical dispatch error"),
-};
-
-/// Steps unary and binary operator completion frames (`#unary`, `#binRhs`, `#binOp`, `#logCt`, `#logJoin`).
-local step_ops(ro: LowerRo, m: Machine, frame: LowerFrame) -> Machine | CompileErr = match frame {
-  #unary(op) -> match pop_val(m) {
-    #err(e) -> #err(e),
-    (vs, lv) -> match expect_scalar_vreg(lv, "unary operand") {
-      #err(e) -> #err(e),
-      v -> match op {
-        #neg -> {
-          (b1, out) = irb_emit(m.st.b, IR_NEG, TY_I64, v, 0, 0, 0, 0);
-          m with { st = m.st with { b = b1 }, vals = vs.push(#val(out)) }
-        },
-        #not -> {
-          (b1, z) = irb_const_i64(m.st.b, 0);
-          (b2, out) = irb_emit(b1, IR_CMP, TY_I64, v, z, CC_E, 0, 0);
-          m with { st = m.st with { b = b2 }, vals = vs.push(#val(out)) }
-        },
-      },
-    },
-  },
-  #binRhs(op, rhs) -> match pop_val(m) {
-    #err(e) -> #err(e),
-    (vs, lv) -> match expect_scalar_vreg(lv, "binary lhs") {
-      #err(e) -> #err(e),
-      vl -> match op {
-        #and -> step_log_lhs(ro, m with { vals = vs }, vl, rhs, true),
-        #or -> step_log_lhs(ro, m with { vals = vs }, vl, rhs, false),
-        _ -> m with { vals = vs, frames = m.frames.push(#binOp(op, vl)).push(#eval(rhs, false)) },
-      },
-    },
-  },
-  #binOp(op, vl) -> match pop_val(m) {
-    #err(e) -> #err(e),
-    (vs, rv) -> match expect_scalar_vreg(rv, "binary rhs") {
-      #err(e) -> #err(e),
-      vr -> {
-        ar = bin_op_to_arith_ir(op);
-        cc = bin_op_to_cmp_cc(op);
-        if ar >= 0 {
-          (b1, out) = irb_emit(m.st.b, ar, TY_I64, vl, vr, 0, 0, 0);
-          m with { st = m.st with { b = b1 }, vals = vs.push(#val(out)) }
-        } else if cc >= 0 {
-          (b1, out) = irb_emit(m.st.b, IR_CMP, TY_I64, vl, vr, cc, 0, 0);
-          m with { st = m.st with { b = b1 }, vals = vs.push(#val(out)) }
-        } else { err_lower("unsupported binary operator in stage1") }
-      },
-    },
-  },
-  _ -> step_log_done(m, frame),
+  _ -> step_eval_compound(ro, m, eid, in_tail),
 };
 
 /// Executes one popped [LowerFrame] against [m].
@@ -302,12 +277,23 @@ local step_machine(ro: LowerRo, m: Machine, frame: LowerFrame) -> Machine | Comp
   #ifCond(_, _) -> step_if_frames(ro, m, frame),
   #ifThen(_) -> step_if_frames(ro, m, frame),
   #ifElse(_) -> step_if_frames(ro, m, frame),
+  #matchScrut(_, _) -> step_match_else_frames(ro, m, frame),
+  #matchArm(_) -> step_match_else_frames(ro, m, frame),
+  #matchGuard(_, _, _) -> step_match_else_frames(ro, m, frame),
+  #matchArmDone(_) -> step_match_else_frames(ro, m, frame),
+  #elseEval(_, _) -> step_match_else_frames(ro, m, frame),
+  #elseDivRhs(_, _, _) -> step_match_else_frames(ro, m, frame),
+  #elseDivDone(_, _, _) -> step_match_else_frames(ro, m, frame),
+  #elseFbDone(_) -> step_match_else_frames(ro, m, frame),
   #blockStep(_) -> step_block_frames(ro, m, frame),
   #afterBind(_) -> step_block_frames(ro, m, frame),
   #afterRet -> step_block_frames(ro, m, frame),
   #afterExprStmt(_) -> step_block_frames(ro, m, frame),
   #callArgs(_) -> step_agg_call_frames(ro, m, frame),
   #callPush(_) -> step_agg_call_frames(ro, m, frame),
+  #mcallRecv(_, _) -> step_agg_call_frames(ro, m, frame),
+  #mcallArgs(_) -> step_agg_call_frames(ro, m, frame),
+  #mcallPush(_) -> step_agg_call_frames(ro, m, frame),
   #tupElems(_) -> step_agg_call_frames(ro, m, frame),
   #tupPush(_) -> step_agg_call_frames(ro, m, frame),
   #recFields(_) -> step_agg_call_frames(ro, m, frame),
@@ -316,58 +302,117 @@ local step_machine(ro: LowerRo, m: Machine, frame: LowerFrame) -> Machine | Comp
   #withUpds(_) -> step_agg_call_frames(ro, m, frame),
   #withPush(_, _) -> step_agg_call_frames(ro, m, frame),
   #field(_) -> step_agg_call_frames(ro, m, frame),
-  #index(_) -> step_agg_call_frames(ro, m, frame),
+  #indexRecv(_) -> step_agg_call_frames(ro, m, frame),
+  #indexDone(_, _) -> step_agg_call_frames(ro, m, frame),
   #loopInit(_) -> step_loop_frames(ro, m, frame),
-  #loopInitPush(_, _) -> step_loop_frames(ro, m, frame),
+  #loopInitPush(_, _, _, _) -> step_loop_frames(ro, m, frame),
   #loopWhile(_) -> step_loop_frames(ro, m, frame),
   #loopBodyDone(_) -> step_loop_frames(ro, m, frame),
   #loopUntilDone(_, _) -> step_loop_frames(ro, m, frame),
   #restoreEnv(_) -> step_loop_frames(ro, m, frame),
 };
 
-/// Lowers one complete top-level function described by [sig] iteratively into a validation-ready `IrFunc`.
+/// Allocates incoming `IR_PARAM` vregs for all formal parameters of [sig] (expanding tagged & struct params).
+local emit_fn_params(mod_env: ModuleEnv, sig: FnSig) -> (IrBuilder, Map(Utf8String, LowerVal), [int]) {
+  init = loop p {
+    initial .b = irb_new(sig.is_cryptosafe);
+    initial .env: Map(Utf8String, LowerVal) = Map();
+    initial .wipes: [int] = [];
+    initial .pidx = 0;
+    while p < sig.arity;
+    pname = sig.param_names[p] else #outOfBounds -> "";
+    pty = sig.param_types[p] else #outOfBounds -> #int;
+    psec = gi(sig.param_secret, p, 0);
+    if s1_type_is_tagged(pty) {
+      (b1, tv) = irb_param(b, pidx, psec);
+      (b2, pv) = irb_param(b1, pidx + 1, psec);
+      b' = b2;
+      env' = env.set(pname, #tagged(tv, pv, pty));
+      wipes' = if psec != 0 then wipes.push(tv).push(pv) else wipes;
+      pidx' = pidx + 2;
+    } else {
+      match pty {
+        #struct(sname) -> {
+          sidx = mod_env.struct_by_name.get(sname) else #notFound -> -1;
+          sl = mod_env.structs[sidx] else #outOfBounds -> empty_struct_layout();
+          fl = loop k {
+            initial .cb = b;
+            initial .sl_vs: [int] = [];
+            initial .cw = wipes;
+            while k < sl.fields.len;
+            (bn, fv) = irb_param(cb, pidx + k, psec);
+            cb' = bn;
+            sl_vs' = sl_vs.push(fv);
+            cw' = if psec != 0 then cw.push(fv) else cw;
+          };
+          b' = fl.cb;
+          env' = env.set(pname, #agg(make_struct_agg(sl, fl.sl_vs)));
+          wipes' = fl.cw;
+          pidx' = pidx + sl.fields.len;
+        },
+        #array(ety) -> {
+          (b1, pv) = irb_param(b, pidx, psec);
+          b' = b1;
+          env' = env.set(pname, #arr(pv, ety, -1));
+          wipes' = if psec != 0 then wipes.push(pv) else wipes;
+          pidx' = pidx + 1;
+        },
+        _ -> {
+          (b1, pv) = irb_param(b, pidx, psec);
+          b' = b1;
+          env' = env.set(pname, #val(pv, pty));
+          wipes' = if psec != 0 then wipes.push(pv) else wipes;
+          pidx' = pidx + 1;
+        },
+      };
+    };
+  };
+  (init.b, init.env, init.wipes)
+}
+
+/// Lowers one complete top-level function described by [sig] iteratively into a validation-ready `IrFunc`,
+/// threading lazy external runtime symbols via [exts].
 ///
 /// ## Params
 /// - [arena]: Parsed module `AstArena`.
 /// - [it]: Interner owning all AST symbols.
 /// - [mod_env]: Resolved unit-level [ModuleEnv].
 /// - [sig]: Resolved [FnSig] of the function to lower.
+/// - [exts]: Active lazy [ExtPool] across the compilation unit.
 ///
 /// ## Returns
-/// Complete Low-ZIR `IrFunc`, or fail-closed [CompileErr].
-lower_fn_to_ir(arena: AstArena, it: StringInterner, mod_env: ModuleEnv, sig: FnSig) -> IrFunc
-  | CompileErr = match arena_decl(arena, sig.decl_id) {
+/// Pair `(IrFunc, updated_exts)` or fail-closed [CompileErr].
+lower_fn_to_ir_with_exts(
+  arena: AstArena,
+  it: StringInterner,
+  mod_env: ModuleEnv,
+  sig: FnSig,
+  exts: ExtPool,
+) -> (IrFunc, ExtPool) | CompileErr = match arena_decl(arena, sig.decl_id) {
   #function(f) -> {
-    init = loop p {
-      initial .b = irb_new(sig.is_cryptosafe);
-      initial .env: Map(Utf8String, LowerVal) = Map();
-      initial .wipes: [int] = [];
-      while p < sig.arity;
-      pname = sig.param_names[p] else #outOfBounds -> "";
-      psec = gi(sig.param_secret, p, 0);
-      em = irb_param(b, p, psec);
-      (b1, pv) = em;
-      b' = b1;
-      env' = env.set(pname, #val(pv));
-      if psec != 0 {
-        wipes' = wipes.push(pv);
-      };
-    };
+    (b0, env0, wipes0) = emit_fn_params(mod_env, sig);
     ro = LowerRo(
       arena:,
       it:,
       mod_env:,
-      wipe_vregs: init.wipes,
+      wipe_vregs: wipes0,
       is_cryptosafe: sig.is_cryptosafe,
       cur_fn_idx: sig.sym_idx,
+      ret_type: sig.ret_type,
     );
     st0 = LowerSt(
-      b: init.b,
-      env: init.env,
+      b: b0,
+      env: env0,
       primed: Map(),
+      primed_written: Set(),
       loop_vars: [],
+      loop_shapes: [],
+      loop_step_var: "",
+      in_loop: false,
       break_jmps: [],
       break_snaps: [],
+      consts: Map(),
+      exts:,
       terminated: false,
     );
     run = loop {
@@ -387,15 +432,31 @@ lower_fn_to_ir(arena: AstArena, it: StringInterner, mod_env: ModuleEnv, sig: FnS
       };
     };
     match run.err {
-      #none -> if run.mach.st.terminated { irb_finish(run.mach.st.b) } else {
+      #none -> if run.mach.st.terminated { (irb_finish(run.mach.st.b), run.mach.st.exts) } else {
         ret_lv = match run.mach.vals.pop() { #empty -> dummy_lval(), (_r, v) -> v };
-        match expect_scalar_vreg(ret_lv, "function return") {
+        match emit_fn_return(ro, run.mach.st, ret_lv) {
           #err(e) -> #err(e),
-          rv -> irb_finish(irb_emit_ret_checked(run.mach.st.b, rv, ro.wipe_vregs)),
+          st_fin -> (irb_finish(st_fin.b), st_fin.exts),
         }
       },
       e -> e,
     }
   },
   _ -> err_lower("expected function declaration handle"),
+};
+
+/// Lowers one complete top-level function [sig] iteratively into a validation-ready `IrFunc`.
+///
+/// ## Params
+/// - [arena]: Parsed module `AstArena`.
+/// - [it]: Interner owning all AST symbols.
+/// - [mod_env]: Resolved unit-level [ModuleEnv].
+/// - [sig]: Resolved [FnSig] of the function to lower.
+///
+/// ## Returns
+/// Complete Low-ZIR `IrFunc`, or fail-closed [CompileErr].
+lower_fn_to_ir(arena: AstArena, it: StringInterner, mod_env: ModuleEnv, sig: FnSig) -> IrFunc
+  | CompileErr = match lower_fn_to_ir_with_exts(arena, it, mod_env, sig, ext_pool_new()) {
+  #err(e) -> #err(e),
+  (irf, _exts) -> irf,
 };

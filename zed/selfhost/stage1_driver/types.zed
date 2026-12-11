@@ -1,21 +1,24 @@
-//! Core data structures, typed compile errors, summary records, and integer lexeme parsing for
-//! `zed/selfhost/stage1_driver/`.
+//! Core data structures, typed compile errors, summary records, and overflow-checked integer lexeme parsing
+//! for `zed/selfhost/stage1_driver/`.
 //!
-//! Pure module (`PortCaps = []`). Shared across the semantic checker, AST-to-Low-ZIR lowerer, ELF64 emitter,
-//! canonical formatter, and CLI driver.
+//! Pure module (`PortCaps = []`). Shared across the parser, semantic checker, multi-module graph loader,
+//! AST-to-Low-ZIR lowerer, ELF64 emitter, canonical formatter, and CLI driver.
 
 import syntax.ast.ids.{DeclId};
+
+import stage1_driver.s1_types.{S1Type};
 
 /// Compilation phase tag for a fail-closed [CompileErr].
 ///
 /// ## Variants
-/// - `#parse`: Lexical or syntactic error reported by `syntax.parser`.
-/// - `#check`: Semantic, name resolution, duplicate declaration, or arity error.
+/// - `#parse`: Lexical or syntactic error reported by `syntax.lexer` or the stage1 parser.
+/// - `#check`: Semantic, type mismatch, name resolution, exhaustiveness, or arity error.
 /// - `#lower`: Unsupported or malformed construct encountered during AST-to-Low-ZIR lowering.
 /// - `#backend`: Failure reported by `x64_full` (`ir_validate`, `lower_plan`, or `elf64_emit_object`).
 /// - `#crypto`: Fail-closed `@cryptosafe` constant-time or DOIT violation (`ir_validate`/`mop_verify`).
 /// - `#format`: Canonical formatting or AST round-trip verification error.
-type ErrKind = #parse | #check | #lower | #backend | #crypto | #format;
+/// - `#importCycle`: Cyclic multi-module import graph rejected fail-closed by Kahn topological sort.
+type ErrKind = #parse | #check | #lower | #backend | #crypto | #format | #importCycle;
 
 /// Structured payload carried by `#err(...)` in [CompileErr].
 ///
@@ -84,6 +87,15 @@ err_crypto(msg: Utf8String) -> CompileErr = #err(CompileErrDetail(kind: #crypto,
 /// `#err(CompileErrDetail(kind: #format, msg:))`.
 err_format(msg: Utf8String) -> CompileErr = #err(CompileErrDetail(kind: #format, msg:));
 
+/// Constructs an `#importCycle` [CompileErr].
+///
+/// ## Params
+/// - [msg]: Cycle diagnostic describing the offending modules.
+///
+/// ## Returns
+/// `#err(CompileErrDetail(kind: #importCycle, msg:))`.
+err_import_cycle(msg: Utf8String) -> CompileErr = #err(CompileErrDetail(kind: #importCycle, msg:));
+
 /// Renders [err] as a single human-readable diagnostic line with phase prefix.
 ///
 /// ## Params
@@ -100,12 +112,14 @@ compile_err_message(err: CompileErr) -> Utf8String = match err {
       #backend -> "backend error: ",
       #crypto -> "cryptosafe error: ",
       #format -> "format error: ",
+      #importCycle -> "#importCycle: ",
     };
     prefix ++ d.msg
   },
 };
 
-/// Verified summary emitted by `check_source` after parsing, checking, lowering, and validating Low-ZIR.
+/// Verified summary emitted by `check_source` / `check_workspace` after parsing, checking, lowering, and
+/// validating Low-ZIR.
 ///
 /// ## Fields
 /// - [fn_count]: Number of compiled top-level functions.
@@ -114,7 +128,7 @@ compile_err_message(err: CompileErr) -> Utf8String = match err {
 /// - [total_blocks]: Sum of basic blocks across all lowered functions.
 /// - [total_insts]: Sum of Low-ZIR instructions across all lowered functions.
 /// - [cryptosafe_count]: Number of `@cryptosafe` functions verified.
-/// - [has_main]: `true` iff the source module defines a top-level `main` function.
+/// - [has_main]: `true` iff the entry module defines a top-level `main` function.
 struct CheckSummary {
   fn_count: int,
   struct_count: int,
@@ -125,76 +139,89 @@ struct CheckSummary {
   has_main: bool,
 }
 
-/// Resolved signature and `@cryptosafe` metadata for one compiled function.
+/// Resolved signature, static types, and `@cryptosafe` metadata for one compiled function.
 ///
 /// ## Fields
 /// - [sym_idx]: Zero-based symbol index in `Elf64Input.fn_names`.
+/// - [unit_idx]: Owning parsed unit index (`0` for single-file compilations).
 /// - [name]: Surface Zed function name.
-/// - [export_name]: Exported ELF64 symbol name (`"zed_main"` for `"main"`, else [name]).
+/// - [export_name]: Exported ELF64 symbol name (`"zed_main"` for entry `"main"`, else qualified/plain).
 /// - [decl_id]: Arena declaration handle for the unwrapped `#function` node.
 /// - [param_names]: Parameter names in declaration order.
+/// - [param_types]: Resolved static [S1Type] per parameter.
 /// - [param_secret]: Per-parameter `#secret` flags (`0` public, `1` secret).
+/// - [ret_type]: Resolved static return [S1Type].
 /// - [arity]: Number of formal parameters (`param_names.len`).
+/// - [is_local]: `true` when marked `local` (private to owning module).
 /// - [is_cryptosafe]: `true` when `@cryptosafe` is attached to the function.
 /// - [init_sec_gpr]: 16-bit incoming SysV AMD64 GPR secret mask for `mop_verify`.
 struct FnSig {
   sym_idx: int,
+  unit_idx: int,
   name: Utf8String,
   export_name: Utf8String,
   decl_id: DeclId,
   param_names: [Utf8String],
+  param_types: [S1Type],
   param_secret: [int],
+  ret_type: S1Type,
   arity: int,
+  is_local: bool,
   is_cryptosafe: bool,
   init_sec_gpr: int,
 }
 
-/// Scalarized field layout for one top-level `struct` definition.
+/// Scalarized field layout and static field types for one top-level `struct` definition.
 ///
 /// ## Fields
 /// - [name]: Surface struct type name.
 /// - [fields]: Ordered field names.
+/// - [field_types]: Parallel resolved [S1Type] per field.
 /// - [field_index]: `O(1)` lookup mapping each field name to its zero-based slot index.
-struct StructLayout { name: Utf8String, fields: [Utf8String], field_index: Map(Utf8String, int) }
+/// - [is_local]: `true` when marked `local` (private to owning module).
+struct StructLayout {
+  name: Utf8String,
+  fields: [Utf8String],
+  field_types: [S1Type],
+  field_index: Map(Utf8String, int),
+  is_local: bool,
+}
 
-/// Resolved unit-level symbol tables shared across lowering of all functions.
+/// Resolved unit-level symbol tables shared across lowering of all functions in a module or linked workspace.
 ///
 /// ## Fields
 /// - [fns]: Ordered function signatures indexed by `sym_idx`.
-/// - [fn_by_name]: `O(1)` map from surface Zed function name to `sym_idx`.
+/// - [fn_by_name]: `O(1)` map from in-scope surface function name to `sym_idx`.
 /// - [structs]: Ordered struct layouts.
-/// - [struct_by_name]: `O(1)` map from struct name to index in [structs].
-/// - [consts]: `O(1)` map from top-level constant name to folded integer value.
+/// - [struct_by_name]: `O(1)` map from in-scope struct name to index in [structs].
+/// - [consts]: `O(1)` map from in-scope constant name to folded integer value.
+/// - [aliases]: `O(1)` map from in-scope `type` alias name to resolved [S1Type].
 struct ModuleEnv {
   fns: [FnSig],
   fn_by_name: Map(Utf8String, int),
   structs: [StructLayout],
   struct_by_name: Map(Utf8String, int),
   consts: Map(Utf8String, int),
+  aliases: Map(Utf8String, S1Type),
 }
 
 /// Decodes one ASCII digit byte [ch] in [base] (`2`, `8`, `10`, or `16`), or `-1` if invalid.
-///
-/// ## Params
-/// - [ch]: Raw ASCII byte value.
-/// - [base]: Numeric radix (`2`, `8`, `10`, or `16`).
-///
-/// ## Returns
-/// Digit value `0..<base`, or `-1` when invalid.
 local decode_digit(ch: int, base: int) -> int {
   d = if ch >= 48 && ch <= 57 { ch - 48 } else if ch >= 65 && ch <= 70 { ch - 55 } else if ch >= 97
     && ch <= 102 { ch - 87 } else { -1 };
   if d >= 0 && d < base then d else -1
 }
 
-/// Parses a Zed integer literal lexeme (decimal, `0x` hex, `0b` binary, `0o` octal, `_` separators).
+/// Parses a Zed integer literal lexeme (decimal, `0x`, `0b`, `0o`, `_` separators) with strict signed 64-bit
+/// overflow checking (accepting `-9223372036854775808` when [is_neg] is `true`).
 ///
 /// ## Params
 /// - [raw]: Interned integer lexeme text.
+/// - [is_neg]: `true` when immediately preceded by unary `-`.
 ///
 /// ## Returns
-/// Exact signed integer value, or `#badInt` on malformed digits.
-parse_int_lit(raw: Utf8String) -> int | #badInt {
+/// Exact signed 64-bit integer value, or `#badInt` on malformed digits or 64-bit overflow.
+parse_int_lit_signed(raw: Utf8String, is_neg: bool) -> int | #badInt {
   blen = raw.byte_len;
   if blen <= 0 { #badInt } else {
     b0 = raw.byte_at(0) else #outOfBounds -> 0;
@@ -203,6 +230,9 @@ parse_int_lit(raw: Utf8String) -> int | #badInt {
       && (b1 == 98 || b1 == 66) { (2, 2) } else if b0 == 48 && (b1 == 111 || b1 == 79) { (8, 2) } else {
       (10, 0)
     };
+    i64_max = 9223372036854775807;
+    max_q = i64_max div base;
+    max_r = i64_max mod base;
     st = loop {
       initial i = start;
       initial .acc = 0;
@@ -216,10 +246,25 @@ parse_int_lit(raw: Utf8String) -> int | #badInt {
         d = decode_digit(ch, base);
         if d < 0 {
           ok' = false;
+        } else if !is_neg {
+          if acc > max_q || acc == max_q && d > max_r {
+            ok' = false;
+          } else {
+            acc' = acc * base + d;
+            digits' = digits + 1;
+            i' = i + 1;
+          };
         } else {
-          acc' = acc * base + d;
-          digits' = digits + 1;
-          i' = i + 1;
+          // Accumulate as negative so `-2^63` never overflows intermediate signed 64-bit range.
+          neg_lim_q = if d == 0 then 0 - max_q - (if max_r == base - 1 then 1 else 0) else 0
+            - (i64_max - (d - 1)) div base;
+          if acc < neg_lim_q {
+            ok' = false;
+          } else {
+            acc' = acc * base - d;
+            digits' = digits + 1;
+            i' = i + 1;
+          };
         };
       };
     };
@@ -227,18 +272,31 @@ parse_int_lit(raw: Utf8String) -> int | #badInt {
   }
 }
 
+/// Parses an unsigned/non-negative Zed integer literal lexeme (`0..=9223372036854775807`).
+///
+/// ## Params
+/// - [raw]: Interned integer lexeme text.
+///
+/// ## Returns
+/// Exact signed 64-bit integer value, or `#badInt` on malformed digits or overflow.
+parse_int_lit(raw: Utf8String) -> int | #badInt = parse_int_lit_signed(raw, false);
+
 /// Safe fallback [FnSig] used for out-of-bounds default arms.
 ///
 /// ## Returns
 /// Placeholder [FnSig] with `sym_idx = -1`.
 empty_fn_sig() -> FnSig = FnSig(
   sym_idx: -1,
+  unit_idx: 0,
   name: "",
   export_name: "",
   decl_id: -1,
   param_names: [],
+  param_types: [],
   param_secret: [],
+  ret_type: #int,
   arity: 0,
+  is_local: false,
   is_cryptosafe: false,
   init_sec_gpr: 0,
 );
@@ -247,4 +305,10 @@ empty_fn_sig() -> FnSig = FnSig(
 ///
 /// ## Returns
 /// Empty placeholder [StructLayout].
-empty_struct_layout() -> StructLayout = StructLayout(name: "", fields: [], field_index: Map());
+empty_struct_layout() -> StructLayout = StructLayout(
+  name: "",
+  fields: [],
+  field_types: [],
+  field_index: Map(),
+  is_local: false,
+);

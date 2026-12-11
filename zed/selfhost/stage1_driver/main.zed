@@ -3,17 +3,17 @@
 //!
 //! Subcommands:
 //! - `stage1 version`
-//! - `stage1 check <in.zed>`
+//! - `stage1 check <in.zed>` (resolves sibling multi-module imports automatically)
 //! - `stage1 fmt <in.zed>`
-//! - `stage1 emit-obj <in.zed> <out.o>`
+//! - `stage1 emit-obj <in.zed> <out.o>` (multi-module compile -> `x64_full` verify -> ELF64 `.o`)
 
 import span.types.{span_int_to_dec};
 
-import stage1_driver.compiler.{check_source, compile_source_to_elf64_obj};
+import stage1_driver.compiler.{check_workspace, compile_workspace_to_elf64_obj};
 
 import stage1_driver.fmt.{format_source_canon};
 
-import stage1_driver.fs_io.{read_source_file, write_binary_file};
+import stage1_driver.fs_io.{load_workspace_from_disk, read_source_file, write_binary_file};
 
 import stage1_driver.types.{CheckSummary, compile_err_message};
 
@@ -47,10 +47,14 @@ local render_check_summary(s: CheckSummary) -> Utf8String = "ok: functions="
   ++ (if s.has_main then "true" else "false")
   ++ "\n";
 
-/// Runs `check` against already-read UTF-8 source [src].
-local run_check_src(src: Utf8String) -> CliOutcome = match check_source(src) {
+/// Runs `check` against a disk entry file [in_path] (including any transitively imported sibling modules).
+local run_check_path(in_path: Utf8String) -> CliOutcome = match load_workspace_from_disk(in_path) {
+  #ioErr(msg) -> #fail(1, "error: " ++ msg ++ "\n"),
   #err(d) -> #fail(1, compile_err_message(#err(d)) ++ "\n"),
-  summary -> #ok(render_check_summary(summary)),
+  dw -> match check_workspace(dw.sources, dw.entry_name) {
+    #err(d) -> #fail(1, compile_err_message(#err(d)) ++ "\n"),
+    summary -> #ok(render_check_summary(summary)),
+  },
 };
 
 /// Runs `fmt` against already-read UTF-8 source [src].
@@ -59,14 +63,18 @@ local run_fmt_src(src: Utf8String) -> CliOutcome = match format_source_canon(src
   formatted -> #ok(formatted),
 };
 
-/// Runs `emit-obj` against already-read UTF-8 source [src], writing [out_path] strictly on full pass.
-local run_emit_src(src: Utf8String, out_path: Utf8String) -> CliOutcome = match compile_source_to_elf64_obj(
-  src,
+/// Runs `emit-obj` against a disk entry file [in_path], writing [out_path] strictly on full verification.
+local run_emit_path(in_path: Utf8String, out_path: Utf8String) -> CliOutcome = match load_workspace_from_disk(
+  in_path,
 ) {
+  #ioErr(msg) -> #fail(1, "error: " ++ msg ++ "\n"),
   #err(d) -> #fail(1, compile_err_message(#err(d)) ++ "\n"),
-  elf_bytes -> match write_binary_file(out_path, elf_bytes) {
-    #ioErr(msg) -> #fail(1, "error: " ++ msg ++ "\n"),
-    #ok -> #ok("ok: emitted " ++ span_int_to_dec(elf_bytes.len) ++ " bytes to " ++ out_path ++ "\n"),
+  dw -> match compile_workspace_to_elf64_obj(dw.sources, dw.entry_name) {
+    #err(d) -> #fail(1, compile_err_message(#err(d)) ++ "\n"),
+    elf_bytes -> match write_binary_file(out_path, elf_bytes) {
+      #ioErr(msg) -> #fail(1, "error: " ++ msg ++ "\n"),
+      #ok -> #ok("ok: emitted " ++ span_int_to_dec(elf_bytes.len) ++ " bytes to " ++ out_path ++ "\n"),
+    },
   },
 };
 
@@ -75,12 +83,7 @@ local dispatch_stage1(args: [Utf8String]) -> CliOutcome {
   cmd = args[1] else #outOfBounds -> "";
   if cmd == "version" { #ok("zed-stage1 0.1.0 (pure-zed x86_64-linux-elf64)\n") } else if cmd == "check" {
     in_path = args[2] else #outOfBounds -> "";
-    if in_path == "" { #fail(2, "usage: stage1 check <in.zed>\n") } else {
-      match read_source_file(in_path) {
-        #ioErr(msg) -> #fail(1, "error: " ++ msg ++ "\n"),
-        src -> run_check_src(src),
-      }
-    }
+    if in_path == "" then #fail(2, "usage: stage1 check <in.zed>\n") else run_check_path(in_path)
   } else if cmd == "fmt" {
     in_path = args[2] else #outOfBounds -> "";
     if in_path == "" { #fail(2, "usage: stage1 fmt <in.zed>\n") } else {
@@ -92,12 +95,10 @@ local dispatch_stage1(args: [Utf8String]) -> CliOutcome {
   } else if cmd == "emit-obj" {
     in_path = args[2] else #outOfBounds -> "";
     out_path = args[3] else #outOfBounds -> "";
-    if in_path == "" || out_path == "" { #fail(2, "usage: stage1 emit-obj <in.zed> <out.o>\n") } else {
-      match read_source_file(in_path) {
-        #ioErr(msg) -> #fail(1, "error: " ++ msg ++ "\n"),
-        src -> run_emit_src(src, out_path),
-      }
-    }
+    if in_path == "" || out_path == "" then #fail(
+      2,
+      "usage: stage1 emit-obj <in.zed> <out.o>\n",
+    ) else run_emit_path(in_path, out_path)
   } else { #fail(2, "usage: stage1 <version|check|fmt|emit-obj> [args...]\n") }
 }
 

@@ -1,0 +1,364 @@
+//! Pure multi-module workspace discovery, selective import resolution, visibility enforcement (`local` item
+//! rejection), and topological declaration checking for `zed/selfhost/stage1_driver/`.
+//!
+//! Pure module (`PortCaps = []`). Contains zero recursion and zero host filesystem I/O.
+
+import bytes_util.{gi};
+
+import intern.interner.{StringInterner};
+
+import syntax.ast.{AstArena};
+
+import syntax.ast.ids.{DeclId};
+
+import stage1_driver.check.{EnvAccum, check_unit_decls};
+
+import stage1_driver.mod_topo.{ImportSpec, extract_imports, kahn_topo_sort, sanitize_mod_prefix};
+
+import stage1_driver.parse_decl.{parse_stage1_module};
+
+import stage1_driver.s1_types.{S1Type};
+
+import stage1_driver.types.{CompileErr, FnSig, ModuleEnv, StructLayout, err_check};
+
+/// Public export tables of one checked compilation unit available to downstream importers.
+///
+/// ## Fields
+/// - [pub_fns]: Exported function names to global `sym_idx`.
+/// - [pub_structs]: Exported struct names to global struct index.
+/// - [pub_consts]: Exported constant values.
+/// - [pub_aliases]: Exported type aliases.
+/// - [local_names]: Names declared `local` in this unit (rejected if imported).
+struct UnitExports {
+  pub_fns: Map(Utf8String, int),
+  pub_structs: Map(Utf8String, int),
+  pub_consts: Map(Utf8String, int),
+  pub_aliases: Map(Utf8String, S1Type),
+  local_names: Set(Utf8String),
+}
+
+/// One parsed and checked compilation unit inside [WorkspaceEnv].
+///
+/// ## Fields
+/// - [name]: Dotted module name.
+/// - [it]: Module string interner.
+/// - [arena]: Parsed `AstArena`.
+/// - [top_decls]: Top-level declarations.
+/// - [imports]: Extracted [ImportSpec]s.
+/// - [scope]: Resolved per-unit [ModuleEnv] containing own + imported symbols.
+struct ParsedUnit {
+  name: Utf8String,
+  it: StringInterner,
+  arena: AstArena,
+  top_decls: [DeclId],
+  imports: [ImportSpec],
+  scope: ModuleEnv,
+}
+
+/// Complete multi-module checked workspace in dependency-first topological order.
+///
+/// ## Fields
+/// - [units]: Checked [ParsedUnit]s indexed by `unit_idx`.
+/// - [entry_idx]: Index of the entry module inside [units].
+/// - [fns]: Global flat function table across all modules.
+/// - [structs]: Global flat struct table across all modules.
+/// - [total_consts]: Sum of top-level constants across all modules.
+/// - [entry_has_main]: `true` iff the entry module defines `main`.
+struct WorkspaceEnv {
+  units: [ParsedUnit],
+  entry_idx: int,
+  fns: [FnSig],
+  structs: [StructLayout],
+  total_consts: int,
+  entry_has_main: bool,
+}
+
+/// Raw BFS-discovered parsed unit tables before topological checking.
+local struct RawDiscovered {
+  names: [Utf8String],
+  id_by_name: Map(Utf8String, int),
+  its: [StringInterner],
+  arenas: [AstArena],
+  decls_list: [[DeclId]],
+  imps_list: [[ImportSpec]],
+}
+
+/// Iteratively discovers and parses every reachable module starting from [entry_name].
+local discover_modules(sources: Map(Utf8String, Utf8String), entry_name: Utf8String) -> RawDiscovered
+  | CompileErr {
+  disc = loop {
+    initial .queue: [Utf8String] = [entry_name];
+    initial .head = 0;
+    initial .names: [Utf8String] = [];
+    initial .id_by_name: Map(Utf8String, int) = Map();
+    initial .its: [StringInterner] = [];
+    initial .arenas: [AstArena] = [];
+    initial .decls_list: [[DeclId]] = [];
+    initial .imps_list: [[ImportSpec]] = [];
+    initial .err: CompileErr | #none = #none;
+    while head < queue.len && match err { #none -> true, _ -> false };
+    mname = queue[head] else #outOfBounds -> "";
+    head' = head + 1;
+    if !id_by_name.contains(mname) {
+      match sources.get(mname) {
+        #notFound -> {
+          err' = err_check("missing imported module `" ++ mname ++ "`");
+        },
+        src -> match parse_stage1_module(src) {
+          #err(e) -> {
+            err' = #err(e);
+          },
+          parsed -> {
+            (it, arena, top_decls) = parsed;
+            imps = extract_imports(arena, it, top_decls);
+            uid = names.len;
+            names' = names.push(mname);
+            id_by_name' = id_by_name.set(mname, uid);
+            its' = its.push(it);
+            arenas' = arenas.push(arena);
+            decls_list' = decls_list.push(top_decls);
+            imps_list' = imps_list.push(imps);
+            q_next = loop k {
+              initial .qq = queue;
+              while k < imps.len;
+              dep = match imps[k] { #outOfBounds -> "", sp -> sp.mod_name };
+              if !id_by_name.contains(dep) {
+                qq' = qq.push(dep);
+              };
+            }.qq;
+            queue' = q_next;
+          },
+        },
+      };
+    };
+  };
+  match disc.err {
+    #none -> RawDiscovered(
+      names: disc.names,
+      id_by_name: disc.id_by_name,
+      its: disc.its,
+      arenas: disc.arenas,
+      decls_list: disc.decls_list,
+      imps_list: disc.imps_list,
+    ),
+    e -> e,
+  }
+}
+
+/// Applies one unit's [imports] against already-checked [exp_by_mod] into a fresh [EnvAccum].
+local apply_unit_imports(
+  base_acc: EnvAccum,
+  imports: [ImportSpec],
+  exp_by_mod: Map(Utf8String, UnitExports),
+) -> EnvAccum | CompileErr {
+  empty_u_fns: Map(Utf8String, int) = Map();
+  empty_u_structs: Map(Utf8String, int) = Map();
+  empty_u_consts: Map(Utf8String, int) = Map();
+  empty_u_aliases: Map(Utf8String, S1Type) = Map();
+  empty_u_locs: Set(Utf8String) = Set();
+  empty_exp = UnitExports(
+    pub_fns: empty_u_fns,
+    pub_structs: empty_u_structs,
+    pub_consts: empty_u_consts,
+    pub_aliases: empty_u_aliases,
+    local_names: empty_u_locs,
+  );
+  st = loop i {
+    initial .acc = base_acc;
+    initial .err: CompileErr | #none = #none;
+    while i < imports.len && match err { #none -> true, _ -> false };
+    empty_nms: [Utf8String] = [];
+    spec = imports[i]
+      else #outOfBounds -> ImportSpec(mod_name: "", rel_path: "", is_selective: false, names: empty_nms);
+    dep_exp = exp_by_mod.get(spec.mod_name) else #notFound -> empty_exp;
+    if !spec.is_selective {
+      err' = err_check("stage1 requires selective imports `import " ++ spec.mod_name ++ ".{...};`");
+    } else {
+      inner = loop k {
+        initial .a = acc;
+        initial .ierr: CompileErr | #none = #none;
+        while k < spec.names.len && match ierr { #none -> true, _ -> false };
+        sym = spec.names[k] else #outOfBounds -> "";
+        if dep_exp.local_names.contains(sym) {
+          ierr' = err_check("cannot import local symbol `" ++ sym ++ "` from `" ++ spec.mod_name ++ "`");
+        } else if dep_exp.pub_fns.contains(sym) {
+          fidx = dep_exp.pub_fns.get(sym) else #notFound -> 0;
+          a' = a with { fn_by_name = a.fn_by_name.set(sym, fidx) };
+        } else if dep_exp.pub_structs.contains(sym) {
+          sidx = dep_exp.pub_structs.get(sym) else #notFound -> 0;
+          a' = a with {
+            struct_by_name = a.struct_by_name.set(sym, sidx),
+            struct_names = a.struct_names.insert(sym),
+          };
+        } else if dep_exp.pub_consts.contains(sym) {
+          cv = dep_exp.pub_consts.get(sym) else #notFound -> 0;
+          a' = a with { consts = a.consts.set(sym, cv) };
+        } else if dep_exp.pub_aliases.contains(sym) {
+          at = dep_exp.pub_aliases.get(sym) else #notFound -> #any;
+          a' = a with { aliases = a.aliases.set(sym, at) };
+        } else {
+          ierr' = err_check("unknown imported symbol `" ++ sym ++ "` in module `" ++ spec.mod_name ++ "`");
+        };
+      };
+      match inner.ierr {
+        #none -> {
+          acc' = inner.a;
+        },
+        e -> {
+          err' = e;
+        },
+      };
+    };
+  };
+  match st.err { #none -> st.acc, e -> e }
+}
+
+/// Checks one unit at topological index [idx] and returns `(ParsedUnit, UnitExports, EnvAccum)`.
+local check_one_topo_unit(
+  disc: RawDiscovered,
+  raw_u: int,
+  idx: int,
+  entry_name: Utf8String,
+  fns: [FnSig],
+  structs: [StructLayout],
+  exports: Set(Utf8String),
+  exp_by_mod: Map(Utf8String, UnitExports),
+) -> (ParsedUnit, UnitExports, EnvAccum) | CompileErr {
+  uname = disc.names[raw_u] else #outOfBounds -> "";
+  is_ent = uname == entry_name;
+  u_imps = disc.imps_list[raw_u] else #outOfBounds -> [];
+  u_decls = disc.decls_list[raw_u] else #outOfBounds -> [];
+  seed = EnvAccum(
+    fns:,
+    fn_by_name: Map(),
+    pub_fns: Map(),
+    local_names: Set(),
+    exports:,
+    structs:,
+    struct_by_name: Map(),
+    struct_names: Set(),
+    pub_structs: Map(),
+    consts: Map(),
+    pub_consts: Map(),
+    aliases: Map(),
+    pub_aliases: Map(),
+  );
+  match apply_unit_imports(seed, u_imps, exp_by_mod) {
+    #err(e) -> #err(e),
+    imp_acc -> match disc.arenas[raw_u] {
+      #outOfBounds -> err_check("internal missing parsed unit arena"),
+      u_arena -> match disc.its[raw_u] {
+        #outOfBounds -> err_check("internal missing parsed unit interner"),
+        u_it -> match check_unit_decls(
+          u_arena,
+          u_it,
+          u_decls,
+          idx,
+          sanitize_mod_prefix(uname),
+          is_ent,
+          imp_acc,
+        ) {
+          #err(e) -> #err(e),
+          done_acc -> {
+            scope = ModuleEnv(
+              fns: done_acc.fns,
+              fn_by_name: done_acc.fn_by_name,
+              structs: done_acc.structs,
+              struct_by_name: done_acc.struct_by_name,
+              consts: done_acc.consts,
+              aliases: done_acc.aliases,
+            );
+            pu = ParsedUnit(
+              name: uname,
+              it: u_it,
+              arena: u_arena,
+              top_decls: u_decls,
+              imports: u_imps,
+              scope:,
+            );
+            uexp = UnitExports(
+              pub_fns: done_acc.pub_fns,
+              pub_structs: done_acc.pub_structs,
+              pub_consts: done_acc.pub_consts,
+              pub_aliases: done_acc.pub_aliases,
+              local_names: done_acc.local_names,
+            );
+            (pu, uexp, done_acc)
+          },
+        },
+      },
+    },
+  }
+}
+
+/// Parses, topologically orders (`O(V + E)`), validates acyclicity (`#importCycle`), resolves selective
+/// imports, and semantically checks all reachable modules in [sources] starting from [entry_name].
+///
+/// ## Params
+/// - [sources]: Map from dotted module name to UTF-8 `.zed` source text.
+/// - [entry_name]: Dotted name of the entry compilation unit.
+///
+/// ## Returns
+/// Checked [WorkspaceEnv] in dependency-first topological order, or fail-closed [CompileErr].
+build_workspace_env(sources: Map(Utf8String, Utf8String), entry_name: Utf8String) -> WorkspaceEnv
+  | CompileErr = match discover_modules(sources, entry_name) {
+  #err(e) -> #err(e),
+  disc -> match kahn_topo_sort(disc.names, disc.id_by_name, disc.imps_list) {
+    #err(e) -> #err(e),
+    order -> {
+      chk = loop idx {
+        initial .units: [ParsedUnit] = [];
+        initial .fns: [FnSig] = [];
+        initial .structs: [StructLayout] = [];
+        initial .exports: Set(Utf8String) = Set();
+        initial .exp_by_mod: Map(Utf8String, UnitExports) = Map();
+        initial .total_consts = 0;
+        initial .entry_idx = -1;
+        initial .entry_has_main = false;
+        initial .err: CompileErr | #none = #none;
+        while idx < order.len && match err { #none -> true, _ -> false };
+        raw_u = gi(order, idx, 0);
+        match check_one_topo_unit(disc, raw_u, idx, entry_name, fns, structs, exports, exp_by_mod) {
+          #err(e) -> {
+            err' = #err(e);
+          },
+          triple -> {
+            (pu, uexp, done_acc) = triple;
+            units' = units.push(pu);
+            fns' = done_acc.fns;
+            structs' = done_acc.structs;
+            exports' = done_acc.exports;
+            exp_by_mod' = exp_by_mod.set(pu.name, uexp);
+            total_consts' = total_consts + done_acc.consts.len;
+            if pu.name == entry_name {
+              entry_idx' = idx;
+              entry_has_main' = done_acc.fn_by_name.contains("main");
+            };
+          },
+        };
+      };
+      match chk.err {
+        #none -> if chk.fns.len == 0 { err_check("workspace defines no functions") } else {
+          synced = loop i {
+            initial .out: [ParsedUnit] = [];
+            while i < chk.units.len;
+            nxt = match chk.units[i] {
+              #outOfBounds -> out,
+              pu -> out.push(pu with { scope = pu.scope with { fns = chk.fns, structs = chk.structs } }),
+            };
+            out' = nxt;
+          }.out;
+          WorkspaceEnv(
+            units: synced,
+            entry_idx: if chk.entry_idx >= 0 then chk.entry_idx else 0,
+            fns: chk.fns,
+            structs: chk.structs,
+            total_consts: chk.total_consts,
+            entry_has_main: chk.entry_has_main,
+          )
+        },
+        e -> e,
+      }
+    },
+  },
+};

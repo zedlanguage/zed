@@ -1,0 +1,343 @@
+//! Iterative CFG step handlers for `match` expressions and `else #atom -> fallback` (including
+//! `a div b else #divByZero ->` and `xs[i] else #outOfBounds ->`) in `zed/selfhost/stage1_driver/`.
+//!
+//! Pure module (`PortCaps = []`). Contains zero recursion and emits strictly reachable reducible RPO CFGs.
+
+import bytes_util.{gi};
+
+import inst.{CC_E};
+
+import intern.interner.{interner_resolve_or_empty};
+
+import ir.{IR_CMP, TY_I64};
+
+import span.types.{span_synthetic};
+
+import syntax.ast.{arena_pat};
+
+import syntax.ast.expr_ops.{ElseArm, MatchArm};
+
+import stage1_driver.ir_build.{
+  irb_const_i64,
+  irb_emit,
+  irb_emit_br_placeholder,
+  irb_open_block,
+  irb_patch_br_else,
+};
+
+import stage1_driver.lower_ctrl.{finish_branch_arm, join_multi_arms, union_str_sets};
+
+import stage1_driver.lower_frames.{ElseFrame, LowerFrame, LowerRo, Machine, MatchFrame};
+
+import stage1_driver.lower_pat.{
+  bind_pat_vars,
+  check_match_exhaustive,
+  emit_euc_div,
+  emit_pat_test,
+  strip_atom_from_type,
+};
+
+import stage1_driver.lower_util.{expect_bool_vreg, expect_int_vreg, lower_val_type, pop_val};
+
+import stage1_driver.s1_types.{atom_tag_id};
+
+import stage1_driver.types.{CompileErr, err_lower};
+
+/// Steps `#matchArm(mf)` for arm index `mf.idx`.
+local step_match_arm(ro: LowerRo, m: Machine, mf: MatchFrame) -> Machine | CompileErr {
+  arm = mf.arms[mf.idx]
+    else #outOfBounds -> MatchArm(pat: -1, guard: #none, body: -1, span: span_synthetic());
+  is_last = mf.idx + 1 == mf.arms.len;
+  has_guard = match arm.guard { #none -> false, _ -> true };
+  b0 = loop k {
+    initial .cur = m.st.b;
+    while k < mf.next_brs.len;
+    cur' = irb_patch_br_else(cur, gi(mf.next_brs, k, -1), cur.cur_block);
+  }.cur;
+  if is_last && !has_guard {
+    env_arm = bind_pat_vars(ro, mf.base_env, mf.scrut, arm.pat);
+    mf2 = mf with { next_brs = [] };
+    m with {
+      st = m.st with {
+        b = b0,
+        env = env_arm,
+        primed = mf.base_primed,
+        primed_written = mf.base_written,
+        terminated = false,
+      },
+      frames = m.frames.push(#matchArmDone(mf2)).push(#eval(arm.body, mf.in_tail)),
+    }
+  } else {
+    match emit_pat_test(ro, b0, mf.scrut, arm.pat) {
+      #err(e) -> #err(e),
+      (b1, pred_v, is_always) -> {
+        (b2, brs_next) = if is_always { (b1, []) } else {
+          body_blk = b1.block_start.len;
+          (bx, br_i) = irb_emit_br_placeholder(b1, pred_v, body_blk);
+          (by, _bb) = irb_open_block(bx);
+          (by, [br_i])
+        };
+        env_arm = bind_pat_vars(ro, mf.base_env, mf.scrut, arm.pat);
+        mf2 = mf with { next_brs = brs_next };
+        st_arm = m.st with {
+          b = b2,
+          env = env_arm,
+          primed = mf.base_primed,
+          primed_written = mf.base_written,
+          terminated = false,
+        };
+        match arm.guard {
+          #none -> m with {
+            st = st_arm,
+            frames = m.frames.push(#matchArmDone(mf2)).push(#eval(arm.body, mf.in_tail)),
+          },
+          g_eid -> m with {
+            st = st_arm,
+            frames = m.frames.push(#matchGuard(mf2, arm.pat, arm.body)).push(#eval(g_eid, false)),
+          },
+        }
+      },
+    }
+  }
+}
+
+/// Finishes `#elseFbDone(ef)` by lowering the normal non-atom / non-zero path and joining with fallback.
+local step_else_fb_done(ro: LowerRo, m: Machine, ef: ElseFrame) -> Machine | CompileErr = match pop_val(m) {
+  #err(e) -> #err(e),
+  (vs, fb_v) -> match finish_branch_arm(ro, m.st, fb_v, ef.in_tail) {
+    #err(e) -> #err(e),
+    (fb_st, fb_jmp, fb_val) -> {
+      ok_blk = fb_st.b.block_start.len;
+      b1 = irb_patch_br_else(fb_st.b, ef.br_idx, ok_blk);
+      (b2, _ob) = irb_open_block(b1);
+      is_div_case = ef.arms.len == 0;
+      (b3, ok_lv) = if is_div_case {
+        vl = match ef.fb_val { #val(v, _) -> v, _ -> 0 };
+        vr = match ef.ok_val { #val(v, _) -> v, _ -> 1 };
+        (bd, q) = emit_euc_div(b2, vl, vr);
+        (bd, #val(q, #int))
+      } else { (b2, ef.ok_val) };
+      st_ok0 = fb_st with {
+        b = b3,
+        env = ef.base_env,
+        primed = ef.base_primed,
+        primed_written = ef.base_written,
+        terminated = false,
+      };
+      match finish_branch_arm(ro, st_ok0, ok_lv, ef.in_tail) {
+        #err(e) -> #err(e),
+        (ok_st, ok_jmp, ok_val2) -> if fb_jmp < 0 && ok_jmp < 0 {
+          m with { st = ok_st with { terminated = true }, vals = vs.push(#term) }
+        } else {
+          jmps = if fb_jmp >= 0 && ok_jmp >= 0 { [fb_jmp, ok_jmp] } else if fb_jmp >= 0 { [fb_jmp] } else {
+            [ok_jmp]
+          };
+          avs = if fb_jmp >= 0 && ok_jmp >= 0 { [fb_val, ok_val2] } else if fb_jmp >= 0 { [fb_val] } else {
+            [ok_val2]
+          };
+          pms = if fb_jmp >= 0 && ok_jmp >= 0 { [fb_st.primed, ok_st.primed] } else if fb_jmp >= 0 {
+            [fb_st.primed]
+          } else { [ok_st.primed] };
+          wr = union_str_sets(fb_st.primed_written, ok_st.primed_written, ok_st.loop_vars);
+          match join_multi_arms(ok_st, ef.base_env, ef.base_primed, wr, jmps, avs, pms) {
+            #err(e) -> #err(e),
+            (jst, jv) -> m with { st = jst, vals = vs.push(jv) },
+          }
+        },
+      }
+    },
+  },
+};
+
+/// Dispatches `#elseEval(arms, in_tail)` after evaluating the fallible base expression.
+local step_else_eval(ro: LowerRo, m: Machine, arms: [ElseArm], in_tail: bool) -> Machine
+  | CompileErr = match pop_val(m) {
+  #err(e) -> #err(e),
+  (vs, base_lv) -> match base_lv {
+    #tagged(tv, pv, bty) -> match arms[0] {
+      #outOfBounds -> err_lower("empty else handler"),
+      arm -> match arm.pat {
+        #none -> err_lower("missing atom pattern in `else`"),
+        pid -> match arena_pat(ro.arena, pid) {
+          #atom(pa) -> {
+            anm = interner_resolve_or_empty(ro.it, pa.name);
+            (b0, tc) = irb_const_i64(m.st.b, atom_tag_id(anm));
+            (b1, hit) = irb_emit(b0, IR_CMP, TY_I64, tv, tc, CC_E, 0, 0);
+            fb_blk = b1.block_start.len;
+            (b2, br_idx) = irb_emit_br_placeholder(b1, hit, fb_blk);
+            (b3, _fb) = irb_open_block(b2);
+            env_fb = bind_pat_vars(ro, m.st.env, base_lv, pid);
+            ok_ty = strip_atom_from_type(bty, anm);
+            ok_v = if match ok_ty { #int -> true, #bool -> true, _ -> false } then #val(
+              pv,
+              ok_ty,
+            ) else #tagged(tv, pv, ok_ty);
+            ef = ElseFrame(
+              arms:,
+              idx: 1,
+              base_env: m.st.env,
+              base_primed: m.st.primed,
+              base_written: m.st.primed_written,
+              br_idx:,
+              fb_jmp: -1,
+              fb_val: #void,
+              ok_val: ok_v,
+              in_tail:,
+            );
+            m with {
+              st = m.st with { b = b3, env = env_fb, terminated = false },
+              vals = vs,
+              frames = m.frames.push(#elseFbDone(ef)).push(#eval(arm.body, in_tail)),
+            }
+          },
+          _ -> err_lower("stage1 `else` handler requires `#atom` pattern"),
+        },
+      },
+    },
+    _ -> m with { vals = vs.push(base_lv) },
+  },
+};
+
+/// Steps `#elseDivRhs`, `#elseDivDone`, `#elseEval`, and `#elseFbDone` frames.
+local step_else_frames(ro: LowerRo, m: Machine, frame: LowerFrame) -> Machine | CompileErr = match frame {
+  #elseDivRhs(rhs_e, fb_e, in_tail) -> match pop_val(m) {
+    #err(e) -> #err(e),
+    (vs, lv) -> match expect_int_vreg(lv, "div lhs") {
+      #err(e) -> #err(e),
+      vl -> m with {
+        vals = vs,
+        frames = m.frames.push(#elseDivDone(vl, fb_e, in_tail)).push(#eval(rhs_e, false)),
+      },
+    },
+  },
+  #elseDivDone(vl, fb_e, in_tail) -> match pop_val(m) {
+    #err(e) -> #err(e),
+    (vs, rv) -> match expect_int_vreg(rv, "div rhs") {
+      #err(e) -> #err(e),
+      vr -> {
+        (b0, z) = irb_const_i64(m.st.b, 0);
+        (b1, is_z) = irb_emit(b0, IR_CMP, TY_I64, vr, z, CC_E, 0, 0);
+        fb_blk = b1.block_start.len;
+        (b2, br_idx) = irb_emit_br_placeholder(b1, is_z, fb_blk);
+        (b3, _fb) = irb_open_block(b2);
+        ef = ElseFrame(
+          arms: [],
+          idx: 0,
+          base_env: m.st.env,
+          base_primed: m.st.primed,
+          base_written: m.st.primed_written,
+          br_idx:,
+          fb_jmp: -1,
+          fb_val: #val(vl, #int),
+          ok_val: #val(vr, #int),
+          in_tail:,
+        );
+        m with {
+          st = m.st with { b = b3, terminated = false },
+          vals = vs,
+          frames = m.frames.push(#elseFbDone(ef)).push(#eval(fb_e, in_tail)),
+        }
+      },
+    },
+  },
+  #elseEval(arms, in_tail) -> step_else_eval(ro, m, arms, in_tail),
+  #elseFbDone(ef) -> step_else_fb_done(ro, m, ef),
+  _ -> err_lower("internal else dispatch error"),
+};
+
+/// Completes `#matchArmDone(mf)`, advancing to the next arm or joining all arms.
+local step_match_arm_done(ro: LowerRo, m: Machine, mf: MatchFrame) -> Machine | CompileErr = match pop_val(
+  m,
+) {
+  #err(e) -> #err(e),
+  (vs, av) -> match finish_branch_arm(ro, m.st, av, mf.in_tail) {
+    #err(e) -> #err(e),
+    (ast, ajmp, aval) -> {
+      (jmps2, vals2, pms2, wr2) = if ajmp >= 0 {
+        (
+          mf.arm_jmps.push(ajmp),
+          mf.arm_vals.push(aval),
+          mf.arm_primeds.push(ast.primed),
+          union_str_sets(mf.all_written, ast.primed_written, ast.loop_vars),
+        )
+      } else { (mf.arm_jmps, mf.arm_vals, mf.arm_primeds, mf.all_written) };
+      if mf.idx + 1 < mf.arms.len {
+        (b_next, _nb) = irb_open_block(ast.b);
+        mf_nxt = mf with {
+          idx = mf.idx + 1,
+          arm_jmps = jmps2,
+          arm_vals = vals2,
+          arm_primeds = pms2,
+          all_written = wr2,
+        };
+        m with {
+          st = ast with { b = b_next, terminated = false },
+          vals = vs,
+          frames = m.frames.push(#matchArm(mf_nxt)),
+        }
+      } else if jmps2.len == 0 {
+        m with { st = ast with { terminated = true }, vals = vs.push(#term) }
+      } else {
+        match join_multi_arms(ast, mf.base_env, mf.base_primed, wr2, jmps2, vals2, pms2) {
+          #err(e) -> #err(e),
+          (jst, jv) -> m with { st = jst, vals = vs.push(jv) },
+        }
+      }
+    },
+  },
+};
+
+/// Steps `match` and `else #atom -> fallback` worklist frames.
+///
+/// ## Params
+/// - [ro]: Read-only [LowerRo].
+/// - [m]: Active [Machine].
+/// - [frame]: Popped match/else [LowerFrame].
+///
+/// ## Returns
+/// Updated [Machine] or fail-closed [CompileErr].
+step_match_else_frames(ro: LowerRo, m: Machine, frame: LowerFrame) -> Machine | CompileErr = match frame {
+  #matchScrut(arms, in_tail) -> match pop_val(m) {
+    #err(e) -> #err(e),
+    (vs, scrut) -> match check_match_exhaustive(ro, arms, lower_val_type(scrut)) {
+      #err(e) -> #err(e),
+      #ok -> {
+        mf = MatchFrame(
+          arms:,
+          idx: 0,
+          scrut:,
+          base_env: m.st.env,
+          base_primed: m.st.primed,
+          base_written: m.st.primed_written,
+          next_brs: [],
+          arm_jmps: [],
+          arm_vals: [],
+          arm_primeds: [],
+          all_written: m.st.primed_written,
+          in_tail:,
+        );
+        m with { vals = vs, frames = m.frames.push(#matchArm(mf)) }
+      },
+    },
+  },
+  #matchArm(mf) -> step_match_arm(ro, m, mf),
+  #matchGuard(mf, _pid, body_eid) -> match pop_val(m) {
+    #err(e) -> #err(e),
+    (vs, gv) -> match expect_bool_vreg(gv, "match where guard") {
+      #err(e) -> #err(e),
+      vg -> {
+        body_blk = m.st.b.block_start.len;
+        (b1, gbr) = irb_emit_br_placeholder(m.st.b, vg, body_blk);
+        (b2, _bb) = irb_open_block(b1);
+        mf2 = mf with { next_brs = mf.next_brs.push(gbr) };
+        m with {
+          st = m.st with { b = b2 },
+          vals = vs,
+          frames = m.frames.push(#matchArmDone(mf2)).push(#eval(body_eid, mf.in_tail)),
+        }
+      },
+    },
+  },
+  #matchArmDone(mf) -> step_match_arm_done(ro, m, mf),
+  _ -> step_else_frames(ro, m, frame),
+};

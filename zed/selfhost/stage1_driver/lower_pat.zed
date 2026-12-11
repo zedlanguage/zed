@@ -1,0 +1,301 @@
+//! Pattern exhaustiveness checking, pattern predicate & binding emission, union atom stripping, and exact
+//! Euclidean `div`/`mod` emission helpers for `zed/selfhost/stage1_driver/`.
+//!
+//! Pure module (`PortCaps = []`). Contains zero recursion and zero higher-order callbacks.
+
+import bytes_util.{gi};
+
+import inst.{CC_E, CC_G, CC_L};
+
+import intern.interner.{interner_resolve_or_empty};
+
+import ir.{IR_ADD, IR_AND, IR_CMP, IR_DIV, IR_MOD, IR_MUL, IR_OR, IR_SELECT, IR_SUB, TY_I64};
+
+import syntax.ast.{arena_pat};
+
+import syntax.ast.expr_ops.{MatchArm};
+
+import syntax.ast.ids.{PatId};
+
+import stage1_driver.ir_build.{IrBuilder, irb_const_i64, irb_emit};
+
+import stage1_driver.lower_frames.{LowerRo, LowerVal};
+
+import stage1_driver.s1_types.{S1Type, atom_tag_id, s1_union_members};
+
+import stage1_driver.types.{CompileErr, err_check, err_lower, parse_int_lit_signed};
+
+/// Emits exact Euclidean integer division `a div b` (`a.div_euclid(b)`) matching host `zedc` bit-for-bit.
+///
+/// ## Params
+/// - [b]: Active [IrBuilder].
+/// - [va]: Dividend vreg.
+/// - [vb]: Non-zero divisor vreg.
+///
+/// ## Returns
+/// Pair `(updated_builder, quotient_vreg)`.
+emit_euc_div(b: IrBuilder, va: int, vb: int) -> (IrBuilder, int) {
+  (b1, q) = irb_emit(b, IR_DIV, TY_I64, va, vb, 0, 0, 0);
+  (b2, qb) = irb_emit(b1, IR_MUL, TY_I64, q, vb, 0, 0, 0);
+  (b3, r) = irb_emit(b2, IR_SUB, TY_I64, va, qb, 0, 0, 0);
+  (b4, z) = irb_const_i64(b3, 0);
+  (b5, r_neg) = irb_emit(b4, IR_CMP, TY_I64, r, z, CC_L, 0, 0);
+  (b6, b_pos) = irb_emit(b5, IR_CMP, TY_I64, vb, z, CC_G, 0, 0);
+  (b7, m1) = irb_const_i64(b6, -1);
+  (b8, p1) = irb_const_i64(b7, 1);
+  (b9, adj) = irb_emit(b8, IR_SELECT, TY_I64, b_pos, m1, p1, 0, 0);
+  (b10, q_adj) = irb_emit(b9, IR_ADD, TY_I64, q, adj, 0, 0, 0);
+  irb_emit(b10, IR_SELECT, TY_I64, r_neg, q_adj, q, 0, 0)
+}
+
+/// Emits exact Euclidean non-negative modulus `a mod b` (`a.rem_positive(b)`) matching host `zedc`.
+///
+/// ## Params
+/// - [b]: Active [IrBuilder].
+/// - [va]: Dividend vreg.
+/// - [vb]: Positive modulus vreg.
+///
+/// ## Returns
+/// Pair `(updated_builder, remainder_vreg)`.
+emit_euc_mod(b: IrBuilder, va: int, vb: int) -> (IrBuilder, int) {
+  (b1, r) = irb_emit(b, IR_MOD, TY_I64, va, vb, 0, 0, 0);
+  (b2, z) = irb_const_i64(b1, 0);
+  (b3, r_neg) = irb_emit(b2, IR_CMP, TY_I64, r, z, CC_L, 0, 0);
+  (b4, rb) = irb_emit(b3, IR_ADD, TY_I64, r, vb, 0, 0, 0);
+  irb_emit(b4, IR_SELECT, TY_I64, r_neg, rb, r, 0, 0)
+}
+
+/// Checks static exhaustiveness and unreachable post-catch-all arms of [arms] against [scrut_ty].
+///
+/// ## Params
+/// - [ro]: Read-only [LowerRo].
+/// - [arms]: Ordered `MatchArm` list.
+/// - [scrut_ty]: Static [S1Type] of the scrutinee.
+///
+/// ## Returns
+/// `#ok` when exhaustive, or fail-closed [CompileErr].
+check_match_exhaustive(ro: LowerRo, arms: [MatchArm], scrut_ty: S1Type) -> #ok | CompileErr {
+  if arms.len == 0 { err_check("non-exhaustive `match`: empty arm list") } else {
+    cov = loop i {
+      initial .all = false;
+      initial .dead_after = false;
+      initial .atoms: Set(Utf8String) = Set();
+      initial .has_t = false;
+      initial .has_f = false;
+      while i < arms.len && !dead_after;
+      if all {
+        dead_after' = true;
+      } else {
+        step = match arms[i] {
+          #outOfBounds -> (all, atoms, has_t, has_f),
+          arm -> match arm.guard {
+            #none -> match arena_pat(ro.arena, arm.pat) {
+              #wild -> (true, atoms, has_t, has_f),
+              #name(_) -> (true, atoms, has_t, has_f),
+              #bool(flag) -> if flag then (all, atoms, true, has_f) else (all, atoms, has_t, true),
+              #atom(pa) -> {
+                anm = interner_resolve_or_empty(ro.it, pa.name);
+                sub_any = pa.ordered.len == 0
+                  || match arena_pat(ro.arena, gi(pa.ordered, 0, -1)) {
+                    #wild -> true,
+                    #name(_) -> true,
+                    _ -> false,
+                  };
+                (all, if sub_any then atoms.insert(anm) else atoms, has_t, has_f)
+              },
+              #or(ps) -> {
+                sub = loop j {
+                  initial .sa = atoms;
+                  initial .st = has_t;
+                  initial .sf = has_f;
+                  while j < ps.len;
+                  sstep = match arena_pat(ro.arena, gi(ps, j, -1)) {
+                    #atom(pa) -> (sa.insert(interner_resolve_or_empty(ro.it, pa.name)), st, sf),
+                    #bool(fl) -> if fl then (sa, true, sf) else (sa, st, true),
+                    _ -> (sa, st, sf),
+                  };
+                  (sa', st', sf') = sstep;
+                };
+                (all, sub.sa, sub.st, sub.sf)
+              },
+              _ -> (all, atoms, has_t, has_f),
+            },
+            _ -> (all, atoms, has_t, has_f),
+          },
+        };
+        (all', atoms', has_t', has_f') = step;
+      };
+    };
+    if cov.dead_after { err_check("unreachable `match` arm after catch-all pattern") } else if cov.all {
+      #ok
+    } else {
+      members = s1_union_members(scrut_ty);
+      ok = loop k {
+        initial .yes = true;
+        while k < members.len && yes;
+        hit = match members[k] {
+          #outOfBounds -> false,
+          #atom(nm) -> cov.atoms.contains(nm),
+          #atomVal(nm, _) -> cov.atoms.contains(nm),
+          #bool -> cov.has_t && cov.has_f,
+          _ -> false,
+        };
+        if !hit {
+          yes' = false;
+        };
+      }.yes;
+      if ok then #ok else err_check("non-exhaustive `match`: missing pattern coverage")
+    }
+  }
+}
+
+/// Emits a boolean predicate vreg testing one atomic (non-`#or`) pattern [pid] against [scrut].
+local emit_single_pat_test(ro: LowerRo, b: IrBuilder, scrut: LowerVal, pid: PatId) -> (IrBuilder, int, bool)
+  | CompileErr = match arena_pat(ro.arena, pid) {
+  #wild -> (b, -1, true),
+  #name(_) -> (b, -1, true),
+  #bool(flag) -> match scrut {
+    #val(v, _) -> {
+      (b1, c) = irb_const_i64(b, if flag then 1 else 0);
+      (b2, eq) = irb_emit(b1, IR_CMP, TY_I64, v, c, CC_E, 0, 0);
+      (b2, eq, false)
+    },
+    #tagged(tv, pv, _) -> {
+      (b1, z) = irb_const_i64(b, 0);
+      (b2, t0) = irb_emit(b1, IR_CMP, TY_I64, tv, z, CC_E, 0, 0);
+      (b3, c) = irb_const_i64(b2, if flag then 1 else 0);
+      (b4, pe) = irb_emit(b3, IR_CMP, TY_I64, pv, c, CC_E, 0, 0);
+      (b5, ok) = irb_emit(b4, IR_AND, TY_I64, t0, pe, 0, 0, 0);
+      (b5, ok, false)
+    },
+    _ -> err_check("type mismatch matching bool pattern"),
+  },
+  #int(pi) -> match parse_int_lit_signed(interner_resolve_or_empty(ro.it, pi.text), pi.neg) {
+    #badInt -> err_check("malformed integer literal in match pattern"),
+    n -> match scrut {
+      #val(v, _) -> {
+        (b1, c) = irb_const_i64(b, n);
+        (b2, eq) = irb_emit(b1, IR_CMP, TY_I64, v, c, CC_E, 0, 0);
+        (b2, eq, false)
+      },
+      #tagged(tv, pv, _) -> {
+        (b1, z) = irb_const_i64(b, 0);
+        (b2, t0) = irb_emit(b1, IR_CMP, TY_I64, tv, z, CC_E, 0, 0);
+        (b3, c) = irb_const_i64(b2, n);
+        (b4, pe) = irb_emit(b3, IR_CMP, TY_I64, pv, c, CC_E, 0, 0);
+        (b5, ok) = irb_emit(b4, IR_AND, TY_I64, t0, pe, 0, 0, 0);
+        (b5, ok, false)
+      },
+      _ -> err_check("type mismatch matching integer pattern"),
+    },
+  },
+  #atom(pa) -> match scrut {
+    #tagged(tv, _pv, _) -> {
+      anm = interner_resolve_or_empty(ro.it, pa.name);
+      (b1, tc) = irb_const_i64(b, atom_tag_id(anm));
+      (b2, eq) = irb_emit(b1, IR_CMP, TY_I64, tv, tc, CC_E, 0, 0);
+      (b2, eq, false)
+    },
+    _ -> err_check("type mismatch: atom pattern requires tagged scrutinee"),
+  },
+  _ -> err_lower("unsupported pattern form in stage1 match"),
+};
+
+/// Emits a boolean predicate vreg (`0` or `1`) testing whether [scrut] matches pattern [pid] (including `#or`
+/// pattern alternatives).
+///
+/// ## Params
+/// - [ro]: Read-only [LowerRo].
+/// - [b]: Active [IrBuilder].
+/// - [scrut]: Evaluated scrutinee [LowerVal].
+/// - [pid]: Pattern handle.
+///
+/// ## Returns
+/// Triple `(updated_builder, pred_vreg_or_neg1, always_matches)` or fail-closed [CompileErr].
+emit_pat_test(ro: LowerRo, b: IrBuilder, scrut: LowerVal, pid: PatId) -> (IrBuilder, int, bool)
+  | CompileErr = match arena_pat(ro.arena, pid) {
+  #or(ps) -> {
+    st = loop k {
+      initial .cb = b;
+      initial .acc = -1;
+      initial .always = false;
+      initial .err: CompileErr | #none = #none;
+      while k < ps.len && !always && match err { #none -> true, _ -> false };
+      match emit_single_pat_test(ro, cb, scrut, gi(ps, k, -1)) {
+        #err(e) -> {
+          err' = #err(e);
+        },
+        (bn, pv, is_any) -> if is_any {
+          cb' = bn;
+          always' = true;
+        } else if acc < 0 {
+          cb' = bn;
+          acc' = pv;
+        } else {
+          (bn2, ored) = irb_emit(bn, IR_OR, TY_I64, acc, pv, 0, 0, 0);
+          cb' = bn2;
+          acc' = ored;
+        },
+      };
+    };
+    match st.err { #none -> (st.cb, st.acc, st.always), e -> e }
+  },
+  _ -> emit_single_pat_test(ro, b, scrut, pid),
+};
+
+/// Binds any variables introduced by pattern [pid] against [scrut] into [env].
+///
+/// ## Params
+/// - [ro]: Read-only [LowerRo].
+/// - [env]: Base lexical environment.
+/// - [scrut]: Scrutinee [LowerVal].
+/// - [pid]: Pattern handle.
+///
+/// ## Returns
+/// Extended lexical environment.
+bind_pat_vars(ro: LowerRo, env: Map(Utf8String, LowerVal), scrut: LowerVal, pid: PatId) -> Map(
+  Utf8String,
+  LowerVal,
+) = match arena_pat(ro.arena, pid) {
+  #name(sym) -> {
+    nm = interner_resolve_or_empty(ro.it, sym);
+    bound = match scrut { #tagged(_tv, pv, _ty) -> #val(pv, #int), other -> other };
+    env.set(nm, bound)
+  },
+  #atom(pa) -> if pa.ordered.len == 1 {
+    match arena_pat(ro.arena, gi(pa.ordered, 0, -1)) {
+      #name(bsym) -> match scrut {
+        #tagged(_tv, pv, _ty) -> env.set(interner_resolve_or_empty(ro.it, bsym), #val(pv, #int)),
+        _ -> env,
+      },
+      _ -> env,
+    }
+  } else { env },
+  _ -> env,
+};
+
+/// Strips atom name [atom_nm] from union type [ty] after `else #atom_nm -> fallback` handles it.
+///
+/// ## Params
+/// - [ty]: Original union [S1Type].
+/// - [atom_nm]: Handled atom name.
+///
+/// ## Returns
+/// Narrowed remaining [S1Type].
+strip_atom_from_type(ty: S1Type, atom_nm: Utf8String) -> S1Type {
+  ms = s1_union_members(ty);
+  rem = loop k {
+    initial .out: [S1Type] = [];
+    while k < ms.len;
+    drop = match ms[k] {
+      #outOfBounds -> true,
+      #atom(nm) -> nm == atom_nm,
+      #atomVal(nm, _) -> nm == atom_nm,
+      _ -> false,
+    };
+    if !drop {
+      out' = out.push(ms[k] else #outOfBounds -> #int);
+    };
+  }.out;
+  if rem.len == 0 then #int else if rem.len == 1 then (rem[0] else #outOfBounds -> #int) else #union(rem)
+}

@@ -1,11 +1,13 @@
-//! Iterative parser step handlers for operators, parentheses/tuples, arrays, records, calls, indexing, and
-//! `with` updates in `zed/selfhost/stage1_driver/`.
+//! Iterative parser step handlers for operators, parentheses/tuples, arrays, records, calls, method calls,
+//! indexing, and `with` updates in `zed/selfhost/stage1_driver/`.
 //!
 //! Pure module (`PortCaps = []`). Contains zero recursion and zero higher-order callbacks.
 
+import intern.interner.{SymId};
+
 import span.types.{Span};
 
-import syntax.ast.expr.{ExprBinary, ExprCall, ExprIndex, ExprUnary, ExprWith};
+import syntax.ast.expr.{ExprBinary, ExprCall, ExprIndex, ExprMethodCall, ExprUnary, ExprWith};
 
 import syntax.ast.expr_ops.{CallArg, FieldUpdate, RecordField};
 
@@ -43,7 +45,7 @@ local step_with_index(m: PMach, frame: PFrame) -> PMach | CompileErr = match fra
       match fp_cur(p1) {
         #eq -> m with {
           p = fp_bump(p1),
-          frames = m.frames.push(#withPush(recv, sp, acc, fnm)).push(#expr(1, false)),
+          frames = m.frames.push(#withPush(recv, sp, acc, fnm)).push(#expr(0, false)),
         },
         k -> err_parse("expected `=` in `with` update, found `" ++ tok_describe(k) ++ "`"),
       }
@@ -61,7 +63,72 @@ local step_with_index(m: PMach, frame: PFrame) -> PMach | CompileErr = match fra
   _ -> err_parse("internal parser call/with dispatch error"),
 };
 
-/// Steps `#callNext`, `#callPush`, `#mkIndex`, `#withNext`, and `#withPush` frames.
+/// Steps `#mcallNext` and `#mcallPush` method-call argument frames.
+local step_mcall_frames(m: PMach, frame: PFrame) -> PMach | CompileErr = match frame {
+  #mcallNext(recv, msym, sp, acc) -> match fp_cur(m.p) {
+    #rParen -> emit_expr(
+      m with { p = fp_bump(m.p) },
+      #methodCall(ExprMethodCall(receiver: recv, method: msym, args: acc)),
+      fp_merge(sp, fp_span(m.p)),
+    ),
+    #ident(lsym) -> if match fp_tok_at(m.p, 1).kind { #colon -> true, _ -> false } {
+      asp = fp_span(m.p);
+      p2 = fp_bump(fp_bump(m.p));
+      match fp_cur(p2) {
+        #comma -> m with {
+          p = fp_bump(p2),
+          frames = m.frames.push(
+            #mcallNext(recv, msym, sp, acc.push(CallArg(label: lsym, value: #none, span: asp))),
+          ),
+        },
+        #rParen -> emit_expr(
+          m with { p = fp_bump(p2) },
+          #methodCall(
+            ExprMethodCall(
+              receiver: recv,
+              method: msym,
+              args: acc.push(CallArg(label: lsym, value: #none, span: asp)),
+            ),
+          ),
+          fp_merge(sp, fp_span(p2)),
+        ),
+        _ -> m with {
+          p = p2,
+          frames = m.frames.push(#mcallPush(recv, msym, sp, acc, lsym, asp)).push(#expr(0, false)),
+        },
+      }
+    } else {
+      m with {
+        frames = m.frames.push(#mcallPush(recv, msym, sp, acc, #none, fp_span(m.p))).push(#expr(0, false)),
+      }
+    },
+    _ -> m with {
+      frames = m.frames.push(#mcallPush(recv, msym, sp, acc, #none, fp_span(m.p))).push(#expr(0, false)),
+    },
+  },
+  #mcallPush(recv, msym, sp, acc, lbl, asp) -> match pop_expr(m) {
+    #err(e) -> #err(e),
+    (es, av) -> {
+      acc2 = acc.push(CallArg(label: lbl, value: av, span: asp));
+      match fp_cur(m.p) {
+        #comma -> m with {
+          p = fp_bump(m.p),
+          exprs = es,
+          frames = m.frames.push(#mcallNext(recv, msym, sp, acc2)),
+        },
+        #rParen -> emit_expr(
+          m with { p = fp_bump(m.p), exprs = es },
+          #methodCall(ExprMethodCall(receiver: recv, method: msym, args: acc2)),
+          fp_merge(sp, fp_span(m.p)),
+        ),
+        k -> err_parse("expected `,` or `)` in method call, found `" ++ tok_describe(k) ++ "`"),
+      }
+    },
+  },
+  _ -> step_with_index(m, frame),
+};
+
+/// Steps `#callNext`, `#callPush`, `#mcallNext`, `#mcallPush`, `#mkIndex`, `#withNext`, and `#withPush`.
 local step_call_and_with(m: PMach, frame: PFrame) -> PMach | CompileErr = match frame {
   #callNext(recv, sp, acc) -> match fp_cur(m.p) {
     #rParen -> emit_expr(
@@ -86,14 +153,14 @@ local step_call_and_with(m: PMach, frame: PFrame) -> PMach | CompileErr = match 
         ),
         _ -> m with {
           p = p2,
-          frames = m.frames.push(#callPush(recv, sp, acc, lsym, asp)).push(#expr(1, false)),
+          frames = m.frames.push(#callPush(recv, sp, acc, lsym, asp)).push(#expr(0, false)),
         },
       }
     } else {
-      m with { frames = m.frames.push(#callPush(recv, sp, acc, #none, fp_span(m.p))).push(#expr(1, false)) }
+      m with { frames = m.frames.push(#callPush(recv, sp, acc, #none, fp_span(m.p))).push(#expr(0, false)) }
     },
     _ -> m with {
-      frames = m.frames.push(#callPush(recv, sp, acc, #none, fp_span(m.p))).push(#expr(1, false)),
+      frames = m.frames.push(#callPush(recv, sp, acc, #none, fp_span(m.p))).push(#expr(0, false)),
     },
   },
   #callPush(recv, sp, acc, lbl, asp) -> match pop_expr(m) {
@@ -111,10 +178,10 @@ local step_call_and_with(m: PMach, frame: PFrame) -> PMach | CompileErr = match 
       }
     },
   },
-  _ -> step_with_index(m, frame),
+  _ -> step_mcall_frames(m, frame),
 };
 
-/// Steps `#recNext` and `#recPush` record-literal frames.
+/// Steps `#recNext` record-literal frames.
 local step_rec_frames(m: PMach, sp: Span, acc: [RecordField]) -> PMach | CompileErr = match fp_cur(m.p) {
   #rBrace -> emit_expr(m with { p = fp_bump(m.p) }, #record(acc), fp_merge(sp, fp_span(m.p))),
   #ident(fnm) -> {
@@ -133,7 +200,7 @@ local step_rec_frames(m: PMach, sp: Span, acc: [RecordField]) -> PMach | Compile
             #record(acc.push(RecordField(name: fnm, value: #none, span: fsp))),
             fp_merge(sp, fp_span(p2)),
           ),
-          _ -> m with { p = p2, frames = m.frames.push(#recPush(sp, acc, fnm, fsp)).push(#expr(1, false)) },
+          _ -> m with { p = p2, frames = m.frames.push(#recPush(sp, acc, fnm, fsp)).push(#expr(0, false)) },
         }
       },
       k -> err_parse("expected `:` after record field, found `" ++ tok_describe(k) ++ "`"),
@@ -142,7 +209,7 @@ local step_rec_frames(m: PMach, sp: Span, acc: [RecordField]) -> PMach | Compile
   k -> err_parse("expected record field or `}`, found `" ++ tok_describe(k) ++ "`"),
 };
 
-/// Steps operator, tuple, array, record, call, index, and `with` accumulation frames.
+/// Steps operator, tuple, array, record, call, method-call, index, and `with` accumulation frames.
 ///
 /// ## Params
 /// - [m]: Active [PMach].
@@ -175,7 +242,7 @@ step_delim_frames(m: PMach, frame: PFrame) -> PMach | CompileErr = match frame {
             _ -> m with {
               p = p1,
               exprs = es,
-              frames = m.frames.push(#parenItem(sp, acc2, true)).push(#expr(1, false)),
+              frames = m.frames.push(#parenItem(sp, acc2, true)).push(#expr(0, false)),
             },
           }
         },
@@ -202,7 +269,7 @@ step_delim_frames(m: PMach, frame: PFrame) -> PMach | CompileErr = match frame {
             _ -> m with {
               p = p1,
               exprs = es,
-              frames = m.frames.push(#arrItem(sp, acc2)).push(#expr(1, false)),
+              frames = m.frames.push(#arrItem(sp, acc2)).push(#expr(0, false)),
             },
           }
         },

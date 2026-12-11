@@ -2,9 +2,10 @@
 //! `syntax.ast.AstArena` (`zed/selfhost/stage1_driver/`).
 //!
 //! Pure module (`PortCaps = []`). Executes with `O(1)` native call stack, zero recursion, and zero
-//! higher-order callbacks.
+//! higher-order callbacks across arithmetic, calls, method calls, `if`/`else`, `match`, `else #atom ->`,
+//! `loop`, structs/records, tuples, and arrays.
 
-import syntax.ast.expr.{ExprCall, ExprField};
+import syntax.ast.expr.{ExprCall, ExprField, ExprMethodCall};
 
 import syntax.ast.ids.{ExprId};
 
@@ -28,9 +29,11 @@ import stage1_driver.parse_delim.{step_delim_frames};
 
 import stage1_driver.parse_frames.{PFrame, PMach, emit_expr, pop_expr};
 
+import stage1_driver.parse_match.{fp_parse_pat, step_match_else_frames};
+
 import stage1_driver.types.{CompileErr, err_parse};
 
-/// Parses a compound primary (`(`, `[`, `{`, `if`, `loop`) at `#expr(min_prec, stop_brace)`.
+/// Parses a compound primary (`(`, `[`, `{`, `if`, `match`, `loop`) at `#expr(min_prec, stop_brace)`.
 local step_compound_primary(m: PMach, min_prec: int, stop_brace: bool) -> PMach | CompileErr {
   p = m.p;
   sp = fp_span(p);
@@ -47,7 +50,7 @@ local step_compound_primary(m: PMach, min_prec: int, stop_brace: bool) -> PMach 
           frames = m.frames
             .push(#afterAtom(min_prec, stop_brace))
             .push(#parenItem(sp, [], false))
-            .push(#expr(1, false)),
+            .push(#expr(0, false)),
         },
       }
     },
@@ -63,7 +66,7 @@ local step_compound_primary(m: PMach, min_prec: int, stop_brace: bool) -> PMach 
           frames = m.frames
             .push(#afterAtom(min_prec, stop_brace))
             .push(#arrItem(sp, []))
-            .push(#expr(1, false)),
+            .push(#expr(0, false)),
         },
       }
     },
@@ -83,7 +86,11 @@ local step_compound_primary(m: PMach, min_prec: int, stop_brace: bool) -> PMach 
       frames = m.frames
         .push(#afterAtom(min_prec, stop_brace))
         .push(#ifCond(sp, min_prec, stop_brace))
-        .push(#expr(1, true)),
+        .push(#expr(0, true)),
+    },
+    #kw(#match) -> m with {
+      p = fp_bump(p),
+      frames = m.frames.push(#afterAtom(min_prec, stop_brace)).push(#matchScrut(sp)).push(#expr(0, true)),
     },
     #kw(#loop) -> {
       p1 = fp_bump(p);
@@ -152,7 +159,81 @@ local step_primary(m: PMach, min_prec: int, stop_brace: bool) -> PMach | Compile
   }
 }
 
-/// Steps postfix suffixes (`(...)`, `.f`, `[i]`, `with { ... }`) and binary precedence climbing.
+/// Steps `.field` / `.method(...)` postfix syntax after an atom expression.
+local step_dot_suffix(m: PMach, min_prec: int, stop_brace: bool) -> PMach | CompileErr {
+  p = m.p;
+  sp = fp_span(p);
+  match pop_expr(m) {
+    #err(e) -> #err(e),
+    (es, recv) -> {
+      p1 = fp_bump(p);
+      match fp_cur(p1) {
+        #ident(fsym) -> {
+          p2 = fp_bump(p1);
+          match fp_cur(p2) {
+            #lParen -> {
+              p3 = fp_bump(p2);
+              match fp_cur(p3) {
+                #rParen -> {
+                  m1 = emit_expr(
+                    m with { p = fp_bump(p3), exprs = es },
+                    #methodCall(ExprMethodCall(receiver: recv, method: fsym, args: [])),
+                    fp_merge(sp, fp_span(p3)),
+                  );
+                  m1 with { frames = m1.frames.push(#afterAtom(min_prec, stop_brace)) }
+                },
+                _ -> m with {
+                  p = p3,
+                  exprs = es,
+                  frames = m.frames
+                    .push(#afterAtom(min_prec, stop_brace))
+                    .push(#mcallNext(recv, fsym, sp, [])),
+                },
+              }
+            },
+            _ -> {
+              m1 = emit_expr(
+                m with { p = p2, exprs = es },
+                #field(ExprField(receiver: recv, field: fsym)),
+                fp_merge(sp, fp_span(p1)),
+              );
+              m1 with { frames = m1.frames.push(#afterAtom(min_prec, stop_brace)) }
+            },
+          }
+        },
+        k -> err_parse("expected field or method name after `.`, found `" ++ tok_describe(k) ++ "`"),
+      }
+    },
+  }
+}
+
+/// Parses `else #atom -> fallback` when at `min_prec == 0` in `#afterAtom`.
+local step_else_tail(m: PMach, min_prec: int, stop_brace: bool) -> PMach | CompileErr {
+  p = m.p;
+  sp = fp_span(p);
+  if min_prec == 0 && match fp_tok_at(p, 1).kind { #atom(_) -> true, _ -> false } {
+    match pop_expr(m) {
+      #err(e) -> #err(e),
+      (es, base) -> match fp_parse_pat(fp_bump(p)) {
+        #err(e) -> #err(e),
+        (p2, pid) -> match fp_cur(p2) {
+          #arrow -> m with {
+            p = fp_bump(p2),
+            exprs = es,
+            frames = m.frames
+              .push(#afterAtom(min_prec, stop_brace))
+              .push(#elseArmBody(sp, base, [], pid, sp))
+              .push(#expr(1, stop_brace)),
+          },
+          k -> err_parse("expected `->` after `else` atom pattern, found `" ++ tok_describe(k) ++ "`"),
+        },
+      },
+    }
+  } else { m }
+}
+
+/// Steps postfix suffixes (`(...)`, `.f`, `.m(...)`, `[i]`, `with { ... }`), `else #atom ->`, and binary
+/// precedence climbing.
 local step_after_atom(m: PMach, min_prec: int, stop_brace: bool) -> PMach | CompileErr {
   p = m.p;
   sp = fp_span(p);
@@ -178,23 +259,7 @@ local step_after_atom(m: PMach, min_prec: int, stop_brace: bool) -> PMach | Comp
         }
       },
     },
-    #dot -> match pop_expr(m) {
-      #err(e) -> #err(e),
-      (es, recv) -> {
-        p1 = fp_bump(p);
-        match fp_cur(p1) {
-          #ident(fsym) -> {
-            m1 = emit_expr(
-              m with { p = fp_bump(p1), exprs = es },
-              #field(ExprField(receiver: recv, field: fsym)),
-              fp_merge(sp, fp_span(p1)),
-            );
-            m1 with { frames = m1.frames.push(#afterAtom(min_prec, stop_brace)) }
-          },
-          k -> err_parse("expected field name after `.`, found `" ++ tok_describe(k) ++ "`"),
-        }
-      },
-    },
+    #dot -> step_dot_suffix(m, min_prec, stop_brace),
     #lBracket -> match pop_expr(m) {
       #err(e) -> #err(e),
       (es, recv) -> m with {
@@ -203,7 +268,7 @@ local step_after_atom(m: PMach, min_prec: int, stop_brace: bool) -> PMach | Comp
         frames = m.frames
           .push(#afterAtom(min_prec, stop_brace))
           .push(#mkIndex(recv, sp))
-          .push(#expr(1, false)),
+          .push(#expr(0, false)),
       },
     },
     #kw(#with) -> if !stop_brace && match fp_tok_at(p, 1).kind { #lBrace -> true, _ -> false } {
@@ -216,6 +281,7 @@ local step_after_atom(m: PMach, min_prec: int, stop_brace: bool) -> PMach | Comp
         },
       }
     } else { m },
+    #kw(#else) -> step_else_tail(m, min_prec, stop_brace),
     k -> match fp_tok_binop(k) {
       #none -> m,
       (op, prec) -> if prec >= min_prec {
@@ -247,9 +313,16 @@ local step_pmach(m: PMach, frame: PFrame) -> PMach | CompileErr = match frame {
   #recPush(_, _, _, _) -> step_delim_frames(m, frame),
   #callNext(_, _, _) -> step_delim_frames(m, frame),
   #callPush(_, _, _, _, _) -> step_delim_frames(m, frame),
+  #mcallNext(_, _, _, _) -> step_delim_frames(m, frame),
+  #mcallPush(_, _, _, _, _, _) -> step_delim_frames(m, frame),
   #mkIndex(_, _) -> step_delim_frames(m, frame),
   #withNext(_, _, _) -> step_delim_frames(m, frame),
   #withPush(_, _, _, _) -> step_delim_frames(m, frame),
+  #matchScrut(_) -> step_match_else_frames(m, frame),
+  #matchArmNext(_, _, _) -> step_match_else_frames(m, frame),
+  #matchArmGuard(_, _, _, _, _) -> step_match_else_frames(m, frame),
+  #matchArmBody(_, _, _, _, _, _) -> step_match_else_frames(m, frame),
+  #elseArmBody(_, _, _, _, _) -> step_match_else_frames(m, frame),
   _ -> step_ctrl_frames(m, frame),
 };
 
@@ -262,11 +335,11 @@ local step_pmach(m: PMach, frame: PFrame) -> PMach | CompileErr = match frame {
 /// `(updated_parser, ExprId)` or fail-closed [CompileErr].
 parse_expr_iter(p: FastP) -> (FastP, ExprId) | CompileErr {
   run = loop {
-    initial .mach = PMach(p:, frames: [#expr(1, false)], exprs: []);
+    initial .mach = PMach(p:, frames: [#expr(0, false)], exprs: []);
     initial .err: CompileErr | #none = #none;
     while mach.frames.len > 0 && match err { #none -> true, _ -> false };
     popped = mach.frames.pop();
-    (rest, fr) = match popped { #empty -> ([], #expr(1, false)), pair -> pair };
+    (rest, fr) = match popped { #empty -> ([], #expr(0, false)), pair -> pair };
     step = step_pmach(mach with { frames = rest }, fr);
     match step {
       #err(e) -> {

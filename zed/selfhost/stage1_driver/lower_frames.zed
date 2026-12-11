@@ -1,5 +1,5 @@
-//! Explicit worklist frame structs and [LowerFrame] union for strictly iterative `O(1)`-stack AST-to-Low-ZIR
-//! lowering in `zed/selfhost/stage1_driver/`.
+//! Explicit worklist frame structs, typed [LowerVal], lazy external-symbol pool [ExtPool], and [LowerFrame]
+//! union for strictly iterative `O(1)`-stack AST-to-Low-ZIR lowering in `zed/selfhost/stage1_driver/`.
 //!
 //! Pure module (`PortCaps = []`). Decouples worklist frame representations from utility helpers so every file
 //! stays compact and strictly acyclic.
@@ -12,11 +12,13 @@ import syntax.ast.decl_annot.{BindTarget};
 
 import syntax.ast.expr.{ExprIf};
 
-import syntax.ast.expr_ops.{BinOp, CallArg, FieldUpdate, RecordField, UnaryOp};
+import syntax.ast.expr_ops.{BinOp, CallArg, ElseArm, FieldUpdate, MatchArm, RecordField, UnaryOp};
 
-import syntax.ast.ids.{ExprId, StmtId};
+import syntax.ast.ids.{ExprId, PatId, StmtId, TypeId};
 
 import stage1_driver.ir_build.{IrBuilder};
+
+import stage1_driver.s1_types.{S1Type};
 
 import stage1_driver.types.{ModuleEnv};
 
@@ -24,16 +26,67 @@ import stage1_driver.types.{ModuleEnv};
 ///
 /// ## Fields
 /// - [fields]: Named field projection table (`field_name -> vreg_id`).
+/// - [field_types]: Parallel static type per named field.
+/// - [slot_names]: Ordered field names parallel to [slots] (`""` for positional tuple slots).
 /// - [slots]: Positional element table (`slot_idx -> vreg_id`).
-struct AggVal { fields: Map(Utf8String, int), slots: [int] }
+/// - [slot_types]: Parallel static [S1Type] per slot.
+/// - [ty]: Overall static [S1Type] (`#struct`, `#record`, or `#tuple`).
+struct AggVal {
+  fields: Map(Utf8String, int),
+  field_types: Map(Utf8String, S1Type),
+  slot_names: [Utf8String],
+  slots: [int],
+  slot_types: [S1Type],
+  ty: S1Type,
+}
 
-/// Result of lowering one surface AST expression into Low-ZIR SSA values.
+/// Typed result of lowering one surface AST expression into Low-ZIR SSA values.
 ///
 /// ## Variants
-/// - `#val`: Single scalar `i64`/`bool` SSA vreg ID.
+/// - `#val`: Single scalar `i64`/`bool` SSA vreg ID plus static [S1Type].
+/// - `#tagged`: 2-word `(tag_vreg, pay_vreg)` tagged atom/union value plus static [S1Type].
 /// - `#agg`: Scalarized struct, record, or tuple ([AggVal]).
-/// - `#term`: Current basic block already terminated (`IR_RET`, `IR_TAIL_CALL`, or `break`).
-type LowerVal = #val(int) | #agg(AggVal) | #term;
+/// - `#arr`: Heap-backed `[int]` array handle `(ptr_vreg, elem_ty, static_len_or_neg1)`.
+/// - `#void`: Form 0 effect-only expression result (unassignable in value position).
+/// - `#term`: Current basic block already terminated (`IR_RET`, `IR_RET_WORD`, `IR_TAIL_CALL`, or `break`).
+type LowerVal = #val(int, S1Type)
+  | #tagged(int, int, S1Type)
+  | #agg(AggVal)
+  | #arr(int, S1Type, int)
+  | #void
+  | #term;
+
+/// Lazy external runtime symbol table tracking only C ABI helpers actually referenced by lowered functions.
+///
+/// ## Fields
+/// - [names]: Ordered external symbol names appended to `Elf64Input.ext_names`.
+/// - [by_name]: `O(1)` lookup from symbol name to index inside [names].
+struct ExtPool { names: [Utf8String], by_name: Map(Utf8String, int) }
+
+/// Creates an empty [ExtPool] with zero external symbol references.
+///
+/// ## Returns
+/// Empty [ExtPool].
+ext_pool_new() -> ExtPool = ExtPool(names: [], by_name: Map());
+
+/// Registers external runtime symbol [name] lazily and returns `(updated_pool, global_sym_idx)`.
+///
+/// ## Params
+/// - [pool]: Active [ExtPool].
+/// - [fn_count]: Number of defined functions (`mod_env.fns.len`).
+/// - [name]: External C ABI symbol name (e.g. `"zed_s1_alloc"`).
+///
+/// ## Returns
+/// Pair `(updated_pool, elf_sym_idx)` where `elf_sym_idx = fn_count + local_ext_idx`.
+ext_pool_intern(pool: ExtPool, fn_count: int, name: Utf8String) -> (ExtPool, int) = match pool.by_name.get(
+  name,
+) {
+  #notFound -> {
+    idx = pool.names.len;
+    (ExtPool(names: pool.names.push(name), by_name: pool.by_name.set(name, idx)), fn_count + idx)
+  },
+  idx -> (pool, fn_count + idx),
+};
 
 /// Read-only per-function context passed down without ever returning `AstArena` in mutable state.
 ///
@@ -44,6 +97,7 @@ type LowerVal = #val(int) | #agg(AggVal) | #term;
 /// - [wipe_vregs]: Secret parameter vregs to wipe before `IR_RET` in `@cryptosafe` functions.
 /// - [is_cryptosafe]: `true` when lowering a `@cryptosafe` function.
 /// - [cur_fn_idx]: Symbol index of the function being lowered.
+/// - [ret_type]: Declared static return [S1Type] of the current function.
 struct LowerRo {
   arena: AstArena,
   it: StringInterner,
@@ -51,6 +105,7 @@ struct LowerRo {
   wipe_vregs: [int],
   is_cryptosafe: bool,
   cur_fn_idx: int,
+  ret_type: S1Type,
 }
 
 /// Compact mutable per-function lowering state threaded through the iterative worklist loop.
@@ -58,18 +113,30 @@ struct LowerRo {
 /// ## Fields
 /// - [b]: Active flat-arena [IrBuilder].
 /// - [env]: Lexical variable environment (`name -> LowerVal`).
-/// - [primed]: Pending loop next-state updates (`base_name -> next_vreg`).
+/// - [primed]: Pending loop next-state updates (`base_name -> next_LowerVal`).
+/// - [primed_written]: Set of loop variables already assigned on the current reachable path.
 /// - [loop_vars]: Active loop state variable names in deterministic declaration order.
+/// - [loop_shapes]: Template [LowerVal] shapes parallel to [loop_vars].
+/// - [loop_step_var]: Immutable `loop i` step variable name (`""` if absent).
+/// - [in_loop]: `true` when inside at least one enclosing `loop`.
 /// - [break_jmps]: Recorded `IR_JMP` instruction indices emitted by `break;` inside the active loop.
-/// - [break_snaps]: Snapshotted loop-variable vreg vectors parallel to [break_jmps].
+/// - [break_snaps]: Snapshotted flat vreg vectors parallel to [break_jmps].
+/// - [consts]: Known compile-time constant integer map (`vreg_id -> int`) for div-by-zero & bounds checks.
+/// - [exts]: Lazy [ExtPool] for external runtime helpers.
 /// - [terminated]: `true` when the currently open block has already emitted its terminator.
 struct LowerSt {
   b: IrBuilder,
   env: Map(Utf8String, LowerVal),
-  primed: Map(Utf8String, int),
+  primed: Map(Utf8String, LowerVal),
+  primed_written: Set(Utf8String),
   loop_vars: [Utf8String],
+  loop_shapes: [LowerVal],
+  loop_step_var: Utf8String,
+  in_loop: bool,
   break_jmps: [int],
   break_snaps: [[int]],
+  consts: Map(int, int),
+  exts: ExtPool,
   terminated: bool,
 }
 
@@ -93,12 +160,14 @@ struct LoopParts {
 /// - [br_idx]: Placeholder `IR_BR_IF` instruction index.
 /// - [base_env]: Lexical environment before the `if`.
 /// - [base_primed]: Primed loop-update map before the `if`.
+/// - [base_written]: Single-mutation write set before the `if`.
 /// - [else_branch]: Optional `else` expression handle.
 /// - [in_tail]: Whether the `if` sits in tail position.
 struct IfThenFrame {
   br_idx: int,
   base_env: Map(Utf8String, LowerVal),
-  base_primed: Map(Utf8String, int),
+  base_primed: Map(Utf8String, LowerVal),
+  base_written: Set(Utf8String),
   else_branch: ExprId | #none,
   in_tail: bool,
 }
@@ -108,18 +177,78 @@ struct IfThenFrame {
 /// ## Fields
 /// - [base_env]: Lexical environment before the `if`.
 /// - [base_primed]: Primed loop-update map before the `if`.
+/// - [base_written]: Single-mutation write set before the `if`.
 /// - [t_primed]: Primed loop-update map at end of `then`.
+/// - [t_written]: Single-mutation write set at end of `then`.
 /// - [t_jmp]: Placeholder `IR_JMP` index from `then` (`-1` if terminated).
-/// - [t_val]: Scalar result vreg from `then` (`-1` if none).
+/// - [t_val]: Evaluated [LowerVal] from `then`.
 /// - [has_else]: `true` when an explicit `else` branch exists.
 /// - [in_tail]: Whether the `if` sits in tail position.
 struct IfElseFrame {
   base_env: Map(Utf8String, LowerVal),
-  base_primed: Map(Utf8String, int),
-  t_primed: Map(Utf8String, int),
+  base_primed: Map(Utf8String, LowerVal),
+  base_written: Set(Utf8String),
+  t_primed: Map(Utf8String, LowerVal),
+  t_written: Set(Utf8String),
   t_jmp: int,
-  t_val: int,
+  t_val: LowerVal,
   has_else: bool,
+  in_tail: bool,
+}
+
+/// Saved state for lowering a `match scrut { arms... }` expression iteratively.
+///
+/// ## Fields
+/// - [arms]: Ordered `MatchArm` list.
+/// - [idx]: Current arm index (`0..arms.len`).
+/// - [scrut]: Lowered scrutinee [LowerVal].
+/// - [base_env]: Lexical environment before the `match`.
+/// - [base_primed]: Primed loop-update map before the `match`.
+/// - [base_written]: Single-mutation write set before the `match`.
+/// - [next_brs]: Placeholder `IR_BR_IF` indices targeting the next arm test block.
+/// - [arm_jmps]: Recorded `IR_JMP` indices from non-terminated arms to the join block.
+/// - [arm_vals]: Recorded [LowerVal]s parallel to [arm_jmps].
+/// - [arm_primeds]: Recorded primed maps parallel to [arm_jmps].
+/// - [all_written]: Union of `primed_written` across all reachable non-terminated arms.
+/// - [in_tail]: Whether the `match` sits in tail position.
+struct MatchFrame {
+  arms: [MatchArm],
+  idx: int,
+  scrut: LowerVal,
+  base_env: Map(Utf8String, LowerVal),
+  base_primed: Map(Utf8String, LowerVal),
+  base_written: Set(Utf8String),
+  next_brs: [int],
+  arm_jmps: [int],
+  arm_vals: [LowerVal],
+  arm_primeds: [Map(Utf8String, LowerVal)],
+  all_written: Set(Utf8String),
+  in_tail: bool,
+}
+
+/// Saved state for completing `expr else #atom -> fallback` lowering.
+///
+/// ## Fields
+/// - [arms]: `ElseArm` handler list.
+/// - [idx]: Current handler arm index.
+/// - [base_env]: Lexical environment before `else`.
+/// - [base_primed]: Primed map before `else`.
+/// - [base_written]: Single-mutation write set before `else`.
+/// - [br_idx]: Placeholder branch index targeting the normal (non-atom) path.
+/// - [fb_jmp]: Placeholder jump from fallback arm (`-1` if terminated).
+/// - [fb_val]: Fallback [LowerVal].
+/// - [ok_val]: Normal unwrapped [LowerVal] for the non-atom path.
+/// - [in_tail]: Whether in tail position.
+struct ElseFrame {
+  arms: [ElseArm],
+  idx: int,
+  base_env: Map(Utf8String, LowerVal),
+  base_primed: Map(Utf8String, LowerVal),
+  base_written: Set(Utf8String),
+  br_idx: int,
+  fb_jmp: int,
+  fb_val: LowerVal,
+  ok_val: LowerVal,
   in_tail: bool,
 }
 
@@ -129,14 +258,20 @@ struct IfElseFrame {
 /// - [stmts]: Block statement handle list.
 /// - [idx]: Next statement index to execute.
 /// - [exposed]: Accumulated Form 2 dot-exposed fields.
+/// - [exp_types]: Parallel static types for [exposed].
+/// - [exp_names]: Ordered names for [exposed].
 /// - [exp_slots]: Ordered vreg slots for [exposed].
+/// - [exp_slot_types]: Ordered slot types for [exposed].
 /// - [tail]: Optional trailing expression handle.
 /// - [in_tail]: Whether the block sits in tail position.
 struct BlockStepFrame {
   stmts: [StmtId],
   idx: int,
   exposed: Map(Utf8String, int),
+  exp_types: Map(Utf8String, S1Type),
+  exp_names: [Utf8String],
   exp_slots: [int],
+  exp_slot_types: [S1Type],
   tail: ExprId | #none,
   in_tail: bool,
 }
@@ -146,88 +281,68 @@ struct BlockStepFrame {
 /// ## Fields
 /// - [sid]: Statement handle of the binding.
 /// - [targets]: Binding target list.
+/// - [ty]: Optional declared type annotation handle.
 /// - [rest]: Continuation [BlockStepFrame].
-struct AfterBindFrame { sid: StmtId, targets: [BindTarget], rest: BlockStepFrame }
+struct AfterBindFrame { sid: StmtId, targets: [BindTarget], ty: TypeId | #none, rest: BlockStepFrame }
 
-/// Saved state for sequentially evaluating call or struct-constructor arguments.
-///
-/// ## Fields
-/// - [callee_name]: Surface callee / struct / builtin name.
-/// - [args]: Parsed `CallArg` list.
-/// - [idx]: Next argument index.
-/// - [acc_vs]: Evaluated argument vregs so far.
-/// - [in_tail]: Whether the call sits in tail position.
-struct CallArgsFrame { callee_name: Utf8String, args: [CallArg], idx: int, acc_vs: [int], in_tail: bool }
+/// Saved state for sequentially evaluating call, atom-constructor, or struct-constructor arguments.
+struct CallArgsFrame {
+  callee_name: Utf8String,
+  is_atom_ctor: bool,
+  args: [CallArg],
+  idx: int,
+  acc_vals: [LowerVal],
+  in_tail: bool,
+}
 
-/// Saved state for evaluating tuple elements.
-///
-/// ## Fields
-/// - [elems]: Element expression handles.
-/// - [idx]: Next element index.
-/// - [acc_vs]: Evaluated element vregs so far.
-struct TupleElemsFrame { elems: [ExprId], idx: int, acc_vs: [int] }
+/// Saved state for sequentially evaluating method-call arguments `recv.method(args...)`.
+struct MethodArgsFrame { recv: LowerVal, method: Utf8String, args: [CallArg], idx: int, acc_vals: [LowerVal] }
+
+/// Saved state for evaluating tuple or array elements.
+struct TupleElemsFrame { elems: [ExprId], idx: int, acc_vals: [LowerVal], is_array: bool }
 
 /// Saved state for evaluating record literal fields.
-///
-/// ## Fields
-/// - [rfields]: Parsed `RecordField` list.
-/// - [idx]: Next field index.
-/// - [fm]: Accumulated field map.
-/// - [sl]: Accumulated slot list.
-struct RecFieldsFrame { rfields: [RecordField], idx: int, fm: Map(Utf8String, int), sl: [int] }
+struct RecFieldsFrame {
+  rfields: [RecordField],
+  idx: int,
+  fm: Map(Utf8String, int),
+  ft: Map(Utf8String, S1Type),
+  sn: [Utf8String],
+  sl: [int],
+  st: [S1Type],
+}
 
 /// Saved state for evaluating `with { f = e, ... }` updates.
-///
-/// ## Fields
-/// - [updates]: Parsed `FieldUpdate` list.
-/// - [idx]: Next update index.
-/// - [base_ag]: Base [AggVal] being updated.
 struct WithUpdsFrame { updates: [FieldUpdate], idx: int, base_ag: AggVal }
 
 /// Saved state while evaluating `initial` expressions of a `loop`.
-///
-/// ## Fields
-/// - [parts]: Partitioned [LoopParts].
-/// - [idx]: Next `init_stmts` index.
-/// - [names]: Collected loop variable names.
-/// - [init_vs]: Collected initial vreg IDs.
-/// - [has_step]: `true` when `loop step_var` is present.
-/// - [tail]: Optional Form 3 loop tail expression.
-/// - [in_tail]: Whether the loop sits in tail position.
 struct LoopInitFrame {
   parts: LoopParts,
   idx: int,
   names: [Utf8String],
-  init_vs: [int],
+  init_vals: [LowerVal],
+  exposed_flags: [bool],
   has_step: bool,
+  step_name: Utf8String,
   tail: ExprId | #none,
   in_tail: bool,
 }
 
 /// Saved outer loop state and header metadata for closing a `loop` body/exit.
-///
-/// ## Fields
-/// - [outer_env]: Lexical env before entering the loop.
-/// - [outer_primed]: Enclosing loop primed updates.
-/// - [outer_lvs]: Enclosing loop variable names.
-/// - [outer_bjs]: Enclosing loop break jumps.
-/// - [outer_bsn]: Enclosing loop break snapshots.
-/// - [parts]: Partitioned [LoopParts].
-/// - [names]: This loop's variable names.
-/// - [hdr_blk]: Loop header block ID.
-/// - [hdr_vs]: Loop header `IR_BLOCK_PARAM` vreg IDs.
-/// - [while_br]: Pre-step `while` `IR_BR_IF` index (`-1` if absent).
-/// - [has_step]: `true` when `loop step_var` is present.
-/// - [tail]: Optional Form 3 loop tail expression.
-/// - [in_tail]: Whether the loop sits in tail position.
 struct LoopBodyFrame {
   outer_env: Map(Utf8String, LowerVal),
-  outer_primed: Map(Utf8String, int),
+  outer_primed: Map(Utf8String, LowerVal),
+  outer_written: Set(Utf8String),
   outer_lvs: [Utf8String],
+  outer_shapes: [LowerVal],
+  outer_step_var: Utf8String,
+  outer_in_loop: bool,
   outer_bjs: [int],
   outer_bsn: [[int]],
   parts: LoopParts,
   names: [Utf8String],
+  shapes: [LowerVal],
+  exposed_flags: [bool],
   hdr_blk: int,
   hdr_vs: [int],
   while_br: int,
@@ -237,35 +352,35 @@ struct LoopBodyFrame {
 }
 
 /// Explicit worklist task frame for 100% iterative AST-to-Low-ZIR lowering.
-///
-/// ## Variants
-/// - `#eval`: Evaluate expression `(eid, in_tail)` and push its [LowerVal].
-/// - `#unary`, `#binRhs`, `#binOp`, `#logCt`, `#logJoin`: Unary/binary/logical completion frames.
-/// - `#ctSelThen`, `#ctSelElse`, `#ctSelDone`: Branchless `@cryptosafe` `IR_SELECT` frames.
-/// - `#ifCond`, `#ifThen`, `#ifElse`: Multi-block CFG `if`/`else` frames.
-/// - `#blockStep`, `#afterBind`, `#afterRet`, `#afterExprStmt`: Block statement frames.
-/// - `#callArgs`, `#callPush`, `#tupElems`, `#tupPush`, `#recFields`, `#recPush`, `#withBase`, `#withUpds`,
-///   `#withPush`, `#field`, `#index`: Call and scalarized aggregate frames.
-/// - `#loopInit`, `#loopInitPush`, `#loopWhile`, `#loopBodyDone`, `#loopUntilDone`, `#restoreEnv`: Loop
-///   lifecycle frames.
 type LowerFrame = #eval(ExprId, bool)
   | #unary(UnaryOp)
   | #binRhs(BinOp, ExprId)
-  | #binOp(BinOp, int)
+  | #binOp(BinOp, LowerVal)
   | #logCt(bool, int)
   | #logJoin(bool, int, int, int)
   | #ctSelThen(ExprId, ExprId)
   | #ctSelElse(int, ExprId)
-  | #ctSelDone(int, int)
+  | #ctSelDone(int, LowerVal)
   | #ifCond(ExprIf, bool)
   | #ifThen(IfThenFrame)
   | #ifElse(IfElseFrame)
+  | #matchScrut([MatchArm], bool)
+  | #matchArm(MatchFrame)
+  | #matchGuard(MatchFrame, PatId, ExprId)
+  | #matchArmDone(MatchFrame)
+  | #elseEval([ElseArm], bool)
+  | #elseDivRhs(ExprId, ExprId, bool)
+  | #elseDivDone(int, ExprId, bool)
+  | #elseFbDone(ElseFrame)
   | #blockStep(BlockStepFrame)
   | #afterBind(AfterBindFrame)
   | #afterRet
   | #afterExprStmt(BlockStepFrame)
   | #callArgs(CallArgsFrame)
   | #callPush(CallArgsFrame)
+  | #mcallRecv(Utf8String, [CallArg])
+  | #mcallArgs(MethodArgsFrame)
+  | #mcallPush(MethodArgsFrame)
   | #tupElems(TupleElemsFrame)
   | #tupPush(TupleElemsFrame)
   | #recFields(RecFieldsFrame)
@@ -274,30 +389,20 @@ type LowerFrame = #eval(ExprId, bool)
   | #withUpds(WithUpdsFrame)
   | #withPush(WithUpdsFrame, Utf8String)
   | #field(SymId)
-  | #index(ExprId)
+  | #indexRecv(ExprId)
+  | #indexDone(LowerVal, ExprId)
   | #loopInit(LoopInitFrame)
-  | #loopInitPush(LoopInitFrame, [Utf8String])
+  | #loopInitPush(LoopInitFrame, [Utf8String], [bool], TypeId | #none)
   | #loopWhile(LoopBodyFrame)
   | #loopBodyDone(LoopBodyFrame)
   | #loopUntilDone(LoopBodyFrame, [int])
   | #restoreEnv(Map(Utf8String, LowerVal));
 
 /// Iterative machine state holding mutable [LowerSt], worklist [frames], and value stack [vals].
-///
-/// ## Fields
-/// - [st]: Mutable SSA builder and environment state.
-/// - [frames]: Explicit LIFO worklist of pending [LowerFrame]s.
-/// - [vals]: Explicit LIFO value stack of lowered [LowerVal]s.
 struct Machine { st: LowerSt, frames: [LowerFrame], vals: [LowerVal] }
 
 /// Dummy [LowerVal] placeholder for empty stack pop fallbacks.
-///
-/// ## Returns
-/// `#val(-1)`.
-dummy_lval() -> LowerVal = #val(-1);
+dummy_lval() -> LowerVal = #val(-1, #any);
 
 /// Dummy [LowerFrame] placeholder for empty stack pop fallbacks.
-///
-/// ## Returns
-/// `#afterRet`.
 dummy_lframe() -> LowerFrame = #afterRet;

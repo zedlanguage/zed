@@ -1,0 +1,365 @@
+//! Iterative step handlers for multi-slot `loop` lifecycle frames (`initial`, `while`, `until`, `break`, Form
+//! 2 exposed loop records, and Form 3 loop tails) in `zed/selfhost/stage1_driver/`.
+//!
+//! Pure module (`PortCaps = []`). Contains zero recursion and zero higher-order callbacks.
+
+import bytes_util.{gi};
+
+import intern.interner.{interner_resolve_or_empty};
+
+import syntax.ast.{arena_stmt};
+
+import syntax.ast.dot_assign_arena.{arena_stmt_exposed_names};
+
+import syntax.ast.ids.{TypeId};
+
+import stage1_driver.ir_build.{
+  irb_emit_br_placeholder,
+  irb_emit_jmp_placeholder,
+  irb_open_block,
+  irb_patch_jmp_phi,
+};
+
+import stage1_driver.lower_frames.{
+  AggVal,
+  BlockStepFrame,
+  LoopBodyFrame,
+  LoopInitFrame,
+  LowerFrame,
+  LowerRo,
+  LowerSt,
+  LowerVal,
+  Machine,
+};
+
+import stage1_driver.lower_loop_util.{
+  alloc_block_params,
+  bind_loop_vals,
+  build_next_loop_vregs,
+  close_loop_exit_block,
+  emit_until_split,
+};
+
+import stage1_driver.lower_util.{
+  expect_bool_vreg,
+  extract_init_target_info,
+  flatten_lower_val,
+  lower_val_type,
+  pop_val,
+  promote_to_tagged,
+};
+
+import stage1_driver.s1_types.{resolve_s1_type, s1_assignable, s1_type_describe, s1_type_is_tagged};
+
+import stage1_driver.types.{CompileErr, err_check, err_lower};
+
+/// Schedules Form 3 loop tail evaluation (with env restore) or pushes Form 2 exposed [ag].
+local finish_loop_tail(
+  lbf: LoopBodyFrame,
+  ex_st: LowerSt,
+  ag: AggVal,
+  frames: [LowerFrame],
+  vs: [LowerVal],
+) -> Machine = match lbf.tail {
+  #none -> Machine(st: ex_st with { env = lbf.outer_env }, frames:, vals: vs.push(#agg(ag))),
+  tid -> Machine(
+    st: ex_st,
+    frames: frames.push(#restoreEnv(lbf.outer_env)).push(#eval(tid, lbf.in_tail)),
+    vals: vs,
+  ),
+};
+
+/// Opens the loop header block with flattened `IR_BLOCK_PARAM`s after all `initial` values are evaluated.
+local open_loop_header(m: Machine, lif: LoopInitFrame) -> Machine | CompileErr {
+  has_exp = loop k {
+    initial .yes = false;
+    while k < lif.exposed_flags.len && !yes;
+    if lif.exposed_flags[k] else #outOfBounds -> false {
+      yes' = true;
+    };
+  }.yes;
+  bad_mix = has_exp && match lif.tail { #none -> false, _ -> true };
+  if bad_mix { err_check("cannot mix `initial .x` with bare return expression in loop") } else {
+    flat_inits = loop k {
+      initial .out: [int] = [];
+      while k < lif.init_vals.len;
+      fv = flatten_lower_val(lif.init_vals[k] else #outOfBounds -> #void);
+      out' = loop j {
+        initial .a = out;
+        while j < fv.len;
+        a' = a.push(gi(fv, j, 0));
+      }.a;
+    }.out;
+    (b1, entry_jmp) = irb_emit_jmp_placeholder(m.st.b);
+    (b2, hdr_blk) = irb_open_block(b1);
+    (b3, hdr_vs) = alloc_block_params(b2, flat_inits.len);
+    b4 = irb_patch_jmp_phi(b3, entry_jmp, hdr_blk, hdr_vs, flat_inits);
+    lbf = LoopBodyFrame(
+      outer_env: m.st.env,
+      outer_primed: m.st.primed,
+      outer_written: m.st.primed_written,
+      outer_lvs: m.st.loop_vars,
+      outer_shapes: m.st.loop_shapes,
+      outer_step_var: m.st.loop_step_var,
+      outer_in_loop: m.st.in_loop,
+      outer_bjs: m.st.break_jmps,
+      outer_bsn: m.st.break_snaps,
+      parts: lif.parts,
+      names: lif.names,
+      shapes: lif.init_vals,
+      exposed_flags: lif.exposed_flags,
+      hdr_blk:,
+      hdr_vs:,
+      while_br: -1,
+      has_step: lif.has_step,
+      tail: lif.tail,
+      in_tail: lif.in_tail,
+    );
+    hdr_st = LowerSt(
+      b: b4,
+      env: bind_loop_vals(m.st.env, lif.names, lif.init_vals, hdr_vs),
+      primed: Map(),
+      primed_written: Set(),
+      loop_vars: lif.names,
+      loop_shapes: lif.init_vals,
+      loop_step_var: lif.step_name,
+      in_loop: true,
+      break_jmps: [],
+      break_snaps: [],
+      consts: m.st.consts,
+      exts: m.st.exts,
+      terminated: false,
+    );
+    match lif.parts.while_cond {
+      #none -> {
+        bf = BlockStepFrame(
+          stmts: lif.parts.body_stmts,
+          idx: 0,
+          exposed: Map(),
+          exp_types: Map(),
+          exp_names: [],
+          exp_slots: [],
+          exp_slot_types: [],
+          tail: #none,
+          in_tail: false,
+        );
+        m with { st = hdr_st, frames = m.frames.push(#loopBodyDone(lbf)).push(#blockStep(bf)) }
+      },
+      wc -> m with { st = hdr_st, frames = m.frames.push(#loopWhile(lbf)).push(#eval(wc, false)) },
+    }
+  }
+}
+
+/// Advances `#loopInit` (evaluating `initial` statements or opening `header_blk`).
+local step_loop_init_frame(ro: LowerRo, m: Machine, lif: LoopInitFrame) -> Machine | CompileErr = if lif.idx
+  >= lif.parts.init_stmts.len { open_loop_header(m, lif) } else {
+  sid = gi(lif.parts.init_stmts, lif.idx, -1);
+  nxt = lif with { idx = lif.idx + 1 };
+  match arena_stmt(ro.arena, sid) {
+    #initial(si_node) -> match extract_init_target_info(ro.it, si_node.target) {
+      #err(e) -> #err(e),
+      (tnames, ty_opt) -> {
+        exp_syms = arena_stmt_exposed_names(ro.arena, sid);
+        exp_set = loop k {
+          initial .s: Set(Utf8String) = Set();
+          while k < exp_syms.len;
+          s' = match exp_syms[k] {
+            #outOfBounds -> s,
+            sym -> s.insert(interner_resolve_or_empty(ro.it, sym)),
+          };
+        }.s;
+        eflags = loop k {
+          initial .fs: [bool] = [];
+          while k < tnames.len;
+          fs' = fs.push(exp_set.contains(tnames[k] else #outOfBounds -> ""));
+        }.fs;
+        m with {
+          frames = m.frames
+            .push(#loopInitPush(nxt, tnames, eflags, ty_opt))
+            .push(#eval(si_node.value, false)),
+        }
+      },
+    },
+    _ -> m with { frames = m.frames.push(#loopInit(nxt)) },
+  }
+};
+
+/// Validates an optional declared type annotation [ty_opt] on a single `initial` variable [nm].
+local check_init_type(ro: LowerRo, st: LowerSt, nm: Utf8String, ty_opt: TypeId | #none, iv: LowerVal) -> (
+  LowerSt,
+  LowerVal,
+)
+  | CompileErr = match ty_opt {
+  #none -> (st, iv),
+  tid -> {
+    snames = loop k {
+      initial .s: Set(Utf8String) = Set();
+      while k < ro.mod_env.structs.len;
+      s' = match ro.mod_env.structs[k] { #outOfBounds -> s, sl -> s.insert(sl.name) };
+    }.s;
+    match resolve_s1_type(ro.arena, ro.it, snames, ro.mod_env.aliases, tid) {
+      #unknownType(unm) -> err_check("unknown `initial` type `" ++ unm ++ "`"),
+      want_ty -> {
+        got_ty = lower_val_type(iv);
+        if !s1_assignable(got_ty, want_ty) {
+          err_check(
+            "type mismatch in `initial "
+              ++ nm
+              ++ "`: expected `"
+              ++ s1_type_describe(want_ty)
+              ++ "`, got `"
+              ++ s1_type_describe(got_ty)
+              ++ "`",
+          )
+        } else if s1_type_is_tagged(want_ty) {
+          match promote_to_tagged(st.b, iv) {
+            #err(e) -> #err(e),
+            (b2, tv, pv, _t) -> (st with { b = b2 }, #tagged(tv, pv, want_ty)),
+          }
+        } else { (st, iv) }
+      },
+    }
+  },
+};
+
+/// Completes `#loopBodyDone` (emitting back-edge or scheduling `until` condition evaluation).
+local step_loop_body_done(m: Machine, lbf: LoopBodyFrame) -> Machine | CompileErr = match pop_val(m) {
+  #err(e) -> #err(e),
+  (vs, _bv) -> {
+    (st_nx, next_vs) = build_next_loop_vregs(m.st, lbf.names, lbf.shapes, lbf.hdr_vs, lbf.has_step);
+    if st_nx.terminated {
+      (ex_st, ag) = close_loop_exit_block(lbf, st_nx.b, -1, next_vs, st_nx);
+      finish_loop_tail(lbf, ex_st, ag, m.frames, vs)
+    } else {
+      match lbf.parts.until_cond {
+        #none -> {
+          (b1, bj) = irb_emit_jmp_placeholder(st_nx.b);
+          b2 = irb_patch_jmp_phi(b1, bj, lbf.hdr_blk, lbf.hdr_vs, next_vs);
+          (ex_st, ag) = close_loop_exit_block(lbf, b2, -1, next_vs, st_nx);
+          finish_loop_tail(lbf, ex_st, ag, m.frames, vs)
+        },
+        uc -> {
+          // Normative guard timing (`design/03-04 §4.1`): bare `x` reads frame `t - 1` (`hdr_vs`) while
+          // primed `x'` reads committed frame `t` (`next_vs`).
+          p_names = loop k {
+            initial .out: [Utf8String] = [];
+            while k < lbf.names.len;
+            out' = out.push((lbf.names[k] else #outOfBounds -> "") ++ "'");
+          }.out;
+          u_env0 = bind_loop_vals(lbf.outer_env, lbf.names, lbf.shapes, lbf.hdr_vs);
+          u_env1 = bind_loop_vals(u_env0, p_names, lbf.shapes, next_vs);
+          u_st = st_nx with { env = u_env1 };
+          m with {
+            st = u_st,
+            vals = vs,
+            frames = m.frames.push(#loopUntilDone(lbf, next_vs)).push(#eval(uc, false)),
+          }
+        },
+      }
+    }
+  },
+};
+
+/// Records one evaluated `initial` initializer value into [lif].
+local step_loop_init_push(
+  ro: LowerRo,
+  m: Machine,
+  lif: LoopInitFrame,
+  tnames: [Utf8String],
+  eflags: [bool],
+  ty_opt: TypeId | #none,
+) -> Machine | CompileErr = match pop_val(m) {
+  #err(e) -> #err(e),
+  (vs, iv) -> if tnames.len == 1 {
+    nm = tnames[0] else #outOfBounds -> "";
+    ef = eflags[0] else #outOfBounds -> false;
+    match check_init_type(ro, m.st, nm, ty_opt, iv) {
+      #err(e) -> #err(e),
+      (st2, iv2) -> {
+        lif2 = lif with {
+          names = lif.names.push(nm),
+          init_vals = lif.init_vals.push(iv2),
+          exposed_flags = lif.exposed_flags.push(ef),
+        };
+        m with { st = st2, vals = vs, frames = m.frames.push(#loopInit(lif2)) }
+      },
+    }
+  } else {
+    match iv {
+      #agg(ag) -> if ag.slots.len < tnames.len { err_check("multi-initial tuple arity mismatch") } else {
+        app = loop j {
+          initial .ns = lif.names;
+          initial .iv_acc = lif.init_vals;
+          initial .efs = lif.exposed_flags;
+          while j < tnames.len;
+          ns' = ns.push(tnames[j] else #outOfBounds -> "");
+          iv_acc' = iv_acc.push(#val(gi(ag.slots, j, 0), ag.slot_types[j] else #outOfBounds -> #int));
+          efs' = efs.push(eflags[j] else #outOfBounds -> false);
+        };
+        m with {
+          vals = vs,
+          frames = m.frames.push(
+            #loopInit(lif with { names = app.ns, init_vals = app.iv_acc, exposed_flags = app.efs }),
+          ),
+        }
+      },
+      _ -> err_check("multi-initial requires tuple initializer"),
+    }
+  },
+};
+
+/// Steps `loop` lifecycle frames (`#loopInit`, `#loopInitPush`, `#loopWhile`, `#loopBodyDone`,
+/// `#loopUntilDone`, `#restoreEnv`).
+///
+/// ## Params
+/// - [ro]: Read-only [LowerRo].
+/// - [m]: Active [Machine].
+/// - [frame]: Popped loop [LowerFrame].
+///
+/// ## Returns
+/// Updated [Machine] or fail-closed [CompileErr].
+step_loop_frames(ro: LowerRo, m: Machine, frame: LowerFrame) -> Machine | CompileErr = match frame {
+  #loopInit(lif) -> step_loop_init_frame(ro, m, lif),
+  #loopInitPush(lif, tnames, eflags, ty_opt) -> step_loop_init_push(ro, m, lif, tnames, eflags, ty_opt),
+  #loopWhile(lbf) -> match pop_val(m) {
+    #err(e) -> #err(e),
+    (vs, wv) -> match expect_bool_vreg(wv, "while condition") {
+      #err(e) -> #err(e),
+      vc -> {
+        body_blk = m.st.b.block_start.len;
+        (bw1, wbr) = irb_emit_br_placeholder(m.st.b, vc, body_blk);
+        (bw2, _bb) = irb_open_block(bw1);
+        bf = BlockStepFrame(
+          stmts: lbf.parts.body_stmts,
+          idx: 0,
+          exposed: Map(),
+          exp_types: Map(),
+          exp_names: [],
+          exp_slots: [],
+          exp_slot_types: [],
+          tail: #none,
+          in_tail: false,
+        );
+        m with {
+          st = m.st with { b = bw2 },
+          vals = vs,
+          frames = m.frames.push(#loopBodyDone(lbf with { while_br = wbr })).push(#blockStep(bf)),
+        }
+      },
+    },
+  },
+  #loopBodyDone(lbf) -> step_loop_body_done(m, lbf),
+  #loopUntilDone(lbf, next_vs) -> match pop_val(m) {
+    #err(e) -> #err(e),
+    (vs, uv) -> match expect_bool_vreg(uv, "until condition") {
+      #err(e) -> #err(e),
+      v_stop -> {
+        (b_after, u_jmp) = emit_until_split(m.st.b, v_stop, lbf.hdr_blk, lbf.hdr_vs, next_vs);
+        (ex_st, ag) = close_loop_exit_block(lbf, b_after, u_jmp, next_vs, m.st);
+        finish_loop_tail(lbf, ex_st, ag, m.frames, vs)
+      },
+    },
+  },
+  #restoreEnv(saved_env) -> m with { st = m.st with { env = saved_env } },
+  _ -> err_lower("internal loop dispatch error"),
+};

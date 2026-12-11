@@ -1,7 +1,8 @@
 //! Iterative worklist step handlers for `if`/`else`, `@cryptosafe` `IR_SELECT`, and block statements in
 //! `zed/selfhost/stage1_driver/`.
 //!
-//! Pure module (`PortCaps = []`). Contains zero recursion and zero higher-order callbacks.
+//! Pure module (`PortCaps = []`). Enforces `break`-inside-loop, Form 2 vs Form 3 non-mixing, typed `return`
+//! lowering, and boolean condition typing with zero recursion.
 
 import bytes_util.{gi};
 
@@ -10,16 +11,16 @@ import ir.{IR_SELECT, TY_I64};
 import syntax.ast.{arena_stmt};
 
 import stage1_driver.ir_build.{
-  irb_const_i64,
   irb_emit,
   irb_emit_br_placeholder,
   irb_emit_jmp_placeholder,
-  irb_emit_ret_checked,
   irb_open_block,
   irb_patch_br_else,
 };
 
-import stage1_driver.lower_ctrl.{finish_if_arm, join_if_branches, record_exposed_bind};
+import stage1_driver.lower_call.{emit_fn_return};
+
+import stage1_driver.lower_ctrl.{finish_branch_arm, join_if_branches, record_exposed_bind};
 
 import stage1_driver.lower_frames.{
   AfterBindFrame,
@@ -32,15 +33,24 @@ import stage1_driver.lower_frames.{
   Machine,
 };
 
-import stage1_driver.lower_util.{bind_stmt_targets, expect_scalar_vreg, pop_val, snapshot_loop_vars};
+import stage1_driver.lower_util.{
+  bind_stmt_targets,
+  expect_bool_vreg,
+  expect_scalar_vreg,
+  lower_val_type,
+  pop_val,
+  snapshot_loop_vars,
+};
 
-import stage1_driver.types.{CompileErr, err_lower, err_parse};
+import stage1_driver.s1_types.{s1_union_merge};
+
+import stage1_driver.types.{CompileErr, err_check, err_lower, err_parse};
 
 /// Steps branchless `@cryptosafe` `IR_SELECT` frames (`#ctSelThen`, `#ctSelElse`, `#ctSelDone`).
 local step_ct_select(m: Machine, frame: LowerFrame) -> Machine | CompileErr = match frame {
   #ctSelThen(tid, eid) -> match pop_val(m) {
     #err(e) -> #err(e),
-    (vs, cv) -> match expect_scalar_vreg(cv, "cryptosafe if condition") {
+    (vs, cv) -> match expect_bool_vreg(cv, "cryptosafe if condition") {
       #err(e) -> #err(e),
       vc -> m with { vals = vs, frames = m.frames.push(#ctSelElse(vc, eid)).push(#eval(tid, false)) },
     },
@@ -49,20 +59,64 @@ local step_ct_select(m: Machine, frame: LowerFrame) -> Machine | CompileErr = ma
     #err(e) -> #err(e),
     (vs, tv) -> match expect_scalar_vreg(tv, "cryptosafe if then") {
       #err(e) -> #err(e),
-      vt -> m with { vals = vs, frames = m.frames.push(#ctSelDone(vc, vt)).push(#eval(eid, false)) },
+      _vt -> m with { vals = vs, frames = m.frames.push(#ctSelDone(vc, tv)).push(#eval(eid, false)) },
     },
   },
-  #ctSelDone(vc, vt) -> match pop_val(m) {
+  #ctSelDone(vc, tv) -> match pop_val(m) {
     #err(e) -> #err(e),
-    (vs, ev) -> match expect_scalar_vreg(ev, "cryptosafe if else") {
+    (vs, ev) -> match expect_scalar_vreg(tv, "cryptosafe if then") {
       #err(e) -> #err(e),
-      ve -> {
-        (b1, sv) = irb_emit(m.st.b, IR_SELECT, TY_I64, vc, vt, ve, 0, 0);
-        m with { st = m.st with { b = b1 }, vals = vs.push(#val(sv)) }
+      vt -> match expect_scalar_vreg(ev, "cryptosafe if else") {
+        #err(e) -> #err(e),
+        ve -> {
+          (b1, sv) = irb_emit(m.st.b, IR_SELECT, TY_I64, vc, vt, ve, 0, 0);
+          ty = s1_union_merge(lower_val_type(tv), lower_val_type(ev));
+          m with { st = m.st with { b = b1 }, vals = vs.push(#val(sv, ty)) }
+        },
       },
     },
   },
   _ -> err_lower("internal ct_select dispatch error"),
+};
+
+/// Completes the `then` branch of a CFG `if`/`else` and opens the `else` block.
+local step_if_then(ro: LowerRo, m: Machine, tf: IfThenFrame) -> Machine | CompileErr = match pop_val(m) {
+  #err(e) -> #err(e),
+  (vs, tv) -> match finish_branch_arm(ro, m.st, tv, tf.in_tail) {
+    #err(e) -> #err(e),
+    (t_st, t_jmp, t_val) -> {
+      else_blk = t_st.b.block_start.len;
+      b3 = irb_patch_br_else(t_st.b, tf.br_idx, else_blk);
+      (b4, _eb) = irb_open_block(b3);
+      has_else = match tf.else_branch { #none -> false, _ -> true };
+      ef = IfElseFrame(
+        base_env: tf.base_env,
+        base_primed: tf.base_primed,
+        base_written: tf.base_written,
+        t_primed: t_st.primed,
+        t_written: t_st.primed_written,
+        t_jmp:,
+        t_val:,
+        has_else:,
+        in_tail: tf.in_tail,
+      );
+      e_st = t_st with {
+        b = b4,
+        env = tf.base_env,
+        primed = tf.base_primed,
+        primed_written = tf.base_written,
+        terminated = false,
+      };
+      match tf.else_branch {
+        #none -> m with { st = e_st, vals = vs.push(#void), frames = m.frames.push(#ifElse(ef)) },
+        eb -> m with {
+          st = e_st,
+          vals = vs,
+          frames = m.frames.push(#ifElse(ef)).push(#eval(eb, tf.in_tail)),
+        },
+      }
+    },
+  },
 };
 
 /// Steps `if`/`else` and `@cryptosafe` `IR_SELECT` worklist frames.
@@ -80,7 +134,7 @@ step_if_frames(ro: LowerRo, m: Machine, frame: LowerFrame) -> Machine | CompileE
   #ctSelDone(_, _) -> step_ct_select(m, frame),
   #ifCond(ife, in_tail) -> match pop_val(m) {
     #err(e) -> #err(e),
-    (vs, cv) -> match expect_scalar_vreg(cv, "if condition") {
+    (vs, cv) -> match expect_bool_vreg(cv, "if condition") {
       #err(e) -> #err(e),
       vc -> {
         then_blk = m.st.b.block_start.len;
@@ -90,6 +144,7 @@ step_if_frames(ro: LowerRo, m: Machine, frame: LowerFrame) -> Machine | CompileE
           br_idx:,
           base_env: m.st.env,
           base_primed: m.st.primed,
+          base_written: m.st.primed_written,
           else_branch: ife.else_branch,
           in_tail:,
         );
@@ -101,45 +156,18 @@ step_if_frames(ro: LowerRo, m: Machine, frame: LowerFrame) -> Machine | CompileE
       },
     },
   },
-  #ifThen(tf) -> match pop_val(m) {
-    #err(e) -> #err(e),
-    (vs, tv) -> match finish_if_arm(ro, m.st, tv, tf.in_tail) {
-      #err(e) -> #err(e),
-      (t_st, t_jmp, t_val) -> {
-        else_blk = t_st.b.block_start.len;
-        b3 = irb_patch_br_else(t_st.b, tf.br_idx, else_blk);
-        (b4, _eb) = irb_open_block(b3);
-        has_else = match tf.else_branch { #none -> false, _ -> true };
-        ef = IfElseFrame(
-          base_env: tf.base_env,
-          base_primed: tf.base_primed,
-          t_primed: t_st.primed,
-          t_jmp:,
-          t_val:,
-          has_else:,
-          in_tail: tf.in_tail,
-        );
-        e_st = t_st with { b = b4, env = tf.base_env, primed = tf.base_primed, terminated = false };
-        match tf.else_branch {
-          #none -> m with { st = e_st, vals = vs.push(#val(-1)), frames = m.frames.push(#ifElse(ef)) },
-          eb -> m with {
-            st = e_st,
-            vals = vs,
-            frames = m.frames.push(#ifElse(ef)).push(#eval(eb, tf.in_tail)),
-          },
-        }
-      },
-    },
-  },
+  #ifThen(tf) -> step_if_then(ro, m, tf),
   #ifElse(ef) -> match pop_val(m) {
     #err(e) -> #err(e),
-    (vs, ev) -> match finish_if_arm(ro, m.st, ev, ef.in_tail) {
+    (vs, ev) -> match finish_branch_arm(ro, m.st, ev, ef.in_tail) {
       #err(e) -> #err(e),
       (e_st, e_jmp, e_val) -> if ef.t_jmp < 0 && e_jmp < 0 {
         m with { st = e_st with { terminated = true }, vals = vs.push(#term) }
       } else {
-        (j_st, j_val) = join_if_branches(ef, e_st, e_jmp, e_val);
-        m with { st = j_st, vals = vs.push(j_val) }
+        match join_if_branches(ef, e_st, e_jmp, e_val) {
+          #err(e) -> #err(e),
+          (j_st, j_val) -> m with { st = j_st, vals = vs.push(j_val) },
+        }
       },
     },
   },
@@ -151,12 +179,19 @@ local step_block_advance(ro: LowerRo, m: Machine, bf: BlockStepFrame) -> Machine
   | CompileErr = if m.st.terminated { m with { vals = m.vals.push(#term) } } else if bf.idx >= bf.stmts.len {
   match bf.tail {
     #none -> if bf.exp_slots.len > 0 {
-      m with { vals = m.vals.push(#agg(AggVal(fields: bf.exposed, slots: bf.exp_slots))) }
-    } else {
-      (b1, z) = irb_const_i64(m.st.b, 0);
-      m with { st = m.st with { b = b1 }, vals = m.vals.push(#val(z)) }
-    },
-    tid -> m with { frames = m.frames.push(#eval(tid, bf.in_tail)) },
+      ag = AggVal(
+        fields: bf.exposed,
+        field_types: bf.exp_types,
+        slot_names: bf.exp_names,
+        slots: bf.exp_slots,
+        slot_types: bf.exp_slot_types,
+        ty: #record(bf.exp_names),
+      );
+      m with { vals = m.vals.push(#agg(ag)) }
+    } else { m with { vals = m.vals.push(#void) } },
+    tid -> if bf.exp_slots.len > 0 {
+      err_check("cannot mix dot-exposed bindings with bare return expression in block")
+    } else { m with { frames = m.frames.push(#eval(tid, bf.in_tail)) } },
   }
 } else {
   sid = gi(bf.stmts, bf.idx, -1);
@@ -165,13 +200,13 @@ local step_block_advance(ro: LowerRo, m: Machine, bf: BlockStepFrame) -> Machine
     #none -> err_lower("invalid statement handle"),
     #error -> err_parse("malformed statement in block"),
     #bind(sb) -> {
-      ab = AfterBindFrame(sid:, targets: sb.targets, rest: nxt);
+      ab = AfterBindFrame(sid:, targets: sb.targets, ty: sb.ty, rest: nxt);
       m with { frames = m.frames.push(#afterBind(ab)).push(#eval(sb.value, false)) }
     },
     #return(exprs) -> if exprs.len != 1 { err_lower("stage1 supports single-value return statements") } else {
       m with { frames = m.frames.push(#afterRet).push(#eval(gi(exprs, 0, -1), true)) }
     },
-    #break -> {
+    #break -> if !m.st.in_loop { err_check("`break` statement outside loop") } else {
       snap = snapshot_loop_vars(m.st);
       (b2, jidx) = irb_emit_jmp_placeholder(m.st.b);
       st2 = m.st with {
@@ -203,11 +238,26 @@ step_block_frames(ro: LowerRo, m: Machine, frame: LowerFrame) -> Machine | Compi
   #blockStep(bf) -> step_block_advance(ro, m, bf),
   #afterBind(ab) -> match pop_val(m) {
     #err(e) -> #err(e),
-    (vs, lv) -> match bind_stmt_targets(ro, m.st, ab.targets, lv) {
+    (vs, lv) -> match bind_stmt_targets(ro, m.st, ab.targets, ab.ty, lv) {
       #err(e) -> #err(e),
       st2 -> {
-        (em2, sl2) = record_exposed_bind(ro, st2, ab.sid, ab.rest.exposed, ab.rest.exp_slots);
-        bf2 = ab.rest with { exposed = em2, exp_slots = sl2 };
+        (em2, et2, en2, sl2, stys2) = record_exposed_bind(
+          ro,
+          st2,
+          ab.sid,
+          ab.rest.exposed,
+          ab.rest.exp_types,
+          ab.rest.exp_names,
+          ab.rest.exp_slots,
+          ab.rest.exp_slot_types,
+        );
+        bf2 = ab.rest with {
+          exposed = em2,
+          exp_types = et2,
+          exp_names = en2,
+          exp_slots = sl2,
+          exp_slot_types = stys2,
+        };
         m with { st = st2, vals = vs, frames = m.frames.push(#blockStep(bf2)) }
       },
     },
@@ -215,12 +265,9 @@ step_block_frames(ro: LowerRo, m: Machine, frame: LowerFrame) -> Machine | Compi
   #afterRet -> match pop_val(m) {
     #err(e) -> #err(e),
     (vs, lv) -> if m.st.terminated { m with { vals = vs.push(#term) } } else {
-      match expect_scalar_vreg(lv, "return") {
+      match emit_fn_return(ro, m.st, lv) {
         #err(e) -> #err(e),
-        v -> {
-          b2 = irb_emit_ret_checked(m.st.b, v, ro.wipe_vregs);
-          m with { st = m.st with { b = b2, terminated = true }, vals = vs.push(#term) }
-        },
+        st2 -> m with { st = st2, vals = vs.push(#term) },
       }
     },
   },

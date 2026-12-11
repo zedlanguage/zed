@@ -1,7 +1,9 @@
-//! Top-level module parser wiring `zed/selfhost/syntax/lexer.zed` into `parse_core` and `parse_expr` to
-//! populate a real `syntax.ast.AstArena` in strictly linear `O(N)` time (`zed/selfhost/stage1_driver/`).
+//! Top-level module parser wiring `zed/selfhost/syntax/lexer.zed` into `parse_core`, `parse_types`, and
+//! `parse_expr` to populate a real `syntax.ast.AstArena` in strictly linear `O(N)` time
+//! (`zed/selfhost/stage1_driver/`).
 //!
-//! Pure module (`PortCaps = []`). Contains zero recursion and zero higher-order function pointers.
+//! Pure module (`PortCaps = []`). Supports `import`, `struct`, `type`, top-level constants, functions, and
+//! `@cryptosafe` annotations with zero recursion and `O(1)` precomputed delimiter jump tables.
 
 import intern.interner.{StringInterner, SymId, interner_new};
 
@@ -9,7 +11,16 @@ import span.types.{Span, file_id_new};
 
 import syntax.ast.{AstArena, arena_alloc_decl, arena_new};
 
-import syntax.ast.decl_item.{DeclAnnotated, DeclBind, DeclFunction, DeclTypeAlias};
+import syntax.ast.decl_item.{
+  DeclAnnotated,
+  DeclBind,
+  DeclFunction,
+  DeclImport,
+  DeclTypeAlias,
+  ImportKind,
+  ImportKindSelective,
+  ImportKindUnit,
+};
 
 import syntax.ast.dot_assign_arena.{arena_set_syntax_mode};
 
@@ -21,13 +32,127 @@ import syntax.lexer.{lex_recovering};
 
 import syntax.token.{tok_describe};
 
-import stage1_driver.parse_core.{FastP, fp_at_eof, fp_bump, fp_cur, fp_merge, fp_span};
-
-import stage1_driver.parse_types.{fp_parse_annots, fp_parse_params, fp_parse_struct_decl, fp_parse_type};
+import stage1_driver.parse_core.{FastP, fp_at_eof, fp_build_jump_table, fp_bump, fp_cur, fp_merge, fp_span};
 
 import stage1_driver.parse_expr.{parse_expr_iter};
 
+import stage1_driver.parse_sig.{fp_parse_annots, fp_parse_params, fp_parse_struct_decl};
+
+import stage1_driver.parse_types.{fp_parse_type};
+
 import stage1_driver.types.{CompileErr, err_parse};
+
+/// Parses selective import name list `{ a, b, ... }` after `.` in `import path.{...};`.
+local parse_selective_names(p: FastP) -> (FastP, [SymId]) | CompileErr {
+  p0 = fp_bump(p);
+  st = loop {
+    initial .cur = p0;
+    initial .names: [SymId] = [];
+    initial .err: CompileErr | #none = #none;
+    initial done = false;
+    while !done && match err { #none -> true, _ -> false };
+    match fp_cur(cur) {
+      #rBrace -> {
+        cur' = fp_bump(cur);
+        done' = true;
+      },
+      #ident(sym) -> {
+        names' = names.push(sym);
+        p1 = fp_bump(cur);
+        cur' = match fp_cur(p1) { #comma -> fp_bump(p1), _ -> p1 };
+      },
+      k -> {
+        err' = err_parse("expected imported symbol name or `}`, found `" ++ tok_describe(k) ++ "`");
+      },
+    };
+  };
+  match st.err {
+    #none -> if st.names.len == 0 then err_parse("selective import list cannot be empty") else (
+      st.cur,
+      st.names,
+    ),
+    e -> e,
+  }
+}
+
+/// Parses `import seg0.seg1.{a, b};` or `import seg0.seg1 [as alias];`.
+local parse_import_decl(p: FastP, start_sp: Span) -> (FastP, DeclId) | CompileErr {
+  p0 = fp_bump(p);
+  match fp_cur(p0) {
+    #ident(s0) -> {
+      st = loop {
+        initial .cur = fp_bump(p0);
+        initial .segs: [SymId] = [s0];
+        initial .sel: [SymId] | #none = #none;
+        initial .err: CompileErr | #none = #none;
+        initial done = false;
+        while !done && match err { #none -> true, _ -> false };
+        match fp_cur(cur) {
+          #dot -> {
+            p1 = fp_bump(cur);
+            match fp_cur(p1) {
+              #ident(sn) -> {
+                segs' = segs.push(sn);
+                cur' = fp_bump(p1);
+              },
+              #lBrace -> match parse_selective_names(p1) {
+                #err(e) -> {
+                  err' = #err(e);
+                },
+                pair -> {
+                  (p2, nms) = pair;
+                  cur' = p2;
+                  sel' = nms;
+                  done' = true;
+                },
+              },
+              k -> {
+                err' = err_parse(
+                  "expected module segment or `{` after `.`, found `" ++ tok_describe(k) ++ "`",
+                );
+              },
+            };
+          },
+          _ -> {
+            done' = true;
+          },
+        };
+      };
+      match st.err {
+        #none -> {
+          kind_res = match st.sel {
+            #none -> match fp_cur(st.cur) {
+              #kw(#as) -> {
+                p1 = fp_bump(st.cur);
+                match fp_cur(p1) {
+                  #ident(al) -> (fp_bump(p1), #unit(ImportKindUnit(alias: al))),
+                  k -> err_parse("expected alias after `as`, found `" ++ tok_describe(k) ++ "`"),
+                }
+              },
+              _ -> (st.cur, #unit(ImportKindUnit(alias: #none))),
+            },
+            nms -> (st.cur, #selective(ImportKindSelective(names: nms))),
+          };
+          match kind_res {
+            #err(e) -> #err(e),
+            (p_end, kind) -> match fp_cur(p_end) {
+              #semi -> {
+                p_fin = fp_bump(p_end);
+                k_val: ImportKind = kind;
+                decl = #import(DeclImport(path: st.segs, kind: k_val, pin: #none));
+                (a2, did) = arena_alloc_decl(p_fin.arena, decl, fp_merge(start_sp, fp_span(p_end)));
+                (p_fin with { arena = a2 }, did)
+              },
+              k -> err_parse("expected `;` after `import`, found `" ++ tok_describe(k) ++ "`"),
+            },
+          }
+        },
+        e -> e,
+      }
+    },
+    k -> err_parse("expected module name after `import`, found `" ++ tok_describe(k) ++ "`"),
+  }
+}
 
 /// Parses a top-level `type Name = Type;` alias declaration.
 local parse_type_alias_decl(p: FastP, is_local: bool, start_sp: Span) -> (FastP, DeclId) | CompileErr {
@@ -125,6 +250,10 @@ local parse_one_top_decl(p: FastP) -> (FastP, DeclId) | CompileErr {
     (p1, annots) -> {
       (is_local, p2) = match fp_cur(p1) { #kw(#local) -> (true, fp_bump(p1)), _ -> (false, p1) };
       inner_res = match fp_cur(p2) {
+        #kw(#import) -> if is_local then err_parse("`local import` is not allowed") else parse_import_decl(
+          p2,
+          start_sp,
+        ),
         #kw(#struct) -> fp_parse_struct_decl(p2, is_local, start_sp),
         #kw(#type) -> parse_type_alias_decl(p2, is_local, start_sp),
         #ident(sym) -> {
@@ -152,8 +281,8 @@ local parse_one_top_decl(p: FastP) -> (FastP, DeclId) | CompileErr {
   }
 }
 
-/// Lexes [src] using `syntax.lexer.lex_recovering` and parses all top-level declarations into a real
-/// `syntax.ast.AstArena` in `SyntaxMode::DotAssign`.
+/// Lexes [src] using `syntax.lexer.lex_recovering`, builds the `O(N)` delimiter jump table, and parses all
+/// top-level declarations into a real `syntax.ast.AstArena` in `SyntaxMode::DotAssign`.
 ///
 /// ## Params
 /// - [src]: UTF-8 Zed source text.
@@ -167,8 +296,9 @@ parse_stage1_module(src: Utf8String) -> (StringInterner, AstArena, [DeclId]) | C
     err_parse(msg)
   } else {
     a0 = arena_set_syntax_mode(arena_new(), #dotAssign);
+    jmp = fp_build_jump_table(lexed.tokens);
     st = loop {
-      initial .cur = FastP(source: src, tokens: lexed.tokens, pos: 0, arena: a0, it: it1);
+      initial .cur = FastP(source: src, tokens: lexed.tokens, jump: jmp, pos: 0, arena: a0, it: it1);
       initial .decls: [DeclId] = [];
       initial .err: CompileErr | #none = #none;
       while !fp_at_eof(cur) && match err { #none -> true, _ -> false };
