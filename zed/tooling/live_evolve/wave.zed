@@ -30,17 +30,23 @@ local lev_walk_cone(c: LevCoord, sid: int, next_ep: int, sig_chg: bool) -> LevCo
           && v < c.slot_count
           && lev_get(c.slot_tombstoned, v, 0) == 0
           && lev_get(dep, v, 0) != next_ep;
-        q2' = if add_v then q2.push(v) else q2;
+        if add_v {
+          q2' = q2.push(v);
+        };
       }.q2
     } else { q };
     head' = head + 1;
     steps' = steps + 1;
     q' = q_next;
-    ver' = if ok_u then lev_set(ver, u, lev_get(ver, u, 0) + 1) else ver;
-    dep' = if ok_u then lev_set(dep, u, next_ep) else dep;
-    cep' = if ok_u then lev_set(cep, u, next_ep) else cep;
-    ret' = if had_nat then ret.push(c.live_epoch) else ret;
-    cnt' = cnt + if ok_u { 1 } else { 0 };
+    if ok_u {
+      ver' = lev_set(ver, u, lev_get(ver, u, 0) + 1);
+      dep' = lev_set(dep, u, next_ep);
+      cep' = lev_set(cep, u, next_ep);
+      cnt' = cnt + 1;
+    };
+    if had_nat {
+      ret' = ret.push(c.live_epoch);
+    };
   };
   LevConeOut(ver: st.ver, dep: st.dep, cep: st.cep, ret: st.ret, q: st.q, cnt: st.cnt)
 }

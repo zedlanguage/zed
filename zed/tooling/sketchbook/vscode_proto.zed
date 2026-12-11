@@ -41,41 +41,15 @@ struct VspNotifOut { ok: bool, err: int, method_id: int, json: Utf8String }
 struct VspDecodeResult { ok: bool, err: int, method_id: int, has_params: bool }
 
 // --- 1. Pure-Zed RFC-8259 String Escaping & Number Formatting ---
-vsp_byte(bs: Bytes, i: int) -> int = if i < 0 || i >= bs.len { -1 } else {
+vsp_byte(bs: Bytes, i: int) -> int[-1..=255] = if i < 0 || i >= bs.len { -1 } else {
   bs.get(i) else #outOfBounds -> -1
 };
 
-vsp_digit(d: int) -> Utf8String = match d {
-  0 -> "0",
-  1 -> "1",
-  2 -> "2",
-  3 -> "3",
-  4 -> "4",
-  5 -> "5",
-  6 -> "6",
-  7 -> "7",
-  8 -> "8",
-  _ -> "9",
-};
+vsp_digit(d: int) -> Utf8String = if d is int[0..=9] then from_codepoint(48 + d) else "9";
 
-vsp_hex_nibble(n: int) -> Utf8String = match n {
-  0 -> "0",
-  1 -> "1",
-  2 -> "2",
-  3 -> "3",
-  4 -> "4",
-  5 -> "5",
-  6 -> "6",
-  7 -> "7",
-  8 -> "8",
-  9 -> "9",
-  10 -> "a",
-  11 -> "b",
-  12 -> "c",
-  13 -> "d",
-  14 -> "e",
-  _ -> "f",
-};
+vsp_hex_nibble(n: int) -> Utf8String = if n is int[0..=15] then from_codepoint(
+  if n < 10 then 48 + n else 87 + n,
+) else "f";
 
 vsp_nat_str(n: int, acc: Utf8String) -> Utf8String = if n == 0 { if acc == "" then "0" else acc } else {
   loop {
@@ -90,7 +64,7 @@ vsp_nat_str(n: int, acc: Utf8String) -> Utf8String = if n == 0 { if acc == "" th
 vsp_int_str(n: int) -> Utf8String = if n == -9223372036854775807 - 1 { "-9223372036854775808" } else if n
   < 0 { "-" ++ vsp_nat_str(-n, "") } else { vsp_nat_str(n, "") };
 
-vsp_ascii_byte(b: int) -> Utf8String = if b >= 32 && b <= 126 && b != 34 && b != 92 then from_codepoint(
+vsp_ascii_byte(b: int) -> Utf8String = if b is int[32..=33, 35..=91, 93..=126] then from_codepoint(
   b,
 ) else "?";
 
@@ -108,30 +82,26 @@ local vsp_escape_cp(cp: int) -> Utf8String = if cp <= 65535 { vsp_hex4(cp) } els
 local vsp_utf8_at(bs: Bytes, i: int) -> (int, int) {
   n = bs.len;
   b0 = vsp_byte(bs, i);
-  if b0 < 128 { (b0, 1) } else if b0 >= 194 && b0 <= 223 && i + 1 < n {
+  if b0 < 128 { (b0, 1) } else if b0 is int[194..=223] && i + 1 < n {
     b1 = vsp_byte(bs, i + 1);
-    if b1 >= 128 && b1 <= 191 then ((b0 - 192) * 64 + (b1 - 128), 2) else (65533, 1)
-  } else if b0 >= 224 && b0 <= 239 && i + 2 < n {
+    if b1 is int[128..=191] then ((b0 - 192) * 64 + (b1 - 128), 2) else (65533, 1)
+  } else if b0 is int[224..=239] && i + 2 < n {
     b1 = vsp_byte(bs, i + 1);
     b2 = vsp_byte(bs, i + 2);
     cp = (b0 - 224) * 4096 + (b1 - 128) * 64 + (b2 - 128);
-    if b1 >= 128 && b1 <= 191 && b2 >= 128 && b2 <= 191 && cp >= 2048 && !(cp >= 55296 && cp <= 57343) then (
+    if b1 is int[128..=191] && b2 is int[128..=191] && cp >= 2048 && !(cp is int[55296..=57343]) then (
       cp,
       3,
     ) else (65533, 1)
-  } else if b0 >= 240 && b0 <= 244 && i + 3 < n {
+  } else if b0 is int[240..=244] && i + 3 < n {
     b1 = vsp_byte(bs, i + 1);
     b2 = vsp_byte(bs, i + 2);
     b3 = vsp_byte(bs, i + 3);
     cp = (b0 - 240) * 262144 + (b1 - 128) * 4096 + (b2 - 128) * 64 + (b3 - 128);
-    if b1 >= 128
-      && b1 <= 191
-      && b2 >= 128
-      && b2 <= 191
-      && b3 >= 128
-      && b3 <= 191
-      && cp >= 65536
-      && cp <= 1114111 then (cp, 4) else (65533, 1)
+    if b1 is int[128..=191]
+      && b2 is int[128..=191]
+      && b3 is int[128..=191]
+      && cp is int[65536..=1114111] then (cp, 4) else (65533, 1)
   } else { (65533, 1) }
 }
 
@@ -143,10 +113,16 @@ vsp_escape_json_bytes(bs: Bytes) -> Utf8String {
     while i < bs.len;
     dec = vsp_utf8_at(bs, i);
     cp = dec[0];
-    seg = if cp == 34 { "\\\"" } else if cp == 92 { "\\\\" } else if cp == 8 { "\\b" } else if cp == 12 {
-      "\\f"
-    } else if cp == 10 { "\\n" } else if cp == 13 { "\\r" } else if cp == 9 { "\\t" } else if cp < 32
-      || cp >= 127 { vsp_escape_cp(cp) } else { vsp_ascii_byte(cp) };
+    seg = match cp {
+      34 -> "\\\"",
+      92 -> "\\\\",
+      8 -> "\\b",
+      12 -> "\\f",
+      10 -> "\\n",
+      13 -> "\\r",
+      9 -> "\\t",
+      _ -> if cp < 32 || cp >= 127 then vsp_escape_cp(cp) else vsp_ascii_byte(cp),
+    };
     out' = out ++ seg;
     i' = i + dec[1];
   };
@@ -154,9 +130,12 @@ vsp_escape_json_bytes(bs: Bytes) -> Utf8String {
 }
 
 vsp_error_json(err_code: int) -> Utf8String {
-  msg = if err_code == vsp_err_parse() { "parse error" } else if err_code == vsp_err_invalid_request() {
-    "invalid request"
-  } else if err_code == vsp_err_method_not_found() { "method not found" } else { "invalid params" };
+  msg = match err_code {
+    -32700 -> "parse error",
+    -32600 -> "invalid request",
+    -32601 -> "method not found",
+    _ -> "invalid params",
+  };
   "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":"
     ++ vsp_int_str(err_code)
     ++ ",\"message\":\""
@@ -171,7 +150,7 @@ vsp_dispatch_method_o1(
   uri_len: int,
   primary_arg: int,
   secondary_arg: int,
-) -> int = if method_id < 1 || method_id > 4 { vsp_err_method_not_found() } else if uri_len <= 0
+) -> int = if !(method_id is int[1..=4]) { vsp_err_method_not_found() } else if uri_len <= 0
   || primary_arg < 0
   || secondary_arg < 0 { vsp_err_invalid_params() } else if method_id == vsp_m_cell_result()
   && secondary_arg > 2 { vsp_err_invalid_params() } else { method_id };
@@ -251,7 +230,7 @@ vsp_encode_cell_result(
   val: int,
   digest: int,
   early_cutoff: bool,
-) -> VspNotifOut = if uri.len == 0 || cell_id < 0 || stratum < 0 || stratum > 2 || digest < 0 {
+) -> VspNotifOut = if uri.len == 0 || cell_id < 0 || !(stratum is int[0..=2]) || digest < 0 {
   VspNotifOut(
     ok: false,
     err: vsp_err_invalid_params(),
@@ -361,8 +340,7 @@ vsp_detect_method_at(bs: Bytes, pos: int) -> int = if vsp_match_seq(
 
 local vsp_skip_ws(bs: Bytes, pos0: int) -> int = loop {
   initial .p = pos0;
-  while p < bs.len
-    && (vsp_byte(bs, p) == 32 || vsp_byte(bs, p) == 9 || vsp_byte(bs, p) == 10 || vsp_byte(bs, p) == 13);
+  while p < bs.len && vsp_byte(bs, p) is int[9..=10, 13, 32];
   p' = p + 1;
 }.p;
 
@@ -390,15 +368,19 @@ vsp_decode_notification(bs: Bytes) -> VspDecodeResult = if bs.len < 24
     initial .params_ok = false;
     initial .bad_params = false;
     b = vsp_byte(bs, i);
-    bad_ctl = b < 32 && b != 9 && b != 10 && b != 13 || in_str && b < 32;
+    bad_ctl = b < 32 && !(b is int[9..=10, 13]) || in_str && b < 32;
     is_q = !esc && b == 34;
     next_in = if is_q then !in_str else in_str;
     next_esc = in_str && !esc && b == 92;
-    st_res = if in_str { (stack, false) } else if b == 123 { (stack.push(125), false) } else if b == 91 {
-      (stack.push(93), false)
-    } else if b == 125 || b == 93 {
-      match stack.pop() { #empty -> (stack, true), (rest, exp) -> (rest, exp != b) }
-    } else { (stack, false) };
+    st_res = if in_str { (stack, false) } else {
+      match b {
+        123 -> (stack.push(125), false),
+        91 -> (stack.push(93), false),
+        125 -> match stack.pop() { #empty -> (stack, true), (rest, exp) -> (rest, exp != 125) },
+        93 -> match stack.pop() { #empty -> (stack, true), (rest, exp) -> (rest, exp != 93) },
+        _ -> (stack, false),
+      }
+    };
     early_close = !in_str && st_res[0].len == 0 && i < bs.len - 1;
     top = !in_str && stack.len == 1;
     is_ver_k = top && vsp_match_seq(bs, i, [34, 106, 115, 111, 110, 114, 112, 99, 34, 58]);

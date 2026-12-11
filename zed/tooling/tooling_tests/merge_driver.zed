@@ -22,8 +22,12 @@ md_conflict_del_mod() -> int = 2;
 
 md_conflict_add_add() -> int = 3;
 
-md_conflict_kind_name(k: int) -> Utf8String = ["unknown", "modify-modify", "delete-modify", "add-add"][k]
-  else #outOfBounds -> "unknown";
+md_conflict_kind_name(k: int) -> Utf8String = match k {
+  1 -> "modify-modify",
+  2 -> "delete-modify",
+  3 -> "add-add",
+  _ -> "unknown",
+};
 
 struct MergeItem {
   decl_id: int,
@@ -83,13 +87,10 @@ local md_mk(id: int, r: int, s: int, a: int, c: int, b: int) -> MergeItem = Merg
   body_id: b,
 );
 
-local md_get_item(xs: [MergeItem], idx: int) -> MergeItem = if idx < 0 || idx >= xs.len {
-  md_mk(-1, -1, 0, 0, 0, 0)
-} else { xs[idx] else #outOfBounds -> md_mk(-1, -1, 0, 0, 0, 0) };
+local md_get_item(xs: [MergeItem], idx: int) -> MergeItem = xs[idx]
+  else #outOfBounds -> md_mk(-1, -1, 0, 0, 0, 0);
 
-local md_get_int(xs: [int], idx: int, dflt: int) -> int = if idx < 0 || idx >= xs.len { dflt } else {
-  xs[idx] else #outOfBounds -> dflt
-};
+local md_get_int(xs: [int], idx: int, dflt: int) -> int = xs[idx] else #outOfBounds -> dflt;
 
 md_sem_eq(a: MergeItem, b: MergeItem) -> bool = a.sig_hash == b.sig_hash
   && a.alpha_zir_hash == b.alpha_zir_hash;
@@ -127,7 +128,7 @@ local md_index_unit(items: [MergeItem]) -> (int, int ->? int) {
     while err == md_ok() && i < items.len;
     it = md_get_item(items, i);
     bad = it.decl_id < 0 || it.order_rank < 0;
-    dup = match idx_map.get(it.decl_id) { #notFound -> false, _ -> true };
+    dup = idx_map.get(it.decl_id) is int;
     err' = if bad { md_err_invalid_input() } else if dup { md_err_duplicate_decl() } else { md_ok() };
     idx_map' = if !bad && !dup then idx_map.set(it.decl_id, i) else idx_map;
   };
@@ -169,7 +170,7 @@ local md_add_unseen(items: [MergeItem], added0: [int], seen0: int ->? bool) -> (
     initial .seen = seen0;
     while i < items.len;
     id = md_get_item(items, i).decl_id;
-    nw = match seen.get(id) { #notFound -> true, _ -> false };
+    nw = !(seen.get(id) is bool);
     added' = if nw then added.push(id) else added;
     seen' = if nw then seen.set(id, true) else seen;
   };
@@ -377,9 +378,11 @@ md_bench_merge_linear(n: int) -> int {
     bi = md_get_item(bs, i);
     a = bi.alpha_zir_hash;
     c = bi.canon_text_hash;
-    if i mod 4 == 1 {
-      bi with { alpha_zir_hash = md_mix(a, 7), canon_text_hash = md_mix(c, 7), body_id = i + 10000 }
-    } else if i mod 4 == 3 { bi with { canon_text_hash = md_mix(c, 99), body_id = i + 20000 } } else { bi }
+    match i mod 4 {
+      1 -> bi with { alpha_zir_hash = md_mix(a, 7), canon_text_hash = md_mix(c, 7), body_id = i + 10000 },
+      3 -> bi with { canon_text_hash = md_mix(c, 99), body_id = i + 20000 },
+      _ -> bi,
+    }
   };
   ts = for i in 0..<cnt {
     bi = md_get_item(bs, i);

@@ -18,13 +18,13 @@ local rp_set(v: Vec(int), idx: int, val: int) -> Vec(int) = if idx >= 0 && idx <
 } else { v };
 
 /// Returns the 32-bit unsigned mask (`0xFFFF_FFFF`).
-local rp_u32_mask() -> int = 4294967295;
+local rp_u32_mask() -> int[4294967295..=4294967295] = 4294967295;
 
 /// Adds [a] and [b] modulo `2^32`.
-local rp_u32_add(a: int, b: int) -> int = bitAnd(a + b, rp_u32_mask());
+local rp_u32_add(a: int, b: int) -> int[0..=4294967295] = bitAnd(a + b, rp_u32_mask());
 
 /// Rotates 32-bit word [x] right by [r] bits (`0..=32`).
-local rp_u32_rotr(x: int, r: int[0..=32]) -> int {
+local rp_u32_rotr(x: int, r: int[0..=32]) -> int[0..=4294967295] {
   v = bitAnd(x, rp_u32_mask());
   bitAnd(bitOr(shr(v, r), shl(v, 32 - r)), rp_u32_mask())
 }
@@ -47,7 +47,15 @@ local rp_b3_iv() -> Vec(int) = [
 local rp_b3_perm() -> Vec(int) = [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8];
 
 /// BLAKE3 quarter-round `G` mixing slots (`a`, `b`, `c`, `d`) in [st] with words [mx] and [my].
-local rp_b3_g(st: Vec(int), a: int, b: int, c: int, d: int, mx: int, my: int) -> Vec(int) {
+local rp_b3_g(
+  st: Vec(int),
+  a: int[0..=15],
+  b: int[0..=15],
+  c: int[0..=15],
+  d: int[0..=15],
+  mx: int,
+  my: int,
+) -> Vec(int) {
   va1 = rp_u32_add(rp_u32_add(rp_get(st, a, 0), rp_get(st, b, 0)), mx);
   vd1 = rp_u32_rotr(bitXor(rp_get(st, d, 0), va1), 16);
   vc1 = rp_u32_add(rp_get(st, c, 0), vd1);
@@ -188,7 +196,7 @@ rp_digest_eq(a: Vec(int), b: Vec(int)) -> bool = if a.len != 8 || b.len != 8 { f
 // --- 2. Case-Insensitive Exact `COMPILER_SYMBOL_DENYLIST` Scanner ---
 
 /// Lowercases ASCII uppercase byte [b] (`A..=Z` -> `a..=z`).
-local rp_lower(b: int) -> int = if b >= 65 && b <= 90 then b + 32 else b;
+local rp_lower(b: int) -> int = if b is int[65..=90] then b + 32 else b;
 
 /// Case-insensitively matches ASCII pattern [pat] at [pos] within `buf[pos..<end_p]`.
 local rp_match_at(buf: Vec(int), pos: int, end_p: int, pat: Vec(int)) -> bool = if pos + pat.len > end_p {
@@ -202,14 +210,12 @@ local rp_match_at(buf: Vec(int), pos: int, end_p: int, pat: Vec(int)) -> bool = 
 };
 
 /// Matches all 16 ASCII lowercase `COMPILER_SYMBOL_DENYLIST` substrings at [pos] inside `buf[..<end_p]`.
-local rp_is_denied_at(buf: Vec(int), pos: int, end_p: int) -> bool {
-  c0 = rp_lower(rp_get(buf, pos, 0));
-  if c0 == 99 { rp_match_at(buf, pos, end_p, [99, 114, 97, 110, 101, 108, 105, 102, 116]) } else if c0
-    == 101 { rp_match_at(buf, pos, end_p, [101, 109, 105, 116, 95, 100, 119, 97, 114, 102, 53]) } else if c0
-    == 103 {
-    rp_match_at(buf, pos, end_p, [103, 105, 109, 108, 105, 53, 119, 114, 105, 116, 101])
-      || rp_match_at(buf, pos, end_p, [103, 105, 109, 108, 105, 58, 58, 119, 114, 105, 116, 101])
-  } else if c0 == 122 && rp_match_at(buf, pos, end_p, [122, 101, 100, 95]) {
+local rp_is_denied_at(buf: Vec(int), pos: int, end_p: int) -> bool = match rp_lower(rp_get(buf, pos, 0)) {
+  99 -> rp_match_at(buf, pos, end_p, [99, 114, 97, 110, 101, 108, 105, 102, 116]),
+  101 -> rp_match_at(buf, pos, end_p, [101, 109, 105, 116, 95, 100, 119, 97, 114, 102, 53]),
+  103 -> rp_match_at(buf, pos, end_p, [103, 105, 109, 108, 105, 53, 119, 114, 105, 116, 101])
+    || rp_match_at(buf, pos, end_p, [103, 105, 109, 108, 105, 58, 58, 119, 114, 105, 116, 101]),
+  122 -> if !rp_match_at(buf, pos, end_p, [122, 101, 100, 95]) { false } else {
     p = pos + 4;
     rp_match_at(buf, p, end_p, [107, 101, 114, 110, 101, 108])
       || rp_match_at(buf, p, end_p, [99, 104, 101, 99, 107])
@@ -223,8 +229,9 @@ local rp_is_denied_at(buf: Vec(int), pos: int, end_p: int) -> bool {
       || rp_match_at(buf, p, end_p, [114, 101, 115, 111, 108, 118, 101])
       || rp_match_at(buf, p, end_p, [112, 97, 114, 115, 101, 114])
       || rp_match_at(buf, p, end_p, [99, 111, 100, 101, 103, 101, 110])
-  } else { false }
-}
+  },
+  _ -> false,
+};
 
 /// Scans CSR-packed symbol table (`sym_off`, `sym_bytes`); returns checked symbol count or `-73` on leak
 /// (`-70` malformed).
@@ -281,8 +288,7 @@ rp_verify_container_header(hdr: Vec(int), dyn_tags: Vec(int)) -> int {
     has_rpath = loop i {
       initial .bad = false;
       while i < dyn_tags.len && !bad;
-      t = rp_get(dyn_tags, i, 0);
-      bad' = t == 15 || t == 29 || t == 2147483676;
+      bad' = rp_get(dyn_tags, i, 0) is int[15, 29, 2147483676];
     }.bad;
     if has_rpath then -72 else 0
   }
@@ -327,9 +333,8 @@ rp_verify_release_pkg(
     } else if mtime != 0
       || uid != 0
       || gid != 0
-      || perm_mode != 493 && perm_mode != 420
-      || pkg_name_len <= 0
-      || pkg_name_len > 256 {
+      || !(perm_mode is int[420, 493])
+      || !(pkg_name_len is int[1..=256]) {
       ReleasePkgVerdict(status: -74, binary_size:, symbols_checked: d_ok + u_ok, digest_w0: 0)
     } else if !rp_digest_eq(artifact_dig, pin_dig) {
       ReleasePkgVerdict(status: -75, binary_size:, symbols_checked: d_ok + u_ok, digest_w0: 0)

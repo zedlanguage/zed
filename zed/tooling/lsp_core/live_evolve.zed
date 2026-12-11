@@ -117,7 +117,8 @@ le_verify_zir_req(cap_mask: int, zir: FzirModule, is_untrusted: bool, reads_secr
   match fzir_verify_module(zir, bitAnd(cap_mask, fzir_cap_max())) {
     #invalidZir -> lsp_err_invalid_zir(),
     #capDenied -> lsp_err_cap_denied(),
-    _ -> if is_untrusted && (reads_secret || zir.reads_secret) then lsp_err_cap_denied() else jsonrpc_ok(),
+    false -> lsp_err_invalid_zir(),
+    true -> if is_untrusted && (reads_secret || zir.reads_secret) then lsp_err_cap_denied() else jsonrpc_ok(),
   }
 };
 

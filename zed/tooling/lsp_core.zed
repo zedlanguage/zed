@@ -71,7 +71,7 @@ lsp_set(xs: [int], i: int, v: int) -> [int] = if i < 0 || i >= xs.len { xs } els
   xs.set(i, v) else #outOfBounds -> xs
 };
 
-lsp_byte(bs: Bytes, i: int) -> int = if i < 0 || i >= bs.len { -1 } else {
+lsp_byte(bs: Bytes, i: int) -> int[-1..=255] = if i < 0 || i >= bs.len { -1 } else {
   bs.get(i) else #outOfBounds -> -1
 };
 
@@ -97,14 +97,16 @@ lsp_scan_cl_digits(bs: Bytes, pos0: int, acc0: int, seen0: int) -> LspDigits {
     initial .stop = false;
     while pos < bs.len && !stop && !overflow;
     b = lsp_byte(bs, pos);
-    is_d = b >= 48 && b <= 57;
+    is_d = b is int[48..=57];
     nv = if is_d then acc * 10 + (b - 48) else acc;
     ov = is_d && nv > lsp_max_frame_bytes();
     overflow' = ov;
     stop' = !is_d;
-    acc' = if is_d && !ov then nv else acc;
-    seen' = if is_d && !ov then seen + 1 else seen;
-    pos' = if is_d && !ov then pos + 1 else pos;
+    if is_d && !ov {
+      acc' = nv;
+      seen' = seen + 1;
+      pos' = pos + 1;
+    };
   };
   if lp.overflow then LspDigits(ok: false, val: -1, pos: lp.pos) else LspDigits(
     ok: lp.seen > 0,
@@ -324,12 +326,23 @@ lsp_diff_diag_loop(
     is_add = only_n || !only_o && kb < ka;
     is_eq = !is_rem && !is_add;
     same = is_eq && lsp_get(ok_h, i, 0) == lsp_get(nk_h, j, 0);
-    i' = if is_rem || is_eq then i + 1 else i;
-    j' = if is_add || is_eq then j + 1 else j;
-    add' = if is_add then add + 1 else add;
-    rem' = if is_rem then rem + 1 else rem;
-    unc' = if same then unc + 1 else unc;
-    upd' = if is_eq && !same then upd + 1 else upd;
+    if is_rem || is_eq {
+      i' = i + 1;
+    };
+    if is_add || is_eq {
+      j' = j + 1;
+    };
+    if is_add {
+      add' = add + 1;
+    };
+    if is_rem {
+      rem' = rem + 1;
+    };
+    if same {
+      unc' = unc + 1;
+    } else if is_eq {
+      upd' = upd + 1;
+    };
   };
   DiagDiff(ok: true, added: lp.add, removed: lp.rem, updated: lp.upd, unchanged: lp.unc)
 }
@@ -361,18 +374,9 @@ lsp_nat_str(n: int, acc: Utf8String) -> Utf8String = if n == 0 { if acc == "" th
 lsp_int_str(n: int) -> Utf8String = if n == -9223372036854775807 - 1 { "-9223372036854775808" } else if n
   < 0 { "-" ++ lsp_nat_str(-n, "") } else { lsp_nat_str(n, "") };
 
-local lsp_str_bytes(s: Utf8String) -> Bytes = loop i {
-  initial .b = Bytes();
-  while i < s.byte_len;
-  b' = b ++ Bytes(s.byte_at(i) else #outOfBounds -> 0);
-}.b;
+local lsp_str_bytes(s: Utf8String) -> Bytes = s.bytes();
 
-local lsp_nat_bytes(n: int[0..], acc: Bytes) -> Bytes = if n < 10 then Bytes(48 + n)
-  ++ acc else lsp_nat_bytes(n div 10, Bytes(48 + n mod 10) ++ acc);
-
-lsp_int_bytes(n: int) -> Bytes = if n == -9223372036854775807 - 1 {
-  lsp_str_bytes("-9223372036854775808")
-} else if n < 0 { Bytes(45) ++ lsp_nat_bytes(-n, Bytes()) } else { lsp_nat_bytes(n, Bytes()) };
+lsp_int_bytes(n: int) -> Bytes = lsp_int_str(n).bytes();
 
 lsp_format_jsonrpc_ok(
   req_id: int,
@@ -428,12 +432,13 @@ lsp_cap_eval() -> int = 2;
 
 lsp_cap_sandbox_replay() -> int = 4;
 
-lsp_live_method_name(method_code: int) -> Utf8String = if method_code == lsp_m_live_patch() {
-  "zed/livePatch"
-} else if method_code == lsp_m_live_add_fn() { "zed/liveAddFn" } else if method_code
-  == lsp_m_live_remove_fn() { "zed/liveRemoveFn" } else if method_code == lsp_m_live_status() {
-  "zed/liveStatus"
-} else { "" };
+lsp_live_method_name(method_code: int) -> Utf8String = match method_code {
+  6 -> "zed/livePatch",
+  7 -> "zed/liveAddFn",
+  8 -> "zed/liveRemoveFn",
+  9 -> "zed/liveStatus",
+  _ -> "",
+};
 
 /// Verifies server lifecycle and `lsp_cap_live_patch()` authority before `zed/live*` methods.
 lsp_check_live_dispatch(
@@ -443,11 +448,10 @@ lsp_check_live_dispatch(
   requires_mut_cap: bool,
 ) -> int = if srv.is_shutdown { jsonrpc_invalid_request() } else if !srv.initialized {
   lsp_err_not_initialized()
-} else if method_code < lsp_m_live_patch() || method_code > lsp_m_live_status() {
-  jsonrpc_method_not_found()
-} else if cap_mask < 0 || requires_mut_cap && bitAnd(cap_mask, lsp_cap_live_patch()) == 0 {
-  lsp_err_cap_denied()
-} else { jsonrpc_ok() };
+} else if !(method_code is int[6..=9]) { jsonrpc_method_not_found() } else if cap_mask < 0
+  || requires_mut_cap && bitAnd(cap_mask, lsp_cap_live_patch()) == 0 { lsp_err_cap_denied() } else {
+  jsonrpc_ok()
+};
 
 lsp_should_auto_live_patch(step: LspStepResult, live_attached: bool, cap_mask: int) -> bool = step.ok
   && step.needs_hot_patch

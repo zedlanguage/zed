@@ -99,7 +99,11 @@ struct ChainVerifyResult {
 ///
 /// ## Returns
 /// Extended byte buffer.
-local push_len_bytes(buf: [int], xs: [int]) -> [int] = push_u32_le(buf, xs.len).concat(xs);
+local push_len_bytes(buf: [int], xs: [int]) -> [int] = loop i {
+  initial .out = push_u32_le(buf, xs.len);
+  while i < xs.len;
+  out' = out.push(xs[i] else #outOfBounds -> 0);
+}.out;
 
 /// Appends a length-prefixed UTF-8 string onto [buf].
 ///
@@ -122,7 +126,7 @@ local all_u8(xs: [int]) -> bool = loop i {
   initial .ok = true;
   while i < xs.len && ok;
   b = xs[i] else #outOfBounds -> -1;
-  if b < 0 || b > 255 {
+  if !(b is int[0..=255]) {
     ok' = false;
   };
 }.ok;
@@ -141,7 +145,7 @@ local bytes_eq(a: [int], b: [int]) -> bool = if a.len != b.len { false } else {
     while i < a.len && eq;
     ba = a[i] else #outOfBounds -> -1;
     bb = b[i] else #outOfBounds -> -1;
-    if ba < 0 || ba > 255 || bb < 0 || bb > 255 || ba != bb {
+    if !(ba is int[0..=255]) || !(bb is int[0..=255]) || ba != bb {
       eq' = false;
     };
   }.eq
@@ -483,15 +487,7 @@ flip_event_bit(
         3 -> rec with { prev_hash = flip_bit_in_bytes(rec.prev_hash, byte_idx, bit_idx) },
       };
       next_events = bundle.events.set(event_idx, mut_rec) else #outOfBounds -> [];
-      ReplayEvidenceBundle(
-        magic: bundle.magic,
-        key32: bundle.key32,
-        event_count: bundle.event_count,
-        root_hash: bundle.root_hash,
-        chain_tip: bundle.chain_tip,
-        events: next_events,
-        finalized: bundle.finalized,
-      )
+      bundle with { events = next_events }
     },
   }
 };

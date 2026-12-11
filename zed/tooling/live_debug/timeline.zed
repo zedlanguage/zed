@@ -52,9 +52,9 @@ struct TlReadEvent { ok: bool, ev: TlPortEvent, next_pos: int }
 
 struct TlStackPop { rest: [[int]], cur: [int] }
 
-local tl_u32_add(a: int, b: int) -> int = bitAnd(a + b, 4294967295);
+local tl_u32_add(a: int, b: int) -> int[0..=4294967295] = bitAnd(a + b, 4294967295);
 
-local tl_u32_rotr(x: int, r: int[0..=32]) -> int {
+local tl_u32_rotr(x: int, r: int[0..=32]) -> int[0..=4294967295] {
   u = bitAnd(x, 4294967295);
   bitAnd(bitOr(shr(u, r), shl(u, 32 - r)), 4294967295)
 }
@@ -299,16 +299,17 @@ tl_encode_zedrlog1(events: [TlPortEvent]) -> [int] {
     while i < events.len;
     ev = events[i] else #outOfBounds -> dflt;
     b1 = out.push(ev.tag);
-    out' = if ev.tag == tl_tag_stdin() {
-      if ev.has_payload then tl_push_bytes_framed(b1.push(1), ev.payload) else b1.push(0)
-    } else if ev.tag == tl_tag_file_read() {
-      b2 = tl_push_bytes_framed(b1, ev.path);
-      if ev.has_payload then tl_push_bytes_framed(b2.push(1), ev.payload) else b2.push(0)
-    } else if ev.tag == tl_tag_clock() {
-      tl_push_u64_le(tl_push_u64_le(b1, ev.wall_ns), ev.mono_ns)
-    } else if ev.tag == tl_tag_stdout() || ev.tag == tl_tag_stderr() {
-      tl_push_bytes_framed(b1, ev.payload)
-    } else { tl_push_bytes_framed(tl_push_bytes_framed(b1, ev.path), ev.payload) };
+    out' = match ev.tag {
+      1 -> if ev.has_payload then tl_push_bytes_framed(b1.push(1), ev.payload) else b1.push(0),
+      2 -> {
+        b2 = tl_push_bytes_framed(b1, ev.path);
+        if ev.has_payload then tl_push_bytes_framed(b2.push(1), ev.payload) else b2.push(0)
+      },
+      3 -> tl_push_u64_le(tl_push_u64_le(b1, ev.wall_ns), ev.mono_ns),
+      4 -> tl_push_bytes_framed(b1, ev.payload),
+      5 -> tl_push_bytes_framed(b1, ev.payload),
+      _ -> tl_push_bytes_framed(tl_push_bytes_framed(b1, ev.path), ev.payload),
+    };
   }.out
 }
 
@@ -337,36 +338,48 @@ local tl_decode_one_event(raw: [int], pos: int) -> TlReadEvent {
   if pos < 0 || pos >= raw.len { bad } else {
     tag = tl_get(raw, pos, -1);
     p1 = pos + 1;
-    if tag == tl_tag_stdin() { tl_decode_opt_payload(raw, p1, tag, empty_b, bad) } else if tag
-      == tl_tag_file_read() {
-      path_r = tl_read_bytes_framed(raw, p1);
-      if !path_r.ok then bad else tl_decode_opt_payload(raw, path_r.next_pos, tag, path_r.bytes, bad)
-    } else if tag == tl_tag_clock() {
-      wr = tl_read_u64_le(raw, p1);
-      if !wr.ok { bad } else {
-        mr = tl_read_u64_le(raw, wr.next_pos);
-        if !mr.ok { bad } else {
-          TlReadEvent(
-            ok: true,
-            ev: tl_ev(tag, empty_b, false, empty_b, wr.val, mr.val),
-            next_pos: mr.next_pos,
-          )
+    match tag {
+      1 -> tl_decode_opt_payload(raw, p1, tag, empty_b, bad),
+      2 -> {
+        path_r = tl_read_bytes_framed(raw, p1);
+        if !path_r.ok then bad else tl_decode_opt_payload(raw, path_r.next_pos, tag, path_r.bytes, bad)
+      },
+      3 -> {
+        wr = tl_read_u64_le(raw, p1);
+        if !wr.ok { bad } else {
+          mr = tl_read_u64_le(raw, wr.next_pos);
+          if !mr.ok { bad } else {
+            TlReadEvent(
+              ok: true,
+              ev: tl_ev(tag, empty_b, false, empty_b, wr.val, mr.val),
+              next_pos: mr.next_pos,
+            )
+          }
         }
-      }
-    } else if tag == tl_tag_stdout() || tag == tl_tag_stderr() {
-      pr = tl_read_bytes_framed(raw, p1);
-      if !pr.ok { bad } else {
-        TlReadEvent(ok: true, ev: tl_ev(tag, empty_b, true, pr.bytes, 0, 0), next_pos: pr.next_pos)
-      }
-    } else if tag == tl_tag_file_write() {
-      path_r = tl_read_bytes_framed(raw, p1);
-      if !path_r.ok { bad } else {
-        pr = tl_read_bytes_framed(raw, path_r.next_pos);
+      },
+      4 -> {
+        pr = tl_read_bytes_framed(raw, p1);
         if !pr.ok { bad } else {
-          TlReadEvent(ok: true, ev: tl_ev(tag, path_r.bytes, true, pr.bytes, 0, 0), next_pos: pr.next_pos)
+          TlReadEvent(ok: true, ev: tl_ev(tag, empty_b, true, pr.bytes, 0, 0), next_pos: pr.next_pos)
         }
-      }
-    } else { bad }
+      },
+      5 -> {
+        pr = tl_read_bytes_framed(raw, p1);
+        if !pr.ok { bad } else {
+          TlReadEvent(ok: true, ev: tl_ev(tag, empty_b, true, pr.bytes, 0, 0), next_pos: pr.next_pos)
+        }
+      },
+      6 -> {
+        path_r = tl_read_bytes_framed(raw, p1);
+        if !path_r.ok { bad } else {
+          pr = tl_read_bytes_framed(raw, path_r.next_pos);
+          if !pr.ok { bad } else {
+            TlReadEvent(ok: true, ev: tl_ev(tag, path_r.bytes, true, pr.bytes, 0, 0), next_pos: pr.next_pos)
+          }
+        }
+      },
+      _ -> bad,
+    }
   }
 }
 
@@ -376,7 +389,7 @@ tl_decode_zedrlog1(raw: [int]) -> TlDecodedLog {
     initial .ok = true;
     while ok && i < raw.len;
     b = tl_get(raw, i, -1);
-    ok' = b >= 0 && b <= 255;
+    ok' = b is int[0..=255];
   }.ok;
   magic_ok = raw.len >= 16 && raw.slice(0, 8) == [90, 69, 68, 82, 76, 79, 71, 49];
   if !bytes_ok || !magic_ok { bad } else {
@@ -404,7 +417,11 @@ tl_decode_zedrlog1(raw: [int]) -> TlDecodedLog {
 /// Matches `Hasher::with_domain("zed.live_debug.snap.v1")` + 5 `write_u64` calls bit-for-bit.
 tl_snapshot_blake3(tick: int, unit_hash: int, state_val: int, out_val: int, port_val: int) -> [int] {
   dom = "zed.live_debug.snap.v1";
-  hdr = [0, 22, 0, 0, 0, 0, 0, 0, 0].concat(for i in 0..<22 { dom.byte_at(i) else #outOfBounds -> 0 });
+  hdr = loop i {
+    initial .out = [0, 22, 0, 0, 0, 0, 0, 0, 0];
+    while i < 22;
+    out' = out.push(dom.byte_at(i) else #outOfBounds -> 0);
+  }.out;
   b1 = tl_push_u64_le(hdr.push(5), tick);
   b2 = tl_push_u64_le(b1.push(5), unit_hash);
   b3 = tl_push_u64_le(b2.push(5), state_val);

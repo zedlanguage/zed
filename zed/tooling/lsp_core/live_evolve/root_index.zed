@@ -80,7 +80,9 @@ local lri_count(ps: [int], ns: int) -> [int] = loop i {
   while i < ps.len;
   initial .c = ler_repeat(ns, 0);
   sid = ler_get(ps, i, -1);
-  c' = if sid >= 0 && sid < ns then ler_set(c, sid, ler_get(c, sid, 0) + 1) else c;
+  if sid >= 0 && sid < ns {
+    c' = ler_set(c, sid, ler_get(c, sid, 0) + 1);
+  };
 }.c;
 
 local lri_prefix(counts: [int], ns: int) -> [int] = loop s {
@@ -98,8 +100,10 @@ local lri_place(ps: [int], ns: int, off: [int]) -> [int] = loop i {
   initial cur = off;
   sid = ler_get(ps, i, -1);
   pos = if sid >= 0 && sid < ns then ler_get(cur, sid, -1) else -1;
-  ids' = if pos >= 0 then ler_set(ids, pos, i) else ids;
-  cur' = if pos >= 0 then ler_set(cur, sid, pos + 1) else cur;
+  if pos >= 0 {
+    ids' = ler_set(ids, pos, i);
+    cur' = ler_set(cur, sid, pos + 1);
+  };
 }.ids;
 
 /// Builds a CSR index mapping each slot `s in 0..n_slots` to root indices with `producer_slot[r] == s`.
@@ -113,15 +117,14 @@ ler_build_root_index(producer_slot: [int], n_slots: int) -> LerRootIndex {
 /// Returns true iff tag [o] widens losslessly to [n] (id, narrow/nonneg->int, scalar->any, union v1->v2).
 ler_subtype_ok(o: int, n: int) -> bool = o > 0
   && n > 0
-  && (o == n
-    || (o == 10 || o == 11) && n == 1
-    || (o == 1 || o == 3 || o == 10 || o == 11) && n == 12
-    || o == 21 && n == 20);
+  && (o == n || o is int[10..=11] && n == 1 || o is int[1, 3, 10..=11] && n == 12 || o == 21 && n == 20);
 
 ler_find_field(names: [int], target: int) -> int = loop i {
   while i < names.len;
   initial .found = -1;
-  found' = if found < 0 && ler_get(names, i, -1) == target then i else found;
+  if found < 0 && ler_get(names, i, -1) == target {
+    found' = i;
+  };
 }.found;
 
 ler_schema_valid(s: SchemaSpec) -> int {

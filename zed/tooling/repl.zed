@@ -53,30 +53,35 @@ struct ReplCommandReply {
 
 // --- Built-in type names & `:doc` registry ---
 
-repl_type_name(ty_tag: int) -> Utf8String | #invalidTypeTag = if ty_tag == 1 { "int" } else if ty_tag == 2 {
-  "bool"
-} else if ty_tag == 3 { "Utf8String" } else if ty_tag == 4 { "()" } else { #invalidTypeTag };
+repl_type_name(ty_tag: int) -> Utf8String | #invalidTypeTag = match ty_tag {
+  1 -> "int",
+  2 -> "bool",
+  3 -> "Utf8String",
+  4 -> "()",
+  _ -> #invalidTypeTag,
+};
 
 /// Deterministic `:doc <sym>` lookup over core REPL/script builtins (fail-closed `#notFound`).
-repl_doc_summary(sym_code: int) -> Utf8String | #notFound = if sym_code == 1 {
-  "int: exact unbounded signed integer"
-} else if sym_code == 2 { "bool: boolean truth value (true | false)" } else if sym_code == 3 {
-  "Vec(T): persistent radix-32 vector with O(1) push/pop"
-} else if sym_code == 4 { "Bytes: immutable byte sequence with checked indexing" } else if sym_code == 5 {
-  "CompileDag: content-addressed incremental query cache"
-} else { #notFound };
+repl_doc_summary(sym_code: int) -> Utf8String | #notFound = match sym_code {
+  1 -> "int: exact unbounded signed integer",
+  2 -> "bool: boolean truth value (true | false)",
+  3 -> "Vec(T): persistent radix-32 vector with O(1) push/pop",
+  4 -> "Bytes: immutable byte sequence with checked indexing",
+  5 -> "CompileDag: content-addressed incremental query cache",
+  _ -> #notFound,
+};
 
 // --- Shared byte/capability helpers for `repl.zed` and `repl/futamura_dispatch.zed` ---
 
-rf_byte(src: Bytes, pos: int) -> int = if pos < 0 || pos >= src.len { -1 } else {
+rf_byte(src: Bytes, pos: int) -> int[-1..=255] = if pos < 0 || pos >= src.len { -1 } else {
   src.get(pos) else #outOfBounds -> -1
 };
 
-rf_is_space(b: int) -> bool = b == 32 || b == 9 || b == 10 || b == 13;
+rf_is_space(b: int) -> bool = b is int[9..=10, 13, 32];
 
-local rf_is_digit(b: int) -> bool = b >= 48 && b <= 57;
+local rf_is_digit(b: int) -> bool = b is int[48..=57];
 
-local rf_is_id_start(b: int) -> bool = b >= 65 && b <= 90 || b >= 97 && b <= 122 || b == 95;
+local rf_is_id_start(b: int) -> bool = b is int[65..=90, 95, 97..=122];
 
 rf_is_id_cont(b: int) -> bool = rf_is_id_start(b) || rf_is_digit(b);
 
@@ -91,15 +96,9 @@ rf_has_nul(src: Bytes) -> bool = loop i {
   bad' = bad || rf_byte(src, i) == 0;
 }.bad;
 
-local rf_cap_subset(req: int, granted: int) -> bool = loop b {
-  while b < 8;
-  initial .pow2 = 1;
-  initial .ok = true;
-  rb = (req div pow2 else #divByZero -> 0) mod 2;
-  gb = (granted div pow2 else #divByZero -> 0) mod 2;
-  ok' = ok && (rb == 0 || gb == 1);
-  pow2' = pow2 * 2;
-}.ok;
+local rf_cap_subset(req: int, granted: int) -> bool = req is int[0..=255]
+  && granted is int[0..=255]
+  && bitAnd(req, granted) == req;
 
 rf_eq_lit(src: Bytes, s: int, e: int, lit: Bytes) -> bool = if e - s != lit.len { false } else {
   loop i {
@@ -225,12 +224,11 @@ repl_plan_script(
   | #permissionDenied
   | #unclosedComment
   | #unclosedString {
-  if rf_has_nul(script_src) || arg_count < 0 { #invalidScript } else if required_caps < 0
-    || required_caps > 255
-    || granted_caps < 0
-    || granted_caps > 255 { #invalidCapability } else if !rf_cap_subset(required_caps, granted_caps) {
-    #permissionDenied
-  } else {
+  if rf_has_nul(script_src) || arg_count < 0 { #invalidScript } else if !(required_caps is int[0..=255])
+    || !(granted_caps is int[0..=255]) { #invalidCapability } else if !rf_cap_subset(
+    required_caps,
+    granted_caps,
+  ) { #permissionDenied } else {
     has_sb = script_src.len >= 2 && rf_byte(script_src, 0) == 35 && rf_byte(script_src, 1) == 33;
     sb_end = if has_sb then rf_shebang_end(script_src) else 0;
     scan = loop {
@@ -265,8 +263,10 @@ repl_plan_script(
         num_e
       } else { p + 1 };
     };
-    if scan.err == 1 { #unclosedComment } else if scan.err == 2 { #unclosedString } else {
-      ReplScriptPlan(
+    match scan.err {
+      1 -> #unclosedComment,
+      2 -> #unclosedString,
+      _ -> ReplScriptPlan(
         has_shebang: has_sb,
         body_start: sb_end,
         line_offset: if has_sb then 1 else 0,
@@ -276,7 +276,7 @@ repl_plan_script(
         args_hash:,
         alpha_hash: scan.h,
         token_count: scan.toks,
-      )
+      ),
     }
   }
 }
@@ -296,9 +296,7 @@ repl_dispatch_command(
   if rf_has_nul(line) { #invalidScript } else {
     s = rf_skip_ws(line, 0);
     e = rf_trim_end(line, s, line.len);
-    if s >= e || rf_byte(line, s) != 58 {
-      rf_reply(0, 0, eval_val, eval_ty, eval_ticks, cache_hit, 0)
-    } else {
+    if s >= e || rf_byte(line, s) != 58 { rf_reply(0, 0, eval_val, eval_ty, eval_ticks, cache_hit, 0) } else {
       ws = s + 1;
       we = loop {
         initial .p = ws;
@@ -311,7 +309,7 @@ repl_dispatch_command(
       if !sep_ok { #invalidScript } else if rf_eq_lit(line, ws, we, Bytes(116, 121, 112, 101)) {
         if !has_arg then #missingArg else rf_reply(0, 1, 0, eval_ty, 0, cache_hit, 0)
       } else if rf_eq_lit(line, ws, we, Bytes(100, 111, 99)) {
-        if !has_arg { #missingArg } else if doc_code < 1 || doc_code > 5 { #notFound } else {
+        if !has_arg { #missingArg } else if !(doc_code is int[1..=5]) { #notFound } else {
           rf_reply(0, 2, 0, 3, 0, true, doc_code)
         }
       } else if rf_eq_lit(line, ws, we, Bytes(114, 101, 115, 101, 116)) {
@@ -373,7 +371,16 @@ local rf_check_plans() -> int {
           && plan.token_count == 6 then plan.alpha_hash else -2,
       }
     } else { h2 };
-    denied_ok' = if i == 2 { match res { #permissionDenied -> true, _ -> false } } else { denied_ok };
+    denied_ok' = if i == 2 {
+      match res {
+        #permissionDenied -> true,
+        #invalidScript -> false,
+        #invalidCapability -> false,
+        #unclosedComment -> false,
+        #unclosedString -> false,
+        plan -> plan.token_count < 0,
+      }
+    } else { denied_ok };
   };
   if pr.h1 >= 0 && pr.h1 == pr.h2 && pr.denied_ok then 1 else 0
 }
@@ -396,7 +403,15 @@ local rf_check_cmds() -> int {
         rep -> rep.cmd_kind == 1 && rep.ty_tag == 1 && rep.cache_hit,
       }
     } else { type_ok };
-    bad_ok' = if i == 1 { match res { #unknownCommand -> true, _ -> false } } else { bad_ok };
+    bad_ok' = if i == 1 {
+      match res {
+        #unknownCommand -> true,
+        #invalidScript -> false,
+        #missingArg -> false,
+        #notFound -> false,
+        rep -> rep.cmd_kind < 0,
+      }
+    } else { bad_ok };
   };
   if cr.type_ok && cr.bad_ok then 1 else 0
 }

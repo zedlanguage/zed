@@ -118,24 +118,10 @@ local prov_dflt_node(origin_kind: int) -> ProvNode {
 
 // --- Zero-Table-Alloc Decimal, Hex, and RFC-8259 Escaping Helpers ---
 
-local prov_hex_nib(v: int) -> Utf8String = match bitAnd(v, 15) {
-  0 -> "0",
-  1 -> "1",
-  2 -> "2",
-  3 -> "3",
-  4 -> "4",
-  5 -> "5",
-  6 -> "6",
-  7 -> "7",
-  8 -> "8",
-  9 -> "9",
-  10 -> "a",
-  11 -> "b",
-  12 -> "c",
-  13 -> "d",
-  14 -> "e",
-  _ -> "f",
-};
+local prov_hex_nib(v: int) -> Utf8String {
+  n = bitAnd(v, 15);
+  from_codepoint(if n < 10 then 48 + n else 87 + n)
+}
 
 prov_int_to_str(n: int) -> Utf8String = if n == 0 { "0" } else if n == -9223372036854775807 - 1 {
   "-9223372036854775808"
@@ -151,7 +137,7 @@ prov_int_to_str(n: int) -> Utf8String = if n == 0 { "0" } else if n == -92233720
   if neg then "-" ++ s else s
 };
 
-local prov_ascii_char(c: int) -> Utf8String = if c >= 32 && c <= 126 {
+local prov_ascii_char(c: int) -> Utf8String = if c is int[32..=126] {
   if c == 34 { "\\\"" } else if c == 92 { "\\\\" } else { from_codepoint(c) }
 } else { "~" };
 
@@ -165,7 +151,7 @@ local prov_hex4(v: int) -> Utf8String = "\\u"
 local prov_utf8_at(bs: [int], i: int) -> int {
   b0 = bitAnd(prov_get(bs, i, 0), 255);
   if b0 < 128 { b0 * 8 + 1 } else {
-    w = if b0 >= 194 && b0 <= 223 { 2 } else if b0 >= 224 && b0 <= 239 { 3 } else if b0 >= 240 && b0 <= 244 {
+    w = if b0 is int[194..=223] { 2 } else if b0 is int[224..=239] { 3 } else if b0 is int[240..=244] {
       4
     } else { 0 };
     if w == 0 || i + w > bs.len { 524265 } else {
@@ -180,17 +166,24 @@ local prov_utf8_at(bs: [int], i: int) -> int {
         k' = k + 1;
       };
       min_cp = if w == 2 { 128 } else if w == 3 { 2048 } else { 65536 };
-      if st.ok && st.cp >= min_cp && st.cp <= 1114111 && !(st.cp >= 55296 && st.cp <= 57343) then st.cp * 8
+      if st.ok && st.cp >= min_cp && st.cp <= 1114111 && !(st.cp is int[55296..=57343]) then st.cp * 8
         + w else 524265
     }
   }
 }
 
-local prov_json_escape_cp(cp: int) -> Utf8String = if cp >= 32 && cp <= 126 { prov_ascii_char(cp) } else if cp
-  == 8 { "\\b" } else if cp == 12 { "\\f" } else if cp == 10 { "\\n" } else if cp == 13 { "\\r" } else if cp
-  == 9 { "\\t" } else if cp <= 65535 { prov_hex4(cp) } else {
-  u = cp - 65536;
-  prov_hex4(55296 + shr(u, 10)) ++ prov_hex4(56320 + bitAnd(u, 1023))
+local prov_json_escape_cp(cp: int) -> Utf8String = if cp is int[32..=126] { prov_ascii_char(cp) } else {
+  match cp {
+    8 -> "\\b",
+    12 -> "\\f",
+    10 -> "\\n",
+    13 -> "\\r",
+    9 -> "\\t",
+    _ -> if cp <= 65535 { prov_hex4(cp) } else {
+      u = cp - 65536;
+      prov_hex4(55296 + shr(u, 10)) ++ prov_hex4(56320 + bitAnd(u, 1023))
+    },
+  }
 };
 
 local prov_bytes_escaped(bs: [int]) -> Utf8String = loop {
@@ -204,16 +197,16 @@ local prov_bytes_escaped(bs: [int]) -> Utf8String = loop {
 
 // --- KeyStep, KeyPath, and FactAddr Canonical Formatting ---
 
-local prov_format_step(st: ProvStep) -> Utf8String = if st.kind == ks_key() {
-  if st.label_bytes.len > 0 then prov_bytes_escaped(st.label_bytes) else prov_int_to_str(st.int_arg)
-} else if st.kind == ks_rank() { "@" ++ prov_int_to_str(st.int_arg) } else if st.kind == ks_gen() {
-  "gen(" ++ prov_int_to_str(st.int_arg) ++ ")"
-} else if st.kind == ks_wave() {
-  "wave(" ++ prov_int_to_str(st.int_arg) ++ "," ++ prov_int_to_str(st.aux_arg) ++ ")"
-} else if st.kind == ks_field() { "." ++ prov_bytes_escaped(st.label_bytes) } else if st.kind
-  == ks_site_rank() { "site(" ++ prov_int_to_str(st.int_arg) ++ ")" } else if st.kind == ks_seq_key() {
-  "seq(" ++ prov_int_to_str(st.int_arg) ++ ")"
-} else { "?step" };
+local prov_format_step(st: ProvStep) -> Utf8String = match st.kind {
+  0 -> if st.label_bytes.len > 0 then prov_bytes_escaped(st.label_bytes) else prov_int_to_str(st.int_arg),
+  1 -> "@" ++ prov_int_to_str(st.int_arg),
+  2 -> "gen(" ++ prov_int_to_str(st.int_arg) ++ ")",
+  3 -> "wave(" ++ prov_int_to_str(st.int_arg) ++ "," ++ prov_int_to_str(st.aux_arg) ++ ")",
+  4 -> "." ++ prov_bytes_escaped(st.label_bytes),
+  5 -> "site(" ++ prov_int_to_str(st.int_arg) ++ ")",
+  6 -> "seq(" ++ prov_int_to_str(st.int_arg) ++ ")",
+  _ -> "?step",
+};
 
 local prov_format_keypath(steps: [ProvStep]) -> Utf8String {
   empty_b: [int] = [];
@@ -254,7 +247,7 @@ prov_validate_graph(g: ProvGraph) -> int {
       nd = g.nodes[u] else #outOfBounds -> bad_nd;
       p0 = prov_get(g.parent_off, u, -1);
       p1 = prov_get(g.parent_off, u + 1, -1);
-      err' = if nd.origin_kind < 0 || nd.origin_kind > 8 || p0 < 0 || p1 < p0 || p1 > e_cnt {
+      err' = if !(nd.origin_kind is int[0..=8]) || p0 < 0 || p1 < p0 || p1 > e_cnt {
         prov_err_bad_graph()
       } else {
         bad = loop {
@@ -263,7 +256,7 @@ prov_validate_graph(g: ProvGraph) -> int {
           while !b && e < p1;
           src = prov_get(g.parent_src, e, -1);
           ek = prov_get(g.parent_kind, e, -1);
-          b' = src < 0 || src >= n || ek < 0 || ek > 5;
+          b' = src < 0 || src >= n || !(ek is int[0..=5]);
           e' = e + 1;
         }.b;
         if bad then prov_err_bad_graph() else prov_ok()
@@ -374,10 +367,12 @@ local prov_int_array_json(xs: [int]) -> Utf8String {
   "[" ++ inner ++ "]"
 }
 
-local prov_err_name(err: int) -> Utf8String = if err == prov_err_invalid_node() { "invalid_node" } else if err
-  == prov_err_bad_graph() { "corrupt_provenance_graph" } else if err == prov_err_cycle() {
-  "cyclic_provenance"
-} else { "ok" };
+local prov_err_name(err: int) -> Utf8String = match err {
+  -1 -> "invalid_node",
+  -2 -> "corrupt_provenance_graph",
+  -4 -> "cyclic_provenance",
+  _ -> "ok",
+};
 
 /// Serializes a `ProvTrace` (or its error status) to strict RFC-8259 `zed.provenance.v1` JSON.
 prov_trace_to_json(g: ProvGraph, tr: ProvTrace) -> Utf8String = if !tr.ok {

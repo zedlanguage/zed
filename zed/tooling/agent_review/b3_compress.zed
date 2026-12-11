@@ -59,7 +59,7 @@ b3_flag_keyed_hash() -> int = 16;
 ///
 /// ## Returns
 /// Wrapped 32-bit sum in `0..=0xFFFF_FFFF`.
-local b3_u32_add(a: int, b: int) -> int = bitAnd(a + b, 0xFFFF_FFFF);
+local b3_u32_add(a: int, b: int) -> int[0..=4294967295] = bitAnd(a + b, 0xFFFF_FFFF);
 
 /// Computes 32-bit right rotation $\operatorname{ROTR}_r(x)$ for bounded shift `r: int[0..=32]`.
 ///
@@ -69,7 +69,7 @@ local b3_u32_add(a: int, b: int) -> int = bitAnd(a + b, 0xFFFF_FFFF);
 ///
 /// ## Returns
 /// Rotated 32-bit word in `0..=0xFFFF_FFFF`.
-local b3_u32_rotr(x: int, r: int[0..=32]) -> int {
+local b3_u32_rotr(x: int, r: int[0..=32]) -> int[0..=4294967295] {
   u = bitAnd(x, 0xFFFF_FFFF);
   bitAnd(bitOr(shr(u, r), shl(u, 32 - r)), 0xFFFF_FFFF)
 }

@@ -192,11 +192,11 @@ wk_dbsp_batch_ref(dim_price: [int], dim_group: [int], n_groups: int, mult: [int]
 }
 
 /// Returns `1` iff [a] and [b] have identical `group_sum` and `group_cnt` across all groups, else `0`.
-wk_dbsp_equal(a: WkDbspState, b: WkDbspState) -> int {
+wk_dbsp_equal(a: WkDbspState, b: WkDbspState) -> int[0..=1] {
   ng = a.group_sum.len();
   if ng != b.group_sum.len() { 0 } else {
     loop i {
-      initial .ok = 1;
+      initial .ok: int[0..=1] = 1;
       while i < ng && ok == 1;
       ok' = if gd_gi(a.group_sum, i) == gd_gi(b.group_sum, i)
         && gd_gi(a.group_cnt, i) == gd_gi(b.group_cnt, i) then 1 else 0;

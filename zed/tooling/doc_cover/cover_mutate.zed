@@ -69,6 +69,14 @@ local meets_bps(reached: int, feasible: int, min_bps: int) -> bool = if feasible
   * 10000
   >= feasible * min_bps;
 
+local cover_kind_tag(k: CoverSiteKind) -> int[0..=3] = match k {
+  #branch -> 0,
+  #matchArm -> 0,
+  #region -> 1,
+  #line -> 2,
+  #failureExit -> 3,
+};
+
 /// Aggregates branch, region, line, match-arm, and failure-exit sites in a single O(N) pass with exact
 /// basis-point threshold checks (`#invalidThreshold` / `#invalidSite` on bad input).
 cover_aggregate(
@@ -76,14 +84,10 @@ cover_aggregate(
   min_branch_bps: int,
   min_region_bps: int,
   min_line_bps: int,
-) -> CoverReport | #invalidThreshold | #invalidSite = if min_branch_bps < 0
-  || min_branch_bps > 10000
-  || min_region_bps < 0
-  || min_region_bps > 10000
-  || min_line_bps < 0
-  || min_line_bps > 10000 { #invalidThreshold } else {
-  st = loop {
-    initial .i = 0;
+) -> CoverReport | #invalidThreshold | #invalidSite = if !(min_branch_bps is int[0..=10000])
+  || !(min_region_bps is int[0..=10000])
+  || !(min_line_bps is int[0..=10000]) { #invalidThreshold } else {
+  st = loop i {
     initial .br_r = 0;
     initial .br_f = 0;
     initial .rg_r = 0;
@@ -97,31 +101,39 @@ cover_aggregate(
     initial .bad_site = false;
     while i < sites.len && !bad_site;
     s = sites[i] else #outOfBounds -> dummy_cover_site();
-    is_unreach = match s.state { #unreachable -> true, _ -> false };
-    is_reached = match s.state { #reached -> true, _ -> false };
-    is_uncov = match s.state { #uncovered -> true, _ -> false };
+    is_unreach = match s.state { #unreachable -> true, #reached -> false, #uncovered -> false };
+    is_reached = match s.state { #reached -> true, #unreachable -> false, #uncovered -> false };
+    is_uncov = match s.state { #uncovered -> true, #reached -> false, #unreachable -> false };
     bad = s.hit_count < 0 || (is_unreach || is_uncov) && s.hit_count > 0;
-    is_br = match s.kind { #branch -> true, #matchArm -> true, _ -> false };
-    is_rg = match s.kind { #region -> true, _ -> false };
-    is_ln = match s.kind { #line -> true, _ -> false };
-    is_fe = match s.kind { #failureExit -> true, _ -> false };
     got_wit = is_uncov
-      && match cover_synthesize_witness(s.witness_lo, s.witness_hi, s.witness_excl, s.has_excl) {
-        #unsat -> false,
-        _ -> true,
-      };
+      && cover_synthesize_witness(s.witness_lo, s.witness_hi, s.witness_excl, s.has_excl) is int;
     bad_site' = bad;
-    unreach' = if !bad && is_unreach then unreach + 1 else unreach;
-    br_f' = if !bad && !is_unreach && is_br then br_f + 1 else br_f;
-    br_r' = if !bad && is_reached && is_br then br_r + 1 else br_r;
-    rg_f' = if !bad && !is_unreach && is_rg then rg_f + 1 else rg_f;
-    rg_r' = if !bad && is_reached && is_rg then rg_r + 1 else rg_r;
-    ln_f' = if !bad && !is_unreach && is_ln then ln_f + 1 else ln_f;
-    ln_r' = if !bad && is_reached && is_ln then ln_r + 1 else ln_r;
-    fe_tot' = if !bad && !is_unreach && is_fe then fe_tot + 1 else fe_tot;
-    fe_unc' = if !bad && is_uncov && is_fe then fe_unc + 1 else fe_unc;
-    wit' = if !bad && got_wit then wit + 1 else wit;
-    i' = i + 1;
+    if !bad {
+      if is_unreach {
+        unreach' = unreach + 1;
+      } else {
+        r1 = if is_reached then 1 else 0;
+        match cover_kind_tag(s.kind) {
+          0 -> {
+            br_f' = br_f + 1;
+            br_r' = br_r + r1;
+          },
+          1 -> {
+            rg_f' = rg_f + 1;
+            rg_r' = rg_r + r1;
+          },
+          2 -> {
+            ln_f' = ln_f + 1;
+            ln_r' = ln_r + r1;
+          },
+          3 -> {
+            fe_tot' = fe_tot + 1;
+            fe_unc' = fe_unc + (if is_uncov then 1 else 0);
+          },
+        };
+      };
+      wit' = wit + (if got_wit then 1 else 0);
+    };
   };
   if st.bad_site { #invalidSite } else {
     ok = meets_bps(st.br_r, st.br_f, min_branch_bps)
@@ -269,7 +281,7 @@ local push_mut(acc: [Mutant], s: AstMutSite, rule_id: int, mut_code: int) -> [Mu
 
 local emit_site_mutants(acc: [Mutant], s: AstMutSite) -> [Mutant] {
   op = s.op_kind;
-  if op >= 1 && op <= 6 {
+  if op is int[1..=6] {
     // H1: strictness neighbor (`<` <-> `<=`, `>` <-> `>=`, `==` <-> `!=`)
     h1_code = if op mod 2 == 1 then op + 1 else op - 1;
     m1 = push_mut(acc, s, 1, h1_code);
@@ -290,7 +302,7 @@ local emit_site_mutants(acc: [Mutant], s: AstMutSite) -> [Mutant] {
   } else if op == 9 {
     // H6: insert unary negation at arithmetic root (exempting under unary `-` or binary `-` root)
     if s.is_under_neg || s.root_is_binary_sub then acc else push_mut(acc, s, 6, 601)
-  } else if op == 10 || op == 11 {
+  } else if op is int[10..=11] {
     // H7: `&&` <-> `||`, drop lhs, drop rhs, negate lhs/rhs unless already negated
     sw = if op == 10 then 11 else 10;
     m1 = push_mut(acc, s, 7, sw);
@@ -304,19 +316,19 @@ local emit_site_mutants(acc: [Mutant], s: AstMutSite) -> [Mutant] {
     // H9: `if c { a } else { b }` -> `a`, `b`, `!c` (unless `c` is already `!`)
     m1 = push_mut(push_mut(acc, s, 9, 901), s, 9, 902);
     if s.cond_negated then m1 else push_mut(m1, s, 9, 903)
-  } else if op >= 14 && op <= 21 {
+  } else if op is int[14..=21] {
     // H10 (`+` <-> `-`, `*` <-> `/`, `div` <-> `mod`) + H11 (non-commutative operand swap)
-    m1 = if op == 14 { push_mut(acc, s, 10, 15) } else if op == 15 { push_mut(acc, s, 10, 14) } else if op
-      == 16 { push_mut(acc, s, 10, 17) } else if op == 17 { push_mut(acc, s, 10, 16) } else if op == 18 {
-      push_mut(acc, s, 10, 19)
-    } else if op == 19 { push_mut(acc, s, 10, 18) } else { acc };
-    if op == 15 || op == 17 || op == 18 || op == 19 || op == 20 || op == 21 then push_mut(
-      m1,
-      s,
-      11,
-      1100 + op,
-    ) else m1
-  } else if op == 22 || op == 23 {
+    m1 = match op {
+      14 -> push_mut(acc, s, 10, 15),
+      15 -> push_mut(acc, s, 10, 14),
+      16 -> push_mut(acc, s, 10, 17),
+      17 -> push_mut(acc, s, 10, 16),
+      18 -> push_mut(acc, s, 10, 19),
+      19 -> push_mut(acc, s, 10, 18),
+      _ -> acc,
+    };
+    if op is int[15, 17..=21] then push_mut(m1, s, 11, 1100 + op) else m1
+  } else if op is int[22..=23] {
     // H12: range `..<` <-> `..=`
     push_mut(acc, s, 12, if op == 22 then 23 else 22)
   } else if op == 24 {
@@ -341,8 +353,7 @@ mutate_score(
   outcomes: [MutantOutcome],
   suppressed_hashes: [int],
   min_score_bps: int,
-) -> MutateReport | #invalidMutateInput = if min_score_bps < 0
-  || min_score_bps > 10000
+) -> MutateReport | #invalidMutateInput = if !(min_score_bps is int[0..=10000])
   || mutants.len != outcomes.len { #invalidMutateInput } else {
   sup_map = loop {
     initial .i = 0;
@@ -364,19 +375,25 @@ mutate_score(
     m = mutants[i] else #outOfBounds -> dummy_mutant();
     out = outcomes[i] else #outOfBounds -> #illTypedSkipped;
     is_sup = match sup_map.get(m.suppression_hash) { #notFound -> false, v -> v };
-    tag = match out {
-      #killedByTest -> 1,
-      #killedByLaw -> 2,
-      #survived -> if is_sup then 4 else 3,
-      #equivSkipped -> 5,
-      #illTypedSkipped -> 6,
+    match out {
+      #killedByTest -> {
+        kt' = kt + 1;
+      },
+      #killedByLaw -> {
+        kl' = kl + 1;
+      },
+      #survived -> if is_sup {
+        supp' = supp + 1;
+      } else {
+        surv' = surv + 1;
+      },
+      #equivSkipped -> {
+        eqs' = eqs + 1;
+      },
+      #illTypedSkipped -> {
+        ill' = ill + 1;
+      },
     };
-    kt' = if tag == 1 then kt + 1 else kt;
-    kl' = if tag == 2 then kl + 1 else kl;
-    surv' = if tag == 3 then surv + 1 else surv;
-    supp' = if tag == 4 then supp + 1 else supp;
-    eqs' = if tag == 5 then eqs + 1 else eqs;
-    ill' = if tag == 6 then ill + 1 else ill;
     i' = i + 1;
   };
   killed = st.kt + st.kl;

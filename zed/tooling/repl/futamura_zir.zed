@@ -85,10 +85,8 @@ local fz_norm_p(v: int) -> int {
 
 fz_mix(h: int, x: int) -> int = fz_norm_p(fz_norm_p(h) * 1315423911 + fz_norm_p(x) * 2654435761 + 29);
 
-fzir_cap_subset(req: int, granted: int) -> bool = req >= 0
-  && req <= 1023
-  && granted >= 0
-  && granted <= 1023
+fzir_cap_subset(req: int, granted: int) -> bool = req is int[0..=1023]
+  && granted is int[0..=1023]
   && bitAnd(req, granted) == req;
 
 struct FzHashIn { ops: Vec(int), aa: Vec(int), ab: Vec(int), pc: int, rty: int }
@@ -143,7 +141,7 @@ local fz_step_ok(m: FzirModule, tys: Vec(int), i: int, op: int, a: int, b: int) 
   ri = fz_get(m.node_ranks, i, -1);
   a_ok = a >= 0 && a < i && fz_get(m.node_ranks, a, 0) < ri;
   ta = fz_get(tys, a, 0);
-  if op == 0 || op == 10 { true } else if op == 1 { a >= 0 && a < m.param_count } else if op >= 2 && op <= 8 {
+  if op is int[0, 10] { true } else if op == 1 { a >= 0 && a < m.param_count } else if op is int[2..=8] {
     a_ok && b >= 0 && b < i && ta == 1 && fz_get(tys, b, 0) == 1 && fz_get(m.node_ranks, b, 0) < ri
   } else if op == 9 {
     ti = if b >= 0 then b div 4096 else -1;
@@ -163,17 +161,17 @@ local fz_step_ok(m: FzirModule, tys: Vec(int), i: int, op: int, a: int, b: int) 
   } else if op == 11 { a_ok && ta == 5 } else if op == 12 { a_ok && ta == m.ret_ty } else { false }
 }
 
-local fz_out_ty(op: int, tti: int, rty: int) -> int = if op == 0 || op == 1 || op >= 2 && op <= 6 {
-  1
-} else if op == 7 || op == 8 { 2 } else if op == 9 { tti } else if op == 10 || op == 11 { 5 } else if op
-  == 12 { rty } else { 0 };
+local fz_out_ty(op: int, tti: int, rty: int) -> int = if op is int[0..=6] { 1 } else if op is int[7..=8] {
+  2
+} else if op == 9 { tti } else if op is int[10..=11] { 5 } else if op == 12 { rty } else { 0 };
 
-local fz_edge_cnt(op: int) -> int = if op >= 2 && op <= 8 { 2 } else if op == 9 { 3 } else if op == 11
-  || op == 12 { 1 } else { 0 };
+local fz_edge_cnt(op: int) -> int = if op is int[2..=8] { 2 } else if op == 9 {
+  3
+} else if op is int[11..=12] { 1 } else { 0 };
 
 local fz_bump_op(u: Vec(int), op: int, a: int, b: int, ti: int, fi: int) -> Vec(int) {
-  u1 = if op >= 2 && op <= 9 || op == 11 || op == 12 then fz_bump(u, a) else u;
-  if op >= 2 && op <= 8 { fz_bump(u1, b) } else if op == 9 && b >= 0 { fz_bump(fz_bump(u1, ti), fi) } else {
+  u1 = if op is int[2..=9, 11..=12] then fz_bump(u, a) else u;
+  if op is int[2..=8] { fz_bump(u1, b) } else if op == 9 && b >= 0 { fz_bump(fz_bump(u1, ti), fi) } else {
     u1
   }
 }
@@ -200,7 +198,7 @@ local fz_verify_ssa_and_ranks(m: FzirModule) -> FzVerifyScan {
     ti = if op == 9 && b >= 0 then b div 4096 else -1;
     fi = if op == 9 && b >= 0 then b mod 4096 else -1;
     ok' = ok && fz_step_ok(m, tys, i, op, a, b);
-    has_vt' = has_vt || op == 9 || op == 5 || op == 6;
+    has_vt' = has_vt || op is int[5..=6, 9];
     edges' = edges + fz_edge_cnt(op);
     tys' = tys.push(fz_out_ty(op, fz_get(tys, ti, 0), m.ret_ty));
     u' = fz_bump_op(u.push(0), op, a, b, ti, fi);
@@ -236,12 +234,12 @@ local fz_verify_body(m: FzirModule) -> bool | #invalidZir | #capDenied {
     || lr != n
     || rf != rt
     || m.param_count < 0
-    || rty != 1 && rty != 2 && rty != 5
+    || !(rty is int[1..=2, 5])
     || m.rc_allocs != n
     || m.rc_dups < 0
     || m.rc_drops < 0
     || m.rc_live_out != 1;
-  if tl < 0 || tl > 2 { #invalidZir } else if tl == 1 && (m.reads_secret || m.cryptosafe) {
+  if !(tl is int[0..=2]) { #invalidZir } else if tl == 1 && (m.reads_secret || m.cryptosafe) {
     #capDenied
   } else if dims_bad || m.alpha_hash != fz_hash_tape(m.ops, m.arg_a, m.arg_b, m.param_count, rty) {
     #invalidZir
@@ -279,19 +277,34 @@ struct FzEvalIn {
 
 local fz_eval_lo(op: int, a: int, arg0: int, la: int, lb: int, l_sel: int, ntr: int) -> int = if ntr != 0 {
   0
-} else if op == 0 || op == 10 { a } else if op == 1 { arg0 } else if op == 2 { la + lb } else if op == 3 {
-  la - lb
-} else if op == 4 { la * lb } else if op == 5 { la div lb else #divByZero -> 0 } else if op == 6 {
-  la mod lb else #divByZero -> 0
-} else if op == 7 { if la == lb then 1 else 0 } else if op == 8 { if la < lb then 1 else 0 } else if op == 9 {
-  l_sel
-} else if op == 11 || op == 12 { la } else { 0 };
+} else {
+  match op {
+    0 -> a,
+    10 -> a,
+    1 -> arg0,
+    2 -> la + lb,
+    3 -> la - lb,
+    4 -> la * lb,
+    5 -> la div lb else #divByZero -> 0,
+    6 -> la mod lb else #divByZero -> 0,
+    7 -> if la == lb then 1 else 0,
+    8 -> if la < lb then 1 else 0,
+    9 -> l_sel,
+    11 -> la,
+    12 -> la,
+    _ -> 0,
+  }
+};
 
-local fz_eval_hi(op: int, b: int, ha: int, h_sel: int, ntr: int) -> int = if ntr != 0 { 0 } else if op == 9 {
-  h_sel
-} else if op == 10 { b } else if op == 11 {
-  if ha >= 2147483648 then ha - 2147483648 else ha + 2147483648
-} else if op == 12 { ha } else { 0 };
+local fz_eval_hi(op: int, b: int, ha: int, h_sel: int, ntr: int) -> int = if ntr != 0 { 0 } else {
+  match op {
+    9 -> h_sel,
+    10 -> b,
+    11 -> if ha >= 2147483648 then ha - 2147483648 else ha + 2147483648,
+    12 -> ha,
+    _ -> 0,
+  }
+};
 
 fz_eval_ops(inp: FzEvalIn) -> FzirEvalOut | #divByZero | #invalidZir {
   empty: Vec(int) = [];
@@ -313,15 +326,15 @@ fz_eval_ops(inp: FzEvalIn) -> FzirEvalOut | #divByZero | #invalidZir {
     ta = fz_get(tr, a, 0);
     tb = fz_get(tr, b, 0);
     sel = if op == 9 { if la != 0 then b div 4096 else b mod 4096 } else { 0 };
-    div_z = (op == 5 || op == 6) && ta == 0 && tb == 0 && lb == 0;
-    ntr = if op == 0 || op == 1 || op == 10 { 0 } else if op >= 2 && op <= 8 {
+    div_z = op is int[5..=6] && ta == 0 && tb == 0 && lb == 0;
+    ntr = if op is int[0..=1, 10] { 0 } else if op is int[2..=8] {
       if ta != 0 || tb != 0 || div_z then 1 else 0
-    } else if op == 9 { if ta != 0 then 1 else fz_get(tr, sel, 0) } else if op == 11 || op == 12 { ta } else {
+    } else if op == 9 { if ta != 0 then 1 else fz_get(tr, sel, 0) } else if op is int[11..=12] { ta } else {
       0
     };
     vlo = fz_eval_lo(op, a, inp.arg0, la, lb, fz_get(lo, sel, 0), ntr);
     vhi = fz_eval_hi(op, b, fz_get(hi, a, 0), fz_get(hi, sel, 0), ntr);
-    bad_op' = bad_op || op < 0 || op > 12;
+    bad_op' = bad_op || !(op is int[0..=12]);
     lo' = lo.push(vlo);
     hi' = hi.push(vhi);
     tr' = tr.push(ntr);
@@ -350,7 +363,8 @@ fzir_eval_zir(m: FzirModule, arg0: int, granted_caps: int, mode_tag: int) -> Fzi
     match fzir_verify_module(m, granted_caps) {
       #invalidZir -> #invalidZir,
       #capDenied -> #capDenied,
-      _ -> fz_eval_ops(
+      false -> #invalidZir,
+      true -> fz_eval_ops(
         FzEvalIn(ops: m.ops, aa: m.arg_a, ab: m.arg_b, ret_ty: m.ret_ty, arg0:, op_bias: 0, mode_tag:),
       ),
     }

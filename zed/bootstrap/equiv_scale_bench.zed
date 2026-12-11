@@ -56,26 +56,24 @@ local esb_u(
   h2: (int, int, int, int),
   r: (int, int, int, int),
   s: (int, int, int, int),
-) -> EquivUnitRecord {
-  EquivUnitRecord(
-    unit_id: h1[0],
-    domain: h1[1],
-    rust_ok: h1[2],
-    self_ok: h1[3],
-    rust_bytes: h2[0],
-    self_bytes: h2[1],
-    rust_d0: r[0],
-    rust_d1: r[1],
-    rust_d2: r[2],
-    rust_d3: r[3],
-    self_d0: s[0],
-    self_d1: s[1],
-    self_d2: s[2],
-    self_d3: s[3],
-    rust_exit_val: h2[2],
-    self_exit_val: h2[3],
-  )
-}
+) -> EquivUnitRecord = EquivUnitRecord(
+  unit_id: h1[0],
+  domain: h1[1],
+  rust_ok: h1[2],
+  self_ok: h1[3],
+  rust_bytes: h2[0],
+  self_bytes: h2[1],
+  rust_d0: r[0],
+  rust_d1: r[1],
+  rust_d2: r[2],
+  rust_d3: r[3],
+  self_d0: s[0],
+  self_d1: s[1],
+  self_d2: s[2],
+  self_d3: s[3],
+  rust_exit_val: h2[2],
+  self_exit_val: h2[3],
+);
 
 /// Unpacks 16-int stride records from [flat]; fails closed `([], false)` on empty/misaligned/bad-flag input.
 esb_unpack_records(flat: [int]) -> ([EquivUnitRecord], bool) = if flat.len == 0 || flat.len mod 16 != 0 {
@@ -89,7 +87,7 @@ esb_unpack_records(flat: [int]) -> ([EquivUnitRecord], bool) = if flat.len == 0 
     b = i * 16;
     rok = esb_g(flat, b + 2);
     sok = esb_g(flat, b + 3);
-    ok' = ok && (rok == 0 || rok == 1) && (sok == 0 || sok == 1);
+    ok' = ok && rok is int[0..=1] && sok is int[0..=1];
     h1 = (esb_g(flat, b), esb_g(flat, b + 1), rok == 1, sok == 1);
     h2 = (esb_g(flat, b + 4), esb_g(flat, b + 5), esb_g(flat, b + 14), esb_g(flat, b + 15));
     rd = (esb_g(flat, b + 6), esb_g(flat, b + 7), esb_g(flat, b + 8), esb_g(flat, b + 9));
@@ -100,10 +98,10 @@ esb_unpack_records(flat: [int]) -> ([EquivUnitRecord], bool) = if flat.len == 0 
 };
 
 /// Fail-closed per-unit 256-bit equivalence check (`0=OK`, `1=id/dom`, `2=fail`, `3=size`, `4=dig`, `5=val`).
-esb_verify_unit_equiv(r: EquivUnitRecord) -> int {
+esb_verify_unit_equiv(r: EquivUnitRecord) -> int[0..=5] {
   d_ok = r.rust_d0 == r.self_d0 && r.rust_d1 == r.self_d1 && r.rust_d2 == r.self_d2 && r.rust_d3 == r.self_d3;
   s_ok = r.rust_bytes > 0 && r.self_bytes > 0 && r.rust_bytes == r.self_bytes;
-  if r.unit_id < 0 || r.domain < 0 || r.domain > 2 then 1 else if !r.rust_ok
+  if r.unit_id < 0 || !(r.domain is int[0..=2]) then 1 else if !r.rust_ok
     || !r.self_ok then 2 else if !s_ok then 3 else if !d_ok then 4 else if r.rust_exit_val
     != r.self_exit_val then 5 else 0
 }
@@ -127,7 +125,7 @@ esb_verify_equiv_batch(recs: [EquivUnitRecord], exp_c: int, exp_l: int, exp_k: i
       initial .a2 = 0;
       initial .a3 = 0;
       r = recs[i] else #outOfBounds -> EquivUnitRecord();
-      is_dup = if r.unit_id >= 0 then match seen.get(r.unit_id) { #notFound -> false, _ -> true } else false;
+      is_dup = r.unit_id >= 0 && r.unit_id in seen;
       u_ec = esb_verify_unit_equiv(r);
       bad = is_dup || u_ec != 0;
       salt = r.unit_id * 31 + r.domain * 7 + r.rust_bytes + r.rust_exit_val * 13;
@@ -222,7 +220,7 @@ esb_build_equiv_table(n: int) -> EquivDigestTable {
 }
 
 /// Pure `O(1)` zero-allocation 256-bit equivalence probe in [t] at [idx] (`0=match`, `1=div`, `-1=OOB`).
-esb_o1_check_slot(t: EquivDigestTable, idx: int) -> int {
+esb_o1_check_slot(t: EquivDigestTable, idx: int) -> int[-1..=1] {
   c = t.count;
   l1 = c > 0 && t.rust_d0.len == c && t.rust_d1.len == c && t.rust_d2.len == c && t.rust_d3.len == c;
   l2 = t.self_d0.len == c && t.self_d1.len == c && t.self_d2.len == c && t.self_d3.len == c;
@@ -290,14 +288,14 @@ esb_speedup_x1000(t1: int, tp: int) -> int {
 
 /// Overflow-safe parallel efficiency in basis points (`-1` above exact i64 bounds).
 esb_efficiency_bps(t1: int, tp: int, p: int) -> int {
-  if t1 <= 0 || tp <= 0 || p <= 0 || p > 4096 || t1 > 90000000000000 || tp > 2000000000000000 { -1 } else {
+  if t1 <= 0 || tp <= 0 || !(p is int[1..=4096]) || t1 > 90000000000000 || tp > 2000000000000000 { -1 } else {
     t1 * 10000 div (tp * p)
   }
 }
 
 /// Amdahl serial fraction in basis points `0..=10000`: `f = (p*tp - t1) / ((p-1)*t1)`.
 esb_amdahl_serial_bps(t1: int, tp: int, p: int) -> int {
-  if t1 <= 0 || tp <= 0 || p <= 1 || p > 4096 || t1 > 200000000000 || tp > 200000000000 { -1 } else {
+  if t1 <= 0 || tp <= 0 || !(p is int[2..=4096]) || t1 > 200000000000 || tp > 200000000000 { -1 } else {
     p_tp = p * tp;
     if p_tp <= t1 then 0 else if tp >= t1 then 10000 else (p_tp - t1) * 10000 div ((p - 1) * t1)
   }
@@ -349,34 +347,37 @@ esb_analyze_core_scaling(pts: [CoreScalePoint]) -> CoreScaleSummary = if pts.len
 };
 
 /// Maps nibble [n] (`0..=15`) to its lowercase hexadecimal digit string.
-local esb_hex_nibble(n: int) -> Utf8String {
-  t = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"];
-  t[n] else #outOfBounds -> "f"
-}
+local esb_hex_nibble(n: int[0..=15]) -> Utf8String = from_codepoint(if n < 10 then 48 + n else 87 + n);
 
 /// Formats signed 64-bit integer [n] in decimal, handling `INT64_MIN` safely.
-esb_int_to_dec(n: int) -> Utf8String {
-  if n == 0 then "0" else if n == -9223372036854775807 - 1 then "-9223372036854775808" else if n < 0 then "-"
-    ++ esb_int_to_dec(-n) else if n < 10 then esb_hex_nibble(n) else esb_int_to_dec(n div 10)
-    ++ esb_hex_nibble(n mod 10)
-}
+esb_int_to_dec(n: int) -> Utf8String = if n == 0 then "0" else if n
+  == -9223372036854775807 - 1 then "-9223372036854775808" else if n < 0 then "-"
+  ++ esb_int_to_dec(-n) else if n < 10 then esb_hex_nibble(n mod 10) else esb_int_to_dec(n div 10)
+  ++ esb_hex_nibble(n mod 10);
 
 /// Strict RFC-8259 JSON string escaper over raw [s].
 esb_json_escape_bytes(s: Bytes) -> Utf8String = loop i {
   while i < s.len;
   initial .out = "";
   b = s[i] else #outOfBounds -> 0;
-  c = if b == 34 then "\\\"" else if b == 92 then "\\\\" else if b == 8 then "\\b" else "";
-  e = if b == 12 then "\\f" else if b == 10 then "\\n" else if b == 13 then "\\r" else "";
-  h = if b == 9 then "\\t" else if b >= 48 && b <= 57 then esb_hex_nibble(b - 48) else "";
-  u = "\\u00" ++ esb_hex_nibble(bitAnd(shr(b, 4), 15)) ++ esb_hex_nibble(bitAnd(b, 15));
-  x = if b >= 97 && b <= 102 then esb_hex_nibble(b - 87) else u;
-  out' = out ++ (if c.len > 0 then c else if e.len > 0 then e else if h.len > 0 then h else x);
+  out' = out
+    ++ match b {
+      34 -> "\\\"",
+      92 -> "\\\\",
+      8 -> "\\b",
+      12 -> "\\f",
+      10 -> "\\n",
+      13 -> "\\r",
+      9 -> "\\t",
+      _ -> if b is int[48..=57, 97..=102] then from_codepoint(b) else "\\u00"
+        ++ esb_hex_nibble(bitAnd(shr(b, 4), 15))
+        ++ esb_hex_nibble(bitAnd(b, 15)),
+    };
 }.out;
 
 /// Computes overall baseline status (`0=OK`, `1=hermetic`, `2=equiv`, `3=scale`, `4=digest`).
-esb_verify_baseline_status(eq: EquivBatchSummary, sc: CoreScaleSummary, ok: bool) -> int {
-  if !ok then 1 else if !eq.ok then 2 else if !sc.ok then 3 else if !sc.digests_invariant then 4 else 0
+esb_verify_baseline_status(eq: EquivBatchSummary, sc: CoreScaleSummary, ok: bool) -> int[0..=4] {
+  if !ok { 1 } else if !eq.ok { 2 } else if !sc.ok { 3 } else if !sc.digests_invariant { 4 } else { 0 }
 }
 
 /// Serializes [eq] and [sc] into strict RFC-8259 `zed.bootstrap.equiv_scale.v1` JSON.
@@ -490,8 +491,8 @@ esb_self_check() -> (bool, int, int, int, int) {
   a6 = sp(2, p(4, 0, 470)).error_code == 2 && k1 && k2 && k3 && k4 && k5 && k6 && k7 && k8;
   a7 = esb_o1_check_slot(tbl, 3) == 0 && esb_o1_check_slot(t_bad, 3) == 1 && esb_o1_check_slot(tbl, 8) == -1;
   a8 = esb_o1_check_slot(tbl with { rust_d0 = [1, 2] }, 0) == -1 && esb_ratio_bps(90000000000001, 1) == -1;
-  a9 = esb_int_to_dec(-m - 1) == "-9223372036854775808";
-  a10 = esb_json_escape_bytes(Bytes(34, 92, 8, 12, 10, 13, 9, 1)) == "\\\"\\\\\\b\\f\\n\\r\\t\\u0001";
-  ok = a1 && a2 && a3 && a4 && a5 && a6 && a7 && a8 && a9 && a10;
+  a9 = esb_int_to_dec(-m - 1) == "-9223372036854775808"
+    && esb_json_escape_bytes(Bytes(34, 92, 8, 12, 10, 13, 9, 1)) == "\\\"\\\\\\b\\f\\n\\r\\t\\u0001";
+  ok = a1 && a2 && a3 && a4 && a5 && a6 && a7 && a8 && a9;
   (ok, sc.rust_speedup_x1000, sc.rust_eff_16c_bps, sc.rust_amdahl_serial_bps, eq.matched_units)
 }

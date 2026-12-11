@@ -50,7 +50,7 @@ int_to_dec(n: int) -> Utf8String = if n == 0 { "0" } else {
     initial .acc = "";
     while i >= 0;
     d = digits[i] else #outOfBounds -> 0;
-    ch = if d >= 0 && d <= 9 then dec_digit(d) else "0";
+    ch = if d is int[0..=9] then dec_digit(d) else "0";
     acc' = acc ++ ch;
     i' = i - 1;
   }.acc;
@@ -73,11 +73,16 @@ bool_to_json(b: bool) -> Utf8String = if b then "true" else "false";
 ///
 /// ## Returns
 /// Escaped JSON fragment for [b].
-local json_escape_ascii(b: int[0..=127]) -> Utf8String = if b == 34 { "\\\"" } else if b == 92 {
-  "\\\\"
-} else if b == 8 { "\\b" } else if b == 12 { "\\f" } else if b == 10 { "\\n" } else if b == 13 {
-  "\\r"
-} else if b == 9 { "\\t" } else if b < 32 || b == 127 { "\\u00" ++ byte_hex(b) } else { from_codepoint(b) };
+local json_escape_ascii(b: int[0..=127]) -> Utf8String = match b {
+  34 -> "\\\"",
+  92 -> "\\\\",
+  8 -> "\\b",
+  12 -> "\\f",
+  10 -> "\\n",
+  13 -> "\\r",
+  9 -> "\\t",
+  _ -> if b < 32 || b == 127 then "\\u00" ++ byte_hex(b) else from_codepoint(b),
+};
 
 /// Scans [s] in `$O(|s|)$` time with zero heap allocations to check whether RFC-8259 escaping is needed.
 ///
@@ -113,7 +118,7 @@ json_str(s: Utf8String) -> Utf8String = if !json_needs_escape(s) { "\"" ++ s ++ 
     ch = s.char_at(i) else #outOfBounds -> "";
     piece = if ch.byte_len == 1 {
       b = ch.byte_at(0) else #outOfBounds -> 32;
-      if b >= 0 && b <= 127 then json_escape_ascii(b) else ch
+      if b is int[0..=127] then json_escape_ascii(b) else ch
     } else { ch };
     acc' = acc ++ piece;
   }.acc;

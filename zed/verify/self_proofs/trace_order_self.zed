@@ -436,7 +436,7 @@ local to_call_std_cert(
 }
 
 /// Returns `1` iff [b] is `true`, else `0`.
-local to_b2i(b: bool) -> int = if b then 1 else 0;
+local to_b2i(b: bool) -> int[0..=1] = if b then 1 else 0;
 
 /// Runs all 18 positive and negative Lean `T1..T13d` conformance vectors; returns `18` on full match.
 to_run_lean_vectors() -> int {

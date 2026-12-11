@@ -22,20 +22,9 @@ repl_cmd_parity() -> int = 11;
 repl_cmd_redef() -> int = 12;
 
 /// Checks 10-bit inverse-Futamura capability subset containment (`req <= granted`).
-repl_cap_subset_futamura(req: int, granted: int) -> bool = if req < 0
-  || req > 1023
-  || granted < 0
-  || granted > 1023 { false } else {
-  loop b {
-    while b < 10;
-    initial .pow2 = 1;
-    initial .ok = true;
-    rb = (req div pow2 else #divByZero -> 0) mod 2;
-    gb = (granted div pow2 else #divByZero -> 0) mod 2;
-    ok' = ok && (rb == 0 || gb == 1);
-    pow2' = pow2 * 2;
-  }.ok
-};
+repl_cap_subset_futamura(req: int, granted: int) -> bool = req is int[0..=1023]
+  && granted is int[0..=1023]
+  && bitAnd(req, granted) == req;
 
 local rf_is_cmd_char(b: int) -> bool = rf_is_id_cont(b) || b == 45;
 
@@ -191,44 +180,39 @@ local rf_exec_body(inp: RfExecIn) -> ReplFutOut
     #missingArg -> #missingArg,
     #invalidMode -> #invalidMode,
     #invalidArg -> #invalidArg,
-    cmd -> if cmd.kind == 7 {
-      match rfut_set_mode(s, cmd.mode_arg) {
+    cmd -> match cmd.kind {
+      7 -> match rfut_set_mode(s, cmd.mode_arg) {
         #invalidMode -> #invalidMode,
         #capDenied -> #capDenied,
         s1 -> fdisp_ok(s1, 0, 7, cmd.mode_arg, 1),
-      }
-    } else if cmd.kind == 8 {
-      match fparse_compile_source_range(line, cmd.arg_start, cmd.arg_end, 0, 0, false) {
+      },
+      8 -> match fparse_compile_source_range(line, cmd.arg_start, cmd.arg_end, 0, 0, false) {
         #invalidZir -> #invalidZir,
         pkt -> fdisp_ok(s, 0, 8, pkt.alpha_hash, pkt.ret_ty),
-      }
-    } else if cmd.kind == 9 {
-      match rfut_eval_slot_zir(s, cur_slot, cmd.num_arg) {
+      },
+      9 -> match rfut_eval_slot_zir(s, cur_slot, cmd.num_arg) {
         #invalidSlot -> #invalidSlot,
         #fnRemoved -> #fnRemoved,
         #capDenied -> #capDenied,
         #invalidZir -> #invalidZir,
         #divByZero -> #divByZero,
         out -> fdisp_ok(out.session, 0, 9, out.val, 1),
-      }
-    } else if cmd.kind == 10 {
-      match rfut_compile_slot_native(s, cmd.num_arg) {
+      },
+      10 -> match rfut_compile_slot_native(s, cmd.num_arg) {
         #invalidSlot -> #invalidSlot,
         #fnRemoved -> #fnRemoved,
         #capDenied -> #capDenied,
         s1 -> fdisp_ok(s1, 0, 10, cmd.num_arg, 1),
-      }
-    } else if cmd.kind == 11 {
-      fdisp_exec_parity(s, cur_slot, line, cmd.arg_start, cmd.arg_end)
-    } else if cmd.kind == 12 {
-      fdisp_exec_redef(s, cmd.num_arg, line, cmd.arg_start, cmd.arg_end)
-    } else if cmd.kind == 6 {
-      match rfut_undo_redef(s) {
+      },
+      11 -> fdisp_exec_parity(s, cur_slot, line, cmd.arg_start, cmd.arg_end),
+      12 -> fdisp_exec_redef(s, cmd.num_arg, line, cmd.arg_start, cmd.arg_end),
+      6 -> match rfut_undo_redef(s) {
         #emptyHistory -> #emptyHistory,
         #capDenied -> #capDenied,
         s1 -> fdisp_ok(s1, 3, 6, 0, 4),
-      }
-    } else { #unknownCommand },
+      },
+      _ -> #unknownCommand,
+    },
   }
 }
 

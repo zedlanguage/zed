@@ -93,12 +93,18 @@ local fp_tokenize_range(src: Bytes, start_p: int, end_p: int) -> FparseTokStream
       } else { 0 };
       wd = if is_i then fp_word_kind(src, p, i_e) else FpWord(kind: 0, val: 0);
       two = b0 == 61 && b1 == 61 || b0 == 45 && b1 == 62;
-      sk = if b0 == 43 { 3 } else if b0 == 45 && b1 == 62 { 15 } else if b0 == 45 { 4 } else if b0 == 42 {
-        5
-      } else if b0 == 47 { 6 } else if b0 == 37 { 7 } else if b0 == 61 && b1 == 61 { 8 } else if b0 == 61 {
-        16
-      } else if b0 == 60 { 9 } else if b0 == 40 { 10 } else if b0 == 41 { 11 } else if b0 == 59 { 22 } else {
-        -1
+      sk = match b0 {
+        43 -> 3,
+        45 -> if b1 == 62 then 15 else 4,
+        42 -> 5,
+        47 -> 6,
+        37 -> 7,
+        61 -> if b1 == 61 then 8 else 16,
+        60 -> 9,
+        40 -> 10,
+        41 -> 11,
+        59 -> 22,
+        _ -> -1,
       };
       n_val = if is_n then fp_parse_nonneg(src, p, n_e) else 0;
       e_now = if bc && (bc_e < 0 || bc_e > end_p) { 2 } else if is_n && n_val < 0 { 4 } else if !ws
@@ -130,12 +136,12 @@ local fp_emit_body(inp: FpEmitIn) -> FparseBuild {
   a = inp.a;
   rhs = inp.rhs;
   idx = b.ops.len;
-  rf1 = if op >= 2 && op <= 8 { b.rank_from.push(a).push(rhs) } else if op == 9 {
+  rf1 = if op is int[2..=8] { b.rank_from.push(a).push(rhs) } else if op == 9 {
     b.rank_from.push(a).push(rhs div 4096).push(rhs mod 4096)
-  } else if op == 11 || op == 12 { b.rank_from.push(a) } else { b.rank_from };
-  rt1 = if op >= 2 && op <= 8 { b.rank_to.push(idx).push(idx) } else if op == 9 {
+  } else if op is int[11..=12] { b.rank_from.push(a) } else { b.rank_from };
+  rt1 = if op is int[2..=8] { b.rank_to.push(idx).push(idx) } else if op == 9 {
     b.rank_to.push(idx).push(idx).push(idx)
-  } else if op == 11 || op == 12 { b.rank_to.push(idx) } else { b.rank_to };
+  } else if op is int[11..=12] { b.rank_to.push(idx) } else { b.rank_to };
   b with {
     ops = b.ops.push(op),
     arg_a = b.arg_a.push(a),
@@ -158,49 +164,58 @@ local fp_parse_atom(ts: FparseTokStream, b: FparseBuild) -> FparseBuild = if b.d
   d0 = b.depth;
   tk = fp_get(ts.kinds, b.pos, -1);
   tv = fp_get(ts.vals, b.pos, 0);
-  if tk == 1 { fp_emit(b with { pos = b.pos + 1 }, 0, tv, 0, 1) } else if tk == 2 {
-    if b.param_h != 0 && tv == b.param_h then fp_emit(b with { pos = b.pos + 1 }, 1, 0, 0, 1) else b with {
-      err = 5,
-    }
-  } else if tk == 21 { fp_emit(b with { pos = b.pos + 1 }, 0, 777, 0, 1) } else if tk == 18 {
-    fp_emit(b with { pos = b.pos + 1 }, 10, 0, 2147483648, 5)
-  } else if tk == 19 { fp_emit(b with { pos = b.pos + 1 }, 10, 1, 2146959360, 5) } else if tk == 20 {
-    if fp_get(ts.kinds, b.pos + 1, -1) != 10 { b with { err = 6 } } else {
+  match tk {
+    1 -> fp_emit(b with { pos = b.pos + 1 }, 0, tv, 0, 1),
+    2 -> if b.param_h != 0 && tv == b.param_h then fp_emit(
+      b with { pos = b.pos + 1 },
+      1,
+      0,
+      0,
+      1,
+    ) else b with { err = 5 },
+    21 -> fp_emit(b with { pos = b.pos + 1 }, 0, 777, 0, 1),
+    18 -> fp_emit(b with { pos = b.pos + 1 }, 10, 0, 2147483648, 5),
+    19 -> fp_emit(b with { pos = b.pos + 1 }, 10, 1, 2146959360, 5),
+    20 -> if fp_get(ts.kinds, b.pos + 1, -1) != 10 { b with { err = 6 } } else {
       inn = fp_parse_expr(ts, b with { pos = b.pos + 2, depth = d0 + 1 }) with { depth = d0 };
       if inn.err != 0 || fp_get(ts.kinds, inn.pos, -1) != 11 {
         inn with { err = if inn.err != 0 then inn.err else 6 }
       } else if inn.ty != 5 { inn with { err = 8 } } else {
         fp_emit(inn with { pos = inn.pos + 1 }, 11, inn.node, 0, 5)
       }
-    }
-  } else if tk == 4 {
-    sub = fp_parse_atom(ts, b with { pos = b.pos + 1, depth = d0 + 1 }) with { depth = d0 };
-    if sub.err != 0 { sub } else if sub.ty != 1 { sub with { err = 8 } } else {
-      z = fp_emit(sub, 0, 0, 0, 1);
-      fp_emit(z, 3, z.node, sub.node, 1)
-    }
-  } else if tk == 10 {
-    inn = fp_parse_expr(ts, b with { pos = b.pos + 1, depth = d0 + 1 }) with { depth = d0 };
-    if inn.err != 0 || fp_get(ts.kinds, inn.pos, -1) != 11 then inn with {
-      err = if inn.err != 0 then inn.err else 6,
-    } else inn with { pos = inn.pos + 1 }
-  } else if tk == 12 {
-    c = fp_parse_expr(ts, b with { pos = b.pos + 1, depth = d0 + 1 }) with { depth = d0 };
-    if c.err != 0 || fp_get(ts.kinds, c.pos, -1) != 13 {
-      c with { err = if c.err != 0 then c.err else 7 }
-    } else if c.ty != 2 { c with { err = 8 } } else {
-      t = fp_parse_expr(ts, c with { pos = c.pos + 1, depth = d0 + 1 }) with { depth = d0 };
-      if t.err != 0 || fp_get(ts.kinds, t.pos, -1) != 14 {
-        t with { err = if t.err != 0 then t.err else 7 }
-      } else {
-        f = fp_parse_expr(ts, t with { pos = t.pos + 1, depth = d0 + 1 }) with { depth = d0 };
-        if f.err != 0 { f } else if t.ty != f.ty { f with { err = 8 } } else if t.node >= 4096
-          || f.node >= 4096 { f with { err = 9 } } else {
-          fp_emit(f, 9, c.node, t.node * 4096 + f.node, t.ty)
+    },
+    4 -> {
+      sub = fp_parse_atom(ts, b with { pos = b.pos + 1, depth = d0 + 1 }) with { depth = d0 };
+      if sub.err != 0 { sub } else if sub.ty != 1 { sub with { err = 8 } } else {
+        z = fp_emit(sub, 0, 0, 0, 1);
+        fp_emit(z, 3, z.node, sub.node, 1)
+      }
+    },
+    10 -> {
+      inn = fp_parse_expr(ts, b with { pos = b.pos + 1, depth = d0 + 1 }) with { depth = d0 };
+      if inn.err != 0 || fp_get(ts.kinds, inn.pos, -1) != 11 then inn with {
+        err = if inn.err != 0 then inn.err else 6,
+      } else inn with { pos = inn.pos + 1 }
+    },
+    12 -> {
+      c = fp_parse_expr(ts, b with { pos = b.pos + 1, depth = d0 + 1 }) with { depth = d0 };
+      if c.err != 0 || fp_get(ts.kinds, c.pos, -1) != 13 {
+        c with { err = if c.err != 0 then c.err else 7 }
+      } else if c.ty != 2 { c with { err = 8 } } else {
+        t = fp_parse_expr(ts, c with { pos = c.pos + 1, depth = d0 + 1 }) with { depth = d0 };
+        if t.err != 0 || fp_get(ts.kinds, t.pos, -1) != 14 {
+          t with { err = if t.err != 0 then t.err else 7 }
+        } else {
+          f = fp_parse_expr(ts, t with { pos = t.pos + 1, depth = d0 + 1 }) with { depth = d0 };
+          if f.err != 0 { f } else if t.ty != f.ty { f with { err = 8 } } else if t.node >= 4096
+            || f.node >= 4096 { f with { err = 9 } } else {
+            fp_emit(f, 9, c.node, t.node * 4096 + f.node, t.ty)
+          }
         }
       }
-    }
-  } else { b with { err = 4 } }
+    },
+    _ -> b with { err = 4 },
+  }
 };
 
 local fp_parse_mul(ts: FparseTokStream, b: FparseBuild) -> FparseBuild {
@@ -208,9 +223,7 @@ local fp_parse_mul(ts: FparseTokStream, b: FparseBuild) -> FparseBuild {
   b0 = fp_parse_atom(ts, b);
   loop {
     initial .cur = b0;
-    while cur.err == 0
-      && cur.pos < ts.kinds.len
-      && (fp_get(ts.kinds, cur.pos, 0) >= 5 && fp_get(ts.kinds, cur.pos, 0) <= 7);
+    while cur.err == 0 && cur.pos < ts.kinds.len && fp_get(ts.kinds, cur.pos, 0) is int[5..=7];
     op_tk = fp_get(ts.kinds, cur.pos, 0);
     lhs = cur.node;
     l_ty = cur.ty;
@@ -226,9 +239,7 @@ local fp_parse_add(ts: FparseTokStream, b: FparseBuild) -> FparseBuild {
   b0 = fp_parse_mul(ts, b);
   loop {
     initial .cur = b0;
-    while cur.err == 0
-      && cur.pos < ts.kinds.len
-      && (fp_get(ts.kinds, cur.pos, 0) == 3 || fp_get(ts.kinds, cur.pos, 0) == 4);
+    while cur.err == 0 && cur.pos < ts.kinds.len && fp_get(ts.kinds, cur.pos, 0) is int[3..=4];
     op_tk = fp_get(ts.kinds, cur.pos, 0);
     lhs = cur.node;
     l_ty = cur.ty;
@@ -244,7 +255,7 @@ local fp_parse_expr(ts: FparseTokStream, b: FparseBuild) -> FparseBuild {
   b0 = fp_parse_add(ts, b);
   if b0.err != 0 || b0.pos >= ts.kinds.len { b0 } else {
     tk = fp_get(ts.kinds, b0.pos, 0);
-    if tk == 8 || tk == 9 {
+    if tk is int[8..=9] {
       rhs = fp_parse_add(ts, b0 with { pos = b0.pos + 1, depth = d0 + 1 }) with { depth = d0 };
       if rhs.err != 0 { rhs } else if b0.ty != 1 || rhs.ty != 1 { rhs with { err = 8 } } else {
         fp_emit(rhs, tk - 1, b0.node, rhs.node, 2)

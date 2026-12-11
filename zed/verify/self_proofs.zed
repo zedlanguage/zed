@@ -68,11 +68,16 @@ sp_attest_to_atom(status: int) -> int
   | #cryptosafeFailed
   | #proofReplayFailed
   | #releasePkgFailed
-  | #oracleDivergence = if status >= 0 { status } else if status == -101 { #traceOrderFailed } else if status
-  == -102 { #sccTerminationFailed } else if status == -103 { #rcConservationFailed } else if status == -104 {
-  #cryptosafeFailed
-} else if status == -105 { #proofReplayFailed } else if status == -106 { #releasePkgFailed } else {
-  #oracleDivergence
+  | #oracleDivergence = if status >= 0 { status } else {
+  match status {
+    -101 -> #traceOrderFailed,
+    -102 -> #sccTerminationFailed,
+    -103 -> #rcConservationFailed,
+    -104 -> #cryptosafeFailed,
+    -105 -> #proofReplayFailed,
+    -106 -> #releasePkgFailed,
+    _ -> #oracleDivergence,
+  }
 };
 
 /// Computes a deterministic 42-bit unboxed commitment hash over [verdicts].

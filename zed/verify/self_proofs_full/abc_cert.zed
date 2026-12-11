@@ -60,6 +60,13 @@ local push_le32(buf: [int], v: int) -> [int] = buf
   .push(bitAnd(shr(v, 16), 255))
   .push(bitAnd(shr(v, 24), 255));
 
+/// Appends length-prefixed byte slice [xs] onto [buf] in place (`RC=1`) without array `.concat()`.
+local push_len_bytes(buf: [int], xs: [int]) -> [int] = loop i {
+  initial .acc = push_le32(buf, xs.len);
+  while i < xs.len;
+  acc' = acc.push(byte_at(xs, i));
+}.acc;
+
 /// Compares slice `buf[start..end_pos]` against exact expected byte sequence [pat].
 local slice_eq(buf: [int], start: int, end_pos: int, pat: [int]) -> bool {
   if end_pos - start != pat.len { false } else {
@@ -174,11 +181,11 @@ compute_abc_envelope_digest(
     push_le32(push_le32([90, 69, 68, 45, 65, 66, 67, 45, 86, 50], pkg_version), schema_version),
     artifact_kind,
   );
-  h0b = push_le32(h0, expected_blake3.len).concat(expected_blake3);
-  h0s = push_le32(h0b, expected_sha256.len).concat(expected_sha256);
-  h1 = push_le32(h0s, wall_id.len).concat(wall_id);
-  h2 = push_le32(h1, axiom_lines.len).concat(axiom_lines);
-  blake3_bytes(push_le32(h2, contract_digest.len).concat(contract_digest))
+  h0b = push_len_bytes(h0, expected_blake3);
+  h0s = push_len_bytes(h0b, expected_sha256);
+  h1 = push_len_bytes(h0s, wall_id);
+  h2 = push_len_bytes(h1, axiom_lines);
+  blake3_bytes(push_len_bytes(h2, contract_digest))
 }
 
 /// Builds a canonically sealed `package v1`, `schema v2` [AbcEnvelope] for real binary bytes.
@@ -210,7 +217,7 @@ seal_abc_envelope(
 verify_abc_envelope(env: AbcEnvelope, artifact_bytes: [int], pinned_wall_id: [int]) -> AbcVerdict {
   if env.pkg_version != 1 { #declined(#badPackageVersion) } else if env.schema_version != 2 {
     #declined(#badSchemaVersion)
-  } else if env.artifact_kind != 1 && env.artifact_kind != 2 {
+  } else if !(env.artifact_kind is int[1..=2]) {
     #declined(#badArtifactKind)
   } else if !has_valid_artifact_magic(env.artifact_kind, artifact_bytes) || !all_valid_bytes(artifact_bytes) {
     #declined(#badArtifactMagic)
@@ -303,17 +310,14 @@ verify_abc_flat(
     #declined(#blake3Mismatch) -> -7,
     #declined(#sha256Mismatch) -> -8,
     #declined(#forbiddenAxiom(_)) -> -9,
-    #declined(_) -> -10,
+    #declined(#envelopeDigestMismatch) -> -10,
   }
 }
 
 /// Builds a synthetic valid-magic ELF payload of [n] bytes for `1x -> 8x` ABC scaling benchmarks.
 build_elf_payload_bench(n: int) -> [int] {
   k = if n < 64 then 64 else n;
-  for i in 0..<k {
-    if i == 0 then 0x7F else if i == 1 then 0x45 else if i == 2 then 0x4C else if i
-      == 3 then 0x46 else bitAnd(i * 31 + 7, 255)
-  }
+  for i in 0..<k { match i { 0 -> 0x7F, 1 -> 0x45, 2 -> 0x4C, 3 -> 0x46, _ -> bitAnd(i * 31 + 7, 255) } }
 }
 
 /// Seals a valid [AbcEnvelope] for [payload] with standard Lean 4 core axioms for benchmarking.
@@ -359,8 +363,8 @@ abc_cert_self_check() -> int {
   pub_p: PublishedContractProof = publish_contract_proof(blake3_bytes([1]), iface, dec, 1, obl, wall, 2);
   env_elf = seal_abc_envelope(1, elf, wall, good_ax, pub_p.publication_seal);
   env_wasm = seal_abc_envelope(2, wasm, wall, good_ax, pub_p.publication_seal);
-  ok_elf = match verify_abc_envelope(env_elf, elf, wall) { #certified(_) -> 1, _ -> 0 };
-  ok_wasm = match verify_abc_envelope(env_wasm, wasm, wall) { #certified(_) -> 1, _ -> 0 };
+  ok_elf = match verify_abc_envelope(env_elf, elf, wall) { #certified(_) -> 1, #declined(_) -> 0 };
+  ok_wasm = match verify_abc_envelope(env_wasm, wasm, wall) { #certified(_) -> 1, #declined(_) -> 0 };
   bad_b = match verify_abc_envelope(env_elf, [0x7F, 0x45, 0x4C, 0x46, 2, 1, 1, 1], wall) {
     #declined(#blake3Mismatch) -> 1,
     _ -> 0,
@@ -377,10 +381,10 @@ abc_cert_self_check() -> int {
     obligation_digest: obl,
     provider_impl_digest: blake3_bytes([1]),
   );
-  ok_t1 = match verify_caller_against_contract(pub_p, q1) { #certified(_) -> 1, _ -> 0 };
+  ok_t1 = match verify_caller_against_contract(pub_p, q1) { #certified(_) -> 1, #declined(_) -> 0 };
   ok_t2 = match verify_caller_against_contract(pub_p, q1 with { provider_impl_digest = blake3_bytes([2]) }) {
     #certified(_) -> 1,
-    _ -> 0,
+    #declined(_) -> 0,
   };
   bad_cd = match verify_abc_envelope(
     env_elf with {

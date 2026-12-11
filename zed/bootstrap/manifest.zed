@@ -10,7 +10,7 @@
 local bm_g(a: [int], i: int) -> int = a[i] else #outOfBounds -> 0;
 
 /// Safe byte lookup returning `0` on `#outOfBounds`.
-local bm_gb(s: Bytes, i: int) -> int = s[i] else #outOfBounds -> 0;
+local bm_gb(s: Bytes, i: int) -> int[0..=255] = s[i] else #outOfBounds -> 0;
 
 // --- 1. Full 256-Bit (4x64-Bit Limb) Digest Primitives ---
 
@@ -27,24 +27,7 @@ bm_dig_eq(a: BmDigest256, b: BmDigest256) -> bool = a.d0 == b.d0
 bm_dig_nonzero(d: BmDigest256) -> bool = d.d0 != 0 || d.d1 != 0 || d.d2 != 0 || d.d3 != 0;
 
 /// Maps nibble [n] (`0..=15`) to its lowercase hexadecimal digit string.
-local bm_hex_nib(n: int) -> Utf8String = match n {
-  0 -> "0",
-  1 -> "1",
-  2 -> "2",
-  3 -> "3",
-  4 -> "4",
-  5 -> "5",
-  6 -> "6",
-  7 -> "7",
-  8 -> "8",
-  9 -> "9",
-  10 -> "a",
-  11 -> "b",
-  12 -> "c",
-  13 -> "d",
-  14 -> "e",
-  _ -> "f",
-};
+local bm_hex_nib(n: int[0..=15]) -> Utf8String = from_codepoint(if n < 10 then 48 + n else 87 + n);
 
 /// Encodes one 64-bit limb [v] as 16 lowercase little-endian hex characters.
 local bm_limb_to_hex16(v: int) -> Utf8String = loop i {
@@ -102,7 +85,7 @@ local bm_parse_ver_tail(s: Bytes, start: int) -> (bool, int, int) = if start >= 
     initial .ok = true;
     while i < s.len && ok;
     b = bm_gb(s, i);
-    is_dig = b >= 48 && b <= 57;
+    is_dig = b is int[48..=57];
     is_dot = b == 46;
     ok' = if phase == 0 then is_dig && maj_d < 5 || is_dot && maj_d > 0 else is_dig && min_d < 5;
     phase' = if phase == 0 && is_dot then 1 else phase;
@@ -335,7 +318,8 @@ bm_build_seal_index(n: int) -> BmSealIndex {
 /// Pure `O(1)` zero-allocation full-256-bit seal slot verifier over [tbl] at [idx].
 ///
 /// Returns `0` on exact 256-bit digest + ELF byte match, `1` on mismatch, `-1` on OOB.
-bm_o1_verify_seal_slot(tbl: BmSealIndex, idx: int, exp: BmDigest256, exp_bytes: int) -> int = if idx < 0
+bm_o1_verify_seal_slot(tbl: BmSealIndex, idx: int, exp: BmDigest256, exp_bytes: int) -> int[-1..=1] = if idx
+  < 0
   || idx >= tbl.count then -1 else if bm_g(tbl.w0, idx) == exp.d0
   && bm_g(tbl.w1, idx) == exp.d1
   && bm_g(tbl.w2, idx) == exp.d2
@@ -363,51 +347,25 @@ bm_int_to_dec(n: int) -> Utf8String = if n == 0 { "0" } else if n == -9223372036
 local bm_bool_str(v: bool) -> Utf8String = if v then "true" else "false";
 
 /// Formats lowercase ASCII and safe tag punctuation byte [b], falling back to `\u00XX` escape.
-local bm_safe_ascii(b: int) -> Utf8String = match b {
-  45 -> "-",
-  46 -> ".",
-  47 -> "/",
-  58 -> ":",
-  95 -> "_",
-  97 -> "a",
-  98 -> "b",
-  99 -> "c",
-  100 -> "d",
-  101 -> "e",
-  102 -> "f",
-  103 -> "g",
-  104 -> "h",
-  105 -> "i",
-  106 -> "j",
-  107 -> "k",
-  108 -> "l",
-  109 -> "m",
-  110 -> "n",
-  111 -> "o",
-  112 -> "p",
-  113 -> "q",
-  114 -> "r",
-  115 -> "s",
-  116 -> "t",
-  117 -> "u",
-  118 -> "v",
-  119 -> "w",
-  120 -> "x",
-  121 -> "y",
-  122 -> "z",
-  _ -> "\\u00" ++ bm_hex_nib(bitAnd(shr(b, 4), 15)) ++ bm_hex_nib(bitAnd(b, 15)),
-};
+local bm_safe_ascii(b: int[0..=255]) -> Utf8String = if b is int[45..=58, 95, 97..=122] then from_codepoint(
+  b,
+) else "\\u00" ++ bm_hex_nib(bitAnd(shr(b, 4), 15)) ++ bm_hex_nib(bitAnd(b, 15));
 
 /// Strict RFC-8259 JSON string escaper over raw [s].
 bm_json_escape_bytes(s: Bytes) -> Utf8String = loop i {
   while i < s.len;
   initial .out = "";
   b = bm_gb(s, i);
-  seg = if b == 34 { "\\\"" } else if b == 92 { "\\\\" } else if b == 8 { "\\b" } else if b == 12 {
-    "\\f"
-  } else if b == 10 { "\\n" } else if b == 13 { "\\r" } else if b == 9 { "\\t" } else if b >= 48 && b <= 57 {
-    bm_hex_nib(b - 48)
-  } else { bm_safe_ascii(b) };
+  seg = match b {
+    34 -> "\\\"",
+    92 -> "\\\\",
+    8 -> "\\b",
+    12 -> "\\f",
+    10 -> "\\n",
+    13 -> "\\r",
+    9 -> "\\t",
+    _ -> bm_safe_ascii(b),
+  };
   out' = out ++ seg;
 }.out;
 

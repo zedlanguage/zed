@@ -4,11 +4,13 @@
 
 le_bool_json(b: bool) -> Utf8String = if b then "true" else "false";
 
-le_checkpoint_name(cp: int) -> Utf8String = if cp == le_cp_alpha_cutoff() { "AlphaCutoff" } else if cp
-  == le_cp_body_cutoff() { "BodyOnlyCutoff" } else if cp == le_cp_iface_cone() {
-  "InterfaceDirtyCone"
-} else if cp == le_cp_add_fn() { "LiveAddFn" } else if cp == le_cp_remove_fn() { "LiveRemoveFn" } else {
-  "None"
+le_checkpoint_name(cp: int) -> Utf8String = match cp {
+  1 -> "AlphaCutoff",
+  2 -> "BodyOnlyCutoff",
+  3 -> "InterfaceDirtyCone",
+  4 -> "LiveAddFn",
+  5 -> "LiveRemoveFn",
+  _ -> "None",
 };
 
 /// Serializes `rep` as a `zed/livePatchReport` JSON-RPC 2.0 notification.

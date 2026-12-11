@@ -13,14 +13,12 @@ local b3_set(v: [int], idx: int, val: int) -> [int] = if idx >= 0 && idx < v.len
 } else { v };
 
 /// Masks [x] to an unsigned 32-bit word (`0..=0xFFFF_FFFF`).
-local b3_u32(x: int) -> int = bitAnd(x, 0xFFFF_FFFF);
+local b3_u32(x: int) -> int[0..=4294967295] = bitAnd(x, 0xFFFF_FFFF);
 
-/// Rotates 32-bit word [x] right by clamped shift amount [r].
-local b3_rotr(x: int, r: int) -> int {
+/// Rotates 32-bit word [x] right by shift amount [r] (`0..=31`).
+local b3_rotr(x: int, r: int[0..=31]) -> int[0..=4294967295] {
   v = b3_u32(x);
-  s = if r < 0 then 0 else if r > 31 then 31 else r;
-  l = 32 - s;
-  b3_u32(bitOr(shr(v, s), shl(v, l)))
+  b3_u32(bitOr(shr(v, r), shl(v, 32 - r)))
 }
 
 /// Returns the 8-word standard BLAKE3 initialization vector.
@@ -39,7 +37,15 @@ local b3_iv() -> [int] = [
 local b3_perm_idx() -> [int] = [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8];
 
 /// BLAKE3 quarter-round `G` mixing state slots (`a`, `b`, `c`, `d`) in [st] with message words [mx] and [my].
-local b3_g(st: [int], a: int, b: int, c: int, d: int, mx: int, my: int) -> [int] {
+local b3_g(
+  st: [int],
+  a: int[0..=15],
+  b: int[0..=15],
+  c: int[0..=15],
+  d: int[0..=15],
+  mx: int,
+  my: int,
+) -> [int] {
   va0 = b3_get(st, a);
   vb0 = b3_get(st, b);
   vc0 = b3_get(st, c);

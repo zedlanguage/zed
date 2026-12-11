@@ -96,11 +96,9 @@ local nan_abs_f64(x: f64) -> f64 = if x < 0.0 then 0.0 - x else x;
 local nan_min_normal_f64() -> f64 = 2.2250738585072014e-308;
 
 /// Classifies `x` into `0=normal`, `1=zero`, `2=subnormal`, `3=inf`, or `4=nan`.
-nan_classify_f64(x: f64) -> int = if !(x == x) { nan_class_nan() } else if x == 0.0 {
-  nan_class_zero()
-} else if x - x != 0.0 { nan_class_inf() } else if nan_abs_f64(x) < nan_min_normal_f64() {
-  nan_class_subnormal()
-} else { nan_class_normal() };
+nan_classify_f64(x: f64) -> int[0..=4] = if !(x == x) { 4 } else if x == 0.0 { 1 } else if x - x != 0.0 {
+  3
+} else if nan_abs_f64(x) < nan_min_normal_f64() { 2 } else { 0 };
 
 // Exact integer power of 2 in IEEE-754 binary64 for non-negative exponent `exp <= 1023`.
 local nan_pow2_pos(exp: int) -> f64 = loop {
@@ -108,7 +106,9 @@ local nan_pow2_pos(exp: int) -> f64 = loop {
   initial .base = 2.0;
   initial .rem = exp;
   while rem > 0;
-  acc' = if bitAnd(rem, 1) == 1 then acc * base else acc;
+  if bitAnd(rem, 1) == 1 {
+    acc' = acc * base;
+  };
   base' = base * base;
   rem' = shr(rem, 1);
 }.acc;
@@ -118,7 +118,9 @@ local nan_pow2_neg(exp: int) -> f64 = loop {
   initial .base = 0.5;
   initial .rem = exp;
   while rem > 0;
-  acc' = if bitAnd(rem, 1) == 1 then acc * base else acc;
+  if bitAnd(rem, 1) == 1 {
+    acc' = acc * base;
+  };
   base' = base * base;
   rem' = shr(rem, 1);
 }.acc;
@@ -165,9 +167,10 @@ nan_f64_to_bits(x: f64) -> NanF64Bits = if !(x == x) { NanF64Bits(hi: 2146959360
         initial .k = 512;
         while k >= 1;
         pk = nan_pow2_pos(k);
-        take = m >= pk;
-        m' = if take then m * nan_pow2_neg(k) else m;
-        e' = if take then e + k else e;
+        if m >= pk {
+          m' = m * nan_pow2_neg(k);
+          e' = e + k;
+        };
         k' = k div 2;
       };
       NanNorm(m: dn.m, e: dn.e)
@@ -178,9 +181,10 @@ nan_f64_to_bits(x: f64) -> NanF64Bits = if !(x == x) { NanF64Bits(hi: 2146959360
         initial .k = 512;
         while k >= 1;
         ik = nan_pow2_neg(k);
-        take = m < ik;
-        m' = if take then m * nan_pow2_pos(k) else m;
-        e' = if take then e - k else e;
+        if m < ik {
+          m' = m * nan_pow2_pos(k);
+          e' = e - k;
+        };
         k' = k div 2;
       };
       if up.m < 1.0 then NanNorm(m: up.m * 2.0, e: up.e - 1) else NanNorm(m: up.m, e: up.e)
@@ -194,24 +198,10 @@ nan_f64_to_bits(x: f64) -> NanF64Bits = if !(x == x) { NanF64Bits(hi: 2146959360
 
 nan_bits_eq(a: NanF64Bits, b: NanF64Bits) -> bool = a.hi == b.hi && a.lo == b.lo;
 
-local nan_hex_nib(v: int) -> Utf8String = match bitAnd(v, 15) {
-  0 -> "0",
-  1 -> "1",
-  2 -> "2",
-  3 -> "3",
-  4 -> "4",
-  5 -> "5",
-  6 -> "6",
-  7 -> "7",
-  8 -> "8",
-  9 -> "9",
-  10 -> "a",
-  11 -> "b",
-  12 -> "c",
-  13 -> "d",
-  14 -> "e",
-  _ -> "f",
-};
+local nan_hex_nib(v: int) -> Utf8String {
+  n = bitAnd(v, 15);
+  from_codepoint(if n < 10 then 48 + n else 87 + n)
+}
 
 local nan_u32_hex(w: int) -> Utf8String = nan_hex_nib(shr(w, 28))
   ++ nan_hex_nib(shr(w, 24))
@@ -252,12 +242,17 @@ nan_sqrt_f64(x: f64) -> f64 = if !(x == x) { x } else if x < 0.0 {
   nr.g * lo.sc
 };
 
-local nan_eval_op(op: int, a: f64, b: f64, c: f64) -> f64 = if op == nan_op_add() { a + b } else if op
-  == nan_op_sub() { a - b } else if op == nan_op_mul() { a * b } else if op == nan_op_div() {
-  a / b
-} else if op == nan_op_sqrt() { nan_sqrt_f64(a) } else if op == nan_op_fma() { a * b + c } else {
-  z = 0.0;
-  z / z
+local nan_eval_op(op: int, a: f64, b: f64, c: f64) -> f64 = match op {
+  0 -> a + b,
+  1 -> a - b,
+  2 -> a * b,
+  3 -> a / b,
+  4 -> nan_sqrt_f64(a),
+  5 -> a * b + c,
+  _ -> {
+    z = 0.0;
+    z / z
+  },
 };
 
 local nan_empty_record() -> NanOriginRecord {
@@ -419,7 +414,7 @@ local nan_hex4(v: int) -> Utf8String = "\\u"
 local nan_utf8_at(bs: [int], i: int) -> int {
   b0 = bitAnd(nan_get_int(bs, i, 0), 255);
   if b0 < 128 { b0 * 8 + 1 } else {
-    w = if b0 >= 194 && b0 <= 223 { 2 } else if b0 >= 224 && b0 <= 239 { 3 } else if b0 >= 240 && b0 <= 244 {
+    w = if b0 is int[194..=223] { 2 } else if b0 is int[224..=239] { 3 } else if b0 is int[240..=244] {
       4
     } else { 0 };
     if w == 0 || i + w > bs.len { 524265 } else {
@@ -434,7 +429,7 @@ local nan_utf8_at(bs: [int], i: int) -> int {
         k' = k + 1;
       };
       min_cp = if w == 2 { 128 } else if w == 3 { 2048 } else { 65536 };
-      if st.ok && st.cp >= min_cp && st.cp <= 1114111 && !(st.cp >= 55296 && st.cp <= 57343) then st.cp * 8
+      if st.ok && st.cp >= min_cp && st.cp <= 1114111 && !(st.cp is int[55296..=57343]) then st.cp * 8
         + w else 524265
     }
   }
@@ -447,9 +442,9 @@ local nan_escape_label_bytes(bs: [int]) -> Utf8String = loop {
   while i < bs.len;
   d = nan_utf8_at(bs, i);
   cp = shr(d, 3);
-  ch = if cp >= 97 && cp <= 122 { from_codepoint(cp) } else if cp >= 48 && cp <= 57 {
-    nan_hex_nib(cp - 48)
-  } else if cp == 95 { "_" } else if cp == 45 { "-" } else if cp <= 65535 { nan_hex4(cp) } else {
+  ch = if cp is int[45, 48..=57, 95, 97..=122] { from_codepoint(cp) } else if cp <= 65535 {
+    nan_hex4(cp)
+  } else {
     u = cp - 65536;
     nan_hex4(55296 + shr(u, 10)) ++ nan_hex4(56320 + bitAnd(u, 1023))
   };

@@ -261,7 +261,8 @@ rfut_redef_zir(s: FutamuraSession, slot_id: int, m: FzirModule) -> FutamuraRedef
       match fzir_verify_module(m, s.granted_caps) {
         #invalidZir -> #invalidZir,
         #capDenied -> #capDenied,
-        _ -> rf_commit_redef(s, slot_id, old, m.alpha_hash, m.sig_hash, 1, 0, m.required_caps, m),
+        false -> #invalidZir,
+        true -> rf_commit_redef(s, slot_id, old, m.alpha_hash, m.sig_hash, 1, 0, m.required_caps, m),
       }
     }
   }

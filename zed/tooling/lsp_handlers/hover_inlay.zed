@@ -137,23 +137,31 @@ struct PublishDiagResult {
   diag_digest: int,
 }
 
-local hov_get(xs: Vec(int), i: int, dflt: int) -> int = if i < 0 || i >= xs.len { dflt } else {
-  xs[i] else #outOfBounds -> dflt
+local hov_get(xs: Vec(int), i: int, dflt: int) -> int = xs[i] else #outOfBounds -> dflt;
+
+hov_ty_name(tag: int) -> Utf8String = match tag {
+  1 -> "int",
+  2 -> "f64",
+  3 -> "bool",
+  4 -> "Utf8String",
+  5 -> "Bytes",
+  6 -> "Fn",
+  7 -> "Struct",
+  8 -> "Tuple",
+  9 -> "Union",
+  _ -> "unknown",
 };
 
-hov_ty_name(tag: int) -> Utf8String = if tag == hov_ty_int() { "int" } else if tag == hov_ty_f64() {
-  "f64"
-} else if tag == hov_ty_bool() { "bool" } else if tag == hov_ty_str() { "Utf8String" } else if tag
-  == hov_ty_bytes() { "Bytes" } else if tag == hov_ty_fn() { "Fn" } else if tag == hov_ty_struct() {
-  "Struct"
-} else if tag == hov_ty_tuple() { "Tuple" } else if tag == hov_ty_union() { "Union" } else { "unknown" };
-
-hov_unit_name(uid: int) -> Utf8String = if uid == hov_unit_m() { "m" } else if uid == hov_unit_s() {
-  "s"
-} else if uid == hov_unit_m_per_s() { "m/s" } else if uid == hov_unit_deg_c() { "degC" } else if uid
-  == hov_unit_db() { "dB" } else if uid == hov_unit_kg() { "kg" } else if uid == hov_unit_newton() {
-  "N"
-} else { "" };
+hov_unit_name(uid: int) -> Utf8String = match uid {
+  1 -> "m",
+  2 -> "s",
+  3 -> "m/s",
+  4 -> "degC",
+  5 -> "dB",
+  6 -> "kg",
+  7 -> "N",
+  _ -> "",
+};
 
 // --- 1. O(N) Strict Span-Index Validator (Non-Overlapping Sorted Spans) ---
 hov_validate_index(idx: SpanFactIndex) -> bool {
@@ -176,14 +184,10 @@ hov_validate_index(idx: SpanFactIndex) -> bool {
       has_b = hov_get(idx.has_lo, i, 0) != 0 && hov_get(idx.has_hi, i, 0) != 0;
       step_ok = s >= prev_end
         && e > s
-        && ty >= 1
-        && ty <= 9
-        && uid >= 0
-        && uid <= 7
-        && fm >= 0
-        && fm <= 31
-        && strat >= 0
-        && strat <= 4
+        && ty is int[1..=9]
+        && uid is int[0..=7]
+        && fm is int[0..=31]
+        && strat is int[0..=4]
         && hov_get(idx.fail_atom_mask, i, -1) >= 0
         && (!has_b || hov_get(idx.lo, i, 0) <= hov_get(idx.hi, i, 0));
       ok' = ok && step_ok;
@@ -195,19 +199,13 @@ hov_validate_index(idx: SpanFactIndex) -> bool {
 }
 
 // --- 2. O(log N) Zero-Allocation Tail-Recursive Span Binary Search ---
-local hov_bsearch_tail(
-  starts: Vec(int),
-  ends: Vec(int),
-  pos: int,
-  lo: int,
-  hi: int,
-  fuel: int,
-) -> int = if fuel <= 0 || lo > hi { -1 } else {
+local hov_bsearch_tail(st: [int], en: [int], pos: int, lo: int, hi: int, fuel: int) -> int = if fuel <= 0
+  || lo > hi { -1 } else {
   mid = lo + (hi - lo) div 2;
-  s = hov_get(starts, mid, 0);
-  e = hov_get(ends, mid, 0);
-  if pos < s { hov_bsearch_tail(starts, ends, pos, lo, mid - 1, fuel - 1) } else if pos >= e {
-    hov_bsearch_tail(starts, ends, pos, mid + 1, hi, fuel - 1)
+  s = hov_get(st, mid, 0);
+  e = hov_get(en, mid, 0);
+  if pos < s { hov_bsearch_tail(st, en, pos, lo, mid - 1, fuel - 1) } else if pos >= e {
+    hov_bsearch_tail(st, en, pos, mid + 1, hi, fuel - 1)
   } else { mid }
 };
 
@@ -396,9 +394,9 @@ lsp_publish_diagnostics_sync(
     sev = hov_get(diags_sev, i, 0);
     ln = hov_get(diags_line, i, -1);
     cd = hov_get(diags_code, i, 0);
-    bad' = bad || sev < 1 || sev > 4 || ln < 0;
-    errs' = if sev == 1 then errs + 1 else errs;
-    warns' = if sev == 2 then warns + 1 else warns;
+    bad' = bad || !(sev is int[1..=4]) || ln < 0;
+    errs' = errs + if sev == 1 { 1 } else { 0 };
+    warns' = warns + if sev == 2 { 1 } else { 0 };
     dig' = (dig * 131 + sev * 17 + ln * 31 + cd * 7 + 13) mod 1000000007;
   };
   if st.bad { hov_bad_pub(hov_err_bad_index(), doc_id, prev_published_rev, dag_epoch) } else {
@@ -437,44 +435,44 @@ hov_build_synthetic_index(n: int) -> SpanFactIndex = SpanFactIndex(
 // --- 5. R9-00b Live-Evolution Hover Card & Inlay Telemetry Hooks (Standalone) ---
 hov_inlay_live_evolve() -> int = 5;
 
-hov_live_tier_name(tier: int) -> Utf8String = ["InterpretedZir", "NativeCodePage", "Tombstoned"][tier]
-  else #outOfBounds -> "Unknown";
+hov_live_tier_name(tier: int) -> Utf8String = match tier {
+  0 -> "InterpretedZir",
+  1 -> "NativeCodePage",
+  2 -> "Tombstoned",
+  _ -> "Unknown",
+};
 
-hov_live_recovery_name(rtier: int) -> Utf8String = [
-  "Tier0ZeroRewind",
-  "Tier1Osr",
-  "Tier2RewindReplay",
-  "Tier3Defer",
-  "Tier3Checkpoint",
-][rtier]
-  else #outOfBounds -> "Unknown";
+hov_live_recovery_name(rtier: int) -> Utf8String = match rtier {
+  0 -> "Tier0ZeroRewind",
+  1 -> "Tier1Osr",
+  2 -> "Tier2RewindReplay",
+  3 -> "Tier3Defer",
+  4 -> "Tier3Checkpoint",
+  _ -> "Unknown",
+};
 
-local hov_nat_str(n: int, acc: Utf8String) -> Utf8String = if n == 0 { if acc == "" then "0" else acc } else {
-  loop {
-    initial x = n;
-    initial .out = acc;
+local hov_int_str(n: int) -> Utf8String = if n == 0 { "0" } else if n == -9223372036854775807 - 1 {
+  "-9223372036854775808"
+} else {
+  s = loop {
+    initial x: int[0..] = abs(n);
+    initial .out = "";
     while x > 0;
     out' = "0123456789".char_at(x mod 10) ++ out;
     x' = x div 10;
-  }.out
+  }.out;
+  if n < 0 then "-" ++ s else s
 };
-
-local hov_int_str(n: int) -> Utf8String = if n == -9223372036854775807 - 1 {
-  "-9223372036854775808"
-} else if n < 0 { "-" ++ hov_nat_str(-n, "") } else { hov_nat_str(n, "") };
 
 hov_format_live_hover_card(
   tier: int,
   slot_ver: int,
   last_recovery_tier: int,
   reuse_bps: int,
-) -> Utf8String = if tier < 0
-  || tier > 2
+) -> Utf8String = if !(tier is int[0..=2])
   || slot_ver <= 0
-  || last_recovery_tier < 0
-  || last_recovery_tier > 4
-  || reuse_bps < 0
-  || reuse_bps > 10000 { "invalid" } else {
+  || !(last_recovery_tier is int[0..=4])
+  || !(reuse_bps is int[0..=10000]) { "invalid" } else {
   "tier="
     ++ hov_live_tier_name(tier)
     ++ " v"
@@ -485,11 +483,13 @@ hov_format_live_hover_card(
     ++ hov_int_str(reuse_bps)
 };
 
-hov_format_live_inlay_label(tier: int, slot_ver: int, last_recovery_tier: int) -> Utf8String = if tier < 0
-  || tier > 2
-  || slot_ver <= 0
-  || last_recovery_tier < 0
-  || last_recovery_tier > 4 { "" } else {
+hov_format_live_inlay_label(
+  tier: int,
+  slot_ver: int,
+  last_recovery_tier: int,
+) -> Utf8String = if !(tier is int[0..=2]) || slot_ver <= 0 || !(last_recovery_tier is int[0..=4]) {
+  ""
+} else {
   "[live:"
     ++ hov_live_tier_name(tier)
     ++ " v"

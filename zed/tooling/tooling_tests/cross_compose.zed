@@ -79,8 +79,18 @@ local ts_cc_check_cache() -> (bool, int, int, int) {
   st_imp = verdict_cache_store(st2[0], k1, imp_c, true, 300, false);
   hit1 = verdict_cache_lookup(st_imp[0], k1, pure_c, false);
   byp1 = verdict_cache_lookup(hit1[0], k1, pure_c, true);
-  hit_ok = match hit1[1] { #hit(p, d) -> p && d == 100, _ -> false };
-  byp_ok = match byp1[1] { #bypassNoCache -> true, _ -> false };
+  hit_ok = match hit1[1] {
+    #hit(p, d) -> p && d == 100,
+    #miss -> false,
+    #bypassNoCache -> false,
+    #bypassImpure -> false,
+  };
+  byp_ok = match byp1[1] {
+    #bypassNoCache -> true,
+    #hit(_, _) -> false,
+    #miss -> false,
+    #bypassImpure -> false,
+  };
   gc1 = verdict_cache_gc_retain(byp1[0], [verdict_key_digest(k1)]);
   ok = ah1 >= 0
     && ah2 >= 0
@@ -98,8 +108,8 @@ local ts_cc_check_cache() -> (bool, int, int, int) {
 /// 3-way semantic merge driver in one composable 4-way check.
 ts_cross_compose_self_check() -> (bool, int, int, int, int, int) {
   repl_chk = repl_facade_self_check();
-  doc_ok = match repl_doc_summary(5) { #notFound -> false, _ -> true };
-  ty_ok = match repl_type_name(1) { #invalidTypeTag -> false, _ -> true };
+  doc_ok = match repl_doc_summary(5) { #notFound -> false, s -> len(s) > 0 };
+  ty_ok = match repl_type_name(1) { #invalidTypeTag -> false, s -> len(s) > 0 };
   repl_ok = repl_chk == 42 && doc_ok && ty_ok;
   (cache_ok, ah1, ah2, gc_len) = ts_cc_check_cache();
   sketch_ok = sketch_facade_self_check() > 100;

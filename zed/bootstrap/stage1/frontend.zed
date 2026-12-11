@@ -19,13 +19,31 @@ local g(a: [int], i: int) -> int = a[i] else #outOfBounds -> 0;
 local gm(a: [int], i: int) -> int = a[i] else #outOfBounds -> -1;
 
 /// Safe byte lookup returning `0` on `#outOfBounds`.
-local gb(s: Bytes, i: int) -> int = s[i] else #outOfBounds -> 0;
+local gb(s: Bytes, i: int) -> int[0..=255] = s[i] else #outOfBounds -> 0;
 
 /// Safe integer array update returning [a] unchanged on `#outOfBounds`.
 local si(a: [int], i: int, v: int) -> [int] = a.set(i, v) else #outOfBounds -> a;
 
+/// Maps single-byte punctuation/operator [b] to token kind (`0` if unrecognized).
+local s1_op1(b: int[0..=255]) -> int[0..=28] = match b {
+  40 -> 12,
+  41 -> 13,
+  42 -> 23,
+  43 -> 21,
+  44 -> 16,
+  45 -> 22,
+  58 -> 17,
+  59 -> 18,
+  60 -> 26,
+  61 -> 19,
+  62 -> 28,
+  123 -> 14,
+  125 -> 15,
+  _ -> 0,
+};
+
 /// Returns `true` iff byte [b] is ASCII alphanumeric or `_`.
-local s1_alnum(b: int) -> bool = b >= 48 && b <= 57 || b >= 65 && b <= 90 || b >= 97 && b <= 122 || b == 95;
+local s1_alnum(b: int[0..=255]) -> bool = b is int[48..=57, 65..=90, 95, 97..=122];
 
 /// Classifies Stage-1 keywords (`if/else/local/true/false/int/bool/div/mod`; `main` -> 30, else 2).
 local s1_kw_kind(src: Bytes, lo: int, n: int) -> int {
@@ -33,24 +51,25 @@ local s1_kw_kind(src: Bytes, lo: int, n: int) -> int {
   b1 = gb(src, lo + 1);
   b2 = gb(src, lo + 2);
   b3 = gb(src, lo + 3);
-  b4 = gb(src, lo + 4);
-  if n == 2 && b0 == 105 && b1 == 102 { 4 } else if n == 3 && b0 == 105 && b1 == 110 && b2 == 116 {
-    8
-  } else if n == 3 && b0 == 100 && b1 == 105 && b2 == 118 { 10 } else if n == 3
-    && b0 == 109
-    && b1 == 111
-    && b2 == 100 { 11 } else if n == 4 && b0 == 101 && b1 == 108 && b2 == 115 && b3 == 101 { 5 } else if n
-    == 4
-    && b0 == 116
-    && b1 == 114
-    && b2 == 117
-    && b3 == 101 { 6 } else if n == 4 && b0 == 98 && b1 == 111 && b2 == 111 && b3 == 108 { 9 } else if n == 4
-    && b0 == 109
-    && b1 == 97
-    && b2 == 105
-    && b3 == 110 { 30 } else if n == 5 && b0 == 108 && b1 == 111 && b2 == 99 && b3 == 97 && b4 == 108 {
-    3
-  } else if n == 5 && b0 == 102 && b1 == 97 && b2 == 108 && b3 == 115 && b4 == 101 { 7 } else { 2 }
+  match n {
+    2 -> if b0 == 105 && b1 == 102 then 4 else 2,
+    3 -> if b0 == 105 && b1 == 110 && b2 == 116 then 8 else if b0 == 100
+      && b1 == 105
+      && b2 == 118 then 10 else if b0 == 109 && b1 == 111 && b2 == 100 then 11 else 2,
+    4 -> if b0 == 101 && b1 == 108 && b2 == 115 && b3 == 101 then 5 else if b0 == 116
+      && b1 == 114
+      && b2 == 117
+      && b3 == 101 then 6 else if b0 == 98 && b1 == 111 && b2 == 111 && b3 == 108 then 9 else if b0 == 109
+      && b1 == 97
+      && b2 == 105
+      && b3 == 110 then 30 else 2,
+    5 -> if b0 == 108 && b1 == 111 && b2 == 99 && b3 == 97 && gb(src, lo + 4) == 108 then 3 else if b0 == 102
+      && b1 == 97
+      && b2 == 108
+      && b3 == 115
+      && gb(src, lo + 4) == 101 then 7 else 2,
+    _ -> 2,
+  }
 }
 
 /// Single lexed Stage-1 token with kind tag, integer/hash payload, and byte offset.
@@ -70,12 +89,12 @@ local s1_lex_step(src: Bytes, i: int) -> (int, int, int, bool) {
       p' = p + 1;
     }.p;
     (-1, 0, p_end, true)
-  } else if b >= 48 && b <= 57 {
+  } else if b is int[48..=57] {
     sc = loop {
       initial .p = i;
       initial .acc = 0;
       initial .ov = false;
-      while p < src.len && gb(src, p) >= 48 && gb(src, p) <= 57;
+      while p < src.len && gb(src, p) is int[48..=57];
       d = gb(src, p) - 48;
       ov' = ov || p - i >= 18;
       acc' = if p - i < 18 then acc * 10 + d else acc;
@@ -98,11 +117,7 @@ local s1_lex_step(src: Bytes, i: int) -> (int, int, int, bool) {
     p2 = if b == 45 && b1 == 62 { 20 } else if b == 61 && b1 == 61 { 24 } else if b == 33 && b1 == 61 {
       25
     } else if b == 60 && b1 == 61 { 27 } else if b == 62 && b1 == 61 { 29 } else { 0 };
-    p1 = if p2 > 0 { p2 } else if b == 45 { 22 } else if b == 61 { 19 } else if b == 60 { 26 } else if b
-      == 62 { 28 } else if b == 40 { 12 } else if b == 41 { 13 } else if b == 123 { 14 } else if b == 125 {
-      15
-    } else if b == 44 { 16 } else if b == 58 { 17 } else if b == 59 { 18 } else if b == 43 { 21 } else if b
-      == 42 { 23 } else { 0 };
+    p1 = if p2 > 0 then p2 else s1_op1(b);
     if p1 > 0 then (p1, 0, i + (if p2 > 0 then 2 else 1), true) else (0, 0, i, false)
   }
 }
@@ -116,7 +131,7 @@ s1_lex(src: Bytes) -> S1LexOut {
     initial .err_pos = -1;
     while i < src.len && ok;
     b = gb(src, i);
-    st = if b == 32 || b == 9 || b == 10 || b == 13 then (-1, 0, i + 1, true) else s1_lex_step(src, i);
+    st = if b is int[9..=10, 13, 32] then (-1, 0, i + 1, true) else s1_lex_step(src, i);
     i' = st[2];
     toks' = if st[3] && st[0] > 0 then toks.push(S1Tok(kind: st[0], val: st[1], pos: i)) else toks;
     ok' = st[3];
@@ -139,23 +154,16 @@ local s1_tok(toks: [S1Tok], idx: int) -> S1Tok = toks[idx]
   else #outOfBounds -> S1Tok(kind: 0, val: 0, pos: -1);
 
 /// Appends one 6-int AST node to [st] and updates `out_id` to its allocated node index.
-local s1_push_ast(st: S1PState, tag: int, ty: int, op: int, a: int, b: int, c: int) -> S1PState {
-  nid = st.ast.len div 6;
-  a1 = st.ast.push(tag).push(ty).push(op).push(a).push(b).push(c);
-  st with { ast = a1, out_id = nid }
-}
+local s1_push_ast(st: S1PState, tag: int, ty: int, op: int, a: int, b: int, c: int) -> S1PState = st with {
+  ast = st.ast.push(tag).push(ty).push(op).push(a).push(b).push(c),
+  out_id = st.ast.len div 6,
+};
 
 /// Marks parser state [st] failed at token position [p].
 local s1_pfail(st: S1PState, p: int) -> S1PState = st with { ok = false, err_pos = p };
 
 /// Advances parser cursor in [st] by one token.
 local s1_padv1(st: S1PState) -> S1PState = st with { pos = st.pos + 1 };
-
-/// Increments recursion depth counter in [st].
-local s1_enter(st: S1PState) -> S1PState = st with { depth = st.depth + 1 };
-
-/// Decrements recursion depth counter in [st].
-local s1_leave(st: S1PState) -> S1PState = st with { depth = st.depth - 1 };
 
 /// Consumes token kind [want] at `st.pos`, failing closed on mismatch.
 local s1_expect(toks: [S1Tok], st: S1PState, want: int) -> S1PState = if !st.ok then st else if s1_tok(
@@ -165,10 +173,14 @@ local s1_expect(toks: [S1Tok], st: S1PState, want: int) -> S1PState = if !st.ok 
   == want then s1_padv1(st) else s1_pfail(st, st.pos);
 
 /// Maps operator token kind [tk] to `(ast_op, binding_power)`: `* / mod` = 30, `+ -` = 20, cmp = 10.
-local s1_binop_info(tk: int) -> (int, int) = if tk == 23 { (3, 30) } else if tk == 10 { (4, 30) } else if tk
-  == 11 { (5, 30) } else if tk == 21 { (1, 20) } else if tk == 22 { (2, 20) } else if tk >= 24 && tk <= 29 {
-  (tk - 18, 10)
-} else { (0, 0) };
+local s1_binop_info(tk: int) -> (int, int) = match tk {
+  23 -> (3, 30),
+  10 -> (4, 30),
+  11 -> (5, 30),
+  21 -> (1, 20),
+  22 -> (2, 20),
+  _ -> if tk is int[24..=29] then (tk - 18, 10) else (0, 0),
+};
 
 /// Parses a sub-expression at minimum binding power `1`, restoring [st0]'s prior `bp`.
 local s1_parse_expr1(toks: [S1Tok], st0: S1PState) -> S1PState = s1_parse_expr(
@@ -180,7 +192,7 @@ local s1_parse_expr1(toks: [S1Tok], st0: S1PState) -> S1PState = s1_parse_expr(
 
 /// Parses a `{ local x = e; ... tail }` block emitting `SCOPE_ENTER`/`LOCAL_DEF`/`SCOPE_EXIT`.
 local s1_parse_block(toks: [S1Tok], st0: S1PState) -> S1PState {
-  s_ent = s1_push_ast(s1_expect(toks, s1_enter(st0), 14), 10, 0, 0, -1, -1, -1);
+  s_ent = s1_push_ast(s1_expect(toks, st0 with { depth = st0.depth + 1 }, 14), 10, 0, 0, -1, -1, -1);
   locs = loop {
     initial .s = s_ent;
     while s.ok && s1_tok(toks, s.pos).kind == 3;
@@ -192,12 +204,12 @@ local s1_parse_block(toks: [S1Tok], st0: S1PState) -> S1PState {
   };
   tail = s1_parse_expr1(toks, locs.s);
   s_cl = s1_expect(toks, tail, 15);
-  s1_leave(if s_cl.ok then s1_push_ast(s_cl, 11, 0, 0, tail.out_id, -1, -1) else s_cl)
+  (if s_cl.ok then s1_push_ast(s_cl, 11, 0, 0, tail.out_id, -1, -1) else s_cl) with { depth = st0.depth }
 }
 
 /// Parses a `0..=2`-argument function call `name(a0, a1)` for hashed callee [name_h].
 local s1_parse_call_args(toks: [S1Tok], st0: S1PState, name_h: int) -> S1PState {
-  s1 = s1_enter(s1_padv1(s1_padv1(st0)));
+  s1 = s1_padv1(s1_padv1(st0)) with { depth = st0.depth + 1 };
   res = if s1_tok(toks, s1.pos).kind == 13 { s1_push_ast(s1_padv1(s1), 7, 0, name_h, -1, -1, 0) } else {
     a0 = s1_parse_expr1(toks, s1);
     if !a0.ok { a0 } else if s1_tok(toks, a0.pos).kind == 13 {
@@ -208,7 +220,7 @@ local s1_parse_call_args(toks: [S1Tok], st0: S1PState, name_h: int) -> S1PState 
       if sc.ok then s1_push_ast(sc, 7, 0, name_h, a0.out_id, a1.out_id, 2) else sc
     } else { s1_pfail(a0, a0.pos) }
   };
-  s1_leave(res)
+  res with { depth = st0.depth }
 }
 
 /// Parses a primary expression, unary `-`, parenthesized expr, block, `if..else`, or call/var.
@@ -216,34 +228,33 @@ local s1_parse_atom(toks: [S1Tok], st: S1PState) -> S1PState = if !st.ok || st.d
   s1_pfail(st, st.pos)
 } else {
   tk = s1_tok(toks, st.pos);
-  if tk.kind == 1 { s1_push_ast(s1_padv1(st), 1, 1, tk.val, -1, -1, -1) } else if tk.kind == 6 {
-    s1_push_ast(s1_padv1(st), 2, 2, 1, -1, -1, -1)
-  } else if tk.kind == 7 { s1_push_ast(s1_padv1(st), 2, 2, 0, -1, -1, -1) } else if tk.kind == 22 {
-    sub = s1_parse_atom(toks, s1_enter(s1_padv1(st)));
-    s1_leave(if sub.ok then s1_push_ast(sub, 4, 1, 0, sub.out_id, -1, -1) else sub)
-  } else if tk.kind == 12 {
-    inner = s1_parse_expr1(toks, s1_enter(s1_padv1(st)));
-    sc = s1_expect(toks, inner, 13);
-    s1_leave(sc with { out_id = inner.out_id })
-  } else if tk.kind == 14 { s1_parse_block(toks, st) } else if tk.kind == 4 {
-    cond = s1_parse_expr1(toks, s1_enter(s1_padv1(st)));
-    s_th0 = if cond.ok then s1_push_ast(cond, 12, 0, 0, cond.out_id, -1, -1) else cond;
-    th = s1_parse_block(toks, s_th0);
-    s_kw = s1_expect(toks, th, 5);
-    s_el0 = if s_kw.ok then s1_push_ast(s_kw, 13, 0, 0, -1, -1, -1) else s_kw;
-    el = s1_parse_block(toks, s_el0);
-    s1_leave(if el.ok then s1_push_ast(el, 6, 0, 0, cond.out_id, th.out_id, el.out_id) else el)
-  } else if tk.kind == 2 {
-    if s1_tok(toks, st.pos + 1).kind == 12 then s1_parse_call_args(toks, st, tk.val) else s1_push_ast(
-      s1_padv1(st),
-      8,
-      0,
-      tk.val,
-      -1,
-      -1,
-      -1,
-    )
-  } else { s1_pfail(st, st.pos) }
+  match tk.kind {
+    1 -> s1_push_ast(s1_padv1(st), 1, 1, tk.val, -1, -1, -1),
+    6 -> s1_push_ast(s1_padv1(st), 2, 2, 1, -1, -1, -1),
+    7 -> s1_push_ast(s1_padv1(st), 2, 2, 0, -1, -1, -1),
+    22 -> {
+      sub = s1_parse_atom(toks, s1_padv1(st) with { depth = st.depth + 1 });
+      (if sub.ok then s1_push_ast(sub, 4, 1, 0, sub.out_id, -1, -1) else sub) with { depth = st.depth }
+    },
+    12 -> {
+      inner = s1_parse_expr1(toks, s1_padv1(st) with { depth = st.depth + 1 });
+      s1_expect(toks, inner, 13) with { depth = st.depth, out_id = inner.out_id }
+    },
+    14 -> s1_parse_block(toks, st),
+    4 -> {
+      cond = s1_parse_expr1(toks, s1_padv1(st) with { depth = st.depth + 1 });
+      th = s1_parse_block(toks, if cond.ok then s1_push_ast(cond, 12, 0, 0, cond.out_id, -1, -1) else cond);
+      s_kw = s1_expect(toks, th, 5);
+      el = s1_parse_block(toks, if s_kw.ok then s1_push_ast(s_kw, 13, 0, 0, -1, -1, -1) else s_kw);
+      (if el.ok then s1_push_ast(el, 6, 0, 0, cond.out_id, th.out_id, el.out_id) else el) with {
+        depth = st.depth,
+      }
+    },
+    2 -> if s1_tok(toks, st.pos + 1).kind == 12 { s1_parse_call_args(toks, st, tk.val) } else {
+      s1_push_ast(s1_padv1(st), 8, 0, tk.val, -1, -1, -1)
+    },
+    _ -> s1_pfail(st, st.pos),
+  }
 };
 
 /// Pratt precedence-climbing loop (`min_bp`) emitting left-associative bottom-up AST nodes.
@@ -254,15 +265,17 @@ local s1_parse_expr(toks: [S1Tok], st0: S1PState) -> S1PState {
     initial .s = lhs0;
     while s.ok && s1_binop_info(s1_tok(toks, s.pos).kind)[1] >= min_bp;
     info = s1_binop_info(s1_tok(toks, s.pos).kind);
-    rhs = s1_parse_expr(toks, s1_enter(s1_padv1(s)) with { bp = info[1] + 1 });
-    s' = s1_leave(if rhs.ok then s1_push_ast(rhs, 5, 0, info[0], s.out_id, rhs.out_id, -1) else rhs);
+    rhs = s1_parse_expr(toks, s1_padv1(s) with { depth = s.depth + 1, bp = info[1] + 1 });
+    s' = (if rhs.ok then s1_push_ast(rhs, 5, 0, info[0], s.out_id, rhs.out_id, -1) else rhs) with {
+      depth = s.depth,
+    };
   }.s with {
     bp = min_bp,
   }
 }
 
 /// Decodes Stage-1 type keyword token [tk] (`KW_INT=8 -> 1`, `KW_BOOL=9 -> 2`, else `0`).
-local s1_parse_ty_tok(tk: int) -> int = if tk == 8 then 1 else if tk == 9 then 2 else 0;
+local s1_parse_ty_tok(tk: int) -> int[0..=2] = match tk { 8 -> 1, 9 -> 2, _ -> 0 };
 
 /// Parses one `name: ty` parameter returning `(next_state, name_hash, ty_code)`.
 local s1_parse_param(toks: [S1Tok], st: S1PState) -> (S1PState, int, int) {
@@ -272,8 +285,8 @@ local s1_parse_param(toks: [S1Tok], st: S1PState) -> (S1PState, int, int) {
   if sc.ok && pt > 0 then (s1_padv1(sc), pn.val, pt) else (s1_pfail(sc, sc.pos), 0, 0)
 }
 
-/// Parses a top-level Stage-1 function declaration and returns `(next_state, 10-int fn_meta)`.
-local s1_parse_fn_decl(toks: [S1Tok], st0: S1PState) -> (S1PState, [int]) {
+/// Parses a top-level Stage-1 function declaration and appends its 10-int metadata directly onto [fmeta].
+local s1_parse_fn_decl(toks: [S1Tok], st0: S1PState, fmeta: [int]) -> (S1PState, [int], int) {
   fn_tk = s1_tok(toks, st0.pos);
   s1 = if fn_tk.kind == 2 then s1_expect(toks, s1_padv1(st0), 12) else s1_pfail(st0, st0.pos);
   pm = if !s1.ok || s1_tok(toks, s1.pos).kind == 13 { (s1, 0, 0, 0, 0, 0) } else {
@@ -289,8 +302,9 @@ local s1_parse_fn_decl(toks: [S1Tok], st0: S1PState) -> (S1PState, [int]) {
   n_start = s3.ast.len div 6;
   body = s1_parse_expr1(toks, s3);
   s_end = s1_expect(toks, body, 18);
-  n_end = s_end.ast.len div 6;
-  (s_end, [fn_tk.val, pm[1], rty, body.out_id, n_start, n_end, pm[2], pm[3], pm[4], pm[5]])
+  f1 = fmeta.push(fn_tk.val).push(pm[1]).push(rty).push(body.out_id).push(n_start);
+  fm1 = f1.push(s_end.ast.len div 6).push(pm[2]).push(pm[3]).push(pm[4]).push(pm[5]);
+  (s_end, fm1, fn_tk.val)
 }
 
 // --- Stages 3 & 4: Iterative O(N) Resolution & Set-Theoretic Type Checking ---
@@ -307,41 +321,42 @@ struct S1FrontendOut {
 }
 
 /// Type-checks one expression AST node [nid] (`NEG`, `BINOP`, `IF`, `CALL`) and patches its type slot.
-local s1_check_expr_node(
-  ast: [int],
-  fn_meta: [int],
-  fn_map: Map(int, int),
-  nid: int,
-  tag: int,
-  op: int,
-  na: int,
-  nb: int,
-  nc: int,
-) -> ([int], int, int) {
+local s1_check_expr_node(ast: [int], fn_meta: [int], fn_map: Map(int, int), nid: int) -> ([int], int, int) {
   b = nid * 6;
-  if tag == 4 { if g(ast, na * 6 + 1) == 1 then (ast, 0, -1) else (ast, 4, nid) } else if tag == 5 {
-    ta = g(ast, na * 6 + 1);
-    tb = g(ast, nb * 6 + 1);
-    res_ty = if op <= 5 then 1 else 2;
-    ok_op = if op == 6 || op == 7 then ta == tb && ta > 0 else ta == 1 && tb == 1;
-    if ok_op then (si(ast, b + 1, res_ty), 0, -1) else (ast, 4, nid)
-  } else if tag == 6 {
-    tc = g(ast, na * 6 + 1);
-    tt = g(ast, nb * 6 + 1);
-    if tc == 2 && tt > 0 && tt == g(ast, nc * 6 + 1) then (si(ast, b + 1, tt), 0, -1) else (ast, 4, nid)
-  } else if tag == 7 {
-    callee = fn_map[op] else #notFound -> -1;
-    if callee < 0 { (ast, 3, nid) } else {
-      cb = callee * 10;
-      a0_ok = nc < 1 || g(ast, na * 6 + 1) == g(fn_meta, cb + 7);
-      a1_ok = nc < 2 || g(ast, nb * 6 + 1) == g(fn_meta, cb + 9);
-      if gm(fn_meta, cb + 1) != nc then (ast, 3, nid) else if !a0_ok || !a1_ok then (ast, 4, nid) else (
-        si(si(ast, b + 1, g(fn_meta, cb + 2)), b + 2, callee),
+  op = g(ast, b + 2);
+  na = gm(ast, b + 3);
+  nb = gm(ast, b + 4);
+  nc = gm(ast, b + 5);
+  match g(ast, b) {
+    4 -> if g(ast, na * 6 + 1) == 1 then (ast, 0, -1) else (ast, 4, nid),
+    5 -> {
+      ta = g(ast, na * 6 + 1);
+      tb = g(ast, nb * 6 + 1);
+      if if op is int[6..=7] then ta == tb && ta > 0 else ta == 1 && tb == 1 then (
+        si(ast, b + 1, if op <= 5 then 1 else 2),
         0,
         -1,
+      ) else (ast, 4, nid)
+    },
+    6 -> {
+      tt = g(ast, nb * 6 + 1);
+      if g(ast, na * 6 + 1) == 2 && tt > 0 && tt == g(ast, nc * 6 + 1) then (si(ast, b + 1, tt), 0, -1) else (
+        ast,
+        4,
+        nid,
       )
-    }
-  } else { (ast, 0, -1) }
+    },
+    7 -> {
+      callee = fn_map[op] else #notFound -> -1;
+      cb = callee * 10;
+      if callee < 0 || gm(fn_meta, cb + 1) != nc { (ast, 3, nid) } else if (nc < 1
+        || g(ast, na * 6 + 1) == g(fn_meta, cb + 7))
+        && (nc < 2 || g(ast, nb * 6 + 1) == g(fn_meta, cb + 9)) {
+        (si(si(ast, b + 1, g(fn_meta, cb + 2)), b + 2, callee), 0, -1)
+      } else { (ast, 4, nid) }
+    },
+    _ -> (ast, 0, -1),
+  }
 }
 
 /// Single-pass scope and type resolution step; `env` packs `(def_id + 10) * 4 + ty` (`-2/-1` for params).
@@ -357,28 +372,32 @@ local s1_resolve_step(
   tag = g(ast, b);
   op = g(ast, b + 2);
   na = gm(ast, b + 3);
-  nb = gm(ast, b + 4);
-  nc = gm(ast, b + 5);
-  if tag == 10 { (ast, env, estk.push(env), 0, -1) } else if tag == 11 {
-    popped = estk.pop() else #empty -> (estk, env);
-    (si(ast, b + 1, g(ast, na * 6 + 1)), popped[1], popped[0], 0, -1)
-  } else if tag == 9 {
-    t_rhs = g(ast, na * 6 + 1);
-    (si(ast, b + 1, t_rhs), env.set(op, (na + 10) * 4 + t_rhs), estk, 0, -1)
-  } else if tag == 8 {
-    packed = env[op] else #notFound -> 0;
-    ty = packed mod 4;
-    def_id = packed div 4 - 10;
-    if ty == 0 then (ast, env, estk, 3, nid) else if def_id < 0 then (
-      si(si(si(ast, b, 3), b + 1, ty), b + 2, def_id + 2),
-      env,
-      estk,
-      0,
-      -1,
-    ) else (si(si(ast, b + 1, ty), b + 3, def_id), env, estk, 0, -1)
-  } else {
-    cr = s1_check_expr_node(ast, fn_meta, fn_map, nid, tag, op, na, nb, nc);
-    (cr[0], env, estk, cr[1], cr[2])
+  match tag {
+    10 -> (ast, env, estk.push(env), 0, -1),
+    11 -> {
+      popped = estk.pop() else #empty -> (estk, env);
+      (si(ast, b + 1, g(ast, na * 6 + 1)), popped[1], popped[0], 0, -1)
+    },
+    9 -> {
+      t_rhs = g(ast, na * 6 + 1);
+      (si(ast, b + 1, t_rhs), env.set(op, (na + 10) * 4 + t_rhs), estk, 0, -1)
+    },
+    8 -> {
+      packed = env[op] else #notFound -> 0;
+      ty = packed mod 4;
+      def_id = packed div 4 - 10;
+      if ty == 0 then (ast, env, estk, 3, nid) else if def_id < 0 then (
+        si(si(si(ast, b, 3), b + 1, ty), b + 2, def_id + 2),
+        env,
+        estk,
+        0,
+        -1,
+      ) else (si(si(ast, b + 1, ty), b + 3, def_id), env, estk, 0, -1)
+    },
+    _ -> {
+      cr = s1_check_expr_node(ast, fn_meta, fn_map, nid);
+      (cr[0], env, estk, cr[1], cr[2])
+    },
   }
 }
 
@@ -386,47 +405,33 @@ local s1_resolve_step(
 local s1_resolve_check_fn(ast0: [int], fn_meta: [int], fn_map: Map(int, int), fi: int) -> ([int], int, int) {
   fb = fi * 10;
   pcnt = g(fn_meta, fb + 1);
-  rty = g(fn_meta, fb + 2);
-  root_id = gm(fn_meta, fb + 3);
   n_start = g(fn_meta, fb + 4);
-  n_end = g(fn_meta, fb + 5);
-  p0n = g(fn_meta, fb + 6);
-  p1n = g(fn_meta, fb + 8);
-  if pcnt == 2 && p0n == p1n { (ast0, 3, fi) } else {
-    env0: Map(int, int) = Map();
-    env1 = if pcnt >= 1 then env0.set(p0n, 8 * 4 + g(fn_meta, fb + 7)) else env0;
-    env2 = if pcnt >= 2 then env1.set(p1n, 9 * 4 + g(fn_meta, fb + 9)) else env1;
+  if pcnt == 2 && g(fn_meta, fb + 6) == g(fn_meta, fb + 8) { (ast0, 3, fi) } else {
+    e0: Map(int, int) = Map();
+    e1 = if pcnt >= 1 then e0.set(g(fn_meta, fb + 6), 32 + g(fn_meta, fb + 7)) else e0;
+    env2 = if pcnt >= 2 then e1.set(g(fn_meta, fb + 8), 36 + g(fn_meta, fb + 9)) else e1;
     sim = loop idx {
-      while idx < n_end - n_start;
       initial .ast = ast0;
       initial env = env2;
       initial estk: [Map(int, int)] = [];
       initial .err_c = 0;
       initial .err_p = -1;
-      st = if err_c != 0 then (ast, env, estk, err_c, err_p) else s1_resolve_step(
-        ast,
-        fn_meta,
-        fn_map,
-        env,
-        estk,
-        n_start + idx,
-      );
+      while idx < g(fn_meta, fb + 5) - n_start && err_c == 0;
+      st = s1_resolve_step(ast, fn_meta, fn_map, env, estk, n_start + idx);
       ast' = st[0];
       env' = st[1];
       estk' = st[2];
       err_c' = st[3];
       err_p' = st[4];
     };
-    if sim.err_c != 0 then (sim.ast, sim.err_c, sim.err_p) else if g(sim.ast, root_id * 6 + 1) != rty then (
-      sim.ast,
-      4,
-      root_id,
-    ) else (sim.ast, 0, -1)
+    root_id = gm(fn_meta, fb + 3);
+    if sim.err_c != 0 then (sim.ast, sim.err_c, sim.err_p) else if g(sim.ast, root_id * 6 + 1)
+      != g(fn_meta, fb + 2) then (sim.ast, 4, root_id) else (sim.ast, 0, -1)
   }
 }
 
 /// Constructs a failed [S1FrontendOut] carrying error code [ec] and position [ep].
-local s1_fe_err(ec: int, ep: int) -> S1FrontendOut = S1FrontendOut(
+local s1_fe_err(ec: int, ep: int) -> S1FrontendOut = {
   ok: false,
   error_code: ec,
   error_pos: ep,
@@ -434,7 +439,7 @@ local s1_fe_err(ec: int, ep: int) -> S1FrontendOut = S1FrontendOut(
   fn_meta: [],
   ast_flat: [],
   main_fn_id: -1,
-);
+};
 
 /// Full Stages 1–4 entrypoint (`lex -> parse -> resolve -> typecheck`) over [src].
 ///
@@ -450,10 +455,10 @@ s1_frontend_compile(src: Bytes) -> S1FrontendOut {
       initial .dup = -1;
       initial .main_id = -1;
       while st.ok && s1_tok(lexed.toks, st.pos).kind != 0;
-      fd = s1_parse_fn_decl(lexed.toks, st);
-      nh = fd[1][0] else #outOfBounds -> 0;
+      fd = s1_parse_fn_decl(lexed.toks, st, fmeta);
+      nh = fd[2];
       st' = fd[0];
-      fmeta' = fmeta ++ fd[1];
+      fmeta' = fd[1];
       dup' = if dup < 0 && nh in fm then fcnt else dup;
       fm' = fm.set(nh, fcnt);
       main_id' = if nh == 1 then fcnt else main_id;
@@ -465,11 +470,11 @@ s1_frontend_compile(src: Bytes) -> S1FrontendOut {
       s1_fe_err(3, if parsed.dup >= 0 then parsed.dup else 0)
     } else {
       chk = loop fi {
-        while fi < parsed.fcnt;
         initial .ast = parsed.st.ast;
         initial .ec = 0;
         initial .ep = -1;
-        res = if ec == 0 then s1_resolve_check_fn(ast, parsed.fmeta, parsed.fm, fi) else (ast, ec, ep);
+        while fi < parsed.fcnt && ec == 0;
+        res = s1_resolve_check_fn(ast, parsed.fmeta, parsed.fm, fi);
         ast' = res[0];
         ec' = res[1];
         ep' = res[2];

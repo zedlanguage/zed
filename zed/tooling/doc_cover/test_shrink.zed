@@ -11,7 +11,7 @@ local pat_has_wildcard(pat: [int]) -> bool = loop {
   initial .found = false;
   while i < pat.len && !found;
   b = ts_get_i(pat, i, 0);
-  found' = b == 42 || b == 63;
+  found' = b is int[42, 63];
   i' = i + 1;
 }.found;
 
@@ -98,8 +98,12 @@ pat_glob_match_u8(text: [int], pat: [int]) -> bool {
     initial .last = -1;
     while i < plen;
     is_s = ts_get_i(pat, i, 0) == 42;
-    first' = if first < 0 && is_s then i else first;
-    last' = if is_s then i else last;
+    if is_s {
+      if first < 0 {
+        first' = i;
+      };
+      last' = i;
+    };
     i' = i + 1;
   };
   if stars.first < 0 { tlen == plen && pat_slice_eq_q(text, 0, pat, 0, plen) } else {
@@ -123,7 +127,9 @@ pat_glob_match_u8(text: [int], pat: [int]) -> bool {
           pat_find_q_chunk(text, tp, t_lim, pat, p, ce)
         } else { pat_kmp_find(text, tp, t_lim, pat, p, ce) };
         ok' = pos >= 0;
-        tp' = if pos >= 0 then pos + clen else tp;
+        if pos >= 0 {
+          tp' = pos + clen;
+        };
         p' = ce + 1;
       }.ok
     }
@@ -155,7 +161,9 @@ test_filter_select(names: [[int]], only_pat: [int], skip_pat: [int]) -> [int] = 
   nm = names[i] else #outOfBounds -> [];
   keep_only = only_pat.len == 0 || pat_matches_u8(nm, only_pat);
   drop_skip = skip_pat.len > 0 && pat_matches_u8(nm, skip_pat);
-  out' = if keep_only && !drop_skip then out.push(i) else out;
+  if keep_only && !drop_skip {
+    out' = out.push(i);
+  };
   i' = i + 1;
 }.out;
 
@@ -212,9 +220,12 @@ prop_gen_int_list(rng: PropRng, count: int, lo: int, hi: int) -> (PropRng, [int]
 
 struct ShrinkIntResult { original: int, minimal: int, steps: int, failed: bool }
 
-local eval_int_fail(x: int, mode: int, bound: int) -> bool = if mode == 1 { x >= bound } else if mode == 2 {
-  x <= bound
-} else if mode == 3 { abs(x) >= bound } else { x != 0 && (bound mod x else #divByZero -> 1) == 0 };
+local eval_int_fail(x: int, mode: int, bound: int) -> bool = match mode {
+  1 -> x >= bound,
+  2 -> x <= bound,
+  3 -> abs(x) >= bound,
+  _ -> x != 0 && (bound mod x else #divByZero -> 1) == 0,
+};
 
 /// Binary-searches failing integer `x` strictly toward `0` under caller predicate `fails`.
 shrink_int_by(x: int, fails: int -> bool) -> ShrinkIntResult = if !fails(x) {
@@ -227,8 +238,11 @@ shrink_int_by(x: int, fails: int -> bool) -> ShrinkIntResult = if !fails(x) {
     while abs_diff(bad, good) > 1;
     mid = good + (bad - good) div 2;
     mid_fails = fails(mid);
-    bad' = if mid_fails then mid else bad;
-    good' = if mid_fails then good else mid;
+    if mid_fails {
+      bad' = mid;
+    } else {
+      good' = mid;
+    };
     steps' = steps + 1;
   };
   ShrinkIntResult(original: x, minimal: st.bad, steps: st.steps, failed: true)
@@ -273,7 +287,9 @@ local list_without_range(xs: [int], s: int, e: int) -> [int] = loop {
   initial .i = 0;
   initial .out = [];
   while i < xs.len;
-  out' = if i < s || i >= e then out.push(ts_get_i(xs, i, 0)) else out;
+  if i < s || i >= e {
+    out' = out.push(ts_get_i(xs, i, 0));
+  };
   i' = i + 1;
 }.out;
 
@@ -295,7 +311,9 @@ local ddmin_complements(p2b: [int], steps0: int, fails: [int] -> bool) -> ([int]
       cand = if e > s then list_without_range(cur, s, e) else cur;
       ok = e > s && cand.len < cur.len && fails(cand);
       hit' = ok;
-      next_cur' = if ok then cand else next_cur;
+      if ok {
+        next_cur' = cand;
+      };
       sc_steps' = sc_steps + 1;
       ci' = ci + 1;
     };
@@ -341,8 +359,11 @@ shrink_list_by(xs: [int], fails: [int] -> bool) -> ShrinkListResult = if !fails(
     while lo < hi;
     mid = (lo + hi) div 2;
     ok = fails(p1.slice(0, mid));
-    hi' = if ok then mid else hi;
-    lo' = if ok then lo else mid + 1;
+    if ok {
+      hi' = mid;
+    } else {
+      lo' = mid + 1;
+    };
     steps' = steps + 1;
   };
   p2a = if trim_end.hi < p1.len then p1.slice(0, trim_end.hi) else p1;
@@ -353,8 +374,11 @@ shrink_list_by(xs: [int], fails: [int] -> bool) -> ShrinkListResult = if !fails(
     while lo < hi;
     mid = (lo + hi + 1) div 2;
     ok = fails(p2a.slice(mid, p2a.len));
-    lo' = if ok then mid else lo;
-    hi' = if ok then hi else mid - 1;
+    if ok {
+      lo' = mid;
+    } else {
+      hi' = mid - 1;
+    };
     steps' = steps + 1;
   };
   p2b = if trim_start.lo > 0 then p2a.slice(trim_start.lo, p2a.len) else p2a;

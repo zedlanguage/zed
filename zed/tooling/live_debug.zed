@@ -34,8 +34,9 @@ ld_classify_continue_tier(
   new_upstream_hash: int,
   old_schema_hash: int,
   new_schema_hash: int,
-) -> int = if old_schema_hash != new_schema_hash { ld_tier_requires_migration() } else if old_upstream_hash
-  != new_upstream_hash { ld_tier_recompute_downstream() } else { ld_tier_exact_reuse() };
+) -> int[0..=2] = if old_schema_hash != new_schema_hash { 2 } else if old_upstream_hash != new_upstream_hash {
+  1
+} else { 0 };
 
 ld_continue_tier_name(tier: int) -> Utf8String = match tier {
   0 -> "exact-reuse",
@@ -55,9 +56,7 @@ ld_failure_atom_name(code: int) -> Utf8String = match code {
   _ -> "#unknown",
 };
 
-ld_exit_code_for_status(code: int) -> int = if code == 0 { ld_exit_ok() } else if code == -3 {
-  ld_exit_divergence()
-} else { ld_exit_invalid() };
+ld_exit_code_for_status(code: int) -> int[0..=2] = match code { 0 -> 0, -3 -> 1, _ -> 2 };
 
 /// Debug-mode contract check (`P13(2)`): debug instrumentation must never alter release output bits.
 ld_verify_release_bit_invariance(
@@ -67,26 +66,14 @@ ld_verify_release_bit_invariance(
   debug_lo: int,
 ) -> bool = release_hi == debug_hi && release_lo == debug_lo;
 
-local ld_digit(d: int) -> Utf8String = match d {
-  0 -> "0",
-  1 -> "1",
-  2 -> "2",
-  3 -> "3",
-  4 -> "4",
-  5 -> "5",
-  6 -> "6",
-  7 -> "7",
-  8 -> "8",
-  _ -> "9",
-};
+local ld_digit(d: int[0..=9]) -> Utf8String = from_codepoint(48 + d);
 
 local ld_int_str(n: int) -> Utf8String = if n == 0 { "0" } else if n == -9223372036854775807 - 1 {
   "-9223372036854775808"
 } else {
   neg = n < 0;
-  an = if neg then 0 - n else n;
   s = loop {
-    initial .x = an;
+    initial .x: int[0..] = abs(n);
     initial .out = "";
     while x > 0;
     out' = ld_digit(x mod 10) ++ out;

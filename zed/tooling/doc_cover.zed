@@ -12,6 +12,24 @@ struct CachedEvalOutcome {
   detail_code: int,
 }
 
+local dc_store_fresh(
+  cache: VerdictCache,
+  key: VerdictKey,
+  purity: PurityClass,
+  fresh_passed: bool,
+  fresh_detail: int,
+  no_cache: bool,
+) -> CachedEvalOutcome {
+  saved = verdict_cache_store(cache, key, purity, fresh_passed, fresh_detail, no_cache);
+  CachedEvalOutcome(
+    cache: saved[0],
+    passed: fresh_passed,
+    from_cache: false,
+    stored: saved[1],
+    detail_code: fresh_detail,
+  )
+}
+
 /// Consults [cache] under [purity] and [no_cache]; on miss or bypass, stores
 /// `([fresh_passed], [fresh_detail])` iff cacheable and `!no_cache`.
 ///
@@ -40,51 +58,35 @@ run_cached_verdict(
       stored: false,
       detail_code:,
     ),
-    _ -> {
-      saved = verdict_cache_store(c1, key, purity, fresh_passed, fresh_detail, no_cache);
-      CachedEvalOutcome(
-        cache: saved[0],
-        passed: fresh_passed,
-        from_cache: false,
-        stored: saved[1],
-        detail_code: fresh_detail,
-      )
-    },
+    #miss -> dc_store_fresh(c1, key, purity, fresh_passed, fresh_detail, no_cache),
+    #bypassNoCache -> dc_store_fresh(c1, key, purity, fresh_passed, fresh_detail, no_cache),
+    #bypassImpure -> dc_store_fresh(c1, key, purity, fresh_passed, fresh_detail, no_cache),
   }
 }
 
 // --- Unified CLI Exit-Code Helpers (`0` pass, `1` check/threshold failure, `2` invalid input) ---
 
-doc_test_exit_code(dir_rep: DocDirectiveReport, fence_rep: DocFenceReport) -> int = if dir_rep.errors.len == 0
-  && fence_rep.errors.len == 0 then 0 else 1;
+doc_test_exit_code(
+  dir_rep: DocDirectiveReport,
+  fence_rep: DocFenceReport,
+) -> int[0..=1] = if dir_rep.errors.len == 0 && fence_rep.errors.len == 0 then 0 else 1;
 
-cover_exit_code(res: CoverReport | #invalidThreshold | #invalidSite) -> int = match res {
+cover_exit_code(res: CoverReport | #invalidThreshold | #invalidSite) -> int[0..=2] = match res {
   #invalidThreshold -> 2,
   #invalidSite -> 2,
   rep -> if rep.meets_thresholds then 0 else 1,
 };
 
-mutate_exit_code(res: MutateReport | #invalidMutateInput) -> int = match res {
+mutate_exit_code(res: MutateReport | #invalidMutateInput) -> int[0..=2] = match res {
   #invalidMutateInput -> 2,
   rep -> if rep.meets_threshold then 0 else 1,
 };
 
 // --- Compiled Scaling Workload Drivers (Called by `r9_doc_cover_scaling.rs`) ---
 
-local dc_digit(d: int) -> Utf8String = match d {
-  0 -> "0",
-  1 -> "1",
-  2 -> "2",
-  3 -> "3",
-  4 -> "4",
-  5 -> "5",
-  6 -> "6",
-  7 -> "7",
-  8 -> "8",
-  _ -> "9",
-};
+local dc_digit(d: int[0..=9]) -> Utf8String = from_codepoint(48 + d);
 
-local dc_name_for(i: int) -> Utf8String = "fn_"
+local dc_name_for(i: int[0..]) -> Utf8String = "fn_"
   ++ dc_digit(i div 1000 mod 10)
   ++ dc_digit(i div 100 mod 10)
   ++ dc_digit(i div 10 mod 10)
@@ -92,8 +94,7 @@ local dc_name_for(i: int) -> Utf8String = "fn_"
 
 /// O(N log N) doc-directive checking and balanced Markdown rendering over `n` declarations.
 doc_cover_bench_doc_pipeline(n: int) -> int {
-  decls = loop {
-    initial .i = 0;
+  decls = loop i {
     initial .out = empty_doc_decls();
     while i < n;
     name = dc_name_for(i);
@@ -107,16 +108,14 @@ doc_cover_bench_doc_pipeline(n: int) -> int {
         doc_hidden: i mod 8 == 7,
       ),
     );
-    i' = i + 1;
   }.out;
-  dirs = loop {
-    initial .i = 0;
+  dirs = loop i {
     initial .out = [];
     while i < n;
-    pub_idx = if i mod 8 == 7 then i - 1 else i;
+    pub_idx = if i > 0 && i mod 8 == 7 then i - 1 else i;
     out' = out.push(
       DocDirective(
-        kind: if i mod 3 == 0 { #link } else if i mod 3 == 1 { #sig } else { #eval },
+        kind: match i mod 3 { 0 -> #link, 1 -> #sig, 2 -> #eval },
         target: dc_name_for(pub_idx),
         expected: if i mod 3 == 1 then "f(x: int) -> int" else "42",
         actual_eval: "42",
@@ -124,7 +123,6 @@ doc_cover_bench_doc_pipeline(n: int) -> int {
         eval_failed: false,
       ),
     );
-    i' = i + 1;
   }.out;
   rep = doc_verify_directives(decls, ["int", "bool"], dirs, false);
   md = doc_render_markdown("bench_mod", decls);
@@ -133,11 +131,10 @@ doc_cover_bench_doc_pipeline(n: int) -> int {
 
 /// O(N) branch/region/line/failure-exit coverage aggregation with witness synthesis.
 doc_cover_bench_cover_aggregate(n: int) -> int {
-  sites = loop {
-    initial .i = 0;
+  sites = loop i {
     initial .out = [];
     while i < n;
-    k = match i mod 5 { 0 -> #branch, 1 -> #region, 2 -> #line, 3 -> #matchArm, _ -> #failureExit };
+    k = match i mod 5 { 0 -> #branch, 1 -> #region, 2 -> #line, 3 -> #matchArm, 4 -> #failureExit };
     st = if i mod 16 == 0 { #unreachable } else if i mod 10 == 0 { #uncovered } else { #reached };
     out' = out.push(
       CoverSite(
@@ -152,7 +149,6 @@ doc_cover_bench_cover_aggregate(n: int) -> int {
         has_excl: true,
       ),
     );
-    i' = i + 1;
   }.out;
   match cover_aggregate(sites, 8000, 8000, 8000) {
     #invalidThreshold -> -1,

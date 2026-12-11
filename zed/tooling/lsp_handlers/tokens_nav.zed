@@ -97,7 +97,9 @@ def_validate_index(idx: DefIndex) -> bool {
       e = tn_get(idx.ref_end, i, -1);
       step_ok = s >= prev_end && e > s;
       ok' = ok && step_ok;
-      prev_end' = if step_ok then e else prev_end;
+      if step_ok {
+        prev_end' = e;
+      };
     }.ok
   }
 }
@@ -163,7 +165,7 @@ lsp_handle_definition_sealed(s: SealedDefIndex, req_file: int, pos: int) -> DefL
       dl = tn_get(idx.def_line, i, -1);
       dc = tn_get(idx.def_col, i, -1);
       dk = tn_get(idx.def_kind, i, 0);
-      if df < 0 || dl < 0 || dc < 0 || dk < def_kind_local() || dk > def_kind_import() {
+      if df < 0 || dl < 0 || dc < 0 || !(dk is int[1..=4]) {
         DefLocation(
           ok: false,
           err: tn_err_unresolved_sym(),
@@ -233,20 +235,21 @@ lsp_encode_semantic_tokens(
       len = tn_get(lens, i, 0);
       kd = tn_get(kinds, i, -1);
       md = tn_get(mods, i, -1);
-      bad_fields = ln < 0 || cl < 0 || len <= 0 || kd < 0 || kd > 11 || md < 0 || md > 63;
+      bad_fields = ln < 0 || cl < 0 || len <= 0 || !(kd is int[0..=11]) || !(md is int[0..=63]);
       bad_order = has_prev && (ln < prev_line || ln == prev_line && cl < prev_col + prev_len);
       next_err = if err != 0 { err } else if bad_fields { tn_err_bad_input() } else if bad_order {
         tn_err_invalid_tok_order()
       } else { tn_ok() };
-      dline = if has_prev then ln - prev_line else ln;
-      dstart = if has_prev && dline == 0 then cl - prev_col else cl;
-      out1 = if next_err == 0 then out.push(dline).push(dstart).push(len).push(kd).push(md) else out;
       err' = next_err;
-      has_prev' = if next_err == 0 then true else has_prev;
-      prev_line' = if next_err == 0 then ln else prev_line;
-      prev_col' = if next_err == 0 then cl else prev_col;
-      prev_len' = if next_err == 0 then len else prev_len;
-      out' = out1;
+      if next_err == 0 {
+        dline = if has_prev then ln - prev_line else ln;
+        dstart = if has_prev && dline == 0 then cl - prev_col else cl;
+        out' = out.push(dline).push(dstart).push(len).push(kd).push(md);
+        has_prev' = true;
+        prev_line' = ln;
+        prev_col' = cl;
+        prev_len' = len;
+      };
     };
     if st.err != 0 then SemTokensResult(
       ok: false,
@@ -273,7 +276,7 @@ lsp_verify_semantic_token_stream(data: Vec(int)) -> bool = if data.len mod 5 != 
     kd = tn_get(data, base + 3, -1);
     md = tn_get(data, base + 4, -1);
     overlap = has_prev && dl == 0 && ds < prev_len;
-    step_ok = dl >= 0 && ds >= 0 && ln > 0 && kd >= 0 && kd <= 11 && md >= 0 && md <= 63 && !overlap;
+    step_ok = dl >= 0 && ds >= 0 && ln > 0 && kd is int[0..=11] && md is int[0..=63] && !overlap;
     ok' = ok && step_ok;
     has_prev' = true;
     prev_len' = ln;

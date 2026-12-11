@@ -55,6 +55,13 @@ local push_le32(buf: [int], v: int) -> [int] = buf
 /// Appends little-endian 64-bit integer [v] to [buf], preventing 32-bit truncation aliasing.
 local push_le64(buf: [int], v: int) -> [int] = push_le32(push_le32(buf, v), shr(v, 32));
 
+/// Appends length-prefixed byte slice [xs] onto [buf] in place (`RC=1`) without array `.concat()`.
+local push_len_bytes(buf: [int], xs: [int]) -> [int] = loop i {
+  initial .acc = push_le32(buf, xs.len);
+  while i < xs.len;
+  acc' = acc.push(byte_at(xs, i));
+}.acc;
+
 /// Computes canonical length-prefixed BLAKE3-256 publication seal for a contract-scoped `zed.proof` entry.
 compute_contract_seal(
   pkg_id_hash: [int],
@@ -66,11 +73,11 @@ compute_contract_seal(
   grade: int,
 ) -> [int] {
   p0 = push_le32(push_le64([90, 80, 67, 49], kernel_version), grade);
-  p1 = push_le32(p0, pkg_id_hash.len).concat(pkg_id_hash);
-  p2 = push_le32(p1, interface_sig_digest.len).concat(interface_sig_digest);
-  p3 = push_le32(p2, decides_digest.len).concat(decides_digest);
-  p4 = push_le32(p3, obligation_digest.len).concat(obligation_digest);
-  blake3_bytes(push_le32(p4, witness_digest.len).concat(witness_digest))
+  p1 = push_len_bytes(p0, pkg_id_hash);
+  p2 = push_len_bytes(p1, interface_sig_digest);
+  p3 = push_len_bytes(p2, decides_digest);
+  p4 = push_len_bytes(p3, obligation_digest);
+  blake3_bytes(push_len_bytes(p4, witness_digest))
 }
 
 /// Publishes a sealed contract-scoped `zed.proof` proof artifact for a provider package.
@@ -127,10 +134,9 @@ verify_caller_against_contract(
     || !all_valid_bytes(pub_cert.publication_seal)
     || !ct_bytes_eq(seal, pub_cert.publication_seal) {
     #declined(#contractSealMismatch)
-  } else if pub_cert.grade < 2 || pub_cert.grade > 3 {
+  } else if !(pub_cert.grade is int[2..=3]) {
     #declined(#contractGradeTooLow)
-  } else if pub_cert.kernel_version < 1
-    || pub_cert.kernel_version > 0x7FFF_FFFF
+  } else if !(pub_cert.kernel_version is int[1..=2147483647])
     || pub_cert.kernel_version != query.kernel_version {
     #declined(#contractKernelMismatch)
   } else if pub_cert.interface_sig_digest.len == 0

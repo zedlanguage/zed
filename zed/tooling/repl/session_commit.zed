@@ -113,9 +113,7 @@ local rs_recompute_topo(s1: RsessState, order: Vec(int)) -> RsessState
       }
     } else { cur };
   };
-  if rec.err == 1 { #unboundSymbol } else if rec.err == 2 { #typeError } else if rec.err == 3 {
-    #divByZero
-  } else { rec.cur }
+  match rec.err { 1 -> #unboundSymbol, 2 -> #typeError, 3 -> #divByZero, _ -> rec.cur }
 }
 
 local rs_collect_and_recompute_cone(s: RsessState, root_sym: int) -> RsessState
@@ -252,7 +250,7 @@ rsess_commit_cell(
   | #typeError
   | #divByZero
   | #cyclicDependency {
-  if req_caps < 0 || req_caps > 255 || granted_caps < 0 || granted_caps > 255 {
+  if !(req_caps is int[0..=255]) || !(granted_caps is int[0..=255]) {
     #invalidCapability
   } else if !rs_cap_subset(req_caps, granted_caps) { #permissionDenied } else if sym_id < -1
     || sym_id >= s.sym_cap { #invalidSymbol } else {
@@ -274,12 +272,13 @@ rsess_commit_cell(
       )
     } else {
       ev = rs_eval_pure(s, op, rhs, dep0, dep1, ty_hint);
-      if ev.err == 1 { #unboundSymbol } else if ev.err == 2 { #typeError } else if ev.err == 3 {
-        #divByZero
-      } else {
-        rs_append_and_commit(
+      match ev.err {
+        1 -> #unboundSymbol,
+        2 -> #typeError,
+        3 -> #divByZero,
+        _ -> rs_append_and_commit(
           RsAppendIn(s:, sym_id:, alpha_hash:, op:, rhs:, dep0:, dep1:, ty_hint:, ckey:, prev_cid:, ev:),
-        )
+        ),
       }
     }
   }

@@ -70,37 +70,11 @@ rpc_mix(a: int, b: int) -> int {
 }
 
 // --- 1. Pure-Zed RFC-8259 JSON String & Number Formatting ---
-rpc_digit(d: int) -> Utf8String = match d {
-  0 -> "0",
-  1 -> "1",
-  2 -> "2",
-  3 -> "3",
-  4 -> "4",
-  5 -> "5",
-  6 -> "6",
-  7 -> "7",
-  8 -> "8",
-  _ -> "9",
-};
+rpc_digit(d: int) -> Utf8String = if d is int[0..=9] then from_codepoint(48 + d) else "9";
 
-rpc_hex_nibble(n: int) -> Utf8String = match n {
-  0 -> "0",
-  1 -> "1",
-  2 -> "2",
-  3 -> "3",
-  4 -> "4",
-  5 -> "5",
-  6 -> "6",
-  7 -> "7",
-  8 -> "8",
-  9 -> "9",
-  10 -> "a",
-  11 -> "b",
-  12 -> "c",
-  13 -> "d",
-  14 -> "e",
-  _ -> "f",
-};
+rpc_hex_nibble(n: int) -> Utf8String = if n is int[0..=15] then from_codepoint(
+  if n < 10 then 48 + n else 87 + n,
+) else "f";
 
 rpc_nat_str(n: int, acc: Utf8String) -> Utf8String = if n < 10 then rpc_digit(n) ++ acc else rpc_nat_str(
   n div 10,
@@ -122,7 +96,7 @@ rpc_hex8(v: int) -> Utf8String {
   lp.out
 }
 
-rpc_ascii_byte(b: int) -> Utf8String = if b >= 32 && b <= 126 && b != 34 && b != 92 then from_codepoint(
+rpc_ascii_byte(b: int) -> Utf8String = if b is int[32..=33, 35..=91, 93..=126] then from_codepoint(
   b,
 ) else "?";
 
@@ -140,30 +114,26 @@ local rpc_escape_cp(cp: int) -> Utf8String = if cp <= 65535 { rpc_hex4(cp) } els
 local rpc_utf8_at(bs: Bytes, i: int) -> (int, int) {
   n = bs.len;
   b0 = bs.get(i) else #outOfBounds -> 0;
-  if b0 < 128 { (b0, 1) } else if b0 >= 194 && b0 <= 223 && i + 1 < n {
+  if b0 < 128 { (b0, 1) } else if b0 is int[194..=223] && i + 1 < n {
     b1 = bs.get(i + 1) else #outOfBounds -> 0;
-    if b1 >= 128 && b1 <= 191 then ((b0 - 192) * 64 + (b1 - 128), 2) else (65533, 1)
-  } else if b0 >= 224 && b0 <= 239 && i + 2 < n {
+    if b1 is int[128..=191] then ((b0 - 192) * 64 + (b1 - 128), 2) else (65533, 1)
+  } else if b0 is int[224..=239] && i + 2 < n {
     b1 = bs.get(i + 1) else #outOfBounds -> 0;
     b2 = bs.get(i + 2) else #outOfBounds -> 0;
     cp = (b0 - 224) * 4096 + (b1 - 128) * 64 + (b2 - 128);
-    if b1 >= 128 && b1 <= 191 && b2 >= 128 && b2 <= 191 && cp >= 2048 && !(cp >= 55296 && cp <= 57343) then (
+    if b1 is int[128..=191] && b2 is int[128..=191] && cp >= 2048 && !(cp is int[55296..=57343]) then (
       cp,
       3,
     ) else (65533, 1)
-  } else if b0 >= 240 && b0 <= 244 && i + 3 < n {
+  } else if b0 is int[240..=244] && i + 3 < n {
     b1 = bs.get(i + 1) else #outOfBounds -> 0;
     b2 = bs.get(i + 2) else #outOfBounds -> 0;
     b3 = bs.get(i + 3) else #outOfBounds -> 0;
     cp = (b0 - 240) * 262144 + (b1 - 128) * 4096 + (b2 - 128) * 64 + (b3 - 128);
-    if b1 >= 128
-      && b1 <= 191
-      && b2 >= 128
-      && b2 <= 191
-      && b3 >= 128
-      && b3 <= 191
-      && cp >= 65536
-      && cp <= 1114111 then (cp, 4) else (65533, 1)
+    if b1 is int[128..=191]
+      && b2 is int[128..=191]
+      && b3 is int[128..=191]
+      && cp is int[65536..=1114111] then (cp, 4) else (65533, 1)
   } else { (65533, 1) }
 }
 
@@ -176,10 +146,16 @@ rpc_escape_json_bytes(bs: Bytes) -> Utf8String {
     while i < bs.len;
     dec = rpc_utf8_at(bs, i);
     cp = dec[0];
-    seg = if cp == 34 { "\\\"" } else if cp == 92 { "\\\\" } else if cp == 8 { "\\b" } else if cp == 12 {
-      "\\f"
-    } else if cp == 10 { "\\n" } else if cp == 13 { "\\r" } else if cp == 9 { "\\t" } else if cp < 32
-      || cp >= 127 { rpc_escape_cp(cp) } else { rpc_ascii_byte(cp) };
+    seg = match cp {
+      34 -> "\\\"",
+      92 -> "\\\\",
+      8 -> "\\b",
+      12 -> "\\f",
+      10 -> "\\n",
+      13 -> "\\r",
+      9 -> "\\t",
+      _ -> if cp < 32 || cp >= 127 then rpc_escape_cp(cp) else rpc_ascii_byte(cp),
+    };
     out' = out ++ seg;
     i' = i + dec[1];
   };
@@ -289,8 +265,11 @@ merge_run(src: [EditSpan], l: int, m: int, r: int, acc: [EditSpan]) -> [EditSpan
     initial .out = acc;
     take_left = i < m && (j >= r || edit_less(edit_at(src, i), edit_at(src, j)));
     out' = out.push(if take_left then edit_at(src, i) else edit_at(src, j));
-    i' = if take_left then i + 1 else i;
-    j' = if take_left then j else j + 1;
+    if take_left {
+      i' = i + 1;
+    } else {
+      j' = j + 1;
+    };
   };
   lp.out
 }

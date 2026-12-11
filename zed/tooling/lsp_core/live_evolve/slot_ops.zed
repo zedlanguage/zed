@@ -106,7 +106,9 @@ le_drain_retired_epochs(
     while i < re.len;
     initial .out: [int] = [];
     ep_v = ler_get(re, i, 0);
-    out' = if eff_min > 0 && ep_v >= eff_min then out.push(ep_v) else out;
+    if eff_min > 0 && ep_v >= eff_min {
+      out' = out.push(ep_v);
+    };
   }.out;
   sess with { ep = e with { retired_code_pages = kept.len, retired_epochs = kept } }
 };

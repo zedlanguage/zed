@@ -65,7 +65,9 @@ local ler_check_frames(snap: LiveStackSnapshot, n_slots: int) -> bool = loop k {
   ut = ler_get(snap.frame_uncommitted_txn, k, -1);
   cur = ler_get(snap.frame_port_log_cursor, k, -1);
   ok' = ok && sl >= 0 && sl < n_slots && rc >= 0 && mc >= 0 && ew >= 0 && ut >= 0 && cur >= prev_cur;
-  prev_cur' = if cur >= prev_cur then cur else prev_cur;
+  if cur >= prev_cur {
+    prev_cur' = cur;
+  };
 }.ok;
 
 /// Validates all 15 per-frame arrays, bounds, monotonic port-log cursors, and checkpoint depth.
@@ -143,7 +145,9 @@ local ler_find_k_star(
     || ler_get(slot_tombstoned, sl, 0) != 0
     || ler_get(snap.frame_schema_compat, k, 0) != 0
     || ler_get(snap.frame_has_stale_closure, k, 0) != 0;
-  found' = if found < 0 && ov then k else found;
+  if found < 0 && ov {
+    found' = k;
+  };
 }.found;
 
 local ler_frame_osr_ok(snap: LiveStackSnapshot, k: int, tomb: bool) -> bool = !tomb

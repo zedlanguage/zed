@@ -30,7 +30,13 @@ ts_verify_repl_deep() -> bool {
       (ok3, s3, v3, hit3) = ts_repl_step(s2, 1, 1002, rsess_op_add_const(), 5, 0);
       denied = match rsess_commit_cell(s3, 2, 1003, rsess_op_const(), 1, -1, -1, rsess_ty_int(), 64, 2) {
         #permissionDenied -> true,
-        _ -> false,
+        #invalidCapability -> false,
+        #invalidSymbol -> false,
+        #unboundSymbol -> false,
+        #typeError -> false,
+        #divByZero -> false,
+        #cyclicDependency -> false,
+        r -> r.val < -999999999 && false,
       };
       undone = match rsess_undo(s3) {
         #emptyHistory -> false,

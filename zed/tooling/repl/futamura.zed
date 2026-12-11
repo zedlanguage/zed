@@ -91,24 +91,20 @@ struct FutamuraRedefOut {
   clean_preserved: int,
 }
 
-rfut_cap_subset(req: int, granted: int) -> bool = req >= 0
-  && req <= 1023
-  && granted >= 0
-  && granted <= 1023
+rfut_cap_subset(req: int, granted: int) -> bool = req is int[0..=1023]
+  && granted is int[0..=1023]
   && bitAnd(req, granted) == req;
 
 /// Computes the profile-scaled adaptive JIT promotion call threshold from execution costs.
 rfut_jit_threshold(profile: int, codegen_cost: int, interp_cost: int, native_cost: int) -> int
   | #invalidConfig {
-  if profile < 0 || profile > 3 || codegen_cost <= 0 || native_cost < 0 || interp_cost <= native_cost {
+  if !(profile is int[0..=3]) || codegen_cost <= 0 || native_cost < 0 || interp_cost <= native_cost {
     #invalidConfig
   } else {
     delta = interp_cost - native_cost;
     base = (codegen_cost + delta - 1) div delta else #divByZero -> 1;
-    raw = if profile == 0 { base * 4 } else if profile == 1 { base } else if profile == 2 {
-      (base + 3) div 4
-    } else { (base + 1) div 2 };
-    if raw < 1 then 1 else raw
+    raw = match profile { 0 -> base * 4, 1 -> base, 2 -> (base + 3) div 4, 3 -> (base + 1) div 2 };
+    max(raw, 1)
   }
 }
 
@@ -257,14 +253,10 @@ rf_undo_slot_bindings(
 /// Allocates a chunked 32-slot-per-leaf `FutamuraSession` (`max_slots in 1..=4096`).
 rfut_session_new(max_slots: int, profile: int, mode: int, granted_caps: int) -> FutamuraSession
   | #invalidConfig {
-  if max_slots <= 0
-    || max_slots > 4096
-    || profile < 0
-    || profile > 3
-    || mode < 0
-    || mode > 2
-    || granted_caps < 0
-    || granted_caps > 1023 { #invalidConfig } else {
+  if !(max_slots is int[1..=4096])
+    || !(profile is int[0..=3])
+    || !(mode is int[0..=2])
+    || !(granted_caps is int[0..=1023]) { #invalidConfig } else {
     nc = (max_slots + 31) div 32;
     zs = rf_empty_slot();
     e: Vec(int) = [];
@@ -296,7 +288,7 @@ rfut_session_new(max_slots: int, profile: int, mode: int, granted_caps: int) -> 
 }
 
 rfut_set_mode(s: FutamuraSession, mode: int) -> FutamuraSession | #invalidMode | #capDenied {
-  if mode < 0 || mode > 2 { #invalidMode } else if mode == 2 && !rfut_cap_subset(768, s.granted_caps) {
+  if !(mode is int[0..=2]) { #invalidMode } else if mode == 2 && !rfut_cap_subset(768, s.granted_caps) {
     #capDenied
   } else { s with { exec_mode = mode } }
 }
@@ -394,7 +386,8 @@ rfut_define_zir(s: FutamuraSession, slot_id: int, m: FzirModule) -> FutamuraSess
     match fzir_verify_module(m, s.granted_caps) {
       #invalidZir -> #invalidZir,
       #capDenied -> #capDenied,
-      _ -> match rfut_jit_threshold(s.profile, s.codegen_cost, s.interp_cost, s.native_cost) {
+      false -> #invalidZir,
+      true -> match rfut_jit_threshold(s.profile, s.codegen_cost, s.interp_cost, s.native_cost) {
         #invalidConfig -> #invalidConfig,
         th -> rf_commit_define(s, slot_id, m.alpha_hash, m.sig_hash, 1, 0, m.required_caps, th, m),
       },

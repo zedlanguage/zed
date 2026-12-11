@@ -39,7 +39,9 @@ local lev_validate_stack(snap: LevStackSnap, n_slots: int) -> bool {
         && levr_get(snap.frame_uncommitted_txn, k, -1) >= 0
         && levr_get(snap.frame_ext_write_count, k, -1) >= 0
         && cur >= prev_cur;
-      prev_cur' = if cur >= prev_cur then cur else prev_cur;
+      if cur >= prev_cur {
+        prev_cur' = cur;
+      };
     }.ok
   }
 }
@@ -198,7 +200,9 @@ lev_decide_stack_recovery(
         || levr_get(slot_tombstoned, sl, 0) != 0
         || levr_get(snap.frame_schema_compat, k, 0) != 0
         || levr_get(snap.frame_stale_closure, k, 0) != 0;
-      found' = if found < 0 && ov then k else found;
+      if found < 0 && ov {
+        found' = k;
+      };
     }.found;
     if k_star < 0 then lev_stack_static(
       true,
@@ -212,22 +216,11 @@ lev_decide_stack_recovery(
 }
 
 // --- Strict RFC-8259 JSON Report Emitter (`"schema":"zed.live_evolve.verify.v1"`) ---
-local lev_digit(d: int) -> Utf8String = match d {
-  0 -> "0",
-  1 -> "1",
-  2 -> "2",
-  3 -> "3",
-  4 -> "4",
-  5 -> "5",
-  6 -> "6",
-  7 -> "7",
-  8 -> "8",
-  _ -> "9",
-};
+local lev_digit(d: int[0..=9]) -> Utf8String = from_codepoint(48 + d);
 
-local lev_nat_str(n: int) -> Utf8String = if n == 0 { "0" } else {
+local lev_nat_str(n: int[0..]) -> Utf8String = if n == 0 { "0" } else {
   loop {
-    initial .rem = n;
+    initial .rem: int[0..] = n;
     initial .acc = "";
     while rem > 0;
     acc' = lev_digit(rem mod 10) ++ acc;
@@ -236,23 +229,27 @@ local lev_nat_str(n: int) -> Utf8String = if n == 0 { "0" } else {
 };
 
 lev_int_str(n: int) -> Utf8String = if n == -9223372036854775807 - 1 { "-9223372036854775808" } else if n
-  < 0 { "-" ++ lev_nat_str(-n) } else { lev_nat_str(n) };
+  < 0 { "-" ++ lev_nat_str(abs(n)) } else { lev_nat_str(abs(n)) };
 
 lev_bool_str(b: bool) -> Utf8String = if b then "true" else "false";
 
-lev_checkpoint_name(cp: int) -> Utf8String = if cp == lev_cp_alpha_cutoff() { "AlphaCutoff" } else if cp
-  == lev_cp_body_cutoff() { "BodyOnlyCutoff" } else if cp == lev_cp_iface_cone() {
-  "InterfaceDirtyCone"
-} else if cp == lev_cp_add_fn() { "LiveAddFn" } else if cp == lev_cp_remove_fn() { "LiveRemoveFn" } else {
-  "None"
+lev_checkpoint_name(cp: int) -> Utf8String = match cp {
+  1 -> "AlphaCutoff",
+  2 -> "BodyOnlyCutoff",
+  3 -> "InterfaceDirtyCone",
+  4 -> "LiveAddFn",
+  5 -> "LiveRemoveFn",
+  _ -> "None",
 };
 
-lev_recovery_name(rt: int) -> Utf8String = if rt == lev_rec_tier0() { "Tier0ZeroRewind" } else if rt
-  == lev_rec_tier1_osr() { "Tier1StructuralOsr" } else if rt == lev_rec_tier2_rewind() {
-  "Tier2PureRewindReplay"
-} else if rt == lev_rec_tier3_defer() { "Tier3DeferToBoundary" } else if rt == lev_rec_tier3_checkpoint() {
-  "Tier3WaveCheckpoint"
-} else { "Unknown" };
+lev_recovery_name(rt: int) -> Utf8String = match rt {
+  0 -> "Tier0ZeroRewind",
+  1 -> "Tier1StructuralOsr",
+  2 -> "Tier2PureRewindReplay",
+  3 -> "Tier3DeferToBoundary",
+  4 -> "Tier3WaveCheckpoint",
+  _ -> "Unknown",
+};
 
 /// Emits the canonical RFC-8259 `"schema":"zed.live_evolve.verify.v1"` verification report.
 lev_format_verify_report_json(

@@ -14,7 +14,8 @@ local fz_lower_body(inp: FzLowerIn) -> FzirWxPage | #invalidZir | #capDenied {
     match fzir_verify_module(m, inp.granted_caps) {
       #invalidZir -> #invalidZir,
       #capDenied -> #capDenied,
-      _ -> {
+      false -> #invalidZir,
+      true -> {
         empty: Vec(int) = [];
         nops = loop i {
           while i < m.ops.len;
@@ -272,6 +273,10 @@ fzir_self_check() -> int {
     #parityMismatch -> 0,
     v -> if v.agreed && v.val == 42 then 1 else 0,
   };
-  ok_d = match fzir_lower_to_wx_page(m, 1, 0, 1, 1, fzir_cap_eval()) { #capDenied -> 1, _ -> 0 };
+  ok_d = match fzir_lower_to_wx_page(m, 1, 0, 1, 1, fzir_cap_eval()) {
+    #capDenied -> 1,
+    #invalidZir -> 0,
+    p -> if p.page_id < 0 then 0 else 0,
+  };
   if ok_p == 1 && ok_d == 1 then 42 else 0
 }

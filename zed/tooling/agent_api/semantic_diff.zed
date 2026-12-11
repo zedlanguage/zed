@@ -109,7 +109,8 @@ sdiff_alpha_unit_digest(nodes: [AlphaIrNode], root_id: int, param_count: int) ->
 };
 
 /// O(1) zero-allocation early-cutoff probe checking if `slot` kept identical ID, sig, and body.
-sdiff_alpha_unchanged_fast(old_snap: UnitSnapshot, new_snap: UnitSnapshot, slot: int) -> int = if slot < 0
+sdiff_alpha_unchanged_fast(old_snap: UnitSnapshot, new_snap: UnitSnapshot, slot: int) -> int[-1..=1] = if slot
+  < 0
   || slot >= old_snap.unit_ids.len
   || slot >= new_snap.unit_ids.len { -1 } else if sdiff_get(old_snap.unit_ids, slot, -1)
   == sdiff_get(new_snap.unit_ids, slot, -2)
@@ -238,8 +239,10 @@ sdiff_bfs_expand(g: ImpactGraph, head: int, st: ConeBfsState) -> ConeBfsState = 
     initial .q = st.queue;
     v = sdiff_get(g.rev_dst, s0 + k, -1);
     seen = sdiff_get(ic, v, 0) == 1;
-    ic' = if seen then ic else sdiff_set(ic, v, 1);
-    q' = if seen then q else q.push(v);
+    if !seen {
+      ic' = sdiff_set(ic, v, 1);
+      q' = q.push(v);
+    };
     ind' = sdiff_set(ind, v, sdiff_get(ind, v, 0) + 1);
   };
   sdiff_bfs_expand(g, head + 1, ConeBfsState(in_cone: lp.ic, indeg: lp.ind, queue: lp.q))
@@ -260,8 +263,12 @@ sdiff_kahn_drain(g: ImpactGraph, in_cone: [int], head: int, st: KahnState) -> Ka
     v = sdiff_get(g.rev_dst, s0 + k, -1);
     in_c = sdiff_get(in_cone, v, 0) == 1;
     nxt = sdiff_get(ind, v, 0) - 1;
-    ind' = if in_c then sdiff_set(ind, v, nxt) else ind;
-    q' = if in_c && nxt == 0 then q.push(v) else q;
+    if in_c {
+      ind' = sdiff_set(ind, v, nxt);
+      if nxt == 0 {
+        q' = q.push(v);
+      };
+    };
   };
   sdiff_kahn_drain(g, in_cone, head + 1, KahnState(indeg: lp.ind, queue: lp.q, order: ord2))
 };
@@ -281,8 +288,10 @@ sdiff_compute_impact_worklist(g: ImpactGraph, seeds: [int]) -> ImpactWorklist {
       bad = u < 0 || u >= g.node_count;
       seen = !bad && sdiff_get(ic, u, 0) == 1;
       err' = if err != sdiff_ok() { err } else if bad { sdiff_err_oob_node() } else { sdiff_ok() };
-      ic' = if bad || seen then ic else sdiff_set(ic, u, 1);
-      q' = if bad || seen then q else q.push(u);
+      if !bad && !seen {
+        ic' = sdiff_set(ic, u, 1);
+        q' = q.push(u);
+      };
     };
     if seed_lp.err != sdiff_ok() {
       ImpactWorklist(ok: false, err: seed_lp.err, cone_size: 0, order: empty)
@@ -297,7 +306,9 @@ sdiff_compute_impact_worklist(g: ImpactGraph, seeds: [int]) -> ImpactWorklist {
         while i < cone_size;
         initial .q: [int] = [];
         u = sdiff_get(bfs.queue, i, -1);
-        q' = if sdiff_get(bfs.indeg, u, 0) == 0 then q.push(u) else q;
+        if sdiff_get(bfs.indeg, u, 0) == 0 {
+          q' = q.push(u);
+        };
       };
       kahn = sdiff_kahn_drain(g, bfs.in_cone, 0, KahnState(indeg: bfs.indeg, queue: init_q.q, order: empty));
       if kahn.order.len != cone_size {
@@ -326,7 +337,9 @@ bench_semantic_diff_impact(n: int) -> int {
     nsig' = nsig.push(if i == 0 then 999999 else i * 17 + 3);
     nbody' = nbody.push(if i == 0 then 888888 else i * 31 + 7);
     roff' = roff.push(if has_edge then i + 1 else i);
-    rdst' = if has_edge then rdst.push(i + 1) else rdst;
+    if has_edge {
+      rdst' = rdst.push(i + 1);
+    };
   };
   diff = sdiff_compare_snapshots(
     UnitSnapshot(unit_ids: lp.ids, sig_hashes: lp.osig, body_hashes: lp.obody),

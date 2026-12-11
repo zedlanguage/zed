@@ -2,29 +2,12 @@
 //! RFC-8259 JSON serializer (`zed/bootstrap/stage1/report.zed`, `PortCaps = []`).
 
 /// Maps nibble [n] (`0..=15`) to its lowercase hexadecimal digit string.
-local s1_hex_nibble(n: int) -> Utf8String = match n {
-  0 -> "0",
-  1 -> "1",
-  2 -> "2",
-  3 -> "3",
-  4 -> "4",
-  5 -> "5",
-  6 -> "6",
-  7 -> "7",
-  8 -> "8",
-  9 -> "9",
-  10 -> "a",
-  11 -> "b",
-  12 -> "c",
-  13 -> "d",
-  14 -> "e",
-  _ -> "f",
-};
+local s1_hex_nibble(n: int[0..=15]) -> Utf8String = from_codepoint(if n < 10 then 48 + n else 87 + n);
 
 /// Formats signed 64-bit integer [n] in decimal, handling `INT64_MIN` without signed negation overflow.
 s1_int_to_dec(n: int) -> Utf8String = if n == 0 then "0" else if n
   == -9223372036854775807 - 1 then "-9223372036854775808" else if n < 0 then "-"
-  ++ s1_int_to_dec(-n) else if n < 10 then s1_hex_nibble(n) else s1_int_to_dec(n div 10)
+  ++ s1_int_to_dec(-n) else if n < 10 then s1_hex_nibble(n mod 10) else s1_int_to_dec(n div 10)
   ++ s1_hex_nibble(n mod 10);
 
 /// Strict RFC-8259 JSON string escaper over raw [s] (`\"`, `\\`, `\b`, `\f`, `\n`, `\r`, `\t`, `\u00XX`).
@@ -32,12 +15,18 @@ s1_json_escape_bytes(s: Bytes) -> Utf8String = loop i {
   while i < s.len;
   initial .out = "";
   b = s[i] else #outOfBounds -> 0;
-  seg = if b == 34 then "\\\"" else if b == 92 then "\\\\" else if b == 8 then "\\b" else if b
-    == 12 then "\\f" else if b == 10 then "\\n" else if b == 13 then "\\r" else if b == 9 then "\\t" else if b
-    >= 48
-    && b <= 57 then s1_hex_nibble(b - 48) else if b >= 97 && b <= 102 then s1_hex_nibble(b - 87) else "\\u00"
-    ++ s1_hex_nibble(bitAnd(shr(b, 4), 15))
-    ++ s1_hex_nibble(bitAnd(b, 15));
+  seg = match b {
+    34 -> "\\\"",
+    92 -> "\\\\",
+    8 -> "\\b",
+    12 -> "\\f",
+    10 -> "\\n",
+    13 -> "\\r",
+    9 -> "\\t",
+    _ -> if b is int[48..=57, 97..=102] then from_codepoint(b) else "\\u00"
+      ++ s1_hex_nibble(bitAnd(shr(b, 4), 15))
+      ++ s1_hex_nibble(bitAnd(b, 15)),
+  };
   out' = out ++ seg;
 }.out;
 

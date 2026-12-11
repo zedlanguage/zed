@@ -100,7 +100,7 @@ struct LerRootDelta {
   d_h: int,
 }
 
-local ler_b(b: bool) -> int = if b then 1 else 0;
+local ler_b(b: bool) -> int[0..=1] = if b then 1 else 0;
 
 local ler_root_deltas(
   cur_rc: int,
@@ -412,9 +412,13 @@ ler_verify_table_conservation(tbl: LiveValueTable) -> bool = if !ler_validate_va
     rc = ler_get(tbl.rc_live, i, -1);
     k = ler_get(tbl.val_kind, i, 0);
     ok' = ok && rc >= 0;
-    roots' = if rc > 0 then roots + 1 else roots;
-    objs' = objs + if rc > 0 { rc } else { 0 };
-    hs' = if rc > 0 && k == ler_kind_retained_handle() then hs + 1 else hs;
+    if rc > 0 {
+      roots' = roots + 1;
+      objs' = objs + rc;
+      if k == ler_kind_retained_handle() {
+        hs' = hs + 1;
+      };
+    };
   };
   st.ok
     && st.roots == tbl.live_root_count

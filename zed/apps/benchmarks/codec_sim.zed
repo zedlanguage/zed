@@ -85,57 +85,62 @@ wk_lz_decompress(enc: [int]) -> [int] | #corruptStream {
     initial .err = false;
     while ip < m && !err;
     tag = cs_gi(enc, ip);
-    if tag == 0 {
-      b = cs_gi(enc, ip + 1);
-      if ip + 1 >= m || b < 0 || b > 255 {
+    match tag {
+      0 -> {
+        b = cs_gi(enc, ip + 1);
+        if ip + 1 >= m || !(b is int[0..=255]) {
+          ip' = m;
+          err' = true;
+        } else {
+          ip' = ip + 2;
+          out' = out.push(b);
+        };
+      },
+      1 -> {
+        b = cs_gi(enc, ip + 1);
+        rlen = cs_gi(enc, ip + 2);
+        if ip + 2 >= m || !(b is int[0..=255]) || !(rlen is int[1..=255]) {
+          ip' = m;
+          err' = true;
+        } else {
+          out' = loop k {
+            initial .acc = out;
+            while k < rlen;
+            acc' = acc.push(b);
+          }.acc;
+          ip' = ip + 3;
+        };
+      },
+      2 -> {
+        dist = cs_gi(enc, ip + 1);
+        mlen = cs_gi(enc, ip + 2);
+        if ip + 2 >= m || dist <= 0 || dist > out.len() || !(mlen is int[1..=64]) {
+          ip' = m;
+          err' = true;
+        } else {
+          out' = loop k {
+            initial .acc = out;
+            while k < mlen;
+            acc' = acc.push(cs_gi(acc, acc.len() - dist));
+          }.acc;
+          ip' = ip + 3;
+        };
+      },
+      _ -> {
         ip' = m;
         err' = true;
-      } else {
-        ip' = ip + 2;
-        out' = out.push(b);
-      };
-    } else if tag == 1 {
-      b = cs_gi(enc, ip + 1);
-      rlen = cs_gi(enc, ip + 2);
-      if ip + 2 >= m || b < 0 || b > 255 || rlen <= 0 || rlen > 255 {
-        ip' = m;
-        err' = true;
-      } else {
-        out' = loop k {
-          initial .acc = out;
-          while k < rlen;
-          acc' = acc.push(b);
-        }.acc;
-        ip' = ip + 3;
-      };
-    } else if tag == 2 {
-      dist = cs_gi(enc, ip + 1);
-      mlen = cs_gi(enc, ip + 2);
-      if ip + 2 >= m || dist <= 0 || dist > out.len() || mlen <= 0 || mlen > 64 {
-        ip' = m;
-        err' = true;
-      } else {
-        out' = loop k {
-          initial .acc = out;
-          while k < mlen;
-          acc' = acc.push(cs_gi(acc, acc.len() - dist));
-        }.acc;
-        ip' = ip + 3;
-      };
-    } else {
-      ip' = m;
-      err' = true;
+      },
     };
   };
   if lp.err { #corruptStream } else { lp.out }
 }
 
 /// Returns `1` iff integer byte vectors [a] and [b] have equal lengths and identical entries, else `0`.
-wk_bytes_equal(a: [int], b: [int]) -> int {
+wk_bytes_equal(a: [int], b: [int]) -> int[0..=1] {
   n = a.len();
   if n != b.len() { 0 } else {
     loop i {
-      initial .ok = 1;
+      initial .ok: int[0..=1] = 1;
       while i < n && ok == 1;
       ok' = if cs_gi(a, i) == cs_gi(b, i) then 1 else 0;
     }.ok

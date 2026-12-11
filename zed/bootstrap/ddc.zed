@@ -9,14 +9,13 @@
 local ddc_g(a: [int], i: int) -> int = a[i] else #outOfBounds -> 0;
 
 /// Safe byte lookup returning `0` on `#outOfBounds`.
-local ddc_gb(s: Bytes, i: int) -> int = s[i] else #outOfBounds -> 0;
+local ddc_gb(s: Bytes, i: int) -> int[0..=255] = s[i] else #outOfBounds -> 0;
 
 /// Returns `true` iff [s] is 64 lowercase ASCII hex bytes (`0-9a-f`).
 ddc_is_hex64(s: Bytes) -> bool = if s.len != 64 then false else loop i {
   while i < 64;
   initial .ok = true;
-  b = ddc_gb(s, i);
-  ok' = ok && (b >= 48 && b <= 57 || b >= 97 && b <= 102);
+  ok' = ok && ddc_gb(s, i) is int[48..=57, 97..=102];
 }.ok;
 
 // --- 1. Hermetic Environment & Binary Hygiene Contract ---
@@ -39,12 +38,15 @@ struct DdcHermeticEnv {
 /// Error codes: `0=OK`, `1=PATH not /nonexistent`, `2=env not cleared`, `3=SOURCE_DATE_EPOCH != 0`,
 /// `4=ELF size out of (0, 1_000_000)`, `5=compiler symbols leaked`, `6=host rpaths`, `7=debug bytes`,
 /// `8=unexpected DT_NEEDED library`.
-ddc_verify_hermetic_env(
-  env: DdcHermeticEnv,
-) -> int = if !env.path_is_nonexistent then 1 else if !env.env_cleared then 2 else if env.source_date_epoch
-  != 0 then 3 else if env.elf_bytes <= 0 || env.elf_bytes >= 1000000 then 4 else if env.compiler_sym_leaks
-  != 0 then 5 else if env.host_rpath_count != 0 then 6 else if env.debug_bytes
-  != 0 then 7 else if env.unexpected_dt_needed != 0 then 8 else 0;
+ddc_verify_hermetic_env(env: DdcHermeticEnv) -> int[0..=8] {
+  if !env.path_is_nonexistent { 1 } else if !env.env_cleared { 2 } else if env.source_date_epoch != 0 {
+    3
+  } else if env.elf_bytes <= 0 || env.elf_bytes >= 1000000 { 4 } else if env.compiler_sym_leaks != 0 {
+    5
+  } else if env.host_rpath_count != 0 { 6 } else if env.debug_bytes != 0 {
+    7
+  } else if env.unexpected_dt_needed != 0 { 8 } else { 0 }
+}
 
 // --- 2. Wheeler Diverse Double-Compiling (DDC) & TCB Scope Verifier ---
 
@@ -243,7 +245,7 @@ ddc_build_digest_index(n: int) -> DdcDigestIndex {
 /// Pure `O(1)` zero-allocation 256-bit Path-A ([pa]) vs Path-B ([pb]) Stage-2 digest comparison at [idx].
 ///
 /// Returns `0` on exact match, `1` on Trusting-Trust divergence, `-1` on OOB/invalid index.
-ddc_o1_compare_stage2_digests(pa: DdcDigestIndex, pb: DdcDigestIndex, idx: int) -> int = if idx < 0
+ddc_o1_compare_stage2_digests(pa: DdcDigestIndex, pb: DdcDigestIndex, idx: int) -> int[-1..=1] = if idx < 0
   || idx >= pa.count
   || idx >= pb.count
   || pa.count != pb.count then -1 else if ddc_g(pa.w0, idx) == ddc_g(pb.w0, idx)
@@ -255,24 +257,7 @@ ddc_o1_compare_stage2_digests(pa: DdcDigestIndex, pb: DdcDigestIndex, idx: int) 
 // --- 5. Strict RFC-8259 `zed.tcb.ddc.v1` Structured Scope/Premises JSON Serializer ---
 
 /// Maps nibble [n] (`0..=15`) to its lowercase hexadecimal digit string.
-local ddc_hex_nibble(n: int) -> Utf8String = match n {
-  0 -> "0",
-  1 -> "1",
-  2 -> "2",
-  3 -> "3",
-  4 -> "4",
-  5 -> "5",
-  6 -> "6",
-  7 -> "7",
-  8 -> "8",
-  9 -> "9",
-  10 -> "a",
-  11 -> "b",
-  12 -> "c",
-  13 -> "d",
-  14 -> "e",
-  _ -> "f",
-};
+local ddc_hex_nibble(n: int[0..=15]) -> Utf8String = from_codepoint(if n < 10 then 48 + n else 87 + n);
 
 /// Formats signed 64-bit integer [n] in decimal, handling `INT64_MIN` without signed negation overflow.
 ddc_int_to_dec(n: int) -> Utf8String = if n == 0 { "0" } else if n == -9223372036854775807 - 1 {
@@ -297,12 +282,18 @@ ddc_json_escape_bytes(s: Bytes) -> Utf8String = loop i {
   while i < s.len;
   initial .out = "";
   b = ddc_gb(s, i);
-  seg = if b == 34 then "\\\"" else if b == 92 then "\\\\" else if b == 8 then "\\b" else if b
-    == 12 then "\\f" else if b == 10 then "\\n" else if b == 13 then "\\r" else if b == 9 then "\\t" else if b
-    >= 48
-    && b <= 57 then ddc_hex_nibble(b - 48) else if b >= 97 && b <= 102 then ddc_hex_nibble(
-    b - 87,
-  ) else "\\u00" ++ ddc_hex_nibble(bitAnd(shr(b, 4), 15)) ++ ddc_hex_nibble(bitAnd(b, 15));
+  seg = match b {
+    34 -> "\\\"",
+    92 -> "\\\\",
+    8 -> "\\b",
+    12 -> "\\f",
+    10 -> "\\n",
+    13 -> "\\r",
+    9 -> "\\t",
+    _ -> if b is int[48..=57, 97..=102] then from_codepoint(b) else "\\u00"
+      ++ ddc_hex_nibble(bitAnd(shr(b, 4), 15))
+      ++ ddc_hex_nibble(bitAnd(b, 15)),
+  };
   out' = out ++ seg;
 }.out;
 

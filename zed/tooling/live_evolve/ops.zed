@@ -1,6 +1,6 @@
-//! Coordinator builder, QSBR epoch reclamation, and dynamic slot operations (`lev_build_coord`,
-//! `lev_add_fn`, `lev_invoke_slot`, `lev_remove_fn`, `zed/tooling/live_evolve/ops.zed`, `PortCaps = []`).
-//! Composed with `zed/tooling/live_evolve.zed` and `zed/tooling/live_evolve/recovery.zed`.
+//! Coordinator builder, QSBR epoch reclamation, and dynamic slot operations (`lev_build_coord`, `lev_add_fn`,
+//! `lev_invoke_slot`, `lev_remove_fn`, `zed/tooling/live_evolve/ops.zed`, `PortCaps = []`). Composed with
+//! `zed/tooling/live_evolve.zed` and `zed/tooling/live_evolve/recovery.zed`.
 
 local lev_build_slots(n: int, thr: int) = loop i {
   while i < n;
@@ -24,7 +24,9 @@ local lev_build_slots(n: int, thr: int) = loop i {
   thrs' = thrs.push(thr);
   mul' = mul.push(2 + rem);
   add' = add.push(i + 1);
-  cids' = if has_c then cids.push(i + 1) else cids;
+  if has_c {
+    cids' = cids.push(i + 1);
+  };
   coff' = coff.push(if has_c then cids.len + 1 else cids.len);
   rids' = rids.push(i).push(i + n);
   roff' = roff.push(rids.len + 2);
@@ -124,7 +126,9 @@ lev_drain_epochs(c: LevCoord, min_active_epoch: int) -> LevCoord = if !lev_valid
     while i < c.retired_epochs.len;
     initial .out: [int] = [];
     ep = lev_get(c.retired_epochs, i, 0);
-    out' = if ep >= eff_min then out.push(ep) else out;
+    if ep >= eff_min {
+      out' = out.push(ep);
+    };
   }.out;
   c with {
     retired_epochs = kept,
@@ -252,13 +256,13 @@ lev_remove_fn(c: LevCoord, slot_id: int, snap: LevStackSnap) -> LevPatchOut = if
       initial .rc_freed = 0;
       rid = lev_get(c.root_ids, lo + off, -1);
       hit = rid >= 0 && rid < c.root_count && lev_get(ra, rid, 0) == 1;
-      cur_rc = if hit then lev_get(rrc, rid, 0) else 0;
-      rrc' = if hit then lev_set(rrc, rid, 0) else rrc;
-      ra' = if hit then lev_set(ra, rid, 0) else ra;
-      dropped' = dropped + if hit { 1 } else { 0 };
-      is_h = hit && lev_get(c.root_kind, rid, 0) == 2;
-      h_rel' = h_rel + if is_h { 1 } else { 0 };
-      rc_freed' = rc_freed + cur_rc;
+      if hit {
+        rrc' = lev_set(rrc, rid, 0);
+        ra' = lev_set(ra, rid, 0);
+        dropped' = dropped + 1;
+        h_rel' = h_rel + (if lev_get(c.root_kind, rid, 0) == 2 then 1 else 0);
+        rc_freed' = rc_freed + lev_get(rrc, rid, 0);
+      };
     };
     ret1 = if had_nat then c.retired_epochs.push(c.live_epoch) else c.retired_epochs;
     pins1 = c.pinned_epoch_refs + st.deferred_epochs;

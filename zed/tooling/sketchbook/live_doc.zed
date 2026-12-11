@@ -47,18 +47,7 @@ ldoc_mix(a: int, b: int) -> int {
   abs(bitXor(m, shr(abs(m), 13))) mod 1000000007
 }
 
-ldoc_digit(d: int) -> Utf8String = match d {
-  0 -> "0",
-  1 -> "1",
-  2 -> "2",
-  3 -> "3",
-  4 -> "4",
-  5 -> "5",
-  6 -> "6",
-  7 -> "7",
-  8 -> "8",
-  _ -> "9",
-};
+ldoc_digit(d: int) -> Utf8String = if d is int[0..=9] then from_codepoint(48 + d) else "9";
 
 ldoc_nat_str(n: int, acc: Utf8String) -> Utf8String = if n == 0 { if acc == "" then "0" else acc } else {
   loop {
@@ -83,7 +72,7 @@ ldoc_validate_dims(doc: LiveDoc) -> bool {
       while i < n;
       initial .ok = true;
       k = ldoc_get(doc.block_kinds, i, -1);
-      ok' = ok && k >= 0 && k <= 2;
+      ok' = ok && k is int[0..=2];
     }.ok
   }
 }
@@ -100,8 +89,10 @@ ldoc_compiled_zir_digest(doc: LiveDoc) -> int = if !ldoc_validate_dims(doc) { -1
     is_code = k == ldoc_kind_code();
     cref = ldoc_get(doc.cell_refs, i, -1);
     chash = ldoc_get(doc.content_hashes, i, 0);
-    h' = if is_code then ldoc_mix(ldoc_mix(h, code_ord * 37 + cref + 11), chash) else h;
-    code_ord' = if is_code then code_ord + 1 else code_ord;
+    if is_code {
+      h' = ldoc_mix(ldoc_mix(h, code_ord * 37 + cref + 11), chash);
+      code_ord' = code_ord + 1;
+    };
   };
   lp.h
 };
@@ -135,8 +126,12 @@ ldoc_detect_stale(doc: LiveDoc, live_digests: [int]) -> LiveDocStaleReport = if 
     cached_d = ldoc_get(doc.cached_hashes, i, -2);
     is_stale = is_ev && !bad_ref && cached_d != live_d;
     err' = if err != ldoc_ok() { err } else if bad_ref { ldoc_err_invalid_cell_ref() } else { err };
-    stale' = if is_stale then stale.push(i) else stale;
-    ev_tot' = if is_ev then ev_tot + 1 else ev_tot;
+    if is_stale {
+      stale' = stale.push(i);
+    };
+    if is_ev {
+      ev_tot' = ev_tot + 1;
+    };
   };
   if lp.err != ldoc_ok() {
     LiveDocStaleReport(ok: false, err: lp.err, stale_count: 0, stale_blocks: [], eval_total: lp.ev_tot)
@@ -177,22 +172,21 @@ ldoc_sync_outputs(
     old_d = ldoc_get(chashes, i, -1);
     need = is_ev && !bad_ref && (old_d != live_d || old_v != live_v);
     err' = if err != ldoc_ok() { err } else if bad_ref { ldoc_err_invalid_cell_ref() } else { err };
-    cvals' = if need then ldoc_set(cvals, i, live_v) else cvals;
-    chashes' = if need then ldoc_set(chashes, i, live_d) else chashes;
-    synced' = if need then synced + 1 else synced;
+    if need {
+      cvals' = ldoc_set(cvals, i, live_v);
+      chashes' = ldoc_set(chashes, i, live_d);
+      synced' = synced + 1;
+    };
   };
   if lp.err != ldoc_ok() {
     // Atomic refusal: return original document unmodified.
     LiveDocSyncResult(ok: false, err: lp.err, doc:, synced_count: 0, zir_digest: -1)
   } else {
-    next_doc = LiveDoc(
-      block_kinds: doc.block_kinds,
-      cell_refs: doc.cell_refs,
-      content_hashes: doc.content_hashes,
-      cached_vals: lp.cvals,
-      cached_hashes: lp.chashes,
-      revision: doc.revision + if lp.synced > 0 { 1 } else { 0 },
-    );
+    next_doc = doc with {
+      cached_vals = lp.cvals,
+      cached_hashes = lp.chashes,
+      revision = doc.revision + if lp.synced > 0 { 1 } else { 0 },
+    };
     LiveDocSyncResult(
       ok: true,
       err: ldoc_ok(),
@@ -252,8 +246,11 @@ ldoc_export_snapshot_json(doc: LiveDoc, live_digests: [int], require_fresh: bool
         ++ ldoc_int_str(ch)
         ++ "}";
       out' = out ++ sep ++ row;
-      prose_n' = if k == ldoc_kind_prose() then prose_n + 1 else prose_n;
-      code_n' = if k == ldoc_kind_code() then code_n + 1 else code_n;
+      if k == ldoc_kind_prose() {
+        prose_n' = prose_n + 1;
+      } else if k == ldoc_kind_code() {
+        code_n' = code_n + 1;
+      };
     };
     js = "{\"schema_version\":1,\"format\":\"zmd-snapshot\",\"ok\":true,\"revision\":"
       ++ ldoc_int_str(doc.revision)

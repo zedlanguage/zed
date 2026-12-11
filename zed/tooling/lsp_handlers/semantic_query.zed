@@ -95,25 +95,24 @@ local sq_vfill(n: int, v: int) -> Vec(int) = loop i {
   out' = out.push(v);
 }.out;
 
-local sq_byte(bs: Bytes, i: int) -> int = if i < 0 || i >= bs.len { -1 } else {
+local sq_byte(bs: Bytes, i: int) -> int[-1..=255] = if i < 0 || i >= bs.len { -1 } else {
   bs.get(i) else #outOfBounds -> -1
 };
 
-local sq_is_space(b: int) -> bool = b == 32 || b == 9 || b == 10 || b == 13;
+local sq_is_space(b: int) -> bool = b is int[9..=10, 13, 32];
 
-local sq_is_id_start(b: int) -> bool = b >= 65 && b <= 90 || b >= 97 && b <= 122 || b == 95;
+local sq_is_id_start(b: int) -> bool = b is int[65..=90, 95, 97..=122];
 
-local sq_is_id_char(b: int) -> bool = sq_is_id_start(b) || b >= 48 && b <= 57;
+local sq_is_id_char(b: int) -> bool = b is int[48..=57, 65..=90, 95, 97..=122];
 
 // --- 1. Parameter-Name-Invariant Set-Theoretic Subtyping (`F <: Q`) --- Contravariant in parameters
 // (`Q.arg_i <: F.arg_i`), covariant in return (`F.ret <: Q.ret`) and failure atoms (`F.fail <= Q.fail`),
 // exact physical unit matching, and effect filters.
-local sq_valid_mask(m: int) -> bool = m >= 0 && m <= sq_mask_any();
+local sq_valid_mask(m: int) -> bool = m is int[0..=255];
 
 /// Checks `d <: q`: contravariant arg masks, covariant return/failure masks, exact units, and purity.
 sq_sig_matches_query(d: DeclSig, q: QuerySig) -> bool = if d.arg_count != q.arg_count
-  || d.arg_count < 0
-  || d.arg_count > 2 { false } else if !sq_valid_mask(d.arg0_mask)
+  || !(d.arg_count is int[0..=2]) { false } else if !sq_valid_mask(d.arg0_mask)
   || !sq_valid_mask(d.arg1_mask)
   || !sq_valid_mask(d.ret_mask)
   || !sq_valid_mask(q.arg0_mask)
@@ -147,7 +146,9 @@ sq_search_by_type(decls: Vec(DeclSig), q: QuerySig) -> Vec(int) = loop i {
       is_pure: false,
       writes_ext: true,
     );
-  hits' = if d.decl_id >= 0 && sq_sig_matches_query(d, q) then hits.push(d.decl_id) else hits;
+  if d.decl_id >= 0 && sq_sig_matches_query(d, q) {
+    hits' = hits.push(d.decl_id);
+  };
 }.hits;
 
 // --- 2. Alpha-Normalizing Expression Hasher (Parameter-Name & Whitespace Invariant) ---
@@ -163,7 +164,7 @@ local sq_skip_line_comment(bs: Bytes, pos: int, n: int) -> int = if pos >= n
 local sq_read_id_end(bs: Bytes, pos: int, n: int) -> int = if pos >= n
   || !sq_is_id_char(sq_byte(bs, pos)) then pos else sq_read_id_end(bs, pos + 1, n);
 
-local sq_is_digit(b: int) -> bool = b >= 48 && b <= 57;
+local sq_is_digit(b: int) -> bool = b is int[48..=57];
 
 local sq_read_num_end(bs: Bytes, pos: int, n: int) -> int = if pos >= n
   || !sq_is_digit(sq_byte(bs, pos)) then pos else sq_read_num_end(bs, pos + 1, n);
@@ -256,10 +257,12 @@ sq_build_hash_index(decl_ids: Vec(int), alpha_hashes: Vec(int)) -> AlphaHashInde
     prev_head = if ok_step then sq_vget(s_head, slot, -1) else -1;
     prev_cnt = if ok_step then sq_vget(s_cnt, slot, 0) else 0;
     err' = !ok_step;
-    s_hash' = if ok_step then sq_vset(s_hash, slot, h) else s_hash;
-    s_head' = if ok_step then sq_vset(s_head, slot, i) else s_head;
-    s_cnt' = if ok_step then sq_vset(s_cnt, slot, prev_cnt + 1) else s_cnt;
-    nxt' = if ok_step then sq_vset(nxt, i, prev_head) else nxt;
+    if ok_step {
+      s_hash' = sq_vset(s_hash, slot, h);
+      s_head' = sq_vset(s_head, slot, i);
+      s_cnt' = sq_vset(s_cnt, slot, prev_cnt + 1);
+      nxt' = sq_vset(nxt, i, prev_head);
+    };
   };
   if st.err {
     AlphaHashIndex(
@@ -345,11 +348,11 @@ sq_find_duplicates(decl_ids: Vec(int), alpha_hashes: Vec(int)) -> DupReport {
       initial .g_counts: Vec(int) = [];
       initial .dup_decls = 0;
       cnt = sq_vget(idx.slots_count, s, 0);
-      is_dup = cnt >= 2;
-      h = sq_vget(idx.slots_hash, s, -1);
-      g_hashes' = if is_dup then g_hashes.push(h) else g_hashes;
-      g_counts' = if is_dup then g_counts.push(cnt) else g_counts;
-      dup_decls' = if is_dup then dup_decls + cnt else dup_decls;
+      if cnt >= 2 {
+        g_hashes' = g_hashes.push(sq_vget(idx.slots_hash, s, -1));
+        g_counts' = g_counts.push(cnt);
+        dup_decls' = dup_decls + cnt;
+      };
     };
     DupReport(
       ok: true,

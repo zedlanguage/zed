@@ -168,7 +168,7 @@ local check_one_transfer(idx: int, tc: TransferCert) -> #ok | #err(SelfCertError
       #ivShr -> {
         blo = b.lo;
         bhi = b.hi;
-        if a.lo < 0 || blo < 0 || bhi < 0 || bhi > 62 { #err(#invalidInterval(idx)) } else if !cg_valid(
+        if a.lo < 0 || blo < 0 || !(bhi is int[0..=62]) { #err(#invalidInterval(idx)) } else if !cg_valid(
           tc.out_cg,
         )
           || tc.out_cg.modulus != 1 { #err(#unsoundCongruence(idx)) } else if o.lo > shr(a.lo, bhi)
@@ -194,7 +194,7 @@ verify_interval_congruence_cert(certs: [TransferCert]) -> SelfCheckRes {
   );
   st = loop i {
     initial .err: #ok | #err(SelfCertError) = #ok;
-    while i < certs.len && match err { #ok -> true, _ -> false };
+    while i < certs.len && match err { #ok -> true, #err(_) -> false };
     tc = certs[i] else #outOfBounds -> def_tc;
     chk = check_one_transfer(i, tc);
     if match chk { #ok -> false, #err(_) -> true } {
@@ -278,35 +278,22 @@ verify_perceus_rc_cert(cert: PerceusRcCert) -> SelfCheckRes {
         initial .dups = 0;
         initial .drops = 0;
         initial .err: #ok | #err(SelfCertError) = #ok;
-        while i < cert.ops.len && match err { #ok -> true, _ -> false };
+        while i < cert.ops.len && match err { #ok -> true, #err(_) -> false };
         op = cert.ops[i] else #outOfBounds -> RcOp(kind: #rcDrop, slot: -1);
         next_val = eval_rc_next(op, ns, rc[op.slot] else #outOfBounds -> -1);
         rc' = step_rc_vec(rc, op.slot, next_val);
         if next_val >= 0 {
-          match op.kind {
-            #rcAlloc -> {
-              allocs' = allocs + 1;
-            },
-            #rcDup -> {
-              dups' = dups + 1;
-            },
-            #rcDrop -> {
-              drops' = drops + 1;
-            },
-            #rcReuse -> {
-              allocs' = allocs + 0;
-            },
+          allocs' = allocs + match op.kind { #rcAlloc -> 1, #rcDup -> 0, #rcDrop -> 0, #rcReuse -> 0 };
+          dups' = dups + match op.kind { #rcDup -> 1, #rcAlloc -> 0, #rcDrop -> 0, #rcReuse -> 0 };
+          drops' = drops + match op.kind { #rcDrop -> 1, #rcAlloc -> 0, #rcDup -> 0, #rcReuse -> 0 };
+        } else if next_val != -10 {
+          err' = match next_val {
+            -5 -> #err(#rcMalformed),
+            -1 -> #err(#rcLeakOrMismatch(op.slot)),
+            -2 -> #err(#rcUseAfterFree(i)),
+            -3 -> #err(#rcDoubleFree(i)),
+            _ -> #err(#rcAliasedReuse(i)),
           };
-        } else if next_val == -5 {
-          err' = #err(#rcMalformed);
-        } else if next_val == -1 {
-          err' = #err(#rcLeakOrMismatch(op.slot));
-        } else if next_val == -2 {
-          err' = #err(#rcUseAfterFree(i));
-        } else if next_val == -3 {
-          err' = #err(#rcDoubleFree(i));
-        } else if next_val == -4 {
-          err' = #err(#rcAliasedReuse(i));
         };
       };
       match sim.err {
@@ -397,7 +384,7 @@ verify_cryptosafe_cert(cert: CryptosafeCert) -> SelfCheckRes {
       initial .taint = z;
       initial .wiped = z;
       initial .err: #ok | #err(SelfCertError) = #ok;
-      while i < cert.ops.len && match err { #ok -> true, _ -> false };
+      while i < cert.ops.len && match err { #ok -> true, #err(_) -> false };
       op = cert.ops[i] else #outOfBounds -> CryptoOp(kind: #ctConstPub, dst: -1, a: 0, b: 0, c: 0);
       (nt, nw, st) = step_crypto_op(op, i, nr, taint, wiped);
       taint' = nt;
@@ -423,7 +410,8 @@ main() -> int {
     ),
   ) {
     #ok(3) -> 1,
-    _ -> 0,
+    #ok(_) -> 0,
+    #err(_) -> 0,
   };
   if ok_rc == 1 then 303 else 0
 }

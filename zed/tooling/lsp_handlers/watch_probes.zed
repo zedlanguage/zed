@@ -40,7 +40,7 @@ struct WpParseState { ok: bool, err: int, val: int, pos: int }
 
 struct WpVarLookup { found: bool, val: int }
 
-local wp_byte(bs: Bytes, i: int) -> int = if i < 0 || i >= bs.len { -1 } else {
+local wp_byte(bs: Bytes, i: int) -> int[-1..=255] = if i < 0 || i >= bs.len { -1 } else {
   bs.get(i) else #outOfBounds -> -1
 };
 
@@ -48,13 +48,13 @@ local wp_vget(xs: Vec(int), i: int, dflt: int) -> int = if i < 0 || i >= xs.len 
   xs[i] else #outOfBounds -> dflt
 };
 
-local wp_is_space(b: int) -> bool = b == 32 || b == 9 || b == 13;
+local wp_is_space(b: int) -> bool = b is int[9, 13, 32];
 
-local wp_is_digit(b: int) -> bool = b >= 48 && b <= 57;
+local wp_is_digit(b: int) -> bool = b is int[48..=57];
 
-local wp_is_ident_start(b: int) -> bool = b >= 65 && b <= 90 || b >= 97 && b <= 122 || b == 95;
+local wp_is_ident_start(b: int) -> bool = b is int[65..=90, 95, 97..=122];
 
-local wp_is_ident_char(b: int) -> bool = wp_is_ident_start(b) || wp_is_digit(b);
+local wp_is_ident_char(b: int) -> bool = b is int[48..=57, 65..=90, 95, 97..=122];
 
 local wp_skip_ws(bs: Bytes, pos: int, end: int) -> int = if pos >= end
   || !wp_is_space(wp_byte(bs, pos)) then pos else wp_skip_ws(bs, pos + 1, end);
@@ -260,7 +260,7 @@ local wp_read_ident_end(bs: Bytes, pos: int, end: int) -> int = if pos >= end
 
 local wp_purity_tail(bs: Bytes, pos: int, end: int) -> bool = if pos >= end { true } else {
   b = wp_byte(bs, pos);
-  if b == 64 || b == 33 || b == 46 { false } else if wp_is_ident_start(b) {
+  if b is int[33, 46, 64] { false } else if wp_is_ident_start(b) {
     id_e = wp_read_ident_end(bs, pos, end);
     if wp_is_impure_ident(bs, pos, id_e) then false else wp_purity_tail(bs, id_e, end)
   } else { wp_purity_tail(bs, pos + 1, end) }
@@ -314,7 +314,7 @@ local wp_eval_add_tail(
 ) -> WpParseState = if fuel <= 0 { WpParseState(ok: false, err: wp_err_malformed(), val: 0, pos:) } else {
   p = wp_skip_ws(bs, pos, end);
   b = if p < end then wp_byte(bs, p) else -1;
-  if b == 43 || b == 45 {
+  if b is int[43, 45] {
     rhs = wp_eval_term(bs, p + 1, end, vh, vv, fuel - 1);
     if !rhs.ok { rhs } else {
       next_acc = if b == 43 then acc + rhs.val else acc - rhs.val;

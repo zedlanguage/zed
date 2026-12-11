@@ -49,22 +49,11 @@ sketch_command_name(cid: int) -> Utf8String = match cid {
   _ -> "",
 };
 
-sketch_byte(bs: Bytes, i: int) -> int = if i < 0 || i >= bs.len { -1 } else {
+sketch_byte(bs: Bytes, i: int) -> int[-1..=255] = if i < 0 || i >= bs.len { -1 } else {
   bs.get(i) else #outOfBounds -> -1
 };
 
-sketch_digit(d: int) -> Utf8String = match d {
-  0 -> "0",
-  1 -> "1",
-  2 -> "2",
-  3 -> "3",
-  4 -> "4",
-  5 -> "5",
-  6 -> "6",
-  7 -> "7",
-  8 -> "8",
-  _ -> "9",
-};
+sketch_digit(d: int) -> Utf8String = if d is int[0..=9] then from_codepoint(48 + d) else "9";
 
 sketch_nat_str(n: int, acc: Utf8String) -> Utf8String = if n == 0 { if acc == "" then "0" else acc } else {
   loop {
@@ -84,7 +73,7 @@ sketch_int_str(n: int) -> Utf8String = if n == -9223372036854775807 - 1 { "-9223
 sketch_watch_probe_expr_offset(line: Bytes) -> int {
   lp = loop {
     initial .i = 0;
-    while i < line.len && (sketch_byte(line, i) == 32 || sketch_byte(line, i) == 9);
+    while i < line.len && sketch_byte(line, i) is int[9, 32];
     i' = i + 1;
   };
   p = lp.i;
@@ -94,7 +83,7 @@ sketch_watch_probe_expr_offset(line: Bytes) -> int {
     && sketch_byte(line, p + 2) == 62 {
     trim = loop {
       initial .j = p + 3;
-      while j < line.len && (sketch_byte(line, j) == 32 || sketch_byte(line, j) == 9);
+      while j < line.len && sketch_byte(line, j) is int[9, 32];
       j' = j + 1;
     };
     if trim.j < line.len then trim.j else -1

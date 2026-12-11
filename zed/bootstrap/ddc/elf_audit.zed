@@ -5,7 +5,7 @@
 //! 3. Fail-closed verification of prologues, forbidden opcodes, terminators, and branch bounds
 
 /// Safe byte lookup returning `0` on `#outOfBounds`.
-local ea_gb(b: Bytes, i: int) -> int = b[i] else #outOfBounds -> 0;
+local ea_gb(b: Bytes, i: int) -> int[0..=255] = b[i] else #outOfBounds -> 0;
 
 /// Reads an unsigned 16-bit little-endian integer at byte offset [off] in [b].
 ea_u16(b: Bytes, off: int) -> int = ea_gb(b, off) + shl(ea_gb(b, off + 1), 8);
@@ -20,7 +20,7 @@ ea_u32(b: Bytes, off: int) -> int = ea_gb(b, off)
 ea_u64(b: Bytes, off: int) -> int = ea_u32(b, off) + shl(ea_u32(b, off + 4), 32);
 
 /// Sign-extends unsigned byte [v] (`0..=255`) to signed `i8`.
-local ea_i8(v: int) -> int = if v >= 128 then v - 256 else v;
+local ea_i8(v: int[0..=255]) -> int[-128..=127] = if v >= 128 then v - 256 else v;
 
 /// Reads a signed 32-bit little-endian integer at byte offset [off] in [b].
 local ea_i32(b: Bytes, off: int) -> int {
@@ -188,11 +188,7 @@ struct DdcCodeAuditResult {
 }
 
 /// Returns `true` iff [b] is an x86-64 legacy prefix (segment, `0x66`, `0x67`, `LOCK`, `REP/REPNE`).
-local ea_is_legacy_prefix(b: int) -> bool = b >= 38 && b <= 62 && b mod 8 == 6
-  || b >= 100 && b <= 103
-  || b == 240
-  || b == 242
-  || b == 243;
+local ea_is_legacy_prefix(b: int[0..=255]) -> bool = b is int[38, 46, 54, 62, 100..=103, 240, 242..=243];
 
 /// Computes byte length of x86-64 ModRM (+ optional SIB + disp8/disp32) at [pos] in [code], or `-1`.
 local ea_modrm_len(code: Bytes, pos: int) -> int = if pos >= code.len { -1 } else {
@@ -212,19 +208,12 @@ local ea_modrm_len(code: Bytes, pos: int) -> int = if pos >= code.len { -1 } els
 };
 
 /// Rejects privileged/syscall `0x0F` opcodes (`SYSCALL=05`, `SYSRET=07`, `CR/DR`, `RDMSR/WRMSR`, `RSM`).
-local ea_is_0f_forbidden(op2: int) -> bool = op2 <= 1
-  || op2 >= 5 && op2 <= 9
-  || op2 >= 32 && op2 <= 35
-  || op2 == 48
-  || op2 >= 50 && op2 <= 53
-  || op2 == 170;
+local ea_is_0f_forbidden(op2: int[0..=255]) -> bool = op2 is int[0..=1, 5..=9, 32..=35, 48, 50..=53, 170];
 
 /// Rejects unallocated or 64-bit-invalid `0x0F` opcodes for [op2].
-local ea_is_0f_invalid(op2: int) -> bool = op2 <= 15 && (op2 == 4 || op2 == 10 || op2 == 12 || op2 >= 14)
-  || op2 >= 36 && op2 <= 39
-  || op2 >= 54 && op2 <= 63 && op2 != 56 && op2 != 58
-  || op2 == 166
-  || op2 == 167;
+local ea_is_0f_invalid(
+  op2: int[0..=255],
+) -> bool = op2 is int[4, 10, 12, 14..=15, 36..=39, 54..=55, 57, 59..=63, 166..=167];
 
 /// Decodes two-byte `0x0F` escape opcode at [pos] in [code], returning `(next, kind, branch_rel, bad_op)`.
 local ea_decode_0f(code: Bytes, pos: int) -> (int, int, int, int) = if pos >= code.len {
@@ -233,7 +222,7 @@ local ea_decode_0f(code: Bytes, pos: int) -> (int, int, int, int) = if pos >= co
   op2 = ea_gb(code, pos);
   if ea_is_0f_forbidden(op2) { (pos + 1, 6, 0, 3840 + op2) } else if ea_is_0f_invalid(op2) {
     (-1, 7, 0, 0)
-  } else if op2 == 11 { (pos + 1, 2, 0, 0) } else if op2 >= 128 && op2 <= 143 {
+  } else if op2 == 11 { (pos + 1, 2, 0, 0) } else if op2 is int[128..=143] {
     if pos + 5 > code.len then (-1, 7, 0, 0) else (pos + 5, 3, ea_i32(code, pos + 1), 0)
   } else if op2 == 56 {
     ml = ea_modrm_len(code, pos + 2);
@@ -246,43 +235,36 @@ local ea_decode_0f(code: Bytes, pos: int) -> (int, int, int, int) = if pos >= co
       0,
       0,
     )
-  } else if op2 == 30 || op2 == 31 {
+  } else if op2 is int[30..=31] {
     ml = ea_modrm_len(code, pos + 1);
     if ml < 0 then (-1, 7, 0, 0) else (pos + 1 + ml, 1, 0, 0)
-  } else if op2 == 49
-    || op2 == 119
-    || op2 == 160
-    || op2 == 161
-    || op2 == 162
-    || op2 == 168
-    || op2 == 169
-    || op2 >= 200 && op2 <= 207 { (pos + 1, 0, 0, 0) } else {
+  } else if op2 is int[49, 119, 160..=162, 168..=169, 200..=207] { (pos + 1, 0, 0, 0) } else {
     ml = ea_modrm_len(code, pos + 1);
-    imm = if op2 >= 112 && op2 <= 115
-      || op2 == 164
-      || op2 == 172
-      || op2 == 186
-      || op2 == 194
-      || op2 >= 196 && op2 <= 198 then 1 else 0;
+    imm = if op2 is int[112..=115, 164, 172, 186, 194, 196..=198] then 1 else 0;
     if ml < 0 || pos + 1 + ml + imm > code.len then (-1, 7, 0, 0) else (pos + 1 + ml + imm, 0, 0, 0)
   }
 };
 
 /// Returns immediate operand byte length for ModRM-encoded 1-byte opcode [op] with extension [op_ext].
-local ea_modrm_imm_size(op: int, op_ext: int, rex_w: bool, has_66: bool) -> int = if op == 128
-  || op == 131
-  || op == 192
-  || op == 193
-  || op == 198
-  || op == 107 { 1 } else if op == 129 || op == 199 || op == 105 {
+local ea_modrm_imm_size(
+  op: int[0..=255],
+  op_ext: int[0..=7],
+  rex_w: bool,
+  has_66: bool,
+) -> int[0..=4] = if op is int[107, 128, 131, 192..=193, 198] { 1 } else if op is int[105, 129, 199] {
   if has_66 && !rex_w then 2 else 4
-} else if op == 246 && (op_ext == 0 || op_ext == 1) { 1 } else if op == 247 && (op_ext == 0 || op_ext == 1) {
+} else if op == 246 && op_ext is int[0..=1] { 1 } else if op == 247 && op_ext is int[0..=1] {
   if has_66 && !rex_w then 2 else 4
 } else { 0 };
 
 /// Decodes ModRM-bearing 1-byte opcode [op] at [pos] in [code], flagging indirect `jmp` (`FF /4`) as kind
 /// `8`.
-local ea_decode_modrm_op(code: Bytes, pos: int, op: int, rex_w: bool, has_66: bool) -> (int, int, int, int) {
+local ea_decode_modrm_op(code: Bytes, pos: int, op: int[0..=255], rex_w: bool, has_66: bool) -> (
+  int,
+  int,
+  int,
+  int,
+) {
   ml = ea_modrm_len(code, pos + 1);
   if ml < 0 { (-1, 7, 0, 0) } else {
     ext = bitAnd(shr(ea_gb(code, pos + 1), 3), 7);
@@ -298,29 +280,20 @@ local ea_decode_modrm_op(code: Bytes, pos: int, op: int, rex_w: bool, has_66: bo
 }
 
 /// Rejects privileged/trap/I/O 1-byte opcodes (`RETF`, `INT`, `IRET`, `HLT`, `CLI/STI`, `IN/OUT`).
-local ea_is_1b_forbidden(op: int) -> bool = op >= 202 && op <= 207 && op != 204 && op != 206
-  || op >= 228 && op <= 231
-  || op >= 236 && op <= 239
-  || op == 241
-  || op == 244
-  || op == 250
-  || op == 251;
+local ea_is_1b_forbidden(
+  op: int[0..=255],
+) -> bool = op is int[202..=203, 205, 207, 228..=231, 236..=239, 241, 244, 250..=251];
 
 /// Rejects 1-byte opcodes invalid in 64-bit long mode (legacy BCD, segment push/pop, far call/jmp).
-local ea_is_1b_invalid64(op: int) -> bool = op < 32 && op != 15 && op mod 8 >= 6
-  || op >= 39 && op <= 63 && op mod 8 == 7
-  || op >= 96 && op <= 98
-  || op == 130
-  || op == 154
-  || op == 206
-  || op >= 212 && op <= 214
-  || op == 234;
+local ea_is_1b_invalid64(
+  op: int[0..=255],
+) -> bool = op is int[6..=7, 14, 22..=23, 30..=31, 39, 47, 55, 63, 96..=98, 130, 154, 206, 212..=214, 234];
 
 /// Decodes 3-byte (`0xC4=196`) and 2-byte (`0xC5=197`) VEX-prefixed AVX instructions at [pos] in [code].
-local ea_decode_vex(code: Bytes, pos: int, op: int) -> (int, int, int, int) = if op == 196 {
+local ea_decode_vex(code: Bytes, pos: int, op: int[196..=197]) -> (int, int, int, int) = if op == 196 {
   if pos + 4 >= code.len { (-1, 7, 0, 0) } else {
     mp = bitAnd(ea_gb(code, pos + 1), 31);
-    if mp < 1 || mp > 3 { (-1, 7, 0, 0) } else {
+    if !(mp is int[1..=3]) { (-1, 7, 0, 0) } else {
       ml = ea_modrm_len(code, pos + 4);
       imm = if mp == 3 then 1 else 0;
       if ml < 0 || pos + 4 + ml + imm > code.len then (-1, 7, 0, 0) else (pos + 4 + ml + imm, 0, 0, 0)
@@ -329,7 +302,7 @@ local ea_decode_vex(code: Bytes, pos: int, op: int) -> (int, int, int, int) = if
 } else if pos + 3 >= code.len { (-1, 7, 0, 0) } else {
   vop = ea_gb(code, pos + 2);
   ml = ea_modrm_len(code, pos + 3);
-  imm = if vop >= 112 && vop <= 115 || vop == 194 || vop >= 196 && vop <= 198 then 1 else 0;
+  imm = if vop is int[112..=115, 194, 196..=198] then 1 else 0;
   if ml < 0 || pos + 3 + ml + imm > code.len then (-1, 7, 0, 0) else (pos + 3 + ml + imm, 0, 0, 0)
 };
 
@@ -344,25 +317,17 @@ local ea_decode_1byte(code: Bytes, pos: int, rex_w: bool, has_66: bool, has_67: 
   if ea_is_1b_forbidden(op) { (pos + 1, 6, 0, op) } else if ea_is_1b_invalid64(op) {
     (-1, 7, 0, 0)
   } else if op == 15 { ea_decode_0f(code, pos + 1) } else if op == 195 { (pos + 1, 2, 0, 0) } else if op
-    == 194 { if pos + 3 > code.len then (-1, 7, 0, 0) else (pos + 3, 2, 0, 0) } else if op == 144
-    || op == 204 { (pos + 1, 1, 0, 0) } else if op >= 80 && op <= 95
-    || op >= 145 && op <= 153
-    || op >= 155 && op <= 159
-    || op == 201
-    || op == 215
-    || op == 245
-    || op == 248
-    || op == 249
-    || op == 252
-    || op == 253
-    || op >= 164 && op <= 167
-    || op >= 170 && op <= 175 { (pos + 1, 0, 0, 0) } else if op == 196 || op == 197 {
-    ea_decode_vex(code, pos, op)
-  } else if op == 200 { if pos + 4 > code.len then (-1, 7, 0, 0) else (pos + 4, 0, 0, 0) } else if op >= 160
-    && op <= 163 {
+    == 194 { if pos + 3 > code.len then (-1, 7, 0, 0) else (pos + 3, 2, 0, 0) } else if op is int[144, 204] {
+    (pos + 1, 1, 0, 0)
+  } else if op is int[80..=95, 145..=153, 155..=159, 164..=167]
+    || op is int[170..=175, 201, 215, 245, 248..=249, 252..=253] {
+    (pos + 1, 0, 0, 0)
+  } else if op is int[196..=197] { ea_decode_vex(code, pos, op) } else if op == 200 {
+    if pos + 4 > code.len then (-1, 7, 0, 0) else (pos + 4, 0, 0, 0)
+  } else if op is int[160..=163] {
     msz = if has_67 then 4 else 8;
     if pos + 1 + msz > code.len then (-1, 7, 0, 0) else (pos + 1 + msz, 0, 0, 0)
-  } else if op >= 112 && op <= 127 || op >= 224 && op <= 227 {
+  } else if op is int[112..=127, 224..=227] {
     if pos + 2 > code.len then (-1, 7, 0, 0) else (pos + 2, 3, ea_i8(ea_gb(code, pos + 1)), 0)
   } else if op == 235 {
     if pos + 2 > code.len then (-1, 7, 0, 0) else (pos + 2, 4, ea_i8(ea_gb(code, pos + 1)), 0)
@@ -370,12 +335,12 @@ local ea_decode_1byte(code: Bytes, pos: int, rex_w: bool, has_66: bool, has_67: 
     if pos + 5 > code.len then (-1, 7, 0, 0) else (pos + 5, 4, ea_i32(code, pos + 1), 0)
   } else if op == 232 {
     if pos + 5 > code.len then (-1, 7, 0, 0) else (pos + 5, 5, ea_i32(code, pos + 1), 0)
-  } else if op >= 176 && op <= 183 || op <= 60 && op mod 8 == 4 || op == 106 || op == 168 {
+  } else if op is int[4, 12, 20, 28, 36, 44, 52, 60, 106, 168, 176..=183] {
     if pos + 2 > code.len then (-1, 7, 0, 0) else (pos + 2, 0, 0, 0)
-  } else if op >= 184 && op <= 191 {
+  } else if op is int[184..=191] {
     imm = if rex_w then 8 else if has_66 then 2 else 4;
     if pos + 1 + imm > code.len then (-1, 7, 0, 0) else (pos + 1 + imm, 0, 0, 0)
-  } else if op <= 61 && op mod 8 == 5 || op == 104 || op == 169 {
+  } else if op is int[5, 13, 21, 29, 37, 45, 53, 61, 104, 169] {
     imm = if has_66 && !rex_w then 2 else 4;
     if pos + 1 + imm > code.len then (-1, 7, 0, 0) else (pos + 1 + imm, 0, 0, 0)
   } else { ea_decode_modrm_op(code, pos, op, rex_w, has_66) }
@@ -395,7 +360,7 @@ local ea_decode_insn(code: Bytes, start: int) -> (int, int, int, int) {
   p1 = pref.p;
   if p1 >= code.len { (-1, 7, 0, 0) } else {
     b1 = ea_gb(code, p1);
-    has_rex = b1 >= 64 && b1 <= 79;
+    has_rex = b1 is int[64..=79];
     rex_w = has_rex && bitAnd(b1, 8) != 0;
     op_pos = if has_rex then p1 + 1 else p1;
     if op_pos >= code.len then (-1, 7, 0, 0) else ea_decode_1byte(
@@ -475,7 +440,7 @@ ddc_audit_x86_64_routine(code: Bytes, fn_text_off: int, text_len: int) -> DdcCod
     pos' = if next > pos then next else code.len;
   };
   mid_bad = if sim.err == 0 then ea_check_targets(sim.bnd, sim.tgts) else -1;
-  term_ok = sim.last_real_kind == 2 || sim.last_real_kind == 4 || sim.last_real_kind == 8;
+  term_ok = sim.last_real_kind is int[2, 4, 8];
   final_ec = if sim.err != 0 then sim.err else if mid_bad >= 0 then 4 else if !term_ok then 5 else 0;
   final_tgt = if sim.err != 0 then sim.bad_tgt else if mid_bad >= 0 then mid_bad else 0;
   DdcCodeAuditResult(

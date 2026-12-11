@@ -66,7 +66,7 @@ struct FparseZirPacket {
 
 // --- Primitive Byte & Hash Helpers ---
 
-fp_byte(src: Bytes, pos: int) -> int = src.get(pos) else #outOfBounds -> -1;
+fp_byte(src: Bytes, pos: int) -> int[-1..=255] = src.get(pos) else #outOfBounds -> -1;
 
 fp_get(v: Vec(int), i: int, fb: int) -> int = v[i] else #outOfBounds -> fb;
 
@@ -86,8 +86,8 @@ fp_derive_rc_dups(ops: Vec(int), aa: Vec(int), ab: Vec(int)) -> int {
     op = fp_get(ops, i, -1);
     a = fp_get(aa, i, -1);
     b = fp_get(ab, i, -1);
-    u1 = if op >= 2 && op <= 9 || op == 11 || op == 12 then fp_bump(u0, a) else u0;
-    u' = if op >= 2 && op <= 8 { fp_bump(u1, b) } else if op == 9 && b >= 0 {
+    u1 = if op is int[2..=9, 11..=12] then fp_bump(u0, a) else u0;
+    u' = if op is int[2..=8] { fp_bump(u1, b) } else if op == 9 && b >= 0 {
       fp_bump(fp_bump(u1, b div 4096), b mod 4096)
     } else { u1 };
   }.u;
@@ -99,11 +99,11 @@ fp_derive_rc_dups(ops: Vec(int), aa: Vec(int), ab: Vec(int)) -> int {
   }.d
 }
 
-fp_is_ws(b: int) -> bool = b == 32 || b == 9 || b == 10 || b == 13;
+fp_is_ws(b: int) -> bool = b is int[9..=10, 13, 32];
 
-fp_is_dig(b: int) -> bool = b >= 48 && b <= 57;
+fp_is_dig(b: int) -> bool = b is int[48..=57];
 
-fp_is_id0(b: int) -> bool = b >= 65 && b <= 90 || b >= 97 && b <= 122 || b == 95;
+fp_is_id0(b: int) -> bool = b is int[65..=90, 95, 97..=122];
 
 fp_is_idc(b: int) -> bool = fp_is_id0(b) || fp_is_dig(b);
 

@@ -76,13 +76,9 @@ local struct ReTickStep { c: int, oc: int, o: int, d: int, cp: int, ru: int, rc:
 
 local re_mod_p() -> int[1..] = 1000003;
 
-re_get(xs: [int], i: int, dflt: int) -> int = if i < 0 || i >= xs.len { dflt } else {
-  xs[i] else #outOfBounds -> dflt
-};
+re_get(xs: [int], i: int, dflt: int) -> int = xs[i] else #outOfBounds -> dflt;
 
-re_set(xs: [int], i: int, v: int) -> [int] = if i < 0 || i >= xs.len { xs } else {
-  xs.set(i, v) else #outOfBounds -> xs
-};
+re_set(xs: [int], i: int, v: int) -> [int] = xs.set(i, v) else #outOfBounds -> xs;
 
 local re_fill(n: int, v: int) -> [int] = for i in 0..<n { v };
 
@@ -129,8 +125,7 @@ re_validate_graph(g: ReUnitGraph) -> int {
       s1 = re_get(g.succ_off, u + 1, -1);
       p0 = re_get(g.pred_off, u, -1);
       p1 = re_get(g.pred_off, u + 1, -1);
-      v_err = if re_get(g.deterministic, u, 0) != 1 { re_err_nondet_edit() } else if op_u < 0
-        || op_u > 3
+      v_err = if re_get(g.deterministic, u, 0) != 1 { re_err_nondet_edit() } else if !(op_u is int[0..=3])
         || s0 < 0
         || s1 < s0
         || s1 > e_cnt
@@ -160,14 +155,16 @@ re_validate_graph(g: ReUnitGraph) -> int {
 // --- 2. Pure Unit Evaluation & Dirty-Cone BFS ---
 
 local re_eval_node(g: ReUnitGraph, u: int, psum: int, p_in: int, prev_carry: int) -> int {
-  op = re_get(g.op_kind, u, 0);
   pa = re_get(g.param_a, u, 1);
   pb = re_get(g.param_b, u, 0);
-  if op == re_op_affine() { abs(psum * pa + p_in + pb) mod re_mod_p() } else if op == re_op_clamp() {
-    raw = psum + p_in + pa;
-    if raw > pb { pb } else if raw < 0 { 0 } else { raw }
-  } else if op == re_op_carry() { abs(prev_carry * pa + psum + pb) mod re_mod_p() } else {
-    bitXor(abs(psum + pa), abs(p_in + pb)) mod re_mod_p()
+  match re_get(g.op_kind, u, 0) {
+    0 -> abs(psum * pa + p_in + pb) mod re_mod_p(),
+    1 -> {
+      raw = psum + p_in + pa;
+      if raw > pb { pb } else if raw < 0 { 0 } else { raw }
+    },
+    2 -> abs(prev_carry * pa + psum + pb) mod re_mod_p(),
+    _ -> bitXor(abs(psum + pa), abs(p_in + pb)) mod re_mod_p(),
   }
 }
 
@@ -205,22 +202,19 @@ re_compute_dirty_cone(g: ReUnitGraph, seed_unit: int) -> [int] = if seed_unit < 
   }.dirty
 };
 
-local re_empty_session(err: int) -> ReSession {
-  empty: [int] = [];
-  ReSession(
-    ok: false,
-    err:,
-    tick_count: 0,
-    unit_count: 0,
-    init_carry: 0,
-    log_checksum: 0,
-    port_inputs: empty,
-    tick_carry: empty,
-    tick_out: empty,
-    tick_digest: empty,
-    unit_memo: empty,
-  )
-}
+local re_empty_session(err: int) -> ReSession = ReSession(
+  ok: false,
+  err:,
+  tick_count: 0,
+  unit_count: 0,
+  init_carry: 0,
+  log_checksum: 0,
+  port_inputs: [],
+  tick_carry: [],
+  tick_out: [],
+  tick_digest: [],
+  unit_memo: [],
+);
 
 // --- 3. Fresh From-Scratch Reference Execution ---
 
@@ -228,8 +222,7 @@ local re_req_valid(req: ReEditRequest, t_cnt: int, u_cnt: int) -> bool = req.edi
   && req.edit_tick < t_cnt
   && req.edit_unit >= 0
   && req.edit_unit < u_cnt
-  && req.new_op >= 0
-  && req.new_op <= 3;
+  && req.new_op is int[0..=3];
 
 local re_run_fresh_core(
   g_old: ReUnitGraph,
@@ -420,8 +413,12 @@ re_replay_continue(
           acc' = acc.push(re_get(sess.unit_memo, base + u, 0));
         }.acc;
         ts0 = st with {
-          c = oc, oc = oc, o = re_get(sess.tick_out, t, 0),
-          d = re_get(sess.tick_digest, t, 0), cp = st.cp + 1, ru = st.ru + u_cnt,
+          c = oc,
+          oc = oc,
+          o = re_get(sess.tick_out, t, 0),
+          d = re_get(sess.tick_digest, t, 0),
+          cp = st.cp + 1,
+          ru = st.ru + u_cnt,
         };
         (ts0, m1)
       } else { re_step_tick_dirty(g_new, sess, cone, req, st, memo, t, re_get(observed_ports, t, 0)) };

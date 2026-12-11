@@ -6,7 +6,12 @@
 
 type VerdictKind = #test | #exhaustive | #doc | #mutant;
 
-verdict_kind_tag(k: VerdictKind) -> int = match k { #test -> 1, #exhaustive -> 2, #doc -> 3, #mutant -> 4 };
+verdict_kind_tag(k: VerdictKind) -> int[1..=4] = match k {
+  #test -> 1,
+  #exhaustive -> 2,
+  #doc -> 3,
+  #mutant -> 4,
+};
 
 struct PurityFacts {
   reads_external: bool,
@@ -238,13 +243,13 @@ verdict_cache_gc_retain(c: VerdictCache, retain_digests: [int]) -> VerdictCache 
     dg = verdict_key_digest(ent.key);
     keep = ent.live && match keep_map.get(dg) { #notFound -> false, v -> v };
     next_eid = out_entries.len;
-    out_entries' = if keep then out_entries.push(ent) else out_entries;
-    out_buckets' = if keep {
-      match out_buckets.get(dg) {
+    if keep {
+      out_entries' = out_entries.push(ent);
+      out_buckets' = match out_buckets.get(dg) {
         #notFound -> out_buckets.set(dg, [next_eid]),
         ids -> out_buckets.set(dg, ids.push(next_eid)),
-      }
-    } else { out_buckets };
+      };
+    };
     i' = i + 1;
   };
   c with { entries = st.out_entries, buckets = st.out_buckets }
@@ -271,8 +276,10 @@ local vc_insert_slot(keys: [int], vals: [int], mask: int, key: int, val: int) ->
     while !done && steps < 32;
     cur = ks[slot] else #outOfBounds -> 0;
     place = cur == 0 || cur == key;
-    ks' = if place { ks.set(slot, key) else #outOfBounds -> ks } else { ks };
-    vs' = if place { vs.set(slot, val) else #outOfBounds -> vs } else { vs };
+    if place {
+      ks' = ks.set(slot, key) else #outOfBounds -> ks;
+      vs' = vs.set(slot, val) else #outOfBounds -> vs;
+    };
     slot' = bitAnd(slot + 1, mask);
     steps' = steps + 1;
     done' = place;
@@ -376,7 +383,12 @@ verdict_cache_bench_lookup(c: VerdictCache, count: int, collide: bool) -> int = 
   idx = (i + 1) * 37 mod count else #divByZero -> 0;
   k = verdict_cache_bench_key(idx, collide);
   r = verdict_cache_lookup(cur, k, #cacheablePure, false);
-  add = match r[1] { #hit(passed, detail_code) -> if passed then detail_code + 1 else 0, _ -> 0 };
+  add = match r[1] {
+    #hit(passed, detail_code) -> if passed then detail_code + 1 else 0,
+    #miss -> 0,
+    #bypassNoCache -> 0,
+    #bypassImpure -> 0,
+  };
   cur' = r[0];
   acc' = acc + add;
   i' = i + 1;

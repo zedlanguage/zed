@@ -235,10 +235,8 @@ local lev_mix(h: int, x: int) -> int {
   if raw < 0 then raw + 2147483647 else raw
 }
 
-lev_cap_subset(req: int, granted: int) -> bool = req >= 0
-  && granted >= 0
-  && req <= 4095
-  && granted <= 4095
+lev_cap_subset(req: int, granted: int) -> bool = req is int[0..=4095]
+  && granted is int[0..=4095]
   && bitAnd(req, granted) == req;
 
 lev_expected_env_digest(flags: int, alpha: int, sig: int, payload_len: int) -> int = lev_mix(
@@ -258,8 +256,7 @@ lev_verify_envelope(
 ) -> int = if magic != lev_env_magic()
   || ver != 1
   || reserved != 0
-  || flags < 0
-  || flags > 3
+  || !(flags is int[0..=3])
   || payload_len <= 0
   || digest != lev_expected_env_digest(flags, alpha, sig, payload_len) then lev_err_envelope() else lev_ok();
 
@@ -273,11 +270,12 @@ lev_check_security(
   uses_secret: bool,
   is_untrusted: bool,
   writes_ext: bool,
-) -> int = if cap_mask < 0 || cap_mask > 4095 { lev_err_cap_denied() } else {
+) -> int = if !(cap_mask is int[0..=4095]) { lev_err_cap_denied() } else {
   match fzir_verify_module(zir, bitAnd(cap_mask, fzir_cap_max())) {
     #invalidZir -> lev_err_invalid_zir(),
     #capDenied -> lev_err_cap_denied(),
-    _ -> if zir.alpha_hash != fzir_build_affine_fn(mul, add, zir.required_caps).alpha_hash {
+    false -> lev_err_invalid_zir(),
+    true -> if zir.alpha_hash != fzir_build_affine_fn(mul, add, zir.required_caps).alpha_hash {
       lev_err_invalid_zir()
     } else if !lev_cap_subset(req_caps, cap_mask)
       || !lev_cap_subset(zir.required_caps, req_caps)
@@ -301,8 +299,7 @@ lev_validate_coord(c: LevCoord) -> bool {
     && c.active_root_count <= r
     && c.live_objects_total >= 0
     && c.live_handles_total >= 0
-    && c.cap_mask >= 0
-    && c.cap_mask <= 4095
+    && c.cap_mask is int[0..=4095]
     && c.slot_ver.len == n
     && c.slot_sig.len == n
     && c.slot_alpha.len == n
@@ -393,15 +390,4 @@ lev_patch_simple(
 );
 
 /// Constructs a fail-closed error [LevPatchOut] preserving coordinator [c] unchanged.
-lev_patch_err(c: LevCoord, err: int) -> LevPatchOut = lev_patch_simple(
-  false,
-  err,
-  c,
-  0,
-  0,
-  0,
-  0,
-  0,
-  0,
-  0,
-);
+lev_patch_err(c: LevCoord, err: int) -> LevPatchOut = lev_patch_simple(false, err, c, 0, 0, 0, 0, 0, 0, 0);

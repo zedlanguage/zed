@@ -107,18 +107,7 @@ dagm_fill_b(n: int, v: bool) -> [bool] {
   lp.out
 }
 
-dagm_digit(d: int) -> Utf8String = match d {
-  0 -> "0",
-  1 -> "1",
-  2 -> "2",
-  3 -> "3",
-  4 -> "4",
-  5 -> "5",
-  6 -> "6",
-  7 -> "7",
-  8 -> "8",
-  _ -> "9",
-};
+dagm_digit(d: int) -> Utf8String = if d is int[0..=9] then from_codepoint(48 + d) else "9";
 
 dagm_nat_str(n: int, acc: Utf8String) -> Utf8String = if n == 0 { if acc == "" then "0" else acc } else {
   loop {
@@ -163,7 +152,7 @@ dagm_validate(inp: DagMarginInput) -> int = if inp.num_lines < 0
     initial .st = dagm_ok();
     s = dagm_get_i(inp.line_strata, i, -1);
     rg = dagm_get_i(inp.line_rank_group, i, -1);
-    st' = if st != dagm_ok() { st } else if s < 0 || s > 2 || rg < 0 { dagm_err_bad_dims() } else { st };
+    st' = if st != dagm_ok() { st } else if !(s is int[0..=2]) || rg < 0 { dagm_err_bad_dims() } else { st };
   };
   if line_lp.st != dagm_ok() { line_lp.st } else {
     lp = loop i {
@@ -172,7 +161,7 @@ dagm_validate(inp: DagMarginInput) -> int = if inp.num_lines < 0
       u = dagm_get_i(inp.edge_src, i, -1);
       v = dagm_get_i(inp.edge_dst, i, -1);
       k = dagm_get_i(inp.edge_kind, i, -1);
-      bad = u < 0 || u >= inp.num_lines || v < 0 || v >= inp.num_lines || k < 0 || k > 2;
+      bad = u < 0 || u >= inp.num_lines || v < 0 || v >= inp.num_lines || !(k is int[0..=2]);
       st' = if st != dagm_ok() { st } else if bad { dagm_err_oob_line() } else { st };
     };
     lp.st
@@ -203,8 +192,12 @@ dagm_layout(inp: DagMarginInput) -> DagMarginLayout {
       while i < n;
       initial .dc = 0;
       initial .cc = 0;
-      dc' = if dagm_get_b(inp.line_dirty, i, false) then dc + 1 else dc;
-      cc' = if dagm_get_b(inp.line_cutoff, i, false) then cc + 1 else cc;
+      if dagm_get_b(inp.line_dirty, i, false) {
+        dc' = dc + 1;
+      };
+      if dagm_get_b(inp.line_cutoff, i, false) {
+        cc' = cc + 1;
+      };
     };
     // Assign edge lanes and effective kinds (detecting loop/recursion back-edges dst <= src) in O(E).
     pass = loop e {
@@ -230,8 +223,12 @@ dagm_layout(inp: DagMarginInput) -> DagMarginLayout {
       e_kinds' = e_kinds.push(eff_k);
       l_lane' = dagm_set_i(dagm_set_i(l_lane, u, lane), v, lane);
       l_kind' = dagm_set_i(dagm_set_i(l_kind, u, eff_k), v, eff_k);
-      max_l' = if lane + 1 > max_l then lane + 1 else max_l;
-      backs' = if is_back then backs + 1 else backs;
+      if lane + 1 > max_l {
+        max_l' = lane + 1;
+      };
+      if is_back {
+        backs' = backs + 1;
+      };
     };
     DagMarginLayout(
       ok: true,
@@ -299,10 +296,11 @@ dagm_bfs_reach(n: int, off: [int], dst: [int], seed: int) -> ([bool], int) {
       initial .r2 = reached;
       while ei < hi;
       w = dagm_get_i(dst, ei, 0);
-      fresh = !dagm_get_b(v2, w, true);
-      v2' = if fresh then dagm_set_b(v2, w, true) else v2;
-      q2' = if fresh then q2.push(w) else q2;
-      r2' = if fresh then r2 + 1 else r2;
+      if !dagm_get_b(v2, w, true) {
+        v2' = dagm_set_b(v2, w, true);
+        q2' = q2.push(w);
+        r2' = r2 + 1;
+      };
       ei' = ei + 1;
     };
     q' = step.q2;

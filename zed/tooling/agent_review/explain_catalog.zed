@@ -136,7 +136,7 @@ build_explain_index_o1(n: int) -> [int] {
 /// Packed non-negative tag (`0` if out of bounds).
 lookup_explain_index_o1(table: [int], idx: int) -> int {
   raw = table[idx] else #outOfBounds -> 0;
-  if raw >= 1 && raw <= 16 then raw * 16 + explain_category_tag_o1(raw) else 0
+  if raw is int[1..=16] then raw * 16 + explain_category_tag_o1(raw) else 0
 }
 
 /// Materializes rules `1..=4` of the catalog via exhaustive bounded matching.
@@ -427,7 +427,7 @@ explain_all_codes_json() -> Utf8String {
     initial .out: [Utf8String] = [];
     while i < 16;
     id = i + 1;
-    e = explain_entry_by_id(if id >= 1 && id <= 16 then id else 1);
+    e = explain_entry_by_id(if id is int[1..=16] then id else 1);
     out' = out.push(e.code);
   }.out;
   json_str_array(codes)

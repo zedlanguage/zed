@@ -15,7 +15,7 @@ local mg(a: [int], i: int) -> int = a[i] else #outOfBounds -> 0;
 local ms(a: [int], i: int, v: int) -> [int] = a.set(i, v) else #outOfBounds -> a;
 
 /// Safe byte lookup returning `0` on `#outOfBounds`.
-local mb(s: Bytes, i: int) -> int = s[i] else #outOfBounds -> 0;
+local mb(s: Bytes, i: int) -> int[0..=255] = s[i] else #outOfBounds -> 0;
 
 /// Returns the eight canonical BLAKE3-256 initialization vector words.
 local s1_b3_iv() -> [int] = [
@@ -30,7 +30,15 @@ local s1_b3_iv() -> [int] = [
 ];
 
 /// Executes one BLAKE3 quarter-round `G` mixing indices [a], [b], [c], [d] with message words [mx], [my].
-local s1_b3_g(st: [int], a: int, b: int, c: int, d: int, mx: int, my: int) -> [int] {
+local s1_b3_g(
+  st: [int],
+  a: int[0..=15],
+  b: int[0..=15],
+  c: int[0..=15],
+  d: int[0..=15],
+  mx: int,
+  my: int,
+) -> [int] {
   m = 4294967295;
   va1 = bitAnd(mg(st, a) + mg(st, b) + mx, m);
   xd1 = bitAnd(bitXor(mg(st, d), va1), m);
@@ -183,8 +191,7 @@ s1_b3_raw_bytes_to_hex(bs: Bytes) -> Bytes = s1_b3_words_to_hex_bytes(
 s1_is_valid_hex64(s: Bytes) -> bool = if s.len != 64 then false else loop i {
   while i < 64;
   initial .ok = true;
-  b = mb(s, i);
-  ok' = ok && (b >= 48 && b <= 57 || b >= 97 && b <= 102);
+  ok' = ok && mb(s, i) is int[48..=57, 97..=102];
 }.ok;
 
 // --- 2. Sealed 25-Unit Compiler + 14-Unit `libzed` Bootstrap Catalog & `O(V + E)` Validator ---
@@ -258,7 +265,7 @@ local s1_build_unit_adj(num_units: int, layers: [int], edges: [(int, int)]) -> (
     ly = layers[i] else #outOfBounds -> -1;
     rev' = rev.push(empty_l);
     ind' = ind.push(0);
-    l_ok' = l_ok && ly >= 0 && ly <= 6;
+    l_ok' = l_ok && ly is int[0..=6];
   };
   if !init.l_ok { (init.rev, init.ind, -2) } else {
     built = loop e {
@@ -365,8 +372,7 @@ s1_compute_source_manifest(units: [S1UnitDigest], libzed_hex: Bytes) -> S1Manife
         actual_hex: Bytes(),
       );
     u_ok = u.unit_id == i
-      && u.layer >= 0
-      && u.layer <= 6
+      && u.layer is int[0..=6]
       && u.loc > 0
       && s1_is_valid_hex64(u.expected_hex)
       && s1_is_valid_hex64(u.actual_hex)
@@ -396,7 +402,7 @@ local s1_contains_ci_span(hay: Bytes, blob: Bytes, n_lo: int, n_len: int) -> boo
       while j < n_len && !found;
       initial .eq = true;
       hb = mb(hay, i + j);
-      hl = if hb >= 65 && hb <= 90 then hb + 32 else hb;
+      hl = if hb is int[65..=90] then hb + 32 else hb;
       eq' = eq && hl == mb(blob, n_lo + j);
     };
     found' = found || !found && m.eq;

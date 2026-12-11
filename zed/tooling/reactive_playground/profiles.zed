@@ -67,9 +67,9 @@ struct ProfSpec {
   max_untrusted_entries: int,
 }
 
-prof_stratum_clamp(s: int) -> int = if s < 0 { 0 } else if s > 4 { 4 } else { s };
+prof_stratum_clamp(s: int) -> int[0..=4] = if s is int[0..=4] { s } else if s < 0 { 0 } else { 4 };
 
-prof_stratum_join(a: int, b: int) -> int {
+prof_stratum_join(a: int, b: int) -> int[0..=4] {
   ca = prof_stratum_clamp(a);
   cb = prof_stratum_clamp(b);
   if ca >= cb then ca else cb
@@ -77,13 +77,13 @@ prof_stratum_join(a: int, b: int) -> int {
 
 prof_stratum_in_hot_path(s: int) -> bool = s >= 3;
 
-prof_is_valid_id(id: int) -> bool = id >= 0 && id <= 3;
+prof_is_valid_id(id: int) -> bool = id is int[0..=3];
 
 /// Built-in 4-axis named profiles (`#tiny`, `#balanced`, `#throughput`, `#playground`, §3.1). Returns
 /// `status: -1` fail-closed on unknown profile IDs.
-prof_by_id(id: int) -> ProfSpec = if id == 0 {
+prof_by_id(id: int) -> ProfSpec = match id {
   // #tiny: W_compile=1e5, M_lut=4 KiB, lambda_code=16, M_memo=0, lambda_mem=inf (1e9)
-  ProfSpec(
+  0 -> ProfSpec(
     status: 0,
     id: 0,
     compile_work_budget: 100000,
@@ -93,10 +93,9 @@ prof_by_id(id: int) -> ProfSpec = if id == 0 {
     memo_budget_bytes: 0,
     mem_weight: 1000000000,
     max_untrusted_entries: 0,
-  )
-} else if id == 1 {
+  ),
   // #balanced: W_compile=1e7, M_lut=64 KiB, lambda_code=4, M_memo=4 MiB, lambda_mem=2
-  ProfSpec(
+  1 -> ProfSpec(
     status: 0,
     id: 1,
     compile_work_budget: 10000000,
@@ -106,10 +105,9 @@ prof_by_id(id: int) -> ProfSpec = if id == 0 {
     memo_budget_bytes: 4194304,
     mem_weight: 2,
     max_untrusted_entries: 4096,
-  )
-} else if id == 2 {
+  ),
   // #throughput: W_compile=1e8, M_lut=1 MiB, lambda_code=1, M_memo=64 MiB, lambda_mem=1
-  ProfSpec(
+  2 -> ProfSpec(
     status: 0,
     id: 2,
     compile_work_budget: 100000000,
@@ -119,10 +117,9 @@ prof_by_id(id: int) -> ProfSpec = if id == 0 {
     memo_budget_bytes: 67108864,
     mem_weight: 1,
     max_untrusted_entries: 16384,
-  )
-} else if id == 3 {
+  ),
   // #playground: W_compile=5e5, M_lut=32 KiB, lambda_code=8, M_memo=16 MiB, lambda_mem=1
-  ProfSpec(
+  3 -> ProfSpec(
     status: 0,
     id: 3,
     compile_work_budget: 500000,
@@ -132,9 +129,8 @@ prof_by_id(id: int) -> ProfSpec = if id == 0 {
     memo_budget_bytes: 16777216,
     mem_weight: 1,
     max_untrusted_entries: 1024,
-  )
-} else {
-  ProfSpec(
+  ),
+  _ -> ProfSpec(
     status: -1,
     id: -1,
     compile_work_budget: 0,
@@ -144,7 +140,7 @@ prof_by_id(id: int) -> ProfSpec = if id == 0 {
     memo_budget_bytes: 0,
     mem_weight: 0,
     max_untrusted_entries: 0,
-  )
+  ),
 };
 
 /// Applies `@reactive(...)` overrides (`-1` keeps a base field); fails closed (`status: -1`) if bad.
@@ -238,7 +234,7 @@ prof_rule_hoist(
 ) -> bool {
   trap_safe = !is_fallible || is_total || min_trips >= 1 || has_lazy_guard;
   if p.status != 0
-    || stratum != 1 && stratum != 2
+    || !(stratum is int[1..=2])
     || is_secret
     || is_impure
     || !trap_safe
@@ -267,7 +263,7 @@ prof_rule_memo_density(
   p_hit_pct: int,
   downstream_cost: int,
   is_narrow: bool,
-) -> int {
+) -> int[0..=1048575] {
   if p.status != 0
     || !reactive_on
     || p.memo_budget_bytes <= 0
@@ -277,8 +273,7 @@ prof_rule_memo_density(
     || c_eval < PROF_TAU_MEMO()
     || s_val < 0
     || e_waves <= 0
-    || p_hit_pct <= 0
-    || p_hit_pct > 100
+    || !(p_hit_pct is int[1..=100])
     || downstream_cost < 0 { 0 } else {
     s_entry = PROF_S_META_BYTES() + if s_val < 8 { 8 } else { s_val };
     saved_100 = e_waves * p_hit_pct * (c_eval - PROF_C_LOOKUP());
@@ -295,10 +290,10 @@ prof_rule_memo_density(
 
 /// O(1) zero-allocation profile & InitOnce metadata lookup (`ExpectZero` PMU scaling).
 prof_o1_lookup(n: int) -> int {
-  k = if n == -9223372036854775807 - 1 { 0 } else { if n < 0 { -n } else { n } mod 4 };
-  lut_b = if k == 0 { 4096 } else if k == 1 { 65536 } else if k == 2 { 1048576 } else { 32768 };
-  memo_b = if k == 0 { 0 } else if k == 1 { 4194304 } else if k == 2 { 67108864 } else { 16777216 };
-  w_code = if k == 0 { 16 } else if k == 1 { 4 } else if k == 2 { 1 } else { 8 };
+  k = if n == -9223372036854775807 - 1 then 0 else abs(n) mod 4;
+  lut_b = match k { 0 -> 4096, 1 -> 65536, 2 -> 1048576, 3 -> 32768 };
+  memo_b = match k { 0 -> 0, 1 -> 4194304, 2 -> 67108864, 3 -> 16777216 };
+  w_code = match k { 0 -> 16, 1 -> 4, 2 -> 1, 3 -> 8 };
   joined = prof_stratum_join(k, 1);
   lut_b div 1024 + memo_b div 65536 + w_code + joined
 }

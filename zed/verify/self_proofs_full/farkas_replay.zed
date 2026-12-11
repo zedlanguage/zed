@@ -203,7 +203,7 @@ local tighten_row(step: int, problem: LinearProblem, row: LinearRow, d: int) -> 
   st = loop i {
     initial .out: [SparseTerm] = [];
     initial .err: #ok | #err(FarkasError) = #ok;
-    while i < row.terms.len && match err { #ok -> true, _ -> false };
+    while i < row.terms.len && match err { #ok -> true, #err(_) -> false };
     t = row.terms[i] else #outOfBounds -> SparseTerm(var: 0, coeff: 0);
     if match domain_of(problem, t.var) { #ratDom -> true, #intDom -> false } {
       err' = #err(#nonIntegerVar(step, t.var));
@@ -307,7 +307,7 @@ verify_farkas_cert(problem: LinearProblem, steps: [CertStep]) -> ReplayOutcome {
         initial .rows: [LinearRow] = [];
         initial .cited_goal = false;
         initial .err: #ok | #err(FarkasError) = #ok;
-        while i < steps.len && match err { #ok -> true, _ -> false };
+        while i < steps.len && match err { #ok -> true, #err(_) -> false };
         op = steps[i] else #outOfBounds -> def_step;
         if match op { #negatedGoal -> true, _ -> false } {
           cited_goal' = true;
@@ -379,7 +379,7 @@ verify_farkas_direct(problem: LinearProblem, mults: [FarkasMultiplier]) -> Repla
         initial .rhs = 0;
         initial .cited_goal = false;
         initial .err: #ok | #err(FarkasError) = #ok;
-        while i < mults.len && match err { #ok -> true, _ -> false };
+        while i < mults.len && match err { #ok -> true, #err(_) -> false };
         m = mults[i] else #outOfBounds -> FarkasMultiplier(row_idx: -2, weight: 0);
         match resolve_direct_row(i, m, problem, neg_goal) {
           #err(e) -> {
@@ -461,10 +461,10 @@ farkas_replay_self_check() -> int {
   r1 = LinearRow(terms: [SparseTerm(var: 0, coeff: 3)], bound: 3);
   p_om = LinearProblem(domains: [#intDom, #intDom], premises: [r0, r1], goal: #none);
   om_ok = verify_farkas_cert(p_om, [#premise(0), #premise(1), #omegaElim(0, 1, 0)]);
-  ok_om = match om_ok { #ok(#infeasible) -> true, _ -> false };
+  ok_om = match om_ok { #ok(#infeasible) -> true, #ok(#entailsGoal) -> false, #err(_) -> false };
   rt0 = RatTerm(var: 0, coeff: RatCoeff(num: 1, den: 2));
   (c0, c1) = (RatCoeff(num: 1, den: 0), RatCoeff(num: 1, den: 1));
-  ok_rat = match scale_rat_row([rt0], RatCoeff(num: 1, den: 3)) { #ok(r) -> r.bound == 2, _ -> false }
+  ok_rat = match scale_rat_row([rt0], RatCoeff(num: 1, den: 3)) { #ok(r) -> r.bound == 2, #err(_) -> false }
     && match scale_rat_row([rt0, rt0], c1) { #err(#malformedRow(1)) -> true, _ -> false }
     && match scale_rat_row([rt0], c0) { #err(#invalidDenominator(_)) -> true, _ -> false };
   taut_p = LinearProblem(domains: [], premises: [LinearRow(terms: [], bound: 1)], goal: #none);

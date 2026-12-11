@@ -27,13 +27,13 @@ local lo_set(v: Vec(int), idx: int, val: int) -> Vec(int) = if idx >= 0 && idx <
 } else { v };
 
 /// Returns the 32-bit unsigned mask (`0xFFFF_FFFF`).
-local lo_u32_mask() -> int = 4294967295;
+local lo_u32_mask() -> int[4294967295..=4294967295] = 4294967295;
 
 /// Adds [a] and [b] modulo `2^32`.
-local lo_u32_add(a: int, b: int) -> int = bitAnd(a + b, lo_u32_mask());
+local lo_u32_add(a: int, b: int) -> int[0..=4294967295] = bitAnd(a + b, lo_u32_mask());
 
 /// Rotates 32-bit word [x] right by [r] bits (`0..=32`).
-local lo_u32_rotr(x: int, r: int[0..=32]) -> int {
+local lo_u32_rotr(x: int, r: int[0..=32]) -> int[0..=4294967295] {
   v = bitAnd(x, lo_u32_mask());
   bitAnd(bitOr(shr(v, r), shl(v, 32 - r)), lo_u32_mask())
 }
@@ -76,7 +76,15 @@ local lo_b3_iv() -> Vec(int) = [
 local lo_b3_perm() -> Vec(int) = [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8];
 
 /// BLAKE3 quarter-round `G` mixing slots (`a`, `b`, `c`, `d`) in [st] with words [mx] and [my].
-local lo_b3_g(st: Vec(int), a: int, b: int, c: int, d: int, mx: int, my: int) -> Vec(int) {
+local lo_b3_g(
+  st: Vec(int),
+  a: int[0..=15],
+  b: int[0..=15],
+  c: int[0..=15],
+  d: int[0..=15],
+  mx: int,
+  my: int,
+) -> Vec(int) {
   va1 = lo_u32_add(lo_u32_add(lo_get(st, a, 0), lo_get(st, b, 0)), mx);
   vd1 = lo_u32_rotr(bitXor(lo_get(st, d, 0), va1), 16);
   vc1 = lo_u32_add(lo_get(st, c, 0), vd1);
@@ -301,19 +309,12 @@ lo_compare_traces(
       rh = lo_get(ref_hi, i, -1);
       pf = lo_get(pz_fa, i, -1);
       rf = lo_get(ref_fa, i, -1);
-      u32m = 4294967295;
-      bad_range = pk < 0
-        || pk > 4
-        || rk < 0
-        || rk > 4
-        || pl < 0
-        || pl > u32m
-        || ph < 0
-        || ph > u32m
-        || rl < 0
-        || rl > u32m
-        || rh < 0
-        || rh > u32m
+      bad_range = !(pk is int[0..=4])
+        || !(rk is int[0..=4])
+        || !(pl is int[0..=4294967295])
+        || !(ph is int[0..=4294967295])
+        || !(rl is int[0..=4294967295])
+        || !(rh is int[0..=4294967295])
         || pf < 0
         || rf < 0;
       if bad_range {
@@ -322,7 +323,7 @@ lo_compare_traces(
       } else if pk != rk {
         err' = -83;
         bad_i' = i;
-      } else if pf != rf || (pk == 2 || pk == 3) && pf <= 0 {
+      } else if pf != rf || pk is int[2..=3] && pf <= 0 {
         err' = -84;
         bad_i' = i;
       } else if pl != rl || ph != rh {
@@ -374,18 +375,13 @@ local lo_trunc_div_i64(x: int, y: int) -> int {
 
 /// Checks SSA operand bounds for Low-ZIR opcode [op] at slot [i] with operands (`u0`, `u1`, `im`) and
 /// [param_len].
-local lo_op_operands_ok(op: int, i: int, u0: int, u1: int, im: int, param_len: int) -> bool = if op == 0 {
-  true
-} else if op == 1 { im >= 0 && im < param_len } else if op == 2
-  || op == 3
-  || op == 4
-  || op == 5
-  || op == 6
-  || op == 11
-  || op == 12
-  || op == 13 { u0 >= 0 && u0 < i && u1 >= 0 && u1 < i } else if op == 7 {
-  u0 >= 0 && u0 < i && u1 >= 0 && u1 < i && im >= 0 && im < i
-} else if op == 8 || op == 10 || op == 14 { u0 >= 0 && u0 < i } else { false };
+local lo_op_operands_ok(op: int, i: int, u0: int, u1: int, im: int, param_len: int) -> bool = match op {
+  0 -> true,
+  1 -> im >= 0 && im < param_len,
+  7 -> u0 >= 0 && u0 < i && u1 >= 0 && u1 < i && im >= 0 && im < i,
+  (8 | 10 | 14) -> u0 >= 0 && u0 < i,
+  _ -> op is int[2..=6, 11..=13] && u0 >= 0 && u0 < i && u1 >= 0 && u1 < i,
+};
 
 /// Evaluates one non-trapping Low-ZIR opcode [op] with operands (`x`, `y`, `im`), [params], and [vals].
 local lo_eval_op(op: int, x: int, y: int, im: int, params: Vec(int), vals: Vec(int)) -> int = lo_wrap_i64(

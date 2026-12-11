@@ -28,8 +28,12 @@ nb_stratum_init_once() -> int = 1;
 
 nb_stratum_wave_reactive() -> int = 2;
 
-nb_stratum_name(s: int) -> Utf8String = ["Static", "InitOnce", "WaveReactive"][s]
-  else #outOfBounds -> "Unknown";
+nb_stratum_name(s: int) -> Utf8String = match s {
+  0 -> "Static",
+  1 -> "InitOnce",
+  2 -> "WaveReactive",
+  _ -> "Unknown",
+};
 
 nb_join_stratum(a: int, b: int) -> int = max(a, b);
 
@@ -65,13 +69,9 @@ struct NbEditOut { ok: bool, err: int, state: NbState, recomputed: int, cutoffs:
 
 struct NbZnbCheck { ok: bool, err: int, schema_ver: int, cell_count: int }
 
-nb_get(xs: [int], i: int, dflt: int) -> int = if i < 0 || i >= xs.len { dflt } else {
-  xs[i] else #outOfBounds -> dflt
-};
+nb_get(xs: [int], i: int, dflt: int) -> int = xs[i] else #outOfBounds -> dflt;
 
-nb_set(xs: [int], i: int, v: int) -> [int] = if i < 0 || i >= xs.len { xs } else {
-  xs.set(i, v) else #outOfBounds -> xs
-};
+nb_set(xs: [int], i: int, v: int) -> [int] = xs.set(i, v) else #outOfBounds -> xs;
 
 nb_fill(n: int, v: int) -> [int] = for i in 0..<n { v };
 
@@ -84,9 +84,13 @@ nb_cell_digest(c: int, op: int, st: int, v: int) -> int = nb_mix(nb_mix(c * 31 +
 
 nb_total_term(cid: int, digest: int) -> int = nb_mix(cid + 17, digest);
 
-nb_eval_op(op: int, va: int, vb: int, cv: int, sv: int) -> int = if op == 1 { va + vb } else if op == 2 {
-  va * vb
-} else if op == 3 { if va >= cv then 1 else 0 } else if op == 4 { va * sv + cv } else { cv };
+nb_eval_op(op: int, va: int, vb: int, cv: int, sv: int) -> int = match op {
+  1 -> va + vb,
+  2 -> va * vb,
+  3 -> if va >= cv then 1 else 0,
+  4 -> va * sv + cv,
+  _ -> cv,
+};
 
 local nb_empty_state(g: NbGraph, err: int) -> NbState = NbState(
   ok: false,
@@ -119,7 +123,7 @@ nb_validate_graph(g: NbGraph) -> int {
       a = nb_get(g.dep_a, i, -1);
       b = nb_get(g.dep_b, i, -1);
       s = nb_get(g.base_strata, i, -1);
-      bad_id = op < 0 || op > 4 || a < -1 || a >= n || b < -1 || b >= n || s < 0 || s > 2;
+      bad_id = !(op is int[0..=4]) || a < -1 || a >= n || b < -1 || b >= n || !(s is int[0..=2]);
       status' = if status != nb_ok() { status } else if a == i || b == i { nb_err_cycle() } else if bad_id {
         nb_err_invalid_id()
       } else { status };
@@ -160,9 +164,7 @@ local nb_build_csr_kahn(g: NbGraph) -> ([int], [int], [int], [int]) {
   seeds = loop i {
     while i < n;
     initial .q: [int] = [];
-    if nb_get(degs.in_d, i, 0) == 0 {
-      q' = q.push(i);
-    };
+    q' = if nb_get(degs.in_d, i, 0) == 0 then q.push(i) else q;
   }.q;
   kahn = loop head {
     initial q = seeds;
@@ -388,9 +390,11 @@ nb_int_str(n: int) -> Utf8String = if n == -9223372036854775807 - 1 { "-92233720
   "-" ++ nb_nat_str(-n)
 } else { nb_nat_str(n) };
 
+local nb_jf(k: Utf8String, v: int) -> Utf8String = ",\"" ++ k ++ "\":" ++ nb_int_str(v);
+
 /// Serializes evaluated [NbState] [st] to a deterministic `.znb` RFC-8259 JSON envelope.
 nb_serialize_znb(st: NbState) -> Utf8String = if !st.ok {
-  "{\"schema_version\":1,\"format\":\"znb\",\"ok\":false,\"err\":" ++ nb_int_str(st.err) ++ "}"
+  "{\"schema_version\":1,\"format\":\"znb\",\"ok\":false" ++ nb_jf("err", st.err) ++ "}"
 } else {
   cells = loop i {
     while i < st.graph.n;
@@ -401,33 +405,28 @@ nb_serialize_znb(st: NbState) -> Utf8String = if !st.ok {
       >= 0 { "[" ++ nb_int_str(a) ++ "]" } else if b >= 0 { "[" ++ nb_int_str(b) ++ "]" } else { "[]" };
     row = "{\"id\":"
       ++ nb_int_str(i)
-      ++ ",\"op\":"
-      ++ nb_int_str(nb_get(st.graph.ops, i, 0))
+      ++ nb_jf("op", nb_get(st.graph.ops, i, 0))
       ++ ",\"stratum\":\""
       ++ nb_stratum_name(nb_get(st.eff_strata, i, 0))
-      ++ "\",\"val\":"
-      ++ nb_int_str(nb_get(st.out_vals, i, 0))
-      ++ ",\"digest\":"
-      ++ nb_int_str(nb_get(st.out_digests, i, 0))
+      ++ "\""
+      ++ nb_jf("val", nb_get(st.out_vals, i, 0))
+      ++ nb_jf("digest", nb_get(st.out_digests, i, 0))
       ++ ",\"deps\":"
       ++ deps
       ++ "}";
     out' = out ++ if i == 0 { "" } else { "," } ++ row;
   }.out;
-  "{\"schema_version\":1,\"format\":\"znb\",\"ok\":true,\"cell_count\":"
-    ++ nb_int_str(st.graph.n)
-    ++ ",\"notebook_digest\":"
-    ++ nb_int_str(st.total_digest)
-    ++ ",\"eval_count\":"
-    ++ nb_int_str(st.eval_count)
-    ++ ",\"cutoff_count\":"
-    ++ nb_int_str(st.cutoff_count)
+  "{\"schema_version\":1,\"format\":\"znb\",\"ok\":true"
+    ++ nb_jf("cell_count", st.graph.n)
+    ++ nb_jf("notebook_digest", st.total_digest)
+    ++ nb_jf("eval_count", st.eval_count)
+    ++ nb_jf("cutoff_count", st.cutoff_count)
     ++ ",\"cells\":["
     ++ cells
     ++ "]}"
 };
 
-nb_byte(bs: Bytes, i: int) -> int = if i < 0 || i >= bs.len { -1 } else { bs.get(i) else #outOfBounds -> -1 };
+nb_byte(bs: Bytes, i: int) -> int[-1..=255] = bs.get(i) else #outOfBounds -> -1;
 
 local nb_match_bytes(bs: Bytes, pos: int, pat: [int]) -> bool = if pos < 0 || pos + pat.len > bs.len {
   false
@@ -456,18 +455,22 @@ nb_validate_znb_bytes(bs: Bytes) -> NbZnbCheck = if bs.len < 20
     initial .has_tag = false;
     initial .objects = 0;
     b = nb_byte(bs, i);
-    sr = if in_str { (stack, false) } else if b == 123 { (stack.push(125), false) } else if b == 91 {
-      (stack.push(93), false)
-    } else if b == 125 || b == 93 {
-      match stack.pop() { #empty -> (stack, true), (rest, exp) -> (rest, exp != b) }
-    } else { (stack, false) };
+    sr = if in_str { (stack, false) } else {
+      match b {
+        123 -> (stack.push(125), false),
+        91 -> (stack.push(93), false),
+        125 -> match stack.pop() { #empty -> (stack, true), (rest, exp) -> (rest, exp != 125) },
+        93 -> match stack.pop() { #empty -> (stack, true), (rest, exp) -> (rest, exp != 93) },
+        _ -> (stack, false),
+      }
+    };
     is_fmt = !in_str && stack.len == 1 && nb_match_bytes(bs, i, [34, 102, 111, 114, 109, 97, 116, 34, 58]);
     is_znb = is_fmt && nb_match_bytes(bs, i + 9, [34, 122, 110, 98, 34]);
     stack' = sr[0];
     in_str' = if !esc && b == 34 then !in_str else in_str;
     esc' = in_str && !esc && b == 92;
     bad' = bad
-      || (b < 32 && b != 9 && b != 10 && b != 13 || in_str && b < 32)
+      || b < 32 && (in_str || !(b is int[9..=10, 13]))
       || sr[1]
       || !in_str && sr[0].len == 0 && i < bs.len - 1
       || is_fmt && (saw_fmt || !is_znb);
@@ -487,10 +490,10 @@ nb_build_narrow_waist_chain(n: int) -> NbGraph {
   cnt = max(n, 4);
   NbGraph(
     n: cnt,
-    ops: for i in 0..<cnt { if i == 0 { 0 } else if i == 1 { 3 } else { 4 } },
+    ops: for i in 0..<cnt { match i { 0 -> 0, 1 -> 3, _ -> 4 } },
     dep_a: for i in 0..<cnt { i - 1 },
     dep_b: nb_fill(cnt, -1),
-    const_vals: for i in 0..<cnt { if i == 0 { 100 } else if i == 1 { 50 } else { i mod 7 + 1 } },
+    const_vals: for i in 0..<cnt { match i { 0 -> 100, 1 -> 50, _ -> i mod 7 + 1 } },
     scale_vals: nb_fill(cnt, 1),
     base_strata: for i in 0..<cnt { if i == 0 then 2 else 0 },
   )
