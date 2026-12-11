@@ -175,6 +175,31 @@ pub(super) fn encode_zug1(prog: &RtGrammarProgram) -> Vec<u8> {
                 b.extend_from_slice(&tags_start.to_le_bytes());
                 b.extend_from_slice(&tags_len.to_le_bytes());
             }
+            RtGExpr::BitField {
+                capture_sym,
+                scalar,
+                bits,
+                lsb,
+            } => {
+                b.push(8);
+                b.extend_from_slice(&capture_sym.unwrap_or(u32::MAX).to_le_bytes());
+                b.push(match scalar {
+                    RtScalarType::Int => 0,
+                    RtScalarType::U8 => 1,
+                    RtScalarType::U16 => 2,
+                    RtScalarType::U32 => 3,
+                    RtScalarType::U64 => 4,
+                    RtScalarType::I8 => 5,
+                    RtScalarType::I16 => 6,
+                    RtScalarType::I32 => 7,
+                    RtScalarType::I64 => 8,
+                    RtScalarType::F32 => 9,
+                    RtScalarType::F64 => 10,
+                    RtScalarType::Bool => 11,
+                });
+                b.push(*bits);
+                b.push(u8::from(*lsb));
+            }
         }
     }
     b.extend_from_slice(&(prog.children.len() as u32).to_le_bytes());
@@ -1354,5 +1379,361 @@ fn text_parse_recover_and_print_cover_all_branches_lr_unions_choices_and_errors(
     assert!(matches!(
         parse_text(&p_extra, phrase_many_r, "x x"),
         RtGrammarOutcome::Ok(_)
+    ));
+}
+
+#[test]
+fn cov_bitfield_decode_parse_print_and_error_paths() {
+    // 1. ZUG1 tag 8 encode/decode round-trip (MSB + LSB + Bool + Signed + Unsigned + 64-bit).
+    let bf_exprs = vec![
+        RtGExpr::BitField {
+            capture_sym: Some(1),
+            scalar: RtScalarType::U8,
+            bits: 4,
+            lsb: false,
+        },
+        RtGExpr::BitField {
+            capture_sym: Some(2),
+            scalar: RtScalarType::I8,
+            bits: 4,
+            lsb: false,
+        },
+        RtGExpr::BitField {
+            capture_sym: Some(3),
+            scalar: RtScalarType::Bool,
+            bits: 1,
+            lsb: true,
+        },
+        RtGExpr::BitField {
+            capture_sym: Some(4),
+            scalar: RtScalarType::U8,
+            bits: 7,
+            lsb: true,
+        },
+        RtGExpr::BitField {
+            capture_sym: Some(5),
+            scalar: RtScalarType::I64,
+            bits: 64,
+            lsb: false,
+        },
+        RtGExpr::Seq { start: 0, len: 5 },
+    ];
+    let prog = base_prog(
+        RtGrammarMode::Binary,
+        vec![rule(
+            "Bf",
+            RtRuleKind::StructBinary,
+            false,
+            5,
+            vec![1, 2, 3, 4, 5],
+        )],
+        bf_exprs,
+        vec![0, 1, 2, 3, 4],
+        vec![],
+    );
+    let blob = encode_zug1(&prog);
+    assert_eq!(decode_zug1(&blob), Some(prog.clone()));
+
+    // Round-trip: nibble(0xA)=10, signed4(-3 => 0b1101) => byte 0 = 0xAD;
+    // lsb bool(true) + lsb 7-bit(0x55) => byte 1 = (0x55 << 1) | 1 = 0xAB;
+    // 64-bit signed (-42).
+    let sample = RtGrammarVal::Record(vec![
+        (1, RtGrammarVal::Int(10)),
+        (2, RtGrammarVal::Int(-3)),
+        (3, RtGrammarVal::Bool(true)),
+        (4, RtGrammarVal::Int(0x55)),
+        (5, RtGrammarVal::Int(-42)),
+    ]);
+    let wire = match serialize_bytes(&prog, 0, &sample) {
+        RtGrammarOutcome::Ok(RtGrammarVal::Bytes(w)) => w,
+        other => {
+            assert!(
+                matches!(other, RtGrammarOutcome::Ok(RtGrammarVal::Bytes(_))),
+                "valid bitfield struct prints: {other:?}"
+            );
+            Vec::new()
+        }
+    };
+    assert_eq!(wire[0], 0xAD);
+    assert_eq!(wire[1], 0xAB);
+    assert_eq!(&wire[2..10], (-42i64).to_be_bytes());
+    let parsed = match parse_bytes(&prog, 0, &wire) {
+        RtGrammarOutcome::Ok(v) => v,
+        other => {
+            assert!(
+                matches!(other, RtGrammarOutcome::Ok(_)),
+                "expected bitfield parse ok: {other:?}"
+            );
+            RtGrammarVal::NoneAtom
+        }
+    };
+    assert_eq!(parsed, sample);
+
+    // 2. Truncated input fails closed.
+    assert!(matches!(
+        parse_bytes(&prog, 0, &wire[..3]),
+        RtGrammarOutcome::SyntaxError(_)
+    ));
+
+    // 3. Out-of-range & wrong-kind encode fail closed (Bool/signed/unsigned/float/missing field/no capture).
+    for bad_fields in [
+        vec![
+            (1, RtGrammarVal::Int(-1)),
+            (2, RtGrammarVal::Int(0)),
+            (3, RtGrammarVal::Bool(false)),
+            (4, RtGrammarVal::Int(0)),
+            (5, RtGrammarVal::Int(0)),
+        ],
+        vec![
+            (1, RtGrammarVal::Int(16)),
+            (2, RtGrammarVal::Int(0)),
+            (3, RtGrammarVal::Bool(false)),
+            (4, RtGrammarVal::Int(0)),
+            (5, RtGrammarVal::Int(0)),
+        ],
+        vec![
+            (1, RtGrammarVal::Bool(true)),
+            (2, RtGrammarVal::Int(0)),
+            (3, RtGrammarVal::Bool(false)),
+            (4, RtGrammarVal::Int(0)),
+            (5, RtGrammarVal::Int(0)),
+        ],
+        vec![
+            (1, RtGrammarVal::Int(1)),
+            (2, RtGrammarVal::Int(-9)),
+            (3, RtGrammarVal::Bool(false)),
+            (4, RtGrammarVal::Int(0)),
+            (5, RtGrammarVal::Int(0)),
+        ],
+        vec![
+            (1, RtGrammarVal::Int(1)),
+            (2, RtGrammarVal::Int(8)),
+            (3, RtGrammarVal::Bool(false)),
+            (4, RtGrammarVal::Int(0)),
+            (5, RtGrammarVal::Int(0)),
+        ],
+        vec![
+            (1, RtGrammarVal::Int(1)),
+            (2, RtGrammarVal::Bool(false)),
+            (3, RtGrammarVal::Bool(false)),
+            (4, RtGrammarVal::Int(0)),
+            (5, RtGrammarVal::Int(0)),
+        ],
+        vec![
+            (1, RtGrammarVal::Int(1)),
+            (2, RtGrammarVal::Int(0)),
+            (3, RtGrammarVal::Int(1)),
+            (4, RtGrammarVal::Int(0)),
+            (5, RtGrammarVal::Int(0)),
+        ],
+        vec![(1, RtGrammarVal::Int(1))],
+    ] {
+        assert!(matches!(
+            serialize_bytes(&prog, 0, &RtGrammarVal::Record(bad_fields)),
+            RtGrammarOutcome::Invalid
+        ));
+    }
+
+    // 4. Invalid bit widths (0 / 65), float scalar, u64 overflow (> i64::MAX), no-capture, and misaligned non-bitfield.
+    for (expr, bytes_in) in [
+        (
+            RtGExpr::BitField {
+                capture_sym: Some(1),
+                scalar: RtScalarType::U8,
+                bits: 0,
+                lsb: false,
+            },
+            vec![0u8],
+        ),
+        (
+            RtGExpr::BitField {
+                capture_sym: Some(1),
+                scalar: RtScalarType::U64,
+                bits: 65,
+                lsb: false,
+            },
+            vec![0u8; 16],
+        ),
+        (
+            RtGExpr::BitField {
+                capture_sym: Some(1),
+                scalar: RtScalarType::F32,
+                bits: 8,
+                lsb: false,
+            },
+            vec![0u8],
+        ),
+        (
+            RtGExpr::BitField {
+                capture_sym: Some(1),
+                scalar: RtScalarType::U64,
+                bits: 64,
+                lsb: false,
+            },
+            vec![0xFFu8; 8],
+        ),
+        (
+            RtGExpr::BitField {
+                capture_sym: None,
+                scalar: RtScalarType::U8,
+                bits: 8,
+                lsb: false,
+            },
+            vec![0u8],
+        ),
+    ] {
+        let p = base_prog(
+            RtGrammarMode::Binary,
+            vec![rule("Bad", RtRuleKind::StructBinary, false, 0, vec![1])],
+            vec![expr],
+            vec![],
+            vec![],
+        );
+        let dummy = RtGrammarVal::Record(vec![(1, RtGrammarVal::Int(0))]);
+        if matches!(
+            p.exprs[0],
+            RtGExpr::BitField {
+                capture_sym: None,
+                ..
+            }
+        ) {
+            assert!(matches!(
+                parse_bytes(&p, 0, &bytes_in),
+                RtGrammarOutcome::Ok(_)
+            ));
+            assert!(matches!(
+                serialize_bytes(&p, 0, &dummy),
+                RtGrammarOutcome::Invalid
+            ));
+        } else {
+            assert!(matches!(
+                parse_bytes(&p, 0, &bytes_in),
+                RtGrammarOutcome::SyntaxError(_)
+            ));
+            if !matches!(
+                p.exprs[0],
+                RtGExpr::BitField {
+                    scalar: RtScalarType::U64,
+                    bits: 64,
+                    ..
+                }
+            ) {
+                assert!(matches!(
+                    serialize_bytes(&p, 0, &dummy),
+                    RtGrammarOutcome::Invalid
+                ));
+            }
+        }
+    }
+
+    // 5. Misaligned non-bitfield item after a 3-bit bitfield fails closed on both parse & print.
+    let mis = base_prog(
+        RtGrammarMode::Binary,
+        vec![rule("Mis", RtRuleKind::StructBinary, false, 3, vec![1, 2])],
+        vec![
+            RtGExpr::BitField {
+                capture_sym: Some(1),
+                scalar: RtScalarType::U8,
+                bits: 3,
+                lsb: false,
+            },
+            RtGExpr::Scalar(RtScalarType::U8),
+            item(Some(2), 1, RtRepeatKind::Once),
+            RtGExpr::Seq { start: 0, len: 2 },
+        ],
+        vec![0, 2],
+        vec![],
+    );
+    assert!(matches!(
+        parse_bytes(&mis, 0, &[0xFF, 0xFF]),
+        RtGrammarOutcome::SyntaxError(_)
+    ));
+    assert!(matches!(
+        serialize_bytes(
+            &mis,
+            0,
+            &RtGrammarVal::Record(vec![(1, RtGrammarVal::Int(1)), (2, RtGrammarVal::Int(2)),])
+        ),
+        RtGrammarOutcome::Invalid
+    ));
+
+    // 6. Unclosed trailing bitfield (5 bits != byte boundary) fails closed on parse & print.
+    let unclosed = base_prog(
+        RtGrammarMode::Binary,
+        vec![rule("Unc", RtRuleKind::StructBinary, false, 0, vec![1])],
+        vec![RtGExpr::BitField {
+            capture_sym: Some(1),
+            scalar: RtScalarType::U8,
+            bits: 5,
+            lsb: false,
+        }],
+        vec![],
+        vec![],
+    );
+    assert!(matches!(
+        parse_bytes(&unclosed, 0, &[0xFF]),
+        RtGrammarOutcome::SyntaxError(_)
+    ));
+    assert!(matches!(
+        serialize_bytes(
+            &unclosed,
+            0,
+            &RtGrammarVal::Record(vec![(1, RtGrammarVal::Int(1))])
+        ),
+        RtGrammarOutcome::Invalid
+    ));
+
+    // 7. ZUG1 corrupt tag-8 bitfield decode fails closed (bad scalar / bits=0 / bits=65 / bad lsb flag).
+    let single_bf = base_prog(
+        RtGrammarMode::Binary,
+        vec![rule("A", RtRuleKind::StructBinary, false, 0, vec![1])],
+        vec![RtGExpr::BitField {
+            capture_sym: Some(1),
+            scalar: RtScalarType::U8,
+            bits: 8,
+            lsb: false,
+        }],
+        vec![],
+        vec![],
+    );
+    let b = encode_zug1(&single_bf);
+    // Trailing 8 bytes are empty children_len (u32) + tags_len (u32).
+    let expr_end = b.len() - 8;
+    for (idx, bad_val) in [
+        (expr_end - 3, 99u8),
+        (expr_end - 2, 0u8),
+        (expr_end - 2, 65u8),
+        (expr_end - 1, 2u8),
+    ] {
+        let mut corrupt = b.clone();
+        corrupt[idx] = bad_val;
+        assert!(decode_zug1(&corrupt).is_none());
+    }
+    assert!(decode_zug1(&b[..expr_end - 1]).is_none());
+
+    // 8. Text parser/printer reject BitField cleanly without panicking.
+    let txt_bf = base_prog(
+        RtGrammarMode::Text,
+        vec![rule("T", RtRuleKind::StructPhrase, false, 0, vec![1])],
+        vec![RtGExpr::BitField {
+            capture_sym: Some(1),
+            scalar: RtScalarType::U8,
+            bits: 4,
+            lsb: false,
+        }],
+        vec![],
+        vec![],
+    );
+    assert!(matches!(
+        parse_text(&txt_bf, 0, "a"),
+        RtGrammarOutcome::SyntaxError(_)
+    ));
+    assert!(matches!(
+        serialize_text(
+            &txt_bf,
+            0,
+            &RtGrammarVal::Record(vec![(1, RtGrammarVal::Int(1))])
+        ),
+        RtGrammarOutcome::Invalid
     ));
 }

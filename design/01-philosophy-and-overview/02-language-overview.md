@@ -256,6 +256,7 @@ energy = m * v * v / 2;  // energy::units == "J" (kg m^2/s^2)
 // Rejected: `bad = energy + force;` (incompatible units: J vs N)
 
 // 11 — Embedded grammar: one declaration yields type, parser, and canonical serializer.
+// Binary bit-packed protocols (RFC 791/793 TCP/IP): see `02-02 §7.1` & `zed/lib/net/tcp_ip_stack.zed`.
 struct Vec3 grammar { "(" x: f64 "," y: f64 "," z: f64 ")" }
 
 v = Vec3.parseText("(1.0, 2.0, 3.0)") else #syntaxError -> Vec3(x: 0.0, y: 0.0, z: 0.0);

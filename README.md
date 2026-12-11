@@ -68,6 +68,7 @@ main() -> int {
 - [`zed/grammar/`](zed/grammar/) — PEG lexical, surface syntax, and notation grammars
 - [`zed/prelude/`](zed/prelude/) — standard Zed prelude library (`core.zed`, `math.zed`, `text.zed`, `interval_set.zed`, `algebras.zed`, `linalg.zed`, `codec.zed`, `codec_text.zed`, `codec_bin.zed`), embedded at compile time
 - [`zed/corpus/`](zed/corpus/) — 31 end-to-end reference Zed programs, input/output fixtures, and standalone Rust reference oracle (`zed/corpus/ref/`)
+- [`zed/lib/`](zed/lib/) — pure-Zed protocol and library modules (including declarative RFC 791/793 binary-grammar TCP/IP + DAYTIME in [`zed/lib/net/tcp_ip_stack.zed`](zed/lib/net/tcp_ip_stack.zed))
 - [`zed/selfhost/`](zed/selfhost/) & [`zed/backend/`](zed/backend/) — pure-Zed self-hosting compiler port and native/Wasm/GPU target emitters
 
 ---

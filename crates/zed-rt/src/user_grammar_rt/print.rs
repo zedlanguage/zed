@@ -174,7 +174,7 @@ fn push_expr_print<'a>(
             }
             _ => false,
         },
-        RtGExpr::BytesLit(_) | RtGExpr::Scalar(_) => false,
+        RtGExpr::BytesLit(_) | RtGExpr::Scalar(_) | RtGExpr::BitField { .. } => false,
     }
 }
 

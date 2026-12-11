@@ -87,3 +87,43 @@ fn grammar_block_deep_nesting_hits_depth_bound_cleanly() -> TestRes {
     assert!(!parsed.errors.is_empty(), "expected depth error");
     Ok(())
 }
+
+#[test]
+fn long_binary_grammar_formats_multiline_under_110_cols_idempotently() -> TestRes {
+    let src = "\
+struct IpHeader grammar {
+  version: u8 with bits(4) with bitorder(#msb)
+  headerSize: u8 with bits(4) with bitorder(#msb)
+  typeOfService: u8
+  length: u16 with endian(#big)
+  identification: u16 with endian(#big)
+  flags: u8 with bits(3) with bitorder(#msb)
+  offset: u16 with bits(13) with endian(#big) with bitorder(#msb)
+  timeToLive: u8
+  protocol: u8
+  checksum: u16 with endian(#big)
+  sourceAddress: u32 with endian(#big)
+  destinationAddress: u32 with endian(#big)
+}
+struct AltGrammar grammar {
+  \"(\" escaped: \"a\\\"b\"
+  | alt_item: (alpha | digit)+
+  | tail: \"end\"
+}
+";
+    let f1 = format_source_canonical(FileId(60), src)?;
+    let f2 = format_source_canonical(FileId(61), &f1.formatted)?;
+    assert_eq!(f1.formatted, f2.formatted);
+    assert!(
+        f1.formatted
+            .contains("\n  version: u8 with bits(4) with bitorder(#msb)\n")
+    );
+    for (idx, line) in f1.formatted.lines().enumerate() {
+        assert!(
+            line.chars().count() <= 110,
+            "line {} exceeded 110 cols: {line}",
+            idx + 1
+        );
+    }
+    Ok(())
+}

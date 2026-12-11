@@ -118,7 +118,9 @@ fn collect_type_decl_nodes(
                 ty,
                 ..
             }) => {
-                if let Some(def_id) = inputs.resolved.decl_def(decl_id) {
+                if let Some(def_id) = inputs.resolved.decl_def(decl_id)
+                    && env.r7.user_grammars.rule_by_name(*name).is_none()
+                {
                     nodes.push(TypeDeclNode {
                         def_id,
                         name: *name,
@@ -134,6 +136,7 @@ fn collect_type_decl_nodes(
                 name, type_params, ..
             }) => {
                 if let Some(def_id) = inputs.resolved.decl_def(decl_id)
+                    && env.r7.user_grammars.rule_by_name(*name).is_none()
                     && let Some(plan) =
                         collect_raw_struct_fields(env, inputs.ast, inputs.interner, def_id)
                 {
@@ -387,7 +390,7 @@ fn commit_cyclic_struct_member(
 /// Checks `.fold` eligibility for any closed member of a cyclic type SCC,
 /// including Bekič back-substituted non-head members (e.g. `OddList = #odd(int, Mu(EvenList))`)
 /// whose outermost node is a strictly-positive value constructor wrapping a `Mu`.
-fn is_scc_member_fold_eligible(arena: &TypeArena, root: TypeId) -> bool {
+pub(in crate::rec) fn is_scc_member_fold_eligible(arena: &TypeArena, root: TypeId) -> bool {
     if !arena.contains_mu(root) {
         return false;
     }

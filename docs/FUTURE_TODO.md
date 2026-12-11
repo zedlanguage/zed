@@ -104,3 +104,12 @@ Post-completion goal: build out the production web-server stack in pure Zed + `l
 3. **Workload Primitives & Full HttpArena Execution:**
    - Fast JSON serialization/deserialization, streaming on-the-fly response compression (`gzip`/`deflate`/brotli/zstd), static/upload file handling, database-backed endpoints (e.g. SQLite via `@foreign` or Zed `store(...)` under concurrent load), and mixed-traffic / resilience stress workloads.
    - Package containerized, CPU-pinned Zed server entries (Production & Tuned categories) and run the complete [HttpArena](https://http-arena.com/) benchmark matrix, capturing throughput, p50/p99/p99.9 latency, memory/RSS, and hardware-PMU profiles for optimization follow-ups.
+
+---
+
+## 5. Cross-Language FFI Scope Interface (from EVCS 2023 Scope Graphs)
+
+Reference: Aron Zwaan & Hendrik van Antwerpen, *"Scope Graphs: The Story so Far"* (OASIcs, Vol. 109, EVCS 2023), <https://aronzwaan.github.io/assets/evcs-scope-graphs.pdf>.
+
+- **Actively scheduled in [`docs/plan_dag.md`](plan_dag.md) (`R9-02c/scope-graph-resolver`):** (1) per-symbol / per-query incremental early cutoff in `IncrementalWorkspaceSession`, (2) immutable scope-parent + visibility edge index persisted on `ResolvedUnit` for type-directed LSP `textDocument/completion` and `O(depth)` capture-avoiding `--rename`, (3) concise normative name-binding reachability/visibility table in `design/02-lexical-and-syntax/02-grammar-and-surface.md` (mirrored in Lean 4), and (4) unified post-check field/method resolution table for LSP and refactoring.
+- **Post-completion candidate:** Model imported `@foreign` C/Wasm/GPU ABI headers as read-only external scope nodes with pinned ABI signatures so hover, go-to-definition, capture-safe rename, and `zedc abi` share a single cross-language resolution interface without whole-program rule-set merging.

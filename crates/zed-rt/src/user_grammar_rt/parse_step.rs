@@ -114,7 +114,7 @@ pub(super) fn enter_expr<'a>(
             ))));
             *entering = Some((*primary, at, phrase));
         }
-        RtGExpr::BytesLit(_) | RtGExpr::Scalar(_) => *cur_res = None,
+        RtGExpr::BytesLit(_) | RtGExpr::Scalar(_) | RtGExpr::BitField { .. } => *cur_res = None,
     }
 }
 

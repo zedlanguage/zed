@@ -299,13 +299,13 @@ fn validate_binary_leaf(
                     scalar: sc.as_str().to_owned(),
                 });
             }
-            if bits < 8 && !flags.has_bitorder {
+            if !bits.is_multiple_of(8) && !flags.has_bitorder {
                 return Err(GrammarVerifyError::MissingBitOrder {
                     rule: rname.to_owned(),
                     bits,
                 });
             }
-            let needs_align = bits > 8 || (bits == 8 && !flags.has_bitorder);
+            let needs_align = bits >= 8 && !flags.has_bitorder;
             Ok((needs_align, Some(u64::from(bits))))
         }
         GExpr::BytesLit(b) => Ok((true, Some((b.len() as u64).saturating_mul(8)))),

@@ -126,6 +126,11 @@ pub(super) enum BuildTask {
     Static(&'static str),
     Char(char),
     Sym(SymId),
+    SymSlice {
+        sym: SymId,
+        start: u32,
+        len: u32,
+    },
     Line,
     SoftLine,
     HardLine,
@@ -232,6 +237,13 @@ impl<'a> CanonFmt<'a> {
                 let d = self.docs.text(text);
                 self.emit_doc(d);
             }
+            BuildTask::SymSlice { sym, start, len } => {
+                let text = self.sym(sym);
+                let s = start as usize;
+                let e = s.saturating_add(len as usize).min(text.len());
+                let d = self.docs.text(&text[s..e]);
+                self.emit_doc(d);
+            }
             BuildTask::Line => self.emit_doc(self.docs.line()),
             BuildTask::SoftLine => self.emit_doc(self.docs.soft_line()),
             BuildTask::HardLine => self.emit_doc(self.docs.hard_line()),
@@ -336,6 +348,10 @@ impl<'a> CanonFmt<'a> {
 
     pub(super) fn push_sym(&mut self, s: SymId) {
         self.tasks.push(BuildTask::Sym(s));
+    }
+
+    pub(super) fn push_sym_slice(&mut self, sym: SymId, start: u32, len: u32) {
+        self.tasks.push(BuildTask::SymSlice { sym, start, len });
     }
 
     pub(super) fn push_line(&mut self) {

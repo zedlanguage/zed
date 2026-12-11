@@ -77,3 +77,72 @@ fn final_narrowing_pass_widens_underapproximated_candidate() {
     let i42 = env.arena.int_singleton(Int::from(42i64));
     assert!(is_subtype(&env.arena, i42, got).unwrap_or(false));
 }
+
+#[test]
+fn scc_member_fold_eligible_non_mu_wrappers() {
+    let mut interner = Interner::new();
+    let nil_sym = interner.intern("nil");
+    let cons_sym = interner.intern("cons");
+    let tag_sym = interner.intern("wrap");
+    let f_sym = interner.intern("f");
+    let mut arena = zed_types::TypeArena::new();
+
+    let v0 = arena.mu_var(0);
+    let nil = arena.atom(nil_sym);
+    let cons_pair = arena.tuple([arena.int_ty, v0]);
+    let cons = arena.atom_payload(cons_sym, cons_pair);
+    let list_body = arena.union([nil, cons]);
+    let good_mu = arena.mu(None, list_body).unwrap_or(arena.never);
+
+    let bad_body = arena.func([v0], arena.int_ty);
+    let bad_mu = arena.mu(None, bad_body).unwrap_or(arena.never);
+
+    // Non-Mu returns false; direct Mu delegates to is_fold_eligible.
+    assert!(!crate::rec::types::is_scc_member_fold_eligible(
+        &arena,
+        arena.int_ty
+    ));
+    assert!(crate::rec::types::is_scc_member_fold_eligible(
+        &arena, good_mu
+    ));
+    assert!(!crate::rec::types::is_scc_member_fold_eligible(
+        &arena, bad_mu
+    ));
+
+    // Strictly positive non-Mu wrappers (Union, Tuple, Record, AtomPayload, Array, finite Morphism).
+    let arr = arena.array(good_mu);
+    let fin_map = arena.bounded_morphism(arena.never, arena.bool_ty, good_mu, true);
+    let rec = arena.record([(f_sym, arr)]);
+    let tup = arena.tuple([arena.int_ty, rec, fin_map, good_mu]);
+    let wrapped = arena.atom_payload(tag_sym, tup);
+    let union_ok = arena.union([nil, wrapped]);
+    assert!(crate::rec::types::is_scc_member_fold_eligible(
+        &arena, union_ok
+    ));
+
+    // Wrapped non-foldable Mu returns false.
+    let bad_tup = arena.tuple([bad_mu]);
+    assert!(!crate::rec::types::is_scc_member_fold_eligible(
+        &arena, bad_tup
+    ));
+
+    // Morphism with Mu in guarantee/permission or non-finite permission returns false.
+    let bad_g = arena.bounded_morphism(good_mu, arena.bool_ty, arena.int_ty, true);
+    let bad_p = arena.bounded_morphism(arena.never, good_mu, arena.int_ty, true);
+    let bad_inf = arena.bounded_morphism(arena.never, arena.int_ty, good_mu, false);
+    assert!(!crate::rec::types::is_scc_member_fold_eligible(
+        &arena, bad_g
+    ));
+    assert!(!crate::rec::types::is_scc_member_fold_eligible(
+        &arena, bad_p
+    ));
+    assert!(!crate::rec::types::is_scc_member_fold_eligible(
+        &arena, bad_inf
+    ));
+
+    // Wildcard non-container (Func) wrapping a Mu returns false.
+    let fn_wrap = arena.func([good_mu], arena.int_ty);
+    assert!(!crate::rec::types::is_scc_member_fold_eligible(
+        &arena, fn_wrap
+    ));
+}

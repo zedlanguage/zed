@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 
 mod binary;
+mod bitfield;
 mod decode;
 mod parse;
 mod parse_step;
@@ -170,6 +171,17 @@ pub enum RtGExpr {
         tags_start: u32,
         /// Number of tags.
         tags_len: u16,
+    },
+    /// Bit-packed binary scalar field (`with bits(1..=64)` and `with bitorder(#msb | #lsb)`).
+    BitField {
+        /// Optional captured record field symbol ID.
+        capture_sym: Option<u32>,
+        /// Underlying scalar signedness/kind.
+        scalar: RtScalarType,
+        /// Exact bit width (`1..=64`).
+        bits: u8,
+        /// `false` for MSB-first (network bit order), `true` for LSB-first.
+        lsb: bool,
     },
 }
 

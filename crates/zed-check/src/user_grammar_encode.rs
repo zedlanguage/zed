@@ -8,12 +8,58 @@
 use zed_hash::FastHashMap;
 use zed_intern::{Interner, SymId};
 use zed_syntax::user_grammar::{
-    CharClass, Endianness, GExpr, GExprId, GrammarFacet, GrammarMode, GrammarVerifyReport,
-    RepeatKind, RuleKind, ScalarType, UserGrammarSpec,
+    BitOrder, CharClass, Endianness, GExpr, GExprId, GrammarFacet, GrammarMode,
+    GrammarVerifyReport, RepeatKind, RuleKind, ScalarType, UserGrammarSpec,
 };
 
 /// Four-byte magic prefix matching `zed_rt::ZUG1_MAGIC`.
 const ZUG1_MAGIC: &[u8; 4] = b"ZUG1";
+
+/// Fail-closed byte buffer tracking integer-narrowing or table-lookup errors
+/// without per-site `?` boilerplate.
+struct Zug1Buf {
+    out: Vec<u8>,
+    failed: bool,
+}
+
+impl Zug1Buf {
+    fn with_capacity(cap: usize) -> Self {
+        Self {
+            out: Vec::with_capacity(cap),
+            failed: false,
+        }
+    }
+
+    fn push(&mut self, b: u8) {
+        self.out.push(b);
+    }
+
+    fn extend(&mut self, bytes: &[u8]) {
+        self.out.extend_from_slice(bytes);
+    }
+
+    fn push_u16(&mut self, v: u16) {
+        self.out.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn push_u32(&mut self, v: u32) {
+        self.out.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn push_u16_len(&mut self, n: usize) {
+        match u16::try_from(n) {
+            Ok(v) => self.push_u16(v),
+            Err(_) => self.failed = true,
+        }
+    }
+
+    fn push_u32_len(&mut self, n: usize) {
+        match u32::try_from(n) {
+            Ok(v) => self.push_u32(v),
+            Err(_) => self.failed = true,
+        }
+    }
+}
 
 /// Encodes a verified `UserGrammarSpec` into a compact `ZUG1` bytecode blob
 /// mapping every captured field and `#syntaxError` / `pos` / `expected` / `#none`
@@ -25,75 +71,77 @@ pub(crate) fn encode_zug1(
     meta_syms: (SymId, SymId, SymId, SymId),
 ) -> Option<Vec<u8>> {
     let (syntax_err_sym, pos_sym, expected_sym, none_sym) = meta_syms;
+    let mut buf = Zug1Buf::with_capacity(256 + spec.exprs.len() * 16);
     let mut rule_idx_by_name: FastHashMap<&str, u32> = FastHashMap::default();
     for (idx, r) in spec.rules.iter().enumerate() {
-        rule_idx_by_name.insert(spec.sym_str(r.name), u32::try_from(idx).ok()?);
+        let Ok(ridx) = u32::try_from(idx) else {
+            return None;
+        };
+        rule_idx_by_name.insert(spec.sym_str(r.name), ridx);
     }
 
-    let mut out = Vec::with_capacity(256 + spec.exprs.len() * 16);
-    out.extend_from_slice(ZUG1_MAGIC);
-    out.push(match report.mode {
+    buf.extend(ZUG1_MAGIC);
+    buf.push(match report.mode {
         GrammarMode::Text => 0,
         GrammarMode::Binary => 1,
     });
-    push_u32(&mut out, syntax_err_sym.0);
-    push_u32(&mut out, pos_sym.0);
-    push_u32(&mut out, expected_sym.0);
-    push_u32(&mut out, none_sym.0);
+    buf.push_u32(syntax_err_sym.0);
+    buf.push_u32(pos_sym.0);
+    buf.push_u32(expected_sym.0);
+    buf.push_u32(none_sym.0);
 
-    encode_rules(spec, report, unit_interner, &mut out)?;
-    let (children, tags) = encode_exprs(spec, &rule_idx_by_name, unit_interner, &mut out)?;
-    push_u32(&mut out, u32::try_from(children.len()).ok()?);
+    encode_rules(spec, report, unit_interner, &mut buf);
+    let (children, tags) = encode_exprs(spec, &rule_idx_by_name, unit_interner, &mut buf);
+    buf.push_u32_len(children.len());
     for c in children {
-        push_u32(&mut out, c);
+        buf.push_u32(c);
     }
-    push_u32(&mut out, u32::try_from(tags.len()).ok()?);
+    buf.push_u32_len(tags.len());
     for t in tags {
-        out.extend_from_slice(&t.to_le_bytes());
+        buf.extend(&t.to_le_bytes());
     }
-    Some(out)
+    (!buf.failed).then_some(buf.out)
 }
 
 fn encode_rules(
     spec: &UserGrammarSpec,
     report: &GrammarVerifyReport,
     unit_interner: &Interner,
-    out: &mut Vec<u8>,
-) -> Option<()> {
-    push_u32(out, u32::try_from(spec.rules.len()).ok()?);
+    buf: &mut Zug1Buf,
+) {
+    buf.push_u32_len(spec.rules.len());
     for (idx, rule) in spec.rules.iter().enumerate() {
         let info = &report.rules[idx];
         let name = spec.sym_str(rule.name);
-        push_u16(out, u16::try_from(name.len()).ok()?);
-        out.extend_from_slice(name.as_bytes());
-        out.push(match info.kind {
+        buf.push_u16_len(name.len());
+        buf.extend(name.as_bytes());
+        buf.push(match info.kind {
             RuleKind::StructPhrase => 0,
             RuleKind::BinaryStruct => 1,
             RuleKind::Token => 2,
             RuleKind::Union => 3,
         });
-        out.push(u8::from(info.left_recursive));
-        push_u32(out, rule.body.0);
+        buf.push(u8::from(info.left_recursive));
+        buf.push_u32(rule.body.0);
         let mut field_syms = collect_rule_field_syms(spec, rule.body, unit_interner);
         field_syms.sort_unstable();
         field_syms.dedup();
-        push_u16(out, u16::try_from(field_syms.len()).ok()?);
+        buf.push_u16_len(field_syms.len());
         for s in field_syms {
-            push_u32(out, s);
+            buf.push_u32(s);
         }
     }
-    Some(())
 }
 
 fn encode_exprs(
     spec: &UserGrammarSpec,
     rule_idx_by_name: &FastHashMap<&str, u32>,
     unit_interner: &Interner,
-    out: &mut Vec<u8>,
-) -> Option<(Vec<u32>, Vec<i64>)> {
+    buf: &mut Zug1Buf,
+) -> (Vec<u32>, Vec<i64>) {
     let mut children: Vec<u32> = Vec::new();
     let mut tags: Vec<i64> = Vec::new();
-    push_u32(out, u32::try_from(spec.exprs.len()).ok()?);
+    buf.push_u32_len(spec.exprs.len());
     for expr in &spec.exprs {
         encode_single_expr(
             spec,
@@ -102,10 +150,10 @@ fn encode_exprs(
             unit_interner,
             &mut children,
             &mut tags,
-            out,
-        )?;
+            buf,
+        );
     }
-    Some((children, tags))
+    (children, tags)
 }
 
 fn encode_single_expr(
@@ -115,22 +163,22 @@ fn encode_single_expr(
     unit_interner: &Interner,
     children: &mut Vec<u32>,
     tags: &mut Vec<i64>,
-    out: &mut Vec<u8>,
-) -> Option<()> {
+    buf: &mut Zug1Buf,
+) {
     match expr {
         GExpr::Literal(s) => {
-            out.push(0);
-            push_u16(out, u16::try_from(s.len()).ok()?);
-            out.extend_from_slice(s.as_bytes());
+            buf.push(0);
+            buf.push_u16_len(s.len());
+            buf.extend(s.as_bytes());
         }
         GExpr::BytesLit(b) => {
-            out.push(1);
-            push_u16(out, u16::try_from(b.len()).ok()?);
-            out.extend_from_slice(b);
+            buf.push(1);
+            buf.push_u16_len(b.len());
+            buf.extend(b);
         }
         GExpr::CharClass(cc) => {
-            out.push(2);
-            out.push(match cc {
+            buf.push(2);
+            buf.push(match cc {
                 CharClass::Alpha => 0,
                 CharClass::Digit => 1,
                 CharClass::Alnum => 2,
@@ -139,24 +187,26 @@ fn encode_single_expr(
             });
         }
         GExpr::Scalar(sc) => {
-            out.push(3);
-            out.push(encode_scalar(*sc));
+            buf.push(3);
+            buf.push(encode_scalar(*sc));
         }
         GExpr::RuleRef(sym) => {
-            out.push(4);
-            push_u32(out, *rule_idx_by_name.get(spec.sym_str(*sym))?);
+            buf.push(4);
+            match rule_idx_by_name.get(spec.sym_str(*sym)) {
+                Some(&ridx) => buf.push_u32(ridx),
+                None => buf.failed = true,
+            }
         }
         GExpr::Seq { start, len } | GExpr::Choice { start, len } => {
-            out.push(if matches!(expr, GExpr::Seq { .. }) {
+            buf.push(if matches!(expr, GExpr::Seq { .. }) {
                 5
             } else {
                 6
             });
-            let cstart = u32::try_from(children.len()).ok()?;
+            buf.push_u32_len(children.len());
             let slice = spec.child_slice(*start, *len);
             children.extend(slice.iter().map(|c| c.0));
-            push_u32(out, cstart);
-            push_u16(out, u16::try_from(slice.len()).ok()?);
+            buf.push_u16_len(slice.len());
         }
         GExpr::Item {
             capture,
@@ -177,10 +227,9 @@ fn encode_single_expr(
             ),
             unit_interner,
             tags,
-            out,
-        )?,
+            buf,
+        ),
     }
-    Some(())
 }
 
 fn encode_item(
@@ -195,32 +244,29 @@ fn encode_item(
     ),
     unit_interner: &Interner,
     tags: &mut Vec<i64>,
-    out: &mut Vec<u8>,
-) -> Option<()> {
+    buf: &mut Zug1Buf,
+) {
     let (capture, primary, repeat, sep, facets_start, facets_len) = parts;
-    out.push(7);
     let cap_u32 = capture
         .and_then(|s| unit_interner.get(spec.sym_str(s)))
         .map_or(u32::MAX, |s| s.0);
-    push_u32(out, cap_u32);
-    push_u32(out, primary.0);
-    out.push(match repeat {
-        RepeatKind::One => 0,
-        RepeatKind::ZeroOrMore => 1,
-        RepeatKind::OneOrMore => 2,
-        RepeatKind::Optional => 3,
-    });
-    push_u32(out, sep.map_or(u32::MAX, |id| id.0));
-
     let mut endian = 0u8;
     let mut len_sym = u32::MAX;
     let mut tag_sym = u32::MAX;
-    let mut tags_start = 0u32;
-    let mut tags_len = 0u16;
+    let mut tags_start = 0usize;
+    let mut tags_len = 0usize;
+    let mut bits = 0u8;
+    let mut bitorder_lsb = false;
     for facet in spec.item_facets(facets_start, facets_len) {
         match facet {
             GrammarFacet::Endian(Endianness::Big) => endian = 1,
             GrammarFacet::Endian(Endianness::Little) => endian = 2,
+            GrammarFacet::Bits(b) => match u8::try_from(*b) {
+                Ok(v) => bits = v,
+                Err(_) => buf.failed = true,
+            },
+            GrammarFacet::BitOrder(BitOrder::Msb) => bitorder_lsb = false,
+            GrammarFacet::BitOrder(BitOrder::Lsb) => bitorder_lsb = true,
             GrammarFacet::Length(sym) => {
                 len_sym = unit_interner
                     .get(spec.sym_str(*sym))
@@ -233,19 +279,39 @@ fn encode_item(
                 tag_sym = unit_interner
                     .get(spec.sym_str(*tag_field))
                     .map_or(u32::MAX, |s| s.0);
-                tags_start = u32::try_from(tags.len()).ok()?;
-                tags_len = u16::try_from(ts.len()).ok()?;
+                tags_start = tags.len();
+                tags_len = ts.len();
                 tags.extend_from_slice(ts);
             }
             _ => {}
         }
     }
-    out.push(endian);
-    push_u32(out, len_sym);
-    push_u32(out, tag_sym);
-    push_u32(out, tags_start);
-    push_u16(out, tags_len);
-    Some(())
+    if bits > 0
+        && repeat == RepeatKind::One
+        && let GExpr::Scalar(sc) = spec.exprs[primary.0 as usize]
+    {
+        buf.push(8);
+        buf.push_u32(cap_u32);
+        buf.push(encode_scalar(sc));
+        buf.push(bits);
+        buf.push(u8::from(bitorder_lsb));
+        return;
+    }
+    buf.push(7);
+    buf.push_u32(cap_u32);
+    buf.push_u32(primary.0);
+    buf.push(match repeat {
+        RepeatKind::One => 0,
+        RepeatKind::ZeroOrMore => 1,
+        RepeatKind::OneOrMore => 2,
+        RepeatKind::Optional => 3,
+    });
+    buf.push_u32(sep.map_or(u32::MAX, |id| id.0));
+    buf.push(endian);
+    buf.push_u32(len_sym);
+    buf.push_u32(tag_sym);
+    buf.push_u32_len(tags_start);
+    buf.push_u16_len(tags_len);
 }
 
 const fn encode_scalar(sc: ScalarType) -> u8 {
@@ -295,12 +361,4 @@ fn collect_rule_field_syms(
         }
     }
     out
-}
-
-fn push_u16(out: &mut Vec<u8>, v: u16) {
-    out.extend_from_slice(&v.to_le_bytes());
-}
-
-fn push_u32(out: &mut Vec<u8>, v: u32) {
-    out.extend_from_slice(&v.to_le_bytes());
 }

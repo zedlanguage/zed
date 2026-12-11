@@ -190,9 +190,71 @@ GPrimary      = STRING | !'sep' Name | '(' GAlt ')'
 Normative grammar-block rules (`R7`):
 
 1. **Phrase vs. Token Grammars:** `struct Name grammar { ... }` defines a phrase grammar that skips ASCII whitespace (`[ \t\r\n]`) between items and derives `Name.parseText` and `.serializeText` (satisfying `parseText(serializeText(x)) == x`, inserting a single space between adjacent items only when concatenated text would re-lex differently). `Utf8String matching grammar { ... }` defines an exact token-level grammar with no skipped whitespace.
-2. **Binary Grammars:** Attaching format facets (`with bits(32)`, `with endian(#big)`, `with length(n)`, `with tagged(tag, 1, 2)`) defines a binary grammar with zero skipped whitespace, deriving `Name.parseBytes` and `.serializeBytes` (and no `parseText`).
+2. **Binary Grammars:** Attaching format facets (`with bits(N)` for `1..=64`, `with bitorder(#msb | #lsb)`, `with endian(#big | #little)`, `with length(n)`, `with tagged(tag, 1, 2)`) defines a binary grammar with zero skipped whitespace, deriving `Name.parseBytes` and `.serializeBytes` (and no `parseText`). Sub-byte and non-byte-aligned fields (`bits % 8 != 0`) require an explicit `with bitorder(#msb | #lsb)` facet, and the cumulative bit width of every binary struct **MUST** reach a byte boundary (`total_bits % 8 == 0`) at compile time.
 3. **Captures and Character Classes:** `p*`, `p+`, and `p sep q` (1+ separated list; `(p sep q)?` for 0+) capture `[T]`; `p?` captures `T | #none`. Built-in ASCII character classes are `alpha`, `digit`, `alnum`, `space`, and `any`.
 4. **Nullability Rejection:** Any `p*` or `p+` where `p` can succeed on empty input, or `p sep q` where both `p` and `q` are nullable (computed as a least fixed point), **MUST** be rejected at compile time.
+
+### 7.1 End-to-End Binary Protocol Example: RFC 791/793 TCP/IP Stack & DAYTIME Service
+
+Inspired by the Viewpoints Research Institute STEPS TCP/IP stack (Jeff Moser, *"Towards Moore's Law Software, Part 3 of 3"*), Zed's bijective binary grammars declare both the 160-bit RFC 791 IPv4 header and 160-bit RFC 793 TCP header directly from their bit-level wire diagrams with zero manual bit-packing. The complete, runnable, 4-way verified module lives in [`../../zed/lib/net/tcp_ip_stack.zed`](../../zed/lib/net/tcp_ip_stack.zed):
+
+```zed
+struct IpHeader grammar {
+  version: u8 with bits(4) with bitorder(#msb)
+  headerSize: u8 with bits(4) with bitorder(#msb)
+  typeOfService: u8
+  length: u16 with endian(#big)
+  identification: u16 with endian(#big)
+  flags: u8 with bits(3) with bitorder(#msb)
+  offset: u16 with bits(13) with endian(#big) with bitorder(#msb)
+  timeToLive: u8
+  protocol: u8
+  checksum: u16 with endian(#big)
+  sourceAddress: u32 with endian(#big)
+  destinationAddress: u32 with endian(#big)
+}
+
+struct TcpHeader grammar {
+  sourcePort: u16 with endian(#big)
+  destinationPort: u16 with endian(#big)
+  sequenceNumber: u32 with endian(#big)
+  acknowledgementNumber: u32 with endian(#big)
+  offset: u8 with bits(4) with bitorder(#msb)
+  reserved: u8 with bits(3) with bitorder(#msb)
+  ecn: u8 with bits(3) with bitorder(#msb)
+  controlBits: u8 with bits(6) with bitorder(#msb)
+  window: u16 with endian(#big)
+  checksum: u16 with endian(#big)
+  urgentPointer: u16 with endian(#big)
+}
+```
+
+From those two declarations alone, Zed generates:
+- `IpHeader.parseBytes(raw)` / `ip.serializeBytes` and `TcpHeader.parseBytes(raw)` / `tcp.serializeBytes`,
+- compile-time verification that sub-byte bitfields pack to exact byte boundaries (`4 + 4 = 8`, `3 + 13 = 16`, `4 + 3 + 3 + 6 = 16`), and
+- runtime bit-width bounds validation during `.serializeBytes` and `#syntaxError(pos:, expected:)` failure data during `.parseBytes`.
+
+Packet framing, RFC 1071 ones'-complement checksum verification, a stateless/reactive `tcp_ip_step(services, raw)` responder (`SYN -> SYN|ACK`, `REQ -> ACK|PSH|FIN` with handler output, `FIN|ACK -> ACK`, bare `ACK -> #ignored`, unregistered port `-> RST|ACK`), and a port-13 RFC 867 DAYTIME service calling example compose directly on top of the derived codecs without any unsafe code or external runtime capabilities (`PortCaps = []`):
+
+```zed
+daytime_receive(ip: IpHeader, tcp: TcpHeader, req: Bytes) -> Bytes {
+  _ = (ip, tcp, req);
+  "Fri 11 Dec 2026 21:05:00 UTC\n".bytes()
+}
+
+services = { 13 -> daytime_receive };
+
+syn_pkt = encode_tcp_ip_packet(client_ip, server_ip, 49152, 13, 1000, 0, TCP_SYN, 65535, Bytes());
+
+syn_ack = tcp_ip_step(services, syn_pkt);  // SYN|ACK (controlBits == 18)
+```
+
+Execute the complete loopback handshake, DAYTIME request/reply, teardown, closed-port `RST|ACK` probe, and exact wire round-trip check directly via:
+
+```bash
+zedc run zed/lib/net/tcp_ip_stack.zed
+# => (18, 25, 16, 20, "Fri 11 Dec 2026 21:05:00 UTC\n", true)
+```
 
 ---
 

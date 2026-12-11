@@ -5,6 +5,7 @@
 
 use std::collections::BTreeSet;
 
+use super::bitfield::{try_encode_bitfield, try_parse_bitfield};
 use super::decode::{decode_bin_scalar, encode_bin_scalar};
 use super::print::lookup_field;
 use super::{
@@ -80,9 +81,9 @@ pub(super) fn parse_bytes_impl(
     if (rule_idx as usize) >= prog.rules.len() {
         return RtGrammarOutcome::Invalid;
     }
-    let mut pos = 0usize;
-    match parse_bin_iter(prog, rule_idx, input, &mut pos) {
-        Ok(val) if pos == input.len() => RtGrammarOutcome::Ok(val),
+    let (mut pos, mut bit_off) = (0usize, 0u8);
+    match parse_bin_iter(prog, rule_idx, input, &mut pos, &mut bit_off) {
+        Ok(val) if bit_off == 0 && pos == input.len() => RtGrammarOutcome::Ok(val),
         Ok(_) => RtGrammarOutcome::SyntaxError(RtGrammarSyntaxError {
             pos: pos as i64,
             expected: "end of bytes".to_owned(),
@@ -152,6 +153,7 @@ fn parse_bin_iter(
     root_rule: u32,
     input: &[u8],
     pos: &mut usize,
+    bit_off: &mut u8,
 ) -> Result<RtGrammarVal, (usize, String)> {
     let (mut frames, mut active_rules) = (Vec::new(), BTreeSet::new());
     push_rule_frame(prog, root_rule, *pos, &mut frames, &mut active_rules)?;
@@ -167,7 +169,7 @@ fn parse_bin_iter(
             } => {
                 if let Some(item_idx) = children.get(prog, *idx) {
                     *idx += 1;
-                    step_parse_item(prog, item_idx, input, pos, fields, active_cap)?
+                    step_parse_item(prog, item_idx, input, pos, bit_off, fields, active_cap)?
                 } else {
                     let key = (*rule_idx, *start_pos);
                     let mut out_fields = std::mem::take(fields);
@@ -227,9 +229,13 @@ fn step_parse_item(
     expr_idx: u32,
     input: &[u8],
     pos: &mut usize,
+    bit_off: &mut u8,
     fields: &mut Vec<(u32, RtGrammarVal)>,
     active_cap: &mut Option<u32>,
 ) -> Result<ItemPush, (usize, String)> {
+    if try_parse_bitfield(&prog.exprs[expr_idx as usize], input, pos, bit_off, fields)? {
+        return Ok(ItemPush::None);
+    }
     let RtGExpr::Item {
         capture_sym,
         primary,
@@ -352,8 +358,8 @@ pub(super) fn serialize_bytes_impl(
     if (rule_idx as usize) >= prog.rules.len() {
         return RtGrammarOutcome::Invalid;
     }
-    let mut out = Vec::new();
-    if encode_bin_iter(prog, rule_idx, val, &mut out) {
+    let (mut out, mut bit_off) = (Vec::new(), 0u8);
+    if encode_bin_iter(prog, rule_idx, val, &mut out, &mut bit_off) && bit_off == 0 {
         RtGrammarOutcome::Ok(RtGrammarVal::Bytes(out))
     } else {
         RtGrammarOutcome::Invalid
@@ -365,6 +371,7 @@ fn encode_bin_iter(
     root_rule: u32,
     root_val: &RtGrammarVal,
     out: &mut Vec<u8>,
+    bit_off: &mut u8,
 ) -> bool {
     let mut work = vec![EncodeTask::Rule(root_rule, root_val)];
     while let Some(task) = work.pop() {
@@ -381,7 +388,7 @@ fn encode_bin_iter(
                 }
             }
             EncodeTask::Item(expr_idx, fields) => {
-                if !push_encode_item(prog, expr_idx, fields, out, &mut work) {
+                if !push_encode_item(prog, expr_idx, fields, out, bit_off, &mut work) {
                     return false;
                 }
             }
@@ -405,8 +412,12 @@ fn push_encode_item<'a>(
     expr_idx: u32,
     fields: &'a [(u32, RtGrammarVal)],
     out: &mut Vec<u8>,
+    bit_off: &mut u8,
     work: &mut Vec<EncodeTask<'a>>,
 ) -> bool {
+    if let Some(ok) = try_encode_bitfield(&prog.exprs[expr_idx as usize], fields, out, bit_off) {
+        return ok;
+    }
     let RtGExpr::Item {
         capture_sym,
         primary,

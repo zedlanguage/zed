@@ -160,6 +160,7 @@ fn decode_exprs(cur: &mut Cursor<'_>) -> Option<Vec<RtGExpr>> {
                 len: cur.u16()?,
             },
             7 => decode_item_expr(cur)?,
+            8 => decode_bitfield_expr(cur)?,
             _ => return None,
         };
         exprs.push(expr);
@@ -217,6 +218,23 @@ fn decode_item_expr(cur: &mut Cursor<'_>) -> Option<RtGExpr> {
         tagged_field_sym,
         tags_start,
         tags_len,
+    })
+}
+
+fn decode_bitfield_expr(cur: &mut Cursor<'_>) -> Option<RtGExpr> {
+    let raw_cap = cur.u32()?;
+    let capture_sym = (raw_cap != u32::MAX).then_some(raw_cap);
+    let scalar = decode_scalar(cur.u8()?)?;
+    let bits = cur.u8()?;
+    let order = cur.u8()?;
+    if bits == 0 || bits > 64 || order > 1 {
+        return None;
+    }
+    Some(RtGExpr::BitField {
+        capture_sym,
+        scalar,
+        bits,
+        lsb: order == 1,
     })
 }
 

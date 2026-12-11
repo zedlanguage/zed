@@ -291,9 +291,8 @@ impl CanonFmt<'_> {
         self.push_sym(name);
         self.push_type_param_decls(type_params);
         if let Some(grammar_body) = self.arena.struct_grammar(id) {
-            self.push_static(" grammar { ");
-            self.push_sym(grammar_body);
-            self.push_static(" }");
+            self.push_static(" grammar");
+            self.push_grammar_body(grammar_body);
             self.end_group();
             return;
         }

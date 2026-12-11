@@ -1,0 +1,350 @@
+//! Declarative RFC 791/793 TCP/IP stack and RFC 867 DAYTIME service built with Zed's bijective binary
+//! `struct ... grammar { ... }` serialization/deserialization (`PortCaps = []`).
+//!
+//! Inspired by the Viewpoints Research Institute STEPS TCP/IP stack presented in Jeff Moser's *"Towards
+//! Moore's Law Software, Part 3 of 3"*: both wire headers are declared directly from their bit-level RFC
+//! diagrams, automatically deriving `.parseBytes` and `.serializeBytes` with compile-time bit-alignment
+//! checking and zero manual bit-packing.
+
+// --- 1. Wire Constants & Address Helpers ---
+
+/// IPv4 protocol number for TCP (RFC 790).
+PROTO_TCP = 6;
+
+/// TCP control-bit masks (RFC 793, 6-bit `controlBits` field).
+TCP_FIN = 1;
+
+TCP_SYN = 2;
+
+TCP_RST = 4;
+
+TCP_PSH = 8;
+
+TCP_ACK = 16;
+
+TCP_URG = 32;
+
+/// Packs four IPv4 octets [a].[b].[c].[d] into a 32-bit unsigned network integer.
+ipv4(a: int, b: int, c: int, d: int) -> int = shl(a, 24) + shl(b, 16) + shl(c, 8) + d;
+
+/// Wraps a sequence/acknowledgement counter modulo 2^32.
+local wrap_u32(n: int) -> int = bitAnd(n, 0xFFFFFFFF);
+
+// --- 2. Declarative RFC 791 / RFC 793 Binary Wire Grammars ---
+
+/// RFC 791 IPv4 Packet Header (160 bits = 20 bytes, network big-endian MSB-first).
+///
+/// ```text
+/// +--------+--------+----------------+--------------------------------+
+/// | 00..03 | 04..07 | 08..........15 | 16..........................31 |
+/// +--------+--------+----------------+--------------------------------+
+/// |version |hdrSize | typeOfService  |             length             |
+/// +--------+--------+----------------+--------------------------------+
+/// |          identification          | flags |         offset         |
+/// +-----------------+----------------+-------+------------------------+
+/// |   timeToLive    |    protocol    |            checksum            |
+/// +-----------------+----------------+--------------------------------+
+/// |                           sourceAddress                           |
+/// +-------------------------------------------------------------------+
+/// |                        destinationAddress                         |
+/// +-------------------------------------------------------------------+
+/// ```
+struct IpHeader grammar {
+  version: u8 with bits(4) with bitorder(#msb)
+  headerSize: u8 with bits(4) with bitorder(#msb)
+  typeOfService: u8
+  length: u16 with endian(#big)
+  identification: u16 with endian(#big)
+  flags: u8 with bits(3) with bitorder(#msb)
+  offset: u16 with bits(13) with endian(#big) with bitorder(#msb)
+  timeToLive: u8
+  protocol: u8
+  checksum: u16 with endian(#big)
+  sourceAddress: u32 with endian(#big)
+  destinationAddress: u32 with endian(#big)
+}
+
+/// RFC 793 TCP Segment Header (160 bits = 20 bytes, network big-endian MSB-first).
+///
+/// ```text
+/// +--------+--------+--------+-------+--------------------------------+
+/// | 00..03 | 04..06 | 07..09 |10..15 | 16..........................31 |
+/// +--------+--------+--------+-------+--------------------------------+
+/// |            sourcePort            |        destinationPort         |
+/// +----------------------------------+--------------------------------+
+/// |                          sequenceNumber                           |
+/// +-------------------------------------------------------------------+
+/// |                       acknowledgementNumber                       |
+/// +--------+--------+--------+-------+--------------------------------+
+/// | offset |reserved|  ecn   |control|             window             |
+/// +--------+--------+--------+-------+--------------------------------+
+/// |             checksum             |         urgentPointer          |
+/// +----------------------------------+--------------------------------+
+/// ```
+struct TcpHeader grammar {
+  sourcePort: u16 with endian(#big)
+  destinationPort: u16 with endian(#big)
+  sequenceNumber: u32 with endian(#big)
+  acknowledgementNumber: u32 with endian(#big)
+  offset: u8 with bits(4) with bitorder(#msb)
+  reserved: u8 with bits(3) with bitorder(#msb)
+  ecn: u8 with bits(3) with bitorder(#msb)
+  controlBits: u8 with bits(6) with bitorder(#msb)
+  window: u16 with endian(#big)
+  checksum: u16 with endian(#big)
+  urgentPointer: u16 with endian(#big)
+}
+
+/// Decoded TCP/IPv4 packet pairing parsed [ip] and [tcp] headers with zero-copy [payload].
+struct DecodedTcpIp { ip: IpHeader, tcp: TcpHeader, payload: Bytes }
+
+// --- 3. RFC 1071 Ones'-Complement Checksums ---
+
+/// Accumulates big-endian 16-bit words across [data] into [init_sum] (zero-pads odd trailing byte).
+local sum_be16(data: Bytes, init_sum: int) -> int {
+  n = data.len;
+  r = loop i {
+    initial .acc = init_sum;
+    while i * 2 < n;
+    hi = data[i * 2] else #outOfBounds -> 0;
+    lo = if i * 2 + 1 < n then (data[i * 2 + 1] else #outOfBounds -> 0) else 0;
+    acc' = acc + shl(hi, 8) + lo;
+  };
+  r.acc
+}
+
+/// Folds carries of [sum] into 16 bits (valid wire headers with checksum fold to `0xFFFF`).
+local fold_ones_comp(sum: int) -> int {
+  f1 = bitAnd(sum, 0xFFFF) + shr(sum, 16);
+  bitAnd(f1, 0xFFFF) + shr(f1, 16)
+}
+
+/// Computes the 16-bit RFC 1071 ones'-complement checksum from raw word sum [sum].
+local finish_checksum(sum: int) -> int = bitXor(fold_ones_comp(sum), 0xFFFF);
+
+/// Accumulates the RFC 793 IPv4 TCP pseudo-header for [src_ip], [dst_ip], and [tcp_len].
+local tcp_pseudo_sum(src_ip: int, dst_ip: int, tcp_len: int) -> int = shr(src_ip, 16)
+  + bitAnd(src_ip, 0xFFFF)
+  + shr(dst_ip, 16)
+  + bitAnd(dst_ip, 0xFFFF)
+  + PROTO_TCP
+  + tcp_len;
+
+// --- 4. Bijective Packet Serialization & Validated Deserialization ---
+
+/// Serializes a complete checksummed IPv4 + TCP packet carrying [payload] via `.serializeBytes`.
+encode_tcp_ip_packet(
+  src_ip: int,
+  dst_ip: int,
+  src_port: int,
+  dst_port: int,
+  seq: int,
+  ack: int,
+  control_bits: int,
+  window: int,
+  payload: Bytes,
+) -> Bytes {
+  tcp_len = 20 + payload.len;
+  tcp0 = TcpHeader(
+    sourcePort: src_port,
+    destinationPort: dst_port,
+    sequenceNumber: wrap_u32(seq),
+    acknowledgementNumber: wrap_u32(ack),
+    offset: 5,
+    reserved: 0,
+    ecn: 0,
+    controlBits: bitAnd(control_bits, 63),
+    window:,
+    checksum: 0,
+    urgentPointer: 0,
+  );
+  tcp_sum = sum_be16(payload, sum_be16(tcp0.serializeBytes, tcp_pseudo_sum(src_ip, dst_ip, tcp_len)));
+  tcp_bytes = (tcp0 with { checksum = finish_checksum(tcp_sum) }).serializeBytes;
+  ip0 = IpHeader(
+    version: 4,
+    headerSize: 5,
+    typeOfService: 0,
+    length: 20 + tcp_len,
+    identification: 0,
+    flags: 2,
+    offset: 0,
+    timeToLive: 64,
+    protocol: PROTO_TCP,
+    checksum: 0,
+    sourceAddress: src_ip,
+    destinationAddress: dst_ip,
+  );
+  ip_bytes = (ip0 with { checksum = finish_checksum(sum_be16(ip0.serializeBytes, 0)) }).serializeBytes;
+  ip_bytes ++ tcp_bytes ++ payload
+}
+
+/// Parses and validates a raw IPv4 + TCP packet from [raw] via `.parseBytes` and RFC 1071 checksums.
+decode_tcp_ip_packet(raw: Bytes) -> DecodedTcpIp | #badPacket | #badChecksum {
+  if raw.len < 40 { #badPacket } else {
+    match IpHeader.parseBytes(raw.slice(0, 20)) {
+      #syntaxError(pos:, expected:) -> {
+        _ = (pos, expected);
+        #badPacket
+      },
+      ip -> {
+        ip_hdr_len = ip.headerSize * 4;
+        if ip.version != 4
+          || ip.headerSize < 5
+          || ip.protocol != PROTO_TCP
+          || ip_hdr_len + 20 > ip.length
+          || ip.length > raw.len { #badPacket } else if fold_ones_comp(sum_be16(raw.slice(0, ip_hdr_len), 0))
+          != 0xFFFF { #badChecksum } else {
+          match TcpHeader.parseBytes(raw.slice(ip_hdr_len, ip_hdr_len + 20)) {
+            #syntaxError(pos:, expected:) -> {
+              _ = (pos, expected);
+              #badPacket
+            },
+            tcp -> {
+              tcp_hdr_len = tcp.offset * 4;
+              tcp_total = ip.length - ip_hdr_len;
+              data_start = ip_hdr_len + tcp_hdr_len;
+              if tcp.offset < 5 || data_start > ip.length { #badPacket } else {
+                p_sum = tcp_pseudo_sum(ip.sourceAddress, ip.destinationAddress, tcp_total);
+                seg_sum = sum_be16(raw.slice(ip_hdr_len, ip.length), p_sum);
+                if fold_ones_comp(seg_sum) != 0xFFFF { #badChecksum } else {
+                  DecodedTcpIp(ip:, tcp:, payload: raw.slice(data_start, ip.length))
+                }
+              }
+            },
+          }
+        }
+      },
+    }
+  }
+}
+
+// --- 5. Stateless/Reactive TCP Responder (Moserware / VPRI STEPS Rules) ---
+
+/// Processes one incoming IPv4/TCP packet [raw] against registered port handlers [services].
+///
+/// Mirrors the STEPS TCP responder: `SYN -> SYN|ACK`, `REQ -> ACK|PSH|FIN` with service reply,
+/// `FIN|ACK -> ACK`, bare `ACK -> #ignored`, and unregistered port `-> RST|ACK`.
+tcp_ip_step(services: Map(int, (IpHeader, TcpHeader, Bytes) -> Bytes), raw: Bytes) -> Bytes
+  | #ignored
+  | #badPacket
+  | #badChecksum {
+  match decode_tcp_ip_packet(raw) {
+    #badPacket -> #badPacket,
+    #badChecksum -> #badChecksum,
+    pkt -> {
+      ip = pkt.ip;
+      tcp = pkt.tcp;
+      body = pkt.payload;
+      fin_len = if bitAnd(tcp.controlBits, TCP_FIN) != 0 then 1 else 0;
+      has_syn = bitAnd(tcp.controlBits, TCP_SYN) != 0;
+      has_ack = bitAnd(tcp.controlBits, TCP_ACK) != 0;
+      has_psh = bitAnd(tcp.controlBits, TCP_PSH) != 0;
+      reply = (seq: int, ack: int, flags: int, out: Bytes) -> encode_tcp_ip_packet(
+        src_ip: ip.destinationAddress,
+        dst_ip: ip.sourceAddress,
+        src_port: tcp.destinationPort,
+        dst_port: tcp.sourcePort,
+        seq:,
+        ack:,
+        control_bits: flags,
+        window: 4096,
+        payload: out,
+      );
+      match services[tcp.destinationPort] {
+        #notFound -> reply(
+          tcp.acknowledgementNumber,
+          tcp.sequenceNumber + 1,
+          bitOr(TCP_ACK, TCP_RST),
+          Bytes(),
+        ),
+        handler -> if has_syn && !has_ack {
+          reply(0, tcp.sequenceNumber + 1, bitOr(TCP_ACK, TCP_SYN), Bytes())
+        } else if body.len > 0 || has_psh {
+          out = handler(ip, tcp, body);
+          flags = bitOr(bitOr(TCP_ACK, TCP_PSH), TCP_FIN);
+          reply(tcp.acknowledgementNumber, tcp.sequenceNumber + body.len + fin_len, flags, out)
+        } else if fin_len > 0 {
+          reply(tcp.acknowledgementNumber, tcp.sequenceNumber + 1, TCP_ACK, Bytes())
+        } else { #ignored },
+      }
+    },
+  }
+}
+
+// --- 6. Calling Example: RFC 867 DAYTIME Service on TCP Port 13 ---
+
+/// RFC 867 DAYTIME service handler responding with a formatted UTC timestamp on TCP port 13.
+daytime_receive(ip: IpHeader, tcp: TcpHeader, req: Bytes) -> Bytes {
+  _ = (ip, tcp, req);
+  "Fri 11 Dec 2026 21:05:00 UTC\n".bytes()
+}
+
+/// Runs a complete loopback DAYTIME handshake + request + teardown + closed-port `RST|ACK` probe.
+///
+/// Returns `(syn_ack_flags, data_flags, fin_ack_flags, rst_flags, daytime_text, roundtrip_exact)`.
+run_daytime_exchange() -> (int, int, int, int, Utf8String, bool) {
+  client_ip = ipv4(10, 0, 0, 1);
+  server_ip = ipv4(10, 0, 0, 2);
+  services = { 13 -> daytime_receive };
+
+  // 1. Client SYN -> Server SYN|ACK (port 13)
+  syn_pkt = encode_tcp_ip_packet(client_ip, server_ip, 49152, 13, 1000, 0, TCP_SYN, 65535, Bytes());
+  syn_ack_raw = tcp_ip_step(services, syn_pkt) else (#ignored | #badPacket | #badChecksum) -> Bytes();
+  syn_ack_flags = match decode_tcp_ip_packet(syn_ack_raw) {
+    (#badPacket | #badChecksum) -> -1,
+    d -> d.tcp.controlBits,
+  };
+
+  // 2. Client REQ (PSH|ACK) -> Server ACK|PSH|FIN carrying DAYTIME timestamp
+  req_pkt = encode_tcp_ip_packet(
+    client_ip,
+    server_ip,
+    49152,
+    13,
+    1001,
+    1,
+    bitOr(TCP_ACK, TCP_PSH),
+    65535,
+    "TIME?\n".bytes(),
+  );
+  resp_raw = tcp_ip_step(services, req_pkt) else (#ignored | #badPacket | #badChecksum) -> Bytes();
+  data_res = match decode_tcp_ip_packet(resp_raw) {
+    (#badPacket | #badChecksum) -> (-1, "", false),
+    d -> {
+      txt = str_from_bytes(d.payload) else #badEncoding -> "";
+      rebuilt = d.ip.serializeBytes ++ d.tcp.serializeBytes ++ d.payload;
+      (d.tcp.controlBits, txt, rebuilt == resp_raw)
+    },
+  };
+
+  // 3. Client FIN|ACK -> Server ACK
+  fin_pkt = encode_tcp_ip_packet(
+    client_ip,
+    server_ip,
+    49152,
+    13,
+    1007,
+    2,
+    bitOr(TCP_ACK, TCP_FIN),
+    65535,
+    Bytes(),
+  );
+  fin_ack_raw = tcp_ip_step(services, fin_pkt) else (#ignored | #badPacket | #badChecksum) -> Bytes();
+  fin_ack_flags = match decode_tcp_ip_packet(fin_ack_raw) {
+    (#badPacket | #badChecksum) -> -1,
+    d -> d.tcp.controlBits,
+  };
+
+  // 4. Unregistered port 80 -> Server RST|ACK
+  closed_pkt = encode_tcp_ip_packet(client_ip, server_ip, 49152, 80, 500, 0, TCP_SYN, 65535, Bytes());
+  rst_raw = tcp_ip_step(services, closed_pkt) else (#ignored | #badPacket | #badChecksum) -> Bytes();
+  rst_flags = match decode_tcp_ip_packet(rst_raw) {
+    (#badPacket | #badChecksum) -> -1,
+    d -> d.tcp.controlBits,
+  };
+
+  (syn_ack_flags, data_res[0], fin_ack_flags, rst_flags, data_res[1], data_res[2])
+}
+
+/// Executes the end-to-end TCP/IP DAYTIME exchange.
+main() -> (int, int, int, int, Utf8String, bool) = run_daytime_exchange();

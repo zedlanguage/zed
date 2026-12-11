@@ -850,3 +850,91 @@ main(xs: [int], v: int | bool | #err, n: int, flag: bool) -> int {
     let _ = check_and_elab(flow_pat_src)?;
     Ok(())
 }
+
+#[test]
+fn user_grammar_encode_bitfield_tagged_length_and_rec_fold_cov() -> TestRes {
+    // 1. Binary grammar covering MSB + LSB bitfields, BytesLit, endian(#big|#little),
+    //    length(n), tagged(tag, ...), all binary scalars, and wrapped struct!
+    let bin_src = r#"
+struct PayA grammar { a: u8 }
+struct PayB grammar { b: u16 with endian(#big) }
+struct AllScalars grammar {
+  bytes(72, 73)
+  le16: u16 with endian(#little)
+  u32v: u32 with endian(#big)
+  u64v: u64 with endian(#big)
+  i8v: i8
+  i16v: i16 with endian(#little)
+  i32v: i32 with endian(#big)
+  i64v: i64 with endian(#big)
+  f32v: f32 with endian(#big)
+  f64v: f64 with endian(#big)
+  bv: bool
+}
+struct Frame grammar {
+  hi: u8 with bits(4) with bitorder(#msb)
+  lo: u8 with bits(4) with bitorder(#lsb)
+  n: u8 with at(1)
+  xs: u8* with length(n)
+  tag: u8
+  body: (PayA | PayB) with tagged(tag, 1, 2)
+}
+struct Wrap { frame: Frame }
+main() -> int {
+  f = Frame(hi: 3, lo: 5, n: 0, xs: [], tag: 1, body: PayA(a: 7));
+  w = Wrap(frame: f);
+  raw = w.frame.serializeBytes;
+  s = AllScalars(le16: 1, u32v: 2, u64v: 3, i8v: -1, i16v: -2, i32v: -3, i64v: -4, f32v: 1.0, f64v: 2.0, bv: true);
+  raw2 = s.serializeBytes;
+  raw.len + raw2.len
+}
+"#;
+    let _ = check_and_elab(bin_src)?;
+
+    // 2. Text union grammar covering RuleKind::Union, all CharClass arms (alpha/digit/alnum/space/any),
+    //    ScalarType::Int, and RepeatKind (One/ZeroOrMore/OneOrMore/Optional) + sep!
+    let txt_src = r#"
+type Word = Utf8String matching grammar { alpha digit alnum space any };
+struct A grammar { "a" w: Word* sep "," ";" opt: Word? }
+struct B grammar { "b" n: int ws: Word+ }
+type U = A | B;
+main() -> int {
+  u = U.parseText("b 7 hi") else _ -> A(w: [], opt: #none);
+  _ = u.serializeText;
+  0
+}
+"#;
+    let _ = check_and_elab(txt_src)?;
+
+    // 3. Mutually recursive SCC fold-eligibility paths in `rec/types.rs` (`is_scc_member_fold_eligible`:
+    //    Union, Tuple, Record, AtomPayload, Array, finite Morphism, non-finite Morphism, non-foldable)!
+    let rec_src = r#"
+type EvenList = #nil | #even(int, OddList);
+type OddList = #odd({ v: int, pair: (int, EvenList), kids: [EvenList], m: Map(int[0..=2], EvenList) });
+type BadA = #nil | #a(BadB);
+type BadB = #b((int -> BadA));
+type BadMapA = #nil | #a(BadMapB);
+type BadMapB = #b(Map(int, BadMapA));
+main(e: EvenList, o: OddList, ba: BadA, bb: BadB, ma: BadMapA, mb: BadMapB) -> int {
+  _ = (e, o, ba, bb, ma, mb);
+  0
+}
+"#;
+    let mut interner = Interner::new();
+    let parsed = parse_module(FileId(0), rec_src, &mut interner);
+    assert!(
+        parsed.errors.is_empty(),
+        "rec_src parse errors: {:?}",
+        parsed.errors
+    );
+    let prelude = standard_prelude_with_collections(&mut interner);
+    let resolved = resolve_unit(&parsed.arena, &parsed.top_decls, &interner, &prelude);
+    let _typed = check_unit(
+        &parsed.arena,
+        &parsed.top_decls,
+        &resolved,
+        &mut interner,
+        Some(rec_src),
+    );
+    Ok(())
+}

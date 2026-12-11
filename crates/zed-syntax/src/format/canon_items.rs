@@ -351,4 +351,91 @@ impl CanonFmt<'_> {
         }
         self.push_char('}');
     }
+
+    /// Formats a normalized `grammar { ... }` body, keeping short grammars inline and breaking
+    /// long grammars cleanly across indented lines at top-level field-label and `|` boundaries.
+    pub(super) fn push_grammar_body(&mut self, grammar_body: SymId) {
+        let clauses = split_grammar_clauses(self.sym(grammar_body));
+        if clauses.is_empty() {
+            self.push_static(" { }");
+            return;
+        }
+        self.push_static(" {");
+        self.begin_frame();
+        self.push_line();
+        for (idx, (start, len)) in clauses.into_iter().enumerate() {
+            if idx > 0 {
+                self.push_line();
+            }
+            self.push_sym_slice(grammar_body, start, len);
+        }
+        self.end_nest();
+        self.push_line();
+        self.push_char('}');
+    }
+}
+
+fn split_grammar_clauses(body: &str) -> Vec<(u32, u32)> {
+    let bytes = body.as_bytes();
+    let mut clauses = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    let mut depth = 0usize;
+    let mut in_str = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' => in_str = true,
+            b'(' => depth += 1,
+            b')' => depth = depth.saturating_sub(1),
+            b' ' if depth == 0 => {
+                let next = i + 1;
+                if next < bytes.len()
+                    && (bytes[next] == b'|' || starts_grammar_label(&bytes[next..]))
+                {
+                    if i > start {
+                        clauses.push((
+                            u32::try_from(start).unwrap_or(u32::MAX),
+                            u32::try_from(i - start).unwrap_or(u32::MAX),
+                        ));
+                    }
+                    start = next;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if start < bytes.len() {
+        clauses.push((
+            u32::try_from(start).unwrap_or(u32::MAX),
+            u32::try_from(bytes.len() - start).unwrap_or(u32::MAX),
+        ));
+    }
+    clauses
+}
+
+fn starts_grammar_label(rest: &[u8]) -> bool {
+    let Some(&first) = rest.first() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == b'_') {
+        return false;
+    }
+    let mut k = 1usize;
+    while k < rest.len() && (rest[k].is_ascii_alphanumeric() || rest[k] == b'_') {
+        k += 1;
+    }
+    rest.get(k) == Some(&b':')
 }
