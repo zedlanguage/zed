@@ -790,3 +790,207 @@ fn p1_1_prefix_covers_boundary_and_empty_prefix_rejected() -> TestRes {
     assert!(parse_parity_ledger(bad_empty_prefix).is_err());
     Ok(())
 }
+
+// --- Test 6: Mechanical Crate/Module/Symbol Parity Auditor (`R9-03/rust-vs-zed-inventory`) ---
+
+fn extract_zed_targets(raw_target: &str) -> Vec<String> {
+    raw_target
+        .split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '/' | '_' | '-' | '.')))
+        .filter(|tok| {
+            tok.ends_with(".zed") && (tok.starts_with("zed/") || tok.starts_with("libzed/"))
+        })
+        .map(str::to_owned)
+        .collect()
+}
+
+fn count_rust_pub_items(src: &str) -> usize {
+    src.lines()
+        .filter(|line| {
+            let t = line.trim_start();
+            t.starts_with("pub fn ")
+                || t.starts_with("pub const fn ")
+                || t.starts_with("pub struct ")
+                || t.starts_with("pub enum ")
+                || t.starts_with("pub type ")
+                || t.starts_with("pub const ")
+                || t.starts_with("pub trait ")
+        })
+        .count()
+}
+
+fn is_rust_test_only_file(rel: &str) -> bool {
+    let fname = rel.rsplit('/').next().unwrap_or(rel);
+    fname == "tests.rs"
+        || fname.ends_with("_tests.rs")
+        || fname.starts_with("tests_")
+        || rel.contains("/tests/")
+}
+
+struct SymbolAuditStats {
+    rust_pubs: BTreeMap<String, usize>,
+    zed_decls: BTreeMap<String, usize>,
+    total_parsed_zeds: usize,
+}
+
+fn audit_target_paths_and_decls(
+    root: &Path,
+    rows: &[ManifestRow],
+) -> Result<SymbolAuditStats, String> {
+    let mut unique_zeds: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut rust_pub_by_crate: BTreeMap<String, usize> = BTreeMap::new();
+    for row in rows {
+        if row.class_name == "HOST_ONLY_INFRA" {
+            continue;
+        }
+        if row.class_name == "POST_R8_INFLIGHT_PORT_NEXT" {
+            return Err(format!(
+                "unexpected inflight row `{}` after R8-01 seal",
+                row.path
+            ));
+        }
+        let targets = extract_zed_targets(&row.target);
+        if targets.is_empty() {
+            return Err(format!("row `{}` has no concrete .zed target", row.path));
+        }
+        for zp in targets {
+            if zp.starts_with("zed/compiler/") || zp.starts_with("zed/bootstrap_full/") {
+                return Err(format!(
+                    "row `{}` points to non-selfhost stub `{zp}`",
+                    row.path
+                ));
+            }
+            let full = root.join(&zp);
+            if !full.is_file() {
+                return Err(format!("row `{}` target missing on disk: `{zp}`", row.path));
+            }
+            unique_zeds
+                .entry(row.crate_name.clone())
+                .or_default()
+                .insert(zp);
+        }
+        if !is_rust_test_only_file(&row.path) {
+            let rsrc = fs::read_to_string(root.join(&row.path))
+                .map_err(|e| format!("read `{}`: {e}", row.path))?;
+            *rust_pub_by_crate.entry(row.crate_name.clone()).or_default() +=
+                count_rust_pub_items(&rsrc);
+        }
+    }
+    let mut zed_decls_by_crate: BTreeMap<String, usize> = BTreeMap::new();
+    let mut total_parsed_zeds = 0usize;
+    let mut seen_decl_cache: BTreeMap<String, usize> = BTreeMap::new();
+    for (cname, paths) in &unique_zeds {
+        let mut crate_decls = 0usize;
+        for zp in paths {
+            let decls = if let Some(&cached) = seen_decl_cache.get(zp) {
+                cached
+            } else {
+                let zsrc =
+                    fs::read_to_string(root.join(zp)).map_err(|e| format!("read `{zp}`: {e}"))?;
+                if zsrc.trim().is_empty() {
+                    return Err(format!("mirrored target `{zp}` is empty"));
+                }
+                let mut interner = Interner::new();
+                let parsed =
+                    parse_module_with_mode(FileId(1), &zsrc, &mut interner, SyntaxMode::DotAssign);
+                if !parsed.errors.is_empty() {
+                    return Err(format!(
+                        "parse errors in mirrored `{zp}`: {:?}",
+                        parsed.errors
+                    ));
+                }
+                let n = parsed.top_decls.len();
+                if n == 0 {
+                    return Err(format!(
+                        "mirrored target `{zp}` has 0 top-level declarations"
+                    ));
+                }
+                seen_decl_cache.insert(zp.clone(), n);
+                total_parsed_zeds += 1;
+                n
+            };
+            crate_decls += decls;
+        }
+        zed_decls_by_crate.insert(cname.clone(), crate_decls);
+    }
+    Ok(SymbolAuditStats {
+        rust_pubs: rust_pub_by_crate,
+        zed_decls: zed_decls_by_crate,
+        total_parsed_zeds,
+    })
+}
+
+#[test]
+fn r9_inventory_mechanical_module_and_symbol_parity_audit() -> TestRes {
+    let root = repo_root();
+    let ledger_md = fs::read_to_string(root.join("docs/post_bootstrap_parity_ledger.md"))?;
+    let ledger = parse_parity_ledger(&ledger_md)?;
+    let SymbolAuditStats {
+        rust_pubs,
+        zed_decls,
+        total_parsed_zeds,
+    } = audit_target_paths_and_decls(&root, &ledger.manifest)?;
+
+    assert_eq!(
+        rust_pubs.len(),
+        20,
+        "expected all 20 compiler/runtime/driver/CLI crates audited"
+    );
+    assert!(
+        total_parsed_zeds >= 2400,
+        "expected >= 2,400 distinct parsed zed/selfhost modules mapped in ledger, got {total_parsed_zeds}"
+    );
+    let mut tot_rust_pub = 0usize;
+    let mut tot_zed_decl = 0usize;
+    for (cname, &r_cnt) in &rust_pubs {
+        let z_cnt = zed_decls.get(cname).copied().unwrap_or(0);
+        assert!(
+            z_cnt > 0 && (r_cnt == 0 || z_cnt * 4 >= r_cnt),
+            "crate `{cname}` mirrored Zed decls ({z_cnt}) disproportionately thin vs Rust pub items ({r_cnt})"
+        );
+        tot_rust_pub += r_cnt;
+        tot_zed_decl += z_cnt;
+    }
+    assert!(
+        tot_zed_decl >= tot_rust_pub,
+        "overall mirrored Zed decls ({tot_zed_decl}) < Rust pub items ({tot_rust_pub})"
+    );
+    eprintln!(
+        "[r9_rust_zed_inventory] REAL MODULE+SYMBOL AUDIT OK: 20/20 crates, {total_parsed_zeds} parsed zed/selfhost modules, {tot_zed_decl} Zed top-level decls vs {tot_rust_pub} Rust pub items (0 inflight, 0 stubs)"
+    );
+
+    // Fail-closed negative controls:
+    // 1. Missing target file on disk -> rejected.
+    let bad_missing = vec![ManifestRow {
+        crate_name: "zed-hash".to_owned(),
+        path: "crates/zed-hash/src/hasher.rs".to_owned(),
+        loc: 10,
+        class_name: "PARITY_COMPLETE_R8_01".to_owned(),
+        target: "`zed/selfhost/hash/does_not_exist.zed`".to_owned(),
+    }];
+    assert!(
+        matches!(audit_target_paths_and_decls(&root, &bad_missing), Err(m) if m.contains("missing on disk"))
+    );
+    // 2. Non-selfhost stub target -> rejected.
+    let bad_stub = vec![ManifestRow {
+        crate_name: "zed-hash".to_owned(),
+        path: "crates/zed-hash/src/hasher.rs".to_owned(),
+        loc: 10,
+        class_name: "PARITY_COMPLETE_R8_01".to_owned(),
+        target: "`zed/compiler/hash.zed`".to_owned(),
+    }];
+    assert!(
+        matches!(audit_target_paths_and_decls(&root, &bad_stub), Err(m) if m.contains("non-selfhost stub"))
+    );
+    // 3. Stale inflight classification -> rejected.
+    let bad_inflight = vec![ManifestRow {
+        crate_name: "zed-hash".to_owned(),
+        path: "crates/zed-hash/src/hasher.rs".to_owned(),
+        loc: 10,
+        class_name: "POST_R8_INFLIGHT_PORT_NEXT".to_owned(),
+        target: "`zed/selfhost/hash/hasher.zed`".to_owned(),
+    }];
+    assert!(
+        matches!(audit_target_paths_and_decls(&root, &bad_inflight), Err(m) if m.contains("inflight"))
+    );
+    Ok(())
+}
