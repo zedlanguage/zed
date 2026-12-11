@@ -128,7 +128,7 @@ local ir_check_call_slice(fn: IrFunc, cur_i: int, start: int, len: int, is_tail:
 }
 
 /// Validates `IR_JMP` target block [tgt] and distinct parallel phi edge slice `[start .. start + len)`.
-local ir_check_jmp_slice(fn: IrFunc, vblk: [int], tgt: int, start: int, len: int) -> bool {
+local ir_check_jmp_slice(fn: IrFunc, vblk: [int], jmp_idx: int, tgt: int, start: int, len: int) -> bool {
   n = fn.ops.len;
   nb = fn.num_blocks;
   if tgt < 0
@@ -144,7 +144,7 @@ local ir_check_jmp_slice(fn: IrFunc, vblk: [int], tgt: int, start: int, len: int
       dv = gi(fn.phi_dsts, start + k, -1);
       sv = gi(fn.phi_srcs, start + k, -1);
       d_ok = dv >= 0 && dv < n && gi(fn.ops, dv, -1) == IR_BLOCK_PARAM && gi(vblk, dv, -1) == tgt;
-      s_ok = sv >= 0 && sv < n && ir_produces_val(gi(fn.ops, sv, -1));
+      s_ok = sv >= 0 && sv < jmp_idx && ir_produces_val(gi(fn.ops, sv, -1));
       ty_ok = (gi(fn.types, dv, 0) == TY_F64) == (gi(fn.types, sv, 0) == TY_F64);
       dup = (seen.get(dv) else #notFound -> 0) != 0;
       if !d_ok || !s_ok || !ty_ok || dup {
@@ -184,7 +184,7 @@ local ir_check_operands(fn: IrFunc, vblk: [int]) -> bool {
     bad_br = op == IR_BR_IF && (u1 < 0 || u1 >= nb || u2 < 0 || u2 >= nb);
     is_tail = op == IR_TAIL_CALL || op == IR_TAIL_CALL_INDIRECT;
     bad_ca = ir_uses_call_args(op) && !ir_check_call_slice(fn, i, u1, u2, is_tail);
-    bad_jmp = op == IR_JMP && !ir_check_jmp_slice(fn, vblk, u0, u1, u2);
+    bad_jmp = op == IR_JMP && !ir_check_jmp_slice(fn, vblk, i, u0, u1, u2);
     if bad_ty
       || bad_a0
       || bad_a1
@@ -202,7 +202,8 @@ local ir_check_operands(fn: IrFunc, vblk: [int]) -> bool {
   }.ok
 }
 
-/// Collects every `#secret` def-use edge `src -> dst` (operands, call args, and `IR_JMP` phi copies).
+/// Collects every `#secret` def-use edge `src -> dst` (operands, call args, phi copies, and
+/// `IR_STORE_I64 -> mem_node (n) -> IR_LOAD_I64` memory taint edges).
 local ir_secret_edges(fn: IrFunc) -> ([int], [int]) {
   n = fn.ops.len;
   res = loop i {
@@ -220,12 +221,16 @@ local ir_secret_edges(fn: IrFunc) -> ([int], [int]) {
     d1 = if s1 then d0.push(i) else d0;
     e2 = if s2 then e1.push(gi(fn.a2, i, 0)) else e1;
     d2 = if s2 then d1.push(i) else d1;
+    em = if op == IR_STORE_I64 { e2.push(gi(fn.a1, i, 0)) } else if op == IR_LOAD_I64 { e2.push(n) } else {
+      e2
+    };
+    dm = if op == IR_STORE_I64 { d2.push(n) } else if op == IR_LOAD_I64 { d2.push(i) } else { d2 };
     is_phi = op == IR_JMP;
     ln = if is_phi || pv && ir_uses_call_args(op) then gi(fn.a2, i, 0) else 0;
     base = gi(fn.a1, i, 0);
     inner = loop k {
-      initial .xs = e2;
-      initial .xd = d2;
+      initial .xs = em;
+      initial .xd = dm;
       while k < ln;
       xs' = xs.push(if is_phi then gi(fn.phi_srcs, base + k, 0) else gi(fn.call_args, base + k, 0));
       xd' = xd.push(if is_phi then gi(fn.phi_dsts, base + k, 0) else i);
@@ -236,7 +241,8 @@ local ir_secret_edges(fn: IrFunc) -> ([int], [int]) {
   (res.es, res.ed)
 }
 
-/// Propagates `#secret` taint to a fixpoint in exact `O(N + E)` via a CSR def-use worklist (no pass cap).
+/// Propagates `#secret` taint to a fixpoint in exact `O(N + E)` via a CSR def-use worklist (no pass cap),
+/// including virtual memory node `n` bridging `IR_STORE_I64 -> IR_LOAD_I64`.
 ///
 /// ## Params
 /// - [fn]: Validated `IrFunc`.
@@ -245,18 +251,19 @@ local ir_secret_edges(fn: IrFunc) -> ([int], [int]) {
 /// Taint bit vector (`0` public, `1` `#secret`) of length `fn.ops.len`.
 ir_propagate_secret(fn: IrFunc) -> [int] {
   n = fn.ops.len;
+  num_nodes = n + 1;
   es, ed = ir_secret_edges(fn);
   cnt = loop e {
-    initial .c = fill_ints(n + 1, 0);
+    initial .c = fill_ints(num_nodes + 1, 0);
     while e < es.len;
     sv = gi(es, e, -1);
-    if sv >= 0 && sv < n {
+    if sv >= 0 && sv < num_nodes {
       c' = si(c, sv + 1, gi(c, sv + 1, 0) + 1);
     };
   }.c;
   offs = loop v {
     initial .o = cnt;
-    while v < n;
+    while v < num_nodes;
     o' = si(o, v + 1, gi(o, v + 1, 0) + gi(o, v, 0));
   }.o;
   csr = loop e {
@@ -264,7 +271,7 @@ ir_propagate_secret(fn: IrFunc) -> [int] {
     initial .cur = offs;
     while e < es.len;
     sv = gi(es, e, -1);
-    if sv >= 0 && sv < n {
+    if sv >= 0 && sv < num_nodes {
       pos = gi(cur, sv, 0);
       t' = si(t, pos, gi(ed, e, -1));
       cur' = si(cur, sv, pos + 1);
@@ -277,8 +284,8 @@ ir_propagate_secret(fn: IrFunc) -> [int] {
       q' = q.push(v);
     };
   }.q;
-  loop {
-    initial .taint = fill_ints(n, 0);
+  full = loop {
+    initial .taint = fill_ints(num_nodes, 0);
     initial q = seeds;
     initial head = 0;
     while head < q.len;
@@ -291,14 +298,15 @@ ir_propagate_secret(fn: IrFunc) -> [int] {
         initial .qq = q;
         while lo + k < hi;
         w = gi(csr, lo + k, -1);
-        if w >= 0 && w < n && gi(taint, w, 1) == 0 {
+        if w >= 0 && w < num_nodes && gi(taint, w, 1) == 0 {
           qq' = qq.push(w);
         };
       }.qq;
       taint' = si(taint, u, 1);
       q' = pushed;
     };
-  }.taint
+  }.taint;
+  full.slice(0, n)
 }
 
 /// Validates strict `@cryptosafe` DOIT & cache/branch-oblivious rules against propagated [taint].

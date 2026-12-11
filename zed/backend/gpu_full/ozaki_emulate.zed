@@ -60,7 +60,7 @@ oze_garner_reconstruct(moduli: [int], invs: [int], residues: [int]) -> int | #in
       if mj < 2 {
         bad' = true;
       } else {
-        ok = if j == 0 then inv_j == 1 else p mod mj * inv_j mod mj == 1;
+        ok = if j == 0 then inv_j == 1 else inv_j > 0 && inv_j < mj && p mod mj * inv_j mod mj == 1;
         if !ok {
           bad' = true;
         } else {
@@ -167,6 +167,22 @@ oze_split_f64_scaled(xs: [f64], frac_bits: int[0..=30]) -> [int] {
   }
 }
 
+/// Returns `true` iff every element of [xs] is finite and fits inside `|x| * 2^frac_bits <= 2^50`.
+local oze_vec_in_range(xs: [f64], frac_bits: int[0..=30]) -> bool {
+  scale = oze_pow2_f64(frac_bits);
+  lim = oze_pow2_f64(50);
+  loop i {
+    initial ok = true;
+    while i < xs.len && ok;
+    x = oze_get_f(xs, i);
+    ax = if x < 0.0 then -x else x;
+    if x != x || ax == 1.0 / 0.0 || ax * scale > lim {
+      ok' = false;
+    };
+    ok
+  }
+}
+
 /// Cert-gated Ozaki II `f64` dot product (`use_karatsuba_fp8=false` INT8, `true` 2-limb FP8).
 oze_certified_fp64_dot(
   a: [f64],
@@ -177,7 +193,11 @@ oze_certified_fp64_dot(
   cert_verified: bool,
   explicit_opt_in: bool,
 ) -> f64 | #silentPrecisionDowngrade | #unverifiedOzakiCert | #invalidTableShape {
-  if !explicit_opt_in { #silentPrecisionDowngrade } else if !cert_verified { #unverifiedOzakiCert } else {
+  if !explicit_opt_in { #silentPrecisionDowngrade } else if !cert_verified {
+    #unverifiedOzakiCert
+  } else if a.len != b.len || !oze_vec_in_range(a, 20) || !oze_vec_in_range(b, 20) {
+    #invalidTableShape
+  } else {
     ma = oze_split_f64_scaled(a, 20);
     mb = oze_split_f64_scaled(b, 20);
     exact = if use_karatsuba_fp8 { oze_dot_fp8_karatsuba_crt(ma, mb, moduli, invs) } else {

@@ -11,7 +11,7 @@ import lower_ctrl.{emit_ret_inst, emit_wipe_inst};
 
 import lower_ops.{
   emit_edge_moves,
-  emit_epilogue,
+  emit_epilogue_ex,
   emit_load_vreg,
   emit_marshal_call_args,
   emit_mov_imm64,
@@ -187,7 +187,15 @@ local step_tail(
   im = gi(fn.imm, i, 0);
   w1 = emit_marshal_call_args(ws, fn, ra, u2, u1);
   w2 = if op == 43 then emit_load_vreg(w1, ra, u0, 16) else w1;
-  w3 = emit_epilogue(w2, ra, fn.cryptosafe, false);
+  g_keep = loop k {
+    initial .g = 0;
+    while k < u1 && g < 8;
+    v = gi(fn.call_args, u2 + k, 0);
+    if !ir_op_is_fp_dst(gi(fn.ops, v, 0), gi(fn.vty, v, -1)) {
+      g' = g + 1;
+    };
+  }.g;
+  w3 = emit_epilogue_ex(w2, ra, fn.cryptosafe, false, g_keep, op == 42);
   site = w3.len;
   w4 = if op == 43 then emit_w(w3, mk_inst(70, 0, 16, 0, 0, 0, 0, 0)) else emit_w(
     w3,

@@ -139,7 +139,15 @@ local finalize_unit_image(
 ) -> Arm64UnitImage {
   rodata_base = (ws.len * 4 + 4095) div 4096 * 4096;
   (patched_ws, fx_ok) = apply_fixups(ws, blk_off, rodata_base, fb.w, fb.k, fb.t, fb.a);
-  if !fx_ok { err_image() } else {
+  all_enc_ok = fx_ok
+    && loop k {
+      initial .ok = true;
+      while k < patched_ws.len && ok;
+      if gi(patched_ws, k, -1) < 0 {
+        ok' = false;
+      };
+    }.ok;
+  if !all_enc_ok { err_image() } else {
     rodata = build_rodata(fn.rodata_words, fb.jt_s, fb.jt_l, fn.switch_targets, blk_off, rodata_base);
     Arm64UnitImage(
       status: 0,

@@ -165,3 +165,143 @@ resolve_parallel_moves(dsts: [int], srcs: [int], is_fp_bank: int) -> SeqMoves {
   };
   SeqMoves(dsts: res.od, srcs: res.os, is_fp: res.ofp)
 }
+
+/// Appends one directed taint-dependency edge `src -> dst` onto the `$O(V + E)` forward adjacency list.
+local add_taint_edge(head: [int], enext: [int], eto: [int], src: int, dst: int) -> (
+  [int],
+  [int],
+  [int],
+) = if src < 0 || src >= head.len { (head, enext, eto) } else {
+  eid = eto.len;
+  (set_i(head, src, eid), enext.push(gi(head, src, -1)), eto.push(dst))
+};
+
+/// Returns `(uses_a0, uses_a1, uses_a2)` operand activity mask for Low-ZIR `(op, imm)`.
+///
+/// ## Params
+/// - [op]: Low-ZIR opcode (`0..=50`).
+/// - [im]: Immediate sub-selector.
+///
+/// ## Returns
+/// Triple of operand-activity booleans.
+ir_op_uses_mask(op: int, im: int) -> (bool, bool, bool) {
+  n0 = op >= 5 && op <= 38 || op == 41 || op >= 43 && op <= 46 || op >= 48;
+  n1 = op >= 5 && op <= 14
+    || op >= 16 && op <= 25
+    || op == 27
+    || op == 29
+    || op == 30
+    || op == 37
+    || op == 38
+    || op == 45
+    || op == 44 && im == 3
+    || op == 35 && im >= 4 && im <= 6;
+  (n0, n1, op == 21 || op == 27)
+}
+
+/// Computes exact monotone fixed-point 1-bit `#secret` taint across all SSA operands, call args, and
+/// cyclic/backward phi edges in strictly `$O(V + E)` time and memory (zero pass cap).
+///
+/// ## Params
+/// - [ops]: Per-instruction IR opcodes.
+/// - [a0]: Primary operand vreg array.
+/// - [a1]: Secondary operand vreg / call-arg count array.
+/// - [a2]: Tertiary operand vreg / call-arg start array.
+/// - [imm]: Immediate array.
+/// - [is_secret]: Initial `#secret` flags (`0` or `1`).
+/// - [call_args]: Flat call argument pool.
+/// - [edge_dsts]: Flat phi destination vreg pool.
+/// - [edge_srcs]: Flat phi source vreg pool.
+///
+/// ## Returns
+/// Exact fixed-point per-instruction 1-bit taint array (`0` public, `1` `#secret`).
+propagate_ir_taint_o_ve(
+  ops: [int],
+  a0: [int],
+  a1: [int],
+  a2: [int],
+  imm: [int],
+  is_secret: [int],
+  call_args: [int],
+  edge_dsts: [int],
+  edge_srcs: [int],
+) -> [int] {
+  n = ops.len;
+  g1 = loop i {
+    initial .hd = fill_i(n, -1);
+    initial .nx: [int] = [];
+    initial .to: [int] = [];
+    while i < n;
+    op = gi(ops, i, 0);
+    if op != 46 {
+      (n0, n1, n2) = ir_op_uses_mask(op, gi(imm, i, 0));
+      (h1, x1, t1) = if n0 then add_taint_edge(hd, nx, to, gi(a0, i, -1), i) else (hd, nx, to);
+      (h2, x2, t2) = if n1 then add_taint_edge(h1, x1, t1, gi(a1, i, -1), i) else (h1, x1, t1);
+      (h3, x3, t3) = if n2 then add_taint_edge(h2, x2, t2, gi(a2, i, -1), i) else (h2, x2, t2);
+      if op == 40 || op == 41 || op == 42 || op == 43 {
+        u1 = gi(a1, i, 0);
+        u2 = gi(a2, i, 0);
+        cg = loop k {
+          initial .h = h3;
+          initial .x = x3;
+          initial .t = t3;
+          while k < u1;
+          (nh, nx2, nt) = add_taint_edge(h, x, t, gi(call_args, u2 + k, -1), i);
+          h' = nh;
+          x' = nx2;
+          t' = nt;
+        };
+        hd' = cg.h;
+        nx' = cg.x;
+        to' = cg.t;
+      } else {
+        hd' = h3;
+        nx' = x3;
+        to' = t3;
+      };
+    };
+  };
+  g2 = loop k {
+    initial .hd = g1.hd;
+    initial .nx = g1.nx;
+    initial .to = g1.to;
+    while k < edge_dsts.len;
+    (nh, nx2, nt) = add_taint_edge(hd, nx, to, gi(edge_srcs, k, -1), gi(edge_dsts, k, -1));
+    hd' = nh;
+    nx' = nx2;
+    to' = nt;
+  };
+  seed = loop i {
+    initial .taint = fill_i(n, 0);
+    initial .wl: [int] = [];
+    while i < n;
+    if gi(is_secret, i, 0) != 0 && gi(ops, i, 0) != 46 {
+      taint' = set_i(taint, i, 1);
+      wl' = wl.push(i);
+    };
+  };
+  loop {
+    initial .taint = seed.taint;
+    initial wl = seed.wl;
+    initial wtop = seed.wl.len;
+    while wtop > 0;
+    u = gi(wl, wtop - 1, 0);
+    prop = loop {
+      initial e = gi(g2.hd, u, -1);
+      initial .tt = taint;
+      initial .q = wl;
+      initial .qt = wtop - 1;
+      while e >= 0;
+      v = gi(g2.to, e, -1);
+      if v >= 0 && gi(tt, v, 1) == 0 && gi(ops, v, 0) != 46 {
+        tt' = set_i(tt, v, 1);
+        q' = if qt < q.len then set_i(q, qt, v) else q.push(v);
+        qt' = qt + 1;
+      };
+      e' = gi(g2.nx, e, -1);
+    };
+    taint' = prop.tt;
+    wl' = prop.q;
+    wtop' = prop.qt;
+  }.taint
+}

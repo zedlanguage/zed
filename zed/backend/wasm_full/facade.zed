@@ -36,7 +36,9 @@ import leb128.{
   wasm_lookup_valtype_bytes,
 };
 
-import lower.{lower_bench_zir_module};
+import lower.{lower_bench_zir_module, lower_zir_module};
+
+import lower_ir.{ZirFunc, ZirModule};
 
 import lower_demos.{
   emit_lower_br_table_module,
@@ -48,7 +50,13 @@ import lower_demos.{
 
 import sections.{WasmModErr, validate_core_module};
 
-import simd128.{emit_simd_f64x2_arith_module, emit_simd_i4_dot_module, emit_simd_t158_dot_module};
+import simd128.{
+  emit_i8x16_shuffle,
+  emit_simd_f64x2_arith_module,
+  emit_simd_i4_dot_module,
+  emit_simd_t158_dot_module,
+  emit_v128_const,
+};
 
 import wasip2.{
   CompErr,
@@ -216,6 +224,79 @@ wf_bench_o1_lookup(seed: int) -> int {
   op = seed mod 16;
   ty = seed mod 8;
   wasm_lookup_opcode_meta(op) + wasm_lookup_valtype_bytes(ty)
+}
+
+/// Constructs a minimal single-function `ZirModule` for adversarial fail-closed lowering probes.
+local mk_adv_m(
+  ps: [int],
+  rt: int,
+  ops: [int],
+  a0: [int],
+  a1: [int],
+  gc: bool,
+  bts: [[int]],
+) -> ZirModule = ZirModule(
+  funcs: [
+    ZirFunc(export_name: "f", param_types: ps, ret_type: rt, local_types: [], ops:, arg0: a0, arg1: a1),
+  ],
+  use_gc: gc,
+  mem_pages: 0,
+  data_bytes: [],
+  br_tables: bts,
+  is_cryptosafe: false,
+);
+
+/// Runs 12 adversarial fail-closed probes across `sections`, `simd128`, and `lower` (`4095` when all pass).
+wf_adversarial_hardening_mask() -> int {
+  w0 = match validate_core_module([0, 97, 115, 109, 1, 0, 0, 0, 1, 0]) { #wasmTruncated -> 1, _ -> 0 };
+  w1 = match validate_core_module([0, 97, 115, 109, 1, 0, 0, 0, 1, 1, 128, 3, 1, 0]) {
+    #wasmTruncated -> 2,
+    _ -> 0,
+  };
+  w2 = match emit_i8x16_shuffle([], [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 32]) {
+    #simdBadImm -> 4,
+    _ -> 0,
+  };
+  w3 = match emit_v128_const([], [256, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]) {
+    #simdBadImm -> 8,
+    _ -> 0,
+  };
+  w4 = match lower_zir_module(mk_adv_m([], 126, [57, 2], [0, 0], [0, 0], false, [])) {
+    #wasmInvalidZirOp -> 16,
+    _ -> 0,
+  };
+  w5 = match lower_zir_module(mk_adv_m([], 64, [54], [64], [0], false, [])) {
+    #wasmInvalidZirOp -> 32,
+    _ -> 0,
+  };
+  w6 = match lower_zir_module(mk_adv_m([], 64, [59], [2], [0], false, [])) {
+    #wasmInvalidZirOp -> 64,
+    _ -> 0,
+  };
+  w7 = match lower_zir_module(mk_adv_m([], 64, [54, 1, 61, 58], [64, 0, 0, 0], [0, 0, 0, 0], false, [[-1]])) {
+    #wasmInvalidBrTable -> 128,
+    _ -> 0,
+  };
+  w8 = match lower_zir_module(mk_adv_m([], 64, [63], [5], [0], false, [])) {
+    #wasmInvalidZirOp -> 256,
+    _ -> 0,
+  };
+  w9 = match lower_zir_module(mk_adv_m([], 126, [4], [3], [0], false, [])) {
+    #wasmInvalidZirOp -> 512,
+    _ -> 0,
+  };
+  w10 = match lower_zir_module(mk_adv_m([127], 126, [4, 70], [0, 0], [0, 0], false, [])) {
+    #wasmInvalidZirOp -> 1024,
+    _ -> 0,
+  };
+  g_bad = match lower_zir_module(mk_adv_m([], 64, [80], [1], [0], true, [])) {
+    #wasmInvalidZirOp -> 1,
+    _ -> 0,
+  }
+    + match lower_zir_module(mk_adv_m([], 64, [81], [0], [2], true, [])) { #wasmInvalidZirOp -> 1, _ -> 0 }
+    + match lower_zir_module(mk_adv_m([], 64, [84], [2], [0], true, [])) { #wasmInvalidZirOp -> 1, _ -> 0 }
+    + match lower_zir_module(mk_adv_m([], 64, [85], [1], [0], true, [])) { #wasmInvalidZirOp -> 1, _ -> 0 };
+  w0 + w1 + w2 + w3 + w4 + w5 + w6 + w7 + w8 + w9 + w10 + (if g_bad == 4 then 2048 else 0)
 }
 
 /// Runs the full self-check across every module in `zed/backend/wasm_full/`.

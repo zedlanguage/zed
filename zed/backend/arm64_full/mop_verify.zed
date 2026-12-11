@@ -128,9 +128,34 @@ local mop_count_of_inst(inst: ArmInst) -> int = if inst.op < 0 then 0 else if in
   || inst.op == 7
   || inst.op == 8 then 2 else 1;
 
-/// Checks if a `SDIV`/`UDIV` at PC [pc] in [words] is preceded by a verified `BRK` trap guard.
-local has_div_guard_at(words: [int], pc: int) -> bool = pc >= 1
-  && decode_word(gi(words, pc - 1, -1)).op == 73;
+/// Checks if a `SDIV`/`UDIV` at PC [pc] dividing by [div_reg] is preceded by a verified zero/overflow guard.
+local has_div_guard_at(words: [int], pc: int, op: int, div_reg: int) -> bool = if op == 13 {
+  if pc < 10 { false } else {
+    w_cbnz = decode_word(gi(words, pc - 10, -1));
+    w_brk1 = decode_word(gi(words, pc - 8, -1));
+    w_bne1 = decode_word(gi(words, pc - 6, -1));
+    w_bne2 = decode_word(gi(words, pc - 3, -1));
+    w_brk2 = decode_word(gi(words, pc - 1, -1));
+    w_cbnz.op == 69
+      && w_cbnz.rd == div_reg
+      && w_cbnz.imm == 12
+      && w_brk1.op == 73
+      && w_bne1.op == 67
+      && w_bne1.imm == 24
+      && w_bne2.op == 67
+      && w_bne2.imm == 12
+      && w_brk2.op == 73
+  }
+} else {
+  if pc < 2 { false } else {
+    w_brk = decode_word(gi(words, pc - 1, -1));
+    w_c2 = decode_word(gi(words, pc - 2, -1));
+    w_c3 = if pc >= 3 then decode_word(gi(words, pc - 3, -1)) else w_c2;
+    w_brk.op == 73
+      && (w_c2.op == 69 && w_c2.rd == div_reg && w_c2.imm == 8
+        || pc >= 3 && w_c3.op == 69 && w_c3.rd == div_reg && w_c3.imm == 12)
+  }
+};
 
 /// Packs `(sp_delta <= 0, fp_saved >= 0)` into a positive integer (`0` reserved for unvisited).
 local pack_frame(sp_d: int, fp_s: int) -> int = (1 - sp_d) * 16 + fp_s;
@@ -147,9 +172,12 @@ local next_unvisited(pc_state: [int], cursor: int) -> int = loop {
 
 /// Checks scalar unary safety error code for decoded [inst] at [pc] (`0` ok, `1..=4` error).
 local meets_inst_err(words: [int], pc: int, inst: ArmInst, nsp: int, nfp: int) -> int = if inst.op
-  < 0 then 1 else if nsp mod 16 != 0 || nsp > 0 then 2 else if nfp < 0
-  || inst.op == 72 && (nsp != 0 || nfp != 0) then 3 else if (inst.op == 13 || inst.op == 14)
-  && !has_div_guard_at(words, pc) then 4 else 0;
+  < 0 then 1 else if (inst.op == 0 || inst.op == 1) && inst.rd == 31 && inst.rn != 31 then 2 else if nsp
+  mod 16
+  != 0
+  || nsp > 0 then 2 else if nfp < 0 || inst.op == 72 && (nsp != 0 || nfp != 0) then 3 else if (inst.op == 13
+  || inst.op == 14)
+  && !has_div_guard_at(words, pc, inst.op, inst.rm) then 4 else 0;
 
 /// Scans all words in [words] for any invalid encoding when prior [err] is zero.
 local scan_all_decode_err(words: [int], err: int) -> int = loop i {
@@ -238,7 +266,8 @@ verify_meets(words: [int]) -> MeetsReport = if words.len == 0 {
         max_depth' = if 0 - nsp > max_depth then 0 - nsp else max_depth;
         op = inst.op;
         npk = pack_frame(nsp, nfp);
-        if op == 72 || op == 73 || (op == 65 || op == 70) && nsp == 0 && nfp == 0 {
+        is_tail_b = op == 65 && nsp == 0 && nfp == 0 && (inst.imm == 0 || cur_pc + inst.imm div 4 == 0);
+        if op == 72 || op == 73 || is_tail_b || op == 70 && nsp == 0 && nfp == 0 {
           active' = false;
           saw_exit' = saw_exit || op != 73;
         } else if op == 65 {

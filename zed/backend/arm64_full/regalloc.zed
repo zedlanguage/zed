@@ -77,11 +77,17 @@ local touch_edge_uses(fn: IrFunc, ends: [int], eid: int, pos: int) -> [int] {
   }.ee
 }
 
-/// Scans block start indices, call prefix counts, and max outgoing stack-arg count in `$O(N)`.
-local scan_block_meta(fn: IrFunc) -> { blk_start: [int], call_pfx: [int], out_stack: int } {
+/// Scans block start indices, last-phi indices, call prefix counts, and max outgoing stack args in `$O(N)`.
+local scan_block_meta(fn: IrFunc) -> {
+  blk_start: [int],
+  blk_phi_end: [int],
+  call_pfx: [int],
+  out_stack: int,
+} {
   n = fn.ops.len;
   loop i {
     initial .blk_start = fill_i(fn.num_blocks, n);
+    initial .blk_phi_end = fill_i(fn.num_blocks, -1);
     initial .call_pfx: [int] = [];
     initial calls = 0;
     initial .out_stack = 0;
@@ -91,10 +97,13 @@ local scan_block_meta(fn: IrFunc) -> { blk_start: [int], call_pfx: [int], out_st
       blk_start' = set_i(blk_start, b, i);
     };
     op = gi(fn.ops, i, 0);
+    if op == 4 {
+      blk_phi_end' = set_i(blk_phi_end, b, i);
+    };
     c_now = calls + (if ir_op_is_call(op) then 1 else 0);
     calls' = c_now;
     call_pfx' = call_pfx.push(c_now);
-    if op == 40 || op == 41 || op == 42 || op == 43 {
+    if op == 40 || op == 41 {
       cnt = gi(fn.a1, i, 0);
       extra = if cnt > 8 then cnt - 8 else 0;
       if extra > out_stack {
@@ -139,6 +148,11 @@ local touch_inst_uses(fn: IrFunc, ends: [int], i: int) -> [int] {
       while k < u1;
       ee' = touch_use(ee, gi(fn.call_args, u2 + k, -1), i);
     }.ee
+  } else if op == 50 {
+    ew1 = if u1 >= 0 then touch_use(e3, u1, i) else e3;
+    if u0 >= 0 && gi(fn.ops, u0, -1) == 45 {
+      touch_use(touch_use(ew1, gi(fn.a0, u0, -1), i), gi(fn.a1, u0, -1), i)
+    } else { ew1 }
   } else { e3 };
   if op == 47 || op == 48 {
     ea = if im >= 0 then touch_edge_uses(fn, e4, im, i) else e4;
@@ -169,6 +183,17 @@ local compute_intervals(fn: IrFunc) -> { ends: [int], call_pfx: [int], out_stack
       } else {
         loop_ext' = le1;
       };
+    } else if op == 49 {
+      im = gi(fn.imm, i, 0);
+      le1 = if u1 <= cur_b && i > gi(loop_ext, u1, -1) then set_i(loop_ext, u1, i) else loop_ext;
+      loop_ext' = loop k {
+        initial .le = le1;
+        while k < im;
+        tb = gi(fn.switch_targets, u2 + k, cur_b + 1);
+        if tb <= cur_b && i > gi(le, tb, -1) {
+          le' = set_i(le, tb, i);
+        };
+      }.le;
     };
   };
   hdr_end = loop b {
@@ -183,11 +208,14 @@ local compute_intervals(fn: IrFunc) -> { ends: [int], call_pfx: [int], out_stack
   final_ends = loop i {
     initial .ee = scan.ends;
     while i < n;
-    e_cur = gi(ee, i, i);
+    e0 = gi(ee, i, i);
+    phi_min = if gi(fn.ops, i, 0) == 4 then gi(meta.blk_phi_end, gi(fn.blk, i, 0), e0) else e0;
+    e_cur = if phi_min > e0 then phi_min else e0;
     end_b = gi(fn.blk, e_cur, 0);
     ext = gi(hdr_end, end_b, -1);
-    if ext > e_cur {
-      ee' = set_i(ee, i, ext);
+    best = if ext > e_cur then ext else e_cur;
+    if best > e0 {
+      ee' = set_i(ee, i, best);
     };
   }.ee;
   {

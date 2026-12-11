@@ -867,10 +867,11 @@ import decode.{decode_inst};
 import elf64.{Elf64Input, compose_units, elf64_emit_object};
 import encode.{encode_inst_into};
 import inst.{
-  CC_E, CC_G, CC_NP, OP_ADD_RR, OP_CALL_REL32, OP_CMOVCC, OP_JMP_REG, OP_JMP_REL32, OP_LOAD_MEM,
-  OP_LZCNT, OP_MOV_RI32, OP_MOV_RR, OP_NEG_R, OP_PCLMULQDQ, OP_POPCNT, OP_POP_R, OP_PSHUFB,
-  OP_PUSH_R, OP_RET, OP_SETCC, OP_SHL_CL, OP_STORE_MEM, OP_STORE_ZERO_MEM, OP_TEST_RR, OP_TZCNT,
-  OP_XOR_RR, REG_R11, REG_R14, REG_RAX, REG_RBP, REG_RCX, REG_RDI, REG_RSP, X64Inst, inst_mem,
+  CC_E, CC_G, CC_NP, OP_ADD_RI, OP_ADD_RR, OP_CALL_REL32, OP_CMOVCC, OP_IMUL_RR, OP_JMP_REG,
+  OP_JMP_REL32, OP_LEA_MEM, OP_LOAD_MEM, OP_LOAD_SIB, OP_LZCNT, OP_MOV_RI32, OP_MOV_RR, OP_NEG_R,
+  OP_PCLMULQDQ, OP_POPCNT, OP_POP_R, OP_PSHUFB, OP_PUSH_R, OP_RET, OP_SETCC, OP_SHL_CL, OP_SHL_RI,
+  OP_STORE_MEM, OP_STORE_ZERO_MEM, OP_SUB_RI, OP_TEST_RR, OP_TZCNT, OP_XOR_RR, REG_R10, REG_R11,
+  REG_R14, REG_R8, REG_RAX, REG_RBP, REG_RCX, REG_RDI, REG_RDX, REG_RSP, X64Inst, inst_mem,
   inst_ri, inst_rr, inst_zero, mk_inst,
 };
 import ir.{
@@ -1107,6 +1108,180 @@ check_ir_and_enc_regressions() -> int {
   r_phi8 + r_sh + r_pop + r_ubd + r_dup + r_par + r_emit + r_oob
 }
 
+// Verifies ALL Round-2 adversarial @cryptosafe & IR/Meets probes (returns 15 on 100% pass).
+check_r2_ct_and_ir_regressions() -> int {
+  pr = [
+    mk_inst(OP_PUSH_R, 0, REG_RBP, 0, 0, 0, 0, 0),
+    inst_rr(OP_MOV_RR, REG_RBP, REG_RSP),
+    inst_ri(OP_SUB_RI, REG_RSP, 16),
+  ];
+  ep = [inst_ri(OP_ADD_RI, REG_RSP, 16), mk_inst(OP_POP_R, REG_RBP, 0, 0, 0, 0, 0, 0), inst_zero(OP_RET)];
+  p0 = [mk_inst(OP_PUSH_R, 0, REG_RBP, 0, 0, 0, 0, 0), inst_rr(OP_MOV_RR, REG_RBP, REG_RSP)];
+  e0 = [mk_inst(OP_POP_R, REG_RBP, 0, 0, 0, 0, 0, 0), inst_zero(OP_RET)];
+  // R2-B1a: [rbp-8] -> [rsp+8] alias -> #ctViolation (4)
+  b1a = ct_code(
+    pr.concat([
+      inst_mem(OP_STORE_MEM, REG_RBP, REG_RDI, -8),
+      inst_mem(OP_LOAD_MEM, REG_RAX, REG_RSP, 8),
+      inst_mem(OP_LOAD_MEM, REG_RCX, REG_RAX, 0),
+      inst_mem(OP_STORE_ZERO_MEM, REG_RBP, 0, -8),
+    ]).concat(ep),
+    [], TIER_V3_PLUS_MASK, true, 128, 0,
+  );
+  // R2-B1b: lea r10, [rbp-8]; mov [r10], rdi; mov rax, [rbp-8] -> #ctViolation (4)
+  b1b = ct_code(
+    pr.concat([
+      inst_mem(OP_LEA_MEM, REG_R10, REG_RBP, -8),
+      inst_mem(OP_STORE_MEM, REG_R10, REG_RDI, 0),
+      inst_mem(OP_LOAD_MEM, REG_RAX, REG_RBP, -8),
+      inst_mem(OP_LOAD_MEM, REG_RCX, REG_RAX, 0),
+    ]).concat(ep),
+    [], TIER_V3_PLUS_MASK, true, 128, 0,
+  );
+  // R2-B1c: [rbp-8] -> OP_LOAD_SIB [rbp + r10*1 - 8] -> #ctViolation (4)
+  b1c = ct_code(
+    pr.concat([
+      inst_mem(OP_STORE_MEM, REG_RBP, REG_RDI, -8),
+      inst_rr(OP_XOR_RR, REG_R10, REG_R10),
+      mk_inst(OP_LOAD_SIB, REG_RAX, REG_RBP, REG_R10, 1, 0, -8, 0),
+      inst_mem(OP_LOAD_MEM, REG_RCX, REG_RAX, 0),
+      inst_mem(OP_STORE_ZERO_MEM, REG_RBP, 0, -8),
+    ]).concat(ep),
+    [], TIER_V3_PLUS_MASK, true, 128, 0,
+  );
+  // R2-B1d: unaligned 7-byte overlap [rbp-8] -> [rbp-7] -> #ctViolation (4)
+  b1d = ct_code(
+    pr.concat([
+      inst_mem(OP_STORE_MEM, REG_RBP, REG_RDI, -8),
+      inst_mem(OP_LOAD_MEM, REG_RAX, REG_RBP, -7),
+      inst_mem(OP_LOAD_MEM, REG_RCX, REG_RAX, 0),
+      inst_mem(OP_STORE_ZERO_MEM, REG_RBP, 0, -8),
+    ]).concat(ep),
+    [], TIER_V3_PLUS_MASK, true, 128, 0,
+  );
+  // R2-B1e: rbp mutation fake wipe + taint laundering -> #ctViolation (4)
+  b1e = ct_code(
+    pr.concat([
+      inst_mem(OP_STORE_MEM, REG_RBP, REG_RDI, -8),
+      inst_ri(OP_SUB_RI, REG_RBP, 8),
+      inst_mem(OP_STORE_ZERO_MEM, REG_RBP, 0, -8),
+      inst_ri(OP_ADD_RI, REG_RBP, 8),
+      inst_mem(OP_LOAD_MEM, REG_RAX, REG_RBP, -8),
+      inst_mem(OP_LOAD_MEM, REG_RCX, REG_RAX, 0),
+    ]).concat(ep),
+    [], TIER_V3_PLUS_MASK, true, 128, 0,
+  );
+  // R2-B1f: push rdi -> [rbp-8] alias + unwiped stack spill -> #ctViolation (4)
+  b1f = ct_code(
+    p0.concat([
+      mk_inst(OP_PUSH_R, 0, REG_RDI, 0, 0, 0, 0, 0),
+      inst_mem(OP_LOAD_MEM, REG_RAX, REG_RBP, -8),
+      inst_mem(OP_LOAD_MEM, REG_RAX, REG_RAX, 0),
+      mk_inst(OP_POP_R, REG_RCX, 0, 0, 0, 0, 0, 0),
+    ]).concat(e0),
+    [], TIER_V3_PLUS_MASK, true, 128, 0,
+  );
+  // R2-B2a: shl rax, 0 preserves secret RFLAGS -> #ctViolation (4)
+  b2a = ct_code(
+    [
+      inst_ri(OP_MOV_RI32, REG_RAX, 0),
+      inst_ri(OP_MOV_RI32, REG_R8, 4096),
+      inst_rr(OP_TEST_RR, REG_RDI, REG_RDI),
+      inst_ri(OP_SHL_RI, REG_RAX, 0),
+      mk_inst(OP_CMOVCC, REG_RAX, REG_R8, 0, 0, CC_E, 0, 0),
+      inst_mem(OP_LOAD_MEM, REG_RCX, REG_RAX, 0),
+      inst_zero(OP_RET),
+    ],
+    [], TIER_V3_PLUS_MASK, true, 128, 0,
+  );
+  // R2-B2b: shl rax, cl with cl==0 preserves secret RFLAGS -> #ctViolation (4)
+  b2b = ct_code(
+    [
+      inst_rr(OP_XOR_RR, REG_RCX, REG_RCX),
+      inst_rr(OP_XOR_RR, REG_RAX, REG_RAX),
+      inst_ri(OP_MOV_RI32, REG_R8, 4096),
+      inst_rr(OP_TEST_RR, REG_RDI, REG_RDI),
+      mk_inst(OP_SHL_CL, REG_RAX, 0, 0, 0, 0, 0, 0),
+      mk_inst(OP_CMOVCC, REG_RAX, REG_R8, 0, 0, CC_E, 0, 0),
+      inst_mem(OP_LOAD_MEM, REG_RDX, REG_RAX, 0),
+      inst_zero(OP_RET),
+    ],
+    [], TIER_V3_PLUS_MASK, true, 128, 0,
+  );
+  // R2-B2c: imul rax, rcx leaves ZF undefined (must not erase secret flags_sec) -> #ctViolation (4)
+  b2_imul = ct_code(
+    [
+      inst_ri(OP_MOV_RI32, REG_RAX, 1),
+      inst_ri(OP_MOV_RI32, REG_RCX, 2),
+      inst_ri(OP_MOV_RI32, REG_R8, 4096),
+      inst_rr(OP_TEST_RR, REG_RDI, REG_RDI),
+      inst_rr(OP_IMUL_RR, REG_RAX, REG_RCX),
+      mk_inst(OP_CMOVCC, REG_RAX, REG_R8, 0, 0, CC_E, 0, 0),
+      inst_mem(OP_LOAD_MEM, REG_RDX, REG_RAX, 0),
+      inst_zero(OP_RET),
+    ],
+    [], TIER_V3_PLUS_MASK, true, 128, 0,
+  );
+  // R2-B2d: relocated call taints flags_sec AND SysV caller-saved r8 -> #ctViolation (4)
+  b2c_bytes = enc_seq(p0.concat([
+    mk_inst(OP_CALL_REL32, 0, 0, 0, 0, 0, 0, 0),
+    inst_ri(OP_MOV_RI32, REG_RCX, 0),
+    inst_ri(OP_MOV_RI32, REG_R8, 4096),
+    mk_inst(OP_CMOVCC, REG_RCX, REG_R8, 0, 0, CC_E, 0, 0),
+    inst_mem(OP_LOAD_MEM, REG_R10, REG_RCX, 0),
+  ]).concat(e0));
+  b2c = match verify_machine_code(b2c_bytes, [5], TIER_V3_PLUS_MASK, true, 128, 0) { #ctViolation -> 4, _ -> 0 };
+  b2d_bytes = enc_seq(p0.concat([
+    mk_inst(OP_CALL_REL32, 0, 0, 0, 0, 0, 0, 0),
+    inst_mem(OP_LOAD_MEM, REG_R10, REG_R8, 0),
+  ]).concat(e0));
+  b2d = match verify_machine_code(b2d_bytes, [5], TIER_V3_PLUS_MASK, true, 128, 0) { #ctViolation -> 4, _ -> 0 };
+  // R2-B3a: unrelocated call +3 skipping xor rdi, rdi in @cryptosafe -> #ctViolation (4)
+  b3a = ct_code(
+    p0.concat([
+      mk_inst(OP_CALL_REL32, 0, 0, 0, 0, 0, 3, 0),
+      inst_rr(OP_XOR_RR, REG_RDI, REG_RDI),
+      inst_mem(OP_LOAD_MEM, REG_RAX, REG_RDI, 0),
+    ]).concat(e0),
+    [], TIER_V3_PLUS_MASK, true, 128, 0,
+  );
+  // R2-B3b: unrelocated call +1 targeting mid-instruction -> #meetsViolation (3)
+  b3b = ct_code(
+    p0.concat([
+      mk_inst(OP_CALL_REL32, 0, 0, 0, 0, 0, 1, 0),
+      inst_rr(OP_XOR_RR, REG_RDI, REG_RDI),
+    ]).concat(e0),
+    [], TIER_V3_PLUS_MASK, false, 0, 0,
+  );
+  // R2-B4: IR_STORE_I64 -> IR_LOAD_I64 secret laundering in @cryptosafe -> #cryptoViolation
+  mem_launder = IrFunc(
+    cryptosafe: true, host_features: TIER_V3_PLUS_MASK, num_blocks: 1, block_start: [0], block_len: [6],
+    ops: [IR_PARAM, IR_PARAM, IR_STORE_I64, IR_LOAD_I64, IR_SHL, IR_RET],
+    types: [0, 0, 0, 0, 0, 0],
+    a0: [0, 0, 1, 1, 1, 4], a1: [0, 0, 0, 0, 3, 0], a2: [0, 0, 0, 0, 0, 0],
+    imm: [0, 1, 0, 0, 0, 0], secret: [1, 0, 0, 0, 0, 0],
+    call_args: [], phi_dsts: [], phi_srcs: [],
+  );
+  b4 = match ir_validate(mem_launder) { #cryptoViolation -> 1, _ -> 0 };
+  // Forward phi_src defined after IR_JMP -> #invalidIr
+  fwd_phi = IrFunc(
+    cryptosafe: false, host_features: TIER_BASELINE_MASK, num_blocks: 2,
+    block_start: [0, 1], block_len: [1, 3],
+    ops: [IR_JMP, IR_BLOCK_PARAM, IR_CONST_I64, IR_RET],
+    types: [0, 0, 0, 0],
+    a0: [1, 0, 0, 1], a1: [0, 0, 0, 0], a2: [1, 0, 0, 0],
+    imm: [0, 0, 42, 0], secret: [0, 0, 0, 0],
+    call_args: [], phi_dsts: [1], phi_srcs: [2],
+  );
+  b_fwd = match ir_validate(fwd_phi) { #invalidIr -> 1, _ -> 0 };
+
+  (if b1a == 4 then 1 else 0) + (if b1b == 4 then 1 else 0) + (if b1c == 4 then 1 else 0)
+    + (if b1d == 4 then 1 else 0) + (if b1e == 4 then 1 else 0) + (if b1f == 4 then 1 else 0)
+    + (if b2a == 4 then 1 else 0) + (if b2b == 4 then 1 else 0) + (if b2_imul == 4 then 1 else 0)
+    + (if b2c == 4 then 1 else 0) + (if b2d == 4 then 1 else 0) + (if b3a == 4 then 1 else 0)
+    + (if b3b == 3 then 1 else 0) + b4 + b_fwd
+}
+
 local unwrap_u(fn: IrFunc, mc: int, mclr: int) -> UnitImage = match compile_and_verify_fn(fn, mc, mclr, 13, 0, 0) {
   #invalidIr -> UnitImage(code: [], reloc_offs: [], reloc_kinds: [], reloc_syms: [], reloc_addends: [], callee_count: 0, spill_slots: 0, sub_rsp: 0, cryptosafe: false, host_features: 0),
   #cryptoViolation -> UnitImage(code: [], reloc_offs: [], reloc_kinds: [], reloc_syms: [], reloc_addends: [], callee_count: 0, spill_slots: 0, sub_rsp: 0, cryptosafe: false, host_features: 0),
@@ -1191,6 +1366,11 @@ main() -> int = check_ct_probes() * 100 + check_ir_and_enc_regressions();
         call_jit_int(&jit, &unit, &mut ctx, "check_ir_and_enc_regressions", &[])?,
         8,
         "all 8 IR/encoder/decoder CR1 regressions must fail closed"
+    );
+    assert_eq!(
+        call_jit_int(&jit, &unit, &mut ctx, "check_r2_ct_and_ir_regressions", &[])?,
+        15,
+        "all 15 CR2 memory/spill/shift/call/IR-mem/fwd-phi adversarial regressions must fail closed"
     );
 
     let elf_bytes = call_jit_bytes(&jit, &unit, &mut ctx, "emit_cr1_hw_elf", &[])?;

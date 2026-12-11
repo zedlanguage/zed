@@ -252,7 +252,7 @@ ts_plan_warp_reduce(arch: TsArchId, n_elems: int, block_threads: int, elem_bytes
         shuffle_steps: 5,
         block_threads:,
         warps_per_block: warps,
-        grid_blocks: ts_ceil_div(n_elems, block_threads * 2),
+        grid_blocks: ts_ceil_div(n_elems, block_threads),
         shared_scratch_bytes: scratch,
         sync_barriers: 1,
       )

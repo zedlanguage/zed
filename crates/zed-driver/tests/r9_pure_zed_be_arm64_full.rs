@@ -232,6 +232,13 @@ impl Bundle {
         }
         Ok(())
     }
+
+    fn check1(&self, entry: u64, cases: &[(u64, i64)]) -> TestRes {
+        for &(a, exp) in cases {
+            assert_eq!(self.run_ret(entry, &[a], &[])?.x0 as i64, exp);
+        }
+        Ok(())
+    }
 }
 
 // --- Deterministic ARMv8-A Behavioral CPU Interpreter / Oracle ---
@@ -243,6 +250,7 @@ const RET_SENTINEL: u64 = 0xDEAD_BEEF_0000_0000;
 #[derive(Debug, PartialEq, Eq)]
 struct RetState {
     x0: u64,
+    x1: u64,
     d0: u64,
     peak_stack: u64,
     steps: usize,
@@ -378,6 +386,7 @@ impl Arm64Cpu {
                     && self.mem[lo + 24..hi].iter().all(|&b| b == 0);
                 return Ok(ExecOutcome::Ret(RetState {
                     x0: self.x[0],
+                    x1: self.x[1],
                     d0: self.d[0],
                     peak_stack: STACK_TOP - self.min_sp,
                     steps,
@@ -918,20 +927,12 @@ fn arm64_full_behavioral_cpu_oracle_and_negative_verifiers() -> TestRes {
             (&[42, 42], 0),
         ],
     )?;
-    s.bundle(1)?.check(
+    s.bundle(1)?.check1(
         0,
-        &[
-            (&[0], 1),
-            (&[1], 1),
-            (&[5], 120),
-            (&[10], 3_628_800),
-            (&[12], 479_001_600),
-        ],
+        &[(0, 1), (1, 1), (5, 120), (10, 3_628_800), (12, 479_001_600)],
     )?;
-    s.bundle(2)?.check(
-        0,
-        &[(&[0], 0), (&[1], 1), (&[2], 1), (&[10], 55), (&[20], 6765)],
-    )?;
+    s.bundle(2)?
+        .check1(0, &[(0, 0), (1, 1), (2, 1), (10, 55), (20, 6765)])?;
     s.bundle(3)?.check(
         0,
         &[
@@ -941,6 +942,19 @@ fn arm64_full_behavioral_cpu_oracle_and_negative_verifiers() -> TestRes {
             (&[7, 13, 97], 97_013),
         ],
     )?;
+    s.bundle(6)?.check1(
+        0,
+        &[
+            (0, 1001),
+            (1, 2002),
+            (2, 3003),
+            (3, 4004),
+            (4, 9999),
+            ((-1i64) as u64, 9999),
+        ],
+    )?;
+    s.bundle(9)?
+        .check1(0, &[(0x8000_0000_0000_0001u64, 2), (16, 64), (0xFF, 64)])?;
     let b4 = s.bundle(4)?;
     for (a, b, e) in [(3.0f64, 4.0, 5.0f64), (5.0, 12.0, 13.0), (8.0, 15.0, 17.0)] {
         assert_eq!(b4.run_ret(0, &[], &[a, b])?.d0, e.to_bits());
@@ -951,17 +965,6 @@ fn arm64_full_behavioral_cpu_oracle_and_negative_verifiers() -> TestRes {
         (s1.x0, s12.x0, s1.peak_stack),
         (1, 479_001_600, s12.peak_stack)
     );
-    s.bundle(6)?.check(
-        0,
-        &[
-            (&[0], 1001),
-            (&[1], 2002),
-            (&[2], 3003),
-            (&[3], 4004),
-            (&[4], 9999),
-            (&[(-1i64) as u64], 9999),
-        ],
-    )?;
     let b7 = s.bundle(7)?;
     let (st, sf) = (
         b7.run_ret(0, &[1, 777, 999], &[])?,
@@ -982,13 +985,14 @@ fn arm64_full_behavioral_cpu_oracle_and_negative_verifiers() -> TestRes {
         Arm64Cpu::new(&b8.code, &b8.ro, b8.hdr).run(0, &[i64::MIN as u64, (-1i64) as u64], &[])?,
         ExecOutcome::Trap(102)
     );
-    s.bundle(9)?.check(
-        0,
-        &[(&[0x8000_0000_0000_0001u64], 2), (&[16], 64), (&[0xFF], 64)],
-    )?;
     let b10 = s.bundle(10)?;
-    b10.check(
-        b10.hdr as u64,
-        &[(&[1], 55), (&[10], 145), (&[(-5i64) as u64], -5)],
-    )
+    b10.check1(b10.hdr as u64, &[(1, 55), (10, 145), ((-5i64) as u64, -5)])?;
+    assert_eq!(s.i64("verify_adversarial_hardening", &[])?, 0x1_FFFF);
+    assert_eq!(s.bundle(12)?.run_ret(0, &[], &[])?.x0 as i64, 222);
+    let wp = s.bundle(13)?.run_ret(0, &[], &[])?;
+    assert_eq!((wp.x0, wp.x1), (7, 99));
+    assert_eq!(s.bundle(14)?.run_ret(0, &[], &[])?.x0 as i64, 61);
+    let b15 = s.bundle(15)?;
+    assert_eq!(b15.run_ret(b15.hdr as u64, &[11, 22, 999], &[])?.x0, 1122);
+    Ok(())
 }

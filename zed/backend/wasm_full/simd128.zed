@@ -92,10 +92,21 @@ SIMD_F64X2_DIV() -> int[0..=255] = 243;
 /// Appends `0xFD` followed by ULEB128-encoded [sub_op] onto [buf].
 emit_simd_op(buf: [int], sub_op: int[0..]) -> [int] = push_uleb_unchecked(buf.push(SIMD_PREFIX()), sub_op);
 
-/// Appends `v128.const` with 16 immediate bytes [bytes16] onto [buf], or `#simdBadImm`.
-emit_v128_const(buf: [int], bytes16: [int]) -> [int] | #simdBadImm = if bytes16.len != 16 {
-  #simdBadImm
-} else { append_bytes(emit_simd_op(buf, SIMD_V128_CONST()), bytes16) };
+/// Checks that every element of [xs] lies in `[lo, hi]`.
+local all_in_range(xs: [int], lo: int, hi: int) -> bool = loop i {
+  initial .ok = true;
+  while i < xs.len && ok;
+  v = xs[i] else #outOfBounds -> lo - 1;
+  if v < lo || v > hi {
+    ok' = false;
+  };
+}.ok;
+
+/// Appends `v128.const` with 16 immediate bytes [bytes16] (`0..=255`) onto [buf], or `#simdBadImm`.
+emit_v128_const(buf: [int], bytes16: [int]) -> [int] | #simdBadImm = if bytes16.len != 16
+  || !all_in_range(bytes16, 0, 255) { #simdBadImm } else {
+  append_bytes(emit_simd_op(buf, SIMD_V128_CONST()), bytes16)
+};
 
 /// Appends `v128.load align=[align] offset=[offset]` onto [buf].
 emit_v128_load(buf: [int], align: int[0..=4], offset: int[0..]) -> [int] = push_uleb_unchecked(
@@ -112,10 +123,11 @@ emit_v128_store(buf: [int], align: int[0..=4], offset: int[0..]) -> [int] = push
 /// Appends `i8x16.swizzle` onto [buf].
 emit_i8x16_swizzle(buf: [int]) -> [int] = emit_simd_op(buf, SIMD_I8X16_SWIZZLE());
 
-/// Appends `i8x16.shuffle` with 16 lane indices [lanes16] onto [buf], or `#simdBadImm`.
-emit_i8x16_shuffle(buf: [int], lanes16: [int]) -> [int] | #simdBadImm = if lanes16.len != 16 {
-  #simdBadImm
-} else { append_bytes(emit_simd_op(buf, SIMD_I8X16_SHUFFLE()), lanes16) };
+/// Appends `i8x16.shuffle` with 16 lane indices [lanes16] (`0..=31`) onto [buf], or `#simdBadImm`.
+emit_i8x16_shuffle(buf: [int], lanes16: [int]) -> [int] | #simdBadImm = if lanes16.len != 16
+  || !all_in_range(lanes16, 0, 31) { #simdBadImm } else {
+  append_bytes(emit_simd_op(buf, SIMD_I8X16_SHUFFLE()), lanes16)
+};
 
 /// Appends `i32x4.dot_i16x8_s` onto [buf].
 emit_i32x4_dot_i16x8_s(buf: [int]) -> [int] = emit_simd_op(buf, SIMD_I32X4_DOT_I16_S());

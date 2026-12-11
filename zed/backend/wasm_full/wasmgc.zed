@@ -130,7 +130,8 @@ emit_gc_sub_type(is_final: bool, super_types: [int], comp_bytes: [int]) -> [int]
   p1 = loop i {
     initial .out = p0;
     while i < super_types.len;
-    out' = push_uleb_unchecked(out, get_byte(super_types, i, 0));
+    s = get_byte(super_types, i, 0);
+    out' = push_uleb_unchecked(out, if s < 0 then 0 else s);
   }.out;
   append_bytes(p1, comp_bytes)
 }

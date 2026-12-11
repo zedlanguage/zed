@@ -18,6 +18,10 @@ import mop_verify.{verify_meets};
 import obj_emit.{arm64_emit_elf64, arm64_emit_macho64};
 
 import programs.{
+  prog_adv_cs_tail2,
+  prog_adv_dead_phi,
+  prog_adv_frame512,
+  prog_adv_word_pair_live,
   prog_f64_hypot,
   prog_gamma_abs_diff,
   prog_sum10_callee,
@@ -28,6 +32,8 @@ import programs.{
 };
 
 import programs_ext.{
+  prog_adv_switch_backedge,
+  prog_bad_adv_ir,
   prog_bad_cryptosafe,
   prog_cryptosafe_select,
   prog_guarded_sdiv,
@@ -36,6 +42,8 @@ import programs_ext.{
   prog_rodata_switch,
   prog_tail_fact,
 };
+
+import regalloc.{arm64_regalloc_cfg};
 
 /// Compiles the 10-function multi-workload suite into one combined `Arm64UnitImage`.
 local build_suite_image() -> (Arm64UnitImage, [int], [int]) {
@@ -134,10 +142,21 @@ emit_workload_bundle(id: int) -> [int] {
   ) else if id == 10 then concat_unit_images(
     arm64_compile_cfg_fn(prog_sum10_callee()),
     arm64_compile_cfg_fn(prog_sum10_caller()),
-  ) else arm64_compile_cfg_fn(prog_rc_closure_word());
-  code = if id == 5 then arm64_patch_branch26(im.code, gi(im.patch_offs, 0, 0), 0, false) else if id
-    == 10 then arm64_patch_branch26(im.code, gi(im.patch_offs, 0, 0), 0, true) else im.code;
-  hdr0 = if id == 10 then arm64_compile_cfg_fn(prog_sum10_callee()).code.len else im.rodata_base;
+  ) else if id == 11 then arm64_compile_cfg_fn(prog_rc_closure_word()) else if id
+    == 12 then arm64_compile_cfg_fn(prog_adv_dead_phi()) else if id == 13 then arm64_compile_cfg_fn(
+    prog_adv_word_pair_live(),
+  ) else if id == 14 then arm64_compile_cfg_fn(prog_adv_frame512()) else concat_unit_images(
+    arm64_compile_cfg_fn(prog_adv_cs_tail2(true)),
+    arm64_compile_cfg_fn(prog_adv_cs_tail2(false)),
+  );
+  code = if id == 5 || id == 15 then arm64_patch_branch26(
+    im.code,
+    gi(im.patch_offs, 0, 0),
+    0,
+    false,
+  ) else if id == 10 then arm64_patch_branch26(im.code, gi(im.patch_offs, 0, 0), 0, true) else im.code;
+  hdr0 = if id == 10 then arm64_compile_cfg_fn(prog_sum10_callee()).code.len else if id
+    == 15 then arm64_compile_cfg_fn(prog_adv_cs_tail2(true)).code.len else im.rodata_base;
   b0 = [hdr0, code.len, im.rodata.len];
   b1 = loop k {
     initial .out = b0;
@@ -208,6 +227,171 @@ verify_negative_verifiers() -> int {
     + (if arm64_compile_cfg_fn(prog_bad_cryptosafe(2)).status == -1 then 1 else 0)
     + (if arm64_compile_cfg_fn(prog_bad_cryptosafe(3)).status == -1 then 1 else 0);
   v_ok + ir_ok
+}
+
+/// Checks hardened adversarial `ct_verify`, `mop_verify`, `ir`, `lower`, and `obj_emit` corner cases.
+///
+/// ## Returns
+/// Bitmask of passing adversarial checks (`17` checks -> `131071` when all 17 pass).
+verify_adversarial_hardening() -> int {
+  dit1 = encode_inst(mk_inst(74, 0, 0, 0, 0, 1, 0, 0));
+  dit0 = encode_inst(mk_inst(74, 0, 0, 0, 0, 0, 0, 0));
+  ret = encode_inst(mk_inst(72, 0, 30, 0, 0, 0, 0, 0));
+  clr1 = encode_inst(mk_inst(17, 1, 1, 1, 0, 0, 0, 0));
+  clr2 = encode_inst(mk_inst(17, 2, 2, 2, 0, 0, 0, 0));
+  clr3 = encode_inst(mk_inst(17, 3, 3, 3, 0, 0, 0, 0));
+  r0 = verify_ct_dit(
+    [
+      dit1,
+      encode_inst(mk_inst(10, 1, 31, 0, 0, 0, 0, 0)),
+      encode_inst(mk_inst(28, 2, 1, 0, 0, 0, 0, 0)),
+      clr1,
+      clr2,
+      dit0,
+      ret,
+    ],
+    1,
+  );
+  r1 = verify_ct_dit(
+    [
+      dit1,
+      encode_inst(mk_inst(23, 2, 0, 0, 0, 0, 0, 0)),
+      encode_inst(mk_inst(12, 1, 2, 2, 0, 0, 0, 0)),
+      encode_inst(mk_inst(28, 3, 1, 0, 0, 0, 0, 0)),
+      clr1,
+      clr2,
+      clr3,
+      dit0,
+      ret,
+    ],
+    1,
+  );
+  r2 = verify_ct_dit(
+    [
+      dit1,
+      encode_inst(mk_inst(3, 1, 0, 0, 0, 0, 0, 0)),
+      encode_inst(mk_inst(22, 2, 0, 0, 0, 0, 0, 0)),
+      encode_inst(mk_inst(28, 3, 2, 0, 0, 0, 0, 0)),
+      clr1,
+      clr2,
+      clr3,
+      dit0,
+      ret,
+    ],
+    1,
+  );
+  r3 = verify_ct_dit([dit1, encode_inst(mk_inst(36, 1, 0, 0, 2, 0, 0, 0)), dit0, ret], 1);
+  r4 = verify_ct_dit(
+    [
+      dit1,
+      encode_inst(mk_inst(1, 31, 31, 0, 0, 32, 0, 0)),
+      encode_inst(mk_inst(36, 0, 31, 0, 1, 0, 0, 0)),
+      encode_inst(mk_inst(37, 2, 31, 0, 3, 0, 0, 0)),
+      encode_inst(mk_inst(28, 4, 2, 0, 0, 0, 0, 0)),
+      encode_inst(mk_inst(36, 31, 31, 0, 31, 0, 0, 0)),
+      clr2,
+      encode_inst(mk_inst(17, 4, 4, 4, 0, 0, 0, 0)),
+      encode_inst(mk_inst(0, 31, 31, 0, 0, 32, 0, 0)),
+      dit0,
+      ret,
+    ],
+    1,
+  );
+  r5 = verify_ct_dit(
+    [
+      dit1,
+      encode_inst(mk_inst(1, 31, 31, 0, 0, 544, 0, 0)),
+      encode_inst(mk_inst(29, 0, 31, 0, 0, 520, 0, 0)),
+      encode_inst(mk_inst(28, 1, 31, 0, 0, 520, 0, 0)),
+      encode_inst(mk_inst(28, 2, 1, 0, 0, 0, 0, 0)),
+      encode_inst(mk_inst(29, 31, 31, 0, 0, 520, 0, 0)),
+      clr1,
+      clr2,
+      encode_inst(mk_inst(0, 31, 31, 0, 0, 544, 0, 0)),
+      dit0,
+      ret,
+    ],
+    1,
+  );
+  r6 = verify_ct_dit([dit1, encode_inst(mk_inst(0, 19, 0, 0, 0, 0, 0, 0)), dit0, ret], 1);
+  r7 = verify_ct_dit(
+    [
+      dit1,
+      encode_inst(mk_inst(16, 1, 31, 0, 0, 0, 0, 0)),
+      encode_inst(mk_inst(65, 0, 0, 0, 0, 12, 0, 0)),
+      clr1,
+      dit0,
+      ret,
+    ],
+    1,
+  );
+  r8 = verify_ct_dit(
+    [
+      dit1,
+      encode_inst(mk_inst(28, 9, 6, 0, 0, 0, 0, 0)),
+      encode_inst(mk_inst(0, 6, 5, 0, 0, 0, 0, 0)),
+      encode_inst(mk_inst(0, 5, 4, 0, 0, 0, 0, 0)),
+      encode_inst(mk_inst(0, 4, 3, 0, 0, 0, 0, 0)),
+      encode_inst(mk_inst(0, 3, 2, 0, 0, 0, 0, 0)),
+      encode_inst(mk_inst(0, 2, 1, 0, 0, 0, 0, 0)),
+      encode_inst(mk_inst(0, 1, 0, 0, 0, 0, 0, 0)),
+      encode_inst(mk_inst(65, 0, 0, 0, 0, -28, 0, 0)),
+      dit0,
+      ret,
+    ],
+    1,
+  );
+  ir_bits = loop k {
+    initial .m = 0;
+    while k < 6;
+    if arm64_compile_cfg_fn(prog_bad_adv_ir(k)).status == -1 {
+      m' = m + shl(1, 9 + k);
+    };
+  }.m;
+  m_div = verify_meets(
+    [
+      encode_inst(mk_inst(65, 0, 0, 0, 0, 8, 0, 0)),
+      encode_inst(mk_inst(73, 0, 0, 0, 0, 101, 0, 0)),
+      encode_inst(mk_inst(13, 0, 0, 1, 0, 0, 0, 0)),
+      ret,
+    ],
+  );
+  m_sp = verify_meets([encode_inst(mk_inst(0, 31, 0, 0, 0, 0, 0, 0)), ret]);
+  im512 = arm64_compile_cfg_fn(prog_adv_frame512());
+  m512 = verify_meets(im512.words);
+  mo_ovf = arm64_emit_macho64(
+    [0, 0, 0, 148, 192, 3, 95, 214],
+    [1, 2, 3, 4],
+    [0],
+    [8],
+    [0],
+    [3],
+    [2000],
+    [16777216],
+  );
+  mo_al = arm64_emit_macho64([0, 0, 0, 148, 192, 3, 95, 214], [1, 2, 3], [0], [8], [0], [3], [2000], [0]);
+  rel_off_al = if mo_al.len > 164 then gi(mo_al, 160, 0) + gi(mo_al, 161, 0) * 256 else 1;
+  ra_sw = arm64_regalloc_cfg(prog_adv_switch_backedge());
+  sw_ok = gi(ra_sw.vreg_phys, 1, -1) >= 0 && gi(ra_sw.vreg_phys, 1, -1) != gi(ra_sw.vreg_phys, 6, -1);
+  ct_tail = verify_ct_dit(arm64_compile_cfg_fn(prog_adv_cs_tail2(false)).words, 4);
+  ct_bits = (if !r0.ok && r0.error_code == 4 then 1 else 0)
+    + (if !r1.ok && r1.error_code == 4 then 2 else 0)
+    + (if !r2.ok && r2.error_code == 4 then 4 else 0)
+    + (if !r3.ok && r3.error_code == 4 then 8 else 0)
+    + (if !r4.ok && r4.error_code == 4 then 16 else 0)
+    + (if !r5.ok && r5.error_code == 4 then 32 else 0)
+    + (if !r6.ok && r6.error_code == 6 then 64 else 0)
+    + (if !r7.ok then 128 else 0)
+    + (if !r8.ok && r8.error_code == 4 then 256 else 0);
+  extra_bits = (if !m_div.ok && m_div.error_code == 4 && !m_sp.ok && m_sp.error_code == 2 then 32768 else 0)
+    + (if im512.status == 0
+      && im512.frame_bytes == 512
+      && m512.ok
+      && mo_ovf.len == 0
+      && rel_off_al mod 8 == 0
+      && sw_ok
+      && ct_tail.ok then 65536 else 0);
+  ct_bits + ir_bits + extra_bits
 }
 
 /// Re-exports `verify_all_roundtrips` for suite test invocations.

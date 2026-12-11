@@ -1,6 +1,6 @@
 //! Canonical CFG Low-ZIR control-flow, FP, and multi-arg call program builders (`PortCaps = []`).
 
-import ir.{IrFunc, vty_f64, vty_i64, vty_void};
+import ir.{IrFunc, vty_f64, vty_i64, vty_void, vty_word_pair};
 
 import isa_tiers.{fill_i, tier_armv8_4_dit};
 
@@ -237,4 +237,149 @@ prog_sum10_caller() -> IrFunc {
     e,
   );
   base with { call_args = [0, 2, 3, 4, 5, 6, 7, 8, 9, 10] }
+}
+
+/// Builds dead-phi + live-phi `IrFunc` (must return `222`, never clobbered by dead phi `111`).
+///
+/// ## Returns
+/// Valid 2-block CFG `IrFunc`.
+prog_adv_dead_phi() -> IrFunc {
+  i = vty_i64();
+  v = vty_void();
+  mk_base_fn(
+    2,
+    [0, 0, 47, 4, 4, 50],
+    [i, i, v, i, i, v],
+    [0, 0, 0, 1, 1, 1],
+    [0, 0, 1, 0, 0, 4],
+    [0, 0, 0, 0, 0, -1],
+    fill_i(6, 0),
+    [222, 111, 0, 0, 0, 0],
+    fill_i(6, -1),
+    [0],
+    [2],
+    [3, 4],
+    [1, 0],
+  )
+}
+
+/// Builds `WordPair` (`x0:x1`) function with intervening arithmetic before `RET` (`(7, 99)`).
+///
+/// ## Returns
+/// Valid 1-block `IrFunc`.
+prog_adv_word_pair_live() -> IrFunc {
+  i = vty_i64();
+  w = vty_word_pair();
+  v = vty_void();
+  e: [int] = [];
+  mk_base_fn(
+    1,
+    [0, 0, 45, 0, 0, 5, 50],
+    [i, i, w, i, i, i, v],
+    fill_i(7, 0),
+    [0, 0, 0, 0, 0, 3, 2],
+    [0, 0, 1, 0, 0, 4, -1],
+    fill_i(7, 0),
+    [7, 99, 0, 12345, 67890, 0, 0],
+    fill_i(7, -1),
+    e,
+    e,
+    e,
+    e,
+  )
+}
+
+/// Builds `max_gpr = 0` function with 61 constants + 60 adds (`spill_slots = 62`, `frame_bytes == 512`).
+///
+/// ## Returns
+/// Valid 1-block `IrFunc` returning `61`.
+prog_adv_frame512() -> IrFunc {
+  i = vty_i64();
+  v = vty_void();
+  s = loop k {
+    initial .ops: [int] = [];
+    initial .vty: [int] = [];
+    initial .a0: [int] = [];
+    initial .a1: [int] = [];
+    initial .imm: [int] = [];
+    while k < 121;
+    if k < 61 {
+      ops' = ops.push(0);
+      vty' = vty.push(i);
+      a0' = a0.push(0);
+      a1' = a1.push(0);
+      imm' = imm.push(1);
+    } else {
+      j = k - 61;
+      ops' = ops.push(5);
+      vty' = vty.push(i);
+      a0' = a0.push(if j == 0 then 0 else 60 + j);
+      a1' = a1.push(j + 1);
+      imm' = imm.push(0);
+    };
+  };
+  e: [int] = [];
+  b = mk_base_fn(
+    1,
+    s.ops.push(50),
+    s.vty.push(v),
+    fill_i(122, 0),
+    s.a0.push(120),
+    s.a1.push(-1),
+    fill_i(122, 0),
+    s.imm.push(0),
+    fill_i(122, -1),
+    e,
+    e,
+    e,
+    e,
+  );
+  b with { max_gpr = 0 }
+}
+
+/// Builds `@cryptosafe` 2-arg tail-call pair (`is_callee`: callee `a*100+b` vs `@cryptosafe` caller).
+///
+/// ## Params
+/// - [is_callee]: `true` for callee (`sym 0`), `false` for `@cryptosafe` tail-caller.
+///
+/// ## Returns
+/// Valid 1-block `IrFunc`.
+prog_adv_cs_tail2(is_callee: bool) -> IrFunc {
+  i = vty_i64();
+  v = vty_void();
+  e: [int] = [];
+  if is_callee {
+    mk_base_fn(
+      1,
+      [2, 2, 0, 7, 5, 50],
+      [i, i, i, i, i, v],
+      fill_i(6, 0),
+      [0, 0, 0, 0, 3, 4],
+      [0, 0, 0, 2, 1, -1],
+      fill_i(6, 0),
+      [0, 1, 100, 0, 0, 0],
+      fill_i(6, -1),
+      e,
+      e,
+      e,
+      e,
+    )
+  } else {
+    b = mk_base_fn(
+      1,
+      [2, 2, 2, 46, 42],
+      [i, i, i, i, v],
+      fill_i(5, 0),
+      [0, 0, 0, 2, 0],
+      [0, 0, 0, 0, 2],
+      fill_i(5, 0),
+      [0, 1, 2, 0, 0],
+      fill_i(5, -1),
+      e,
+      e,
+      e,
+      e,
+    );
+    b with { is_secret = [0, 0, 1, 0, 0], call_args = [0, 1], cryptosafe = true }
+  }
 }

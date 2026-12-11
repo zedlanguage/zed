@@ -331,7 +331,8 @@ local qf_float_encode_pos(
   if ax == 1.0 / 0.0 || ax > max_fin {
     ovf = max_fin + qf_pow2_f64(max_e - bias - mant_bits - 1);
     if nan_mode == 2 && (ax == 1.0 / 0.0 || ax >= ovf) { sbit + shl(exp_max, mant_bits) } else if nan_mode
-      == 3
+      == 1
+      && ax == 1.0 / 0.0 { sbit + shl(exp_max, mant_bits) + mant_mod - 1 } else if nan_mode == 3
       && ax == 1.0 / 0.0 { sbit_one } else { sbit + shl(max_e, mant_bits) + max_m }
   } else {
     min_norm = qf_pow2_f64(1 - bias);

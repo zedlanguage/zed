@@ -91,7 +91,7 @@ cu_emit_preamble(enable_nan_origin: bool) -> Utf8String {
     ++ "__device__ __forceinline__ float zed_decode_fp8_e4m3fn(uint8_t b) {\n"
     ++ "  if ((b & 0x7Fu) == 0x7Fu) return NAN;\n"
     ++ "  int e = (int)((b >> 3) & 0xFu); int m = (int)(b & 0x7u);\n"
-    ++ "  if (e == 0 && m == 0) return 0.0f;\n"
+    ++ "  if (e == 0 && m == 0) return (b & 0x80u) ? -0.0f : 0.0f;\n"
     ++ "  float mag = (e == 0) ? ldexpf((float)m, -9) : ldexpf((float)(8 + m), e - 10);\n"
     ++ "  return (b & 0x80u) ? -mag : mag;\n"
     ++ "}\n\n"

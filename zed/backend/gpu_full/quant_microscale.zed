@@ -155,7 +155,7 @@ local qm_fp8_e4m3fn_decode(byte: int) -> f64 | #invalidBlock {
     rem = bitAnd(byte, 127);
     e = shr(rem, 3);
     m = bitAnd(rem, 7);
-    if e == 0 && m == 0 { 0.0 } else {
+    if e == 0 && m == 0 { if neg then -0.0 else 0.0 } else {
       sc = qm_pow2_f64((if e == 0 then -6 else e - 7) - 3);
       mag = qm_uint_to_f64(if e == 0 then m else 8 + m) * sc;
       if neg then -mag else mag
@@ -331,7 +331,8 @@ qm_verify_ulp_bounds(
       } else {
         ar = if rv < 0.0 then -rv else rv;
         err = if av >= rv then av - rv else rv - av;
-        ulp_step = if ar == 0.0 then qm_pow2_f64(-mant_bits) else qm_pow2_f64(qm_floor_log2(ar) - mant_bits);
+        ulp_exp = if ar == 0.0 then -mant_bits else qm_floor_log2(ar) - mant_bits;
+        ulp_step = qm_pow2_f64(if ulp_exp < -1074 then -1074 else ulp_exp);
         c_ulps = err / ulp_step;
         f_ulps = qm_ulp_dist_f64(rv, av) else #nonFiniteSample -> 0;
         if c_ulps > max_c {

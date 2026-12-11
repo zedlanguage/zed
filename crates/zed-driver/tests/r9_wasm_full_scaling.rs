@@ -258,6 +258,29 @@ fn run_negative_controls() -> TestRes {
         matches!(bytes_err, Err(BenchError::UnexpectedAllocation { .. })),
         "expected UnexpectedAllocation on ExpectZero control, got {bytes_err:?}"
     );
+
+    let lin_rep = check_scaling(
+        "r9_wasm_full_neg_sublinear",
+        512,
+        5,
+        |n| n,
+        |&n| {
+            let mut acc = 1_u64;
+            for i in 0..n {
+                acc = acc
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(black_box(i as u64) | 1);
+            }
+            black_box(acc)
+        },
+    )?;
+    assert!(
+        matches!(
+            lin_rep.assert_work(WorkExpectation::Sublinear { max_ratio: 1.5 }),
+            Err(BenchError::SublinearLimitExceeded { .. })
+        ),
+        "expected SublinearLimitExceeded on linear control"
+    );
     Ok(())
 }
 

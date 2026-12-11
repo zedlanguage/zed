@@ -127,48 +127,72 @@ dlp_f_strides(shape: [int]) -> [int] | #invalidShape {
   }
 }
 
-/// Returns `true` when `(shape, strides)` is C row-major contiguous (ignoring singleton axes).
+/// Returns `true` when `(shape, strides)` is C row-major contiguous (ignoring singletons; empty tensors ok).
 dlp_is_c_contiguous(shape: [int], strides: [int]) -> bool {
   if shape.len != strides.len { false } else {
-    st = loop k {
-      initial .expected = 1;
-      initial .ok = true;
-      while k < shape.len && ok;
-      idx = shape.len - 1 - k;
-      d = dlp_get_i(shape, idx, -1);
-      s = dlp_get_i(strides, idx, -1);
-      if d == 0 {
-        ok' = true;
-      } else if d > 1 {
-        if s != expected {
-          ok' = false;
-        };
-        expected' = expected * d;
+    scan = loop i {
+      initial .bad = false;
+      initial .has_zero = false;
+      while i < shape.len && !bad;
+      d = dlp_get_i(shape, i, -1);
+      s = dlp_get_i(strides, i, -1);
+      if d < 0 || s < 0 {
+        bad' = true;
+      } else if d == 0 {
+        has_zero' = true;
       };
     };
-    st.ok
+    if scan.bad { false } else if scan.has_zero { true } else {
+      loop k {
+        initial expected = 1;
+        initial ok = true;
+        while k < shape.len && ok;
+        idx = shape.len - 1 - k;
+        d = dlp_get_i(shape, idx, -1);
+        s = dlp_get_i(strides, idx, -1);
+        if d > 1 {
+          if s != expected {
+            ok' = false;
+          };
+          expected' = expected * d;
+        };
+        ok
+      }
+    }
   }
 }
 
-/// Returns `true` when `(shape, strides)` is Fortran column-major contiguous (ignoring singletons).
+/// Returns `true` when `(shape, strides)` is Fortran column-major contiguous (ignoring singletons; empty ok).
 dlp_is_f_contiguous(shape: [int], strides: [int]) -> bool {
   if shape.len != strides.len { false } else {
-    st = loop i {
-      initial .expected = 1;
-      initial .ok = true;
-      while i < shape.len && ok;
+    scan = loop i {
+      initial .bad = false;
+      initial .has_zero = false;
+      while i < shape.len && !bad;
       d = dlp_get_i(shape, i, -1);
       s = dlp_get_i(strides, i, -1);
-      if d == 0 {
-        ok' = true;
-      } else if d > 1 {
-        if s != expected {
-          ok' = false;
-        };
-        expected' = expected * d;
+      if d < 0 || s < 0 {
+        bad' = true;
+      } else if d == 0 {
+        has_zero' = true;
       };
     };
-    st.ok
+    if scan.bad { false } else if scan.has_zero { true } else {
+      loop i {
+        initial expected = 1;
+        initial ok = true;
+        while i < shape.len && ok;
+        d = dlp_get_i(shape, i, -1);
+        s = dlp_get_i(strides, i, -1);
+        if d > 1 {
+          if s != expected {
+            ok' = false;
+          };
+          expected' = expected * d;
+        };
+        ok
+      }
+    }
   }
 }
 
@@ -187,7 +211,8 @@ dlp_span_and_elems(dtype: DlDataType, shape: [int], strides: [int], byte_offset:
   | #invalidShape
   | #invalidStride {
   n = shape.len;
-  if n > 32 || byte_offset < 0 { #invalidShape } else if strides.len != n { #invalidStride } else {
+  if n > 32 || byte_offset < 0 || dtype.bits < 1 || dtype.lanes < 1 { #invalidShape } else if strides.len
+    != n { #invalidStride } else {
     scan = loop i {
       initial .elems = 1;
       initial .max_idx = 0;
@@ -235,38 +260,39 @@ dlp_build_managed(
     dt_chk = dlp_validate_dtype(device, dtype) else #invalidDtype -> -1 else #unsupportedDeviceDtype -> -2;
     if dt_chk == -1 { #invalidDtype } else if dt_chk == -2 { #unsupportedDeviceDtype } else if flags < 0
       || backing_bytes < 0 { #invalidDlPackHeader } else {
-      strides = if strides_in.len == 0 { dlp_c_strides(shape) else #invalidShape -> [-1] } else {
-        strides_in
-      };
-      if strides.len == 1 && dlp_get_i(strides, 0, 0) == -1 { #invalidShape } else {
-        se = dlp_span_and_elems(dtype, shape, strides, byte_offset);
-        match se {
-          #invalidShape -> #invalidShape,
-          #invalidStride -> #invalidStride,
-          pair -> {
-            req = pair[0];
-            elems = pair[1];
-            read_only = bitAnd(flags, 1) == 1;
-            copied = bitAnd(flags, 2) == 2;
-            aliased = dlp_has_broadcast_alias(shape, strides);
-            if backing_bytes < req { #bufferTooSmall } else if aliased && !read_only {
-              #mutableBroadcastAlias
-            } else {
-              tensor = DlTensor(device:, ndim: shape.len, dtype:, shape:, strides:, byte_offset:);
-              DlManagedTensor(
-                version_major: 1,
-                version_minor: 0,
-                flags:,
-                tensor:,
-                is_c_contiguous: dlp_is_c_contiguous(shape, strides),
-                is_f_contiguous: dlp_is_f_contiguous(shape, strides),
-                is_zero_copy: !copied && (read_only || !aliased),
-                required_bytes: req,
-                total_elems: elems,
-              )
-            }
-          },
-        }
+      str_res: [int] | #invalidShape = if strides_in.len == 0 { dlp_c_strides(shape) } else { strides_in };
+      match str_res {
+        #invalidShape -> #invalidShape,
+        strides -> {
+          se = dlp_span_and_elems(dtype, shape, strides, byte_offset);
+          match se {
+            #invalidShape -> #invalidShape,
+            #invalidStride -> #invalidStride,
+            pair -> {
+              req = pair[0];
+              elems = pair[1];
+              read_only = bitAnd(flags, 1) == 1;
+              copied = bitAnd(flags, 2) == 2;
+              aliased = dlp_has_broadcast_alias(shape, strides);
+              if backing_bytes < req { #bufferTooSmall } else if aliased && !read_only {
+                #mutableBroadcastAlias
+              } else {
+                tensor = DlTensor(device:, ndim: shape.len, dtype:, shape:, strides:, byte_offset:);
+                DlManagedTensor(
+                  version_major: 1,
+                  version_minor: 0,
+                  flags:,
+                  tensor:,
+                  is_c_contiguous: dlp_is_c_contiguous(shape, strides),
+                  is_f_contiguous: dlp_is_f_contiguous(shape, strides),
+                  is_zero_copy: !copied && (read_only || !aliased),
+                  required_bytes: req,
+                  total_elems: elems,
+                )
+              }
+            },
+          }
+        },
       }
     }
   }

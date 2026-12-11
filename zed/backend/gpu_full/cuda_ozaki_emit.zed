@@ -48,11 +48,46 @@ local cu_oz_join_ints(xs: [int]) -> Utf8String = loop i {
   out
 };
 
+/// Iterative Euclidean GCD for validating pairwise-coprime Ozaki II CRT moduli.
+local cu_oz_gcd(a0: int, b0: int) -> int = loop {
+  initial a = if a0 < 0 then -a0 else a0;
+  initial b = if b0 < 0 then -b0 else b0;
+  while b > 0;
+  a' = b;
+  b' = if b > 0 then a mod b else 0;
+  a
+};
+
+/// Validates moduli bounds (`2..=251`), pairwise coprimality, and exact Garner inverses in `$O(k \log M)`.
+local cu_oz_table_valid(moduli: [int], invs: [int]) -> bool {
+  if moduli.len == 0 || moduli.len > 16 || moduli.len != invs.len { false } else {
+    loop j {
+      initial ok = true;
+      initial prod = 1;
+      while j < moduli.len && ok;
+      mj = cu_oz_get_i(moduli, j, 0);
+      inv_j = cu_oz_get_i(invs, j, -1);
+      m_ok = mj >= 2 && mj <= 251;
+      cp_ok = m_ok && (j == 0 || cu_oz_gcd(mj, prod mod mj) == 1);
+      inv_ok = if j == 0 then inv_j == 1 else m_ok
+        && inv_j > 0
+        && inv_j < mj
+        && prod mod mj * inv_j mod mj == 1;
+      if !cp_ok || !inv_ok {
+        ok' = false;
+      } else {
+        prod' = prod * mj;
+      };
+      ok
+    }
+  }
+}
+
 /// Validates [spec] for cert gate, moduli/Garner-inverse table bounds, and CTA tile dimensions.
 cu_oz_validate_spec(spec: CuOzakiSpec) -> int | CuOzakiError {
-  if !spec.cert_verified { #unverifiedOzakiCert } else if spec.moduli.len == 0
-    || spec.moduli.len > 16
-    || spec.moduli.len != spec.garner_invs.len { #invalidOzakiTable } else if spec.tile_m < 4
+  if !spec.cert_verified { #unverifiedOzakiCert } else if !cu_oz_table_valid(spec.moduli, spec.garner_invs) {
+    #invalidOzakiTable
+  } else if spec.tile_m < 4
     || spec.tile_m > 32
     || spec.tile_n < 4
     || spec.tile_n > 32

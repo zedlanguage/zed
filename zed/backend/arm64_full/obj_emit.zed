@@ -369,6 +369,16 @@ local build_macho_relocs(
   (st.out, st.cnt)
 }
 
+/// Validates Mach-O signed 24-bit `ARM64_RELOC_ADDEND` bounds (`[-8388608, 8388607]`).
+local macho_addends_valid(reloc_addends: [int]) -> bool = loop i {
+  initial .ok = true;
+  while i < reloc_addends.len && ok;
+  add = gi(reloc_addends, i, 0);
+  if add < -8388608 || add > 8388607 {
+    ok' = false;
+  };
+}.ok;
+
 /// Emits a relocatable Mach-O 64-bit ARM64 `.o` (`0xFEEDFACF`, `CPU_TYPE_ARM64 = 0x0100000C`, `LC_SEGMENT_64`
 /// with `__TEXT,__text` and `__TEXT,__const`, ARM64 relocations, and `LC_SYMTAB`).
 ///
@@ -402,7 +412,8 @@ arm64_emit_macho64(
   reloc_kinds,
   reloc_syms,
   reloc_addends,
-) { [] } else {
+)
+  || !macho_addends_valid(reloc_addends) { [] } else {
   fn_cnt = fn_offs.len;
   st = build_strtab(fn_cnt, true);
   sym_cnt = fn_cnt + 6;
@@ -412,8 +423,9 @@ arm64_emit_macho64(
   text_pad = (8 - code.len mod 8) mod 8;
   text_aligned = code.len + text_pad;
   const_off = text_off + text_aligned;
+  rodata_pad = (8 - rodata.len mod 8) mod 8;
   seg_sz = text_aligned + rodata.len;
-  rel_off = const_off + rodata.len;
+  rel_off = const_off + rodata.len + rodata_pad;
   sym_off = rel_off + rel_bytes.len;
   str_off = sym_off + sym_cnt * 16;
   // 1. `mach_header_64` (32 B): `ncmds=2`, `sizeofcmds=256`, `MH_SUBSECTIONS_VIA_SYMBOLS=0x2000`
@@ -440,7 +452,10 @@ arm64_emit_macho64(
     st.bytes.len,
   );
   // 4. Section data + relocations + `nlist_64` symbols + string table
-  b_data = append_i(append_i(push_zeros(append_i(sc, code), text_pad), rodata), rel_bytes);
+  b_data = append_i(
+    push_zeros(append_i(push_zeros(append_i(sc, code), text_pad), rodata), rodata_pad),
+    rel_bytes,
+  );
   b_s1 = loop i {
     initial .out = b_data;
     while i < fn_cnt;

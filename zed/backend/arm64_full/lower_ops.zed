@@ -116,7 +116,7 @@ emit_store_vreg(ws: [int], ra: RegAllocResult, vid: int, src_reg: int) -> [int] 
 /// ## Returns
 /// Extended instruction word buffer.
 emit_prologue(ws: [int], ra: RegAllocResult, cryptosafe: bool) -> [int] {
-  w0 = if ra.fp_lr_off == 0 && ra.frame_bytes <= 512 {
+  w0 = if ra.fp_lr_off == 0 && ra.frame_bytes <= 496 {
     w_stp = emit_w(ws, mk_inst(34, 29, 31, 0, 30, 0 - ra.frame_bytes, 0, 0));
     emit_w(w_stp, mk_inst(0, 29, 31, 0, 0, 0, 0, 0))
   } else {
@@ -142,33 +142,41 @@ emit_prologue(ws: [int], ra: RegAllocResult, cryptosafe: bool) -> [int] {
   if cryptosafe then emit_w(w2, mk_inst(74, 0, 0, 0, 0, 1, 0, 0)) else w2
 }
 
-/// Emits the AAPCS64 epilogue: `@cryptosafe` spill wipe + reg scrub + `MSR DIT, #0`, callee restores, frame
-/// teardown, and optional `RET`.
+/// Emits the AAPCS64 epilogue preserving the first [keep_gprs] argument/return registers (`x0..x{keep-1}`),
+/// optionally scrubbing `x16` when [scrub_x16] is `true`.
 ///
 /// ## Params
 /// - [ws]: Instruction word buffer.
 /// - [ra]: Frame and callee-save layout.
 /// - [cryptosafe]: Emits spill zeroization, scratch scrub, and `MSR DIT, #0` when `true`.
 /// - [with_ret]: Appends `RET x30` when `true` (omitted before tail-call `B`/`BR`).
+/// - [keep_gprs]: Count of low GPRs `x0..x{keep_gprs-1}` to preserve across `@cryptosafe` scrubbing.
+/// - [scrub_x16]: Also zeroes `x16` when `true` (false only for indirect tail-call `BR x16`).
 ///
 /// ## Returns
 /// Extended instruction word buffer.
-emit_epilogue(ws: [int], ra: RegAllocResult, cryptosafe: bool, with_ret: bool) -> [int] {
+emit_epilogue_ex(
+  ws: [int],
+  ra: RegAllocResult,
+  cryptosafe: bool,
+  with_ret: bool,
+  keep_gprs: int,
+  scrub_x16: bool,
+) -> [int] {
   w0 = if cryptosafe {
     w_sp = loop s {
       initial .out = ws;
       while s < ra.spill_slots;
       out' = emit_w(out, mk_inst(29, 31, 31, 0, 0, ra.spill_base_off + s * 8, 0, 0));
     }.out;
-    // Scrub caller-saved GPRs `x1..x15` and `x17` (keep `x0` return and `x16` tail target if any).
     w_sc = loop r {
       initial .out = w_sp;
       while r < 18;
-      if r >= 1 && r != 16 {
+      if r >= keep_gprs && r != 16 {
         out' = emit_w(out, mk_inst(17, r, r, r, 0, 0, 0, 0));
       };
     }.out;
-    w_sc2 = if with_ret then emit_w(w_sc, mk_inst(17, 16, 16, 16, 0, 0, 0, 0)) else w_sc;
+    w_sc2 = if scrub_x16 then emit_w(w_sc, mk_inst(17, 16, 16, 16, 0, 0, 0, 0)) else w_sc;
     emit_w(w_sc2, mk_inst(74, 0, 0, 0, 0, 0, 0, 0))
   } else { ws };
   w1 = loop k {
@@ -183,7 +191,7 @@ emit_epilogue(ws: [int], ra: RegAllocResult, cryptosafe: bool, with_ret: bool) -
     r = gi(ra.callee_gprs, k, 19);
     out' = emit_w(out, mk_inst(28, r, 31, 0, 0, ra.save_gpr_off + k * 8, 0, 0));
   }.out;
-  w3 = if ra.fp_lr_off == 0 && ra.frame_bytes <= 512 {
+  w3 = if ra.fp_lr_off == 0 && ra.frame_bytes <= 496 {
     emit_w(w2, mk_inst(35, 29, 31, 0, 30, ra.frame_bytes, 0, 0))
   } else {
     w_fp = if ra.fp_lr_off <= 504 { emit_w(w2, mk_inst(37, 29, 31, 0, 30, ra.fp_lr_off, 0, 0)) } else {
@@ -194,6 +202,25 @@ emit_epilogue(ws: [int], ra: RegAllocResult, cryptosafe: bool, with_ret: bool) -
   };
   if with_ret then emit_w(w3, mk_inst(72, 0, 30, 0, 0, 0, 0, 0)) else w3
 }
+
+/// Emits the AAPCS64 epilogue preserving `x0` (return scalar), with optional `RET`.
+///
+/// ## Params
+/// - [ws]: Instruction word buffer.
+/// - [ra]: Frame and callee-save layout.
+/// - [cryptosafe]: Emits spill zeroization, scratch scrub, and `MSR DIT, #0` when `true`.
+/// - [with_ret]: Appends `RET x30` when `true`.
+///
+/// ## Returns
+/// Extended instruction word buffer.
+emit_epilogue(ws: [int], ra: RegAllocResult, cryptosafe: bool, with_ret: bool) -> [int] = emit_epilogue_ex(
+  ws,
+  ra,
+  cryptosafe,
+  with_ret,
+  1,
+  with_ret,
+);
 
 /// Emits the computed 10-word trap guard before `SDIV x16, x16, x17` (`divByZero` + `i64::MIN / -1`).
 local emit_div_guard(ws: [int]) -> [int] {

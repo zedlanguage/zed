@@ -18,6 +18,7 @@ import inst.{
   OP_JCC_REL32,
   OP_JMP_REG,
   OP_JMP_REL32,
+  OP_LEA_MEM,
   OP_MOV_RR,
   OP_NOP,
   OP_POP_R,
@@ -87,6 +88,7 @@ local struct VerifySt {
   xmm_sec: int,
   flags_sec: bool,
   mem_sec: bool,
+  any_slot_sec: bool,
   slot_sec: Map(int, int),
   dirty_spills: Map(int, int),
   dirty_count: int,
@@ -144,26 +146,27 @@ local bit_set(mask: int, r: int, on: bool) -> int = if r < 0 || r > 15 then mask
 local step_ct_store(st: VerifySt, m: MOp) -> VerifySt {
   bad_addr = bit_is_set(st.gpr_sec, m.src1);
   vt = m.flag != 1 && (if m.is_xmm then bit_is_set(st.xmm_sec, m.src2) else bit_is_set(st.gpr_sec, m.src2));
-  is_slot = m.src1 == REG_RBP;
-  st0 = if is_slot { st with { slot_sec = st.slot_sec.set(m.disp, if vt then 1 else 0) } } else {
-    st with { mem_sec = st.mem_sec || vt }
-  };
+  is_slot = m.src1 == REG_RBP && bitAnd(m.disp, 7) == 0;
+  bad_stack = vt && (m.src1 == REG_RSP || m.src1 == REG_RBP && !is_slot);
+  st0 = if is_slot {
+    st with { slot_sec = st.slot_sec.set(m.disp, if vt then 1 else 0), any_slot_sec = st.any_slot_sec || vt }
+  } else { st with { mem_sec = st.mem_sec || vt } };
   is_spill = is_slot && m.disp < 0;
   if is_spill && m.flag == 1 {
     was = st0.dirty_spills.get(m.disp) else #notFound -> 0;
     st0 with {
-      ok_ct = st0.ok_ct && !bad_addr,
+      ok_ct = st0.ok_ct && !bad_addr && !bad_stack,
       dirty_spills = st0.dirty_spills.set(m.disp, 0),
       dirty_count = st0.dirty_count - (if was != 0 then 1 else 0),
     }
   } else if is_spill {
     was = st0.dirty_spills.get(m.disp) else #notFound -> 0;
     st0 with {
-      ok_ct = st0.ok_ct && !bad_addr,
+      ok_ct = st0.ok_ct && !bad_addr && !bad_stack,
       dirty_spills = st0.dirty_spills.set(m.disp, 1),
       dirty_count = st0.dirty_count + (if was == 0 then 1 else 0),
     }
-  } else { st0 with { ok_ct = st0.ok_ct && !bad_addr } }
+  } else { st0 with { ok_ct = st0.ok_ct && !bad_addr && !bad_stack } }
 }
 
 /// Updates register `#secret` taint and variable-shift public-count rules for one `MOP_SET_REG`.
@@ -191,43 +194,51 @@ local step_ct_set_reg(st: VerifySt, m: MOp) -> VerifySt {
 }
 
 /// Updates 1-bit `#secret` taint and spill tracking for one `MOp` under `@cryptosafe`.
-local step_ct_mop(st: VerifySt, m: MOp, cryptosafe: bool) -> VerifySt {
-  if !cryptosafe { st } else if m.kind == MOP_BRANCH && m.flag == 1 {
-    st with { ok_ct = false }
-  } else if m.kind == MOP_LOAD {
-    bad_addr = bit_is_set(st.gpr_sec, m.src1) || bit_is_set(st.gpr_sec, m.src2);
-    is_slot = m.src1 == REG_RBP && m.src2 < 0;
-    t = if is_slot { (st.slot_sec.get(m.disp) else #notFound -> 0) != 0 } else if m.src1 < 0 && m.src2 < 0 {
-      false
-    } else { st.mem_sec };
-    st1 = st with { ok_ct = st.ok_ct && !bad_addr };
-    if m.is_xmm { st1 with { xmm_sec = bit_set(st1.xmm_sec, m.dst, t) } } else {
-      st1 with { gpr_sec = bit_set(st1.gpr_sec, m.dst, t) }
-    }
-  } else if m.kind == MOP_STORE { step_ct_store(st, m) } else if m.kind == MOP_OPAQUE {
-    sm = if m.is_xmm then st.xmm_sec else st.gpr_sec;
-    bad_ctrl = m.flag == 1 && bit_is_set(sm, m.src1);
-    t = bit_is_set(sm, m.dst) || bit_is_set(sm, m.src1) || bit_is_set(sm, m.src2);
-    st1 = st with { ok_ct = st.ok_ct && !bad_ctrl, flags_sec = st.flags_sec || t };
-    if m.is_xmm { st1 with { xmm_sec = bit_set(sm, m.dst, t) } } else {
-      st1 with { gpr_sec = bit_set(sm, m.dst, t) }
-    }
-  } else if m.kind == MOP_FLAGS {
-    sm = if m.is_xmm then st.xmm_sec else st.gpr_sec;
-    f_t = bit_is_set(sm, m.src1) || bit_is_set(sm, m.src2);
-    st with { flags_sec = f_t }
-  } else if m.kind == MOP_ITE {
-    t = st.flags_sec || bit_is_set(st.gpr_sec, m.dst) || bit_is_set(st.gpr_sec, m.src1);
-    st with { gpr_sec = bit_set(st.gpr_sec, m.dst, t) }
-  } else if m.kind == MOP_SET_REG { step_ct_set_reg(st, m) } else if m.kind == MOP_SYS && m.flag == 1 {
-    ok1 = st.ok_ct && !bit_is_set(st.gpr_sec, m.src1);
-    st with { ok_ct = ok1, gpr_sec = bitOr(st.gpr_sec, 5), xmm_sec = bitOr(st.xmm_sec, 3) }
-  } else if m.kind == MOP_SYS && m.flag == 0 {
-    st with { gpr_sec = bitOr(st.gpr_sec, 5), xmm_sec = bitOr(st.xmm_sec, 3) }
-  } else if m.kind == MOP_SYS && m.flag == 3 {
-    st with { ok_ct = st.ok_ct && !bit_is_set(st.gpr_sec, m.src1) && st.dirty_count == 0 }
-  } else if m.kind == MOP_SYS && m.flag == 2 { st with { ok_ct = st.ok_ct && st.dirty_count == 0 } } else {
-    st
+local step_ct_mop(st: VerifySt, m: MOp, cryptosafe: bool, allow_rbp: bool) -> VerifySt {
+  if !cryptosafe { st } else {
+    writes_gpr = m.kind == MOP_SET_REG || m.kind == MOP_LOAD || m.kind == MOP_ITE || m.kind == MOP_OPAQUE;
+    bad_rbp = writes_gpr && !m.is_xmm && m.dst == REG_RBP && !allow_rbp;
+    st_r = if bad_rbp { st with { ok_ct = false } } else { st };
+    if m.kind == MOP_BRANCH && m.flag == 1 { st_r with { ok_ct = false } } else if m.kind == MOP_LOAD {
+      bad_addr = bit_is_set(st_r.gpr_sec, m.src1) || bit_is_set(st_r.gpr_sec, m.src2);
+      is_slot = m.src1 == REG_RBP && m.src2 < 0 && bitAnd(m.disp, 7) == 0;
+      t = if is_slot { (st_r.slot_sec.get(m.disp) else #notFound -> 0) != 0 || st_r.mem_sec } else if m.src1
+        < 0
+        && m.src2 < 0 { false } else { st_r.mem_sec || st_r.any_slot_sec };
+      st1 = st_r with { ok_ct = st_r.ok_ct && !bad_addr };
+      if m.is_xmm { st1 with { xmm_sec = bit_set(st1.xmm_sec, m.dst, t) } } else {
+        st1 with { gpr_sec = bit_set(st1.gpr_sec, m.dst, t) }
+      }
+    } else if m.kind == MOP_STORE { step_ct_store(st_r, m) } else if m.kind == MOP_OPAQUE {
+      sm = if m.is_xmm then st_r.xmm_sec else st_r.gpr_sec;
+      bad_ctrl = m.flag == 1 && bit_is_set(sm, m.src1);
+      t = bit_is_set(sm, m.dst) || bit_is_set(sm, m.src1) || bit_is_set(sm, m.src2);
+      st1 = st_r with { ok_ct = st_r.ok_ct && !bad_ctrl, flags_sec = st_r.flags_sec || t };
+      if m.is_xmm { st1 with { xmm_sec = bit_set(sm, m.dst, t) } } else {
+        st1 with { gpr_sec = bit_set(sm, m.dst, t) }
+      }
+    } else if m.kind == MOP_FLAGS {
+      sm = if m.is_xmm then st_r.xmm_sec else st_r.gpr_sec;
+      f_t = bit_is_set(sm, m.src1) || bit_is_set(sm, m.src2);
+      st_r with { flags_sec = if m.flag == 1 then st_r.flags_sec || f_t else f_t }
+    } else if m.kind == MOP_ITE {
+      t = st_r.flags_sec || bit_is_set(st_r.gpr_sec, m.dst) || bit_is_set(st_r.gpr_sec, m.src1);
+      st_r with { gpr_sec = bit_set(st_r.gpr_sec, m.dst, t) }
+    } else if m.kind == MOP_SET_REG { step_ct_set_reg(st_r, m) } else if m.kind == MOP_SYS
+      && (m.flag == 0 || m.flag == 1) {
+      ok1 = st_r.ok_ct && (m.flag == 0 || !bit_is_set(st_r.gpr_sec, m.src1));
+      st_r with {
+        ok_ct = ok1,
+        gpr_sec = bitOr(st_r.gpr_sec, 4039),
+        xmm_sec = bitOr(st_r.xmm_sec, 65535),
+        flags_sec = true,
+        mem_sec = true,
+      }
+    } else if m.kind == MOP_SYS && m.flag == 3 {
+      st_r with { ok_ct = st_r.ok_ct && !bit_is_set(st_r.gpr_sec, m.src1) && st_r.dirty_count == 0 }
+    } else if m.kind == MOP_SYS && m.flag == 2 {
+      st_r with { ok_ct = st_r.ok_ct && st_r.dirty_count == 0 }
+    } else { st_r }
   }
 }
 
@@ -247,13 +258,18 @@ local step_verify_inst(
   doit_ok = !cryptosafe || isa_inst_is_doit_safe(op);
   mops = isa_lower_x64_to_mops(inst, pc, next_pc);
   is_rel_jmp = op == OP_JMP_REL32 && (rel_set.get(next_pc - 4) else #notFound -> 0) != 0;
+  is_rel_call = op == OP_CALL_REL32 && (rel_set.get(next_pc - 4) else #notFound -> 0) != 0;
   ct_jmp_ok = !cryptosafe || op != OP_JMP_REL32 || is_rel_jmp;
+  ct_call_ok = !cryptosafe || op != OP_CALL_REL32 || is_rel_call;
+  ct_lea_ok = !cryptosafe || op != OP_LEA_MEM || inst.src != REG_RBP && inst.src != REG_RSP;
   ct_tail_wipe_ok = !cryptosafe || !is_rel_jmp || st.dirty_count == 0;
   in_ep = st.in_epilogue || op == OP_POP_R || op == OP_ADD_RI && inst.dst == REG_RSP;
   new_rsp = if op == OP_PUSH_R then st.rsp_delta - 8 else if op == OP_POP_R then st.rsp_delta + 8 else if op
     == OP_SUB_RI
     && inst.dst == REG_RSP then st.rsp_delta - inst.imm else if op == OP_ADD_RI
     && inst.dst == REG_RSP then st.rsp_delta + inst.imm else st.rsp_delta;
+  allow_rbp = !st.frame_locked && op == OP_MOV_RR && inst.dst == REG_RBP && inst.src == REG_RSP
+    || in_ep && op == OP_POP_R && inst.dst == REG_RBP && new_rsp == 0 && st.dirty_count == 0;
   lock_now = !st.frame_locked
     && !in_ep
     && op != OP_PUSH_R
@@ -263,7 +279,7 @@ local step_verify_inst(
   f_locked = st.frame_locked || lock_now;
   call_ok = op != OP_CALL_REL32 && op != OP_CALL_REG || bitAnd(new_rsp + 8, 15) == 0;
   ret_ok = op != OP_RET && op != OP_JMP_REG && !is_rel_jmp || new_rsp == 0;
-  tgt_ok = if op == OP_JMP_REL32 && !is_rel_jmp || op == OP_JCC_REL32 {
+  tgt_ok = if op == OP_JMP_REL32 && !is_rel_jmp || op == OP_CALL_REL32 && !is_rel_call || op == OP_JCC_REL32 {
     (pc_set.get(next_pc + inst.disp) else #notFound -> 0) != 0
   } else { true };
   div_ok = op != OP_IDIV_R || st.guard_count > 0;
@@ -272,7 +288,7 @@ local step_verify_inst(
   st1 = st with {
     ok_isa = st.ok_isa && isa_ok,
     ok_meets = st.ok_meets && call_ok && ret_ok && tgt_ok && div_ok,
-    ok_ct = st.ok_ct && doit_ok && ct_jmp_ok && ct_tail_wipe_ok,
+    ok_ct = st.ok_ct && doit_ok && ct_jmp_ok && ct_call_ok && ct_lea_ok && ct_tail_wipe_ok,
     rsp_delta = if is_term && f_locked then f_depth else new_rsp,
     frame_depth = f_depth,
     frame_locked = f_locked,
@@ -288,7 +304,7 @@ local step_verify_inst(
     initial .cur = st1;
     while k < mops.len;
     m = mops[k] else #outOfBounds -> mk_mop(MOP_OPAQUE, -1, -1, -1, 0, false, 0);
-    cur' = step_ct_mop(cur, m, cryptosafe);
+    cur' = step_ct_mop(cur, m, cryptosafe, allow_rbp);
   }.cur
 }
 
@@ -334,6 +350,7 @@ verify_machine_code(
         xmm_sec: init_secret_xmm_mask,
         flags_sec: false,
         mem_sec: false,
+        any_slot_sec: false,
         slot_sec: Map(),
         dirty_spills: Map(),
         dirty_count: 0,

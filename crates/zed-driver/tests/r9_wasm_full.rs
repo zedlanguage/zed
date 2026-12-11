@@ -454,12 +454,24 @@ fn wasm_full_hygiene_canon_fmt_manifest_and_deny_warnings() -> TestRes {
 #[test]
 fn wasm_full_4way_differential_parity_and_stripped_elf_audit() -> TestRes {
     let linked = link_wasm_full_facade()?;
-    let full = format!("{linked}\n\nmain() -> int = wf_all_self_checks();\n");
-    let canon = verify_4way_and_elf("wasm_full_all", &full)?;
-    assert!(
-        canon.starts_with("int:"),
-        "expected int canonical output, got {canon}"
+    let cone_core = format!(
+        "{linked}\n\nmain() -> int {{\n  \
+         s4 = wf_emit_simd_i4(false, false) else #cryptosafeViolation -> [];\n  \
+         w2 = wf_emit_wasip2_component(7, false) else (#permissionDenied | #cryptosafeViolation) -> [];\n  \
+         wf_emit_wasmgc_demo().len + wf_emit_simd_f64x2().len + s4.len + w2.len \
+         + wf_emit_tail_call().len + wf_emit_br_table().len \
+         + wf_emit_cryptosafe_select().len + wf_emit_f64().len\n}}\n"
     );
+    let c1 = verify_4way_and_elf("wasm_full_core", &cone_core)?;
+    assert!(c1.starts_with("int:"), "expected int output, got {c1}");
+
+    let cone_corpus = format!(
+        "{linked}\n\nmain() -> int = wf_emit_corpus_fft().len + wf_emit_corpus_shortest_path().len \
+         + wf_emit_corpus_knapsack_gc().len + wf_emit_corpus_json().len \
+         + wf_emit_corpus_i4().len + wf_adversarial_hardening_mask();\n"
+    );
+    let c2 = verify_4way_and_elf("wasm_full_corpus_adv", &cone_corpus)?;
+    assert!(c2.starts_with("int:"), "expected int output, got {c2}");
     Ok(())
 }
 
@@ -774,11 +786,13 @@ fn wasm_full_core_wasmgc_simd128_wasip2_and_lower_live_execution() -> TestRes {
 fn wasm_full_3_corpus_apps_5way_parity_and_mutated_negative_controls() -> TestRes {
     let env = JitEnv::compile()?;
 
+    let adv_mask = env.i64("wf_adversarial_hardening_mask", &[])?;
+    eprintln!("[wasm_adv] mask={adv_mask:#x} (want 0xfff)");
     // === CORPUS APP 1: Iterative Cooley-Tukey Radix-2 NTT + f64 Spectral Norm ===
     let fft_wasm = env.emit("wf_emit_corpus_fft", &[])?;
     wasm_opt_ok("corpus_fft", &fft_wasm)?;
     let mut fft_js = String::new();
-    for seed in [0_i64, 1, 7, 42, 1337] {
+    for seed in [-10_i64, -1, 0, 1, 7, 42, 1337] {
         let o = env.i64("wf_ref_fft", &[Word::int(seed)])?;
         assert_eq!(
             wt_invoke("fft", &fft_wasm, &[], "ntt8_spectral", &[&seed.to_string()])?,
@@ -948,5 +962,29 @@ console.log('V8_ALL_3_CORPUS_APPS_5WAY_PASS');
         wt_mut, "42",
         "5-way parity MUST catch valid-binary semantic mutation"
     );
+    // 4. Adversarial Wasm backend hardening bitmask + extra LEB128 boundary checks!
+    assert_eq!(
+        adv_mask, 4095,
+        "wasm adversarial bitmask failed: {adv_mask:#x}"
+    );
+    check_leb_roundtrip(
+        &env,
+        "wf_encode_sleb64",
+        "wf_decode_sleb64",
+        &[
+            63,
+            64,
+            -64,
+            -65,
+            -(1_i64 << 62),
+            (1_i64 << 62) - 1,
+            i64::MIN,
+            i64::MAX,
+        ],
+    )?;
+    let bad_s64_b9 = [128, 128, 128, 128, 128, 128, 128, 128, 128, 0x7E];
+    env.expect_atom_arr("wf_decode_sleb64", &bad_s64_b9, "lebDecodeError")?;
+    let bad_u64_b9 = [128, 128, 128, 128, 128, 128, 128, 128, 128, 1];
+    env.expect_atom_arr("wf_decode_uleb64", &bad_u64_b9, "lebDecodeError")?;
     Ok(())
 }

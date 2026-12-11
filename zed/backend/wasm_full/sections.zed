@@ -291,10 +291,17 @@ local has_valid_core_header(bytes: [int]) -> bool = bytes.len >= 8
   && get_byte(bytes, 6, -1) == 0
   && get_byte(bytes, 7, -1) == 0;
 
-/// Reads the entry count prefix of Type/Function/Export/Code sections (`-1` on decode error).
-local read_sec_entry_count(bytes: [int], sid: int, start: int, len: int) -> int = if len > 0
-  && (sid == 1 || sid == 3 || sid == 7 || sid == 10) {
-  match decode_uleb32(bytes, start) { #lebDecodeError -> -1, cd -> cd.value }
+/// Reads the entry count prefix of Type/Function/Export/Code sections (`-1` on empty/overrun/decode error).
+local read_sec_entry_count(bytes: [int], sid: int, start: int, len: int) -> int = if sid == 1
+  || sid == 3
+  || sid == 7
+  || sid == 10 {
+  if len <= 0 { -1 } else {
+    match decode_uleb32(bytes, start) {
+      #lebDecodeError -> -1,
+      cd -> if cd.next_pos > start + len then -1 else cd.value,
+    }
+  }
 } else { 0 };
 
 /// Deterministically validates a core WebAssembly 2.0 binary module (`O(n)` single pass).

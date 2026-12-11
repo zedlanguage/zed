@@ -394,21 +394,9 @@ main() -> int {
   fx_ok = unwrap_qf_i(qf_fixed_quantize(16384, 0, 1, 15));
   fx_ovf = match qf_fixed_quantize(40000, 0, 1, 15) { #fixedOverflow -> true, _ -> false };
   ufx_ok = unwrap_qf_i(qf_ufixed_quantize(512, 1, 8, 8));
-  fp4_v = match qf_float_decode(6, qf_float_encode(6, 3.5)) {
-    #unknownFormat -> 0.0, #silentPrecisionDowngrade -> 0.0, #storageOnlyCarrier -> 0.0,
-    #cryptosafeViolation -> 0.0, #invalidCode -> 0.0, #fixedOverflow -> 0.0, #invalidPackInput -> 0.0,
-    v -> v,
-  };
-  fp4_exact = match qf_float_decode(6, qf_float_encode(6, 3.0)) {
-    #unknownFormat -> 0.0, #silentPrecisionDowngrade -> 0.0, #storageOnlyCarrier -> 0.0,
-    #cryptosafeViolation -> 0.0, #invalidCode -> 0.0, #fixedOverflow -> 0.0, #invalidPackInput -> 0.0,
-    v -> v,
-  };
-  fp6_len = match qf_pack_fp6_quad(1, 17, 42, 63) {
-    #unknownFormat -> 0, #silentPrecisionDowngrade -> 0, #storageOnlyCarrier -> 0,
-    #cryptosafeViolation -> 0, #invalidCode -> 0, #fixedOverflow -> 0, #invalidPackInput -> 0,
-    bs -> bs.len,
-  };
+  fp4_v = match qf_float_decode(6, qf_float_encode(6, 3.5)) { (#unknownFormat | #silentPrecisionDowngrade | #storageOnlyCarrier | #cryptosafeViolation | #invalidCode | #fixedOverflow | #invalidPackInput) -> 0.0, v -> v };
+  fp4_exact = match qf_float_decode(6, qf_float_encode(6, 3.0)) { (#unknownFormat | #silentPrecisionDowngrade | #storageOnlyCarrier | #cryptosafeViolation | #invalidCode | #fixedOverflow | #invalidPackInput) -> 0.0, v -> v };
+  fp6_len = match qf_pack_fp6_quad(1, 17, 42, 63) { (#unknownFormat | #silentPrecisionDowngrade | #storageOnlyCarrier | #cryptosafeViolation | #invalidCode | #fixedOverflow | #invalidPackInput) -> 0, bs -> bs.len };
   no_alias = !qf_aliasing_compatible(9, 11) && qf_float_encode(9, 1.5) != qf_float_encode(11, 1.5);
   pol_rej = match qf_check_policy(9, false, false, false) { #silentPrecisionDowngrade -> true, _ -> false }
     && match qf_check_policy(6, true, false, true) { #storageOnlyCarrier -> true, _ -> false }
@@ -422,74 +410,75 @@ main() -> int {
   b32 = loop j { initial out: [f64] = []; while j < 32; out' = out.push(if j mod 2 == 0 then 1.5 else -0.75); out };
   mx8 = qm_mxfp8_quantize_pack(b32) else #invalidBlock -> QmMxBlock(kind: 0, e8m0_scale: 0, packed_bytes: []);
   dq8 = qm_mxfp8_unpack_dequant(mx8) else #invalidBlock -> [];
-  ulp_ok = match qm_verify_ulp_bounds(b32, dq8, 3, 1.0, true) {
-    #invalidBlock -> false, #invalidScale -> false, #invalidUlpBudget -> false,
-    #nonFiniteSample -> false, #ulpBoundExceeded -> false, #silentPrecisionDowngrade -> false,
-    a -> a.passed && a.sample_count == 32 && a.max_f64_ulps == 0,
-  };
+  ulp_ok = match qm_verify_ulp_bounds(b32, dq8, 3, 1.0, true) { (#invalidBlock | #invalidScale | #invalidUlpBudget | #nonFiniteSample | #ulpBoundExceeded | #silentPrecisionDowngrade) -> false, a -> a.passed && a.sample_count == 32 && a.max_f64_ulps == 0 };
   ulp_rej = match qm_verify_ulp_bounds(b32, dq8, 3, 1.0, false) { #silentPrecisionDowngrade -> true, _ -> false };
   ok_qm = mx8.packed_bytes.len == 32 && dq8.len == 32 && ulp_ok && ulp_rej;
 
   // 3. Ozaki II cert (Ampere sm_86 SKU=5 INT8 admitted, FP8 blocked) + tamper rejection + CRT dot.
-  oz_ok = match oz_verify_builtin(5, 1) {
-    #silentPrecisionDowngrade -> false, #cryptosafeViolation -> false, #targetBlocker -> false,
-    #invalidTableShape -> false, #nonCoprimeModuli -> false, #insufficientLimbs -> false,
-    #invalidGarnerInverse -> false, #invalidBilinearCert -> false,
-    vc -> vc.accum_bits == 31 && vc.modulus_count == 16 && vc.cert_digest > 0,
-  };
+  oz_ok = match oz_verify_builtin(5, 1) { (#silentPrecisionDowngrade | #cryptosafeViolation | #targetBlocker | #invalidTableShape | #nonCoprimeModuli | #insufficientLimbs | #invalidGarnerInverse | #invalidBilinearCert) -> false, vc -> vc.accum_bits == 31 && vc.modulus_count == 16 && vc.cert_digest > 0 };
   oz_blk = match oz_verify_builtin(5, 2) { #targetBlocker -> true, _ -> false }
     && match oz_verify_builtin(2, 2) { #targetBlocker -> true, _ -> false };
   m16 = oz_moduli_for(1);
   g16 = oz_garner_invs(m16);
-  oz_tamp = match oz_verify_table_cert(5, 1, m16.slice(0, 4), oz_garner_invs(m16.slice(0, 4)), 65536, 53, 1, 1, 1, [1], [1], [1]) {
-    #insufficientLimbs -> true, _ -> false,
-  };
+  oz_tamp = match oz_verify_table_cert(5, 1, m16.slice(0, 4), oz_garner_invs(m16.slice(0, 4)), 65536, 53, 1, 1, 1, [1], [1], [1]) { #insufficientLimbs -> true, _ -> false };
   dot_oz = oze_certified_fp64_dot([1.5, -2.25, 4.0], [2.0, 4.0, 0.5], m16, g16, false, true, true)
     else #silentPrecisionDowngrade -> 0.0 else #unverifiedOzakiCert -> 0.0 else #invalidTableShape -> 0.0;
-  dot_rej = match oze_certified_fp64_dot([1.0], [1.0], m16, g16, false, false, true) {
-    #unverifiedOzakiCert -> true, _ -> false,
-  };
+  dot_rej = match oze_certified_fp64_dot([1.0], [1.0], m16, g16, false, false, true) { #unverifiedOzakiCert -> true, _ -> false };
   ok_oz = oz_ok && oz_blk && oz_tamp && dot_oz == -4.0 && dot_rej;
 
   // 4. Multi-block tile schedule, WMMA, occupancy, DLPack, and cert-gated CUDA/SPIR-V emission.
-  sc_ok = match ts_plan_gemm_schedule(1, 64, 64, 64, 1, 16, 16, 16, 4, true, -1) {
-    #invalidTileShape -> false, #smemLimitExceeded -> false, #regLimitExceeded -> false,
-    #bankConflict -> false, #invalidWmmaShape -> false,
-    sc -> sc.grid_x == 4 && sc.grid_y == 4 && sc.stages == 2 && sc.bank_conflicts_a == 1,
-  };
-  wm_ok = match ts_plan_wmma_16x16x16(1, 64, 64, 32, 1, true) {
-    #invalidWmmaShape -> false, #smemLimitExceeded -> false, w -> w.mma_m == 16 && w.k_steps == 2,
-  };
+  sc_ok = match ts_plan_gemm_schedule(1, 64, 64, 64, 1, 16, 16, 16, 4, true, -1) { (#invalidTileShape | #smemLimitExceeded | #regLimitExceeded | #bankConflict | #invalidWmmaShape) -> false, sc -> sc.grid_x == 4 && sc.grid_y == 4 && sc.stages == 2 && sc.bank_conflicts_a == 1 };
+  wm_ok = match ts_plan_wmma_16x16x16(1, 64, 64, 32, 1, true) { (#invalidWmmaShape | #smemLimitExceeded) -> false, w -> w.mma_m == 16 && w.k_steps == 2 };
   dl_ok = match dlp_build_managed(DlDevice(device_type: 2, device_id: 0), DlDataType(code: 2, bits: 32, lanes: 1), [64, 64], [], 0, 16384, 0) {
-    #invalidDevice -> false, #invalidDtype -> false, #unsupportedDeviceDtype -> false,
-    #invalidShape -> false, #invalidStride -> false, #bufferTooSmall -> false,
-    #mutableBroadcastAlias -> false, #invalidDlPackHeader -> false,
+    (#invalidDevice | #invalidDtype | #unsupportedDeviceDtype | #invalidShape | #invalidStride | #bufferTooSmall | #mutableBroadcastAlias | #invalidDlPackHeader) -> false,
     mt -> {
       words = dlp_encode_managed_words(mt);
-      ok_w = match dlp_verify_encoded_words(words, 16384) {
-        #invalidDevice -> false, #invalidDtype -> false, #unsupportedDeviceDtype -> false,
-        #invalidShape -> false, #invalidStride -> false, #bufferTooSmall -> false,
-        #mutableBroadcastAlias -> false, #invalidDlPackHeader -> false, v -> v > 0,
-      };
+      ok_w = match dlp_verify_encoded_words(words, 16384) { (#invalidDevice | #invalidDtype | #unsupportedDeviceDtype | #invalidShape | #invalidStride | #bufferTooSmall | #mutableBroadcastAlias | #invalidDlPackHeader) -> false, v -> v > 0 };
       bad_w = words.set(0, 999) else #outOfBounds -> [];
       rej_w = match dlp_verify_encoded_words(bad_w, 16384) { #invalidDlPackHeader -> true, _ -> false };
       mt.is_c_contiguous && mt.is_zero_copy && ok_w && rej_w
     },
   };
-  cu_rej = match cu_oz_emit_crt_gemm_f64(CuOzakiSpec(tile_m: 16, tile_n: 16, tile_k: 16, pad_a: 1, pad_b: 1, cert_verified: false, moduli: m16, garner_invs: g16)) {
-    #unverifiedOzakiCert -> true, _ -> false,
+  cu_rej = match cu_oz_emit_crt_gemm_f64(CuOzakiSpec(tile_m: 16, tile_n: 16, tile_k: 16, pad_a: 1, pad_b: 1, cert_verified: false, moduli: m16, garner_invs: g16)) { #unverifiedOzakiCert -> true, _ -> false };
+  spv_rej = match spv_emit_ozaki_residue_gemm_glsl(SpvKernelSpec(local_x: 16, local_y: 16, tile_k: 16, pad_smem: 1, reduce_local_x: 128, ozaki_cert_verified: false, ozaki_modulus: 251)) { #unverifiedOzakiCert -> true, _ -> false };
+  if ok_qf && ok_qm && ok_oz && sc_ok && wm_ok && dl_ok && cu_rej && spv_rej then 1 else -1
+}
+"#;
+
+const FOUR_WAY_HARDENING_MAIN: &str = r#"
+main() -> int {
+  m16 = oz_moduli_for(1);
+  g16 = oz_garner_invs(m16);
+  // Adversarial GPU hardening checks (12 bits -> 4095 when all 12 pass).
+  g0 = if qf_float_encode(9, 1.0 / 0.0) == 127 && qf_float_encode(9, -1.0 / 0.0) == 255 then 1 else 0;
+  z32 = loop j { initial out: [int] = []; while j < 32; out' = out.push(128); out };
+  dq_nz: [f64] = qm_mxfp8_unpack_dequant(QmMxBlock(kind: 1, e8m0_scale: 127, packed_bytes: z32)) else #invalidBlock -> [];
+  nz0 = dq_nz[0] else #outOfBounds -> 1.0;
+  g1 = if nz0 == 0.0 && 1.0 / nz0 < 0.0 then 2 else 0;
+  g2 = match qm_verify_ulp_bounds([5.0e-324], [1.0e-323], 52, 2.0, true) {
+    (#invalidBlock | #invalidScale | #invalidUlpBudget | #nonFiniteSample | #ulpBoundExceeded | #silentPrecisionDowngrade) -> 0,
+    a -> if a.passed then 4 else 0,
   };
-  spv_rej = match spv_emit_ozaki_residue_gemm_glsl(SpvKernelSpec(local_x: 16, local_y: 16, tile_k: 16, pad_smem: 1, reduce_local_x: 128, ozaki_cert_verified: false, ozaki_modulus: 251)) {
-    #unverifiedOzakiCert -> true, _ -> false,
-  };
-  if ok_qf && ok_qm && ok_oz && sc_ok && wm_ok && dl_ok && cu_rej && spv_rej then 1 else 0
+  g3 = match oze_certified_fp64_dot([0.0 / 0.0], [1.0], m16, g16, false, true, true) { #invalidTableShape -> 8, _ -> 0 };
+  g4 = match oze_certified_fp64_dot([1.0 / 0.0], [1.0], m16, g16, false, true, true) { #invalidTableShape -> 16, _ -> 0 };
+  g5 = match oze_garner_reconstruct([3, 5], [1, -3], [1, 2]) { #invalidTableShape -> 32, _ -> 0 };
+  g6 = match cu_oz_validate_spec(CuOzakiSpec(tile_m: 16, tile_n: 16, tile_k: 16, pad_a: 1, pad_b: 1, cert_verified: true, moduli: [0], garner_invs: [1])) { #invalidOzakiTable -> 64, _ -> 0 };
+  g7 = match cu_oz_validate_spec(CuOzakiSpec(tile_m: 16, tile_n: 16, tile_k: 16, pad_a: 1, pad_b: 1, cert_verified: true, moduli: [3, 5], garner_invs: [1, 4])) { #invalidOzakiTable -> 128, _ -> 0 };
+  g8 = match ts_plan_warp_reduce(1, 2048, 128, 4) { (#invalidTileShape | #smemLimitExceeded) -> 0, p -> if p.grid_blocks == 16 then 256 else 0 };
+  g9 = if !dlp_is_c_contiguous([-2], [1]) && !dlp_is_c_contiguous([1], [-5]) && !dlp_is_f_contiguous([1], [-5]) && dlp_is_c_contiguous([0, 4], [999, 999]) then 512 else 0;
+  g10 = match dlp_build_managed(DlDevice(device_type: 2, device_id: 0), DlDataType(code: 2, bits: 32, lanes: 1), [4], [-1], 0, 64, 0) { #invalidStride -> 1024, _ -> 0 };
+  g11 = match dlp_span_and_elems(DlDataType(code: 2, bits: 0, lanes: 1), [4], [1], 0) { #invalidShape -> 2048, _ -> 0 };
+  g0 + g1 + g2 + g3 + g4 + g5 + g6 + g7 + g8 + g9 + g10 + g11
 }
 "#;
 
 #[test]
 fn r9_gpu_full_four_way_parity_and_elf_audit() -> TestRes {
-    let src = format!("{}\n{FOUR_WAY_PIPELINE_MAIN}", read_all_modules_concat()?);
-    verify_four_way_and_elf_audit("r9_gpu_full_pipeline", &src, "int:1", "1")
+    let all = read_all_modules_concat()?;
+    let src_pipe = format!("{all}\n{FOUR_WAY_PIPELINE_MAIN}");
+    verify_four_way_and_elf_audit("r9_gpu_full_pipeline", &src_pipe, "int:1", "1")?;
+    let src_hard = format!("{all}\n{FOUR_WAY_HARDENING_MAIN}");
+    verify_four_way_and_elf_audit("r9_gpu_full_hardening", &src_hard, "int:4095", "4095")
 }
 
 const EMIT_DRIVER_ZED: &str = r#"
@@ -667,6 +656,30 @@ int main() {
   zed_tiled_gemm_f32<<<dim3(4, 4), dim3(16, 16)>>>(dA, dB, dC, M, N, K, d_nan);
   CK(cudaDeviceSynchronize()); CK(cudaMemcpy(&h_nan, d_nan, sizeof(ZedNanOrigin), cudaMemcpyDeviceToHost));
   if (h_nan.recorded != 1u || h_nan.stage_id != 1 || (h_nan.elem_idx / N) != 17) return 9;
+
+  // (f) Non-multiple-of-tile-size live RTX 3050 guards (37x43x29 GEMM/i4, 21x19x25 Ozaki, 500 warp, -0.0 FP8).
+  hA[17 * K + 3] = 1.25f; CK(cudaMemcpy(dA, hA.data(), M * K * 4, cudaMemcpyHostToDevice));
+  zed_tiled_gemm_f32<<<dim3(3, 3), dim3(16, 16)>>>(dA, dB, dC, 37, 43, 29, d_nan);
+  zed_ozaki2_crt_gemm_f64<<<dim3(2, 2), dim3(16, 16)>>>(dOA, dOB, dOC, 21, 19, 25, FB, d_nan);
+  zed_warp_reduce_sum_f32<<<4, 128>>>(dRIn, dROut, 500, d_nan);
+  hMxP[0] = 0x80; hMxS[0] = 127; CK(cudaMemcpy(dMxP, hMxP.data(), 32, cudaMemcpyHostToDevice));
+  CK(cudaMemcpy(dMxS, hMxS.data(), 1, cudaMemcpyHostToDevice));
+  zed_mxfp8_dequant_f32<<<1, 32>>>(dMxP, dMxS, dMxO, 1); CK(cudaDeviceSynchronize());
+  CK(cudaMemcpy(hC.data(), dC, 37 * 43 * 4, cudaMemcpyDeviceToHost));
+  CK(cudaMemcpy(hOC.data(), dOC, 21 * 19 * 8, cudaMemcpyDeviceToHost));
+  CK(cudaMemcpy(hROut.data(), dROut, 16, cudaMemcpyDeviceToHost));
+  CK(cudaMemcpy(hMxO.data(), dMxO, 4, cudaMemcpyDeviceToHost));
+  for (int r = 0; r < 37; ++r) for (int c = 0; c < 43; ++c) {
+    float ref = 0.0f; for (int k = 0; k < 29; ++k) ref = fmaf(hA[r * 29 + k], hB[k * 43 + c], ref);
+    if (hC[r * 43 + c] != ref) return 10;
+  }
+  for (int r = 0; r < 21; ++r) for (int c = 0; c < 19; ++c) {
+    __int128 acc = 0; for (int k = 0; k < 25; ++k) acc += (__int128)hOA[r * 25 + k] * (__int128)hOB[k * 19 + c];
+    if (hOC[r * 19 + c] != ldexp((double)acc, -2 * FB)) return 11;
+  }
+  float c500 = 0.0f, g500 = hROut[0] + hROut[1] + hROut[2] + hROut[3];
+  for (int i = 0; i < 500; ++i) c500 += hRIn[i];
+  if (g500 != c500 || !std::signbit(hMxO[0]) || hMxO[0] != 0.0f) return 12;
 
   printf("CUDA_LIVE_OK gpu=%s sm=%d%d gemm_err=0 i4_err=0 fp8_err=0 mxfp8=ok ozaki2_err=0 warp_sum=%.1f nan_row=%d\n",
          prop.name, prop.major, prop.minor, gpu_sum, h_nan.elem_idx / N);

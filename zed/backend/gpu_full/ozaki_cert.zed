@@ -207,12 +207,7 @@ local oz_check_moduli(moduli: [int], invs: [int], max_m: int, scale: int) -> (in
     while i < moduli.len && err == 0;
     mi = oz_get_i(moduli, i, 0);
     inv_i = oz_get_i(invs, i, -1);
-    cp_prev = loop j {
-      initial cp = true;
-      while j < i && cp;
-      cp' = oz_gcd(mi, oz_get_i(moduli, j, 0)) == 1;
-      cp
-    };
+    cp_prev = i == 0 || mi >= 2 && oz_gcd(mi, prod mod mi) == 1;
     scale_cp = mi >= 2 && oz_gcd(mi, scale) == 1;
     inv_ok = if i == 0 { inv_i == 1 } else {
       mi >= 2 && inv_i > 0 && inv_i < mi && prod mod mi * inv_i mod mi == 1
