@@ -448,11 +448,14 @@ main() -> int = {
         assert!(tgt_plain.contains(id) && tgt_json.contains(id));
     }
     assert!(validate_target_request("cpu", Some("cranelift")).is_ok());
+    assert!(validate_target_request("cpu", Some("pure-zed")).is_ok());
     assert!(validate_target_request("gpu", None).is_ok());
     assert!(validate_target_request("c-library", Some("cranelift")).is_ok());
+    assert!(validate_target_request("c-library", Some("pure-zed")).is_ok());
     use TargetBlockerStage as S;
     for (tgt, be, expected) in [
-        ("cpu", Some("pure-zed"), S::BackendSelection),
+        ("wasm", Some("pure-zed"), S::BackendSelection),
+        ("gpu", Some("pure-zed"), S::BackendSelection),
         ("mcu", None, S::Buildability),
         ("hdl", None, S::Buildability),
         ("quantum", None, S::TargetSelection),

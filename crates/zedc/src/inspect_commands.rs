@@ -7,9 +7,9 @@ use std::path::PathBuf;
 use anyhow::{Result, bail};
 use clap::Args;
 use zed_driver::{
-    EmitKind, InspectConfig, explain_rule, inspect_compiled_file, inspect_file_with_cpu_tiers,
-    mem_report_file, parse_cpu_tiers_flag, render_inspect_report, render_mem_report,
-    render_size_report, render_target_blocker, render_targets_report, size_path,
+    EmitKind, InspectConfig, explain_rule, find_backend_spec, inspect_compiled_file,
+    inspect_file_with_cpu_tiers, mem_report_file, parse_cpu_tiers_flag, render_inspect_report,
+    render_mem_report, render_size_report, render_target_blocker, render_targets_report, size_path,
     validate_target_request,
 };
 
@@ -41,7 +41,7 @@ pub(crate) struct TargetsArgs {
     /// Optional target slug to check readiness against (fails with `TargetBlocker` if blocked).
     #[arg(long)]
     pub(crate) check: Option<String>,
-    /// Optional backend slug paired with `--check` (e.g. `cranelift`, `mlir-llvm`, `wami`).
+    /// Optional backend slug paired with `--check` (e.g. `cranelift`, `pure-zed`, `mlir-llvm`, `wami`).
     #[arg(long)]
     pub(crate) backend: Option<String>,
     /// Emit deterministic JSON instead of concise plain text.
@@ -98,15 +98,20 @@ pub(crate) fn cmd_targets(args: TargetsArgs) -> Result<String> {
     if let Some(target) = args.check {
         match validate_target_request(&target, args.backend.as_deref()) {
             Ok(spec) => {
+                let active_backend = args
+                    .backend
+                    .as_deref()
+                    .and_then(find_backend_spec)
+                    .map_or(spec.default_backend, |b| b.id);
                 if args.json {
                     return Ok(format!(
                         "{{\"schema\":\"zedc.target_check.v1\",\"ready\":true,\"target\":\"{}\",\"atom\":\"{}\",\"backend\":\"{}\",\"lifecycle\":\"{}\"}}",
-                        spec.id, spec.atom, spec.default_backend, spec.lifecycle
+                        spec.id, spec.atom, active_backend, spec.lifecycle
                     ));
                 }
                 return Ok(format!(
                     "target {} ({}) ready on backend {} (lifecycle={})",
-                    spec.id, spec.atom, spec.default_backend, spec.lifecycle
+                    spec.id, spec.atom, active_backend, spec.lifecycle
                 ));
             }
             Err(blocker) => {

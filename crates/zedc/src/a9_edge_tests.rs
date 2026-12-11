@@ -1012,3 +1012,430 @@ fn round2_regressions_interp_diags_dot_assign_proof_merge_json_id_and_bench_hook
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn pure_zed_cmd_and_target_backend_cli_paths() {
+    use crate::inspect_commands::TargetsArgs;
+    use crate::pure_zed_cmd::{
+        build_pure_zed_from_cli, is_pure_zed, parse_opt_output, resolve_output_path, run_pure_zed,
+    };
+    use clap::Parser;
+
+    let dir = edge_dir("pure_zed_cmd");
+    let src = dir.join("app.zed");
+    fs::write(
+        &src,
+        "add(a: int, b: int) -> int = a + b;\nmain() -> int = add(20, 22);\n",
+    )
+    .unwrap();
+    let cli_raw = dir.join("raw_out.zed");
+    fs::write(
+        &cli_raw,
+        "main(m: MainArgs) -> int {\n  a = m.args[1] else #outOfBounds -> \"ok\";\n  if a == \"raw\" { m.stdout <- \"no_nl\"; 0 }\n  else if a == \"err\" { m.stdout <- \"out\\n\"; m.stderr <- \"err\\n\"; 5 }\n  else { 0 }\n}\n",
+    )
+    .unwrap();
+
+    assert!(is_pure_zed(Some("pure-zed")) && is_pure_zed(Some("PURE-ZED")));
+    assert!(!is_pure_zed(Some("cranelift")) && !is_pure_zed(None));
+    assert_eq!(parse_opt_output("").unwrap(), PathBuf::new());
+    assert_eq!(parse_opt_output("a.out").unwrap(), PathBuf::from("a.out"));
+    assert_eq!(
+        resolve_output_path(Path::new("foo.zed"), Path::new("bar"), None),
+        PathBuf::from("bar")
+    );
+    assert_eq!(
+        resolve_output_path(Path::new("foo.zed"), Path::new(""), Some("o")),
+        PathBuf::from("foo.o")
+    );
+    assert_eq!(
+        resolve_output_path(Path::new("foo.zed"), Path::new(""), None),
+        PathBuf::from("foo")
+    );
+    assert_eq!(
+        resolve_output_path(Path::new("noext"), Path::new(""), None),
+        PathBuf::from("noext.out")
+    );
+
+    // `zedc targets --check cpu --backend pure-zed` (plain & json).
+    let t_json = execute(Command::Targets(TargetsArgs {
+        check: Some("cpu".to_owned()),
+        backend: Some("pure-zed".to_owned()),
+        json: true,
+    }))
+    .unwrap();
+    assert!(t_json.contains("\"backend\":\"pure-zed\"") && t_json.contains("\"ready\":true"));
+    let t_plain = execute(Command::Targets(TargetsArgs {
+        check: Some("c-library".to_owned()),
+        backend: Some("pure-zed".to_owned()),
+        json: false,
+    }))
+    .unwrap();
+    assert!(t_plain.contains("ready on backend pure-zed"));
+
+    // Programmatic `execute(Command::Build)` with `pure-zed` (plain + json + c-library).
+    let exe_out = dir.join("app_exe");
+    let built_plain = execute(Command::Build(BuildCliArgs {
+        file: src.clone(),
+        output: exe_out.clone(),
+        strip: true,
+        no_dwarf: true,
+        opt: CliOptLevel::Release,
+        stack_limit: 64,
+        output_mode: CliOutputMode::Print,
+        target: None,
+        backend: Some("pure-zed".to_owned()),
+        json: false,
+        verify_pins: false,
+        remarks: None,
+        deny_warnings: false,
+        cpu_tiers: None,
+        dot_assign: true,
+        c_library: false,
+        debug: false,
+        debug_info: false,
+        strict: false,
+    }))
+    .unwrap();
+    assert!(built_plain.contains("backend=pure-zed") && exe_out.is_file());
+
+    let built_json = execute(Command::Build(BuildCliArgs {
+        file: src.clone(),
+        output: dir.join("app_exe_json"),
+        strip: false,
+        no_dwarf: true,
+        opt: CliOptLevel::Debug,
+        stack_limit: 64,
+        output_mode: CliOutputMode::Print,
+        target: None,
+        backend: Some("pure-zed".to_owned()),
+        json: true,
+        verify_pins: false,
+        remarks: None,
+        deny_warnings: false,
+        cpu_tiers: None,
+        dot_assign: true,
+        c_library: false,
+        debug: true,
+        debug_info: false,
+        strict: false,
+    }))
+    .unwrap();
+    assert!(
+        built_json.contains("\"kind\":\"executable\"") && built_json.contains("\"stripped\":false")
+    );
+
+    // `--c-library --backend pure-zed` (plain + json + conflict).
+    let clib_a = dir.join("libapp.a");
+    let clib_plain = execute(Command::Build(BuildCliArgs {
+        file: src.clone(),
+        output: clib_a.clone(),
+        strip: true,
+        no_dwarf: true,
+        opt: CliOptLevel::Release,
+        stack_limit: 64,
+        output_mode: CliOutputMode::Print,
+        target: Some("c-library".to_owned()),
+        backend: Some("pure-zed".to_owned()),
+        json: false,
+        verify_pins: false,
+        remarks: None,
+        deny_warnings: false,
+        cpu_tiers: None,
+        dot_assign: true,
+        c_library: true,
+        debug: false,
+        debug_info: false,
+        strict: false,
+    }))
+    .unwrap();
+    assert!(clib_plain.contains("built c-library") && clib_a.is_file());
+    let clib_json = execute(Command::Build(BuildCliArgs {
+        file: src.clone(),
+        output: dir.join("libapp.o"),
+        strip: true,
+        no_dwarf: true,
+        opt: CliOptLevel::Release,
+        stack_limit: 64,
+        output_mode: CliOutputMode::Print,
+        target: None,
+        backend: Some("pure-zed".to_owned()),
+        json: true,
+        verify_pins: false,
+        remarks: None,
+        deny_warnings: false,
+        cpu_tiers: None,
+        dot_assign: true,
+        c_library: true,
+        debug: false,
+        debug_info: false,
+        strict: false,
+    }))
+    .unwrap();
+    assert!(clib_json.contains("\"kind\":\"c-library\""));
+
+    // Full `Cli::try_parse_from` + `commands::execute_target` coverage for `build` (`--emit-obj`, default `-o`, errors) and `run`.
+    let src_s = src.to_str().unwrap();
+    let raw_s = cli_raw.to_str().unwrap();
+    let obj_p = dir.join("emitted.o");
+    let obj_s = obj_p.to_str().unwrap();
+    let cli_obj_plain = crate::Cli::try_parse_from([
+        "zedc",
+        "build",
+        "--backend",
+        "pure-zed",
+        "--emit-obj",
+        src_s,
+        "-o",
+        obj_s,
+    ])
+    .unwrap();
+    assert!(
+        crate::commands::execute_target(cli_obj_plain)
+            .unwrap()
+            .contains("emitted ")
+    );
+    let cli_obj_json = crate::Cli::try_parse_from([
+        "zedc",
+        "build",
+        "--backend",
+        "pure-zed",
+        "--emit-obj",
+        "--json",
+        src_s,
+    ])
+    .unwrap();
+    assert!(
+        crate::commands::execute_target(cli_obj_json)
+            .unwrap()
+            .contains("\"kind\":\"object\"")
+    );
+
+    // `zedc run --backend pure-zed`: stdout with newline, raw without newline, empty stdout, stderr + nonzero exit.
+    let cli_run_ok =
+        crate::Cli::try_parse_from(["zedc", "run", "--backend", "pure-zed", src_s]).unwrap();
+    assert_eq!(crate::commands::execute_target(cli_run_ok).unwrap(), "42");
+    let cli_run_raw =
+        crate::Cli::try_parse_from(["zedc", "run", "--backend", "pure-zed", raw_s, "--", "raw"])
+            .unwrap();
+    assert_eq!(crate::commands::execute_target(cli_run_raw).unwrap(), "");
+    let cli_run_empty =
+        crate::Cli::try_parse_from(["zedc", "run", "--backend", "pure-zed", raw_s, "--", "quiet"])
+            .unwrap();
+    assert_eq!(crate::commands::execute_target(cli_run_empty).unwrap(), "");
+    let cli_run_err =
+        crate::Cli::try_parse_from(["zedc", "run", "--backend", "pure-zed", raw_s, "--", "err"])
+            .unwrap();
+    assert!(crate::commands::execute_target(cli_run_err).is_err());
+
+    // Fail-closed error branches across `pure_zed_cmd`, `gpu_commands`, `commands`, and `pkg_commands`.
+    for bad_argv in [
+        vec!["zedc", "run", "--emit-obj", src_s],
+        vec!["zedc", "build", "--emit-obj", src_s, "-o", obj_s],
+        vec![
+            "zedc",
+            "build",
+            "--backend",
+            "pure-zed",
+            "--debug-nan-origin",
+            src_s,
+        ],
+        vec![
+            "zedc",
+            "build",
+            "--backend",
+            "pure-zed",
+            "--cpu-tiers",
+            "baseline,v3",
+            src_s,
+        ],
+        vec![
+            "zedc",
+            "build",
+            "--backend",
+            "pure-zed",
+            "--remarks",
+            "all",
+            src_s,
+        ],
+        vec![
+            "zedc",
+            "build",
+            "--backend",
+            "pure-zed",
+            "--emit-obj",
+            "--c-library",
+            src_s,
+        ],
+        vec![
+            "zedc",
+            "build",
+            "--backend",
+            "pure-zed",
+            "--c-library",
+            "--target",
+            "cpu",
+            src_s,
+        ],
+        vec![
+            "zedc",
+            "build",
+            "--backend",
+            "pure-zed",
+            "--target",
+            "wasm",
+            src_s,
+        ],
+        vec![
+            "zedc",
+            "run",
+            "--backend",
+            "pure-zed",
+            "--target",
+            "c-library",
+            src_s,
+        ],
+        vec![
+            "zedc",
+            "run",
+            "--backend",
+            "pure-zed",
+            "--debug-nan-origin",
+            src_s,
+        ],
+        vec!["zedc", "run", "--backend", "pure-zed", "--interp", src_s],
+        vec![
+            "zedc",
+            "run",
+            "--backend",
+            "pure-zed",
+            "--target",
+            "wasm",
+            src_s,
+        ],
+        vec!["zedc", "build", src_s],
+        vec!["zedc", "build", "--target", "wasm", src_s],
+        vec!["zedc", "build", "--backend", "mlir-llvm", src_s],
+    ] {
+        let parsed = crate::Cli::try_parse_from(bad_argv.iter().copied()).unwrap();
+        assert!(
+            crate::commands::execute_target(parsed).is_err(),
+            "expected error for {bad_argv:?}"
+        );
+    }
+
+    // Direct defensive mismatch guards on `build_pure_zed_from_cli` and `run_pure_zed`.
+    let non_build = crate::Cli::try_parse_from(["zedc", "targets"]).unwrap();
+    assert!(build_pure_zed_from_cli(&non_build).is_err());
+    assert!(run_pure_zed(&non_build).is_err());
+
+    // Cover remaining `pkg_commands` / `lib` branches: `--cpu-tiers` + `--c-library`,
+    // `--cpu-tiers` compile error, `--c-library` + `--remarks`, `--debug-nan-origin` finite + NaN, and `--opt off`.
+    let bad_c_src = dir.join("bad_c.zed");
+    fs::write(&bad_c_src, "main() -> int = true;\n").unwrap();
+    let clib_src = dir.join("export_c.zed");
+    fs::write(
+        &clib_src,
+        "@export(\"c\")\nadd_c(a: i16, b: i16) -> i64 = a + b;\nmain() -> int = 0;\n",
+    )
+    .unwrap();
+    let nan_src = dir.join("nan_run.zed");
+    fs::write(&nan_src, "main() -> f64 = 0.0 / 0.0;\n").unwrap();
+    let clib_a = dir.join("rem_clib.a");
+    let clib_s = clib_a.to_str().unwrap();
+    let clib_src_s = clib_src.to_str().unwrap();
+    let bad_c_s = bad_c_src.to_str().unwrap();
+    let nan_s = nan_src.to_str().unwrap();
+
+    for bad_pkg_argv in [
+        vec![
+            "zedc",
+            "build",
+            "--c-library",
+            "--cpu-tiers",
+            "baseline",
+            clib_src_s,
+            "-o",
+            clib_s,
+        ],
+        vec![
+            "zedc",
+            "build",
+            "--cpu-tiers",
+            "baseline",
+            bad_c_s,
+            "-o",
+            clib_s,
+        ],
+        vec![
+            "zedc",
+            "build",
+            "--debug-info",
+            "--no-dwarf",
+            src_s,
+            "-o",
+            clib_s,
+        ],
+        vec![
+            "zedc",
+            "build",
+            "--c-library",
+            "--target",
+            "cpu",
+            clib_src_s,
+            "-o",
+            clib_s,
+        ],
+    ] {
+        let parsed = crate::Cli::try_parse_from(bad_pkg_argv.iter().copied()).unwrap();
+        assert!(crate::commands::execute_target(parsed).is_err());
+    }
+    let rem_clib = crate::Cli::try_parse_from([
+        "zedc",
+        "build",
+        "--c-library",
+        "--remarks",
+        "all",
+        clib_src_s,
+        "-o",
+        clib_s,
+    ])
+    .unwrap();
+    assert!(crate::commands::execute_target(rem_clib).is_ok());
+
+    let run_opt_off =
+        crate::Cli::try_parse_from(["zedc", "run", "--opt", "off", "--debug-nan-origin", src_s])
+            .unwrap();
+    assert_eq!(crate::commands::execute_target(run_opt_off).unwrap(), "42");
+    let run_nan = crate::Cli::try_parse_from(["zedc", "run", "--debug-nan-origin", nan_s]).unwrap();
+    assert!(
+        crate::commands::execute_target(run_nan)
+            .unwrap()
+            .contains("NaN")
+    );
+    let run_interp_ok =
+        crate::Cli::try_parse_from(["zedc", "run", "--interp", "--debug-nan-origin", src_s])
+            .unwrap();
+    assert_eq!(
+        crate::commands::execute_target(run_interp_ok).unwrap(),
+        "42"
+    );
+    let run_interp_nan =
+        crate::Cli::try_parse_from(["zedc", "run", "--interp", "--debug-nan-origin", nan_s])
+            .unwrap();
+    assert!(
+        crate::commands::execute_target(run_interp_nan)
+            .unwrap()
+            .contains("NaN")
+    );
+    // Cover fallback lines of `pkg_commands::report_nan_origin` when `inspect_nan_origin_unit` fails (errored unit).
+    let err_unit = zed_driver::compile_source(
+        "err_nan.zed",
+        "main() -> int = true;\n",
+        zed_driver::CompileConfig::default(),
+    )
+    .unwrap();
+    crate::pkg_commands::report_nan_origin(Path::new("err_nan.zed"), &err_unit, "NaN");
+    crate::pkg_commands::report_nan_origin(Path::new("err_nan.zed"), &err_unit, "42");
+
+    let _ = fs::remove_dir_all(&dir);
+}

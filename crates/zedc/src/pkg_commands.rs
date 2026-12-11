@@ -281,7 +281,7 @@ fn run_diff_interp_mode(
     ))
 }
 
-fn report_nan_origin(file: &Path, unit: &CompiledUnit, value: &str) {
+pub(crate) fn report_nan_origin(file: &Path, unit: &CompiledUnit, value: &str) {
     let label = file.display().to_string();
     if let Ok(rep) = inspect_nan_origin_unit(unit, NanOriginConfig::enabled()) {
         eprintln!("{}", rep.render_plain(&label));
@@ -312,6 +312,9 @@ pub(crate) fn cmd_build_pkg(
         if let Err(blocker) = validate_target_request(req_target, backend) {
             bail!("{}", render_target_blocker(&blocker, json));
         }
+    }
+    if args.output.as_os_str().is_empty() {
+        bail!("missing required `-o <output>` path");
     }
     let mut bcfg = make_build_config(args);
     let deny_warns = args.deny_warnings || args.strict;

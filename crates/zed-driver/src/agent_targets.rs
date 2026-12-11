@@ -4,7 +4,6 @@
 
 use std::env;
 use std::fmt::Write as _;
-use std::path::Path;
 
 use zed_codegen::LinkerKind;
 use zed_diag::{TargetBlocker, TargetBlockerStage, render_json, render_plain};
@@ -193,7 +192,7 @@ pub const BACKEND_SPECS: &[BackendSpec] = &[
     },
     BackendSpec {
         id: "pure-zed",
-        lifecycle: "planned",
+        lifecycle: "release",
         role: "Self-hosted linear-scan backend with direct ELF/Mach-O/PE emission",
     },
     BackendSpec {
@@ -251,96 +250,109 @@ pub fn detect_toolchain_readiness() -> ToolchainReadiness {
     }
 }
 
-/// Looks up one of the 7 canonical targets by slug or atom (`cpu`, `#cpu`, `c_library`, `c-library`).
+/// Looks up a canonical target by slug/atom (`O(1)`, zero allocations).
 #[must_use]
 pub fn find_target_spec(raw: &str) -> Option<&'static TargetSpec> {
-    let norm = raw.trim().trim_start_matches('#').replace('_', "-");
-    SEVEN_TARGETS
-        .iter()
-        .find(|t| t.id.eq_ignore_ascii_case(&norm))
+    let s = raw.trim().trim_start_matches('#');
+    SEVEN_TARGETS.iter().find(|t| {
+        s.len() == t.id.len()
+            && s.bytes()
+                .zip(t.id.bytes())
+                .all(|(a, b)| norm_slug_byte(a) == b)
+    })
 }
-
-/// Validates an explicit `(target, backend)` request against the host toolchain
-/// under the no-silent-fallback contract.
+const fn norm_slug_byte(a: u8) -> u8 {
+    if a == b'_' {
+        b'-'
+    } else {
+        a.to_ascii_lowercase()
+    }
+}
+/// Looks up a canonical compiler backend by slug (`O(1)`, zero allocations).
+#[must_use]
+pub fn find_backend_spec(raw: &str) -> Option<&'static BackendSpec> {
+    let s = raw.trim();
+    BACKEND_SPECS.iter().find(|b| b.id.eq_ignore_ascii_case(s))
+}
+/// Validates `(target, backend)` against host toolchain readiness.
 pub fn validate_target_request(
     target: &str,
     backend: Option<&str>,
 ) -> Result<&'static TargetSpec, TargetBlocker> {
-    let tc = detect_toolchain_readiness();
-    validate_target_with_toolchain(target, backend, &tc)
+    validate_target_with_toolchain(target, backend, &detect_toolchain_readiness())
 }
-
-/// Validates an explicit `(target, backend)` request against an explicit
-/// [`ToolchainReadiness`] snapshot under the no-silent-fallback contract.
+/// Validates `(target, backend)` against an explicit [`ToolchainReadiness`] snapshot.
 pub fn validate_target_with_toolchain(
     target: &str,
     backend: Option<&str>,
     tc: &ToolchainReadiness,
 ) -> Result<&'static TargetSpec, TargetBlocker> {
+    use TargetBlockerStage as S;
     let Some(spec) = find_target_spec(target) else {
+        let msg = format!(
+            "unknown target `{target}` (expected cpu, wasm, gpu, cluster, hdl, c-library, mcu)"
+        );
         return Err(TargetBlocker::new(
             target,
             backend.unwrap_or("auto"),
-            TargetBlockerStage::TargetSelection,
-            format!(
-                "unknown target `{target}` (expected cpu, wasm, gpu, cluster, hdl, c-library, mcu)"
-            ),
+            S::TargetSelection,
+            msg,
         ));
     };
-    let chosen_backend = backend.unwrap_or(spec.default_backend);
-    let Some(bspec) = BACKEND_SPECS
-        .iter()
-        .find(|b| b.id.eq_ignore_ascii_case(chosen_backend))
-    else {
+    let chosen = backend.unwrap_or(spec.default_backend);
+    let Some(bspec) = find_backend_spec(chosen) else {
+        let msg =
+            format!("unknown backend `{chosen}` (expected cranelift, pure-zed, mlir-llvm, wami)");
         return Err(TargetBlocker::new(
             spec.atom,
-            chosen_backend,
-            TargetBlockerStage::BackendSelection,
-            format!(
-                "unknown backend `{chosen_backend}` (expected cranelift, pure-zed, mlir-llvm, wami)"
-            ),
+            chosen,
+            S::BackendSelection,
+            msg,
         ));
     };
+    validate_spec_pair(spec, bspec, tc)
+}
+pub(crate) fn validate_spec_pair(
+    spec: &'static TargetSpec,
+    bspec: &BackendSpec,
+    tc: &ToolchainReadiness,
+) -> Result<&'static TargetSpec, TargetBlocker> {
+    use TargetBlockerStage as S;
     if bspec.lifecycle != "release" {
-        let mut blocker = TargetBlocker::new(
-            spec.atom,
-            bspec.id,
-            TargetBlockerStage::BackendSelection,
-            format!("backend `{}` lifecycle is `{}`", bspec.id, bspec.lifecycle),
-        );
-        if let Some(req) = spec.required_mode {
-            blocker = blocker.with_required_mode(req);
-        }
-        return Err(blocker);
+        let msg = format!("backend `{}` lifecycle is `{}`", bspec.id, bspec.lifecycle);
+        return Err(req_blocker(spec, bspec.id, S::BackendSelection, msg));
     }
     if spec.lifecycle != "release" {
-        let mut blocker = TargetBlocker::new(
-            spec.atom,
-            bspec.id,
-            TargetBlockerStage::Buildability,
-            format!(
-                "target `{}` ({}) lifecycle is `{}`",
-                spec.id, spec.atom, spec.lifecycle
-            ),
+        let msg = format!(
+            "target `{}` ({}) lifecycle is `{}`",
+            spec.id, spec.atom, spec.lifecycle
         );
-        if let Some(req) = spec.required_mode {
-            blocker = blocker.with_required_mode(req);
-        }
-        return Err(blocker);
+        return Err(req_blocker(spec, bspec.id, S::Buildability, msg));
     }
-    if bspec.id != spec.default_backend && !(spec.id == "cpu" && bspec.id == "mlir-llvm") {
+    let ok = bspec.id == spec.default_backend
+        || (spec.id == "cpu" && matches!(bspec.id, "mlir-llvm" | "pure-zed"))
+        || (spec.id == "c-library" && bspec.id == "pure-zed");
+    if !ok {
+        let msg = format!(
+            "target {} requires backend {}",
+            spec.id, spec.default_backend
+        );
         return Err(TargetBlocker::new(
             spec.atom,
             bspec.id,
-            TargetBlockerStage::BackendSelection,
-            format!(
-                "target {} requires backend {}",
-                spec.id, spec.default_backend
-            ),
+            S::BackendSelection,
+            msg,
         ));
     }
     check_host_tools(spec, bspec, tc)?;
     Ok(spec)
+}
+fn req_blocker(spec: &TargetSpec, be: &str, st: TargetBlockerStage, msg: String) -> TargetBlocker {
+    let blk = TargetBlocker::new(spec.atom, be, st, msg);
+    match spec.required_mode {
+        Some(req) => blk.with_required_mode(req),
+        None => blk,
+    }
 }
 fn check_host_tools(
     spec: &TargetSpec,
@@ -354,13 +366,16 @@ fn check_host_tools(
     } else {
         None
     };
-    if let Some(detail) = missing {
-        let stage = TargetBlockerStage::Toolchain;
-        return Err(TargetBlocker::new(spec.atom, bspec.id, stage, detail));
+    match missing {
+        Some(d) => Err(TargetBlocker::new(
+            spec.atom,
+            bspec.id,
+            TargetBlockerStage::Toolchain,
+            d,
+        )),
+        None => Ok(()),
     }
-    Ok(())
 }
-
 /// Renders a [`TargetBlocker`] via canonical `zed-diag` plain text or RFC 8259 JSON.
 #[must_use]
 pub fn render_target_blocker(blocker: &TargetBlocker, json: bool) -> String {
@@ -416,36 +431,39 @@ pub fn render_targets_report(json: bool) -> String {
 }
 
 fn render_targets_plain(tc: &ToolchainReadiness) -> String {
-    let mut out = String::new();
-    let _ = writeln!(
-        out,
-        "targets (host={}-{}, linker={}, lld={}, cc={}, mold={}, wasm-ld={}, mlir-opt={}, verilator={})",
-        tc.host_arch,
-        tc.host_os,
-        tc.active_linker,
+    let mut out = String::with_capacity(1024);
+    let (a, o, lk) = (tc.host_arch, tc.host_os, tc.active_linker);
+    let (ll, cc, mo, wl, ml, ve) = (
         tc.lld,
         tc.cc,
         tc.mold,
         tc.wasm_ld,
         tc.mlir_opt,
-        tc.verilator
+        tc.verilator,
+    );
+    let _ = writeln!(
+        out,
+        "targets (host={a}-{o}, linker={lk}, lld={ll}, cc={cc}, mold={mo}, wasm-ld={wl}, mlir-opt={ml}, verilator={ve})"
     );
     for t in SEVEN_TARGETS {
-        let req = t.required_mode.unwrap_or("default");
-        let _ = writeln!(
-            out,
-            "  {:<10} {:<10} lifecycle={:<8} backend={:<10} mode={:<26} stdio={} fs={} net={} foreign={} gpu={} mmio={}",
+        let (id, at, lc, be, rq) = (
             t.id,
             t.atom,
             t.lifecycle,
             t.default_backend,
-            req,
+            t.required_mode.unwrap_or("default"),
+        );
+        let (io, fs, nt, fg, gp, mm) = (
             t.ports.stdio,
             t.ports.fs,
             t.ports.net,
             t.ports.foreign_c_abi,
             t.ports.gpu_buffer,
-            t.ports.fifo_pin_mmio
+            t.ports.fifo_pin_mmio,
+        );
+        let _ = writeln!(
+            out,
+            "  {id:<10} {at:<10} lifecycle={lc:<8} backend={be:<10} mode={rq:<26} stdio={io} fs={fs} net={nt} foreign={fg} gpu={gp} mmio={mm}"
         );
     }
     out.trim_end_matches('\n').to_owned()
@@ -472,26 +490,7 @@ fn write_target_json(w: &mut JsonWriter, t: &TargetSpec) {
 }
 
 fn tool_on_path(bin: &str) -> bool {
-    let Some(path_var) = env::var_os("PATH") else {
-        return false;
-    };
-    env::split_paths(&path_var).any(|dir| is_executable_file(&dir.join(bin)))
-}
-
-fn is_executable_file(path: &Path) -> bool {
-    let Ok(meta) = std::fs::metadata(path) else {
-        return false;
-    };
-    if !meta.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        (meta.permissions().mode() & 0o111) != 0
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
+    env::var_os("PATH").is_some_and(|p| {
+        env::split_paths(&p).any(|dir| crate::pure_zed_be::is_executable_file(&dir.join(bin)))
+    })
 }

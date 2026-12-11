@@ -67,6 +67,7 @@ pub mod port_replay;
 pub mod prelude;
 mod prelude_scan;
 pub mod proof_discharge;
+pub mod pure_zed_be;
 mod r7_wire_eval;
 pub mod remarks;
 mod replay_host;
@@ -138,8 +139,8 @@ pub use agent_size::{
 };
 pub use agent_targets::{
     BACKEND_SPECS, BackendSpec, SEVEN_TARGETS, TargetPortMatrix, TargetSpec, ToolchainReadiness,
-    detect_toolchain_readiness, find_target_spec, render_target_blocker, render_targets_report,
-    validate_target_request, validate_target_with_toolchain,
+    detect_toolchain_readiness, find_backend_spec, find_target_spec, render_target_blocker,
+    render_targets_report, validate_target_request, validate_target_with_toolchain,
 };
 pub use agent_view::{
     DEFAULT_AROUND_RADIUS, ViewLine, ViewMode, ViewOptions, ViewOutput, render_view, view_source,
@@ -256,9 +257,7 @@ pub fn compile_source_with_mode(
 ) -> Result<CompiledUnit, DriverError> {
     compile_source_with_mode_and_taint(file_name, source, config, mode, None)
 }
-
-/// Compiles `source` under `file_name` through the interleaved `Check <-> PE`
-/// compilation DAG with zero hidden global state.
+/// Compiles `source` through the interleaved `Check <-> PE` DAG (`DotAssign`).
 pub fn compile_source(
     file_name: &str,
     source: &str,
@@ -266,7 +265,6 @@ pub fn compile_source(
 ) -> Result<CompiledUnit, DriverError> {
     compile_source_with_mode(file_name, source, config, zed_syntax::SyntaxMode::DotAssign)
 }
-
 /// Runs the full 4-way differential oracle under an explicit [`zed_syntax::SyntaxMode`].
 pub fn verify_differential_with_mode(
     tag: &str,
@@ -290,6 +288,13 @@ pub use prelude::{
 pub use proof_discharge::{
     DischargedCert, DischargedObligation, ProofDischargeReport, discharge_residual_obligations,
     extract_contradiction_problem, verify_linear_certificate, verify_omega_certificate,
+};
+pub use pure_zed_be::{
+    PureZedArch, PureZedBeError, PureZedBuildOutput, PureZedCLibOutput, PureZedCompilerInfo,
+    PureZedCompilerOrigin, PureZedConfig, PureZedObjectFormat, PureZedObjectOutput,
+    PureZedRunOutput, build_pure_zed_c_library, build_pure_zed_native_aot,
+    discover_or_build_pure_zed_compiler, emit_pure_zed_arm64_object, emit_pure_zed_object,
+    run_pure_zed_native_binary,
 };
 pub use remarks::{
     RemarkFilter, collect_unit_opt_remarks, inspect_compiled_file, inspect_compiled_source,
@@ -414,11 +419,9 @@ pub enum DriverError {
 pub(crate) fn rt_err(err: impl std::fmt::Display) -> DriverError {
     DriverError::Runtime(err.to_string())
 }
-
 pub(crate) fn io_err(err: impl std::fmt::Display) -> DriverError {
     DriverError::Io(err.to_string())
 }
-
 pub(crate) fn check_zero_leaks(rt: &zed_rt::RtContext) -> Result<u64, DriverError> {
     let live_objects = rt.heap.live_objects();
     if live_objects != 0 {
@@ -426,7 +429,6 @@ pub(crate) fn check_zero_leaks(rt: &zed_rt::RtContext) -> Result<u64, DriverErro
     }
     Ok(0)
 }
-
 /// Summary produced by checking a source unit.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CheckSummary {
@@ -435,7 +437,6 @@ pub struct CheckSummary {
     /// Diagnostics emitted during checking.
     pub diagnostics: Vec<Diagnostic>,
 }
-
 /// Summary produced by optimizing, verifying, and JIT-executing a ZIR graph.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RunSummary {
@@ -446,9 +447,7 @@ pub struct RunSummary {
     /// Integer result returned by execution.
     pub result: i64,
 }
-
-/// Lexes and checks `source` through the interleaved `Check <-> PE` pipeline,
-/// returning token statistics and canonically sorted [`Diagnostic`]s.
+/// Lexes and checks `source` through the interleaved `Check <-> PE` pipeline.
 pub fn check_source(source: &str) -> Result<CheckSummary, DriverError> {
     let mut interner = Interner::new();
     let tokens = lex(FileId(0), source, &mut interner)?;
@@ -458,9 +457,7 @@ pub fn check_source(source: &str) -> Result<CheckSummary, DriverError> {
         diagnostics: unit.diagnostics.as_slice().to_vec(),
     })
 }
-
-/// Optimizes `graph`, independently verifies its rewrite certificate in
-/// `zed-verify`, and executes the verified graph natively via Cranelift JIT.
+/// Optimizes, verifies, and JIT-executes `graph` natively via Cranelift.
 pub fn optimize_verify_and_run_i64(
     graph: &ZirGraph,
     opt: OptLevel,

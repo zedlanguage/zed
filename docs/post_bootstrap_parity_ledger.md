@@ -8,11 +8,11 @@ Every Rust source file in the workspace is accounted for in **Section 5** below 
 
 | Classification | Rust Files | Rust LOC | Meaning & Ownership |
 | --- | ---: | ---: | --- |
-| `PARITY_COMPLETE_R8_01` | 2818 | 1006206 | Ported 1-to-1 and post-audit delta-synced in `R8-01` (`zed/selfhost/` 4,307 modules, `libzed/src/`). |
+| `PARITY_COMPLETE_R8_01` | 2824 | 1009079 | Ported 1-to-1 and post-audit delta-synced in `R8-01` (`zed/selfhost/` 4,307 modules, `libzed/src/`). |
 | `POST_R8_SEALED_PORT_NOW` | 147 | 53261 | Post-`R8-01` sealed subsystems (formatter, reactive, hoist, live-eval/patch, codecs, VFS, taint) mirrored 1-to-1 in `zed/selfhost/` & `zed/bootstrap_full/` (`unported_rust_gap = 0`). |
 | `POST_R8_INFLIGHT_PORT_NEXT` | 0 | 0 | Zero remaining in-flight Rust files (`R8-01` 6/6 delta sync 100% complete). |
 | `HOST_ONLY_INFRA` | 17 | 6707 | Strictly minimized Rust-only host tooling (`xtask`, `zed-benchkit`; even `zedc` is now 100% mirrored in `zed/selfhost/zedc/`). |
-| **Total Rust Source** | **2982** | **1066174** | **22 / 22 workspace crates accounted for (0 omitted, 0 in-flight).** |
+| **Total Rust Source** | **2988** | **1069047** | **22 / 22 workspace crates accounted for (0 omitted, 0 in-flight).** |
 
 Pure-Zed codebase footprint at `c1652dc27`:
 - Repository `zed/**/*.zed`: **4771 files** (**1413351 LOC**) across `zed/{selfhost,compiler,rt,bootstrap,bootstrap_full,tooling,backend,lib,verify,prelude,apps,corpus}/` (`0` files `> 500` LOC).
@@ -28,7 +28,7 @@ Pure-Zed codebase footprint at `c1652dc27`:
 | `zed-codegen` | 271 | 93321 | 271 | 0 | 0 | 0 | `zed/selfhost/codegen/` (296 modules), `zed/backend/{x64_full,arm64_full,wasm_full,gpu_full}/` |
 | `zed-diag` | 23 | 7646 | 23 | 0 | 0 | 0 | `zed/selfhost/diag/` (30 modules), `libzed/src/text/diag.zed` |
 | `zed-domains` | 69 | 22156 | 69 | 0 | 0 | 0 | `zed/selfhost/domains/` (133 modules) |
-| `zed-driver` | 220 | 83655 | 177 | 43 | 0 | 0 | `zed/selfhost/driver/` (257 modules), `zed/bootstrap_full/compiler/{live_eval,live_patch,rpc_split}.zed` |
+| `zed-driver` | 225 | 86263 | 182 | 43 | 0 | 0 | `zed/selfhost/driver/` (257 modules), `zed/backend/{x64_full,arm64_full}/`, `zed/bootstrap_full/compiler/{live_eval,live_patch,rpc_split}.zed` |
 | `zed-ds` | 10 | 2432 | 10 | 0 | 0 | 0 | `zed/selfhost/ds/` (18 modules), `libzed/src/core/ds.zed` |
 | `zed-hash` | 7 | 1114 | 7 | 0 | 0 | 0 | `zed/selfhost/hash/` (12 modules), `libzed/src/core/hash.zed` |
 | `zed-intern` | 12 | 3549 | 12 | 0 | 0 | 0 | `zed/selfhost/intern/` (15 modules), `libzed/src/core/intern.zed` |
@@ -43,7 +43,7 @@ Pure-Zed codebase footprint at `c1652dc27`:
 | `zed-types` | 67 | 24601 | 67 | 0 | 0 | 0 | `zed/selfhost/types/` (160 modules) |
 | `zed-verify` | 211 | 74240 | 211 | 0 | 0 | 0 | `zed/selfhost/verify/` (420 modules), `zed/verify/self_proofs_full/` |
 | `zed-zir` | 271 | 97449 | 271 | 0 | 0 | 0 | `zed/selfhost/zir/` (551 modules) |
-| `zedc` | 65 | 20911 | 65 | 0 | 0 | 0 | `zed/selfhost/zedc/` (78 modules), `zed/selfhost/stage1_driver/` (52 modules) |
+| `zedc` | 66 | 21176 | 66 | 0 | 0 | 0 | `zed/selfhost/zedc/` (78 modules), `zed/selfhost/stage1_driver/` (52 modules) |
 
 ## 2. Post-`R8-01` Subsystems & Invariant Checklists for `R9-03` Porting
 
@@ -1427,6 +1427,11 @@ All 7 post-`R8-01` parallel feature subtrees are now 100% mirrored in `zed/selfh
 | `zed-driver` | `crates/zed-driver/src/proof_discharge/callsites.rs` | 480 | `PARITY_COMPLETE_R8_01` | `zed/selfhost/driver/proof_discharge/callsites.zed` | `R8-01/sealed` |
 | `zed-driver` | `crates/zed-driver/src/proof_discharge/linear_ast.rs` | 372 | `PARITY_COMPLETE_R8_01` | `zed/selfhost/driver/proof_discharge/linear_ast.zed` | `R8-01/sealed` |
 | `zed-driver` | `crates/zed-driver/src/proof_discharge/solver.rs` | 415 | `PARITY_COMPLETE_R8_01` | `zed/selfhost/driver/proof_discharge/solver.zed` | `R8-01/sealed` |
+| `zed-driver` | `crates/zed-driver/src/pure_zed_be.rs` | 481 | `PARITY_COMPLETE_R8_01` | `zed/backend/x64_full/suite_emit.zed`, `zed/backend/arm64_full/suite.zed` | `R9-02c/sealed` |
+| `zed-driver` | `crates/zed-driver/src/pure_zed_be/arm64.rs` | 183 | `PARITY_COMPLETE_R8_01` | `zed/backend/arm64_full/suite.zed` | `R9-02c/sealed` |
+| `zed-driver` | `crates/zed-driver/src/pure_zed_be/cache.rs` | 391 | `PARITY_COMPLETE_R8_01` | `zed/backend/x64_full/pipeline.zed` | `R9-02c/sealed` |
+| `zed-driver` | `crates/zed-driver/src/pure_zed_be/link.rs` | 494 | `PARITY_COMPLETE_R8_01` | `zed/backend/x64_full/elf64.zed`, `zed/backend/arm64_full/obj_emit.zed` | `R9-02c/sealed` |
+| `zed-driver` | `crates/zed-driver/src/pure_zed_be/tests.rs` | 1059 | `PARITY_COMPLETE_R8_01` | `zed/backend/x64_full/suite_emit.zed`, `zed/backend/arm64_full/suite.zed` | `R9-02c/sealed` |
 | `zed-driver` | `crates/zed-driver/src/r7_wire_eval.rs` | 481 | `PARITY_COMPLETE_R8_01` | `zed/selfhost/driver/r7_wire_eval.zed`, `zed/selfhost/driver/r7_wire_eval_grammar_codec.zed` | `R8-01/sealed` |
 | `zed-driver` | `crates/zed-driver/src/remarks.rs` | 449 | `PARITY_COMPLETE_R8_01` | `zed/selfhost/driver/remarks.zed` | `R8-01/sealed` |
 | `zed-driver` | `crates/zed-driver/src/replay_host.rs` | 485 | `PARITY_COMPLETE_R8_01` | `zed/selfhost/driver/replay_host.zed` | `R8-01/sealed` |
@@ -3074,6 +3079,7 @@ All 7 post-`R8-01` parallel feature subtrees are now 100% mirrored in `zed/selfh
 | `zedc` | `crates/zedc/src/port_cli.rs` | 282 | `PARITY_COMPLETE_R8_01` | `zed/selfhost/zedc/port_cli.zed`, `zed/selfhost/zedc/port_cli_log.zed` | `R8-01/sealed` |
 | `zedc` | `crates/zedc/src/port_cli_tests.rs` | 103 | `PARITY_COMPLETE_R8_01` | `zed/selfhost/zedc/port_cli.zed`, `zed/selfhost/zedc/port_cli_log.zed` | `R8-01/sealed` |
 | `zedc` | `crates/zedc/src/protocol_commands.rs` | 401 | `PARITY_COMPLETE_R8_01` | `zed/selfhost/zedc/protocol_commands.zed` | `R8-01/sealed` |
+| `zedc` | `crates/zedc/src/pure_zed_cmd.rs` | 265 | `PARITY_COMPLETE_R8_01` | `zed/selfhost/zedc/zedc_lib.zed` | `R9-02c/sealed` |
 | `zedc` | `crates/zedc/src/repl.rs` | 106 | `PARITY_COMPLETE_R8_01` | `zed/selfhost/zedc/repl.zed` | `R8-01/sealed` |
 | `zedc` | `crates/zedc/src/repl/cli.rs` | 79 | `PARITY_COMPLETE_R8_01` | `zed/selfhost/zedc/repl/cli.zed` | `R8-01/sealed` |
 | `zedc` | `crates/zedc/src/repl/native.rs` | 134 | `PARITY_COMPLETE_R8_01` | `zed/selfhost/zedc/repl/native.zed` | `R8-01/sealed` |

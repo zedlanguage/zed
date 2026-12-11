@@ -33,6 +33,7 @@ mod merge_driver;
 mod pkg_commands;
 mod port_cli;
 mod protocol_commands;
+mod pure_zed_cmd;
 mod repl;
 pub mod repl_cmd;
 mod repl_multiline;
@@ -213,7 +214,7 @@ pub(crate) enum Command {
 #[derive(Debug, Args)]
 pub(crate) struct BuildCliArgs {
     pub(crate) file: PathBuf,
-    #[arg(short = 'o', long = "output")]
+    #[arg(short = 'o', long = "output", default_value = "", value_parser = pure_zed_cmd::parse_opt_output)]
     pub(crate) output: PathBuf,
     #[arg(long)]
     pub(crate) strip: bool,
@@ -416,6 +417,9 @@ fn execute_build_command(b: BuildCliArgs) -> Result<String> {
     }
     if target == Some("gpu") || gpu_commands::is_mlir(b.backend.as_deref()) {
         return gpu_commands::build(b);
+    }
+    if pure_zed_cmd::is_pure_zed(b.backend.as_deref()) {
+        return pure_zed_cmd::cmd_build_pure_zed(&b, false);
     }
     let middle_end = match b.opt {
         CliOptLevel::Off => MiddleEndLevel::Off,

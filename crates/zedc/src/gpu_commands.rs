@@ -29,17 +29,33 @@ pub(crate) struct DeviceArgs {
     gpu_backend: Option<Device>,
     /// Record the first numerical node that produces a NaN.
     #[arg(long, global = true)]
-    debug_nan_origin: bool,
+    pub(crate) debug_nan_origin: bool,
+    /// Emit a relocatable native `.o` object file without linking (`--backend pure-zed`).
+    #[arg(long, global = true)]
+    pub(crate) emit_obj: bool,
 }
 pub(crate) fn dispatch(cli: &Cli) -> Option<Result<String>> {
     let d = &cli.device;
     let gpu = target_id(cli.target.as_deref()) == Some("gpu");
     let backend = d.backend.as_deref();
+    if d.emit_obj && !matches!(cli.command, Sub::Build(_)) {
+        return Some(Err(anyhow!("--emit-obj requires `zedc build`")));
+    }
     if !matches!(cli.command, Sub::Run { .. } | Sub::Build(_)) {
         return None;
     }
     if d.gpu_backend.is_some() && !gpu {
         return Some(Err(anyhow!("--gpu-backend requires --target gpu")));
+    }
+    if d.emit_obj && !crate::pure_zed_cmd::is_pure_zed(backend) {
+        return Some(Err(anyhow!("--emit-obj requires `--backend pure-zed`")));
+    }
+    if crate::pure_zed_cmd::is_pure_zed(backend) {
+        return Some(if matches!(cli.command, Sub::Build(_)) {
+            crate::pure_zed_cmd::build_pure_zed_from_cli(cli)
+        } else {
+            crate::pure_zed_cmd::run_pure_zed(cli)
+        });
     }
     // Build options shared with the programmatic CLI entry point use its dispatch.
     if matches!(cli.command, Sub::Build(_)) && d.gpu_backend.is_none() && !d.debug_nan_origin {
@@ -139,6 +155,10 @@ fn build_or_run(cli: &Cli, gpu: bool) -> Result<String> {
 fn load(cli: &Cli) -> Result<(zed_driver::CompiledWorkspace, Option<&Path>)> {
     let (file, verify_pins, dot, deny, output) = match &cli.command {
         Sub::Build(b) => {
+            ensure!(
+                !b.output.as_os_str().is_empty(),
+                "missing required `-o <output>` path"
+            );
             ensure!(
                 !b.c_library
                     && !b.debug
@@ -249,6 +269,7 @@ pub(crate) fn build(b: crate::BuildCliArgs) -> Result<String> {
         backend: b.backend.clone(),
         gpu_backend: None,
         debug_nan_origin: false,
+        emit_obj: false,
     };
     build_or_run(
         &Cli {

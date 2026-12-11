@@ -346,6 +346,10 @@ pub(super) fn build_wasm(b: &crate::BuildCliArgs, standalone: bool) -> Result<St
         anyhow::anyhow!("{}", zed_driver::render_target_blocker(&blocker, b.json))
     })?;
     anyhow::ensure!(
+        !b.output.as_os_str().is_empty(),
+        "missing required `-o <output>` path"
+    );
+    anyhow::ensure!(
         !b.c_library
             && b.cpu_tiers.is_none()
             && !b.debug

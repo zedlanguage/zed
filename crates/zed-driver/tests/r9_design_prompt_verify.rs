@@ -1010,7 +1010,7 @@ fn t05_design_spec_impl_facts_match_crates() -> TestRes {
         .filter(|b| b.lifecycle == "release")
         .map(|b| b.id)
         .collect();
-    if active_backends != ["cranelift", "mlir-llvm", "wami"] {
+    if active_backends != ["cranelift", "pure-zed", "mlir-llvm", "wami"] {
         return Err(format!(
             "backend lifecycle drift: active={active_backends:?}"
         ));
