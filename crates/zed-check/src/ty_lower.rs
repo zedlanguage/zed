@@ -317,7 +317,7 @@ fn enter_ast_type(ctx: &mut LowerCtx<'_>, tid: AstTypeId) {
         }
         AstType::Atom(sym) => ctx.out.push(ctx.env.arena.atom(*sym)),
         AstType::AnyAtom => ctx.out.push(ctx.env.arena.any_atom),
-        AstType::Infer => ctx.out.push(ctx.env.arena.any),
+        AstType::Infer | AstType::Hole => ctx.out.push(ctx.env.arena.any),
         AstType::Record(fields) => {
             if fields.is_empty() {
                 ctx.out.push(ctx.env.arena.any_struct);

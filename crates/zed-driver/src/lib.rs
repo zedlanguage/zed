@@ -24,6 +24,7 @@ pub mod agent_json;
 pub mod agent_mem;
 pub mod agent_query;
 mod agent_query_ast_hash;
+pub mod agent_query_holes;
 mod agent_query_render;
 pub mod agent_query_sem;
 mod agent_query_ws;
@@ -124,6 +125,10 @@ pub use agent_mem::{
     mem_report_source, project_module_rc_plan, render_mem_report,
 };
 pub use agent_query::{QueryHit, QueryMode, QueryOutput, query_file, query_source, render_query};
+pub use agent_query_holes::{
+    HoleQueryCandidate, HoleQueryEntry, HoleQueryRepair, TypedHolesOutput, query_typed_holes,
+    query_typed_holes_file, render_typed_holes, render_typed_holes_json, render_typed_holes_plain,
+};
 pub use agent_query_sem::{
     DeclAlphaHash, DuplicateGroup, compute_unit_alpha_hashes, find_alpha_duplicate_groups,
     find_zir_duplicate_groups,

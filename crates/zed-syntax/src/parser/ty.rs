@@ -232,6 +232,10 @@ impl Parser<'_> {
                 self.bump();
                 self.arena.alloc_type(Type::Infer, tok.span)
             }
+            TokenKind::Question => {
+                self.bump();
+                self.arena.alloc_type(Type::Hole, tok.span)
+            }
             TokenKind::WildAtom => {
                 self.bump();
                 self.arena.alloc_type(Type::AnyAtom, tok.span)

@@ -84,6 +84,7 @@ impl Fmt<'_> {
                 self.push_str(op.as_str());
                 self.push_char(')');
             }
+            Expr::Hole => self.push_char('?'),
             Expr::Error => self.push_str("/* error */"),
         }
         if needs_parens {

@@ -54,7 +54,13 @@ pub const fn simd_target_for_tier(tier: &CpuTierSpec) -> SimdTargetSpec {
                 }
             }
         }
-        TargetArch::Aarch64 => SimdTargetSpec::neon(),
+        TargetArch::Aarch64 => {
+            if (tier.req_mask & cpu_feat::ARM_SVE2) != 0 {
+                SimdTargetSpec::sve_evl()
+            } else {
+                SimdTargetSpec::neon()
+            }
+        }
         TargetArch::ArmSoftfp => {
             if (tier.req_mask & cpu_feat::NEON) != 0 {
                 SimdTargetSpec::neon()
@@ -111,7 +117,8 @@ pub fn plan_tier_vectorization(
     is_cryptosafe: bool,
 ) -> Result<TierVectorPlan, VecError> {
     let eff_crypto = is_cryptosafe || !module.cryptosafe_funcs.is_empty();
-    let target_spec = simd_target_for_tier(tier);
+    let mut target_spec = simd_target_for_tier(tier);
+    target_spec.is_cryptosafe_target = eff_crypto;
     let (tile_bytes, unroll_factor) = tier_wrapper_tile_and_unroll(tier);
     let active_intrinsics: Vec<IntrinsicId> = IntrinsicId::ALL
         .iter()
@@ -121,7 +128,9 @@ pub fn plan_tier_vectorization(
                 && (!eff_crypto || (id.signature().const_time_safe && tier.ct_dit_active))
         })
         .collect();
-    let (loop_plan, slp_plan) = if target_spec.isa == SimdIsaKind::ScalarOnly {
+    let allow_simd =
+        target_spec.isa != SimdIsaKind::ScalarOnly && (!eff_crypto || tier.ct_dit_active);
+    let (loop_plan, slp_plan) = if !allow_simd {
         (None, None)
     } else {
         (

@@ -133,6 +133,8 @@ pub struct MiddleEndReport {
     pub ddg_vectorizable: usize,
     /// Certified vectorized `Theta` loops and SLP packs (`zed_opt::vectorize`).
     pub vectorized_loops: usize,
+    /// Per-tier `TierVectorPlan`s computed by `zed_opt::intrinsic_vec::plan_multi_tier_vectorization`.
+    pub tier_vector_plans: usize,
     /// Tier-aware `zed_opt::intrinsic_vec` rewrites and vectorized tier-wrapper plans.
     pub intrinsic_vec_rewrites: usize,
     /// Certified `BilinearCert` lowerings verified by `zed-verify` (`zed_opt::bilinear_lower`).
@@ -356,6 +358,10 @@ fn optimize_residual_inner(
             }
         }
         report.skipped = Some(table);
+        if level == MiddleEndLevel::Release {
+            let plan_mod = early_opt.as_ref().unwrap_or(module);
+            vector_par_pass::run_tier_vector_plan_only(plan_mod, &mut report)?;
+        }
         if let Some(mut early) = early_opt {
             let rc = validate_and_plan_rc(&mut early)?;
             report.nodes_after = early.nodes.len();

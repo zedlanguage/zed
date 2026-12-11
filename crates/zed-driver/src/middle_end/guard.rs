@@ -93,7 +93,7 @@ impl std::fmt::Display for MiddleEndReport {
              cert_steps={} fold_plans={} egraph_funcs={} egraph_merges={} \
              reuse_tokens_paired={} trmc_lowered={} rec_fusions_verified={} \
              proof_unlocks={} niche_unboxed={} ddg_vec={} \
-             vectorized_loops={} intrinsic_vec_rewrites={} bilinear_lowerings={} \
+             vectorized_loops={} tier_vector_plans={} intrinsic_vec_rewrites={} bilinear_lowerings={} \
              par_fork_chunks={} placement_decisions={} strategy=",
             self.level,
             self.applied,
@@ -111,6 +111,7 @@ impl std::fmt::Display for MiddleEndReport {
             self.niche_unboxed,
             self.ddg_vectorizable,
             self.vectorized_loops,
+            self.tier_vector_plans,
             self.intrinsic_vec_rewrites,
             self.bilinear_lowerings,
             self.par_fork_chunks,

@@ -26,7 +26,7 @@ use zed_opt::bilinear_lower::{
     AlgebraicCarrier, BilinearLoweringDecision, BilinearLoweringPolicy, BilinearSchemeKind,
     FloatStrassenSpec, verify_and_lower_bilinear, verify_custom_bilinear_cert,
 };
-use zed_opt::intrinsic_vec::TierVectorPlan;
+use zed_opt::intrinsic_vec::{TierVectorPlan, plan_multi_tier_vectorization};
 use zed_opt::par_fork_plan::{CoarsenedDagSchedule, ForkPlanConfig, ForkPlanReport};
 use zed_opt::placement::{
     DeviceAssignment, PlacementConfig, PlacementPlan, PlacementProfile, plan_placement,
@@ -46,6 +46,8 @@ use crate::{DriverError, rt_err};
 pub struct VectorParStats {
     /// Certified vectorized `Theta` loops plus bottom-up SLP packs.
     pub vectorized_loops: usize,
+    /// Per-tier `TierVectorPlan`s computed by `zed_opt::intrinsic_vec::plan_multi_tier_vectorization`.
+    pub tier_vector_plans: usize,
     /// Tier-aware `intrinsic_vec` rewrites and vectorized tier-wrapper plans.
     pub intrinsic_vec_rewrites: usize,
     /// Certified `BilinearCert` lowerings verified by `zed-verify`.
@@ -255,6 +257,7 @@ fn analyze_with_populated_ddg(
 
     let stats = VectorParStats {
         vectorized_loops,
+        tier_vector_plans: tier_plans.len(),
         intrinsic_vec_rewrites,
         bilinear_lowerings,
         par_fork_chunks,
@@ -294,11 +297,31 @@ pub(crate) fn run_vector_par_passes(
     }
     let bundle = res?;
     report.vectorized_loops = bundle.stats.vectorized_loops;
+    report.tier_vector_plans = bundle.stats.tier_vector_plans;
     report.intrinsic_vec_rewrites = bundle.stats.intrinsic_vec_rewrites;
     report.bilinear_lowerings = bundle.stats.bilinear_lowerings;
     report.par_fork_chunks = bundle.stats.par_fork_chunks;
     report.placement_decisions = bundle.stats.placement_decisions;
     Ok(promoted > 0)
+}
+
+/// Computes read-only multi-tier vectorization plans directly via
+/// [`plan_multi_tier_vectorization`] for modules skipped from R3 compaction
+/// (such as `--cpu-tiers`, `@intrinsic`, and `@cryptosafe` units) and records
+/// `tier_vector_plans`, `vectorized_loops`, and `intrinsic_vec_rewrites` on
+/// `report` while enforcing `@cryptosafe` DOIT / `ct_dit_active` isolation.
+pub(crate) fn run_tier_vector_plan_only(
+    module: &ZirModule,
+    report: &mut MiddleEndReport,
+) -> Result<(), DriverError> {
+    let is_cryptosafe = !module.cryptosafe_funcs.is_empty();
+    let elem = helpers::detect_simd_elem_kind(module, is_cryptosafe);
+    let plans = plan_multi_tier_vectorization(module, None, elem, is_cryptosafe).map_err(rt_err)?;
+    let (vectorized_loops, intrinsic_vec_rewrites) = helpers::summarize_tier_plans(module, &plans);
+    report.tier_vector_plans = plans.len();
+    report.vectorized_loops = vectorized_loops;
+    report.intrinsic_vec_rewrites = intrinsic_vec_rewrites;
+    Ok(())
 }
 
 #[cfg(test)]

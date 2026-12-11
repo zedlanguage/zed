@@ -93,6 +93,7 @@ impl WalkCtx<'_> {
             | Expr::Bool(_)
             | Expr::Atom(_)
             | Expr::OpFunc(_)
+            | Expr::Hole
             | Expr::Error => {}
             Expr::StringInterp { parts, .. } => self.step_string_interp(id, parts, work),
             Expr::Name(sym) => {

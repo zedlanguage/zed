@@ -198,6 +198,7 @@ pub(crate) fn hash_step_expr_match_for(expr: &Expr, h: &mut Hasher, work: &mut V
             work.push(HashWork::PushScope);
         }
         Expr::Loop { step_var, body } => hash_loop_expr(*step_var, *body, h, work),
+        Expr::Hole => h.write_tag(0xF1),
         Expr::Error => h.write_tag(0x61),
         _ => {}
     }

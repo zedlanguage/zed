@@ -184,6 +184,11 @@ fn run_interleaved_dag(
         exec.deferred_limit_errors,
         &exec.errored_nodes,
     )?;
+    zed_check::typed_holes::finalize_unrecorded_type_holes(
+        exec.env,
+        &exec.inputs,
+        &parsed.top_decls,
+    );
     run_unit_post_checks(exec.env, &exec.inputs, &parsed.top_decls, fuel_exhaust_sym);
     zed_check::block_check::finalize_staged_unit_uniform_blocks(
         exec.env,

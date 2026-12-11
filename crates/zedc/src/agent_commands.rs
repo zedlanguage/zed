@@ -7,10 +7,10 @@ use std::path::PathBuf;
 use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand};
 use zed_driver::{
-    DEFAULT_AROUND_RADIUS, EditOp, EditOptions, QueryMode, ViewMode, ViewOptions,
+    DEFAULT_AROUND_RADIUS, EditOp, EditOptions, QueryMode, SyntaxMode, ViewMode, ViewOptions,
     dev_snapshot_file, edit_file, get_skill_topic, parse_param_spec, query_file,
-    render_dev_snapshot, render_edit, render_query, render_skill_slice, render_skills_list,
-    render_view, view_source,
+    query_typed_holes_file, render_dev_snapshot, render_edit, render_query, render_skill_slice,
+    render_skills_list, render_typed_holes, render_view, view_source,
 };
 
 use crate::commands::read_source;
@@ -72,19 +72,19 @@ pub(crate) struct QueryArgs {
     /// Path to the canonical `.zed` file.
     pub(crate) file: PathBuf,
     /// Find all definition and resolved reference sites for symbol `name`.
-    #[arg(long, conflicts_with_all = ["calls", "uses_port", "handle", "type_sig", "by_hash", "duplicates"])]
+    #[arg(long, conflicts_with_all = ["calls", "uses_port", "handle", "type_sig", "by_hash", "duplicates", "holes"])]
     pub(crate) refs: Option<String>,
     /// Find all incoming callers and outgoing callees for function/method `name`.
-    #[arg(long, conflicts_with_all = ["refs", "uses_port", "handle", "type_sig", "by_hash", "duplicates"])]
+    #[arg(long, conflicts_with_all = ["refs", "uses_port", "handle", "type_sig", "by_hash", "duplicates", "holes"])]
     pub(crate) calls: Option<String>,
     /// Find all push/reference sites interacting with port `port`.
-    #[arg(long, conflicts_with_all = ["refs", "calls", "handle", "type_sig", "by_hash", "duplicates"])]
+    #[arg(long, conflicts_with_all = ["refs", "calls", "handle", "type_sig", "by_hash", "duplicates", "holes"])]
     pub(crate) uses_port: Option<String>,
     /// Resolve a shortest-unique-prefix structural handle (`#a3f1`).
-    #[arg(long, conflicts_with_all = ["refs", "calls", "uses_port", "type_sig", "by_hash", "duplicates"])]
+    #[arg(long, conflicts_with_all = ["refs", "calls", "uses_port", "type_sig", "by_hash", "duplicates", "holes"])]
     pub(crate) handle: Option<String>,
     /// Search declarations whose type is a subtype of `SIG` (`F <: Q`).
-    #[arg(long = "type", value_name = "SIG", conflicts_with_all = ["refs", "calls", "uses_port", "handle", "by_hash", "duplicates"])]
+    #[arg(long = "type", value_name = "SIG", conflicts_with_all = ["refs", "calls", "uses_port", "handle", "by_hash", "duplicates", "holes"])]
     pub(crate) type_sig: Option<String>,
     /// Restrict `--type` matches to pure declarations (`!readsExternal && !writesExternal`).
     #[arg(long = "pure", requires = "type_sig")]
@@ -93,11 +93,17 @@ pub(crate) struct QueryArgs {
     #[arg(long = "no-writes", requires = "type_sig")]
     pub(crate) no_writes: bool,
     /// Lookup declarations matching an α-invariant ZIR/AST BLAKE3 hex prefix.
-    #[arg(long = "by-hash", value_name = "HEX", conflicts_with_all = ["refs", "calls", "uses_port", "handle", "type_sig", "duplicates"])]
+    #[arg(long = "by-hash", value_name = "HEX", conflicts_with_all = ["refs", "calls", "uses_port", "handle", "type_sig", "duplicates", "holes"])]
     pub(crate) by_hash: Option<String>,
     /// Detect α-invariant structurally duplicate declarations (`O(N log N)`).
-    #[arg(long, conflicts_with_all = ["refs", "calls", "uses_port", "handle", "type_sig", "by_hash"])]
+    #[arg(long, conflicts_with_all = ["refs", "calls", "uses_port", "handle", "type_sig", "by_hash", "holes"])]
     pub(crate) duplicates: bool,
+    /// Report all typed `?` expression and type-annotation holes with candidates and repairs.
+    #[arg(long, conflicts_with_all = ["refs", "calls", "uses_port", "handle", "type_sig", "by_hash", "duplicates"])]
+    pub(crate) holes: bool,
+    /// Parse input using default-local / dot-exposed (`R9-04`) syntax mode.
+    #[arg(long)]
+    pub(crate) dot_assign: bool,
     /// Emit deterministic JSON instead of concise plain text.
     #[arg(long)]
     pub(crate) json: bool,
@@ -186,6 +192,15 @@ pub(crate) fn cmd_view(args: ViewArgs) -> Result<String> {
 }
 
 pub(crate) fn cmd_query(args: QueryArgs) -> Result<String> {
+    if args.holes {
+        let syntax_mode = if args.dot_assign {
+            SyntaxMode::DotAssign
+        } else {
+            SyntaxMode::Legacy
+        };
+        let out = query_typed_holes_file(&args.file, syntax_mode)?;
+        return Ok(render_typed_holes(&out, args.json));
+    }
     let mode = if let Some(r) = args.refs {
         QueryMode::Refs(r)
     } else if let Some(c) = args.calls {
@@ -206,7 +221,7 @@ pub(crate) fn cmd_query(args: QueryArgs) -> Result<String> {
         QueryMode::Duplicates
     } else {
         bail!(
-            "specify one of --refs, --calls, --uses-port, --handle, --type, --by-hash, or --duplicates"
+            "specify one of --refs, --calls, --uses-port, --handle, --type, --by-hash, --duplicates, or --holes"
         );
     };
     let out = query_file(&args.file, &mode)?;

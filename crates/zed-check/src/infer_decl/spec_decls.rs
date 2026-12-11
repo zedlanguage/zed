@@ -439,3 +439,43 @@ pub(super) fn check_contract_annot(
         crate::diag_constraints::push_constrained_diag(env, inputs.interner, d);
     }
 }
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "callable contract verification threads env, inputs, annotations, body span, fn context, and inferred return type"
+)]
+pub(super) fn check_callable_contracts(
+    env: &mut TypeEnv,
+    inputs: &CheckInputs<'_>,
+    annots: &[zed_syntax::ast::Annot],
+    body: ExprId,
+    decl_span: Span,
+    fn_ctx: FnContext,
+    body_ty: TypeId,
+    has_declared_ret: bool,
+) {
+    for annot in annots {
+        check_contract_annot(env, inputs, annot, fn_ctx);
+        if inputs.interner.resolve(annot.name) == Some("checked") {
+            let escaped = zed_types::extract_atoms(&mut env.arena, body_ty);
+            if escaped != env.arena.never && !has_declared_ret {
+                let expected = zed_types::without_atoms(&mut env.arena, body_ty);
+                let exp = crate::failure::CheckExpectation {
+                    expected,
+                    expr_id: Some(body),
+                    span: inputs.ast.expr_span(body).unwrap_or(decl_span),
+                    annot_span: None,
+                    context: "`@checked` function has unhandled failure",
+                    is_return: true,
+                };
+                let _ = crate::failure::check_subtype_with_repairs(
+                    env,
+                    inputs.interner,
+                    inputs.source,
+                    body_ty,
+                    exp,
+                );
+            }
+        }
+    }
+}

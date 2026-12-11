@@ -187,3 +187,44 @@ fn prepass_block_decls(env: &mut TypeEnv, inputs: &CheckInputs<'_>, stmts: &[Stm
         crate::contracts::refine_signatures(env, inputs, &[root]);
     }
 }
+
+pub(super) fn push_contract_annot_steps(
+    env: &mut TypeEnv,
+    inputs: &CheckInputs<'_>,
+    annots: &[zed_syntax::ast::Annot],
+    work: &mut Vec<crate::infer_step::Step>,
+) {
+    for annot in annots.iter().rev() {
+        let name = inputs.interner.resolve(annot.name).unwrap_or("");
+        if !matches!(name, "checked" | "ensure" | "invariant") {
+            continue;
+        }
+        if matches!(name, "ensure" | "invariant") && annot.args.is_empty() {
+            crate::diag_constraints::push_constrained_diag(
+                env,
+                inputs.interner,
+                zed_diag::DiagDoc::error(
+                    crate::diag::E_TYPE_MISMATCH,
+                    annot.span,
+                    format!("`@{name}` requires a boolean predicate argument"),
+                ),
+            );
+            continue;
+        }
+        for (expr_id, span) in annot
+            .args
+            .iter()
+            .rev()
+            .filter_map(|a| a.value.map(|e| (e, a.span)))
+        {
+            work.push(crate::infer_step::Step::FinishLocalContractPred {
+                annot_name: annot.name,
+                span,
+            });
+            work.push(crate::infer_step::Step::EnterExpr {
+                id: expr_id,
+                mode: CheckMode::Synth,
+            });
+        }
+    }
+}

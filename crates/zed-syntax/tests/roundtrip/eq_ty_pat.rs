@@ -101,6 +101,7 @@ pub(crate) fn push_ty_eq(
         }
         (Some(Type::AnyAtom), Some(Type::AnyAtom))
         | (Some(Type::Infer), Some(Type::Infer))
+        | (Some(Type::Hole), Some(Type::Hole))
         | (Some(Type::Error), Some(Type::Error)) => true,
         (Some(Type::LitInt { neg: n1, text: s1 }), Some(Type::LitInt { neg: n2, text: s2 }))
         | (Some(Type::LitRat { neg: n1, text: s1 }), Some(Type::LitRat { neg: n2, text: s2 }))

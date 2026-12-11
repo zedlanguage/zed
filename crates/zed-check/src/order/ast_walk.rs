@@ -24,6 +24,7 @@ pub(crate) fn push_expr_children(expr: &Expr, stack: &mut Vec<ExprId>) {
         | Expr::This
         | Expr::Atom(_)
         | Expr::OpFunc(_)
+        | Expr::Hole
         | Expr::Error
         | Expr::Lambda { .. }
         | Expr::Block { .. } => {}

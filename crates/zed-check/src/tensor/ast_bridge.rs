@@ -271,6 +271,7 @@ impl<'a> AstTensorWalker<'a> {
             | Expr::This
             | Expr::Atom(_)
             | Expr::OpFunc(_)
+            | Expr::Hole
             | Expr::Error => {}
         }
     }
@@ -420,6 +421,7 @@ fn push_child_types(ty: &Type, stack: &mut Vec<AstTypeId>) {
         | Type::LitFloat { .. }
         | Type::LitBool(_)
         | Type::LitString(_)
+        | Type::Hole
         | Type::Error => {}
     }
 }

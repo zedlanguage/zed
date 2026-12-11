@@ -17,7 +17,6 @@ use crate::infer_local_decl::{exec_local_decl, prepass_block_local_fns_at_entry}
 use crate::infer_step::{IfElseFrame, unrouted_step};
 use crate::narrow::narrow_condition;
 use crate::tx::TxMark;
-use crate::ty_lower::lower_type;
 
 pub(crate) fn step_block_and_if(
     env: &mut TypeEnv,
@@ -403,10 +402,8 @@ fn exec_stmt(
         Stmt::Bind {
             targets, ty, value, ..
         } => {
-            let ann = ty.map(|tid| {
-                let lowered = lower_type(env, inputs.ast, inputs.resolved, inputs.interner, tid);
-                (lowered, inputs.ast.type_span(tid).unwrap_or(span))
-            });
+            let ann =
+                crate::typed_holes::lower_bind_ann_or_hole(env, inputs, *ty, *value, span, false);
             let mode = ann.map_or(CheckMode::Synth, |(t, _)| CheckMode::Check(t));
             crate::block_check::note_bind_stmt(env, inputs, sid, targets, *value, span);
             work.push(Step::FinishBindStmt {

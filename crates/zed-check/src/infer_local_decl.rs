@@ -6,7 +6,6 @@
 
 mod prepass;
 
-use zed_diag::DiagDoc;
 use zed_intern::SymId;
 use zed_span::Span;
 use zed_syntax::ast::{Annot, Decl, DeclId, ExprId, Param, TestCase};
@@ -14,7 +13,7 @@ use zed_types::{TypeId, extract_atoms, is_subtype, without_atoms};
 
 use self::prepass::lower_local_callable_sig;
 pub(crate) use self::prepass::prepass_block_local_fns_at_entry;
-use crate::diag::{E_CONTRACT_NOT_BOOL, E_TYPE_MISMATCH, MismatchDiag, type_mismatch_diag};
+use crate::diag::{E_CONTRACT_NOT_BOOL, MismatchDiag, type_mismatch_diag};
 use crate::diag_constraints::push_constrained_diag;
 use crate::env::TypeEnv;
 use crate::failure::{CheckExpectation, check_subtype_with_repairs};
@@ -99,7 +98,7 @@ pub(crate) fn exec_local_decl(
         Decl::Expr(e) => exec_local_discard_expr(*e, work),
         Decl::Push { value: e, .. } => exec_local_push(env, inputs, decl_id, *e, dspan, work),
         Decl::UnitAnnot(annot) => {
-            push_contract_annot_steps(env, inputs, std::slice::from_ref(annot), work);
+            prepass::push_contract_annot_steps(env, inputs, std::slice::from_ref(annot), work);
         }
         Decl::Import { .. } | Decl::IndexedDef { .. } | Decl::Error | Decl::Annotated { .. } => {}
     }
@@ -169,12 +168,7 @@ fn exec_local_bind(
     dspan: Span,
     work: &mut Vec<Step>,
 ) {
-    let ann = ty.map(|tid| {
-        let lowered = lower_type(env, inputs.ast, inputs.resolved, inputs.interner, tid);
-        crate::where_refine::record_bind_refinement(env, tid, dspan);
-        crate::arrow_names::sites::record_bind_shape(env, tid, dspan, value);
-        (lowered, inputs.ast.type_span(tid).unwrap_or(dspan))
-    });
+    let ann = crate::typed_holes::lower_bind_ann_or_hole(env, inputs, ty, value, dspan, true);
     let mode = ann.map_or(CheckMode::Synth, |(t, _)| CheckMode::Check(t));
     work.push(Step::FinishBindStmt {
         targets: targets.to_vec(),
@@ -263,8 +257,14 @@ fn schedule_local_callable(
     inp: LocalCallableInput<'_>,
     work: &mut Vec<Step>,
 ) {
-    let (_, mut param_tys, declared_ret) =
+    let ret_hole_ast = crate::typed_holes::ast_type_hole_id(inputs.ast, inp.ret_ty_ast);
+    let (_, mut param_tys, raw_ret) =
         lower_local_callable_sig(env, inputs, inp.params, inp.ret_ty_ast, inp.decl_span);
+    let declared_ret = if ret_hole_ast.is_some() {
+        None
+    } else {
+        raw_ret
+    };
     let def_id = inputs.resolved.decl_def(inp.decl_id);
     if let Some(d) = def_id {
         if let Some(sig) = env.fn_sigs.get(&d) {
@@ -300,6 +300,7 @@ fn schedule_local_callable(
         params: inp.params.to_vec(),
         param_tys: param_tys.clone(),
         declared_ret,
+        ret_hole_ast,
         body: inp.body,
         this_ty: inp.this_ty,
         decl_span: inp.decl_span,
@@ -349,13 +350,14 @@ fn enter_local_fn_body(
         def_id: spec.def_id,
         param_tys: spec.param_tys,
         declared_ret: spec.declared_ret,
+        ret_hole_ast: spec.ret_hole_ast,
         body: spec.body,
         decl_span: spec.decl_span,
         has_checked_annot,
         mark,
     })));
     crate::infer_decl::spec_decls::push_local_proof_steps(&spec.proofs, work);
-    push_contract_annot_steps(env, inputs, &spec.annots, work);
+    prepass::push_contract_annot_steps(env, inputs, &spec.annots, work);
     crate::arrow_names::sites::set_expected_fn_ret_shape(env, spec.def_id, spec.body);
     work.push(Step::EnterExpr {
         id: spec.body,
@@ -445,6 +447,10 @@ fn finish_inferred_local_fn_ret(
             );
         }
     }
+    if let Some(hole_tid) = spec.ret_hole_ast {
+        let nm = spec.def_id.and_then(|d| env.def_names.get(d).copied());
+        crate::typed_holes::record_type_hole(env, inputs, hole_tid, actual_ret, nm);
+    }
     if let Some(d) = spec.def_id {
         let updated = env.arena.func(spec.param_tys.clone(), actual_ret);
         env.set_def_type(d, updated);
@@ -454,47 +460,6 @@ fn finish_inferred_local_fn_ret(
             if actual_ret != prev_ret {
                 invalidate_overload_cache(env, inputs.resolved, d);
             }
-        }
-    }
-}
-
-fn push_contract_annot_steps(
-    env: &mut TypeEnv,
-    inputs: &CheckInputs<'_>,
-    annots: &[Annot],
-    work: &mut Vec<Step>,
-) {
-    for annot in annots.iter().rev() {
-        let name = inputs.interner.resolve(annot.name).unwrap_or("");
-        if !matches!(name, "checked" | "ensure" | "invariant") {
-            continue;
-        }
-        if matches!(name, "ensure" | "invariant") && annot.args.is_empty() {
-            push_constrained_diag(
-                env,
-                inputs.interner,
-                DiagDoc::error(
-                    E_TYPE_MISMATCH,
-                    annot.span,
-                    format!("`@{name}` requires a boolean predicate argument"),
-                ),
-            );
-            continue;
-        }
-        for (expr_id, span) in annot
-            .args
-            .iter()
-            .rev()
-            .filter_map(|a| a.value.map(|e| (e, a.span)))
-        {
-            work.push(Step::FinishLocalContractPred {
-                annot_name: annot.name,
-                span,
-            });
-            work.push(Step::EnterExpr {
-                id: expr_id,
-                mode: CheckMode::Synth,
-            });
         }
     }
 }

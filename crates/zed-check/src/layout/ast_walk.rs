@@ -134,6 +134,7 @@ fn push_type_node(ty: &Type, q: &mut WalkQueues) {
         | Type::LitFloat { .. }
         | Type::LitBool(_)
         | Type::LitString(_)
+        | Type::Hole
         | Type::Error => {}
     }
 }

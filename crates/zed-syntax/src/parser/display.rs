@@ -228,6 +228,7 @@ impl Parser<'_> {
                     | TokenKind::Atom(_)
                     | TokenKind::WildAtom
                     | TokenKind::Underscore
+                    | TokenKind::Question
                     | TokenKind::Kw(Keyword::True | Keyword::False | Keyword::This)
                     | TokenKind::RParen
                     | TokenKind::RBracket

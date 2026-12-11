@@ -45,6 +45,7 @@ impl<'a> CanonFmt<'a> {
             }
             Expr::Bool(b) => self.push_static(if *b { "true" } else { "false" }),
             Expr::This => self.push_static("this"),
+            Expr::Hole => self.push_char('?'),
             Expr::Atom(s) => {
                 self.push_char('#');
                 self.push_sym(*s);

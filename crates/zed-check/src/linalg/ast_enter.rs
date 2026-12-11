@@ -92,6 +92,7 @@ impl LinalgEvalCtx<'_> {
             | Expr::This
             | Expr::Atom(_)
             | Expr::OpFunc(_)
+            | Expr::Hole
             | Expr::Error => self.vals.push(None),
         }
     }

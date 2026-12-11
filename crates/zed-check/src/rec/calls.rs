@@ -354,6 +354,7 @@ fn push_compound_owned(
         Expr::Rat(_)
         | Expr::Float(_)
         | Expr::OpFunc(_)
+        | Expr::Hole
         | Expr::Error
         | Expr::Display(_)
         | Expr::WithFacet { .. } => {}

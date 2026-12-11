@@ -74,6 +74,7 @@ impl WalkCtx<'_> {
             Type::Atom(_)
             | Type::AnyAtom
             | Type::Infer
+            | Type::Hole
             | Type::LitInt { .. }
             | Type::LitRat { .. }
             | Type::LitFloat { .. }

@@ -333,6 +333,8 @@ pub enum Type {
     AnyAtom,
     /// Inferred wildcard type `_`.
     Infer,
+    /// Typed hole `?` in type position (`syntax.peg:417`, `design/04-01 §1.1`).
+    Hole,
     /// Signed integer literal singleton type (`0`, `-1`).
     LitInt {
         /// True when preceded by `-`.

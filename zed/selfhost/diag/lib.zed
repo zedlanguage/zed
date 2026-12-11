@@ -250,8 +250,8 @@ diag_catalog_self_check() -> int {
   };
   missing = match rule_catalog_lookup(cat, "E_NONEXISTENT_SENTINEL") { #notFound -> true, _ -> false };
   // Emoji are wide (2 cells); combining marks take no cells.
-  ok = cat.rules.len == 383
-    && rule_index_len(cat.index) == 383
+  ok = cat.rules.len == 384
+    && rule_index_len(cat.index) == 384
     && !rule_index_is_empty(cat.index)
     && found
     && missing

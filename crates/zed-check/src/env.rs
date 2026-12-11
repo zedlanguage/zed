@@ -110,6 +110,8 @@ pub struct TypedUnit {
     pub effects: EffectTable,
     /// Four-form block classifications (`design/03-02 §2.1`).
     pub blocks: BlockTable,
+    /// Structured typed `?` hole records (`design/04-01 §1.1`, `R9-04c`).
+    pub typed_holes: Vec<crate::typed_holes::TypedHoleRecord>,
     /// Structured diagnostics and verified repair options.
     pub diags: DiagBag,
 }
@@ -257,6 +259,7 @@ pub struct TypeEnv {
     pub(crate) def_names: DenseMap<DefId, SymId>,
     pub(crate) narrowed_stack: Vec<DefId>,
     pub(crate) refined_local_stack: Vec<(SymId, DefId)>,
+    pub(crate) holes: crate::typed_holes::HoleEnvState,
     /// `O(1)` lookup for division-by-zero origin spans (feeds verified repairs).
     pub div_origins: FastHashMap<u32, DivZeroOrigin>,
     /// Pre-interned `#divByZero` symbol.
@@ -372,6 +375,7 @@ impl TypeEnv {
             def_names: DenseMap::new(),
             narrowed_stack: Vec::new(),
             refined_local_stack: Vec::new(),
+            holes: crate::typed_holes::HoleEnvState::default(),
             div_origins: FastHashMap::default(),
             div_by_zero_sym: b.atoms[0].0,
             div_by_zero_ty: b.atoms[0].1,
@@ -405,8 +409,11 @@ impl TypeEnv {
         let prev = self.scope_syms.insert(sym, def);
         self.tx.record(UndoEntry::ScopeSym { sym, prev });
         let is_ref = |&ty| is_refined_domain_type(&self.arena, ty);
-        if self.tx.is_active() && self.def_types.get(def).is_some_and(is_ref) {
-            self.refined_local_stack.push((sym, def));
+        if self.tx.is_active() {
+            self.holes.local_scope_stack.push((sym, def));
+            if self.def_types.get(def).is_some_and(is_ref) {
+                self.refined_local_stack.push((sym, def));
+            }
         }
     }
 
@@ -477,6 +484,7 @@ impl TypeEnv {
             linalg_ad,
             effects: self.effects,
             blocks: self.blocks,
+            typed_holes: self.holes.records,
             diags,
         }
     }

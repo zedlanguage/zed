@@ -58,6 +58,7 @@ impl Parser<'_> {
                     TokenKind::Ident(_)
                     | TokenKind::Underscore
                     | TokenKind::WildAtom
+                    | TokenKind::Question
                     | TokenKind::Atom(_)
                     | TokenKind::Kw(Keyword::True | Keyword::False)
                     | TokenKind::IntLit

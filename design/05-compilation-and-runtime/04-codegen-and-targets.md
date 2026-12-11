@@ -233,10 +233,10 @@ Every backend (`cranelift`, `pure-zed` x86-64/AArch64, `wami`, `mlir-llvm`, `gpu
   - `v3` (SSE2, SSE4.1, SSE4.2, POPCNT, LZCNT, BMI1, BMI2, AVX, AVX2, FMA; 256-bit),
   - `v3+` (Lemire extended v3: `v3` + SSSE3, PCLMULQDQ, AES-NI — excluding `SHA`, which is probed independently; 256-bit),
   - `crypto` (`v3` + AES-NI, SHA, PCLMULQDQ; 256-bit),
-  - `v4` (`v3` + AVX-512F, AES-NI, SHA, PCLMULQDQ; 512-bit),
+  - `v4` (`v3` + AVX-512F, AES-NI, PCLMULQDQ — excluding `SHA`, which is probed independently and included in `crypto`; 512-bit),
   - `v4+` (Lemire extended v4: `v3+` + AVX-512 `{F, BW, CD, DQ, VL, VBMI, VBMI2, BITALG, VPOPCNTDQ, VNNI, IFMA}`, GFNI, VAES, VPCLMULQDQ — excluding `SHA`, which is probed independently so Ice Lake / Zen 4 / Sapphire Rapids machines without or with `SHA` never lose `v4+` vector acceleration; 512-bit).
   - Dispatched strictly by **ISA feature bits** (never CPU vendor strings); `--cpu-tiers multi` expands to `baseline,v3,v4`.
-- **ARM / AArch64:** ARMv7 `softfp` (no FPU, integer/CORDIC fallback) + `vfpv4-neon` (hardware FPU + NEON); AArch64 `baseline` (ASIMD/NEON) + `crypto` (CRC32, AES, SHA2, PMULL, DOTPROD, FP16; `--cpu-tiers multi` expands to `baseline,crypto`; future `sve2` is tracked separately).
+- **ARM / AArch64:** ARMv7 `softfp` (no FPU, integer/CORDIC fallback) + `vfpv4-neon` (hardware FPU + NEON); AArch64 `baseline` (ASIMD/NEON) + `crypto` (CRC32, AES, SHA2, PMULL, DOTPROD, FP16; 128-bit) + `sve2` (`crypto` + ARMv9 `ARM_SVE2`, 256-bit nominal EVL predication; `--cpu-tiers multi` expands to `baseline,crypto`).
 - **WebAssembly (`wasm32`):** `baseline` (64-bit scalar) + `simd128` (`--cpu-tiers multi` expands to `baseline,simd128`).
 - **RISC-V (`riscv64`):** `rv64imac` (no FPU) + `rv64gc_zbb_zkt` (hardware F/D FPU + bitmanip + constant-time `Zkt`; `--cpu-tiers multi` expands to `rv64imac,rv64gc_zbb_zkt`).
 

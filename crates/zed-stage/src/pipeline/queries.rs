@@ -229,6 +229,47 @@ pub(super) fn publish(
     }
 }
 
+/// Finalizes uniform four-form branch rules and shapes on a DAG-split `Expr::If` join node.
+pub(crate) fn finalize_staged_if_join_blocks(
+    env: &mut zed_check::TypeEnv,
+    inputs: &zed_check::CheckInputs<'_>,
+    info: &crate::dag_build::IfJoinInfo,
+    joined: zed_types::TypeId,
+    pruned_if_arms: &zed_hash::FastHashMap<ExprId, bool>,
+) {
+    env.set_expr_type(info.if_expr, joined);
+    for &blk in &info.wrapper_blocks {
+        env.set_expr_type(blk, joined);
+    }
+    let Some(zed_syntax::ast::Expr::If {
+        then_branch,
+        else_branch,
+        ..
+    }) = inputs.ast.expr(info.if_expr)
+    else {
+        return;
+    };
+    let pruned = pruned_if_arms.get(&info.if_expr).copied();
+    zed_check::block_check::finalize_staged_if_uniform(
+        env,
+        inputs,
+        info.if_expr,
+        *then_branch,
+        *else_branch,
+        &info.wrapper_blocks,
+        pruned,
+    );
+    zed_check::arrow_names::propagate_staged_if_shape(
+        env,
+        inputs,
+        info.if_expr,
+        *then_branch,
+        *else_branch,
+        &info.wrapper_blocks,
+        pruned,
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use zed_span::FileId;

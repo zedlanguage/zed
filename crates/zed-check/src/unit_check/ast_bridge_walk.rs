@@ -142,6 +142,7 @@ pub(super) fn push_type_children(ty: &Type, q: &mut AstWorkQueues) {
         | Type::LitFloat { .. }
         | Type::LitBool(_)
         | Type::LitString(_)
+        | Type::Hole
         | Type::Error => {}
     }
 }
@@ -216,6 +217,7 @@ pub(super) fn push_expr_children(expr: &Expr, ast: &AstArena, q: &mut AstWorkQue
         | Expr::This
         | Expr::Atom(_)
         | Expr::OpFunc(_)
+        | Expr::Hole
         | Expr::Error => {}
     }
 }

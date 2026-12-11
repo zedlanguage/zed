@@ -242,6 +242,7 @@ fn t1_middle_end_vector_par_passes_both_syntax_modes_and_4way_parity() -> TestRe
 
         let vp_stats = VectorParStats {
             vectorized_loops: rep.vectorized_loops,
+            tier_vector_plans: rep.tier_vector_plans,
             intrinsic_vec_rewrites: rep.intrinsic_vec_rewrites,
             bilinear_lowerings: rep.bilinear_lowerings,
             par_fork_chunks: rep.par_fork_chunks,

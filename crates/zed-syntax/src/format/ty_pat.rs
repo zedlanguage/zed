@@ -75,6 +75,7 @@ impl Fmt<'_> {
             }
             Type::AnyAtom => self.push_str("#_"),
             Type::Infer => self.push_char('_'),
+            Type::Hole => self.push_char('?'),
             Type::LitInt { neg, text }
             | Type::LitRat { neg, text }
             | Type::LitFloat { neg, text } => self.push_signed_lit(*neg, *text),

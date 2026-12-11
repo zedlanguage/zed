@@ -155,6 +155,7 @@ pub(crate) fn hash_step_type(
         }
         Type::AnyAtom => h.write_tag(0x74),
         Type::Infer => h.write_tag(0x75),
+        Type::Hole => h.write_tag(0xF2),
         Type::LitInt { neg, text } => hash_signed_lit(0x76, *neg, *text, interner, h),
         Type::LitRat { neg, text } => hash_signed_lit(0x77, *neg, *text, interner, h),
         Type::LitFloat { neg, text } => hash_signed_lit(0x78, *neg, *text, interner, h),

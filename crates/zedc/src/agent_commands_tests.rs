@@ -111,6 +111,8 @@ fn agent_cli_subcommands_cover_plain_json_and_error_paths() -> Result<()> {
         no_writes: false,
         by_hash: None,
         duplicates: false,
+        holes: false,
+        dot_assign: false,
         json: false,
     }))?;
     assert!(refs_out.contains("expr_ref"));
@@ -125,6 +127,8 @@ fn agent_cli_subcommands_cover_plain_json_and_error_paths() -> Result<()> {
         no_writes: false,
         by_hash: None,
         duplicates: false,
+        holes: false,
+        dot_assign: false,
         json: true,
     }))?;
     assert!(calls_out.contains("incoming_call"));
@@ -140,6 +144,8 @@ fn agent_cli_subcommands_cover_plain_json_and_error_paths() -> Result<()> {
             no_writes: false,
             by_hash: None,
             duplicates: false,
+            holes: false,
+            dot_assign: false,
             json: false,
         }))
         .is_ok()
@@ -160,9 +166,97 @@ fn agent_cli_subcommands_cover_plain_json_and_error_paths() -> Result<()> {
         no_writes: false,
         by_hash: None,
         duplicates: false,
+        holes: false,
+        dot_assign: false,
         json: true,
     }))?;
     assert!(handle_out.contains("\"mode\":\"handle\""));
+    let holes_json = execute(Command::Query(QueryArgs {
+        file: file.clone(),
+        refs: None,
+        calls: None,
+        uses_port: None,
+        handle: None,
+        type_sig: None,
+        pure_only: false,
+        no_writes: false,
+        by_hash: None,
+        duplicates: false,
+        holes: true,
+        dot_assign: false,
+        json: true,
+    }))?;
+    assert!(holes_json.contains("\"holes\":[]"));
+    let holes_dot = execute(Command::Query(QueryArgs {
+        file: file.clone(),
+        refs: None,
+        calls: None,
+        uses_port: None,
+        handle: None,
+        type_sig: None,
+        pure_only: false,
+        no_writes: false,
+        by_hash: None,
+        duplicates: false,
+        holes: true,
+        dot_assign: true,
+        json: false,
+    }))?;
+    assert!(holes_dot.contains("holes: 0"));
+    assert!(
+        execute(Command::Query(QueryArgs {
+            file: file.clone(),
+            refs: None,
+            calls: None,
+            uses_port: None,
+            handle: None,
+            type_sig: Some("int -> int".to_owned()),
+            pure_only: true,
+            no_writes: true,
+            by_hash: None,
+            duplicates: false,
+            holes: false,
+            dot_assign: false,
+            json: true,
+        }))
+        .is_ok()
+    );
+    assert!(
+        execute(Command::Query(QueryArgs {
+            file: file.clone(),
+            refs: None,
+            calls: None,
+            uses_port: None,
+            handle: None,
+            type_sig: None,
+            pure_only: false,
+            no_writes: false,
+            by_hash: Some("0000".to_owned()),
+            duplicates: false,
+            holes: false,
+            dot_assign: false,
+            json: true,
+        }))
+        .is_ok()
+    );
+    assert!(
+        execute(Command::Query(QueryArgs {
+            file: file.clone(),
+            refs: None,
+            calls: None,
+            uses_port: None,
+            handle: None,
+            type_sig: None,
+            pure_only: false,
+            no_writes: false,
+            by_hash: None,
+            duplicates: true,
+            holes: false,
+            dot_assign: false,
+            json: true,
+        }))
+        .is_ok()
+    );
     assert!(
         execute(Command::Query(QueryArgs {
             file: file.clone(),
@@ -175,6 +269,8 @@ fn agent_cli_subcommands_cover_plain_json_and_error_paths() -> Result<()> {
             no_writes: false,
             by_hash: None,
             duplicates: false,
+            holes: false,
+            dot_assign: false,
             json: false,
         }))
         .is_err()
@@ -464,6 +560,8 @@ fn agent_cli_subcommands_cover_plain_json_and_error_paths() -> Result<()> {
             no_writes: false,
             by_hash: None,
             duplicates: false,
+            holes: false,
+            dot_assign: false,
             json: false,
         }))
         .is_err()
@@ -480,6 +578,8 @@ fn agent_cli_subcommands_cover_plain_json_and_error_paths() -> Result<()> {
             no_writes: false,
             by_hash: None,
             duplicates: false,
+            holes: false,
+            dot_assign: false,
             json: false,
         }))
         .is_err()

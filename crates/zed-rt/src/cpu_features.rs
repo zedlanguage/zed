@@ -98,6 +98,8 @@ pub mod cpu_feat {
     pub const VAES: u64 = 1 << 37;
     /// x86-64 VPCLMULQDQ.
     pub const VPCLMULQDQ: u64 = 1 << 38;
+    /// ARMv9 Scalable Vector Extension 2 (`SVE2`, 256-bit nominal EVL).
+    pub const ARM_SVE2: u64 = 1 << 39;
 
     /// Composite mask for x86-64-v2+ (SSE2..SSE4.2 + POPCNT + PCLMULQDQ + AES).
     pub const X86_V2_PLUS: u64 = SSE2 | SSSE3 | SSE41 | SSE42 | POPCNT | PCLMULQDQ | AES;
@@ -105,8 +107,8 @@ pub mod cpu_feat {
     pub const X86_V3: u64 = SSE2 | SSE41 | SSE42 | POPCNT | LZCNT | BMI1 | BMI2 | AVX | AVX2 | FMA;
     /// Composite mask for x86-64-v3+ (v3 + SSSE3 + PCLMULQDQ + AES, without SHA-NI).
     pub const X86_V3_PLUS: u64 = X86_V3 | SSSE3 | PCLMULQDQ | AES;
-    /// Composite mask for x86-64-v4.
-    pub const X86_V4: u64 = X86_V3 | AVX512F | AES | SHA | PCLMULQDQ;
+    /// Composite mask for x86-64-v4 (v3 + AVX-512F + AES-NI + PCLMULQDQ, without SHA-NI).
+    pub const X86_V4: u64 = X86_V3 | AVX512F | AES | PCLMULQDQ;
     /// Composite mask for x86-64-v4+ (Ice Lake / Zen 4 / Zen 5).
     pub const X86_V4_PLUS: u64 = X86_V3_PLUS
         | AVX512F
@@ -127,6 +129,8 @@ pub mod cpu_feat {
     pub const X86_CRYPTO: u64 = X86_V3 | AES | SHA | PCLMULQDQ;
     /// Composite mask for AArch64 crypto tier.
     pub const AARCH64_CRYPTO: u64 = NEON | ARM_CRC32 | ARM_AES | ARM_SHA2 | ARM_PMULL | ARM_DOTPROD;
+    /// Composite mask for AArch64 SVE2 tier (AArch64 crypto + ARMv9 SVE2).
+    pub const AARCH64_SVE2: u64 = AARCH64_CRYPTO | ARM_SVE2;
 }
 
 static HOST_CPU_FEATURES: AtomicU64 = AtomicU64::new(0);
@@ -266,6 +270,10 @@ fn detect_aarch64_features() -> u64 {
         (
             std::arch::is_aarch64_feature_detected!("dit"),
             cpu_feat::DIT_DOIT,
+        ),
+        (
+            std::arch::is_aarch64_feature_detected!("sve2"),
+            cpu_feat::ARM_SVE2,
         ),
     ])
 }

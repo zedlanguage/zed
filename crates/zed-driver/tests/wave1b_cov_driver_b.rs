@@ -183,6 +183,7 @@ fn integration_diamond_pins_manifest_caps_reactive_and_vector_par() {
         Span::synthetic(),
         VectorParStats {
             vectorized_loops: vp.stats.vectorized_loops.max(1),
+            tier_vector_plans: vp.stats.tier_vector_plans,
             intrinsic_vec_rewrites: vp.stats.intrinsic_vec_rewrites,
             bilinear_lowerings: vp.stats.bilinear_lowerings,
             par_fork_chunks: vp.stats.par_fork_chunks,

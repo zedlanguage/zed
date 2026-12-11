@@ -1509,6 +1509,7 @@ fn vector_par_helpers_and_pass_cover_cryptosafe_bilinear_tiers_dag_and_promote()
     assert_eq!(meta.wavefront_schedule_ids, vec![7]);
     let all_nz = VectorParStats {
         vectorized_loops: 2,
+        tier_vector_plans: 2,
         intrinsic_vec_rewrites: 1,
         bilinear_lowerings: 3,
         par_fork_chunks: 4,

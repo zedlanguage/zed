@@ -186,16 +186,20 @@ local blob_part9_c4() -> Utf8String = "W_OBLIGATION_WAIVER\tUnchecked `@assume` 
   ++ "trict IEEE float without opt-in\tE\tStrict IEEE 754 floating-point arithmetic is non-associative a"
   ++ "nd forbids silent real-field algebraic rewrites.\tdesign/04-type-system-and-verification/05-numeri"
   ++ "cs-and-approx.md \u{00a7}3.2\tsimplify(((x: f64) -> (x + 1.0) - 1.0)::zir)\tUse exact `rat` / `int"
-  ++ "` or explicitly opt into `@approx` error-bounded simplification.\tP\nE_USER_GRAMMAR_INVALID\tInval"
-  ++ "id or non-bijective user `grammar` declaration\tE\tA struct `grammar` failed static PEG well-forme"
-  ++ "dness, emission-disjointness, or round-trip bijectivity checks.\tdesign/02-lexical-and-syntax/02-g"
-  ++ "rammar-and-surface.md \u{00a7}1\tstruct Bad grammar { a: int b: int }\tSeparate adjacent fields wi"
-  ++ "th unambiguous literal delimiters so `parse(v.serialize) == v`.\tL\n";
+  ++ "` or explicitly opt into `@approx` error-bounded simplification.\tP\nE_TYPED_HOLE\tUnfilled type"
+  ++ "d expression or type-annotation hole `?`\tE\tA typed hole `?` reports its expected type and sub"
+  ++ "type-filtered in-scope candidate repairs while failing compilation closed.\tdesign/04-type-syste"
+  ++ "m-and-verification/07-diagnostics-and-repairs.md \u{00a7}1.1\tf(x: int) -> int = ?;\tReplace `?"
+  ++ "` with a type-checked expression or `zedc query --holes --json` repair candidate.\tL\nE_USER_GRA"
+  ++ "MMAR_INVALID\tInvalid or non-bijective user `grammar` declaration\tE\tA struct `grammar` failed"
+  ++ " static PEG well-formedness, emission-disjointness, or round-trip bijectivity checks.\tdesign/02"
+  ++ "-lexical-and-syntax/02-grammar-and-surface.md \u{00a7}1\tstruct Bad grammar { a: int b: int }\tS"
+  ++ "eparate adjacent fields with unambiguous literal delimiters so `parse(v.serialize) == v`.\tL\n";
 
-/// Returns all 40 offline `RuleExplain` entries in catalog part 9.
+/// Returns all 41 offline `RuleExplain` entries in catalog part 9.
 ///
 /// ## Returns
-/// 40-element array of `RuleExplain` records.
+/// 41-element array of `RuleExplain` records.
 rules_part9() -> [RuleExplain] = decode_rule_blob(
   blob_part9_c1() ++ blob_part9_c2() ++ blob_part9_c3() ++ blob_part9_c4(),
 );

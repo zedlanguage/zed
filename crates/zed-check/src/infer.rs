@@ -322,6 +322,7 @@ fn enter_expr(
         Expr::Bool(b) => env.arena.bool_lit(*b),
         Expr::Atom(sym) => env.arena.atom(*sym),
         Expr::This => fn_ctx.this_ty.unwrap_or(env.arena.any),
+        Expr::Hole => crate::typed_holes::check_expr_hole(env, inputs, mode, span),
         Expr::Unary {
             op: zed_syntax::ast::UnaryOp::Neg,
             operand,

@@ -122,6 +122,8 @@ pub mod theories;
 pub mod theories_wire;
 pub mod tx;
 pub mod ty_lower;
+/// Bidirectional typed `?` hole analysis and verified repair generation (`R9-04c`).
+pub mod typed_holes;
 pub mod ufcs;
 mod ufcs_buckets;
 mod ufcs_coherence;
@@ -280,6 +282,9 @@ pub use tensor::{
     check_tensor_inv, check_tensor_matmul, check_tensor_neg, check_tensor_norm,
     check_tensor_scalar_scale, check_tensor_solve, lower_shape_dim_expr, lower_shape_dims,
     lower_sized_array_type, shape_error_to_diag, shape_to_morphism_type_id,
+};
+pub use typed_holes::{
+    E_TYPED_HOLE, HoleCandidate, MAX_HOLE_CANDIDATES, TypedHoleKind, TypedHoleRecord,
 };
 pub use where_refine::{
     E_INTERFACE_CONTRACT_VIOLATION, E_WHERE_ALWAYS_FAILING, E_WHERE_FORWARD_REF,

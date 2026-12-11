@@ -469,7 +469,7 @@ fn test_02_all_383_rules_catalog_parity_case_insensitive_repair_hint_and_json() 
     let probe = CompiledProbe::build(&ws.0, "probe_cat.zed", CATALOG_PROBE_ZED)?;
 
     let rust_rules = all_rules();
-    assert_eq!(rust_rules.len(), 383, "expected 383 Rust catalog rules");
+    assert_eq!(rust_rules.len(), 384, "expected 384 Rust catalog rules");
 
     // Verify strict ASCII ordering and uniqueness across Rust & Zed.
     let mut seen = BTreeSet::new();
@@ -498,12 +498,12 @@ fn test_02_all_383_rules_catalog_parity_case_insensitive_repair_hint_and_json() 
 
     let count_w = probe.call_owned("p_cat_count", &mut ctx, &[&cat])?;
     let count_val = count_w.as_int().ok_or("non-int p_cat_count")?;
-    assert_eq!(count_val, 383);
+    assert_eq!(count_val, 384);
     ctx.heap.release(count_w).map_err(|e| format!("{e:?}"))?;
 
     let meta_w = probe.call_owned("p_cat_index_meta", &mut ctx, &[&cat])?;
     let meta_v = word_to_kernel(&ctx, meta_w.as_ref(&ctx.heap)?)?;
-    assert_eq!(meta_v, Value::Str("383|0".to_owned()));
+    assert_eq!(meta_v, Value::Str("384|0".to_owned()));
     ctx.heap.release(meta_w).map_err(|e| format!("{e:?}"))?;
 
     let call_with_cat =
@@ -845,7 +845,7 @@ main() -> int {
   ridx_ok = rule_index_len(ridx) == 3
     && (match rule_index_get(ridx, " w_b ") { #notFound -> false, v -> v == 1 })
     && (match rule_index_get(ridx, "E_NONEXISTENT_SENTINEL") { #notFound -> true, _ -> false });
-  if cat.rules.len == 383 && idx_ok && hit_ok && miss_ok && ridx_ok then 42 else 0
+  if cat.rules.len == 384 && idx_ok && hit_ok && miss_ok && ridx_ok then 42 else 0
 }
 "#;
     assert_4way_elf_under_1mb("delta_sync_catalog_4way", &ws.0, catalog_4way_src, "int:42")?;

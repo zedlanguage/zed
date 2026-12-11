@@ -216,6 +216,7 @@ fn push_expr_children_for_queries(expr: &Expr, stack: &mut Vec<QueryWalkFrame>) 
         | Expr::If { .. }
         | Expr::Match { .. }
         | Expr::Block { .. }
+        | Expr::Hole
         | Expr::Error => {}
         Expr::InfixCall { lhs, rhs, .. }
         | Expr::Index {

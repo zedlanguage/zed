@@ -28,17 +28,15 @@ impl Parser<'_> {
                 self.bump();
                 self.parse_string_lit(tok.span)
             }
-            TokenKind::Kw(Keyword::True) => {
+            TokenKind::Kw(Keyword::True | Keyword::False | Keyword::This) | TokenKind::Question => {
                 self.bump();
-                self.arena.alloc_expr(Expr::Bool(true), tok.span)
-            }
-            TokenKind::Kw(Keyword::False) => {
-                self.bump();
-                self.arena.alloc_expr(Expr::Bool(false), tok.span)
-            }
-            TokenKind::Kw(Keyword::This) => {
-                self.bump();
-                self.arena.alloc_expr(Expr::This, tok.span)
+                let node = match tok.kind {
+                    TokenKind::Kw(Keyword::True) => Expr::Bool(true),
+                    TokenKind::Kw(Keyword::False) => Expr::Bool(false),
+                    TokenKind::Kw(Keyword::This) => Expr::This,
+                    _ => Expr::Hole,
+                };
+                self.arena.alloc_expr(node, tok.span)
             }
             TokenKind::Atom(sym) => {
                 self.bump();

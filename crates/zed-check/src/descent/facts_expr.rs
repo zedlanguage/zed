@@ -316,7 +316,12 @@ impl BodyWalker<'_> {
             Expr::Atom(_) | Expr::InfixCall { .. } | Expr::Loop { .. } | Expr::For { .. } => {}
             Expr::This | Expr::Else { .. } | Expr::StringInterp { .. } | Expr::Field { .. } => {}
             Expr::Remap(r) => r.for_each_child_expr_rev(|c| push_non_tail(c, stack)),
-            Expr::Rat(_) | Expr::Float(_) | Expr::OpFunc(_) | Expr::Error | Expr::Display(_) => {}
+            Expr::Rat(_)
+            | Expr::Float(_)
+            | Expr::OpFunc(_)
+            | Expr::Hole
+            | Expr::Error
+            | Expr::Display(_) => {}
         }
     }
 

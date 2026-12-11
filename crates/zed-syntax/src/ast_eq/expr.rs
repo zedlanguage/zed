@@ -58,7 +58,7 @@ impl EqCtx<'_> {
             | (Some(Expr::Atom(x)), Some(Expr::Atom(y))) => self.sym_eq(*x, *y),
             (Some(Expr::Bool(x)), Some(Expr::Bool(y))) => x == y,
             (Some(Expr::OpFunc(x)), Some(Expr::OpFunc(y))) => x == y,
-            (Some(Expr::This), Some(Expr::This)) => true,
+            (Some(Expr::This), Some(Expr::This)) | (Some(Expr::Hole), Some(Expr::Hole)) => true,
             (
                 Some(Expr::StringInterp { parts: p1, .. }),
                 Some(Expr::StringInterp { parts: p2, .. }),

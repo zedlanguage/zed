@@ -110,6 +110,7 @@ impl CpuTierSpec {
             (TargetArch::X86_64, "v4") => mk(cpu_feat::X86_V4, 512),
             (TargetArch::X86_64, "v4+") => mk(cpu_feat::X86_V4_PLUS, 512),
             (TargetArch::Aarch64, "crypto") => mk(cpu_feat::AARCH64_CRYPTO, 128),
+            (TargetArch::Aarch64, "sve2") => mk(cpu_feat::AARCH64_SVE2, 256),
             (TargetArch::ArmSoftfp, "softfp") => Ok(Self::baseline(arch)),
             (TargetArch::ArmSoftfp, "vfpv4-neon") => mk(cpu_feat::ARM_VFPV4_NEON, 128),
             (TargetArch::Wasm32, "simd128") => mk(cpu_feat::WASM_SIMD128, 128),
@@ -157,7 +158,14 @@ impl CpuTierSpec {
                     128
                 }
             }
-            TargetArch::Aarch64 | TargetArch::Wasm32 => 128,
+            TargetArch::Aarch64 => {
+                if (mask & cpu_feat::ARM_SVE2) != 0 {
+                    256
+                } else {
+                    128
+                }
+            }
+            TargetArch::Wasm32 => 128,
             TargetArch::ArmSoftfp => {
                 if (mask & cpu_feat::ARM_VFPV4_NEON) != 0 {
                     128

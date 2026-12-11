@@ -362,6 +362,7 @@ fn step_expr_origin(
         | Expr::ParBool { .. }
         | Expr::ReadFacet { .. }
         | Expr::OpFunc(_)
+        | Expr::Hole
         | Expr::Error => CallableOrigin::KnownPure,
     }
 }

@@ -242,6 +242,7 @@ fn is_anchor_token(kind: TokenKind) -> bool {
         TokenKind::Ident(_)
             | TokenKind::Kw(_)
             | TokenKind::Underscore
+            | TokenKind::Question
             | TokenKind::Atom(_)
             | TokenKind::WildAtom
             | TokenKind::Annot(_)

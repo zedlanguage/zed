@@ -199,6 +199,15 @@ pub(super) fn plan_tier_vectors(
         vec![plan_tier_vectorization(module, &tier, cert, elem, is_cryptosafe).map_err(rt_err)?]
     };
 
+    let (vectorized_loops, intrinsic_vec_rewrites) = summarize_tier_plans(module, &plans);
+    Ok(TierVectorSummary {
+        plans,
+        vectorized_loops,
+        intrinsic_vec_rewrites,
+    })
+}
+
+pub(super) fn summarize_tier_plans(module: &ZirModule, plans: &[TierVectorPlan]) -> (usize, usize) {
     let primary_vec = plans.first().map_or(0, |p| {
         p.loop_plan
             .as_ref()
@@ -211,7 +220,7 @@ pub(super) fn plan_tier_vectors(
         .filter(|(_, n)| matches!(n.kind, NodeKind::Prim(PrimOp::TargetHasIntrinsic(_))))
         .count();
     let mut intr_rewrites = 0usize;
-    for plan in &plans {
+    for plan in plans {
         let mut active_bits = 0u64;
         for &id in &plan.active_intrinsics {
             active_bits |= 1u64 << id.to_u16();
@@ -231,11 +240,7 @@ pub(super) fn plan_tier_vectors(
         }
     }
     intr_rewrites += target_queries.saturating_mul(plans.len());
-    Ok(TierVectorSummary {
-        plans,
-        vectorized_loops: primary_vec,
-        intrinsic_vec_rewrites: intr_rewrites,
-    })
+    (primary_vec, intr_rewrites)
 }
 
 pub(super) fn plan_par_forks_and_dag(

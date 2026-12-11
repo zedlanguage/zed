@@ -10,7 +10,7 @@ use zed_intern::{Interner, SymId};
 use zed_resolve::{DefId, ResolvedUnit};
 use zed_span::Span;
 use zed_syntax::ast::{Annot, AstArena, BindTarget, Decl, DeclId, ExprId, Param, TestCase};
-use zed_types::{TypeId, extract_atoms, without_atoms};
+use zed_types::TypeId;
 
 use crate::block_check::CheckConfig;
 use crate::env::{FnSig, ParamSig, TypeEnv, TypedUnit};
@@ -81,6 +81,7 @@ pub fn check_unit_with_config(
         );
     }
     crate::rec::check_ordered_decl_sccs(&mut env, &inputs, top_decls);
+    crate::typed_holes::finalize_unrecorded_type_holes(&mut env, &inputs, top_decls);
     crate::run_unit_post_checks(&mut env, &inputs, top_decls, fuel_exhaust_sym);
     crate::ports_consume::check_unit_ports(&mut env, ast, top_decls, resolved, interner);
     crate::effects::infer_unit_effects(&mut env, ast, top_decls, resolved, interner);
@@ -335,13 +336,13 @@ fn check_callable_body(env: &mut TypeEnv, inputs: &CheckInputs<'_>, decl: Callab
     let fn_mark = env.begin_tx();
     bind_callable_params(env, inputs, &decl, sig.as_ref());
 
-    let declared_ret = decl.ret_ty_ast.map(|tid| {
-        let t = match &sig {
-            Some(s) => s.ret_ty,
-            None => lower_type(env, inputs.ast, inputs.resolved, inputs.interner, tid),
-        };
-        (t, inputs.ast.type_span(tid).unwrap_or(decl.span))
-    });
+    let (ret_hole_ast, declared_ret) = crate::typed_holes::resolve_callable_ret_ann(
+        env,
+        inputs,
+        decl.ret_ty_ast,
+        sig.as_ref().map(|s| s.ret_ty),
+        decl.span,
+    );
     let fn_ctx = FnContext {
         ret_ty: declared_ret.map(|(t, _)| t),
         ret_span: declared_ret.map(|(_, s)| s),
@@ -350,7 +351,12 @@ fn check_callable_body(env: &mut TypeEnv, inputs: &CheckInputs<'_>, decl: Callab
     let mode = declared_ret.map_or(CheckMode::Synth, |(t, _)| CheckMode::Check(t));
     crate::arrow_names::sites::set_expected_fn_ret_shape(env, def_id, decl.body);
     let prev_fn = std::mem::replace(&mut env.active_fn_def, def_id);
+    let prev_name = std::mem::replace(
+        &mut env.holes.active_decl_name,
+        sig.as_ref().map(|s| s.name),
+    );
     let body_ty = check_expr_iter(env, inputs, decl.body, mode, fn_ctx);
+    env.holes.active_decl_name = prev_name;
     env.active_fn_def = prev_fn;
 
     let (body_span, exp_ret, ret_span) = (
@@ -392,9 +398,22 @@ fn check_callable_body(env: &mut TypeEnv, inputs: &CheckInputs<'_>, decl: Callab
         }
         crate::arrow_names::sites::record_inferred_fn_ret_shape(env, inputs, def_id, decl.body);
     }
+    if let Some(hole_tid) = ret_hole_ast {
+        let nm = sig.as_ref().map(|s| s.name);
+        crate::typed_holes::record_type_hole(env, inputs, hole_tid, body_ty, nm);
+    }
 
     crate::order::record_callable_return_order(env, inputs, def_id, decl.body);
-    check_callable_contracts(env, inputs, &decl, fn_ctx, body_ty, declared_ret.is_some());
+    spec_decls::check_callable_contracts(
+        env,
+        inputs,
+        decl.annots,
+        decl.body,
+        decl.span,
+        fn_ctx,
+        body_ty,
+        declared_ret.is_some(),
+    );
     for &proof_expr in inputs.ast.decl_proofs(decl.decl_id) {
         let _ = check_expr_iter(env, inputs, proof_expr, CheckMode::Synth, fn_ctx);
     }
@@ -402,35 +421,6 @@ fn check_callable_body(env: &mut TypeEnv, inputs: &CheckInputs<'_>, decl: Callab
     for tc in decl.tests {
         for expr in [tc.input, tc.expected] {
             let _ = check_expr_iter(env, inputs, expr, CheckMode::Synth, FnContext::default());
-        }
-    }
-}
-
-fn check_callable_contracts(
-    env: &mut TypeEnv,
-    inputs: &CheckInputs<'_>,
-    decl: &CallableDecl<'_>,
-    fn_ctx: FnContext,
-    body_ty: TypeId,
-    has_declared_ret: bool,
-) {
-    for annot in decl.annots {
-        spec_decls::check_contract_annot(env, inputs, annot, fn_ctx);
-        if inputs.interner.resolve(annot.name) == Some("checked") {
-            let escaped = extract_atoms(&mut env.arena, body_ty);
-            if escaped != env.arena.never && !has_declared_ret {
-                let expected = without_atoms(&mut env.arena, body_ty);
-                let exp = CheckExpectation {
-                    expected,
-                    expr_id: Some(decl.body),
-                    span: inputs.ast.expr_span(decl.body).unwrap_or(decl.span),
-                    annot_span: None,
-                    context: "`@checked` function has unhandled failure",
-                    is_return: true,
-                };
-                let _ =
-                    check_subtype_with_repairs(env, inputs.interner, inputs.source, body_ty, exp);
-            }
         }
     }
 }
@@ -444,10 +434,8 @@ fn check_top_bind(
     value: ExprId,
     span: Span,
 ) {
-    let ann = ty_ast.map(|tid| {
-        let t = lower_type(env, inputs.ast, inputs.resolved, inputs.interner, tid);
-        (t, inputs.ast.type_span(tid).unwrap_or(span))
-    });
+    let (hole_ty, ann, bind_name) =
+        crate::typed_holes::resolve_top_bind_ann(env, inputs, targets, ty_ast, span);
     // A user facet declaration is a compile-time value whose form
     // `facet_wire::check_user_facets` checks; its value is never typed or run.
     if let (Some(tid), Some((t, _))) = (ty_ast, ann)
@@ -463,8 +451,12 @@ fn check_top_bind(
         env.arrow_shapes.set_expected_expr_shape(value, sh.clone());
     }
     let mode = ann.map_or(CheckMode::Synth, |(t, _)| CheckMode::Check(t));
+    let prev_name = std::mem::replace(&mut env.holes.active_decl_name, bind_name);
     let mut val_ty = check_expr_iter(env, inputs, value, mode, FnContext::default());
-    if let Some((exp, ann_span)) = ann {
+    env.holes.active_decl_name = prev_name;
+    if let Some(hole_tid) = hole_ty {
+        crate::typed_holes::record_type_hole(env, inputs, hole_tid, val_ty, bind_name);
+    } else if let Some((exp, ann_span)) = ann {
         let vspan = inputs.ast.expr_span(value).unwrap_or(span);
         let exp_ctx = CheckExpectation {
             expected: exp,

@@ -484,6 +484,8 @@ pub enum Expr {
     Remap(RemapClause),
     /// Operator-as-function value such as `(+)`, `(*)`, `(==)`.
     OpFunc(BinOp),
+    /// Typed expression hole `?` (`syntax.peg:266`, `design/04-01 §1.1`).
+    Hole,
     /// Recovery placeholder emitted when expression parsing fails.
     Error,
 }

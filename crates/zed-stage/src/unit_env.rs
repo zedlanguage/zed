@@ -48,46 +48,7 @@ pub(crate) fn seed_unit_headers(env: &mut TypeEnv, inputs: &CheckInputs<'_>, top
     zed_check::block_check::seed_staged_empty_callables(env, inputs, top_decls);
 }
 
-/// Finalizes uniform four-form branch rules and shapes on a DAG-split `Expr::If` join node.
-pub(crate) fn finalize_staged_if_join_blocks(
-    env: &mut TypeEnv,
-    inputs: &CheckInputs<'_>,
-    info: &crate::dag_build::IfJoinInfo,
-    joined: TypeId,
-    pruned_if_arms: &FastHashMap<ExprId, bool>,
-) {
-    env.set_expr_type(info.if_expr, joined);
-    for &blk in &info.wrapper_blocks {
-        env.set_expr_type(blk, joined);
-    }
-    let Some(zed_syntax::ast::Expr::If {
-        then_branch,
-        else_branch,
-        ..
-    }) = inputs.ast.expr(info.if_expr)
-    else {
-        return;
-    };
-    let pruned = pruned_if_arms.get(&info.if_expr).copied();
-    zed_check::block_check::finalize_staged_if_uniform(
-        env,
-        inputs,
-        info.if_expr,
-        *then_branch,
-        *else_branch,
-        &info.wrapper_blocks,
-        pruned,
-    );
-    an::propagate_staged_if_shape(
-        env,
-        inputs,
-        info.if_expr,
-        *then_branch,
-        *else_branch,
-        &info.wrapper_blocks,
-        pruned,
-    );
-}
+pub(crate) use crate::pipeline::queries::finalize_staged_if_join_blocks;
 
 fn seed_single_decl_header(env: &mut TypeEnv, inputs: &CheckInputs<'_>, id: DeclId) {
     let Some(decl) = inputs.ast.decl(id) else {
@@ -257,8 +218,9 @@ pub(crate) fn fn_return_ctx(
         .resolved
         .decl_def(id)
         .and_then(|d| env.fn_sigs.get(&d));
-    let declared_ret =
-        ret_ty.and_then(|tid| sig.map(|s| (s.ret_ty, inputs.ast.type_span(tid).unwrap_or(span))));
+    let declared_ret = ret_ty
+        .filter(|&tid| zed_check::typed_holes::ast_type_hole_id(inputs.ast, Some(tid)).is_none())
+        .and_then(|tid| sig.map(|s| (s.ret_ty, inputs.ast.type_span(tid).unwrap_or(span))));
     FnContext {
         ret_ty: declared_ret.map(|(t, _)| t),
         ret_span: declared_ret.map(|(_, s)| s),
@@ -285,9 +247,19 @@ pub(crate) fn check_top_bind_decl(
 ) -> crate::pe_barrier::CheckOutcome {
     let diag_before = env.diags.len();
     let span = inputs.ast.decl_span(decl).unwrap_or_else(Span::synthetic);
-    let expected = ty_ast.map(|t| lower_type(env, inputs.ast, inputs.resolved, inputs.interner, t));
-    let args = (targets, def, value, expected, span);
-    if let Some(out) = try_settle_user_facet_decl(env, inputs, barrier, ty_ast, args) {
+    let hole_ty = zed_check::typed_holes::ast_type_hole_id(inputs.ast, ty_ast);
+    let expected = if hole_ty.is_some() {
+        None
+    } else {
+        ty_ast.map(|t| lower_type(env, inputs.ast, inputs.resolved, inputs.interner, t))
+    };
+    if let Some(out) = try_settle_user_facet_decl(
+        env,
+        inputs,
+        barrier,
+        ty_ast,
+        (targets, def, value, expected, span),
+    ) {
         return out;
     }
     an::set_expected_bind_ast_shape(env, ty_ast, value);
@@ -309,12 +281,13 @@ pub(crate) fn check_top_bind_decl(
         return crate::pe_barrier::CheckOutcome::Poisoned;
     };
     let ann_span = ty_ast.and_then(|t| inputs.ast.type_span(t));
-    if let Some(exp_ty) = expected {
-        let vspan = inputs.ast.expr_span(value).unwrap_or(span);
+    if let Some(hole_tid) = hole_ty {
+        zed_check::typed_holes::record_bind_hole_targets(env, inputs, hole_tid, val_ty, targets);
+    } else if let Some(exp_ty) = expected {
         let exp = CheckExpectation {
             expected: exp_ty,
             expr_id: Some(value),
-            span: vspan,
+            span: inputs.ast.expr_span(value).unwrap_or(span),
             annot_span: ann_span,
             context: "binding type mismatch",
             is_return: false,
@@ -322,11 +295,10 @@ pub(crate) fn check_top_bind_decl(
         let _ = check_subtype_with_repairs(env, inputs.interner, inputs.source, val_ty, exp);
         val_ty = exp_ty;
     }
-    let bind_def = (targets.len() == 1).then_some(def).flatten();
     check_bind_refinement(
         env,
         inputs,
-        bind_def,
+        (targets.len() == 1).then_some(def).flatten(),
         (ty_ast, value, val_ty, span, ann_span),
     );
     an::finish_staged_bind_arrow_shape(env, inputs, targets, def, ty_ast, value, span, ann_span);
@@ -412,7 +384,8 @@ pub(crate) fn verify_fn_return(
     fn_ctx: FnContext,
 ) {
     env.set_active_fn_def(None);
-    let def_id = inputs.resolved.decl_def(unwrap_decl_id(inputs.ast, decl));
+    let unwrapped = unwrap_decl_id(inputs.ast, decl);
+    let def_id = inputs.resolved.decl_def(unwrapped);
     if let Some(exp_ret) = fn_ctx.ret_ty {
         let span = inputs.ast.expr_span(expr).unwrap_or_else(Span::synthetic);
         let exp = CheckExpectation {
@@ -435,6 +408,7 @@ pub(crate) fn verify_fn_return(
         let updated = env.arena.func(ptys, body_ty);
         env.set_def_type(def_id, updated);
     }
+    zed_check::typed_holes::record_staged_ret_hole(env, inputs, unwrapped, def_id, body_ty);
     an::verify_staged_fn_ret_shape(
         env,
         inputs,

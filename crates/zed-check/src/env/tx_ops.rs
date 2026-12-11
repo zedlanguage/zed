@@ -44,7 +44,8 @@ impl TypeEnv {
     #[must_use]
     pub fn begin_tx(&mut self) -> TxMark {
         let (n, r) = (self.narrowed_stack.len(), self.refined_local_stack.len());
-        self.tx.begin(self.diags.len()).with_stack_lens(n, r)
+        let (l, h) = (self.holes.local_scope_stack.len(), self.holes.records.len());
+        self.tx.begin(self.diags.len()).with_stack_lens(n, r, l, h)
     }
 
     /// Commits changes made since `mark`.
@@ -76,11 +77,15 @@ impl TypeEnv {
         };
         if full {
             self.diags.truncate(self.tx.rollback(mark, &mut tables));
+            self.holes.records.truncate(mark.holes_len());
         } else {
             self.tx.rollback_narrowings(mark, &mut tables);
         }
         self.narrowed_stack.truncate(mark.narrowed_stack_len());
         self.refined_local_stack.truncate(mark.refined_stack_len());
+        self.holes
+            .local_scope_stack
+            .truncate(mark.local_scope_len());
     }
 
     /// Returns `true` when inside a speculative transaction.

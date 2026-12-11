@@ -228,6 +228,7 @@ fn push_expr_children(
         | Atom(_)
         | Display(DisplayExpr::Empty)
         | OpFunc(_)
+        | zed_syntax::ast::Expr::Hole
         | Error => {}
         Unary { operand: e, .. }
         | Is { expr: e, .. }

@@ -172,6 +172,7 @@ fn placement_metadata_and_remarks_cover_all_branches() {
     // Remarks disabled -> empty.
     let all_nonzero = VectorParStats {
         vectorized_loops: 2,
+        tier_vector_plans: 2,
         intrinsic_vec_rewrites: 1,
         bilinear_lowerings: 3,
         par_fork_chunks: 4,

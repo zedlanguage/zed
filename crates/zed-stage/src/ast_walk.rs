@@ -91,7 +91,7 @@ pub(crate) fn push_expr_children(ast: &AstArena, eid: ExprId, s: &mut Vec<ExprId
             }
         }
         E::Int(_) | E::Rat(_) | E::Float(_) | E::String(_) | E::Bool(_) => {}
-        E::Name(_) | E::This | E::Atom(_) | E::OpFunc(_) | E::Error => {}
+        E::Name(_) | E::This | E::Atom(_) | E::OpFunc(_) | E::Hole | E::Error => {}
     }
 }
 

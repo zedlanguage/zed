@@ -450,6 +450,16 @@ pub(crate) const RULES_PART9: &[RuleExplain] = &[
         typical_safety: PREC,
     },
     RuleExplain {
+        code: "E_TYPED_HOLE",
+        title: "Unfilled typed expression or type-annotation hole `?`",
+        severity: ERR,
+        summary: "A typed hole `?` reports its expected type and subtype-filtered in-scope candidate repairs while failing compilation closed.",
+        spec_ref: SPEC_DIAG_1,
+        bad_example: "f(x: int) -> int = ?;",
+        good_example: "Replace `?` with a type-checked expression or `zedc query --holes --json` repair candidate.",
+        typical_safety: LOCAL,
+    },
+    RuleExplain {
         code: "E_USER_GRAMMAR_INVALID",
         title: "Invalid or non-bijective user `grammar` declaration",
         severity: ERR,

@@ -105,7 +105,9 @@ fn push_expr_eq(
             true
         }
         (Some(Expr::OpFunc(x)), Some(Expr::OpFunc(y))) => x == y,
-        (Some(Expr::This), Some(Expr::This)) | (Some(Expr::Error), Some(Expr::Error)) => true,
+        (Some(Expr::This), Some(Expr::This))
+        | (Some(Expr::Hole), Some(Expr::Hole))
+        | (Some(Expr::Error), Some(Expr::Error)) => true,
         (Some(Expr::Unary { op: o1, operand: x }), Some(Expr::Unary { op: o2, operand: y })) => {
             if o1 != o2 {
                 return false;

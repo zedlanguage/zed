@@ -1,0 +1,181 @@
+//! Subtype-verified expression-hole repair synthesis and surface-printable
+//! canonical type helpers for [`super`].
+
+#![forbid(unsafe_code)]
+
+use zed_diag::{RepairOption, RepairSafety};
+use zed_domains::{Bound, Congruence, IntDomain, Interval, ScalarDomain};
+use zed_intern::Interner;
+use zed_span::Span;
+use zed_types::{Carrier, TypeArena, TypeId, TypeNode, is_subtype};
+
+use crate::env::TypeEnv;
+use crate::infer::CheckInputs;
+use crate::ops_num::type_to_scalar_domain;
+
+use super::HoleCandidate;
+
+pub(super) fn build_expr_hole_repairs(
+    env: &mut TypeEnv,
+    inputs: &CheckInputs<'_>,
+    expected: TypeId,
+    span: Span,
+    candidates: &[HoleCandidate],
+) -> Vec<RepairOption> {
+    if !span_editable(span, inputs.source) {
+        return Vec::new();
+    }
+    let mut repairs = Vec::new();
+    for cand in candidates {
+        repairs.push(
+            RepairOption::single(
+                span,
+                cand.replacement.clone(),
+                format!("replace `?` with `{}` (`{}`)", cand.replacement, cand.ty),
+            )
+            .with_safety(RepairSafety::LocalControlOrFallback),
+        );
+    }
+    for (lit_text, lit_label) in
+        canonical_literal_templates(&mut env.arena, inputs.interner, expected)
+    {
+        repairs.push(
+            RepairOption::single(
+                span,
+                lit_text.clone(),
+                format!("replace `?` with {lit_label} `{lit_text}`"),
+            )
+            .with_safety(RepairSafety::LocalControlOrFallback),
+        );
+    }
+    repairs
+}
+
+fn canonical_literal_templates(
+    arena: &mut TypeArena,
+    interner: &Interner,
+    expected: TypeId,
+) -> Vec<(String, &'static str)> {
+    let mut out = Vec::new();
+    if expected == arena.any {
+        out.push(("0".to_owned(), "placeholder literal"));
+        return out;
+    }
+    let mask = arena.carriers(expected);
+    if mask.contains(Carrier::Int)
+        && let Some(lit) = pick_int_literal(arena, expected)
+    {
+        out.push((lit, "integer literal"));
+    }
+    if mask.contains(Carrier::Bool) {
+        let f_ty = arena.bool_lit(false);
+        let t_ty = arena.bool_lit(true);
+        if is_subtype(arena, f_ty, expected).unwrap_or(false) {
+            out.push(("false".to_owned(), "boolean literal"));
+        } else if is_subtype(arena, t_ty, expected).unwrap_or(false) {
+            out.push(("true".to_owned(), "boolean literal"));
+        }
+    }
+    if mask.contains(Carrier::F64) && is_subtype(arena, arena.f64_ty, expected).unwrap_or(false) {
+        out.push(("0.0".to_owned(), "float literal"));
+    } else if mask.contains(Carrier::F32)
+        && is_subtype(arena, arena.f32_ty, expected).unwrap_or(false)
+    {
+        out.push(("0.0f32".to_owned(), "float literal"));
+    }
+    if mask.contains(Carrier::Rat) && is_subtype(arena, arena.rat_ty, expected).unwrap_or(false) {
+        out.push(("0r".to_owned(), "rational literal"));
+    }
+    if mask.contains(Carrier::Utf8String)
+        && is_subtype(arena, arena.str_ty, expected).unwrap_or(false)
+    {
+        out.push(("\"\"".to_owned(), "string literal"));
+    }
+    if mask.contains(Carrier::Unit) && is_subtype(arena, arena.unit, expected).unwrap_or(false) {
+        out.push(("()".to_owned(), "unit literal"));
+    }
+    if mask.contains(Carrier::Array) {
+        let empty_arr = arena.array_exact_len(arena.never, 0);
+        if is_subtype(arena, empty_arr, expected).unwrap_or(false) {
+            out.push(("[]".to_owned(), "empty array literal"));
+        }
+    }
+    if mask.contains(Carrier::Atom)
+        && let Some(TypeNode::Atom(sym)) = arena.get(expected)
+        && let Some(tag) = interner.resolve(*sym)
+    {
+        out.push((format!("#{tag}"), "atom literal"));
+    }
+    out
+}
+
+fn pick_int_literal(arena: &mut TypeArena, expected: TypeId) -> Option<String> {
+    let zero_ty = arena.int_singleton(0.into());
+    if is_subtype(arena, zero_ty, expected).unwrap_or(false) {
+        return Some("0".to_owned());
+    }
+    if let ScalarDomain::Int(dom) = type_to_scalar_domain(arena, expected)
+        && let Interval::Range { lo, hi } = dom.interval()
+    {
+        let witness = match (lo, hi) {
+            (Bound::Finite(v), _) | (Bound::NegInf, Bound::Finite(v)) => Some(v.clone()),
+            _ => None,
+        };
+        if let Some(v) = witness {
+            let v_ty = arena.int_singleton(v.clone());
+            if is_subtype(arena, v_ty, expected).unwrap_or(false) {
+                return Some(v.to_string());
+            }
+        }
+    }
+    None
+}
+
+pub(super) fn to_surface_type(arena: &mut TypeArena, ty: TypeId) -> TypeId {
+    match arena.get(ty).cloned() {
+        Some(TypeNode::Record(rec)) if !rec.open => {
+            arena.record(rec.fields.iter().map(|f| (f.name, f.ty)))
+        }
+        Some(TypeNode::Int(dom))
+            if dom.finite_set().is_none()
+                && dom.interval().as_singleton().is_none()
+                && *dom.congruence() != Congruence::top() =>
+        {
+            IntDomain::reduce(dom.interval().clone(), Congruence::top(), None)
+                .map_or(arena.int_ty, |clean| arena.int_domain(clean))
+        }
+        _ => ty,
+    }
+}
+
+pub(super) fn widened_carrier_name(
+    arena: &TypeArena,
+    ty: TypeId,
+    canonical: &str,
+) -> Option<&'static str> {
+    let single = arena.carriers(ty).single()?;
+    let base = match single {
+        Carrier::Int => "int",
+        Carrier::Bool => "bool",
+        Carrier::F64 => "f64",
+        Carrier::F32 => "f32",
+        Carrier::Rat => "rat",
+        Carrier::Utf8String => "Utf8String",
+        _ => return None,
+    };
+    (canonical != base).then_some(base)
+}
+
+pub(super) fn span_editable(span: Span, source: Option<&str>) -> bool {
+    if span.is_synthetic() || span.start.0 > span.end.0 {
+        return false;
+    }
+    match source {
+        Some(src) => {
+            let s = span.start.0 as usize;
+            let e = span.end.0 as usize;
+            e <= src.len() && src.is_char_boundary(s) && src.is_char_boundary(e)
+        }
+        None => true,
+    }
+}
