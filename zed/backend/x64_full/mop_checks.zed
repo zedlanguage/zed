@@ -126,7 +126,7 @@ struct InstFlags {
   push_rbp: bool,
 }
 
-/// Rejects `@cryptosafe` stack/frame-pointer aliasing (`RBP`/`RSP`) across GPR, XMM, flags, memory, calls.
+/// Rejects stack/frame-pointer aliasing (`RBP`/`RSP`) across GPR, XMM, flags, memory, and calls.
 ct_fp_mop_ok(
   op: int,
   inst_dst: int,
@@ -146,7 +146,7 @@ ct_fp_mop_ok(
   (m.src1 != REG_RBP || rbp_set && !rbp_popped)
     && (m.is_xmm || m.flag == 1 || !is_fp_reg(m.src2) || fl.push_rbp)
 } else if m.kind == MOP_LOAD {
-  (m.src1 != REG_RBP || rbp_set && !rbp_popped) && !is_fp_reg(m.src2)
+  (m.src1 != REG_RBP || rbp_set && !rbp_popped) && !is_fp_reg(m.src2) && !(is_fp_reg(m.src1) && m.src2 >= 0)
 } else if m.kind == MOP_SYS { !is_fp_reg(m.src1) } else { true };
 
 /// Evaluates instruction-level `@cryptosafe` single-exit, relocation, LEA, and epilogue preconditions.

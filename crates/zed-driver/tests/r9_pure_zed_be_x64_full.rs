@@ -1590,6 +1590,126 @@ check_r5_soundness_regressions() -> int {
     + (if b6_setp == 4 then 1 else 0) + (if b6_cmov == 4 then 1 else 0)
 }
 
+// Verifies all 15 Round-6 soundness regressions (R6-B1..R6-B3 + red-zone loads) fail closed.
+check_r6_soundness_regressions() -> int {
+  p16 = [
+    mk_inst(OP_PUSH_R, 0, REG_RBP, 0, 0, 0, 0, 0),
+    inst_rr(OP_MOV_RR, REG_RBP, REG_RSP),
+    inst_ri(OP_SUB_RI, REG_RSP, 16),
+  ];
+  e16 = [
+    inst_ri(OP_ADD_RI, REG_RSP, 16),
+    mk_inst(OP_POP_R, REG_RBP, 0, 0, 0, 0, 0, 0),
+    inst_zero(OP_RET),
+  ];
+  // R6-B1a..d: @cryptosafe OP_LOAD_SIB off RBP/RSP -> #ctViolation (4)
+  r6_1a = ct_code(
+    p16.concat([
+      inst_ri(OP_MOV_RI32, REG_R10, 16),
+      mk_inst(OP_LOAD_SIB, REG_RAX, REG_RBP, REG_R10, 1, 0, -16, 0),
+    ]).concat(e16),
+    [], TIER_V3_PLUS_MASK, true, 128, 0,
+  );
+  r6_1b = ct_code(
+    p16.concat([
+      inst_ri(OP_MOV_RI32, REG_R10, 24),
+      mk_inst(OP_LOAD_SIB, REG_RAX, REG_RBP, REG_R10, 1, 0, -16, 0),
+    ]).concat(e16),
+    [], TIER_V3_PLUS_MASK, true, 128, 0,
+  );
+  r6_1c = ct_code(
+    p16.concat([
+      inst_ri(OP_MOV_RI32, REG_R10, 16),
+      mk_inst(OP_LOAD_SIB, REG_RAX, REG_RSP, REG_R10, 1, 0, 0, 0),
+    ]).concat(e16),
+    [], TIER_V3_PLUS_MASK, true, 128, 0,
+  );
+  r6_1d = ct_code([
+    inst_ri(OP_MOV_RI32, REG_R10, 8),
+    mk_inst(OP_LOAD_SIB, REG_RAX, REG_RSP, REG_R10, 1, 0, -8, 0),
+    inst_zero(OP_RET),
+  ], [], TIER_V3_PLUS_MASK, true, 128, 0);
+  // R6-B1e/f: @cryptosafe red-zone loads below RSP ([rbp-24], [rsp-8]) -> #ctViolation (4)
+  r6_1e = ct_code(
+    p16.concat([inst_mem(OP_LOAD_MEM, REG_RAX, REG_RBP, -24)]).concat(e16),
+    [], TIER_V3_PLUS_MASK, true, 128, 0,
+  );
+  r6_1f = ct_code(
+    p16.concat([inst_mem(OP_LOAD_MEM, REG_RAX, REG_RSP, -8)]).concat(e16),
+    [], TIER_V3_PLUS_MASK, true, 128, 0,
+  );
+  // R6-B2a..d: @cryptosafe post-call flags_fp & uncleared entry RFLAGS -> #ctViolation (4)
+  c_pre = enc_seq(p16);
+  r6_2a = ct_code(
+    p16.concat([
+      mk_inst(OP_CALL_REL32, 0, 0, 0, 0, 0, 0, 0),
+      mk_inst(OP_SETCC, REG_RAX, 0, 0, 0, CC_P, 0, 0),
+    ]).concat(e16),
+    [c_pre.len + 1], TIER_V3_PLUS_MASK, true, 128, 0,
+  );
+  r6_2b = ct_code(
+    p16.concat([
+      mk_inst(OP_CALL_REG, 0, REG_R8, 0, 0, 0, 0, 0),
+      mk_inst(OP_CMOVCC, REG_RAX, REG_R8, 0, 0, CC_P, 0, 0),
+    ]).concat(e16),
+    [], TIER_V3_PLUS_MASK, true, 128, 0,
+  );
+  r6_2c = ct_code([
+    inst_ri(OP_MOV_RI32, REG_RAX, 0),
+    mk_inst(OP_SETCC, REG_RAX, 0, 0, 0, CC_P, 0, 0),
+    inst_mem(OP_LOAD_MEM, REG_RCX, REG_RAX, 0),
+    inst_zero(OP_RET),
+  ], [], TIER_V3_PLUS_MASK, true, 0, 0);
+  r6_2d = ct_code([
+    mk_inst(OP_CMOVCC, REG_RDI, REG_RSI, 0, 0, CC_E, 0, 0),
+    inst_mem(OP_LOAD_MEM, REG_RAX, REG_RDI, 0),
+    inst_zero(OP_RET),
+  ], [], TIER_V3_PLUS_MASK, true, 0, 0);
+  // R6-B3a..e: Meets caller-frame store without rbp_set & RBP/RSP pointer escape -> #meetsViolation (3)
+  r6_3a = ct_code([
+    inst_ri(OP_SUB_RI, REG_RSP, 16),
+    inst_mem(OP_STORE_MEM, REG_RBP, REG_RDI, -8),
+    inst_ri(OP_ADD_RI, REG_RSP, 16),
+    inst_zero(OP_RET),
+  ], [], TIER_V3_PLUS_MASK, false, 0, 0);
+  r6_3b = ct_code([
+    mk_inst(OP_PUSH_R, 0, REG_RBP, 0, 0, 0, 0, 0),
+    inst_ri(OP_SUB_RI, REG_RSP, 16),
+    inst_mem(OP_STORE_MEM, REG_RBP, REG_RDI, -8),
+    inst_ri(OP_ADD_RI, REG_RSP, 16),
+    mk_inst(OP_POP_R, REG_RBP, 0, 0, 0, 0, 0, 0),
+    inst_zero(OP_RET),
+  ], [], TIER_V3_PLUS_MASK, false, 0, 0);
+  r6_3c = ct_code(
+    p16.concat([
+      inst_mem(OP_LEA_MEM, REG_R10, REG_RBP, 8),
+      inst_mem(OP_STORE_MEM, REG_R10, REG_RAX, 0),
+    ]).concat(e16),
+    [], TIER_V3_PLUS_MASK, false, 0, 0,
+  );
+  r6_3d = ct_code(
+    p16.concat([
+      inst_rr(OP_MOV_RR, REG_R10, REG_RSP),
+      inst_mem(OP_STORE_MEM, REG_R10, REG_RAX, 24),
+    ]).concat(e16),
+    [], TIER_V3_PLUS_MASK, false, 0, 0,
+  );
+  r6_3e = ct_code([
+    mk_inst(OP_PUSH_R, 0, REG_RBP, 0, 0, 0, 0, 0),
+    inst_rr(OP_MOV_RR, REG_RBP, REG_RSP),
+    inst_ri(OP_SUB_RI, REG_RSP, 16),
+    inst_ri(OP_ADD_RI, REG_RSP, 16),
+    mk_inst(OP_POP_R, REG_RBP, 0, 0, 0, 0, 0, 0),
+    inst_mem(OP_STORE_MEM, REG_RBP, REG_RDI, -8),
+    inst_zero(OP_RET),
+  ], [], TIER_V3_PLUS_MASK, false, 0, 0);
+  (if r6_1a == 4 then 1 else 0) + (if r6_1b == 4 then 1 else 0) + (if r6_1c == 4 then 1 else 0)
+    + (if r6_1d == 4 then 1 else 0) + (if r6_1e == 4 then 1 else 0) + (if r6_1f == 4 then 1 else 0)
+    + (if r6_2a == 4 then 1 else 0) + (if r6_2b == 4 then 1 else 0) + (if r6_2c == 4 then 1 else 0)
+    + (if r6_2d == 4 then 1 else 0) + (if r6_3a == 3 then 1 else 0) + (if r6_3b == 3 then 1 else 0)
+    + (if r6_3c == 3 then 1 else 0) + (if r6_3d == 3 then 1 else 0) + (if r6_3e == 3 then 1 else 0)
+}
+
 local unwrap_u(fn: IrFunc, mc: int, mclr: int) -> UnitImage = match compile_and_verify_fn(fn, mc, mclr, 13, 0, 0) {
   #invalidIr -> UnitImage(code: [], reloc_offs: [], reloc_kinds: [], reloc_syms: [], reloc_addends: [], callee_count: 0, spill_slots: 0, sub_rsp: 0, cryptosafe: false, host_features: 0),
   #cryptoViolation -> UnitImage(code: [], reloc_offs: [], reloc_kinds: [], reloc_syms: [], reloc_addends: [], callee_count: 0, spill_slots: 0, sub_rsp: 0, cryptosafe: false, host_features: 0),
@@ -1694,6 +1814,11 @@ main() -> int = check_ct_probes() * 100 + check_ir_and_enc_regressions();
         call_jit_int(&jit, &unit, &mut ctx, "check_r5_soundness_regressions", &[])?,
         16,
         "all 16 CR5 intra-call/RBP-integrity/non-RPO/frame-store-load/RSP-RFLAGS probes must fail closed"
+    );
+    assert_eq!(
+        call_jit_int(&jit, &unit, &mut ctx, "check_r6_soundness_regressions", &[])?,
+        15,
+        "all 15 CR6 SIB-load/red-zone/post-call+entry-RFLAGS/Meets-frame+escape probes must fail closed"
     );
 
     let elf_bytes = call_jit_bytes(&jit, &unit, &mut ctx, "emit_cr1_hw_elf", &[])?;
