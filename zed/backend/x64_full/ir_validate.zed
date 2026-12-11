@@ -45,6 +45,8 @@ import ir.{
   ir_uses_call_args,
 };
 
+import ir_dom.{DomTree, ir_build_dom_tree, ir_dom_dominates, ir_op_types_ok};
+
 import isa_tiers.{FEAT_BMI1, FEAT_LZCNT, FEAT_POPCNT, isa_has_features};
 
 /// Marks instructions in `[bs, bs + bl)` with block index [b], checking terminators and param prefixes.
@@ -110,8 +112,23 @@ ir_build_block_map(fn: IrFunc) -> [int] | #invalidIr {
   }
 }
 
-/// Validates a `call_args[start .. start + len]` slice, def-before-use, and tail-call register limits.
-local ir_check_call_slice(fn: IrFunc, cur_i: int, start: int, len: int, is_tail: bool) -> bool {
+/// Returns `true` iff SSA value [u] dominates and precedes its use at instruction [cur_i].
+local dom_use_ok(dom: DomTree, vblk: [int], u: int, cur_i: int) -> bool {
+  ub = gi(vblk, u, -1);
+  ib = gi(vblk, cur_i, -1);
+  u >= 0 && u < cur_i && ub >= 0 && ib >= 0 && (ub == ib || ir_dom_dominates(dom, ub, ib))
+}
+
+/// Validates a `call_args[start .. start + len]` slice, SSA dominance, and tail-call register limits.
+local ir_check_call_slice(
+  fn: IrFunc,
+  vblk: [int],
+  dom: DomTree,
+  cur_i: int,
+  start: int,
+  len: int,
+  is_tail: bool,
+) -> bool {
   n = fn.ops.len;
   if start < 0 || len < 0 || start + len > fn.call_args.len { false } else {
     cs = loop k {
@@ -120,7 +137,7 @@ local ir_check_call_slice(fn: IrFunc, cur_i: int, start: int, len: int, is_tail:
       initial .xmms = 0;
       while k < len && ok;
       av = gi(fn.call_args, start + k, -1);
-      bad = av < 0 || av >= n || av >= cur_i || !ir_produces_val(gi(fn.ops, av, -1));
+      bad = av < 0 || av >= n || !dom_use_ok(dom, vblk, av, cur_i) || !ir_produces_val(gi(fn.ops, av, -1));
       is_f64 = !bad && gi(fn.types, av, TY_I64) == TY_F64;
       if bad {
         ok' = false;
@@ -155,6 +172,7 @@ local ir_count_block_params(fn: IrFunc) -> [int] {
 local ir_check_jmp_slice(
   fn: IrFunc,
   vblk: [int],
+  dom: DomTree,
   bp_cnt: [int],
   jmp_idx: int,
   tgt: int,
@@ -177,7 +195,7 @@ local ir_check_jmp_slice(
       dv = gi(fn.phi_dsts, start + k, -1);
       sv = gi(fn.phi_srcs, start + k, -1);
       d_ok = dv >= 0 && dv < n && gi(fn.ops, dv, -1) == IR_BLOCK_PARAM && gi(vblk, dv, -1) == tgt;
-      s_ok = sv >= 0 && sv < jmp_idx && ir_produces_val(gi(fn.ops, sv, -1));
+      s_ok = dom_use_ok(dom, vblk, sv, jmp_idx) && ir_produces_val(gi(fn.ops, sv, -1));
       ty_ok = (gi(fn.types, dv, 0) == TY_F64) == (gi(fn.types, sv, 0) == TY_F64);
       dup = (seen.get(dv) else #notFound -> 0) != 0;
       if !d_ok || !s_ok || !ty_ok || dup {
@@ -189,8 +207,8 @@ local ir_check_jmp_slice(
   }
 }
 
-/// Validates operands, def-before-use, call slices, phi edges, tail-call arity, and ISA feature gates.
-local ir_check_operands(fn: IrFunc, vblk: [int], bp_cnt: [int]) -> bool {
+/// Validates operands, SSA dominance, GPR/XMM type classes, call slices, phi edges, and ISA gates.
+local ir_check_operands(fn: IrFunc, vblk: [int], dom: DomTree, bp_cnt: [int]) -> bool {
   n = fn.ops.len;
   nb = fn.num_blocks;
   loop i {
@@ -207,7 +225,10 @@ local ir_check_operands(fn: IrFunc, vblk: [int], bp_cnt: [int]) -> bool {
     bad_a0 = ir_uses_a0(op) && (u0 < 0 || u0 >= n || !ir_produces_val(gi(fn.ops, u0, -1)));
     bad_a1 = ir_uses_a1(op) && (u1 < 0 || u1 >= n || !ir_produces_val(gi(fn.ops, u1, -1)));
     bad_a2 = ir_uses_a2(op) && (u2 < 0 || u2 >= n || !ir_produces_val(gi(fn.ops, u2, -1)));
-    bad_ord = ir_uses_a0(op) && u0 >= i || ir_uses_a1(op) && u1 >= i || ir_uses_a2(op) && u2 >= i;
+    bad_ord = ir_uses_a0(op) && !dom_use_ok(dom, vblk, u0, i)
+      || ir_uses_a1(op) && !dom_use_ok(dom, vblk, u1, i)
+      || ir_uses_a2(op) && !dom_use_ok(dom, vblk, u2, i);
+    bad_cls = !bad_ty && !bad_a0 && !bad_a1 && !bad_a2 && !ir_op_types_ok(fn, i);
     bad_wh = op == IR_WORD_HI && (u0 != i - 1 || gi(fn.ops, u0, -1) != IR_CALL_WORD);
     bad_cc = (op == IR_CMP || op == IR_FCMP) && (u2 < 0 || u2 > 15);
     bad_disp = (op == IR_LOAD_I64 || op == IR_STORE_I64) && !fits_i32(im);
@@ -217,13 +238,14 @@ local ir_check_operands(fn: IrFunc, vblk: [int], bp_cnt: [int]) -> bool {
     bad_br = op == IR_BR_IF
       && (u1 < 0 || u1 >= nb || u2 < 0 || u2 >= nb || gi(bp_cnt, u1, -1) != 0 || gi(bp_cnt, u2, -1) != 0);
     is_tail = op == IR_TAIL_CALL || op == IR_TAIL_CALL_INDIRECT;
-    bad_ca = ir_uses_call_args(op) && !ir_check_call_slice(fn, i, u1, u2, is_tail);
-    bad_jmp = op == IR_JMP && !ir_check_jmp_slice(fn, vblk, bp_cnt, i, u0, u1, u2);
+    bad_ca = ir_uses_call_args(op) && !ir_check_call_slice(fn, vblk, dom, i, u1, u2, is_tail);
+    bad_jmp = op == IR_JMP && !ir_check_jmp_slice(fn, vblk, dom, bp_cnt, i, u0, u1, u2);
     if bad_ty
       || bad_a0
       || bad_a1
       || bad_a2
       || bad_ord
+      || bad_cls
       || bad_wh
       || bad_cc
       || bad_disp
@@ -258,9 +280,9 @@ local ir_secret_edges(fn: IrFunc) -> ([int], [int]) {
     is_cm = ir_is_call(op);
     em = if op == IR_STORE_I64 { e2.push(gi(fn.a1, i, 0)) } else if op == IR_LOAD_I64 {
       e2.push(n)
-    } else if is_cm { e2.push(i) } else { e2 };
+    } else if is_cm { e2.push(i).push(n) } else { e2 };
     dm = if op == IR_STORE_I64 { d2.push(n) } else if op == IR_LOAD_I64 { d2.push(i) } else if is_cm {
-      d2.push(n)
+      d2.push(n).push(i)
     } else { d2 };
     is_phi = op == IR_JMP;
     ln = if is_phi || pv && ir_uses_call_args(op) then gi(fn.a2, i, 0) else 0;
@@ -388,9 +410,12 @@ ir_validate(fn: IrFunc) -> [int] | #invalidIr | #cryptoViolation {
   if !lens_ok { #invalidIr } else {
     match ir_build_block_map(fn) {
       #invalidIr -> #invalidIr,
-      vblk -> if !ir_check_operands(fn, vblk, ir_count_block_params(fn)) { #invalidIr } else {
-        taint = ir_propagate_secret(fn);
-        if fn.cryptosafe && !ir_check_cryptosafe(fn, taint) then #cryptoViolation else taint
+      vblk -> match ir_build_dom_tree(fn) {
+        #invalidIr -> #invalidIr,
+        dom -> if !ir_check_operands(fn, vblk, dom, ir_count_block_params(fn)) { #invalidIr } else {
+          taint = ir_propagate_secret(fn);
+          if fn.cryptosafe && !ir_check_cryptosafe(fn, taint) then #cryptoViolation else taint
+        },
       },
     }
   }

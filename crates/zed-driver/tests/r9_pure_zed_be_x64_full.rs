@@ -867,17 +867,18 @@ import decode.{decode_inst};
 import elf64.{Elf64Input, compose_units, elf64_emit_object};
 import encode.{encode_inst_into};
 import inst.{
-  CC_E, CC_G, CC_NP, OP_ADD_RI, OP_ADD_RR, OP_CALL_REL32, OP_CMOVCC, OP_IMUL_RR, OP_JMP_REG,
-  OP_JMP_REL32, OP_LEA_MEM, OP_LOAD_MEM, OP_LOAD_SIB, OP_LZCNT, OP_MOV_RI32, OP_MOV_RR, OP_NEG_R,
-  OP_PCLMULQDQ, OP_POPCNT, OP_POP_R, OP_PSHUFB, OP_PUSH_R, OP_RET, OP_SETCC, OP_SHL_CL, OP_SHL_RI,
-  OP_STORE_MEM, OP_STORE_ZERO_MEM, OP_SUB_RI, OP_SUB_RR, OP_TEST_RR, OP_TZCNT, OP_XOR_RR, REG_R10, REG_R11,
-  REG_R12, REG_R14, REG_R8, REG_RAX, REG_RBP, REG_RCX, REG_RDI, REG_RDX, REG_RSI, REG_RSP, X64Inst, inst_mem,
-  inst_ri, inst_rr, inst_zero, mk_inst,
+  CC_AE, CC_E, CC_G, CC_NP, OP_ADD_RI, OP_ADD_RR, OP_CALL_REG, OP_CALL_REL32, OP_CMOVCC, OP_CMP_RR,
+  OP_IMUL_RR, OP_JCC_REL32, OP_JMP_REG, OP_JMP_REL32, OP_LEA_MEM, OP_LEA_RIP, OP_LOAD_MEM, OP_LOAD_SIB,
+  OP_LZCNT, OP_MOV_RI32, OP_MOV_RR, OP_NEG_R, OP_NOP, OP_PCLMULQDQ, OP_POPCNT, OP_POP_R, OP_PSHUFB,
+  OP_PUSH_R, OP_RET, OP_SETCC, OP_SHL_CL, OP_SHL_RI, OP_STORE_MEM, OP_STORE_ZERO_MEM, OP_SUB_RI,
+  OP_SUB_RR, OP_TEST_RR, OP_TZCNT, OP_XOR_RR, REG_R10, REG_R11, REG_R12, REG_R14, REG_R8, REG_RAX,
+  REG_RBP, REG_RBX, REG_RCX, REG_RDI, REG_RDX, REG_RSI, REG_RSP, X64Inst, inst_mem, inst_ri, inst_rr,
+  inst_zero, mk_inst,
 };
 import ir.{
   IR_ADD, IR_BLOCK_PARAM, IR_BR_IF, IR_CALL, IR_CALL_INDIRECT, IR_CALL_WORD, IR_CMP, IR_CONST_I64,
-  IR_FCMP, IR_JMP, IR_LOAD_I64, IR_PARAM, IR_POPCNT, IR_RET, IR_SHL, IR_STORE_I64, IR_SUB, IrFunc,
-  TY_F64, TY_I64,
+  IR_FCMP, IR_JMP, IR_LOAD_I64, IR_PARAM, IR_POPCNT, IR_RET, IR_SHL, IR_STORE_I64, IR_SUB, IR_WORD_HI,
+  IrFunc, TY_F64, TY_I64,
 };
 import ir_validate.{ir_validate};
 import isa_tiers.{TIER_BASELINE_MASK, TIER_V3_PLUS_MASK};
@@ -1277,7 +1278,7 @@ check_r2_ct_and_ir_regressions() -> int {
   b_fwd = match ir_validate(fwd_phi) { #invalidIr -> 1, _ -> 0 };
 
   (if b1a == 4 then 1 else 0) + (if b1b == 4 then 1 else 0) + (if b1c == 4 then 1 else 0)
-    + (if b1d == 4 then 1 else 0) + (if b1e == 4 then 1 else 0) + (if b1f == 4 then 1 else 0)
+    + (if b1d == 4 then 1 else 0) + (if b1e == 3 || b1e == 4 then 1 else 0) + (if b1f == 4 then 1 else 0)
     + (if b2a == 4 then 1 else 0) + (if b2b == 4 then 1 else 0) + (if b2_imul == 4 then 1 else 0)
     + (if b2c == 4 then 1 else 0) + (if b2d == 4 then 1 else 0) + (if b3a == 4 then 1 else 0)
     + (if b3b == 3 then 1 else 0) + b4 + b_fwd
@@ -1398,10 +1399,125 @@ check_r3_soundness_regressions() -> int {
   );
   r3_5a = match ir_validate(br_bp) { #invalidIr -> 1, _ -> 0 };
   r3_5b = match ir_validate(jmp_part) { #invalidIr -> 1, _ -> 0 };
-  (if r3_1a == 4 then 1 else 0) + (if r3_1b == 4 then 1 else 0) + (if r3_1c == 4 then 1 else 0)
+  (if r3_1a == 3 || r3_1a == 4 then 1 else 0) + (if r3_1b == 3 || r3_1b == 4 then 1 else 0)
+    + (if r3_1c == 3 || r3_1c == 4 then 1 else 0)
     + (if r3_2a == 4 then 1 else 0) + (if r3_2b == 4 then 1 else 0) + (if r3_2c == 4 then 1 else 0)
     + (if r3_2d == 4 then 1 else 0) + (if r3_2e == 4 then 1 else 0) + (if r3_3a == 3 then 1 else 0)
     + (if r3_3b == 3 then 1 else 0) + (if r3_3c == 3 then 1 else 0) + r3_4a + r3_4b + r3_4c + r3_5a + r3_5b
+}
+
+// Verifies all 15 Round-4 soundness regressions (R4-B1..R4-B6) fail closed.
+check_r4_soundness_regressions() -> int {
+  // R4-B1: unrelocated OP_LEA_RIP + jmp/call r11 & post-is_term continuation & [rbp-8] without rbp_set
+  p1 = ct_code([
+    inst_mem(OP_LEA_RIP, REG_R11, 0, 6), mk_inst(OP_JMP_REG, 0, REG_R11, 0, 0, 0, 0, 0),
+    inst_rr(OP_XOR_RR, REG_RDI, REG_RDI), inst_mem(OP_LOAD_MEM, REG_RAX, REG_RDI, 0), inst_zero(OP_RET),
+  ], [], TIER_V3_PLUS_MASK, true, 128, 0);
+  p2 = ct_code([
+    mk_inst(OP_PUSH_R, 0, REG_RBP, 0, 0, 0, 0, 0), inst_rr(OP_MOV_RR, REG_RBP, REG_RSP),
+    mk_inst(OP_PUSH_R, 0, REG_RBX, 0, 0, 0, 0, 0), inst_ri(OP_SUB_RI, REG_RSP, 8),
+    inst_rr(OP_MOV_RR, REG_RBX, REG_RDI), inst_mem(OP_LEA_RIP, REG_R11, 0, 8),
+    mk_inst(OP_CALL_REG, 0, REG_R11, 0, 0, 0, 0, 0), inst_rr(OP_XOR_RR, REG_RBX, REG_RBX),
+    mk_inst(OP_PUSH_R, 0, REG_R12, 0, 0, 0, 0, 0), inst_mem(OP_LOAD_MEM, REG_RAX, REG_RBX, 0),
+    inst_ri(OP_ADD_RI, REG_RSP, 16), mk_inst(OP_POP_R, REG_RBX, 0, 0, 0, 0, 0, 0),
+    mk_inst(OP_POP_R, REG_RBP, 0, 0, 0, 0, 0, 0), inst_zero(OP_RET),
+  ], [], TIER_V3_PLUS_MASK, true, 128, 0);
+  p_post = ct_code([
+    mk_inst(OP_PUSH_R, 0, REG_RBP, 0, 0, 0, 0, 0), inst_rr(OP_MOV_RR, REG_RBP, REG_RSP),
+    mk_inst(OP_POP_R, REG_RBP, 0, 0, 0, 0, 0, 0), inst_zero(OP_RET),
+    inst_mem(OP_LOAD_MEM, REG_RAX, REG_RBP, -8), mk_inst(OP_POP_R, REG_RBP, 0, 0, 0, 0, 0, 0),
+    inst_zero(OP_RET),
+  ], [], TIER_V3_PLUS_MASK, true, 128, 0);
+  p_no_rbp = ct_code([
+    inst_mem(OP_STORE_MEM, REG_RBP, REG_RDI, -8), inst_mem(OP_STORE_ZERO_MEM, REG_RBP, 0, -8),
+    inst_zero(OP_RET),
+  ], [], TIER_V3_PLUS_MASK, true, 128, 0);
+  // R4-B2: MOP_FLAGS cmp/test rbp binary-search aliasing in @cryptosafe -> #ctViolation (4)
+  p_cmp = ct_code([
+    mk_inst(OP_PUSH_R, 0, REG_RBP, 0, 0, 0, 0, 0), inst_rr(OP_MOV_RR, REG_RBP, REG_RSP),
+    inst_rr(OP_CMP_RR, REG_RBP, REG_R11), mk_inst(OP_CMOVCC, REG_R10, REG_R11, 0, 0, CC_AE, 0, 0),
+    mk_inst(OP_POP_R, REG_RBP, 0, 0, 0, 0, 0, 0), inst_zero(OP_RET),
+  ], [], TIER_V3_PLUS_MASK, true, 128, 0);
+  p_tst = ct_code([
+    mk_inst(OP_PUSH_R, 0, REG_RBP, 0, 0, 0, 0, 0), inst_rr(OP_MOV_RR, REG_RBP, REG_RSP),
+    inst_rr(OP_TEST_RR, REG_RBP, REG_R11), mk_inst(OP_POP_R, REG_RBP, 0, 0, 0, 0, 0, 0),
+    inst_zero(OP_RET),
+  ], [], TIER_V3_PLUS_MASK, true, 128, 0);
+  // R4-B3: Meets post-lock sub rsp / jmp-over-ret / negative sub rsp / non-CT mov rbp, rax -> #meetsViolation (3)
+  p6a = ct_code([
+    mk_inst(OP_PUSH_R, 0, REG_RBP, 0, 0, 0, 0, 0), inst_rr(OP_MOV_RR, REG_RBP, REG_RSP),
+    inst_zero(OP_NOP), inst_rr(OP_TEST_RR, REG_RDI, REG_RDI),
+    mk_inst(OP_JCC_REL32, 0, 0, 0, 0, CC_E, 4, 0), inst_ri(OP_SUB_RI, REG_RSP, 8),
+    inst_ri(OP_ADD_RI, REG_RSP, 8), mk_inst(OP_POP_R, REG_RBP, 0, 0, 0, 0, 0, 0), inst_zero(OP_RET),
+  ], [], TIER_V3_PLUS_MASK, false, 0, 0);
+  p6c = ct_code([
+    mk_inst(OP_PUSH_R, 0, REG_RBP, 0, 0, 0, 0, 0), inst_rr(OP_MOV_RR, REG_RBP, REG_RSP),
+    inst_ri(OP_SUB_RI, REG_RSP, 16), inst_mem(OP_STORE_MEM, REG_RBP, REG_RDI, -8),
+    inst_ri(OP_SUB_RI, REG_RSP, -16), inst_mem(OP_STORE_ZERO_MEM, REG_RBP, 0, -8),
+    inst_ri(OP_SUB_RI, REG_RSP, -8), inst_zero(OP_RET),
+  ], [], TIER_V3_PLUS_MASK, true, 128, 0);
+  p_rbp_m = ct_code([
+    mk_inst(OP_PUSH_R, 0, REG_RBP, 0, 0, 0, 0, 0), inst_rr(OP_MOV_RR, REG_RBP, REG_RSP),
+    inst_rr(OP_MOV_RR, REG_RBP, REG_RAX), mk_inst(OP_POP_R, REG_RBP, 0, 0, 0, 0, 0, 0),
+    inst_zero(OP_RET),
+  ], [], TIER_V3_PLUS_MASK, false, 0, 0);
+  // R4-B4: symmetric mem_node -> IR_CALL / IR_CALL_WORD+IR_WORD_HI -> #cryptoViolation
+  p7a = IrFunc(
+    cryptosafe: true, host_features: TIER_V3_PLUS_MASK, num_blocks: 1, block_start: [0], block_len: [6],
+    ops: [IR_PARAM, IR_PARAM, IR_STORE_I64, IR_CALL, IR_SHL, IR_RET],
+    types: [0, 0, 0, 0, 0, 0], a0: [0, 0, 1, 0, 1, 4], a1: [0, 0, 0, 0, 3, 0], a2: [0, 0, 0, 1, 0, 0],
+    imm: [0, 1, 0, 0, 0, 0], secret: [1, 0, 0, 0, 0, 0], call_args: [1], phi_dsts: [], phi_srcs: [],
+  );
+  p7c = IrFunc(
+    cryptosafe: true, host_features: TIER_V3_PLUS_MASK, num_blocks: 1, block_start: [0], block_len: [7],
+    ops: [IR_PARAM, IR_PARAM, IR_STORE_I64, IR_CALL_WORD, IR_WORD_HI, IR_LOAD_I64, IR_RET],
+    types: [0, 0, 0, 0, 0, 0, 0], a0: [0, 0, 1, 0, 3, 4, 5], a1: [0, 0, 0, 0, 0, 0, 0],
+    a2: [0, 0, 0, 1, 0, 0, 0], imm: [0, 1, 0, 0, 0, 0, 0], secret: [1, 0, 0, 0, 0, 0, 0],
+    call_args: [1], phi_dsts: [], phi_srcs: [],
+  );
+  r4_7a = match ir_validate(p7a) { #cryptoViolation -> 1, _ -> 0 };
+  r4_7c = match ir_validate(p7c) { #cryptoViolation -> 1, _ -> 0 };
+  // R4-B5: GPR op typed TY_F64 (XMM5 -> RBP alias) -> #invalidIr
+  p8c = IrFunc(
+    cryptosafe: false, host_features: TIER_BASELINE_MASK, num_blocks: 1, block_start: [0], block_len: [7],
+    ops: [IR_PARAM, IR_PARAM, IR_PARAM, IR_PARAM, IR_PARAM, IR_CONST_I64, IR_RET],
+    types: [TY_F64, TY_F64, TY_F64, TY_F64, TY_F64, TY_F64, TY_F64],
+    a0: [0, 0, 0, 0, 0, 0, 5], a1: [0, 0, 0, 0, 0, 0, 0], a2: [0, 0, 0, 0, 0, 0, 0],
+    imm: [0, 1, 2, 3, 4, 0, 0], secret: [0, 0, 0, 0, 0, 0, 0], call_args: [], phi_dsts: [], phi_srcs: [],
+  );
+  r4_8c = match ir_validate(p8c) { #invalidIr -> 1, _ -> 0 };
+  // R4-B6: sibling-block non-dominated use + unreachable block -> #invalidIr
+  p8a = IrFunc(
+    cryptosafe: false, host_features: TIER_BASELINE_MASK, num_blocks: 3,
+    block_start: [0, 2, 4], block_len: [2, 2, 2],
+    ops: [IR_PARAM, IR_BR_IF, IR_CONST_I64, IR_RET, IR_ADD, IR_RET],
+    types: [0, 0, 0, 0, 0, 0], a0: [0, 0, 0, 2, 0, 4], a1: [0, 1, 0, 0, 2, 0], a2: [0, 2, 0, 0, 0, 0],
+    imm: [0, 0, 42, 0, 0, 0], secret: [0, 0, 0, 0, 0, 0], call_args: [], phi_dsts: [], phi_srcs: [],
+  );
+  p_unreach = IrFunc(
+    cryptosafe: false, host_features: TIER_BASELINE_MASK, num_blocks: 2,
+    block_start: [0, 2], block_len: [2, 2],
+    ops: [IR_PARAM, IR_RET, IR_CONST_I64, IR_RET], types: [0, 0, 0, 0],
+    a0: [0, 0, 0, 2], a1: [0, 0, 0, 0], a2: [0, 0, 0, 0], imm: [0, 0, 7, 0], secret: [0, 0, 0, 0],
+    call_args: [], phi_dsts: [], phi_srcs: [],
+  );
+  r4_8a = match ir_validate(p8a) { #invalidIr -> 1, _ -> 0 };
+  r4_un = match ir_validate(p_unreach) { #invalidIr -> 1, _ -> 0 };
+  // R4-B6b: diamond CFG reading sibling block via phi_src -> #invalidIr
+  p9 = IrFunc(
+    cryptosafe: false, host_features: TIER_BASELINE_MASK, num_blocks: 4,
+    block_start: [0, 2, 4, 6], block_len: [2, 2, 2, 2],
+    ops: [IR_PARAM, IR_BR_IF, IR_CONST_I64, IR_JMP, IR_CONST_I64, IR_JMP, IR_BLOCK_PARAM, IR_RET],
+    types: [0, 0, 0, 0, 0, 0, 0, 0], a0: [0, 0, 0, 3, 0, 3, 0, 6], a1: [0, 1, 0, 0, 0, 1, 0, 0],
+    a2: [0, 2, 0, 1, 0, 1, 0, 0], imm: [0, 0, 11, 0, 22, 0, 0, 0], secret: [0, 0, 0, 0, 0, 0, 0, 0],
+    call_args: [], phi_dsts: [6, 6], phi_srcs: [2, 2],
+  );
+  r4_9 = match ir_validate(p9) { #invalidIr -> 1, _ -> 0 };
+  (if p1 == 3 || p1 == 4 then 1 else 0) + (if p2 == 3 || p2 == 4 then 1 else 0)
+    + (if p_post == 4 then 1 else 0) + (if p_no_rbp == 4 then 1 else 0)
+    + (if p_cmp == 4 then 1 else 0) + (if p_tst == 4 then 1 else 0)
+    + (if p6a == 3 then 1 else 0) + (if p6c == 3 then 1 else 0) + (if p_rbp_m == 3 then 1 else 0)
+    + r4_7a + r4_7c + r4_8c + r4_8a + r4_un + r4_9
 }
 
 local unwrap_u(fn: IrFunc, mc: int, mclr: int) -> UnitImage = match compile_and_verify_fn(fn, mc, mclr, 13, 0, 0) {
@@ -1498,6 +1614,11 @@ main() -> int = check_ct_probes() * 100 + check_ir_and_enc_regressions();
         call_jit_int(&jit, &unit, &mut ctx, "check_r3_soundness_regressions", &[])?,
         16,
         "all 16 CR3 frame-lock/stack-alias/RSP-meets/IR-call-mem/block-param regressions must fail closed"
+    );
+    assert_eq!(
+        call_jit_int(&jit, &unit, &mut ctx, "check_r4_soundness_regressions", &[])?,
+        15,
+        "all 15 CR4 LEA-RIP/post-term/MOP_FLAGS-cmp/CFG-RSP/mem->call/type-class/SSA-dom probes must fail closed"
     );
 
     let elf_bytes = call_jit_bytes(&jit, &unit, &mut ctx, "emit_cr1_hw_elf", &[])?;

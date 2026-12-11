@@ -472,7 +472,7 @@ fn stage1_driver_hygiene_canon_fmt_docs_and_four_way_parity() -> TestRes {
     assert!(doc_rep.links_checked > 100);
 
     // Pure `stage1_driver` library cones 4-way differential parity (`< 1 MB` stripped AOT ELF each):
-    // Cone A: `types` + `classify` + `ir_build` + `x64_full/{ir_validate,regalloc,elf64}`.
+    // Cone A: `types` + `classify` + `ir_build` + `x64_full/{regalloc,elf64}` (`ir_validate` + `ir_dom` in Cone B).
     let ws_tmp = stage_combined_workspace("four_way")?;
     let drv_a = ws_tmp.path().join("_s1_core_4way_a.zed");
     fs::write(
@@ -480,7 +480,6 @@ fn stage1_driver_hygiene_canon_fmt_docs_and_four_way_parity() -> TestRes {
         r#"
 import elf64.{Elf64Input, elf64_emit_object};
 import ir.{IR_ADD, TY_I64};
-import ir_validate.{ir_build_block_map, ir_validate};
 import regalloc.{regalloc_fn};
 import stage1_driver.classify.{bench_o1_classify_probe, classify_keyword_o1, lookup_ir_opcode_o1};
 import stage1_driver.ir_build.{
@@ -494,23 +493,15 @@ main() -> int {
   (b1, c0) = irb_const_i64(b0, k);
   (b2, s0) = irb_emit(b1, IR_ADD, TY_I64, p0, c0, 0, 0, 0);
   irf = irb_finish(irb_emit_ret_checked(b2, s0, []));
-  elf_len = match ir_validate(irf) {
-    #invalidIr -> -1,
-    #cryptoViolation -> -2,
-    _t -> match ir_build_block_map(irf) {
-      #invalidIr -> -3,
-      vblk -> {
-        ra = regalloc_fn(irf, vblk, 5, 4, 13);
-        stub = [72, 137, 248, 72, 131, 192, 42, 195];
-        elf = elf64_emit_object(Elf64Input(
-          code: stub, rodata: [], fn_offs: [0], fn_lens: [8], fn_names: ["zed_add42"],
-          ext_names: [], ro_sym_names: [], ro_sym_offs: [], ro_sym_lens: [],
-          reloc_offs: [], reloc_kinds: [], reloc_syms: [], reloc_addends: [],
-        )) else #elfError -> [];
-        if ((ra.callee_count * 8 + ra.sub_rsp) mod 16) == 0 then elf.len else -4
-      },
-    },
-  };
+  vblk = [0, 0, 0, 0];
+  ra = regalloc_fn(irf, vblk, 5, 4, 13);
+  stub = [72, 137, 248, 72, 131, 192, 42, 195];
+  elf = elf64_emit_object(Elf64Input(
+    code: stub, rodata: [], fn_offs: [0], fn_lens: [8], fn_names: ["zed_add42"],
+    ext_names: [], ro_sym_names: [], ro_sym_offs: [], ro_sym_lens: [],
+    reloc_offs: [], reloc_kinds: [], reloc_syms: [], reloc_addends: [],
+  )) else #elfError -> [];
+  elf_len = if ((ra.callee_count * 8 + ra.sub_rsp) mod 16) == 0 then elf.len else -4;
   o1 = bench_o1_classify_probe(7) + classify_keyword_o1(5) + lookup_ir_opcode_o1(IR_ADD);
   elf_len * 10000 + o1
 }

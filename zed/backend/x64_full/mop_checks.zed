@@ -1,0 +1,238 @@
+//! Pure decoding, `Meets` stack/branch-target helpers, and `@cryptosafe` frame/flag/epilogue predicates
+//! supporting `mop_verify.zed` in `zed/backend/x64_full/`.
+//!
+//! Pure module (`PortCaps = []`). Enforces `R4-B1` (relocated `OP_LEA_RIP`, single-exit `@cryptosafe`,
+//! `rbp_set` guard), `R4-B2` (`MOP_FLAGS` frame-pointer aliasing ban), and `R4-B3` (positive `sub/add rsp`
+//! immediates and CFG branch-target stack-balance consistency).
+
+import bytes_util.{gi};
+
+import decode.{decode_inst};
+
+import inst.{
+  OP_ADD_RI,
+  OP_CALL_REG,
+  OP_CALL_REL32,
+  OP_IDIV_R,
+  OP_JCC_REL32,
+  OP_JMP_REL32,
+  OP_LEA_MEM,
+  OP_LEA_RIP,
+  OP_NOP,
+  OP_POP_R,
+  OP_PUSH_R,
+  OP_SUB_RI,
+  OP_XORPD,
+  OP_XOR_RR,
+  REG_RBP,
+  REG_RSP,
+  X64Inst,
+};
+
+import isa_tiers.{isa_inst_is_doit_safe};
+
+import mop_lower.{MOP_FLAGS, MOP_ITE, MOP_LOAD, MOP_OPAQUE, MOP_SET_REG, MOP_STORE, MOP_SYS, MOp};
+
+/// Decoded instruction stream plus valid instruction boundary map.
+///
+/// ## Fields
+/// - [insts]: Decoded canonical `X64Inst` sequence.
+/// - [pcs]: Starting byte offset of each instruction.
+/// - [next_pcs]: End byte offset immediately following each instruction.
+/// - [pc_set]: Map from valid instruction start PC to `1`.
+struct DecodedStream { insts: [X64Inst], pcs: [int], next_pcs: [int], pc_set: Map(int, int) }
+
+/// Decodes raw machine code [buf] into a [DecodedStream] with exact instruction-boundary PCs.
+///
+/// ## Params
+/// - [buf]: Raw x86-64 machine-code byte sequence.
+///
+/// ## Returns
+/// [DecodedStream] on canonical decode, or `#decodeError` fail-closed.
+decode_with_pcs(buf: [int]) -> DecodedStream | #decodeError {
+  if buf.len == 0 { #decodeError } else {
+    st = loop {
+      initial off = 0;
+      initial .insts: [X64Inst] = [];
+      initial .pcs: [int] = [];
+      initial .npcs: [int] = [];
+      initial .pset: Map(int, int) = Map();
+      initial .ok = true;
+      while off < buf.len && ok;
+      match decode_inst(buf, off) {
+        #decodeError -> {
+          ok' = false;
+        },
+        res -> {
+          insts' = insts.push(res.inst);
+          pcs' = pcs.push(off);
+          npcs' = npcs.push(res.next_off);
+          pset' = pset.set(off, 1);
+          off' = res.next_off;
+        },
+      };
+    };
+    if st.ok then DecodedStream(
+      insts: st.insts,
+      pcs: st.pcs,
+      next_pcs: st.npcs,
+      pc_set: st.pset,
+    ) else #decodeError
+  }
+}
+
+/// Returns `true` iff bit [r] (`0..=15`) is set in bitmask [mask].
+bit_is_set(mask: int, r: int) -> bool = r >= 0 && r <= 15 && bitAnd(shr(mask, r), 1) != 0;
+
+/// Sets or clears bit [r] (`0..=15`) in bitmask [mask].
+bit_set(mask: int, r: int, on: bool) -> int = if r < 0 || r > 15 then mask else if on then bitOr(
+  mask,
+  shl(1, r),
+) else bitAnd(mask, bitXor(65535, shl(1, r)));
+
+/// Returns `true` iff GPR [r] is a stack/frame pointer (`REG_RBP` or `REG_RSP`).
+is_fp_reg(r: int) -> bool = r == REG_RBP || r == REG_RSP;
+
+/// Returns `true` iff [m] is an authorized `REG_RSP` update modeled by `Meets` stack tracking.
+allow_rsp_mop(op: int, inst_dst: int, m: MOp) -> bool = op == OP_PUSH_R
+  || op == OP_POP_R && inst_dst != REG_RSP && m.kind == MOP_SET_REG
+  || (op == OP_SUB_RI || op == OP_ADD_RI) && inst_dst == REG_RSP;
+
+/// Decoded per-instruction control/frame classification shared by `Meets` and `@cryptosafe` checks.
+///
+/// ## Fields
+/// - [is_rel_jmp]: `true` iff instruction is a relocated `OP_JMP_REL32`.
+/// - [is_rel_call]: `true` iff instruction is a relocated `OP_CALL_REL32`.
+/// - [is_rel_lea]: `true` iff instruction is a relocated `OP_LEA_RIP`.
+/// - [is_term]: `true` iff instruction is a terminator (`OP_RET`, `OP_JMP_REG`, or relocated `OP_JMP_REL32`).
+/// - [in_ep]: `true` once epilogue teardown has started.
+/// - [new_rsp]: Updated tracked `rsp_delta`.
+/// - [f_depth]: Locked steady-state `frame_depth`.
+/// - [f_locked]: `true` once steady-state frame depth is locked.
+/// - [rbp_init]: `true` iff this is the single legal prologue `mov rbp, rsp`.
+/// - [rbp_pop_m]: `true` iff this is a legal `Meets` epilogue `pop rbp`.
+/// - [push_rbp]: `true` iff this is the single legal initial prologue `push rbp`.
+struct InstFlags {
+  is_rel_jmp: bool,
+  is_rel_call: bool,
+  is_rel_lea: bool,
+  is_term: bool,
+  in_ep: bool,
+  new_rsp: int,
+  f_depth: int,
+  f_locked: bool,
+  rbp_init: bool,
+  rbp_pop_m: bool,
+  push_rbp: bool,
+}
+
+/// Rejects `@cryptosafe` stack/frame-pointer aliasing (`RBP`/`RSP`) across GPR, XMM, flags, memory, calls.
+ct_fp_mop_ok(
+  op: int,
+  inst_dst: int,
+  m: MOp,
+  fl: InstFlags,
+  rbp_set: bool,
+  rbp_popped: bool,
+) -> bool = if m.kind == MOP_SET_REG {
+  if m.flag == 3 { !is_fp_reg(m.src1) } else if !m.is_xmm && m.flag != 1 && m.flag != 4 {
+    !(is_fp_reg(m.src1) || is_fp_reg(m.src2)) || fl.rbp_init || allow_rsp_mop(op, inst_dst, m)
+  } else { true }
+} else if m.kind == MOP_FLAGS {
+  m.is_xmm || !(is_fp_reg(m.src1) || is_fp_reg(m.src2)) || allow_rsp_mop(op, inst_dst, m)
+} else if m.kind == MOP_ITE { !is_fp_reg(m.dst) && !is_fp_reg(m.src1) } else if m.kind == MOP_OPAQUE {
+  m.is_xmm || !is_fp_reg(m.dst) && !is_fp_reg(m.src1) && !is_fp_reg(m.src2)
+} else if m.kind == MOP_STORE {
+  (m.src1 != REG_RBP || rbp_set && !rbp_popped)
+    && (m.is_xmm || m.flag == 1 || !is_fp_reg(m.src2) || fl.push_rbp)
+} else if m.kind == MOP_LOAD {
+  (m.src1 != REG_RBP || rbp_set && !rbp_popped) && !is_fp_reg(m.src2)
+} else if m.kind == MOP_SYS { !is_fp_reg(m.src1) } else { true };
+
+/// Evaluates instruction-level `@cryptosafe` single-exit, relocation, LEA, and epilogue preconditions.
+ct_inst_ok(
+  seen_term: bool,
+  in_epilogue: bool,
+  dirty_count: int,
+  inst: X64Inst,
+  fl: InstFlags,
+  cryptosafe: bool,
+) -> bool = !cryptosafe
+  || !seen_term
+    && isa_inst_is_doit_safe(inst.op)
+    && (inst.op != OP_JMP_REL32 || fl.is_rel_jmp)
+    && (inst.op != OP_CALL_REL32 || fl.is_rel_call)
+    && (inst.op != OP_LEA_RIP || fl.is_rel_lea)
+    && (inst.op != OP_LEA_MEM || inst.src != REG_RBP && inst.src != REG_RSP)
+    && (!fl.is_rel_jmp || dirty_count == 0)
+    && (!in_epilogue
+      || inst.op == OP_POP_R
+      || inst.op == OP_ADD_RI && inst.dst == REG_RSP
+      || (inst.op == OP_XOR_RR || inst.op == OP_XORPD) && inst.dst == inst.src
+      || fl.is_term
+      || inst.op == OP_NOP);
+
+/// Computes the updated tracked `rsp` delta for [inst] under authorized stack instructions.
+step_rsp_delta(cur_rsp: int, inst: X64Inst) -> int {
+  op = inst.op;
+  if op == OP_PUSH_R { cur_rsp - 8 } else if op == OP_POP_R { cur_rsp + 8 } else if op == OP_SUB_RI
+    && inst.dst == REG_RSP { cur_rsp - inst.imm } else if op == OP_ADD_RI && inst.dst == REG_RSP {
+    cur_rsp + inst.imm
+  } else { cur_rsp }
+}
+
+/// Evaluates instruction-level `Meets` stack-balance, alignment, relocation, branch, and guard safety.
+meets_inst_ok(
+  frame_locked: bool,
+  guard_count: int,
+  inst: X64Inst,
+  next_pc: int,
+  pc_set: Map(int, int),
+  fl: InstFlags,
+) -> bool {
+  op = inst.op;
+  imm_rsp_ok = op != OP_SUB_RI && op != OP_ADD_RI || inst.dst != REG_RSP || inst.imm > 0;
+  grow_ok = !frame_locked || op != OP_PUSH_R && !(op == OP_SUB_RI && inst.dst == REG_RSP);
+  is_intra = op == OP_JCC_REL32
+    || op == OP_JMP_REL32 && !fl.is_rel_jmp
+    || op == OP_CALL_REL32 && !fl.is_rel_call;
+  br_ok = !is_intra
+    || !fl.in_ep
+      && fl.f_locked
+      && fl.new_rsp == fl.f_depth
+      && (pc_set.get(next_pc + inst.disp) else #notFound -> 0) != 0;
+  call_ok = op != OP_CALL_REL32 && op != OP_CALL_REG || !fl.in_ep && bitAnd(fl.new_rsp + 8, 15) == 0;
+  fl.new_rsp <= 0
+    && imm_rsp_ok
+    && grow_ok
+    && br_ok
+    && call_ok
+    && (!fl.is_term || fl.new_rsp == 0)
+    && (op != OP_LEA_RIP || fl.is_rel_lea)
+    && (op != OP_IDIV_R || guard_count > 0)
+}
+
+/// Verifies every intra-function branch/call target lands on a valid body PC with consistent `frame_depth`.
+///
+/// ## Params
+/// - [ds]: Decoded instruction stream.
+/// - [rel_set]: Relocated field byte-offset map.
+/// - [entry_ok]: Map from valid steady-state body PC to `1`.
+///
+/// ## Returns
+/// `true` iff every intra-function `jcc`/`jmp`/`call` target lands at a valid steady-state body PC.
+verify_branch_targets(ds: DecodedStream, rel_set: Map(int, int), entry_ok: Map(int, int)) -> bool {
+  empty_i = X64Inst(op: OP_NOP, dst: 0, src: 0, src2: 0, scale: 0, cc: 0, disp: 0, imm: 0);
+  loop k {
+    initial .ok = true;
+    while k < ds.insts.len && ok;
+    inst = ds.insts[k] else #outOfBounds -> empty_i;
+    op = inst.op;
+    npc = gi(ds.next_pcs, k, 0);
+    is_rel = (rel_set.get(npc - 4) else #notFound -> 0) != 0;
+    is_intra = op == OP_JCC_REL32 || (op == OP_JMP_REL32 || op == OP_CALL_REL32) && !is_rel;
+    if is_intra && (entry_ok.get(npc + inst.disp) else #notFound -> 0) == 0 {
+      ok' = false;
+    };
+  }.ok
+}

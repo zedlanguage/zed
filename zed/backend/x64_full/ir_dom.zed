@@ -1,0 +1,349 @@
+//! CFG reachability, Cooper-Harvey-Kennedy immediate dominators, `O(1)` Euler-tour SSA dominance queries, and
+//! opcode GPR-vs-XMM type-class validation for `IrFunc` in `zed/backend/x64_full/`.
+//!
+//! Pure module (`PortCaps = []`). Enforces strict register-class agreement (`R4-B5`) and true CFG SSA
+//! dominance over reachable blocks (`R4-B6`) in linear `O(N + B)` time with zero recursion.
+
+import bytes_util.{fill_ints, gi, si};
+
+import ir.{
+  IR_ADD,
+  IR_BR_IF,
+  IR_CALL_INDIRECT,
+  IR_CALL_WORD,
+  IR_CONST_F64,
+  IR_CONST_I64,
+  IR_F2I,
+  IR_FADD,
+  IR_FCMP,
+  IR_FDIV,
+  IR_FMA,
+  IR_FSQRT,
+  IR_I2F,
+  IR_JMP,
+  IR_LOAD_I64,
+  IR_POPCNT,
+  IR_RET_WORD,
+  IR_RODATA_ADDR,
+  IR_RODATA_F64,
+  IR_RODATA_LUT_LOAD,
+  IR_SELECT,
+  IR_SHL,
+  IR_STORE_I64,
+  IR_SYM_ADDR_ABS64,
+  IR_SYM_ADDR_PC32,
+  IR_TAIL_CALL_INDIRECT,
+  IR_WORD_HI,
+  IR_XOR,
+  IrFunc,
+  TY_F64,
+  ir_uses_a0,
+  ir_uses_a1,
+  ir_uses_a2,
+};
+
+/// Precomputed Euler-tour intervals `(tin, tout)` over the `idom` tree for `O(1)` dominance queries.
+///
+/// ## Fields
+/// - [tin]: Entry timestamp (`1..=num_blocks`) of each basic block in the dominator tree.
+/// - [tout]: Subtree exit timestamp (`1..=num_blocks`) of each basic block in the dominator tree.
+struct DomTree { tin: [int], tout: [int] }
+
+/// Returns `true` iff block [def_b] dominates block [use_b] in exact `O(1)` time.
+///
+/// ## Params
+/// - [dom]: Precomputed [DomTree].
+/// - [def_b]: Defining basic block index.
+/// - [use_b]: Using basic block index.
+///
+/// ## Returns
+/// `true` iff `def_b` dominates `use_b`.
+ir_dom_dominates(dom: DomTree, def_b: int, use_b: int) -> bool = gi(dom.tin, def_b, 1)
+  <= gi(dom.tin, use_b, 0)
+  && gi(dom.tout, use_b, 1) <= gi(dom.tout, def_b, 0);
+
+/// Validates GPR vs `TY_F64` XMM result and operand register-class agreement for instruction [i].
+///
+/// ## Params
+/// - [fn]: Candidate `IrFunc` whose operand indices have already passed bounds/def checks.
+/// - [i]: Instruction index `0..<fn.ops.len`.
+///
+/// ## Returns
+/// `true` iff result and operand type tags match the opcode's required register file.
+ir_op_types_ok(fn: IrFunc, i: int) -> bool {
+  op = gi(fn.ops, i, -1);
+  is_f = gi(fn.types, i, -1) == TY_F64;
+  gpr_res = op == IR_CONST_I64
+    || op >= IR_ADD && op <= IR_SELECT
+    || op == IR_FCMP
+    || op == IR_F2I
+    || op >= IR_POPCNT && op <= IR_LOAD_I64
+    || op == IR_RODATA_ADDR
+    || op == IR_RODATA_LUT_LOAD
+    || op == IR_SYM_ADDR_ABS64
+    || op == IR_SYM_ADDR_PC32
+    || op == IR_CALL_WORD
+    || op == IR_WORD_HI;
+  xmm_res = op == IR_CONST_F64
+    || op >= IR_FADD && op <= IR_FSQRT
+    || op == IR_I2F
+    || op == IR_FMA
+    || op == IR_RODATA_F64;
+  res_ok = (!gpr_res || !is_f) && (!xmm_res || is_f);
+  f0 = ir_uses_a0(op) && gi(fn.types, gi(fn.a0, i, 0), -1) == TY_F64;
+  a0_gpr = op >= IR_ADD && op <= IR_SELECT
+    || op == IR_I2F
+    || op >= IR_POPCNT && op <= IR_STORE_I64
+    || op == IR_RODATA_LUT_LOAD
+    || op == IR_CALL_INDIRECT
+    || op == IR_WORD_HI
+    || op == IR_BR_IF
+    || op == IR_RET_WORD
+    || op == IR_TAIL_CALL_INDIRECT;
+  a0_xmm = op >= IR_FADD && op <= IR_FCMP || op == IR_F2I || op == IR_FMA;
+  a0_ok = (!a0_gpr || !f0) && (!a0_xmm || f0);
+  f1 = ir_uses_a1(op) && gi(fn.types, gi(fn.a1, i, 0), -1) == TY_F64;
+  a1_gpr = op >= IR_ADD && op <= IR_XOR
+    || op >= IR_SHL && op <= IR_SELECT
+    || op == IR_STORE_I64
+    || op == IR_RET_WORD;
+  a1_xmm = op >= IR_FADD && op <= IR_FDIV || op == IR_FCMP || op == IR_FMA;
+  a1_ok = (!a1_gpr || !f1) && (!a1_xmm || f1);
+  f2 = ir_uses_a2(op) && gi(fn.types, gi(fn.a2, i, 0), -1) == TY_F64;
+  a2_ok = (op != IR_SELECT || !f2) && (op != IR_FMA || f2);
+  res_ok && a0_ok && a1_ok && a2_ok
+}
+
+/// Outgoing basic-block successor arrays `(s0, s1)` (`-1` when absent).
+local struct CfgSuccs { s0: [int], s1: [int] }
+
+/// Extracts outgoing block successors `(s0, s1)` for every basic block, failing closed on OOB targets.
+local cfg_succs(fn: IrFunc) -> CfgSuccs | #invalidIr {
+  nb = fn.num_blocks;
+  st = loop b {
+    initial .s0 = fill_ints(nb, -1);
+    initial .s1 = fill_ints(nb, -1);
+    initial .ok = true;
+    while b < nb && ok;
+    tidx = gi(fn.block_start, b, 0) + gi(fn.block_len, b, 0) - 1;
+    op = gi(fn.ops, tidx, -1);
+    tj = gi(fn.a0, tidx, -1);
+    tb0 = gi(fn.a1, tidx, -1);
+    tb1 = gi(fn.a2, tidx, -1);
+    j_ok = tj >= 0 && tj < nb;
+    b_ok = tb0 >= 0 && tb0 < nb && tb1 >= 0 && tb1 < nb;
+    ok' = if op == IR_JMP then j_ok else if op == IR_BR_IF then b_ok else ok;
+    t_s0 = if op == IR_JMP && j_ok then tj else if op == IR_BR_IF && b_ok then tb0 else -1;
+    s0' = if t_s0 >= 0 then si(s0, b, t_s0) else s0;
+    s1' = if op == IR_BR_IF && b_ok then si(s1, b, if tb1 == tb0 then -1 else tb1) else s1;
+  };
+  if st.ok then CfgSuccs(s0: st.s0, s1: st.s1) else #invalidIr
+}
+
+/// Computes iterative DFS postorder from entry block `0`, failing closed if any block is unreachable.
+local cfg_postorder(nb: int, s0: [int], s1: [int]) -> [int] | #invalidIr {
+  res = loop {
+    initial stk_b = si(fill_ints(nb, 0), 0, 0);
+    initial stk_i = fill_ints(nb, 0);
+    initial seen = si(fill_ints(nb, 0), 0, 1);
+    initial sp = 1;
+    initial .post: [int] = [];
+    while sp > 0;
+    u = gi(stk_b, sp - 1, 0);
+    st = gi(stk_i, sp - 1, 0);
+    if st == 0 || st == 1 {
+      nxt_st = st + 1;
+      v = if st == 0 then gi(s0, u, -1) else gi(s1, u, -1);
+      push_v = v >= 0 && gi(seen, v, 1) == 0;
+      si_u = si(stk_i, sp - 1, nxt_st);
+      seen' = if push_v then si(seen, v, 1) else seen;
+      stk_b' = if push_v then si(stk_b, sp, v) else stk_b;
+      stk_i' = if push_v then si(si_u, sp, 0) else si_u;
+      sp' = if push_v then sp + 1 else sp;
+    } else {
+      post' = post.push(u);
+      sp' = sp - 1;
+    };
+  }.post;
+  if res.len == nb then res else #invalidIr
+}
+
+/// Builds CSR predecessor lists `(offs, csr)` from block successor arrays `(s0, s1)`.
+local cfg_preds_csr(nb: int, s0: [int], s1: [int]) -> ([int], [int]) {
+  cnt = loop b {
+    initial .c = fill_ints(nb + 1, 0);
+    while b < nb;
+    t0 = gi(s0, b, -1);
+    t1 = gi(s1, b, -1);
+    c1 = if t0 >= 0 then si(c, t0 + 1, gi(c, t0 + 1, 0) + 1) else c;
+    c' = if t1 >= 0 then si(c1, t1 + 1, gi(c1, t1 + 1, 0) + 1) else c1;
+  }.c;
+  offs = loop v {
+    initial .o = cnt;
+    while v < nb;
+    o' = si(o, v + 1, gi(o, v + 1, 0) + gi(o, v, 0));
+  }.o;
+  total = gi(offs, nb, 0);
+  csr = loop b {
+    initial .t = fill_ints(total, -1);
+    initial .cur = offs;
+    while b < nb;
+    t0 = gi(s0, b, -1);
+    t1 = gi(s1, b, -1);
+    p0 = if t0 >= 0 then gi(cur, t0, 0) else -1;
+    t_a = if t0 >= 0 then si(t, p0, b) else t;
+    c_a = if t0 >= 0 then si(cur, t0, p0 + 1) else cur;
+    p1 = if t1 >= 0 then gi(c_a, t1, 0) else -1;
+    t' = if t1 >= 0 then si(t_a, p1, b) else t_a;
+    cur' = if t1 >= 0 then si(c_a, t1, p1 + 1) else c_a;
+  }.t;
+  (offs, csr)
+}
+
+/// Cooper-Harvey-Kennedy dominator-tree intersection using RPO rank [rpo_pos].
+local chk_intersect(idom: [int], rpo_pos: [int], a: int, b: int) -> int = loop {
+  initial .f1 = a;
+  initial f2 = b;
+  while f1 != f2;
+  if gi(rpo_pos, f1, 0) > gi(rpo_pos, f2, 0) {
+    f1' = gi(idom, f1, 0);
+  } else {
+    f2' = gi(idom, f2, 0);
+  };
+}.f1;
+
+/// Folds immediate dominator candidate for block [b] across all processed predecessors.
+local cfg_step_idom_block(cur: [int], rpo_pos: [int], p_off: [int], p_csr: [int], b: int) -> int {
+  lo = gi(p_off, b, 0);
+  hi = gi(p_off, b + 1, lo);
+  loop j {
+    initial .acc = -1;
+    while lo + j < hi;
+    p = gi(p_csr, lo + j, -1);
+    if p >= 0 && gi(cur, p, -1) != -1 {
+      acc' = if acc == -1 then p else chk_intersect(cur, rpo_pos, p, acc);
+    };
+  }.acc
+}
+
+/// Result of one Cooper-Harvey-Kennedy immediate-dominator relaxation sweep.
+local struct IdomStep { cur: [int], ch: bool }
+
+/// Runs one RPO relaxation sweep over blocks `1..<nb`.
+local cfg_idom_pass(
+  nb: int,
+  idom: [int],
+  rpo: [int],
+  rpo_pos: [int],
+  p_off: [int],
+  p_csr: [int],
+) -> IdomStep {
+  st = loop k {
+    initial .cur = idom;
+    initial .ch = false;
+    while k < nb;
+    if k > 0 {
+      b = gi(rpo, k, 0);
+      ni = cfg_step_idom_block(cur, rpo_pos, p_off, p_csr, b);
+      upd = ni != -1 && ni != gi(cur, b, -1);
+      cur' = if upd then si(cur, b, ni) else cur;
+      ch' = ch || upd;
+    };
+  };
+  IdomStep(cur: st.cur, ch: st.ch)
+}
+
+/// Computes exact Cooper-Harvey-Kennedy immediate dominators `idom[0..nb]`.
+local cfg_compute_idom(nb: int, rpo: [int], rpo_pos: [int], p_off: [int], p_csr: [int]) -> [int] = loop {
+  initial .idom = si(fill_ints(nb, -1), 0, 0);
+  initial changed = true;
+  while changed;
+  step = cfg_idom_pass(nb, idom, rpo, rpo_pos, p_off, p_csr);
+  idom' = step.cur;
+  changed' = step.ch;
+}.idom;
+
+/// Builds Euler-tour `(tin, tout)` over the `idom` tree in exact `O(B)` time with zero recursion.
+local idom_euler_tour(nb: int, idom: [int]) -> DomTree {
+  cnt = loop b {
+    initial .c = fill_ints(nb + 1, 0);
+    while b < nb;
+    if b > 0 {
+      p = gi(idom, b, 0);
+      c' = si(c, p + 1, gi(c, p + 1, 0) + 1);
+    };
+  }.c;
+  offs = loop v {
+    initial .o = cnt;
+    while v < nb;
+    o' = si(o, v + 1, gi(o, v + 1, 0) + gi(o, v, 0));
+  }.o;
+  ch = loop b {
+    initial .t = fill_ints(gi(offs, nb, 0), 0);
+    initial .cur = offs;
+    while b < nb;
+    if b > 0 {
+      p = gi(idom, b, 0);
+      pos = gi(cur, p, 0);
+      t' = si(t, pos, b);
+      cur' = si(cur, p, pos + 1);
+    };
+  }.t;
+  res = loop {
+    initial stk_b = si(fill_ints(nb, 0), 0, 0);
+    initial stk_c = si(fill_ints(nb, 0), 0, gi(offs, 0, 0));
+    initial .tin = si(fill_ints(nb, 0), 0, 1);
+    initial .tout = fill_ints(nb, 0);
+    initial sp = 1;
+    initial clk = 1;
+    while sp > 0;
+    u = gi(stk_b, sp - 1, 0);
+    ci = gi(stk_c, sp - 1, 0);
+    if ci < gi(offs, u + 1, 0) {
+      v = gi(ch, ci, 0);
+      nc = clk + 1;
+      stk_b' = si(stk_b, sp, v);
+      stk_c' = si(si(stk_c, sp - 1, ci + 1), sp, gi(offs, v, 0));
+      tin' = si(tin, v, nc);
+      clk' = nc;
+      sp' = sp + 1;
+    } else {
+      tout' = si(tout, u, clk);
+      sp' = sp - 1;
+    };
+  };
+  DomTree(tin: res.tin, tout: res.tout)
+}
+
+/// Builds [DomTree] from validated DFS postorder [post] and block successors `(s0, s1)`.
+local cfg_build_from_post(nb: int, s0: [int], s1: [int], post: [int]) -> DomTree {
+  rpo_st = loop k {
+    initial .r = fill_ints(nb, 0);
+    initial .rp = fill_ints(nb, 0);
+    while k < nb;
+    b = gi(post, nb - 1 - k, 0);
+    r' = si(r, k, b);
+    rp' = si(rp, b, k);
+  };
+  p_off, p_csr = cfg_preds_csr(nb, s0, s1);
+  idom = cfg_compute_idom(nb, rpo_st.r, rpo_st.rp, p_off, p_csr);
+  idom_euler_tour(nb, idom)
+}
+
+/// Validates CFG reachability from block `0` and builds the `O(1)` Euler-tour [DomTree].
+///
+/// ## Params
+/// - [fn]: Candidate `IrFunc` whose block boundaries have already been validated.
+///
+/// ## Returns
+/// [DomTree] for `O(1)` dominance queries, or `#invalidIr` if any edge is OOB or any block is unreachable.
+ir_build_dom_tree(fn: IrFunc) -> DomTree | #invalidIr {
+  nb = fn.num_blocks;
+  match cfg_succs(fn) {
+    #invalidIr -> #invalidIr,
+    succ -> match cfg_postorder(nb, succ.s0, succ.s1) {
+      #invalidIr -> #invalidIr,
+      post -> cfg_build_from_post(nb, succ.s0, succ.s1, post),
+    },
+  }
+}
