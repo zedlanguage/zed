@@ -124,7 +124,11 @@ local probe_runs(d: SyntaxDiag, src: Utf8String) -> [RunOut] {
     while i < d.repairs.len;
     r = d.repairs[i] else #outOfBounds -> syntax_repair_multi("", []);
     runs' = runs.push(probe_run(r, src));
-    edits' = edits ++ r.edits;
+    edits' = loop j {
+      initial .es = edits;
+      while j < r.edits.len;
+      es' = match r.edits[j] else #outOfBounds -> #none { #none -> es, e -> es.push(e) };
+    }.es;
   };
   if d.repairs.len == 0 then st.runs else st.runs.push(probe_run(syntax_repair_multi("all", st.edits), src))
 }

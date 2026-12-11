@@ -22,6 +22,7 @@ import types.dnf.domain_parts.{
   int_domain_empty_fallback,
   int_domain_meet,
   int_domain_reduce,
+  push_doms,
 };
 
 import types.dnf.scalar_float.{intersect_int_spans, negate_int_spans};
@@ -144,6 +145,13 @@ local int_set_into_clauses(s: IntSet) -> [IntClause] = match s {
   #general(clauses) -> clauses,
 };
 
+/// Appends every [IntClause] from [src] onto [dst] in place.
+local push_int_clauses(dst: [IntClause], src: [IntClause]) -> [IntClause] = loop i {
+  initial .out = dst;
+  while i < src.len;
+  out' = out.push(src[i] else #outOfBounds -> int_clause_empty());
+}.out;
+
 /// Merges [src] clauses into [dst], coalescing negation-free single clauses.
 ///
 /// ## Params
@@ -156,10 +164,10 @@ local merge_into_clauses(dst: [IntClause], src: [IntClause]) -> [IntClause] = if
   && src.len == 1 {
   c0 = dst[0] else #outOfBounds -> int_clause_empty();
   c1 = src[0] else #outOfBounds -> int_clause_empty();
-  if c0.neg.len == 0 && c1.neg.len == 0 { [IntClause(pos: c0.pos.concat(c1.pos), neg: c0.neg)] } else {
-    dst.concat(src)
+  if c0.neg.len == 0 && c1.neg.len == 0 { [IntClause(pos: push_doms(c0.pos, c1.pos), neg: c0.neg)] } else {
+    push_int_clauses(dst, src)
   }
-} else { dst.concat(src) };
+} else { push_int_clauses(dst, src) };
 
 /// Exact `$O(n \log n)$` union of a list of [IntSet]s (merging pure spans once at the end).
 ///
@@ -182,7 +190,11 @@ int_set_union_many(items: [IntSet]) -> IntSet {
     } else {
       match item {
         #pure(spans) -> {
-          pure_spans' = pure_spans.concat(spans);
+          pure_spans' = loop k {
+            initial .acc = pure_spans;
+            while k < spans.len;
+            acc' = match spans[k] else #outOfBounds -> #none { #none -> acc, sp -> acc.push(sp) };
+          }.acc;
         },
         #general(g) -> {
           merged_p = merge_int_spans(pure_spans);
@@ -423,7 +435,7 @@ local intersect_int_clauses(a: [IntClause], b: [IntClause]) -> IntSetRes = if a.
           match pos_res {
             #refusal(r) -> #refusal(r),
             #ok(pos) -> if pos.len == 0 { #ok(cur) } else {
-              #ok(cur.push(IntClause(pos:, neg: ca.neg.concat(cb.neg))))
+              #ok(cur.push(IntClause(pos:, neg: push_doms(ca.neg, cb.neg))))
             },
           }
         },

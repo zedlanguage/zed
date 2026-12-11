@@ -180,16 +180,30 @@ local unfold_child_regions(m: ZirModule, nid: int) -> [int] = if nid < 0 || nid 
 /// - [referenced]: Every value read as a node input or region result in visit order.
 struct InnerWalk { inner: Map(int, bool), referenced: [int] }
 
+/// Appends every integer from [src] onto [dst] in place.
+///
+/// ## Params
+/// - [dst]: Destination integer array.
+/// - [src]: Source integer array.
+///
+/// ## Returns
+/// Extended integer array.
+push_all_ints(dst: [int], src: [int]) -> [int] = loop i {
+  initial .out = dst;
+  while i < src.len;
+  out' = out.push(get_int(src, i, -1));
+}.out;
+
 /// Walks the region tree under [root] with an explicit LIFO stack.
 local walk_inner_regions(m: ZirModule, root: int) -> InnerWalk {
   empty_inner: Map(int, bool) = Map();
+  ei: [int] = [];
   w = loop {
     initial stack: [int] = [root];
     initial .inner = empty_inner;
     initial .refs: [int] = [];
     while stack.len > 0;
-    rid = get_int(stack, stack.len - 1, -1);
-    rest = stack.slice(0, stack.len - 1);
+    (rest, rid) = stack.pop() else #empty -> (ei, -1);
     if inner.contains(rid) {
       stack' = rest;
     } else if rid < 0 || rid >= m.regions.len {
@@ -200,11 +214,11 @@ local walk_inner_regions(m: ZirModule, root: int) -> InnerWalk {
       inner' = inner.set(rid, true);
       scan = loop ni {
         initial .st = rest;
-        initial .rf = refs.concat(reg.results);
+        initial .rf = push_all_ints(refs, reg.results);
         while ni < reg.nodes.len;
         nid = get_int(reg.nodes, ni, -1);
-        rf' = rf.concat(node_inputs_arr(m, nid));
-        st' = st.concat(unfold_child_regions(m, nid));
+        rf' = push_all_ints(rf, node_inputs_arr(m, nid));
+        st' = push_all_ints(st, unfold_child_regions(m, nid));
       };
       refs' = scan.rf;
       stack' = scan.st;
@@ -266,7 +280,7 @@ local emit_unfold_gamma(
     t.region,
     t.node,
     #gamma(IdSpan(start: br_start, len: 2)),
-    [cont1].concat(next1),
+    push_all_ints([cont1], next1),
     out_facts,
     span,
   );

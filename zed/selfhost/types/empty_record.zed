@@ -171,7 +171,11 @@ local schedule_record_tuple(
   }.acc;
   gw = goal_alloc(pool, #tupleWork(tuple_work_new_for_params(coords.len, coords, boxes)));
   if unmentioned.len == 0 { SchedOut(pool: gw.pool, out: out.push(gw.id), ok: true) } else {
-    any_goals = [gw.id].concat(reverse_ints(unmentioned));
+    any_goals = loop k {
+      initial .acc = [gw.id];
+      while k < unmentioned.len;
+      acc' = acc.push(unmentioned[unmentioned.len - 1 - k] else #outOfBounds -> 0);
+    }.acc;
     ga = goal_alloc_any(gw.pool, any_goals, opt_memo_none());
     SchedOut(pool: ga.pool, out: out.push(ga.id), ok: true)
   }

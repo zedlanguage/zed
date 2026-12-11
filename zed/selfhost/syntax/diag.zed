@@ -255,10 +255,10 @@ diag_stable_order(n: int, cmp: (int, int) -> int) -> [int] {
       while lo < n;
       mid = min(lo + width, n);
       hi = min(lo + 2 * width, n);
-      merged = loop {
+      out' = loop {
         initial i = lo;
         initial j = mid;
-        initial .run: [int] = [];
+        initial .run: [int] = out;
         while i < mid || j < hi;
         x = cur[i] else #outOfBounds -> 0;
         y = cur[j] else #outOfBounds -> 0;
@@ -268,7 +268,6 @@ diag_stable_order(n: int, cmp: (int, int) -> int) -> [int] {
         i' = if left then i + 1 else i;
         j' = if left then j else j + 1;
       }.run;
-      out' = out ++ merged;
       lo' = hi;
     }.out;
     cur' = next;

@@ -195,7 +195,11 @@ shape_transpose_2m(shape: TensorShape) -> #ok(shape: TensorShape) | #err(err: Sh
   if k < 2 || k mod 2 != 0 { #err(err: #nonInvertibleRank(op: "transpose_2m", rank: k)) } else {
     m = k div 2;
     head = shape.axes.slice(m, k);
-    tail = shape.axes.slice(0, m);
-    #ok(shape: TensorShape(axes: head.concat(tail)))
+    axes = loop i {
+      initial .out = head;
+      while i < m;
+      out' = out.push(shape.axes[i] else #outOfBounds -> axis_unnamed(size_from_int(0)));
+    }.out;
+    #ok(shape: TensorShape(axes:))
   }
 }

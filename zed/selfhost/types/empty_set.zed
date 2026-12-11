@@ -143,11 +143,13 @@ schedule_set_clause(
   out: [int],
 ) -> SchedOut {
   is_universe = pos_conj.len == 0 && pos_disj.len == 0;
-  all_pos = pos_conj.concat(pos_disj);
   has_set = loop i {
-    while i < all_pos.len;
     initial .hit = false;
-    hit' = hit || is_set_node(arena, all_pos[i] else #outOfBounds -> arena.never.raw);
+    while i < pos_conj.len + pos_disj.len && !hit;
+    pid = if i < pos_conj.len { pos_conj[i] else #outOfBounds -> arena.never.raw } else {
+      pos_disj[i - pos_conj.len] else #outOfBounds -> arena.never.raw
+    };
+    hit' = is_set_node(arena, pid);
   }.hit;
   neg_cons = extract_set_constraints(arena, neg);
   if !is_universe && !has_set {

@@ -300,7 +300,11 @@ loaded_prelude_to_config(lp: LoadedPrelude, interner: StringInterner) -> (String
     };
     utys' = step.ts;
     usts' = step.ss;
-    uvals' = uvals ++ u_vals;
+    uvals' = loop k {
+      initial .acc = uvals;
+      while k < u_vals.len;
+      acc' = acc.push(u_vals[k] else #outOfBounds -> SymId(raw: 0));
+    }.acc;
   };
   cfg = cfg0 with {
     unit_types = sort_dedup_syms(acc.utys),

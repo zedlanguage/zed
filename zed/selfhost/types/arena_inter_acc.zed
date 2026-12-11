@@ -245,3 +245,26 @@ sort_record_fields(xs: [RecordField]) -> [RecordField] {
     }.cur
   }
 }
+
+/// Collects all fields of an open-record list [records] into one flat array in place.
+///
+/// ## Params
+/// - [records]: Positive open structural record constraints.
+///
+/// ## Returns
+/// Concatenated `[RecordField]` array.
+collect_open_record_fields(records: [RecordType]) -> [RecordField] {
+  empty_fs: [RecordField] = [];
+  def_r = RecordType(fields: empty_fs, open: true);
+  def_f = RecordField(name: 0, ty: TypeId(raw: 0));
+  loop i {
+    initial .acc: [RecordField] = empty_fs;
+    while i < records.len;
+    r = records[i] else #outOfBounds -> def_r;
+    acc' = loop j {
+      initial .out = acc;
+      while j < r.fields.len;
+      out' = out.push(r.fields[j] else #outOfBounds -> def_f);
+    }.out;
+  }.acc
+}

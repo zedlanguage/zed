@@ -6,7 +6,14 @@
 
 import types.arena_ctors.{arena_atom, arena_atom_payload, arena_float, arena_int_domain};
 
-import types.arena_inter_acc.{InterAcc, inter_absorb, inter_acc_new, retain_without_id, sort_record_fields};
+import types.arena_inter_acc.{
+  InterAcc,
+  collect_open_record_fields,
+  inter_absorb,
+  inter_acc_new,
+  retain_without_id,
+  sort_record_fields,
+};
 
 import types.arena_intern.{arena_intern_raw};
 
@@ -273,15 +280,8 @@ intersect_records(arena: TypeArena, records: [RecordType]) -> InterRecOut {
         },
       }
     } else {
-      // Every record is open: concatenate all fields and normalize the duplicates.
-      raw_all = loop {
-        initial i = 0;
-        initial .acc: [RecordField] = [];
-        while i < records.len;
-        r = records[i] else #outOfBounds -> def_r;
-        i' = i + 1;
-        acc' = acc ++ r.fields;
-      }.acc;
+      // Every record is open: collect all fields in place and normalize the duplicates.
+      raw_all = collect_open_record_fields(records);
       if raw_all.len == 0 { InterRecOut(arena:, rec: RecordType(fields: [], open: true)) } else {
         nf = normalize_record_fields(arena, raw_all);
         match nf.fields {

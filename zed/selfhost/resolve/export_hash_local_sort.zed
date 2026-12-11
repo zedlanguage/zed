@@ -52,20 +52,21 @@ digest_list_eq(a: [Digest], b: [Digest]) -> bool = if a.len != b.len { false } e
   }.same
 };
 
-/// Merges two adjacent sorted `Digest` runs inside [xs] in `O(hi - lo)`.
+/// Merges two adjacent sorted `Digest` runs inside [xs] directly onto [dst] in `O(hi - lo)`.
 ///
 /// ## Params
 /// - [xs]: Source digest array.
 /// - [lo]: Start of left run.
 /// - [mid]: Boundary between runs.
 /// - [hi]: End of right run.
+/// - [dst]: Destination array extended in place.
 ///
 /// ## Returns
-/// Merged ascending digest slice.
-local merge_digest_runs(xs: [Digest], lo: int, mid: int, hi: int) -> [Digest] = loop {
+/// Extended ascending digest array.
+local merge_digest_runs(xs: [Digest], lo: int, mid: int, hi: int, dst: [Digest]) -> [Digest] = loop {
   initial i = lo;
   initial j = mid;
-  initial .out: [Digest] = [];
+  initial .out: [Digest] = dst;
   while i < mid || j < hi;
   da: Digest = xs[i] else #outOfBounds -> digest_zero();
   db: Digest = xs[j] else #outOfBounds -> digest_zero();
@@ -98,7 +99,7 @@ sort_digests(xs: [Digest]) -> [Digest] {
         while lo < n;
         mid = if lo + width < n then lo + width else n;
         hi = if lo + 2 * width < n then lo + 2 * width else n;
-        out' = out ++ merge_digest_runs(cur, lo, mid, hi);
+        out' = merge_digest_runs(cur, lo, mid, hi, out);
         lo' = lo + 2 * width;
       }.out;
       cur' = next;
@@ -107,22 +108,23 @@ sort_digests(xs: [Digest]) -> [Digest] {
   }
 }
 
-/// Merges two adjacent sorted [DigestIdx] runs stably by `digest`.
+/// Merges two adjacent sorted [DigestIdx] runs stably by `digest` directly onto [dst].
 ///
 /// ## Params
 /// - [xs]: Source array.
 /// - [lo]: Left start.
 /// - [mid]: Split point.
 /// - [hi]: Right end.
+/// - [dst]: Destination array extended in place.
 ///
 /// ## Returns
-/// Merged slice.
-local merge_digest_idx_runs(xs: [DigestIdx], lo: int, mid: int, hi: int) -> [DigestIdx] {
+/// Extended sorted array.
+local merge_digest_idx_runs(xs: [DigestIdx], lo: int, mid: int, hi: int, dst: [DigestIdx]) -> [DigestIdx] {
   dummy = DigestIdx(digest: digest_zero(), idx: 0);
   loop {
     initial i = lo;
     initial j = mid;
-    initial .out: [DigestIdx] = [];
+    initial .out: [DigestIdx] = dst;
     while i < mid || j < hi;
     a: DigestIdx = xs[i] else #outOfBounds -> dummy;
     b: DigestIdx = xs[j] else #outOfBounds -> dummy;
@@ -156,7 +158,7 @@ sort_digest_idxs(xs: [DigestIdx]) -> [DigestIdx] {
         while lo < n;
         mid = if lo + width < n then lo + width else n;
         hi = if lo + 2 * width < n then lo + 2 * width else n;
-        out' = out ++ merge_digest_idx_runs(cur, lo, mid, hi);
+        out' = merge_digest_idx_runs(cur, lo, mid, hi, out);
         lo' = lo + 2 * width;
       }.out;
       cur' = next;
@@ -177,22 +179,23 @@ local cmp_named_sym(a: NamedSym, b: NamedSym) -> int = if a.name < b.name { -1 }
   1
 } else if a.sym.raw < b.sym.raw { -1 } else if a.sym.raw > b.sym.raw { 1 } else { 0 };
 
-/// Merges two adjacent sorted [NamedSym] runs.
+/// Merges two adjacent sorted [NamedSym] runs directly onto [dst].
 ///
 /// ## Params
 /// - [xs]: Source array.
 /// - [lo]: Left start.
 /// - [mid]: Split point.
 /// - [hi]: Right end.
+/// - [dst]: Destination array extended in place.
 ///
 /// ## Returns
-/// Merged slice.
-local merge_named_sym_runs(xs: [NamedSym], lo: int, mid: int, hi: int) -> [NamedSym] {
+/// Extended sorted array.
+local merge_named_sym_runs(xs: [NamedSym], lo: int, mid: int, hi: int, dst: [NamedSym]) -> [NamedSym] {
   dummy = NamedSym(name: "", sym: SymId(raw: 0));
   loop {
     initial i = lo;
     initial j = mid;
-    initial .out: [NamedSym] = [];
+    initial .out: [NamedSym] = dst;
     while i < mid || j < hi;
     a: NamedSym = xs[i] else #outOfBounds -> dummy;
     b: NamedSym = xs[j] else #outOfBounds -> dummy;
@@ -226,7 +229,7 @@ sort_named_syms(xs: [NamedSym]) -> [NamedSym] {
         while lo < n;
         mid = if lo + width < n then lo + width else n;
         hi = if lo + 2 * width < n then lo + 2 * width else n;
-        out' = out ++ merge_named_sym_runs(cur, lo, mid, hi);
+        out' = merge_named_sym_runs(cur, lo, mid, hi, out);
         lo' = lo + 2 * width;
       }.out;
       cur' = next;
@@ -248,22 +251,29 @@ local cmp_export_summary(a: ExportSummary, b: ExportSummary) -> int = if a.name 
   digest_cmp(a.digest, b.digest)
 };
 
-/// Merges two adjacent sorted `ExportSummary` runs.
+/// Merges two adjacent sorted `ExportSummary` runs directly onto [dst].
 ///
 /// ## Params
 /// - [xs]: Source array.
 /// - [lo]: Left start.
 /// - [mid]: Split point.
 /// - [hi]: Right end.
+/// - [dst]: Destination array extended in place.
 ///
 /// ## Returns
-/// Merged slice.
-local merge_summary_runs(xs: [ExportSummary], lo: int, mid: int, hi: int) -> [ExportSummary] {
+/// Extended sorted array.
+local merge_summary_runs(
+  xs: [ExportSummary],
+  lo: int,
+  mid: int,
+  hi: int,
+  dst: [ExportSummary],
+) -> [ExportSummary] {
   dummy = ExportSummary(name: "", kind: "", digest: digest_zero());
   loop {
     initial i = lo;
     initial j = mid;
-    initial .out: [ExportSummary] = [];
+    initial .out: [ExportSummary] = dst;
     while i < mid || j < hi;
     a: ExportSummary = xs[i] else #outOfBounds -> dummy;
     b: ExportSummary = xs[j] else #outOfBounds -> dummy;
@@ -297,7 +307,7 @@ sort_export_summaries(xs: [ExportSummary]) -> [ExportSummary] {
         while lo < n;
         mid = if lo + width < n then lo + width else n;
         hi = if lo + 2 * width < n then lo + 2 * width else n;
-        out' = out ++ merge_summary_runs(cur, lo, mid, hi);
+        out' = merge_summary_runs(cur, lo, mid, hi, out);
         lo' = lo + 2 * width;
       }.out;
       cur' = next;
@@ -318,22 +328,29 @@ local cmp_grouped_summary(a: GroupedSummary, b: GroupedSummary) -> int = if a.na
   -1
 } else if a.name > b.name { 1 } else if a.kind < b.kind { -1 } else if a.kind > b.kind { 1 } else { 0 };
 
-/// Merges two adjacent sorted [GroupedSummary] runs.
+/// Merges two adjacent sorted [GroupedSummary] runs directly onto [dst].
 ///
 /// ## Params
 /// - [xs]: Source array.
 /// - [lo]: Left start.
 /// - [mid]: Split point.
 /// - [hi]: Right end.
+/// - [dst]: Destination array extended in place.
 ///
 /// ## Returns
-/// Merged slice.
-local merge_grouped_runs(xs: [GroupedSummary], lo: int, mid: int, hi: int) -> [GroupedSummary] {
+/// Extended sorted array.
+local merge_grouped_runs(
+  xs: [GroupedSummary],
+  lo: int,
+  mid: int,
+  hi: int,
+  dst: [GroupedSummary],
+) -> [GroupedSummary] {
   dummy = GroupedSummary(name: "", kind: "", digests: []);
   loop {
     initial i = lo;
     initial j = mid;
-    initial .out: [GroupedSummary] = [];
+    initial .out: [GroupedSummary] = dst;
     while i < mid || j < hi;
     a: GroupedSummary = xs[i] else #outOfBounds -> dummy;
     b: GroupedSummary = xs[j] else #outOfBounds -> dummy;
@@ -367,7 +384,7 @@ sort_grouped_summaries(xs: [GroupedSummary]) -> [GroupedSummary] {
         while lo < n;
         mid = if lo + width < n then lo + width else n;
         hi = if lo + 2 * width < n then lo + 2 * width else n;
-        out' = out ++ merge_grouped_runs(cur, lo, mid, hi);
+        out' = merge_grouped_runs(cur, lo, mid, hi, out);
         lo' = lo + 2 * width;
       }.out;
       cur' = next;

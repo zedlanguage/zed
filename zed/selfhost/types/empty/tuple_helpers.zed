@@ -11,6 +11,8 @@ import types.arena_node.{TypeArena, TypeId, arena_carriers};
 
 import types.carrier.{CarrierMask, carrier_mask_all, carrier_mask_inter, carrier_mask_intersects};
 
+import types.dnf.indices.{push_all_ints};
+
 import types.empty.goal.{GoalNode, GoalPool, PoolGoal, arr_contains_int, goal_alloc, goal_alloc_all};
 
 import types.empty.states.{CoordSpec, NegBox, neg_box_empty, neg_box_new, opt_memo_none};
@@ -73,7 +75,7 @@ local box_key_without_coord(coords: [[int]], varying: int) -> [int] {
     initial .key = ei;
     if i != varying {
       c = coords[i] else #outOfBounds -> ei;
-      key' = key.concat(c).push(-1);
+      key' = push_all_ints(key, c).push(-1);
     };
   }.key
 }
@@ -104,7 +106,7 @@ local factor_along_coord(boxes: [NegBox], varying: int) -> [NegBox] {
       prev_box = out[slot] else #outOfBounds -> neg_box_empty();
       prev_c = prev_box.coords[varying] else #outOfBounds -> ei;
       add_c = b.coords[varying] else #outOfBounds -> ei;
-      merged_coords = arr_set_int_list(prev_box.coords, varying, prev_c.concat(add_c));
+      merged_coords = arr_set_int_list(prev_box.coords, varying, push_all_ints(prev_c, add_c));
       out' = arr_set_neg_box(out, slot, neg_box_new(merged_coords));
       dirty' = arr_set_bool(dirty, slot, true);
     } else {
@@ -247,7 +249,7 @@ coord_covers_goal(coord: CoordSpec, box_union: [int]) -> GoalNode = if coord.pos
   && coord.neg.len == 0
   && box_union.len == 1 {
   #subtype((coord.pos[0] else #outOfBounds -> 0, box_union[0] else #outOfBounds -> 0))
-} else { #conjDiff((coord.pos, coord.neg.concat(box_union))) };
+} else { #conjDiff((coord.pos, push_all_ints(coord.neg, box_union))) };
 
 /// Allocates the `#all` disjointness goal checking `(coord & b) == ∅` for all `b ∈ box_union`.
 ///
@@ -291,7 +293,7 @@ coord_projection_goal(coord: CoordSpec, boxes: [NegBox], r: int) -> GoalNode {
     while i < boxes.len;
     initial .acc = coord.neg;
     b = boxes[i] else #outOfBounds -> neg_box_empty();
-    acc' = acc.concat(b.coords[r] else #outOfBounds -> ei);
+    acc' = push_all_ints(acc, b.coords[r] else #outOfBounds -> ei);
   }.acc;
   #conjDiff((coord.pos, fs_from_vec(neg).elems))
 }

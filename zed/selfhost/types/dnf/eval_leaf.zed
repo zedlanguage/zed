@@ -10,7 +10,7 @@ import types.dnf.{Dnf, DnfRes, dnf_empty, dnf_full};
 
 import types.dnf.domain_parts.{float_keys};
 
-import types.dnf.indices.{raw_ids, unfolded_index};
+import types.dnf.indices.{push_raw_ids, unfolded_index};
 
 import types.dnf.scalar_float.{FloatSet};
 
@@ -69,14 +69,12 @@ count_shared_bool_nodes(arena: TypeArena, ops: [DnfOp]) -> Map(int, int) {
     prev = cnt.get(id) else #notFound -> 0;
     match arena.nodes[id] {
       #union(items_ids) -> {
-        items = raw_ids(items_ids);
         cnt' = cnt.set(id, prev + 1);
-        walk' = if prev == 0 then wrest.concat(items) else wrest;
+        walk' = if prev == 0 then push_raw_ids(wrest, items_ids) else wrest;
       },
       #inter(items_ids) -> {
-        items = raw_ids(items_ids);
         cnt' = cnt.set(id, prev + 1);
-        walk' = if prev == 0 then wrest.concat(items) else wrest;
+        walk' = if prev == 0 then push_raw_ids(wrest, items_ids) else wrest;
       },
       #neg({ raw: inner }) -> {
         cnt' = cnt.set(id, prev + 1);

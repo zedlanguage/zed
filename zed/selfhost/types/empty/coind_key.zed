@@ -22,7 +22,11 @@ type CoindKey = #empty(int) | #subtype((int, int)) | #conjDiff(([int], [int]));
 ///
 /// ## Returns
 /// Flat integer array uniquely identifying `(pos, neg)`.
-coind_conj_map_key(pos: [int], neg: [int]) -> [int] = pos.push(-1).concat(neg);
+coind_conj_map_key(pos: [int], neg: [int]) -> [int] = loop i {
+  initial .out = pos.push(-1);
+  while i < neg.len;
+  out' = out.push(neg[i] else #outOfBounds -> 0);
+}.out;
 
 /// Active coinductive hypothesis stack frame tracking constructor/closure/negation depths and Tarjan-SCC
 /// provisional dependency watermarks.

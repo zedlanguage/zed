@@ -12,7 +12,7 @@
 
 import opt.laws.clone.{inline_region_into, node_span, region_tree_uses_any_set, set_region_results};
 
-import opt.laws.group_c1.{facts_of};
+import opt.laws.group_c1.{facts_of, push_all_ints};
 
 import opt.laws.guards.{debug_filter_allows, is_pure_total_region};
 
@@ -223,16 +223,21 @@ local emit_fused_theta(
   in2: [int] = io[1] else #outOfBounds -> [];
   out1: [int] = io[2] else #outOfBounds -> [];
   out2: [int] = io[3] else #outOfBounds -> [];
-  fused_in = resolve_all(batch, in1).concat(resolve_all(batch, in2.slice(1, in2.len)));
+  fused_in = push_all_ints(resolve_all(batch, in1), resolve_all(batch, in2.slice(1, in2.len)));
   (m1, b1, fused_body, f_params) = batch_create_region(m, batch, #thetaBody, facts_of(m, fused_in));
   b1_args = f_params.slice(0, in1.len);
-  b2_args = [get_int(f_params, 0, -1)].concat(f_params.slice(in1.len, f_params.len));
+  b2_args = push_all_ints([get_int(f_params, 0, -1)], f_params.slice(in1.len, f_params.len));
   (m2, b2, res1) = inline_region_into(m1, b1, idx, p.b1, fused_body, -1, b1_args);
   (m3, b3, res2) = inline_region_into(m2, b2, idx, p.b2, fused_body, -1, b2_args);
   if res1.len != in1.len + 1 || res2.len != in2.len + 1 { FusedOut(m: m3, b: b3, ok: false, outs: []) } else {
-    fused_res = res1.concat(res2.slice(2, res2.len));
+    fused_res = push_all_ints(res1, res2.slice(2, res2.len));
     m4 = set_region_results(m3, fused_body, fused_res);
-    out_facts = facts_of(m4, out1).concat(facts_of(m4, out2.slice(1, out2.len)));
+    f2 = facts_of(m4, out2.slice(1, out2.len));
+    out_facts = loop fi {
+      initial .acc = facts_of(m4, out1);
+      while fi < f2.len;
+      acc' = match f2[fi] else #outOfBounds -> #none { #none -> acc, f -> acc.push(f) };
+    }.acc;
     (m5, b5, _, outs) = batch_emit_node(m4, b3, rid, p.t2, #theta(fused_body), fused_in, out_facts, span);
     FusedOut(m: m5, b: b5, ok: true, outs:)
   }

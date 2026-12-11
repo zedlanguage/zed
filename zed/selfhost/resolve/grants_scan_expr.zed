@@ -167,10 +167,15 @@ resolve_expr_shadowing(ctx: ScanCtx, id: int, expr: AstExpr, callees: [DefId]) -
         #none -> (false, callees),
         res -> (is_shadowed_by_user(res, r.ws, allow_method), record_resolution_callees(res, r.ws, callees)),
       },
-      set -> (
-        are_all_user_defs(set.candidates, r.ws, allow_method),
-        callees ++ candidate_view_to_vec(set.candidates),
-      ),
+      set -> {
+        cands = candidate_view_to_vec(set.candidates);
+        next_callees = loop k {
+          initial .out = callees;
+          while k < cands.len;
+          out' = out.push(cands[k] else #outOfBounds -> DefId(raw: -1));
+        }.out;
+        (are_all_user_defs(set.candidates, r.ws, allow_method), next_callees)
+      },
     }
   },
 };

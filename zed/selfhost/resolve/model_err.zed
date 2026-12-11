@@ -211,10 +211,10 @@ sort_resolve_errors(errs: [ResolveError]) -> [ResolveError] {
         while lo < n;
         mid = if lo + width < n then lo + width else n;
         hi = if lo + 2 * width < n then lo + 2 * width else n;
-        merged = loop {
+        out' = loop {
           initial i = lo;
           initial j = mid;
-          initial .run: [ResolveError] = [];
+          initial .run: [ResolveError] = out;
           while i < mid || j < hi;
           if i < mid {
             ea = cur[i] else #outOfBounds -> #errInvalidThis(span_synthetic());
@@ -237,7 +237,6 @@ sort_resolve_errors(errs: [ResolveError]) -> [ResolveError] {
             j' = j + 1;
           };
         }.run;
-        out' = out ++ merged;
         lo' = lo + 2 * width;
       }.out;
       cur' = next;

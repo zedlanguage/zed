@@ -109,10 +109,10 @@ local sort_package_entries(entries: [PackageByteEntry]) -> [PackageByteEntry] {
         mid = if lo + width < n then lo + width else n;
         hi = if lo + 2 * width < n then lo + 2 * width else n;
         // Stable two-way merge of `[lo, mid)` and `[mid, hi)`; ties take the left run first.
-        merged = loop {
+        out' = loop {
           initial i = lo;
           initial j = mid;
-          initial .run: [PackageByteEntry] = [];
+          initial .run: [PackageByteEntry] = out;
           while i < mid || j < hi;
           if i < mid {
             ea: PackageByteEntry = cur[i] else #outOfBounds -> dummy_byte_entry();
@@ -135,7 +135,6 @@ local sort_package_entries(entries: [PackageByteEntry]) -> [PackageByteEntry] {
             j' = j + 1;
           };
         }.run;
-        out' = out ++ merged;
         lo' = lo + 2 * width;
       }.out;
       cur' = next;

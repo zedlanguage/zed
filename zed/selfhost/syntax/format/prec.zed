@@ -201,7 +201,15 @@ local head_unsafe_step(arena: AstArena, stack: [ExprId], id: ExprId) -> ([ExprId
   #with(w) -> (stack.push(w.base), false),
   #withFacet(w) -> (stack.push(w.base), false),
   #without(w) -> (stack.push(w.base), false),
-  #remap(r) -> (stack.concat(remap_child_exprs_rev(r)), false),
+  #remap(r) -> {
+    kids = remap_child_exprs_rev(r);
+    s1 = loop k {
+      initial .acc = stack;
+      while k < kids.len;
+      acc' = match kids[k] else #outOfBounds -> #none { #none -> acc, e -> acc.push(e) };
+    }.acc;
+    (s1, false)
+  },
   #range(rg) -> match rg.end {
     #none -> (stack.push(rg.start), false),
     hi -> (stack.push(rg.start).push(hi), false),

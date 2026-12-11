@@ -32,6 +32,20 @@ import resolve.export_hash_local_wl.{
 
 import resolve.export_hash_refs.{collect_decl_referenced_syms};
 
+/// Appends every `SymId` from [src] onto [dst] in place.
+///
+/// ## Params
+/// - [dst]: Destination symbol array.
+/// - [src]: Source symbol array.
+///
+/// ## Returns
+/// Extended `[SymId]` array.
+local push_syms(dst: [SymId], src: [SymId]) -> [SymId] = loop k {
+  initial .out = dst;
+  while k < src.len;
+  out' = out.push(src[k] else #outOfBounds -> SymId(raw: 0));
+}.out;
+
 /// Collects references for local helper node [u] in canonical order during rooted BFS traversal.
 ///
 /// ## Params
@@ -56,7 +70,7 @@ local collect_rooted_node_refs(
       initial .out: [SymId] = [];
       while i < decls.len;
       e = decls[i] else #outOfBounds -> DeclEntry(decl_id: -1, target_idx: 0);
-      out' = out ++ collect_decl_referenced_syms(ctx.arena, e.decl_id, ref_env);
+      out' = push_syms(out, collect_decl_referenced_syms(ctx.arena, e.decl_id, ref_env));
     }.out
   } else {
     sym = ctx.local_syms[u] else #outOfBounds -> SymId(raw: 0);
@@ -80,7 +94,7 @@ local collect_rooted_node_refs(
       initial .out: [SymId] = [];
       while i < ordered.len;
       item: DigestIdx = ordered[i] else #outOfBounds -> dummy_di;
-      out' = out ++ collect_decl_referenced_syms(ctx.arena, item.idx, ref_env);
+      out' = push_syms(out, collect_decl_referenced_syms(ctx.arena, item.idx, ref_env));
     }.out
   }
 }
@@ -323,7 +337,7 @@ local build_local_dep_graph(
       initial .rs: [SymId] = [];
       while di < decls.len;
       e = decls[di] else #outOfBounds -> DeclEntry(decl_id: -1, target_idx: 0);
-      rs' = rs ++ collect_decl_referenced_syms(arena, e.decl_id, ref_env);
+      rs' = push_syms(rs, collect_decl_referenced_syms(arena, e.decl_id, ref_env));
     }.rs;
     b' = loop ri {
       initial .cb = b;

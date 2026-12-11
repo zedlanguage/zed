@@ -51,20 +51,21 @@ sorted_insert_unique_int(xs: [int], val: int) -> [int] = match binary_search_int
   },
 };
 
-/// Merges two adjacent sorted runs inside [xs] during bottom-up iterative merge sort.
+/// Merges two adjacent sorted runs inside [xs] directly onto [dst] during bottom-up iterative merge sort.
 ///
 /// ## Params
 /// - [xs]: Source integer array.
 /// - [lo]: Inclusive start of left run.
 /// - [mid]: Exclusive end of left run / inclusive start of right run.
 /// - [hi]: Exclusive end of right run.
+/// - [dst]: Destination array extended in place.
 ///
 /// ## Returns
-/// Merged sorted slice of length `hi - lo`.
-local merge_int_runs(xs: [int], lo: int, mid: int, hi: int) -> [int] = loop {
+/// Extended sorted array containing `[dst]` followed by the `hi - lo` merged entries.
+local merge_int_runs(xs: [int], lo: int, mid: int, hi: int, dst: [int]) -> [int] = loop {
   initial i = lo;
   initial j = mid;
-  initial .out: [int] = [];
+  initial .out: [int] = dst;
   while i < mid || j < hi;
   if i < mid && (j >= hi || get_int(xs, i, 0) <= get_int(xs, j, 0)) {
     out' = out.push(get_int(xs, i, 0));
@@ -95,7 +96,7 @@ sort_ints(xs: [int]) -> [int] {
         while lo < n;
         mid = if lo + width < n then lo + width else n;
         hi = if lo + 2 * width < n then lo + 2 * width else n;
-        out' = out ++ merge_int_runs(cur, lo, mid, hi);
+        out' = merge_int_runs(cur, lo, mid, hi, out);
         lo' = lo + 2 * width;
       }.out;
       cur' = next;
@@ -123,20 +124,21 @@ sort_dedup_ints(xs: [int]) -> [int] {
   }.out
 }
 
-/// Merges two adjacent sorted string runs inside [xs] in `O(hi - lo)`.
+/// Merges two adjacent sorted string runs inside [xs] directly onto [dst] in `O(hi - lo)`.
 ///
 /// ## Params
 /// - [xs]: Source string array.
 /// - [lo]: Start of left run.
 /// - [mid]: Boundary between runs.
 /// - [hi]: End of right run.
+/// - [dst]: Destination array extended in place.
 ///
 /// ## Returns
-/// Merged lexicographically sorted string array.
-local merge_str_runs(xs: [Utf8String], lo: int, mid: int, hi: int) -> [Utf8String] = loop {
+/// Extended lexicographically sorted string array.
+local merge_str_runs(xs: [Utf8String], lo: int, mid: int, hi: int, dst: [Utf8String]) -> [Utf8String] = loop {
   initial i = lo;
   initial j = mid;
-  initial .out: [Utf8String] = [];
+  initial .out: [Utf8String] = dst;
   while i < mid || j < hi;
   a = get_str(xs, i, "");
   b = get_str(xs, j, "");
@@ -169,7 +171,7 @@ sort_strs(xs: [Utf8String]) -> [Utf8String] {
         while lo < n;
         mid = if lo + width < n then lo + width else n;
         hi = if lo + 2 * width < n then lo + 2 * width else n;
-        out' = out ++ merge_str_runs(cur, lo, mid, hi);
+        out' = merge_str_runs(cur, lo, mid, hi, out);
         lo' = lo + 2 * width;
       }.out;
       cur' = next;

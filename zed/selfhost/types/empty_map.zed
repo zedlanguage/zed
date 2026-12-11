@@ -129,11 +129,13 @@ schedule_map_clause(
   out: [int],
 ) -> SchedOut {
   is_universe = pos_conj.len == 0 && pos_disj.len == 0;
-  all_pos = pos_conj.concat(pos_disj);
   has_morph = loop i {
-    while i < all_pos.len;
     initial .hit = false;
-    hit' = hit || is_morphism_node(arena, all_pos[i] else #outOfBounds -> arena.never.raw);
+    while i < pos_conj.len + pos_disj.len && !hit;
+    pid = if i < pos_conj.len { pos_conj[i] else #outOfBounds -> arena.never.raw } else {
+      pos_disj[i - pos_conj.len] else #outOfBounds -> arena.never.raw
+    };
+    hit' = is_morphism_node(arena, pid);
   }.hit;
   neg_maps = extract_morphisms(arena, neg);
   if !is_universe && !has_morph { SchedOut(pool:, out:, ok: true) } else if is_universe {
@@ -213,10 +215,13 @@ local schedule_map_disj(
         neg_slice = if !flags.nonempty && mp.guarantee == arena.never.raw && b.has {
           hits = pure_int_cover_collect(index, b.lo, b.hi);
           picked = loop k {
-            while k < hits.len;
+            while k < hits.len + part.others.len;
             initial .acc = em;
-            acc' = acc.push(neg_maps[hits[k] else #outOfBounds -> 0] else #outOfBounds -> morph_empty());
-          }.acc.concat(part.others);
+            m_item = if k < hits.len {
+              neg_maps[hits[k] else #outOfBounds -> 0] else #outOfBounds -> morph_empty()
+            } else { part.others[k - hits.len] else #outOfBounds -> morph_empty() };
+            acc' = acc.push(m_item);
+          }.acc;
           // Keep one empty-guarantee negative so the empty map stays covered.
           match part.rep {
             #some(r) -> if hits.len == 0 && !flags.guar_never then picked.push(r) else picked,

@@ -298,10 +298,10 @@ local embedded_export_names_p2() -> [Utf8String] = [
   "interval_set_len",
 ];
 
-/// Part 3 of 3 of the sorted embedded prelude export names (`interval_set_singleton..=utf8TextReplace`).
+/// Part 3 of 4 of the sorted embedded prelude export names (`interval_set_singleton..=quat4`).
 ///
 /// ## Returns
-/// The third third of `EMBEDDED_PRELUDE_EXPORT_NAMES`, in sorted order.
+/// Sorted slice of `EMBEDDED_PRELUDE_EXPORT_NAMES`.
 local embedded_export_names_p3() -> [Utf8String] = [
   "interval_set_singleton",
   "interval_set_sym_diff",
@@ -344,6 +344,13 @@ local embedded_export_names_p3() -> [Utf8String] = [
   "pow_int",
   "quat",
   "quat4",
+];
+
+/// Part 4 of 4 of the sorted embedded prelude export names (`rar..=zipArchive`).
+///
+/// ## Returns
+/// Final sorted slice of `EMBEDDED_PRELUDE_EXPORT_NAMES`.
+local embedded_export_names_p4() -> [Utf8String] = [
   "rar",
   "rarArchive",
   "rarCompressed",
@@ -395,4 +402,5 @@ local embedded_export_names_p3() -> [Utf8String] = [
 /// Complete sorted `EMBEDDED_PRELUDE_EXPORT_NAMES` list.
 embedded_prelude_export_names() -> [Utf8String] = embedded_export_names_p1()
   ++ embedded_export_names_p2()
-  ++ embedded_export_names_p3();
+  ++ embedded_export_names_p3()
+  ++ embedded_export_names_p4();

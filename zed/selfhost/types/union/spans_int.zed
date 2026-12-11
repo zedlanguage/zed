@@ -141,7 +141,18 @@ subtract_sorted_int_span(spans: [IntSpan], sub: IntSpan) -> [IntSpan] {
       };
       k' = k + 1;
     };
-    spans.slice(0, start).concat(mid_res.repl).concat(spans.slice(mid_res.k, spans.len))
+    with_mid = loop i {
+      initial .acc = spans.slice(0, start);
+      while i < mid_res.repl.len;
+      acc' = acc.push(mid_res.repl[i] else #outOfBounds -> dummy);
+    }.acc;
+    loop {
+      initial i = mid_res.k;
+      initial .acc = with_mid;
+      while i < spans.len;
+      acc' = acc.push(spans[i] else #outOfBounds -> dummy);
+      i' = i + 1;
+    }.acc
   }
 }
 
@@ -385,6 +396,17 @@ subtract_sorted_key_range(ranges: [KeyRange], qlo: int, qhi: int) -> [KeyRange] 
       repl' = if r.hi > qhi then r1.push(KeyRange(lo: qhi + 1, hi: r.hi)) else r1;
       k' = k + 1;
     };
-    ranges.slice(0, start).concat(mid_res.repl).concat(ranges.slice(mid_res.k, ranges.len))
+    with_mid = loop i {
+      initial .acc = ranges.slice(0, start);
+      while i < mid_res.repl.len;
+      acc' = acc.push(mid_res.repl[i] else #outOfBounds -> dummy);
+    }.acc;
+    loop {
+      initial i = mid_res.k;
+      initial .acc = with_mid;
+      while i < ranges.len;
+      acc' = acc.push(ranges[i] else #outOfBounds -> dummy);
+      i' = i + 1;
+    }.acc
   }
 }

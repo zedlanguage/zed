@@ -56,10 +56,14 @@ float_set_is_empty(fs: FloatSet) -> bool = fs.ranges.len == 0 && !fs.may_nan;
 ///
 /// ## Returns
 /// Unmerged combined [FloatSet].
-float_set_push_unmerged(fs: FloatSet, other: FloatSet) -> FloatSet = FloatSet(
-  ranges: fs.ranges.concat(other.ranges),
-  may_nan: fs.may_nan || other.may_nan,
-);
+float_set_push_unmerged(fs: FloatSet, other: FloatSet) -> FloatSet {
+  ranges = loop i {
+    initial .acc = fs.ranges;
+    while i < other.ranges.len;
+    acc' = match other.ranges[i] else #outOfBounds -> #none { #none -> acc, r -> acc.push(r) };
+  }.acc;
+  FloatSet(ranges:, may_nan: fs.may_nan || other.may_nan)
+}
 
 /// Canonicalizes accumulated ranges of [fs] in a single `$O(n \log n)$` pass.
 ///

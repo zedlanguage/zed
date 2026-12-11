@@ -216,7 +216,7 @@ local dec_gpr_imm(
         if fits_i8(imm) then #decodeError else DecodeResult(inst: inst_ri(op, dst, imm), next_off: off + 6)
       }
     }
-  } else if opc is int[193, 211, 247] {
+  } else if opc == 247 || opc == 211 || opc == 193 {
     m = byte_at(buf, off + 1) else #decodeError -> -1;
     if m < 0 || !has_rex || rw != 1 || rr != 0 || rx != 0 || shr(m, 6) != 3 { #decodeError } else {
       ext = bitAnd(shr(m, 3), 7);
@@ -225,12 +225,12 @@ local dec_gpr_imm(
         DecodeResult(inst: mk_inst(OP_NEG_R, reg, 0, 0, 0, 0, 0, 0), next_off: off + 2)
       } else if opc == 247 && ext == 7 {
         DecodeResult(inst: mk_inst(OP_IDIV_R, 0, reg, 0, 0, 0, 0, 0), next_off: off + 2)
-      } else if opc == 211 && ext is int[4..=5, 7] {
+      } else if opc == 211 && (ext == 4 || ext == 5 || ext == 7) {
         op = if ext == 4 then OP_SHL_CL else if ext == 7 then OP_SAR_CL else OP_SHR_CL;
         DecodeResult(inst: mk_inst(op, reg, 0, 0, 0, 0, 0, 0), next_off: off + 2)
-      } else if opc == 193 && ext is int[4..=5, 7] {
+      } else if opc == 193 && (ext == 4 || ext == 5 || ext == 7) {
         ib = byte_at(buf, off + 2) else #decodeError -> -1;
-        if !(ib is int[0..=63]) { #decodeError } else {
+        if ib < 0 || ib > 63 { #decodeError } else {
           op = if ext == 4 then OP_SHL_RI else if ext == 7 then OP_SAR_RI else OP_SHR_RI;
           DecodeResult(inst: inst_ri(op, reg, ib), next_off: off + 3)
         }
@@ -333,7 +333,7 @@ decode_inst(buf: [int], off: int) -> DecodeResult | #decodeError {
   b0 = byte_at(buf, off) else #decodeError -> -1;
   if b0 < 0 { #decodeError } else if b0 == 197 { dec_vex2(buf, off) } else if b0 == 196 {
     dec_vex3(buf, off)
-  } else if b0 == 98 { dec_evex(buf, off) } else if b0 is int[102, 242..=243] {
+  } else if b0 == 98 { dec_evex(buf, off) } else if b0 == 242 || b0 == 102 || b0 == 243 {
     p1 = byte_at(buf, off + 1) else #decodeError -> -1;
     if p1 < 0 { #decodeError } else {
       has_rex = p1 >= 64 && p1 <= 79;

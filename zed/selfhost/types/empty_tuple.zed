@@ -9,7 +9,7 @@ import domains.finite_set.{fs_from_vec};
 
 import types.arena_node.{TypeId, TypeArena};
 
-import types.dnf.indices.{raw_ids};
+import types.dnf.indices.{push_all_ints, raw_ids};
 
 import types.empty.goal.{
   GoalPool,
@@ -316,9 +316,9 @@ local finish_classify_round(state: TupleWorkState, cctx: ClassifyCtx, ctx: WorkC
       initial .acc = ecs;
       coord = state.coords[r] else #outOfBounds -> coord_spec_empty();
       negs = cctx.unit_negs[r] else #outOfBounds -> ei;
-      next_c = if negs.len > 0 { coord_spec_new(coord.pos, fs_from_vec(coord.neg.concat(negs)).elems) } else {
-        coord
-      };
+      next_c = if negs.len > 0 {
+        coord_spec_new(coord.pos, fs_from_vec(push_all_ints(coord.neg, negs)).elems)
+      } else { coord };
       acc' = acc.push(next_c);
     }.acc;
     c0 = next_coords[0] else #outOfBounds -> coord_spec_empty();
@@ -370,7 +370,7 @@ local advance_classify(
         b = state.boxes[cctx.box_idx] else #outOfBounds -> neg_box_empty();
         prev_u = cctx.unit_negs[only_r] else #outOfBounds -> ei;
         add_u = b.coords[only_r] else #outOfBounds -> ei;
-        next_u = arr_set_int_list(cctx.unit_negs, only_r, prev_u.concat(add_u));
+        next_u = arr_set_int_list(cctx.unit_negs, only_r, push_all_ints(prev_u, add_u));
         cctx' = cctx with {
           box_idx = cctx.box_idx + 1,
           coord_idx = 0,

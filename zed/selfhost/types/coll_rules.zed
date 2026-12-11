@@ -14,7 +14,7 @@ import types.coll.key_valid.{is_fn_node, push_dnf_atom_payloads};
 
 import types.dnf.{Dnf};
 
-import types.dnf.indices.{ArenaTy, raw_ids, raw_result};
+import types.dnf.indices.{ArenaTy, push_raw_ids, raw_ids, raw_result};
 
 import types.dnf_compound.{CompoundDnf, compound_clause_empty, compound_dnf_is_empty};
 
@@ -92,8 +92,7 @@ is_provably_infinite_domain(arena: TypeArena, ty: int) -> bool {
           inf' = true;
         },
         #union(items_ids) -> {
-          items = raw_ids(items_ids);
-          stack' = srest.concat(items);
+          stack' = push_raw_ids(srest, items_ids);
         },
         #atomPayload(_, { raw: payload }) -> {
           stack' = srest.push(payload);

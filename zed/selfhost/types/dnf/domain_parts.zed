@@ -104,3 +104,17 @@ float_preferred_keys(kind: FloatKind) -> [int] = match kind {
   #f32 -> [f32_to_key(0), f32_to_key(1065353216), f32_to_key(3212836864)],
   #f64 -> [f64_to_key(0), f64_to_key(4607182418800017408), f64_to_key(13830554455654793216)],
 };
+
+/// Appends every `IntDomain` from [src] onto [dst] in place.
+///
+/// ## Params
+/// - [dst]: Destination integer-domain array.
+/// - [src]: Source integer-domain array.
+///
+/// ## Returns
+/// Extended `[IntDomain]` array.
+push_doms(dst: [IntDomain], src: [IntDomain]) -> [IntDomain] = loop i {
+  initial .out = dst;
+  while i < src.len;
+  out' = out.push(src[i] else #outOfBounds -> int_domain_empty_fallback());
+}.out;

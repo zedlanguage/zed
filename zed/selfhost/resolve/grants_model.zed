@@ -355,7 +355,11 @@ cap_grantors_allow_key(grantors: CapGrantors, path: [Utf8String]) -> [int] {
     seg = path[i] else #outOfBounds -> "";
     next_pfx = if i == 0 then seg else pfx ++ "." ++ seg;
     pkgs: [int] = grantors.by_prefix.get(next_pfx) else #notFound -> empty_l;
-    acc' = acc ++ pkgs;
+    acc' = loop k {
+      initial .out = acc;
+      while k < pkgs.len;
+      out' = out.push(pkgs[k] else #outOfBounds -> 0);
+    }.out;
     pfx' = next_pfx;
   }.acc;
   sort_dedup_ints(raw)

@@ -47,20 +47,28 @@ local sort_entry_le(a: MatchedSortEntry, b: MatchedSortEntry) -> bool = if a.rid
   a.rid_key < b.rid_key
 } else if a.rank != b.rank { a.rank < b.rank } else { a.id <= b.id };
 
-/// Merges two sorted runs `[lo..mid)` and `[mid..hi)` of [src] in ascending `(rid_key, rank, id)` order.
+/// Merges two sorted runs `[lo..mid)` and `[mid..hi)` of [src] directly onto [dst] in ascending
+/// `(rid_key, rank, id)` order.
 ///
 /// ## Params
 /// - [src]: Source array containing both sorted runs.
 /// - [lo]: Start index of the left run.
 /// - [mid]: End of left run / start of right run.
 /// - [hi]: Exclusive end of the right run.
+/// - [dst]: Destination array extended in place.
 ///
 /// ## Returns
-/// Merged sorted slice of length `hi - lo`.
-local merge_sort_runs(src: [MatchedSortEntry], lo: int, mid: int, hi: int) -> [MatchedSortEntry] = loop step {
+/// Extended sorted array containing `[dst]` followed by the `hi - lo` merged entries.
+local merge_sort_runs(
+  src: [MatchedSortEntry],
+  lo: int,
+  mid: int,
+  hi: int,
+  dst: [MatchedSortEntry],
+) -> [MatchedSortEntry] = loop step {
   initial ia = lo;
   initial ib = mid;
-  initial .out: [MatchedSortEntry] = [];
+  initial .out: [MatchedSortEntry] = dst;
   while step < hi - lo;
   if ia < mid && ib < hi {
     ea = src[ia] else #outOfBounds -> default_sort_entry();
@@ -104,8 +112,7 @@ sort_matched_entries(entries: [MatchedSortEntry]) -> [MatchedSortEntry] = if ent
       while lo < n;
       mid = min(lo + width, n);
       hi = min(lo + width * 2, n);
-      merged = merge_sort_runs(cur, lo, mid, hi);
-      next' = next.concat(merged);
+      next' = merge_sort_runs(cur, lo, mid, hi, next);
       lo' = hi;
     }.next;
     width' = width * 2;

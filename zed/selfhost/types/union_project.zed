@@ -14,7 +14,15 @@ import types.carrier.{carrier_bit_index, carrier_mask_contains};
 
 import types.dnf.carrier_bits.{carrier_at};
 
-import types.dnf.indices.{ArenaTy, field_index, raw_ids, raw_result, typed_ids, unfolded_index};
+import types.dnf.indices.{
+  ArenaTy,
+  field_index,
+  push_all_ints,
+  raw_ids,
+  raw_result,
+  typed_ids,
+  unfolded_index,
+};
 
 import types.value_stack.{pop_ids};
 
@@ -295,9 +303,12 @@ arm_buckets_build(arena: TypeArena, pat_arms: [int]) -> ArmBuckets {
 arm_buckets_matching(buckets: ArmBuckets, arena: TypeArena, sa: int) -> [int] {
   ei: [int] = [];
   match arena.nodes[sa] {
-    #atom(sym) -> (buckets.by_tag.get(sym) else #notFound -> ei).concat(buckets.wild),
-    #atomPayload(sym, _) -> { (buckets.by_tag.get(sym) else #notFound -> ei).concat(buckets.wild) },
-    #tuple(elems_ids) -> { (buckets.by_tuple.get(elems_ids.len) else #notFound -> ei).concat(buckets.wild) },
+    #atom(sym) -> push_all_ints(buckets.by_tag.get(sym) else #notFound -> ei, buckets.wild),
+    #atomPayload(sym, _) -> push_all_ints(buckets.by_tag.get(sym) else #notFound -> ei, buckets.wild),
+    #tuple(elems_ids) -> push_all_ints(
+      buckets.by_tuple.get(elems_ids.len) else #notFound -> ei,
+      buckets.wild,
+    ),
     _ -> buckets.all,
   }
 }

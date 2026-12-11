@@ -23,6 +23,23 @@ import domains.shapes.unify.{ShapeUnifier, sol_resolved_const, unifier_solve, un
 
 import domains.units.ext_num.{int_to_dec};
 
+/// Appends axes `src[from..]` onto [dst] in place.
+///
+/// ## Params
+/// - [dst]: Destination axis array.
+/// - [src]: Source axis array.
+/// - [from]: Starting index in [src].
+///
+/// ## Returns
+/// Extended axis array.
+local push_axes_from(dst: [ShapeAxis], src: [ShapeAxis], from: int) -> [ShapeAxis] = loop {
+  initial i = from;
+  initial .out = dst;
+  while i < src.len();
+  out' = out.push(src[i] else #outOfBounds -> axis_unnamed(size_from_int(0)));
+  i' = i + 1;
+}.out;
+
 /// Exact invariant shape equality (`lhs.rank == rhs.rank` and `lhs[i] == rhs[i]` for every axis `i`).
 ///
 /// ## Params
@@ -113,7 +130,7 @@ check_matmul_shapes(u: ShapeUnifier, lhs: TensorShape, rhs: TensorShape) -> #ok(
         #err(e) -> #err(err: e),
         #ok(nu) -> {
           contracted = match size_as_const(la.extent) { #none -> ra.extent, _ -> la.extent };
-          axes = lhs.axes.slice(0, p).concat(rhs.axes.slice(1, rhs.axes.len()));
+          axes = push_axes_from(lhs.axes.slice(0, p), rhs.axes, 1);
           #ok(unifier: nu, shape: TensorShape(axes:), contracted:)
         },
       }
@@ -300,7 +317,7 @@ check_solve_shapes(u: ShapeUnifier, a_shape: TensorShape, b_shape: TensorShape) 
           match st.res {
             #err(e) -> #err(err: e),
             #ok -> {
-              axes = a_shape.axes.slice(m, k).concat(b_shape.axes.slice(m, b_shape.axes.len()));
+              axes = push_axes_from(a_shape.axes.slice(m, k), b_shape.axes, m);
               #ok(unifier: st.cu, shape: TensorShape(axes:))
             },
           }

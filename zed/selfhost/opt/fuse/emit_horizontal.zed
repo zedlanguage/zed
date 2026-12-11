@@ -229,7 +229,11 @@ local inline_cluster_bodies(
     );
     cm' = m1;
     cb' = b1;
-    next' = next ++ res_vals;
+    next' = loop ri {
+      initial .acc = next;
+      while ri < res_vals.len;
+      acc' = acc.push(get_int(res_vals, ri, -1));
+    }.acc;
   };
   .module = res.cm;
   .batch = res.cb;
@@ -420,7 +424,11 @@ run_horizontal_fusion_sweep(
         cm' = sw.module;
         cb' = sw.batch;
         summary' = part.summary;
-        out' = out ++ sw.pending;
+        out' = loop pi {
+          initial .acc = out;
+          while pi < sw.pending.len;
+          acc' = match sw.pending[pi] else #outOfBounds -> #none { #none -> acc, pf -> acc.push(pf) };
+        }.acc;
       };
     };
     HorizontalSweepOut(module: res.cm, batch: res.cb, pending: res.out)

@@ -237,10 +237,9 @@ local try_reduce_nary_ac(
   flag_ok = if op == 1 || op == 2 { pls_contains(active_flags, plf_exact_int()) } else if op == 8
     || op == 9
     || op == 3
-    || op == 4 { pls_contains(active_flags, plf_exact_bool_bit()) } else if op == 6
-    || op == 7
-    || op == 10
-    || op == 11 { true } else { false };
+    || op == 4 { pls_contains(active_flags, plf_exact_bool_bit()) } else {
+    op == 6 || op == 7 || op == 10 || op == 11
+  };
   if !flag_ok { ac_reduce_none() } else {
     ann = if !is_secret && !has_wipe { try_annihilate_nary_ac(eg, op, args) } else { ac_reduce_none() };
     if ann.found { ann } else if op == 1 || op == 2 { filter_ac_identity(eg, taint, op, args) } else if op

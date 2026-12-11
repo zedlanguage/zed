@@ -163,10 +163,18 @@ atom_tags(arena: TypeArena, ty: TypeId) -> [int] {
           stack' = rest;
         },
         #union(items) -> {
-          stack' = rest ++ items;
+          stack' = loop k {
+            initial .acc = rest;
+            while k < items.len;
+            acc' = acc.push(items[k] else #outOfBounds -> arena.never);
+          }.acc;
         },
         #inter(items) -> {
-          stack' = rest ++ items;
+          stack' = loop k {
+            initial .acc = rest;
+            while k < items.len;
+            acc' = acc.push(items[k] else #outOfBounds -> arena.never);
+          }.acc;
         },
         #diff(lhs, _) -> {
           stack' = rest.push(lhs);

@@ -175,11 +175,7 @@ local propagate_gfp_false(nodes: [GfpNode], false_q: [int]) -> [GfpNode] {
       if pnode.val {
         nrem = if !pnode.is_all && pnode.rem_any > 0 then pnode.rem_any - 1 else pnode.rem_any;
         becomes_false = pnode.is_all || nrem == 0;
-        cur_ns' = set_gfp_node(
-          cur_ns,
-          p,
-          pnode with { rem_any = nrem, val = if becomes_false then false else true },
-        );
+        cur_ns' = set_gfp_node(cur_ns, p, pnode with { rem_any = nrem, val = !becomes_false });
         cur_q' = if becomes_false then cur_q.push(p) else cur_q;
       };
     };

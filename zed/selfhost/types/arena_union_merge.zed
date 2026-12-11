@@ -12,6 +12,8 @@ import types.arena_ctors.{arena_float, arena_int_interval, arena_int_set};
 
 import types.arena_node.{TypeArena, TypeId, TypeNode, arena_get, record_type_is_any_struct, type_id_eq};
 
+import types.dnf.indices.{push_all_ints};
+
 import types.float_domain.{FloatDomain, FloatKind, float_domain_empty};
 
 import types.float_domain_ops.{merge_float_domains};
@@ -270,7 +272,7 @@ merge_union_members(arena: TypeArena, flat: [TypeId]) -> ArenaIds {
         int_spans' = int_spans.push(sp);
       },
       #fin(elems) -> {
-        fin_ints' = fin_ints ++ elems;
+        fin_ints' = push_all_ints(fin_ints, elems);
       },
       // Floats go to one bucket per IEEE 754 format.
       #float(fd) -> match fd.kind {

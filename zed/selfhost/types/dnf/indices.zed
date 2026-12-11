@@ -82,3 +82,31 @@ solver_capacity(arena: TypeArena) -> bool | #refusal(TypeRefusal) = match arena_
   #ok -> true,
   #err(e) -> #refusal(e),
 };
+
+/// Appends every integer from [src] onto [dst] in place.
+///
+/// ## Params
+/// - [dst]: Destination integer array.
+/// - [src]: Source integer array.
+///
+/// ## Returns
+/// Extended integer array.
+push_all_ints(dst: [int], src: [int]) -> [int] = loop i {
+  initial .out = dst;
+  while i < src.len;
+  out' = out.push(src[i] else #outOfBounds -> 0);
+}.out;
+
+/// Appends the raw indices of every `TypeId` in [ids] onto [dst] in place.
+///
+/// ## Params
+/// - [dst]: Destination integer stack.
+/// - [ids]: Source `TypeId` array.
+///
+/// ## Returns
+/// Extended integer array.
+push_raw_ids(dst: [int], ids: [TypeId]) -> [int] = loop i {
+  initial .out = dst;
+  while i < ids.len;
+  out' = out.push((ids[i] else #outOfBounds -> TypeId(raw: 0)).raw);
+}.out;

@@ -134,6 +134,20 @@ payload_complement(expr: PayloadExpr) -> PayloadExpr = match payload_root_node(e
   },
 };
 
+/// Appends every child index from [src] onto [dst] in place.
+///
+/// ## Params
+/// - [dst]: Destination index array.
+/// - [src]: Source index array.
+///
+/// ## Returns
+/// Extended index array.
+local push_child_ids(dst: [int], src: [int]) -> [int] = loop i {
+  initial .out = dst;
+  while i < src.len;
+  out' = out.push(src[i] else #outOfBounds -> 0);
+}.out;
+
 /// Merges two non-trivial [PayloadExpr]s into a flattened `#or` node.
 ///
 /// ## Params
@@ -147,7 +161,7 @@ local combine_payload_or(a: PayloadExpr, b: PayloadExpr) -> PayloadExpr {
   na = nodes[ra] else #outOfBounds -> #empty;
   nb = nodes[rb] else #outOfBounds -> #empty;
   children = match na {
-    #or(ca) -> match nb { #or(cb) -> ca.concat(cb), _ -> ca.push(rb) },
+    #or(ca) -> match nb { #or(cb) -> push_child_ids(ca, cb), _ -> ca.push(rb) },
     _ -> match nb { #or(cb) -> cb.push(ra), _ -> [ra, rb] },
   };
   idx = nodes.len;
@@ -191,7 +205,7 @@ local combine_payload_and(a: PayloadExpr, b: PayloadExpr) -> PayloadExpr {
   na = nodes[ra] else #outOfBounds -> #empty;
   nb = nodes[rb] else #outOfBounds -> #empty;
   children = match na {
-    #and(ca) -> match nb { #and(cb) -> ca.concat(cb), _ -> ca.push(rb) },
+    #and(ca) -> match nb { #and(cb) -> push_child_ids(ca, cb), _ -> ca.push(rb) },
     _ -> match nb { #and(cb) -> cb.push(ra), _ -> [ra, rb] },
   };
   idx = nodes.len;

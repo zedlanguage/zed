@@ -138,7 +138,7 @@ schedule_array_clause(
   out: [int],
 ) -> SchedRes {
   is_universe = pos_conj.len == 0 && pos_disj.len == 0;
-  if !is_universe && !any_array(arena, pos_conj.concat(pos_disj)) {
+  if !is_universe && !any_array(arena, pos_conj) && !any_array(arena, pos_disj) {
     // No positive array literal: this clause does not live on the array carrier.
     #ok(SchedOut(pool:, out:, ok: true))
   } else {
@@ -236,7 +236,14 @@ local schedule_array_disj(
             ap = array_parts_of(arena, p);
             neg_slice = match iv_as_singleton(ap.len.interval) {
               #none -> neg_arrs,
-              k -> pick_parts(neg_arrs, parts.exact.get(k) else #notFound -> ei).concat(general_negs),
+              k -> {
+                ex = pick_parts(neg_arrs, parts.exact.get(k) else #notFound -> ei);
+                loop gi {
+                  initial .acc = ex;
+                  while gi < general_negs.len;
+                  acc' = acc.push(general_negs[gi] else #outOfBounds -> array_parts_empty());
+                }.acc
+              },
             };
             efn: [UnaryFnParts] = [];
             schedule_array_conj(arena, [ap], efn, neg_slice, neg_fns, so.pool, so.out)

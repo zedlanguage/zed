@@ -10,6 +10,8 @@ import types.carrier.{carrier_name};
 
 import types.dnf.carrier_bits.{carrier_at};
 
+import types.dnf.indices.{push_all_ints};
+
 import types.error.{TypeRefusal, refusal_compound_dnf_cross_product};
 
 /// A single factored compound clause
@@ -78,6 +80,20 @@ compound_dnf_full() -> CompoundDnf {
 /// `true` iff `#empty`.
 compound_dnf_is_empty(d: CompoundDnf) -> bool = match d { #empty -> true, _ -> false };
 
+/// Appends every [CompoundClause] from [src] onto [dst] in place.
+///
+/// ## Params
+/// - [dst]: Destination clause array.
+/// - [src]: Source clause array.
+///
+/// ## Returns
+/// Extended clause array.
+local push_clauses(dst: [CompoundClause], src: [CompoundClause]) -> [CompoundClause] = loop i {
+  initial .out = dst;
+  while i < src.len;
+  out' = out.push(src[i] else #outOfBounds -> compound_clause_empty());
+}.out;
+
 /// Attempts to merge two negation-free singleton clauses into one positive disjunction.
 ///
 /// ## Params
@@ -94,7 +110,7 @@ local try_merge_positive_disj(a: CompoundClause, b: CompoundClause) -> #notMerge
     d1 = if a.pos_conj.len == 1 { a.pos_disj.push(a.pos_conj[0] else #outOfBounds -> 0) } else { a.pos_disj };
     d2 = if b.pos_conj.len == 1 { d1.push(b.pos_conj[0] else #outOfBounds -> 0) } else { d1 };
     ei: [int] = [];
-    #merged(CompoundClause(pos_conj: ei, pos_disj: d2.concat(b.pos_disj), neg: ei))
+    #merged(CompoundClause(pos_conj: ei, pos_disj: push_all_ints(d2, b.pos_disj), neg: ei))
   }
 }
 
@@ -135,10 +151,10 @@ compound_dnf_union(a: CompoundDnf, b: CompoundDnf) -> CompoundDnf {
         if c0.neg.len == 0 && c1.neg.len == 0 {
           match try_merge_positive_disj(c0, c1) {
             #merged(m) -> #clauses([m]),
-            #notMergeable -> #clauses(ca.concat(cb)),
+            #notMergeable -> #clauses(push_clauses(ca, cb)),
           }
-        } else { #clauses(ca.concat(cb)) }
-      } else { #clauses(ca.concat(cb)) },
+        } else { #clauses(push_clauses(ca, cb)) }
+      } else { #clauses(push_clauses(ca, cb)) },
     },
   }
 }
@@ -256,7 +272,7 @@ local distribute_conj_over_disj(disj: [int], conj: [int], neg: [int]) -> [Compou
       while i < disj.len;
       initial .acc = empty_cs;
       p = disj[i] else #outOfBounds -> 0;
-      pc = [p].concat(conj);
+      pc = push_all_ints([p], conj);
       acc' = acc.push(CompoundClause(pos_conj: pc, pos_disj: ei, neg:));
     }.acc
   }
@@ -271,16 +287,16 @@ local distribute_conj_over_disj(disj: [int], conj: [int], neg: [int]) -> [Compou
 /// ## Returns
 /// Resulting clauses.
 local intersect_clause_pair(a: CompoundClause, b: CompoundClause) -> [CompoundClause] {
-  neg = a.neg.concat(b.neg);
+  neg = push_all_ints(a.neg, b.neg);
   ei: [int] = [];
   if a.pos_disj.len <= 1 && b.pos_disj.len <= 1 {
-    pc = a.pos_conj.concat(a.pos_disj).concat(b.pos_conj).concat(b.pos_disj);
+    pc = push_all_ints(push_all_ints(push_all_ints(a.pos_conj, a.pos_disj), b.pos_conj), b.pos_disj);
     [CompoundClause(pos_conj: pc, pos_disj: ei, neg:)]
   } else if b.pos_disj.len <= 1 {
-    conj = b.pos_conj.concat(b.pos_disj);
+    conj = push_all_ints(b.pos_conj, b.pos_disj);
     distribute_conj_over_disj(a.pos_disj, conj, neg)
   } else {
-    conj = a.pos_conj.concat(a.pos_disj);
+    conj = push_all_ints(a.pos_conj, a.pos_disj);
     distribute_conj_over_disj(b.pos_disj, conj, neg)
   }
 }
@@ -329,7 +345,7 @@ local intersect_compound_clauses(
       while j < b.len;
       initial .inner = acc;
       cb = b[j] else #outOfBounds -> compound_clause_empty();
-      inner' = inner.concat(intersect_clause_pair(ca, cb));
+      inner' = push_clauses(inner, intersect_clause_pair(ca, cb));
     }.inner;
     acc' = sub;
   }.acc;
@@ -352,7 +368,7 @@ local append_neg_to_clauses(cs: [CompoundClause], neg: [int]) -> [CompoundClause
     while i < cs.len;
     initial .acc = empty_cs;
     c = cs[i] else #outOfBounds -> compound_clause_empty();
-    acc' = acc.push(c with { neg = c.neg.concat(neg) });
+    acc' = acc.push(c with { neg = push_all_ints(c.neg, neg) });
   }.acc
 };
 
@@ -369,7 +385,7 @@ compound_dnf_inter(a: CompoundDnf, b: CompoundDnf, carrier: int) -> CompoundDnfR
   #empty -> #ok(#empty),
   #universeMinus(na) -> match b {
     #empty -> #ok(#empty),
-    #universeMinus(nb) -> #ok(#universeMinus(fs_from_vec(na.concat(nb)).elems)),
+    #universeMinus(nb) -> #ok(#universeMinus(fs_from_vec(push_all_ints(na, nb)).elems)),
     #clauses(cb) -> #ok(#clauses(append_neg_to_clauses(cb, na))),
   },
   #clauses(ca) -> match b {

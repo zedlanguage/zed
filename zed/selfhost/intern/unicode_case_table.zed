@@ -6,6 +6,20 @@
 //! `U+0130` -> `U+0069 U+0307`, is not in this table; `fold_scalars` handles it. The differential test
 //! compares the table against Rust for every scalar.
 
+/// Appends every run tuple from [src] onto [dst] in place.
+///
+/// ## Params
+/// - [dst]: Destination run array.
+/// - [src]: Source run array to append.
+///
+/// ## Returns
+/// Extended run array.
+local push_runs(dst: [(int, int, int, int)], src: [(int, int, int, int)]) -> [(int, int, int, int)] = loop i {
+  initial .out = dst;
+  while i < src.len;
+  out' = out.push(src[i] else #outOfBounds -> (0, 0, 0, 1));
+}.out;
+
 /// Lowercase runs `(lo, hi, delta, stride)`, sorted by `lo` and non-overlapping.
 ///
 /// Scalar `cp` in `lo..=hi` lowercases to `cp + delta` when `(cp - lo) mod stride == 0`, and to itself
@@ -14,9 +28,10 @@
 ///
 /// ## Returns
 /// 194 runs.
-unicode_lower_runs() -> [(int, int, int, int)] = lower_runs_part_1()
-  .concat(lower_runs_part_2())
-  .concat(lower_runs_part_3());
+unicode_lower_runs() -> [(int, int, int, int)] = push_runs(
+  push_runs(lower_runs_part_1(), lower_runs_part_2()),
+  lower_runs_part_3(),
+);
 
 /// Runs 1 to 65 of `unicode_lower_runs`, covering scalars `65..=895`.
 ///

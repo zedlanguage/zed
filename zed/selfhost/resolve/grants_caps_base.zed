@@ -72,6 +72,10 @@ builtin_call_capability(name: Utf8String) -> Capability | #none = if name == "pr
   || name == "readLine"
   || name == "readStdinBytes" { #capNamed("stdio") } else if name == "readFile"
   || name == "writeFile"
+  || name == "readBytes"
+  || name == "writeBytes"
+  || name == "readFileBytes"
+  || name == "writeFileBytes"
   || name == "openFile"
   || name == "deleteFile"
   || name == "removeFile"
@@ -248,7 +252,11 @@ unwrap_decl_annots(arena: AstArena, decl_id: int) -> (int, [AstAnnot]) {
     while !done;
     match ast_decl(arena, cur) {
       #declAnnotated(a) -> {
-        annots' = annots ++ a.annots;
+        annots' = loop k {
+          initial .acc = annots;
+          while k < a.annots.len;
+          acc' = match a.annots[k] else #outOfBounds -> #none { #none -> acc, an -> acc.push(an) };
+        }.acc;
         cur' = a.decl;
       },
       _ -> {

@@ -196,10 +196,12 @@ parse_range_arrow_type(p: Parser, h: ParseHooks, start: Span, low: TypeId, low_i
 /// The parser with the bounds appended to those already on [ty].
 parse_type_bounds(p: Parser, h: ParseHooks, ty: TypeId) -> Parser {
   (p1, _for) = bump(p);
+  prev_bounds: [TypeBound] = match arena_type_bounds(p1.arena, ty) { #none -> [], prev -> prev };
+  init_len = prev_bounds.len;
   // One step per bound; `go` becomes false where Rust breaks out.
   r = loop {
     initial .q: Parser = p1;
-    initial .bounds: [TypeBound] = [];
+    initial .bounds: [TypeBound] = prev_bounds;
     initial .go: bool = true;
     while go;
     // Bind the tuple first: a destructuring call in a loop body runs once per binder.
@@ -209,9 +211,8 @@ parse_type_bounds(p: Parser, h: ParseHooks, ty: TypeId) -> Parser {
     bounds' = bounds2;
     go' = go2;
   };
-  if r.bounds.len == 0 { r.q } else {
-    merged = match arena_type_bounds(r.q.arena, ty) { #none -> r.bounds, prev -> prev.concat(r.bounds) };
-    r.q with { arena = arena_set_type_bounds(r.q.arena, ty, merged) }
+  if r.bounds.len == init_len { r.q } else {
+    r.q with { arena = arena_set_type_bounds(r.q.arena, ty, r.bounds) }
   }
 }
 
@@ -288,10 +289,12 @@ eat_type_facet_head(p: Parser) -> (Parser, (Span, SymId) | #none) = if !at_kw(p,
 /// ## Returns
 /// The parser with the facets attached, or unchanged when no facet follows.
 parse_type_facets(p: Parser, h: ParseHooks, ty: TypeId) -> Parser {
+  prev_facets: [TypeFacet] = match arena_type_facets(p.arena, ty) { #none -> [], prev -> prev };
+  init_len = prev_facets.len;
   // One step per facet; a failed head consumes nothing and ends the list.
   r = loop {
     initial .q: Parser = p;
-    initial .facets: [TypeFacet] = [];
+    initial .facets: [TypeFacet] = prev_facets;
     initial .go: bool = true;
     while go;
     // Bind the tuple first: a destructuring call in a loop body runs once per binder.
@@ -301,9 +304,8 @@ parse_type_facets(p: Parser, h: ParseHooks, ty: TypeId) -> Parser {
     facets' = facets2;
     go' = go2;
   };
-  if r.facets.len == 0 { r.q } else {
-    merged = match arena_type_facets(r.q.arena, ty) { #none -> r.facets, prev -> prev.concat(r.facets) };
-    r.q with { arena = arena_set_type_facets(r.q.arena, ty, merged) }
+  if r.facets.len == init_len { r.q } else {
+    r.q with { arena = arena_set_type_facets(r.q.arena, ty, r.facets) }
   }
 }
 

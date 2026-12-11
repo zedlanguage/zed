@@ -106,10 +106,10 @@ sort_cycle_edges(edges: [CycleEdge], names: [Utf8String]) -> [CycleEdge] {
         mid = if lo + width < n then lo + width else n;
         hi = if lo + 2 * width < n then lo + 2 * width else n;
         // Stable two-way merge of `[lo, mid)` and `[mid, hi)`; ties take the left run first.
-        merged = loop {
+        out' = loop {
           initial i = lo;
           initial j = mid;
-          initial .run: [CycleEdge] = [];
+          initial .run: [CycleEdge] = out;
           while i < mid || j < hi;
           if i < mid {
             ea = cur[i] else #outOfBounds -> dummy;
@@ -132,7 +132,6 @@ sort_cycle_edges(edges: [CycleEdge], names: [Utf8String]) -> [CycleEdge] {
             j' = j + 1;
           };
         }.run;
-        out' = out ++ merged;
         lo' = lo + 2 * width;
       }.out;
       cur' = next;
@@ -191,10 +190,10 @@ sort_cycle_reports(reports: [ImportCycleReport], names: [Utf8String]) -> [Import
         mid = if lo + width < n then lo + width else n;
         hi = if lo + 2 * width < n then lo + 2 * width else n;
         // Stable two-way merge of `[lo, mid)` and `[mid, hi)`; ties take the left run first.
-        merged = loop {
+        out' = loop {
           initial i = lo;
           initial j = mid;
-          initial .run: [ImportCycleReport] = [];
+          initial .run: [ImportCycleReport] = out;
           while i < mid || j < hi;
           if i < mid {
             ra = cur[i] else #outOfBounds -> dummy;
@@ -217,7 +216,6 @@ sort_cycle_reports(reports: [ImportCycleReport], names: [Utf8String]) -> [Import
             j' = j + 1;
           };
         }.run;
-        out' = out ++ merged;
         lo' = lo + 2 * width;
       }.out;
       cur' = next;

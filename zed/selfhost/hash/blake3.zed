@@ -216,7 +216,11 @@ local chunk_state_output(cs: Blake3ChunkState) -> Blake3Output {
 /// ## Returns
 /// Parent [Blake3Output] with `PARENT` flag set and counter `0`.
 local parent_output(left_cv: [int], right_cv: [int], key_words: [int], flags: int) -> Blake3Output {
-  block_words = left_cv.concat(right_cv);
+  block_words = loop i {
+    initial .out = left_cv;
+    while i < right_cv.len;
+    out' = out.push(right_cv[i] else #outOfBounds -> 0);
+  }.out;
   Blake3Output(
     input_cv: key_words,
     block_words:,

@@ -16,8 +16,8 @@ import resolve.prelude_names.{embedded_prelude_export_names};
 
 import span.types.{span_synthetic};
 
-/// Sorted public embedded prelude functions callable via zero-argument field UFCS (`recv.func`).
-embedded_prelude_unary_funcs() -> [Utf8String] = [
+/// First half of sorted public embedded prelude unary functions (`alg_abs..=hex_nibble_upper`).
+local embedded_prelude_unary_funcs_p1() -> [Utf8String] = [
   "alg_abs",
   "alg_neg",
   "ascii_str",
@@ -68,6 +68,10 @@ embedded_prelude_unary_funcs() -> [Utf8String] = [
   "frobeniusNorm",
   "hex_nibble",
   "hex_nibble_upper",
+];
+
+/// Second half of sorted public embedded prelude unary functions (`identity..=vfsList`).
+local embedded_prelude_unary_funcs_p2() -> [Utf8String] = [
   "identity",
   "ilog2",
   "im",
@@ -115,6 +119,10 @@ embedded_prelude_unary_funcs() -> [Utf8String] = [
   "tsv",
   "vfsList",
 ];
+
+/// Sorted public embedded prelude functions callable via zero-argument field UFCS (`recv.func`).
+embedded_prelude_unary_funcs() -> [Utf8String] = embedded_prelude_unary_funcs_p1()
+  ++ embedded_prelude_unary_funcs_p2();
 
 /// Sorted public exports of embedded prelude unit 0 (`prelude.core`).
 local unit_0_core_exports() -> [Utf8String] = [

@@ -75,7 +75,16 @@ if raw < 0 || raw >= ws.defs.len { false } else {
     #dkPrelude(_) -> false,
     // Methods shadow only when the use site is a method call.
     #dkMethod(_) -> allow_method,
-    _ -> true,
+    // Locally bound, parameter, top-level, type, struct, field, or imported user symbols shadow builtins.
+    #dkValue -> true,
+    #dkFunc -> true,
+    #dkParam -> true,
+    #dkLocal -> true,
+    #dkType -> true,
+    #dkTypeParam -> true,
+    #dkStruct -> true,
+    #dkField(_) -> true,
+    #dkImport(_) -> true,
   }
 };
 
@@ -193,6 +202,20 @@ is_shadowed_by_user(res: Resolution, ws: ResolvedWorkspace, allow_method: bool) 
   #resError -> false,
 };
 
+/// Appends every candidate `DefId` in [defs] onto [callees] in place.
+///
+/// ## Params
+/// - [callees]: Accumulated callee definitions.
+/// - [defs]: Candidate definitions to append.
+///
+/// ## Returns
+/// Extended `[DefId]` array.
+local push_def_ids(callees: [DefId], defs: [DefId]) -> [DefId] = loop i {
+  initial .out = callees;
+  while i < defs.len;
+  out' = out.push(defs[i] else #outOfBounds -> DefId(raw: -1));
+}.out;
+
 /// Appends every callee definition named by [res] to [callees].
 ///
 /// ## Params
@@ -207,11 +230,11 @@ record_resolution_callees(res: Resolution, ws: ResolvedWorkspace, callees: [DefI
   #resSingle(d) -> callees.push(d),
   #resOverload(set_id) -> match overload_arena_get(ws.overloads, set_id) {
     #none -> callees,
-    set -> callees ++ candidate_view_to_vec(set.candidates),
+    set -> push_def_ids(callees, candidate_view_to_vec(set.candidates)),
   },
   #resUfcs(u) -> match overload_arena_get(ws.overloads, u.candidates) {
     #none -> callees,
-    set -> callees ++ candidate_view_to_vec(set.candidates),
+    set -> push_def_ids(callees, candidate_view_to_vec(set.candidates)),
   },
   #resUnitQual(_) -> callees,
   #resError -> callees,

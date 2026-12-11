@@ -18,7 +18,7 @@ import types.arena_ops_union.{arena_union};
 
 import types.dnf.{Dnf};
 
-import types.dnf.indices.{ArenaTy, field_index, raw_ids, raw_result, typed_ids};
+import types.dnf.indices.{ArenaTy, field_index, push_raw_ids, raw_ids, raw_result, typed_ids};
 
 import types.dnf.scalar_float.{FloatSet};
 
@@ -144,8 +144,7 @@ local extract_bare_atoms_into(arena: TypeArena, ty: int, out: [int]) -> (bool, [
         acc' = acc.push(sym);
       },
       #union(items_ids) -> {
-        items = raw_ids(items_ids);
-        stack' = srest.concat(items);
+        stack' = push_raw_ids(srest, items_ids);
       },
       _ -> {
         stack' = srest;
@@ -175,8 +174,7 @@ extract_record_disc_tags(arena: TypeArena, ty: int, disc_field: int) -> DiscTags
     (srest, id) = stack.pop() else #empty -> (ei, -1);
     match arena.nodes[id] {
       #union(items_ids) -> {
-        items = raw_ids(items_ids);
-        stack' = srest.concat(items);
+        stack' = push_raw_ids(srest, items_ids);
       },
       #record(rec) -> match field_index(rec, disc_field) {
         #notFound -> {
@@ -416,7 +414,11 @@ or_alt_shadowed_by_prev_lits(pats: PatArena, prev_alts: [int], alt: int) -> bool
       while i < prev_alts.len;
       initial .acc = er;
       (_, rs) = collect_top_or_lits(pats, prev_alts[i] else #outOfBounds -> -1);
-      acc' = acc.concat(rs);
+      acc' = loop k {
+        initial .out = acc;
+        while k < rs.len;
+        out' = out.push(rs[k] else #outOfBounds -> dummy);
+      }.out;
     }.acc;
     loop i {
       while i < rats.len;

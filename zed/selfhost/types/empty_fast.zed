@@ -20,6 +20,8 @@ import types.dnf.{Dnf};
 
 import types.dnf.domain_parts.{diff_empty, int_domain_empty_fallback, int_domain_reduce};
 
+import types.dnf.indices.{push_all_ints};
+
 import types.dnf.payload_expr.{PayloadExpr, payload_root_node};
 
 import types.dnf_eval.{normalize_dnf, normalize_payload_dnf};
@@ -306,7 +308,7 @@ local collect_neg_pos_union(expr: PayloadExpr, root: int, neg0: [int]) -> #none 
         neg' = neg.push(ty);
       },
       #or(sub) -> {
-        stack' = rest.concat(sub);
+        stack' = push_all_ints(rest, sub);
       },
       _ -> {
         stack' = rest;
@@ -341,7 +343,7 @@ local try_split_payload_conj(expr: PayloadExpr, items: [int]) -> #none | #some((
         pos' = pos.push(ty);
       },
       #and(sub) -> {
-        work' = rest.concat(sub);
+        work' = push_all_ints(rest, sub);
       },
       #not(inner) -> match collect_neg_pos_union(expr, inner, neg) {
         #none -> {
