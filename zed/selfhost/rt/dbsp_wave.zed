@@ -53,7 +53,9 @@ wave_stamp_root(epoch: int) -> WaveStamp = WaveStamp(epoch:, coords: []);
 ///
 /// ## Returns
 /// Extended [WaveStamp].
-wave_stamp_enter_scope(s: WaveStamp, inner: int) -> WaveStamp = s with { coords = s.coords.push(inner) };
+wave_stamp_enter_scope(s: WaveStamp, inner: int) -> WaveStamp = match s {
+  WaveStamp(epoch:, coords:) -> WaveStamp(epoch:, coords: coords.push(inner)),
+};
 
 /// Leaves the innermost nested scope, returning `#none` if already at root depth.
 ///
@@ -62,9 +64,11 @@ wave_stamp_enter_scope(s: WaveStamp, inner: int) -> WaveStamp = s with { coords 
 ///
 /// ## Returns
 /// Outer [WaveStamp] or `#none`.
-wave_stamp_leave_scope(s: WaveStamp) -> WaveStamp | #none = if s.coords.len == 0 { #none } else {
-  (rest, _) = s.coords.pop() else #empty -> ([], 0);
-  s with { coords = rest }
+wave_stamp_leave_scope(s: WaveStamp) -> WaveStamp | #none = match s {
+  WaveStamp(epoch:, coords:) -> if coords.len == 0 { #none } else {
+    (rest, _) = coords.pop() else #empty -> ([], 0);
+    WaveStamp(epoch:, coords: rest)
+  },
 };
 
 /// Returns [s] with its innermost coordinate incremented by [delta] (checked against `u64_max()`).
@@ -77,13 +81,17 @@ wave_stamp_leave_scope(s: WaveStamp) -> WaveStamp | #none = if s.coords.len == 0
 /// Advanced [WaveStamp] or `#invalidWaveOrder` on overflow.
 wave_stamp_advance_inner(s: WaveStamp, delta: int) -> WaveStamp | DbspWaveError = if delta < 0 {
   #invalidWaveOrder
-} else if s.coords.len == 0 {
-  if s.epoch + delta > u64_max() { #invalidWaveOrder } else { s with { epoch = s.epoch + delta } }
 } else {
-  idx = s.coords.len - 1;
-  cur = s.coords[idx] else #outOfBounds -> 0;
-  if cur + delta > u64_max() { #invalidWaveOrder } else {
-    s with { coords = s.coords.set(idx, cur + delta) else #outOfBounds -> s.coords }
+  match s {
+    WaveStamp(epoch:, coords:) -> if coords.len == 0 {
+      if epoch + delta > u64_max() { #invalidWaveOrder } else { WaveStamp(epoch: epoch + delta, coords:) }
+    } else {
+      idx = coords.len - 1;
+      cur = coords[idx] else #outOfBounds -> 0;
+      if cur + delta > u64_max() { #invalidWaveOrder } else {
+        WaveStamp(epoch:, coords: coords.set(idx, cur + delta) else #outOfBounds -> [])
+      }
+    },
   }
 };
 

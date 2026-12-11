@@ -212,6 +212,19 @@ local read_u32_le(src: [int], off: int) -> int {
   bitOr(b0, bitOr(shl(b1, 8), bitOr(shl(b2, 16), shl(b3, 24))))
 }
 
+/// Updates word [idx] in ChaCha20 state [st] without `RC=2` fallback aliasing.
+///
+/// ## Params
+/// - [st]: 16-word ChaCha20 state.
+/// - [idx]: Word index.
+/// - [v]: Replacement 32-bit word.
+///
+/// ## Returns
+/// Updated ChaCha20 state.
+local set_u32_word(st: [int], idx: int, v: int) -> [int] = if idx >= 0 && idx < st.len {
+  st.set(idx, v) else #outOfBounds -> []
+} else { st };
+
 /// Applies one ChaCha20 quarter-round to state indices `(ia, ib, ic, id)`.
 ///
 /// ## Params
@@ -236,10 +249,10 @@ local chacha_qr(st: [int], ia: int, ib: int, ic: int, id: int) -> [int] {
   d2 = rotl32(bitXor(d1, a2), 8);
   c2 = mask_u32(c1 + d2);
   b2 = rotl32(bitXor(b1, c2), 7);
-  s1 = st.set(ia, a2) else #outOfBounds -> st;
-  s2 = s1.set(ib, b2) else #outOfBounds -> s1;
-  s3 = s2.set(ic, c2) else #outOfBounds -> s2;
-  s3.set(id, d2) else #outOfBounds -> s3
+  s1 = set_u32_word(st, ia, a2);
+  s2 = set_u32_word(s1, ib, b2);
+  s3 = set_u32_word(s2, ic, c2);
+  set_u32_word(s3, id, d2)
 }
 
 /// Generates one 64-byte RFC 8439 §2.3 ChaCha20 keystream block.

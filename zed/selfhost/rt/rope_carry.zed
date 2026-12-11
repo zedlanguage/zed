@@ -16,6 +16,21 @@ import rt.word.{Word};
 
 import rt.word_atoms.{u32_max};
 
+/// Appends the first [count] bytes of [src] onto [dst] in place.
+///
+/// ## Params
+/// - [dst]: Destination byte buffer.
+/// - [src]: Source byte array.
+/// - [count]: Prefix byte count to copy.
+///
+/// ## Returns
+/// Extended byte buffer.
+local push_byte_prefix(dst: [int], src: [int], count: int) -> [int] = loop i {
+  initial .out = dst;
+  while i < count;
+  out' = out.push(src[i] else #outOfBounds -> 0);
+}.out;
+
 /// Coalesces two borrowed small `RopeLeaf` nodes into a single `RopeLeaf` in `O(1)`.
 ///
 /// Callers ensure `len(left) + len(right) <= rope_leaf_coalesce_bytes()`. Mirrors
@@ -38,12 +53,10 @@ heap_rope_coalesce_leaves(heap: RtHeap, left: Word, right: Word) -> (RtHeap, Wor
       sl -> match heap_slot_get(heap, pr) {
         #rtErr(e) -> #rtErr(e),
         sr -> {
-          bl = sl.bytes.slice(0, sl.hdr.len);
-          br = sr.bytes.slice(0, sr.hdr.len);
           // Saturate char total at `u32_max()` matching `u32::saturating_add`.
           raw_chars = sl.hdr.reserved + sr.hdr.reserved;
           chars_total = if raw_chars > u32_max() then u32_max() else raw_chars;
-          merged = bl.concat(br);
+          merged = push_byte_prefix(push_byte_prefix([], sl.bytes, sl.hdr.len), sr.bytes, sr.hdr.len);
           hdr = rc_header_new(obj_tag_rope_leaf(), 0, 0, merged.len, merged.len, chars_total);
           match heap_alloc_raw(heap, hdr, [], merged, []) {
             #rtErr(e) -> #rtErr(e),

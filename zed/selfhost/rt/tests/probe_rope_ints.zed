@@ -2,6 +2,8 @@
 
 import rt.heap_tags.{RtError};
 
+import rt.tests.probe_util_join_parts.{push_ints};
+
 import rt.text_ws.{utf8_bytes};
 
 /// Projects a [probe_rope] result to ints for checksum folding.
@@ -15,6 +17,6 @@ probe_rope_ints(r: (Utf8String, int, int, Utf8String, int) | RtError) -> [int] =
   #rtErr(e) -> [-100, e.kind, e.a, e.b],
   ok -> {
     (t, b, c, s, l) = ok;
-    [b, c, l].concat(utf8_bytes(t)).push(-1).concat(utf8_bytes(s))
+    push_ints(push_ints([b, c, l], utf8_bytes(t)).push(-1), utf8_bytes(s))
   },
 };

@@ -43,6 +43,20 @@ import rt.word.{Word, word_as_int, word_is_unit, word_unit};
 
 import rt.word_atoms.{i64_max, i64_min};
 
+/// Appends every [RtInterval] from [src] onto [dst] in place.
+///
+/// ## Params
+/// - [dst]: Destination interval buffer.
+/// - [src]: Source interval array.
+///
+/// ## Returns
+/// Extended interval array.
+local push_rt_intervals(dst: [RtInterval], src: [RtInterval]) -> [RtInterval] = loop i {
+  initial .out = dst;
+  while i < src.len;
+  out' = out.push(src[i] else #outOfBounds -> RtInterval(lo: 0, hi: 0));
+}.out;
+
 /// Extracts a single closed interval from a finite unit-step `Range` word.
 ///
 /// ## Params
@@ -157,7 +171,7 @@ heap_interval_set_from_words(heap: RtHeap, items: [Word]) -> (RtHeap, Word) | Rt
                 work' = [];
               },
               sl -> {
-                out' = out.concat(sl);
+                out' = push_rt_intervals(out, sl);
                 work' = rest;
               },
             }

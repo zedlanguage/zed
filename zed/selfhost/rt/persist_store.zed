@@ -393,7 +393,7 @@ decode_wal(bytes: [int], truncate_torn_tail: bool) -> WalReplayDecoded
           };
         } else {
           match decode_single_frame(bytes, pos, gen, prev, plen) {
-            DecodedWalFrame(generation: g, schema_version: sv, ops: ops, frame_hash: fh) -> {
+            DecodedWalFrame(generation: g, schema_version: sv, ops:, frame_hash: fh) -> {
               frames' = frames.push(DecodedWalFrame(generation: g, schema_version: sv, ops:, frame_hash: fh));
               gen' = g;
               prev' = fh;
@@ -418,6 +418,15 @@ decode_wal(bytes: [int], truncate_torn_tail: bool) -> WalReplayDecoded
   },
 };
 
+/// Updates row [idx] in [rows] in place without `RC=2` fallback aliasing.
+local set_kv_row(rows: [([int], [int])], idx: int, kv: ([int], [int])) -> [([int], [int])] = if idx >= 0
+  && idx < rows.len { rows.set(idx, kv) else #outOfBounds -> [] } else { rows };
+
+/// Updates liveness flag [idx] in [flags] in place without `RC=2` fallback aliasing.
+local set_alive_flag(flags: [bool], idx: int, v: bool) -> [bool] = if idx >= 0 && idx < flags.len {
+  flags.set(idx, v) else #outOfBounds -> []
+} else { flags };
+
 /// Replays decoded WAL [frames] into a compacted `(key, value)` live table (dropping tombstones).
 ///
 /// ## Params
@@ -425,36 +434,51 @@ decode_wal(bytes: [int], truncate_torn_tail: bool) -> WalReplayDecoded
 ///
 /// ## Returns
 /// Live `(key, value)` entries after tombstone compaction.
-replay_wal_to_live_rows(frames: [DecodedWalFrame]) -> [([int], [int])] = loop i {
-  initial .rows: [([int], [int])] = [];
-  while i < frames.len;
-  f: DecodedWalFrame = frames[i]
-    else #outOfBounds -> DecodedWalFrame(generation: 0, schema_version: 0, ops: [], frame_hash: []);
-  f_ops: [WalEntryOp] = f.ops;
-  rows' = loop j {
-    initial .cur = rows;
-    while j < f_ops.len;
-    op = f_ops[j] else #outOfBounds -> #walDelete([]);
-    cur' = match op {
-      #walPut(k, v) -> {
-        idx = loop m {
-          initial .found = -1;
-          while m < cur.len && found < 0;
-          (rk, _) = cur[m] else #outOfBounds -> ([], []);
-          if eq_b(rk, k) {
-            found' = m;
+replay_wal_to_live_rows(frames: [DecodedWalFrame]) -> [([int], [int])] {
+  empty_pos: [int] ->? int = Map();
+  st = loop i {
+    initial .slots: [([int], [int])] = [];
+    initial .alive: [bool] = [];
+    initial .pos_map = empty_pos;
+    while i < frames.len;
+    f: DecodedWalFrame = frames[i]
+      else #outOfBounds -> DecodedWalFrame(generation: 0, schema_version: 0, ops: [], frame_hash: []);
+    f_ops: [WalEntryOp] = f.ops;
+    step = loop j {
+      initial .s = slots;
+      initial .a = alive;
+      initial .pm = pos_map;
+      while j < f_ops.len;
+      op = f_ops[j] else #outOfBounds -> #walDelete([]);
+      match op {
+        #walPut(k, v) -> match pm.get(k) {
+          #notFound -> {
+            pm' = pm.set(k, s.len);
+            s' = s.push((k, v));
+            a' = a.push(true);
+          },
+          idx -> {
+            s' = set_kv_row(s, idx, (k, v));
+          },
+        },
+        #walDelete(k) -> {
+          idx = pm.get(k) else #notFound -> -1;
+          if idx >= 0 {
+            pm' = pm.remove(k);
+            a' = set_alive_flag(a, idx, false);
           };
-        }.found;
-        if idx >= 0 { cur.set(idx, (k, v)) else #outOfBounds -> cur } else { cur.push((k, v)) }
-      },
-      #walDelete(k) -> loop m {
-        initial .kept: [([int], [int])] = [];
-        while m < cur.len;
-        (rk, rv) = cur[m] else #outOfBounds -> ([], []);
-        if !eq_b(rk, k) {
-          kept' = kept.push((rk, rv));
-        };
-      }.kept,
+        },
+      };
     };
-  }.cur;
-}.rows;
+    slots' = step.s;
+    alive' = step.a;
+    pos_map' = step.pm;
+  };
+  loop m {
+    initial .out: [([int], [int])] = [];
+    while m < st.slots.len;
+    if st.alive[m] else #outOfBounds -> false {
+      out' = out.push(st.slots[m] else #outOfBounds -> ([], []));
+    };
+  }.out
+}

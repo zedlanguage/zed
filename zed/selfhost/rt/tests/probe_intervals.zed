@@ -17,7 +17,7 @@ import rt.tests.probe_util_flat_ivs.{flat_ivs};
 
 import rt.tests.probe_util_ivs_of.{ivs_of};
 
-import rt.tests.probe_util_join_parts.{join_parts};
+import rt.tests.probe_util_join_parts.{join_parts, push_ints};
 
 /// Builds interval sets from flat bounds and runs set algebra and queries.
 ///
@@ -65,7 +65,7 @@ probe_intervals(a: [int], b: [int], xs: [int]) -> [int] {
                             }
                           };
                           fin = heap_release_live(heap_release_live(h2, wa), wb);
-                          head.push(cnt).push(tot).concat(bits).push(rt_heap_live_objects(fin))
+                          push_ints(head.push(cnt).push(tot), bits).push(rt_heap_live_objects(fin))
                         },
                       }
                     },

@@ -158,9 +158,13 @@ ptr_set_insert(set: PtrSet, key: int) -> (PtrSet, bool) {
     };
   };
   if probe.exists { (s1, false) } else {
-    nocc = s1.occupied.set(probe.idx, true) else #outOfBounds -> [];
-    nkeys = s1.keys.set(probe.idx, key) else #outOfBounds -> [];
-    (PtrSet(occupied: nocc, keys: nkeys, len: s1.len + 1), true)
+    match s1 {
+      PtrSet(occupied:, keys:, len:) -> {
+        nocc = occupied.set(probe.idx, true) else #outOfBounds -> [];
+        nkeys = keys.set(probe.idx, key) else #outOfBounds -> [];
+        (PtrSet(occupied: nocc, keys: nkeys, len: len + 1), true)
+      },
+    }
   }
 }
 
@@ -217,6 +221,20 @@ is_leaf_orderable(tag: int) -> bool = tag == obj_tag_bigint()
   || tag == obj_tag_range()
   || tag == obj_tag_interval_set();
 
+/// Appends every [Word] from [src] onto [dst] in place.
+///
+/// ## Params
+/// - [dst]: Destination word worklist.
+/// - [src]: Child words to enqueue.
+///
+/// ## Returns
+/// Extended worklist.
+local push_words(dst: [Word], src: [Word]) -> [Word] = loop i {
+  initial .out = dst;
+  while i < src.len;
+  out' = out.push(src[i] else #outOfBounds -> word_unit());
+}.out;
+
 /// Validates that [w] contains no `ObjTag::Closure` at any depth, reusing [visited].
 ///
 /// ## Params
@@ -267,7 +285,7 @@ heap_validate_orderable_key_into(heap: RtHeap, w: Word, visited: PtrSet) -> PtrS
                   } else {
                     (vis2, is_new) = ptr_set_insert(vis, addr);
                     vis' = vis2;
-                    work' = if is_new then rest.concat(slot_child_words(slot)) else rest;
+                    work' = if is_new then push_words(rest, slot_child_words(slot)) else rest;
                   },
                 },
               };

@@ -10,6 +10,8 @@ import rt.rt_core_io_ports_rvc_bin_varint.{
   zigzag_encode,
 };
 
+import rt.tests.probe_util_join_parts.{push_ints};
+
 /// Round-trips [u] through ULEB128 and [s] through zigzag and SLEB128.
 ///
 /// ## Params
@@ -25,5 +27,5 @@ probe_varint(u: int, s: int) -> [int] {
   // Signed encode, then decode the produced bytes.
   (sb, slen) = encode_sleb128(s, []);
   sdec = match decode_sleb128(bin_cursor_new(sb)) { (_, v) -> v, _ -> -1 };
-  [zigzag_encode(s), ulen].concat(ub).push(udec).push(slen).concat(sb).push(sdec)
+  push_ints(push_ints([zigzag_encode(s), ulen], ub).push(udec).push(slen), sb).push(sdec)
 }

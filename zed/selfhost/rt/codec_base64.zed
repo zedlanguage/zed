@@ -106,12 +106,12 @@ base64_decoder_finish(d: Base64Decoder) -> (Base64Decoder, #ok | BinCodecError) 
   (d with { failed = true }, bin_err_truncated(d.quad_start, "base64", 4, d.quad.len))
 } else { (d, #ok) };
 
-/// Decodes one complete quantum in Rust validation order.
-local decode_quad(q: [int], at: int, out: [int]) -> ([int], bool) | BinCodecError {
-  a = b64_val(q[0] else #outOfBounds -> 0);
-  b = b64_val(q[1] else #outOfBounds -> 0);
-  c2 = q[2] else #outOfBounds -> 0;
-  c3 = q[3] else #outOfBounds -> 0;
+/// Decodes one complete quantum starting at `q[off..<off + 4]` in Rust validation order without slicing.
+local decode_quad_at(q: [int], off: int, at: int, out: [int]) -> ([int], bool) | BinCodecError {
+  a = b64_val(q[off] else #outOfBounds -> 0);
+  b = b64_val(q[off + 1] else #outOfBounds -> 0);
+  c2 = q[off + 2] else #outOfBounds -> 0;
+  c3 = q[off + 3] else #outOfBounds -> 0;
   c = b64_val(c2);
   e = b64_val(c3);
   first = bitOr(shl(a, 2), shr(b, 4));
@@ -136,6 +136,16 @@ local decode_quad(q: [int], at: int, out: [int]) -> ([int], bool) | BinCodecErro
   } else { (out.push(first).push(second).push(bitOr(shl(bitAnd(c, 3), 6), e)), false) }
 }
 
+/// Returns `true` iff [status] is `#written(_)`.
+local is_b64_written(status: #written(int) | BinCodecError) -> bool = match status {
+  #written(_) -> true,
+  #binBadEncoding(_) -> false,
+  #binTruncated(_) -> false,
+  #binFrameTooLarge(_) -> false,
+  #binBudgetExceeded(_) -> false,
+  #binInvalidConfig(_) -> false,
+};
+
 /// Appends the complete decoded prefix and carries partial input across chunk boundaries.
 base64_decoder_push_chunk(d: Base64Decoder, chunk: [int], has_heap: bool, heap: RtHeap, out: [int]) -> (
   Base64Decoder,
@@ -147,38 +157,62 @@ base64_decoder_push_chunk(d: Base64Decoder, chunk: [int], has_heap: bool, heap: 
   } else {
     need = (d.quad.len + chunk.len) div 4 * 3;
     match check_and_reserve(has_heap, heap, out.len, need, d.consumed, "base64") {
-      true -> {
-        st = loop i {
-          initial .cur = d;
-          initial .bytes = out;
-          initial .status: #ok | BinCodecError = #ok;
-          while i < chunk.len && !cur.failed;
-          byte = chunk[i] else #outOfBounds -> 0;
-          at = cur.consumed;
-          next = saturating_add_u64(at, 1);
-          if cur.saw_padding {
-            cur' = cur with { failed = true };
-            status' = bin_err_bad_encoding(at, "base64", "trailing data after base64 padding");
-          } else {
-            q = cur.quad.push(byte);
-            start = if cur.quad.len == 0 then at else cur.quad_start;
-            if q.len == 4 {
-              match decode_quad(q, start, bytes) {
-                (buf, padded) -> {
-                  bytes' = buf;
-                  cur' = cur with { quad = [], consumed = next, quad_start = start, saw_padding = padded };
-                },
-                error -> {
-                  status' = error;
-                  cur' = cur with { quad = q, consumed = next, quad_start = start, failed = true };
-                },
-              }
+      true -> match d {
+        Base64Decoder(quad: q0, quad_start: qs0, consumed: c0, saw_padding: sp0, failed: f0) -> {
+          st = loop i {
+            initial .quad = q0;
+            initial .quad_start = qs0;
+            initial .consumed = c0;
+            initial .saw_padding = sp0;
+            initial .failed = f0;
+            initial .bytes = out;
+            initial .status: #ok | BinCodecError = #ok;
+            while i < chunk.len && !failed;
+            byte = chunk[i] else #outOfBounds -> 0;
+            at = consumed;
+            next = saturating_add_u64(at, 1);
+            if saw_padding {
+              failed' = true;
+              status' = bin_err_bad_encoding(at, "base64", "trailing data after base64 padding");
             } else {
-              cur' = cur with { quad = q, quad_start = start, consumed = next };
+              start = if quad.len == 0 then at else quad_start;
+              q = quad.push(byte);
+              if q.len == 4 {
+                match decode_quad_at(q, 0, start, bytes) {
+                  (buf, padded) -> {
+                    bytes' = buf;
+                    quad' = [];
+                    consumed' = next;
+                    quad_start' = start;
+                    saw_padding' = padded;
+                  },
+                  error -> {
+                    status' = error;
+                    quad' = q;
+                    consumed' = next;
+                    quad_start' = start;
+                    failed' = true;
+                  },
+                }
+              } else {
+                quad' = q;
+                quad_start' = start;
+                consumed' = next;
+              };
             };
           };
-        };
-        (st.cur, st.bytes, st.status)
+          (
+            Base64Decoder(
+              quad: st.quad,
+              quad_start: st.quad_start,
+              consumed: st.consumed,
+              saw_padding: st.saw_padding,
+              failed: st.failed,
+            ),
+            st.bytes,
+            st.status,
+          )
+        },
       },
       false -> (d with { failed = true }, out, bin_err_budget_exceeded(d.consumed, "base64", need)),
       error -> (d with { failed = true }, out, error),
@@ -207,13 +241,13 @@ decode_base64_into(input: [int], base: int, dst: [int]) -> ([int], #written(int)
       initial .written = 0;
       initial .padded = false;
       initial .status: #written(int) | BinCodecError = #written(0);
-      while i < input.len div 4 && match status { #written(_) -> true, _ -> false };
+      while i < input.len div 4 && is_b64_written(status);
       pos = i * 4;
       at = saturating_add_u64(base, pos);
       if padded {
         status' = bin_err_bad_encoding(at, "base64", "trailing data after base64 padding");
       } else {
-        match decode_quad(input.slice(pos, pos + 4), at, []) {
+        match decode_quad_at(input, pos, at, []) {
           (bytes, pad) -> if written + bytes.len > dst.len {
             status' = bin_err_invalid_config(
               "base64",

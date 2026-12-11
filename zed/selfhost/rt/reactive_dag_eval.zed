@@ -27,6 +27,19 @@ lookup_input_slot(table: [(int, int)], slot: int) -> int | #none = loop i {
   };
 }.found;
 
+/// Updates pair [idx] in [xs] without `RC=2` fallback aliasing.
+///
+/// ## Params
+/// - [xs]: Pair array.
+/// - [idx]: 0-based index.
+/// - [v]: Replacement `(int, int)` pair.
+///
+/// ## Returns
+/// Updated pair array.
+local set_pair_at(xs: [(int, int)], idx: int, v: (int, int)) -> [(int, int)] = if idx >= 0 && idx < xs.len {
+  xs.set(idx, v) else #outOfBounds -> []
+} else { xs };
+
 /// Inserts or updates `(slot, value)` in [table].
 ///
 /// ## Params
@@ -45,7 +58,7 @@ upsert_input_slot(table: [(int, int)], slot: int, value: int) -> [(int, int)] {
       pos' = i;
     };
   }.pos;
-  if idx >= 0 { table.set(idx, (slot, value)) else #outOfBounds -> table } else { table.push((slot, value)) }
+  if idx >= 0 { set_pair_at(table, idx, (slot, value)) } else { table.push((slot, value)) }
 }
 
 /// Returns `true` iff any node reading input [slot] belongs to `#stratumInitOnce`.
@@ -191,8 +204,7 @@ heap_push_rank(heap: [(int, int)], item: (int, int)) -> [(int, int)] {
     (cr, ci) = h[idx] else #outOfBounds -> (0, 0);
     (pr, pi) = h[par] else #outOfBounds -> (0, 0);
     if cr < pr || cr == pr && ci < pi {
-      h1 = h.set(par, (cr, ci)) else #outOfBounds -> h;
-      h' = h1.set(idx, (pr, pi)) else #outOfBounds -> h1;
+      h' = set_pair_at(set_pair_at(h, par, (cr, ci)), idx, (pr, pi));
       idx' = par;
     } else {
       idx' = 0;
@@ -212,7 +224,7 @@ heap_pop_rank(heap: [(int, int)]) -> ([(int, int)], (int, int)) {
   (popped_raw, last) = heap.pop() else #empty -> ([], (0, 0));
   popped: [(int, int)] = popped_raw;
   if popped.len == 0 { ([], top) } else {
-    h0: [(int, int)] = popped.set(0, last) else #outOfBounds -> popped;
+    h0 = set_pair_at(popped, 0, last);
     final_h = loop {
       initial .h: [(int, int)] = h0;
       initial idx = 0;
@@ -235,8 +247,7 @@ heap_pop_rank(heap: [(int, int)]) -> ([(int, int)], (int, int)) {
       } else {
         (cr, ci) = h[idx] else #outOfBounds -> (0, 0);
         (mr, mi) = h[best] else #outOfBounds -> (0, 0);
-        h1: [(int, int)] = h.set(idx, (mr, mi)) else #outOfBounds -> h;
-        h' = h1.set(best, (cr, ci)) else #outOfBounds -> h1;
+        h' = set_pair_at(set_pair_at(h, idx, (mr, mi)), best, (cr, ci));
         idx' = best;
       };
     }.h;

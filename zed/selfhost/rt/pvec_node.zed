@@ -6,6 +6,7 @@ import rt.heap_coll.{PVecRootBody, heap_expect_slot_tag, heap_is_unique_ptr, slo
 
 import rt.heap_raw.{
   RtHeap,
+  heap_empty_slot,
   heap_opt_ptr,
   heap_ptr_of,
   heap_slot_at_known_address,
@@ -244,6 +245,7 @@ pvec_node_words_opt(heap: RtHeap, node: Word) -> [Word] {
 /// Updated [RtHeap]. Backing addresses here have the raw-pointer precondition of `pvec.rs:213`.
 pvec_write_word_at(heap: RtHeap, addr: int, idx: int, val: Word) -> RtHeap {
   slot = heap_slot_at_known_address(heap, addr);
+  h0 = heap_slot_set(heap, addr, heap_empty_slot());
   wlen = slot.words.len;
   next_words: [Word] = if idx >= 0 && idx < wlen {
     // Move `slot.words` linearly into `.set` so Perceus mutates in place at RC=1.
@@ -257,7 +259,7 @@ pvec_write_word_at(heap: RtHeap, addr: int, idx: int, val: Word) -> RtHeap {
     }.ws;
     padded.push(val)
   };
-  heap_slot_set(heap, addr, slot with { words = next_words })
+  heap_slot_set(h0, addr, slot with { words = next_words })
 }
 
 /// Replaces slot [slot_idx] of uniquely owned `PVecNode` [addr] with owned [val] in place.

@@ -112,6 +112,24 @@ local finish_avl_split(
   },
 };
 
+/// Pops [count] trailing frames from [frames] in place without copying the prefix.
+///
+/// ## Params
+/// - [frames]: Ancestor split frames.
+/// - [count]: Number of trailing frames to discard.
+///
+/// ## Returns
+/// Shortened frame array.
+local pop_n_frames(frames: [SplitFrame], count: int) -> [SplitFrame] {
+  empty_f = SplitFrame(key: word_unit(), val: word_unit(), sibling: word_unit());
+  loop i {
+    initial .st = frames;
+    while i < count && st.len > 0;
+    (st1, _) = st.pop() else #empty -> ([], empty_f);
+    st' = st1;
+  }.st
+}
+
 /// Short-circuits intact unchanged subtrees on a missed split lookup before rejoining.
 ///
 /// When `pivot` falls entirely outside `root`'s key range (`left_frames` or `right_frames` is empty), retains
@@ -166,12 +184,12 @@ local finish_missed_avl_split(
     )
   } else if last_dir == 1 {
     // Trailing monotonic right turns: `run_root` lies completely on the `< pivot` side.
-    kept_left = left_frames.slice(0, left_frames.len - run_len);
+    kept_left = pop_n_frames(left_frames, run_len);
     h1 = heap_retain_live(heap, run_root);
     finish_avl_split(h1, kept_left, right_frames, run_root, false, word_unit(), word_unit(), word_unit())
   } else {
     // Trailing monotonic left turns: `run_root` lies completely on the `> pivot` side.
-    kept_right = right_frames.slice(0, right_frames.len - run_len);
+    kept_right = pop_n_frames(right_frames, run_len);
     h1 = heap_retain_live(heap, run_root);
     finish_avl_split(h1, left_frames, kept_right, word_unit(), false, word_unit(), word_unit(), run_root)
   }

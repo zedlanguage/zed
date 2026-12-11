@@ -144,26 +144,30 @@ overflow_index_get(idx: OverflowIndex, key: int) -> int | #none {
 /// Updated [OverflowIndex].
 overflow_index_insert(idx: OverflowIndex, key: int, stack_pos: int) -> OverflowIndex {
   t = if (idx.len + 1) * 2 > idx.vals.len { overflow_index_grow(idx, 256) } else { idx };
-  mask = t.vals.len - 1;
-  probe = loop {
-    initial .p = overflow_hash_slot(key, mask);
-    initial .is_new = false;
-    initial done = false;
-    while !done;
-    v = t.vals[p] else #outOfBounds -> 0;
-    if v == 0 {
-      is_new' = true;
-      done' = true;
-    } else if (t.keys[p] else #outOfBounds -> 0) == key {
-      done' = true;
-    } else {
-      p' = bitAnd(p + 1, mask);
-    };
-  };
-  nks = t.keys.set(probe.p, key) else #outOfBounds -> [];
-  nvs = t.vals.set(probe.p, stack_pos + 1) else #outOfBounds -> [];
-  nlen = if probe.is_new then t.len + 1 else t.len;
-  OverflowIndex(keys: nks, vals: nvs, len: nlen)
+  match t {
+    OverflowIndex(keys:, vals:, len:) -> {
+      mask = vals.len - 1;
+      probe = loop {
+        initial .p = overflow_hash_slot(key, mask);
+        initial .is_new = false;
+        initial done = false;
+        while !done;
+        v = vals[p] else #outOfBounds -> 0;
+        if v == 0 {
+          is_new' = true;
+          done' = true;
+        } else if (keys[p] else #outOfBounds -> 0) == key {
+          done' = true;
+        } else {
+          p' = bitAnd(p + 1, mask);
+        };
+      };
+      nks = keys.set(probe.p, key) else #outOfBounds -> [];
+      nvs = vals.set(probe.p, stack_pos + 1) else #outOfBounds -> [];
+      nlen = if probe.is_new then len + 1 else len;
+      OverflowIndex(keys: nks, vals: nvs, len: nlen)
+    },
+  }
 }
 
 /// Removes [key] from [idx] using exact backward-shift deletion (zero tombstones).
@@ -194,35 +198,39 @@ overflow_index_remove(idx: OverflowIndex, key: int) -> OverflowIndex {
       };
     };
     if !loc.found { idx } else {
-      ks0: [int] = idx.keys.set(loc.p, 0) else #outOfBounds -> [];
-      vs0: [int] = idx.vals.set(loc.p, 0) else #outOfBounds -> [];
-      // Backward-shift subsequent displaced entries in the probe cluster.
-      shifted = loop {
-        initial .ks = ks0;
-        initial .vs = vs0;
-        initial hole = loc.p;
-        initial cur = bitAnd(loc.p + 1, mask);
-        initial done = false;
-        while !done;
-        v = vs[cur] else #outOfBounds -> 0;
-        if v == 0 {
-          done' = true;
-        } else {
-          k = ks[cur] else #outOfBounds -> 0;
-          home = overflow_hash_slot(k, mask);
-          dist_home = bitAnd(cur - home, mask);
-          dist_hole = bitAnd(cur - hole, mask);
-          if dist_home >= dist_hole {
-            ks1: [int] = ks.set(hole, k) else #outOfBounds -> [];
-            vs1: [int] = vs.set(hole, v) else #outOfBounds -> [];
-            ks' = ks1.set(cur, 0) else #outOfBounds -> [];
-            vs' = vs1.set(cur, 0) else #outOfBounds -> [];
-            hole' = cur;
+      match idx {
+        OverflowIndex(keys:, vals:, len:) -> {
+          ks0: [int] = keys.set(loc.p, 0) else #outOfBounds -> [];
+          vs0: [int] = vals.set(loc.p, 0) else #outOfBounds -> [];
+          // Backward-shift subsequent displaced entries in the probe cluster.
+          shifted = loop {
+            initial .ks = ks0;
+            initial .vs = vs0;
+            initial hole = loc.p;
+            initial cur = bitAnd(loc.p + 1, mask);
+            initial done = false;
+            while !done;
+            v = vs[cur] else #outOfBounds -> 0;
+            if v == 0 {
+              done' = true;
+            } else {
+              k = ks[cur] else #outOfBounds -> 0;
+              home = overflow_hash_slot(k, mask);
+              dist_home = bitAnd(cur - home, mask);
+              dist_hole = bitAnd(cur - hole, mask);
+              if dist_home >= dist_hole {
+                ks1: [int] = ks.set(hole, k) else #outOfBounds -> [];
+                vs1: [int] = vs.set(hole, v) else #outOfBounds -> [];
+                ks' = ks1.set(cur, 0) else #outOfBounds -> [];
+                vs' = vs1.set(cur, 0) else #outOfBounds -> [];
+                hole' = cur;
+              };
+              cur' = bitAnd(cur + 1, mask);
+            };
           };
-          cur' = bitAnd(cur + 1, mask);
-        };
-      };
-      OverflowIndex(keys: shifted.ks, vals: shifted.vs, len: idx.len - 1)
+          OverflowIndex(keys: shifted.ks, vals: shifted.vs, len: len - 1)
+        },
+      }
     }
   }
 }
@@ -302,26 +310,28 @@ local enter_inner(st: FuelScopeStack, scc_id: int, stack_slot_ptr: int, live_slo
 ) {
   sid = mask_u32(scc_id);
   match find_active_scope(st, sid) {
-    #none -> {
-      entry = FuelEntry(scope: FuelScope(scc_id: sid, counter_ptr: stack_slot_ptr), live_slot:);
-      pos = st.entries.len;
-      entries2 = st.entries.push(entry);
-      if pos < inline_fuel_depth() {
-        (FuelScopeStack(entries: entries2, overflow_idx: st.overflow_idx), stack_slot_ptr)
-      } else {
-        idx1 = if pos == inline_fuel_depth() {
-          // Seed `overflow_idx` with all 64 inline entries on first spill.
-          loop i {
-            initial .t = st.overflow_idx;
-            while i < inline_fuel_depth();
-            e = st.entries[i]
-              else #outOfBounds -> FuelEntry(scope: FuelScope(scc_id: 0, counter_ptr: 0), live_slot: false);
-            t' = overflow_index_insert(t, e.scope.scc_id, i);
-          }.t
-        } else { st.overflow_idx };
-        idx2 = overflow_index_insert(idx1, sid, pos);
-        (FuelScopeStack(entries: entries2, overflow_idx: idx2), stack_slot_ptr)
-      }
+    #none -> match st {
+      FuelScopeStack(entries:, overflow_idx:) -> {
+        entry = FuelEntry(scope: FuelScope(scc_id: sid, counter_ptr: stack_slot_ptr), live_slot:);
+        pos = entries.len;
+        entries2 = entries.push(entry);
+        if pos < inline_fuel_depth() {
+          (FuelScopeStack(entries: entries2, overflow_idx:), stack_slot_ptr)
+        } else {
+          idx1 = if pos == inline_fuel_depth() {
+            // Seed `overflow_idx` with all 64 inline entries on first spill.
+            loop i {
+              initial .t = overflow_idx;
+              while i < inline_fuel_depth();
+              e = entries2[i]
+                else #outOfBounds -> FuelEntry(scope: FuelScope(scc_id: 0, counter_ptr: 0), live_slot: false);
+              t' = overflow_index_insert(t, e.scope.scc_id, i);
+            }.t
+          } else { overflow_idx };
+          idx2 = overflow_index_insert(idx1, sid, pos);
+          (FuelScopeStack(entries: entries2, overflow_idx: idx2), stack_slot_ptr)
+        }
+      },
     },
     existing_ptr -> (st, existing_ptr),
   }
@@ -359,12 +369,16 @@ fuel_scope_exit(st: FuelScopeStack, scc_id: int) -> FuelScopeStack {
     top = st.entries[st.entries.len - 1]
       else #outOfBounds -> FuelEntry(scope: FuelScope(scc_id: -1, counter_ptr: 0), live_slot: false);
     if top.scope.scc_id != sid { st } else {
-      was_overflow = st.entries.len > inline_fuel_depth();
-      (rest, _popped) = st.entries.pop() else #empty -> ([], top);
-      next_idx = if !was_overflow { st.overflow_idx } else if rest.len <= inline_fuel_depth() {
-        overflow_index_new()
-      } else { overflow_index_remove(st.overflow_idx, sid) };
-      FuelScopeStack(entries: rest, overflow_idx: next_idx)
+      match st {
+        FuelScopeStack(entries:, overflow_idx:) -> {
+          was_overflow = entries.len > inline_fuel_depth();
+          (rest, _popped) = entries.pop() else #empty -> ([], top);
+          next_idx = if !was_overflow { overflow_idx } else if rest.len <= inline_fuel_depth() {
+            overflow_index_new()
+          } else { overflow_index_remove(overflow_idx, sid) };
+          FuelScopeStack(entries: rest, overflow_idx: next_idx)
+        },
+      }
     }
   }
 }

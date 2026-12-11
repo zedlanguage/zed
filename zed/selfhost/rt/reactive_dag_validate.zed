@@ -217,6 +217,16 @@ validate_dag_specs(specs: [RtNodeSpec], outputs: [int]) -> #ok | ReactiveDagErro
   }
 }
 
+/// Updates integer slot [idx] in [xs] without `RC=2` fallback aliasing.
+local set_int_slot(xs: [int], idx: int, v: int) -> [int] = if idx >= 0 && idx < xs.len {
+  xs.set(idx, v) else #outOfBounds -> []
+} else { xs };
+
+/// Updates adjacency row [idx] in [rows] without `RC=2` fallback aliasing.
+local set_dep_row(rows: [[int]], idx: int, row: [int]) -> [[int]] = if idx >= 0 && idx < rows.len {
+  rows.set(idx, row) else #outOfBounds -> []
+} else { rows };
+
 /// Builds initial `indeg`, `dependents`, and zero-indegree queue for Kahn topological sort.
 ///
 /// ## Params
@@ -244,7 +254,8 @@ local init_kahn_tables(specs: [RtNodeSpec]) -> ([int], [[int]], [int]) {
       while k < s.inputs.len;
       inp = s.inputs[k] else #outOfBounds -> 0;
       cur_list: [int] = d[inp] else #outOfBounds -> [];
-      d' = d.set(inp, cur_list.push(i)) else #outOfBounds -> d;
+      d0 = set_dep_row(d, inp, []);
+      d' = set_dep_row(d0, inp, cur_list.push(i));
     }.d;
   };
   (st.indeg, st.deps, st.queue)
@@ -274,7 +285,7 @@ build_topo_and_dependents(specs: [RtNodeSpec]) -> TopoBuild | ReactiveDagError {
     while head < queue.len;
     u = queue[head] else #outOfBounds -> 0;
     rank_u = order.len;
-    ranks' = ranks.set(u, rank_u) else #outOfBounds -> ranks;
+    ranks' = set_int_slot(ranks, u, rank_u);
     order' = order.push(u);
     head' = head + 1;
     dep_u: [int] = dependents[u] else #outOfBounds -> [];
@@ -284,7 +295,7 @@ build_topo_and_dependents(specs: [RtNodeSpec]) -> TopoBuild | ReactiveDagError {
       while k < dep_u.len;
       v = dep_u[k] else #outOfBounds -> 0;
       next_d = (ind[v] else #outOfBounds -> 1) - 1;
-      ind' = ind.set(v, next_d) else #outOfBounds -> ind;
+      ind' = set_int_slot(ind, v, next_d);
       q' = if next_d == 0 then q.push(v) else q;
     };
     indeg' = upd.ind;

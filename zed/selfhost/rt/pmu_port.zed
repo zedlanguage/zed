@@ -1,7 +1,7 @@
 //! Mirrors: crates/zed-rt/src/pmu_port.rs
 //!
 //! Pure-Zed capability-gated hardware PMU registry, generational handle table, multiplexing validation, and
-//! exact integer-ratio `1x -> 8x` scaling verdict evaluator (`R8-00/pmu-port`).
+//! exact integer-ratio `1x -> 8x` scaling verdict evaluator.
 
 import rt.word.{Word, word_atom};
 
@@ -211,6 +211,27 @@ local pmu_set_slot(slots: [PmuSlot], idx: int, slot: PmuSlot) -> [PmuSlot] = if 
   slots.set(idx, slot) else #outOfBounds -> []
 } else { slots };
 
+/// Returns an empty closed [PmuSlot] sentinel with [generation].
+local pmu_slot_closed(generation: int) -> PmuSlot = PmuSlot(
+  generation:,
+  is_open: false,
+  started: false,
+  has_last: false,
+  last_reading: pmu_sample_zero(),
+);
+
+/// Replaces slot [idx] inside [reg] in place without `RC=2` aliasing.
+local pmu_reg_put_slot(reg: PmuRegistry, idx: int, slot: PmuSlot) -> PmuRegistry = match reg {
+  PmuRegistry(slots:, free_list:, open_handles:, deny_open:, steps:, step_head:) -> PmuRegistry(
+    slots: pmu_set_slot(slots, idx, slot),
+    free_list:,
+    open_handles:,
+    deny_open:,
+    steps:,
+    step_head:,
+  ),
+};
+
 /// Opens a new counter handle on [reg] (`PmuRegistry::open`, max 64 concurrent handles).
 ///
 /// ## Params
@@ -220,35 +241,45 @@ local pmu_set_slot(slots: [PmuSlot], idx: int, slot: PmuSlot) -> [PmuSlot] = if 
 /// Pair `(updated_reg, handle)` or `#pmuUnavailable`.
 pmu_registry_open(reg: PmuRegistry) -> (PmuRegistry, int) | PmuError = if reg.deny_open
   || reg.open_handles >= max_open_pmu_handles() { #pmuUnavailable } else {
-  match reg.free_list.pop() {
-    #empty -> {
-      idx = reg.slots.len;
-      ns = PmuSlot(
-        generation: 1,
-        is_open: true,
-        started: false,
-        has_last: false,
-        last_reading: pmu_sample_zero(),
-      );
-      next = reg with { slots = reg.slots.push(ns), open_handles = reg.open_handles + 1 };
-      (next, pack_pmu_handle(idx, 1))
-    },
-    (rest_free, idx) -> {
-      prev = reg.slots[idx]
-        else #outOfBounds -> PmuSlot(
+  match reg {
+    PmuRegistry(slots:, free_list:, open_handles:, deny_open:, steps:, step_head:) -> match free_list.pop() {
+      #empty -> {
+        idx = slots.len;
+        ns = PmuSlot(
           generation: 1,
-          is_open: false,
+          is_open: true,
           started: false,
           has_last: false,
           last_reading: pmu_sample_zero(),
         );
-      ns = prev with { is_open = true, started = false, has_last = false, last_reading = pmu_sample_zero() };
-      next = reg with {
-        slots = pmu_set_slot(reg.slots, idx, ns),
-        free_list = rest_free,
-        open_handles = reg.open_handles + 1,
-      };
-      (next, pack_pmu_handle(idx, ns.generation))
+        next = PmuRegistry(
+          slots: slots.push(ns),
+          free_list: [],
+          open_handles: open_handles + 1,
+          deny_open:,
+          steps:,
+          step_head:,
+        );
+        (next, pack_pmu_handle(idx, 1))
+      },
+      (rest_free, idx) -> {
+        prev = slots[idx] else #outOfBounds -> pmu_slot_closed(1);
+        ns = prev with {
+          is_open = true,
+          started = false,
+          has_last = false,
+          last_reading = pmu_sample_zero(),
+        };
+        next = PmuRegistry(
+          slots: pmu_set_slot(slots, idx, ns),
+          free_list: rest_free,
+          open_handles: open_handles + 1,
+          deny_open:,
+          steps:,
+          step_head:,
+        );
+        (next, pack_pmu_handle(idx, ns.generation))
+      },
     },
   }
 };
@@ -266,20 +297,13 @@ pmu_registry_start(reg: PmuRegistry, handle: int) -> PmuRegistry | PmuError = ma
 ) {
   #none -> #pmuUnavailable,
   (idx, req_gen) -> if idx < 0 || idx >= reg.slots.len { #pmuUnavailable } else {
-    slot = reg.slots[idx]
-      else #outOfBounds -> PmuSlot(
-        generation: 0,
-        is_open: false,
-        started: false,
-        has_last: false,
-        last_reading: pmu_sample_zero(),
-      );
+    slot = reg.slots[idx] else #outOfBounds -> pmu_slot_closed(0);
     if slot.generation != req_gen || !slot.is_open { #pmuUnavailable } else if reg.step_head < reg.steps.len {
       match reg.steps[reg.step_head] else #outOfBounds -> #readFailed {
         #startFailed -> #pmuUnavailable,
-        _ -> reg with { slots = pmu_set_slot(reg.slots, idx, slot with { started = true }) },
+        (#reading(_) | #readFailed) -> pmu_reg_put_slot(reg, idx, slot with { started = true }),
       }
-    } else { reg with { slots = pmu_set_slot(reg.slots, idx, slot with { started = true }) } }
+    } else { pmu_reg_put_slot(reg, idx, slot with { started = true }) }
   },
 };
 
@@ -295,14 +319,7 @@ pmu_registry_stop_read(reg: PmuRegistry, handle: int) -> (PmuRegistry, PmuSample
   | PmuError = match unpack_pmu_handle(handle) {
   #none -> #pmuUnavailable,
   (idx, req_gen) -> if idx < 0 || idx >= reg.slots.len { #pmuUnavailable } else {
-    slot = reg.slots[idx]
-      else #outOfBounds -> PmuSlot(
-        generation: 0,
-        is_open: false,
-        started: false,
-        has_last: false,
-        last_reading: pmu_sample_zero(),
-      );
+    slot = reg.slots[idx] else #outOfBounds -> pmu_slot_closed(0);
     if slot.generation != req_gen || !slot.is_open || reg.step_head >= reg.steps.len {
       #pmuUnavailable
     } else {
@@ -311,9 +328,9 @@ pmu_registry_stop_read(reg: PmuRegistry, handle: int) -> (PmuRegistry, PmuSample
       match step {
         #reading(raw) -> match pmu_validate_sample(raw) {
           #pmuMultiplexed -> #pmuMultiplexed,
-          _ -> {
+          _cnt -> {
             ns = slot with { started = false, has_last = true, last_reading = raw };
-            (reg1 with { slots = pmu_set_slot(reg1.slots, idx, ns) }, raw)
+            (pmu_reg_put_slot(reg1, idx, ns), raw)
           },
         },
         #startFailed -> #pmuUnavailable,
@@ -336,14 +353,7 @@ pmu_registry_close(reg: PmuRegistry, handle: int) -> PmuRegistry | PmuError = ma
 ) {
   #none -> #pmuUnavailable,
   (idx, req_gen) -> if idx < 0 || idx >= reg.slots.len { #pmuUnavailable } else {
-    slot = reg.slots[idx]
-      else #outOfBounds -> PmuSlot(
-        generation: 0,
-        is_open: false,
-        started: false,
-        has_last: false,
-        last_reading: pmu_sample_zero(),
-      );
+    slot = reg.slots[idx] else #outOfBounds -> pmu_slot_closed(0);
     if req_gen > slot.generation { #pmuUnavailable } else if req_gen < slot.generation || !slot.is_open {
       reg
     } else {
@@ -355,9 +365,16 @@ pmu_registry_close(reg: PmuRegistry, handle: int) -> PmuRegistry | PmuError = ma
         has_last = false,
         last_reading = pmu_sample_zero(),
       };
-      next_free = if slot.generation < 2147483647 then reg.free_list.push(idx) else reg.free_list;
-      next_open = if reg.open_handles > 0 then reg.open_handles - 1 else 0;
-      reg with { slots = pmu_set_slot(reg.slots, idx, ns), free_list = next_free, open_handles = next_open }
+      match reg {
+        PmuRegistry(slots:, free_list:, open_handles:, deny_open:, steps:, step_head:) -> PmuRegistry(
+          slots: pmu_set_slot(slots, idx, ns),
+          free_list: if slot.generation < 2147483647 then free_list.push(idx) else free_list,
+          open_handles: if open_handles > 0 then open_handles - 1 else 0,
+          deny_open:,
+          steps:,
+          step_head:,
+        ),
+      }
     }
   },
 };

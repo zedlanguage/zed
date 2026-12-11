@@ -83,17 +83,19 @@ cancel_group_new(lanes: int) -> CancelGroup {
 ///
 /// ## Returns
 /// Updated [CancelGroup] with `fired_tags` populated and all hooks disarmed.
-local trigger_all_hooks(g: CancelGroup) -> CancelGroup {
-  tags = loop i {
-    initial .out = g.fired_tags;
-    while i < g.hooks.len;
-    hk = g.hooks[i] else #outOfBounds -> InterruptHookEntry(id: 0, tag: 0, armed: false);
-    if hk.armed {
-      out' = out.push(hk.tag);
-    };
-  }.out;
-  g with { hooks = [], fired_tags = tags }
-}
+local trigger_all_hooks(g: CancelGroup) -> CancelGroup = match g {
+  CancelGroup(root_cancelled:, lane_cancelled:, winner_lane:, next_hook_id:, hooks:, fired_tags:) -> {
+    tags = loop i {
+      initial .out = fired_tags;
+      while i < hooks.len;
+      hk = hooks[i] else #outOfBounds -> InterruptHookEntry(id: 0, tag: 0, armed: false);
+      if hk.armed {
+        out' = out.push(hk.tag);
+      };
+    }.out;
+    CancelGroup(root_cancelled:, lane_cancelled:, winner_lane:, next_hook_id:, hooks: [], fired_tags: tags)
+  },
+};
 
 /// Cancels the enclosing [CancelGroup], cascading to all lanes and executing armed hooks strictly once.
 ///
@@ -121,12 +123,41 @@ cancel_group_cancel(g: CancelGroup) -> CancelGroup {
 ///
 /// ## Returns
 /// Pair `(updated_group, hook_id)`.
-cancel_group_on_interrupt(g: CancelGroup, tag: int) -> (CancelGroup, int) = if g.root_cancelled {
-  (g with { fired_tags = g.fired_tags.push(tag) }, 0)
-} else {
-  id = g.next_hook_id;
-  hk = InterruptHookEntry(id:, tag:, armed: true);
-  (g with { next_hook_id = id + 1, hooks = g.hooks.push(hk) }, id)
+cancel_group_on_interrupt(g: CancelGroup, tag: int) -> (CancelGroup, int) = match g {
+  CancelGroup(
+    root_cancelled:,
+    lane_cancelled:,
+    winner_lane:,
+    next_hook_id:,
+    hooks:,
+    fired_tags:,
+  ) -> if root_cancelled {
+    (
+      CancelGroup(
+        root_cancelled:,
+        lane_cancelled:,
+        winner_lane:,
+        next_hook_id:,
+        hooks:,
+        fired_tags: fired_tags.push(tag),
+      ),
+      0,
+    )
+  } else {
+    id = next_hook_id;
+    hk = InterruptHookEntry(id:, tag:, armed: true);
+    (
+      CancelGroup(
+        root_cancelled:,
+        lane_cancelled:,
+        winner_lane:,
+        next_hook_id: id + 1,
+        hooks: hooks.push(hk),
+        fired_tags:,
+      ),
+      id,
+    )
+  },
 };
 
 /// Disarms hook [hook_id] before cancellation occurs (`InterruptRegistration::disarm`).

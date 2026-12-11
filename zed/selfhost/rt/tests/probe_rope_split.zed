@@ -8,6 +8,8 @@ import rt.rope.{heap_alloc_rope_str, heap_rope_to_utf8_bytes};
 
 import rt.rope_text_split.{heap_rope_split};
 
+import rt.tests.probe_util_join_parts.{push_ints};
+
 /// Records a negative delimiter before each segment followed by its complete UTF-8 payload.
 probe_rope_split(text: Utf8String, sep: Utf8String) -> [int] = match heap_alloc_rope_str(heap_new(), text) {
   #rtErr(e) -> [-2, e.kind],
@@ -28,7 +30,7 @@ probe_rope_split(text: Utf8String, sep: Utf8String) -> [int] = match heap_alloc_
               item -> {
                 out' = match heap_rope_to_utf8_bytes(h, item) {
                   #rtErr(e) -> out.push(-7).push(e.kind),
-                  bs -> out.push(-1).concat(bs),
+                  bs -> push_ints(out.push(-1), bs),
                 };
               },
             };

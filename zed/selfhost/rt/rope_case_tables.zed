@@ -14,33 +14,64 @@ import rt.upper_range_0.{upper_range_0, upper_range_1, upper_range_2, upper_rang
 
 import rt.upper_range_1.{upper_range_5};
 
+/// Appends every run tuple from [src] onto [dst] in place.
+///
+/// ## Params
+/// - [dst]: Destination run array.
+/// - [src]: Source run array.
+///
+/// ## Returns
+/// Extended run array.
+local push_runs(dst: [(int, int, int, int)], src: [(int, int, int, int)]) -> [(int, int, int, int)] = loop i {
+  initial .out = dst;
+  while i < src.len;
+  out' = out.push(src[i] else #outOfBounds -> (0, 0, 0, 1));
+}.out;
+
+/// Flattens an array of run-table chunks into one contiguous table in place.
+///
+/// ## Params
+/// - [chunks]: Ordered table chunks.
+///
+/// ## Returns
+/// Contiguous run table.
+local flatten_runs(chunks: [[(int, int, int, int)]]) -> [(int, int, int, int)] {
+  empty: [(int, int, int, int)] = [];
+  loop i {
+    initial .out: [(int, int, int, int)] = [];
+    while i < chunks.len;
+    out' = push_runs(out, chunks[i] else #outOfBounds -> empty);
+  }.out
+}
+
 /// Collects upper runs once per rope conversion.
-upper_runs() -> [(int, int, int, int)] = upper_range_0()
-  .concat(upper_range_1())
-  .concat(upper_range_2())
-  .concat(upper_range_3())
-  .concat(upper_range_4())
-  .concat(upper_range_5());
+upper_runs() -> [(int, int, int, int)] = flatten_runs(
+  [upper_range_0(), upper_range_1(), upper_range_2(), upper_range_3(), upper_range_4(), upper_range_5()],
+);
 
 /// Collects case classes once per rope conversion.
-case_classes() -> [(int, int, int, int)] = sigma_class_0()
-  .concat(sigma_class_1())
-  .concat(sigma_class_2())
-  .concat(sigma_class_3())
-  .concat(sigma_class_4())
-  .concat(sigma_class_5())
-  .concat(sigma_class_6())
-  .concat(sigma_class_7())
-  .concat(sigma_class_8())
-  .concat(sigma_class_9())
-  .concat(sigma_class_10())
-  .concat(sigma_class_11())
-  .concat(sigma_class_12())
-  .concat(sigma_class_13())
-  .concat(sigma_class_14())
-  .concat(sigma_class_15());
+case_classes() -> [(int, int, int, int)] = flatten_runs(
+  [
+    sigma_class_0(),
+    sigma_class_1(),
+    sigma_class_2(),
+    sigma_class_3(),
+    sigma_class_4(),
+    sigma_class_5(),
+    sigma_class_6(),
+    sigma_class_7(),
+    sigma_class_8(),
+    sigma_class_9(),
+    sigma_class_10(),
+    sigma_class_11(),
+    sigma_class_12(),
+    sigma_class_13(),
+    sigma_class_14(),
+    sigma_class_15(),
+  ],
+);
 
 /// Collects upper expansions once per rope conversion.
-upper_expansions() -> [(int, int, int, int)] = upper_expand_0()
-  .concat(upper_expand_1())
-  .concat(upper_expand_2());
+upper_expansions() -> [(int, int, int, int)] = flatten_runs(
+  [upper_expand_0(), upper_expand_1(), upper_expand_2()],
+);

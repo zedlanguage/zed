@@ -82,13 +82,13 @@ backoff_delay_for_attempt(sched: BackoffSchedule, retry_index: int) -> int = mat
   #deterministicJitter((base_ns, max_ns, seed)) -> {
     cap = exp_cap(base_ns, retry_index, max_ns);
     if cap <= 1 { cap } else {
-      half = cap / 2;
+      half = cap div 2;
       span = cap - half + 1;
       // Weyl increment (2^64 / phi) mixed via SplitMix64 matches Rust verbatim.
       mix_in = bitXor(mask_u64(seed), mask_u64(retry_index * 11400714819323198485));
       mixed = policy_splitmix64(mix_in);
       // `span >= 1` here since `cap >= 2`; the handler is never taken.
-      q = mixed / span else #divByZero -> 0;
+      q = mixed div span else #divByZero -> 0;
       rem = mixed - q * span;
       half + rem
     }

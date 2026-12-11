@@ -28,7 +28,7 @@ struct CsvRow { base_offset: int, line: int, fields: [Utf8String] }
 /// - [#recordLimitExceeded]: Record byte or field count exceeded budget.
 type TextCodecError = #invalidConfig | #malformedCsv | #recordLimitExceeded;
 
-/// Internal parser state for RFC-4180 streaming CSV decoding.
+/// Internal scalar parser state for RFC-4180 streaming CSV decoding (arrays live separately at `RC=1`).
 ///
 /// ## Fields
 /// - [pos]: Current input byte index.
@@ -37,9 +37,6 @@ type TextCodecError = #invalidConfig | #malformedCsv | #recordLimitExceeded;
 /// - [rec_off]: Base byte offset of active record.
 /// - [rec_line]: Starting 1-based line of active record.
 /// - [rec_bytes]: Buffered byte count in active record.
-/// - [cur_field]: Active field UTF-8 bytes.
-/// - [cur_row]: Completed fields in active record.
-/// - [rows]: Completed decoded records.
 /// - [err]: First fail-closed [TextCodecError] or `#none`.
 local struct CsvState {
   pos: int,
@@ -48,9 +45,6 @@ local struct CsvState {
   rec_off: int,
   rec_line: int,
   rec_bytes: int,
-  cur_field: [int],
-  cur_row: [Utf8String],
-  rows: [CsvRow],
   err: TextCodecError | #none,
 }
 
@@ -108,10 +102,8 @@ local field_needs_quoting(raw: [int], cfg: CsvConfig) -> bool = loop i {
 /// Encoded RFC-4180 row string (with trailing newline) or `#invalidConfig`.
 encode_csv_row(fields: [Utf8String], cfg: CsvConfig) -> Utf8String
   | TextCodecError = match csv_config_validate(cfg) {
-  #invalidConfig -> #invalidConfig,
-  #malformedCsv -> #invalidConfig,
-  #recordLimitExceeded -> #invalidConfig,
-  _ -> if fields.len == 0 { #invalidConfig } else {
+  (#invalidConfig | #malformedCsv | #recordLimitExceeded | false) -> #invalidConfig,
+  true -> if fields.len == 0 { #invalidConfig } else {
     single_empty = fields.len == 1 && (fields[0] else #outOfBounds -> "").byte_len == 0;
     body = loop i {
       initial .out: [int] = [];
@@ -138,104 +130,133 @@ encode_csv_row(fields: [Utf8String], cfg: CsvConfig) -> Utf8String
   },
 };
 
-/// Advances [st] when handling quoted (`state == 2`) or post-quote (`state == 3`) bytes.
+/// Advances scalar [st] and `RC=1` buffers when handling quoted (`state == 2`) or post-quote (`state == 3`).
 ///
 /// ## Params
 /// - [st]: Current [CsvState].
+/// - [cur_field]: Active field bytes.
+/// - [cur_row]: Completed fields in active row.
+/// - [rows]: Completed rows.
 /// - [b]: Input byte.
 /// - [cfg]: Active [CsvConfig].
 ///
 /// ## Returns
-/// Updated [CsvState].
-local step_csv_quoted(st: CsvState, b: int, cfg: CsvConfig) -> CsvState = if st.state == 2 {
-  if st.rec_bytes + 1 > cfg.max_record_bytes { st with { err = #recordLimitExceeded } } else if b
-    == cfg.quote { st with { rec_bytes = st.rec_bytes + 1, state = 3, pos = st.pos + 1 } } else {
-    st with {
-      rec_bytes = st.rec_bytes + 1,
-      cur_field = st.cur_field.push(b),
-      line = if b == 10 then st.line + 1 else st.line,
-      pos = st.pos + 1,
-    }
+/// Updated `(state, cur_field, cur_row, rows)`.
+local step_csv_quoted(
+  st: CsvState,
+  cur_field: [int],
+  cur_row: [Utf8String],
+  rows: [CsvRow],
+  b: int,
+  cfg: CsvConfig,
+) -> (CsvState, [int], [Utf8String], [CsvRow]) = if st.state == 2 {
+  if st.rec_bytes + 1 > cfg.max_record_bytes {
+    (st with { err = #recordLimitExceeded }, cur_field, cur_row, rows)
+  } else if b == cfg.quote {
+    (st with { rec_bytes = st.rec_bytes + 1, state = 3, pos = st.pos + 1 }, cur_field, cur_row, rows)
+  } else {
+    (
+      st with {
+        rec_bytes = st.rec_bytes + 1,
+        line = if b == 10 then st.line + 1 else st.line,
+        pos = st.pos + 1,
+      },
+      cur_field.push(b),
+      cur_row,
+      rows,
+    )
   }
 } else if b == cfg.quote {
-  st with {
-    cur_field = st.cur_field.push(cfg.quote),
-    rec_bytes = st.rec_bytes + 1,
-    state = 2,
-    pos = st.pos + 1,
-  }
+  (
+    st with { rec_bytes = st.rec_bytes + 1, state = 2, pos = st.pos + 1 },
+    cur_field.push(cfg.quote),
+    cur_row,
+    rows,
+  )
 } else if b == cfg.separator {
-  if st.cur_row.len + 1 >= cfg.max_fields { st with { err = #recordLimitExceeded } } else {
-    st with {
-      cur_row = st.cur_row.push(utf8_bytes_to_string(st.cur_field)),
-      cur_field = [],
-      state = 0,
-      pos = st.pos + 1,
-    }
+  if cur_row.len + 1 >= cfg.max_fields {
+    (st with { err = #recordLimitExceeded }, cur_field, cur_row, rows)
+  } else {
+    (st with { state = 0, pos = st.pos + 1 }, [], cur_row.push(utf8_bytes_to_string(cur_field)), rows)
   }
 } else if b == 13 || b == 10 {
   done_row = CsvRow(
     base_offset: st.rec_off,
     line: st.rec_line,
-    fields: st.cur_row.push(utf8_bytes_to_string(st.cur_field)),
+    fields: cur_row.push(utf8_bytes_to_string(cur_field)),
   );
-  st with {
-    rows = st.rows.push(done_row),
-    cur_row = [],
-    cur_field = [],
-    rec_bytes = 0,
-    pos = st.pos + 1,
-    line = if b == 10 then st.line + 1 else st.line,
-    state = if b == 13 then 4 else 0,
-  }
-} else { st with { err = #malformedCsv } };
+  (
+    st with {
+      rec_bytes = 0,
+      pos = st.pos + 1,
+      line = if b == 10 then st.line + 1 else st.line,
+      state = if b == 13 then 4 else 0,
+    },
+    [],
+    [],
+    rows.push(done_row),
+  )
+} else { (st with { err = #malformedCsv }, cur_field, cur_row, rows) };
 
-/// Advances [st] for field-start (`state == 0`) or unquoted (`state == 1`) bytes.
+/// Advances scalar [st] and `RC=1` buffers for field-start (`state == 0`) or unquoted (`state == 1`).
 ///
 /// ## Params
 /// - [st]: Current [CsvState].
+/// - [cur_field]: Active field bytes.
+/// - [cur_row]: Completed fields in active row.
+/// - [rows]: Completed rows.
 /// - [b]: Input byte.
 /// - [cfg]: Active [CsvConfig].
 /// - [base_offset]: Base offset of input buffer.
 ///
 /// ## Returns
-/// Updated [CsvState].
-local step_csv_unquoted(st: CsvState, b: int, cfg: CsvConfig, base_offset: int) -> CsvState {
-  s0 = if st.state == 0 && st.cur_row.len == 0 && st.cur_field.len == 0 {
+/// Updated `(state, cur_field, cur_row, rows)`.
+local step_csv_unquoted(
+  st: CsvState,
+  cur_field: [int],
+  cur_row: [Utf8String],
+  rows: [CsvRow],
+  b: int,
+  cfg: CsvConfig,
+  base_offset: int,
+) -> (CsvState, [int], [Utf8String], [CsvRow]) {
+  s0 = if st.state == 0 && cur_row.len == 0 && cur_field.len == 0 {
     st with { rec_off = base_offset + st.pos, rec_line = st.line }
   } else { st };
   if s0.state == 0 && b == cfg.quote {
-    s0 with { state = 2, rec_bytes = s0.rec_bytes + 1, pos = s0.pos + 1 }
-  } else if b == cfg.quote { s0 with { err = #malformedCsv } } else if b == cfg.separator {
-    if s0.cur_row.len + 1 >= cfg.max_fields { s0 with { err = #recordLimitExceeded } } else {
-      s0 with {
-        cur_row = s0.cur_row.push(utf8_bytes_to_string(s0.cur_field)),
-        cur_field = [],
-        state = 0,
-        pos = s0.pos + 1,
-      }
+    (s0 with { state = 2, rec_bytes = s0.rec_bytes + 1, pos = s0.pos + 1 }, cur_field, cur_row, rows)
+  } else if b == cfg.quote { (s0 with { err = #malformedCsv }, cur_field, cur_row, rows) } else if b
+    == cfg.separator {
+    if cur_row.len + 1 >= cfg.max_fields {
+      (s0 with { err = #recordLimitExceeded }, cur_field, cur_row, rows)
+    } else {
+      (s0 with { state = 0, pos = s0.pos + 1 }, [], cur_row.push(utf8_bytes_to_string(cur_field)), rows)
     }
   } else if b == 13 || b == 10 {
-    next_rows = if s0.cur_row.len > 0 || s0.cur_field.len > 0 {
-      s0.rows.push(
+    next_rows = if cur_row.len > 0 || cur_field.len > 0 {
+      rows.push(
         CsvRow(
           base_offset: s0.rec_off,
           line: s0.rec_line,
-          fields: s0.cur_row.push(utf8_bytes_to_string(s0.cur_field)),
+          fields: cur_row.push(utf8_bytes_to_string(cur_field)),
         ),
       )
-    } else { s0.rows };
-    s0 with {
-      rows = next_rows,
-      cur_row = [],
-      cur_field = [],
-      rec_bytes = 0,
-      pos = s0.pos + 1,
-      line = if b == 10 then s0.line + 1 else s0.line,
-      state = if b == 13 then 4 else 0,
-    }
-  } else if s0.rec_bytes + 1 > cfg.max_record_bytes { s0 with { err = #recordLimitExceeded } } else {
-    s0 with { cur_field = s0.cur_field.push(b), rec_bytes = s0.rec_bytes + 1, state = 1, pos = s0.pos + 1 }
+    } else { rows };
+    (
+      s0 with {
+        rec_bytes = 0,
+        pos = s0.pos + 1,
+        line = if b == 10 then s0.line + 1 else s0.line,
+        state = if b == 13 then 4 else 0,
+      },
+      [],
+      [],
+      next_rows,
+    )
+  } else if s0.rec_bytes + 1 > cfg.max_record_bytes {
+    (s0 with { err = #recordLimitExceeded }, cur_field, cur_row, rows)
+  } else {
+    (s0 with { rec_bytes = s0.rec_bytes + 1, state = 1, pos = s0.pos + 1 }, cur_field.push(b), cur_row, rows)
   }
 }
 
@@ -250,10 +271,8 @@ local step_csv_unquoted(st: CsvState, b: int, cfg: CsvConfig, base_offset: int) 
 /// Decoded [CsvRow] list or fail-closed [TextCodecError].
 decode_csv(input: Utf8String, cfg: CsvConfig, base_offset: int) -> [CsvRow]
   | TextCodecError = match csv_config_validate(cfg) {
-  #invalidConfig -> #invalidConfig,
-  #malformedCsv -> #invalidConfig,
-  #recordLimitExceeded -> #invalidConfig,
-  _ -> {
+  (#invalidConfig | #malformedCsv | #recordLimitExceeded | false) -> #invalidConfig,
+  true -> {
     raw = utf8_string_to_bytes(input);
     init_st = CsvState(
       pos: 0,
@@ -262,31 +281,36 @@ decode_csv(input: Utf8String, cfg: CsvConfig, base_offset: int) -> [CsvRow]
       rec_off: base_offset,
       rec_line: 1,
       rec_bytes: 0,
-      cur_field: [],
-      cur_row: [],
-      rows: [],
       err: #none,
     );
     fin = loop {
       initial .st = init_st;
+      initial .cur_field: [int] = [];
+      initial .cur_row: [Utf8String] = [];
+      initial .rows: [CsvRow] = [];
       while st.pos < raw.len && st.err == #none;
       b = raw[st.pos] else #outOfBounds -> 0;
-      st' = if st.state == 4 {
-        if b == 10 { st with { pos = st.pos + 1, line = st.line + 1, state = 0 } } else {
+      (ns, nf, nr, nrows) = if st.state == 4 {
+        s1 = if b == 10 { st with { pos = st.pos + 1, line = st.line + 1, state = 0 } } else {
           st with { state = 0 }
-        }
-      } else if st.state == 2 || st.state == 3 { step_csv_quoted(st, b, cfg) } else {
-        step_csv_unquoted(st, b, cfg, base_offset)
-      };
-    }.st;
-    match fin.err {
-      #none -> if fin.state == 2 { #malformedCsv } else if fin.cur_row.len > 0
+        };
+        (s1, cur_field, cur_row, rows)
+      } else if st.state == 2 || st.state == 3 {
+        step_csv_quoted(st, cur_field, cur_row, rows, b, cfg)
+      } else { step_csv_unquoted(st, cur_field, cur_row, rows, b, cfg, base_offset) };
+      st' = ns;
+      cur_field' = nf;
+      cur_row' = nr;
+      rows' = nrows;
+    };
+    match fin.st.err {
+      #none -> if fin.st.state == 2 { #malformedCsv } else if fin.cur_row.len > 0
         || fin.cur_field.len > 0
-        || fin.state == 3 {
+        || fin.st.state == 3 {
         fin.rows.push(
           CsvRow(
-            base_offset: fin.rec_off,
-            line: fin.rec_line,
+            base_offset: fin.st.rec_off,
+            line: fin.st.rec_line,
             fields: fin.cur_row.push(utf8_bytes_to_string(fin.cur_field)),
           ),
         )

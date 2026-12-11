@@ -90,9 +90,20 @@ memo_arena_insert_with_digest(
       a1 = memo_arena_commit_heap_binding(arena, heap, value);
       old_entry = a1.entries[existing] else #outOfBounds -> memo_entry_empty();
       new_entry = MemoEntry(fact_addr: key, value_digest:, value:, epoch:, last_accessed_epoch: epoch);
-      es = a1.entries.set(existing, new_entry) else #outOfBounds -> [];
+      updated = match a1 {
+        MemoArena(indices:, entries:, heap_id:, limits:, policy:, stats:) -> MemoArena(
+          indices:,
+          entries: if existing >= 0 && existing < entries.len {
+            entries.set(existing, new_entry) else #outOfBounds -> []
+          } else { entries },
+          heap_id:,
+          limits:,
+          policy:,
+          stats:,
+        ),
+      };
       ArenaInsertOutcome(
-        arena: a1 with { entries = es },
+        arena: updated,
         ok: true,
         has_replaced: true,
         word_out: old_entry.value,
@@ -116,11 +127,17 @@ memo_arena_insert_with_digest(
               while (a2.indices[p] else #outOfBounds -> empty) != empty;
               p' = bitAnd(p + 1, mask);
             }.p;
-            tbl = a2.indices.set(pos, idx) else #outOfBounds -> [];
-            a3 = a2 with {
-              indices = tbl,
-              entries = a2.entries.push(entry),
-              stats = a2.stats with { inserts = a2.stats.inserts + 1 },
+            a3 = match a2 {
+              MemoArena(indices:, entries:, heap_id:, limits:, policy:, stats:) -> MemoArena(
+                indices: if pos >= 0 && pos < indices.len {
+                  indices.set(pos, idx) else #outOfBounds -> []
+                } else { indices },
+                entries: entries.push(entry),
+                heap_id:,
+                limits:,
+                policy:,
+                stats: stats with { inserts = stats.inserts + 1 },
+              ),
             };
             ArenaInsertOutcome(
               arena: memo_arena_sync_usage_stats(a3),

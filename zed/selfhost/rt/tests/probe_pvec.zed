@@ -10,6 +10,8 @@ import rt.pvec_push.{heap_pvec_push};
 
 import rt.tests.probe_util_ints_of.{ints_of};
 
+import rt.tests.probe_util_join_parts.{push_ints};
+
 import rt.tests.probe_util_words_of.{words_of};
 
 import rt.word.{word_as_int, word_int};
@@ -86,7 +88,7 @@ probe_pvec(n: int, pushes: [int], sets: [(int, int)], pops: int) -> [int] {
           #rtErr(e) -> [-101, e.kind],
           xs -> {
             fin = heap_release_live(s3.h, s3.v);
-            ints_of(xs).push(-1).concat(s3.popped).push(-1).push(rt_heap_live_objects(fin))
+            push_ints(ints_of(xs).push(-1), s3.popped).push(-1).push(rt_heap_live_objects(fin))
           },
         }
       }

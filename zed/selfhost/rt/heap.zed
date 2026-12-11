@@ -294,8 +294,9 @@ heap_alloc_raw(heap: RtHeap, hdr: RcHeader, words: [Word], bytes: [int], ints: [
     #rtErr(e) -> #rtErr(e),
     size -> match heap_check_budget(h1, size) {
       #rtErr(e) -> #rtErr(e),
-      _ -> {
+      (true | false) -> {
         cur_live = heap_current_live_bytes(h1);
+        new_addr = h1.slots.len + 1;
         slot = HeapSlot(
           generation: h1.stats.total_allocs + 1,
           alive: true,
@@ -307,7 +308,10 @@ heap_alloc_raw(heap: RtHeap, hdr: RcHeader, words: [Word], bytes: [int], ints: [
           ints:,
         );
         (h2, addr) = match h1.free_list.pop() {
-          #empty -> (h1 with { slots = h1.slots.push(slot) }, h1.slots.len + 1),
+          #empty -> {
+            next_slots = h1.slots.push(slot);
+            (h1 with { slots = next_slots }, new_addr)
+          },
           (rest_free, reused_addr) -> (
             heap_slot_set(h1 with { free_list = rest_free }, reused_addr, slot),
             reused_addr,

@@ -130,9 +130,13 @@ local account_get(arena: PamArena, account_id: int) -> PamBudgetAccount = if acc
 /// Updated [PamArena].
 local account_set(arena: PamArena, account_id: int, acct: PamBudgetAccount) -> PamArena {
   idx = account_id - 1;
-  if idx < 0 || idx >= arena.accounts.len { arena } else {
-    next_accts: [PamBudgetAccount] = arena.accounts.set(idx, acct) else #outOfBounds -> [];
-    arena with { accounts = next_accts }
+  match arena {
+    PamArena(nodes:, free_list:, accounts:, node_bytes:) -> {
+      next_accts: [PamBudgetAccount] = if idx >= 0 && idx < accounts.len {
+        accounts.set(idx, acct) else #outOfBounds -> []
+      } else { accounts };
+      PamArena(nodes:, free_list:, accounts: next_accts, node_bytes:)
+    },
   }
 }
 
@@ -181,7 +185,14 @@ pam_budget_charge_alloc(arena: PamArena, budget: PamBudget, bytes: int) -> (PamA
   (a1, b1) = if budget.account_id > 0 { (arena, budget) } else {
     fresh = PamBudgetAccount(stats: pam_stats_zero() with { total_reuses = budget.unattached_reuses });
     new_id = arena.accounts.len + 1;
-    a_new = arena with { accounts = arena.accounts.push(fresh) };
+    a_new = match arena {
+      PamArena(nodes:, free_list:, accounts:, node_bytes:) -> PamArena(
+        nodes:,
+        free_list:,
+        accounts: accounts.push(fresh),
+        node_bytes:,
+      ),
+    };
     b_new = budget with { account_id = new_id, unattached_reuses = 0 };
     (a_new, b_new)
   };

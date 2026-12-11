@@ -173,22 +173,22 @@ local sort_eligible(xs: [EligibleCand]) -> [EligibleCand] = if xs.len <= 1 { xs 
   }.cur
 };
 
-/// Finds index of [port_id] in [usages], or `-1` if absent.
+/// Updates decision slot [idx] in [ds] in place without `RC=2` fallback aliasing.
 ///
 /// ## Params
-/// - [usages]: Per-port usage list.
-/// - [port_id]: Target port ID.
+/// - [ds]: Decision array.
+/// - [idx]: Target index.
+/// - [v]: Replacement [PortRetentionDecision].
 ///
 /// ## Returns
-/// Matching index or `-1`.
-local find_port_usage(usages: [PortUsage], port_id: int) -> int = loop i {
-  initial .found = -1;
-  while i < usages.len && found < 0;
-  u = usages[i] else #outOfBounds -> PortUsage(port_id: -1, resources: 0, untrusted: 0);
-  if u.port_id == port_id {
-    found' = i;
-  };
-}.found;
+/// Updated decision array.
+local set_decision(
+  ds: [PortRetentionDecision],
+  idx: int,
+  v: PortRetentionDecision,
+) -> [PortRetentionDecision] = if idx >= 0 && idx < ds.len { ds.set(idx, v) else #outOfBounds -> [] } else {
+  ds
+};
 
 /// Applies per-port resource and `#untrusted` caps in knapsack priority order.
 ///
@@ -206,34 +206,30 @@ local apply_knapsack(
   prof: PortRetentionProfile,
   decs: [PortRetentionDecision],
 ) -> ([PortRetentionDecision], int, int) {
-  empty_u = PortUsage(port_id: -1, resources: 0, untrusted: 0);
+  init_usages: int ->? PortUsage = Map();
   st = loop i {
     initial .ds = decs;
-    initial .usages: [PortUsage] = [];
+    initial .usages = init_usages;
     initial .tot_res = 0;
     initial .ret_cnt = 0;
     while i < elig.len;
     e = elig[i] else #outOfBounds -> empty_elig();
     cand = cands[e.input_idx] else #outOfBounds -> empty_port_candidate();
-    uidx = find_port_usage(usages, cand.port_id);
-    u = if uidx >= 0 { usages[uidx] else #outOfBounds -> empty_u } else {
-      PortUsage(port_id: cand.port_id, resources: 0, untrusted: 0)
-    };
+    u = usages.get(cand.port_id)
+      else #notFound -> PortUsage(port_id: cand.port_id, resources: 0, untrusted: 0);
     dec = ds[e.input_idx] else #outOfBounds -> empty_port_decision();
     if cand.safety == #untrusted && u.untrusted >= prof.max_untrusted_handles {
-      ds' = ds.set(e.input_idx, dec with { reject_tag = 8 }) else #outOfBounds -> ds;
+      ds' = set_decision(ds, e.input_idx, dec with { reject_tag = 8 });
     } else if u.resources + e.resource_cost > prof.port_resource_budget {
-      ds' = ds.set(e.input_idx, dec with { reject_tag = 9 }) else #outOfBounds -> ds;
+      ds' = set_decision(ds, e.input_idx, dec with { reject_tag = 9 });
     } else {
       next_u = u with {
         resources = u.resources + e.resource_cost,
         untrusted = if cand.safety == #untrusted then u.untrusted + 1 else u.untrusted,
       };
-      usages' = if uidx >= 0 { usages.set(uidx, next_u) else #outOfBounds -> usages } else {
-        usages.push(next_u)
-      };
+      usages' = usages.set(cand.port_id, next_u);
       next_d = dec with { action = e.action, reject_tag = 0, resources_allocated = e.resource_cost };
-      ds' = ds.set(e.input_idx, next_d) else #outOfBounds -> ds;
+      ds' = set_decision(ds, e.input_idx, next_d);
       tot_res' = tot_res + e.resource_cost;
       ret_cnt' = ret_cnt + 1;
     };

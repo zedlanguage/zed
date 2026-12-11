@@ -84,8 +84,11 @@ probe_tls() -> [int] {
         (_, ct, pt) -> if ct == tls_ct_application_data() && ct_eq_bytes(pt, [72, 105]) then 1 else 0,
         _ -> 0,
       };
-      bad_frame = frame.set(frame.len - 1, bitXor(frame[frame.len - 1] else #outOfBounds -> 0, 1))
-        else #outOfBounds -> frame;
+      bad_frame = if frame.len > 0 {
+        last_i = frame.len - 1;
+        flipped = bitXor(frame[last_i] else #outOfBounds -> 0, 1);
+        frame.set(last_i, flipped) else #outOfBounds -> []
+      } else { frame };
       bad_rt = match tls_open_record(layer1, bad_frame) { #badRecordMac -> 1, _ -> 0 };
       (ok_rt, bad_rt)
     },

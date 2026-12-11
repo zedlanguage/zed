@@ -68,8 +68,12 @@ local push_bs(dst: [int], src: [int]) -> [int] = loop i {
 ///
 /// ## Returns
 /// Updated [FactHasher].
-kp_fh_tag(h: FactHasher, tag: int) -> FactHasher = h with {
-  buf = h.buf.push(framing_tags().tag).push(bitAnd(tag, 255)),
+kp_fh_tag(h: FactHasher, tag: int) -> FactHasher = match h {
+  FactHasher(use_derive_key:, derive_context:, buf:) -> FactHasher(
+    use_derive_key:,
+    derive_context:,
+    buf: buf.push(framing_tags().tag).push(bitAnd(tag, 255)),
+  ),
 };
 
 /// Opens a framed variant (`[KIND_VARIANT, tag]`) without allocating a closure.
@@ -80,8 +84,12 @@ kp_fh_tag(h: FactHasher, tag: int) -> FactHasher = h with {
 ///
 /// ## Returns
 /// Updated [FactHasher].
-kp_fh_vopen(h: FactHasher, tag: int) -> FactHasher = h with {
-  buf = h.buf.push(framing_tags().variant_tag).push(bitAnd(tag, 255)),
+kp_fh_vopen(h: FactHasher, tag: int) -> FactHasher = match h {
+  FactHasher(use_derive_key:, derive_context:, buf:) -> FactHasher(
+    use_derive_key:,
+    derive_context:,
+    buf: buf.push(framing_tags().variant_tag).push(bitAnd(tag, 255)),
+  ),
 };
 
 /// Closes a framed variant (`[KIND_END]`).
@@ -91,16 +99,30 @@ kp_fh_vopen(h: FactHasher, tag: int) -> FactHasher = h with {
 ///
 /// ## Returns
 /// Updated [FactHasher].
-kp_fh_vclose(h: FactHasher) -> FactHasher = h with { buf = h.buf.push(framing_tags().end_tag) };
+kp_fh_vclose(h: FactHasher) -> FactHasher = match h {
+  FactHasher(use_derive_key:, derive_context:, buf:) -> FactHasher(
+    use_derive_key:,
+    derive_context:,
+    buf: buf.push(framing_tags().end_tag),
+  ),
+};
 
 /// Appends `FactHasher::write_bool(v)` (`[KIND_BOOL, 0|1]`).
-local kp_fh_bool(h: FactHasher, v: bool) -> FactHasher = h with {
-  buf = h.buf.push(framing_tags().bool_tag).push(if v then 1 else 0),
+local kp_fh_bool(h: FactHasher, v: bool) -> FactHasher = match h {
+  FactHasher(use_derive_key:, derive_context:, buf:) -> FactHasher(
+    use_derive_key:,
+    derive_context:,
+    buf: buf.push(framing_tags().bool_tag).push(if v then 1 else 0),
+  ),
 };
 
 /// Appends `FactHasher::write_u32(v)` (`[KIND_U32, le32(v)]`).
-local kp_fh_u32(h: FactHasher, v: int) -> FactHasher = h with {
-  buf = push_le_bytes(h.buf.push(framing_tags().u32_tag), mask_u32(v), 4),
+local kp_fh_u32(h: FactHasher, v: int) -> FactHasher = match h {
+  FactHasher(use_derive_key:, derive_context:, buf:) -> FactHasher(
+    use_derive_key:,
+    derive_context:,
+    buf: push_le_bytes(buf.push(framing_tags().u32_tag), mask_u32(v), 4),
+  ),
 };
 
 /// Appends `FactHasher::write_u64(v)` (`[KIND_U64, le64(v)]`).
@@ -111,15 +133,30 @@ local kp_fh_u32(h: FactHasher, v: int) -> FactHasher = h with {
 ///
 /// ## Returns
 /// Updated [FactHasher].
-kp_fh_u64(h: FactHasher, v: int) -> FactHasher = h with {
-  buf = push_le_bytes(h.buf.push(framing_tags().u64_tag), mask_u64(v), 8),
+kp_fh_u64(h: FactHasher, v: int) -> FactHasher = match h {
+  FactHasher(use_derive_key:, derive_context:, buf:) -> FactHasher(
+    use_derive_key:,
+    derive_context:,
+    buf: push_le_bytes(buf.push(framing_tags().u64_tag), mask_u64(v), 8),
+  ),
 };
 
 /// Appends `FactHasher::write_str(utf8_bytes)` (`[KIND_STR, le64(len), bytes]`).
-local kp_fh_str_bytes(h: FactHasher, raw: [int]) -> FactHasher {
-  h1 = fact_hasher_write_len(h with { buf = h.buf.push(framing_tags().str_tag) }, raw.len);
-  h1 with { buf = push_bs(h1.buf, raw) }
-}
+local kp_fh_str_bytes(h: FactHasher, raw: [int]) -> FactHasher = match h {
+  FactHasher(use_derive_key:, derive_context:, buf:) -> {
+    h1 = fact_hasher_write_len(
+      FactHasher(use_derive_key:, derive_context:, buf: buf.push(framing_tags().str_tag)),
+      raw.len,
+    );
+    match h1 {
+      FactHasher(use_derive_key: uk, derive_context: dc, buf: b1) -> FactHasher(
+        use_derive_key: uk,
+        derive_context: dc,
+        buf: push_bs(b1, raw),
+      ),
+    }
+  },
+};
 
 /// Appends `FactHasher::write_addr(addr)` (`[KIND_DIGEST, 32_bytes]`).
 ///
@@ -129,8 +166,12 @@ local kp_fh_str_bytes(h: FactHasher, raw: [int]) -> FactHasher {
 ///
 /// ## Returns
 /// Updated [FactHasher].
-kp_fh_addr(h: FactHasher, addr: FactAddr) -> FactHasher = h with {
-  buf = push_bs(h.buf.push(framing_tags().digest_tag), fact_addr_as_bytes(addr)),
+kp_fh_addr(h: FactHasher, addr: FactAddr) -> FactHasher = match h {
+  FactHasher(use_derive_key:, derive_context:, buf:) -> FactHasher(
+    use_derive_key:,
+    derive_context:,
+    buf: push_bs(buf.push(framing_tags().digest_tag), fact_addr_as_bytes(addr)),
+  ),
 };
 
 /// Encodes signed 64-bit [small] into minimal two's-complement little-endian bytes.

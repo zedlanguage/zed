@@ -1,7 +1,5 @@
 //! Mirrors: crates/zed-rt/src/word_cmp.rs
 
-import rt.bytes.{cmp_byte_slices};
-
 import rt.heap.{heap_header};
 
 import rt.heap_coll.{slot_read_concat, slot_read_pam_seq_node, slot_read_pmap_node, slot_read_pvec_root};
@@ -102,20 +100,37 @@ cmp_exact_ints(heap: RtHeap, a: Word, pa: int, b: Word, pb: int) -> Ord {
   cmp_signed_limbs(sa, la, sb, lb)
 }
 
-/// Advances a rope traversal stack to the next non-empty leaf byte slice.
+/// Compares `a[oa..<oa + n]` against `b[ob..<ob + n]` lexicographically without slicing.
+///
+/// ## Params
+/// - [a]: Left byte backing buffer.
+/// - [oa]: Left start offset.
+/// - [b]: Right byte backing buffer.
+/// - [ob]: Right start offset.
+/// - [n]: Byte count to compare.
+///
+/// ## Returns
+/// Lexicographic byte [Ord].
+local cmp_byte_ranges(a: [int], oa: int, b: [int], ob: int, n: int) -> Ord = loop i {
+  initial .ord: Ord = #eq;
+  while i < n && ord == #eq;
+  ord' = cmp_int(a[oa + i] else #outOfBounds -> 0, b[ob + i] else #outOfBounds -> 0);
+}.ord;
+
+/// Advances [stack] to the next non-empty `RopeLeaf` chunk without slicing its backing buffer.
 ///
 /// ## Params
 /// - [heap]: Runtime heap instance.
-/// - [stack]: Active rope slot address stack.
+/// - [stack]: Pending rope node addresses.
 ///
 /// ## Returns
-/// Pair `(remaining_stack, next_bytes)`. Backing addresses here have the raw-pointer precondition of
-/// `word_cmp.rs:338`.
-local next_rope_chunk(heap: RtHeap, stack: [int]) -> ([int], [int]) {
+/// Triple `(updated_stack, leaf_bytes, leaf_len)`.
+local next_rope_chunk(heap: RtHeap, stack: [int]) -> ([int], [int], int) {
   st = loop {
     initial .stk: [int] = stack;
     initial .chunk: [int] = [];
-    while stk.len > 0 && chunk.len == 0;
+    initial .clen = 0;
+    while stk.len > 0 && clen == 0;
     (rest_raw, addr) = stk.pop() else #empty -> ([], 0);
     rest: [int] = rest_raw;
     slot = heap_slot_at_known_address(heap, addr);
@@ -126,12 +141,12 @@ local next_rope_chunk(heap: RtHeap, stack: [int]) -> ([int], [int]) {
       s1 = if ra > 0 then rest.push(ra) else rest;
       stk' = if la > 0 then s1.push(la) else s1;
     } else {
-      bs = slot.bytes.slice(0, slot.hdr.len);
       stk' = rest;
-      chunk' = bs;
+      chunk' = slot.bytes;
+      clen' = slot.hdr.len;
     };
   };
-  (st.stk, st.chunk)
+  (st.stk, st.chunk, st.clen)
 }
 
 /// Compares two live `Rope` trees lexicographically by UTF-8 bytes without flattening.
@@ -149,32 +164,52 @@ cmp_ropes(heap: RtHeap, a: int, b: int) -> Ord {
   sa_slot = heap_slot_at_known_address(heap, a);
   sb_slot = heap_slot_at_known_address(heap, b);
   if sa_slot.hdr.tag == obj_tag_rope_leaf() && sb_slot.hdr.tag == obj_tag_rope_leaf() {
-    cmp_byte_slices(sa_slot.bytes.slice(0, sa_slot.hdr.len), sb_slot.bytes.slice(0, sb_slot.hdr.len))
+    la = sa_slot.hdr.len;
+    lb = sb_slot.hdr.len;
+    n = if la < lb then la else lb;
+    c = cmp_byte_ranges(sa_slot.bytes, 0, sb_slot.bytes, 0, n);
+    if c != #eq then c else cmp_int(la, lb)
   } else {
     loop {
       initial sa = [a];
       initial sb = [b];
       initial ca: [int] = [];
+      initial oa = 0;
+      initial la = 0;
       initial cb: [int] = [];
+      initial ob = 0;
+      initial lb = 0;
       initial .ord: Ord = #eq;
       initial done = false;
       while !done;
-      (sa1, ca1) = if ca.len == 0 then next_rope_chunk(heap, sa) else (sa, ca);
-      (sb1, cb1) = if cb.len == 0 then next_rope_chunk(heap, sb) else (sb, cb);
-      if ca1.len == 0 || cb1.len == 0 {
-        ord' = cmp_int(if ca1.len > 0 then 1 else 0, if cb1.len > 0 then 1 else 0);
+      (sa1, ca1, oa1, la1) = if oa >= la {
+        (ns, nc, nl) = next_rope_chunk(heap, sa);
+        (ns, nc, 0, nl)
+      } else { (sa, ca, oa, la) };
+      (sb1, cb1, ob1, lb1) = if ob >= lb {
+        (ns, nc, nl) = next_rope_chunk(heap, sb);
+        (ns, nc, 0, nl)
+      } else { (sb, cb, ob, lb) };
+      ra = la1 - oa1;
+      rb = lb1 - ob1;
+      if ra == 0 || rb == 0 {
+        ord' = cmp_int(if ra > 0 then 1 else 0, if rb > 0 then 1 else 0);
         done' = true;
       } else {
-        n = if ca1.len < cb1.len then ca1.len else cb1.len;
-        c = cmp_byte_slices(ca1.slice(0, n), cb1.slice(0, n));
+        n = if ra < rb then ra else rb;
+        c = cmp_byte_ranges(ca1, oa1, cb1, ob1, n);
         if c != #eq {
           ord' = c;
           done' = true;
         } else {
           sa' = sa1;
           sb' = sb1;
-          ca' = ca1.slice(n, ca1.len);
-          cb' = cb1.slice(n, cb1.len);
+          ca' = ca1;
+          oa' = oa1 + n;
+          la' = la1;
+          cb' = cb1;
+          ob' = ob1 + n;
+          lb' = lb1;
         };
       };
     }.ord

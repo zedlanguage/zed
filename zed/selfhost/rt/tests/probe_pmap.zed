@@ -8,6 +8,8 @@ import rt.pmap_remove.{heap_pmap_remove};
 
 import rt.tests.probe_util_flat_entries.{flat_entries};
 
+import rt.tests.probe_util_join_parts.{push_ints};
+
 import rt.word.{word_int};
 
 /// Builds a pmap, inserts and removes keys, and reports both entry lists.
@@ -64,9 +66,7 @@ probe_pmap(ks: [int], vs: [int], ins: [int], rem: [int]) -> [int] {
       };
       flat2 = flat_entries(st2.h, st2.m);
       fin = heap_release_live(st2.h, st2.m);
-      if st2.error != 0 then [-3, st2.error] else flat1
-        .push(-1)
-        .concat(flat2)
+      if st2.error != 0 then [-3, st2.error] else push_ints(flat1.push(-1), flat2)
         .push(-2)
         .push(rt_heap_live_objects(fin))
     },

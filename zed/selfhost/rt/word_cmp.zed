@@ -357,13 +357,14 @@ local cmp_words_worklist(heap: RtHeap, a: Word, b: Word) -> Ord | RtError {
     while st.work.len > 0 && st.ord == #eq && !st.has_err;
     (rest_raw, task) = st.work.pop() else #empty -> ([], cmp_task_words(word_unit(), word_unit()));
     rest: [CmpTask] = rest_raw;
+    st0 = st with { work = [] };
     st' = if task.kind == 1 {
-      (em2, _n) = ptr_set_insert(st.eq_memo, norm_ptr_pair_key(task.a, task.b));
-      st with { work = rest, eq_memo = em2 }
-    } else if task.kind == 2 { step_cmp_seq(heap, st, rest, task) } else if task.kind == 3 {
-      step_cmp_rec(heap, st, rest, task)
-    } else if task.kind == 4 { step_cmp_tree(heap, st, rest, task) } else {
-      step_cmp_words_pair(heap, st, rest, task.wa, task.wb)
+      (em2, _n) = ptr_set_insert(st0.eq_memo, norm_ptr_pair_key(task.a, task.b));
+      st0 with { work = rest, eq_memo = em2 }
+    } else if task.kind == 2 { step_cmp_seq(heap, st0, rest, task) } else if task.kind == 3 {
+      step_cmp_rec(heap, st0, rest, task)
+    } else if task.kind == 4 { step_cmp_tree(heap, st0, rest, task) } else {
+      step_cmp_words_pair(heap, st0, rest, task.wa, task.wb)
     };
   }.st;
   if done.has_err then #rtErr(done.err_val) else done.ord

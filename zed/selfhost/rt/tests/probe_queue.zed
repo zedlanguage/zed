@@ -2,13 +2,15 @@
 
 import rt.port_policy_ring.{bounded_queue_new, bounded_queue_pop, bounded_queue_push};
 
+import rt.tests.probe_util_join_parts.{push_ints};
+
 import rt.text_ws.{utf8_bytes};
 
 import rt.word.{word_int};
 
 /// Exercises bounded construction, overflow and FIFO order.
 probe_queue(capacity: int, values: [int]) -> [int] = match bounded_queue_new(capacity, #dropOldest) {
-  #policyErr(#invalidConfig(msg)) -> [-1].concat(utf8_bytes(msg)),
+  #policyErr(#invalidConfig(msg)) -> push_ints([-1], utf8_bytes(msg)),
   #policyErr(_) -> [-2],
   q -> {
     filled = loop i {

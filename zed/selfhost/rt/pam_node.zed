@@ -39,12 +39,14 @@ node_ref(arena: PamArena, ptr: int) -> PamNode = if ptr < 0 || ptr >= arena.node
 ///
 /// ## Returns
 /// Updated [PamArena].
-node_set(arena: PamArena, ptr: int, node: PamNode) -> PamArena {
-  if ptr < 0 || ptr >= arena.nodes.len { arena } else {
-    next_nodes: [PamNode] = arena.nodes.set(ptr, node) else #outOfBounds -> [];
-    arena with { nodes = next_nodes }
-  }
-}
+node_set(arena: PamArena, ptr: int, node: PamNode) -> PamArena = match arena {
+  PamArena(nodes:, free_list:, accounts:, node_bytes:) -> {
+    next_nodes: [PamNode] = if ptr >= 0 && ptr < nodes.len {
+      nodes.set(ptr, node) else #outOfBounds -> []
+    } else { nodes };
+    PamArena(nodes: next_nodes, free_list:, accounts:, node_bytes:)
+  },
+};
 
 /// Returns the reference count of live node [ptr].
 ///
@@ -162,7 +164,14 @@ retain_live_opt(arena: PamArena, node: int) -> PamArena = if opt_node_is_none(
 /// Updated [PamArena].
 local free_node_slot(arena: PamArena, ptr: int, owner_account_id: int) -> PamArena {
   a1 = node_set(arena, ptr, pam_node_empty());
-  a2 = a1 with { free_list = a1.free_list.push(ptr) };
+  a2 = match a1 {
+    PamArena(nodes:, free_list:, accounts:, node_bytes:) -> PamArena(
+      nodes:,
+      free_list: free_list.push(ptr),
+      accounts:,
+      node_bytes:,
+    ),
+  };
   pam_account_record_free(a2, owner_account_id, a2.node_bytes)
 }
 
@@ -242,17 +251,20 @@ release_opt(arena: PamArena, root: int) -> PamArena {
 ///
 /// ## Returns
 /// Pair `(updated_arena, allocated_ptr)`.
-local store_fresh_node(arena: PamArena, node: PamNode) -> (PamArena, int) {
-  if arena.free_list.len > 0 {
-    (rest_raw, slot_idx) = arena.free_list.pop() else #empty -> ([], -1);
-    rest: [int] = rest_raw;
-    a1 = arena with { free_list = rest };
-    (node_set(a1, slot_idx, node), slot_idx)
-  } else {
-    slot_idx = arena.nodes.len;
-    (arena with { nodes = arena.nodes.push(node) }, slot_idx)
-  }
-}
+local store_fresh_node(arena: PamArena, node: PamNode) -> (PamArena, int) = match arena {
+  PamArena(nodes:, free_list:, accounts:, node_bytes:) -> match free_list.pop() {
+    #empty -> {
+      slot_idx = nodes.len;
+      (PamArena(nodes: nodes.push(node), free_list: [], accounts:, node_bytes:), slot_idx)
+    },
+    (rest_free, slot_idx) -> {
+      next_nodes: [PamNode] = if slot_idx >= 0 && slot_idx < nodes.len {
+        nodes.set(slot_idx, node) else #outOfBounds -> []
+      } else { nodes };
+      (PamArena(nodes: next_nodes, free_list: rest_free, accounts:, node_bytes:), slot_idx)
+    },
+  },
+};
 
 /// Allocates a [PamNode] using caller-supplied allocator predicate [alloc_ok] (enables deterministic
 /// null-return OOM tests).

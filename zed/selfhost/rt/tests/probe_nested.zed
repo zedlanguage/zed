@@ -12,6 +12,8 @@ import rt.owned_core.{heap_wrap_allocated};
 
 import rt.pvec.{heap_alloc_pvec};
 
+import rt.tests.probe_util_join_parts.{push_ints};
+
 import rt.text_ws.{utf8_bytes};
 
 import rt.word.{word_int};
@@ -31,8 +33,7 @@ probe_nested(xs: [int], pam: bool, foreign: bool) -> [int] {
         (other_live, marker) -> {
           target = if foreign then other_live else h1;
           match heap_interval_set_from_words_owned(target, [heap_wrap_allocated(h1, collection)]) {
-            #rtErr(e) -> [-1]
-              .concat(utf8_bytes(e.msg))
+            #rtErr(e) -> push_ints([-1], utf8_bytes(e.msg))
               .push(rt_heap_live_objects(heap_release_live(h1, collection)))
               .push(rt_heap_live_objects(heap_release_live(other_live, marker))),
             (next, result) -> match heap_interval_set_slice(next, result.word) {

@@ -6,6 +6,8 @@ import rt.interval_set_ops.{heap_interval_set_from_words_owned};
 
 import rt.owned.{heap_alloc_array_owned, heap_alloc_bytes_owned, heap_alloc_range_owned};
 
+import rt.tests.probe_util_join_parts.{push_ints};
+
 import rt.text_ws.{utf8_bytes};
 
 /// Orders two invalid children inside a live array and optionally appends a foreign top-level handle.
@@ -28,8 +30,7 @@ probe_interval_errors(range_first: bool, foreign: bool) -> [int] {
                   heap_release_live(heap_release_live(c, arr.word), bytes.word),
                   r.word,
                 );
-                [e.kind, e.a, e.b]
-                  .concat(utf8_bytes(e.msg))
+                push_ints([e.kind, e.a, e.b], utf8_bytes(e.msg))
                   .push(rt_heap_live_objects(fin))
                   .push(rt_heap_live_objects(heap_release_live(d, f.word)))
               },

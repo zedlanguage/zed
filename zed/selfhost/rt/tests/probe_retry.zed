@@ -26,9 +26,9 @@ probe_retry(retries: int, limit: int, terminal: bool) -> [int] {
   );
   pre = [clk.monotonic_ns, clk.wall_ns];
   match out {
-    #policyErr(#timeout((d, n))) -> pre.concat([-1, d, n]),
-    #policyErr(#full(n)) -> pre.concat([-2, n]),
+    #policyErr(#timeout((d, n))) -> pre.push(-1).push(d).push(n),
+    #policyErr(#full(n)) -> pre.push(-2).push(n),
     #policyErr(_) -> pre.push(-3),
-    ok -> pre.concat([ok.value.payload, ok.attempts, ok.total_backoff_ns]),
+    ok -> pre.push(ok.value.payload).push(ok.attempts).push(ok.total_backoff_ns),
   }
 }

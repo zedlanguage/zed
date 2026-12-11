@@ -23,6 +23,8 @@ import rt.owned_inspect.{
 
 import rt.tests.probe_util_flat_ivs.{flat_ivs};
 
+import rt.tests.probe_util_join_parts.{push_ints};
+
 import rt.text_ws.{utf8_bytes};
 
 /// Executes a binary operation with independently owned range operands and inspects every result.
@@ -43,7 +45,7 @@ probe_interval_owned(op: int, foreign: bool, x: int) -> [int] {
               heap_interval_set_intersect_owned(cur, a, b)
             } else { heap_interval_set_diff_owned(cur, a, b) };
             match built {
-              #rtErr(e) -> [-1].concat(utf8_bytes(e.msg)),
+              #rtErr(e) -> push_ints([-1], utf8_bytes(e.msg)),
               (dd, w) -> match owned_word_as_ref(dd, w) {
                 #rtErr(e) -> [-5, e.kind],
                 r -> match inspect_interval_set(dd, r) {
@@ -67,7 +69,7 @@ probe_interval_owned(op: int, foreign: bool, x: int) -> [int] {
                       heap_release_live(heap_release_live(heap_release_live(dd, w.word), b.word), a.word),
                       first.word,
                     );
-                    flat_ivs(ivs).push(-99).concat(metrics).push(rt_heap_live_objects(final_heap))
+                    push_ints(flat_ivs(ivs).push(-99), metrics).push(rt_heap_live_objects(final_heap))
                   },
                 },
               },

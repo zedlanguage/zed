@@ -206,23 +206,40 @@ local heap_pop(h: [HeapEntry]) -> ([HeapEntry], HeapEntry) {
 ///
 /// ## Returns
 /// Pair `(updated_clock, timer_id)`.
-test_clock_schedule_after(clk: TestClockRt, delay_ms: int, pre_cancelled: bool) -> (TestClockRt, int) {
-  id = clk.slots.len + 1;
-  if pre_cancelled {
-    ns = TimerSlot(state: 2, fire_at_ms: 0, cancel_lane: -1);
-    (clk with { slots = clk.slots.push(ns) }, id)
-  } else {
-    fire_at = clk.now_ms + (if delay_ms > 0 then delay_ms else 0);
-    ns = TimerSlot(state: 0, fire_at_ms: fire_at, cancel_lane: -1);
-    c1 = clk with {
-      slots = clk.slots.push(ns),
-      heap = heap_push(clk.heap, HeapEntry(fire_at_ms: fire_at, id:)),
-      active_pending = clk.active_pending + 1,
-      idle_polls = 0,
-    };
-    (c1, id)
-  }
-}
+test_clock_schedule_after(clk: TestClockRt, delay_ms: int, pre_cancelled: bool) -> (
+  TestClockRt,
+  int,
+) = match clk {
+  TestClockRt(now_ms:, heap:, slots:, active_pending:, hang_poll_threshold:, idle_polls:) -> {
+    id = slots.len + 1;
+    if pre_cancelled {
+      ns = TimerSlot(state: 2, fire_at_ms: 0, cancel_lane: -1);
+      (
+        TestClockRt(
+          now_ms:,
+          heap:,
+          slots: slots.push(ns),
+          active_pending:,
+          hang_poll_threshold:,
+          idle_polls:,
+        ),
+        id,
+      )
+    } else {
+      fire_at = now_ms + (if delay_ms > 0 then delay_ms else 0);
+      ns = TimerSlot(state: 0, fire_at_ms: fire_at, cancel_lane: -1);
+      c1 = TestClockRt(
+        now_ms:,
+        heap: heap_push(heap, HeapEntry(fire_at_ms: fire_at, id:)),
+        slots: slots.push(ns),
+        active_pending: active_pending + 1,
+        hang_poll_threshold:,
+        idle_polls: 0,
+      );
+      (c1, id)
+    }
+  },
+};
 
 /// Explicitly cancels timer [id], returning `(updated_clock, transitioned_from_pending)`.
 ///
@@ -238,9 +255,15 @@ test_clock_cancel_timer(clk: TestClockRt, id: int) -> (TestClockRt, bool) = if i
   idx = id - 1;
   slot = clk.slots[idx] else #outOfBounds -> TimerSlot(state: 2, fire_at_ms: 0, cancel_lane: -1);
   if slot.state == 0 {
-    c1 = clk with {
-      slots = set_slot(clk.slots, idx, slot with { state = 2 }),
-      active_pending = if clk.active_pending > 0 then clk.active_pending - 1 else 0,
+    c1 = match clk {
+      TestClockRt(now_ms:, heap:, slots:, active_pending:, hang_poll_threshold:, idle_polls:) -> TestClockRt(
+        now_ms:,
+        heap:,
+        slots: set_slot(slots, idx, slot with { state = 2 }),
+        active_pending: if active_pending > 0 then active_pending - 1 else 0,
+        hang_poll_threshold:,
+        idle_polls:,
+      ),
     };
     (c1, true)
   } else { (clk, false) }
@@ -254,35 +277,45 @@ test_clock_cancel_timer(clk: TestClockRt, id: int) -> (TestClockRt, bool) = if i
 ///
 /// ## Returns
 /// Pair `(updated_clock, fired_timers)`.
-test_clock_adjust_ms(clk: TestClockRt, delta_ms: int) -> (TestClockRt, [FiredTimer]) {
-  z = HeapEntry(fire_at_ms: 0, id: 0);
-  new_now = clk.now_ms + (if delta_ms > 0 then delta_ms else 0);
-  st = loop {
-    initial .c = clk with { now_ms = new_now, idle_polls = 0 };
-    initial .fired: [FiredTimer] = [];
-    initial done = false;
-    while !done && c.heap.len > 0;
-    top = c.heap[0] else #outOfBounds -> z;
-    if top.fire_at_ms > new_now {
-      done' = true;
-    } else {
-      (h1, popped) = heap_pop(c.heap);
-      idx = popped.id - 1;
-      slot = c.slots[idx] else #outOfBounds -> TimerSlot(state: 2, fire_at_ms: 0, cancel_lane: -1);
-      if slot.state == 0 {
-        c' = c with {
-          heap = h1,
-          slots = set_slot(c.slots, idx, slot with { state = 1, fire_at_ms = popped.fire_at_ms }),
-          active_pending = if c.active_pending > 0 then c.active_pending - 1 else 0,
-        };
-        fired' = fired.push(FiredTimer(id: popped.id, fire_at_ms: popped.fire_at_ms));
+test_clock_adjust_ms(clk: TestClockRt, delta_ms: int) -> (TestClockRt, [FiredTimer]) = match clk {
+  TestClockRt(now_ms:, heap: h0, slots: s0, active_pending: ap0, hang_poll_threshold:, idle_polls: _) -> {
+    z = HeapEntry(fire_at_ms: 0, id: 0);
+    new_now = now_ms + (if delta_ms > 0 then delta_ms else 0);
+    st = loop {
+      initial .heap = h0;
+      initial .slots = s0;
+      initial .active_pending = ap0;
+      initial .fired: [FiredTimer] = [];
+      initial done = false;
+      while !done && heap.len > 0;
+      top = heap[0] else #outOfBounds -> z;
+      if top.fire_at_ms > new_now {
+        done' = true;
       } else {
-        c' = c with { heap = h1 };
+        (h1, popped) = heap_pop(heap);
+        heap' = h1;
+        idx = popped.id - 1;
+        slot = slots[idx] else #outOfBounds -> TimerSlot(state: 2, fire_at_ms: 0, cancel_lane: -1);
+        if slot.state == 0 {
+          slots' = set_slot(slots, idx, slot with { state = 1, fire_at_ms = popped.fire_at_ms });
+          active_pending' = if active_pending > 0 then active_pending - 1 else 0;
+          fired' = fired.push(FiredTimer(id: popped.id, fire_at_ms: popped.fire_at_ms));
+        };
       };
     };
-  };
-  (st.c, st.fired)
-}
+    (
+      TestClockRt(
+        now_ms: new_now,
+        heap: st.heap,
+        slots: st.slots,
+        active_pending: st.active_pending,
+        hang_poll_threshold:,
+        idle_polls: 0,
+      ),
+      st.fired,
+    )
+  },
+};
 
 /// Jumps virtual time directly to the earliest live pending timer and fires it.
 ///
@@ -291,32 +324,48 @@ test_clock_adjust_ms(clk: TestClockRt, delta_ms: int) -> (TestClockRt, [FiredTim
 ///
 /// ## Returns
 /// Pair `(updated_clock, FiredTimer)` or `(updated_clock, #none)`.
-test_clock_adjust_to_next(clk: TestClockRt) -> (TestClockRt, FiredTimer | #none) {
-  st = loop {
-    initial .c = clk;
-    initial .hit = false;
-    initial .ft = FiredTimer(id: 0, fire_at_ms: 0);
-    while !hit && c.heap.len > 0;
-    (h1, popped) = heap_pop(c.heap);
-    idx = popped.id - 1;
-    slot = c.slots[idx] else #outOfBounds -> TimerSlot(state: 2, fire_at_ms: 0, cancel_lane: -1);
-    if slot.state == 0 {
-      nn = if popped.fire_at_ms > c.now_ms then popped.fire_at_ms else c.now_ms;
-      c' = c with {
-        now_ms = nn,
-        idle_polls = 0,
-        heap = h1,
-        slots = set_slot(c.slots, idx, slot with { state = 1, fire_at_ms = popped.fire_at_ms }),
-        active_pending = if c.active_pending > 0 then c.active_pending - 1 else 0,
+test_clock_adjust_to_next(clk: TestClockRt) -> (TestClockRt, FiredTimer | #none) = match clk {
+  TestClockRt(
+    now_ms: nm0,
+    heap: h0,
+    slots: s0,
+    active_pending: ap0,
+    hang_poll_threshold:,
+    idle_polls: ip0,
+  ) -> {
+    st = loop {
+      initial .now_ms = nm0;
+      initial .heap = h0;
+      initial .slots = s0;
+      initial .active_pending = ap0;
+      initial .idle_polls = ip0;
+      initial .hit = false;
+      initial .ft = FiredTimer(id: 0, fire_at_ms: 0);
+      while !hit && heap.len > 0;
+      (h1, popped) = heap_pop(heap);
+      heap' = h1;
+      idx = popped.id - 1;
+      slot = slots[idx] else #outOfBounds -> TimerSlot(state: 2, fire_at_ms: 0, cancel_lane: -1);
+      if slot.state == 0 {
+        now_ms' = if popped.fire_at_ms > now_ms then popped.fire_at_ms else now_ms;
+        idle_polls' = 0;
+        slots' = set_slot(slots, idx, slot with { state = 1, fire_at_ms = popped.fire_at_ms });
+        active_pending' = if active_pending > 0 then active_pending - 1 else 0;
+        hit' = true;
+        ft' = FiredTimer(id: popped.id, fire_at_ms: popped.fire_at_ms);
       };
-      hit' = true;
-      ft' = FiredTimer(id: popped.id, fire_at_ms: popped.fire_at_ms);
-    } else {
-      c' = c with { heap = h1 };
     };
-  };
-  if st.hit then (st.c, st.ft) else (st.c, #none)
-}
+    c1 = TestClockRt(
+      now_ms: st.now_ms,
+      heap: st.heap,
+      slots: st.slots,
+      active_pending: st.active_pending,
+      hang_poll_threshold:,
+      idle_polls: st.idle_polls,
+    );
+    if st.hit then (c1, st.ft) else (c1, #none)
+  },
+};
 
 /// Polls timer [id], reporting `#fired`, `#cancelled`, `#pending(rem)`, or fail-closed `#clockHang`.
 ///
@@ -333,10 +382,22 @@ test_clock_poll_timer(clk: TestClockRt, id: int) -> (TestClockRt, TimerPoll) | T
   if slot.state == 2 { (clk, #cancelled) } else if slot.state == 1 {
     (clk, #fired(slot.fire_at_ms))
   } else if slot.fire_at_ms <= clk.now_ms {
-    c1 = clk with {
-      slots = set_slot(clk.slots, idx, slot with { state = 1 }),
-      active_pending = if clk.active_pending > 0 then clk.active_pending - 1 else 0,
-      idle_polls = 0,
+    c1 = match clk {
+      TestClockRt(
+        now_ms:,
+        heap:,
+        slots:,
+        active_pending:,
+        hang_poll_threshold:,
+        idle_polls: _,
+      ) -> TestClockRt(
+        now_ms:,
+        heap:,
+        slots: set_slot(slots, idx, slot with { state = 1 }),
+        active_pending: if active_pending > 0 then active_pending - 1 else 0,
+        hang_poll_threshold:,
+        idle_polls: 0,
+      ),
     };
     (c1, #fired(slot.fire_at_ms))
   } else {

@@ -35,34 +35,49 @@ struct FrameDecoder {
   failed: bool,
 }
 
+/// Appends `src[lo..<hi]` onto [dst] in place without intermediate slice allocation.
+///
+/// ## Params
+/// - [dst]: Destination byte buffer.
+/// - [src]: Source byte array.
+/// - [lo]: Start index (inclusive).
+/// - [hi]: End index (exclusive).
+///
+/// ## Returns
+/// Extended destination byte buffer.
+local push_byte_range(dst: [int], src: [int], lo: int, hi: int) -> [int] = loop {
+  initial i = lo;
+  initial .out = dst;
+  while i < hi;
+  out' = out.push(src[i] else #outOfBounds -> 0);
+  i' = i + 1;
+}.out;
+
 /// Checks the configuration and anchors an empty decoder at the supplied byte offset.
-frame_decoder_new(mode: FrameMode, base: int) -> FrameDecoder | BinCodecError {
-  size = match mode { #fixedSize(n) -> n, _ -> -1 };
-  match mode {
-    #fixedSize(n) -> if n < 1 { bin_err_invalid_config("fixedSize", "frame size must be >= 1") } else {
-      FrameDecoder(
-        mode:,
-        consumed: base,
-        start: base,
-        header_start: base,
-        header: [],
-        target: size,
-        payload: [],
-        failed: false,
-      )
-    },
-    _ -> FrameDecoder(
+frame_decoder_new(mode: FrameMode, base: int) -> FrameDecoder | BinCodecError = match mode {
+  #fixedSize(n) -> if n < 1 { bin_err_invalid_config("fixedSize", "frame size must be >= 1") } else {
+    FrameDecoder(
       mode:,
       consumed: base,
       start: base,
       header_start: base,
       header: [],
-      target: size,
+      target: n,
       payload: [],
       failed: false,
-    ),
-  }
-}
+    )
+  },
+  (#delimited(_) | #lengthPrefixed(_)) -> FrameDecoder(
+    mode:,
+    consumed: base,
+    start: base,
+    header_start: base,
+    header: [],
+    target: -1,
+    payload: [],
+    failed: false,
+  ),
+};
 
 /// Maps frame families to their runtime diagnostic layer.
 local frame_layer(mode: FrameMode) -> Utf8String = match mode {
@@ -91,7 +106,7 @@ local frame_fail(d: FrameDecoder, err: BinCodecError) -> FrameStep = FrameStep(
 
 /// Moves the payload to the output and resets the next frame's offsets.
 local frame_emit(d: FrameDecoder, count: int) -> FrameStep {
-  goal = match d.mode { #fixedSize(n) -> n, _ -> -1 };
+  goal = match d.mode { #fixedSize(n) -> n, (#delimited(_) | #lengthPrefixed(_)) -> -1 };
   frame = OwnedFrame(base_offset: d.start, payload: d.payload);
   next = d with { header = [], target = goal, start = d.consumed, header_start = d.consumed, payload = [] };
   FrameStep(next:, count:, frame:, status: #ok)
@@ -111,9 +126,26 @@ local frame_append(
   check = check_and_reserve(limited, heap, d.payload.len, n, d.consumed, frame_layer(d.mode));
   match check {
     true -> {
-      next = d with {
-        payload = d.payload.concat(chunk.slice(pos, pos + n)),
-        consumed = saturating_add_u64(d.consumed, used),
+      next = match d {
+        FrameDecoder(
+          mode:,
+          consumed:,
+          start:,
+          header_start:,
+          header:,
+          target:,
+          payload:,
+          failed:,
+        ) -> FrameDecoder(
+          mode:,
+          consumed: saturating_add_u64(consumed, used),
+          start:,
+          header_start:,
+          header:,
+          target:,
+          payload: push_byte_range(payload, chunk, pos, pos + n),
+          failed:,
+        ),
       };
       if done then frame_emit(next, used) else FrameStep(next:, count: used, frame: #none, status: #ok)
     },
@@ -135,9 +167,30 @@ local frame_header(
 ) -> FrameStep {
   size = length_width_byte_len(width);
   take = min(size - d.header.len, chunk.len - pos);
-  header = d.header.concat(chunk.slice(pos, pos + take));
+  hstart = d.header_start;
   consumed = saturating_add_u64(d.consumed, take);
-  next = d with { header = header, consumed = consumed };
+  next = match d {
+    FrameDecoder(
+      mode:,
+      consumed: _,
+      start:,
+      header_start:,
+      header:,
+      target:,
+      payload:,
+      failed:,
+    ) -> FrameDecoder(
+      mode:,
+      consumed:,
+      start:,
+      header_start:,
+      header: push_byte_range(header, chunk, pos, pos + take),
+      target:,
+      payload:,
+      failed:,
+    ),
+  };
+  header = next.header;
   if header.len < size { FrameStep(next:, count: take, frame: #none, status: #ok) } else {
     len = loop i {
       initial .value = 0;
@@ -145,9 +198,7 @@ local frame_header(
       at = if endian == #big then i else size - 1 - i;
       value' = bitOr(shl(value, 8), header[at] else #outOfBounds -> 0);
     }.value;
-    if len > limit {
-      frame_fail(next, bin_err_frame_too_large(d.header_start, "lengthPrefixed", len, limit))
-    } else {
+    if len > limit { frame_fail(next, bin_err_frame_too_large(hstart, "lengthPrefixed", len, limit)) } else {
       payload = next with { start = consumed, target = len };
       match check_and_reserve(limited, heap, 0, len, consumed, "lengthPrefixed") {
         true -> if len == 0 then frame_emit(payload, take) else FrameStep(

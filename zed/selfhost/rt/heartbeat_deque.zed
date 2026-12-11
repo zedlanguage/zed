@@ -126,10 +126,15 @@ ring_buf_load(buf: RingBuf, idx: int) -> int = buf.slots[ring_buf_slot_idx(buf, 
 ///
 /// ## Returns
 /// Updated [RingBuf].
-ring_buf_store(buf: RingBuf, idx: int, val: int) -> RingBuf {
-  pos = ring_buf_slot_idx(buf, idx);
-  buf with { slots = buf.slots.set(pos, val) else #outOfBounds -> [] }
-}
+ring_buf_store(buf: RingBuf, idx: int, val: int) -> RingBuf = match buf {
+  RingBuf(slots:, mask:) -> {
+    pos = bitAnd(idx, mask);
+    next_slots: [int] = if pos >= 0 && pos < slots.len { slots.set(pos, val) else #outOfBounds -> [] } else {
+      slots
+    };
+    RingBuf(slots: next_slots, mask:)
+  },
+};
 
 /// Shared Chase-Lev work-stealing deque core retaining retired growth buffers until drop.
 ///
@@ -180,7 +185,15 @@ local raw_work_deque_grow(dq: RawWorkDeque) -> RawWorkDeque | DequeError {
       idx' = idx + 1;
     }.nb;
     next_idx = dq.buffers.len;
-    dq with { active_idx = next_idx, buffers = dq.buffers.push(copied) }
+    match dq {
+      RawWorkDeque(top:, bottom:, active_idx: _, max_cap:, buffers:) -> RawWorkDeque(
+        top:,
+        bottom:,
+        active_idx: next_idx,
+        max_cap:,
+        buffers: buffers.push(copied),
+      ),
+    }
   }
 }
 
@@ -200,11 +213,15 @@ raw_work_deque_push(dq: RawWorkDeque, item: int) -> RawWorkDeque | DequeError {
   };
   match dq1 {
     #dequeErr(e) -> #dequeErr(e),
-    ready -> {
-      buf = ready.buffers[ready.active_idx] else #outOfBounds -> ring_buf_new(min_deque_capacity());
-      buf1 = ring_buf_store(buf, ready.bottom, item);
-      bufs1 = ready.buffers.set(ready.active_idx, buf1) else #outOfBounds -> [];
-      ready with { bottom = ready.bottom + 1, buffers = bufs1 }
+    ready -> match ready {
+      RawWorkDeque(top:, bottom:, active_idx:, max_cap:, buffers:) -> {
+        buf = buffers[active_idx] else #outOfBounds -> ring_buf_new(min_deque_capacity());
+        buf1 = ring_buf_store(buf, bottom, item);
+        bufs1: [RingBuf] = if active_idx >= 0 && active_idx < buffers.len {
+          buffers.set(active_idx, buf1) else #outOfBounds -> []
+        } else { buffers };
+        RawWorkDeque(top:, bottom: bottom + 1, active_idx:, max_cap:, buffers: bufs1)
+      },
     },
   }
 }

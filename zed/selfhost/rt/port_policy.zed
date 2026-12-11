@@ -111,7 +111,13 @@ type PolicyError = #policyErr(PolicyErr);
 policy_err_is_retryable(err: PolicyErr) -> bool = match err {
   #timeout(_) -> true,
   #io(reason) -> io_reason_is_retryable(reason),
-  _ -> false,
+  (#contractMismatch(_)
+  | #breakerOpen(_)
+  | #full(_)
+  | #rateLimited(_)
+  | #invalidConfig(_)
+  | #noPeers
+  | #nonIdempotentRetry(_)) -> false,
 };
 
 /// Active monotonic deadline produced by `timeout_policy_start_deadline`.

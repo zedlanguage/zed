@@ -2,6 +2,8 @@
 
 import rt.codec_bin_core.{BinCodecError, bin_codec_error_display};
 
+import rt.tests.probe_util_join_parts.{push_ints};
+
 import rt.text_ws.{utf8_bytes};
 
 /// Appends a status as UTF-8 followed by a negative delimiter.
@@ -14,5 +16,5 @@ import rt.text_ws.{utf8_bytes};
 /// Extended trace. A successful operation adds only the delimiter.
 trace_status(trace: [int], status: #ok | BinCodecError) -> [int] = match status {
   #ok -> trace.push(-1),
-  err -> trace.concat(utf8_bytes(bin_codec_error_display(err))).push(-1),
+  err -> push_ints(trace, utf8_bytes(bin_codec_error_display(err))).push(-1),
 };

@@ -104,7 +104,7 @@ local get_slot(reg: ResourceRegistry, id: int) -> ResourceSlot = if id < 1 || id
   empty_slot()
 } else { reg.slots[id - 1] else #outOfBounds -> empty_slot() };
 
-/// Updates slot for 1-based `slot.id` in place.
+/// Updates slot for 1-based `slot.id` in place without `RC=2` aliasing.
 ///
 /// ## Params
 /// - [reg]: Owned [ResourceRegistry].
@@ -112,10 +112,58 @@ local get_slot(reg: ResourceRegistry, id: int) -> ResourceSlot = if id < 1 || id
 ///
 /// ## Returns
 /// Updated [ResourceRegistry].
-local put_slot(reg: ResourceRegistry, slot: ResourceSlot) -> ResourceRegistry = if slot.id < 1
-  || slot.id > reg.slots.len { reg } else {
-  next_slots = reg.slots.set(slot.id - 1, slot) else #outOfBounds -> reg.slots;
-  reg with { slots = next_slots }
+local put_slot(reg: ResourceRegistry, slot: ResourceSlot) -> ResourceRegistry = match reg {
+  ResourceRegistry(
+    slots:,
+    init_count:,
+    physical_close_count:,
+    noop_close_count:,
+    on_error_count:,
+    on_error_close_count:,
+    events:,
+  ) -> if slot.id < 1 || slot.id > slots.len {
+    ResourceRegistry(
+      slots:,
+      init_count:,
+      physical_close_count:,
+      noop_close_count:,
+      on_error_count:,
+      on_error_close_count:,
+      events:,
+    )
+  } else {
+    next_slots: [ResourceSlot] = slots.set(slot.id - 1, slot) else #outOfBounds -> [];
+    ResourceRegistry(
+      slots: next_slots,
+      init_count:,
+      physical_close_count:,
+      noop_close_count:,
+      on_error_count:,
+      on_error_close_count:,
+      events:,
+    )
+  },
+};
+
+/// Appends [ev] to [reg]'s event log in place without `RC=2` aliasing.
+local push_event(reg: ResourceRegistry, ev: ResourceEvent) -> ResourceRegistry = match reg {
+  ResourceRegistry(
+    slots:,
+    init_count:,
+    physical_close_count:,
+    noop_close_count:,
+    on_error_count:,
+    on_error_close_count:,
+    events:,
+  ) -> ResourceRegistry(
+    slots:,
+    init_count:,
+    physical_close_count:,
+    noop_close_count:,
+    on_error_count:,
+    on_error_close_count:,
+    events: events.push(ev),
+  ),
 };
 
 /// Acquires a managed resource with parent dependencies [deps] (incrementing each parent's RC).
@@ -148,10 +196,24 @@ resource_acquire(reg: ResourceRegistry, type_name: Utf8String, on_error_closes: 
     active_borrows: 0,
     deps:,
   );
-  next_reg = r_deps with {
-    slots = r_deps.slots.push(slot),
-    init_count = r_deps.init_count + 1,
-    events = r_deps.events.push(#resInit(new_id, type_name)),
+  next_reg = match r_deps {
+    ResourceRegistry(
+      slots:,
+      init_count:,
+      physical_close_count:,
+      noop_close_count:,
+      on_error_count:,
+      on_error_close_count:,
+      events:,
+    ) -> ResourceRegistry(
+      slots: slots.push(slot),
+      init_count: init_count + 1,
+      physical_close_count:,
+      noop_close_count:,
+      on_error_count:,
+      on_error_close_count:,
+      events: events.push(#resInit(new_id, type_name)),
+    ),
   };
   (next_reg, new_id)
 }
@@ -180,13 +242,10 @@ resource_retain(reg: ResourceRegistry, id: int) -> ResourceRegistry {
 local try_finalize_physical(reg: ResourceRegistry, id: int) -> ResourceRegistry {
   slot = get_slot(reg, id);
   if slot.id == 0 || !slot.closed || slot.physical_closed { reg } else if slot.active_borrows > 0 {
-    reg with { events = reg.events.push(#resBorrowDeferredClose(id)) }
+    push_event(reg, #resBorrowDeferredClose(id))
   } else {
     r1 = put_slot(reg, slot with { physical_closed = true });
-    r1 with {
-      physical_close_count = r1.physical_close_count + 1,
-      events = r1.events.push(#resPhysicalClose(id)),
-    }
+    push_event(r1 with { physical_close_count = r1.physical_close_count + 1 }, #resPhysicalClose(id))
   }
 }
 
@@ -232,10 +291,7 @@ resource_borrow_exit(reg: ResourceRegistry, id: int) -> ResourceRegistry {
 resource_close(reg: ResourceRegistry, id: int) -> (ResourceRegistry, bool) {
   slot = get_slot(reg, id);
   if slot.id == 0 { (reg, false) } else if slot.closed {
-    r_noop = reg with {
-      noop_close_count = reg.noop_close_count + 1,
-      events = reg.events.push(#resNoopClose(id)),
-    };
+    r_noop = push_event(reg with { noop_close_count = reg.noop_close_count + 1 }, #resNoopClose(id));
     (r_noop, false)
   } else {
     r1 = put_slot(reg, slot with { closed = true });
@@ -256,17 +312,11 @@ resource_close(reg: ResourceRegistry, id: int) -> (ResourceRegistry, bool) {
 resource_notify_error(reg: ResourceRegistry, id: int, err_atom: int) -> (ResourceRegistry, bool) {
   slot = get_slot(reg, id);
   if slot.id == 0 || slot.closed { (reg, false) } else {
-    r1 = reg with {
-      on_error_count = reg.on_error_count + 1,
-      events = reg.events.push(#resOnError(id, err_atom)),
-    };
+    r1 = push_event(reg with { on_error_count = reg.on_error_count + 1 }, #resOnError(id, err_atom));
     if slot.meta.on_error_closes {
       (r2, did_close) = resource_close(r1, id);
       if did_close {
-        r3 = r2 with {
-          on_error_close_count = r2.on_error_close_count + 1,
-          events = r2.events.push(#resOnErrorClose(id)),
-        };
+        r3 = push_event(r2 with { on_error_close_count = r2.on_error_close_count + 1 }, #resOnErrorClose(id));
         (r3, true)
       } else { (r2, false) }
     } else { (r1, false) }

@@ -50,10 +50,17 @@ type IoReason = #notFound
 /// ## Returns
 /// `true` iff automatic retry is allowed for [r].
 io_reason_is_retryable(r: IoReason) -> bool = match r {
-  #busy -> true,
-  #limit -> true,
-  #refused -> true,
-  #unreachable -> true,
-  #lost -> true,
-  _ -> false,
+  (#busy | #limit | #refused | #unreachable | #lost) -> true,
+  (#notFound
+  | #notAFile
+  | #notADirectory
+  | #denied
+  | #exists
+  | #noSpace
+  | #tooLarge
+  | #badName
+  | #notExecutable
+  | #deviceError
+  | #unsupported
+  | #other(_)) -> false,
 };

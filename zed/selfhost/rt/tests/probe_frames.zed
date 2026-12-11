@@ -8,6 +8,8 @@ import rt.heap.{heap_new, heap_with_memory_limit};
 
 import rt.rt_core_io_ports_rvc_bin_frame.{decode_delimited_slice};
 
+import rt.tests.probe_util_join_parts.{push_ints};
+
 import rt.text_ws.{utf8_bytes};
 
 /// Observes streamed frame starts, payloads, sticky errors and the corresponding delimited slice.
@@ -35,7 +37,7 @@ probe_frames(kind: int, bs: [int], cut: int, base: int, budget: int) -> [int] {
             acc' = acc.push(-9);
           },
           f -> {
-            acc' = acc.push(f.base_offset).concat(f.payload).push(-2);
+            acc' = push_ints(acc.push(f.base_offset), f.payload).push(-2);
           },
         };
       }.acc;
@@ -45,13 +47,13 @@ probe_frames(kind: int, bs: [int], cut: int, base: int, budget: int) -> [int] {
         r = [r1, r2, r3, r4][i] else #outOfBounds -> #ok;
         out' = match r {
           #ok -> out.push(-1),
-          err -> out.push(-1).concat(utf8_bytes(bin_codec_error_display(err))),
+          err -> push_ints(out.push(-1), utf8_bytes(bin_codec_error_display(err))),
         };
       }.out;
       if kind == 1 {
         match decode_delimited_slice(bin_cursor_with_base_offset(bs, base), 10, 4) {
-          (cur, frame) -> trace.push(-3).push(cur.pos).push(frame.base_offset).concat(frame.bytes),
-          err -> trace.push(-4).concat(utf8_bytes(bin_codec_error_display(err))),
+          (cur, frame) -> push_ints(trace.push(-3).push(cur.pos).push(frame.base_offset), frame.bytes),
+          err -> push_ints(trace.push(-4), utf8_bytes(bin_codec_error_display(err))),
         }
       } else { trace }
     },

@@ -21,17 +21,14 @@ probe_hedge(p_time: int, s_time: int, p_fail: bool, s_fail: bool, limit: int) ->
   );
   pre = [clk.monotonic_ns, clk.wall_ns];
   match out {
-    #policyErr(#timeout((d, n))) -> pre.concat([-1, d, n]),
-    #policyErr(#full(n)) -> pre.concat([-2, n]),
+    #policyErr(#timeout((d, n))) -> pre.push(-1).push(d).push(n),
+    #policyErr(#full(n)) -> pre.push(-2).push(n),
     #policyErr(_) -> pre.push(-3),
-    ok -> pre.concat(
-      [
-        ok.value.payload,
-        if ok.winner == #primary then 0 else 1,
-        if ok.secondary_launched then 1 else 0,
-        if ok.cancelled_loser then 1 else 0,
-        ok.elapsed_ns,
-      ],
-    ),
+    ok -> pre
+      .push(ok.value.payload)
+      .push(if ok.winner == #primary then 0 else 1)
+      .push(if ok.secondary_launched then 1 else 0)
+      .push(if ok.cancelled_loser then 1 else 0)
+      .push(ok.elapsed_ns),
   }
 }

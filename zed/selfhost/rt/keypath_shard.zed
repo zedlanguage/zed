@@ -102,6 +102,21 @@ local sort_pairs(xs: [(FactAddr, FactAddr)]) -> [(FactAddr, FactAddr)] = if xs.l
   }.cur
 };
 
+/// Pops [count] digests from the top of [res] in place without copying the prefix.
+///
+/// ## Params
+/// - [res]: Result digest stack.
+/// - [count]: Number of entries to pop.
+///
+/// ## Returns
+/// Shortened digest stack.
+local pop_n_addrs(res: [FactAddr], count: int) -> [FactAddr] = loop i {
+  initial .st = res;
+  while i < count && st.len > 0;
+  (st1, _) = st.pop() else #empty -> ([], fact_addr_zero());
+  st' = st1;
+}.st;
+
 /// Finalizes the top [cnt] sequence digests on [res] into one tag-`8` digest.
 ///
 /// ## Params
@@ -112,13 +127,14 @@ local sort_pairs(xs: [(FactAddr, FactAddr)]) -> [(FactAddr, FactAddr)] = if xs.l
 /// Updated result stack with combined sequence digest pushed.
 local finish_seq_digest(res: [FactAddr], cnt: int) -> [FactAddr] {
   start = if res.len >= cnt then res.len - cnt else 0;
+  pop_cnt = res.len - start;
   h0 = kp_fh_u64(kp_fh_tag(fact_hasher_new(fact_domain_value()), 8), cnt);
   h1 = loop i {
     initial .hh = h0;
     while start + i < res.len;
     hh' = kp_fh_addr(hh, res[start + i] else #outOfBounds -> fact_addr_zero());
   }.hh;
-  res.slice(0, start).push(fact_hasher_finish(h1))
+  pop_n_addrs(res, pop_cnt).push(fact_hasher_finish(h1))
 }
 
 /// Finalizes the top `cnt * 2` key/value digests on [res] into one sorted tag-`12` family digest.
@@ -131,6 +147,7 @@ local finish_seq_digest(res: [FactAddr], cnt: int) -> [FactAddr] {
 /// Updated result stack with combined family digest pushed.
 local finish_fam_digest(res: [FactAddr], cnt: int) -> [FactAddr] {
   start = if res.len >= cnt * 2 then res.len - cnt * 2 else 0;
+  pop_cnt = res.len - start;
   raw_pairs = loop i {
     initial .ps: [(FactAddr, FactAddr)] = [];
     while i < cnt;
@@ -146,7 +163,7 @@ local finish_fam_digest(res: [FactAddr], cnt: int) -> [FactAddr] {
     (kd, vd) = sorted[i] else #outOfBounds -> (fact_addr_zero(), fact_addr_zero());
     hh' = kp_fh_addr(kp_fh_addr(hh, kd), vd);
   }.hh;
-  res.slice(0, start).push(fact_hasher_finish(h1))
+  pop_n_addrs(res, pop_cnt).push(fact_hasher_finish(h1))
 }
 
 /// Computes canonical kernel-compatible BLAKE3 digest of [root] (`hash_word_kernel_compat`).

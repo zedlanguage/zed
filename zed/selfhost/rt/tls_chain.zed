@@ -157,7 +157,7 @@ validate_der_tree(buf: [int]) -> bool | TlsChainError = if buf.len < 2 || buf.le
               true -> {
                 pos' = elem.end;
               },
-              _ -> {
+              (false | #malformedDer | #hostnameMismatch) -> {
                 bad' = true;
               },
             };

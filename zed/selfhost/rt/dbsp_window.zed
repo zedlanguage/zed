@@ -131,14 +131,17 @@ tumbling_window_new(width: int, allowed_lateness: int, late_policy: LatePolicy) 
 ///
 /// ## Returns
 /// Consolidated [ZBatch] or `#weightOverflow`.
-local integrate_single(batch: ZBatch, key: int, val: int, weight: int) -> ZBatch | DbspWindowError {
-  e = ZEntry(key: word_int(key), val: word_int(val), weight:);
-  combined = batch.entries.push(e);
-  match zbatch_from_unsorted_by(combined, word_cmp_default, word_cmp_default) {
-    #zsetErr(_) -> #weightOverflow,
-    next_b -> next_b,
-  }
-}
+local integrate_single(batch: ZBatch, key: int, val: int, weight: int) -> ZBatch
+  | DbspWindowError = match batch {
+  ZBatch(entries:) -> {
+    e = ZEntry(key: word_int(key), val: word_int(val), weight:);
+    combined = entries.push(e);
+    match zbatch_from_unsorted_by(combined, word_cmp_default, word_cmp_default) {
+      #zsetErr(_) -> #weightOverflow,
+      next_b -> next_b,
+    }
+  },
+};
 
 /// Upserts `(key, val, weight)` into sorted open bucket list [open] at [w_start].
 ///

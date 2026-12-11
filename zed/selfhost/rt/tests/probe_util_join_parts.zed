@@ -1,5 +1,19 @@
 //! Differential probe support for the Rust runtime oracle. This module has no production counterpart.
 
+/// Appends every integer from [src] onto [dst] in place.
+///
+/// ## Params
+/// - [dst]: Destination integer list.
+/// - [src]: Source integer list.
+///
+/// ## Returns
+/// Extended integer list.
+push_ints(dst: [int], src: [int]) -> [int] = loop i {
+  initial .out = dst;
+  while i < src.len;
+  out' = out.push(src[i] else #outOfBounds -> 0);
+}.out;
+
 /// Concatenates [parts], ending each with `-1`.
 ///
 /// ## Params
@@ -13,6 +27,6 @@ join_parts(parts: [[int]]) -> [int] {
   loop i {
     initial .out: [int] = [];
     while i < parts.len;
-    out' = out.concat(parts[i] else #outOfBounds -> none).push(-1);
+    out' = push_ints(out, parts[i] else #outOfBounds -> none).push(-1);
   }.out
 }

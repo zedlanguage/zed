@@ -302,19 +302,19 @@ dec_header_mut_raw(heap: RtHeap, addr: int) -> (RtHeap, DecOutcome) | RtError = 
 dealloc_dead_node(heap: RtHeap, addr: int, bytes: int, is_atomic_free: bool) -> RtHeap {
   h1 = heap_slot_set(heap, addr, heap_empty_slot());
   next_free = h1.free_list.push(addr);
+  h2 = h1 with { free_list = next_free };
   if is_atomic_free {
-    h1 with {
-      free_list = next_free,
-      atomic_freed_objects = h1.atomic_freed_objects + 1,
-      atomic_freed_bytes = h1.atomic_freed_bytes + bytes,
+    h2 with {
+      atomic_freed_objects = h2.atomic_freed_objects + 1,
+      atomic_freed_bytes = h2.atomic_freed_bytes + bytes,
     }
   } else {
-    st = h1.stats;
+    st = h2.stats;
     next_st = st with {
       live_objects = if st.live_objects > 0 then st.live_objects - 1 else 0,
       live_bytes = if st.live_bytes >= bytes then st.live_bytes - bytes else 0,
       total_frees = st.total_frees + 1,
     };
-    h1 with { free_list = next_free, stats = next_st }
+    h2 with { stats = next_st }
   }
 }

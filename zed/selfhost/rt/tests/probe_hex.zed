@@ -13,6 +13,8 @@ import rt.codec_hex.{
 
 import rt.heap.{heap_new, heap_with_memory_limit};
 
+import rt.tests.probe_util_join_parts.{push_ints};
+
 import rt.text_ws.{utf8_bytes};
 
 /// Records one-shot output, re-encoding, streamed output, and the status after each feed and finish.
@@ -21,28 +23,28 @@ probe_hex(bs: [int], cut: int, base: int, budget: int) -> [int] {
   direct = match decode_hex(bs, base, budget >= 0, heap, [42]) {
     (buf, count) -> {
       (encoded, n) = encode_hex(buf.slice(1, buf.len), []);
-      [count, n].concat(buf).push(-2).concat(encoded)
+      push_ints(push_ints([count, n], buf).push(-2), encoded)
     },
-    err -> [-3].concat(utf8_bytes(bin_codec_error_display(err))),
+    err -> push_ints([-3], utf8_bytes(bin_codec_error_display(err))),
   };
   (a, prefix, r1) = hex_decoder_push_chunk(hex_decoder_new(base), bs.slice(0, cut), budget >= 0, heap, []);
   (b, out, r2) = hex_decoder_push_chunk(a, bs.slice(cut, bs.len), budget >= 0, heap, prefix);
   (c, r3) = hex_decoder_finish(b);
   (_, r4) = hex_decoder_finish(c);
   statuses = loop i {
-    initial .trace = direct.push(-1).concat(out);
+    initial .trace = push_ints(direct.push(-1), out);
     while i < 4;
     status = [r1, r2, r3, r4][i] else #outOfBounds -> #ok;
     trace' = match status {
       #ok -> trace.push(-1),
-      err -> trace.push(-1).concat(utf8_bytes(bin_codec_error_display(err))),
+      err -> push_ints(trace.push(-1), utf8_bytes(bin_codec_error_display(err))),
     };
   };
   dst = for i in 0..<cut { 83 };
   (buf, result) = decode_hex_into(bs, base, dst);
   info: [int] = match result {
     #written(n) -> [n],
-    err -> [-3].concat(utf8_bytes(bin_codec_error_display(err))),
+    err -> push_ints([-3], utf8_bytes(bin_codec_error_display(err))),
   };
-  statuses.trace.push(-9).concat(buf).push(-8).concat(info)
+  push_ints(push_ints(statuses.trace.push(-9), buf).push(-8), info)
 }

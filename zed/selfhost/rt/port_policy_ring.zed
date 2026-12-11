@@ -50,7 +50,7 @@ struct BoundedPortQueue {
 /// Remainder in `0..m`.
 local mod_pos(a: int, m: int) -> int {
   // `m >= 1` by every caller invariant; the handler is never taken.
-  q = a / m else #divByZero -> 0;
+  q = a div m else #divByZero -> 0;
   a - q * m
 }
 
@@ -123,39 +123,70 @@ local set_bool_slot(arr: [bool], idx: int, val: bool) -> [bool] = if idx >= 0 &&
 ///
 /// ## Returns
 /// Pair `(updated_queue, QueuePushOutcome)`.
-bounded_queue_push(q: BoundedPortQueue, item: Word) -> (BoundedPortQueue, QueuePushOutcome) {
-  cap = q.slots.len;
-  if q.len < cap {
-    tail = mod_pos(q.head + q.len, cap);
-    nxt = q with {
-      slots = set_word_slot(q.slots, tail, item),
-      occupied = set_bool_slot(q.occupied, tail, true),
-      len = q.len + 1,
-    };
-    (nxt, #enqueued)
-  } else {
-    match q.policy {
-      #dropOldest -> {
-        was_occ = q.occupied[q.head] else #outOfBounds -> false;
-        old_val = q.slots[q.head] else #outOfBounds -> word_unit();
-        nxt = q with {
-          slots = set_word_slot(q.slots, q.head, item),
-          occupied = set_bool_slot(q.occupied, q.head, true),
-          head = mod_pos(q.head + 1, cap),
-          dropped_count = policy_sat_add_u64(q.dropped_count, 1),
-        };
-        out: QueuePushOutcome = if was_occ then #droppedOldest(old_val) else #enqueued;
-        (nxt, out)
-      },
-      #dropNewest -> (
-        q with { dropped_count = policy_sat_add_u64(q.dropped_count, 1) },
-        #droppedNewest(item),
-      ),
-      #block -> (q with { blocked_waiters = policy_sat_add_u64(q.blocked_waiters, 1) }, #blocked(item)),
-      #full -> (q, #full(item)),
+bounded_queue_push(q: BoundedPortQueue, item: Word) -> (BoundedPortQueue, QueuePushOutcome) = match q {
+  BoundedPortQueue(slots:, occupied:, head:, len:, policy:, dropped_count:, blocked_waiters:) -> {
+    cap = slots.len;
+    if len < cap {
+      tail = mod_pos(head + len, cap);
+      nxt = BoundedPortQueue(
+        slots: set_word_slot(slots, tail, item),
+        occupied: set_bool_slot(occupied, tail, true),
+        head:,
+        len: len + 1,
+        policy:,
+        dropped_count:,
+        blocked_waiters:,
+      );
+      (nxt, #enqueued)
+    } else {
+      match policy {
+        #dropOldest -> {
+          was_occ = occupied[head] else #outOfBounds -> false;
+          old_val = slots[head] else #outOfBounds -> word_unit();
+          nxt = BoundedPortQueue(
+            slots: set_word_slot(slots, head, item),
+            occupied: set_bool_slot(occupied, head, true),
+            head: mod_pos(head + 1, cap),
+            len:,
+            policy:,
+            dropped_count: policy_sat_add_u64(dropped_count, 1),
+            blocked_waiters:,
+          );
+          out: QueuePushOutcome = if was_occ then #droppedOldest(old_val) else #enqueued;
+          (nxt, out)
+        },
+        #dropNewest -> (
+          BoundedPortQueue(
+            slots:,
+            occupied:,
+            head:,
+            len:,
+            policy:,
+            dropped_count: policy_sat_add_u64(dropped_count, 1),
+            blocked_waiters:,
+          ),
+          #droppedNewest(item),
+        ),
+        #block -> (
+          BoundedPortQueue(
+            slots:,
+            occupied:,
+            head:,
+            len:,
+            policy:,
+            dropped_count:,
+            blocked_waiters: policy_sat_add_u64(blocked_waiters, 1),
+          ),
+          #blocked(item),
+        ),
+        #full -> (
+          BoundedPortQueue(slots:, occupied:, head:, len:, policy:, dropped_count:, blocked_waiters:),
+          #full(item),
+        ),
+      }
     }
-  }
-}
+  },
+};
 
 /// Pops the oldest buffered entry from [q] in `O(1)`.
 ///
@@ -164,18 +195,23 @@ bounded_queue_push(q: BoundedPortQueue, item: Word) -> (BoundedPortQueue, QueueP
 ///
 /// ## Returns
 /// Pair `(updated_queue, popped_word_or_none)`.
-bounded_queue_pop(q: BoundedPortQueue) -> (BoundedPortQueue, Word | #none) {
-  if q.len == 0 { (q, #none) } else {
-    cap = q.slots.len;
-    was_occ = q.occupied[q.head] else #outOfBounds -> false;
-    val = q.slots[q.head] else #outOfBounds -> word_unit();
-    nxt = q with {
-      occupied = set_bool_slot(q.occupied, q.head, false),
-      head = mod_pos(q.head + 1, cap),
-      len = q.len - 1,
-      blocked_waiters = policy_sat_sub_u64(q.blocked_waiters, 1),
-    };
+bounded_queue_pop(q: BoundedPortQueue) -> (BoundedPortQueue, Word | #none) = match q {
+  BoundedPortQueue(slots:, occupied:, head:, len:, policy:, dropped_count:, blocked_waiters:) -> if len == 0 {
+    (BoundedPortQueue(slots:, occupied:, head:, len:, policy:, dropped_count:, blocked_waiters:), #none)
+  } else {
+    cap = slots.len;
+    was_occ = occupied[head] else #outOfBounds -> false;
+    val = slots[head] else #outOfBounds -> word_unit();
+    nxt = BoundedPortQueue(
+      slots:,
+      occupied: set_bool_slot(occupied, head, false),
+      head: mod_pos(head + 1, cap),
+      len: len - 1,
+      policy:,
+      dropped_count:,
+      blocked_waiters: policy_sat_sub_u64(blocked_waiters, 1),
+    );
     out: Word | #none = if was_occ then val else #none;
     (nxt, out)
-  }
-}
+  },
+};

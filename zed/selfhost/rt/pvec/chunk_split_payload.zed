@@ -131,7 +131,9 @@ local peel_interior_level(
   step_l = if cidx > 0 {
     match slice_radix_chunk(heap, items.slice(0, cidx), cur_shift, cidx * sub_cap) {
       #rtErr(e) -> #rtErr(e),
-      (h1, lc) -> (h1, st with { lparts = st.lparts.push(lc) }),
+      (h1, lc) -> match st {
+        SplitCursor(lparts:, rparts_rev:) -> (h1, SplitCursor(lparts: lparts.push(lc), rparts_rev:)),
+      },
     }
   } else { (heap, st) };
   match step_l {
@@ -141,7 +143,9 @@ local peel_interior_level(
       rlen = cur_len - (cidx + 1) * sub_cap;
       match slice_radix_chunk(h1, items.slice(cidx + 1, n_items), cur_shift, rlen) {
         #rtErr(e) -> #rtErr(e),
-        (h2, rc) -> (h2, st1 with { rparts_rev = st1.rparts_rev.push(rc) }),
+        (h2, rc) -> match st1 {
+          SplitCursor(lparts:, rparts_rev:) -> (h2, SplitCursor(lparts:, rparts_rev: rparts_rev.push(rc))),
+        },
       }
     } else { (h1, st1) },
   }
@@ -170,7 +174,12 @@ local split_leaf_into_cursor(heap: RtHeap, items: [Word], cur_pos: int, cur_len:
       #rtErr(e) -> #rtErr(e),
       (h2, rl) -> {
         rp = ChunkPayload(node: rl, len: cur_len - cur_pos, shift: 0);
-        (h2, SplitCursor(lparts: st.lparts.push(lp), rparts_rev: st.rparts_rev.push(rp)))
+        match st {
+          SplitCursor(lparts:, rparts_rev:) -> (
+            h2,
+            SplitCursor(lparts: lparts.push(lp), rparts_rev: rparts_rev.push(rp)),
+          ),
+        }
       },
     }
   },
@@ -206,7 +215,12 @@ local split_aligned_into_cursor(
   #rtErr(e) -> #rtErr(e),
   (h1, lc) -> match slice_radix_chunk(h1, items.slice(cidx, items.len), cur_shift, cur_len - cur_pos) {
     #rtErr(e) -> #rtErr(e),
-    (h2, rc) -> (h2, SplitCursor(lparts: st.lparts.push(lc), rparts_rev: st.rparts_rev.push(rc))),
+    (h2, rc) -> match st {
+      SplitCursor(lparts:, rparts_rev:) -> (
+        h2,
+        SplitCursor(lparts: lparts.push(lc), rparts_rev: rparts_rev.push(rc)),
+      ),
+    },
   },
 };
 

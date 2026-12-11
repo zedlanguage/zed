@@ -139,6 +139,16 @@ decode_hex(input: [int], base: int, has_heap: bool, heap: RtHeap, out: [int]) ->
   }
 }
 
+/// Returns `true` iff [done] is `#written(_)`.
+local is_hex_written(done: #written(int) | BinCodecError) -> bool = match done {
+  #written(_) -> true,
+  #binBadEncoding(_) -> false,
+  #binTruncated(_) -> false,
+  #binFrameTooLarge(_) -> false,
+  #binBudgetExceeded(_) -> false,
+  #binInvalidConfig(_) -> false,
+};
+
 /// Decodes into the supplied destination, preserving completed writes on the first error.
 decode_hex_into(input: [int], base: int, dst: [int]) -> ([int], #written(int) | BinCodecError) {
   tail = input.len mod 2;
@@ -150,7 +160,7 @@ decode_hex_into(input: [int], base: int, dst: [int]) -> ([int], #written(int) | 
     st = loop i {
       initial .out = dst;
       initial .done: #written(int) | BinCodecError = #written(0);
-      while i < input.len div 2 && match done { #written(_) -> true, _ -> false };
+      while i < input.len div 2 && is_hex_written(done);
       pos = i * 2;
       hi = input[pos] else #outOfBounds -> 0;
       lo = input[pos + 1] else #outOfBounds -> 0;

@@ -79,6 +79,16 @@ struct ReactiveDag {
   init_once_count: int,
 }
 
+/// Updates integer slot [idx] in [xs] without `RC=2` fallback aliasing.
+local set_int_at(xs: [int], idx: int, v: int) -> [int] = if idx >= 0 && idx < xs.len {
+  xs.set(idx, v) else #outOfBounds -> []
+} else { xs };
+
+/// Updates boolean slot [idx] in [xs] without `RC=2` fallback aliasing.
+local set_bool_at(xs: [bool], idx: int, v: bool) -> [bool] = if idx >= 0 && idx < xs.len {
+  xs.set(idx, v) else #outOfBounds -> []
+} else { xs };
+
 /// Compiles, validates, and pre-evaluates `Static` nodes of a [ReactiveDag].
 ///
 /// ## Params
@@ -115,7 +125,7 @@ reactive_dag_compile(specs: [RtNodeSpec], outputs: [int], memo_max_entries: int)
           sc' = sc + 1;
           (nv, nh) = match eval_node_op(s, vals, []) {
             #missingInput -> (vals, has),
-            v -> (vals.set(nid, v) else #outOfBounds -> vals, has.set(nid, true) else #outOfBounds -> has),
+            v -> (set_int_at(vals, nid, v), set_bool_at(has, nid, true)),
           };
           vals' = nv;
           has' = nh;
@@ -208,8 +218,8 @@ local eval_initial_wave(dag: ReactiveDag, changed: [(int, int)]) -> (ReactiveDag
           err' = #missingInput;
         },
         v -> {
-          vals' = vals.set(nid, v) else #outOfBounds -> vals;
-          has' = has.set(nid, true) else #outOfBounds -> has;
+          vals' = set_int_at(vals, nid, v);
+          has' = set_bool_at(has, nid, true);
           if s.action == #memoCheckpoint {
             memo' = memo_insert(memo, dag.memo_max_entries, nid, memo_input_key(s, vals), v);
           };
@@ -277,7 +287,7 @@ local seed_dirty_wave(dag: ReactiveDag, changed: [(int, int)], wid: int) -> (
         #opStaticLut(_) -> false,
       };
       if is_hit && (ep[j] else #outOfBounds -> 0) != wid {
-        ep' = ep.set(j, wid) else #outOfBounds -> ep;
+        ep' = set_int_at(ep, j, wid);
         q' = heap_push_rank(q, (dag.topo_rank[j] else #outOfBounds -> 0, j));
       };
     };
@@ -361,7 +371,7 @@ local eval_incremental_wave(dag: ReactiveDag, changed: [(int, int)]) -> (Reactiv
         cutoffs' = cutoffs + 1;
         hq' = hq1;
       } else {
-        vals' = vals.set(nid, new_v) else #outOfBounds -> vals;
+        vals' = set_int_at(vals, nid, new_v);
         dep_list: [int] = dag.dependents[nid] else #outOfBounds -> [];
         prop = loop k {
           initial .ep = epochs;
@@ -369,7 +379,7 @@ local eval_incremental_wave(dag: ReactiveDag, changed: [(int, int)]) -> (Reactiv
           while k < dep_list.len;
           d = dep_list[k] else #outOfBounds -> 0;
           if (ep[d] else #outOfBounds -> 0) != wid {
-            ep' = ep.set(d, wid) else #outOfBounds -> ep;
+            ep' = set_int_at(ep, d, wid);
             q' = heap_push_rank(q, (dag.topo_rank[d] else #outOfBounds -> 0, d));
           };
         };

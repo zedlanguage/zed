@@ -38,6 +38,20 @@ fact_domain_custom(tag_str: Utf8String) -> FactDomain = FactDomain(kind: 4, cust
 /// - [buf]: Accumulated length-framed byte stream.
 struct FactHasher { use_derive_key: bool, derive_context: Utf8String, buf: [int] }
 
+/// Appends every byte from [src] onto [dst] in place.
+///
+/// ## Params
+/// - [dst]: Destination byte buffer.
+/// - [src]: Source byte array.
+///
+/// ## Returns
+/// Extended byte buffer.
+local push_bytes(dst: [int], src: [int]) -> [int] = loop i {
+  initial .out = dst;
+  while i < src.len;
+  out' = out.push(src[i] else #outOfBounds -> 0);
+}.out;
+
 /// Initializes a framed [FactHasher] under [domain].
 ///
 /// ## Params
@@ -55,7 +69,7 @@ fact_hasher_new(domain: FactDomain) -> FactHasher = if domain.kind == 1 {
   ft = framing_tags();
   tag_bytes = str_to_utf8_bytes(domain.custom_tag);
   b1 = push_le_bytes([ft.custom_domain], mask_u64(tag_bytes.len), 8);
-  FactHasher(use_derive_key: false, derive_context: "", buf: b1.concat(tag_bytes))
+  FactHasher(use_derive_key: false, derive_context: "", buf: push_bytes(b1, tag_bytes))
 };
 
 /// Appends a little-endian `u64` length prefix onto [h].
@@ -68,7 +82,13 @@ fact_hasher_new(domain: FactDomain) -> FactHasher = if domain.kind == 1 {
 /// Updated [FactHasher].
 fact_hasher_write_len(h: FactHasher, len: int) -> FactHasher {
   len64 = if len < 0 then 0 else if len > u64_max() then u64_max() else len;
-  h with { buf = push_le_bytes(h.buf, len64, 8) }
+  match h {
+    FactHasher(use_derive_key:, derive_context:, buf:) -> FactHasher(
+      use_derive_key:,
+      derive_context:,
+      buf: push_le_bytes(buf, len64, 8),
+    ),
+  }
 }
 
 /// Writes a length-framed byte slice into [h].
@@ -79,10 +99,13 @@ fact_hasher_write_len(h: FactHasher, len: int) -> FactHasher {
 ///
 /// ## Returns
 /// Updated [FactHasher].
-fact_hasher_write_bytes(h: FactHasher, bytes: [int]) -> FactHasher {
-  h1 = fact_hasher_write_len(h with { buf = h.buf.push(framing_tags().bytes_tag) }, bytes.len);
-  h1 with { buf = h1.buf.concat(bytes) }
-}
+fact_hasher_write_bytes(h: FactHasher, bytes: [int]) -> FactHasher = match h {
+  FactHasher(use_derive_key:, derive_context:, buf:) -> {
+    len64 = if bytes.len > u64_max() then u64_max() else bytes.len;
+    b1 = push_le_bytes(buf.push(framing_tags().bytes_tag), len64, 8);
+    FactHasher(use_derive_key:, derive_context:, buf: push_bytes(b1, bytes))
+  },
+};
 
 /// Writes an enum variant tag paired with its framed payload and closing sentinel, matching
 /// `FactHasher::write_variant` / `zed_hash::Hasher::write_variant` byte-for-byte.
@@ -100,9 +123,20 @@ fact_hasher_write_variant(
   encode_payload: FactHasher -> FactHasher,
 ) -> FactHasher {
   ft = framing_tags();
-  h1 = h with { buf = h.buf.push(ft.variant_tag).push(tag) };
-  h2 = encode_payload(h1);
-  h2 with { buf = h2.buf.push(ft.end_tag) }
+  h1 = match h {
+    FactHasher(use_derive_key:, derive_context:, buf:) -> FactHasher(
+      use_derive_key:,
+      derive_context:,
+      buf: buf.push(ft.variant_tag).push(tag),
+    ),
+  };
+  match encode_payload(h1) {
+    FactHasher(use_derive_key:, derive_context:, buf:) -> FactHasher(
+      use_derive_key:,
+      derive_context:,
+      buf: buf.push(ft.end_tag),
+    ),
+  }
 }
 
 /// Finalizes [h] into its canonical 256-bit [FactAddr].

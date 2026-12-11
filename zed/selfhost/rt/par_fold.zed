@@ -185,6 +185,31 @@ local ctz_pos(m: int) -> int = loop {
   k' = k + 1;
 }.k;
 
+/// Updates `f64` reduction block [idx] in [blocks] without `RC=2` fallback aliasing.
+///
+/// ## Params
+/// - [blocks]: Binary-carry `f64` block table.
+/// - [idx]: Target height index.
+/// - [v]: Replacement `f64` value.
+///
+/// ## Returns
+/// Updated block table.
+local set_f64_block(blocks: [f64], idx: int, v: f64) -> [f64] = if idx >= 0 && idx < blocks.len {
+  blocks.set(idx, v) else #outOfBounds -> []
+} else { blocks };
+
+/// Updates [NeumaierPair] reduction block [idx] in [blocks] without `RC=2` fallback aliasing.
+///
+/// ## Params
+/// - [blocks]: Binary-carry [NeumaierPair] block table.
+/// - [idx]: Target height index.
+/// - [v]: Replacement [NeumaierPair].
+///
+/// ## Returns
+/// Updated block table.
+local set_neumaier_block(blocks: [NeumaierPair], idx: int, v: NeumaierPair) -> [NeumaierPair] = if idx >= 0
+  && idx < blocks.len { blocks.set(idx, v) else #outOfBounds -> [] } else { blocks };
+
 /// Reduces a non-empty `f64` array on Zed's canonical binary-decomposition tree.
 ///
 /// ## Params
@@ -209,7 +234,7 @@ local reduce_f64_canonical_nonempty(values: [f64], op: F64ReduceOp) -> f64 {
       cur' = f64_reduce_apply(op, prev, cur);
       h' = h + 1;
     };
-    blocks' = blocks.set(merged.h, merged.cur) else #outOfBounds -> blocks;
+    blocks' = set_f64_block(blocks, merged.h, merged.cur);
     mask' = bitOr(merged.m, shl(1, merged.h));
   };
   low = ctz_pos(st.mask);
@@ -280,7 +305,7 @@ local reduce_neumaier_nonempty(values: [f64]) -> NeumaierPair {
       cur' = neumaier_combine(prev, cur);
       h' = h + 1;
     };
-    blocks' = blocks.set(merged.h, merged.cur) else #outOfBounds -> blocks;
+    blocks' = set_neumaier_block(blocks, merged.h, merged.cur);
     mask' = bitOr(merged.m, shl(1, merged.h));
   };
   low = ctz_pos(st.mask);

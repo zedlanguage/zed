@@ -226,6 +226,20 @@ heap_rope_for_each_chunk(heap: RtHeap, word: Word) -> [Utf8String] | RtError = m
   }.out,
 };
 
+/// Appends every byte from [src] onto [dst] in place.
+///
+/// ## Params
+/// - [dst]: Destination byte buffer.
+/// - [src]: Source byte array.
+///
+/// ## Returns
+/// Extended byte buffer.
+local push_bytes(dst: [int], src: [int]) -> [int] = loop i {
+  initial .out = dst;
+  while i < src.len;
+  out' = out.push(src[i] else #outOfBounds -> 0);
+}.out;
+
 /// Materializes all UTF-8 bytes of a rope into one flat byte array iteratively in `O(N)`.
 ///
 /// ## Params
@@ -243,7 +257,7 @@ heap_rope_to_utf8_bytes(heap: RtHeap, word: Word) -> [int] | RtError = match hea
     initial .out: [int] = [];
     while i < chunks.len;
     c: [int] = chunks[i] else #outOfBounds -> [];
-    out' = out.concat(c);
+    out' = push_bytes(out, c);
   }.out,
 };
 
@@ -257,16 +271,12 @@ heap_rope_to_utf8_bytes(heap: RtHeap, word: Word) -> [int] | RtError = match hea
 ///
 /// ## Returns
 /// Exact `Utf8String`, or [#rtErr].
-heap_rope_to_string(heap: RtHeap, word: Word) -> Utf8String | RtError = match heap_rope_for_each_chunk(
+heap_rope_to_string(heap: RtHeap, word: Word) -> Utf8String | RtError = match heap_rope_to_utf8_bytes(
   heap,
   word,
 ) {
   #rtErr(e) -> #rtErr(e),
-  chunks -> loop i {
-    initial .acc = "";
-    while i < chunks.len;
-    acc' = acc ++ (chunks[i] else #outOfBounds -> "");
-  }.acc,
+  bs -> utf8_bytes_to_string(bs),
 };
 
 /// Concatenates two borrowed ropes into a balanced immutable rope.
