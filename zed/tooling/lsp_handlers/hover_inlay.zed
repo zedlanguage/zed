@@ -342,27 +342,25 @@ lsp_collect_inlay_hints(idx: SpanFactIndex, start_line: int, end_line: int) -> I
     };
 
 // --- 4. `CompileDag`-Synchronized `textDocument/publishDiagnostics` ---
-/// Publishes diagnostics iff `doc_rev > prev_published_rev` and `dag_epoch >= doc_rev` (rejects stale).
+/// Publishes diagnostics iff `doc_rev >= 0`, `doc_rev > prev_published_rev`, `dag_epoch >= doc_rev`.
 lsp_publish_diagnostics_sync(
-    doc_id: int,
-    doc_rev: int,
-    dag_epoch: int,
-    prev_published_rev: int,
-    diags_sev: Vec(int),
-    diags_line: Vec(int),
-    diags_code: Vec(int),
+    doc_id: int, doc_rev: int, dag_epoch: int, prev_published_rev: int,
+    diags_sev: Vec(int), diags_line: Vec(int), diags_code: Vec(int),
 ) -> PublishDiagResult =
-    if doc_id < 0 || doc_rev <= prev_published_rev || dag_epoch < doc_rev {
-        PublishDiagResult(ok: false, err: hov_err_stale_rev(), doc_id: doc_id, published_rev: prev_published_rev, dag_epoch: dag_epoch, error_count: 0, warn_count: 0, diag_digest: 0)
+    if doc_id < 0 || doc_rev < 0 || doc_rev <= prev_published_rev || dag_epoch < doc_rev {
+        PublishDiagResult(
+            ok: false, err: hov_err_stale_rev(), doc_id: doc_id, published_rev: prev_published_rev,
+            dag_epoch: dag_epoch, error_count: 0, warn_count: 0, diag_digest: 0,
+        )
     } else if diags_sev.len != diags_line.len || diags_sev.len != diags_code.len {
-        PublishDiagResult(ok: false, err: hov_err_bad_index(), doc_id: doc_id, published_rev: prev_published_rev, dag_epoch: dag_epoch, error_count: 0, warn_count: 0, diag_digest: 0)
+        PublishDiagResult(
+            ok: false, err: hov_err_bad_index(), doc_id: doc_id, published_rev: prev_published_rev,
+            dag_epoch: dag_epoch, error_count: 0, warn_count: 0, diag_digest: 0,
+        )
     } else {
         local st = loop i {
             while i < diags_sev.len;
-            initial bad = false;
-            initial errs = 0;
-            initial warns = 0;
-            initial dig = 2166136261;
+            initial bad = false; initial errs = 0; initial warns = 0; initial dig = 2166136261;
             local sev = hov_get(diags_sev, i, 0);
             local ln = hov_get(diags_line, i, -1);
             local cd = hov_get(diags_code, i, 0);
@@ -372,16 +370,15 @@ lsp_publish_diagnostics_sync(
             dig' = (dig * 131 + sev * 17 + ln * 31 + cd * 7 + 13) mod 1000000007;
         };
         if st.bad {
-            PublishDiagResult(ok: false, err: hov_err_bad_index(), doc_id: doc_id, published_rev: prev_published_rev, dag_epoch: dag_epoch, error_count: 0, warn_count: 0, diag_digest: 0)
+            PublishDiagResult(
+                ok: false, err: hov_err_bad_index(), doc_id: doc_id,
+                published_rev: prev_published_rev, dag_epoch: dag_epoch,
+                error_count: 0, warn_count: 0, diag_digest: 0,
+            )
         } else {
             PublishDiagResult(
-                ok: true,
-                err: hov_ok(),
-                doc_id: doc_id,
-                published_rev: doc_rev,
-                dag_epoch: dag_epoch,
-                error_count: st.errs,
-                warn_count: st.warns,
+                ok: true, err: hov_ok(), doc_id: doc_id, published_rev: doc_rev,
+                dag_epoch: dag_epoch, error_count: st.errs, warn_count: st.warns,
                 diag_digest: st.dig,
             )
         }
@@ -391,82 +388,36 @@ lsp_publish_diagnostics_sync(
 hov_build_synthetic_index(n: int) -> SpanFactIndex = {
     local st = loop i {
         while i < n;
-        initial s: Vec(int) = [];
-        initial e: Vec(int) = [];
-        initial ln: Vec(int) = [];
-        initial cl: Vec(int) = [];
-        initial ty: Vec(int) = [];
-        initial hl: Vec(int) = [];
-        initial lo: Vec(int) = [];
-        initial hh: Vec(int) = [];
-        initial hi: Vec(int) = [];
-        initial un: Vec(int) = [];
-        initial fm: Vec(int) = [];
-        initial strt: Vec(int) = [];
-        initial fat: Vec(int) = [];
-        initial sym: Vec(int) = [];
-        s' = s.push(i * 10);
-        e' = e.push(i * 10 + 6);
-        ln' = ln.push(i div 4);
-        cl' = cl.push((i mod 4) * 10);
-        ty' = ty.push((i mod 9) + 1);
-        hl' = hl.push(1);
-        lo' = lo.push(0);
-        hh' = hh.push(1);
-        hi' = hi.push(100 + i);
-        un' = un.push(i mod 8);
-        fm' = fm.push((i mod 15) + 1);
-        strt' = strt.push((i mod 4) + 1);
-        fat' = fat.push(i mod 3);
-        sym' = sym.push(1000 + i);
+        initial s: Vec(int) = []; initial e: Vec(int) = []; initial ln: Vec(int) = [];
+        initial cl: Vec(int) = []; initial ty: Vec(int) = []; initial hl: Vec(int) = [];
+        initial lo: Vec(int) = []; initial hh: Vec(int) = []; initial hi: Vec(int) = [];
+        initial un: Vec(int) = []; initial fm: Vec(int) = []; initial strt: Vec(int) = [];
+        initial fat: Vec(int) = []; initial sym: Vec(int) = [];
+        s' = s.push(i * 10); e' = e.push(i * 10 + 6);
+        ln' = ln.push(i div 4); cl' = cl.push((i mod 4) * 10);
+        ty' = ty.push((i mod 9) + 1); hl' = hl.push(1); lo' = lo.push(0);
+        hh' = hh.push(1); hi' = hi.push(100 + i); un' = un.push(i mod 8);
+        fm' = fm.push((i mod 15) + 1); strt' = strt.push((i mod 4) + 1);
+        fat' = fat.push(i mod 3); sym' = sym.push(1000 + i);
     };
     SpanFactIndex(
-        file_id: 1,
-        start_off: st.s,
-        end_off: st.e,
-        line: st.ln,
-        col: st.cl,
-        ty_tag: st.ty,
-        has_lo: st.hl,
-        lo: st.lo,
-        has_hi: st.hh,
-        hi: st.hi,
-        unit_id: st.un,
-        facet_mask: st.fm,
-        stratum: st.strt,
-        fail_atom_mask: st.fat,
-        sym_id: st.sym,
+        file_id: 1, start_off: st.s, end_off: st.e, line: st.ln, col: st.cl, ty_tag: st.ty,
+        has_lo: st.hl, lo: st.lo, has_hi: st.hh, hi: st.hi, unit_id: st.un,
+        facet_mask: st.fm, stratum: st.strt, fail_atom_mask: st.fat, sym_id: st.sym,
     )
 };
 
 // --- 5. R9-00b Live-Evolution Hover Card & Inlay Telemetry Hooks (Standalone) ---
 hov_inlay_live_evolve() -> int = 5;
 
-hov_live_tier_name(tier: int) -> Utf8String =
-    if tier == 0 {
-        "InterpretedZir"
-    } else if tier == 1 {
-        "NativeCodePage"
-    } else if tier == 2 {
-        "Tombstoned"
-    } else {
-        "Unknown"
-    };
+hov_live_tier_name(tier: int) -> Utf8String = match tier {
+    0 -> "InterpretedZir", 1 -> "NativeCodePage", 2 -> "Tombstoned", _ -> "Unknown",
+};
 
-hov_live_recovery_name(rtier: int) -> Utf8String =
-    if rtier == 0 {
-        "Tier0ZeroRewind"
-    } else if rtier == 1 {
-        "Tier1Osr"
-    } else if rtier == 2 {
-        "Tier2RewindReplay"
-    } else if rtier == 3 {
-        "Tier3Defer"
-    } else if rtier == 4 {
-        "Tier3Checkpoint"
-    } else {
-        "Unknown"
-    };
+hov_live_recovery_name(rtier: int) -> Utf8String = match rtier {
+    0 -> "Tier0ZeroRewind", 1 -> "Tier1Osr", 2 -> "Tier2RewindReplay",
+    3 -> "Tier3Defer", 4 -> "Tier3Checkpoint", _ -> "Unknown",
+};
 
 local hov_digit(d: int) -> Utf8String = match d {
     0 -> "0", 1 -> "1", 2 -> "2", 3 -> "3", 4 -> "4",
@@ -474,13 +425,29 @@ local hov_digit(d: int) -> Utf8String = match d {
 };
 
 local hov_nat_str(n: int, acc: Utf8String) -> Utf8String =
-    if n < 10 { hov_digit(n) ++ acc } else { hov_nat_str(n div 10, hov_digit(n mod 10) ++ acc) };
+    if n == 0 {
+        if acc == "" { "0" } else { acc }
+    } else {
+        loop {
+            initial x = n; initial out = acc;
+            while x > 0;
+            out' = hov_digit(x mod 10) ++ out;
+            x' = x div 10;
+        }.out
+    };
 
 local hov_int_str(n: int) -> Utf8String =
-    if n < 0 { "-" ++ hov_nat_str(-n, "") } else { hov_nat_str(n, "") };
+    if n == -9223372036854775807 - 1 { "-9223372036854775808" }
+    else if n < 0 { "-" ++ hov_nat_str(-n, "") }
+    else { hov_nat_str(n, "") };
 
-hov_format_live_hover_card(tier: int, slot_ver: int, last_recovery_tier: int, reuse_bps: int) -> Utf8String =
-    if tier < 0 || tier > 2 || slot_ver <= 0 || last_recovery_tier < 0 || last_recovery_tier > 4 || reuse_bps < 0 || reuse_bps > 10000 {
+hov_format_live_hover_card(
+    tier: int, slot_ver: int, last_recovery_tier: int, reuse_bps: int,
+) -> Utf8String =
+    if tier < 0 || tier > 2 || slot_ver <= 0
+        || last_recovery_tier < 0 || last_recovery_tier > 4
+        || reuse_bps < 0 || reuse_bps > 10000
+    {
         "invalid"
     } else {
         "tier=" ++ hov_live_tier_name(tier)
@@ -490,8 +457,11 @@ hov_format_live_hover_card(tier: int, slot_ver: int, last_recovery_tier: int, re
     };
 
 hov_format_live_inlay_label(tier: int, slot_ver: int, last_recovery_tier: int) -> Utf8String =
-    if tier < 0 || tier > 2 || slot_ver <= 0 || last_recovery_tier < 0 || last_recovery_tier > 4 {
+    if tier < 0 || tier > 2 || slot_ver <= 0
+        || last_recovery_tier < 0 || last_recovery_tier > 4
+    {
         ""
     } else {
-        "[live:" ++ hov_live_tier_name(tier) ++ " v" ++ hov_int_str(slot_ver) ++ " T" ++ hov_int_str(last_recovery_tier) ++ "]"
+        "[live:" ++ hov_live_tier_name(tier) ++ " v" ++ hov_int_str(slot_ver)
+            ++ " T" ++ hov_int_str(last_recovery_tier) ++ "]"
     };

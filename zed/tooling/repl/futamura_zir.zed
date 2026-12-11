@@ -12,71 +12,42 @@ fzir_wx_rx_sealed() -> int = 1;
 fzir_wx_retired() -> int = 2;
 
 struct FzirModule {
-    ops: Vec(int),
-    arg_a: Vec(int),
-    arg_b: Vec(int),
-    param_count: int,
-    ret_ty: int,
-    sig_hash: int,
-    alpha_hash: int,
-    required_caps: int,
-    taint_level: int,
-    reads_secret: bool,
-    cryptosafe: bool,
-    rc_allocs: int,
-    rc_dups: int,
-    rc_drops: int,
-    rc_live_out: int,
-    node_ranks: Vec(int),
-    rank_from: Vec(int),
-    rank_to: Vec(int),
+    ops: Vec(int), arg_a: Vec(int), arg_b: Vec(int), param_count: int, ret_ty: int,
+    sig_hash: int, alpha_hash: int, required_caps: int, taint_level: int,
+    reads_secret: bool, cryptosafe: bool, rc_allocs: int, rc_dups: int, rc_drops: int,
+    rc_live_out: int, node_ranks: Vec(int), rank_from: Vec(int), rank_to: Vec(int),
     verified: bool,
 }
 
 struct FzirWxPage {
-    page_id: int,
-    slot_id: int,
-    version: int,
-    epoch: int,
-    state: int,
-    alpha_hash: int,
-    sig_hash: int,
-    required_caps: int,
-    param_count: int,
-    ret_ty: int,
-    code_ops: Vec(int),
-    code_a: Vec(int),
-    code_b: Vec(int),
-    code_checksum: int,
+    page_id: int, slot_id: int, version: int, epoch: int, state: int,
+    alpha_hash: int, sig_hash: int, required_caps: int, param_count: int, ret_ty: int,
+    code_ops: Vec(int), code_a: Vec(int), code_b: Vec(int), code_checksum: int,
 }
 
 struct FzirEvalOut {
-    val: int,
-    val_hi: int,
-    ty_tag: int,
-    exec_mode: int,
-    live_objects: int,
-    steps: int,
+    val: int, val_hi: int, ty_tag: int, exec_mode: int, live_objects: int, steps: int,
 }
 
 struct FzirParityVerdict {
-    agreed: bool,
-    val: int,
-    val_hi: int,
-    ty_tag: int,
-    alpha_hash: int,
-    sig_hash: int,
-    live_objects: int,
+    agreed: bool, val: int, val_hi: int, ty_tag: int,
+    alpha_hash: int, sig_hash: int, live_objects: int,
 }
 
 // --- Helpers ---
 
 local fz_get(v: Vec(int), i: int, fb: int) -> int = v[i] else #outOfBounds -> fb;
 local fz_set(v: Vec(int), i: int, val: int) -> Vec(int) = v.set(i, val) else #outOfBounds -> v;
-local fz_bump(u: Vec(int), idx: int) -> Vec(int) = if idx < 0 { u } else { fz_set(u, idx, fz_get(u, idx, 0) + 1) };
+local fz_bump(u: Vec(int), idx: int) -> Vec(int) =
+    if idx < 0 { u } else { fz_set(u, idx, fz_get(u, idx, 0) + 1) };
+
+local fz_norm_p(v: int) -> int = {
+    local r = v mod 2147483647;
+    if r < 0 { r + 2147483647 } else { r }
+};
 
 local fz_mix(h: int, x: int) -> int =
-    (h * 1315423911 + x * 2654435761 + 29) mod 2147483647;
+    fz_norm_p(fz_norm_p(h) * 1315423911 + fz_norm_p(x) * 2654435761 + 29);
 
 fzir_cap_subset(req: int, granted: int) -> bool =
     req >= 0 && req <= 1023 && granted >= 0 && granted <= 1023 && bitAnd(req, granted) == req;
@@ -87,7 +58,8 @@ local fz_hash_body(inp: FzHashIn) -> int =
     loop i {
         while i < inp.ops.len;
         initial h = fz_mix(fz_mix(2166136261, inp.pc), inp.rty);
-        h' = fz_mix(fz_mix(fz_mix(h, fz_get(inp.ops, i, 0)), fz_get(inp.aa, i, 0)), fz_get(inp.ab, i, 0));
+        local h1 = fz_mix(h, fz_get(inp.ops, i, 0));
+        h' = fz_mix(fz_mix(h1, fz_get(inp.aa, i, 0)), fz_get(inp.ab, i, 0));
     }.h;
 
 local fz_hash_tape(ops: Vec(int), aa: Vec(int), ab: Vec(int), pc: int, rty: int) -> int =
@@ -124,13 +96,16 @@ local fz_step_ok(m: FzirModule, tys: Vec(int), i: int, op: int, a: int, b: int) 
     local ta = fz_get(tys, a, 0);
     if op == 0 || op == 10 { true }
     else if op == 1 { a >= 0 && a < m.param_count }
-    else if op >= 2 && op <= 8 { a_ok && b >= 0 && b < i && ta == 1 && fz_get(tys, b, 0) == 1 && fz_get(m.node_ranks, b, 0) < ri }
-    else if op == 9 {
+    else if op >= 2 && op <= 8 {
+        a_ok && b >= 0 && b < i && ta == 1 && fz_get(tys, b, 0) == 1
+            && fz_get(m.node_ranks, b, 0) < ri
+    } else if op == 9 {
         local ti = if b >= 0 { b div 4096 } else { -1 };
         local fi = if b >= 0 { b mod 4096 } else { -1 };
         local tti = fz_get(tys, ti, 0);
         a_ok && b >= 0 && ti >= 0 && ti < i && fi >= 0 && fi < i && ta == 2 && tti != 0
-            && tti == fz_get(tys, fi, 0) && fz_get(m.node_ranks, ti, 0) < ri && fz_get(m.node_ranks, fi, 0) < ri
+            && tti == fz_get(tys, fi, 0) && fz_get(m.node_ranks, ti, 0) < ri
+            && fz_get(m.node_ranks, fi, 0) < ri
     }
     else if op == 11 { a_ok && ta == 5 }
     else if op == 12 { a_ok && ta == m.ret_ty }
@@ -146,7 +121,8 @@ local fz_out_ty(op: int, tti: int, rty: int) -> int =
     else { 0 };
 
 local fz_edge_cnt(op: int) -> int =
-    if op >= 2 && op <= 8 { 2 } else if op == 9 { 3 } else if op == 11 || op == 12 { 1 } else { 0 };
+    if op >= 2 && op <= 8 { 2 } else if op == 9 { 3 }
+    else if op == 11 || op == 12 { 1 } else { 0 };
 
 local fz_bump_op(u: Vec(int), op: int, a: int, b: int, ti: int, fi: int) -> Vec(int) = {
     local u1 = if (op >= 2 && op <= 9) || op == 11 || op == 12 { fz_bump(u, a) } else { u };
@@ -156,15 +132,18 @@ local fz_bump_op(u: Vec(int), op: int, a: int, b: int, ti: int, fi: int) -> Vec(
 };
 
 local fz_count_dups(u: Vec(int)) -> int =
-    loop i { while i < u.len; initial d = 0; local c = fz_get(u, i, 0); d' = d + if c > 1 { c - 1 } else { 0 }; }.d;
+    loop i {
+        while i < u.len; initial d = 0;
+        local c = fz_get(u, i, 0); d' = d + if c > 1 { c - 1 } else { 0 };
+    }.d;
 
 local fz_verify_ssa_and_ranks(m: FzirModule) -> FzVerifyScan = {
     local empty: Vec(int) = [];
     local st = loop i {
         while i < m.ops.len;
-        initial ok = true; initial has_vt = false; initial edges = 0; initial tys = empty; initial u = empty;
-        local op = fz_get(m.ops, i, -1);
-        local a = fz_get(m.arg_a, i, -1);
+        initial ok = true; initial has_vt = false; initial edges = 0;
+        initial tys = empty; initial u = empty;
+        local op = fz_get(m.ops, i, -1); local a = fz_get(m.arg_a, i, -1);
         local b = fz_get(m.arg_b, i, -1);
         local ti = if op == 9 && b >= 0 { b div 4096 } else { -1 };
         local fi = if op == 9 && b >= 0 { b mod 4096 } else { -1 };
@@ -174,7 +153,9 @@ local fz_verify_ssa_and_ranks(m: FzirModule) -> FzVerifyScan = {
         tys' = tys.push(fz_out_ty(op, fz_get(tys, ti, 0), m.ret_ty));
         u' = fz_bump_op(u.push(0), op, a, b, ti, fi);
     };
-    FzVerifyScan(ok: st.ok, has_vt: st.has_vt, ssa_edges: st.edges, derived_dups: fz_count_dups(st.u))
+    FzVerifyScan(
+        ok: st.ok, has_vt: st.has_vt, ssa_edges: st.edges, derived_dups: fz_count_dups(st.u),
+    )
 };
 
 local fz_check_rank_edges(m: FzirModule) -> bool =
@@ -201,10 +182,12 @@ local fz_verify_body(m: FzirModule) -> bool | #invalidZir | #capDenied {
         || m.rc_allocs != n || m.rc_dups < 0 || m.rc_drops < 0 || m.rc_live_out != 1;
     if tl < 0 || tl > 2 { #invalidZir }
     else if (tl == 1 && (m.reads_secret || m.cryptosafe)) { #capDenied }
-    else if dims_bad || m.alpha_hash != fz_hash_tape(m.ops, m.arg_a, m.arg_b, m.param_count, rty) { #invalidZir }
-    else {
+    else if dims_bad || m.alpha_hash != fz_hash_tape(m.ops, m.arg_a, m.arg_b, m.param_count, rty) {
+        #invalidZir
+    } else {
         local chk = fz_verify_ssa_and_ranks(m);
-        local ok_all = chk.ok && m.rc_dups == chk.derived_dups && m.rc_drops == n + chk.derived_dups - 1
+        local ok_all = chk.ok && m.rc_dups == chk.derived_dups
+            && m.rc_drops == n + chk.derived_dups - 1
             && fz_get(m.ops, n - 1, -1) == 12 && rf >= chk.ssa_edges && fz_check_rank_edges(m);
         if m.cryptosafe && m.reads_secret && chk.has_vt { #capDenied }
         else if !ok_all { #invalidZir }
@@ -277,15 +260,17 @@ local fz_eval_ops(inp: FzEvalIn) -> FzirEvalOut | #divByZero | #invalidZir {
     };
     if st.bad_op { #invalidZir }
     else if st.r_tr != 0 { #divByZero }
-    else { FzirEvalOut(val: st.r_lo, val_hi: st.r_hi, ty_tag: inp.ret_ty, exec_mode: inp.mode_tag, live_objects: 0, steps: ops.len) }
+    else {
+        FzirEvalOut(
+            val: st.r_lo, val_hi: st.r_hi, ty_tag: inp.ret_ty,
+            exec_mode: inp.mode_tag, live_objects: 0, steps: ops.len,
+        )
+    }
 }
 
-/// Verifies `m` under `EvalCap` and directly interprets ZIR opcodes `0..=12` with lazy trap tracking.
+/// Verifies `m` under `EvalCap` and directly interprets ZIR opcodes `0..=12`.
 fzir_eval_zir(
-    m: FzirModule,
-    arg0: int,
-    granted_caps: int,
-    mode_tag: int,
+    m: FzirModule, arg0: int, granted_caps: int, mode_tag: int,
 ) -> FzirEvalOut | #invalidZir | #capDenied | #divByZero {
     if !fzir_cap_subset(fzir_cap_eval(), granted_caps) {
         #capDenied
@@ -293,7 +278,10 @@ fzir_eval_zir(
         match fzir_verify_module(m, granted_caps) {
             #invalidZir -> #invalidZir,
             #capDenied -> #capDenied,
-            _ -> fz_eval_ops(FzEvalIn(ops: m.ops, aa: m.arg_a, ab: m.arg_b, ret_ty: m.ret_ty, arg0: arg0, op_bias: 0, mode_tag: mode_tag)),
+            _ -> fz_eval_ops(FzEvalIn(
+                ops: m.ops, aa: m.arg_a, ab: m.arg_b, ret_ty: m.ret_ty,
+                arg0: arg0, op_bias: 0, mode_tag: mode_tag,
+            )),
         }
     }
 }
@@ -370,7 +358,10 @@ fzir_exec_wx_page(
         if page.code_checksum != expect {
             #invalidZir
         } else {
-            fz_eval_ops(FzEvalIn(ops: page.code_ops, aa: page.code_a, ab: page.code_b, ret_ty: page.ret_ty, arg0: arg0, op_bias: 100, mode_tag: mode_tag))
+            fz_eval_ops(FzEvalIn(
+                ops: page.code_ops, aa: page.code_a, ab: page.code_b, ret_ty: page.ret_ty,
+                arg0: arg0, op_bias: 100, mode_tag: mode_tag,
+            ))
         }
     }
 }
@@ -396,9 +387,11 @@ fzir_check_four_mode_parity(
                         p4 -> match fzir_exec_wx_page(p4, arg0, granted_caps, 4) {
                             #invalidZir -> #invalidZir, #capDenied -> #capDenied, #divByZero -> #divByZero,
                             o4 -> {
-                                local eq = o1.val == o2.val && o1.val_hi == o2.val_hi && o1.ty_tag == o2.ty_tag
-                                    && o1.val == o3.val && o1.val_hi == o3.val_hi && o1.ty_tag == o3.ty_tag
-                                    && o1.val == o4.val && o1.val_hi == o4.val_hi && o1.ty_tag == o4.ty_tag;
+                                local eq = o1.val == o2.val && o1.val_hi == o2.val_hi
+                                    && o1.ty_tag == o2.ty_tag && o1.val == o3.val
+                                    && o1.val_hi == o3.val_hi && o1.ty_tag == o3.ty_tag
+                                    && o1.val == o4.val && o1.val_hi == o4.val_hi
+                                    && o1.ty_tag == o4.ty_tag;
                                 if eq {
                                     FzirParityVerdict(
                                         agreed: true, val: o1.val, val_hi: o1.val_hi, ty_tag: o1.ty_tag,
@@ -427,18 +420,22 @@ local fz_probe_step(keys: Vec(int), vals: Vec(int), mask: int, key: int, idx: in
         else { fz_probe_step(keys, vals, mask, key, bitAnd(idx + 1, mask), step + 1) }
     };
 
-/// Zero-alloc O(1) linear-probe lookup for `slot_key` in a power-of-2 table (`-1` miss, `-2` bad/full).
+/// Zero-alloc O(1) linear-probe lookup (`-1` miss, `-2` invalid geometry/full).
 fzir_lookup_slot_o1(keys: Vec(int), vals: Vec(int), mask: int, slot_key: int) -> int =
-    if mask <= 0 || bitAnd(mask + 1, mask) != 0 || slot_key < 0 || keys.len != mask + 1 || vals.len != mask + 1 { -2 }
-    else {
-        local idx = bitAnd(bitXor(bitAnd(slot_key, 268435455), 16777213) * 1000003 + 14695981, mask);
+    if mask <= 0 || bitAnd(mask + 1, mask) != 0 || slot_key < 0
+        || keys.len != mask + 1 || vals.len != mask + 1
+    { -2 } else {
+        local h0 = bitXor(bitAnd(slot_key, 268435455), 16777213);
+        local idx = bitAnd(h0 * 1000003 + 14695981, mask);
         fz_probe_step(keys, vals, mask, slot_key, idx, 0)
     };
 
 fzir_lookup_alpha_o1(keys: Vec(int), vals: Vec(int), mask: int, alpha_key: int) -> int =
-    if mask <= 0 || bitAnd(mask + 1, mask) != 0 || alpha_key < 0 || keys.len != mask + 1 || vals.len != mask + 1 { -2 }
-    else {
-        local idx = bitAnd(bitXor(bitAnd(alpha_key, 268435455), 33554393) * 1000003 + 21990232, mask);
+    if mask <= 0 || bitAnd(mask + 1, mask) != 0 || alpha_key < 0
+        || keys.len != mask + 1 || vals.len != mask + 1
+    { -2 } else {
+        local h0 = bitXor(bitAnd(alpha_key, 268435455), 33554393);
+        local idx = bitAnd(h0 * 1000003 + 21990232, mask);
         fz_probe_step(keys, vals, mask, alpha_key, idx, 0)
     };
 
@@ -446,12 +443,13 @@ local fz_bench_lookup_loop(
     sk: Vec(int), sv: Vec(int), hk: Vec(int), hv: Vec(int),
     mask: int, q_slot: int, q_hash: int, rem: int, acc: int,
 ) -> int =
-    if rem <= 0 { acc }
-    else {
+    if rem <= 0 { acc } else {
         local a = fzir_lookup_slot_o1(sk, sv, mask, q_slot);
         local b = fzir_lookup_alpha_o1(hk, hv, mask, q_hash);
-        if a < 0 || b < 0 { -1 }
-        else { fz_bench_lookup_loop(sk, sv, hk, hv, mask, q_slot, q_hash, rem - 1, ((acc + a + b) mod 1000000007) + 1) }
+        if a < 0 || b < 0 { -1 } else {
+            local nxt = ((acc + a + b) mod 1000000007) + 1;
+            fz_bench_lookup_loop(sk, sv, hk, hv, mask, q_slot, q_hash, rem - 1, nxt)
+        }
     };
 
 fzir_bench_lookup_o1(

@@ -64,11 +64,11 @@ cover_synthesize_witness(lo: int, hi: int, excl: int, has_excl: bool) -> int | #
         };
         if !has_excl || c0 != excl {
             c0
-        } else if c0 >= 0 && c0 + 1 <= hi {
+        } else if c0 >= 0 && c0 < hi {
             c0 + 1
-        } else if c0 - 1 >= lo {
+        } else if c0 > lo {
             c0 - 1
-        } else if c0 + 1 <= hi {
+        } else if c0 < hi {
             c0 + 1
         } else {
             #unsat
@@ -121,7 +121,9 @@ cover_aggregate(
             local is_rg = match s.kind { #region -> true, _ -> false };
             local is_ln = match s.kind { #line -> true, _ -> false };
             local is_fe = match s.kind { #failureExit -> true, _ -> false };
-            local got_wit = is_uncov && match cover_synthesize_witness(s.witness_lo, s.witness_hi, s.witness_excl, s.has_excl) {
+            local got_wit = is_uncov && match cover_synthesize_witness(
+                s.witness_lo, s.witness_hi, s.witness_excl, s.has_excl,
+            ) {
                 #unsat -> false,
                 _ -> true,
             };

@@ -107,7 +107,11 @@ re_validate_graph(g: ReUnitGraph) -> int = {
             local lim = if ok_dst { re_get(g.pred_off, dst + 1, -1) } else { -1 };
             local ok_tr = ok_dst && cur >= 0 && cur < lim && re_get(g.pred_src, cur, -1) == u;
             pcur' = if ok_tr { re_set(pcur, dst, cur + 1) } else { pcur };
-            err' = if v_err != re_ok() { v_err } else if has_edge && !ok_tr { re_err_cyclic_dag() } else { re_ok() };
+            err' = if v_err != re_ok() {
+                v_err
+            } else if has_edge && !ok_tr {
+                re_err_cyclic_dag()
+            } else { re_ok() };
             prev' = if has_edge { dst } else { u + 1 };
             e' = if has_edge { e + 1 } else { e };
             u' = if has_edge { u } else { u + 1 };
@@ -145,32 +149,29 @@ local re_apply_edit_to_graph(g: ReUnitGraph, req: ReEditRequest) -> ReUnitGraph 
     );
 
 /// Returns a `0/1` reachability mask of all downstream units reachable from `seed_unit` via BFS.
-re_compute_dirty_cone(g: ReUnitGraph, seed_unit: int) -> [int] = {
-    local dirty0 = re_set(re_fill(g.unit_count, 0), seed_unit, 1);
-    loop {
-        initial head = 0;
-        initial q = [seed_unit];
-        initial dirty = dirty0;
-        while head < q.len;
-        local u = re_get(q, head, 0);
-        local s0 = re_get(g.succ_off, u, 0);
-        local s1 = re_get(g.succ_off, u + 1, 0);
-        local step = loop {
-            initial e = s0;
-            initial q_cur = q;
-            initial d_cur = dirty;
-            while e < s1;
-            local dst = re_get(g.succ_dst, e, 0);
-            local seen = re_get(d_cur, dst, 1);
-            q_cur' = if seen == 0 { q_cur.push(dst) } else { q_cur };
-            d_cur' = if seen == 0 { re_set(d_cur, dst, 1) } else { d_cur };
-            e' = e + 1;
-        };
-        q' = step.q_cur;
-        dirty' = step.d_cur;
-        head' = head + 1;
-    }.dirty
-};
+re_compute_dirty_cone(g: ReUnitGraph, seed_unit: int) -> [int] =
+    if seed_unit < 0 || seed_unit >= g.unit_count {
+        re_fill(g.unit_count, 0)
+    } else {
+        local dirty0 = re_set(re_fill(g.unit_count, 0), seed_unit, 1);
+        loop {
+            initial head = 0; initial q = [seed_unit]; initial dirty = dirty0;
+            while head < q.len;
+            local u = re_get(q, head, 0);
+            local s0 = re_get(g.succ_off, u, 0);
+            local s1 = re_get(g.succ_off, u + 1, 0);
+            local step = loop {
+                initial e = s0; initial q_cur = q; initial d_cur = dirty;
+                while e < s1;
+                local dst = re_get(g.succ_dst, e, 0);
+                local seen = re_get(d_cur, dst, 1);
+                q_cur' = if seen == 0 { q_cur.push(dst) } else { q_cur };
+                d_cur' = if seen == 0 { re_set(d_cur, dst, 1) } else { d_cur };
+                e' = e + 1;
+            };
+            q' = step.q_cur; dirty' = step.d_cur; head' = head + 1;
+        }.dirty
+    };
 
 local re_empty_session(err: int) -> ReSession = {
     local empty: [int] = [];
@@ -249,7 +250,10 @@ re_run_fresh_with_edit(g: ReUnitGraph, ports: [int], init_carry: int, req: ReEdi
         re_empty_session(v)
     } else if !req.edit_is_deterministic {
         re_empty_session(re_err_nondet_edit())
-    } else if req.edit_tick < 0 || req.edit_tick >= ports.len || req.edit_unit < 0 || req.edit_unit >= g.unit_count || req.new_op < 0 || req.new_op > 3 {
+    } else if req.edit_tick < 0 || req.edit_tick >= ports.len
+        || req.edit_unit < 0 || req.edit_unit >= g.unit_count
+        || req.new_op < 0 || req.new_op > 3
+    {
         re_empty_session(re_err_invalid_tick())
     } else {
         re_run_fresh_core(g, re_apply_edit_to_graph(g, req), ports, init_carry, req.edit_tick)
@@ -312,10 +316,11 @@ local re_step_tick_dirty(
         local needs_eval = u == req.edit_unit || pchk.any_c || (op_u == re_op_carry() && carry_changed);
         local in_cone = re_get(cone, u, 0) == 1;
         local nv = if needs_eval {
-            re_eval_unit(op_u, re_get(g_new.param_a, u, 1), re_get(g_new.param_b, u, 0), pchk.s, p_in, carry)
-        } else {
-            old_uv
-        };
+            re_eval_unit(
+                op_u, re_get(g_new.param_a, u, 1), re_get(g_new.param_b, u, 0),
+                pchk.s, p_in, carry,
+            )
+        } else { old_uv };
         local same = nv == old_uv;
         vals' = vals.push(nv);
         chg' = chg.push(if needs_eval && !same { 1 } else { 0 });
@@ -323,7 +328,9 @@ local re_step_tick_dirty(
         dig' = re_mix(dig, nv + u * 31);
         ru' = if !needs_eval { ru + 1 } else { ru };
         rc' = if needs_eval { rc + 1 } else { rc };
-        ec' = if (!needs_eval && in_cone && u != req.edit_unit) || (needs_eval && same) { ec + 1 } else { ec };
+        ec' = if (!needs_eval && in_cone && u != req.edit_unit) || (needs_eval && same) {
+            ec + 1
+        } else { ec };
         u' = u + 1;
     };
     local next_c = re_get(ustep.vals, g_new.carry_unit, 0);
@@ -337,7 +344,8 @@ local re_step_tick_dirty(
 local re_fail_outcome(err: int) -> ReReplayOutcome =
     ReReplayOutcome(
         ok: false, err: err, session: re_empty_session(err),
-        reused_checkpoints: 0, reused_unit_evals: 0, recomputed_unit_evals: 0, early_cutoffs: 0, dirty_cone_size: 0,
+        reused_checkpoints: 0, reused_unit_evals: 0, recomputed_unit_evals: 0,
+        early_cutoffs: 0, dirty_cone_size: 0,
     );
 
 /// Replays a live edit from `req.edit_tick`, reusing pre-edit checkpoints and skipping unchanged units

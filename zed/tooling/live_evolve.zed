@@ -1,33 +1,20 @@
 // Unified Live-Evolution verification coordinator (`zed/tooling/live_evolve.zed`, `PortCaps = []`).
 // Composes `repl/futamura_zir`, `live_evolve/recovery`, `lsp_core/live_evolve*`, and `repl/futamura*`.
 // Coordinates 3-checkpoint live evolution, dynamic add/remove, adaptive JIT promotion, QSBR epochs,
-// Perceus conservation, 4-tier stack recovery, security checks, JSON reporting, and PMU scaling drivers.
+// Perceus conservation, 4-tier stack recovery, and security checks.
 
 lev_cap_eval() -> int = 256;
 lev_cap_live_patch() -> int = 512;
 lev_cap_sandbox_replay() -> int = 1024;
 lev_cap_secret() -> int = 2048;
-lev_cp_none() -> int = 0;
-lev_cp_alpha_cutoff() -> int = 1;
-lev_cp_body_cutoff() -> int = 2;
-lev_cp_iface_cone() -> int = 3;
-lev_cp_add_fn() -> int = 4;
-lev_cp_remove_fn() -> int = 5;
-lev_tier_interp() -> int = 0;
-lev_tier_native() -> int = 1;
-lev_tier_tombstoned() -> int = 2;
-lev_rec_tier0() -> int = 0;
-lev_rec_tier1_osr() -> int = 1;
-lev_rec_tier2_rewind() -> int = 2;
-lev_rec_tier3_defer() -> int = 3;
-lev_rec_tier3_checkpoint() -> int = 4;
-lev_ok() -> int = 0;
-lev_err_cap_denied() -> int = -32041;
-lev_err_invalid_zir() -> int = -32042;
-lev_err_fn_removed() -> int = -32043;
-lev_err_invalid_params() -> int = -32044;
-lev_err_bad_snapshot() -> int = -32045;
-lev_err_envelope() -> int = -32046;
+lev_cp_none() -> int = 0; lev_cp_alpha_cutoff() -> int = 1; lev_cp_body_cutoff() -> int = 2;
+lev_cp_iface_cone() -> int = 3; lev_cp_add_fn() -> int = 4; lev_cp_remove_fn() -> int = 5;
+lev_tier_interp() -> int = 0; lev_tier_native() -> int = 1; lev_tier_tombstoned() -> int = 2;
+lev_rec_tier0() -> int = 0; lev_rec_tier1_osr() -> int = 1; lev_rec_tier2_rewind() -> int = 2;
+lev_rec_tier3_defer() -> int = 3; lev_rec_tier3_checkpoint() -> int = 4;
+lev_ok() -> int = 0; lev_err_cap_denied() -> int = -32041; lev_err_invalid_zir() -> int = -32042;
+lev_err_fn_removed() -> int = -32043; lev_err_invalid_params() -> int = -32044;
+lev_err_bad_snapshot() -> int = -32045; lev_err_envelope() -> int = -32046;
 lev_env_magic() -> int = 1514492236;
 
 struct LevCoord {
@@ -39,13 +26,15 @@ struct LevCoord {
     root_off: [int], root_ids: [int],
     cap_mask: int, live_epoch: int, pinned_epoch_refs: int, min_pinned_epoch: int,
     retired_code_pages: int, reclaimed_code_pages: int, retired_epochs: [int],
-    tombstoned_count: int, active_root_count: int, live_objects_total: int, live_handles_total: int,
-    waves_completed: int, alpha_cutoffs: int, body_cutoffs: int, iface_cones: int, promotions: int, idemp_promotions: int,
+    tombstoned_count: int, active_root_count: int, live_objects_total: int,
+    live_handles_total: int, waves_completed: int, alpha_cutoffs: int,
+    body_cutoffs: int, iface_cones: int, promotions: int, idemp_promotions: int,
 }
 struct LevPatchReq {
     slot_id: int, new_alpha: int, new_sig: int, new_mul: int, new_add: int, req_caps: int,
     zir: FzirModule, uses_secret: bool, is_untrusted: bool,
-    writes_ext: bool, force_native: bool, dirty_roots: [int], new_root_hash: int, capture_changed: bool,
+    writes_ext: bool, force_native: bool, dirty_roots: [int],
+    new_root_hash: int, capture_changed: bool,
 }
 struct LevStackSnap {
     depth: int, sandbox_mode: bool, wave_checkpoint_depth: int, frame_slot: [int],
@@ -57,7 +46,8 @@ struct LevStackSnap {
 struct LevStackOut {
     ok: bool, err_code: int, recovery_tier: int, overlap_k_star: int, frames_unwound: int,
     frames_osr_migrated: int, rcs_dropped: int, handles_released: int, txns_rolled_back: int,
-    restored_port_cursor: int, idempotent_tier2_promotions: int, deferred_epochs: int, duplicated_external_writes: int, leaked_objects: int,
+    restored_port_cursor: int, idempotent_tier2_promotions: int, deferred_epochs: int,
+    duplicated_external_writes: int, leaked_objects: int,
 }
 struct LevConeOut { ver: [int], dep: [int], cep: [int], ret: [int], q: [int], cnt: int }
 struct LevRecAcc {
@@ -73,214 +63,244 @@ struct LevReconcileOut {
 }
 struct LevPatchOut {
     ok: bool, err_code: int, coord: LevCoord, checkpoint: int, slot_version: int, tier: int,
-    recompiled_count: int, callers_recompiled: int, recovery_tier: int, idempotent_tier2_promotions: int,
-    values_reused_o1: int, values_early_cutoff: int, values_dropped: int, handles_patched: int,
-    handles_released: int, retired_code_pages: int, duplicated_external_writes: int,
+    recompiled_count: int, callers_recompiled: int, recovery_tier: int,
+    idempotent_tier2_promotions: int, values_reused_o1: int, values_early_cutoff: int,
+    values_dropped: int, handles_patched: int, handles_released: int,
+    retired_code_pages: int, duplicated_external_writes: int,
 }
-struct LevInvokeOut { ok: bool, err_code: int, coord: LevCoord, value: int, tier: int, promoted: bool, live_objects: int }
+struct LevInvokeOut {
+    ok: bool, err_code: int, coord: LevCoord, value: int,
+    tier: int, promoted: bool, live_objects: int,
+}
 
 // --- Primitive Helpers, Hashing, Security & Conservation ---
-local lev_get(v: [int], i: int, fb: int) -> int = if i < 0 || i >= v.len { fb } else { v[i] else #outOfBounds -> fb };
-local lev_set(v: [int], i: int, val: int) -> [int] = if i < 0 || i >= v.len { v } else { v.set(i, val) else #outOfBounds -> v };
+local lev_get(v: [int], i: int, fb: int) -> int =
+    if i < 0 || i >= v.len { fb } else { v[i] else #outOfBounds -> fb };
+local lev_set(v: [int], i: int, val: int) -> [int] =
+    if i < 0 || i >= v.len { v } else { v.set(i, val) else #outOfBounds -> v };
 local lev_mix(h: int, x: int) -> int = {
     local raw = (h * 1315423911 + x * 2654435761 + 41) mod 2147483647;
     if raw < 0 { raw + 2147483647 } else { raw }
 };
-lev_cap_subset(req: int, granted: int) -> bool = req >= 0 && granted >= 0 && req <= 4095 && granted <= 4095 && bitAnd(req, granted) == req;
-lev_expected_env_digest(flags: int, alpha: int, sig: int, payload_len: int) -> int = lev_mix(lev_mix(lev_mix(flags + 101, alpha), sig), payload_len + 17);
-lev_verify_envelope(magic: int, ver: int, flags: int, reserved: int, alpha: int, sig: int, payload_len: int, digest: int) -> int =
-    if magic != lev_env_magic() || ver != 1 || reserved != 0 || flags < 0 || flags > 3 || payload_len <= 0 || digest != lev_expected_env_digest(flags, alpha, sig, payload_len) { lev_err_envelope() } else { lev_ok() };
+lev_cap_subset(req: int, granted: int) -> bool =
+    req >= 0 && granted >= 0 && req <= 4095 && granted <= 4095 && bitAnd(req, granted) == req;
+lev_expected_env_digest(flags: int, alpha: int, sig: int, payload_len: int) -> int =
+    lev_mix(lev_mix(lev_mix(flags + 101, alpha), sig), payload_len + 17);
+lev_verify_envelope(
+    magic: int, ver: int, flags: int, reserved: int,
+    alpha: int, sig: int, payload_len: int, digest: int,
+) -> int =
+    if magic != lev_env_magic() || ver != 1 || reserved != 0 || flags < 0 || flags > 3
+        || payload_len <= 0 || digest != lev_expected_env_digest(flags, alpha, sig, payload_len)
+    { lev_err_envelope() } else { lev_ok() };
 
-/// Verifies ZIR validity, capability subset containment, secret-taint isolation, and untrusted-write ban.
-lev_check_security(cap_mask: int, req_caps: int, mul: int, add: int, zir: FzirModule, uses_secret: bool, is_untrusted: bool, writes_ext: bool) -> int =
+/// Verifies ZIR validity, capability containment, secret-taint isolation, and untrusted-write ban.
+lev_check_security(
+    cap_mask: int, req_caps: int, mul: int, add: int, zir: FzirModule,
+    uses_secret: bool, is_untrusted: bool, writes_ext: bool,
+) -> int =
     if cap_mask < 0 || cap_mask > 4095 { lev_err_cap_denied() } else {
         match fzir_verify_module(zir, bitAnd(cap_mask, fzir_cap_max())) {
             #invalidZir -> lev_err_invalid_zir(),
             #capDenied -> lev_err_cap_denied(),
-            _ -> if zir.alpha_hash != fzir_build_affine_fn(mul, add, zir.required_caps).alpha_hash { lev_err_invalid_zir() }
-                else if !lev_cap_subset(req_caps, cap_mask) || !lev_cap_subset(zir.required_caps, req_caps)
-                    || ((uses_secret || zir.reads_secret) && (is_untrusted || !lev_cap_subset(lev_cap_secret(), cap_mask)))
-                    || (is_untrusted && writes_ext) { lev_err_cap_denied() } else { lev_ok() },
+            _ -> if zir.alpha_hash != fzir_build_affine_fn(mul, add, zir.required_caps).alpha_hash {
+                lev_err_invalid_zir()
+            } else if !lev_cap_subset(req_caps, cap_mask)
+                || !lev_cap_subset(zir.required_caps, req_caps)
+                || ((uses_secret || zir.reads_secret)
+                    && (is_untrusted || !lev_cap_subset(lev_cap_secret(), cap_mask)))
+                || (is_untrusted && writes_ext)
+            { lev_err_cap_denied() } else { lev_ok() },
         }
     };
 
 lev_validate_coord(c: LevCoord) -> bool = {
     local n = c.slot_count; local r = c.root_count;
     n >= 0 && r >= 0 && c.live_epoch >= 1 && c.pinned_epoch_refs >= 0 && c.retired_code_pages >= 0
-        && c.retired_epochs.len == c.retired_code_pages && c.tombstoned_count >= 0 && c.tombstoned_count <= n
-        && c.active_root_count >= 0 && c.active_root_count <= r && c.live_objects_total >= 0 && c.live_handles_total >= 0
-        && c.cap_mask >= 0 && c.cap_mask <= 4095 && c.slot_ver.len == n && c.slot_sig.len == n && c.slot_alpha.len == n
-        && c.slot_tier.len == n && c.slot_calls.len == n && c.slot_threshold.len == n && c.slot_code_epoch.len == n
-        && c.slot_dirty_epoch.len == n && c.slot_tombstoned.len == n && c.slot_mul.len == n && c.slot_add.len == n
-        && c.caller_off.len == n + 1 && lev_get(c.caller_off, 0, -1) == 0 && lev_get(c.caller_off, n, -1) == c.caller_ids.len
-        && c.root_off.len == n + 1 && lev_get(c.root_off, 0, -1) == 0 && lev_get(c.root_off, n, -1) == c.root_ids.len
-        && c.root_kind.len == r && c.root_slot.len == r && c.root_rc.len == r
-        && c.root_active.len == r && c.root_hash.len == r && c.root_sig.len == r && c.root_diffable.len == r && c.root_epoch.len == r
+        && c.retired_epochs.len == c.retired_code_pages && c.tombstoned_count >= 0
+        && c.tombstoned_count <= n && c.active_root_count >= 0 && c.active_root_count <= r
+        && c.live_objects_total >= 0 && c.live_handles_total >= 0
+        && c.cap_mask >= 0 && c.cap_mask <= 4095 && c.slot_ver.len == n && c.slot_sig.len == n
+        && c.slot_alpha.len == n && c.slot_tier.len == n && c.slot_calls.len == n
+        && c.slot_threshold.len == n && c.slot_code_epoch.len == n
+        && c.slot_dirty_epoch.len == n && c.slot_tombstoned.len == n && c.slot_mul.len == n
+        && c.slot_add.len == n && c.caller_off.len == n + 1
+        && lev_get(c.caller_off, 0, -1) == 0 && lev_get(c.caller_off, n, -1) == c.caller_ids.len
+        && c.root_off.len == n + 1 && lev_get(c.root_off, 0, -1) == 0
+        && lev_get(c.root_off, n, -1) == c.root_ids.len && c.root_kind.len == r
+        && c.root_slot.len == r && c.root_rc.len == r && c.root_active.len == r
+        && c.root_hash.len == r && c.root_sig.len == r && c.root_diffable.len == r
+        && c.root_epoch.len == r
 };
 
 /// Non-tautological Perceus RC, handle, and closure-signature conservation verifier.
-/// Returns `0` iff live object/root/handle totals match root sums with zero tombstoned/stale closures.
+/// Returns `0` iff live object/root/handle totals match sums with zero stale closures.
 lev_verify_conservation(c: LevCoord) -> int =
     if !lev_validate_coord(c) { 1 } else {
         local st = loop i {
             while i < c.root_count;
             initial rc_sum = 0; initial act_sum = 0; initial h_sum = 0; initial bad = 0;
-            local act = lev_get(c.root_active, i, 0); local rc = lev_get(c.root_rc, i, 0); local owner = lev_get(c.root_slot, i, -1);
-            local tomb = owner < 0 || owner >= c.slot_count || lev_get(c.slot_tombstoned, owner, 0) != 0;
+            local act = lev_get(c.root_active, i, 0);
+            local rc = lev_get(c.root_rc, i, 0);
+            local owner = lev_get(c.root_slot, i, -1);
+            local tomb = owner < 0 || owner >= c.slot_count
+                || lev_get(c.slot_tombstoned, owner, 0) != 0;
             local sig_bad = act == 1 && lev_get(c.root_kind, i, 0) == 1 && !tomb
                 && lev_get(c.root_sig, i, -1) != lev_get(c.slot_sig, owner, -2);
-            rc_sum' = rc_sum + rc; act_sum' = act_sum + (if act == 1 { 1 } else { 0 });
+            rc_sum' = rc_sum + rc;
+            act_sum' = act_sum + (if act == 1 { 1 } else { 0 });
             h_sum' = h_sum + (if act == 1 && lev_get(c.root_kind, i, 0) == 2 { 1 } else { 0 });
-            bad' = bad + (if (act == 1 && rc <= 0) || (act == 0 && rc != 0) || (act == 1 && tomb) || sig_bad { 1 } else { 0 });
+            local is_b = (act == 1 && rc <= 0) || (act == 0 && rc != 0)
+                || (act == 1 && tomb) || sig_bad;
+            bad' = bad + (if is_b { 1 } else { 0 });
         };
-        abs(st.rc_sum - c.live_objects_total) + abs(st.act_sum - c.active_root_count) + abs(st.h_sum - c.live_handles_total) + st.bad
+        abs(st.rc_sum - c.live_objects_total) + abs(st.act_sum - c.active_root_count)
+            + abs(st.h_sum - c.live_handles_total) + st.bad
     };
 
-// --- Coordinator Builder, QSBR Epochs & Dynamic Slot Operations ---
-lev_build_coord(n_slots: int, cap_mask: int, jit_threshold: int) -> LevCoord = {
-    local n = if n_slots < 4 { 4 } else { n_slots }; local thr = if jit_threshold < 1 { 1 } else { jit_threshold };
-    local sl = loop i {
-        while i < n;
-        initial ones: [int] = []; initial zeros: [int] = []; initial sig: [int] = []; initial alp: [int] = [];
-        initial thrs: [int] = []; initial mul: [int] = []; initial add: [int] = [];
-        initial coff: [int] = [0]; initial cids: [int] = []; initial roff: [int] = [0]; initial rids: [int] = [];
-        local rem = i mod 4; local has_c = rem < 3 && i + 1 < n;
-        ones' = ones.push(1); zeros' = zeros.push(0); sig' = sig.push(1000 + i); alp' = alp.push(2000 + i); thrs' = thrs.push(thr);
-        mul' = mul.push(2 + rem); add' = add.push(i + 1);
-        cids' = if has_c { cids.push(i + 1) } else { cids };
-        coff' = coff.push(if has_c { cids.len + 1 } else { cids.len });
-        rids' = rids.push(i).push(i + n); roff' = roff.push(rids.len + 2);
-    };
-    local rc_n = n * 2;
-    local rt = loop i {
-        while i < rc_n;
-        initial r_ones: [int] = []; initial r_zeros: [int] = []; initial rk: [int] = []; initial rs: [int] = [];
-        initial rh: [int] = []; initial rsig: [int] = []; initial rd: [int] = []; initial hcnt = 0;
-        local owner = i mod n; local kind = i mod 3;
-        r_ones' = r_ones.push(1); r_zeros' = r_zeros.push(0); rk' = rk.push(kind); rs' = rs.push(owner);
-        rh' = rh.push(5000 + i); rsig' = rsig.push(1000 + owner); rd' = rd.push(if (i mod 2) == 0 { 1 } else { 0 });
-        hcnt' = hcnt + (if kind == 2 { 1 } else { 0 });
-    };
-    local empty_r: [int] = [];
-    LevCoord(
-        slot_count: n, slot_ver: sl.ones, slot_sig: sl.sig, slot_alpha: sl.alp, slot_tier: sl.zeros, slot_calls: sl.zeros,
-        slot_threshold: sl.thrs, slot_code_epoch: sl.ones, slot_dirty_epoch: sl.zeros, slot_tombstoned: sl.zeros,
-        caller_off: sl.coff, caller_ids: sl.cids, slot_mul: sl.mul, slot_add: sl.add,
-        root_count: rc_n, root_kind: rt.rk, root_slot: rt.rs, root_rc: rt.r_ones, root_active: rt.r_ones,
-        root_hash: rt.rh, root_sig: rt.rsig, root_diffable: rt.rd, root_epoch: rt.r_zeros,
-        root_off: sl.roff, root_ids: sl.rids,
-        cap_mask: cap_mask, live_epoch: 1, pinned_epoch_refs: 0, min_pinned_epoch: 0, retired_code_pages: 0,
-        reclaimed_code_pages: 0, retired_epochs: empty_r, tombstoned_count: 0, active_root_count: rc_n,
-        live_objects_total: rc_n, live_handles_total: rt.hcnt, waves_completed: 0, alpha_cutoffs: 0,
-        body_cutoffs: 0, iface_cones: 0, promotions: 0, idemp_promotions: 0,
-    )
-};
-lev_pin_epoch(c: LevCoord) -> LevCoord =
-    if !lev_validate_coord(c) { c }
-    else { c with { pinned_epoch_refs = c.pinned_epoch_refs + 1, min_pinned_epoch = if c.pinned_epoch_refs == 0 { c.live_epoch } else { c.min_pinned_epoch } } };
-lev_drain_epochs(c: LevCoord, min_active_epoch: int) -> LevCoord =
-    if !lev_validate_coord(c) || min_active_epoch <= 0 || c.retired_code_pages == 0 { c } else {
-        local eff_min = if c.pinned_epoch_refs > 0 && c.min_pinned_epoch < min_active_epoch { c.min_pinned_epoch } else { min_active_epoch };
-        local kept = loop i {
-            while i < c.retired_epochs.len; initial out: [int] = [];
-            local ep = lev_get(c.retired_epochs, i, 0); out' = if ep >= eff_min { out.push(ep) } else { out };
-        }.out;
-        c with { retired_epochs = kept, retired_code_pages = kept.len, reclaimed_code_pages = c.reclaimed_code_pages + (c.retired_code_pages - kept.len) }
-    };
-lev_unpin_epoch(c: LevCoord) -> LevCoord =
-    if !lev_validate_coord(c) || c.pinned_epoch_refs <= 0 { c } else {
-        local p1 = c.pinned_epoch_refs - 1;
-        local c1 = c with { pinned_epoch_refs = p1, min_pinned_epoch = if p1 == 0 { 0 } else { c.min_pinned_epoch } };
-        if p1 == 0 { lev_drain_epochs(c1, c1.live_epoch + 1) } else { c1 }
-    };
-
-local lev_patch_simple(ok: bool, err: int, c: LevCoord, cp: int, ver: int, tier: int, recomp: int, reused: int, drop_v: int, rel_h: int) -> LevPatchOut =
+// --- Dynamic Slot Operations (Builder & QSBR Epochs in `live_evolve/recovery.zed`) ---
+local lev_patch_simple(
+    ok: bool, err: int, c: LevCoord, cp: int, ver: int, tier: int,
+    recomp: int, reused: int, drop_v: int, rel_h: int,
+) -> LevPatchOut =
     LevPatchOut(
-        ok: ok, err_code: err, coord: c, checkpoint: cp, slot_version: ver, tier: tier, recompiled_count: recomp,
-        callers_recompiled: 0, recovery_tier: if ok { lev_rec_tier0() } else { -1 }, idempotent_tier2_promotions: 0,
-        values_reused_o1: reused, values_early_cutoff: 0, values_dropped: drop_v, handles_patched: 0,
-        handles_released: rel_h, retired_code_pages: c.retired_code_pages, duplicated_external_writes: 0,
+        ok: ok, err_code: err, coord: c, checkpoint: cp, slot_version: ver, tier: tier,
+        recompiled_count: recomp, callers_recompiled: 0,
+        recovery_tier: if ok { lev_rec_tier0() } else { -1 },
+        idempotent_tier2_promotions: 0, values_reused_o1: reused, values_early_cutoff: 0,
+        values_dropped: drop_v, handles_patched: 0, handles_released: rel_h,
+        retired_code_pages: c.retired_code_pages, duplicated_external_writes: 0,
     );
 
-/// Dynamically appends a verified function slot requiring `eval + live_patch` caps; advances `live_epoch`.
+local lev_patch_err(c: LevCoord, err: int) -> LevPatchOut =
+    lev_patch_simple(false, err, c, 0, 0, 0, 0, 0, 0, 0);
+
+/// Dynamically appends a verified function slot requiring `eval + live_patch` caps.
 lev_add_fn(
     c: LevCoord, alpha: int, sig: int, mul: int, add: int, req_caps: int, zir: FzirModule,
     uses_secret: bool, is_untrusted: bool, writes_ext: bool, force_native: bool,
 ) -> LevPatchOut = {
-    local sec = lev_check_security(c.cap_mask, req_caps, mul, add, zir, uses_secret, is_untrusted, writes_ext);
-    if !lev_validate_coord(c) { lev_patch_simple(false, lev_err_invalid_params(), c, 0, 0, 0, 0, 0, 0, 0) }
-    else if !lev_cap_subset(lev_cap_eval() + lev_cap_live_patch(), c.cap_mask) { lev_patch_simple(false, lev_err_cap_denied(), c, 0, 0, 0, 0, 0, 0, 0) }
-    else if sec != lev_ok() { lev_patch_simple(false, sec, c, 0, 0, 0, 0, 0, 0, 0) }
-    else {
-        local next_ep = c.live_epoch + 1; local tier = if force_native { lev_tier_native() } else { lev_tier_interp() };
+    local sec = lev_check_security(
+        c.cap_mask, req_caps, mul, add, zir, uses_secret, is_untrusted, writes_ext,
+    );
+    if !lev_validate_coord(c) { lev_patch_err(c, lev_err_invalid_params()) }
+    else if !lev_cap_subset(lev_cap_eval() + lev_cap_live_patch(), c.cap_mask) {
+        lev_patch_err(c, lev_err_cap_denied())
+    } else if sec != lev_ok() { lev_patch_err(c, sec) } else {
+        local next_ep = c.live_epoch + 1;
+        local tier = if force_native { lev_tier_native() } else { lev_tier_interp() };
         local c1 = c with {
-            slot_count = c.slot_count + 1, slot_ver = c.slot_ver.push(1), slot_sig = c.slot_sig.push(sig), slot_alpha = c.slot_alpha.push(alpha),
-            slot_tier = c.slot_tier.push(tier), slot_calls = c.slot_calls.push(0), slot_threshold = c.slot_threshold.push(3),
-            slot_code_epoch = c.slot_code_epoch.push(next_ep), slot_dirty_epoch = c.slot_dirty_epoch.push(next_ep),
-            slot_tombstoned = c.slot_tombstoned.push(0), caller_off = c.caller_off.push(c.caller_ids.len),
-            root_off = c.root_off.push(c.root_ids.len), slot_mul = c.slot_mul.push(mul), slot_add = c.slot_add.push(add),
+            slot_count = c.slot_count + 1, slot_ver = c.slot_ver.push(1),
+            slot_sig = c.slot_sig.push(sig), slot_alpha = c.slot_alpha.push(alpha),
+            slot_tier = c.slot_tier.push(tier), slot_calls = c.slot_calls.push(0),
+            slot_threshold = c.slot_threshold.push(3),
+            slot_code_epoch = c.slot_code_epoch.push(next_ep),
+            slot_dirty_epoch = c.slot_dirty_epoch.push(next_ep),
+            slot_tombstoned = c.slot_tombstoned.push(0),
+            caller_off = c.caller_off.push(c.caller_ids.len),
+            root_off = c.root_off.push(c.root_ids.len),
+            slot_mul = c.slot_mul.push(mul), slot_add = c.slot_add.push(add),
             live_epoch = next_ep, waves_completed = c.waves_completed + 1,
         };
         lev_patch_simple(true, lev_ok(), c1, lev_cp_add_fn(), 1, tier, 1, c.active_root_count, 0, 0)
     }
 };
 
-/// Evaluates slot `slot_id` on `arg` and promotes from interpreted to native once `calls >= threshold`.
+local lev_inv_err(c: LevCoord, err: int, tier: int) -> LevInvokeOut =
+    LevInvokeOut(
+        ok: false, err_code: err, coord: c, value: 0,
+        tier: tier, promoted: false, live_objects: c.live_objects_total,
+    );
+
+/// Evaluates slot `slot_id` on `arg` and promotes from interpreted to native at threshold.
 lev_invoke_slot(c: LevCoord, slot_id: int, arg: int) -> LevInvokeOut =
     if !lev_validate_coord(c) || slot_id < 0 || slot_id >= c.slot_count {
-        LevInvokeOut(ok: false, err_code: lev_err_invalid_params(), coord: c, value: 0, tier: 0, promoted: false, live_objects: c.live_objects_total)
+        lev_inv_err(c, lev_err_invalid_params(), 0)
     } else if !lev_cap_subset(lev_cap_eval(), c.cap_mask) {
-        LevInvokeOut(ok: false, err_code: lev_err_cap_denied(), coord: c, value: 0, tier: 0, promoted: false, live_objects: c.live_objects_total)
+        lev_inv_err(c, lev_err_cap_denied(), 0)
     } else if lev_get(c.slot_tombstoned, slot_id, 0) != 0 {
-        LevInvokeOut(ok: false, err_code: lev_err_fn_removed(), coord: c, value: 0, tier: lev_tier_tombstoned(), promoted: false, live_objects: c.live_objects_total)
+        lev_inv_err(c, lev_err_fn_removed(), lev_tier_tombstoned())
     } else {
         local val = arg * lev_get(c.slot_mul, slot_id, 1) + lev_get(c.slot_add, slot_id, 0);
-        local calls1 = lev_get(c.slot_calls, slot_id, 0) + 1; local cur_tier = lev_get(c.slot_tier, slot_id, 0);
-        local promote = cur_tier == lev_tier_interp() && calls1 >= lev_get(c.slot_threshold, slot_id, 3) && lev_cap_subset(lev_cap_live_patch(), c.cap_mask);
+        local calls1 = lev_get(c.slot_calls, slot_id, 0) + 1;
+        local cur_tier = lev_get(c.slot_tier, slot_id, 0);
+        local promote = cur_tier == lev_tier_interp()
+            && calls1 >= lev_get(c.slot_threshold, slot_id, 3)
+            && lev_cap_subset(lev_cap_live_patch(), c.cap_mask);
         local tier1 = if promote { lev_tier_native() } else { cur_tier };
         local c1 = c with {
             slot_calls = lev_set(c.slot_calls, slot_id, calls1),
             slot_tier = if promote { lev_set(c.slot_tier, slot_id, tier1) } else { c.slot_tier },
             promotions = c.promotions + (if promote { 1 } else { 0 }),
         };
-        LevInvokeOut(ok: true, err_code: lev_ok(), coord: c1, value: val, tier: tier1, promoted: promote, live_objects: c1.live_objects_total)
+        LevInvokeOut(
+            ok: true, err_code: lev_ok(), coord: c1, value: val,
+            tier: tier1, promoted: promote, live_objects: c1.live_objects_total,
+        )
     };
 
-/// Tombstones `slot_id`, releases owned roots/handles, runs 4-tier stack recovery, and retires native pages.
+/// Tombstones `slot_id`, releases owned roots/handles, runs recovery, and retires native pages.
 lev_remove_fn(c: LevCoord, slot_id: int, snap: LevStackSnap) -> LevPatchOut =
-    if !lev_validate_coord(c) || slot_id < 0 || slot_id >= c.slot_count { lev_patch_simple(false, lev_err_invalid_params(), c, 0, 0, 0, 0, 0, 0, 0) }
-    else if !lev_cap_subset(lev_cap_live_patch(), c.cap_mask) { lev_patch_simple(false, lev_err_cap_denied(), c, 0, 0, 0, 0, 0, 0, 0) }
-    else if lev_get(c.slot_tombstoned, slot_id, 0) != 0 { lev_patch_simple(false, lev_err_fn_removed(), c, 0, 0, 0, 0, 0, 0, 0) }
-    else {
-        local next_ep = c.live_epoch + 1; local dirty1 = lev_set(c.slot_dirty_epoch, slot_id, next_ep); local tomb1 = lev_set(c.slot_tombstoned, slot_id, 1);
+    if !lev_validate_coord(c) || slot_id < 0 || slot_id >= c.slot_count {
+        lev_patch_simple(false, lev_err_invalid_params(), c, 0, 0, 0, 0, 0, 0, 0)
+    } else if !lev_cap_subset(lev_cap_live_patch(), c.cap_mask) {
+        lev_patch_simple(false, lev_err_cap_denied(), c, 0, 0, 0, 0, 0, 0, 0)
+    } else if lev_get(c.slot_tombstoned, slot_id, 0) != 0 {
+        lev_patch_simple(false, lev_err_fn_removed(), c, 0, 0, 0, 0, 0, 0, 0)
+    } else {
+        local next_ep = c.live_epoch + 1;
+        local dirty1 = lev_set(c.slot_dirty_epoch, slot_id, next_ep);
+        local tomb1 = lev_set(c.slot_tombstoned, slot_id, 1);
         local st = lev_decide_stack_recovery(snap, dirty1, tomb1, next_ep, c.cap_mask);
-        if !st.ok { lev_patch_simple(false, lev_err_bad_snapshot(), c, 0, 0, 0, 0, 0, 0, 0) } else {
+        if !st.ok {
+            lev_patch_simple(false, lev_err_bad_snapshot(), c, 0, 0, 0, 0, 0, 0, 0)
+        } else {
             local had_nat = lev_get(c.slot_tier, slot_id, 0) == lev_tier_native();
-            local lo = lev_get(c.root_off, slot_id, 0); local hi = lev_get(c.root_off, slot_id + 1, lo);
+            local lo = lev_get(c.root_off, slot_id, 0);
+            local hi = lev_get(c.root_off, slot_id + 1, lo);
             local rel = loop off {
-                while off < hi - lo; initial rrc = c.root_rc; initial ra = c.root_active; initial dropped = 0; initial h_rel = 0; initial rc_freed = 0;
-                local rid = lev_get(c.root_ids, lo + off, -1); local hit = rid >= 0 && rid < c.root_count && lev_get(ra, rid, 0) == 1;
+                while off < hi - lo;
+                initial rrc = c.root_rc; initial ra = c.root_active;
+                initial dropped = 0; initial h_rel = 0; initial rc_freed = 0;
+                local rid = lev_get(c.root_ids, lo + off, -1);
+                local hit = rid >= 0 && rid < c.root_count && lev_get(ra, rid, 0) == 1;
                 local cur_rc = if hit { lev_get(rrc, rid, 0) } else { 0 };
-                rrc' = if hit { lev_set(rrc, rid, 0) } else { rrc }; ra' = if hit { lev_set(ra, rid, 0) } else { ra };
-                dropped' = dropped + (if hit { 1 } else { 0 }); h_rel' = h_rel + (if hit && lev_get(c.root_kind, rid, 0) == 2 { 1 } else { 0 });
+                rrc' = if hit { lev_set(rrc, rid, 0) } else { rrc };
+                ra' = if hit { lev_set(ra, rid, 0) } else { ra };
+                dropped' = dropped + (if hit { 1 } else { 0 });
+                local is_h = hit && lev_get(c.root_kind, rid, 0) == 2;
+                h_rel' = h_rel + (if is_h { 1 } else { 0 });
                 rc_freed' = rc_freed + cur_rc;
             };
-            local ret1 = if had_nat { c.retired_epochs.push(c.live_epoch) } else { c.retired_epochs }; local pins1 = c.pinned_epoch_refs + st.deferred_epochs;
-            local min_p1 = if st.deferred_epochs > 0 && (c.pinned_epoch_refs == 0 || c.live_epoch < c.min_pinned_epoch) { c.live_epoch } else { c.min_pinned_epoch };
+            local ret1 = if had_nat {
+                c.retired_epochs.push(c.live_epoch)
+            } else { c.retired_epochs };
+            local pins1 = c.pinned_epoch_refs + st.deferred_epochs;
+            local min_p1 = if st.deferred_epochs > 0
+                && (c.pinned_epoch_refs == 0 || c.live_epoch < c.min_pinned_epoch)
+            { c.live_epoch } else { c.min_pinned_epoch };
             local c1 = c with {
-                slot_tombstoned = tomb1, slot_tier = lev_set(c.slot_tier, slot_id, lev_tier_tombstoned()), slot_dirty_epoch = dirty1,
-                root_rc = rel.rrc, root_active = rel.ra, live_epoch = next_ep, pinned_epoch_refs = pins1, min_pinned_epoch = min_p1,
-                retired_epochs = ret1, retired_code_pages = ret1.len, tombstoned_count = c.tombstoned_count + 1,
-                active_root_count = c.active_root_count - rel.dropped, live_objects_total = c.live_objects_total - rel.rc_freed,
-                live_handles_total = c.live_handles_total - rel.h_rel, waves_completed = c.waves_completed + 1,
+                slot_tombstoned = tomb1,
+                slot_tier = lev_set(c.slot_tier, slot_id, lev_tier_tombstoned()),
+                slot_dirty_epoch = dirty1, root_rc = rel.rrc, root_active = rel.ra,
+                live_epoch = next_ep, pinned_epoch_refs = pins1, min_pinned_epoch = min_p1,
+                retired_epochs = ret1, retired_code_pages = ret1.len,
+                tombstoned_count = c.tombstoned_count + 1,
+                active_root_count = c.active_root_count - rel.dropped,
+                live_objects_total = c.live_objects_total - rel.rc_freed,
+                live_handles_total = c.live_handles_total - rel.h_rel,
+                waves_completed = c.waves_completed + 1,
             };
             local c2 = if pins1 == 0 { lev_drain_epochs(c1, next_ep) } else { c1 };
             LevPatchOut(
-                ok: true, err_code: lev_ok(), coord: c2, checkpoint: lev_cp_remove_fn(), slot_version: lev_get(c2.slot_ver, slot_id, 1),
-                tier: lev_tier_tombstoned(), recompiled_count: 0, callers_recompiled: 0, recovery_tier: st.recovery_tier,
-                idempotent_tier2_promotions: st.idempotent_tier2_promotions, values_reused_o1: c2.active_root_count,
-                values_early_cutoff: 0, values_dropped: rel.dropped + st.rcs_dropped, handles_patched: 0,
-                handles_released: rel.h_rel + st.handles_released, retired_code_pages: c2.retired_code_pages,
+                ok: true, err_code: lev_ok(), coord: c2, checkpoint: lev_cp_remove_fn(),
+                slot_version: lev_get(c2.slot_ver, slot_id, 1), tier: lev_tier_tombstoned(),
+                recompiled_count: 0, callers_recompiled: 0, recovery_tier: st.recovery_tier,
+                idempotent_tier2_promotions: st.idempotent_tier2_promotions,
+                values_reused_o1: c2.active_root_count, values_early_cutoff: 0,
+                values_dropped: rel.dropped + st.rcs_dropped, handles_patched: 0,
+                handles_released: rel.h_rel + st.handles_released,
+                retired_code_pages: c2.retired_code_pages,
                 duplicated_external_writes: st.duplicated_external_writes,
             )
         }
@@ -289,200 +309,190 @@ lev_remove_fn(c: LevCoord, slot_id: int, snap: LevStackSnap) -> LevPatchOut =
 // --- O(|cone|) Iterative Caller Propagation, CSR Perceus Reconciliation & Patch Wave ---
 local lev_walk_cone(c: LevCoord, sid: int, next_ep: int, sig_chg: bool) -> LevConeOut = {
     local st = loop {
-        initial q: [int] = [sid]; initial head = 0; initial steps = 0; initial ver = c.slot_ver; initial dep = c.slot_dirty_epoch;
+        initial q: [int] = [sid]; initial head = 0; initial steps = 0;
+        initial ver = c.slot_ver; initial dep = c.slot_dirty_epoch;
         initial cep = c.slot_code_epoch; initial ret = c.retired_epochs; initial cnt = 0;
         while head < q.len && steps < c.slot_count;
         local u = lev_get(q, head, -1);
-        local ok_u = u >= 0 && u < c.slot_count && lev_get(c.slot_tombstoned, u, 0) == 0 && lev_get(dep, u, 0) != next_ep;
+        local ok_u = u >= 0 && u < c.slot_count && lev_get(c.slot_tombstoned, u, 0) == 0
+            && lev_get(dep, u, 0) != next_ep;
         local had_nat = ok_u && lev_get(c.slot_tier, u, 0) == lev_tier_native();
         local q_next = if ok_u && sig_chg && u == sid {
-            local lo = lev_get(c.caller_off, u, 0); local hi = lev_get(c.caller_off, u + 1, lo);
+            local lo = lev_get(c.caller_off, u, 0);
+            local hi = lev_get(c.caller_off, u + 1, lo);
             loop e {
-                while e < hi - lo; initial q2 = q; local v = lev_get(c.caller_ids, lo + e, -1);
-                q2' = if v >= 0 && v < c.slot_count && lev_get(c.slot_tombstoned, v, 0) == 0 && lev_get(dep, v, 0) != next_ep { q2.push(v) } else { q2 };
+                while e < hi - lo; initial q2 = q;
+                local v = lev_get(c.caller_ids, lo + e, -1);
+                local add_v = v >= 0 && v < c.slot_count
+                    && lev_get(c.slot_tombstoned, v, 0) == 0 && lev_get(dep, v, 0) != next_ep;
+                q2' = if add_v { q2.push(v) } else { q2 };
             }.q2
         } else { q };
         head' = head + 1; steps' = steps + 1; q' = q_next;
-        ver' = if ok_u { lev_set(ver, u, lev_get(ver, u, 0) + 1) } else { ver }; dep' = if ok_u { lev_set(dep, u, next_ep) } else { dep };
-        cep' = if ok_u { lev_set(cep, u, next_ep) } else { cep }; ret' = if had_nat { ret.push(c.live_epoch) } else { ret };
+        ver' = if ok_u { lev_set(ver, u, lev_get(ver, u, 0) + 1) } else { ver };
+        dep' = if ok_u { lev_set(dep, u, next_ep) } else { dep };
+        cep' = if ok_u { lev_set(cep, u, next_ep) } else { cep };
+        ret' = if had_nat { ret.push(c.live_epoch) } else { ret };
         cnt' = cnt + (if ok_u { 1 } else { 0 });
     };
     LevConeOut(ver: st.ver, dep: st.dep, cep: st.cep, ret: st.ret, q: st.q, cnt: st.cnt)
 };
 
-local lev_step_root(c: LevCoord, acc: LevRecAcc, dirty_ep: [int], rid: int, next_ep: int, sig_changed: bool, new_sig: int, new_hash: int, cap_chg: bool) -> LevRecAcc = {
-    local valid = rid >= 0 && rid < c.root_count && lev_get(acc.ra, rid, 0) == 1 && lev_get(acc.rep, rid, 0) != next_ep;
+local lev_step_root(
+    c: LevCoord, acc: LevRecAcc, dirty_ep: [int], rid: int, next_ep: int,
+    sig_changed: bool, new_sig: int, new_hash: int, cap_chg: bool,
+) -> LevRecAcc = {
+    local valid = rid >= 0 && rid < c.root_count
+        && lev_get(acc.ra, rid, 0) == 1 && lev_get(acc.rep, rid, 0) != next_ep;
     if !(valid && lev_get(dirty_ep, lev_get(c.root_slot, rid, -1), 0) == next_ep) { acc } else {
-        local kind = lev_get(c.root_kind, rid, 0); local drop_cl = kind == 1 && (sig_changed || cap_chg);
-        local drop_h = kind == 2 && lev_get(c.root_diffable, rid, 0) == 0; local do_drop = drop_cl || drop_h;
-        local val_cut = kind == 0 && lev_get(acc.rh, rid, 0) == new_hash; local cur_rc = lev_get(acc.rrc, rid, 0);
+        local kind = lev_get(c.root_kind, rid, 0);
+        local drop_cl = kind == 1 && (sig_changed || cap_chg);
+        local drop_h = kind == 2 && lev_get(c.root_diffable, rid, 0) == 0;
+        local do_drop = drop_cl || drop_h;
+        local val_cut = kind == 0 && lev_get(acc.rh, rid, 0) == new_hash;
+        local cur_rc = lev_get(acc.rrc, rid, 0);
         LevRecAcc(
-            rrc: if do_drop { lev_set(acc.rrc, rid, 0) } else { acc.rrc }, ra: if do_drop { lev_set(acc.ra, rid, 0) } else { acc.ra },
+            rrc: if do_drop { lev_set(acc.rrc, rid, 0) } else { acc.rrc },
+            ra: if do_drop { lev_set(acc.ra, rid, 0) } else { acc.ra },
             rh: if kind == 0 && !val_cut { lev_set(acc.rh, rid, new_hash) } else { acc.rh },
             rsig: if kind == 1 && !drop_cl { lev_set(acc.rsig, rid, new_sig) } else { acc.rsig },
-            rep: lev_set(acc.rep, rid, next_ep), act_cnt: acc.act_cnt - (if do_drop { 1 } else { 0 }),
-            live_o: acc.live_o - (if do_drop { cur_rc } else { 0 }), live_h: acc.live_h - (if drop_h { 1 } else { 0 }),
-            touched: acc.touched + 1, e_cut: acc.e_cut + (if val_cut { 1 } else { 0 }), drp: acc.drp + (if do_drop { 1 } else { 0 }),
-            cl_up: acc.cl_up + (if kind == 1 && !drop_cl { 1 } else { 0 }), cl_dr: acc.cl_dr + (if drop_cl { 1 } else { 0 }),
-            h_pat: acc.h_pat + (if kind == 2 && !drop_h { 1 } else { 0 }), h_rel: acc.h_rel + (if drop_h { 1 } else { 0 }),
+            rep: lev_set(acc.rep, rid, next_ep),
+            act_cnt: acc.act_cnt - (if do_drop { 1 } else { 0 }),
+            live_o: acc.live_o - (if do_drop { cur_rc } else { 0 }),
+            live_h: acc.live_h - (if drop_h { 1 } else { 0 }),
+            touched: acc.touched + 1, e_cut: acc.e_cut + (if val_cut { 1 } else { 0 }),
+            drp: acc.drp + (if do_drop { 1 } else { 0 }),
+            cl_up: acc.cl_up + (if kind == 1 && !drop_cl { 1 } else { 0 }),
+            cl_dr: acc.cl_dr + (if drop_cl { 1 } else { 0 }),
+            h_pat: acc.h_pat + (if kind == 2 && !drop_h { 1 } else { 0 }),
+            h_rel: acc.h_rel + (if drop_h { 1 } else { 0 }),
         )
     }
 };
 
-local lev_reconcile_roots(c: LevCoord, dirty_ep: [int], cone_q: [int], dirty_roots: [int], next_ep: int, sig_changed: bool, new_sig: int, new_hash: int, cap_chg: bool) -> LevReconcileOut = {
+local lev_reconcile_roots(
+    c: LevCoord, dirty_ep: [int], cone_q: [int], dirty_roots: [int], next_ep: int,
+    sig_changed: bool, new_sig: int, new_hash: int, cap_chg: bool,
+) -> LevReconcileOut = {
     local acc0 = LevRecAcc(
         rrc: c.root_rc, ra: c.root_active, rh: c.root_hash, rsig: c.root_sig, rep: c.root_epoch,
         act_cnt: c.active_root_count, live_o: c.live_objects_total, live_h: c.live_handles_total,
         touched: 0, e_cut: 0, drp: 0, cl_up: 0, cl_dr: 0, h_pat: 0, h_rel: 0,
     );
     local after_csr = loop s_idx {
-        while s_idx < cone_q.len; initial acc = acc0; local u = lev_get(cone_q, s_idx, -1);
+        while s_idx < cone_q.len; initial acc = acc0;
+        local u = lev_get(cone_q, s_idx, -1);
         local lo = if u >= 0 && u < c.slot_count { lev_get(c.root_off, u, 0) } else { 0 };
         local hi = if u >= 0 && u < c.slot_count { lev_get(c.root_off, u + 1, lo) } else { 0 };
-        acc' = loop off { while off < hi - lo; initial a2 = acc; a2' = lev_step_root(c, a2, dirty_ep, lev_get(c.root_ids, lo + off, -1), next_ep, sig_changed, new_sig, new_hash, cap_chg); }.a2;
+        acc' = loop off {
+            while off < hi - lo; initial a2 = acc;
+            local rid = lev_get(c.root_ids, lo + off, -1);
+            a2' = lev_step_root(
+                c, a2, dirty_ep, rid, next_ep, sig_changed, new_sig, new_hash, cap_chg,
+            );
+        }.a2;
     }.acc;
-    local lp = loop i { while i < dirty_roots.len; initial acc = after_csr; acc' = lev_step_root(c, acc, dirty_ep, lev_get(dirty_roots, i, -1), next_ep, sig_changed, new_sig, new_hash, cap_chg); }.acc;
+    local lp = loop i {
+        while i < dirty_roots.len; initial acc = after_csr;
+        local rid = lev_get(dirty_roots, i, -1);
+        acc' = lev_step_root(
+            c, acc, dirty_ep, rid, next_ep, sig_changed, new_sig, new_hash, cap_chg,
+        );
+    }.acc;
     LevReconcileOut(
-        root_rc: lp.rrc, root_active: lp.ra, root_hash: lp.rh, root_sig: lp.rsig, root_epoch: lp.rep,
-        active_root_count: lp.act_cnt, live_objects_total: lp.live_o, live_handles_total: lp.live_h,
-        values_reused_o1: if c.active_root_count > lp.touched { c.active_root_count - lp.touched } else { 0 },
-        values_early_cutoff: lp.e_cut, values_dropped: lp.drp, closures_upgraded: lp.cl_up,
-        closures_dropped: lp.cl_dr, handles_patched: lp.h_pat, handles_released: lp.h_rel,
+        root_rc: lp.rrc, root_active: lp.ra, root_hash: lp.rh,
+        root_sig: lp.rsig, root_epoch: lp.rep,
+        active_root_count: lp.act_cnt, live_objects_total: lp.live_o,
+        live_handles_total: lp.live_h,
+        values_reused_o1: if c.active_root_count > lp.touched {
+            c.active_root_count - lp.touched
+        } else { 0 },
+        values_early_cutoff: lp.e_cut, values_dropped: lp.drp,
+        closures_upgraded: lp.cl_up, closures_dropped: lp.cl_dr,
+        handles_patched: lp.h_pat, handles_released: lp.h_rel,
     )
 };
 
-local lev_commit_wave(c: LevCoord, req: LevPatchReq, snap: LevStackSnap, sig_chg: bool) -> LevPatchOut = {
+local lev_commit_wave(
+    c: LevCoord, req: LevPatchReq, snap: LevStackSnap, sig_chg: bool,
+) -> LevPatchOut = {
     local sid = req.slot_id; local next_ep = c.live_epoch + 1;
     local cone = lev_walk_cone(c, sid, next_ep, sig_chg);
     local st = lev_decide_stack_recovery(snap, cone.dep, c.slot_tombstoned, next_ep, c.cap_mask);
-    if !st.ok { lev_patch_simple(false, st.err_code, c, 0, 0, 0, 0, 0, 0, 0) } else {
-        local rec = lev_reconcile_roots(c, cone.dep, cone.q, req.dirty_roots, next_ep, sig_chg, req.new_sig, req.new_root_hash, req.capture_changed);
-        local tier1 = if req.force_native || lev_get(c.slot_tier, sid, 0) == lev_tier_native() { lev_tier_native() } else { lev_tier_interp() };
+    if !st.ok {
+        lev_patch_simple(false, st.err_code, c, 0, 0, 0, 0, 0, 0, 0)
+    } else {
+        local rec = lev_reconcile_roots(
+            c, cone.dep, cone.q, req.dirty_roots, next_ep, sig_chg,
+            req.new_sig, req.new_root_hash, req.capture_changed,
+        );
+        local tier1 = if req.force_native || lev_get(c.slot_tier, sid, 0) == lev_tier_native() {
+            lev_tier_native()
+        } else { lev_tier_interp() };
         local pins1 = c.pinned_epoch_refs + st.deferred_epochs;
-        local min_p1 = if st.deferred_epochs > 0 && (c.pinned_epoch_refs == 0 || c.live_epoch < c.min_pinned_epoch) { c.live_epoch } else { c.min_pinned_epoch };
+        local min_p1 = if st.deferred_epochs > 0
+            && (c.pinned_epoch_refs == 0 || c.live_epoch < c.min_pinned_epoch)
+        { c.live_epoch } else { c.min_pinned_epoch };
         local c_mid = c with {
-            slot_ver = cone.ver, slot_sig = lev_set(c.slot_sig, sid, req.new_sig), slot_alpha = lev_set(c.slot_alpha, sid, req.new_alpha),
-            slot_tier = lev_set(c.slot_tier, sid, tier1), slot_code_epoch = cone.cep, slot_dirty_epoch = cone.dep,
-            slot_mul = lev_set(c.slot_mul, sid, req.new_mul), slot_add = lev_set(c.slot_add, sid, req.new_add),
-            root_rc = rec.root_rc, root_active = rec.root_active, root_hash = rec.root_hash, root_sig = rec.root_sig,
-            root_epoch = rec.root_epoch, live_epoch = next_ep, pinned_epoch_refs = pins1, min_pinned_epoch = min_p1,
-            retired_epochs = cone.ret, retired_code_pages = cone.ret.len, active_root_count = rec.active_root_count,
-            live_objects_total = rec.live_objects_total, live_handles_total = rec.live_handles_total, waves_completed = c.waves_completed + 1,
-            body_cutoffs = c.body_cutoffs + (if !sig_chg { 1 } else { 0 }), iface_cones = c.iface_cones + (if sig_chg { 1 } else { 0 }),
+            slot_ver = cone.ver, slot_sig = lev_set(c.slot_sig, sid, req.new_sig),
+            slot_alpha = lev_set(c.slot_alpha, sid, req.new_alpha),
+            slot_tier = lev_set(c.slot_tier, sid, tier1), slot_code_epoch = cone.cep,
+            slot_dirty_epoch = cone.dep, slot_mul = lev_set(c.slot_mul, sid, req.new_mul),
+            slot_add = lev_set(c.slot_add, sid, req.new_add), root_rc = rec.root_rc,
+            root_active = rec.root_active, root_hash = rec.root_hash, root_sig = rec.root_sig,
+            root_epoch = rec.root_epoch, live_epoch = next_ep, pinned_epoch_refs = pins1,
+            min_pinned_epoch = min_p1, retired_epochs = cone.ret,
+            retired_code_pages = cone.ret.len, active_root_count = rec.active_root_count,
+            live_objects_total = rec.live_objects_total,
+            live_handles_total = rec.live_handles_total, waves_completed = c.waves_completed + 1,
+            body_cutoffs = c.body_cutoffs + (if !sig_chg { 1 } else { 0 }),
+            iface_cones = c.iface_cones + (if sig_chg { 1 } else { 0 }),
             idemp_promotions = c.idemp_promotions + st.idempotent_tier2_promotions,
         };
         local c_fin = if pins1 == 0 { lev_drain_epochs(c_mid, next_ep) } else { c_mid };
         LevPatchOut(
-            ok: true, err_code: lev_ok(), coord: c_fin, checkpoint: if sig_chg { lev_cp_iface_cone() } else { lev_cp_body_cutoff() },
-            slot_version: lev_get(c_fin.slot_ver, sid, 1), tier: tier1, recompiled_count: cone.cnt,
-            callers_recompiled: if cone.cnt > 1 { cone.cnt - 1 } else { 0 }, recovery_tier: st.recovery_tier,
-            idempotent_tier2_promotions: st.idempotent_tier2_promotions, values_reused_o1: rec.values_reused_o1,
-            values_early_cutoff: rec.values_early_cutoff, values_dropped: rec.values_dropped + st.rcs_dropped,
-            handles_patched: rec.handles_patched, handles_released: rec.handles_released + st.handles_released,
-            retired_code_pages: c_fin.retired_code_pages, duplicated_external_writes: st.duplicated_external_writes,
+            ok: true, err_code: lev_ok(), coord: c_fin,
+            checkpoint: if sig_chg { lev_cp_iface_cone() } else { lev_cp_body_cutoff() },
+            slot_version: lev_get(c_fin.slot_ver, sid, 1), tier: tier1,
+            recompiled_count: cone.cnt,
+            callers_recompiled: if cone.cnt > 1 { cone.cnt - 1 } else { 0 },
+            recovery_tier: st.recovery_tier,
+            idempotent_tier2_promotions: st.idempotent_tier2_promotions,
+            values_reused_o1: rec.values_reused_o1, values_early_cutoff: rec.values_early_cutoff,
+            values_dropped: rec.values_dropped + st.rcs_dropped,
+            handles_patched: rec.handles_patched,
+            handles_released: rec.handles_released + st.handles_released,
+            retired_code_pages: c_fin.retired_code_pages,
+            duplicated_external_writes: st.duplicated_external_writes,
         )
     }
 };
 
-/// Applies one live-evolution patch wave with 3-checkpoint cutoff (alpha -> body-only -> interface cone).
+/// Applies one live-evolution patch wave with 3-checkpoint cutoff.
 lev_patch_wave(c: LevCoord, req: LevPatchReq, snap: LevStackSnap) -> LevPatchOut = {
     local sid = req.slot_id;
-    local sec = lev_check_security(c.cap_mask, req.req_caps, req.new_mul, req.new_add, req.zir, req.uses_secret, req.is_untrusted, req.writes_ext);
-    if !lev_validate_coord(c) || sid < 0 || sid >= c.slot_count { lev_patch_simple(false, lev_err_invalid_params(), c, 0, 0, 0, 0, 0, 0, 0) }
-    else if !lev_cap_subset(lev_cap_live_patch(), c.cap_mask) { lev_patch_simple(false, lev_err_cap_denied(), c, 0, 0, 0, 0, 0, 0, 0) }
-    else if lev_get(c.slot_tombstoned, sid, 0) != 0 { lev_patch_simple(false, lev_err_fn_removed(), c, 0, 0, 0, 0, 0, 0, 0) }
-    else if sec != lev_ok() { lev_patch_simple(false, sec, c, 0, 0, 0, 0, 0, 0, 0) }
-    else if req.new_alpha == lev_get(c.slot_alpha, sid, 0) && req.new_sig == lev_get(c.slot_sig, sid, 0) {
-        local c1 = c with { waves_completed = c.waves_completed + 1, alpha_cutoffs = c.alpha_cutoffs + 1 };
-        lev_patch_simple(true, lev_ok(), c1, lev_cp_alpha_cutoff(), lev_get(c.slot_ver, sid, 1), lev_get(c.slot_tier, sid, 0), 0, c.active_root_count, 0, 0)
-    } else { lev_commit_wave(c, req, snap, req.new_sig != lev_get(c.slot_sig, sid, 0)) }
-};
-
-// --- Strict RFC-8259 JSON Report Emitter (`"schema":"zed.live_evolve.verify.v1"`) ---
-local lev_digit(d: int) -> Utf8String = match d { 0 -> "0", 1 -> "1", 2 -> "2", 3 -> "3", 4 -> "4", 5 -> "5", 6 -> "6", 7 -> "7", 8 -> "8", _ -> "9" };
-local lev_nat_str(n: int) -> Utf8String =
-    if n == 0 { "0" } else {
-        loop {
-            initial rem = n; initial acc = "";
-            while rem > 0;
-            acc' = lev_digit(rem mod 10) ++ acc;
-            rem' = rem div 10;
-        }.acc
-    };
-lev_int_str(n: int) -> Utf8String = if n == -9223372036854775807 - 1 { "-9223372036854775808" } else if n < 0 { "-" ++ lev_nat_str(-n) } else { lev_nat_str(n) };
-lev_bool_str(b: bool) -> Utf8String = if b { "true" } else { "false" };
-lev_checkpoint_name(cp: int) -> Utf8String =
-    if cp == lev_cp_alpha_cutoff() { "AlphaCutoff" } else if cp == lev_cp_body_cutoff() { "BodyOnlyCutoff" }
-    else if cp == lev_cp_iface_cone() { "InterfaceDirtyCone" } else if cp == lev_cp_add_fn() { "LiveAddFn" }
-    else if cp == lev_cp_remove_fn() { "LiveRemoveFn" } else { "None" };
-lev_recovery_name(rt: int) -> Utf8String =
-    if rt == lev_rec_tier0() { "Tier0ZeroRewind" } else if rt == lev_rec_tier1_osr() { "Tier1StructuralOsr" }
-    else if rt == lev_rec_tier2_rewind() { "Tier2PureRewindReplay" } else if rt == lev_rec_tier3_defer() { "Tier3DeferToBoundary" }
-    else if rt == lev_rec_tier3_checkpoint() { "Tier3WaveCheckpoint" } else { "Unknown" };
-
-/// Emits the canonical RFC-8259 `"schema":"zed.live_evolve.verify.v1"` verification report.
-lev_format_verify_report_json(c: LevCoord, last_cp: int, last_tier: int, last_rec: int, dup_writes: int) -> Utf8String = {
-    local leaked = lev_verify_conservation(c);
-    local ok = leaked == 0 && c.retired_code_pages == 0 && dup_writes == 0;
-    local p1 = "{\"schema\":\"zed.live_evolve.verify.v1\",\"ok\":" ++ lev_bool_str(ok)
-        ++ ",\"waves_completed\":" ++ lev_int_str(c.waves_completed) ++ ",\"checkpoint\":\"" ++ lev_checkpoint_name(last_cp)
-        ++ "\",\"tier\":" ++ lev_int_str(last_tier) ++ ",\"recovery_tier\":\"" ++ lev_recovery_name(last_rec)
-        ++ "\",\"idempotent_tier2_promotions\":" ++ lev_int_str(c.idemp_promotions)
-        ++ ",\"alpha_cutoffs\":" ++ lev_int_str(c.alpha_cutoffs) ++ ",\"body_cutoffs\":" ++ lev_int_str(c.body_cutoffs);
-    local p2 = ",\"iface_cones\":" ++ lev_int_str(c.iface_cones) ++ ",\"promotions\":" ++ lev_int_str(c.promotions)
-        ++ ",\"retired_code_pages\":" ++ lev_int_str(c.retired_code_pages) ++ ",\"reclaimed_code_pages\":" ++ lev_int_str(c.reclaimed_code_pages)
-        ++ ",\"live_objects\":" ++ lev_int_str(c.live_objects_total) ++ ",\"live_handles\":" ++ lev_int_str(c.live_handles_total)
-        ++ ",\"leaked_objects\":" ++ lev_int_str(leaked) ++ ",\"duplicated_external_writes\":" ++ lev_int_str(dup_writes) ++ "}";
-    p1 ++ p2
-};
-
-// --- Pinned Hardware-PMU Scaling Drivers (all return strictly > 0 on valid runs) ---
-lev_bench_lookup_zero_alloc_o1(c: LevCoord, slot_id: int, probe_alpha: int, probe_sig: int) -> int =
-    if slot_id < 0 || slot_id >= c.slot_count { -1 } else if lev_get(c.slot_tombstoned, slot_id, 0) != 0 { -2 }
-    else {
-        local a = lev_get(c.slot_alpha, slot_id, 0); local s = lev_get(c.slot_sig, slot_id, 0);
-        local cp = if a == probe_alpha && s == probe_sig { lev_cp_alpha_cutoff() } else if s == probe_sig { lev_cp_body_cutoff() } else { lev_cp_iface_cone() };
-        lev_get(c.slot_ver, slot_id, 0) * 10 + cp + c.live_epoch
-    };
-lev_bench_swap_sync_o1(c: LevCoord, slot_id: int, new_alpha: int) -> int = {
-    local sig0 = lev_get(c.slot_sig, slot_id, 1000); local empty: [int] = [];
-    local req = LevPatchReq(
-        slot_id: slot_id, new_alpha: new_alpha, new_sig: sig0, new_mul: 5, new_add: 7, req_caps: lev_cap_live_patch(),
-        zir: fzir_build_affine_fn(5, 7, lev_cap_live_patch()),
-        uses_secret: false, is_untrusted: false, writes_ext: false, force_native: true, dirty_roots: empty, new_root_hash: 9999, capture_changed: false,
+    local sec = lev_check_security(
+        c.cap_mask, req.req_caps, req.new_mul, req.new_add, req.zir,
+        req.uses_secret, req.is_untrusted, req.writes_ext,
     );
-    local out = lev_patch_wave(c, req, lev_idle_stack());
-    if !out.ok || out.checkpoint != lev_cp_body_cutoff() || out.recompiled_count != 1 || out.callers_recompiled != 0 || out.retired_code_pages != 0 { -1 }
-    else { out.slot_version * 100 + out.values_reused_o1 + 1 }
+    if !lev_validate_coord(c) || sid < 0 || sid >= c.slot_count {
+        lev_patch_err(c, lev_err_invalid_params())
+    } else if !lev_cap_subset(lev_cap_live_patch(), c.cap_mask) {
+        lev_patch_err(c, lev_err_cap_denied())
+    } else if lev_get(c.slot_tombstoned, sid, 0) != 0 {
+        lev_patch_err(c, lev_err_fn_removed())
+    } else if sec != lev_ok() { lev_patch_err(c, sec) } else if req.new_alpha == lev_get(c.slot_alpha, sid, 0)
+        && req.new_sig == lev_get(c.slot_sig, sid, 0)
+    {
+        local c1 = c with {
+            waves_completed = c.waves_completed + 1,
+            alpha_cutoffs = c.alpha_cutoffs + 1,
+        };
+        lev_patch_simple(
+            true, lev_ok(), c1, lev_cp_alpha_cutoff(), lev_get(c.slot_ver, sid, 1),
+            lev_get(c.slot_tier, sid, 0), 0, c.active_root_count, 0, 0,
+        )
+    } else {
+        lev_commit_wave(c, req, snap, req.new_sig != lev_get(c.slot_sig, sid, 0))
+    }
 };
-lev_bench_iface_cone_o1(c: LevCoord, slot_id: int) -> int = {
-    local sig0 = lev_get(c.slot_sig, slot_id, 1000); local empty: [int] = [];
-    local req = LevPatchReq(
-        slot_id: slot_id, new_alpha: 88001 + slot_id, new_sig: sig0 + 1, new_mul: 5, new_add: 7, req_caps: lev_cap_live_patch(),
-        zir: fzir_build_affine_fn(5, 7, lev_cap_live_patch()),
-        uses_secret: false, is_untrusted: false, writes_ext: false, force_native: true, dirty_roots: empty, new_root_hash: 9998, capture_changed: false,
-    );
-    local out = lev_patch_wave(c, req, lev_idle_stack());
-    if !out.ok || out.checkpoint != lev_cp_iface_cone() || out.recompiled_count != 2 || out.callers_recompiled != 1 || out.retired_code_pages != 0 { -1 }
-    else { out.slot_version * 100 + out.values_reused_o1 + 1 }
-};
-lev_bench_multiwave_linear(c0: LevCoord) -> int = {
-    local groups = c0.slot_count div 4; local empty: [int] = [];
-    local st = loop g {
-        while g < groups; initial cur = c0; initial acc = 1;
-        local base = g * 4; local new_a = 90000 + g; local new_s = 80000 + g;
-        local req = LevPatchReq(
-            slot_id: base, new_alpha: new_a, new_sig: new_s, new_mul: 3, new_add: g + 1, req_caps: lev_cap_live_patch(),
-            zir: fzir_build_affine_fn(3, g + 1, lev_cap_live_patch()),
-            uses_secret: false, is_untrusted: false, writes_ext: false, force_native: true,
-            dirty_roots: empty, new_root_hash: 7000 + g, capture_changed: false,
-        );
-        local po = lev_patch_wave(cur, req, lev_idle_stack()); local inv = lev_invoke_slot(po.coord, base, 5);
-        cur' = inv.coord;
-        acc' = if po.ok && inv.ok && po.checkpoint == lev_cp_iface_cone() && po.recompiled_count == 2 && po.retired_code_pages == 0 && acc > 0 {
-            ((acc + inv.value + po.recompiled_count) mod 1000000007) + 1
-        } else { -1 };
-    };
-    if st.acc > 0 && st.cur.retired_code_pages == 0 { st.acc } else { -1 }
-};
-lev_bench_linear_scan_neg(c: LevCoord) -> int = loop i { while i < c.slot_count; initial acc = 1; acc' = ((acc + lev_get(c.slot_ver, i, 0) + lev_get(c.slot_alpha, i, 0)) mod 1000000007) + 1; }.acc;

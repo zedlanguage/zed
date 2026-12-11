@@ -51,7 +51,8 @@ lspt_bench_unrelated_body_edit(dag: LspDag, img: UnitImage, host: HostBaseImage,
     if !ed.ok || ed.evaluated != 1 || ed.cutoffs < 1 || !hp.ok || hp.lld_invocations != 0 {
         -1
     } else {
-        ed.evaluated * 1000 + ed.cutoffs * 100 + hp.patched_relocs * 10 + (abs(hp.patch_digest) mod 97) + 1
+        ed.evaluated * 1000 + ed.cutoffs * 100
+            + hp.patched_relocs * 10 + (abs(hp.patch_digest) mod 97) + 1
     }
 };
 
@@ -95,7 +96,9 @@ local lspt_hot_queries_tail(
     };
 
 /// Hot-path hover, definition, and `--by-hash` zero-alloc probe (`1,024 -> 8,192`, `ExpectZero`).
-lspt_bench_hot_queries_zero_alloc(spans: SpanFactIndex, defs: DefIndex, hidx: AlphaHashIndex, seed: int) -> int = {
+lspt_bench_hot_queries_zero_alloc(
+    spans: SpanFactIndex, defs: DefIndex, hidx: AlphaHashIndex, seed: int,
+) -> int = {
     local n = spans.start_off.len;
     if n <= 0 || defs.ref_start.len != n || !hidx.ok || hidx.count != n {
         -1

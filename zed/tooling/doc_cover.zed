@@ -12,8 +12,8 @@ struct CachedEvalOutcome {
     detail_code: int,
 }
 
-/// Consults `cache` under `purity` and `no_cache`; on miss or bypass, stores `(fresh_passed, fresh_detail)`
-/// iff cacheable and `!no_cache`. Impure or `--no-cache` runs never read from or write to `cache`.
+/// Consults `cache` under `purity` and `no_cache`; on miss or bypass, stores
+/// `(fresh_passed, fresh_detail)` iff cacheable and `!no_cache`.
 run_cached_verdict(
     cache: VerdictCache,
     key: VerdictKey,
@@ -133,7 +133,11 @@ doc_cover_bench_cover_aggregate(n: int) -> int = {
             3 -> #matchArm,
             _ -> #failureExit,
         };
-        local st = if (i mod 16) == 0 { #unreachable } else if (i mod 10) == 0 { #uncovered } else { #reached };
+        local st = if (i mod 16) == 0 {
+            #unreachable
+        } else if (i mod 10) == 0 {
+            #uncovered
+        } else { #reached };
         out' = out.push(CoverSite(
             id: i,
             file_id: 0,

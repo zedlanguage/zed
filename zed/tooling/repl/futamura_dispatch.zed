@@ -62,7 +62,12 @@ local fdisp_exec_parity(
 
 struct RfExecIn { s: FutamuraSession, cur_slot: int, line: Bytes }
 
-local rf_exec_body(inp: RfExecIn) -> ReplFutOut | #invalidScript | #unknownCommand | #missingArg | #invalidMode | #invalidArg | #invalidSlot | #fnRemoved | #capDenied | #invalidZir | #invalidConfig | #divByZero | #parityMismatch | #emptyHistory {
+local rf_exec_body(
+    inp: RfExecIn,
+) -> ReplFutOut
+    | #invalidScript | #unknownCommand | #missingArg | #invalidMode | #invalidArg
+    | #invalidSlot | #fnRemoved | #capDenied | #invalidZir | #invalidConfig
+    | #divByZero | #parityMismatch | #emptyHistory {
     local s = inp.s; local cur_slot = inp.cur_slot; local line = inp.line;
     match fparse_command(line) {
         #invalidScript -> #invalidScript, #unknownCommand -> #unknownCommand,
@@ -108,5 +113,8 @@ repl_exec_futamura(
     s: FutamuraSession,
     cur_slot: int,
     line: Bytes,
-) -> ReplFutOut | #invalidScript | #unknownCommand | #missingArg | #invalidMode | #invalidArg | #invalidSlot | #fnRemoved | #capDenied | #invalidZir | #invalidConfig | #divByZero | #parityMismatch | #emptyHistory =
+) -> ReplFutOut
+    | #invalidScript | #unknownCommand | #missingArg | #invalidMode | #invalidArg
+    | #invalidSlot | #fnRemoved | #capDenied | #invalidZir | #invalidConfig
+    | #divByZero | #parityMismatch | #emptyHistory =
     rf_exec_body(RfExecIn(s: s, cur_slot: cur_slot, line: line));

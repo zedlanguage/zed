@@ -2,27 +2,20 @@
 // leak-free live `:redef`/`:undo` (`zed/tooling/repl/futamura.zed`, `PortCaps = []`).
 // Implements `design/05-compilation-and-runtime/08-inverse-futamura-and-live-evolution.md`.
 
-rfut_mode_auto() -> int = 0;
-rfut_mode_interp() -> int = 1;
-rfut_mode_jit() -> int = 2;
-rfut_prof_tiny() -> int = 0;
-rfut_prof_balanced() -> int = 1;
-rfut_prof_throughput() -> int = 2;
-rfut_prof_playground() -> int = 3;
-rfut_cap_eval() -> int = 256;
-rfut_cap_live_patch() -> int = 512;
+rfut_mode_auto() -> int = 0; rfut_mode_interp() -> int = 1; rfut_mode_jit() -> int = 2;
+rfut_prof_tiny() -> int = 0; rfut_prof_balanced() -> int = 1;
+rfut_prof_throughput() -> int = 2; rfut_prof_playground() -> int = 3;
+rfut_cap_eval() -> int = 256; rfut_cap_live_patch() -> int = 512;
 
 struct FutamuraSlot {
     defined: bool, tombstoned: bool, version: int, tier: int, calls: int, threshold: int,
     alpha_hash: int, sig_hash: int, req_caps: int, expr_mul: int, expr_add: int,
     page_id: int, zir: FzirModule,
 }
-
 struct FutamuraUndo {
     valid: bool, slot_id: int, prev_slot: FutamuraSlot,
     dropped_idx: Vec(int), had_sig_change: bool,
 }
-
 struct FutamuraSession {
     slots_cap: int, slot_chunks: Vec(Vec(FutamuraSlot)), slot_binds: Vec(Vec(int)),
     bind_slot: Vec(int), bind_val: Vec(int), bind_state: Vec(int), bind_ver: Vec(int),
@@ -33,18 +26,24 @@ struct FutamuraSession {
     interp_evals: int, native_evals: int, redef_swaps: int,
     alpha_cutoffs: int, sig_invalidations: int, undo: FutamuraUndo,
 }
+struct FutamuraCallOut {
+    session: FutamuraSession, val: int, exec_tier: int, promoted: bool, live_objects: int,
+}
+struct FutamuraRedefOut {
+    session: FutamuraSession, checkpoint: int, swapped: bool,
+    recompiled: bool, dropped: int, clean_preserved: int,
+}
 
-struct FutamuraCallOut { session: FutamuraSession, val: int, exec_tier: int, promoted: bool, live_objects: int }
-struct FutamuraRedefOut { session: FutamuraSession, checkpoint: int, swapped: bool, recompiled: bool, dropped: int, clean_preserved: int }
-
-// --- Capability, Threshold & Chunked-Slot Helpers ---
 rfut_cap_subset(req: int, granted: int) -> bool =
     req >= 0 && req <= 1023 && granted >= 0 && granted <= 1023 && bitAnd(req, granted) == req;
 
-/// Computes the profile-scaled adaptive JIT promotion call threshold from codegen/interp/native costs.
-rfut_jit_threshold(profile: int, codegen_cost: int, interp_cost: int, native_cost: int) -> int | #invalidConfig {
-    if profile < 0 || profile > 3 || codegen_cost <= 0 || native_cost < 0 || interp_cost <= native_cost { #invalidConfig }
-    else {
+/// Computes the profile-scaled adaptive JIT promotion call threshold from execution costs.
+rfut_jit_threshold(
+    profile: int, codegen_cost: int, interp_cost: int, native_cost: int,
+) -> int | #invalidConfig {
+    if profile < 0 || profile > 3 || codegen_cost <= 0
+        || native_cost < 0 || interp_cost <= native_cost
+    { #invalidConfig } else {
         local delta = interp_cost - native_cost;
         local base = ((codegen_cost + delta - 1) div delta) else #divByZero -> 1;
         local raw = if profile == 0 { base * 4 } else if profile == 1 { base }
@@ -53,120 +52,98 @@ rfut_jit_threshold(profile: int, codegen_cost: int, interp_cost: int, native_cos
     }
 }
 
-local rf_empty_slot() -> FutamuraSlot =
-    FutamuraSlot(
-        defined: false, tombstoned: false, version: 0, tier: 0, calls: 0, threshold: 3,
-        alpha_hash: 0, sig_hash: 0, req_caps: 0, expr_mul: 1, expr_add: 0,
-        page_id: -1, zir: fzir_build_affine_fn(1, 0, 0),
-    );
-
+local rf_empty_slot() -> FutamuraSlot = FutamuraSlot(
+    defined: false, tombstoned: false, version: 0, tier: 0, calls: 0, threshold: 3,
+    alpha_hash: 0, sig_hash: 0, req_caps: 0, expr_mul: 1, expr_add: 0,
+    page_id: -1, zir: fzir_build_affine_fn(1, 0, 0),
+);
 local rf_empty_undo() -> FutamuraUndo = {
     local empty: Vec(int) = [];
-    FutamuraUndo(valid: false, slot_id: -1, prev_slot: rf_empty_slot(), dropped_idx: empty, had_sig_change: false)
-};
-
-rfut_dummy_sess() -> FutamuraSession = {
-    local ec: Vec(Vec(FutamuraSlot)) = [];
-    local eb: Vec(Vec(int)) = [];
-    local e: Vec(int) = [];
-    FutamuraSession(
-        slots_cap: 0, slot_chunks: ec, slot_binds: eb, bind_slot: e, bind_val: e, bind_state: e, bind_ver: e,
-        exec_mode: 0, profile: 1, codegen_cost: 30, interp_cost: 11, native_cost: 1,
-        granted_caps: 0, epoch: 0, next_page_id: 1, active_code_pages: 0, retired_code_pages: 0,
-        reclaimed_pages: 0, live_bindings: 0, dropped_bindings: 0, native_compiles: 0,
-        interp_evals: 0, native_evals: 0, redef_swaps: 0, alpha_cutoffs: 0, sig_invalidations: 0,
-        undo: rf_empty_undo(),
+    FutamuraUndo(
+        valid: false, slot_id: -1, prev_slot: rf_empty_slot(),
+        dropped_idx: empty, had_sig_change: false,
     )
 };
-
+rfut_dummy_sess() -> FutamuraSession = {
+    local ec: Vec(Vec(FutamuraSlot)) = []; local eb: Vec(Vec(int)) = []; local e: Vec(int) = [];
+    FutamuraSession(
+        slots_cap: 0, slot_chunks: ec, slot_binds: eb, bind_slot: e, bind_val: e,
+        bind_state: e, bind_ver: e, exec_mode: 0, profile: 1, codegen_cost: 30,
+        interp_cost: 11, native_cost: 1, granted_caps: 0, epoch: 0, next_page_id: 1,
+        active_code_pages: 0, retired_code_pages: 0, reclaimed_pages: 0, live_bindings: 0,
+        dropped_bindings: 0, native_compiles: 0, interp_evals: 0, native_evals: 0,
+        redef_swaps: 0, alpha_cutoffs: 0, sig_invalidations: 0, undo: rf_empty_undo(),
+    )
+};
 rfut_get_slot(s: FutamuraSession, slot_id: int) -> FutamuraSlot = {
     local empty_c: Vec(FutamuraSlot) = [];
     local ch = s.slot_chunks[slot_id div 32] else #outOfBounds -> empty_c;
     ch[slot_id mod 32] else #outOfBounds -> rf_empty_slot()
 };
-
 local rf_slot_set(s: FutamuraSession, slot_id: int, val: FutamuraSlot) -> Vec(Vec(FutamuraSlot)) = {
-    local ci = slot_id div 32;
-    local empty_c: Vec(FutamuraSlot) = [];
+    local ci = slot_id div 32; local empty_c: Vec(FutamuraSlot) = [];
     local ch = s.slot_chunks[ci] else #outOfBounds -> empty_c;
     local ch1 = ch.set(slot_id mod 32, val) else #outOfBounds -> ch;
     s.slot_chunks.set(ci, ch1) else #outOfBounds -> s.slot_chunks
 };
-
 local rf_get_i(v: Vec(int), i: int, fb: int) -> int =
     if i < 0 || i >= v.len { fb } else { v[i] else #outOfBounds -> fb };
 local rf_set_i(v: Vec(int), i: int, val: int) -> Vec(int) = v.set(i, val) else #outOfBounds -> v;
 local rf_drain_retired(s: FutamuraSession, extra_retire: int) -> FutamuraSession = {
-    local total = s.retired_code_pages + extra_retire;
-    if total <= 0 { s }
-    else { s with { epoch = s.epoch + 1, retired_code_pages = 0, reclaimed_pages = s.reclaimed_pages + total } }
+    local tot = s.retired_code_pages + extra_retire;
+    if tot <= 0 { s } else {
+        s with { epoch = s.epoch + 1, retired_code_pages = 0, reclaimed_pages = s.reclaimed_pages + tot }
+    }
 };
-
 struct RfDropOut { state: Vec(int), dropped: int, dropped_idx: Vec(int) }
-
 local rf_drop_slot_bindings(bs: Vec(int), sbinds: Vec(Vec(int)), slot_id: int) -> RfDropOut = {
-    local empty: Vec(int) = [];
-    local idxs = sbinds[slot_id] else #outOfBounds -> empty;
+    local empty: Vec(int) = []; local idxs = sbinds[slot_id] else #outOfBounds -> empty;
     local inv = loop k {
-        while k < idxs.len;
-        initial st = bs; initial dr = 0; initial didx = empty;
+        while k < idxs.len; initial st = bs; initial dr = 0; initial didx = empty;
         local bi = rf_get_i(idxs, k, -1);
         local hit = bi >= 0 && bi < st.len && rf_get_i(st, bi, 2) == 0;
-        st' = if hit { rf_set_i(st, bi, 2) } else { st };
-        dr' = if hit { dr + 1 } else { dr };
+        st' = if hit { rf_set_i(st, bi, 2) } else { st }; dr' = if hit { dr + 1 } else { dr };
         didx' = if hit { didx.push(bi) } else { didx };
     };
     RfDropOut(state: inv.st, dropped: inv.dr, dropped_idx: inv.didx)
 };
-
 struct RfUndoBindsOut { state: Vec(int), post_dropped: int, restored: int }
-
 local rf_undo_slot_bindings(
-    bs: Vec(int), bver: Vec(int), sbinds: Vec(Vec(int)), dropped_idx: Vec(int), slot_id: int, cur_ver: int,
+    bs: Vec(int), bver: Vec(int), sbinds: Vec(Vec(int)),
+    dropped_idx: Vec(int), slot_id: int, cur_ver: int,
 ) -> RfUndoBindsOut = {
-    local empty: Vec(int) = [];
-    local idxs = sbinds[slot_id] else #outOfBounds -> empty;
+    local empty: Vec(int) = []; local idxs = sbinds[slot_id] else #outOfBounds -> empty;
     local p1 = loop k {
-        while k < idxs.len;
-        initial st = bs; initial pd = 0;
-        local bi = rf_get_i(idxs, k, -1);
-        local hit = bi >= 0 && bi < st.len && rf_get_i(st, bi, 2) == 0 && rf_get_i(bver, bi, -1) == cur_ver;
-        st' = if hit { rf_set_i(st, bi, 2) } else { st };
-        pd' = if hit { pd + 1 } else { pd };
+        while k < idxs.len; initial st = bs; initial pd = 0; local bi = rf_get_i(idxs, k, -1);
+        local hit = bi >= 0 && bi < st.len
+            && rf_get_i(st, bi, 2) == 0 && rf_get_i(bver, bi, -1) == cur_ver;
+        st' = if hit { rf_set_i(st, bi, 2) } else { st }; pd' = if hit { pd + 1 } else { pd };
     };
     local p2 = loop k {
-        while k < dropped_idx.len;
-        initial st = p1.st; initial rest = 0;
+        while k < dropped_idx.len; initial st = p1.st; initial rest = 0;
         local bi = rf_get_i(dropped_idx, k, -1);
         local hit = bi >= 0 && bi < st.len && rf_get_i(st, bi, 0) != 0;
-        st' = if hit { rf_set_i(st, bi, 0) } else { st };
-        rest' = if hit { rest + 1 } else { rest };
+        st' = if hit { rf_set_i(st, bi, 0) } else { st }; rest' = if hit { rest + 1 } else { rest };
     };
     RfUndoBindsOut(state: p2.st, post_dropped: p1.pd, restored: p2.rest)
 };
 
 // --- 1. Session Lifecycle, Mode Switching, Define, Call & Adaptive Promotion ---
-
 /// Allocates a chunked 32-slot-per-leaf `FutamuraSession` (`max_slots in 1..=4096`).
-rfut_session_new(max_slots: int, profile: int, mode: int, granted_caps: int) -> FutamuraSession | #invalidConfig {
-    if max_slots <= 0 || max_slots > 4096 || profile < 0 || profile > 3 || mode < 0 || mode > 2 || granted_caps < 0 || granted_caps > 1023 {
-        #invalidConfig
-    } else {
-        local n_chunks = (max_slots + 31) div 32;
-        local zero_slot = rf_empty_slot();
-        local leaf = loop j { while j < 32; initial out: Vec(FutamuraSlot) = []; out' = out.push(zero_slot); }.out;
-        local chunks = loop c { while c < n_chunks; initial out: Vec(Vec(FutamuraSlot)) = []; out' = out.push(leaf); }.out;
-        local empty: Vec(int) = [];
-        local sbinds = loop i { while i < max_slots; initial out: Vec(Vec(int)) = []; out' = out.push(empty); }.out;
-        FutamuraSession(
-            slots_cap: max_slots, slot_chunks: chunks, slot_binds: sbinds,
-            bind_slot: empty, bind_val: empty, bind_state: empty, bind_ver: empty,
-            exec_mode: mode, profile: profile, codegen_cost: 30, interp_cost: 11, native_cost: 1,
-            granted_caps: granted_caps, epoch: 1, next_page_id: 1,
-            active_code_pages: 0, retired_code_pages: 0, reclaimed_pages: 0, live_bindings: 0, dropped_bindings: 0,
-            native_compiles: 0, interp_evals: 0, native_evals: 0, redef_swaps: 0, alpha_cutoffs: 0,
-            sig_invalidations: 0, undo: rf_empty_undo(),
-        )
+rfut_session_new(
+    max_slots: int, profile: int, mode: int, granted_caps: int,
+) -> FutamuraSession | #invalidConfig {
+    if max_slots <= 0 || max_slots > 4096 || profile < 0 || profile > 3
+        || mode < 0 || mode > 2 || granted_caps < 0 || granted_caps > 1023
+    { #invalidConfig } else {
+        local nc = (max_slots + 31) div 32; local zs = rf_empty_slot(); local e: Vec(int) = [];
+        local lf = loop j { while j < 32; initial o: Vec(FutamuraSlot) = []; o' = o.push(zs); }.o;
+        local ck = loop c { while c < nc; initial o: Vec(Vec(FutamuraSlot)) = []; o' = o.push(lf); }.o;
+        local sb = loop i { while i < max_slots; initial o: Vec(Vec(int)) = []; o' = o.push(e); }.o;
+        rfut_dummy_sess() with {
+            slots_cap = max_slots, slot_chunks = ck, slot_binds = sb, exec_mode = mode,
+            profile = profile, granted_caps = granted_caps, epoch = 1,
+        }
     }
 }
 
@@ -182,23 +159,25 @@ local rf_commit_define(
 ) -> FutamuraSession = {
     local old = rfut_get_slot(s, slot_id);
     local retire = if old.defined && old.page_id > 0 { 1 } else { 0 };
-    local go_nat = s.exec_mode == 2;
+    local go_nat = s.exec_mode == 2; local gn = if go_nat { 1 } else { 0 };
     local drop_dep = old.defined && !old.tombstoned && old.sig_hash != sig_hash;
     local empty: Vec(int) = [];
-    local dp = if drop_dep { rf_drop_slot_bindings(s.bind_state, s.slot_binds, slot_id) } else { RfDropOut(state: s.bind_state, dropped: 0, dropped_idx: empty) };
-    local next_undo = if s.undo.valid && s.undo.slot_id == slot_id { rf_empty_undo() } else { s.undo };
+    local dp = if drop_dep {
+        rf_drop_slot_bindings(s.bind_state, s.slot_binds, slot_id)
+    } else { RfDropOut(state: s.bind_state, dropped: 0, dropped_idx: empty) };
+    local next_undo = if s.undo.valid && s.undo.slot_id == slot_id {
+        rf_empty_undo()
+    } else { s.undo };
     local sl = FutamuraSlot(
-        defined: true, tombstoned: false, version: old.version + 1,
-        tier: if go_nat { 1 } else { 0 }, calls: 0, threshold: th,
-        alpha_hash: alpha_hash, sig_hash: sig_hash, req_caps: req_caps,
-        expr_mul: expr_mul, expr_add: expr_add, page_id: if go_nat { s.next_page_id } else { -1 }, zir: m,
+        defined: true, tombstoned: false, version: old.version + 1, tier: gn, calls: 0,
+        threshold: th, alpha_hash: alpha_hash, sig_hash: sig_hash, req_caps: req_caps,
+        expr_mul: expr_mul, expr_add: expr_add,
+        page_id: if go_nat { s.next_page_id } else { -1 }, zir: m,
     );
     local s1 = s with {
         slot_chunks = rf_slot_set(s, slot_id, sl), bind_state = dp.state,
-        next_page_id = s.next_page_id + if go_nat { 1 } else { 0 },
-        active_code_pages = s.active_code_pages - retire + if go_nat { 1 } else { 0 },
-        native_compiles = s.native_compiles + if go_nat { 1 } else { 0 },
-        live_bindings = s.live_bindings - dp.dropped,
+        next_page_id = s.next_page_id + gn, active_code_pages = s.active_code_pages - retire + gn,
+        native_compiles = s.native_compiles + gn, live_bindings = s.live_bindings - dp.dropped,
         dropped_bindings = s.dropped_bindings + dp.dropped, undo = next_undo,
     };
     rf_drain_retired(s1, retire)
@@ -210,9 +189,9 @@ rfut_define_fn(
 ) -> FutamuraSession | #invalidSlot | #invalidConfig | #capDenied {
     if slot_id < 0 || slot_id >= s.slots_cap { #invalidSlot }
     else if alpha_hash < 0 || sig_hash < 0 { #invalidConfig }
-    else if !rfut_cap_subset(256, s.granted_caps) || !rfut_cap_subset(req_caps, s.granted_caps) { #capDenied }
-    else if s.exec_mode == 2 && !rfut_cap_subset(512, s.granted_caps) { #capDenied }
-    else {
+    else if !rfut_cap_subset(256, s.granted_caps) || !rfut_cap_subset(req_caps, s.granted_caps)
+        || (s.exec_mode == 2 && !rfut_cap_subset(512, s.granted_caps))
+    { #capDenied } else {
         match rfut_jit_threshold(s.profile, s.codegen_cost, s.interp_cost, s.native_cost) {
             #invalidConfig -> #invalidConfig,
             th -> rf_commit_define(
@@ -223,40 +202,39 @@ rfut_define_fn(
     }
 }
 
-/// Verifies `m` against `granted_caps` and installs it into `slot_id`, retiring any replaced page.
+/// Verifies `m` against `granted_caps` and installs it into `slot_id`, retiring old pages.
 rfut_define_zir(
     s: FutamuraSession, slot_id: int, m: FzirModule,
 ) -> FutamuraSession | #invalidSlot | #invalidZir | #invalidConfig | #capDenied {
     if slot_id < 0 || slot_id >= s.slots_cap { #invalidSlot }
-    else if !rfut_cap_subset(256, s.granted_caps) { #capDenied }
-    else if s.exec_mode == 2 && !rfut_cap_subset(512, s.granted_caps) { #capDenied }
-    else {
+    else if !rfut_cap_subset(256, s.granted_caps)
+        || (s.exec_mode == 2 && !rfut_cap_subset(512, s.granted_caps))
+    { #capDenied } else {
         match fzir_verify_module(m, s.granted_caps) {
-            #invalidZir -> #invalidZir,
-            #capDenied -> #capDenied,
+            #invalidZir -> #invalidZir, #capDenied -> #capDenied,
             _ -> match rfut_jit_threshold(s.profile, s.codegen_cost, s.interp_cost, s.native_cost) {
                 #invalidConfig -> #invalidConfig,
-                th -> rf_commit_define(s, slot_id, m.alpha_hash, m.sig_hash, 1, 0, m.required_caps, th, m),
+                th -> rf_commit_define(
+                    s, slot_id, m.alpha_hash, m.sig_hash, 1, 0, m.required_caps, th, m,
+                ),
             },
         }
     }
 }
 
 rfut_add_binding(s: FutamuraSession, dep_slot: int, val: int) -> FutamuraSession | #invalidSlot {
-    if dep_slot < -1 || dep_slot >= s.slots_cap { #invalidSlot }
-    else {
+    if dep_slot < -1 || dep_slot >= s.slots_cap { #invalidSlot } else {
         local sl = if dep_slot >= 0 { rfut_get_slot(s, dep_slot) } else { rf_empty_slot() };
-        if dep_slot >= 0 && (!sl.defined || sl.tombstoned) { #invalidSlot }
-        else {
-            local b_idx = s.bind_slot.len;
-            local empty: Vec(int) = [];
+        if dep_slot >= 0 && (!sl.defined || sl.tombstoned) { #invalidSlot } else {
+            local b_idx = s.bind_slot.len; local empty: Vec(int) = [];
             local sb1 = if dep_slot >= 0 {
                 local cur_b = s.slot_binds[dep_slot] else #outOfBounds -> empty;
                 s.slot_binds.set(dep_slot, cur_b.push(b_idx)) else #outOfBounds -> s.slot_binds
             } else { s.slot_binds };
             s with {
-                slot_binds = sb1, bind_slot = s.bind_slot.push(dep_slot), bind_val = s.bind_val.push(val),
-                bind_state = s.bind_state.push(0), bind_ver = s.bind_ver.push(if dep_slot >= 0 { sl.version } else { 0 }),
+                slot_binds = sb1, bind_slot = s.bind_slot.push(dep_slot),
+                bind_val = s.bind_val.push(val), bind_state = s.bind_state.push(0),
+                bind_ver = s.bind_ver.push(if dep_slot >= 0 { sl.version } else { 0 }),
                 live_bindings = s.live_bindings + 1,
             }
         }
@@ -264,49 +242,55 @@ rfut_add_binding(s: FutamuraSession, dep_slot: int, val: int) -> FutamuraSession
 }
 
 local rf_eval_tier(
-    sl: FutamuraSlot, slot_id: int, arg: int, eff_tier: int, eff_pid: int, epoch: int, granted_caps: int,
+    sl: FutamuraSlot, slot_id: int, arg: int, eff_tier: int,
+    eff_pid: int, epoch: int, granted_caps: int,
 ) -> FzirEvalOut | #invalidZir | #capDenied | #divByZero {
     if eff_tier == 0 {
         fzir_eval_zir(sl.zir, arg, granted_caps, 1)
     } else {
-        match fzir_lower_to_wx_page(sl.zir, if eff_pid > 0 { eff_pid } else { 1 }, slot_id, sl.version, epoch, bitOr(granted_caps, 768)) {
+        local pid = if eff_pid > 0 { eff_pid } else { 1 };
+        match fzir_lower_to_wx_page(
+            sl.zir, pid, slot_id, sl.version, epoch, bitOr(granted_caps, 768),
+        ) {
             #invalidZir -> #invalidZir, #capDenied -> #capDenied,
             pg -> fzn_exec_page(pg, arg, granted_caps, 2),
         }
     }
 }
 
-/// Invokes `slot_id` on `arg`, promoting from ZIR interpretation to a W^X native page at `threshold`.
+local rf_call_ok(s: FutamuraSession, v: int, t: int, p: bool) -> FutamuraCallOut =
+    FutamuraCallOut(session: s, val: v, exec_tier: t, promoted: p, live_objects: 0);
+
+/// Invokes `slot_id` on `arg`, promoting from ZIR interpretation to a W^X native page.
 rfut_call_slot(
     s: FutamuraSession, slot_id: int, arg: int,
 ) -> FutamuraCallOut | #invalidSlot | #fnRemoved | #capDenied | #invalidZir | #divByZero {
     if slot_id < 0 || slot_id >= s.slots_cap { #invalidSlot }
-    else if !rfut_cap_subset(256, s.granted_caps) { #capDenied }
-    else {
+    else if !rfut_cap_subset(256, s.granted_caps) { #capDenied } else {
         local sl = rfut_get_slot(s, slot_id);
-        if sl.tombstoned { #fnRemoved }
-        else if !sl.defined { #invalidSlot }
-        else if !rfut_cap_subset(sl.req_caps, s.granted_caps) { #capDenied }
-        else {
-            local new_calls = sl.calls + 1;
-            local can_patch = rfut_cap_subset(512, s.granted_caps);
-            local force_i = s.exec_mode == 1;
-            local promote = !force_i && sl.tier == 0 && can_patch && (s.exec_mode == 2 || new_calls >= sl.threshold);
-            local eff_tier = if force_i { 0 } else if promote { 1 } else { sl.tier };
-            local eff_pid = if promote { s.next_page_id } else { sl.page_id };
-            match rf_eval_tier(sl, slot_id, arg, eff_tier, eff_pid, s.epoch, s.granted_caps) {
+        if sl.tombstoned { #fnRemoved } else if !sl.defined { #invalidSlot }
+        else if !rfut_cap_subset(sl.req_caps, s.granted_caps) { #capDenied } else {
+            local nc = sl.calls + 1; local fi = s.exec_mode == 1;
+            local promote = !fi && sl.tier == 0 && rfut_cap_subset(512, s.granted_caps)
+                && (s.exec_mode == 2 || nc >= sl.threshold);
+            local et = if fi { 0 } else if promote { 1 } else { sl.tier };
+            local epid = if promote { s.next_page_id } else { sl.page_id };
+            match rf_eval_tier(sl, slot_id, arg, et, epid, s.epoch, s.granted_caps) {
                 #invalidZir -> #invalidZir, #capDenied -> #capDenied, #divByZero -> #divByZero,
                 ev -> {
-                    local sl1 = sl with { calls = new_calls, tier = if promote { 1 } else { sl.tier }, page_id = eff_pid };
+                    local pr = if promote { 1 } else { 0 };
+                    local sl1 = sl with {
+                        calls = nc, tier = if promote { 1 } else { sl.tier }, page_id = epid,
+                    };
                     local s1 = s with {
                         slot_chunks = rf_slot_set(s, slot_id, sl1),
-                        next_page_id = s.next_page_id + if promote { 1 } else { 0 },
-                        active_code_pages = s.active_code_pages + if promote { 1 } else { 0 },
-                        native_compiles = s.native_compiles + if promote { 1 } else { 0 },
-                        interp_evals = s.interp_evals + if eff_tier == 0 { 1 } else { 0 },
-                        native_evals = s.native_evals + if eff_tier == 1 { 1 } else { 0 },
+                        next_page_id = s.next_page_id + pr,
+                        active_code_pages = s.active_code_pages + pr,
+                        native_compiles = s.native_compiles + pr,
+                        interp_evals = s.interp_evals + if et == 0 { 1 } else { 0 },
+                        native_evals = s.native_evals + if et == 1 { 1 } else { 0 },
                     };
-                    FutamuraCallOut(session: s1, val: ev.val, exec_tier: eff_tier, promoted: promote, live_objects: 0)
+                    rf_call_ok(s1, ev.val, et, promote)
                 },
             }
         }
@@ -317,37 +301,31 @@ rfut_eval_slot_zir(
     s: FutamuraSession, slot_id: int, arg: int,
 ) -> FutamuraCallOut | #invalidSlot | #fnRemoved | #capDenied | #invalidZir | #divByZero {
     if slot_id < 0 || slot_id >= s.slots_cap { #invalidSlot }
-    else if !rfut_cap_subset(256, s.granted_caps) { #capDenied }
-    else {
+    else if !rfut_cap_subset(256, s.granted_caps) { #capDenied } else {
         local sl = rfut_get_slot(s, slot_id);
-        if sl.tombstoned { #fnRemoved }
-        else if !sl.defined { #invalidSlot }
-        else if !rfut_cap_subset(sl.req_caps, s.granted_caps) { #capDenied }
-        else {
+        if sl.tombstoned { #fnRemoved } else if !sl.defined { #invalidSlot }
+        else if !rfut_cap_subset(sl.req_caps, s.granted_caps) { #capDenied } else {
             match fzir_eval_zir(sl.zir, arg, s.granted_caps, 1) {
                 #invalidZir -> #invalidZir, #capDenied -> #capDenied, #divByZero -> #divByZero,
-                ev -> FutamuraCallOut(
-                    session: s with { interp_evals = s.interp_evals + 1 },
-                    val: ev.val, exec_tier: 0, promoted: false, live_objects: 0,
-                ),
+                ev -> rf_call_ok(s with { interp_evals = s.interp_evals + 1 }, ev.val, 0, false),
             }
         }
     }
 }
 
-rfut_compile_slot_native(s: FutamuraSession, slot_id: int) -> FutamuraSession | #invalidSlot | #fnRemoved | #capDenied {
+rfut_compile_slot_native(
+    s: FutamuraSession, slot_id: int,
+) -> FutamuraSession | #invalidSlot | #fnRemoved | #capDenied {
     if slot_id < 0 || slot_id >= s.slots_cap { #invalidSlot }
-    else if !rfut_cap_subset(768, s.granted_caps) { #capDenied }
-    else {
+    else if !rfut_cap_subset(768, s.granted_caps) { #capDenied } else {
         local sl = rfut_get_slot(s, slot_id);
-        if sl.tombstoned { #fnRemoved }
-        else if !sl.defined { #invalidSlot }
-        else if !rfut_cap_subset(sl.req_caps, s.granted_caps) { #capDenied }
-        else {
+        if sl.tombstoned { #fnRemoved } else if !sl.defined { #invalidSlot }
+        else if !rfut_cap_subset(sl.req_caps, s.granted_caps) { #capDenied } else {
             local retire = if sl.page_id > 0 { 1 } else { 0 };
+            local sl1 = sl with { tier = 1, page_id = s.next_page_id };
             local s1 = s with {
-                slot_chunks = rf_slot_set(s, slot_id, sl with { tier = 1, page_id = s.next_page_id }),
-                next_page_id = s.next_page_id + 1, active_code_pages = s.active_code_pages - retire + 1,
+                slot_chunks = rf_slot_set(s, slot_id, sl1), next_page_id = s.next_page_id + 1,
+                active_code_pages = s.active_code_pages - retire + 1,
                 native_compiles = s.native_compiles + 1,
             };
             rf_drain_retired(s1, retire)
@@ -356,138 +334,154 @@ rfut_compile_slot_native(s: FutamuraSession, slot_id: int) -> FutamuraSession | 
 }
 
 // --- 2. Live `:redef` (Checkpoints 1/2/3), `:remove`, and Atomic `:undo` ---
-
-struct RfRedefIn { s: FutamuraSession, slot_id: int, old: FutamuraSlot, new_alpha: int, new_sig: int, new_mul: int, new_add: int, req_caps: int, m: FzirModule }
+struct RfRedefIn {
+    s: FutamuraSession, slot_id: int, old: FutamuraSlot, new_alpha: int,
+    new_sig: int, new_mul: int, new_add: int, req_caps: int, m: FzirModule,
+}
 local rf_commit_redef_body(inp: RfRedefIn) -> FutamuraRedefOut = {
     local s = inp.s; local old = inp.old;
     if old.alpha_hash == inp.new_alpha && old.sig_hash == inp.new_sig {
         local s1 = s with { alpha_cutoffs = s.alpha_cutoffs + 1 };
-        FutamuraRedefOut(session: s1, checkpoint: 1, swapped: false, recompiled: false, dropped: 0, clean_preserved: s1.live_bindings)
+        FutamuraRedefOut(
+            session: s1, checkpoint: 1, swapped: false, recompiled: false,
+            dropped: 0, clean_preserved: s1.live_bindings,
+        )
     } else {
         local sig_chg = old.sig_hash != inp.new_sig;
         local keep_nat = old.tier == 1 || s.exec_mode == 2;
+        local kn = if keep_nat { 1 } else { 0 };
         local retire = if old.page_id > 0 { 1 } else { 0 };
         local sl1 = old with {
-            version = old.version + 1, tier = if keep_nat { 1 } else { 0 },
-            alpha_hash = inp.new_alpha, sig_hash = inp.new_sig, req_caps = inp.req_caps,
-            expr_mul = inp.new_mul, expr_add = inp.new_add, page_id = if keep_nat { s.next_page_id } else { -1 }, zir = inp.m,
+            version = old.version + 1, tier = kn, alpha_hash = inp.new_alpha,
+            sig_hash = inp.new_sig, req_caps = inp.req_caps, expr_mul = inp.new_mul,
+            expr_add = inp.new_add, page_id = if keep_nat { s.next_page_id } else { -1 },
+            zir = inp.m,
         };
         local empty: Vec(int) = [];
-        local dp = if sig_chg { rf_drop_slot_bindings(s.bind_state, s.slot_binds, inp.slot_id) } else { RfDropOut(state: s.bind_state, dropped: 0, dropped_idx: empty) };
-        local undo_rec = FutamuraUndo(valid: true, slot_id: inp.slot_id, prev_slot: old, dropped_idx: dp.dropped_idx, had_sig_change: sig_chg);
+        local dp = if sig_chg {
+            rf_drop_slot_bindings(s.bind_state, s.slot_binds, inp.slot_id)
+        } else { RfDropOut(state: s.bind_state, dropped: 0, dropped_idx: empty) };
+        local undo_rec = FutamuraUndo(
+            valid: true, slot_id: inp.slot_id, prev_slot: old,
+            dropped_idx: dp.dropped_idx, had_sig_change: sig_chg,
+        );
         local s1 = s with {
             slot_chunks = rf_slot_set(s, inp.slot_id, sl1), bind_state = dp.state,
-            next_page_id = s.next_page_id + if keep_nat { 1 } else { 0 },
-            active_code_pages = s.active_code_pages - retire + if keep_nat { 1 } else { 0 },
-            native_compiles = s.native_compiles + if keep_nat { 1 } else { 0 },
-            live_bindings = s.live_bindings - dp.dropped, dropped_bindings = s.dropped_bindings + dp.dropped,
-            redef_swaps = s.redef_swaps + 1, sig_invalidations = s.sig_invalidations + if sig_chg { 1 } else { 0 },
-            undo = undo_rec,
+            next_page_id = s.next_page_id + kn,
+            active_code_pages = s.active_code_pages - retire + kn,
+            native_compiles = s.native_compiles + kn,
+            live_bindings = s.live_bindings - dp.dropped,
+            dropped_bindings = s.dropped_bindings + dp.dropped, redef_swaps = s.redef_swaps + 1,
+            sig_invalidations = s.sig_invalidations + if sig_chg { 1 } else { 0 }, undo = undo_rec,
         };
         local s2 = rf_drain_retired(s1, retire);
-        FutamuraRedefOut(session: s2, checkpoint: if sig_chg { 3 } else { 2 }, swapped: true, recompiled: keep_nat, dropped: dp.dropped, clean_preserved: s2.live_bindings)
+        FutamuraRedefOut(
+            session: s2, checkpoint: if sig_chg { 3 } else { 2 }, swapped: true,
+            recompiled: keep_nat, dropped: dp.dropped, clean_preserved: s2.live_bindings,
+        )
     }
 };
-
-local rf_commit_redef(s: FutamuraSession, slot_id: int, old: FutamuraSlot, new_alpha: int, new_sig: int, new_mul: int, new_add: int, req_caps: int, m: FzirModule) -> FutamuraRedefOut =
-    rf_commit_redef_body(RfRedefIn(s: s, slot_id: slot_id, old: old, new_alpha: new_alpha, new_sig: new_sig, new_mul: new_mul, new_add: new_add, req_caps: req_caps, m: m));
-
-/// Live-redefines `slot_id` (Checkpoint 1 alpha cutoff, 2 body swap, 3 sig drop) with single-step undo.
+local rf_commit_redef(
+    s: FutamuraSession, slot_id: int, old: FutamuraSlot, new_alpha: int,
+    new_sig: int, new_mul: int, new_add: int, req_caps: int, m: FzirModule,
+) -> FutamuraRedefOut = rf_commit_redef_body(RfRedefIn(
+    s: s, slot_id: slot_id, old: old, new_alpha: new_alpha, new_sig: new_sig,
+    new_mul: new_mul, new_add: new_add, req_caps: req_caps, m: m,
+));
+/// Live-redefines `slot_id` (Checkpoints 1/2/3) with single-step undo.
 rfut_redef_fn(
     s: FutamuraSession, slot_id: int, new_alpha: int, new_sig: int,
     new_mul: int, new_add: int, req_caps: int,
 ) -> FutamuraRedefOut | #invalidSlot | #fnRemoved | #capDenied {
     if slot_id < 0 || slot_id >= s.slots_cap { #invalidSlot }
-    else if !rfut_cap_subset(768, s.granted_caps) || !rfut_cap_subset(req_caps, s.granted_caps) { #capDenied }
-    else {
+    else if !rfut_cap_subset(768, s.granted_caps) || !rfut_cap_subset(req_caps, s.granted_caps) {
+        #capDenied
+    } else {
         local old = rfut_get_slot(s, slot_id);
-        if old.tombstoned { #fnRemoved }
-        else if !old.defined { #invalidSlot }
-        else { rf_commit_redef(s, slot_id, old, new_alpha, new_sig, new_mul, new_add, req_caps, fzir_build_affine_fn(new_mul, new_add, req_caps)) }
+        if old.tombstoned { #fnRemoved } else if !old.defined { #invalidSlot } else {
+            rf_commit_redef(
+                s, slot_id, old, new_alpha, new_sig, new_mul, new_add, req_caps,
+                fzir_build_affine_fn(new_mul, new_add, req_caps),
+            )
+        }
     }
 }
-
 rfut_redef_zir(
     s: FutamuraSession, slot_id: int, m: FzirModule,
 ) -> FutamuraRedefOut | #invalidSlot | #fnRemoved | #capDenied | #invalidZir {
     if slot_id < 0 || slot_id >= s.slots_cap { #invalidSlot }
-    else if !rfut_cap_subset(768, s.granted_caps) { #capDenied }
-    else {
+    else if !rfut_cap_subset(768, s.granted_caps) { #capDenied } else {
         local old = rfut_get_slot(s, slot_id);
-        if old.tombstoned { #fnRemoved }
-        else if !old.defined { #invalidSlot }
-        else {
+        if old.tombstoned { #fnRemoved } else if !old.defined { #invalidSlot } else {
             match fzir_verify_module(m, s.granted_caps) {
                 #invalidZir -> #invalidZir, #capDenied -> #capDenied,
-                _ -> rf_commit_redef(s, slot_id, old, m.alpha_hash, m.sig_hash, 1, 0, m.required_caps, m),
+                _ -> rf_commit_redef(
+                    s, slot_id, old, m.alpha_hash, m.sig_hash, 1, 0, m.required_caps, m,
+                ),
             }
         }
     }
 }
-
-/// Atomically reverts the last `:redef`, restoring invalidated bindings and draining retired pages.
+/// Atomically reverts the last `:redef`, restoring invalidated bindings and draining pages.
 rfut_undo_redef(s: FutamuraSession) -> FutamuraSession | #emptyHistory | #capDenied {
     if !rfut_cap_subset(768, s.granted_caps) { #capDenied }
-    else if !s.undo.valid || rfut_get_slot(s, s.undo.slot_id).tombstoned { #emptyHistory }
-    else {
-        local u = s.undo;
-        local cur = rfut_get_slot(s, u.slot_id);
+    else if !s.undo.valid || rfut_get_slot(s, s.undo.slot_id).tombstoned { #emptyHistory } else {
+        local u = s.undo; local cur = rfut_get_slot(s, u.slot_id);
         local retire = if cur.page_id > 0 { 1 } else { 0 };
-        local need_nat = u.prev_slot.page_id > 0;
-        local base_sl = if need_nat { u.prev_slot with { page_id = s.next_page_id } } else { u.prev_slot };
-        local restored_sl = base_sl with { version = cur.version + 1 };
-        local rest = if u.had_sig_change {
-            rf_undo_slot_bindings(s.bind_state, s.bind_ver, s.slot_binds, u.dropped_idx, u.slot_id, cur.version)
+        local nn = if u.prev_slot.page_id > 0 { 1 } else { 0 };
+        local base_sl = if nn == 1 {
+            u.prev_slot with { page_id = s.next_page_id }
+        } else { u.prev_slot };
+        local p1 = if u.had_sig_change {
+            rf_undo_slot_bindings(
+                s.bind_state, s.bind_ver, s.slot_binds, u.dropped_idx, u.slot_id, cur.version,
+            )
         } else { RfUndoBindsOut(state: s.bind_state, post_dropped: 0, restored: 0) };
-        local s1 = s with {
-            slot_chunks = rf_slot_set(s, u.slot_id, restored_sl), bind_state = rest.state,
-            next_page_id = s.next_page_id + if need_nat { 1 } else { 0 },
-            active_code_pages = s.active_code_pages - retire + if need_nat { 1 } else { 0 },
-            native_compiles = s.native_compiles + if need_nat { 1 } else { 0 },
-            live_bindings = s.live_bindings - rest.post_dropped + rest.restored,
-            dropped_bindings = s.dropped_bindings + rest.post_dropped - rest.restored,
+        rf_drain_retired(s with {
+            slot_chunks = rf_slot_set(s, u.slot_id, base_sl with { version = cur.version + 1 }),
+            bind_state = p1.state, next_page_id = s.next_page_id + nn,
+            active_code_pages = s.active_code_pages - retire + nn,
+            native_compiles = s.native_compiles + nn,
+            live_bindings = s.live_bindings - p1.post_dropped + p1.restored,
+            dropped_bindings = s.dropped_bindings + p1.post_dropped - p1.restored,
             undo = rf_empty_undo(),
-        };
-        rf_drain_retired(s1, retire)
+        }, retire)
     }
 }
-
-/// Tombstones `slot_id`, drops dependent bindings, clears matching undo history, and reclaims pages.
+/// Tombstones `slot_id`, drops dependent bindings, clears undo history, and reclaims pages.
 rfut_remove_fn(s: FutamuraSession, slot_id: int) -> FutamuraSession | #invalidSlot | #capDenied {
     if slot_id < 0 || slot_id >= s.slots_cap { #invalidSlot }
-    else if !rfut_cap_subset(768, s.granted_caps) { #capDenied }
-    else {
+    else if !rfut_cap_subset(768, s.granted_caps) { #capDenied } else {
         local old = rfut_get_slot(s, slot_id);
-        if !old.defined { #invalidSlot }
-        else {
+        if !old.defined || old.tombstoned { #invalidSlot } else {
             local retire = if old.page_id > 0 { 1 } else { 0 };
             local dp = rf_drop_slot_bindings(s.bind_state, s.slot_binds, slot_id);
-            local next_undo = if s.undo.valid && s.undo.slot_id == slot_id { rf_empty_undo() } else { s.undo };
-            local s1 = s with {
+            local nu = if s.undo.valid && s.undo.slot_id == slot_id {
+                rf_empty_undo()
+            } else { s.undo };
+            rf_drain_retired(s with {
                 slot_chunks = rf_slot_set(s, slot_id, old with { tombstoned = true, tier = 0, page_id = -1 }),
                 bind_state = dp.state, active_code_pages = s.active_code_pages - retire,
                 live_bindings = s.live_bindings - dp.dropped,
-                dropped_bindings = s.dropped_bindings + dp.dropped, undo = next_undo,
-            };
-            rf_drain_retired(s1, retire)
+                dropped_bindings = s.dropped_bindings + dp.dropped, undo = nu,
+            }, retire)
         }
     }
 }
-
-/// Conservation check: asserts zero retired pages, exact binding counts, and exact active page accounting.
+/// Conservation check: asserts zero retired pages, exact binding counts, and page accounting.
 rfut_verify_reconciled(s: FutamuraSession) -> bool = {
-    local eq_lens = s.bind_slot.len == s.bind_val.len && s.bind_slot.len == s.bind_state.len && s.bind_slot.len == s.bind_ver.len;
+    local eq_lens = s.bind_slot.len == s.bind_val.len
+        && s.bind_slot.len == s.bind_state.len && s.bind_slot.len == s.bind_ver.len;
     local bc = loop i {
-        while i < s.bind_state.len;
-        initial c = 0; initial bad = false;
-        local is_clean = rf_get_i(s.bind_state, i, 2) == 0;
-        local dep = rf_get_i(s.bind_slot, i, -1);
-        local d_bad = if is_clean && dep >= 0 { local sl = rfut_get_slot(s, dep); !sl.defined || sl.tombstoned } else { false };
+        while i < s.bind_state.len; initial c = 0; initial bad = false;
+        local is_clean = rf_get_i(s.bind_state, i, 2) == 0; local dep = rf_get_i(s.bind_slot, i, -1);
+        local d_bad = if is_clean && dep >= 0 {
+            local sl = rfut_get_slot(s, dep); !sl.defined || sl.tombstoned
+        } else { false };
         c' = c + if is_clean { 1 } else { 0 }; bad' = bad || d_bad;
     };
     local pages_cnt = loop i {
-        while i < s.slots_cap; initial p = 0;
-        local sl = rfut_get_slot(s, i);
+        while i < s.slots_cap; initial p = 0; local sl = rfut_get_slot(s, i);
         p' = p + if sl.defined && !sl.tombstoned && sl.page_id > 0 { 1 } else { 0 };
     }.p;
     eq_lens && !bc.bad && s.retired_code_pages == 0 && bc.c == s.live_bindings

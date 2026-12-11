@@ -1,6 +1,6 @@
 // Thin stdio `zedc mcp` JSON-RPC 2.0 server dispatcher (`zed/tooling/agent_api/mcp_stdio.zed`,
-// `PortCaps = []`). Supports Content-Length and NDJSON framing, initialize/tools-list/tools-call/shutdown
-// lifecycle, O(1) zero-allocation dispatch validation, and fail-closed JSON-RPC 2.0 error codes.
+// `PortCaps = []`). Supports Content-Length and NDJSON framing, initialize/tools-list/tools-call/
+// shutdown lifecycle, O(1) zero-allocation dispatch validation, and fail-closed JSON-RPC errors.
 
 // --- MCP method IDs, tool IDs & JSON-RPC 2.0 error codes ---
 mcp_m_initialize() -> int = 1;
@@ -67,18 +67,27 @@ mcp_digit(d: int) -> Utf8String = match d {
 };
 
 mcp_nat_str(n: int, acc: Utf8String) -> Utf8String =
-    if n < 10 { mcp_digit(n) ++ acc } else { mcp_nat_str(n div 10, mcp_digit(n mod 10) ++ acc) };
+    if n < 10 { mcp_digit(n) ++ acc }
+    else { mcp_nat_str(n div 10, mcp_digit(n mod 10) ++ acc) };
 
 mcp_int_str(n: int) -> Utf8String =
-    if n < 0 { "-" ++ mcp_nat_str(-n, "") } else { mcp_nat_str(n, "") };
+    if n == -9223372036854775807 - 1 {
+        "-9223372036854775808"
+    } else if n < 0 {
+        "-" ++ mcp_nat_str(-n, "")
+    } else {
+        mcp_nat_str(n, "")
+    };
 
 // --- 1. Dual Content-Length / NDJSON Stdio Frame Parser ---
 mcp_has_cl_prefix(bs: Bytes) -> bool =
     bs.len >= 22
-        && mcp_byte(bs, 0) == 67 && mcp_byte(bs, 1) == 111 && mcp_byte(bs, 2) == 110 && mcp_byte(bs, 3) == 116
-        && mcp_byte(bs, 4) == 101 && mcp_byte(bs, 5) == 110 && mcp_byte(bs, 6) == 116 && mcp_byte(bs, 7) == 45
-        && mcp_byte(bs, 8) == 76 && mcp_byte(bs, 9) == 101 && mcp_byte(bs, 10) == 110 && mcp_byte(bs, 11) == 103
-        && mcp_byte(bs, 12) == 116 && mcp_byte(bs, 13) == 104 && mcp_byte(bs, 14) == 58 && mcp_byte(bs, 15) == 32;
+        && mcp_byte(bs, 0) == 67 && mcp_byte(bs, 1) == 111 && mcp_byte(bs, 2) == 110
+        && mcp_byte(bs, 3) == 116 && mcp_byte(bs, 4) == 101 && mcp_byte(bs, 5) == 110
+        && mcp_byte(bs, 6) == 116 && mcp_byte(bs, 7) == 45 && mcp_byte(bs, 8) == 76
+        && mcp_byte(bs, 9) == 101 && mcp_byte(bs, 10) == 110 && mcp_byte(bs, 11) == 103
+        && mcp_byte(bs, 12) == 116 && mcp_byte(bs, 13) == 104 && mcp_byte(bs, 14) == 58
+        && mcp_byte(bs, 15) == 32;
 
 mcp_scan_digits(bs: Bytes, pos: int, acc: int, seen: int) -> McpDigits =
     if pos >= bs.len {
@@ -97,7 +106,8 @@ mcp_scan_digits(bs: Bytes, pos: int, acc: int, seen: int) -> McpDigits =
         }
     };
 
-/// Verifies single JSON object `{ ... }` balance, string quoting, and rejects raw controls (`< 0x20`).
+/// Verifies single JSON object `{ ... }` balance (braces and brackets), string quoting,
+/// and rejects raw controls (`< 0x20`).
 mcp_body_well_formed(bs: Bytes, start: int, blen: int) -> bool =
     if blen < 2 || start < 0 || start + blen > bs.len {
         false
@@ -107,23 +117,39 @@ mcp_body_well_formed(bs: Bytes, start: int, blen: int) -> bool =
         local lp = loop i {
             while i < blen;
             initial ok = true;
-            initial depth = 0;
+            initial stack: [int] = [];
             initial in_str = false;
             initial esc = false;
             local b = mcp_byte(bs, start + i);
-            local bad_ctrl = if in_str { b < 32 } else { b < 32 && b != 9 && b != 10 && b != 13 };
+            local bad_ctrl = if in_str {
+                b < 32
+            } else {
+                b < 32 && b != 9 && b != 10 && b != 13
+            };
             local is_esc = in_str && esc;
-            local next_esc = if in_str && !esc && b == 92 { true } else { false };
+            local next_esc = in_str && !esc && b == 92;
             local next_str = if is_esc { in_str } else if b == 34 { !in_str } else { in_str };
-            local d_delta = if in_str || is_esc { 0 } else if b == 123 { 1 } else if b == 125 { -1 } else { 0 };
-            local next_d = depth + d_delta;
-            local early_close = i + 1 < blen && next_d <= 0 && !next_str;
-            ok' = ok && !bad_ctrl && next_d >= 0 && !early_close;
-            depth' = next_d;
+            local sr = if in_str || is_esc {
+                (stack, false)
+            } else if b == 123 {
+                (stack.push(125), false)
+            } else if b == 91 {
+                (stack.push(93), false)
+            } else if b == 125 || b == 93 {
+                match stack.pop() {
+                    #empty -> (stack, true),
+                    (rest, exp) -> (rest, exp != b),
+                }
+            } else {
+                (stack, false)
+            };
+            local early_close = i + 1 < blen && sr[0].len == 0 && !next_str;
+            ok' = ok && !bad_ctrl && !sr[1] && !early_close;
+            stack' = sr[0];
             in_str' = next_str;
             esc' = next_esc;
         };
-        lp.ok && lp.depth == 0 && !lp.in_str && !lp.esc
+        lp.ok && lp.stack.len == 0 && !lp.in_str && !lp.esc
     };
 
 /// Parses one stdio frame in either `Content-Length: N\r\n\r\n{...}` or single-line NDJSON format,
@@ -142,14 +168,24 @@ mcp_parse_stdio_frame(bs: Bytes) -> McpFrame =
         } else {
             local bstart = d.pos + 4;
             if bs.len - bstart != d.val || !mcp_body_well_formed(bs, bstart, d.val) {
-                McpFrame(ok: false, err_code: mcp_err_parse(), mode: 0, body_start: bstart, body_len: d.val)
+                McpFrame(
+                    ok: false, err_code: mcp_err_parse(), mode: 0,
+                    body_start: bstart, body_len: d.val,
+                )
             } else {
-                McpFrame(ok: true, err_code: mcp_ok(), mode: mcp_frame_content_length(), body_start: bstart, body_len: d.val)
+                McpFrame(
+                    ok: true, err_code: mcp_ok(), mode: mcp_frame_content_length(),
+                    body_start: bstart, body_len: d.val,
+                )
             }
         }
     } else if mcp_byte(bs, 0) == 123 {
         // Line-framed NDJSON: optional trailing LF (or CRLF), zero embedded newlines.
-        local trim1 = if bs.len > 0 && mcp_byte(bs, bs.len - 1) == 10 { bs.len - 1 } else { bs.len };
+        local trim1 = if bs.len > 0 && mcp_byte(bs, bs.len - 1) == 10 {
+            bs.len - 1
+        } else {
+            bs.len
+        };
         local trim2 = if trim1 > 0 && mcp_byte(bs, trim1 - 1) == 13 { trim1 - 1 } else { trim1 };
         local lp = loop i {
             while i < trim2;
@@ -160,7 +196,10 @@ mcp_parse_stdio_frame(bs: Bytes) -> McpFrame =
         if !lp.no_nl || !mcp_body_well_formed(bs, 0, trim2) {
             McpFrame(ok: false, err_code: mcp_err_parse(), mode: 0, body_start: 0, body_len: 0)
         } else {
-            McpFrame(ok: true, err_code: mcp_ok(), mode: mcp_frame_ndjson(), body_start: 0, body_len: trim2)
+            McpFrame(
+                ok: true, err_code: mcp_ok(), mode: mcp_frame_ndjson(),
+                body_start: 0, body_len: trim2,
+            )
         }
     } else {
         McpFrame(ok: false, err_code: mcp_err_parse(), mode: 0, body_start: 0, body_len: 0)
@@ -187,8 +226,14 @@ mcp_lookup_tool_arity(tool_id: int) -> int =
     else if tool_id == 6 { 1 }
     else { -1 };
 
-/// Pure O(1) zero-allocation dispatch validity probe (`ExpectZero`); returns `>= 0` or JSON-RPC error code.
-mcp_dispatch_status_o1(initialized: bool, is_shutdown: bool, method_id: int, tool_id: int, arg_count: int) -> int =
+/// Pure O(1) zero-allocation dispatch validity probe (`ExpectZero`); returns `>= 0` or error code.
+mcp_dispatch_status_o1(
+    initialized: bool,
+    is_shutdown: bool,
+    method_id: int,
+    tool_id: int,
+    arg_count: int,
+) -> int =
     if is_shutdown {
         mcp_err_invalid_request()
     } else if method_id == mcp_m_initialize() {
@@ -237,36 +282,50 @@ mcp_handle_request(
     arg_count: int,
     payload_digest: int,
 ) -> McpDispatchResult = {
-    local st = mcp_dispatch_status_o1(srv.initialized, srv.is_shutdown, method_id, tool_id, arg_count);
+    local st = mcp_dispatch_status_o1(
+        srv.initialized, srv.is_shutdown, method_id, tool_id, arg_count,
+    );
     if st < 0 {
-        McpDispatchResult(ok: false, err_code: st, srv: srv, result_code: st, response_json: mcp_error_envelope(req_id, st))
+        McpDispatchResult(
+            ok: false, err_code: st, srv: srv, result_code: st,
+            response_json: mcp_error_envelope(req_id, st),
+        )
     } else if method_id == mcp_m_initialize() {
         local s1 = McpServer(
             initialized: true, is_shutdown: false, protocol_version: srv.protocol_version,
             workspace_epoch: srv.workspace_epoch, total_calls: srv.total_calls, last_tool_id: 0,
         );
         local js = "{\"jsonrpc\":\"2.0\",\"id\":" ++ mcp_int_str(req_id)
-            ++ ",\"result\":{\"protocolVersion\":\"2025-06-18\",\"serverInfo\":{\"name\":\"zedc-mcp\",\"tools\":"
+            ++ ",\"result\":{\"protocolVersion\":\"2025-06-18\","
+            ++ "\"serverInfo\":{\"name\":\"zedc-mcp\",\"tools\":"
             ++ mcp_int_str(mcp_tool_count()) ++ "}}}";
         McpDispatchResult(ok: true, err_code: mcp_ok(), srv: s1, result_code: 1, response_json: js)
     } else if method_id == mcp_m_tools_list() {
-        McpDispatchResult(ok: true, err_code: mcp_ok(), srv: srv, result_code: mcp_tool_count(), response_json: mcp_tools_list_json(req_id))
+        McpDispatchResult(
+            ok: true, err_code: mcp_ok(), srv: srv, result_code: mcp_tool_count(),
+            response_json: mcp_tools_list_json(req_id),
+        )
     } else if method_id == mcp_m_tools_call() {
         local s1 = McpServer(
             initialized: true, is_shutdown: false, protocol_version: srv.protocol_version,
-            workspace_epoch: srv.workspace_epoch + 1, total_calls: srv.total_calls + 1, last_tool_id: tool_id,
+            workspace_epoch: srv.workspace_epoch + 1, total_calls: srv.total_calls + 1,
+            last_tool_id: tool_id,
         );
         local js = "{\"jsonrpc\":\"2.0\",\"id\":" ++ mcp_int_str(req_id)
             ++ ",\"result\":{\"tool\":\"" ++ mcp_tool_name(tool_id)
             ++ "\",\"epoch\":" ++ mcp_int_str(s1.workspace_epoch)
             ++ ",\"digest\":" ++ mcp_int_str(abs(payload_digest)) ++ "}}";
-        McpDispatchResult(ok: true, err_code: mcp_ok(), srv: s1, result_code: tool_id, response_json: js)
+        McpDispatchResult(
+            ok: true, err_code: mcp_ok(), srv: s1, result_code: tool_id, response_json: js,
+        )
     } else {
         local s1 = McpServer(
             initialized: true, is_shutdown: true, protocol_version: srv.protocol_version,
-            workspace_epoch: srv.workspace_epoch, total_calls: srv.total_calls, last_tool_id: srv.last_tool_id,
+            workspace_epoch: srv.workspace_epoch, total_calls: srv.total_calls,
+            last_tool_id: srv.last_tool_id,
         );
-        local js = "{\"jsonrpc\":\"2.0\",\"id\":" ++ mcp_int_str(req_id) ++ ",\"result\":{\"shutdown\":true}}";
+        local js = "{\"jsonrpc\":\"2.0\",\"id\":" ++ mcp_int_str(req_id)
+            ++ ",\"result\":{\"shutdown\":true}}";
         McpDispatchResult(ok: true, err_code: mcp_ok(), srv: s1, result_code: 0, response_json: js)
     }
 };

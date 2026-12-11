@@ -135,17 +135,21 @@ prof_override(
             code_size_weight: base.code_size_weight,
             memo_budget_bytes: if memo_bytes >= 0 { memo_bytes } else { base.memo_budget_bytes },
             mem_weight: if mem_weight >= 0 { mem_weight } else { base.mem_weight },
-            max_untrusted_entries: if max_untrusted >= 0 { max_untrusted } else { base.max_untrusted_entries },
+            max_untrusted_entries: if max_untrusted >= 0 {
+                max_untrusted
+            } else { base.max_untrusted_entries },
         )
     }
 }
 
 /// Rule 1: constant folding (always on when `S0`, pure, non-secret, compact).
 prof_rule_fold(stratum: int, is_secret: bool, is_impure: bool, c_eval: int, s_val: int) -> bool =
-    stratum == 0 && !is_secret && !is_impure && c_eval >= 0 && c_eval <= PROF_W_FOLD() && s_val >= 0 && s_val <= PROF_S_CODE_DEFAULT();
+    stratum == 0 && !is_secret && !is_impure
+        && c_eval >= 0 && c_eval <= PROF_W_FOLD()
+        && s_val >= 0 && s_val <= PROF_S_CODE_DEFAULT();
 
 /// Rule 2A/2B: compile-time PE / static LUT emission via Jones's Trick.
-/// Non-overridable Axis 4 ceiling: never admits `#secret` / `@cryptosafe` or impure nodes.
+/// Non-overridable Axis 4 ceiling: never admits `#secret` / `@cryptosafe`, impure, or `H_inf`.
 prof_rule_lut_bytes(
     p: ProfSpec,
     stratum: int,
@@ -161,11 +165,13 @@ prof_rule_lut_bytes(
     if p.status != 0 || is_secret || is_impure || c_eval <= 0 || s_val <= 0 || e_runs <= 0 {
         -1
     } else if stratum == 0 {
-        local extra_b = if s_val > PROF_S_CODE_DEFAULT() { s_val - PROF_S_CODE_DEFAULT() } else { 0 };
+        local extra_b = if s_val > PROF_S_CODE_DEFAULT() {
+            s_val - PROF_S_CODE_DEFAULT()
+        } else { 0 };
         local lhs = e_runs * (c_eval - PROF_C_CONST_LOAD());
         local rhs = p.compile_weight * c_eval + p.code_size_weight * extra_b;
         if c_eval <= rem_work && s_val <= rem_lut && lhs > rhs { s_val } else { -1 }
-    } else if dom_k > 0 {
+    } else if dom_k > 0 && stratum < 4 {
         local elem_b = if s_val < 8 { 8 } else { s_val };
         local s_lut = dom_k * elem_b;
         local w_lut = dom_k * c_eval;
@@ -191,10 +197,12 @@ prof_rule_hoist(
     min_trips: int,
 ) -> bool {
     local trap_safe = !is_fallible || is_total || min_trips >= 1 || has_lazy_guard;
-    if p.status != 0 || (stratum != 1 && stratum != 2) || is_secret || is_impure || !trap_safe || c_eval <= 0 {
+    if p.status != 0 || (stratum != 1 && stratum != 2) || is_secret || is_impure
+        || !trap_safe || c_eval <= 0 || s_val < 0 || min_trips < 0
+    {
         false
     } else if s_val <= 32 && min_trips >= 2 {
-        // Register-sized values with proved reuse hoist unconditionally with zero hash-table overhead.
+        // Register-sized values with proved reuse hoist unconditionally.
         true
     } else {
         local reuse = if min_trips > 1 { min_trips - 1 } else { 1 };
@@ -217,13 +225,18 @@ prof_rule_memo_density(
     downstream_cost: int,
     is_narrow: bool,
 ) -> int {
-    if p.status != 0 || !reactive_on || p.memo_budget_bytes <= 0 || stratum != 3 || is_secret || is_impure || c_eval < PROF_TAU_MEMO() {
+    if p.status != 0 || !reactive_on || p.memo_budget_bytes <= 0 || stratum != 3
+        || is_secret || is_impure || c_eval < PROF_TAU_MEMO()
+        || s_val < 0 || e_waves <= 0 || p_hit_pct <= 0 || p_hit_pct > 100 || downstream_cost < 0
+    {
         0
     } else {
         local s_entry = PROF_S_META_BYTES() + (if s_val < 8 { 8 } else { s_val });
         local saved_100 = e_waves * p_hit_pct * (c_eval - PROF_C_LOOKUP());
         local cost_100 = 100 * (PROF_C_INSERT() + p.mem_weight * s_entry);
-        local cutoff_bonus_100 = if is_narrow { e_waves * p_hit_pct * downstream_cost } else { 0 };
+        local cutoff_bonus_100 = if is_narrow {
+            e_waves * p_hit_pct * downstream_cost
+        } else { 0 };
         local total_benefit_100 = saved_100 + cutoff_bonus_100;
         if total_benefit_100 <= cost_100 {
             0
@@ -237,9 +250,15 @@ prof_rule_memo_density(
 
 /// O(1) zero-allocation profile & InitOnce metadata lookup (`ExpectZero` PMU scaling).
 prof_o1_lookup(n: int) -> int {
-    local k = (if n < 0 { -n } else { n }) mod 4;
-    local lut_b = if k == 0 { 4096 } else if k == 1 { 65536 } else if k == 2 { 1048576 } else { 32768 };
-    local memo_b = if k == 0 { 0 } else if k == 1 { 4194304 } else if k == 2 { 67108864 } else { 16777216 };
+    local k = if n == -9223372036854775807 - 1 {
+        0
+    } else {
+        (if n < 0 { -n } else { n }) mod 4
+    };
+    local lut_b = if k == 0 { 4096 } else if k == 1 { 65536 }
+        else if k == 2 { 1048576 } else { 32768 };
+    local memo_b = if k == 0 { 0 } else if k == 1 { 4194304 }
+        else if k == 2 { 67108864 } else { 16777216 };
     local w_code = if k == 0 { 16 } else if k == 1 { 4 } else if k == 2 { 1 } else { 8 };
     local joined = prof_stratum_join(k, 1);
     (lut_b div 1024) + (memo_b div 65536) + w_code + joined
@@ -252,10 +271,18 @@ prof_self_check() -> int {
     local p_pg = prof_by_id(PROF_ID_PLAYGROUND());
     local p_bad = prof_by_id(99);
     local p_ov = prof_override(PROF_ID_PLAYGROUND(), 8388608, 16384, 2, 512);
-    local ok_ids = if p_tiny.memo_budget_bytes == 0 && p_bal.lut_code_budget_bytes == 65536 && p_thr.memo_budget_bytes == 67108864 && p_pg.memo_budget_bytes == 16777216 && p_bad.status == -1 && p_ov.memo_budget_bytes == 8388608 { 1 } else { 0 };
-    local ok_sec = if prof_rule_lut_bytes(p_thr, 3, true, false, 500, 8, 8, 1000, 100000, 100000) == -1 && prof_rule_memo_density(p_pg, true, 3, true, false, 500, 8, 20, 80, 1000, true) == 0 { 1 } else { 0 };
-    local ok_trap = if !prof_rule_hoist(p_bal, 2, false, false, true, false, false, 200, 8, 0) && prof_rule_hoist(p_bal, 2, false, false, true, false, true, 200, 8, 0) { 1 } else { 0 };
-    local ok_memo = if prof_rule_memo_density(p_tiny, true, 3, false, false, 200, 8, 20, 80, 400, true) == 0 && prof_rule_memo_density(p_pg, true, 3, false, false, 200, 8, 20, 80, 400, true) > 0 { 1 } else { 0 };
+    local ok_ids = if p_tiny.memo_budget_bytes == 0 && p_bal.lut_code_budget_bytes == 65536
+        && p_thr.memo_budget_bytes == 67108864 && p_pg.memo_budget_bytes == 16777216
+        && p_bad.status == -1 && p_ov.memo_budget_bytes == 8388608 { 1 } else { 0 };
+    local ok_sec = if prof_rule_lut_bytes(p_thr, 3, true, false, 500, 8, 8, 1000, 100000, 100000) == -1
+        && prof_rule_memo_density(p_pg, true, 3, true, false, 500, 8, 20, 80, 1000, true) == 0
+    { 1 } else { 0 };
+    local ok_trap = if !prof_rule_hoist(p_bal, 2, false, false, true, false, false, 200, 8, 0)
+        && prof_rule_hoist(p_bal, 2, false, false, true, false, true, 200, 8, 0)
+    { 1 } else { 0 };
+    local ok_memo = if prof_rule_memo_density(p_tiny, true, 3, false, false, 200, 8, 20, 80, 400, true) == 0
+        && prof_rule_memo_density(p_pg, true, 3, false, false, 200, 8, 20, 80, 400, true) > 0
+    { 1 } else { 0 };
     (ok_ids + ok_sec + ok_trap + ok_memo) * 10000 + prof_o1_lookup(3)
 }
 

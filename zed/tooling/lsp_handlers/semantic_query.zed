@@ -126,8 +126,13 @@ sq_search_by_type(decls: Vec(DeclSig), q: QuerySig) -> Vec(int) =
     loop i {
         while i < decls.len;
         initial hits: Vec(int) = [];
-        local d = decls[i] else #outOfBounds -> DeclSig(decl_id: -1, alpha_hash: 0, arg_count: -1, arg0_mask: 0, arg1_mask: 0, ret_mask: 0, arg0_unit: 0, arg1_unit: 0, ret_unit: 0, fail_mask: 0, is_pure: false, writes_ext: true);
-        hits' = if d.decl_id >= 0 && sq_sig_matches_query(d, q) { hits.push(d.decl_id) } else { hits };
+        local d = decls[i] else #outOfBounds -> DeclSig(
+            decl_id: -1, alpha_hash: 0, arg_count: -1, arg0_mask: 0, arg1_mask: 0, ret_mask: 0,
+            arg0_unit: 0, arg1_unit: 0, ret_unit: 0, fail_mask: 0, is_pure: false, writes_ext: true,
+        );
+        hits' = if d.decl_id >= 0 && sq_sig_matches_query(d, q) {
+            hits.push(d.decl_id)
+        } else { hits };
     }.hits;
 
 // --- 2. Alpha-Normalizing Expression Hasher (Parameter-Name & Whitespace Invariant) ---
@@ -142,12 +147,14 @@ local sq_skip_line_comment(bs: Bytes, pos: int, n: int) -> int =
     if pos >= n || sq_byte(bs, pos) == 10 { pos } else { sq_skip_line_comment(bs, pos + 1, n) };
 
 local sq_read_id_end(bs: Bytes, pos: int, n: int) -> int =
-    if pos >= n || !sq_is_id_char(sq_byte(bs, pos)) { pos } else { sq_read_id_end(bs, pos + 1, n) };
+    if pos >= n || !sq_is_id_char(sq_byte(bs, pos)) { pos }
+    else { sq_read_id_end(bs, pos + 1, n) };
 
 local sq_is_digit(b: int) -> bool = b >= 48 && b <= 57;
 
 local sq_read_num_end(bs: Bytes, pos: int, n: int) -> int =
-    if pos >= n || !sq_is_digit(sq_byte(bs, pos)) { pos } else { sq_read_num_end(bs, pos + 1, n) };
+    if pos >= n || !sq_is_digit(sq_byte(bs, pos)) { pos }
+    else { sq_read_num_end(bs, pos + 1, n) };
 
 local sq_alpha_hash_tail(bs: Bytes, pos: int, n: int, p0_h: int, p1_h: int, acc: int) -> int =
     if pos >= n {
@@ -161,13 +168,7 @@ local sq_alpha_hash_tail(bs: Bytes, pos: int, n: int, p0_h: int, p1_h: int, acc:
         } else if sq_is_id_start(b) {
             local e = sq_read_id_end(bs, pos, n);
             local th = sq_token_hash(bs, pos, e);
-            local canon = if th == p0_h {
-                1000001
-            } else if th == p1_h {
-                1000002
-            } else {
-                th
-            };
+            local canon = if th == p0_h { 1000001 } else if th == p1_h { 1000002 } else { th };
             sq_alpha_hash_tail(bs, e, n, p0_h, p1_h, (acc * 131 + canon + 19) mod 1000000007)
         } else if sq_is_digit(b) {
             local e = sq_read_num_end(bs, pos, n);
@@ -178,7 +179,7 @@ local sq_alpha_hash_tail(bs: Bytes, pos: int, n: int, p0_h: int, p1_h: int, acc:
         }
     };
 
-/// Hashes expression `bs` ignoring whitespace/comments and alpha-normalizing parameter hashes `p0_h`/`p1_h`.
+/// Hashes `bs` ignoring whitespace/comments and alpha-normalizing parameter hashes `p0_h`/`p1_h`.
 sq_alpha_hash_expr(bs: Bytes, p0_h: int, p1_h: int) -> int =
     sq_alpha_hash_tail(bs, 0, bs.len, p0_h, p1_h, 2166136261);
 
@@ -221,7 +222,10 @@ local sq_probe_insert_slot(slots_hash: Vec(int), key: int, pos: int, mask: int, 
 /// Builds a flat open-addressed alpha-hash index in O(N) (load factor <= 0.5, sentinel `-1`).
 sq_build_hash_index(decl_ids: Vec(int), alpha_hashes: Vec(int)) -> AlphaHashIndex =
     if decl_ids.len != alpha_hashes.len {
-        AlphaHashIndex(ok: false, cap: 0, mask: 0, count: 0, slots_hash: [], slots_head: [], slots_count: [], decl_ids: [], next_idx: [])
+        AlphaHashIndex(
+            ok: false, cap: 0, mask: 0, count: 0,
+            slots_hash: [], slots_head: [], slots_count: [], decl_ids: [], next_idx: [],
+        )
     } else {
         local n = decl_ids.len;
         local cap = sq_next_pow2_cap(if n * 2 < 8 { 8 } else { n * 2 }, 8, 24);
@@ -250,18 +254,14 @@ sq_build_hash_index(decl_ids: Vec(int), alpha_hashes: Vec(int)) -> AlphaHashInde
             nxt' = if ok_step { sq_vset(nxt, i, prev_head) } else { nxt };
         };
         if st.err {
-            AlphaHashIndex(ok: false, cap: 0, mask: 0, count: 0, slots_hash: [], slots_head: [], slots_count: [], decl_ids: [], next_idx: [])
+            AlphaHashIndex(
+                ok: false, cap: 0, mask: 0, count: 0,
+                slots_hash: [], slots_head: [], slots_count: [], decl_ids: [], next_idx: [],
+            )
         } else {
             AlphaHashIndex(
-                ok: true,
-                cap: cap,
-                mask: mask,
-                count: n,
-                slots_hash: st.s_hash,
-                slots_head: st.s_head,
-                slots_count: st.s_cnt,
-                decl_ids: decl_ids,
-                next_idx: st.nxt,
+                ok: true, cap: cap, mask: mask, count: n, slots_hash: st.s_hash,
+                slots_head: st.s_head, slots_count: st.s_cnt, decl_ids: decl_ids, next_idx: st.nxt,
             )
         }
     };
@@ -271,7 +271,8 @@ sq_lookup_by_hash_scalar(idx: AlphaHashIndex, target_hash: int) -> int =
     if !idx.ok || target_hash < 0 || idx.cap <= 0 {
         0
     } else {
-        local slot = sq_probe_find_slot(idx.slots_hash, target_hash, sq_slot_start(target_hash, idx.mask), idx.mask, idx.cap);
+        local st0 = sq_slot_start(target_hash, idx.mask);
+        local slot = sq_probe_find_slot(idx.slots_hash, target_hash, st0, idx.mask, idx.cap);
         if slot < 0 {
             0
         } else {
@@ -282,13 +283,16 @@ sq_lookup_by_hash_scalar(idx: AlphaHashIndex, target_hash: int) -> int =
         }
     };
 
-local sq_collect_chain(decl_ids: Vec(int), next_idx: Vec(int), cur: int, acc: Vec(int), fuel: int) -> Vec(int) =
+local sq_collect_chain(
+    decl_ids: Vec(int), next_idx: Vec(int), cur: int, acc: Vec(int), fuel: int,
+) -> Vec(int) =
     if fuel <= 0 || cur < 0 {
         acc
     } else {
-        local did = sq_vget(decl_ids, cur, -1);
-        local nxt = sq_vget(next_idx, cur, -1);
-        sq_collect_chain(decl_ids, next_idx, nxt, acc.push(did), fuel - 1)
+        sq_collect_chain(
+            decl_ids, next_idx, sq_vget(next_idx, cur, -1),
+            acc.push(sq_vget(decl_ids, cur, -1)), fuel - 1,
+        )
     };
 
 /// Full `--by-hash` lookup returning every matching declaration ID across the workspace.
@@ -296,20 +300,26 @@ sq_lookup_by_hash_all(idx: AlphaHashIndex, target_hash: int) -> Vec(int) =
     if !idx.ok || target_hash < 0 || idx.cap <= 0 {
         []
     } else {
-        local slot = sq_probe_find_slot(idx.slots_hash, target_hash, sq_slot_start(target_hash, idx.mask), idx.mask, idx.cap);
+        local st0 = sq_slot_start(target_hash, idx.mask);
+        local slot = sq_probe_find_slot(idx.slots_hash, target_hash, st0, idx.mask, idx.cap);
         if slot < 0 {
             []
         } else {
-            sq_collect_chain(idx.decl_ids, idx.next_idx, sq_vget(idx.slots_head, slot, -1), [], idx.count + 1)
+            sq_collect_chain(
+                idx.decl_ids, idx.next_idx, sq_vget(idx.slots_head, slot, -1), [], idx.count + 1,
+            )
         }
     };
 
 // --- 4. Linear O(N) `--duplicates` Alpha-Hash Grouping ---
-/// Groups declarations with identical `alpha_hashes` in O(N), reporting all groups of size `>= 2`.
+/// Groups declarations with identical `alpha_hashes` in O(N), reporting groups of size `>= 2`.
 sq_find_duplicates(decl_ids: Vec(int), alpha_hashes: Vec(int)) -> DupReport = {
     local idx = sq_build_hash_index(decl_ids, alpha_hashes);
     if !idx.ok {
-        DupReport(ok: false, total_decls: 0, duplicate_groups: 0, duplicate_decls: 0, group_hashes: [], group_counts: [])
+        DupReport(
+            ok: false, total_decls: 0, duplicate_groups: 0,
+            duplicate_decls: 0, group_hashes: [], group_counts: [],
+        )
     } else {
         local st = loop s {
             while s < idx.cap;
@@ -324,12 +334,8 @@ sq_find_duplicates(decl_ids: Vec(int), alpha_hashes: Vec(int)) -> DupReport = {
             dup_decls' = if is_dup { dup_decls + cnt } else { dup_decls };
         };
         DupReport(
-            ok: true,
-            total_decls: idx.count,
-            duplicate_groups: st.g_hashes.len,
-            duplicate_decls: st.dup_decls,
-            group_hashes: st.g_hashes,
-            group_counts: st.g_counts,
+            ok: true, total_decls: idx.count, duplicate_groups: st.g_hashes.len,
+            duplicate_decls: st.dup_decls, group_hashes: st.g_hashes, group_counts: st.g_counts,
         )
     }
 };
@@ -342,7 +348,8 @@ sq_build_synthetic_hash_index(n: int) -> AlphaHashIndex = {
         initial hs: Vec(int) = [];
         ids' = ids.push(i + 1);
         // Every 8th pair shares an alpha hash to exercise duplicate chains cleanly.
-        hs' = hs.push(if (i mod 8) == 7 { ((i - 1) * 26544357 + 17) mod 1000000007 } else { (i * 26544357 + 17) mod 1000000007 });
+        local base = if (i mod 8) == 7 { i - 1 } else { i };
+        hs' = hs.push((base * 26544357 + 17) mod 1000000007);
     };
     sq_build_hash_index(st.ids, st.hs)
 };

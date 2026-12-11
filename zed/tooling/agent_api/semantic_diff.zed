@@ -78,7 +78,9 @@ sdiff_fill(n: int, val: int) -> [int] = {
 sdiff_node_at(ns: [AlphaIrNode], i: int) -> AlphaIrNode =
     ns[i] else #outOfBounds -> AlphaIrNode(kind: 0, op: 0, imm: 0, in0: -1, in1: -1);
 
-sdiff_alpha_dfs(nodes: [AlphaIrNode], stack: [int], rank: [int], order: [int], next_r: int) -> AlphaDfsOut =
+sdiff_alpha_dfs(
+    nodes: [AlphaIrNode], stack: [int], rank: [int], order: [int], next_r: int,
+) -> AlphaDfsOut =
     if stack.len == 0 {
         AlphaDfsOut(rank: rank, order: order)
     } else {
@@ -102,26 +104,32 @@ sdiff_alpha_dfs(nodes: [AlphaIrNode], stack: [int], rank: [int], order: [int], n
 /// Computes a canonical alpha-invariant unit digest via preorder DFS from `root_id`, renumbering
 /// reachable nodes `0..K-1` so binder names, raw node IDs, and dead nodes do not alter the digest.
 sdiff_alpha_unit_digest(nodes: [AlphaIrNode], root_id: int, param_count: int) -> int =
-    if root_id < 0 || root_id >= nodes.len {
+    if param_count < 0 || root_id < 0 || root_id >= nodes.len {
         -1
     } else {
         local empty_s: [int] = [];
         local empty_o: [int] = [];
-        local dfs = sdiff_alpha_dfs(nodes, empty_s.push(root_id), sdiff_fill(nodes.len, -1), empty_o, 0);
+        local dfs = sdiff_alpha_dfs(
+            nodes, empty_s.push(root_id), sdiff_fill(nodes.len, -1), empty_o, 0,
+        );
         local lp = loop i {
             while i < dfs.order.len;
             initial h = sdiff_mix(5381, param_count);
+            initial bad = false;
             local nid = sdiff_get(dfs.order, i, -1);
             local nd = sdiff_node_at(nodes, nid);
+            local bad_in = nd.in0 < -1 || nd.in0 >= nodes.len
+                || nd.in1 < -1 || nd.in1 >= nodes.len;
             local r0 = if nd.in0 >= 0 { sdiff_get(dfs.rank, nd.in0, -1) } else { -1 };
             local r1 = if nd.in1 >= 0 { sdiff_get(dfs.rank, nd.in1, -1) } else { -1 };
             local h1 = sdiff_mix(sdiff_mix(sdiff_mix(h, nd.kind), nd.op), nd.imm);
+            bad' = bad || bad_in;
             h' = sdiff_mix(sdiff_mix(h1, r0 + 1), r1 + 1);
         };
-        lp.h
+        if lp.bad { -1 } else { lp.h }
     };
 
-/// O(1) zero-allocation early-cutoff probe checking if unit `slot` kept identical ID, sig, and body hashes.
+/// O(1) zero-allocation early-cutoff probe checking if `slot` kept identical ID, sig, and body.
 sdiff_alpha_unchanged_fast(old_snap: UnitSnapshot, new_snap: UnitSnapshot, slot: int) -> int =
     if slot < 0 || slot >= old_snap.unit_ids.len || slot >= new_snap.unit_ids.len {
         -1
@@ -145,21 +153,14 @@ sdiff_strictly_sorted(xs: [int]) -> bool = {
 };
 
 sdiff_merge_snaps(
-    a: UnitSnapshot,
-    b: UnitSnapshot,
-    i: int,
-    j: int,
-    add: int,
-    rem: int,
-    sc: int,
-    bc: int,
-    unc: int,
-    seeds: [int],
+    a: UnitSnapshot, b: UnitSnapshot, i: int, j: int,
+    add: int, rem: int, sc: int, bc: int, unc: int, seeds: [int],
 ) -> SemanticDiffReport =
     if i >= a.unit_ids.len && j >= b.unit_ids.len {
         SemanticDiffReport(
             ok: true, err: sdiff_ok(), added_count: add, removed_count: rem,
-            sig_changed_count: sc, body_changed_count: bc, unchanged_count: unc, sig_changed_ids: seeds,
+            sig_changed_count: sc, body_changed_count: bc,
+            unchanged_count: unc, sig_changed_ids: seeds,
         )
     } else if i >= a.unit_ids.len {
         local ub = sdiff_get(b.unit_ids, j, -1);
@@ -182,15 +183,23 @@ sdiff_merge_snaps(
         }
     };
 
-/// Two-pointer O(N1 + N2) diff over strictly sorted `UnitSnapshot`s, collecting signature-changed seed IDs.
+/// Two-pointer O(N1 + N2) diff over strictly sorted `UnitSnapshot`s, collecting seed IDs.
 sdiff_compare_snapshots(a: UnitSnapshot, b: UnitSnapshot) -> SemanticDiffReport = {
     local empty: [int] = [];
     if a.unit_ids.len != a.sig_hashes.len || a.unit_ids.len != a.body_hashes.len
         || b.unit_ids.len != b.sig_hashes.len || b.unit_ids.len != b.body_hashes.len
     {
-        SemanticDiffReport(ok: false, err: sdiff_err_bad_dims(), added_count: 0, removed_count: 0, sig_changed_count: 0, body_changed_count: 0, unchanged_count: 0, sig_changed_ids: empty)
+        SemanticDiffReport(
+            ok: false, err: sdiff_err_bad_dims(), added_count: 0, removed_count: 0,
+            sig_changed_count: 0, body_changed_count: 0, unchanged_count: 0,
+            sig_changed_ids: empty,
+        )
     } else if !sdiff_strictly_sorted(a.unit_ids) || !sdiff_strictly_sorted(b.unit_ids) {
-        SemanticDiffReport(ok: false, err: sdiff_err_unsorted(), added_count: 0, removed_count: 0, sig_changed_count: 0, body_changed_count: 0, unchanged_count: 0, sig_changed_ids: empty)
+        SemanticDiffReport(
+            ok: false, err: sdiff_err_unsorted(), added_count: 0, removed_count: 0,
+            sig_changed_count: 0, body_changed_count: 0, unchanged_count: 0,
+            sig_changed_ids: empty,
+        )
     } else {
         sdiff_merge_snaps(a, b, 0, 0, 0, 0, 0, 0, 0, empty)
     }
@@ -246,9 +255,7 @@ sdiff_bfs_expand(g: ImpactGraph, head: int, st: ConeBfsState) -> ConeBfsState =
         local s1 = sdiff_get(g.rev_off, u + 1, 0);
         local lp = loop k {
             while k < s1 - s0;
-            initial ic = st.in_cone;
-            initial ind = st.indeg;
-            initial q = st.queue;
+            initial ic = st.in_cone; initial ind = st.indeg; initial q = st.queue;
             local v = sdiff_get(g.rev_dst, s0 + k, -1);
             local seen = sdiff_get(ic, v, 0) == 1;
             ic' = if seen { ic } else { sdiff_set(ic, v, 1) };
@@ -258,11 +265,7 @@ sdiff_bfs_expand(g: ImpactGraph, head: int, st: ConeBfsState) -> ConeBfsState =
         sdiff_bfs_expand(g, head + 1, ConeBfsState(in_cone: lp.ic, indeg: lp.ind, queue: lp.q))
     };
 
-struct KahnState {
-    indeg: [int],
-    queue: [int],
-    order: [int],
-}
+struct KahnState { indeg: [int], queue: [int], order: [int] }
 
 sdiff_kahn_drain(g: ImpactGraph, in_cone: [int], head: int, st: KahnState) -> KahnState =
     if head >= st.queue.len {
@@ -274,15 +277,16 @@ sdiff_kahn_drain(g: ImpactGraph, in_cone: [int], head: int, st: KahnState) -> Ka
         local s1 = sdiff_get(g.rev_off, u + 1, 0);
         local lp = loop k {
             while k < s1 - s0;
-            initial ind = st.indeg;
-            initial q = st.queue;
+            initial ind = st.indeg; initial q = st.queue;
             local v = sdiff_get(g.rev_dst, s0 + k, -1);
             local in_c = sdiff_get(in_cone, v, 0) == 1;
             local nxt = sdiff_get(ind, v, 0) - 1;
             ind' = if in_c { sdiff_set(ind, v, nxt) } else { ind };
             q' = if in_c && nxt == 0 { q.push(v) } else { q };
         };
-        sdiff_kahn_drain(g, in_cone, head + 1, KahnState(indeg: lp.ind, queue: lp.q, order: ord2))
+        sdiff_kahn_drain(
+            g, in_cone, head + 1, KahnState(indeg: lp.ind, queue: lp.q, order: ord2),
+        )
     };
 
 /// Computes the transitive reverse-dependency cone from `seeds` in O(V + E) and topologically
@@ -301,14 +305,25 @@ sdiff_compute_impact_worklist(g: ImpactGraph, seeds: [int]) -> ImpactWorklist = 
             local u = sdiff_get(seeds, i, -1);
             local bad = u < 0 || u >= g.node_count;
             local seen = !bad && sdiff_get(ic, u, 0) == 1;
-            err' = if err != sdiff_ok() { err } else if bad { sdiff_err_oob_node() } else { sdiff_ok() };
+            err' = if err != sdiff_ok() {
+                err
+            } else if bad {
+                sdiff_err_oob_node()
+            } else {
+                sdiff_ok()
+            };
             ic' = if bad || seen { ic } else { sdiff_set(ic, u, 1) };
             q' = if bad || seen { q } else { q.push(u) };
         };
         if seed_lp.err != sdiff_ok() {
             ImpactWorklist(ok: false, err: seed_lp.err, cone_size: 0, order: empty)
         } else {
-            local bfs = sdiff_bfs_expand(g, 0, ConeBfsState(in_cone: seed_lp.ic, indeg: sdiff_fill(g.node_count, 0), queue: seed_lp.q));
+            local bfs = sdiff_bfs_expand(
+                g, 0,
+                ConeBfsState(
+                    in_cone: seed_lp.ic, indeg: sdiff_fill(g.node_count, 0), queue: seed_lp.q,
+                ),
+            );
             local cone_size = bfs.queue.len;
             local init_q = loop i {
                 while i < cone_size;
@@ -316,7 +331,10 @@ sdiff_compute_impact_worklist(g: ImpactGraph, seeds: [int]) -> ImpactWorklist = 
                 local u = sdiff_get(bfs.queue, i, -1);
                 q' = if sdiff_get(bfs.indeg, u, 0) == 0 { q.push(u) } else { q };
             };
-            local kahn = sdiff_kahn_drain(g, bfs.in_cone, 0, KahnState(indeg: bfs.indeg, queue: init_q.q, order: empty));
+            local kahn = sdiff_kahn_drain(
+                g, bfs.in_cone, 0,
+                KahnState(indeg: bfs.indeg, queue: init_q.q, order: empty),
+            );
             if kahn.order.len != cone_size {
                 ImpactWorklist(ok: false, err: sdiff_err_cycle(), cone_size: cone_size, order: empty)
             } else {

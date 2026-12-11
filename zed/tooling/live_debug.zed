@@ -75,6 +75,8 @@ local ld_digit(d: int) -> Utf8String = match d {
 local ld_int_str(n: int) -> Utf8String =
     if n == 0 {
         "0"
+    } else if n == -9223372036854775807 - 1 {
+        "-9223372036854775808"
     } else {
         local neg = n < 0;
         local an = if neg { 0 - n } else { n };

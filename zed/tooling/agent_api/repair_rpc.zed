@@ -77,10 +77,17 @@ rpc_hex_nibble(n: int) -> Utf8String = match n {
 };
 
 rpc_nat_str(n: int, acc: Utf8String) -> Utf8String =
-    if n < 10 { rpc_digit(n) ++ acc } else { rpc_nat_str(n div 10, rpc_digit(n mod 10) ++ acc) };
+    if n < 10 { rpc_digit(n) ++ acc }
+    else { rpc_nat_str(n div 10, rpc_digit(n mod 10) ++ acc) };
 
 rpc_int_str(n: int) -> Utf8String =
-    if n < 0 { "-" ++ rpc_nat_str(-n, "") } else { rpc_nat_str(n, "") };
+    if n == -9223372036854775807 - 1 {
+        "-9223372036854775808"
+    } else if n < 0 {
+        "-" ++ rpc_nat_str(-n, "")
+    } else {
+        rpc_nat_str(n, "")
+    };
 
 rpc_hex8(v: int) -> Utf8String = {
     local x = abs(v);
@@ -94,21 +101,8 @@ rpc_hex8(v: int) -> Utf8String = {
     lp.out
 };
 
-rpc_ascii_byte(b: int) -> Utf8String = match b {
-    32 -> " ", 33 -> "!", 35 -> "#", 36 -> "$", 37 -> "%", 38 -> "&", 39 -> "'",
-    40 -> "(", 41 -> ")", 42 -> "*", 43 -> "+", 44 -> ",", 45 -> "-", 46 -> ".", 47 -> "/",
-    48 -> "0", 49 -> "1", 50 -> "2", 51 -> "3", 52 -> "4", 53 -> "5", 54 -> "6", 55 -> "7",
-    56 -> "8", 57 -> "9", 58 -> ":", 59 -> ";", 60 -> "<", 61 -> "=", 62 -> ">", 63 -> "?",
-    64 -> "@", 91 -> "[", 93 -> "]", 94 -> "^", 95 -> "_", 96 -> "`", 123 -> "{", 124 -> "|", 125 -> "}", 126 -> "~",
-    65 -> "A", 66 -> "B", 67 -> "C", 68 -> "D", 69 -> "E", 70 -> "F", 71 -> "G",
-    72 -> "H", 73 -> "I", 74 -> "J", 75 -> "K", 76 -> "L", 77 -> "M", 78 -> "N",
-    79 -> "O", 80 -> "P", 81 -> "Q", 82 -> "R", 83 -> "S", 84 -> "T", 85 -> "U",
-    86 -> "V", 87 -> "W", 88 -> "X", 89 -> "Y", 90 -> "Z",
-    97 -> "a", 98 -> "b", 99 -> "c", 100 -> "d", 101 -> "e", 102 -> "f", 103 -> "g",
-    104 -> "h", 105 -> "i", 106 -> "j", 107 -> "k", 108 -> "l", 109 -> "m", 110 -> "n",
-    111 -> "o", 112 -> "p", 113 -> "q", 114 -> "r", 115 -> "s", 116 -> "t", 117 -> "u",
-    118 -> "v", 119 -> "w", 120 -> "x", 121 -> "y", 122 -> "z", _ -> "?",
-};
+rpc_ascii_byte(b: int) -> Utf8String =
+    if b >= 32 && b <= 126 && b != 34 && b != 92 { from_codepoint(b) } else { "?" };
 
 local rpc_hex4(v: int) -> Utf8String =
     "\\u" ++ rpc_hex_nibble((v div 4096) mod 16) ++ rpc_hex_nibble((v div 256) mod 16)
@@ -225,7 +219,9 @@ emit_repairs_json(rs: [RepairMenuEntry]) -> Utf8String = {
         while i < rs.len;
         initial out = "";
         local sep = if i == 0 { "" } else { "," };
-        local r = rs[i] else #outOfBounds -> RepairMenuEntry(repair_id: 0, safety: 0, expect_hash: 0, verified: false, edit_start: 0, edit_end: 0);
+        local r = rs[i] else #outOfBounds -> RepairMenuEntry(
+            repair_id: 0, safety: 0, expect_hash: 0, verified: false, edit_start: 0, edit_end: 0,
+        );
         out' = out ++ sep ++ emit_repair_entry_json(r);
     };
     "[" ++ lp.out ++ "]"
@@ -286,15 +282,28 @@ sort_edits_loop(xs: [EditSpan], width: int, n: int) -> [EditSpan] =
 sort_edits(xs: [EditSpan]) -> [EditSpan] =
     if xs.len <= 1 { xs } else { sort_edits_loop(xs, 1, xs.len) };
 
-check_sorted_edits(sorted: [EditSpan], doc_len: int, i: int, prev_start: int, prev_end: int, acc_hash: int) -> PatchRpcResult =
+check_sorted_edits(
+    sorted: [EditSpan], doc_len: int, i: int, prev_start: int, prev_end: int, acc_hash: int,
+) -> PatchRpcResult =
     if i >= sorted.len {
-        PatchRpcResult(ok: true, err_code: rpc_ok(), err_atom: "", applied_count: sorted.len, new_hash: acc_hash)
+        PatchRpcResult(
+            ok: true, err_code: rpc_ok(), err_atom: "",
+            applied_count: sorted.len, new_hash: acc_hash,
+        )
     } else {
         local cur = edit_at(sorted, i);
         if cur.start < 0 || cur.end_pos < cur.start || cur.end_pos > doc_len {
-            PatchRpcResult(ok: false, err_code: rpc_err_span_oob(), err_atom: "#spanOutOfBounds", applied_count: 0, new_hash: 0)
-        } else if i > 0 && (cur.start < prev_end || (cur.start == prev_start && cur.end_pos == prev_end)) {
-            PatchRpcResult(ok: false, err_code: rpc_err_overlap(), err_atom: "#overlappingEdits", applied_count: 0, new_hash: 0)
+            PatchRpcResult(
+                ok: false, err_code: rpc_err_span_oob(), err_atom: "#spanOutOfBounds",
+                applied_count: 0, new_hash: 0,
+            )
+        } else if i > 0
+            && (cur.start < prev_end || (cur.start == prev_start && cur.end_pos == prev_end))
+        {
+            PatchRpcResult(
+                ok: false, err_code: rpc_err_overlap(), err_atom: "#overlappingEdits",
+                applied_count: 0, new_hash: 0,
+            )
         } else {
             local h1 = rpc_mix(acc_hash, cur.start * 31 + cur.end_pos * 17 + cur.new_hash);
             check_sorted_edits(sorted, doc_len, i + 1, cur.start, cur.end_pos, h1)
@@ -302,7 +311,7 @@ check_sorted_edits(sorted: [EditSpan], doc_len: int, i: int, prev_start: int, pr
     };
 
 /// Fail-closed patch-apply RPC: validates `doc_len`, `expect_hash == current_hash`, `verified`,
-/// strict-mode draft ban, and sorted non-overlapping spans, returning a mixed `new_hash` on success.
+/// strict-mode draft ban, and sorted non-overlapping spans, returning a mixed `new_hash` on ok.
 apply_verified_patch_rpc(
     doc_len: int,
     current_hash: int,
@@ -313,27 +322,46 @@ apply_verified_patch_rpc(
     edits: [EditSpan],
 ) -> PatchRpcResult =
     if doc_len < 0 {
-        PatchRpcResult(ok: false, err_code: rpc_err_span_oob(), err_atom: "#spanOutOfBounds", applied_count: 0, new_hash: 0)
+        PatchRpcResult(
+            ok: false, err_code: rpc_err_span_oob(), err_atom: "#spanOutOfBounds",
+            applied_count: 0, new_hash: 0,
+        )
     } else if expect_hash != current_hash {
-        PatchRpcResult(ok: false, err_code: rpc_err_stale_hash(), err_atom: "#staleExpectHash", applied_count: 0, new_hash: 0)
+        PatchRpcResult(
+            ok: false, err_code: rpc_err_stale_hash(), err_atom: "#staleExpectHash",
+            applied_count: 0, new_hash: 0,
+        )
     } else if !verified || safety < repair_behavior_preserving() || safety > repair_draft() {
-        PatchRpcResult(ok: false, err_code: rpc_err_unverified(), err_atom: "#unverifiedRepair", applied_count: 0, new_hash: 0)
+        PatchRpcResult(
+            ok: false, err_code: rpc_err_unverified(), err_atom: "#unverifiedRepair",
+            applied_count: 0, new_hash: 0,
+        )
     } else if strict_mode && safety == repair_draft() {
-        PatchRpcResult(ok: false, err_code: rpc_err_strict_draft(), err_atom: "#unverifiedRepair", applied_count: 0, new_hash: 0)
+        PatchRpcResult(
+            ok: false, err_code: rpc_err_strict_draft(), err_atom: "#unverifiedRepair",
+            applied_count: 0, new_hash: 0,
+        )
     } else if edits.len == 0 {
-        PatchRpcResult(ok: false, err_code: rpc_err_span_oob(), err_atom: "#spanOutOfBounds", applied_count: 0, new_hash: 0)
+        PatchRpcResult(
+            ok: false, err_code: rpc_err_span_oob(), err_atom: "#spanOutOfBounds",
+            applied_count: 0, new_hash: 0,
+        )
     } else {
         local sorted = sort_edits(edits);
         check_sorted_edits(sorted, doc_len, 0, -1, -1, rpc_mix(current_hash, sorted.len))
     };
 
-/// O(N) scaling benchmark emitting `n` structured `AgentDiagDoc` records and applying `n` patch RPCs.
+/// O(N) benchmark emitting `n` structured `AgentDiagDoc` records and applying `n` patch RPCs.
 bench_repair_diag_batch(n: int) -> int = {
     local count = if n < 1 { 1 } else { n };
     local lp = loop i {
         while i < count;
         initial acc = 17;
         local cur_h = rpc_mix(i + 1, 7919);
+        local rep = RepairMenuEntry(
+            repair_id: i, safety: repair_behavior_preserving(), expect_hash: cur_h,
+            verified: true, edit_start: i * 16, edit_end: i * 16 + 8,
+        );
         local doc = AgentDiagDoc(
             code_id: (i mod 5) + 1,
             severity: diag_sev_error(),
@@ -341,17 +369,14 @@ bench_repair_diag_batch(n: int) -> int = {
             span_start: i * 16,
             span_end: i * 16 + 8,
             constraints: [1, 2],
-            repairs: [RepairMenuEntry(repair_id: i, safety: repair_behavior_preserving(), expect_hash: cur_h, verified: true, edit_start: i * 16, edit_end: i * 16 + 8)],
+            repairs: [rep],
         );
         local js = emit_diag_doc_json(doc);
+        local e0 = EditSpan(start: i * 16, end_pos: i * 16 + 4, new_hash: i + 100);
+        local e1 = EditSpan(start: i * 16 + 6, end_pos: i * 16 + 10, new_hash: i + 200);
         local pr = apply_verified_patch_rpc(
-            count * 16 + 32,
-            cur_h,
-            cur_h,
-            true,
-            repair_behavior_preserving(),
-            true,
-            [EditSpan(start: i * 16, end_pos: i * 16 + 4, new_hash: i + 100), EditSpan(start: i * 16 + 6, end_pos: i * 16 + 10, new_hash: i + 200)],
+            count * 16 + 32, cur_h, cur_h, true,
+            repair_behavior_preserving(), true, [e0, e1],
         );
         acc' = if pr.ok { rpc_mix(acc, js.len + pr.new_hash) } else { -1 };
     };

@@ -37,10 +37,17 @@ evals_digit(d: int) -> Utf8String = match d {
 };
 
 evals_nat_str(n: int, acc: Utf8String) -> Utf8String =
-    if n < 10 { evals_digit(n) ++ acc } else { evals_nat_str(n div 10, evals_digit(n mod 10) ++ acc) };
+    if n < 10 { evals_digit(n) ++ acc }
+    else { evals_nat_str(n div 10, evals_digit(n mod 10) ++ acc) };
 
 evals_int_str(n: int) -> Utf8String =
-    if n < 0 { "-" ++ evals_nat_str(-n, "") } else { evals_nat_str(n, "") };
+    if n == -9223372036854775807 - 1 {
+        "-9223372036854775808"
+    } else if n < 0 {
+        "-" ++ evals_nat_str(-n, "")
+    } else {
+        evals_nat_str(n, "")
+    };
 
 evals_mix(a: int, b: int) -> int = {
     local m = bitXor(a * 1315423911 + 2654435761, b + 1000003);
@@ -71,7 +78,10 @@ evals_corpus_task_name(task_id: int) -> Utf8String = match task_id {
 };
 
 evals_outcome_at(xs: [EvalTaskOutcome], i: int) -> EvalTaskOutcome =
-    xs[i] else #outOfBounds -> EvalTaskOutcome(task_id: 0, parsed: false, checked: false, oracle_matched: false, repair_rounds: -1, converged: false);
+    xs[i] else #outOfBounds -> EvalTaskOutcome(
+        task_id: 0, parsed: false, checked: false,
+        oracle_matched: false, repair_rounds: -1, converged: false,
+    );
 
 evals_seen_get(xs: [int], i: int) -> int =
     if i < 0 || i >= xs.len { 0 } else { xs[i] else #outOfBounds -> 0 };
@@ -83,7 +93,11 @@ evals_seen_set(xs: [int], i: int, v: int) -> [int] =
 /// Rejects bad/duplicate IDs, invalid repair rounds, and broken stage ordering (`checked => parsed`).
 evals_score_corpus(outcomes: [EvalTaskOutcome], max_repair_rounds: int) -> EvalScorecard =
     if max_repair_rounds < 0 || outcomes.len == 0 {
-        EvalScorecard(ok: false, err: evals_err_bad_rounds(), total_tasks: 0, parse_pass: 0, check_pass: 0, oracle_pass: 0, repair_converged: 0, pass_at_1_bps: 0, repair_conv_bps: 0, digest: 0)
+        EvalScorecard(
+            ok: false, err: evals_err_bad_rounds(), total_tasks: 0, parse_pass: 0,
+            check_pass: 0, oracle_pass: 0, repair_converged: 0,
+            pass_at_1_bps: 0, repair_conv_bps: 0, digest: 0,
+        )
     } else {
         local seen0 = loop s {
             while s < 32;
@@ -103,8 +117,11 @@ evals_score_corpus(outcomes: [EvalTaskOutcome], max_repair_rounds: int) -> EvalS
             local o = evals_outcome_at(outcomes, i);
             local bad_id = o.task_id < 1 || o.task_id > 31;
             local dup = !bad_id && evals_seen_get(seen, o.task_id) != 0;
-            local bad_rounds = o.repair_rounds < 0 || (o.converged && o.repair_rounds > max_repair_rounds);
-            local bad_imp = (o.checked && !o.parsed) || (o.oracle_matched && !o.checked) || (o.converged && !o.oracle_matched);
+            local bad_rounds = o.repair_rounds < 0
+                || (o.converged && o.repair_rounds > max_repair_rounds);
+            local bad_imp = (o.checked && !o.parsed)
+                || (o.oracle_matched && !o.checked)
+                || (o.converged && !o.oracle_matched);
             local cur_err = if err != evals_ok() { err }
                 else if bad_id { evals_err_bad_task_id() }
                 else if dup { evals_err_duplicate_task() }
@@ -123,7 +140,11 @@ evals_score_corpus(outcomes: [EvalTaskOutcome], max_repair_rounds: int) -> EvalS
             dig' = evals_mix(dig, o.task_id * 1009 + flags * 31 + o.repair_rounds);
         };
         if lp.err != evals_ok() {
-            EvalScorecard(ok: false, err: lp.err, total_tasks: outcomes.len, parse_pass: 0, check_pass: 0, oracle_pass: 0, repair_converged: 0, pass_at_1_bps: 0, repair_conv_bps: 0, digest: 0)
+            EvalScorecard(
+                ok: false, err: lp.err, total_tasks: outcomes.len, parse_pass: 0,
+                check_pass: 0, oracle_pass: 0, repair_converged: 0,
+                pass_at_1_bps: 0, repair_conv_bps: 0, digest: 0,
+            )
         } else {
             local tot = evals_corpus_size();
             local p1_bps = ((lp.p1_ok * 10000) div tot) else #divByZero -> 0;

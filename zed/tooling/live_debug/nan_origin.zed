@@ -354,9 +354,10 @@ nan_run_pipeline(stages: [NanStage], init_regs: [f64], debug_nan_origin: bool) -
                     recorded: true, event_class: co, stage_id: st.stage_id, op_kind: st.op_kind,
                     span_line: st.span_line, span_col: st.span_col,
                     in_a_bits: nan_f64_to_bits(a),
-                    in_b_bits: if st.op_kind == nan_op_sqrt() { NanF64Bits(hi: 0, lo: 0) } else { nan_f64_to_bits(b) },
-                    out_bits: nan_f64_to_bits(out),
-                    stage_label_bytes: st.stage_label_bytes,
+                    in_b_bits: if st.op_kind == nan_op_sqrt() {
+                        NanF64Bits(hi: 0, lo: 0)
+                    } else { nan_f64_to_bits(b) },
+                    out_bits: nan_f64_to_bits(out), stage_label_bytes: st.stage_label_bytes,
                 )
             } else {
                 fnan
@@ -366,9 +367,10 @@ nan_run_pipeline(stages: [NanStage], init_regs: [f64], debug_nan_origin: bool) -
                     recorded: true, event_class: co, stage_id: st.stage_id, op_kind: st.op_kind,
                     span_line: st.span_line, span_col: st.span_col,
                     in_a_bits: nan_f64_to_bits(a),
-                    in_b_bits: if st.op_kind == nan_op_sqrt() { NanF64Bits(hi: 0, lo: 0) } else { nan_f64_to_bits(b) },
-                    out_bits: nan_f64_to_bits(out),
-                    stage_label_bytes: st.stage_label_bytes,
+                    in_b_bits: if st.op_kind == nan_op_sqrt() {
+                        NanF64Bits(hi: 0, lo: 0)
+                    } else { nan_f64_to_bits(b) },
+                    out_bits: nan_f64_to_bits(out), stage_label_bytes: st.stage_label_bytes,
                 )
             } else {
                 fanom
@@ -405,6 +407,8 @@ nan_disabled_bypass_o1(debug_enabled: bool, stage_count: int, probe_stage: int) 
 local nan_int_str(n: int) -> Utf8String =
     if n == 0 {
         "0"
+    } else if n == -9223372036854775807 - 1 {
+        "-9223372036854775808"
     } else {
         local neg = n < 0;
         local an = if neg { 0 - n } else { n };
@@ -419,7 +423,8 @@ local nan_int_str(n: int) -> Utf8String =
     };
 
 local nan_hex4(v: int) -> Utf8String =
-    "\\u" ++ nan_hex_nib(shr(v, 12)) ++ nan_hex_nib(shr(v, 8)) ++ nan_hex_nib(shr(v, 4)) ++ nan_hex_nib(v);
+    "\\u" ++ nan_hex_nib(shr(v, 12)) ++ nan_hex_nib(shr(v, 8))
+        ++ nan_hex_nib(shr(v, 4)) ++ nan_hex_nib(v);
 
 // Packed `(codepoint << 3) | width` UTF-8 decoder (0xFFFD, 1 on malformed).
 local nan_utf8_at(bs: [int], i: int) -> int = {
@@ -447,23 +452,19 @@ local nan_utf8_at(bs: [int], i: int) -> int = {
     }
 };
 
-local nan_lc_char(c: int) -> Utf8String = match c {
-    97 -> "a", 98 -> "b", 99 -> "c", 100 -> "d", 101 -> "e", 102 -> "f", 103 -> "g",
-    104 -> "h", 105 -> "i", 106 -> "j", 107 -> "k", 108 -> "l", 109 -> "m", 110 -> "n",
-    111 -> "o", 112 -> "p", 113 -> "q", 114 -> "r", 115 -> "s", 116 -> "t", 117 -> "u",
-    118 -> "v", 119 -> "w", 120 -> "x", 121 -> "y", _ -> "z",
-};
-
 // Lossless RFC-8259 UTF-8 escaping for arbitrary label bytes.
 local nan_escape_label_bytes(bs: [int]) -> Utf8String = loop {
     initial i = 0; initial out = "";
     while i < bs.len;
     local d = nan_utf8_at(bs, i); local cp = shr(d, 3);
-    local ch = if cp >= 97 && cp <= 122 { nan_lc_char(cp) }
+    local ch = if cp >= 97 && cp <= 122 { from_codepoint(cp) }
         else if cp >= 48 && cp <= 57 { nan_hex_nib(cp - 48) }
         else if cp == 95 { "_" } else if cp == 45 { "-" }
         else if cp <= 65535 { nan_hex4(cp) }
-        else { local u = cp - 65536; nan_hex4(55296 + shr(u, 10)) ++ nan_hex4(56320 + bitAnd(u, 1023)) };
+        else {
+            local u = cp - 65536;
+            nan_hex4(55296 + shr(u, 10)) ++ nan_hex4(56320 + bitAnd(u, 1023))
+        };
     out' = out ++ ch;
     i' = i + bitAnd(d, 7);
 }.out;

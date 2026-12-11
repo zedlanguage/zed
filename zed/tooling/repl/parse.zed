@@ -29,33 +29,12 @@ rparse_form_bind() -> int = 1;
 rparse_form_typed_bind() -> int = 2;
 rparse_form_empty() -> int = 3;
 
-struct ShebangInfo {
-    has_shebang: bool,
-    body_start: int,
-    line_offset: int,
-    body_len: int,
-}
-
-struct ReplCmd {
-    kind: int,
-    arg_start: int,
-    arg_end: int,
-    has_arg: bool,
-}
-
+struct ShebangInfo { has_shebang: bool, body_start: int, line_offset: int, body_len: int }
+struct ReplCmd { kind: int, arg_start: int, arg_end: int, has_arg: bool }
 struct CellLexInfo {
-    form: int,
-    binder_hash: int,
-    alpha_hash: int,
-    token_count: int,
-    comment_count: int,
+    form: int, binder_hash: int, alpha_hash: int, token_count: int, comment_count: int,
 }
-
-struct ScriptCliArgs {
-    granted_caps: int,
-    arg_count: int,
-    args_hash: int,
-}
+struct ScriptCliArgs { granted_caps: int, arg_count: int, args_hash: int }
 
 local rp_byte(src: Bytes, pos: int) -> int =
     if pos < 0 || pos >= src.len { -1 } else { src.get(pos) else #outOfBounds -> -1 };
@@ -207,7 +186,10 @@ rparse_command(src: Bytes) -> ReplCmd | #invalidScript | #unknownCommand | #miss
                 p' = p + 1;
             }.p;
             local kind = rp_match_cmd_word(src, ws, we);
-            if kind < 0 {
+            local sep_ok = we == e || rp_is_space(rp_byte(src, we));
+            if !sep_ok {
+                #invalidScript
+            } else if kind < 0 {
                 #unknownCommand
             } else {
                 local arg_s = rp_skip_ws(src, we);
@@ -227,24 +209,30 @@ rparse_command(src: Bytes) -> ReplCmd | #invalidScript | #unknownCommand | #miss
 
 local rp_match_allow_flag(src: Bytes, s: int, e: int) -> int =
     if rp_slice_eq_lit(src, s, e, Bytes(45, 45, 97, 108, 108, 111, 119, 45, 115, 116, 100, 105, 110)) { 1 }
-    else if rp_slice_eq_lit(src, s, e, Bytes(45, 45, 97, 108, 108, 111, 119, 45, 115, 116, 100, 111, 117, 116)) { 2 }
-    else if rp_slice_eq_lit(src, s, e, Bytes(45, 45, 97, 108, 108, 111, 119, 45, 115, 116, 100, 101, 114, 114)) { 4 }
+    else if rp_slice_eq_lit(
+        src, s, e, Bytes(45, 45, 97, 108, 108, 111, 119, 45, 115, 116, 100, 111, 117, 116),
+    ) { 2 }
+    else if rp_slice_eq_lit(
+        src, s, e, Bytes(45, 45, 97, 108, 108, 111, 119, 45, 115, 116, 100, 101, 114, 114),
+    ) { 4 }
     else if rp_slice_eq_lit(src, s, e, Bytes(45, 45, 97, 108, 108, 111, 119, 45, 99, 108, 111, 99, 107)) { 8 }
-    else if rp_slice_eq_lit(src, s, e, Bytes(45, 45, 97, 108, 108, 111, 119, 45, 102, 115, 45, 114, 101, 97, 100)) { 16 }
-    else if rp_slice_eq_lit(src, s, e, Bytes(45, 45, 97, 108, 108, 111, 119, 45, 102, 115, 45, 119, 114, 105, 116, 101)) { 32 }
+    else if rp_slice_eq_lit(
+        src, s, e, Bytes(45, 45, 97, 108, 108, 111, 119, 45, 102, 115, 45, 114, 101, 97, 100),
+    ) { 16 }
+    else if rp_slice_eq_lit(
+        src, s, e, Bytes(45, 45, 97, 108, 108, 111, 119, 45, 102, 115, 45, 119, 114, 105, 116, 101),
+    ) { 32 }
     else if rp_slice_eq_lit(src, s, e, Bytes(45, 45, 97, 108, 108, 111, 119, 45, 110, 101, 116)) { 64 }
-    else if rp_slice_eq_lit(src, s, e, Bytes(45, 45, 97, 108, 108, 111, 119, 45, 114, 97, 110, 100, 111, 109)) { 128 }
+    else if rp_slice_eq_lit(
+        src, s, e, Bytes(45, 45, 97, 108, 108, 111, 119, 45, 114, 97, 110, 100, 111, 109),
+    ) { 128 }
     else { -1 };
 
-/// Parses `--allow-*` capability flags, `--` separator, and positional script arguments deterministically.
+/// Parses `--allow-*` capability flags, `--` separator, and positional script args.
 rparse_script_cli_args(raw: Bytes) -> ScriptCliArgs | #invalidArg {
     local res = loop {
-        initial p = 0;
-        initial caps = 0;
-        initial argc = 0;
-        initial ahash = 1469598103;
-        initial after_dash = false;
-        initial bad = false;
+        initial p = 0; initial caps = 0; initial argc = 0;
+        initial ahash = 1469598103; initial after_dash = false; initial bad = false;
         while p < raw.len && !bad;
         local s = rp_skip_ws(raw, p);
         local e = loop {
@@ -253,21 +241,21 @@ rparse_script_cli_args(raw: Bytes) -> ScriptCliArgs | #invalidArg {
             q' = q + 1;
         }.q;
         local is_empty = s >= e;
-        local is_sep = !is_empty && !after_dash && e - s == 2 && rp_byte(raw, s) == 45 && rp_byte(raw, s + 1) == 45;
-        local is_flag = !is_empty && !after_dash && !is_sep && e - s >= 2 && rp_byte(raw, s) == 45 && rp_byte(raw, s + 1) == 45;
+        local dd = e - s >= 2 && rp_byte(raw, s) == 45 && rp_byte(raw, s + 1) == 45;
+        local is_sep = !is_empty && !after_dash && e - s == 2 && dd;
+        local is_flag = !is_empty && !after_dash && !is_sep && dd;
         local flag_cap = if is_flag { rp_match_allow_flag(raw, s, e) } else { 0 };
         bad' = is_flag && flag_cap < 0;
         after_dash' = after_dash || is_sep;
         caps' = if is_flag && flag_cap > 0 { rparse_cap_union(caps, flag_cap) } else { caps };
         argc' = if !is_empty && !is_sep && !is_flag { argc + 1 } else { argc };
-        ahash' = if !is_empty && !is_sep && !is_flag { rp_hash_mix(ahash, rp_hash_slice(raw, s, e)) } else { ahash };
+        ahash' = if !is_empty && !is_sep && !is_flag {
+            rp_hash_mix(ahash, rp_hash_slice(raw, s, e))
+        } else { ahash };
         p' = if e > p { e } else { raw.len };
     };
-    if res.bad {
-        #invalidArg
-    } else {
-        ScriptCliArgs(granted_caps: res.caps, arg_count: res.argc, args_hash: res.ahash)
-    }
+    if res.bad { #invalidArg }
+    else { ScriptCliArgs(granted_caps: res.caps, arg_count: res.argc, args_hash: res.ahash) }
 }
 
 // --- 5. Strictly Iterative Comment-Insensitive Alpha-Invariant Cell Lexer ---
@@ -332,47 +320,45 @@ local rp_scan_int_end(src: Bytes, pos: int) -> int =
 
 /// Scans tokens iteratively, strips comments/whitespace, normalizes single-param lambda `p -> body`
 /// binders for alpha-invariance, and returns `CellLexInfo` or `#unclosedComment`/`#unclosedString`.
-rparse_cell_bytes(src: Bytes, start: int) -> CellLexInfo | #unclosedComment | #unclosedString | #invalidScript {
-    if rp_has_nul(src) {
+rparse_cell_bytes(
+    src: Bytes, start: int,
+) -> CellLexInfo | #unclosedComment | #unclosedString | #invalidScript {
+    if rp_has_nul(src) || start < 0 || start > src.len {
         #invalidScript
     } else {
         local st = loop {
-            initial p = start;
-            initial toks: Vec(int) = [];
-            initial vals: Vec(int) = [];
-            initial comments = 0;
-            initial err = 0;
+            initial p = start; initial toks: Vec(int) = []; initial vals: Vec(int) = [];
+            initial comments = 0; initial err = 0;
             while p < src.len && err == 0;
-            local b0 = rp_byte(src, p);
-            local b1 = rp_byte(src, p + 1);
-            local is_ws = rp_is_space(b0);
-            local is_lc = b0 == 47 && b1 == 47;
-            local is_bc = b0 == 47 && b1 == 42;
-            local is_str = b0 == 34;
-            local is_id = rp_is_ident_start(b0);
-            local is_num = rp_is_digit(b0);
+            local b0 = rp_byte(src, p); local b1 = rp_byte(src, p + 1);
+            local is_ws = rp_is_space(b0); local is_lc = b0 == 47 && b1 == 47;
+            local is_bc = b0 == 47 && b1 == 42; local is_str = b0 == 34;
+            local is_id = rp_is_ident_start(b0); local is_num = rp_is_digit(b0);
             local is_arrow = b0 == 45 && b1 == 62;
-            local is_two = is_arrow || ((b0 == 61 || b0 == 33 || b0 == 60 || b0 == 62) && b1 == 61) || (b0 == 38 && b1 == 38) || (b0 == 124 && b1 == 124);
+            local eq2 = (b0 == 61 || b0 == 33 || b0 == 60 || b0 == 62) && b1 == 61;
+            local is_two = is_arrow || eq2 || (b0 == 38 && b1 == 38) || (b0 == 124 && b1 == 124);
             local bc_end = if is_bc { rp_skip_block_comment(src, p + 2) } else { 0 };
             local str_end = if is_str { rp_scan_string(src, p + 1) } else { 0 };
             local id_end = if is_id { rp_scan_ident_end(src, p + 1) } else { 0 };
             local num_end = if is_num { rp_scan_int_end(src, p + 1) } else { 0 };
-            local err_now = if is_bc && bc_end < 0 { 1 } else if is_str && str_end < 0 { 2 } else { 0 };
+            local err_now = if is_bc && bc_end < 0 { 1 }
+                else if is_str && str_end < 0 { 2 } else { 0 };
             err' = err_now;
             comments' = if is_lc || is_bc { comments + 1 } else { comments };
-            local tk = if is_id { 1 } else if is_num { 2 } else if is_str { 3 } else if is_arrow { 4 } else if is_two { 5 } else { 10 + b0 };
-            local tv = if is_id { rp_hash_slice(src, p, id_end) } else if is_num { rp_hash_slice(src, p, num_end) } else if is_str { rp_hash_slice(src, p, str_end) } else if is_two { b0 * 256 + b1 } else { b0 };
+            local tk = if is_id { 1 } else if is_num { 2 } else if is_str { 3 }
+                else if is_arrow { 4 } else if is_two { 5 } else { 10 + b0 };
+            local tv = if is_id { rp_hash_slice(src, p, id_end) }
+                else if is_num { rp_hash_slice(src, p, num_end) }
+                else if is_str { rp_hash_slice(src, p, str_end) }
+                else if is_two { b0 * 256 + b1 } else { b0 };
             local do_emit = !is_ws && !is_lc && !is_bc && err_now == 0;
             toks' = if do_emit { toks.push(tk) } else { toks };
             vals' = if do_emit { vals.push(tv) } else { vals };
-            p' = if is_ws { p + 1 }
-                 else if is_lc { rp_skip_line_comment(src, p + 2) }
+            p' = if is_ws { p + 1 } else if is_lc { rp_skip_line_comment(src, p + 2) }
                  else if is_bc { if bc_end < 0 { src.len } else { bc_end } }
                  else if is_str { if str_end < 0 { src.len } else { str_end } }
-                 else if is_id { id_end }
-                 else if is_num { num_end }
-                 else if is_two { p + 2 }
-                 else { p + 1 };
+                 else if is_id { id_end } else if is_num { num_end }
+                 else if is_two { p + 2 } else { p + 1 };
         };
         if st.err == 1 {
             #unclosedComment
@@ -380,47 +366,44 @@ rparse_cell_bytes(src: Bytes, start: int) -> CellLexInfo | #unclosedComment | #u
             #unclosedString
         } else {
             local n = st.toks.len;
-            local t0 = rp_vec_get(st.toks, 0);
-            local t1 = rp_vec_get(st.toks, 1);
-            local form = if n == 0 { 3 }
-                         else if t0 == 1 && t1 == 10 + 61 { 1 }
-                         else if t0 == 1 && t1 == 10 + 58 { 2 }
-                         else { 0 };
+            local t0 = rp_vec_get(st.toks, 0); local t1 = rp_vec_get(st.toks, 1);
+            local form = if n == 0 { 3 } else if t0 == 1 && t1 == 10 + 61 { 1 }
+                else if t0 == 1 && t1 == 10 + 58 { 2 } else { 0 };
             local binder_hash = if form == 1 || form == 2 { rp_vec_get(st.vals, 0) } else { 0 };
-            local eq_idx = if form == 1 {
-                1
-            } else if form == 2 {
+            local eq_idx = if form == 1 { 1 } else if form == 2 {
                 loop i {
-                    initial found = -1;
-                    while i < n && found < 0;
+                    initial found = -1; while i < n && found < 0;
                     found' = if rp_vec_get(st.toks, i) == 10 + 61 { i } else { -1 };
                 }.found
-            } else {
-                -1
-            };
+            } else { -1 };
             local rhs_start = if eq_idx >= 0 { eq_idx + 1 } else { 0 };
-            local rhs_end = if n > rhs_start && rp_vec_get(st.toks, n - 1) == 10 + 59 { n - 1 } else { n };
-            // Normalize single-param lambda `p -> body` or `(p) -> body` binder for alpha-invariance.
-            local lam_binder = if rhs_start + 1 < rhs_end && rp_vec_get(st.toks, rhs_start) == 1 && rp_vec_get(st.toks, rhs_start + 1) == 4 {
-                rp_vec_get(st.vals, rhs_start)
-            } else if rhs_start + 3 < rhs_end && rp_vec_get(st.toks, rhs_start) == 10 + 40 && rp_vec_get(st.toks, rhs_start + 1) == 1 && rp_vec_get(st.toks, rhs_start + 2) == 10 + 41 && rp_vec_get(st.toks, rhs_start + 3) == 4 {
-                rp_vec_get(st.vals, rhs_start + 1)
-            } else {
-                -1
-            };
-            // Mix explicit type-annotation tokens (`x: T = rhs`) into `alpha_hash` so
-            // type changes never collide with cached untyped or differently typed cells.
+            local rhs_end = if n > rhs_start && rp_vec_get(st.toks, n - 1) == 10 + 59 {
+                n - 1
+            } else { n };
+            // Normalize single-param lambda `p -> body` or `(p) -> body` binder.
+            local rs = rhs_start;
+            local lam_binder = if rs + 1 < rhs_end
+                && rp_vec_get(st.toks, rs) == 1 && rp_vec_get(st.toks, rs + 1) == 4
+            {
+                rp_vec_get(st.vals, rs)
+            } else if rs + 3 < rhs_end && rp_vec_get(st.toks, rs) == 10 + 40
+                && rp_vec_get(st.toks, rs + 1) == 1
+                && rp_vec_get(st.toks, rs + 2) == 10 + 41
+                && rp_vec_get(st.toks, rs + 3) == 4
+            {
+                rp_vec_get(st.vals, rs + 1)
+            } else { -1 };
+            // Mix explicit type-annotation tokens (`x: T = rhs`) into `alpha_hash`.
             local ty_end = if form == 2 { if eq_idx >= 0 { eq_idx } else { n } } else { 1 };
             local ty_seed = if form == 2 && ty_end > 1 {
                 loop i {
                     while i < ty_end - 1;
                     initial h = rp_hash_mix(2166136261, form);
                     local idx = 1 + i;
-                    h' = rp_hash_mix(rp_hash_mix(h, rp_vec_get(st.toks, idx)), rp_vec_get(st.vals, idx));
+                    local h1 = rp_hash_mix(h, rp_vec_get(st.toks, idx));
+                    h' = rp_hash_mix(h1, rp_vec_get(st.vals, idx));
                 }.h
-            } else {
-                rp_hash_mix(2166136261, form)
-            };
+            } else { rp_hash_mix(2166136261, form) };
             local ahash = loop i {
                 while i < rhs_end - rhs_start;
                 initial h = ty_seed;
@@ -436,11 +419,8 @@ rparse_cell_bytes(src: Bytes, start: int) -> CellLexInfo | #unclosedComment | #u
                 h' = rp_hash_mix(rp_hash_mix(h, tk), norm_v);
             }.h;
             CellLexInfo(
-                form: form,
-                binder_hash: binder_hash,
-                alpha_hash: ahash,
-                token_count: n,
-                comment_count: st.comments,
+                form: form, binder_hash: binder_hash, alpha_hash: ahash,
+                token_count: n, comment_count: st.comments,
             )
         }
     }
@@ -464,10 +444,11 @@ local rp_scan_tail(buf: Vec(int), pos: int, rem: int, mode: int, h: int, toks: i
         toks * 1000003 + (h mod 1000003)
     } else {
         local b = rp_vec_get(buf, pos);
-        local is_ws = rp_is_space(b);
-        local is_id = rp_is_ident_cont(b);
+        local is_ws = rp_is_space(b); local is_id = rp_is_ident_cont(b);
         local is_num = rp_is_digit(b);
-        local next_mode = if is_ws { 0 } else if mode == 1 && is_id { 1 } else if mode == 2 && is_num { 2 } else if rp_is_ident_start(b) { 1 } else if is_num { 2 } else { 3 };
+        local next_mode = if is_ws { 0 } else if mode == 1 && is_id { 1 }
+            else if mode == 2 && is_num { 2 } else if rp_is_ident_start(b) { 1 }
+            else if is_num { 2 } else { 3 };
         local new_tok = next_mode != 0 && (next_mode == 3 || next_mode != mode);
         local next_toks = if new_tok { toks + 1 } else { toks };
         local next_h = if is_ws { h } else { rp_hash_mix(h, b * 31 + next_mode) };
@@ -481,13 +462,28 @@ rparse_scan_script_buf(buf: Vec(int)) -> int =
 /// Standalone 4-way differential parity self-check for `zed/tooling/repl/parse.zed`.
 rparse_self_check() -> int = {
     // `f = x -> x + 1` vs `f = y -> /* note */ y + 1` must yield identical alpha_hash.
-    local c1 = rparse_cell_bytes(Bytes(102, 32, 61, 32, 120, 32, 45, 62, 32, 120, 32, 43, 32, 49), 0);
-    local c2 = rparse_cell_bytes(Bytes(102, 32, 61, 32, 121, 32, 45, 62, 32, 47, 42, 32, 110, 32, 42, 47, 32, 121, 32, 43, 32, 49), 0);
-    local h1 = match c1 { #unclosedComment -> -1, #unclosedString -> -1, #invalidScript -> -1, info -> info.alpha_hash };
-    local h2 = match c2 { #unclosedComment -> -2, #unclosedString -> -2, #invalidScript -> -2, info -> info.alpha_hash };
+    local b1 = Bytes(102, 32, 61, 32, 120, 32, 45, 62, 32, 120, 32, 43, 32, 49);
+    local b2 = Bytes(
+        102, 32, 61, 32, 121, 32, 45, 62, 32, 47, 42, 32, 110, 32, 42, 47,
+        32, 121, 32, 43, 32, 49,
+    );
+    local c1 = rparse_cell_bytes(b1, 0);
+    local c2 = rparse_cell_bytes(b2, 0);
+    local h1 = match c1 {
+        #unclosedComment -> -1, #unclosedString -> -1, #invalidScript -> -1, i -> i.alpha_hash,
+    };
+    local h2 = match c2 {
+        #unclosedComment -> -2, #unclosedString -> -2, #invalidScript -> -2, i -> i.alpha_hash,
+    };
     local sb = rparse_strip_shebang(Bytes(35, 33, 47, 101, 10, 49));
-    local sb_ok = match sb { #invalidScript -> false, s -> s.has_shebang && s.line_offset == 1 && s.body_len == 1 };
-    local cli = rparse_script_cli_args(Bytes(45, 45, 97, 108, 108, 111, 119, 45, 115, 116, 100, 111, 117, 116, 32, 45, 45, 32, 97));
-    local cli_ok = match cli { #invalidArg -> false, a -> a.granted_caps == 2 && a.arg_count == 1 };
+    local sb_ok = match sb {
+        #invalidScript -> false, s -> s.has_shebang && s.line_offset == 1 && s.body_len == 1,
+    };
+    local cli = rparse_script_cli_args(
+        Bytes(45, 45, 97, 108, 108, 111, 119, 45, 115, 116, 100, 111, 117, 116, 32, 45, 45, 32, 97),
+    );
+    local cli_ok = match cli {
+        #invalidArg -> false, a -> a.granted_caps == 2 && a.arg_count == 1,
+    };
     if h1 >= 0 && h1 == h2 && sb_ok && cli_ok { 42 } else { 0 }
 };

@@ -3,17 +3,10 @@
 // formatting/rename noise commutatively, fails closed on true conflicts (`exit_code = 1`), and
 // exposes an O(1) zero-allocation clean-merge lookup table. Pure (`PortCaps = []`).
 
-md_exit_clean() -> int = 0;
-md_exit_conflict() -> int = 1;
-md_exit_invalid() -> int = 2;
-
-md_ok() -> int = 0;
-md_err_invalid_input() -> int = -1;
-md_err_duplicate_decl() -> int = -2;
-md_err_conflict() -> int = -3;
-
-md_conflict_mod_mod() -> int = 1;
-md_conflict_del_mod() -> int = 2;
+md_exit_clean() -> int = 0; md_exit_conflict() -> int = 1; md_exit_invalid() -> int = 2;
+md_ok() -> int = 0; md_err_invalid_input() -> int = -1;
+md_err_duplicate_decl() -> int = -2; md_err_conflict() -> int = -3;
+md_conflict_mod_mod() -> int = 1; md_conflict_del_mod() -> int = 2;
 md_conflict_add_add() -> int = 3;
 
 md_conflict_kind_name(k: int) -> Utf8String = match k {
@@ -44,17 +37,32 @@ struct MergeResult {
 local md_mask42() -> int = 4398046511103;
 local md_prime() -> int = 1000003;
 
-local md_mix(acc: int, val: int) -> int =
-    bitAnd(bitXor(bitAnd(acc, md_mask42()), bitAnd(val, md_mask42())) * md_prime() + 1469598103, md_mask42());
+local md_mix_word(acc: int, w: int) -> int =
+    bitAnd(bitXor(bitAnd(acc, md_mask42()), w) * md_prime() + 1469598103, md_mask42());
 
-local md_dummy_item() -> MergeItem =
-    MergeItem(decl_id: -1, order_rank: -1, sig_hash: 0, alpha_zir_hash: 0, canon_text_hash: 0, body_id: 0);
+local md_mix_chunks(h: int, v: int, first: bool) -> int =
+    if !first && v <= 0 {
+        h
+    } else {
+        md_mix_chunks(md_mix_word(h, bitAnd(v, md_mask42())), shr(v, 42), false)
+    };
+
+local md_mix(acc: int, val: int) -> int =
+    md_mix_chunks(md_mix_word(acc, if val < 0 { 1 } else { 0 }), abs(val), true);
+
+local md_dummy_item() -> MergeItem = MergeItem(
+    decl_id: -1, order_rank: -1, sig_hash: 0, alpha_zir_hash: 0, canon_text_hash: 0, body_id: 0,
+);
 
 local md_empty_items() -> [MergeItem] = [];
 local md_empty_conflicts() -> [MergeConflictHunk] = [];
 
 local md_get_item(xs: [MergeItem], idx: int) -> MergeItem =
-    if idx < 0 || idx >= xs.len { md_dummy_item() } else { xs[idx] else #outOfBounds -> md_dummy_item() };
+    if idx < 0 || idx >= xs.len {
+        md_dummy_item()
+    } else {
+        xs[idx] else #outOfBounds -> md_dummy_item()
+    };
 
 local md_get_int(xs: [int], idx: int, dflt: int) -> int =
     if idx < 0 || idx >= xs.len { dflt } else { xs[idx] else #outOfBounds -> dflt };
@@ -92,56 +100,53 @@ local md_index_unit(items: [MergeItem]) -> (int, int ->? int) = {
         local it = md_get_item(items, i);
         local bad = it.decl_id < 0 || it.order_rank < 0;
         local dup = match idx_map.get(it.decl_id) { #notFound -> false, _ -> true };
-        err' = if bad { md_err_invalid_input() } else if dup { md_err_duplicate_decl() } else { md_ok() };
+        err' = if bad { md_err_invalid_input() }
+            else if dup { md_err_duplicate_decl() } else { md_ok() };
         idx_map' = if !bad && !dup { idx_map.set(it.decl_id, i) } else { idx_map };
         i' = i + 1;
     };
     (lp.err, lp.idx_map)
 };
 
-local md_merge_sorted(a: [int], b: [int]) -> [int] = loop {
-    initial i = 0;
-    initial j = 0;
-    initial out: [int] = [];
-    while i < a.len || j < b.len;
-    local take_a = if i >= a.len { false } else if j >= b.len { true }
-        else { md_get_int(a, i, 0) <= md_get_int(b, j, 0) };
-    out' = out.push(if take_a { md_get_int(a, i, 0) } else { md_get_int(b, j, 0) });
-    i' = if take_a { i + 1 } else { i };
-    j' = if take_a { j } else { j + 1 };
+local md_merge_run_ints(src: [int], l: int, m: int, r: int, acc: [int]) -> [int] = loop {
+    initial step = 0; initial i = l; initial j = m; initial out = acc;
+    while step < r - l;
+    local take_l = i < m && (j >= r || md_get_int(src, i, 0) <= md_get_int(src, j, 0));
+    out' = out.push(if take_l { md_get_int(src, i, 0) } else { md_get_int(src, j, 0) });
+    i' = if take_l { i + 1 } else { i };
+    j' = if take_l { j } else { j + 1 };
+    step' = step + 1;
 }.out;
 
-local md_slice_ints(xs: [int], lo: int, hi: int) -> [int] = loop {
-    initial i = lo;
-    initial out: [int] = [];
-    while i < hi;
-    out' = out.push(md_get_int(xs, i, 0));
-    i' = i + 1;
-}.out;
-
-local md_sort_ints(xs: [int]) -> [int] =
-    if xs.len <= 1 {
-        xs
+local md_sort_ints(xs0: [int]) -> [int] =
+    if xs0.len <= 1 {
+        xs0
     } else {
-        local mid = xs.len div 2;
-        md_merge_sorted(md_sort_ints(md_slice_ints(xs, 0, mid)), md_sort_ints(md_slice_ints(xs, mid, xs.len)))
+        local n = xs0.len;
+        loop {
+            initial xs = xs0; initial width = 1;
+            while width < n;
+            local nxt = loop {
+                initial pos = 0; initial dst: [int] = [];
+                while pos < n;
+                local m0 = pos + width; local m = if m0 < n { m0 } else { n };
+                local r0 = pos + width * 2; local r = if r0 < n { r0 } else { n };
+                dst' = md_merge_run_ints(xs, pos, m, r, dst);
+                pos' = r;
+            }.dst;
+            xs' = nxt; width' = width * 2;
+        }.xs
     };
 
 local md_collect_ordered_ids(base: [MergeItem], ours: [MergeItem], theirs: [MergeItem]) -> [int] = {
     local b_lp = loop {
-        initial i = 0;
-        initial ids: [int] = [];
-        initial seen: int ->? bool = Map();
+        initial i = 0; initial ids: [int] = []; initial seen: int ->? bool = Map();
         while i < base.len;
         local id = md_get_item(base, i).decl_id;
-        ids' = ids.push(id);
-        seen' = seen.set(id, true);
-        i' = i + 1;
+        ids' = ids.push(id); seen' = seen.set(id, true); i' = i + 1;
     };
     local o_lp = loop {
-        initial i = 0;
-        initial added: [int] = [];
-        initial seen = b_lp.seen;
+        initial i = 0; initial added: [int] = []; initial seen = b_lp.seen;
         while i < ours.len;
         local id = md_get_item(ours, i).decl_id;
         local is_new = match seen.get(id) { #notFound -> true, _ -> false };
@@ -150,9 +155,7 @@ local md_collect_ordered_ids(base: [MergeItem], ours: [MergeItem], theirs: [Merg
         i' = i + 1;
     };
     local t_lp = loop {
-        initial i = 0;
-        initial added = o_lp.added;
-        initial seen = o_lp.seen;
+        initial i = 0; initial added = o_lp.added; initial seen = o_lp.seen;
         while i < theirs.len;
         local id = md_get_item(theirs, i).decl_id;
         local is_new = match seen.get(id) { #notFound -> true, _ -> false };
@@ -162,11 +165,9 @@ local md_collect_ordered_ids(base: [MergeItem], ours: [MergeItem], theirs: [Merg
     };
     local sorted_new = md_sort_ints(t_lp.added);
     loop {
-        initial i = 0;
-        initial all = b_lp.ids;
+        initial i = 0; initial all = b_lp.ids;
         while i < sorted_new.len;
-        all' = all.push(md_get_int(sorted_new, i, 0));
-        i' = i + 1;
+        all' = all.push(md_get_int(sorted_new, i, 0)); i' = i + 1;
     }.all
 };
 
@@ -174,7 +175,8 @@ local md_collect_ordered_ids(base: [MergeItem], ours: [MergeItem], theirs: [Merg
 
 struct MdCellDecision {
     has_emit: bool, emit_item: MergeItem, has_conflict: bool, conflict: MergeConflictHunk,
-    d_unchanged: int, d_ours: int, d_theirs: int, d_added: int, d_deleted: int, d_noise: int, d_conv: int,
+    d_unchanged: int, d_ours: int, d_theirs: int, d_added: int,
+    d_deleted: int, d_noise: int, d_conv: int,
 }
 
 local md_dummy_conflict() -> MergeConflictHunk = MergeConflictHunk(
@@ -182,15 +184,19 @@ local md_dummy_conflict() -> MergeConflictHunk = MergeConflictHunk(
     base_alpha: 0, ours_alpha: 0, theirs_alpha: 0,
 );
 
-local md_emit_dec(it: MergeItem, unch: int, oe: int, te: int, add: int, del: int, ns: int, cv: int) -> MdCellDecision =
+local md_emit_dec(
+    it: MergeItem, unch: int, oe: int, te: int, add: int, del: int, ns: int, cv: int,
+) -> MdCellDecision =
     MdCellDecision(
         has_emit: true, emit_item: it, has_conflict: false, conflict: md_dummy_conflict(),
-        d_unchanged: unch, d_ours: oe, d_theirs: te, d_added: add, d_deleted: del, d_noise: ns, d_conv: cv,
+        d_unchanged: unch, d_ours: oe, d_theirs: te, d_added: add, d_deleted: del,
+        d_noise: ns, d_conv: cv,
     );
 
 local md_del_dec(ns: int) -> MdCellDecision = MdCellDecision(
-    has_emit: false, emit_item: md_dummy_item(), has_conflict: false, conflict: md_dummy_conflict(),
-    d_unchanged: 0, d_ours: 0, d_theirs: 0, d_added: 0, d_deleted: 1, d_noise: ns, d_conv: 0,
+    has_emit: false, emit_item: md_dummy_item(), has_conflict: false,
+    conflict: md_dummy_conflict(), d_unchanged: 0, d_ours: 0, d_theirs: 0, d_added: 0,
+    d_deleted: 1, d_noise: ns, d_conv: 0,
 );
 
 local md_conf_dec(
@@ -205,26 +211,25 @@ local md_conf_dec(
 );
 
 local md_resolve_ttt(id: int, b: MergeItem, o: MergeItem, t: MergeItem) -> MdCellDecision = {
-    local o_chg = !md_sem_eq(b, o);
-    local t_chg = !md_sem_eq(b, t);
+    local o_chg = !md_sem_eq(b, o); local t_chg = !md_sem_eq(b, t);
     local o_txt = o.canon_text_hash != b.canon_text_hash;
     local t_txt = t.canon_text_hash != b.canon_text_hash;
-    local o_any = o_chg || o_txt;
-    local t_any = t_chg || t_txt;
+    local o_any = o_chg || o_txt; local t_any = t_chg || t_txt;
     if !o_any && !t_any {
         md_emit_dec(b, 1, 0, 0, 0, 0, 0, 0)
     } else if o_any && !t_any {
-        local oe = if o_chg { 1 } else { 0 };
-        local on = if o_chg { 0 } else { 1 };
+        local oe = if o_chg { 1 } else { 0 }; local on = if o_chg { 0 } else { 1 };
         md_emit_dec(o, on, oe, 0, 0, 0, on, 0)
     } else if !o_any && t_any {
-        local te = if t_chg { 1 } else { 0 };
-        local tn = if t_chg { 0 } else { 1 };
+        local te = if t_chg { 1 } else { 0 }; local tn = if t_chg { 0 } else { 1 };
         md_emit_dec(t, tn, 0, te, 0, 0, tn, 0)
     } else if md_sem_eq(o, t) && o.canon_text_hash == t.canon_text_hash {
         md_emit_dec(o, 0, 0, 0, 0, 0, 0, 1)
     } else {
-        md_conf_dec(id, md_conflict_mod_mod(), b.sig_hash, o.sig_hash, t.sig_hash, b.alpha_zir_hash, o.alpha_zir_hash, t.alpha_zir_hash)
+        md_conf_dec(
+            id, md_conflict_mod_mod(), b.sig_hash, o.sig_hash, t.sig_hash,
+            b.alpha_zir_hash, o.alpha_zir_hash, t.alpha_zir_hash,
+        )
     }
 };
 
@@ -234,11 +239,19 @@ local md_resolve_one(
     if in_b && in_o && in_t {
         md_resolve_ttt(id, b, o, t)
     } else if in_b && !in_o && in_t {
-        if md_sem_eq(b, t) && t.canon_text_hash == b.canon_text_hash { md_del_dec(0) }
-        else { md_conf_dec(id, md_conflict_del_mod(), b.sig_hash, -1, t.sig_hash, b.alpha_zir_hash, -1, t.alpha_zir_hash) }
+        if md_sem_eq(b, t) && t.canon_text_hash == b.canon_text_hash { md_del_dec(0) } else {
+            md_conf_dec(
+                id, md_conflict_del_mod(), b.sig_hash, -1, t.sig_hash,
+                b.alpha_zir_hash, -1, t.alpha_zir_hash,
+            )
+        }
     } else if in_b && in_o && !in_t {
-        if md_sem_eq(b, o) && o.canon_text_hash == b.canon_text_hash { md_del_dec(0) }
-        else { md_conf_dec(id, md_conflict_del_mod(), b.sig_hash, o.sig_hash, -1, b.alpha_zir_hash, o.alpha_zir_hash, -1) }
+        if md_sem_eq(b, o) && o.canon_text_hash == b.canon_text_hash { md_del_dec(0) } else {
+            md_conf_dec(
+                id, md_conflict_del_mod(), b.sig_hash, o.sig_hash, -1,
+                b.alpha_zir_hash, o.alpha_zir_hash, -1,
+            )
+        }
     } else if in_b && !in_o && !in_t {
         md_del_dec(0)
     } else if !in_b && in_o && !in_t {
@@ -246,32 +259,30 @@ local md_resolve_one(
     } else if !in_b && !in_o && in_t {
         md_emit_dec(t, 0, 0, 0, 1, 0, 0, 0)
     } else if md_sem_eq(o, t) {
-        md_emit_dec(md_pick_canonical(o, t), 0, 0, 0, 1, 0, if o.canon_text_hash != t.canon_text_hash { 1 } else { 0 }, 1)
+        local ns = if o.canon_text_hash != t.canon_text_hash { 1 } else { 0 };
+        md_emit_dec(md_pick_canonical(o, t), 0, 0, 0, 1, 0, ns, 1)
     } else {
-        md_conf_dec(id, md_conflict_add_add(), -1, o.sig_hash, t.sig_hash, -1, o.alpha_zir_hash, t.alpha_zir_hash)
+        md_conf_dec(
+            id, md_conflict_add_add(), -1, o.sig_hash, t.sig_hash,
+            -1, o.alpha_zir_hash, t.alpha_zir_hash,
+        )
     };
 
 /// Performs a commutative 3-way semantic merge of `base`, `ours`, and `theirs` in O(N log N).
-/// Returns exit code `0` (clean), `1` (semantic conflict hunks), or `2` (invalid/duplicate input).
+/// Returns exit code `0` (clean), `1` (semantic conflict hunks), or `2` (invalid/duplicate).
 md_merge_units(base: [MergeItem], ours: [MergeItem], theirs: [MergeItem]) -> MergeResult = {
-    local bi = md_index_unit(base);
-    local oi = md_index_unit(ours);
-    local ti = md_index_unit(theirs);
-    if bi[0] != md_ok() {
-        md_fail_result(bi[0])
-    } else if oi[0] != md_ok() {
-        md_fail_result(oi[0])
-    } else if ti[0] != md_ok() {
-        md_fail_result(ti[0])
-    } else {
-        local b_map = bi[1];
-        local o_map = oi[1];
-        local t_map = ti[1];
+    local bi = md_index_unit(base); local oi = md_index_unit(ours); local ti = md_index_unit(theirs);
+    if bi[0] != md_ok() { md_fail_result(bi[0]) }
+    else if oi[0] != md_ok() { md_fail_result(oi[0]) }
+    else if ti[0] != md_ok() { md_fail_result(ti[0]) }
+    else {
+        local b_map = bi[1]; local o_map = oi[1]; local t_map = ti[1];
         local ids = md_collect_ordered_ids(base, ours, theirs);
         local lp = loop {
-            initial i = 0; initial out_items = md_empty_items(); initial out_confs = md_empty_conflicts();
-            initial unch = 0; initial oe = 0; initial te = 0; initial add = 0;
-            initial del = 0; initial ns = 0; initial cv = 0; initial dig = 2199023255579;
+            initial i = 0; initial out_items = md_empty_items();
+            initial out_confs = md_empty_conflicts(); initial unch = 0; initial oe = 0;
+            initial te = 0; initial add = 0; initial del = 0; initial ns = 0; initial cv = 0;
+            initial dig = 2199023255579;
             while i < ids.len;
             local id = md_get_int(ids, i, 0);
             local b_idx = match b_map.get(id) { #notFound -> -1, k -> k };
@@ -285,10 +296,12 @@ md_merge_units(base: [MergeItem], ours: [MergeItem], theirs: [MergeItem]) -> Mer
             out_items' = if dec.has_emit { out_items.push(dec.emit_item) } else { out_items };
             out_confs' = if dec.has_conflict { out_confs.push(dec.conflict) } else { out_confs };
             unch' = unch + dec.d_unchanged; oe' = oe + dec.d_ours; te' = te + dec.d_theirs;
-            add' = add + dec.d_added; del' = del + dec.d_deleted; ns' = ns + dec.d_noise; cv' = cv + dec.d_conv;
+            add' = add + dec.d_added; del' = del + dec.d_deleted;
+            ns' = ns + dec.d_noise; cv' = cv + dec.d_conv;
             dig' = if dec.has_emit { md_item_digest(dig, dec.emit_item) }
-                else if dec.has_conflict { md_mix(md_mix(dig, dec.conflict.decl_id), dec.conflict.kind) }
-                else { md_mix(dig, id + 7) };
+                else if dec.has_conflict {
+                    md_mix(md_mix(dig, dec.conflict.decl_id), dec.conflict.kind)
+                } else { md_mix(dig, id + 7) };
             i' = i + 1;
         };
         local clean = lp.out_confs.len == 0;
@@ -310,19 +323,13 @@ local md_digit(d: int) -> Utf8String = match d {
 };
 
 local md_int_str(n: int) -> Utf8String =
-    if n == 0 {
-        "0"
-    } else if n == -9223372036854775807 - 1 {
-        "-9223372036854775808"
-    } else {
-        local neg = n < 0;
-        local an = if neg { 0 - n } else { n };
+    if n == 0 { "0" }
+    else if n == -9223372036854775807 - 1 { "-9223372036854775808" } else {
+        local neg = n < 0; local an = if neg { 0 - n } else { n };
         local s = loop {
-            initial x = an;
-            initial out = "";
+            initial x = an; initial out = "";
             while x > 0;
-            out' = md_digit(x mod 10) ++ out;
-            x' = x div 10;
+            out' = md_digit(x mod 10) ++ out; x' = x div 10;
         }.out;
         if neg { "-" ++ s } else { s }
     };
@@ -330,8 +337,7 @@ local md_int_str(n: int) -> Utf8String =
 /// Serializes a `MergeResult` to a `zed.merge_driver.v1` RFC-8259 JSON summary report.
 md_result_to_json(res: MergeResult) -> Utf8String = {
     local conf_js = loop {
-        initial i = 0;
-        initial out = "";
+        initial i = 0; initial out = "";
         while i < res.conflicts.len;
         local c = res.conflicts[i] else #outOfBounds -> md_dummy_conflict();
         local sep = if i == 0 { "" } else { "," };
@@ -340,8 +346,7 @@ md_result_to_json(res: MergeResult) -> Utf8String = {
             ++ "\",\"base_alpha\":" ++ md_int_str(c.base_alpha)
             ++ ",\"ours_alpha\":" ++ md_int_str(c.ours_alpha)
             ++ ",\"theirs_alpha\":" ++ md_int_str(c.theirs_alpha) ++ "}";
-        out' = out ++ sep ++ row;
-        i' = i + 1;
+        out' = out ++ sep ++ row; i' = i + 1;
     }.out;
     "{\"schema\":\"zed.merge_driver.v1\",\"ok\":" ++ (if res.ok { "true" } else { "false" })
         ++ ",\"exit_code\":" ++ md_int_str(res.exit_code)
@@ -362,32 +367,36 @@ md_result_to_json(res: MergeResult) -> Utf8String = {
 md_bench_merge_linear(n: int) -> int = {
     local cnt = if n < 4 { 4 } else { n };
     local built = loop {
-        initial i = 0;
-        initial b = md_empty_items();
-        initial o = md_empty_items();
-        initial t = md_empty_items();
+        initial i = 0; initial b = md_empty_items();
+        initial o = md_empty_items(); initial t = md_empty_items();
         while i < cnt;
-        local sig = md_mix(101, i + 1);
-        local alp = md_mix(202, i + 1);
+        local sig = md_mix(101, i + 1); local alp = md_mix(202, i + 1);
         local txt = md_mix(303, i + 1);
-        local bi = MergeItem(decl_id: i, order_rank: i, sig_hash: sig, alpha_zir_hash: alp, canon_text_hash: txt, body_id: i);
+        local bi = MergeItem(
+            decl_id: i, order_rank: i, sig_hash: sig, alpha_zir_hash: alp,
+            canon_text_hash: txt, body_id: i,
+        );
         local m4 = i mod 4;
         local oi = if m4 == 1 {
-            MergeItem(decl_id: i, order_rank: i, sig_hash: sig, alpha_zir_hash: md_mix(alp, 7), canon_text_hash: md_mix(txt, 7), body_id: i + 10000)
+            bi with {
+                alpha_zir_hash = md_mix(alp, 7), canon_text_hash = md_mix(txt, 7),
+                body_id = i + 10000,
+            }
         } else if m4 == 3 {
-            MergeItem(decl_id: i, order_rank: i, sig_hash: sig, alpha_zir_hash: alp, canon_text_hash: md_mix(txt, 99), body_id: i + 20000)
+            bi with { canon_text_hash = md_mix(txt, 99), body_id = i + 20000 }
         } else { bi };
         local ti = if m4 == 2 {
-            MergeItem(decl_id: i, order_rank: i, sig_hash: sig, alpha_zir_hash: md_mix(alp, 13), canon_text_hash: md_mix(txt, 13), body_id: i + 30000)
+            bi with {
+                alpha_zir_hash = md_mix(alp, 13), canon_text_hash = md_mix(txt, 13),
+                body_id = i + 30000,
+            }
         } else { bi };
-        b' = b.push(bi);
-        o' = o.push(oi);
-        t' = t.push(ti);
-        i' = i + 1;
+        b' = b.push(bi); o' = o.push(oi); t' = t.push(ti); i' = i + 1;
     };
     local res = md_merge_units(built.b, built.o, built.t);
     if res.ok && res.merged_items.len == cnt {
-        res.merged_items.len + res.ours_edits + res.theirs_edits + res.noise_resolved + (res.merged_digest mod 1000)
+        res.merged_items.len + res.ours_edits + res.theirs_edits
+            + res.noise_resolved + (res.merged_digest mod 1000)
     } else { -1 }
 };
 
@@ -399,7 +408,8 @@ local md_fill_ints(n: int, v: int) -> [int] = loop {
 local md_insert_slot(keys: [int], vals: [int], mask: int, key: int, val: int) -> ([int], [int]) = {
     local start = bitAnd(key, mask);
     local st = loop {
-        initial slot = start; initial steps = 0; initial ks = keys; initial vs = vals; initial done = false;
+        initial slot = start; initial steps = 0; initial ks = keys;
+        initial vs = vals; initial done = false;
         while !done && steps < 32;
         local cur = md_get_int(ks, slot, 0);
         local place = cur == 0 || cur == key;
@@ -412,8 +422,7 @@ local md_insert_slot(keys: [int], vals: [int], mask: int, key: int, val: int) ->
     (st.ks, st.vs)
 };
 
-/// Builds a power-of-two open-addressed clean-merge lookup table `(keys, vals, mask)` with
-/// `count` synthetic entries for O(1) zero-allocation probe benchmarks.
+/// Builds a power-of-two open-addressed clean-merge lookup table `(keys, vals, mask)`.
 md_clean_table_build(cap_pow2: int, count: int) -> ([int], [int], int) = {
     local cap = loop {
         initial p = 2; while p < cap_pow2; p' = p * 2;
@@ -429,17 +438,17 @@ md_clean_table_build(cap_pow2: int, count: int) -> ([int], [int], int) = {
     (st.ks, st.vs, mask)
 };
 
-local md_probe_o1_step(keys: [int], vals: [int], mask: int, target: int, slot: int, steps: int) -> int =
-    if steps >= 32 { -1 }
-    else {
+local md_probe_o1_step(
+    keys: [int], vals: [int], mask: int, target: int, slot: int, steps: int,
+) -> int =
+    if steps >= 32 { -1 } else {
         local k = md_get_int(keys, slot, 0);
         if k == 0 { -1 }
         else if k == target { md_get_int(vals, slot, -1) }
         else { md_probe_o1_step(keys, vals, mask, target, bitAnd(slot + 1, mask), steps + 1) }
     };
 
-/// Performs an O(1) tail-recursive zero-allocation probe for `merge_id` in `(keys, vals, mask)`.
-/// Returns the stored outcome code, `-1` on miss, or `-2` when the table geometry is invalid.
+/// O(1) tail-recursive zero-alloc probe (`outcome`, `-1` miss, `-2` bad table geometry).
 md_clean_table_lookup_o1(keys: [int], vals: [int], mask: int, merge_id: int) -> int =
     if mask < 1 || bitAnd(mask + 1, mask) != 0 || keys.len != mask + 1 || vals.len != mask + 1 {
         -2
@@ -451,42 +460,26 @@ md_clean_table_lookup_o1(keys: [int], vals: [int], mask: int, merge_id: int) -> 
 // --- 5. Built-In Self-Check Covering All Semantic Merge & Fail-Closed Paths ---
 
 md_merge_self_check() -> (bool, int, int, int, int, int) = {
-    local b0 = MergeItem(decl_id: 1, order_rank: 0, sig_hash: 10, alpha_zir_hash: 100, canon_text_hash: 1000, body_id: 1);
-    local b1 = MergeItem(decl_id: 2, order_rank: 1, sig_hash: 20, alpha_zir_hash: 200, canon_text_hash: 2000, body_id: 2);
-    local b2 = MergeItem(decl_id: 3, order_rank: 2, sig_hash: 30, alpha_zir_hash: 300, canon_text_hash: 3000, body_id: 3);
-    local b3 = MergeItem(
-        decl_id: 6, order_rank: 3, sig_hash: 60, alpha_zir_hash: 600, canon_text_hash: 6000, body_id: 6,
+    local mk = (id: int, r: int, s: int, a: int, c: int, b: int) -> MergeItem(
+        decl_id: id, order_rank: r, sig_hash: s, alpha_zir_hash: a, canon_text_hash: c, body_id: b,
     );
-    // Clean merge: ours edits 1, theirs edits 2 & text-only 6, adds 4/5, deletes 3.
-    local o1 = MergeItem(decl_id: 1, order_rank: 0, sig_hash: 10, alpha_zir_hash: 111, canon_text_hash: 1111, body_id: 11);
-    local t3_noise = MergeItem(
-        decl_id: 6, order_rank: 3, sig_hash: 60, alpha_zir_hash: 600, canon_text_hash: 6999, body_id: 12,
+    local b0 = mk(1, 0, 10, 100, 1000, 1); local b1 = mk(2, 1, 20, 200, 2000, 2);
+    local b2 = mk(3, 2, 30, 300, 3000, 3); local b3 = mk(6, 3, 60, 600, 6000, 6);
+    local o1 = mk(1, 0, 10, 111, 1111, 11); local t3_noise = mk(6, 3, 60, 600, 6999, 12);
+    local t2 = mk(2, 1, 20, 222, 2222, 22); local o2_conv = mk(2, 1, 20, 222, 2222, 23);
+    local o_add = mk(5, 4, 50, 500, 5000, 50); local t_add = mk(4, 4, 40, 400, 4000, 40);
+    local r_clean = md_merge_units(
+        [b0, b1, b2, b3], [o1, b1, b3, o_add], [b0, t2, b2, t3_noise, t_add],
     );
-    local t2 = MergeItem(decl_id: 2, order_rank: 1, sig_hash: 20, alpha_zir_hash: 222, canon_text_hash: 2222, body_id: 22);
-    local o2_conv = MergeItem(
-        decl_id: 2, order_rank: 1, sig_hash: 20, alpha_zir_hash: 222, canon_text_hash: 2222, body_id: 23,
+    local r_comm = md_merge_units(
+        [b0, b1, b2, b3], [b0, t2, b2, t3_noise, t_add], [o1, b1, b3, o_add],
     );
-    local o_add = MergeItem(
-        decl_id: 5, order_rank: 4, sig_hash: 50, alpha_zir_hash: 500, canon_text_hash: 5000, body_id: 50,
-    );
-    local t_add = MergeItem(
-        decl_id: 4, order_rank: 4, sig_hash: 40, alpha_zir_hash: 400, canon_text_hash: 4000, body_id: 40,
-    );
-    local r_clean = md_merge_units([b0, b1, b2, b3], [o1, b1, b3, o_add], [b0, t2, b2, t3_noise, t_add]);
-    local r_comm = md_merge_units([b0, b1, b2, b3], [b0, t2, b2, t3_noise, t_add], [o1, b1, b3, o_add]);
     local r_conv = md_merge_units([b1], [o2_conv], [t2]);
-    // Conflict & invalid cases: mod-mod (decl 1), del-mod (decl 2), add-add (decl 9),
-    // duplicate decl, negative decl, and malformed clean-table lookup.
-    local t1_div = MergeItem(decl_id: 1, order_rank: 0, sig_hash: 10, alpha_zir_hash: 199, canon_text_hash: 1998, body_id: 19);
-    local o9 = MergeItem(
-        decl_id: 9, order_rank: 5, sig_hash: 90, alpha_zir_hash: 901, canon_text_hash: 9001, body_id: 91,
-    );
-    local t9 = MergeItem(
-        decl_id: 9, order_rank: 5, sig_hash: 90, alpha_zir_hash: 902, canon_text_hash: 9002, body_id: 92,
-    );
+    local t1_div = mk(1, 0, 10, 199, 1998, 19);
+    local o9 = mk(9, 5, 90, 901, 9001, 91); local t9 = mk(9, 5, 90, 902, 9002, 92);
     local r_conf = md_merge_units([b0, b1], [o1, o9], [t1_div, t2, t9]);
     local r_dup = md_merge_units([b0, b0], [b0], [b0]);
-    local r_neg = md_merge_units([MergeItem(decl_id: -1, order_rank: 0, sig_hash: 0, alpha_zir_hash: 0, canon_text_hash: 0, body_id: 0)], md_empty_items(), md_empty_items());
+    local r_neg = md_merge_units([mk(-1, 0, 0, 0, 0, 0)], md_empty_items(), md_empty_items());
     local ok_all = r_clean.ok && r_clean.exit_code == 0 && r_clean.merged_items.len == 5
         && r_clean.ours_edits == 1 && r_clean.theirs_edits == 1 && r_clean.added_count == 2
         && r_clean.deleted_count == 1 && r_clean.noise_resolved == 1
@@ -495,5 +488,8 @@ md_merge_self_check() -> (bool, int, int, int, int, int) = {
         && !r_conf.ok && r_conf.exit_code == 1 && r_conf.conflicts.len == 3
         && !r_dup.ok && r_dup.exit_code == 2 && !r_neg.ok && r_neg.exit_code == 2
         && md_clean_table_lookup_o1([0], [0], 3, 1) == -2 && len(md_result_to_json(r_conf)) > 120;
-    (ok_all, r_clean.exit_code, r_clean.noise_resolved, r_conf.exit_code, r_conf.conflicts.len, r_dup.exit_code)
+    (
+        ok_all, r_clean.exit_code, r_clean.noise_resolved,
+        r_conf.exit_code, r_conf.conflicts.len, r_dup.exit_code,
+    )
 };

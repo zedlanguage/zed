@@ -220,7 +220,8 @@ lsp_encode_semantic_tokens(
             local kd = tn_get(kinds, i, -1);
             local md = tn_get(mods, i, -1);
             local bad_fields = ln < 0 || cl < 0 || len <= 0 || kd < 0 || kd > 11 || md < 0 || md > 63;
-            local bad_order = has_prev && (ln < prev_line || (ln == prev_line && cl < prev_col + prev_len));
+            local bad_order = has_prev
+                && (ln < prev_line || (ln == prev_line && cl < prev_col + prev_len));
             local next_err = if err != 0 {
                 err
             } else if bad_fields {
@@ -232,7 +233,9 @@ lsp_encode_semantic_tokens(
             };
             local dline = if has_prev { ln - prev_line } else { ln };
             local dstart = if has_prev && dline == 0 { cl - prev_col } else { cl };
-            local out1 = if next_err == 0 { out.push(dline).push(dstart).push(len).push(kd).push(md) } else { out };
+            local out1 = if next_err == 0 {
+                out.push(dline).push(dstart).push(len).push(kd).push(md)
+            } else { out };
             err' = next_err;
             has_prev' = if next_err == 0 { true } else { has_prev };
             prev_line' = if next_err == 0 { ln } else { prev_line };
@@ -267,7 +270,8 @@ lsp_verify_semantic_token_stream(data: Vec(int)) -> bool =
             local kd = tn_get(data, base + 3, -1);
             local md = tn_get(data, base + 4, -1);
             local overlap = has_prev && dl == 0 && ds < prev_len;
-            local step_ok = dl >= 0 && ds >= 0 && ln > 0 && kd >= 0 && kd <= 11 && md >= 0 && md <= 63 && !overlap;
+            local step_ok = dl >= 0 && ds >= 0 && ln > 0
+                && kd >= 0 && kd <= 11 && md >= 0 && md <= 63 && !overlap;
             ok' = ok && step_ok;
             has_prev' = true;
             prev_len' = ln;

@@ -39,13 +39,20 @@ struct HostBaseImage {
 }
 struct UnitImage {
     magic: int, abi_version: int, unit_id: int, atom_count: int, reloc_count: int,
-    atom_offset: [int], atom_size: [int], atom_cap: [int], atom_kind: [int], atom_hash: [int], atom_epoch: [int],
-    loc_line: [int], loc_col: [int], atom_reloc_off: [int],
-    reloc_offset: [int], reloc_kind: [int], reloc_target_kind: [int], reloc_target_id: [int], reloc_addend: [int],
+    atom_offset: [int], atom_size: [int], atom_cap: [int], atom_kind: [int],
+    atom_hash: [int], atom_epoch: [int], loc_line: [int], loc_col: [int],
+    atom_reloc_off: [int], reloc_offset: [int], reloc_kind: [int],
+    reloc_target_kind: [int], reloc_target_id: [int], reloc_addend: [int],
 }
 struct RelocEval { ok: bool, err: int, value: int }
-struct PatchResult { ok: bool, err: int, img: UnitImage, patched_relocs: int, lld_invocations: int, patch_digest: int }
-struct FastLinkResult { ok: bool, err: int, linked_atoms: int, resolved_relocs: int, lld_invocations: int, compiler_syms: int, image_digest: int }
+struct PatchResult {
+    ok: bool, err: int, img: UnitImage, patched_relocs: int,
+    lld_invocations: int, patch_digest: int,
+}
+struct FastLinkResult {
+    ok: bool, err: int, linked_atoms: int, resolved_relocs: int,
+    lld_invocations: int, compiler_syms: int, image_digest: int,
+}
 
 uimg_get(xs: [int], i: int, dflt: int) -> int =
     if i < 0 || i >= xs.len { dflt } else { xs[i] else #outOfBounds -> dflt };
@@ -102,7 +109,9 @@ host_rt_sym_name(sym_id: int) -> Utf8String =
 
 host_rt_sym_arity(sym_id: int) -> int =
     if sym_id < 0 || sym_id >= 20 { -1 }
-    else if sym_id <= 4 || sym_id == 7 || sym_id == 9 || sym_id == 11 || sym_id == 13 || sym_id == 14 { 3 }
+    else if sym_id <= 4 || sym_id == 7 || sym_id == 9
+        || sym_id == 11 || sym_id == 13 || sym_id == 14
+    { 3 }
     else if sym_id == 5 || sym_id == 6 || sym_id == 15 || sym_id == 16 || sym_id == 19 { 1 }
     else if sym_id == 8 { 2 }
     else if sym_id == 10 { 5 }
@@ -115,7 +124,9 @@ reloc_patch_width(rkind: int) -> int =
     else { 0 };
 
 // --- 2. Relocation Resolution & Fail-Closed UnitImage Validator (O(A + R)) ---
-uimg_eval_reloc(img: UnitImage, host: HostBaseImage, atom_id: int, r_idx: int, cur_size: int) -> RelocEval = {
+uimg_eval_reloc(
+    img: UnitImage, host: HostBaseImage, atom_id: int, r_idx: int, cur_size: int,
+) -> RelocEval = {
     local roff = uimg_get(img.reloc_offset, r_idx, -1);
     local rkind = uimg_get(img.reloc_kind, r_idx, 0);
     local width = reloc_patch_width(rkind);
@@ -126,7 +137,11 @@ uimg_eval_reloc(img: UnitImage, host: HostBaseImage, atom_id: int, r_idx: int, c
         local tid = uimg_get(img.reloc_target_id, r_idx, -1);
         local addend = uimg_get(img.reloc_addend, r_idx, 0);
         local taddr = if tkind == target_local_atom() {
-            if tid < 0 || tid >= img.atom_count { -1 } else { host.base_addr + 4096 + uimg_get(img.atom_offset, tid, 0) }
+            if tid < 0 || tid >= img.atom_count {
+                -1
+            } else {
+                host.base_addr + 4096 + uimg_get(img.atom_offset, tid, 0)
+            }
         } else if tkind == target_host_rt() {
             host_rt_sym_addr(host, tid)
         } else {
@@ -174,37 +189,42 @@ uimg_validate_host(host: HostBaseImage) -> int =
         uimg_ok()
     };
 
-uimg_validate_reloc_range(img: UnitImage, host: HostBaseImage, a: int, cur_size: int, r: int, r_end: int) -> int =
-    if r >= r_end {
-        uimg_ok()
-    } else {
-        local ev = uimg_eval_reloc(img, host, a, r, cur_size);
-        if !ev.ok { ev.err } else { uimg_validate_reloc_range(img, host, a, cur_size, r + 1, r_end) }
-    };
+uimg_validate_reloc_range(
+    img: UnitImage, host: HostBaseImage, a: int, cur_size: int, r0: int, r_end: int,
+) -> int = loop {
+    initial r = r0;
+    initial err = uimg_ok();
+    while r < r_end && err == uimg_ok();
+    local ev = uimg_eval_reloc(img, host, a, r, cur_size);
+    err' = if !ev.ok { ev.err } else { uimg_ok() };
+    r' = r + 1;
+}.err;
 
-uimg_validate_atoms(img: UnitImage, host: HostBaseImage, a: int, prev_end: int) -> int =
-    if a >= img.atom_count {
-        uimg_ok()
+uimg_validate_atoms(img: UnitImage, host: HostBaseImage, a0: int, prev_end0: int) -> int = loop {
+    initial a = a0;
+    initial prev_end = prev_end0;
+    initial err = uimg_ok();
+    while a < img.atom_count && err == uimg_ok();
+    local off = uimg_get(img.atom_offset, a, -1);
+    local sz = uimg_get(img.atom_size, a, 0);
+    local cap = uimg_get(img.atom_cap, a, 0);
+    local k = uimg_get(img.atom_kind, a, 0);
+    local r0 = uimg_get(img.atom_reloc_off, a, -1);
+    local r1 = uimg_get(img.atom_reloc_off, a + 1, -1);
+    err' = if k < atom_kind_code() || k > atom_kind_data()
+        || sz <= 0 || cap < sz || off < 0 || off + cap > host.code_region_size
+    {
+        uimg_err_atom_bounds()
+    } else if off < prev_end {
+        uimg_err_atom_overlap()
+    } else if r0 < 0 || r1 < r0 || r1 > img.reloc_count {
+        uimg_err_csr()
     } else {
-        local off = uimg_get(img.atom_offset, a, -1);
-        local sz = uimg_get(img.atom_size, a, 0);
-        local cap = uimg_get(img.atom_cap, a, 0);
-        local k = uimg_get(img.atom_kind, a, 0);
-        local r0 = uimg_get(img.atom_reloc_off, a, -1);
-        local r1 = uimg_get(img.atom_reloc_off, a + 1, -1);
-        if k < atom_kind_code() || k > atom_kind_data()
-            || sz <= 0 || cap < sz || off < 0 || off + cap > host.code_region_size
-        {
-            uimg_err_atom_bounds()
-        } else if off < prev_end {
-            uimg_err_atom_overlap()
-        } else if r0 < 0 || r1 < r0 || r1 > img.reloc_count {
-            uimg_err_csr()
-        } else {
-            local rr = uimg_validate_reloc_range(img, host, a, sz, r0, r1);
-            if rr != uimg_ok() { rr } else { uimg_validate_atoms(img, host, a + 1, off + cap) }
-        }
+        uimg_validate_reloc_range(img, host, a, sz, r0, r1)
     };
+    prev_end' = off + cap;
+    a' = a + 1;
+}.err;
 
 /// Validates host ABI, image magic, non-overlapping atom slots, CSR offsets, and every relocation range.
 unit_image_validate(img: UnitImage, host: HostBaseImage) -> int = {
@@ -253,54 +273,50 @@ unit_image_content_hash(img: UnitImage) -> int = {
     local lr = loop r {
         while r < img.reloc_count;
         initial h = lp.h;
-        local h1 = uimg_mix(h, uimg_get(img.reloc_offset, r, 0) * 13 + uimg_get(img.reloc_kind, r, 0));
-        h' = uimg_mix(h1, uimg_get(img.reloc_target_kind, r, 0) * 19 + uimg_get(img.reloc_target_id, r, 0) * 3 + uimg_get(img.reloc_addend, r, 0));
+        local h1 = uimg_mix(
+            h, uimg_get(img.reloc_offset, r, 0) * 13 + uimg_get(img.reloc_kind, r, 0),
+        );
+        local tmix = uimg_get(img.reloc_target_kind, r, 0) * 19
+            + uimg_get(img.reloc_target_id, r, 0) * 3 + uimg_get(img.reloc_addend, r, 0);
+        h' = uimg_mix(h1, tmix);
     };
     lr.h
 };
 
 /// Updating DWARF/source CodeLocations leaves `unit_image_content_hash` byte-identical.
-unit_image_update_code_loc(img: UnitImage, atom_id: int, new_line: int, new_col: int) -> UnitImage =
+unit_image_update_code_loc(
+    img: UnitImage, atom_id: int, new_line: int, new_col: int,
+) -> UnitImage =
     if atom_id < 0 || atom_id >= img.atom_count {
         img
     } else {
-        UnitImage(
-            magic: img.magic,
-            abi_version: img.abi_version,
-            unit_id: img.unit_id,
-            atom_count: img.atom_count,
-            reloc_count: img.reloc_count,
-            atom_offset: img.atom_offset,
-            atom_size: img.atom_size,
-            atom_cap: img.atom_cap,
-            atom_kind: img.atom_kind,
-            atom_hash: img.atom_hash,
-            atom_epoch: img.atom_epoch,
-            loc_line: uimg_set(img.loc_line, atom_id, new_line),
-            loc_col: uimg_set(img.loc_col, atom_id, new_col),
-            atom_reloc_off: img.atom_reloc_off,
-            reloc_offset: img.reloc_offset,
-            reloc_kind: img.reloc_kind,
-            reloc_target_kind: img.reloc_target_kind,
-            reloc_target_id: img.reloc_target_id,
-            reloc_addend: img.reloc_addend,
-        )
-    };
-
-// --- 4. Single-Function Hot-Patch (O(k + log_32 A), Zero Full Relink, Zero LLD) ---
-uimg_patch_reloc_digest(img: UnitImage, host: HostBaseImage, a: int, new_size: int, r: int, r_end: int, acc: int) -> RelocEval =
-    if r >= r_end {
-        RelocEval(ok: true, err: uimg_ok(), value: acc)
-    } else {
-        local ev = uimg_eval_reloc(img, host, a, r, new_size);
-        if !ev.ok {
-            ev
-        } else {
-            uimg_patch_reloc_digest(img, host, a, new_size, r + 1, r_end, uimg_mix(acc, ev.value))
+        img with {
+            loc_line = uimg_set(img.loc_line, atom_id, new_line),
+            loc_col = uimg_set(img.loc_col, atom_id, new_col),
         }
     };
 
-/// Hot-patches one atom in-place (`new_size <= atom_cap`), re-applying only its CSR relocs (`0` LLD).
+// --- 4. Single-Function Hot-Patch (O(k + log_32 A), Zero Full Relink, Zero LLD) ---
+uimg_patch_reloc_digest(
+    img: UnitImage, host: HostBaseImage, a: int, new_size: int, r0: int, r_end: int, acc0: int,
+) -> RelocEval = {
+    local lp = loop {
+        initial r = r0;
+        initial acc = acc0;
+        initial err = uimg_ok();
+        while r < r_end && err == uimg_ok();
+        local ev = uimg_eval_reloc(img, host, a, r, new_size);
+        err' = if !ev.ok { ev.err } else { uimg_ok() };
+        acc' = if ev.ok { uimg_mix(acc, ev.value) } else { acc };
+        r' = r + 1;
+    };
+    RelocEval(ok: lp.err == uimg_ok(), err: lp.err, value: if lp.err == uimg_ok() { lp.acc } else { 0 })
+};
+
+local uimg_patch_fail(img: UnitImage, err: int) -> PatchResult =
+    PatchResult(ok: false, err: err, img: img, patched_relocs: 0, lld_invocations: 0, patch_digest: 0);
+
+/// Hot-patches one atom in-place (`new_size <= atom_cap`), re-applying only its CSR relocs.
 unit_image_hot_patch(
     img: UnitImage,
     host: HostBaseImage,
@@ -311,41 +327,38 @@ unit_image_hot_patch(
 ) -> PatchResult = {
     local h_err = uimg_validate_host(host);
     if h_err != uimg_ok() {
-        PatchResult(ok: false, err: h_err, img: img, patched_relocs: 0, lld_invocations: 0, patch_digest: 0)
+        uimg_patch_fail(img, h_err)
     } else if img.magic != uimg_magic() || img.abi_version != host.abi_version {
-        PatchResult(ok: false, err: uimg_err_abi(), img: img, patched_relocs: 0, lld_invocations: 0, patch_digest: 0)
+        uimg_patch_fail(img, uimg_err_abi())
     } else if atom_id < 0 || atom_id >= img.atom_count {
-        PatchResult(ok: false, err: uimg_err_oob_atom(), img: img, patched_relocs: 0, lld_invocations: 0, patch_digest: 0)
+        uimg_patch_fail(img, uimg_err_oob_atom())
     } else {
         local cap = uimg_get(img.atom_cap, atom_id, 0);
         if new_size <= 0 {
-            PatchResult(ok: false, err: uimg_err_atom_bounds(), img: img, patched_relocs: 0, lld_invocations: 0, patch_digest: 0)
+            uimg_patch_fail(img, uimg_err_atom_bounds())
         } else if new_size > cap {
-            PatchResult(ok: false, err: uimg_err_slot_overflow(), img: img, patched_relocs: 0, lld_invocations: 0, patch_digest: 0)
+            uimg_patch_fail(img, uimg_err_slot_overflow())
         } else {
             local r0 = uimg_get(img.atom_reloc_off, atom_id, -1);
             local r1 = uimg_get(img.atom_reloc_off, atom_id + 1, -1);
             if r0 < 0 || r1 < r0 || r1 > img.reloc_count {
-                PatchResult(ok: false, err: uimg_err_csr(), img: img, patched_relocs: 0, lld_invocations: 0, patch_digest: 0)
+                uimg_patch_fail(img, uimg_err_csr())
             } else {
-                local rd = uimg_patch_reloc_digest(img, host, atom_id, new_size, r0, r1, uimg_mix(atom_id, new_hash));
+                local rd = uimg_patch_reloc_digest(
+                    img, host, atom_id, new_size, r0, r1, uimg_mix(atom_id, new_hash),
+                );
                 if !rd.ok {
-                    PatchResult(ok: false, err: rd.err, img: img, patched_relocs: 0, lld_invocations: 0, patch_digest: 0)
+                    uimg_patch_fail(img, rd.err)
                 } else {
-                    local next_img = UnitImage(
-                        magic: img.magic, abi_version: img.abi_version, unit_id: img.unit_id,
-                        atom_count: img.atom_count, reloc_count: img.reloc_count,
-                        atom_offset: img.atom_offset,
-                        atom_size: uimg_set(img.atom_size, atom_id, new_size),
-                        atom_cap: img.atom_cap, atom_kind: img.atom_kind,
-                        atom_hash: uimg_set(img.atom_hash, atom_id, new_hash),
-                        atom_epoch: uimg_set(img.atom_epoch, atom_id, new_epoch),
-                        loc_line: img.loc_line, loc_col: img.loc_col,
-                        atom_reloc_off: img.atom_reloc_off, reloc_offset: img.reloc_offset,
-                        reloc_kind: img.reloc_kind, reloc_target_kind: img.reloc_target_kind,
-                        reloc_target_id: img.reloc_target_id, reloc_addend: img.reloc_addend,
-                    );
-                    PatchResult(ok: true, err: uimg_ok(), img: next_img, patched_relocs: r1 - r0, lld_invocations: 0, patch_digest: rd.value)
+                    local next_img = img with {
+                        atom_size = uimg_set(img.atom_size, atom_id, new_size),
+                        atom_hash = uimg_set(img.atom_hash, atom_id, new_hash),
+                        atom_epoch = uimg_set(img.atom_epoch, atom_id, new_epoch),
+                    };
+                    PatchResult(
+                        ok: true, err: uimg_ok(), img: next_img, patched_relocs: r1 - r0,
+                        lld_invocations: 0, patch_digest: rd.value,
+                    )
                 }
             }
         }
@@ -353,11 +366,14 @@ unit_image_hot_patch(
 };
 
 // --- 5. Prelinked-Host Fast Dev Link (Zero LLD) & O(1) Lookup + O(N) Table Builder ---
-/// Validates and resolves all atoms/relocations against `host` with zero external LLD invocations.
+/// Validates and resolves all atoms/relocations against `host` with zero LLD invocations.
 fast_dev_link_manifest(img: UnitImage, host: HostBaseImage) -> FastLinkResult = {
     local v = unit_image_validate(img, host);
     if v != uimg_ok() {
-        FastLinkResult(ok: false, err: v, linked_atoms: 0, resolved_relocs: 0, lld_invocations: 0, compiler_syms: host.compiler_sym_count, image_digest: 0)
+        FastLinkResult(
+            ok: false, err: v, linked_atoms: 0, resolved_relocs: 0,
+            lld_invocations: 0, compiler_syms: host.compiler_sym_count, image_digest: 0,
+        )
     } else {
         local lp = loop a {
             while a < img.atom_count;

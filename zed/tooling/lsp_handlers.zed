@@ -105,7 +105,8 @@ lh_build_batch_fixture(n: int) -> LhBatchFixture = {
         kinds' = kinds.push(i mod 12);
         mods' = mods.push(i mod 16);
         dids' = dids.push(i + 1);
-        ahs' = ahs.push(if (i mod 4) == 3 { ((i - 1) * 13154239 + 7) mod 1000000007 } else { (i * 13154239 + 7) mod 1000000007 });
+        local base = if (i mod 4) == 3 { i - 1 } else { i };
+        ahs' = ahs.push((base * 13154239 + 7) mod 1000000007);
     };
     LhBatchFixture(
         lines: gen.lines,

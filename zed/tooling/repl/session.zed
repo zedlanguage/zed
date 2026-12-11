@@ -3,19 +3,11 @@
 // generation-stamped O(|cone|) Kahn topological invalidation (`RsGraph`), atomic error rollback,
 // and O(1) `Vec.pop()` `:undo` / `:reset` cleanup.
 
-// Type tags: 1 = int, 2 = bool, 3 = Utf8String, 4 = ()
-rsess_ty_int() -> int = 1;
-rsess_ty_bool() -> int = 2;
-rsess_ty_str() -> int = 3;
-rsess_ty_unit() -> int = 4;
-
-// Cell ops: 0=const, 1=copy(d0), 2=add_c, 3=mul_c, 4=add(d0,d1), 5=div_c, 6=eq_c
-rsess_op_const() -> int = 0;
-rsess_op_copy() -> int = 1;
-rsess_op_add_const() -> int = 2;
-rsess_op_mul_const() -> int = 3;
-rsess_op_add_pair() -> int = 4;
-rsess_op_div_const() -> int = 5;
+rsess_ty_int() -> int = 1; rsess_ty_bool() -> int = 2;
+rsess_ty_str() -> int = 3; rsess_ty_unit() -> int = 4;
+rsess_op_const() -> int = 0; rsess_op_copy() -> int = 1;
+rsess_op_add_const() -> int = 2; rsess_op_mul_const() -> int = 3;
+rsess_op_add_pair() -> int = 4; rsess_op_div_const() -> int = 5;
 rsess_op_eq_const() -> int = 6;
 
 struct RsCells {
@@ -23,109 +15,92 @@ struct RsCells {
     dep0: Vec(int), dep1: Vec(int), val: Vec(int), ty: Vec(int), ty_hint: Vec(int),
     ver: Vec(int), alive: Vec(int), evals: Vec(int), ckey: Vec(int),
 }
-
 struct RsGraph {
     sym_cell: Vec(int), rev_head: Vec(int), rev_dst: Vec(int), rev_next: Vec(int),
     dirty_mark: Vec(int), dirty_indeg: Vec(int), dirty_epoch: int,
 }
-
 struct RsCache {
     cap: int, live: int, tomb: int,
     state: Vec(int), key: Vec(int), val: Vec(int), ty: Vec(int), rc: Vec(int),
     hits: int, misses: int, evictions: int,
 }
-
 struct RsessState {
-    sym_cap: int, session_ver: int,
-    cells: RsCells, graph: RsGraph, cache: RsCache,
+    sym_cap: int, session_ver: int, cells: RsCells, graph: RsGraph, cache: RsCache,
     undo_cell: Vec(int), undo_sym: Vec(int), undo_prev_cell: Vec(int),
 }
-
 struct RsessEvalOut { val: int, ty: int, err: int }
 struct RsPop { rest: Vec(int), item: int }
 struct RsessCommitResult {
-    session: RsessState, cell_id: int, val: int, ty: int, cache_hit: bool, cone_recomputed: int,
+    session: RsessState, cell_id: int, val: int, ty: int,
+    cache_hit: bool, cone_recomputed: int,
 }
 
 local rs_get(v: Vec(int), i: int, def: int) -> int = v[i] else #outOfBounds -> def;
 local rs_set(v: Vec(int), i: int, val: int) -> Vec(int) = v.set(i, val) else #outOfBounds -> v;
-
 local rs_pop(v: Vec(int)) -> RsPop =
     match v.pop() { (r, x) -> RsPop(rest: r, item: x), #empty -> RsPop(rest: v, item: -1) };
-
 local rs_fill(n: int, val: int) -> Vec(int) =
     loop i { while i < n; initial out: Vec(int) = []; out' = out.push(val); }.out;
-
 local rs_mix(h: int, x: int) -> int = {
     local raw = (h * 1315423911 + x * 2654435761 + 17) mod 2147483647;
     if raw < 0 { raw + 2147483647 } else { raw }
 };
+local rs_pow2(bits: int) -> int = loop i { while i < bits; initial p = 1; p' = p * 2; }.p;
+local rs_cap_subset(req: int, granted: int) -> bool = loop b {
+    while b < 8; initial pow2 = 1; initial ok = true;
+    local rb = ((req div pow2) else #divByZero -> 0) mod 2;
+    local gb = ((granted div pow2) else #divByZero -> 0) mod 2;
+    ok' = ok && (rb == 0 || gb == 1); pow2' = pow2 * 2;
+}.ok;
 
-local rs_pow2(bits: int) -> int =
-    loop i { while i < bits; initial p = 1; p' = p * 2; }.p;
-
-local rs_cap_subset(req: int, granted: int) -> bool =
-    loop b {
-        while b < 8;
-        initial pow2 = 1;
-        initial ok = true;
-        local rb = ((req div pow2) else #divByZero -> 0) mod 2;
-        local gb = ((granted div pow2) else #divByZero -> 0) mod 2;
-        ok' = ok && (rb == 0 || gb == 1);
-        pow2' = pow2 * 2;
-    }.ok;
-
-local rs_empty_state(sym_cap: int, ccap: int, hits: int, misses: int, evictions: int, ver: int) -> RsessState =
-    RsessState(
-        sym_cap: sym_cap, session_ver: ver,
-        cells: RsCells(sym: [], alpha: [], op: [], rhs: [], dep0: [], dep1: [], val: [], ty: [], ty_hint: [], ver: [], alive: [], evals: [], ckey: []),
-        graph: RsGraph(sym_cell: rs_fill(sym_cap, -1), rev_head: rs_fill(sym_cap, -1), rev_dst: [], rev_next: [], dirty_mark: [], dirty_indeg: [], dirty_epoch: 0),
-        cache: RsCache(cap: ccap, live: 0, tomb: 0, state: rs_fill(ccap, 0), key: rs_fill(ccap, 0), val: rs_fill(ccap, 0), ty: rs_fill(ccap, 0), rc: rs_fill(ccap, 0), hits: hits, misses: misses, evictions: evictions),
-        undo_cell: [], undo_sym: [], undo_prev_cell: [],
-    );
+local rs_empty_state(
+    sym_cap: int, ccap: int, hits: int, misses: int, evictions: int, ver: int,
+) -> RsessState = RsessState(
+    sym_cap: sym_cap, session_ver: ver,
+    cells: RsCells(
+        sym: [], alpha: [], op: [], rhs: [], dep0: [], dep1: [], val: [],
+        ty: [], ty_hint: [], ver: [], alive: [], evals: [], ckey: [],
+    ),
+    graph: RsGraph(
+        sym_cell: rs_fill(sym_cap, -1), rev_head: rs_fill(sym_cap, -1),
+        rev_dst: [], rev_next: [], dirty_mark: [], dirty_indeg: [], dirty_epoch: 0,
+    ),
+    cache: RsCache(
+        cap: ccap, live: 0, tomb: 0, state: rs_fill(ccap, 0), key: rs_fill(ccap, 0),
+        val: rs_fill(ccap, 0), ty: rs_fill(ccap, 0), rc: rs_fill(ccap, 0),
+        hits: hits, misses: misses, evictions: evictions,
+    ),
+    undo_cell: [], undo_sym: [], undo_prev_cell: [],
+);
 
 // --- 1. Session Initialization & `:reset` ---
-
-/// Initializes an empty session with `sym_cap` symbols and a `2^cache_bits` query cache (`4..=20`).
 rsess_new(sym_cap: int, cache_bits: int) -> RsessState | #invalidConfig {
     if sym_cap <= 0 || cache_bits < 4 || cache_bits > 20 { #invalidConfig }
     else { rs_empty_state(sym_cap, rs_pow2(cache_bits), 0, 0, 0, 0) }
 }
-
-/// Clears all live cells/edges/undo history, evicts live cache entries, and increments `session_ver`.
-rsess_reset(s: RsessState) -> RsessState =
-    rs_empty_state(
-        s.sym_cap, s.cache.cap, s.cache.hits, s.cache.misses,
-        s.cache.evictions + s.cache.live, s.session_ver + 1,
-    );
+rsess_reset(s: RsessState) -> RsessState = rs_empty_state(
+    s.sym_cap, s.cache.cap, s.cache.hits, s.cache.misses,
+    s.cache.evictions + s.cache.live, s.session_ver + 1,
+);
 
 // --- 2. Open-Addressed Refcounted `CompileDag` Query Cache ---
-
 local rs_slot_of(key: int, cap: int) -> int =
     if cap <= 0 { 0 } else { local r = key mod cap; if r < 0 { r + cap } else { r } };
-
-// Strictly `O(1)` average and ZERO heap allocations (`0 -> 0 B`): tail-recursive probe.
 local rs_probe_slot(c: RsCache, key: int, start: int, cap: int, rem: int) -> int =
-    if rem <= 0 { -1 }
-    else {
+    if rem <= 0 { -1 } else {
         local raw = start + (cap - rem);
         local idx = if raw >= cap { raw - cap } else { raw };
         local st = rs_get(c.state, idx, 0);
-        if st == 0 { -1 }
-        else if st == 1 && rs_get(c.key, idx, -1) == key { idx }
+        if st == 0 { -1 } else if st == 1 && rs_get(c.key, idx, -1) == key { idx }
         else { rs_probe_slot(c, key, start, cap, rem - 1) }
     };
-
 local rs_cache_find_slot(c: RsCache, key: int) -> int =
     if c.cap <= 0 { -1 } else { rs_probe_slot(c, key, rs_slot_of(key, c.cap), c.cap, c.cap) };
-
 rsess_cache_find_slot(s: RsessState, key: int) -> int = rs_cache_find_slot(s.cache, key);
-
 rsess_probe_cached_val(s: RsessState, key: int) -> int = {
     local slot = rs_cache_find_slot(s.cache, key);
     if slot >= 0 { rs_get(s.cache.val, slot, -1) } else { -1 }
 };
-
 /// Zero-alloc O(1) lookup of a live cell's cached value (`-1` if dead or absent).
 rsess_eval_cached_cell_o1(s: RsessState, cell_id: int) -> int =
     if rs_get(s.cells.alive, cell_id, 0) != 1 { -1 }
@@ -135,32 +110,32 @@ local rs_cache_rehash(c: RsCache, new_cap: int) -> RsCache = {
     local res = loop i {
         while i < c.cap;
         initial nst = rs_fill(new_cap, 0); initial nkey = rs_fill(new_cap, 0);
-        initial nval = rs_fill(new_cap, 0); initial nty = rs_fill(new_cap, 0); initial nrc = rs_fill(new_cap, 0);
-        local k = rs_get(c.key, i, 0);
-        local target = if rs_get(c.state, i, 0) == 1 {
+        initial nval = rs_fill(new_cap, 0); initial nty = rs_fill(new_cap, 0);
+        initial nrc = rs_fill(new_cap, 0); local k = rs_get(c.key, i, 0);
+        local t = if rs_get(c.state, i, 0) == 1 {
             local base = rs_slot_of(k, new_cap);
             loop step {
-                initial sl = -1;
-                while step < new_cap && sl < 0;
+                initial sl = -1; while step < new_cap && sl < 0;
                 local idx = ((base + step) mod new_cap) else #divByZero -> 0;
                 sl' = if rs_get(nst, idx, 0) == 0 { idx } else { -1 };
             }.sl
         } else { -1 };
-        nst' = if target >= 0 { rs_set(nst, target, 1) } else { nst };
-        nkey' = if target >= 0 { rs_set(nkey, target, k) } else { nkey };
-        nval' = if target >= 0 { rs_set(nval, target, rs_get(c.val, i, 0)) } else { nval };
-        nty' = if target >= 0 { rs_set(nty, target, rs_get(c.ty, i, 0)) } else { nty };
-        nrc' = if target >= 0 { rs_set(nrc, target, rs_get(c.rc, i, 0)) } else { nrc };
+        nst' = if t >= 0 { rs_set(nst, t, 1) } else { nst };
+        nkey' = if t >= 0 { rs_set(nkey, t, k) } else { nkey };
+        nval' = if t >= 0 { rs_set(nval, t, rs_get(c.val, i, 0)) } else { nval };
+        nty' = if t >= 0 { rs_set(nty, t, rs_get(c.ty, i, 0)) } else { nty };
+        nrc' = if t >= 0 { rs_set(nrc, t, rs_get(c.rc, i, 0)) } else { nrc };
     };
-    c with { cap = new_cap, tomb = 0, state = res.nst, key = res.nkey, val = res.nval, ty = res.nty, rc = res.nrc }
+    c with {
+        cap = new_cap, tomb = 0, state = res.nst, key = res.nkey,
+        val = res.nval, ty = res.nty, rc = res.nrc,
+    }
 };
-
 local rs_cache_insert_or_inc(c: RsCache, key: int, val: int, ty: int) -> RsCache = {
     local c0 = if (c.live + c.tomb + 1) * 2 >= c.cap {
         rs_cache_rehash(c, if c.live * 4 < c.cap { c.cap } else { c.cap * 2 })
     } else { c };
-    local cap = c0.cap;
-    local base = rs_slot_of(key, cap);
+    local cap = c0.cap; local base = rs_slot_of(key, cap);
     local probe = loop step {
         initial found = -1; initial free_sl = -1; initial stop = false;
         while step < cap && !stop;
@@ -175,22 +150,18 @@ local rs_cache_insert_or_inc(c: RsCache, key: int, val: int, ty: int) -> RsCache
         local sl = probe.found;
         c0 with { rc = rs_set(c0.rc, sl, rs_get(c0.rc, sl, 0) + 1), hits = c0.hits + 1 }
     } else if probe.free_sl >= 0 {
-        local sl = probe.free_sl;
-        local was_tomb = rs_get(c0.state, sl, 0) == 2;
+        local sl = probe.free_sl; local wt = rs_get(c0.state, sl, 0) == 2;
         c0 with {
             state = rs_set(c0.state, sl, 1), key = rs_set(c0.key, sl, key),
             val = rs_set(c0.val, sl, val), ty = rs_set(c0.ty, sl, ty),
             rc = rs_set(c0.rc, sl, 1), live = c0.live + 1,
-            tomb = if was_tomb { c0.tomb - 1 } else { c0.tomb }, misses = c0.misses + 1,
+            tomb = if wt { c0.tomb - 1 } else { c0.tomb }, misses = c0.misses + 1,
         }
     } else { c0 }
 };
-
-// Deterministic zero-threshold refcount eviction (`design/06-01 §1.5(2)`).
 local rs_cache_dec_evict(c: RsCache, key: int) -> RsCache = {
     local slot = rs_cache_find_slot(c, key);
-    if slot < 0 { c }
-    else {
+    if slot < 0 { c } else {
         local nrc = rs_get(c.rc, slot, 0) - 1;
         if nrc <= 0 {
             c with {
@@ -202,54 +173,53 @@ local rs_cache_dec_evict(c: RsCache, key: int) -> RsCache = {
 };
 
 // --- 3. Pure Cell Evaluation & Typecheck (err: 1=#unbound, 2=#typeError, 3=#divByZero) ---
-
-local rs_eval_pure(s: RsessState, op: int, rhs: int, d0: int, d1: int, ty_hint: int) -> RsessEvalOut =
+local rs_ev_err(e: int) -> RsessEvalOut = RsessEvalOut(val: 0, ty: 0, err: e);
+local rs_ev_ok(v: int, t: int) -> RsessEvalOut = RsessEvalOut(val: v, ty: t, err: 0);
+local rs_eval_pure(
+    s: RsessState, op: int, rhs: int, d0: int, d1: int, ty_hint: int,
+) -> RsessEvalOut =
     if op == 0 {
-        RsessEvalOut(val: rhs, ty: if ty_hint > 0 { ty_hint } else { 1 }, err: 0)
+        rs_ev_ok(rhs, if ty_hint > 0 { ty_hint } else { 1 })
     } else {
         local c0 = if d0 >= 0 && d0 < s.sym_cap { rs_get(s.graph.sym_cell, d0, -1) } else { -1 };
-        if c0 < 0 || rs_get(s.cells.alive, c0, 0) != 1 { RsessEvalOut(val: 0, ty: 0, err: 1) }
-        else {
-            local v0 = rs_get(s.cells.val, c0, 0);
-            local t0 = rs_get(s.cells.ty, c0, 0);
+        if c0 < 0 || rs_get(s.cells.alive, c0, 0) != 1 { rs_ev_err(1) } else {
+            local v0 = rs_get(s.cells.val, c0, 0); local t0 = rs_get(s.cells.ty, c0, 0);
             if op == 1 {
-                if ty_hint > 0 && ty_hint != t0 { RsessEvalOut(val: 0, ty: 0, err: 2) }
-                else { RsessEvalOut(val: v0, ty: t0, err: 0) }
+                if ty_hint > 0 && ty_hint != t0 { rs_ev_err(2) } else { rs_ev_ok(v0, t0) }
             } else if op == 2 || op == 3 || op == 5 || op == 6 {
-                if t0 != 1 { RsessEvalOut(val: 0, ty: 0, err: 2) }
-                else if op == 5 && rhs == 0 { RsessEvalOut(val: 0, ty: 0, err: 3) }
+                if t0 != 1 { rs_ev_err(2) } else if op == 5 && rhs == 0 { rs_ev_err(3) }
                 else if op == 6 {
-                    if ty_hint > 0 && ty_hint != 2 { RsessEvalOut(val: 0, ty: 0, err: 2) }
-                    else { RsessEvalOut(val: if v0 == rhs { 1 } else { 0 }, ty: 2, err: 0) }
-                } else if ty_hint > 0 && ty_hint != 1 { RsessEvalOut(val: 0, ty: 0, err: 2) }
-                else {
-                    local ov = if op == 2 { v0 + rhs } else if op == 3 { v0 * rhs } else { (v0 div rhs) else #divByZero -> 0 };
-                    RsessEvalOut(val: ov, ty: 1, err: 0)
+                    if ty_hint > 0 && ty_hint != 2 { rs_ev_err(2) }
+                    else { rs_ev_ok(if v0 == rhs { 1 } else { 0 }, 2) }
+                } else if ty_hint > 0 && ty_hint != 1 { rs_ev_err(2) } else {
+                    local ov = if op == 2 { v0 + rhs } else if op == 3 { v0 * rhs }
+                        else { (v0 div rhs) else #divByZero -> 0 };
+                    rs_ev_ok(ov, 1)
                 }
             } else if op == 4 {
-                local c1 = if d1 >= 0 && d1 < s.sym_cap { rs_get(s.graph.sym_cell, d1, -1) } else { -1 };
-                if c1 < 0 || rs_get(s.cells.alive, c1, 0) != 1 { RsessEvalOut(val: 0, ty: 0, err: 1) }
-                else if t0 != 1 || rs_get(s.cells.ty, c1, 0) != 1 || (ty_hint > 0 && ty_hint != 1) {
-                    RsessEvalOut(val: 0, ty: 0, err: 2)
-                } else { RsessEvalOut(val: v0 + rs_get(s.cells.val, c1, 0), ty: 1, err: 0) }
-            } else { RsessEvalOut(val: 0, ty: 0, err: 2) }
+                local c1 = if d1 >= 0 && d1 < s.sym_cap {
+                    rs_get(s.graph.sym_cell, d1, -1)
+                } else { -1 };
+                if c1 < 0 || rs_get(s.cells.alive, c1, 0) != 1 { rs_ev_err(1) }
+                else if t0 != 1 || rs_get(s.cells.ty, c1, 0) != 1
+                    || (ty_hint > 0 && ty_hint != 1)
+                { rs_ev_err(2) } else { rs_ev_ok(v0 + rs_get(s.cells.val, c1, 0), 1) }
+            } else { rs_ev_err(2) }
         }
     };
 
-local rs_dep_digest(s: RsessState, d0: int, d1: int) -> int = {
-    local c0 = if d0 >= 0 && d0 < s.sym_cap { rs_get(s.graph.sym_cell, d0, -1) } else { -1 };
-    local h0 = if d0 >= 0 && d0 < s.sym_cap {
-        rs_mix(rs_mix(1469598103, d0), if c0 >= 0 { rs_mix(rs_get(s.cells.val, c0, 0), rs_get(s.cells.ver, c0, 0)) } else { -1 })
-    } else { 1469598103 };
-    local c1 = if d1 >= 0 && d1 < s.sym_cap { rs_get(s.graph.sym_cell, d1, -1) } else { -1 };
-    if d1 >= 0 && d1 < s.sym_cap {
-        rs_mix(rs_mix(h0, d1), if c1 >= 0 { rs_mix(rs_get(s.cells.val, c1, 0), rs_get(s.cells.ver, c1, 0)) } else { -1 })
-    } else { h0 }
-};
-
+local rs_dep_mix_one(s: RsessState, h: int, d: int) -> int =
+    if d < 0 || d >= s.sym_cap { h } else {
+        local c = rs_get(s.graph.sym_cell, d, -1);
+        local dv = if c >= 0 {
+            rs_mix(rs_get(s.cells.val, c, 0), rs_get(s.cells.ver, c, 0))
+        } else { -1 };
+        rs_mix(rs_mix(h, d), dv)
+    };
+local rs_dep_digest(s: RsessState, d0: int, d1: int) -> int =
+    rs_dep_mix_one(s, rs_dep_mix_one(s, 1469598103, d0), d1);
 local rs_add_rev_edge(g: RsGraph, sym_cap: int, dep_sym: int, dst_cell: int) -> RsGraph =
-    if dep_sym < 0 || dep_sym >= sym_cap { g }
-    else {
+    if dep_sym < 0 || dep_sym >= sym_cap { g } else {
         g with {
             rev_dst = g.rev_dst.push(dst_cell),
             rev_next = g.rev_next.push(rs_get(g.rev_head, dep_sym, -1)),
@@ -258,54 +228,59 @@ local rs_add_rev_edge(g: RsGraph, sym_cap: int, dep_sym: int, dst_cell: int) -> 
     };
 
 // --- 4. `O(|cone|)` Kahn Topological Dirty-Cone Recompute (Diamond & Cycle Safe) ---
-
-local rs_collect_and_recompute_cone(s: RsessState, root_sym: int) -> RsessState | #unboundSymbol | #typeError | #divByZero | #cyclicDependency {
+local rs_collect_and_recompute_cone(
+    s: RsessState, root_sym: int,
+) -> RsessState | #unboundSymbol | #typeError | #divByZero | #cyclicDependency {
     local epoch = s.graph.dirty_epoch + 1;
-    // Phase A: Discover active downstream dirty cone via `Vec.pop()` + generation marks.
     local walk = loop {
-        initial work: Vec(int) = [root_sym]; initial marks = s.graph.dirty_mark; initial cone: Vec(int) = []; initial cyc = false;
+        initial work: Vec(int) = [root_sym]; initial marks = s.graph.dirty_mark;
+        initial cone: Vec(int) = []; initial cyc = false;
         while work.len > 0 && !cyc;
         local pop = rs_pop(work);
-        local head_e = if pop.item >= 0 && pop.item < s.sym_cap { rs_get(s.graph.rev_head, pop.item, -1) } else { -1 };
+        local head_e = if pop.item >= 0 && pop.item < s.sym_cap {
+            rs_get(s.graph.rev_head, pop.item, -1)
+        } else { -1 };
         local step = loop {
-            initial e = head_e; initial wk = pop.rest; initial mk = marks; initial cn = cone; initial hit_cyc = false;
+            initial e = head_e; initial wk = pop.rest; initial mk = marks;
+            initial cn = cone; initial hit_cyc = false;
             while e >= 0 && !hit_cyc;
             local cid = rs_get(s.graph.rev_dst, e, -1);
             local dsym = if cid >= 0 { rs_get(s.cells.sym, cid, -1) } else { -1 };
-            local active = cid >= 0 && rs_get(s.cells.alive, cid, 0) == 1 && (dsym < 0 || rs_get(s.graph.sym_cell, dsym, -1) == cid);
+            local active = cid >= 0 && rs_get(s.cells.alive, cid, 0) == 1
+                && (dsym < 0 || rs_get(s.graph.sym_cell, dsym, -1) == cid);
             local is_root = active && dsym == root_sym;
             local fresh = active && !is_root && rs_get(mk, cid, 0) != epoch;
-            hit_cyc' = is_root;
-            mk' = if fresh { rs_set(mk, cid, epoch) } else { mk };
+            hit_cyc' = is_root; mk' = if fresh { rs_set(mk, cid, epoch) } else { mk };
             cn' = if fresh { cn.push(cid) } else { cn };
             wk' = if fresh && dsym >= 0 { wk.push(dsym) } else { wk };
             e' = rs_get(s.graph.rev_next, e, -1);
         };
         cyc' = step.hit_cyc; work' = step.wk; marks' = step.mk; cone' = step.cn;
     };
-    if walk.cyc { #cyclicDependency }
-    else {
-        // Phase B: Compute exact in-cone indegrees (`O(|cone|)` — zero `O(N)` clears).
+    if walk.cyc { #cyclicDependency } else {
         local deg_init = loop i {
             while i < walk.cone.len;
             initial indeg = s.graph.dirty_indeg; initial ready: Vec(int) = [];
             local cid = rs_get(walk.cone, i, -1);
             local d0 = rs_get(s.cells.dep0, cid, -1); local d1 = rs_get(s.cells.dep1, cid, -1);
             local c0 = if d0 >= 0 && d0 != root_sym { rs_get(s.graph.sym_cell, d0, -1) } else { -1 };
-            local c1 = if d1 >= 0 && d1 != root_sym && d1 != d0 { rs_get(s.graph.sym_cell, d1, -1) } else { -1 };
+            local c1 = if d1 >= 0 && d1 != root_sym && d1 != d0 {
+                rs_get(s.graph.sym_cell, d1, -1)
+            } else { -1 };
             local deg = (if c0 >= 0 && rs_get(walk.marks, c0, 0) == epoch { 1 } else { 0 })
                 + (if c1 >= 0 && rs_get(walk.marks, c1, 0) == epoch { 1 } else { 0 });
             indeg' = rs_set(indeg, cid, deg);
             ready' = if deg == 0 { ready.push(cid) } else { ready };
         };
-        // Phase C: Kahn topological sort over induced dirty cone (`O(|cone| + |E_cone|)`).
         local topo = loop {
-            initial ready = deg_init.ready; initial indeg = deg_init.indeg; initial order: Vec(int) = [];
+            initial ready = deg_init.ready; initial indeg = deg_init.indeg;
+            initial order: Vec(int) = [];
             while ready.len > 0;
-            local pop = rs_pop(ready);
-            local cid = pop.item;
+            local pop = rs_pop(ready); local cid = pop.item;
             local dsym = rs_get(s.cells.sym, cid, -1);
-            local head_e = if dsym >= 0 && dsym < s.sym_cap { rs_get(s.graph.rev_head, dsym, -1) } else { -1 };
+            local head_e = if dsym >= 0 && dsym < s.sym_cap {
+                rs_get(s.graph.rev_head, dsym, -1)
+            } else { -1 };
             local rel = loop {
                 initial e = head_e; initial rd = pop.rest; initial ind = indeg;
                 while e >= 0;
@@ -318,29 +293,38 @@ local rs_collect_and_recompute_cone(s: RsessState, root_sym: int) -> RsessState 
             };
             ready' = rel.rd; indeg' = rel.ind; order' = order.push(cid);
         };
-        if topo.order.len < walk.cone.len { #cyclicDependency }
-        else {
-            local s1 = s with { graph = s.graph with { dirty_mark = walk.marks, dirty_indeg = topo.indeg, dirty_epoch = epoch } };
+        if topo.order.len < walk.cone.len { #cyclicDependency } else {
+            local s1 = s with {
+                graph = s.graph with {
+                    dirty_mark = walk.marks, dirty_indeg = topo.indeg, dirty_epoch = epoch,
+                },
+            };
             local rec = loop i {
-                while i < topo.order.len;
-                initial cur = s1; initial err = 0;
-                local cid = rs_get(topo.order, i, -1);
-                local d0 = rs_get(cur.cells.dep0, cid, -1); local d1 = rs_get(cur.cells.dep1, cid, -1);
-                local th = rs_get(cur.cells.ty_hint, cid, 0);
+                while i < topo.order.len; initial cur = s1; initial err = 0;
+                local cid = rs_get(topo.order, i, -1); local d0 = rs_get(cur.cells.dep0, cid, -1);
+                local d1 = rs_get(cur.cells.dep1, cid, -1); local th = rs_get(cur.cells.ty_hint, cid, 0);
                 local ev = if err == 0 {
-                    rs_eval_pure(cur, rs_get(cur.cells.op, cid, 0), rs_get(cur.cells.rhs, cid, 0), d0, d1, th)
-                } else { RsessEvalOut(val: 0, ty: 0, err: err) };
-                local new_key = rs_mix(rs_mix(rs_get(cur.cells.alpha, cid, 0), th), rs_dep_digest(cur, d0, d1));
+                    rs_eval_pure(
+                        cur, rs_get(cur.cells.op, cid, 0), rs_get(cur.cells.rhs, cid, 0), d0, d1, th,
+                    )
+                } else { rs_ev_err(err) };
+                local nk = rs_mix(
+                    rs_mix(rs_get(cur.cells.alpha, cid, 0), th), rs_dep_digest(cur, d0, d1),
+                );
                 err' = if err != 0 { err } else { ev.err };
                 cur' = if err == 0 && ev.err == 0 {
-                    local nc = rs_cache_insert_or_inc(rs_cache_dec_evict(cur.cache, rs_get(cur.cells.ckey, cid, 0)), new_key, ev.val, ev.ty);
-                    local ncells = cur.cells with {
-                        val = rs_set(cur.cells.val, cid, ev.val), ty = rs_set(cur.cells.ty, cid, ev.ty),
-                        ver = rs_set(cur.cells.ver, cid, rs_get(cur.cells.ver, cid, 0) + 1),
-                        evals = rs_set(cur.cells.evals, cid, rs_get(cur.cells.evals, cid, 0) + 1),
-                        ckey = rs_set(cur.cells.ckey, cid, new_key),
-                    };
-                    cur with { cells = ncells, cache = nc }
+                    local c_ev = rs_cache_dec_evict(cur.cache, rs_get(cur.cells.ckey, cid, 0));
+                    local nc = rs_cache_insert_or_inc(c_ev, nk, ev.val, ev.ty);
+                    local cs = cur.cells;
+                    cur with {
+                        cells = cs with {
+                            val = rs_set(cs.val, cid, ev.val), ty = rs_set(cs.ty, cid, ev.ty),
+                            ver = rs_set(cs.ver, cid, rs_get(cs.ver, cid, 0) + 1),
+                            evals = rs_set(cs.evals, cid, rs_get(cs.evals, cid, 0) + 1),
+                            ckey = rs_set(cs.ckey, cid, nk),
+                        },
+                        cache = nc,
+                    }
                 } else { cur };
             };
             if rec.err == 1 { #unboundSymbol } else if rec.err == 2 { #typeError }
@@ -348,130 +332,146 @@ local rs_collect_and_recompute_cone(s: RsessState, root_sym: int) -> RsessState 
         }
     }
 }
-
 // --- 5. Incremental Commit + Atomic Rollback + `O(1)` Undo ---
-
-/// Commits one cell atomically, reusing cached values and recomputing its dirty cone in Kahn order.
+local rs_mk_commit(
+    s: RsessState, cid: int, v: int, t: int, hit: bool, cone: int,
+) -> RsessCommitResult = RsessCommitResult(
+    session: s, cell_id: cid, val: v, ty: t, cache_hit: hit, cone_recomputed: cone,
+);
+/// Commits one cell atomically, reusing cached values and recomputing its dirty cone in order.
 rsess_commit_cell(
     s: RsessState, sym_id: int, alpha_hash: int, op: int, rhs: int,
     dep0: int, dep1: int, ty_hint: int, req_caps: int, granted_caps: int,
-) -> RsessCommitResult | #invalidCapability | #permissionDenied | #invalidSymbol | #unboundSymbol | #typeError | #divByZero | #cyclicDependency {
-    if req_caps < 0 || req_caps > 255 || granted_caps < 0 || granted_caps > 255 { #invalidCapability }
-    else if !rs_cap_subset(req_caps, granted_caps) { #permissionDenied }
-    else if sym_id < -1 || sym_id >= s.sym_cap { #invalidSymbol }
-    else {
+) -> RsessCommitResult
+    | #invalidCapability | #permissionDenied | #invalidSymbol
+    | #unboundSymbol | #typeError | #divByZero | #cyclicDependency {
+    if req_caps < 0 || req_caps > 255 || granted_caps < 0 || granted_caps > 255 {
+        #invalidCapability
+    } else if !rs_cap_subset(req_caps, granted_caps) { #permissionDenied }
+    else if sym_id < -1 || sym_id >= s.sym_cap { #invalidSymbol } else {
         local ckey = rs_mix(rs_mix(alpha_hash, ty_hint), rs_dep_digest(s, dep0, dep1));
         local prev_cid = if sym_id >= 0 { rs_get(s.graph.sym_cell, sym_id, -1) } else { -1 };
         local same_hit = prev_cid >= 0 && rs_get(s.cells.alive, prev_cid, 0) == 1
             && rs_get(s.cells.ckey, prev_cid, -1) == ckey
             && rs_get(s.cells.op, prev_cid, -1) == op && rs_get(s.cells.rhs, prev_cid, -1) == rhs;
         if same_hit {
-            RsessCommitResult(
-                session: s with { cache = s.cache with { hits = s.cache.hits + 1 } },
-                cell_id: prev_cid, val: rs_get(s.cells.val, prev_cid, 0),
-                ty: rs_get(s.cells.ty, prev_cid, 0), cache_hit: true, cone_recomputed: 0,
+            rs_mk_commit(
+                s with { cache = s.cache with { hits = s.cache.hits + 1 } }, prev_cid,
+                rs_get(s.cells.val, prev_cid, 0), rs_get(s.cells.ty, prev_cid, 0), true, 0,
             )
         } else {
             local ev = rs_eval_pure(s, op, rhs, dep0, dep1, ty_hint);
-            if ev.err == 1 { #unboundSymbol } else if ev.err == 2 { #typeError } else if ev.err == 3 { #divByZero }
-            else {
-                local cid = s.cells.sym.len;
-                local c_ret = if prev_cid >= 0 { rs_cache_dec_evict(s.cache, rs_get(s.cells.ckey, prev_cid, 0)) } else { s.cache };
-                local alive_ret = if prev_cid >= 0 { rs_set(s.cells.alive, prev_cid, 0) } else { s.cells.alive };
+            if ev.err == 1 { #unboundSymbol } else if ev.err == 2 { #typeError }
+            else if ev.err == 3 { #divByZero } else {
+                local cid = s.cells.sym.len; local sc = s.cells;
+                local c_ret = if prev_cid >= 0 {
+                    rs_cache_dec_evict(s.cache, rs_get(sc.ckey, prev_cid, 0))
+                } else { s.cache };
+                local al_r = if prev_cid >= 0 { rs_set(sc.alive, prev_cid, 0) } else { sc.alive };
                 local c1 = rs_cache_insert_or_inc(c_ret, ckey, ev.val, ev.ty);
                 local was_hit = c1.hits > c_ret.hits;
                 local cells1 = RsCells(
-                    sym: s.cells.sym.push(sym_id), alpha: s.cells.alpha.push(alpha_hash),
-                    op: s.cells.op.push(op), rhs: s.cells.rhs.push(rhs),
-                    dep0: s.cells.dep0.push(dep0), dep1: s.cells.dep1.push(dep1),
-                    val: s.cells.val.push(ev.val), ty: s.cells.ty.push(ev.ty), ty_hint: s.cells.ty_hint.push(ty_hint),
-                    ver: s.cells.ver.push(s.session_ver + 1), alive: alive_ret.push(1),
-                    evals: s.cells.evals.push(if was_hit { 0 } else { 1 }), ckey: s.cells.ckey.push(ckey),
+                    sym: sc.sym.push(sym_id), alpha: sc.alpha.push(alpha_hash),
+                    op: sc.op.push(op), rhs: sc.rhs.push(rhs), dep0: sc.dep0.push(dep0),
+                    dep1: sc.dep1.push(dep1), val: sc.val.push(ev.val), ty: sc.ty.push(ev.ty),
+                    ty_hint: sc.ty_hint.push(ty_hint), ver: sc.ver.push(s.session_ver + 1),
+                    alive: al_r.push(1), evals: sc.evals.push(if was_hit { 0 } else { 1 }),
+                    ckey: sc.ckey.push(ckey),
                 );
+                local sc1 = if sym_id >= 0 {
+                    rs_set(s.graph.sym_cell, sym_id, cid)
+                } else { s.graph.sym_cell };
                 local g0 = s.graph with {
-                    dirty_mark = s.graph.dirty_mark.push(0), dirty_indeg = s.graph.dirty_indeg.push(0),
-                    sym_cell = if sym_id >= 0 { rs_set(s.graph.sym_cell, sym_id, cid) } else { s.graph.sym_cell },
+                    dirty_mark = s.graph.dirty_mark.push(0),
+                    dirty_indeg = s.graph.dirty_indeg.push(0), sym_cell = sc1,
                 };
-                local g1 = if dep0 >= 0 && dep0 != sym_id { rs_add_rev_edge(g0, s.sym_cap, dep0, cid) } else { g0 };
-                local g2 = if dep1 >= 0 && dep1 != sym_id && dep1 != dep0 { rs_add_rev_edge(g1, s.sym_cap, dep1, cid) } else { g1 };
+                local g1 = if dep0 >= 0 && dep0 != sym_id {
+                    rs_add_rev_edge(g0, s.sym_cap, dep0, cid)
+                } else { g0 };
+                local g2 = if dep1 >= 0 && dep1 != sym_id && dep1 != dep0 {
+                    rs_add_rev_edge(g1, s.sym_cap, dep1, cid)
+                } else { g1 };
                 local s3 = s with {
-                    cells = cells1, graph = g2, cache = c1,
-                    undo_cell = s.undo_cell.push(cid), undo_sym = s.undo_sym.push(sym_id),
-                    undo_prev_cell = s.undo_prev_cell.push(prev_cid), session_ver = s.session_ver + 1,
+                    cells = cells1, graph = g2, cache = c1, undo_cell = s.undo_cell.push(cid),
+                    undo_sym = s.undo_sym.push(sym_id),
+                    undo_prev_cell = s.undo_prev_cell.push(prev_cid),
+                    session_ver = s.session_ver + 1,
                 };
                 if sym_id >= 0 && prev_cid >= 0 {
                     local ev_b = s3.cache.misses + s3.cache.hits;
                     match rs_collect_and_recompute_cone(s3, sym_id) {
                         #unboundSymbol -> #unboundSymbol, #typeError -> #typeError,
                         #divByZero -> #divByZero, #cyclicDependency -> #cyclicDependency,
-                        s4 -> RsessCommitResult(
-                            session: s4, cell_id: cid, val: ev.val, ty: ev.ty,
-                            cache_hit: was_hit, cone_recomputed: (s4.cache.misses + s4.cache.hits) - ev_b,
+                        s4 -> rs_mk_commit(
+                            s4, cid, ev.val, ev.ty, was_hit,
+                            (s4.cache.misses + s4.cache.hits) - ev_b,
                         ),
                     }
-                } else {
-                    RsessCommitResult(session: s3, cell_id: cid, val: ev.val, ty: ev.ty, cache_hit: was_hit, cone_recomputed: 0)
-                }
+                } else { rs_mk_commit(s3, cid, ev.val, ev.ty, was_hit, 0) }
             }
         }
     }
 }
 
-/// Pops the last committed cell, restores the previous symbol binding, and recomputes its dirty cone.
-rsess_undo(s: RsessState) -> RsessState | #emptyHistory | #unboundSymbol | #typeError | #divByZero | #cyclicDependency {
-    if s.undo_cell.len == 0 { #emptyHistory }
-    else {
-        local pc = rs_pop(s.undo_cell); local ps = rs_pop(s.undo_sym); local pp = rs_pop(s.undo_prev_cell);
+/// Pops the last committed cell, restores the previous symbol binding, and updates its cone.
+rsess_undo(
+    s: RsessState,
+) -> RsessState | #emptyHistory | #unboundSymbol | #typeError | #divByZero | #cyclicDependency {
+    if s.undo_cell.len == 0 { #emptyHistory } else {
+        local pc = rs_pop(s.undo_cell); local ps = rs_pop(s.undo_sym);
+        local pp = rs_pop(s.undo_prev_cell);
         local c1 = rs_cache_dec_evict(s.cache, rs_get(s.cells.ckey, pc.item, 0));
         local alive1 = rs_set(s.cells.alive, pc.item, 0);
-        local g1 = if ps.item >= 0 { s.graph with { sym_cell = rs_set(s.graph.sym_cell, ps.item, pp.item) } } else { s.graph };
+        local g1 = if ps.item >= 0 {
+            s.graph with { sym_cell = rs_set(s.graph.sym_cell, ps.item, pp.item) }
+        } else { s.graph };
+        local base = s with {
+            graph = g1, undo_cell = pc.rest, undo_sym = ps.rest,
+            undo_prev_cell = pp.rest, session_ver = s.session_ver + 1,
+        };
         if ps.item >= 0 && pp.item >= 0 {
-            local c2 = rs_cache_insert_or_inc(c1, rs_get(s.cells.ckey, pp.item, 0), rs_get(s.cells.val, pp.item, 0), rs_get(s.cells.ty, pp.item, 0));
-            local s3 = s with {
-                cells = s.cells with { alive = rs_set(alive1, pp.item, 1) }, graph = g1, cache = c2,
-                undo_cell = pc.rest, undo_sym = ps.rest, undo_prev_cell = pp.rest, session_ver = s.session_ver + 1,
+            local c2 = rs_cache_insert_or_inc(
+                c1, rs_get(s.cells.ckey, pp.item, 0),
+                rs_get(s.cells.val, pp.item, 0), rs_get(s.cells.ty, pp.item, 0),
+            );
+            local s3 = base with {
+                cells = s.cells with { alive = rs_set(alive1, pp.item, 1) }, cache = c2,
             };
             rs_collect_and_recompute_cone(s3, ps.item)
-        } else {
-            s with {
-                cells = s.cells with { alive = alive1 }, graph = g1, cache = c1,
-                undo_cell = pc.rest, undo_sym = ps.rest, undo_prev_cell = pp.rest, session_ver = s.session_ver + 1,
-            }
-        }
+        } else { base with { cells = s.cells with { alive = alive1 }, cache = c1 } }
     }
 }
 
 // --- 6. Scaling Benchmark & Standalone Parity Helpers ---
-
 local rs_unwrap_sess(
-    res: RsessCommitResult | #invalidCapability | #permissionDenied | #invalidSymbol | #unboundSymbol | #typeError | #divByZero | #cyclicDependency,
+    res: RsessCommitResult
+        | #invalidCapability | #permissionDenied | #invalidSymbol
+        | #unboundSymbol | #typeError | #divByZero | #cyclicDependency,
     prev_state: RsessState,
 ) -> RsessState = match res {
-    #invalidCapability -> prev_state, #permissionDenied -> prev_state, #invalidSymbol -> prev_state,
-    #unboundSymbol -> prev_state, #typeError -> prev_state, #divByZero -> prev_state, #cyclicDependency -> prev_state,
+    #invalidCapability -> prev_state, #permissionDenied -> prev_state,
+    #invalidSymbol -> prev_state, #unboundSymbol -> prev_state,
+    #typeError -> prev_state, #divByZero -> prev_state, #cyclicDependency -> prev_state,
     r -> r.session,
 };
-
 rsess_build_sized_session(n: int) -> RsessState = {
     local bits = loop { initial b = 6; while rs_pow2(b) < n * 4 && b < 20; b' = b + 1; }.b;
     local init_s = rs_empty_state(n + 8, rs_pow2(bits), 0, 0, 0, 0);
     loop i {
-        while i < n;
-        initial cur = init_s;
-        cur' = rs_unwrap_sess(rsess_commit_cell(cur, i, rs_mix(1000003, i + 1), 0, i * 3 + 7, -1, -1, 1, 0, 0), cur);
+        while i < n; initial cur = init_s;
+        cur' = rs_unwrap_sess(rsess_commit_cell(
+            cur, i, rs_mix(1000003, i + 1), 0, i * 3 + 7, -1, -1, 1, 0, 0,
+        ), cur);
     }.cur
 };
-
 rsess_bench_session_replay(n: int) -> int = {
-    local s = rsess_build_sized_session(n);
-    s.cells.sym.len * 1000 + s.cache.live
+    local s = rsess_build_sized_session(n); s.cells.sym.len * 1000 + s.cache.live
 };
-
-// Strictly `O(1)` & `0 -> 0 B` heap allocations regardless of session size `N`.
 local rs_bench_hit_tail(s: RsessState, key: int, target_cell: int, rem: int, acc: int) -> int =
-    if rem <= 0 { acc }
-    else { rs_bench_hit_tail(s, key, target_cell, rem - 1, acc + rsess_probe_cached_val(s, key) + rsess_eval_cached_cell_o1(s, target_cell)) };
-
+    if rem <= 0 { acc } else {
+        local v = rsess_probe_cached_val(s, key) + rsess_eval_cached_cell_o1(s, target_cell);
+        rs_bench_hit_tail(s, key, target_cell, rem - 1, acc + v)
+    };
 rsess_bench_cache_hit_o1(s: RsessState, target_cell: int, reps: int) -> int =
     rs_bench_hit_tail(s, rs_get(s.cells.ckey, target_cell, 0), target_cell, reps, 0);
 
@@ -482,8 +482,7 @@ rsess_self_check() -> int = {
     local ops = [0, 2, 3, 4, 0, 0]; local rhss = [10, 1, 2, 0, 99, 20];
     local d0s = [-1, 0, 0, 1, -1, -1]; local d1s = [-1, -1, -1, 2, -1, -1];
     local s6 = loop i {
-        while i < 6;
-        initial cur = s0;
+        while i < 6; initial cur = s0;
         cur' = rs_unwrap_sess(rsess_commit_cell(
             cur, rs_get(syms, i, 0), rs_get(alphas, i, 0), rs_get(ops, i, 0),
             rs_get(rhss, i, 0), rs_get(d0s, i, -1), rs_get(d1s, i, -1), 1, 0, 0,
@@ -492,7 +491,8 @@ rsess_self_check() -> int = {
     local c_after = rs_get(s6.cells.val, rs_get(s6.graph.sym_cell, 3, -1), -1);
     local u_evals = rs_get(s6.cells.evals, rs_get(s6.graph.sym_cell, 4, -1), -1);
     local s7 = match rsess_undo(s6) {
-        #emptyHistory -> s6, #unboundSymbol -> s6, #typeError -> s6, #divByZero -> s6, #cyclicDependency -> s6, st -> st,
+        #emptyHistory -> s6, #unboundSymbol -> s6, #typeError -> s6,
+        #divByZero -> s6, #cyclicDependency -> s6, st -> st,
     };
     local c_undone = rs_get(s7.cells.val, rs_get(s7.graph.sym_cell, 3, -1), -1);
     if c_after == 61 && u_evals == 1 && c_undone == 31 && s6.cache.evictions > 0 { 42 } else { 0 }

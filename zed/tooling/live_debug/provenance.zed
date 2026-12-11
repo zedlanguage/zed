@@ -78,6 +78,8 @@ local prov_hex_nib(v: int) -> Utf8String = match bitAnd(v, 15) {
 prov_int_to_str(n: int) -> Utf8String =
     if n == 0 {
         "0"
+    } else if n == -9223372036854775807 - 1 {
+        "-9223372036854775808"
     } else {
         local neg = n < 0;
         local s = loop {
@@ -90,20 +92,18 @@ prov_int_to_str(n: int) -> Utf8String =
         if neg { "-" ++ s } else { s }
     };
 
-local prov_ascii_char(c: int) -> Utf8String = match c {
-    32 -> " ", 33 -> "!", 34 -> "\\\"", 35 -> "#", 36 -> "$", 37 -> "%", 38 -> "&", 39 -> "'",
-    40 -> "(", 41 -> ")", 42 -> "*", 43 -> "+", 44 -> ",", 45 -> "-", 46 -> ".", 47 -> "/",
-    48 -> "0", 49 -> "1", 50 -> "2", 51 -> "3", 52 -> "4", 53 -> "5", 54 -> "6", 55 -> "7",
-    56 -> "8", 57 -> "9", 58 -> ":", 59 -> ";", 60 -> "<", 61 -> "=", 62 -> ">", 63 -> "?",
-    64 -> "@", 65 -> "A", 66 -> "B", 67 -> "C", 68 -> "D", 69 -> "E", 70 -> "F", 71 -> "G",
-    72 -> "H", 73 -> "I", 74 -> "J", 75 -> "K", 76 -> "L", 77 -> "M", 78 -> "N", 79 -> "O",
-    80 -> "P", 81 -> "Q", 82 -> "R", 83 -> "S", 84 -> "T", 85 -> "U", 86 -> "V", 87 -> "W",
-    88 -> "X", 89 -> "Y", 90 -> "Z", 91 -> "[", 92 -> "\\\\", 93 -> "]", 94 -> "^", 95 -> "_",
-    96 -> "`", 97 -> "a", 98 -> "b", 99 -> "c", 100 -> "d", 101 -> "e", 102 -> "f", 103 -> "g",
-    104 -> "h", 105 -> "i", 106 -> "j", 107 -> "k", 108 -> "l", 109 -> "m", 110 -> "n", 111 -> "o",
-    112 -> "p", 113 -> "q", 114 -> "r", 115 -> "s", 116 -> "t", 117 -> "u", 118 -> "v", 119 -> "w",
-    120 -> "x", 121 -> "y", 122 -> "z", 123 -> "{", 124 -> "|", 125 -> "}", _ -> "~",
-};
+local prov_ascii_char(c: int) -> Utf8String =
+    if c >= 32 && c <= 126 {
+        if c == 34 {
+            "\\\""
+        } else if c == 92 {
+            "\\\\"
+        } else {
+            from_codepoint(c)
+        }
+    } else {
+        "~"
+    };
 
 local prov_hex4(v: int) -> Utf8String =
     "\\u" ++ prov_hex_nib(shr(v, 12)) ++ prov_hex_nib(shr(v, 8))
@@ -185,17 +185,15 @@ local prov_format_keypath(steps: [ProvStep]) -> Utf8String = {
     "[" ++ inner ++ "]"
 };
 
-/// Formats `node`'s canonical FactAddr (`<12-hex>@[...]`) matching `zed-kernel::keypath::FactAddr::show`.
+/// Formats `node`'s canonical FactAddr (`<12-hex>@[...]`) matching `zed-kernel::keypath::FactAddr`.
 prov_format_fact_addr(node: ProvNode) -> Utf8String = {
-    local pref_len = if node.static_hex_bytes.len < 12 { node.static_hex_bytes.len } else { 12 };
-    local pref = loop {
-        initial i = 0;
-        initial out = "";
-        while i < pref_len;
-        out' = out ++ prov_json_escape_cp(bitAnd(prov_get(node.static_hex_bytes, i, 48), 255));
-        i' = i + 1;
-    }.out;
-    pref ++ "@" ++ prov_format_keypath(node.steps)
+    local pref_len = if node.static_hex_bytes.len < 12 {
+        node.static_hex_bytes.len
+    } else {
+        12
+    };
+    prov_bytes_escaped(node.static_hex_bytes.slice(0, pref_len))
+        ++ "@" ++ prov_format_keypath(node.steps)
 };
 
 // --- Iterative O(V + E) Structural Validation & 3-Color Backward Lineage Walker ---
@@ -288,10 +286,22 @@ prov_trace_backward(g: ProvGraph, target_id: int) -> ProvTrace = {
             st_edge' = if done_u {
                 match st_edge.pop() { #empty -> st_edge, (r, _v) -> r }
             } else if is_new { bumped_e.push(prov_get(g.parent_off, src, 0)) } else { bumped_e };
-            color' = if done_u { prov_set(color, u, 2) } else if is_new { prov_set(color, src, 1) } else { color };
+            color' = if done_u {
+                prov_set(color, u, 2)
+            } else if is_new {
+                prov_set(color, src, 1)
+            } else {
+                color
+            };
             ord' = if done_u { ord.push(u) } else { ord };
             srcs' = if is_root_src { srcs.push(u) } else { srcs };
-            wits' = if done_u && nw > 0 { wits.push(nw) } else if !done_u && !is_cyc && ew > 0 { wits.push(ew) } else { wits };
+            wits' = if done_u && nw > 0 {
+                wits.push(nw)
+            } else if !done_u && !is_cyc && ew > 0 {
+                wits.push(ew)
+            } else {
+                wits
+            };
             edst' = if !done_u && !is_cyc { edst.push(u) } else { edst };
             esrc' = if !done_u && !is_cyc { esrc.push(src) } else { esrc };
             ekind' = if !done_u && !is_cyc { ekind.push(prov_get(g.parent_kind, e, 0)) } else { ekind };

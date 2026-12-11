@@ -44,10 +44,17 @@ agent_digit(d: int) -> Utf8String = match d {
 };
 
 agent_nat_str(n: int, acc: Utf8String) -> Utf8String =
-    if n < 10 { agent_digit(n) ++ acc } else { agent_nat_str(n div 10, agent_digit(n mod 10) ++ acc) };
+    if n < 10 { agent_digit(n) ++ acc }
+    else { agent_nat_str(n div 10, agent_digit(n mod 10) ++ acc) };
 
 agent_int_str(n: int) -> Utf8String =
-    if n < 0 { "-" ++ agent_nat_str(-n, "") } else { agent_nat_str(n, "") };
+    if n == -9223372036854775807 - 1 {
+        "-9223372036854775808"
+    } else if n < 0 {
+        "-" ++ agent_nat_str(-n, "")
+    } else {
+        agent_nat_str(n, "")
+    };
 
 agent_command_name(cmd_id: int) -> Utf8String = match cmd_id {
     1 -> "dev",

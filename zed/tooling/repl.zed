@@ -20,25 +20,14 @@ repl_cap_net() -> int = 64;
 repl_cap_random() -> int = 128;
 
 struct ReplScriptPlan {
-    has_shebang: bool,
-    body_start: int,
-    line_offset: int,
-    granted_caps: int,
-    required_caps: int,
-    arg_count: int,
-    args_hash: int,
-    alpha_hash: int,
-    token_count: int,
+    has_shebang: bool, body_start: int, line_offset: int,
+    granted_caps: int, required_caps: int, arg_count: int,
+    args_hash: int, alpha_hash: int, token_count: int,
 }
 
 struct ReplCommandReply {
-    status: int,
-    cmd_kind: int,
-    val: int,
-    ty_tag: int,
-    elapsed_ticks: int,
-    cache_hit: bool,
-    doc_code: int,
+    status: int, cmd_kind: int, val: int, ty_tag: int,
+    elapsed_ticks: int, cache_hit: bool, doc_code: int,
 }
 
 // --- Built-in type names & `:doc` registry ---
@@ -142,12 +131,21 @@ local rf_skip_block_comment(src: Bytes, pos: int) -> int = {
 local rf_scan_string(src: Bytes, pos: int) -> int = {
     local st = loop {
         initial p = pos;
+        initial depth = 0;
+        initial nested = false;
         initial closed = false;
         while p < src.len && !closed;
         local b = rf_byte(src, p);
+        local b1 = rf_byte(src, p + 1);
         local esc = b == 92 && p + 1 < src.len;
-        closed' = b == 34;
-        p' = if esc { p + 2 } else { p + 1 };
+        local open_i = !nested && b == 36 && b1 == 123;
+        local open_b = !nested && depth > 0 && b == 123;
+        local close_i = !nested && depth > 0 && b == 125;
+        local flip_n = depth > 0 && b == 34;
+        depth' = if open_i || open_b { depth + 1 } else if close_i { depth - 1 } else { depth };
+        nested' = if flip_n { !nested } else { nested };
+        closed' = b == 34 && depth == 0 && !nested;
+        p' = if esc || open_i { p + 2 } else { p + 1 };
     };
     if st.closed { st.p } else { -1 }
 };
@@ -164,20 +162,21 @@ local rf_hash_slice(src: Bytes, s: int, e: int) -> int =
 /// Validates NUL-free script source and capability subset containment, strips optional `#!`
 /// shebang (recording `line_offset = 1`), and computes a comment/whitespace-invariant token hash.
 repl_plan_script(
-    script_src: Bytes,
-    required_caps: int,
-    granted_caps: int,
-    arg_count: int,
-    args_hash: int,
-) -> ReplScriptPlan | #invalidScript | #invalidCapability | #permissionDenied | #unclosedComment | #unclosedString {
+    script_src: Bytes, required_caps: int, granted_caps: int, arg_count: int, args_hash: int,
+) -> ReplScriptPlan
+    | #invalidScript | #invalidCapability | #permissionDenied
+    | #unclosedComment | #unclosedString {
     if rf_has_nul(script_src) || arg_count < 0 {
         #invalidScript
-    } else if required_caps < 0 || required_caps > 255 || granted_caps < 0 || granted_caps > 255 {
+    } else if required_caps < 0 || required_caps > 255
+        || granted_caps < 0 || granted_caps > 255
+    {
         #invalidCapability
     } else if !rf_cap_subset(required_caps, granted_caps) {
         #permissionDenied
     } else {
-        local has_sb = script_src.len >= 2 && rf_byte(script_src, 0) == 35 && rf_byte(script_src, 1) == 33;
+        local has_sb = script_src.len >= 2
+            && rf_byte(script_src, 0) == 35 && rf_byte(script_src, 1) == 33;
         local sb_end = if has_sb {
             local nl = loop i {
                 initial f = -1;
@@ -185,23 +184,14 @@ repl_plan_script(
                 f' = if rf_byte(script_src, i) == 10 { i + 1 } else { -1 };
             }.f;
             if nl >= 0 { nl } else { script_src.len }
-        } else {
-            0
-        };
+        } else { 0 };
         local scan = loop {
-            initial p = sb_end;
-            initial h = 2166136261;
-            initial toks = 0;
-            initial err = 0;
+            initial p = sb_end; initial h = 2166136261; initial toks = 0; initial err = 0;
             while p < script_src.len && err == 0;
-            local b0 = rf_byte(script_src, p);
-            local b1 = rf_byte(script_src, p + 1);
-            local is_ws = rf_is_space(b0);
-            local is_lc = b0 == 47 && b1 == 47;
-            local is_bc = b0 == 47 && b1 == 42;
-            local is_str = b0 == 34;
-            local is_id = rf_is_id_start(b0);
-            local is_num = rf_is_digit(b0);
+            local b0 = rf_byte(script_src, p); local b1 = rf_byte(script_src, p + 1);
+            local is_ws = rf_is_space(b0); local is_lc = b0 == 47 && b1 == 47;
+            local is_bc = b0 == 47 && b1 == 42; local is_str = b0 == 34;
+            local is_id = rf_is_id_start(b0); local is_num = rf_is_digit(b0);
             local bc_e = if is_bc { rf_skip_block_comment(script_src, p + 2) } else { 0 };
             local str_e = if is_str { rf_scan_string(script_src, p + 1) } else { 0 };
             local id_e = if is_id {
@@ -214,42 +204,34 @@ repl_plan_script(
             local num_e = if is_num {
                 loop {
                     initial q = p + 1;
-                    while q < script_src.len && (rf_is_digit(rf_byte(script_src, q)) || rf_byte(script_src, q) == 95);
+                    while q < script_src.len
+                        && (rf_is_digit(rf_byte(script_src, q)) || rf_byte(script_src, q) == 95);
                     q' = q + 1;
                 }.q
             } else { 0 };
-            local err_now = if is_bc && bc_e < 0 { 1 } else if is_str && str_e < 0 { 2 } else { 0 };
+            local err_now = if is_bc && bc_e < 0 { 1 }
+                else if is_str && str_e < 0 { 2 } else { 0 };
             err' = err_now;
             local do_emit = !is_ws && !is_lc && !is_bc && err_now == 0;
             local tk_h = if is_str { rf_hash_slice(script_src, p, str_e) }
-                         else if is_id { rf_hash_slice(script_src, p, id_e) }
-                         else if is_num { rf_hash_slice(script_src, p, num_e) }
-                         else { b0 };
+                else if is_id { rf_hash_slice(script_src, p, id_e) }
+                else if is_num { rf_hash_slice(script_src, p, num_e) }
+                else { b0 };
             toks' = if do_emit { toks + 1 } else { toks };
             h' = if do_emit { rf_mix(h, tk_h) } else { h };
-            p' = if is_ws { p + 1 }
-                 else if is_lc { rf_skip_line_comment(script_src, p + 2) }
-                 else if is_bc { if bc_e < 0 { script_src.len } else { bc_e } }
-                 else if is_str { if str_e < 0 { script_src.len } else { str_e } }
-                 else if is_id { id_e }
-                 else if is_num { num_e }
-                 else { p + 1 };
+            p' = if is_ws { p + 1 } else if is_lc { rf_skip_line_comment(script_src, p + 2) }
+                else if is_bc { if bc_e < 0 { script_src.len } else { bc_e } }
+                else if is_str { if str_e < 0 { script_src.len } else { str_e } }
+                else if is_id { id_e } else if is_num { num_e } else { p + 1 };
         };
-        if scan.err == 1 {
-            #unclosedComment
-        } else if scan.err == 2 {
-            #unclosedString
-        } else {
+        if scan.err == 1 { #unclosedComment }
+        else if scan.err == 2 { #unclosedString }
+        else {
             ReplScriptPlan(
-                has_shebang: has_sb,
-                body_start: sb_end,
-                line_offset: if has_sb { 1 } else { 0 },
-                granted_caps: granted_caps,
-                required_caps: required_caps,
-                arg_count: arg_count,
-                args_hash: args_hash,
-                alpha_hash: scan.h,
-                token_count: scan.toks,
+                has_shebang: has_sb, body_start: sb_end,
+                line_offset: if has_sb { 1 } else { 0 }, granted_caps: granted_caps,
+                required_caps: required_caps, arg_count: arg_count, args_hash: args_hash,
+                alpha_hash: scan.h, token_count: scan.toks,
             )
         }
     }
@@ -260,12 +242,7 @@ repl_plan_script(
 /// Dispatches core REPL colon commands (`:type`, `:doc`, `:reset`, `:time`, `:quit`, `:undo`),
 /// treating non-colon input as a regular expression evaluation reply.
 repl_dispatch_command(
-    line: Bytes,
-    eval_val: int,
-    eval_ty: int,
-    eval_ticks: int,
-    cache_hit: bool,
-    doc_code: int,
+    line: Bytes, eval_val: int, eval_ty: int, eval_ticks: int, cache_hit: bool, doc_code: int,
 ) -> ReplCommandReply | #invalidScript | #unknownCommand | #missingArg | #notFound {
     if rf_has_nul(line) {
         #invalidScript
@@ -274,13 +251,8 @@ repl_dispatch_command(
         local e = rf_trim_end(line, s, line.len);
         if s >= e || rf_byte(line, s) != 58 {
             ReplCommandReply(
-                status: 0,
-                cmd_kind: 0,
-                val: eval_val,
-                ty_tag: eval_ty,
-                elapsed_ticks: eval_ticks,
-                cache_hit: cache_hit,
-                doc_code: 0,
+                status: 0, cmd_kind: 0, val: eval_val, ty_tag: eval_ty,
+                elapsed_ticks: eval_ticks, cache_hit: cache_hit, doc_code: 0,
             )
         } else {
             local ws = s + 1;
@@ -289,24 +261,51 @@ repl_dispatch_command(
                 while p < e && rf_is_id_cont(rf_byte(line, p));
                 p' = p + 1;
             }.p;
+            local sep_ok = we == e || rf_is_space(rf_byte(line, we));
             local arg_s = rf_skip_ws(line, we);
-            local has_arg = arg_s < e;
-            if rf_eq_lit(line, ws, we, Bytes(116, 121, 112, 101)) {
+            local has_arg = sep_ok && arg_s < e;
+            if !sep_ok {
+                #invalidScript
+            } else if rf_eq_lit(line, ws, we, Bytes(116, 121, 112, 101)) {
                 if !has_arg { #missingArg }
-                else { ReplCommandReply(status: 0, cmd_kind: 1, val: 0, ty_tag: eval_ty, elapsed_ticks: 0, cache_hit: cache_hit, doc_code: 0) }
+                else {
+                    ReplCommandReply(
+                        status: 0, cmd_kind: 1, val: 0, ty_tag: eval_ty,
+                        elapsed_ticks: 0, cache_hit: cache_hit, doc_code: 0,
+                    )
+                }
             } else if rf_eq_lit(line, ws, we, Bytes(100, 111, 99)) {
                 if !has_arg { #missingArg }
                 else if doc_code < 1 || doc_code > 5 { #notFound }
-                else { ReplCommandReply(status: 0, cmd_kind: 2, val: 0, ty_tag: 3, elapsed_ticks: 0, cache_hit: true, doc_code: doc_code) }
+                else {
+                    ReplCommandReply(
+                        status: 0, cmd_kind: 2, val: 0, ty_tag: 3,
+                        elapsed_ticks: 0, cache_hit: true, doc_code: doc_code,
+                    )
+                }
             } else if rf_eq_lit(line, ws, we, Bytes(114, 101, 115, 101, 116)) {
-                ReplCommandReply(status: 2, cmd_kind: 3, val: 0, ty_tag: 4, elapsed_ticks: 0, cache_hit: false, doc_code: 0)
+                ReplCommandReply(
+                    status: 2, cmd_kind: 3, val: 0, ty_tag: 4,
+                    elapsed_ticks: 0, cache_hit: false, doc_code: 0,
+                )
             } else if rf_eq_lit(line, ws, we, Bytes(116, 105, 109, 101)) {
                 if !has_arg { #missingArg }
-                else { ReplCommandReply(status: 0, cmd_kind: 4, val: eval_val, ty_tag: eval_ty, elapsed_ticks: eval_ticks, cache_hit: cache_hit, doc_code: 0) }
+                else {
+                    ReplCommandReply(
+                        status: 0, cmd_kind: 4, val: eval_val, ty_tag: eval_ty,
+                        elapsed_ticks: eval_ticks, cache_hit: cache_hit, doc_code: 0,
+                    )
+                }
             } else if rf_eq_lit(line, ws, we, Bytes(113, 117, 105, 116)) {
-                ReplCommandReply(status: 1, cmd_kind: 5, val: 0, ty_tag: 4, elapsed_ticks: 0, cache_hit: false, doc_code: 0)
+                ReplCommandReply(
+                    status: 1, cmd_kind: 5, val: 0, ty_tag: 4,
+                    elapsed_ticks: 0, cache_hit: false, doc_code: 0,
+                )
             } else if rf_eq_lit(line, ws, we, Bytes(117, 110, 100, 111)) {
-                ReplCommandReply(status: 3, cmd_kind: 6, val: 0, ty_tag: 4, elapsed_ticks: 0, cache_hit: false, doc_code: 0)
+                ReplCommandReply(
+                    status: 3, cmd_kind: 6, val: 0, ty_tag: 4,
+                    elapsed_ticks: 0, cache_hit: false, doc_code: 0,
+                )
             } else {
                 #unknownCommand
             }
@@ -317,24 +316,18 @@ repl_dispatch_command(
 // --- 3. Standalone Checksum Smoke Function for Direct 4-Way Parity ---
 
 repl_facade_self_check() -> int = {
-    // Shebang script vs comment-prefixed body must yield identical `alpha_hash`.
     local sb = Bytes(
         35, 33, 47, 117, 115, 114, 47, 98, 105, 110, 47, 101, 110, 118, 32, 122, 101, 100, 99, 10,
         120, 32, 61, 32, 52, 48, 32, 43, 32, 50, 59, 10,
     );
     local sb_c = Bytes(
-        47, 47, 32, 110, 111, 116, 101, 10,
-        120, 32, 61, 32, 52, 48, 32, 43, 32, 50, 59, 10,
+        47, 47, 32, 110, 111, 116, 101, 10, 120, 32, 61, 32, 52, 48, 32, 43, 32, 50, 59, 10,
     );
-    local reqs = [2, 0, 64];
-    local grs = [2, 0, 2];
-    local argcs = [1, 0, 0];
-    local ahs = [777, 0, 0];
+    local reqs = [2, 0, 64]; local grs = [2, 0, 2];
+    local argcs = [1, 0, 0]; local ahs = [777, 0, 0];
     local pr = loop i {
         while i < 3;
-        initial h1 = -1;
-        initial h2 = -2;
-        initial denied_ok = false;
+        initial h1 = -1; initial h2 = -2; initial denied_ok = false;
         local src = if i == 1 { sb_c } else { sb };
         local req = reqs[i] else #outOfBounds -> 0;
         local gr = grs[i] else #outOfBounds -> 0;
@@ -345,14 +338,18 @@ repl_facade_self_check() -> int = {
             match res {
                 #invalidScript -> -1, #invalidCapability -> -1, #permissionDenied -> -1,
                 #unclosedComment -> -1, #unclosedString -> -1,
-                plan -> if plan.has_shebang && plan.line_offset == 1 && plan.token_count == 6 { plan.alpha_hash } else { -1 },
+                plan -> if plan.has_shebang && plan.line_offset == 1 && plan.token_count == 6 {
+                    plan.alpha_hash
+                } else { -1 },
             }
         } else { h1 };
         h2' = if i == 1 {
             match res {
                 #invalidScript -> -2, #invalidCapability -> -2, #permissionDenied -> -2,
                 #unclosedComment -> -2, #unclosedString -> -2,
-                plan -> if !plan.has_shebang && plan.line_offset == 0 && plan.token_count == 6 { plan.alpha_hash } else { -2 },
+                plan -> if !plan.has_shebang && plan.line_offset == 0 && plan.token_count == 6 {
+                    plan.alpha_hash
+                } else { -2 },
             }
         } else { h2 };
         denied_ok' = if i == 2 {
@@ -364,15 +361,13 @@ repl_facade_self_check() -> int = {
     local c_bad = Bytes(58, 98, 111, 103, 117, 115);
     local cr = loop i {
         while i < 2;
-        initial type_ok = false;
-        initial bad_ok = false;
+        initial type_ok = false; initial bad_ok = false;
         local line = if i == 0 { c_type } else { c_bad };
-        local ty = if i == 0 { 1 } else { 0 };
-        local hit = i == 0;
-        local res = repl_dispatch_command(line, 0, ty, 0, hit, 0);
+        local res = repl_dispatch_command(line, 0, if i == 0 { 1 } else { 0 }, 0, i == 0, 0);
         type_ok' = if i == 0 {
             match res {
-                #invalidScript -> false, #unknownCommand -> false, #missingArg -> false, #notFound -> false,
+                #invalidScript -> false, #unknownCommand -> false,
+                #missingArg -> false, #notFound -> false,
                 rep -> rep.cmd_kind == 1 && rep.ty_tag == 1 && rep.cache_hit,
             }
         } else { type_ok };
@@ -444,28 +439,42 @@ repl_dispatch_futamura_command(
             local has_arg = sep_ok && arg_s < e;
             local is_mode = rf_eq_lit(line, ws, we, Bytes(109, 111, 100, 101));
             local is_zir = rf_eq_lit(line, ws, we, Bytes(122, 105, 114));
-            local is_eval_zir = rf_eq_lit(line, ws, we, Bytes(101, 118, 97, 108, 45, 122, 105, 114));
-            local is_comp_zir = rf_eq_lit(line, ws, we, Bytes(99, 111, 109, 112, 105, 108, 101, 45, 122, 105, 114));
+            local is_eval_zir = rf_eq_lit(
+                line, ws, we, Bytes(101, 118, 97, 108, 45, 122, 105, 114),
+            );
+            local is_comp_zir = rf_eq_lit(
+                line, ws, we, Bytes(99, 111, 109, 112, 105, 108, 101, 45, 122, 105, 114),
+            );
             local is_parity = rf_eq_lit(line, ws, we, Bytes(112, 97, 114, 105, 116, 121));
             local is_redef = rf_eq_lit(line, ws, we, Bytes(114, 101, 100, 101, 102));
             local is_undo = rf_eq_lit(line, ws, we, Bytes(117, 110, 100, 111));
             if is_undo {
                 if !sep_ok { #invalidScript }
                 else if !repl_cap_subset_futamura(768, granted_caps) { #capDenied }
-                else { ReplCommandReply(status: 3, cmd_kind: 6, val: 0, ty_tag: 4, elapsed_ticks: 0, cache_hit: false, doc_code: 0) }
+                else {
+                    ReplCommandReply(
+                        status: 3, cmd_kind: 6, val: 0, ty_tag: 4,
+                        elapsed_ticks: 0, cache_hit: false, doc_code: 0,
+                    )
+                }
             } else if is_mode || is_zir || is_eval_zir || is_comp_zir || is_parity || is_redef {
                 if !sep_ok { #invalidScript }
                 else if !has_arg { #missingArg }
                 else {
-                    local mode_auto = is_mode && rf_eq_lit(line, arg_s, e, Bytes(97, 117, 116, 111));
-                    local mode_interp = is_mode && rf_eq_lit(line, arg_s, e, Bytes(105, 110, 116, 101, 114, 112));
+                    local mode_auto = is_mode
+                        && rf_eq_lit(line, arg_s, e, Bytes(97, 117, 116, 111));
+                    local mode_interp = is_mode
+                        && rf_eq_lit(line, arg_s, e, Bytes(105, 110, 116, 101, 114, 112));
                     local mode_jit = is_mode && rf_eq_lit(line, arg_s, e, Bytes(106, 105, 116));
                     if is_mode && !mode_auto && !mode_interp && !mode_jit {
                         #invalidScript
                     } else {
-                        local req = if mode_jit || is_comp_zir || is_parity || is_redef { 768 } else { 256 };
-                        local kind = if is_mode { 7 } else if is_zir { 8 } else if is_eval_zir { 9 }
-                            else if is_comp_zir { 10 } else if is_parity { 11 } else { 12 };
+                        local req = if mode_jit || is_comp_zir || is_parity || is_redef {
+                            768
+                        } else { 256 };
+                        local kind = if is_mode { 7 } else if is_zir { 8 }
+                            else if is_eval_zir { 9 } else if is_comp_zir { 10 }
+                            else if is_parity { 11 } else { 12 };
                         if !repl_cap_subset_futamura(req, granted_caps) { #capDenied }
                         else {
                             ReplCommandReply(

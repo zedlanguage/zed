@@ -103,10 +103,15 @@ le_bench_body_only_did_change_o1(sess: LiveEvolveSession, new_alpha: int) -> int
         old_schema: le_empty_schema(), new_schema: le_empty_schema(),
     );
     local out = le_handle_did_change_live(sess, 0, 2, new_alpha, 0, 0, req, le_idle_snapshot());
-    if !out.ok || out.report.checkpoint != le_cp_body_cutoff() || out.report.recompiled_count != 1 || out.report.callers_recompiled != 0 || out.report.lld_invocations != 0 || out.report.retired_code_pages != 0 || out.report.leaked_objects != 0 {
+    if !out.ok || out.report.checkpoint != le_cp_body_cutoff()
+        || out.report.recompiled_count != 1 || out.report.callers_recompiled != 0
+        || out.report.lld_invocations != 0 || out.report.retired_code_pages != 0
+        || out.report.leaked_objects != 0
+    {
         -1
     } else {
-        out.report.slot_version * 100 + out.report.values_reused_o1 + out.report.sig_cutoff_count + 1
+        out.report.slot_version * 100 + out.report.values_reused_o1
+            + out.report.sig_cutoff_count + 1
     }
 };
 
@@ -120,8 +125,16 @@ le_bench_interface_migration_linear(n_slots: int) -> int = {
         v' = v.push(if (i mod 4) == 0 { 1 } else { 0 });
     }.v;
     local s1 = s0 with { vals = s0.vals with { schema_compat = sc_v } };
-    local old_s = SchemaSpec(field_name_hash: [11, 22, 33], field_type_tag: [ler_ty_narrow_int(), ler_ty_int(), ler_ty_bool()], field_has_default: [0, 0, 0]);
-    local new_s = SchemaSpec(field_name_hash: [22, 11, 44], field_type_tag: [ler_ty_int(), ler_ty_int(), ler_ty_str()], field_has_default: [0, 0, 1]);
+    local old_s = SchemaSpec(
+        field_name_hash: [11, 22, 33],
+        field_type_tag: [ler_ty_narrow_int(), ler_ty_int(), ler_ty_bool()],
+        field_has_default: [0, 0, 0],
+    );
+    local new_s = SchemaSpec(
+        field_name_hash: [22, 11, 44],
+        field_type_tag: [ler_ty_int(), ler_ty_int(), ler_ty_str()],
+        field_has_default: [0, 0, 1],
+    );
     local z_mod = fzir_build_affine_fn(3, 1, lsp_cap_live_patch());
     local idle = le_idle_snapshot();
     local empty_r: [int] = [];

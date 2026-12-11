@@ -69,17 +69,40 @@ ldoc_digit(d: int) -> Utf8String = match d {
 };
 
 ldoc_nat_str(n: int, acc: Utf8String) -> Utf8String =
-    if n < 10 { ldoc_digit(n) ++ acc } else { ldoc_nat_str(n div 10, ldoc_digit(n mod 10) ++ acc) };
+    if n == 0 {
+        if acc == "" { "0" } else { acc }
+    } else {
+        loop {
+            initial x = n; initial out = acc;
+            while x > 0;
+            out' = ldoc_digit(x mod 10) ++ out;
+            x' = x div 10;
+        }.out
+    };
 
 ldoc_int_str(n: int) -> Utf8String =
-    if n < 0 { "-" ++ ldoc_nat_str(-n, "") } else { ldoc_nat_str(n, "") };
+    if n == -9223372036854775807 - 1 {
+        "-9223372036854775808"
+    } else if n < 0 {
+        "-" ++ ldoc_nat_str(-n, "")
+    } else {
+        ldoc_nat_str(n, "")
+    };
 
 ldoc_validate_dims(doc: LiveDoc) -> bool = {
     local n = doc.block_kinds.len;
-    doc.cell_refs.len == n
-        && doc.content_hashes.len == n
-        && doc.cached_vals.len == n
-        && doc.cached_hashes.len == n
+    if doc.cell_refs.len != n || doc.content_hashes.len != n
+        || doc.cached_vals.len != n || doc.cached_hashes.len != n
+    {
+        false
+    } else {
+        loop i {
+            while i < n;
+            initial ok = true;
+            local k = ldoc_get(doc.block_kinds, i, -1);
+            ok' = ok && k >= 0 && k <= 2;
+        }.ok
+    }
 };
 
 // --- 1. Prose-Invariant Compiled ZIR Digest ---
@@ -122,7 +145,9 @@ ldoc_append_prose(doc: LiveDoc, prose_hash: int) -> LiveDoc = LiveDoc(
 /// `live_digests`; returns `ldoc_err_invalid_cell_ref()` on any out-of-range cell reference.
 ldoc_detect_stale(doc: LiveDoc, live_digests: [int]) -> LiveDocStaleReport =
     if !ldoc_validate_dims(doc) {
-        LiveDocStaleReport(ok: false, err: ldoc_err_bad_dims(), stale_count: 0, stale_blocks: [], eval_total: 0)
+        LiveDocStaleReport(
+            ok: false, err: ldoc_err_bad_dims(), stale_count: 0, stale_blocks: [], eval_total: 0,
+        )
     } else {
         local lp = loop i {
             while i < doc.block_kinds.len;
@@ -136,19 +161,19 @@ ldoc_detect_stale(doc: LiveDoc, live_digests: [int]) -> LiveDocStaleReport =
             local live_d = if is_ev && !bad_ref { ldoc_get(live_digests, cid, -1) } else { -1 };
             local cached_d = ldoc_get(doc.cached_hashes, i, -2);
             local is_stale = is_ev && !bad_ref && cached_d != live_d;
-            err' = if err != ldoc_ok() { err } else if bad_ref { ldoc_err_invalid_cell_ref() } else { err };
+            err' = if err != ldoc_ok() { err }
+                else if bad_ref { ldoc_err_invalid_cell_ref() } else { err };
             stale' = if is_stale { stale.push(i) } else { stale };
             ev_tot' = if is_ev { ev_tot + 1 } else { ev_tot };
         };
         if lp.err != ldoc_ok() {
-            LiveDocStaleReport(ok: false, err: lp.err, stale_count: 0, stale_blocks: [], eval_total: lp.ev_tot)
+            LiveDocStaleReport(
+                ok: false, err: lp.err, stale_count: 0, stale_blocks: [], eval_total: lp.ev_tot,
+            )
         } else {
             LiveDocStaleReport(
-                ok: true,
-                err: ldoc_ok(),
-                stale_count: lp.stale.len,
-                stale_blocks: lp.stale,
-                eval_total: lp.ev_tot,
+                ok: true, err: ldoc_ok(), stale_count: lp.stale.len,
+                stale_blocks: lp.stale, eval_total: lp.ev_tot,
             )
         }
     };
@@ -158,7 +183,9 @@ ldoc_detect_stale(doc: LiveDoc, live_digests: [int]) -> LiveDocStaleReport =
 /// `doc.revision` when at least one slot updates or returning `doc` unmodified on invalid refs.
 ldoc_sync_outputs(doc: LiveDoc, live_vals: [int], live_digests: [int]) -> LiveDocSyncResult =
     if !ldoc_validate_dims(doc) || live_vals.len != live_digests.len {
-        LiveDocSyncResult(ok: false, err: ldoc_err_bad_dims(), doc: doc, synced_count: 0, zir_digest: -1)
+        LiveDocSyncResult(
+            ok: false, err: ldoc_err_bad_dims(), doc: doc, synced_count: 0, zir_digest: -1,
+        )
     } else {
         local lp = loop i {
             while i < doc.block_kinds.len;
@@ -172,9 +199,11 @@ ldoc_sync_outputs(doc: LiveDoc, live_vals: [int], live_digests: [int]) -> LiveDo
             local bad_ref = is_ev && (cid < 0 || cid >= live_digests.len);
             local live_v = if is_ev && !bad_ref { ldoc_get(live_vals, cid, 0) } else { 0 };
             local live_d = if is_ev && !bad_ref { ldoc_get(live_digests, cid, 0) } else { 0 };
+            local old_v = ldoc_get(cvals, i, 0);
             local old_d = ldoc_get(chashes, i, -1);
-            local need = is_ev && !bad_ref && old_d != live_d;
-            err' = if err != ldoc_ok() { err } else if bad_ref { ldoc_err_invalid_cell_ref() } else { err };
+            local need = is_ev && !bad_ref && (old_d != live_d || old_v != live_v);
+            err' = if err != ldoc_ok() { err }
+                else if bad_ref { ldoc_err_invalid_cell_ref() } else { err };
             cvals' = if need { ldoc_set(cvals, i, live_v) } else { cvals };
             chashes' = if need { ldoc_set(chashes, i, live_d) } else { chashes };
             synced' = if need { synced + 1 } else { synced };

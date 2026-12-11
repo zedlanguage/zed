@@ -40,17 +40,31 @@ local ler_check_frames(snap: LiveStackSnapshot, n_slots: int) -> bool =
         local sl = ler_get(snap.frame_slot, k, -1);
         local rc = ler_get(snap.frame_local_rcs, k, -1);
         local mc = ler_get(snap.frame_must_consume, k, -1);
+        local ew = ler_get(snap.frame_committed_ext_write, k, -1);
+        local ut = ler_get(snap.frame_uncommitted_txn, k, -1);
         local cur = ler_get(snap.frame_port_log_cursor, k, -1);
-        ok' = ok && sl >= 0 && sl < n_slots && rc >= 0 && mc >= 0 && cur >= prev_cur;
+        ok' = ok && sl >= 0 && sl < n_slots && rc >= 0 && mc >= 0
+            && ew >= 0 && ut >= 0 && cur >= prev_cur;
         prev_cur' = if cur >= prev_cur { cur } else { prev_cur };
     }.ok;
 
 /// Validates all 15 per-frame arrays, bounds, monotonic port-log cursors, and checkpoint depth.
 ler_validate_snapshot(snap: LiveStackSnapshot, n_slots: int) -> bool = {
     local d = snap.depth;
-    local d1 = ler_dims_ok_5(d, snap.frame_slot.len, snap.frame_alpha.len, snap.frame_pc.len, snap.frame_local_rcs.len, snap.frame_must_consume.len);
-    local d2 = ler_dims_ok_5(d, snap.frame_committed_ext_write.len, snap.frame_uncommitted_txn.len, snap.frame_port_log_cursor.len, snap.frame_osr_skeleton_ok.len, snap.frame_osr_slice_ok.len);
-    local d3 = ler_dims_ok_5(d, snap.frame_osr_effects_ok.len, snap.frame_osr_handles_ok.len, snap.frame_schema_compat.len, snap.frame_has_stale_closure.len, snap.frame_port_reads_logged.len);
+    local d1 = ler_dims_ok_5(
+        d, snap.frame_slot.len, snap.frame_alpha.len, snap.frame_pc.len,
+        snap.frame_local_rcs.len, snap.frame_must_consume.len,
+    );
+    local d2 = ler_dims_ok_5(
+        d, snap.frame_committed_ext_write.len, snap.frame_uncommitted_txn.len,
+        snap.frame_port_log_cursor.len, snap.frame_osr_skeleton_ok.len,
+        snap.frame_osr_slice_ok.len,
+    );
+    local d3 = ler_dims_ok_5(
+        d, snap.frame_osr_effects_ok.len, snap.frame_osr_handles_ok.len,
+        snap.frame_schema_compat.len, snap.frame_has_stale_closure.len,
+        snap.frame_port_reads_logged.len,
+    );
     d >= 0 && n_slots > 0 && snap.live_heap_objs >= 0
         && snap.wave_checkpoint_depth >= 0 && snap.wave_checkpoint_depth <= d
         && d1 && d2 && d3 && ler_check_frames(snap, n_slots)
@@ -71,7 +85,9 @@ local ler_sum_range(xs: [int], start: int, end_ex: int) -> int =
         s' = s + ler_get(xs, start + off, 0);
     }.s;
 
-local ler_find_k_star(snap: LiveStackSnapshot, slot_dirty_epoch: [int], slot_tombstoned: [int], patch_epoch: int) -> int =
+local ler_find_k_star(
+    snap: LiveStackSnapshot, slot_dirty_epoch: [int], slot_tombstoned: [int], patch_epoch: int,
+) -> int =
     loop k {
         while k < snap.depth;
         initial found = -1;
@@ -85,9 +101,12 @@ local ler_find_k_star(snap: LiveStackSnapshot, slot_dirty_epoch: [int], slot_tom
 
 local ler_frame_osr_ok(snap: LiveStackSnapshot, k: int, tomb: bool) -> bool =
     !tomb
-        && ler_get(snap.frame_osr_skeleton_ok, k, 0) != 0 && ler_get(snap.frame_osr_slice_ok, k, 0) != 0
-        && ler_get(snap.frame_osr_effects_ok, k, 0) != 0 && ler_get(snap.frame_osr_handles_ok, k, 0) != 0
-        && ler_get(snap.frame_schema_compat, k, 0) >= 0 && ler_get(snap.frame_has_stale_closure, k, 0) == 0;
+        && ler_get(snap.frame_osr_skeleton_ok, k, 0) != 0
+        && ler_get(snap.frame_osr_slice_ok, k, 0) != 0
+        && ler_get(snap.frame_osr_effects_ok, k, 0) != 0
+        && ler_get(snap.frame_osr_handles_ok, k, 0) != 0
+        && ler_get(snap.frame_schema_compat, k, 0) >= 0
+        && ler_get(snap.frame_has_stale_closure, k, 0) == 0;
 
 local ler_scan_suffix(snap: LiveStackSnapshot, slot_tombstoned: [int], k_star: int) -> LerSuffixScan = {
     local st = loop off {
@@ -104,7 +123,9 @@ local ler_scan_suffix(snap: LiveStackSnapshot, slot_tombstoned: [int], k_star: i
     LerSuffixScan(osr_ok: st.osr_ok, any_ext: st.any_ext, all_logged: st.all_logged)
 };
 
-local ler_unwind_result(snap: LiveStackSnapshot, tier: int, k_star: int, bd: int, clean_memo_hits: int) -> StackPatchResult =
+local ler_unwind_result(
+    snap: LiveStackSnapshot, tier: int, k_star: int, bd: int, clean_memo_hits: int,
+) -> StackPatchResult =
     StackPatchResult(
         ok: true, err: ler_ok(), recovery_tier: tier, overlap_k_star: k_star,
         frames_unwound: snap.depth - bd, frames_osr_migrated: 0,
@@ -114,7 +135,11 @@ local ler_unwind_result(snap: LiveStackSnapshot, tier: int, k_star: int, bd: int
         restored_port_cursor: ler_get(snap.frame_port_log_cursor, bd, 0),
         replay_memo_hits: clean_memo_hits,
         pinned_old_epoch: 0, deferred_epochs: 0,
-        duplicated_external_writes: if snap.sandbox_mode { 0 } else { ler_sum_range(snap.frame_committed_ext_write, bd, snap.depth) },
+        duplicated_external_writes: if snap.sandbox_mode {
+            0
+        } else {
+            ler_sum_range(snap.frame_committed_ext_write, bd, snap.depth)
+        },
         leaked_objects: 0,
     );
 
@@ -139,10 +164,14 @@ struct LerStackIn {
 local ler_patch_stack_body(inp: LerStackIn) -> StackPatchResult = {
     local snap = inp.snap;
     local ns = inp.slot_dirty_epoch.len;
-    if inp.slot_tombstoned.len != ns || inp.patch_epoch <= 0 || inp.clean_memo_hits < 0 || !ler_validate_snapshot(snap, ns) {
+    if inp.slot_tombstoned.len != ns || inp.patch_epoch <= 0
+        || inp.clean_memo_hits < 0 || !ler_validate_snapshot(snap, ns)
+    {
         ler_stack_err(ler_err_bad_snapshot())
     } else {
-        local k_star = ler_find_k_star(snap, inp.slot_dirty_epoch, inp.slot_tombstoned, inp.patch_epoch);
+        local k_star = ler_find_k_star(
+            snap, inp.slot_dirty_epoch, inp.slot_tombstoned, inp.patch_epoch,
+        );
         if k_star < 0 {
             ler_stack_ok(ler_tier0_zero_rewind(), -1, 0, 0, 0)
         } else {
@@ -154,9 +183,11 @@ local ler_patch_stack_body(inp: LerStackIn) -> StackPatchResult = {
                 && wcd <= k_star && wcd < snap.depth
                 && ler_all_logged_from(snap.frame_port_reads_logged, wcd, snap.depth)
                 && ler_get(inp.slot_tombstoned, ler_get(snap.frame_slot, wcd, -1), 0) == 0;
-            local uw_tier = if !suf.any_ext && suf.all_logged && !k_tomb { ler_tier2_rewind_replay() }
-                else if cp_ok { ler_tier3_checkpoint() }
-                else { -1 };
+            local uw_tier = if !suf.any_ext && suf.all_logged && !k_tomb {
+                ler_tier2_rewind_replay()
+            } else if cp_ok {
+                ler_tier3_checkpoint()
+            } else { -1 };
             if suf.osr_ok {
                 ler_stack_ok(ler_tier1_osr(), k_star, snap.depth - k_star, 0, 0)
             } else if uw_tier >= 0 {
@@ -188,6 +219,7 @@ le_idle_snapshot() -> LiveStackSnapshot = {
         frame_slot: e, frame_alpha: e, frame_pc: e, frame_local_rcs: e, frame_must_consume: e,
         frame_committed_ext_write: e, frame_uncommitted_txn: e, frame_port_log_cursor: e,
         frame_osr_skeleton_ok: e, frame_osr_slice_ok: e, frame_osr_effects_ok: e,
-        frame_osr_handles_ok: e, frame_schema_compat: e, frame_has_stale_closure: e, frame_port_reads_logged: e,
+        frame_osr_handles_ok: e, frame_schema_compat: e,
+        frame_has_stale_closure: e, frame_port_reads_logged: e,
     )
 };

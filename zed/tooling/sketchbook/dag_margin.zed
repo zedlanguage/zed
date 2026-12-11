@@ -109,10 +109,25 @@ dagm_digit(d: int) -> Utf8String = match d {
 };
 
 dagm_nat_str(n: int, acc: Utf8String) -> Utf8String =
-    if n < 10 { dagm_digit(n) ++ acc } else { dagm_nat_str(n div 10, dagm_digit(n mod 10) ++ acc) };
+    if n == 0 {
+        if acc == "" { "0" } else { acc }
+    } else {
+        loop {
+            initial x = n; initial out = acc;
+            while x > 0;
+            out' = dagm_digit(x mod 10) ++ out;
+            x' = x div 10;
+        }.out
+    };
 
 dagm_int_str(n: int) -> Utf8String =
-    if n < 0 { "-" ++ dagm_nat_str(-n, "") } else { dagm_nat_str(n, "") };
+    if n == -9223372036854775807 - 1 {
+        "-9223372036854775808"
+    } else if n < 0 {
+        "-" ++ dagm_nat_str(-n, "")
+    } else {
+        dagm_nat_str(n, "")
+    };
 
 dagm_empty_layout(err: int) -> DagMarginLayout = DagMarginLayout(
     ok: false, err: err, num_lines: 0, edge_lanes: [], edge_kinds_eff: [],
@@ -130,16 +145,30 @@ dagm_validate(inp: DagMarginInput) -> int =
     {
         dagm_err_bad_dims()
     } else {
-        local lp = loop i {
-            while i < inp.edge_src.len;
+        local line_lp = loop i {
+            while i < inp.num_lines;
             initial st = dagm_ok();
-            local u = dagm_get_i(inp.edge_src, i, -1);
-            local v = dagm_get_i(inp.edge_dst, i, -1);
-            local k = dagm_get_i(inp.edge_kind, i, -1);
-            local bad = u < 0 || u >= inp.num_lines || v < 0 || v >= inp.num_lines || k < 0 || k > 2;
-            st' = if st != dagm_ok() { st } else if bad { dagm_err_oob_line() } else { st };
+            local s = dagm_get_i(inp.line_strata, i, -1);
+            local rg = dagm_get_i(inp.line_rank_group, i, -1);
+            st' = if st != dagm_ok() { st }
+                else if s < 0 || s > 2 || rg < 0 { dagm_err_bad_dims() }
+                else { st };
         };
-        lp.st
+        if line_lp.st != dagm_ok() {
+            line_lp.st
+        } else {
+            local lp = loop i {
+                while i < inp.edge_src.len;
+                initial st = dagm_ok();
+                local u = dagm_get_i(inp.edge_src, i, -1);
+                local v = dagm_get_i(inp.edge_dst, i, -1);
+                local k = dagm_get_i(inp.edge_kind, i, -1);
+                local bad = u < 0 || u >= inp.num_lines
+                    || v < 0 || v >= inp.num_lines || k < 0 || k > 2;
+                st' = if st != dagm_ok() { st } else if bad { dagm_err_oob_line() } else { st };
+            };
+            lp.st
+        }
     };
 
 /// Picks the lowest-index free lane in O(max_track_cap) = O(1) bounded tracks.
@@ -322,7 +351,9 @@ dagm_select_cone(inp: DagMarginInput, line: int) -> DagConeResult = {
 /// (`line_rank_group > 0`) or inverts any non-back dependency edge.
 dagm_can_drag_line(inp: DagMarginInput, src_line: int, dst_line: int) -> DagDragCheck = {
     local vstat = dagm_validate(inp);
-    if vstat != dagm_ok() || src_line < 0 || src_line >= inp.num_lines || dst_line < 0 || dst_line >= inp.num_lines {
+    if vstat != dagm_ok() || src_line < 0 || src_line >= inp.num_lines
+        || dst_line < 0 || dst_line >= inp.num_lines
+    {
         DagDragCheck(
             allowed: false,
             err: if vstat != dagm_ok() { vstat } else { dagm_err_oob_line() },
@@ -336,11 +367,12 @@ dagm_can_drag_line(inp: DagMarginInput, src_line: int, dst_line: int) -> DagDrag
         local lo = if src_line < dst_line { src_line } else { dst_line };
         local hi = if src_line > dst_line { src_line } else { dst_line };
         // Check whether drag moves a rank-sensitive line or crosses another rank-sensitive region.
-        local rank_lp = loop i {
-            while i <= hi;
+        local rank_lp = loop {
+            initial i = lo;
             initial hit = g_src > 0;
-            local gi = dagm_get_i(inp.line_rank_group, i, 0);
-            hit' = hit || (i >= lo && gi > 0);
+            while i <= hi && !hit;
+            hit' = dagm_get_i(inp.line_rank_group, i, 0) > 0;
+            i' = i + 1;
         };
         // Check every forward dependency edge touching `src_line` to preserve partial order.
         local dep_lp = loop e {
@@ -349,12 +381,15 @@ dagm_can_drag_line(inp: DagMarginInput, src_line: int, dst_line: int) -> DagDrag
             local u = dagm_get_i(inp.edge_src, e, 0);
             local v = dagm_get_i(inp.edge_dst, e, 0);
             local is_back = v <= u || dagm_get_i(inp.edge_kind, e, 0) == dagm_edge_back();
-            // Edge u -> v (u < v): moving u to dst must keep dst < v; moving v to dst must keep u < dst.
-            local violates = !is_back && ((u == src_line && dst_line >= v) || (v == src_line && dst_line <= u));
+            local violates = !is_back
+                && ((u == src_line && dst_line >= v) || (v == src_line && dst_line <= u));
             bad' = bad || violates;
         };
         if rank_lp.hit || dep_lp.bad {
-            DagDragCheck(allowed: false, err: dagm_err_rank_violation(), src_line: src_line, dst_line: dst_line)
+            DagDragCheck(
+                allowed: false, err: dagm_err_rank_violation(),
+                src_line: src_line, dst_line: dst_line,
+            )
         } else {
             DagDragCheck(allowed: true, err: dagm_ok(), src_line: src_line, dst_line: dst_line)
         }
@@ -395,8 +430,10 @@ dagm_render_json(lay: DagMarginLayout) -> Utf8String =
                 ++ ",\"lane_id\":" ++ dagm_int_str(dagm_get_i(lay.line_primary_lane, i, 0))
                 ++ ",\"edge_kind\":\"" ++ dagm_edge_kind_name(dagm_get_i(lay.line_primary_kind, i, 0))
                 ++ "\",\"stratum_color\":\"" ++ dagm_stratum_color(dagm_get_i(lay.line_strata, i, 0))
-                ++ "\",\"dirty\":" ++ (if dagm_get_b(lay.line_dirty, i, false) { "true" } else { "false" })
-                ++ ",\"early_cutoff\":" ++ (if dagm_get_b(lay.line_cutoff, i, false) { "true" } else { "false" })
+                ++ "\",\"dirty\":"
+                ++ (if dagm_get_b(lay.line_dirty, i, false) { "true" } else { "false" })
+                ++ ",\"early_cutoff\":"
+                ++ (if dagm_get_b(lay.line_cutoff, i, false) { "true" } else { "false" })
                 ++ "}";
             out' = out ++ sep ++ row;
         };

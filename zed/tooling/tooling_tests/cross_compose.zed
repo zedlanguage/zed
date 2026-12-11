@@ -111,7 +111,9 @@ ts_cross_compose_self_check() -> (bool, int, int, int, int, int) = {
     );
     local mres = md_merge_units([b_it1, b_it2], [o_it1, b_it2], [b_it1, t_it2]);
     local m_json = md_result_to_json(mres);
-    local u_json = ts_cross_compose_json(repl_ok, cache_ok, sketch_ok, live_debug_ok, m_json, mres.merged_digest);
+    local u_json = ts_cross_compose_json(
+        repl_ok, cache_ok, sketch_ok, live_debug_ok, m_json, mres.merged_digest,
+    );
     local all_ok = repl_ok && cache_ok && sketch_ok && live_debug_ok
         && mchk[0] && mres.ok && mres.theirs_edits == 1 && mres.noise_resolved == 1 && len(u_json) > 200;
     (all_ok, repl_chk, verdict_cache_len(gc1), mres.noise_resolved, mres.theirs_edits, mchk[4])

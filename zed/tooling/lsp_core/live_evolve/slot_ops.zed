@@ -1,9 +1,9 @@
-// Dynamic function slot operations (`zed/tooling/lsp_core/live_evolve/slot_ops.zed`, `PortCaps = []`).
-// Implements `zed/liveAddFn`, `zed/liveRemoveFn`, adaptive-tier `le_invoke_slot`,
-// `zed/liveStatus`, and O(1) zero-allocation status/alpha-cutoff probing.
+// Dynamic function slot operations (`zed/tooling/lsp_core/live_evolve/slot_ops.zed`,
+// `PortCaps = []`). Implements `zed/liveAddFn`, `zed/liveRemoveFn`, adaptive-tier
+// `le_invoke_slot`, `zed/liveStatus`, and O(1) zero-allocation status/alpha-cutoff probing.
 
-/// Handles `zed/liveAddFn`: validates ZIR and capability caps, appends a new atom/DAG/slot entry,
-/// and advances `live_epoch` without disturbing existing live values.
+/// Handles `zed/liveAddFn`: validates ZIR and capability caps, appends a new atom/DAG/slot entry
+/// (extending `vals.slot_root_off`), and advances `live_epoch` without disturbing live values.
 le_handle_live_add_fn(sess: LiveEvolveSession, req: LiveAddReq) -> LiveEvolveResult = {
     local d_err = lsp_check_live_dispatch(sess.srv, lsp_m_live_add_fn(), sess.cap_mask, true);
     if d_err != jsonrpc_ok() {
@@ -11,61 +11,90 @@ le_handle_live_add_fn(sess: LiveEvolveSession, req: LiveAddReq) -> LiveEvolveRes
     } else if !le_validate_session(sess) {
         le_err_result(sess, jsonrpc_invalid_params(), -1)
     } else {
-        local z_err = le_verify_zir_req(sess.cap_mask, req.zir, req.is_untrusted, req.reads_secret);
-        local new_off = if sess.img.atom_count == 0 { 0 } else { uimg_get(sess.img.atom_offset, sess.img.atom_count - 1, 0) + uimg_get(sess.img.atom_cap, sess.img.atom_count - 1, 0) };
+        local z_err = le_verify_zir_req(
+            sess.cap_mask, req.zir, req.is_untrusted, req.reads_secret,
+        );
+        local new_off = if sess.img.atom_count == 0 {
+            0
+        } else {
+            uimg_get(sess.img.atom_offset, sess.img.atom_count - 1, 0)
+                + uimg_get(sess.img.atom_cap, sess.img.atom_count - 1, 0)
+        };
         if z_err != jsonrpc_ok() {
             le_err_result(sess, z_err, -1)
-        } else if req.code_size <= 16 || req.code_cap < req.code_size || new_off + req.code_cap > sess.host.code_region_size || req.rt_sym_id < 0 || req.rt_sym_id >= sess.host.rt_sym_count || req.jit_threshold <= 0 {
+        } else if req.code_size <= 16 || req.code_cap < req.code_size
+            || new_off + req.code_cap > sess.host.code_region_size
+            || req.rt_sym_id < 0 || req.rt_sym_id >= sess.host.rt_sym_count
+            || req.jit_threshold <= 0
+        {
             le_err_result(sess, lsp_err_invalid_zir(), -1)
         } else {
             local sl = sess.slots;
             local e = sess.ep;
             local sid = sl.count;
             local ep = e.live_epoch + 1;
-            local img1 = UnitImage(
-                magic: sess.img.magic, abi_version: sess.img.abi_version, unit_id: sess.img.unit_id,
-                atom_count: sess.img.atom_count + 1, reloc_count: sess.img.reloc_count + 1,
-                atom_offset: sess.img.atom_offset.push(new_off), atom_size: sess.img.atom_size.push(req.code_size),
-                atom_cap: sess.img.atom_cap.push(req.code_cap), atom_kind: sess.img.atom_kind.push(atom_kind_code()),
-                atom_hash: sess.img.atom_hash.push(req.alpha_hash), atom_epoch: sess.img.atom_epoch.push(ep),
-                loc_line: sess.img.loc_line.push(sid * 10 + 1), loc_col: sess.img.loc_col.push(1),
-                atom_reloc_off: sess.img.atom_reloc_off.push(sess.img.reloc_count + 1),
-                reloc_offset: sess.img.reloc_offset.push(8), reloc_kind: sess.img.reloc_kind.push(reloc_x86_pc32()),
-                reloc_target_kind: sess.img.reloc_target_kind.push(target_host_rt()),
-                reloc_target_id: sess.img.reloc_target_id.push(req.rt_sym_id), reloc_addend: sess.img.reloc_addend.push(0),
-            );
-            local dag1 = LspDag(
-                node_count: sess.dag.node_count + 1, edge_count: sess.dag.edge_count, epoch: sess.dag.epoch,
-                ranks: sess.dag.ranks.push(0), succ_off: sess.dag.succ_off.push(sess.dag.edge_count),
-                succ_dst: sess.dag.succ_dst, succ_dom_mask: sess.dag.succ_dom_mask,
-                export_mask: sess.dag.export_mask.push(0), body_hash: sess.dag.body_hash.push(req.alpha_hash),
-                iface_hash: sess.dag.iface_hash.push(req.sig_hash), val_hash: sess.dag.val_hash.push(dag_mix(req.alpha_hash, req.sig_hash)),
-                dirty_stamp: sess.dag.dirty_stamp.push(0), queued_stamp: sess.dag.queued_stamp.push(0),
-                pending_stamp: sess.dag.pending_stamp.push(0), pending_xor: sess.dag.pending_xor.push(0),
-                eval_count: sess.dag.eval_count.push(0), memo_refcount: sess.dag.memo_refcount.push(1), memo_live: sess.dag.memo_live.push(1),
-            );
+            local img1 = sess.img with {
+                atom_count = sess.img.atom_count + 1,
+                reloc_count = sess.img.reloc_count + 1,
+                atom_offset = sess.img.atom_offset.push(new_off),
+                atom_size = sess.img.atom_size.push(req.code_size),
+                atom_cap = sess.img.atom_cap.push(req.code_cap),
+                atom_kind = sess.img.atom_kind.push(atom_kind_code()),
+                atom_hash = sess.img.atom_hash.push(req.alpha_hash),
+                atom_epoch = sess.img.atom_epoch.push(ep),
+                loc_line = sess.img.loc_line.push(sid * 10 + 1),
+                loc_col = sess.img.loc_col.push(1),
+                atom_reloc_off = sess.img.atom_reloc_off.push(sess.img.reloc_count + 1),
+                reloc_offset = sess.img.reloc_offset.push(8),
+                reloc_kind = sess.img.reloc_kind.push(reloc_x86_pc32()),
+                reloc_target_kind = sess.img.reloc_target_kind.push(target_host_rt()),
+                reloc_target_id = sess.img.reloc_target_id.push(req.rt_sym_id),
+                reloc_addend = sess.img.reloc_addend.push(0),
+            };
+            local dag1 = sess.dag with {
+                node_count = sess.dag.node_count + 1,
+                ranks = sess.dag.ranks.push(0),
+                succ_off = sess.dag.succ_off.push(sess.dag.edge_count),
+                export_mask = sess.dag.export_mask.push(0),
+                body_hash = sess.dag.body_hash.push(req.alpha_hash),
+                iface_hash = sess.dag.iface_hash.push(req.sig_hash),
+                val_hash = sess.dag.val_hash.push(dag_mix(req.alpha_hash, req.sig_hash)),
+                dirty_stamp = sess.dag.dirty_stamp.push(0),
+                queued_stamp = sess.dag.queued_stamp.push(0),
+                pending_stamp = sess.dag.pending_stamp.push(0),
+                pending_xor = sess.dag.pending_xor.push(0),
+                eval_count = sess.dag.eval_count.push(0),
+                memo_refcount = sess.dag.memo_refcount.push(1),
+                memo_live = sess.dag.memo_live.push(1),
+            };
+            local vals1 = sess.vals with {
+                slot_root_off = sess.vals.slot_root_off.push(sess.vals.slot_root_ids.len),
+            };
             local tier = if req.force_native { le_tier_native() } else { le_tier_interp() };
-            local zh = req.zir.alpha_hash;
-            local sl1 = LiveSlotTable(
-                count: sid + 1, version: sl.version.push(1), sig_hash: sl.sig_hash.push(req.sig_hash),
-                alpha_hash: sl.alpha_hash.push(req.alpha_hash), zir_hash: sl.zir_hash.push(zh),
-                tier: sl.tier.push(tier), code_epoch: sl.code_epoch.push(ep), dirty_epoch: sl.dirty_epoch.push(0),
-                tombstoned: sl.tombstoned.push(0), sig_changed: sl.sig_changed.push(0),
-                call_count: sl.call_count.push(0), jit_threshold: sl.jit_threshold.push(req.jit_threshold),
-                last_recovery_tier: sl.last_recovery_tier.push(ler_tier0_zero_rewind()), reuse_bps: sl.reuse_bps.push(10000),
-                pe_spec_epoch: sl.pe_spec_epoch.push(ep), retained_port_epoch: sl.retained_port_epoch.push(ep),
-            );
-            local ep1 = LiveEpochState(live_epoch: ep, retired_code_pages: e.retired_code_pages, pinned_epoch_refs: e.pinned_epoch_refs, min_pinned_epoch: e.min_pinned_epoch, tombstoned_count: e.tombstoned_count, retired_epochs: e.retired_epochs);
-            local s1 = LiveEvolveSession(srv: sess.srv, dag: dag1, img: img1, host: sess.host, vals: sess.vals, cap_mask: sess.cap_mask, live_attached: sess.live_attached, slots: sl1, ep: ep1);
-            local rep = LivePatchReport(
-                ok: true, err_code: jsonrpc_ok(), checkpoint: le_cp_add_fn(), slot_id: sid, slot_version: 1, tier: tier,
-                recovery_tier: ler_tier0_zero_rewind(), paused: false, alpha_cutoff_count: 0, sig_cutoff_count: 0,
-                recompiled_count: 1, swapped_count: 1, callers_recompiled: 0, lld_invocations: 0,
-                pe_spec_invalidated: 0, retained_ports_invalidated: 0, values_reused_o1: sess.vals.live_root_count,
-                values_early_cutoff: 0, values_migrated: 0, values_dropped_perceus: 0, incompatible_migrations: 0,
-                retained_handles_patched: 0, retained_handles_released: 0, frames_unwound: 0, frames_osr_migrated: 0,
-                txns_rolled_back: 0, retired_code_pages: e.retired_code_pages, leaked_objects: 0, duplicated_external_writes: 0,
-            );
+            local sl1 = sl with {
+                count = sid + 1, version = sl.version.push(1),
+                sig_hash = sl.sig_hash.push(req.sig_hash),
+                alpha_hash = sl.alpha_hash.push(req.alpha_hash),
+                zir_hash = sl.zir_hash.push(req.zir.alpha_hash),
+                tier = sl.tier.push(tier), code_epoch = sl.code_epoch.push(ep),
+                dirty_epoch = sl.dirty_epoch.push(0), tombstoned = sl.tombstoned.push(0),
+                sig_changed = sl.sig_changed.push(0), call_count = sl.call_count.push(0),
+                jit_threshold = sl.jit_threshold.push(req.jit_threshold),
+                last_recovery_tier = sl.last_recovery_tier.push(ler_tier0_zero_rewind()),
+                reuse_bps = sl.reuse_bps.push(10000),
+                pe_spec_epoch = sl.pe_spec_epoch.push(ep),
+                retained_port_epoch = sl.retained_port_epoch.push(ep),
+            };
+            local s1 = sess with {
+                dag = dag1, img = img1, vals = vals1,
+                slots = sl1, ep = e with { live_epoch = ep },
+            };
+            local rep = le_empty_report(true, jsonrpc_ok(), le_cp_add_fn(), sid) with {
+                slot_version = 1, tier = tier, recovery_tier = ler_tier0_zero_rewind(),
+                recompiled_count = 1, swapped_count = 1,
+                values_reused_o1 = sess.vals.live_root_count,
+                retired_code_pages = e.retired_code_pages,
+            };
             LiveEvolveResult(ok: true, err_code: jsonrpc_ok(), sess: s1, report: rep)
         }
     }
@@ -73,7 +102,9 @@ le_handle_live_add_fn(sess: LiveEvolveSession, req: LiveAddReq) -> LiveEvolveRes
 
 /// Handles `zed/liveRemoveFn`: tombstones `slot_id`, reconciles owned roots/handles, runs 4-tier
 /// stack recovery, and retires or immediately reclaims the removed native code page.
-le_handle_live_remove_fn(sess: LiveEvolveSession, slot_id: int, dirty_root_ids: [int], snap: LiveStackSnapshot) -> LiveEvolveResult = {
+le_handle_live_remove_fn(
+    sess: LiveEvolveSession, slot_id: int, dirty_root_ids: [int], snap: LiveStackSnapshot,
+) -> LiveEvolveResult = {
     local d_err = lsp_check_live_dispatch(sess.srv, lsp_m_live_remove_fn(), sess.cap_mask, true);
     if d_err != jsonrpc_ok() {
         le_err_result(sess, d_err, slot_id)
@@ -88,84 +119,119 @@ le_handle_live_remove_fn(sess: LiveEvolveSession, slot_id: int, dirty_root_ids: 
         local pin_ep = e.live_epoch;
         local tomb1 = ler_set(sl.tombstoned, slot_id, 1);
         local dirty1 = ler_set(sl.dirty_epoch, slot_id, next_ep);
-        local r_res = ler_reconcile_cone(sess.vals, dirty1, tomb1, sl.sig_changed, sl.sig_hash, [slot_id], dirty_root_ids, next_ep, 0, 0, false);
+        local r_res = ler_reconcile_cone(
+            sess.vals, dirty1, tomb1, sl.sig_changed, sl.sig_hash,
+            [slot_id], dirty_root_ids, next_ep, 0, 0, false,
+        );
         local sb_mask = lsp_cap_eval() + lsp_cap_sandbox_replay();
-        local st_res = ler_patch_stack(snap, dirty1, tomb1, next_ep, sess.cap_mask, sb_mask, pin_ep, r_res.values_reused_o1);
+        local st_res = ler_patch_stack(
+            snap, dirty1, tomb1, next_ep, sess.cap_mask, sb_mask, pin_ep, r_res.values_reused_o1,
+        );
         if !r_res.ok || !st_res.ok || r_res.leaked_objects + r_res.leaked_handles > 0 {
             le_err_result(sess, lsp_err_invalid_zir(), slot_id)
         } else {
             local new_ver = ler_get(sl.version, slot_id, 0) + 1;
             local pins1 = e.pinned_epoch_refs + st_res.deferred_epochs;
-            local min_p1 = if st_res.deferred_epochs > 0 && (e.pinned_epoch_refs == 0 || pin_ep < e.min_pinned_epoch) { pin_ep } else { e.min_pinned_epoch };
+            local min_p1 = if st_res.deferred_epochs > 0
+                && (e.pinned_epoch_refs == 0 || pin_ep < e.min_pinned_epoch)
+            { pin_ep } else { e.min_pinned_epoch };
             local had_nat = ler_get(sl.tier, slot_id, 0) == le_tier_native();
             local ret1 = if had_nat { e.retired_epochs.push(pin_ep) } else { e.retired_epochs };
-            local sl1 = LiveSlotTable(
-                count: sl.count, version: ler_set(sl.version, slot_id, new_ver), sig_hash: sl.sig_hash,
-                alpha_hash: sl.alpha_hash, zir_hash: sl.zir_hash, tier: ler_set(sl.tier, slot_id, le_tier_tombstoned()),
-                code_epoch: ler_set(sl.code_epoch, slot_id, next_ep), dirty_epoch: dirty1, tombstoned: tomb1,
-                sig_changed: sl.sig_changed, call_count: sl.call_count, jit_threshold: sl.jit_threshold,
-                last_recovery_tier: ler_set(sl.last_recovery_tier, slot_id, st_res.recovery_tier),
-                reuse_bps: sl.reuse_bps, pe_spec_epoch: sl.pe_spec_epoch, retained_port_epoch: sl.retained_port_epoch,
+            local sl1 = sl with {
+                version = ler_set(sl.version, slot_id, new_ver),
+                tier = ler_set(sl.tier, slot_id, le_tier_tombstoned()),
+                code_epoch = ler_set(sl.code_epoch, slot_id, next_ep),
+                dirty_epoch = dirty1, tombstoned = tomb1,
+                last_recovery_tier = ler_set(sl.last_recovery_tier, slot_id, st_res.recovery_tier),
+            };
+            local ep1 = LiveEpochState(
+                live_epoch: next_ep, retired_code_pages: ret1.len, pinned_epoch_refs: pins1,
+                min_pinned_epoch: min_p1, tombstoned_count: e.tombstoned_count + 1,
+                retired_epochs: ret1,
             );
-            local ep1 = LiveEpochState(live_epoch: next_ep, retired_code_pages: ret1.len, pinned_epoch_refs: pins1, min_pinned_epoch: min_p1, tombstoned_count: e.tombstoned_count + 1, retired_epochs: ret1);
-            local s_mid = LiveEvolveSession(srv: sess.srv, dag: sess.dag, img: sess.img, host: sess.host, vals: r_res.tbl, cap_mask: sess.cap_mask, live_attached: sess.live_attached, slots: sl1, ep: ep1);
+            local s_mid = sess with { vals = r_res.tbl, slots = sl1, ep = ep1 };
             local s_fin = if pins1 == 0 { le_drain_retired_epochs(s_mid, next_ep) } else { s_mid };
-            local rep = LivePatchReport(
-                ok: true, err_code: jsonrpc_ok(), checkpoint: le_cp_remove_fn(), slot_id: slot_id,
-                slot_version: new_ver, tier: le_tier_tombstoned(), recovery_tier: st_res.recovery_tier,
-                paused: st_res.recovery_tier != ler_tier0_zero_rewind(), alpha_cutoff_count: 0, sig_cutoff_count: 0,
-                recompiled_count: 0, swapped_count: 1, callers_recompiled: 0, lld_invocations: 0,
-                pe_spec_invalidated: 0, retained_ports_invalidated: r_res.retained_handles_released,
-                values_reused_o1: r_res.values_reused_o1, values_early_cutoff: 0, values_migrated: 0,
-                values_dropped_perceus: r_res.values_dropped_perceus + st_res.rcs_dropped, incompatible_migrations: 0,
-                retained_handles_patched: 0, retained_handles_released: r_res.retained_handles_released + st_res.handles_released,
-                frames_unwound: st_res.frames_unwound, frames_osr_migrated: 0, txns_rolled_back: st_res.txns_rolled_back,
-                retired_code_pages: s_fin.ep.retired_code_pages,
-                leaked_objects: r_res.leaked_objects + r_res.leaked_handles + st_res.leaked_objects,
-                duplicated_external_writes: st_res.duplicated_external_writes,
-            );
+            local rep = le_empty_report(true, jsonrpc_ok(), le_cp_remove_fn(), slot_id) with {
+                slot_version = new_ver, tier = le_tier_tombstoned(),
+                recovery_tier = st_res.recovery_tier,
+                paused = st_res.recovery_tier != ler_tier0_zero_rewind(),
+                swapped_count = 1,
+                retained_ports_invalidated = r_res.retained_handles_released,
+                values_reused_o1 = r_res.values_reused_o1,
+                values_dropped_perceus = r_res.values_dropped_perceus + st_res.rcs_dropped,
+                retained_handles_released = r_res.retained_handles_released
+                    + st_res.handles_released,
+                frames_unwound = st_res.frames_unwound,
+                txns_rolled_back = st_res.txns_rolled_back,
+                retired_code_pages = s_fin.ep.retired_code_pages,
+                leaked_objects = r_res.leaked_objects + r_res.leaked_handles
+                    + st_res.leaked_objects,
+                duplicated_external_writes = st_res.duplicated_external_writes,
+            };
             LiveEvolveResult(ok: true, err_code: jsonrpc_ok(), sess: s_fin, report: rep)
         }
     }
 };
 
-/// Invokes live slot `slot_id` under `lsp_cap_eval()`, promoting interpreted -> native at `jit_threshold`.
+/// Invokes live slot `slot_id` under `lsp_cap_eval()`, promoting interpreted -> native.
 le_invoke_slot(sess: LiveEvolveSession, slot_id: int) -> LiveInvokeResult =
     if sess.srv.is_shutdown {
-        LiveInvokeResult(ok: false, err_code: jsonrpc_invalid_request(), sess: sess, promoted_to_native: false, tier: -1, version: 0)
+        LiveInvokeResult(
+            ok: false, err_code: jsonrpc_invalid_request(), sess: sess,
+            promoted_to_native: false, tier: -1, version: 0,
+        )
     } else if !sess.srv.initialized {
-        LiveInvokeResult(ok: false, err_code: lsp_err_not_initialized(), sess: sess, promoted_to_native: false, tier: -1, version: 0)
+        LiveInvokeResult(
+            ok: false, err_code: lsp_err_not_initialized(), sess: sess,
+            promoted_to_native: false, tier: -1, version: 0,
+        )
     } else if sess.cap_mask < 0 || bitAnd(sess.cap_mask, lsp_cap_eval()) == 0 {
-        LiveInvokeResult(ok: false, err_code: lsp_err_cap_denied(), sess: sess, promoted_to_native: false, tier: -1, version: 0)
+        LiveInvokeResult(
+            ok: false, err_code: lsp_err_cap_denied(), sess: sess,
+            promoted_to_native: false, tier: -1, version: 0,
+        )
     } else if !le_validate_session(sess) || slot_id < 0 || slot_id >= sess.slots.count {
-        LiveInvokeResult(ok: false, err_code: jsonrpc_invalid_params(), sess: sess, promoted_to_native: false, tier: -1, version: 0)
+        LiveInvokeResult(
+            ok: false, err_code: jsonrpc_invalid_params(), sess: sess,
+            promoted_to_native: false, tier: -1, version: 0,
+        )
     } else if ler_get(sess.slots.tombstoned, slot_id, 0) != 0 {
-        LiveInvokeResult(ok: false, err_code: lsp_err_fn_removed(), sess: sess, promoted_to_native: false, tier: le_tier_tombstoned(), version: ler_get(sess.slots.version, slot_id, 0))
+        LiveInvokeResult(
+            ok: false, err_code: lsp_err_fn_removed(), sess: sess, promoted_to_native: false,
+            tier: le_tier_tombstoned(), version: ler_get(sess.slots.version, slot_id, 0),
+        )
     } else {
         local sl = sess.slots;
         local c1 = ler_get(sl.call_count, slot_id, 0) + 1;
         local cur_t = ler_get(sl.tier, slot_id, le_tier_interp());
         local can_promote = bitAnd(sess.cap_mask, lsp_cap_live_patch()) != 0;
-        local promote = can_promote && cur_t == le_tier_interp() && c1 >= ler_get(sl.jit_threshold, slot_id, 4);
+        local promote = can_promote && cur_t == le_tier_interp()
+            && c1 >= ler_get(sl.jit_threshold, slot_id, 4);
         local next_t = if promote { le_tier_native() } else { cur_t };
-        local sl1 = LiveSlotTable(
-            count: sl.count, version: sl.version, sig_hash: sl.sig_hash, alpha_hash: sl.alpha_hash, zir_hash: sl.zir_hash,
-            tier: ler_set(sl.tier, slot_id, next_t), code_epoch: sl.code_epoch, dirty_epoch: sl.dirty_epoch,
-            tombstoned: sl.tombstoned, sig_changed: sl.sig_changed, call_count: ler_set(sl.call_count, slot_id, c1),
-            jit_threshold: sl.jit_threshold, last_recovery_tier: sl.last_recovery_tier, reuse_bps: sl.reuse_bps,
-            pe_spec_epoch: sl.pe_spec_epoch, retained_port_epoch: sl.retained_port_epoch,
-        );
-        local s1 = LiveEvolveSession(srv: sess.srv, dag: sess.dag, img: sess.img, host: sess.host, vals: sess.vals, cap_mask: sess.cap_mask, live_attached: sess.live_attached, slots: sl1, ep: sess.ep);
-        LiveInvokeResult(ok: true, err_code: jsonrpc_ok(), sess: s1, promoted_to_native: promote, tier: next_t, version: ler_get(sl.version, slot_id, 1))
+        local sl1 = sl with {
+            tier = ler_set(sl.tier, slot_id, next_t),
+            call_count = ler_set(sl.call_count, slot_id, c1),
+        };
+        LiveInvokeResult(
+            ok: true, err_code: jsonrpc_ok(), sess: sess with { slots = sl1 },
+            promoted_to_native: promote, tier: next_t,
+            version: ler_get(sl.version, slot_id, 1),
+        )
     };
 
-/// Handles `zed/liveStatus`, returning version, tier, epochs, retired pages, and reuse basis points.
+local le_bad_status(err: int, slot_id: int) -> LiveSlotStatus = LiveSlotStatus(
+    ok: false, err_code: err, slot_id: slot_id, version: 0, tier: -1, live_epoch: 0,
+    code_epoch: 0, retired_code_pages: 0, pinned_epoch_refs: 0, last_recovery_tier: 0,
+    reuse_bps: 0, active_slots: 0, tombstoned_slots: 0,
+);
+
+/// Handles `zed/liveStatus`, returning version, tier, epochs, retired pages, and reuse bps.
 le_handle_live_status(sess: LiveEvolveSession, slot_id: int) -> LiveSlotStatus = {
     local d_err = lsp_check_live_dispatch(sess.srv, lsp_m_live_status(), sess.cap_mask, false);
     if d_err != jsonrpc_ok() {
-        LiveSlotStatus(ok: false, err_code: d_err, slot_id: slot_id, version: 0, tier: -1, live_epoch: 0, code_epoch: 0, retired_code_pages: 0, pinned_epoch_refs: 0, last_recovery_tier: 0, reuse_bps: 0, active_slots: 0, tombstoned_slots: 0)
+        le_bad_status(d_err, slot_id)
     } else if !le_validate_session(sess) || slot_id < 0 || slot_id >= sess.slots.count {
-        LiveSlotStatus(ok: false, err_code: jsonrpc_invalid_params(), slot_id: slot_id, version: 0, tier: -1, live_epoch: 0, code_epoch: 0, retired_code_pages: 0, pinned_epoch_refs: 0, last_recovery_tier: 0, reuse_bps: 0, active_slots: 0, tombstoned_slots: 0)
+        le_bad_status(jsonrpc_invalid_params(), slot_id)
     } else {
         local sl = sess.slots;
         local e = sess.ep;
@@ -181,8 +247,10 @@ le_handle_live_status(sess: LiveEvolveSession, slot_id: int) -> LiveSlotStatus =
     }
 };
 
-/// O(1) zero-allocation (`ExpectZero`) slot status and alpha-cutoff probe (`-1` OOB, `-2` tombstoned).
-le_status_and_alpha_cutoff_o1(sess: LiveEvolveSession, slot_id: int, probe_alpha: int, probe_sig: int) -> int =
+/// O(1) zero-alloc (`ExpectZero`) slot status and alpha-cutoff probe (`-1` OOB, `-2` tombstoned).
+le_status_and_alpha_cutoff_o1(
+    sess: LiveEvolveSession, slot_id: int, probe_alpha: int, probe_sig: int,
+) -> int =
     if slot_id < 0 || slot_id >= sess.slots.count || !sess.srv.initialized || sess.srv.is_shutdown {
         -1
     } else if ler_get(sess.slots.tombstoned, slot_id, 0) != 0 {

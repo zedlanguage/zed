@@ -46,15 +46,15 @@ local vc_prime() -> int = 1000003;
 local vc_mix_word(state: int, w: int) -> int =
     bitAnd(bitXor(bitAnd(state, vc_mask42()), w) * vc_prime() + 1469598103, vc_mask42());
 
-local vc_mix(state: int, val: int) -> int = loop {
-    initial h = vc_mix_word(state, if val < 0 { 1 } else { 0 });
-    initial v = abs(val);
-    initial first = true;
-    while first || v > 0;
-    h' = vc_mix_word(h, bitAnd(v, vc_mask42()));
-    v' = shr(v, 42);
-    first' = false;
-}.h;
+local vc_mix_chunks(h: int, v: int, first: bool) -> int =
+    if !first && v <= 0 {
+        h
+    } else {
+        vc_mix_chunks(vc_mix_word(h, bitAnd(v, vc_mask42())), shr(v, 42), false)
+    };
+
+local vc_mix(state: int, val: int) -> int =
+    vc_mix_chunks(vc_mix_word(state, if val < 0 { 1 } else { 0 }), abs(val), true);
 
 /// Computes an alpha-invariant 42-bit structural hash over ZIR tuples `(opcode, lhs, rhs, imm)`.
 /// Comments, formatting, and binder names are absent from ZIR, so alpha-equivalent edits hash identically.
@@ -332,7 +332,11 @@ local vc_insert_slot(keys: [int], vals: [int], mask: int, key: int, val: int) ->
 
 /// Pre-populates a flat open-addressed verdict table of `cap_pow2` slots with `count` pure entries.
 verdict_flat_table_build(cap_pow2: int, count: int) -> ([int], [int], int) = {
-    local cap = if cap_pow2 < 2 { 2 } else { cap_pow2 };
+    local cap = loop {
+        initial p = 2;
+        while p < cap_pow2;
+        p' = p * 2;
+    }.p;
     local mask = cap - 1;
     local st = loop {
         initial i = 0;
@@ -379,6 +383,10 @@ verdict_flat_table_lookup_o1(
     no_cache: int,
 ) -> int =
     if no_cache != 0 || purity_code == 2 {
+        -2
+    } else if mask < 1 || bitAnd(mask + 1, mask) != 0
+        || keys.len != mask + 1 || vals.len != mask + 1
+    {
         -2
     } else {
         local k = vc_mix(2199023255579, alpha_hash) + 1;

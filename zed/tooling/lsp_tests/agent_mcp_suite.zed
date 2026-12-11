@@ -95,8 +95,12 @@ lspt_verify_watch_query_and_mcp_lifecycle() -> (bool, int, int, int, int) = {
     local m_init = mcp_handle_request(m0, 2, mcp_m_initialize(), 0, 0, 0);
     local m_list = mcp_handle_request(m_init.srv, 3, mcp_m_tools_list(), 0, 0, 0);
     local m_chk = mcp_handle_request(m_list.srv, 4, mcp_m_tools_call(), mcp_tool_check(), 1, 42);
-    local m_rep = mcp_handle_request(m_chk.srv, 5, mcp_m_tools_call(), mcp_tool_repair_apply(), 3, patch_ok.new_hash);
-    local m_dif = mcp_handle_request(m_rep.srv, 6, mcp_m_tools_call(), mcp_tool_diff_impact(), 2, wl.cone_size);
+    local m_rep = mcp_handle_request(
+        m_chk.srv, 5, mcp_m_tools_call(), mcp_tool_repair_apply(), 3, patch_ok.new_hash,
+    );
+    local m_dif = mcp_handle_request(
+        m_rep.srv, 6, mcp_m_tools_call(), mcp_tool_diff_impact(), 2, wl.cone_size,
+    );
     local m_bad_m = mcp_handle_request(m_dif.srv, 7, 99, 0, 0, 0);
     local m_bad_p = mcp_handle_request(m_dif.srv, 8, mcp_m_tools_call(), mcp_tool_repair_apply(), 1, 0);
     local m_sd = mcp_handle_request(m_dif.srv, 9, mcp_m_shutdown(), 0, 0, 0);

@@ -53,10 +53,25 @@ sketch_digit(d: int) -> Utf8String = match d {
 };
 
 sketch_nat_str(n: int, acc: Utf8String) -> Utf8String =
-    if n < 10 { sketch_digit(n) ++ acc } else { sketch_nat_str(n div 10, sketch_digit(n mod 10) ++ acc) };
+    if n == 0 {
+        if acc == "" { "0" } else { acc }
+    } else {
+        loop {
+            initial x = n; initial out = acc;
+            while x > 0;
+            out' = sketch_digit(x mod 10) ++ out;
+            x' = x div 10;
+        }.out
+    };
 
 sketch_int_str(n: int) -> Utf8String =
-    if n < 0 { "-" ++ sketch_nat_str(-n, "") } else { sketch_nat_str(n, "") };
+    if n == -9223372036854775807 - 1 {
+        "-9223372036854775808"
+    } else if n < 0 {
+        "-" ++ sketch_nat_str(-n, "")
+    } else {
+        sketch_nat_str(n, "")
+    };
 
 /// Tool-only pure watch-probe detector (`//> <expr>` after leading spaces/tabs).
 /// Returns the starting byte offset of `<expr>`, or `-1` if the line is not a watch probe.
