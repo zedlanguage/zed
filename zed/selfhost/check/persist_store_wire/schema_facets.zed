@@ -33,56 +33,52 @@ import syntax.ast.ids.{DeclId, ExprId};
 
 import types.arena_node.{TypeArena};
 
-/// Merges two sorted `(Span, DefId)` slices by `(span.start.raw, span.end.raw)`.
-local merge_def_spans(a: [(Span, DefId)], b: [(Span, DefId)]) -> [(Span, DefId)] {
-  def_p = (span_synthetic(), DefId(raw: -1));
-  loop {
-    initial i = 0;
-    initial j = 0;
-    initial .out: [(Span, DefId)] = [];
-    while i < a.len || j < b.len;
-    if i >= a.len {
-      out' = out.push(b[j] else #outOfBounds -> def_p);
-      j' = j + 1;
-    } else if j >= b.len {
-      out' = out.push(a[i] else #outOfBounds -> def_p);
-      i' = i + 1;
-    } else {
-      pa = a[i] else #outOfBounds -> def_p;
-      pb = b[j] else #outOfBounds -> def_p;
-      sa = pa[0];
-      sb = pb[0];
-      le = sa.start.raw < sb.start.raw || sa.start.raw == sb.start.raw && sa.end.raw <= sb.end.raw;
-      if le {
-        out' = out.push(pa);
-        i' = i + 1;
-      } else {
-        out' = out.push(pb);
-        j' = j + 1;
-      };
-    };
-  }.out
-}
-
-/// Iterative `$O(N \log N)` merge sort for `(Span, DefId)` slices.
+/// Flat `$O(N \log N)` (`RC=1`) bottom-up merge sort for `(Span, DefId)` slices.
 local sort_def_spans(xs: [(Span, DefId)]) -> [(Span, DefId)] = if xs.len <= 1 { xs } else {
+  n = xs.len;
+  def_p = (span_synthetic(), DefId(raw: -1));
   loop {
     initial width = 1;
     initial .cur = xs;
-    while width < cur.len;
+    while width < n;
     next = loop {
-      initial pos = 0;
-      initial .acc: [(Span, DefId)] = [];
-      while pos < cur.len;
-      mid = min(pos + width, cur.len);
-      hi = min(pos + width * 2, cur.len);
-      acc' = acc.concat(merge_def_spans(cur.slice(pos, mid), cur.slice(mid, hi)));
-      pos' = hi;
-    }.acc;
+      initial start = 0;
+      initial i = 0;
+      initial j = min(width, n);
+      initial .out: [(Span, DefId)] = [];
+      while out.len < n;
+      mid = min(start + width, n);
+      end = min(start + width * 2, n);
+      take_j = if i >= mid { true } else if j >= end { false } else {
+        sa = (cur[i] else #outOfBounds -> def_p)[0];
+        sb = (cur[j] else #outOfBounds -> def_p)[0];
+        sa.start.raw > sb.start.raw || sa.start.raw == sb.start.raw && sa.end.raw > sb.end.raw
+      };
+      out' = out.push(
+        if take_j then (cur[j] else #outOfBounds -> def_p) else (cur[i] else #outOfBounds -> def_p),
+      );
+      ni = if take_j then i else i + 1;
+      nj = if take_j then j + 1 else j;
+      if ni >= mid && nj >= end {
+        start' = end;
+        i' = end;
+        j' = min(end + width, n);
+      } else {
+        i' = ni;
+        j' = nj;
+      };
+    }.out;
     cur' = next;
     width' = width * 2;
   }.cur
 };
+
+/// Appends every expression id in [items] onto [dst] in-place (`RC=1`).
+local push_store_expr_ids(dst: [ExprId], items: [ExprId]) -> [ExprId] = loop i {
+  initial .acc = dst;
+  while i < items.len;
+  acc' = match items[i] { #outOfBounds -> acc, e -> acc.push(e) };
+}.acc;
 
 /// Indexes resolved definitions by `SymId.raw`, sorted by `(start, end)` for `$O(\log B)` lookup.
 ///
@@ -98,8 +94,10 @@ build_defs_by_name(resolved: ResolvedUnit) -> Map(int, [(Span, DefId)]) {
     m' = match resolved.defs[i] {
       #outOfBounds -> m,
       info -> {
-        prev: [(Span, DefId)] = m.get(info.name.raw) else #notFound -> [];
-        m.set(info.name.raw, prev.push((info.span, DefId(raw: i))))
+        ep: [(Span, DefId)] = [];
+        prev = m.get(info.name.raw) else #notFound -> ep;
+        m0 = m.set(info.name.raw, ep);
+        m0.set(info.name.raw, prev.push((info.span, DefId(raw: i))))
       },
     };
   }.m;
@@ -184,7 +182,7 @@ local push_expr_children_for_store(ast: AstArena, expr: Expr, work: [ExprId]) ->
       w' = match arena_stmt(ast, sid) {
         #bind(b) -> w.push(b.value),
         #expr(e) -> w.push(e),
-        #return(es) -> w.concat(es),
+        #return(es) -> push_store_expr_ids(w, es),
         #decl(did) -> match arena_decl(ast, did) { #bind(b) -> w.push(b.value), _ -> w },
         _ -> w,
       };
@@ -362,8 +360,7 @@ check_with_store_facets(
     initial .dg = diags;
     initial .it = it0;
     while work.len > 0;
-    eid = work[work.len - 1] else #outOfBounds -> -1;
-    rest = work.slice(0, work.len - 1);
+    (rest, eid) = work.pop() else #empty -> ([], -1);
     match arena_expr(ast, eid) {
       #none -> {
         work' = rest;

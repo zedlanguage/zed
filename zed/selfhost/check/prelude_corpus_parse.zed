@@ -57,7 +57,7 @@ local parse_plain_int(s: Utf8String) -> int | #none {
   if n == 0 { #none } else {
     b0 = s.byte_at(0) else #outOfBounds -> 0;
     neg = b0 == 45;
-    start = if b0 == 45 || b0 == 43 then 1 else 0;
+    start = if b0 is int[43, 45] then 1 else 0;
     st = loop {
       initial i = start;
       initial .acc = 0;
@@ -67,7 +67,7 @@ local parse_plain_int(s: Utf8String) -> int | #none {
       b = s.byte_at(i) else #outOfBounds -> 0;
       if b == 95 {
         i' = i + 1;
-      } else if b >= 48 && b <= 57 {
+      } else if b is int[48..=57] {
         acc' = acc * 10 + (b - 48);
         digits' = digits + 1;
         i' = i + 1;
@@ -84,7 +84,7 @@ local is_valid_f64_text(s: Utf8String) -> bool {
   n = s.byte_len;
   if n == 0 { false } else {
     b0 = s.byte_at(0) else #outOfBounds -> 0;
-    start = if b0 == 45 || b0 == 43 then 1 else 0;
+    start = if b0 is int[43, 45] then 1 else 0;
     st = loop {
       initial i = start;
       initial .digits = 0;
@@ -93,16 +93,16 @@ local is_valid_f64_text(s: Utf8String) -> bool {
       initial .ok = true;
       while i < n && ok;
       b = s.byte_at(i) else #outOfBounds -> 0;
-      if b >= 48 && b <= 57 {
+      if b is int[48..=57] {
         digits' = digits + 1;
         i' = i + 1;
       } else if b == 46 && !seen_dot && !seen_exp {
         seen_dot' = true;
         i' = i + 1;
-      } else if (b == 101 || b == 69) && !seen_exp && digits > 0 {
+      } else if b is int[69, 101] && !seen_exp && digits > 0 {
         seen_exp' = true;
         nxt = s.byte_at(i + 1) else #outOfBounds -> 0;
-        i' = if nxt == 43 || nxt == 45 then i + 2 else i + 1;
+        i' = if nxt is int[43, 45] then i + 2 else i + 1;
       } else if b == 95 {
         i' = i + 1;
       } else {
@@ -187,7 +187,7 @@ prune_const_cast_invalid(
       #call(c) -> if c.args.len != 1 { (ar1, ty) } else {
         match c.args[0] {
           #outOfBounds -> (ar1, ty),
-          a0 -> if !(a0.label is #none) { (ar1, ty) } else {
+          a0 -> if a0.label is not #none { (ar1, ty) } else {
             match a0.value {
               #none -> (ar1, ty),
               arg_expr -> {

@@ -136,10 +136,13 @@ check_ast_unit_annotations(
     initial .w = init_w;
     while !ast_queues_is_empty(w.queues);
     w' = if w.queues.decls.len > 0 {
-      match w.queues.decls.pop() {
-        #empty -> w,
+      qs0 = w.queues;
+      ds0 = qs0.decls;
+      w0 = w with { queues = qs0 with { decls = [] } };
+      match ds0.pop() {
+        #empty -> w0,
         pair -> {
-          w1 = w with { queues = w.queues with { decls = pair[0] } };
+          w1 = w0 with { queues = w0.queues with { decls = pair[0] } };
           match arena_decl(ast, pair[1]) {
             #none -> w1,
             decl -> {
@@ -153,10 +156,13 @@ check_ast_unit_annotations(
         },
       }
     } else if w.queues.types.len > 0 {
-      match w.queues.types.pop() {
-        #empty -> w,
+      qs0 = w.queues;
+      ts0 = qs0.types;
+      w0 = w with { queues = qs0 with { types = [] } };
+      match ts0.pop() {
+        #empty -> w0,
         pair -> {
-          w1 = w with { queues = w.queues with { types = pair[0] } };
+          w1 = w0 with { queues = w0.queues with { types = pair[0] } };
           (tid, pos) = pair[1];
           w2 = match arena_type_facets(ast, tid) {
             #none -> w1,
@@ -169,10 +175,13 @@ check_ast_unit_annotations(
         },
       }
     } else {
-      match w.queues.exprs.pop() {
-        #empty -> w,
+      qs0 = w.queues;
+      es0 = qs0.exprs;
+      w0 = w with { queues = qs0 with { exprs = [] } };
+      match es0.pop() {
+        #empty -> w0,
         pair -> visit_ast_unit_expr(
-          w with { queues = w.queues with { exprs = pair[0] } },
+          w0 with { queues = w0.queues with { exprs = pair[0] } },
           ast,
           ast_it,
           pair[1],

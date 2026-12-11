@@ -9,6 +9,7 @@ import check.theories.expr.{
   TheoryExpr,
   TheoryIf,
   TheoryUnOp,
+  split_theory_exprs_tail,
   theory_binary,
   theory_bool_lit,
   theory_unary,
@@ -36,16 +37,15 @@ local type InlineStep = #visit(TheoryExpr)
   | #ifExpr
   | #finishLet(SymId, TheoryExpr);
 
-/// Pops one `TheoryExpr` from [out], returning `(rest, elem)`.
-local pop_te(out: [TheoryExpr]) -> ([TheoryExpr], TheoryExpr) = if out.len == 0 {
-  ([], theory_bool_lit(false))
-} else { (out.slice(0, out.len - 1), out[out.len - 1] else #outOfBounds -> theory_bool_lit(false)) };
+/// Pops one `TheoryExpr` from [out] in-place (`RC=1`), returning `(rest, elem)`.
+local pop_te(out: [TheoryExpr]) -> ([TheoryExpr], TheoryExpr) = out.pop()
+  else #empty -> ([], theory_bool_lit(false));
 
-/// Pops trailing [len] items from [out], returning `(prefix, popped)`.
-local pop_te_many(out: [TheoryExpr], len: int) -> ([TheoryExpr], [TheoryExpr]) {
-  start = max(0, out.len - len);
-  (out.slice(0, start), out.slice(start, out.len))
-}
+/// Pops trailing [len] items from [out] in-place (`RC=1`), returning `(prefix, popped)`.
+local pop_te_many(out: [TheoryExpr], len: int) -> ([TheoryExpr], [TheoryExpr]) = split_theory_exprs_tail(
+  out,
+  len,
+);
 
 /// Expands one `#visit(node)` step onto `(stack, out)` during [inline_model_ops].
 local step_inline_visit(
@@ -125,13 +125,13 @@ local step_inline_call(
 /// ## Returns
 /// Inlined `TheoryExpr` or `#none`.
 inline_model_ops(expr: TheoryExpr, op_bodies: Map(int, ModelOpBody)) -> TheoryExpr | #none {
+  empty_st: [InlineStep] = [];
   st = loop {
     initial stack: [InlineStep] = [#visit(expr)];
     initial .out: [TheoryExpr] = [];
     initial .ok = true;
     while stack.len > 0 && ok;
-    step = stack[stack.len - 1] else #outOfBounds -> #ifExpr;
-    rest = stack.slice(0, stack.len - 1);
+    (rest, step) = stack.pop() else #empty -> (empty_st, #ifExpr);
     match step {
       #visit(node) -> {
         (s2, o2) = step_inline_visit(node, op_bodies, rest, out);

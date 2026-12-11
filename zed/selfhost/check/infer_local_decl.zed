@@ -56,6 +56,13 @@ type LocalDeclAction = #none
   | #discardExpr(ExprId)
   | #localFn(DefId | #none, [Param], [TypeId], (TypeId, Span) | #none, AstTypeId | #none, ExprId, Span);
 
+/// Appends all annotations in [items] onto [dst] in-place (`RC=1`).
+local push_decl_annots(dst: [Annot], items: [Annot]) -> [Annot] = loop i {
+  initial .acc = dst;
+  while i < items.len;
+  acc' = match items[i] { #outOfBounds -> acc, a -> acc.push(a) };
+}.acc;
+
 /// Unwraps chained `#annotated` wrappers around [raw_decl_id], collecting annotations in source order.
 unwrap_decl_annots(inputs: CheckInputs, raw_decl_id: DeclId) -> (DeclId, [Annot]) {
   st = loop {
@@ -65,7 +72,7 @@ unwrap_decl_annots(inputs: CheckInputs, raw_decl_id: DeclId) -> (DeclId, [Annot]
     while !done;
     match arena_decl(inputs.ast, cur) {
       #annotated(an) -> {
-        annots' = annots.concat(an.annots);
+        annots' = push_decl_annots(annots, an.annots);
         cur' = an.decl;
       },
       _ -> {

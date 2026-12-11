@@ -79,8 +79,8 @@ local scan_live_body_graph(
     initial .nb = nb0;
     initial .caps = caps0;
     while stack.len > 0;
-    item = stack[stack.len - 1] else #outOfBounds -> #popScope(0);
-    rest = stack.slice(0, stack.len - 1);
+    empty_sw: [ScanWork] = [];
+    (rest, item) = stack.pop() else #empty -> (empty_sw, #popScope(0));
     match item {
       #popScope(mark) -> {
         scope' = port_scope_rollback(scope, mark);

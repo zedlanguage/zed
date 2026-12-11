@@ -174,7 +174,11 @@ param_fn_call_eq(a: ParamFnCall, b: ParamFnCall) -> bool = a.fn_param == b.fn_pa
 /// Updated [TaintBuilder].
 push_param_fn_call(b: TaintBuilder, nid: int, call: ParamFnCall) -> TaintBuilder = if nid < 0
   || nid >= b.node_param_fn_calls.len { b } else {
-  list: [ParamFnCall] = b.node_param_fn_calls[nid] else #outOfBounds -> [];
+  all0 = b.node_param_fn_calls;
+  b0 = b with { node_param_fn_calls = [] };
+  ev: [ParamFnCall] = [];
+  list: [ParamFnCall] = all0[nid] else #outOfBounds -> ev;
+  all1: [[ParamFnCall]] = all0.set(nid, ev) else #outOfBounds -> [];
   dup = loop i {
     initial .hit = false;
     while i < list.len && !hit;
@@ -183,10 +187,9 @@ push_param_fn_call(b: TaintBuilder, nid: int, call: ParamFnCall) -> TaintBuilder
       hit' = true;
     };
   }.hit;
-  if dup { b } else {
-    next_all = b.node_param_fn_calls.set(nid, list.push(call)) else #outOfBounds -> [];
-    b with { node_param_fn_calls = next_all }
-  }
+  next_list = if dup then list else list.push(call);
+  next_all = all1.set(nid, next_list) else #outOfBounds -> [];
+  b0 with { node_param_fn_calls = next_all }
 };
 
 /// Records a synthetic call through parameter bits [callee_pmask] at [field_path].
@@ -309,7 +312,12 @@ record_param_ufcs_call(
             ParamFnCallArg(label: #none, param_mask: av.param_mask, taint: taint_val_effective(av)),
           );
         }.out;
-        call_args = a0.concat(scatter_param_fn_args(b, tail));
+        tail_args = scatter_param_fn_args(b, tail);
+        call_args = loop i {
+          initial .acc = a0;
+          while i < tail_args.len;
+          acc' = match tail_args[i] { #outOfBounds -> acc, a -> acc.push(a) };
+        }.acc;
         push_param_fn_call(
           b,
           cur_nid,
@@ -368,9 +376,7 @@ lookup_default_preceding_taint(b: TaintBuilder, def_id: DefId) -> TaintVal | #no
               initial anc: int | #none = b.node_parent[cur] else #outOfBounds -> #none;
               initial .found: TaintVal | #none = #none;
               initial steps = 0;
-              while match anc { #none -> false, _ -> true }
-                && match found { #none -> true, _ -> false }
-                && steps < b.node_parent.len;
+              while anc is not #none && found is #none && steps < b.node_parent.len;
               anid = match anc { #none -> 0, a -> a };
               found' = match b.struct_default_owner.get(anid) {
                 #notFound -> #none,

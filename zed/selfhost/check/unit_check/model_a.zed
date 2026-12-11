@@ -312,7 +312,7 @@ qty_assumed(numeric: NumericKind, unit: Unit, origin: UnitOrigin) -> QuantityTyp
 ///
 /// ## Returns
 /// `true` when `q.unit` is `#none`.
-qty_is_unitless(q: QuantityType) -> bool = match q.unit { #none -> true, _ -> false };
+qty_is_unitless(q: QuantityType) -> bool = q.unit is #none;
 
 /// Returns `true` iff [q] carries `assumedUnits(u)`.
 ///
@@ -428,8 +428,8 @@ type AssumedFlagOp = #addSubMinMaxClamp | #negOrAbs | #rangeKey | #nameBinding |
 propagate_assumed_flag(op: AssumedFlagOp, lhs: bool | #none, rhs: bool | #none) -> bool {
   l_is_true = match lhs { #none -> false, b -> b };
   r_is_true = match rhs { #none -> false, b -> b };
-  l_is_none = match lhs { #none -> true, _ -> false };
-  r_is_none = match rhs { #none -> true, _ -> false };
+  l_is_none = lhs is #none;
+  r_is_none = rhs is #none;
   match op {
     #addSubMinMaxClamp -> l_is_true || r_is_true,
     #rangeKey -> l_is_true || r_is_true,

@@ -118,7 +118,7 @@ normalize_algebra_unit(u: Unit | #none, env: UnitCheckEnv, interner: StringInter
 /// ## Returns
 /// `true` iff both `#none` or equal `Unit`s.
 opt_unit_eq(a: Unit | #none, b: Unit | #none) -> bool = match a {
-  #none -> match b { #none -> true, _ -> false },
+  #none -> b is #none,
   ua -> match b { #none -> false, ub -> unit_eq(ua, ub) },
 };
 
@@ -337,7 +337,7 @@ local check_pow_int(
         ++ ")",
     ),
   )
-} else if match ru { #none -> false, _ -> true } {
+} else if ru is not #none {
   #err(
     diag_error(
       e_alg_unit_mismatch(),

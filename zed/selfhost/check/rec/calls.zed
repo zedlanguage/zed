@@ -147,7 +147,7 @@ collect_negative_rec_call_sites(
             #methodCall(mc) -> mc.receiver,
             _ -> #none,
           };
-          if !(callee_eid is #none) {
+          if callee_eid is not #none {
             cty = expr_types.get(callee_eid);
             if !(cty is #notFound) {
               is_neg = match neg_cache.get(cty.raw) {

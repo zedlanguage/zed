@@ -201,7 +201,11 @@ instantiate_slot_id(arena: ClosureEnvArena, slot: MappedArgSlot, callee_slots: S
     val1 = taint_val_join(taint_val_strip_param_masks(slot.val), scan.mval);
     if scan.cnt == 1 && scan.first_idx >= 0 {
       cs = cslots[scan.first_idx] else #outOfBounds -> slot;
-      comb = cs.src_path.concat(slot.src_path);
+      comb = loop i {
+        initial .acc = cs.src_path;
+        while i < slot.src_path.len;
+        acc' = match slot.src_path[i] { #outOfBounds -> acc, s -> acc.push(s) };
+      }.acc;
       (a2, ce1) = match cs.carried_env {
         #none -> (a1, ce0),
         sce -> {
@@ -279,8 +283,8 @@ collect_owner_slots(arena: ClosureEnvArena, env: EnvId, owner_nid: int) -> (
     initial .out: [SlotSetId] = [];
     while stack.len > 0;
     empty_frames: [SlotSetId] = [];
-    top = stack[stack.len - 1] else #outOfBounds -> (env_id_empty(), empty_frames);
-    rest = stack.slice(0, stack.len - 1);
+    empty_st: [(EnvId, [SlotSetId])] = [];
+    (rest, top) = stack.pop() else #empty -> (empty_st, (env_id_empty(), empty_frames));
     cur = top[0];
     frames = top[1];
     last_f = if frames.len > 0 then (frames[frames.len - 1]

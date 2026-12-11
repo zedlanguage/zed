@@ -358,7 +358,7 @@ visit_method_expr(
   } else if mname == "filter" || mname == "where" || mname == "discard" { #discard } else if mname == "fold"
     || mname == "reduce"
     || mname == "scan" { #fold } else { #none };
-  w1 = if !(reg is #none) then work.push(#popRegion) else work;
+  w1 = if reg is not #none then work.push(#popRegion) else work;
   w2 = loop {
     initial i = args.len - 1;
     initial .acc = w1;

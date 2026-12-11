@@ -30,7 +30,7 @@ local cmp_proof_entry(a: ProofSortEntry, b: ProofSortEntry) -> int {
     != b.refuted { if a.refuted then 1 else -1 } else { digest_cmp(a.dig, b.dig) }
 }
 
-/// Iterative merge sort for [ProofSortEntry] (`O(n log n)`).
+/// Flat `$O(n \log n)$` (`RC=1`) merge sort for [ProofSortEntry].
 local sort_proof_entries(xs: [ProofSortEntry]) -> [ProofSortEntry] {
   n = xs.len;
   if n <= 1 { xs } else {
@@ -40,42 +40,31 @@ local sort_proof_entries(xs: [ProofSortEntry]) -> [ProofSortEntry] {
       initial width = 1;
       while width < n;
       next = loop {
-        initial lo = 0;
+        initial start = 0;
+        initial i = 0;
+        initial j = min(width, n);
         initial .out: [ProofSortEntry] = [];
-        while lo < n;
-        mid = min(lo + width, n);
-        hi = min(lo + width * 2, n);
-        merged = loop {
-          initial .i = lo;
-          initial .j = mid;
-          initial .acc = out;
-          while i < mid && j < hi;
+        while out.len < n;
+        mid = min(start + width, n);
+        end = min(start + width * 2, n);
+        take_j = if i >= mid { true } else if j >= end { false } else {
           ei = arr[i] else #outOfBounds -> def_e;
           ej = arr[j] else #outOfBounds -> def_e;
-          if cmp_proof_entry(ei, ej) <= 0 {
-            acc' = acc.push(ei);
-            i' = i + 1;
-          } else {
-            acc' = acc.push(ej);
-            j' = j + 1;
-          };
+          cmp_proof_entry(ei, ej) > 0
         };
-        t1 = loop {
-          initial i = merged.i;
-          initial .acc = merged.acc;
-          while i < mid;
-          acc' = acc.push(arr[i] else #outOfBounds -> def_e);
-          i' = i + 1;
-        }.acc;
-        t2 = loop {
-          initial j = merged.j;
-          initial .acc = t1;
-          while j < hi;
-          acc' = acc.push(arr[j] else #outOfBounds -> def_e);
-          j' = j + 1;
-        }.acc;
-        out' = t2;
-        lo' = hi;
+        out' = out.push(
+          if take_j then (arr[j] else #outOfBounds -> def_e) else (arr[i] else #outOfBounds -> def_e),
+        );
+        ni = if take_j then i else i + 1;
+        nj = if take_j then j + 1 else j;
+        if ni >= mid && nj >= end {
+          start' = end;
+          i' = end;
+          j' = min(end + width, n);
+        } else {
+          i' = ni;
+          j' = nj;
+        };
       }.out;
       arr' = next;
       width' = width * 2;
@@ -202,11 +191,13 @@ local topo_dfs_step(
         }
       }
     } else {
-      st with {
-        color = set_int(st.color, u, 2),
-        order = st.order.push(u),
+      p0 = st.path;
+      st0 = st with { path = [] };
+      st0 with {
+        color = set_int(st0.color, u, 2),
+        order = st0.order.push(u),
         stk = rest,
-        path = match st.path.pop() { #empty -> [], (p, _) -> p },
+        path = match p0.pop() { #empty -> [], (p, _) -> p },
       }
     }
   },
@@ -239,12 +230,14 @@ topo_order_batch(
           err: #none,
         );
         while st.stk.len > 0 && st.err is #none;
-        match st.stk.pop() {
+        stk0 = st.stk;
+        st0 = st with { stk = [] };
+        match stk0.pop() {
           #empty -> {
             break;
           },
           (rest, top) -> {
-            st' = topo_dfs_step(st, top[0], top[1], rest, decls, existing, batch_idx, interner);
+            st' = topo_dfs_step(st0, top[0], top[1], rest, decls, existing, batch_idx, interner);
           },
         };
       }.st;

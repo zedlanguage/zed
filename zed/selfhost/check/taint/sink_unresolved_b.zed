@@ -86,7 +86,7 @@ local materialize_omitted_default_slot(
   def_rf: FnParamRetFlow = FnParamRetFlow(dst_path: [], param_idx: -1, src_path: [], excluded_paths: []);
   rf_hit: FnParamRetFlow | #none = loop k {
     initial .hit: FnParamRetFlow | #none = #none;
-    while k < pflows.len && match hit { #none -> true, _ -> false };
+    while k < pflows.len && hit is #none;
     rf = pflows[k] else #outOfBounds -> def_rf;
     if rf.dst_path.len == 0 && rf.param_idx >= 0 && rf.param_idx < pidx {
       hit' = rf;
@@ -107,7 +107,11 @@ local materialize_omitted_default_slot(
     ),
     rf -> {
       src = sl[rf.param_idx] else #outOfBounds -> def_sl;
-      comb = src.src_path.concat(rf.src_path);
+      comb = loop i {
+        initial .acc = src.src_path;
+        while i < rf.src_path.len;
+        acc' = match rf.src_path[i] { #outOfBounds -> acc, s -> acc.push(s) };
+      }.acc;
       (ax, c_fin) = match src.carried_env {
         #none -> (ar1, carried0),
         sce -> {
@@ -298,7 +302,7 @@ check_callee_param_bounds(
     initial .hit = false;
     while i < pcount && !hit;
     p = meta.params[i] else #outOfBounds -> sentinel_param_taint_info();
-    hit' = match p.declared_taint { #none -> false, _ -> true };
+    hit' = p.declared_taint is not #none;
   }.hit;
   if !has_any { violations } else {
     init = loop i {

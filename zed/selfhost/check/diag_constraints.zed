@@ -136,32 +136,45 @@ local has_def_cand(cands: [ConstraintCand], def_raw: int) -> bool {
   }.hit
 }
 
-/// Sorts [cands] by `(is_declared, name)` using insertion sort over the bounded `<= 64` window.
+/// Sorts [cands] in ascending `(is_declared, name)` order via flat `$O(n \log n)$` (`RC=1`) merge sort.
 local sort_constraint_cands(cands: [ConstraintCand]) -> [ConstraintCand] = if cands.len <= 1 { cands } else {
+  n = cands.len;
   def_c = ConstraintCand(is_declared: true, name: "", def_raw: -1, ty: TypeId(raw: 0));
-  loop i {
-    initial .acc: [ConstraintCand] = [];
-    while i < cands.len;
-    cur = cands[i] else #outOfBounds -> def_c;
-    acc' = insert_cand_sorted(acc, cur);
-  }.acc
+  loop {
+    initial width = 1;
+    initial .cur = cands;
+    while width < n;
+    nxt = loop {
+      initial start = 0;
+      initial i = 0;
+      initial j = if width < n then width else n;
+      initial .out: [ConstraintCand] = [];
+      while out.len < n;
+      mid = if start + width < n then start + width else n;
+      end = if start + width * 2 < n then start + width * 2 else n;
+      take_j = if i >= mid { true } else if j >= end { false } else {
+        a = cur[i] else #outOfBounds -> def_c;
+        b = cur[j] else #outOfBounds -> def_c;
+        a.is_declared && !b.is_declared || a.is_declared == b.is_declared && s5a_str_cmp(a.name, b.name) > 0
+      };
+      out' = out.push(
+        if take_j then (cur[j] else #outOfBounds -> def_c) else (cur[i] else #outOfBounds -> def_c),
+      );
+      ni = if take_j then i else i + 1;
+      nj = if take_j then j + 1 else j;
+      if ni >= mid && nj >= end {
+        start' = end;
+        i' = end;
+        j' = if end + width < n then end + width else n;
+      } else {
+        i' = ni;
+        j' = nj;
+      };
+    }.out;
+    cur' = nxt;
+    width' = width * 2;
+  }.cur
 };
-
-/// Inserts [cur] into sorted [xs] preserving `(is_declared, name)` ascending order.
-local insert_cand_sorted(xs: [ConstraintCand], cur: ConstraintCand) -> [ConstraintCand] {
-  def_c = ConstraintCand(is_declared: true, name: "", def_raw: -1, ty: TypeId(raw: 0));
-  pos = loop i {
-    initial .idx = xs.len;
-    while i < xs.len && idx == xs.len;
-    el = xs[i] else #outOfBounds -> def_c;
-    lt = !cur.is_declared && el.is_declared
-      || cur.is_declared == el.is_declared && s5a_str_cmp(cur.name, el.name) < 0;
-    if lt {
-      idx' = i;
-    };
-  }.idx;
-  xs.slice(0, pos).push(cur).concat(xs.slice(pos, xs.len))
-}
 
 /// Attaches live [env] constraints (deduplicated) to [diag] and appends it onto `env.diags`.
 ///

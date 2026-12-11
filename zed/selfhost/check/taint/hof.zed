@@ -155,7 +155,7 @@ local eval_hof_node_cb(
     v1,
   );
   if cb.is_sanitizer {
-    count_use = match v2 { #none -> false, _ -> true };
+    count_use = v2 is not #none;
     sec = taint_set_join(carried_secret, outer_ret.secret);
     (b3, res) = eval_hof_sanitizer_cb(
       b2,

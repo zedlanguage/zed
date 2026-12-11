@@ -296,6 +296,7 @@ local pop_size(vals: [SizeExpr]) -> ([SizeExpr], SizeExpr) = match vals.pop() {
   pair -> pair,
 };
 
+/// Enters one dimension expression [eid] for tensor [axis] into [st1].
 ///
 /// ## Params
 /// - [axis]: Axis index for diagnostics.
@@ -385,29 +386,37 @@ lower_shape_dim_expr(
     while match acc { #ok(s) -> s.work.len > 0, #err(_) -> false };
     acc' = match acc {
       #err(d) -> #err(d),
-      #ok(st) -> match st.work.pop() {
-        #empty -> #ok(st),
-        pair -> {
-          st1 = st with { work = pair[0] };
-          match pair[1] {
-            #enter(eid) -> enter_shape_dim_expr(axis, eid, ast, interner, st1),
-            #finishUnary(op, sp) -> {
-              (vs1, operand) = pop_size(st1.vals);
-              match eval_dim_unary(axis, op, operand, sp) {
-                #err(d) -> #err(d),
-                #ok(v) -> #ok(st1 with { vals = vs1.push(v) }),
-              }
-            },
-            #finishBinary(op, sp) -> {
-              (vs1, rhs) = pop_size(st1.vals);
-              (vs2, lhs) = pop_size(vs1);
-              match eval_dim_binary(axis, op, lhs, rhs, sp) {
-                #err(d) -> #err(d),
-                #ok(v) -> #ok(st1 with { vals = vs2.push(v) }),
-              }
-            },
-          }
-        },
+      #ok(st) -> {
+        w0 = st.work;
+        st0 = st with { work = [] };
+        match w0.pop() {
+          #empty -> #ok(st0),
+          pair -> {
+            st1 = st0 with { work = pair[0] };
+            match pair[1] {
+              #enter(eid) -> enter_shape_dim_expr(axis, eid, ast, interner, st1),
+              #finishUnary(op, sp) -> {
+                vs0 = st1.vals;
+                st2 = st1 with { vals = [] };
+                (vs1, operand) = pop_size(vs0);
+                match eval_dim_unary(axis, op, operand, sp) {
+                  #err(d) -> #err(d),
+                  #ok(v) -> #ok(st2 with { vals = vs1.push(v) }),
+                }
+              },
+              #finishBinary(op, sp) -> {
+                vs0 = st1.vals;
+                st2 = st1 with { vals = [] };
+                (vs1, rhs) = pop_size(vs0);
+                (vs2, lhs) = pop_size(vs1);
+                match eval_dim_binary(axis, op, lhs, rhs, sp) {
+                  #err(d) -> #err(d),
+                  #ok(v) -> #ok(st2 with { vals = vs2.push(v) }),
+                }
+              },
+            }
+          },
+        }
       },
     };
   }.acc;

@@ -214,11 +214,14 @@ fn hash_expr_compound(
             else_branch,
         } => {
             h.write_tag(0x3A);
+            h.write_bool(else_branch.is_some());
             work.extend(else_branch.map(HashFrame::Expr));
             work.extend([HashFrame::Expr(*then_branch), HashFrame::Expr(*cond)]);
         }
         Expr::Block { stmts, tail } => {
             h.write_tag(0x3B);
+            h.write_u64(stmts.len() as u64);
+            h.write_bool(tail.is_some());
             work.push(HashFrame::PopScope(env.len()));
             work.extend(tail.map(HashFrame::Expr));
             work.extend(stmts.iter().rev().copied().map(HashFrame::Stmt));

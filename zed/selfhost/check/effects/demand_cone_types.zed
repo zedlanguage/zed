@@ -109,8 +109,8 @@ expr_cone_empty() -> ExprCone = ExprCone(
 /// `true` iff completely empty.
 expr_cone_is_empty(c: ExprCone) -> bool {
   c_empty = match c.chain { #empty -> true, _ -> false };
-  pw_none = match c.par_write { #none -> true, _ -> false };
-  pr_none = match c.par_order_dep_read { #none -> true, _ -> false };
+  pw_none = c.par_write is #none;
+  pr_none = c.par_order_dep_read is #none;
   c_empty && pw_none && pr_none && c.dk_span.len == 0
 }
 
@@ -313,4 +313,76 @@ struct RegionChecker {
   state: RegionState,
   exposed_binds: [(ExprId, ExprCone)],
   block_stmt_effects: [(ExprId, ExprCone)],
+}
+
+/// Pops the top [count] expression cones from [xs] in-place (`RC=1`), returning `(rest, popped_in_order)`.
+split_cones_tail(xs: [ExprCone], count: int) -> ([ExprCone], [ExprCone]) {
+  if count <= 0 { (xs, []) } else if count >= xs.len { ([], xs) } else {
+    popped = loop {
+      initial .s = xs;
+      initial .rev: [ExprCone] = [];
+      while rev.len < count && s.len > 0;
+      match s.pop() {
+        #empty -> {
+          break;
+        },
+        (s1, c) -> {
+          s' = s1;
+          rev' = rev.push(c);
+        },
+      };
+    };
+    tail = loop {
+      initial .r = popped.rev;
+      initial .out: [ExprCone] = [];
+      while r.len > 0;
+      match r.pop() {
+        #empty -> {
+          break;
+        },
+        (r1, c) -> {
+          r' = r1;
+          out' = out.push(c);
+        },
+      };
+    }.out;
+    (popped.s, tail)
+  }
+}
+
+/// Pops `(ExprId, ExprCone)` entries from index [start] onward in-place (`RC=1`), returning
+/// `(rest, popped_in_order)`.
+split_cone_pairs_from(xs: [(ExprId, ExprCone)], start: int) -> ([(ExprId, ExprCone)], [(ExprId, ExprCone)]) {
+  s_clamped = if start < 0 then 0 else if start > xs.len then xs.len else start;
+  if s_clamped >= xs.len { (xs, []) } else if s_clamped == 0 { ([], xs) } else {
+    popped = loop {
+      initial .s = xs;
+      initial .rev: [(ExprId, ExprCone)] = [];
+      while s.len > s_clamped;
+      match s.pop() {
+        #empty -> {
+          break;
+        },
+        (s1, p) -> {
+          s' = s1;
+          rev' = rev.push(p);
+        },
+      };
+    };
+    tail = loop {
+      initial .r = popped.rev;
+      initial .out: [(ExprId, ExprCone)] = [];
+      while r.len > 0;
+      match r.pop() {
+        #empty -> {
+          break;
+        },
+        (r1, p) -> {
+          r' = r1;
+          out' = out.push(p);
+        },
+      };
+    }.out;
+    (popped.s, tail)
+  }
 }

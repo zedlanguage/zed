@@ -360,7 +360,7 @@ compose_effect_sequence(ops: [EffectOpNode]) -> IdempotentWriteSummary {
     initial read_ports: Set(int) = Set();
     initial .all_verified = true;
     initial .early: IdempotentWriteSummary | #none = #none;
-    while idx < ops.len && match early { #none -> true, _ -> false };
+    while idx < ops.len && early is #none;
     op = ops[idx] else #outOfBounds -> effect_op_read("", 0, true, span_synthetic());
     rp1 = if op.is_read && !op.is_order_independent_read { read_ports.insert(op.port_id) } else {
       read_ports

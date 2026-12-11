@@ -188,13 +188,23 @@ eval_expr_polarity(ast: AstArena, it: StringInterner, ctx: PolarityCtx, root: Ex
         },
         #call(cs_opt, n) -> {
           stk' = rest;
-          start = if vs.len >= n then vs.len - n else 0;
-          args_p = vs.slice(start, vs.len);
-          joined = loop i {
+          popped = loop {
+            initial .s = vs;
             initial .p: Polarity = #invariant;
-            while i < args_p.len;
-            p' = polarity_join(p, args_p[i] else #outOfBounds -> #unknown);
-          }.p;
+            initial rem = n;
+            while rem > 0 && s.len > 0;
+            match s.pop() {
+              #empty -> {
+                break;
+              },
+              (s1, ap) -> {
+                s' = s1;
+                p' = polarity_join(p, ap);
+                rem' = rem - 1;
+              },
+            };
+          };
+          joined = popped.p;
           out_p: Polarity = match cs_opt {
             #none -> #unknown,
             cs -> {
@@ -204,7 +214,7 @@ eval_expr_polarity(ast: AstArena, it: StringInterner, ctx: PolarityCtx, root: Ex
               } else if joined is #invariant { #invariant } else { #unknown }
             },
           };
-          vs' = vs.slice(0, start).push(out_p);
+          vs' = popped.s.push(out_p);
         },
       },
     };

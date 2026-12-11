@@ -37,7 +37,7 @@ failure_extract_payload_for_tag(arena: TypeArena, ty: TypeId, target: SymId) -> 
         };
       },
       #union(items) -> {
-        stk' = srest.concat(items);
+        stk' = push_fp_tids(srest, items);
       },
       #diff(lhs, _) -> {
         stk' = srest.push(lhs);
@@ -137,3 +137,10 @@ local step_bind_pat(
   ),
   _ -> (env, srest),
 };
+
+/// Appends all type handles in [items] onto [dst] in-place (`RC=1`).
+local push_fp_tids(dst: [TypeId], items: [TypeId]) -> [TypeId] = loop i {
+  initial .acc = dst;
+  while i < items.len;
+  acc' = match items[i] { #outOfBounds -> acc, v -> acc.push(v) };
+}.acc;

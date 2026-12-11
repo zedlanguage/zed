@@ -45,7 +45,7 @@ struct AllBodyItems { exprs: [ExprId], stmts: [StmtId] }
 /// ## Returns
 /// `true` iff single-segment primed loop push.
 is_primed_loop_push(target: PushTarget, interner: StringInterner) -> bool {
-  no_port = match target.port { #none -> true, _ -> false };
+  no_port = target.port is #none;
   if !no_port || target.path.len != 1 { false } else {
     sym = target.path[0] else #outOfBounds -> SymId(raw: -1);
     match interner_resolve(interner, sym) { #none -> false, name -> str_ends_with(name, "'") }
@@ -103,10 +103,17 @@ local push_control_and_call_children(expr: Expr, out: [ExprId]) -> [ExprId] = ma
     o2 = match ef.guard { #none -> o1, gd -> o1.push(gd) };
     o2.push(ef.body)
   },
-  #remap(r) -> out.concat(remap_child_exprs(r)),
+  #remap(r) -> push_ew_exprs(out, remap_child_exprs(r)),
   #hole -> out,
   _ -> out,
 };
+
+/// Appends all expression handles in [items] onto [dst] in-place (`RC=1`).
+local push_ew_exprs(dst: [ExprId], items: [ExprId]) -> [ExprId] = loop i {
+  initial .acc = dst;
+  while i < items.len;
+  acc' = match items[i] { #outOfBounds -> acc, e -> acc.push(e) };
+}.acc;
 
 /// Appends all direct non-block child expression handles of [expr] onto [out].
 ///

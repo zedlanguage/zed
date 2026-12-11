@@ -240,7 +240,7 @@ local build_type_dep_graph(ast: AstArena, nodes: [TypeDeclNode]) -> ([(NodeId, N
                   else #outOfBounds -> #none) else #none,
                 _ -> #none,
               };
-              if !(sym_opt is #none) {
+              if sym_opt is not #none {
                 tgt = name_to_idx.get(sym_opt.raw);
                 if !(tgt is #notFound) {
                   e2' = e2.push((NodeId(raw: i), NodeId(raw: tgt)));

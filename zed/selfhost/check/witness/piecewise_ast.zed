@@ -33,7 +33,7 @@ local expr_as_key_coord(ctx: WitnessContext, eid: ExprId, locals: Map(int, KeyEx
       rdef = resolved_expr_def(ctx.resolved, eid);
       loop i {
         initial .hit: int | #none = #none;
-        while i < ctx.key_params.len && match hit { #none -> true, _ -> false };
+        while i < ctx.key_params.len && hit is #none;
         (ksym, kdef, _) = ctx.key_params[i] else #outOfBounds -> (SymId(raw: 0), #none, ctx.arena.never);
         same = match rdef {
           #none -> sym.raw == ksym.raw,

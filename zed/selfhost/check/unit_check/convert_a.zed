@@ -152,7 +152,7 @@ local check_rescale_into_unitless(
         ++ src_diag
         ++ "`",
     );
-    has_kind = match src_g.unit.kind { #none -> false, _ -> true };
+    has_kind = src_g.unit.kind is not #none;
     d1 = if has_kind && src_g.unit.vec.entries.len == 0 {
       diag_with_repair(
         d0,

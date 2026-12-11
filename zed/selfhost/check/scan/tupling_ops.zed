@@ -160,7 +160,7 @@ slot_ref_of_expr(
       #field(f) -> if is_acc_ref(inputs, f.receiver, acc) {
         loop i {
           initial .hit: int | #none = #none;
-          while i < slots.len && match hit { #none -> true, _ -> false };
+          while i < slots.len && hit is #none;
           match slots[i] {
             #outOfBounds -> {
               hit' = #none;

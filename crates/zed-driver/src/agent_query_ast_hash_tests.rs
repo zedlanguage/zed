@@ -390,3 +390,78 @@ fn alpha_hash_all_stmt_and_expr_variants_covered() {
     let h_parsed = alpha_hash_ast_decl_iter(&parsed.arena, parsed.top_decls[2], &p_interner);
     assert_ne!(h1, h_parsed);
 }
+
+#[test]
+fn alpha_hash_distinguishes_if_else_and_block_tail_arity() {
+    let mut interner = Interner::new();
+    let sp = Span::synthetic();
+    let f_sym = interner.intern("f");
+    let mut arena = AstArena::new();
+    let c = arena.alloc_expr(Expr::Bool(true), sp);
+    let a = arena.alloc_expr(Expr::Int(interner.intern("1")), sp);
+    let b = arena.alloc_expr(Expr::Int(interner.intern("2")), sp);
+
+    // Block { stmts: [Expr(If(c, a, None))], tail: Some(b) }
+    let if_no_else = arena.alloc_expr(
+        Expr::If {
+            cond: c,
+            then_branch: a,
+            else_branch: None,
+        },
+        sp,
+    );
+    let stmt_no_else = arena.alloc_stmt(Stmt::Expr(if_no_else), sp);
+    let blk_tail = arena.alloc_expr(
+        Expr::Block {
+            stmts: vec![stmt_no_else],
+            tail: Some(b),
+        },
+        sp,
+    );
+
+    // Block { stmts: [Expr(If(c, a, Some(b)))], tail: None }
+    let if_with_else = arena.alloc_expr(
+        Expr::If {
+            cond: c,
+            then_branch: a,
+            else_branch: Some(b),
+        },
+        sp,
+    );
+    let stmt_with_else = arena.alloc_stmt(Stmt::Expr(if_with_else), sp);
+    let blk_no_tail = arena.alloc_expr(
+        Expr::Block {
+            stmts: vec![stmt_with_else],
+            tail: None,
+        },
+        sp,
+    );
+
+    let d1 = arena.alloc_decl(
+        Decl::Function {
+            local: false,
+            name: f_sym,
+            params: Vec::new(),
+            ret_ty: None,
+            body: blk_tail,
+            tests: Vec::new(),
+        },
+        sp,
+    );
+    let d2 = arena.alloc_decl(
+        Decl::Function {
+            local: false,
+            name: f_sym,
+            params: Vec::new(),
+            ret_ty: None,
+            body: blk_no_tail,
+            tests: Vec::new(),
+        },
+        sp,
+    );
+    assert_ne!(
+        alpha_hash_ast_decl_iter(&arena, d1, &interner),
+        alpha_hash_ast_decl_iter(&arena, d2, &interner),
+        "If without else + Block tail must not collide with If with else + Block without tail"
+    );
+}

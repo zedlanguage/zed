@@ -244,7 +244,7 @@ try_eval_transparent_cmp(
     };
     match mod_res {
       #err(d) -> #err(d),
-      #ok(mp) -> if !(mp[1] is #none) { #ok(mp) } else {
+      #ok(mp) -> if mp[1] is not #none { #ok(mp) } else {
         a1 = mp[0];
         len_match: (WhereBinOp, int) | #none = match lhs {
           #len(in1) -> if is_binder_var(in1, ctx.binder) {

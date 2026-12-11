@@ -86,7 +86,7 @@ check_scc_fuel_consistency(it: StringInterner, members: [SccMemberData]) -> (boo
       #outOfBounds -> {
         break;
       },
-      m -> if !(m.annots.fuel is #none) && !(m.annots.fuel_exhaust_atom is #none) {
+      m -> if m.annots.fuel is not #none && m.annots.fuel_exhaust_atom is not #none {
         found' = m;
       },
     };

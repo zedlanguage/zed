@@ -167,7 +167,13 @@ local verify_member_layers(
       },
     };
   };
-  final_atoms = if st.any_pure then st.all_at.concat(st.ret_at) else st.all_at;
+  final_atoms = if st.any_pure {
+    loop i {
+      initial .acc = st.all_at;
+      while i < st.ret_at.len;
+      acc' = match st.ret_at[i] { #outOfBounds -> acc, a -> acc.push(a) };
+    }.acc
+  } else { st.all_at };
   if st.ok then (st.e, st.algs, final_atoms, st.any_fail) else (st.e, #none, final_atoms, st.any_fail)
 }
 

@@ -132,7 +132,6 @@ fn topo_order_structs(
                 collect_value_struct_deps(ast, *ty, interner, &idx_of, &mut deps);
             }
         }
-        deps.remove(&idx);
         in_deg[idx] = deps.len();
         for d in deps {
             dependents[d].push(idx);
@@ -466,3 +465,7 @@ pub(super) fn extract_bool_named(
     }
     None
 }
+
+#[cfg(test)]
+#[path = "c_spec_types_tests.rs"]
+mod tests;

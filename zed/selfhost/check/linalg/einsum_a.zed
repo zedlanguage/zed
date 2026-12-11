@@ -51,7 +51,7 @@ struct EinsumSpec { input_labels: [[int]], output_labels: [int] }
 ///
 /// ## Returns
 /// `true` for ASCII alphabetic bytes.
-local is_ascii_alpha(b: int) -> bool = b >= 65 && b <= 90 || b >= 97 && b <= 122;
+local is_ascii_alpha(b: int) -> bool = b is int[65..=90, 97..=122];
 
 /// Finds the first occurrence of `"->"` in [s], or `-1` when absent.
 ///
@@ -278,17 +278,20 @@ local collect_one_einsum_axes(st: EinsumState, op: TensorType, labels: [int], sp
         match ax_res {
           #err(d) -> #err(d),
           #ok(ar) -> {
+            lu0 = ist.label_units;
+            ist0 = ist with { label_units = Map() };
             next_lu = match cur_m {
-              #none -> ist.label_units,
+              #none -> lu0,
               m -> {
-                prev_ms: [LevelUnitMap] = ist.label_units.get(lbl) else #notFound -> [];
-                ist.label_units.set(lbl, prev_ms.push(m))
+                ev: [LevelUnitMap] = [];
+                prev_ms: [LevelUnitMap] = lu0.get(lbl) else #notFound -> ev;
+                lu0.set(lbl, ev).set(lbl, prev_ms.push(m))
               },
             };
             #ok(
-              ist with {
+              ist0 with {
                 unifier = ar[0],
-                label_axis = ist.label_axis.set(lbl, ar[1]),
+                label_axis = ist0.label_axis.set(lbl, ar[1]),
                 label_units = next_lu,
                 seen_labels = ar[2],
               },

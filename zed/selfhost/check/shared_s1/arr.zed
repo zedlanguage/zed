@@ -147,31 +147,7 @@ s1_push_unique_str(xs: [Utf8String], target: Utf8String) -> [Utf8String] = if s1
   xs
 } else { xs.push(target) };
 
-/// Merges two ascending integer slices `[lo..mid]` and `[mid..hi]` during bottom-up merge sort.
-///
-/// ## Params
-/// - [src]: Source array.
-/// - [lo]: Start index.
-/// - [mid]: Middle split index.
-/// - [hi]: Exclusive end index.
-///
-/// ## Returns
-/// Merged sorted slice of length `hi - lo`.
-local merge_int_runs(src: [int], lo: int, mid: int, hi: int) -> [int] = loop {
-  initial i = lo;
-  initial j = mid;
-  initial .out: [int] = [];
-  while i < mid || j < hi;
-  if i < mid && (j >= hi || (src[i] else #outOfBounds -> 0) <= (src[j] else #outOfBounds -> 0)) {
-    out' = out.push(src[i] else #outOfBounds -> 0);
-    i' = i + 1;
-  } else {
-    out' = out.push(src[j] else #outOfBounds -> 0);
-    j' = j + 1;
-  };
-}.out;
-
-/// Sorts an integer array in ascending order using iterative $O(n \log n)$ bottom-up merge sort.
+/// Sorts an integer array in ascending order using flat `$O(n \log n)$` (`RC=1`) bottom-up merge sort.
 ///
 /// ## Params
 /// - [xs]: Input integer array.
@@ -185,15 +161,28 @@ s1_sort_ints(xs: [int]) -> [int] = if xs.len <= 1 { xs } else {
     initial .cur = xs;
     while width < n;
     next_arr = loop {
-      initial lo = 0;
-      initial .acc: [int] = [];
-      while lo < n;
-      mid = min(lo + width, n);
-      hi = min(lo + width * 2, n);
-      run = merge_int_runs(cur, lo, mid, hi);
-      acc' = acc.concat(run);
-      lo' = hi;
-    }.acc;
+      initial start = 0;
+      initial i = 0;
+      initial j = min(width, n);
+      initial .out: [int] = [];
+      while out.len < n;
+      mid = min(start + width, n);
+      end = min(start + width * 2, n);
+      take_j = if i >= mid { true } else if j >= end { false } else {
+        (cur[i] else #outOfBounds -> 0) > (cur[j] else #outOfBounds -> 0)
+      };
+      out' = out.push(if take_j then (cur[j] else #outOfBounds -> 0) else (cur[i] else #outOfBounds -> 0));
+      ni = if take_j then i else i + 1;
+      nj = if take_j then j + 1 else j;
+      if ni >= mid && nj >= end {
+        start' = end;
+        i' = end;
+        j' = min(end + width, n);
+      } else {
+        i' = ni;
+        j' = nj;
+      };
+    }.out;
     cur' = next_arr;
     width' = width * 2;
   }.cur
@@ -219,38 +208,7 @@ s1_sort_dedup_ints(xs: [int]) -> [int] {
   }.out
 }
 
-/// Merges two ascending string slices `[lo..mid]` and `[mid..hi]` during bottom-up merge sort.
-///
-/// ## Params
-/// - [src]: Source string array.
-/// - [lo]: Start index.
-/// - [mid]: Middle split index.
-/// - [hi]: Exclusive end index.
-///
-/// ## Returns
-/// Merged sorted string slice of length `hi - lo`.
-local merge_str_runs(src: [Utf8String], lo: int, mid: int, hi: int) -> [Utf8String] = loop {
-  initial i = lo;
-  initial j = mid;
-  initial .out: [Utf8String] = [];
-  while i < mid || j < hi;
-  take_left = if i < mid {
-    if j >= hi { true } else {
-      a = src[i] else #outOfBounds -> "";
-      b = src[j] else #outOfBounds -> "";
-      s1_str_cmp(a, b) <= 0
-    }
-  } else { false };
-  if take_left {
-    out' = out.push(src[i] else #outOfBounds -> "");
-    i' = i + 1;
-  } else {
-    out' = out.push(src[j] else #outOfBounds -> "");
-    j' = j + 1;
-  };
-}.out;
-
-/// Sorts a string array lexicographically in $O(n \log n)$ time.
+/// Sorts a string array lexicographically in flat `$O(n \log n)$` (`RC=1`) bottom-up merge sort.
 ///
 /// ## Params
 /// - [xs]: Input string array.
@@ -264,15 +222,30 @@ s1_sort_strs(xs: [Utf8String]) -> [Utf8String] = if xs.len <= 1 { xs } else {
     initial .cur = xs;
     while width < n;
     next_arr = loop {
-      initial lo = 0;
-      initial .acc: [Utf8String] = [];
-      while lo < n;
-      mid = min(lo + width, n);
-      hi = min(lo + width * 2, n);
-      run = merge_str_runs(cur, lo, mid, hi);
-      acc' = acc.concat(run);
-      lo' = hi;
-    }.acc;
+      initial start = 0;
+      initial i = 0;
+      initial j = min(width, n);
+      initial .out: [Utf8String] = [];
+      while out.len < n;
+      mid = min(start + width, n);
+      end = min(start + width * 2, n);
+      take_j = if i >= mid { true } else if j >= end { false } else {
+        a = cur[i] else #outOfBounds -> "";
+        b = cur[j] else #outOfBounds -> "";
+        s1_str_cmp(a, b) > 0
+      };
+      out' = out.push(if take_j then (cur[j] else #outOfBounds -> "") else (cur[i] else #outOfBounds -> ""));
+      ni = if take_j then i else i + 1;
+      nj = if take_j then j + 1 else j;
+      if ni >= mid && nj >= end {
+        start' = end;
+        i' = end;
+        j' = min(end + width, n);
+      } else {
+        i' = ni;
+        j' = nj;
+      };
+    }.out;
     cur' = next_arr;
     width' = width * 2;
   }.cur

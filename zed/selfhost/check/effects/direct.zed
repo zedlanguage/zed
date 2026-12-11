@@ -247,7 +247,7 @@ local is_external_root_receiver(gb: GraphBuild, receiver: ExprId) -> bool {
   st = loop {
     initial cur = receiver;
     initial .out: bool | #none = #none;
-    while match out { #none -> true, _ -> false };
+    while out is #none;
     def_chk: bool | #none = match rv_expr_resolution(gb.resolved, cur) {
       #resSingle(def_id) -> if gb.port_struct_defs.contains(def_id.raw) {
         true

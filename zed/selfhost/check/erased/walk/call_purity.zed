@@ -351,8 +351,8 @@ map_iife_arg_slots(params: [Param], args: [CallArg]) -> ([int | #none], [int | #
             while j < params.len && hit < 0;
             hit' = match params[j] { #outOfBounds -> -1, p -> if p.name.raw == lbl.raw then j else -1 };
           }.hit;
-          if pi >= 0 && match p2a[pi] else #outOfBounds -> #none { #none -> true, _ -> false } {
-            (p2a.set(pi, ai) else #outOfBounds -> p2a, a2p.set(ai, pi) else #outOfBounds -> a2p)
+          if pi >= 0 && pi < p2a.len && ai < a2p.len && (p2a[pi] else #outOfBounds -> #none) is #none {
+            (p2a.set(pi, ai) else #outOfBounds -> [], a2p.set(ai, pi) else #outOfBounds -> [])
           } else { (p2a, a2p) }
         },
       },
@@ -365,16 +365,16 @@ map_iife_arg_slots(params: [Param], args: [CallArg]) -> ([int | #none], [int | #
     initial .a2p = named.a2p;
     initial next_p = 0;
     while ai < args.len;
-    is_lbl = match args[ai] { #outOfBounds -> true, a -> !(a.label is #none) };
+    is_lbl = match args[ai] { #outOfBounds -> true, a -> a.label is not #none };
     if !is_lbl {
       np = loop {
         initial .k = next_p;
-        while k < params.len && match p2a[k] else #outOfBounds -> #none { #none -> false, _ -> true };
+        while k < params.len && (p2a[k] else #outOfBounds -> #none) is not #none;
         k' = k + 1;
       }.k;
-      if np < params.len {
-        p2a' = p2a.set(np, ai) else #outOfBounds -> p2a;
-        a2p' = a2p.set(ai, np) else #outOfBounds -> a2p;
+      if np < params.len && np < p2a.len && ai < a2p.len {
+        p2a' = p2a.set(np, ai) else #outOfBounds -> [];
+        a2p' = a2p.set(ai, np) else #outOfBounds -> [];
         next_p' = np + 1;
       } else {
         next_p' = np;

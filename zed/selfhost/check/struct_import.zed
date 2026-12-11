@@ -79,7 +79,7 @@ local flatten_one_entry(
     match f {
       #import(_) -> {
         slot_opt = ent.import_slots[i] else #outOfBounds -> #none;
-        has_tgt = match slot_opt { #none -> false, _ -> true };
+        has_tgt = slot_opt is not #none;
         if has_tgt {
           tgt = match slot_opt { #none -> -1, d -> d };
           dep_fs: [FlattenedStructField] = match tbl.flat_spans.get(tgt) {
@@ -171,9 +171,12 @@ local precompute_acyclic(tbl: UnitStructTable) -> UnitStructTable {
             local_m' = local_m.set(did, fs);
           } else {
             off = ct.flat_pool.len;
-            ct' = ct with {
-              flat_pool = ct.flat_pool.concat(fs),
-              flat_spans = ct.flat_spans.set(did, (off, fs.len)),
+            fp0 = ct.flat_pool;
+            fs0 = ct.flat_spans;
+            ct0 = ct with { flat_pool = [], flat_spans = Map() };
+            ct' = ct0 with {
+              flat_pool = push_flat_fields(fp0, fs),
+              flat_spans = fs0.set(did, (off, fs.len)),
             };
           };
         };
@@ -183,6 +186,16 @@ local precompute_acyclic(tbl: UnitStructTable) -> UnitStructTable {
   }.t
 }
 
+/// Appends all flattened fields in [items] onto [dst] in-place (`RC=1`).
+local push_flat_fields(
+  dst: [FlattenedStructField],
+  items: [FlattenedStructField],
+) -> [FlattenedStructField] = loop i {
+  initial .acc = dst;
+  while i < items.len;
+  acc' = match items[i] { #outOfBounds -> acc, f -> acc.push(f) };
+}.acc;
+
 /// Seeds top-level `Decl::Struct` entries into `(top_by_name, scope)`.
 local seed_top_structs(ast: AstArena, top_decls: [DeclId]) -> (Map(int, DeclId), ScopedStructMap) {
   st = loop i {
@@ -191,8 +204,8 @@ local seed_top_structs(ast: AstArena, top_decls: [DeclId]) -> (Map(int, DeclId),
     while i < top_decls.len;
     raw_id = top_decls[i] else #outOfBounds -> -1;
     hit = peel_struct_decl_name(ast, raw_id);
-    if match hit { #none -> false, _ -> true } {
-      (nm, inner_id) = match hit { #none -> (SymId(raw: 0), -1), p -> p };
+    if hit is not #none {
+      (nm, inner_id) = hit;
       top' = top.set(nm.raw, inner_id);
       sc' = scoped_struct_map_bind(sc, nm, inner_id);
     };

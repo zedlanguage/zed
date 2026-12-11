@@ -20,7 +20,14 @@ import check.effects.demand_cone_state.{
   rs_merge_dk_spans,
 };
 
-import check.effects.demand_cone_types.{ExprCone, FinishParBoolStep, ParHit, RegionChecker, expr_cone_empty};
+import check.effects.demand_cone_types.{
+  ExprCone,
+  FinishParBoolStep,
+  ParHit,
+  RegionChecker,
+  expr_cone_empty,
+  split_cones_tail,
+};
 
 import check.effects.par_bool_diag.{emit_par_bool_effect_error};
 
@@ -47,8 +54,8 @@ local push_unforced_local(
   match rc.state.locals[lidx] {
     #outOfBounds -> (rc, stack),
     loc -> {
-      no_w = match loc.cone.par_write { #none -> true, _ -> false };
-      no_r = match loc.cone.par_order_dep_read { #none -> true, _ -> false };
+      no_w = loc.cone.par_write is #none;
+      no_r = loc.cone.par_order_dep_read is #none;
       if no_w && no_r { (rc, stack) } else if (rc.state.visit_stamp[lidx] else #outOfBounds -> 0)
         != forced_stamp {
         vs = set_int(rc.state.visit_stamp, lidx, forced_stamp);
@@ -72,7 +79,7 @@ local check_unforced_direct_hit(
     if spec.writes_external {
       (st1, site) = rs_alloc_site(rc.state, sp, #write, label, #empty);
       (rc with { state = st1 }, ParHit(site:, via_local:), read_hit)
-    } else if spec.reads_order_dep && match read_hit { #none -> true, _ -> false } {
+    } else if spec.reads_order_dep && read_hit is #none {
       (st1, site) = rs_alloc_site(rc.state, sp, #orderDepRead, label, #empty);
       (rc with { state = st1 }, #none, ParHit(site:, via_local:))
     } else { (rc, #none, read_hit) }
@@ -107,7 +114,7 @@ local scan_unforced_block_stmts(
     initial .c = rc;
     initial .sk = sk0;
     initial .hit: ParHit | #none = #none;
-    while i < stmts.len && match hit { #none -> true, _ -> false };
+    while i < stmts.len && hit is #none;
     sid = stmts[i] else #outOfBounds -> 0;
     (c', sk', hit') = match arena_stmt(c.ast, sid) {
       #none -> (c, sk, hit),
@@ -203,7 +210,7 @@ local find_unforced_par_hit(rc: RegionChecker, root: ExprId, forced_stamp: int) 
     initial stack: [(ExprId, int | #none)] = [(root, #none)];
     initial .write_hit: ParHit | #none = #none;
     initial .read_hit: ParHit | #none = #none;
-    while stack.len > 0 && match write_hit { #none -> true, _ -> false };
+    while stack.len > 0 && write_hit is #none;
     (srest, pair) = stack.pop() else #empty -> (ep, (0, #none));
     (eid, via_local) = pair;
     if dead_is_branch_dead(c.effects.dead_branches, eid) {
@@ -233,9 +240,7 @@ rc_finish_par_bool(rc: RegionChecker, data: FinishParBoolStep, vals: [ExprCone])
   [ExprCone],
 ) {
   n = data.live_operands.len;
-  start = if vals.len >= n then vals.len - n else 0;
-  child_cones = vals.slice(start, vals.len);
-  base_vals = vals.slice(0, start);
+  (base_vals, child_cones) = split_cones_tail(vals, n);
   par_span = match arena_expr_span(rc.ast, data.par_eid) { #none -> span_synthetic(), s -> s };
   (rc0, forced_stamp) = if data.forced_targets.len == 0 { (rc, 0) } else {
     (st1, stamp) = rs_mark_forced_cone(rc.state, data.forced_targets);

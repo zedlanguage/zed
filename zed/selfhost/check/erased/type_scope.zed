@@ -48,26 +48,32 @@ scoped_struct_from_top(top: Map(int, DeclId)) -> ScopedStructMap = ScopedStructM
 scoped_struct_push(m: ScopedStructMap) -> ScopedStructMap = m with { marks = m.marks.push(m.undo.len) };
 
 /// Pops a lexical scope frame on [m].
-scoped_struct_pop(m: ScopedStructMap) -> ScopedStructMap = match m.marks.pop() {
-  #empty -> m,
-  (ms, mark) -> {
-    res = loop {
-      initial .u = m.undo;
-      initial .ov = m.overlay;
-      while u.len > mark;
-      match u.pop() {
-        #empty -> {
-          break;
-        },
-        (rest, e) -> {
-          u' = rest;
-          ov' = match e[1] { #none -> ov.remove(e[0]), prev -> ov.set(e[0], prev) };
-        },
+scoped_struct_pop(m: ScopedStructMap) -> ScopedStructMap {
+  ms0 = m.marks;
+  u0 = m.undo;
+  ov0 = m.overlay;
+  m0 = m with { marks = [], undo = [], overlay = Map() };
+  match ms0.pop() {
+    #empty -> m0 with { undo = u0, overlay = ov0 },
+    (ms, mark) -> {
+      res = loop {
+        initial .u = u0;
+        initial .ov = ov0;
+        while u.len > mark;
+        match u.pop() {
+          #empty -> {
+            break;
+          },
+          (rest, e) -> {
+            u' = rest;
+            ov' = match e[1] { #none -> ov.remove(e[0]), prev -> ov.set(e[0], prev) };
+          },
+        };
       };
-    };
-    m with { marks = ms, undo = res.u, overlay = res.ov }
-  },
-};
+      m0 with { marks = ms, undo = res.u, overlay = res.ov }
+    },
+  }
+}
 
 /// Binds struct [name] to [decl_id] in [m].
 scoped_struct_bind(m: ScopedStructMap, name: SymId, decl_id: DeclId) -> ScopedStructMap {
@@ -101,26 +107,32 @@ scoped_ty_from_top(top: Map(int, TypeTarget)) -> ScopedTypeAliasMap = ScopedType
 scoped_ty_push(m: ScopedTypeAliasMap) -> ScopedTypeAliasMap = m with { marks = m.marks.push(m.undo.len) };
 
 /// Pops a scope frame on [m].
-scoped_ty_pop(m: ScopedTypeAliasMap) -> ScopedTypeAliasMap = match m.marks.pop() {
-  #empty -> m,
-  (ms, mark) -> {
-    res = loop {
-      initial .u = m.undo;
-      initial .ov = m.overlay;
-      while u.len > mark;
-      match u.pop() {
-        #empty -> {
-          break;
-        },
-        (rest, e) -> {
-          u' = rest;
-          ov' = match e[1] { #none -> ov.remove(e[0]), prev -> ov.set(e[0], prev) };
-        },
+scoped_ty_pop(m: ScopedTypeAliasMap) -> ScopedTypeAliasMap {
+  ms0 = m.marks;
+  u0 = m.undo;
+  ov0 = m.overlay;
+  m0 = m with { marks = [], undo = [], overlay = Map() };
+  match ms0.pop() {
+    #empty -> m0 with { undo = u0, overlay = ov0 },
+    (ms, mark) -> {
+      res = loop {
+        initial .u = u0;
+        initial .ov = ov0;
+        while u.len > mark;
+        match u.pop() {
+          #empty -> {
+            break;
+          },
+          (rest, e) -> {
+            u' = rest;
+            ov' = match e[1] { #none -> ov.remove(e[0]), prev -> ov.set(e[0], prev) };
+          },
+        };
       };
-    };
-    m with { marks = ms, undo = res.u, overlay = res.ov }
-  },
-};
+      m0 with { marks = ms, undo = res.u, overlay = res.ov }
+    },
+  }
+}
 
 /// Binds a struct [name] to [decl_id] in [m].
 scoped_ty_bind_struct(m: ScopedTypeAliasMap, name: SymId, decl_id: DeclId) -> ScopedTypeAliasMap {

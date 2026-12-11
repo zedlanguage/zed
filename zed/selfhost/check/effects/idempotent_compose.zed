@@ -101,7 +101,7 @@ local opt_digest_some_eq(a: Digest | #none, b: Digest | #none) -> bool = match a
 
 /// Optional integer equality.
 local opt_int_eq(a: int | #none, b: int | #none) -> bool = match a {
-  #none -> match b { #none -> true, _ -> false },
+  #none -> b is #none,
   va -> match b { #none -> false, vb -> va == vb },
 };
 
@@ -219,13 +219,13 @@ check_multi_write_disjointness(ops: [EffectOpNode], write_indices: [int]) -> Ide
     initial port_state: Map(int, PortWriteState) = Map();
     initial seen_keys = flat_key_tab_new(write_indices.len);
     initial .conflict: IdempotentWriteSummary | #none = #none;
-    while i < write_indices.len && match conflict { #none -> true, _ -> false };
+    while i < write_indices.len && conflict is #none;
     wi = write_indices[i] else #outOfBounds -> 0;
     if wi >= 0 && wi < ops.len {
       w = ops[wi] else #outOfBounds -> dflt_op;
       match port_state.get(w.port_id) {
         #notFound -> {
-          dk = w.has_distinct_keys_proof && match w.key_expr_id { #none -> false, _ -> true };
+          dk = w.has_distinct_keys_proof && w.key_expr_id is not #none;
           seen_keys' = match w.key_expr_id {
             #none -> seen_keys,
             k -> if dk {

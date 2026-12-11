@@ -178,7 +178,7 @@ check_both_handler(
       };
       bad = loop i {
         initial .hit: (TypeId, TypeId) | #none = #none;
-        while i < checks.len && match hit { #none -> true, _ -> false };
+        while i < checks.len && hit is #none;
         (act, par) = checks[i] else #outOfBounds -> (env0.arena.never, env0.arena.never);
         if !is_subtype_sound(env0.arena, act, par) {
           hit' = (act, par);

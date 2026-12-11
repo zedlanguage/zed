@@ -54,7 +54,7 @@ local enter_ctrl_expr(
 ) -> LinalgEvalCtx = match expr {
   #block(blk) -> {
     ul = ctx.scope_undo.len;
-    has_t = match blk.tail { #none -> false, _ -> true };
+    has_t = blk.tail is not #none;
     w0 = match blk.tail {
       #none -> ctx.work.push(#finishBlock(has_t, ul)),
       t -> ctx.work.push(#finishBlock(has_t, ul)).push(#enter(t)),
@@ -69,7 +69,7 @@ local enter_ctrl_expr(
     }.c
   },
   #if(ix) -> {
-    has_e = match ix.else_branch { #none -> false, _ -> true };
+    has_e = ix.else_branch is not #none;
     w0 = match ix.else_branch {
       #none -> ctx.work.push(#finishIf(eid, has_e)),
       eb -> ctx.work.push(#finishIf(eid, has_e)).push(#enter(eb)),
@@ -155,7 +155,17 @@ enter_expr(ctx: LinalgEvalCtx, ast: AstArena, ast_it: AstInterner, eid: ExprId) 
     #methodCall(mc) -> {
       cname = match interner_resolve(ast_it, mc.method) { #none -> "", s -> s };
       (rest_e, rest_n) = collect_call_args(mc.args, ast_it);
-      enter_call_args(ctx, eid, cname, [mc.receiver].concat(rest_e), [#none].concat(rest_n), sp)
+      all_e = loop i {
+        initial .acc = [mc.receiver];
+        while i < rest_e.len;
+        acc' = match rest_e[i] { #outOfBounds -> acc, e -> acc.push(e) };
+      }.acc;
+      all_n = loop i {
+        initial .acc: [Utf8String | #none] = [#none];
+        while i < rest_n.len;
+        acc' = match rest_n[i] { #outOfBounds -> acc, n -> acc.push(n) };
+      }.acc;
+      enter_call_args(ctx, eid, cname, all_e, all_n, sp)
     },
     #lambda(l) -> {
       ul = ctx.scope_undo.len;

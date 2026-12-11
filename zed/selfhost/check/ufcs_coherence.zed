@@ -255,8 +255,10 @@ check_unit_overload_coherence(env: TypeEnv, resolved: ResolvedUnit, it: StringIn
         info -> if info.is_top then -1 else info.scope.raw,
       };
       gk = (sc_key, sig.name.raw);
-      cur: [FnSig] = g.get(gk) else #notFound -> [];
-      g' = g.set(gk, cur.push(sig));
+      ev: [FnSig] = [];
+      cur: [FnSig] = g.get(gk) else #notFound -> ev;
+      g0 = g.set(gk, ev);
+      g' = g0.set(gk, cur.push(sig));
     };
   }.g;
   gkeys = grouped.keys();
@@ -403,8 +405,8 @@ try_union_domain_arrow_ret(env: TypeEnv, callee_ty: TypeId, arg0: TypeId) -> (Ty
           },
           _ -> #none,
         };
-        if match arm_opt { #none -> false, _ -> true } {
-          (p0, ret) = match arm_opt { #none -> (env.arena.never, env.arena.never), a -> a };
+        if arm_opt is not #none {
+          (p0, ret) = arm_opt;
           if !env_is_disjoint(env, arg0, p0) {
             doms' = doms.push(p0);
             rets' = rets.push(ret);

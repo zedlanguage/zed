@@ -159,7 +159,7 @@ peel_decl_annots(ast: AstArena, id: DeclId) -> ([Annot], DeclId) {
     while !done;
     match arena_decl(ast, cur) {
       #annotated(a) -> {
-        annots' = annots.concat(a.annots);
+        annots' = push_tw_annots(annots, a.annots);
         cur' = a.decl;
       },
       _ -> {
@@ -248,7 +248,7 @@ unwrap_proof_tail(ast: AstArena, root: ExprId) -> ExprId | #none = loop {
 /// Matching `ExprId` or `#none`.
 find_named_arg(args: [CallArg], interner: StringInterner, label: Utf8String) -> ExprId | #none = loop i {
   initial .found: ExprId | #none = #none;
-  while i < args.len && match found { #none -> true, _ -> false };
+  while i < args.len && found is #none;
   a = args[i] else #outOfBounds -> CallArg(label: #none, value: #none, span: span_synthetic());
   is_hit = match a.label {
     #none -> false,
@@ -333,3 +333,10 @@ extract_sym_or_string_sym(ast: AstArena, eid: ExprId, interner: StringInterner) 
   },
   _ -> #none,
 };
+
+/// Appends all annotations in [items] onto [dst] in-place (`RC=1`).
+local push_tw_annots(dst: [Annot], items: [Annot]) -> [Annot] = loop i {
+  initial .acc = dst;
+  while i < items.len;
+  acc' = match items[i] { #outOfBounds -> acc, a -> acc.push(a) };
+}.acc;

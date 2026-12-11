@@ -8,6 +8,7 @@
 
 pub mod features;
 mod live_ops;
+mod span_lookup;
 pub mod tokens;
 pub mod types;
 pub mod unit_image;
@@ -25,7 +26,9 @@ use crate::live_eval::{
 use crate::live_patch::{LivePatchCap, LivePatchEngine};
 use crate::pipeline::{CompileConfig, CompiledUnit, compile_source_with_mode};
 
-pub use features::{InlayFact, InlayFactKind, LspHoverInfo, LspLocation, SpanFactEntry};
+pub use features::{
+    InlayFact, InlayFactKind, LspHoverInfo, LspLocation, SpanFactEntry, SpanLookupIndex,
+};
 pub use tokens::{SEMANTIC_TOKEN_TYPES, SemanticTokenEntry};
 pub use types::{
     EditCutoffKind, HOST_RT_MANIFEST, LiveFunctionPatchReport, LspEditReport, LspLiveStatus,
@@ -45,7 +48,7 @@ struct WorkspaceUnitSlot {
     version: u64,
     compiled: CompiledUnit,
     decls: Vec<DeclEntry>,
-    span_index: Vec<SpanFactEntry>,
+    span_index: SpanLookupIndex,
     unit_image: Option<PatchableUnitImage>,
     deps: BTreeSet<usize>,
     rev_deps: BTreeSet<usize>,
@@ -57,7 +60,7 @@ type CompiledUnitBundle = (
     CompiledUnit,
     Vec<DeclEntry>,
     String,
-    Vec<SpanFactEntry>,
+    SpanLookupIndex,
     Option<PatchableUnitImage>,
 );
 
@@ -202,7 +205,11 @@ impl LspWorkspaceSession {
         let error_count = compiled.diagnostics.error_count();
         let warning_count = compiled.diagnostics.warning_count();
         let old_iface = self.units[idx].interface_fingerprint.clone();
-        let unit_patch = self.try_hot_patch_slot_image(idx, &new_image);
+        let (unit_patch, replace_image) = match self.try_hot_patch_slot_image(idx, &new_image) {
+            live_ops::SlotImageUpdate::Unchanged => (None, false),
+            live_ops::SlotImageUpdate::Patched(res) => (Some(res), false),
+            live_ops::SlotImageUpdate::ReplaceImage => (None, true),
+        };
 
         self.epoch = self.epoch.saturating_add(1);
         let slot = &mut self.units[idx];
@@ -214,7 +221,7 @@ impl LspWorkspaceSession {
         slot.compiled = compiled;
         slot.decls = decls;
         slot.span_index = span_index;
-        if unit_patch.is_none() {
+        if replace_image {
             slot.unit_image = new_image;
         }
         slot.watch_cache.clear();
@@ -268,7 +275,7 @@ impl LspWorkspaceSession {
         let &idx = self.by_uri.get(uri)?;
         let slot = &self.units[idx];
         let byte_off = features::line_col_to_byte_offset(&slot.source, line, col);
-        let entry = features::lookup_span_at(&slot.span_index, byte_off)?;
+        let entry = slot.span_index.lookup(byte_off)?;
         Some(features::build_hover_info(
             entry,
             &self.live_engine,
@@ -282,7 +289,7 @@ impl LspWorkspaceSession {
         let &idx = self.by_uri.get(uri)?;
         let slot = &self.units[idx];
         let byte_off = features::line_col_to_byte_offset(&slot.source, line, col);
-        let entry = features::lookup_span_at(&slot.span_index, byte_off)?;
+        let entry = slot.span_index.lookup(byte_off)?;
         Some(LspLocation {
             uri: uri.to_owned(),
             line: entry.def_line,
@@ -379,7 +386,8 @@ impl LspWorkspaceSession {
                 )
             });
         let iface = module_interface_fingerprint(&decls);
-        let span_index = features::build_span_index(&compiled, source.len());
+        let span_index =
+            SpanLookupIndex::build(features::build_span_index(&compiled, source.len()));
         let unit_image = compiled.residual().map(|res| {
             let sf = compiled.sources.get(compiled.file_id);
             PatchableUnitImage::from_zir(uri, &res.residual_module, &compiled.interner, sf)

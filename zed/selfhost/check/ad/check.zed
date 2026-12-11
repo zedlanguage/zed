@@ -429,7 +429,7 @@ local check_applied_args(
         } else { #none },
       },
     };
-    if !(sh_err is #none) {
+    if sh_err is not #none {
       bad' = sh_err;
     } else if !ad_arg_compatible(arena, gp, ep) {
       bad' = diag_error(

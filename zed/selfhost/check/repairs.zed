@@ -308,7 +308,7 @@ synthesize_named_ctor_repairs(
       initial .es: [TextEdit] = [];
       while i < arg_spans.len;
       (lbl, sp) = arg_spans[i] else #outOfBounds -> (#none, call_span);
-      if match lbl { #none -> true, _ -> false } {
+      if lbl is #none {
         fname = interner_resolve_or_empty(it, field_names[i] else #outOfBounds -> SymId(raw: 0));
         es' = es.push(TextEdit(span: span_new(sp.file, sp.start, sp.start), replacement: fname ++ ": "));
       };

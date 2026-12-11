@@ -421,7 +421,7 @@ solve_signed_axis_schedule(dims: int, deps: [[int]]) -> [SignedAxisStep] | #none
 /// Picks an unused axis and direction where every remaining dependence has non-negative signed dot product.
 local find_valid_axis_step(dims: int, used: [bool], rem: [[int]]) -> SignedAxisStep | #none = loop ax {
   initial .pick: SignedAxisStep | #none = #none;
-  while ax < dims && match pick { #none -> true, _ -> false };
+  while ax < dims && pick is #none;
   is_used = used[ax] else #outOfBounds -> true;
   if !is_used {
     if axis_dir_valid(rem, ax, 1) {

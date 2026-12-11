@@ -66,8 +66,7 @@ closure_captures_owner(b: TaintBuilder, root: int, owner_nid: int) -> bool = loo
   initial seen: Set(int) = Set();
   initial .found = false;
   while stack.len > 0 && !found;
-  nid = stack[stack.len - 1] else #outOfBounds -> -1;
-  rest = stack.slice(0, stack.len - 1);
+  (rest, nid) = stack.pop() else #empty -> ([], -1);
   if seen.contains(nid) {
     stack' = rest;
   } else {
@@ -89,12 +88,12 @@ closure_captures_owner(b: TaintBuilder, root: int, owner_nid: int) -> bool = loo
       };
     }.h;
     cap = b.node_captured_pmask[nid] else #outOfBounds -> outer_captures_empty();
-    hit_cap = match outer_captures_mask_for_owner(cap, owner_nid) { #none -> false, _ -> true };
+    hit_cap = outer_captures_mask_for_owner(cap, owner_nid) is not #none;
     if hit_oc || hit_cap {
       found' = true;
       stack' = rest;
     } else {
-      s1 = match b.flows.fn_ret_fns.get(nid) { #notFound -> rest, fns -> rest.concat(fns) };
+      s1 = match b.flows.fn_ret_fns.get(nid) { #notFound -> rest, fns -> push_cea_ints(rest, fns) };
       def_ie: PathIntEntry = PathIntEntry(path: [], vals: []);
       s2 = match b.flows.fn_ret_field_fns.get(nid) {
         #notFound -> s1,
@@ -102,7 +101,7 @@ closure_captures_owner(b: TaintBuilder, root: int, owner_nid: int) -> bool = loo
           initial .st = s1;
           while j < ff.entries.len;
           e = ff.entries[j] else #outOfBounds -> def_ie;
-          st' = st.concat(e.vals);
+          st' = push_cea_ints(st, e.vals);
         }.st,
       };
       stack' = s2;
@@ -326,8 +325,8 @@ record_collection_hof_param_cbs(
           while i < la.len;
           pm' = param_mask_union(pm, (la[i] else #outOfBounds -> (param_mask_empty(), []))[0]);
         }.pm;
-        p_infos' = p_infos.concat(la);
-        o_infos' = o_infos.concat(oa);
+        p_infos' = push_cea_pinfos(p_infos, la);
+        o_infos' = push_cea_oinfos(o_infos, oa);
       };
     };
   };
@@ -425,3 +424,31 @@ forward_call_chain_slot(
     }.cur
   },
 };
+
+/// Appends all integers in [items] onto [dst] in-place (`RC=1`).
+local push_cea_ints(dst: [int], items: [int]) -> [int] = loop i {
+  initial .acc = dst;
+  while i < items.len;
+  acc' = match items[i] { #outOfBounds -> acc, v -> acc.push(v) };
+}.acc;
+
+/// Appends all parameter-access pairs in [items] onto [dst] in-place (`RC=1`).
+local push_cea_pinfos(dst: [(ParamMask, [SymId])], items: [(ParamMask, [SymId])]) -> [(
+  ParamMask,
+  [SymId],
+)] = loop i {
+  initial .acc = dst;
+  while i < items.len;
+  acc' = match items[i] { #outOfBounds -> acc, v -> acc.push(v) };
+}.acc;
+
+/// Appends all outer-access triples in [items] onto [dst] in-place (`RC=1`).
+local push_cea_oinfos(dst: [(int, int, [SymId])], items: [(int, int, [SymId])]) -> [(
+  int,
+  int,
+  [SymId],
+)] = loop i {
+  initial .acc = dst;
+  while i < items.len;
+  acc' = match items[i] { #outOfBounds -> acc, v -> acc.push(v) };
+}.acc;

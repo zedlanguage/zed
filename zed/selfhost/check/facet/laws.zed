@@ -160,7 +160,11 @@ local check_reduce_sound(
   e_n: int,
   r_n: int,
 ) -> #ok(ProofGrade) | #err(LawCounterexample) {
-  all_vals = of_spec.values.concat(from_spec.values);
+  all_vals = loop i {
+    initial .acc = of_spec.values;
+    while i < from_spec.values.len;
+    acc' = match from_spec.values[i] { #outOfBounds -> acc, v -> acc.push(v) };
+  }.acc;
   if all_vals.len == 0 {
     #err(
       LawCounterexample(

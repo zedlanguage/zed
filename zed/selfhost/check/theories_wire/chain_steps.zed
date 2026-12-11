@@ -159,7 +159,7 @@ local parse_use_step(
       low = loop i {
         initial .inst: [TheoryExpr] = [];
         initial .err: TheoryError | #none = #none;
-        while i < val_exprs.len && match err { #none -> true, _ -> false };
+        while i < val_exprs.len && err is #none;
         ve = val_exprs[i] else #outOfBounds -> -1;
         match ast_expr_to_theory_expr(ast, ve, zero_arity_ops, interner) {
           #none -> {
@@ -320,7 +320,7 @@ local parse_chain_body(
   cl = loop idx {
     initial .cs: [TheoryExpr] = [];
     initial .err: TheoryError | #none = #none;
-    while idx < claim_exprs.len && match err { #none -> true, _ -> false };
+    while idx < claim_exprs.len && err is #none;
     ce = claim_exprs[idx] else #outOfBounds -> -1;
     match ast_expr_to_theory_expr(ast, ce, zero_arity_ops, interner) {
       #none -> {
@@ -352,7 +352,7 @@ local parse_chain_body(
       sp_res = loop idx {
         initial .steps: [ChainStep] = [];
         initial .err: TheoryError | #none = #none;
-        while idx < step_exprs.len && match err { #none -> true, _ -> false };
+        while idx < step_exprs.len && err is #none;
         se = step_exprs[idx] else #outOfBounds -> -1;
         l: TheoryExpr | #none = if idx < cl.cs.len then (cl.cs[idx]
           else #outOfBounds -> theory_bool_lit(false)) else #none;

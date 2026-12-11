@@ -297,6 +297,13 @@ compose_codec_chain(
   },
 };
 
+/// Appends all integers in [items] onto [dst] in-place (`RC=1`).
+local push_comp_ints(dst: [int], items: [int]) -> [int] = loop i {
+  initial .acc = dst;
+  while i < items.len;
+  acc' = match items[i] { #outOfBounds -> acc, v -> acc.push(v) };
+}.acc;
+
 /// Aggregates class, invertibility, error mask, error union, and layer count across verified [layers].
 local aggregate_codec_chain(
   layers: [CodecSpec],
@@ -323,7 +330,9 @@ local aggregate_codec_chain(
       (ar1, ety1) = union_error_ty(ar, ety, nxt.error_ty);
       ar' = ar1;
       ety' = ety1;
-      extra' = if nxt.extra_error_atoms.len > 0 { extra.concat(nxt.extra_error_atoms) } else { extra };
+      extra' = if nxt.extra_error_atoms.len > 0 { push_comp_ints(extra, nxt.extra_error_atoms) } else {
+        extra
+      };
       last' = nxt;
     };
   };

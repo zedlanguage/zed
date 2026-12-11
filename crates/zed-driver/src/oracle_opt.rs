@@ -122,11 +122,15 @@ pub fn run_r3_opt_differential_oracle(
     )
     .and_then(|(kernel_canonical, exact_wire_tags)| {
         run_jit(&unit, &pre_opt_cfg, None).and_then(|pre_opt_jit| {
-            let before_zir = unit
+            let mut before_zir = unit
                 .residual()
                 .ok_or(DriverError::MissingEntry)?
                 .residual_module
                 .clone();
+            // Match `middle_end::run_middle_end_and_ddg`: R3 28-law + Weld fusion
+            // and `zed-verify` combined certificate replay run on pre-DDG residual ZIR
+            // before post-optimization `ddg_emit` attaches `ddg_ranks`.
+            before_zir.ddg_ranks.clear();
             run_r3_opt_on_zir(
                 tag,
                 &unit,

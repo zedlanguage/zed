@@ -138,7 +138,7 @@ local apply_col_flags(col0: StoreColumnSpec, parts: [Utf8String]) -> #ok(StoreCo
   st = loop i {
     initial .c = col0;
     initial .err: Utf8String | #none = #none;
-    while i < parts.len && match err { #none -> true, _ -> false };
+    while i < parts.len && err is #none;
     if i >= 1 {
       fl = (parts[i] else #outOfBounds -> "").trim;
       match fl {
@@ -179,7 +179,7 @@ local parse_schema_columns(cols_raw: Utf8String, span: Span, it0: StringInterner
     initial .it = it0;
     initial .cols: [StoreColumnSpec] = [];
     initial .err: Utf8String | #none = #none;
-    while i < items.len && match err { #none -> true, _ -> false };
+    while i < items.len && err is #none;
     t = (items[i] else #outOfBounds -> "").trim;
     if t.byte_len > 0 {
       match split_once_byte(t, 61) {
@@ -196,7 +196,7 @@ local parse_schema_columns(cols_raw: Utf8String, span: Span, it0: StringInterner
             #ok(fty) -> {
               (it1, sym_opt) = resolve_sym(it, pr[0].trim, allow_intern);
               it' = it1;
-              if !(sym_opt is #none) {
+              if sym_opt is not #none {
                 base = StoreColumnSpec(
                   name: sym_opt,
                   field_type: fty,
@@ -234,7 +234,7 @@ local parse_schema_uniques(uraw: Utf8String, span: Span, it0: StringInterner, al
     initial .it = it0;
     initial .idxs: [UniqueIndexSpec] = [];
     initial .err: Utf8String | #none = #none;
-    while i < entries.len && match err { #none -> true, _ -> false };
+    while i < entries.len && err is #none;
     et = (entries[i] else #outOfBounds -> "").trim;
     if et.byte_len > 0 {
       if !s5a_str_starts_with(et, "uniq:") {

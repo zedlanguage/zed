@@ -144,6 +144,13 @@ local decl_root_exprs(ast: AstArena, raw_id: DeclId) -> [ExprId] {
   }
 }
 
+/// Appends all expression handles in [items] onto [dst] in-place (`RC=1`).
+local push_ord_exprs(dst: [ExprId], items: [ExprId]) -> [ExprId] = loop i {
+  initial .acc = dst;
+  while i < items.len;
+  acc' = match items[i] { #outOfBounds -> acc, e -> acc.push(e) };
+}.acc;
+
 /// Collects dependency edges `(caller_idx -> callee_idx)` using `O(V + E)` overload hub nodes.
 local collect_decl_deps(
   ast: AstArena,
@@ -159,7 +166,7 @@ local collect_decl_deps(
   all_e = loop i {
     initial .acc: [ExprId] = [];
     while i < roots.len;
-    acc' = acc.concat(collect_expr_preorder(ast, roots[i] else #outOfBounds -> -1));
+    acc' = push_ord_exprs(acc, collect_expr_preorder(ast, roots[i] else #outOfBounds -> -1));
   }.acc;
   res = loop i {
     initial .edges = edges0;

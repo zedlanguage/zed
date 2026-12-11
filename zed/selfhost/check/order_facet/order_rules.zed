@@ -114,13 +114,13 @@ extract_ast_type_order(ast: AstArena, root: TypeId, interner: StringInterner) ->
   res = loop {
     initial stack: [TypeId] = [root];
     initial .found: OrderLevelFacet | #none = #none;
-    while stack.len > 0 && match found { #none -> true, _ -> false };
-    tid = stack[stack.len - 1] else #outOfBounds -> 0;
-    rest = stack.slice(0, stack.len - 1);
+    while stack.len > 0 && found is #none;
+    empty_ts: [TypeId] = [];
+    (rest, tid) = stack.pop() else #empty -> (empty_ts, 0);
     facets = arena_type_facets(ast, tid);
     hit = loop i {
       initial .h: OrderLevelFacet | #none = #none;
-      while i < facets.len && match h { #none -> true, _ -> false };
+      while i < facets.len && h is #none;
       f = facets[i] else #outOfBounds -> TypeFacet(facet: SymId(raw: 0), args: [], span: span_synthetic());
       nm = match interner_resolve(interner, f.facet) { #none -> "", s -> s };
       if nm == "order" {

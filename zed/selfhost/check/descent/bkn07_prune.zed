@@ -269,7 +269,7 @@ bkn_propagate_from_seed(
     pruned -> {
       fixed = loop i {
         initial .cs: [[int]] | #none = pruned;
-        while i < members.len && !(cs is #none);
+        while i < members.len && cs is not #none;
         if active_fns[i] else #outOfBounds -> false {
           cs' = match cs {
             #none -> #none,

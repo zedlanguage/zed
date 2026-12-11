@@ -9,6 +9,7 @@ import check.theories.expr.{
   TheoryIf,
   TheoryLet,
   TheoryUnOp,
+  split_theory_exprs_tail,
   theory_binary,
   theory_binop_tag,
   theory_bool_lit,
@@ -53,11 +54,11 @@ local push_ren_rev(tasks: [RenameTask], xs: [TheoryExpr]) -> [RenameTask] = loop
   i' = i - 1;
 }.acc;
 
-/// Splits the last [len] items off [out].
-local split_ren_tail(out: [TheoryExpr], len: int) -> ([TheoryExpr], [TheoryExpr]) {
-  start = if out.len >= len then out.len - len else 0;
-  (out.slice(0, start), out.slice(start, out.len))
-}
+/// Splits the last [len] items off [out] in-place (`RC=1`).
+local split_ren_tail(out: [TheoryExpr], len: int) -> ([TheoryExpr], [TheoryExpr]) = split_theory_exprs_tail(
+  out,
+  len,
+);
 
 /// Executes one rename task step, returning `(updated_tasks, updated_vals)`.
 local step_rename_task(task: RenameTask, rest: [RenameTask], vals: [TheoryExpr], op_map: Map(int, SymId)) -> (

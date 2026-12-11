@@ -2,6 +2,7 @@
 //! emission and compaction for [`crate::converge`] (`0` `unsafe`).
 
 use zed_ds::Id;
+use zed_hash::FxHashSet;
 use zed_num::Int;
 use zed_span::Span;
 use zed_zir::{
@@ -11,6 +12,7 @@ use zed_zir::{
 
 use crate::laws::compact::compact_module;
 use crate::laws::index::RewriteBatch;
+use crate::laws::purity_cache::for_each_child_region;
 
 use super::analyze::{ArgSlot, ConvergeTarget, FixpointMatch};
 use super::cert::ConvergeError;
@@ -23,11 +25,42 @@ pub(crate) fn apply_convergence_matches(
     matches: &[FixpointMatch],
 ) -> Result<ZirModule, ConvergeError> {
     let mut working = module.clone();
+    let mut replaced_node_spans: FxHashSet<Span> = FxHashSet::default();
+    let mut replaced_fn_spans: Vec<Span> = Vec::with_capacity(matches.len());
     for m in matches {
+        if let Some(func) = working.funcs.get(m.fid) {
+            replaced_fn_spans.push(func.span);
+            collect_region_node_spans(&working, func.body, &mut replaced_node_spans);
+        }
         rewrite_single_func_body(&mut working, m);
+    }
+    if !replaced_fn_spans.is_empty() {
+        let is_stale = |sp: Span| {
+            replaced_node_spans.contains(&sp)
+                || replaced_fn_spans
+                    .iter()
+                    .any(|&fsp| sp.file == fsp.file && sp.start >= fsp.start && sp.end <= fsp.end)
+        };
+        working.theta_plans.retain(|p| !is_stale(p.span));
+        working.frame_plans.retain(|p| !is_stale(p.span));
     }
     let mut batch = RewriteBatch::new(&working, 0);
     compact_module(&mut working, &mut batch).map_err(ConvergeError::Opt)
+}
+
+fn collect_region_node_spans(module: &ZirModule, root: RegionId, out: &mut FxHashSet<Span>) {
+    let mut stack = vec![root];
+    while let Some(rid) = stack.pop() {
+        let Some(reg) = module.regions.get(rid) else {
+            continue;
+        };
+        for &nid in &reg.nodes {
+            if let Some(&sp) = module.node_spans.get(nid.index()) {
+                out.insert(sp);
+            }
+            for_each_child_region(module, nid, |ch| stack.push(ch));
+        }
+    }
 }
 
 fn rewrite_single_func_body(module: &mut ZirModule, m: &FixpointMatch) {

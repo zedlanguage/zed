@@ -59,7 +59,7 @@ local is_bare_atom_or_wild(ast: AstArena, root: PatId) -> bool {
         ok' = false;
       },
       #or(alts) -> {
-        stack' = rest.concat(alts);
+        stack' = push_ms_pids(rest, alts);
       },
       _ -> {
         stack' = rest;
@@ -68,6 +68,20 @@ local is_bare_atom_or_wild(ast: AstArena, root: PatId) -> bool {
     };
   }.ok
 }
+
+/// Appends all pattern handles in [items] onto [dst] in-place (`RC=1`).
+local push_ms_pids(dst: [PatId], items: [PatId]) -> [PatId] = loop i {
+  initial .acc = dst;
+  while i < items.len;
+  acc' = match items[i] { #outOfBounds -> acc, v -> acc.push(v) };
+}.acc;
+
+/// Appends all type handles in [items] onto [dst] in-place (`RC=1`).
+local push_ms_tids(dst: [TypeId], items: [TypeId]) -> [TypeId] = loop i {
+  initial .acc = dst;
+  while i < items.len;
+  acc' = match items[i] { #outOfBounds -> acc, v -> acc.push(v) };
+}.acc;
 
 /// Fast-path soundness check when [tracker] is in a single-carrier scalar fast mode.
 local fast_scalar_pat_is_sound(ast: AstArena, tracker: MatchTracker, arm_pat: PatId) -> bool {
@@ -140,7 +154,7 @@ local has_mismatched_tuple_arity(env: TypeEnv, cur_ty: TypeId, expected_len: int
         };
       },
       #union(ms) -> {
-        stack' = rest.concat(ms);
+        stack' = push_ms_tids(rest, ms);
       },
       _ -> {
         stack' = rest;

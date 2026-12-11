@@ -93,9 +93,7 @@ local push_or_merge_raw(
       );
       next_def = match entry.default_expr {
         #none -> prev.default_expr,
-        d -> if !entry.from_import || match prev.default_expr { #none -> true, _ -> false } { d } else {
-          prev.default_expr
-        },
+        d -> if !entry.from_import || prev.default_expr is #none { d } else { prev.default_expr },
       };
       upd = if !entry.from_import {
         entry with { default_expr = next_def, alias_spans = merged_aliases }
@@ -176,8 +174,8 @@ local collect_single_raw_fields(
       match f {
         #import(imp) -> {
           t_opt = resolve_import_target(env, resolved_opt, decl_id, i, imp.path);
-          if match t_opt { #none -> false, _ -> true } {
-            tdef = match t_opt { #none -> DefId(raw: 0), d -> d };
+          if t_opt is not #none {
+            tdef = t_opt;
             dep_fields: [RawStructField] = match cache.resolved.get(tdef.raw) {
               #notFound -> local_res.get(tdef.raw) else #notFound -> [],
               fs -> fs,

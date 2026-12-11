@@ -56,9 +56,9 @@ local push_ast_ty_children(inputs: CheckInputs, tid: int, work: [int]) -> [int] 
   #range(r) -> work.push(r.base),
   #array(b) -> work.push(b),
   #not(b) -> work.push(b),
-  #tuple(xs) -> work.concat(xs),
-  #and(xs) -> work.concat(xs),
-  #or(xs) -> work.concat(xs),
+  #tuple(xs) -> push_vp_ints(work, xs),
+  #and(xs) -> push_vp_ints(work, xs),
+  #or(xs) -> push_vp_ints(work, xs),
   #record(fs) -> loop i {
     initial .w = work;
     while i < fs.len;
@@ -141,7 +141,7 @@ local check_recursive_apply_uniform(
           lbl -> {
             pos = loop k {
               initial .h: int | #none = #none;
-              while k < tparams.len && match h { #none -> true, _ -> false };
+              while k < tparams.len && h is #none;
               if match tparams[k] { #outOfBounds -> false, tp -> tp.name.raw == lbl.raw } {
                 h' = k;
               };
@@ -235,8 +235,8 @@ local step_value_position_node(
 ) -> (bool, [int]) {
   empty_sub: Map(int, TypeId) = Map();
   match arena_ty(inputs.ast, tid) {
-    #or(xs) -> (true, wrest.concat(xs)),
-    #tuple(xs) -> (true, wrest.concat(xs)),
+    #or(xs) -> (true, push_vp_ints(wrest, xs)),
+    #tuple(xs) -> (true, push_vp_ints(wrest, xs)),
     #record(fs) -> (
       true,
       loop k {
@@ -444,3 +444,10 @@ check_mapped_params_value_positions(
   };
   (st.e, st.ok)
 }
+
+/// Appends all integers in [items] onto [dst] in-place (`RC=1`).
+local push_vp_ints(dst: [int], items: [int]) -> [int] = loop i {
+  initial .acc = dst;
+  while i < items.len;
+  acc' = match items[i] { #outOfBounds -> acc, v -> acc.push(v) };
+}.acc;

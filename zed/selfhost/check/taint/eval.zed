@@ -318,8 +318,7 @@ eval_expr_tree(
     initial .ek = expr_keys;
     initial .vs = violations;
     while stack.len > 0;
-    item = stack[stack.len - 1] else #outOfBounds -> #finish(root);
-    rest = stack.slice(0, stack.len - 1);
+    (rest, item) = stack.pop() else #empty -> ([], #finish(root));
     match item {
       #bindStmt(sid) -> {
         st' = bind_stmt_locals(st, sid, ev);

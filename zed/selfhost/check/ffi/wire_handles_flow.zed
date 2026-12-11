@@ -62,7 +62,7 @@ unwrap_annots(ast: AstArena, did: DeclId) -> ([Annot], DeclId) {
     while !done;
     match arena_decl(ast, cur) {
       #annotated(a) -> {
-        acc' = acc.concat(a.annots);
+        acc' = push_flow_annots(acc, a.annots);
         cur' = a.decl;
       },
       _ -> {
@@ -181,20 +181,27 @@ local push_nested_expr_work(
   _ -> work,
 };
 
-/// Appends one completed op buffer onto the top of [stacks].
+/// Appends all annotations in [items] onto [dst] in-place (`RC=1`).
+local push_flow_annots(dst: [Annot], items: [Annot]) -> [Annot] = loop i {
+  initial .acc = dst;
+  while i < items.len;
+  acc' = match items[i] { #outOfBounds -> acc, a -> acc.push(a) };
+}.acc;
+
+/// Appends one completed op buffer onto the top of [stacks] (`RC=1`).
 local push_top_ops(stacks: [[HandleFlowOp]], next_ops: [HandleFlowOp]) -> [[HandleFlowOp]] = if stacks.len
-  == 0 { stacks } else { stacks.set(stacks.len - 1, next_ops) else #outOfBounds -> stacks };
+  == 0 { stacks } else { stacks.set(stacks.len - 1, next_ops) else #outOfBounds -> [] };
 
 /// Finishes an `#if` branch by popping `else_ops` and `then_ops` and pushing `#branch` to parent buffer.
 local finish_if_flow(stacks: [[HandleFlowOp]], span: Span) -> [[HandleFlowOp]] {
   empty: [HandleFlowOp] = [];
+  empty_st: [[HandleFlowOp]] = [];
   if stacks.len < 3 { stacks } else {
-    else_ops = stacks[stacks.len - 1] else #outOfBounds -> empty;
-    then_ops = stacks[stacks.len - 2] else #outOfBounds -> empty;
-    trimmed = stacks.slice(0, stacks.len - 2);
-    parent = trimmed[trimmed.len - 1] else #outOfBounds -> empty;
+    (s1, else_ops) = stacks.pop() else #empty -> (empty_st, empty);
+    (s2, then_ops) = s1.pop() else #empty -> (empty_st, empty);
+    (s3, parent) = s2.pop() else #empty -> (empty_st, empty);
     br: HandleFlowOp = #branch(FlowBranchOp(then_ops:, else_ops:, span:));
-    push_top_ops(trimmed, parent.push(br))
+    s3.push(parent.push(br))
   }
 }
 
@@ -282,8 +289,8 @@ build_expr_handle_flow(ast: AstArena, root: ExprId, table: HandleContractTable) 
     initial .stacks: [[HandleFlowOp]] = [empty];
     initial work: [FlowWork] = [#enter(root, #none, [])];
     while work.len > 0;
-    step = work[work.len - 1] else #outOfBounds -> #finishIf(span_synthetic());
-    rest = work.slice(0, work.len - 1);
+    empty_fw: [FlowWork] = [];
+    (rest, step) = work.pop() else #empty -> (empty_fw, #finishIf(span_synthetic()));
     (nid2, b2, st2, w2) = match step {
       #enter(eid, bind, handled) -> step_enter_flow(
         ast,
@@ -348,8 +355,8 @@ collect_non_lost_atoms(ast: AstArena, root: AstTypeId, interner: StringInterner)
   initial seen: Set(int) = Set();
   initial .out: [SymId] = [];
   while stack.len > 0;
-  tid = stack[stack.len - 1] else #outOfBounds -> -1;
-  rest = stack.slice(0, stack.len - 1);
+  empty_ts: [AstTypeId] = [];
+  (rest, tid) = stack.pop() else #empty -> (empty_ts, -1);
   (st2, sn2, o2) = match arena_ty(ast, tid) {
     #or(arms) -> {
       s1 = loop {

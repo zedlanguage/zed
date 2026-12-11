@@ -126,7 +126,12 @@ analyze_unit_order_cap_with_config(
   d0 = validate_order_facet_args(ast, interner, []);
   (b4, sums1, expr_summaries, extra_diags) = evaluate_all_orders_and_main(b3, sccs, sums0, d0);
   nb_vs = check_nonblocking_contracts(b4, graph, sums1);
-  cap_vs = check_capability_policy(b4, graph, sums1).concat(check_pmu_forbidden_scopes(b4, graph, sums1));
+  pmu_vs = check_pmu_forbidden_scopes(b4, graph, sums1);
+  cap_vs = loop i {
+    initial .acc = check_capability_policy(b4, graph, sums1);
+    while i < pmu_vs.len;
+    acc' = match pmu_vs[i] { #outOfBounds -> acc, v -> acc.push(v) };
+  }.acc;
   bag0 = loop i {
     initial .bag = diag_bag_new();
     while i < extra_diags.len;

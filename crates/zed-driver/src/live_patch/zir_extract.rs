@@ -48,8 +48,11 @@ impl ExtractedSourceModule {
         source: &str,
         mode: SyntaxMode,
     ) -> Result<Self, LivePatchError> {
-        let unit = compile_source_with_mode(unit_name, source, CompileConfig::default(), mode)
-            .map_err(|e| LivePatchError::CompileError(e.to_string()))?;
+        let unit = match compile_source_with_mode(unit_name, source, CompileConfig::default(), mode)
+        {
+            Ok(unit) => unit,
+            Err(e) => return Err(LivePatchError::CompileError(e.to_string())),
+        };
         if unit.has_errors() {
             return Err(LivePatchError::CompileError(
                 unit.render_diagnostics(DiagFormat::Plain),
@@ -78,9 +81,9 @@ impl ExtractedSourceModule {
                     .to_owned(),
             });
         }
-        let elab = unit
-            .elaborated()
-            .ok_or_else(|| LivePatchError::CompileError("missing ZIR".to_owned()))?;
+        let Some(elab) = unit.elaborated() else {
+            return Err(LivePatchError::CompileError("missing ZIR".to_owned()));
+        };
         let pairs = extract_validated_zir_specs(unit_name, &elab.module, &unit.interner)?;
         let entries = pairs
             .into_iter()
@@ -124,8 +127,10 @@ pub fn extract_zed_module_fn_specs_with_mode(
     source: &str,
     mode: SyntaxMode,
 ) -> Result<Vec<FnPatchSpec>, LivePatchError> {
-    let unit = compile_source_with_mode(unit_name, source, CompileConfig::default(), mode)
-        .map_err(|e| LivePatchError::CompileError(e.to_string()))?;
+    let unit = match compile_source_with_mode(unit_name, source, CompileConfig::default(), mode) {
+        Ok(unit) => unit,
+        Err(e) => return Err(LivePatchError::CompileError(e.to_string())),
+    };
     if unit.has_errors() {
         return Err(LivePatchError::CompileError(
             unit.render_diagnostics(DiagFormat::Plain),
@@ -277,6 +282,17 @@ pub(crate) fn scan_func_effects_and_callees(
         }
     }
     Ok((reads, writes, caps, callees.into_iter().collect()))
+}
+
+pub(super) fn classify_module_port_effects(module: &ZirModule) -> (bool, bool) {
+    let (mut reads, mut writes) = (false, false);
+    for node in module.nodes.as_slice() {
+        if let NodeKind::PortCall { op, .. } = node.kind {
+            reads |= matches!(op, PortOp::Read | PortOp::Sync);
+            writes |= matches!(op, PortOp::Push | PortOp::Sync);
+        }
+    }
+    (reads, writes)
 }
 
 fn push_node_child_regions(module: &ZirModule, kind: NodeKind, work: &mut Vec<RegionId>) {

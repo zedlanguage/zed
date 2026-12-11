@@ -245,7 +245,7 @@ taint_config_with_lattice(cfg: TaintConfig, lattice: TaintLattice) -> TaintConfi
 taint_config_find_sink(cfg: TaintConfig, name: Utf8String, is_method: bool) -> TaintSinkRule
   | #none = loop i {
   initial .found: TaintSinkRule | #none = #none;
-  while i < cfg.sinks.len && match found { #none -> true, _ -> false };
+  while i < cfg.sinks.len && found is #none;
   r = cfg.sinks[i] else #outOfBounds -> mk_std_sink("", #custom, [], false);
   if r.name == name && (!is_method || r.allow_method_call) {
     found' = r;

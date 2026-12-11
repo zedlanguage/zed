@@ -220,9 +220,9 @@ push_expr_children(expr: Expr, stack: [ExprId]) -> [ExprId] = match expr {
   #infixCall(ic) -> stack.push(ic.lhs).push(ic.rhs),
   #index(ix) -> stack.push(ix.receiver).push(ix.index),
   #range(r) -> match r.end { #none -> stack.push(r.start), e -> stack.push(r.start).push(e) },
-  #tuple(xs) -> stack.concat(xs),
-  #array(xs) -> stack.concat(xs),
-  #parBool(pb) -> stack.concat(pb.operands),
+  #tuple(xs) -> push_owa_exprs(stack, xs),
+  #array(xs) -> push_owa_exprs(stack, xs),
+  #parBool(pb) -> push_owa_exprs(stack, pb.operands),
   #stringInterp(si) -> loop i {
     initial .st = stack;
     while i < si.parts.len;
@@ -231,7 +231,7 @@ push_expr_children(expr: Expr, stack: [ExprId]) -> [ExprId] = match expr {
   }.st,
   #display(d) -> match d {
     #empty -> stack,
-    #set(xs) -> stack.concat(xs),
+    #set(xs) -> push_owa_exprs(stack, xs),
     #map(es) -> loop i {
       initial .st = stack;
       while i < es.len;
@@ -283,7 +283,7 @@ push_expr_children(expr: Expr, stack: [ExprId]) -> [ExprId] = match expr {
     s2.push(fx.body)
   },
   #loop(l) -> stack.push(l.body),
-  #remap(r) -> stack.concat(remap_child_exprs(r)),
+  #remap(r) -> push_owa_exprs(stack, remap_child_exprs(r)),
   #hole -> stack,
   _ -> stack,
 };
@@ -316,8 +316,11 @@ push_stmt_non_return_exprs(stmt: Stmt, stack: [ExprId]) -> [ExprId] = match stmt
   #while(e) -> stack.push(e),
   #until(e) -> stack.push(e),
   #expr(e) -> stack.push(e),
-  #emit(em) -> match em.target { #none -> stack.push(em.value), t -> stack.concat(t.keys).push(em.value) },
-  #push(p) -> stack.concat(p.target.keys).push(p.value),
+  #emit(em) -> match em.target {
+    #none -> stack.push(em.value),
+    t -> push_owa_exprs(stack, t.keys).push(em.value),
+  },
+  #push(p) -> push_owa_exprs(stack, p.target.keys).push(p.value),
   #initial(ini) -> {
     s1 = match ini.target {
       #frameBoundary(fb) -> push_index_key_exprs(fb.keys, stack),
@@ -351,8 +354,8 @@ contains_control_or_discarded_stmt(ast: AstArena, root: ExprId) -> bool = loop {
   initial stack: [ExprId] = [root];
   initial .found = false;
   while stack.len > 0 && !found;
-  eid = stack[stack.len - 1] else #outOfBounds -> 0;
-  rest = stack.slice(0, stack.len - 1);
+  empty_es: [ExprId] = [];
+  (rest, eid) = stack.pop() else #empty -> (empty_es, 0);
   match arena_expr(ast, eid) {
     #none -> {
       stack' = rest;
@@ -394,13 +397,13 @@ contains_control_or_discarded_stmt(ast: AstArena, root: ExprId) -> bool = loop {
 /// ## Returns
 /// `(single_returns, has_non_single)` pair.
 collect_callable_returns(ast: AstArena, body: ExprId) -> ([ExprId], bool) {
+  empty_es: [ExprId] = [];
   run = loop {
     initial stack: [ExprId] = [body];
     initial .rets: [ExprId] = [];
     initial .non_single = false;
     while stack.len > 0;
-    eid = stack[stack.len - 1] else #outOfBounds -> 0;
-    rest = stack.slice(0, stack.len - 1);
+    (rest, eid) = stack.pop() else #empty -> (empty_es, 0);
     match arena_expr(ast, eid) {
       #none -> {
         stack' = rest;
@@ -416,8 +419,8 @@ collect_callable_returns(ast: AstArena, body: ExprId) -> ([ExprId], bool) {
           (st2, rs2, ns2) = match arena_stmt(ast, sid) {
             #none -> (st, rs, ns),
             #return(es) -> if es.len == 1 {
-              (st.concat(es), rs.push(es[0] else #outOfBounds -> 0), ns)
-            } else { (st.concat(es), rs, true) },
+              (push_owa_exprs(st, es), rs.push(es[0] else #outOfBounds -> 0), ns)
+            } else { (push_owa_exprs(st, es), rs, true) },
             stmt -> (push_stmt_non_return_exprs(stmt, st), rs, ns),
           };
           st' = st2;
@@ -435,3 +438,10 @@ collect_callable_returns(ast: AstArena, body: ExprId) -> ([ExprId], bool) {
   };
   (run.rets, run.non_single)
 }
+
+/// Appends all expression handles in [items] onto [dst] in-place (`RC=1`).
+local push_owa_exprs(dst: [ExprId], items: [ExprId]) -> [ExprId] = loop i {
+  initial .acc = dst;
+  while i < items.len;
+  acc' = match items[i] { #outOfBounds -> acc, e -> acc.push(e) };
+}.acc;

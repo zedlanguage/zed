@@ -133,7 +133,7 @@ probe_gen_wavefront_disjoint_and_lattice() -> int {
         #none -> false,
         (st2, wit2) -> {
           _ = match st2 { #writtenOnce(_) -> 1, #conflict(_) -> 2 };
-          match wit2 { #none -> false, _ -> true }
+          wit2 is not #none
         },
       },
       _ -> false,

@@ -108,23 +108,30 @@ local sub_ok(arena: TypeArena, sub: TypeId, sup: TypeId) -> bool = match is_subt
   #refusal(_) -> false,
 };
 
+/// Appends all type handles in [items] onto [dst] in-place (`RC=1`).
+local push_kp_tids(dst: [TypeId], items: [TypeId]) -> [TypeId] = loop i {
+  initial .acc = dst;
+  while i < items.len;
+  acc' = match items[i] { #outOfBounds -> acc, v -> acc.push(v) };
+}.acc;
+
 /// Returns `true` iff [ty] (ignoring failure atoms) contains the opaque `Origin` handle type in `$O(1)` /
 /// `$O(log |fields|)` without allocating.
 is_origin_ty(arena: TypeArena, wire: RemapWireTable, ty: TypeId) -> bool = if ty.raw == wire.origin_ty.raw {
   true
 } else if !carrier_mask_contains(arena_carriers(arena, ty), #struct) { false } else {
+  empty_tids: [TypeId] = [];
   loop {
     initial stack: [TypeId] = [ty];
     initial .hit = false;
     while stack.len > 0 && !hit;
-    cur = stack[stack.len - 1] else #outOfBounds -> arena.never;
-    rest = stack.slice(0, stack.len - 1);
+    (rest, cur) = stack.pop() else #empty -> (empty_tids, arena.never);
     (st2, h2) = if cur.raw == wire.origin_ty.raw { (rest, true) } else if !carrier_mask_contains(
       arena_carriers(arena, cur),
       #struct,
     ) { (rest, false) } else {
       match arena_get(arena, cur) {
-        #union(arms) -> (rest.concat(arms), false),
+        #union(arms) -> (push_kp_tids(rest, arms), false),
         #record(rec) -> {
           has_brand = loop i {
             initial .f = false;

@@ -37,7 +37,7 @@ pun_site_key(site: PunSite) -> (int, int, int) = match site {
 type AtomBubblePolicy = #none | #onlyTags([SymId]) | #allExcept([SymId]);
 
 /// Returns `true` when [p] requires no runtime atom-bubbling guard.
-atom_bubble_is_none(p: AtomBubblePolicy) -> bool = match p { #none -> true, _ -> false };
+atom_bubble_is_none(p: AtomBubblePolicy) -> bool = p is #none;
 
 /// Returns `true` when runtime atom tag [tag] must bubble under policy [p].
 atom_bubble_should_bubble(p: AtomBubblePolicy, tag: SymId) -> bool = match p {

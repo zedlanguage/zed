@@ -112,7 +112,7 @@ local parse_migration_step(t: Utf8String, it0: StringInterner) -> (
   };
   (it2, fsym) = interner_intern(it1, col_s);
   (it3, tsym) = interner_intern(it2, "drop");
-  lossless = match arch_opt { #none -> false, _ -> true };
+  lossless = arch_opt is not #none;
   (it3, #ok(#mtDropWithTransform(fsym, arch_opt, lossless, tsym)))
 } else if s5a_str_starts_with(t, "unique:") {
   rest = t.slice(7, t.byte_len);
@@ -144,7 +144,7 @@ parse_migration_plan_static(
     initial .it = interner;
     initial .steps: [MigrationStep] = [];
     initial .err: Utf8String | #none = #none;
-    while i < parts.len && match err { #none -> true, _ -> false };
+    while i < parts.len && err is #none;
     t = (parts[i] else #outOfBounds -> "").trim;
     if t.byte_len > 0 {
       (it1, res) = parse_migration_step(t, it);

@@ -44,8 +44,8 @@ local infer_gexpr_ty(
     initial stack: [GExprId] = [root];
     initial .ps: [TypeId] = [];
     while stack.len > 0;
-    id = stack[stack.len - 1] else #outOfBounds -> -1;
-    rest = stack.slice(0, stack.len - 1);
+    empty_gs: [GExprId] = [];
+    (rest, id) = stack.pop() else #empty -> (empty_gs, -1);
     (st2, p2) = match spec.exprs[id] {
       #outOfBounds -> (rest, ps),
       #literal(_) -> (rest, ps.push(arena.str_ty)),
@@ -107,8 +107,8 @@ local infer_struct_fields(
     initial .ar = arena0;
     initial .out: [StructFieldInfo] = [];
     while stack.len > 0;
-    id = stack[stack.len - 1] else #outOfBounds -> -1;
-    rest = stack.slice(0, stack.len - 1);
+    empty_gs: [GExprId] = [];
+    (rest, id) = stack.pop() else #empty -> (empty_gs, -1);
     (st2, sn2, ar2, o2) = match spec.exprs[id] {
       #choice(sl) -> {
         cs = spec_child_slice(spec, sl.start, sl.len);
@@ -174,8 +174,8 @@ local collect_union_arm_tys(
   initial stack: [GExprId] = [root];
   initial .out: [TypeId] = [];
   while stack.len > 0;
-  id = stack[stack.len - 1] else #outOfBounds -> -1;
-  rest = stack.slice(0, stack.len - 1);
+  empty_gs: [GExprId] = [];
+  (rest, id) = stack.pop() else #empty -> (empty_gs, -1);
   (st2, o2) = match spec.exprs[id] {
     #choice(sl) -> {
       cs = spec_child_slice(spec, sl.start, sl.len);

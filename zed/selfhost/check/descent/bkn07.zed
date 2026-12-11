@@ -99,8 +99,8 @@ local check_swap_pair(
         jj = bkn_edge_rel(g, j, j, dom);
         ij = bkn_edge_rel(g, i, j, dom);
         ji = bkn_edge_rel(g, j, i, dom);
-        id_ok = !(ii is #none) && !(jj is #none);
-        sw_ok = !(ij is #none) && !(ji is #none);
+        id_ok = ii is not #none && jj is not #none;
+        sw_ok = ij is not #none && ji is not #none;
         id_str = id_ok && (ii is #strict || jj is #strict);
         sw_str = sw_ok && (ij is #strict || ji is #strict);
         if !id_ok && !sw_ok {

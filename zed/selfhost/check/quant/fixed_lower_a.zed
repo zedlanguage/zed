@@ -105,13 +105,15 @@ local big_rat_to_core_rat(br: BigRat) -> Rat | #none = match (int_as_small(br.nu
 /// Updated [LowerState].
 push_unary_node(st: LowerState, is_abs: bool) -> LowerState {
   empty_vs: [int | #none] = [];
-  (vs1, a_opt) = match st.vals.pop() { #empty -> (empty_vs, #none), p -> p };
+  vs0 = st.vals;
+  st0 = st with { vals = [] };
+  (vs1, a_opt) = vs0.pop() else #empty -> (empty_vs, #none);
   match a_opt {
-    #none -> st with { vals = vs1.push(#none) },
+    #none -> st0 with { vals = vs1.push(#none) },
     a -> {
-      id = st.nodes.len;
+      id = st0.nodes.len;
       nd: FixedExpr = if is_abs then #abs(a) else #neg(a);
-      st with { nodes = st.nodes.push(nd), vals = vs1.push(id) }
+      st0 with { nodes = st0.nodes.push(nd), vals = vs1.push(id) }
     },
   }
 }
@@ -126,18 +128,20 @@ push_unary_node(st: LowerState, is_abs: bool) -> LowerState {
 /// Updated [LowerState].
 push_pair_node(st: LowerState, tag: int) -> LowerState {
   empty_vs: [int | #none] = [];
-  (vs1, b_opt) = match st.vals.pop() { #empty -> (empty_vs, #none), p -> p };
-  (vs2, a_opt) = match vs1.pop() { #empty -> (empty_vs, #none), p -> p };
+  vs0 = st.vals;
+  st0 = st with { vals = [] };
+  (vs1, b_opt) = vs0.pop() else #empty -> (empty_vs, #none);
+  (vs2, a_opt) = vs1.pop() else #empty -> (empty_vs, #none);
   match a_opt {
-    #none -> st with { vals = vs2.push(#none) },
+    #none -> st0 with { vals = vs2.push(#none) },
     x -> match b_opt {
-      #none -> st with { vals = vs2.push(#none) },
+      #none -> st0 with { vals = vs2.push(#none) },
       y -> {
-        id = st.nodes.len;
+        id = st0.nodes.len;
         nd: FixedExpr = if tag == 0 { #add(x, y) } else if tag == 1 { #sub(x, y) } else if tag == 2 {
           #mul(x, y)
         } else if tag == 3 { #minOp(x, y) } else if tag == 4 { #maxOp(x, y) } else { #join(x, y) };
-        st with { nodes = st.nodes.push(nd), vals = vs2.push(id) }
+        st0 with { nodes = st0.nodes.push(nd), vals = vs2.push(id) }
       },
     },
   }

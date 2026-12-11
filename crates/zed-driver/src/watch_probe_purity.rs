@@ -10,7 +10,8 @@ use zed_intern::{Interner, SymId};
 use zed_rt::{DEFAULT_STACK_LIMIT, OwnedWord, RtContext};
 use zed_span::{FileId, Span};
 use zed_syntax::ast::{AstArena, CallArg, Decl, Expr, ExprId, Stmt};
-use zed_syntax::{SyntaxMode, parse_expr_with_mode, parse_module_with_mode};
+use zed_syntax::token::{Keyword, TokenKind};
+use zed_syntax::{SyntaxMode, lex, parse_expr_with_mode, parse_module_with_mode};
 use zed_zir::{ApplyTarget, FuncId, NodeKind, Purity, RegionId, ZirModule};
 
 use crate::agent_ast_walk::{WalkItem, push_decl_children, push_expr_children, push_stmt_children};
@@ -214,36 +215,66 @@ pub(crate) fn splice_promoted_row(
     let decl_slice = &source[ds..de];
     let trimmed = decl_slice.trim_end();
     let trim_end_abs = ds + trimmed.len();
-    let (edit_s, edit_e, ins_text) = if has_existing_tests
-        && let Some(test_rel) = decl_slice.rfind("test")
-        && let Some(close_rel) = decl_slice[test_rel..].rfind('}')
-    {
-        let pos = ds + test_rel + close_rel;
-        let prefix = if source[..pos].ends_with('\n') {
-            ""
+    let (edit_s, edit_e, ins_text) =
+        if has_existing_tests && let Some(close_rel) = find_last_test_block_close(decl_slice) {
+            let pos = ds + close_rel;
+            let prefix = if source[..pos].ends_with('\n') {
+                ""
+            } else {
+                "\n"
+            };
+            (pos, pos, format!("{prefix}    {row_text}\n"))
+        } else if trimmed.ends_with(';') {
+            (
+                trim_end_abs - 1,
+                trim_end_abs,
+                format!(" test {{\n    {row_text}\n}}"),
+            )
         } else {
-            "\n"
+            (
+                trim_end_abs,
+                trim_end_abs,
+                format!(" test {{\n    {row_text}\n}}"),
+            )
         };
-        (pos, pos, format!("{prefix}    {row_text}\n"))
-    } else if trimmed.ends_with(';') {
-        (
-            trim_end_abs - 1,
-            trim_end_abs,
-            format!(" test {{\n    {row_text}\n}}"),
-        )
-    } else {
-        (
-            trim_end_abs,
-            trim_end_abs,
-            format!(" test {{\n    {row_text}\n}}"),
-        )
-    };
     let mut edits = vec![
         (edit_s, edit_e, ins_text),
         (probe_span.0, probe_span.1, String::new()),
     ];
     edits.sort_by_key(|e| (e.0, e.1));
     crate::workspace_fs::apply_non_overlapping_edits(source, edits)
+}
+
+fn find_last_test_block_close(decl_slice: &str) -> Option<usize> {
+    let mut interner = Interner::new();
+    let Ok(toks) = lex(FileId(0), decl_slice, &mut interner) else {
+        return None;
+    };
+    let mut last_close: Option<usize> = None;
+    let mut i = 0usize;
+    while i + 1 < toks.len() {
+        if toks[i].kind == TokenKind::Kw(Keyword::Test) && toks[i + 1].kind == TokenKind::LBrace {
+            let mut depth = 1usize;
+            let mut j = i + 2;
+            while j < toks.len() {
+                match toks[j].kind {
+                    TokenKind::LBrace => depth += 1,
+                    TokenKind::RBrace => {
+                        depth -= 1;
+                        if depth == 0 {
+                            last_close = Some(toks[j].span.start.as_usize());
+                            i = j;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+                j += 1;
+            }
+        }
+        i += 1;
+    }
+    last_close
 }
 
 pub(crate) fn zir_func_is_impure(module: &ZirModule, root: FuncId) -> bool {

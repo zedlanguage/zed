@@ -120,13 +120,13 @@ local extract_tuple_key(
     initial work = w0;
     initial .parts: [OrderKeyId] = [];
     while work.len > 0;
-    step = work[work.len - 1] else #outOfBounds -> #join(0);
-    rest = work.slice(0, work.len - 1);
+    empty_wk: [TupleKeyStep] = [];
+    (rest, step) = work.pop() else #empty -> (empty_wk, #join(0));
     match step {
       #join(n) -> {
-        start = if parts.len >= n then parts.len - n else 0;
-        comp = order_key_tuple_composite(parts.slice(start, parts.len));
-        parts' = parts.slice(0, start).push(comp);
+        (rest_p, elems) = split_order_keys(parts, n);
+        comp = order_key_tuple_composite(elems);
+        parts' = rest_p.push(comp);
         work' = rest;
       },
       #eval(eid) -> {
@@ -448,3 +448,38 @@ propagate_map_lambda_order(
     _ -> (arena, #unknown, #nonMonotone),
   }
 };
+
+/// Pops the top [count] order keys from [xs] in-place (`RC=1`), returning `(rest, popped_in_order)`.
+local split_order_keys(xs: [OrderKeyId], count: int) -> ([OrderKeyId], [OrderKeyId]) {
+  if count <= 0 { (xs, []) } else if count >= xs.len { ([], xs) } else {
+    popped = loop {
+      initial .s = xs;
+      initial .rev: [OrderKeyId] = [];
+      while rev.len < count && s.len > 0;
+      match s.pop() {
+        #empty -> {
+          break;
+        },
+        (s1, k) -> {
+          s' = s1;
+          rev' = rev.push(k);
+        },
+      };
+    };
+    out = loop {
+      initial .r = popped.rev;
+      initial .acc: [OrderKeyId] = [];
+      while r.len > 0;
+      match r.pop() {
+        #empty -> {
+          break;
+        },
+        (r1, k) -> {
+          r' = r1;
+          acc' = acc.push(k);
+        },
+      };
+    }.acc;
+    (popped.s, out)
+  }
+}

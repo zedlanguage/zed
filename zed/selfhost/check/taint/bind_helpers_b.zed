@@ -126,8 +126,10 @@ insert_local_taint(
       sym -> match interner_resolve(b.interner, sym) {
         #none -> local_by_name,
         nm -> {
-          prev: [DefId] = local_by_name.get(nm) else #notFound -> [];
-          local_by_name.set(nm, prev.push(d))
+          ev: [DefId] = [];
+          prev: [DefId] = local_by_name.get(nm) else #notFound -> ev;
+          lbn0 = local_by_name.set(nm, ev);
+          lbn0.set(nm, prev.push(d))
         },
       },
     };
@@ -252,7 +254,7 @@ bind_target_list(
           decl_defs[named_idx] else #outOfBounds -> #none
         } else { cur.b.binder_defs.get(binder_def_key(sym, sp)) else #notFound -> #none };
         rhs_expr = match tuple_elems { #none -> value, es -> es[ti] else #outOfBounds -> value };
-        is_exact = targets.len == 1 || match tuple_elems { #none -> false, _ -> true };
+        is_exact = targets.len == 1 || tuple_elems is not #none;
         c1 = match def_opt {
           #none -> cur,
           d -> {

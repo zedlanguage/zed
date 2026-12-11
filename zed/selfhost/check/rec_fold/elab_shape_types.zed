@@ -321,10 +321,10 @@ local type_has_any_atom(arena: TypeArena, ty: TypeId) -> bool {
           stack' = srest.push(body);
         },
         #union(xs) -> {
-          stack' = srest.concat(xs);
+          stack' = push_est_tids(srest, xs);
         },
         #inter(xs) -> {
-          stack' = srest.concat(xs);
+          stack' = push_est_tids(srest, xs);
         },
         _ -> {
           stack' = srest;
@@ -370,7 +370,7 @@ classify_abort_atoms(arena: TypeArena, full_ty: TypeId) -> (TypeArena, AbortAtom
           };
         },
         #union(xs) -> {
-          stack' = srest.concat(xs);
+          stack' = push_est_tids(srest, xs);
         },
         _ -> {
           stack' = srest;
@@ -380,3 +380,10 @@ classify_abort_atoms(arena: TypeArena, full_ty: TypeId) -> (TypeArena, AbortAtom
     if tags.len == 0 then (ar1, #none) else (ar1, #specificAtoms(tags))
   }
 }
+
+/// Appends all type handles in [items] onto [dst] in-place (`RC=1`).
+local push_est_tids(dst: [TypeId], items: [TypeId]) -> [TypeId] = loop i {
+  initial .acc = dst;
+  while i < items.len;
+  acc' = match items[i] { #outOfBounds -> acc, v -> acc.push(v) };
+}.acc;

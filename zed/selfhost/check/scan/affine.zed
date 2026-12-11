@@ -265,7 +265,7 @@ local analyze_add_mul_linear(
     initial work: [LinStep] = [#visit(root)];
     initial .vals: [LinEval] = [];
     initial .err: ScanRefusalReason | #none = #none;
-    while match err { #none -> true, _ -> false } && work.len > 0;
+    while err is #none && work.len > 0;
     (wrest, step) = work.pop() else #empty -> (es, #neg);
     match step {
       #neg -> {
@@ -342,9 +342,9 @@ local recognize_tropical_or_bottleneck(
         #binary(b) -> if b.op == #add || b.op == #sub {
           l = resolve_alias(inputs, b.lhs, subst);
           r = resolve_alias(inputs, b.rhs, subst);
-          ok = if b.op == #add {
-            match split_acc_pure_pair(inputs, l, r, acc, subst, true) { #none -> false, _ -> true }
-          } else { is_acc_ref(inputs, l, acc) && !expr_mentions_acc(inputs, r, acc, subst) };
+          ok = if b.op == #add { split_acc_pure_pair(inputs, l, r, acc, subst, true) is not #none } else {
+            is_acc_ref(inputs, l, acc) && !expr_mentions_acc(inputs, r, acc, subst)
+          };
           if ok {
             sr: ScanSemiring = match outer_op { #max -> #maxAdd, _ -> #minAdd };
             AffineMatch(semiring: sr, const_a: #none, b_expr: other_side)
@@ -356,7 +356,7 @@ local recognize_tropical_or_bottleneck(
         #none -> match extract_extremum_pair(inputs, acc_side, subst, true) {
           #none -> #none,
           (inner_op, b0, b1) -> if outer_op != inner_op
-            && match split_acc_pure_pair(inputs, b0, b1, acc, subst, true) { #none -> false, _ -> true } {
+            && split_acc_pure_pair(inputs, b0, b1, acc, subst, true) is not #none {
             AffineMatch(semiring: #maxMin, const_a: #none, b_expr: other_side)
           } else { #none },
         },

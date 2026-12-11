@@ -292,7 +292,7 @@ cost_exp_var(var: SizeVar, base: Int, var_power: int) -> CostExpr = match mono_e
   m -> #sum([CostTerm(coeff: rat_one(), monomial: m)]),
 };
 
-/// Sorts [CostTerm] entries in descending monomial order (`O(n log n)`).
+/// Sorts [CostTerm] entries in descending monomial order via flat `$O(n \log n)$` (`RC=1`) merge sort.
 local sort_terms_desc(xs: [CostTerm]) -> [CostTerm] {
   n = xs.len;
   if n <= 1 { xs } else {
@@ -302,42 +302,31 @@ local sort_terms_desc(xs: [CostTerm]) -> [CostTerm] {
       initial width = 1;
       while width < n;
       next = loop {
-        initial lo = 0;
+        initial start = 0;
+        initial i = 0;
+        initial j = min(width, n);
         initial .out: [CostTerm] = [];
-        while lo < n;
-        mid = min(lo + width, n);
-        hi = min(lo + width * 2, n);
-        merged = loop {
-          initial .i = lo;
-          initial .j = mid;
-          initial .acc = out;
-          while i < mid && j < hi;
+        while out.len < n;
+        mid = min(start + width, n);
+        end = min(start + width * 2, n);
+        take_j = if i >= mid { true } else if j >= end { false } else {
           ei = arr[i] else #outOfBounds -> def_t;
           ej = arr[j] else #outOfBounds -> def_t;
-          if mono_cmp(ei.monomial, ej.monomial) >= 0 {
-            acc' = acc.push(ei);
-            i' = i + 1;
-          } else {
-            acc' = acc.push(ej);
-            j' = j + 1;
-          };
+          mono_cmp(ei.monomial, ej.monomial) < 0
         };
-        t1 = loop {
-          initial i = merged.i;
-          initial .acc = merged.acc;
-          while i < mid;
-          acc' = acc.push(arr[i] else #outOfBounds -> def_t);
-          i' = i + 1;
-        }.acc;
-        t2 = loop {
-          initial j = merged.j;
-          initial .acc = t1;
-          while j < hi;
-          acc' = acc.push(arr[j] else #outOfBounds -> def_t);
-          j' = j + 1;
-        }.acc;
-        out' = t2;
-        lo' = hi;
+        out' = out.push(
+          if take_j then (arr[j] else #outOfBounds -> def_t) else (arr[i] else #outOfBounds -> def_t),
+        );
+        ni = if take_j then i else i + 1;
+        nj = if take_j then j + 1 else j;
+        if ni >= mid && nj >= end {
+          start' = end;
+          i' = end;
+          j' = min(end + width, n);
+        } else {
+          i' = ni;
+          j' = nj;
+        };
       }.out;
       arr' = next;
       width' = width * 2;

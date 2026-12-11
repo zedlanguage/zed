@@ -55,6 +55,7 @@ fn nan_ops_covers_all_prims_labels_canon_and_topo_edge_cases() -> TestRes {
         (PrimOp::Gt, vec![TraceVal::F64(2.0), TraceVal::F64(1.0)]),
         (PrimOp::Ge, vec![TraceVal::F64(2.0), TraceVal::F64(2.0)]),
         (PrimOp::Eq, vec![TraceVal::Int(1), TraceVal::Int(1)]),
+        (PrimOp::Ne, vec![TraceVal::Int(1), TraceVal::Int(2)]),
         (PrimOp::Lt, vec![TraceVal::Int(1), TraceVal::Int(2)]),
         (PrimOp::Le, vec![TraceVal::Int(1), TraceVal::Int(1)]),
         (PrimOp::Gt, vec![TraceVal::Int(2), TraceVal::Int(1)]),
@@ -74,6 +75,14 @@ fn nan_ops_covers_all_prims_labels_canon_and_topo_edge_cases() -> TestRes {
         let _ = eval_trace_prim(op, &args);
         assert!(!prim_op_label(op).is_empty());
     }
+    assert!(matches!(
+        eval_trace_prim(PrimOp::Ne, &[TraceVal::Int(1), TraceVal::Int(2)]),
+        TraceVal::Bool(true)
+    ));
+    assert!(matches!(
+        eval_trace_prim(PrimOp::Ne, &[TraceVal::Int(3), TraceVal::Int(3)]),
+        TraceVal::Bool(false)
+    ));
     assert_eq!(canon_f64_bits(f64::NAN), zed_rt::CANON_NAN_BITS);
     assert_eq!(canon_f64_bits(2.5), 2.5f64.to_bits());
 

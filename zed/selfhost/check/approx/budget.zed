@@ -159,12 +159,13 @@ local lower_expr_dag(
   );
   fin = loop {
     initial .st = init;
-    while st.stack.len > 0 && match st.err { #none -> true, _ -> false };
-    step = st.stack[st.stack.len - 1] else #outOfBounds -> #un(#not);
-    rest = st.stack.slice(0, st.stack.len - 1);
+    while st.stack.len > 0 && st.err is #none;
+    sk0 = st.stack;
+    st0 = st with { stack = [] };
+    (rest, step) = sk0.pop() else #empty -> ([], #un(#not));
     st' = match step {
-      #eval(eid) -> step_lower_eval(st, eid, rest, ast, resolved, typed, interner, recv_ty, pmap, fmt),
-      _ -> step_lower_op(st, step, rest, fmt, span),
+      #eval(eid) -> step_lower_eval(st0, eid, rest, ast, resolved, typed, interner, recv_ty, pmap, fmt),
+      _ -> step_lower_op(st0, step, rest, fmt, span),
     };
   }.st;
   match fin.err { #none -> #ok(fin.dag), e -> #err(e) }

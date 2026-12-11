@@ -156,7 +156,7 @@ local carrier_of_type(typed: TypedUnitCtx, start_tid: SemTypeId) -> NumericCarri
     #union(members) -> {
       non_atom = loop i {
         initial .hit: SemTypeId | #none = #none;
-        while i < members.len && match hit { #none -> true, _ -> false };
+        while i < members.len && hit is #none;
         m = members[i] else #outOfBounds -> tid;
         is_at = match arena_get(typed.arena, m) {
           #atom(_) -> true,
@@ -388,8 +388,7 @@ scan_op_families(
   initial stack: [ExprId] = [root];
   initial .ops = OpFamilies(matmul: false, transcendental: false, div_sqrt: false);
   while stack.len > 0;
-  eid = stack[stack.len - 1] else #outOfBounds -> 0;
-  rest = stack.slice(0, stack.len - 1);
+  (rest, eid) = stack.pop() else #empty -> ([], 0);
   if effect_table_is_branch_dead(effects, eid) {
     stack' = rest;
   } else {

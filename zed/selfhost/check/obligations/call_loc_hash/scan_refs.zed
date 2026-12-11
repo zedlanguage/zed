@@ -125,15 +125,19 @@ unit_scan_enter_scope(sc: UnitScan) -> UnitScan = sc with {
 };
 
 /// Pops a lexical scope from [sc].
-unit_scan_pop_scope(sc: UnitScan) -> UnitScan = match sc.scope_stack.pop() {
-  #empty -> sc,
-  (rest, snap) -> sc with {
-    local_depth = snap[0],
-    local_structs = snap[1],
-    scope_stack = rest,
-    scope_depth = if sc.scope_depth > 0 then sc.scope_depth - 1 else 0,
-  },
-};
+unit_scan_pop_scope(sc: UnitScan) -> UnitScan {
+  ss0 = sc.scope_stack;
+  sc0 = sc with { scope_stack = [] };
+  match ss0.pop() {
+    #empty -> sc0,
+    (rest, snap) -> sc0 with {
+      local_depth = snap[0],
+      local_structs = snap[1],
+      scope_stack = rest,
+      scope_depth = if sc0.scope_depth > 0 then sc0.scope_depth - 1 else 0,
+    },
+  }
+}
 
 /// Binds a local symbol in [sc].
 unit_scan_bind_local(sc: UnitScan, sym: SymId, kind: LocalKind) -> UnitScan = sc with {
@@ -154,8 +158,10 @@ local add_edge(edges: Map(Utf8String, [FnOwner]), callee: FnOwner, caller: FnOwn
   [FnOwner],
 ) {
   k = fn_owner_key(callee);
-  prev: [FnOwner] = edges.get(k) else #notFound -> [];
-  edges.set(k, prev.push(caller))
+  ev: [FnOwner] = [];
+  prev: [FnOwner] = edges.get(k) else #notFound -> ev;
+  e0 = edges.set(k, ev);
+  e0.set(k, prev.push(caller))
 }
 
 /// Checks if [target] writes to an unshadowed top-level diagnostic port.
@@ -210,8 +216,10 @@ local record_nested_capture(frames: [OwnerFrame], ent_depth: int, sym: SymId, ds
     f2 -> if ent_depth < f2.bind_depth {
       match f2.owner {
         #nested(cid) -> {
-          prev: [SymId] = m.get(cid) else #notFound -> [];
-          m.set(cid, prev.push(sym))
+          ev: [SymId] = [];
+          prev: [SymId] = m.get(cid) else #notFound -> ev;
+          m0 = m.set(cid, ev);
+          m0.set(cid, prev.push(sym))
         },
         _ -> m,
       }
@@ -357,12 +365,16 @@ build_diag_fn_index(sc: UnitScan) -> DiagFnIndex {
       #top(s) -> (ef.set(s.raw, true), nef, isd, ipd),
       #nested(d) -> (ef, nef.set(d, true), isd, ipd),
       #structDefault(d, f) -> {
-        prev = isd.get(d) else #notFound -> Map();
-        (ef, nef, isd.set(d, prev.set(f.raw, true)), ipd)
+        em: Map(int, bool) = Map();
+        prev = isd.get(d) else #notFound -> em;
+        isd0 = isd.set(d, em);
+        (ef, nef, isd0.set(d, prev.set(f.raw, true)), ipd)
       },
       #paramDefault(d, p) -> {
-        prev = ipd.get(d) else #notFound -> Map();
-        (ef, nef, isd, ipd.set(d, prev.set(p.raw, true)))
+        em: Map(int, bool) = Map();
+        prev = ipd.get(d) else #notFound -> em;
+        ipd0 = ipd.set(d, em);
+        (ef, nef, isd, ipd0.set(d, prev.set(p.raw, true)))
       },
     };
   };

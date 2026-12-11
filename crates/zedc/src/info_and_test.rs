@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 pub(crate) mod hardening;
+mod hardening_faults;
 mod hardening_render;
 pub(crate) mod harness;
 mod property;

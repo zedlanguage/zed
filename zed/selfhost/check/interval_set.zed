@@ -153,7 +153,7 @@ extract_or_pat_spec(ast: AstArena, it: StringInterner, items: [PatId]) -> TestIn
         stack' = rest;
         ok' = false;
       } else {
-        stack' = rest.concat(sub);
+        stack' = push_iv_pids(rest, sub);
       },
       #int(_) -> match pat_i64(ast, it, pid) {
         #none -> {
@@ -221,6 +221,20 @@ extract_or_pat_spec(ast: AstArena, it: StringInterner, items: [PatId]) -> TestIn
   if !st.ok { #none } else { canonical_to_zir_spec(cis_from_intervals(st.raw), false) }
 }
 
+/// Appends all pattern handles in [items] onto [dst] in-place (`RC=1`).
+local push_iv_pids(dst: [PatId], items: [PatId]) -> [PatId] = loop i {
+  initial .acc = dst;
+  while i < items.len;
+  acc' = match items[i] { #outOfBounds -> acc, p -> acc.push(p) };
+}.acc;
+
+/// Appends all type handles in [items] onto [dst] in-place (`RC=1`).
+local push_iv_tids(dst: [TypeId], items: [TypeId]) -> [TypeId] = loop i {
+  initial .acc = dst;
+  while i < items.len;
+  acc' = match items[i] { #outOfBounds -> acc, t -> acc.push(t) };
+}.acc;
+
 /// Validates that [ty] contains only `int`, finite integer `Range`, or `IntervalSet` arms.
 local check_interval_elem(
   env: TypeEnv,
@@ -240,7 +254,7 @@ local check_interval_elem(
     } else {
       match arena_get(e.arena, cur) {
         #union(ms) -> {
-          stack' = rest.concat(ms);
+          stack' = push_iv_tids(rest, ms);
         },
         #int(_) -> {
           stack' = rest;

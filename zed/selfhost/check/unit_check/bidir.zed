@@ -427,8 +427,37 @@ pop_qty(vals: [QuantityType]) -> ([QuantityType], QuantityType) = match vals.pop
 /// ## Returns
 /// Pair `(remaining_stack, popped_items)`.
 pop_n(vals: [QuantityType], n: int) -> ([QuantityType], [QuantityType]) {
-  split_at = if n >= vals.len then 0 else vals.len - n;
-  (vals.slice(0, split_at), vals.slice(split_at, vals.len))
+  if n <= 0 { (vals, []) } else if n >= vals.len { ([], vals) } else {
+    popped = loop {
+      initial .s = vals;
+      initial .rev: [QuantityType] = [];
+      while rev.len < n && s.len > 0;
+      match s.pop() {
+        #empty -> {
+          break;
+        },
+        (s1, q) -> {
+          s' = s1;
+          rev' = rev.push(q);
+        },
+      };
+    };
+    out = loop {
+      initial .r = popped.rev;
+      initial .acc: [QuantityType] = [];
+      while r.len > 0;
+      match r.pop() {
+        #empty -> {
+          break;
+        },
+        (r1, q) -> {
+          r' = r1;
+          acc' = acc.push(q);
+        },
+      };
+    }.acc;
+    (popped.s, out)
+  }
 }
 
 /// Formats an optional `ConstNumericVal` for `"${x}"` string interpolation.

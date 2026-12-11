@@ -91,7 +91,7 @@ local insert_with_path(
     initial .rs = roots;
     initial .parent = -1;
     initial .err: Utf8String | #none = #none;
-    while depth < path.len && match err { #none -> true, _ -> false };
+    while depth < path.len && err is #none;
     seg = path[depth] else #outOfBounds -> SymId(raw: 0);
     is_last = depth == last_i;
     existing: int | #none = ci.get((parent, seg.raw)) else #notFound -> #none;
@@ -201,9 +201,8 @@ build_with_tree(updates: [FieldUpdate], it: StringInterner) -> WithTreeResult {
       ns' = ns1;
       ci' = ci1;
       rs' = rs1;
-      if match err_opt { #none -> false, _ -> true } {
-        msg = match err_opt { #none -> "", s -> s };
-        errs' = errs.push((upd.span, msg));
+      if err_opt is not #none {
+        errs' = errs.push((upd.span, err_opt));
       };
     };
   };
@@ -297,7 +296,7 @@ local collect_supplied_ctor_fields(
         label: #none,
         span: span_synthetic(),
       );
-    has_lbl = match arg.label { #none -> false, _ -> true };
+    has_lbl = arg.label is not #none;
     if has_lbl {
       lbl = match arg.label { #none -> SymId(raw: 0), s -> s };
       fname = interner_resolve_or_empty(it, lbl);
@@ -401,7 +400,7 @@ check_struct_ctor_call(
       initial .bad = false;
       while i < args.len && !bad;
       a = args[i] else #outOfBounds -> ResolvedCallArg(expr_id: -1, ty: env.arena.never, label: #none, span:);
-      if match a.label { #none -> true, _ -> false } {
+      if a.label is #none {
         bad' = true;
       };
     }.bad;

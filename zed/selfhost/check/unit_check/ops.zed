@@ -248,7 +248,7 @@ local enrich_unary_linear_err(
 ) -> DiagDoc {
   u_diag = unit_env_format_diag(env, u, interner);
   d0 = diag_error(e_unit_mismatch(), span, reason ++ " (operand: `" ++ u_diag ++ "`)");
-  has_kind = match u.kind { #none -> false, _ -> true };
+  has_kind = u.kind is not #none;
   d1 = if op == #trig && !has_kind {
     base_exp = expand_vec_to_base(env.registry, u.vec);
     ctx = reg_op_context(env.registry);

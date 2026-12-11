@@ -230,7 +230,7 @@ local apply_consume(
   },
 };
 
-/// Sorts integer IDs ascending via iterative merge sort (`O(n log n)`).
+/// Sorts integer IDs ascending via flat `$O(n \log n)$` (`RC=1`) merge sort.
 local sort_ints_asc(xs: [int]) -> [int] {
   n = xs.len;
   if n <= 1 { xs } else {
@@ -239,42 +239,27 @@ local sort_ints_asc(xs: [int]) -> [int] {
       initial width = 1;
       while width < n;
       next = loop {
-        initial lo = 0;
+        initial start = 0;
+        initial i = 0;
+        initial j = min(width, n);
         initial .out: [int] = [];
-        while lo < n;
-        mid = min(lo + width, n);
-        hi = min(lo + width * 2, n);
-        merged = loop {
-          initial .i = lo;
-          initial .j = mid;
-          initial .acc = out;
-          while i < mid && j < hi;
-          ei = arr[i] else #outOfBounds -> 0;
-          ej = arr[j] else #outOfBounds -> 0;
-          if ei <= ej {
-            acc' = acc.push(ei);
-            i' = i + 1;
-          } else {
-            acc' = acc.push(ej);
-            j' = j + 1;
-          };
+        while out.len < n;
+        mid = min(start + width, n);
+        end = min(start + width * 2, n);
+        take_j = if i >= mid { true } else if j >= end { false } else {
+          (arr[i] else #outOfBounds -> 0) > (arr[j] else #outOfBounds -> 0)
         };
-        t1 = loop {
-          initial i = merged.i;
-          initial .acc = merged.acc;
-          while i < mid;
-          acc' = acc.push(arr[i] else #outOfBounds -> 0);
-          i' = i + 1;
-        }.acc;
-        t2 = loop {
-          initial j = merged.j;
-          initial .acc = t1;
-          while j < hi;
-          acc' = acc.push(arr[j] else #outOfBounds -> 0);
-          j' = j + 1;
-        }.acc;
-        out' = t2;
-        lo' = hi;
+        out' = out.push(if take_j then (arr[j] else #outOfBounds -> 0) else (arr[i] else #outOfBounds -> 0));
+        ni = if take_j then i else i + 1;
+        nj = if take_j then j + 1 else j;
+        if ni >= mid && nj >= end {
+          start' = end;
+          i' = end;
+          j' = min(end + width, n);
+        } else {
+          i' = ni;
+          j' = nj;
+        };
       }.out;
       arr' = next;
       width' = width * 2;

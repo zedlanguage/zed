@@ -64,7 +64,7 @@ validate_nway_shapes(
     initial .ar = arena;
     initial .shapes: [CollShape] = [];
     initial .err: DiagDoc | #none = #none;
-    while i < inputs.len && match err { #none -> true, _ -> false };
+    while i < inputs.len && err is #none;
     inp = inputs[i] else #outOfBounds -> def_in;
     r = extract_collection_shape(ar, inp.ty);
     ar' = r.arena;
@@ -87,13 +87,13 @@ validate_nway_shapes(
       def_sh = dummy_coll_shape(st.ar);
       compat_err = loop i {
         initial .bad: DiagDoc | #none = #none;
-        while i < st.shapes.len && match bad { #none -> true, _ -> false };
+        while i < st.shapes.len && bad is #none;
         si = st.shapes[i] else #outOfBounds -> def_sh;
         spi = (inputs[i] else #outOfBounds -> def_in).span;
         inner = loop {
           initial j = i + 1;
           initial .ibad: DiagDoc | #none = #none;
-          while j < st.shapes.len && match ibad { #none -> true, _ -> false };
+          while j < st.shapes.len && ibad is #none;
           sj = st.shapes[j] else #outOfBounds -> def_sh;
           spj = (inputs[j] else #outOfBounds -> def_in).span;
           chk = check_key_carrier_compat(
@@ -106,7 +106,7 @@ validate_nway_shapes(
             spj,
             call_span,
           );
-          if match chk { #none -> false, _ -> true } {
+          if chk is not #none {
             ibad' = chk;
           };
           j' = j + 1;
@@ -139,14 +139,14 @@ check_nway_disjoint(arena: TypeArena, interner: StringInterner, shapes: [CollSha
     initial .ar = arena;
     initial .needs_ae = false;
     initial .err: DiagDoc | #none = #none;
-    while i < shapes.len && match err { #none -> true, _ -> false };
+    while i < shapes.len && err is #none;
     si = shapes[i] else #outOfBounds -> def_sh;
     sub = loop {
       initial j = i + 1;
       initial .sar = ar;
       initial .sae = needs_ae;
       initial .serr: DiagDoc | #none = #none;
-      while j < shapes.len && match serr { #none -> true, _ -> false };
+      while j < shapes.len && serr is #none;
       sj = shapes[j] else #outOfBounds -> def_sh;
       rg = arena_inter(sar, [si.guarantee, sj.guarantee]);
       if !is_empty_sound(rg.arena, rg.id) {

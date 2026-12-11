@@ -88,11 +88,12 @@ local flow_dep_register(g: FlowDepGraph, item: int, deps: FlowReadDeps) -> FlowD
     d = deps.defs[i] else #outOfBounds -> DefId(raw: 0);
     k = s1_int_to_str(d.raw) ++ ":" ++ is_s;
     if !cur.def_seen.contains(k) {
-      prev: [int] = cur.def_readers.get(d.raw) else #notFound -> [];
-      cur' = cur with {
-        def_seen = cur.def_seen.insert(k),
-        def_readers = cur.def_readers.set(d.raw, prev.push(item)),
-      };
+      dr0 = cur.def_readers;
+      c0 = cur with { def_readers = Map() };
+      ev: [int] = [];
+      prev: [int] = dr0.get(d.raw) else #notFound -> ev;
+      dr1 = dr0.set(d.raw, ev);
+      cur' = c0 with { def_seen = c0.def_seen.insert(k), def_readers = dr1.set(d.raw, prev.push(item)) };
     };
   }.cur;
   g2 = loop j {
@@ -101,11 +102,12 @@ local flow_dep_register(g: FlowDepGraph, item: int, deps: FlowReadDeps) -> FlowD
     f = deps.fns[j] else #outOfBounds -> 0;
     k = s1_int_to_str(f) ++ ":" ++ is_s;
     if !cur.fn_seen.contains(k) {
-      prev: [int] = cur.fn_readers.get(f) else #notFound -> [];
-      cur' = cur with {
-        fn_seen = cur.fn_seen.insert(k),
-        fn_readers = cur.fn_readers.set(f, prev.push(item)),
-      };
+      fr0 = cur.fn_readers;
+      c0 = cur with { fn_readers = Map() };
+      ev: [int] = [];
+      prev: [int] = fr0.get(f) else #notFound -> ev;
+      fr1 = fr0.set(f, ev);
+      cur' = c0 with { fn_seen = c0.fn_seen.insert(k), fn_readers = fr1.set(f, prev.push(item)) };
     };
   }.cur;
   loop m {
@@ -114,10 +116,14 @@ local flow_dep_register(g: FlowDepGraph, item: int, deps: FlowReadDeps) -> FlowD
     sd = deps.struct_defaults[m] else #outOfBounds -> "";
     k = sd ++ ":" ++ is_s;
     if !cur.struct_seen.contains(k) {
-      prev: [int] = cur.struct_readers.get(sd) else #notFound -> [];
-      cur' = cur with {
-        struct_seen = cur.struct_seen.insert(k),
-        struct_readers = cur.struct_readers.set(sd, prev.push(item)),
+      sr0 = cur.struct_readers;
+      c0 = cur with { struct_readers = Map() };
+      ev: [int] = [];
+      prev: [int] = sr0.get(sd) else #notFound -> ev;
+      sr1 = sr0.set(sd, ev);
+      cur' = c0 with {
+        struct_seen = c0.struct_seen.insert(k),
+        struct_readers = sr1.set(sd, prev.push(item)),
       };
     };
   }.cur

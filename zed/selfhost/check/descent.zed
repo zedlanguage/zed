@@ -89,7 +89,7 @@ local analyze_one_scc(
     inner_d = ex[0];
     annots = ex[1];
     body_e = callable_body(ast, inner_d);
-    if !(body_e is #none) {
+    if body_e is not #none {
       sig = fn_sigs.get(inner_d);
       if !(sig is #notFound) && !tab.verdicts.contains(inner_d) {
         scc_set' = scc_set.set(inner_d, true);
@@ -159,8 +159,10 @@ analyze_unit_termination(
       site -> match site.enclosing_def {
         #none -> m,
         ow -> {
-          prev: [NonTotalCallSite] = m.get(ow) else #notFound -> [];
-          m.set(ow, prev.push(site))
+          ev: [NonTotalCallSite] = [];
+          prev: [NonTotalCallSite] = m.get(ow) else #notFound -> ev;
+          m0 = m.set(ow, ev);
+          m0.set(ow, prev.push(site))
         },
       },
     };

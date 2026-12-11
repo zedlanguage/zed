@@ -114,17 +114,10 @@ local pat_has_or(ast: AstArena, root: PatId) -> bool {
         found' = true;
       },
       #tuple(items) -> {
-        stack' = rest.concat(items);
+        stack' = push_mc_pids(rest, items);
       },
       #atom(pa) -> {
-        s1 = rest.concat(pa.ordered);
-        s2 = loop i {
-          initial .s = s1;
-          while i < pa.fields.len;
-          f = pa.fields[i] else #outOfBounds -> dummy_pf();
-          s' = match f.pat { #none -> s, sub -> s.push(sub) };
-        }.s;
-        stack' = s2;
+        stack' = push_mc_field_pats(push_mc_pids(rest, pa.ordered), pa.fields);
       },
       #record(fields) -> {
         s2 = loop i {
@@ -136,13 +129,7 @@ local pat_has_or(ast: AstArena, root: PatId) -> bool {
         stack' = s2;
       },
       #ctor(pc) -> {
-        s2 = loop i {
-          initial .s = rest;
-          while i < pc.fields.len;
-          f = pc.fields[i] else #outOfBounds -> dummy_pf();
-          s' = match f.pat { #none -> s, sub -> s.push(sub) };
-        }.s;
-        stack' = s2;
+        stack' = push_mc_field_pats(rest, pc.fields);
       },
       _ -> {
         stack' = rest;
@@ -150,6 +137,20 @@ local pat_has_or(ast: AstArena, root: PatId) -> bool {
     };
   }.found
 }
+
+/// Appends all pattern handles in [items] onto [dst] in-place (`RC=1`).
+local push_mc_pids(dst: [PatId], items: [PatId]) -> [PatId] = loop i {
+  initial .acc = dst;
+  while i < items.len;
+  acc' = match items[i] { #outOfBounds -> acc, v -> acc.push(v) };
+}.acc;
+
+/// Appends all present field sub-patterns of [fs] onto [dst] in-place (`RC=1`).
+local push_mc_field_pats(dst: [PatId], fs: [PatField]) -> [PatId] = loop i {
+  initial .acc = dst;
+  while i < fs.len;
+  acc' = match fs[i] { #outOfBounds -> acc, f -> match f.pat { #none -> acc, sub -> acc.push(sub) } };
+}.acc;
 
 /// Synthetic fallback `PatField` for unreachable bounds guards.
 local dummy_pf() -> PatField = PatField(name: SymId(raw: 0), pat: #none, span: span_synthetic());
@@ -243,7 +244,7 @@ prepare_match_arm(
   } else { (env, #none) };
   (e1, pats1, lowered) = lower_ast_pat_with_ty(e0, ast, resolved, it, st.pats, arm.pat, st.scrutinee_ty);
   e2 = check_arm_pat_soundness(e1, ast, it, st.tracker, pats1, lowered, arm.pat);
-  has_guard = match arm.guard { #none -> false, _ -> true };
+  has_guard = arm.guard is not #none;
   (e3, tr1, outcome) = match tracker_check_arm(st.tracker, e2.arena, pats1, st.idx, lowered.root, has_guard) {
     #ok(out) -> (e2 with { arena = out.arena }, out.tracker, out.outcome),
     #refusal(r) -> (

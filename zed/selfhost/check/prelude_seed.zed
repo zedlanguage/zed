@@ -58,53 +58,61 @@ prelude_extra_type_names() -> [Utf8String] = [
   "Lines",
 ];
 
+/// Appends all strings in [items] onto [dst] in-place (`RC=1`).
+local push_prelude_names(dst: [Utf8String], items: [Utf8String]) -> [Utf8String] = loop i {
+  initial .acc = dst;
+  while i < items.len;
+  acc' = match items[i] { #outOfBounds -> acc, s -> acc.push(s) };
+}.acc;
+
 /// Standard prelude extra function/constructor names seeded for collections, AD/symbolic, PMU, and ports.
-prelude_extra_func_names() -> [Utf8String] = [
-  "Map",
-  "Set",
-  "Bytes",
-  "Seq",
-  "IntervalSet",
-  "classes",
-  "reindex",
-  "discard",
-  "discardTopDown",
-  "joinN",
-  "zipN",
-  "intervalJoin",
-  "rangeUnion",
-  "rangeIntersect",
-  "rangeDiff",
-  "join3",
-  "diff",
-  "jvp",
-  "vjp",
-  "grad",
-  "gradient",
-  "hvp",
-  "derivative",
-  "simplify",
-  "expand",
-  "bitXor",
-  "bitAnd",
-  "bitOr",
-  "shl",
-  "shr",
-  "Facet",
-  "flat",
-  "pmu_open",
-  "pmu_start",
-  "pmu_stop_read",
-  "pmu_close",
-  "heap_alloc_bytes",
-  "heap_live_objects",
-  "keypaths",
-  "keypath_shard",
-  "char32",
-  "mix",
-]
-  .concat(STREAM_PRELUDE_FUNCS)
-  .concat(PORT_PRELUDE_FUNCS);
+prelude_extra_func_names() -> [Utf8String] {
+  base = [
+    "Map",
+    "Set",
+    "Bytes",
+    "Seq",
+    "IntervalSet",
+    "classes",
+    "reindex",
+    "discard",
+    "discardTopDown",
+    "joinN",
+    "zipN",
+    "intervalJoin",
+    "rangeUnion",
+    "rangeIntersect",
+    "rangeDiff",
+    "join3",
+    "diff",
+    "jvp",
+    "vjp",
+    "grad",
+    "gradient",
+    "hvp",
+    "derivative",
+    "simplify",
+    "expand",
+    "bitXor",
+    "bitAnd",
+    "bitOr",
+    "shl",
+    "shr",
+    "Facet",
+    "flat",
+    "pmu_open",
+    "pmu_start",
+    "pmu_stop_read",
+    "pmu_close",
+    "heap_alloc_bytes",
+    "heap_live_objects",
+    "keypaths",
+    "keypath_shard",
+    "char32",
+    "mix",
+  ];
+  push_prelude_names(push_prelude_names(base, STREAM_PRELUDE_FUNCS), PORT_PRELUDE_FUNCS)
+}
 
 /// Builds the canonical structural record type for prelude `MainArgs` (`design/03-06 §6.4`).
 make_main_args_type(arena: TypeArena, it: StringInterner) -> (TypeArena, StringInterner, TypeId) {

@@ -147,10 +147,8 @@ local poly_neg(p: IntPoly) -> IntPoly {
 /// Worklist step for iterative `TheoryExpr` -> [IntPoly] conversion.
 local type PolyStep = #visit(TheoryExpr) | #neg | #add | #sub | #mul;
 
-/// Pops one [IntPoly] from [out].
-local pop_poly(out: [IntPoly]) -> ([IntPoly], IntPoly) = if out.len == 0 { ([], poly_zero()) } else {
-  (out.slice(0, out.len - 1), out[out.len - 1] else #outOfBounds -> poly_zero())
-};
+/// Pops one [IntPoly] from [out] in-place (`RC=1`).
+local pop_poly(out: [IntPoly]) -> ([IntPoly], IntPoly) = out.pop() else #empty -> ([], poly_zero());
 
 /// Applies one `#visit(node)` step for [to_int_poly], returning `(ok, next_stack, next_out)`.
 local step_visit_poly(node: TheoryExpr, rest: [PolyStep], out: [IntPoly]) -> (
@@ -188,8 +186,7 @@ local to_int_poly(expr: TheoryExpr) -> IntPoly | #none {
     initial .out: [IntPoly] = [];
     initial .ok = true;
     while stack.len > 0 && ok;
-    step = stack[stack.len - 1] else #outOfBounds -> #neg;
-    rest = stack.slice(0, stack.len - 1);
+    (rest, step) = stack.pop() else #empty -> ([], #neg);
     (ok2, st2, o2) = match step {
       #visit(node) -> step_visit_poly(node, rest, out),
       #neg -> {
@@ -253,7 +250,7 @@ local find_poly_counterexample(diff: IntPoly, binders: [SymId], interner: String
   total = int_pow(4, n);
   found = loop idx {
     initial .wit: Utf8String | #none = #none;
-    while idx < total && match wit { #none -> true, _ -> false };
+    while idx < total && wit is #none;
     env = loop j {
       initial cur = idx;
       initial .m: Map(int, int) = Map();
@@ -280,20 +277,18 @@ local find_poly_counterexample(diff: IntPoly, binders: [SymId], interner: String
 /// Worklist step for iterative boolean expression evaluation.
 local type BoolEvalStep = #visit(TheoryExpr) | #not | #bin(TheoryBinOp);
 
-/// Pops one boolean value from [out].
-local pop_bool(out: [bool]) -> ([bool], bool) = if out.len == 0 { ([], false) } else {
-  (out.slice(0, out.len - 1), out[out.len - 1] else #outOfBounds -> false)
-};
+/// Pops one boolean value from [out] in-place (`RC=1`).
+local pop_bool(out: [bool]) -> ([bool], bool) = out.pop() else #empty -> ([], false);
 
 /// Evaluates boolean `TheoryExpr` [expr] under assignment [env].
 local eval_bool_expr(expr: TheoryExpr, env: Map(int, bool)) -> bool | #none {
+  empty_bs: [BoolEvalStep] = [];
   st = loop {
     initial stack: [BoolEvalStep] = [#visit(expr)];
     initial .out: [bool] = [];
     initial .ok = true;
     while stack.len > 0 && ok;
-    step = stack[stack.len - 1] else #outOfBounds -> #not;
-    rest = stack.slice(0, stack.len - 1);
+    (rest, step) = stack.pop() else #empty -> (empty_bs, #not);
     match step {
       #visit(node) -> match node {
         #val(v) -> match v {
@@ -367,7 +362,7 @@ local eval_bool_law(
   count = shl(1, binders.len);
   res = loop mask {
     initial .verdict: ModelLawDischarge | #none = #none;
-    while mask < count && match verdict { #none -> true, _ -> false };
+    while mask < count && verdict is #none;
     env = loop i {
       initial .m: Map(int, bool) = Map();
       while i < binders.len;

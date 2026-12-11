@@ -44,50 +44,42 @@ local sub_ok(env: TypeEnv, sub: TypeId, sup: TypeId) -> bool = match is_subtype(
 local carrier_subset(cand: CarrierMask, expected: CarrierMask) -> bool = !carrier_mask_is_empty(cand)
   && bitAnd(carrier_mask_bits(cand), bitXor(carrier_mask_bits(expected), -1)) == 0;
 
-/// Merges two sorted [TopCandidateEntry] slices in `$O(a + b)` time by `(name, def.raw)`.
-local merge_top_entries(a: [TopCandidateEntry], b: [TopCandidateEntry]) -> [TopCandidateEntry] {
-  def_e = TopCandidateEntry(name: "", def: DefId(raw: -1), is_zero_arg_fn: false, ty: TypeId(raw: 0));
-  loop {
-    initial i = 0;
-    initial j = 0;
-    initial .out: [TopCandidateEntry] = [];
-    while i < a.len || j < b.len;
-    if i >= a.len {
-      out' = out.push(b[j] else #outOfBounds -> def_e);
-      j' = j + 1;
-    } else if j >= b.len {
-      out' = out.push(a[i] else #outOfBounds -> def_e);
-      i' = i + 1;
-    } else {
-      ea = a[i] else #outOfBounds -> def_e;
-      eb = b[j] else #outOfBounds -> def_e;
-      c = s5a_str_cmp(ea.name, eb.name);
-      if c < 0 || c == 0 && ea.def.raw <= eb.def.raw {
-        out' = out.push(ea);
-        i' = i + 1;
-      } else {
-        out' = out.push(eb);
-        j' = j + 1;
-      };
-    };
-  }.out
-}
-
-/// Iterative bottom-up `$O(N \log N)` merge sort for [TopCandidateEntry] slices.
+/// Flat bottom-up `$O(N \log N)` (`RC=1`) merge sort for [TopCandidateEntry] slices.
 local sort_top_entries(xs: [TopCandidateEntry]) -> [TopCandidateEntry] = if xs.len <= 1 { xs } else {
+  n = xs.len;
+  def_e = TopCandidateEntry(name: "", def: DefId(raw: -1), is_zero_arg_fn: false, ty: TypeId(raw: 0));
   loop {
     initial width = 1;
     initial .cur = xs;
-    while width < cur.len;
+    while width < n;
     next = loop {
-      initial pos = 0;
-      initial .acc: [TopCandidateEntry] = [];
-      while pos < cur.len;
-      mid = min(pos + width, cur.len);
-      hi = min(pos + width * 2, cur.len);
-      acc' = acc.concat(merge_top_entries(cur.slice(pos, mid), cur.slice(mid, hi)));
-      pos' = hi;
-    }.acc;
+      initial start = 0;
+      initial i = 0;
+      initial j = min(width, n);
+      initial .out: [TopCandidateEntry] = [];
+      while out.len < n;
+      mid = min(start + width, n);
+      end = min(start + width * 2, n);
+      take_j = if i >= mid { true } else if j >= end { false } else {
+        ea = cur[i] else #outOfBounds -> def_e;
+        eb = cur[j] else #outOfBounds -> def_e;
+        c = s5a_str_cmp(ea.name, eb.name);
+        c > 0 || c == 0 && ea.def.raw > eb.def.raw
+      };
+      out' = out.push(
+        if take_j then (cur[j] else #outOfBounds -> def_e) else (cur[i] else #outOfBounds -> def_e),
+      );
+      ni = if take_j then i else i + 1;
+      nj = if take_j then j + 1 else j;
+      if ni >= mid && nj >= end {
+        start' = end;
+        i' = end;
+        j' = min(end + width, n);
+      } else {
+        i' = ni;
+        j' = nj;
+      };
+    }.out;
     cur' = next;
     width' = width * 2;
   }.cur
@@ -160,103 +152,93 @@ ensure_top_hole_index(idx: TopHoleIndex, env: TypeEnv, inputs: CheckInputs) -> T
       },
       c -> {
         ci = carrier_bit_index(c);
-        cur: [TopCandidateEntry] = by_c[ci] else #outOfBounds -> [];
-        by_c' = if ci >= 0 && ci < by_c.len { by_c.set(ci, cur.push(ent)) else #outOfBounds -> [] } else {
-          by_c
-        };
+        ec: [TopCandidateEntry] = [];
+        cur = by_c[ci] else #outOfBounds -> ec;
+        by_c' = if ci >= 0 && ci < by_c.len {
+          by0: [[TopCandidateEntry]] = by_c.set(ci, ec) else #outOfBounds -> [];
+          by0.set(ci, cur.push(ent)) else #outOfBounds -> []
+        } else { by_c };
       },
     };
   };
   TopHoleIndex(built: true, by_carrier: part.by_c, multi_carrier: part.multi)
 };
 
-/// Iterative `$O(N \log N)` merge sort for `(name, TypeId)` local candidates.
+/// Flat `$O(N \log N)` (`RC=1`) merge sort for `(name, TypeId)` local candidates.
 local sort_local_pairs(xs: [(Utf8String, TypeId)]) -> [(Utf8String, TypeId)] = if xs.len <= 1 { xs } else {
+  n = xs.len;
   def_p = ("", TypeId(raw: 0));
   loop {
     initial width = 1;
     initial .cur = xs;
-    while width < cur.len;
+    while width < n;
     next = loop {
-      initial pos = 0;
-      initial .acc: [(Utf8String, TypeId)] = [];
-      while pos < cur.len;
-      mid = min(pos + width, cur.len);
-      hi = min(pos + width * 2, cur.len);
-      a = cur.slice(pos, mid);
-      b = cur.slice(mid, hi);
-      m = loop {
-        initial ia = 0;
-        initial ib = 0;
-        initial .out: [(Utf8String, TypeId)] = [];
-        while ia < a.len || ib < b.len;
-        if ia >= a.len {
-          out' = out.push(b[ib] else #outOfBounds -> def_p);
-          ib' = ib + 1;
-        } else if ib >= b.len {
-          out' = out.push(a[ia] else #outOfBounds -> def_p);
-          ia' = ia + 1;
-        } else {
-          pa = a[ia] else #outOfBounds -> def_p;
-          pb = b[ib] else #outOfBounds -> def_p;
-          if s5a_str_cmp(pa[0], pb[0]) <= 0 {
-            out' = out.push(pa);
-            ia' = ia + 1;
-          } else {
-            out' = out.push(pb);
-            ib' = ib + 1;
-          };
-        };
-      }.out;
-      acc' = acc.concat(m);
-      pos' = hi;
-    }.acc;
+      initial start = 0;
+      initial i = 0;
+      initial j = min(width, n);
+      initial .out: [(Utf8String, TypeId)] = [];
+      while out.len < n;
+      mid = min(start + width, n);
+      end = min(start + width * 2, n);
+      take_j = if i >= mid { true } else if j >= end { false } else {
+        pa = cur[i] else #outOfBounds -> def_p;
+        pb = cur[j] else #outOfBounds -> def_p;
+        s5a_str_cmp(pa[0], pb[0]) > 0
+      };
+      out' = out.push(
+        if take_j then (cur[j] else #outOfBounds -> def_p) else (cur[i] else #outOfBounds -> def_p),
+      );
+      ni = if take_j then i else i + 1;
+      nj = if take_j then j + 1 else j;
+      if ni >= mid && nj >= end {
+        start' = end;
+        i' = end;
+        j' = min(end + width, n);
+      } else {
+        i' = ni;
+        j' = nj;
+      };
+    }.out;
     cur' = next;
     width' = width * 2;
   }.cur
 };
 
-/// Iterative `$O(K \log K)` merge sort for [HoleCandidate] entries by canonical `name`.
+/// Flat `$O(K \log K)` (`RC=1`) merge sort for [HoleCandidate] entries by canonical `name`.
 local sort_hole_candidates(xs: [HoleCandidate]) -> [HoleCandidate] = if xs.len <= 1 { xs } else {
+  n = xs.len;
   def_c = HoleCandidate(name: "", ty: "", replacement: "");
   loop {
     initial width = 1;
     initial .cur = xs;
-    while width < cur.len;
+    while width < n;
     next = loop {
-      initial pos = 0;
-      initial .acc: [HoleCandidate] = [];
-      while pos < cur.len;
-      mid = min(pos + width, cur.len);
-      hi = min(pos + width * 2, cur.len);
-      a = cur.slice(pos, mid);
-      b = cur.slice(mid, hi);
-      m = loop {
-        initial ia = 0;
-        initial ib = 0;
-        initial .out: [HoleCandidate] = [];
-        while ia < a.len || ib < b.len;
-        if ia >= a.len {
-          out' = out.push(b[ib] else #outOfBounds -> def_c);
-          ib' = ib + 1;
-        } else if ib >= b.len {
-          out' = out.push(a[ia] else #outOfBounds -> def_c);
-          ia' = ia + 1;
-        } else {
-          ca = a[ia] else #outOfBounds -> def_c;
-          cb = b[ib] else #outOfBounds -> def_c;
-          if s5a_str_cmp(ca.name, cb.name) <= 0 {
-            out' = out.push(ca);
-            ia' = ia + 1;
-          } else {
-            out' = out.push(cb);
-            ib' = ib + 1;
-          };
-        };
-      }.out;
-      acc' = acc.concat(m);
-      pos' = hi;
-    }.acc;
+      initial start = 0;
+      initial i = 0;
+      initial j = min(width, n);
+      initial .out: [HoleCandidate] = [];
+      while out.len < n;
+      mid = min(start + width, n);
+      end = min(start + width * 2, n);
+      take_j = if i >= mid { true } else if j >= end { false } else {
+        ca = cur[i] else #outOfBounds -> def_c;
+        cb = cur[j] else #outOfBounds -> def_c;
+        s5a_str_cmp(ca.name, cb.name) > 0
+      };
+      out' = out.push(
+        if take_j then (cur[j] else #outOfBounds -> def_c) else (cur[i] else #outOfBounds -> def_c),
+      );
+      ni = if take_j then i else i + 1;
+      nj = if take_j then j + 1 else j;
+      if ni >= mid && nj >= end {
+        start' = end;
+        i' = end;
+        j' = min(end + width, n);
+      } else {
+        i' = ni;
+        j' = nj;
+      };
+    }.out;
     cur' = next;
     width' = width * 2;
   }.cur

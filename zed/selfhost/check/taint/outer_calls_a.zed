@@ -99,7 +99,11 @@ local join_outer_arg_taints(
 /// Updated [TaintBuilder].
 push_outer_param_fn_call(b: TaintBuilder, nid: int, call: OuterParamFnCall) -> TaintBuilder = if nid < 0
   || nid >= b.node_outer_param_fn_calls.len { b } else {
-  list: [OuterParamFnCall] = b.node_outer_param_fn_calls[nid] else #outOfBounds -> [];
+  all0 = b.node_outer_param_fn_calls;
+  b0 = b with { node_outer_param_fn_calls = [] };
+  ev: [OuterParamFnCall] = [];
+  list: [OuterParamFnCall] = all0[nid] else #outOfBounds -> ev;
+  all1: [[OuterParamFnCall]] = all0.set(nid, ev) else #outOfBounds -> [];
   hit = loop i {
     initial .idx = -1;
     while i < list.len && idx < 0;
@@ -121,8 +125,8 @@ push_outer_param_fn_call(b: TaintBuilder, nid: int, call: OuterParamFnCall) -> T
     upd = ex with { args = merged_args, chained_args = merged_chain };
     if hit < list.len then (list.set(hit, upd) else #outOfBounds -> []) else list
   };
-  all_next = b.node_outer_param_fn_calls.set(nid, next_list) else #outOfBounds -> [];
-  b with { node_outer_param_fn_calls = all_next }
+  all_next = all1.set(nid, next_list) else #outOfBounds -> [];
+  b0 with { node_outer_param_fn_calls = all_next }
 };
 
 /// Returns `true` iff [expr] directly names a formal parameter of node [nid].

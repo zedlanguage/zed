@@ -113,9 +113,11 @@ local tuple_elem_types(arena0: TypeArena, ty: TypeId, want: int) -> (
           c_next = loop k {
             initial .cs = cols;
             while k < want;
-            cur: [TypeId] = cs[k] else #outOfBounds -> [];
+            ev: [TypeId] = [];
+            cur: [TypeId] = cs[k] else #outOfBounds -> ev;
             it = items[k] else #outOfBounds -> arena0.never;
-            cs' = cs.set(k, cur.push(it)) else #outOfBounds -> cs;
+            cs0: [[TypeId]] = if k < cs.len then (cs.set(k, ev) else #outOfBounds -> []) else cs;
+            cs' = if k < cs0.len then (cs0.set(k, cur.push(it)) else #outOfBounds -> []) else cs0;
           }.cs;
           (c_next, true)
         },

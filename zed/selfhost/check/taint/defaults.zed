@@ -88,10 +88,14 @@ lookup_resolution_taint(b: TaintBuilder, res: Resolution | #none, locals: Map(in
           cur -> {
             k = s1_int_to_str(def_id.raw) ++ ":" ++ s1_int_to_str(cur);
             if b.def_reader_seen.contains(k) { b } else {
-              prev: [int] = b.def_readers.get(def_id.raw) else #notFound -> [];
-              b with {
-                def_reader_seen = b.def_reader_seen.insert(k),
-                def_readers = b.def_readers.set(def_id.raw, prev.push(cur)),
+              dr0 = b.def_readers;
+              b0 = b with { def_readers = Map() };
+              ev: [int] = [];
+              prev: [int] = dr0.get(def_id.raw) else #notFound -> ev;
+              dr1 = dr0.set(def_id.raw, ev);
+              b0 with {
+                def_reader_seen = b0.def_reader_seen.insert(k),
+                def_readers = dr1.set(def_id.raw, prev.push(cur)),
               }
             }
           },
@@ -283,7 +287,7 @@ eval_control_taint(b: TaintBuilder, expr: Expr, expr_vals: Map(int, TaintVal)) -
     res with { domain = taint_set_join(res.domain, d1) }
   },
   #block(blk) -> {
-    no_tail = match blk.tail { #none -> true, _ -> false };
+    no_tail = blk.tail is #none;
     o0 = match blk.tail { #none -> taint_val_clean(), t -> live_expr_val(b, t, expr_vals) };
     loop i {
       initial .acc = o0;
@@ -320,7 +324,7 @@ wire_omitted_param_default_edges(
     initial .h = false;
     while i < meta.params.len && !h;
     p = meta.params[i] else #outOfBounds -> sentinel_param_taint_info();
-    h' = match p.default_nid { #none -> false, _ -> true };
+    h' = p.default_nid is not #none;
   }.h;
   if !has_any { gb } else {
     pidxs = map_call_arg_param_indices(meta, args, param_offset);

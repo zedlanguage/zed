@@ -194,7 +194,7 @@ local parse_tuple_idx_list(s: Utf8String) -> [int] | #none {
         initial .good = true;
         while j < seg.byte_len && good;
         b = seg.byte_at(j) else #outOfBounds -> 0;
-        if b >= 48 && b <= 57 {
+        if b is int[48..=57] {
           acc' = acc * 10 + (b - 48);
         } else {
           good' = false;

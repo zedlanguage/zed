@@ -195,6 +195,13 @@ record_expr_edges(
   _ -> b,
 };
 
+/// Appends all expression handles in [items] onto [dst] in-place (`RC=1`).
+local push_fe_exprs(dst: [ExprId], items: [ExprId]) -> [ExprId] = loop i {
+  initial .acc = dst;
+  while i < items.len;
+  acc' = match items[i] { #outOfBounds -> acc, e -> acc.push(e) };
+}.acc;
+
 /// Pushes index-key expressions onto [stack].
 ///
 /// ## Params
@@ -235,8 +242,8 @@ local push_block_children(ast: AstArena, stmts: [StmtId], tail: ExprId | #none, 
       #expr(e) -> out.push(e),
       #while(e) -> out.push(e),
       #until(e) -> out.push(e),
-      #return(es) -> out.concat(es),
-      #push(p) -> out.push(p.value).concat(p.target.keys),
+      #return(es) -> push_fe_exprs(out, es),
+      #push(p) -> push_fe_exprs(out.push(p.value), p.target.keys),
       #initial(ini) -> {
         o1 = out.push(ini.value);
         match ini.target {
@@ -259,7 +266,7 @@ local push_block_children(ast: AstArena, stmts: [StmtId], tail: ExprId | #none, 
         match arena_decl(ast, did) {
           #bind(b) -> out.push(b.value),
           #expr(e) -> out.push(e),
-          #push(p) -> out.push(p.value).concat(p.target.keys),
+          #push(p) -> push_fe_exprs(out.push(p.value), p.target.keys),
           #indexedDef(ix) -> push_index_keys(ix.keys, out).push(ix.value),
           _ -> out,
         }
@@ -270,6 +277,7 @@ local push_block_children(ast: AstArena, stmts: [StmtId], tail: ExprId | #none, 
   match tail { #none -> s1, t -> s1.push(t) }
 }
 
+/// Pushes live sub-expressions of compound AST node [expr] onto worklist [stack].
 ///
 /// ## Params
 /// - [dead]: Dead-branch table.
@@ -303,8 +311,8 @@ local push_live_compound_children(
     o2 = match fx.guard { #none -> o1, g -> o1.push(g) };
     o2.push(fx.body)
   },
-  #tuple(xs) -> stack.concat(xs),
-  #array(xs) -> stack.concat(xs),
+  #tuple(xs) -> push_fe_exprs(stack, xs),
+  #array(xs) -> push_fe_exprs(stack, xs),
   #parBool(pb) -> loop i {
     initial .out = stack;
     while i < pb.operands.len;
@@ -315,7 +323,7 @@ local push_live_compound_children(
   }.out,
   #display(d) -> match d {
     #empty -> stack,
-    #set(xs) -> stack.concat(xs),
+    #set(xs) -> push_fe_exprs(stack, xs),
     #map(ps) -> loop i {
       initial .out = stack;
       while i < ps.len;

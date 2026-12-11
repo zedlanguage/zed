@@ -80,8 +80,10 @@ build_local_by_name(b: TaintBuilder, local_defs: [DefId]) -> Map(Utf8String, [De
     sym -> match interner_resolve(b.interner, sym) {
       #none -> m,
       nm -> {
-        prev: [DefId] = m.get(nm) else #notFound -> [];
-        m.set(nm, prev.push(d))
+        ev: [DefId] = [];
+        prev: [DefId] = m.get(nm) else #notFound -> ev;
+        m0 = m.set(nm, ev);
+        m0.set(nm, prev.push(d))
       },
     },
   };

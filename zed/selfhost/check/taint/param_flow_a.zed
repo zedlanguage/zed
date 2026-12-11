@@ -237,15 +237,19 @@ path_param_map_merge_one(m: PathParamMap, path: [SymId], refs: [ParamFlowRef]) -
     #notFound -> {
       (dedup, _) = merge_param_refs([], refs);
       slot = m.entries.len;
+      bf0 = m.by_first;
+      m0 = m with { by_first = Map() };
       bf = if path.len > 0 {
         f0 = (path[0] else #outOfBounds -> SymId(raw: 0)).raw;
-        prev: [int] = m.by_first.get(f0) else #notFound -> [];
-        m.by_first.set(f0, prev.push(slot))
-      } else { m.by_first };
+        ev: [int] = [];
+        prev: [int] = bf0.get(f0) else #notFound -> ev;
+        bf1 = bf0.set(f0, ev);
+        bf1.set(f0, prev.push(slot))
+      } else { bf0 };
       (
         PathParamMap(
-          entries: m.entries.push(PathParamEntry(path:, refs: dedup)),
-          index: m.index.set(k, slot),
+          entries: m0.entries.push(PathParamEntry(path:, refs: dedup)),
+          index: m0.index.set(k, slot),
           by_first: bf,
         ),
         true,
@@ -307,7 +311,7 @@ attach_param_refs_under_path(
     initial .cur = d1;
     while i < child_fields.entries.len;
     e = child_fields.entries[i] else #outOfBounds -> def_pe;
-    (n, _) = path_param_map_merge_one(cur, prefix.concat(e.path), e.refs);
+    (n, _) = path_param_map_merge_one(cur, push_pfa_syms(prefix, e.path), e.refs);
     cur' = n;
   }.cur
 };
@@ -357,7 +361,7 @@ project_param_refs_path(
     dir' = match project_excluded_paths(r.excluded_paths, path) {
       #none -> dir,
       rem -> {
-        nxt = r with { src_path = r.src_path.concat(path), excluded_paths = rem };
+        nxt = r with { src_path = push_pfa_syms(r.src_path, path), excluded_paths = rem };
         merge_param_refs(dir, [nxt])[0]
       },
     };
@@ -406,4 +410,46 @@ expr_flow_val_merge(dst: ExprFlowVal, other: ExprFlowVal) -> ExprFlowVal {
   (pr, _) = merge_param_refs(dst.param_refs, other.param_refs);
   (fpr, _) = path_param_map_merge(dst.field_param_refs, other.field_param_refs);
   ExprFlowVal(sinks:, fns:, field_sinks: fs, field_fns: ff, param_refs: pr, field_param_refs: fpr)
+}
+
+/// Appends all symbols in [items] onto [dst] in-place (`RC=1`).
+local push_pfa_syms(dst: [SymId], items: [SymId]) -> [SymId] = loop i {
+  initial .acc = dst;
+  while i < items.len;
+  acc' = match items[i] { #outOfBounds -> acc, s -> acc.push(s) };
+}.acc;
+
+/// Pops the top [count] flow values from [xs] in-place (`RC=1`), returning `(rest, popped_in_order)`.
+split_flow_vals_tail(xs: [ExprFlowVal], count: int) -> ([ExprFlowVal], [ExprFlowVal]) {
+  if count <= 0 { (xs, []) } else if count >= xs.len { ([], xs) } else {
+    popped = loop {
+      initial .s = xs;
+      initial .rev: [ExprFlowVal] = [];
+      while rev.len < count && s.len > 0;
+      match s.pop() {
+        #empty -> {
+          break;
+        },
+        (s1, v) -> {
+          s' = s1;
+          rev' = rev.push(v);
+        },
+      };
+    };
+    tail = loop {
+      initial .r = popped.rev;
+      initial .out: [ExprFlowVal] = [];
+      while r.len > 0;
+      match r.pop() {
+        #empty -> {
+          break;
+        },
+        (r1, v) -> {
+          r' = r1;
+          out' = out.push(v);
+        },
+      };
+    }.out;
+    (popped.s, tail)
+  }
 }

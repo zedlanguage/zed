@@ -142,13 +142,13 @@ local is_collection_type_syntax(ast: AstArena, it: StringInterner, tid: int) -> 
 /// Returns `true` when [f] carries any cost or memory annotation triggering analysis.
 local fn_has_cost_trigger(f: FnDeclItem) -> bool {
   mc = f.claims.memory_contract;
-  !(f.claims.cost_span is #none)
-    || !(f.claims.work_claim is #none)
-    || !(f.claims.depth_claim is #none)
+  f.claims.cost_span is not #none
+    || f.claims.work_claim is not #none
+    || f.claims.depth_claim is not #none
     || mc.noalloc
     || mc.fused
-    || !(mc.preallocated_bytes is #none)
-    || !(mc.stack_bytes_limit is #none)
+    || mc.preallocated_bytes is not #none
+    || mc.stack_bytes_limit is not #none
 }
 
 /// Collects function items and parses their cost/memory annotations.
@@ -182,7 +182,7 @@ local collect_unit_fns(ast: AstArena, top_decls: [DeclId], it: StringInterner, r
       #method(m) -> (m.name, m.params, m.body),
       _ -> #none,
     };
-    if !(fn_info is #none) {
+    if fn_info is not #none {
       fi = fn_info;
       sc0 = loop j {
         initial .sc = size_scope_new();
@@ -366,7 +366,7 @@ check_unit_cost_plan(
         cf -> {
           info = EquivFnInfo(
             name: cf.name,
-            has_cost_annot: !(cf.work_claim is #none),
+            has_cost_annot: cf.work_claim is not #none,
             work_ub: cf.facets.cost_with_multipliers,
           );
           m' = m.set(cf.sym.raw, info);

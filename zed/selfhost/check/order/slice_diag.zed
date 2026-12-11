@@ -187,8 +187,7 @@ widen_to_order_carrier(arena: TypeArena, root: TypeId) -> (TypeArena, TypeId) {
     initial work: [TypeId] = [root];
     initial .acc: [TypeId] = [];
     while work.len > 0;
-    ty = work[work.len - 1] else #outOfBounds -> root;
-    rest = work.slice(0, work.len - 1);
+    (rest, ty) = work.pop() else #empty -> ([], root);
     (nw, na) = match arena_get(arena, ty) {
       #int(_) -> (rest, acc.push(arena.int_ty)),
       #boolLit(_) -> (rest, acc.push(arena.bool_ty)),
@@ -197,7 +196,7 @@ widen_to_order_carrier(arena: TypeArena, root: TypeId) -> (TypeArena, TypeId) {
         #f32 -> (rest, acc.push(arena.f32_ty)),
         _ -> (rest, acc.push(ty)),
       },
-      #union(members) -> if members.len > 0 then (rest.concat(members), acc) else (rest, acc.push(ty)),
+      #union(members) -> if members.len > 0 then (push_sd_tids(rest, members), acc) else (rest, acc.push(ty)),
       _ -> (rest, acc.push(ty)),
     };
     work' = nw;
@@ -414,3 +413,10 @@ check_slice_by_key_requirement(
   },
   #unknown -> reject_slice_by_key(#unknown, required_key, output_trivial, ctx),
 };
+
+/// Appends all type handles in [items] onto [dst] in-place (`RC=1`).
+local push_sd_tids(dst: [TypeId], items: [TypeId]) -> [TypeId] = loop i {
+  initial .acc = dst;
+  while i < items.len;
+  acc' = match items[i] { #outOfBounds -> acc, v -> acc.push(v) };
+}.acc;

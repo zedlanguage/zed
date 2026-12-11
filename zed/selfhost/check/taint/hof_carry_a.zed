@@ -422,10 +422,15 @@ record_def_outer_capture(
   joined = outer_captures_join(prev, cap);
   if outer_captures_eq(joined, prev) { b } else {
     readers: [int] = b.def_readers.get(def_id.raw) else #notFound -> [];
-    b with {
-      def_outer_pmask = b.def_outer_pmask.set(def_id.raw, joined),
-      dirty_nodes = b.dirty_nodes.concat(readers),
-    }
+    dn0 = b.dirty_nodes;
+    dop0 = b.def_outer_pmask;
+    b0 = b with { def_outer_pmask = Map(), dirty_nodes = [] };
+    dn1 = loop i {
+      initial .acc = dn0;
+      while i < readers.len;
+      acc' = match readers[i] { #outOfBounds -> acc, r -> acc.push(r) };
+    }.acc;
+    b0 with { def_outer_pmask = dop0.set(def_id.raw, joined), dirty_nodes = dn1 }
   }
 };
 

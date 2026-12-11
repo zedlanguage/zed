@@ -279,7 +279,7 @@ finish_reduce(
   pl = without_atoms(bub.arena, lhs_ty);
   pr = without_atoms(pl.arena, rhs_ty);
   e0 = env with { arena = pr.arena };
-  is_op = match rhs_op { #none -> false, _ -> true };
+  is_op = rhs_op is not #none;
   if type_id_eq(pl.id, e0.arena.never) || !is_op && type_id_eq(pr.id, e0.arena.never) { (e0, bub.id) } else {
     (e1, coll) = extract_reduce_coll(e0, ast, it, lhs, pl.id, true, span);
     (e2, core) = match coll {

@@ -95,10 +95,13 @@ resolve_call_nodes(b: TaintBuilder, call_eid: ExprId, callee: ExprId | #none, ou
           #resSingle(def_id) -> match b.node_idx.get(taint_node_key_str(#defKey(def_id))) {
             #notFound -> match b.local_fn_aliases.get(def_id.raw) {
               #notFound -> out,
-              aliased -> out.concat(aliased),
+              aliased -> push_ff_ints(out, aliased),
             },
             nid -> if !taint_builder_node(b, nid).is_value_bind { out.push(nid) } else {
-              match b.local_fn_aliases.get(def_id.raw) { #notFound -> out, aliased -> out.concat(aliased) }
+              match b.local_fn_aliases.get(def_id.raw) {
+                #notFound -> out,
+                aliased -> push_ff_ints(out, aliased),
+              }
             },
           },
           #resOverload(set_id) -> {
@@ -140,7 +143,7 @@ resolve_method_nodes(b: TaintBuilder, call_eid: ExprId, method: SymId, out: [int
     },
   };
   match sel_hit {
-    #none -> match b.method_defs.get(method.raw) { #notFound -> out, cands -> out.concat(cands) },
+    #none -> match b.method_defs.get(method.raw) { #notFound -> out, cands -> push_ff_ints(out, cands) },
     nid -> out.push(nid),
   }
 }
@@ -288,3 +291,10 @@ try_direct_def_field_flow(
     }
   }
 }
+
+/// Appends all integers in [items] onto [dst] in-place (`RC=1`).
+local push_ff_ints(dst: [int], items: [int]) -> [int] = loop i {
+  initial .acc = dst;
+  while i < items.len;
+  acc' = match items[i] { #outOfBounds -> acc, v -> acc.push(v) };
+}.acc;

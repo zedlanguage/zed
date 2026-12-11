@@ -176,9 +176,14 @@ offset_stack_push(stack: OffsetStack, layer: LayerOffsetMap) -> OffsetStack = Of
 );
 
 /// Composes `bottom.then(top)` so `top` coordinates map through `top` then `bottom` down to base bytes `B`.
-offset_stack_compose(bottom: OffsetStack, top: OffsetStack) -> OffsetStack = OffsetStack(
-  layers: bottom.layers.concat(top.layers),
-);
+offset_stack_compose(bottom: OffsetStack, top: OffsetStack) -> OffsetStack {
+  layers = loop i {
+    initial .acc = bottom.layers;
+    while i < top.layers.len;
+    acc' = match top.layers[i] { #outOfBounds -> acc, l -> acc.push(l) };
+  }.acc;
+  OffsetStack(layers:)
+}
 
 /// Number of stacked offset layers in [stack].
 offset_stack_depth(stack: OffsetStack) -> int = stack.layers.len;

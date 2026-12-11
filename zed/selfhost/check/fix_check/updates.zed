@@ -184,7 +184,7 @@ classify_all_updates(
       },
       upd -> {
         base = upd.base_sym;
-        if !(base is #none) && !rejected.contains(base.raw) {
+        if base is not #none && !rejected.contains(base.raw) {
           match classify_one_update(ast, it, arena, expr_types, pctx, base, upd) {
             #nonMonotone -> {
               rejected' = rejected.set(base.raw, true);

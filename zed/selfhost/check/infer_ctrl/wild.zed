@@ -32,6 +32,13 @@ import types.carrier.{carrier_mask_contains};
 
 import types.union_project.{project_tuple_elem};
 
+/// Appends all type handles in [items] onto [dst] in-place (`RC=1`).
+local push_wild_tids(dst: [TypeId], items: [TypeId]) -> [TypeId] = loop i {
+  initial .acc = dst;
+  while i < items.len;
+  acc' = match items[i] { #outOfBounds -> acc, v -> acc.push(v) };
+}.acc;
+
 /// Returns `true` when [ty] may hold loose failure atoms (concrete atom tags, `#_`, `Any`, or atom-admitting
 /// negations such as `!int`), excluding pure non-atom types such as `!#_`.
 ///
@@ -69,10 +76,10 @@ has_explicit_loose_atoms(arena: TypeArena, ty: TypeId) -> bool = if !has_atoms(a
           stk' = srest;
         },
         #union(items) -> {
-          stk' = srest.concat(items);
+          stk' = push_wild_tids(srest, items);
         },
         #inter(items) -> {
-          stk' = srest.concat(items);
+          stk' = push_wild_tids(srest, items);
         },
         #diff(lhs, _) -> {
           stk' = srest.push(lhs);
@@ -156,7 +163,7 @@ tuple_slot_has_loose_atoms(arena: TypeArena, ty: TypeId, arity: int, slot_idx: i
         visiting' = visiting.remove(id.raw);
         memo' = memo.set(id.raw, r);
         work' = wrest;
-        vals' = vals.slice(0, start).push(r);
+        vals' = pop_bools_to(vals, start).push(r);
       },
       #finishInter(id, count) -> {
         start = max(0, vals.len - count);
@@ -164,7 +171,7 @@ tuple_slot_has_loose_atoms(arena: TypeArena, ty: TypeId, arity: int, slot_idx: i
         visiting' = visiting.remove(id.raw);
         memo' = memo.set(id.raw, r);
         work' = wrest;
-        vals' = vals.slice(0, start).push(r);
+        vals' = pop_bools_to(vals, start).push(r);
       },
       #finishPass(id) -> {
         r = vals[vals.len - 1] else #outOfBounds -> false;
@@ -395,3 +402,10 @@ check_top_level_discard_atoms(
     env3
   }
 }
+
+/// Pops elements from [xs] in-place (`RC=1`) down to length [target].
+local pop_bools_to(xs: [bool], target: int) -> [bool] = loop {
+  initial .s = xs;
+  while s.len > target;
+  s' = match s.pop() { #empty -> [], (s1, _) -> s1 };
+}.s;

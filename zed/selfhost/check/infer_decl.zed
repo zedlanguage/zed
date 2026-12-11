@@ -177,7 +177,12 @@ collect_decl_signature(env0: TypeEnv, inputs: CheckInputs, raw_did: DeclId) -> T
         rty = decl_resolve_receiver_ty(env0, m.receiver);
         recv_sig = ParamSig(name: m.receiver, ty: rty, has_default: false, span: sp);
         (e1, psigs) = lower_params(env0, inputs, m.params);
-        e2 = insert_fn_sig(e1, inputs, def_id, m.name, m.ret_ty, true, sp, [recv_sig].concat(psigs));
+        all_sigs = loop i {
+          initial .acc: [ParamSig] = [recv_sig];
+          while i < psigs.len;
+          acc' = match psigs[i] { #outOfBounds -> acc, s -> acc.push(s) };
+        }.acc;
+        e2 = insert_fn_sig(e1, inputs, def_id, m.name, m.ret_ty, true, sp, all_sigs);
         record_callable_shapes(e2, def_id, m.params, 1, m.ret_ty)
       },
     },

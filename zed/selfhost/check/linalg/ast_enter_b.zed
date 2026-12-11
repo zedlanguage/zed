@@ -99,7 +99,16 @@ lower_ast_linalg_type(
         match c_opt {
           #none -> (e2, ui2, unifier, scope, #none, r2),
           pair -> match lower_shape_dims(dims, ast, ast_it, unifier, scope) {
-            #err(ds) -> (e2, ui2, unifier, scope, #none, r2 with { diagnostics = r2.diagnostics.concat(ds) }),
+            #err(ds) -> {
+              d0 = r2.diagnostics;
+              r2a = r2 with { diagnostics = [] };
+              d1 = loop i {
+                initial .acc = d0;
+                while i < ds.len;
+                acc' = match ds[i] { #outOfBounds -> acc, d -> acc.push(d) };
+              }.acc;
+              (e2, ui2, unifier, scope, #none, r2a with { diagnostics = d1 })
+            },
             #ok(lr) -> {
               lu_eff = match outer_u { #none -> match pair[1] { #none -> unit_one(), u -> u }, u -> u };
               rk = shape_rank(lr[2]);
@@ -320,12 +329,15 @@ enter_expr_discard_forms(ctx: LinalgEvalCtx, ast_it: AstInterner, expr: Expr) ->
   #infixCall(ic) -> enter_discard(ctx, [ic.lhs, ic.rhs]),
   #index(ix) -> enter_discard(ctx, [ix.receiver, ix.index]),
   #range(r) -> enter_discard(ctx, match r.end { #none -> [r.start], e -> [r.start, e] }),
-  #mutMethodCall(mc) -> enter_discard(ctx, [mc.receiver].concat(collect_call_args(mc.args, ast_it)[0])),
-  #withFacet(wf) -> enter_discard(ctx, [wf.base].concat(collect_call_args(wf.args, ast_it)[0])),
+  #mutMethodCall(mc) -> enter_discard(
+    ctx,
+    prepend_la_expr(mc.receiver, collect_call_args(mc.args, ast_it)[0]),
+  ),
+  #withFacet(wf) -> enter_discard(ctx, prepend_la_expr(wf.base, collect_call_args(wf.args, ast_it)[0])),
   #without(wo) -> {
     empty_es: [ExprId] = [];
     xs = match wo.args { #none -> empty_es, a -> collect_call_args(a, ast_it)[0] };
-    enter_discard(ctx, [wo.base].concat(xs))
+    enter_discard(ctx, prepend_la_expr(wo.base, xs))
   },
   #tuple(xs) -> enter_discard(ctx, xs),
   #parBool(pb) -> enter_discard(ctx, pb.operands),
@@ -416,3 +428,10 @@ enter_call_args(
   }.out;
   ctx with { work = w0 }
 }
+
+/// Prepends [head] before all expression handles in [tail] (`RC=1`).
+local prepend_la_expr(head: ExprId, tail: [ExprId]) -> [ExprId] = loop i {
+  initial .acc = [head];
+  while i < tail.len;
+  acc' = match tail[i] { #outOfBounds -> acc, e -> acc.push(e) };
+}.acc;

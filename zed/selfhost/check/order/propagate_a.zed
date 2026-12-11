@@ -290,10 +290,7 @@ local propagate_seq_map_order(
   };
   (ar2, out, mono) = propagate_map_lambda_order(inputs, e2.arena, e2.binder_defs, seq_r, map_fn, elem_ty);
   e3 = e2 with { arena = ar2 };
-  has_fp = match out {
-    #ordered(r) -> match order_key_as_field_path(r.key_id) { #none -> false, _ -> true },
-    _ -> false,
-  };
+  has_fp = match out { #ordered(r) -> order_key_as_field_path(r.key_id) is not #none, _ -> false };
   e4 = if has_fp then preserve_recv_key_type(e3, receiver, call_id, out) else e3;
   e5 = e4 with {
     orders = e4.orders with { plans = e4.orders.plans.set(call_id, #mapOrderPlan(mono, seq_r, out)) },

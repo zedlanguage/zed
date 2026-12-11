@@ -374,9 +374,7 @@ impl LivePatchEngine {
                 .pack_live_record_for_slot(&mut rt.heap, slot, rec)?;
             let out_res = self.code.invoke_native_slot_owned_ref(slot, rt, &[&packed]);
             let rel_res = release_word(&mut rt.heap, packed);
-            return rel_res
-                .and(out_res)
-                .and_then(|w| decode_and_release_word(rt, w));
+            return finalize_packed_invoke(rt, out_res, rel_res);
         }
         if tier == RecoveryTier::Tier1StructuralOsr
             && !opts.osr_resume_locals.is_empty()
@@ -406,6 +404,15 @@ impl LivePatchEngine {
         }
         self.code.invoke_native_slot_ref(slot, opts.resume_args)
     }
+}
+
+pub(super) fn finalize_packed_invoke(
+    rt: &mut RtContext,
+    out_res: Result<OwnedWord, LivePatchError>,
+    rel_res: Result<(), LivePatchError>,
+) -> Result<Value, LivePatchError> {
+    let decoded = out_res.and_then(|w| decode_and_release_word(rt, w));
+    rel_res.and(decoded)
 }
 
 fn check_active_secret_frames(

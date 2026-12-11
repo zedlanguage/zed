@@ -46,10 +46,19 @@ local type DeriveFrame = #eval(ExprId)
   | #finishCall(ExprId, int)
   | #finishMethod(MethodDispatch, CostExpr, int, bool);
 
-/// Splits the last [n] values off [vals].
+/// Splits the last [n] values off [vals] in `O(n)` (`RC=1`).
 local split_dc_tail(vals: [DerivedCost], n: int) -> ([DerivedCost], [DerivedCost]) {
   start = if vals.len >= n then vals.len - n else 0;
-  (vals.slice(0, start), vals.slice(start, vals.len))
+  tail = vals.slice(start, vals.len);
+  def_c = dc_zero();
+  empty_dc: [DerivedCost] = [];
+  rest = loop {
+    initial .s = vals;
+    while s.len > start;
+    (s1, _) = s.pop() else #empty -> (empty_dc, def_c);
+    s' = s1;
+  }.s;
+  (rest, tail)
 }
 
 /// Pushes child expression IDs of [xs] onto [stk] in reverse order.

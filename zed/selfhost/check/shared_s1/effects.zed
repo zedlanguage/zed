@@ -101,9 +101,9 @@ fact_summary_join(a: FactSummary, b: FactSummary) -> FactSummary = FactSummary(
   effects: effects_join(a.effects, b.effects),
   reads_order_dependent_external: a.reads_order_dependent_external || b.reads_order_dependent_external,
   writes_non_keypath_external: a.writes_non_keypath_external || b.writes_non_keypath_external,
-  taints: s1_sort_dedup_ints(a.taints.concat(b.taints)),
-  capability_grants: s1_sort_dedup_ints(a.capability_grants.concat(b.capability_grants)),
-  facets: s1_sort_dedup_ints(a.facets.concat(b.facets)),
+  taints: s1_sort_dedup_ints(push_s1_ints(a.taints, b.taints)),
+  capability_grants: s1_sort_dedup_ints(push_s1_ints(a.capability_grants, b.capability_grants)),
+  facets: s1_sort_dedup_ints(push_s1_ints(a.facets, b.facets)),
 );
 
 /// Static set of expression handles proved unreachable (`GuardSelect`-pruned or `Bottom`-narrowed).
@@ -281,19 +281,19 @@ push_stmt_body_exprs(ast: AstArena, sid: StmtId, stack: [ExprId]) -> [ExprId] = 
   #until(c) -> stack.push(c),
   #expr(e) -> stack.push(e),
   #indexedDef(ix) -> stack.push(ix.value),
-  #push(p) -> stack.push(p.value).concat(p.target.keys),
+  #push(p) -> push_s1_exprs(stack.push(p.value), p.target.keys),
   #emit(em) -> match em.target {
     #none -> stack.push(em.value),
-    tgt -> stack.push(em.value).concat(tgt.keys),
+    tgt -> push_s1_exprs(stack.push(em.value), tgt.keys),
   },
-  #return(vs) -> stack.concat(vs),
+  #return(vs) -> push_s1_exprs(stack, vs),
   #decl(did) -> {
     inner = unwrap_decl_id(ast, did);
     match arena_decl(ast, inner) {
       #bind(b) -> stack.push(b.value),
       #expr(e) -> stack.push(e),
       #indexedDef(ix) -> stack.push(ix.value),
-      #push(p) -> stack.push(p.value).concat(p.target.keys),
+      #push(p) -> push_s1_exprs(stack.push(p.value), p.target.keys),
       _ -> stack,
     }
   },
@@ -343,9 +343,9 @@ push_non_block_children(expr: Expr, out: [ExprId]) -> [ExprId] = match expr {
   #infixCall(ic) -> out.push(ic.lhs).push(ic.rhs),
   #index(ix) -> out.push(ix.receiver).push(ix.index),
   #range(r) -> match r.end { #none -> out.push(r.start), e -> out.push(r.start).push(e) },
-  #tuple(xs) -> out.concat(xs),
-  #array(xs) -> out.concat(xs),
-  #parBool(pb) -> out.concat(pb.operands),
+  #tuple(xs) -> push_s1_exprs(out, xs),
+  #array(xs) -> push_s1_exprs(out, xs),
+  #parBool(pb) -> push_s1_exprs(out, pb.operands),
   #record(fs) -> loop i {
     initial .acc = out;
     while i < fs.len;
@@ -354,7 +354,7 @@ push_non_block_children(expr: Expr, out: [ExprId]) -> [ExprId] = match expr {
   }.acc,
   #display(d) -> match d {
     #empty -> out,
-    #set(xs) -> out.concat(xs),
+    #set(xs) -> push_s1_exprs(out, xs),
     #map(es) -> loop i {
       initial .acc = out;
       while i < es.len;
@@ -421,7 +421,7 @@ local push_ctrl_non_block_children(expr: Expr, out: [ExprId]) -> [ExprId] = matc
     o2 = match fx.guard { #none -> o1, g -> o1.push(g) };
     o2.push(fx.body)
   },
-  #remap(r) -> out.concat(remap_child_exprs(r)),
+  #remap(r) -> push_s1_exprs(out, remap_child_exprs(r)),
   #hole -> out,
   _ -> out,
 };
@@ -453,3 +453,17 @@ s1_sym_str(interner: StringInterner, sym: SymId) -> Utf8String = match interner_
   #none -> "",
   s -> s,
 };
+
+/// Appends all integers in [items] onto [dst] in-place (`RC=1`).
+local push_s1_ints(dst: [int], items: [int]) -> [int] = loop i {
+  initial .acc = dst;
+  while i < items.len;
+  acc' = match items[i] { #outOfBounds -> acc, v -> acc.push(v) };
+}.acc;
+
+/// Appends all expression handles in [items] onto [dst] in-place (`RC=1`).
+local push_s1_exprs(dst: [ExprId], items: [ExprId]) -> [ExprId] = loop i {
+  initial .acc = dst;
+  while i < items.len;
+  acc' = match items[i] { #outOfBounds -> acc, e -> acc.push(e) };
+}.acc;

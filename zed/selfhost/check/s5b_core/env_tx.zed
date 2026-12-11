@@ -69,12 +69,26 @@ local env_tx_tables(env: TypeEnv) -> TxTables = TxTables(
 local env_apply_tx_tables(env: TypeEnv, tx: TrialTx, tb: TxTables, mark: TxMark, diag_len: int) -> TypeEnv {
   n_len = tx_mark_narrowed_stack_len(mark);
   r_len = tx_mark_refined_stack_len(mark);
-  next_diags = if diag_len < env.diags.len then env.diags.slice(0, diag_len) else env.diags;
-  next_ns = if n_len < env.narrowed_stack.len then env.narrowed_stack.slice(0, n_len) else env.narrowed_stack;
-  next_rs = if r_len < env.refined_local_stack.len { env.refined_local_stack.slice(0, r_len) } else {
-    env.refined_local_stack
-  };
-  env with {
+  d0 = env.diags;
+  ns0 = env.narrowed_stack;
+  rs0 = env.refined_local_stack;
+  e0 = env with { diags = [], narrowed_stack = [], refined_local_stack = [] };
+  next_diags = loop {
+    initial .s = d0;
+    while s.len > diag_len;
+    s' = match s.pop() { #empty -> [], (s1, _) -> s1 };
+  }.s;
+  next_ns = loop {
+    initial .s = ns0;
+    while s.len > n_len;
+    s' = match s.pop() { #empty -> [], (s1, _) -> s1 };
+  }.s;
+  next_rs = loop {
+    initial .s = rs0;
+    while s.len > r_len;
+    s' = match s.pop() { #empty -> [], (s1, _) -> s1 };
+  }.s;
+  e0 with {
     def_types = tb.def_types,
     narrowed = tb.narrowed,
     domains = tb.domains,

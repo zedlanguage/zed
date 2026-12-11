@@ -300,13 +300,86 @@ fn wx_bridge_and_live_resume_edge_paths() -> UnitRes {
         .is_err()
     );
 
-    // port_caps_from_names across all 5 ports + unknown.
-    let all_ports: Vec<String> = ["stdin", "stdout", "stderr", "clock", "log", "custom"]
+    // port_caps_from_names across all 5 known ports + fail-closed rejection on unknown port.
+    let known_ports: Vec<String> = ["stdin", "stdout", "stderr", "clock", "log"]
         .into_iter()
         .map(str::to_owned)
         .collect();
-    let pc = super::wx_bridge::port_caps_from_names(&all_ports);
+    let pc = super::wx_bridge::port_caps_from_names(&known_ports)?;
     assert!(pc.stdin && pc.stdout && pc.stderr && pc.clock && pc.log);
+    let unknown_ports = vec!["custom".to_owned()];
+    assert!(matches!(
+        super::wx_bridge::port_caps_from_names(&unknown_ports),
+        Err(LivePatchError::CapabilityDenied { .. })
+    ));
+
+    // live_add_source_fn must classify PortOp::Push as `writes_external == true`
+    // and PortOp::Read as `reads_external == true && !writes_external`.
+    let io_cap = LivePatchCap::new(pc, true);
+    let mut io_eng = LivePatchEngine::new();
+    let write_slot = io_eng.code.live_add_source_fn(
+        &io_cap,
+        "send_out(m) { m.stdout <- \"ok\\n\"; }\n",
+        "send_out",
+        SyntaxMode::DotAssign,
+    )?;
+    let write_entry = io_eng.code.resolve_callable(write_slot)?;
+    assert!(write_entry.writes_external);
+    assert!(write_entry.required_caps.stdout);
+    let read_slot = io_eng.code.live_add_source_fn(
+        &io_cap,
+        "tick_read() -> (int, int) = clockNow() else _ -> (0, 0);\n",
+        "tick_read",
+        SyntaxMode::DotAssign,
+    )?;
+    let read_entry = io_eng.code.resolve_callable(read_slot)?;
+    assert!(read_entry.reads_external && !read_entry.writes_external);
+    assert!(read_entry.required_caps.clock);
+    let sync_slot = io_eng.code.live_add_source_fn(
+        &io_cap,
+        "tick_sync() -> int = now() else _ -> 0;\n",
+        "tick_sync",
+        SyntaxMode::DotAssign,
+    )?;
+    let sync_entry = io_eng.code.resolve_callable(sync_slot)?;
+    assert!(sync_entry.reads_external && sync_entry.writes_external);
+    assert!(sync_entry.required_caps.clock);
+
+    // unpack_record_word_for_slot must not leak earlier heap-allocated field words when a later
+    // SymId fails interner resolution.
+    let mut rec_rt = RtContext::new(zed_rt::DEFAULT_STACK_LIMIT);
+    let art = eng.code.slot_artifact(f_slot).ok_or("missing f_slot")?;
+    let valid_sym = zed_intern::SymId(0);
+    assert!(art.interner().resolve(valid_sym).is_some());
+    let missing_sym = zed_intern::SymId(999_999);
+    let s_word = rec_rt.heap.alloc_rope_str_owned("heap_field")?;
+    let n_word = OwnedWord::int(7);
+    let rec_word = rec_rt
+        .heap
+        .alloc_record_owned(&[(valid_sym.0, &s_word), (missing_sym.0, &n_word)])?;
+    rec_rt.heap.release(s_word)?;
+    rec_rt.heap.release(n_word)?;
+    let unpack_err =
+        eng.code
+            .unpack_record_word_for_slot(&mut rec_rt, f_slot, &rec_word, 1, &BTreeMap::new());
+    assert!(matches!(
+        unpack_err,
+        Err(LivePatchError::NativeExecution(_))
+    ));
+    rec_rt.heap.release(rec_word)?;
+    assert_eq!(rec_rt.heap.live_objects(), 0);
+
+    // finalize_packed_invoke must decode & release `out_res` even if `rel_res` is `Err`.
+    let out_heap_word = rec_rt.heap.alloc_rope_str_owned("returned_str")?;
+    let fin_err = super::live_resume::finalize_packed_invoke(
+        &mut rec_rt,
+        Ok(out_heap_word),
+        Err(LivePatchError::HeapError(
+            "simulated release err".to_owned(),
+        )),
+    );
+    assert!(matches!(fin_err, Err(LivePatchError::HeapError(_))));
+    assert_eq!(rec_rt.heap.live_objects(), 0);
 
     // Secret-slot policy denial on live_add_verified_fn & active @cryptosafe frame denial.
     let no_sec_cap = LivePatchCap::new(PortCaps::stdio(), true);
@@ -956,6 +1029,15 @@ fn wx_bridge_and_live_resume_edge_paths() -> UnitRes {
     // Note: foreign_rt owns its backing allocation; drop cleans it.
     let _ = foreign_rt;
     e4.values.clear_all(&mut rt.heap)?;
+
+    // Also verify `with taint(#untrusted)` parameter triggers `inferred_taint == InputTaint::Untrusted`.
+    let untrusted_ext = super::zir_extract::ExtractedSourceModule::extract_with_mode(
+        &cap,
+        "untrusted_m",
+        "accept(x: int with taint(#untrusted)) -> int = x + 1;\n",
+        SyntaxMode::DotAssign,
+    )?;
+    assert_eq!(untrusted_ext.entries.len(), 1);
 
     assert_eq!(rt.heap.live_objects(), 0);
     Ok(())

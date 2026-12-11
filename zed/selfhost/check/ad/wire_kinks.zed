@@ -47,8 +47,8 @@ target_calls_kink_prim(
     initial seen_defs: Set(int) = Set();
     initial .hit = false;
     while stack.len > 0 && !hit;
-    eid = stack[stack.len - 1] else #outOfBounds -> -1;
-    rest = stack.slice(0, stack.len - 1);
+    empty_es: [ExprId] = [];
+    (rest, eid) = stack.pop() else #empty -> (empty_es, -1);
     match arena_expr(ast, eid) {
       #none -> {
         stack' = rest;

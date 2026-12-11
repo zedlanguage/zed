@@ -81,42 +81,27 @@ local sort_dedup_syms(xs: [int]) -> [SymId] {
       initial width = 1;
       while width < n;
       next = loop {
-        initial lo = 0;
+        initial start = 0;
+        initial i = 0;
+        initial j = min(width, n);
         initial .out: [int] = [];
-        while lo < n;
-        mid = min(lo + width, n);
-        hi = min(lo + width * 2, n);
-        merged = loop {
-          initial .i = lo;
-          initial .j = mid;
-          initial .acc = out;
-          while i < mid && j < hi;
-          ei = arr[i] else #outOfBounds -> 0;
-          ej = arr[j] else #outOfBounds -> 0;
-          if ei <= ej {
-            acc' = acc.push(ei);
-            i' = i + 1;
-          } else {
-            acc' = acc.push(ej);
-            j' = j + 1;
-          };
+        while out.len < n;
+        mid = min(start + width, n);
+        end = min(start + width * 2, n);
+        take_j = if i >= mid { true } else if j >= end { false } else {
+          (arr[i] else #outOfBounds -> 0) > (arr[j] else #outOfBounds -> 0)
         };
-        t1 = loop {
-          initial i = merged.i;
-          initial .acc = merged.acc;
-          while i < mid;
-          acc' = acc.push(arr[i] else #outOfBounds -> 0);
-          i' = i + 1;
-        }.acc;
-        t2 = loop {
-          initial j = merged.j;
-          initial .acc = t1;
-          while j < hi;
-          acc' = acc.push(arr[j] else #outOfBounds -> 0);
-          j' = j + 1;
-        }.acc;
-        out' = t2;
-        lo' = hi;
+        out' = out.push(if take_j then (arr[j] else #outOfBounds -> 0) else (arr[i] else #outOfBounds -> 0));
+        ni = if take_j then i else i + 1;
+        nj = if take_j then j + 1 else j;
+        if ni >= mid && nj >= end {
+          start' = end;
+          i' = end;
+          j' = min(end + width, n);
+        } else {
+          i' = ni;
+          j' = nj;
+        };
       }.out;
       arr' = next;
       width' = width * 2;
@@ -153,8 +138,10 @@ law_head_index_build(laws: [TheoryLaw]) -> LawHeadIndex {
       },
       lw -> {
         hk = match leading_symbol(lw.conclusion) { #none -> -1, s -> s.raw };
-        prev: [int] = m.get(hk) else #notFound -> [];
-        m' = m.set(hk, prev.push(lw.name.raw));
+        ev: [int] = [];
+        prev: [int] = m.get(hk) else #notFound -> ev;
+        m0 = m.set(hk, ev);
+        m' = m0.set(hk, prev.push(lw.name.raw));
       },
     };
   }.m;
@@ -249,8 +236,10 @@ local build_hyp_map(hyps: [TheoryExpr], interner: StringInterner) -> Map(Utf8Str
   while i < hyps.len;
   h = hyps[i] else #outOfBounds -> theory_bool_lit(false);
   k = expr_digest(h, interner).to_hex;
-  prev: [TheoryExpr] = m.get(k) else #notFound -> [];
-  m' = m.set(k, prev.push(h));
+  ev: [TheoryExpr] = [];
+  prev: [TheoryExpr] = m.get(k) else #notFound -> ev;
+  m0 = m.set(k, ev);
+  m' = m0.set(k, prev.push(h));
 }.m;
 
 /// State threaded across `#chain` steps during verification.

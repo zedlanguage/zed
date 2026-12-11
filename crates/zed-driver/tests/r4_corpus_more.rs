@@ -391,9 +391,8 @@ main() -> [Utf8String] = {{
     let src24_opt = format!(
         r#"
 norm_weight(x: int) -> int = {{
-    a = (x + 0) * 1;
-    b = (a - 0) + (x - x);
-    if true {{ b }} else {{ 0 }}
+    m = Map((1, x)).where(v -> true);
+    m[1] else #notFound -> 0
 }};
 
 main() -> int = {norm_sum_expr};

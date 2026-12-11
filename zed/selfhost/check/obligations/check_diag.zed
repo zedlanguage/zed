@@ -147,7 +147,7 @@ collector_record_outcome(
   grade: SurfaceGrade = match outcome { #proved(g) -> g, _ -> #unknown };
   refuted = match outcome { #refuted(_) -> true, _ -> false };
   wit: Utf8String | #none = match outcome { #refuted(w) -> w, _ -> #none };
-  unneeded = !refuted && surface_grade_is_proof(grade) && !(waiver_span is #none);
+  unneeded = !refuted && surface_grade_is_proof(grade) && waiver_span is not #none;
   dig = obligation_digest(name, surface_grade_label(grade), span);
   rec = SurfaceObligationRecord(
     name:,

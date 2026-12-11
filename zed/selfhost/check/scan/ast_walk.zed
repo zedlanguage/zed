@@ -45,8 +45,8 @@ push_expr_children_full(ast: AstArena, expr: Expr, stack: [ExprId]) -> [ExprId] 
   #safeField(f) -> stack.push(f.receiver),
   #readFacet(f) -> stack.push(f.receiver),
   #index(ix) -> stack.push(ix.receiver).push(ix.index),
-  #tuple(xs) -> stack.concat(xs),
-  #array(xs) -> stack.concat(xs),
+  #tuple(xs) -> push_sc_exprs(stack, xs),
+  #array(xs) -> push_sc_exprs(stack, xs),
   #record(fs) -> loop i {
     initial .acc = stack;
     while i < fs.len;
@@ -92,7 +92,7 @@ push_expr_children_full(ast: AstArena, expr: Expr, stack: [ExprId]) -> [ExprId] 
     }.acc
   },
   #annotated(an) -> stack.push(an.expr),
-  #parBool(pb) -> stack.concat(pb.operands),
+  #parBool(pb) -> push_sc_exprs(stack, pb.operands),
   _ -> stack,
 };
 
@@ -321,3 +321,10 @@ extract_extremum_pair(inputs: CheckInputs, eid: ExprId, subst: LocalSubst, allow
     _ -> #none,
   }
 }
+
+/// Appends all expression handles in [items] onto [dst] in-place (`RC=1`).
+local push_sc_exprs(dst: [ExprId], items: [ExprId]) -> [ExprId] = loop i {
+  initial .acc = dst;
+  while i < items.len;
+  acc' = match items[i] { #outOfBounds -> acc, e -> acc.push(e) };
+}.acc;

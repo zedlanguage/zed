@@ -196,7 +196,7 @@ local parse_cost_args(
       },
       arg -> {
         ve = arg.value;
-        if !(ve is #none) {
+        if ve is not #none {
           lbl = match arg.label { #none -> "", s -> match interner_resolve(it, s) { #none -> "", t -> t } };
           if lbl == "reason" {
             o' = match extract_str_lit(ast, it, ve) {

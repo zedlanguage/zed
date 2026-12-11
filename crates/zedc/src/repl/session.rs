@@ -87,8 +87,10 @@ impl Session {
                 ":type EXPR, :ir EXPR, :stats, :mode [auto|interp|jit], :parity EXPR, :load FILE, :vars, :defs, :reset, :quit (:q)",
             )),
             ":reset" => {
+                let futamura_mode = self.futamura.mode();
                 self.futamura.reset();
                 *self = Self::new(self.mode, self.limit);
+                self.futamura.set_mode(futamura_mode);
                 Ok(Reply::new("reset"))
             }
             ":stats" => Ok(Reply::new(

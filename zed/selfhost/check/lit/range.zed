@@ -311,12 +311,12 @@ seed_const_bind_defs(
       };
     }.cur;
     hit = match arena_decl(ast, decl_id) {
-      #bind(b) -> if b.targets.len == 1 && match b.ty { #none -> true, _ -> false } {
+      #bind(b) -> if b.targets.len == 1 && b.ty is #none {
         match resolved.tables.decl_defs.get(decl_id) { #notFound -> #none, def_id -> (def_id, b.value) }
       } else { #none },
       _ -> #none,
     };
-    has_hit = match hit { #none -> false, _ -> true };
+    has_hit = hit is not #none;
     if has_hit {
       (def_id, val_e) = match hit { #none -> (DefId(raw: 0), -1), p -> p };
       binds' = binds.set(def_id.raw, val_e);
@@ -340,7 +340,7 @@ seed_const_bind_defs(
       #evDef(def_id),
     );
     memo' = m1;
-    has_val = match val_opt { #none -> false, _ -> true };
+    has_val = val_opt is not #none;
     if has_val {
       v = match val_opt { #none -> #crInt(0), x -> x };
       r = match v {
@@ -366,7 +366,7 @@ local valid_bound_expr(ast: AstArena, expr: ExprId | #none) -> ExprId | #none = 
 local build_float_range(kind: FloatKind, rkind: RangeKind, lo: int | #none, hi: int | #none) -> FloatDomain {
   lo_b = f64_bits_to_kind_bits(match lo { #none -> f64_neg_inf_bits(), v -> v }, kind);
   raw_hi_b = f64_bits_to_kind_bits(match hi { #none -> f64_pos_inf_bits(), v -> v }, kind);
-  is_below = match rkind { #below -> match hi { #none -> false, _ -> true }, _ -> false };
+  is_below = match rkind { #below -> hi is not #none, _ -> false };
   if is_below {
     stepped = bits_next_down(kind, raw_hi_b);
     if stepped == raw_hi_b { FloatDomain(kind:, iv: fiv_empty(kind)) } else {

@@ -296,81 +296,102 @@ local step_lower_finish(
   base: LowerState,
 ) -> LowerState = match step {
   #eval(_) -> base,
-  #bindLocal(sym) -> match base.vals.pop() {
-    #empty -> base,
-    (vs, nid) -> {
-      prev: int | #none = base.env.get(sym.raw) else #notFound -> #none;
-      base with { env = base.env.set(sym.raw, nid), undo = base.undo.push((sym.raw, prev)), vals = vs }
-    },
-  },
-  #exitScope(mark) -> {
-    rb = loop {
-      initial .u = base.undo;
-      initial .ev = base.env;
-      while u.len > mark;
-      match u.pop() {
-        #empty -> {
-          break;
-        },
-        (ru, entry) -> {
-          u' = ru;
-          ev' = match entry[1] { #none -> ev.remove(entry[0]), pv -> ev.set(entry[0], pv) };
-        },
-      };
-    };
-    base with { undo = rb.u, env = rb.ev }
-  },
-  #finishUnary(op, sp) -> match base.vals.pop() {
-    #empty -> base,
-    (vs, a) -> match finish_unary_op(op, a, sp) {
-      #err(e) -> base with { err = e },
-      #ok(lop) -> {
-        nid = base.nodes.len;
-        base with { nodes = base.nodes.push(LoweredNode(op: lop, carrier:)), vals = vs.push(nid) }
+  #bindLocal(sym) -> {
+    vs0 = base.vals;
+    b0 = base with { vals = [] };
+    match vs0.pop() {
+      #empty -> b0,
+      (vs, nid) -> {
+        prev: int | #none = b0.env.get(sym.raw) else #notFound -> #none;
+        b0 with { env = b0.env.set(sym.raw, nid), undo = b0.undo.push((sym.raw, prev)), vals = vs }
       },
-    },
+    }
   },
-  #finishBinary(op, sp) -> match base.vals.pop() {
-    #empty -> base,
-    (v1, b) -> match v1.pop() {
-      #empty -> base,
-      (v0, a) -> match finish_binary_op(op, a, b, sp) {
-        #err(e) -> base with { err = e },
+  #exitScope(mark) -> lower_exit_scope(base, mark),
+  #finishUnary(op, sp) -> {
+    vs0 = base.vals;
+    b0 = base with { vals = [] };
+    match vs0.pop() {
+      #empty -> b0,
+      (vs, a) -> match finish_unary_op(op, a, sp) {
+        #err(e) -> b0 with { err = e },
         #ok(lop) -> {
-          nid = base.nodes.len;
-          base with { nodes = base.nodes.push(LoweredNode(op: lop, carrier:)), vals = v0.push(nid) }
+          nid = b0.nodes.len;
+          b0 with { nodes = b0.nodes.push(LoweredNode(op: lop, carrier:)), vals = vs.push(nid) }
         },
       },
-    },
+    }
+  },
+  #finishBinary(op, sp) -> {
+    vs0 = base.vals;
+    b0 = base with { vals = [] };
+    match vs0.pop() {
+      #empty -> b0,
+      (v1, b) -> match v1.pop() {
+        #empty -> b0,
+        (v0, a) -> match finish_binary_op(op, a, b, sp) {
+          #err(e) -> b0 with { err = e },
+          #ok(lop) -> {
+            nid = b0.nodes.len;
+            b0 with { nodes = b0.nodes.push(LoweredNode(op: lop, carrier:)), vals = v0.push(nid) }
+          },
+        },
+      },
+    }
   },
   #finishCall(cn, argc, sp) -> {
-    start = if base.vals.len >= argc then base.vals.len - argc else 0;
-    args = base.vals.slice(start, base.vals.len);
+    vs0 = base.vals;
+    base0 = base with { vals = [] };
+    start = if vs0.len >= argc then vs0.len - argc else 0;
+    args = vs0.slice(start, vs0.len);
+    v_rest = loop {
+      initial .s = vs0;
+      while s.len > start;
+      (s1, _) = s.pop() else #empty -> ([], 0);
+      s' = s1;
+    }.s;
     match finish_call_op(cn, args, sp) {
-      #err(e) -> base with { err = e },
+      #err(e) -> base0 with { vals = v_rest, err = e },
       #ok(lop) -> {
-        nid = base.nodes.len;
-        base with {
-          nodes = base.nodes.push(LoweredNode(op: lop, carrier:)),
-          vals = base.vals.slice(0, start).push(nid),
-        }
+        nid = base0.nodes.len;
+        ns0 = base0.nodes;
+        base1 = base0 with { nodes = [] };
+        base1 with { nodes = ns0.push(LoweredNode(op: lop, carrier:)), vals = v_rest.push(nid) }
       },
     }
   },
 };
 
-/// Lowers one function body into a [LoweredNumericDag] iteratively.
-lower_fn_body(
-  ast: AstArena,
+/// Rolls back local bindings in [base] to undo length [mark] (`RC=1`).
+local lower_exit_scope(base: LowerState, mark: int) -> LowerState {
+  u0 = base.undo;
+  ev0 = base.env;
+  b0 = base with { undo = [], env = Map() };
+  rb = loop {
+    initial .u = u0;
+    initial .ev = ev0;
+    while u.len > mark;
+    match u.pop() {
+      #empty -> {
+        break;
+      },
+      (ru, entry) -> {
+        u' = ru;
+        ev' = match entry[1] { #none -> ev.remove(entry[0]), pv -> ev.set(entry[0], pv) };
+      },
+    };
+  };
+  b0 with { undo = rb.u, env = rb.ev }
+}
+
+/// Seeds function parameters into `(env, nodes, err)` for [lower_fn_body].
+local seed_lower_params(
   it: StringInterner,
   arena: TypeArena,
-  fn_name: Utf8String,
   params: [Param],
-  body: ExprId,
   param_tys: [TypeId],
   carrier: NumericCarrier,
-  span: Span,
-) -> #ok(LoweredNumericDag) | #err(ErrorBoundRefusal) {
+) -> (Map(int, int), [LoweredNode], ErrorBoundRefusal | #none) {
   init = loop i {
     initial .env: Map(int, int) = Map();
     initial .nodes: [LoweredNode] = [];
@@ -402,24 +423,36 @@ lower_fn_body(
       },
     };
   };
-  match init.err {
+  (init.env, init.nodes, init.err)
+}
+
+/// Lowers one function body into a [LoweredNumericDag] iteratively.
+lower_fn_body(
+  ast: AstArena,
+  it: StringInterner,
+  arena: TypeArena,
+  fn_name: Utf8String,
+  params: [Param],
+  body: ExprId,
+  param_tys: [TypeId],
+  carrier: NumericCarrier,
+  span: Span,
+) -> #ok(LoweredNumericDag) | #err(ErrorBoundRefusal) {
+  (env0, nodes0, err0) = seed_lower_params(it, arena, params, param_tys, carrier);
+  match err0 {
     #none -> {
+      init_st = LowerState(env: env0, undo: [], nodes: nodes0, vals: [], stk: [#eval(body)], err: #none);
       fin = loop {
-        initial .st = LowerState(
-          env: init.env,
-          undo: [],
-          nodes: init.nodes,
-          vals: [],
-          stk: [#eval(body)],
-          err: #none,
-        );
+        initial .st = init_st;
         while st.stk.len > 0 && st.err is #none;
-        match st.stk.pop() {
+        stk0 = st.stk;
+        st0 = st with { stk = [] };
+        match stk0.pop() {
           #empty -> {
             break;
           },
           (rest, step) -> {
-            base = st with { stk = rest };
+            base = st0 with { stk = rest };
             st' = match step {
               #eval(eid) -> step_lower_eval(ast, it, carrier, eid, base),
               other -> step_lower_finish(other, carrier, base),
@@ -430,8 +463,7 @@ lower_fn_body(
       match fin.err {
         #none -> {
           out_id = fin.vals[fin.vals.len - 1] else #outOfBounds -> 0;
-          nodes = compact_output_last(fin.nodes, out_id, carrier);
-          #ok(LoweredNumericDag(name: fn_name, span:, nodes:))
+          #ok(LoweredNumericDag(name: fn_name, span:, nodes: compact_output_last(fin.nodes, out_id, carrier)))
         },
         e -> #err(e),
       }

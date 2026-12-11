@@ -71,10 +71,9 @@ local push_value_producers(m: ZirModule, vals: [ValueId], visited: [bool], stack
   if v >= 0 && v < m.values.len {
     vdef = m.values[v] else #outOfBounds -> ValueDef(region: 0, origin: #regionParam(0, 0), name: #none);
     prod_opt: int | #none = match vdef.origin { #nodeOutput(prod, _) -> prod, #regionParam(_, _) -> #none };
-    if match prod_opt { #none -> false, _ -> true } {
-      prod = match prod_opt { #none -> 0, p -> p };
-      if prod >= 0 && prod < visited.len && !(visited[prod] else #outOfBounds -> true) {
-        s' = s.push((prod, false));
+    if prod_opt is not #none {
+      if prod_opt >= 0 && prod_opt < visited.len && !(visited[prod_opt] else #outOfBounds -> true) {
+        s' = s.push((prod_opt, false));
       };
     };
   };

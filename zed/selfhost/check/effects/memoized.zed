@@ -43,7 +43,7 @@ local decl_annot_span(ast: AstArena, interner: StringInterner, decl_id: DeclId, 
     #annotated(a) -> {
       hit = loop i {
         initial .sp: Span | #none = #none;
-        while i < a.annots.len && match sp { #none -> true, _ -> false };
+        while i < a.annots.len && sp is #none;
         an = a.annots[i]
           else #outOfBounds -> Annot(
             name: SymId(raw: -1),
@@ -103,8 +103,8 @@ local expr_contains_cryptosafe(ast: AstArena, interner: StringInterner, root: Ex
   initial work: [ExprId] = [root];
   initial .found = false;
   while work.len > 0 && !found;
-  eid = work[work.len - 1] else #outOfBounds -> -1;
-  rest = work.slice(0, work.len - 1);
+  empty_es: [ExprId] = [];
+  (rest, eid) = work.pop() else #empty -> (empty_es, -1);
   match arena_expr(ast, eid) {
     #none -> {
       work' = rest;
@@ -170,7 +170,7 @@ local inspect_decl(
         match arena_decl_span(ast, raw_id) { #none -> span_synthetic(), s -> s }
       } else { memo_span };
       eff = match rv_decl_def(resolved, inner_id) { #none -> eff_pure(), d -> et_def_effects(effects, d) };
-      is_foreign = match decl_annot_span(ast, interner, raw_id, "foreign") { #none -> false, _ -> true };
+      is_foreign = decl_annot_span(ast, interner, raw_id, "foreign") is not #none;
       d1 = if !eff_is_pure(eff) || is_foreign {
         reason = if is_foreign { "declares or wraps an external `@foreign` call" } else if eff.reads_external
           && eff.writes_external {
@@ -181,7 +181,7 @@ local inspect_decl(
         msg = "`@memoized` requires a pure function, but this definition " ++ reason;
         diags.push(diag_error(E_MEMOIZED_IMPURE, span, msg))
       } else { diags };
-      has_cs_decl = match decl_annot_span(ast, interner, raw_id, "cryptosafe") { #none -> false, _ -> true };
+      has_cs_decl = decl_annot_span(ast, interner, raw_id, "cryptosafe") is not #none;
       has_cs_body = match body_opt { #none -> false, b -> expr_contains_cryptosafe(ast, interner, b) };
       d2 = if has_cs_decl || has_cs_body {
         d1.push(
@@ -229,14 +229,14 @@ check_memoized_decls(
     initial .ds: [DiagDoc] = [];
     while dw.len > 0 || ew.len > 0;
     if dw.len > 0 {
-      raw_id = dw[dw.len - 1] else #outOfBounds -> -1;
-      dw' = dw.slice(0, dw.len - 1);
+      (dw_rest, raw_id) = dw.pop() else #empty -> ([], -1);
+      dw' = dw_rest;
       (ew2, ds2) = inspect_decl(effects, ast, resolved, interner, raw_id, ew, ds);
       ew' = ew2;
       ds' = ds2;
     } else {
-      eid = ew[ew.len - 1] else #outOfBounds -> -1;
-      ew_rest = ew.slice(0, ew.len - 1);
+      empty_es: [ExprId] = [];
+      (ew_rest, eid) = ew.pop() else #empty -> (empty_es, -1);
       (dw2, ew2) = match arena_expr(ast, eid) {
         #none -> (dw, ew_rest),
         #block(blk) -> {

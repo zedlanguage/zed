@@ -95,7 +95,7 @@ check_remap_callback(env: TypeEnv, it: StringInterner, spec: CallbackInput) -> (
       #inter(members) -> {
         hit1 = loop i {
           initial .found: (bool, TypeId) | #none = #none;
-          while i < members.len && match found { #none -> true, _ -> false };
+          while i < members.len && found is #none;
           m = members[i] else #outOfBounds -> e0.arena.never;
           match arena_get(e0.arena, m) {
             #fnTy(ps, r) -> {

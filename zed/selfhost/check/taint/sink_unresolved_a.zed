@@ -286,7 +286,7 @@ check_hof_target_contract(
   meta = taint_builder_node(b, tid);
   slot_indices = map_labels_to_meta_indices(meta, labels, 0);
   lam_eid: ExprId | #none = match meta.key { #lambdaKey(e) -> e, _ -> #none };
-  is_lam = match lam_eid { #none -> false, _ -> true };
+  is_lam = lam_eid is not #none;
   run = loop k {
     initial .cur = b;
     initial .vs = violations;
@@ -344,7 +344,7 @@ local check_unresolved_hof_fn_targets(
     }.hit;
     if !dup_sink {
       lam_eid: ExprId | #none = match tmeta.key { #lambdaKey(e) -> e, _ -> #none };
-      is_lam = match lam_eid { #none -> false, _ -> true };
+      is_lam = lam_eid is not #none;
       sub = loop j {
         initial .cx = c;
         initial .vx = v;

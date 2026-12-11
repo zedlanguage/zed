@@ -150,7 +150,11 @@ record_callable_return_order(
   def -> {
     (returns, has_non_single) = collect_callable_returns(inputs.ast, body);
     s0: [ExprId] = if !is_never_expr(env, body) || returns.len == 0 then [body] else [];
-    sites = s0.concat(returns);
+    sites = loop i {
+      initial .acc = s0;
+      while i < returns.len;
+      acc' = match returns[i] { #outOfBounds -> acc, e -> acc.push(e) };
+    }.acc;
     scan = loop i {
       initial .acc: SeqOrderFact = if has_non_single then #unknown else #trivial;
       initial .any_arr = false;

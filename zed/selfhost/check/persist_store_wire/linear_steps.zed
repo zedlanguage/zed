@@ -80,10 +80,12 @@ struct LinWalk {
 }
 
 /// Pops one [ProdSlot] from `w.res_stack`.
-pop_res(w: LinWalk) -> (LinWalk, ProdSlot) = if w.res_stack.len == 0 { (w, prod_slot_none()) } else {
-  top = w.res_stack[w.res_stack.len - 1] else #outOfBounds -> prod_slot_none();
-  (w with { res_stack = w.res_stack.slice(0, w.res_stack.len - 1) }, top)
-};
+pop_res(w: LinWalk) -> (LinWalk, ProdSlot) {
+  rs0 = w.res_stack;
+  w0 = w with { res_stack = [] };
+  (rs1, top) = rs0.pop() else #empty -> ([], prod_slot_none());
+  (w0 with { res_stack = rs1 }, top)
+}
 
 /// Appends diagnostics for every remaining `#live` transaction in [state].
 check_leaked_state(state: Map(int, TxnState), diags: [DiagDoc]) -> [DiagDoc] {
@@ -112,11 +114,10 @@ step_block_stmt(
   tail: ExprId | #none,
   w: LinWalk,
 ) -> LinWalk = if idx >= stmts.len {
-  loc_defs: [int] = if w.block_locals.len > 0 {
-    w.block_locals[w.block_locals.len - 1] else #outOfBounds -> []
-  } else { [] };
-  bl1 = if w.block_locals.len > 0 { w.block_locals.slice(0, w.block_locals.len - 1) } else { w.block_locals };
-  w1 = w with { block_locals = bl1 };
+  bl0 = w.block_locals;
+  w0 = w with { block_locals = [] };
+  (bl1, loc_defs) = bl0.pop() else #empty -> ([], []);
+  w1 = w0 with { block_locals = bl1 };
   match tail {
     #none -> w1 with { work = w1.work.push(#blockExit(loc_defs)).push(#pushProd(prod_slot_none())) },
     t -> w1 with { work = w1.work.push(#blockExit(loc_defs)).push(#eval(t)) },
@@ -223,12 +224,11 @@ local step_ctrl_tail_cont(step: LinStep, w: LinWalk) -> LinWalk = match step {
     w1 with { state = outer, diags = d1, res_stack = w1.res_stack.push(prod_slot_none()) }
   },
   #loopFinish(outer) -> {
-    inits: Set(int) = if w.loop_inits.len > 0 {
-      w.loop_inits[w.loop_inits.len - 1] else #outOfBounds -> Set()
-    } else { Set() };
-    li1 = if w.loop_inits.len > 0 { w.loop_inits.slice(0, w.loop_inits.len - 1) } else { w.loop_inits };
-    d1 = check_leaked_loop_txns(outer, w.state, inits, w.diags);
-    w with { state = outer, loop_inits = li1, diags = d1, res_stack = w.res_stack.push(prod_slot_none()) }
+    li0 = w.loop_inits;
+    w0 = w with { loop_inits = [] };
+    (li1, inits) = li0.pop() else #empty -> ([], Set());
+    d1 = check_leaked_loop_txns(outer, w0.state, inits, w0.diags);
+    w0 with { state = outer, loop_inits = li1, diags = d1, res_stack = w0.res_stack.push(prod_slot_none()) }
   },
   _ -> w,
 };

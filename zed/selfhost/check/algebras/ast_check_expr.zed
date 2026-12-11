@@ -60,10 +60,7 @@ local binding_ty_eq(a: AstBindingType, b: AstBindingType) -> bool = match a {
     #algebra(tb, ib) -> ta.kind == tb.kind
       && ta.carrier == tb.carrier
       && opt_unit_eq(ta.unit, tb.unit)
-      && match ia {
-        #none -> match ib { #none -> true, _ -> false },
-        xa -> match ib { #none -> false, xb -> iv_eq(xa, xb) },
-      },
+      && match ia { #none -> ib is #none, xa -> match ib { #none -> false, xb -> iv_eq(xa, xb) } },
     _ -> false,
   },
   #array(ta, la) -> match b {
@@ -86,9 +83,11 @@ local binding_ty_eq(a: AstBindingType, b: AstBindingType) -> bool = match a {
 /// ## Returns
 /// Updated `ExprEvalCtx`.
 local finish_unary_step(ctx: ExprEvalCtx, eid: ExprId, op: UnaryOp, sp: Span) -> ExprEvalCtx {
-  empty_vals: [AstBindingType | #none] = [];
-  (v1, arg) = match ctx.vals.pop() { #empty -> (empty_vals, #none), p -> p };
-  c1 = ctx with { vals = v1 };
+  empty_vs: [AstBindingType | #none] = [];
+  vs0 = ctx.vals;
+  ctx0 = ctx with { vals = [] };
+  (v1, arg) = vs0.pop() else #empty -> (empty_vs, #none);
+  c1 = ctx0 with { vals = v1 };
   if op != #neg { c1 with { vals = c1.vals.push(#none) } } else {
     match arg {
       #algebra(ty, iv) -> match check_algebra_unary(#neg, ty, c1.env, c1.unit_it, sp) {
@@ -115,7 +114,7 @@ local finish_unary_step(ctx: ExprEvalCtx, eid: ExprId, op: UnaryOp, sp: Span) ->
 /// - [step]: Popped `EvalStep`.
 ///
 /// ## Returns
-/// Updated `ExprEvalCtx`. Finishes unary/binary algebra operations during [step_eval].
+/// Updated `ExprEvalCtx`.
 local step_eval(
   ctx: ExprEvalCtx,
   ast: AstArena,
@@ -125,45 +124,50 @@ local step_eval(
   #enter(eid) -> enter_expr(ctx, ast, ast_it, eid),
   #enterLocalDecl(did) -> enter_local_decl(ctx, ast, ast_it, did),
   #bindLocal(sym, ann, sp) -> {
-    empty_vals: [AstBindingType | #none] = [];
-    (vs1, val) = match ctx.vals.pop() { #empty -> (empty_vals, #none), pair -> pair };
-    rep1 = check_binding_annotation(ctx.env, ctx.unit_it, ann, val, sp, ctx.report);
-    c1 = ctx with { vals = vs1, report = rep1 };
+    vs0 = ctx.vals;
+    c0 = ctx with { vals = [] };
+    (vs1, val) = vs0.pop() else #empty -> ([], #none);
+    rep1 = check_binding_annotation(c0.env, c0.unit_it, ann, val, sp, c0.report);
+    c1 = c0 with { vals = vs1, report = rep1 };
     chosen = match ann { #none -> val, a -> a };
     match chosen { #none -> c1, bty -> ctx_bind_scoped(c1, sym, bty) }
   },
   #dropValue -> {
-    empty_vals: [AstBindingType | #none] = [];
-    (vs1, _v) = match ctx.vals.pop() { #empty -> (empty_vals, #none), pair -> pair };
-    ctx with { vals = vs1 }
+    vs0 = ctx.vals;
+    c0 = ctx with { vals = [] };
+    (vs1, _v) = vs0.pop() else #empty -> ([], #none);
+    c0 with { vals = vs1 }
   },
   #dropCount(cnt) -> {
-    st = if cnt >= ctx.vals.len then 0 else ctx.vals.len - cnt;
-    ctx with { vals = ctx.vals.slice(0, st).push(#none) }
+    vs0 = ctx.vals;
+    c0 = ctx with { vals = [] };
+    c0 with { vals = pop_ast_vals_n(vs0, cnt).push(#none) }
   },
   #finishBlock(has_tail, ul) -> {
     c1 = ctx_restore_scope(ctx, ul);
     if !has_tail then c1 with { vals = c1.vals.push(#none) } else c1
   },
   #finishLocalFn(ul) -> {
-    empty_vals: [AstBindingType | #none] = [];
-    (vs1, _v) = match ctx.vals.pop() { #empty -> (empty_vals, #none), pair -> pair };
-    ctx_restore_scope(ctx with { vals = vs1 }, ul)
+    vs0 = ctx.vals;
+    c0 = ctx with { vals = [] };
+    (vs1, _v) = vs0.pop() else #empty -> ([], #none);
+    ctx_restore_scope(c0 with { vals = vs1 }, ul)
   },
   #finishLambda(ul) -> {
-    empty_vals: [AstBindingType | #none] = [];
-    (vs1, _v) = match ctx.vals.pop() { #empty -> (empty_vals, #none), pair -> pair };
-    c1 = ctx_restore_scope(ctx with { vals = vs1 }, ul);
+    vs0 = ctx.vals;
+    c0 = ctx with { vals = [] };
+    (vs1, _v) = vs0.pop() else #empty -> ([], #none);
+    c1 = ctx_restore_scope(c0 with { vals = vs1 }, ul);
     c1 with { vals = c1.vals.push(#none) }
   },
   #finishIf(eid, has_else) -> {
-    empty_vals: [AstBindingType | #none] = [];
-    (v1, ev) = if has_else { match ctx.vals.pop() { #empty -> (empty_vals, #none), p -> p } } else {
-      (ctx.vals, #none)
-    };
-    (v2, tv) = match v1.pop() { #empty -> (empty_vals, #none), p -> p };
-    (v3, _cond) = match v2.pop() { #empty -> (empty_vals, #none), p -> p };
-    c1 = ctx with { vals = v3 };
+    empty_vs: [AstBindingType | #none] = [];
+    vs0 = ctx.vals;
+    c0 = ctx with { vals = [] };
+    (v1, ev) = if has_else { vs0.pop() else #empty -> (empty_vs, #none) } else { (vs0, #none) };
+    (v2, tv) = v1.pop() else #empty -> (empty_vs, #none);
+    (v3, _cond) = v2.pop() else #empty -> (empty_vs, #none);
+    c1 = c0 with { vals = v3 };
     match tv {
       #none -> c1 with { vals = c1.vals.push(#none) },
       a -> match ev {
@@ -175,11 +179,11 @@ local step_eval(
     }
   },
   #finishElse(eid, arm_count) -> {
-    empty_vals: [AstBindingType | #none] = [];
-    st = if arm_count >= ctx.vals.len then 0 else ctx.vals.len - arm_count;
-    v1 = ctx.vals.slice(0, st);
-    (v2, base) = match v1.pop() { #empty -> (empty_vals, #none), p -> p };
-    c1 = ctx with { vals = v2 };
+    empty_vs: [AstBindingType | #none] = [];
+    vs0 = ctx.vals;
+    c0 = ctx with { vals = [] };
+    (v2, base) = pop_ast_vals_n(vs0, arm_count).pop() else #empty -> (empty_vs, #none);
+    c1 = c0 with { vals = v2 };
     match base { #none -> c1 with { vals = c1.vals.push(#none) }, b -> ctx_push_resolved(c1, eid, b) }
   },
   #finishUnary(eid, op, sp) -> finish_unary_step(ctx, eid, op, sp),
@@ -188,6 +192,16 @@ local step_eval(
   #finishCall(eid, csym, cname, ac, sp) -> finish_call(ctx, eid, csym, cname, ac, sp),
   #finishWithFacet(eid, fnm, utxt, reals, sp) -> finish_with_facet(ctx, eid, fnm, utxt, reals, sp),
 };
+
+/// Drops up to [cnt] trailing entries from [vs] in-place (`RC=1`).
+local pop_ast_vals_n(vs: [AstBindingType | #none], cnt: int) -> [AstBindingType | #none] {
+  st = if cnt >= vs.len then 0 else vs.len - cnt;
+  loop {
+    initial .s = vs;
+    while s.len > st;
+    s' = match s.pop() { #empty -> [], (s1, _) -> s1 };
+  }.s
+}
 
 /// Evaluates one declaration body root iteratively in $O(|\text{AST}|)$ time.
 ///
@@ -226,12 +240,13 @@ eval_decl_body_iter(
   done = loop {
     initial .c = init_ctx;
     while c.work.len > 0;
-    c' = match c.work.pop() {
-      #empty -> c,
-      pair -> step_eval(c with { work = pair[0] }, ast, ast_it, pair[1]),
-    };
+    w0 = c.work;
+    c0 = c with { work = [] };
+    c' = match w0.pop() { #empty -> c0, pair -> step_eval(c0 with { work = pair[0] }, ast, ast_it, pair[1]) };
   }.c;
   c_clean = ctx_restore_scope(done, 0);
-  (_, top_val) = match c_clean.vals.pop() { #empty -> ([], #none), p -> p };
+  top_val = if c_clean.vals.len > 0 { c_clean.vals[c_clean.vals.len - 1] else #outOfBounds -> #none } else {
+    #none
+  };
   (c_clean.env, c_clean.unit_it, top_val, c_clean.report)
 }

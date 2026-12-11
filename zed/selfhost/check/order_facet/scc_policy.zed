@@ -60,7 +60,7 @@ check_nonblocking_contracts(
     initial .out: [int] = [];
     while nid < b.nodes.len;
     meta = cap_builder_node(b, nid);
-    has_body = match meta.body { #none -> false, _ -> true };
+    has_body = meta.body is not #none;
     if meta.declared_nonblocking && has_body {
       st = (summaries[nid] else #outOfBounds -> order_cap_summary_empty()).nonblocking;
       if nonblocking_is_blocking(st) || b.config.strict_nonblocking && nonblocking_is_assumed(st) {
@@ -199,7 +199,7 @@ local stamped_bfs_trace(bfs: StampedBfsScratch, start: int, nodes: [CapNodeMeta]
   initial cur: int | #none = start;
   initial steps = 0;
   initial .chain: [Utf8String] = [];
-  while match cur { #none -> false, _ -> true } && steps <= nodes.len;
+  while cur is not #none && steps <= nodes.len;
   i = match cur { #none -> 0, x -> x };
   nm = (nodes[i] else #outOfBounds -> sentinel_cap_node_meta()).name;
   chain' = chain.push(nm);
@@ -238,9 +238,11 @@ check_capability_policy(
         cap = reqs[j] else #outOfBounds -> #capNamed("");
         if !capability_policy_allows(b.config.capability_policy, cap) {
           ck = capability_display(cap);
-          prev: [int] = cbk.get(ck) else #notFound -> [];
+          ev: [int] = [];
+          prev: [int] = cbk.get(ck) else #notFound -> ev;
+          cbk0 = cbk.set(ck, ev);
           cr' = cr.push(cap);
-          cbk' = cbk.set(ck, prev.push(nid));
+          cbk' = cbk0.set(ck, prev.push(nid));
         };
       };
       caps_raw' = sub.cr;
@@ -251,24 +253,7 @@ check_capability_policy(
   if denied_caps.len == 0 { [] } else {
     n = b.nodes.len;
     rev = build_reverse_adj(graph, n);
-    cap_sources = loop k {
-      initial .m: Map(Utf8String, [(int, Span)]) = Map();
-      while k < b.direct_cap_sites.len;
-      sites: [(Capability, Span)] = b.direct_cap_sites[k] else #outOfBounds -> [];
-      m' = loop j {
-        initial .acc = m;
-        while j < sites.len;
-        pr = sites[j] else #outOfBounds -> (#capNamed(""), span_synthetic());
-        if !capability_policy_allows(b.config.capability_policy, pr[0]) {
-          ck = capability_display(pr[0]);
-          prev: [(int, Span)] = acc.get(ck) else #notFound -> [];
-          dup_last = prev.len > 0 && (prev[prev.len - 1] else #outOfBounds -> (-1, span_synthetic()))[0] == k;
-          if !dup_last {
-            acc' = acc.set(ck, prev.push((k, pr[1])));
-          };
-        };
-      }.acc;
-    }.m;
+    cap_sources = collect_denied_cap_sources(b);
     loop i {
       initial bfs = stamped_bfs_new(n);
       initial .out: [CapabilityViolation] = [];
@@ -333,7 +318,7 @@ check_pmu_forbidden_scopes(
       sites: [(Capability, Span)] = b.direct_cap_sites[k] else #outOfBounds -> [];
       hit: Span | #none = loop j {
         initial .sp: Span | #none = #none;
-        while j < sites.len && match sp { #none -> true, _ -> false };
+        while j < sites.len && sp is #none;
         pr = sites[j] else #outOfBounds -> (#capNamed(""), span_synthetic());
         if capability_eq(pr[0], pmu_cap) {
           sp' = pr[1];
@@ -381,3 +366,25 @@ check_pmu_forbidden_scopes(
     }.out
   }
 }
+
+/// Collects denied direct capability sites grouped by canonical capability key (`RC=1`).
+local collect_denied_cap_sources(b: OrderCapBuilder) -> Map(Utf8String, [(int, Span)]) = loop k {
+  initial .m: Map(Utf8String, [(int, Span)]) = Map();
+  while k < b.direct_cap_sites.len;
+  sites: [(Capability, Span)] = b.direct_cap_sites[k] else #outOfBounds -> [];
+  m' = loop j {
+    initial .acc = m;
+    while j < sites.len;
+    pr = sites[j] else #outOfBounds -> (#capNamed(""), span_synthetic());
+    if !capability_policy_allows(b.config.capability_policy, pr[0]) {
+      ck = capability_display(pr[0]);
+      ev: [(int, Span)] = [];
+      prev: [(int, Span)] = acc.get(ck) else #notFound -> ev;
+      dup_last = prev.len > 0 && (prev[prev.len - 1] else #outOfBounds -> (-1, span_synthetic()))[0] == k;
+      if !dup_last {
+        acc0 = acc.set(ck, ev);
+        acc' = acc0.set(ck, prev.push((k, pr[1])));
+      };
+    };
+  }.acc;
+}.m;

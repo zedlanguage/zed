@@ -66,7 +66,7 @@ local alg_ty_eq(a: AlgebraType, b: AlgebraType) -> bool = a.kind == b.kind
 /// ## Returns
 /// `true` iff both match.
 local opt_iv_eq(a: Interval | #none, b: Interval | #none) -> bool = match a {
-  #none -> match b { #none -> true, _ -> false },
+  #none -> b is #none,
   ia -> match b { #none -> false, ib -> iv_eq(ia, ib) },
 };
 
@@ -79,7 +79,7 @@ local opt_iv_eq(a: Interval | #none, b: Interval | #none) -> bool = match a {
 /// ## Returns
 /// `true` iff both match.
 local opt_binding_eq(a: AstBindingType | #none, b: AstBindingType | #none) -> bool = match a {
-  #none -> match b { #none -> true, _ -> false },
+  #none -> b is #none,
   #algebra(ta, ia) -> match b { #algebra(tb, ib) -> alg_ty_eq(ta, tb) && opt_iv_eq(ia, ib), _ -> false },
   #array(ta, la) -> match b { #array(tb, lb) -> alg_ty_eq(ta, tb) && la == lb, _ -> false },
 };

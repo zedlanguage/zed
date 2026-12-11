@@ -118,3 +118,201 @@ main() -> int = 0;
         WatchProbeStatus::RejectedImpure { .. }
     ));
 }
+
+#[test]
+fn strip_main_preserves_decls_after_block_bodied_main_with_strings_and_comments() {
+    let mut cache = BTreeMap::new();
+    let hash = Digest::from_bytes([11u8; 32]);
+    let src = r#"
+main(a: int = 1) {
+    s = "escaped \" } brace {";
+    /* nested /* } */ comment */
+    // trailing }
+    _ = (a, s);
+}
+after_main(x: int) -> int = x + 1;
+//> after_main(41)
+"#;
+    let results = eval_pure_watch_probes(src, hash, &mut cache, SyntaxMode::DotAssign);
+    assert_eq!(results.len(), 1);
+    assert!(
+        matches!(&results[0].status, WatchProbeStatus::Ok { surface, .. } if surface == "42"),
+        "expected after_main(41) == 42, got {:?}",
+        results[0].status
+    );
+}
+
+#[test]
+fn comment_only_edit_preserves_unit_image_hot_patch_epochs() {
+    use crate::lsp_session::{LspSessionConfig, LspWorkspaceSession};
+
+    let mut sess = LspWorkspaceSession::new(LspSessionConfig::default());
+    let uri = "file:///preserve.zed";
+    let v1 = "f(x: int) -> int = x + 1;\ng(x: int) -> int = x * 2;\nmain(n: int) -> int = f(n) + g(n);\n";
+    let _ = sess.open_unit(uri, v1, &[]).expect("open");
+
+    // 1. Single-function body edit increments hot_patch_count to 1 and f.epoch to 2.
+    let v2 = "f(x: int) -> int = x * 3 + 2;\ng(x: int) -> int = x * 2;\nmain(n: int) -> int = f(n) + g(n);\n";
+    let r2 = sess.apply_unit_edit(uri, v2).expect("edit 1");
+    assert!(r2.unit_patch.is_some());
+    let img_after_patch = sess.units[0].unit_image.as_ref().expect("img");
+    assert_eq!(img_after_patch.hot_patch_count, 1);
+    let f_epoch_before = img_after_patch
+        .atoms
+        .iter()
+        .find(|a| a.name == "f")
+        .expect("atom f")
+        .epoch;
+    assert_eq!(f_epoch_before, 2);
+
+    // 2. Comment/whitespace-only edit shifts line numbers without changing atom hashes:
+    //    must preserve `hot_patch_count == 1` and `f.epoch == 2` while refreshing `line`.
+    let v3 = "// leading comment\n\nf(x: int) -> int = x * 3 + 2;\ng(x: int) -> int = x * 2;\nmain(n: int) -> int = f(n) + g(n);\n";
+    let r3 = sess.apply_unit_edit(uri, v3).expect("comment edit");
+    assert!(r3.unit_patch.is_none());
+    let img_after_comment = sess.units[0].unit_image.as_ref().expect("img");
+    assert_eq!(img_after_comment.hot_patch_count, 1);
+    let f_atom = img_after_comment
+        .atoms
+        .iter()
+        .find(|a| a.name == "f")
+        .expect("atom f");
+    assert_eq!(f_atom.epoch, 2);
+    assert_eq!(f_atom.line, 3);
+
+    // 3. Negative controls: renamed atom, added atom, and multi-function edit replace image cleanly.
+    let v3_rename = "// leading comment\n\nf(x: int) -> int = x * 3 + 2;\nh(x: int) -> int = x * 2;\nmain(n: int) -> int = f(n) + h(n);\n";
+    assert!(
+        sess.apply_unit_edit(uri, v3_rename)
+            .expect("rename")
+            .unit_patch
+            .is_none()
+    );
+    let v3_add = "// leading comment\n\nf(x: int) -> int = x * 3 + 2;\ng(x: int) -> int = x * 2;\nk(x: int) -> int = x;\nmain(n: int) -> int = f(n) + g(n) + k(n);\n";
+    assert!(
+        sess.apply_unit_edit(uri, v3_add)
+            .expect("add")
+            .unit_patch
+            .is_none()
+    );
+    let v4 = "// leading comment\n\nf(x: int) -> int = x * 3 + x + 2;\ng(x: int) -> int = x * 2 + x + 1;\nk(x: int) -> int = x;\nmain(n: int) -> int = f(n) + g(n) + k(n);\n";
+    let r4 = sess.apply_unit_edit(uri, v4).expect("multi edit");
+    assert!(r4.unit_patch.is_none());
+    assert_eq!(
+        sess.units[0]
+            .unit_image
+            .as_ref()
+            .expect("img")
+            .hot_patch_count,
+        0
+    );
+
+    // 4. Syntax-broken edit drops unit_image cleanly (`ReplaceImage` on empty unit),
+    //    and `try_hot_patch_slot_image` falls back to `ReplaceImage` if `hot_patch_atom` fails.
+    let mut bad_next = sess.units[0].unit_image.clone().expect("img before broken");
+    bad_next.atoms[0].size = 0;
+    assert!(matches!(
+        sess.try_hot_patch_slot_image(0, &Some(bad_next)),
+        crate::lsp_session::live_ops::SlotImageUpdate::ReplaceImage
+    ));
+    let r5 = sess
+        .apply_unit_edit(uri, "f(x: int) -> = ;")
+        .expect("broken edit");
+    assert!(r5.unit_patch.is_none());
+    assert!(sess.units[0].unit_image.is_none());
+
+    // Live-patch error propagation (`apply_zed_source_edit` on broken unit + `live_invoke` arity err).
+    let live_cfg = LspSessionConfig {
+        live_patch_cap: Some(crate::live_patch::LivePatchCap::new(
+            zed_rt::PortCaps::deny_all(),
+            true,
+        )),
+        live_eval_cap: Some(crate::live_eval::LivePatchCap::new(1, "watch_test")),
+        ..Default::default()
+    };
+    let mut live_sess = LspWorkspaceSession::new(live_cfg);
+    let _ = live_sess
+        .open_unit("file:///live_err.zed", "f(x: int) -> int = x + 1;\n", &[])
+        .expect("open live");
+    live_sess
+        .live_patch_function("file:///live_err.zed", "f")
+        .expect("initial patch");
+    assert!(live_sess.invoke_live_function("f", &[]).is_err());
+    let _ = live_sess
+        .apply_unit_edit("file:///live_err.zed", "f(x: int) -> = ;")
+        .expect("break live");
+    assert!(
+        live_sess
+            .live_patch_function("file:///live_err.zed", "f")
+            .is_err()
+    );
+
+    // 5. Transitive diamond dirty-cone propagation (`a -> b`, `a -> c`, `b -> c`, plus closed `d`)
+    //    exercises closed-dependent skipping and duplicate/diamond `visited.insert` paths.
+    let mut chain = LspWorkspaceSession::new(LspSessionConfig::default());
+    let _ = chain
+        .open_unit("file:///a.zed", "fa(x: int) -> int = x + 1;\n", &[])
+        .expect("open a");
+    let _ = chain
+        .open_unit(
+            "file:///b.zed",
+            "fb(x: int) -> int = x + 2;\n",
+            &["file:///a.zed"],
+        )
+        .expect("open b");
+    let _ = chain
+        .open_unit(
+            "file:///c.zed",
+            "fc(x: int) -> int = x + 3;\n",
+            &["file:///b.zed", "file:///a.zed"],
+        )
+        .expect("open c");
+    let _ = chain
+        .open_unit(
+            "file:///d.zed",
+            "fd(x: int) -> int = x + 4;\n",
+            &["file:///a.zed"],
+        )
+        .expect("open d");
+    // Mark `d.zed` closed in place (keeping rev_dep entry) and add a self-edge `0` on `a`
+    // to exercise both `visited.insert == false` and `if self.units[uidx].closed { continue; }`.
+    chain.units[3].closed = true;
+    chain.units[0].rev_deps.insert(0);
+    // Mutate `b.zed`'s stored interface fingerprint so recompiling `b` sees `new_iface != old_iface`
+    // and checks `c.zed` (already visited via `a -> c`) as well as newly queued `e.zed`.
+    let _ = chain
+        .open_unit(
+            "file:///e.zed",
+            "fe(x: int) -> int = x + 5;\n",
+            &["file:///b.zed"],
+        )
+        .expect("open e");
+    chain.units[1].interface_fingerprint = "stale-fingerprint".to_owned();
+    let r_chain = chain
+        .apply_unit_edit("file:///a.zed", "fa(x: int, y: int) -> int = x + y;\n")
+        .expect("edit a");
+    assert!(
+        r_chain
+            .downstream_recompiled
+            .iter()
+            .any(|u| u == "file:///b.zed")
+    );
+    assert!(
+        r_chain
+            .downstream_recompiled
+            .iter()
+            .any(|u| u == "file:///c.zed")
+    );
+    assert!(
+        r_chain
+            .downstream_recompiled
+            .iter()
+            .any(|u| u == "file:///e.zed")
+    );
+    assert!(
+        !r_chain
+            .downstream_recompiled
+            .iter()
+            .any(|u| u == "file:///d.zed")
+    );
+}

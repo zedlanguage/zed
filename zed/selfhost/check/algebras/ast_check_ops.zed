@@ -252,13 +252,28 @@ finish_reduce(
 /// ## Returns
 /// Updated `ExprEvalCtx`.
 finish_array(ctx: ExprEvalCtx, eid: ExprId, count: int, span: Span) -> ExprEvalCtx {
-  start = if count >= ctx.vals.len then 0 else ctx.vals.len - count;
-  rest = ctx.vals.slice(0, start);
-  elems = ctx.vals.slice(start, ctx.vals.len);
-  scan = loop i {
+  vs0 = ctx.vals;
+  ctx0 = ctx with { vals = [] };
+  popped = loop {
+    initial .s = vs0;
+    initial .rev: [AstBindingType | #none] = [];
+    while rev.len < count && s.len > 0;
+    match s.pop() {
+      #empty -> {
+        break;
+      },
+      (s1, v) -> {
+        s' = s1;
+        rev' = rev.push(v);
+      },
+    };
+  };
+  scan = loop {
+    initial .r = popped.rev;
     initial .acc: #ok(AlgebraType | #none) | #err(DiagDoc) = #ok(#none);
-    while i < elems.len && match acc { #ok(_) -> true, #err(_) -> false };
-    b_opt = elems[i] else #outOfBounds -> #none;
+    while r.len > 0 && match acc { #ok(_) -> true, #err(_) -> false };
+    (r1, b_opt) = r.pop() else #empty -> ([], #none);
+    r' = r1;
     ty_opt: AlgebraType | #none = match b_opt { #none -> #none, b -> binding_as_algebra(b) };
     acc' = match acc {
       #err(d) -> #err(d),
@@ -266,7 +281,7 @@ finish_array(ctx: ExprEvalCtx, eid: ExprId, count: int, span: Span) -> ExprEvalC
         #none -> #ok(first),
         ty -> match first {
           #none -> #ok(ty),
-          base -> match check_algebra_binary(#add, base, ty, ctx.env, ctx.unit_it, span) {
+          base -> match check_algebra_binary(#add, base, ty, ctx0.env, ctx0.unit_it, span) {
             #ok(_) -> #ok(base),
             #err(d) -> #err(d),
           },
@@ -274,7 +289,7 @@ finish_array(ctx: ExprEvalCtx, eid: ExprId, count: int, span: Span) -> ExprEvalC
       },
     };
   }.acc;
-  ctx1 = ctx with { vals = rest };
+  ctx1 = ctx0 with { vals = popped.s };
   match scan {
     #err(d) -> ctx1 with {
       report = ctx1.report with { diagnostics = ctx1.report.diagnostics.push(d) },

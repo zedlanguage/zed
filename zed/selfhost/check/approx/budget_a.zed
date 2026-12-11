@@ -221,18 +221,20 @@ step_lower_op(
   #un(op) -> match op {
     #neg -> {
       empty_vs: [int] = [];
-      a = if st.vals.len > 0 then (st.vals[st.vals.len - 1] else #outOfBounds -> 0) else 0;
-      vp = if st.vals.len > 0 then st.vals.slice(0, st.vals.len - 1) else empty_vs;
-      res = fp_taylor_dag_push(st.dag, fp_node_new(#opNeg(a), fmt));
-      st with { dag = res.dag, vals = vp.push(res.id), stack = rest }
+      vs0 = st.vals;
+      st0 = st with { vals = [] };
+      (vp, a) = vs0.pop() else #empty -> (empty_vs, 0);
+      res = fp_taylor_dag_push(st0.dag, fp_node_new(#opNeg(a), fmt));
+      st0 with { dag = res.dag, vals = vp.push(res.id), stack = rest }
     },
     _ -> st with { err = #unsupportedExpr(span, "boolean negation") },
   },
   #bin(op) -> {
     empty_vs: [int] = [];
-    b_id = if st.vals.len > 0 then (st.vals[st.vals.len - 1] else #outOfBounds -> 0) else 0;
-    a_id = if st.vals.len > 1 then (st.vals[st.vals.len - 2] else #outOfBounds -> 0) else 0;
-    vp = if st.vals.len >= 2 then st.vals.slice(0, st.vals.len - 2) else empty_vs;
+    vs0 = st.vals;
+    st0 = st with { vals = [] };
+    (v1, b_id) = vs0.pop() else #empty -> (empty_vs, 0);
+    (vp, a_id) = v1.pop() else #empty -> (empty_vs, 0);
     lop_opt: FpOp | #none = match op {
       #add -> #opAdd(FpBinOp(a: a_id, b: b_id)),
       #sub -> #opSub(FpBinOp(a: a_id, b: b_id)),
@@ -241,10 +243,10 @@ step_lower_op(
       _ -> #none,
     };
     match lop_opt {
-      #none -> st with { err = #unsupportedExpr(span, "unsupported binary op") },
+      #none -> st0 with { vals = vp, err = #unsupportedExpr(span, "unsupported binary op") },
       lop -> {
-        res = fp_taylor_dag_push(st.dag, fp_node_new(lop, fmt));
-        st with { dag = res.dag, vals = vp.push(res.id), stack = rest }
+        res = fp_taylor_dag_push(st0.dag, fp_node_new(lop, fmt));
+        st0 with { dag = res.dag, vals = vp.push(res.id), stack = rest }
       },
     }
   },
@@ -252,18 +254,22 @@ step_lower_op(
     if arity != 3 || st.vals.len < 3 {
       st with { err = #unsupportedExpr(span, "fma requires 3 arguments") }
     } else {
-      n = st.vals.len;
-      c_id = st.vals[n - 1] else #outOfBounds -> 0;
-      b_id = st.vals[n - 2] else #outOfBounds -> 0;
-      a_id = st.vals[n - 3] else #outOfBounds -> 0;
-      res = fp_taylor_dag_push(st.dag, fp_node_new(#opFma(FpFmaOp(a: a_id, b: b_id, c: c_id)), fmt));
-      st with { dag = res.dag, vals = st.vals.slice(0, n - 3).push(res.id), stack = rest }
+      empty_vs: [int] = [];
+      vs0 = st.vals;
+      st0 = st with { vals = [] };
+      (v1, c_id) = vs0.pop() else #empty -> (empty_vs, 0);
+      (v2, b_id) = v1.pop() else #empty -> (empty_vs, 0);
+      (v3, a_id) = v2.pop() else #empty -> (empty_vs, 0);
+      res = fp_taylor_dag_push(st0.dag, fp_node_new(#opFma(FpFmaOp(a: a_id, b: b_id, c: c_id)), fmt));
+      st0 with { dag = res.dag, vals = v3.push(res.id), stack = rest }
     }
   } else if arity != 1 || st.vals.len < 1 {
     st with { err = #unsupportedExpr(span, "unary math call arity mismatch") }
   } else {
-    a_id = st.vals[st.vals.len - 1] else #outOfBounds -> 0;
-    vp = st.vals.slice(0, st.vals.len - 1);
+    empty_vs: [int] = [];
+    vs0 = st.vals;
+    st0 = st with { vals = [] };
+    (vp, a_id) = vs0.pop() else #empty -> (empty_vs, 0);
     lop: FpOp = match cname {
       "abs" -> #opAbs(a_id),
       "sqrt" -> #opSqrt(a_id),
@@ -272,8 +278,8 @@ step_lower_op(
       "sin" -> #opSin(a_id),
       _ -> #opCos(a_id),
     };
-    res = fp_taylor_dag_push(st.dag, fp_node_new(lop, fmt));
-    st with { dag = res.dag, vals = vp.push(res.id), stack = rest }
+    res = fp_taylor_dag_push(st0.dag, fp_node_new(lop, fmt));
+    st0 with { dag = res.dag, vals = vp.push(res.id), stack = rest }
   },
   #eval(_) -> st with { stack = rest },
 };
@@ -381,7 +387,7 @@ step_lower_call(
         arg_step = loop j {
           initial .stk = rest.push(#call(cname, args.len));
           initial .aerr: ErrorBoundRefusal | #none = #none;
-          while j < args.len && match aerr { #none -> true, _ -> false };
+          while j < args.len && aerr is #none;
           ag = args[args.len - 1 - j] else #outOfBounds -> CallArg(label: #none, value: #none, span: sp);
           match ag.value {
             #none -> {

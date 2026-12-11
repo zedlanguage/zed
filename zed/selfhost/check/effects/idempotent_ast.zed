@@ -143,7 +143,7 @@ local collect_top_decl_idempotency(
           #bind(b) -> b.value,
           _ -> #none,
         };
-        no_body = match body { #none -> true, _ -> false };
+        no_body = body is #none;
         ver1 = if unw.is_idemp && (unw.is_for || no_body) then ver.insert(def_id.raw) else ver;
         (ver1, entries.push(TopFnEntry(def_id:, body:, is_decl_idemp: unw.is_idemp, is_foreign: unw.is_for)))
       },

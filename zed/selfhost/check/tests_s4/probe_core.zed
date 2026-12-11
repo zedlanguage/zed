@@ -122,7 +122,7 @@ probe_lower_ty() -> int {
   };
   dd = lower_ty_dedup_zir_union([#int, #bool, #int, #str, #bool]);
   ok4 = dd.len == 3;
-  ok5 = match lower_ty_parse_rat("-0.5r") { #none -> false, _ -> true };
+  ok5 = lower_ty_parse_rat("-0.5r") is not #none;
   ok6 = match lower_ty_unescape_str("\"hi\\n\"") { #none -> false, s -> s == "hi\n" };
   b0 = if ok0 then 1 else 0;
   b1 = if ok1 then 2 else 0;

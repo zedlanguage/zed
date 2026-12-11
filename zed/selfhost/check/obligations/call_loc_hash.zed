@@ -229,7 +229,7 @@ local step_hash_expr(
       tasks' = r[1];
       kept' = r[2];
     };
-    h1 = if p_st.kept == 0 && !(bl.tail is #none) { h } else {
+    h1 = if p_st.kept == 0 && bl.tail is not #none { h } else {
       h.write_tag(21).write_u64(p_st.kept).write_tag(if bl.tail is #none then 0 else 1)
     };
     s1 = match bl.tail { #none -> rest.push(#popScope), t -> rest.push(#popScope).push(#expr(t)) };

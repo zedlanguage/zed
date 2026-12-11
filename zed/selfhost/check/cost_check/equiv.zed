@@ -266,7 +266,7 @@ check_unit_equivalents(
       };
     };
     ea = unw.eq_a;
-    if !(ea is #none) {
+    if ea is not #none {
       match arena_decl(ast, unw.cur) {
         #function(f) -> {
           r = validate_equiv_site(ast, it, fn_info, ea, f.body, require_inputs, sws, refs);

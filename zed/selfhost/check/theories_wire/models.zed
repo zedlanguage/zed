@@ -441,7 +441,7 @@ check_unit_models(
     (annots, inner_id) = peel_decl_annots(ast, raw_id);
     model_an: Annot | #none = loop j {
       initial .hit: Annot | #none = #none;
-      while j < annots.len && match hit { #none -> true, _ -> false };
+      while j < annots.len && hit is #none;
       a = annots[j]
         else #outOfBounds -> Annot(name: SymId(raw: -1), args: [], has_parens: false, span: span_synthetic());
       if match interner_resolve(interner, a.name) { #none -> false, n -> n == "model" } {

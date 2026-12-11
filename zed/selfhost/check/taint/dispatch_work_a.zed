@@ -304,7 +304,12 @@ enqueue_resolved_slot(
   (b2, slot_env_proj) = match ce_base {
     #none -> (b1, #none),
     ce -> {
-      (ar2, proj) = arena_project(b1.env_arena, ce, fn_slot.src_path.concat(field_path));
+      full_path = loop i {
+        initial .acc = fn_slot.src_path;
+        while i < field_path.len;
+        acc' = match field_path[i] { #outOfBounds -> acc, s -> acc.push(s) };
+      }.acc;
+      (ar2, proj) = arena_project(b1.env_arena, ce, full_path);
       (b1 with { env_arena = ar2 }, if env_id_is_empty(proj) then #none else proj)
     },
   };

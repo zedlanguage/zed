@@ -41,7 +41,7 @@ scalar_carrier_of_type(arena: TypeArena, ty: TypeId) -> ScanScalarCarrier | #non
         ok' = false;
         stack' = srest;
       } else {
-        stack' = srest.concat(members);
+        stack' = push_car_tids(srest, members);
       },
       node -> {
         stack' = srest;
@@ -227,7 +227,7 @@ is_pure_bare_atom_set(arena: TypeArena, root: TypeId) -> bool {
         stack' = srest;
         ok' = false;
       } else {
-        stack' = srest.concat(ms);
+        stack' = push_car_tids(srest, ms);
       },
       _ -> {
         stack' = srest;
@@ -247,7 +247,7 @@ is_pure_bare_atom_set(arena: TypeArena, root: TypeId) -> bool {
 /// `true` iff singleton.
 is_int_singleton(dom: IntDomain) -> bool = match dom.finite {
   #some(set) -> fs_len(set) == 1,
-  #none -> match iv_as_singleton(dom.interval) { #none -> false, _ -> true },
+  #none -> iv_as_singleton(dom.interval) is not #none,
 };
 
 /// Collects pure bare-atom state types embedded in [acc_ty] (at root, tuple slots, or record fields).
@@ -285,3 +285,10 @@ allowed_fsm_atoms_of_acc(arena: TypeArena, acc_ty: TypeId) -> (TypeArena, TypeId
     }
   }
 }
+
+/// Appends all type handles in [items] onto [dst] in-place (`RC=1`).
+local push_car_tids(dst: [TypeId], items: [TypeId]) -> [TypeId] = loop i {
+  initial .acc = dst;
+  while i < items.len;
+  acc' = match items[i] { #outOfBounds -> acc, v -> acc.push(v) };
+}.acc;

@@ -83,7 +83,7 @@ ordered_rec_call_sources(
           tr -> {
             hit = loop k {
               initial .f: ArgSource | #none = #none;
-              while k < args.len && match f { #none -> true, _ -> false };
+              while k < args.len && f is #none;
               f' = match args[k] {
                 #outOfBounds -> #none,
                 a -> match a.label {
@@ -108,7 +108,7 @@ ordered_rec_call_sources(
           malg -> {
             hit = loop k {
               initial .f: ArgSource | #none = #none;
-              while k < args.len && match f { #none -> true, _ -> false };
+              while k < args.len && f is #none;
               f' = match args[k] {
                 #outOfBounds -> #none,
                 a -> match (a.label, malg.name) {
@@ -141,7 +141,7 @@ local type_accepts_atoms(arena: TypeArena, param_ty: TypeId, atoms: TypeId) -> b
         };
       },
       #union(arms) -> {
-        stack' = srest.concat(arms);
+        stack' = push_es_tids(srest, arms);
       },
       #record(rt) -> {
         stack' = srest;
@@ -285,7 +285,7 @@ local finish_fold_graph(
   no_abort = loop i {
     initial .ok = true;
     while ok && i < mems.len;
-    has_ab = match mems[i] { #outOfBounds -> true, m -> match m.abort_atoms { #none -> false, _ -> true } };
+    has_ab = match mems[i] { #outOfBounds -> true, m -> m.abort_atoms is not #none };
     if has_ab {
       ok' = false;
     };
@@ -431,3 +431,10 @@ build_rec_shape_graph(
   },
   fplan -> build_fold_graph(env, table, inputs, receiver, fplan),
 };
+
+/// Appends all type handles in [items] onto [dst] in-place (`RC=1`).
+local push_es_tids(dst: [TypeId], items: [TypeId]) -> [TypeId] = loop i {
+  initial .acc = dst;
+  while i < items.len;
+  acc' = match items[i] { #outOfBounds -> acc, v -> acc.push(v) };
+}.acc;

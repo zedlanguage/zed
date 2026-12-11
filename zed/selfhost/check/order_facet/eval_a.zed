@@ -431,8 +431,7 @@ eval_order_tree(
     initial .es = expr_summaries;
     initial .ds = diags;
     while stack.len > 0;
-    item = stack[stack.len - 1] else #outOfBounds -> #finish(root);
-    rest = stack.slice(0, stack.len - 1);
+    (rest, item) = stack.pop() else #empty -> ([], #finish(root));
     match item {
       #bindStmt(sid) -> {
         locs' = bind_order_stmt(b, sid, eo, locs);

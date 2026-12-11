@@ -9,7 +9,7 @@ import check.quant.ast_call_a.{QArgEval, QuantWalkCtx, check_q_binary, quant_spe
 
 import check.quant.ast_walk_sched.{sched_q_expr};
 
-import check.quant.ast_walk_sched_a.{QStep, QWalkState};
+import check.quant.ast_walk_sched_a.{QStep, QWalkState, split_q_vals};
 
 import check.quant.fixed_lower.{lower_fixed_body_dag};
 
@@ -39,18 +39,26 @@ import syntax.ast.ids.{DeclId, ExprId, TypeId};
 ///
 /// ## Returns
 /// Restored `QWalkState`.
-local restore_q_scope(st: QWalkState, mark: int) -> QWalkState = loop {
-  initial .cur = st;
-  while cur.undo.len > mark;
-  cur' = match cur.undo.pop() {
-    #empty -> cur,
-    pair -> {
-      (sr, prev) = pair[1];
-      e1 = match prev { #none -> cur.env.remove(sr), ct -> cur.env.set(sr, ct) };
-      cur with { env = e1, undo = pair[0] }
-    },
+local restore_q_scope(st: QWalkState, mark: int) -> QWalkState {
+  u0 = st.undo;
+  env0 = st.env;
+  st0 = st with { undo = [], env = Map() };
+  res = loop {
+    initial .u = u0;
+    initial .ev = env0;
+    while u.len > mark;
+    match u.pop() {
+      #empty -> {
+        break;
+      },
+      (u1, entry) -> {
+        u' = u1;
+        ev' = match entry[1] { #none -> ev.remove(entry[0]), ct -> ev.set(entry[0], ct) };
+      },
+    };
   };
-}.cur;
+  st0 with { env = res.ev, undo = res.u }
+}
 
 /// Runs `#bindLocal` step: validates declared/inferred `Quant` and `Fixed` constraints.
 ///
@@ -76,7 +84,9 @@ local step_q_bind_local(
   sp: Span,
   report: QuantCheckReport,
 ) -> (QWalkState, QuantCheckReport) {
-  (vs1, val_ct) = match st.vals.pop() { #empty -> ([], #none), p -> p };
+  vs0 = st.vals;
+  st0 = st with { vals = [] };
+  (vs1, val_ct) = vs0.pop() else #empty -> ([], #none);
   (rep1, decl_ct) = match decl_ty {
     #none -> (report, #none),
     tid -> match parse_ast_quant_or_fixed_type(
@@ -105,7 +115,7 @@ local step_q_bind_local(
   };
   rep3 = match decl_ct {
     #fixed(target) -> check_fixed_site(
-      lower_fixed_body_dag(ctx, dead, st.env_keys, st.env, value_eid),
+      lower_fixed_body_dag(ctx, dead, st0.env_keys, st0.env, value_eid),
       target,
       sp,
       rep2,
@@ -113,12 +123,12 @@ local step_q_bind_local(
     _ -> rep2,
   };
   bound = match decl_ct { #none -> val_ct, dc -> dc };
-  prev: QuantCarrierType | #none = st.env.get(sym.raw) else #notFound -> #none;
+  prev: QuantCarrierType | #none = st0.env.get(sym.raw) else #notFound -> #none;
   (env1, keys1) = match bound {
-    #none -> (st.env.remove(sym.raw), st.env_keys),
-    ct -> (st.env.set(sym.raw, ct), st.env_keys.push(sym)),
+    #none -> (st0.env.remove(sym.raw), st0.env_keys),
+    ct -> (st0.env.set(sym.raw, ct), st0.env_keys.push(sym)),
   };
-  (st with { vals = vs1, env = env1, env_keys = keys1, undo = st.undo.push((sym.raw, prev)) }, rep3)
+  (st0 with { vals = vs1, env = env1, env_keys = keys1, undo = st0.undo.push((sym.raw, prev)) }, rep3)
 }
 
 /// Runs `#enterLambda` step: binds typed lambda parameters into the local carrier env.
@@ -196,38 +206,45 @@ local run_q_call_finish(ctx: QuantWalkCtx, st: QWalkState, step: QStep, report: 
   QuantCheckReport,
 ) = match step {
   #finishCall(eid, callee, labels) -> {
-    start = if labels.len >= st.vals.len then 0 else st.vals.len - labels.len;
-    evals = zip_q_arg_evals(labels, st.vals.slice(start, st.vals.len));
+    vs0 = st.vals;
+    st0 = st with { vals = [] };
+    (rest, arg_vs) = split_q_vals(vs0, labels.len);
+    evals = zip_q_arg_evals(labels, arg_vs);
     sp = match arena_expr_span(ctx.ast, eid) { #none -> span_synthetic(), s -> s };
     (rep1, res) = check_q_call(ctx, eid, callee, evals, sp, report);
-    (st with { vals = st.vals.slice(0, start).push(res) }, rep1)
+    (st0 with { vals = rest.push(res) }, rep1)
   },
   #finishMethod(eid, method, labels) -> {
     empty_vs: [QuantCarrierType | #none] = [];
-    start = if labels.len >= st.vals.len then 0 else st.vals.len - labels.len;
-    (rest, recv) = match st.vals.slice(0, start).pop() { #empty -> (empty_vs, #none), p -> p };
-    evals = zip_q_arg_evals(labels, st.vals.slice(start, st.vals.len));
+    vs0 = st.vals;
+    st0 = st with { vals = [] };
+    (pre, arg_vs) = split_q_vals(vs0, labels.len);
+    (rest, recv) = pre.pop() else #empty -> (empty_vs, #none);
+    evals = zip_q_arg_evals(labels, arg_vs);
     sp = match arena_expr_span(ctx.ast, eid) { #none -> span_synthetic(), s -> s };
     (rep1, res) = check_q_method(ctx, eid, method, recv, evals, sp, report);
-    (st with { vals = rest.push(res) }, rep1)
+    (st0 with { vals = rest.push(res) }, rep1)
   },
   #finishInfix(eid, op) -> {
     empty_vs: [QuantCarrierType | #none] = [];
-    (vs1, rhs) = match st.vals.pop() { #empty -> (empty_vs, #none), p -> p };
-    (vs2, lhs) = match vs1.pop() { #empty -> (empty_vs, #none), p -> p };
+    vs0 = st.vals;
+    st0 = st with { vals = [] };
+    (vs1, rhs) = vs0.pop() else #empty -> (empty_vs, #none);
+    (vs2, lhs) = vs1.pop() else #empty -> (empty_vs, #none);
     sp = match arena_expr_span(ctx.ast, eid) { #none -> span_synthetic(), s -> s };
     (rep1, res) = check_q_infix(ctx, eid, op, lhs, rhs, sp, report);
-    (st with { vals = vs2.push(res) }, rep1)
+    (st0 with { vals = vs2.push(res) }, rep1)
   },
   #finishJoin(n) -> {
-    start = if n >= st.vals.len then 0 else st.vals.len - n;
-    parts = st.vals.slice(start, st.vals.len);
+    vs0 = st.vals;
+    st0 = st with { vals = [] };
+    (rest, parts) = split_q_vals(vs0, n);
     hit = loop i {
       initial .found: QuantCarrierType | #none = #none;
-      while i < parts.len && match found { #none -> true, _ -> false };
+      while i < parts.len && found is #none;
       found' = parts[i] else #outOfBounds -> #none;
     }.found;
-    (st with { vals = st.vals.slice(0, start).push(hit) }, report)
+    (st0 with { vals = rest.push(hit) }, report)
   },
   _ -> (st, report),
 };
@@ -246,11 +263,12 @@ local finish_q_return(st: QWalkState, n: int, sp: Span, report: QuantCheckReport
   QWalkState,
   QuantCheckReport,
 ) {
-  start = if n >= st.vals.len then 0 else st.vals.len - n;
-  rvs = st.vals.slice(start, st.vals.len);
-  exp_opt = if st.ret_stack.len > 0 { st.ret_stack[st.ret_stack.len - 1] else #outOfBounds -> #none } else {
-    #none
-  };
+  vs0 = st.vals;
+  st0 = st with { vals = [] };
+  (rest, rvs) = split_q_vals(vs0, n);
+  exp_opt = if st0.ret_stack.len > 0 {
+    st0.ret_stack[st0.ret_stack.len - 1] else #outOfBounds -> #none
+  } else { #none };
   rep1 = match quant_spec_of(exp_opt) {
     #none -> report,
     exp -> loop i {
@@ -268,7 +286,7 @@ local finish_q_return(st: QWalkState, n: int, sp: Span, report: QuantCheckReport
       };
     }.r,
   };
-  (st with { vals = st.vals.slice(0, start) }, rep1)
+  (st0 with { vals = rest }, rep1)
 }
 
 /// Runs expression-finishing [QStep] variants.
@@ -288,7 +306,9 @@ local run_q_expr_finish(ctx: QuantWalkCtx, st: QWalkState, step: QStep, report: 
   #finishReturn(n, sp) -> finish_q_return(st, n, sp, report),
   #finishUnary(eid, op) -> {
     empty_vs: [QuantCarrierType | #none] = [];
-    (vs1, v) = match st.vals.pop() { #empty -> (empty_vs, #none), p -> p };
+    vs0 = st.vals;
+    st0 = st with { vals = [] };
+    (vs1, v) = vs0.pop() else #empty -> (empty_vs, #none);
     sp = match arena_expr_span(ctx.ast, eid) { #none -> span_synthetic(), s -> s };
     rep1 = if op == #neg {
       match quant_spec_of(v) {
@@ -302,39 +322,46 @@ local run_q_expr_finish(ctx: QuantWalkCtx, st: QWalkState, step: QStep, report: 
         },
       }
     } else { report };
-    (st with { vals = vs1.push(v) }, rep1)
+    (st0 with { vals = vs1.push(v) }, rep1)
   },
   #finishBinary(eid, op) -> {
     empty_vs: [QuantCarrierType | #none] = [];
-    (vs1, rhs) = match st.vals.pop() { #empty -> (empty_vs, #none), p -> p };
-    (vs2, lhs) = match vs1.pop() { #empty -> (empty_vs, #none), p -> p };
+    vs0 = st.vals;
+    st0 = st with { vals = [] };
+    (vs1, rhs) = vs0.pop() else #empty -> (empty_vs, #none);
+    (vs2, lhs) = vs1.pop() else #empty -> (empty_vs, #none);
     sp = match arena_expr_span(ctx.ast, eid) { #none -> span_synthetic(), s -> s };
     (rep1, res) = check_q_binary(op, lhs, rhs, sp, report);
-    (st with { vals = vs2.push(res) }, rep1)
+    (st0 with { vals = vs2.push(res) }, rep1)
   },
   #finishIndex -> {
     empty_vs: [QuantCarrierType | #none] = [];
-    (vs1, _idx) = match st.vals.pop() { #empty -> (empty_vs, #none), p -> p };
-    (vs2, recv) = match vs1.pop() { #empty -> (empty_vs, #none), p -> p };
+    vs0 = st.vals;
+    st0 = st with { vals = [] };
+    (vs1, _idx) = vs0.pop() else #empty -> (empty_vs, #none);
+    (vs2, recv) = vs1.pop() else #empty -> (empty_vs, #none);
     el: QuantCarrierType | #none = match quant_spec_of(recv) { #none -> #none, q -> #quant(q) };
-    (st with { vals = vs2.push(el) }, report)
+    (st0 with { vals = vs2.push(el) }, report)
   },
   #finishArray(n) -> {
-    start = if n >= st.vals.len then 0 else st.vals.len - n;
-    parts = st.vals.slice(start, st.vals.len);
+    vs0 = st.vals;
+    st0 = st with { vals = [] };
+    (rest, parts) = split_q_vals(vs0, n);
     elem = loop i {
       initial .found: QuantCarrierType | #none = #none;
-      while i < parts.len && match found { #none -> true, _ -> false };
+      while i < parts.len && found is #none;
       found' = match quant_spec_of(parts[i] else #outOfBounds -> #none) {
         #none -> #none,
         q -> #quantTensor(q),
       };
     }.found;
-    (st with { vals = st.vals.slice(0, start).push(elem) }, report)
+    (st0 with { vals = rest.push(elem) }, report)
   },
   #finishWith(n) -> {
-    start = if n >= st.vals.len then 0 else st.vals.len - n;
-    (st with { vals = st.vals.slice(0, start) }, report)
+    vs0 = st.vals;
+    st0 = st with { vals = [] };
+    (rest, _) = split_q_vals(vs0, n);
+    (st0 with { vals = rest }, report)
   },
   other -> run_q_call_finish(ctx, st, other, report),
 };
@@ -370,40 +397,29 @@ run_q_step(
   #decl(did) -> (st, pending.push(did), report),
   #pushNone -> (st with { vals = st.vals.push(#none) }, pending, report),
   #discard -> {
-    empty_vs: [QuantCarrierType | #none] = [];
-    (vs1, _v) = match st.vals.pop() { #empty -> (empty_vs, #none), p -> p };
-    (st with { vals = vs1 }, pending, report)
+    vs0 = st.vals;
+    st0 = st with { vals = [] };
+    (vs1, _v) = vs0.pop() else #empty -> ([], #none);
+    (st0 with { vals = vs1 }, pending, report)
   },
   #finishDiscard(n) -> {
-    start = if n >= st.vals.len then 0 else st.vals.len - n;
-    (st with { vals = st.vals.slice(0, start).push(#none) }, pending, report)
+    vs0 = st.vals;
+    st0 = st with { vals = [] };
+    (rest, _) = split_q_vals(vs0, n);
+    (st0 with { vals = rest.push(#none) }, pending, report)
   },
   #bindLocal(sym, decl_ty, value_eid, sp) -> {
     (st1, rep1) = step_q_bind_local(ctx, dead, st, sym, decl_ty, value_eid, sp, report);
     (st1, pending, rep1)
   },
-  #bindIter(syms) -> {
-    empty_vs: [QuantCarrierType | #none] = [];
-    (vs1, ict) = match st.vals.pop() { #empty -> (empty_vs, #none), p -> p };
-    ect: QuantCarrierType | #none = match quant_spec_of(ict) { #none -> #none, q -> #quant(q) };
-    st1 = loop i {
-      initial .cur = st with { vals = vs1 };
-      while i < syms.len;
-      sym = syms[i] else #outOfBounds -> SymId(raw: 0);
-      prev: QuantCarrierType | #none = cur.env.get(sym.raw) else #notFound -> #none;
-      (e1, k1) = match ect {
-        #none -> (cur.env.remove(sym.raw), cur.env_keys),
-        ct -> (cur.env.set(sym.raw, ct), cur.env_keys.push(sym)),
-      };
-      cur' = cur with { env = e1, env_keys = k1, undo = cur.undo.push((sym.raw, prev)) };
-    }.cur;
-    (st1, pending, report)
-  },
+  #bindIter(syms) -> (step_q_bind_iter(st, syms), pending, report),
   #shadowNames(syms) -> {
     empty_vs: [QuantCarrierType | #none] = [];
-    (vs1, _v) = match st.vals.pop() { #empty -> (empty_vs, #none), p -> p };
+    vs0 = st.vals;
+    st0 = st with { vals = [] };
+    (vs1, _v) = vs0.pop() else #empty -> (empty_vs, #none);
     st1 = loop i {
-      initial .cur = st with { vals = vs1 };
+      initial .cur = st0 with { vals = vs1 };
       while i < syms.len;
       sym = syms[i] else #outOfBounds -> SymId(raw: 0);
       prev: QuantCarrierType | #none = cur.env.get(sym.raw) else #notFound -> #none;
@@ -417,14 +433,36 @@ run_q_step(
     (st1, pending, rep1)
   },
   #finishLambda(mark) -> {
-    empty_vs: [QuantCarrierType | #none] = [];
     s1 = restore_q_scope(st, mark);
-    (rs1, _r) = match s1.ret_stack.pop() { #empty -> (empty_vs, #none), p -> p };
-    (vs1, _v) = match s1.vals.pop() { #empty -> (empty_vs, #none), p -> p };
-    (s1 with { ret_stack = rs1, vals = vs1.push(#none) }, pending, report)
+    rs0 = s1.ret_stack;
+    vs0 = s1.vals;
+    s2 = s1 with { ret_stack = [], vals = [] };
+    empty_vs: [QuantCarrierType | #none] = [];
+    (rs1, _r) = rs0.pop() else #empty -> (empty_vs, #none);
+    (vs1, _v) = vs0.pop() else #empty -> (empty_vs, #none);
+    (s2 with { ret_stack = rs1, vals = vs1.push(#none) }, pending, report)
   },
   other -> {
     (st1, rep1) = run_q_expr_finish(ctx, st, other, report);
     (st1, pending, rep1)
   },
 };
+
+/// Binds iterator pattern symbols [syms] from the popped iterable carrier on [st].
+local step_q_bind_iter(st: QWalkState, syms: [SymId]) -> QWalkState {
+  vs0 = st.vals;
+  st0 = st with { vals = [] };
+  (vs1, ict) = vs0.pop() else #empty -> ([], #none);
+  ect: QuantCarrierType | #none = match quant_spec_of(ict) { #none -> #none, q -> #quant(q) };
+  loop i {
+    initial .cur = st0 with { vals = vs1 };
+    while i < syms.len;
+    sym = syms[i] else #outOfBounds -> SymId(raw: 0);
+    prev: QuantCarrierType | #none = cur.env.get(sym.raw) else #notFound -> #none;
+    (e1, k1) = match ect {
+      #none -> (cur.env.remove(sym.raw), cur.env_keys),
+      ct -> (cur.env.set(sym.raw, ct), cur.env_keys.push(sym)),
+    };
+    cur' = cur with { env = e1, env_keys = k1, undo = cur.undo.push((sym.raw, prev)) };
+  }.cur
+}

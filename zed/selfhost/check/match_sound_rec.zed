@@ -111,7 +111,7 @@ local field_guaranteed(arena: TypeArena, ty: TypeId, field_name: int) -> (TypeAr
 local find_bare_disc_field(ast: AstArena, fields: [PatField], disc_field: int) -> (int, int) | #none {
   loop i {
     initial .hit: (int, int) | #none = #none;
-    while i < fields.len && match hit { #none -> true, _ -> false };
+    while i < fields.len && hit is #none;
     f = fields[i] else #outOfBounds -> PatField(name: SymId(raw: 0), pat: #none, span: span_synthetic());
     if f.name.raw == disc_field {
       found_tag = match f.pat {
@@ -121,7 +121,7 @@ local find_bare_disc_field(ast: AstArena, fields: [PatField], disc_field: int) -
           _ -> #none,
         },
       };
-      is_tag = match found_tag { #none -> false, _ -> true };
+      is_tag = found_tag is not #none;
       if is_tag {
         t = match found_tag { #none -> 0, x -> x };
         hit' = (i, t);
@@ -154,7 +154,7 @@ local narrow_record_pass(
     already = ti[idx] else #outOfBounds -> true;
     if !already {
       f = fields[idx] else #outOfBounds -> PatField(name: SymId(raw: 0), pat: #none, span: span_synthetic());
-      has_sub = match f.pat { #none -> false, _ -> true };
+      has_sub = f.pat is not #none;
       if has_sub {
         sub = match f.pat { #none -> -1, s -> s };
         if is_active_subpat(ast, sub) && is_discriminating_leaf(ast, sub) == want_leaf {

@@ -148,7 +148,7 @@ infer_receiver_kind(ast: AstArena, idx: ErasedIndex, st: WalkState, eid: ExprId)
   loop {
     initial i = unw.steps.len - 1;
     initial .rk: RecvKind | #none = base_kind;
-    while i >= 0 && !(rk is #none);
+    while i >= 0 && rk is not #none;
     match unw.steps[i] {
       #outOfBounds -> {
         break;

@@ -206,7 +206,7 @@ is_known_pure_record_type(arena: TypeArena, root: TypeId) -> bool {
     initial stack: [TypeId] = [root];
     initial .saw_record = false;
     initial .result: bool | #none = #none;
-    while step < 64 && match result { #none -> true, _ -> false };
+    while step < 64 && result is #none;
     if stack.len == 0 {
       result' = saw_record;
     } else {

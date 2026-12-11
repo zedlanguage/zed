@@ -293,10 +293,9 @@ local eval_small(
         },
         #call(func, argc) -> {
           stack' = rest;
-          start = if vals.len >= argc then vals.len - argc else 0;
-          args = vals.slice(start, vals.len);
+          (v_rest, args) = split_small_ints(vals, argc);
           pos = nullary_pos.get(func.raw) else #notFound -> 0;
-          vals' = vals.slice(0, start).push(eval_small_call(mode, pos, args, card));
+          vals' = v_rest.push(eval_small_call(mode, pos, args, card));
         },
       },
     };
@@ -411,4 +410,39 @@ analyze_statement_quality(laws: [TheoryLaw], ops: [TheoryOpSpec]) -> StatementQu
       };
     }.ok;
   StatementQualityReport(vacuous_laws: vacuous, admits_trivial_1_model: m1, admits_trivial_2_model: m2)
+}
+
+/// Pops the top [count] integers from [xs] in-place (`RC=1`), returning `(rest, popped_in_order)`.
+local split_small_ints(xs: [int], count: int) -> ([int], [int]) {
+  if count <= 0 { (xs, []) } else if count >= xs.len { ([], xs) } else {
+    popped = loop {
+      initial .s = xs;
+      initial .rev: [int] = [];
+      while rev.len < count && s.len > 0;
+      match s.pop() {
+        #empty -> {
+          break;
+        },
+        (s1, v) -> {
+          s' = s1;
+          rev' = rev.push(v);
+        },
+      };
+    };
+    out = loop {
+      initial .r = popped.rev;
+      initial .acc: [int] = [];
+      while r.len > 0;
+      match r.pop() {
+        #empty -> {
+          break;
+        },
+        (r1, v) -> {
+          r' = r1;
+          acc' = acc.push(v);
+        },
+      };
+    }.acc;
+    (popped.s, out)
+  }
 }

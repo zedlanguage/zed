@@ -65,10 +65,10 @@ has_any_atom_carrier(arena: TypeArena, ty: TypeId) -> bool {
           stk' = srest;
         },
         #union(items) -> {
-          stk' = srest.concat(items);
+          stk' = push_split_tids(srest, items);
         },
         #inter(items) -> {
-          stk' = srest.concat(items);
+          stk' = push_split_tids(srest, items);
         },
         #diff(lhs, _) -> {
           stk' = srest.push(lhs);
@@ -80,6 +80,13 @@ has_any_atom_carrier(arena: TypeArena, ty: TypeId) -> bool {
     };
   }.hit
 }
+
+/// Appends all type handles in [items] onto [dst] in-place (`RC=1`).
+local push_split_tids(dst: [TypeId], items: [TypeId]) -> [TypeId] = loop i {
+  initial .acc = dst;
+  while i < items.len;
+  acc' = match items[i] { #outOfBounds -> acc, v -> acc.push(v) };
+}.acc;
 
 /// Computes the union of bare `#tag` and payload-carrying `#tag(..)` for [tag].
 ///

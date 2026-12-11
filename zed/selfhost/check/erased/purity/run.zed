@@ -20,7 +20,7 @@ import syntax.ast.ids.{DeclId, ExprId};
 
 /// Returns `true` iff [target] is a primed loop-state push (`x' <- v;`), not an external port push.
 is_primed_loop_push(target: PushTarget, interner: StringInterner) -> bool {
-  if !(target.port is #none) || target.path.len != 1 { false } else {
+  if target.port is not #none || target.path.len != 1 { false } else {
     s = target.path[0] else #outOfBounds -> SymId(raw: 0);
     nm = erased_sym_str(interner, s);
     n = nm.byte_len;
@@ -120,7 +120,7 @@ scan_struct_defaults(
         },
         ff -> {
           def_e = ff.default_expr;
-          if !(def_e is #none) {
+          if def_e is not #none {
             sc = scan_expr_impurity(ast, interner, def_e, user_top_free, user_top_all, earlier);
             if sc[0] {
               im' = im.set((sdid, ff.name.raw), true);

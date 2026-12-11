@@ -26,6 +26,8 @@ import check.effects.demand_cone_types.{
   RegionChecker,
   expr_cone_empty,
   expr_cone_is_empty,
+  split_cone_pairs_from,
+  split_cones_tail,
 };
 
 import check.effects.port_policy.{is_builtin_keypath_push_target};
@@ -238,9 +240,7 @@ rc_finish_push_stmt(rc: RegionChecker, data: FinishPushStep, vals: [ExprCone]) -
   RegionChecker,
   [ExprCone],
 ) {
-  start = if vals.len >= data.key_count then vals.len - data.key_count else 0;
-  cones = vals.slice(start, vals.len);
-  base_vals = vals.slice(0, start);
+  (base_vals, cones) = split_cones_tail(vals, data.key_count);
   init_chain = rc_chain_pred_with_cone(rc, data.pred, data.after_cone);
   merged = loop i {
     initial .c = rc;
@@ -322,12 +322,12 @@ rc_finish_bind_stmt(rc: RegionChecker, data: FinishBindStep, vals: [ExprCone]) -
 /// ## Returns
 /// `(RegionChecker, [ExprCone])`.
 rc_finish_block(rc: RegionChecker, data: FinishBlockStep, vals: [ExprCone]) -> (RegionChecker, [ExprCone]) {
-  exposed = rc.exposed_binds.slice(data.exposed_start, rc.exposed_binds.len);
-  stmt_effs = rc.block_stmt_effects.slice(data.stmt_eff_start, rc.block_stmt_effects.len);
-  rc0 = rc with {
-    exposed_binds = rc.exposed_binds.slice(0, data.exposed_start),
-    block_stmt_effects = rc.block_stmt_effects.slice(0, data.stmt_eff_start),
-  };
+  exp0 = rc.exposed_binds;
+  se0 = rc.block_stmt_effects;
+  rc_base = rc with { exposed_binds = [], block_stmt_effects = [] };
+  (exp_rest, exposed) = split_cone_pairs_from(exp0, data.exposed_start);
+  (se_rest, stmt_effs) = split_cone_pairs_from(se0, data.stmt_eff_start);
+  rc0 = rc_base with { exposed_binds = exp_rest, block_stmt_effects = se_rest };
   items0 = loop i {
     initial .acc = stmt_effs;
     while i < exposed.len;

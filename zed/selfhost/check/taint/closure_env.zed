@@ -168,7 +168,7 @@ maybe_forward_slot_call(
           forward_param_fn_call(
             b,
             acc[0],
-            acc[1].concat(fn_slot.src_path).concat(callee_path),
+            push_ce_syms(push_ce_syms(acc[1], fn_slot.src_path), callee_path),
             resolved_args,
             remaining_chain,
           )
@@ -178,7 +178,7 @@ maybe_forward_slot_call(
         forward_outer_slot_call(
           b1,
           fn_slot.val.outer,
-          fn_slot.src_path.concat(callee_path),
+          push_ce_syms(fn_slot.src_path, callee_path),
           resolved_args,
           remaining_chain,
         )
@@ -238,7 +238,7 @@ collect_chain_return_targets(
       (ar4, re4) = match arg_slot.carried_env {
         #none -> (ar, re),
         ce -> {
-          (ax, proj) = arena_project(ar, ce, arg_slot.src_path.concat(pf.src_path));
+          (ax, proj) = arena_project(ar, ce, push_ce_syms(arg_slot.src_path, pf.src_path));
           arena_merge_opt(ax, re, proj)
         },
       };
@@ -287,3 +287,10 @@ build_resolved_cb_slots(b: TaintBuilder, resolved_args: [ResolvedCallArg], closu
   (ar2, sid) = arena_alloc_slots(b.env_arena, slots);
   (b with { env_arena = ar2 }, sid)
 }
+
+/// Appends all symbols in [items] onto [dst] in-place (`RC=1`).
+local push_ce_syms(dst: [SymId], items: [SymId]) -> [SymId] = loop i {
+  initial .acc = dst;
+  while i < items.len;
+  acc' = match items[i] { #outOfBounds -> acc, s -> acc.push(s) };
+}.acc;

@@ -148,8 +148,10 @@ refine_signatures(ast: AstArena, it: StringInterner, roots: [DeclId]) -> (
                     _ -> match require_bound(ast, it, pe) {
                       #none -> false,
                       bnd -> {
-                        prev: [(SymId, Interval)] = rf.get(ann.decl) else #notFound -> [];
-                        rf' = rf.set(ann.decl, prev.push(bnd));
+                        ev: [(SymId, Interval)] = [];
+                        prev: [(SymId, Interval)] = rf.get(ann.decl) else #notFound -> ev;
+                        rf0 = rf.set(ann.decl, ev);
+                        rf' = rf0.set(ann.decl, prev.push(bnd));
                         true
                       },
                     },

@@ -281,7 +281,7 @@ try_check_rt_compile_call(
     (sites, arena, push_refusal(diags, span, msg), arena.never)
   } else {
     first = args[0] else #outOfBounds -> CompileCallArg(label: #none, ty: arena.never, span:);
-    if !(first.label is #none) {
+    if first.label is not #none {
       msg = "`compile(...)` target function must be passed pos" ++ "itionally";
       (sites, arena, push_refusal(diags, first.span, msg), arena.never)
     } else {

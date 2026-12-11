@@ -16,6 +16,7 @@ import check.taint.param_flow_a.{
   expr_flow_val_empty,
   expr_flow_val_is_empty,
   expr_flow_val_merge,
+  split_flow_vals_tail,
 };
 
 import check.taint.param_flow_b.{apply_param_ret_flows, expr_flow_val_attach_under_path};
@@ -123,17 +124,17 @@ push_flow_children(b: TaintBuilder, expr: Expr, out: [ExprId]) -> [ExprId] = mat
       initial .acc = o1;
       while i < blk.stmts.len;
       sid = blk.stmts[i] else #outOfBounds -> 0;
-      acc' = match arena_stmt(b.ast, sid) { #return(es) -> acc.concat(es), _ -> acc };
+      acc' = match arena_stmt(b.ast, sid) { #return(es) -> push_sna_exprs(acc, es), _ -> acc };
     }.acc
   },
   #annotated(a) -> out.push(a.expr),
   #withFacet(wf) -> out.push(wf.base),
   #without(wo) -> out.push(wo.base),
   #index(ix) -> out.push(ix.receiver),
-  #array(xs) -> out.concat(xs),
-  #tuple(xs) -> out.concat(xs),
+  #array(xs) -> push_sna_exprs(out, xs),
+  #tuple(xs) -> push_sna_exprs(out, xs),
   #display(d) -> match d {
-    #set(xs) -> out.concat(xs),
+    #set(xs) -> push_sna_exprs(out, xs),
     #map(ps) -> loop i {
       initial .acc = out;
       while i < ps.len;
@@ -160,7 +161,7 @@ is_structured_value_expr(b: TaintBuilder, eid: ExprId) -> bool {
     #record(_) -> true,
     #with(_) -> true,
     #loop(_) -> true,
-    #block(blk) -> match blk.tail { #none -> true, _ -> false },
+    #block(blk) -> blk.tail is #none,
     #call(c) -> match resolve_struct_ctor_decl(b, c.callee) {
       #none -> false,
       did -> b.flows.struct_field_order.contains(did),
@@ -339,9 +340,7 @@ finish_flow_call_args(
   vals: [ExprFlowVal],
   deps: FlowReadDeps | #none,
 ) -> ([ExprFlowVal], FlowReadDeps | #none) {
-  start = if vals.len >= arg_count then vals.len - arg_count else 0;
-  arg_flows = vals.slice(start, vals.len);
-  base_vals = vals.slice(0, start);
+  (base_vals, arg_flows) = split_flow_vals_tail(vals, arg_count);
   call_args: [CallArg] = match arena_expr(b.ast, call_eid) {
     #call(c) -> c.args,
     #methodCall(mc) -> mc.args,
@@ -383,9 +382,7 @@ finish_flow_ctor(
   vals: [ExprFlowVal],
   deps: FlowReadDeps | #none,
 ) -> ([ExprFlowVal], FlowReadDeps | #none) {
-  start = if vals.len >= fields.len then vals.len - fields.len else 0;
-  drained = vals.slice(start, vals.len);
-  base_vals = vals.slice(0, start);
+  (base_vals, drained) = split_flow_vals_tail(vals, fields.len);
   sup = loop i {
     initial .out = expr_flow_val_empty();
     initial .ff: Map(int, ExprFlowVal) = Map();
@@ -451,3 +448,10 @@ finish_flow_ctor(
   };
   (base_vals.push(om.out), om.dp)
 }
+
+/// Appends all expression handles in [items] onto [dst] in-place (`RC=1`).
+local push_sna_exprs(dst: [ExprId], items: [ExprId]) -> [ExprId] = loop i {
+  initial .acc = dst;
+  while i < items.len;
+  acc' = match items[i] { #outOfBounds -> acc, e -> acc.push(e) };
+}.acc;

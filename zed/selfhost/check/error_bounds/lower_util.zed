@@ -59,7 +59,7 @@ parse_decimal_rat(raw: Utf8String) -> Rat | #none {
       initial .e_idx = -1;
       while i < n && e_idx < 0;
       b = body.byte_at(i) else #outOfBounds -> 0;
-      if b == 101 || b == 69 {
+      if b is int[69, 101] {
         e_idx' = i;
       };
     }.e_idx;
@@ -70,7 +70,7 @@ parse_decimal_rat(raw: Utf8String) -> Rat | #none {
       if en == 0 { #none } else {
         b0 = es.byte_at(0) else #outOfBounds -> 0;
         e_neg = b0 == 45;
-        e_start = if b0 == 45 || b0 == 43 then 1 else 0;
+        e_start = if b0 is int[43, 45] then 1 else 0;
         match parse_int_lexeme(str_slice_bytes(es, e_start, en)) {
           #none -> #none,
           ev -> {
@@ -87,7 +87,7 @@ parse_decimal_rat(raw: Utf8String) -> Rat | #none {
         if mn == 0 { #none } else {
           m0 = mant_str.byte_at(0) else #outOfBounds -> 0;
           neg = m0 == 45;
-          m_start = if m0 == 45 || m0 == 43 then 1 else 0;
+          m_start = if m0 is int[43, 45] then 1 else 0;
           dig = loop {
             initial i = m_start;
             initial .val = 0;
@@ -100,7 +100,7 @@ parse_decimal_rat(raw: Utf8String) -> Rat | #none {
             if ch != 95 {
               if ch == 46 && !seen_dot {
                 seen_dot' = true;
-              } else if ch >= 48 && ch <= 57 {
+              } else if ch is int[48..=57] {
                 val' = val * 10 + (ch - 48);
                 cnt' = cnt + 1;
                 if seen_dot {

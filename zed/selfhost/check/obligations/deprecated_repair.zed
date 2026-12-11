@@ -36,13 +36,13 @@ is_valid_zed_ident(s: Utf8String) -> bool {
   n = s.byte_len;
   if n == 0 { false } else {
     b0 = s.byte_at(0) else #outOfBounds -> 0;
-    first_ok = b0 >= 65 && b0 <= 90 || b0 >= 97 && b0 <= 122 || b0 == 95;
+    first_ok = b0 is int[65..=90, 95, 97..=122];
     rest_ok = first_ok
       && loop i {
         initial .ok = true;
         while i < n && ok;
         b = s.byte_at(i) else #outOfBounds -> 0;
-        if !(b >= 65 && b <= 90 || b >= 97 && b <= 122 || b >= 48 && b <= 57 || b == 95) {
+        if b is not int[48..=57, 65..=90, 95, 97..=122] {
           ok' = false;
         };
       }.ok;
@@ -120,7 +120,7 @@ collect_deprecated_decls(ast: AstArena, top_decls: [DeclId], it: StringInterner)
       while j < annots.len && f is #none;
       f' = match annots[j] { #outOfBounds -> f, a -> if sym_str(it, a.name) == "deprecated" then a else f };
     }.f;
-    if !(dep_opt is #none) {
+    if dep_opt is not #none {
       dep = dep_opt;
       info_opt: (SymId, int | #none) | #none = match arena_decl(ast, inner) {
         #function(f) -> (f.name, f.params.len),
@@ -130,7 +130,7 @@ collect_deprecated_decls(ast: AstArena, top_decls: [DeclId], it: StringInterner)
         #bind(b) -> match b.targets[0] { #outOfBounds -> #none, #wild -> #none, #name(s) -> (s, #none) },
         _ -> #none,
       };
-      if !(info_opt is #none) {
+      if info_opt is not #none {
         ip = info_opt;
         dname = sym_str(it, ip[0]);
         rep: Utf8String | #none = match extract_use_replacement(ast, dep, it) {

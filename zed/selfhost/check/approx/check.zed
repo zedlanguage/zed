@@ -36,6 +36,7 @@ import syntax.ast.expr_ops.{ElseArm, MatchArm};
 
 import syntax.ast.ids.{DeclId, ExprId, StmtId};
 
+/// Pushes control-flow child expressions of [expr] onto the iterative `@approx` work [stack].
 ///
 /// ## Params
 /// - [ast]: Surface AST arena.
@@ -94,7 +95,7 @@ local push_ctrl_expr_work(
     }.st
   } else { push_expr_kids_work(ast, expr, ctx, stack) },
   #for(fx) -> {
-    has_g = match fx.guard { #none -> false, _ -> true };
+    has_g = fx.guard is not #none;
     pops = fx.gens.len + (if has_g then 1 else 0);
     s0 = loop i {
       initial .st = stack;
@@ -267,8 +268,7 @@ check_unit_approx_with_config(
     initial .c = c0;
     initial stack = init_stack;
     while stack.len > 0;
-    w = stack[stack.len - 1] else #outOfBounds -> #popCtrl;
-    rest = stack.slice(0, stack.len - 1);
+    (rest, w) = stack.pop() else #empty -> ([], #popCtrl);
     match w {
       #wDecl(d, ctx) -> {
         (c2, s2) = visit_decl(c, d, ctx, rest);
@@ -285,8 +285,10 @@ check_unit_approx_with_config(
         stack' = rest;
       },
       #popCtrl -> {
-        nlen = if c.ctrl_conds.len > 0 then c.ctrl_conds.len - 1 else 0;
-        c' = c with { ctrl_conds = c.ctrl_conds.slice(0, nlen) };
+        cc0 = c.ctrl_conds;
+        c0 = c with { ctrl_conds = [] };
+        (cc1, _) = cc0.pop() else #empty -> ([], 0);
+        c' = c0 with { ctrl_conds = cc1 };
         stack' = rest;
       },
     };

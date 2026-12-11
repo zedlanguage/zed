@@ -291,6 +291,9 @@ pub(super) fn emit_map_patch(
     fact: EdgeFact,
     span: Span,
 ) -> ValueId {
+    if ctx.cur_fn_has_fuel {
+        return super::patch_fuel::emit_map_patch_fueled(ctx, map_v, delta_v, ranked, fact, span);
+    }
     let may_update = delta_expr_may_update(ctx, eid);
     let mut flags = COLL_PATCH_FLAG_MAP;
     if ranked {

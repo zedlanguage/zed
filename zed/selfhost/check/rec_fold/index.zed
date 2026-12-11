@@ -79,7 +79,7 @@ local find_user_decl_in_ast_ty(table: RecFoldTable, inputs: CheckInputs, root: i
   loop {
     initial stack: [int] = [root];
     initial .hit: (DefId, DeclId, int) | #none = #none;
-    while match hit { #none -> true, _ -> false } && stack.len > 0;
+    while hit is #none && stack.len > 0;
     (srest, tid) = stack.pop() else #empty -> (ei, -1);
     found: (DefId, DeclId, int) | #none = match rv_type_resolution(inputs.resolved, tid) {
       #resSingle(d) -> match table.index.decl_by_def.get(d.raw) {
@@ -90,7 +90,7 @@ local find_user_decl_in_ast_ty(table: RecFoldTable, inputs: CheckInputs, root: i
     };
     match found {
       #none -> {
-        stack' = match arena_ty(inputs.ast, tid) { #or(items) -> srest.concat(items), _ -> srest };
+        stack' = match arena_ty(inputs.ast, tid) { #or(items) -> push_rf_ints(srest, items), _ -> srest };
       },
       ans -> {
         hit' = ans;
@@ -312,3 +312,10 @@ split_receiver_atoms(arena: TypeArena, table: RecFoldTable, recv_ty: TypeId, tar
 /// ## Returns
 /// Fresh empty `RecFoldTable`.
 empty_rec_fold_table() -> RecFoldTable = rec_fold_table_new();
+
+/// Appends all integers in [items] onto [dst] in-place (`RC=1`).
+local push_rf_ints(dst: [int], items: [int]) -> [int] = loop i {
+  initial .acc = dst;
+  while i < items.len;
+  acc' = match items[i] { #outOfBounds -> acc, v -> acc.push(v) };
+}.acc;

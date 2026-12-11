@@ -192,8 +192,8 @@ to_surface_type(arena: TypeArena, ty: TypeId) -> (TypeArena, TypeId) = match are
     (r.arena, r.id)
   } else { (arena, ty) },
   #int(dom) -> {
-    no_fin = match dom.finite { #none -> true, _ -> false };
-    no_sing = match iv_as_singleton(dom.interval) { #none -> true, _ -> false };
+    no_fin = dom.finite is #none;
+    no_sing = iv_as_singleton(dom.interval) is #none;
     if no_fin && no_sing && !cong_eq(dom.congruence, cong_top()) {
       match idom_reduce(dom.interval, cong_top(), #none) {
         #none -> (arena, arena.int_ty),

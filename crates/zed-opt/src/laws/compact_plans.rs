@@ -6,8 +6,7 @@
 use zed_ds::Id;
 use zed_hash::FxHashSet;
 use zed_zir::{
-    DagSchedulePlan, ElseArm, IdSpan, NodeId, NodeKind, ParForkPlan, RegionId, ValueDdgRank,
-    ValueId, ZirModule,
+    DagSchedulePlan, ElseArm, IdSpan, NodeId, NodeKind, ParForkPlan, RegionId, ValueId, ZirModule,
 };
 
 use super::index::ModuleIndex;
@@ -176,24 +175,7 @@ pub(super) fn preserve_module_side_tables(
     map_live: impl Fn(ValueId) -> Option<ValueId>,
     out: &mut ZirModule,
 ) {
-    for rank in &module.ddg_ranks {
-        let Some(new_val) = value_map.get(rank.value.index()).copied().flatten() else {
-            continue;
-        };
-        let new_src = match rank.source {
-            Some(s) => match map_live(s) {
-                Some(ns) => Some(ns),
-                None => continue,
-            },
-            None => None,
-        };
-        out.ddg_ranks.push(ValueDdgRank::new(
-            new_val,
-            new_src,
-            rank.edge_rank,
-            rank.version_rank,
-        ));
-    }
+    super::compact_ddg::preserve_ddg_ranks(module, value_map, &map_live, out);
     zed_zir::copy_attached_plans(module, out, &map_live, Some);
     out.intrinsics = module.intrinsics.clone();
     out.cryptosafe_funcs = module.cryptosafe_funcs.clone();

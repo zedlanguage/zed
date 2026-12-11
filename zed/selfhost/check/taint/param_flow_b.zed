@@ -64,7 +64,7 @@ expr_flow_val_attach_under_path(
     initial .cur = fs0;
     while i < child.field_sinks.entries.len;
     e = child.field_sinks.entries[i] else #outOfBounds -> def_se;
-    (n, _) = path_str_map_merge_one(cur, prefix.concat(e.path), e.vals);
+    (n, _) = path_str_map_merge_one(cur, push_pfb_syms(prefix, e.path), e.vals);
     cur' = n;
   }.cur;
   (ff0, _) = path_int_map_merge_one(dst.field_fns, prefix, child.fns);
@@ -72,7 +72,7 @@ expr_flow_val_attach_under_path(
     initial .cur = ff0;
     while j < child.field_fns.entries.len;
     e = child.field_fns.entries[j] else #outOfBounds -> def_ie;
-    (n, _) = path_int_map_merge_one(cur, prefix.concat(e.path), e.vals);
+    (n, _) = path_int_map_merge_one(cur, push_pfb_syms(prefix, e.path), e.vals);
     cur' = n;
   }.cur;
   fpr1 = attach_param_refs_under_path(dst.field_param_refs, prefix, child.param_refs, child.field_param_refs);
@@ -303,7 +303,7 @@ collect_block_exposed_and_returns(ast: AstArena, stmts: [StmtId]) -> ([(SymId, E
     while i < stmts.len;
     sid = stmts[i] else #outOfBounds -> 0;
     (nf, nr) = match arena_stmt(ast, sid) {
-      #return(es) -> (fields, returns.concat(es)),
+      #return(es) -> (fields, push_pfb_exprs(returns, es)),
       #bind(b) -> if !b.is_local {
         (push_exposed_bind_fields(ast, b.targets, b.value, fields), returns)
       } else { (fields, returns) },
@@ -387,7 +387,7 @@ step_loop_flow_stmt(
   roots: [ExprId],
   work: [ExprId],
 ) -> ([(SymId, ExprId)], [ExprId], [ExprId]) = match arena_stmt(ast, sid) {
-  #return(es) -> (fields, roots.concat(es), work),
+  #return(es) -> (fields, push_pfb_exprs(roots, es), work),
   #initial(ini) -> match ini.target {
     #typed(t) -> (fields.push((t.name, ini.value)), roots, work),
     #names(vs) -> {
@@ -427,3 +427,17 @@ step_loop_flow_stmt(
   },
   _ -> (fields, roots, work),
 };
+
+/// Appends all symbols in [items] onto [dst] in-place (`RC=1`).
+local push_pfb_syms(dst: [SymId], items: [SymId]) -> [SymId] = loop i {
+  initial .acc = dst;
+  while i < items.len;
+  acc' = match items[i] { #outOfBounds -> acc, s -> acc.push(s) };
+}.acc;
+
+/// Appends all expression handles in [items] onto [dst] in-place (`RC=1`).
+local push_pfb_exprs(dst: [ExprId], items: [ExprId]) -> [ExprId] = loop i {
+  initial .acc = dst;
+  while i < items.len;
+  acc' = match items[i] { #outOfBounds -> acc, e -> acc.push(e) };
+}.acc;

@@ -223,7 +223,7 @@ verify_member_loops(
       };
     };
   };
-  if !(st1.unb is #none) {
+  if st1.unb is not #none {
     LoopBoundSummary(bounded_loops: st1.bl, fix_loops: st1.fl, has_log_loop: st1.log, unbounded: st1.unb)
   } else {
     st2 = loop i {

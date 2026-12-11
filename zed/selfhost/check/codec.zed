@@ -320,7 +320,12 @@ codec_spec_all_error_atoms(spec: CodecSpec, it0: StringInterner) -> (StringInter
     while i < std_syms.len;
     acc' = acc.push((std_syms[i] else #outOfBounds -> SymId(raw: 0)).raw);
   }.acc;
-  sorted = s5a_sort_dedup_ints(raw_std.concat(spec.extra_error_atoms));
+  raw_all = loop i {
+    initial .acc = raw_std;
+    while i < spec.extra_error_atoms.len;
+    acc' = match spec.extra_error_atoms[i] { #outOfBounds -> acc, v -> acc.push(v) };
+  }.acc;
+  sorted = s5a_sort_dedup_ints(raw_all);
   syms = loop i {
     initial .acc: [SymId] = [];
     while i < sorted.len;

@@ -204,12 +204,18 @@ pub fn collect_unit_opt_remarks(
         && let Some(me) = unit.middle_end
         && me.reactive.has_remarks()
     {
+        let opt_str = match opt_level {
+            OptLevel::Fast => "fast",
+            OptLevel::Speed => "speed",
+        };
         bag.extend_docs(
             crate::middle_end::reactive_pass::reactive_stats_to_diag_docs(
                 mod_span,
                 me.reactive,
                 "balanced",
-            ),
+            )
+            .into_iter()
+            .map(|doc| doc.with_note(format!("opt_level: {opt_str}"))),
         );
     }
     Ok(bag.into_sorted())
@@ -446,4 +452,38 @@ pub fn render_inspect_report(items: &[FuncCodegenInfo], emit: EmitKind, json: bo
         out.push('\n');
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remark_filter_labels_and_middle_end_trmc_rec_fuse_remarks_covered() {
+        assert_eq!(RemarkFilter::Reactive.as_str(), "reactive");
+        let mut bag = DiagBag::new();
+        append_middle_end_remarks(
+            &mut bag,
+            None,
+            Span::synthetic(),
+            OptLevel::Fast,
+            RemarkFilter::All,
+        );
+        assert!(bag.is_empty());
+        let rep = crate::MiddleEndReport {
+            trmc_lowered: 1,
+            rec_fusions_verified: 2,
+            ..Default::default()
+        };
+        append_middle_end_remarks(
+            &mut bag,
+            Some(rep),
+            Span::synthetic(),
+            OptLevel::Speed,
+            RemarkFilter::All,
+        );
+        let codes: Vec<&str> = bag.as_slice().iter().map(|d| d.code.as_str()).collect();
+        assert!(codes.contains(&"R_OPT_TRMC"));
+        assert!(codes.contains(&"R_OPT_REC_FUSE"));
+    }
 }

@@ -193,15 +193,19 @@ check_unit_expr(
     while match acc { #ok(s) -> s.work.len > 0, #err(_) -> false };
     acc' = match acc {
       #err(d) -> #err(d),
-      #ok(cur) -> match cur.work.pop() {
-        #empty -> #ok(cur),
-        pair -> {
-          st1 = cur with { work = pair[0] };
-          match pair[1] {
-            #enter(id) -> enter_node(st1, arena, id),
-            other -> finish_step(st1, arena, ctx, other),
-          }
-        },
+      #ok(cur) -> {
+        w0 = cur.work;
+        cur0 = cur with { work = [] };
+        match w0.pop() {
+          #empty -> #ok(cur0),
+          pair -> {
+            st1 = cur0 with { work = pair[0] };
+            match pair[1] {
+              #enter(id) -> enter_node(st1, arena, id),
+              other -> finish_step(st1, arena, ctx, other),
+            }
+          },
+        }
       },
     };
   }.acc;

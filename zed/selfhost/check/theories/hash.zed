@@ -148,42 +148,31 @@ local sort_op_entries(xs: [OpHashEntry]) -> [OpHashEntry] {
       initial width = 1;
       while width < n;
       next = loop {
-        initial lo = 0;
+        initial start = 0;
+        initial i = 0;
+        initial j = min(width, n);
         initial .out: [OpHashEntry] = [];
-        while lo < n;
-        mid = min(lo + width, n);
-        hi = min(lo + width * 2, n);
-        merged = loop {
-          initial .i = lo;
-          initial .j = mid;
-          initial .acc = out;
-          while i < mid && j < hi;
+        while out.len < n;
+        mid = min(start + width, n);
+        end = min(start + width * 2, n);
+        take_j = if i >= mid { true } else if j >= end { false } else {
           ei = arr[i] else #outOfBounds -> def_e;
           ej = arr[j] else #outOfBounds -> def_e;
-          if cmp_op_entry(ei, ej) <= 0 {
-            acc' = acc.push(ei);
-            i' = i + 1;
-          } else {
-            acc' = acc.push(ej);
-            j' = j + 1;
-          };
+          cmp_op_entry(ei, ej) > 0
         };
-        t1 = loop {
-          initial i = merged.i;
-          initial .acc = merged.acc;
-          while i < mid;
-          acc' = acc.push(arr[i] else #outOfBounds -> def_e);
-          i' = i + 1;
-        }.acc;
-        t2 = loop {
-          initial j = merged.j;
-          initial .acc = t1;
-          while j < hi;
-          acc' = acc.push(arr[j] else #outOfBounds -> def_e);
-          j' = j + 1;
-        }.acc;
-        out' = t2;
-        lo' = hi;
+        out' = out.push(
+          if take_j then (arr[j] else #outOfBounds -> def_e) else (arr[i] else #outOfBounds -> def_e),
+        );
+        ni = if take_j then i else i + 1;
+        nj = if take_j then j + 1 else j;
+        if ni >= mid && nj >= end {
+          start' = end;
+          i' = end;
+          j' = min(end + width, n);
+        } else {
+          i' = ni;
+          j' = nj;
+        };
       }.out;
       arr' = next;
       width' = width * 2;
@@ -292,42 +281,31 @@ local sort_pred_entries(xs: [PredHashEntry]) -> [PredHashEntry] {
       initial width = 1;
       while width < n;
       next = loop {
-        initial lo = 0;
+        initial start = 0;
+        initial i = 0;
+        initial j = min(width, n);
         initial .out: [PredHashEntry] = [];
-        while lo < n;
-        mid = min(lo + width, n);
-        hi = min(lo + width * 2, n);
-        merged = loop {
-          initial .i = lo;
-          initial .j = mid;
-          initial .acc = out;
-          while i < mid && j < hi;
+        while out.len < n;
+        mid = min(start + width, n);
+        end = min(start + width * 2, n);
+        take_j = if i >= mid { true } else if j >= end { false } else {
           ei = arr[i] else #outOfBounds -> def_p;
           ej = arr[j] else #outOfBounds -> def_p;
-          if cmp_pred_entry(ei, ej) <= 0 {
-            acc' = acc.push(ei);
-            i' = i + 1;
-          } else {
-            acc' = acc.push(ej);
-            j' = j + 1;
-          };
+          cmp_pred_entry(ei, ej) > 0
         };
-        t1 = loop {
-          initial i = merged.i;
-          initial .acc = merged.acc;
-          while i < mid;
-          acc' = acc.push(arr[i] else #outOfBounds -> def_p);
-          i' = i + 1;
-        }.acc;
-        t2 = loop {
-          initial j = merged.j;
-          initial .acc = t1;
-          while j < hi;
-          acc' = acc.push(arr[j] else #outOfBounds -> def_p);
-          j' = j + 1;
-        }.acc;
-        out' = t2;
-        lo' = hi;
+        out' = out.push(
+          if take_j then (arr[j] else #outOfBounds -> def_p) else (arr[i] else #outOfBounds -> def_p),
+        );
+        ni = if take_j then i else i + 1;
+        nj = if take_j then j + 1 else j;
+        if ni >= mid && nj >= end {
+          start' = end;
+          i' = end;
+          j' = min(end + width, n);
+        } else {
+          i' = ni;
+          j' = nj;
+        };
       }.out;
       arr' = next;
       width' = width * 2;
@@ -371,42 +349,31 @@ local sort_law_entries(xs: [LawHashEntry]) -> [LawHashEntry] {
       initial width = 1;
       while width < n;
       next = loop {
-        initial lo = 0;
+        initial start = 0;
+        initial i = 0;
+        initial j = min(width, n);
         initial .out: [LawHashEntry] = [];
-        while lo < n;
-        mid = min(lo + width, n);
-        hi = min(lo + width * 2, n);
-        merged = loop {
-          initial .i = lo;
-          initial .j = mid;
-          initial .acc = out;
-          while i < mid && j < hi;
+        while out.len < n;
+        mid = min(start + width, n);
+        end = min(start + width * 2, n);
+        take_j = if i >= mid { true } else if j >= end { false } else {
           ei = arr[i] else #outOfBounds -> def_l;
           ej = arr[j] else #outOfBounds -> def_l;
-          if cmp_law_entry(ei, ej) <= 0 {
-            acc' = acc.push(ei);
-            i' = i + 1;
-          } else {
-            acc' = acc.push(ej);
-            j' = j + 1;
-          };
+          cmp_law_entry(ei, ej) > 0
         };
-        t1 = loop {
-          initial i = merged.i;
-          initial .acc = merged.acc;
-          while i < mid;
-          acc' = acc.push(arr[i] else #outOfBounds -> def_l);
-          i' = i + 1;
-        }.acc;
-        t2 = loop {
-          initial j = merged.j;
-          initial .acc = t1;
-          while j < hi;
-          acc' = acc.push(arr[j] else #outOfBounds -> def_l);
-          j' = j + 1;
-        }.acc;
-        out' = t2;
-        lo' = hi;
+        out' = out.push(
+          if take_j then (arr[j] else #outOfBounds -> def_l) else (arr[i] else #outOfBounds -> def_l),
+        );
+        ni = if take_j then i else i + 1;
+        nj = if take_j then j + 1 else j;
+        if ni >= mid && nj >= end {
+          start' = end;
+          i' = end;
+          j' = min(end + width, n);
+        } else {
+          i' = ni;
+          j' = nj;
+        };
       }.out;
       arr' = next;
       width' = width * 2;

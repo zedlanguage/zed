@@ -261,7 +261,7 @@ expr_is_tainted(ast: AstArena, root: ExprId, it: StringInterner, tainted: Map(in
 
 /// Returns `true` iff push target [path]/[port] is a primed loop-state update (`x'`).
 is_primed_loop_push_parts(path: [SymId], port: SymId | #none, it: StringInterner) -> bool {
-  if !(port is #none) || path.len != 1 { false } else {
+  if port is not #none || path.len != 1 { false } else {
     s = sym_str(it, path[0] else #outOfBounds -> SymId(raw: 0));
     s.byte_len > 0 && (s.byte_at(s.byte_len - 1) else #outOfBounds -> 0) == 39
   }
@@ -282,7 +282,7 @@ fn_default_meta_from_params(params: [Param], is_method: bool) -> FnDefaultMeta |
       },
       p -> {
         ord' = ord.push(p.name);
-        if !(p.default is #none) {
+        if p.default is not #none {
           defs' = defs.push(p.name);
         };
       },

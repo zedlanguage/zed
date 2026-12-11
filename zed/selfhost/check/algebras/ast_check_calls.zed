@@ -29,6 +29,7 @@ import span.types.{Span};
 
 import syntax.ast.ids.{ExprId};
 
+/// Resolves a non-constructor fallback call (elementary/algebra builtin or shadowed user function).
 ///
 /// ## Params
 /// - [ctx1]: Evaluator context with args popped.
@@ -87,10 +88,17 @@ finish_call(
   arg_count: int,
   span: Span,
 ) -> ExprEvalCtx {
-  start = if arg_count >= ctx.vals.len then 0 else ctx.vals.len - arg_count;
-  rest = ctx.vals.slice(0, start);
-  args = ctx.vals.slice(start, ctx.vals.len);
-  ctx1 = ctx with { vals = rest };
+  vs0 = ctx.vals;
+  ctx0 = ctx with { vals = [] };
+  start = if arg_count >= vs0.len then 0 else vs0.len - arg_count;
+  args = vs0.slice(start, vs0.len);
+  rest = loop {
+    initial .s = vs0;
+    while s.len > start;
+    (s1, _) = s.pop() else #empty -> ([], #none);
+    s' = s1;
+  }.s;
+  ctx1 = ctx0 with { vals = rest };
   shadowed: AstBindingType | #none = match callee_sym {
     #none -> #none,
     sym -> ctx1.fn_rets.get((sym.raw, args.len)) else #notFound -> #none,
@@ -162,13 +170,14 @@ finish_with_facet(
   has_reals_law: bool,
   span: Span,
 ) -> ExprEvalCtx {
-  empty_vals: [AstBindingType | #none] = [];
-  (vs1, inner) = match ctx.vals.pop() { #empty -> (empty_vals, #none), pair -> pair };
-  ctx1 = ctx with { vals = vs1 };
+  empty_vs: [AstBindingType | #none] = [];
+  vs0 = ctx.vals;
+  ctx0 = ctx with { vals = [] };
+  (vs1, inner) = vs0.pop() else #empty -> (empty_vs, #none);
+  ctx1 = ctx0 with { vals = vs1 };
   match inner {
-    #algebra(ty, iv) -> if (facet_name == "units" || facet_name == "assumedUnits")
-      && match unit_text { #none -> false, _ -> true } {
-      txt = match unit_text { #none -> "", s -> s };
+    #algebra(ty, iv) -> if (facet_name == "units" || facet_name == "assumedUnits") && unit_text is not #none {
+      txt = unit_text;
       match unit_env_resolve_text(ctx1.env, txt, ctx1.unit_it, span) {
         #err(d) -> ctx1 with {
           report = ctx1.report with { diagnostics = ctx1.report.diagnostics.push(d) },

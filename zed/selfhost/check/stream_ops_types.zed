@@ -174,29 +174,38 @@ stream_table_new(arena: TypeArena, interner: StringInterner) -> (TypeArena, Stri
 stream_table_get(tbl: StreamTable, eid: ExprId) -> StreamOpPlan | #none = tbl.plans.get(eid)
   else #notFound -> #none;
 
+/// Appends all type handles in [items] onto [dst] in-place (`RC=1`).
+local push_st_tids(dst: [TypeId], items: [TypeId]) -> [TypeId] = loop i {
+  initial .acc = dst;
+  while i < items.len;
+  acc' = match items[i] { #outOfBounds -> acc, v -> acc.push(v) };
+}.acc;
+
 /// Iterative DFS checking compound union/diff types for `is_stream_array_receiver`.
-local is_stream_array_compound(arena: TypeArena, root: TypeId) -> bool = loop {
-  initial stack: [TypeId] = [root];
-  initial seen: Set(int) = Set();
-  initial .ok = true;
-  while stack.len > 0 && ok;
-  cur = stack[stack.len - 1] else #outOfBounds -> arena.never;
-  rest = stack.slice(0, stack.len - 1);
-  if seen.contains(cur.raw) {
-    stack' = rest;
-  } else {
-    seen' = seen.insert(cur.raw);
-    (st2, ok2) = match arena_get(arena, cur) {
-      #array(_, _) -> (rest, true),
-      #any -> (rest, true),
-      #union(ms) -> if ms.len > 0 then (rest.concat(ms), true) else (rest, false),
-      #diff(lhs, _) -> (rest.push(lhs), true),
-      _ -> (rest, false),
+local is_stream_array_compound(arena: TypeArena, root: TypeId) -> bool {
+  empty_tids: [TypeId] = [];
+  loop {
+    initial stack: [TypeId] = [root];
+    initial seen: Set(int) = Set();
+    initial .ok = true;
+    while stack.len > 0 && ok;
+    (rest, cur) = stack.pop() else #empty -> (empty_tids, arena.never);
+    if seen.contains(cur.raw) {
+      stack' = rest;
+    } else {
+      seen' = seen.insert(cur.raw);
+      (st2, ok2) = match arena_get(arena, cur) {
+        #array(_, _) -> (rest, true),
+        #any -> (rest, true),
+        #union(ms) -> if ms.len > 0 then (push_st_tids(rest, ms), true) else (rest, false),
+        #diff(lhs, _) -> (rest.push(lhs), true),
+        _ -> (rest, false),
+      };
+      stack' = st2;
+      ok' = ok2;
     };
-    stack' = st2;
-    ok' = ok2;
-  };
-}.ok;
+  }.ok
+}
 
 /// Classifies a DBSP method name into [StreamOpKind].
 stream_classify_method_name(name: Utf8String) -> StreamOpKind | #none = if name == "zset_insert" {

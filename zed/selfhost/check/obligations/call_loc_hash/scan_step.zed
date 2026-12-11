@@ -404,7 +404,9 @@ run_scan(ast: AstArena, it: StringInterner, sc0: UnitScan, stk0: [ScanTask]) -> 
       },
       #popFrame -> {
         stk' = rest;
-        sc' = match sc.frames.pop() { #empty -> sc, (fr_rest, _) -> sc with { frames = fr_rest } };
+        fr0 = sc.frames;
+        sc0 = sc with { frames = [] };
+        sc' = match fr0.pop() { #empty -> sc0, (fr_rest, _) -> sc0 with { frames = fr_rest } };
       },
       #bindLocal(sym, kind) -> {
         stk' = rest;

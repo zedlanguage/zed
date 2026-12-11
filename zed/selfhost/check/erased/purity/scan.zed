@@ -173,10 +173,17 @@ push_non_block_children(ast: AstArena, eid: ExprId, out: [ExprId]) -> [ExprId] =
     }.a
   },
   #loop(lp) -> out.push(lp.body),
-  #remap(r) -> out.concat(remap_child_exprs(r)),
+  #remap(r) -> push_scan_exprs(out, remap_child_exprs(r)),
   #hole -> out,
   _ -> push_call_and_lit_children(ast, eid, out),
 };
+
+/// Appends all expression handles in [items] onto [dst] in-place (`RC=1`).
+local push_scan_exprs(dst: [ExprId], items: [ExprId]) -> [ExprId] = loop i {
+  initial .acc = dst;
+  while i < items.len;
+  acc' = match items[i] { #outOfBounds -> acc, e -> acc.push(e) };
+}.acc;
 
 /// Pushes child expressions of statement [sid] onto [out].
 push_stmt_body_exprs(ast: AstArena, sid: StmtId, out: [ExprId]) -> [ExprId] = match arena_stmt(ast, sid) {

@@ -48,14 +48,14 @@ build_top_overload_aliases(ast: AstArena, resolved: ResolvedUnit) -> TopOverload
         if is_name_rhs {
           match resolved.tables.decl_defs.get(did) {
             #notFound -> #none,
-            bind_def -> (b.value, bind_def, match b.ty { #none -> false, _ -> true }),
+            bind_def -> (b.value, bind_def, b.ty is not #none),
           }
         } else { #none }
       } else { #none },
       _ -> #none,
     };
-    if match hit { #none -> false, _ -> true } {
-      (val_id, bind_def, has_ann) = match hit { #none -> (-1, DefId(raw: 0), false), h -> h };
+    if hit is not #none {
+      (val_id, bind_def, has_ann) = hit;
       m' = m.set(val_id, (bind_def, has_ann));
     };
   }.m;
@@ -75,7 +75,7 @@ overload_set_inter_type(env: TypeEnv, resolved: ResolvedUnit, set_id: OverloadSe
           d = cands[i] else #outOfBounds -> DefId(raw: 0);
           if e1.fn_sigs.contains(d.raw) {
             sig = e1.fn_sigs.get(d.raw) else #notFound -> dummy_fn_sig();
-            if match sig.ret_span { #none -> true, _ -> false } && type_id_eq(sig.ret_ty, e1.arena.any) {
+            if sig.ret_span is #none && type_id_eq(sig.ret_ty, e1.arena.any) {
               u' = true;
             };
           };

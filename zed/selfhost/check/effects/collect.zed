@@ -61,15 +61,18 @@ local register_callable_node(
   def_id -> {
     (g1, nid) = gb_intern_node(gb, #def(def_id), body);
     g2 = if has_params {
-      is_m = match method_name { #none -> false, _ -> true };
+      is_m = method_name is not #none;
       gb_register_params(g1, nid, params, is_m)
     } else { g1 };
     g3 = match method_name {
       #none -> g2,
       mname -> {
+        m0 = g2.method_defs_by_name;
+        g2a = g2 with { method_defs_by_name = Map() };
         empty_i: [int] = [];
-        cur = g2.method_defs_by_name.get(mname.raw) else #notFound -> empty_i;
-        g2 with { method_defs_by_name = g2.method_defs_by_name.set(mname.raw, cur.push(nid)) }
+        cur = m0.get(mname.raw) else #notFound -> empty_i;
+        m1 = m0.set(mname.raw, empty_i);
+        g2a with { method_defs_by_name = m1.set(mname.raw, cur.push(nid)) }
       },
     };
     g4 = match g3.nodes[nid] {
@@ -184,7 +187,7 @@ local record_bind_port_or_alias(
             gb.order_independent_ports.insert(def_id.raw)
           } else { gb.order_independent_ports };
           comm = match epol.commute { #none -> tpol.commute, c -> c };
-          has_comm = match comm { #none -> false, _ -> true };
+          has_comm = comm is not #none;
           pc1 = if has_comm then gb.port_commutes.set(def_id.raw, comm) else gb.port_commutes;
           pcn1 = if has_comm then gb.port_commutes_by_name.set(sym.raw, comm) else gb.port_commutes_by_name;
           g1 = gb with {

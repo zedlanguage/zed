@@ -50,7 +50,7 @@ local collect_active_reductions(
   empty_reds: [ReductionDef] = [];
   scan = loop i {
     initial .st: CollectRedState = CollectRedState(err: #none, active: empty_reds);
-    while i < reds.len && match st.err { #none -> true, _ -> false };
+    while i < reds.len && st.err is #none;
     r = reds[i] else #outOfBounds -> def_rd;
     of_k = facet_id_hex_key(r.of);
     fr_k = facet_id_hex_key(r.from);
@@ -107,7 +107,7 @@ local run_reduction_sweep(
   def_rd = sentinel_red_def();
   sweep = loop j {
     initial .cur: SweepRedState = SweepRedState(s: st, app: applied, chg: false, e: #none);
-    while j < active.len && match cur.e { #none -> true, _ -> false };
+    while j < active.len && cur.e is #none;
     rd = active[j] else #outOfBounds -> def_rd;
     of_k = facet_id_hex_key(rd.of);
     fr_k = facet_id_hex_key(rd.from);
@@ -155,7 +155,7 @@ apply_reductions(reg: FacetRegistry, initial_state: Map(Utf8String, int), span: 
         initial .applied: [ReductionId] = [];
         initial .err: DiagDoc | #none = #none;
         initial changed = true;
-        while changed && match err { #none -> true, _ -> false };
+        while changed && err is #none;
         match run_reduction_sweep(reg, active, st, applied, span) {
           #err(d) -> {
             err' = d;

@@ -88,20 +88,28 @@ build_overload_buckets(env: TypeEnv, candidates: [DefId]) -> OverloadBuckets {
     };
     match key {
       #pbIntLit(v) -> {
-        cur: [DefId] = by_int.get(v) else #notFound -> [];
-        by_int' = by_int.set(v, cur.push(def_id));
+        ev: [DefId] = [];
+        cur: [DefId] = by_int.get(v) else #notFound -> ev;
+        m0 = by_int.set(v, ev);
+        by_int' = m0.set(v, cur.push(def_id));
       },
       #pbAtom(s) -> {
-        cur: [DefId] = by_atom.get(s) else #notFound -> [];
-        by_atom' = by_atom.set(s, cur.push(def_id));
+        ev: [DefId] = [];
+        cur: [DefId] = by_atom.get(s) else #notFound -> ev;
+        m0 = by_atom.set(s, ev);
+        by_atom' = m0.set(s, cur.push(def_id));
       },
       #pbAtomPayload(s) -> {
-        cur: [DefId] = by_atom_payload.get(s) else #notFound -> [];
-        by_atom_payload' = by_atom_payload.set(s, cur.push(def_id));
+        ev: [DefId] = [];
+        cur: [DefId] = by_atom_payload.get(s) else #notFound -> ev;
+        m0 = by_atom_payload.set(s, ev);
+        by_atom_payload' = m0.set(s, cur.push(def_id));
       },
       #pbTupleArity(k) -> {
-        cur: [DefId] = by_tuple_arity.get(k) else #notFound -> [];
-        by_tuple_arity' = by_tuple_arity.set(k, cur.push(def_id));
+        ev: [DefId] = [];
+        cur: [DefId] = by_tuple_arity.get(k) else #notFound -> ev;
+        m0 = by_tuple_arity.set(k, ev);
+        by_tuple_arity' = m0.set(k, cur.push(def_id));
       },
       #pbWide -> {
         wide' = wide.push(def_id);
@@ -118,14 +126,27 @@ build_overload_buckets(env: TypeEnv, candidates: [DefId]) -> OverloadBuckets {
   )
 }
 
+/// Appends all definition handles in [items] onto [dst] in-place (`RC=1`).
+local push_bucket_defs(dst: [DefId], items: [DefId]) -> [DefId] = loop i {
+  initial .acc = dst;
+  while i < items.len;
+  acc' = match items[i] { #outOfBounds -> acc, d -> acc.push(d) };
+}.acc;
+
 /// Probes [buckets] in `O(1)` for first argument type [arg0_ty], returning matching bucket + `wide`.
 buckets_collect_for_arg0(buckets: OverloadBuckets, arena: TypeArena, arg0_ty: TypeId) -> [DefId] | #none {
   empty_defs: [DefId] = [];
   match classify_param_bucket(arena, arg0_ty) {
-    #pbIntLit(v) -> (buckets.by_int.get(v) else #notFound -> empty_defs).concat(buckets.wide),
-    #pbAtom(s) -> (buckets.by_atom.get(s) else #notFound -> empty_defs).concat(buckets.wide),
-    #pbAtomPayload(s) -> (buckets.by_atom_payload.get(s) else #notFound -> empty_defs).concat(buckets.wide),
-    #pbTupleArity(k) -> (buckets.by_tuple_arity.get(k) else #notFound -> empty_defs).concat(buckets.wide),
+    #pbIntLit(v) -> push_bucket_defs(buckets.by_int.get(v) else #notFound -> empty_defs, buckets.wide),
+    #pbAtom(s) -> push_bucket_defs(buckets.by_atom.get(s) else #notFound -> empty_defs, buckets.wide),
+    #pbAtomPayload(s) -> push_bucket_defs(
+      buckets.by_atom_payload.get(s) else #notFound -> empty_defs,
+      buckets.wide,
+    ),
+    #pbTupleArity(k) -> push_bucket_defs(
+      buckets.by_tuple_arity.get(k) else #notFound -> empty_defs,
+      buckets.wide,
+    ),
     #pbWide -> #none,
   }
 }

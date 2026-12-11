@@ -29,6 +29,7 @@ import check.effects.demand_cone_types.{
   RegionChecker,
   SiteId,
   expr_cone_empty,
+  split_cones_tail,
 };
 
 import check.effects.par_bool_diag.{emit_concurrent_external_effect};
@@ -245,7 +246,7 @@ rc_enter_unordered_expr(
       recv -> ops0.len > 0
         && (ops0[0] else #outOfBounds -> -1) == recv
         && match arena_expr(rc.ast, recv) { #name(_) -> true, _ -> false }
-        && match rc_direct_own_effect(rc, recv) { #none -> false, _ -> true },
+        && rc_direct_own_effect(rc, recv) is not #none,
     },
   };
   operands = if drop_first then ops0.slice(1, ops0.len) else ops0;
@@ -402,9 +403,7 @@ rc_finish_unordered(rc: RegionChecker, step: FinishUnorderedStep, vals: [ExprCon
   RegionChecker,
   [ExprCone],
 ) {
-  start = if vals.len >= step.operands.len then vals.len - step.operands.len else 0;
-  slice = vals.slice(start, vals.len);
-  base_vals = vals.slice(0, start);
+  (base_vals, slice) = split_cones_tail(vals, step.operands.len);
   pspan = match arena_expr_span(rc.ast, step.parent_eid) { #none -> span_synthetic(), s -> s };
   (rc1, combined) = rc_combine_unordered_cones(rc, pspan, step.operands, slice);
   eff_pred = rc_chain_pred_with_cone(rc1, step.pred, combined);
@@ -427,9 +426,7 @@ rc_finish_unordered(rc: RegionChecker, step: FinishUnorderedStep, vals: [ExprCon
 /// ## Returns
 /// `(RegionChecker, [ExprCone])`.
 rc_finish_branches(rc: RegionChecker, count: int, vals: [ExprCone]) -> (RegionChecker, [ExprCone]) {
-  start = if vals.len >= count then vals.len - count else 0;
-  items = vals.slice(start, vals.len);
-  base_vals = vals.slice(0, start);
+  (base_vals, items) = split_cones_tail(vals, count);
   res = loop i {
     initial .c = rc;
     initial .out = expr_cone_empty();

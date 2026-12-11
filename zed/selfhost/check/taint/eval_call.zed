@@ -218,7 +218,7 @@ eval_call_taint(
   t0 = resolve_call_nodes(b0, call_eid, callee, []);
   targets = if t0.len == 0 then collect_expr_fn_targets(b0, callee, []) else t0;
   positional = is_indirect_call_site(b0, call_eid, callee);
-  rec_use = match violations { #none -> false, _ -> true };
+  rec_use = violations is not #none;
   (b1, pre_san) = if targets.len == 0 {
     try_prelude_sanitizer(b0, call_eid, callee, joined_args, in_cs, rec_use)
   } else { (b0, #none) };

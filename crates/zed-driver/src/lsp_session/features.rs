@@ -9,6 +9,7 @@ use std::fmt::Write as _;
 
 use zed_resolve::{DefId, DefKind, Resolution};
 
+pub use super::span_lookup::SpanLookupIndex;
 use super::watch::{WatchProbeResult, WatchProbeStatus};
 use crate::agent_handles::DeclEntry;
 use crate::live_patch::{CodeTier, LivePatchEngine};
@@ -217,13 +218,14 @@ fn collect_def_spans(
     }
 }
 
-/// Locates the narrowest [`SpanFactEntry`] covering `byte_offset` in `O(log M)` time.
+/// Locates the narrowest [`SpanFactEntry`] covering `byte_offset` across all
+/// entries starting at or before `byte_offset` (exact, zero nesting cutoffs).
+/// For repeated `O(log M)` queries over a static slice, prefer [`SpanLookupIndex`].
 #[must_use]
 pub fn lookup_span_at(entries: &[SpanFactEntry], byte_offset: u32) -> Option<&SpanFactEntry> {
     let idx = entries.partition_point(|e| e.start_byte <= byte_offset);
     let mut best: Option<&SpanFactEntry> = None;
-    let scan_lo = idx.saturating_sub(16);
-    for entry in entries[scan_lo..idx].iter().rev() {
+    for entry in entries[..idx].iter().rev() {
         if entry.start_byte <= byte_offset && byte_offset <= entry.end_byte {
             let entry_len = entry.end_byte.saturating_sub(entry.start_byte);
             let better = best.is_none_or(|b| {

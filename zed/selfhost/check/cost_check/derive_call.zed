@@ -45,7 +45,7 @@ bind_call_args_to_slots(param_names: [SymId], args: [CallArg]) -> [BoundArg] {
       a -> {
         lbl = a.label;
         ve = a.value;
-        if !(lbl is #none) && !(ve is #none) {
+        if lbl is not #none && ve is not #none {
           pos = loop j {
             initial .p = -1;
             while j < param_names.len && p < 0;
@@ -71,7 +71,7 @@ bind_call_args_to_slots(param_names: [SymId], args: [CallArg]) -> [BoundArg] {
       },
       a -> if a.label is #none {
         ve = a.value;
-        if !(ve is #none) {
+        if ve is not #none {
           ns = loop {
             initial .s = next_slot;
             while s < param_names.len && labeled.used.contains(s);

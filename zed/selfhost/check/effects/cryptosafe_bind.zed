@@ -271,9 +271,9 @@ record_bind_secret(
     sc' = match targets[idx] {
       #outOfBounds -> sc,
       #name(sym) -> {
-        d_opt = if idx == 0 && targets.len == 1 && match decl_def { #none -> false, _ -> true } {
-          decl_def
-        } else { match span { #none -> #none, sp -> check_env_binder_def(ctx.env, sym, sp) } };
+        d_opt = if idx == 0 && targets.len == 1 && decl_def is not #none { decl_def } else {
+          match span { #none -> #none, sp -> check_env_binder_def(ctx.env, sym, sp) }
+        };
         match d_opt {
           #none -> sc,
           def_id -> {

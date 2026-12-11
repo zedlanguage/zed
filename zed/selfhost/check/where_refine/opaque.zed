@@ -208,14 +208,22 @@ implication_store_new() -> ImplicationStore = ImplicationStore(edges: Map(), nom
 implication_store_add(store: ImplicationStore, src: OpaqueAtomId, dst: OpaqueAtomId) -> ImplicationStore {
   sk = src.digest.to_hex;
   dk = dst.digest.to_hex;
-  prev: [Utf8String] = store.edges.get(sk) else #notFound -> [];
-  store with { edges = store.edges.set(sk, prev.push(dk)) }
+  e0 = store.edges;
+  s0 = store with { edges = Map() };
+  ev: [Utf8String] = [];
+  prev: [Utf8String] = e0.get(sk) else #notFound -> ev;
+  e1 = e0.set(sk, ev);
+  s0 with { edges = e1.set(sk, prev.push(dk)) }
 }
 
 /// Records nominal subtype edge `sub <: sup` in [store].
 implication_store_add_nominal(store: ImplicationStore, sub: TypeId, sup: TypeId) -> ImplicationStore {
-  prev: [int] = store.nominal_edges.get(sub.raw) else #notFound -> [];
-  store with { nominal_edges = store.nominal_edges.set(sub.raw, prev.push(sup.raw)) }
+  ne0 = store.nominal_edges;
+  s0 = store with { nominal_edges = Map() };
+  ev: [int] = [];
+  prev: [int] = ne0.get(sub.raw) else #notFound -> ev;
+  ne1 = ne0.set(sub.raw, ev);
+  s0 with { nominal_edges = ne1.set(sub.raw, prev.push(sup.raw)) }
 }
 
 /// Checks transitive reachability `src =>* dst` via iterative BFS (`O(V + E)`).

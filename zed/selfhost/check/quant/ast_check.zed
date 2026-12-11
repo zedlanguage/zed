@@ -320,9 +320,14 @@ check_unit_fixed_quant_with_dead(
       rest' = rest.push(rd);
     };
   };
+  work0 = loop i {
+    initial .acc = ordered.bs;
+    while i < ordered.rest.len;
+    acc' = match ordered.rest[i] { #outOfBounds -> acc, d -> acc.push(d) };
+  }.acc;
   loop {
     initial idx = 0;
-    initial work = ordered.bs.concat(ordered.rest);
+    initial work = work0;
     initial visited: Set(int) = Set();
     initial .ue = uenv0;
     initial .rep = rep2;

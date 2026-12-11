@@ -271,8 +271,8 @@ return_precision_conflict(
       initial stack: [TypeId] = [root];
       initial .hit = false;
       while stack.len > 0 && !hit;
-      tid = stack[stack.len - 1] else #outOfBounds -> 0;
-      rest = stack.slice(0, stack.len - 1);
+      empty_ts: [TypeId] = [];
+      (rest, tid) = stack.pop() else #empty -> (empty_ts, 0);
       facets = arena_type_facets(ast, tid);
       fhit = loop i {
         initial .h = false;

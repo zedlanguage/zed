@@ -375,41 +375,36 @@ local sort_export_entries(entries: [ExportEntry]) -> [ExportEntry] = if entries.
   }.arr
 };
 
-/// One merge pass over [arr] with run size [width].
+/// One flat `RC=1` merge pass over [arr] with run size [width].
 local merge_export_pass(arr: [ExportEntry], width: int) -> [ExportEntry] {
   n = arr.len;
   def_e = ExportEntry(symbol: "", abi: "");
   loop {
     initial start = 0;
+    initial i = 0;
+    initial j = min(width, n);
     initial .out: [ExportEntry] = [];
-    while start < n;
+    while out.len < n;
     mid = min(start + width, n);
     end = min(start + width * 2, n);
-    out' = loop {
-      initial i = start;
-      initial j = mid;
-      initial .acc = out;
-      while i < mid || j < end;
-      if i >= mid {
-        acc' = acc.push(arr[j] else #outOfBounds -> def_e);
-        j' = j + 1;
-      } else if j >= end {
-        acc' = acc.push(arr[i] else #outOfBounds -> def_e);
-        i' = i + 1;
-      } else {
-        ea = arr[i] else #outOfBounds -> def_e;
-        eb = arr[j] else #outOfBounds -> def_e;
-        c1 = s5a_str_cmp(ea.symbol, eb.symbol);
-        le = c1 < 0 || c1 == 0 && s5a_str_cmp(ea.abi, eb.abi) <= 0;
-        if le {
-          acc' = acc.push(ea);
-          i' = i + 1;
-        } else {
-          acc' = acc.push(eb);
-          j' = j + 1;
-        };
-      };
-    }.acc;
-    start' = end;
+    take_j = if i >= mid { true } else if j >= end { false } else {
+      ea = arr[i] else #outOfBounds -> def_e;
+      eb = arr[j] else #outOfBounds -> def_e;
+      c1 = s5a_str_cmp(ea.symbol, eb.symbol);
+      c1 > 0 || c1 == 0 && s5a_str_cmp(ea.abi, eb.abi) > 0
+    };
+    out' = out.push(
+      if take_j then (arr[j] else #outOfBounds -> def_e) else (arr[i] else #outOfBounds -> def_e),
+    );
+    ni = if take_j then i else i + 1;
+    nj = if take_j then j + 1 else j;
+    if ni >= mid && nj >= end {
+      start' = end;
+      i' = end;
+      j' = min(end + width, n);
+    } else {
+      i' = ni;
+      j' = nj;
+    };
   }.out
 }

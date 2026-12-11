@@ -230,7 +230,7 @@ local check_eop_call_targets(
     initial .ds = d0;
     while i < args.len;
     a = args[i] else #outOfBounds -> CallArg(label: #none, value: #none, span: span_synthetic());
-    unlabeled = match a.label { #none -> true, _ -> false };
+    unlabeled = a.label is #none;
     if unlabeled {
       ds' = match a.value {
         #none -> ds,

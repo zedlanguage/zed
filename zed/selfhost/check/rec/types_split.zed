@@ -97,7 +97,7 @@ local collect_type_targets(ast: AstArena, root: int, name_to_local: Map(int, int
           else #outOfBounds -> #none) else #none,
         _ -> #none,
       };
-      if !(sym_opt is #none) {
+      if sym_opt is not #none {
         loc = name_to_local.get(sym_opt.raw);
         if !(loc is #notFound) && !seen.contains(loc) {
           seen' = seen.set(loc, true);

@@ -388,13 +388,13 @@ local parse_ident_sym(s: Utf8String, it0: StringInterner) -> #ok((StringInterner
   t = s.trim;
   if t.byte_len == 0 { #err("invalid binder identifier ``") } else {
     b0 = t.byte_at(0) else #outOfBounds -> 0;
-    first_ok = b0 >= 65 && b0 <= 90 || b0 >= 97 && b0 <= 122 || b0 == 95;
+    first_ok = b0 is int[65..=90, 95, 97..=122];
     all_ok = first_ok
       && loop i {
         initial .ok = true;
         while i < t.byte_len && ok;
         b = t.byte_at(i) else #outOfBounds -> 0;
-        is_c = b >= 65 && b <= 90 || b >= 97 && b <= 122 || b >= 48 && b <= 57 || b == 95 || b == 39;
+        is_c = b is int[39, 48..=57, 65..=90, 95, 97..=122];
         if !is_c {
           ok' = false;
         };
@@ -418,7 +418,7 @@ local is_plain_ident_bytes(s: Utf8String) -> bool = if s.byte_len == 0 { false }
     initial .ok = true;
     while i < s.byte_len && ok;
     b = s.byte_at(i) else #outOfBounds -> 0;
-    is_c = b >= 65 && b <= 90 || b >= 97 && b <= 122 || b >= 48 && b <= 57 || b == 95;
+    is_c = b is int[48..=57, 65..=90, 95, 97..=122];
     if !is_c {
       ok' = false;
     };

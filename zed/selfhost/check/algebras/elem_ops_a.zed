@@ -238,7 +238,7 @@ check_trig_input_unit(
   #none -> #ok,
   u -> {
     ctx = reg_op_context(env.registry);
-    no_kind = match u.kind { #none -> true, _ -> false };
+    no_kind = u.kind is #none;
     is_rad = no_kind
       && ctx.rad_axis.has
       && match uvec_as_single_axis(u.vec) {
@@ -370,6 +370,7 @@ check_c99_complex_call(
   }
 }
 
+/// Validates arity, carrier compatibility, and dimensionless units for real elementary function [func].
 ///
 /// ## Params
 /// - [func]: Elementary function kind.

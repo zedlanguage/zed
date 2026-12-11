@@ -154,7 +154,7 @@ local finalize_one_resolved_callee(
     ctx.closure_envs,
   );
   (c5, single, v5) = if sum.is_sanitizer {
-    rec_use = match v3 { #none -> false, _ -> true };
+    rec_use = v3 is not #none;
     sec = taint_set_join(taint_set_join(in_s, cb_ret.secret), outer_ret.secret);
     (cx, sv) = apply_sanitizer_callee(c4, nid, sum, in_t, sec, ctx.in_cs, rec_use);
     (cx, sv, v3)
@@ -409,7 +409,11 @@ eval_method_taint(
     violations,
   );
   (bf, res_tv, ce_out, v_out) = if targets.len > 0 {
-    full_args = [recv_val].concat(arg_vals);
+    full_args = loop i {
+      initial .acc = [recv_val];
+      while i < arg_vals.len;
+      acc' = match arg_vals[i] { #outOfBounds -> acc, v -> acc.push(v) };
+    }.acc;
     recv_sp = match arena_expr_span(b2.ast, receiver) { #none -> span_synthetic(), s -> s };
     apply_resolved_callees(
       b2,

@@ -198,13 +198,13 @@ collect_param_pat_bindings(
   root: PatId,
   root_ty: TypeId,
 ) -> (TypeArena, [(DefId, SymId, TypeId)]) {
+  empty_wk: [(PatId, TypeId)] = [];
   st = loop {
     initial .ar = arena0;
     initial work: [(PatId, TypeId)] = [(root, root_ty)];
     initial .out: [(DefId, SymId, TypeId)] = [];
     while work.len > 0;
-    cur = work[work.len - 1] else #outOfBounds -> (-1, ar.never);
-    rest = work.slice(0, work.len - 1);
+    (rest, cur) = work.pop() else #empty -> (empty_wk, (-1, ar.never));
     pid = cur[0];
     cur_ty = cur[1];
     pspan = match arena_pat_span(ast, pid) { #none -> span_synthetic(), s -> s };
@@ -321,20 +321,20 @@ classify_atom_complement_is(
           #is(is_e) -> match expr_types.get(is_e.expr) {
             #notFound -> #none,
             target_ty -> {
+              empty_tids: [TypeId] = [];
               st = loop {
                 initial work: [TypeId] = [target_ty];
                 initial .saw_non_atom = false;
                 initial .ok = true;
                 while work.len > 0 && ok;
-                tid = work[work.len - 1] else #outOfBounds -> arena.never;
-                rest = work.slice(0, work.len - 1);
+                (rest, tid) = work.pop() else #empty -> (empty_tids, arena.never);
                 head = peel_mu_head(arena, tid);
                 (w2, sna2, ok2) = match arena_get(arena, head) {
                   #never -> (rest, saw_non_atom, true),
                   #atom(_) -> (rest, saw_non_atom, true),
                   #atomPayload(_, _) -> (rest, saw_non_atom, true),
                   #anyAtom -> (rest, saw_non_atom, true),
-                  #union(arms) -> (rest.concat(arms), saw_non_atom, true),
+                  #union(arms) -> (push_pc_tids(rest, arms), saw_non_atom, true),
                   _ -> if sub_ok(arena, head, test_ty) then (rest, true, true) else (
                     rest,
                     saw_non_atom,
@@ -354,6 +354,13 @@ classify_atom_complement_is(
     }
   },
 };
+
+/// Appends all type handles in [items] onto [dst] in-place (`RC=1`).
+local push_pc_tids(dst: [TypeId], items: [TypeId]) -> [TypeId] = loop i {
+  initial .acc = dst;
+  while i < items.len;
+  acc' = match items[i] { #outOfBounds -> acc, v -> acc.push(v) };
+}.acc;
 
 /// Touch helper exporting `prune_const_cast_invalid` transitively.
 prelude_corpus_parse_touch() -> int {

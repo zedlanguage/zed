@@ -43,7 +43,7 @@ import check.typed_holes.{finish_bind_hole_if_any, lower_bind_ann_or_hole, recor
 
 import intern.interner.{SymId};
 
-import span.types.{span_synthetic};
+import span.types.{Span, span_synthetic};
 
 import syntax.ast.{arena_expr, arena_stmt, arena_stmt_span};
 
@@ -72,12 +72,17 @@ infer_dispatch_ctrl(
   },
   #finishReturn(eid, sp) -> {
     (vr, vty) = infer_pop_one(vals, env.arena.never);
-    n = frames.len;
     def_f = callable_frame_new(FnContext(ret_ty: #none, ret_span: #none, this_ty: #none), #none);
-    cur_f = frames[n - 1] else #outOfBounds -> def_f;
-    (e1, nf) = finish_return_stmt(env, inputs, cur_f, eid, vty, sp);
-    fs1 = if n > 0 { frames.slice(0, n - 1).push(nf) } else { frames };
-    (e1, work, vr, fs1)
+    match frames.pop() {
+      #empty -> {
+        (e1, _) = finish_return_stmt(env, inputs, def_f, eid, vty, sp);
+        (e1, work, vr, [])
+      },
+      (f_rest, cur_f) -> {
+        (e1, nf) = finish_return_stmt(env, inputs, cur_f, eid, vty, sp);
+        (e1, work, vr, f_rest.push(nf))
+      },
+    }
   },
   #finishBlock(id, has_tail, diverges, mark) -> {
     (vr, tail_opt) = if has_tail {
@@ -185,11 +190,9 @@ local dispatch_call_and_fn(
 ) -> (TypeEnv, [InferStep], [TypeId], [CallableFrame]) = match step {
   #finishLambda(id, ptys, mark) -> {
     (vr, bty) = infer_pop_one(vals, env.arena.never);
-    n = frames.len;
     def_f = callable_frame_new(FnContext(ret_ty: #none, ret_span: #none, this_ty: #none), #none);
-    fr = frames[n - 1] else #outOfBounds -> def_f;
+    (fs1, fr) = frames.pop() else #empty -> ([], def_f);
     (e1, fn_ty) = finish_lambda_env(env, inputs, id, ptys, bty, fr, mark);
-    fs1 = if n > 0 { frames.slice(0, n - 1) } else { frames };
     (e1, work, vr.push(fn_ty), fs1)
   },
   #afterCallCallee(id, callee, args, sp) -> {
@@ -202,7 +205,12 @@ local dispatch_call_and_fn(
   },
   #afterMethodRecv(id, method, args, rsp, sp) -> {
     e1 = set_expected_method_arg_shapes(env, inputs, id, args);
-    all_meta = [(#none, rsp)].concat(infer_collect_arg_meta(args));
+    arg_meta = infer_collect_arg_meta(args);
+    all_meta = loop i {
+      initial .acc: [(SymId | #none, Span)] = [(#none, rsp)];
+      while i < arg_meta.len;
+      acc' = match arg_meta[i] { #outOfBounds -> acc, m -> acc.push(m) };
+    }.acc;
     w1 = infer_push_call_args(args, #none, work.push(#finishCall(id, #none, method, all_meta, false, sp)));
     (e1, w1, vals, frames)
   },
@@ -236,7 +244,7 @@ local dispatch_call_and_fn(
       },
     };
     e2 = match decl_ret { #none -> finish_local_fn_inferred(e1h, inputs, def_opt, ptys, bty), _ -> e1h };
-    fs1 = if frames.len > 1 { frames.slice(0, frames.len - 1) } else { frames };
+    fs1 = if frames.len > 1 { match frames.pop() { #empty -> [], (f_rest, _) -> f_rest } } else { frames };
     (e2, work, vr, fs1)
   },
   _ -> (env, work, vals, frames),

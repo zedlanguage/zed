@@ -285,7 +285,7 @@ local extract_delta_unit(reg: UnitRegistry, unit: Unit, span: Span, role: Utf8St
 /// Returns `true` iff two units [a] and [b] agree on semantic kind and exact base-expanded dimensions.
 local units_dimensionally_equal(reg: UnitRegistry, a: Unit, b: Unit) -> bool {
   same_kind = match a.kind {
-    #none -> match b.kind { #none -> true, _ -> false },
+    #none -> b.kind is #none,
     ka -> match b.kind { #none -> false, kb -> ka.raw == kb.raw },
   };
   if !same_kind { false } else {
@@ -316,7 +316,7 @@ local frac_factors_eq(a: [FracFactor], b: [FracFactor]) -> bool = if a.len != b.
 local compute_directional_unit(y_u: Unit, x_u: Unit, dx_u: Unit) -> Unit {
   out_vec = uvec_mul(uvec_div(y_u.vec, x_u.vec), dx_u.vec);
   same_kind = match x_u.kind {
-    #none -> match dx_u.kind { #none -> true, _ -> false },
+    #none -> dx_u.kind is #none,
     ka -> match dx_u.kind { #none -> false, kb -> ka.raw == kb.raw },
   };
   unit_linear(out_vec, if same_kind then y_u.kind else #none)

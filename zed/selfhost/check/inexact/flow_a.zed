@@ -44,6 +44,13 @@ import syntax.ast.ids.{DeclId};
 
 import types.arena_node.{arena_get};
 
+/// Appends all annotations in [items] onto [dst] in-place (`RC=1`).
+local push_fa_annots(dst: [Annot], items: [Annot]) -> [Annot] = loop i {
+  initial .acc = dst;
+  while i < items.len;
+  acc' = match items[i] { #outOfBounds -> acc, a -> acc.push(a) };
+}.acc;
+
 /// Unwraps leading `@annot` wrappers on [raw_did] and builds a [DeclItem] when applicable.
 ///
 /// ## Params
@@ -69,7 +76,7 @@ local unwrap_and_build_item(
     while !done;
     match arena_decl(ast, did) {
       #annotated(a) -> {
-        annots' = annots.concat(a.annots);
+        annots' = push_fa_annots(annots, a.annots);
         did' = a.decl;
       },
       _ -> {
@@ -247,7 +254,7 @@ local seed_fn_summary(
   ret_f_ty = match typed_def_ty(typed, item.def_id) {
     #none -> false,
     tid -> match arena_get(typed.arena, tid) {
-      #fnTy(_, rt) -> match type_float_kind(typed, rt) { #none -> false, _ -> true },
+      #fnTy(_, rt) -> type_float_kind(typed, rt) is not #none,
       _ -> false,
     },
   };
@@ -262,6 +269,7 @@ local seed_fn_summary(
   )
 }
 
+/// Returns an empty sentinel [DeclItem] for out-of-bounds fallback slots.
 ///
 /// ## Returns
 /// Empty sentinel [DeclItem].
@@ -304,8 +312,9 @@ local build_scc_rev_adj(graph: DiGraph, comp: [NodeId]) -> Map(int, [int]) {
       a' = match node_to_local.get(v.raw) {
         #notFound -> a,
         v_loc -> {
-          prev_ls: [int] = a.get(v_loc) else #notFound -> [];
-          a.set(v_loc, prev_ls.push(u_loc))
+          ev: [int] = [];
+          prev_ls: [int] = a.get(v_loc) else #notFound -> ev;
+          a.set(v_loc, ev).set(v_loc, prev_ls.push(u_loc))
         },
       };
     }.a;
@@ -380,6 +389,7 @@ solve_cyclic_scc(
   }.t
 }
 
+/// Seeds initial precision tables and lookup indexes across all collected unit [items].
 ///
 /// ## Params
 /// - [ast]: Surface AST arena.

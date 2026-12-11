@@ -157,6 +157,13 @@ check_key_expr(
   }
 }
 
+/// Appends all target name pairs in [items] onto [dst] in-place (`RC=1`).
+local push_wit_targets(dst: [(int, Utf8String)], items: [(int, Utf8String)]) -> [(int, Utf8String)] = loop i {
+  initial .acc = dst;
+  while i < items.len;
+  acc' = match items[i] { #outOfBounds -> acc, v -> acc.push(v) };
+}.acc;
+
 /// Checks an ordered list of key-level expressions (plus optional trailing coordinate indices for reduced
 /// `as`/`into` truncation) against the fixed injectivity catalog.
 check_key_map_exprs(
@@ -180,7 +187,7 @@ check_key_map_exprs(
       swz -> (swz, empty_t),
     };
     parts' = parts.push(e);
-    targets' = targets.concat(ts);
+    targets' = push_wit_targets(targets, ts);
   };
   parts_all = loop i {
     initial .ps = ex.parts;
@@ -275,11 +282,7 @@ collect_injective_annots(
   while i < top_decls.len;
   did = top_decls[i] else #outOfBounds -> -1;
   info_opt = scan_single_decl_injective(ast, did, resolved, it, binder_defs);
-  if match info_opt { #none -> false, _ -> true } {
-    info = match info_opt {
-      #none -> InjectiveFnInfo(def_id: DefId(raw: 0), name: SymId(raw: 0), grade: #unknown, bijective: false),
-      x -> x,
-    };
-    out' = out.set(info.def_id.raw, info);
+  if info_opt is not #none {
+    out' = out.set(info_opt.def_id.raw, info_opt);
   };
 }.out;

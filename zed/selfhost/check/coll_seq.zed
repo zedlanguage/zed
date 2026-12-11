@@ -111,7 +111,12 @@ check_slice_args(env0: TypeEnv, interner: StringInterner, args: [ResolvedCallArg
     (env2, at0, p0) = split_arg(env1, a0.ty);
     (env3, at1, p1) = split_arg(env2, a1.ty);
     env4 = require_int(require_int(env3, interner, "slice", p0, a0.span), interner, "slice", p1, a1.span);
-    (env4, at0.concat(at1))
+    atoms = loop i {
+      initial .acc = at0;
+      while i < at1.len;
+      acc' = match at1[i] { #outOfBounds -> acc, t -> acc.push(t) };
+    }.acc;
+    (env4, atoms)
   }
 }
 

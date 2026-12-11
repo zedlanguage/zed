@@ -281,12 +281,12 @@ local finish_atom_step(
   slot_plan: AtomFieldSlotPlan | #none,
 ) -> LowerPatState {
   total = ord_len + fnames.len;
-  start = if st.vals.len > total then st.vals.len - total else 0;
-  subs = st.vals.slice(start, st.vals.len);
-  base_vals = st.vals.slice(0, start);
+  vs0 = st.vals;
+  st0 = st with { vals = [] };
+  (base_vals, subs) = split_mp_vals(vs0, total);
   (p1, has_pay, pay_idx) = match slot_plan {
     #none -> if ord_len == 1 && fnames.len == 0 {
-      (st.pats, true, subs[0] else #outOfBounds -> 0)
+      (st0.pats, true, subs[0] else #outOfBounds -> 0)
     } else if fnames.len > 0 {
       f_pairs = loop i {
         initial .out: [(int, int)] = [];
@@ -295,19 +295,19 @@ local finish_atom_step(
         sp = subs[i] else #outOfBounds -> 0;
         out' = out.push((fnm.raw, sp));
       }.out;
-      po = pat_alloc(st.pats, #record((false, 0, f_pairs)));
+      po = pat_alloc(st0.pats, #record((false, 0, f_pairs)));
       (po.pats, true, po.idx)
     } else {
-      po = pat_alloc(st.pats, #tuple(subs));
+      po = pat_alloc(st0.pats, #tuple(subs));
       (po.pats, true, po.idx)
     },
     plan -> {
-      (pa1, opt_idx) = build_atom_slot_pat_payload(st.pats, subs, plan);
+      (pa1, opt_idx) = build_atom_slot_pat_payload(st0.pats, subs, plan);
       match opt_idx { #none -> (pa1, false, 0), idx -> (pa1, true, idx) }
     },
   };
   ao = pat_alloc(p1, #atom((name.raw, has_pay, pay_idx)));
-  st with { pats = ao.pats, ast_to_pat = st.ast_to_pat.set(pid, ao.idx), vals = base_vals.push(ao.idx) }
+  st0 with { pats = ao.pats, ast_to_pat = st0.ast_to_pat.set(pid, ao.idx), vals = base_vals.push(ao.idx) }
 }
 
 /// Iteratively lowers AST pattern [root_pid] into [pat_arena] in `O(|pat|)` time with scrutinee [root_ty].
@@ -331,8 +331,10 @@ lower_ast_pat_with_ty(
   fin = loop {
     initial .st = init;
     while st.work.len > 0;
-    (w_rest, step) = st.work.pop() else #empty -> ([], #lpPushWild);
-    base = st with { work = w_rest };
+    w0 = st.work;
+    st_w = st with { work = [] };
+    (w_rest, step) = w0.pop() else #empty -> ([], #lpPushWild);
+    base = st_w with { work = w_rest };
     st' = match step {
       #lpEnter(pid, cty) -> enter_lower_pat(base, ast, resolved, it, pid, cty),
       #lpPushWild -> {
@@ -341,17 +343,16 @@ lower_ast_pat_with_ty(
       },
       #lpFinishAtom(pid, nm, olen, fns, sp_opt) -> finish_atom_step(base, pid, nm, olen, fns, sp_opt),
       #lpFinishTuple(pid, n) -> {
-        start = if base.vals.len > n then base.vals.len - n else 0;
-        po = pat_alloc(base.pats, #tuple(base.vals.slice(start, base.vals.len)));
-        base with {
-          pats = po.pats,
-          ast_to_pat = base.ast_to_pat.set(pid, po.idx),
-          vals = base.vals.slice(0, start).push(po.idx),
-        }
+        vs0 = base.vals;
+        b0 = base with { vals = [] };
+        (v_rest, elems) = split_mp_vals(vs0, n);
+        po = pat_alloc(b0.pats, #tuple(elems));
+        b0 with { pats = po.pats, ast_to_pat = b0.ast_to_pat.set(pid, po.idx), vals = v_rest.push(po.idx) }
       },
       #lpFinishRecord(pid, sty_opt, names) -> {
-        start = if base.vals.len > names.len then base.vals.len - names.len else 0;
-        fpats = base.vals.slice(start, base.vals.len);
+        vs0 = base.vals;
+        b0 = base with { vals = [] };
+        (v_rest, fpats) = split_mp_vals(vs0, names.len);
         pairs = loop i {
           initial .out: [(int, int)] = [];
           while i < names.len;
@@ -360,21 +361,15 @@ lower_ast_pat_with_ty(
           out' = out.push((nm.raw, fp));
         }.out;
         (has_s, s_raw) = match sty_opt { #none -> (false, 0), s -> (true, s.raw) };
-        po = pat_alloc(base.pats, #record((has_s, s_raw, pairs)));
-        base with {
-          pats = po.pats,
-          ast_to_pat = base.ast_to_pat.set(pid, po.idx),
-          vals = base.vals.slice(0, start).push(po.idx),
-        }
+        po = pat_alloc(b0.pats, #record((has_s, s_raw, pairs)));
+        b0 with { pats = po.pats, ast_to_pat = b0.ast_to_pat.set(pid, po.idx), vals = v_rest.push(po.idx) }
       },
       #lpFinishOr(pid, n) -> {
-        start = if base.vals.len > n then base.vals.len - n else 0;
-        po = pat_alloc(base.pats, #or(base.vals.slice(start, base.vals.len)));
-        base with {
-          pats = po.pats,
-          ast_to_pat = base.ast_to_pat.set(pid, po.idx),
-          vals = base.vals.slice(0, start).push(po.idx),
-        }
+        vs0 = base.vals;
+        b0 = base with { vals = [] };
+        (v_rest, alts) = split_mp_vals(vs0, n);
+        po = pat_alloc(b0.pats, #or(alts));
+        b0 with { pats = po.pats, ast_to_pat = b0.ast_to_pat.set(pid, po.idx), vals = v_rest.push(po.idx) }
       },
     };
   }.st;
@@ -404,3 +399,38 @@ lower_ast_pat(
   root_pid,
   env.arena.any,
 );
+
+/// Pops the top [count] pattern indices from [xs] in-place (`RC=1`), returning `(rest, popped_in_order)`.
+local split_mp_vals(xs: [int], count: int) -> ([int], [int]) {
+  if count <= 0 { (xs, []) } else if count >= xs.len { ([], xs) } else {
+    popped = loop {
+      initial .s = xs;
+      initial .rev: [int] = [];
+      while rev.len < count && s.len > 0;
+      match s.pop() {
+        #empty -> {
+          break;
+        },
+        (s1, v) -> {
+          s' = s1;
+          rev' = rev.push(v);
+        },
+      };
+    };
+    tail = loop {
+      initial .r = popped.rev;
+      initial .out: [int] = [];
+      while r.len > 0;
+      match r.pop() {
+        #empty -> {
+          break;
+        },
+        (r1, v) -> {
+          r' = r1;
+          out' = out.push(v);
+        },
+      };
+    }.out;
+    (popped.s, tail)
+  }
+}

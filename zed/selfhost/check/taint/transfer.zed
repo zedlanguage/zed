@@ -127,37 +127,39 @@ local collect_pat_field_binders(fields: [PatField], stack: [PatId], out: [(SymId
 ///
 /// ## Returns
 /// Collected binder pairs.
-collect_pat_binders(ast: AstArena, root: PatId) -> [(SymId, Span)] = loop {
-  initial stack: [PatId] = [root];
-  initial .out: [(SymId, Span)] = [];
-  while stack.len > 0;
-  pid = stack[stack.len - 1] else #outOfBounds -> 0;
-  rest = stack.slice(0, stack.len - 1);
-  sp = match arena_pat_span(ast, pid) { #none -> span_synthetic(), s -> s };
-  (ns, no) = match arena_pat(ast, pid) {
-    #name(sym) -> (rest, out.push((sym, sp))),
-    #is(ix) -> match ix.binder { #none -> (rest, out), sym -> (rest, out.push((sym, sp))) },
-    #tuple(items) -> (rest.concat(items), out),
-    #or(items) -> (rest.concat(items), out),
-    #list(lx) -> {
-      s1 = rest.concat(lx.items);
-      o1 = match lx.rest {
-        #none -> out,
-        r -> {
-          rs = if lx.items.len == 0 then sp else span_new(sp.file, sp.end, sp.end);
-          out.push((r, rs))
-        },
-      };
-      (s1, o1)
-    },
-    #atom(ax) -> collect_pat_field_binders(ax.fields, rest.concat(ax.ordered), out),
-    #ctor(cx) -> collect_pat_field_binders(cx.fields, rest, out),
-    #record(fields) -> collect_pat_field_binders(fields, rest, out),
-    _ -> (rest, out),
-  };
-  stack' = ns;
-  out' = no;
-}.out;
+collect_pat_binders(ast: AstArena, root: PatId) -> [(SymId, Span)] {
+  empty_pids: [PatId] = [];
+  loop {
+    initial stack: [PatId] = [root];
+    initial .out: [(SymId, Span)] = [];
+    while stack.len > 0;
+    (rest, pid) = stack.pop() else #empty -> (empty_pids, 0);
+    sp = match arena_pat_span(ast, pid) { #none -> span_synthetic(), s -> s };
+    (ns, no) = match arena_pat(ast, pid) {
+      #name(sym) -> (rest, out.push((sym, sp))),
+      #is(ix) -> match ix.binder { #none -> (rest, out), sym -> (rest, out.push((sym, sp))) },
+      #tuple(items) -> (push_tr_pids(rest, items), out),
+      #or(items) -> (push_tr_pids(rest, items), out),
+      #list(lx) -> {
+        s1 = push_tr_pids(rest, lx.items);
+        o1 = match lx.rest {
+          #none -> out,
+          r -> {
+            rs = if lx.items.len == 0 then sp else span_new(sp.file, sp.end, sp.end);
+            out.push((r, rs))
+          },
+        };
+        (s1, o1)
+      },
+      #atom(ax) -> collect_pat_field_binders(ax.fields, push_tr_pids(rest, ax.ordered), out),
+      #ctor(cx) -> collect_pat_field_binders(cx.fields, rest, out),
+      #record(fields) -> collect_pat_field_binders(fields, rest, out),
+      _ -> (rest, out),
+    };
+    stack' = ns;
+    out' = no;
+  }.out
+}
 
 /// Returns `true` for collection operations whose lambda contributes to collection domain taint (`§6.1(2)`).
 ///
@@ -308,3 +310,10 @@ apply_read_facet_taint(rv: TaintVal, facet: SymId, interner: StringInterner) -> 
 /// ## Returns
 /// `taint_label_untrusted()`.
 untrusted_id() -> TaintLabelId = taint_label_untrusted();
+
+/// Appends all pattern handles in [items] onto [dst] in-place (`RC=1`).
+local push_tr_pids(dst: [PatId], items: [PatId]) -> [PatId] = loop i {
+  initial .acc = dst;
+  while i < items.len;
+  acc' = match items[i] { #outOfBounds -> acc, p -> acc.push(p) };
+}.acc;

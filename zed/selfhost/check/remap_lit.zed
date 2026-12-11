@@ -265,7 +265,7 @@ check_literal_map_inverse(ast: AstArena, it: StringInterner, recv_expr: ExprId) 
           initial .vals: [ConstLit] = [];
           initial .col: CollisionCounterexample | #none = #none;
           initial .dynamic = false;
-          while i < entries.len && !dynamic && match col { #none -> true, _ -> false };
+          while i < entries.len && !dynamic && col is #none;
           (ke, ve) = entries[i] else #outOfBounds -> (-1, -1);
           kl = eval_const_lit(ast, it, ke);
           vl = eval_const_lit(ast, it, ve);
@@ -348,10 +348,9 @@ local peel_unique_annots(ast: AstArena, it: StringInterner, root: DeclId) -> (De
               #none -> #none,
               ve -> match arena_expr(ast, ve) { #name(fsym) -> fsym, _ -> #none },
             };
-            if match f_opt { #none -> false, _ -> true } {
-              fsym = match f_opt { #none -> SymId(raw: 0), x -> x };
+            if f_opt is not #none {
               is_tx = a_args.len >= 2;
-              out' = out.push((fsym, is_tx));
+              out' = out.push((f_opt, is_tx));
             };
           };
         }.out;
@@ -385,8 +384,8 @@ collect_unit_remap_annots(
         #notFound -> resolved.tables.decl_defs.get(root) else #notFound -> #none,
         d -> d,
       };
-      if match def_opt { #none -> false, _ -> true } {
-        sdef = match def_opt { #none -> DefId(raw: 0), d -> d };
+      if def_opt is not #none {
+        sdef = def_opt;
         if env.struct_defs.contains(sdef.raw) {
           sinfo = env.struct_defs.get(sdef.raw)
             else #notFound -> StructInfo(

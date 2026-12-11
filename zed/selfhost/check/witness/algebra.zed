@@ -68,10 +68,10 @@ merge_opaque(children: [KeyExpr], extra_value_dep: bool) -> KeyExpr {
         stack' = s_rest.push(inner);
       },
       #tuple(es) -> {
-        stack' = s_rest.concat(es);
+        stack' = push_wa_kexprs(s_rest, es);
       },
       #verifiedCall(_, es, _, _) -> {
-        stack' = s_rest.concat(es);
+        stack' = push_wa_kexprs(s_rest, es);
       },
       #piecewise(c, branches) -> {
         coords' = coords.push(c);
@@ -85,7 +85,7 @@ merge_opaque(children: [KeyExpr], extra_value_dep: bool) -> KeyExpr {
       #opaque(dv, dc) -> {
         stack' = s_rest;
         dep_val' = dep_val || dv;
-        coords' = coords.concat(dc);
+        coords' = push_wa_ints(coords, dc);
       },
       _ -> {
         stack' = s_rest;
@@ -149,7 +149,11 @@ local as_rat_linear(expr: KeyExpr) -> ([RatTerm], Rat) | #none = match expr {
 
 /// Normalizes combined integer linear terms sorted by coordinate with zero terms dropped.
 local normalize_int_linear(lt: [IntTerm], rt: [IntTerm], offset: int) -> KeyExpr {
-  all = lt.concat(rt);
+  all = loop i {
+    initial .acc = lt;
+    while i < rt.len;
+    acc' = match rt[i] { #outOfBounds -> acc, t -> acc.push(t) };
+  }.acc;
   m = loop i {
     initial .acc: Map(int, int) = Map();
     while i < all.len;
@@ -175,7 +179,11 @@ local normalize_int_linear(lt: [IntTerm], rt: [IntTerm], offset: int) -> KeyExpr
 
 /// Normalizes combined rational linear terms sorted by coordinate with zero terms dropped.
 local normalize_rat_linear(lt: [RatTerm], rt: [RatTerm], offset: Rat) -> KeyExpr {
-  all = lt.concat(rt);
+  all = loop i {
+    initial .acc = lt;
+    while i < rt.len;
+    acc' = match rt[i] { #outOfBounds -> acc, t -> acc.push(t) };
+  }.acc;
   m = loop i {
     initial .acc: Map(int, Rat) = Map();
     while i < all.len;
@@ -298,3 +306,17 @@ combine_binary(op: BinOp, lhs: KeyExpr, rhs: KeyExpr) -> KeyExpr = match op {
   },
   _ -> merge_opaque([lhs, rhs], false),
 };
+
+/// Appends all key expressions in [items] onto [dst] in-place (`RC=1`).
+local push_wa_kexprs(dst: [KeyExpr], items: [KeyExpr]) -> [KeyExpr] = loop i {
+  initial .acc = dst;
+  while i < items.len;
+  acc' = match items[i] { #outOfBounds -> acc, e -> acc.push(e) };
+}.acc;
+
+/// Appends all coordinate indices in [items] onto [dst] in-place (`RC=1`).
+local push_wa_ints(dst: [int], items: [int]) -> [int] = loop i {
+  initial .acc = dst;
+  while i < items.len;
+  acc' = match items[i] { #outOfBounds -> acc, v -> acc.push(v) };
+}.acc;

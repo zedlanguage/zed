@@ -81,8 +81,10 @@ resolve_collected_aliases(b: OrderCapBuilder) -> OrderCapBuilder {
         sk = s1_int_to_str(dst.raw) ++ ":" ++ s1_int_to_str(nid);
         if !fsm.contains(sk) {
           fsm' = fsm.insert(sk);
-          prev_fm: [int] = fm.get(dst.raw) else #notFound -> [];
-          fm' = fm.set(dst.raw, prev_fm.push(nid));
+          ev: [int] = [];
+          prev_fm: [int] = fm.get(dst.raw) else #notFound -> ev;
+          fm0 = fm.set(dst.raw, ev);
+          fm' = fm0.set(dst.raw, prev_fm.push(nid));
           chg' = true;
         };
       };
@@ -272,9 +274,11 @@ build_reverse_adj(graph: DiGraph, n: int) -> [[int]] {
       initial .acc = r;
       while k < succs.len;
       s = (succs[k] else #outOfBounds -> NodeId(raw: -1)).raw;
-      if s >= 0 && s < n {
-        prev: [int] = acc[s] else #outOfBounds -> [];
-        acc' = acc.set(s, prev.push(u)) else #outOfBounds -> [];
+      if s >= 0 && s < n && s < acc.len {
+        ev: [int] = [];
+        prev: [int] = acc[s] else #outOfBounds -> ev;
+        acc0: [[int]] = acc.set(s, ev) else #outOfBounds -> [];
+        acc' = acc0.set(s, prev.push(u)) else #outOfBounds -> [];
       };
     }.acc;
   }.r
@@ -359,7 +363,7 @@ trace_next_hop_chain(start: int, next_hop: [int | #none], nodes: [CapNodeMeta]) 
   initial cur: int | #none = start;
   initial steps = 0;
   initial .chain: [Utf8String] = [];
-  while match cur { #none -> false, _ -> true } && steps <= nodes.len;
+  while cur is not #none && steps <= nodes.len;
   i = match cur { #none -> 0, x -> x };
   nm = (nodes[i] else #outOfBounds -> sentinel_cap_node_meta()).name;
   chain' = chain.push(nm);

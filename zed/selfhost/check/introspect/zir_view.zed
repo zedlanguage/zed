@@ -169,9 +169,8 @@ zir_view_reachable(view: ZirView, region: RegionId) -> [NodeId] {
         vd = view.module.values[v]
           else #outOfBounds -> ValueDef(region: 0, origin: #regionParam(0, 0), name: #none);
         prod_opt: int | #none = match vd.origin { #nodeOutput(prod, _) -> prod, #regionParam(_, _) -> #none };
-        if match prod_opt { #none -> false, _ -> true } {
-          prod = match prod_opt { #none -> 0, p -> p };
-          s' = s.push((prod, false));
+        if prod_opt is not #none {
+          s' = s.push((prod_opt, false));
         };
       };
       i' = i - 1;
@@ -207,10 +206,9 @@ zir_view_reachable(view: ZirView, region: RegionId) -> [NodeId] {
               #nodeOutput(prod, _) -> prod,
               #regionParam(_, _) -> #none,
             };
-            if match prod_opt { #none -> false, _ -> true } {
-              prod = match prod_opt { #none -> 0, p -> p };
-              if !vis.contains(prod) {
-                s' = s.push((prod, false));
+            if prod_opt is not #none {
+              if !vis.contains(prod_opt) {
+                s' = s.push((prod_opt, false));
               };
             };
           };

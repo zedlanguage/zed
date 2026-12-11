@@ -59,7 +59,7 @@ schedule_call_arg_visits(
   pvals: [ExprFlowVal],
   deps: FlowReadDeps | #none,
 ) -> ([FlowWork], [ExprFlowVal], FlowReadDeps | #none) {
-  has_recv = match receiver { #none -> false, _ -> true };
+  has_recv = receiver is not #none;
   arg_count = args.len + (if has_recv then 1 else 0);
   w0 = work.push(#finishCallArgs(call_eid, cnids, arg_count, param_offset));
   step = loop i {
@@ -251,7 +251,19 @@ visit_flow_method_call(
   deps: FlowReadDeps | #none,
 ) -> ([FlowWork], [ExprFlowVal], [ExprFlowVal], FlowReadDeps | #none) {
   cnids = resolve_method_nodes(b, eid, method, []);
-  d1: FlowReadDeps | #none = match deps { #none -> #none, dd -> dd with { fns = dd.fns.concat(cnids) } };
+  d1: FlowReadDeps | #none = match deps {
+    #none -> #none,
+    dd -> {
+      f0 = dd.fns;
+      d0 = dd with { fns = [] };
+      f1 = loop i {
+        initial .acc = f0;
+        while i < cnids.len;
+        acc' = match cnids[i] { #outOfBounds -> acc, v -> acc.push(v) };
+      }.acc;
+      d0 with { fns = f1 }
+    },
+  };
   if any_fn_has_param_ret_flows(b, cnids) {
     (w2, pv2, d2) = schedule_call_arg_visits(b, eid, cnids, recv, args, 1, work, pvals, d1);
     (w2, vals, pv2, d2)
@@ -415,3 +427,10 @@ schedule_merged_kids(
   }.w;
   (w1, vals, pvals, deps)
 };
+
+/// Pops elements from [xs] in-place (`RC=1`) down to length [target].
+pop_flow_vals_to(xs: [ExprFlowVal], target: int) -> [ExprFlowVal] = loop {
+  initial .s = xs;
+  while s.len > target;
+  s' = match s.pop() { #empty -> [], (s1, _) -> s1 };
+}.s;

@@ -186,18 +186,26 @@ linalg_ctx_bind_scoped(ctx: LinalgEvalCtx, sym: SymId, lty: AstLinalgType) -> Li
 ///
 /// ## Returns
 /// Restored [LinalgEvalCtx].
-linalg_ctx_restore_scope(ctx: LinalgEvalCtx, target_len: int) -> LinalgEvalCtx = loop {
-  initial .c = ctx;
-  while c.scope_undo.len > target_len;
-  c' = match c.scope_undo.pop() {
-    #empty -> c,
-    pair -> {
-      (sym_raw, prev) = pair[1];
-      loc1 = match prev { #none -> c.locals.remove(sym_raw), old -> c.locals.set(sym_raw, old) };
-      c with { locals = loc1, scope_undo = pair[0] }
-    },
+linalg_ctx_restore_scope(ctx: LinalgEvalCtx, target_len: int) -> LinalgEvalCtx {
+  u0 = ctx.scope_undo;
+  loc0 = ctx.locals;
+  ctx0 = ctx with { scope_undo = [], locals = Map() };
+  res = loop {
+    initial .u = u0;
+    initial .loc = loc0;
+    while u.len > target_len;
+    match u.pop() {
+      #empty -> {
+        break;
+      },
+      (u1, entry) -> {
+        u' = u1;
+        loc' = match entry[1] { #none -> loc.remove(entry[0]), old -> loc.set(entry[0], old) };
+      },
+    };
   };
-}.c;
+  ctx0 with { locals = res.loc, scope_undo = res.u }
+}
 
 /// Extracts a string literal expression text from [eid], or `#none`.
 ///
@@ -426,7 +434,7 @@ lower_unsized_linalg_type(
     match arena_ty(ast, cur) {
       #array(inner) -> {
         rk' = rk + 1;
-        if match u { #none -> true, _ -> false } {
+        if u is #none {
           (en, uin, un, rn) = extract_unit_facet(e, ui, ast, inner, ast_it, r);
           e' = en;
           ui' = uin;

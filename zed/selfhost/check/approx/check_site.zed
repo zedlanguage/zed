@@ -138,6 +138,7 @@ local check_context(c: ApproxChecker, kind: ApproxSiteKind, annot: Annot, ctx: A
   } else { (c3, e3) }
 }
 
+/// Validates `strategy:` and `prefer:` hints on `@approx` contract [spec] against [target] and [carrier].
 ///
 /// ## Params
 /// - [c]: Approx checker.
@@ -226,7 +227,7 @@ local check_spec(
     },
   };
   pref_fixed = match spec.prefer { #fixed -> true, _ -> false };
-  abs_missing = match spec.abs_err { #none -> true, _ -> false };
+  abs_missing = spec.abs_err is #none;
   (c2, e2) = if pref_fixed && abs_missing {
     (cx, n) = approx_checker_error(
       c1,

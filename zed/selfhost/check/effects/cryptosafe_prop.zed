@@ -41,7 +41,7 @@ push_non_lambda_children(ast: AstArena, eid: ExprId, out: [ExprId]) -> [ExprId] 
 local add_rev_dep(deps: Map(int, [DefId]), src: DefId, dst: DefId) -> Map(int, [DefId]) {
   empty_d: [DefId] = [];
   cur = deps.get(src.raw) else #notFound -> empty_d;
-  deps.set(src.raw, cur.push(dst))
+  deps.set(src.raw, empty_d).set(src.raw, cur.push(dst))
 }
 
 /// Walks one binding RHS subtree to wire reverse dependencies into `(deps, sdefs, visited)`.
@@ -104,7 +104,7 @@ propagate_secret_defs(ast: AstArena, resolved: ResolvedView, scan: CryptoScan) -
     while i < scan.bind_rhss.len;
     (def_id, rhs) = scan.bind_rhss[i] else #outOfBounds -> (DefId(raw: 0), 0);
     cur = m.get(rhs) else #notFound -> empty_d;
-    m' = m.set(rhs, cur.push(def_id));
+    m' = m.set(rhs, empty_d).set(rhs, cur.push(def_id));
   }.m;
   built = loop i {
     initial .deps = scan.def_rev_deps;

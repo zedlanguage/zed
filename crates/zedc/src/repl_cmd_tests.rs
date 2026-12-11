@@ -212,5 +212,67 @@ fn repl_cmd_futamura_inspect_stats_promotion_cache_reset_and_parity() -> anyhow:
         4096,
     )?;
     assert!(!out.is_empty());
+
+    // :reset must preserve user-selected Futamura mode (`jit` / `interp`) while clearing defs.
+    let reset_jit = run_repl_script(
+        ":mode jit\nx = 42;\nx + 1\n:reset\n:mode\n:vars\n:mode interp\n:reset\n:mode\n:quit\n",
+        true,
+        true,
+        4096,
+    )?;
+    let results: Vec<String> = reset_jit
+        .lines()
+        .map(|line| {
+            let v: serde_json::Value = serde_json::from_str(line).expect("valid repl json");
+            v["result"].as_str().unwrap_or("").to_owned()
+        })
+        .collect();
+    assert_eq!(results[0], "jit");
+    assert_eq!(results[2], "43");
+    assert_eq!(results[3], "reset");
+    assert_eq!(
+        results[4], "jit",
+        "mode must stay jit after :reset: {results:?}"
+    );
+    assert_eq!(
+        results[5], "",
+        "defs must be cleared after :reset: {results:?}"
+    );
+    assert_eq!(results[6], "interp");
+    assert_eq!(results[7], "reset");
+    assert_eq!(
+        results[8], "interp",
+        "mode must stay interp after :reset: {results:?}"
+    );
+    // Also exercise `bench_repl_session` JIT path, impure `native::compile`/`Some(jit)` fallback
+    // reuse, and invalid `:mode` error propagation cleanly.
+    let mut step = crate::repl::bench_repl_session()?;
+    assert_eq!(step()?, "11");
+    let native_fallback = run_repl_script(
+        "if (now() else _ -> 0) >= 0 { 42 } else { 0 }\nif (now() else _ -> 0) >= 0 { 42 } else { 0 }\n:mode bogus\n:quit\n",
+        true,
+        true,
+        4096,
+    )?;
+    assert!(
+        native_fallback.contains("\"result\":\"42\""),
+        "{native_fallback}"
+    );
+    assert!(
+        native_fallback.contains("\"cached\":true"),
+        "{native_fallback}"
+    );
+    assert!(
+        native_fallback.contains("\"ok\":false"),
+        "{native_fallback}"
+    );
+    // Impure `native::evaluate` error propagation (stack limit hit inside native JIT fallback).
+    let native_err = run_repl_script(
+        "fib(n: int) -> int = if n <= 1 { n } else { fib(n - 1) + fib(n - 2) };\nfib(((now() else _ -> 0) mod 2 else _ -> 0) + 8)\n:quit\n",
+        true,
+        true,
+        2,
+    )?;
+    assert!(native_err.contains("\"ok\":false"), "{native_err}");
     Ok(())
 }

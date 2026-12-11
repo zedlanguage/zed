@@ -79,7 +79,7 @@ local check_add_mul_vector_linear(
     initial work: [VecLinStep] = [#visit(root)];
     initial .has_slot: [bool] = [];
     initial .abort: bool | ScanRefusalReason | #none = #none;
-    while match abort { #none -> true, _ -> false } && work.len > 0;
+    while abort is #none && work.len > 0;
     (wrest, step) = work.pop() else #empty -> (es, #visit(-1));
     match step {
       #binary(op) -> {
@@ -99,7 +99,7 @@ local check_add_mul_vector_linear(
       },
       #visit(raw) -> {
         eid = resolve_alias(inputs, raw, aliases.expr_subst);
-        if match slot_ref_of_expr(inputs, eid, acc, slots, aliases) { #none -> false, _ -> true } {
+        if slot_ref_of_expr(inputs, eid, acc, slots, aliases) is not #none {
           work' = wrest;
           has_slot' = has_slot.push(true);
         } else if collect_slot_deps(inputs, eid, acc, slots, aliases).len == 0 {
@@ -148,7 +148,7 @@ local check_tropical_vector_linear(
     while ok && stack.len > 0;
     (srest, raw) = stack.pop() else #empty -> (ei, -1);
     eid = resolve_alias(inputs, raw, aliases.expr_subst);
-    is_leaf = match slot_ref_of_expr(inputs, eid, acc, slots, aliases) { #none -> false, _ -> true }
+    is_leaf = slot_ref_of_expr(inputs, eid, acc, slots, aliases) is not #none
       || collect_slot_deps(inputs, eid, acc, slots, aliases).len == 0;
     if is_leaf {
       stack' = srest;
@@ -203,7 +203,7 @@ local check_bool_vector_linear(
     while ok && stack.len > 0;
     (srest, raw) = stack.pop() else #empty -> (ei, -1);
     eid = resolve_alias(inputs, raw, aliases.expr_subst);
-    is_leaf = match slot_ref_of_expr(inputs, eid, acc, slots, aliases) { #none -> false, _ -> true }
+    is_leaf = slot_ref_of_expr(inputs, eid, acc, slots, aliases) is not #none
       || collect_slot_deps(inputs, eid, acc, slots, aliases).len == 0;
     if is_leaf {
       stack' = srest;
@@ -292,13 +292,13 @@ local infer_coupled_semiring(
   st = loop i {
     initial .chosen: ScanSemiring | #none = #none;
     initial .err: ScanRefusalReason | #none = #none;
-    while i < slot_exprs.len && match err { #none -> true, _ -> false };
+    while i < slot_exprs.len && err is #none;
     raw_opt: ExprId | #none = slot_exprs[i] else #outOfBounds -> #none;
     (nc, ne) = match raw_opt {
       #none -> (chosen, err),
       raw -> {
         eid = resolve_alias(inputs, raw, aliases.expr_subst);
-        trivial = match slot_ref_of_expr(inputs, eid, acc, slots, aliases) { #none -> false, _ -> true }
+        trivial = slot_ref_of_expr(inputs, eid, acc, slots, aliases) is not #none
           || collect_slot_deps(inputs, eid, acc, slots, aliases).len == 0;
         if trivial { (chosen, err) } else {
           match classify_vector_expr_semiring(inputs, eid, acc, slots, common_carrier, aliases) {

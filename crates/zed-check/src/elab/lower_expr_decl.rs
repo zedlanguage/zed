@@ -362,7 +362,14 @@ fn lower_callable_body(
             ctx.bind_local(p_def, Some(p.name), p_vid);
         }
     }
-    let raw_val = lower_expr_iter(ctx, body_expr)?;
+    let prev_fuel = ctx.cur_fn_has_fuel;
+    ctx.cur_fn_has_fuel = ctx
+        .typed
+        .termination_verdict(def_id)
+        .is_some_and(|v| v.fuel_limit.is_some());
+    let raw_val = lower_expr_iter(ctx, body_expr);
+    ctx.cur_fn_has_fuel = prev_fuel;
+    let raw_val = raw_val?;
     let result_val = if implicit_exit0 {
         wrap_zir_implicit_exit0_main(ctx, body_expr, raw_val, span)
     } else {

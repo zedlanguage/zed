@@ -90,37 +90,72 @@ type_env_rollback_branch_narrowings(env: TypeEnv, mark: TxMark) -> TypeEnv = run
 
 /// Shared `$O(\Delta)$` rollback driver replaying undo entries in LIFO order.
 local run_tx_rollback(env: TypeEnv, mark: TxMark, full: bool) -> TypeEnv {
-  target = min(mark.log_len, env.tx.entries.len);
-  e_after = loop {
-    initial idx = env.tx.entries.len;
-    initial .cur = env;
-    while idx > target;
-    next_i = idx - 1;
-    idx' = next_i;
-    cur' = match env.tx.entries[next_i] { #outOfBounds -> cur, entry -> apply_undo_entry(cur, entry, full) };
-  }.cur;
-  next_entries = env.tx.entries.slice(0, target);
-  next_diags = if full { e_after.diags.slice(0, min(mark.diag_len, e_after.diags.len)) } else {
-    e_after.diags
+  entries0 = env.tx.entries;
+  target = min(mark.log_len, entries0.len);
+  e0 = env with { tx = env.tx with { entries = [] } };
+  rolled = loop {
+    initial .cur = e0;
+    initial .es = entries0;
+    while es.len > target;
+    match es.pop() {
+      #empty -> {
+        break;
+      },
+      (es1, entry) -> {
+        es' = es1;
+        cur' = apply_undo_entry(cur, entry, full);
+      },
+    };
   };
-  next_ns = e_after.narrowed_stack.slice(0, min(mark.narrowed_stack_len, e_after.narrowed_stack.len));
-  next_rs = e_after.refined_local_stack.slice(
-    0,
-    min(mark.refined_stack_len, e_after.refined_local_stack.len),
-  );
-  next_ls = e_after.holes.local_scope_stack.slice(
-    0,
-    min(mark.local_scope_len, e_after.holes.local_scope_stack.len),
-  );
-  next_hr = if full { e_after.holes.records.slice(0, min(mark.holes_len, e_after.holes.records.len)) } else {
-    e_after.holes.records
+  e_after = rolled.cur;
+  d_target = if full then min(mark.diag_len, e_after.diags.len) else e_after.diags.len;
+  ns_target = min(mark.narrowed_stack_len, e_after.narrowed_stack.len);
+  rs_target = min(mark.refined_stack_len, e_after.refined_local_stack.len);
+  ls_target = min(mark.local_scope_len, e_after.holes.local_scope_stack.len);
+  hr_target = if full then min(mark.holes_len, e_after.holes.records.len) else e_after.holes.records.len;
+  diags0 = e_after.diags;
+  ns0 = e_after.narrowed_stack;
+  rs0 = e_after.refined_local_stack;
+  h0 = e_after.holes;
+  ls0 = h0.local_scope_stack;
+  hr0 = h0.records;
+  e_clean = e_after with {
+    diags = [],
+    narrowed_stack = [],
+    refined_local_stack = [],
+    holes = h0 with { local_scope_stack = [], records = [] },
   };
-  e_after with {
-    tx = TrialTx(entries: next_entries, depth: max(0, mark.depth)),
+  next_diags = loop {
+    initial .s = diags0;
+    while s.len > d_target;
+    s' = match s.pop() { #empty -> [], (s1, _) -> s1 };
+  }.s;
+  next_ns = loop {
+    initial .s = ns0;
+    while s.len > ns_target;
+    s' = match s.pop() { #empty -> [], (s1, _) -> s1 };
+  }.s;
+  next_rs = loop {
+    initial .s = rs0;
+    while s.len > rs_target;
+    s' = match s.pop() { #empty -> [], (s1, _) -> s1 };
+  }.s;
+  next_ls = loop {
+    initial .s = ls0;
+    while s.len > ls_target;
+    s' = match s.pop() { #empty -> [], (s1, _) -> s1 };
+  }.s;
+  next_hr = loop {
+    initial .s = hr0;
+    while s.len > hr_target;
+    s' = match s.pop() { #empty -> [], (s1, _) -> s1 };
+  }.s;
+  e_clean with {
+    tx = TrialTx(entries: rolled.es, depth: max(0, mark.depth)),
     diags = next_diags,
     narrowed_stack = next_ns,
     refined_local_stack = next_rs,
-    holes = e_after.holes with { local_scope_stack = next_ls, records = next_hr },
+    holes = e_clean.holes with { local_scope_stack = next_ls, records = next_hr },
   }
 }
 

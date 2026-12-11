@@ -40,6 +40,13 @@ import types.union.pat.{PatArena, pat_types};
 
 import types.union_project.{project_atom_payload, project_record_field, project_tuple_elem};
 
+/// Appends all type handles in [items] onto [dst] in-place (`RC=1`).
+local push_mb_tids(dst: [TypeId], items: [TypeId]) -> [TypeId] = loop i {
+  initial .acc = dst;
+  while i < items.len;
+  acc' = match items[i] { #outOfBounds -> acc, v -> acc.push(v) };
+}.acc;
+
 /// Diagnostic code for inconsistent binder sets across `Pat::Or` alternatives.
 e_or_pat_binding_mismatch() -> Utf8String = "E_OR_PAT_BINDING_MISMATCH";
 
@@ -61,7 +68,8 @@ local record_binding(m: BindMap, sym: SymId, def_opt: DefId | #none, ty: TypeId)
   #notFound -> m.set(sym.raw, BindEntry(def_opt:, tys: [ty])),
   prev -> {
     next_def = match prev.def_opt { #none -> def_opt, d -> d };
-    m.set(sym.raw, BindEntry(def_opt: next_def, tys: prev.tys.push(ty)))
+    m0 = m.set(sym.raw, BindEntry(def_opt: next_def, tys: []));
+    m0.set(sym.raw, BindEntry(def_opt: next_def, tys: prev.tys.push(ty)))
   },
 };
 
@@ -127,10 +135,10 @@ local merge_or_bindings(
               missing' = true;
             },
             ent -> {
-              if match def_opt { #none -> true, _ -> false } {
+              if def_opt is #none {
                 def_opt' = ent.def_opt;
               };
-              tys' = tys.concat(ent.tys);
+              tys' = push_mb_tids(tys, ent.tys);
             },
           };
         };
@@ -365,9 +373,8 @@ bind_and_collect_or_sites(
         work' = w_rest.push(#bsVisit(alt_pid, alt_ty, top_or));
       },
       #bsFinishOr(info, alts_len) -> {
-        start = if scopes.len > alts_len then scopes.len - alts_len else 0;
-        alt_maps = scopes.slice(start, scopes.len);
-        (e1, sc1, has_b) = merge_or_bindings(e, it, info.span, alt_maps, scopes.slice(0, start));
+        (sc_rest, alt_maps) = split_bind_maps(scopes, alts_len);
+        (e1, sc1, has_b) = merge_or_bindings(e, it, info.span, alt_maps, sc_rest);
         e' = e1;
         scopes' = sc1;
         or_sites' = or_sites.push(info with { binds_names = has_b });
@@ -382,7 +389,7 @@ bind_and_collect_or_sites(
     while i < rks.len;
     k = rks[i] else #outOfBounds -> 0;
     ent = root_map.get(k) else #notFound -> BindEntry(def_opt: #none, tys: []);
-    has_def = match ent.def_opt { #none -> false, _ -> true };
+    has_def = ent.def_opt is not #none;
     if has_def {
       def_id = match ent.def_opt { #none -> DefId(raw: 0), d -> d };
       u = ty_union(e.arena, ent.tys);
@@ -391,4 +398,39 @@ bind_and_collect_or_sites(
     };
   }.e;
   (e_fin, st.or_sites)
+}
+
+/// Pops the top [count] binder scope maps from [xs] in-place (`RC=1`), returning `(rest, popped_in_order)`.
+local split_bind_maps(xs: [BindMap], count: int) -> ([BindMap], [BindMap]) {
+  if count <= 0 { (xs, []) } else if count >= xs.len { ([], xs) } else {
+    popped = loop {
+      initial .s = xs;
+      initial .rev: [BindMap] = [];
+      while rev.len < count && s.len > 0;
+      match s.pop() {
+        #empty -> {
+          break;
+        },
+        (s1, bm) -> {
+          s' = s1;
+          rev' = rev.push(bm);
+        },
+      };
+    };
+    out = loop {
+      initial .r = popped.rev;
+      initial .acc: [BindMap] = [];
+      while r.len > 0;
+      match r.pop() {
+        #empty -> {
+          break;
+        },
+        (r1, bm) -> {
+          r' = r1;
+          acc' = acc.push(bm);
+        },
+      };
+    }.acc;
+    (popped.s, out)
+  }
 }

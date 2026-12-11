@@ -136,7 +136,8 @@ struct_cursor_place_bit_field(
       unit_bits -> match u64_mul_checked(eff_align, 8) {
         #none -> #err(#sizeOverflow(FfiDetailInfo(span:, detail: "bit-field offset overflow on " ++ ctx))),
         align_bits -> {
-          start_opt: int | #none = if !(cur.pack is #none) { cur.cur_bit } else if (cur.cur_bit mod align_bits
+          start_opt: int | #none = if cur.pack is not #none { cur.cur_bit } else if (cur.cur_bit
+            mod align_bits
             else #divByZero -> 0)
             + bit_w
             > unit_bits { align_up_checked(cur.cur_bit, align_bits) } else { cur.cur_bit };
@@ -199,7 +200,7 @@ local validate_struct_header(spec: FfiStructSpec, sname: Utf8String) -> [FfiViol
 local validate_field_bit_width(field: FfiFieldSpec, kind: CReprKind, ctx: Utf8String) -> #ok
   | #err(FfiViolation) = match field.bit_width {
   #none -> #ok,
-  bits -> if !(field.explicit_offset is #none) {
+  bits -> if field.explicit_offset is not #none {
     det = "`with bits(" ++ diag_int_dec(bits) ++ ")` on " ++ ctx ++ " cannot combine with `with at(...)`";
     #err(#invalidAttr(FfiDetailInfo(span: field.span, detail: det)))
   } else {

@@ -11,7 +11,7 @@ use zed_span::FileId;
 pub fn assert_type_valid(label: &str, src: &str) {
     let mut i = Interner::new();
     let (parsed, resolved, typed) =
-        check_module_source_with_config(FileId(0), src, &mut i, CheckConfig::default());
+        check_module_source_with_config(FileId(0), src, &mut i, CheckConfig::LEGACY_BLOCKS);
     assert!(parsed.errors.is_empty(), "{label}: {:?}", parsed.errors);
     assert!(resolved.errors.is_empty(), "{label}: {:?}", resolved.errors);
     let mut expected = check_unit_obligations(

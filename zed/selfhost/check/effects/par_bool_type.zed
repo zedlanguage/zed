@@ -97,7 +97,12 @@ finish_par_bool(
 ) -> FinishParBoolOut {
   start = if vals.len >= operands.len then vals.len - operands.len else 0;
   op_tys = vals.slice(start, vals.len);
-  base_vals = vals.slice(0, start);
+  base_vals = loop {
+    initial .s = vals;
+    while s.len > start;
+    (s1, _) = s.pop() else #empty -> ([], env.arena.never);
+    s' = s1;
+  }.s;
   (absorbing, identity) = match op {
     #and -> (env.arena.bool_false, env.arena.bool_true),
     #or -> (env.arena.bool_true, env.arena.bool_false),

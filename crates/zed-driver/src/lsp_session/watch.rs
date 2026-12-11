@@ -192,25 +192,40 @@ fn extract_watch_probe_lines(source: &str) -> Vec<(usize, String)> {
 fn strip_main_for_watch(source: &str) -> String {
     let mut out = String::with_capacity(source.len());
     let mut skip = false;
-    let mut depth = 0i32;
+    let mut brace_depth = 0i32;
+    let mut paren_depth = 0i32;
+    let mut block_comment = 0usize;
+    let mut saw_brace = false;
+    let mut has_eq_body = false;
     for line in source.lines() {
         let trimmed = line.trim_start();
         if trimmed.starts_with("//>") {
             continue;
         }
-        if !skip && trimmed.starts_with("main(") {
+        if !skip && block_comment == 0 && trimmed.starts_with("main(") {
             skip = true;
-            depth = 0;
+            brace_depth = 0;
+            paren_depth = 0;
+            saw_brace = false;
+            has_eq_body = false;
         }
         if skip {
-            for ch in line.chars() {
-                if ch == '{' {
-                    depth += 1;
-                } else if ch == '}' {
-                    depth -= 1;
-                }
-            }
-            if depth <= 0 && line.trim_end().ends_with(';') {
+            let last_code = scan_main_line(
+                line.as_bytes(),
+                &mut brace_depth,
+                &mut paren_depth,
+                &mut block_comment,
+                &mut saw_brace,
+                &mut has_eq_body,
+            );
+            let ended = block_comment == 0
+                && brace_depth <= 0
+                && if has_eq_body {
+                    last_code == Some(b';')
+                } else {
+                    saw_brace || last_code == Some(b';')
+                };
+            if ended {
                 skip = false;
             }
             continue;
@@ -219,6 +234,82 @@ fn strip_main_for_watch(source: &str) -> String {
         out.push('\n');
     }
     out
+}
+
+fn scan_main_line(
+    bytes: &[u8],
+    brace_depth: &mut i32,
+    paren_depth: &mut i32,
+    block_comment: &mut usize,
+    saw_brace: &mut bool,
+    has_eq_body: &mut bool,
+) -> Option<u8> {
+    let mut i = 0usize;
+    let mut last_code: Option<u8> = None;
+    while i < bytes.len() {
+        if *block_comment > 0 {
+            if bytes.get(i..i + 2) == Some(b"/*") {
+                *block_comment += 1;
+                i += 2;
+            } else if bytes.get(i..i + 2) == Some(b"*/") {
+                *block_comment -= 1;
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if bytes.get(i..i + 2) == Some(b"//") {
+            break;
+        }
+        if bytes.get(i..i + 2) == Some(b"/*") {
+            *block_comment += 1;
+            i += 2;
+            continue;
+        }
+        let b = bytes[i];
+        if b == b'"' {
+            last_code = Some(b'"');
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    i = (i + 2).min(bytes.len());
+                } else if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        match b {
+            b'(' => *paren_depth += 1,
+            b')' => *paren_depth -= 1,
+            b'{' => {
+                *saw_brace = true;
+                *brace_depth += 1;
+            }
+            b'}' => *brace_depth -= 1,
+            b'=' if *paren_depth == 0
+                && !*saw_brace
+                && bytes.get(i + 1) != Some(&b'=')
+                && bytes.get(i + 1) != Some(&b'>')
+                && !matches!(
+                    i.checked_sub(1).and_then(|p| bytes.get(p)),
+                    Some(b'=' | b'!' | b'<' | b'>')
+                ) =>
+            {
+                *has_eq_body = true;
+            }
+            _ => {}
+        }
+        if !b.is_ascii_whitespace() {
+            last_code = Some(b);
+        }
+        i += 1;
+    }
+    last_code
 }
 
 #[cfg(test)]

@@ -45,8 +45,8 @@ pick_record_disc_field(arena: TypeArena, group: [int], pos: int, get_ty: (int, i
       #record(rec) -> rec.fields,
       _ -> #none,
     };
-    if match rec_fields_opt { #none -> false, _ -> true } {
-      rfs: [RecordField] = match rec_fields_opt { #none -> [], xs -> xs };
+    if rec_fields_opt is not #none {
+      rfs: [RecordField] = rec_fields_opt;
       m' = loop j {
         initial .cm = m;
         while j < rfs.len;
@@ -119,8 +119,9 @@ local insert_wide_col(
   #struct -> match record_disc_tag(arena, ty, disc_field) {
     #none -> part with { rec_wide = part.rec_wide.push(idx) },
     tag -> {
-      cur: [int] = part.recs.get(tag) else #notFound -> [];
-      part with { recs = part.recs.set(tag, cur.push(idx)) }
+      m0 = part.recs;
+      p0 = part with { recs = Map() };
+      p0 with { recs = map_push_rec_tag(m0, tag, idx) }
     },
   },
   c -> match arena_get(arena, ty) {
@@ -129,20 +130,23 @@ local insert_wide_col(
       if !float_domain_may_nan(fd) {
         match float_domain_key_range(fd) {
           #none -> {
-            cur: [int] = part.by_carrier.get(100 + k) else #notFound -> [];
-            part with { by_carrier = part.by_carrier.set(100 + k, cur.push(idx)) }
+            m0 = part.by_carrier;
+            p0 = part with { by_carrier = Map() };
+            p0 with { by_carrier = map_push_int(m0, 100 + k, idx) }
           },
           kr -> part with { float_intervals = part.float_intervals.push((k, kr.lo, kr.hi, idx)) },
         }
       } else {
-        cur: [int] = part.by_carrier.get(100 + k) else #notFound -> [];
-        part with { by_carrier = part.by_carrier.set(100 + k, cur.push(idx)) }
+        m0 = part.by_carrier;
+        p0 = part with { by_carrier = Map() };
+        p0 with { by_carrier = map_push_int(m0, 100 + k, idx) }
       }
     },
     _ -> {
       ck = match c { #bool -> 1, #rat -> 3, #utf8String -> 8, #bytes -> 9, _ -> 50 };
-      cur: [int] = part.by_carrier.get(ck) else #notFound -> [];
-      part with { by_carrier = part.by_carrier.set(ck, cur.push(idx)) }
+      m0 = part.by_carrier;
+      p0 = part with { by_carrier = Map() };
+      p0 with { by_carrier = map_push_int(m0, ck, idx) }
     },
   },
 };
@@ -178,16 +182,19 @@ partition_col(
         p with { int_intervals = p.int_intervals.push((lo, hi, idx)) }
       },
       #pbAtom(s) -> {
-        cur: [int] = p.by_atom.get(s) else #notFound -> [];
-        p with { by_atom = p.by_atom.set(s, cur.push(idx)) }
+        m0 = p.by_atom;
+        p0 = p with { by_atom = Map() };
+        p0 with { by_atom = map_push_int(m0, s, idx) }
       },
       #pbAtomPayload(s) -> {
-        cur: [int] = p.by_atom_payload.get(s) else #notFound -> [];
-        p with { by_atom_payload = p.by_atom_payload.set(s, cur.push(idx)) }
+        m0 = p.by_atom_payload;
+        p0 = p with { by_atom_payload = Map() };
+        p0 with { by_atom_payload = map_push_int(m0, s, idx) }
       },
       #pbTupleArity(k) -> {
-        cur: [int] = p.by_tuple_arity.get(k) else #notFound -> [];
-        p with { by_tuple_arity = p.by_tuple_arity.set(k, cur.push(idx)) }
+        m0 = p.by_tuple_arity;
+        p0 = p with { by_tuple_arity = Map() };
+        p0 with { by_tuple_arity = map_push_int(m0, k, idx) }
       },
       #pbWide -> insert_wide_col(arena, p, idx, ty, disc_field),
     };
@@ -285,7 +292,7 @@ sweep_int_pairs(ivs: [(Bound, Bound, int)]) -> [(int, int)] {
     };
     active' = st.kept.push((hi, idx));
     if st.new_ps.len > 0 {
-      pairs' = pairs.concat(st.new_ps);
+      pairs' = push_part_pairs(pairs, st.new_ps);
     };
   }.pairs
 }
@@ -310,8 +317,31 @@ sweep_float_pairs(ivs: [(int, int, int, int)]) -> [(int, int)] {
       b3' = b3.push(ent);
     };
   };
-  sweep_int_pairs(by_k.b0)
-    .concat(sweep_int_pairs(by_k.b1))
-    .concat(sweep_int_pairs(by_k.b2))
-    .concat(sweep_int_pairs(by_k.b3))
+  p0 = sweep_int_pairs(by_k.b0);
+  p1 = push_part_pairs(p0, sweep_int_pairs(by_k.b1));
+  p2 = push_part_pairs(p1, sweep_int_pairs(by_k.b2));
+  push_part_pairs(p2, sweep_int_pairs(by_k.b3))
+}
+
+/// Appends all index pairs in [items] onto [dst] in-place (`RC=1`).
+local push_part_pairs(dst: [(int, int)], items: [(int, int)]) -> [(int, int)] = loop i {
+  initial .acc = dst;
+  while i < items.len;
+  acc' = match items[i] { #outOfBounds -> acc, p -> acc.push(p) };
+}.acc;
+
+/// Appends [v] to `m[k]` in-place (`RC=1`) via steal-and-restore.
+local map_push_int(m: Map(int, [int]), k: int, v: int) -> Map(int, [int]) {
+  ev: [int] = [];
+  cur: [int] = m.get(k) else #notFound -> ev;
+  m0 = m.set(k, ev);
+  m0.set(k, cur.push(v))
+}
+
+/// Appends [v] to record-tag bucket `m[k]` in-place (`RC=1`) via steal-and-restore.
+local map_push_rec_tag(m: Map((bool, int), [int]), k: (bool, int), v: int) -> Map((bool, int), [int]) {
+  ev: [int] = [];
+  cur: [int] = m.get(k) else #notFound -> ev;
+  m0 = m.set(k, ev);
+  m0.set(k, cur.push(v))
 }

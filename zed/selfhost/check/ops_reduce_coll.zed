@@ -102,36 +102,45 @@ widen_reduce_elem(arena: TypeArena, root: TypeId) -> ArenaId {
   st = loop {
     initial .cur = WidenState(ar: arena, work: [#wVisit(root)], vals: []);
     while cur.work.len > 0;
-    (w_rest, step) = cur.work.pop() else #empty -> (empty_ws, #wArray);
-    base = cur with { work = w_rest };
+    w0 = cur.work;
+    cur_w = cur with { work = [] };
+    (w_rest, step) = w0.pop() else #empty -> (empty_ws, #wArray);
+    base = cur_w with { work = w_rest };
     cur' = match step {
       #wUnion(n) -> {
-        start = if base.vals.len > n then base.vals.len - n else 0;
-        u = ty_union(base.ar, base.vals.slice(start, base.vals.len));
-        base with { ar = u.arena, vals = base.vals.slice(0, start).push(u.id) }
+        vs0 = base.vals;
+        b0 = base with { vals = [] };
+        (v_rest, args) = split_widen_vals(vs0, n);
+        u = ty_union(b0.ar, args);
+        b0 with { ar = u.arena, vals = v_rest.push(u.id) }
       },
       #wTuple(n) -> {
-        start = if base.vals.len > n then base.vals.len - n else 0;
-        t = arena_tuple(base.ar, base.vals.slice(start, base.vals.len));
-        base with { ar = t.arena, vals = base.vals.slice(0, start).push(t.id) }
+        vs0 = base.vals;
+        b0 = base with { vals = [] };
+        (v_rest, args) = split_widen_vals(vs0, n);
+        t = arena_tuple(b0.ar, args);
+        b0 with { ar = t.arena, vals = v_rest.push(t.id) }
       },
       #wArray -> {
-        (v_rest, elem) = base.vals.pop() else #empty -> (empty_tids, base.ar.any);
-        a = arena_array(base.ar, elem);
-        base with { ar = a.arena, vals = v_rest.push(a.id) }
+        vs0 = base.vals;
+        b0 = base with { vals = [] };
+        (v_rest, elem) = vs0.pop() else #empty -> (empty_tids, b0.ar.any);
+        a = arena_array(b0.ar, elem);
+        b0 with { ar = a.arena, vals = v_rest.push(a.id) }
       },
       #wRecord(names, is_open) -> {
-        start = if base.vals.len > names.len then base.vals.len - names.len else 0;
-        tys = base.vals.slice(start, base.vals.len);
+        vs0 = base.vals;
+        b0 = base with { vals = [] };
+        (v_rest, tys) = split_widen_vals(vs0, names.len);
         fs = loop i {
           initial .out: [RecordField] = [];
           while i < names.len;
           nm = names[i] else #outOfBounds -> 0;
-          ty = tys[i] else #outOfBounds -> base.ar.any;
+          ty = tys[i] else #outOfBounds -> b0.ar.any;
           out' = out.push(RecordField(name: nm, ty:));
         }.out;
-        r = if is_open then rec_open(base.ar, fs) else rec_closed(base.ar, fs);
-        base with { ar = r.arena, vals = base.vals.slice(0, start).push(r.id) }
+        r = if is_open then rec_open(b0.ar, fs) else rec_closed(b0.ar, fs);
+        b0 with { ar = r.arena, vals = v_rest.push(r.id) }
       },
       #wVisit(tid) -> widen_visit_step(base, tid),
     };
@@ -353,8 +362,10 @@ extract_reduce_coll(
   st = loop {
     initial .acc = init_acc;
     while acc.work.len > 0 && !acc.failed;
-    (w_rest, cur) = acc.work.pop() else #empty -> ([], acc.e.arena.never);
-    acc' = step_reduce_coll(acc with { work = w_rest }, ast, it, lhs_expr, cur, emit_diag, span);
+    w0 = acc.work;
+    acc0 = acc with { work = [] };
+    (w_rest, cur) = w0.pop() else #empty -> ([], acc0.e.arena.never);
+    acc' = step_reduce_coll(acc0 with { work = w_rest }, ast, it, lhs_expr, cur, emit_diag, span);
   }.acc;
   if st.failed { (st.e, #none) } else {
     u = if st.elems.len == 0 { ArenaId(arena: st.e.arena, id: st.e.arena.never) } else {
@@ -368,5 +379,40 @@ extract_reduce_coll(
         known_empty: st.saw_any && st.all_empty,
       ),
     )
+  }
+}
+
+/// Pops the top [count] type handles from [xs] in-place (`RC=1`), returning `(rest, popped_in_order)`.
+local split_widen_vals(xs: [TypeId], count: int) -> ([TypeId], [TypeId]) {
+  if count <= 0 { (xs, []) } else if count >= xs.len { ([], xs) } else {
+    popped = loop {
+      initial .s = xs;
+      initial .rev: [TypeId] = [];
+      while rev.len < count && s.len > 0;
+      match s.pop() {
+        #empty -> {
+          break;
+        },
+        (s1, v) -> {
+          s' = s1;
+          rev' = rev.push(v);
+        },
+      };
+    };
+    tail = loop {
+      initial .r = popped.rev;
+      initial .out: [TypeId] = [];
+      while r.len > 0;
+      match r.pop() {
+        #empty -> {
+          break;
+        },
+        (r1, v) -> {
+          r' = r1;
+          out' = out.push(v);
+        },
+      };
+    }.out;
+    (popped.s, tail)
   }
 }

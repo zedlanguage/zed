@@ -237,7 +237,17 @@ push_expr_children(expr: Expr, ast: AstArena, q: AstWorkQueues) -> AstWorkQueues
   #tuple(xs) -> q with { exprs = push_exprs_rev(q.exprs, xs) },
   #array(xs) -> q with { exprs = push_exprs_rev(q.exprs, xs) },
   #parBool(pb) -> q with { exprs = push_exprs_rev(q.exprs, pb.operands) },
-  #remap(r) -> q with { exprs = q.exprs.concat(remap_child_exprs_rev(r)) },
+  #remap(r) -> {
+    es0 = q.exprs;
+    q0 = q with { exprs = [] };
+    kids = remap_child_exprs_rev(r);
+    es1 = loop i {
+      initial .acc = es0;
+      while i < kids.len;
+      acc' = match kids[i] { #outOfBounds -> acc, e -> acc.push(e) };
+    }.acc;
+    q0 with { exprs = es1 }
+  },
   #hole -> q,
   other -> push_compound_expr_children(other, q),
 };

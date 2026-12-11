@@ -87,7 +87,7 @@ int_type_bounds(arena: TypeArena, root: TypeId) -> (Bound, Bound) | #none {
         ok' = false;
         stack' = srest;
       } else {
-        stack' = srest.concat(ms);
+        stack' = push_op_tids(srest, ms);
       },
       _ -> {
         ok' = false;
@@ -190,3 +190,10 @@ derive_scan_output_order(combiner: AssociativeCombiner, inputs: ScanOrderInputs)
     }
   }
 }
+
+/// Appends all type handles in [items] onto [dst] in-place (`RC=1`).
+local push_op_tids(dst: [TypeId], items: [TypeId]) -> [TypeId] = loop i {
+  initial .acc = dst;
+  while i < items.len;
+  acc' = match items[i] { #outOfBounds -> acc, v -> acc.push(v) };
+}.acc;

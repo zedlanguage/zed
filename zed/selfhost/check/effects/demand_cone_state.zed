@@ -94,7 +94,7 @@ rs_is_ancestor(st: RegionState, anc: SiteId, desc_s: SiteId) -> bool = if anc.ra
       res = loop {
         initial cur = desc_s;
         initial .out: bool | #none = #none;
-        while match out { #none -> true, _ -> false };
+        while out is #none;
         match st.sites[cur.raw] {
           #outOfBounds -> {
             out' = false;
@@ -208,7 +208,7 @@ rs_dk_slice(st: RegionState, span: DkSpan) -> [DistinctKeyHit] = if span.len <= 
 
 /// Equality helper for optional `SymId`.
 local opt_sym_eq(a: SymId | #none, b: SymId | #none) -> bool = match a {
-  #none -> match b { #none -> true, _ -> false },
+  #none -> b is #none,
   sa -> match b { #none -> false, sb -> sa.raw == sb.raw },
 };
 

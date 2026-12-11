@@ -312,7 +312,9 @@ impl LiveCodeTable {
         let artifact =
             compile_verified_artifact_with_mode(eval_cap.eval_cap(), src, Some(entry_name), mode)
                 .map_err(|e| map_eval_err(entry_name, e))?;
-        let required_caps = port_caps_from_names(artifact.used_ports());
+        let required_caps = port_caps_from_names(artifact.used_ports())?;
+        let (reads_external, writes_external) =
+            super::zir_extract::classify_module_port_effects(artifact.module());
         let spec = FnPatchSpec {
             name: artifact.entry_name().to_owned(),
             sig_hash: artifact.sig_hash(),
@@ -320,8 +322,8 @@ impl LiveCodeTable {
             verified_zir_digest: artifact.alpha_hash(),
             tier: CodeTier::NativeCodePage,
             required_caps,
-            reads_external: !artifact.used_ports().is_empty(),
-            writes_external: false,
+            reads_external,
+            writes_external,
             code_bytes: artifact.module().nodes.len() * 16 + 64,
             callees: Vec::new(),
         };
@@ -470,7 +472,7 @@ impl LiveCodeTable {
 
 pub(super) fn port_caps_from_names<'a>(
     ports: impl IntoIterator<Item = &'a String>,
-) -> zed_rt::PortCaps {
+) -> Result<zed_rt::PortCaps, LivePatchError> {
     let mut required_caps = zed_rt::PortCaps::deny_all();
     for port in ports {
         match port.as_str() {
@@ -479,8 +481,12 @@ pub(super) fn port_caps_from_names<'a>(
             "stderr" => required_caps.stderr = true,
             "clock" => required_caps.clock = true,
             "log" => required_caps.log = true,
-            _ => {}
+            other => {
+                return Err(LivePatchError::CapabilityDenied {
+                    reason: format!("unmapped port `{other}`"),
+                });
+            }
         }
     }
-    required_caps
+    Ok(required_caps)
 }

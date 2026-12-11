@@ -140,10 +140,10 @@ local eval_name(
 ) -> (PrecisionTable, EvalState) = match st.locals.get(sym.raw) {
   #notFound -> match resolved_expr_lookup(ctx.resolved, eid) {
     #resSingle(did) -> {
-      is_f = match expr_float_kind(ctx.ast, ctx.typed, eid, ctx.interner) { #none -> false, _ -> true }
+      is_f = expr_float_kind(ctx.ast, ctx.typed, eid, ctx.interner) is not #none
         || match typed_def_ty(ctx.typed, did) {
           #none -> false,
-          tid -> match type_float_kind(ctx.typed, tid) { #none -> false, _ -> true },
+          tid -> type_float_kind(ctx.typed, tid) is not #none,
         };
       lvl: PrecisionLevel = match table.def_precision.get(did.raw) {
         #notFound -> if is_f then #ieee else #exact,
@@ -160,7 +160,7 @@ local eval_name(
       }
     },
     _ -> {
-      is_f = match expr_float_kind(ctx.ast, ctx.typed, eid, ctx.interner) { #none -> false, _ -> true };
+      is_f = expr_float_kind(ctx.ast, ctx.typed, eid, ctx.interner) is not #none;
       record_expr_val(table, st, eid, val_info_exact(is_f))
     },
   },
@@ -258,6 +258,7 @@ local eval_expr_composite(
   _ -> record_expr_val(table, st, eid, val_info_exact(false)),
 };
 
+/// Schedules control-flow expression [expr] onto the iterative `inexact` evaluation state [st].
 ///
 /// ## Params
 /// - [dead]: Dead-branch table.

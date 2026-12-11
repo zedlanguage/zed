@@ -112,7 +112,7 @@ derive_required_int_bits(lo: Rat, hi: Rat, frac_bits: int, signed: bool) -> int 
   loop {
     initial m = start;
     initial .found: int | #none = #none;
-    while m <= max_bits && match found { #none -> true, _ -> false };
+    while m <= max_bits && found is #none;
     tot = m + frac_bits;
     if tot > 0 && tot <= max_bits {
       match fixed_spec_new(m, frac_bits, signed) {

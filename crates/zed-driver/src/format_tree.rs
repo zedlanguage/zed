@@ -150,7 +150,7 @@ pub fn format_source_verified_with_mode(
     }
 }
 
-/// Formats `source` using the non-configurable 100-column canonical Zed
+/// Formats `source` using the non-configurable 110-column canonical Zed
 /// formatter with lossless comment trivia preservation and fail-closed
 /// structural AST equality verification.
 pub fn format_source_verified(file_name: &str, source: &str) -> Result<FormatOutput, DriverError> {

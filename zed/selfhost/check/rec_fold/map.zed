@@ -196,7 +196,7 @@ local finish_rec_map(
         plan = RecMapPlan(
           target_def:,
           target_name:,
-          is_recursive: match target.scc_idx { #none -> false, _ -> true },
+          is_recursive: target.scc_idx is not #none,
           transforms: trs,
           output_type_args: out_args,
           result_ty: final_ret,

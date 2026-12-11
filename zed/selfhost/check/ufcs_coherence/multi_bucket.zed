@@ -68,7 +68,7 @@ local collect_col_pairs(arena: TypeArena, group: [int], pos: int, get_ty: (int, 
 )] {
   disc = pick_record_disc_field(arena, group, pos, get_ty);
   part = partition_col(arena, group, pos, get_ty, disc);
-  p0 = sweep_int_pairs(part.int_intervals).concat(sweep_float_pairs(part.float_intervals));
+  p0 = push_mb_pairs(sweep_int_pairs(part.int_intervals), sweep_float_pairs(part.float_intervals));
   empty_ints: [int] = [];
   ks1 = part.by_atom.keys();
   p1 = loop i {
@@ -155,7 +155,7 @@ collect_ordered_candidate_pairs(arena: TypeArena, sigs: [FnSig]) -> [(int, int)]
       if s.params.len > 0 then (s.params[0] else #outOfBounds -> dummy_param_sig()).ty else arena.any
     };
     p_nz = collect_col_pairs(arena, zero_arity.nz, 0, get_p0);
-    dedup_pairs(p_zero.concat(p_nz))
+    dedup_pairs(push_mb_pairs(p_zero, p_nz))
   }
 }
 
@@ -170,3 +170,10 @@ collect_aligned_candidate_pairs(
     collect_col_pairs(arena, indices, 0, get_ty)
   }
 }
+
+/// Appends all index pairs in [items] onto [dst] in-place (`RC=1`).
+local push_mb_pairs(dst: [(int, int)], items: [(int, int)]) -> [(int, int)] = loop i {
+  initial .acc = dst;
+  while i < items.len;
+  acc' = match items[i] { #outOfBounds -> acc, p -> acc.push(p) };
+}.acc;

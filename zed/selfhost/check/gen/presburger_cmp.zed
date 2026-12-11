@@ -64,7 +64,7 @@ closed_form_exact_const(cf: ClosedFormLen) -> int | #none {
         match item {
           #minForms(sub) -> {
             stack' = loop j {
-              initial .s = srest;
+              initial .s: [ClosedFormLen] = srest;
               while j < sub.len;
               s' = match sub[j] { #outOfBounds -> s, f -> s.push(f) };
             }.s;

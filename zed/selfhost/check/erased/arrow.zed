@@ -124,8 +124,9 @@ local add_arrow_rev_deps(
     #notFound -> m,
     tgt -> {
       k = match tgt { #alias(x) -> (0, x), #struct(x) -> (1, x) };
-      prev: [(int, int)] = m.get(k) else #notFound -> [];
-      m.set(k, prev.push(dependent))
+      ev: [(int, int)] = [];
+      prev: [(int, int)] = m.get(k) else #notFound -> ev;
+      m.set(k, ev).set(k, prev.push(dependent))
     },
   };
 }.m;

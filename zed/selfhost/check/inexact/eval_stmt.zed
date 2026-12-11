@@ -23,6 +23,13 @@ import syntax.ast.gen_keys.{BoundaryItem};
 
 import syntax.ast.ids.{DeclId, ExprId, StmtId};
 
+/// Appends all annotations in [items] onto [dst] in-place (`RC=1`).
+local push_es_annots(dst: [Annot], items: [Annot]) -> [Annot] = loop i {
+  initial .acc = dst;
+  while i < items.len;
+  acc' = match items[i] { #outOfBounds -> acc, a -> acc.push(a) };
+}.acc;
+
 /// Schedules a block-local declaration statement onto [stack].
 ///
 /// ## Params
@@ -41,7 +48,7 @@ local sched_decl_stmt(ctx: TransferCtx, stack: [FlowStep], raw_did: DeclId, fall
     while !done;
     match arena_decl(ctx.ast, did) {
       #annotated(a) -> {
-        annots' = annots.concat(a.annots);
+        annots' = push_es_annots(annots, a.annots);
         did' = a.decl;
       },
       _ -> {
@@ -52,7 +59,7 @@ local sched_decl_stmt(ctx: TransferCtx, stack: [FlowStep], raw_did: DeclId, fall
   span = match arena_decl_span(ctx.ast, unw.did) { #none -> fallback, s -> s };
   parsed_opt: ParsedPrecisionAnnot | #none = if unw.annots.len > 0 {
     p = precision_from_annots(ctx.ast, ctx.interner, unw.annots);
-    if match p.level { #none -> false, _ -> true } || p.invalid_bounds.len > 0 then p else #none
+    if p.level is not #none || p.invalid_bounds.len > 0 then p else #none
   } else { #none };
   match arena_decl(ctx.ast, unw.did) {
     #bind(b) -> sched_bind_with_annots(

@@ -139,7 +139,7 @@ push_constrained_diag(env: TypeEnv, it: StringInterner, doc: DiagDoc) -> TypeEnv
         ty -> interner_resolve_or_empty(it, sym) ++ ": " ++ format_type(env.arena, it, ty.raw),
       },
     };
-    has_add = match add { #none -> false, _ -> true };
+    has_add = add is not #none;
     if has_add {
       line = match add { #none -> "", s -> s };
       cur' = diag_with_active_constraint(cur, line);

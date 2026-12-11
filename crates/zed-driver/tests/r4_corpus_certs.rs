@@ -636,9 +636,8 @@ fn r4_rec_fuse_reuse_termination_combined_certs_and_adversarial_negatives() -> T
     // 3. `CombinedCert` via `run_r3_opt_differential_oracle` (`Grade::Proved`).
     let comb_src = r#"
 comb_opt(x: int) -> int = {
-    a = (x + 0) * 1;
-    b = (a - 0) + (x - x);
-    if true { b + 10 } else { 999 }
+    m = Map((1, x + 10)).where(v -> true);
+    m[1] else #notFound -> 0
 };
 
 main() -> int = comb_opt(32);

@@ -147,14 +147,15 @@ local build_plain_struct_graph(ast: AstArena, plain: [(SymId, [StructField], Spa
       #outOfBounds -> (deps, deg),
       row -> {
         ks = collect_struct_deps(ast, row[1], empty_a, idx_of).keys();
-        d1 = deg.set(idx, ks.len) else #outOfBounds -> deg;
+        d1 = if idx < deg.len then (deg.set(idx, ks.len) else #outOfBounds -> []) else deg;
         dp1 = loop j {
           initial .d = deps;
           while j < ks.len;
           dep = ks[j] else #outOfBounds -> -1;
           d' = if dep >= 0 && dep < d.len {
             cur_v = d[dep] else #outOfBounds -> empty_ints;
-            d.set(dep, cur_v.push(idx)) else #outOfBounds -> d
+            d0: [[int]] = d.set(dep, empty_ints) else #outOfBounds -> [];
+            d0.set(dep, cur_v.push(idx)) else #outOfBounds -> []
           } else { d };
         }.d;
         (dp1, d1)
@@ -207,7 +208,7 @@ populate_export_plain_structs(
         nx = nexts[j] else #outOfBounds -> -1;
         if nx >= 0 && nx < dg.len {
           nv = (dg[nx] else #outOfBounds -> 1) - 1;
-          dg' = dg.set(nx, if nv > 0 then nv else 0) else #outOfBounds -> dg;
+          dg' = dg.set(nx, if nv > 0 then nv else 0) else #outOfBounds -> [];
           qq' = if nv == 0 then qq.push(nx) else qq;
         };
       };

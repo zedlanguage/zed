@@ -411,10 +411,7 @@ local check_uniform_slot_err(first: SlotAssignError | #none, e: SlotAssignError)
   },
   #duplicateArg(_, la, _, _) -> match e {
     #duplicateArg(_, lb, _, _) -> {
-      eq = match la {
-        #none -> match lb { #none -> true, _ -> false },
-        sa -> match lb { #none -> false, sb -> sa.raw == sb.raw },
-      };
+      eq = match la { #none -> lb is #none, sa -> match lb { #none -> false, sb -> sa.raw == sb.raw } };
       (first, eq)
     },
     _ -> (first, false),

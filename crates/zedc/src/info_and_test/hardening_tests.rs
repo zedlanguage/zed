@@ -490,3 +490,271 @@ main(m) {
     let _ = fs::remove_dir_all(&dir);
     Ok(())
 }
+
+#[test]
+fn hardening_distrust_retains_upper_int_extremes_and_fault_all_checks_handlers()
+-> anyhow::Result<()> {
+    let dir = temp_dir("f4_hardening");
+
+    // 1. Finding 13: unbounded `int` must retain upper extremes (`999_999`, `1_000_000`) so
+    //    `--distrust` catches a predicate that only fails at the upper end of the range.
+    let samples = super::int_boundary_samples(&zed_domains::IntDomain::top());
+    assert!(samples.contains(&-1_000_000));
+    assert!(samples.contains(&-999_999));
+    assert!(samples.contains(&0));
+    assert!(samples.contains(&999_999));
+    assert!(samples.contains(&1_000_000));
+
+    let upper_bug = dir.join("upper_bug.zed");
+    fs::write(
+        &upper_bug,
+        "prop_under_cap(x: int) -> bool = x < 999_999;\nmain() -> int = if prop_under_cap(0) { 1 } else { 0 };\n",
+    )?;
+    let upper_res = run_hardening_probes(
+        &TestArgs {
+            file: upper_bug,
+            stack_limit: DEFAULT_STACK_LIMIT,
+            only: None,
+            skip: None,
+            replay_only: false,
+            mutate: false,
+            json: true,
+            dot_assign: true,
+        },
+        HardeningOptions {
+            distrust: true,
+            hostile: false,
+            fault_all: false,
+            fault_budget: 64,
+        },
+    );
+    assert!(
+        upper_res.is_err(),
+        "distrust must catch prop_under_cap failing at x >= 999_999"
+    );
+
+    // 2. Finding 14: `--fault-all` passes when every Div/Mod/ArrayGet/PortCall is handled
+    //    (specific atom, wildcard `_`, or statically proven infallible divisor), and FAILS
+    //    when unhandled, handled for the wrong atom, or inside an unhandled Lambda/PortCall.
+    let all_handled = dir.join("all_handled.zed");
+    fs::write(
+        &all_handled,
+        "\
+safe_div(a: int, b: int) -> int = a div b else #divByZero -> 0;
+safe_mod(a: int, b: int) -> int = a mod b else _ -> 0;
+safe_half(a: int) -> int = a div 2;
+safe_idx(xs: [int], i: int) -> int = xs[i] else #outOfBounds -> 0;
+safe_now() -> int = now() else _ -> 0;
+main() -> int = safe_div(10, 2) + safe_mod(10, 3) + safe_half(8) + safe_idx([1, 2], 0) + safe_now();
+",
+    )?;
+    let ok_fa = run_hardening_probes(
+        &TestArgs {
+            file: all_handled,
+            stack_limit: DEFAULT_STACK_LIMIT,
+            only: None,
+            skip: None,
+            replay_only: false,
+            mutate: false,
+            json: true,
+            dot_assign: true,
+        },
+        HardeningOptions {
+            distrust: false,
+            hostile: false,
+            fault_all: true,
+            fault_budget: 64,
+        },
+    )?;
+    assert!(ok_fa.contains("\"unhandled_sites\":0"), "{ok_fa}");
+
+    for (fname, src) in [
+        (
+            "unhandled_div.zed",
+            "raw_div(a: int, b: int) -> int | #divByZero = a div b;\nmain() -> int = raw_div(4, 2) else #divByZero -> 0;\n",
+        ),
+        (
+            "wrong_else_atom.zed",
+            "wrong_div(a: int, b: int) -> int | #divByZero = a div b else #outOfBounds -> 0;\nmain() -> int = wrong_div(4, 2) else #divByZero -> 0;\n",
+        ),
+        (
+            "unhandled_port.zed",
+            "raw_now() -> int | #intOverflow | #ioError | #permissionDenied | #timeout = now();\nmain() -> int = raw_now() else _ -> 0;\n",
+        ),
+        (
+            "unhandled_in_lambda.zed",
+            "apply_f(f: int -> int | #divByZero, x: int) -> int = f(x) else #divByZero -> 0;\nmain() -> int = apply_f((x: int) -> 10 div x, 2) else #divByZero -> 0;\n",
+        ),
+    ] {
+        let p = dir.join(fname);
+        fs::write(&p, src)?;
+        let err = run_hardening_probes(
+            &TestArgs {
+                file: p,
+                stack_limit: DEFAULT_STACK_LIMIT,
+                only: None,
+                skip: None,
+                replay_only: false,
+                mutate: false,
+                json: true,
+                dot_assign: true,
+            },
+            HardeningOptions {
+                distrust: false,
+                hostile: false,
+                fault_all: true,
+                fault_budget: 64,
+            },
+        )
+        .expect_err(&format!(
+            "{fname} must fail --fault-all with unhandled_sites > 0"
+        ));
+        let msg = err.to_string();
+        assert!(
+            msg.contains("\"unhandled_sites\":1"),
+            "{fname}: expected unhandled_sites:1 in {msg}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn hardening_faults_covers_theta_sibling_merge_and_zir_edge_types() -> anyhow::Result<()> {
+    use zed_zir::{
+        ConstVal, EdgeFact, ElseArm, ModuleBuilder, NodeKind, ParamSpec, PortOp, PrimOp,
+        RegionKind, ZirType,
+    };
+
+    let mut it = Interner::new();
+    let div_sym = it.intern("divByZero");
+    let io_sym = it.intern("ioError");
+    let sp = Span::synthetic();
+    let i_f = EdgeFact::typed(ZirType::Int);
+    let b_f = EdgeFact::typed(ZirType::Bool);
+
+    let mut b = ModuleBuilder::new();
+    let (r0, _) = b.create_region(RegionKind::Function, &[]).unwrap();
+    let f0 = b.add_function(it.intern("f0"), r0, true, sp).unwrap();
+    let (_, v_one) = b
+        .emit_const(r0, ConstVal::Int(1.into()), i_f.clone(), sp)
+        .unwrap();
+
+    // 1. Theta body containing a Div with `ZirType::Unknown` and `ZirType::Atom(None)`
+    //    and `ZirType::Atom(Some(divByZero))` and `ZirType::Union([Unknown])`.
+    let (tb, tp) = b
+        .create_region(
+            RegionKind::ThetaBody,
+            &[ParamSpec::typed(None, ZirType::Int)],
+        )
+        .unwrap();
+    let (_, v_f) = b.emit_const(tb, ConstVal::Bool(false), b_f, sp).unwrap();
+    let _ = b
+        .emit_prim(
+            tb,
+            PrimOp::Div,
+            &[tp[0], tp[0]],
+            EdgeFact::typed(ZirType::Unknown),
+            sp,
+        )
+        .unwrap();
+    let _ = b
+        .emit_prim(
+            tb,
+            PrimOp::Div,
+            &[tp[0], tp[0]],
+            EdgeFact::typed(ZirType::Atom(None)),
+            sp,
+        )
+        .unwrap();
+    let _ = b
+        .emit_prim(
+            tb,
+            PrimOp::Div,
+            &[tp[0], tp[0]],
+            EdgeFact::typed(ZirType::Atom(Some(div_sym))),
+            sp,
+        )
+        .unwrap();
+    let _ = b
+        .emit_prim(
+            tb,
+            PrimOp::Div,
+            &[tp[0], tp[0]],
+            EdgeFact::typed(ZirType::Union(vec![ZirType::Unknown])),
+            sp,
+        )
+        .unwrap();
+    // PortCall whose output type is `ZirType::Atom(Some(ioError))`.
+    let (_, v_ports) = b
+        .emit_port_call(
+            tb,
+            it.intern("clock"),
+            PortOp::Read,
+            &[tp[0]],
+            &[EdgeFact::typed(ZirType::Atom(Some(io_sym)))],
+            sp,
+        )
+        .unwrap();
+    let v_port = v_ports[0];
+    // Two sibling `ElseHandle`s referencing the same result value `v_port` to hit `.and_modify`.
+    let make_sib_else = |b: &mut ModuleBuilder, atom| {
+        let (eb, _) = b.create_region(RegionKind::ElseBody, &[]).unwrap();
+        b.set_region_results(eb, &[v_port]).unwrap();
+        let (eh, _) = b
+            .create_region(
+                RegionKind::ElseHandler,
+                &[ParamSpec::typed(None, ZirType::Unknown)],
+            )
+            .unwrap();
+        let (_, z) = b
+            .emit_const(eh, ConstVal::Int(0.into()), i_f.clone(), sp)
+            .unwrap();
+        b.set_region_results(eh, &[z]).unwrap();
+        b.emit_else_handle(
+            tb,
+            eb,
+            &[ElseArm { atom, handler: eh }],
+            None,
+            &[],
+            std::slice::from_ref(&i_f),
+            sp,
+        )
+        .unwrap();
+    };
+    make_sib_else(&mut b, div_sym);
+    make_sib_else(&mut b, io_sym);
+
+    // Div with 0 outputs + Div whose edge_fact will be popped (missing edge_fact).
+    let _ = b
+        .emit_node(tb, NodeKind::Prim(PrimOp::Div), &[], &[], sp)
+        .unwrap();
+    let _ = b
+        .emit_prim(tb, PrimOp::Div, &[tp[0], tp[0]], i_f.clone(), sp)
+        .unwrap();
+    b.set_region_results(tb, &[v_f, tp[0]]).unwrap();
+    let (_, v_th) = b
+        .emit_theta(r0, tb, &[v_one], std::slice::from_ref(&i_f), sp)
+        .unwrap();
+    b.set_region_results(r0, &[v_th[0]]).unwrap();
+    b.set_entry(f0);
+    let mut m = b.finish();
+    // Truncate the last two edge_facts (v_th[0] and the last Div output) so the final Div hits
+    // the missing-`edge_fact` conservative fallback.
+    m.edge_facts.pop();
+    m.edge_facts.pop();
+
+    let sites = super::super::hardening_faults::collect_fault_sites(&m, &it);
+    // 6 unhandled Div sites + 1 PortCall handled by the merged sibling ElseHandles.
+    assert_eq!(sites.len(), 7);
+    assert_eq!(sites.iter().filter(|s| s.handled).count(), 1);
+    assert_eq!(sites.iter().filter(|s| !s.handled).count(), 6);
+
+    // Un-interned `divByZero` hits `None => eff.catches_all`.
+    let empty_it = Interner::new();
+    let sites_empty = super::super::hardening_faults::collect_fault_sites(&m, &empty_it);
+    assert_eq!(sites_empty.len(), 7);
+    assert_eq!(sites_empty.iter().filter(|s| s.handled).count(), 1);
+    Ok(())
+}

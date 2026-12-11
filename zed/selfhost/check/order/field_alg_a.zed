@@ -282,29 +282,58 @@ canonicalize_key_expr(root: KeyExpr, coord_label: Utf8String, interner: StringIn
     initial .parts: [Utf8String] = [];
     initial .bad = false;
     while work.len > 0 && !bad;
-    step = work[work.len - 1] else #outOfBounds -> #wrapSuffix("");
-    rest = work.slice(0, work.len - 1);
+    (rest, step) = work.pop() else #empty -> ([], #wrapSuffix(""));
     match step {
-      #wrapPrefix(pref) -> if parts.len == 0 {
-        bad' = true;
-      } else {
-        top = parts[parts.len - 1] else #outOfBounds -> "";
-        parts' = parts.slice(0, parts.len - 1).push(pref ++ top);
-        work' = rest;
+      #wrapPrefix(pref) -> match parts.pop() {
+        #empty -> {
+          bad' = true;
+        },
+        (p_rest, top) -> {
+          parts' = p_rest.push(pref ++ top);
+          work' = rest;
+        },
       },
-      #wrapSuffix(suf) -> if parts.len == 0 {
-        bad' = true;
-      } else {
-        top = parts[parts.len - 1] else #outOfBounds -> "";
-        parts' = parts.slice(0, parts.len - 1).push(top ++ suf);
-        work' = rest;
+      #wrapSuffix(suf) -> match parts.pop() {
+        #empty -> {
+          bad' = true;
+        },
+        (p_rest, top) -> {
+          parts' = p_rest.push(top ++ suf);
+          work' = rest;
+        },
       },
       #joinTuple(n) -> if parts.len < n {
         bad' = true;
       } else {
-        start = parts.len - n;
-        elems = parts.slice(start, parts.len);
-        parts' = parts.slice(0, start).push("tuple:(" ++ s1_join_strs(elems, ",") ++ ")");
+        popped = loop {
+          initial .s = parts;
+          initial .rev: [Utf8String] = [];
+          while rev.len < n && s.len > 0;
+          match s.pop() {
+            #empty -> {
+              break;
+            },
+            (s1, p) -> {
+              s' = s1;
+              rev' = rev.push(p);
+            },
+          };
+        };
+        elems = loop {
+          initial .r = popped.rev;
+          initial .out: [Utf8String] = [];
+          while r.len > 0;
+          match r.pop() {
+            #empty -> {
+              break;
+            },
+            (r1, p) -> {
+              r' = r1;
+              out' = out.push(p);
+            },
+          };
+        }.out;
+        parts' = popped.s.push("tuple:(" ++ s1_join_strs(elems, ",") ++ ")");
         work' = rest;
       },
       #visit(expr) -> {

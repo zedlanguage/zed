@@ -63,10 +63,15 @@ record_def_var_taint(b: TaintBuilder, def_id: DefId, tv: TaintVal) -> TaintBuild
   joined = taint_val_join(prev, tv);
   if taint_val_eq(joined, prev) { b } else {
     readers: [int] = b.def_readers.get(def_id.raw) else #notFound -> [];
-    b with {
-      def_var_taint = b.def_var_taint.set(def_id.raw, joined),
-      dirty_nodes = b.dirty_nodes.concat(readers),
-    }
+    dn0 = b.dirty_nodes;
+    dvt0 = b.def_var_taint;
+    b0 = b with { def_var_taint = Map(), dirty_nodes = [] };
+    dn1 = loop i {
+      initial .acc = dn0;
+      while i < readers.len;
+      acc' = match readers[i] { #outOfBounds -> acc, r -> acc.push(r) };
+    }.acc;
+    b0 with { def_var_taint = dvt0.set(def_id.raw, joined), dirty_nodes = dn1 }
   }
 }
 
@@ -111,14 +116,17 @@ register_bind_aliases(b: TaintBuilder, did: DeclId, primary: DefId | #none, nid:
     is_pri = match primary { #none -> false, p -> p.raw == def_id.raw };
     if !is_pri {
       vbn = cur.value_bind_nodes.set(def_id.raw, nid);
-      bad = match primary {
-        #none -> cur.bind_alias_defs,
+      cur' = match primary {
+        #none -> cur with { value_bind_nodes = vbn },
         p -> {
-          prev: [DefId] = cur.bind_alias_defs.get(p.raw) else #notFound -> [];
-          cur.bind_alias_defs.set(p.raw, prev.push(def_id))
+          bad0 = cur.bind_alias_defs;
+          c0 = cur with { value_bind_nodes = vbn, bind_alias_defs = Map() };
+          ev: [DefId] = [];
+          prev: [DefId] = bad0.get(p.raw) else #notFound -> ev;
+          bad1 = bad0.set(p.raw, ev);
+          c0 with { bind_alias_defs = bad1.set(p.raw, prev.push(def_id)) }
         },
       };
-      cur' = cur with { value_bind_nodes = vbn, bind_alias_defs = bad };
     };
   }.cur
 }

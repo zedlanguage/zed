@@ -11,6 +11,7 @@ import check.theories.expr.{
   TheoryExpr,
   TheoryIf,
   TheoryUnOp,
+  split_theory_exprs_tail,
   theory_atom_lit,
   theory_binary,
   theory_bool_lit,
@@ -57,16 +58,15 @@ local map_bin_op(op: BinOp) -> TheoryBinOp | #none = match op {
   _ -> #none,
 };
 
-/// Pops one `TheoryExpr` from [out], returning `(rest, elem)`.
-local pop_te(out: [TheoryExpr]) -> ([TheoryExpr], TheoryExpr) = if out.len == 0 {
-  ([], theory_bool_lit(false))
-} else { (out.slice(0, out.len - 1), out[out.len - 1] else #outOfBounds -> theory_bool_lit(false)) };
+/// Pops one `TheoryExpr` from [out] in-place (`RC=1`), returning `(rest, elem)`.
+local pop_te(out: [TheoryExpr]) -> ([TheoryExpr], TheoryExpr) = out.pop()
+  else #empty -> ([], theory_bool_lit(false));
 
-/// Pops trailing [len] items from [out], returning `(prefix, popped)`.
-local pop_te_many(out: [TheoryExpr], len: int) -> ([TheoryExpr], [TheoryExpr]) {
-  start = max(0, out.len - len);
-  (out.slice(0, start), out.slice(start, out.len))
-}
+/// Pops trailing [len] items from [out] in-place (`RC=1`), returning `(prefix, popped)`.
+local pop_te_many(out: [TheoryExpr], len: int) -> ([TheoryExpr], [TheoryExpr]) = split_theory_exprs_tail(
+  out,
+  len,
+);
 
 /// Pushes a `#call` expression onto the AST lowering worklist, returning `#none` on unsupported callee/arg.
 local push_ast_call(ast: AstArena, callee: ExprId, args: [CallArg], stack: [AstLowerStep]) -> [AstLowerStep]
@@ -175,8 +175,7 @@ ast_expr_to_theory_expr(
     initial .out: [TheoryExpr] = [];
     initial .ok = true;
     while stack.len > 0 && ok;
-    step = stack[stack.len - 1] else #outOfBounds -> #ifExpr;
-    rest = stack.slice(0, stack.len - 1);
+    (rest, step) = stack.pop() else #empty -> ([], #ifExpr);
     match step {
       #visit(eid) -> match visit_ast_expr(ast, eid, zero_arity_ops, interner, rest, out) {
         #none -> {

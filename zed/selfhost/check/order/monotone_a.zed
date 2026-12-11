@@ -168,7 +168,7 @@ local iv_lo_le(a: Interval, b: Interval) -> bool = match (iv_lo(a), iv_lo(b)) {
   (la, lb) -> bound_cmp(la, lb) != #gt,
 };
 
-/// Sorts [pieces] in ascending order of lower domain endpoint via iterative merge sort.
+/// Sorts [pieces] in ascending order of lower domain endpoint via flat `$O(n \log n)$` (`RC=1`) merge sort.
 ///
 /// ## Params
 /// - [pieces]: Unsorted active pieces.
@@ -183,34 +183,32 @@ local sort_active_pieces(pieces: [ActivePiece]) -> [ActivePiece] = if pieces.len
     initial .cur = pieces;
     while width < n;
     nxt = loop {
-      initial lo = 0;
-      initial .acc: [ActivePiece] = [];
-      while lo < n;
-      mid = min(lo + width, n);
-      hi = min(lo + width * 2, n);
-      run = loop {
-        initial i = lo;
-        initial j = mid;
-        initial .out: [ActivePiece] = [];
-        while i < mid || j < hi;
-        take_l = if i < mid {
-          if j >= hi { true } else {
-            a = cur[i] else #outOfBounds -> sent;
-            b = cur[j] else #outOfBounds -> sent;
-            iv_lo_le(a.iv, b.iv)
-          }
-        } else { false };
-        if take_l {
-          out' = out.push(cur[i] else #outOfBounds -> sent);
-          i' = i + 1;
-        } else {
-          out' = out.push(cur[j] else #outOfBounds -> sent);
-          j' = j + 1;
-        };
-      }.out;
-      acc' = acc.concat(run);
-      lo' = hi;
-    }.acc;
+      initial start = 0;
+      initial i = 0;
+      initial j = min(width, n);
+      initial .out: [ActivePiece] = [];
+      while out.len < n;
+      mid = min(start + width, n);
+      end = min(start + width * 2, n);
+      take_j = if i >= mid { true } else if j >= end { false } else {
+        a = cur[i] else #outOfBounds -> sent;
+        b = cur[j] else #outOfBounds -> sent;
+        !iv_lo_le(a.iv, b.iv)
+      };
+      out' = out.push(
+        if take_j then (cur[j] else #outOfBounds -> sent) else (cur[i] else #outOfBounds -> sent),
+      );
+      ni = if take_j then i else i + 1;
+      nj = if take_j then j + 1 else j;
+      if ni >= mid && nj >= end {
+        start' = end;
+        i' = end;
+        j' = min(end + width, n);
+      } else {
+        i' = ni;
+        j' = nj;
+      };
+    }.out;
     cur' = nxt;
     width' = width * 2;
   }.cur
@@ -344,7 +342,7 @@ classify_piecewise_monotonicity(branches: [PieceBranch], domain: KeyDomain) -> M
                   bad' = true;
                 },
                 ihi -> {
-                  is_s = match iv_as_singleton(active_iv) { #none -> false, _ -> true };
+                  is_s = iv_as_singleton(active_iv) is not #none;
                   out' = out.push(
                     ActivePiece(iv: active_iv, slope: ab[0], img_lo: ilo, img_hi: ihi, is_singleton: is_s),
                   );

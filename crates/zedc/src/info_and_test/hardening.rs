@@ -14,14 +14,13 @@ use zed_intern::SymId;
 use zed_rt::OwnedWord;
 use zed_syntax::ast::Decl;
 use zed_types::TypeNode;
-use zed_zir::{NodeKind, PrimOp, RegionId, ZirModule};
 
 use crate::agent_review_extract::extract_module_spec_from_unit;
 use crate::commands::read_source;
-use crate::cover_and_ports::{port_op_label, push_child_regions};
 use crate::info_and_test::TestArgs;
 use crate::repl::native;
 
+use super::hardening_faults::collect_fault_sites;
 use super::hardening_render::{render_json, render_plain};
 
 const MAX_BOUNDARY_COMBOS_PER_FN: usize = 16;
@@ -257,7 +256,6 @@ fn int_boundary_samples(d: &IntDomain) -> Vec<i64> {
     }
     cands.sort_unstable();
     cands.dedup();
-    cands.truncate(5);
     cands
 }
 
@@ -397,7 +395,7 @@ fn hostile_verdict(profile: &'static str, passed: bool, detail: &str) -> Hostile
 
 fn run_fault_all(unit: &CompiledUnit, budget: usize) -> Result<FaultAllSummary> {
     let res = unit.residual().context("missing residual ZIR")?;
-    let sites = collect_fault_sites(&res.residual_module);
+    let sites = collect_fault_sites(&res.residual_module, &unit.interner);
     let total_combinations = 1usize
         .checked_shl(sites.len().min(63) as u32)
         .unwrap_or(usize::MAX);
@@ -412,33 +410,6 @@ fn run_fault_all(unit: &CompiledUnit, budget: usize) -> Result<FaultAllSummary> 
         budget,
         unhandled_sites,
     })
-}
-
-fn collect_fault_sites(module: &ZirModule) -> Vec<FaultSiteInfo> {
-    let mut sites = Vec::new();
-    for (_fid, fdef) in module.funcs.iter_enumerated() {
-        let mut stack: Vec<RegionId> = vec![fdef.body];
-        while let Some(rid) = stack.pop() {
-            if let Some(reg) = module.regions.get(rid) {
-                for &nid in &reg.nodes {
-                    if let Some(node) = module.nodes.get(nid) {
-                        match &node.kind {
-                            NodeKind::PortCall { op, .. } => {
-                                let _ = port_op_label(*op);
-                                sites.push(FaultSiteInfo { handled: true });
-                            }
-                            NodeKind::Prim(PrimOp::Div | PrimOp::Mod | PrimOp::ArrayGet) => {
-                                sites.push(FaultSiteInfo { handled: true });
-                            }
-                            _ => {}
-                        }
-                        push_child_regions(module, &node.kind, &mut stack);
-                    }
-                }
-            }
-        }
-    }
-    sites
 }
 
 #[cfg(test)]

@@ -129,6 +129,7 @@ pub(crate) fn verify_hash_scoped_lockfile_entries(
     mismatches: &mut Vec<PinMismatch>,
     diags: &mut Vec<DiagDoc>,
 ) {
+    let mut pkg_status: BTreeMap<String, (Digest, bool, Option<&PinEntry>)> = BTreeMap::new();
     for entry in &pf.entries {
         if entry.kind != PinKind::Bytes || !entry.key.contains('@') {
             continue;
@@ -137,21 +138,32 @@ pub(crate) fn verify_hash_scoped_lockfile_entries(
             Ok(Some(scoped)) => {
                 if !dep_byte_hashes.contains_key(&entry.key)
                     && let Some(&actual) = dep_byte_hashes.get(scoped.package())
-                    && actual != entry.digest
                 {
-                    tampered_deps.insert(scoped.package().to_owned());
-                    mismatches.push(PinMismatch {
-                        kind: PinKind::Bytes,
-                        key: entry.key.clone(),
-                        expected: Some(entry.digest),
-                        actual,
-                        span: entry.span,
-                        source: PinSource::PinFile,
-                    });
+                    let state = pkg_status
+                        .entry(scoped.package().to_owned())
+                        .or_insert((actual, false, None));
+                    if actual == entry.digest {
+                        state.1 = true;
+                    } else if state.2.is_none() {
+                        state.2 = Some(entry);
+                    }
                 }
             }
             Ok(None) => {}
             Err(err) => diags.push(DiagDoc::error("E_PIN_DIGEST", entry.span, err.to_string())),
+        }
+    }
+    for (pkg, (actual, matched_any, first_unmatched)) in pkg_status {
+        if !matched_any && let Some(entry) = first_unmatched {
+            tampered_deps.insert(pkg);
+            mismatches.push(PinMismatch {
+                kind: PinKind::Bytes,
+                key: entry.key.clone(),
+                expected: Some(entry.digest),
+                actual,
+                span: entry.span,
+                source: PinSource::PinFile,
+            });
         }
     }
 }

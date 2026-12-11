@@ -19,6 +19,7 @@ import check.tensor.lower_a.{
 import check.tensor.units.{check_contracted_level_units};
 
 import check.tensor.units_a.{
+  LevelUnitMap,
   TensorCarrier,
   TensorType,
   tensor_carrier_as_str,
@@ -406,7 +407,20 @@ check_tensor_matmul(
               #ok(lr) -> match unit_mul(env, lr, cu, span) {
                 #err(d) -> #err(d),
                 #ok(leaf_unit) -> {
-                  lu = lhs.level_units.slice(0, p).concat(rhs.level_units.slice(1, rhs.level_units.len));
+                  lu0 = loop {
+                    initial i = 0;
+                    initial .acc: [LevelUnitMap | #none] = [];
+                    while i < p && i < lhs.level_units.len;
+                    acc' = match lhs.level_units[i] { #outOfBounds -> acc, u -> acc.push(u) };
+                    i' = i + 1;
+                  }.acc;
+                  lu = loop {
+                    initial i = 1;
+                    initial .acc = lu0;
+                    while i < rhs.level_units.len;
+                    acc' = match rhs.level_units[i] { #outOfBounds -> acc, u -> acc.push(u) };
+                    i' = i + 1;
+                  }.acc;
                   #ok((u1, TensorType(carrier: lhs.carrier, shape:, leaf_unit:, level_units: lu)))
                 },
               },

@@ -238,7 +238,7 @@ local push_type_children(arena: TypeArena, tid: TypeId, mode: FfiExportMode, wor
       i' = i - 1;
     }.w
   } else { work },
-  #array(elem, len) -> if !(len is #none) || mode is #cLibraryArena then work.push((elem, false)) else work,
+  #array(elem, len) -> if len is not #none || mode is #cLibraryArena then work.push((elem, false)) else work,
   #set(elem) -> if mode is #cLibraryArena then work.push((elem, false)) else work,
   #morphism(_, perm, val, is_fin) -> if is_fin && mode is #cLibraryArena {
     work.push((val, false)).push((perm, false))

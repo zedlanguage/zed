@@ -150,7 +150,11 @@ finish_else_chain(env: TypeEnv, id: ExprId, non_atom: TypeId, remaining_atoms: T
   TypeEnv,
   TypeId,
 ) {
-  all = [non_atom, remaining_atoms].concat(arm_tys);
+  all = loop i {
+    initial .acc: [TypeId] = [non_atom, remaining_atoms];
+    while i < arm_tys.len;
+    acc' = match arm_tys[i] { #outOfBounds -> acc, t -> acc.push(t) };
+  }.acc;
   u = ty_union(env.arena, all);
   env1 = type_env_set_expr_type(env with { arena = u.arena }, id, u.id);
   (env1, u.id)

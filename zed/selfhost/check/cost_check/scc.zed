@@ -57,7 +57,7 @@ collect_callee_indices(ast: AstArena, body: ExprId, name_to_idx: Map(int, int)) 
         #name(s) -> s,
         _ -> #none,
       };
-      if !(cand is #none) {
+      if cand is not #none {
         tgt = name_to_idx.get(cand.raw);
         if !(tgt is #notFound) && !seen.contains(tgt) {
           seen' = seen.set(tgt, true);

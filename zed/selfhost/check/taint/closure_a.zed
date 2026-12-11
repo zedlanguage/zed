@@ -281,9 +281,11 @@ local build_scc_rev_list(comp: [NodeId], graph: DiGraph) -> [[int]] {
       s = succs[k] else #outOfBounds -> NodeId(raw: 0);
       acc' = match cpos.get(s.raw) {
         #notFound -> acc,
-        j -> if j < acc.len {
-          pj: [int] = acc[j] else #outOfBounds -> [];
-          acc.set(j, pj.push(i)) else #outOfBounds -> []
+        j -> if j >= 0 && j < acc.len {
+          ev: [int] = [];
+          pj: [int] = acc[j] else #outOfBounds -> ev;
+          acc0: [[int]] = acc.set(j, ev) else #outOfBounds -> [];
+          acc0.set(j, pj.push(i)) else #outOfBounds -> []
         } else { acc },
       };
     }.acc;
@@ -393,9 +395,11 @@ seed_closure_worklist(b: TaintBuilder, graph: DiGraph, nested: [int]) -> ([[int]
       initial .acc = r;
       while k < succs.len;
       s = (succs[k] else #outOfBounds -> NodeId(raw: 0)).raw;
-      if s >= 0 && s < n {
-        ps: [int] = acc[s] else #outOfBounds -> [];
-        acc' = acc.set(s, ps.push(u)) else #outOfBounds -> [];
+      if s >= 0 && s < n && s < acc.len {
+        ev: [int] = [];
+        ps: [int] = acc[s] else #outOfBounds -> ev;
+        acc0: [[int]] = acc.set(s, ev) else #outOfBounds -> [];
+        acc' = acc0.set(s, ps.push(u)) else #outOfBounds -> [];
       };
     }.acc;
   }.r;

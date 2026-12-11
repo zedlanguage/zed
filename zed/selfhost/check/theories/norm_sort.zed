@@ -33,7 +33,7 @@ local is_id_expr(expr: TheoryExpr, id_sym: SymId) -> bool = match expr {
   _ -> false,
 };
 
-/// Iterative merge sort of `(hash, TheoryExpr)` AC leaves (`O(n log n)`).
+/// Flat `$O(n \log n)$` (`RC=1`) merge sort of `(hash, TheoryExpr)` AC leaves.
 local sort_ac_leaves(leaves: [(int, TheoryExpr)]) -> [(int, TheoryExpr)] {
   n = leaves.len;
   if n <= 1 { leaves } else {
@@ -43,44 +43,32 @@ local sort_ac_leaves(leaves: [(int, TheoryExpr)]) -> [(int, TheoryExpr)] {
       initial width = 1;
       while width < n;
       next = loop {
-        initial lo = 0;
+        initial start = 0;
+        initial i = 0;
+        initial j = min(width, n);
         initial .out: [(int, TheoryExpr)] = [];
-        while lo < n;
-        mid = min(lo + width, n);
-        hi = min(lo + width * 2, n);
-        merged = loop {
-          initial .i = lo;
-          initial .j = mid;
-          initial .acc = out;
-          while i < mid && j < hi;
+        while out.len < n;
+        mid = min(start + width, n);
+        end = min(start + width * 2, n);
+        take_j = if i >= mid { true } else if j >= end { false } else {
           ei = arr[i] else #outOfBounds -> def_l;
           ej = arr[j] else #outOfBounds -> def_l;
           ho = cmp_int_ord(ei[0], ej[0]);
-          ord = if ho != 0 then ho else cmp_theory_expr_total(ei[1], ej[1]);
-          if ord <= 0 {
-            acc' = acc.push(ei);
-            i' = i + 1;
-          } else {
-            acc' = acc.push(ej);
-            j' = j + 1;
-          };
+          (if ho != 0 then ho else cmp_theory_expr_total(ei[1], ej[1])) > 0
         };
-        t1 = loop {
-          initial i = merged.i;
-          initial .acc = merged.acc;
-          while i < mid;
-          acc' = acc.push(arr[i] else #outOfBounds -> def_l);
-          i' = i + 1;
-        }.acc;
-        t2 = loop {
-          initial j = merged.j;
-          initial .acc = t1;
-          while j < hi;
-          acc' = acc.push(arr[j] else #outOfBounds -> def_l);
-          j' = j + 1;
-        }.acc;
-        out' = t2;
-        lo' = hi;
+        out' = out.push(
+          if take_j then (arr[j] else #outOfBounds -> def_l) else (arr[i] else #outOfBounds -> def_l),
+        );
+        ni = if take_j then i else i + 1;
+        nj = if take_j then j + 1 else j;
+        if ni >= mid && nj >= end {
+          start' = end;
+          i' = end;
+          j' = min(end + width, n);
+        } else {
+          i' = ni;
+          j' = nj;
+        };
       }.out;
       arr' = next;
       width' = width * 2;
@@ -135,10 +123,39 @@ local type NormStep = #enter(TheoryExpr)
   | #finishCall(SymId, int)
   | #finishLet(SymId);
 
-/// Splits off the last [len] normalization nodes.
+/// Splits off the last [len] normalization nodes in-place (`RC=1`).
 local split_norm_tail(vals: [NormNode], len: int) -> ([NormNode], [NormNode]) {
-  start = if vals.len >= len then vals.len - len else 0;
-  (vals.slice(0, start), vals.slice(start, vals.len))
+  if len <= 0 { (vals, []) } else if len >= vals.len { ([], vals) } else {
+    popped = loop {
+      initial .s = vals;
+      initial .rev: [NormNode] = [];
+      while rev.len < len && s.len > 0;
+      match s.pop() {
+        #empty -> {
+          break;
+        },
+        (s1, n) -> {
+          s' = s1;
+          rev' = rev.push(n);
+        },
+      };
+    };
+    out = loop {
+      initial .r = popped.rev;
+      initial .acc: [NormNode] = [];
+      while r.len > 0;
+      match r.pop() {
+        #empty -> {
+          break;
+        },
+        (r1, n) -> {
+          r' = r1;
+          acc' = acc.push(n);
+        },
+      };
+    }.acc;
+    (popped.s, out)
+  }
 }
 
 /// Finishes a call or tuple node during bottom-up normalization.

@@ -54,6 +54,13 @@ E_RESOURCE_MISSING_CLOSE = "E_RESOURCE_MISSING_CLOSE";
 /// Permanent diagnostic code: `@resource` `close` hook performs a non-idempotent external write.
 E_RESOURCE_NON_IDEMPOTENT_CLOSE = "E_RESOURCE_NON_IDEMPOTENT_CLOSE";
 
+/// Appends all annotations in [items] onto [dst] in-place (`RC=1`).
+local push_idemp_annots(dst: [Annot], items: [Annot]) -> [Annot] = loop i {
+  initial .acc = dst;
+  while i < items.len;
+  acc' = match items[i] { #outOfBounds -> acc, a -> acc.push(a) };
+}.acc;
+
 /// Peels leading `#annotated` wrappers from [id], returning `(annots, inner_id)`.
 local peel_annots(ast: AstArena, id: DeclId) -> ([Annot], DeclId) {
   st = loop {
@@ -63,7 +70,7 @@ local peel_annots(ast: AstArena, id: DeclId) -> ([Annot], DeclId) {
     while !done;
     match arena_decl(ast, cur) {
       #annotated(a) -> {
-        annots' = annots.concat(a.annots);
+        annots' = push_idemp_annots(annots, a.annots);
         cur' = a.decl;
       },
       _ -> {
@@ -77,7 +84,7 @@ local peel_annots(ast: AstArena, id: DeclId) -> ([Annot], DeclId) {
 /// Finds the first annotation in [annots] whose name equals [target], or `#none`.
 local find_annot_sym(annots: [Annot], target: SymId) -> Annot | #none = loop i {
   initial .found: Annot | #none = #none;
-  while i < annots.len && match found { #none -> true, _ -> false };
+  while i < annots.len && found is #none;
   a = annots[i]
     else #outOfBounds -> Annot(name: SymId(raw: -1), args: [], has_parens: false, span: span_synthetic());
   if a.name.raw == target.raw {
@@ -290,7 +297,7 @@ local expr_idempotency_summary(
 ) -> IdempotentWriteSummary = loop {
   initial cur = root;
   initial .out: IdempotentWriteSummary | #none = #none;
-  while match out { #none -> true, _ -> false };
+  while out is #none;
   if !et_expr_effects(effects, cur).writes_external {
     out' = idemp_summary_pure();
   } else {
@@ -444,10 +451,7 @@ check_unit_idempotent_contracts(
   retry_sym = interner_get(interner, "retry");
   hedge_sym = interner_get(interner, "hedge");
   res_sym = interner_get(interner, "resource");
-  none_present = match idemp_sym { #none -> true, _ -> false }
-    && match retry_sym { #none -> true, _ -> false }
-    && match hedge_sym { #none -> true, _ -> false }
-    && match res_sym { #none -> true, _ -> false };
+  none_present = idemp_sym is #none && retry_sym is #none && hedge_sym is #none && res_sym is #none;
   if none_present { env } else {
     e1 = match idemp_sym {
       #none -> env,
@@ -457,9 +461,7 @@ check_unit_idempotent_contracts(
       #none -> e1,
       r_s -> check_resource_decls(e1, effects, ast, top_decls, resolved, interner, r_s),
     };
-    any_expr_marker = match idemp_sym { #none -> false, _ -> true }
-      || match retry_sym { #none -> false, _ -> true }
-      || match hedge_sym { #none -> false, _ -> true };
+    any_expr_marker = idemp_sym is not #none || retry_sym is not #none || hedge_sym is not #none;
     if any_expr_marker {
       check_expr_idemp_and_resilience(e2, effects, ast, resolved, interner, idemp_sym, retry_sym, hedge_sym)
     } else { e2 }

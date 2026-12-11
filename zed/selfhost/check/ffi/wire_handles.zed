@@ -52,8 +52,8 @@ local extract_handle_type(
   initial stack: [AstTypeId] = [root];
   initial .hit: (SymId, AstTypeId) | #none = #none;
   while stack.len > 0 && hit is #none;
-  tid = stack[stack.len - 1] else #outOfBounds -> -1;
-  rest = stack.slice(0, stack.len - 1);
+  empty_ts: [AstTypeId] = [];
+  (rest, tid) = stack.pop() else #empty -> (empty_ts, -1);
   (st2, h2) = match arena_ty(ast, tid) {
     #or(arms) -> {
       s1 = loop {
@@ -95,11 +95,27 @@ local extract_handle_type(
   hit' = h2;
 }.hit;
 
+/// Appends all facets in [items] onto [dst] in-place (`RC=1`).
+local push_handle_facets(dst: [TypeFacet], items: [TypeFacet]) -> [TypeFacet] = loop i {
+  initial .acc = dst;
+  while i < items.len;
+  acc' = match items[i] { #outOfBounds -> acc, f -> acc.push(f) };
+}.acc;
+
+/// Appends all FFI violations in [items] onto [dst] in-place (`RC=1`).
+local push_ffi_viols(dst: [FfiViolation], items: [FfiViolation]) -> [FfiViolation] = loop i {
+  initial .acc = dst;
+  while i < items.len;
+  acc' = match items[i] { #outOfBounds -> acc, v -> acc.push(v) };
+}.acc;
+
 /// Collects type facets attached to [root] and [leaf].
 local collect_handle_facets(ast: AstArena, root: AstTypeId, leaf: AstTypeId) -> [TypeFacet] {
   empty: [TypeFacet] = [];
   f0: [TypeFacet] = match arena_type_facets(ast, root) { #none -> empty, fs -> fs };
-  if leaf == root { f0 } else { match arena_type_facets(ast, leaf) { #none -> f0, fs -> f0.concat(fs) } }
+  if leaf == root { f0 } else {
+    match arena_type_facets(ast, leaf) { #none -> f0, fs -> push_handle_facets(f0, fs) }
+  }
 }
 
 /// Parses `with mustConsume(by: [...], else: "...")` + optional `with onAbort(fn)` from [facets].
@@ -277,8 +293,9 @@ local scan_foreign_ret_handle(
     if mc is #none && rel is #none { table } else {
       dspan = opaque_spans.get(handle_name.raw) else #notFound -> fn_span;
       (t1, cidx) = ensure_contract(table, handle_name, dspan);
-      match t1.contracts[cidx] {
-        #outOfBounds -> t1,
+      { contracts, by_handle_name, acquirers, finalizers } = t1;
+      match contracts[cidx] {
+        #outOfBounds -> HandleContractTable(contracts:, by_handle_name:, acquirers:, finalizers:),
         c0 -> {
           c1 = FfiHandleContract(
             handle_name: c0.handle_name,
@@ -287,12 +304,14 @@ local scan_foreign_ret_handle(
             finalizers: c0.finalizers,
             decl_span: c0.decl_span,
           );
-          cs1 = t1.contracts.set(cidx, c1) else #outOfBounds -> t1.contracts;
+          cs1 = if cidx >= 0 && cidx < contracts.len {
+            contracts.set(cidx, c1) else #outOfBounds -> []
+          } else { contracts };
           HandleContractTable(
             contracts: cs1,
-            by_handle_name: t1.by_handle_name,
-            acquirers: t1.acquirers.set(fn_name.raw, cidx),
-            finalizers: t1.finalizers,
+            by_handle_name:,
+            acquirers: acquirers.set(fn_name.raw, cidx),
+            finalizers:,
           )
         },
       }
@@ -349,8 +368,9 @@ local scan_foreign_param_finalizer(
               has_lost_atom: has_lost,
               span: fn_span,
             );
-            match t1.contracts[cidx] {
-              #outOfBounds -> t1,
+            { contracts, by_handle_name, acquirers, finalizers } = t1;
+            match contracts[cidx] {
+              #outOfBounds -> HandleContractTable(contracts:, by_handle_name:, acquirers:, finalizers:),
               c0 -> {
                 c1 = FfiHandleContract(
                   handle_name: c0.handle_name,
@@ -359,13 +379,15 @@ local scan_foreign_param_finalizer(
                   finalizers: c0.finalizers.push(spec),
                   decl_span: c0.decl_span,
                 );
-                cs1 = t1.contracts.set(cidx, c1) else #outOfBounds -> t1.contracts;
+                cs1 = if cidx >= 0 && cidx < contracts.len {
+                  contracts.set(cidx, c1) else #outOfBounds -> []
+                } else { contracts };
                 fin_val: (int, SymId | #none) = (cidx, if has_cons then unless else #none);
                 HandleContractTable(
                   contracts: cs1,
-                  by_handle_name: t1.by_handle_name,
-                  acquirers: t1.acquirers,
-                  finalizers: t1.finalizers.set(fn_name.raw, fin_val),
+                  by_handle_name:,
+                  acquirers:,
+                  finalizers: finalizers.set(fn_name.raw, fin_val),
                 )
               },
             }
@@ -440,7 +462,7 @@ audit_unit_ffi_handles(ast: AstArena, top_decls: [DeclId], interner: StringInter
       while i < table.contracts.len;
       vs' = match table.contracts[i] {
         #outOfBounds -> vs,
-        c -> vs.concat(verify_ffi_handle_contract(c, interner)),
+        c -> push_ffi_viols(vs, verify_ffi_handle_contract(c, interner)),
       };
     }.vs;
     loop i {
@@ -458,7 +480,7 @@ audit_unit_ffi_handles(ast: AstArena, top_decls: [DeclId], interner: StringInter
         #none -> vs,
         eid -> {
           ops = build_expr_handle_flow(ast, eid, table);
-          if ops.len == 0 then vs else vs.concat(verify_handle_flow(table.contracts, ops, interner))
+          if ops.len == 0 then vs else push_ffi_viols(vs, verify_handle_flow(table.contracts, ops, interner))
         },
       };
     }.vs

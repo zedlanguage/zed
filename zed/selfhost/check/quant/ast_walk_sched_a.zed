@@ -438,3 +438,41 @@ sched_q_expr_composite(
   },
   other -> sched_q_expr_tail(dead, st, other),
 };
+
+/// Pops the top [count] carrier entries from [xs] in-place (`RC=1`), returning `(rest, popped_in_order)`.
+split_q_vals(xs: [QuantCarrierType | #none], count: int) -> (
+  [QuantCarrierType | #none],
+  [QuantCarrierType | #none],
+) {
+  if count <= 0 { (xs, []) } else if count >= xs.len { ([], xs) } else {
+    popped = loop {
+      initial .s = xs;
+      initial .rev: [QuantCarrierType | #none] = [];
+      while rev.len < count && s.len > 0;
+      match s.pop() {
+        #empty -> {
+          break;
+        },
+        (s1, v) -> {
+          s' = s1;
+          rev' = rev.push(v);
+        },
+      };
+    };
+    tail = loop {
+      initial .r = popped.rev;
+      initial .out: [QuantCarrierType | #none] = [];
+      while r.len > 0;
+      match r.pop() {
+        #empty -> {
+          break;
+        },
+        (r1, v) -> {
+          r' = r1;
+          out' = out.push(v);
+        },
+      };
+    }.out;
+    (popped.s, tail)
+  }
+}

@@ -39,6 +39,7 @@ import check.inexact.eval_stmt_a.{DeclItem, EvalState, FlowStep, pop_val, record
 import check.inexact.lattice.{PrecisionTable};
 
 import check.inexact.lattice_a.{
+  OriginId,
   PrecisionLevel,
   approx_bounds_unbounded,
   origin_arena_push_site,
@@ -95,7 +96,7 @@ local seed_params_into_locals(ctx: TransferCtx, item: DeclItem, table: Precision
       is_f_nm = rnm == "f64" || rnm == "f32" || rnm == "f16" || rnm == "bf16";
       is_f_ty = match param_tys[0] else #outOfBounds -> #none {
         #none -> false,
-        t -> match type_float_kind(ctx.typed, t) { #none -> false, _ -> true },
+        t -> type_float_kind(ctx.typed, t) is not #none,
       };
       if is_q {
         (origs, oid) = origin_arena_push_site(
@@ -196,8 +197,16 @@ local run_flow_step(
     record_expr_val(table, st with { vals = vs1 }, eid, val_info_exact(false))
   },
   #finishParBool(eid, cnt) -> {
-    start = if cnt >= st.vals.len then 0 else st.vals.len - cnt;
-    record_expr_val(table, st with { vals = st.vals.slice(0, start) }, eid, val_info_exact(false))
+    vs0 = st.vals;
+    st0 = st with { vals = [] };
+    start = if cnt >= vs0.len then 0 else vs0.len - cnt;
+    vs1 = loop {
+      initial .s = vs0;
+      while s.len > start;
+      (s1, _) = s.pop() else #empty -> ([], val_info_exact(false));
+      s' = s1;
+    }.s;
+    record_expr_val(table, st0 with { vals = vs1 }, eid, val_info_exact(false))
   },
   #finishPassThrough(eid) -> {
     (vs1, v) = pop_val(st.vals);
@@ -327,22 +336,27 @@ eval_decl_body(
     initial .t = t0;
     initial .s = st0;
     while s.stack.len > 0;
-    match s.stack.pop() {
+    stk0 = s.stack;
+    s0 = s with { stack = [] };
+    match stk0.pop() {
       #empty -> {
-        s' = s with { stack = [] };
+        s' = s0;
       },
       pair -> {
-        (t1, s1) = run_flow_step(ctx, dead, t, s with { stack = pair[0] }, pair[1]);
+        (t1, s1) = run_flow_step(ctx, dead, t, s0 with { stack = pair[0] }, pair[1]);
         t' = t1;
         s' = s1;
       },
     };
   };
   (_, tail_v) = pop_val(ran.s.vals);
-  (t1, res0) = match ran.s.return_stack.pop() {
-    #empty -> (ran.t, tail_v),
-    pair -> match pair[1] { #none -> (ran.t, tail_v), rv -> val_info_join(tail_v, rv, ran.t) },
-  };
+  (t1, res0) = if ran.s.return_stack.len > 0 {
+    match ran.s.return_stack[ran.s.return_stack.len - 1] {
+      #outOfBounds -> (ran.t, tail_v),
+      #none -> (ran.t, tail_v),
+      rv -> val_info_join(tail_v, rv, ran.t),
+    }
+  } else { (ran.t, tail_v) };
   (t2, res) = apply_decl_annots_and_ret_facets(ctx, item, t1, res0);
   prev_opt: PrecisionLevel | #none = t2.def_precision.get(item.def_id.raw) else #notFound -> #none;
   joined_lvl = match prev_opt { #none -> res.level, p -> precision_join(p, res.level) };
@@ -355,33 +369,50 @@ eval_decl_body(
   chg0 = match prev_opt { #none -> true, p -> !precision_eq(p, new_lvl) };
   t3 = t2 with { def_precision = t2.def_precision.set(item.def_id.raw, new_lvl) };
   if !item.is_fn { (t3, next_au, chg0) } else {
-    match t3.def_summaries.get(item.def_id.raw) {
-      #notFound -> (t3, next_au, chg0),
-      sum -> {
-        up = loop i {
-          initial .ps = sum.propagates_param;
-          initial .chg = chg0;
-          while i < ps.len;
-          bit = shl(1, min(58, i));
-          if bitAnd(res.param_mask, bit) != 0 && !(ps[i] else #outOfBounds -> true) {
-            ps' = s1_set_bool(ps, i, true);
-            chg' = true;
-          };
-        };
-        rf_chg = res.is_float && !sum.returns_float;
-        next_orig = match res.origin { #none -> sum.return_origin, o -> o };
-        next_sum = sum with {
-          propagates_param = up.ps,
-          returns_float = sum.returns_float || res.is_float,
-          return_level = new_lvl,
-          return_origin = next_orig,
-        };
-        (
-          t3 with { def_summaries = t3.def_summaries.set(item.def_id.raw, next_sum) },
-          next_au,
-          up.chg || rf_chg,
-        )
-      },
-    }
+    update_fn_decl_summary(
+      t3,
+      item.def_id.raw,
+      res.param_mask,
+      res.is_float,
+      res.origin,
+      new_lvl,
+      next_au,
+      chg0,
+    )
   }
 }
+
+/// Updates the function summary entry for [def_raw] in [t3] with newly observed return propagation info.
+local update_fn_decl_summary(
+  t3: PrecisionTable,
+  def_raw: int,
+  param_mask: int,
+  is_float: bool,
+  origin: OriginId | #none,
+  new_lvl: PrecisionLevel,
+  next_au: int,
+  chg0: bool,
+) -> (PrecisionTable, int, bool) = match t3.def_summaries.get(def_raw) {
+  #notFound -> (t3, next_au, chg0),
+  sum -> {
+    up = loop i {
+      initial .ps = sum.propagates_param;
+      initial .chg = chg0;
+      while i < ps.len;
+      bit = shl(1, min(58, i));
+      if bitAnd(param_mask, bit) != 0 && !(ps[i] else #outOfBounds -> true) {
+        ps' = s1_set_bool(ps, i, true);
+        chg' = true;
+      };
+    };
+    rf_chg = is_float && !sum.returns_float;
+    next_orig = match origin { #none -> sum.return_origin, o -> o };
+    next_sum = sum with {
+      propagates_param = up.ps,
+      returns_float = sum.returns_float || is_float,
+      return_level = new_lvl,
+      return_origin = next_orig,
+    };
+    (t3 with { def_summaries = t3.def_summaries.set(def_raw, next_sum) }, next_au, up.chg || rf_chg)
+  },
+};

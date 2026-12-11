@@ -184,7 +184,7 @@ expected_labeled_arg_types(
   has_lbl = loop i {
     initial .h = false;
     while i < args.len && !h;
-    h' = match args[i] { #outOfBounds -> false, a -> !(a.label is #none) };
+    h' = match args[i] { #outOfBounds -> false, a -> a.label is not #none };
   }.h;
   if !is_method && !has_lbl { #none } else {
     sig_def: DefId | #none = match lookup_expr_resolution(resolved.tables, call_id) {

@@ -275,18 +275,16 @@ local peek_foldl_init_type(env0: TypeEnv, ast: AstArena, interner: StringInterne
     initial work: [PeekFoldlStep] = [#visit(root)];
     initial .vals: [TypeId] = [];
     while work.len > 0;
-    step = work[work.len - 1] else #outOfBounds -> #packTuple(0);
-    rest = work.slice(0, work.len - 1);
+    (rest, step) = work.pop() else #empty -> ([], #packTuple(0));
     (e2, w2, v2) = match step {
       #visit(eid) -> peek_foldl_expr(env, ast, interner, eid, rest, vals),
       #packTuple(n) -> {
-        start = if vals.len > n then vals.len - n else 0;
-        rt = arena_tuple(env.arena, vals.slice(start, vals.len));
-        (env with { arena = rt.arena }, rest, vals.slice(0, start).push(rt.id))
+        (v_rest, elems) = split_fp_tids(vals, n);
+        rt = arena_tuple(env.arena, elems);
+        (env with { arena = rt.arena }, rest, v_rest.push(rt.id))
       },
       #packRecord(names) -> {
-        start = if vals.len > names.len then vals.len - names.len else 0;
-        fvals = vals.slice(start, vals.len);
+        (v_rest, fvals) = split_fp_tids(vals, names.len);
         rfs = loop i {
           initial .fs: [RecordField] = [];
           while i < names.len && i < fvals.len;
@@ -295,13 +293,13 @@ local peek_foldl_init_type(env0: TypeEnv, ast: AstArena, interner: StringInterne
           fs' = fs.push(RecordField(name: nm, ty: fv));
         }.fs;
         rr = arena_record(env.arena, rfs);
-        (env with { arena = rr.arena }, rest, vals.slice(0, start).push(rr.id))
+        (env with { arena = rr.arena }, rest, v_rest.push(rr.id))
       },
       #packArray(n) -> {
-        start = if vals.len > n then vals.len - n else 0;
-        u = ty_union(env.arena, vals.slice(start, vals.len));
+        (v_rest, elems) = split_fp_tids(vals, n);
+        u = ty_union(env.arena, elems);
         ra = arena_array(u.arena, u.id);
-        (env with { arena = ra.arena }, rest, vals.slice(0, start).push(ra.id))
+        (env with { arena = ra.arena }, rest, v_rest.push(ra.id))
       },
     };
     env' = e2;
@@ -351,3 +349,16 @@ expected_corpus_method_param_types(
     },
   },
 };
+
+/// Pops the trailing [count] type handles off [xs] in `O(count)` (`RC=1`), returning `(prefix, tail)`.
+local split_fp_tids(xs: [TypeId], count: int) -> ([TypeId], [TypeId]) {
+  start = if xs.len > count then xs.len - count else 0;
+  tail = xs.slice(start, xs.len);
+  rest = loop {
+    initial .s = xs;
+    while s.len > start;
+    (s1, _) = s.pop() else #empty -> ([], TypeId(raw: 0));
+    s' = s1;
+  }.s;
+  (rest, tail)
+}

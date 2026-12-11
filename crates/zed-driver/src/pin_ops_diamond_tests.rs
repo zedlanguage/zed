@@ -220,3 +220,37 @@ fn verify_hash_scoped_lockfile_entries_detects_tamper_and_invalid_qualifiers() {
     assert_eq!(diags.len(), 1);
     assert_eq!(diags[0].code, "E_PIN_DIGEST");
 }
+
+#[test]
+fn verify_hash_scoped_coexisting_diamond_entries_do_not_false_tamper() {
+    let d1 = digest_of("dep-a-v1");
+    let d2 = digest_of("dep-a-v2");
+    let d_bad = digest_of("dep-a-tampered");
+    let k1 = HashScopedPinKey::from_package_and_digest("dep.a", d1).expect("k1");
+    let k2 = HashScopedPinKey::from_package_and_digest("dep.a", d2).expect("k2");
+
+    let mut pf = PinFile::default();
+    pf.entries
+        .push(entry(PinKind::Bytes, &k1.canonical_key(), d1));
+    pf.entries
+        .push(entry(PinKind::Bytes, &k2.canonical_key(), d2));
+
+    // Positive control: actual unscoped package digest matches `dep.a@h1` (one of the coexisting
+    // versions) -> must NOT falsely report tamper because `dep.a@h2` has a different digest.
+    let mut dep_ok = BTreeMap::new();
+    dep_ok.insert("dep.a".to_owned(), d1);
+    let (mut tampered, mut mismatches, mut diags) = (BTreeSet::new(), Vec::new(), Vec::new());
+    verify_hash_scoped_lockfile_entries(&pf, &dep_ok, &mut tampered, &mut mismatches, &mut diags);
+    assert!(tampered.is_empty(), "unexpected false tamper: {tampered:?}");
+    assert!(mismatches.is_empty(), "unexpected mismatch: {mismatches:?}");
+    assert!(diags.is_empty());
+
+    // Negative control: actual digest matches NEITHER coexisting version -> reports tamper once.
+    let mut dep_bad = BTreeMap::new();
+    dep_bad.insert("dep.a".to_owned(), d_bad);
+    verify_hash_scoped_lockfile_entries(&pf, &dep_bad, &mut tampered, &mut mismatches, &mut diags);
+    assert!(tampered.contains("dep.a"));
+    assert_eq!(mismatches.len(), 1);
+    assert_eq!(mismatches[0].actual, d_bad);
+    assert!(diags.is_empty());
+}

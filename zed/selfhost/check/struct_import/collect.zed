@@ -61,18 +61,22 @@ scoped_struct_map_push(m: ScopedStructMap) -> ScopedStructMap = m with { marks =
 /// Pops the innermost lexical scope on [m], reverting its bindings in `O(edits)`.
 scoped_struct_map_pop(m: ScopedStructMap) -> (ScopedStructMap, bool) {
   if m.marks.len == 0 { (m, false) } else {
-    (m_rest, mark) = m.marks.pop() else #empty -> ([], 0);
-    changed = m.undo.len > mark;
+    ms0 = m.marks;
+    ov0 = m.overlay;
+    ud0 = m.undo;
+    m0 = m with { marks = [], overlay = Map(), undo = [] };
+    (m_rest, mark) = ms0.pop() else #empty -> ([], 0);
+    changed = ud0.len > mark;
     st = loop {
-      initial .ov = m.overlay;
-      initial .ud = m.undo;
+      initial .ov = ov0;
+      initial .ud = ud0;
       while ud.len > mark;
       (u_rest, _pair_7) = ud.pop() else #empty -> ([], (0, #none));
       (sym_raw, prev) = _pair_7;
       ud' = u_rest;
       ov' = match prev { #none -> ov.remove(sym_raw), d -> ov.set(sym_raw, d) };
     };
-    (m with { overlay = st.ov, undo = st.ud, marks = m_rest }, changed)
+    (m0 with { overlay = st.ov, undo = st.ud, marks = m_rest }, changed)
   }
 }
 
@@ -118,7 +122,7 @@ peel_annots(ast: AstArena, raw_id: DeclId) -> ([Annot], DeclId) {
     while !done;
     match arena_decl(ast, cur) {
       #annotated(a) -> {
-        annots' = annots.concat(a.annots);
+        annots' = push_si_annots(annots, a.annots);
         cur' = a.decl;
       },
       _ -> {
@@ -140,10 +144,7 @@ merge_flat_field(seen: Map(int, int), out: [FlattenedStructField], ff: Flattened
     e1 = if !ff.from_import {
       prev with { from_import = false, is_local = ff.is_local, ty = ff.ty, span = ff.span }
     } else { prev };
-    take_def = match ff.default_expr {
-      #none -> false,
-      _ -> !ff.from_import || match e1.default_expr { #none -> true, _ -> false },
-    };
+    take_def = match ff.default_expr { #none -> false, _ -> !ff.from_import || e1.default_expr is #none };
     e2 = if take_def {
       e1 with { default_expr = ff.default_expr, owner_decl = ff.owner_decl, owner_struct = ff.owner_struct }
     } else { e1 };
@@ -166,9 +167,8 @@ resolve_direct_imports(fields: [StructField], scope: ScopedStructMap) -> ([DeclI
           scoped_struct_map_get(scope, imp_path[0] else #outOfBounds -> SymId(raw: 0))
         } else { #none };
         slots' = slots.push(tgt);
-        if match tgt { #none -> false, _ -> true } {
-          d = match tgt { #none -> -1, x -> x };
-          direct' = direct.push(d);
+        if tgt is not #none {
+          direct' = direct.push(tgt);
         };
       },
       #typed(_) -> {
@@ -206,9 +206,8 @@ collect_field_type_structs(
             if path.len == 1 {
               sym = path[0] else #outOfBounds -> SymId(raw: 0);
               hit = scoped_struct_map_get(scope, sym);
-              if match hit { #none -> false, _ -> true } {
-                d = match hit { #none -> -1, x -> x };
-                cur_m' = cur_m.set((owner_decl, sym.raw), d);
+              if hit is not #none {
+                cur_m' = cur_m.set((owner_decl, sym.raw), hit);
               };
             };
           },
@@ -216,13 +215,13 @@ collect_field_type_structs(
             tstack' = t_rest.push(inner);
           },
           #tuple(ts) -> {
-            tstack' = t_rest.concat(ts);
+            tstack' = push_si_ints(t_rest, ts);
           },
           #or(ts) -> {
-            tstack' = t_rest.concat(ts);
+            tstack' = push_si_ints(t_rest, ts);
           },
           #and(ts) -> {
-            tstack' = t_rest.concat(ts);
+            tstack' = push_si_ints(t_rest, ts);
           },
           _ -> {
             tstack' = t_rest;
@@ -301,3 +300,17 @@ step_collect_expr(ast: AstArena, eid: ExprId, scope: ScopedStructMap, stack: [Co
   },
   _ -> (scope, stack),
 };
+
+/// Appends all annotations in [items] onto [dst] in-place (`RC=1`).
+local push_si_annots(dst: [Annot], items: [Annot]) -> [Annot] = loop i {
+  initial .acc = dst;
+  while i < items.len;
+  acc' = match items[i] { #outOfBounds -> acc, a -> acc.push(a) };
+}.acc;
+
+/// Appends all integers in [items] onto [dst] in-place (`RC=1`).
+local push_si_ints(dst: [int], items: [int]) -> [int] = loop i {
+  initial .acc = dst;
+  while i < items.len;
+  acc' = match items[i] { #outOfBounds -> acc, v -> acc.push(v) };
+}.acc;

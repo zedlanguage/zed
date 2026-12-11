@@ -127,7 +127,7 @@ local expand_arm_delete_span(source: Utf8String | #none, arm_span: Span) -> Span
       initial .done = false;
       while cur < src.byte_len && !done;
       b = src.byte_at(cur) else #outOfBounds -> 0;
-      if b == 32 || b == 9 || b == 10 || b == 13 {
+      if b is int[9, 10, 13, 32] {
         cur' = cur + 1;
       } else {
         done' = true;

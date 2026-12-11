@@ -114,7 +114,7 @@ local extract_mapper_aborts(
       tr -> {
         aex = loop k {
           initial .h: ExprId | #none = #none;
-          while k < cargs.len && match h { #none -> true, _ -> false };
+          while k < cargs.len && h is #none;
           h' = match cargs[k] {
             #outOfBounds -> #none,
             a -> match a.label { #none -> #none, l -> if l.raw == tr.param_name.raw then a.value else #none },

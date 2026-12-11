@@ -111,7 +111,7 @@ local unescape_basic_str(s: Utf8String) -> Utf8String = loop {
   b = s.byte_at(i) else #outOfBounds -> 0;
   if b == 92 && i + 1 < s.byte_len {
     b2 = s.byte_at(i + 1) else #outOfBounds -> 0;
-    if b2 == 34 || b2 == 92 {
+    if b2 is int[34, 92] {
       out' = out ++ s.slice(i + 1, i + 2);
       i' = i + 2;
     } else {

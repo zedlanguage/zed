@@ -354,7 +354,11 @@ collect_edit_out_vals(
   summary: EditSummary,
   span: Span,
 ) -> (TypeEnv, [TypeId]) {
-  out0 = [base_val].concat(summary.inserted_vals);
+  out0 = loop i {
+    initial .acc = [base_val];
+    while i < summary.inserted_vals.len;
+    acc' = match summary.inserted_vals[i] { #outOfBounds -> acc, v -> acc.push(v) };
+  }.acc;
   st = loop i {
     initial .env = env0;
     initial .out = out0;

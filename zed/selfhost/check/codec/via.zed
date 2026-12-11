@@ -312,7 +312,13 @@ local collect_exposed_error_atoms(codec: CodecSpec, arena: TypeArena, it0: Strin
     while i < from_spec.len;
     acc' = acc.push((from_spec[i] else #outOfBounds -> SymId(raw: 0)).raw);
   }.acc;
-  all_raw = s5a_sort_dedup_ints(raw_spec.concat(atom_tags(arena, codec.error_ty)));
+  extra_tags = atom_tags(arena, codec.error_ty);
+  raw_all = loop i {
+    initial .acc = raw_spec;
+    while i < extra_tags.len;
+    acc' = match extra_tags[i] { #outOfBounds -> acc, v -> acc.push(v) };
+  }.acc;
+  all_raw = s5a_sort_dedup_ints(raw_all);
   syms = loop i {
     initial .acc: [SymId] = [];
     while i < all_raw.len;

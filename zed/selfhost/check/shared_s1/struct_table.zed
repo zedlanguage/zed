@@ -125,8 +125,8 @@ unit_struct_index_expand(tbl: UnitStructIndex, root_decl: DeclId) -> [FlattenedS
     initial active: Set(int) = Set();
     initial .memo: Map(int, [FlattenedStructField]) = Map();
     while work.len > 0;
-    top = work[work.len - 1] else #outOfBounds -> (0, true);
-    w_rest = work.slice(0, work.len - 1);
+    empty_wk: [(DeclId, bool)] = [];
+    (w_rest, top) = work.pop() else #empty -> (empty_wk, (0, true));
     did = top[0];
     ready = top[1];
     if memo.contains(did) {

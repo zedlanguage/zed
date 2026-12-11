@@ -60,7 +60,7 @@ push_target_is_keypath(gb: GraphBuild, target: PushTarget) -> bool = if is_built
   target,
   gb.interner,
 ) { true } else {
-  no_port = match target.port { #none -> true, _ -> false };
+  no_port = target.port is #none;
   if target.path.len == 1 && no_port {
     sym = target.path[0] else #outOfBounds -> SymId(raw: -1);
     match gb.port_commutes_by_name.get(sym.raw) { #all -> true, #keypath -> true, _ -> false }

@@ -73,8 +73,7 @@ bind_match_closure_envs(b: TaintBuilder, pat: PatId, src: ExprId, cenv: ClosureE
         initial .cm = cenv;
         initial stack: [(PatId, [SymId])] = [(pat, [])];
         while stack.len > 0;
-        top = stack[stack.len - 1] else #outOfBounds -> (0, []);
-        rest = stack.slice(0, stack.len - 1);
+        (rest, top) = stack.pop() else #empty -> ([], (0, []));
         pid = top[0];
         path = top[1];
         sp = arena_pat_span(b.ast, pid);
@@ -173,7 +172,7 @@ is_indirect_call_site(b: TaintBuilder, call_eid: ExprId, callee: ExprId) -> bool
   if direct_sel { false } else {
     is_name = match arena_expr(b.ast, callee) { #name(_) -> true, _ -> false };
     if !is_name {
-      no_orders = match b.indirect_arg_orders { #none -> true, _ -> false };
+      no_orders = b.indirect_arg_orders is #none;
       is_lam = match arena_expr(b.ast, callee) { #lambda(_) -> true, _ -> false };
       !(no_orders && is_lam)
     } else {

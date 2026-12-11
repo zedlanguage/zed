@@ -170,7 +170,7 @@ local constrain_point_arg(
   interner: StringInterner,
   span: Span,
 ) -> #ok(CallInstState) | #err(DiagDoc) {
-  no_fk = match fixed_kind { #none -> true, _ -> false };
+  no_fk = fixed_kind is #none;
   allowed_var: UnitVarId | #none = match single_var {
     #none -> #none,
     v -> if no_fk && !scheme.product_vars.contains(v.raw) then v else #none,

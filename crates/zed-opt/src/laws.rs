@@ -10,6 +10,7 @@
 
 pub(crate) mod clone;
 pub(crate) mod compact;
+mod compact_ddg;
 mod compact_plans;
 mod group_a1;
 mod group_a2;

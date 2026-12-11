@@ -71,7 +71,7 @@ merge_reachable_deltas(env: TypeEnv, reachable: [Map(int, TypeId)]) -> TypeEnv {
         while i < keys.len;
         k = keys[i] else #outOfBounds -> 0;
         ty_opt = first.get(k) else #notFound -> #none;
-        has_ty = match ty_opt { #none -> false, _ -> true };
+        has_ty = ty_opt is not #none;
         if has_ty {
           ty = match ty_opt { #none -> e.arena.never, t -> t };
           e' = apply_narrowed_type(e, DefId(raw: k), ty);
@@ -118,7 +118,7 @@ narrow_disj_branches(
       while i < env.narrowed_stack.len;
       def = env.narrowed_stack[i] else #outOfBounds -> DefId(raw: 0);
       ty_opt = env.narrowed.get(def.raw) else #notFound -> #none;
-      has_t = match ty_opt { #none -> false, _ -> true };
+      has_t = ty_opt is not #none;
       if has_t {
         ty = match ty_opt { #none -> env.arena.never, t -> t };
         out' = out.push((def.raw, ty));
@@ -144,7 +144,7 @@ narrow_disj_branches(
           while k < e1.narrowed_stack.len;
           def = e1.narrowed_stack[k] else #outOfBounds -> DefId(raw: 0);
           ty_opt = e1.narrowed.get(def.raw) else #notFound -> #none;
-          has_t = match ty_opt { #none -> false, _ -> true };
+          has_t = ty_opt is not #none;
           if has_t {
             ty = match ty_opt { #none -> e1.arena.never, t -> t };
             dm' = dm.set(def.raw, ty);
@@ -217,23 +217,32 @@ try_narrow_const_cmp(
   }
 }
 
+/// Appends all type handles in [items] onto [dst] in-place (`RC=1`).
+local push_nu_tids(dst: [TypeId], items: [TypeId]) -> [TypeId] = loop i {
+  initial .acc = dst;
+  while i < items.len;
+  acc' = match items[i] { #outOfBounds -> acc, v -> acc.push(v) };
+}.acc;
+
 /// Returns `true` when [root] contains any payload-carrying `#atomPayload` variant.
-local type_has_atom_payload(arena: TypeArena, root: TypeId) -> bool = loop {
-  initial stack: [TypeId] = [root];
-  initial .hit = false;
-  while stack.len > 0 && !hit;
-  id = stack[stack.len - 1] else #outOfBounds -> arena.never;
-  rest = stack.slice(0, stack.len - 1);
-  (st2, h2) = match arena_get(arena, id) {
-    #atomPayload(_, _) -> (rest, true),
-    #union(xs) -> (rest.concat(xs), false),
-    #inter(xs) -> (rest.concat(xs), false),
-    #diff(lhs, _) -> (rest.push(lhs), false),
-    _ -> (rest, false),
-  };
-  stack' = st2;
-  hit' = h2;
-}.hit;
+local type_has_atom_payload(arena: TypeArena, root: TypeId) -> bool {
+  empty_tids: [TypeId] = [];
+  loop {
+    initial stack: [TypeId] = [root];
+    initial .hit = false;
+    while stack.len > 0 && !hit;
+    (rest, id) = stack.pop() else #empty -> (empty_tids, arena.never);
+    (st2, h2) = match arena_get(arena, id) {
+      #atomPayload(_, _) -> (rest, true),
+      #union(xs) -> (push_nu_tids(rest, xs), false),
+      #inter(xs) -> (push_nu_tids(rest, xs), false),
+      #diff(lhs, _) -> (rest.push(lhs), false),
+      _ -> (rest, false),
+    };
+    stack' = st2;
+    hit' = h2;
+  }.hit
+}
 
 /// Extracts `(elem_atoms, expected_fail_tag)` when [base] is a collection lookup (`arr[i]`, `m.get(k)`,
 /// `xs.first`/`xs.last`) whose stored element type itself carries tagged-union atoms.
@@ -274,18 +283,18 @@ local lookup_stored_elem_atoms(env: TypeEnv, ast: AstArena, interner: StringInte
     ri -> match env.expr_types.get(ri[0]) {
       #notFound -> (env, #none),
       recv_ty -> {
+        empty_tids: [TypeId] = [];
         scan = loop {
           initial stack: [TypeId] = [recv_ty];
           initial .elems: [TypeId] = [];
           initial .saw_arr = false;
           while stack.len > 0;
-          tid = stack[stack.len - 1] else #outOfBounds -> env.arena.never;
-          rest = stack.slice(0, stack.len - 1);
+          (rest, tid) = stack.pop() else #empty -> (empty_tids, env.arena.never);
           (s2, e2, sa2) = match arena_get(env.arena, tid) {
             #array(el, _) -> (rest, elems.push(el), true),
             #morphism(_, _, val, _) -> (rest, elems.push(val), saw_arr),
             #set(el) -> (rest, elems.push(el), saw_arr),
-            #union(xs) -> (rest.concat(xs), elems, saw_arr),
+            #union(xs) -> (push_nu_tids(rest, xs), elems, saw_arr),
             #diff(lhs, _) -> (rest.push(lhs), elems, saw_arr),
             _ -> (rest, elems, saw_arr),
           };

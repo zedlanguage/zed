@@ -61,8 +61,8 @@ ad_push_expr_children(ast: AstArena, eid: ExprId, stk: [ExprId]) -> [ExprId] = m
   #none -> stk,
   #unary(u) -> stk.push(u.operand),
   #binary(b) -> stk.push(b.lhs).push(b.rhs),
-  #call(c) -> ad_collect_call_args(c.args).concat(stk.push(c.callee)),
-  #methodCall(mc) -> ad_collect_call_args(mc.args).concat(stk.push(mc.receiver)),
+  #call(c) -> push_kink_exprs(stk.push(c.callee), ad_collect_call_args(c.args)),
+  #methodCall(mc) -> push_kink_exprs(stk.push(mc.receiver), ad_collect_call_args(mc.args)),
   #lambda(l) -> stk.push(l.body),
   #if(ie) -> match ie.else_branch {
     #none -> stk.push(ie.cond).push(ie.then_branch),
@@ -83,8 +83,8 @@ ad_push_expr_children(ast: AstArena, eid: ExprId, stk: [ExprId]) -> [ExprId] = m
     }.acc
   },
   #annotated(an) -> stk.push(an.expr),
-  #tuple(xs) -> stk.concat(xs),
-  #array(xs) -> stk.concat(xs),
+  #tuple(xs) -> push_kink_exprs(stk, xs),
+  #array(xs) -> push_kink_exprs(stk, xs),
   _ -> stk,
 };
 
@@ -242,3 +242,10 @@ local is_cmp_bin_op(op: BinOp) -> bool = match op {
   #ge -> true,
   _ -> false,
 };
+
+/// Appends all expression handles in [items] onto [dst] in-place (`RC=1`).
+local push_kink_exprs(dst: [ExprId], items: [ExprId]) -> [ExprId] = loop i {
+  initial .acc = dst;
+  while i < items.len;
+  acc' = match items[i] { #outOfBounds -> acc, e -> acc.push(e) };
+}.acc;

@@ -213,7 +213,7 @@ local is_identity_lambda(inputs: CheckInputs, expr_id: ExprId) -> bool = match a
 /// Looks up the instantiated concrete input type for parameter [pname] in [target].
 local lookup_concrete_arg(target: ReceiverTarget, pname: SymId, fallback: TypeId) -> TypeId | #none = loop k {
   initial .hit: TypeId | #none = #none;
-  while k < target.concrete_args.len && match hit { #none -> true, _ -> false };
+  while k < target.concrete_args.len && hit is #none;
   (cn, ct) = target.concrete_args[k] else #outOfBounds -> (SymId(raw: -1), fallback);
   if cn.raw == pname.raw {
     hit' = ct;

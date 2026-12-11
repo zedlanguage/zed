@@ -199,7 +199,7 @@ local apply_pflow_closure_envs(
       (c2, a2) = match slot.carried_env {
         #none -> (cm, ar),
         sce -> {
-          (ax, proj) = arena_project(ar, sce, slot.src_path.concat(rf.src_path));
+          (ax, proj) = arena_project(ar, sce, push_cer_syms(slot.src_path, rf.src_path));
           (ay, filt) = arena_filter_excluded(ax, proj, rf.excluded_paths);
           cenv_attach_expr_field(cm, ay, call_eid, rf.dst_path, filt)
         },
@@ -399,3 +399,10 @@ collect_struct_default_closure_env(
     },
   }
 }
+
+/// Appends all symbols in [items] onto [dst] in-place (`RC=1`).
+local push_cer_syms(dst: [SymId], items: [SymId]) -> [SymId] = loop i {
+  initial .acc = dst;
+  while i < items.len;
+  acc' = match items[i] { #outOfBounds -> acc, s -> acc.push(s) };
+}.acc;

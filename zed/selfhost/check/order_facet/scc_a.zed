@@ -109,15 +109,28 @@ local port_scope_bind(sc: PortScopeState, sym: SymId, is_nb: bool) -> PortScopeS
 ///
 /// ## Returns
 /// Rolled-back [PortScopeState].
-port_scope_rollback(sc: PortScopeState, mark: int) -> PortScopeState = loop {
-  initial .cur = sc;
-  while cur.undo.len > mark;
-  top = cur.undo[cur.undo.len - 1] else #outOfBounds -> (0, false, false);
-  rest = cur.undo.slice(0, cur.undo.len - 1);
-  nb1 = if top[1] then cur.local_nb.insert(top[0]) else cur.local_nb.remove(top[0]);
-  sh1 = if top[2] then cur.local_shadowed.insert(top[0]) else cur.local_shadowed.remove(top[0]);
-  cur' = PortScopeState(local_nb: nb1, local_shadowed: sh1, undo: rest);
-}.cur;
+port_scope_rollback(sc: PortScopeState, mark: int) -> PortScopeState {
+  undo0 = sc.undo;
+  nb0 = sc.local_nb;
+  sh0 = sc.local_shadowed;
+  res = loop {
+    initial .u = undo0;
+    initial .nb = nb0;
+    initial .sh = sh0;
+    while u.len > mark;
+    match u.pop() {
+      #empty -> {
+        break;
+      },
+      (u1, top) -> {
+        u' = u1;
+        nb' = if top[1] then nb.insert(top[0]) else nb.remove(top[0]);
+        sh' = if top[2] then sh.insert(top[0]) else sh.remove(top[0]);
+      },
+    };
+  };
+  PortScopeState(local_nb: res.nb, local_shadowed: res.sh, undo: res.u)
+}
 
 /// Updates [scope] after scanning a local binding statement [sid].
 ///
@@ -181,7 +194,7 @@ scan_live_stmt_push_caps(
   match tgt_opt {
     #none -> (nb, caps),
     tgt -> {
-      no_port = match tgt.port { #none -> true, _ -> false };
+      no_port = tgt.port is #none;
       is_primed = no_port
         && tgt.path.len == 1
         && match interner_resolve(b.interner, tgt.path[0] else #outOfBounds -> SymId(raw: 0)) {

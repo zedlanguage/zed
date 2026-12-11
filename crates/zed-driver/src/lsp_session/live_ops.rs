@@ -12,6 +12,17 @@ use super::LspWorkspaceSession;
 use super::types::{LiveFunctionPatchReport, LspSessionError};
 use super::unit_image::{PatchableUnitImage, UnitPatchResult};
 
+pub(super) enum SlotImageUpdate {
+    /// All atoms kept identical `(name, alpha_hash, size, relocs)` (e.g. comment/whitespace edit);
+    /// out-of-hash `(line, col)` metadata was refreshed in place while preserving atom epochs and
+    /// `hot_patch_count`.
+    Unchanged,
+    /// Exactly one atom changed and was hot-patched in place inside `old_img`.
+    Patched(UnitPatchResult),
+    /// Structural/multi-atom/error change requiring full replacement with `new_image`.
+    ReplaceImage,
+}
+
 impl LspWorkspaceSession {
     /// Hot-patches a single function `fn_name` from open unit `uri` through BOTH
     /// `LivePatchEngine` (reactive 3-checkpoint diff + QSBR reclamation) AND the
@@ -101,37 +112,45 @@ impl LspWorkspaceSession {
         &mut self,
         idx: usize,
         new_image: &Option<PatchableUnitImage>,
-    ) -> Option<UnitPatchResult> {
+    ) -> SlotImageUpdate {
         let (Some(old_img), Some(next_img)) =
             (self.units[idx].unit_image.as_mut(), new_image.as_ref())
         else {
-            return None;
+            return SlotImageUpdate::ReplaceImage;
         };
         if old_img.atoms.len() != next_img.atoms.len() {
-            return None;
+            return SlotImageUpdate::ReplaceImage;
         }
         let mut changed_idx: Option<usize> = None;
         for (i, (a, b)) in old_img.atoms.iter().zip(next_img.atoms.iter()).enumerate() {
             if a.name != b.name {
-                return None;
+                return SlotImageUpdate::ReplaceImage;
             }
             if a.alpha_hash != b.alpha_hash || a.size != b.size || a.relocs != b.relocs {
                 if changed_idx.is_some() {
-                    return None;
+                    return SlotImageUpdate::ReplaceImage;
                 }
                 changed_idx = Some(i);
             }
         }
-        let target = &next_img.atoms[changed_idx?];
-        old_img
-            .hot_patch_atom(
-                self.host,
-                &target.name,
-                target.size,
-                target.alpha_hash,
-                Some(target.relocs.clone()),
-            )
-            .ok()
+        for (a, b) in old_img.atoms.iter_mut().zip(next_img.atoms.iter()) {
+            a.line = b.line;
+            a.col = b.col;
+        }
+        let Some(ci) = changed_idx else {
+            return SlotImageUpdate::Unchanged;
+        };
+        let target = &next_img.atoms[ci];
+        match old_img.hot_patch_atom(
+            self.host,
+            &target.name,
+            target.size,
+            target.alpha_hash,
+            Some(target.relocs.clone()),
+        ) {
+            Ok(res) => SlotImageUpdate::Patched(res),
+            Err(_) => SlotImageUpdate::ReplaceImage,
+        }
     }
 
     pub(super) fn propagate_dirty_cone(

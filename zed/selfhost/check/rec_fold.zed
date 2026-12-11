@@ -85,14 +85,14 @@ try_check_rec_fold_or_map(
         };
         cs = extract_collection_shape(ar0, prelim_pure);
         e0 = env with { arena = cs.arena };
-        is_coll = match cs.shape { #none -> false, _ -> true }
+        is_coll = cs.shape is not #none
           || type_id_eq(prelim_pure, e0.arena.str_ty)
           || type_id_eq(prelim_pure, e0.arena.bytes_ty);
         defer_coll = if !is_coll { false } else if mname == "fold" { true } else {
           has_named = loop i {
             initial .h = false;
             while !h && i + 1 < args.len;
-            if match args[i + 1] { #outOfBounds -> false, a -> match a.label { #none -> false, _ -> true } } {
+            if match args[i + 1] { #outOfBounds -> false, a -> a.label is not #none } {
               h' = true;
             };
           }.h;

@@ -134,18 +134,38 @@ lower_type_to_key_domain(arena: TypeArena, ty: TypeId) -> (KeyDomain, bool) {
         out' = o_rest.push((d, false));
       },
       #dsBuildTuple(n) -> {
-        start = if out.len > n then out.len - n else 0;
-        slice = out.slice(start, out.len);
-        agg = loop i {
+        popped = loop {
+          initial .s = out;
+          initial .rev: [(KeyDomain, bool)] = [];
+          while rev.len < n && s.len > 0;
+          match s.pop() {
+            #empty -> {
+              break;
+            },
+            (s1, p) -> {
+              s' = s1;
+              rev' = rev.push(p);
+            },
+          };
+        };
+        agg = loop {
+          initial .r = popped.rev;
           initial .es: [KeyDomain] = [];
           initial .ex = true;
-          while i < slice.len;
-          (d, e_ok) = slice[i] else #outOfBounds -> (#unbounded, false);
-          es' = es.push(d);
-          ex' = ex && e_ok;
+          while r.len > 0;
+          match r.pop() {
+            #empty -> {
+              break;
+            },
+            (r1, pair) -> {
+              r' = r1;
+              es' = es.push(pair[0]);
+              ex' = ex && pair[1];
+            },
+          };
         };
         work' = w_rest;
-        out' = out.slice(0, start).push((#tupleDom(elems: agg.es), agg.ex));
+        out' = popped.s.push((#tupleDom(elems: agg.es), agg.ex));
       },
       #dsLower(tid) -> {
         (w1, o1) = step_lower_dom(arena, tid, w_rest, out);
@@ -191,9 +211,15 @@ local uniform_tuple_columns(arena: TypeArena, ty: TypeId) -> [[TypeId]] | #none 
               next_c = loop j {
                 initial .cs = cols;
                 while j < arity;
-                cur: [TypeId] = cs[j] else #outOfBounds -> [];
+                ev: [TypeId] = [];
+                cur: [TypeId] = cs[j] else #outOfBounds -> ev;
                 el = es[j] else #outOfBounds -> arena.never;
-                cs' = if j >= 0 && j < cs.len { cs.set(j, cur.push(el)) else #outOfBounds -> [] } else { cs };
+                cs0: [[TypeId]] = if j >= 0 && j < cs.len { cs.set(j, ev) else #outOfBounds -> [] } else {
+                  cs
+                };
+                cs' = if j >= 0 && j < cs0.len { cs0.set(j, cur.push(el)) else #outOfBounds -> [] } else {
+                  cs0
+                };
               }.cs;
               cols' = next_c;
             },
@@ -315,28 +341,44 @@ witness_val_inhabits_type(arena: TypeArena, root_val: WitnessVal, root_ty: TypeI
     (w_rest, step) = work.pop() else #empty -> (empty_is, #isDiff);
     match step {
       #isAll(n) -> {
-        start = if res.len > n then res.len - n else 0;
-        ok = loop i {
+        popped = loop {
+          initial .s = res;
           initial .a = true;
-          while i < n && a;
-          if !(res[start + i] else #outOfBounds -> false) {
-            a' = false;
+          initial rem = n;
+          while rem > 0 && s.len > 0;
+          match s.pop() {
+            #empty -> {
+              break;
+            },
+            (s1, b) -> {
+              s' = s1;
+              a' = a && b;
+              rem' = rem - 1;
+            },
           };
-        }.a;
+        };
         work' = w_rest;
-        res' = res.slice(0, start).push(ok);
+        res' = popped.s.push(popped.a);
       },
       #isAny(n) -> {
-        start = if res.len > n then res.len - n else 0;
-        ok = loop i {
+        popped = loop {
+          initial .s = res;
           initial .a = false;
-          while i < n && !a;
-          if res[start + i] else #outOfBounds -> false {
-            a' = true;
+          initial rem = n;
+          while rem > 0 && s.len > 0;
+          match s.pop() {
+            #empty -> {
+              break;
+            },
+            (s1, b) -> {
+              s' = s1;
+              a' = a || b;
+              rem' = rem - 1;
+            },
           };
-        }.a;
+        };
         work' = w_rest;
-        res' = res.slice(0, start).push(ok);
+        res' = popped.s.push(popped.a);
       },
       #isDiff -> {
         (r1, in_rhs) = res.pop() else #empty -> (empty_bools, true);

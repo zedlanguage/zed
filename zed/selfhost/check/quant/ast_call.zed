@@ -89,11 +89,7 @@ local check_quantize_call_args(
                   while j < c.args.len && !ok;
                   sa = c.args[j] else #outOfBounds -> def_a;
                   sl = match sa.label { #none -> #none, ls -> interner_resolve(interner, ls) };
-                  ok' = match sl {
-                    "seed" -> true,
-                    #none -> match sa.value { #none -> false, _ -> true },
-                    _ -> false,
-                  };
+                  ok' = match sl { "seed" -> true, #none -> sa.value is not #none, _ -> false };
                 }.ok;
                 match check_stochastic_rounding_seed(has_seed, arg.span) {
                   #ok -> r1,
@@ -226,7 +222,14 @@ check_q_method(
         }
       } else { (check_storage_only_builtin_args(mname, recv, args, span, report), #none) }
     },
-    sig -> check_q_user_call(sig, [QArgEval(label: #none, carrier: recv)].concat(args), span, report),
+    sig -> {
+      all_args = loop i {
+        initial .acc = [QArgEval(label: #none, carrier: recv)];
+        while i < args.len;
+        acc' = match args[i] { #outOfBounds -> acc, a -> acc.push(a) };
+      }.acc;
+      check_q_user_call(sig, all_args, span, report)
+    },
   }
 }
 

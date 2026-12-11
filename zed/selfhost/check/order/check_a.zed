@@ -234,7 +234,7 @@ check_sort_by_method(
   arg_exprs: [ExprId],
   forced_dir: OrderDir | #none,
 ) -> (OrderCheckEnv, TypeId) {
-  is_desc = match forced_dir { #none -> false, _ -> true };
+  is_desc = forced_dir is not #none;
   max_args = if is_desc then 1 else 2;
   if rest.len == 0 || rest.len > max_args {
     e1 = env with {

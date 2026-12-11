@@ -256,7 +256,7 @@ local enter_compound_expr(
   sp: Span,
 ) -> ExprEvalCtx = match expr {
   #if(ix) -> {
-    has_e = match ix.else_branch { #none -> false, _ -> true };
+    has_e = ix.else_branch is not #none;
     w1 = match ix.else_branch {
       #none -> ctx.work.push(#finishIf(eid, has_e)),
       eb -> ctx.work.push(#finishIf(eid, has_e)).push(#enter(eb)),
@@ -356,7 +356,7 @@ enter_expr(ctx: ExprEvalCtx, ast: AstArena, ast_it: AstInterner, eid: ExprId) ->
     },
     #block(blk) -> {
       ul = ctx0.scope_undo.len;
-      has_t = match blk.tail { #none -> false, _ -> true };
+      has_t = blk.tail is not #none;
       w1 = match blk.tail {
         #none -> ctx0.work.push(#finishBlock(has_t, ul)),
         t -> ctx0.work.push(#finishBlock(has_t, ul)).push(#enter(t)),
@@ -390,6 +390,7 @@ enter_expr(ctx: ExprEvalCtx, ast: AstArena, ast_it: AstInterner, eid: ExprId) ->
   }
 }
 
+/// Finishes a binary algebra operation (`+`, `-`, `*`, `/`, `^`, `reduce`) on [ctx].
 ///
 /// ## Params
 /// - [ctx]: Evaluator context.
@@ -411,10 +412,12 @@ finish_binary_step(
   rhs_id: ExprId,
   sp: Span,
 ) -> ExprEvalCtx {
-  empty_vals: [AstBindingType | #none] = [];
-  (v1, rhs) = match ctx.vals.pop() { #empty -> (empty_vals, #none), p -> p };
-  (v2, lhs) = match v1.pop() { #empty -> (empty_vals, #none), p -> p };
-  c1 = ctx with { vals = v2 };
+  empty_vs: [AstBindingType | #none] = [];
+  vs0 = ctx.vals;
+  ctx0 = ctx with { vals = [] };
+  (v1, rhs) = vs0.pop() else #empty -> (empty_vs, #none);
+  (v2, lhs) = v1.pop() else #empty -> (empty_vs, #none);
+  c1 = ctx0 with { vals = v2 };
   if op == #reduce { finish_reduce(c1, ast, eid, lhs, rhs_id, sp) } else {
     match lhs {
       #algebra(lt, l_iv) -> if op == #pow {

@@ -52,8 +52,8 @@ collect_loop_flow_fields(ast: AstArena, interner: StringInterner, body: ExprId) 
     initial .fields: [(SymId, ExprId)] = [];
     initial .roots: [ExprId] = [];
     while work.len > 0;
-    eid = work[work.len - 1] else #outOfBounds -> 0;
-    rest = work.slice(0, work.len - 1);
+    empty_es: [ExprId] = [];
+    (rest, eid) = work.pop() else #empty -> (empty_es, 0);
     (nf, nr, nw) = match arena_expr(ast, eid) {
       #block(blk) -> {
         r0 = match blk.tail { #none -> roots, t -> roots.push(t) };

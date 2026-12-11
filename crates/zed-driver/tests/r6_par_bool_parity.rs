@@ -617,11 +617,16 @@ main() -> bool = {
     for section in clif_text.split("function ").skip(1) {
         let mut prom_fn: Option<&str> = None;
         let mut run_fn: Option<&str> = None;
+        let mut par_bool_sig: Option<&str> = None;
         for line in section.lines() {
             if let Some((lhs, rhs)) = line.trim().split_once(" = ") {
-                if rhs.starts_with("u0:2 ") || rhs.starts_with("u0:2(") {
+                if lhs.trim().starts_with("sig")
+                    && rhs.starts_with("(i64, i8, i64, i64, i64, i64) -> i64, i64")
+                {
+                    par_bool_sig = Some(lhs.trim());
+                } else if rhs.starts_with("u0:2 ") || rhs.starts_with("u0:2(") {
                     prom_fn = Some(lhs.trim());
-                } else if rhs.starts_with("u0:55 ") || rhs.starts_with("u0:55(") {
+                } else if par_bool_sig.is_some_and(|sig| rhs.ends_with(sig)) {
                     run_fn = Some(lhs.trim());
                 }
             }
@@ -645,7 +650,7 @@ main() -> bool = {
     }
     assert!(
         verified_ordering,
-        "expected parent function calling u0:55 zed_rt_par_bool_run in CLIF:\n{clif_text}"
+        "expected parent function calling zed_rt_par_bool_run in CLIF:\n{clif_text}"
     );
     Ok(())
 }

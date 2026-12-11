@@ -55,10 +55,13 @@ local classify_top_callable(
   t2 = match fn_default_meta_from_params(params, is_method) {
     #none -> t1,
     meta -> {
-      prev: [DeclId] = t1.top_fn_decls_with_defaults.get(name.raw) else #notFound -> [];
-      t1 with {
-        fn_default_meta = t1.fn_default_meta.set(inner, meta),
-        top_fn_decls_with_defaults = t1.top_fn_decls_with_defaults.set(name.raw, prev.push(inner)),
+      dm0 = t1.top_fn_decls_with_defaults;
+      t1a = t1 with { top_fn_decls_with_defaults = Map() };
+      ev: [DeclId] = [];
+      prev: [DeclId] = dm0.get(name.raw) else #notFound -> ev;
+      t1a with {
+        fn_default_meta = t1a.fn_default_meta.set(inner, meta),
+        top_fn_decls_with_defaults = dm0.set(name.raw, ev).set(name.raw, prev.push(inner)),
       }
     },
   };

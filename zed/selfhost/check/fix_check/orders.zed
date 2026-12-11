@@ -94,7 +94,7 @@ preclassify_var_orders(ast: AstArena, it: StringInterner, summary: LoopSyntaxSum
       },
       upd -> {
         base = upd.base_sym;
-        if !(base is #none) {
+        if base is not #none {
           ord: VarOrder = match upd.kind {
             #primedKeyedPush -> #definedness,
             #primedBind -> match upd.stmt {

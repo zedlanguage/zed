@@ -81,7 +81,7 @@ struct UnitFnSig {
 /// ## Returns
 /// `true` iff [actual] satisfies [expected] contravariantly.
 fn_param_subtype_ok(expected: GradedUnit | #none, actual: GradedUnit | #none) -> bool = match expected {
-  #none -> match actual { #none -> true, _ -> false },
+  #none -> actual is #none,
   exp -> match actual { #none -> false, act -> unit_eq(exp.unit, act.unit) && (exp.assumed || !act.assumed) },
 };
 
@@ -94,7 +94,7 @@ fn_param_subtype_ok(expected: GradedUnit | #none, actual: GradedUnit | #none) ->
 /// ## Returns
 /// `true` iff [actual] satisfies [expected] covariantly.
 fn_return_subtype_ok(expected: GradedUnit | #none, actual: GradedUnit | #none) -> bool = match expected {
-  #none -> match actual { #none -> true, _ -> false },
+  #none -> actual is #none,
   exp -> match actual { #none -> false, act -> unit_eq(exp.unit, act.unit) && (!exp.assumed || act.assumed) },
 };
 
@@ -151,7 +151,7 @@ check_fn_sig_subtype(
   def_p = UnitFnParam(name: SymId(raw: 0), numeric: #int, unit: #none);
   param_err = loop i {
     initial .err: DiagDoc | #none = #none;
-    while i < expected.params.len && match err { #none -> true, _ -> false };
+    while i < expected.params.len && err is #none;
     exp_p = expected.params[i] else #outOfBounds -> def_p;
     act_p = actual.params[i] else #outOfBounds -> def_p;
     if exp_p.numeric != act_p.numeric || !fn_param_subtype_ok(exp_p.unit, act_p.unit) {

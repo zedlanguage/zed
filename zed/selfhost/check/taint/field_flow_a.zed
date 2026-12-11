@@ -141,7 +141,12 @@ peel_field_chain_full(b: TaintBuilder, eid: ExprId) -> (ExprId, [SymId], [[SymId
         if matched_u >= 0 {
           u = w.updates[matched_u]
             else #outOfBounds -> FieldUpdate(path: [], value: 0, span: span_synthetic());
-          rev' = rev.slice(0, rev.len - u.path.len);
+          target_len = max(0, rev.len - u.path.len);
+          rev' = loop {
+            initial .s = rev;
+            while s.len > target_len;
+            s' = match s.pop() { #empty -> [], (s1, _) -> s1 };
+          }.s;
           cur' = u.value;
         } else {
           ov1 = loop j {
@@ -228,7 +233,7 @@ extract_param_path_bind(
             acc' = acc.push(sym_path_tail(ov, suffix.len));
           };
         }.acc;
-        ParamPathBind(pmask: prev.pmask, prefix: prev.prefix.concat(suffix), overwritten: ov_all)
+        ParamPathBind(pmask: prev.pmask, prefix: push_ffa_syms(prev.prefix, suffix), overwritten: ov_all)
       },
     },
     _ -> #none,
@@ -265,7 +270,7 @@ extract_param_field_access(
     #resSingle(d) -> match param_paths.get(d.raw) {
       #notFound -> #none,
       prev -> if suffix_is_overwritten(prev.overwritten, suffix) { #none } else {
-        (prev.pmask, prev.prefix.concat(suffix))
+        (prev.pmask, push_ffa_syms(prev.prefix, suffix))
       },
     },
     _ -> #none,
@@ -344,8 +349,7 @@ bind_match_param_paths(
       initial stack: [(PatId, [SymId])] = [(pat, base_path)];
       initial .pp = param_paths;
       while stack.len > 0;
-      top = stack[stack.len - 1] else #outOfBounds -> (0, []);
-      rest = stack.slice(0, stack.len - 1);
+      (rest, top) = stack.pop() else #empty -> ([], (0, []));
       pid = top[0];
       path = top[1];
       sp = arena_pat_span(b.ast, pid);
@@ -389,9 +393,7 @@ resolve_param_def_owner_in(b: TaintBuilder, def_id: DefId, cur: int | #none) -> 
     initial walk = cur;
     initial .hit: (int, int) | #none = #none;
     initial steps = 0;
-    while match walk { #none -> false, _ -> true }
-      && match hit { #none -> true, _ -> false }
-      && steps < b.node_parent.len + 1;
+    while walk is not #none && hit is #none && steps < b.node_parent.len + 1;
     nid = match walk { #none -> 0, x -> x };
     hit' = match b.struct_default_owner.get(nid) {
       #notFound -> #none,
@@ -440,3 +442,25 @@ collect_def_sinks(b: TaintBuilder, def_id: DefId, out: [Utf8String]) -> [Utf8Str
     }
   }
 }
+
+/// Appends all symbols in [items] onto [dst] in-place (`RC=1`).
+local push_ffa_syms(dst: [SymId], items: [SymId]) -> [SymId] = loop i {
+  initial .acc = dst;
+  while i < items.len;
+  acc' = match items[i] { #outOfBounds -> acc, s -> acc.push(s) };
+}.acc;
+
+/// Appends [fns] onto `deps.fns` in-place (`RC=1`) when [deps] is present.
+deps_push_fns(deps: FlowReadDeps | #none, fns: [int]) -> FlowReadDeps | #none = match deps {
+  #none -> #none,
+  dd -> {
+    f0 = dd.fns;
+    d0 = dd with { fns = [] };
+    f1 = loop i {
+      initial .acc = f0;
+      while i < fns.len;
+      acc' = match fns[i] { #outOfBounds -> acc, v -> acc.push(v) };
+    }.acc;
+    d0 with { fns = f1 }
+  },
+};

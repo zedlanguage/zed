@@ -124,7 +124,7 @@ collect_unit_and_nested_decls(ast: AstArena, top_decls: [DeclId]) -> [DeclId] = 
       #bind(b) -> work.push(b.value),
       #expr(e) -> work.push(e),
       #indexedDef(ix) -> work.push(ix.value),
-      #push(p) -> work.push(p.value).concat(p.target.keys),
+      #push(p) -> push_fs_exprs(work.push(p.value), p.target.keys),
       _ -> work,
     };
   } else {
@@ -227,3 +227,10 @@ collect_param_bounds(
     };
   }.out
 }
+
+/// Appends all expression handles in [items] onto [dst] in-place (`RC=1`).
+local push_fs_exprs(dst: [ExprId], items: [ExprId]) -> [ExprId] = loop i {
+  initial .acc = dst;
+  while i < items.len;
+  acc' = match items[i] { #outOfBounds -> acc, e -> acc.push(e) };
+}.acc;

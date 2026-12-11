@@ -132,7 +132,8 @@ decl_index_ufcs_table(env0: TypeEnv) -> TypeEnv {
       #notFound -> m,
       sig -> {
         cur = m.get(sig.name.raw) else #notFound -> empty_defs;
-        m.set(sig.name.raw, cur.push(sig.def_id))
+        m0 = m.set(sig.name.raw, empty_defs);
+        m0.set(sig.name.raw, cur.push(sig.def_id))
       },
     };
   }.m;

@@ -141,17 +141,18 @@ impl LiveCodeTable {
             ));
         };
         let interner = artifact.interner();
-        let mut out_fields = BTreeMap::new();
+        let mut resolved = Vec::with_capacity(raw_fields.len());
         for (&sym_id, fval) in raw_fields {
-            let fname = interner
-                .resolve(sym_id)
-                .ok_or_else(|| {
-                    LivePatchError::NativeExecution(format!(
-                        "record field SymId({}) missing in slot interner",
-                        sym_id.0
-                    ))
-                })?
-                .to_owned();
+            let fname = interner.resolve(sym_id).ok_or_else(|| {
+                LivePatchError::NativeExecution(format!(
+                    "record field SymId({}) missing in slot interner",
+                    sym_id.0
+                ))
+            })?;
+            resolved.push((fname, fval));
+        }
+        let mut out_fields = BTreeMap::new();
+        for (fname, fval) in resolved {
             let owned = match kernel_to_word(rt, fval) {
                 Ok(w) => w,
                 Err(e) => {
@@ -161,11 +162,8 @@ impl LiveCodeTable {
                     return Err(LivePatchError::HeapError(e.to_string()));
                 }
             };
-            let ty = field_types
-                .get(&fname)
-                .cloned()
-                .unwrap_or(FieldTypeTag::Any);
-            out_fields.insert(fname, (ty, owned));
+            let ty = field_types.get(fname).cloned().unwrap_or(FieldTypeTag::Any);
+            out_fields.insert(fname.to_owned(), (ty, owned));
         }
         Ok(LiveRecordValue {
             schema_id,

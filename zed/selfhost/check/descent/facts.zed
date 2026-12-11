@@ -79,12 +79,40 @@ local step_meta_op(
     }.m;
     ws with { stk = rest, subs = s2 }
   },
-  #shadowSyms(ss) -> ws with { stk = rest, shadowed = ws.shadowed ++ ss },
-  #restore(gl, ll, shl) -> ws with {
-    stk = rest,
-    guards = ws.guards.slice(0, gl),
-    locals = ws.locals.slice(0, ll),
-    shadowed = ws.shadowed.slice(0, shl),
+  #shadowSyms(ss) -> {
+    sh0 = ws.shadowed;
+    ws0 = ws with { stk = rest, shadowed = [] };
+    sh1 = loop i {
+      initial .acc = sh0;
+      while i < ss.len;
+      acc' = match ss[i] { #outOfBounds -> acc, s -> acc.push(s) };
+    }.acc;
+    ws0 with { shadowed = sh1 }
+  },
+  #restore(gl, ll, shl) -> {
+    g0 = ws.guards;
+    l0 = ws.locals;
+    sh0 = ws.shadowed;
+    ws0 = ws with { stk = rest, guards = [], locals = [], shadowed = [] };
+    g1 = loop {
+      initial .s = g0;
+      while s.len > gl;
+      (s1, _) = s.pop() else #empty -> ([], 0);
+      s' = s1;
+    }.s;
+    l1 = loop {
+      initial .s = l0;
+      while s.len > ll;
+      (s1, _) = s.pop() else #empty -> ([], (SymId(raw: 0), 0));
+      s' = s1;
+    }.s;
+    sh1 = loop {
+      initial .s = sh0;
+      while s.len > shl;
+      (s1, _) = s.pop() else #empty -> ([], SymId(raw: 0));
+      s' = s1;
+    }.s;
+    ws0 with { guards = g1, locals = l1, shadowed = sh1 }
   },
   #bindLocal(sym, val_e) -> {
     s2 = match expr_subterm_fact(ast, arena, expr_types, ws.subs, val_e) {
@@ -174,28 +202,30 @@ analyze_fn_body(
     shadowed: [],
     ldepth: 0,
     lam_depth: 0,
-    out: fn_body_analysis_new(!(spec.explicit_measure is #none)),
+    out: fn_body_analysis_new(spec.explicit_measure is not #none),
   );
   loop {
     initial .ws = ws0;
     while ws.stk.len > 0;
-    match ws.stk.pop() {
+    stk0 = ws.stk;
+    ws_s = ws with { stk = [] };
+    match stk0.pop() {
       #empty -> {
         break;
       },
       (rest, op) -> match op {
         #visit(eid, in_tail) -> match arena_expr(ast, eid) {
           #if(ie) -> {
-            ws' = ws with {
-              stk = step_visit_if(ast, it, ws, rest, ie.cond, ie.then_branch, ie.else_branch, in_tail),
+            ws' = ws_s with {
+              stk = step_visit_if(ast, it, ws_s, rest, ie.cond, ie.then_branch, ie.else_branch, in_tail),
             };
           },
           #match(me) -> {
-            ws' = ws with { stk = step_visit_match(ast, it, arena, expr_types, ws, rest, me, in_tail) };
+            ws' = ws_s with { stk = step_visit_match(ast, it, arena, expr_types, ws_s, rest, me, in_tail) };
           },
           #block(bl) -> {
-            r = step_visit_block(ast, it, ws, rest, bl, in_tail);
-            ws' = ws with { stk = r[0], out = r[1] };
+            r = step_visit_block(ast, it, ws_s, rest, bl, in_tail);
+            ws' = ws_s with { stk = r[0], out = r[1] };
           },
           #call(c) -> {
             r = step_visit_call(
@@ -206,21 +236,21 @@ analyze_fn_body(
               spec,
               init[0],
               init[1],
-              ws,
+              ws_s,
               rest,
               eid,
               c,
               in_tail,
             );
-            ws' = ws with { stk = r[0], out = r[1] };
+            ws' = ws_s with { stk = r[0], out = r[1] };
           },
           _ -> {
-            r = step_visit_other(ast, it, arena, expr_types, ws, rest, eid);
-            ws' = ws with { stk = r[0], out = r[1] };
+            r = step_visit_other(ast, it, arena, expr_types, ws_s, rest, eid);
+            ws' = ws_s with { stk = r[0], out = r[1] };
           },
         },
         other -> {
-          ws' = step_meta_op(ast, it, arena, expr_types, ws, rest, other);
+          ws' = step_meta_op(ast, it, arena, expr_types, ws_s, rest, other);
         },
       },
     };

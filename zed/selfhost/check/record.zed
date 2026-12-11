@@ -179,7 +179,7 @@ local merge_lowered_field(
       name: raw.name,
       ty: fty,
       is_local: raw.is_local,
-      has_default: match raw.default_expr { #none -> false, _ -> true },
+      has_default: raw.default_expr is not #none,
       default_expr: raw.default_expr,
       span: raw.span,
     );

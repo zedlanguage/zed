@@ -384,11 +384,13 @@ seed_alias_worklist(b: OrderCapBuilder) = loop i {
       lnid -> {
         sk = s1_int_to_str(def_id.raw) ++ ":" ++ s1_int_to_str(lnid);
         if !fseen.contains(sk) {
-          prev: [int] = fa.get(def_id.raw) else #notFound -> [];
+          ev: [int] = [];
+          prev: [int] = fa.get(def_id.raw) else #notFound -> ev;
+          fa0 = fa.set(def_id.raw, ev);
           (nx_inq, nx_q) = if !inq.contains(def_id.raw) { (inq.insert(def_id.raw), q.push(def_id)) } else {
             (inq, q)
           };
-          (deps, fa.set(def_id.raw, prev.push(lnid)), ba, fseen.insert(sk), nx_q, nx_inq)
+          (deps, fa0.set(def_id.raw, prev.push(lnid)), ba, fseen.insert(sk), nx_q, nx_inq)
         } else { (deps, fa, ba, fseen, q, inq) }
       },
     },
@@ -396,21 +398,27 @@ seed_alias_worklist(b: OrderCapBuilder) = loop i {
       (dx, fax, fsx, qx, inqx, handled_fn) = match resolved_expr_lookup(b.resolved, val) {
         #resSingle(tdef) -> match b.node_idx.get(cap_node_key_str(#defKey(tdef))) {
           #notFound -> {
-            dp: [DefId] = deps.get(tdef.raw) else #notFound -> [];
-            (deps.set(tdef.raw, dp.push(def_id)), fa, fseen, q, inq, false)
+            ev: [DefId] = [];
+            dp: [DefId] = deps.get(tdef.raw) else #notFound -> ev;
+            d0 = deps.set(tdef.raw, ev);
+            (d0.set(tdef.raw, dp.push(def_id)), fa, fseen, q, inq, false)
           },
           nid -> if !cap_builder_node(b, nid).is_value_bind {
             sk = s1_int_to_str(def_id.raw) ++ ":" ++ s1_int_to_str(nid);
             if !fseen.contains(sk) {
-              prev: [int] = fa.get(def_id.raw) else #notFound -> [];
+              ev: [int] = [];
+              prev: [int] = fa.get(def_id.raw) else #notFound -> ev;
+              fa0 = fa.set(def_id.raw, ev);
               (nx_inq, nx_q) = if !inq.contains(def_id.raw) {
                 (inq.insert(def_id.raw), q.push(def_id))
               } else { (inq, q) };
-              (deps, fa.set(def_id.raw, prev.push(nid)), fseen.insert(sk), nx_q, nx_inq, true)
+              (deps, fa0.set(def_id.raw, prev.push(nid)), fseen.insert(sk), nx_q, nx_inq, true)
             } else { (deps, fa, fseen, q, inq, true) }
           } else {
-            dp: [DefId] = deps.get(tdef.raw) else #notFound -> [];
-            (deps.set(tdef.raw, dp.push(def_id)), fa, fseen, q, inq, false)
+            ev: [DefId] = [];
+            dp: [DefId] = deps.get(tdef.raw) else #notFound -> ev;
+            d0 = deps.set(tdef.raw, ev);
+            (d0.set(tdef.raw, dp.push(def_id)), fa, fseen, q, inq, false)
           },
         },
         _ -> (deps, fa, fseen, q, inq, false),
@@ -418,8 +426,7 @@ seed_alias_worklist(b: OrderCapBuilder) = loop i {
       if !handled_fn
         && is_builtin_or_unresolved_callee(resolved_expr_lookup(b.resolved, val), b.resolved.def_kinds) {
         nm = match interner_resolve(b.interner, sym) { #none -> "", s -> s };
-        has_eff = is_blocking_builtin_name(nm)
-          || match builtin_ambient_capability(nm) { #none -> false, _ -> true };
+        has_eff = is_blocking_builtin_name(nm) || builtin_ambient_capability(nm) is not #none;
         old_b: SymId | #none = ba.get(def_id.raw) else #notFound -> #none;
         same_b = match old_b { #none -> false, s -> s.raw == sym.raw };
         if has_eff && !same_b {

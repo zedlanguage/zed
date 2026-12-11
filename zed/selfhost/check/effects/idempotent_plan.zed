@@ -76,7 +76,7 @@ local port_of(port_op: Utf8String) -> Utf8String {
 
 /// Optional integer equality.
 local opt_int_eq(a: int | #none, b: int | #none) -> bool = match a {
-  #none -> match b { #none -> true, _ -> false },
+  #none -> b is #none,
   va -> match b { #none -> false, vb -> va == vb },
 };
 
@@ -87,7 +87,7 @@ local check_executed_prefix_idempotent(executed_writes: [FrameWriteRecord]) -> #
     initial op_state: Map(Utf8String, PrefixOpState) = Map();
     initial seen_keys: Map((Utf8String, int), (Utf8String, Digest)) = Map();
     initial .err: RewindRejectReason | #none = #none;
-    while i < executed_writes.len && match err { #none -> true, _ -> false };
+    while i < executed_writes.len && err is #none;
     ew = executed_writes[i]
       else #outOfBounds -> FrameWriteRecord(
         port_op: "",
@@ -102,7 +102,7 @@ local check_executed_prefix_idempotent(executed_writes: [FrameWriteRecord]) -> #
       port = port_of(ew.port_op);
       match op_state.get(port) {
         #notFound -> {
-          dk = ew.has_distinct_keys_proof && match ew.key_id { #none -> false, _ -> true };
+          dk = ew.has_distinct_keys_proof && ew.key_id is not #none;
           seen_keys' = match ew.key_id {
             #none -> seen_keys,
             k -> if dk then seen_keys.set((port, k), (ew.port_op, ew.arg_digest)) else seen_keys,
@@ -175,13 +175,13 @@ can_promote_idempotent_rewind(
           hex = nw.arg_digest.to_hex;
           es: Set(Utf8String) = Set();
           cur_set = by_op.get(nw.port_op) else #notFound -> es;
-          (by_op.set(nw.port_op, cur_set.insert(hex)), non_idemp)
+          (by_op.set(nw.port_op, es).set(nw.port_op, cur_set.insert(hex)), non_idemp)
         } else { (by_op, non_idemp.insert(nw.port_op)) },
       };
     };
     chk = loop idx {
       initial .reject: RewindRejectReason | #none = #none;
-      while idx < executed_writes.len && match reject { #none -> true, _ -> false };
+      while idx < executed_writes.len && reject is #none;
       reject' = match executed_writes[idx] {
         #outOfBounds -> reject,
         ew -> {

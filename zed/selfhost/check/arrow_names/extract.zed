@@ -125,6 +125,26 @@ local run_extract_loop(
   (st.env, st.out[st.out.len - 1] else #outOfBounds -> #none)
 }
 
+/// Pops the trailing [count] shapes from [xs] in `O(count)` (`RC=1`), returning `(prefix, tail)`.
+local split_tail_shapes(xs: [ArrowNameShape], count: int) -> ([ArrowNameShape], [ArrowNameShape]) {
+  start = max(0, xs.len - count);
+  tail = loop {
+    initial i = start;
+    initial .acc: [ArrowNameShape] = [];
+    while i < xs.len;
+    acc' = match xs[i] { #outOfBounds -> acc, v -> acc.push(v) };
+    i' = i + 1;
+  }.acc;
+  empty_sh: [ArrowNameShape] = [];
+  rest = loop {
+    initial .s = xs;
+    while s.len > start;
+    (s1, _) = s.pop() else #empty -> (empty_sh, #none);
+    s' = s1;
+  }.s;
+  (rest, tail)
+}
+
 /// Completes an `#arrow` extraction step and caches it in `env.arrow_shapes`.
 local finish_arrow_step(
   env: TypeEnv,
@@ -135,12 +155,11 @@ local finish_arrow_step(
 ) -> (TypeEnv, [ArrowNameShape]) {
   empty_sh: [ArrowNameShape] = [];
   (r1, ret_sh) = match out.pop() { #empty -> (empty_sh, #none), p -> p };
-  start = max(0, r1.len - arity);
-  pshapes = r1.slice(start, r1.len);
+  (r2, pshapes) = split_tail_shapes(r1, arity);
   sh: ArrowNameShape = #arrow(pnames, pshapes, ret_sh);
   tbl = env.arrow_shapes;
   env1 = env with { arrow_shapes = tbl with { ast_type_shapes = tbl.ast_type_shapes.set(tid, sh) } };
-  (env1, r1.slice(0, start).push(sh))
+  (env1, r2.push(sh))
 }
 
 /// Completes a `#tuple` extraction step.
@@ -148,8 +167,7 @@ local finish_tuple_step(env: TypeEnv, tid: AstTypeId, n: int, out: [ArrowNameSha
   TypeEnv,
   [ArrowNameShape],
 ) {
-  start = max(0, out.len - n);
-  elems = out.slice(start, out.len);
+  (rest, elems) = split_tail_shapes(out, n);
   all_none = loop i {
     initial .ok = true;
     while i < elems.len && ok;
@@ -160,7 +178,7 @@ local finish_tuple_step(env: TypeEnv, tid: AstTypeId, n: int, out: [ArrowNameSha
   sh: ArrowNameShape = if all_none then #none else #tuple(elems);
   tbl = env.arrow_shapes;
   env1 = env with { arrow_shapes = tbl with { ast_type_shapes = tbl.ast_type_shapes.set(tid, sh) } };
-  (env1, out.slice(0, start).push(sh))
+  (env1, rest.push(sh))
 }
 
 /// Completes a `#record` extraction step with canonical sorted field keys.
@@ -168,40 +186,72 @@ local finish_record_step(env: TypeEnv, tid: AstTypeId, names: [int], out: [Arrow
   TypeEnv,
   [ArrowNameShape],
 ) {
-  start = max(0, out.len - names.len);
-  vals = out.slice(start, out.len);
-  pairs = loop i {
+  (rest, vals) = split_tail_shapes(out, names.len);
+  raw = loop i {
     initial .ps: [(int, ArrowNameShape)] = [];
     while i < names.len;
     v = vals[i] else #outOfBounds -> #none;
     if !arrow_shape_is_none(v) {
-      ps' = insert_sorted_field_shape(ps, names[i] else #outOfBounds -> 0, v);
+      ps' = ps.push((names[i] else #outOfBounds -> 0, v));
     };
   }.ps;
+  pairs = sort_dedup_field_shapes(raw);
   sh: ArrowNameShape = if pairs.len == 0 then #none else #record(pairs);
   tbl = env.arrow_shapes;
   env1 = env with { arrow_shapes = tbl with { ast_type_shapes = tbl.ast_type_shapes.set(tid, sh) } };
-  (env1, out.slice(0, start).push(sh))
+  (env1, rest.push(sh))
 }
 
-/// Inserts `(key, val)` into sorted unique `[(int, ArrowNameShape)]`.
-local insert_sorted_field_shape(xs: [(int, ArrowNameShape)], key: int, val: ArrowNameShape) -> [(
-  int,
-  ArrowNameShape,
-)] {
-  pos = loop i {
-    initial .idx = xs.len;
-    while i < xs.len && idx == xs.len;
-    k = match xs[i] { #outOfBounds -> -1, (ki, _vi) -> ki };
-    if k >= key {
-      idx' = i;
+/// Stably sorts and deduplicates `[(int, ArrowNameShape)]` by key in flat `$O(n \log n)$` (`RC=1`).
+local sort_dedup_field_shapes(xs: [(int, ArrowNameShape)]) -> [(int, ArrowNameShape)] = if xs.len <= 1 {
+  xs
+} else {
+  n = xs.len;
+  def_p: (int, ArrowNameShape) = (-1, #none);
+  sorted = loop {
+    initial width = 1;
+    initial .cur = xs;
+    while width < n;
+    nxt = loop {
+      initial start = 0;
+      initial i = 0;
+      initial j = min(width, n);
+      initial .out: [(int, ArrowNameShape)] = [];
+      while out.len < n;
+      mid = min(start + width, n);
+      end = min(start + width * 2, n);
+      take_j = if i >= mid { true } else if j >= end { false } else {
+        ka = (cur[i] else #outOfBounds -> def_p)[0];
+        kb = (cur[j] else #outOfBounds -> def_p)[0];
+        ka > kb
+      };
+      out' = out.push(
+        if take_j then (cur[j] else #outOfBounds -> def_p) else (cur[i] else #outOfBounds -> def_p),
+      );
+      ni = if take_j then i else i + 1;
+      nj = if take_j then j + 1 else j;
+      if ni >= mid && nj >= end {
+        start' = end;
+        i' = end;
+        j' = min(end + width, n);
+      } else {
+        i' = ni;
+        j' = nj;
+      };
+    }.out;
+    cur' = nxt;
+    width' = width * 2;
+  }.cur;
+  loop i {
+    initial .out: [(int, ArrowNameShape)] = [];
+    while i < sorted.len;
+    pr = sorted[i] else #outOfBounds -> def_p;
+    keep = if out.len == 0 { true } else { (out[out.len - 1] else #outOfBounds -> def_p)[0] != pr[0] };
+    if keep {
+      out' = out.push(pr);
     };
-  }.idx;
-  k_at = if pos < xs.len { match xs[pos] { #outOfBounds -> -1, (ki, _vi) -> ki } } else { -1 };
-  if pos < xs.len && k_at == key { xs } else {
-    xs.slice(0, pos).push((key, val)).concat(xs.slice(pos, xs.len))
-  }
-}
+  }.out
+};
 
 /// Processes one `#enter` frame in [run_extract_loop].
 local step_enter_ast_shape(
@@ -271,17 +321,18 @@ local step_named_or_struct_shape(
       #notFound -> match env.struct_defs.get(def_id.raw) {
         #notFound -> (env, active_aliases, work, out.push(#none)),
         info -> {
-          pairs = loop i {
+          raw_pairs = loop i {
             initial .ps: [(int, ArrowNameShape)] = [];
             while i < info.fields.len;
             ps' = match info.fields[i] {
               #outOfBounds -> ps,
               f -> match env.arrow_shapes.struct_field_shapes.get((def_id.raw, f.name.raw)) {
                 #notFound -> ps,
-                s -> if arrow_shape_is_none(s) then ps else insert_sorted_field_shape(ps, f.name.raw, s),
+                s -> if arrow_shape_is_none(s) then ps else ps.push((f.name.raw, s)),
               },
             };
           }.ps;
+          pairs = sort_dedup_field_shapes(raw_pairs);
           sh: ArrowNameShape = if pairs.len == 0 then #none else #record(pairs);
           tbl = env.arrow_shapes;
           env1 = env with { arrow_shapes = tbl with { ast_type_shapes = tbl.ast_type_shapes.set(tid, sh) } };

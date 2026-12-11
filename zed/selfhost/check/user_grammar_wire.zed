@@ -323,7 +323,7 @@ try_check_grammar_instance_serialize(
         #none -> loop {
           initial i = tbl.rules.len - 1;
           initial .hit: CheckedGrammarRule | #none = #none;
-          while i >= 0 && match hit { #none -> true, _ -> false };
+          while i >= 0 && hit is #none;
           hit' = match tbl.rules[i] {
             #outOfBounds -> hit,
             r -> if mode_eq(r.mode, want_mode) && sub_ok(ar1, pure, r.value_ty) then r else hit,

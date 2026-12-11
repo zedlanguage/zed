@@ -214,6 +214,7 @@ local reject_target_annots(
   cur' = approx_checker_push_site(c1, kind, #none, #none, ctx, #notChecked, false);
 }.cur;
 
+/// Extracts `@approx` annotations and detects `@cryptosafe` presence across [annots].
 ///
 /// ## Params
 /// - [interner]: String interner.

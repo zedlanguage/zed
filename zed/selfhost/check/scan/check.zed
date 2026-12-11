@@ -127,7 +127,7 @@ has_state_carrier_identity(root: ScanIdentity) -> bool {
         stack' = srest;
       },
       #tuple(xs) -> {
-        stack' = srest.concat(xs);
+        stack' = push_scan_ids(srest, xs);
       },
       _ -> {
         stack' = srest;
@@ -420,3 +420,10 @@ try_check_scan_method(
     }
   }
 }
+
+/// Appends all scan identities in [items] onto [dst] in-place (`RC=1`).
+local push_scan_ids(dst: [ScanIdentity], items: [ScanIdentity]) -> [ScanIdentity] = loop i {
+  initial .acc = dst;
+  while i < items.len;
+  acc' = match items[i] { #outOfBounds -> acc, v -> acc.push(v) };
+}.acc;

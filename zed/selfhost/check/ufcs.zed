@@ -58,8 +58,10 @@ index_ufcs_candidates(env: TypeEnv) -> TypeEnv {
     while i < def_ks.len;
     dk = def_ks[i] else #outOfBounds -> 0;
     sig = env.fn_sigs.get(dk) else #notFound -> dummy_fn_sig();
-    cur: [DefId] = by_name.get(sig.name.raw) else #notFound -> [];
-    by_name' = by_name.set(sig.name.raw, cur.push(sig.def_id));
+    ev: [DefId] = [];
+    cur: [DefId] = by_name.get(sig.name.raw) else #notFound -> ev;
+    bn0 = by_name.set(sig.name.raw, ev);
+    by_name' = bn0.set(sig.name.raw, cur.push(sig.def_id));
   }.by_name;
   env with { ufcs_by_name = st }
 }
@@ -134,8 +136,8 @@ local collect_matching_candidates(
   if env.fn_sigs.contains(def_id.raw) {
     sig = env.fn_sigs.get(def_id.raw) else #notFound -> dummy_fn_sig();
     slots_opt = assign_arg_slots(sig, args);
-    if match slots_opt { #none -> false, _ -> true } {
-      ptys: [TypeId] = match slots_opt { #none -> [], xs -> xs };
+    if slots_opt is not #none {
+      ptys: [TypeId] = slots_opt;
       fits = loop j {
         initial .ok = true;
         while j < args.len && ok;

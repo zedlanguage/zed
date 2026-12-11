@@ -217,7 +217,7 @@ local parse_hex_u64(hex: Utf8String) -> int | #none = if hex.byte_len == 0 || he
     initial .ok = true;
     while i < hex.byte_len && ok;
     b = hex.byte_at(i) else #outOfBounds -> 0;
-    d = if b >= 48 && b <= 57 { b - 48 } else if b >= 97 && b <= 102 { b - 87 } else if b >= 65 && b <= 70 {
+    d = if b is int[48..=57] { b - 48 } else if b is int[97..=102] { b - 87 } else if b is int[65..=70] {
       b - 55
     } else { -1 };
     if d < 0 {
@@ -256,7 +256,7 @@ parse_canonical_float_token(token: Utf8String) -> OracleValue | #none {
         initial .ok = true;
         while idx < raw.byte_len && ok;
         b = raw.byte_at(idx) else #outOfBounds -> 0;
-        if b >= 48 && b <= 57 {
+        if b is int[48..=57] {
           acc' = int_add(int_mul(acc, ten), int_from_zed(b - 48));
           idx' = idx + 1;
         } else {

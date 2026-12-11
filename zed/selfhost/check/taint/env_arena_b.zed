@@ -57,16 +57,20 @@ path_binding_map_merge_one(
         acc' = acc2;
       };
       slot = m.entries.len;
+      bf0 = m.by_first;
+      m0 = m with { by_first = Map() };
       bf = if path.len > 0 {
         f0 = (path[0] else #outOfBounds -> SymId(raw: 0)).raw;
-        prev: [int] = m.by_first.get(f0) else #notFound -> [];
-        m.by_first.set(f0, prev.push(slot))
-      } else { m.by_first };
+        ev: [int] = [];
+        prev: [int] = bf0.get(f0) else #notFound -> ev;
+        bf1 = bf0.set(f0, ev);
+        bf1.set(f0, prev.push(slot))
+      } else { bf0 };
       (
         res.ar,
         PathBindingMap(
-          entries: m.entries.push(PathBindingEntry(path:, bindings: res.acc)),
-          index: m.index.set(k, slot),
+          entries: m0.entries.push(PathBindingEntry(path:, bindings: res.acc)),
+          index: m0.index.set(k, slot),
           by_first: bf,
         ),
         true,
@@ -214,8 +218,8 @@ collect_subst_postorder(arena: ClosureEnvArena, root: EnvId) -> [EnvId] = loop {
   initial seen: Set(int) = Set();
   initial .order: [EnvId] = [];
   while stack.len > 0;
-  top = stack[stack.len - 1] else #outOfBounds -> (env_id_empty(), true);
-  rest = stack.slice(0, stack.len - 1);
+  empty_st: [(EnvId, bool)] = [];
+  (rest, top) = stack.pop() else #empty -> (empty_st, (env_id_empty(), true));
   id = top[0];
   ready = top[1];
   if ready {
@@ -262,7 +266,7 @@ local prefix_one(arena: ClosureEnvArena, env_id: EnvId, prefix: [SymId], memo: M
     initial .fs = fs0;
     while i < snap.fields.entries.len;
     e = snap.fields.entries[i] else #outOfBounds -> def_pbe;
-    (ar2, fs2, _) = path_binding_map_merge_one(ar, fs, prefix.concat(e.path), e.bindings);
+    (ar2, fs2, _) = path_binding_map_merge_one(ar, fs, push_eab_syms(prefix, e.path), e.bindings);
     ar' = ar2;
     fs' = fs2;
   };
@@ -430,3 +434,10 @@ arena_project(arena: ClosureEnvArena, root: EnvId, path: [SymId]) -> (
   };
   (run.ar, run.memo.get(root.raw) else #notFound -> env_id_empty())
 };
+
+/// Appends all symbols in [items] onto [dst] in-place (`RC=1`).
+local push_eab_syms(dst: [SymId], items: [SymId]) -> [SymId] = loop i {
+  initial .acc = dst;
+  while i < items.len;
+  acc' = match items[i] { #outOfBounds -> acc, s -> acc.push(s) };
+}.acc;

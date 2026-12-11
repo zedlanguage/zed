@@ -145,6 +145,16 @@ constraints_meet(a: ConstraintsCell, b: ConstraintsCell) -> ConstraintsCell | #n
             #conflict -> #none,
             len_m -> {
               len_val: Interval | #none = match len_m { #none -> #none, #some(lv) -> lv };
+              rels = loop i {
+                initial .acc = a.relations;
+                while i < b.relations.len;
+                acc' = match b.relations[i] { #outOfBounds -> acc, r -> acc.push(r) };
+              }.acc;
+              wrts = loop i {
+                initial .acc = a.written;
+                while i < b.written.len;
+                acc' = match b.written[i] { #outOfBounds -> acc, w -> acc.push(w) };
+              }.acc;
               ConstraintsCell(
                 subject: a.subject,
                 interval: iv_val,
@@ -152,8 +162,8 @@ constraints_meet(a: ConstraintsCell, b: ConstraintsCell) -> ConstraintsCell | #n
                 values: #none,
                 length: len_val,
                 floats: fl_res[0],
-                relations: a.relations.concat(b.relations),
-                written: a.written.concat(b.written),
+                relations: rels,
+                written: wrts,
                 is_user_domain: a.is_user_domain || b.is_user_domain,
               )
             },

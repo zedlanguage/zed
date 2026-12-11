@@ -241,47 +241,7 @@ local eval_root_bounds(
   (res.db, res.mm)
 };
 
-/// Merges two adjacent span-sorted runs in `$O(\text{end} - \text{start})`.
-local merge_span_runs(
-  ast: AstArena,
-  cur: [ExprId],
-  out: [ExprId],
-  start: int,
-  mid: int,
-  end: int,
-) -> [ExprId] = loop {
-  initial i = start;
-  initial j = mid;
-  initial .acc = out;
-  while i < mid || j < end;
-  if i >= mid {
-    acc' = acc.push(cur[j] else #outOfBounds -> 0);
-    j' = j + 1;
-  } else if j >= end {
-    acc' = acc.push(cur[i] else #outOfBounds -> 0);
-    i' = i + 1;
-  } else {
-    ei = cur[i] else #outOfBounds -> 0;
-    ej = cur[j] else #outOfBounds -> 0;
-    (li, si) = match arena_expr_span(ast, ei) {
-      #none -> (0, 0),
-      s -> (if s.end.raw > s.start.raw then s.end.raw - s.start.raw else 0, s.start.raw),
-    };
-    (lj, sj) = match arena_expr_span(ast, ej) {
-      #none -> (0, 0),
-      s -> (if s.end.raw > s.start.raw then s.end.raw - s.start.raw else 0, s.start.raw),
-    };
-    if li < lj || li == lj && (si < sj || si == sj && ei <= ej) {
-      acc' = acc.push(ei);
-      i' = i + 1;
-    } else {
-      acc' = acc.push(ej);
-      j' = j + 1;
-    };
-  };
-}.acc;
-
-/// Sorts expressions by `(span_len, span_start, expr_id)` in `$O(n \log n)`.
+/// Sorts expressions by `(span_len, span_start, expr_id)` in flat `$O(n \log n)$` (`RC=1`).
 local sort_exprs_by_span(ast: AstArena, eids: [ExprId]) -> [ExprId] {
   n = eids.len;
   if n <= 1 { eids } else {
@@ -291,12 +251,36 @@ local sort_exprs_by_span(ast: AstArena, eids: [ExprId]) -> [ExprId] {
       while width < n;
       nxt = loop {
         initial start = 0;
+        initial i = 0;
+        initial j = min(width, n);
         initial .out: [ExprId] = [];
-        while start < n;
+        while out.len < n;
         mid = min(start + width, n);
         end = min(start + width * 2, n);
-        out' = merge_span_runs(ast, cur, out, start, mid, end);
-        start' = end;
+        take_j = if i >= mid { true } else if j >= end { false } else {
+          ei = cur[i] else #outOfBounds -> 0;
+          ej = cur[j] else #outOfBounds -> 0;
+          (li, si) = match arena_expr_span(ast, ei) {
+            #none -> (0, 0),
+            s -> (if s.end.raw > s.start.raw then s.end.raw - s.start.raw else 0, s.start.raw),
+          };
+          (lj, sj) = match arena_expr_span(ast, ej) {
+            #none -> (0, 0),
+            s -> (if s.end.raw > s.start.raw then s.end.raw - s.start.raw else 0, s.start.raw),
+          };
+          !(li < lj || li == lj && (si < sj || si == sj && ei <= ej))
+        };
+        out' = out.push(if take_j then (cur[j] else #outOfBounds -> 0) else (cur[i] else #outOfBounds -> 0));
+        ni = if take_j then i else i + 1;
+        nj = if take_j then j + 1 else j;
+        if ni >= mid && nj >= end {
+          start' = end;
+          i' = end;
+          j' = min(end + width, n);
+        } else {
+          i' = ni;
+          j' = nj;
+        };
       }.out;
       cur' = nxt;
       width' = width * 2;

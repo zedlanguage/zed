@@ -192,18 +192,26 @@ ctx_bind_scoped(ctx: ExprEvalCtx, sym: SymId, bty: AstBindingType) -> ExprEvalCt
 ///
 /// ## Returns
 /// Restored [ExprEvalCtx].
-ctx_restore_scope(ctx: ExprEvalCtx, undo_len: int) -> ExprEvalCtx = loop {
-  initial .c = ctx;
-  while c.scope_undo.len > undo_len;
-  c' = match c.scope_undo.pop() {
-    #empty -> c,
-    pair -> {
-      (sym_raw, prev) = pair[1];
-      next_loc = match prev { #none -> c.locals.remove(sym_raw), old -> c.locals.set(sym_raw, old) };
-      c with { locals = next_loc, scope_undo = pair[0] }
-    },
+ctx_restore_scope(ctx: ExprEvalCtx, undo_len: int) -> ExprEvalCtx {
+  u0 = ctx.scope_undo;
+  loc0 = ctx.locals;
+  ctx0 = ctx with { scope_undo = [], locals = Map() };
+  res = loop {
+    initial .u = u0;
+    initial .loc = loc0;
+    while u.len > undo_len;
+    match u.pop() {
+      #empty -> {
+        break;
+      },
+      (u1, entry) -> {
+        u' = u1;
+        loc' = match entry[1] { #none -> loc.remove(entry[0]), old -> loc.set(entry[0], old) };
+      },
+    };
   };
-}.c;
+  ctx0 with { locals = res.loc, scope_undo = res.u }
+}
 
 /// Records resolved type [bty] for [eid] into `ctx.report.expr_types` and pushes onto `ctx.vals`.
 ///
@@ -426,6 +434,7 @@ extract_ast_interval(
   iv_closed(lo, hi)
 }
 
+/// Lowers a resolved algebra type name [nm] and optional [unit] facet into an `AstBindingType`.
 ///
 /// ## Params
 /// - [env1]: Unit checking environment.

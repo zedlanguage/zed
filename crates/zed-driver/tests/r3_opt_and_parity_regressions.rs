@@ -343,10 +343,8 @@ fn r3_opt_differential_oracle_proves_rewrites_and_rejects_negative_controls() ->
     //    and optimized stripped `< 1 MB` AOT ELF matching original unoptimized `zed-kernel`.
     let opt_src = r#"
 compute(x: int) -> int = {
-    a = (x + 0) * 1;
-    b = (a - 0) + (x - x);
-    c = if true { b + 10 } else { 999 };
-    c + 0
+    m = Map((1, x + 10)).where(v -> true);
+    m[1] else #notFound -> 0
 };
 
 main() -> int = compute(32);

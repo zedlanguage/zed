@@ -145,11 +145,17 @@ fn incremental_session_heap_oom_rolls_back_edits_and_releases_deltas() -> TestRe
     assert_eq!(session.live_heap_objects(), 0);
 
     // Case B: Budget allows 1 delta for unit `a`, then fails when allocating the wave result
-    // inside `commit_wave` callback (exercises line 351 + line 353 + source rollback).
+    // inside `commit_wave` callback (exercises line 351 + line 353 + full metadata rollback).
     session.heap = RtHeap::with_memory_limit(one_digest_bytes);
-    let err_wave = session.apply_edits(&[("a", "fa() -> int = 99;\n")]);
+    let snap_a_before = session.snapshots[0].clone();
+    let errs_before = session.total_syntax_errors;
+    let epoch_before = session.epoch;
+    let err_wave = session.apply_edits(&[("a", "fa( -> int = ???;\n")]);
     assert!(err_wave.is_err());
     assert_eq!(session.sources[0], orig_a);
+    assert_eq!(session.snapshots[0], snap_a_before);
+    assert_eq!(session.total_syntax_errors, errs_before);
+    assert_eq!(session.epoch, epoch_before);
     let _ = session.close()?;
     Ok(())
 }

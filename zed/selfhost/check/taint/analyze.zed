@@ -395,7 +395,7 @@ local violation_le(a: TaintViolation, b: TaintViolation) -> bool = if a.span.fil
   a.span.end.raw <= b.span.end.raw
 };
 
-/// Sorts [vs] deterministically by `(file, start, end)` using iterative `$O(n \log n)` merge sort.
+/// Sorts [vs] deterministically by `(file, start, end)` using flat `$O(n \log n)$` (`RC=1`) merge sort.
 ///
 /// ## Params
 /// - [vs]: Unsorted violations array.
@@ -404,39 +404,38 @@ local violation_le(a: TaintViolation, b: TaintViolation) -> bool = if a.span.fil
 /// Span-sorted violations array.
 local sort_violations_by_span(vs: [TaintViolation]) -> [TaintViolation] = if vs.len <= 1 { vs } else {
   n = vs.len;
+  def_v = make_invalid_facet_violation(span_synthetic());
   loop {
     initial width = 1;
     initial .cur = vs;
     while width < n;
     nxt = loop {
-      initial lo = 0;
-      initial .acc: [TaintViolation] = [];
-      while lo < n;
-      mid = min(lo + width, n);
-      hi = min(lo + width * 2, n);
-      run = loop {
-        initial i = lo;
-        initial j = mid;
-        initial .out: [TaintViolation] = [];
-        while i < mid || j < hi;
-        take_l = if i < mid {
-          if j >= hi { true } else {
-            a = cur[i] else #outOfBounds -> make_invalid_facet_violation(span_synthetic());
-            b = cur[j] else #outOfBounds -> make_invalid_facet_violation(span_synthetic());
-            violation_le(a, b)
-          }
-        } else { false };
-        if take_l {
-          out' = out.push(cur[i] else #outOfBounds -> make_invalid_facet_violation(span_synthetic()));
-          i' = i + 1;
-        } else {
-          out' = out.push(cur[j] else #outOfBounds -> make_invalid_facet_violation(span_synthetic()));
-          j' = j + 1;
-        };
-      }.out;
-      acc' = acc.concat(run);
-      lo' = hi;
-    }.acc;
+      initial start = 0;
+      initial i = 0;
+      initial j = min(width, n);
+      initial .out: [TaintViolation] = [];
+      while out.len < n;
+      mid = min(start + width, n);
+      end = min(start + width * 2, n);
+      take_j = if i >= mid { true } else if j >= end { false } else {
+        a = cur[i] else #outOfBounds -> def_v;
+        b = cur[j] else #outOfBounds -> def_v;
+        !violation_le(a, b)
+      };
+      out' = out.push(
+        if take_j then (cur[j] else #outOfBounds -> def_v) else (cur[i] else #outOfBounds -> def_v),
+      );
+      ni = if take_j then i else i + 1;
+      nj = if take_j then j + 1 else j;
+      if ni >= mid && nj >= end {
+        start' = end;
+        i' = end;
+        j' = min(end + width, n);
+      } else {
+        i' = ni;
+        j' = nj;
+      };
+    }.out;
     cur' = nxt;
     width' = width * 2;
   }.cur

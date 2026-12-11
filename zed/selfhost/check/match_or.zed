@@ -9,7 +9,7 @@ import check.match_repairs.{synthesize_guarded_or_split_repair};
 
 import check.s5b_core.diag_helpers.{e_unreachable_arm};
 
-import check.s5b_core.env.{TypeEnv, env_push_diag};
+import check.s5b_core.env.{TypeEnv, env_push_diag, map_push_tid};
 
 import diag.model.{diag_error, diag_with_repair, diag_with_secondary_label};
 
@@ -84,8 +84,7 @@ flat_atom_index_try_build(arena: TypeArena, ty: TypeId) -> FlatAtomUnionIndex | 
           bare' = bare.insert(tag);
         },
         #atomPayload(tag, pay) -> {
-          cur: [TypeId] = pays.get(tag) else #notFound -> [];
-          pays' = pays.set(tag, cur.push(pay));
+          pays' = map_push_tid(pays, tag, pay);
         },
         _ -> {
           ok' = false;
@@ -111,31 +110,27 @@ pat_has_binders(ast: AstArena, root: PatId, stop_at_nested_or: bool) -> bool {
       },
       #is(pis) -> {
         stack' = rest;
-        found' = match pis.binder { #none -> false, _ -> true };
+        found' = pis.binder is not #none;
       },
       #list(pl) -> {
-        has_r = match pl.rest { #none -> false, _ -> true };
-        if has_r {
+        if pl.rest is not #none {
           stack' = rest;
           found' = true;
         } else {
-          stack' = rest.concat(pl.items);
+          stack' = push_or_pids(rest, pl.items);
         };
       },
       #tuple(items) -> {
-        stack' = rest.concat(items);
+        stack' = push_or_pids(rest, items);
       },
       #or(alts) -> if stop_at_nested_or && pid != root {
         stack' = rest;
       } else {
-        stack' = rest.concat(alts);
+        stack' = push_or_pids(rest, alts);
       },
       #atom(pa) -> {
-        s1 = rest.concat(pa.ordered);
-        s2 = push_field_bind_pats(s1, pa.fields);
-        has_pun = fields_have_shorthand(pa.fields);
-        stack' = s2;
-        if has_pun {
+        stack' = push_field_bind_pats(push_or_pids(rest, pa.ordered), pa.fields);
+        if fields_have_shorthand(pa.fields) {
           found' = true;
         };
       },
@@ -163,7 +158,7 @@ local fields_have_shorthand(fields: [PatField]) -> bool = loop i {
   initial .hit = false;
   while i < fields.len && !hit;
   f = fields[i] else #outOfBounds -> PatField(name: SymId(raw: 0), pat: #none, span: span_synthetic());
-  if match f.pat { #none -> true, _ -> false } {
+  if f.pat is #none {
     hit' = true;
   };
 }.hit;
@@ -223,17 +218,30 @@ guarded_overlap_index_new() -> GuardedOverlapIndex = GuardedOverlapIndex(
   all: [],
 );
 
+/// Appends all pattern handles in [items] onto [dst] in-place (`RC=1`).
+local push_or_pids(dst: [PatId], items: [PatId]) -> [PatId] = loop i {
+  initial .acc = dst;
+  while i < items.len;
+  acc' = match items[i] { #outOfBounds -> acc, v -> acc.push(v) };
+}.acc;
+
+/// Appends all type handles in [items] onto [dst] in-place (`RC=1`).
+local push_or_tids(dst: [TypeId], items: [TypeId]) -> [TypeId] = loop i {
+  initial .acc = dst;
+  while i < items.len;
+  acc' = match items[i] { #outOfBounds -> acc, v -> acc.push(v) };
+}.acc;
+
 /// Checks whether [acc] overlaps previously inserted alternatives inside [ctx_ty], then inserts [acc].
 guarded_overlap_check_insert(idx: GuardedOverlapIndex, arena: TypeArena, ctx_ty: TypeId, acc: TypeId) -> (
   GuardedOverlapIndex,
   TypeArena,
   TypeId | #none,
 ) {
-  empty_tids: [TypeId] = [];
   cands: [TypeId] = match arena_get(arena, acc) {
-    #atom(tag) -> (idx.bare_atoms.get(tag) else #notFound -> empty_tids).concat(idx.wide),
-    #atomPayload(tag, _) -> (idx.payload_atoms.get(tag) else #notFound -> empty_tids).concat(idx.wide),
-    #boolLit(b) -> (if b then idx.bool_true else idx.bool_false).concat(idx.wide),
+    #atom(tag) -> push_or_tids(idx.bare_atoms.get(tag) else #notFound -> [], idx.wide),
+    #atomPayload(tag, _) -> push_or_tids(idx.payload_atoms.get(tag) else #notFound -> [], idx.wide),
+    #boolLit(b) -> push_or_tids(if b then idx.bool_true else idx.bool_false, idx.wide),
     _ -> idx.all,
   };
   (a1, hit) = if cands.len == 0 { (arena, #none) } else {
@@ -244,12 +252,14 @@ guarded_overlap_check_insert(idx: GuardedOverlapIndex, arena: TypeArena, ctx_ty:
   };
   next_idx = match arena_get(a1, acc) {
     #atom(tag) -> {
-      cur: [TypeId] = idx.bare_atoms.get(tag) else #notFound -> [];
-      idx with { bare_atoms = idx.bare_atoms.set(tag, cur.push(acc)), all = idx.all.push(acc) }
+      ba0 = idx.bare_atoms;
+      i0 = idx with { bare_atoms = Map() };
+      i0 with { bare_atoms = map_push_tid(ba0, tag, acc), all = i0.all.push(acc) }
     },
     #atomPayload(tag, _) -> {
-      cur: [TypeId] = idx.payload_atoms.get(tag) else #notFound -> [];
-      idx with { payload_atoms = idx.payload_atoms.set(tag, cur.push(acc)), all = idx.all.push(acc) }
+      pa0 = idx.payload_atoms;
+      i0 = idx with { payload_atoms = Map() };
+      i0 with { payload_atoms = map_push_tid(pa0, tag, acc), all = i0.all.push(acc) }
     },
     #boolLit(b) -> if b { idx with { bool_true = idx.bool_true.push(acc), all = idx.all.push(acc) } } else {
       idx with { bool_false = idx.bool_false.push(acc), all = idx.all.push(acc) }
@@ -461,7 +471,7 @@ check_arm_or_sites(
     #or(top_alts) -> check_top_or_chain(env, ast, it, source, pats, snap, lowered, arm, top_alts),
     _ -> env,
   };
-  has_guard = match arm.guard { #none -> false, _ -> true };
+  has_guard = arm.guard is not #none;
   loop si {
     initial .e = e0;
     while si < or_sites.len;
@@ -476,7 +486,7 @@ check_arm_or_sites(
       );
     if !site.is_top_or_chain {
       alts_opt: [PatId] | #none = match arena_pat(ast, site.ast_pat) { #or(alts) -> alts, _ -> #none };
-      has_alts = match alts_opt { #none -> false, _ -> true };
+      has_alts = alts_opt is not #none;
       if has_alts {
         alts = match alts_opt { #none -> [], xs -> xs };
         e' = check_nested_or_site(e, ast, it, source, pats, snap, lowered, site, alts, has_guard);

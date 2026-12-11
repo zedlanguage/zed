@@ -224,19 +224,32 @@ local step_port_walk(ast: AstArena, ctx: PortWalkCtx, step: PortStep, rest: [Por
   [PortStep],
 ) = match step {
   #pushRegion(r) -> (ctx with { regions = ctx.regions.push(r) }, rest),
-  #popRegion -> (ctx with { regions = match ctx.regions.pop() { #empty -> [], (p, _) -> p } }, rest),
-  #popBinders(n) -> (
-    ctx with {
-      active_for_binders = if n <= ctx.active_for_binders.len { ctx.active_for_binders.slice(0, n) } else {
-        ctx.active_for_binders
-      },
-    },
-    rest,
-  ),
+  #popRegion -> {
+    rs0 = ctx.regions;
+    ctx0 = ctx with { regions = [] };
+    rs1 = match rs0.pop() { #empty -> [], (p, _) -> p };
+    (ctx0 with { regions = rs1 }, rest)
+  },
+  #popBinders(n) -> {
+    bs0 = ctx.active_for_binders;
+    ctx0 = ctx with { active_for_binders = [] };
+    bs1 = loop {
+      initial .s = bs0;
+      while s.len > n;
+      s' = match s.pop() { #empty -> [], (s1, _) -> s1 };
+    }.s;
+    (ctx0 with { active_for_binders = bs1 }, rest)
+  },
   #popScope(pm, sm) -> (port_ctx_rollback_scope(ctx, pm, sm), rest),
   #popHandled(n) -> {
-    ha = if n <= ctx.handled_atoms.len then ctx.handled_atoms.slice(0, n) else ctx.handled_atoms;
-    (ctx with { handled_atoms = ha }, rest)
+    ha0 = ctx.handled_atoms;
+    ctx0 = ctx with { handled_atoms = [] };
+    ha1 = loop {
+      initial .s = ha0;
+      while s.len > n;
+      s' = match s.pop() { #empty -> [], (s1, _) -> s1 };
+    }.s;
+    (ctx0 with { handled_atoms = ha1 }, rest)
   },
   #bindPort(sym, spec) -> (port_ctx_bind_port(ctx, sym, spec), rest),
   #shadowNames(syms) -> {

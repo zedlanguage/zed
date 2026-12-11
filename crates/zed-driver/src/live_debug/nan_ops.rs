@@ -51,6 +51,7 @@ pub(super) fn eval_trace_prim(op: PrimOp, args: &[TraceVal]) -> TraceVal {
         (PrimOp::Gt, [TraceVal::F64(a), TraceVal::F64(b)]) => TraceVal::Bool(a > b),
         (PrimOp::Ge, [TraceVal::F64(a), TraceVal::F64(b)]) => TraceVal::Bool(a >= b),
         (PrimOp::Eq, [TraceVal::Int(a), TraceVal::Int(b)]) => TraceVal::Bool(a == b),
+        (PrimOp::Ne, [TraceVal::Int(a), TraceVal::Int(b)]) => TraceVal::Bool(a != b),
         (PrimOp::Lt, [TraceVal::Int(a), TraceVal::Int(b)]) => TraceVal::Bool(a < b),
         (PrimOp::Le, [TraceVal::Int(a), TraceVal::Int(b)]) => TraceVal::Bool(a <= b),
         (PrimOp::Gt, [TraceVal::Int(a), TraceVal::Int(b)]) => TraceVal::Bool(a > b),

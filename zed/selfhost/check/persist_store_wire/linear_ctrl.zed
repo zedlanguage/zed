@@ -77,9 +77,9 @@ push_simple_children(ast: AstArena, expr: Expr, out: [ExprId]) -> [ExprId] = mat
   #unary(u) -> out.push(u.operand),
   #binary(b) -> out.push(b.lhs).push(b.rhs),
   #infixCall(ic) -> out.push(ic.lhs).push(ic.rhs),
-  #tuple(xs) -> out.concat(xs),
-  #array(xs) -> out.concat(xs),
-  #parBool(pb) -> out.concat(pb.operands),
+  #tuple(xs) -> push_lc_exprs(out, xs),
+  #array(xs) -> push_lc_exprs(out, xs),
+  #parBool(pb) -> push_lc_exprs(out, pb.operands),
   #call(c) -> push_call_args(out.push(c.callee), c.args),
   #methodCall(mc) -> push_call_args(out.push(mc.receiver), mc.args),
   #field(f) -> out.push(f.receiver),
@@ -139,8 +139,7 @@ check_lambda_no_txn_capture(
     initial stack: [ExprId] = [body];
     initial .ds = diags;
     while stack.len > 0;
-    eid = stack[stack.len - 1] else #outOfBounds -> -1;
-    rest = stack.slice(0, stack.len - 1);
+    (rest, eid) = stack.pop() else #empty -> ([], -1);
     d1 = match lookup_expr_resolution(resolved.tables, eid) {
       #resSingle(def_id) -> match outer_state.get(def_id.raw) {
         #live(_) -> {
@@ -283,3 +282,10 @@ check_leaked_loop_txns(
     };
   }.ds
 }
+
+/// Appends all expression handles in [items] onto [dst] in-place (`RC=1`).
+local push_lc_exprs(dst: [ExprId], items: [ExprId]) -> [ExprId] = loop i {
+  initial .acc = dst;
+  while i < items.len;
+  acc' = match items[i] { #outOfBounds -> acc, e -> acc.push(e) };
+}.acc;

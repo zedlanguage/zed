@@ -92,6 +92,23 @@ local is_valid_bijection(order: [int]) -> bool {
   st.ok
 }
 
+/// Appends all target name pairs in [items] onto [dst] in-place (`RC=1`).
+local push_remap_targets(dst: [(int, Utf8String)], items: [(int, Utf8String)]) -> [(
+  int,
+  Utf8String,
+)] = loop i {
+  initial .acc = dst;
+  while i < items.len;
+  acc' = match items[i] { #outOfBounds -> acc, v -> acc.push(v) };
+}.acc;
+
+/// Appends all expression handles in [items] onto [dst] in-place (`RC=1`).
+local push_remap_eids(dst: [ExprId], items: [ExprId]) -> [ExprId] = loop i {
+  initial .acc = dst;
+  while i < items.len;
+  acc' = match items[i] { #outOfBounds -> acc, v -> acc.push(v) };
+}.acc;
+
 /// Checks multi-level output key expressions [out_exprs] + trailing [residue_indices] against the catalog.
 local check_key_map_exprs(
   ctx: WitnessContext,
@@ -107,7 +124,7 @@ local check_key_map_exprs(
     while i < out_exprs.len;
     (ke, tg) = extract_key_expr(ctx, out_exprs[i] else #outOfBounds -> -1);
     ks' = ks.push(ke);
-    ts' = ts.concat(tg);
+    ts' = push_remap_targets(ts, tg);
   };
   ks_all = loop i {
     initial .ks = ex.ks;
@@ -180,48 +197,50 @@ local uses_val_binder(
   val_def: DefId | #none,
 ) -> bool = match val_def {
   #none -> false,
-  vd -> loop {
-    initial stack = roots;
-    initial .hit = false;
-    while stack.len > 0 && !hit;
-    eid = stack[stack.len - 1] else #outOfBounds -> -1;
-    rest = stack.slice(0, stack.len - 1);
-    (st2, h2) = match arena_expr(ast, eid) {
-      #name(_) -> match lookup_expr_resolution(resolved.tables, eid) {
-        #resSingle(d) -> (rest, d.raw == vd.raw),
+  vd -> {
+    empty_eids: [ExprId] = [];
+    loop {
+      initial stack = roots;
+      initial .hit = false;
+      while stack.len > 0 && !hit;
+      (rest, eid) = stack.pop() else #empty -> (empty_eids, -1);
+      (st2, h2) = match arena_expr(ast, eid) {
+        #name(_) -> match lookup_expr_resolution(resolved.tables, eid) {
+          #resSingle(d) -> (rest, d.raw == vd.raw),
+          _ -> (rest, false),
+        },
+        #unary(u) -> (rest.push(u.operand), false),
+        #field(f) -> (rest.push(f.receiver), false),
+        #safeField(f) -> (rest.push(f.receiver), false),
+        #readFacet(f) -> (rest.push(f.receiver), false),
+        #annotated(a) -> (rest.push(a.expr), false),
+        #binary(b) -> (rest.push(b.lhs).push(b.rhs), false),
+        #infixCall(b) -> (rest.push(b.lhs).push(b.rhs), false),
+        #index(ix) -> (rest.push(ix.receiver).push(ix.index), false),
+        #tuple(xs) -> (push_remap_eids(rest, xs), false),
+        #array(xs) -> (push_remap_eids(rest, xs), false),
+        #call(c) -> {
+          s1 = loop i {
+            initial .s = rest.push(c.callee);
+            while i < c.args.len;
+            s' = match c.args[i] { #outOfBounds -> s, a -> match a.value { #none -> s, v -> s.push(v) } };
+          }.s;
+          (s1, false)
+        },
+        #methodCall(mc) -> {
+          s1 = loop i {
+            initial .s = rest.push(mc.receiver);
+            while i < mc.args.len;
+            s' = match mc.args[i] { #outOfBounds -> s, a -> match a.value { #none -> s, v -> s.push(v) } };
+          }.s;
+          (s1, false)
+        },
         _ -> (rest, false),
-      },
-      #unary(u) -> (rest.push(u.operand), false),
-      #field(f) -> (rest.push(f.receiver), false),
-      #safeField(f) -> (rest.push(f.receiver), false),
-      #readFacet(f) -> (rest.push(f.receiver), false),
-      #annotated(a) -> (rest.push(a.expr), false),
-      #binary(b) -> (rest.push(b.lhs).push(b.rhs), false),
-      #infixCall(b) -> (rest.push(b.lhs).push(b.rhs), false),
-      #index(ix) -> (rest.push(ix.receiver).push(ix.index), false),
-      #tuple(xs) -> (rest.concat(xs), false),
-      #array(xs) -> (rest.concat(xs), false),
-      #call(c) -> {
-        s1 = loop i {
-          initial .s = rest.push(c.callee);
-          while i < c.args.len;
-          s' = match c.args[i] { #outOfBounds -> s, a -> match a.value { #none -> s, v -> s.push(v) } };
-        }.s;
-        (s1, false)
-      },
-      #methodCall(mc) -> {
-        s1 = loop i {
-          initial .s = rest.push(mc.receiver);
-          while i < mc.args.len;
-          s' = match mc.args[i] { #outOfBounds -> s, a -> match a.value { #none -> s, v -> s.push(v) } };
-        }.s;
-        (s1, false)
-      },
-      _ -> (rest, false),
-    };
-    stack' = st2;
-    hit' = h2;
-  }.hit,
+      };
+      stack' = st2;
+      hit' = h2;
+    }.hit
+  },
 };
 
 /// Classifies structural move and lineage transform from a certified witness.
@@ -360,7 +379,7 @@ discharge_remap_law(
   in_n = st.in_key_tys.len;
   out_n = out_exprs.len;
   wctx = build_witness_ctx(env0, ast, resolved, interner, injective_fns, unique_fields, r, st);
-  if !(reducer is #none) {
+  if reducer is not #none {
     (env0, discharge_reduced_remap(wctx, out_exprs, in_n, out_n, st.span, source))
   } else {
     match check_key_map_exprs(wctx, out_exprs, [], st.span, source) {

@@ -244,8 +244,9 @@ order_foreign_structs(ast: AstArena, fstructs: [(SymId, [StructField], ParsedStr
           d = dks[j] else #outOfBounds -> -1;
           if d >= 0 && d != i {
             id' = set_int(id, i, (id[i] else #outOfBounds -> 0) + 1);
-            prev: [int] = rd.get(d) else #notFound -> [];
-            rd' = rd.set(d, prev.push(i));
+            ev: [int] = [];
+            prev: [int] = rd.get(d) else #notFound -> ev;
+            rd' = rd.set(d, ev).set(d, prev.push(i));
           };
         };
         indeg' = st.id;
@@ -337,7 +338,7 @@ place_ast_field_with_facets(
         }
       },
     },
-    bw -> if !(facets.explicit_offset is #none) {
+    bw -> if facets.explicit_offset is not #none {
       det = "`with bits(" ++ diag_int_dec(bw) ++ ")` on " ++ ctx ++ " cannot combine with `with at(...)`";
       #err(#invalidAttr(FfiDetailInfo(span:, detail: det)))
     } else {

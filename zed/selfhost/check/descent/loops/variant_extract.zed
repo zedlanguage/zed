@@ -195,7 +195,7 @@ extract_var_updates(
       },
       u -> {
         b = u.base_sym;
-        if !(b is #none) {
+        if b is not #none {
           c = cnt.get(b.raw) else #notFound -> 0;
           cnt' = cnt.set(b.raw, c + 1);
           if !(u.kind is #primedBind) {

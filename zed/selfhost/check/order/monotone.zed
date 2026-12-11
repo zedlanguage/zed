@@ -32,13 +32,12 @@ local classify_key_expr_iter(root: KeyExpr, domain: KeyDomain) -> Monotonicity {
     initial work: [MonoStep] = [#eval(root)];
     initial .vals: [Monotonicity] = [];
     while work.len > 0;
-    step = work[work.len - 1] else #outOfBounds -> #composeOuter(#nonMonotone);
-    rest = work.slice(0, work.len - 1);
+    empty_wk: [MonoStep] = [];
+    (rest, step) = work.pop() else #empty -> (empty_wk, #composeOuter(#nonMonotone));
     match step {
       #composeOuter(outer) -> {
         empty_ms: [Monotonicity] = [];
-        inner = if vals.len > 0 then (vals[vals.len - 1] else #outOfBounds -> #nonMonotone) else #nonMonotone;
-        vp = if vals.len > 0 then vals.slice(0, vals.len - 1) else empty_ms;
+        (vp, inner) = vals.pop() else #empty -> (empty_ms, #nonMonotone);
         vals' = vp.push(monotonicity_compose(outer, inner));
         work' = rest;
       },

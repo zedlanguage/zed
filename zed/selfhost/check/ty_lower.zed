@@ -9,7 +9,7 @@ import check.lit.range.{RangeSpec, lower_range_refinement};
 
 import check.prelude_seed.{lower_prelude_named_type};
 
-import check.s5b_core.env.{TypeEnv, env_push_diag};
+import check.s5b_core.env.{TypeEnv, env_push_diag, split_tids_tail};
 
 import diag.model.{diag_error};
 
@@ -333,71 +333,72 @@ local enter_ast_type(
 local finish_combinator(st: LowerState, step: LowerStep) -> LowerState {
   nev = st.env.arena.never;
   empty_tids: [TypeId] = [];
+  out0 = st.out;
+  st0 = st with { out = [] };
   match step {
     #lsFinishArray -> {
-      (o1, elem) = st.out.pop() else #empty -> (empty_tids, nev);
-      r = arena_array(st.env.arena, elem);
-      st with { env = st.env with { arena = r.arena }, out = o1.push(r.id) }
+      (o1, elem) = out0.pop() else #empty -> (empty_tids, nev);
+      r = arena_array(st0.env.arena, elem);
+      st0 with { env = st0.env with { arena = r.arena }, out = o1.push(r.id) }
     },
     #lsFinishSet -> {
-      (o1, elem) = st.out.pop() else #empty -> (empty_tids, nev);
-      r = arena_set(st.env.arena, elem);
-      st with { env = st.env with { arena = r.arena }, out = o1.push(r.id) }
+      (o1, elem) = out0.pop() else #empty -> (empty_tids, nev);
+      r = arena_set(st0.env.arena, elem);
+      st0 with { env = st0.env with { arena = r.arena }, out = o1.push(r.id) }
     },
     #lsFinishMap -> {
-      (o1, val) = st.out.pop() else #empty -> (empty_tids, nev);
+      (o1, val) = out0.pop() else #empty -> (empty_tids, nev);
       (o2, key) = o1.pop() else #empty -> (empty_tids, nev);
-      r = arena_map(st.env.arena, key, val);
-      st with { env = st.env with { arena = r.arena }, out = o2.push(r.id) }
+      r = arena_map(st0.env.arena, key, val);
+      st0 with { env = st0.env with { arena = r.arena }, out = o2.push(r.id) }
     },
     #lsFinishRangeType -> {
-      (o1, elem) = st.out.pop() else #empty -> (empty_tids, nev);
-      r = arena_range(st.env.arena, elem);
-      st with { env = st.env with { arena = r.arena }, out = o1.push(r.id) }
+      (o1, elem) = out0.pop() else #empty -> (empty_tids, nev);
+      r = arena_range(st0.env.arena, elem);
+      st0 with { env = st0.env with { arena = r.arena }, out = o1.push(r.id) }
     },
     #lsFinishNot -> {
-      (o1, elem) = st.out.pop() else #empty -> (empty_tids, nev);
-      r = ty_neg(st.env.arena, elem);
-      st with { env = st.env with { arena = r.arena }, out = o1.push(r.id) }
+      (o1, elem) = out0.pop() else #empty -> (empty_tids, nev);
+      r = ty_neg(st0.env.arena, elem);
+      st0 with { env = st0.env with { arena = r.arena }, out = o1.push(r.id) }
     },
     #lsFinishTuple(n) -> {
-      start = if st.out.len > n then st.out.len - n else 0;
-      r = arena_tuple(st.env.arena, st.out.slice(start, st.out.len));
-      st with { env = st.env with { arena = r.arena }, out = st.out.slice(0, start).push(r.id) }
+      (o1, elems) = split_tids_tail(out0, n);
+      r = arena_tuple(st0.env.arena, elems);
+      st0 with { env = st0.env with { arena = r.arena }, out = o1.push(r.id) }
     },
     #lsFinishAnd(n) -> {
-      start = if st.out.len > n then st.out.len - n else 0;
-      r = ty_inter(st.env.arena, st.out.slice(start, st.out.len));
-      st with { env = st.env with { arena = r.arena }, out = st.out.slice(0, start).push(r.id) }
+      (o1, elems) = split_tids_tail(out0, n);
+      r = ty_inter(st0.env.arena, elems);
+      st0 with { env = st0.env with { arena = r.arena }, out = o1.push(r.id) }
     },
     #lsFinishOr(n) -> {
-      start = if st.out.len > n then st.out.len - n else 0;
-      r = ty_union(st.env.arena, st.out.slice(start, st.out.len));
-      st with { env = st.env with { arena = r.arena }, out = st.out.slice(0, start).push(r.id) }
+      (o1, elems) = split_tids_tail(out0, n);
+      r = ty_union(st0.env.arena, elems);
+      st0 with { env = st0.env with { arena = r.arena }, out = o1.push(r.id) }
     },
     #lsFinishDiff -> {
-      (o1, rhs) = st.out.pop() else #empty -> (empty_tids, nev);
+      (o1, rhs) = out0.pop() else #empty -> (empty_tids, nev);
       (o2, lhs) = o1.pop() else #empty -> (empty_tids, nev);
-      r = ty_diff(st.env.arena, lhs, rhs);
-      st with { env = st.env with { arena = r.arena }, out = o2.push(r.id) }
+      r = ty_diff(st0.env.arena, lhs, rhs);
+      st0 with { env = st0.env with { arena = r.arena }, out = o2.push(r.id) }
     },
     #lsFinishBoundedArrow(span) -> {
-      (o1, ret) = st.out.pop() else #empty -> (empty_tids, nev);
+      (o1, ret) = out0.pop() else #empty -> (empty_tids, nev);
       (o2, upper) = o1.pop() else #empty -> (empty_tids, nev);
       (o3, lower) = o2.pop() else #empty -> (empty_tids, nev);
-      (e1, tid) = lower_bounded_arrow(st.env, lower, upper, ret, span);
-      st with { env = e1, out = o3.push(tid) }
+      (e1, tid) = lower_bounded_arrow(st0.env, lower, upper, ret, span);
+      st0 with { env = e1, out = o3.push(tid) }
     },
     #lsFinishArrow(n, partial) -> {
-      (o1, ret) = st.out.pop() else #empty -> (empty_tids, nev);
-      start = if o1.len > n then o1.len - n else 0;
-      params = o1.slice(start, o1.len);
+      (o1, ret) = out0.pop() else #empty -> (empty_tids, nev);
+      (o2, params) = split_tids_tail(o1, n);
       r = if partial && params.len == 1 {
-        arena_morphism(st.env.arena, params[0] else #outOfBounds -> nev, ret, true)
-      } else { arena_func(st.env.arena, params, ret) };
-      st with { env = st.env with { arena = r.arena }, out = o1.slice(0, start).push(r.id) }
+        arena_morphism(st0.env.arena, params[0] else #outOfBounds -> nev, ret, true)
+      } else { arena_func(st0.env.arena, params, ret) };
+      st0 with { env = st0.env with { arena = r.arena }, out = o2.push(r.id) }
     },
-    _ -> st,
+    _ -> st0 with { out = out0 },
   }
 }
 
@@ -411,13 +412,13 @@ lower_type_with_subst(
   subst: Map(int, TypeId),
 ) -> (TypeEnv, TypeId) {
   init = LowerState(env:, active_aliases: Set(), work: [#lsEnter(root)], out: []);
-  empty_steps: [LowerStep] = [];
-  empty_tids: [TypeId] = [];
   fin = loop {
     initial .st = init;
     while st.work.len > 0;
-    (w_rest, step) = st.work.pop() else #empty -> (empty_steps, #lsFinishNot);
-    base = st with { work = w_rest };
+    w0 = st.work;
+    st_w = st with { work = [] };
+    (w_rest, step) = w0.pop() else #empty -> ([], #lsFinishNot);
+    base = st_w with { work = w_rest };
     st' = match step {
       #lsEnter(tid) -> enter_ast_type(base, ast, resolved, it, subst, tid),
       #lsFinishAlias(def_id) -> {
@@ -429,35 +430,40 @@ lower_type_with_subst(
         }
       },
       #lsFinishRecord(names) -> {
-        start = if base.out.len > names.len then base.out.len - names.len else 0;
-        ftys = base.out.slice(start, base.out.len);
+        out0 = base.out;
+        b0 = base with { out = [] };
+        (o1, ftys) = split_tids_tail(out0, names.len);
         rfs = loop i {
           initial .fs: [RecordField] = [];
           while i < names.len;
           nm = names[i] else #outOfBounds -> SymId(raw: 0);
-          ft = ftys[i] else #outOfBounds -> base.env.arena.never;
+          ft = ftys[i] else #outOfBounds -> b0.env.arena.never;
           fs' = fs.push(RecordField(name: nm.raw, ty: ft));
         }.fs;
-        r = rec_open(base.env.arena, rfs);
-        base with { env = base.env with { arena = r.arena }, out = base.out.slice(0, start).push(r.id) }
+        r = rec_open(b0.env.arena, rfs);
+        b0 with { env = b0.env with { arena = r.arena }, out = o1.push(r.id) }
       },
       #lsFinishAtomApply(tag, n) -> {
-        start = if base.out.len > n then base.out.len - n else 0;
-        args = base.out.slice(start, base.out.len);
-        (a1, pay) = if args.len == 0 { (base.env.arena, base.env.arena.any) } else if args.len == 1 {
-          (base.env.arena, args[0] else #outOfBounds -> base.env.arena.any)
+        out0 = base.out;
+        b0 = base with { out = [] };
+        (o1, args) = split_tids_tail(out0, n);
+        (a1, pay) = if args.len == 0 { (b0.env.arena, b0.env.arena.any) } else if args.len == 1 {
+          (b0.env.arena, args[0] else #outOfBounds -> b0.env.arena.any)
         } else {
-          tr = arena_tuple(base.env.arena, args);
+          tr = arena_tuple(b0.env.arena, args);
           (tr.arena, tr.id)
         };
         r = arena_atom_payload(a1, tag.raw, pay);
-        base with { env = base.env with { arena = r.arena }, out = base.out.slice(0, start).push(r.id) }
+        b0 with { env = b0.env with { arena = r.arena }, out = o1.push(r.id) }
       },
       #lsFinishRange(lo, kind, hi, span) -> {
-        (o1, base_ty) = base.out.pop() else #empty -> (empty_tids, base.env.arena.never);
+        empty_tids: [TypeId] = [];
+        out0 = base.out;
+        b0 = base with { out = [] };
+        (o1, base_ty) = out0.pop() else #empty -> (empty_tids, b0.env.arena.never);
         spec = RangeSpec(base: base_ty, low: lo, kind:, high: hi, span:);
-        (e1, rty) = lower_range_refinement(base.env, ast, resolved, it, spec);
-        base with { env = e1, out = o1.push(rty) }
+        (e1, rty) = lower_range_refinement(b0.env, ast, resolved, it, spec);
+        b0 with { env = e1, out = o1.push(rty) }
       },
       other -> finish_combinator(base, other),
     };

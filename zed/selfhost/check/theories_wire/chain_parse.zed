@@ -49,8 +49,7 @@ import syntax.ast.ids.{DeclId, ExprId};
 expr_has_chain_or_reflect(ast: AstArena, root: ExprId, interner: StringInterner) -> bool {
   chain_sym = interner_get(interner, "chain");
   reflect_sym = interner_get(interner, "reflect");
-  both_none = match chain_sym { #none -> true, _ -> false }
-    && match reflect_sym { #none -> true, _ -> false };
+  both_none = chain_sym is #none && reflect_sym is #none;
   if both_none { false } else {
     match unwrap_proof_tail(ast, root) {
       #none -> false,

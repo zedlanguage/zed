@@ -288,69 +288,110 @@ walk_state_push_scope(st: WalkState) -> WalkState = st with {
   origin_marks = st.origin_marks.push(st.origin_undo.len),
 };
 
+/// Rolls back `var_structs` undo trail to the popped scope mark (`RC=1`).
+local pop_var_scope(
+  ms0: [int],
+  su0: [(int, #absent | #present(RecvKind | #none))],
+  vs0: Map(int, RecvKind | #none),
+) -> ([int], [(int, #absent | #present(RecvKind | #none))], Map(int, RecvKind | #none)) = match ms0.pop() {
+  #empty -> ([], su0, vs0),
+  (ms, mark) -> {
+    lp = loop {
+      initial .u = su0;
+      initial .vs = vs0;
+      while u.len > mark;
+      match u.pop() {
+        #empty -> {
+          break;
+        },
+        (rest, e) -> {
+          u' = rest;
+          vs' = match e[1] { #absent -> vs.remove(e[0]), #present(v) -> vs.set(e[0], v) };
+        },
+      };
+    };
+    (ms, lp.u, lp.vs)
+  },
+};
+
+/// Rolls back `local_erased_items` undo trail to the popped scope mark (`RC=1`).
+local pop_erased_scope(ms0: [int], eu0: [(int, bool)], es0: Map(int, bool)) -> (
+  [int],
+  [(int, bool)],
+  Map(int, bool),
+) = match ms0.pop() {
+  #empty -> ([], eu0, es0),
+  (ms, mark) -> {
+    lp = loop {
+      initial .u = eu0;
+      initial .es = es0;
+      while u.len > mark;
+      match u.pop() {
+        #empty -> {
+          break;
+        },
+        (rest, e) -> {
+          u' = rest;
+          es' = if e[1] then es.set(e[0], true) else es.remove(e[0]);
+        },
+      };
+    };
+    (ms, lp.u, lp.es)
+  },
+};
+
+/// Rolls back `local_origins` undo trail to the popped scope mark (`RC=1`).
+local pop_origin_scope(ms0: [int], ou0: [(int, CallableOrigin | #none)], os0: Map(int, CallableOrigin)) -> (
+  [int],
+  [(int, CallableOrigin | #none)],
+  Map(int, CallableOrigin),
+) = match ms0.pop() {
+  #empty -> ([], ou0, os0),
+  (ms, mark) -> {
+    lp = loop {
+      initial .u = ou0;
+      initial .os = os0;
+      while u.len > mark;
+      match u.pop() {
+        #empty -> {
+          break;
+        },
+        (rest, e) -> {
+          u' = rest;
+          os' = match e[1] { #none -> os.remove(e[0]), prev -> os.set(e[0], prev) };
+        },
+      };
+    };
+    (ms, lp.u, lp.os)
+  },
+};
+
 /// Pops a lexical scope frame on [st].
 walk_state_pop_scope(st: WalkState) -> WalkState {
-  r1 = match st.scope_marks.pop() {
-    #empty -> (st.scope_marks, st.scope_undo, st.var_structs),
-    (ms, mark) -> {
-      lp = loop {
-        initial .u = st.scope_undo;
-        initial .vs = st.var_structs;
-        while u.len > mark;
-        match u.pop() {
-          #empty -> {
-            break;
-          },
-          (rest, e) -> {
-            u' = rest;
-            vs' = match e[1] { #absent -> vs.remove(e[0]), #present(v) -> vs.set(e[0], v) };
-          },
-        };
-      };
-      (ms, lp.u, lp.vs)
-    },
+  sm0 = st.scope_marks;
+  su0 = st.scope_undo;
+  vs0 = st.var_structs;
+  em0 = st.erased_marks;
+  eu0 = st.erased_undo;
+  es0 = st.local_erased_items;
+  om0 = st.origin_marks;
+  ou0 = st.origin_undo;
+  os0 = st.local_origins;
+  st0 = st with {
+    scope_marks = [],
+    scope_undo = [],
+    var_structs = Map(),
+    erased_marks = [],
+    erased_undo = [],
+    local_erased_items = Map(),
+    origin_marks = [],
+    origin_undo = [],
+    local_origins = Map(),
   };
-  r2 = match st.erased_marks.pop() {
-    #empty -> (st.erased_marks, st.erased_undo, st.local_erased_items),
-    (ms, mark) -> {
-      lp = loop {
-        initial .u = st.erased_undo;
-        initial .es = st.local_erased_items;
-        while u.len > mark;
-        match u.pop() {
-          #empty -> {
-            break;
-          },
-          (rest, e) -> {
-            u' = rest;
-            es' = if e[1] then es.set(e[0], true) else es.remove(e[0]);
-          },
-        };
-      };
-      (ms, lp.u, lp.es)
-    },
-  };
-  r3 = match st.origin_marks.pop() {
-    #empty -> (st.origin_marks, st.origin_undo, st.local_origins),
-    (ms, mark) -> {
-      lp = loop {
-        initial .u = st.origin_undo;
-        initial .os = st.local_origins;
-        while u.len > mark;
-        match u.pop() {
-          #empty -> {
-            break;
-          },
-          (rest, e) -> {
-            u' = rest;
-            os' = match e[1] { #none -> os.remove(e[0]), prev -> os.set(e[0], prev) };
-          },
-        };
-      };
-      (ms, lp.u, lp.os)
-    },
-  };
-  st with {
+  r1 = pop_var_scope(sm0, su0, vs0);
+  r2 = pop_erased_scope(em0, eu0, es0);
+  r3 = pop_origin_scope(om0, ou0, os0);
+  st0 with {
     scope_marks = r1[0],
     scope_undo = r1[1],
     var_structs = r1[2],

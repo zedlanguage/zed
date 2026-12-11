@@ -71,9 +71,13 @@ port_ctx_mark_scope(ctx: PortWalkCtx) -> (int, int) = (ctx.port_undo.len, ctx.sh
 
 /// Rolls back port bindings and shadowed `for` binders to `(port_mark, shadow_mark)`.
 port_ctx_rollback_scope(ctx: PortWalkCtx, port_mark: int, shadow_mark: int) -> PortWalkCtx {
+  undo0 = ctx.port_undo;
+  ps0 = ctx.ports;
+  sh0 = ctx.shadowed_binders;
+  ctx0 = ctx with { ports = Map(), port_undo = [], shadowed_binders = [] };
   res = loop {
-    initial .undo = ctx.port_undo;
-    initial .ps = ctx.ports;
+    initial .undo = undo0;
+    initial .ps = ps0;
     while undo.len > port_mark;
     match undo.pop() {
       #empty -> {
@@ -85,10 +89,12 @@ port_ctx_rollback_scope(ctx: PortWalkCtx, port_mark: int, shadow_mark: int) -> P
       },
     };
   };
-  sh = if shadow_mark <= ctx.shadowed_binders.len { ctx.shadowed_binders.slice(0, shadow_mark) } else {
-    ctx.shadowed_binders
-  };
-  ctx with { ports = res.ps, port_undo = res.undo, shadowed_binders = sh }
+  sh = loop {
+    initial .s = sh0;
+    while s.len > shadow_mark;
+    s' = match s.pop() { #empty -> [], (s1, _) -> s1 };
+  }.s;
+  ctx0 with { ports = res.ps, port_undo = res.undo, shadowed_binders = sh }
 }
 
 /// Checks whether [sym] is currently in `ctx.active_for_binders`.

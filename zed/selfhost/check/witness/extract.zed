@@ -44,7 +44,7 @@ local resolve_ident(ctx: WitnessContext, eid: ExprId, sym: SymId, locals: Map(in
       rdef = resolved_expr_def(ctx.resolved, eid);
       khit = loop i {
         initial .found: int | #none = #none;
-        while i < ctx.key_params.len && match found { #none -> true, _ -> false };
+        while i < ctx.key_params.len && found is #none;
         (ksym, kdef, _) = ctx.key_params[i] else #outOfBounds -> (SymId(raw: 0), #none, ctx.arena.never);
         same = match rdef {
           #none -> sym.raw == ksym.raw,
@@ -195,21 +195,21 @@ local apply_non_eval_frame(frame: Frame, locals: Map(int, KeyExpr), vals: [KeyEx
       (locals, v2.push(combine_binary(op, lhs, rhs)))
     },
     #frTuple(n) -> {
-      start = if vals.len > n then vals.len - n else 0;
-      (locals, vals.slice(0, start).push(#tuple(elems: vals.slice(start, vals.len))))
+      (v_rest, elems) = split_ke_vals(vals, n);
+      (locals, v_rest.push(#tuple(elems:)))
     },
     #frTag(tid) -> {
       (v1, inner) = vals.pop() else #empty -> (empty_ke, opaque_empty());
       (locals, v1.push(#tag(tag_id: tid, inner:)))
     },
     #frVerifiedCall(tid, arity, grade, bij) -> {
-      start = if vals.len > arity then vals.len - arity else 0;
-      vc = #verifiedCall(target_id: tid, args: vals.slice(start, vals.len), grade:, bijective: bij);
-      (locals, vals.slice(0, start).push(vc))
+      (v_rest, args) = split_ke_vals(vals, arity);
+      vc = #verifiedCall(target_id: tid, args:, grade:, bijective: bij);
+      (locals, v_rest.push(vc))
     },
     #frOpaqueCombine(arity, dv) -> {
-      start = if vals.len > arity then vals.len - arity else 0;
-      (locals, vals.slice(0, start).push(merge_opaque(vals.slice(start, vals.len), dv)))
+      (v_rest, args) = split_ke_vals(vals, arity);
+      (locals, v_rest.push(merge_opaque(args, dv)))
     },
     #frBindLocal(sym) -> {
       (v1, bound) = vals.pop() else #empty -> (empty_ke, opaque_empty());
@@ -226,7 +226,7 @@ local apply_non_eval_frame(frame: Frame, locals: Map(int, KeyExpr), vals: [KeyEx
       }.l;
       (l1, v1)
     },
-    #frDropTop -> (locals, if vals.len > 0 then vals.slice(0, vals.len - 1) else vals),
+    #frDropTop -> (locals, match vals.pop() { #empty -> [], (v1, _) -> v1 }),
     #frBlockRestore(saved) -> {
       l1 = loop {
         initial i = saved.len - 1;
@@ -289,4 +289,39 @@ local extract_with_depth(
 extract_key_expr(ctx: WitnessContext, root: ExprId) -> (KeyExpr, CanonicalIdTable) {
   (_, targets, expr) = extract_with_depth(ctx, root, Map(), [], 8);
   (expr, targets)
+}
+
+/// Pops the top [count] key expressions from [xs] in-place (`RC=1`), returning `(rest, popped_in_order)`.
+local split_ke_vals(xs: [KeyExpr], count: int) -> ([KeyExpr], [KeyExpr]) {
+  if count <= 0 { (xs, []) } else if count >= xs.len { ([], xs) } else {
+    popped = loop {
+      initial .s = xs;
+      initial .rev: [KeyExpr] = [];
+      while rev.len < count && s.len > 0;
+      match s.pop() {
+        #empty -> {
+          break;
+        },
+        (s1, v) -> {
+          s' = s1;
+          rev' = rev.push(v);
+        },
+      };
+    };
+    out = loop {
+      initial .r = popped.rev;
+      initial .acc: [KeyExpr] = [];
+      while r.len > 0;
+      match r.pop() {
+        #empty -> {
+          break;
+        },
+        (r1, v) -> {
+          r' = r1;
+          acc' = acc.push(v);
+        },
+      };
+    }.acc;
+    (popped.s, out)
+  }
 }

@@ -21,6 +21,13 @@ import syntax.user_grammar.ir.{
 
 import syntax.user_grammar.verify.{GrammarVerifyReport};
 
+/// Appends all integers in [items] onto [dst] in-place (`RC=1`).
+local push_zug_ints(dst: [int], items: [int]) -> [int] = loop i {
+  initial .acc = dst;
+  while i < items.len;
+  acc' = match items[i] { #outOfBounds -> acc, v -> acc.push(v) };
+}.acc;
+
 /// Appends little-endian 16-bit unsigned integer [v] onto [out].
 local push_u16(out: [int], v: int) -> [int] = out.push(bitAnd(v, 255)).push(bitAnd(shr(v, 8), 255));
 
@@ -63,12 +70,12 @@ local encode_scalar(sc: ScalarType) -> int = match sc {
 
 /// Iteratively collects all captured field `SymId.raw` handles reachable in rule body [root].
 local collect_rule_field_syms(spec: UserGrammarSpec, root: GExprId, unit_interner: StringInterner) -> [int] {
+  empty_gs: [GExprId] = [];
   raw = loop {
     initial stack: [GExprId] = [root];
     initial .out: [int] = [];
     while stack.len > 0;
-    id = stack[stack.len - 1] else #outOfBounds -> -1;
-    rest = stack.slice(0, stack.len - 1);
+    (rest, id) = stack.pop() else #empty -> (empty_gs, -1);
     (st2, o2) = match spec.exprs[id] {
       #outOfBounds -> (rest, out),
       #choice(sl) -> {
@@ -203,7 +210,7 @@ local encode_item(
           #none -> u32_max(),
           us -> us.raw,
         };
-        (endian, len_sym, ts, tags.len, tg.tags.len, tags.concat(tg.tags), ok)
+        (endian, len_sym, ts, tags.len, tg.tags.len, push_zug_ints(tags, tg.tags), ok)
       },
       _ -> (endian, len_sym, tag_sym, tags_start, tags_len, tags, ok),
     };
@@ -238,7 +245,7 @@ local encode_single_expr(
     (push_str_bytes(push_u16(out.push(0), s.byte_len), s), children, tags)
   },
   #bytesLit(bs) -> if bs.len > 65535 { #none } else {
-    (push_u16(out.push(1), bs.len).concat(bs), children, tags)
+    (push_zug_ints(push_u16(out.push(1), bs.len), bs), children, tags)
   },
   #charClass(cc) -> {
     tag = match cc { #alpha -> 0, #digit -> 1, #alnum -> 2, #space -> 3, #any -> 4 };
@@ -252,13 +259,13 @@ local encode_single_expr(
   #seq(sl) -> {
     slice = spec_child_slice(spec, sl.start, sl.len);
     if slice.len > 65535 || children.len > u32_max() { #none } else {
-      (push_u16(push_u32(out.push(5), children.len), slice.len), children.concat(slice), tags)
+      (push_u16(push_u32(out.push(5), children.len), slice.len), push_zug_ints(children, slice), tags)
     }
   },
   #choice(sl) -> {
     slice = spec_child_slice(spec, sl.start, sl.len);
     if slice.len > 65535 || children.len > u32_max() { #none } else {
-      (push_u16(push_u32(out.push(6), children.len), slice.len), children.concat(slice), tags)
+      (push_u16(push_u32(out.push(6), children.len), slice.len), push_zug_ints(children, slice), tags)
     }
   },
   #item(it) -> {

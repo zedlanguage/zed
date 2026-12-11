@@ -243,7 +243,7 @@ local collect_decides_decls(
   (annots, inner_id) = peel_decl_annots(ast, raw_id);
   dec_an: Annot | #none = loop j {
     initial .hit: Annot | #none = #none;
-    while j < annots.len && match hit { #none -> true, _ -> false };
+    while j < annots.len && hit is #none;
     a = annots[j]
       else #outOfBounds -> Annot(name: SymId(raw: -1), args: [], has_parens: false, span: span_synthetic());
     if match interner_resolve(interner, a.name) { #none -> false, n -> n == "decides" } {
@@ -326,11 +326,11 @@ check_unit_theories(
   decl_defs: Map(DeclId, DefId),
   interner: StringInterner,
 ) -> (TheoriesWireSummary | #none, DiagBag) {
-  none_present = match interner_get(interner, "theory") { #none -> true, _ -> false }
-    && match interner_get(interner, "model") { #none -> true, _ -> false }
-    && match interner_get(interner, "chain") { #none -> true, _ -> false }
-    && match interner_get(interner, "decides") { #none -> true, _ -> false }
-    && match interner_get(interner, "reflect") { #none -> true, _ -> false };
+  none_present = interner_get(interner, "theory") is #none
+    && interner_get(interner, "model") is #none
+    && interner_get(interner, "chain") is #none
+    && interner_get(interner, "decides") is #none
+    && interner_get(interner, "reflect") is #none;
   if none_present { (#none, diags) } else {
     s0 = theories_wire_summary_new();
     (s1, d1, zeros) = collect_and_register_theories(s0, arena, diags, ast, top_decls, interner);

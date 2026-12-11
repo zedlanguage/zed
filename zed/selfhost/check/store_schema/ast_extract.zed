@@ -144,7 +144,7 @@ local apply_store_facet(
   args: [CallArg],
   sp: Span,
 ) -> StoreFacetAcc = if fnm == "store" {
-  if match acc.store_info { #none -> false, _ -> true } {
+  if acc.store_info is not #none {
     acc with { err = diag_error(e_store_binding_contract(), sp, "duplicate `with store(...)` facet") }
   } else {
     match parse_store_args(ast, it, args, sp) {
@@ -153,7 +153,7 @@ local apply_store_facet(
     }
   }
 } else if fnm == "commit" {
-  if match acc.commit_s { #none -> false, _ -> true } {
+  if acc.commit_s is not #none {
     acc with { err = diag_error(e_store_binding_contract(), sp, "duplicate `with commit(...)` facet") }
   } else {
     match parse_single_atom(ast, it, args) {
@@ -166,7 +166,7 @@ local apply_store_facet(
     }
   }
 } else if fnm == "commitMode" {
-  if match acc.commit_m { #none -> false, _ -> true } {
+  if acc.commit_m is not #none {
     acc with { err = diag_error(e_store_binding_contract(), sp, "duplicate commitMode facet") }
   } else {
     match parse_single_atom(ast, it, args) {
@@ -179,7 +179,7 @@ local apply_store_facet(
     }
   }
 } else if fnm == "check" {
-  if match acc.drift_c { #none -> false, _ -> true } {
+  if acc.drift_c is not #none {
     acc with { err = diag_error(e_store_binding_contract(), sp, "duplicate check facet") }
   } else {
     match parse_single_atom(ast, it, args) {
@@ -198,7 +198,7 @@ extract_store_facet_from_ast(ast: AstArena, root: ExprId, it: StringInterner) ->
     initial .cur = root;
     initial .acc = init_acc;
     initial .done = false;
-    while !done && match acc.err { #none -> true, _ -> false };
+    while !done && acc.err is #none;
     match arena_expr(ast, cur) {
       #withFacet(wf) -> {
         sp = match arena_expr_span(ast, cur) { #none -> span_synthetic(), s -> s };

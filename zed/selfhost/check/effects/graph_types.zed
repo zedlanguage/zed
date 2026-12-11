@@ -300,7 +300,7 @@ gb_register_params(gb: GraphBuild, node_id: int, params: [Param], has_receiver: 
                 oi1 = if pol.order_indep && !pol.clock && !name_clk {
                   g1.order_independent_ports.insert(d.raw)
                 } else { g1.order_independent_ports };
-                has_comm = match pol.commute { #none -> false, _ -> true };
+                has_comm = pol.commute is not #none;
                 pc1 = if has_comm then g1.port_commutes.set(d.raw, pol.commute) else g1.port_commutes;
                 pcn1 = if has_comm { g1.port_commutes_by_name.set(p.name.raw, pol.commute) } else {
                   g1.port_commutes_by_name

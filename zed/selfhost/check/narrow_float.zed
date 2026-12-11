@@ -241,7 +241,7 @@ try_narrow_float_cmp(env: TypeEnv, ctx: NarrowCtx, raw_op: CmpOp, truthy: bool, 
             }
           } else {
             fy = float_from_scalar(env_scalar_domain(env, y_def));
-            has_any = match fx { #none -> match fy { #none -> false, _ -> true }, _ -> true };
+            has_any = match fx { #none -> fy is not #none, _ -> true };
             if !has_any { (env, false) } else {
               (narrow_float_two_var(env, x_def, y_def, fx, fy, raw_op, truthy), true)
             }

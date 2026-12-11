@@ -93,10 +93,10 @@ local tensor_shape_eq(a: TensorShape, b: TensorShape) -> bool = if a.axes.len !=
 /// ## Returns
 /// Updated `LinalgEvalCtx`.
 local finish_array(ctx: LinalgEvalCtx, eid: ExprId, count: int, span: Span) -> LinalgEvalCtx {
-  st = if count >= ctx.vals.len then 0 else ctx.vals.len - count;
-  rest = ctx.vals.slice(0, st);
-  elems = ctx.vals.slice(st, ctx.vals.len);
-  c0 = ctx with { vals = rest };
+  vs0 = ctx.vals;
+  ctx0 = ctx with { vals = [] };
+  (rest, elems) = split_la_vals(vs0, count);
+  c0 = ctx0 with { vals = rest };
   f0 = elems[0] else #outOfBounds -> #none;
   match f0 {
     #none -> c0 with { vals = c0.vals.push(#none) },
@@ -121,8 +121,16 @@ local finish_array(ctx: LinalgEvalCtx, eid: ExprId, count: int, span: Span) -> L
           } else { ds },
         };
       }.ds;
-      axes: [ShapeAxis] = [axis_unnamed(size_from_int(count))].concat(first.tensor.shape.axes);
-      lu: [LevelUnitMap | #none] = [#none].concat(first.tensor.level_units);
+      axes: [ShapeAxis] = loop i {
+        initial .acc = [axis_unnamed(size_from_int(count))];
+        while i < first.tensor.shape.axes.len;
+        acc' = match first.tensor.shape.axes[i] { #outOfBounds -> acc, ax -> acc.push(ax) };
+      }.acc;
+      lu: [LevelUnitMap | #none] = loop i {
+        initial .acc: [LevelUnitMap | #none] = [#none];
+        while i < first.tensor.level_units.len;
+        acc' = match first.tensor.level_units[i] { #outOfBounds -> acc, u -> acc.push(u) };
+      }.acc;
       ty = ast_linalg_dense(
         TensorType(
           carrier: first.tensor.carrier,
@@ -150,10 +158,12 @@ local finish_array(ctx: LinalgEvalCtx, eid: ExprId, count: int, span: Span) -> L
 /// ## Returns
 /// Updated [LinalgEvalCtx].
 local finish_binary_step(ctx: LinalgEvalCtx, eid: ExprId, op: BinOp, sp: Span) -> LinalgEvalCtx {
-  empty_vals: [AstLinalgType | #none] = [];
-  (v1, rhs) = match ctx.vals.pop() { #empty -> (empty_vals, #none), p -> p };
-  (v2, lhs) = match v1.pop() { #empty -> (empty_vals, #none), p -> p };
-  c1 = ctx with { vals = v2 };
+  empty_vs: [AstLinalgType | #none] = [];
+  vs0 = ctx.vals;
+  ctx0 = ctx with { vals = [] };
+  (v1, rhs) = vs0.pop() else #empty -> (empty_vs, #none);
+  (v2, lhs) = v1.pop() else #empty -> (empty_vs, #none);
+  c1 = ctx0 with { vals = v2 };
   match lhs {
     #none -> c1 with { vals = c1.vals.push(#none) },
     l -> match rhs {
@@ -203,10 +213,10 @@ local finish_call_step(
   ans: [Utf8String | #none],
   sp: Span,
 ) -> LinalgEvalCtx {
-  st = if aes.len >= ctx.vals.len then 0 else ctx.vals.len - aes.len;
-  rest = ctx.vals.slice(0, st);
-  avals = ctx.vals.slice(st, ctx.vals.len);
-  c1 = ctx with { vals = rest };
+  vs0 = ctx.vals;
+  ctx0 = ctx with { vals = [] };
+  (rest, avals) = split_la_vals(vs0, aes.len);
+  c1 = ctx0 with { vals = rest };
   match structured_kind_from_prelude_name(cname) {
     #none -> match dispatch_linalg_call(c1, ast, ast_it, cname, aes, avals, sp) {
       #none -> c1 with { vals = c1.vals.push(#none) },
@@ -249,23 +259,24 @@ local finish_call_step(
 /// ## Returns
 /// Updated `LinalgEvalCtx`.
 local finish_unary_linalg(ctx: LinalgEvalCtx, eid: ExprId, op: UnaryOp, sp: Span) -> LinalgEvalCtx {
-  empty_vals: [AstLinalgType | #none] = [];
-  (v1, val) = match ctx.vals.pop() { #empty -> (empty_vals, #none), p -> p };
-  c1 = ctx with { vals = v1 };
-  if op != #neg { c1 with { vals = c1.vals.push(#none) } } else {
+  empty_vs: [AstLinalgType | #none] = [];
+  vs0 = ctx.vals;
+  ctx0 = ctx with { vals = [] };
+  (v1, val) = vs0.pop() else #empty -> (empty_vs, #none);
+  if op != #neg { ctx0 with { vals = v1.push(#none) } } else {
     match val {
-      #none -> c1 with { vals = c1.vals.push(#none) },
+      #none -> ctx0 with { vals = v1.push(#none) },
       v -> match check_tensor_neg(v.tensor, sp) {
         #ok(tensor) -> {
           out = ast_linalg_structured(tensor, closure_neg(v.structure));
-          c1 with {
-            report = c1.report with { expr_types = c1.report.expr_types.set(eid, out) },
-            vals = c1.vals.push(out),
+          ctx0 with {
+            report = ctx0.report with { expr_types = ctx0.report.expr_types.set(eid, out) },
+            vals = v1.push(out),
           }
         },
-        #err(d) -> c1 with {
-          report = c1.report with { diagnostics = c1.report.diagnostics.push(d) },
-          vals = c1.vals.push(#none),
+        #err(d) -> ctx0 with {
+          report = ctx0.report with { diagnostics = ctx0.report.diagnostics.push(d) },
+          vals = v1.push(#none),
         },
       },
     }
@@ -291,16 +302,20 @@ local step_linalg(
   #enter(eid) -> enter_expr(ctx, ast, ast_it, eid),
   #enterDecl(did) -> enter_decl(ctx, ast, ast_it, did),
   #bindLocal(sym, ann) -> {
-    empty_vals: [AstLinalgType | #none] = [];
-    (v1, val) = match ctx.vals.pop() { #empty -> (empty_vals, #none), p -> p };
-    c1 = ctx with { vals = v1 };
+    empty_vs: [AstLinalgType | #none] = [];
+    vs0 = ctx.vals;
+    ctx0 = ctx with { vals = [] };
+    (v1, val) = vs0.pop() else #empty -> (empty_vs, #none);
+    c1 = ctx0 with { vals = v1 };
     chosen = match ann { #none -> val, a -> a };
     match chosen { #none -> c1, lty -> linalg_ctx_bind_scoped(c1, sym, lty) }
   },
   #dropValue -> {
-    empty_vals: [AstLinalgType | #none] = [];
-    (v1, _v) = match ctx.vals.pop() { #empty -> (empty_vals, #none), p -> p };
-    ctx with { vals = v1 }
+    empty_vs: [AstLinalgType | #none] = [];
+    vs0 = ctx.vals;
+    ctx0 = ctx with { vals = [] };
+    (v1, _v) = vs0.pop() else #empty -> (empty_vs, #none);
+    ctx0 with { vals = v1 }
   },
   #restoreScope(ul) -> linalg_ctx_restore_scope(ctx, ul),
   #finishBlock(has_tail, ul) -> {
@@ -308,39 +323,41 @@ local step_linalg(
     if !has_tail then c1 with { vals = c1.vals.push(#none) } else c1
   },
   #finishIf(eid, has_else) -> {
-    empty_vals: [AstLinalgType | #none] = [];
-    (v1, ev) = if has_else { match ctx.vals.pop() { #empty -> (empty_vals, #none), p -> p } } else {
-      (ctx.vals, #none)
-    };
-    (v2, tv) = match v1.pop() { #empty -> (empty_vals, #none), p -> p };
-    (v3, _cond) = match v2.pop() { #empty -> (empty_vals, #none), p -> p };
+    empty_vs: [AstLinalgType | #none] = [];
+    vs0 = ctx.vals;
+    ctx0 = ctx with { vals = [] };
+    (v1, ev) = if has_else { vs0.pop() else #empty -> (empty_vs, #none) } else { (vs0, #none) };
+    (v2, tv) = v1.pop() else #empty -> (empty_vs, #none);
+    (v3, _cond) = v2.pop() else #empty -> (empty_vs, #none);
     res = match tv { #none -> ev, t -> t };
     rep1 = match res {
-      #none -> ctx.report,
-      r -> ctx.report with { expr_types = ctx.report.expr_types.set(eid, r) },
+      #none -> ctx0.report,
+      r -> ctx0.report with { expr_types = ctx0.report.expr_types.set(eid, r) },
     };
-    ctx with { report = rep1, vals = v3.push(res) }
+    ctx0 with { report = rep1, vals = v3.push(res) }
   },
   #finishBranchMerge(eid, cnt) -> {
-    st = if cnt >= ctx.vals.len then 0 else ctx.vals.len - cnt;
-    rest = ctx.vals.slice(0, st);
-    slice = ctx.vals.slice(st, ctx.vals.len);
+    vs0 = ctx.vals;
+    ctx0 = ctx with { vals = [] };
+    (rest, slice) = split_la_vals(vs0, cnt);
     res = loop i {
       initial .found: AstLinalgType | #none = #none;
-      while i < slice.len && match found { #none -> true, _ -> false };
+      while i < slice.len && found is #none;
       found' = slice[i] else #outOfBounds -> #none;
     }.found;
     rep1 = match res {
-      #none -> ctx.report,
-      r -> ctx.report with { expr_types = ctx.report.expr_types.set(eid, r) },
+      #none -> ctx0.report,
+      r -> ctx0.report with { expr_types = ctx0.report.expr_types.set(eid, r) },
     };
-    ctx with { report = rep1, vals = rest.push(res) }
+    ctx0 with { report = rep1, vals = rest.push(res) }
   },
   #finishUnary(eid, op, sp) -> finish_unary_linalg(ctx, eid, op, sp),
   #finishBinary(eid, op, sp) -> finish_binary_step(ctx, eid, op, sp),
   #finishDiscard(drop_cnt, undo_opt) -> {
-    st = if drop_cnt >= ctx.vals.len then 0 else ctx.vals.len - drop_cnt;
-    c1 = ctx with { vals = ctx.vals.slice(0, st) };
+    vs0 = ctx.vals;
+    ctx0 = ctx with { vals = [] };
+    (rest, _) = split_la_vals(vs0, drop_cnt);
+    c1 = ctx0 with { vals = rest };
     c2 = match undo_opt { #none -> c1, ul -> linalg_ctx_restore_scope(c1, ul) };
     c2 with { vals = c2.vals.push(#none) }
   },
@@ -389,14 +406,56 @@ eval_linalg_body_iter(
   done = loop {
     initial .c = init_ctx;
     while c.work.len > 0;
-    c' = match c.work.pop() {
-      #empty -> c,
-      pair -> step_linalg(c with { work = pair[0] }, ast, ast_it, pair[1]),
+    w0 = c.work;
+    c0 = c with { work = [] };
+    c' = match w0.pop() {
+      #empty -> c0,
+      pair -> step_linalg(c0 with { work = pair[0] }, ast, ast_it, pair[1]),
     };
   }.c;
   c_clean = linalg_ctx_restore_scope(done, 0);
   diags_final = tracker_finalize(c_clean.constraints, c_clean.unifier, c_clean.report.diagnostics);
   rep_final = c_clean.report with { diagnostics = diags_final };
-  (_, top_v) = match c_clean.vals.pop() { #empty -> ([], #none), p -> p };
+  top_v = if c_clean.vals.len > 0 { c_clean.vals[c_clean.vals.len - 1] else #outOfBounds -> #none } else {
+    #none
+  };
   (c_clean.env, c_clean.unit_it, c_clean.unifier, c_clean.scope, top_v, rep_final)
+}
+
+/// Pops the top [count] values from [xs] in-place (`RC=1`), returning `(rest, popped_in_order)`.
+local split_la_vals(xs: [AstLinalgType | #none], count: int) -> (
+  [AstLinalgType | #none],
+  [AstLinalgType | #none],
+) {
+  if count <= 0 { (xs, []) } else if count >= xs.len { ([], xs) } else {
+    popped = loop {
+      initial .s = xs;
+      initial .rev: [AstLinalgType | #none] = [];
+      while rev.len < count && s.len > 0;
+      match s.pop() {
+        #empty -> {
+          break;
+        },
+        (s1, v) -> {
+          s' = s1;
+          rev' = rev.push(v);
+        },
+      };
+    };
+    tail = loop {
+      initial .r = popped.rev;
+      initial .out: [AstLinalgType | #none] = [];
+      while r.len > 0;
+      match r.pop() {
+        #empty -> {
+          break;
+        },
+        (r1, v) -> {
+          r' = r1;
+          out' = out.push(v);
+        },
+      };
+    }.out;
+    (popped.s, tail)
+  }
 }

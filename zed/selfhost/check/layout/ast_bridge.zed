@@ -142,7 +142,16 @@ local validate_type_layout(
     },
   },
   dims -> match lower_shape_dims(dims, ast, interner, unifier_new(), size_var_scope_new()) {
-    #err(ds) -> report with { diagnostics = report.diagnostics.concat(ds) },
+    #err(ds) -> {
+      d0 = report.diagnostics;
+      r0 = report with { diagnostics = [] };
+      d1 = loop i {
+        initial .acc = d0;
+        while i < ds.len;
+        acc' = match ds[i] { #outOfBounds -> acc, d -> acc.push(d) };
+      }.acc;
+      r0 with { diagnostics = d1 }
+    },
     #ok(r) -> {
       shape = r[2];
       res = match parsed {
@@ -193,7 +202,7 @@ local validate_expr_layout_facet(
       dup = loop i {
         initial .seen: Set(int) = Set();
         initial .err: DiagDoc | #none = #none;
-        while i < axes.len && match err { #none -> true, _ -> false };
+        while i < axes.len && err is #none;
         sym = axes[i] else #outOfBounds -> SymId(raw: 0);
         if seen.contains(sym.raw) {
           s = match interner_resolve(interner, sym) { #none -> "?", t -> t };
@@ -342,10 +351,13 @@ check_ast_layouts(ast: AstArena, top_decls: [DeclId], interner: StringInterner) 
     initial .w = init_w;
     while w.queues.decl_work.len > 0 || w.queues.type_work.len > 0 || w.queues.expr_work.len > 0;
     w' = if w.queues.decl_work.len > 0 {
-      match w.queues.decl_work.pop() {
-        #empty -> w,
+      qs0 = w.queues;
+      dw0 = qs0.decl_work;
+      w0 = w with { queues = qs0 with { decl_work = [] } };
+      match dw0.pop() {
+        #empty -> w0,
         pair -> {
-          w1 = w with { queues = w.queues with { decl_work = pair[0] } };
+          w1 = w0 with { queues = w0.queues with { decl_work = pair[0] } };
           match arena_decl(ast, pair[1]) {
             #none -> w1,
             decl -> w1 with { queues = push_decl_children(decl, w1.queues) },
@@ -353,14 +365,30 @@ check_ast_layouts(ast: AstArena, top_decls: [DeclId], interner: StringInterner) 
         },
       }
     } else if w.queues.type_work.len > 0 {
-      match w.queues.type_work.pop() {
-        #empty -> w,
-        pair -> visit_type(w with { queues = w.queues with { type_work = pair[0] } }, ast, interner, pair[1]),
+      qs0 = w.queues;
+      tw0 = qs0.type_work;
+      w0 = w with { queues = qs0 with { type_work = [] } };
+      match tw0.pop() {
+        #empty -> w0,
+        pair -> visit_type(
+          w0 with { queues = w0.queues with { type_work = pair[0] } },
+          ast,
+          interner,
+          pair[1],
+        ),
       }
     } else {
-      match w.queues.expr_work.pop() {
-        #empty -> w,
-        pair -> visit_expr(w with { queues = w.queues with { expr_work = pair[0] } }, ast, interner, pair[1]),
+      qs0 = w.queues;
+      ew0 = qs0.expr_work;
+      w0 = w with { queues = qs0 with { expr_work = [] } };
+      match ew0.pop() {
+        #empty -> w0,
+        pair -> visit_expr(
+          w0 with { queues = w0.queues with { expr_work = pair[0] } },
+          ast,
+          interner,
+          pair[1],
+        ),
       }
     };
   }.w.report

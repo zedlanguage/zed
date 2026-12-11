@@ -13,6 +13,7 @@ import check.inexact.lattice_a.{PrecisionLevel, origin_arena_push_site, precisio
 import check.inexact.transfer_a.{
   CallArgEval,
   TransferCtx,
+  ValInfo,
   check_map_key_warning,
   val_info_exact,
   val_info_join,
@@ -40,8 +41,11 @@ import syntax.ast.ids.{ExprId};
 /// Pair `(updated_table, updated_state)`.
 finish_lambda(table: PrecisionTable, st: EvalState, eid: ExprId, mark: int) -> (PrecisionTable, EvalState) {
   st1 = exit_scope(st, mark);
-  (vs1, body_v) = pop_val(st1.vals);
-  (t1, rs1, out_v) = match st1.return_stack.pop() {
+  vs0 = st1.vals;
+  rs0 = st1.return_stack;
+  st2 = st1 with { vals = [], return_stack = [] };
+  (vs1, body_v) = pop_val(vs0);
+  (t1, rs1, out_v) = match rs0.pop() {
     #empty -> (table, [], body_v),
     pair -> match pair[1] {
       #none -> (table, pair[0], body_v),
@@ -51,7 +55,7 @@ finish_lambda(table: PrecisionTable, st: EvalState, eid: ExprId, mark: int) -> (
       },
     },
   };
-  record_expr_val(t1, st1 with { vals = vs1, return_stack = rs1 }, eid, out_v)
+  record_expr_val(t1, st2 with { vals = vs1, return_stack = rs1 }, eid, out_v)
 }
 
 /// Pops `arg_specs.len` values and evaluates a direct function call.
@@ -74,9 +78,9 @@ finish_call(
   callee_id: ExprId,
   arg_specs: [ArgSpec],
 ) -> (PrecisionTable, EvalState) {
-  start = if arg_specs.len >= st.vals.len then 0 else st.vals.len - arg_specs.len;
-  rest = st.vals.slice(0, start);
-  vs = st.vals.slice(start, st.vals.len);
+  vs0 = st.vals;
+  st0 = st with { vals = [] };
+  (rest, vs) = split_ef_vals(vs0, arg_specs.len);
   def_sp = ArgSpec(label: #none, expr_id: #none);
   evals = loop i {
     initial .out: [CallArgEval] = [];
@@ -86,7 +90,7 @@ finish_call(
     out' = out.push(CallArgEval(label: sp.label, expr_id: sp.expr_id, val: v));
   }.out;
   (t1, res) = transfer_call(ctx, table, expr_id, callee_id, evals);
-  record_expr_val(t1, st with { vals = rest }, expr_id, res)
+  record_expr_val(t1, st0 with { vals = rest }, expr_id, res)
 }
 
 /// Pops receiver + arguments and evaluates a method call.
@@ -111,9 +115,9 @@ finish_method_call(
   recv_id: ExprId,
   arg_specs: [ArgSpec],
 ) -> (PrecisionTable, EvalState) {
-  start = if arg_specs.len >= st.vals.len then 0 else st.vals.len - arg_specs.len;
-  pre = st.vals.slice(0, start);
-  vs = st.vals.slice(start, st.vals.len);
+  vs0 = st.vals;
+  st0 = st with { vals = [] };
+  (pre, vs) = split_ef_vals(vs0, arg_specs.len);
   (rest, recv) = pop_val(pre);
   def_sp = ArgSpec(label: #none, expr_id: #none);
   evals = loop i {
@@ -124,7 +128,7 @@ finish_method_call(
     out' = out.push(CallArgEval(label: sp.label, expr_id: sp.expr_id, val: v));
   }.out;
   (t1, res) = transfer_method_call(ctx, table, expr_id, method, recv_id, recv, evals);
-  record_expr_val(t1, st with { vals = rest }, expr_id, res)
+  record_expr_val(t1, st0 with { vals = rest }, expr_id, res)
 }
 
 /// Joins [count] top values on `st.vals` and records result for [eid].
@@ -138,9 +142,9 @@ finish_method_call(
 /// ## Returns
 /// Pair `(updated_table, updated_state)`.
 finish_join(table: PrecisionTable, st: EvalState, eid: ExprId, count: int) -> (PrecisionTable, EvalState) {
-  start = if count >= st.vals.len then 0 else st.vals.len - count;
-  rest = st.vals.slice(0, start);
-  parts = st.vals.slice(start, st.vals.len);
+  vs0 = st.vals;
+  st0 = st with { vals = [] };
+  (rest, parts) = split_ef_vals(vs0, count);
   j = loop i {
     initial .t = table;
     initial .acc = val_info_exact(false);
@@ -150,7 +154,7 @@ finish_join(table: PrecisionTable, st: EvalState, eid: ExprId, count: int) -> (P
     t' = t1;
     acc' = v1;
   };
-  record_expr_val(j.t, st with { vals = rest }, eid, j.acc)
+  record_expr_val(j.t, st0 with { vals = rest }, eid, j.acc)
 }
 
 /// Finishes `base with facet(...)` expression precision tagging.
@@ -173,7 +177,9 @@ finish_with_facet(
   facet: SymId,
   level: PrecisionLevel | #none,
 ) -> (PrecisionTable, EvalState) {
-  (vs1, v0) = pop_val(st.vals);
+  vs0 = st.vals;
+  st0 = st with { vals = [] };
+  (vs1, v0) = pop_val(vs0);
   (t1, v1) = match level {
     #none -> (table, v0),
     lvl -> {
@@ -185,7 +191,7 @@ finish_with_facet(
       } else { (table, v0 with { level = precision_join(v0.level, lvl) }) }
     },
   };
-  record_expr_val(t1, st with { vals = vs1 }, expr_id, v1)
+  record_expr_val(t1, st0 with { vals = vs1 }, expr_id, v1)
 }
 
 /// Finishes `@annot expr` precision tagging.
@@ -206,7 +212,9 @@ finish_annotated(
   expr_id: ExprId,
   level: PrecisionLevel | #none,
 ) -> (PrecisionTable, EvalState) {
-  (vs1, v0) = pop_val(st.vals);
+  vs0 = st.vals;
+  st0 = st with { vals = [] };
+  (vs1, v0) = pop_val(vs0);
   (t1, v1) = match level {
     #none -> (table, v0),
     lvl -> {
@@ -215,7 +223,7 @@ finish_annotated(
       (table with { origins = origs }, v0 with { level = precision_join(v0.level, lvl), origin = oid })
     },
   };
-  record_expr_val(t1, st with { vals = vs1 }, expr_id, v1)
+  record_expr_val(t1, st0 with { vals = vs1 }, expr_id, v1)
 }
 
 /// Finishes `recv`idx``, checking map-key warning on `idx` and propagating `recv`.
@@ -232,11 +240,13 @@ finish_index(ctx: TransferCtx, table: PrecisionTable, st: EvalState, eid: ExprId
   PrecisionTable,
   EvalState,
 ) {
-  (vs1, idx) = pop_val(st.vals);
+  vs0 = st.vals;
+  st0 = st with { vals = [] };
+  (vs1, idx) = pop_val(vs0);
   (vs2, recv) = pop_val(vs1);
   sp = match arena_expr_span(ctx.ast, eid) { #none -> span_synthetic(), s -> s };
   t1 = check_map_key_warning(ctx, table, idx, sp);
-  record_expr_val(t1, st with { vals = vs2 }, eid, recv)
+  record_expr_val(t1, st0 with { vals = vs2 }, eid, recv)
 }
 
 /// Finishes set/map display literals, checking `W_INEXACT_MAP_KEY` on every key.
@@ -261,9 +271,9 @@ finish_display_keys(
 ) -> (PrecisionTable, EvalState) {
   sp = match arena_expr_span(ctx.ast, expr_id) { #none -> span_synthetic(), s -> s };
   items_n = if is_map then count * 2 else count;
-  start = if items_n >= st.vals.len then 0 else st.vals.len - items_n;
-  rest = st.vals.slice(0, start);
-  items = st.vals.slice(start, st.vals.len);
+  vs0 = st.vals;
+  st0 = st with { vals = [] };
+  (rest, items) = split_ef_vals(vs0, items_n);
   res = if is_map {
     loop i {
       initial .t = table;
@@ -285,5 +295,40 @@ finish_display_keys(
     }.t;
     { t: t_out, acc: val_info_exact(false) }
   };
-  record_expr_val(res.t, st with { vals = rest }, expr_id, res.acc)
+  record_expr_val(res.t, st0 with { vals = rest }, expr_id, res.acc)
+}
+
+/// Pops the top [count] values from [xs] in-place (`RC=1`), returning `(rest, popped_in_order)`.
+local split_ef_vals(xs: [ValInfo], count: int) -> ([ValInfo], [ValInfo]) {
+  if count <= 0 { (xs, []) } else if count >= xs.len { ([], xs) } else {
+    popped = loop {
+      initial .s = xs;
+      initial .rev: [ValInfo] = [];
+      while rev.len < count && s.len > 0;
+      match s.pop() {
+        #empty -> {
+          break;
+        },
+        (s1, v) -> {
+          s' = s1;
+          rev' = rev.push(v);
+        },
+      };
+    };
+    tail = loop {
+      initial .r = popped.rev;
+      initial .out: [ValInfo] = [];
+      while r.len > 0;
+      match r.pop() {
+        #empty -> {
+          break;
+        },
+        (r1, v) -> {
+          r' = r1;
+          out' = out.push(v);
+        },
+      };
+    }.out;
+    (popped.s, tail)
+  }
 }

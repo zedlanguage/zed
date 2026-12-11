@@ -94,24 +94,43 @@ stable_verified_call_id(info: InjectiveFnInfo, it: StringInterner) -> int {
   bitOr(bitOr(b0, shl(b1, 8)), bitOr(shl(b2, 16), shl(b3, 24)))
 }
 
-/// Sorts and deduplicates `(id, text)` entries by ascending `id`.
+/// Sorts and deduplicates `(id, text)` entries by ascending `id` in flat `$O(n \log n)$` (`RC=1`).
 local sort_dedup_table(raw: CanonicalIdTable) -> CanonicalIdTable {
-  sorted = loop i {
-    initial .arr = raw;
-    while i < arr.len;
-    key = arr[i] else #outOfBounds -> (0, "");
-    st = loop {
-      initial .j = i;
-      initial .cur = arr;
-      while j > 0 && (cur[j - 1] else #outOfBounds -> key)[0] > key[0];
-      prev = cur[j - 1] else #outOfBounds -> key;
-      cur' = if j >= 0 && j < cur.len { cur.set(j, prev) else #outOfBounds -> [] } else { cur };
-      j' = j - 1;
-    };
-    arr' = if st.j >= 0 && st.j < st.cur.len { st.cur.set(st.j, key) else #outOfBounds -> [] } else {
-      st.cur
-    };
-  }.arr;
+  n = raw.len;
+  sorted = if n <= 1 { raw } else {
+    loop {
+      initial .arr = raw;
+      initial width = 1;
+      while width < n;
+      next = loop {
+        initial start = 0;
+        initial i = 0;
+        initial j = if width < n then width else n;
+        initial .out: CanonicalIdTable = [];
+        while out.len < n;
+        mid = if start + width < n then start + width else n;
+        end = if start + width * 2 < n then start + width * 2 else n;
+        take_j = if i >= mid { true } else if j >= end { false } else {
+          (arr[i] else #outOfBounds -> (0, ""))[0] > (arr[j] else #outOfBounds -> (0, ""))[0]
+        };
+        out' = out.push(
+          if take_j then (arr[j] else #outOfBounds -> (0, "")) else (arr[i] else #outOfBounds -> (0, "")),
+        );
+        ni = if take_j then i else i + 1;
+        nj = if take_j then j + 1 else j;
+        if ni >= mid && nj >= end {
+          start' = end;
+          i' = end;
+          j' = if end + width < n then end + width else n;
+        } else {
+          i' = ni;
+          j' = nj;
+        };
+      }.out;
+      arr' = next;
+      width' = width * 2;
+    }.arr
+  };
   loop i {
     initial .out: CanonicalIdTable = [];
     initial .has_prev = false;
@@ -151,7 +170,7 @@ collect_canonical_tables(
       #dVerifiedCall(target_id, _) -> {
         hit = loop k {
           initial .found: Utf8String | #none = #none;
-          while k < extracted_targets.len && match found { #none -> true, _ -> false };
+          while k < extracted_targets.len && found is #none;
           (tid, tkey) = extracted_targets[k] else #outOfBounds -> (-1, "");
           if tid == target_id {
             found' = tkey;
@@ -163,7 +182,7 @@ collect_canonical_tables(
     };
     syms' = next_syms;
     targets' = next_targets;
-    stack' = s_rest.concat(w.sub_witnesses);
+    stack' = push_cert_wits(s_rest, w.sub_witnesses);
   };
   (sort_dedup_table(st.syms), sort_dedup_table(st.targets))
 }
@@ -297,3 +316,13 @@ hash_witness_with_interner_and_targets(
   it: StringInterner,
   targets: CanonicalIdTable,
 ) -> ContentAddress = hash_witness_canonical(witness, #slInterner(it), targets);
+
+/// Appends all child witnesses in [items] onto [dst] in-place (`RC=1`).
+local push_cert_wits(
+  dst: [InjectivityWitness],
+  items: [InjectivityWitness],
+) -> [InjectivityWitness] = loop i {
+  initial .acc = dst;
+  while i < items.len;
+  acc' = match items[i] { #outOfBounds -> acc, w -> acc.push(w) };
+}.acc;

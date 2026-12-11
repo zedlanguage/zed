@@ -203,7 +203,17 @@ local visit_type(w: AstTensorWalker, ast: AstArena, ast_it: AstInterner, tid: As
     #none -> w,
     dims -> match lower_shape_dims(dims, ast, ast_it, unifier_new(), size_var_scope_new()) {
       #ok(r) -> w with { report = w.report with { shapes = w.report.shapes.push(r[2]) } },
-      #err(ds) -> w with { report = w.report with { diagnostics = w.report.diagnostics.concat(ds) } },
+      #err(ds) -> {
+        rep0 = w.report;
+        d0 = rep0.diagnostics;
+        rep1 = rep0 with { diagnostics = [] };
+        d1 = loop i {
+          initial .acc = d0;
+          while i < ds.len;
+          acc' = match ds[i] { #outOfBounds -> acc, d -> acc.push(d) };
+        }.acc;
+        w with { report = rep1 with { diagnostics = d1 } }
+      },
     },
   };
   w2 = match arena_type_facets(ast, tid) {
@@ -405,20 +415,20 @@ check_ast_tensor_shapes(
     initial .w = init_w;
     while w.decl_work.len > 0 || w.type_work.len > 0 || w.expr_work.len > 0;
     w' = if w.decl_work.len > 0 {
-      match w.decl_work.pop() {
-        #empty -> w,
-        pair -> visit_decl(w with { decl_work = pair[0] }, ast, pair[1]),
-      }
+      dw0 = w.decl_work;
+      w0 = w with { decl_work = [] };
+      match dw0.pop() { #empty -> w0, pair -> visit_decl(w0 with { decl_work = pair[0] }, ast, pair[1]) }
     } else if w.type_work.len > 0 {
-      match w.type_work.pop() {
-        #empty -> w,
-        pair -> visit_type(w with { type_work = pair[0] }, ast, ast_it, pair[1]),
+      tw0 = w.type_work;
+      w0 = w with { type_work = [] };
+      match tw0.pop() {
+        #empty -> w0,
+        pair -> visit_type(w0 with { type_work = pair[0] }, ast, ast_it, pair[1]),
       }
     } else {
-      match w.expr_work.pop() {
-        #empty -> w,
-        pair -> visit_expr(w with { expr_work = pair[0] }, ast, pair[1]),
-      }
+      ew0 = w.expr_work;
+      w0 = w with { expr_work = [] };
+      match ew0.pop() { #empty -> w0, pair -> visit_expr(w0 with { expr_work = pair[0] }, ast, pair[1]) }
     };
   }.w;
   (done.env, done.unit_it, done.report)

@@ -12,6 +12,7 @@ import check.theories.expr.{
   TheoryLet,
   TheoryUnOp,
   TheoryVal,
+  split_theory_exprs_tail,
   theory_binary,
   theory_binop_tag,
   theory_bool_lit,
@@ -280,11 +281,11 @@ local struct SubstState {
   err: TheoryError | #none,
 }
 
-/// Pops the last [len] items from [out] preserving order.
-local split_tail(out: [TheoryExpr], len: int) -> ([TheoryExpr], [TheoryExpr]) {
-  start = if out.len >= len then out.len - len else 0;
-  (out.slice(0, start), out.slice(start, out.len))
-}
+/// Pops the last [len] items from [out] in-place (`RC=1`) preserving order.
+local split_tail(out: [TheoryExpr], len: int) -> ([TheoryExpr], [TheoryExpr]) = split_theory_exprs_tail(
+  out,
+  len,
+);
 
 /// Finds the smallest captured variable raw ID in [fvs] that is shadowed, or `-1`.
 find_captured(fvs: Map(int, bool), shadowed: Map(int, int)) -> int {
@@ -345,55 +346,60 @@ local step_subst_visit(
 };
 
 /// Executes one rebuild substitution step.
-local step_subst_build(task: SubstTask, st: SubstState) -> SubstState = match task {
-  #visit(_) -> st,
-  #buildUnary(op) -> match st.out.pop() {
-    #empty -> st,
-    (r0, arg) -> st with { out = r0.push(theory_unary(op, arg)) },
-  },
-  #buildBinary(op) -> match st.out.pop() {
-    #empty -> st,
-    (r1, rhs) -> match r1.pop() {
-      #empty -> st,
-      (r0, lhs) -> st with { out = r0.push(theory_binary(op, lhs, rhs)) },
+local step_subst_build(task: SubstTask, st: SubstState) -> SubstState {
+  out0 = st.out;
+  st0 = st with { out = [] };
+  match task {
+    #visit(_) -> st0 with { out = out0 },
+    #buildUnary(op) -> match out0.pop() {
+      #empty -> st0,
+      (r0, arg) -> st0 with { out = r0.push(theory_unary(op, arg)) },
     },
-  },
-  #buildIf -> match st.out.pop() {
-    #empty -> st,
-    (r2, eb) -> match r2.pop() {
-      #empty -> st,
-      (r1, tb) -> match r1.pop() {
-        #empty -> st,
-        (r0, c) -> st with { out = r0.push(#ifExpr(TheoryIf(cond: c, then_branch: tb, else_branch: eb))) },
+    #buildBinary(op) -> match out0.pop() {
+      #empty -> st0,
+      (r1, rhs) -> match r1.pop() {
+        #empty -> st0,
+        (r0, lhs) -> st0 with { out = r0.push(theory_binary(op, lhs, rhs)) },
       },
     },
-  },
-  #buildTuple(n) -> {
-    sp = split_tail(st.out, n);
-    st with { out = sp[0].push(#tuple(sp[1])) }
-  },
-  #buildCall(func, n) -> {
-    sp = split_tail(st.out, n);
-    st with { out = sp[0].push(#call(TheoryCall(func:, args: sp[1]))) }
-  },
-  #enterLet(name, body) -> {
-    prev = st.shadowed.get(name.raw) else #notFound -> 0;
-    st with {
-      shadowed = st.shadowed.set(name.raw, prev + 1),
-      tasks = st.tasks.push(#finishLet(name)).push(#visit(body)),
-    }
-  },
-  #finishLet(name) -> {
-    sh = dec_shadow(st.shadowed, name.raw);
-    match st.out.pop() {
-      #empty -> st with { shadowed = sh },
-      (r1, body) -> match r1.pop() {
-        #empty -> st with { shadowed = sh },
-        (r0, value) -> st with { shadowed = sh, out = r0.push(#letExpr(TheoryLet(name:, value:, body:))) },
+    #buildIf -> match out0.pop() {
+      #empty -> st0,
+      (r2, eb) -> match r2.pop() {
+        #empty -> st0,
+        (r1, tb) -> match r1.pop() {
+          #empty -> st0,
+          (r0, c) -> st0 with { out = r0.push(#ifExpr(TheoryIf(cond: c, then_branch: tb, else_branch: eb))) },
+        },
       },
-    }
-  },
-};
+    },
+    #buildTuple(n) -> {
+      sp = split_tail(out0, n);
+      st0 with { out = sp[0].push(#tuple(sp[1])) }
+    },
+    #buildCall(func, n) -> {
+      sp = split_tail(out0, n);
+      st0 with { out = sp[0].push(#call(TheoryCall(func:, args: sp[1]))) }
+    },
+    #enterLet(name, body) -> {
+      prev = st0.shadowed.get(name.raw) else #notFound -> 0;
+      st0 with {
+        out = out0,
+        shadowed = st0.shadowed.set(name.raw, prev + 1),
+        tasks = st0.tasks.push(#finishLet(name)).push(#visit(body)),
+      }
+    },
+    #finishLet(name) -> {
+      sh = dec_shadow(st0.shadowed, name.raw);
+      match out0.pop() {
+        #empty -> st0 with { shadowed = sh },
+        (r1, body) -> match r1.pop() {
+          #empty -> st0 with { shadowed = sh },
+          (r0, value) -> st0 with { shadowed = sh, out = r0.push(#letExpr(TheoryLet(name:, value:, body:))) },
+        },
+      }
+    },
+  }
+}
 
 /// Strictly iterative capture-avoiding substitution of [bindings] into [expr].
 subst_expr(expr: TheoryExpr, bindings: Map(int, TheoryExpr), span: Span) -> #ok(TheoryExpr)
@@ -410,12 +416,14 @@ subst_expr(expr: TheoryExpr, bindings: Map(int, TheoryExpr), span: Span) -> #ok(
     res = loop {
       initial .st = SubstState(tasks: [#visit(expr)], out: [], shadowed: Map(), err: #none);
       while st.tasks.len > 0 && st.err is #none;
-      match st.tasks.pop() {
+      ts0 = st.tasks;
+      st0 = st with { tasks = [] };
+      match ts0.pop() {
         #empty -> {
           break;
         },
         (rest, task) -> {
-          base = st with { tasks = rest };
+          base = st0 with { tasks = rest };
           st' = match task {
             #visit(node) -> step_subst_visit(node, base, bindings, rhs_free, span),
             other -> step_subst_build(other, base),

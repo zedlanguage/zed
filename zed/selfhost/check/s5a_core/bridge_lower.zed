@@ -452,8 +452,37 @@ local pop_tid(vals: [TypeId], fallback: TypeId) -> ([TypeId], TypeId) = match va
   pair -> pair,
 };
 
-/// Pops the last [n] `TypeId`s from [vals] preserving left-to-right order.
+/// Pops the last [n] `TypeId`s from [vals] in-place (`RC=1`) preserving left-to-right order.
 local pop_n_tids(vals: [TypeId], n: int) -> ([TypeId], [TypeId]) {
-  start = max(0, vals.len - n);
-  (vals.slice(0, start), vals.slice(start, vals.len))
+  if n <= 0 { (vals, []) } else if n >= vals.len { ([], vals) } else {
+    popped = loop {
+      initial .s = vals;
+      initial .rev: [TypeId] = [];
+      while rev.len < n && s.len > 0;
+      match s.pop() {
+        #empty -> {
+          break;
+        },
+        (s1, t) -> {
+          s' = s1;
+          rev' = rev.push(t);
+        },
+      };
+    };
+    out = loop {
+      initial .r = popped.rev;
+      initial .acc: [TypeId] = [];
+      while r.len > 0;
+      match r.pop() {
+        #empty -> {
+          break;
+        },
+        (r1, t) -> {
+          r' = r1;
+          acc' = acc.push(t);
+        },
+      };
+    }.acc;
+    (popped.s, out)
+  }
 }

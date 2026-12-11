@@ -344,8 +344,7 @@ transfer_user_call(
       };
     }.t
   } else { table };
-  ret_is_f = sum.returns_float
-    || match expr_float_kind(ctx.ast, ctx.typed, expr_id, ctx.interner) { #none -> false, _ -> true };
+  ret_is_f = sum.returns_float || expr_float_kind(ctx.ast, ctx.typed, expr_id, ctx.interner) is not #none;
   out0 = ValInfo(
     level: sum.return_level,
     origin: sum.return_origin,
@@ -438,7 +437,11 @@ transfer_method_call(
     k = args[0] else #outOfBounds -> def_a;
     check_map_key_warning(ctx, table, k.val, span)
   } else { table };
-  all_args = [CallArgEval(label: #none, expr_id: recv_id, val: recv)].concat(args);
+  all_args = loop i {
+    initial .acc = [CallArgEval(label: #none, expr_id: recv_id, val: recv)];
+    while i < args.len;
+    acc' = match args[i] { #outOfBounds -> acc, a -> acc.push(a) };
+  }.acc;
   user_hit = match resolve_named_call_def(ctx, expr_id, method) {
     #none -> #none,
     did -> match t0.def_summaries.get(did.raw) { #notFound -> #none, sum -> (did, sum) },

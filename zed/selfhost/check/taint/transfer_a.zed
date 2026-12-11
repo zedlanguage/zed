@@ -301,9 +301,9 @@ extract_decl_taint_annots(
 /// ## Returns
 /// Extended worklist.
 local push_type_children_no_arrow(ty: AstType, stack: [TypeId]) -> [TypeId] = match ty {
-  #tuple(xs) -> stack.concat(xs),
-  #and(xs) -> stack.concat(xs),
-  #or(xs) -> stack.concat(xs),
+  #tuple(xs) -> push_tra_tids(stack, xs),
+  #and(xs) -> push_tra_tids(stack, xs),
+  #or(xs) -> push_tra_tids(stack, xs),
   #diff(d) -> stack.push(d.base).push(d.without_ty),
   #array(elem) -> stack.push(elem),
   #not(elem) -> stack.push(elem),
@@ -348,8 +348,7 @@ extract_ast_type_taint(ast: AstArena, root: TypeId, interner: StringInterner, la
     initial .lat = lattice;
     initial .found: TaintSet | #none = #none;
     while stack.len > 0;
-    tid = stack[stack.len - 1] else #outOfBounds -> 0;
-    rest = stack.slice(0, stack.len - 1);
+    (rest, tid) = stack.pop() else #empty -> ([], 0);
     empty_tfs: [TypeFacet] = [];
     def_tf: TypeFacet = TypeFacet(facet: SymId(raw: 0), args: [], span: span_synthetic());
     facets = match arena_type_facets(ast, tid) { #none -> empty_tfs, fs -> fs };
@@ -439,3 +438,10 @@ is_external_source_call(name: Utf8String) -> bool = name == "readFile"
   || name == "listen"
   || name == "storeRead"
   || name == "storeGet";
+
+/// Appends all type handles in [items] onto [dst] in-place (`RC=1`).
+local push_tra_tids(dst: [TypeId], items: [TypeId]) -> [TypeId] = loop i {
+  initial .acc = dst;
+  while i < items.len;
+  acc' = match items[i] { #outOfBounds -> acc, t -> acc.push(t) };
+}.acc;

@@ -275,8 +275,7 @@ finalize_unrecorded_type_holes(env: TypeEnv, inputs: CheckInputs, top_decls: [De
     initial ds = ds0;
     initial .out: [(AstTypeId, SymId | #none)] = [];
     while ds.len > 0;
-    top = ds[ds.len - 1] else #outOfBounds -> (-1, #none);
-    rest = ds.slice(0, ds.len - 1);
+    (rest, top) = ds.pop() else #empty -> ([], (-1, #none));
     (ds1, es1, o1) = push_decl_type_roots(inputs.ast, top[0], top[1], rest, [], out);
     (ds2, o2) = drain_expr_type_roots(inputs.ast, es1, ds1, o1);
     ds' = ds2;
@@ -287,8 +286,7 @@ finalize_unrecorded_type_holes(env: TypeEnv, inputs: CheckInputs, top_decls: [De
     initial rec = rec0;
     initial st = roots;
     while st.len > 0;
-    top = st[st.len - 1] else #outOfBounds -> (-1, #none);
-    rest = st.slice(0, st.len - 1);
+    (rest, top) = st.pop() else #empty -> ([], (-1, #none));
     sp = match arena_type_span(inputs.ast, top[0]) { #none -> span_synthetic(), s -> s };
     (e2, r2, s2) = step_type_hole_node(e, inputs, top[0], sp, top[1], rec, rest);
     e' = e2;

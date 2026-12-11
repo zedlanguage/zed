@@ -250,12 +250,16 @@ local step_loop_bind_cont(
         sym -> match find_def_in_span(defs_by_name, sym, sspan) {
           #none -> w1,
           did -> {
-            n = w1.loop_inits.len;
+            li0 = w1.loop_inits;
+            w2 = w1 with { loop_inits = [] };
+            n = li0.len;
             li1 = if n > 0 {
-              cur: Set(int) = w1.loop_inits[n - 1] else #outOfBounds -> Set();
-              w1.loop_inits.set(n - 1, cur.insert(did.raw)) else #outOfBounds -> []
-            } else { w1.loop_inits };
-            w1 with { state = w1.state.set(did.raw, #live(sp)), loop_inits = li1 }
+              es: Set(int) = Set();
+              cur: Set(int) = li0[n - 1] else #outOfBounds -> es;
+              li_s: [Set(int)] = li0.set(n - 1, es) else #outOfBounds -> [];
+              li_s.set(n - 1, cur.insert(did.raw)) else #outOfBounds -> []
+            } else { li0 };
+            w2 with { state = w2.state.set(did.raw, #live(sp)), loop_inits = li1 }
           },
         },
       }
@@ -321,12 +325,16 @@ local step_bind_cont(
           ),
         },
         did -> {
-          n = w1.block_locals.len;
+          bl0 = w1.block_locals;
+          w2 = w1 with { block_locals = [] };
+          n = bl0.len;
           bl1 = if n > 0 {
-            cur: [int] = w1.block_locals[n - 1] else #outOfBounds -> [];
-            w1.block_locals.set(n - 1, cur.push(did.raw)) else #outOfBounds -> []
-          } else { w1.block_locals };
-          w1 with { state = w1.state.set(did.raw, #live(sp)), block_locals = bl1 }
+            ev: [int] = [];
+            cur: [int] = bl0[n - 1] else #outOfBounds -> ev;
+            bl_s: [[int]] = bl0.set(n - 1, ev) else #outOfBounds -> [];
+            bl_s.set(n - 1, cur.push(did.raw)) else #outOfBounds -> []
+          } else { bl0 };
+          w2 with { state = w2.state.set(did.raw, #live(sp)), block_locals = bl1 }
         },
       }
     }
@@ -356,8 +364,10 @@ local run_linear_walk(
   wf = loop {
     initial .w = w0;
     while w.work.len > 0;
-    step = w.work[w.work.len - 1] else #outOfBounds -> #dropRes;
-    w_pop = w with { work = w.work.slice(0, w.work.len - 1) };
+    w0_stk = w.work;
+    w_base = w with { work = [] };
+    (w_rest, step) = w0_stk.pop() else #empty -> ([], #dropRes);
+    w_pop = w_base with { work = w_rest };
     w' = match step {
       #eval(eid) -> step_eval_expr(sw, ast, resolved, eid, w_pop),
       #pushProd(sp) -> w_pop with { res_stack = w_pop.res_stack.push(sp) },

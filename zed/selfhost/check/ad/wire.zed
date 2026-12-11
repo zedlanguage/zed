@@ -72,7 +72,7 @@ try_check_poly_numeric_builtin(arena: TypeArena, cname: Utf8String, args: [AdCal
   has_lbl = loop i {
     initial .h = false;
     while i < args.len && !h;
-    h' = match args[i] { #outOfBounds -> false, a -> !(a.label is #none) };
+    h' = match args[i] { #outOfBounds -> false, a -> a.label is not #none };
   }.h;
   if !is_op || has_lbl { #none } else if cname == "abs" && args.len == 1 {
     a0 = (args[0] else #outOfBounds -> AdCallArg(label: #none, ty: arena.never, span: span_synthetic())).ty;

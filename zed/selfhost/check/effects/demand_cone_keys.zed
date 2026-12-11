@@ -68,7 +68,7 @@ local ordered_pair(state: RegionState, a: SiteId, b: SiteId) -> bool = rs_is_anc
 local first_unordered(frontier: [DistinctKeyEntry], site: SiteId, state: RegionState) -> DistinctKeyEntry
   | #none = loop i {
   initial .found: DistinctKeyEntry | #none = #none;
-  while i < frontier.len && match found { #none -> true, _ -> false };
+  while i < frontier.len && found is #none;
   found' = match frontier[i] {
     #outOfBounds -> #none,
     e -> if !ordered_pair(state, e.hit.site, site) then e else #none,
@@ -208,7 +208,7 @@ dk_check_and_insert_slice(
 ) -> (DistinctKeyChecker, DistinctKeyConflict | #none) {
   chk = loop i {
     initial .conf: DistinctKeyConflict | #none = #none;
-    while i < hits.len && match conf { #none -> true, _ -> false };
+    while i < hits.len && conf is #none;
     conf' = match hits[i] {
       #outOfBounds -> #none,
       hit -> match find_conflict(checker, hit, state) {

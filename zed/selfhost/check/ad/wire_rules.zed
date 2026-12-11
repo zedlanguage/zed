@@ -329,7 +329,12 @@ check_hvp_surface(
         #ok(pr) -> {
           (ar2, hv_ty) = pr;
           if val_tys.len == 0 {
-            rf = arena_func(ar2, param_tys.concat(ts_st.ts), hv_ty);
+            all_p = loop i {
+              initial .acc = param_tys;
+              while i < ts_st.ts.len;
+              acc' = match ts_st.ts[i] { #outOfBounds -> acc, t -> acc.push(t) };
+            }.acc;
+            rf = arena_func(ar2, all_p, hv_ty);
             (rf.arena, diags, (#curried, rf.id))
           } else if val_tys.len == 2 * m {
             (ok1, d1) = check_arg_slice(ar2, diags, val_tys.slice(0, m), param_tys, "primal", span);

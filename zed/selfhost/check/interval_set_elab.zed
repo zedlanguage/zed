@@ -145,7 +145,12 @@ emit_zir_interval_set_op(
     },
     #intervalSetMake -> {
       (mb1, mk) = emit_make_marker(mb, region, span);
-      emit_prim_safe(mb1, region, #setMake, [mk].concat(args), fact, span)
+      set_args = loop i {
+        initial .acc = [mk];
+        while i < args.len;
+        acc' = match args[i] { #outOfBounds -> acc, a -> acc.push(a) };
+      }.acc;
+      emit_prim_safe(mb1, region, #setMake, set_args, fact, span)
     },
     #intervalSetFromRange -> {
       (mb1, mk) = emit_make_marker(mb, region, span);

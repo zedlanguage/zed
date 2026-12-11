@@ -122,33 +122,34 @@ fold_field_algebra(inputs: OrderCheckInputs, param: ParamRef, root: ExprId) -> (
     initial .vals: [KeyExpr] = [];
     initial .bad = false;
     while work.len > 0 && !bad;
-    step = work[work.len - 1] else #outOfBounds -> #neg;
-    rest = work.slice(0, work.len - 1);
+    (rest, step) = work.pop() else #empty -> ([], #neg);
     match step {
-      #neg -> if vals.len == 0 {
-        bad' = true;
-      } else {
-        match negate_simple(vals[vals.len - 1] else #outOfBounds -> #constInt(n: 0)) {
+      #neg -> match vals.pop() {
+        #empty -> {
+          bad' = true;
+        },
+        (v_rest, top) -> match negate_simple(top) {
           #none -> {
             bad' = true;
           },
           nv -> {
-            vals' = vals.slice(0, vals.len - 1).push(nv);
+            vals' = v_rest.push(nv);
             work' = rest;
           },
-        };
+        },
       },
       #bin(op) -> if vals.len < 2 {
         bad' = true;
       } else {
-        rhs = vals[vals.len - 1] else #outOfBounds -> #constInt(n: 0);
-        lhs = vals[vals.len - 2] else #outOfBounds -> #constInt(n: 0);
+        empty_ke: [KeyExpr] = [];
+        (v1, rhs) = vals.pop() else #empty -> (empty_ke, #constInt(n: 0));
+        (v0, lhs) = v1.pop() else #empty -> (empty_ke, #constInt(n: 0));
         match combine_simple(op, lhs, rhs) {
           #none -> {
             bad' = true;
           },
           cv -> {
-            vals' = vals.slice(0, vals.len - 2).push(cv);
+            vals' = v0.push(cv);
             work' = rest;
           },
         };
@@ -189,7 +190,7 @@ resolve_field_path_type(
   run = loop i {
     initial .ar = arena;
     initial .ty: TypeId | #none = start_ty;
-    while i < segments.len && match ty { #none -> false, _ -> true };
+    while i < segments.len && ty is not #none;
     cur_ty = match ty { #none -> start_ty, t -> t };
     seg = segments[i] else #outOfBounds -> "";
     (ar2, ty2) = match interner_get(interner, seg) {
@@ -216,7 +217,7 @@ resolve_field_path_type(
 /// Resolved `TypeId` or `#none`.
 resolve_tuple_index_type(arena: TypeArena, start_ty: TypeId, indices: [int]) -> TypeId | #none = loop i {
   initial .ty: TypeId | #none = start_ty;
-  while i < indices.len && match ty { #none -> false, _ -> true };
+  while i < indices.len && ty is not #none;
   cur = match ty { #none -> start_ty, t -> t };
   idx = indices[i] else #outOfBounds -> -1;
   ty' = match arena_get(arena, cur) {
@@ -293,7 +294,7 @@ preserve_array_len_type(arena: TypeArena, pure_r: TypeId, elem: TypeId) -> (
 /// `true` for `#never` or singleton `#int`.
 is_int_type_len_le_one(arena: TypeArena, ty: TypeId) -> bool = match arena_get(arena, ty) {
   #never -> true,
-  #int(dom) -> match iv_as_singleton(dom.interval) { #none -> false, _ -> true },
+  #int(dom) -> iv_as_singleton(dom.interval) is not #none,
   _ -> false,
 };
 

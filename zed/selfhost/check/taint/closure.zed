@@ -85,7 +85,7 @@ converge_closure_and_var_flows(b: TaintBuilder, graph: DiGraph, summaries: [Tain
     initial .ns: [int] = [];
     while i < n;
     is_lam = match taint_builder_node(b, i).key { #lambdaKey(_) -> true, _ -> false };
-    has_par = match b.node_parent[i] else #outOfBounds -> #none { #none -> false, _ -> true };
+    has_par = (b.node_parent[i] else #outOfBounds -> #none) is not #none;
     if is_lam || has_par {
       ns' = ns.push(i);
     };
@@ -216,7 +216,7 @@ local wire_call_arg_edges(
             loop j {
               initial .acc = f0;
               while j < ff.entries.len;
-              acc' = acc.concat((ff.entries[j] else #outOfBounds -> def_ie).vals);
+              acc' = push_cl_ints(acc, (ff.entries[j] else #outOfBounds -> def_ie).vals);
             }.acc
           },
         }
@@ -305,8 +305,8 @@ add_live_call_edges(b: TaintBuilder, body: ExprId, caller: int, gb: DiGraphBuild
   initial stack: [ExprId] = [body];
   initial .g = gb;
   while stack.len > 0;
-  eid = stack[stack.len - 1] else #outOfBounds -> 0;
-  rest = stack.slice(0, stack.len - 1);
+  empty_es: [ExprId] = [];
+  (rest, eid) = stack.pop() else #empty -> (empty_es, 0);
   if effect_table_is_branch_dead(b.effects, eid) {
     stack' = rest;
   } else {
@@ -339,3 +339,10 @@ add_live_call_edges(b: TaintBuilder, body: ExprId, caller: int, gb: DiGraphBuild
     stack' = s2;
   };
 }.g;
+
+/// Appends all integers in [items] onto [dst] in-place (`RC=1`).
+local push_cl_ints(dst: [int], items: [int]) -> [int] = loop i {
+  initial .acc = dst;
+  while i < items.len;
+  acc' = match items[i] { #outOfBounds -> acc, v -> acc.push(v) };
+}.acc;

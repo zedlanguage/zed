@@ -306,7 +306,7 @@ insert_concrete_tparam_subst(
         tp -> {
           found: TypeId | #none = loop k {
             initial .hit: TypeId | #none = #none;
-            while k < concrete_args.len && match hit { #none -> true, _ -> false };
+            while k < concrete_args.len && hit is #none;
             (cn, ct) = concrete_args[k] else #outOfBounds -> (SymId(raw: -1), TypeId(raw: 0));
             if cn.raw == tp.name.raw {
               hit' = ct;

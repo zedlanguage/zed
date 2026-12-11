@@ -191,10 +191,12 @@ local step_level_domain(
 classify_level_domain(root: AstTypeId, ast: AstArena, interner: StringInterner) -> DomainFiniteness {
   scan = loop {
     initial .st = DomainScanState(stack: [root], prod: 1, saw_nom: false, err: #none);
-    while st.stack.len > 0 && match st.err { #none -> true, _ -> false };
-    st' = match st.stack.pop() {
-      #empty -> st,
-      pair -> step_level_domain(st with { stack = pair[0] }, pair[1], ast, interner),
+    while st.stack.len > 0 && st.err is #none;
+    stk0 = st.stack;
+    st0 = st with { stack = [] };
+    st' = match stk0.pop() {
+      #empty -> st0,
+      pair -> step_level_domain(st0 with { stack = pair[0] }, pair[1], ast, interner),
     };
   }.st;
   match scan.err { #none -> if scan.saw_nom then #finiteNominal else #exact(scan.prod), msg -> #invalid(msg) }

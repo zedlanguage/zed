@@ -351,7 +351,7 @@ probe_end_to_end_elab(n: int) -> int {
       && match verify_rc_balance(eu.module, eu.rc_plan) { #ok -> true, #err(_) -> false }
       && eu.module.funcs.len == n + 1
       && eu.kernel.functions.len == n + 2
-      && match eu.kernel.entry { #none -> false, _ -> true },
+      && eu.kernel.entry is not #none,
   };
   bad_tu = fx.typed with { error_count = 2 };
   ok_reject = match elaborate_unit_checked(fx.ast, fx.top_decls, fx.resolved, bad_tu, fx.interner) {

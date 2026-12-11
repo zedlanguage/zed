@@ -105,14 +105,13 @@ collect_order_cap_unit(b: OrderCapBuilder, top_decls: [DeclId]) -> OrderCapBuild
     initial ew: [ExprId] = [];
     while dw.len > 0 || ew.len > 0;
     if dw.len > 0 {
-      top = dw[dw.len - 1] else #outOfBounds -> (0, true);
-      dw' = dw.slice(0, dw.len - 1);
+      (dw_rest, top) = dw.pop() else #empty -> ([], (0, true));
+      dw' = dw_rest;
       (c2, ew2) = collect_decl(cur, top[0], top[1], ew);
       cur' = c2;
       ew' = ew2;
     } else {
-      eid = ew[ew.len - 1] else #outOfBounds -> 0;
-      ew_rest = ew.slice(0, ew.len - 1);
+      (ew_rest, eid) = ew.pop() else #empty -> ([], 0);
       (c2, dw2, ew2) = collect_expr(cur, eid, dw, ew_rest);
       cur' = c2;
       dw' = dw2;

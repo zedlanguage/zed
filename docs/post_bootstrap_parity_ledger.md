@@ -8,11 +8,11 @@ Every Rust source file in the workspace is accounted for in **Section 5** below 
 
 | Classification | Rust Files | Rust LOC | Meaning & Ownership |
 | --- | ---: | ---: | --- |
-| `PARITY_COMPLETE_R8_01` | 2824 | 1009079 | Ported 1-to-1 and post-audit delta-synced in `R8-01` (`zed/selfhost/` 4,307 modules, `libzed/src/`). |
+| `PARITY_COMPLETE_R8_01` | 2831 | 1010683 | Ported 1-to-1 and post-audit delta-synced in `R8-01` (`zed/selfhost/` 4,307 modules, `libzed/src/`). |
 | `POST_R8_SEALED_PORT_NOW` | 147 | 53261 | Post-`R8-01` sealed subsystems (formatter, reactive, hoist, live-eval/patch, codecs, VFS, taint) mirrored 1-to-1 in `zed/selfhost/` & `zed/bootstrap_full/` (`unported_rust_gap = 0`). |
 | `POST_R8_INFLIGHT_PORT_NEXT` | 0 | 0 | Zero remaining in-flight Rust files (`R8-01` 6/6 delta sync 100% complete). |
 | `HOST_ONLY_INFRA` | 17 | 6707 | Strictly minimized Rust-only host tooling (`xtask`, `zed-benchkit`; even `zedc` is now 100% mirrored in `zed/selfhost/zedc/`). |
-| **Total Rust Source** | **2988** | **1069047** | **22 / 22 workspace crates accounted for (0 omitted, 0 in-flight).** |
+| **Total Rust Source** | **2995** | **1070651** | **22 / 22 workspace crates accounted for (0 omitted, 0 in-flight).** |
 
 Pure-Zed codebase footprint at `c1652dc27`:
 - Repository `zed/**/*.zed`: **4771 files** (**1413351 LOC**) across `zed/{selfhost,compiler,rt,bootstrap,bootstrap_full,tooling,backend,lib,verify,prelude,apps,corpus}/` (`0` files `> 500` LOC).
@@ -24,17 +24,17 @@ Pure-Zed codebase footprint at `c1652dc27`:
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
 | `xtask` | 11 | 4555 | 0 | 0 | 0 | 11 | Host-only Cargo DAG, hygiene, and coverage task runner |
 | `zed-benchkit` | 6 | 2152 | 0 | 0 | 0 | 6 | Host-only Linux perf_event_open PMU scaling harness |
-| `zed-check` | 764 | 284461 | 762 | 2 | 0 | 0 | `zed/selfhost/check/` (1,025 modules), `zed/bootstrap_full/compiler/{check_r6_backpatch,idempotent,theories_store}.zed` |
+| `zed-check` | 767 | 285389 | 765 | 2 | 0 | 0 | `zed/selfhost/check/` (1,025 modules), `zed/bootstrap_full/compiler/{check_r6_backpatch,idempotent,theories_store}.zed` |
 | `zed-codegen` | 271 | 93321 | 271 | 0 | 0 | 0 | `zed/selfhost/codegen/` (296 modules), `zed/backend/{x64_full,arm64_full,wasm_full,gpu_full}/` |
 | `zed-diag` | 23 | 7646 | 23 | 0 | 0 | 0 | `zed/selfhost/diag/` (30 modules), `libzed/src/text/diag.zed` |
 | `zed-domains` | 69 | 22156 | 69 | 0 | 0 | 0 | `zed/selfhost/domains/` (133 modules) |
-| `zed-driver` | 225 | 86263 | 182 | 43 | 0 | 0 | `zed/selfhost/driver/` (257 modules), `zed/backend/{x64_full,arm64_full}/`, `zed/bootstrap_full/compiler/{live_eval,live_patch,rpc_split}.zed` |
+| `zed-driver` | 226 | 86409 | 183 | 43 | 0 | 0 | `zed/selfhost/driver/` (257 modules), `zed/backend/{x64_full,arm64_full}/`, `zed/bootstrap_full/compiler/{live_eval,live_patch,rpc_split}.zed` |
 | `zed-ds` | 10 | 2432 | 10 | 0 | 0 | 0 | `zed/selfhost/ds/` (18 modules), `libzed/src/core/ds.zed` |
 | `zed-hash` | 7 | 1114 | 7 | 0 | 0 | 0 | `zed/selfhost/hash/` (12 modules), `libzed/src/core/hash.zed` |
 | `zed-intern` | 12 | 3549 | 12 | 0 | 0 | 0 | `zed/selfhost/intern/` (15 modules), `libzed/src/core/intern.zed` |
 | `zed-kernel` | 66 | 23761 | 66 | 0 | 0 | 0 | `zed/selfhost/kernel/` (121 modules) |
 | `zed-num` | 13 | 3753 | 13 | 0 | 0 | 0 | `zed/selfhost/num/` (21 modules), `libzed/src/math/num.zed` |
-| `zed-opt` | 189 | 64445 | 185 | 4 | 0 | 0 | `zed/selfhost/opt/` (349 modules), `zed/bootstrap_full/compiler/hoist.zed` |
+| `zed-opt` | 190 | 64666 | 186 | 4 | 0 | 0 | `zed/selfhost/opt/` (349 modules), `zed/bootstrap_full/compiler/hoist.zed` |
 | `zed-resolve` | 44 | 17009 | 44 | 0 | 0 | 0 | `zed/selfhost/resolve/` (108 modules) |
 | `zed-rt` | 397 | 135233 | 341 | 56 | 0 | 0 | `zed/selfhost/rt/` (206 modules), `libzed/src/{sys,codec,vfs}/`, `zed/lib/net/tls13.zed` |
 | `zed-span` | 4 | 1069 | 4 | 0 | 0 | 0 | `zed/selfhost/span/` (7 modules) |
@@ -43,7 +43,7 @@ Pure-Zed codebase footprint at `c1652dc27`:
 | `zed-types` | 67 | 24601 | 67 | 0 | 0 | 0 | `zed/selfhost/types/` (160 modules) |
 | `zed-verify` | 211 | 74240 | 211 | 0 | 0 | 0 | `zed/selfhost/verify/` (420 modules), `zed/verify/self_proofs_full/` |
 | `zed-zir` | 271 | 97449 | 271 | 0 | 0 | 0 | `zed/selfhost/zir/` (551 modules) |
-| `zedc` | 66 | 21176 | 66 | 0 | 0 | 0 | `zed/selfhost/zedc/` (78 modules), `zed/selfhost/stage1_driver/` (52 modules) |
+| `zedc` | 68 | 21485 | 68 | 0 | 0 | 0 | `zed/selfhost/zedc/` (78 modules), `zed/selfhost/stage1_driver/` (52 modules) |
 
 ## 2. Post-`R8-01` Subsystems & Invariant Checklists for `R9-03` Porting
 
@@ -337,7 +337,10 @@ All 7 post-`R8-01` parallel feature subtrees are now 100% mirrored in `zed/selfh
 | `zed-check` | `crates/zed-check/src/elab/lower_expr_coll.rs` | 415 | `PARITY_COMPLETE_R8_01` | `zed/selfhost/check/elab/lower_expr_coll.zed` | `R8-01/sealed` |
 | `zed-check` | `crates/zed-check/src/elab/lower_expr_coll/patch.rs` | 315 | `PARITY_COMPLETE_R8_01` | `zed/selfhost/check/elab/lower_expr_coll/patch.zed` | `R8-01/sealed` |
 | `zed-check` | `crates/zed-check/src/elab/lower_expr_coll/patch_fn.rs` | 268 | `PARITY_COMPLETE_R8_01` | `zed/selfhost/check/elab/lower_expr_coll/patch_fn.zed` | `R8-01/sealed` |
+| `zed-check` | `crates/zed-check/src/elab/lower_expr_coll/patch_fuel.rs` | 422 | `PARITY_COMPLETE_R8_01` | `zed/selfhost/check/elab/lower_expr_coll/patch.zed` | `R9/f4-sealed` |
+| `zed-check` | `crates/zed-check/src/elab/lower_expr_coll/patch_fuel_tests.rs` | 129 | `PARITY_COMPLETE_R8_01` | `zed/selfhost/check/elab/lower_expr_coll/patch.zed` | `R9/f4-sealed` |
 | `zed-check` | `crates/zed-check/src/elab/lower_expr_coll/patch_splice.rs` | 62 | `PARITY_COMPLETE_R8_01` | `zed/selfhost/check/elab/lower_expr_coll/patch_splice.zed` | `R8-01/sealed` |
+| `zed-check` | `crates/zed-check/src/elab/lower_expr_coll/patch_splice_fuel.rs` | 377 | `PARITY_COMPLETE_R8_01` | `zed/selfhost/check/elab/lower_expr_coll/patch_splice.zed` | `R9/f4-sealed` |
 | `zed-check` | `crates/zed-check/src/elab/lower_expr_ctrl.rs` | 497 | `PARITY_COMPLETE_R8_01` | `zed/selfhost/check/elab/lower_expr_ctrl.zed` | `R8-01/sealed` |
 | `zed-check` | `crates/zed-check/src/elab/lower_expr_decl.rs` | 396 | `PARITY_COMPLETE_R8_01` | `zed/selfhost/check/elab/lower_expr_decl.zed` | `R8-01/sealed` |
 | `zed-check` | `crates/zed-check/src/elab/lower_expr_else.rs` | 481 | `PARITY_COMPLETE_R8_01` | `zed/selfhost/check/elab/lower_expr_else.zed` | `R8-01/sealed` |
@@ -1377,6 +1380,7 @@ All 7 post-`R8-01` parallel feature subtrees are now 100% mirrored in `zed/selfh
 | `zed-driver` | `crates/zed-driver/src/lsp_session.rs` | 389 | `PARITY_COMPLETE_R8_01` | `zed/selfhost/driver/lsp_session.zed`, `zed/selfhost/driver/lsp_session/edit_ops.zed` | `R8-01/sealed` |
 | `zed-driver` | `crates/zed-driver/src/lsp_session/features.rs` | 425 | `PARITY_COMPLETE_R8_01` | `zed/selfhost/driver/lsp_session/features.zed`, `zed/selfhost/driver/lsp_session/features_sort.zed` | `R8-01/sealed` |
 | `zed-driver` | `crates/zed-driver/src/lsp_session/live_ops.rs` | 178 | `PARITY_COMPLETE_R8_01` | `zed/selfhost/driver/lsp_session/live_ops.zed` | `R8-01/sealed` |
+| `zed-driver` | `crates/zed-driver/src/lsp_session/span_lookup.rs` | 146 | `PARITY_COMPLETE_R8_01` | `zed/selfhost/driver/lsp_session/features.zed` | `R9/f4-sealed` |
 | `zed-driver` | `crates/zed-driver/src/lsp_session/tokens.rs` | 143 | `PARITY_COMPLETE_R8_01` | `zed/selfhost/driver/lsp_session/tokens.zed` | `R8-01/sealed` |
 | `zed-driver` | `crates/zed-driver/src/lsp_session/types.rs` | 291 | `PARITY_COMPLETE_R8_01` | `zed/selfhost/driver/lsp_session/types.zed` | `R8-01/sealed` |
 | `zed-driver` | `crates/zed-driver/src/lsp_session/unit_image.rs` | 384 | `PARITY_COMPLETE_R8_01` | `zed/selfhost/driver/lsp_session/unit_image.zed` | `R8-01/sealed` |
@@ -1663,6 +1667,7 @@ All 7 post-`R8-01` parallel feature subtrees are now 100% mirrored in `zed/selfh
 | `zed-opt` | `crates/zed-opt/src/laws.rs` | 472 | `PARITY_COMPLETE_R8_01` | `zed/selfhost/opt/laws.zed`, `zed/selfhost/opt/laws/types.zed` | `R8-01/sealed` |
 | `zed-opt` | `crates/zed-opt/src/laws/clone.rs` | 463 | `PARITY_COMPLETE_R8_01` | `zed/selfhost/opt/laws/clone.zed`, `zed/selfhost/opt/laws/clone_ctx.zed` | `R8-01/sealed` |
 | `zed-opt` | `crates/zed-opt/src/laws/compact.rs` | 490 | `PARITY_COMPLETE_R8_01` | `zed/selfhost/opt/laws/compact.zed`, `zed/selfhost/opt/laws/compact_pass.zed` | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/laws/compact_ddg.rs` | 221 | `PARITY_COMPLETE_R8_01` | `zed/selfhost/opt/laws/compact_plans.zed` | `R9/f4-sealed` |
 | `zed-opt` | `crates/zed-opt/src/laws/compact_plans.rs` | 340 | `PARITY_COMPLETE_R8_01` | `zed/selfhost/opt/laws/compact_plans.zed` | `R8-01/sealed` |
 | `zed-opt` | `crates/zed-opt/src/laws/compact_plans_tests.rs` | 161 | `PARITY_COMPLETE_R8_01` | `zed/selfhost/opt/laws/compact_plans.zed` | `R8-01/sealed` |
 | `zed-opt` | `crates/zed-opt/src/laws/group_a1.rs` | 497 | `PARITY_COMPLETE_R8_01` | `zed/selfhost/opt/laws/group_a1.zed`, `zed/selfhost/opt/laws/group_a1_fam.zed` | `R8-01/sealed` |
@@ -3032,6 +3037,7 @@ All 7 post-`R8-01` parallel feature subtrees are now 100% mirrored in `zed/selfh
 | `zedc` | `crates/zedc/src/abi_and_proof/bundle.rs` | 169 | `PARITY_COMPLETE_R8_01` | `zed/selfhost/zedc/abi_and_proof/bundle.zed` | `R8-01/sealed` |
 | `zedc` | `crates/zedc/src/abi_and_proof/c_spec.rs` | 271 | `PARITY_COMPLETE_R8_01` | `zed/selfhost/zedc/abi_and_proof/c_spec.zed` | `R8-01/sealed` |
 | `zedc` | `crates/zedc/src/abi_and_proof/c_spec_types.rs` | 468 | `PARITY_COMPLETE_R8_01` | `zed/selfhost/zedc/abi_and_proof/c_spec_structs.zed`, `zed/selfhost/zedc/abi_and_proof/c_spec_types.zed` | `R8-01/sealed` |
+| `zedc` | `crates/zedc/src/abi_and_proof/c_spec_types_tests.rs` | 64 | `PARITY_COMPLETE_R8_01` | `zed/selfhost/zedc/abi_and_proof/c_spec_types.zed` | `R9/f4-sealed` |
 | `zedc` | `crates/zedc/src/abi_and_proof/cost.rs` | 95 | `PARITY_COMPLETE_R8_01` | `zed/selfhost/zedc/abi_and_proof/cost.zed` | `R8-01/sealed` |
 | `zedc` | `crates/zedc/src/abi_and_proof/egraph_cert.rs` | 348 | `PARITY_COMPLETE_R8_01` | `zed/selfhost/zedc/abi_and_proof/egraph_cert.zed`, `zed/selfhost/zedc/abi_and_proof/egraph_cert_codec.zed` | `R8-01/sealed` |
 | `zedc` | `crates/zedc/src/abi_and_proof/egraph_cert_tests.rs` | 204 | `PARITY_COMPLETE_R8_01` | `zed/selfhost/zedc/abi_and_proof/egraph_cert.zed`, `zed/selfhost/zedc/abi_and_proof/egraph_cert_codec.zed` | `R8-01/sealed` |
@@ -3059,6 +3065,7 @@ All 7 post-`R8-01` parallel feature subtrees are now 100% mirrored in `zed/selfh
 | `zedc` | `crates/zedc/src/incremental_cmd_tests.rs` | 106 | `PARITY_COMPLETE_R8_01` | `zed/selfhost/zedc/incremental_cmd.zed` | `R8-01/sealed` |
 | `zedc` | `crates/zedc/src/info_and_test.rs` | 282 | `PARITY_COMPLETE_R8_01` | `zed/selfhost/zedc/info_and_test.zed` | `R8-01/sealed` |
 | `zedc` | `crates/zedc/src/info_and_test/hardening.rs` | 446 | `PARITY_COMPLETE_R8_01` | `zed/selfhost/zedc/info_and_test/hardening.zed`, `zed/selfhost/zedc/info_and_test/hardening_probe.zed` | `R8-01/sealed` |
+| `zedc` | `crates/zedc/src/info_and_test/hardening_faults.rs` | 245 | `PARITY_COMPLETE_R8_01` | `zed/selfhost/zedc/info_and_test/hardening.zed` | `R9/f4-sealed` |
 | `zedc` | `crates/zedc/src/info_and_test/hardening_render.rs` | 124 | `PARITY_COMPLETE_R8_01` | `zed/selfhost/zedc/info_and_test/hardening_render.zed` | `R8-01/sealed` |
 | `zedc` | `crates/zedc/src/info_and_test/hardening_tests.rs` | 492 | `PARITY_COMPLETE_R8_01` | `zed/selfhost/zedc/info_and_test/hardening.zed`, `zed/selfhost/zedc/info_and_test/hardening_probe.zed` | `R8-01/sealed` |
 | `zedc` | `crates/zedc/src/info_and_test/harness.rs` | 205 | `PARITY_COMPLETE_R8_01` | `zed/selfhost/zedc/info_and_test/harness.zed` | `R8-01/sealed` |

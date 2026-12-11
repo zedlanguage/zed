@@ -40,11 +40,12 @@ local step_lower_item(
   #eval(eid) -> sched_lower_expr(ctx, dead, s1, eid),
   #pushNone -> s1 with { vals = s1.vals.push(#none) },
   #bindLocal(sym) -> {
-    empty_vs: [int | #none] = [];
-    (vs1, v) = match s1.vals.pop() { #empty -> (empty_vs, #none), p -> p };
-    had = s1.locals.contains(sym.raw);
-    prev: int | #none = s1.locals.get(sym.raw) else #notFound -> #none;
-    s1 with { vals = vs1, locals = s1.locals.set(sym.raw, v), undo = s1.undo.push((sym.raw, prev, had)) }
+    vs0 = s1.vals;
+    s2 = s1 with { vals = [] };
+    (vs1, v) = vs0.pop() else #empty -> ([], #none);
+    had = s2.locals.contains(sym.raw);
+    prev: int | #none = s2.locals.get(sym.raw) else #notFound -> #none;
+    s2 with { vals = vs1, locals = s2.locals.set(sym.raw, v), undo = s2.undo.push((sym.raw, prev, had)) }
   },
   #shadow(syms) -> loop i {
     initial .cur = s1;
@@ -54,24 +55,34 @@ local step_lower_item(
     prev: int | #none = cur.locals.get(sym.raw) else #notFound -> #none;
     cur' = cur with { locals = cur.locals.set(sym.raw, #none), undo = cur.undo.push((sym.raw, prev, had)) };
   }.cur,
-  #exitScope(mark) -> loop {
-    initial .cur = s1;
-    while cur.undo.len > mark;
-    cur' = match cur.undo.pop() {
-      #empty -> cur,
-      up -> {
-        (sr, prev, had) = up[1];
-        loc1 = if had then cur.locals.set(sr, prev) else cur.locals.remove(sr);
-        cur with { locals = loc1, undo = up[0] }
-      },
+  #exitScope(mark) -> {
+    u0 = s1.undo;
+    loc0 = s1.locals;
+    s2 = s1 with { undo = [], locals = Map() };
+    res = loop {
+      initial .u = u0;
+      initial .loc = loc0;
+      while u.len > mark;
+      match u.pop() {
+        #empty -> {
+          break;
+        },
+        (u1, entry) -> {
+          (sr, prev, had) = entry;
+          u' = u1;
+          loc' = if had then loc.set(sr, prev) else loc.remove(sr);
+        },
+      };
     };
-  }.cur,
+    s2 with { locals = res.loc, undo = res.u }
+  },
   #recordReturn -> {
-    empty_vs: [int | #none] = [];
-    (vs1, v) = match s1.vals.pop() { #empty -> (empty_vs, #none), p -> p };
+    vs0 = s1.vals;
+    s2 = s1 with { vals = [] };
+    (vs1, v) = vs0.pop() else #empty -> ([], #none);
     match v {
-      #none -> s1 with { vals = vs1, unlowerable_return = true },
-      id -> s1 with { vals = vs1, return_nodes = s1.return_nodes.push(id) },
+      #none -> s2 with { vals = vs1, unlowerable_return = true },
+      id -> s2 with { vals = vs1, return_nodes = s2.return_nodes.push(id) },
     }
   },
   #unaryNeg -> push_unary_node(s1, false),
@@ -82,9 +93,11 @@ local step_lower_item(
     #mul -> push_pair_node(s1, 2),
     _ -> {
       empty_vs: [int | #none] = [];
-      (v1, _r) = match s1.vals.pop() { #empty -> (empty_vs, #none), p -> p };
-      (v2, _l) = match v1.pop() { #empty -> (empty_vs, #none), p -> p };
-      s1 with { vals = v2.push(#none) }
+      vs0 = s1.vals;
+      s2 = s1 with { vals = [] };
+      (v1, _r) = vs0.pop() else #empty -> (empty_vs, #none);
+      (v2, _l) = v1.pop() else #empty -> (empty_vs, #none);
+      s2 with { vals = v2.push(#none) }
     },
   },
   #minOp -> push_pair_node(s1, 3),
@@ -130,13 +143,17 @@ lower_fixed_body_dag(
   done = loop {
     initial .st = init_st;
     while st.stack.len > 0;
-    st' = match st.stack.pop() {
-      #empty -> st,
-      pair -> step_lower_item(ctx, dead, st with { stack = pair[0] }, pair[1]),
+    stk0 = st.stack;
+    st0 = st with { stack = [] };
+    st' = match stk0.pop() {
+      #empty -> st0,
+      pair -> step_lower_item(ctx, dead, st0 with { stack = pair[0] }, pair[1]),
     };
   }.st;
   if done.unlowerable_return { #none } else {
-    (_, tail_opt) = match done.vals.pop() { #empty -> ([], #none), p -> p };
+    tail_opt = if done.vals.len > 0 { done.vals[done.vals.len - 1] else #outOfBounds -> #none } else {
+      #none
+    };
     roots = match tail_opt { #none -> done.return_nodes, t -> done.return_nodes.push(t) };
     if roots.len == 0 { #none } else {
       r0 = roots[0] else #outOfBounds -> 0;

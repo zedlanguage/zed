@@ -275,7 +275,7 @@ bind_else_tag_entries(
     };
     ar' = ar1;
     maps' = maps.push(m1);
-    all_raw' = all_raw.concat(keys1);
+    all_raw' = push_else_ints(all_raw, keys1);
   };
   env1 = env0 with { arena = built.ar };
   all_names = s5a_sort_dedup_ints(built.all_raw);
@@ -286,6 +286,20 @@ bind_else_tag_entries(
     bind_merged_else_names(env2, all_names, built.maps)
   }
 }
+
+/// Appends all integers in [items] onto [dst] in-place (`RC=1`).
+local push_else_ints(dst: [int], items: [int]) -> [int] = loop i {
+  initial .acc = dst;
+  while i < items.len;
+  acc' = match items[i] { #outOfBounds -> acc, v -> acc.push(v) };
+}.acc;
+
+/// Appends all type handles in [items] onto [dst] in-place (`RC=1`).
+local push_else_tids(dst: [TypeId], items: [TypeId]) -> [TypeId] = loop i {
+  initial .acc = dst;
+  while i < items.len;
+  acc' = match items[i] { #outOfBounds -> acc, v -> acc.push(v) };
+}.acc;
 
 /// Collects pattern bindings for one tag's payload patterns.
 local collect_entry_bindings(
@@ -396,7 +410,7 @@ local bind_merged_else_names(
       #outOfBounds -> (def_opt, tys),
       m -> match m.get(sym_raw) {
         #notFound -> (def_opt, tys),
-        slot -> (match def_opt { #none -> slot.def_id, d -> d }, tys.concat(slot.tys)),
+        slot -> (match def_opt { #none -> slot.def_id, d -> d }, push_else_tids(tys, slot.tys)),
       },
     };
     def_opt' = nd;

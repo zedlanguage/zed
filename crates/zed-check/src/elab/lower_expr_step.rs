@@ -304,6 +304,7 @@ pub(crate) struct ZirLowerer<'a> {
     pub(crate) stream_plans: crate::elab::lower_stream::StreamPlanCollector,
     pub(crate) ty_cache: TypeFactCache,
     pub(crate) pending_ad: crate::elab::lower_ad::PendingAdState,
+    pub(crate) cur_fn_has_fuel: bool,
     pub(crate) first_err: Option<ElabError>,
 }
 
@@ -342,6 +343,7 @@ impl<'a> ZirLowerer<'a> {
             stream_plans: crate::elab::lower_stream::StreamPlanCollector::default(),
             ty_cache: TypeFactCache::new(),
             pending_ad: crate::elab::lower_ad::PendingAdState::default(),
+            cur_fn_has_fuel: false,
             first_err: None,
         }
     }

@@ -104,7 +104,7 @@ local enter_block(
   after_pred: ChainState,
   work: [DStep],
 ) -> [DStep] {
-  has_tail = match tail { #none -> false, _ -> true };
+  has_tail = tail is not #none;
   w0 = work.push(
     #finishBlock(
       FinishBlockStep(

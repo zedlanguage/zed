@@ -202,10 +202,10 @@ collect_arrow_arms(arena: TypeArena, ty: TypeId) -> [([TypeId], TypeId)] {
         out' = out.push((params, ret));
       },
       #inter(ms) -> {
-        stack' = srest.concat(ms);
+        stack' = push_rft_tids(srest, ms);
       },
       #union(ms) -> {
-        stack' = srest.concat(ms);
+        stack' = push_rft_tids(srest, ms);
       },
       _ -> {
         stack' = srest;
@@ -230,3 +230,10 @@ union_with_atoms(arena: TypeArena, core: TypeId, atoms: TypeId) -> (TypeArena, T
   r = arena_union(arena, [core, atoms]);
   (r.arena, r.id)
 };
+
+/// Appends all type handles in [items] onto [dst] in-place (`RC=1`).
+local push_rft_tids(dst: [TypeId], items: [TypeId]) -> [TypeId] = loop i {
+  initial .acc = dst;
+  while i < items.len;
+  acc' = match items[i] { #outOfBounds -> acc, v -> acc.push(v) };
+}.acc;

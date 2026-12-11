@@ -44,7 +44,7 @@ E_PARAM_NAME_OVERLAP_MISMATCH: Utf8String = "E_PARAM_NAME_OVERLAP_MISMATCH";
 ///
 /// ## Returns
 /// `true` iff `#none`.
-arrow_shape_is_none(sh: ArrowNameShape) -> bool = match sh { #none -> true, _ -> false };
+arrow_shape_is_none(sh: ArrowNameShape) -> bool = sh is #none;
 
 /// Returns top-level arrow parameter names if [sh] is a named arrow shape.
 ///
@@ -325,23 +325,19 @@ join_arrow_shapes(a: ArrowNameShape, b: ArrowNameShape) -> ArrowNameShape {
         out' = o1;
       },
       #finishArrow(pnames, arity) -> {
-        empty_sh: [ArrowNameShape] = [];
-        (r1, ret_sh) = match out.pop() { #empty -> (empty_sh, #none), p -> p };
-        start = max(0, r1.len - arity);
-        pshapes = r1.slice(start, r1.len);
+        (r1, ret_sh) = out.pop() else #empty -> ([], #none);
+        (r2, pshapes) = split_an_shapes(r1, arity);
         work' = wrest;
-        out' = r1.slice(0, start).push(#arrow(pnames, pshapes, ret_sh));
+        out' = r2.push(#arrow(pnames, pshapes, ret_sh));
       },
       #finishTuple(n) -> {
-        start = max(0, out.len - n);
-        elems = out.slice(start, out.len);
+        (rest, elems) = split_an_shapes(out, n);
         sh: ArrowNameShape = if all_shapes_none(elems) then #none else #tuple(elems);
         work' = wrest;
-        out' = out.slice(0, start).push(sh);
+        out' = rest.push(sh);
       },
       #finishRecord(names) -> {
-        start = max(0, out.len - names.len);
-        vals = out.slice(start, out.len);
+        (rest, vals) = split_an_shapes(out, names.len);
         pairs = loop i {
           initial .ps: [(int, ArrowNameShape)] = [];
           while i < names.len;
@@ -352,7 +348,7 @@ join_arrow_shapes(a: ArrowNameShape, b: ArrowNameShape) -> ArrowNameShape {
         }.ps;
         sh: ArrowNameShape = if pairs.len == 0 then #none else #record(pairs);
         work' = wrest;
-        out' = out.slice(0, start).push(sh);
+        out' = rest.push(sh);
       },
     };
   };
@@ -428,7 +424,7 @@ local all_shapes_none(xs: [ArrowNameShape]) -> bool = loop i {
 
 /// Compares two optional `[SymId]` lists for exact equality.
 local opt_sym_lists_eq(a: [SymId] | #none, b: [SymId] | #none) -> bool = match a {
-  #none -> match b { #none -> true, _ -> false },
+  #none -> b is #none,
   sa -> match b {
     #none -> false,
     sb -> if sa.len != sb.len { false } else {
@@ -467,4 +463,17 @@ shape_from_fn_sig(sig: FnSig, env: TypeEnv) -> ArrowNameShape {
   }.acc;
   ret_sh = env.arrow_shapes.fn_ret_shapes.get(sig.def_id.raw) else #notFound -> #none;
   #arrow(names, pshapes, ret_sh)
+}
+
+/// Pops the trailing [count] shapes off [xs] in `O(count)` (`RC=1`), returning `(prefix, tail)`.
+local split_an_shapes(xs: [ArrowNameShape], count: int) -> ([ArrowNameShape], [ArrowNameShape]) {
+  start = max(0, xs.len - count);
+  tail = xs.slice(start, xs.len);
+  rest = loop {
+    initial .s = xs;
+    while s.len > start;
+    (s1, _) = s.pop() else #empty -> ([], #none);
+    s' = s1;
+  }.s;
+  (rest, tail)
 }

@@ -86,10 +86,7 @@ local apply_and_mask(a: SymBitVec, mask_int: int) -> BitVal | #none {
 
 /// Combines two disjoint-support [SymBitVec]s under bitwise OR.
 local apply_disjoint_or(a: SymBitVec, b: SymBitVec) -> BitVal | #none {
-  has_sfh = match a.shifted_from_high {
-    #none -> match b.shifted_from_high { #none -> false, _ -> true },
-    _ -> true,
-  };
+  has_sfh = match a.shifted_from_high { #none -> b.shifted_from_high is not #none, _ -> true };
   if a.high_pass && b.high_pass || has_sfh || a.overflowed_u64 || b.overflowed_u64 { #none } else {
     st = loop j {
       initial .sa = 0;

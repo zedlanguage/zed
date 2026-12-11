@@ -40,7 +40,7 @@ import types.subtype.{is_subtype};
 ///
 /// ## Returns
 /// `true` iff `#none`.
-atom_bubble_is_none(policy: AtomBubblePolicy) -> bool = match policy { #none -> true, _ -> false };
+atom_bubble_is_none(policy: AtomBubblePolicy) -> bool = policy is #none;
 
 /// Returns `true` when a runtime atom carrying [tag] must bubble out under [policy].
 ///
@@ -56,6 +56,20 @@ atom_bubble_should_bubble_tag(policy: AtomBubblePolicy, tag: SymId) -> bool = ma
   #allExcept(allowed) -> !s5a_contains_int(allowed, tag.raw),
 };
 
+/// Appends all integers in [items] onto [dst] in-place (`RC=1`).
+local push_bubble_ints(dst: [int], items: [int]) -> [int] = loop i {
+  initial .acc = dst;
+  while i < items.len;
+  acc' = match items[i] { #outOfBounds -> acc, v -> acc.push(v) };
+}.acc;
+
+/// Appends all type handles in [items] onto [dst] in-place (`RC=1`).
+local push_bubble_tids(dst: [TypeId], items: [TypeId]) -> [TypeId] = loop i {
+  initial .acc = dst;
+  while i < items.len;
+  acc' = match items[i] { #outOfBounds -> acc, v -> acc.push(v) };
+}.acc;
+
 /// Returns the pointwise union (`a || b`) of two bubbling policies.
 ///
 /// ## Params
@@ -68,7 +82,7 @@ atom_bubble_union(a: AtomBubblePolicy, b: AtomBubblePolicy) -> AtomBubblePolicy 
   #none -> b,
   #onlyTags(ta) -> match b {
     #none -> a,
-    #onlyTags(tb) -> #onlyTags(s5a_sort_dedup_ints(ta.concat(tb))),
+    #onlyTags(tb) -> #onlyTags(s5a_sort_dedup_ints(push_bubble_ints(ta, tb))),
     #allExcept(allowed) -> #allExcept(filter_not_in(allowed, ta)),
   },
   #allExcept(al_a) -> match b {
@@ -352,8 +366,8 @@ local step_errs_set_atom(ar: TypeArena, cur: TypeId, srest: [TypeId], out: [Type
       (poss.arena, srest, if non_emp then out.push(ex.id) else out)
     }
   } else { (ar, srest, out) },
-  #union(ms) -> (ar, srest.concat(ms), out),
-  #inter(ms) -> (ar, srest.concat(ms), out),
+  #union(ms) -> (ar, push_bubble_tids(srest, ms), out),
+  #inter(ms) -> (ar, push_bubble_tids(srest, ms), out),
   #diff(lhs, _) -> (ar, srest.push(lhs), out),
   #mu(_, _) -> (ar, srest.push(match arena_unfolded_mu(ar, cur) { #none -> ar.any, t -> t }), out),
   #any -> (ar, srest, out.push(ar.any_atom)),
@@ -400,10 +414,10 @@ merge_operand_atoms(arena: TypeArena, errs_sym: SymId, operand_atoms: [TypeId]) 
         seen' = seen.insert(cur.raw);
         match arena_get(ar, cur) {
           #union(ms) -> {
-            stk' = srest.concat(ms);
+            stk' = push_bubble_tids(srest, ms);
           },
           #inter(ms) -> {
-            stk' = srest.concat(ms);
+            stk' = push_bubble_tids(srest, ms);
           },
           #diff(lhs, _) -> {
             stk' = srest.push(lhs);
@@ -416,8 +430,8 @@ merge_operand_atoms(arena: TypeArena, errs_sym: SymId, operand_atoms: [TypeId]) 
             (ar1, unwr) = collect_errs_set_atoms(ar, pay);
             ar' = ar1;
             elem_parts' = elem_parts.push(cur);
-            with_bare' = with_bare.concat(unwr);
-            stk' = srest.concat(unwr);
+            with_bare' = push_bubble_tids(with_bare, unwr);
+            stk' = push_bubble_tids(srest, unwr);
           } else {
             elem_parts' = elem_parts.push(cur);
             stk' = srest;

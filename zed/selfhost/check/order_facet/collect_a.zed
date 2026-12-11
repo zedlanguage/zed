@@ -184,8 +184,12 @@ local register_callable(
     );
     (b2, nid) = cap_builder_intern_node(b1, meta);
     if is_method {
-      prev: [int] = b2.method_defs.get(name.raw) else #notFound -> [];
-      b2 with { method_defs = b2.method_defs.set(name.raw, prev.push(nid)) }
+      md0 = b2.method_defs;
+      b2a = b2 with { method_defs = Map() };
+      ev: [int] = [];
+      prev: [int] = md0.get(name.raw) else #notFound -> ev;
+      md1 = md0.set(name.raw, ev);
+      b2a with { method_defs = md1.set(name.raw, prev.push(nid)) }
     } else { b2 }
   },
 };
@@ -325,7 +329,7 @@ collect_decl(b: OrderCapBuilder, raw_did: DeclId, is_top: bool, expr_work: [Expr
     while !done;
     match arena_decl(b.ast, did) {
       #annotated(a) -> {
-        annots' = annots.concat(a.annots);
+        annots' = push_of_annots(annots, a.annots);
         did' = a.decl;
       },
       _ -> {
@@ -386,7 +390,7 @@ collect_decl(b: OrderCapBuilder, raw_did: DeclId, is_top: bool, expr_work: [Expr
         };
         register_top_item(b, #topDeclKey(peel.did), "<top-push>", sp, p.value, p.target.keys, false, caps1)
       } else { b };
-      (b1, expr_work.push(p.value).concat(p.target.keys))
+      (b1, push_of_exprs(expr_work.push(p.value), p.target.keys))
     },
     _ -> (b, expr_work),
   }
@@ -417,3 +421,17 @@ collect_stmt(b: OrderCapBuilder, sid: StmtId, decl_work: [(DeclId, bool)], expr_
     (b1, decl_work, push_stmt_body_exprs(b1.ast, sid, expr_work))
   },
 };
+
+/// Appends all annotations in [items] onto [dst] in-place (`RC=1`).
+local push_of_annots(dst: [Annot], items: [Annot]) -> [Annot] = loop i {
+  initial .acc = dst;
+  while i < items.len;
+  acc' = match items[i] { #outOfBounds -> acc, a -> acc.push(a) };
+}.acc;
+
+/// Appends all expression handles in [items] onto [dst] in-place (`RC=1`).
+local push_of_exprs(dst: [ExprId], items: [ExprId]) -> [ExprId] = loop i {
+  initial .acc = dst;
+  while i < items.len;
+  acc' = match items[i] { #outOfBounds -> acc, e -> acc.push(e) };
+}.acc;

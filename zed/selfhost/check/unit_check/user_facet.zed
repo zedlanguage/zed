@@ -251,10 +251,10 @@ user_reduction_register(
   } else {
     reductive_err = loop e {
       initial .err: DiagDoc | #none = #none;
-      while e < red.of_len && match err { #none -> true, _ -> false };
+      while e < red.of_len && err is #none;
       err' = loop r {
         initial .inner: DiagDoc | #none = #none;
-        while r < red.from_len && match inner { #none -> true, _ -> false };
+        while r < red.from_len && inner is #none;
         inner' = match reduction_def_apply(red, e, r) {
           #none -> #none,
           out_v -> if !lattice_le(of_def.lattice, out_v, e) {

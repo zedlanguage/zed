@@ -84,8 +84,8 @@ classify_double_colon_read(attr_name: Utf8String, registry: FacetRegistry) -> Do
     || attr_name == "keypath"
     || attr_name == "keypaths"
     || attr_name == "origin" { #dcCollectionLevelMeta } else {
-    has_facet = match facet_registry_get_by_name(registry, attr_name) { #none -> false, _ -> true };
-    has_fact = match facet_registry_lookup_lang_fact(registry, attr_name) { #none -> false, _ -> true };
+    has_facet = facet_registry_get_by_name(registry, attr_name) is not #none;
+    has_fact = facet_registry_lookup_lang_fact(registry, attr_name) is not #none;
     if has_facet || has_fact then #dcAttachedFact else #none
   }
 }

@@ -89,8 +89,8 @@ is_recognized_algebra_fn(name: Utf8String) -> bool {
     _ -> false,
   };
   if core { true } else {
-    has_int = match exact_int_op_from_name(name) { #none -> false, _ -> true };
-    has_el = match elem_fn_from_name(name) { #none -> false, _ -> true };
+    has_int = exact_int_op_from_name(name) is not #none;
+    has_el = elem_fn_from_name(name) is not #none;
     has_int || has_el
   }
 }
@@ -150,6 +150,7 @@ negate_interval(iv: Interval) -> Interval = match iv_lo(iv) {
   },
 };
 
+/// Validates and collects scalar carrier and component units for an algebra constructor call.
 ///
 /// ## Params
 /// - [name]: Constructor name.

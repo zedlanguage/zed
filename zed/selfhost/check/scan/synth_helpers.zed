@@ -295,7 +295,7 @@ local identity_has_missing(root: ScanIdentity) -> bool {
         stack' = srest;
       },
       #tuple(xs) -> {
-        stack' = srest.concat(xs);
+        stack' = push_sh_ids(srest, xs);
       },
       _ -> {
         stack' = srest;
@@ -343,7 +343,7 @@ finalize_scan_plan(ctx: ScanSynthCtx, res: SynthResult) -> CheckedScanPlan {
     strictly_increasing: strict_inc,
   );
   plan = scan_plan_new(ctx.direction, res.combiner, strategy, res.identity, laws);
-  explicit = match ctx.strategy_override { #none -> false, _ -> true };
+  explicit = ctx.strategy_override is not #none;
   CheckedScanPlan(
     plan:,
     output_order:,
@@ -352,3 +352,10 @@ finalize_scan_plan(ctx: ScanSynthCtx, res: SynthResult) -> CheckedScanPlan {
     explicit_strategy: explicit,
   )
 }
+
+/// Appends all scan identities in [items] onto [dst] in-place (`RC=1`).
+local push_sh_ids(dst: [ScanIdentity], items: [ScanIdentity]) -> [ScanIdentity] = loop i {
+  initial .acc = dst;
+  while i < items.len;
+  acc' = match items[i] { #outOfBounds -> acc, v -> acc.push(v) };
+}.acc;

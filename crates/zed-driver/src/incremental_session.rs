@@ -320,12 +320,11 @@ impl IncrementalWorkspaceSession {
             config,
             unit_names,
             sources,
-            snapshots,
-            total_syntax_errors,
             engine,
             heap,
             ..
         } = self;
+        let mut staged_evals = Vec::new();
         let report = engine.commit_wave(heap, next_epoch, deltas, |node_id, preds, h| {
             let unit_idx = node_id.index().saturating_sub(n);
             let ev = evaluate_unit_source(
@@ -334,8 +333,19 @@ impl IncrementalWorkspaceSession {
                 config.syntax_mode,
                 config.cutoff,
             );
-            let snap = &mut snapshots[unit_idx];
-            *total_syntax_errors = total_syntax_errors
+            let combined = combine_unit_wave_digest(ev.cutoff_digest, preds, h)?;
+            match h.alloc_bytes_owned(combined.as_bytes()) {
+                Ok(v) => {
+                    staged_evals.push((unit_idx, ev));
+                    Ok(v)
+                }
+                Err(e) => Err(DirtyConeError::Memo(MemoError::Heap(e))),
+            }
+        })?;
+        for (unit_idx, ev) in staged_evals {
+            let snap = &mut self.snapshots[unit_idx];
+            self.total_syntax_errors = self
+                .total_syntax_errors
                 .saturating_sub(snap.syntax_errors)
                 .saturating_add(ev.syntax_errors);
             snap.source_digest = ev.source_digest;
@@ -345,12 +355,7 @@ impl IncrementalWorkspaceSession {
             snap.decl_count = ev.decl_count;
             snap.eval_count = snap.eval_count.saturating_add(1);
             snap.last_epoch = next_epoch;
-            let combined = combine_unit_wave_digest(ev.cutoff_digest, preds, h)?;
-            match h.alloc_bytes_owned(combined.as_bytes()) {
-                Ok(v) => Ok(v),
-                Err(e) => Err(DirtyConeError::Memo(MemoError::Heap(e))),
-            }
-        })?;
+        }
         self.epoch = next_epoch;
         let map_name = |cid: ConeNodeId| -> String {
             let raw = cid.index();

@@ -11,7 +11,7 @@ import check.taint.env_arena_a.{MappedArgSlot};
 
 import check.taint.field_flow.{collect_def_fn_targets, resolve_call_nodes};
 
-import check.taint.field_flow_a.{FlowReadDeps, collect_def_sinks};
+import check.taint.field_flow_a.{FlowReadDeps, collect_def_sinks, deps_push_fns};
 
 import check.taint.hof_carry_a.{is_non_flow_leaf};
 
@@ -28,7 +28,14 @@ import check.taint.param_flow_b.{
 
 import check.taint.path_map.{FlowWork};
 
-import check.taint.path_map_a.{PathIntEntry, merge_ints, merge_strings, path_int_map_get, path_str_map_get};
+import check.taint.path_map_a.{
+  PathIntEntry,
+  merge_ints,
+  merge_strings,
+  path_int_map_get,
+  path_str_map_get,
+  push_taint_syms,
+};
 
 import check.taint.sink_flow.{TaintBuilder};
 
@@ -45,6 +52,7 @@ import check.taint.sink_nested_a.{
 
 import check.taint.sink_nested_b.{
   attach_flow_fields_slice,
+  pop_flow_vals_to,
   schedule_call_arg_visits,
   schedule_ctor_flow,
   schedule_fields_and_roots,
@@ -76,11 +84,9 @@ local step_finish_call_flow(
   dp: FlowReadDeps | #none,
 ) -> ([FlowWork], [ExprFlowVal], [ExprFlowVal], FlowReadDeps | #none) {
   empty_vs: [ExprFlowVal] = [];
-  cv0 = if vals.len > 0 then (vals[vals.len - 1]
-    else #outOfBounds -> expr_flow_val_empty()) else expr_flow_val_empty();
-  v_pop = if vals.len > 0 then vals.slice(0, vals.len - 1) else empty_vs;
+  (v_pop, cv0) = vals.pop() else #empty -> (empty_vs, expr_flow_val_empty());
   fns_all = merge_ints(cv0.fns, resolve_call_nodes(b, call_eid, callee, []))[0];
-  dx: FlowReadDeps | #none = match dp { #none -> #none, dd -> dd with { fns = dd.fns.concat(fns_all) } };
+  dx = deps_push_fns(dp, fns_all);
   if any_fn_has_param_ret_flows(b, fns_all) {
     match arena_expr(b.ast, call_eid) {
       #call(c) -> {
@@ -126,7 +132,7 @@ local visit_flow_call_expr(
   ),
   #infixCall(ic) -> {
     cnids = resolve_call_nodes(b, eid, #none, []);
-    d1: FlowReadDeps | #none = match deps { #none -> #none, dd -> dd with { fns = dd.fns.concat(cnids) } };
+    d1 = deps_push_fns(deps, cnids);
     if any_fn_has_param_ret_flows(b, cnids) {
       (
         work.push(#finishCallArgs(eid, cnids, 2, 0)).push(#visit(ic.rhs)).push(#visit(ic.lhs)),
@@ -246,7 +252,8 @@ local step_flow_work(
   },
   #finishRecord(fields) -> {
     start = if vals.len >= fields.len then vals.len - fields.len else 0;
-    (rest, vals.slice(0, start).push(attach_flow_fields_slice(vals, start, fields)), pvals, dp)
+    built = attach_flow_fields_slice(vals, start, fields);
+    (rest, pop_flow_vals_to(vals, start).push(built), pvals, dp)
   },
   #finishFieldsAndRoots(fields, rc) -> {
     tot = fields.len + rc;
@@ -259,13 +266,11 @@ local step_flow_work(
         vals[start + fields.len + j] else #outOfBounds -> expr_flow_val_empty(),
       );
     }.acc;
-    (rest, vals.slice(0, start).push(o2), pvals, dp)
+    (rest, pop_flow_vals_to(vals, start).push(o2), pvals, dp)
   },
   #finishField(field, allow_fb) -> {
     empty_vs: [ExprFlowVal] = [];
-    rv = if vals.len > 0 then (vals[vals.len - 1]
-      else #outOfBounds -> expr_flow_val_empty()) else expr_flow_val_empty();
-    v_pop = if vals.len > 0 then vals.slice(0, vals.len - 1) else empty_vs;
+    (v_pop, rv) = vals.pop() else #empty -> (empty_vs, expr_flow_val_empty());
     (rest, v_pop.push(project_flow_field(rv, field, allow_fb)), pvals, dp)
   },
   #finishWith(paths) -> {
@@ -282,7 +287,7 @@ local step_flow_work(
         vals[start + 1 + i] else #outOfBounds -> expr_flow_val_empty(),
       );
     }.acc;
-    (rest, vals.slice(0, start).push(o1), pvals, dp)
+    (rest, pop_flow_vals_to(vals, start).push(o1), pvals, dp)
   },
   #merge(n) -> {
     start = if vals.len >= n then vals.len - n else 0;
@@ -291,7 +296,7 @@ local step_flow_work(
       while i < vals.len - start;
       a' = expr_flow_val_merge(a, vals[start + i] else #outOfBounds -> expr_flow_val_empty());
     }.a;
-    (rest, vals.slice(0, start).push(acc), pvals, dp)
+    (rest, pop_flow_vals_to(vals, start).push(acc), pvals, dp)
   },
 };
 
@@ -318,8 +323,7 @@ eval_expr_flow_in_deps(
     initial pvals: [ExprFlowVal] = [];
     initial .dp = deps;
     while work.len > 0;
-    step = work[work.len - 1] else #outOfBounds -> #merge(0);
-    rest = work.slice(0, work.len - 1);
+    (rest, step) = work.pop() else #empty -> ([], #merge(0));
     (w2, v2, pv2, d2) = step_flow_work(b, cur_fn_nid, step, rest, vals, pvals, dp);
     work' = w2;
     vals' = v2;
@@ -460,7 +464,7 @@ collect_slot_path_flows(
   sinks_out: [Utf8String],
   fns_out: [int],
 ) -> ([Utf8String], [int]) {
-  combined = slot.src_path.concat(field_path);
+  combined = push_taint_syms(slot.src_path, field_path);
   match slot.expr {
     #none -> match slot.pun_def {
       #none -> (sinks_out, fns_out),

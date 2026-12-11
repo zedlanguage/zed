@@ -227,7 +227,7 @@ local collect_slot_numeric_edges(
     ssym = param_names[si] else #outOfBounds -> SymId(raw: 0);
     if !syms_contains(shadowed_syms, ssym) {
       rel_o = solved_prove_param_relation(solved, ssym, aff, d_pair[1]);
-      if !(rel_o is #none) {
+      if rel_o is not #none {
         e2' = e2.push(SizeChangeEdge(src_param: si, dst_param: dst, rel: rel_o[0], origin: rel_o[1]));
         l2' = match solved_finite_lower_bound(solved, ssym) { #none -> l2, lo -> l2.set(si, lo) };
       };
@@ -312,7 +312,7 @@ local extract_mapped_edges(
     initial .lbs: Map(int, int) = Map();
     while dst < mapped.len;
     aval = mapped[dst];
-    if !(aval is #outOfBounds) && !(aval is #none) {
+    if !(aval is #outOfBounds) && aval is not #none {
       sub_opt: SubtermFact | #none = match aval {
         #expr(e) -> expr_subterm_fact(ast, arena, expr_types, subterms, e),
         #punned(sym) -> subterms.get(sym.raw) else #notFound -> #none,

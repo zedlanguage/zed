@@ -36,15 +36,19 @@ path_int_map_merge_one(m: PathIntMap, path: [SymId], vals: [int]) -> (PathIntMap
     #notFound -> {
       (dedup, _) = merge_ints([], vals);
       slot = m.entries.len;
+      bf0 = m.by_first;
+      m0 = m with { by_first = Map() };
       bf = if path.len > 0 {
         f0 = (path[0] else #outOfBounds -> SymId(raw: 0)).raw;
-        prev: [int] = m.by_first.get(f0) else #notFound -> [];
-        m.by_first.set(f0, prev.push(slot))
-      } else { m.by_first };
+        ev: [int] = [];
+        prev: [int] = bf0.get(f0) else #notFound -> ev;
+        bf1 = bf0.set(f0, ev);
+        bf1.set(f0, prev.push(slot))
+      } else { bf0 };
       (
         PathIntMap(
-          entries: m.entries.push(PathIntEntry(path:, vals: dedup)),
-          index: m.index.set(k, slot),
+          entries: m0.entries.push(PathIntEntry(path:, vals: dedup)),
+          index: m0.index.set(k, slot),
           by_first: bf,
         ),
         true,

@@ -3,7 +3,9 @@
 
 mod patch;
 mod patch_fn;
+mod patch_fuel;
 mod patch_splice;
+mod patch_splice_fuel;
 
 use zed_span::Span;
 use zed_syntax::ast::{BinOp, CallArg, Expr, ExprId};

@@ -353,9 +353,20 @@ precision_from_annots(ast: AstArena, interner: StringInterner, annots: [Annot]) 
       l1 -> match step.level { #none -> l1, l2 -> precision_join(l1, l2) },
     };
     step_ib: [(Span, Utf8String)] = step.invalid_bounds;
-    out' = ParsedPrecisionAnnot(level: next_lvl, invalid_bounds: out.invalid_bounds.concat(step_ib));
+    ib0 = out.invalid_bounds;
+    out' = ParsedPrecisionAnnot(level: next_lvl, invalid_bounds: push_invalid_bounds(ib0, step_ib));
   }.out
 }
+
+/// Appends all `(Span, Utf8String)` bound diagnostics in [items] onto [dst] in-place (`RC=1`).
+local push_invalid_bounds(dst: [(Span, Utf8String)], items: [(Span, Utf8String)]) -> [(
+  Span,
+  Utf8String,
+)] = loop i {
+  initial .acc = dst;
+  while i < items.len;
+  acc' = match items[i] { #outOfBounds -> acc, v -> acc.push(v) };
+}.acc;
 
 /// Returns `true` iff [ty_id] denotes `Quant(...)`, `[Quant(...)]`, or a known `Quant` alias.
 ///

@@ -309,7 +309,7 @@ local synthesize_independent_tupled(
     initial .all_comm = true;
     initial .all_idemp = true;
     initial .err: ScanRefusalReason | #none = #none;
-    while i < slots.len && match err { #none -> true, _ -> false };
+    while i < slots.len && err is #none;
     schema = slots[i] else #outOfBounds -> def_s;
     eopt: ExprId | #none = slot_exprs[i] else #outOfBounds -> #none;
     match build_independent_slot(arena, inputs, acc, slots, schema, eopt, aliases) {

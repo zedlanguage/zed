@@ -56,18 +56,22 @@ check_quant_expr_tree(
     initial .pend = pending_decls;
     initial .rep = report;
     while st.stack.len > 0;
-    match st.stack.pop() {
+    stk0 = st.stack;
+    st0 = st with { stack = [] };
+    match stk0.pop() {
       #empty -> {
-        st' = st with { stack = [] };
+        st' = st0;
       },
       pair -> {
-        (s1, p1, r1) = run_q_step(ctx, dead, st with { stack = pair[0] }, pair[1], pend, rep);
+        (s1, p1, r1) = run_q_step(ctx, dead, st0 with { stack = pair[0] }, pair[1], pend, rep);
         st' = s1;
         pend' = p1;
         rep' = r1;
       },
     };
   };
-  (_, res) = match done.st.vals.pop() { #empty -> ([], #none), p -> p };
+  res = if done.st.vals.len > 0 { done.st.vals[done.st.vals.len - 1] else #outOfBounds -> #none } else {
+    #none
+  };
   (res, done.pend, done.rep)
 }

@@ -164,10 +164,7 @@ build_param_val(
   typed_ty: TypeId | #none,
   slot: int | #none,
 ) -> (PrecisionTable, ValInfo) {
-  is_f_ty = match typed_ty {
-    #none -> false,
-    t -> match type_float_kind(ctx.typed, t) { #none -> false, _ -> true },
-  };
+  is_f_ty = match typed_ty { #none -> false, t -> type_float_kind(ctx.typed, t) is not #none };
   build_param_val_inner(ctx, table, p, is_f_ty, slot)
 }
 
@@ -234,7 +231,7 @@ eval_pun_step(
         did -> {
           is_f = match typed_def_ty(ctx.typed, did) {
             #none -> false,
-            tid -> match type_float_kind(ctx.typed, tid) { #none -> false, _ -> true },
+            tid -> type_float_kind(ctx.typed, tid) is not #none,
           };
           lvl: PrecisionLevel = match table.def_precision.get(did.raw) {
             #notFound -> if is_f then #ieee else #exact,
@@ -379,8 +376,13 @@ finish_bind_multi(st: EvalState, syms: [SymId]) -> EvalState {
 /// Pair `(updated_table, updated_state)`.
 finish_record_return(table: PrecisionTable, st: EvalState, count: int) -> (PrecisionTable, EvalState) {
   start = if count >= st.vals.len then 0 else st.vals.len - count;
-  rest = st.vals.slice(0, start);
   parts = st.vals.slice(start, st.vals.len);
+  rest = loop {
+    initial .s = st.vals;
+    while s.len > start;
+    (s1, _) = s.pop() else #empty -> ([], val_info_exact(false));
+    s' = s1;
+  }.s;
   j = loop i {
     initial .t = table;
     initial .acc = val_info_exact(false);
@@ -390,11 +392,13 @@ finish_record_return(table: PrecisionTable, st: EvalState, count: int) -> (Preci
     t' = t1;
     acc' = v1;
   };
-  match st.return_stack.pop() {
-    #empty -> (j.t, st with { vals = rest }),
+  rs0 = st.return_stack;
+  st0 = st with { return_stack = [] };
+  match rs0.pop() {
+    #empty -> (j.t, st0 with { vals = rest }),
     pair -> {
       (t2, merged) = match pair[1] { #none -> (j.t, j.acc), prev -> val_info_join(prev, j.acc, j.t) };
-      (t2, st with { vals = rest, return_stack = pair[0].push(merged) })
+      (t2, st0 with { vals = rest, return_stack = pair[0].push(merged) })
     },
   }
 }
@@ -407,18 +411,26 @@ finish_record_return(table: PrecisionTable, st: EvalState, count: int) -> (Preci
 ///
 /// ## Returns
 /// Restored [EvalState].
-exit_scope(st: EvalState, mark: int) -> EvalState = loop {
-  initial .cur = st;
-  while cur.undo.len > mark;
-  cur' = match cur.undo.pop() {
-    #empty -> cur,
-    pair -> {
-      (sr, prev) = pair[1];
-      loc1 = match prev { #none -> cur.locals.remove(sr), v -> cur.locals.set(sr, v) };
-      cur with { locals = loc1, undo = pair[0] }
-    },
+exit_scope(st: EvalState, mark: int) -> EvalState {
+  u0 = st.undo;
+  loc0 = st.locals;
+  st0 = st with { undo = [], locals = Map() };
+  res = loop {
+    initial .u = u0;
+    initial .loc = loc0;
+    while u.len > mark;
+    match u.pop() {
+      #empty -> {
+        break;
+      },
+      (u1, entry) -> {
+        u' = u1;
+        loc' = match entry[1] { #none -> loc.remove(entry[0]), v -> loc.set(entry[0], v) };
+      },
+    };
   };
-}.cur;
+  st0 with { locals = res.loc, undo = res.u }
+}
 
 /// Exits a block scope and records the block's tail precision.
 ///

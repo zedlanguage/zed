@@ -109,6 +109,44 @@ fn promote_probe_covers_all_rejection_and_splice_forms() {
     );
     assert!(spliced.contains("} test {\n    2 -> 3,\n}"));
 
+    // Token-aware `test { ... }` splicing ignores `"test { }"` strings, `latest` idents, and
+    // nested braces inside existing test rows (and comments containing `test` / `}`).
+    let src_tricky = concat!(
+        "label(latest: int) -> Utf8String = if latest == 0 { \"test }\" } else { \"ok\" } test {\n",
+        "    0 -> \"test }\",\n",
+        "    1 -> { \"ok\" }, // test }\n",
+        "}\n",
+        "//> label(2)\n",
+    );
+    let site_tricky = WatchProbeSite {
+        line: 5,
+        col: 1,
+        line_span: (src_tricky.len() - 13, src_tricky.len()),
+        expr: "label(2)".to_owned(),
+    };
+    let prom_tricky =
+        promote_probe_to_test_row(src_tricky, &site_tricky, "\"ok\"", SyntaxMode::DotAssign)
+            .expect("promote tricky");
+    assert!(
+        prom_tricky
+            .patched_source
+            .contains("1 -> { \"ok\" }, // test }\n    2 -> \"ok\",\n}"),
+        "misplaced test row in:\n{}",
+        prom_tricky.patched_source
+    );
+    let mut chk_int = Interner::new();
+    let reparsed = zed_syntax::parse_module_with_mode(
+        FileId(0),
+        &prom_tricky.patched_source,
+        &mut chk_int,
+        SyntaxMode::DotAssign,
+    );
+    assert!(
+        reparsed.errors.is_empty(),
+        "promoted source failed to parse: {:?}",
+        reparsed.errors
+    );
+
     // Rejection cases: parse error, non-call expr, non-name callee (`a[0](1)`), unknown top-level fn.
     for expr in ["1 +", "1 + 2", "a[0](1)", "unknown_fn(1)"] {
         let bad = WatchProbeSite {

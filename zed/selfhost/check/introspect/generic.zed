@@ -43,6 +43,13 @@ struct IntrospectiveInstantiation {
   arm_results: [ArmCheckResult],
 }
 
+/// Appends all type handles in [items] onto [dst] in-place (`RC=1`).
+local push_gen_tids(dst: [TypeId], items: [TypeId]) -> [TypeId] = loop i {
+  initial .acc = dst;
+  while i < items.len;
+  acc' = match items[i] { #outOfBounds -> acc, v -> acc.push(v) };
+}.acc;
+
 /// Iteratively collects all types reachable in the regular unfolding of [root_ty] (`design/04-06 §8.3.3`).
 collect_regular_subterms(arena: TypeArena, root_ty: TypeId) -> (TypeArena, Set(int)) {
   empty_tids: [TypeId] = [];
@@ -61,13 +68,13 @@ collect_regular_subterms(arena: TypeArena, root_ty: TypeId) -> (TypeArena, Set(i
           work' = w_rest.push(pay);
         },
         #tuple(items) -> {
-          work' = w_rest.concat(items);
+          work' = push_gen_tids(w_rest, items);
         },
         #union(items) -> {
-          work' = w_rest.concat(items);
+          work' = push_gen_tids(w_rest, items);
         },
         #inter(items) -> {
-          work' = w_rest.concat(items);
+          work' = push_gen_tids(w_rest, items);
         },
         #record(rec) -> {
           w1 = loop i {
@@ -97,7 +104,7 @@ collect_regular_subterms(arena: TypeArena, root_ty: TypeId) -> (TypeArena, Set(i
           work' = w_rest.push(g).push(p).push(v);
         },
         #fnTy(params, ret) -> {
-          work' = w_rest.concat(params).push(ret);
+          work' = push_gen_tids(w_rest, params).push(ret);
         },
         #mu(_, _) -> match arena_unfold_head(ar, cur.raw) {
           #refusal(_) -> {

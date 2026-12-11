@@ -159,3 +159,281 @@ fn compact_and_clone_preserve_side_tables_and_parallel_nodes() {
     assert_eq!(out.par_fork_plans.len(), 2);
     assert_eq!(out.dag_schedules.len(), 2);
 }
+
+#[test]
+fn compact_ddg_ranks_transitively_prunes_invalidated_entries_preserving_validate_module() {
+    let mut it = Interner::new();
+    let sp = Span::synthetic();
+    let i_f = EdgeFact::typed(ZirType::Int);
+    let b_f = EdgeFact::typed(ZirType::Bool);
+    let p_int = [ParamSpec::typed(None, ZirType::Int)];
+
+    // Build a module with:
+    // - LoadParam, Const, Add, Gamma, Theta, Lambda, ElseHandle (with arm + default_arm)
+    // - A ranked chain where an upstream node is substituted by a freshly emitted unranked node
+    //   and a Tier2VersionedRead entry has a mismatched epoch after rewrite.
+    let mut b = ModuleBuilder::new();
+    let (r0, p0) = b.create_region(RegionKind::Function, &p_int).unwrap();
+    let f0 = b.add_function(it.intern("f0"), r0, true, sp).unwrap();
+    let (_, v_lp) = b.emit_load_param(r0, 0, i_f.clone(), sp).unwrap();
+    let (_, v_c0) = b
+        .emit_const(r0, zed_zir::ConstVal::Int(1.into()), i_f.clone(), sp)
+        .unwrap();
+    // An unrelated Const ranked via `source: Some(v_add)` so `collect_source_constraints`
+    // records a dependent edge before `collect_node_constraints` invalidates `v_add`,
+    // exercising transitive BFS cascade (`queue.push(dep)`).
+    let (_, v_casc) = b
+        .emit_const(r0, zed_zir::ConstVal::Int(7.into()), i_f.clone(), sp)
+        .unwrap();
+    let (_, v_add) = b
+        .emit_prim(r0, zed_zir::PrimOp::Add, &[v_lp, v_c0], i_f.clone(), sp)
+        .unwrap();
+    let (_, v_t) = b
+        .emit_const(r0, zed_zir::ConstVal::Bool(true), b_f.clone(), sp)
+        .unwrap();
+
+    // Surviving ranked Gamma over `v_lp` to exercise live child-region result precedence.
+    let (ok_g0, ok_gp0) = b.create_region(RegionKind::GammaBranch, &p_int).unwrap();
+    b.set_region_results(ok_g0, &[ok_gp0[0]]).unwrap();
+    let (ok_g1, ok_gp1) = b.create_region(RegionKind::GammaBranch, &p_int).unwrap();
+    b.set_region_results(ok_g1, &[ok_gp1[0]]).unwrap();
+    let (_, v_ok_g) = b
+        .emit_gamma(
+            r0,
+            v_t,
+            &[v_lp],
+            &[ok_g0, ok_g1],
+            std::slice::from_ref(&i_f),
+            sp,
+        )
+        .unwrap();
+
+    // Gamma with forwarded input
+    let (g0, gp0) = b.create_region(RegionKind::GammaBranch, &p_int).unwrap();
+    b.set_region_results(g0, &[gp0[0]]).unwrap();
+    let (g1, gp1) = b.create_region(RegionKind::GammaBranch, &p_int).unwrap();
+    b.set_region_results(g1, &[gp1[0]]).unwrap();
+    let (_, v_g) = b
+        .emit_gamma(r0, v_t, &[v_add], &[g0, g1], std::slice::from_ref(&i_f), sp)
+        .unwrap();
+
+    // Theta with carried input
+    let (tb, tp) = b.create_region(RegionKind::ThetaBody, &p_int).unwrap();
+    let (_, v_tc) = b
+        .emit_const(tb, zed_zir::ConstVal::Bool(false), b_f.clone(), sp)
+        .unwrap();
+    b.set_region_results(tb, &[v_tc, tp[0]]).unwrap();
+    let (_, v_th) = b
+        .emit_theta(r0, tb, &[v_g[0]], std::slice::from_ref(&i_f), sp)
+        .unwrap();
+
+    // Lambda with captured input
+    let (lb, lp_l) = b
+        .create_region(
+            RegionKind::Lambda,
+            &[
+                ParamSpec::typed(None, ZirType::Int),
+                ParamSpec::typed(None, ZirType::Int),
+            ],
+        )
+        .unwrap();
+    b.set_region_results(lb, &[lp_l[1]]).unwrap();
+    let (_, v_lam) = b
+        .emit_lambda(
+            r0,
+            lb,
+            1,
+            1,
+            &[v_th[0]],
+            EdgeFact::typed(ZirType::Unknown),
+            sp,
+        )
+        .unwrap();
+
+    // ElseHandle with arm + default_arm
+    let (eb, ep) = b.create_region(RegionKind::ElseBody, &p_int).unwrap();
+    b.set_region_results(eb, &[ep[0]]).unwrap();
+    let (eh, ehp) = b
+        .create_region(
+            RegionKind::ElseHandler,
+            &[
+                ParamSpec::typed(None, ZirType::Unknown),
+                ParamSpec::typed(None, ZirType::Int),
+            ],
+        )
+        .unwrap();
+    b.set_region_results(eh, &[ehp[1]]).unwrap();
+    let (ed, edp) = b
+        .create_region(
+            RegionKind::ElseHandler,
+            &[
+                ParamSpec::typed(None, ZirType::Unknown),
+                ParamSpec::typed(None, ZirType::Int),
+            ],
+        )
+        .unwrap();
+    b.set_region_results(ed, &[edp[1]]).unwrap();
+    let (_, v_else_vec) = b
+        .emit_else_handle(
+            r0,
+            eb,
+            &[ElseArm {
+                atom: it.intern("err"),
+                handler: eh,
+            }],
+            Some(ed),
+            &[v_th[0]],
+            std::slice::from_ref(&i_f),
+            sp,
+        )
+        .unwrap();
+    let v_else = v_else_vec[0];
+    let (_, v_mix) = b
+        .emit_prim(
+            r0,
+            zed_zir::PrimOp::Add,
+            &[v_else, v_ok_g[0]],
+            i_f.clone(),
+            sp,
+        )
+        .unwrap();
+    let (_, v_fin) = b
+        .emit_prim(r0, zed_zir::PrimOp::Add, &[v_mix, v_casc], i_f.clone(), sp)
+        .unwrap();
+    let _ = v_lam;
+    b.set_region_results(r0, &[v_fin]).unwrap();
+    b.set_entry(f0);
+    let mut m = b.finish();
+
+    // Attach ranks where `v_c0` is intentionally unranked and `v_else` has an invalid
+    // Tier2VersionedRead epoch, forcing transitive pruning across node inputs, child params,
+    // child results, LoadParam, and source links.
+    m.ddg_ranks.push(ValueDdgRank::new(
+        p0[0],
+        None,
+        DdgEdgeRank::Tier1Static,
+        VersionRank::new(0, 0),
+    ));
+    m.ddg_ranks.push(ValueDdgRank::new(
+        v_t,
+        None,
+        DdgEdgeRank::Tier1Static,
+        VersionRank::new(0, 0),
+    ));
+    m.ddg_ranks.push(ValueDdgRank::new(
+        v_lp,
+        Some(p0[0]),
+        DdgEdgeRank::Tier1Static,
+        VersionRank::new(0, 1),
+    ));
+    m.ddg_ranks.push(ValueDdgRank::new(
+        ok_gp0[0],
+        Some(v_lp),
+        DdgEdgeRank::Tier1Static,
+        VersionRank::new(0, 2),
+    ));
+    m.ddg_ranks.push(ValueDdgRank::new(
+        ok_gp1[0],
+        Some(v_lp),
+        DdgEdgeRank::Tier1Static,
+        VersionRank::new(0, 2),
+    ));
+    m.ddg_ranks.push(ValueDdgRank::new(
+        v_ok_g[0],
+        Some(v_lp),
+        DdgEdgeRank::Tier1Static,
+        VersionRank::new(0, 3),
+    ));
+    m.ddg_ranks.push(ValueDdgRank::new(
+        v_add,
+        Some(v_lp),
+        DdgEdgeRank::Tier1Static,
+        VersionRank::new(0, 2),
+    ));
+    m.ddg_ranks.push(ValueDdgRank::new(
+        v_casc,
+        Some(v_add),
+        DdgEdgeRank::Tier1Static,
+        VersionRank::new(0, 3),
+    ));
+    m.ddg_ranks.push(ValueDdgRank::new(
+        gp0[0],
+        Some(v_add),
+        DdgEdgeRank::Tier1Static,
+        VersionRank::new(0, 3),
+    ));
+    m.ddg_ranks.push(ValueDdgRank::new(
+        gp1[0],
+        Some(v_add),
+        DdgEdgeRank::Tier1Static,
+        VersionRank::new(0, 3),
+    ));
+    m.ddg_ranks.push(ValueDdgRank::new(
+        v_g[0],
+        Some(v_add),
+        DdgEdgeRank::Tier1Static,
+        VersionRank::new(0, 4),
+    ));
+    m.ddg_ranks.push(ValueDdgRank::new(
+        tp[0],
+        Some(v_g[0]),
+        DdgEdgeRank::Tier1Static,
+        VersionRank::new(0, 5),
+    ));
+    m.ddg_ranks.push(ValueDdgRank::new(
+        v_th[0],
+        Some(v_g[0]),
+        DdgEdgeRank::Tier1Static,
+        VersionRank::new(0, 6),
+    ));
+    m.ddg_ranks.push(ValueDdgRank::new(
+        lp_l[1],
+        Some(v_th[0]),
+        DdgEdgeRank::Tier1Static,
+        VersionRank::new(0, 7),
+    ));
+    m.ddg_ranks.push(ValueDdgRank::new(
+        ep[0],
+        Some(v_th[0]),
+        DdgEdgeRank::Tier1Static,
+        VersionRank::new(0, 7),
+    ));
+    m.ddg_ranks.push(ValueDdgRank::new(
+        ehp[1],
+        Some(v_th[0]),
+        DdgEdgeRank::Tier1Static,
+        VersionRank::new(0, 7),
+    ));
+    m.ddg_ranks.push(ValueDdgRank::new(
+        edp[1],
+        Some(v_th[0]),
+        DdgEdgeRank::Tier1Static,
+        VersionRank::new(0, 7),
+    ));
+    m.ddg_ranks.push(ValueDdgRank::new(
+        v_else,
+        Some(v_th[0]),
+        DdgEdgeRank::Tier2VersionedRead { ver_epoch: 9 },
+        VersionRank::new(9, 8),
+    ));
+    m.ddg_ranks.push(ValueDdgRank::new(
+        v_fin,
+        Some(v_else),
+        DdgEdgeRank::Tier1Static,
+        VersionRank::new(9, 9),
+    ));
+    // Duplicate entry on `p0[0]` should be ignored without panic.
+    m.ddg_ranks.push(ValueDdgRank::new(
+        p0[0],
+        None,
+        DdgEdgeRank::Tier1Static,
+        VersionRank::new(0, 0),
+    ));
+
+    let mut batch = RewriteBatch::new(&m, 8);
+    let out = compact_module(&mut m, &mut batch).unwrap();
+    validate_module(&out).unwrap();
+    // `p0[0]`, `v_t`, `v_lp`, `ok_gp0[0]`, `ok_gp1[0]`, `v_ok_g[0]` survive cleanly;
+    // `v_casc` and the downstream invalidated chain were transitively pruned.
+    assert_eq!(out.ddg_ranks.len(), 6);
+}

@@ -69,19 +69,18 @@ local syms_eq(a: [SymId], b: [SymId]) -> bool = if a.len != b.len { false } else
 
 /// Inserts [fields] under [tag] into [tbl] if not already present.
 local insert_layout(tbl: AtomFieldTable, tag: SymId, fields: [SymId]) -> AtomFieldTable {
+  s0 = tbl.schemas;
+  tbl0 = tbl with { schemas = Map() };
   empty: [AtomFieldLayout] = [];
-  prev = tbl.schemas.get(tag.raw) else #notFound -> empty;
+  prev = s0.get(tag.raw) else #notFound -> empty;
   exists = loop i {
     initial .hit = false;
     while i < prev.len && !hit;
     hit' = match prev[i] { #outOfBounds -> false, l -> syms_eq(l.fields, fields) };
   }.hit;
-  if exists { tbl } else {
-    AtomFieldTable(
-      schemas: tbl.schemas.set(tag.raw, prev.push(AtomFieldLayout(fields:))),
-      ctor_orders: tbl.ctor_orders,
-      pat_slot_plans: tbl.pat_slot_plans,
-    )
+  if exists { tbl0 with { schemas = s0 } } else {
+    s1 = s0.set(tag.raw, empty);
+    tbl0 with { schemas = s1.set(tag.raw, prev.push(AtomFieldLayout(fields:))) }
   }
 }
 
@@ -241,8 +240,30 @@ local ints_contains(xs: [int], v: int) -> bool = loop i {
   hit' = (xs[i] else #outOfBounds -> -1) == v;
 }.hit;
 
+/// Appends all type handles in [items] onto [dst] in-place (`RC=1`).
+local push_af_tids(dst: [TypeId], items: [TypeId]) -> [TypeId] = loop i {
+  initial .acc = dst;
+  while i < items.len;
+  acc' = match items[i] { #outOfBounds -> acc, v -> acc.push(v) };
+}.acc;
+
+/// Appends all pattern handles in [items] onto [dst] in-place (`RC=1`).
+local push_af_pids(dst: [PatId], items: [PatId]) -> [PatId] = loop i {
+  initial .acc = dst;
+  while i < items.len;
+  acc' = match items[i] { #outOfBounds -> acc, v -> acc.push(v) };
+}.acc;
+
+/// Appends all present field sub-patterns of [fs] onto [dst] in-place (`RC=1`).
+local push_af_field_pats(dst: [PatId], fs: [PatField]) -> [PatId] = loop i {
+  initial .acc = dst;
+  while i < fs.len;
+  acc' = match fs[i] { #outOfBounds -> acc, f -> match f.pat { #none -> acc, p -> acc.push(p) } };
+}.acc;
+
 /// Inspects the semantic payload shape of [root] relative to named pattern fields [fields].
 inspect_payload_shape(arena: TypeArena, root: TypeId, fields: [PatField]) -> PayloadShape {
+  empty_tids: [TypeId] = [];
   st = loop {
     initial work: [TypeId] = [root];
     initial .is_any = false;
@@ -250,13 +271,12 @@ inspect_payload_shape(arena: TypeArena, root: TypeId, fields: [PatField]) -> Pay
     initial .has_non_tuple = false;
     initial .has_record = false;
     while work.len > 0;
-    tid = work[work.len - 1] else #outOfBounds -> arena.never;
-    rest = work.slice(0, work.len - 1);
+    (rest, tid) = work.pop() else #empty -> (empty_tids, arena.never);
     head = peel_mu_head(arena, tid);
     (w2, ia2, ar2, hnt2, hr2) = match arena_get(arena, head) {
       #never -> (rest, is_any, arities, has_non_tuple, has_record),
       #any -> (rest, true, arities, has_non_tuple, has_record),
-      #union(arms) -> (rest.concat(arms), is_any, arities, has_non_tuple, has_record),
+      #union(arms) -> (push_af_tids(rest, arms), is_any, arities, has_non_tuple, has_record),
       #tuple(elems) -> {
         n = elems.len;
         ar1 = if ints_contains(arities, n) then arities else arities.push(n);
@@ -422,50 +442,32 @@ build_atom_slot_pat_payload(pats: PatArena, subs: [int], plan: AtomFieldSlotPlan
     while i < subs.len && i < plan.field_slots.len;
     slot = plan.field_slots[i] else #outOfBounds -> -1;
     sub = subs[i] else #outOfBounds -> w.idx;
-    xs' = if slot >= 0 && slot < xs.len then (xs.set(slot, sub) else #outOfBounds -> xs) else xs;
+    xs' = if slot >= 0 && slot < xs.len then (xs.set(slot, sub) else #outOfBounds -> []) else xs;
   }.xs;
   t = pat_alloc(w.pats, #tuple(filled));
   (t.pats, t.idx)
 };
 
 /// Returns `true` iff [root] contains any named-field atom pattern (`#tag(a: p, ...)`).
-pat_has_named_atom_fields(ast: AstArena, root: PatId) -> bool = loop {
-  initial stack: [PatId] = [root];
-  initial .hit = false;
-  while stack.len > 0 && !hit;
-  pid = stack[stack.len - 1] else #outOfBounds -> -1;
-  rest = stack.slice(0, stack.len - 1);
-  (st2, h2) = match arena_pat(ast, pid) {
-    #atom(ap) -> if ap.fields.len > 0 && ap.ordered.len == 0 { (rest, true) } else {
-      s1 = rest.concat(ap.ordered);
-      s2 = loop i {
-        initial .s = s1;
-        while i < ap.fields.len;
-        s' = match ap.fields[i] { #outOfBounds -> s, f -> match f.pat { #none -> s, p -> s.push(p) } };
-      }.s;
-      (s2, false)
-    },
-    #tuple(items) -> (rest.concat(items), false),
-    #or(items) -> (rest.concat(items), false),
-    #record(fs) -> {
-      s1 = loop i {
-        initial .s = rest;
-        while i < fs.len;
-        s' = match fs[i] { #outOfBounds -> s, f -> match f.pat { #none -> s, p -> s.push(p) } };
-      }.s;
-      (s1, false)
-    },
-    #ctor(ct) -> {
-      s1 = loop i {
-        initial .s = rest;
-        while i < ct.fields.len;
-        s' = match ct.fields[i] { #outOfBounds -> s, f -> match f.pat { #none -> s, p -> s.push(p) } };
-      }.s;
-      (s1, false)
-    },
-    #list(lp) -> (rest.concat(lp.items), false),
-    _ -> (rest, false),
-  };
-  stack' = st2;
-  hit' = h2;
-}.hit;
+pat_has_named_atom_fields(ast: AstArena, root: PatId) -> bool {
+  empty_pids: [PatId] = [];
+  loop {
+    initial stack: [PatId] = [root];
+    initial .hit = false;
+    while stack.len > 0 && !hit;
+    (rest, pid) = stack.pop() else #empty -> (empty_pids, -1);
+    (st2, h2) = match arena_pat(ast, pid) {
+      #atom(ap) -> if ap.fields.len > 0 && ap.ordered.len == 0 { (rest, true) } else {
+        (push_af_field_pats(push_af_pids(rest, ap.ordered), ap.fields), false)
+      },
+      #tuple(items) -> (push_af_pids(rest, items), false),
+      #or(items) -> (push_af_pids(rest, items), false),
+      #record(fs) -> (push_af_field_pats(rest, fs), false),
+      #ctor(ct) -> (push_af_field_pats(rest, ct.fields), false),
+      #list(lp) -> (push_af_pids(rest, lp.items), false),
+      _ -> (rest, false),
+    };
+    stack' = st2;
+    hit' = h2;
+  }.hit
+}

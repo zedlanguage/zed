@@ -207,6 +207,7 @@ local check_axis_kinds_with_picks(
   }.res
 }
 
+/// Verifies relative unit compatibility across all keys of tensor axis [l].
 ///
 /// ## Params
 /// - [env]: Unit check env.

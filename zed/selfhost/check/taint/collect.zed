@@ -216,7 +216,7 @@ local collect_decl(
     while !done;
     match arena_decl(b.ast, did) {
       #annotated(a) -> {
-        annots' = annots.concat(a.annots);
+        annots' = push_tc_annots(annots, a.annots);
         did' = a.decl;
       },
       _ -> {
@@ -378,14 +378,13 @@ collect_unit(b: TaintBuilder, top_decls: [DeclId]) -> TaintBuilder {
     initial ew: [(ExprId, bool, int | #none)] = [];
     while dw.len > 0 || ew.len > 0;
     if dw.len > 0 {
-      top = dw[dw.len - 1] else #outOfBounds -> (0, false, true, #none);
-      dw' = dw.slice(0, dw.len - 1);
+      (dw_rest, top) = dw.pop() else #empty -> ([], (0, false, true, #none));
+      dw' = dw_rest;
       (c2, ew2) = collect_decl(cur, top[0], top[1], top[2], top[3], struct_table, ew);
       cur' = c2;
       ew' = ew2;
     } else {
-      top = ew[ew.len - 1] else #outOfBounds -> (0, false, #none);
-      ew_rest = ew.slice(0, ew.len - 1);
+      (ew_rest, top) = ew.pop() else #empty -> ([], (0, false, #none));
       (c2, dw2, ew2) = collect_expr(cur, top[0], top[1], top[2], dw, ew_rest);
       cur' = c2;
       dw' = dw2;
@@ -393,3 +392,10 @@ collect_unit(b: TaintBuilder, top_decls: [DeclId]) -> TaintBuilder {
     };
   }.cur
 }
+
+/// Appends all annotations in [items] onto [dst] in-place (`RC=1`).
+local push_tc_annots(dst: [Annot], items: [Annot]) -> [Annot] = loop i {
+  initial .acc = dst;
+  while i < items.len;
+  acc' = match items[i] { #outOfBounds -> acc, a -> acc.push(a) };
+}.acc;

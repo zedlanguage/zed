@@ -173,7 +173,7 @@ verify_ffi_handle_contract(contract: FfiHandleContract, interner: StringInterner
     );
     [#mustConsumeHandle(mc)]
   } else { [] };
-  v2 = if !(contract.must_consume is #none) && !(contract.release_fn is #none) {
+  v2 = if contract.must_consume is not #none && contract.release_fn is not #none {
     p1 = "foreign handle `" ++ hname ++ "` cannot combine linear `mustConsume` with silent ";
     det = p1 ++ "`with release(...)`; use `with onAbort(fn)` strictly for abnormal stops";
     mc = FfiMustConsumeInfo(

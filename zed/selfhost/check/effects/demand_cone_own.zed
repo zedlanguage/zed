@@ -58,7 +58,7 @@ local extract_key_arg(
           #none -> #none,
           kname -> loop i {
             initial .found: SymId | #none = #none;
-            while i < args.len && match found { #none -> true, _ -> false };
+            while i < args.len && found is #none;
             found' = match args[i] {
               #outOfBounds -> #none,
               a -> match a.label {

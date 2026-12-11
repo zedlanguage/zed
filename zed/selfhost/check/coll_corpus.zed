@@ -333,7 +333,12 @@ local check_slice_codepoints_method(
       (e3, a1, p1) = split_arg(e2, r1.ty);
       e4 = require_int(e3, interner, "sliceCodePoints", p0, r0.span);
       e5 = require_int(e4, interner, "sliceCodePoints", p1, r1.span);
-      (e5, #strSlice, a0.concat(a1))
+      atoms = loop i {
+        initial .acc = a0;
+        while i < a1.len;
+        acc' = match a1[i] { #outOfBounds -> acc, t -> acc.push(t) };
+      }.acc;
+      (e5, #strSlice, atoms)
     } else {
       (e2, ar_ok) = expect_arity(env1, "sliceCodePoints", 1, rest.len, span);
       if !ar_ok { (e2, #strSliceRange, []) } else {

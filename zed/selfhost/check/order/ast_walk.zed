@@ -52,8 +52,8 @@ callback_body_has_atoms(env: OrderCheckEnv, ast: AstArena, key_expr: ExprId) -> 
       initial stack: [ExprId] = [lam.body];
       initial .found = false;
       while stack.len > 0 && !found;
-      eid = stack[stack.len - 1] else #outOfBounds -> 0;
-      rest = stack.slice(0, stack.len - 1);
+      empty_es: [ExprId] = [];
+      (rest, eid) = stack.pop() else #empty -> (empty_es, 0);
       (ar1, hit) = match env.expr_types.get(eid) {
         #notFound -> (ar, false),
         ty -> {
@@ -76,7 +76,7 @@ callback_body_has_atoms(env: OrderCheckEnv, ast: AstArena, key_expr: ExprId) -> 
               sid = blk.stmts[i] else #outOfBounds -> 0;
               st' = match arena_stmt(ast, sid) {
                 #none -> st,
-                #return(es) -> st.concat(es),
+                #return(es) -> push_ow_exprs(st, es),
                 stmt -> push_stmt_non_return_exprs(stmt, st),
               };
             }.st
@@ -111,7 +111,7 @@ local step_block_param_search(ast: AstArena, blk: ExprBlock, rest: [ExprId]) -> 
     (st2, h2) = match arena_stmt(ast, sid) {
       #none -> (st, hit),
       #decl(_) -> (st, true),
-      #return(es) -> (st.concat(es), hit),
+      #return(es) -> (push_ow_exprs(st, es), hit),
       stmt -> (push_stmt_non_return_exprs(stmt, st), hit),
     };
     st' = st2;
@@ -154,8 +154,8 @@ expr_uses_param(
   initial stack: [ExprId] = [root];
   initial .found = false;
   while stack.len > 0 && !found;
-  eid = stack[stack.len - 1] else #outOfBounds -> 0;
-  rest = stack.slice(0, stack.len - 1);
+  empty_es: [ExprId] = [];
+  (rest, eid) = stack.pop() else #empty -> (empty_es, 0);
   match arena_expr(inputs.ast, eid) {
     #none -> {
       stack' = rest;
@@ -171,7 +171,7 @@ expr_uses_param(
       stack' = rest;
     },
     #lambda(lam) -> {
-      has_pd = match param_def { #none -> false, _ -> true };
+      has_pd = param_def is not #none;
       def_p = Param(name: SymId(raw: 0), ty: #none, default: #none, span: span_synthetic());
       shadowed = !has_pd
         && loop i {
@@ -227,7 +227,7 @@ local parse_nonneg_dec(s: Utf8String) -> int | #none = if s.byte_len == 0 { #non
     initial .ok = true;
     while i < s.byte_len && ok;
     b = s.byte_at(i) else #outOfBounds -> 0;
-    if b >= 48 && b <= 57 {
+    if b is int[48..=57] {
       acc' = acc * 10 + (b - 48);
     } else {
       ok' = false;
@@ -309,8 +309,8 @@ is_exportable_order_fact(resolved: ResolvedUnitCtx, fact: SeqOrderFact) -> bool 
     initial stack: [Utf8String] = [rel.key_id.canonical];
     initial .ok = true;
     while stack.len > 0 && ok;
-    key = stack[stack.len - 1] else #outOfBounds -> "";
-    rest = stack.slice(0, stack.len - 1);
+    empty_ks: [Utf8String] = [];
+    (rest, key) = stack.pop() else #empty -> (empty_ks, "");
     n = key.byte_len;
     if n >= 7 && key.slice(0, 7) == "lambda:" || n >= 5 && key.slice(0, 5) == "expr:" {
       ok' = false;
@@ -329,3 +329,10 @@ is_exportable_order_fact(resolved: ResolvedUnitCtx, fact: SeqOrderFact) -> bool 
     };
   }.ok,
 };
+
+/// Appends all expression handles in [items] onto [dst] in-place (`RC=1`).
+local push_ow_exprs(dst: [ExprId], items: [ExprId]) -> [ExprId] = loop i {
+  initial .acc = dst;
+  while i < items.len;
+  acc' = match items[i] { #outOfBounds -> acc, e -> acc.push(e) };
+}.acc;

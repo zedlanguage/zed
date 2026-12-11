@@ -78,6 +78,7 @@ type ParsedLayoutArgs = #axisOrder([SymId], LayoutSwizzle | #none)
   | #hierarchical(ZirLayout)
   | #swizzleOnly(LayoutSwizzle);
 
+/// Parses constant integer arguments for a `swizzle(...)` call.
 ///
 /// ## Params
 /// - [ast]: Surface AST arena.
@@ -270,9 +271,7 @@ local parse_hier_mode_iter(
               },
             },
             #buildTuple(cnt) -> {
-              start = if cnt >= built.len then 0 else built.len - cnt;
-              rest = built.slice(0, start);
-              kids = built.slice(start, built.len);
+              (rest, kids) = split_hier_modes(built, cnt);
               #ok((w1, rest.push(layout_mode_tuple(kids))))
             },
           }
@@ -299,6 +298,7 @@ local parse_hier_mode_iter(
 /// - [hier]: Optional hierarchical `(shape_expr, stride_expr)` pair.
 local struct ParseArgsAcc { axes: [SymId], swizzle: LayoutSwizzle | #none, hier: (ExprId, ExprId) | #none }
 
+/// Parses one argument inside `with layout(...)` into [acc].
 ///
 /// ## Params
 /// - [ast]: Surface AST arena.
@@ -372,7 +372,7 @@ local parse_one_layout_arg(
 /// - [span]: Diagnostic span.
 ///
 /// ## Returns
-/// `#ok(ParsedLayoutArgs)` or `#err(DiagDoc)`. Parses one argument inside `with layout(...)` into `acc`.
+/// `#ok(ParsedLayoutArgs)` or `#err(DiagDoc)`.
 parse_layout_facet_args(ast: AstArena, args: [CallArg], interner: StringInterner, span: Span) -> #ok(
   ParsedLayoutArgs,
 )
@@ -420,3 +420,38 @@ parse_layout_facet_args(ast: AstArena, args: [CallArg], interner: StringInterner
     },
   }
 };
+
+/// Pops the top [count] layout modes from [xs] in-place (`RC=1`), returning `(rest, popped_in_order)`.
+local split_hier_modes(xs: [LayoutMode], count: int) -> ([LayoutMode], [LayoutMode]) {
+  if count <= 0 { (xs, []) } else if count >= xs.len { ([], xs) } else {
+    popped = loop {
+      initial .s = xs;
+      initial .rev: [LayoutMode] = [];
+      while rev.len < count && s.len > 0;
+      match s.pop() {
+        #empty -> {
+          break;
+        },
+        (s1, m) -> {
+          s' = s1;
+          rev' = rev.push(m);
+        },
+      };
+    };
+    out = loop {
+      initial .r = popped.rev;
+      initial .acc: [LayoutMode] = [];
+      while r.len > 0;
+      match r.pop() {
+        #empty -> {
+          break;
+        },
+        (r1, m) -> {
+          r' = r1;
+          acc' = acc.push(m);
+        },
+      };
+    }.acc;
+    (popped.s, out)
+  }
+}

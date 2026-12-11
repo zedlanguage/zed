@@ -90,7 +90,7 @@ scan_body_has_failure_atoms(
                 #bind(bd) -> acc.push(bd.value),
                 #expr(e) -> acc.push(e),
                 #push(ps) -> acc.push(ps.value),
-                #return(es) -> acc.concat(es),
+                #return(es) -> push_pk_exprs(acc, es),
                 _ -> acc,
               };
             }.acc
@@ -249,3 +249,10 @@ peek_init_acc_type(env: CheckEnv, inputs: CheckInputs, root: ExprId, elem_ty: Ty
   };
   (env with { arena = res.ar }, ans)
 }
+
+/// Appends all expression handles in [items] onto [dst] in-place (`RC=1`).
+local push_pk_exprs(dst: [ExprId], items: [ExprId]) -> [ExprId] = loop i {
+  initial .acc = dst;
+  while i < items.len;
+  acc' = match items[i] { #outOfBounds -> acc, e -> acc.push(e) };
+}.acc;

@@ -33,7 +33,7 @@ local starts_with_ci(text: Utf8String, pref: Utf8String) -> bool {
       initial .ok = true;
       while i < pref.byte_len && ok;
       b = text.byte_at(i) else #outOfBounds -> 0;
-      lb = if b >= 65 && b <= 90 then b + 32 else b;
+      lb = if b is int[65..=90] then b + 32 else b;
       pb = pref.byte_at(i) else #outOfBounds -> 0;
       if lb != pb {
         ok' = false;

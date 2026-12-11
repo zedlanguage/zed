@@ -146,7 +146,7 @@ local check_dropped_columns(
     initial .ds = diags;
     while i < from.raw.columns.len;
     fcol = from.raw.columns[i] else #outOfBounds -> dummy_store_col();
-    still_there = match validated_schema_column(to, fcol.name) { #none -> false, _ -> true };
+    still_there = validated_schema_column(to, fcol.name) is not #none;
     if !still_there
       && !indexed.rename_by_from.contains(fcol.name.raw)
       && !indexed.convert_by_from.contains(fcol.name.raw) {

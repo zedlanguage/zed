@@ -111,7 +111,7 @@ resolve_all_sink_and_fn_flows(b0: TaintBuilder) -> TaintBuilder {
 /// Seeded [TaintSummary].
 seed_summary(b: TaintBuilder, meta: CallableMeta) -> TaintSummary {
   v0 = match meta.declared_annot_taint { #none -> taint_set_clean(), t -> t };
-  no_body = match meta.body { #none -> true, _ -> false };
+  no_body = meta.body is #none;
   v1 = if meta.is_foreign_source && no_body {
     taint_set_join(v0, taint_lattice_singleton(b.lattice, untrusted_id()))
   } else { v0 };

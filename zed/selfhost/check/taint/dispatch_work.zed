@@ -296,15 +296,17 @@ local run_dispatch_worklist(
     initial seen_outers: Set(Utf8String) = Set();
     initial seen_targets: Set(Utf8String) = Set();
     while work.len > 0;
-    task = work[work.len - 1]
-      else #outOfBounds -> #paramCall(
-        DispatchParamCallTask(
-          call: ParamFnCall(fn_param: 0, field_path: [], args: [], chained_args: []),
-          slots: SlotSetId(raw: 0),
-          flows_ret: false,
+    (rest, task) = work.pop()
+      else #empty -> (
+        [],
+        #paramCall(
+          DispatchParamCallTask(
+            call: ParamFnCall(fn_param: 0, field_path: [], args: [], chained_args: []),
+            slots: SlotSetId(raw: 0),
+            flows_ret: false,
+          ),
         ),
       );
-    rest = work.slice(0, work.len - 1);
     match task {
       #paramCall(pt) -> {
         (c2, w2, v2) = step_param_call_task(cur, pt, ctx, rest, vs);

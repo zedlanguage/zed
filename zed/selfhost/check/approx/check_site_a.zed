@@ -218,6 +218,7 @@ local push_params_defaults_rev(params: [Param], stack: [ExprId]) -> [ExprId] = l
   st' = match p.default { #none -> st, d -> st.push(d) };
 }.st;
 
+/// Scans block statements [stmts] for `@cryptosafe` annotations and schedules child expressions onto [s0].
 ///
 /// ## Params
 /// - [ast]: Surface AST arena.
@@ -293,8 +294,8 @@ target_enters_cryptosafe(
   initial stack: [ExprId] = [root];
   initial .found = false;
   while stack.len > 0 && !found;
-  eid = stack[stack.len - 1] else #outOfBounds -> 0;
-  rest = stack.slice(0, stack.len - 1);
+  empty_es: [ExprId] = [];
+  (rest, eid) = stack.pop() else #empty -> (empty_es, 0);
   if effect_table_is_branch_dead(effects, eid) {
     stack' = rest;
   } else {

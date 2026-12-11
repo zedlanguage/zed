@@ -44,7 +44,7 @@ resolve_sym_only(ctx: WitnessContext, sym: SymId, locals: Map(int, KeyExpr)) -> 
   #notFound -> {
     khit = loop i {
       initial .found: int | #none = #none;
-      while i < ctx.key_params.len && match found { #none -> true, _ -> false };
+      while i < ctx.key_params.len && found is #none;
       (ksym, _, _) = ctx.key_params[i] else #outOfBounds -> (SymId(raw: 0), #none, ctx.arena.never);
       if sym.raw == ksym.raw {
         found' = i;
@@ -159,7 +159,7 @@ local count_call_args(args: [CallArg]) -> int = loop i {
   initial .n = 0;
   while i < args.len;
   a = args[i] else #outOfBounds -> CallArg(label: #none, value: #none, span: span_synthetic());
-  has = match a.value { #none -> match a.label { #none -> false, _ -> true }, _ -> true };
+  has = match a.value { #none -> a.label is not #none, _ -> true };
   if has {
     n' = n + 1;
   };
@@ -325,7 +325,7 @@ dispatch_field(ctx: WitnessContext, receiver: ExprId, field: SymId, work: [Frame
       rdef = resolved_expr_def(ctx.resolved, receiver);
       loop i {
         initial .found: KeyExpr | #none = #none;
-        while i < ctx.key_params.len && match found { #none -> true, _ -> false };
+        while i < ctx.key_params.len && found is #none;
         (ksym, kdef, kty) = ctx.key_params[i] else #outOfBounds -> (SymId(raw: 0), #none, ctx.arena.never);
         same = match rdef {
           #none -> sym.raw == ksym.raw,
@@ -333,16 +333,12 @@ dispatch_field(ctx: WitnessContext, receiver: ExprId, field: SymId, work: [Frame
         };
         if same {
           u_opt = ctx.unique_fields.get((kty.raw, field.raw)) else #notFound -> #none;
-          if match u_opt { #none -> false, _ -> true } {
-            u = match u_opt {
-              #none -> UniqueFieldInfo(field:, grade: #unknown, transactional: false),
-              x -> x,
-            };
+          if u_opt is not #none {
             found' = #uniqueField(
               field_id: field.raw,
               receiver_coord: i,
-              grade: u.grade,
-              transactional: u.transactional,
+              grade: u_opt.grade,
+              transactional: u_opt.transactional,
             );
           };
         };

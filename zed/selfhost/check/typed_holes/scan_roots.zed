@@ -144,8 +144,7 @@ drain_expr_type_roots(
     initial .ds = decl_stack0;
     initial .out = out0;
     while es.len > 0;
-    top = es[es.len - 1] else #outOfBounds -> (-1, #none);
-    rest = es.slice(0, es.len - 1);
+    (rest, top) = es.pop() else #empty -> ([], (-1, #none));
     (ds2, es2, o2) = step_expr_type_root(ast, top[0], top[1], rest, ds, out);
     ds' = ds2;
     es' = es2;

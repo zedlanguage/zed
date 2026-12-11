@@ -112,31 +112,30 @@ sort_ints(xs: [int]) -> [int] {
   }
 }
 
-/// Executes one bottom-up merge pass of run length [width] over [xs] (`len == n`).
+/// Executes one flat `RC=1` bottom-up merge pass of run length [width] over [xs] (`len == n`).
 local merge_pass_ints(xs: [int], width: int, n: int) -> [int] = loop {
-  initial pos = 0;
+  initial start = 0;
+  initial i = 0;
+  initial j = if width < n then width else n;
   initial .out: [int] = [];
-  while pos < n;
-  mid = if pos + width < n then pos + width else n;
-  hi = if pos + width * 2 < n then pos + width * 2 else n;
-  out' = merge_two_runs(xs, pos, mid, hi, out);
-  pos' = hi;
-}.out;
-
-/// Merges sorted runs `xs[lo..mid]` and `xs[mid..hi]` onto [dst].
-local merge_two_runs(xs: [int], lo: int, mid: int, hi: int, dst: [int]) -> [int] = loop {
-  initial i = lo;
-  initial j = mid;
-  initial .acc = dst;
-  while i < mid || j < hi;
-  if i < mid && (j >= hi || get_int_or(xs, i, 0) <= get_int_or(xs, j, 0)) {
-    acc' = acc.push(get_int_or(xs, i, 0));
-    i' = i + 1;
-  } else {
-    acc' = acc.push(get_int_or(xs, j, 0));
-    j' = j + 1;
+  while out.len < n;
+  mid = if start + width < n then start + width else n;
+  end = if start + width * 2 < n then start + width * 2 else n;
+  take_j = if i >= mid { true } else if j >= end { false } else {
+    get_int_or(xs, i, 0) > get_int_or(xs, j, 0)
   };
-}.acc;
+  out' = out.push(if take_j then get_int_or(xs, j, 0) else get_int_or(xs, i, 0));
+  ni = if take_j then i else i + 1;
+  nj = if take_j then j + 1 else j;
+  if ni >= mid && nj >= end {
+    start' = end;
+    i' = end;
+    j' = if end + width < n then end + width else n;
+  } else {
+    i' = ni;
+    j' = nj;
+  };
+}.out;
 
 /// Sorts [xs] in ascending order and removes adjacent duplicates in `O(n log n)`.
 ///
@@ -176,7 +175,7 @@ strip_underscores(raw: Utf8String) -> Utf8String = loop i {
 
 /// Decodes one ASCII digit byte in base [radix] (`2..=16`), returning `-1` if invalid.
 local decode_digit(b: int, radix: int) -> int {
-  d = if b >= 48 && b <= 57 { b - 48 } else if b >= 65 && b <= 70 { b - 55 } else if b >= 97 && b <= 102 {
+  d = if b is int[48..=57] { b - 48 } else if b is int[65..=70] { b - 55 } else if b is int[97..=102] {
     b - 87
   } else { -1 };
   if d >= 0 && d < radix then d else -1
@@ -198,11 +197,11 @@ parse_int_lexeme(raw: Utf8String, neg: bool) -> int | #none {
   if n == 0 { #none } else {
     b0 = clean.byte_at(0) else #outOfBounds -> 0;
     b1 = clean.byte_at(1) else #outOfBounds -> 0;
-    (start, radix) = if n >= 2 && b0 == 48 && (b1 == 120 || b1 == 88) { (2, 16) } else if n >= 2
+    (start, radix) = if n >= 2 && b0 == 48 && b1 is int[88, 120] { (2, 16) } else if n >= 2
       && b0 == 48
-      && (b1 == 98 || b1 == 66) { (2, 2) } else if n >= 2 && b0 == 48 && (b1 == 111 || b1 == 79) {
-      (2, 8)
-    } else { (0, 10) };
+      && b1 is int[66, 98] { (2, 2) } else if n >= 2 && b0 == 48 && b1 is int[79, 111] { (2, 8) } else {
+      (0, 10)
+    };
     if start >= n { #none } else {
       st = loop i {
         initial .acc = 0;

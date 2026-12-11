@@ -241,7 +241,7 @@ is_trivial_domain(arena: TypeArena, ty: TypeId) -> bool {
       #unit -> true,
       #boolLit(_) -> true,
       #atom(_) -> true,
-      #int(dom) -> match iv_as_singleton(dom.interval) { #none -> false, _ -> true },
+      #int(dom) -> iv_as_singleton(dom.interval) is not #none,
       _ -> false,
     }
   }

@@ -120,7 +120,7 @@ struct ErasedInterfaceSpec {
   law_obligations: [(Utf8String, Digest)],
 }
 
-/// Sorts UTF-8 strings lexicographically (`O(n log n)`).
+/// Sorts UTF-8 strings lexicographically via flat `$O(n \log n)$` (`RC=1`) merge sort.
 local sort_strs(xs: [Utf8String]) -> [Utf8String] {
   n = xs.len;
   if n <= 1 { xs } else {
@@ -129,42 +129,31 @@ local sort_strs(xs: [Utf8String]) -> [Utf8String] {
       initial width = 1;
       while width < n;
       next = loop {
-        initial lo = 0;
+        initial start = 0;
+        initial i = 0;
+        initial j = min(width, n);
         initial .out: [Utf8String] = [];
-        while lo < n;
-        mid = min(lo + width, n);
-        hi = min(lo + width * 2, n);
-        merged = loop {
-          initial .i = lo;
-          initial .j = mid;
-          initial .acc = out;
-          while i < mid && j < hi;
+        while out.len < n;
+        mid = min(start + width, n);
+        end = min(start + width * 2, n);
+        take_j = if i >= mid { true } else if j >= end { false } else {
           ei = arr[i] else #outOfBounds -> "";
           ej = arr[j] else #outOfBounds -> "";
-          if str_cmp_bytes(ei, ej) <= 0 {
-            acc' = acc.push(ei);
-            i' = i + 1;
-          } else {
-            acc' = acc.push(ej);
-            j' = j + 1;
-          };
+          str_cmp_bytes(ei, ej) > 0
         };
-        t1 = loop {
-          initial i = merged.i;
-          initial .acc = merged.acc;
-          while i < mid;
-          acc' = acc.push(arr[i] else #outOfBounds -> "");
-          i' = i + 1;
-        }.acc;
-        t2 = loop {
-          initial j = merged.j;
-          initial .acc = t1;
-          while j < hi;
-          acc' = acc.push(arr[j] else #outOfBounds -> "");
-          j' = j + 1;
-        }.acc;
-        out' = t2;
-        lo' = hi;
+        out' = out.push(
+          if take_j then (arr[j] else #outOfBounds -> "") else (arr[i] else #outOfBounds -> ""),
+        );
+        ni = if take_j then i else i + 1;
+        nj = if take_j then j + 1 else j;
+        if ni >= mid && nj >= end {
+          start' = end;
+          i' = end;
+          j' = min(end + width, n);
+        } else {
+          i' = ni;
+          j' = nj;
+        };
       }.out;
       arr' = next;
       width' = width * 2;
@@ -172,7 +161,7 @@ local sort_strs(xs: [Utf8String]) -> [Utf8String] {
   }
 }
 
-/// Sorts `(Utf8String, Digest)` pairs lexicographically (`O(n log n)`).
+/// Sorts `(Utf8String, Digest)` pairs lexicographically via flat `$O(n \log n)$` (`RC=1`) merge sort.
 local sort_str_digs(xs: [(Utf8String, Digest)]) -> [(Utf8String, Digest)] {
   n = xs.len;
   if n <= 1 { xs } else {
@@ -182,44 +171,32 @@ local sort_str_digs(xs: [(Utf8String, Digest)]) -> [(Utf8String, Digest)] {
       initial width = 1;
       while width < n;
       next = loop {
-        initial lo = 0;
+        initial start = 0;
+        initial i = 0;
+        initial j = min(width, n);
         initial .out: [(Utf8String, Digest)] = [];
-        while lo < n;
-        mid = min(lo + width, n);
-        hi = min(lo + width * 2, n);
-        merged = loop {
-          initial .i = lo;
-          initial .j = mid;
-          initial .acc = out;
-          while i < mid && j < hi;
+        while out.len < n;
+        mid = min(start + width, n);
+        end = min(start + width * 2, n);
+        take_j = if i >= mid { true } else if j >= end { false } else {
           ei = arr[i] else #outOfBounds -> def_p;
           ej = arr[j] else #outOfBounds -> def_p;
           c1 = str_cmp_bytes(ei[0], ej[0]);
-          ord = if c1 != 0 then c1 else digest_cmp(ei[1], ej[1]);
-          if ord <= 0 {
-            acc' = acc.push(ei);
-            i' = i + 1;
-          } else {
-            acc' = acc.push(ej);
-            j' = j + 1;
-          };
+          (if c1 != 0 then c1 else digest_cmp(ei[1], ej[1])) > 0
         };
-        t1 = loop {
-          initial i = merged.i;
-          initial .acc = merged.acc;
-          while i < mid;
-          acc' = acc.push(arr[i] else #outOfBounds -> def_p);
-          i' = i + 1;
-        }.acc;
-        t2 = loop {
-          initial j = merged.j;
-          initial .acc = t1;
-          while j < hi;
-          acc' = acc.push(arr[j] else #outOfBounds -> def_p);
-          j' = j + 1;
-        }.acc;
-        out' = t2;
-        lo' = hi;
+        out' = out.push(
+          if take_j then (arr[j] else #outOfBounds -> def_p) else (arr[i] else #outOfBounds -> def_p),
+        );
+        ni = if take_j then i else i + 1;
+        nj = if take_j then j + 1 else j;
+        if ni >= mid && nj >= end {
+          start' = end;
+          i' = end;
+          j' = min(end + width, n);
+        } else {
+          i' = ni;
+          j' = nj;
+        };
       }.out;
       arr' = next;
       width' = width * 2;

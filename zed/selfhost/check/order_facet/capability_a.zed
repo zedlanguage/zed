@@ -139,7 +139,7 @@ merge_sorted_capabilities(a: [Capability], b: [Capability]) -> [Capability] = if
   }.out
 };
 
-/// Sorts and deduplicates a `[Capability]` array in `$O(n \log n)$` using iterative merge sort.
+/// Sorts and deduplicates a `[Capability]` array in flat `$O(n \log n)$` (`RC=1`) merge sort.
 ///
 /// ## Params
 /// - [xs]: Raw capability array.
@@ -148,23 +148,53 @@ merge_sorted_capabilities(a: [Capability], b: [Capability]) -> [Capability] = if
 /// Canonically sorted deduplicated `[Capability]` array.
 sort_dedup_capabilities(xs: [Capability]) -> [Capability] = if xs.len <= 1 { xs } else {
   n = xs.len;
-  loop {
+  sorted = loop {
     initial width = 1;
     initial .cur = xs;
     while width < n;
     nxt = loop {
-      initial lo = 0;
-      initial .acc: [Capability] = [];
-      while lo < n;
-      mid = min(lo + width, n);
-      hi = min(lo + width * 2, n);
-      run = merge_sorted_capabilities(cur.slice(lo, mid), cur.slice(mid, hi));
-      acc' = acc.concat(run);
-      lo' = hi;
-    }.acc;
+      initial start = 0;
+      initial i = 0;
+      initial j = min(width, n);
+      initial .out: [Capability] = [];
+      while out.len < n;
+      mid = min(start + width, n);
+      end = min(start + width * 2, n);
+      take_j = if i >= mid { true } else if j >= end { false } else {
+        ca = cur[i] else #outOfBounds -> #capNamed("");
+        cb = cur[j] else #outOfBounds -> #capNamed("");
+        capability_cmp(ca, cb) > 0
+      };
+      out' = out.push(
+        if take_j then (cur[j] else #outOfBounds -> #capNamed("")) else (cur[i]
+          else #outOfBounds -> #capNamed("")),
+      );
+      ni = if take_j then i else i + 1;
+      nj = if take_j then j + 1 else j;
+      if ni >= mid && nj >= end {
+        start' = end;
+        i' = end;
+        j' = min(end + width, n);
+      } else {
+        i' = ni;
+        j' = nj;
+      };
+    }.out;
     cur' = nxt;
     width' = width * 2;
-  }.cur
+  }.cur;
+  loop i {
+    initial .out: [Capability] = [];
+    while i < sorted.len;
+    c = sorted[i] else #outOfBounds -> #capNamed("");
+    keep = if out.len == 0 { true } else {
+      prev = out[out.len - 1] else #outOfBounds -> #capNamed("");
+      capability_cmp(prev, c) != 0
+    };
+    if keep {
+      out' = out.push(c);
+    };
+  }.out
 };
 
 /// Recomputes `s.digest` deterministically from `(effects, required)` matching Rust bit-for-bit.

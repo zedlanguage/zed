@@ -99,8 +99,10 @@ local split_non_array_family_arms(arena: TypeArena, ty: TypeId) -> (TypeArena, C
   st = loop {
     initial .acc = init;
     while acc.stack.len > 0;
-    (s_rest, cur) = acc.stack.pop() else #empty -> ([], arena.never);
-    base = acc with { stack = s_rest };
+    s0 = acc.stack;
+    acc0 = acc with { stack = [] };
+    (s_rest, cur) = s0.pop() else #empty -> ([], arena.never);
+    base = acc0 with { stack = s_rest };
     acc' = if base.vis.contains(cur.raw) { base } else {
       step_split_arm(arena, base with { vis = base.vis.insert(cur.raw) }, cur)
     };

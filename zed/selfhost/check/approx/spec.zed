@@ -196,8 +196,8 @@ local parse_one_approx_arg(
 /// ## Returns
 /// Final diagnostics list.
 local check_companion_tolerances(annot: Annot, scan: ApproxParseAcc) -> [DiagDoc] {
-  s0_none = match scan.seen[0] else #outOfBounds -> #none { #none -> true, _ -> false };
-  s1_none = match scan.seen[1] else #outOfBounds -> #none { #none -> true, _ -> false };
+  s0_none = (scan.seen[0] else #outOfBounds -> #none) is #none;
+  s1_none = (scan.seen[1] else #outOfBounds -> #none) is #none;
   if s0_none && s1_none {
     rep = repair_with_safety(
       repair_single(annot.span, "@approx(relErr: 1e-6)", "state a relative budget"),

@@ -259,7 +259,12 @@ check_tensor_inv(unifier: ShapeUnifier, env: UnitCheckEnv, a: TensorType, span: 
         #err(d) -> #err(d),
         #ok(leaf_unit) -> {
           m = shape_rank(a.shape) div 2;
-          reordered = a.level_units.slice(m, a.level_units.len).concat(a.level_units.slice(0, m));
+          reordered = push_lu_range(
+            push_lu_range([], a.level_units, m, a.level_units.len),
+            a.level_units,
+            0,
+            m,
+          );
           match invert_level_slice(reordered, env, span) {
             #err(d) -> #err(d),
             #ok(inv_levels) -> #ok(
@@ -340,7 +345,7 @@ check_tensor_solve(
                   ) {
                     #err(d) -> #err(d),
                     #ok(inv_cols) -> {
-                      lu = inv_cols.concat(b.level_units.slice(m, b.level_units.len));
+                      lu = push_lu_range(inv_cols, b.level_units, m, b.level_units.len);
                       #ok((u1, TensorType(carrier: a.carrier, shape:, leaf_unit:, level_units: lu)))
                     },
                   },
@@ -353,3 +358,17 @@ check_tensor_solve(
     },
   },
 };
+
+/// Appends `src[lo..hi)` onto [dst] in-place (`RC=1`).
+local push_lu_range(
+  dst: [LevelUnitMap | #none],
+  src: [LevelUnitMap | #none],
+  lo: int,
+  hi: int,
+) -> [LevelUnitMap | #none] = loop {
+  initial i = lo;
+  initial .acc = dst;
+  while i < hi && i < src.len;
+  acc' = match src[i] { #outOfBounds -> acc, u -> acc.push(u) };
+  i' = i + 1;
+}.acc;
