@@ -1,0 +1,292 @@
+//! Kruskal Minimum Spanning Forest (`$O(E \log E)$`) and PageRank power iteration (`$O(\text{iters}(V+E))$`).
+//!
+//! Uses iterative bottom-up merge sort, path-halving + union-by-rank Union-Find, and Neumaier compensated
+//! accumulation for dangling-node mass and L1 convergence checks with zero native recursion.
+
+import csr.{CsrGraph};
+
+import util.{abs_f64, fill_f64s, fill_ints, get_f64, get_int, iota_ints, neumaier_step, set_f64, set_int};
+
+/// Minimum spanning tree / forest result produced by [kruskal_mst].
+///
+/// ## Fields
+/// - [edge_u]: Canonical smaller endpoint of each selected MST edge.
+/// - [edge_v]: Canonical larger endpoint of each selected MST edge.
+/// - [edge_w]: Weight of each selected MST edge.
+/// - [total_weight]: Neumaier-compensated sum of selected MST edge weights.
+/// - [components]: Number of connected components remaining in the spanning forest.
+struct MstResult { edge_u: [int], edge_v: [int], edge_w: [f64], total_weight: f64, components: int }
+
+/// Converged or iteration-capped PageRank score vector produced by [pagerank].
+///
+/// ## Fields
+/// - [scores]: PageRank probability distribution over `0..<V` (sums to `1.0`).
+/// - [iterations]: Number of power iterations executed.
+/// - [residual]: Final L1 delta `sum(|r_{t+1}[v] - r_t[v]|)`.
+/// - [converged]: `true` iff `residual < tol` before `max_iter` elapsed.
+struct PageRankResult { scores: [f64], iterations: int, residual: f64, converged: bool }
+
+/// Compares input edges [ea] and [eb] by `(weight, min(u,v), max(u,v), idx)`.
+///
+/// ## Params
+/// - [g]: Graph holding `raw_u`, `raw_v`, `raw_w`.
+/// - [ea]: Left edge index.
+/// - [eb]: Right edge index.
+///
+/// ## Returns
+/// `true` iff edge [ea] precedes or ties edge [eb].
+local edge_leq(g: CsrGraph, ea: int, eb: int) -> bool {
+  wa = get_f64(g.raw_w, ea, 0.0);
+  wb = get_f64(g.raw_w, eb, 0.0);
+  if wa != wb { wa < wb } else {
+    ua0 = get_int(g.raw_u, ea, 0);
+    va0 = get_int(g.raw_v, ea, 0);
+    ub0 = get_int(g.raw_u, eb, 0);
+    vb0 = get_int(g.raw_v, eb, 0);
+    lo_a = if ua0 <= va0 then ua0 else va0;
+    hi_a = if ua0 <= va0 then va0 else ua0;
+    lo_b = if ub0 <= vb0 then ub0 else vb0;
+    hi_b = if ub0 <= vb0 then vb0 else ub0;
+    if lo_a != lo_b then lo_a < lo_b else if hi_a != hi_b then hi_a < hi_b else ea <= eb
+  }
+}
+
+/// Iteratively sorts edge indices `0..<E` in `$O(E \log E)` worst-case time via bottom-up merge sort.
+///
+/// ## Params
+/// - [g]: Graph whose input edges are sorted.
+///
+/// ## Returns
+/// Deterministically sorted array of edge indices.
+local sort_edge_indices(g: CsrGraph) -> [int] {
+  m = g.raw_u.len;
+  if m <= 1 { iota_ints(m) } else {
+    loop {
+      initial width = 1;
+      initial .src = iota_ints(m);
+      initial .dst = fill_ints(m, 0);
+      while width < m;
+      merged = loop {
+        initial lo = 0;
+        initial .d = dst;
+        while lo < m;
+        mid = if lo + width < m then lo + width else m;
+        hi = if lo + width * 2 < m then lo + width * 2 else m;
+        d' = loop {
+          initial i = lo;
+          initial j = mid;
+          initial k = lo;
+          initial .out = d;
+          while k < hi;
+          if i < mid && (j >= hi || edge_leq(g, get_int(src, i, 0), get_int(src, j, 0))) {
+            out' = set_int(out, k, get_int(src, i, 0));
+            i' = i + 1;
+          } else {
+            out' = set_int(out, k, get_int(src, j, 0));
+            j' = j + 1;
+          };
+          k' = k + 1;
+        }.out;
+        lo' = lo + width * 2;
+      }.d;
+      src' = merged;
+      dst' = src;
+      width' = width * 2;
+    }.src
+  }
+}
+
+/// Iterative path-halving Union-Find `find(x)` in amortized `$O(\alpha(V))$` (`RC=1`).
+///
+/// ## Params
+/// - [par0]: Owned parent array.
+/// - [x]: Vertex ID.
+///
+/// ## Returns
+/// Pair `(next_parent, root)`.
+local uf_find(par0: [int], x: int) -> ([int], int) {
+  st = loop {
+    initial .par = par0;
+    initial .cur = x;
+    initial done = false;
+    while !done;
+    p = get_int(par, cur, cur);
+    if p == cur {
+      done' = true;
+    } else {
+      gp = get_int(par, p, p);
+      par' = set_int(par, cur, gp);
+      cur' = gp;
+    };
+  };
+  (st.par, st.cur)
+}
+
+/// Running Union-Find + MST edge accumulator threaded through Kruskal's scan.
+///
+/// ## Fields
+/// - [par]: Union-Find parent pointers.
+/// - [rnk]: Union-Find ranks.
+/// - [eu]: Selected MST edge smaller endpoints.
+/// - [ev]: Selected MST edge larger endpoints.
+/// - [ew]: Selected MST edge weights.
+/// - [tot]: Neumaier primary total weight.
+/// - [comp]: Neumaier total weight compensation.
+/// - [comps]: Remaining connected component count.
+local struct MstAcc {
+  par: [int],
+  rnk: [int],
+  eu: [int],
+  ev: [int],
+  ew: [f64],
+  tot: f64,
+  comp: f64,
+  comps: int,
+}
+
+/// Attempts to union edge `(u, v, w)` into [acc], appending it to the MST when disjoint.
+///
+/// ## Params
+/// - [acc]: Owned MST accumulator.
+/// - [u]: First endpoint.
+/// - [v]: Second endpoint.
+/// - [w]: Edge weight.
+///
+/// ## Returns
+/// Updated [MstAcc].
+local kruskal_step(acc: MstAcc, u: int, v: int, w: f64) -> MstAcc {
+  (par1, ru) = uf_find(acc.par, u);
+  (par2, rv) = uf_find(par1, v);
+  if ru == rv { acc with { par = par2 } } else {
+    rku = get_int(acc.rnk, ru, 0);
+    rkv = get_int(acc.rnk, rv, 0);
+    par3 = if rku > rkv then set_int(par2, rv, ru) else if rkv > rku then set_int(par2, ru, rv) else set_int(
+      par2,
+      if ru < rv then rv else ru,
+      if ru < rv then ru else rv,
+    );
+    rnk3 = if rku == rkv {
+      win = if ru < rv then ru else rv;
+      set_int(acc.rnk, win, get_int(acc.rnk, win, 0) + 1)
+    } else { acc.rnk };
+    lo = if u <= v then u else v;
+    hi = if u <= v then v else u;
+    (nt, nc) = neumaier_step(acc.tot, acc.comp, w);
+    MstAcc(
+      par: par3,
+      rnk: rnk3,
+      eu: acc.eu.push(lo),
+      ev: acc.ev.push(hi),
+      ew: acc.ew.push(w),
+      tot: nt,
+      comp: nc,
+      comps: acc.comps - 1,
+    )
+  }
+}
+
+/// Computes a deterministic Minimum Spanning Tree / Forest over [g] using Kruskal (`O(E log E)`).
+///
+/// ## Params
+/// - [g]: Weighted CSR graph (uses `raw_u`, `raw_v`, `raw_w` treated as undirected edges).
+///
+/// ## Returns
+/// [MstResult] with selected edges, Neumaier-compensated total weight, and remaining component count.
+kruskal_mst(g: CsrGraph) -> MstResult {
+  n = g.n_verts;
+  order = sort_edge_indices(g);
+  acc0 = MstAcc(
+    par: iota_ints(n),
+    rnk: fill_ints(n, 0),
+    eu: [],
+    ev: [],
+    ew: [],
+    tot: 0.0,
+    comp: 0.0,
+    comps: n,
+  );
+  fin = loop i {
+    initial .acc = acc0;
+    while i < order.len && acc.comps > 1;
+    eid = get_int(order, i, 0);
+    acc' = kruskal_step(acc, get_int(g.raw_u, eid, 0), get_int(g.raw_v, eid, 0), get_f64(g.raw_w, eid, 0.0));
+  }.acc;
+  MstResult(
+    edge_u: fin.eu,
+    edge_v: fin.ev,
+    edge_w: fin.ew,
+    total_weight: fin.tot + fin.comp,
+    components: fin.comps,
+  )
+}
+
+/// Computes PageRank scores via power iteration with exact dangling-node mass redistribution.
+///
+/// Matches FrankenNetworkX / Brin-Page semantics: each iteration redistributes damping-scaled rank from
+/// dangling vertices (`out_deg == 0`) uniformly across all vertices and halts once L1 residual `< tol`.
+///
+/// ## Params
+/// - [g]: CSR graph.
+/// - [damping]: Damping factor (typically `0.85`).
+/// - [tol]: L1 convergence threshold (typically `1.0e-9`).
+/// - [max_iter]: Maximum number of power iterations.
+///
+/// ## Returns
+/// [PageRankResult] containing normalized scores, iteration count, L1 residual, and convergence flag.
+pagerank(g: CsrGraph, damping: f64, tol: f64, max_iter: int) -> PageRankResult {
+  n = g.n_verts;
+  if n == 0 { PageRankResult(scores: [], iterations: 0, residual: 0.0, converged: true) } else {
+    inv_n = 1.0 / f64(n);
+    base_tele = (1.0 - damping) * inv_n;
+    st = loop it {
+      initial .ranks = fill_f64s(n, inv_n);
+      initial .iters = 0;
+      initial .resid = 1.0;
+      initial .conv = false;
+      while it < max_iter && !conv;
+      push = loop u {
+        initial .nxt = fill_f64s(n, 0.0);
+        initial .dang_s = 0.0;
+        initial .dang_c = 0.0;
+        while u < n;
+        ru = get_f64(ranks, u, 0.0);
+        lo = get_int(g.offsets, u, 0);
+        hi = get_int(g.offsets, u + 1, lo);
+        deg = hi - lo;
+        if deg <= 0 {
+          (ds, dc) = neumaier_step(dang_s, dang_c, ru);
+          dang_s' = ds;
+          dang_c' = dc;
+        } else {
+          share = damping * ru / f64(deg);
+          nxt' = loop {
+            initial k = lo;
+            initial .a = nxt;
+            while k < hi;
+            v = get_int(g.targets, k, 0);
+            a' = set_f64(a, v, get_f64(a, v, 0.0) + share);
+            k' = k + 1;
+          }.a;
+        };
+      };
+      add_const = base_tele + damping * (push.dang_s + push.dang_c) * inv_n;
+      upd = loop v {
+        initial .fin = push.nxt;
+        initial .ds = 0.0;
+        initial .dc = 0.0;
+        while v < n;
+        nv = get_f64(fin, v, 0.0) + add_const;
+        (ns, nc) = neumaier_step(ds, dc, abs_f64(nv - get_f64(ranks, v, 0.0)));
+        fin' = set_f64(fin, v, nv);
+        ds' = ns;
+        dc' = nc;
+      };
+      l1 = upd.ds + upd.dc;
+      ranks' = upd.fin;
+      iters' = it + 1;
+      resid' = l1;
+      conv' = l1 < tol;
+    };
+    PageRankResult(scores: st.ranks, iterations: st.iters, residual: st.resid, converged: st.conv)
+  }
+}

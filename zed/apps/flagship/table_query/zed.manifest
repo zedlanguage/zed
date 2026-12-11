@@ -1,0 +1,6 @@
+// Package manifest for the standalone columnar CSV/TSV/JSON query & aggregation engine.
+// All parsing, query execution, and formatting modules stay pure (`PortCaps = []`).
+
+version = "0.1.0";
+compiler = "0.1.0";
+grants = "main: stdio, port(MainArgs);";

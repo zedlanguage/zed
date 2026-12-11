@@ -1,0 +1,219 @@
+//! Standalone CLI entrypoint for the FrankenNetworkX-inspired CSR graph analytics engine.
+//!
+//! Usage:
+//! `graph_engine <dijkstra|scc|topo|mst|pagerank|all> <edges|adj> <directed|undirected> <data> [src] [dst]`.
+
+import csr.{CsrGraph, parse_adj_list, parse_edge_list};
+
+import dijkstra.{dijkstra_shortest_paths, reconstruct_path};
+
+import mst_pr.{kruskal_mst, pagerank};
+
+import scc_topo.{kahn_topo_sort, tarjan_scc};
+
+import util.{get_bool, get_f64, get_int, get_str, join_ints, parse_int_strict};
+
+/// Formats Dijkstra shortest paths and target path reconstruction for `(g, src, dst)`.
+///
+/// ## Params
+/// - [g]: Weighted CSR graph.
+/// - [src]: Source vertex index.
+/// - [dst]: Destination vertex index (`-1` to omit single-target path line).
+///
+/// ## Returns
+/// `#ok(report)` or `#err(msg)`.
+local format_dijkstra(g: CsrGraph, src: int, dst: int) -> #ok(Utf8String)
+  | #err(Utf8String) = match dijkstra_shortest_paths(g, src) {
+  #graphError(m) -> #err("dijkstra error: " ++ m ++ "\n"),
+  res -> {
+    dists = loop u {
+      initial .s = "";
+      while u < g.n_verts;
+      pre = if u > 0 then "," else "";
+      tok = if get_bool(res.reachable, u, false) then Utf8String(get_f64(res.dist, u, 0.0)) else "inf";
+      s' = s ++ pre ++ Utf8String(u) ++ ":" ++ tok;
+    }.s;
+    path_line = if dst >= 0 && dst < g.n_verts {
+      match reconstruct_path(res, dst) {
+        #unreachable -> "PATH dst=" ++ Utf8String(dst) ++ " dist=inf path=none\n",
+        p -> "PATH dst="
+          ++ Utf8String(dst)
+          ++ " dist="
+          ++ Utf8String(get_f64(res.dist, dst, 0.0))
+          ++ " path="
+          ++ join_ints(p, "->")
+          ++ "\n",
+      }
+    } else { "" };
+    #ok("DIJKSTRA src=" ++ Utf8String(src) ++ " dists=" ++ dists ++ "\n" ++ path_line)
+  },
+};
+
+/// Formats Tarjan SCC decomposition of [g].
+///
+/// ## Params
+/// - [g]: CSR graph.
+///
+/// ## Returns
+/// Formatted SCC summary line.
+local format_scc(g: CsrGraph) -> Utf8String {
+  r = tarjan_scc(g);
+  body = loop c {
+    initial .s = "";
+    while c < r.comp_count;
+    lo = get_int(r.comp_offsets, c, 0);
+    hi = get_int(r.comp_offsets, c + 1, lo);
+    pre = if c > 0 then ";" else "";
+    s' = s ++ pre ++ "[" ++ join_ints(r.comp_nodes.slice(lo, hi), ",") ++ "]";
+  }.s;
+  "SCC count=" ++ Utf8String(r.comp_count) ++ " comps=" ++ body ++ "\n"
+}
+
+/// Formats Kahn topological sort result (or cycle witness) for [g].
+///
+/// ## Params
+/// - [g]: CSR graph.
+///
+/// ## Returns
+/// Formatted topological sort line.
+local format_topo(g: CsrGraph) -> Utf8String = match kahn_topo_sort(g) {
+  #topoOk(ord) -> "TOPO status=ok order=" ++ join_ints(ord, ",") ++ "\n",
+  #topoCycle(cyc) -> "TOPO status=cycle witness=" ++ join_ints(cyc, "->") ++ "\n",
+};
+
+/// Formats Kruskal MST / MSF result for [g].
+///
+/// ## Params
+/// - [g]: CSR graph.
+///
+/// ## Returns
+/// Formatted MST summary line.
+local format_mst(g: CsrGraph) -> Utf8String {
+  r = kruskal_mst(g);
+  elist = loop i {
+    initial .s = "";
+    while i < r.edge_u.len;
+    pre = if i > 0 then "," else "";
+    s' = s
+      ++ pre
+      ++ Utf8String(get_int(r.edge_u, i, 0))
+      ++ "-"
+      ++ Utf8String(get_int(r.edge_v, i, 0))
+      ++ ":"
+      ++ Utf8String(get_f64(r.edge_w, i, 0.0));
+  }.s;
+  "MST edges="
+    ++ Utf8String(r.edge_u.len)
+    ++ " components="
+    ++ Utf8String(r.components)
+    ++ " total_weight="
+    ++ Utf8String(r.total_weight)
+    ++ " list="
+    ++ elist
+    ++ "\n"
+}
+
+/// Formats PageRank scores rounded to 6 decimal places via integer scaling for clean cross-tier display.
+///
+/// ## Params
+/// - [g]: CSR graph.
+///
+/// ## Returns
+/// Formatted PageRank summary line.
+local format_pagerank(g: CsrGraph) -> Utf8String {
+  r = pagerank(g, 0.85, 1.0e-9, 100);
+  scores = loop u {
+    initial .s = "";
+    while u < r.scores.len;
+    pre = if u > 0 then "," else "";
+    // Scale by 1e6 and round to nearest micro-unit for clean deterministic display.
+    scaled = int(get_f64(r.scores, u, 0.0) * 1000000.0 + 0.5) else #notFinite -> 0;
+    s' = s ++ pre ++ Utf8String(u) ++ ":" ++ Utf8String(scaled);
+  }.s;
+  conv_s = if r.converged then "true" else "false";
+  "PAGERANK iters="
+    ++ Utf8String(r.iterations)
+    ++ " converged="
+    ++ conv_s
+    ++ " micro_scores="
+    ++ scores
+    ++ "\n"
+}
+
+/// Parses optional integer CLI argument at [idx], returning [default_val] if absent or [#invalidArg].
+///
+/// ## Params
+/// - [args]: Raw CLI argv array.
+/// - [idx]: Argument index.
+/// - [default_val]: Value returned when `idx >= args.len`.
+///
+/// ## Returns
+/// Parsed integer or [#invalidArg].
+local opt_int_arg(args: [Utf8String], idx: int, default_val: int) -> int | #invalidArg = if idx >= args.len {
+  default_val
+} else { match parse_int_strict(get_str(args, idx, "")) { #invalidNum -> #invalidArg, v -> v } };
+
+/// Pure CLI command dispatcher running requested graph analytics algorithm(s) over [args].
+///
+/// ## Params
+/// - [args]: Full `argv` array.
+///
+/// ## Returns
+/// `#ok(stdout)` on success or `#err(stderr)` on CLI/parse/algorithm error.
+dispatch_cli(args: [Utf8String]) -> #ok(Utf8String) | #err(Utf8String) = if args.len < 5 {
+  u1 = "usage: graph_engine <dijkstra|scc|topo|mst|pagerank|all> ";
+  #err(u1 ++ "<edges|adj> <directed|undirected> <data> [src] [dst]\n")
+} else {
+  algo = get_str(args, 1, "");
+  fmt = get_str(args, 2, "");
+  dir_s = get_str(args, 3, "");
+  data = get_str(args, 4, "");
+  if dir_s != "directed" && dir_s != "undirected" {
+    #err("error: expected `directed` or `undirected`, got `" ++ dir_s ++ "`\n")
+  } else {
+    directed = dir_s == "directed";
+    parsed = if fmt == "edges" then parse_edge_list(data, directed) else if fmt == "adj" then parse_adj_list(
+      data,
+      directed,
+    ) else #graphError("unsupported format `" ++ fmt ++ "`");
+    match parsed {
+      #graphError(m) -> #err("parse error: " ++ m ++ "\n"),
+      g -> match opt_int_arg(args, 5, 0) {
+        #invalidArg -> #err("error: invalid src vertex argument\n"),
+        src -> match opt_int_arg(args, 6, -1) {
+          #invalidArg -> #err("error: invalid dst vertex argument\n"),
+          dst -> if algo == "dijkstra" { format_dijkstra(g, src, dst) } else if algo == "scc" {
+            #ok(format_scc(g))
+          } else if algo == "topo" { #ok(format_topo(g)) } else if algo == "mst" {
+            #ok(format_mst(g))
+          } else if algo == "pagerank" { #ok(format_pagerank(g)) } else if algo == "all" {
+            match format_dijkstra(g, src, dst) {
+              #err(m) -> #err(m),
+              #ok(d_out) -> #ok(
+                d_out ++ format_scc(g) ++ format_topo(g) ++ format_mst(g) ++ format_pagerank(g),
+              ),
+            }
+          } else { #err("error: unknown algorithm `" ++ algo ++ "`\n") },
+        },
+      },
+    }
+  }
+};
+
+/// Standalone CLI entry point for the CSR graph analytics engine.
+///
+/// ## Params
+/// - [m]: Explicit `MainArgs` capability bundle (`args`, `stdout`, `stderr`).
+///
+/// ## Returns
+/// Process exit status (`0` on success, `1` on parse/algorithm/CLI error).
+main(m: MainArgs) -> int = match dispatch_cli(m.args) {
+  #ok(out) -> {
+    m.stdout <- out;
+    0
+  },
+  #err(msg) -> {
+    m.stderr <- msg;
+    1
+  },
+};

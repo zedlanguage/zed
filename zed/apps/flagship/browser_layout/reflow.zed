@@ -1,0 +1,261 @@
+//! Incremental dirty-subtree reflow engine with narrow-waist early cutoff.
+//!
+//! Mutating a leaf node's text or inline style recomputes only its affected ancestor/sibling cone in
+//! `$O(\text{depth})$` (or `$O(1)` when a fixed-size container absorbs the change) while producing geometry
+//! bit-identical to full batch layout.
+
+import css_cascade.{compute_node_style, style_get, style_set_node};
+
+import html.{DomTree};
+
+import layout.{LayoutState, measure_node, position_children, subtree_bfs};
+
+import util.{get_int, get_str, set_int, set_str};
+
+/// Checks whether [target] appears in the short dirty ancestor [chain] (`$O(\text{depth})$`).
+///
+/// ## Params
+/// - [chain]: Dirty ancestor ID chain.
+/// - [target]: Candidate child node index.
+///
+/// ## Returns
+/// `true` iff [target] is in [chain].
+local in_chain(chain: [int], target: int) -> bool = loop i {
+  initial .found = false;
+  while i < chain.len && !found;
+  if get_int(chain, i, -1) == target {
+    found' = true;
+  };
+}.found;
+
+/// Top-down dirty-cone repositioning from [root_u], skipping subtrees whose origin and size are unchanged.
+///
+/// ## Params
+/// - [dom]: DOM tree.
+/// - [styles]: Flat stride-7 computed CSS styles.
+/// - [xs0]: Incoming X coordinates.
+/// - [ys0]: Incoming Y coordinates.
+/// - [ws]: Updated widths.
+/// - [hs]: Updated heights.
+/// - [root_u]: Highest container whose children may have moved.
+/// - [chain]: Dirty ancestor chain traversed even when its own origin did not shift.
+///
+/// ## Returns
+/// Tuple `(xs, ys, touched)` with updated positions and count of visited containers.
+local reposition_dirty_cone(
+  dom: DomTree,
+  styles: [int],
+  xs0: [int],
+  ys0: [int],
+  ws: [int],
+  hs: [int],
+  root_u: int,
+  chain: [int],
+) -> ([int], [int], int) {
+  st = loop {
+    initial q: [int] = [root_u];
+    initial head = 0;
+    initial .xs = xs0;
+    initial .ys = ys0;
+    initial .touched = 0;
+    while head < q.len;
+    u = get_int(q, head, 0);
+    if style_get(styles, u, 4) != 2 && get_int(dom.first_child, u, -1) >= 0 {
+      (nx, ny) = position_children(dom, styles, xs, ys, ws, hs, u);
+      q' = loop {
+        initial c = get_int(dom.first_child, u, -1);
+        initial .q2 = q;
+        while c >= 0;
+        moved = get_int(nx, c, 0) != get_int(xs, c, 0)
+          || get_int(ny, c, 0) != get_int(ys, c, 0)
+          || in_chain(chain, c);
+        if moved && style_get(styles, c, 4) != 2 && get_int(dom.first_child, c, -1) >= 0 {
+          q2' = q2.push(c);
+        };
+        c' = get_int(dom.next_sibling, c, -1);
+      }.q2;
+      xs' = nx;
+      ys' = ny;
+      touched' = touched + 1;
+    };
+    head' = head + 1;
+  };
+  (st.xs, st.ys, st.touched)
+}
+
+/// Propagates size/position changes upward from [start_u] with narrow-waist early cutoff.
+///
+/// ## Params
+/// - [state]: Incoming layout state.
+/// - [dom]: Updated DOM tree.
+/// - [styles]: Updated stride-7 computed styles.
+/// - [xs0]: Incoming X coordinates.
+/// - [ys0]: Incoming Y coordinates.
+/// - [ws0]: Incoming widths.
+/// - [hs0]: Incoming heights.
+/// - [start_u]: Mutated node index.
+/// - [parent_dirty]: `true` when [start_u]'s margin or visibility changed (parent must reposition).
+/// - [self_children_dirty]: `true` when [start_u]'s own children must be repositioned.
+/// - [extra_work]: Additional nodes touched by hiding/showing a subtree.
+///
+/// ## Returns
+/// Updated [LayoutState] bit-identical to `layout_full(dom, state.sheet, state.viewport_w)`.
+local propagate_dirty_cone(
+  state: LayoutState,
+  dom: DomTree,
+  styles: [int],
+  xs0: [int],
+  ys0: [int],
+  ws0: [int],
+  hs0: [int],
+  start_u: int,
+  parent_dirty: bool,
+  self_children_dirty: bool,
+  extra_work: int,
+) -> LayoutState {
+  (w0, h0) = measure_node(dom, styles, ws0, hs0, state.viewport_w, start_u);
+  same0 = w0 == get_int(ws0, start_u, 0) && h0 == get_int(hs0, start_u, 0);
+  if same0 && !parent_dirty && !self_children_dirty && extra_work == 0 {
+    state with { dom = dom, styles = styles, recomputed = 1, early_cutoffs = state.early_cutoffs + 1 }
+  } else {
+    ws1 = set_int(ws0, start_u, w0);
+    hs1 = set_int(hs0, start_u, h0);
+    need_up = !same0 || parent_dirty;
+    up = loop {
+      initial cur = if need_up then get_int(dom.parent, start_u, -1) else -1;
+      initial .ws = ws1;
+      initial .hs = hs1;
+      initial .dirty_root = start_u;
+      initial .chain: [int] = [start_u];
+      initial .steps = 1 + extra_work;
+      initial .cut = if !need_up then 1 else 0;
+      while cur >= 0;
+      (nw, nh) = measure_node(dom, styles, ws, hs, state.viewport_w, cur);
+      same = nw == get_int(ws, cur, 0) && nh == get_int(hs, cur, 0);
+      ws' = if same then ws else set_int(ws, cur, nw);
+      hs' = if same then hs else set_int(hs, cur, nh);
+      dirty_root' = cur;
+      chain' = chain.push(cur);
+      steps' = steps + 1;
+      cut' = if same then 1 else 0;
+      cur' = if same then -1 else get_int(dom.parent, cur, -1);
+    };
+    (rx, ry, touched) = reposition_dirty_cone(dom, styles, xs0, ys0, up.ws, up.hs, up.dirty_root, up.chain);
+    state with {
+      dom = dom,
+      styles = styles,
+      xs = rx,
+      ys = ry,
+      ws = up.ws,
+      hs = up.hs,
+      recomputed = up.steps + touched,
+      early_cutoffs = state.early_cutoffs + up.cut,
+    }
+  }
+}
+
+/// Incrementally updates one node's inline `style` attribute and reflows only the affected dirty cone.
+///
+/// ## Params
+/// - [state]: Existing laid-out document state.
+/// - [node_id]: Target node index to restyle.
+/// - [new_inline_style]: Replacement inline CSS declaration string.
+///
+/// ## Returns
+/// Updated [LayoutState] (unchanged if [node_id] is out of bounds or `#root`/`#text`).
+reflow_inline_style(state: LayoutState, node_id: int, new_inline_style: Utf8String) -> LayoutState {
+  n = state.dom.tags.len;
+  if node_id <= 0 || node_id >= n || get_str(state.dom.tags, node_id, "") == "#text" { state } else {
+    dom1 = state.dom with { inline_styles = set_str(state.dom.inline_styles, node_id, new_inline_style) };
+    ns = compute_node_style(dom1, state.sheet, node_id);
+    old_disp = style_get(state.styles, node_id, 4);
+    new_disp = get_int(ns, 4, 0);
+    styles1 = style_set_node(state.styles, node_id, ns);
+    hid = old_disp != 2 && new_disp == 2;
+    shown = old_disp == 2 && new_disp != 2;
+    parent_dirty = style_get(state.styles, node_id, 3) != get_int(ns, 3, 0) || hid || shown;
+    kids_dirty = shown
+      || style_get(state.styles, node_id, 2) != get_int(ns, 2, 0)
+      || style_get(state.styles, node_id, 5) != get_int(ns, 5, 0)
+      || style_get(state.styles, node_id, 6) != get_int(ns, 6, 0)
+      || old_disp != new_disp;
+    if hid {
+      sub = subtree_bfs(dom1, styles1, node_id, false);
+      z = loop i {
+        initial .xs = state.xs;
+        initial .ys = state.ys;
+        initial .ws = state.ws;
+        initial .hs = state.hs;
+        while i < sub.len;
+        v = get_int(sub, i, 0);
+        xs' = set_int(xs, v, 0);
+        ys' = set_int(ys, v, 0);
+        ws' = set_int(ws, v, 0);
+        hs' = set_int(hs, v, 0);
+      };
+      propagate_dirty_cone(state, dom1, styles1, z.xs, z.ys, z.ws, z.hs, node_id, true, false, sub.len)
+    } else if shown {
+      sub = subtree_bfs(dom1, styles1, node_id, true);
+      m = sub.len;
+      ms = loop step {
+        initial .ws = state.ws;
+        initial .hs = state.hs;
+        while step < m;
+        v = get_int(sub, m - 1 - step, 0);
+        (nw, nh) = measure_node(dom1, styles1, ws, hs, state.viewport_w, v);
+        ws' = set_int(ws, v, nw);
+        hs' = set_int(hs, v, nh);
+      };
+      propagate_dirty_cone(state, dom1, styles1, state.xs, state.ys, ms.ws, ms.hs, node_id, true, true, m)
+    } else {
+      propagate_dirty_cone(
+        state,
+        dom1,
+        styles1,
+        state.xs,
+        state.ys,
+        state.ws,
+        state.hs,
+        node_id,
+        parent_dirty,
+        kids_dirty,
+        0,
+      )
+    }
+  }
+}
+
+/// Incrementally updates a `#text` node (or first `#text` child of an element) and reflows its dirty cone.
+///
+/// ## Params
+/// - [state]: Existing laid-out document state.
+/// - [node_id]: Target `#text` node or enclosing element index.
+/// - [new_text]: Replacement text string (trimmed).
+///
+/// ## Returns
+/// Updated [LayoutState] (unchanged if no `#text` target exists at [node_id]).
+reflow_text(state: LayoutState, node_id: int, new_text: Utf8String) -> LayoutState {
+  n = state.dom.tags.len;
+  if node_id <= 0 || node_id >= n { state } else {
+    target = if get_str(state.dom.tags, node_id, "") == "#text" { node_id } else {
+      fc = get_int(state.dom.first_child, node_id, -1);
+      if fc >= 0 && get_str(state.dom.tags, fc, "") == "#text" then fc else -1
+    };
+    if target < 0 { state } else {
+      dom1 = state.dom with { texts = set_str(state.dom.texts, target, new_text.trim()) };
+      propagate_dirty_cone(
+        state,
+        dom1,
+        state.styles,
+        state.xs,
+        state.ys,
+        state.ws,
+        state.hs,
+        target,
+        false,
+        false,
+        0,
+      )
+    }
+  }
+}

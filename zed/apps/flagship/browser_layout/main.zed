@@ -1,0 +1,134 @@
+//! Standalone CLI entrypoint for the reactive HTML/CSS browser layout engine.
+//!
+//! Supports full parse+layout (`browser_layout <html> <css> [viewport_w]`) as well as incremental
+//! dirty-subtree reflow (`--reflow` / `--reflow-text`) with built-in parity verification against full batch
+//! re-layout.
+
+import css_parse.{parse_css};
+
+import html.{dom_find_by_id, parse_html};
+
+import layout.{format_layout_report, layout_full, layout_states_equal};
+
+import reflow.{reflow_inline_style, reflow_text};
+
+import util.{parse_nonneg_int};
+
+/// Parses an optional viewport width argument (`default = 800`), rejecting invalid or zero widths.
+///
+/// ## Params
+/// - [args]: Raw CLI argv array.
+/// - [idx]: Index of the optional viewport width argument.
+///
+/// ## Returns
+/// Positive viewport width in pixels or [#invalidViewport].
+local parse_viewport_arg(args: [Utf8String], idx: int) -> int | #invalidViewport = if idx >= args.len {
+  800
+} else {
+  raw = args[idx] else #outOfBounds -> "";
+  match parse_nonneg_int(raw) { #invalidInt -> #invalidViewport, v -> if v > 0 then v else #invalidViewport }
+};
+
+/// Executes full parse + cascade + layout CLI mode purely over [args].
+///
+/// ## Params
+/// - [args]: Raw CLI argv array.
+///
+/// ## Returns
+/// `#ok(stdout)` on success or `#err(stderr)` on CLI argument error.
+local dispatch_full(args: [Utf8String]) -> #ok(Utf8String) | #err(Utf8String) = if args.len < 3 {
+  #err("usage: browser_layout <html> <css> [viewport_w]\n")
+} else {
+  html_src = args[1] else #outOfBounds -> "";
+  css_src = args[2] else #outOfBounds -> "";
+  match parse_viewport_arg(args, 3) {
+    #invalidViewport -> #err("error: invalid viewport width\n"),
+    vp -> {
+      dom = parse_html(html_src);
+      sheet = parse_css(css_src);
+      st = layout_full(dom, sheet, vp);
+      #ok(format_layout_report(st))
+    },
+  }
+};
+
+/// Executes incremental reflow CLI mode (`--reflow` or `--reflow-text`) purely over [args].
+///
+/// ## Params
+/// - [args]: Raw CLI argv array.
+/// - [is_text]: `true` for `--reflow-text`, `false` for `--reflow` (inline style update).
+///
+/// ## Returns
+/// `#ok(stdout)` on success or `#err(stderr)` on invalid arguments or missing target ID.
+local dispatch_reflow(args: [Utf8String], is_text: bool) -> #ok(Utf8String) | #err(Utf8String) {
+  if args.len < 6 {
+    #err("usage: browser_layout --reflow <html> <css> <target_id> <payload> [viewport_w]\n")
+  } else {
+    html_src = args[2] else #outOfBounds -> "";
+    css_src = args[3] else #outOfBounds -> "";
+    target_id = args[4] else #outOfBounds -> "";
+    payload = args[5] else #outOfBounds -> "";
+    match parse_viewport_arg(args, 6) {
+      #invalidViewport -> #err("error: invalid viewport width\n"),
+      vp -> {
+        dom = parse_html(html_src);
+        sheet = parse_css(css_src);
+        st0 = layout_full(dom, sheet, vp);
+        match dom_find_by_id(dom, target_id) {
+          #notFound -> #err("error: unknown target id `" ++ target_id ++ "`\n"),
+          nid -> {
+            st1 = if is_text then reflow_text(st0, nid, payload) else reflow_inline_style(st0, nid, payload);
+            batch = layout_full(st1.dom, st1.sheet, vp);
+            parity = if layout_states_equal(st1, batch) then "ok" else "mismatch";
+            hdr = "REFLOW target="
+              ++ Utf8String(nid)
+              ++ " recomputed="
+              ++ Utf8String(st1.recomputed)
+              ++ " cutoffs="
+              ++ Utf8String(st1.early_cutoffs)
+              ++ " parity="
+              ++ parity
+              ++ "\n";
+            if parity == "ok" then #ok(hdr ++ format_layout_report(st1)) else #err(
+              "error: incremental reflow parity mismatch\n",
+            )
+          },
+        }
+      },
+    }
+  }
+}
+
+/// Pure CLI command dispatcher routing full-layout and incremental-reflow invocations.
+///
+/// ## Params
+/// - [args]: Full `argv` array (`args[0]` is program name).
+///
+/// ## Returns
+/// `#ok(stdout)` on success or `#err(stderr)` on CLI/domain error.
+dispatch_cli(args: [Utf8String]) -> #ok(Utf8String) | #err(Utf8String) = if args.len < 2 {
+  #err("usage: browser_layout [--reflow|--reflow-text] <html> <css> ...\n")
+} else {
+  mode = args[1] else #outOfBounds -> "";
+  if mode == "--reflow" { dispatch_reflow(args, false) } else if mode == "--reflow-text" {
+    dispatch_reflow(args, true)
+  } else { dispatch_full(args) }
+};
+
+/// Standalone CLI entry point for the reactive HTML/CSS browser layout engine.
+///
+/// ## Params
+/// - [m]: Explicit `MainArgs` capability bundle (`args`, `stdout`, `stderr`).
+///
+/// ## Returns
+/// Process exit status (`0` on success, `1` on CLI/domain error).
+main(m: MainArgs) -> int = match dispatch_cli(m.args) {
+  #ok(out) -> {
+    m.stdout <- out;
+    0
+  },
+  #err(msg) -> {
+    m.stderr <- msg;
+    1
+  },
+};

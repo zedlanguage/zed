@@ -1,0 +1,178 @@
+//! Output formatters for columnar [Table]s: RFC-4180 CSV, RFC-8259 JSON-lines, and aligned ASCII tables.
+//!
+//! Pure formatting module (`PortCaps = []`) emitting deterministic, byte-identical output across all tiers.
+
+import table.{Table, table_cell_str};
+
+import util.{byte_or0, get_bool, get_int, get_str, pad_cell, repeat_str};
+
+/// Escapes [s] for RFC-4180 CSV output, wrapping in `"` and doubling internal `"` when needed.
+///
+/// ## Params
+/// - [s]: Raw cell string.
+///
+/// ## Returns
+/// RFC-4180 compliant CSV field token.
+local csv_escape(s: Utf8String) -> Utf8String {
+  n = s.byte_len;
+  needs = loop i {
+    initial .q = false;
+    while i < n && !q;
+    b = byte_or0(s, i);
+    if b == 44 || b == 34 || b == 10 || b == 13 {
+      q' = true;
+    };
+  }.q;
+  if !needs { s } else {
+    body = loop {
+      initial p = 0;
+      initial seg = 0;
+      initial .acc = "";
+      while p < n;
+      if byte_or0(s, p) == 34 {
+        acc' = acc ++ s.slice(seg, p) ++ "\"\"";
+        p' = p + 1;
+        seg' = p + 1;
+      } else if p + 1 == n {
+        acc' = acc ++ s.slice(seg, n);
+        p' = n;
+      } else {
+        p' = p + 1;
+      };
+    }.acc;
+    "\"" ++ body ++ "\""
+  }
+}
+
+/// Formats [t] as canonical RFC-4180 CSV with LF line endings.
+///
+/// ## Params
+/// - [t]: Table to format.
+///
+/// ## Returns
+/// CSV text string ending with `\n`.
+format_csv(t: Table) -> Utf8String {
+  hdr = loop c {
+    initial .line = "";
+    while c < t.n_cols;
+    sep = if c > 0 then "," else "";
+    line' = line ++ sep ++ csv_escape(get_str(t.col_names, c, ""));
+  }.line;
+  loop r {
+    initial .out = hdr ++ "\n";
+    while r < t.n_rows;
+    row_line = loop c {
+      initial .ln = "";
+      while c < t.n_cols;
+      sep = if c > 0 then "," else "";
+      ln' = ln ++ sep ++ csv_escape(table_cell_str(t, c, r));
+    }.ln;
+    out' = out ++ row_line ++ "\n";
+  }.out
+}
+
+/// Escapes [s] as an RFC-8259 double-quoted JSON string literal.
+///
+/// ## Params
+/// - [s]: Raw string value.
+///
+/// ## Returns
+/// Quoted and escaped JSON string literal.
+local json_escape(s: Utf8String) -> Utf8String {
+  n = s.byte_len;
+  body = loop {
+    initial p = 0;
+    initial seg = 0;
+    initial .acc = "";
+    while p < n;
+    b = byte_or0(s, p);
+    esc = if b == 34 then "\\\"" else if b == 92 then "\\\\" else if b == 10 then "\\n" else if b
+      == 13 then "\\r" else if b == 9 then "\\t" else "";
+    if esc.byte_len > 0 {
+      acc' = acc ++ s.slice(seg, p) ++ esc;
+      p' = p + 1;
+      seg' = p + 1;
+    } else if p + 1 == n {
+      acc' = acc ++ s.slice(seg, n);
+      p' = n;
+    } else {
+      p' = p + 1;
+    };
+  }.acc;
+  "\"" ++ body ++ "\""
+}
+
+/// Formats [t] as RFC-8259 JSON-lines (one flat JSON object per row).
+///
+/// ## Params
+/// - [t]: Table to format.
+///
+/// ## Returns
+/// JSON-lines text string.
+format_json(t: Table) -> Utf8String = loop r {
+  initial .out = "";
+  while r < t.n_rows;
+  line = loop c {
+    initial .ln = "{";
+    while c < t.n_cols;
+    sep = if c > 0 then "," else "";
+    key = json_escape(get_str(t.col_names, c, ""));
+    pos = c * t.n_rows + r;
+    val = if !get_bool(t.valid, pos, false) { "null" } else {
+      ct = get_int(t.col_types, c, 2);
+      if ct == 0 || ct == 1 then table_cell_str(t, c, r) else json_escape(table_cell_str(t, c, r))
+    };
+    ln' = ln ++ sep ++ key ++ ":" ++ val;
+  }.ln;
+  out' = out ++ line ++ "}\n";
+}.out;
+
+/// Formats [t] as an aligned ASCII box table with right-aligned numeric columns and left-aligned strings.
+///
+/// ## Params
+/// - [t]: Table to format.
+///
+/// ## Returns
+/// Multi-line ASCII table string.
+format_ascii_table(t: Table) -> Utf8String {
+  widths = loop c {
+    initial .ws: [int] = [];
+    while c < t.n_cols;
+    w0 = get_str(t.col_names, c, "").len;
+    wmax = loop r {
+      initial .w = w0;
+      while r < t.n_rows;
+      clen = table_cell_str(t, c, r).len;
+      if clen > w {
+        w' = clen;
+      };
+    }.w;
+    ws' = ws.push(wmax);
+  }.ws;
+  border = loop c {
+    initial .b = "+";
+    while c < t.n_cols;
+    b' = b ++ repeat_str("-", get_int(widths, c, 0) + 2) ++ "+";
+  }.b
+    ++ "\n";
+  hdr = loop c {
+    initial .h = "|";
+    while c < t.n_cols;
+    w = get_int(widths, c, 0);
+    h' = h ++ " " ++ pad_cell(get_str(t.col_names, c, ""), w, false) ++ " |";
+  }.h
+    ++ "\n";
+  body = loop r {
+    initial .out = border ++ hdr ++ border;
+    while r < t.n_rows;
+    row_ln = loop c {
+      initial .ln = "|";
+      while c < t.n_cols;
+      w = get_int(widths, c, 0);
+      right = get_int(t.col_types, c, 2) != 2;
+      ln' = ln ++ " " ++ pad_cell(table_cell_str(t, c, r), w, right) ++ " |";
+    }.ln;
+    out' = out ++ row_ln ++ "\n";
+  }.out;
+  body ++ border
+}

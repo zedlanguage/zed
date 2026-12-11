@@ -1,0 +1,310 @@
+//! CSS rule parser and bucket-indexed stylesheet builder for the reactive browser layout engine.
+//!
+//! Property slots: `0=width`, `1=height`, `2=padding`, `3=margin`, `4=display` (`0=block,1=flex,2=none`),
+//! `5=flex-direction` (`0=row,1=column`), `6=gap`; `-2` marks an unset property and `-1` marks `auto`.
+
+import util.{byte_or0, find_byte, is_name_byte, parse_px_int, scan_name_end, set_int};
+
+/// Parsed CSS declaration block storing 7 property slots (`-2` = unset, `-1` = `auto`, `>= 0` = value).
+///
+/// ## Fields
+/// - [props]: Length-7 array `[width, height, padding, margin, display, flex_dir, gap]`.
+/// - [errors]: Count of malformed or unknown declarations recovered.
+struct DeclBlock { props: [int], errors: int }
+
+/// Bucket-indexed flat CSS stylesheet (`$O(1)` bucket lookup by `#id`, `.class`, or `tag`).
+///
+/// ## Fields
+/// - [sel_tag]: Selector tag component per rule (`""` if absent).
+/// - [sel_class]: Selector class component per rule (`""` if absent).
+/// - [sel_id]: Selector ID component per rule (`""` if absent).
+/// - [spec]: Packed specificity (`id_cnt * 10000 + cls_cnt * 100 + tag_cnt`).
+/// - [props]: Flat stride-7 property values (`rule_id * 7 + prop_slot`, `-2` = unset).
+/// - [id_heads]: Linked-list head rule index per `#id` bucket.
+/// - [class_heads]: Linked-list head rule index per `.class` bucket.
+/// - [tag_heads]: Linked-list head rule index per `tag` bucket.
+/// - [next_rule]: Intrusive next-rule pointer inside each bucket (`-1` terminates).
+/// - [univ_rules]: Rule indices matching universal (`*`) selectors.
+/// - [recovered_errors]: Number of malformed rules or declarations skipped.
+struct Stylesheet {
+  sel_tag: [Utf8String],
+  sel_class: [Utf8String],
+  sel_id: [Utf8String],
+  spec: [int],
+  props: [int],
+  id_heads: Map(Utf8String, int),
+  class_heads: Map(Utf8String, int),
+  tag_heads: Map(Utf8String, int),
+  next_rule: [int],
+  univ_rules: [int],
+  recovered_errors: int,
+}
+
+/// Returns an empty [Stylesheet] with no rules.
+///
+/// ## Returns
+/// Empty bucket-indexed [Stylesheet].
+stylesheet_empty() -> Stylesheet {
+  em1: Map(Utf8String, int) = Map();
+  em2: Map(Utf8String, int) = Map();
+  em3: Map(Utf8String, int) = Map();
+  Stylesheet(
+    sel_tag: [],
+    sel_class: [],
+    sel_id: [],
+    spec: [],
+    props: [],
+    id_heads: em1,
+    class_heads: em2,
+    tag_heads: em3,
+    next_rule: [],
+    univ_rules: [],
+    recovered_errors: 0,
+  )
+}
+
+/// Parses a single CSS property `(prop, val)` into `(slot, value)` (`slot == -1` on invalid declaration).
+///
+/// ## Params
+/// - [prop]: Lowercased trimmed CSS property name.
+/// - [val]: Lowercased trimmed CSS property value.
+///
+/// ## Returns
+/// Pair `(slot, value)` where `slot` is in `0..=6` on success or `-1` on error.
+local parse_prop_pair(prop: Utf8String, val: Utf8String) -> (int, int) {
+  if prop == "width" || prop == "height" {
+    slot = if prop == "width" then 0 else 1;
+    if val == "auto" { (slot, -1) } else {
+      match parse_px_int(val) { #invalidInt -> (-1, 0), px -> (slot, px) }
+    }
+  } else if prop == "padding" || prop == "margin" || prop == "gap" {
+    slot = if prop == "padding" then 2 else if prop == "margin" then 3 else 6;
+    match parse_px_int(val) { #invalidInt -> (-1, 0), px -> (slot, px) }
+  } else if prop == "display" {
+    if val == "block" then (4, 0) else if val == "flex" then (4, 1) else if val == "none" then (4, 2) else (
+      -1,
+      0,
+    )
+  } else if prop == "flex-direction" {
+    if val == "row" then (5, 0) else if val == "column" then (5, 1) else (-1, 0)
+  } else { (-1, 0) }
+}
+
+/// Parses a semicolon-separated CSS declaration list (`prop: val; ...`) into a [DeclBlock].
+///
+/// ## Params
+/// - [body]: Raw declaration list text (from a CSS rule block or inline `style="..."`).
+///
+/// ## Returns
+/// Parsed [DeclBlock] with recovery count for any malformed declarations.
+parse_decl_block(body: Utf8String) -> DeclBlock {
+  parts = body.split(";");
+  st = loop i {
+    initial .props: [int] = [-2, -2, -2, -2, -2, -2, -2];
+    initial .errs = 0;
+    while i < parts.len;
+    item = (parts[i] else #outOfBounds -> "").trim();
+    if item.byte_len > 0 {
+      n = item.byte_len;
+      colon = find_byte(item, 0, 58);
+      if colon > 0 && colon + 1 < n {
+        k = item.slice(0, colon).trim().lower();
+        v_raw = item.slice(colon + 1, n).trim().lower();
+        (slot, v) = parse_prop_pair(k, v_raw);
+        if slot >= 0 {
+          props' = set_int(props, slot, v);
+        } else {
+          errs' = errs + 1;
+        };
+      } else {
+        errs' = errs + 1;
+      };
+    };
+  };
+  DeclBlock(props: st.props, errors: st.errs)
+}
+
+/// Parses one simple or compound CSS selector (`tag`, `.class`, `#id`, `tag#id.class`, or `*`).
+///
+/// ## Params
+/// - [raw]: Trimmed selector token.
+///
+/// ## Returns
+/// Tuple `(ok, tag, cls, id, spec)` describing the parsed selector and its W3C specificity.
+local parse_selector(raw: Utf8String) -> (bool, Utf8String, Utf8String, Utf8String, int) {
+  s = raw.trim().lower();
+  n = s.byte_len;
+  if n == 0 { (false, "", "", "", 0) } else if s == "*" { (true, "", "", "", 0) } else {
+    st = loop {
+      initial p = 0;
+      initial .tag = "";
+      initial .cls = "";
+      initial .id = "";
+      initial .ok = true;
+      while p < n && ok;
+      b = byte_or0(s, p);
+      if b == 35 || b == 46 {
+        e = scan_name_end(s, p + 1);
+        if e == p + 1 {
+          ok' = false;
+        } else {
+          nm = s.slice(p + 1, e);
+          if b == 35 {
+            id' = nm;
+          } else {
+            cls' = nm;
+          };
+          p' = e;
+        };
+      } else if p == 0 && is_name_byte(b) {
+        e = scan_name_end(s, p);
+        tag' = s.slice(p, e);
+        p' = e;
+      } else {
+        ok' = false;
+      };
+    };
+    sp = (if st.id.byte_len > 0 then 10000 else 0)
+      + (if st.cls.byte_len > 0 then 100 else 0)
+      + (if st.tag.byte_len > 0 then 1 else 0);
+    (st.ok, st.tag, st.cls, st.id, sp)
+  }
+}
+
+/// Inserts one parsed rule `(tag, cls, id, spec, blk)` into [sheet] and indexes its bucket.
+///
+/// ## Params
+/// - [sheet]: Owned stylesheet builder.
+/// - [tag]: Selector tag component (`""` if absent).
+/// - [cls]: Selector class component (`""` if absent).
+/// - [id]: Selector ID component (`""` if absent).
+/// - [spec]: Specificity score.
+/// - [blk]: Parsed property declarations.
+///
+/// ## Returns
+/// Updated [Stylesheet] with the rule indexed in its most-specific bucket.
+local push_css_rule(
+  sheet: Stylesheet,
+  tag: Utf8String,
+  cls: Utf8String,
+  id: Utf8String,
+  spec: int,
+  blk: DeclBlock,
+) -> Stylesheet {
+  rid = sheet.spec.len;
+  props1 = loop j {
+    initial .p = sheet.props;
+    while j < 7;
+    p' = p.push(blk.props[j] else #outOfBounds -> -2);
+  }.p;
+  has_id = id.byte_len > 0;
+  has_cls = !has_id && cls.byte_len > 0;
+  has_tag = !has_id && !has_cls && tag.byte_len > 0;
+  prev = if has_id { sheet.id_heads.get(id) else #notFound -> -1 } else if has_cls {
+    sheet.class_heads.get(cls) else #notFound -> -1
+  } else if has_tag { sheet.tag_heads.get(tag) else #notFound -> -1 } else { -1 };
+  Stylesheet(
+    sel_tag: sheet.sel_tag.push(tag),
+    sel_class: sheet.sel_class.push(cls),
+    sel_id: sheet.sel_id.push(id),
+    spec: sheet.spec.push(spec),
+    props: props1,
+    id_heads: if has_id then sheet.id_heads.set(id, rid) else sheet.id_heads,
+    class_heads: if has_cls then sheet.class_heads.set(cls, rid) else sheet.class_heads,
+    tag_heads: if has_tag then sheet.tag_heads.set(tag, rid) else sheet.tag_heads,
+    next_rule: sheet.next_rule.push(prev),
+    univ_rules: if !has_id && !has_cls && !has_tag then sheet.univ_rules.push(rid) else sheet.univ_rules,
+    recovered_errors: sheet.recovered_errors,
+  )
+}
+
+/// Strips `/* ... */` block comments from CSS source [src] in a single `$O(N)` pass.
+///
+/// ## Params
+/// - [src]: Raw CSS stylesheet text.
+///
+/// ## Returns
+/// Pair `(clean_text, errs)` with comments replaced by spaces and `errs` counting unclosed comments.
+local strip_css_comments(src: Utf8String) -> (Utf8String, int) {
+  n = src.byte_len;
+  st = loop {
+    initial p = 0;
+    initial seg_start = 0;
+    initial .out = "";
+    initial .errs = 0;
+    while p < n;
+    if p + 1 < n && byte_or0(src, p) == 47 && byte_or0(src, p + 1) == 42 {
+      chunk = src.slice(seg_start, p);
+      end_c = loop {
+        initial .k = p + 2;
+        initial .closed = false;
+        while k + 1 < n && !closed;
+        if byte_or0(src, k) == 42 && byte_or0(src, k + 1) == 47 {
+          closed' = true;
+          k' = k + 2;
+        } else {
+          k' = k + 1;
+        };
+      };
+      out' = out ++ chunk ++ " ";
+      if !end_c.closed {
+        errs' = errs + 1;
+        p' = n;
+        seg_start' = n;
+      } else {
+        p' = end_c.k;
+        seg_start' = end_c.k;
+      };
+    } else if p + 1 == n {
+      out' = out ++ src.slice(seg_start, n);
+      p' = n;
+    } else {
+      p' = p + 1;
+    };
+  };
+  (st.out, st.errs)
+}
+
+/// Parses a CSS stylesheet [src] into a bucket-indexed [Stylesheet] in `$O(N)` time.
+///
+/// ## Params
+/// - [src]: Raw CSS stylesheet text.
+///
+/// ## Returns
+/// Bucket-indexed [Stylesheet] with malformed rules/declarations counted in `recovered_errors`.
+parse_css(src: Utf8String) -> Stylesheet {
+  (s, cm_errs) = strip_css_comments(src);
+  n = s.byte_len;
+  st = loop {
+    initial .sheet = stylesheet_empty();
+    initial .errs = cm_errs;
+    initial p = 0;
+    while p < n;
+    open_b = find_byte(s, p, 123);
+    if open_b >= n {
+      if s.slice(p, n).trim().byte_len > 0 {
+        errs' = errs + 1;
+      };
+      p' = n;
+    } else {
+      close_b = find_byte(s, open_b + 1, 125);
+      blk = parse_decl_block(s.slice(open_b + 1, close_b));
+      sels = s.slice(p, open_b).trim().split(",");
+      added = loop j {
+        initial .sh = sheet;
+        initial .se = 0;
+        while j < sels.len;
+        (ok, tag, cls, id, sp) = parse_selector(sels[j] else #outOfBounds -> "");
+        if ok {
+          sh' = push_css_rule(sh, tag, cls, id, sp, blk);
+        } else {
+          se' = se + 1;
+        };
+      };
+      sheet' = added.sh;
+      errs' = errs + blk.errors + added.se + (if close_b >= n then 1 else 0);
+      p' = if close_b < n then close_b + 1 else n;
+    };
+  };
+  st.sheet with { recovered_errors = st.errs }
+}

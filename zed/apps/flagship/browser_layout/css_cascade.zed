@@ -1,0 +1,230 @@
+//! W3C specificity cascade solver computing stride-7 per-node CSS styles from a [Stylesheet].
+//!
+//! Stores computed styles for all `N` DOM nodes in a single flat stride-7 integer table
+//! (`node_id * 7 + slot`), evaluating rules in `$O(\text{matched rules})$` using bucket lookup and
+//! `(specificity, source_order)` priority lattice joins plus inline `style="..."` overrides.
+
+import css_parse.{Stylesheet, parse_decl_block};
+
+import html.{DomTree};
+
+import util.{class_list_contains, get_int, get_str, scan_ws, set_int};
+
+/// Running cascade priority accumulator over the 7 CSS property slots.
+///
+/// ## Fields
+/// - [vals]: Length-7 array holding current winning property values.
+/// - [best_s]: Length-7 array holding winning specificity per property (`-1` if unset).
+/// - [best_o]: Length-7 array holding winning rule order per property (`-1` if unset).
+local struct CascadeAcc { vals: [int], best_s: [int], best_o: [int] }
+
+/// Reads computed CSS property [slot] (`0..=6`) of node [nid] from stride-7 [styles] table.
+///
+/// ## Params
+/// - [styles]: Flat stride-7 computed styles table.
+/// - [nid]: Target node index.
+/// - [slot]: Property slot (`0..=6`).
+///
+/// ## Returns
+/// Computed integer value for `(nid, slot)`.
+style_get(styles: [int], nid: int, slot: int) -> int = get_int(styles, nid * 7 + slot, 0);
+
+/// Writes 7 computed properties [vals] for node [nid] into [styles] in place (`RC=1`).
+///
+/// ## Params
+/// - [styles]: Owned stride-7 computed styles table.
+/// - [nid]: Target node index.
+/// - [vals]: Length-7 computed property values.
+///
+/// ## Returns
+/// Updated stride-7 computed styles table.
+style_set_node(styles: [int], nid: int, vals: [int]) -> [int] {
+  base = nid * 7;
+  loop j {
+    initial .out = styles;
+    while j < 7;
+    out' = set_int(out, base + j, get_int(vals, j, 0));
+  }.out
+}
+
+/// Merges matching rule [rid] from [sheet] into [acc] across all 7 property slots.
+///
+/// ## Params
+/// - [acc]: Running cascade accumulator.
+/// - [sheet]: Parsed stylesheet.
+/// - [rid]: Candidate rule index.
+/// - [tag]: Element tag name.
+/// - [dom_id]: Element `id` attribute.
+/// - [cls]: Element `class` attribute.
+///
+/// ## Returns
+/// Updated [CascadeAcc].
+local apply_rule_if_match(
+  acc: CascadeAcc,
+  sheet: Stylesheet,
+  rid: int,
+  tag: Utf8String,
+  dom_id: Utf8String,
+  cls: Utf8String,
+) -> CascadeAcc {
+  rt = get_str(sheet.sel_tag, rid, "");
+  ri = get_str(sheet.sel_id, rid, "");
+  rc = get_str(sheet.sel_class, rid, "");
+  ok = (rt.byte_len == 0 || rt == tag)
+    && (ri.byte_len == 0 || ri == dom_id)
+    && (rc.byte_len == 0 || class_list_contains(cls, rc));
+  if !ok { acc } else {
+    sp = get_int(sheet.spec, rid, 0);
+    base = rid * 7;
+    st = loop j {
+      initial .vs = acc.vals;
+      initial .bs = acc.best_s;
+      initial .bo = acc.best_o;
+      while j < 7;
+      rv = get_int(sheet.props, base + j, -2);
+      if rv != -2 {
+        cur_s = get_int(bs, j, -1);
+        cur_o = get_int(bo, j, -1);
+        if sp > cur_s || sp == cur_s && rid >= cur_o {
+          vs' = set_int(vs, j, rv);
+          bs' = set_int(bs, j, sp);
+          bo' = set_int(bo, j, rid);
+        };
+      };
+    };
+    CascadeAcc(vals: st.vs, best_s: st.bs, best_o: st.bo)
+  }
+}
+
+/// Walks one bucket linked list starting at [head] and folds matching rules into [acc0].
+///
+/// ## Params
+/// - [acc0]: Initial cascade accumulator.
+/// - [sheet]: Parsed stylesheet.
+/// - [head]: First rule index in the bucket (`-1` if empty).
+/// - [tag]: Element tag name.
+/// - [dom_id]: Element `id` attribute.
+/// - [cls]: Element `class` attribute.
+///
+/// ## Returns
+/// Updated [CascadeAcc].
+local apply_bucket(
+  acc0: CascadeAcc,
+  sheet: Stylesheet,
+  head: int,
+  tag: Utf8String,
+  dom_id: Utf8String,
+  cls: Utf8String,
+) -> CascadeAcc = loop {
+  initial .acc = acc0;
+  initial cur = head;
+  while cur >= 0;
+  acc' = apply_rule_if_match(acc, sheet, cur, tag, dom_id, cls);
+  cur' = get_int(sheet.next_rule, cur, -1);
+}.acc;
+
+/// Applies all class-bucket rules matching every whitespace-separated token in [cls].
+///
+/// ## Params
+/// - [acc0]: Incoming cascade accumulator.
+/// - [sheet]: Parsed stylesheet.
+/// - [tag]: Element tag name.
+/// - [dom_id]: Element `id` attribute.
+/// - [cls]: Whitespace-separated HTML `class` attribute.
+///
+/// ## Returns
+/// Updated [CascadeAcc].
+local apply_class_buckets(
+  acc0: CascadeAcc,
+  sheet: Stylesheet,
+  tag: Utf8String,
+  dom_id: Utf8String,
+  cls: Utf8String,
+) -> CascadeAcc {
+  n_c = cls.byte_len;
+  loop {
+    initial p = 0;
+    initial .a = acc0;
+    while p < n_c;
+    s = scan_ws(cls, p, true);
+    if s >= n_c {
+      p' = n_c;
+    } else {
+      e = scan_ws(cls, s, false);
+      h = sheet.class_heads.get(cls.slice(s, e)) else #notFound -> -1;
+      if h >= 0 {
+        a' = apply_bucket(a, sheet, h, tag, dom_id, cls);
+      };
+      p' = e;
+    };
+  }.a
+}
+
+/// Resolves the length-7 computed style array for DOM node [nid] using W3C cascade + inline `style`.
+///
+/// ## Params
+/// - [dom]: Parsed DOM tree.
+/// - [sheet]: Bucket-indexed CSS stylesheet.
+/// - [nid]: Target DOM node index.
+///
+/// ## Returns
+/// Length-7 array `[w, h, pad, margin, disp, fdir, gap]`.
+compute_node_style(dom: DomTree, sheet: Stylesheet, nid: int) -> [int] {
+  tag = get_str(dom.tags, nid, "");
+  if tag == "#root" || tag == "#text" { [-1, -1, 0, 0, 0, 0, 0] } else {
+    dom_id = get_str(dom.dom_ids, nid, "");
+    cls = get_str(dom.classes, nid, "");
+    inl = get_str(dom.inline_styles, nid, "");
+    acc0 = CascadeAcc(
+      vals: [-1, -1, 0, 0, 0, 0, 0],
+      best_s: [-1, -1, -1, -1, -1, -1, -1],
+      best_o: [-1, -1, -1, -1, -1, -1, -1],
+    );
+    acc1 = loop i {
+      initial .a = acc0;
+      while i < sheet.univ_rules.len;
+      rid = get_int(sheet.univ_rules, i, -1);
+      if rid >= 0 {
+        a' = apply_rule_if_match(a, sheet, rid, tag, dom_id, cls);
+      };
+    }.a;
+    acc2 = apply_bucket(acc1, sheet, sheet.tag_heads.get(tag) else #notFound -> -1, tag, dom_id, cls);
+    acc3 = if dom_id.byte_len > 0 {
+      apply_bucket(acc2, sheet, sheet.id_heads.get(dom_id) else #notFound -> -1, tag, dom_id, cls)
+    } else { acc2 };
+    acc4 = if cls.byte_len > 0 then apply_class_buckets(acc3, sheet, tag, dom_id, cls) else acc3;
+    if inl.byte_len > 0 {
+      ib = parse_decl_block(inl);
+      loop j {
+        initial .vs = acc4.vals;
+        while j < 7;
+        iv = get_int(ib.props, j, -2);
+        if iv != -2 {
+          vs' = set_int(vs, j, iv);
+        };
+      }.vs
+    } else { acc4.vals }
+  }
+}
+
+/// Computes the flat stride-7 computed styles table for every node in [dom] in `$O(N)` time.
+///
+/// ## Params
+/// - [dom]: Parsed DOM tree.
+/// - [sheet]: Bucket-indexed CSS stylesheet.
+///
+/// ## Returns
+/// Flat integer array of length `dom.tags.len * 7`.
+compute_styles(dom: DomTree, sheet: Stylesheet) -> [int] {
+  n = dom.tags.len;
+  loop i {
+    initial .out: [int] = [];
+    while i < n;
+    ns = compute_node_style(dom, sheet, i);
+    out' = loop j {
+      initial .acc = out;
+      while j < 7;
+      acc' = acc.push(get_int(ns, j, 0));
+    }.acc;
+  }.out
+}

@@ -1,0 +1,371 @@
+//! Compact Compressed-Sparse-Row (CSR) weighted graph builder and edge-list / adjacency-list parsers.
+//!
+//! Builds CSR adjacency structures in strictly `$O(V + E)` counting-sort prefix sums, supporting both
+//! directed and undirected weighted graphs with fail-closed validation (`#graphError(Utf8String)`).
+
+import util.{
+  byte_or0,
+  fill_f64s,
+  fill_ints,
+  get_f64,
+  get_int,
+  get_str,
+  parse_f64_strict,
+  parse_int_strict,
+  set_f64,
+  set_int,
+  split_ws_tokens,
+};
+
+/// Compact weighted Compressed-Sparse-Row (CSR) graph representation.
+///
+/// Outgoing edges of vertex `u` occupy `targets[offsets[u]..offsets[u + 1]]` with weights in
+/// `weights[offsets[u]..offsets[u + 1]]`. Original parsed edges are preserved in `raw_u`/`raw_v`/`raw_w` for
+/// undirected edge-list algorithms such as Kruskal MST.
+///
+/// ## Fields
+/// - [n_verts]: Number of vertices (`0..n_verts`).
+/// - [directed]: `true` for directed graphs, `false` for undirected graphs.
+/// - [offsets]: CSR row pointers of length `n_verts + 1`.
+/// - [targets]: CSR destination vertex IDs.
+/// - [weights]: CSR edge weights aligned 1-to-1 with [targets].
+/// - [raw_u]: Source vertex IDs of parsed input edges.
+/// - [raw_v]: Destination vertex IDs of parsed input edges.
+/// - [raw_w]: Weights of parsed input edges.
+struct CsrGraph {
+  n_verts: int,
+  directed: bool,
+  offsets: [int],
+  targets: [int],
+  weights: [f64],
+  raw_u: [int],
+  raw_v: [int],
+  raw_w: [f64],
+}
+
+/// Builds a compact [CsrGraph] from parallel edge arrays in `$O(V + E)` time.
+///
+/// ## Params
+/// - [n_verts]: Vertex count (`>= 0`).
+/// - [directed]: `true` for directed CSR, `false` for symmetric undirected CSR.
+/// - [raw_u]: Source vertex IDs.
+/// - [raw_v]: Destination vertex IDs.
+/// - [raw_w]: Finite edge weights.
+///
+/// ## Returns
+/// Constructed [CsrGraph] or `#graphError(msg)` on invalid endpoints or mismatched lengths.
+build_csr(n_verts: int, directed: bool, raw_u: [int], raw_v: [int], raw_w: [f64]) -> CsrGraph
+  | #graphError(Utf8String) = if n_verts < 0 || raw_u.len != raw_v.len || raw_u.len != raw_w.len {
+  #graphError("invalid vertex count or mismatched edge arrays")
+} else {
+  m = raw_u.len;
+  deg = loop i {
+    initial .cnts = fill_ints(n_verts, 0);
+    initial .err = "";
+    while i < m && err.byte_len == 0;
+    u = get_int(raw_u, i, -1);
+    v = get_int(raw_v, i, -1);
+    w = get_f64(raw_w, i, 0.0);
+    if u < 0 || u >= n_verts || v < 0 || v >= n_verts {
+      err' = "edge endpoint out of range `[0, " ++ Utf8String(n_verts) ++ ")`";
+    } else if w != w || w - w != 0.0 {
+      err' = "non-finite edge weight";
+    } else {
+      c1 = set_int(cnts, u, get_int(cnts, u, 0) + 1);
+      cnts' = if !directed && u != v then set_int(c1, v, get_int(c1, v, 0) + 1) else c1;
+    };
+  };
+  if deg.err.byte_len > 0 { #graphError(deg.err) } else {
+    offs = loop u {
+      initial .o: [int] = [0];
+      initial sum = 0;
+      while u < n_verts;
+      next_s = sum + get_int(deg.cnts, u, 0);
+      o' = o.push(next_s);
+      sum' = next_s;
+    }.o;
+    total_e = get_int(offs, n_verts, 0);
+    scattered = loop i {
+      initial cur = offs;
+      initial .tgts = fill_ints(total_e, 0);
+      initial .wts = fill_f64s(total_e, 0.0);
+      while i < m;
+      u = get_int(raw_u, i, 0);
+      v = get_int(raw_v, i, 0);
+      w = get_f64(raw_w, i, 0.0);
+      pu = get_int(cur, u, 0);
+      cur1 = set_int(cur, u, pu + 1);
+      tgts1 = set_int(tgts, pu, v);
+      wts1 = set_f64(wts, pu, w);
+      if !directed && u != v {
+        pv = get_int(cur1, v, 0);
+        cur' = set_int(cur1, v, pv + 1);
+        tgts' = set_int(tgts1, pv, u);
+        wts' = set_f64(wts1, pv, w);
+      } else {
+        cur' = cur1;
+        tgts' = tgts1;
+        wts' = wts1;
+      };
+    };
+    CsrGraph(
+      n_verts:,
+      directed:,
+      offsets: offs,
+      targets: scattered.tgts,
+      weights: scattered.wts,
+      raw_u:,
+      raw_v:,
+      raw_w:,
+    )
+  }
+};
+
+/// Splits graph input [src] into trimmed non-comment logical lines (`\n` or `;` separated).
+///
+/// ## Params
+/// - [src]: Raw edge-list or adjacency-list text.
+///
+/// ## Returns
+/// Non-empty lines with `#...` comments stripped.
+local clean_graph_lines(src: Utf8String) -> [Utf8String] {
+  chunks = src.split("\n");
+  loop i {
+    initial .out: [Utf8String] = [];
+    while i < chunks.len;
+    subs = get_str(chunks, i, "").split(";");
+    out' = loop j {
+      initial .acc = out;
+      while j < subs.len;
+      raw = get_str(subs, j, "");
+      n = raw.byte_len;
+      hash = loop {
+        initial .k = 0;
+        while k < n && byte_or0(raw, k) != 35;
+        k' = k + 1;
+      }.k;
+      ln = raw.slice(0, hash).trim();
+      if ln.byte_len > 0 {
+        acc' = acc.push(ln);
+      };
+    }.acc;
+  }.out
+}
+
+/// Checks for an optional vertex-count header `V=<n>` (case-insensitive `V=` or `v=`).
+///
+/// ## Params
+/// - [ln]: Trimmed line text.
+///
+/// ## Returns
+/// `#header(n)` if a valid `V=<n>` header, `#badHeader` if malformed `V=...`, or `#notHeader`.
+local check_v_header(ln: Utf8String) -> #header(int) | #badHeader | #notHeader {
+  n = ln.byte_len;
+  if n >= 2 && (byte_or0(ln, 0) == 86 || byte_or0(ln, 0) == 118) && byte_or0(ln, 1) == 61 {
+    match parse_int_strict(ln.slice(2, n)) {
+      #invalidNum -> #badHeader,
+      v -> if v >= 0 then #header(v) else #badHeader,
+    }
+  } else { #notHeader }
+}
+
+/// Parses one edge-list line `u v [weight]` into `(u, v, w)` or `#graphError(msg)`.
+///
+/// ## Params
+/// - [ln]: Trimmed non-comment edge line.
+///
+/// ## Returns
+/// `#ok((u, v, w))` or `#graphError(msg)`.
+local parse_edge_tokens(ln: Utf8String) -> #ok((int, int, f64)) | #graphError(Utf8String) {
+  toks = split_ws_tokens(ln);
+  if toks.len < 2 || toks.len > 3 { #graphError("expected `u v [weight]`, got `" ++ ln ++ "`") } else {
+    match parse_int_strict(get_str(toks, 0, "")) {
+      #invalidNum -> #graphError("invalid source vertex in `" ++ ln ++ "`"),
+      u -> match parse_int_strict(get_str(toks, 1, "")) {
+        #invalidNum -> #graphError("invalid target vertex in `" ++ ln ++ "`"),
+        v -> if u < 0 || v < 0 { #graphError("negative vertex id in `" ++ ln ++ "`") } else if toks.len == 3 {
+          match parse_f64_strict(get_str(toks, 2, "")) {
+            #invalidNum -> #graphError("invalid weight in `" ++ ln ++ "`"),
+            w -> #ok((u, v, w)),
+          }
+        } else { #ok((u, v, 1.0)) },
+      },
+    }
+  }
+}
+
+/// Parses an edge-list text (`u v [weight]` per line, optional `V=<n>` header) into a [CsrGraph].
+///
+/// ## Params
+/// - [src]: Edge-list input text (`\n` or `;` separated, `#` comments allowed).
+/// - [directed]: `true` for directed graph, `false` for undirected graph.
+///
+/// ## Returns
+/// Built [CsrGraph] or `#graphError(msg)`.
+parse_edge_list(src: Utf8String, directed: bool) -> CsrGraph | #graphError(Utf8String) {
+  lines = clean_graph_lines(src);
+  if lines.len == 0 { #graphError("empty edge-list input") } else {
+    st = loop i {
+      initial .decl_v = -1;
+      initial .max_v = -1;
+      initial .us: [int] = [];
+      initial .vs: [int] = [];
+      initial .ws: [f64] = [];
+      initial .err = "";
+      while i < lines.len && err.byte_len == 0;
+      ln = get_str(lines, i, "");
+      match check_v_header(ln) {
+        #header(nv) -> {
+          decl_v' = nv;
+        },
+        #badHeader -> {
+          err' = "invalid `V=<n>` header";
+        },
+        #notHeader -> match parse_edge_tokens(ln) {
+          #graphError(m) -> {
+            err' = m;
+          },
+          #ok((u, v, w)) -> {
+            us' = us.push(u);
+            vs' = vs.push(v);
+            ws' = ws.push(w);
+            hi = if u > v then u else v;
+            if hi > max_v {
+              max_v' = hi;
+            };
+          },
+        },
+      };
+    };
+    if st.err.byte_len > 0 { #graphError(st.err) } else {
+      n_verts = if st.decl_v >= 0 then st.decl_v else st.max_v + 1;
+      build_csr(n_verts, directed, st.us, st.vs, st.ws)
+    }
+  }
+}
+
+/// Parses one adjacency neighbor token `v[:w]` into `(v, w)` or `#graphError(msg)`.
+///
+/// ## Params
+/// - [it]: Trimmed neighbor specification.
+///
+/// ## Returns
+/// `#ok((v, w))` or `#graphError(msg)`.
+local parse_adj_neighbor(it: Utf8String) -> #ok((int, f64)) | #graphError(Utf8String) {
+  parts = it.split(":");
+  if parts.len > 2 { #graphError("malformed neighbor `" ++ it ++ "`") } else {
+    match parse_int_strict(get_str(parts, 0, "")) {
+      #invalidNum -> #graphError("invalid neighbor id in `" ++ it ++ "`"),
+      v -> if v < 0 { #graphError("negative neighbor id in `" ++ it ++ "`") } else if parts.len == 2 {
+        match parse_f64_strict(get_str(parts, 1, "")) {
+          #invalidNum -> #graphError("invalid neighbor weight in `" ++ it ++ "`"),
+          w -> #ok((v, w)),
+        }
+      } else { #ok((v, 1.0)) },
+    }
+  }
+}
+
+/// Accumulator holding parsed edge-list / adjacency-list edges before CSR construction.
+///
+/// ## Fields
+/// - [decl_v]: Explicit `V=<n>` header value (`-1` when absent).
+/// - [max_v]: Maximum vertex ID observed across edges (`-1` when none).
+/// - [us]: Source vertex IDs.
+/// - [vs]: Target vertex IDs.
+/// - [ws]: Edge weights.
+local struct EdgeAcc { decl_v: int, max_v: int, us: [int], vs: [int], ws: [f64] }
+
+/// Parses comma-separated neighbors `v1[:w1], v2[:w2]` for source vertex [u] into [acc0].
+///
+/// ## Params
+/// - [u]: Source vertex ID.
+/// - [rhs]: Trimmed neighbor list substring.
+/// - [acc0]: Incoming [EdgeAcc].
+///
+/// ## Returns
+/// `#ok(next_acc)` or `#graphError(msg)`.
+local parse_adj_rhs(u: int, rhs: Utf8String, acc0: EdgeAcc) -> #ok(EdgeAcc) | #graphError(Utf8String) {
+  base_max = if u > acc0.max_v then u else acc0.max_v;
+  if rhs.byte_len == 0 { #ok(acc0 with { max_v = base_max }) } else {
+    items = rhs.split(",");
+    st = loop j {
+      initial .acc = acc0 with { max_v = base_max };
+      initial .err = "";
+      while j < items.len && err.byte_len == 0;
+      it = get_str(items, j, "").trim();
+      if it.byte_len > 0 {
+        match parse_adj_neighbor(it) {
+          #graphError(m) -> {
+            err' = m;
+          },
+          #ok((v, w)) -> {
+            nm = if v > acc.max_v then v else acc.max_v;
+            acc' = acc with { max_v = nm, us = acc.us.push(u), vs = acc.vs.push(v), ws = acc.ws.push(w) };
+          },
+        };
+      };
+    };
+    if st.err.byte_len > 0 then #graphError(st.err) else #ok(st.acc)
+  }
+}
+
+/// Parses an adjacency-list text (`u: v1[:w1], v2[:w2]` per line, optional `V=<n>`) into a [CsrGraph].
+///
+/// ## Params
+/// - [src]: Adjacency-list input text (`\n` or `;` separated, `#` comments allowed).
+/// - [directed]: `true` for directed graph, `false` for undirected graph.
+///
+/// ## Returns
+/// Built [CsrGraph] or `#graphError(msg)`.
+parse_adj_list(src: Utf8String, directed: bool) -> CsrGraph | #graphError(Utf8String) {
+  lines = clean_graph_lines(src);
+  if lines.len == 0 { #graphError("empty adjacency-list input") } else {
+    st = loop i {
+      initial .acc = EdgeAcc(decl_v: -1, max_v: -1, us: [], vs: [], ws: []);
+      initial .err = "";
+      while i < lines.len && err.byte_len == 0;
+      ln = get_str(lines, i, "");
+      match check_v_header(ln) {
+        #header(nv) -> {
+          acc' = acc with { decl_v = nv };
+        },
+        #badHeader -> {
+          err' = "invalid `V=<n>` header";
+        },
+        #notHeader -> {
+          colon = loop {
+            initial .k = 0;
+            while k < ln.byte_len && byte_or0(ln, k) != 58;
+            k' = k + 1;
+          }.k;
+          if colon >= ln.byte_len {
+            err' = "expected `u: nbrs` in `" ++ ln ++ "`";
+          } else {
+            match parse_int_strict(ln.slice(0, colon)) {
+              #invalidNum -> {
+                err' = "invalid vertex id in `" ++ ln ++ "`";
+              },
+              u -> if u < 0 {
+                err' = "negative vertex id in `" ++ ln ++ "`";
+              } else {
+                match parse_adj_rhs(u, ln.slice(colon + 1, ln.byte_len).trim(), acc) {
+                  #graphError(m) -> {
+                    err' = m;
+                  },
+                  #ok(next_acc) -> {
+                    acc' = next_acc;
+                  },
+                };
+              },
+            };
+          };
+        },
+      };
+    };
+    if st.err.byte_len > 0 { #graphError(st.err) } else {
+      n_verts = if st.acc.decl_v >= 0 then st.acc.decl_v else st.acc.max_v + 1;
+      build_csr(n_verts, directed, st.acc.us, st.acc.vs, st.acc.ws)
+    }
+  }
+}

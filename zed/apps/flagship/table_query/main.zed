@@ -1,0 +1,182 @@
+//! Standalone CLI entrypoint for the columnar CSV/TSV/JSON query and aggregation engine.
+//!
+//! Usage: `table_query <csv|tsv|jsonl> <input>` with optional flags `--filter`, `--group`, `--select`,
+//! `--order`, and `--out <csv|json|table>`.
+
+import format.{format_ascii_table, format_csv, format_json};
+
+import parse.{parse_delimited, parse_json_lines};
+
+import query.{table_filter, table_group_by, table_order_by, table_project};
+
+import table.{Table};
+
+import util.{get_str};
+
+/// Parsed CLI query plan options.
+///
+/// ## Fields
+/// - [fmt]: Input format (`"csv"`, `"tsv"`, or `"jsonl"`).
+/// - [data]: Raw input table payload.
+/// - [filter_expr]: Optional filter predicate string (`""` if absent).
+/// - [group_spec]: Optional `<key>:<val>` aggregation spec (`""` if absent).
+/// - [select_spec]: Optional comma-separated column projection (`""` if absent).
+/// - [order_spec]: Optional `<col>[:asc|:desc]` sort spec (`""` if absent).
+/// - [out_fmt]: Output format (`"csv"`, `"json"`, or `"table"`).
+local struct CliPlan {
+  fmt: Utf8String,
+  data: Utf8String,
+  filter_expr: Utf8String,
+  group_spec: Utf8String,
+  select_spec: Utf8String,
+  order_spec: Utf8String,
+  out_fmt: Utf8String,
+}
+
+/// Parses CLI arguments [args] into a [CliPlan], rejecting unknown or incomplete flags.
+///
+/// ## Params
+/// - [args]: Raw CLI argv array.
+///
+/// ## Returns
+/// `#ok(plan)` or `#err(msg)`.
+local parse_cli_args(args: [Utf8String]) -> #ok(CliPlan) | #err(Utf8String) = if args.len < 3 {
+  u1 = "usage: table_query <csv|tsv|jsonl> <input> [--filter ...] [--group k:v] ";
+  #err(u1 ++ "[--select ...] [--order col:asc] [--out csv|json|table]\n")
+} else {
+  fmt = get_str(args, 1, "");
+  data = get_str(args, 2, "");
+  st = loop {
+    initial i = 3;
+    initial .flt = "";
+    initial .grp = "";
+    initial .sel = "";
+    initial .ord = "";
+    initial .outf = "csv";
+    initial .err = "";
+    while i < args.len && err.byte_len == 0;
+    flag = get_str(args, i, "");
+    if i + 1 >= args.len {
+      err' = "missing value for option `" ++ flag ++ "`\n";
+    } else {
+      val = get_str(args, i + 1, "");
+      if flag == "--filter" {
+        flt' = val;
+      } else if flag == "--group" {
+        grp' = val;
+      } else if flag == "--select" {
+        sel' = val;
+      } else if flag == "--order" {
+        ord' = val;
+      } else if flag == "--out" {
+        outf' = val;
+      } else {
+        err' = "unknown option `" ++ flag ++ "`\n";
+      };
+      i' = i + 2;
+    };
+  };
+  if st.err.byte_len > 0 { #err(st.err) } else {
+    #ok(
+      CliPlan(
+        fmt:,
+        data:,
+        filter_expr: st.flt,
+        group_spec: st.grp,
+        select_spec: st.sel,
+        order_spec: st.ord,
+        out_fmt: st.outf,
+      ),
+    )
+  }
+};
+
+/// Executes all optional query stages (`filter -> group_by -> select -> order_by`) over [t0].
+///
+/// ## Params
+/// - [t0]: Parsed input table.
+/// - [p]: Parsed [CliPlan].
+///
+/// ## Returns
+/// Transformed [Table] or `#queryError(msg)`.
+local run_pipeline(t0: Table, p: CliPlan) -> Table | #queryError(Utf8String) {
+  r1 = if p.filter_expr.byte_len > 0 then table_filter(t0, p.filter_expr) else t0;
+  match r1 {
+    #queryError(m) -> #queryError(m),
+    t1 -> {
+      r2 = if p.group_spec.byte_len > 0 {
+        parts = p.group_spec.split(":");
+        if parts.len != 2 then #queryError("expected --group <key_col>:<val_col>") else table_group_by(
+          t1,
+          get_str(parts, 0, "").trim(),
+          get_str(parts, 1, "").trim(),
+        )
+      } else { t1 };
+      match r2 {
+        #queryError(m) -> #queryError(m),
+        t2 -> {
+          r3 = if p.select_spec.byte_len > 0 then table_project(t2, p.select_spec.split(",")) else t2;
+          match r3 {
+            #queryError(m) -> #queryError(m),
+            t3 -> if p.order_spec.byte_len > 0 {
+              op = p.order_spec.split(":");
+              col = get_str(op, 0, "").trim();
+              dir = if op.len >= 2 then get_str(op, 1, "asc").trim().lower() else "asc";
+              if dir != "asc" && dir != "desc" then #queryError(
+                "invalid sort direction `" ++ dir ++ "`",
+              ) else table_order_by(t3, col, dir == "desc")
+            } else { t3 },
+          }
+        },
+      }
+    },
+  }
+}
+
+/// Pure CLI command dispatcher executing parse, query pipeline, and output formatting over [args].
+///
+/// ## Params
+/// - [args]: Full `argv` array.
+///
+/// ## Returns
+/// `#ok(stdout)` on success or `#err(stderr)` on parse/query/CLI error.
+dispatch_cli(args: [Utf8String]) -> #ok(Utf8String) | #err(Utf8String) = match parse_cli_args(args) {
+  #err(m) -> #err(m),
+  #ok(p) -> {
+    parsed = if p.fmt == "csv" then parse_delimited(p.data, 44) else if p.fmt == "tsv" then parse_delimited(
+      p.data,
+      9,
+    ) else if p.fmt == "jsonl" then parse_json_lines(p.data) else #parseError(
+      "unsupported input format `" ++ p.fmt ++ "`",
+    );
+    match parsed {
+      #parseError(m) -> #err("parse error: " ++ m ++ "\n"),
+      t0 -> match run_pipeline(t0, p) {
+        #queryError(m) -> #err("query error: " ++ m ++ "\n"),
+        t_out -> if p.out_fmt == "csv" then #ok(format_csv(t_out)) else if p.out_fmt == "json" then #ok(
+          format_json(t_out),
+        ) else if p.out_fmt == "table" then #ok(format_ascii_table(t_out)) else #err(
+          "unsupported output format `" ++ p.out_fmt ++ "`\n",
+        ),
+      },
+    }
+  },
+};
+
+/// Standalone CLI entry point for the columnar CSV/TSV/JSON query and aggregation engine.
+///
+/// ## Params
+/// - [m]: Explicit `MainArgs` capability bundle (`args`, `stdout`, `stderr`).
+///
+/// ## Returns
+/// Process exit status (`0` on success, `1` on parse/query/CLI error).
+main(m: MainArgs) -> int = match dispatch_cli(m.args) {
+  #ok(out) -> {
+    m.stdout <- out;
+    0
+  },
+  #err(msg) -> {
+    m.stderr <- msg;
+    1
+  },
+};

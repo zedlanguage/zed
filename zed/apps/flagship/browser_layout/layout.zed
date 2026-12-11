@@ -1,0 +1,300 @@
+//! Core iterative block and flexbox box-model layout pass and geometry report formatter.
+//!
+//! Property slots: `0=width`, `1=height`, `2=padding`, `3=margin`, `4=display` (`0=block,1=flex,2=none`),
+//! `5=flex-direction` (`0=row,1=column`), `6=gap`.
+
+import css_cascade.{compute_styles, style_get};
+
+import css_parse.{Stylesheet};
+
+import html.{DomTree};
+
+import util.{fill_ints, get_int, get_str, max_int, set_int};
+
+/// Full computed layout state for a parsed HTML/CSS document.
+///
+/// ## Fields
+/// - [dom]: Parsed DOM arena.
+/// - [sheet]: Bucket-indexed CSS stylesheet.
+/// - [styles]: Flat stride-7 computed CSS styles (`node_id * 7 + slot`).
+/// - [xs]: Computed X coordinates in pixels.
+/// - [ys]: Computed Y coordinates in pixels.
+/// - [ws]: Computed border-box widths in pixels.
+/// - [hs]: Computed border-box heights in pixels.
+/// - [viewport_w]: Root viewport width in pixels.
+/// - [recomputed]: Number of nodes recomputed in the latest layout or reflow wave.
+/// - [early_cutoffs]: Cumulative number of narrow-waist early cutoffs triggered.
+struct LayoutState {
+  dom: DomTree,
+  sheet: Stylesheet,
+  styles: [int],
+  xs: [int],
+  ys: [int],
+  ws: [int],
+  hs: [int],
+  viewport_w: int,
+  recomputed: int,
+  early_cutoffs: int,
+}
+
+/// Computes the `(w, h)` size of node [u] from its computed style and direct visible children's sizes.
+///
+/// ## Params
+/// - [dom]: DOM tree.
+/// - [styles]: Flat stride-7 computed CSS styles.
+/// - [ws]: Current width array.
+/// - [hs]: Current height array.
+/// - [viewport_w]: Root viewport width in pixels.
+/// - [u]: Node index to measure.
+///
+/// ## Returns
+/// Pair `(w, h)` giving node [u]'s border-box dimensions.
+measure_node(dom: DomTree, styles: [int], ws: [int], hs: [int], viewport_w: int, u: int) -> (int, int) {
+  disp = style_get(styles, u, 4);
+  if disp == 2 { (0, 0) } else {
+    tag = get_str(dom.tags, u, "");
+    sw = style_get(styles, u, 0);
+    sh = style_get(styles, u, 1);
+    inset = style_get(styles, u, 2) * 2;
+    if tag == "#text" {
+      tlen = get_str(dom.texts, u, "").len;
+      (tlen * 8, if tlen > 0 then 20 else 0)
+    } else {
+      is_flex_row = disp == 1 && style_get(styles, u, 5) == 0;
+      eff_gap = if disp == 1 then style_get(styles, u, 6) else 0;
+      agg = loop {
+        initial c = get_int(dom.first_child, u, -1);
+        initial .sum_w = 0;
+        initial .max_w = 0;
+        initial .sum_h = 0;
+        initial .max_h = 0;
+        initial .vis = 0;
+        while c >= 0;
+        if style_get(styles, c, 4) != 2 {
+          cm = style_get(styles, c, 3) * 2;
+          cw = get_int(ws, c, 0) + cm;
+          ch = get_int(hs, c, 0) + cm;
+          sum_w' = sum_w + cw;
+          max_w' = max_int(max_w, cw);
+          sum_h' = sum_h + ch;
+          max_h' = max_int(max_h, ch);
+          vis' = vis + 1;
+        };
+        c' = get_int(dom.next_sibling, c, -1);
+      };
+      gaps = if agg.vis > 1 then (agg.vis - 1) * eff_gap else 0;
+      auto_w = if tag == "#root" { max_int(viewport_w, agg.max_w) } else if is_flex_row {
+        agg.sum_w + gaps + inset
+      } else { agg.max_w + inset };
+      auto_h = if is_flex_row then agg.max_h + inset else agg.sum_h + gaps + inset;
+      (if sw >= 0 then sw else auto_w, if sh >= 0 then sh else auto_h)
+    }
+  }
+}
+
+/// Positions all direct children of container [u] according to its block or flexbox style.
+///
+/// ## Params
+/// - [dom]: DOM tree.
+/// - [styles]: Flat stride-7 computed CSS styles.
+/// - [xs0]: Owned X coordinate array.
+/// - [ys0]: Owned Y coordinate array.
+/// - [ws]: Width array.
+/// - [hs]: Height array.
+/// - [u]: Container node index.
+///
+/// ## Returns
+/// Pair `(xs, ys)` with direct children positioned.
+position_children(dom: DomTree, styles: [int], xs0: [int], ys0: [int], ws: [int], hs: [int], u: int) -> (
+  [int],
+  [int],
+) {
+  disp = style_get(styles, u, 4);
+  pad = style_get(styles, u, 2);
+  ox = get_int(xs0, u, 0) + pad;
+  oy = get_int(ys0, u, 0) + pad;
+  is_flex_row = disp == 1 && style_get(styles, u, 5) == 0;
+  eff_gap = if disp == 1 then style_get(styles, u, 6) else 0;
+  st = loop {
+    initial c = get_int(dom.first_child, u, -1);
+    initial cur_x = ox;
+    initial cur_y = oy;
+    initial .xs = xs0;
+    initial .ys = ys0;
+    while c >= 0;
+    if style_get(styles, c, 4) == 2 {
+      xs' = set_int(xs, c, 0);
+      ys' = set_int(ys, c, 0);
+    } else {
+      m = style_get(styles, c, 3);
+      if is_flex_row {
+        xs' = set_int(xs, c, cur_x + m);
+        ys' = set_int(ys, c, oy + m);
+        cur_x' = cur_x + get_int(ws, c, 0) + m * 2 + eff_gap;
+      } else {
+        xs' = set_int(xs, c, ox + m);
+        ys' = set_int(ys, c, cur_y + m);
+        cur_y' = cur_y + get_int(hs, c, 0) + m * 2 + eff_gap;
+      };
+    };
+    c' = get_int(dom.next_sibling, c, -1);
+  };
+  (st.xs, st.ys)
+}
+
+/// Collects nodes in the subtree rooted at [root_u] in iterative BFS order.
+///
+/// ## Params
+/// - [dom]: DOM tree.
+/// - [styles]: Computed styles (`display: none` subtrees pruned when [only_vis] is `true`).
+/// - [root_u]: Root node index.
+/// - [only_vis]: `true` to skip `display: none` subtrees; `false` to visit all descendants.
+///
+/// ## Returns
+/// Array of node IDs in parent-before-child BFS order.
+subtree_bfs(dom: DomTree, styles: [int], root_u: int, only_vis: bool) -> [int] = if root_u < 0
+  || root_u >= dom.tags.len
+  || only_vis && style_get(styles, root_u, 4) == 2 { [] } else {
+  loop {
+    initial .q: [int] = [root_u];
+    initial head = 0;
+    while head < q.len;
+    u = get_int(q, head, 0);
+    q' = loop {
+      initial c = get_int(dom.first_child, u, -1);
+      initial .q2 = q;
+      while c >= 0;
+      if !only_vis || style_get(styles, c, 4) != 2 {
+        q2' = q2.push(c);
+      };
+      c' = get_int(dom.next_sibling, c, -1);
+    }.q2;
+    head' = head + 1;
+  }.q
+};
+
+/// Performs a full iterative `$O(N)` style cascade and box-model layout pass over [dom] and [sheet].
+///
+/// ## Params
+/// - [dom]: Parsed DOM tree.
+/// - [sheet]: Bucket-indexed CSS stylesheet.
+/// - [viewport_w]: Root viewport width in pixels.
+///
+/// ## Returns
+/// Complete [LayoutState] with `(x, y, w, h)` for every node.
+layout_full(dom: DomTree, sheet: Stylesheet, viewport_w: int) -> LayoutState {
+  styles = compute_styles(dom, sheet);
+  n = dom.tags.len;
+  order = subtree_bfs(dom, styles, 0, true);
+  m = order.len;
+  sized = loop step {
+    initial .ws = fill_ints(n, 0);
+    initial .hs = fill_ints(n, 0);
+    while step < m;
+    u = get_int(order, m - 1 - step, 0);
+    (nw, nh) = measure_node(dom, styles, ws, hs, viewport_w, u);
+    ws' = set_int(ws, u, nw);
+    hs' = set_int(hs, u, nh);
+  };
+  pos = loop step {
+    initial .xs = fill_ints(n, 0);
+    initial .ys = fill_ints(n, 0);
+    while step < m;
+    u = get_int(order, step, 0);
+    if get_int(dom.first_child, u, -1) >= 0 {
+      (nx, ny) = position_children(dom, styles, xs, ys, sized.ws, sized.hs, u);
+      xs' = nx;
+      ys' = ny;
+    };
+  };
+  LayoutState(
+    dom:,
+    sheet:,
+    styles:,
+    xs: pos.xs,
+    ys: pos.ys,
+    ws: sized.ws,
+    hs: sized.hs,
+    viewport_w:,
+    recomputed: m,
+    early_cutoffs: 0,
+  )
+}
+
+/// Returns `true` iff two [LayoutState] snapshots agree on every node's `(x, y, w, h)` and `display`.
+///
+/// ## Params
+/// - [a]: First layout snapshot.
+/// - [b]: Second layout snapshot.
+///
+/// ## Returns
+/// `true` iff every node has identical geometry and display mode.
+layout_states_equal(a: LayoutState, b: LayoutState) -> bool {
+  n = a.dom.tags.len;
+  if n != b.dom.tags.len { false } else {
+    loop i {
+      initial .ok = true;
+      while i < n && ok;
+      same = get_int(a.xs, i, 0) == get_int(b.xs, i, 0)
+        && get_int(a.ys, i, 0) == get_int(b.ys, i, 0)
+        && get_int(a.ws, i, 0) == get_int(b.ws, i, 0)
+        && get_int(a.hs, i, 0) == get_int(b.hs, i, 0)
+        && style_get(a.styles, i, 4) == style_get(b.styles, i, 4);
+      if !same {
+        ok' = false;
+      };
+    }.ok
+  }
+}
+
+/// Renders a structured line-by-line geometry report for [state].
+///
+/// ## Params
+/// - [state]: Completed layout state.
+///
+/// ## Returns
+/// Multi-line UTF-8 report listing summary metrics and each node's bounding box.
+format_layout_report(state: LayoutState) -> Utf8String {
+  n = state.dom.tags.len;
+  vis = subtree_bfs(state.dom, state.styles, 0, true).len;
+  hdr = "SUMMARY nodes="
+    ++ Utf8String(n)
+    ++ " visible="
+    ++ Utf8String(vis)
+    ++ " html_recovered="
+    ++ Utf8String(state.dom.recovered_errors)
+    ++ " css_recovered="
+    ++ Utf8String(state.sheet.recovered_errors)
+    ++ " recomputed="
+    ++ Utf8String(state.recomputed)
+    ++ " cutoffs="
+    ++ Utf8String(state.early_cutoffs)
+    ++ "\n";
+  loop i {
+    initial .out = hdr;
+    while i < n;
+    tag = get_str(state.dom.tags, i, "");
+    did = get_str(state.dom.dom_ids, i, "");
+    id_tok = if did.byte_len > 0 then did else "-";
+    d = style_get(state.styles, i, 4);
+    dname = if d == 1 then "flex" else if d == 2 then "none" else "block";
+    line = "BOX node="
+      ++ Utf8String(i)
+      ++ " tag="
+      ++ tag
+      ++ " id="
+      ++ id_tok
+      ++ " x="
+      ++ Utf8String(get_int(state.xs, i, 0))
+      ++ " y="
+      ++ Utf8String(get_int(state.ys, i, 0))
+      ++ " w="
+      ++ Utf8String(get_int(state.ws, i, 0))
+      ++ " h="
+      ++ Utf8String(get_int(state.hs, i, 0))
+      ++ " display="
+      ++ dname
+      ++ "\n";
+    out' = out ++ line;
+  }.out
+}

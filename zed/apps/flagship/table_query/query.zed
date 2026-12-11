@@ -1,0 +1,442 @@
+//! Columnar query pipeline: `filter`, `project`, `group_by` (Neumaier compensated), and `$O(n \log n)` sort.
+//!
+//! All operators are strictly iterative (`<= O(n log n)` worst-case) and preserve deterministic ordering.
+
+import table.{Table, table_cell_str, table_col_index, table_gather_rows};
+
+import util.{
+  cmp_str,
+  fill_bools,
+  fill_f64s,
+  fill_ints,
+  fill_strs,
+  get_bool,
+  get_f64,
+  get_int,
+  get_str,
+  neumaier_step,
+  parse_f64_strict,
+  parse_int_strict,
+  set_f64,
+  set_int,
+};
+
+/// Evaluates comparison operator [op] (`0:==, 1:!=, 2:<=, 3:>=, 4:<, 5:>`) on ordering sign [cmp].
+///
+/// ## Params
+/// - [op]: Operator code in `0..=5` matching `["==", "!=", "<=", ">=", "<", ">"]`.
+/// - [cmp]: Ordering sign (`-1`, `0`, or `1`).
+///
+/// ## Returns
+/// `true` iff [cmp] satisfies [op].
+local eval_op(op: int, cmp: int) -> bool = if op == 0 then cmp == 0 else if op == 1 then cmp != 0 else if op
+  == 2 then cmp <= 0 else if op == 3 then cmp >= 0 else if op == 4 then cmp < 0 else cmp > 0;
+
+/// Parses a single filter clause `<col> <op> <lit>` into `(col, op_code, lit)` or `#queryError(msg)`.
+///
+/// ## Params
+/// - [clause]: Trimmed predicate clause string.
+///
+/// ## Returns
+/// `#ok((col_name, op_code, literal))` or `#queryError(msg)`.
+local parse_filter_clause(clause: Utf8String) -> #ok((Utf8String, int, Utf8String))
+  | #queryError(Utf8String) {
+  ops = ["==", "!=", "<=", ">=", "<", ">"];
+  st = loop oi {
+    initial .found_op = -1;
+    initial .lhs = "";
+    initial .rhs = "";
+    while oi < 6 && found_op < 0;
+    parts = clause.split(get_str(ops, oi, ""));
+    if parts.len == 2 {
+      found_op' = oi;
+      lhs' = get_str(parts, 0, "").trim();
+      rhs' = get_str(parts, 1, "").trim();
+    };
+  };
+  if st.found_op < 0 || st.lhs.byte_len == 0 || st.rhs.byte_len == 0 {
+    #queryError("invalid filter clause `" ++ clause ++ "`")
+  } else { #ok((st.lhs, st.found_op, st.rhs)) }
+}
+
+/// Applies a single parsed predicate `(col, op, lit)` over active rows [keep] of [t].
+///
+/// ## Params
+/// - [t]: Source table.
+/// - [keep]: Current matching row indices.
+/// - [col]: Target column index.
+/// - [op]: Comparison operator code (`0..=5`).
+/// - [lit]: Literal operand string.
+///
+/// ## Returns
+/// Filtered row indices or `#queryError(msg)` on type mismatch.
+local apply_one_filter(t: Table, keep: [int], col: int, op: int, lit: Utf8String) -> [int]
+  | #queryError(Utf8String) {
+  ct = get_int(t.col_types, col, 2);
+  base = col * t.n_rows;
+  if ct < 2 {
+    rhs_opt = if ct == 0 {
+      match parse_int_strict(lit) {
+        #invalidNum -> #queryError("expected integer literal for int column, got `" ++ lit ++ "`"),
+        iv -> #ok(f64(iv)),
+      }
+    } else {
+      match parse_f64_strict(lit) {
+        #invalidNum -> #queryError("expected float literal for float column, got `" ++ lit ++ "`"),
+        fv -> #ok(fv),
+      }
+    };
+    match rhs_opt {
+      #queryError(m) -> #queryError(m),
+      #ok(rhs) -> loop i {
+        initial .out: [int] = [];
+        while i < keep.len;
+        r = get_int(keep, i, 0);
+        if get_bool(t.valid, base + r, false) {
+          v = get_f64(t.num_cells, base + r, 0.0);
+          c = if v < rhs then -1 else if v > rhs then 1 else 0;
+          if eval_op(op, c) {
+            out' = out.push(r);
+          };
+        };
+      }.out,
+    }
+  } else {
+    n = lit.byte_len;
+    unq = if n >= 2
+      && (lit.byte_at(0) else #outOfBounds -> 0) == 34
+      && (lit.byte_at(n - 1) else #outOfBounds -> 0) == 34 { lit.slice(1, n - 1) } else { lit };
+    loop i {
+      initial .out: [int] = [];
+      while i < keep.len;
+      r = get_int(keep, i, 0);
+      if get_bool(t.valid, base + r, false) {
+        c = cmp_str(get_str(t.str_cells, base + r, ""), unq);
+        if eval_op(op, c) {
+          out' = out.push(r);
+        };
+      };
+    }.out
+  }
+}
+
+/// Filters [t] by a `&&`-conjunction of typed predicates `<col> <op> <lit>` in `$O(R \cdot P)` time.
+///
+/// ## Params
+/// - [t]: Source table.
+/// - [expr]: Predicate expression string (e.g. `"dept == eng && score >= 80"`).
+///
+/// ## Returns
+/// Filtered [Table] or `#queryError(msg)`.
+table_filter(t: Table, expr: Utf8String) -> Table | #queryError(Utf8String) {
+  clauses = expr.split("&&");
+  init_rows = loop r {
+    initial .out: [int] = [];
+    while r < t.n_rows;
+    out' = out.push(r);
+  }.out;
+  st = loop i {
+    initial .keep = init_rows;
+    initial .err = "";
+    while i < clauses.len && err.byte_len == 0;
+    cl = get_str(clauses, i, "").trim();
+    if cl.byte_len > 0 {
+      match parse_filter_clause(cl) {
+        #queryError(m) -> {
+          err' = m;
+        },
+        #ok((col_nm, op, lit)) -> match table_col_index(t, col_nm) {
+          #notFound -> {
+            err' = "unknown filter column `" ++ col_nm ++ "`";
+          },
+          cidx -> match apply_one_filter(t, keep, cidx, op, lit) {
+            #queryError(m) -> {
+              err' = m;
+            },
+            next_keep -> {
+              keep' = next_keep;
+            },
+          },
+        },
+      };
+    };
+  };
+  if st.err.byte_len > 0 then #queryError(st.err) else table_gather_rows(t, st.keep)
+}
+
+/// Projects and reorders columns [cols] from [t] in `$O(R \cdot K)` time.
+///
+/// ## Params
+/// - [t]: Source table.
+/// - [cols]: Ordered list of column names to retain.
+///
+/// ## Returns
+/// Projected [Table] or `#queryError(msg)` if any column is missing.
+table_project(t: Table, cols: [Utf8String]) -> Table | #queryError(Utf8String) = if cols.len == 0 {
+  #queryError("projection requires at least one column")
+} else {
+  res = loop i {
+    initial .cids: [int] = [];
+    initial .names: [Utf8String] = [];
+    initial .types: [int] = [];
+    initial .err = "";
+    while i < cols.len && err.byte_len == 0;
+    nm = get_str(cols, i, "").trim();
+    match table_col_index(t, nm) {
+      #notFound -> {
+        err' = "unknown select column `" ++ nm ++ "`";
+      },
+      cidx -> {
+        cids' = cids.push(cidx);
+        names' = names.push(nm);
+        types' = types.push(get_int(t.col_types, cidx, 2));
+      },
+    };
+  };
+  if res.err.byte_len > 0 { #queryError(res.err) } else {
+    packed = loop i {
+      initial .nc: [f64] = [];
+      initial .sc: [Utf8String] = [];
+      initial .vl: [bool] = [];
+      while i < res.cids.len;
+      b = get_int(res.cids, i, 0) * t.n_rows;
+      nc' = nc.concat(t.num_cells.slice(b, b + t.n_rows));
+      sc' = sc.concat(t.str_cells.slice(b, b + t.n_rows));
+      vl' = vl.concat(t.valid.slice(b, b + t.n_rows));
+    };
+    Table(
+      col_names: res.names,
+      col_types: res.types,
+      n_rows: t.n_rows,
+      n_cols: res.cids.len,
+      num_cells: packed.nc,
+      str_cells: packed.sc,
+      valid: packed.vl,
+    )
+  }
+};
+
+/// Accumulator holding per-group Neumaier aggregates during `table_group_by`.
+///
+/// ## Fields
+/// - [gmap]: Map from group key string to dense group index.
+/// - [gkeys]: Distinct group key strings in discovery order.
+/// - [cnts]: Per-group non-null observation counts.
+/// - [sums]: Per-group primary Neumaier sums.
+/// - [comps]: Per-group Neumaier compensation terms.
+/// - [mins]: Per-group minimum values.
+/// - [maxs]: Per-group maximum values.
+local struct GroupAcc {
+  gmap: Map(Utf8String, int),
+  gkeys: [Utf8String],
+  cnts: [int],
+  sums: [f64],
+  comps: [f64],
+  mins: [f64],
+  maxs: [f64],
+}
+
+/// Folds one `(kstr, v)` observation into [acc] using `Map` indexing and Neumaier summation.
+///
+/// ## Params
+/// - [acc]: Owned group accumulator.
+/// - [kstr]: Group key string.
+/// - [v]: Numeric observation value.
+///
+/// ## Returns
+/// Updated [GroupAcc].
+local group_acc_add(acc: GroupAcc, kstr: Utf8String, v: f64) -> GroupAcc {
+  gid = acc.gmap.get(kstr) else #notFound -> -1;
+  if gid < 0 {
+    ng = acc.gkeys.len;
+    GroupAcc(
+      gmap: acc.gmap.set(kstr, ng),
+      gkeys: acc.gkeys.push(kstr),
+      cnts: acc.cnts.push(1),
+      sums: acc.sums.push(v),
+      comps: acc.comps.push(0.0),
+      mins: acc.mins.push(v),
+      maxs: acc.maxs.push(v),
+    )
+  } else {
+    (nsum, ncomp) = neumaier_step(get_f64(acc.sums, gid, 0.0), get_f64(acc.comps, gid, 0.0), v);
+    old_min = get_f64(acc.mins, gid, v);
+    old_max = get_f64(acc.maxs, gid, v);
+    GroupAcc(
+      gmap: acc.gmap,
+      gkeys: acc.gkeys,
+      cnts: set_int(acc.cnts, gid, get_int(acc.cnts, gid, 0) + 1),
+      sums: set_f64(acc.sums, gid, nsum),
+      comps: set_f64(acc.comps, gid, ncomp),
+      mins: if v < old_min then set_f64(acc.mins, gid, v) else acc.mins,
+      maxs: if v > old_max then set_f64(acc.maxs, gid, v) else acc.maxs,
+    )
+  }
+}
+
+/// Groups [t] by [key_col] using `Map` indexing and aggregates numeric [val_col] via Neumaier summation.
+///
+/// Produces `[key_col, "count", "sum", "min", "max", "mean"]` in `$O(R \log G)` time.
+///
+/// ## Params
+/// - [t]: Source table.
+/// - [key_col]: Group-by key column name.
+/// - [val_col]: Numeric value column name (`int` or `float`).
+///
+/// ## Returns
+/// Aggregated [Table] or `#queryError(msg)`.
+table_group_by(t: Table, key_col: Utf8String, val_col: Utf8String) -> Table
+  | #queryError(Utf8String) = match table_col_index(t, key_col) {
+  #notFound -> #queryError("unknown group_by key column `" ++ key_col ++ "`"),
+  kc -> match table_col_index(t, val_col) {
+    #notFound -> #queryError("unknown group_by value column `" ++ val_col ++ "`"),
+    vc -> if get_int(t.col_types, vc, 2) == 2 {
+      #queryError("group_by value column `" ++ val_col ++ "` must be numeric")
+    } else {
+      kbase = kc * t.n_rows;
+      vbase = vc * t.n_rows;
+      empty_m: Map(Utf8String, int) = Map();
+      acc0 = GroupAcc(gmap: empty_m, gkeys: [], cnts: [], sums: [], comps: [], mins: [], maxs: []);
+      acc = loop r {
+        initial .a = acc0;
+        while r < t.n_rows;
+        if get_bool(t.valid, kbase + r, false) && get_bool(t.valid, vbase + r, false) {
+          a' = group_acc_add(a, table_cell_str(t, kc, r), get_f64(t.num_cells, vbase + r, 0.0));
+        };
+      }.a;
+      g = acc.gkeys.len;
+      st = loop j {
+        initial .fc_cnt: [f64] = [];
+        initial .fc_sum: [f64] = [];
+        initial .fc_mean: [f64] = [];
+        while j < g;
+        cnt = get_int(acc.cnts, j, 1);
+        s_tot = get_f64(acc.sums, j, 0.0) + get_f64(acc.comps, j, 0.0);
+        fc_cnt' = fc_cnt.push(f64(cnt));
+        fc_sum' = fc_sum.push(s_tot);
+        fc_mean' = fc_mean.push(s_tot / f64(cnt));
+      };
+      Table(
+        col_names: [key_col, "count", "sum", "min", "max", "mean"],
+        col_types: [2, 0, 1, 1, 1, 1],
+        n_rows: g,
+        n_cols: 6,
+        num_cells: fill_f64s(g, 0.0)
+          .concat(st.fc_cnt)
+          .concat(st.fc_sum)
+          .concat(acc.mins)
+          .concat(acc.maxs)
+          .concat(st.fc_mean),
+        str_cells: acc.gkeys.concat(fill_strs(g * 5, "")),
+        valid: fill_bools(g * 6, true),
+      )
+    },
+  },
+};
+
+/// Compares rows [ra] and [rb] of [t] by column [col], returning `true` iff [ra] precedes or ties [rb].
+///
+/// ## Params
+/// - [t]: Source table.
+/// - [col]: Sort key column index.
+/// - [descending]: `true` for descending order, `false` for ascending.
+/// - [ra]: Left row index.
+/// - [rb]: Right row index.
+///
+/// ## Returns
+/// `true` iff [ra] should appear before [rb] (preserving stability on equal keys).
+local row_leq(t: Table, col: int, descending: bool, ra: int, rb: int) -> bool {
+  base = col * t.n_rows;
+  va = get_bool(t.valid, base + ra, false);
+  vb = get_bool(t.valid, base + rb, false);
+  if !va && !vb { true } else if !va { false } else if !vb { true } else {
+    cmp = if get_int(t.col_types, col, 2) < 2 {
+      a = get_f64(t.num_cells, base + ra, 0.0);
+      b = get_f64(t.num_cells, base + rb, 0.0);
+      if a < b then -1 else if a > b then 1 else 0
+    } else { cmp_str(get_str(t.str_cells, base + ra, ""), get_str(t.str_cells, base + rb, "")) };
+    if descending then cmp >= 0 else cmp <= 0
+  }
+}
+
+/// Merges two adjacent sorted runs `[lo..mid)` and `[mid..hi)` from [src] into [dst].
+///
+/// ## Params
+/// - [t]: Source table for key comparisons.
+/// - [col]: Sort key column index.
+/// - [descending]: Descending flag.
+/// - [src]: Source row-index array.
+/// - [dst]: Owned destination row-index array.
+/// - [lo]: Start of left run.
+/// - [mid]: End of left run / start of right run.
+/// - [hi]: End of right run.
+///
+/// ## Returns
+/// Updated [dst] array with merged run `[lo..hi)`.
+local merge_run(
+  t: Table,
+  col: int,
+  descending: bool,
+  src: [int],
+  dst: [int],
+  lo: int,
+  mid: int,
+  hi: int,
+) -> [int] = loop {
+  initial i = lo;
+  initial j = mid;
+  initial k = lo;
+  initial .out = dst;
+  while k < hi;
+  if i < mid && (j >= hi || row_leq(t, col, descending, get_int(src, i, 0), get_int(src, j, 0))) {
+    out' = set_int(out, k, get_int(src, i, 0));
+    i' = i + 1;
+  } else {
+    out' = set_int(out, k, get_int(src, j, 0));
+    j' = j + 1;
+  };
+  k' = k + 1;
+}.out;
+
+/// Sorts [t] deterministically by [col_name] using iterative bottom-up stable merge sort (`$O(n \log n)$`).
+///
+/// ## Params
+/// - [t]: Source table.
+/// - [col_name]: Sort key column name.
+/// - [descending]: `true` for descending order, `false` for ascending order.
+///
+/// ## Returns
+/// Sorted [Table] or `#queryError(msg)` if [col_name] does not exist.
+table_order_by(t: Table, col_name: Utf8String, descending: bool) -> Table
+  | #queryError(Utf8String) = match table_col_index(t, col_name) {
+  #notFound -> #queryError("unknown order_by column `" ++ col_name ++ "`"),
+  col -> {
+    n = t.n_rows;
+    if n <= 1 { t } else {
+      idx0 = loop i {
+        initial .a: [int] = [];
+        while i < n;
+        a' = a.push(i);
+      }.a;
+      sorted = loop {
+        initial width = 1;
+        initial .src = idx0;
+        initial .dst = fill_ints(n, 0);
+        while width < n;
+        merged = loop {
+          initial lo = 0;
+          initial .d = dst;
+          while lo < n;
+          mid = if lo + width < n then lo + width else n;
+          hi = if lo + width * 2 < n then lo + width * 2 else n;
+          d' = merge_run(t, col, descending, src, d, lo, mid, hi);
+          lo' = lo + width * 2;
+        }.d;
+        src' = merged;
+        dst' = src;
+        width' = width * 2;
+      }.src;
+      table_gather_rows(t, sorted)
+    }
+  },
+};

@@ -1,0 +1,362 @@
+//! Iterative HTML tokenizer and flat-arena DOM tree builder with malformed-tag recovery.
+//!
+//! Parses standard elements (`div`, `p`, `section`, `span`, and arbitrary ASCII tag names), attributes (`id`,
+//! `class`, `style`), self-closing and void elements, comments (`<!-- ... -->`), and text nodes in a single
+//! `$O(N)` pass with zero native recursion.
+
+import util.{byte_or0, find_byte, get_int, is_ascii_ws, scan_name_end, scan_ws, set_int};
+
+/// Flat-arena DOM tree indexed by dense non-negative node IDs (`0` is always `#root`).
+///
+/// ## Fields
+/// - [tags]: Lowercased element tag names (`"#root"`, `"div"`, `"p"`, `"section"`, `"span"`, `"#text"`).
+/// - [dom_ids]: Optional HTML `id` attribute per node (`""` when absent).
+/// - [classes]: Optional HTML `class` attribute per node (`""` when absent).
+/// - [inline_styles]: Optional HTML `style` attribute per node (`""` when absent).
+/// - [texts]: Trimmed text payload for `#text` nodes (`""` for element nodes).
+/// - [parent]: Parent node index (`-1` for `#root`).
+/// - [first_child]: First child index (`-1` when childless).
+/// - [last_child]: Last child index (`-1` when childless).
+/// - [next_sibling]: Next sibling index (`-1` when last child).
+/// - [id_index]: Map from non-empty HTML `id` attribute to its node index.
+/// - [recovered_errors]: Number of malformed-tag/quote/comment recoveries performed during parsing.
+struct DomTree {
+  tags: [Utf8String],
+  dom_ids: [Utf8String],
+  classes: [Utf8String],
+  inline_styles: [Utf8String],
+  texts: [Utf8String],
+  parent: [int],
+  first_child: [int],
+  last_child: [int],
+  next_sibling: [int],
+  id_index: Map(Utf8String, int),
+  recovered_errors: int,
+}
+
+/// Parsed attributes extracted from a single HTML opening tag.
+///
+/// ## Fields
+/// - [dom_id]: Value of `id="..."` (`""` if absent).
+/// - [cls]: Value of `class="..."` (`""` if absent).
+/// - [style]: Value of `style="..."` (`""` if absent).
+/// - [self_closing]: `true` when the tag terminated with `/>`.
+/// - [next_pos]: Byte offset immediately past the closing `>` (or EOF).
+/// - [errors]: Count of syntax recoveries performed inside the tag attribute list.
+local struct ParsedTagAttrs {
+  dom_id: Utf8String,
+  cls: Utf8String,
+  style: Utf8String,
+  self_closing: bool,
+  next_pos: int,
+  errors: int,
+}
+
+/// Returns `true` when [tag] is an HTML void element that never takes children.
+///
+/// ## Params
+/// - [tag]: Lowercased HTML tag name.
+///
+/// ## Returns
+/// `true` for void elements (`br`, `hr`, `img`, `input`, `meta`, `link`).
+local is_void_tag(tag: Utf8String) -> bool = tag == "br"
+  || tag == "hr"
+  || tag == "img"
+  || tag == "input"
+  || tag == "meta"
+  || tag == "link";
+
+/// Creates an empty [DomTree] seeded with synthetic `#root` at node index `0`.
+///
+/// ## Returns
+/// Fresh [DomTree] containing only `#root`.
+dom_new() -> DomTree {
+  empty_map: Map(Utf8String, int) = Map();
+  DomTree(
+    tags: ["#root"],
+    dom_ids: [""],
+    classes: [""],
+    inline_styles: [""],
+    texts: [""],
+    parent: [-1],
+    first_child: [-1],
+    last_child: [-1],
+    next_sibling: [-1],
+    id_index: empty_map,
+    recovered_errors: 0,
+  )
+}
+
+/// Appends one child node under [par] in `$O(1)` time using intrusive sibling links.
+///
+/// ## Params
+/// - [dom]: Owned DOM arena.
+/// - [par]: Parent node index (`>= 0`).
+/// - [tag]: Element tag name or `"#text"`.
+/// - [dom_id]: Optional HTML `id` attribute.
+/// - [cls]: Optional HTML `class` attribute.
+/// - [style]: Optional HTML inline `style` attribute.
+/// - [text]: Optional text content.
+///
+/// ## Returns
+/// Updated [DomTree] with the new node linked as the last child of [par].
+dom_push_node(
+  dom: DomTree,
+  par: int,
+  tag: Utf8String,
+  dom_id: Utf8String,
+  cls: Utf8String,
+  style: Utf8String,
+  text: Utf8String,
+) -> DomTree {
+  nid = dom.tags.len;
+  fc0 = dom.first_child.push(-1);
+  lc0 = dom.last_child.push(-1);
+  ns0 = dom.next_sibling.push(-1);
+  has_par = par >= 0 && par < nid;
+  tail = if has_par then get_int(lc0, par, -1) else -1;
+  fc1 = if has_par && tail < 0 then set_int(fc0, par, nid) else fc0;
+  lc1 = if has_par then set_int(lc0, par, nid) else lc0;
+  ns1 = if has_par && tail >= 0 then set_int(ns0, tail, nid) else ns0;
+  idx1 = if dom_id.byte_len > 0 then dom.id_index.set(dom_id, nid) else dom.id_index;
+  DomTree(
+    tags: dom.tags.push(tag),
+    dom_ids: dom.dom_ids.push(dom_id),
+    classes: dom.classes.push(cls),
+    inline_styles: dom.inline_styles.push(style),
+    texts: dom.texts.push(text),
+    parent: dom.parent.push(par),
+    first_child: fc1,
+    last_child: lc1,
+    next_sibling: ns1,
+    id_index: idx1,
+    recovered_errors: dom.recovered_errors,
+  )
+}
+
+/// Looks up a node index by its HTML `id` attribute in `$O(\log N)$` time.
+///
+/// ## Params
+/// - [dom]: Parsed DOM tree.
+/// - [dom_id]: HTML `id` attribute string.
+///
+/// ## Returns
+/// Node index or [#notFound].
+dom_find_by_id(dom: DomTree, dom_id: Utf8String) -> int | #notFound = dom.id_index.get(dom_id);
+
+/// Parses one attribute value (double-quoted, single-quoted, or unquoted) after `=`.
+///
+/// ## Params
+/// - [src]: HTML source text.
+/// - [pos]: Byte offset immediately past `=`.
+///
+/// ## Returns
+/// Tuple `(val, next_pos, err)`.
+local parse_attr_val(src: Utf8String, pos: int) -> (Utf8String, int, int) {
+  n = src.byte_len;
+  p0 = scan_ws(src, pos, true);
+  if p0 >= n { ("", n, 1) } else {
+    q = byte_or0(src, p0);
+    if q == 34 || q == 39 {
+      end_q = find_byte(src, p0 + 1, q);
+      if end_q < n then (src.slice(p0 + 1, end_q), end_q + 1, 0) else (src.slice(p0 + 1, n), n, 1)
+    } else {
+      end_u = loop {
+        initial .k = p0;
+        while k < n && !is_ascii_ws(byte_or0(src, k)) && byte_or0(src, k) != 62 && byte_or0(src, k) != 47;
+        k' = k + 1;
+      }.k;
+      (src.slice(p0, end_u), end_u, 0)
+    }
+  }
+}
+
+/// Parses the attribute list of an opening tag from byte offset [start] through its closing `>`.
+///
+/// ## Params
+/// - [src]: HTML source text.
+/// - [start]: Byte offset immediately after the element tag name.
+///
+/// ## Returns
+/// [ParsedTagAttrs] containing extracted `id`, `class`, `style`, self-closing flag, cursor, and errors.
+local parse_tag_attrs(src: Utf8String, start: int) -> ParsedTagAttrs {
+  n = src.byte_len;
+  st = loop {
+    initial .p = start;
+    initial .dom_id = "";
+    initial .cls = "";
+    initial .style = "";
+    initial .self_closing = false;
+    initial .errs = 0;
+    initial done = false;
+    while !done && p < n;
+    q = scan_ws(src, p, true);
+    if q >= n {
+      errs' = errs + 1;
+      p' = n;
+      done' = true;
+    } else {
+      b = byte_or0(src, q);
+      if b == 62 {
+        p' = q + 1;
+        done' = true;
+      } else if b == 47 {
+        if q + 1 < n && byte_or0(src, q + 1) == 62 {
+          self_closing' = true;
+          p' = q + 2;
+          done' = true;
+        } else {
+          errs' = errs + 1;
+          p' = q + 1;
+        };
+      } else {
+        ne = scan_name_end(src, q);
+        if ne == q {
+          errs' = errs + 1;
+          p' = q + 1;
+        } else {
+          attr = src.slice(q, ne).lower();
+          after_name = scan_ws(src, ne, true);
+          if after_name < n && byte_or0(src, after_name) == 61 {
+            (av, next_p, av_err) = parse_attr_val(src, after_name + 1);
+            if attr == "id" {
+              dom_id' = av;
+            } else if attr == "class" {
+              cls' = av;
+            } else if attr == "style" {
+              style' = av;
+            };
+            errs' = errs + av_err;
+            p' = next_p;
+          } else {
+            p' = after_name;
+          };
+        };
+      };
+    };
+  };
+  ParsedTagAttrs(
+    dom_id: st.dom_id,
+    cls: st.cls,
+    style: st.style,
+    self_closing: st.self_closing,
+    next_pos: st.p,
+    errors: st.errs,
+  )
+}
+
+/// Advances past an HTML comment starting at `<!--` (byte offset [pos]).
+///
+/// ## Params
+/// - [src]: HTML source text.
+/// - [pos]: Byte offset of `<` starting `<!--`.
+///
+/// ## Returns
+/// Pair `(next_pos, err)` with cursor past `-->` and `err = 1` if unclosed at EOF.
+local skip_comment(src: Utf8String, pos: int) -> (int, int) {
+  n = src.byte_len;
+  st = loop {
+    initial .k = pos + 4;
+    initial .closed = false;
+    while k + 2 < n && !closed;
+    if byte_or0(src, k) == 45 && byte_or0(src, k + 1) == 45 && byte_or0(src, k + 2) == 62 {
+      closed' = true;
+      k' = k + 3;
+    } else {
+      k' = k + 1;
+    };
+  };
+  if st.closed then (st.k, 0) else (n, 1)
+}
+
+/// Resolves a closing tag `</tag>` against the open-element [stack], recovering mismatched/unclosed tags.
+///
+/// ## Params
+/// - [dom]: DOM arena holding tag names.
+/// - [stack]: Open-element stack (`stack[0] == 0` is `#root`, never popped).
+/// - [close_tag]: Lowercased closing tag name.
+///
+/// ## Returns
+/// Pair `(next_stack, errs)` with updated stack and count of recovered unclosed/stray tags.
+local close_open_tag(dom: DomTree, stack: [int], close_tag: Utf8String) -> ([int], int) {
+  hit = loop {
+    initial idx = stack.len - 1;
+    initial .found = -1;
+    while idx > 0 && found < 0;
+    nid = get_int(stack, idx, 0);
+    if (dom.tags[nid] else #outOfBounds -> "") == close_tag {
+      found' = idx;
+    } else {
+      idx' = idx - 1;
+    };
+  }.found;
+  if hit > 0 then (stack.slice(0, hit), stack.len - 1 - hit) else (stack, 1)
+}
+
+/// Parses an HTML document string [src] into a flat-arena [DomTree] in `$O(N)` time.
+///
+/// Recovers cleanly from unclosed tags, mismatched closing tags, stray `</tag>`, unclosed comments, and
+/// unclosed attribute quotes, recording the recovery count in `recovered_errors`.
+///
+/// ## Params
+/// - [src]: Raw HTML markup string.
+///
+/// ## Returns
+/// Parsed [DomTree] rooted at node `0` (`#root`).
+parse_html(src: Utf8String) -> DomTree {
+  n = src.byte_len;
+  st = loop {
+    initial .dom = dom_new();
+    initial .stack: [int] = [0];
+    initial .errs = 0;
+    initial p = 0;
+    while p < n;
+    if byte_or0(src, p) == 60 {
+      if p + 3 < n && byte_or0(src, p + 1) == 33 && byte_or0(src, p + 2) == 45 && byte_or0(src, p + 3) == 45 {
+        (next_p, cm_err) = skip_comment(src, p);
+        errs' = errs + cm_err;
+        p' = next_p;
+      } else if p + 1 < n && byte_or0(src, p + 1) == 47 {
+        ns = scan_ws(src, p + 2, true);
+        ne = scan_name_end(src, ns);
+        gt = find_byte(src, ne, 62);
+        ctag = src.slice(ns, ne).lower();
+        if ctag.byte_len == 0 {
+          errs' = errs + 1;
+        } else {
+          (st2, cl_err) = close_open_tag(dom, stack, ctag);
+          stack' = st2;
+          errs' = errs + cl_err + (if gt >= n then 1 else 0);
+        };
+        p' = if gt < n then gt + 1 else n;
+      } else {
+        ne = scan_name_end(src, p + 1);
+        if ne == p + 1 {
+          errs' = errs + 1;
+          p' = p + 1;
+        } else {
+          tag = src.slice(p + 1, ne).lower();
+          attrs = parse_tag_attrs(src, ne);
+          par = get_int(stack, stack.len - 1, 0);
+          new_id = dom.tags.len;
+          dom' = dom_push_node(dom, par, tag, attrs.dom_id, attrs.cls, attrs.style, "");
+          if !attrs.self_closing && !is_void_tag(tag) {
+            stack' = stack.push(new_id);
+          };
+          errs' = errs + attrs.errors;
+          p' = attrs.next_pos;
+        };
+      };
+    } else {
+      te = find_byte(src, p, 60);
+      txt = src.slice(p, te).trim();
+      if txt.byte_len > 0 {
+        par = get_int(stack, stack.len - 1, 0);
+        dom' = dom_push_node(dom, par, "#text", "", "", "", txt);
+      };
+      p' = te;
+    };
+  };
+  unclosed = if st.stack.len > 1 then st.stack.len - 1 else 0;
+  st.dom with { recovered_errors = st.errs + unclosed }
+}

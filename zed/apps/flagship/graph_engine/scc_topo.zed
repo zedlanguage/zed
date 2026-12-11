@@ -1,0 +1,366 @@
+//! Iterative Tarjan Strongly Connected Components (`$O(V+E)$`) and Kahn topological sort with cycle witness.
+//!
+//! Zero native recursion: uses explicit DFS/Tarjan stacks and a binary min-heap for deterministic smallest-ID
+//! topological ordering (`$O((V + E) \log V)$`).
+
+import csr.{CsrGraph};
+
+import util.{fill_bools, fill_ints, get_bool, get_int, set_bool, set_int};
+
+/// Flat CSR-packed Tarjan SCC decomposition in reverse topological order (sink SCCs first).
+///
+/// Component `c` consists of vertices `comp_nodes[comp_offsets[c]..comp_offsets[c + 1]]`.
+///
+/// ## Fields
+/// - [comp_count]: Number of strongly connected components.
+/// - [comp_of]: Dense map from vertex ID to its SCC index.
+/// - [comp_offsets]: CSR offsets into [comp_nodes] (length `comp_count + 1`).
+/// - [comp_nodes]: Flat list of member vertex IDs packed by component.
+struct SccResult { comp_count: int, comp_of: [int], comp_offsets: [int], comp_nodes: [int] }
+
+/// Mutable iterative Tarjan traversal state.
+///
+/// ## Fields
+/// - [index]: 1-based DFS discovery index (`0` = unvisited).
+/// - [lowlink]: Lowest reachable on-stack discovery index.
+/// - [on_stack]: Tarjan stack membership flags.
+/// - [tarjan_stk]: Active Tarjan stack.
+/// - [comp_of]: Assigned component ID per vertex.
+/// - [comp_offsets]: Component start offsets into [comp_nodes].
+/// - [comp_nodes]: Packed SCC vertices.
+/// - [next_index]: Monotonic discovery counter.
+local struct TarjanSt {
+  index: [int],
+  lowlink: [int],
+  on_stack: [bool],
+  tarjan_stk: [int],
+  comp_of: [int],
+  comp_offsets: [int],
+  comp_nodes: [int],
+  next_index: int,
+}
+
+/// Pops one completed SCC rooted at [root_u] off `st.tarjan_stk`.
+///
+/// ## Params
+/// - [st]: Current Tarjan state with `lowlink[root_u] == index[root_u]`.
+/// - [root_u]: Root vertex ID of the finished SCC.
+///
+/// ## Returns
+/// Updated [TarjanSt].
+local tarjan_pop_scc(st: TarjanSt, root_u: int) -> TarjanSt {
+  cid = st.comp_offsets.len - 1;
+  popped = loop {
+    initial .stk = st.tarjan_stk;
+    initial .on = st.on_stack;
+    initial .cof = st.comp_of;
+    initial .nodes = st.comp_nodes;
+    initial done = false;
+    while !done;
+    match stk.pop() {
+      #empty -> {
+        done' = true;
+      },
+      (rest, w) -> {
+        stk' = rest;
+        on' = set_bool(on, w, false);
+        cof' = set_int(cof, w, cid);
+        nodes' = nodes.push(w);
+        if w == root_u {
+          done' = true;
+        };
+      },
+    };
+  };
+  st with {
+    on_stack = popped.on,
+    tarjan_stk = popped.stk,
+    comp_of = popped.cof,
+    comp_offsets = st.comp_offsets.push(popped.nodes.len),
+    comp_nodes = popped.nodes,
+  }
+}
+
+/// Explores one DFS tree rooted at unvisited vertex [start] using explicit iterative stacks.
+///
+/// ## Params
+/// - [g]: Directed CSR graph.
+/// - [st0]: Incoming Tarjan state.
+/// - [start]: Unvisited root vertex ID.
+///
+/// ## Returns
+/// Updated [TarjanSt] after finishing [start]'s DFS subtree.
+local tarjan_visit(g: CsrGraph, st0: TarjanSt, start: int) -> TarjanSt {
+  ni0 = st0.next_index + 1;
+  init_st = st0 with {
+    index = set_int(st0.index, start, ni0),
+    lowlink = set_int(st0.lowlink, start, ni0),
+    on_stack = set_bool(st0.on_stack, start, true),
+    tarjan_stk = st0.tarjan_stk.push(start),
+    next_index = ni0,
+  };
+  loop {
+    initial .st = init_st;
+    initial dfs_u = [start];
+    initial dfs_e = [0];
+    while dfs_u.len > 0;
+    top = dfs_u.len - 1;
+    u = get_int(dfs_u, top, 0);
+    ei = get_int(dfs_e, top, 0);
+    lo = get_int(g.offsets, u, 0);
+    hi = get_int(g.offsets, u + 1, lo);
+    if ei < hi - lo {
+      w = get_int(g.targets, lo + ei, 0);
+      dfs_e1 = set_int(dfs_e, top, ei + 1);
+      w_idx = get_int(st.index, w, 0);
+      if w_idx == 0 {
+        ni = st.next_index + 1;
+        st' = st with {
+          index = set_int(st.index, w, ni),
+          lowlink = set_int(st.lowlink, w, ni),
+          on_stack = set_bool(st.on_stack, w, true),
+          tarjan_stk = st.tarjan_stk.push(w),
+          next_index = ni,
+        };
+        dfs_u' = dfs_u.push(w);
+        dfs_e' = dfs_e1.push(0);
+      } else {
+        if get_bool(st.on_stack, w, false) {
+          lu = get_int(st.lowlink, u, 0);
+          if w_idx < lu {
+            st' = st with { lowlink = set_int(st.lowlink, u, w_idx) };
+          };
+        };
+        dfs_e' = dfs_e1;
+      };
+    } else {
+      u_rest = dfs_u.slice(0, top);
+      dfs_u' = u_rest;
+      dfs_e' = dfs_e.slice(0, top);
+      fin_low = get_int(st.lowlink, u, 0);
+      st1 = if fin_low == get_int(st.index, u, 0) then tarjan_pop_scc(st, u) else st;
+      if u_rest.len > 0 {
+        p = get_int(u_rest, u_rest.len - 1, 0);
+        if fin_low < get_int(st1.lowlink, p, 0) {
+          st' = st1 with { lowlink = set_int(st1.lowlink, p, fin_low) };
+        } else {
+          st' = st1;
+        };
+      } else {
+        st' = st1;
+      };
+    };
+  }.st
+}
+
+/// Computes strongly connected components of [g] iteratively in `$O(V + E)` time.
+///
+/// ## Params
+/// - [g]: Directed CSR graph.
+///
+/// ## Returns
+/// [SccResult] listing components in reverse topological order.
+tarjan_scc(g: CsrGraph) -> SccResult {
+  n = g.n_verts;
+  st0 = TarjanSt(
+    index: fill_ints(n, 0),
+    lowlink: fill_ints(n, 0),
+    on_stack: fill_bools(n, false),
+    tarjan_stk: [],
+    comp_of: fill_ints(n, 0),
+    comp_offsets: [0],
+    comp_nodes: [],
+    next_index: 0,
+  );
+  fin = loop u {
+    initial .st = st0;
+    while u < n;
+    if get_int(st.index, u, 0) == 0 {
+      st' = tarjan_visit(g, st, u);
+    };
+  }.st;
+  SccResult(
+    comp_count: fin.comp_offsets.len - 1,
+    comp_of: fin.comp_of,
+    comp_offsets: fin.comp_offsets,
+    comp_nodes: fin.comp_nodes,
+  )
+}
+
+/// Pushes integer [val] into binary min-heap [heap] in `$O(\log H)` time (`RC=1`).
+///
+/// ## Params
+/// - [heap]: Owned min-heap of vertex IDs.
+/// - [val]: Vertex ID to insert.
+///
+/// ## Returns
+/// Updated min-heap.
+local int_heap_push(heap: [int], val: int) -> [int] {
+  h0 = heap.push(val);
+  loop {
+    initial .h = h0;
+    initial idx = h0.len - 1;
+    while idx > 0;
+    par = (idx - 1) div 2;
+    pv = get_int(h, par, 0);
+    cv = get_int(h, idx, 0);
+    if cv < pv {
+      h' = set_int(set_int(h, idx, pv), par, cv);
+      idx' = par;
+    } else {
+      idx' = 0;
+    };
+  }.h
+}
+
+/// Pops minimum integer from non-empty binary min-heap [heap] in `$O(\log H)` time (`RC=1`).
+///
+/// ## Params
+/// - [heap]: Owned non-empty min-heap.
+///
+/// ## Returns
+/// Pair `(next_heap, min_val)`.
+local int_heap_pop(heap: [int]) -> ([int], int) {
+  root = get_int(heap, 0, 0);
+  m = heap.len;
+  if m <= 1 { ([], root) } else {
+    last = get_int(heap, m - 1, 0);
+    h0 = set_int(heap.slice(0, m - 1), 0, last);
+    n = m - 1;
+    h_fin = loop {
+      initial .h = h0;
+      initial idx = 0;
+      initial done = false;
+      while !done;
+      l = idx * 2 + 1;
+      if l >= n {
+        done' = true;
+      } else {
+        r = l + 1;
+        lv = get_int(h, l, 0);
+        sm = if r < n && get_int(h, r, lv) < lv then r else l;
+        sv = get_int(h, sm, 0);
+        cv = get_int(h, idx, 0);
+        if sv < cv {
+          h' = set_int(set_int(h, idx, sv), sm, cv);
+          idx' = sm;
+        } else {
+          done' = true;
+        };
+      };
+    }.h;
+    (h_fin, root)
+  }
+}
+
+/// Extracts an elementary directed cycle `[v0, ..., vk, v0]` from residual vertices (`indeg[u] > 0`).
+///
+/// ## Params
+/// - [g]: Cyclic CSR graph.
+/// - [indeg]: Residual in-degree table after Kahn's algorithm halts.
+///
+/// ## Returns
+/// Elementary cycle witness `[v0, ..., vk, v0]`.
+local extract_cycle_witness(g: CsrGraph, indeg: [int]) -> [int] {
+  n = g.n_verts;
+  pred = loop u {
+    initial .p = fill_ints(n, -1);
+    while u < n;
+    if get_int(indeg, u, 0) > 0 {
+      lo = get_int(g.offsets, u, 0);
+      hi = get_int(g.offsets, u + 1, lo);
+      p' = loop {
+        initial k = lo;
+        initial .acc = p;
+        while k < hi;
+        v = get_int(g.targets, k, 0);
+        if get_int(indeg, v, 0) > 0 && get_int(acc, v, -1) < 0 {
+          acc' = set_int(acc, v, u);
+        };
+        k' = k + 1;
+      }.acc;
+    };
+  }.p;
+  start_u = loop i {
+    initial .f = -1;
+    while i < n && f < 0;
+    if get_int(indeg, i, 0) > 0 {
+      f' = i;
+    };
+  }.f;
+  if start_u < 0 { [] } else {
+    walk = loop {
+      initial .cur = start_u;
+      initial .seen_at = fill_ints(n, -1);
+      initial .trail: [int] = [];
+      initial stop = false;
+      while !stop && get_int(seen_at, cur, -1) < 0;
+      seen_at' = set_int(seen_at, cur, trail.len);
+      trail' = trail.push(cur);
+      pv = get_int(pred, cur, -1);
+      if pv < 0 {
+        stop' = true;
+      } else {
+        cur' = pv;
+      };
+    };
+    rep = get_int(walk.seen_at, walk.cur, 0);
+    seg = walk.trail.slice(rep, walk.trail.len);
+    rev = loop i {
+      initial .out: [int] = [];
+      while i < seg.len;
+      out' = out.push(get_int(seg, seg.len - 1 - i, 0));
+    }.out;
+    if rev.len > 0 then rev.push(get_int(rev, 0, 0)) else rev
+  }
+}
+
+/// Computes a deterministic Kahn topological sort with min-heap tie-breaking (`$O((V + E) \log V)$`).
+///
+/// ## Params
+/// - [g]: Directed CSR graph.
+///
+/// ## Returns
+/// `#topoOk(order)` if [g] is acyclic, or `#topoCycle(witness)` containing an elementary cycle.
+kahn_topo_sort(g: CsrGraph) -> #topoOk([int]) | #topoCycle([int]) {
+  n = g.n_verts;
+  indeg0 = loop i {
+    initial .deg = fill_ints(n, 0);
+    while i < g.targets.len;
+    v = get_int(g.targets, i, 0);
+    deg' = set_int(deg, v, get_int(deg, v, 0) + 1);
+  }.deg;
+  heap0 = loop u {
+    initial .h: [int] = [];
+    while u < n;
+    if get_int(indeg0, u, 0) == 0 {
+      h' = int_heap_push(h, u);
+    };
+  }.h;
+  st = loop {
+    initial heap = heap0;
+    initial .indeg = indeg0;
+    initial .order: [int] = [];
+    while heap.len > 0;
+    (h1, u) = int_heap_pop(heap);
+    order' = order.push(u);
+    lo = get_int(g.offsets, u, 0);
+    hi = get_int(g.offsets, u + 1, lo);
+    step = loop {
+      initial k = lo;
+      initial .hh = h1;
+      initial .dd = indeg;
+      while k < hi;
+      v = get_int(g.targets, k, 0);
+      nv = get_int(dd, v, 0) - 1;
+      dd' = set_int(dd, v, nv);
+      if nv == 0 {
+        hh' = int_heap_push(hh, v);
+      };
+      k' = k + 1;
+    };
+    heap' = step.hh;
+    indeg' = step.dd;
+  };
+  if st.order.len == n then #topoOk(st.order) else #topoCycle(extract_cycle_witness(g, st.indeg))
+}

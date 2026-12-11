@@ -1,0 +1,6 @@
+// Package manifest for the standalone HTML/CSS reactive browser layout engine.
+// All parsing, cascade, and layout modules stay pure (`PortCaps = []`); only `main` receives stdio/MainArgs.
+
+version = "0.1.0";
+compiler = "0.1.0";
+grants = "main: stdio, port(MainArgs);";

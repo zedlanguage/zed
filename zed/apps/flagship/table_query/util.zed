@@ -1,0 +1,395 @@
+//! Shared `RC=1` array helpers, numeric parsers, Neumaier summation, and string utilities for `table_query`.
+//!
+//! Strictly pure (`PortCaps = []`) with bounds-checked `.set` helpers preserving `RC=1` in-place reuse.
+
+/// Reads `xs[idx]` or returns [fallback] when out of bounds.
+///
+/// ## Params
+/// - [xs]: Integer array.
+/// - [idx]: Zero-based slot index.
+/// - [fallback]: Default value on out-of-bounds read.
+///
+/// ## Returns
+/// Element value or [fallback].
+get_int(xs: [int], idx: int, fallback: int) -> int = xs[idx] else #outOfBounds -> fallback;
+
+/// Reads `xs[idx]` or returns [fallback] when out of bounds.
+///
+/// ## Params
+/// - [xs]: Float array.
+/// - [idx]: Zero-based slot index.
+/// - [fallback]: Default value on out-of-bounds read.
+///
+/// ## Returns
+/// Element value or [fallback].
+get_f64(xs: [f64], idx: int, fallback: f64) -> f64 = xs[idx] else #outOfBounds -> fallback;
+
+/// Reads `xs[idx]` or returns [fallback] when out of bounds.
+///
+/// ## Params
+/// - [xs]: String array.
+/// - [idx]: Zero-based slot index.
+/// - [fallback]: Default value on out-of-bounds read.
+///
+/// ## Returns
+/// Element value or [fallback].
+get_str(xs: [Utf8String], idx: int, fallback: Utf8String) -> Utf8String = xs[idx]
+  else #outOfBounds -> fallback;
+
+/// Reads `xs[idx]` or returns [fallback] when out of bounds.
+///
+/// ## Params
+/// - [xs]: Boolean array.
+/// - [idx]: Zero-based slot index.
+/// - [fallback]: Default value on out-of-bounds read.
+///
+/// ## Returns
+/// Element value or [fallback].
+get_bool(xs: [bool], idx: int, fallback: bool) -> bool = xs[idx] else #outOfBounds -> fallback;
+
+/// Updates `xs[idx]` in place when in bounds (`RC=1`).
+///
+/// ## Params
+/// - [xs]: Owned integer array.
+/// - [idx]: Zero-based index.
+/// - [val]: Replacement value.
+///
+/// ## Returns
+/// Updated array.
+set_int(xs: [int], idx: int, val: int) -> [int] = if idx >= 0 && idx < xs.len {
+  xs.set(idx, val) else #outOfBounds -> []
+} else { xs };
+
+/// Updates `xs[idx]` in place when in bounds (`RC=1`).
+///
+/// ## Params
+/// - [xs]: Owned float array.
+/// - [idx]: Zero-based index.
+/// - [val]: Replacement value.
+///
+/// ## Returns
+/// Updated array.
+set_f64(xs: [f64], idx: int, val: f64) -> [f64] = if idx >= 0 && idx < xs.len {
+  xs.set(idx, val) else #outOfBounds -> []
+} else { xs };
+
+/// Updates `xs[idx]` in place when in bounds (`RC=1`).
+///
+/// ## Params
+/// - [xs]: Owned string array.
+/// - [idx]: Zero-based index.
+/// - [val]: Replacement value.
+///
+/// ## Returns
+/// Updated array.
+set_str(xs: [Utf8String], idx: int, val: Utf8String) -> [Utf8String] = if idx >= 0 && idx < xs.len {
+  xs.set(idx, val) else #outOfBounds -> []
+} else { xs };
+
+/// Updates `xs[idx]` in place when in bounds (`RC=1`).
+///
+/// ## Params
+/// - [xs]: Owned boolean array.
+/// - [idx]: Zero-based index.
+/// - [val]: Replacement value.
+///
+/// ## Returns
+/// Updated array.
+set_bool(xs: [bool], idx: int, val: bool) -> [bool] = if idx >= 0 && idx < xs.len {
+  xs.set(idx, val) else #outOfBounds -> []
+} else { xs };
+
+/// Allocates an integer array of length `max(n, 0)` filled with [val].
+///
+/// ## Params
+/// - [n]: Length.
+/// - [val]: Fill value.
+///
+/// ## Returns
+/// Filled `[int]` array.
+fill_ints(n: int, val: int) -> [int] = loop i {
+  initial .out: [int] = [];
+  while i < n;
+  out' = out.push(val);
+}.out;
+
+/// Allocates a float array of length `max(n, 0)` filled with [val].
+///
+/// ## Params
+/// - [n]: Length.
+/// - [val]: Fill value.
+///
+/// ## Returns
+/// Filled `[f64]` array.
+fill_f64s(n: int, val: f64) -> [f64] = loop i {
+  initial .out: [f64] = [];
+  while i < n;
+  out' = out.push(val);
+}.out;
+
+/// Allocates a string array of length `max(n, 0)` filled with [val].
+///
+/// ## Params
+/// - [n]: Length.
+/// - [val]: Fill value.
+///
+/// ## Returns
+/// Filled `[Utf8String]` array.
+fill_strs(n: int, val: Utf8String) -> [Utf8String] = loop i {
+  initial .out: [Utf8String] = [];
+  while i < n;
+  out' = out.push(val);
+}.out;
+
+/// Allocates a boolean array of length `max(n, 0)` filled with [val].
+///
+/// ## Params
+/// - [n]: Length.
+/// - [val]: Fill value.
+///
+/// ## Returns
+/// Filled `[bool]` array.
+fill_bools(n: int, val: bool) -> [bool] = loop i {
+  initial .out: [bool] = [];
+  while i < n;
+  out' = out.push(val);
+}.out;
+
+/// Reads raw UTF-8 byte at [pos] in [s], returning `0` when out of bounds.
+///
+/// ## Params
+/// - [s]: Source string.
+/// - [pos]: Zero-based byte offset.
+///
+/// ## Returns
+/// Byte in `int[0..=255]`.
+byte_or0(s: Utf8String, pos: int) -> int[0..=255] = s.byte_at(pos) else #outOfBounds -> 0;
+
+/// Returns `true` iff [b] is ASCII whitespace (`space`, `tab`, `LF`, `CR`).
+///
+/// ## Params
+/// - [b]: Byte in `int[0..=255]`.
+///
+/// ## Returns
+/// `true` for ASCII whitespace.
+is_ws(b: int[0..=255]) -> bool = b == 32 || b == 9 || b == 10 || b == 13;
+
+/// Skips ASCII whitespace starting at [pos] in [s].
+///
+/// ## Params
+/// - [s]: Source string.
+/// - [pos]: Starting byte offset.
+///
+/// ## Returns
+/// First non-whitespace byte offset `<= s.byte_len`.
+skip_ws(s: Utf8String, pos: int) -> int {
+  n = s.byte_len;
+  loop {
+    initial .p = pos;
+    while p < n && is_ws(byte_or0(s, p));
+    p' = p + 1;
+  }.p
+}
+
+/// Compares two UTF-8 strings byte-wise lexicographically (`-1`, `0`, or `1`).
+///
+/// ## Params
+/// - [a]: First string.
+/// - [b]: Second string.
+///
+/// ## Returns
+/// `-1` if `a < b`, `0` if `a == b`, `1` if `a > b`.
+cmp_str(a: Utf8String, b: Utf8String) -> int {
+  na = a.byte_len;
+  nb = b.byte_len;
+  lim = if na < nb then na else nb;
+  diff = loop i {
+    initial .d = 0;
+    while i < lim && d == 0;
+    ba = byte_or0(a, i);
+    bb = byte_or0(b, i);
+    if ba < bb {
+      d' = -1;
+    } else if ba > bb {
+      d' = 1;
+    };
+  }.d;
+  if diff != 0 then diff else if na < nb then -1 else if na > nb then 1 else 0
+}
+
+/// Returns the absolute value of finite `f64` [x].
+///
+/// ## Params
+/// - [x]: Input floating-point value.
+///
+/// ## Returns
+/// `|x|`.
+abs_f64(x: f64) -> f64 = if x < 0.0 then 0.0 - x else x;
+
+/// Performs one Neumaier compensated summation step, preserving `$O(\varepsilon)$` accuracy.
+///
+/// ## Params
+/// - [sum]: Running primary sum.
+/// - [comp]: Running compensation term.
+/// - [x]: Next summand.
+///
+/// ## Returns
+/// Updated pair `(next_sum, next_comp)`.
+neumaier_step(sum: f64, comp: f64, x: f64) -> (f64, f64) {
+  t = sum + x;
+  c = if abs_f64(sum) >= abs_f64(x) then sum - t + x else x - t + sum;
+  (t, comp + c)
+}
+
+/// Computes `10^exp` as `f64` for non-negative [exp] using binary exponentiation (`$O(\log \text{exp})$`).
+///
+/// ## Params
+/// - [exp]: Non-negative integer exponent.
+///
+/// ## Returns
+/// `10.0^exp`.
+local pow10_f64(exp: int) -> f64 = loop {
+  initial cur = exp;
+  initial base = 10.0;
+  initial .acc = 1.0;
+  while cur > 0;
+  if cur mod 2 == 1 {
+    acc' = acc * base;
+  };
+  base' = base * base;
+  cur' = cur div 2;
+}.acc;
+
+/// Parses a strict signed base-10 integer string [raw], failing with [#invalidNum] on malformed input.
+///
+/// ## Params
+/// - [raw]: Candidate integer text.
+///
+/// ## Returns
+/// Parsed signed integer.
+///
+/// ## Fails
+/// - [#invalidNum]: When [raw] is empty or contains non-digit characters.
+parse_int_strict(raw: Utf8String) -> int | #invalidNum {
+  s = raw.trim();
+  n = s.byte_len;
+  if n == 0 { #invalidNum } else {
+    b0 = byte_or0(s, 0);
+    neg = b0 == 45;
+    start = if neg || b0 == 43 then 1 else 0;
+    if start >= n { #invalidNum } else {
+      st = loop {
+        initial p = start;
+        initial .acc = 0;
+        initial .ok = true;
+        while p < n && ok;
+        b = byte_or0(s, p);
+        if b >= 48 && b <= 57 {
+          acc' = acc * 10 + (b - 48);
+        } else {
+          ok' = false;
+        };
+        p' = p + 1;
+      };
+      if !st.ok then #invalidNum else if neg then 0 - st.acc else st.acc
+    }
+  }
+}
+
+/// Parses a strict signed finite decimal/scientific `f64` string [raw], failing with [#invalidNum].
+///
+/// ## Params
+/// - [raw]: Candidate decimal or scientific-notation float text.
+///
+/// ## Returns
+/// Parsed finite IEEE-754 `f64`.
+///
+/// ## Fails
+/// - [#invalidNum]: When [raw] is malformed or non-finite.
+parse_f64_strict(raw: Utf8String) -> f64 | #invalidNum {
+  s = raw.trim();
+  n = s.byte_len;
+  if n == 0 { #invalidNum } else {
+    epos = loop i {
+      initial .found = -1;
+      while i < n && found < 0;
+      b = byte_or0(s, i);
+      if b == 101 || b == 69 {
+        found' = i;
+      };
+    }.found;
+    mant_str = if epos >= 0 then s.slice(0, epos) else s;
+    exp_part = if epos >= 0 then parse_int_strict(s.slice(epos + 1, n)) else 0;
+    match exp_part {
+      #invalidNum -> #invalidNum,
+      ev -> {
+        mn = mant_str.byte_len;
+        if mn == 0 { #invalidNum } else {
+          b0 = byte_or0(mant_str, 0);
+          neg = b0 == 45;
+          start = if neg || b0 == 43 then 1 else 0;
+          if start >= mn { #invalidNum } else {
+            st = loop {
+              initial p = start;
+              initial .mant = 0.0;
+              initial .digs = 0;
+              initial .frac = 0;
+              initial .dot = false;
+              initial .ok = true;
+              while p < mn && ok;
+              b = byte_or0(mant_str, p);
+              if b >= 48 && b <= 57 {
+                mant' = mant * 10.0 + f64(b - 48);
+                digs' = digs + 1;
+                if dot {
+                  frac' = frac + 1;
+                };
+              } else if b == 46 && !dot {
+                dot' = true;
+              } else {
+                ok' = false;
+              };
+              p' = p + 1;
+            };
+            exp10 = ev - st.frac;
+            if !st.ok || st.digs == 0 || exp10 > 300 || exp10 < -300 { #invalidNum } else {
+              mag = if exp10 >= 0 then st.mant * pow10_f64(exp10) else st.mant / pow10_f64(0 - exp10);
+              if mag != mag || mag - mag != 0.0 { #invalidNum } else if neg { 0.0 - mag } else { mag }
+            }
+          }
+        }
+      },
+    }
+  }
+}
+
+/// Repeats single-character string [ch] exactly [n] times.
+///
+/// ## Params
+/// - [ch]: String unit to repeat.
+/// - [n]: Repetition count.
+///
+/// ## Returns
+/// Repeated string (`""` when `n <= 0`).
+repeat_str(ch: Utf8String, n: int) -> Utf8String = loop i {
+  initial .out = "";
+  while i < n;
+  out' = out ++ ch;
+}.out;
+
+/// Pads [s] with ASCII spaces to at least [width] characters (left- or right-aligned).
+///
+/// ## Params
+/// - [s]: Cell display string.
+/// - [width]: Minimum display width.
+/// - [right_align]: `true` to right-align (numbers), `false` to left-align (strings).
+///
+/// ## Returns
+/// Padded string.
+pad_cell(s: Utf8String, width: int, right_align: bool) -> Utf8String {
+  gap = width - s.len;
+  if gap <= 0 { s } else {
+    pad = repeat_str(" ", gap);
+    if right_align then pad ++ s else s ++ pad
+  }
+}

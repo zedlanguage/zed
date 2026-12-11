@@ -1,0 +1,246 @@
+//! Binary min-heap Dijkstra shortest paths and iterative path reconstruction (`O((V + E) log V)`).
+//!
+//! Rejects negative edge weights fail-closed (`#graphError`) and breaks equal-distance ties deterministically
+//! by smaller vertex ID.
+
+import csr.{CsrGraph};
+
+import util.{fill_bools, fill_f64s, fill_ints, get_bool, get_f64, get_int, set_bool, set_f64, set_int};
+
+/// Single-source shortest-path tree produced by [dijkstra_shortest_paths].
+///
+/// ## Fields
+/// - [src]: Source vertex index.
+/// - [dist]: Shortest-path distance to each vertex (`0.0` for unreachable slots; check [reachable]).
+/// - [reachable]: `true` iff vertex is reachable from [src].
+/// - [parent]: Predecessor vertex on the shortest path (`-1` for [src] and unreachable vertices).
+struct DijkstraResult { src: int, dist: [f64], reachable: [bool], parent: [int] }
+
+/// Array-backed binary min-heap of `(dist, node)` entries.
+///
+/// ## Fields
+/// - [dists]: Distance keys.
+/// - [nodes]: Vertex IDs aligned 1-to-1 with [dists].
+local struct MinHeap { dists: [f64], nodes: [int] }
+
+/// Returns `true` iff heap entry `(d1, u1)` strictly precedes `(d2, u2)`.
+///
+/// ## Params
+/// - [d1]: Left distance.
+/// - [u1]: Left vertex ID.
+/// - [d2]: Right distance.
+/// - [u2]: Right vertex ID.
+///
+/// ## Returns
+/// `true` iff `(d1, u1) < (d2, u2)` lexicographically.
+local heap_lt(d1: f64, u1: int, d2: f64, u2: int) -> bool = d1 < d2 || d1 == d2 && u1 < u2;
+
+/// Pushes `(d, u)` onto binary min-heap [h] in `$O(\log H)` time (`RC=1`).
+///
+/// ## Params
+/// - [h]: Owned min-heap.
+/// - [d]: Path distance.
+/// - [u]: Vertex ID.
+///
+/// ## Returns
+/// Updated [MinHeap].
+local heap_push(h: MinHeap, d: f64, u: int) -> MinHeap {
+  ds0 = h.dists.push(d);
+  ns0 = h.nodes.push(u);
+  st = loop {
+    initial .ds = ds0;
+    initial .ns = ns0;
+    initial idx = ds0.len - 1;
+    while idx > 0;
+    par = (idx - 1) div 2;
+    pd = get_f64(ds, par, 0.0);
+    pu = get_int(ns, par, 0);
+    cd = get_f64(ds, idx, 0.0);
+    cu = get_int(ns, idx, 0);
+    if heap_lt(cd, cu, pd, pu) {
+      ds' = set_f64(set_f64(ds, idx, pd), par, cd);
+      ns' = set_int(set_int(ns, idx, pu), par, cu);
+      idx' = par;
+    } else {
+      idx' = 0;
+    };
+  };
+  MinHeap(dists: st.ds, nodes: st.ns)
+}
+
+/// Pops the minimum `(dist, node)` pair from non-empty binary min-heap [h] in `$O(\log H)` time (`RC=1`).
+///
+/// ## Params
+/// - [h]: Owned non-empty min-heap.
+///
+/// ## Returns
+/// Tuple `(next_heap, min_dist, min_node)`.
+local heap_pop(h: MinHeap) -> (MinHeap, f64, int) {
+  top_d = get_f64(h.dists, 0, 0.0);
+  top_u = get_int(h.nodes, 0, -1);
+  m = h.dists.len;
+  if m <= 1 { (MinHeap(dists: [], nodes: []), top_d, top_u) } else {
+    last_d = get_f64(h.dists, m - 1, 0.0);
+    last_u = get_int(h.nodes, m - 1, 0);
+    ds0 = set_f64(h.dists.slice(0, m - 1), 0, last_d);
+    ns0 = set_int(h.nodes.slice(0, m - 1), 0, last_u);
+    n = m - 1;
+    st = loop {
+      initial .ds = ds0;
+      initial .ns = ns0;
+      initial idx = 0;
+      initial done = false;
+      while !done;
+      l = idx * 2 + 1;
+      if l >= n {
+        done' = true;
+      } else {
+        r = l + 1;
+        ld = get_f64(ds, l, 0.0);
+        lu = get_int(ns, l, 0);
+        sm = if r < n && heap_lt(get_f64(ds, r, 0.0), get_int(ns, r, 0), ld, lu) then r else l;
+        sd = get_f64(ds, sm, 0.0);
+        su = get_int(ns, sm, 0);
+        cd = get_f64(ds, idx, 0.0);
+        cu = get_int(ns, idx, 0);
+        if heap_lt(sd, su, cd, cu) {
+          ds' = set_f64(set_f64(ds, idx, sd), sm, cd);
+          ns' = set_int(set_int(ns, idx, su), sm, cu);
+          idx' = sm;
+        } else {
+          done' = true;
+        };
+      };
+    };
+    (MinHeap(dists: st.ds, nodes: st.ns), top_d, top_u)
+  }
+}
+
+/// Mutable state threaded through Dijkstra's main heap loop.
+///
+/// ## Fields
+/// - [heap]: Binary min-heap of `(dist, node)`.
+/// - [dist]: Best known distance per vertex.
+/// - [reach]: Reachability flag per vertex.
+/// - [settled]: Finalized flag per vertex.
+/// - [parent]: Predecessor vertex per vertex.
+local struct DijkState { heap: MinHeap, dist: [f64], reach: [bool], settled: [bool], parent: [int] }
+
+/// Relaxes all outgoing CSR edges of settled vertex [u] at distance [du].
+///
+/// ## Params
+/// - [g]: Weighted CSR graph.
+/// - [st0]: Incoming Dijkstra state.
+/// - [u]: Settled vertex ID.
+/// - [du]: Finalized shortest distance to [u].
+///
+/// ## Returns
+/// Updated [DijkState].
+local relax_neighbors(g: CsrGraph, st0: DijkState, u: int, du: f64) -> DijkState {
+  lo = get_int(g.offsets, u, 0);
+  hi = get_int(g.offsets, u + 1, lo);
+  loop {
+    initial k = lo;
+    initial .st = st0;
+    while k < hi;
+    v = get_int(g.targets, k, 0);
+    w = get_f64(g.weights, k, 0.0);
+    if !get_bool(st.settled, v, false) {
+      nd = du + w;
+      seen = get_bool(st.reach, v, false);
+      old_d = get_f64(st.dist, v, 0.0);
+      old_p = get_int(st.parent, v, -1);
+      better = !seen || nd < old_d || nd == old_d && (old_p < 0 || u < old_p);
+      if better {
+        st' = DijkState(
+          heap: heap_push(st.heap, nd, v),
+          dist: set_f64(st.dist, v, nd),
+          reach: set_bool(st.reach, v, true),
+          settled: st.settled,
+          parent: set_int(st.parent, v, u),
+        );
+      };
+    };
+    k' = k + 1;
+  }.st
+}
+
+/// Computes single-source shortest paths from [src] on non-negative weighted [CsrGraph] [g].
+///
+/// Runs in `$O((V + E) \log V)` time with zero native recursion and rejects negative edge weights.
+///
+/// ## Params
+/// - [g]: Weighted CSR graph.
+/// - [src]: Source vertex index in `0..<g.n_verts`.
+///
+/// ## Returns
+/// [DijkstraResult] or `#graphError(msg)` if [src] is out of bounds or any edge weight is negative.
+dijkstra_shortest_paths(g: CsrGraph, src: int) -> DijkstraResult | #graphError(Utf8String) {
+  n = g.n_verts;
+  if src < 0 || src >= n { #graphError("source vertex out of range") } else {
+    has_neg = loop i {
+      initial .bad = false;
+      while i < g.weights.len && !bad;
+      if get_f64(g.weights, i, 0.0) < 0.0 {
+        bad' = true;
+      };
+    }.bad;
+    if has_neg { #graphError("negative edge weight not allowed in Dijkstra") } else {
+      st0 = DijkState(
+        heap: MinHeap(dists: [0.0], nodes: [src]),
+        dist: fill_f64s(n, 0.0),
+        reach: set_bool(fill_bools(n, false), src, true),
+        settled: fill_bools(n, false),
+        parent: fill_ints(n, -1),
+      );
+      fin = loop {
+        initial .st = st0;
+        while st.heap.nodes.len > 0;
+        (h1, du, u) = heap_pop(st.heap);
+        if get_bool(st.settled, u, false) {
+          st' = st with { heap = h1 };
+        } else {
+          st1 = st with { heap = h1, settled = set_bool(st.settled, u, true) };
+          st' = relax_neighbors(g, st1, u, du);
+        };
+      }.st;
+      DijkstraResult(src:, dist: fin.dist, reachable: fin.reach, parent: fin.parent)
+    }
+  }
+}
+
+/// Reconstructs the shortest path `[src, ..., dst]` from [res] iteratively in `$O(V)` time.
+///
+/// ## Params
+/// - [res]: Completed [DijkstraResult].
+/// - [dst]: Destination vertex index.
+///
+/// ## Returns
+/// Vertex sequence `[src, ..., dst]` or [#unreachable].
+reconstruct_path(res: DijkstraResult, dst: int) -> [int] | #unreachable {
+  n = res.reachable.len;
+  if dst < 0 || dst >= n || !get_bool(res.reachable, dst, false) { #unreachable } else {
+    rev = loop step {
+      initial cur = dst;
+      initial .acc: [int] = [];
+      initial done = false;
+      while !done && step <= n;
+      acc' = acc.push(cur);
+      if cur == res.src {
+        done' = true;
+      } else {
+        p = get_int(res.parent, cur, -1);
+        if p < 0 {
+          done' = true;
+        } else {
+          cur' = p;
+        };
+      };
+    }.acc;
+    loop i {
+      initial .out: [int] = [];
+      while i < rev.len;
+      out' = out.push(get_int(rev, rev.len - 1 - i, 0));
+    }.out
+  }
+}

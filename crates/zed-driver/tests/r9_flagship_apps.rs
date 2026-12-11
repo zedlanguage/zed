@@ -1,236 +1,98 @@
-//! End-to-end verification of Ring-3 flagship applications (`R9-02c/flagship-apps`):
-//! 1. All 6 pure-Zed modules (`zed/apps/layout_engine/blake3_digest.zed`,
-//!    `zed/apps/layout_engine.zed`, `zed/apps/benchmarks/autograd.zed`,
-//!    `zed/apps/benchmarks/graph_dbsp.zed`, `zed/apps/benchmarks/codec_sim.zed`,
-//!    `zed/apps/benchmarks.zed`) plus both composed apps pass LOC (`<= 500`),
-//!    parse, idempotent `format_source`, `CheckConfig::UNIFORM_BLOCKS`, full
-//!    4-way differential parity (`zed-kernel == Pre-PE JIT == Post-PE JIT ==
-//!    stripped AOT ELF < 1 MB`, `0` compiler symbols across `defined` &
-//!    `undefined`, `0` host rpaths, `live_objects() == 0`).
-//! 2. Reactive browser layout engine verified bit-for-bit against full batch
-//!    layout and an independent pure-Rust BLAKE3 reference across multi-wave
-//!    edits (`restyle`, `no_size_cutoff`, `resize`, `insert`, `remove`).
-//! 3. Deterministic autograd engine verified across JVP, VJP, Forward-over-Reverse
-//!    HVP, analytical Hessian oracle, Hessian symmetry `u^T H v == v^T H u`,
-//!    central finite differences, and `#notDifferentiable` kink propagation.
-//! 4. Real-world benchmark ports verified against independent Rust oracles:
-//!    weighted DAG scheduler + cycle rejection, DBSP streaming join/aggregate,
-//!    LZ+RLE codec round-trip + corruption rejection, and symplectic N-body
-//!    conservation invariants.
+//! End-to-end verification of the three standalone flagship applications in
+//! `zed/apps/flagship/` (`R9-02c/flagship-apps`):
+//! 1. Hygiene, `<= 500` LOC, `<= 110` cols, idempotent 0-drift `DotAssign` canonical
+//!    formatting + AST equality, 0-warning `compile_workspace_file`, and strict `ZedDoc`.
+//! 2. 4-way CLI/stdio differential parity (`zed-kernel == Pre-PE JIT == Post-PE JIT ==
+//!    stripped AOT ELF < 1 MB`, `live_objects() == 0`, `max_check_executions <= 1`).
+//! 3. Standalone `< 1 MB` stripped native AOT ELF hygiene (`0` compiler symbols, `0` RPATHs)
+//!    and real OS subprocess execution verified against independent pure-Rust oracles plus
+//!    fail-closed malformed-input negative controls.
 
 #![forbid(unsafe_code)]
 
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BinaryHeap, HashSet};
 use std::error::Error;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use zed_check::CheckConfig;
 use zed_codegen::ffi_call::extract_elf_rpaths;
-use zed_codegen::{COMPILER_SYMBOL_DENYLIST, JitConfig, JitModule, OptLevel};
+use zed_codegen::{COMPILER_SYMBOL_DENYLIST, check_standalone_elf};
 use zed_driver::{
-    BuildConfig, CompileConfig, DiagFormat, MAX_STANDALONE_AOT_BYTES, OracleConfig, build_aot,
-    compile_source, format_source, format_word_surface, inspect_elf64, verify_differential,
+    AotOutputMode, BuildConfig, CliOracleReport, DiagFormat, DocSiteConfig,
+    MAX_STANDALONE_AOT_BYTES, OptLevel, OracleConfig, PackageConfig, PortCaps, SyntaxMode,
+    build_workspace_aot, compile_workspace_file, extract_doc_workspace, format_doc_issue,
+    inspect_elf64, link_workspace_to_source, load_workspace_from_file, render_diagnostics,
+    verify_cli_differential_with_mode, verify_doc_workspace,
 };
 use zed_intern::Interner;
-use zed_rt::{DEFAULT_STACK_LIMIT, ObjTag, OwnedWord, RtContext, RtHeap, WordRef};
 use zed_span::FileId;
-use zed_syntax::parse_module;
+use zed_syntax::{
+    CANON_LINE_WIDTH, check_modules_structurally_equal_with_mode,
+    format_source_canonical_with_mode, parse_module_with_mode,
+};
 
 type TestRes = Result<(), Box<dyn Error>>;
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+const FLAGSHIP_APPS: [&str; 3] = ["browser_layout", "table_query", "graph_engine"];
 
 struct TempDirGuard(PathBuf);
-
 impl TempDirGuard {
     fn new(tag: &str) -> Result<Self, Box<dyn Error>> {
-        let dir = std::env::temp_dir().join(format!(
-            "zed_r9_flagship_{tag}_{}_{}",
-            std::process::id(),
-            TMP_SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("zed_r9_flag_{tag}_{}_{seq}", std::process::id()));
         fs::create_dir_all(&dir)?;
         Ok(Self(fs::canonicalize(&dir)?))
     }
 }
-
 impl Drop for TempDirGuard {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
 }
 
-fn repo_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+fn app_dir(app: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../zed/apps/flagship")
+        .join(app)
 }
 
-fn read_zed(rel: &str) -> Result<String, Box<dyn Error>> {
-    Ok(fs::read_to_string(repo_root().join(rel))?)
-}
-
-fn strip_main(src: &str) -> String {
-    src.lines()
-        .filter(|l| !l.trim_start().starts_with("main()"))
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-struct CompiledApp {
-    jit: JitModule,
-    interner: Interner,
-}
-
-impl CompiledApp {
-    fn compile(name: &str, src: &str) -> Result<Self, Box<dyn Error>> {
-        let unit = compile_source(name, src, CompileConfig::default())?;
-        assert!(
-            !unit.has_errors(),
-            "compile errors in `{name}`:\n{}",
-            unit.render_diagnostics(DiagFormat::Plain)
-        );
-        let elab = unit.elaborated().ok_or("missing elaborated unit")?;
-        let cfg = JitConfig {
-            atoms: unit.atoms,
-            opt_level: OptLevel::Speed,
-            ..JitConfig::default()
-        };
-        let jit = JitModule::compile(&elab.module, &elab.rc_plan, cfg)?;
-        Ok(Self {
-            jit,
-            interner: unit.interner,
-        })
-    }
-
-    fn call(
-        &self,
-        ctx: &mut RtContext,
-        fn_name: &str,
-        args: &[&OwnedWord],
-    ) -> Result<OwnedWord, Box<dyn Error>> {
-        let sym = self
-            .interner
-            .get(fn_name)
-            .ok_or_else(|| format!("unknown fn `{fn_name}`"))?;
-        Ok(self.jit.call_by_name_owned(sym, ctx, args)?)
+fn dot_pkg_cfg() -> PackageConfig {
+    PackageConfig {
+        syntax_mode: SyntaxMode::DotAssign,
+        ..PackageConfig::default()
     }
 }
 
-fn release_all(ctx: &mut RtContext, words: Vec<OwnedWord>) -> TestRes {
-    for w in words {
-        ctx.heap.release(w)?;
-    }
-    Ok(())
-}
-
-fn alloc_i64_vec(ctx: &mut RtContext, vals: &[i64]) -> Result<OwnedWord, Box<dyn Error>> {
-    let elems: Vec<OwnedWord> = vals.iter().map(|&v| OwnedWord::int(v)).collect();
-    let refs: Vec<&OwnedWord> = elems.iter().collect();
-    let arr = ctx.heap.alloc_array_owned(&refs)?;
-    release_all(ctx, elems)?;
-    Ok(arr)
-}
-
-fn alloc_f64_vec(ctx: &mut RtContext, vals: &[f64]) -> Result<OwnedWord, Box<dyn Error>> {
-    let elems: Vec<OwnedWord> = vals.iter().map(|&v| OwnedWord::f64(v)).collect();
-    let refs: Vec<&OwnedWord> = elems.iter().collect();
-    let arr = ctx.heap.alloc_array_owned(&refs)?;
-    release_all(ctx, elems)?;
-    Ok(arr)
-}
-
-fn take_i64(ctx: &mut RtContext, w: OwnedWord) -> Result<i64, Box<dyn Error>> {
-    let v = w.as_ref(&ctx.heap)?.as_int().ok_or("expected int")?;
-    ctx.heap.release(w)?;
-    Ok(v)
-}
-
-fn inspect_list<'a>(
-    heap: &'a RtHeap,
-    wref: WordRef<'a>,
-) -> Result<Vec<WordRef<'a>>, Box<dyn Error>> {
-    match heap.inspect_obj_tag(wref)? {
-        ObjTag::Array => Ok(heap.inspect_array_items(wref)?),
-        ObjTag::PVecRoot => Ok(heap.inspect_pvec_items(wref)?),
-        ObjTag::PamSeq => Ok(heap.inspect_pam_seq_items(wref)?),
-        other => Err(format!("expected list, got {other:?}").into()),
-    }
-}
-
-fn take_i64_vec(ctx: &mut RtContext, w: OwnedWord) -> Result<Vec<i64>, Box<dyn Error>> {
-    let items = inspect_list(&ctx.heap, w.as_ref(&ctx.heap)?)?;
-    let mut out = Vec::with_capacity(items.len());
-    for item in items {
-        out.push(item.as_int().ok_or("list element not int")?);
-    }
-    ctx.heap.release(w)?;
-    Ok(out)
-}
-
-fn take_f64_vec(ctx: &mut RtContext, w: OwnedWord) -> Result<Vec<f64>, Box<dyn Error>> {
-    let items = inspect_list(&ctx.heap, w.as_ref(&ctx.heap)?)?;
-    let mut out = Vec::with_capacity(items.len());
-    for item in items {
-        out.push(item.as_f64().ok_or("list element not f64")?);
-    }
-    ctx.heap.release(w)?;
-    Ok(out)
-}
-
-fn take_surface(
-    ctx: &mut RtContext,
-    w: OwnedWord,
-    interner: &Interner,
-) -> Result<String, Box<dyn Error>> {
-    let s = format_word_surface(ctx, w.as_ref(&ctx.heap)?, interner);
-    ctx.heap.release(w)?;
-    Ok(s)
-}
-
-fn verify_module_four_way_and_elf(
-    tag: &str,
-    src: &str,
-    want_canon: &str,
-) -> Result<u64, Box<dyn Error>> {
-    let mut interner = Interner::new();
-    let parsed = parse_module(FileId(0), src, &mut interner);
+fn load_linked_source(app: &str) -> Result<String, Box<dyn Error>> {
+    let ws = load_workspace_from_file(&app_dir(app).join("main.zed"), &dot_pkg_cfg())?;
     assert!(
-        parsed.errors.is_empty(),
-        "[{tag}] parse errors: {:?}",
-        parsed.errors
+        !ws.has_errors(),
+        "[{app}] {}",
+        render_diagnostics(ws.diagnostics.as_slice(), &ws.sources, DiagFormat::Plain)
     );
-    let f1 = format_source(&format!("{tag}.zed"), src)?;
-    let f2 = format_source(&format!("{tag}.zed"), &f1.formatted)?;
-    assert_eq!(
-        f1.formatted, f2.formatted,
-        "[{tag}] formatter not idempotent"
-    );
+    Ok(link_workspace_to_source(&ws))
+}
 
-    let report = verify_differential(tag, src, &OracleConfig::default())?;
-    assert!(report.max_check_executions <= 1, "[{tag}] duplicate checks");
-    assert!(
-        report.aot_size_bytes < MAX_STANDALONE_AOT_BYTES,
-        "[{tag}] ELF >= 1 MB"
-    );
-    assert_eq!(
-        report.kernel_canonical, want_canon,
-        "[{tag}] kernel mismatch"
-    );
-    assert_eq!(
-        report.jit_pre_pe_canonical, want_canon,
-        "[{tag}] pre-PE mismatch"
-    );
-    assert_eq!(
-        report.jit_post_pe_canonical, want_canon,
-        "[{tag}] post-PE mismatch"
-    );
-    assert_eq!(report.aot_canonical, want_canon, "[{tag}] AOT mismatch");
-
-    let unit = compile_source(&format!("{tag}.zed"), src, CompileConfig::default())?;
-    assert!(!unit.has_errors());
-    let tmp = TempDirGuard::new(tag)?;
-    let built = build_aot(&unit, &BuildConfig::new(tmp.0.join(tag)))?;
+fn build_and_audit_elf(app: &str, out_dir: &Path) -> Result<(PathBuf, u64), Box<dyn Error>> {
+    let exe = out_dir.join(app);
+    let mut bcfg = BuildConfig::new(exe.clone());
+    bcfg.strip = true;
+    bcfg.emit_dwarf = false;
+    bcfg.opt_level = OptLevel::Speed;
+    bcfg.port_caps = PortCaps {
+        stdout: true,
+        stderr: true,
+        ..PortCaps::default()
+    };
+    bcfg.output_mode = AotOutputMode::PrintResult;
+    let built = build_workspace_aot(&app_dir(app).join("main.zed"), dot_pkg_cfg(), &bcfg)?;
     let elf_bytes = fs::read(&built.binary.path)?;
-    zed_codegen::check_standalone_elf(
+    assert!(built.binary.size_bytes < MAX_STANDALONE_AOT_BYTES);
+    check_standalone_elf(
         &elf_bytes,
         COMPILER_SYMBOL_DENYLIST,
         Some(MAX_STANDALONE_AOT_BYTES),
@@ -243,682 +105,883 @@ fn verify_module_four_way_and_elf(
         .chain(info.undefined.iter().map(String::as_str))
     {
         for deny in COMPILER_SYMBOL_DENYLIST {
-            assert!(
-                !sym.contains(deny),
-                "[{tag}] compiler symbol `{sym}` leaked into ELF"
-            );
+            assert!(!sym.contains(deny), "[{app}] compiler sym `{sym}` leaked");
         }
     }
-    assert!(
-        extract_elf_rpaths(&elf_bytes)?.is_empty(),
-        "[{tag}] host rpath leaked into ELF"
-    );
-    Ok(report.aot_size_bytes)
+    assert!(extract_elf_rpaths(&elf_bytes)?.is_empty());
+    Ok((exe, built.binary.size_bytes))
 }
 
-// Independent pure-Rust reference BLAKE3-256 implementation for cross-checking display-list digests.
-fn rust_ref_blake3(msg: &[u8]) -> [u8; 32] {
-    const IV: [u32; 8] = [
-        0x6A09_E667,
-        0xBB67_AE85,
-        0x3C6E_F372,
-        0xA54F_F53A,
-        0x510E_527F,
-        0x9B05_688C,
-        0x1F83_D9AB,
-        0x5BE0_CD19,
-    ];
-    const PERM: [usize; 16] = [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8];
+fn run_ok(exe: &Path, args: &[&str], label: &str) -> Result<String, Box<dyn Error>> {
+    let out = Command::new(exe).args(args).output()?;
+    let stderr = String::from_utf8(out.stderr)?;
+    assert_eq!(out.status.code(), Some(0), "[{label}] stderr={stderr}");
+    assert!(stderr.is_empty(), "[{label}] unexpected stderr: {stderr}");
+    Ok(String::from_utf8(out.stdout)?)
+}
 
-    fn g(st: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize, mx: u32, my: u32) {
-        st[a] = st[a].wrapping_add(st[b]).wrapping_add(mx);
-        st[d] = (st[d] ^ st[a]).rotate_right(16);
-        st[c] = st[c].wrapping_add(st[d]);
-        st[b] = (st[b] ^ st[c]).rotate_right(12);
-        st[a] = st[a].wrapping_add(st[b]).wrapping_add(my);
-        st[d] = (st[d] ^ st[a]).rotate_right(8);
-        st[c] = st[c].wrapping_add(st[d]);
-        st[b] = (st[b] ^ st[c]).rotate_right(7);
-    }
-    fn compress(cv: &[u32; 8], m: &[u32; 16], ctr: u64, blen: u32, flags: u32) -> [u32; 8] {
-        let mut st = [
-            cv[0],
-            cv[1],
-            cv[2],
-            cv[3],
-            cv[4],
-            cv[5],
-            cv[6],
-            cv[7],
-            IV[0],
-            IV[1],
-            IV[2],
-            IV[3],
-            ctr as u32,
-            (ctr >> 32) as u32,
-            blen,
-            flags,
-        ];
-        let mut mw = *m;
-        for r in 0..7 {
-            g(&mut st, 0, 4, 8, 12, mw[0], mw[1]);
-            g(&mut st, 1, 5, 9, 13, mw[2], mw[3]);
-            g(&mut st, 2, 6, 10, 14, mw[4], mw[5]);
-            g(&mut st, 3, 7, 11, 15, mw[6], mw[7]);
-            g(&mut st, 0, 5, 10, 15, mw[8], mw[9]);
-            g(&mut st, 1, 6, 11, 12, mw[10], mw[11]);
-            g(&mut st, 2, 7, 8, 13, mw[12], mw[13]);
-            g(&mut st, 3, 4, 9, 14, mw[14], mw[15]);
-            if r < 6 {
-                let mut nxt = [0u32; 16];
-                for i in 0..16 {
-                    nxt[i] = mw[PERM[i]];
-                }
-                mw = nxt;
-            }
-        }
-        let mut out = [0u32; 8];
-        for i in 0..8 {
-            out[i] = st[i] ^ st[i + 8];
-        }
-        out
-    }
-    fn hash_chunk(chunk: &[u8], ctr: u64, is_root: bool) -> [u32; 8] {
-        let n_blocks = if chunk.is_empty() {
-            1
-        } else {
-            chunk.len().div_ceil(64)
-        };
-        let mut cv = IV;
-        for b in 0..n_blocks {
-            let mut blk = [0u8; 64];
-            let slice = &chunk[b * 64..(b * 64 + 64).min(chunk.len())];
-            blk[..slice.len()].copy_from_slice(slice);
-            let mut words = [0u32; 16];
-            for w in 0..16 {
-                words[w] = u32::from_le_bytes([
-                    blk[w * 4],
-                    blk[w * 4 + 1],
-                    blk[w * 4 + 2],
-                    blk[w * 4 + 3],
-                ]);
-            }
-            let mut f = 0u32;
-            if b == 0 {
-                f |= 1;
-            }
-            if b + 1 == n_blocks {
-                f |= 2;
-            }
-            if is_root && b + 1 == n_blocks {
-                f |= 8;
-            }
-            cv = compress(&cv, &words, ctr, slice.len() as u32, f);
-        }
-        cv
-    }
-    fn parent_cv(l: &[u32; 8], r: &[u32; 8], flags: u32) -> [u32; 8] {
-        let mut m = [0u32; 16];
-        m[..8].copy_from_slice(l);
-        m[8..].copy_from_slice(r);
-        compress(&IV, &m, 0, 64, flags)
-    }
+fn run_err(exe: &Path, args: &[&str], want_sub: &str) -> TestRes {
+    let out = Command::new(exe).args(args).output()?;
+    let (stdout, stderr) = (
+        String::from_utf8(out.stdout)?,
+        String::from_utf8(out.stderr)?,
+    );
+    assert_eq!(out.status.code(), Some(1), "stdout={stdout}");
+    assert!(stdout.is_empty(), "non-empty stdout: {stdout}");
+    assert!(
+        stderr.contains(want_sub),
+        "want `{want_sub}`, got: {stderr}"
+    );
+    Ok(())
+}
 
-    let root_words = if msg.len() <= 1024 {
-        hash_chunk(msg, 0, true)
+fn check_4way(
+    tag: &str,
+    src: &str,
+    args: &[&str],
+    want_exit: i32,
+) -> Result<CliOracleReport, Box<dyn Error>> {
+    let rep = verify_cli_differential_with_mode(
+        tag,
+        src,
+        args,
+        &OracleConfig::default(),
+        SyntaxMode::DotAssign,
+    )?;
+    assert_eq!(rep.exit_code, want_exit, "[{tag}] exit_code");
+    assert!(rep.aot_size_bytes < MAX_STANDALONE_AOT_BYTES && rep.max_check_executions <= 1);
+    if want_exit == 0 {
+        assert!(rep.aot_stderr.is_empty(), "[{tag}] unexpected stderr");
     } else {
-        let chunks: Vec<&[u8]> = msg.chunks(1024).collect();
-        let mut stack: Vec<[u32; 8]> = Vec::new();
-        let mut last = IV;
-        for (c, ch) in chunks.iter().enumerate() {
-            let mut cv = hash_chunk(ch, c as u64, false);
-            if c + 1 == chunks.len() {
-                last = cv;
+        assert!(rep.aot_stdout.is_empty(), "[{tag}] unexpected stdout");
+    }
+    Ok(rep)
+}
+
+// ============================================================================
+// Independent pure-Rust reference oracles
+// ============================================================================
+
+struct BoxSpec {
+    tag: &'static str,
+    id: &'static str,
+    text: &'static str,
+    st: [i64; 7],
+    kids: Vec<BoxSpec>,
+}
+
+fn el(tag: &'static str, id: &'static str, st: [i64; 7], kids: Vec<BoxSpec>) -> BoxSpec {
+    BoxSpec {
+        tag,
+        id,
+        text: "",
+        st,
+        kids,
+    }
+}
+
+fn txt(text: &'static str) -> BoxSpec {
+    BoxSpec {
+        tag: "#text",
+        id: "",
+        text,
+        st: [-1, -1, 0, 0, 0, 0, 0],
+        kids: Vec::new(),
+    }
+}
+
+fn rust_layout_oracle(roots: &[BoxSpec], vp_w: i64) -> (Vec<String>, usize, usize) {
+    let mut tags = vec!["#root"];
+    let mut ids = vec!["-"];
+    let mut txts = vec![""];
+    let mut sts = vec![[-1, -1, 0, 0, 0, 0, 0]];
+    let mut kids: Vec<Vec<usize>> = vec![Vec::new()];
+    let mut stk: Vec<(usize, &BoxSpec)> = roots.iter().rev().map(|s| (0, s)).collect();
+    while let Some((par, s)) = stk.pop() {
+        let idx = tags.len();
+        tags.push(s.tag);
+        ids.push(if s.id.is_empty() { "-" } else { s.id });
+        txts.push(s.text);
+        sts.push(s.st);
+        kids.push(Vec::new());
+        kids[par].push(idx);
+        stk.extend(s.kids.iter().rev().map(|c| (idx, c)));
+    }
+    let (n, mut order, mut hd) = (tags.len(), vec![0usize], 0);
+    while hd < order.len() {
+        let u = order[hd];
+        hd += 1;
+        order.extend(kids[u].iter().copied().filter(|&c| sts[c][4] != 2));
+    }
+    let (mut xs, mut ys, mut ws, mut hs) =
+        (vec![0i64; n], vec![0i64; n], vec![0i64; n], vec![0i64; n]);
+    for &u in order.iter().rev() {
+        let st = sts[u];
+        if tags[u] == "#text" {
+            let l = txts[u].chars().count() as i64;
+            (ws[u], hs[u]) = (l * 8, if l > 0 { 20 } else { 0 });
+            continue;
+        }
+        let (ins, row, gap) = (
+            st[2] * 2,
+            st[4] == 1 && st[5] == 0,
+            if st[4] == 1 { st[6] } else { 0 },
+        );
+        let (mut sw, mut mw, mut sh, mut mh, mut vis) = (0, 0, 0, 0, 0);
+        for &c in kids[u].iter().filter(|&&c| sts[c][4] != 2) {
+            let (cw, ch) = (ws[c] + sts[c][3] * 2, hs[c] + sts[c][3] * 2);
+            (sw, mw, sh, mh, vis) = (sw + cw, mw.max(cw), sh + ch, mh.max(ch), vis + 1);
+        }
+        let gaps = if vis > 1 { (vis - 1) * gap } else { 0 };
+        let aw = if tags[u] == "#root" {
+            vp_w.max(mw)
+        } else if row {
+            sw + gaps + ins
+        } else {
+            mw + ins
+        };
+        let ah = if row { mh + ins } else { sh + gaps + ins };
+        (ws[u], hs[u]) = (
+            if st[0] >= 0 { st[0] } else { aw },
+            if st[1] >= 0 { st[1] } else { ah },
+        );
+    }
+    for &u in &order {
+        let st = sts[u];
+        let (ox, oy, row, gap) = (
+            xs[u] + st[2],
+            ys[u] + st[2],
+            st[4] == 1 && st[5] == 0,
+            if st[4] == 1 { st[6] } else { 0 },
+        );
+        let (mut cx, mut cy) = (ox, oy);
+        for &c in kids[u].iter().filter(|&&c| sts[c][4] != 2) {
+            let m = sts[c][3];
+            if row {
+                (xs[c], ys[c], cx) = (cx + m, oy + m, cx + ws[c] + m * 2 + gap);
             } else {
-                let mut rem = c + 1;
-                while rem & 1 == 0 {
-                    if let Some(left) = stack.pop() {
-                        cv = parent_cv(&left, &cv, 4);
-                    }
-                    rem >>= 1;
-                }
-                stack.push(cv);
+                (xs[c], ys[c], cy) = (ox + m, cy + m, cy + hs[c] + m * 2 + gap);
             }
         }
-        let mut cur = last;
-        while let Some(left) = stack.pop() {
-            let flags = if stack.is_empty() { 12 } else { 4 };
-            cur = parent_cv(&left, &cur, flags);
+    }
+    let lines = (0..n)
+        .map(|i| {
+            let d = match sts[i][4] {
+                1 => "flex",
+                2 => "none",
+                _ => "block",
+            };
+            format!(
+                "BOX node={i} tag={} id={} x={} y={} w={} h={} display={d}",
+                tags[i], ids[i], xs[i], ys[i], ws[i], hs[i]
+            )
+        })
+        .collect();
+    (lines, n, order.len())
+}
+
+fn rust_neumaier_sum(vals: &[f64]) -> f64 {
+    let (mut sum, mut comp) = (0.0_f64, 0.0_f64);
+    for &x in vals {
+        let t = sum + x;
+        comp += if sum.abs() >= x.abs() {
+            (sum - t) + x
+        } else {
+            (x - t) + sum
+        };
+        sum = t;
+    }
+    sum + comp
+}
+
+fn rust_group_by_oracle(rows: &[(&str, f64)]) -> BTreeMap<String, (usize, f64, f64, f64, f64)> {
+    let mut groups: BTreeMap<String, Vec<f64>> = BTreeMap::new();
+    for &(k, v) in rows {
+        groups.entry(k.to_owned()).or_default().push(v);
+    }
+    groups
+        .into_iter()
+        .map(|(k, vs)| {
+            let sum = rust_neumaier_sum(&vs);
+            let min = vs.iter().copied().fold(f64::INFINITY, f64::min);
+            let max = vs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            (k, (vs.len(), sum, min, max, sum / (vs.len() as f64)))
+        })
+        .collect()
+}
+
+fn rust_dijkstra_oracle(n: usize, edges: &[(usize, usize, f64)], src: usize) -> Vec<Option<f64>> {
+    let mut adj = vec![Vec::new(); n];
+    for &(u, v, w) in edges {
+        adj[u].push((v, w));
+    }
+    let (mut dist, mut par, mut heap) = (vec![None; n], vec![None; n], BinaryHeap::new());
+    dist[src] = Some(0.0);
+    heap.push((Reverse(0.0_f64.to_bits()), Reverse(src)));
+    while let Some((Reverse(db), Reverse(u))) = heap.pop() {
+        let d = f64::from_bits(db);
+        if dist[u].is_some_and(|best| d > best) {
+            continue;
         }
-        cur
-    };
-    let mut out = [0u8; 32];
-    for (i, w) in root_words.iter().enumerate() {
-        out[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        for &(v, w) in &adj[u] {
+            let nd = d + w;
+            if dist[v].is_none_or(|old| nd < old || (nd == old && par[v].is_some_and(|p| u < p))) {
+                (dist[v], par[v]) = (Some(nd), Some(u));
+                heap.push((Reverse(nd.to_bits()), Reverse(v)));
+            }
+        }
     }
-    out
+    dist
 }
 
-#[test]
-fn r9_flagship_all_modules_parse_format_check_and_four_way_parity() -> TestRes {
-    assert_eq!(CheckConfig::default(), CheckConfig::UNIFORM_BLOCKS);
-    let modules = [
-        (
-            "r9_b3_digest",
-            "zed/apps/layout_engine/blake3_digest.zed",
-            "int:1",
-        ),
-        ("r9_layout_engine", "zed/apps/layout_engine.zed", "int:1108"),
-        ("r9_autograd", "zed/apps/benchmarks/autograd.zed", "int:112"),
-        (
-            "r9_graph_dbsp",
-            "zed/apps/benchmarks/graph_dbsp.zed",
-            "int:11",
-        ),
-        (
-            "r9_codec_sim",
-            "zed/apps/benchmarks/codec_sim.zed",
-            "int:11",
-        ),
-        ("r9_benchmarks_facade", "zed/apps/benchmarks.zed", "int:151"),
-    ];
-    for (tag, rel, want) in modules {
-        let src = read_zed(rel)?;
-        let loc = src.lines().count();
-        assert!(loc <= 500, "{rel} exceeds 500 LOC ({loc})");
-        let sz = verify_module_four_way_and_elf(tag, &src, want)?;
-        println!("FLAGSHIP_PARITY_OK:{tag}:{loc} LOC:{sz} B:{want}");
+fn rust_tarjan_scc_oracle(n: usize, edges: &[(usize, usize, f64)]) -> Vec<Vec<usize>> {
+    let mut adj = vec![Vec::new(); n];
+    for &(u, v, _) in edges {
+        adj[u].push(v);
     }
-
-    // Composed reactive layout + BLAKE3 display-list digest 4-way parity.
-    let composed_layout = format!(
-        "{}\n\n{}\n\n{}\n",
-        strip_main(&read_zed("zed/apps/layout_engine/blake3_digest.zed")?),
-        strip_main(&read_zed("zed/apps/layout_engine.zed")?),
-        r#"
-main() -> int {
-    local vp = lay_init_viewport(1280, 720, 8, 20, 2, 16);
-    local s0 = lay_full_batch(lay_build_dom(4), vp);
-    local s1 = lay_apply_edit(s0, 0, 2, 88, -1, 0);
-    local s2 = lay_apply_edit(s1, 2, 3, 24, 180, 36);
-    local b2 = lay_full_batch(s2.dom, vp);
-    local d_inc = b3_display_list_digest(s2.dom.alive, s2.xs, s2.ys, s2.ws, s2.hs, s2.dom.color_tag);
-    local d_bat = b3_display_list_digest(b2.dom.alive, b2.xs, b2.ys, b2.ws, b2.hs, b2.dom.color_tag);
-    local same = loop i {
-        initial ok = 1;
-        while i < 32 && ok == 1;
-        local a = d_inc[i] else #outOfBounds -> -1;
-        local b = d_bat[i] else #outOfBounds -> -2;
-        ok' = if a == b { 1 } else { 0 };
-    };
-    lay_states_equal(s2, b2) * 100 + same.ok * 10 + (if s1.recomputed == 1 { 1 } else { 0 })
-}
-"#
-    );
-    let sz_lay =
-        verify_module_four_way_and_elf("r9_composed_layout_b3", &composed_layout, "int:111")?;
-    println!("FLAGSHIP_PARITY_OK:r9_composed_layout_b3:{sz_lay} B:int:111");
-
-    // Composed flagship benchmarks suite 4-way parity.
-    let composed_bench = format!(
-        "{}\n\n{}\n\n{}\n\n{}\n\n{}\n",
-        strip_main(&read_zed("zed/apps/benchmarks.zed")?),
-        strip_main(&read_zed("zed/apps/benchmarks/autograd.zed")?),
-        strip_main(&read_zed("zed/apps/benchmarks/graph_dbsp.zed")?),
-        strip_main(&read_zed("zed/apps/benchmarks/codec_sim.zed")?),
-        r#"
-main() -> int = bm_self_check() + ad_self_check() + gd_self_check() + cs_self_check();
-"#
-    );
-    let sz_bm =
-        verify_module_four_way_and_elf("r9_composed_benchmarks", &composed_bench, "int:285")?;
-    println!("FLAGSHIP_PARITY_OK:r9_composed_benchmarks:{sz_bm} B:int:285");
-    Ok(())
+    let (mut disc, mut low, mut on) = (vec![usize::MAX; n], vec![0; n], vec![false; n]);
+    let (mut stk, mut comps, mut timer) = (Vec::new(), Vec::new(), 0usize);
+    for s in 0..n {
+        if disc[s] != usize::MAX {
+            continue;
+        }
+        let mut dfs = vec![(s, 0usize)];
+        (disc[s], low[s], timer, on[s]) = (timer, timer, timer + 1, true);
+        stk.push(s);
+        while let Some((u, ei)) = dfs.pop() {
+            if ei < adj[u].len() {
+                dfs.push((u, ei + 1));
+                let v = adj[u][ei];
+                if disc[v] == usize::MAX {
+                    (disc[v], low[v], timer, on[v]) = (timer, timer, timer + 1, true);
+                    stk.push(v);
+                    dfs.push((v, 0));
+                } else if on[v] && disc[v] < low[u] {
+                    low[u] = disc[v];
+                }
+            } else {
+                if let Some(&(p, _)) = dfs.last() {
+                    low[p] = low[p].min(low[u]);
+                }
+                if low[u] == disc[u] {
+                    let mut c = Vec::new();
+                    while let Some(w) = stk.pop() {
+                        on[w] = false;
+                        c.push(w);
+                        if w == u {
+                            break;
+                        }
+                    }
+                    comps.push(c);
+                }
+            }
+        }
+    }
+    comps
 }
 
-#[test]
-fn r9_flagship_layout_engine_reactivity_and_blake3_oracle() -> TestRes {
-    let composed = format!(
-        "{}\n\n{}\n\n{}\n",
-        strip_main(&read_zed("zed/apps/layout_engine/blake3_digest.zed")?),
-        strip_main(&read_zed("zed/apps/layout_engine.zed")?),
-        r#"
-lay_verify_multi_wave(panel_count: int) -> [int] {
-    local vp = lay_init_viewport(1440, 900, 8, 20, 2, 32);
-    local s0 = lay_full_batch(lay_build_dom(panel_count), vp);
-    // Wave 1: restyle color on leaf 2 -> narrow-waist early cutoff (recomputed == 1)
-    local s1 = lay_apply_edit(s0, 0, 2, 123, -1, 0);
-    // Wave 2: text edit staying inside fixed badge leaf 2 -> early cutoff (recomputed == 1)
-    local s2 = lay_apply_edit(s1, 1, 2, 9, 0, 0);
-    // Wave 3: resize body leaf 3 inside FlexRow panel 1
-    local s3 = lay_apply_edit(s2, 2, 3, 30, 220, 44);
-    // Wave 4: resize body leaf 7 inside Grid2Col panel 5
-    local s4 = lay_apply_edit(s3, 2, 7, 26, 190, 40);
-    // Wave 5: insert new leaf under Grid2Col panel 5
-    local s5 = lay_apply_edit(s4, 3, 5, 3, 15, 77);
-    // Wave 6: remove single leaf 4 from FlexRow panel 1
-    local s6 = lay_apply_edit(s5, 4, 4, 0, 0, 0);
-    // Wave 7: remove entire FlexCol panel 9 (with all its child leaves!)
-    local s7 = lay_apply_edit(s6, 4, 9, 0, 0, 0);
-    // Fail-closed edits: remove root 0, insert into leaf 2, OOB node, bad edit kind
-    local fc1 = lay_apply_edit(s7, 4, 0, 0, 0, 0);
-    local fc2 = lay_apply_edit(fc1, 3, 2, 3, 5, 5);
-    local fc3 = lay_apply_edit(fc2, 0, 99999, 1, -1, 0);
-    local fc4 = lay_apply_edit(fc3, 99, 2, 1, 0, 0);
-    local fc5 = lay_apply_edit(fc4, 1, 2, -5, 0, 0);
-    local fc6 = lay_apply_edit(fc5, 2, 3, 10, -1, 10);
-    local fc7 = lay_apply_edit(fc6, 3, 5, 3, -3, 77);
-
-    local b1 = lay_full_batch(s1.dom, vp);
-    local b2 = lay_full_batch(s2.dom, vp);
-    local b3 = lay_full_batch(s3.dom, vp);
-    local b4 = lay_full_batch(s4.dom, vp);
-    local b5 = lay_full_batch(s5.dom, vp);
-    local b6 = lay_full_batch(s6.dom, vp);
-    local b7 = lay_full_batch(s7.dom, vp);
-
-    local d_inc = b3_display_list_digest(s7.dom.alive, s7.xs, s7.ys, s7.ws, s7.hs, s7.dom.color_tag);
-    local d_bat = b3_display_list_digest(b7.dom.alive, b7.xs, b7.ys, b7.ws, b7.hs, b7.dom.color_tag);
-    local dig_eq = loop i {
-        initial ok = 1;
-        while i < 32 && ok == 1;
-        local a = d_inc[i] else #outOfBounds -> -1;
-        local b = d_bat[i] else #outOfBounds -> -2;
-        ok' = if a == b { 1 } else { 0 };
-    };
-    [
-        lay_states_equal(s1, b1),
-        lay_states_equal(s2, b2),
-        lay_states_equal(s3, b3),
-        lay_states_equal(s4, b4),
-        lay_states_equal(s5, b5),
-        lay_states_equal(s6, b6),
-        lay_states_equal(s7, b7),
-        lay_states_equal(s7, fc7),
-        dig_eq.ok,
-        s1.recomputed,
-        s2.recomputed,
-        s7.early_cutoffs,
-        s7.wave_id,
-    ]
-}
-
-// Regression for P0-1: container `class_id` change keeping identical outer `(240, 36)` size
-// MUST reposition children cleanly while preserving ancestor early cutoff.
-lay_p0_1_container_class_restyle() -> [int] {
-    local vp = lay_init_viewport(1280, 720, 8, 10, 2, 16);
-    local d0 = lay_push_node(LayDom(), -1, 0, 0, 0, 10, 0, 0);
-    local d1 = lay_push_node(d0, 0, 1, 1, 0, 20, 0, 0);
-    local d2 = lay_push_node(d1, 1, 4, 3, 1, 30, 214, 10);
-    local s0 = lay_full_batch(d2, vp);
-    local s1 = lay_apply_edit(s0, 0, 1, 55, 2, 0);
-    local b1 = lay_full_batch(s1.dom, vp);
-    local pw0 = s0.ws[1] else #outOfBounds -> 0;
-    local ph0 = s0.hs[1] else #outOfBounds -> 0;
-    local pw1 = s1.ws[1] else #outOfBounds -> 0;
-    local ph1 = s1.hs[1] else #outOfBounds -> 0;
-    local cx0 = s0.xs[2] else #outOfBounds -> 0;
-    local cx1 = s1.xs[2] else #outOfBounds -> 0;
-    local cy0 = s0.ys[2] else #outOfBounds -> 0;
-    local cy1 = s1.ys[2] else #outOfBounds -> 0;
-    [lay_states_equal(s1, b1), pw0, ph0, pw1, ph1, cx0 - cx1, cy0 - cy1, s1.early_cutoffs]
-}
-"#
-    );
-    let app = CompiledApp::compile("r9_layout_oracle", &composed)?;
-    let mut ctx = RtContext::new(DEFAULT_STACK_LIMIT);
-
-    // 1. Cross-check pure-Zed BLAKE3 bit-for-bit against Rust reference across 0 B, 3 B, 64 B, 1024 B, 2500 B.
-    let cases: [Vec<u8>; 5] = [
-        vec![],
-        b"abc".to_vec(),
-        (0..64u8).collect(),
-        (0..1024usize)
-            .map(|i| ((i * 37 + 11) & 0xFF) as u8)
-            .collect(),
-        (0..2500usize)
-            .map(|i| ((i * 53 + 7) & 0xFF) as u8)
-            .collect(),
-    ];
-    for payload in &cases {
-        let want = rust_ref_blake3(payload);
-        let ints: Vec<i64> = payload.iter().map(|&b| i64::from(b)).collect();
-        let arg = alloc_i64_vec(&mut ctx, &ints)?;
-        let out = app.call(&mut ctx, "b3_hash_bytes", &[&arg])?;
-        ctx.heap.release(arg)?;
-        let got: Vec<u8> = take_i64_vec(&mut ctx, out)?
-            .into_iter()
-            .map(|x| x as u8)
+fn rust_pagerank_oracle(n: usize, edges: &[(usize, usize, f64)]) -> (Vec<i64>, usize, bool) {
+    let mut adj = vec![Vec::new(); n];
+    for &(u, v, _) in edges {
+        adj[u].push(v);
+    }
+    let (damping, tol, max_iter, inv_n) = (0.85_f64, 1.0e-9_f64, 100usize, 1.0 / (n as f64));
+    let (mut ranks, mut iters, mut conv) = (vec![inv_n; n], 0, false);
+    while iters < max_iter && !conv {
+        let (mut nxt, mut dang) = (vec![0.0_f64; n], Vec::new());
+        for u in 0..n {
+            if adj[u].is_empty() {
+                dang.push(ranks[u]);
+            } else {
+                let share = damping * ranks[u] / (adj[u].len() as f64);
+                for &v in &adj[u] {
+                    nxt[v] += share;
+                }
+            }
+        }
+        let add = (1.0 - damping) * inv_n + damping * rust_neumaier_sum(&dang) * inv_n;
+        let diffs: Vec<f64> = (0..n)
+            .map(|v| {
+                nxt[v] += add;
+                (nxt[v] - ranks[v]).abs()
+            })
             .collect();
-        assert_eq!(
-            got.as_slice(),
-            &want[..],
-            "BLAKE3 mismatch for len={}",
-            payload.len()
-        );
+        (ranks, iters, conv) = (nxt, iters + 1, rust_neumaier_sum(&diffs) < tol);
     }
-
-    // 2. Verify 7-wave incremental layout == full batch + BLAKE3 display-list digest + early cutoff.
-    let pc = OwnedWord::int(16);
-    let res = app.call(&mut ctx, "lay_verify_multi_wave", &[&pc])?;
-    ctx.heap.release(pc)?;
-    let v = take_i64_vec(&mut ctx, res)?;
-    assert_eq!(v.len(), 13);
-    for (wave, &eq) in v.iter().enumerate().take(7) {
-        assert_eq!(eq, 1, "incremental != full batch on wave {}", wave + 1);
-    }
-    assert_eq!(v[7], 1, "fail-closed edits modified state");
-    assert_eq!(v[8], 1, "BLAKE3 display-list digest mismatch");
-    assert_eq!(v[9], 1, "wave 1 restyle must cut off at 1 node");
-    assert_eq!(
-        v[10], 1,
-        "wave 2 no-size-change text edit must cut off at 1 node"
-    );
-    assert!(v[11] >= 2, "expected >= 2 early cutoffs, got {}", v[11]);
-    assert_eq!(v[12], 7, "expected wave_id == 7");
-
-    // 3. P0-1 regression: container `class_id` restyle preserving outer `(240, 36)` repositions child by `-2 px`.
-    let r_p01 = app.call(&mut ctx, "lay_p0_1_container_class_restyle", &[])?;
-    let p01 = take_i64_vec(&mut ctx, r_p01)?;
-    assert_eq!(
-        p01,
-        vec![1, 240, 36, 240, 36, 2, 2, 1],
-        "P0-1 regression mismatch"
-    );
-    assert_eq!(ctx.heap.live_objects(), 0, "layout oracle leaked objects");
-    Ok(())
+    (
+        ranks
+            .iter()
+            .map(|&r| (r * 1_000_000.0 + 0.5) as i64)
+            .collect(),
+        iters,
+        conv,
+    )
 }
 
-// Independent analytical Rust oracle for `zed/apps/benchmarks/autograd.zed`.
-fn rust_analytical_ad(theta: &[f64], xs: &[f64], v: &[f64]) -> (f64, Vec<f64>, Vec<f64>) {
-    let n = theta.len();
-    let bias = |i: usize| [-0.3, -0.2, -0.1, 0.0, 0.1, 0.2, 0.3, 0.4][i % 8];
-    let wa = |i: usize| [1.0, 1.25, 1.5, 1.75][i % 4];
-    let mut h = vec![0.0; n];
-    let mut dh = vec![0.0; n];
-    let mut d2h = vec![0.0; n];
-    for i in 0..n {
-        let z = theta[i] * xs[i] + bias(i);
-        let den = 1.0 + 0.5 * z * z;
-        h[i] = z / den;
-        dh[i] = (1.0 - 0.5 * z * z) / (den * den);
-        d2h[i] = z * (0.5 * z * z - 3.0) / (den * den * den);
-    }
-    let mut loss = 0.0;
-    for i in 0..n {
-        loss += 0.5 * wa(i) * h[i] * h[i] + 0.1 * theta[i] * theta[i];
-        if i + 1 < n {
-            loss += 0.35 * h[i] * h[i + 1];
+fn rust_kruskal_oracle(
+    n: usize,
+    edges: &[(usize, usize, f64)],
+) -> (Vec<(usize, usize, f64)>, f64, usize) {
+    let mut idx: Vec<usize> = (0..edges.len()).collect();
+    idx.sort_by(|&a, &b| {
+        let ((ua, va, wa), (ub, vb, wb)) = (edges[a], edges[b]);
+        wa.total_cmp(&wb)
+            .then_with(|| ua.min(va).cmp(&ub.min(vb)))
+            .then_with(|| ua.max(va).cmp(&ub.max(vb)))
+            .then_with(|| a.cmp(&b))
+    });
+    let (mut par, mut picked, mut ws, mut comps) =
+        ((0..n).collect::<Vec<_>>(), Vec::new(), Vec::new(), n);
+    for eid in idx {
+        let (u, v, w) = edges[eid];
+        let (mut ru, mut rv) = (u, v);
+        while par[ru] != ru {
+            (par[ru], ru) = (par[par[ru]], par[par[ru]]);
+        }
+        while par[rv] != rv {
+            (par[rv], rv) = (par[par[rv]], par[par[rv]]);
+        }
+        if ru != rv {
+            par[rv] = ru;
+            picked.push((u, v, w));
+            ws.push(w);
+            comps -= 1;
+            if comps == 1 {
+                break;
+            }
         }
     }
-    let mut dldh = vec![0.0; n];
-    for i in 0..n {
-        dldh[i] = wa(i) * h[i];
-        if i > 0 {
-            dldh[i] += 0.35 * h[i - 1];
-        }
-        if i + 1 < n {
-            dldh[i] += 0.35 * h[i + 1];
-        }
-    }
-    let mut grad = vec![0.0; n];
-    let mut hvp = vec![0.0; n];
-    for i in 0..n {
-        let dhi_dti = dh[i] * xs[i];
-        let d2hi_dti2 = d2h[i] * xs[i] * xs[i];
-        grad[i] = dldh[i] * dhi_dti + 0.2 * theta[i];
-        let diag = (wa(i) * dhi_dti * dhi_dti + dldh[i] * d2hi_dti2) + 0.2;
-        let mut hv = diag * v[i];
-        if i > 0 {
-            hv += 0.35 * dhi_dti * (dh[i - 1] * xs[i - 1]) * v[i - 1];
-        }
-        if i + 1 < n {
-            hv += 0.35 * dhi_dti * (dh[i + 1] * xs[i + 1]) * v[i + 1];
-        }
-        hvp[i] = hv;
-    }
-    (loss, grad, hvp)
+    (picked, rust_neumaier_sum(&ws), comps)
 }
+
+// ============================================================================
+// Tests 1–3: Hygiene, 4-way CLI parity, standalone AOT ELF + Rust oracles
+// ============================================================================
 
 #[test]
-fn r9_flagship_autograd_jvp_vjp_hvp_exact_analytical_oracle() -> TestRes {
-    let src = format!(
-        "{}\n\n{}\n",
-        strip_main(&read_zed("zed/apps/benchmarks/autograd.zed")?),
-        r#"
-ad_jvp_pair(th: [f64], xs: [f64], v: [f64]) -> [f64] {
-    local d = ad_jvp(th, xs, v);
-    [d.val, d.tan]
-}
-ad_vjp_grad(th: [f64], xs: [f64]) -> [f64] = ad_vjp(th, xs).grad;
-ad_hvp_vec(th: [f64], xs: [f64], v: [f64]) -> [f64] = ad_hvp(th, xs, v).hvp;
-ad_hvp_grad(th: [f64], xs: [f64], v: [f64]) -> [f64] = ad_hvp(th, xs, v).grad;
-"#
-    );
-    let app = CompiledApp::compile("r9_autograd_oracle", &src)?;
-    let mut ctx = RtContext::new(DEFAULT_STACK_LIMIT);
-
-    let theta = [0.65, -0.42, 0.91, -0.28, 0.53, -0.77];
-    let xs = [1.15, 0.72, -0.84, 1.31, -0.62, 0.95];
-    let v = [0.51, -0.33, 0.79, 0.24, -0.61, 0.44];
-    let u = [-0.43, 0.88, 0.17, -0.69, 0.32, -0.55];
-    let (loss_ref, grad_ref, hvp_ref) = rust_analytical_ad(&theta, &xs, &v);
-    let jvp_ref: f64 = grad_ref.iter().zip(v.iter()).map(|(a, b)| a * b).sum();
-
-    let w_th = alloc_f64_vec(&mut ctx, &theta)?;
-    let w_xs = alloc_f64_vec(&mut ctx, &xs)?;
-    let w_v = alloc_f64_vec(&mut ctx, &v)?;
-    let w_u = alloc_f64_vec(&mut ctx, &u)?;
-
-    let out_jvp = app.call(&mut ctx, "ad_jvp_pair", &[&w_th, &w_xs, &w_v])?;
-    let jvp_got = take_f64_vec(&mut ctx, out_jvp)?;
-    assert!((jvp_got[0] - loss_ref).abs() < 1e-13, "loss mismatch");
-    assert!((jvp_got[1] - jvp_ref).abs() < 1e-13, "JVP tangent mismatch");
-
-    let out_vjp = app.call(&mut ctx, "ad_vjp_grad", &[&w_th, &w_xs])?;
-    let vjp_got = take_f64_vec(&mut ctx, out_vjp)?;
-    let out_hg = app.call(&mut ctx, "ad_hvp_grad", &[&w_th, &w_xs, &w_v])?;
-    let hvp_grad = take_f64_vec(&mut ctx, out_hg)?;
-    let out_hv = app.call(&mut ctx, "ad_hvp_vec", &[&w_th, &w_xs, &w_v])?;
-    let hvp_v = take_f64_vec(&mut ctx, out_hv)?;
-    let out_hu = app.call(&mut ctx, "ad_hvp_vec", &[&w_th, &w_xs, &w_u])?;
-    let hvp_u = take_f64_vec(&mut ctx, out_hu)?;
-    for i in 0..theta.len() {
+fn r9_flagship_all_modules_hygiene_canon_fmt_doc_and_check() -> TestRes {
+    let mut total_zed_files = 0usize;
+    for app in FLAGSHIP_APPS {
+        let dir = app_dir(app);
+        let manifest = fs::read_to_string(dir.join("zed.manifest"))?;
+        assert!(manifest.contains("MainArgs") && manifest.contains("stdio"));
+        let mut files: Vec<PathBuf> = fs::read_dir(&dir)?
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|e| e == "zed"))
+            .collect();
+        files.sort();
+        assert!(files.len() >= 6, "[{app}] expected >= 6 .zed files");
+        for (i, path) in files.iter().enumerate() {
+            total_zed_files += 1;
+            let src = fs::read_to_string(path)?;
+            assert!(src.lines().count() <= 500, "{} > 500 LOC", path.display());
+            for (ln, line) in src.lines().enumerate() {
+                assert!(
+                    line.chars().count() <= CANON_LINE_WIDTH,
+                    "{}:{} > 110 cols",
+                    path.display(),
+                    ln + 1
+                );
+            }
+            let fid = FileId(i as u32);
+            let (mut i1, mut i2) = (Interner::new(), Interner::new());
+            let p1 = parse_module_with_mode(fid, &src, &mut i1, SyntaxMode::DotAssign);
+            assert!(p1.errors.is_empty(), "{}: {:?}", path.display(), p1.errors);
+            let f1 = format_source_canonical_with_mode(fid, &src, SyntaxMode::DotAssign)?;
+            let f2 = format_source_canonical_with_mode(fid, &f1.formatted, SyntaxMode::DotAssign)?;
+            assert_eq!(
+                f1.formatted,
+                f2.formatted,
+                "{}: fmt not idempotent",
+                path.display()
+            );
+            assert_eq!(
+                f1.formatted,
+                src,
+                "{}: canonical DotAssign drift",
+                path.display()
+            );
+            let p2 = parse_module_with_mode(fid, &f1.formatted, &mut i2, SyntaxMode::DotAssign);
+            assert!(p2.errors.is_empty());
+            check_modules_structurally_equal_with_mode(
+                &p1.arena,
+                &i1,
+                &p1.top_decls,
+                &p2.arena,
+                &i2,
+                &p2.top_decls,
+                SyntaxMode::DotAssign,
+            )?;
+        }
+        let cw = compile_workspace_file(&dir.join("main.zed"), dot_pkg_cfg())?;
         assert!(
-            (vjp_got[i] - grad_ref[i]).abs() < 1e-13,
-            "VJP grad[{i}] mismatch"
+            !cw.has_errors(),
+            "[{app}] {}",
+            cw.render_diagnostics(DiagFormat::Plain)
         );
+        assert_eq!(cw.diagnostics.warning_count(), 0, "[{app}] warnings found");
+        assert!(cw.require_compiled()?.metrics().max_check_executions <= 1);
+        let dcfg = DocSiteConfig {
+            syntax_mode: SyntaxMode::DotAssign,
+            document_private: true,
+            strict_links: true,
+        };
+        let doc_rep =
+            verify_doc_workspace(&extract_doc_workspace(&dir, dcfg)?, SyntaxMode::DotAssign)?;
         assert!(
-            (hvp_grad[i] - grad_ref[i]).abs() < 1e-13,
-            "HVP grad[{i}] mismatch"
+            doc_rep.errors.is_empty(),
+            "[{app}] {}",
+            doc_rep
+                .errors
+                .iter()
+                .map(format_doc_issue)
+                .collect::<Vec<_>>()
+                .join("\n")
         );
-        assert!((hvp_v[i] - hvp_ref[i]).abs() < 1e-12, "HVP[{i}] mismatch");
+        println!(
+            "FLAGSHIP_HYGIENE_OK:{app}:files={}:doc_items={}:links={}",
+            files.len(),
+            doc_rep.items,
+            doc_rep.links_checked
+        );
     }
-
-    // Hessian symmetry: `u^T (H v) == v^T (H u)`.
-    let ut_hv: f64 = u.iter().zip(hvp_v.iter()).map(|(a, b)| a * b).sum();
-    let vt_hu: f64 = v.iter().zip(hvp_u.iter()).map(|(a, b)| a * b).sum();
-    assert!(
-        (ut_hv - vt_hu).abs() < 1e-12,
-        "Hessian symmetry violated: {ut_hv} vs {vt_hu}"
-    );
-
-    // Central finite-difference verification of HVP (`eps = 1e-6`).
-    let eps = 1e-6;
-    let th_plus: Vec<f64> = theta
-        .iter()
-        .zip(v.iter())
-        .map(|(t, dv)| t + eps * dv)
-        .collect();
-    let th_minus: Vec<f64> = theta
-        .iter()
-        .zip(v.iter())
-        .map(|(t, dv)| t - eps * dv)
-        .collect();
-    let w_tp = alloc_f64_vec(&mut ctx, &th_plus)?;
-    let w_tm = alloc_f64_vec(&mut ctx, &th_minus)?;
-    let out_gp = app.call(&mut ctx, "ad_vjp_grad", &[&w_tp, &w_xs])?;
-    let gp = take_f64_vec(&mut ctx, out_gp)?;
-    let out_gm = app.call(&mut ctx, "ad_vjp_grad", &[&w_tm, &w_xs])?;
-    let gm = take_f64_vec(&mut ctx, out_gm)?;
-    for i in 0..theta.len() {
-        let fd = (gp[i] - gm[i]) / (2.0 * eps);
-        assert!(
-            (fd - hvp_v[i]).abs() < 1e-7,
-            "FD HVP[{i}] mismatch: fd={fd}, ad={}",
-            hvp_v[i]
-        );
-    }
-
-    // Kink propagation `#notDifferentiable` at `x == 0.0`.
-    let z0 = OwnedWord::f64(0.0);
-    let d1 = OwnedWord::f64(1.0);
-    let kink = app.call(&mut ctx, "ad_relu_jvp", &[&z0, &d1])?;
-    assert_eq!(
-        take_surface(&mut ctx, kink, &app.interner)?,
-        "#notDifferentiable"
-    );
-
-    release_all(&mut ctx, vec![w_th, w_xs, w_v, w_u, w_tp, w_tm, z0, d1])?;
-    assert_eq!(ctx.heap.live_objects(), 0, "autograd oracle leaked objects");
+    assert_eq!(total_zed_files, 19);
     Ok(())
 }
 
 #[test]
-fn r9_flagship_real_world_workloads_oracle() -> TestRes {
-    let src = format!(
-        "{}\n\n{}\n\n{}\n\n{}\n",
-        strip_main(&read_zed("zed/apps/benchmarks.zed")?),
-        strip_main(&read_zed("zed/apps/benchmarks/graph_dbsp.zed")?),
-        strip_main(&read_zed("zed/apps/benchmarks/codec_sim.zed")?),
-        r#"
-oracle_dag_layered(n: int) -> [int] {
-    local g = bm_gen_layered_dag(n);
-    local r = wk_dag_schedule(g.n_verts, g.u_arr, g.v_arr, g.w_arr) else #cycleDetected -> WkDagReport();
-    [r.topo_len, r.shortest_sink, r.makespan, r.topo_checksum]
-}
-oracle_dag_cycle() -> int =
-    (wk_dag_schedule(3, [0, 1, 2], [1, 2, 0], [1, 1, 1]) else #cycleDetected -> WkDagReport(topo_len: -7)).topo_len;
-oracle_p0_2_mismatched_lengths() -> [int] {
-    local bad_v = (wk_dag_schedule(3, [0, 1], [1], [2, 3]) else #cycleDetected -> WkDagReport(topo_len: -11)).topo_len;
-    local bad_w = (wk_dag_schedule(3, [0, 1], [1, 2], [2]) else #cycleDetected -> WkDagReport(topo_len: -12)).topo_len;
-    local st0 = wk_dbsp_init(3, 2);
-    local st_dw = wk_dbsp_apply_wave(st0, [10, 20, 30], [0, 1, 0], [0, 1], [1]);
-    local st_dg = wk_dbsp_apply_wave(st0, [10, 20, 30], [0, 1], [0], [1]);
-    [bad_v, bad_w, st_dw.waves, st_dg.waves]
-}
-oracle_dbsp_waves(n: int) -> [int] {
-    local b = bm_gen_dbsp_batch(n, 8);
-    local st0 = wk_dbsp_init(n, 8);
-    local st1 = wk_dbsp_apply_wave(st0, b.prices, b.groups, b.delta_prods, b.delta_weights);
-    local retr_w = for i in 0..<n { if (i mod 3) == 0 { -1 } else { 0 } };
-    local st2 = wk_dbsp_apply_wave(st1, b.prices, b.groups, b.delta_prods, retr_w);
-    local bref = wk_dbsp_batch_ref(b.prices, b.groups, 8, st2.row_mult);
-    local sum0 = st2.group_sum[0] else #outOfBounds -> 0;
-    [wk_dbsp_equal(st2, bref), st2.waves, sum0]
-}
-oracle_lz_roundtrip(n: int) -> [int] {
-    local raw = bm_gen_lz_corpus(n);
-    local enc = wk_lz_compress(raw);
-    local dec = wk_lz_decompress(enc) else #corruptStream -> [];
-    local bad1 = match wk_lz_decompress([9, 1]) { #corruptStream -> -1, _ -> 0 };
-    local bad2 = match wk_lz_decompress([1, 65]) { #corruptStream -> -1, _ -> 0 };
-    local bad3 = match wk_lz_decompress([2, 10, 4]) { #corruptStream -> -1, _ -> 0 };
-    [wk_bytes_equal(raw, dec), raw.len(), enc.len(), bad1, bad2, bad3]
-}
-oracle_symplectic(n: int, steps: int) -> [f64] {
-    local r = wk_symplectic_sim(n, steps, 0.02);
-    [r.init_momentum, r.final_momentum, r.momentum_drift, r.init_energy, r.final_energy, r.rel_energy_drift]
-}
-"#
-    );
-    let app = CompiledApp::compile("r9_workloads_oracle", &src)?;
-    let mut ctx = RtContext::new(DEFAULT_STACK_LIMIT);
-
-    // (a) Layered DAG shortest path & makespan vs independent Rust DP oracle + cycle rejection.
-    let n_v = 32usize;
-    let mut dmin = vec![i64::MAX / 4; n_v];
-    let mut dmax = vec![0i64; n_v];
-    dmin[0] = 0;
-    for i in 0..(n_v - 1) {
-        let w1 = 1 + ((i * 5 + 3) % 11) as i64;
-        dmin[i + 1] = dmin[i + 1].min(dmin[i] + w1);
-        dmax[i + 1] = dmax[i + 1].max(dmax[i] + w1);
-        if i + 2 < n_v {
-            let w2 = 2 + ((i * 7 + 1) % 13) as i64;
-            dmin[i + 2] = dmin[i + 2].min(dmin[i] + w2);
-            dmax[i + 2] = dmax[i + 2].max(dmax[i] + w2);
-        }
-    }
-    let w_n = OwnedWord::int(n_v as i64);
-    let out_dag = app.call(&mut ctx, "oracle_dag_layered", &[&w_n])?;
-    let dag_got = take_i64_vec(&mut ctx, out_dag)?;
-    assert_eq!(dag_got[0], n_v as i64);
-    assert_eq!(dag_got[1], dmin[n_v - 1], "shortest path mismatch");
-    assert_eq!(
-        dag_got[2],
-        *dmax.iter().max().ok_or("empty dmax")?,
-        "makespan mismatch"
-    );
-    let out_cyc = app.call(&mut ctx, "oracle_dag_cycle", &[])?;
-    let cyc_got = take_i64(&mut ctx, out_cyc)?;
-    assert_eq!(cyc_got, -7, "3-cycle must fail closed");
-    let out_p02 = app.call(&mut ctx, "oracle_p0_2_mismatched_lengths", &[])?;
-    let p02_got = take_i64_vec(&mut ctx, out_p02)?;
-    assert_eq!(
-        p02_got,
-        vec![-11, -12, 0, 0],
-        "P0-2 mismatched lengths must fail closed"
-    );
-
-    // (b) DBSP streaming join/aggregate vs batch reference + Rust oracle.
-    let w_64 = OwnedWord::int(64);
-    let out_dbsp = app.call(&mut ctx, "oracle_dbsp_waves", &[&w_64])?;
-    let dbsp_got = take_i64_vec(&mut ctx, out_dbsp)?;
-    let mut rust_g0 = 0i64;
-    for i in 0..64i64 {
-        let mult = (if i % 5 == 0 { 2 } else { 1 }) + (if i % 3 == 0 { -1 } else { 0 });
-        if i % 8 == 0 {
-            rust_g0 += mult * (10 + ((i * 13) % 90));
-        }
-    }
-    assert_eq!(dbsp_got, vec![1, 2, rust_g0]);
-
-    // (c) LZ+RLE lossless compression + real compression ratio + fail-closed corruption checks.
-    let w_512 = OwnedWord::int(512);
-    let out_lz = app.call(&mut ctx, "oracle_lz_roundtrip", &[&w_512])?;
-    let lz_got = take_i64_vec(&mut ctx, out_lz)?;
-    assert_eq!(lz_got[0], 1, "LZ+RLE roundtrip mismatch");
-    assert_eq!(lz_got[1], 512);
-    assert!(
-        lz_got[2] < 320,
-        "expected real compression (< 320), got {}",
-        lz_got[2]
-    );
-    assert_eq!(
-        &lz_got[3..6],
-        &[-1, -1, -1],
-        "corrupt streams must fail closed"
-    );
-
-    // (d) Symplectic N-body momentum conservation & Hamiltonian stability + bit-exact repeatability.
-    let w_50 = OwnedWord::int(50);
-    let out_sim1 = app.call(&mut ctx, "oracle_symplectic", &[&w_64, &w_50])?;
-    let sim1 = take_f64_vec(&mut ctx, out_sim1)?;
-    let out_sim2 = app.call(&mut ctx, "oracle_symplectic", &[&w_64, &w_50])?;
-    let sim2 = take_f64_vec(&mut ctx, out_sim2)?;
-    assert_eq!(
-        sim1, sim2,
-        "symplectic simulation must be bit-identical across runs"
-    );
-    assert!(sim1[2] < 1e-11, "momentum drift {} >= 1e-11", sim1[2]);
-    assert!(sim1[5] < 1e-3, "relative energy drift {} >= 1e-3", sim1[5]);
-
-    release_all(&mut ctx, vec![w_n, w_64, w_512, w_50])?;
-    assert_eq!(
-        ctx.heap.live_objects(),
+fn r9_flagship_four_way_cli_differential_parity() -> TestRes {
+    let lay_src = load_linked_source("browser_layout")?;
+    let lay_h = r#"<section id="app" class="row"><div id="a" class="card">hi</div><div id="b" class="card" style="width: 90px;">ok</div></section>"#;
+    let lay_c = ".row { display: flex; flex-direction: row; gap: 10px; padding: 4px; } .card { width: 60px; height: 30px; margin: 2px; }";
+    let r_lay = check_4way(
+        "flagship_browser_full",
+        &lay_src,
+        &["browser_layout", lay_h, lay_c, "640"],
         0,
-        "workloads oracle leaked objects"
+    )?;
+    let r_rf = check_4way(
+        "flagship_browser_reflow",
+        &lay_src,
+        &[
+            "browser_layout",
+            "--reflow",
+            lay_h,
+            lay_c,
+            "a",
+            "width: 75px;",
+            "640",
+        ],
+        0,
+    )?;
+    assert!(String::from_utf8(r_rf.aot_stdout)?.contains("parity=ok"));
+    let _ = check_4way(
+        "flagship_browser_err",
+        &lay_src,
+        &["browser_layout", lay_h, lay_c, "0"],
+        1,
+    )?;
+
+    let tq_src = load_linked_source("table_query")?;
+    let csv_in = "dept,amount,note\neng,10,\"a,b\"\neng,25,\"q\"\"x\"\nsales,15,ok\n";
+    let tq_args = [
+        "table_query",
+        "csv",
+        csv_in,
+        "--filter",
+        "amount >= 10",
+        "--group",
+        "dept:amount",
+        "--order",
+        "sum:desc",
+        "--out",
+        "csv",
+    ];
+    let r_tq = check_4way("flagship_table_csv", &tq_src, &tq_args, 0)?;
+    let _ = check_4way(
+        "flagship_table_err",
+        &tq_src,
+        &["table_query", "csv", "a,b\n1,2,3\n"],
+        1,
+    )?;
+
+    let ge_src = load_linked_source("graph_engine")?;
+    let ge_args = [
+        "graph_engine",
+        "all",
+        "edges",
+        "directed",
+        "V=4\n0 1 2\n1 2 3\n0 2 10\n2 3 1\n",
+        "0",
+        "3",
+    ];
+    let r_ge = check_4way("flagship_graph_all", &ge_src, &ge_args, 0)?;
+    let _ = check_4way(
+        "flagship_graph_neg",
+        &ge_src,
+        &[
+            "graph_engine",
+            "dijkstra",
+            "edges",
+            "directed",
+            "0 1 -5\n",
+            "0",
+            "1",
+        ],
+        1,
+    )?;
+
+    println!(
+        "FLAGSHIP_4WAY_OK:browser={}B:table={}B:graph={}B",
+        r_lay.aot_size_bytes, r_tq.aot_size_bytes, r_ge.aot_size_bytes
     );
     Ok(())
+}
+
+#[test]
+fn r9_flagship_standalone_aot_elf_subprocesses_and_rust_oracles() -> TestRes {
+    let tmp = TempDirGuard::new("aot_subprocs")?;
+    let (browser_exe, b_sz) = build_and_audit_elf("browser_layout", &tmp.0)?;
+    let (table_exe, t_sz) = build_and_audit_elf("table_query", &tmp.0)?;
+    let (graph_exe, g_sz) = build_and_audit_elf("graph_engine", &tmp.0)?;
+    println!("FLAGSHIP_ELF_OK:browser={b_sz}B:table={t_sz}B:graph={g_sz}B");
+    verify_browser_layout_subprocess(&browser_exe)?;
+    verify_table_query_subprocess(&table_exe)?;
+    verify_graph_engine_subprocess(&graph_exe)
+}
+
+fn verify_browser_layout_subprocess(exe: &Path) -> TestRes {
+    let html = concat!(
+        "<!-- hdr --><section id=\"page\" class=\"col\"><div id=\"bar\" class=\"row\">",
+        "<span id=\"logo\" class=\"chip\">Zed</span>",
+        "<span id=\"nav\" class=\"chip\" style=\"width: 100px;\">Docs</span>",
+        "<span id=\"hidden\" class=\"off\">skip</span>",
+        "</div><p id=\"body\">hello<br/>world</p></section>"
+    );
+    let css = concat!(
+        "/* theme */ * { margin: 0px; } .col { display: flex; flex-direction: column; padding: 6px; gap: 8px; } ",
+        ".row { display: flex; flex-direction: row; padding: 4px; gap: 10px; } ",
+        "span { width: 40px; height: 24px; } .chip { width: 60px; margin: 2px; padding: 3px; } ",
+        "#logo { width: 72px; } .off { display: none; } #body { padding: 5px; }"
+    );
+    let out = run_ok(exe, &[html, css, "500"], "browser_full")?;
+    let tree = [el(
+        "section",
+        "page",
+        [-1, -1, 6, 0, 1, 1, 8],
+        vec![
+            el(
+                "div",
+                "bar",
+                [-1, -1, 4, 0, 1, 0, 10],
+                vec![
+                    el("span", "logo", [72, 24, 3, 2, 0, 0, 0], vec![txt("Zed")]),
+                    el("span", "nav", [100, 24, 3, 2, 0, 0, 0], vec![txt("Docs")]),
+                    el("span", "hidden", [40, 24, 0, 0, 2, 0, 0], vec![txt("skip")]),
+                ],
+            ),
+            el(
+                "p",
+                "body",
+                [-1, -1, 5, 0, 0, 0, 0],
+                vec![
+                    txt("hello"),
+                    el("br", "", [-1, -1, 0, 0, 0, 0, 0], vec![]),
+                    txt("world"),
+                ],
+            ),
+        ],
+    )];
+    let (lines, tot, vis) = rust_layout_oracle(&tree, 500);
+    let want = format!(
+        "SUMMARY nodes={tot} visible={vis} html_recovered=0 css_recovered=0 recomputed={vis} cutoffs=0\n{}\n",
+        lines.join("\n")
+    );
+    assert_eq!(out, want, "browser_layout stdout != Rust layout oracle");
+
+    let rf_cut = run_ok(
+        exe,
+        &["--reflow-text", html, css, "logo", "App", "500"],
+        "rf_cut",
+    )?;
+    assert!(rf_cut.starts_with("REFLOW target=3 recomputed=1 cutoffs=1 parity=ok\n"));
+    let rf_show = run_ok(
+        exe,
+        &[
+            "--reflow",
+            html,
+            css,
+            "hidden",
+            "display: block; width: 50px;",
+            "500",
+        ],
+        "rf_show",
+    )?;
+    assert!(rf_show.contains("parity=ok") && rf_show.contains("w=50 h=24 display=block"));
+    let mal = run_ok(
+        exe,
+        &[
+            "<div id=\"m\"><span>unclosed</div></orphan>",
+            ".x { width: nope; baddecl; height: 25px; } #m { height: 30px; }",
+            "400",
+        ],
+        "mal",
+    )?;
+    assert!(mal.contains("html_recovered=2 css_recovered=2"));
+
+    run_err(exe, &[], "usage:")?;
+    run_err(exe, &["<div></div>", "", "abc"], "invalid viewport")?;
+    let bad_rf = ["--reflow", html, css, "no_such_id", "width: 10px;", "500"];
+    run_err(exe, &bad_rf, "unknown target id")
+}
+
+fn verify_table_query_subprocess(exe: &Path) -> TestRes {
+    let csv = concat!(
+        "dept,amount,note\neng,10000000000000000,\"big, plus\"\neng,1,\"quote \"\"a\"\"\"\n",
+        "eng,-10000000000000000,cancel\neng,2,tail\nops,12.5,keep\nops,7.5,keep\ndrop,-999,filtered\n"
+    );
+    let grp = rust_group_by_oracle(&[
+        ("eng", 1.0e16),
+        ("eng", 1.0),
+        ("eng", -1.0e16),
+        ("eng", 2.0),
+        ("ops", 12.5),
+        ("ops", 7.5),
+    ]);
+    let ((ec, es, emn, emx, emean), (oc, os, omn, omx, omean)) = (grp["eng"], grp["ops"]);
+    assert_eq!((ec, es, emean), (4, 3.0, 0.75));
+    let out1 = run_ok(
+        exe,
+        &[
+            "csv",
+            csv,
+            "--filter",
+            "dept != drop",
+            "--group",
+            "dept:amount",
+            "--order",
+            "sum:desc",
+            "--out",
+            "csv",
+        ],
+        "tq_neumaier",
+    )?;
+    assert_eq!(
+        out1,
+        format!(
+            "dept,count,sum,min,max,mean\nops,{oc},{os},{omn},{omx},{omean}\neng,{ec},{es},{emn},{emx},{emean}\n"
+        )
+    );
+    let out2 = run_ok(
+        exe,
+        &[
+            "csv",
+            csv,
+            "--filter",
+            "dept == ops && amount >= 7.5",
+            "--select",
+            "note,amount",
+            "--order",
+            "amount:asc",
+            "--out",
+            "json",
+        ],
+        "tq_json",
+    )?;
+    assert_eq!(
+        out2,
+        "{\"note\":\"keep\",\"amount\":7.5}\n{\"note\":\"keep\",\"amount\":12.5}\n"
+    );
+    let out3 = run_ok(
+        exe,
+        &[
+            "tsv",
+            "team\tscore\nalpha\t42\nbeta\t7\n",
+            "--order",
+            "score:desc",
+            "--out",
+            "table",
+        ],
+        "tq_tsv",
+    )?;
+    assert_eq!(
+        out3,
+        "+-------+-------+\n| team  | score |\n+-------+-------+\n| alpha |    42 |\n| beta  |     7 |\n+-------+-------+\n"
+    );
+    let jl = "{\"id\":2,\"name\":\"b,c\"}\n{\"id\":1,\"name\":\"a\",\"extra\":true}\n{\"id\":3,\"name\":null}\n";
+    assert_eq!(
+        run_ok(
+            exe,
+            &["jsonl", jl, "--order", "id:asc", "--out", "csv"],
+            "tq_jl"
+        )?,
+        "id,name,extra\n1,a,true\n2,\"b,c\",\n3,,\n"
+    );
+
+    run_err(exe, &["csv", "a,b\n\"unclosed,2\n"], "parse error")?;
+    run_err(exe, &["csv", "a,b\n1\n"], "parse error")?;
+    run_err(exe, &["jsonl", "{\"a\":{\"nested\":1}}\n"], "parse error")?;
+    run_err(
+        exe,
+        &["csv", "k,v\na,hello\n", "--group", "k:v"],
+        "must be numeric",
+    )?;
+    run_err(
+        exe,
+        &["csv", "k,v\na,1\n", "--order", "v:sideways"],
+        "invalid sort direction",
+    )?;
+    run_err(
+        exe,
+        &["csv", "k,v\na,1\n", "--bogus", "1"],
+        "unknown option",
+    )
+}
+
+fn verify_graph_engine_subprocess(exe: &Path) -> TestRes {
+    let cyc_raw = "V=7\n0 1 2\n1 2 2\n2 0 1\n1 3 5\n0 3 10\n3 4 1\n4 3 2\n4 5 1\n";
+    let cyc_e = [
+        (0, 1, 2.0),
+        (1, 2, 2.0),
+        (2, 0, 1.0),
+        (1, 3, 5.0),
+        (0, 3, 10.0),
+        (3, 4, 1.0),
+        (4, 3, 2.0),
+        (4, 5, 1.0),
+    ];
+    let (r_dist, r_sccs, (r_pr, r_it, r_conv)) = (
+        rust_dijkstra_oracle(7, &cyc_e, 0),
+        rust_tarjan_scc_oracle(7, &cyc_e),
+        rust_pagerank_oracle(7, &cyc_e),
+    );
+    assert!(r_conv);
+    let cyc_out = run_ok(
+        exe,
+        &["all", "edges", "directed", cyc_raw, "0", "4"],
+        "g_cyc",
+    )?;
+    let lines: Vec<&str> = cyc_out.lines().collect();
+    assert_eq!(lines.len(), 6, "got:\n{cyc_out}");
+    let want_d: String = (0..7)
+        .map(|u| r_dist[u].map_or_else(|| format!("{u}:inf"), |d| format!("{u}:{d}")))
+        .collect::<Vec<_>>()
+        .join(",");
+    assert_eq!(lines[0], format!("DIJKSTRA src=0 dists={want_d}"));
+    assert_eq!(lines[1], "PATH dst=4 dist=8 path=0->1->3->4");
+    let want_sccs: String = r_sccs
+        .iter()
+        .map(|c| {
+            format!(
+                "[{}]",
+                c.iter().map(usize::to_string).collect::<Vec<_>>().join(",")
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(";");
+    assert_eq!(
+        lines[2],
+        format!("SCC count={} comps={want_sccs}", r_sccs.len())
+    );
+
+    let wit = lines[3]
+        .strip_prefix("TOPO status=cycle witness=")
+        .ok_or("missing cycle witness")?;
+    let cyc_ns: Vec<usize> = wit.split("->").map(str::parse).collect::<Result<_, _>>()?;
+    assert!(cyc_ns.len() >= 3 && cyc_ns.first() == cyc_ns.last());
+    let eset: HashSet<(usize, usize)> = cyc_e.iter().map(|&(u, v, _)| (u, v)).collect();
+    for pair in cyc_ns.windows(2) {
+        assert!(
+            eset.contains(&(pair[0], pair[1])),
+            "invalid cycle edge {pair:?}"
+        );
+    }
+    let want_pr: String = r_pr
+        .iter()
+        .enumerate()
+        .map(|(u, s)| format!("{u}:{s}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    assert_eq!(
+        lines[5],
+        format!("PAGERANK iters={r_it} converged=true micro_scores={want_pr}")
+    );
+    assert!((r_pr.iter().sum::<i64>() - 1_000_000).abs() <= 7);
+
+    let dag_out = run_ok(
+        exe,
+        &[
+            "all",
+            "adj",
+            "directed",
+            "V=5\n0: 2:3, 1:1\n1: 2:1.5, 3:4\n2: 3:2\n",
+            "0",
+            "4",
+        ],
+        "g_dag",
+    )?;
+    assert!(dag_out.contains("DIJKSTRA src=0 dists=0:0,1:1,2:2.5,3:4.5,4:inf\n"));
+    assert!(
+        dag_out.contains("PATH dst=4 dist=inf path=none\n")
+            && dag_out.contains("TOPO status=ok order=0,1,2,3,4\n")
+    );
+
+    let msf_e = [
+        (0, 1, 4.0),
+        (0, 2, 1.0),
+        (1, 2, 2.0),
+        (1, 3, 5.0),
+        (2, 3, 3.0),
+        (4, 5, 7.0),
+    ];
+    let (picked, tw, comps) = rust_kruskal_oracle(6, &msf_e);
+    let msf_out = run_ok(
+        exe,
+        &[
+            "mst",
+            "edges",
+            "undirected",
+            "V=6\n0 1 4\n0 2 1\n1 2 2\n1 3 5\n2 3 3\n4 5 7\n",
+        ],
+        "g_msf",
+    )?;
+    let elist: String = picked
+        .iter()
+        .map(|&(u, v, w)| format!("{u}-{v}:{w}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    assert_eq!(
+        msf_out,
+        format!(
+            "MST edges={} components={comps} total_weight={tw} list={elist}\n",
+            picked.len()
+        )
+    );
+
+    run_err(
+        exe,
+        &["dijkstra", "edges", "directed", "0 1 -2\n", "0", "1"],
+        "negative edge weight",
+    )?;
+    run_err(
+        exe,
+        &["dijkstra", "edges", "directed", "V=3\n0 1 1\n", "9", "1"],
+        "out of range",
+    )?;
+    run_err(
+        exe,
+        &["scc", "edges", "directed", "0 bad_v 1\n"],
+        "parse error",
+    )?;
+    run_err(
+        exe,
+        &["scc", "edges", "bidirectional", "0 1 1\n"],
+        "expected `directed` or `undirected`",
+    )?;
+    run_err(
+        exe,
+        &["bellman", "edges", "directed", "0 1 1\n"],
+        "unknown algorithm",
+    )
 }
