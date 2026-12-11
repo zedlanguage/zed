@@ -43,7 +43,7 @@ use zed_verify::{
 type TestRes = Result<(), Box<dyn Error>>;
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
-const MODULE_PATHS: [&str; 10] = [
+const MODULE_PATHS: [&str; 11] = [
     "zed/backend/gpu_full/quant_formats.zed",
     "zed/backend/gpu_full/quant_microscale.zed",
     "zed/backend/gpu_full/ozaki_cert.zed",
@@ -54,6 +54,7 @@ const MODULE_PATHS: [&str; 10] = [
     "zed/backend/gpu_full/cuda_ozaki_emit.zed",
     "zed/backend/gpu_full/spirv_emit.zed",
     "zed/backend/gpu_full/kernel_verify.zed",
+    "zed/backend/gpu_full/ptx_cuda_verify.zed",
 ];
 
 struct TempDirGuard(PathBuf);
@@ -498,8 +499,13 @@ main() -> int {
   h8 = match dlp_build_managed(cu0, f64_dt, [4], [1], 3, 256, 0) { #invalidStride -> 256, _ -> 0 };
   h9 = match dlp_build_managed(cu0, f64_dt, [10000000000, 10000000000], [], 0, 1000, 0) { #invalidShape -> 512, _ -> 0 };
   h10 = if match dlp_build_managed(cu0, f64_dt, [4, 4], [2, 1], 0, 256, 0) { #mutableBroadcastAlias -> true, _ -> false }
+    && match dlp_build_managed(cu0, f64_dt, [3, 3], [4, 2], 0, 256, 0) { #mutableBroadcastAlias -> true, _ -> false }
+    && match dlp_build_managed(cu0, f64_dt, [4, 4], [0, 1], 0, 256, 0) { #mutableBroadcastAlias -> true, _ -> false }
     && match dlp_build_managed(cu0, f64_dt, [4, 4], [2, 1], 0, 256, 1) { (#invalidDevice | #invalidDtype | #unsupportedDeviceDtype | #invalidShape | #invalidStride | #bufferTooSmall | #mutableBroadcastAlias | #invalidDlPackHeader) -> false, _ -> true }
-    && match dlp_build_managed(cu0, f64_dt, [4], [1], 0, 64, 16) { #invalidDlPackHeader -> true, _ -> false } then 1024 else 0;
+    && match dlp_build_managed(cu0, f64_dt, [4], [1], 0, 64, 16) { #invalidDlPackHeader -> true, _ -> false }
+    && match oze_dot_int8_crt([1000], [1000], [7], [1]) { #invalidTableShape -> true, _ -> false }
+    && match oz_verify_table_cert(5, 1, m16, g16, 65536, 1000, 1, 1, 1, [1], [1], [1]) { #invalidTableShape -> true, _ -> false }
+    && qf_float_encode(11, -0.0) == 0 && qf_float_encode(11, -1.0 / 0.0) == 128 && qf_float_encode(11, 0.0 / 0.0) == 128 then 1024 else 0;
   if sc_ok && wm_ok && dl_ok && cu_rej && spv_rej then h0 + h1 + h2 + h3 + h4 + h5 + h6 + h7 + h8 + h9 + h10 else -1
 }
 "#;
@@ -511,11 +517,16 @@ fn r9_gpu_full_four_way_parity_and_elf_audit() -> TestRes {
     verify_four_way_and_elf_audit("r9_gpu_full_quant_ozaki", &src_qo, "int:1023", "1023")?;
     let src_sd = format!("{all}\n{FOUR_WAY_SCHED_DLP_MAIN}");
     verify_four_way_and_elf_audit("r9_gpu_full_sched_dlpack_emit", &src_sd, "int:2047", "2047")?;
-    let kv_src = format!(
-        "{}\nmain() -> int = kv_cr4_self_check();\n",
+    let spv_src = format!(
+        "{}\nmain() -> int = kv_spirv_r8_self_check();\n",
         read_zed_file("zed/backend/gpu_full/kernel_verify.zed")?
     );
-    verify_four_way_and_elf_audit("r9_gpu_full_kv_verify", &kv_src, "int:255", "255")
+    verify_four_way_and_elf_audit("r9_gpu_full_spirv_verify", &spv_src, "int:63", "63")?;
+    let kv_src = format!(
+        "{}\nmain() -> int = kv_cr4_self_check();\n",
+        read_zed_file("zed/backend/gpu_full/ptx_cuda_verify.zed")?
+    );
+    verify_four_way_and_elf_audit("r9_gpu_full_ptx_cuda_verify", &kv_src, "int:4095", "4095")
 }
 
 const EMIT_DRIVER_ZED: &str = r#"
@@ -550,7 +561,8 @@ emit_live_spv_shader(kind: int) -> Utf8String {
     spv_emit_quant_i4_gemm_glsl(spec)
   } else if kind == 2 { spv_emit_workgroup_reduce_glsl(spec) } else if kind == 3 {
     spv_emit_ozaki_residue_gemm_glsl(spec)
-  } else if kind == 4 { spv_emit_divergent_barrier_mutation() } else { spv_emit_invalid_shader_mutation() };
+  } else if kind == 4 { spv_emit_divergent_barrier_mutation() } else if kind >= 5
+    && kind <= 10 { spv_emit_r8_adversarial_glsl(kind) } else { spv_emit_invalid_shader_mutation() };
   match res {
     #invalidWorkgroup -> "", #smemLimitExceeded -> "",
     #unverifiedOzakiCert -> "", #invalidOzakiModulus -> "", s -> s,
@@ -692,24 +704,15 @@ fn r9_gpu_full_live_cuda_rtx3050_execution() -> TestRes {
     let (unit, jit) = compile_jit("gpu_full_cuda_emit_driver.zed", &src)?;
 
     let emitted_cu = call_jit_raw_string(&unit, &jit, "emit_live_cuda_bundle", &[1])?;
-    for sym in [
-        "zed_tiled_gemm_f32",
-        "zed_quant_i4_gemm_f32",
-        "zed_quant_fp8_gemm_f32",
-        "zed_mxfp8_dequant_f32",
-        "zed_ozaki2_crt_gemm_f64",
-        "zed_warp_reduce_sum_f32",
-        "atomicCAS(&rec->recorded",
-    ] {
+    let syms = "zed_tiled_gemm_f32 zed_quant_i4_gemm_f32 zed_quant_fp8_gemm_f32 zed_mxfp8_dequant_f32 zed_ozaki2_crt_gemm_f64 zed_warp_reduce_sum_f32 atomicCAS(&rec->recorded";
+    for sym in syms.split_whitespace() {
         assert!(emitted_cu.contains(sym), "missing `{sym}` in emitted CUDA");
     }
     let no_nan = call_jit_raw_string(&unit, &jit, "emit_live_cuda_bundle", &[0])?;
     assert!(!no_nan.contains("atomicCAS"));
-
     let mx_scale =
         call_jit_surface(&unit, &jit, "check_live_mxfp8_block0_scale", &[0])?.parse::<i64>()?;
     assert!((118..=132).contains(&mx_scale));
-
     let tmp = TempDirGuard::new("cuda_live")?;
     let (cu_path, ptx_path, exe_path) = (
         tmp.path().join("zed_gpu_full_live.cu"),
@@ -718,10 +721,7 @@ fn r9_gpu_full_live_cuda_rtx3050_execution() -> TestRes {
     );
     fs::write(&cu_path, format!("{emitted_cu}\n{CUDA_HOST_HARNESS}"))?;
     let cu_unif = call_jit_str_arg(&unit, &jit, "kv_verify_cuda_uniformity", &emitted_cu)?;
-    assert!(
-        cu_unif.parse::<i64>()? >= 9,
-        "CUDA uniformity failed: {cu_unif}"
-    );
+    assert!(cu_unif.parse::<i64>()? >= 9, "CUDA uniformity: {cu_unif}");
     let ptx_c = Command::new(nvcc)
         .args(["-ptx", "-arch=sm_86", "-O2", "-o"])
         .arg(&ptx_path)
@@ -861,33 +861,37 @@ int main(int argc, char** argv) {
 }
 "#;
 
+fn glslc_compile(src_path: &Path, spv_path: &Path) -> Result<std::process::Output, Box<dyn Error>> {
+    Ok(Command::new("glslc")
+        .args(["-fshader-stage=compute", "-o"])
+        .arg(spv_path)
+        .arg(src_path)
+        .output()?)
+}
+
 #[test]
 fn r9_gpu_full_vulkan_spirv_compile_validate_and_live_run() -> TestRes {
     let src = format!("{}\n{EMIT_DRIVER_ZED}", read_all_modules_concat()?);
     let (unit, jit) = compile_jit("gpu_full_spirv_emit_driver.zed", &src)?;
     let tmp = TempDirGuard::new("vulkan_spirv")?;
-
-    let names = [
-        (0_i64, "tiled_gemm.comp"),
-        (1_i64, "quant_i4_gemm.comp"),
-        (2_i64, "workgroup_reduce.comp"),
-        (3_i64, "ozaki_res_gemm.comp"),
-    ];
     let mut spv_paths = Vec::new();
-    for (kind, fname) in names {
+    for (kind, fname) in [
+        (0_i64, "tiled_gemm.comp"),
+        (1, "quant_i4_gemm.comp"),
+        (2, "workgroup_reduce.comp"),
+        (3, "ozaki_res_gemm.comp"),
+    ] {
         let glsl = call_jit_raw_string(&unit, &jit, "emit_live_spv_shader", &[kind])?;
         assert!(glsl.contains("#version 450") && glsl.contains("barrier()"));
-        let comp_path = tmp.path().join(fname);
-        let spv_path = tmp.path().join(format!("{fname}.spv"));
+        let (comp_path, spv_path) = (
+            tmp.path().join(fname),
+            tmp.path().join(format!("{fname}.spv")),
+        );
         fs::write(&comp_path, &glsl)?;
-        let g = Command::new("glslc")
-            .args(["-fshader-stage=compute", "-o"])
-            .arg(&spv_path)
-            .arg(&comp_path)
-            .output()?;
+        let g = glslc_compile(&comp_path, &spv_path)?;
         assert!(
             g.status.success(),
-            "glslc failed on {fname}: {}",
+            "glslc {fname}: {}",
             String::from_utf8_lossy(&g.stderr)
         );
         let bytes = fs::read(&spv_path)?;
@@ -907,53 +911,48 @@ fn r9_gpu_full_vulkan_spirv_compile_validate_and_live_run() -> TestRes {
         let audit = call_jit_words(&unit, &jit, "kv_verify_spirv_words", &spv_words)?;
         assert!(
             audit.contains("barrier_count:") && audit.contains("smem_bytes:"),
-            "SPIR-V binary audit failed on {fname}: {audit}"
+            "SPIR-V audit {fname}: {audit}"
         );
         spv_paths.push(spv_path);
     }
-
-    // Fail-closed negative controls: divergent barrier SPIR-V (caught by kv_verify_spirv_words!),
-    // invalid GLSL mutation, and corrupted SPIR-V binary.
-    let div_glsl = call_jit_raw_string(&unit, &jit, "emit_live_spv_shader", &[4])?;
-    let (div_p, div_spv) = (
-        tmp.path().join("div_bar.comp"),
-        tmp.path().join("div_bar.spv"),
-    );
-    fs::write(&div_p, &div_glsl)?;
-    assert!(
-        Command::new("glslc")
-            .args(["-fshader-stage=compute", "-o"])
-            .arg(&div_spv)
-            .arg(&div_p)
-            .output()?
-            .status
-            .success()
-    );
-    let div_words: Vec<i64> = fs::read(&div_spv)?
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|&c| i64::from(u32::from_le_bytes(c)))
-        .collect();
-    assert_eq!(
-        call_jit_words(&unit, &jit, "kv_verify_spirv_words", &div_words)?,
-        "#divergentBarrier"
-    );
+    for (kind, exp_err) in [
+        (4_i64, "#divergentBarrier"),
+        (5, "#divergentBarrier"),
+        (6, "#divergentBarrier"),
+        (7, "#divergentBarrier"),
+        (8, "#divergentBarrier"),
+        (9, "#smemLimitExceeded"),
+        (10, "#divergentBarrier"),
+    ] {
+        let adv_glsl = call_jit_raw_string(&unit, &jit, "emit_live_spv_shader", &[kind])?;
+        let (ap, as_p) = (
+            tmp.path().join(format!("adv_{kind}.comp")),
+            tmp.path().join(format!("adv_{kind}.spv")),
+        );
+        fs::write(&ap, &adv_glsl)?;
+        assert!(
+            glslc_compile(&ap, &as_p)?.status.success(),
+            "glslc adv_{kind}"
+        );
+        let adv_w: Vec<i64> = fs::read(&as_p)?
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| i64::from(u32::from_le_bytes(c)))
+            .collect();
+        assert_eq!(
+            call_jit_words(&unit, &jit, "kv_verify_spirv_words", &adv_w)?,
+            exp_err,
+            "adv_{kind}"
+        );
+    }
     let bad_glsl = call_jit_raw_string(&unit, &jit, "emit_live_spv_shader", &[99])?;
     let (bad_path, bad_spv) = (
         tmp.path().join("invalid_mut.comp"),
         tmp.path().join("invalid_mut.spv"),
     );
     fs::write(&bad_path, &bad_glsl)?;
-    assert!(
-        !Command::new("glslc")
-            .args(["-fshader-stage=compute", "-o"])
-            .arg(&bad_spv)
-            .arg(&bad_path)
-            .output()?
-            .status
-            .success()
-    );
+    assert!(!glslc_compile(&bad_path, &bad_spv)?.status.success());
     let mut corrupt = fs::read(&spv_paths[0])?;
     corrupt[20] ^= 0xFF;
     corrupt[21] ^= 0xFF;

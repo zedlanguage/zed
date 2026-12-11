@@ -3,7 +3,7 @@
 
 import cr4_probes.{verify_arm64_cr4_sweep};
 
-import ct_verify.{verify_ct_dit};
+import ct_verify.{verify_ct_dit, verify_ct_dit_with_relocs};
 
 import encode.{encode_inst, mk_inst};
 
@@ -15,7 +15,7 @@ import lower.{Arm64UnitImage, arm64_compile_cfg_fn, concat_unit_images};
 
 import lower_ctrl.{arm64_patch_branch26};
 
-import mop_verify.{verify_meets};
+import mop_verify.{verify_meets, verify_meets_with_relocs};
 
 import obj_emit.{arm64_emit_elf64, arm64_emit_macho64};
 
@@ -44,6 +44,8 @@ import programs_ext.{
   prog_rodata_switch,
   prog_tail_fact,
 };
+
+import r8_probes.{verify_arm64_r8_sweep};
 
 import regalloc.{arm64_regalloc_cfg};
 
@@ -395,7 +397,12 @@ verify_adversarial_hardening() -> int {
   rel_off_al = if mo_al.len > 164 then gi(mo_al, 160, 0) + gi(mo_al, 161, 0) * 256 else 1;
   ra_sw = arm64_regalloc_cfg(prog_adv_switch_backedge());
   sw_ok = gi(ra_sw.vreg_phys, 1, -1) >= 0 && gi(ra_sw.vreg_phys, 1, -1) != gi(ra_sw.vreg_phys, 6, -1);
-  ct_tail = verify_ct_dit(arm64_compile_cfg_fn(prog_adv_cs_tail2(false)).words, 4);
+  im_tail = arm64_compile_cfg_fn(prog_adv_cs_tail2(false));
+  ct_tail = verify_ct_dit_with_relocs(im_tail.words, im_tail.reloc_offs, 4);
+  im_sw = arm64_compile_cfg_fn(prog_rodata_switch());
+  im_sum = arm64_compile_cfg_fn(prog_sum10_caller());
+  m_sw_sum = verify_meets_with_relocs(im_sw.words, im_sw.reloc_offs).ok
+    && verify_meets_with_relocs(im_sum.words, im_sum.reloc_offs).ok;
   extra_bits = (if !m_div.ok && m_div.error_code == 4 && !m_sp.ok && m_sp.error_code == 2 then 32768 else 0)
     + (if im512.status == 0
       && im512.frame_bytes == 512
@@ -403,7 +410,8 @@ verify_adversarial_hardening() -> int {
       && mo_ovf.len == 0
       && rel_off_al mod 8 == 0
       && sw_ok
-      && ct_tail.ok then 65536 else 0);
+      && ct_tail.ok
+      && m_sw_sum then 65536 else 0);
   ct_bits + ir_bits + extra_bits
 }
 
@@ -433,6 +441,12 @@ suite_probe_bitflip(w: int) -> int = probe_bitflip_bijection(w);
 /// ## Returns
 /// 38-bit pass bitmask (`274877906943 == 0x3F_FFFF_FFFF` when all 38 probes pass).
 suite_verify_cr4_sweep() -> int = verify_arm64_cr4_sweep();
+
+/// Re-exports `verify_arm64_r8_sweep` (all 26 Round-8 IR/RPO/CS/CT/Meets probes) for suite invocations.
+///
+/// ## Returns
+/// 26-bit pass bitmask (`67108863 == 0x3FF_FFFF` when all 26 probes pass).
+suite_verify_r8_sweep() -> int = verify_arm64_r8_sweep();
 
 /// Entrypoint verifying the full 10-function suite and negative checks.
 ///

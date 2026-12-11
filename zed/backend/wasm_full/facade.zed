@@ -24,6 +24,8 @@ import corpus_fft.{emit_corpus_fft_module, ref_ntt8_spectral};
 
 import cr4_probes.{emit_cr4_call_indirect_demo, emit_cr4_poly_stack_demo, verify_wasm_cr4_sweep};
 
+import r8_probes.{emit_r8_bulk_mem_ct_demo, emit_r8_invalid_wasm, verify_wasm_r8_sweep};
+
 import leb128.{
   decode_sleb32,
   decode_sleb64,
@@ -309,6 +311,15 @@ wf_emit_cr4_poly_demo() -> [int] = emit_cr4_poly_stack_demo();
 
 /// Emits the live-executable `call_indirect` table dispatch demo (`dispatch`).
 wf_emit_cr4_call_indirect_demo() -> [int] = emit_cr4_call_indirect_demo();
+
+/// Runs all 26 Round-8 Wasm validator & `@cryptosafe` probes (`67108863 == 0x3FF_FFFF` when all pass).
+wf_r8_sweep_mask() -> int = verify_wasm_r8_sweep();
+
+/// Emits Round-8 invalid Wasm probe [id] (`0..=11`) for live cross-oracle verification.
+wf_emit_r8_invalid_wasm(id: int) -> [int] = emit_r8_invalid_wasm(id);
+
+/// Emits the live-executable constant-time bulk-memory demo (`bulk_ct`).
+wf_emit_r8_bulk_mem_ct_demo() -> [int] = emit_r8_bulk_mem_ct_demo();
 
 /// Runs the full self-check across every module in `zed/backend/wasm_full/`.
 wf_all_self_checks() -> int = wasm_full_self_check();

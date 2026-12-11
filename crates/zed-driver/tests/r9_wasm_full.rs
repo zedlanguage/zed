@@ -37,7 +37,7 @@ use zed_syntax::format_source_canonical_with_mode;
 
 type TestRes = Result<(), Box<dyn Error>>;
 
-const WASM_FULL_MODULES: [&str; 21] = [
+const WASM_FULL_MODULES: [&str; 22] = [
     "zed/backend/wasm_full/leb128.zed",
     "zed/backend/wasm_full/validate_mod_types.zed",
     "zed/backend/wasm_full/validate_mod.zed",
@@ -58,6 +58,7 @@ const WASM_FULL_MODULES: [&str; 21] = [
     "zed/backend/wasm_full/corpus_dp.zed",
     "zed/backend/wasm_full/corpus_apps.zed",
     "zed/backend/wasm_full/cr4_probes.zed",
+    "zed/backend/wasm_full/r8_probes.zed",
     "zed/backend/wasm_full/facade.zed",
 ];
 
@@ -67,29 +68,23 @@ impl WasmTempFile {
     fn write(label: &str, bytes: &[u8]) -> Result<Self, Box<dyn Error>> {
         static NEXT_ID: AtomicU64 = AtomicU64::new(1);
         let seq = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "zed-r9-wasm-full-{}-{seq}-{label}.wasm",
-            std::process::id()
-        ));
-        fs::write(&path, bytes)?;
-        Ok(Self(path))
+        let p =
+            std::env::temp_dir().join(format!("zed-wf-{}-{seq}-{label}.wasm", std::process::id()));
+        fs::write(&p, bytes)?;
+        Ok(Self(p))
     }
-
     fn path(&self) -> &Path {
         &self.0
     }
 }
-
 impl Drop for WasmTempFile {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.0);
     }
 }
-
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
-
 fn dot_pkg_cfg() -> PackageConfig {
     PackageConfig {
         syntax_mode: SyntaxMode::DotAssign,
@@ -168,43 +163,37 @@ impl JitEnv {
     }
 
     fn call(&self, name: &str, args: &[Word]) -> Result<Value, Box<dyn Error>> {
-        let owned = args
+        let owned: Vec<OwnedWord> = args
             .iter()
             .map(|&w| OwnedWord::from_scalar(w))
-            .collect::<Result<Vec<_>, _>>()?;
+            .collect::<Result<_, _>>()?;
         self.invoke(name, RtContext::default(), owned)
     }
-
     fn call_arr(&self, name: &str, elems: &[i64]) -> Result<Value, Box<dyn Error>> {
         let mut ctx = RtContext::default();
         let arr = make_int_arr(&mut ctx, elems)?;
         self.invoke(name, ctx, vec![arr])
     }
-
     fn i64(&self, name: &str, args: &[Word]) -> Result<i64, Box<dyn Error>> {
         val_to_i64(&self.call(name, args)?, name)
     }
-
     fn emit(&self, name: &str, args: &[Word]) -> Result<Vec<u8>, Box<dyn Error>> {
         val_to_bytes(&self.call(name, args)?, name)
     }
-
     fn assert_atom(&self, val: &Value, atom: &str) -> TestRes {
         let sym = self
             .unit
             .interner
             .get(atom)
-            .ok_or_else(|| format!("missing atom `{atom}`"))?;
+            .ok_or_else(|| format!("missing `{atom}`"))?;
         if val != &Value::atom(sym) {
             return Err(format!("expected #{atom}, got {val:?}").into());
         }
         Ok(())
     }
-
     fn expect_atom(&self, name: &str, args: &[Word], atom: &str) -> TestRes {
         self.assert_atom(&self.call(name, args)?, atom)
     }
-
     fn expect_atom_arr(&self, name: &str, elems: &[i64], atom: &str) -> TestRes {
         self.assert_atom(&self.call_arr(name, elems)?, atom)
     }
@@ -312,7 +301,6 @@ fn wasm_opt_ok(label: &str, bytes: &[u8]) -> TestRes {
     }
     Ok(())
 }
-
 fn wt_invoke(
     label: &str,
     bytes: &[u8],
@@ -326,11 +314,14 @@ fn wt_invoke(
     for f in flags {
         cmd.args(["-W", f]);
     }
-    cmd.args(["--invoke", func]).arg(file.path()).args(args);
-    let out = cmd.output()?;
+    let out = cmd
+        .args(["--invoke", func])
+        .arg(file.path())
+        .args(args)
+        .output()?;
     if !out.status.success() {
         return Err(format!(
-            "wasmtime failed for {label}::{func}: {}",
+            "wasmtime {label}::{func}: {}",
             String::from_utf8_lossy(&out.stderr)
         )
         .into());
@@ -411,28 +402,19 @@ fn wasm_full_hygiene_canon_fmt_manifest_and_deny_warnings() -> TestRes {
         for (lno, line) in src.lines().enumerate() {
             assert!(line.chars().count() <= 110, "{rel}:{} > 110 cols", lno + 1);
         }
-        let fmt1 = format_source_canonical_with_mode(
-            FileId(u32::try_from(idx)?),
-            &src,
-            SyntaxMode::DotAssign,
-        )?;
-        assert!(
-            !fmt1.changed,
-            "{rel} is not canonically formatted under DotAssign"
-        );
-        let fmt2 = format_source_canonical_with_mode(
-            FileId(u32::try_from(idx + 100)?),
-            &fmt1.formatted,
-            SyntaxMode::DotAssign,
-        )?;
+        let id1 = FileId(u32::try_from(idx)?);
+        let fmt1 = format_source_canonical_with_mode(id1, &src, SyntaxMode::DotAssign)?;
+        assert!(!fmt1.changed, "{rel} not canonical DotAssign");
+        let id2 = FileId(u32::try_from(idx + 100)?);
+        let fmt2 = format_source_canonical_with_mode(id2, &fmt1.formatted, SyntaxMode::DotAssign)?;
         assert!(
             !fmt2.changed && fmt2.formatted == fmt1.formatted,
-            "{rel} canonical formatting is not idempotent"
+            "{rel} non-idempotent"
         );
         let cw = compile_workspace_file(&full_path, dot_pkg_cfg())?;
         assert!(
             !cw.has_errors() && cw.diagnostics.warning_count() == 0,
-            "{rel} check --dot-assign --deny-warnings failed:\n{}",
+            "{rel}:\n{}",
             cw.render_diagnostics(DiagFormat::Plain)
         );
     }
@@ -946,39 +928,57 @@ console.log('V8_ALL_3_CORPUS_APPS_5WAY_PASS');
         wt_mut, "42",
         "5-way parity MUST catch valid-binary semantic mutation"
     );
-    // 4. Adversarial Wasm CR1-CR4 hardening bitmasks + live poly/call_indirect + LEB128 checks!
+    // 4. Adversarial Wasm CR1-CR4 + R8 bitmasks + live poly/call_indirect/bulk_ct/invalid-12 checks!
     assert_eq!(adv_mask, 4095, "wasm adv mask failed: {adv_mask:#x}");
-    let cr4_mask = env.i64("wf_cr4_sweep_mask", &[])?;
-    assert_eq!(cr4_mask, 0x3F_FFFF, "wasm CR4 mask failed: {cr4_mask:#x}");
-    let (poly_m, ci_m) = (
+    assert_eq!(env.i64("wf_cr4_sweep_mask", &[])?, 0x3F_FFFF);
+    assert_eq!(env.i64("wf_r8_sweep_mask", &[])?, 0x3FF_FFFF);
+    let (poly_m, ci_m, blk_m) = (
         env.emit("wf_emit_cr4_poly_demo", &[])?,
         env.emit("wf_emit_cr4_call_indirect_demo", &[])?,
+        env.emit("wf_emit_r8_bulk_mem_ct_demo", &[])?,
     );
-    wasm_opt_ok("cr4_poly", &poly_m)?;
-    wasm_opt_ok("cr4_ci", &ci_m)?;
-    assert_eq!(
-        wt_invoke("cr4_poly", &poly_m, &[], "poly_eval", &["0"])?,
-        "77"
-    );
-    assert_eq!(
-        wt_invoke("cr4_poly", &poly_m, &[], "poly_eval", &["5"])?,
-        "15"
-    );
-    assert_eq!(
-        wt_invoke("cr4_ci", &ci_m, &[], "dispatch", &["1", "7"])?,
-        "21"
-    );
+    for (lbl, bytes) in [
+        ("cr4_poly", &poly_m),
+        ("cr4_ci", &ci_m),
+        ("r8_bulk", &blk_m),
+    ] {
+        wasm_opt_ok(lbl, bytes)?;
+    }
+    for (lbl, bytes, func, args, exp) in [
+        ("cr4_poly", &poly_m, "poly_eval", &["0"][..], "77"),
+        ("cr4_poly", &poly_m, "poly_eval", &["5"][..], "15"),
+        ("cr4_ci", &ci_m, "dispatch", &["1", "7"][..], "21"),
+        ("r8_bulk", &blk_m, "bulk_ct", &["90"][..], "90"),
+    ] {
+        assert_eq!(wt_invoke(lbl, bytes, &[], func, args)?, exp);
+    }
+    let mut inv_js = String::new();
+    for id in 0_i64..12 {
+        let bad = env.emit("wf_emit_r8_invalid_wasm", &[Word::int(id)])?;
+        assert!(
+            wasm_opt_ok(&format!("r8_inv_{id}"), &bad).is_err(),
+            "wasm-opt accepted inv {id}"
+        );
+        assert!(wt_invoke(&format!("r8_inv_{id}"), &bad, &["gc=y"], "_", &[]).is_err());
+        inv_js.push_str(&format!(
+            "a.equal(WebAssembly.validate({}),false);",
+            u8_js(&bad)
+        ));
+    }
     assert_eq!(
         run_node(&format!(
             "const a=require('node:assert/strict');\
              const p=new WebAssembly.Instance(new WebAssembly.Module({})).exports;\
              const c=new WebAssembly.Instance(new WebAssembly.Module({})).exports;\
+             const b=new WebAssembly.Instance(new WebAssembly.Module({})).exports;\
              a.equal(p.poly_eval(0),77n);a.equal(p.poly_eval(5),15n);\
-             a.equal(c.dispatch(0,7n),17n);a.equal(c.dispatch(1,7n),21n);console.log('V8_CR4_OK');",
+             a.equal(c.dispatch(0,7n),17n);a.equal(c.dispatch(1,7n),21n);\
+             a.equal(b.bulk_ct(90),90);{inv_js}console.log('V8_R8_OK');",
             u8_js(&poly_m),
-            u8_js(&ci_m)
+            u8_js(&ci_m),
+            u8_js(&blk_m)
         ))?,
-        "V8_CR4_OK"
+        "V8_R8_OK"
     );
     let s64_edge = [
         63,

@@ -1,13 +1,11 @@
 //! 1-bit `#secret` constant-time ARMv8.4-DIT CFG fixed-point verifier over decoded AArch64 machine code
-//! (`PortCaps = []`).
-//!
-//! Enforces ARMv8.4-DIT instruction whitelisting, strict `SP`/`X29 (FP)` frame-locking & anti-aliasing
-//! (across `ADD`/`SUB`/`ADDS`/`SUBS`/`CMP`/`CSEL`/`LDR`/`STR`/`LDUR`/`STUR`/`STP`/`LDP`), public shift
-//! counts, unrelocated `ADR`/`ADRP` and out-of-bounds `B` rejection, heap `store -> mem_sec -> load`
-//! tainting, `BL` cleanliness, post-terminator code rejection, `MSR DIT` bracketing, and full register +
-//! spill scrubbing before exit.
+//! enforcing entry/post-`BL` NZCV hygiene, `X29`/`X30`/`SP` frame & slot integrity (`PortCaps = []`).
 
 import ct_verify_rules.{
+  any_slot_tainted,
+  canon_stack_slot,
+  check_ct_pair_slots,
+  check_ct_single_slot,
   check_ct_sp_fp_aliasing,
   is_ct_epilogue_allowed,
   is_ct_epilogue_entry,
@@ -15,6 +13,7 @@ import ct_verify_rules.{
   next_ct_fp_saved,
   reg_is_sec,
   set_reg_sec,
+  store_slot_sec,
 };
 
 import decode.{decode_word};
@@ -23,23 +22,13 @@ import encode.{ArmInst};
 
 import isa_tiers.{fill_i, gi, op_is_dit_whitelisted, set_i};
 
-/// Result of 1-bit `#secret` constant-time DIT trace verification over decoded `.text` words.
-///
-/// ## Fields
-/// - [ok]: `true` iff every `@cryptosafe` ARMv8.4-DIT rule holds on decoded machine code.
-/// - [error_code]: `0` ok; `1` decode error, `2` non-DIT opcode / secret shift count, `3` secret branch/PC
-///   leak, `4` secret memory address / `SP`/`FP` aliasing leak, `5` missing/unbalanced `MSR DIT` / frame /
-///   epilogue / post-terminator / relocation violation, `6` unscrubbed secret at exit.
-/// - [dit_enable_count]: Number of `MSR DIT, #1` words observed.
-/// - [dit_disable_count]: Number of `MSR DIT, #0` words observed.
-/// - [csel_count]: Number of branchless `CSEL` micro-ops observed.
 struct CtReport { ok: bool, error_code: int, dit_enable_count: int, dit_disable_count: int, csel_count: int }
 
-/// Internal abstract state threaded through the CFG fixed-point verifier.
 local struct CtState {
   err: int,
   reg_taint: int,
   flag_taint: bool,
+  flag_dirty: bool,
   mem_sec: bool,
   slot_taint: [int],
   slot_ever: [int],
@@ -47,6 +36,8 @@ local struct CtState {
   sp_d: int,
   fp_saved: int,
   fp_set: bool,
+  fp_slot: int,
+  lr_slot: int,
   frame_locked: bool,
   in_epilogue: bool,
   dit_on: bool,
@@ -58,116 +49,108 @@ local struct CtState {
   saw_exit: bool,
 }
 
-/// Checks whether any stack spill slot in [slot_taint] still holds an unwiped secret.
-local any_slot_tainted(slot_taint: [int]) -> bool = loop k {
-  initial .found = false;
-  while k < slot_taint.len && !found;
-  if gi(slot_taint, k, 0) != 0 {
-    found' = true;
-  };
-}.found;
-
-/// Computes canonical stack slot index strictly inside the active frame (`rel < 0`, 8-byte aligned).
-local canon_stack_slot(sp_d: int, imm: int) -> int {
-  rel = sp_d + imm;
-  if imm >= 0 && rel < 0 && (0 - rel) mod 8 == 0 then (0 - rel) div 8 else -1
-}
-
-/// Grows [xs] to cover [slot] and writes [val] preserving `RC=1` in-place reuse.
-local write_slot_dyn(xs: [int], slot: int, val: int) -> [int] = if slot < 0 { xs } else {
-  grown = loop {
-    initial .out = xs;
-    while out.len <= slot;
-    out' = out.push(0);
-  }.out;
-  set_i(grown, slot, val)
-};
-
-/// Writes 1-bit taint [sec] into canonical stack slot [slot], updating monotonic version on first taint.
-local store_slot_sec(st: [int], ever: [int], ver: int, slot: int, sec: int) -> ([int], [int], int) = if slot
-  < 0 { (st, ever, ver) } else {
-  nst = write_slot_dyn(st, slot, sec);
-  if sec != 0 && gi(ever, slot, 0) == 0 { (nst, write_slot_dyn(ever, slot, 1), ver + 1) } else {
-    (nst, ever, ver)
-  }
-};
-
-/// Checks whether instruction [inst] leaks a secret into control flow (`B.cond`/`CBZ`/`CBNZ`).
 local is_secret_branch(inst: ArmInst, reg_taint: int, flag_taint: bool) -> bool = inst.op == 67 && flag_taint
   || (inst.op == 68 || inst.op == 69) && reg_is_sec(reg_taint, inst.rd);
 
-/// Steps 1-bit `#secret` taint across GPR memory ops (`LDR`/`STR`/`LDUR`/`STUR`/`STP`/`LDP`, `28..=37`).
+local step_ct_mem_single(s: CtState, inst: ArmInst, pc: int, nfp: int) -> CtState {
+  op = inst.op;
+  slot = if inst.rn == 31 then canon_stack_slot(s.sp_d, inst.imm) else -1;
+  (sl_err, nfps, nlrs) = if inst.rn == 31 && slot >= 0 then check_ct_single_slot(
+    inst,
+    s.fp_slot,
+    s.lr_slot,
+    slot,
+  ) else (0, s.fp_slot, s.lr_slot);
+  if inst.rn == 31 && slot < 0 { s with { err = 5 } } else if sl_err != 0 {
+    s with { err = sl_err }
+  } else if op == 28 || op == 30 || op == 32 {
+    s_sec = if inst.rn == 31 then gi(s.slot_taint, slot, 0) != 0 else s.mem_sec;
+    e_ld = if s_sec && !s.dit_on then 5 else 0;
+    rt1 = set_reg_sec(s.reg_taint, inst.rd, s_sec);
+    s with { err = e_ld, reg_taint = rt1, fp_saved = nfp, fp_slot = nfps, lr_slot = nlrs, next_pc = pc + 1 }
+  } else {
+    v_sec = inst.rd != 31 && reg_is_sec(s.reg_taint, inst.rd);
+    e_st = if v_sec && !s.dit_on then 5 else 0;
+    if inst.rn == 31 {
+      (nst, nev, nvr) = store_slot_sec(s.slot_taint, s.slot_ever, s.slot_ver, slot, if v_sec then 1 else 0);
+      s with {
+        err = e_st,
+        slot_taint = nst,
+        slot_ever = nev,
+        slot_ver = nvr,
+        fp_saved = nfp,
+        fp_slot = nfps,
+        lr_slot = nlrs,
+        next_pc = pc + 1,
+      }
+    } else { s with { err = e_st, mem_sec = s.mem_sec || v_sec, fp_saved = nfp, next_pc = pc + 1 } }
+  }
+}
+
+local step_ct_mem_pair(s: CtState, inst: ArmInst, pc: int, nfp: int) -> CtState {
+  op = inst.op;
+  is_ld = op == 35 || op == 37;
+  pre_sp = if op == 34 && inst.rn == 31 then s.sp_d + inst.imm else s.sp_d;
+  post_sp = if op == 35 && inst.rn == 31 then s.sp_d + inst.imm else pre_sp;
+  off0 = if op == 34 || op == 35 then 0 else inst.imm;
+  sl0 = if inst.rn == 31 then canon_stack_slot(pre_sp, off0) else -1;
+  sl1 = if inst.rn == 31 then canon_stack_slot(pre_sp, off0 + 8) else -1;
+  (sl_err, nfps, nlrs) = if inst.rn == 31 && sl0 >= 0 && sl1 >= 0 then check_ct_pair_slots(
+    inst,
+    s.fp_slot,
+    s.lr_slot,
+    sl0,
+    sl1,
+  ) else (0, s.fp_slot, s.lr_slot);
+  if inst.rn == 31 && (sl0 < 0 || sl1 < 0 || post_sp > 0 || post_sp mod 16 != 0) {
+    s with { err = 5 }
+  } else if sl_err != 0 { s with { err = sl_err } } else if is_ld {
+    s0 = if inst.rn == 31 then gi(s.slot_taint, sl0, 0) != 0 else s.mem_sec;
+    s1 = if inst.rn == 31 then gi(s.slot_taint, sl1, 0) != 0 else s.mem_sec;
+    e_ld = if (s0 || s1) && !s.dit_on then 5 else 0;
+    rt1 = set_reg_sec(set_reg_sec(s.reg_taint, inst.rd, s0), inst.ra, s1);
+    s with {
+      err = e_ld,
+      reg_taint = rt1,
+      sp_d = post_sp,
+      fp_saved = nfp,
+      fp_slot = nfps,
+      lr_slot = nlrs,
+      next_pc = pc + 1,
+    }
+  } else {
+    v0 = inst.rd != 31 && reg_is_sec(s.reg_taint, inst.rd);
+    v1 = inst.ra != 31 && reg_is_sec(s.reg_taint, inst.ra);
+    e_st = if (v0 || v1) && !s.dit_on then 5 else 0;
+    if inst.rn == 31 {
+      (st1, ev1, vr1) = store_slot_sec(s.slot_taint, s.slot_ever, s.slot_ver, sl0, if v0 then 1 else 0);
+      (st2, ev2, vr2) = store_slot_sec(st1, ev1, vr1, sl1, if v1 then 1 else 0);
+      s with {
+        err = e_st,
+        slot_taint = st2,
+        slot_ever = ev2,
+        slot_ver = vr2,
+        sp_d = post_sp,
+        fp_saved = nfp,
+        fp_slot = nfps,
+        lr_slot = nlrs,
+        next_pc = pc + 1,
+      }
+    } else {
+      s with { err = e_st, mem_sec = s.mem_sec || v0 || v1, sp_d = post_sp, fp_saved = nfp, next_pc = pc + 1 }
+    }
+  }
+}
+
 local step_ct_mem(s: CtState, inst: ArmInst, pc: int) -> CtState {
   op = inst.op;
   addr_sec = reg_is_sec(s.reg_taint, inst.rn) || (op == 30 || op == 31) && reg_is_sec(s.reg_taint, inst.rm);
   nfp = next_ct_fp_saved(inst, s.fp_saved);
-  if addr_sec { s with { err = 4 } } else if op <= 33 {
-    slot = if inst.rn == 31 then canon_stack_slot(s.sp_d, inst.imm) else -1;
-    if inst.rn == 31 && slot < 0 { s with { err = 5 } } else if op == 28 || op == 30 || op == 32 {
-      s_sec = if inst.rn == 31 then gi(s.slot_taint, slot, 0) != 0 else s.mem_sec;
-      e_ld = if s_sec && !s.dit_on then 5 else 0;
-      rt1 = set_reg_sec(s.reg_taint, inst.rd, s_sec);
-      s with { err = e_ld, reg_taint = rt1, fp_saved = nfp, next_pc = pc + 1 }
-    } else {
-      v_sec = inst.rd != 31 && reg_is_sec(s.reg_taint, inst.rd);
-      e_st = if v_sec && !s.dit_on then 5 else 0;
-      if inst.rn == 31 {
-        (nst, nev, nvr) = store_slot_sec(s.slot_taint, s.slot_ever, s.slot_ver, slot, if v_sec then 1 else 0);
-        s with {
-          err = e_st,
-          slot_taint = nst,
-          slot_ever = nev,
-          slot_ver = nvr,
-          fp_saved = nfp,
-          next_pc = pc + 1,
-        }
-      } else { s with { err = e_st, mem_sec = s.mem_sec || v_sec, fp_saved = nfp, next_pc = pc + 1 } }
-    }
-  } else {
-    is_ld = op == 35 || op == 37;
-    pre_sp = if op == 34 && inst.rn == 31 then s.sp_d + inst.imm else s.sp_d;
-    post_sp = if op == 35 && inst.rn == 31 then s.sp_d + inst.imm else pre_sp;
-    off0 = if op == 34 || op == 35 then 0 else inst.imm;
-    sl0 = if inst.rn == 31 then canon_stack_slot(pre_sp, off0) else -1;
-    sl1 = if inst.rn == 31 then canon_stack_slot(pre_sp, off0 + 8) else -1;
-    if inst.rn == 31 && (sl0 < 0 || sl1 < 0 || post_sp > 0 || post_sp mod 16 != 0) {
-      s with { err = 5 }
-    } else if is_ld {
-      s0 = if inst.rn == 31 then gi(s.slot_taint, sl0, 0) != 0 else s.mem_sec;
-      s1 = if inst.rn == 31 then gi(s.slot_taint, sl1, 0) != 0 else s.mem_sec;
-      e_ld = if (s0 || s1) && !s.dit_on then 5 else 0;
-      rt1 = set_reg_sec(set_reg_sec(s.reg_taint, inst.rd, s0), inst.ra, s1);
-      s with { err = e_ld, reg_taint = rt1, sp_d = post_sp, fp_saved = nfp, next_pc = pc + 1 }
-    } else {
-      v0 = inst.rd != 31 && reg_is_sec(s.reg_taint, inst.rd);
-      v1 = inst.ra != 31 && reg_is_sec(s.reg_taint, inst.ra);
-      e_st = if (v0 || v1) && !s.dit_on then 5 else 0;
-      if inst.rn == 31 {
-        (st1, ev1, vr1) = store_slot_sec(s.slot_taint, s.slot_ever, s.slot_ver, sl0, if v0 then 1 else 0);
-        (st2, ev2, vr2) = store_slot_sec(st1, ev1, vr1, sl1, if v1 then 1 else 0);
-        s with {
-          err = e_st,
-          slot_taint = st2,
-          slot_ever = ev2,
-          slot_ver = vr2,
-          sp_d = post_sp,
-          fp_saved = nfp,
-          next_pc = pc + 1,
-        }
-      } else {
-        s with {
-          err = e_st,
-          mem_sec = s.mem_sec || v0 || v1,
-          sp_d = post_sp,
-          fp_saved = nfp,
-          next_pc = pc + 1,
-        }
-      }
-    }
+  if addr_sec { s with { err = 4 } } else if op <= 33 { step_ct_mem_single(s, inst, pc, nfp) } else {
+    step_ct_mem_pair(s, inst, pc, nfp)
   }
 }
 
-/// Steps 1-bit `#secret` taint across GPR ALU, shifts, `NEG`, `MADD`, `CSEL`, `CSET`, `MOV*`, and bitops.
 local step_ct_alu(s: CtState, inst: ArmInst, pc: int, first: bool) -> CtState {
   op = inst.op;
   if op == 17 && inst.rd == inst.rn && inst.rn == inst.rm {
@@ -175,7 +158,7 @@ local step_ct_alu(s: CtState, inst: ArmInst, pc: int, first: bool) -> CtState {
   } else if (op == 18 || op == 19 || op == 20) && reg_is_sec(s.reg_taint, inst.rm) {
     s with { err = 2 }
   } else if op == 21 {
-    if !s.dit_on { s with { err = 5 } } else {
+    if !s.dit_on { s with { err = 5 } } else if s.flag_dirty { s with { err = 4 } } else {
       d_sec = s.flag_taint || reg_is_sec(s.reg_taint, inst.rn) || reg_is_sec(s.reg_taint, inst.rm);
       s with {
         reg_taint = set_reg_sec(s.reg_taint, inst.rd, d_sec),
@@ -185,10 +168,17 @@ local step_ct_alu(s: CtState, inst: ArmInst, pc: int, first: bool) -> CtState {
     }
   } else if op == 4 || op == 9 {
     f_sec = reg_is_sec(s.reg_taint, inst.rn) || op == 9 && reg_is_sec(s.reg_taint, inst.rm);
-    s with { err = if f_sec && !s.dit_on then 5 else 0, flag_taint = f_sec, next_pc = pc + 1 }
+    s with {
+      err = if f_sec && !s.dit_on then 5 else 0,
+      flag_taint = f_sec,
+      flag_dirty = false,
+      next_pc = pc + 1,
+    }
   } else if op == 22 {
-    e_c = if s.flag_taint && !s.dit_on then 5 else 0;
-    s with { err = e_c, reg_taint = set_reg_sec(s.reg_taint, inst.rd, s.flag_taint), next_pc = pc + 1 }
+    if s.flag_dirty { s with { err = 4 } } else {
+      e_c = if s.flag_taint && !s.dit_on then 5 else 0;
+      s with { err = e_c, reg_taint = set_reg_sec(s.reg_taint, inst.rd, s.flag_taint), next_pc = pc + 1 }
+    }
   } else if op == 23 || op == 25 || op == 26 || op == 27 {
     s with { reg_taint = set_reg_sec(s.reg_taint, inst.rd, false), next_pc = pc + 1 }
   } else if op == 24 {
@@ -211,12 +201,12 @@ local step_ct_alu(s: CtState, inst: ArmInst, pc: int, first: bool) -> CtState {
       err = e_op,
       reg_taint = set_reg_sec(s.reg_taint, inst.rd, s_sec),
       flag_taint = if sets_f then s_sec else s.flag_taint,
+      flag_dirty = if sets_f then false else s.flag_dirty,
       next_pc = pc + 1,
     }
   }
 }
 
-/// Steps 1-bit `#secret` constant-time abstract interpretation across one decoded `ArmInst` at [pc].
 local step_ct_inst(
   s: CtState,
   inst: ArmInst,
@@ -251,17 +241,15 @@ local step_ct_inst(
           s0 with { dit_on = false, dit_dis = if first then s0.dit_dis + 1 else s0.dit_dis, next_pc = pc + 1 }
         }
       } else if op == 72 {
-        e_ret = if s0.dit_on || s0.sp_d != 0 || s0.fp_saved != 0 then 5 else if bitAnd(
-          s0.reg_taint,
-          2147483646,
-        )
-          != 0
+        e_ret = if inst.rn != 30 then if reg_is_sec(s0.reg_taint, inst.rn) then 3 else 5 else if s0.dit_on
+          || s0.sp_d != 0
+          || s0.fp_saved != 0 then 5 else if bitAnd(s0.reg_taint, 2147483646) != 0
           || any_slot_tainted(s0.slot_taint)
           || s0.mem_sec then 6 else 0;
         s0 with { err = e_ret, active = false, saw_exit = e_ret == 0 }
       } else if op == 65 {
         tgt = pc + inst.imm div 4;
-        is_ext_tail = inst.imm == 0 || is_rel || tgt == 0 && s0.sp_d == 0 && s0.fp_saved == 0;
+        is_ext_tail = is_rel || tgt == 0 && inst.imm != 0 && s0.sp_d == 0 && s0.fp_saved == 0;
         if is_ext_tail && s0.sp_d == 0 && s0.fp_saved == 0 {
           e_tail = if s0.dit_on then 5 else if bitAnd(s0.reg_taint, 2147483647) != 0
             || any_slot_tainted(s0.slot_taint)
@@ -271,12 +259,24 @@ local step_ct_inst(
           s0 with { next_pc = tgt }
         }
       } else if op == 66 {
-        bad_bl = !s0.dit_on
+        tgt = pc + inst.imm div 4;
+        rel_ok = is_rel || inst.imm != 0 && tgt >= 0 && tgt < n;
+        bad_bl = !rel_ok
+          || !s0.dit_on
           || s0.in_epilogue
           || s0.fp_saved != 3
           || s0.mem_sec
-          || bitAnd(s0.reg_taint, 262143) != 0;
-        if bad_bl { s0 with { err = 5 } } else { s0 with { flag_taint = false, next_pc = pc + 1 } }
+          || bitAnd(s0.reg_taint, 524287) != 0;
+        if bad_bl { s0 with { err = 5 } } else {
+          s0 with {
+            reg_taint = bitOr(s0.reg_taint, 524287),
+            flag_taint = true,
+            flag_dirty = true,
+            dit_on = false,
+            mem_sec = true,
+            next_pc = pc + 1,
+          }
+        }
       } else if op <= 27 || op >= 56 && op <= 58 { step_ct_alu(s0, inst, pc, first) } else {
         s0 with { next_pc = pc + 1 }
       }
@@ -284,7 +284,6 @@ local step_ct_inst(
   }
 }
 
-/// Scans all words in [words] for decode, non-DIT opcode, or unvisited/post-terminator dead-code errors.
 local scan_dead_ct_err(words: [int], seen: [int], err: int) -> int = loop i {
   initial .e = err;
   while i < words.len && e == 0;
@@ -298,13 +297,13 @@ local scan_dead_ct_err(words: [int], seen: [int], err: int) -> int = loop i {
   };
 }.e;
 
-/// Constructs the initial [CtState] for `@cryptosafe` verification with incoming [secret_arg_mask].
 local init_ct_state(secret_arg_mask: int) -> CtState {
   e: [int] = [];
   CtState(
     err: 0,
     reg_taint: bitAnd(secret_arg_mask, 255),
-    flag_taint: false,
+    flag_taint: true,
+    flag_dirty: true,
     mem_sec: false,
     slot_taint: e,
     slot_ever: e,
@@ -312,6 +311,8 @@ local init_ct_state(secret_arg_mask: int) -> CtState {
     sp_d: 0,
     fp_saved: 0,
     fp_set: false,
+    fp_slot: -1,
+    lr_slot: -1,
     frame_locked: false,
     in_epilogue: false,
     dit_on: false,
@@ -324,31 +325,30 @@ local init_ct_state(secret_arg_mask: int) -> CtState {
   )
 }
 
-/// Verifies 1-bit `#secret` constant-time ARMv8.4-DIT trace independence via CFG fixed-point over [words]
-/// with explicit relocated byte offsets [reloc_offs].
-///
-/// ## Params
-/// - [words]: Emitted 32-bit machine-code words of a `@cryptosafe` function.
-/// - [reloc_offs]: Relocated byte offsets (`pc * 4`) authorized for external `B` / `ADRP`.
-/// - [secret_arg_mask]: Bitmask of `#secret`-tainted incoming argument registers (`x0..x7`).
-///
-/// ## Returns
-/// Structured [CtReport] verdict.
+local pack_ct_meta(s: CtState) -> int = s.fp_saved
+  + (if s.fp_set then 4 else 0)
+  + (if s.in_epilogue then 8 else 0)
+  + (if s.dit_on then 16 else 0);
+
+/// Builds a `Map(int, int)` lookup table of authorized relocated byte offsets.
+local mk_rel_set(reloc_offs: [int]) -> Map(int, int) = loop k {
+  initial .m: Map(int, int) = Map();
+  while k < reloc_offs.len;
+  m' = m.set(gi(reloc_offs, k, -1), 1);
+}.m;
+
 verify_ct_dit_with_relocs(words: [int], reloc_offs: [int], secret_arg_mask: int) -> CtReport = if words.len
   == 0 { CtReport(ok: false, error_code: 5, dit_enable_count: 0, dit_disable_count: 0, csel_count: 0) } else {
   n = words.len;
-  rel_set = loop k {
-    initial .m: Map(int, int) = Map();
-    while k < reloc_offs.len;
-    m' = m.set(gi(reloc_offs, k, -1), 1);
-  }.m;
+  rel_set = mk_rel_set(reloc_offs);
   res = loop {
     initial .s = init_ct_state(secret_arg_mask);
     initial .seen = fill_i(n, 0);
     initial pc_reg = fill_i(n, 0);
     initial pc_flg = fill_i(n, 0);
+    initial pc_fdy = fill_i(n, 0);
     initial pc_mem = fill_i(n, 0);
-    initial pc_dit = fill_i(n, 0);
+    initial pc_meta = fill_i(n, 0);
     initial pc_sp = fill_i(n, 0);
     initial pc_sver = fill_i(n, 0);
     while s.err == 0 && s.active;
@@ -356,24 +356,36 @@ verify_ct_dit_with_relocs(words: [int], reloc_offs: [int], secret_arg_mask: int)
     if pc < 0 || pc >= n {
       s' = s with { err = 5, active = false };
     } else if gi(seen, pc, 0) != 0 {
-      d_bit = if s.dit_on then 1 else 0;
+      meta = pack_ct_meta(s);
       f_bit = if s.flag_taint then 1 else 0;
+      fd_bit = if s.flag_dirty then 1 else 0;
       m_bit = if s.mem_sec then 1 else 0;
-      if gi(pc_dit, pc, 0) != d_bit || gi(pc_sp, pc, 0) != s.sp_d {
+      if gi(pc_meta, pc, 0) != meta || gi(pc_sp, pc, 0) != s.sp_d {
         s' = s with { err = 5, active = false };
       } else {
         m_reg = bitOr(gi(pc_reg, pc, 0), s.reg_taint);
         m_flg = bitOr(gi(pc_flg, pc, 0), f_bit);
+        m_fdy = bitOr(gi(pc_fdy, pc, 0), fd_bit);
         m_mem = bitOr(gi(pc_mem, pc, 0), m_bit);
         sv_chg = gi(pc_sver, pc, 0) != s.slot_ver;
-        if m_reg == gi(pc_reg, pc, 0) && m_flg == gi(pc_flg, pc, 0) && m_mem == gi(pc_mem, pc, 0) && !sv_chg {
+        if m_reg == gi(pc_reg, pc, 0)
+          && m_flg == gi(pc_flg, pc, 0)
+          && m_fdy == gi(pc_fdy, pc, 0)
+          && m_mem == gi(pc_mem, pc, 0)
+          && !sv_chg {
           s' = s with { active = false };
         } else {
           pc_reg' = set_i(pc_reg, pc, m_reg);
           pc_flg' = set_i(pc_flg, pc, m_flg);
+          pc_fdy' = set_i(pc_fdy, pc, m_fdy);
           pc_mem' = set_i(pc_mem, pc, m_mem);
           pc_sver' = set_i(pc_sver, pc, s.slot_ver);
-          s_in = s with { reg_taint = m_reg, flag_taint = m_flg != 0, mem_sec = m_mem != 0 };
+          s_in = s with {
+            reg_taint = m_reg,
+            flag_taint = m_flg != 0,
+            flag_dirty = m_fdy != 0,
+            mem_sec = m_mem != 0,
+          };
           s' = step_ct_inst(s_in, decode_word(gi(words, pc, -1)), pc, n, false, rel_set);
         };
       };
@@ -381,8 +393,9 @@ verify_ct_dit_with_relocs(words: [int], reloc_offs: [int], secret_arg_mask: int)
       seen' = set_i(seen, pc, 1);
       pc_reg' = set_i(pc_reg, pc, s.reg_taint);
       pc_flg' = set_i(pc_flg, pc, if s.flag_taint then 1 else 0);
+      pc_fdy' = set_i(pc_fdy, pc, if s.flag_dirty then 1 else 0);
       pc_mem' = set_i(pc_mem, pc, if s.mem_sec then 1 else 0);
-      pc_dit' = set_i(pc_dit, pc, if s.dit_on then 1 else 0);
+      pc_meta' = set_i(pc_meta, pc, pack_ct_meta(s));
       pc_sp' = set_i(pc_sp, pc, s.sp_d);
       pc_sver' = set_i(pc_sver, pc, s.slot_ver);
       s' = step_ct_inst(s, decode_word(gi(words, pc, -1)), pc, n, true, rel_set);
@@ -401,14 +414,6 @@ verify_ct_dit_with_relocs(words: [int], reloc_offs: [int], secret_arg_mask: int)
   )
 };
 
-/// Verifies 1-bit `#secret` constant-time ARMv8.4-DIT trace independence over [words] (zero external relocs).
-///
-/// ## Params
-/// - [words]: Emitted 32-bit machine-code words of a `@cryptosafe` function.
-/// - [secret_arg_mask]: Bitmask of `#secret`-tainted incoming argument registers (`x0..x7`).
-///
-/// ## Returns
-/// Structured [CtReport] verdict.
 verify_ct_dit(words: [int], secret_arg_mask: int) -> CtReport = verify_ct_dit_with_relocs(
   words,
   [],

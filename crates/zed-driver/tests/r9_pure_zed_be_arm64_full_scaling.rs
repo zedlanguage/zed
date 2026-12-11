@@ -41,6 +41,9 @@ struct Arm64BenchJit {
     jit: JitModule,
     sym_enc_dec: SymId,
     sym_build_cfg: SymId,
+    sym_build_dia: SymId,
+    sym_build_comb: SymId,
+    sym_val_dag: SymId,
     sym_lower_emit: SymId,
     sym_o1_dit: SymId,
 }
@@ -90,6 +93,9 @@ fn compile_bench_jit() -> Result<Arm64BenchJit, Box<dyn Error>> {
         jit,
         sym_enc_dec: sym("bench_encode_decode")?,
         sym_build_cfg: sym("bench_build_cfg")?,
+        sym_build_dia: sym("bench_build_diamond_cfg")?,
+        sym_build_comb: sym("bench_build_comb_cfg")?,
+        sym_val_dag: sym("bench_validate_dag_cfg")?,
         sym_lower_emit: sym("bench_lower_and_emit")?,
         sym_o1_dit: sym("bench_o1_isa_dit")?,
     })
@@ -240,6 +246,59 @@ fn arm64_full_regalloc_lower_and_dual_obj_emit_pmu_scaling() -> BenchRes {
         BytesExpectation::MustAllocate,
         PREFERRED_RATIO,
         PREFERRED_RATIO,
+    )
+}
+
+fn run_dom_dag_bench(b: &Arm64BenchJit, name: &str, build_sym: SymId, min_blocks: i64) -> BenchRes {
+    let rep = check_scaling(
+        name,
+        64,
+        3,
+        |n| {
+            let mut ctx = RtContext::new(DEFAULT_STACK_LIMIT);
+            let nw = OwnedWord::int(n as i64);
+            let fn_word = b.jit.call_by_name_owned(build_sym, &mut ctx, &[&nw]).ok();
+            assert!(fn_word.is_some());
+            CfgFixture {
+                ctx: RefCell::new(ctx),
+                fn_word,
+                n,
+            }
+        },
+        |fx| {
+            if let Some(fw) = fx.fn_word.as_ref() {
+                let mut ctx = fx.ctx.borrow_mut();
+                let nb = call_i64(&b.jit, b.sym_val_dag, &mut ctx, &[fw]);
+                assert!(nb >= min_blocks, "unexpected dom DAG blocks {nb}");
+                black_box(nb);
+            }
+        },
+    )?;
+    rep.assert_work(WorkExpectation::Linear { min_ratio: 5.0 })?;
+    // O((B + E) log B) Lengauer-Tarjan dominators stay strictly below HARD_LIMIT_RATIO (< 10.5x)
+    // on worst-case diamond-ladder and comb DAGs where Cooper-Harvey-Kennedy blows up to ~40x.
+    verify_report(
+        &rep,
+        BytesExpectation::MustAllocate,
+        HARD_LIMIT_RATIO,
+        HARD_LIMIT_RATIO,
+    )
+}
+
+#[test]
+fn arm64_full_lengauer_tarjan_diamond_and_comb_dag_pmu_scaling() -> BenchRes {
+    let b = compile_bench_jit()?;
+    run_dom_dag_bench(
+        &b,
+        "arm64_full_ir_dom_diamond_ladder_64_to_512",
+        b.sym_build_dia,
+        195,
+    )?;
+    run_dom_dag_bench(
+        &b,
+        "arm64_full_ir_dom_comb_dag_64_to_512",
+        b.sym_build_comb,
+        130,
     )
 }
 

@@ -1,11 +1,10 @@
-//! Opcode-level 1-bit `#secret` constant-time taint transfer rules for Wasm 2.0, WasmGC, and SIMD128
-//! (`PortCaps = []`).
+//! Opcode-level 1-bit `#secret` constant-time taint transfer rules for Wasm 2.0, WasmGC, Bulk-Memory, and
+//! SIMD128 (`PortCaps = []`).
 
 import leb128.{decode_sleb32, decode_sleb64, decode_uleb32, get_byte, set_byte};
 
 import validate_mod_types.{WasmModMeta, ty_fld};
 
-/// Mutable 1-bit `#secret` taint state for one Wasm function body.
 struct CtBodySt {
   ok: bool,
   pos: int,
@@ -17,6 +16,7 @@ struct CtBodySt {
   tver: int,
   fk: [int],
   fr: [int],
+  frt: [int],
   fh: [int],
   fu: [int],
   lpc: [int],
@@ -24,16 +24,13 @@ struct CtBodySt {
   fd: int,
 }
 
-/// Marks [st] failed in one shared helper (minimizes AOT codegen size).
 fail_ct(st: CtBodySt) -> CtBodySt = st with { ok = false };
 
-/// Pushes taint bit [t] (`0` or `1`) onto [st]'s stack.
 ct_push(st: CtBodySt, t: int) -> CtBodySt = if !st.ok { st } else {
   ns = if st.sp < st.stk.len then set_byte(st.stk, st.sp, t) else st.stk.push(t);
   st with { stk = ns, sp = st.sp + 1 }
 };
 
-/// Pops top taint bit from [st]'s stack (`0` when unreachable/polymorphic).
 ct_pop(st: CtBodySt) -> (CtBodySt, int) = if !st.ok { (st, 0) } else {
   h = get_byte(st.fh, st.fd, 0);
   if st.sp > h { (st with { sp = st.sp - 1 }, get_byte(st.stk, st.sp - 1, 0)) } else if get_byte(
@@ -44,33 +41,38 @@ ct_pop(st: CtBodySt) -> (CtBodySt, int) = if !st.ok { (st, 0) } else {
     != 0 { (st, 0) } else { (fail_ct(st), 0) }
 };
 
-/// Marks active control frame unreachable/polymorphic.
 ct_unr(st: CtBodySt) -> CtBodySt = st with { sp = get_byte(st.fh, st.fd, 0), fu = set_byte(st.fu, st.fd, 1) };
 
-/// Sets local [idx] taint monotonically (`0 -> 1` bumps `tver`) when [mono], or exact overwrite otherwise.
 local ct_set_loc(st: CtBodySt, idx: int, t: int, mono: bool) -> CtBodySt {
   prev = get_byte(st.loc, idx, 0);
   nv = if mono then bitOr(prev, t) else t;
   st with { loc = set_byte(st.loc, idx, nv), tver = st.tver + (if nv != prev && nv != 0 then 1 else 0) }
 }
 
-/// Sets global [idx] taint monotonically (`0 -> 1` bumps `tver`).
 local ct_set_glob(st: CtBodySt, idx: int, t: int) -> CtBodySt {
   prev = get_byte(st.glob, idx, 0);
   nv = bitOr(prev, t);
   st with { glob = set_byte(st.glob, idx, nv), tver = st.tver + (if nv != prev then 1 else 0) }
 }
 
-/// Returns `true` iff any enclosing frame `0..=st.fd` is a `loop` (`fk == 2`).
-local in_any_loop(st: CtBodySt) -> bool = loop k {
-  initial .found = false;
-  while k <= st.fd && !found;
-  if get_byte(st.fk, k, 0) == 2 {
-    found' = true;
-  };
-}.found;
+step_ct_bulk_mem(bytes: [int], p: int, st: CtBodySt) -> CtBodySt = match decode_uleb32(bytes, p) {
+  #lebDecodeError -> fail_ct(st),
+  sd -> if sd.value == 10 {
+    (s1, nt) = ct_pop(st with { pos = sd.next_pos + 2 });
+    (s2, srct) = ct_pop(s1);
+    (s3, dstt) = ct_pop(s2);
+    if nt != 0 || srct != 0 || dstt != 0 then fail_ct(s3) else s3
+  } else if sd.value == 11 {
+    (s1, nt) = ct_pop(st with { pos = sd.next_pos + 1 });
+    (s2, vt) = ct_pop(s1);
+    (s3, dstt) = ct_pop(s2);
+    if nt != 0 || dstt != 0 { fail_ct(s3) } else {
+      nm = s3.mem_sec || vt != 0;
+      s3 with { mem_sec = nm, tver = s3.tver + (if nm && !s3.mem_sec then 1 else 0) }
+    }
+  } else { fail_ct(st) },
+};
 
-/// Steps parametric, local/global, linear memory, and constant instructions (`0x1A..=0x44`) under CT.
 step_ct_var_mem(bytes: [int], op: int, p: int, st: CtBodySt) -> CtBodySt {
   if op == 26 { ct_pop(st with { pos = p })[0] } else if op == 27 {
     (s1, tc) = ct_pop(st with { pos = p });
@@ -82,7 +84,7 @@ step_ct_var_mem(bytes: [int], op: int, p: int, st: CtBodySt) -> CtBodySt {
       #lebDecodeError -> fail_ct(st),
       ld -> if op == 32 { ct_push(st with { pos = ld.next_pos }, get_byte(st.loc, ld.value, 0)) } else {
         (s1, tv) = ct_pop(st with { pos = ld.next_pos });
-        s2 = ct_set_loc(s1, ld.value, tv, in_any_loop(s1));
+        s2 = ct_set_loc(s1, ld.value, tv, s1.fd > 0);
         if op == 34 then ct_push(s2, get_byte(s2.loc, ld.value, 0)) else s2
       },
     }
@@ -130,8 +132,6 @@ step_ct_var_mem(bytes: [int], op: int, p: int, st: CtBodySt) -> CtBodySt {
   } else { fail_ct(st) }
 }
 
-/// Steps scalar numeric/conversion opcodes (`0x45..=0xC4`) under `@cryptosafe` (forbids
-/// div/rem/FP/sec-shift).
 step_ct_num(op: int, p: int, st: CtBodySt) -> CtBodySt {
   is_div = op >= 109 && op <= 112 || op >= 127 && op <= 130;
   is_fp = op >= 91 && op <= 102 || op >= 139 && op <= 166 || op >= 168 && op <= 171 || op >= 174 && op <= 191;
@@ -154,38 +154,51 @@ step_ct_num(op: int, p: int, st: CtBodySt) -> CtBodySt {
   }
 }
 
-/// Steps WasmGC (`0xFB`) opcodes under `@cryptosafe` (forbids secret array index, propagates heap taint).
+/// Steps WasmGC array load/store/alloc sub-opcodes (`6, 7, 11..=14`) under `@cryptosafe`.
+local step_ct_gc_arr(bytes: [int], sub: int, q: int, st: CtBodySt) -> CtBodySt = match decode_uleb32(
+  bytes,
+  q,
+) {
+  #lebDecodeError -> fail_ct(st),
+  td -> if sub == 14 {
+    (s1, vt) = ct_pop(st with { pos = td.next_pos });
+    (s2, it) = ct_pop(s1);
+    (s3, rt) = ct_pop(s2);
+    if it != 0 || rt != 0 { fail_ct(s3) } else {
+      nm = s3.mem_sec || vt != 0;
+      s3 with { mem_sec = nm, tver = s3.tver + (if nm && !s3.mem_sec then 1 else 0) }
+    }
+  } else if sub >= 11 {
+    (s1, it) = ct_pop(st with { pos = td.next_pos });
+    (s2, rt) = ct_pop(s1);
+    if it != 0 || rt != 0 then fail_ct(s2) else ct_push(s2, if s2.mem_sec then 1 else 0)
+  } else {
+    (s1, lt) = ct_pop(st with { pos = td.next_pos });
+    if lt != 0 { fail_ct(s1) } else if sub == 7 { ct_push(s1, 0) } else {
+      (s2, vt) = ct_pop(s1);
+      nm = s2.mem_sec || vt != 0;
+      ct_push(s2 with { mem_sec = nm, tver = s2.tver + (if nm && !s2.mem_sec then 1 else 0) }, 0)
+    }
+  },
+};
+
 step_ct_gc(bytes: [int], p: int, st: CtBodySt, m: WasmModMeta) -> CtBodySt = match decode_uleb32(bytes, p) {
   #lebDecodeError -> fail_ct(st),
   gd -> {
     sub = gd.value;
     q = gd.next_pos;
-    if sub >= 11 && sub <= 14 {
-      match decode_uleb32(bytes, q) {
-        #lebDecodeError -> fail_ct(st),
-        td -> if sub == 14 {
-          (s1, vt) = ct_pop(st with { pos = td.next_pos });
-          (s2, it) = ct_pop(s1);
-          (s3, _) = ct_pop(s2);
-          if it != 0 { fail_ct(s3) } else {
-            nm = s3.mem_sec || vt != 0;
-            s3 with { mem_sec = nm, tver = s3.tver + (if nm && !s3.mem_sec then 1 else 0) }
-          }
-        } else {
-          (s1, it) = ct_pop(st with { pos = td.next_pos });
-          (s2, rt) = ct_pop(s1);
-          if it != 0 then fail_ct(s2) else ct_push(s2, bitOr(rt, if s2.mem_sec then 1 else 0))
-        },
-      }
-    } else if sub == 15 || sub == 28 || sub == 29 || sub == 30 {
+    if sub == 6 || sub == 7 || sub >= 11 && sub <= 14 { step_ct_gc_arr(bytes, sub, q, st) } else if sub
+      == 15 {
+      (s1, rt) = ct_pop(st with { pos = q });
+      if rt != 0 then fail_ct(s1) else ct_push(s1, 0)
+    } else if sub == 28 || sub == 29 || sub == 30 {
       (s1, t0) = ct_pop(st with { pos = q });
       ct_push(s1, t0)
-    } else if sub == 0 || sub == 1 || sub == 6 || sub == 7 || sub == 20 || sub == 22 {
+    } else if sub == 0 || sub == 1 || sub == 20 || sub == 22 {
       match decode_uleb32(bytes, q) {
         #lebDecodeError -> fail_ct(st),
         td -> {
-          npops = if sub == 0 then ty_fld(m, td.value, 2, 0) else if sub == 6 then 2 else if sub
-            == 1 then 0 else 1;
+          npops = if sub == 0 then ty_fld(m, td.value, 2, 0) else if sub == 1 then 0 else 1;
           spop = loop k {
             initial .cur = st with { pos = td.next_pos };
             initial .at = 0;
@@ -194,22 +207,31 @@ step_ct_gc(bytes: [int], p: int, st: CtBodySt, m: WasmModMeta) -> CtBodySt = mat
             cur' = ns;
             at' = bitOr(at, t);
           };
-          ct_push(spop.cur, spop.at)
+          if sub == 22 && spop.at != 0 { fail_ct(spop.cur) } else if sub == 0 {
+            nm = spop.cur.mem_sec || spop.at != 0;
+            s3 = spop.cur with {
+              mem_sec = nm,
+              tver = spop.cur.tver + (if nm && !spop.cur.mem_sec then 1 else 0),
+            };
+            ct_push(s3, 0)
+          } else { ct_push(spop.cur, spop.at) }
         },
       }
-    } else if sub == 2 || sub == 5 {
+    } else if sub >= 2 && sub <= 5 {
       match decode_uleb32(bytes, q) {
         #lebDecodeError -> fail_ct(st),
         td -> match decode_uleb32(bytes, td.next_pos) {
           #lebDecodeError -> fail_ct(st),
-          fd -> if sub == 2 {
+          fd -> if sub <= 4 {
             (s1, rt) = ct_pop(st with { pos = fd.next_pos });
-            ct_push(s1, bitOr(rt, if s1.mem_sec then 1 else 0))
+            if rt != 0 then fail_ct(s1) else ct_push(s1, if s1.mem_sec then 1 else 0)
           } else {
             (s1, vt) = ct_pop(st with { pos = fd.next_pos });
-            (s2, _) = ct_pop(s1);
-            nm = s2.mem_sec || vt != 0;
-            s2 with { mem_sec = nm, tver = s2.tver + (if nm && !s2.mem_sec then 1 else 0) }
+            (s2, rt) = ct_pop(s1);
+            if rt != 0 { fail_ct(s2) } else {
+              nm = s2.mem_sec || vt != 0;
+              s2 with { mem_sec = nm, tver = s2.tver + (if nm && !s2.mem_sec then 1 else 0) }
+            }
           },
         },
       }
@@ -217,8 +239,6 @@ step_ct_gc(bytes: [int], p: int, st: CtBodySt, m: WasmModMeta) -> CtBodySt = mat
   },
 };
 
-/// Steps SIMD128 (`0xFD`) opcodes under `@cryptosafe` (forbids FP SIMD, secret mem addr, secret
-/// swizzle/shift).
 step_ct_simd(bytes: [int], p: int, st: CtBodySt) -> CtBodySt = match decode_uleb32(bytes, p) {
   #lebDecodeError -> fail_ct(st),
   sd -> {

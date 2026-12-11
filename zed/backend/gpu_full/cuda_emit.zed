@@ -130,7 +130,8 @@ local cu_gemm_smem_hdr(spec: CuKernelSpec) -> Utf8String {
   tk = cu_int_str(spec.tile_k);
   sa = cu_int_str(spec.tile_k + spec.pad_a);
   sb = cu_int_str(spec.tile_n + spec.pad_b);
-  "  __shared__ float sA["
+  "  if (M <= 0 || N <= 0 || K < 0) return;\n"
+    ++ "  __shared__ float sA["
     ++ tm
     ++ "]["
     ++ sa
@@ -298,6 +299,7 @@ cu_emit_quant_fp8_mxfp8(spec: CuKernelSpec) -> Utf8String | CuEmitError {
       k_mx = "extern \"C\" __global__ void zed_mxfp8_dequant_f32(\n"
         ++ "    const uint8_t* __restrict__ payload, const uint8_t* __restrict__ scales_e8m0,\n"
         ++ "    float* __restrict__ out_f32, int num_blocks) {\n"
+        ++ "  if (num_blocks <= 0) return;\n"
         ++ "  int64_t gid = (int64_t)blockIdx.x * (int64_t)blockDim.x + (int64_t)threadIdx.x;\n"
         ++ "  if (gid < (int64_t)num_blocks * 32LL) {\n"
         ++ "    float sc = zed_decode_e8m0(scales_e8m0[gid >> 5]);\n"
@@ -320,6 +322,7 @@ cu_emit_warp_reduce(spec: CuKernelSpec) -> Utf8String | CuEmitError {
       "extern \"C\" __global__ void zed_warp_reduce_sum_f32(\n"
         ++ "    const float* __restrict__ in_vals, float* __restrict__ block_out,\n"
         ++ "    int n, ZedNanOrigin* nan_rec) {\n"
+        ++ "  if (n <= 0) return;\n"
         ++ "  __shared__ float warp_sums["
         ++ wpb
         ++ "];\n"

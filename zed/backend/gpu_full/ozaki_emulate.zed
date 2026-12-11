@@ -74,9 +74,40 @@ oze_garner_reconstruct(moduli: [int], invs: [int], residues: [int]) -> int | #in
   }
 }
 
+/// Verifies moduli ceiling `2..=251` and that exact dot-product magnitude fits strictly inside `(-P/2, P/2]`.
+local oze_crt_range_ok(ma: [int], mb: [int], moduli: [int]) -> bool {
+  prod = loop j {
+    initial .p = 1;
+    initial .ok = moduli.len > 0;
+    while j < moduli.len && ok;
+    mj = oze_get_i(moduli, j, 0);
+    if mj < 2 || mj > 251 {
+      ok' = false;
+    } else {
+      p' = p * mj;
+    };
+  };
+  if !prod.ok { false } else {
+    bound = loop k {
+      initial .s = 0;
+      while k < ma.len;
+      va = oze_get_i(ma, k, 0);
+      vb = oze_get_i(mb, k, 0);
+      aa = if va < 0 then -va else va;
+      ab = if vb < 0 then -vb else vb;
+      s' = s + aa * ab;
+    }.s;
+    2 * bound < prod.p
+  }
+}
+
 /// Bit-exact INT8 CRT dot product over verified [moduli] for 53-bit integer vectors [a] and [b].
 oze_dot_int8_crt(a: [int], b: [int], moduli: [int], invs: [int]) -> int | #invalidTableShape {
-  if a.len != b.len || a.len > 65536 || moduli.len < 1 || invs.len != moduli.len { #invalidTableShape } else {
+  if a.len != b.len
+    || a.len > 65536
+    || moduli.len < 1
+    || invs.len != moduli.len
+    || !oze_crt_range_ok(a, b, moduli) { #invalidTableShape } else {
     res_v = loop s {
       initial out: [int] = [];
       while s < moduli.len;
@@ -96,7 +127,11 @@ oze_dot_int8_crt(a: [int], b: [int], moduli: [int], invs: [int]) -> int | #inval
 
 /// Bit-exact 2-limb Karatsuba FP8 (`rank=3`, radix `16`) CRT dot product over verified [moduli].
 oze_dot_fp8_karatsuba_crt(a: [int], b: [int], moduli: [int], invs: [int]) -> int | #invalidTableShape {
-  if a.len != b.len || a.len > 32768 || moduli.len < 1 || invs.len != moduli.len { #invalidTableShape } else {
+  if a.len != b.len
+    || a.len > 32768
+    || moduli.len < 1
+    || invs.len != moduli.len
+    || !oze_crt_range_ok(a, b, moduli) { #invalidTableShape } else {
     res_v = loop s {
       initial out: [int] = [];
       while s < moduli.len;
@@ -180,33 +215,6 @@ local oze_vec_in_range(xs: [f64], frac_bits: int[0..=30]) -> bool {
       ok' = false;
     };
     ok
-  }
-}
-
-/// Verifies that the exact dot-product magnitude fits strictly inside `(-P/2, P/2]` (no CRT wrap).
-local oze_crt_range_ok(ma: [int], mb: [int], moduli: [int]) -> bool {
-  prod = loop j {
-    initial .p = 1;
-    initial .ok = moduli.len > 0;
-    while j < moduli.len && ok;
-    mj = oze_get_i(moduli, j, 0);
-    if mj < 2 {
-      ok' = false;
-    } else {
-      p' = p * mj;
-    };
-  };
-  if !prod.ok { false } else {
-    bound = loop k {
-      initial .s = 0;
-      while k < ma.len;
-      va = oze_get_i(ma, k, 0);
-      vb = oze_get_i(mb, k, 0);
-      aa = if va < 0 then -va else va;
-      ab = if vb < 0 then -vb else vb;
-      s' = s + aa * ab;
-    }.s;
-    2 * bound < prod.p
   }
 }
 

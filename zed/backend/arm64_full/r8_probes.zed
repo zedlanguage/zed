@@ -1,0 +1,329 @@
+//! Round-8 adversarial exploit probes (`ARM64-R8-1..4`) and worst-case `O(B log B)` Lengauer–Tarjan
+//! diamond-ladder & comb-DAG CFG benchmark builders for `zed/backend/arm64_full/` (`PortCaps = []`).
+
+import ct_verify.{verify_ct_dit, verify_ct_dit_with_relocs};
+
+import encode.{encode_inst, mk_inst};
+
+import ir.{IrFunc, validate_ir_func, vty_i64, vty_void};
+
+import isa_tiers.{cond_eq, fill_i, set_i};
+
+import lower.{arm64_compile_cfg_fn};
+
+import mop_verify.{verify_meets, verify_meets_with_relocs};
+
+import programs.{mk_base_fn};
+
+prog_bench_diamond_cfg(m: int) -> IrFunc {
+  cnt = if m < 4 then 4 else m;
+  nb = 3 * cnt + 3;
+  i = vty_i64();
+  v = vty_void();
+  st = loop b {
+    initial .ops: [int] = [];
+    initial .vty: [int] = [];
+    initial .blk: [int] = [];
+    initial .a0: [int] = [];
+    initial .a1: [int] = [];
+    initial .a2: [int] = [];
+    while b < nb;
+    if b == 0 {
+      ops' = ops.push(2).push(48);
+      vty' = vty.push(i).push(v);
+      blk' = blk.push(0).push(0);
+      a0' = a0.push(0).push(0);
+      a1' = a1.push(0).push(1);
+      a2' = a2.push(0).push(2);
+    } else {
+      rem = (b - 1) mod 3;
+      k = (b - 1) div 3;
+      blk' = blk.push(b);
+      vty' = vty.push(v);
+      if k < cnt && (rem == 0 || rem == 1) {
+        ops' = ops.push(48);
+        a0' = a0.push(0);
+        a1' = a1.push(b + 3);
+        a2' = a2.push(3 + 3 * k);
+      } else {
+        ops' = ops.push(50);
+        a0' = a0.push(0);
+        a1' = a1.push(-1);
+        a2' = a2.push(0);
+      };
+    };
+  };
+  n = st.ops.len;
+  e: [int] = [];
+  im = set_i(fill_i(n, -1), 0, 0);
+  mk_base_fn(nb, st.ops, st.vty, st.blk, st.a0, st.a1, st.a2, im, fill_i(n, -1), e, e, e, e)
+}
+
+prog_bench_comb_cfg(m: int) -> IrFunc {
+  cnt = if m < 4 then 4 else m;
+  nb = 2 * cnt + 2;
+  i = vty_i64();
+  v = vty_void();
+  st = loop b {
+    initial .ops: [int] = [];
+    initial .vty: [int] = [];
+    initial .blk: [int] = [];
+    initial .a0: [int] = [];
+    initial .a1: [int] = [];
+    initial .a2: [int] = [];
+    while b < nb;
+    if b == 0 {
+      ops' = ops.push(2).push(48);
+      vty' = vty.push(i).push(v);
+      blk' = blk.push(0).push(0);
+      a0' = a0.push(0).push(0);
+      a1' = a1.push(0).push(1);
+      a2' = a2.push(0).push(cnt + 1);
+    } else if b < cnt {
+      ops' = ops.push(48);
+      vty' = vty.push(v);
+      blk' = blk.push(b);
+      a0' = a0.push(0);
+      a1' = a1.push(b + 1);
+      a2' = a2.push(cnt + b);
+    } else if b == cnt {
+      ops' = ops.push(47);
+      vty' = vty.push(v);
+      blk' = blk.push(b);
+      a0' = a0.push(nb - 1);
+      a1' = a1.push(0);
+      a2' = a2.push(0);
+    } else if b + 1 < nb {
+      ops' = ops.push(47);
+      vty' = vty.push(v);
+      blk' = blk.push(b);
+      a0' = a0.push(b + 1);
+      a1' = a1.push(0);
+      a2' = a2.push(0);
+    } else {
+      ops' = ops.push(50);
+      vty' = vty.push(v);
+      blk' = blk.push(b);
+      a0' = a0.push(0);
+      a1' = a1.push(-1);
+      a2' = a2.push(0);
+    };
+  };
+  n = st.ops.len;
+  e: [int] = [];
+  im = set_i(fill_i(n, -1), 0, 0);
+  mk_base_fn(nb, st.ops, st.vty, st.blk, st.a0, st.a1, st.a2, im, fill_i(n, -1), e, e, e, e)
+}
+
+bench_validate_dom_cfg(fn: IrFunc) -> int = if validate_ir_func(fn) == 0 then fn.num_blocks else -1;
+
+local verify_r8_ir_probes() -> int {
+  i = vty_i64();
+  v = vty_void();
+  e: [int] = [];
+  // 0: Non-RPO backward edge `blk 2 -> blk 1` where `!(1 dom 2)`.
+  p0 = mk_base_fn(
+    4,
+    [2, 47, 47, 47, 50],
+    [i, v, v, v, v],
+    [0, 0, 1, 2, 3],
+    [0, 2, 3, 1, 0],
+    [0, 0, 0, 0, -1],
+    fill_i(5, 0),
+    [0, -1, -1, -1, 0],
+    fill_i(5, -1),
+    e,
+    e,
+    e,
+    e,
+  );
+  // 1: Irreducible 2-entry loop (`0 -> (1, 2), 1 -> (2, 3), 2 -> (1, 3), 3 -> ret`).
+  p1 = mk_base_fn(
+    4,
+    [2, 48, 48, 48, 50],
+    [i, v, v, v, v],
+    [0, 0, 1, 2, 3],
+    [0, 0, 0, 0, 0],
+    [0, 1, 2, 1, -1],
+    [0, 2, 3, 3, 0],
+    [0, -1, -1, -1, 0],
+    fill_i(5, -1),
+    e,
+    e,
+    e,
+    e,
+  );
+  // 2: Cross-merge `@cryptosafe` unwiped secret escape (`blk 1` creates secret `v3 = v0 + v1` and jumps to
+  // `blk 3` without wiping `v3`, while `blk 3` only wipes `v0`).
+  p2b = mk_base_fn(
+    4,
+    [2, 2, 48, 5, 47, 47, 46, 50],
+    [i, i, v, i, v, v, i, v],
+    [0, 0, 0, 1, 1, 2, 3, 3],
+    [0, 0, 1, 0, 3, 3, 0, 1],
+    [0, 0, 1, 1, 0, 0, 0, -1],
+    [0, 0, 2, 0, 0, 0, 0, 0],
+    [0, 1, -1, 0, -1, -1, 0, 0],
+    fill_i(8, -1),
+    e,
+    e,
+    e,
+    e,
+  );
+  p2 = p2b with { is_secret = [1, 0, 0, 0, 0, 0, 0, 0], cryptosafe = true };
+  // 3: Cross-merge `@cryptosafe` use-after-wipe (`blk 1` wipes `v0` and merges into `blk 3` which uses `v0`).
+  p3b = mk_base_fn(
+    4,
+    [2, 2, 48, 46, 47, 47, 5, 46, 46, 50],
+    [i, i, v, i, v, v, i, i, i, v],
+    [0, 0, 0, 1, 1, 2, 3, 3, 3, 3],
+    [0, 0, 1, 0, 3, 3, 0, 0, 6, 1],
+    [0, 0, 1, 0, 0, 0, 1, 0, 0, -1],
+    [0, 0, 2, 0, 0, 0, 0, 0, 0, 0],
+    [0, 1, -1, 0, -1, -1, 0, 0, 0, 0],
+    fill_i(10, -1),
+    e,
+    e,
+    e,
+    e,
+  );
+  p3 = p3b with { is_secret = [1, 0, 0, 0, 0, 0, 0, 0, 0, 0], cryptosafe = true };
+  (if arm64_compile_cfg_fn(p0).status == -1 then 1 else 0)
+    + (if arm64_compile_cfg_fn(p1).status == -1 then 2 else 0)
+    + (if arm64_compile_cfg_fn(p2).status == -1 then 4 else 0)
+    + (if arm64_compile_cfg_fn(p3).status == -1 then 8 else 0)
+}
+
+local verify_r8_ct_probes() -> int {
+  stp = encode_inst(mk_inst(34, 29, 31, 0, 30, -32, 0, 0));
+  fp = encode_inst(mk_inst(0, 29, 31, 0, 0, 0, 0, 0));
+  ldp = encode_inst(mk_inst(35, 29, 31, 0, 30, 32, 0, 0));
+  d1 = encode_inst(mk_inst(74, 0, 0, 0, 0, 1, 0, 0));
+  d0 = encode_inst(mk_inst(74, 0, 0, 0, 0, 0, 0, 0));
+  ret = encode_inst(mk_inst(72, 0, 30, 0, 0, 0, 0, 0));
+  bl0 = encode_inst(mk_inst(66, 0, 0, 0, 0, 0, 0, 0));
+  // 0: Entry dirty `NZCV` read via `CSEL`.
+  c0 = verify_ct_dit([stp, fp, d1, encode_inst(mk_inst(21, 1, 2, 3, 0, 0, cond_eq(), 0)), d0, ldp, ret], 0);
+  // 1: Entry dirty `NZCV` read via `CSET`.
+  c1 = verify_ct_dit([stp, fp, d1, encode_inst(mk_inst(22, 1, 0, 0, 0, 0, cond_eq(), 0)), d0, ldp, ret], 0);
+  // 2: Post-`BL` dirty `NZCV` read via `CSEL` (even after `MSR DIT, #1`).
+  c2 = verify_ct_dit_with_relocs(
+    [stp, fp, d1, bl0, d1, encode_inst(mk_inst(21, 1, 2, 3, 0, 0, cond_eq(), 0)), d0, ldp, ret],
+    [12],
+    0,
+  );
+  // 3: Post-`BL` missing `MSR DIT, #1` before secret-tainted ALU op.
+  c3 = verify_ct_dit_with_relocs(
+    [stp, fp, d1, bl0, encode_inst(mk_inst(0, 1, 0, 0, 0, 1, 0, 0)), d0, ldp, ret],
+    [12],
+    0,
+  );
+  // 4: `RET x0` secret-address indirect jump hijack!
+  c4 = verify_ct_dit([stp, fp, d1, d0, ldp, encode_inst(mk_inst(72, 0, 0, 0, 0, 0, 0, 0))], 1);
+  // 5: Leaf `MOVZ x30, #42; RET x30` return-address hijack!
+  c5 = verify_ct_dit([d1, encode_inst(mk_inst(23, 30, 0, 0, 0, 42, 0, 0)), d0, ret], 0);
+  // 6: Saved `x30` slot overwrite (`STR x1, [sp, #8]`) in `@cryptosafe`.
+  c6 = verify_ct_dit([stp, fp, d1, encode_inst(mk_inst(29, 1, 31, 0, 0, 8, 0, 0)), d0, ldp, ret], 0);
+  // 7: Saved `x29` slot read (`LDR x1, [sp, #0]`) in `@cryptosafe`.
+  c7 = verify_ct_dit([stp, fp, d1, encode_inst(mk_inst(28, 1, 31, 0, 0, 0, 0, 0)), d0, ldp, ret], 0);
+  // 8: Epilogue `STR xzr, [sp, #8]` clobbering saved `x30` before `LDP x29, x30`.
+  c8 = verify_ct_dit([stp, fp, d1, encode_inst(mk_inst(29, 31, 31, 0, 0, 8, 0, 0)), d0, ldp, ret], 0);
+  // 9: Unrelocated `B #0` fake external tail call rejected; relocated `B #0` accepted!
+  b_tail = encode_inst(mk_inst(65, 0, 0, 0, 0, 0, 0, 0));
+  c9_bad = verify_ct_dit([stp, fp, d1, d0, ldp, b_tail], 0);
+  c9_ok = verify_ct_dit_with_relocs([stp, fp, d1, d0, ldp, b_tail], [20], 0);
+  (if !c0.ok && c0.error_code == 4 then 1 else 0)
+    + (if !c1.ok && c1.error_code == 4 then 2 else 0)
+    + (if !c2.ok && c2.error_code == 4 then 4 else 0)
+    + (if !c3.ok && c3.error_code == 5 then 8 else 0)
+    + (if !c4.ok && c4.error_code == 3 then 16 else 0)
+    + (if !c5.ok && c5.error_code == 4 then 32 else 0)
+    + (if !c6.ok && c6.error_code == 4 then 64 else 0)
+    + (if !c7.ok && c7.error_code == 4 then 128 else 0)
+    + (if !c8.ok && c8.error_code == 4 then 256 else 0)
+    + (if !c9_bad.ok && c9_ok.ok then 512 else 0)
+}
+
+local verify_r8_meets_lo() -> int {
+  stp = encode_inst(mk_inst(34, 29, 31, 0, 30, -32, 0, 0));
+  fp = encode_inst(mk_inst(0, 29, 31, 0, 0, 0, 0, 0));
+  ldp = encode_inst(mk_inst(35, 29, 31, 0, 30, 32, 0, 0));
+  ret = encode_inst(mk_inst(72, 0, 30, 0, 0, 0, 0, 0));
+  // 0: `STR x1, [sp, #8]` overwriting saved `x30` in `Meets`.
+  m0 = verify_meets([stp, fp, encode_inst(mk_inst(29, 1, 31, 0, 0, 8, 0, 0)), ldp, ret]);
+  // 1: `LDR x1, [sp, #0]` and `LDR x1, [sp, #8]` reading saved `x29`/`x30` in `Meets`.
+  m1a = verify_meets([stp, fp, encode_inst(mk_inst(28, 1, 31, 0, 0, 0, 0, 0)), ldp, ret]);
+  m1b = verify_meets([stp, fp, encode_inst(mk_inst(28, 1, 31, 0, 0, 8, 0, 0)), ldp, ret]);
+  // 2: `LDR x1, [x29, #0]` and `STR x1, [x29, #8]` in `Meets`.
+  m2a = verify_meets([stp, fp, encode_inst(mk_inst(28, 1, 29, 0, 0, 0, 0, 0)), ldp, ret]);
+  m2b = verify_meets([stp, fp, encode_inst(mk_inst(29, 1, 29, 0, 0, 8, 0, 0)), ldp, ret]);
+  // 3: Below-`SP` red-zone `LDUR x1, [sp, #-8]` and `STUR x1, [sp, #-8]`.
+  m3a = verify_meets([stp, fp, encode_inst(mk_inst(32, 1, 31, 0, 0, -8, 0, 0)), ldp, ret]);
+  m3b = verify_meets([stp, fp, encode_inst(mk_inst(33, 1, 31, 0, 0, -8, 0, 0)), ldp, ret]);
+  // 4: Caller-frame overwrite `STR x1, [sp, #32]` (above local 32-byte frame).
+  m4 = verify_meets([stp, fp, encode_inst(mk_inst(29, 1, 31, 0, 0, 32, 0, 0)), ldp, ret]);
+  // 5: Register-indexed `[sp, x2, LSL #3]` load & store.
+  m5a = verify_meets([stp, fp, encode_inst(mk_inst(30, 1, 31, 2, 0, 0, 0, 0)), ldp, ret]);
+  m5b = verify_meets([stp, fp, encode_inst(mk_inst(31, 1, 31, 2, 0, 0, 0, 0)), ldp, ret]);
+  (if !m0.ok && m0.error_code == 3 then 1 else 0)
+    + (if !m1a.ok && !m1b.ok && m1a.error_code == 3 && m1b.error_code == 3 then 2 else 0)
+    + (if !m2a.ok && !m2b.ok && m2a.error_code == 3 && m2b.error_code == 3 then 4 else 0)
+    + (if !m3a.ok && !m3b.ok && m3a.error_code == 3 && m3b.error_code == 3 then 8 else 0)
+    + (if !m4.ok && m4.error_code == 3 then 16 else 0)
+    + (if !m5a.ok && !m5b.ok && m5a.error_code == 3 && m5b.error_code == 3 then 32 else 0)
+}
+
+local verify_r8_meets_hi() -> int {
+  stp = encode_inst(mk_inst(34, 29, 31, 0, 30, -32, 0, 0));
+  fp = encode_inst(mk_inst(0, 29, 31, 0, 0, 0, 0, 0));
+  ldp = encode_inst(mk_inst(35, 29, 31, 0, 30, 32, 0, 0));
+  ret = encode_inst(mk_inst(72, 0, 30, 0, 0, 0, 0, 0));
+  // 0: `SP`/`X29` pointer escape (`ADD x1, sp, #0` & `ORR x1, xzr, x29`) in `Meets`.
+  m6a = verify_meets([stp, fp, encode_inst(mk_inst(0, 1, 31, 0, 0, 0, 0, 0)), ldp, ret]);
+  m6b = verify_meets([stp, fp, encode_inst(mk_inst(16, 1, 31, 29, 0, 0, 0, 0)), ldp, ret]);
+  // 1: Leaf `MOVZ x30, #42; RET x30` AND `RET x1`.
+  m7a = verify_meets([encode_inst(mk_inst(23, 30, 0, 0, 0, 42, 0, 0)), ret]);
+  m7b = verify_meets([encode_inst(mk_inst(72, 0, 1, 0, 0, 0, 0, 0))]);
+  // 2: Unrelocated `ADRP` & `ADR` rejected without reloc; accepted WITH reloc!
+  adrp = encode_inst(mk_inst(27, 16, 0, 0, 0, 0, 0, 0));
+  adr = encode_inst(mk_inst(26, 17, 0, 0, 0, 16, 0, 0));
+  m8a = verify_meets([stp, fp, adrp, ldp, ret]);
+  m8b = verify_meets([stp, fp, adr, ldp, ret]);
+  m8_ok = verify_meets_with_relocs([stp, fp, adrp, ldp, ret], [8]);
+  // 3: Unrelocated `B #0` & `BL #0` rejected without reloc; accepted WITH reloc!
+  b0 = encode_inst(mk_inst(65, 0, 0, 0, 0, 0, 0, 0));
+  bl0 = encode_inst(mk_inst(66, 0, 0, 0, 0, 0, 0, 0));
+  m9a = verify_meets([stp, fp, ldp, b0]);
+  m9b = verify_meets([stp, fp, bl0, ldp, ret]);
+  m9_ok = verify_meets_with_relocs([stp, fp, bl0, ldp, ret], [8]);
+  // 4: Wrong-offset epilogue `LDP_OFF x29, x30, [sp, #16]` when saved at `[sp, #0]`.
+  sub32 = encode_inst(mk_inst(1, 31, 31, 0, 0, 32, 0, 0));
+  add32 = encode_inst(mk_inst(0, 31, 31, 0, 0, 32, 0, 0));
+  m10 = verify_meets(
+    [
+      sub32,
+      encode_inst(mk_inst(36, 29, 31, 0, 30, 0, 0, 0)),
+      encode_inst(mk_inst(37, 29, 31, 0, 30, 16, 0, 0)),
+      add32,
+      ret,
+    ],
+  );
+  // 5: Multi-exit `Meets` missing `(x29, x30)` restore on exit 2 (rejected) vs restoring on both (accepted).
+  cbz = encode_inst(mk_inst(68, 0, 0, 0, 0, 12, 0, 0));
+  m11_bad = verify_meets([stp, fp, cbz, ldp, ret, add32, ret]);
+  m11_ok = verify_meets([stp, fp, cbz, ldp, ret, ldp, ret]);
+  (if !m6a.ok && !m6b.ok then 1 else 0)
+    + (if !m7a.ok && !m7b.ok then 2 else 0)
+    + (if !m8a.ok && !m8b.ok && m8_ok.ok then 4 else 0)
+    + (if !m9a.ok && !m9b.ok && m9_ok.ok then 8 else 0)
+    + (if !m10.ok && m10.error_code == 3 then 16 else 0)
+    + (if !m11_bad.ok && m11_ok.ok then 32 else 0)
+}
+
+verify_arm64_r8_sweep() -> int {
+  ir_m = verify_r8_ir_probes();
+  ct_m = verify_r8_ct_probes();
+  mlo = verify_r8_meets_lo();
+  mhi = verify_r8_meets_hi();
+  ir_m + shl(ct_m, 4) + shl(mlo, 14) + shl(mhi, 20)
+}

@@ -17,7 +17,7 @@ import lower_ctrl.{arm64_patch_branch26};
 
 import lower_ops.{emit_fp_op, emit_int_alu, emit_intrin_op, emit_prologue};
 
-import mop_verify.{verify_meets};
+import mop_verify.{verify_meets_with_relocs};
 
 import obj_emit.{arm64_emit_elf64, arm64_emit_macho64};
 
@@ -26,6 +26,8 @@ import phi_moves.{resolve_parallel_moves};
 import programs.{prog_theta_fact};
 
 import programs_ext.{prog_bad_cryptosafe, prog_bench_cfg, prog_cryptosafe_select, prog_tail_fact};
+
+import r8_probes.{bench_validate_dom_cfg, prog_bench_comb_cfg, prog_bench_diamond_cfg};
 
 import regalloc.{RegAllocResult, arm64_regalloc_cfg};
 
@@ -156,6 +158,15 @@ bench_encode_decode(n: int) -> int {
 /// Pre-built CFG `IrFunc`.
 bench_build_cfg(n: int) -> IrFunc = prog_bench_cfg(n);
 
+/// Builds a worst-case 2-arm diamond ladder CFG (`3*m + 3` blocks) for Lengauer–Tarjan PMU scaling.
+bench_build_diamond_cfg(m: int) -> IrFunc = prog_bench_diamond_cfg(m);
+
+/// Builds a worst-case degree-`<= 2` comb DAG (`2*m + 2` blocks) for Lengauer–Tarjan PMU scaling.
+bench_build_comb_cfg(m: int) -> IrFunc = prog_bench_comb_cfg(m);
+
+/// Runs Lengauer–Tarjan dominator + reducible RPO IR validation on pre-built [fn].
+bench_validate_dag_cfg(fn: IrFunc) -> int = bench_validate_dom_cfg(fn);
+
 /// Runs regalloc + 2-pass lowering + `MOp` `Meets` + ELF64 & Mach-O 64 emission on pre-built [fn].
 ///
 /// ## Params
@@ -166,7 +177,7 @@ bench_build_cfg(n: int) -> IrFunc = prog_bench_cfg(n);
 bench_lower_and_emit(fn: IrFunc) -> int {
   img = arm64_compile_cfg_fn(fn);
   if img.status != 0 { 0 } else {
-    m = verify_meets(img.words);
+    m = verify_meets_with_relocs(img.words, img.reloc_offs);
     elf = arm64_emit_elf64(
       img.code,
       img.rodata,
@@ -211,9 +222,9 @@ arm64_core_self_check() -> int {
   im_fact = arm64_compile_cfg_fn(prog_theta_fact());
   im_cs = arm64_compile_cfg_fn(prog_cryptosafe_select(1));
   im_tail = arm64_compile_cfg_fn(prog_tail_fact());
-  meets_ok = if verify_meets(im_fact.words).ok
-    && verify_meets(im_cs.words).ok
-    && verify_meets(im_tail.words).ok then 1 else 0;
+  meets_ok = if verify_meets_with_relocs(im_fact.words, im_fact.reloc_offs).ok
+    && verify_meets_with_relocs(im_cs.words, im_cs.reloc_offs).ok
+    && verify_meets_with_relocs(im_tail.words, im_tail.reloc_offs).ok then 1 else 0;
   ct = verify_ct_dit(im_cs.words, 7);
   ct_ok = if ct.ok
     && ct.csel_count == 1

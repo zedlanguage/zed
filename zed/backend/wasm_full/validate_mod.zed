@@ -7,7 +7,9 @@ import validate_mod_types.{
   WasmModMeta,
   decode_valtype_at,
   fail_meta,
+  fail_pair,
   glob_count,
+  is_ref_valtype,
   parse_sec_type,
   pk_pos,
   pk_val,
@@ -17,7 +19,27 @@ import validate_mod_types.{
   skip_const_expr,
   ty_count,
   ty_fld,
+  ty_kind,
+  valtype_in_bounds,
 };
+
+/// Shared helper parsing one Table type (`reftype + limits`), updating `tbl_tys`.
+local parse_table_entry(bytes: [int], pos: int, end: int, mm: WasmModMeta) -> (WasmModMeta, int) {
+  (et, pt) = decode_valtype_at(bytes, pos, end, false);
+  np = if pt >= 0 && is_ref_valtype(et) && valtype_in_bounds(et, ty_count(mm)) then read_limits(
+    bytes,
+    pt,
+    end,
+    65536,
+  ) else -1;
+  if np < 0 then fail_pair(mm) else (mm with { tbl_tys = mm.tbl_tys.push(et) }, np)
+}
+
+/// Shared helper parsing one Memory type (`limits <= 65536`, max 1 linear memory).
+local parse_mem_entry(bytes: [int], pos: int, end: int, mm: WasmModMeta) -> (WasmModMeta, int) {
+  np = read_limits(bytes, pos, end, 65536);
+  if np < 0 || mm.mem_cnt >= 1 then fail_pair(mm) else (mm with { mem_cnt = mm.mem_cnt + 1 }, np)
+}
 
 /// Parses one Import entry (`kind`: `0=func, 1=table, 2=mem, 3=global`) at [cur] within `[0..end)`.
 local parse_one_import(bytes: [int], cur: int, end: int, mm: WasmModMeta) -> (WasmModMeta, int) {
@@ -27,24 +49,19 @@ local parse_one_import(bytes: [int], cur: int, end: int, mm: WasmModMeta) -> (Wa
   if kind == 0 {
     pk = read_u32_pk(bytes, p2 + 1, end);
     ti = if pk >= 0 then pk_val(pk) else -1;
-    if pk < 0 || ti >= ty_count(mm) || ty_fld(mm, ti, 0, -1) != 0 { (fail_meta(mm, 4), -1) } else {
+    if pk < 0 || ti >= ty_count(mm) || ty_kind(mm, ti) != 0 { fail_pair(mm) } else {
       (mm with { imp_fn_cnt = mm.imp_fn_cnt + 1, fn_ty = mm.fn_ty.push(ti) }, pk_pos(pk))
     }
-  } else if kind == 1 {
-    (_, pt) = decode_valtype_at(bytes, p2 + 1, end, false);
-    np = if pt >= 0 then read_limits(bytes, pt, end, 65536) else -1;
-    if np < 0 then (fail_meta(mm, 4), -1) else (mm with { table_cnt = mm.table_cnt + 1 }, np)
-  } else if kind == 2 {
-    np = read_limits(bytes, p2 + 1, end, 65536);
-    if np < 0 || mm.mem_cnt >= 1 then (fail_meta(mm, 4), -1) else (mm with { mem_cnt = mm.mem_cnt + 1 }, np)
+  } else if kind == 1 { parse_table_entry(bytes, p2 + 1, end, mm) } else if kind == 2 {
+    parse_mem_entry(bytes, p2 + 1, end, mm)
   } else if kind == 3 {
     (gt, pg) = decode_valtype_at(bytes, p2 + 1, end, false);
     mu = if pg >= 0 && pg < end then get_byte(bytes, pg, -1) else -1;
-    if pg < 0 || mu != 0 && mu != 1 then (fail_meta(mm, 4), -1) else (
-      mm with { globs = mm.globs.push(gt).push(mu) },
+    if pg < 0 || !valtype_in_bounds(gt, ty_count(mm)) || mu != 0 && mu != 1 then fail_pair(mm) else (
+      mm with { globs = mm.globs.push(gt).push(mu + 2) },
       pg + 1,
     )
-  } else { (fail_meta(mm, 4), -1) }
+  } else { fail_pair(mm) }
 }
 
 /// Parses Import (`2`), Function (`3`), Table (`4`), Memory (`5`), and Global (`6`) sections.
@@ -63,37 +80,29 @@ local parse_sec_decl(bytes: [int], sid: int, start: int, end: int, m: WasmModMet
       } else if sid == 3 {
         tpk = read_u32_pk(bytes, cur, end);
         ti = if tpk >= 0 then pk_val(tpk) else -1;
-        if tpk < 0 || ti >= ty_count(mm) || ty_fld(mm, ti, 0, -1) != 0 {
+        if tpk < 0 || ti >= ty_count(mm) || ty_kind(mm, ti) != 0 {
           mm' = fail_meta(mm, 4);
         } else {
           mm' = mm with { def_fn_cnt = mm.def_fn_cnt + 1, fn_ty = mm.fn_ty.push(ti) };
           cur' = pk_pos(tpk);
         };
       } else if sid == 4 {
-        (_, pt) = decode_valtype_at(bytes, cur, end, false);
-        np = if pt >= 0 then read_limits(bytes, pt, end, 65536) else -1;
-        if np < 0 {
-          mm' = fail_meta(mm, 4);
-        } else {
-          mm' = mm with { table_cnt = mm.table_cnt + 1 };
-          cur' = np;
-        };
+        (nm, np) = parse_table_entry(bytes, cur, end, mm);
+        mm' = nm;
+        cur' = np;
       } else if sid == 5 {
-        np = read_limits(bytes, cur, end, 65536);
-        if np < 0 || mm.mem_cnt >= 1 {
-          mm' = fail_meta(mm, 4);
-        } else {
-          mm' = mm with { mem_cnt = mm.mem_cnt + 1 };
-          cur' = np;
-        };
+        (nm, np) = parse_mem_entry(bytes, cur, end, mm);
+        mm' = nm;
+        cur' = np;
       } else {
         (gt, pg) = decode_valtype_at(bytes, cur, end, false);
         mu = if pg >= 0 && pg < end then get_byte(bytes, pg, -1) else -1;
-        np = if pg >= 0 && (mu == 0 || mu == 1) then skip_const_expr(
+        np = if pg >= 0 && valtype_in_bounds(gt, ty_count(mm)) && (mu == 0 || mu == 1) then skip_const_expr(
           bytes,
           pg + 1,
           end,
-          glob_count(mm),
+          mm,
+          gt,
         ) else -1;
         if np < 0 {
           mm' = fail_meta(mm, 4);
@@ -107,7 +116,7 @@ local parse_sec_decl(bytes: [int], sid: int, start: int, end: int, m: WasmModMet
   }
 }
 
-/// Computes a 61-bit FNV/polynomial hash over `bytes[start .. start + len)` for `$O(1)` duplicate lookup.
+/// Computes a 61-bit polynomial hash over `bytes[start .. start + len)` for `$O(1)` duplicate lookup.
 local hash_name_slice(bytes: [int], start: int, len: int) -> int = loop k {
   initial .h = len * 1315423911 + 2166136261;
   while k < len;
@@ -143,7 +152,7 @@ local parse_sec_export(bytes: [int], start: int, end: int, m: WasmModMeta) -> Wa
       dup = p1 < 0
         || prev >= 0 && get_byte(nlens, prev, -1) == nl && slices_eq(bytes, get_byte(noffs, prev, 0), ns, nl);
       ix = if !dup && kind >= 0 && kind <= 3 then read_u32_pk(bytes, p1 + 1, end) else -1;
-      lim = if kind == 0 then tot_fn else if kind == 1 then m.table_cnt else if kind
+      lim = if kind == 0 then tot_fn else if kind == 1 then m.tbl_tys.len else if kind
         == 2 then m.mem_cnt else glob_count(m);
       if ix < 0 || pk_val(ix) >= lim {
         ok' = false;
@@ -158,18 +167,20 @@ local parse_sec_export(bytes: [int], start: int, end: int, m: WasmModMeta) -> Wa
   }
 }
 
-/// Parses Element (`9`) active table segments checking init expr and func index bounds.
+/// Parses Element (`9`) active table segments checking `funcref` table, `i32` init expr, and func index
+/// bounds.
 local parse_sec_element(bytes: [int], start: int, end: int, m: WasmModMeta) -> WasmModMeta {
   pk = read_u32_pk(bytes, start, end);
   if pk < 0 { fail_meta(m, 4) } else {
     cnt = pk_val(pk);
     tot_fn = m.imp_fn_cnt + m.def_fn_cnt;
+    t0_funcref = m.tbl_tys.len > 0 && get_byte(m.tbl_tys, 0, -1) == 112;
     st = loop i {
       initial .cur = pk_pos(pk);
       initial .ok = true;
       while i < cnt && ok;
       flg = if cur < end then get_byte(bytes, cur, -1) else -1;
-      p1 = if flg == 0 && m.table_cnt > 0 then skip_const_expr(bytes, cur + 1, end, glob_count(m)) else -1;
+      p1 = if flg == 0 && t0_funcref then skip_const_expr(bytes, cur + 1, end, m, 127) else -1;
       fpk = if p1 >= 0 then read_u32_pk(bytes, p1, end) else -1;
       if fpk < 0 {
         ok' = false;
@@ -196,25 +207,18 @@ local parse_sec_element(bytes: [int], start: int, end: int, m: WasmModMeta) -> W
 
 /// Parses Start (`8`), Element (`9`), Code header (`10`), Data (`11`), and DataCount (`12`) sections.
 local parse_sec_tail(bytes: [int], sid: int, start: int, end: int, m: WasmModMeta) -> WasmModMeta {
-  tot_fn = m.imp_fn_cnt + m.def_fn_cnt;
-  if sid == 8 {
+  if sid == 9 { parse_sec_element(bytes, start, end, m) } else {
     pk = read_u32_pk(bytes, start, end);
-    ty = if pk >= 0 && pk_val(pk) < tot_fn then get_byte(m.fn_ty, pk_val(pk), -1) else -1;
-    ok = pk >= 0 && pk_pos(pk) == end && ty >= 0 && ty_fld(m, ty, 2, -1) == 0 && ty_fld(m, ty, 4, -1) == 0;
-    if ok then m else fail_meta(m, 4)
-  } else if sid == 9 { parse_sec_element(bytes, start, end, m) } else if sid == 10 {
-    pk = read_u32_pk(bytes, start, end);
-    if pk < 0 then fail_meta(m, 4) else m with {
-      code_cnt = pk_val(pk),
-      code_start = pk_pos(pk),
-      code_end = end,
-    }
-  } else if sid == 12 {
-    pk = read_u32_pk(bytes, start, end);
-    if pk < 0 || pk_pos(pk) != end then fail_meta(m, 4) else m with { data_decl = pk_val(pk) }
-  } else {
-    pk = read_u32_pk(bytes, start, end);
-    if pk < 0 { fail_meta(m, 4) } else {
+    if pk < 0 { fail_meta(m, 4) } else if sid == 8 {
+      tot_fn = m.imp_fn_cnt + m.def_fn_cnt;
+      ty = if pk_val(pk) < tot_fn then get_byte(m.fn_ty, pk_val(pk), -1) else -1;
+      ok = pk_pos(pk) == end && ty >= 0 && ty_fld(m, ty, 2, -1) == 0 && ty_fld(m, ty, 4, -1) == 0;
+      if ok then m else fail_meta(m, 4)
+    } else if sid == 10 {
+      m with { code_cnt = pk_val(pk), code_start = pk_pos(pk), code_end = end }
+    } else if sid == 12 {
+      if pk_pos(pk) != end then fail_meta(m, 4) else m with { data_decl = pk_val(pk) }
+    } else {
       cnt = pk_val(pk);
       st = loop i {
         initial .cur = pk_pos(pk);
@@ -222,7 +226,7 @@ local parse_sec_tail(bytes: [int], sid: int, start: int, end: int, m: WasmModMet
         while i < cnt && ok;
         flg = if cur < end then get_byte(bytes, cur, -1) else -1;
         p_len = if flg == 0 {
-          if m.mem_cnt == 0 then -1 else skip_const_expr(bytes, cur + 1, end, glob_count(m))
+          if m.mem_cnt == 0 then -1 else skip_const_expr(bytes, cur + 1, end, m, 127)
         } else if flg == 1 { cur + 1 } else { -1 };
         bpk = if p_len >= 0 then read_u32_pk(bytes, p_len, end) else -1;
         if bpk < 0 || pk_pos(bpk) + pk_val(bpk) > end {
@@ -264,7 +268,6 @@ local empty_mod_meta() -> WasmModMeta {
     def_fn_cnt: 0,
     code_cnt: 0,
     exp_cnt: 0,
-    table_cnt: 0,
     mem_cnt: 0,
     data_decl: -1,
     data_seen: 0,
@@ -274,6 +277,7 @@ local empty_mod_meta() -> WasmModMeta {
     ty_pool: e,
     fn_ty: e,
     globs: e,
+    tbl_tys: e,
   )
 }
 
@@ -282,14 +286,14 @@ parse_wasm_module_meta(bytes: [int]) -> WasmModMeta {
   init = empty_mod_meta();
   n = bytes.len;
   hdr_ok = n >= 8
-    && get_byte(bytes, 0, -1) == 0
-    && get_byte(bytes, 1, -1) == 97
-    && get_byte(bytes, 2, -1) == 115
-    && get_byte(bytes, 3, -1) == 109
-    && get_byte(bytes, 4, -1) == 1
-    && get_byte(bytes, 5, -1) == 0
-    && get_byte(bytes, 6, -1) == 0
-    && get_byte(bytes, 7, -1) == 0;
+    && loop k {
+      initial .ok = true;
+      while k < 8 && ok;
+      exp = match k { 1 -> 97, 2 -> 115, 3 -> 109, 4 -> 1, _ -> 0 };
+      if get_byte(bytes, k, -1) != exp {
+        ok' = false;
+      };
+    }.ok;
   if !hdr_ok { fail_meta(init, 1) } else {
     st = loop {
       initial pos = 8;

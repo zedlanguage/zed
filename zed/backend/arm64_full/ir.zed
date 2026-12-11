@@ -388,7 +388,17 @@ local validate_ir_cfg_and_ct(fn: IrFunc) -> int {
       fn.edge_dsts,
       fn.edge_srcs,
     );
-    if verify_cryptosafe_cfg(fn.ops, fn.a0, fn.a1, fn.a2, fn.imm, fn.call_args, taint, cd) then 0 else -1
+    if verify_cryptosafe_cfg(
+      fn.ops,
+      fn.blk,
+      fn.a0,
+      fn.a1,
+      fn.a2,
+      fn.imm,
+      fn.call_args,
+      taint,
+      cd,
+    ) then 0 else -1
   } else { 0 }
 }
 

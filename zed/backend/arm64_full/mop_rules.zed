@@ -1,0 +1,279 @@
+//! Frame-locking, `SP`/`X29 (FP)`/`X30 (LR)` anti-aliasing, stack load/store bounds, saved-slot protection,
+//! and relocation rules for the AArch64 `Meets` machine-code verifier (`PortCaps = []`).
+
+import decode.{decode_word};
+
+import encode.{ArmInst};
+
+import isa_tiers.{gi};
+
+struct MeetsStep { sp_d: int, fp_s: int, fp_set: int, ph: int, fp_slot: int, lr_slot: int, err: int }
+
+meets_writes_gpr_rd(op: int) -> bool = op <= 3
+  || op >= 5 && op <= 8
+  || op >= 10 && op <= 28
+  || op == 30
+  || op == 32
+  || op == 35
+  || op == 37
+  || op == 49
+  || op == 51
+  || op >= 56 && op <= 58
+  || op == 61;
+
+meets_is_prologue_op(inst: ArmInst, sp_d: int, fp_s: int, fp_set: int) -> bool {
+  op = inst.op;
+  scaled = if inst.shift == 12 then inst.imm * 4096 else inst.imm;
+  is_save = inst.rd == 29 || inst.rd == 30 || inst.rd >= 19 && inst.rd <= 28;
+  op == 1 && inst.rd == 31 && inst.rn == 31 && scaled > 0
+    || op == 34 && inst.rn == 31 && inst.rd == 29 && inst.ra == 30 && inst.imm < 0 && fp_s == 0
+    || op == 36 && inst.rn == 31 && inst.rd == 29 && inst.ra == 30 && sp_d < 0 && fp_s == 0
+    || op == 29 && inst.rn == 31 && is_save && sp_d < 0
+    || op == 53 && inst.rn == 31 && inst.rd >= 8 && inst.rd <= 15 && sp_d < 0
+    || op == 0 && inst.rd == 29 && inst.rn == 31 && sp_d < 0 && fp_set == 0
+    || op == 74 && inst.imm == 1
+    || op == 75
+}
+
+meets_enters_epilogue(inst: ArmInst) -> bool {
+  op = inst.op;
+  scaled = if inst.shift == 12 then inst.imm * 4096 else inst.imm;
+  op == 0 && inst.rd == 31 && inst.rn == 31 && scaled > 0
+    || op == 35 && inst.rn == 31 && inst.rd == 29 && inst.ra == 30 && inst.imm > 0
+    || op == 37 && inst.rn == 31 && inst.rd == 29 && inst.ra == 30
+    || op == 28 && inst.rn == 31 && (inst.rd == 29 || inst.rd == 30)
+}
+
+meets_epilogue_ok(inst: ArmInst, sp_d: int, fp_s: int) -> bool {
+  op = inst.op;
+  scaled = if inst.shift == 12 then inst.imm * 4096 else inst.imm;
+  is_rest = inst.rd == 29 || inst.rd == 30 || inst.rd >= 19 && inst.rd <= 28;
+  op == 0 && inst.rd == 31 && inst.rn == 31 && scaled > 0 && sp_d + scaled <= 0
+    || op == 35 && inst.rn == 31 && inst.rd == 29 && inst.ra == 30 && inst.imm > 0 && fp_s == 3
+    || op == 37 && inst.rn == 31 && inst.rd == 29 && inst.ra == 30 && sp_d < 0 && fp_s == 3
+    || op == 28 && inst.rn == 31 && is_rest && sp_d < 0
+    || op == 52 && inst.rn == 31 && inst.rd >= 8 && inst.rd <= 15 && sp_d < 0
+    || op == 29 && inst.rn == 31 && inst.rd == 31 && sp_d < 0
+    || op == 17 && inst.rd == inst.rn && inst.rn == inst.rm && inst.rd != 29 && inst.rd != 30 && inst.rd != 31
+    || op == 74 && inst.imm == 0
+    || op == 75
+    || op == 72 && inst.rn == 30
+    || (op == 65 || op == 70) && sp_d == 0 && fp_s == 0
+}
+
+local is_valid_switch_adr(words: [int], pc: int, inst: ArmInst) -> bool {
+  n = words.len;
+  if inst.rd != 17 || inst.imm < (n - pc) * 4 || pc + 3 >= n { false } else {
+    i1 = decode_word(gi(words, pc + 1, -1));
+    i2 = decode_word(gi(words, pc + 2, -1));
+    i3 = decode_word(gi(words, pc + 3, -1));
+    i1.op == 30
+      && i1.rd == 8
+      && i1.rn == 17
+      && i1.rm == 16
+      && i2.op == 5
+      && i2.rd == 16
+      && i2.rn == 17
+      && i2.rm == 8
+      && i3.op == 70
+      && i3.rn == 16
+  }
+}
+
+local meets_check_alu_ctrl(
+  inst: ArmInst,
+  words: [int],
+  pc: int,
+  is_rel: bool,
+  sp_d: int,
+  fp_s: int,
+  fp_set: int,
+  ph: int,
+) -> (int, int) {
+  op = inst.op;
+  if op == 0 || op == 1 {
+    if inst.rd == 31 { (0, fp_set) } else if inst.rn == 31 {
+      ok_fp = op == 0 && inst.rd == 29 && ph == 0 && sp_d < 0 && fp_set == 0;
+      if ok_fp then (0, 1) else (3, fp_set)
+    } else if inst.rn == 29 || inst.rd == 29 || inst.rn == 30 || inst.rd == 30 { (3, fp_set) } else {
+      (0, fp_set)
+    }
+  } else if op >= 2 && op <= 4 {
+    bad = inst.rn == 31 || inst.rn == 29 || inst.rd == 29 || inst.rn == 30 || inst.rd == 30;
+    (if bad then 3 else 0, fp_set)
+  } else if op >= 5 && op <= 21 || op >= 56 && op <= 58 {
+    bad = inst.rn == 29
+      || inst.rn == 30
+      || op <= 21 && (inst.rm == 29 || inst.rm == 30)
+      || op == 12 && (inst.ra == 29 || inst.ra == 30)
+      || meets_writes_gpr_rd(op) && (inst.rd == 29 || inst.rd == 30);
+    (if bad then 3 else 0, fp_set)
+  } else if op >= 22 && op <= 25 { (if inst.rd == 29 || inst.rd == 30 then 3 else 0, fp_set) } else if op
+    == 26 {
+    bad = inst.rd == 29 || inst.rd == 30 || !is_rel && !is_valid_switch_adr(words, pc, inst);
+    (if bad then 3 else 0, fp_set)
+  } else if op == 27 {
+    bad = inst.rd == 29 || inst.rd == 30 || !is_rel;
+    (if bad then 3 else 0, fp_set)
+  } else if op == 48 || op == 50 { (if inst.rn == 29 || inst.rn == 30 then 3 else 0, fp_set) } else if op
+    == 49
+    || op == 51
+    || op == 61 { (if inst.rd == 29 || inst.rd == 30 then 3 else 0, fp_set) } else if op == 66 {
+    tgt = pc + inst.imm div 4;
+    rel_ok = is_rel || inst.imm != 0 && tgt >= 0 && tgt < words.len;
+    (if ph == 2 || fp_s != 3 || !rel_ok then 3 else 0, fp_set)
+  } else if op == 70 { (if inst.rn == 29 || inst.rn == 30 || inst.rn == 31 then 3 else 0, fp_set) } else if op
+    == 71 {
+    bad = ph == 2 || fp_s != 3 || inst.rn == 29 || inst.rn == 30 || inst.rn == 31;
+    (if bad then 3 else 0, fp_set)
+  } else { (0, fp_set) }
+}
+
+local meets_canon_slot(sp_d: int, imm: int) -> int {
+  rel = sp_d + imm;
+  if imm >= 0 && rel < 0 && (0 - rel) mod 8 == 0 then (0 - rel) div 8 else -1
+}
+
+local meets_check_mem_single(inst: ArmInst, sp_d: int, fp_s: int, ph: int, fp_slot: int, lr_slot: int) -> (
+  int,
+  int,
+  int,
+  int,
+) {
+  op = inst.op;
+  is_gpr = op <= 37;
+  if inst.imm < 0 || inst.imm mod 8 != 0 { (3, fp_s, fp_slot, lr_slot) } else {
+    rel = sp_d + inst.imm;
+    slot = if rel < 0 then (0 - rel) div 8 else -1;
+    is_st = op == 29 || op == 33 || op == 53;
+    if is_st {
+      if slot < 0 { (3, fp_s, fp_slot, lr_slot) } else if op == 29 && inst.rd == 29 {
+        if ph == 0 && bitAnd(fp_s, 1) == 0 && slot != lr_slot then (0, bitOr(fp_s, 1), slot, lr_slot) else (
+          3,
+          fp_s,
+          fp_slot,
+          lr_slot,
+        )
+      } else if op == 29 && inst.rd == 30 {
+        if ph == 0 && bitAnd(fp_s, 2) == 0 && slot != fp_slot then (0, bitOr(fp_s, 2), fp_slot, slot) else (
+          3,
+          fp_s,
+          fp_slot,
+          lr_slot,
+        )
+      } else if is_gpr && (inst.rd == 29 || inst.rd == 30) || slot == fp_slot || slot == lr_slot {
+        (3, fp_s, fp_slot, lr_slot)
+      } else { (0, fp_s, fp_slot, lr_slot) }
+    } else if op == 28 && inst.rd == 29 {
+      if slot >= 1 && bitAnd(fp_s, 1) != 0 && slot == fp_slot then (0, bitAnd(fp_s, 2), -1, lr_slot) else (
+        3,
+        fp_s,
+        fp_slot,
+        lr_slot,
+      )
+    } else if op == 28 && inst.rd == 30 {
+      if slot >= 1 && bitAnd(fp_s, 2) != 0 && slot == lr_slot then (0, bitAnd(fp_s, 1), fp_slot, -1) else (
+        3,
+        fp_s,
+        fp_slot,
+        lr_slot,
+      )
+    } else if is_gpr && (inst.rd == 29 || inst.rd == 30)
+      || slot >= 1 && (slot == fp_slot || slot == lr_slot) { (3, fp_s, fp_slot, lr_slot) } else {
+      (0, fp_s, fp_slot, lr_slot)
+    }
+  }
+}
+
+local meets_check_mem_pair(inst: ArmInst, sp_d: int, fp_s: int, ph: int, fp_slot: int, lr_slot: int) -> (
+  int,
+  int,
+  int,
+  int,
+) {
+  op = inst.op;
+  is_gpr = op <= 37;
+  pre_sp = if op == 34 || op == 54 then sp_d + inst.imm else sp_d;
+  off0 = if op == 36 || op == 37 then inst.imm else 0;
+  sl0 = meets_canon_slot(pre_sp, off0);
+  sl1 = meets_canon_slot(pre_sp, off0 + 8);
+  if sl0 < 1 || sl1 < 1 { (3, fp_s, fp_slot, lr_slot) } else if (op == 34 || op == 36)
+    && inst.rd == 29
+    && inst.ra == 30 {
+    if ph == 0 && fp_s == 0 then (0, 3, sl0, sl1) else (3, fp_s, fp_slot, lr_slot)
+  } else if (op == 35 || op == 37) && inst.rd == 29 && inst.ra == 30 {
+    if fp_s == 3 && sl0 == fp_slot && sl1 == lr_slot then (0, 0, -1, -1) else (3, fp_s, fp_slot, lr_slot)
+  } else if is_gpr && (inst.rd == 29 || inst.ra == 29 || inst.rd == 30 || inst.ra == 30)
+    || sl0 == fp_slot
+    || sl0 == lr_slot
+    || sl1 == fp_slot
+    || sl1 == lr_slot { (3, fp_s, fp_slot, lr_slot) } else { (0, fp_s, fp_slot, lr_slot) }
+}
+
+local meets_check_mem(inst: ArmInst, sp_d: int, fp_s: int, ph: int, fp_slot: int, lr_slot: int) -> (
+  int,
+  int,
+  int,
+  int,
+) {
+  op = inst.op;
+  is_pair = op >= 34 && op <= 37 || op == 54 || op == 55;
+  if inst.rn == 29
+    || inst.rn == 30
+    || (op == 30 || op == 31)
+      && (inst.rn == 31 || inst.rm == 29 || inst.rm == 30 || inst.rd == 29 || inst.rd == 30) {
+    (3, fp_s, fp_slot, lr_slot)
+  } else if inst.rn != 31 {
+    bad_r = op <= 37 && (inst.rd == 29 || inst.rd == 30 || is_pair && (inst.ra == 29 || inst.ra == 30));
+    (if bad_r then 3 else 0, fp_s, fp_slot, lr_slot)
+  } else if !is_pair { meets_check_mem_single(inst, sp_d, fp_s, ph, fp_slot, lr_slot) } else {
+    meets_check_mem_pair(inst, sp_d, fp_s, ph, fp_slot, lr_slot)
+  }
+}
+
+step_meets_frame(
+  inst: ArmInst,
+  words: [int],
+  pc: int,
+  is_rel: bool,
+  sp_d: int,
+  fp_s: int,
+  fp_set: int,
+  ph: int,
+  fp_slot: int,
+  lr_slot: int,
+) -> MeetsStep {
+  op = inst.op;
+  scaled = if inst.shift == 12 then inst.imm * 4096 else inst.imm;
+  bad_sp0 = (op == 0 || op == 1) && inst.rd == 31 && (inst.rn != 31 || scaled <= 0);
+  bad_wb = (op == 34 || op == 54) && inst.rn == 31 && (inst.imm >= 0 || ph != 0)
+    || (op == 35 || op == 55) && inst.rn == 31 && inst.imm <= 0;
+  bad_grow = op == 1 && inst.rd == 31 && inst.rn == 31 && ph != 0;
+  nsp = if (op == 0 || op == 1) && inst.rd == 31 && inst.rn == 31 then sp_d
+    + (if op == 1 then 0 - scaled else scaled) else if (op == 34 || op == 35 || op == 54 || op == 55)
+    && inst.rn == 31 then sp_d + inst.imm else sp_d;
+  is_mem = op >= 28 && op <= 37 || op >= 52 && op <= 55;
+  (al_err, nfpset) = if !is_mem then meets_check_alu_ctrl(
+    inst,
+    words,
+    pc,
+    is_rel,
+    sp_d,
+    fp_s,
+    fp_set,
+    ph,
+  ) else (0, fp_set);
+  (m_err, nfp, nfps, nlrs) = if is_mem then meets_check_mem(inst, sp_d, fp_s, ph, fp_slot, lr_slot) else (
+    0,
+    fp_s,
+    fp_slot,
+    lr_slot,
+  );
+  nph = if ph == 2 || meets_enters_epilogue(inst) then 2 else if ph == 0
+    && meets_is_prologue_op(inst, sp_d, fp_s, fp_set) then 0 else 1;
+  ep_bad = ph == 2 && !meets_epilogue_ok(inst, sp_d, fp_s);
+  ret_bad = op == 72 && (inst.rn != 30 || nsp != 0 || nfp != 0);
+  ferr = if bad_sp0 || bad_wb || bad_grow || nsp mod 16 != 0 || nsp > 0 then 2 else if al_err
+    != 0 then al_err else if m_err != 0 then m_err else if ep_bad || ret_bad then 3 else 0;
+  MeetsStep(sp_d: nsp, fp_s: nfp, fp_set: nfpset, ph: nph, fp_slot: nfps, lr_slot: nlrs, err: ferr)
+}

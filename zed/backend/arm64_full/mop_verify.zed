@@ -1,9 +1,5 @@
 //! `NoCompiler`-inspired ISA-generic `MOp` micro-operation lowering and `$O(N)` CFG worklist unary `Meets`
 //! safety verifier over decoded AArch64 machine code (`PortCaps = []`).
-//!
-//! Enforces strict 16-byte SP alignment, 3-phase frame-locking (`prologue -> body -> epilogue`), `X29`/`SP`
-//! write restrictions, LR-saved call discipline, branch-target frame/phase matching, and jump-over-guard
-//! protection for `SDIV`/`UDIV` while keeping `pc_state` strictly `RC=1`.
 
 import decode.{decode_word};
 
@@ -11,22 +7,10 @@ import encode.{ArmInst};
 
 import isa_tiers.{fill_i, gi, set_i};
 
-// --- 1. ISA-Generic Micro-Operation (`MOp`) Representation ---
+import mop_rules.{step_meets_frame};
 
-/// One deterministic ISA-generic micro-operation lowered from a decoded AArch64 word.
-///
-/// Kinds: `0=SET_REG, 1=LOAD, 2=STORE, 3=FLAGS, 4=BRANCH, 5=GUARD, 6=OPAQUE, 7=SYS, 8=ITE`.
-///
-/// ## Fields
-/// - [kind]: Canonical `MOp` kind (`0..=8`).
-/// - [dst]: Written register (`0..=31`, or `-1` if none).
-/// - [src1]: First read register (`0..=31`, `-2` for NZCV flags, or `-1` if none).
-/// - [src2]: Second read register (`0..=31`, or `-1` if none).
-/// - [imm]: Immediate or signed byte offset.
-/// - [aux]: Kind-specific sub-tag (conditional flag, `MSR DIT` bit, SP writeback delta).
 struct MOp { kind: int, dst: int, src1: int, src2: int, imm: int, aux: int }
 
-/// Constructs an [MOp] record.
 local mk_mop(kind: int, dst: int, src1: int, src2: int, imm: int, aux: int) -> MOp = MOp(
   kind:,
   dst:,
@@ -36,7 +20,6 @@ local mk_mop(kind: int, dst: int, src1: int, src2: int, imm: int, aux: int) -> M
   aux:,
 );
 
-/// Lowers memory, FP/NEON, and control/system instructions (`op >= 28`) into `[MOp]`.
 local lower_arm_mem_ctrl_mops(inst: ArmInst) -> [MOp] {
   op = inst.op;
   if op == 28 || op == 30 || op == 32 || op == 52 {
@@ -64,13 +47,6 @@ local lower_arm_mem_ctrl_mops(inst: ArmInst) -> [MOp] {
   } else if op == 74 { [mk_mop(7, -1, -1, -1, 0, inst.imm)] } else { [mk_mop(6, -1, -1, -1, 0, 75)] }
 }
 
-/// Lowers one decoded `ArmInst` into its deterministic `[MOp]` micro-operation sequence (`IsaLowering`).
-///
-/// ## Params
-/// - [inst]: Decoded AArch64 instruction.
-///
-/// ## Returns
-/// Deterministic sequence of [MOp] steps (`[]` on `OP_INVALID`).
 lower_arm_to_mops(inst: ArmInst) -> [MOp] {
   op = inst.op;
   if op < 0 { [] } else if op == 0 || op == 1 {
@@ -95,129 +71,13 @@ lower_arm_to_mops(inst: ArmInst) -> [MOp] {
   } else { lower_arm_mem_ctrl_mops(inst) }
 }
 
-// --- 2. `$O(N)` `RC=1` CFG Worklist Unary `Meets` Machine-Code Safety Verifier ---
-
-/// Result of unary `Meets` machine-code safety verification over decoded `.text` words.
-///
-/// ## Fields
-/// - [ok]: `true` iff every unary safety obligation holds across all reachable paths.
-/// - [error_code]: `0` ok; `1` decode error, `2` SP alignment/frame-lock/join mismatch, `3` FP/LR imbalance
-///   or illegal `X29`/epilogue/call violation, `4` unguarded/bypassed `SDIV`/`UDIV`, `5` missing terminator
-///   or OOB jump.
-/// - [mop_count]: Total deterministic `MOp` micro-operations verified.
-/// - [max_frame_depth]: Maximum negative SP frame depth observed (bytes).
-/// - [div_guarded_count]: Number of verified guarded `SDIV`/`UDIV` words.
 struct MeetsReport { ok: bool, error_code: int, mop_count: int, max_frame_depth: int, div_guarded_count: int }
 
-/// Returns `true` iff [op] writes GPR `rd` (`0..=30`).
-local meets_writes_gpr_rd(op: int) -> bool = op <= 3
-  || op >= 5 && op <= 8
-  || op >= 10 && op <= 28
-  || op == 30
-  || op == 32
-  || op == 35
-  || op == 37
-  || op == 49
-  || op == 51
-  || op >= 56 && op <= 58
-  || op == 61;
-
-/// Returns `true` iff [inst] is a valid prologue setup op keeping `phase == 0`.
-local meets_is_prologue_op(inst: ArmInst, sp_d: int, fp_s: int) -> bool {
-  op = inst.op;
-  scaled = if inst.shift == 12 then inst.imm * 4096 else inst.imm;
-  is_save = inst.rd == 29 || inst.rd == 30 || inst.rd >= 19 && inst.rd <= 28;
-  op == 1 && inst.rd == 31 && inst.rn == 31 && scaled > 0
-    || op == 34 && inst.rn == 31 && inst.rd == 29 && inst.ra == 30 && inst.imm < 0 && fp_s == 0
-    || op == 36 && inst.rn == 31 && inst.rd == 29 && inst.ra == 30 && sp_d < 0 && fp_s == 0
-    || op == 29 && inst.rn == 31 && is_save && sp_d < 0
-    || op == 53 && inst.rn == 31 && inst.rd >= 8 && inst.rd <= 15 && sp_d < 0
-    || op == 0 && inst.rd == 29 && inst.rn == 31 && sp_d < 0
-    || op == 74 && inst.imm == 1
-    || op == 75
-}
-
-/// Returns `true` iff [inst] initiates epilogue teardown (`phase -> 2`).
-local meets_enters_epilogue(inst: ArmInst) -> bool {
-  op = inst.op;
-  scaled = if inst.shift == 12 then inst.imm * 4096 else inst.imm;
-  op == 0 && inst.rd == 31 && inst.rn == 31 && scaled > 0
-    || op == 35 && inst.rn == 31 && inst.rd == 29 && inst.ra == 30 && inst.imm > 0
-    || op == 37 && inst.rn == 31 && inst.rd == 29 && inst.ra == 30
-    || op == 28 && inst.rn == 31 && (inst.rd == 29 || inst.rd == 30)
-}
-
-/// Returns `true` iff [inst] is permitted while `phase == 2` (`in_epilogue`).
-local meets_epilogue_ok(inst: ArmInst, sp_d: int, fp_s: int) -> bool {
-  op = inst.op;
-  scaled = if inst.shift == 12 then inst.imm * 4096 else inst.imm;
-  is_rest = inst.rd == 29 || inst.rd == 30 || inst.rd >= 19 && inst.rd <= 28;
-  op == 0 && inst.rd == 31 && inst.rn == 31 && scaled > 0 && sp_d + scaled <= 0
-    || op == 35 && inst.rn == 31 && inst.rd == 29 && inst.ra == 30 && inst.imm > 0 && fp_s == 3
-    || op == 37 && inst.rn == 31 && inst.rd == 29 && inst.ra == 30 && sp_d < 0 && fp_s == 3
-    || op == 28 && inst.rn == 31 && is_rest && sp_d < 0
-    || op == 52 && inst.rn == 31 && inst.rd >= 8 && inst.rd <= 15 && sp_d < 0
-    || op == 29 && inst.rn == 31 && inst.rd == 31 && sp_d < 0
-    || op == 17 && inst.rd == inst.rn && inst.rn == inst.rm && inst.rd != 29 && inst.rd != 30 && inst.rd != 31
-    || op == 74 && inst.imm == 0
-    || op == 75
-    || op == 72
-    || (op == 65 || op == 70) && sp_d == 0 && fp_s == 0
-}
-
-/// Computes post-instruction `(sp_delta, fp_mask, phase)` and frame error code (`0` ok, `2`/`3` err).
-local step_frame_state(inst: ArmInst, sp_d: int, fp_s: int, ph: int) -> (int, int, int, int) {
-  op = inst.op;
-  scaled = if inst.shift == 12 then inst.imm * 4096 else inst.imm;
-  bad_sp0 = (op == 0 || op == 1) && inst.rd == 31 && (inst.rn != 31 || scaled <= 0);
-  bad_wb = (op == 34 || op == 54) && inst.rn == 31 && (inst.imm >= 0 || ph != 0)
-    || (op == 35 || op == 55) && inst.rn == 31 && inst.imm <= 0;
-  bad_grow = op == 1 && inst.rd == 31 && inst.rn == 31 && ph != 0;
-  nsp = if (op == 0 || op == 1) && inst.rd == 31 && inst.rn == 31 then sp_d
-    + (if op == 1 then 0 - scaled else scaled) else if (op == 34 || op == 35 || op == 54 || op == 55)
-    && inst.rn == 31 then sp_d + inst.imm else sp_d;
-  save_fp_ok = if (op == 34 || op == 36) && inst.rd == 29 && inst.ra == 30 then ph == 0
-    && inst.rn == 31
-    && fp_s == 0 else if op == 29 && inst.rn == 31 && inst.rd == 29 then ph == 0
-    && bitAnd(fp_s, 1) == 0 else if op == 29 && inst.rn == 31 && inst.rd == 30 then ph == 0
-    && bitAnd(fp_s, 2) == 0 else true;
-  rest_fp_ok = if (op == 35 || op == 37) && inst.rd == 29 && inst.ra == 30 then inst.rn == 31
-    && fp_s == 3 else if op == 28 && inst.rn == 31 && inst.rd == 29 then bitAnd(fp_s, 1) != 0 else if op == 28
-    && inst.rn == 31
-    && inst.rd == 30 then bitAnd(fp_s, 2) != 0 else true;
-  nfp = if (op == 34 || op == 36) && inst.rd == 29 && inst.ra == 30 then 3 else if (op == 35 || op == 37)
-    && inst.rd == 29
-    && inst.ra == 30 then 0 else if op == 29 && inst.rn == 31 && inst.rd == 29 then bitOr(fp_s, 1) else if op
-    == 29
-    && inst.rn == 31
-    && inst.rd == 30 then bitOr(fp_s, 2) else if op == 28 && inst.rn == 31 && inst.rd == 29 then bitAnd(
-    fp_s,
-    2,
-  ) else if op == 28 && inst.rn == 31 && inst.rd == 30 then bitAnd(fp_s, 1) else fp_s;
-  w_fp_ok = !(meets_writes_gpr_rd(op) && inst.rd == 29) && !((op == 35 || op == 37) && inst.ra == 29)
-    || op == 0 && inst.rn == 31 && ph == 0 && sp_d < 0
-    || (op == 35 || op == 37) && inst.rn == 31 && inst.rd == 29 && inst.ra == 30
-    || op == 28 && inst.rn == 31 && inst.rd == 29;
-  bad_call = (op == 66 || op == 71) && (ph == 2 || fp_s != 3);
-  nph = if ph == 2 || meets_enters_epilogue(inst) then 2 else if ph == 0
-    && meets_is_prologue_op(inst, sp_d, fp_s) then 0 else 1;
-  ep_bad = ph == 2 && !meets_epilogue_ok(inst, sp_d, fp_s);
-  ferr = if bad_sp0 || bad_wb || bad_grow || nsp mod 16 != 0 || nsp > 0 then 2 else if !save_fp_ok
-    || !rest_fp_ok
-    || !w_fp_ok
-    || bad_call
-    || ep_bad
-    || op == 72 && (nsp != 0 || nfp != 0) then 3 else 0;
-  (nsp, nfp, nph, ferr)
-}
-
-/// Returns the deterministic `MOp` count of a valid decoded [inst] in `$O(1)` with zero heap allocation.
 local mop_count_of_inst(inst: ArmInst) -> int = if inst.op < 0 then 0 else if inst.op == 2
   || inst.op == 3
   || inst.op == 7
   || inst.op == 8 then 2 else 1;
 
-/// Precomputes external branch-target flags (`ext_tgt[pc] == 1`) excluding internal div-guard jumps.
 local build_ext_branch_targets(words: [int]) -> [int] {
   n = words.len;
   loop pc {
@@ -246,7 +106,6 @@ local build_ext_branch_targets(words: [int]) -> [int] {
   }.ext
 }
 
-/// Checks that no external branch jumps into `[lo ..= hi]` bypassing a division guard.
 local no_ext_target_in(ext_tgt: [int], lo: int, hi: int) -> bool = loop {
   initial k = lo;
   initial .ok = true;
@@ -257,7 +116,6 @@ local no_ext_target_in(ext_tgt: [int], lo: int, hi: int) -> bool = loop {
   k' = k + 1;
 }.ok;
 
-/// Checks if a `SDIV`/`UDIV` at [pc] dividing by [div_reg] has an unbypassed zero/overflow trap guard.
 local has_div_guard_at(words: [int], ext_tgt: [int], pc: int, op: int, div_reg: int) -> bool = if op == 13 {
   if pc < 10 || !no_ext_target_in(ext_tgt, pc - 9, pc) { false } else {
     w_cbnz = decode_word(gi(words, pc - 10, -1));
@@ -286,23 +144,26 @@ local has_div_guard_at(words: [int], ext_tgt: [int], pc: int, op: int, div_reg: 
   }
 };
 
-/// Packs `(sp_delta <= 0, fp_mask 0..=3, phase 0..=2)` into a positive integer (`0` unvisited).
-local pack_frame(sp_d: int, fp_s: int, ph: int) -> int = (1 - sp_d) * 16 + fp_s * 4 + ph;
+local pack_frame(sp_d: int, fp_s: int, fp_set: int, ph: int) -> int = (1 - sp_d) * 32
+  + fp_set * 16
+  + fp_s * 4
+  + ph;
 
-/// Unpacks `(sp_delta, fp_mask, phase)` from a positive packed frame state [pk].
-local unpack_frame(pk: int) -> (int, int, int) {
-  lo = pk mod 16;
-  (1 - pk div 16, lo div 4, lo mod 4)
+local unpack_frame(pk: int) -> (int, int, int, int) {
+  lo = pk mod 32;
+  (1 - pk div 32, lo mod 16 div 4, lo div 16, lo mod 4)
 }
 
-/// Finds the first unvisited PC (`pc_state[c] == 0`) starting at [cursor].
+local pack_slots(fp_slot: int, lr_slot: int) -> int = (fp_slot + 1) * 65536 + (lr_slot + 1);
+
+local unpack_slots(sk: int) -> (int, int) = (sk div 65536 - 1, sk mod 65536 - 1);
+
 local next_unvisited(pc_state: [int], cursor: int) -> int = loop {
   initial .c = cursor;
   while c < pc_state.len && gi(pc_state, c, 1) != 0;
   c' = c + 1;
 }.c;
 
-/// Scans all words in [words] for any invalid encoding when prior [err] is zero.
 local scan_all_decode_err(words: [int], err: int) -> int = loop i {
   initial .e = err;
   while i < words.len && e == 0;
@@ -311,7 +172,6 @@ local scan_all_decode_err(words: [int], err: int) -> int = loop i {
   };
 }.e;
 
-/// Builds the final [MeetsReport] after checking all remaining unreached words for decode errors.
 local finish_meets(
   words: [int],
   err: int,
@@ -331,14 +191,18 @@ local finish_meets(
   )
 }
 
-/// Pushes `(tgt, npk)` onto the `Meets` worklist stack `(wl_pc, wl_pk)` at [wtop].
-local wl_push_pair(wl_pc: [int], wl_pk: [int], wtop: int, tgt: int, npk: int) -> ([int], [int], int) {
+local wl_push_triple(wl_pc: [int], wl_pk: [int], wl_sk: [int], wtop: int, tgt: int, npk: int, nsk: int) -> (
+  [int],
+  [int],
+  [int],
+  int,
+) {
   n_pc = if wtop < wl_pc.len then set_i(wl_pc, wtop, tgt) else wl_pc.push(tgt);
   n_pk = if wtop < wl_pk.len then set_i(wl_pk, wtop, npk) else wl_pk.push(npk);
-  (n_pc, n_pk, wtop + 1)
+  n_sk = if wtop < wl_sk.len then set_i(wl_sk, wtop, nsk) else wl_sk.push(nsk);
+  (n_pc, n_pk, n_sk, wtop + 1)
 }
 
-/// Checks single-instruction `Meets` error code (`0` ok, `1` decode, `2`/`3` frame, `4` unguarded div).
 local meets_inst_check(
   words: [int],
   ext_tgt: [int],
@@ -348,90 +212,152 @@ local meets_inst_check(
 ) -> int = if inst.op < 0 then 1 else if ferr != 0 then ferr else if (inst.op == 13 || inst.op == 14)
   && !has_div_guard_at(words, ext_tgt, cur_pc, inst.op, inst.rm) then 4 else 0;
 
-/// Verifies unary safety (`Meets`) via `$O(N)` `RC=1` CFG worklist dataflow over decoded [words].
-///
-/// ## Params
-/// - [words]: Emitted 32-bit machine-code words of one function.
-///
-/// ## Returns
-/// Structured [MeetsReport] verdict.
-verify_meets(words: [int]) -> MeetsReport = if words.len == 0 {
+local struct MeetsWl {
+  pc_state: [int],
+  pc_slots: [int],
+  wl_pc: [int],
+  wl_pk: [int],
+  wl_sk: [int],
+  wtop: int,
+  cur_pc: int,
+  cur_pk: int,
+  cur_sk: int,
+  active: bool,
+  has_sw: bool,
+  sw_pk: int,
+  sw_sk: int,
+  sw_scan: int,
+  err: int,
+  mops: int,
+  max_depth: int,
+  divs: int,
+  saw_exit: bool,
+}
+
+local step_meets_active(s: MeetsWl, words: [int], ext_tgt: [int], rel_set: Map(int, int)) -> MeetsWl {
+  pc = s.cur_pc;
+  inst = decode_word(gi(words, pc, -1));
+  (sp_d, fp_s, fp_set, ph) = unpack_frame(s.cur_pk);
+  (fp_sl, lr_sl) = unpack_slots(s.cur_sk);
+  is_rel = (rel_set.get(pc * 4) else #notFound -> 0) != 0;
+  ms = step_meets_frame(inst, words, pc, is_rel, sp_d, fp_s, fp_set, ph, fp_sl, lr_sl);
+  ie = meets_inst_check(words, ext_tgt, pc, inst, ms.err);
+  s0 = s with {
+    pc_state = set_i(s.pc_state, pc, s.cur_pk),
+    pc_slots = set_i(s.pc_slots, pc, s.cur_sk),
+    err = ie,
+  };
+  if ie != 0 { s0 } else {
+    op = inst.op;
+    npk = pack_frame(ms.sp_d, ms.fp_s, ms.fp_set, ms.ph);
+    nsk = pack_slots(ms.fp_slot, ms.lr_slot);
+    md = if 0 - ms.sp_d > s0.max_depth then 0 - ms.sp_d else s0.max_depth;
+    s1 = s0 with { mops = s0.mops + mop_count_of_inst(inst), max_depth = md };
+    is_tail_b = op == 65
+      && ms.sp_d == 0
+      && ms.fp_s == 0
+      && (is_rel || inst.imm != 0 && pc + inst.imm div 4 == 0);
+    if op == 72 || op == 73 || is_tail_b || op == 70 && ms.sp_d == 0 && ms.fp_s == 0 {
+      s1 with { active = false, saw_exit = s1.saw_exit || op != 73 }
+    } else if op == 65 { s1 with { cur_pc = pc + inst.imm div 4, cur_pk = npk, cur_sk = nsk } } else if op
+      == 70 { s1 with { active = false, has_sw = true, sw_pk = npk, sw_sk = nsk } } else if op == 67
+      || op == 68
+      || op == 69 {
+      (nwp, nwk, nws, nwt) = wl_push_triple(
+        s1.wl_pc,
+        s1.wl_pk,
+        s1.wl_sk,
+        s1.wtop,
+        pc + inst.imm div 4,
+        npk,
+        nsk,
+      );
+      s1 with {
+        wl_pc = nwp,
+        wl_pk = nwk,
+        wl_sk = nws,
+        wtop = nwt,
+        cur_pc = pc + 1,
+        cur_pk = npk,
+        cur_sk = nsk,
+      }
+    } else {
+      s1 with {
+        divs = s1.divs + (if op == 13 || op == 14 then 1 else 0),
+        cur_pc = pc + 1,
+        cur_pk = npk,
+        cur_sk = nsk,
+      }
+    }
+  }
+}
+
+verify_meets_with_relocs(words: [int], reloc_offs: [int]) -> MeetsReport = if words.len == 0 {
   MeetsReport(ok: false, error_code: 5, mop_count: 0, max_frame_depth: 0, div_guarded_count: 0)
 } else {
   n = words.len;
   ext_tgt = build_ext_branch_targets(words);
+  rel_set = loop k {
+    initial .m: Map(int, int) = Map();
+    while k < reloc_offs.len;
+    m' = m.set(gi(reloc_offs, k, -1), 1);
+  }.m;
+  e: [int] = [];
+  init = MeetsWl(
+    pc_state: fill_i(n, 0),
+    pc_slots: fill_i(n, 0),
+    wl_pc: e,
+    wl_pk: e,
+    wl_sk: e,
+    wtop: 0,
+    cur_pc: 0,
+    cur_pk: pack_frame(0, 0, 0, 0),
+    cur_sk: pack_slots(-1, -1),
+    active: true,
+    has_sw: false,
+    sw_pk: 0,
+    sw_sk: 0,
+    sw_scan: 0,
+    err: 0,
+    mops: 0,
+    max_depth: 0,
+    divs: 0,
+    saw_exit: false,
+  );
   st = loop {
-    initial pc_state = fill_i(n, 0);
-    initial wl_pc: [int] = [];
-    initial wl_pk: [int] = [];
-    initial wtop = 0;
-    initial cur_pc = 0;
-    initial cur_pk = pack_frame(0, 0, 0);
-    initial active = true;
-    initial has_sw = false;
-    initial sw_pk = 0;
-    initial sw_scan = 0;
-    initial .err = 0;
-    initial .mops = 0;
-    initial .max_depth = 0;
-    initial .divs = 0;
-    initial .saw_exit = false;
-    while err == 0 && (active || wtop > 0 || has_sw);
-    if !active && wtop > 0 {
-      cur_pc' = gi(wl_pc, wtop - 1, 0);
-      cur_pk' = gi(wl_pk, wtop - 1, 0);
-      wtop' = wtop - 1;
-      active' = true;
-    } else if !active {
-      nx = next_unvisited(pc_state, sw_scan);
-      has_sw' = nx < n;
-      cur_pc' = nx;
-      cur_pk' = sw_pk;
-      sw_scan' = nx + 1;
-      active' = nx < n;
-    } else if cur_pc < 0 || cur_pc >= n {
-      err' = 5;
-    } else if gi(pc_state, cur_pc, 0) != 0 {
-      prev = gi(pc_state, cur_pc, 0);
-      err' = if prev == cur_pk then 0 else if prev div 16 != cur_pk div 16 then 2 else 3;
-      active' = false;
-    } else {
-      pc_state' = set_i(pc_state, cur_pc, cur_pk);
-      inst = decode_word(gi(words, cur_pc, -1));
-      (sp_d, fp_s, ph) = unpack_frame(cur_pk);
-      (nsp, nfp, nph, ferr) = step_frame_state(inst, sp_d, fp_s, ph);
-      ie = meets_inst_check(words, ext_tgt, cur_pc, inst, ferr);
-      err' = ie;
-      if ie == 0 {
-        mops' = mops + mop_count_of_inst(inst);
-        max_depth' = if 0 - nsp > max_depth then 0 - nsp else max_depth;
-        op = inst.op;
-        npk = pack_frame(nsp, nfp, nph);
-        is_tail_b = op == 65 && nsp == 0 && nfp == 0 && (inst.imm == 0 || cur_pc + inst.imm div 4 == 0);
-        if op == 72 || op == 73 || is_tail_b || op == 70 && nsp == 0 && nfp == 0 {
-          active' = false;
-          saw_exit' = saw_exit || op != 73;
-        } else if op == 65 {
-          cur_pc' = cur_pc + inst.imm div 4;
-          cur_pk' = npk;
-        } else if op == 70 {
-          active' = false;
-          has_sw' = true;
-          sw_pk' = npk;
-        } else {
-          if op == 67 || op == 68 || op == 69 {
-            (nwp, nwk, nwt) = wl_push_pair(wl_pc, wl_pk, wtop, cur_pc + inst.imm div 4, npk);
-            wl_pc' = nwp;
-            wl_pk' = nwk;
-            wtop' = nwt;
-          } else if op == 13 || op == 14 {
-            divs' = divs + 1;
-          };
-          cur_pc' = cur_pc + 1;
-          cur_pk' = npk;
-        };
+    initial .s = init;
+    while s.err == 0 && (s.active || s.wtop > 0 || s.has_sw);
+    if !s.active && s.wtop > 0 {
+      s' = s with {
+        cur_pc = gi(s.wl_pc, s.wtop - 1, 0),
+        cur_pk = gi(s.wl_pk, s.wtop - 1, 0),
+        cur_sk = gi(s.wl_sk, s.wtop - 1, 0),
+        wtop = s.wtop - 1,
+        active = true,
       };
+    } else if !s.active {
+      nx = next_unvisited(s.pc_state, s.sw_scan);
+      s' = s with {
+        has_sw = nx < n,
+        cur_pc = nx,
+        cur_pk = s.sw_pk,
+        cur_sk = s.sw_sk,
+        sw_scan = nx + 1,
+        active = nx < n,
+      };
+    } else if s.cur_pc < 0 || s.cur_pc >= n {
+      s' = s with { err = 5 };
+    } else if gi(s.pc_state, s.cur_pc, 0) != 0 {
+      prev = gi(s.pc_state, s.cur_pc, 0);
+      pslot = gi(s.pc_slots, s.cur_pc, 0);
+      je = if prev == s.cur_pk && pslot == s.cur_sk then 0 else if prev div 32
+        != s.cur_pk div 32 then 2 else 3;
+      s' = s with { err = je, active = false };
+    } else {
+      s' = step_meets_active(s, words, ext_tgt, rel_set);
     };
-  };
+  }.s;
   finish_meets(words, st.err, st.saw_exit, st.mops, st.max_depth, st.divs)
 };
+
+verify_meets(words: [int]) -> MeetsReport = verify_meets_with_relocs(words, []);

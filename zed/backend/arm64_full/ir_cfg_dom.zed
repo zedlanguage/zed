@@ -1,12 +1,13 @@
-//! Exact `$O(B + E)` CFG reachability, Cooper–Harvey–Kennedy `idom`, and Euler-tour `$O(1)` SSA dominance
-//! computation for `arm64_full` (`PortCaps = []`).
+//! Iterative `$O((B + E) \log B)` Lengauer–Tarjan immediate dominators, canonical reducible RPO layout
+//! verification, and Euler-tour `$O(1)` SSA dominance computation for `arm64_full` (`PortCaps = []`).
 
 import isa_tiers.{fill_i, gi, set_i};
 
-/// Compact CFG + dominator-tree + Euler-tour tables for an `IrFunc` (`O(B + E)`).
 struct CfgDomInfo {
   ok: bool,
   bp_cnt: [int],
+  idom: [int],
+  dom_depth: [int],
   tin: [int],
   tout: [int],
   dom_head: [int],
@@ -15,7 +16,6 @@ struct CfgDomInfo {
   blk_end: [int],
 }
 
-/// Internal CFG adjacency and block-boundary summary.
 local struct CfgEdges {
   ok: bool,
   s_hd: [int],
@@ -26,30 +26,31 @@ local struct CfgEdges {
   p_to: [int],
 }
 
-/// Returns `true` iff [a] dominates [b] in exact `$O(1)` using Euler-tour intervals.
+local struct DfsNum { ok: bool, dfn: [int], ver: [int], par: [int] }
+
+local struct LtSt { dsu: [int], label: [int], semi: [int] }
+
+local struct LtLoop { lt: LtSt, b_head: [int], b_next: [int], dom_t: [int] }
+
 dom_blk(tin: [int], tout: [int], a: int, b: int) -> bool = gi(tin, a, 1) <= gi(tin, b, 0)
   && gi(tout, b, 1) <= gi(tout, a, 0);
 
-/// Returns `true` iff defining instruction [u] (in block `blk[u]`) dominates instruction [i] in [ub].
 dom_inst(blk: [int], tin: [int], tout: [int], u: int, i: int, ub: int) -> bool {
   db = gi(blk, u, -1);
   if db < 0 { false } else if db == ub { u < i } else { dom_blk(tin, tout, db, ub) }
 }
 
-/// Appends directed edge `u -> v` onto linked adjacency list `(head, next, to)`.
 local add_cfg_edge(head: [int], nx: [int], to: [int], u: int, v: int) -> ([int], [int], [int]) {
   eid = to.len;
   (set_i(head, u, eid), nx.push(gi(head, u, -1)), to.push(v))
 }
 
-/// Appends bidirectional `(s, p)` CFG edge `u -> v` onto [ce].
 local push_cfg_pair(ce: CfgEdges, u: int, v: int) -> CfgEdges {
   (sh, sx, st) = add_cfg_edge(ce.s_hd, ce.s_nx, ce.s_to, u, v);
   (ph, px, pt) = add_cfg_edge(ce.p_hd, ce.p_nx, ce.p_to, v, u);
   CfgEdges(ok: ce.ok, s_hd: sh, s_nx: sx, s_to: st, p_hd: ph, p_nx: px, p_to: pt)
 }
 
-/// Appends CFG edges for terminator instruction (`47=JMP, 48=BR_IF, 49=SWITCH`) in block [b].
 local add_term_cfg_edges(
   ce: CfgEdges,
   nb: int,
@@ -81,7 +82,6 @@ local add_term_cfg_edges(
   } else { ce }
 }
 
-/// Builds block boundaries, `bp_cnt`, and forward/reverse CFG adjacency lists in `$O(N + E)`.
 local build_cfg_graph(
   nb: int,
   ops: [int],
@@ -144,29 +144,29 @@ local build_cfg_graph(
   }
 }
 
-/// Computes iterative DFS reverse post-order (`rpo_blk`, `rpo_num`) from entry block `0` (`O(B + E)`).
-local compute_rpo(nb: int, s_hd: [int], s_nx: [int], s_to: [int]) -> {
-  reached: int,
-  rpo_blk: [int],
-  rpo_num: [int],
-} {
+local cfg_dfs_num(nb: int, s_hd: [int], s_nx: [int], s_to: [int]) -> DfsNum {
   dfs = loop {
-    initial vis = set_i(fill_i(nb, 0), 0, 1);
+    initial .dfn = set_i(fill_i(nb, 0), 0, 1);
+    initial .ver = set_i(fill_i(nb + 1, 0), 1, 0);
+    initial .par = fill_i(nb + 1, 0);
     initial st_b = [0];
     initial st_e = [gi(s_hd, 0, -1)];
     initial top = 1;
-    initial .post: [int] = [];
+    initial .timer = 1;
     while top > 0;
     cur_b = gi(st_b, top - 1, 0);
     cur_e = gi(st_e, top - 1, -1);
     if cur_e < 0 {
-      post' = post.push(cur_b);
       top' = top - 1;
     } else {
       se1 = set_i(st_e, top - 1, gi(s_nx, cur_e, -1));
       v = gi(s_to, cur_e, -1);
-      if v >= 0 && v < nb && gi(vis, v, 1) == 0 {
-        vis' = set_i(vis, v, 1);
+      if v >= 0 && v < nb && gi(dfn, v, 1) == 0 {
+        nt = timer + 1;
+        timer' = nt;
+        dfn' = set_i(dfn, v, nt);
+        ver' = set_i(ver, nt, v);
+        par' = set_i(par, nt, gi(dfn, cur_b, 1));
         st_b' = if top < st_b.len then set_i(st_b, top, v) else st_b.push(v);
         st_e' = if top < se1.len then set_i(se1, top, gi(s_hd, v, -1)) else se1.push(gi(s_hd, v, -1));
         top' = top + 1;
@@ -175,74 +175,116 @@ local compute_rpo(nb: int, s_hd: [int], s_nx: [int], s_to: [int]) -> {
       };
     };
   };
-  cnt = dfs.post.len;
-  rev = loop k {
-    initial .rpo_blk: [int] = [];
-    initial .rpo_num = fill_i(nb, -1);
-    while k < cnt;
-    b = gi(dfs.post, cnt - 1 - k, 0);
-    rpo_blk' = rpo_blk.push(b);
-    rpo_num' = set_i(rpo_num, b, k);
+  DfsNum(ok: dfs.timer == nb, dfn: dfs.dfn, ver: dfs.ver, par: dfs.par)
+}
+
+local lt_compress(st: LtSt, v: int) -> LtSt {
+  walk = loop {
+    initial .cur = v;
+    initial .path: [int] = [];
+    while gi(st.dsu, cur, 0) != 0;
+    path' = path.push(cur);
+    cur' = gi(st.dsu, cur, 0);
   };
-  {
-    .reached = cnt;
-    .rpo_blk = rev.rpo_blk;
-    .rpo_num = rev.rpo_num;
+  root = walk.cur;
+  plen = walk.path.len;
+  fin = loop idx {
+    initial .dsu = st.dsu;
+    initial .label = st.label;
+    while idx + 1 < plen;
+    u = gi(walk.path, plen - 2 - idx, 0);
+    p = gi(dsu, u, 0);
+    lu = gi(label, u, u);
+    lp = gi(label, p, p);
+    label' = if gi(st.semi, lp, lp) < gi(st.semi, lu, lu) then set_i(label, u, lp) else label;
+    dsu' = set_i(dsu, u, root);
+  };
+  st with { dsu = fin.dsu, label = fin.label }
+}
+
+local lt_eval(st: LtSt, v: int) -> (LtSt, int) {
+  p = gi(st.dsu, v, 0);
+  if p == 0 { (st, v) } else if gi(st.dsu, p, 0) == 0 { (st, gi(st.label, v, v)) } else {
+    st2 = lt_compress(st, v);
+    (st2, gi(st2.label, v, v))
   }
 }
 
-/// Cooper–Harvey–Kennedy `intersect(b1, b2)` climbing immediate dominators by RPO rank.
-local chk_intersect(idom: [int], rpo_num: [int], b1: int, b2: int) -> int = loop {
-  initial .f1 = b1;
-  initial f2 = b2;
-  while f1 != f2;
-  if gi(rpo_num, f1, 0) > gi(rpo_num, f2, 0) {
-    f1' = gi(idom, f1, 0);
-  } else {
-    f2' = gi(idom, f2, 0);
+local lt_step_w(st: LtLoop, w: int, dn: DfsNum, p_hd: [int], p_nx: [int], p_to: [int]) -> LtLoop {
+  u_blk = gi(dn.ver, w, 0);
+  lt_p = loop {
+    initial e = gi(p_hd, u_blk, -1);
+    initial .lt = st.lt;
+    while e >= 0;
+    v_dfn = gi(dn.dfn, gi(p_to, e, 0), 0);
+    (lt1, ev) = lt_eval(lt, v_dfn);
+    se = gi(lt1.semi, ev, ev);
+    sw = gi(lt1.semi, w, w);
+    lt' = if se < sw then lt1 with { semi = set_i(lt1.semi, w, se) } else lt1;
+    e' = gi(p_nx, e, -1);
+  }.lt;
+  sw = gi(lt_p.semi, w, w);
+  bn1 = set_i(st.b_next, w, gi(st.b_head, sw, 0));
+  bh1 = set_i(st.b_head, sw, w);
+  p = gi(dn.par, w, 1);
+  lt_l = lt_p with { dsu = set_i(lt_p.dsu, w, p) };
+  v0 = gi(bh1, p, 0);
+  bh2 = set_i(bh1, p, 0);
+  fl = loop {
+    initial v = v0;
+    initial .lt = lt_l;
+    initial .dt = st.dom_t;
+    while v != 0;
+    (lt2, u_min) = lt_eval(lt, v);
+    dval = if gi(lt2.semi, u_min, u_min) < gi(lt2.semi, v, v) then u_min else p;
+    dt' = set_i(dt, v, dval);
+    lt' = lt2;
+    v' = gi(bn1, v, 0);
   };
-}.f1;
+  LtLoop(lt: fl.lt, b_head: bh2, b_next: bn1, dom_t: fl.dt)
+}
 
-/// Computes exact Cooper–Harvey–Kennedy immediate dominators `idom[0..nb)` in `$O(B + E)`.
-local compute_idom_chk(
-  nb: int,
-  rpo_blk: [int],
-  rpo_num: [int],
-  p_hd: [int],
-  p_nx: [int],
-  p_to: [int],
-) -> [int] = loop {
-  initial .idom = set_i(fill_i(nb, -1), 0, 0);
-  initial changed = true;
-  while changed;
-  pass = loop idx {
-    initial .cur_id = idom;
-    initial .chg = false;
-    while idx < nb;
-    if idx > 0 {
-      b = gi(rpo_blk, idx, 0);
-      new_id = loop {
-        initial e = gi(p_hd, b, -1);
-        initial .ni = -1;
-        while e >= 0;
-        p = gi(p_to, e, -1);
-        if p >= 0 && gi(cur_id, p, -1) != -1 {
-          ni' = if ni < 0 then p else chk_intersect(cur_id, rpo_num, p, ni);
-        };
-        e' = gi(p_nx, e, -1);
-      }.ni;
-      if new_id >= 0 && new_id != gi(cur_id, b, -1) {
-        cur_id' = set_i(cur_id, b, new_id);
-        chg' = true;
-      };
+local compute_idom_lt(nb: int, dn: DfsNum, p_hd: [int], p_nx: [int], p_to: [int]) -> [int] {
+  init_id = loop i {
+    initial .a = fill_i(nb + 1, 0);
+    while i <= nb;
+    a' = set_i(a, i, i);
+  }.a;
+  st0 = LtLoop(
+    lt: LtSt(dsu: fill_i(nb + 1, 0), label: init_id, semi: init_id),
+    b_head: fill_i(nb + 1, 0),
+    b_next: fill_i(nb + 1, 0),
+    dom_t: fill_i(nb + 1, 0),
+  );
+  bwd = loop k {
+    initial .st = st0;
+    while k + 1 < nb;
+    st' = lt_step_w(st, nb - k, dn, p_hd, p_nx, p_to);
+  }.st;
+  dt = loop w {
+    initial .d = bwd.dom_t;
+    while w <= nb;
+    if w >= 2 {
+      dw = gi(d, w, 0);
+      d' = if dw != gi(bwd.lt.semi, w, 0) then set_i(d, w, gi(d, dw, 0)) else d;
     };
-  };
-  idom' = pass.cur_id;
-  changed' = pass.chg;
-}.idom;
+  }.d;
+  loop w {
+    initial .idom = fill_i(nb, 0);
+    while w <= nb;
+    if w >= 2 {
+      idom' = set_i(idom, gi(dn.ver, w, 0), gi(dn.ver, gi(dt, w, 1), 0));
+    };
+  }.idom
+}
 
-/// Builds dominator-tree children lists and iterative Euler-tour `[tin[b], tout[b]]` in `$O(B)`.
-local build_dom_euler(nb: int, idom: [int]) -> { dom_head: [int], dom_next: [int], tin: [int], tout: [int] } {
+local build_dom_euler(nb: int, idom: [int]) -> {
+  dom_head: [int],
+  dom_next: [int],
+  dom_depth: [int],
+  tin: [int],
+  tout: [int],
+} {
   tree = loop b {
     initial .dh = fill_i(nb, -1);
     initial .dn = fill_i(nb, -1);
@@ -258,6 +300,7 @@ local build_dom_euler(nb: int, idom: [int]) -> { dom_head: [int], dom_next: [int
     initial st_c = [gi(tree.dh, 0, -1)];
     initial top = 1;
     initial timer = 1;
+    initial .dep = set_i(fill_i(nb, 1), 0, 1);
     initial .tin = set_i(fill_i(nb, 0), 0, 1);
     initial .tout = fill_i(nb, 0);
     while top > 0;
@@ -271,6 +314,7 @@ local build_dom_euler(nb: int, idom: [int]) -> { dom_head: [int], dom_next: [int
       nt = timer + 1;
       timer' = nt;
       tin' = set_i(tin, ch, nt);
+      dep' = set_i(dep, ch, gi(dep, cur_b, 1) + 1);
       st_b' = if top < st_b.len then set_i(st_b, top, ch) else st_b.push(ch);
       st_c' = if top < sc1.len then set_i(sc1, top, gi(tree.dh, ch, -1)) else sc1.push(gi(tree.dh, ch, -1));
       top' = top + 1;
@@ -279,13 +323,50 @@ local build_dom_euler(nb: int, idom: [int]) -> { dom_head: [int], dom_next: [int
   {
     .dom_head = tree.dh;
     .dom_next = tree.dn;
+    .dom_depth = et.dep;
     .tin = et.tin;
     .tout = et.tout;
   }
 }
 
-/// Computes reachability, `idom`, and Euler-tour dominance tables for a CFG; fails closed if any block is
-/// unreachable from block `0`.
+local cfg_edges_rpo_reducible(
+  nb: int,
+  s_hd: [int],
+  s_nx: [int],
+  s_to: [int],
+  tin: [int],
+  tout: [int],
+) -> bool = loop u {
+  initial .ok = true;
+  while u < nb && ok;
+  ok' = loop {
+    initial e = gi(s_hd, u, -1);
+    initial .eok = true;
+    while e >= 0 && eok;
+    v = gi(s_to, e, -1);
+    if v >= 0 && v <= u && !dom_blk(tin, tout, v, u) {
+      eok' = false;
+    };
+    e' = gi(s_nx, e, -1);
+  }.eok;
+}.ok;
+
+local empty_dom_fail() -> CfgDomInfo {
+  e: [int] = [];
+  CfgDomInfo(
+    ok: false,
+    bp_cnt: e,
+    idom: e,
+    dom_depth: e,
+    tin: e,
+    tout: e,
+    dom_head: e,
+    dom_next: e,
+    blk_start: e,
+    blk_end: e,
+  )
+}
+
 build_cfg_dom(
   nb: int,
   ops: [int],
@@ -296,27 +377,28 @@ build_cfg_dom(
   imm: [int],
   switch_targets: [int],
 ) -> CfgDomInfo {
-  e: [int] = [];
   cg = build_cfg_graph(nb, ops, blk, a0, a1, a2, imm, switch_targets);
-  if !cg.edges.ok {
-    CfgDomInfo(ok: false, bp_cnt: e, tin: e, tout: e, dom_head: e, dom_next: e, blk_start: e, blk_end: e)
-  } else {
-    rpo = compute_rpo(nb, cg.edges.s_hd, cg.edges.s_nx, cg.edges.s_to);
-    if rpo.reached != nb {
-      CfgDomInfo(ok: false, bp_cnt: e, tin: e, tout: e, dom_head: e, dom_next: e, blk_start: e, blk_end: e)
-    } else {
-      idom = compute_idom_chk(nb, rpo.rpo_blk, rpo.rpo_num, cg.edges.p_hd, cg.edges.p_nx, cg.edges.p_to);
+  if !cg.edges.ok { empty_dom_fail() } else {
+    dn = cfg_dfs_num(nb, cg.edges.s_hd, cg.edges.s_nx, cg.edges.s_to);
+    if !dn.ok { empty_dom_fail() } else {
+      idom = compute_idom_lt(nb, dn, cg.edges.p_hd, cg.edges.p_nx, cg.edges.p_to);
       eu = build_dom_euler(nb, idom);
-      CfgDomInfo(
-        ok: true,
-        bp_cnt: cg.bp_cnt,
-        tin: eu.tin,
-        tout: eu.tout,
-        dom_head: eu.dom_head,
-        dom_next: eu.dom_next,
-        blk_start: cg.blk_start,
-        blk_end: cg.blk_end,
-      )
+      if !cfg_edges_rpo_reducible(nb, cg.edges.s_hd, cg.edges.s_nx, cg.edges.s_to, eu.tin, eu.tout) {
+        empty_dom_fail()
+      } else {
+        CfgDomInfo(
+          ok: true,
+          bp_cnt: cg.bp_cnt,
+          idom:,
+          dom_depth: eu.dom_depth,
+          tin: eu.tin,
+          tout: eu.tout,
+          dom_head: eu.dom_head,
+          dom_next: eu.dom_next,
+          blk_start: cg.blk_start,
+          blk_end: cg.blk_end,
+        )
+      }
     }
   }
 }

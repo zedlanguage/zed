@@ -58,9 +58,18 @@ local cu_oz_gcd(a0: int, b0: int) -> int = loop {
   a
 };
 
-/// Validates moduli bounds (`2..=251`), pairwise coprimality, and exact Garner inverses in `$O(k \log M)`.
+/// Returns `2^128` iteratively for checking `ZedU128` CRT modulus product headroom.
+local cu_oz_u128_cap() -> int = loop i {
+  initial p = 1;
+  while i < 128;
+  p' = p * 2;
+  p
+};
+
+/// Validates moduli bounds (`2..=251`), pairwise coprimality, `prod < 2^128`, and exact Garner inverses.
 local cu_oz_table_valid(moduli: [int], invs: [int]) -> bool {
   if moduli.len == 0 || moduli.len > 16 || moduli.len != invs.len { false } else {
+    cap = cu_oz_u128_cap();
     loop j {
       initial ok = true;
       initial prod = 1;
@@ -73,10 +82,11 @@ local cu_oz_table_valid(moduli: [int], invs: [int]) -> bool {
         && inv_j > 0
         && inv_j < mj
         && prod mod mj * inv_j mod mj == 1;
-      if !cp_ok || !inv_ok {
+      np = prod * mj;
+      if !cp_ok || !inv_ok || np >= cap {
         ok' = false;
       } else {
-        prod' = prod * mj;
+        prod' = np;
       };
       ok
     }
@@ -223,6 +233,7 @@ cu_oz_emit_crt_gemm_f64(spec: CuOzakiSpec) -> Utf8String | CuOzakiError {
         ++ "    const int64_t* __restrict__ A_int, const int64_t* __restrict__ B_int,\n"
         ++ "    double* __restrict__ C_f64, int M, int N, int K, int frac_bits,\n"
         ++ "    ZedNanOrigin* nan_rec) {\n"
+        ++ "  if (M <= 0 || N <= 0 || K < 0) return;\n"
         ++ "  const int MODULI["
         ++ nm
         ++ "] = {"

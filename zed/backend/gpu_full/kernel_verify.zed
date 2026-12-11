@@ -1,9 +1,7 @@
-//! Post-emit GPU binary & kernel soundness verifier for SPIR-V 1.2 (`OpControlBarrier` uniformity, Workgroup
-//! shared-memory bounds, `LocalSize` subgroup alignment) and CUDA/PTX 8.x (`sm_86` `.shared` bounds &
-//! `__syncthreads()` / `bar.sync` uniformity) (`zed/backend/gpu_full/kernel_verify.zed`, `PortCaps = []`,
-//! `design/05-04 §4.3`).
+//! Exact `$O(N + E)` 3-pass post-emit SPIR-V 1.2 binary soundness verifier (`OpControlBarrier` uniformity,
+//! `OpPhi` back-edge & `OpAccessChain` indirect-memory divergence, and `Workgroup` SMEM `<= 32768` B)
+//! (`zed/backend/gpu_full/kernel_verify.zed`, `PortCaps = []`, `design/05-04 §4.3`).
 
-/// Fail-closed GPU post-emit verification errors.
 type KvError = #invalidSpirvHeader
   | #invalidSpirvBody
   | #invalidWorkgroupSpec
@@ -11,103 +9,64 @@ type KvError = #invalidSpirvHeader
   | #divergentBarrier
   | #invalidPtxTarget;
 
-/// Verified SPIR-V 1.2 compute shader audit summary.
 struct KvSpirvAudit { inst_count: int, local_threads: int, smem_bytes: int, barrier_count: int }
 
-/// Internal single-pass state for `$O(N)` SPIR-V binary word-stream auditing.
-local struct KvSpvSt {
+local struct SpvP1 {
   err: int,
   icnt: int,
   has_mm: bool,
   has_ep: bool,
   lthr: int,
   smem: int,
-  bars: int,
   ty_b: [int],
   p_to: [int],
   cval: [int],
+  p_root: [int],
   div_m: [int],
-  pend_m: int,
-  m_stk: [int],
-  m_top: int,
+  du_hd: [int],
+  du_nx: [int],
+  du_to: [int],
 }
 
-/// Safe integer array lookup with fallback [def].
 local kv_get(xs: [int], idx: int, def: int) -> int = xs[idx] else #outOfBounds -> def;
 
-/// `RC=1` in-place array update on `[int]`.
 local kv_set(xs: [int], idx: int, val: int) -> [int] = if idx >= 0 && idx < xs.len {
   xs.set(idx, val) else #outOfBounds -> []
 } else { xs };
 
-/// Allocates `[int]` of length [n] filled with [val].
 local kv_fill(n: int, val: int) -> [int] = loop i {
   initial .out: [int] = [];
   while i < n;
   out' = out.push(val);
 }.out;
 
-/// Checks whether ASCII byte slice [needle] occurs in [hay] starting at [start] within `[0..end)`.
-local kv_match_at(hay: [int], start: int, end: int, needle: [int]) -> bool = if start < 0
-  || start + needle.len > end { false } else {
-  loop k {
-    initial .ok = true;
-    while k < needle.len && ok;
-    if kv_get(hay, start + k, -1) != kv_get(needle, k, -2) {
-      ok' = false;
-    };
-  }.ok
+local spv_add_du(s: SpvP1, u: int, v: int, bnd: int) -> SpvP1 = if u <= 0
+  || u >= bnd
+  || v <= 0
+  || v >= bnd
+  || u == v { s } else {
+  eid = s.du_to.len;
+  s with {
+    du_hd = kv_set(s.du_hd, u, eid),
+    du_nx = s.du_nx.push(kv_get(s.du_hd, u, -1)),
+    du_to = s.du_to.push(v),
+  }
 };
 
-/// Returns `true` iff ASCII byte slice [needle] occurs anywhere in `hay[lo..hi)`.
-local kv_contains_slice(hay: [int], lo: int, hi: int, needle: [int]) -> bool = if needle.len == 0
-  || hi - lo < needle.len { false } else {
-  lim = hi - needle.len;
-  loop {
-    initial i = lo;
-    initial .found = false;
-    while i <= lim && !found;
-    if kv_match_at(hay, i, hi, needle) {
-      found' = true;
-    };
-    i' = i + 1;
-  }.found
-};
+local spv_root_of(p_root: [int], pid: int, bnd: int) -> int = loop k {
+  initial .cur = pid;
+  while k < 8 && cur > 0 && cur < bnd && kv_get(p_root, cur, 0) > 0 && kv_get(p_root, cur, 0) != cur;
+  cur' = kv_get(p_root, cur, cur);
+}.cur;
 
-/// Converts [s] to raw ASCII/UTF-8 `[int]` bytes.
-local kv_str_bytes(s: Utf8String) -> [int] {
-  bs = s.bytes();
-  loop i {
-    initial .out: [int] = [];
-    while i < bs.len;
-    out' = out.push(bs[i] else #outOfBounds -> 0);
-  }.out
-}
-
-/// Returns `true` iff any operand ID in `words[lo..hi)` carries thread-ID divergence taint in [div_m].
-local kv_any_div_opnd(words: [int], lo: int, hi: int, div_m: [int], bound: int) -> bool = loop {
-  initial k = lo;
-  initial .found = false;
-  while k < hi && !found;
-  id = kv_get(words, k, -1);
-  if id >= 0 && id < bound && kv_get(div_m, id, 0) != 0 {
-    found' = true;
-  };
-  k' = k + 1;
-}.found;
-
-/// Returns `true` iff SPIR-V opcode [op] propagates SSA thread-ID divergence from operands to result ID.
-local kv_spv_propagates_div(op: int) -> bool = op == 61
-  || op == 65
-  || op == 66
-  || op == 79
-  || op == 81
-  || op == 83
+local spv_is_div_op(op: int) -> bool = op == 12
+  || op == 61
+  || op >= 65 && op <= 67
+  || op >= 77 && op <= 83
   || op >= 109 && op <= 205
   || op == 245;
 
-/// Steps type/metadata/shared-memory declarations (`op < 100`) for one SPIR-V instruction.
-local kv_step_spv_decl(s: KvSpvSt, words: [int], pos: int, op: int, wc: int, bnd: int) -> KvSpvSt {
+local spv_p1_decl(s: SpvP1, words: [int], pos: int, op: int, wc: int, bnd: int) -> SpvP1 {
   if op == 14 && wc >= 3 { s with { has_mm = true } } else if op == 15
     && wc >= 4
     && kv_get(words, pos + 1, -1) == 5 { s with { has_ep = true } } else if op == 16
@@ -117,69 +76,197 @@ local kv_step_spv_decl(s: KvSpvSt, words: [int], pos: int, op: int, wc: int, bnd
     ly = kv_get(words, pos + 4, 0);
     lz = kv_get(words, pos + 5, 0);
     tot = lx * ly * lz;
-    if lx < 1 || ly < 1 || lz < 1 || tot > 1024 || tot mod 32 != 0 { s with { err = 3 } } else {
-      s with { lthr = tot }
+    if lx < 1 || ly < 1 || lz < 1 || tot > 1024 || tot mod 32 != 0 then s with { err = 3 } else s with {
+      lthr = tot,
     }
   } else if (op == 21 || op == 22) && wc >= 3 {
     id = kv_get(words, pos + 1, -1);
-    if id >= 0 && id < bnd then s with { ty_b = kv_set(s.ty_b, id, kv_get(words, pos + 2, 0) div 8) } else s
+    sz = kv_get(words, pos + 2, 0) div 8;
+    if id > 0 && id < bnd then s with { ty_b = kv_set(s.ty_b, id, sz) } else s
+  } else if (op == 23 || op == 24) && wc >= 4 {
+    id = kv_get(words, pos + 1, -1);
+    sz = kv_get(s.ty_b, kv_get(words, pos + 2, -1), 0) * kv_get(words, pos + 3, 0);
+    if id > 0 && id < bnd then s with { ty_b = kv_set(s.ty_b, id, sz) } else s
   } else if op == 28 && wc >= 4 {
     id = kv_get(words, pos + 1, -1);
-    sz = kv_get(s.ty_b, kv_get(words, pos + 2, -1), 0) * kv_get(s.cval, kv_get(words, pos + 3, -1), 0);
-    if id >= 0 && id < bnd then s with { ty_b = kv_set(s.ty_b, id, sz) } else s
+    eb = kv_get(s.ty_b, kv_get(words, pos + 2, -1), 0);
+    cnt = kv_get(s.cval, kv_get(words, pos + 3, -1), 0);
+    sz = if eb > 0 && cnt > 0 then eb * cnt else 0;
+    if id > 0 && id < bnd then s with { ty_b = kv_set(s.ty_b, id, sz) } else s
+  } else if op == 30 && wc >= 2 {
+    id = kv_get(words, pos + 1, -1);
+    sz = loop k {
+      initial .acc = 0;
+      while k < wc - 2;
+      acc' = acc + kv_get(s.ty_b, kv_get(words, pos + 2 + k, -1), 0);
+    }.acc;
+    if id > 0 && id < bnd then s with { ty_b = kv_set(s.ty_b, id, sz) } else s
   } else if op == 32 && wc >= 4 {
     id = kv_get(words, pos + 1, -1);
-    if id >= 0 && id < bnd then s with { p_to = kv_set(s.p_to, id, kv_get(words, pos + 3, -1)) } else s
+    if id > 0 && id < bnd then s with { p_to = kv_set(s.p_to, id, kv_get(words, pos + 3, -1)) } else s
   } else if op == 43 && wc >= 4 {
     id = kv_get(words, pos + 2, -1);
-    if id >= 0 && id < bnd then s with { cval = kv_set(s.cval, id, kv_get(words, pos + 3, 0)) } else s
-  } else if op == 59 && wc >= 4 && kv_get(words, pos + 3, -1) == 4 {
-    ns = s.smem + kv_get(s.ty_b, kv_get(s.p_to, kv_get(words, pos + 1, -1), -1), 0);
-    if ns > 32768 then s with { err = 4 } else s with { smem = ns }
+    if id > 0 && id < bnd then s with { cval = kv_set(s.cval, id, kv_get(words, pos + 3, 0)) } else s
+  } else if op == 59 && wc >= 4 {
+    vid = kv_get(words, pos + 2, -1);
+    s1 = if vid > 0 && vid < bnd then s with { p_root = kv_set(s.p_root, vid, vid) } else s;
+    if kv_get(words, pos + 3, -1) == 4 {
+      vsz = kv_get(s1.ty_b, kv_get(s1.p_to, kv_get(words, pos + 1, -1), -1), 0);
+      ns = s1.smem + vsz;
+      if vsz <= 0 || ns > 32768 then s1 with { err = 4 } else s1 with { smem = ns }
+    } else { s1 }
   } else if op == 71 && wc >= 4 && kv_get(words, pos + 2, -1) == 11 {
     bi = kv_get(words, pos + 3, -1);
     id = kv_get(words, pos + 1, -1);
-    if id >= 0 && id < bnd && (bi == 27 || bi == 28 || bi == 29 || bi == 41) {
+    if id > 0 && id < bnd && (bi == 27 || bi == 28 || bi == 29 || bi == 40 || bi == 41) {
       s with { div_m = kv_set(s.div_m, id, 1) }
     } else { s }
   } else { s }
 }
 
-/// Steps control-flow, SSA divergence propagation, and `OpControlBarrier` uniformity for one SPIR-V word.
-local kv_step_spv_body(s: KvSpvSt, words: [int], pos: int, op: int, wc: int, bnd: int) -> KvSpvSt {
-  if op == 247 && wc >= 3 { s with { pend_m = kv_get(words, pos + 1, -1) } } else if op == 250 && wc >= 4 {
-    cid = kv_get(words, pos + 1, -1);
-    if s.pend_m >= 0 && cid >= 0 && cid < bnd && kv_get(s.div_m, cid, 0) != 0 {
-      ns = if s.m_top < s.m_stk.len then kv_set(s.m_stk, s.m_top, s.pend_m) else s.m_stk.push(s.pend_m);
-      s with { m_stk = ns, m_top = s.m_top + 1, pend_m = -1 }
-    } else { s with { pend_m = -1 } }
-  } else if op == 249 || op == 251 { s with { pend_m = -1 } } else if op == 248 && wc >= 2 {
-    lbl = kv_get(words, pos + 1, -1);
-    nt = loop {
-      initial .t = s.m_top;
-      while t > 0 && kv_get(s.m_stk, t - 1, -2) == lbl;
-      t' = t - 1;
-    }.t;
-    s with { m_top = nt }
-  } else if op == 224 { if s.m_top > 0 then s with { err = 5 } else s with { bars = s.bars + 1 } } else if op
-    == 62
-    && wc >= 3 {
+local spv_p1_edges(s: SpvP1, words: [int], pos: int, op: int, wc: int, bnd: int) -> SpvP1 {
+  if op == 62 && wc >= 3 {
     ptr = kv_get(words, pos + 1, -1);
     obj = kv_get(words, pos + 2, -1);
-    if ptr >= 0 && ptr < bnd && obj >= 0 && obj < bnd && kv_get(s.div_m, obj, 0) != 0 {
-      s with { div_m = kv_set(s.div_m, ptr, 1) }
-    } else { s }
-  } else if kv_spv_propagates_div(op) && wc >= 4 {
+    rt = spv_root_of(s.p_root, ptr, bnd);
+    spv_add_du(spv_add_du(spv_add_du(s, obj, ptr, bnd), obj, rt, bnd), ptr, rt, bnd)
+  } else if !spv_is_div_op(op) || wc < 4 { s } else {
     rid = kv_get(words, pos + 2, -1);
-    if rid >= 0 && rid < bnd && kv_any_div_opnd(words, pos + 3, pos + wc, s.div_m, bnd) {
-      s with { div_m = kv_set(s.div_m, rid, 1) }
-    } else { s }
-  } else { s }
+    s0 = if (op >= 65 && op <= 67 || op == 124) && rid > 0 && rid < bnd {
+      rt = spv_root_of(s.p_root, kv_get(words, pos + 3, -1), bnd);
+      if rt > 0 then s with { p_root = kv_set(s.p_root, rid, rt) } else s
+    } else { s };
+    if op == 61 {
+      ptr = kv_get(words, pos + 3, -1);
+      rt = spv_root_of(s0.p_root, ptr, bnd);
+      spv_add_du(spv_add_du(s0, ptr, rid, bnd), rt, rid, bnd)
+    } else if op == 245 {
+      loop {
+        initial k = pos + 3;
+        initial .cur = s0;
+        while k + 1 < pos + wc;
+        cur' = spv_add_du(cur, kv_get(words, k, -1), rid, bnd);
+        k' = k + 2;
+      }.cur
+    } else {
+      lo = if op == 12 then pos + 5 else pos + 3;
+      loop {
+        initial k = lo;
+        initial .cur = s0;
+        while k < pos + wc;
+        cur' = spv_add_du(cur, kv_get(words, k, -1), rid, bnd);
+        k' = k + 1;
+      }.cur
+    }
+  }
 }
 
-/// Verifies a raw binary SPIR-V 1.2 compute module word stream (`0x07230203`) in `$O(N)` time: header,
-/// instruction framing, `OpMemoryModel`, `OpEntryPoint GLCompute`, `LocalSize` subgroup alignment,
-/// `Workgroup` shared-memory `<= 32768` B bound, and SSA thread-ID divergence `OpControlBarrier` uniformity.
+local spv_bfs_div(div_in: [int], du_hd: [int], du_nx: [int], du_to: [int], bnd: int) -> [int] {
+  q0 = loop id {
+    initial .q: [int] = [];
+    while id < bnd;
+    if kv_get(div_in, id, 0) != 0 {
+      q' = q.push(id);
+    };
+  }.q;
+  loop {
+    initial .dm = div_in;
+    initial q = q0;
+    initial head = 0;
+    while head < q.len;
+    u = kv_get(q, head, 0);
+    step = loop {
+      initial e = kv_get(du_hd, u, -1);
+      initial .d = dm;
+      initial .nq = q;
+      while e >= 0;
+      v = kv_get(du_to, e, -1);
+      if v > 0 && v < bnd && kv_get(d, v, 0) == 0 {
+        d' = kv_set(d, v, 1);
+        nq' = nq.push(v);
+      };
+      e' = kv_get(du_nx, e, -1);
+    };
+    dm' = step.d;
+    q' = step.nq;
+    head' = head + 1;
+  }.dm
+}
+
+local spv_pass3_cfg(words: [int], p_root: [int], div_in: [int], bnd: int) -> (int, int, [int], bool) {
+  n = words.len;
+  st = loop {
+    initial pos = 5;
+    initial .err = 0;
+    initial .bars = 0;
+    initial .dm = div_in;
+    initial .flipped = false;
+    initial pend_m = -1;
+    initial pend_lp = false;
+    initial m_stk: [int] = [];
+    initial m_top = 0;
+    initial lp_stk: [int] = [];
+    initial lp_top = 0;
+    while pos < n && err == 0;
+    w0 = kv_get(words, pos, 0);
+    wc = shr(w0, 16);
+    op = bitAnd(w0, 65535);
+    if (op == 246 || op == 247) && wc >= 3 {
+      pend_m' = kv_get(words, pos + 1, -1);
+      pend_lp' = op == 246;
+    } else if (op == 250 || op == 251) && wc >= 3 {
+      cid = kv_get(words, pos + 1, -1);
+      is_div = cid > 0 && cid < bnd && kv_get(dm, cid, 0) != 0;
+      if pend_m >= 0 && pend_lp {
+        lp_stk' = if lp_top < lp_stk.len then kv_set(lp_stk, lp_top, pend_m) else lp_stk.push(pend_m);
+        lp_top' = lp_top + 1;
+      };
+      tgt_m = if pend_m >= 0 then pend_m else if lp_top > 0 then kv_get(lp_stk, lp_top - 1, -1) else -1;
+      if tgt_m < 0 {
+        err' = if is_div then 5 else 2;
+      } else if is_div {
+        m_stk' = if m_top < m_stk.len then kv_set(m_stk, m_top, tgt_m) else m_stk.push(tgt_m);
+        m_top' = m_top + 1;
+      };
+      pend_m' = -1;
+      pend_lp' = false;
+    } else if op == 249 {
+      if pend_m >= 0 && pend_lp {
+        lp_stk' = if lp_top < lp_stk.len then kv_set(lp_stk, lp_top, pend_m) else lp_stk.push(pend_m);
+        lp_top' = lp_top + 1;
+      };
+      pend_m' = -1;
+      pend_lp' = false;
+    } else if op == 248 && wc >= 2 {
+      lbl = kv_get(words, pos + 1, -1);
+      m_top' = loop {
+        initial .t = m_top;
+        while t > 0 && kv_get(m_stk, t - 1, -2) == lbl;
+        t' = t - 1;
+      }.t;
+      lp_top' = loop {
+        initial .t = lp_top;
+        while t > 0 && kv_get(lp_stk, t - 1, -2) == lbl;
+        t' = t - 1;
+      }.t;
+    } else if op == 224 {
+      if m_top > 0 {
+        err' = 5;
+      } else {
+        bars' = bars + 1;
+      };
+    } else if op == 62 && wc >= 3 && m_top > 0 {
+      rt = spv_root_of(p_root, kv_get(words, pos + 1, -1), bnd);
+      if rt > 0 && rt < bnd && kv_get(dm, rt, 0) == 0 {
+        dm' = kv_set(dm, rt, 1);
+        flipped' = true;
+      };
+    };
+    pos' = pos + wc;
+  };
+  (st.err, st.bars, st.dm, st.flipped)
+}
+
 kv_verify_spirv_words(words: [int]) -> KvSpirvAudit | KvError {
   n = words.len;
   if n < 5 || kv_get(words, 0, 0) != 119734787 { #invalidSpirvHeader } else {
@@ -189,25 +276,26 @@ kv_verify_spirv_words(words: [int]) -> KvSpirvAudit | KvError {
     bnd = kv_get(words, 3, 0);
     rsv = kv_get(words, 4, -1);
     if maj != 1 || mnr > 6 || bnd <= 0 || bnd > 65536 || rsv != 0 { #invalidSpirvHeader } else {
-      st0 = KvSpvSt(
+      e: [int] = [];
+      p1_0 = SpvP1(
         err: 0,
         icnt: 0,
         has_mm: false,
         has_ep: false,
         lthr: 0,
         smem: 0,
-        bars: 0,
         ty_b: kv_fill(bnd, 0),
         p_to: kv_fill(bnd, 0),
         cval: kv_fill(bnd, 0),
+        p_root: kv_fill(bnd, 0),
         div_m: kv_fill(bnd, 0),
-        pend_m: -1,
-        m_stk: [],
-        m_top: 0,
+        du_hd: kv_fill(bnd, -1),
+        du_nx: e,
+        du_to: e,
       );
-      fin = loop {
+      p1 = loop {
         initial pos = 5;
-        initial .s = st0;
+        initial .s = p1_0;
         while pos < n && s.err == 0;
         w0 = kv_get(words, pos, 0);
         wc = shr(w0, 16);
@@ -216,244 +304,69 @@ kv_verify_spirv_words(words: [int]) -> KvSpirvAudit | KvError {
           s' = s with { err = 2 };
         } else {
           s1 = s with { icnt = s.icnt + 1 };
-          s2 = if op <= 71 then kv_step_spv_decl(s1, words, pos, op, wc, bnd) else s1;
-          s' = if s2.err == 0 && (op >= 61 && op <= 83 || op >= 109) then kv_step_spv_body(
-            s2,
-            words,
-            pos,
-            op,
-            wc,
-            bnd,
-          ) else s2;
+          s2 = if op <= 71 then spv_p1_decl(s1, words, pos, op, wc, bnd) else s1;
+          s' = if s2.err == 0 then spv_p1_edges(s2, words, pos, op, wc, bnd) else s2;
           pos' = pos + wc;
         };
       }.s;
-      if fin.err == 2 { #invalidSpirvBody } else if fin.err == 3 { #invalidWorkgroupSpec } else if fin.err
-        == 4 { #smemLimitExceeded } else if fin.err == 5 { #divergentBarrier } else if !fin.has_mm
-        || !fin.has_ep
-        || fin.lthr <= 0 { #invalidWorkgroupSpec } else {
-        KvSpirvAudit(
-          inst_count: fin.icnt,
-          local_threads: fin.lthr,
-          smem_bytes: fin.smem,
-          barrier_count: fin.bars,
-        )
+      if p1.err == 2 { #invalidSpirvBody } else if p1.err == 3 { #invalidWorkgroupSpec } else if p1.err == 4 {
+        #smemLimitExceeded
+      } else if !p1.has_mm || !p1.has_ep || p1.lthr <= 0 { #invalidWorkgroupSpec } else {
+        fp = loop it {
+          initial .dm = spv_bfs_div(p1.div_m, p1.du_hd, p1.du_nx, p1.du_to, bnd);
+          initial .err = 0;
+          initial .bars = 0;
+          initial .again = true;
+          while it < 4 && err == 0 && again;
+          (e3, b3, dm3, fl) = spv_pass3_cfg(words, p1.p_root, dm, bnd);
+          err' = e3;
+          bars' = b3;
+          dm' = if fl then spv_bfs_div(dm3, p1.du_hd, p1.du_nx, p1.du_to, bnd) else dm3;
+          again' = fl;
+        };
+        if fp.err == 2 { #invalidSpirvBody } else if fp.err == 5 { #divergentBarrier } else {
+          KvSpirvAudit(
+            inst_count: p1.icnt,
+            local_threads: p1.lthr,
+            smem_bytes: p1.smem,
+            barrier_count: fp.bars,
+          )
+        }
       }
     }
   }
 }
 
-/// Checks whether line slice `bs[lo..hi)` references a thread-divergent CUDA coordinate identifier.
-local kv_line_has_tid(bs: [int], lo: int, hi: int) -> bool = kv_contains_slice(
-  bs,
-  lo,
-  hi,
-  kv_str_bytes("threadIdx"),
-)
-  || kv_contains_slice(bs, lo, hi, kv_str_bytes("row"))
-  || kv_contains_slice(bs, lo, hi, kv_str_bytes("col"))
-  || kv_contains_slice(bs, lo, hi, kv_str_bytes("gid"))
-  || kv_contains_slice(bs, lo, hi, kv_str_bytes("lid"))
-  || kv_contains_slice(bs, lo, hi, kv_str_bytes("lane"))
-  || kv_contains_slice(bs, lo, hi, kv_str_bytes("warp"));
+local kv_spv_hdr32() -> [int] = [
+  119734787,
+  66048,
+  0,
+  16,
+  0,
+  196622,
+  0,
+  1,
+  262159,
+  5,
+  1,
+  1852400175,
+  393232,
+  1,
+  17,
+  32,
+  1,
+  1,
+];
 
-/// Counts net `{` minus `}` brace delta in `bs[lo..hi)`.
-local kv_brace_delta(bs: [int], lo: int, hi: int) -> int = loop {
-  initial i = lo;
-  initial .d = 0;
-  while i < hi;
-  c = kv_get(bs, i, 0);
-  if c == 123 {
-    d' = d + 1;
-  } else if c == 125 {
-    d' = d - 1;
-  };
-  i' = i + 1;
-}.d;
+local kv_cat(head: [int], tail: [int]) -> [int] = loop i {
+  initial .out = head;
+  while i < tail.len;
+  out' = out.push(kv_get(tail, i, 0));
+}.out;
 
-/// Verifies emitted CUDA `.cu` source for `__syncthreads()` uniformity (rejects `__syncthreads()` inside any
-/// brace-scoped divergent thread-ID `if` branch) and returns verified barrier count.
-kv_verify_cuda_uniformity(src: Utf8String) -> int | KvError {
-  bs = kv_str_bytes(src);
-  n = bs.len;
-  tok_sync = kv_str_bytes("__syncthreads");
-  tok_if = kv_str_bytes("if (");
-  st = loop {
-    initial pos = 0;
-    initial depth = 0;
-    initial div_at = -1;
-    initial .bars = 0;
-    initial .bad = false;
-    while pos < n && !bad;
-    eol = loop {
-      initial .p = pos;
-      while p < n && kv_get(bs, p, 10) != 10;
-      p' = p + 1;
-    }.p;
-    is_div_if = kv_contains_slice(bs, pos, eol, tok_if) && kv_line_has_tid(bs, pos, eol);
-    has_sync = kv_contains_slice(bs, pos, eol, tok_sync);
-    delta = kv_brace_delta(bs, pos, eol);
-    nd = depth + delta;
-    if has_sync && (div_at >= 0 || is_div_if) {
-      bad' = true;
-    } else {
-      if has_sync {
-        bars' = bars + 1;
-      };
-      if is_div_if && delta > 0 && div_at < 0 {
-        div_at' = depth;
-      } else if div_at >= 0 && nd <= div_at {
-        div_at' = -1;
-      };
-      depth' = if nd < 0 then 0 else nd;
-    };
-    pos' = if eol < n then eol + 1 else n;
-  };
-  if st.bad then #divergentBarrier else st.bars
-}
-
-/// Parses unsigned decimal integer inside `bs[pos..hi)` (after `[` size token).
-local kv_parse_uint(bs: [int], pos: int, hi: int) -> int = loop {
-  initial p = pos;
-  initial .val = 0;
-  while p < hi;
-  c = kv_get(bs, p, 0);
-  if c < 48 || c > 57 {
-    break;
-  };
-  val' = val * 10 + (c - 48);
-  p' = p + 1;
-}.val;
-
-/// Verifies PTX 8.x (`sm_86`) assembly text: checks `.target sm_86`, `.shared` byte bounds (`<= 49152` B),
-/// and rejects any divergent `%tid`-derived predicate `@%p bra` jumping over a `bar.sync`.
-kv_verify_ptx_text(ptx: Utf8String) -> int | KvError {
-  bs = kv_str_bytes(ptx);
-  n = bs.len;
-  if !kv_contains_slice(bs, 0, n, kv_str_bytes(".target sm_86")) { #invalidPtxTarget } else {
-    tok_sh = kv_str_bytes(".shared");
-    tok_bar = kv_str_bytes("bar.sync");
-    tok_tid = kv_str_bytes("%tid");
-    tok_bra = kv_str_bytes("bra ");
-    tok_ent = kv_str_bytes(".entry ");
-    st = loop {
-      initial pos = 0;
-      initial saw_tid = false;
-      initial div_bra = false;
-      initial cur_smem = 0;
-      initial .bars = 0;
-      initial .err = 0;
-      while pos < n && err == 0;
-      eol = loop {
-        initial .p = pos;
-        while p < n && kv_get(bs, p, 10) != 10;
-        p' = p + 1;
-      }.p;
-      if kv_contains_slice(bs, pos, eol, tok_ent) {
-        saw_tid' = false;
-        div_bra' = false;
-        cur_smem' = 0;
-      } else if kv_contains_slice(bs, pos, eol, tok_sh) {
-        lb = loop {
-          initial .p = pos;
-          while p < eol && kv_get(bs, p, 0) != 91;
-          p' = p + 1;
-        }.p;
-        sz = if lb + 1 < eol then kv_parse_uint(bs, lb + 1, eol) else 0;
-        mul = if kv_contains_slice(bs, pos, eol, kv_str_bytes(".f32"))
-          || kv_contains_slice(bs, pos, eol, kv_str_bytes(".b32"))
-          || kv_contains_slice(bs, pos, eol, kv_str_bytes(".u32")) then 4 else 1;
-        ns = cur_smem + sz * mul;
-        if ns > 49152 {
-          err' = 4;
-        } else {
-          cur_smem' = ns;
-        };
-      } else {
-        if kv_contains_slice(bs, pos, eol, tok_tid) {
-          saw_tid' = true;
-        };
-        has_at = kv_contains_slice(bs, pos, eol, kv_str_bytes("@"));
-        is_lbl = kv_contains_slice(bs, pos, eol, kv_str_bytes(":"));
-        if has_at && kv_contains_slice(bs, pos, eol, tok_bra) && saw_tid {
-          div_bra' = true;
-        } else if is_lbl && !kv_contains_slice(bs, pos, eol, kv_str_bytes(".")) {
-          div_bra' = false;
-        };
-        if kv_contains_slice(bs, pos, eol, tok_bar) {
-          if div_bra {
-            err' = 5;
-          } else {
-            bars' = bars + 1;
-          };
-        };
-      };
-      pos' = if eol < n then eol + 1 else n;
-    };
-    if st.err == 4 { #smemLimitExceeded } else if st.err == 5 { #divergentBarrier } else { st.bars }
-  }
-}
-
-/// Self-check exercising CUDA `__syncthreads()`, PTX 8.x `sm_86`, and SPIR-V `OpControlBarrier` uniformity
-/// verification (for `< 1 MB` 4-way differential parity).
-kv_cr4_self_check() -> int {
-  bad_cu = "void k() { if (threadIdx.x < 16) {\n __syncthreads();\n }\n}\n";
-  good_cu = "void k() {\n __syncthreads();\n}\n";
-  bad_ptx = ".target sm_86\n.entry k() {\n mov.u32 %r1, %tid.x;\n @%p1 bra L1;\n bar.sync 0;\n L1:\n}\n";
-  big_ptx = ".target sm_86\n.entry k() {\n .shared .align 4 .f32 s[20000];\n}\n";
-  good_ptx = ".target sm_86\n.entry k() {\n .shared .align 4 .f32 s[64];\n bar.sync 0;\n}\n";
-  b0 = match kv_verify_cuda_uniformity(bad_cu) { #divergentBarrier -> 1, _ -> 0 };
-  b1 = match kv_verify_cuda_uniformity(good_cu) {
-    (#invalidSpirvHeader
-    | #invalidSpirvBody
-    | #invalidWorkgroupSpec
-    | #smemLimitExceeded
-    | #divergentBarrier
-    | #invalidPtxTarget) -> 0,
-    n -> if n == 1 then 2 else 0,
-  };
-  b2 = match kv_verify_ptx_text(bad_ptx) { #divergentBarrier -> 4, _ -> 0 };
-  b3 = match kv_verify_ptx_text(".target sm_70\n") { #invalidPtxTarget -> 8, _ -> 0 };
-  b4 = match kv_verify_ptx_text(big_ptx) { #smemLimitExceeded -> 16, _ -> 0 };
-  b5 = match kv_verify_ptx_text(good_ptx) {
-    (#invalidSpirvHeader
-    | #invalidSpirvBody
-    | #invalidWorkgroupSpec
-    | #smemLimitExceeded
-    | #divergentBarrier
-    | #invalidPtxTarget) -> 0,
-    n -> if n == 1 then 32 else 0,
-  };
-  b6 = if kv_bench_verify_spirv_linear(4) == 40 then 64 else 0;
-  b7 = match kv_verify_spirv_words([0, 0, 0, 0, 0]) { #invalidSpirvHeader -> 128, _ -> 0 };
-  b0 + b1 + b2 + b3 + b4 + b5 + b6 + b7
-}
-
-/// Linear `O(n)` SPIR-V verification scaling probe (`n` minimal valid SPIR-V instructions).
 kv_bench_verify_spirv_linear(n: int) -> int {
   if n < 1 { 0 } else {
-    hdr = [
-      119734787,
-      66048,
-      0,
-      16,
-      0,
-      196622,
-      0,
-      1,
-      262159,
-      5,
-      1,
-      1852400175,
-      393232,
-      1,
-      17,
-      32,
-      1,
-      1,
-      131320,
-      2,
-    ];
+    hdr = kv_cat(kv_spv_hdr32(), [131320, 2]);
     words = loop i {
       initial .out = hdr;
       while i < n;
@@ -469,4 +382,81 @@ kv_bench_verify_spirv_linear(n: int) -> int {
       a -> a.inst_count + a.local_threads,
     }
   }
+}
+
+kv_spirv_r8_self_check() -> int {
+  h = kv_spv_hdr32();
+  b0 = match kv_verify_spirv_words([0, 0, 0, 0, 0]) { #invalidSpirvHeader -> 1, _ -> 0 };
+  b1 = if kv_bench_verify_spirv_linear(4) == 40 then 2 else 0;
+  unm = kv_cat(h, [262215, 3, 11, 27, 131320, 2, 262394, 3, 4, 5, 131320, 4, 262368, 6, 6, 7, 131320, 5]);
+  b2 = match kv_verify_spirv_words(unm) { #divergentBarrier -> 4, _ -> 0 };
+  bv = kv_cat(
+    h,
+    [
+      196630,
+      2,
+      32,
+      262167,
+      3,
+      2,
+      4,
+      196629,
+      4,
+      32,
+      262187,
+      4,
+      5,
+      4096,
+      262172,
+      6,
+      3,
+      5,
+      262176,
+      7,
+      4,
+      6,
+      262203,
+      7,
+      8,
+      4,
+    ],
+  );
+  b3 = match kv_verify_spirv_words(bv) { #smemLimitExceeded -> 8, _ -> 0 };
+  bad_wg = [119734787, 66048, 0, 16, 0, 196622, 0, 1, 262159, 5, 1, 1852400175, 393232, 1, 17, 30, 1, 1];
+  b4 = match kv_verify_spirv_words(bad_wg) { #invalidWorkgroupSpec -> 16, _ -> 0 };
+  phi_d = kv_cat(
+    h,
+    [
+      262215,
+      9,
+      11,
+      27,
+      131320,
+      2,
+      458997,
+      4,
+      5,
+      6,
+      2,
+      9,
+      3,
+      196855,
+      7,
+      0,
+      262394,
+      5,
+      8,
+      7,
+      131320,
+      8,
+      262368,
+      6,
+      6,
+      6,
+      131320,
+      7,
+    ],
+  );
+  b5 = match kv_verify_spirv_words(phi_d) { #divergentBarrier -> 32, _ -> 0 };
+  b0 + b1 + b2 + b3 + b4 + b5
 }
