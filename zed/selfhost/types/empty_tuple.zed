@@ -17,7 +17,7 @@ import types.empty.goal.{
   WorkCtx,
   WorkStepRes,
   goal_alloc,
-  work_pop_val,
+  work_pop_val_res,
   work_push_id,
   work_push_node,
   work_push_val,
@@ -250,9 +250,13 @@ local step_start(state: TupleWorkState, ctx: WorkCtx) -> WorkStepRes {
 ///
 /// ## Returns
 /// [WorkStepRes].
-local step_check_coord_empty(state: TupleWorkState, coord_idx: int, ctx: WorkCtx) -> WorkStepRes {
-  (ctx0, is_emp) = work_pop_val(ctx);
-  if is_emp { #ok(work_push_val(ctx0, true)) } else {
+local step_check_coord_empty(
+  state: TupleWorkState,
+  coord_idx: int,
+  ctx: WorkCtx,
+) -> WorkStepRes = match work_pop_val_res(ctx) {
+  #refusal(r) -> #refusal(r),
+  #ok((ctx0, is_emp)) -> if is_emp { #ok(work_push_val(ctx0, true)) } else {
     next_r = coord_idx + 1;
     if next_r < state.arity {
       cr = state.coords[next_r] else #outOfBounds -> coord_spec_empty();
@@ -263,8 +267,8 @@ local step_check_coord_empty(state: TupleWorkState, coord_idx: int, ctx: WorkCtx
       next_st = state with { phase = #classifyStart };
       #ok(work_push_node(ctx0, #tupleWork(next_st)))
     }
-  }
-}
+  },
+};
 
 /// Handles `#checkProjection(coord_idx)` phase, refusing coupled covers only if every coordinate projection
 /// is covered.
@@ -276,9 +280,13 @@ local step_check_coord_empty(state: TupleWorkState, coord_idx: int, ctx: WorkCtx
 ///
 /// ## Returns
 /// [WorkStepRes].
-local step_check_projection(state: TupleWorkState, coord_idx: int, ctx: WorkCtx) -> WorkStepRes {
-  (ctx0, covered) = work_pop_val(ctx);
-  if !covered { #ok(work_push_val(ctx0, false)) } else {
+local step_check_projection(
+  state: TupleWorkState,
+  coord_idx: int,
+  ctx: WorkCtx,
+) -> WorkStepRes = match work_pop_val_res(ctx) {
+  #refusal(r) -> #refusal(r),
+  #ok((ctx0, covered)) -> if !covered { #ok(work_push_val(ctx0, false)) } else {
     next_r = coord_idx + 1;
     if next_r < state.arity {
       cr = state.coords[next_r] else #outOfBounds -> coord_spec_empty();
@@ -286,8 +294,8 @@ local step_check_projection(state: TupleWorkState, coord_idx: int, ctx: WorkCtx)
       next_st = state with { phase = #checkProjection(next_r) };
       #ok(work_push_node(work_push_node(ctx0, #tupleWork(next_st)), goal))
     } else { #refusal(refusal_coupled_tuple_cover(state.arity, state.boxes.len)) }
-  }
-}
+  },
+};
 
 /// Finalizes one classification round: applies batched unit propagations, applies the 2-oblique-box
 /// non-emptiness theorem, or initiates projection checks.
@@ -436,9 +444,11 @@ step_tuple_work(arena: TypeArena, state: TupleWorkState, ctx: WorkCtx) -> WorkSt
       );
       advance_classify(arena, state with { boxes = factored }, cctx, ctx)
     },
-    #classifyAwaitCover(cctx) -> {
-      (ctx0, covers) = work_pop_val(ctx);
-      if covers { advance_classify(arena, state, cctx with { coord_idx = cctx.coord_idx + 1 }, ctx0) } else {
+    #classifyAwaitCover(cctx) -> match work_pop_val_res(ctx) {
+      #refusal(r) -> #refusal(r),
+      #ok((ctx0, covers)) -> if covers {
+        advance_classify(arena, state, cctx with { coord_idx = cctx.coord_idx + 1 }, ctx0)
+      } else {
         coord = state.coords[cctx.coord_idx] else #outOfBounds -> coord_spec_empty();
         b = state.boxes[cctx.box_idx] else #outOfBounds -> neg_box_empty();
         box_c = b.coords[cctx.coord_idx] else #outOfBounds -> ei;
@@ -446,14 +456,16 @@ step_tuple_work(arena: TypeArena, state: TupleWorkState, ctx: WorkCtx) -> WorkSt
         next_st = state with { phase = #classifyAwaitDisjoint(cctx) };
         ctx1 = work_push_node(ctx0 with { pool = dg.pool }, #tupleWork(next_st));
         #ok(work_push_id(ctx1, dg.id))
-      }
+      },
     },
-    #classifyAwaitDisjoint(cctx) -> {
-      (ctx0, disjoint) = work_pop_val(ctx);
-      next_cctx = if disjoint { cctx with { box_idx = cctx.box_idx + 1, coord_idx = 0, splits = ei } } else {
-        cctx with { splits = cctx.splits.push(cctx.coord_idx), coord_idx = cctx.coord_idx + 1 }
-      };
-      advance_classify(arena, state, next_cctx, ctx0)
+    #classifyAwaitDisjoint(cctx) -> match work_pop_val_res(ctx) {
+      #refusal(r) -> #refusal(r),
+      #ok((ctx0, disjoint)) -> {
+        next_cctx = if disjoint {
+          cctx with { box_idx = cctx.box_idx + 1, coord_idx = 0, splits = ei }
+        } else { cctx with { splits = cctx.splits.push(cctx.coord_idx), coord_idx = cctx.coord_idx + 1 } };
+        advance_classify(arena, state, next_cctx, ctx0)
+      },
     },
     #checkProjection(coord_idx) -> step_check_projection(state, coord_idx, ctx),
   }

@@ -29,7 +29,7 @@ import syntax.ast_eq.ctx.{
 
 import syntax.ast_eq.decl_push.{ctx_push_expr_params};
 
-import syntax.ast_eq.decl_spec.{ctx_step_expr_without};
+import syntax.ast_eq.decl_spec.{ctx_step_expr_remap, ctx_step_expr_without};
 
 import syntax.ast_eq.expr_push.{ctx_push_expr_call_args};
 
@@ -226,6 +226,7 @@ local ctx_step_expr_match_with(
     )
   },
   (#without(_), #without(_)) -> ctx_step_expr_without(c, w, e1, e2, x, y),
+  (#remap(_), #remap(_)) -> ctx_step_expr_remap(c, w, x, y),
   _ -> ctx_step_expr_loops(c, w, x, y),
 };
 

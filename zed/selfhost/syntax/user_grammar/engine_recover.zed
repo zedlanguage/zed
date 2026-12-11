@@ -6,8 +6,6 @@
 //! Provides [compiled_ug_parse_text], [compiled_ug_parse_text_with_stats], and
 //! [compiled_ug_parse_text_recovering], guaranteeing `O(N)` recovery across sync-delimited streams.
 
-import ds.id.{u32_max};
-
 import syntax.lexer.scanner.{bytes_text};
 
 import syntax.peg.verify_lr.{sort_strs};
@@ -79,7 +77,7 @@ compiled_ug_parse_text_with_stats(gram: CompiledUserGrammar, root_rule: Utf8Stri
     #none -> #err(#unknownRule(ExecErrUnknownRule(name: root_rule))),
     root_id -> {
       in_len = input.bytes().len;
-      if in_len >= u32_max() { #err(#inputTooLarge(ExecErrInputTooLarge(len: in_len))) } else {
+      if in_len > 2147483647 { #err(#inputTooLarge(ExecErrInputTooLarge(len: in_len))) } else {
         vm0 = vm_new(gram, input, #none);
         (vm1, res) = vm_run_root(vm0, root_id);
         match check_full_match(gram, root_id, in_len, vm1, res) {

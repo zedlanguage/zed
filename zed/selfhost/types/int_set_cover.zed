@@ -8,7 +8,14 @@
 
 import domains.core_num.{floor_div, int_egcd, lcm_checked, rem_positive};
 
-import types.int_set_cover_sweep.{ModResidues, SpanCongEntry, bounded_sweep_covers_all};
+import types.int_set_cover_sweep.{
+  ModResidues,
+  SpanCongEntry,
+  bounded_sweep_covers_all,
+  bsearch_exact_int,
+  point_covered_by_mods,
+  remove_singleton_keys,
+};
 
 /// Outcome of collapsing a small-LCM prefix of `unbounded_by_mod` into a bitset table.
 /// ## Fields
@@ -284,6 +291,21 @@ local scan_ap_alive(sorted: [int], m: int, residues: Map(int, bool), st: ApAlive
   ApAliveState(alive: out.al, alive_count: out.cnt)
 }
 
+/// Clears exact singleton residues (`m == 0`) from an AP alive mask via binary search on [sorted].
+local clear_ap_singleton_residues(sorted: [int], rkeys: [int], st: ApAliveState) -> ApAliveState {
+  out = loop j {
+    initial .al = st.alive;
+    initial .cnt = st.alive_count;
+    while j < rkeys.len && cnt > 0;
+    idx = bsearch_exact_int(sorted, rkeys[j] else #outOfBounds -> 0);
+    if idx >= 0 && (al[idx] else #outOfBounds -> false) {
+      al' = set_bool(al, idx, false);
+      cnt' = cnt - 1;
+    };
+  };
+  ApAliveState(alive: out.al, alive_count: out.cnt)
+}
+
 /// Filters an arithmetic progression [sorted] (common difference [step]) by [moduli] using adaptive
 /// `int_egcd` index stepping vs element scanning.
 /// ## Params
@@ -303,14 +325,16 @@ filter_ap_by_moduli(sorted: [int], step: int, moduli: [ModResidues]) -> [int] {
     // Stop as soon as every element is covered.
     while i < moduli.len && cur.alive_count > 0;
     mr = moduli[i] else #outOfBounds -> def_m;
-    eg = int_egcd(step, mr.modulus);
-    idx_step = floor_div(mr.modulus, eg.g) else #divByZero -> 1;
-    steps_per_res = (floor_div(n, idx_step) else #divByZero -> 0) + 1;
     rkeys = mr.residues.keys();
-    // Choose int_egcd residue stepping when its worst-case work <= surviving alive count.
-    next_st = if steps_per_res * rkeys.len <= cur.alive_count {
-      step_ap_residues(x0, n, eg.g, eg.x, idx_step, rkeys, cur)
-    } else { scan_ap_alive(sorted, mr.modulus, mr.residues, cur) };
+    next_st = if mr.modulus == 0 { clear_ap_singleton_residues(sorted, rkeys, cur) } else {
+      eg = int_egcd(step, mr.modulus);
+      idx_step = floor_div(mr.modulus, eg.g) else #divByZero -> 1;
+      steps_per_res = (floor_div(n, idx_step) else #divByZero -> 0) + 1;
+      // Choose int_egcd residue stepping when its worst-case work <= surviving alive count.
+      if steps_per_res * rkeys.len <= cur.alive_count {
+        step_ap_residues(x0, n, eg.g, eg.x, idx_step, rkeys, cur)
+      } else { scan_ap_alive(sorted, mr.modulus, mr.residues, cur) }
+    };
     i' = i + 1;
     cur' = next_st;
   }.cur;
@@ -355,38 +379,40 @@ filter_general_by_moduli(sorted: [int], moduli: [ModResidues]) -> [int] {
     initial .rem = init_rem;
     while i < moduli.len && rem.len() > 0;
     mr = moduli[i] else #outOfBounds -> def_m;
-    steps_per_res = (floor_div(span_width, mr.modulus) else #divByZero -> 0) + 1;
     rkeys = mr.residues.keys();
-    next_rem = if steps_per_res * rkeys.len <= rem.len() {
-      // Enumerate covered progression candidates in `[x_min, x_max]` and remove from `rem`.
-      loop {
-        initial j = 0;
-        initial .rm = rem;
-        while j < rkeys.len;
-        r = rkeys[j] else #outOfBounds -> 0;
-        off = rem_positive(r - x_min, mr.modulus) else #nonPositiveModulus -> 0;
-        // Remove `x_min + off, x_min + off + modulus, ...` up to `x_max`.
-        rm' = loop {
-          initial cand = x_min + off;
-          initial .rm2 = rm;
-          while cand <= x_max;
-          cand' = cand + mr.modulus;
-          rm2' = rm2.remove(cand);
-        }.rm2;
-        j' = j + 1;
-      }.rm
-    } else {
-      // Retain elements of `rem` whose residue modulo `mr.modulus` is not covered.
-      ks = rem.keys();
-      loop {
-        initial j = 0;
-        initial .kept: Map(int, bool) = Map();
-        while j < ks.len;
-        x = ks[j] else #outOfBounds -> 0;
-        r = rem_positive(x, mr.modulus) else #nonPositiveModulus -> -1;
-        j' = j + 1;
-        kept' = if mr.residues.contains(r) { kept } else { kept.set(x, true) };
-      }.kept
+    next_rem = if mr.modulus == 0 { remove_singleton_keys(rem, rkeys) } else {
+      steps_per_res = (floor_div(span_width, mr.modulus) else #divByZero -> 0) + 1;
+      if steps_per_res * rkeys.len <= rem.len() {
+        // Enumerate covered progression candidates in `[x_min, x_max]` and remove from `rem`.
+        loop {
+          initial j = 0;
+          initial .rm = rem;
+          while j < rkeys.len;
+          r = rkeys[j] else #outOfBounds -> 0;
+          off = rem_positive(r - x_min, mr.modulus) else #nonPositiveModulus -> 0;
+          // Remove `x_min + off, x_min + off + modulus, ...` up to `x_max`.
+          rm' = loop {
+            initial cand = x_min + off;
+            initial .rm2 = rm;
+            while cand <= x_max;
+            cand' = cand + mr.modulus;
+            rm2' = rm2.remove(cand);
+          }.rm2;
+          j' = j + 1;
+        }.rm
+      } else {
+        // Retain elements of `rem` whose residue modulo `mr.modulus` is not covered.
+        ks = rem.keys();
+        loop {
+          initial j = 0;
+          initial .kept: Map(int, bool) = Map();
+          while j < ks.len;
+          x = ks[j] else #outOfBounds -> 0;
+          r = rem_positive(x, mr.modulus) else #nonPositiveModulus -> -1;
+          j' = j + 1;
+          kept' = if mr.residues.contains(r) { kept } else { kept.set(x, true) };
+        }.kept
+      }
     };
     i' = i + 1;
     rem' = next_rem;
@@ -402,26 +428,6 @@ filter_general_by_moduli(sorted: [int], moduli: [ModResidues]) -> [int] {
       out' = if final_rem.contains(x) { out.push(x) } else { out };
     }.out
   }
-}
-
-/// Checks whether a single point [x] is covered by any modulus group in [moduli].
-/// ## Params
-/// - [x]: query integer.
-/// - [moduli]: unbounded modulus groups.
-/// ## Returns
-/// `true` iff some `(m, residues)` contains `x mod m`.
-point_covered_by_mods(x: int, moduli: [ModResidues]) -> bool {
-  def_m = ModResidues(modulus: 1, residues: Map());
-  // `x` is covered iff its residue modulo some modulus is a covered residue.
-  loop {
-    initial i = 0;
-    initial .hit = false;
-    while i < moduli.len && !hit;
-    mr = moduli[i] else #outOfBounds -> def_m;
-    r = rem_positive(x, mr.modulus) else #nonPositiveModulus -> -1;
-    i' = i + 1;
-    hit' = mr.residues.contains(r);
-  }.hit
 }
 
 /// Evaluates whether every sorted, deduplicated integer in [uncovered] is covered by either

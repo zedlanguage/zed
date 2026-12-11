@@ -127,6 +127,7 @@ parse_primary(p: Parser, h: ParseHooks, in_head: bool) -> (Parser, ExprId) {
     #kw(#true) -> bump_alloc(p, #bool(true), tok),
     #kw(#false) -> bump_alloc(p, #bool(false), tok),
     #kw(#this) -> bump_alloc(p, #this, tok),
+    #question -> bump_alloc(p, #hole, tok),
     #atom(sym) -> bump_alloc(p, #atom(sym), tok),
     #ident(sym) -> bump_alloc(p, #name(sym), tok),
     #lParen -> parse_paren_or_tuple_expr(p, h),

@@ -95,35 +95,49 @@ local classify_record_lookup(arena: TypeArena, rec: RecordType, key_ty: int) -> 
   }
 };
 
-/// Classifies indexing `(A | B | ...)[key_ty]` across all union arms.
+/// Explicit worklist step for iterative lookup classification (`classify_lookup`).
 ///
-/// Any `#invalidReceiver` arm invalidates the union lookup; all-miss stays `#alwaysMiss`; all-total stays
-/// `#total(union(vals))`; mixed arms widen to `#fallible`.
+/// Mirrors `crates/zed-types/src/coll_lookup.rs::LookupStep`.
+///
+/// ## Variants
+/// - [#enter]: Inspect receiver `TypeId` and either emit a leaf outcome or schedule children.
+/// - [#emit]: Push an already-classified [LookupOutcome] onto the result stack.
+/// - [#finishUnion]: Combine `arms.len` union arm outcomes from the result stack.
+/// - [#finishInter]: Combine `count` positive intersection arm outcomes from the result stack.
+local type LookupStep = #enter(int) | #emit(LookupOutcome) | #finishUnion([int]) | #finishInter(int);
+
+/// Threaded iterative worklist state for [classify_lookup].
+///
+/// ## Fields
+/// - [arena]: Owning type arena.
+/// - [work]: Pending [LookupStep] LIFO stack.
+/// - [results]: Evaluated [LookupOutcome] value stack.
+local struct LookupState { arena: TypeArena, work: [LookupStep], results: [LookupOutcome] }
+
+/// Combines [outcomes] for union [arms] under Zed's lookup miss-atom law.
+///
+/// Mirrors `combine_union_outcomes` in `crates/zed-types/src/coll_lookup.rs`.
 ///
 /// ## Params
 /// - [arena]: Owning type arena.
 /// - [arms]: Union member `TypeId` array.
-/// - [key_ty]: Lookup key `TypeId`.
+/// - [outcomes]: Classified outcomes parallel to [arms].
 ///
 /// ## Returns
 /// [LookupOut].
-local classify_union_lookup(arena: TypeArena, arms: [int], key_ty: int) -> LookupOut = if arms.len == 0 {
-  LookupOut(arena:, outcome: #invalidReceiver)
-} else {
+local combine_union_outcomes(arena: TypeArena, arms: [int], outcomes: [LookupOutcome]) -> LookupOut {
   ei: [int] = [];
   res = loop i {
     while i < arms.len;
-    initial .ar = arena;
     initial .vals = ei;
     initial .all_total = true;
     initial .all_miss = true;
     initial .miss_kind: OptMissKind = #none;
     initial .invalid = false;
     if !invalid {
-      arm = arms[i] else #outOfBounds -> ar.never.raw;
-      step = classify_lookup(ar, arm, key_ty);
-      ar' = step.arena;
-      match step.outcome {
+      arm = arms[i] else #outOfBounds -> arena.never.raw;
+      outcome = outcomes[i] else #outOfBounds -> #invalidReceiver;
+      match outcome {
         #invalidReceiver -> {
           invalid' = true;
         },
@@ -140,7 +154,7 @@ local classify_union_lookup(arena: TypeArena, arms: [int], key_ty: int) -> Looku
         },
         #alwaysMiss -> {
           all_total' = false;
-          miss_kind' = match default_miss_kind(step.arena, arm) {
+          miss_kind' = match default_miss_kind(arena, arm) {
             #none -> miss_kind,
             #some(m) -> merge_miss_kind(miss_kind, m),
           };
@@ -148,36 +162,38 @@ local classify_union_lookup(arena: TypeArena, arms: [int], key_ty: int) -> Looku
       };
     };
   };
-  if res.invalid { LookupOut(arena: res.ar, outcome: #invalidReceiver) } else if res.all_miss {
-    LookupOut(arena: res.ar, outcome: #alwaysMiss)
+  if res.invalid { LookupOut(arena:, outcome: #invalidReceiver) } else if res.all_miss {
+    LookupOut(arena:, outcome: #alwaysMiss)
   } else if res.all_total {
-    u = raw_result(arena_union(res.ar, typed_ids(res.vals)));
+    u = raw_result(arena_union(arena, typed_ids(res.vals)));
     LookupOut(arena: u.arena, outcome: #total(u.id))
   } else {
-    u = raw_result(arena_union(res.ar, typed_ids(res.vals)));
+    u = raw_result(arena_union(arena, typed_ids(res.vals)));
     LookupOut(arena: u.arena, outcome: #fallible((u.id, miss_or_not_found(res.miss_kind))))
   }
-};
+}
 
-/// Classifies indexing `(A & B & !C ...)[key_ty]`, narrowing positive array arms with negated array
-/// refinements before intersecting their value outcomes.
+/// Schedules positive arms of `(A & B & !C ...)[key_ty]` onto [st] iteratively, narrowing positive array arms
+/// with negated array refinements before intersection combination.
+///
+/// Mirrors `schedule_inter_lookup` in `crates/zed-types/src/coll_lookup.rs`.
 ///
 /// ## Params
-/// - [arena]: Owning type arena.
+/// - [st]: Current iterative lookup state.
 /// - [arms]: Intersection operand `TypeId` array.
 /// - [key_ty]: Lookup key `TypeId`.
 ///
 /// ## Returns
-/// [LookupOut].
-local classify_inter_lookup(arena: TypeArena, arms: [int], key_ty: int) -> LookupOut {
+/// Updated [LookupState].
+local schedule_inter_lookup(st: LookupState, arms: [int], key_ty: int) -> LookupState {
   ei: [int] = [];
   // Partition intersection operands into negated inner types and positive arms.
   part = loop i {
     while i < arms.len;
     initial .negs = ei;
     initial .pos = ei;
-    arm = arms[i] else #outOfBounds -> arena.never.raw;
-    match arena.nodes[arm] {
+    arm = arms[i] else #outOfBounds -> st.arena.never.raw;
+    match st.arena.nodes[arm] {
       #neg({ raw: inner }) -> {
         negs' = negs.push(inner);
       },
@@ -186,30 +202,61 @@ local classify_inter_lookup(arena: TypeArena, arms: [int], key_ty: int) -> Looku
       },
     };
   };
+  if part.pos.len == 0 { st with { results = st.results.push(#invalidReceiver) } } else {
+    built = loop i {
+      while i < part.pos.len;
+      initial .ar = st.arena;
+      initial .steps: [LookupStep] = [];
+      arm = part.pos[i] else #outOfBounds -> ar.never.raw;
+      if part.negs.len > 0 {
+        match narrow_array_with_negations(ar, arm, part.negs) {
+          #some(pair) -> {
+            (elem, cur_len) = pair;
+            r = classify_array_lookup(ar, elem, true, cur_len, key_ty);
+            ar' = r.arena;
+            steps' = steps.push(#emit(r.outcome));
+          },
+          #none -> {
+            steps' = steps.push(#enter(arm));
+          },
+        };
+      } else {
+        steps' = steps.push(#enter(arm));
+      };
+    };
+    w1 = loop i {
+      while i < built.steps.len;
+      initial .w = st.work.push(#finishInter(built.steps.len));
+      s = built.steps[built.steps.len - 1 - i] else #outOfBounds -> #emit(#invalidReceiver);
+      w' = w.push(s);
+    }.w;
+    st with { arena = built.ar, work = w1 }
+  }
+}
+
+/// Combines positive intersection arm [outcomes] into a single [LookupOut].
+///
+/// Mirrors `combine_inter_outcomes` in `crates/zed-types/src/coll_lookup.rs`.
+///
+/// ## Params
+/// - [arena]: Owning type arena.
+/// - [outcomes]: Classified outcomes for each positive intersection arm.
+///
+/// ## Returns
+/// [LookupOut].
+local combine_inter_outcomes(arena: TypeArena, outcomes: [LookupOutcome]) -> LookupOut {
+  ei: [int] = [];
   ea = LookupInterAcc(vals: ei, any_valid: false, any_total: false, always_miss: false, miss_kind: #none);
-  res = loop i {
-    initial .ar = arena;
-    initial .acc = ea;
-    // An `#alwaysMiss` arm decides the whole intersection (Rust returns early).
-    while i < part.pos.len && !acc.always_miss;
-    arm = part.pos[i] else #outOfBounds -> ar.never.raw;
-    step = if part.negs.len > 0 {
-      match narrow_array_with_negations(ar, arm, part.negs) {
-        #some(pair) -> {
-          (elem, cur_len) = pair;
-          classify_array_lookup(ar, elem, true, cur_len, key_ty)
-        },
-        #none -> classify_lookup(ar, arm, key_ty),
-      }
-    } else { classify_lookup(ar, arm, key_ty) };
-    ar' = step.arena;
-    acc' = fold_inter_outcome(acc, step.outcome);
-  };
-  acc = res.acc;
-  if acc.always_miss { LookupOut(arena: res.ar, outcome: #alwaysMiss) } else if !acc.any_valid {
-    LookupOut(arena: res.ar, outcome: #invalidReceiver)
+  acc = loop i {
+    initial .cur = ea;
+    while i < outcomes.len && !cur.always_miss;
+    outcome = outcomes[i] else #outOfBounds -> #invalidReceiver;
+    cur' = fold_inter_outcome(cur, outcome);
+  }.cur;
+  if acc.always_miss { LookupOut(arena:, outcome: #alwaysMiss) } else if !acc.any_valid {
+    LookupOut(arena:, outcome: #invalidReceiver)
   } else {
-    iv = raw_result(arena_inter(res.ar, typed_ids(acc.vals)));
+    iv = raw_result(arena_inter(arena, typed_ids(acc.vals)));
     if acc.any_total { LookupOut(arena: iv.arena, outcome: #total(iv.id)) } else {
       LookupOut(arena: iv.arena, outcome: #fallible((iv.id, miss_or_not_found(acc.miss_kind))))
     }
@@ -251,33 +298,107 @@ local fold_inter_outcome(acc: LookupInterAcc, outcome: LookupOutcome) -> LookupI
   },
 };
 
-/// Classifies indexing `(lhs \ rhs)[key_ty]`, narrowing `[T] \ [T; 0]` when applicable.
+/// Classifies one non-composite leaf receiver node at [head_ty] for [key_ty].
+///
+/// Mirrors `classify_leaf_lookup` in `crates/zed-types/src/coll_lookup.rs`.
 ///
 /// ## Params
-/// - [arena]: Owning type arena.
-/// - [lhs]: Positive receiver `TypeId`.
-/// - [rhs]: Subtracted type `TypeId`.
+/// - [ar0]: Owning type arena.
+/// - [head_ty]: Unfolded leaf receiver `TypeId`.
 /// - [key_ty]: Lookup key `TypeId`.
 ///
 /// ## Returns
 /// [LookupOut].
-local classify_diff_lookup(
-  arena: TypeArena,
-  lhs: int,
-  rhs: int,
+local classify_leaf_lookup(
+  ar0: TypeArena,
+  head_ty: int,
   key_ty: int,
-) -> LookupOut = match narrow_array_with_negations(arena, lhs, [rhs]) {
-  #some(pair) -> {
-    (elem, len_dom) = pair;
-    classify_array_lookup(arena, elem, true, len_dom, key_ty)
+) -> LookupOut = match ar0.nodes[head_ty] {
+  #outOfBounds -> LookupOut(arena: ar0, outcome: #invalidReceiver),
+  #array({ raw: elem }, opt_len) -> {
+    has_len = match opt_len { #none -> false, _ -> true };
+    len_dom = opt_len else #none -> nonneg_int_domain();
+    classify_array_lookup(ar0, elem, has_len, len_dom, key_ty)
   },
-  #none -> classify_lookup(arena, lhs, key_ty),
+  #bytes -> classify_bytes_lookup(ar0, key_ty),
+  #range({ raw: elem }, _) -> {
+    nn = raw_result(arena_int_interval(ar0, iv_at_least(0)));
+    if bool_res_or(is_disjoint(nn.arena, key_ty, nn.id), false) {
+      LookupOut(arena: nn.arena, outcome: #alwaysMiss)
+    } else { LookupOut(arena: nn.arena, outcome: #fallible((elem, #outOfBounds))) }
+  },
+  #morphism({ raw: guarantee }, { raw: permission }, { raw: val }, _) -> classify_morphism_lookup(
+    ar0,
+    guarantee,
+    permission,
+    val,
+    key_ty,
+  ),
+  #set({ raw: elem }) -> if bool_res_or(is_disjoint(ar0, key_ty, elem), false) {
+    LookupOut(arena: ar0, outcome: #alwaysMiss)
+  } else { LookupOut(arena: ar0, outcome: #fallible((elem, #notFound))) },
+  #fnTy(params_ids, { raw: ret }) -> if params_ids.len == 1 {
+    p0 = (params_ids[0] else #outOfBounds -> TypeId(raw: ar0.never.raw)).raw;
+    if bool_res_or(is_subtype(ar0, key_ty, p0), false) { LookupOut(arena: ar0, outcome: #total(ret)) } else {
+      LookupOut(arena: ar0, outcome: #invalidReceiver)
+    }
+  } else { LookupOut(arena: ar0, outcome: #invalidReceiver) },
+  #record(rec) -> classify_record_lookup(ar0, rec, key_ty),
+  #any -> LookupOut(arena: ar0, outcome: #fallible((ar0.any.raw, #outOfBounds))),
+  _ -> LookupOut(arena: ar0, outcome: #invalidReceiver),
 };
 
+/// Expands one `#enter(recv_ty)` worklist step in [classify_lookup].
+///
+/// Mirrors `step_enter_lookup` in `crates/zed-types/src/coll_lookup.rs`.
+///
+/// ## Params
+/// - [st]: Current iterative lookup state.
+/// - [recv_ty]: Receiver `TypeId` to inspect.
+/// - [key_ty]: Lookup key `TypeId`.
+///
+/// ## Returns
+/// Updated [LookupState].
+local step_enter_lookup(st: LookupState, recv_ty: int, key_ty: int) -> LookupState {
+  (ar0, head_ty) = match unfold_head(st.arena, recv_ty) {
+    #refusal(_) -> (st.arena, recv_ty),
+    ok -> (ok.arena, ok.id),
+  };
+  st0 = st with { arena = ar0 };
+  match ar0.nodes[head_ty] {
+    #outOfBounds -> st0 with { results = st0.results.push(#invalidReceiver) },
+    #union(arms_ids) -> {
+      arms = raw_ids(arms_ids);
+      if arms.len == 0 { st0 with { results = st0.results.push(#invalidReceiver) } } else {
+        w1 = loop i {
+          while i < arms.len;
+          initial .w = st0.work.push(#finishUnion(arms));
+          arm = arms[arms.len - 1 - i] else #outOfBounds -> ar0.never.raw;
+          w' = w.push(#enter(arm));
+        }.w;
+        st0 with { work = w1 }
+      }
+    },
+    #inter(arms_ids) -> schedule_inter_lookup(st0, raw_ids(arms_ids), key_ty),
+    #diff({ raw: lhs }, { raw: rhs }) -> match narrow_array_with_negations(ar0, lhs, [rhs]) {
+      #some(pair) -> {
+        (elem, len_dom) = pair;
+        r = classify_array_lookup(ar0, elem, true, len_dom, key_ty);
+        st0 with { arena = r.arena, results = st0.results.push(r.outcome) }
+      },
+      #none -> st0 with { work = st0.work.push(#enter(lhs)) },
+    },
+    _ -> {
+      r = classify_leaf_lookup(ar0, head_ty, key_ty);
+      st0 with { arena = r.arena, results = st0.results.push(r.outcome) }
+    },
+  }
+}
+
 /// Classifies an indexing operation `recv_ty[key_ty]` according to Zed's lookup miss-atom law
-/// (`design/04-01 §3.1`): total on guaranteed keys `L`, `#alwaysMiss` when disjoint from permitted keys `U`,
-/// `#outOfBounds` on contiguous integer intervals/arrays/bytes/ranges, and `#notFound` on general maps, sets,
-/// and closed records.
+/// (`design/04-01 §3.1`) strictly iteratively with zero native recursion: total on guaranteed keys `L`,
+/// `#alwaysMiss` when disjoint from permitted keys `U`, `#outOfBounds` on contiguous integer
+/// intervals/arrays/bytes/ranges, and `#notFound` on general maps, sets, and closed records.
 ///
 /// ## Params
 /// - [arena]: Owning type arena.
@@ -287,56 +408,33 @@ local classify_diff_lookup(
 /// ## Returns
 /// [LookupOut] containing updated arena and classified [LookupOutcome].
 classify_lookup(arena: TypeArena, recv_ty: int, key_ty: int) -> LookupOut {
-  // Unfold any outermost recursive `Mu` wrappers before dispatching on head carrier.
-  (ar0, head_ty) = match unfold_head(arena, recv_ty) {
-    #refusal(_) -> (arena, recv_ty),
-    ok -> (ok.arena, ok.id),
-  };
-  match ar0.nodes[head_ty] {
-    #outOfBounds -> LookupOut(arena: ar0, outcome: #invalidReceiver),
-    #array({ raw: elem }, opt_len) -> {
-      has_len = match opt_len { #none -> false, _ -> true };
-      len_dom = opt_len else #none -> nonneg_int_domain();
-      classify_array_lookup(ar0, elem, has_len, len_dom, key_ty)
-    },
-    #bytes -> classify_bytes_lookup(ar0, key_ty),
-    #range({ raw: elem }, _) -> {
-      nn = raw_result(arena_int_interval(ar0, iv_at_least(0)));
-      if bool_res_or(is_disjoint(nn.arena, key_ty, nn.id), false) {
-        LookupOut(arena: nn.arena, outcome: #alwaysMiss)
-      } else { LookupOut(arena: nn.arena, outcome: #fallible((elem, #outOfBounds))) }
-    },
-    #morphism({ raw: guarantee }, { raw: permission }, { raw: val }, _) -> classify_morphism_lookup(
-      ar0,
-      guarantee,
-      permission,
-      val,
-      key_ty,
-    ),
-    #set({ raw: elem }) -> {
-      if bool_res_or(is_disjoint(ar0, key_ty, elem), false) {
-        LookupOut(arena: ar0, outcome: #alwaysMiss)
-      } else { LookupOut(arena: ar0, outcome: #fallible((elem, #notFound))) }
-    },
-    #fnTy(params_ids, { raw: ret }) -> {
-      if params_ids.len == 1 {
-        p0 = (params_ids[0] else #outOfBounds -> TypeId(raw: ar0.never.raw)).raw;
-        if bool_res_or(is_subtype(ar0, key_ty, p0), false) {
-          LookupOut(arena: ar0, outcome: #total(ret))
-        } else { LookupOut(arena: ar0, outcome: #invalidReceiver) }
-      } else { LookupOut(arena: ar0, outcome: #invalidReceiver) }
-    },
-    #record(rec) -> classify_record_lookup(ar0, rec, key_ty),
-    #union(arms_ids) -> {
-      arms = raw_ids(arms_ids);
-      classify_union_lookup(ar0, arms, key_ty)
-    },
-    #inter(arms_ids) -> {
-      arms = raw_ids(arms_ids);
-      classify_inter_lookup(ar0, arms, key_ty)
-    },
-    #diff({ raw: lhs }, { raw: rhs }) -> classify_diff_lookup(ar0, lhs, rhs, key_ty),
-    #any -> LookupOut(arena: ar0, outcome: #fallible((ar0.any.raw, #outOfBounds))),
-    _ -> LookupOut(arena: ar0, outcome: #invalidReceiver),
-  }
+  es: [LookupStep] = [];
+  er: [LookupOutcome] = [];
+  fin = loop {
+    initial .st = LookupState(arena:, work: [#enter(recv_ty)], results: er);
+    while st.work.len > 0;
+    (w_rest, step) = st.work.pop() else #empty -> (es, #emit(#invalidReceiver));
+    base = st with { work = w_rest };
+    st' = match step {
+      #emit(outcome) -> base with { results = base.results.push(outcome) },
+      #enter(id) -> step_enter_lookup(base, id, key_ty),
+      #finishUnion(arms) -> {
+        start = if base.results.len >= arms.len then base.results.len - arms.len else 0;
+        sub = base.results.slice(start, base.results.len);
+        kept = base.results.slice(0, start);
+        r = combine_union_outcomes(base.arena, arms, sub);
+        base with { arena = r.arena, results = kept.push(r.outcome) }
+      },
+      #finishInter(count) -> {
+        start = if base.results.len >= count then base.results.len - count else 0;
+        sub = base.results.slice(start, base.results.len);
+        kept = base.results.slice(0, start);
+        r = combine_inter_outcomes(base.arena, sub);
+        base with { arena = r.arena, results = kept.push(r.outcome) }
+      },
+    };
+  }.st;
+  out = if fin.results.len > 0 then (fin.results[fin.results.len - 1]
+    else #outOfBounds -> #invalidReceiver) else #invalidReceiver;
+  LookupOut(arena: fin.arena, outcome: out)
 }

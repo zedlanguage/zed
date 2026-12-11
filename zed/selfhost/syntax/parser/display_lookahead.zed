@@ -110,6 +110,7 @@ is_ret_type_atom(kind: TokenKind) -> bool = match kind {
   #ident(_) -> true,
   #underscore -> true,
   #wildAtom -> true,
+  #question -> true,
   #atom(_) -> true,
   #kw(kw) -> kw == #true || kw == #false,
   #intLit -> true,

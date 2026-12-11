@@ -40,7 +40,7 @@ import types.print_doc.{
   wrap_if,
 };
 
-import types.print_mu.{finish_mu_group, mu_print_ctx_new};
+import types.print_mu.{finish_mu_group, mu_ctx_pop_single_binder, mu_print_ctx_new};
 
 import types.print_sort.{finish_assoc_op};
 
@@ -185,11 +185,7 @@ local finish_diff(lhs_is_diff: bool, pool: TyDocPool, out: [DocPrec]) -> DocStac
 /// ## Returns
 /// Updated [BuildState].
 local finish_mu(binder: Utf8String, st: BuildState) -> BuildState {
-  es: [Utf8String] = [];
-  ctx2 = if st.mu_ctx.binders.len > 0 {
-    (brest, popped_b) = st.mu_ctx.binders.pop() else #empty -> (es, "");
-    st.mu_ctx with { binders = brest, active_binders = st.mu_ctx.active_binders.remove(popped_b) }
-  } else { st.mu_ctx };
+  ctx2 = mu_ctx_pop_single_binder(st.mu_ctx);
   p_body = pop_doc(st.pool, st.out);
   hdr = tydoc_pool_text(p_body.pool, "mu " ++ binder ++ ". ");
   seq_r = tydoc_pool_seq(hdr.pool, [hdr.id, p_body.item.doc]);

@@ -49,8 +49,11 @@ lattice_new(
   narrow: OptElemTable,
 ) -> #ok(FiniteLattice) | #err(FacetError) {
   n = elem_names.len;
-  // Mirror Rust `n == 0 || n > usize::from(u16::MAX)` -> EmptyLattice.
-  if n == 0 || n > 65535 { #err(#emptyLattice) } else {
+  // Mirror Rust `n == 0` -> EmptyLattice; `n > usize::from(u16::MAX)` -> MalformedLatticeTable.
+  if n == 0 { #err(#emptyLattice) } else if n > 65535 {
+    msg = "finite lattice with " ++ int_to_str(n) ++ " elements exceeds u16::MAX elements";
+    #err(#malformedLatticeTable(msg))
+  } else {
     n_sq = n * n;
     if top < 0 || top >= n {
       msg = "top index " ++ int_to_str(top) ++ " out of range 0.." ++ int_to_str(n);

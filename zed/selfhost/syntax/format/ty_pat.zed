@@ -305,6 +305,7 @@ fmt_expand_ty(f: Fmt, id: TypeId, min_prec: int) -> Fmt = match arena_ty(f.arena
       },
       #anyAtom -> fmt_push_str(f1, "#_"),
       #infer -> fmt_push_str(f1, "_"),
+      #hole -> fmt_push_str(f1, "?"),
       #litInt(li) -> fmt_push_signed_lit(f1, li.neg, li.text),
       #litRat(lr) -> fmt_push_signed_lit(f1, lr.neg, lr.text),
       #litFloat(lf) -> fmt_push_signed_lit(f1, lf.neg, lf.text),

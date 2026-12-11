@@ -17,7 +17,7 @@ import ds.id.{int_to_str, u32_max};
 
 import intern.interner.{StringInterner, SymId, interner_resolve};
 
-import syntax.ast.{AstArena};
+import syntax.ast.{AstArena, arena_expr};
 
 import syntax.ast.decl_annot.{BindTarget};
 
@@ -360,6 +360,49 @@ ctx_push_opt_pat(w: [EqTask], p1: PatId | #none, p2: PatId | #none) -> ([EqTask]
   x -> match p2 { #none -> (w, false), y -> (w.push(#pat((x, y))), true) },
 };
 
+/// Tests whether an argument value is a bare name spelled like its label (`name: name`).
+///
+/// Mirrors `matches!(arena.expr(v), Some(Expr::Name(n)) if interner.resolve(l) == interner.resolve(*n))`
+/// inside `EqCtx::push_call_arg_val`.
+local value_names_label(
+  arena: AstArena,
+  it: StringInterner,
+  label: SymId,
+  value: ExprId,
+) -> bool = match arena_expr(arena, value) {
+  #name(n) -> interner_resolve(it, label) == interner_resolve(it, n),
+  _ -> false,
+};
+
+/// Decides a labeled argument pair where exactly one side is punned (`name:`), or defers.
+local ctx_arg_pun_verdict(c: EqCtx, x: CallArg, y: CallArg) -> bool | #none = match x.label {
+  #none -> #none,
+  lx -> match y.label {
+    #none -> #none,
+    ly -> match x.value {
+      #none -> match y.value { #none -> #none, vy -> value_names_label(c.b, c.ib, ly, vy) },
+      vx -> match y.value { #none -> value_names_label(c.a, c.ia, lx, vx), _ -> #none },
+    },
+  },
+};
+
+/// Compares the values of one argument pair, honoring pun equivalence when enabled.
+///
+/// Mirrors `EqCtx::push_call_arg_val`.
+///
+/// ## Params
+/// - [c]: Comparison context.
+/// - [w]: Work stack.
+/// - [x]: Argument of the first arena.
+/// - [y]: Argument of the second arena.
+///
+/// ## Returns
+/// The updated stack and `true` iff the values match.
+ctx_push_call_arg_val(c: EqCtx, w: [EqTask], x: CallArg, y: CallArg) -> ([EqTask], bool) {
+  verdict = if c.allow_arg_pun_equiv then ctx_arg_pun_verdict(c, x, y) else #none;
+  match verdict { #none -> ctx_push_opt_expr(w, x.value, y.value), ok -> (w, ok) }
+}
+
 /// Compares call arguments by label and pushes their value pairs, ignoring sort-direction side tables.
 ///
 /// Mirrors `EqCtx::push_call_args_plain`, used for type facet arguments.
@@ -384,7 +427,7 @@ ctx_push_call_args_plain(c: EqCtx, w: [EqTask], a1: [CallArg], a2: [CallArg]) ->
       u -> match a2[i] else #outOfBounds -> #none {
         #none -> (work, false),
         // The label is compared before the value pair is pushed.
-        v -> if ctx_opt_sym_eq(c, u.label, v.label) then ctx_push_opt_expr(work, u.value, v.value) else (
+        v -> if ctx_opt_sym_eq(c, u.label, v.label) then ctx_push_call_arg_val(c, work, u, v) else (
           work,
           false,
         ),

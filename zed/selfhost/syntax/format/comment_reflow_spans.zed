@@ -268,7 +268,13 @@ local scan_one_token(bs: Bytes, span_end: Map(int, int), start_pos: int, init_ne
     initial .parts: [Utf8String] = [];
     while pos < n && !is_ascii_ws_byte(bs[pos] else #outOfBounds -> 32);
     b = bs[pos] else #outOfBounds -> 0;
-    if b == 96 {
+    if b == 92 && pos + 1 < n && !is_ascii_ws_byte(bs[pos + 1] else #outOfBounds -> 32) {
+      ch_len = utf8_char_at(bs, pos + 1);
+      (_, clen) = ch_len;
+      step = if clen > 0 then clen else 1;
+      parts' = parts.push("\\").push(bytes_text(bs, pos + 1, pos + 1 + step));
+      pos' = pos + 1 + step;
+    } else if b == 96 {
       end = span_end.get(pos) else #notFound -> 0;
       if end > pos {
         parts' = parts.push(bytes_text(bs, pos, end));

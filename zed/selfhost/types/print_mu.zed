@@ -100,46 +100,85 @@ local resolve_binder_base(
   "X" ++ int_to_str(depth)
 };
 
-/// Chooses a deterministic, non-shadowing binder name from an optional symbol hint.
+/// Result of [mu_ctx_push_single_binder] carrying the chosen binder name and updated [MuPrintCtx].
+///
+/// ## Fields
+/// - [chosen]: Selected non-shadowing binder name.
+/// - [ctx]: Updated [MuPrintCtx] with binder pushed and suffix undo frame recorded.
+struct SingleBinderOut { chosen: Utf8String, ctx: MuPrintCtx }
+
+/// Pushes one non-shadowing binder for a singleton `Mu` in amortized `$O(1)` time (avoiding `$O(N^2)` suffix
+/// probing across deeply nested `Mu`s sharing the same display hint).
+///
+/// Mirrors `MuPrintCtx::push_single_binder` in `crates/zed-types/src/print_mu.rs`.
 ///
 /// ## Params
+/// - [ctx]: Current [MuPrintCtx].
 /// - [interner]: String interner.
 /// - [has_hint]: `true` when an optional `SymId` hint is present.
 /// - [hint]: Interned `SymId` hint.
-/// - [depth]: Enclosing binder depth used for anonymous `X<depth>` fallback.
-/// - [active]: Currently active binder names in scope.
 ///
 /// ## Returns
-/// Deterministic non-colliding binder identifier.
-choose_mu_binder_name(
+/// [SingleBinderOut] containing the chosen binder name and updated context.
+mu_ctx_push_single_binder(
+  ctx: MuPrintCtx,
   interner: StringInterner,
   has_hint: bool,
   hint: int,
-  depth: int,
-  active: Map(Utf8String, bool),
-) -> Utf8String {
-  base = resolve_binder_base(interner, has_hint, hint, depth);
-  if !active.contains(base) { base } else {
-    loop {
-      initial suffix = 1;
-      initial .found = false;
-      initial .chosen = base;
-      while !found;
-      cand = base ++ "_" ++ int_to_str(suffix);
-      if !active.contains(cand) {
-        found' = true;
-        chosen' = cand;
-      } else {
-        suffix' = suffix + 1;
-      };
-    }.chosen
-  }
+) -> SingleBinderOut {
+  eu: [SuffixUndoEntry] = [];
+  res = choose_mu_binder_name_indexed(interner, has_hint, hint, ctx.binders.len, ctx, eu);
+  ctx2 = res.ctx with {
+    active_binders = res.ctx.active_binders.set(res.chosen, true),
+    binders = res.ctx.binders.push(res.chosen),
+    suffix_undo = res.ctx.suffix_undo.push(res.undo),
+  };
+  SingleBinderOut(chosen: res.chosen, ctx: ctx2)
 }
 
-/// Amortized `$O(1)` variant of [choose_mu_binder_name] for mutual-SCC groups.
+/// Restores `ctx.next_suffix` from the top undo frame of `ctx.suffix_undo`.
 ///
-/// Tracks the next free suffix per repeated base name in `ctx.next_suffix` and records undo entries so
-/// [finish_mu_group] restores sibling scope state exactly.
+/// Mirrors `MuPrintCtx::restore_suffix_undo` in `crates/zed-types/src/print_mu.rs`.
+///
+/// ## Params
+/// - [ctx]: Current [MuPrintCtx].
+///
+/// ## Returns
+/// Updated [MuPrintCtx] with one undo frame popped and applied.
+local mu_ctx_restore_suffix_undo(ctx: MuPrintCtx) -> MuPrintCtx {
+  eu_frame: [SuffixUndoEntry] = [];
+  eu_stack: [[SuffixUndoEntry]] = [];
+  (undo_rest, frame) = ctx.suffix_undo.pop() else #empty -> (eu_stack, eu_frame);
+  dummy_u = SuffixUndoEntry(base: "", has_prev: false, prev: 0);
+  ns2 = loop k {
+    while k < frame.len;
+    initial .ns = ctx.next_suffix;
+    u = frame[frame.len - 1 - k] else #outOfBounds -> dummy_u;
+    ns' = if u.has_prev then ns.set(u.base, u.prev) else ns.remove(u.base);
+  }.ns;
+  ctx with { next_suffix = ns2, suffix_undo = undo_rest }
+}
+
+/// Pops one singleton `Mu` binder and restores suffix-counter state.
+///
+/// Mirrors `MuPrintCtx::pop_single_binder` in `crates/zed-types/src/print_mu.rs`.
+///
+/// ## Params
+/// - [ctx]: Current [MuPrintCtx].
+///
+/// ## Returns
+/// Restored [MuPrintCtx].
+mu_ctx_pop_single_binder(ctx: MuPrintCtx) -> MuPrintCtx {
+  es: [Utf8String] = [];
+  ctx1 = if ctx.binders.len > 0 {
+    (brest, popped_b) = ctx.binders.pop() else #empty -> (es, "");
+    ctx with { binders = brest, active_binders = ctx.active_binders.remove(popped_b) }
+  } else { ctx };
+  mu_ctx_restore_suffix_undo(ctx1)
+}
+
+/// Amortized `$O(1)` non-shadowing binder name chooser: tracks the next free suffix per repeated base name in
+/// `ctx.next_suffix` and records undo entries so sibling scopes restore counter state exactly.
 ///
 /// ## Params
 /// - [interner]: String interner.
@@ -284,8 +323,6 @@ finish_mu_group(
 ) -> MuGroupFinishOut {
   m = peer_names.len + 1;
   es: [Utf8String] = [];
-  eu_frame: [SuffixUndoEntry] = [];
-  eu_stack: [[SuffixUndoEntry]] = [];
   // Pop the `m` binders pushed by `enter_mu_group` and remove from `active_binders`.
   popped_b = loop k {
     while k < m;
@@ -297,21 +334,7 @@ finish_mu_group(
       act' = act.remove(top_b);
     };
   };
-  // Restore `next_suffix` in reverse order from the top undo frame.
-  (undo_rest, frame) = ctx.suffix_undo.pop() else #empty -> (eu_stack, eu_frame);
-  dummy_u = SuffixUndoEntry(base: "", has_prev: false, prev: 0);
-  ns2 = loop k {
-    while k < frame.len;
-    initial .ns = ctx.next_suffix;
-    u = frame[frame.len - 1 - k] else #outOfBounds -> dummy_u;
-    ns' = if u.has_prev then ns.set(u.base, u.prev) else ns.remove(u.base);
-  }.ns;
-  ctx2 = MuPrintCtx(
-    binders: popped_b.bs,
-    active_binders: popped_b.act,
-    next_suffix: ns2,
-    suffix_undo: undo_rest,
-  );
+  ctx2 = mu_ctx_restore_suffix_undo(ctx with { binders = popped_b.bs, active_binders = popped_b.act });
   // Drain the `m` rendered equation docs (`entry_doc` followed by peer docs).
   (rest_out, docs) = pop_docs(out, m);
   dummy_dp = DocPrec(doc: 0, prec: prec_atom());

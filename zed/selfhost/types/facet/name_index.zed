@@ -1,0 +1,202 @@
+//! Zero-allocation `O(1)` open-addressed exact-byte string index ([FacetNameIndex]) backing
+//! `types.facet.registry` lookups (`facet_registry_lookup_lang_fact`, `facet_registry_id_by_name`,
+//! `facet_registry_get_by_name`).
+//!
+//! Mirrors the `FastHashMap<String, ...>` / `FastHashMap<&'static str, LangFactDef>` O(1) lookup tables in
+//! `crates/zed-types/src/facet/registry.rs`. All probe helpers operate purely on raw byte reads and inline
+//! 64-bit integer arithmetic via tail-call eliminated descent so [facet_name_index_get] performs strictly
+//! zero heap allocations.
+
+/// Power-of-2 open-addressed linear-probing index mapping exact UTF-8 names to dense array indices.
+///
+/// ## Fields
+/// - [keys]: Indexed UTF-8 names in insertion order.
+/// - [slots]: Power-of-2 bucket table (`0` = empty, `idx + 1` = occupied slot for `keys[idx]`).
+/// - [mask]: Bitmask `slots.len - 1` for fast wraparound.
+struct FacetNameIndex { keys: [Utf8String], slots: [int], mask: int }
+
+/// Tail-recursively hashes `s[pos .. pos + rem]` into a 31-bit avalanche hash with zero allocations.
+///
+/// All intermediate products remain strictly below `2^61 < i64::MAX`, preventing `BigInt` promotion.
+///
+/// ## Params
+/// - [s]: Input UTF-8 string.
+/// - [pos]: Current byte offset.
+/// - [rem]: Remaining byte count.
+/// - [h]: Running 31-bit FNV-1a accumulator.
+///
+/// ## Returns
+/// Finalized 31-bit hash in `0..=2147483647`.
+local hash_bytes_step(s: Utf8String, pos: int, rem: int, h: int) -> int = if rem <= 0 {
+  h1 = bitXor(h, shr(h, 15));
+  h2 = bitAnd(h1 * 739982445, 2147483647);
+  bitXor(h2, shr(h2, 12))
+} else {
+  b = s.byte_at(pos) else #outOfBounds -> 0;
+  next_h = bitAnd(bitXor(h, b) * 16777619, 2147483647);
+  hash_bytes_step(s, pos + 1, rem - 1, next_h)
+};
+
+/// Tail-recursively compares `a[pos .. pos + rem]` against `b[pos .. pos + rem]` byte-for-byte with zero heap
+/// allocations.
+///
+/// ## Params
+/// - [a]: Indexed key string.
+/// - [b]: Query string.
+/// - [pos]: Current byte index.
+/// - [rem]: Remaining byte count.
+///
+/// ## Returns
+/// `true` iff both strings have identical bytes across `[pos, pos + rem)`.
+local eq_bytes_step(a: Utf8String, b: Utf8String, pos: int, rem: int) -> bool = if rem <= 0 { true } else {
+  ba = a.byte_at(pos) else #outOfBounds -> 0;
+  bb = b.byte_at(pos) else #outOfBounds -> 0;
+  if ba != bb then false else eq_bytes_step(a, b, pos + 1, rem - 1)
+};
+
+/// Tail-recursively probes [slots] for exact match of [query] (byte length [q_len]).
+///
+/// ## Params
+/// - [keys]: Indexed key array.
+/// - [slots]: Open-addressed slot array (`0` = empty, `idx + 1` = occupied).
+/// - [mask]: Bucket mask `slots.len - 1`.
+/// - [query]: Query string.
+/// - [q_len]: Byte length of [query].
+/// - [slot]: Current bucket index.
+/// - [rem]: Structurally descending probe bound.
+///
+/// ## Returns
+/// Zero-based index into [keys], or `#notFound` when absent.
+local probe_name_slot(
+  keys: [Utf8String],
+  slots: [int],
+  mask: int,
+  query: Utf8String,
+  q_len: int,
+  slot: int,
+  rem: int,
+) -> int | #notFound = if rem <= 0 { #notFound } else {
+  entry_plus = slots[slot] else #outOfBounds -> 0;
+  if entry_plus <= 0 { #notFound } else {
+    idx = entry_plus - 1;
+    cand = keys[idx] else #outOfBounds -> "";
+    if cand.byte_len == q_len && eq_bytes_step(cand, query, 0, q_len) { idx } else {
+      probe_name_slot(keys, slots, mask, query, q_len, bitAnd(slot + 1, mask), rem - 1)
+    }
+  }
+};
+
+/// Updates `xs[idx]` in place while maintaining Perceus `RC=1`.
+///
+/// ## Params
+/// - [xs]: Owned slot array.
+/// - [idx]: Target slot index.
+/// - [val]: Stored value (`idx + 1`).
+///
+/// ## Returns
+/// Updated slot array.
+local set_slot_rc1(xs: [int], idx: int, val: int) -> [int] = if idx >= 0 && idx < xs.len {
+  xs.set(idx, val) else #outOfBounds -> []
+} else { xs };
+
+/// Allocates a zero-filled slot array of length [n].
+///
+/// ## Params
+/// - [n]: Table capacity.
+///
+/// ## Returns
+/// Length-[n] zero array.
+local zero_slots(n: int) -> [int] = loop i {
+  initial .out: [int] = [];
+  while i < n;
+  out' = out.push(0);
+}.out;
+
+/// Computes the smallest power of two greater than or equal to `max(n, 8)`.
+///
+/// ## Params
+/// - [n]: Minimum required slot capacity.
+///
+/// ## Returns
+/// Power-of-two capacity (`>= 8`).
+local next_pow2_min8(n: int) -> int = loop {
+  initial .cap = 8;
+  while cap < n;
+  cap' = cap * 2;
+}.cap;
+
+/// Finds the first empty bucket (`slots[slot] == 0`) by linear probing.
+///
+/// ## Params
+/// - [slots]: Open-addressed slot array.
+/// - [mask]: Bucket mask `slots.len - 1`.
+/// - [slot]: Starting bucket index.
+/// - [rem]: Structurally descending probe bound.
+///
+/// ## Returns
+/// Empty bucket index.
+local find_free_slot(slots: [int], mask: int, slot: int, rem: int) -> int {
+  if rem <= 0 || (slots[slot] else #outOfBounds -> 0) == 0 { slot } else {
+    find_free_slot(slots, mask, bitAnd(slot + 1, mask), rem - 1)
+  }
+}
+
+/// Creates an empty [FacetNameIndex] with initial capacity `8`.
+///
+/// ## Returns
+/// Empty [FacetNameIndex].
+facet_name_index_empty() -> FacetNameIndex = FacetNameIndex(keys: [], slots: zero_slots(8), mask: 7);
+
+/// Builds an `O(1)` lookup [FacetNameIndex] over [keys] in `O(N)` time.
+///
+/// ## Params
+/// - [keys]: Unique UTF-8 key strings to index.
+///
+/// ## Returns
+/// Populated [FacetNameIndex].
+facet_name_index_from_keys(keys: [Utf8String]) -> FacetNameIndex {
+  cap = next_pow2_min8(keys.len * 2);
+  mask = cap - 1;
+  slots = loop i {
+    initial .cur = zero_slots(cap);
+    while i < keys.len;
+    k = keys[i] else #outOfBounds -> "";
+    h = hash_bytes_step(k, 0, k.byte_len, 2166136261);
+    slot = find_free_slot(cur, mask, bitAnd(h, mask), cap);
+    cur' = set_slot_rc1(cur, slot, i + 1);
+  }.cur;
+  FacetNameIndex(keys:, slots:, mask:)
+}
+
+/// Appends one new unique [key] at index `ix.keys.len` in amortized `O(1)` time (doubling capacity when load
+/// exceeds `50%`).
+///
+/// ## Params
+/// - [ix]: Existing [FacetNameIndex].
+/// - [key]: Unique key string to append.
+///
+/// ## Returns
+/// Updated [FacetNameIndex].
+facet_name_index_push(ix: FacetNameIndex, key: Utf8String) -> FacetNameIndex {
+  idx = ix.keys.len;
+  next_keys = ix.keys.push(key);
+  if next_keys.len * 2 > ix.slots.len { facet_name_index_from_keys(next_keys) } else {
+    h = hash_bytes_step(key, 0, key.byte_len, 2166136261);
+    slot = find_free_slot(ix.slots, ix.mask, bitAnd(h, ix.mask), ix.slots.len);
+    FacetNameIndex(keys: next_keys, slots: set_slot_rc1(ix.slots, slot, idx + 1), mask: ix.mask)
+  }
+}
+
+/// Looks up [query] in [ix] in `O(1)` expected time with strictly zero heap allocations.
+///
+/// ## Params
+/// - [ix]: Open-addressed [FacetNameIndex].
+/// - [query]: Exact UTF-8 name to find.
+///
+/// ## Returns
+/// Zero-based index into `ix.keys`, or `#notFound` when absent.
+facet_name_index_get(ix: FacetNameIndex, query: Utf8String) -> int | #notFound {
+  q_len = query.byte_len;
+  h = hash_bytes_step(query, 0, q_len, 2166136261);
+  probe_name_slot(ix.keys, ix.slots, ix.mask, query, q_len, bitAnd(h, ix.mask), ix.slots.len)
+}

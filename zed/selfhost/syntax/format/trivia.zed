@@ -352,6 +352,7 @@ local is_anchor_token(kind: TokenKind) -> bool = match kind {
   #ident(_) -> true,
   #kw(_) -> true,
   #underscore -> true,
+  #question -> true,
   #atom(_) -> true,
   #wildAtom -> true,
   #annot(_) -> true,

@@ -22,6 +22,8 @@ import syntax.ast.gen_walk_state.{LoopWalker, walker_push_expr, walker_push_expr
 
 import syntax.ast.ids.{ExprId};
 
+import syntax.ast.remap.{remap_child_exprs};
+
 /// Queues the value of every call argument that has one.
 ///
 /// Mirrors `LoopWalker::push_call_arg_values`.
@@ -351,6 +353,7 @@ walker_push_control_expr_children(w: LoopWalker, expr: Expr, in_nested_for: bool
       u -> walker_push_expr(cur, u.value, in_nested_for),
     };
   }.cur,
+  #remap(r) -> walker_push_exprs(w, remap_child_exprs(r), in_nested_for),
   _other -> w,
 };
 

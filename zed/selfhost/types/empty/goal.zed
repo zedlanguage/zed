@@ -18,7 +18,7 @@ import types.empty.states.{
   TupleWorkState,
 };
 
-import types.error.{TypeRefusal};
+import types.error.{TypeRefusal, refusal_compound_dnf_cross_product};
 
 /// Explicit iterative worklist goal node stored inside [GoalPool].
 ///
@@ -242,6 +242,27 @@ work_push_id(ctx: WorkCtx, id: int) -> WorkCtx = ctx with { stack = ctx.stack.pu
 /// ## Returns
 /// Updated [WorkCtx].
 work_push_val(ctx: WorkCtx, b: bool) -> WorkCtx = ctx with { vals = ctx.vals.push(b) };
+
+/// Fallible result of popping the top boolean verdict from `ctx.vals`.
+///
+/// ## Variants
+/// - [#ok]: Updated [WorkCtx] and popped boolean verdict.
+/// - [#refusal]: Underflow refusal mirroring Rust `pop_answer`.
+type WorkPopRes = #ok((WorkCtx, bool)) | #refusal(TypeRefusal);
+
+/// Pops the top boolean verdict from `ctx.vals`, returning `#refusal` when empty.
+///
+/// Mirrors `crates/zed-types/src/empty.rs::pop_answer`.
+///
+/// ## Params
+/// - [ctx]: Current worklist context.
+///
+/// ## Returns
+/// `#ok((updated_ctx, popped_bool))` or `#refusal(TypeRefusal)`.
+work_pop_val_res(ctx: WorkCtx) -> WorkPopRes = match ctx.vals.pop() {
+  #empty -> #refusal(refusal_compound_dnf_cross_product("missing solver answer")),
+  (rest, v) -> #ok((ctx with { vals = rest }, v)),
+};
 
 /// Pops the top boolean verdict from `ctx.vals`, defaulting to `false` if empty.
 ///

@@ -90,7 +90,7 @@ scanner_scan_stmt_node(
   #until(c) -> scanner_push_expr(s, c, nested),
   #expr(e) -> scanner_push_expr(s, e, nested),
   #return(vals) -> scanner_push_exprs(s, vals, nested),
-  #indexedDef(d) -> scanner_push_boundary_values(scanner_push_expr(s, d.value, nested), d.boundaries, nested),
+  #indexedDef(d) -> scanner_scan_indexed_def(s, d.name, d.value, d.boundaries, id, span, nested),
   #decl(d) -> scanner_scan_stmt_decl(s, d, id, span, nested),
   #break -> s,
   #error -> s,
@@ -185,15 +185,40 @@ scanner_scan_stmt_decl(
       scanner_push_expr(s2, b.value, nested)
     },
     #push(p) -> scanner_scan_push_items(s, p.target, p.value, id, span, nested),
-    #indexedDef(ix) -> scanner_push_boundary_values(
-      scanner_push_expr(s, ix.value, nested),
-      ix.boundaries,
-      nested,
-    ),
+    #indexedDef(ix) -> scanner_scan_indexed_def(s, ix.name, ix.value, ix.boundaries, id, span, nested),
     #expr(e) -> scanner_push_expr(s, e, nested),
     // Every other declaration, and a missing one, has nothing to scan.
     _other -> s,
   }
+}
+
+/// Records an unshadowed primed indexed definition inside a nested loop, then queues its value and
+/// boundaries.
+///
+/// Mirrors `NestedLoopScanner::scan_indexed_def`.
+///
+/// ## Params
+/// - [s]: Scanner state.
+/// - [name]: Indexed definition name.
+/// - [val]: Value expression.
+/// - [bounds]: Boundary items.
+/// - [id]: Statement handle.
+/// - [span]: Statement span.
+/// - [n]: Nested-loop flag.
+///
+/// ## Returns
+/// The updated scanner.
+local scanner_scan_indexed_def(
+  s: NestedLoopScanner,
+  name: SymId,
+  val: ExprId,
+  bounds: [BoundaryItem],
+  id: StmtId,
+  span: Span,
+  n: bool,
+) -> NestedLoopScanner {
+  s2 = if n then scanner_record_primed_bind_targets(s, [#name(name)], false, id, span) else s;
+  scanner_push_boundary_values(scanner_push_expr(s2, val, n), bounds, n)
 }
 
 /// Records every named bind target that writes an unshadowed outer variable.

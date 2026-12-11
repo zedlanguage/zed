@@ -60,8 +60,8 @@ import types.record.{rec_closed, rec_guaranteed_fields, rec_open, rec_project_fi
 /// ## Fields
 /// - [carrier_total]: total defined disjoint runtime value carriers (`18`).
 /// - [builtin_nodes]: pre-interned builtin node count in a fresh `TypeArena` (`16`).
-/// - [prelude_facets]: count of normative prelude facets (`24`).
-/// - [lang_facts]: count of language-defined facts (`34`).
+/// - [prelude_facets]: count of normative prelude facets (`25`).
+/// - [lang_facts]: count of language-defined facts (`35`).
 /// - [quant_elems]: count of canonical quantization element carriers (`17`).
 /// - [max_fixed_bits]: maximum supported fixed-point bit width (`128`).
 struct TypesCoreSummary {

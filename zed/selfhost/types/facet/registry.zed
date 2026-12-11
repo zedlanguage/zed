@@ -12,6 +12,14 @@ import types.facet.error.{DuplicateFacetNameErr, FacetError, ReductionDomainMism
 
 import types.facet.lattice.{lattice_len, lattice_trivial};
 
+import types.facet.name_index.{
+  FacetNameIndex,
+  facet_name_index_empty,
+  facet_name_index_from_keys,
+  facet_name_index_get,
+  facet_name_index_push,
+};
+
 import types.facet.prelude.{prelude_facet_defs};
 
 import types.facet.prelude_facts.{LangFactDef, language_defined_facts};
@@ -22,27 +30,30 @@ import types.facet.target.{facet_target_none};
 
 import types.facet.types.{FacetId, ReductionId, facet_id_hex_key, reduction_id_hex_key};
 
-/// Registry of all prelude/user `FacetDef`s, canonically ordered `ReductionDef`s, and all 34 language-defined
-/// facts (`design/04-04 §2.2`–`§2.4`).
+/// Registry of all prelude/user `FacetDef`s, canonically ordered `ReductionDef`s, and all 35 language-defined
+/// facts (`design/04-04 §2.2`–`§2.4`, `design/05-09 §2`).
 ///
 /// ## Fields
 /// - [facets]: flat arena of registered `FacetDef`s.
 /// - [facets_by_id]: $O(1)$ map from 64-char hex `FacetId` key to arena index.
-/// - [facets_by_name]: $O(1)$ map from canonical facet name to `FacetId`.
+/// - [facets_by_name]: zero-allocation $O(1)$ open-addressed index from canonical facet name to arena index.
 /// - [reductions]: flat arena of registered `ReductionDef`s.
 /// - [reductions_by_id]: $O(1)$ map from 64-char hex `ReductionId` key to arena index.
 /// - [ordered_reductions]: unique `[OrderedRedEntry]` entries sorted on canonical query ($O(R \log R)$).
 /// - [reductions_by_target]: map from target hex `FacetId` key to unique `[ReductionId]` entries.
-/// - [lang_facts]: $O(1)$ map from fact name (without `@`) to `LangFactDef`.
+/// - [lang_facts_arr]: flat array of all 35 language-defined `LangFactDef` entries.
+/// - [lang_facts_idx]: zero-allocation $O(1)$ open-addressed index from fact name (without `@`) into
+///   [lang_facts_arr].
 struct FacetRegistry {
   facets: [FacetDef],
   facets_by_id: Map(Utf8String, int),
-  facets_by_name: Map(Utf8String, FacetId),
+  facets_by_name: FacetNameIndex,
   reductions: [ReductionDef],
   reductions_by_id: Map(Utf8String, int),
   ordered_reductions: [OrderedRedEntry],
   reductions_by_target: Map(Utf8String, [ReductionId]),
-  lang_facts: Map(Utf8String, LangFactDef),
+  lang_facts_arr: [LangFactDef],
+  lang_facts_idx: FacetNameIndex,
 }
 
 /// Pair `(registry, id)` returned by [facet_registry_register_facet].
@@ -96,7 +107,7 @@ local sentinel_red_def() -> ReductionDef {
   )
 }
 
-/// Creates an empty [FacetRegistry] containing only the 34 language-defined facts.
+/// Creates an empty [FacetRegistry] containing only the 35 language-defined facts.
 ///
 /// Mirrors Rust `FacetRegistry::empty`.
 ///
@@ -111,30 +122,29 @@ facet_registry_empty() -> FacetRegistry {
     repeatable: false,
     union_result_atom: #none,
   );
-  // Populate `lang_facts` lookup map with all 34 canonical language facts.
-  lf_map = loop {
-    initial i = 0;
-    initial .m: Map(Utf8String, LangFactDef) = {};
+  // Build a zero-allocation O(1) open-addressed name index over all 35 canonical language facts.
+  lf_names = loop i {
+    initial .out: [Utf8String] = [];
     while i < lfs.len;
     item = lfs[i] else #outOfBounds -> def_lf;
-    i' = i + 1;
-    m' = m.set(item.name, item);
-  }.m;
+    out' = out.push(item.name);
+  }.out;
   FacetRegistry(
     facets: [],
     facets_by_id: {},
-    facets_by_name: {},
+    facets_by_name: facet_name_index_empty(),
     reductions: [],
     reductions_by_id: {},
     ordered_reductions: [],
     reductions_by_target: {},
-    lang_facts: lf_map,
+    lang_facts_arr: lfs,
+    lang_facts_idx: facet_name_index_from_keys(lf_names),
   )
 }
 
-/// Creates a [FacetRegistry] pre-populated with all 24 prelude facets and 34 language facts.
+/// Creates a [FacetRegistry] pre-populated with all 25 prelude facets and 35 language facts.
 ///
-/// Mirrors Rust `FacetRegistry::with_prelude` (`design/04-04 §2.4`).
+/// Mirrors Rust `FacetRegistry::with_prelude` (`design/04-04 §2.4`, `design/05-09 §2`).
 ///
 /// ## Returns
 /// Populated prelude [FacetRegistry].
@@ -167,23 +177,26 @@ facet_registry_register_facet(reg: FacetRegistry, def: FacetDef) -> #ok(RegFacet
   id = def.id;
   id_key = facet_id_hex_key(id);
   if reg.facets_by_id.contains(id_key) { #ok(RegFacetOut(registry: reg, id:)) } else {
-    existing_opt: FacetId | #none = reg.facets_by_name.get(def.name) else #notFound -> #none;
-    match existing_opt {
-      #none -> {
+    match facet_name_index_get(reg.facets_by_name, def.name) {
+      #notFound -> {
         idx = reg.facets.len;
         next_reg = FacetRegistry(
           facets: reg.facets.push(def),
           facets_by_id: reg.facets_by_id.set(id_key, idx),
-          facets_by_name: reg.facets_by_name.set(def.name, id),
+          facets_by_name: facet_name_index_push(reg.facets_by_name, def.name),
           reductions: reg.reductions,
           reductions_by_id: reg.reductions_by_id,
           ordered_reductions: reg.ordered_reductions,
           reductions_by_target: reg.reductions_by_target,
-          lang_facts: reg.lang_facts,
+          lang_facts_arr: reg.lang_facts_arr,
+          lang_facts_idx: reg.lang_facts_idx,
         );
         #ok(RegFacetOut(registry: next_reg, id:))
       },
-      existing -> #err(#duplicateFacetName(DuplicateFacetNameErr(name: def.name, existing:, incoming: id))),
+      existing_idx -> {
+        existing = (reg.facets[existing_idx] else #outOfBounds -> sentinel_facet_def()).id;
+        #err(#duplicateFacetName(DuplicateFacetNameErr(name: def.name, existing:, incoming: id)))
+      },
     }
   }
 }
@@ -235,7 +248,8 @@ facet_registry_register_reduction(reg: FacetRegistry, red: ReductionDef) -> #ok(
               reductions_by_id: reg.reductions_by_id.set(id_key, idx),
               ordered_reductions: reg.ordered_reductions.push(OrderedRedEntry(id:, idx:)),
               reductions_by_target: reg.reductions_by_target.set(of_key, next_ids),
-              lang_facts: reg.lang_facts,
+              lang_facts_arr: reg.lang_facts_arr,
+              lang_facts_idx: reg.lang_facts_idx,
             );
             #ok(RegReductionOut(registry: next_reg, id:))
           }
@@ -280,7 +294,7 @@ facet_registry_get_by_id(reg: FacetRegistry, id: FacetId) -> FacetDef | #none {
   match idx_opt { #none -> #none, idx -> reg.facets[idx] else #outOfBounds -> #none }
 }
 
-/// Looks up a registered `FacetDef` by canonical [name].
+/// Looks up a registered `FacetDef` by canonical [name] in `O(1)` with zero heap allocations.
 ///
 /// ## Params
 /// - [reg]: facet registry.
@@ -288,11 +302,13 @@ facet_registry_get_by_id(reg: FacetRegistry, id: FacetId) -> FacetDef | #none {
 ///
 /// ## Returns
 /// Matching `FacetDef` or `#none`.
-facet_registry_get_by_name(reg: FacetRegistry, name: Utf8String) -> FacetDef | #none {
-  match facet_registry_id_by_name(reg, name) { #none -> #none, id -> facet_registry_get_by_id(reg, id) }
-}
+facet_registry_get_by_name(reg: FacetRegistry, name: Utf8String) -> FacetDef
+  | #none = match facet_name_index_get(reg.facets_by_name, name) {
+  #notFound -> #none,
+  idx -> reg.facets[idx] else #outOfBounds -> #none,
+};
 
-/// Looks up a registered `FacetId` by canonical [name].
+/// Looks up a registered `FacetId` by canonical [name] in `O(1)` with zero heap allocations.
 ///
 /// ## Params
 /// - [reg]: facet registry.
@@ -300,9 +316,11 @@ facet_registry_get_by_name(reg: FacetRegistry, name: Utf8String) -> FacetDef | #
 ///
 /// ## Returns
 /// Matching `FacetId` or `#none`.
-facet_registry_id_by_name(reg: FacetRegistry, name: Utf8String) -> FacetId | #none {
-  reg.facets_by_name.get(name) else #notFound -> #none
-}
+facet_registry_id_by_name(reg: FacetRegistry, name: Utf8String) -> FacetId
+  | #none = match facet_name_index_get(reg.facets_by_name, name) {
+  #notFound -> #none,
+  idx -> match reg.facets[idx] { #outOfBounds -> #none, d -> d.id },
+};
 
 /// Looks up a registered `ReductionDef` by content-addressed [id].
 ///
@@ -317,17 +335,19 @@ facet_registry_reduction_by_id(reg: FacetRegistry, id: ReductionId) -> Reduction
   match idx_opt { #none -> #none, idx -> reg.reductions[idx] else #outOfBounds -> #none }
 }
 
-/// Looks up a language-defined fact by [name] (without leading `@`).
+/// Looks up a language-defined fact by [name] (without leading `@`) in `O(1)` with zero heap allocations.
 ///
 /// ## Params
 /// - [reg]: facet registry.
-/// - [name]: fact name (e.g. `"timeout"`, `"export"`).
+/// - [name]: fact name (e.g. `"timeout"`, `"export"`, `"idempotentWrite"`).
 ///
 /// ## Returns
 /// Matching `LangFactDef` or `#none`.
-facet_registry_lookup_lang_fact(reg: FacetRegistry, name: Utf8String) -> LangFactDef | #none {
-  reg.lang_facts.get(name) else #notFound -> #none
-}
+facet_registry_lookup_lang_fact(reg: FacetRegistry, name: Utf8String) -> LangFactDef
+  | #none = match facet_name_index_get(reg.lang_facts_idx, name) {
+  #notFound -> #none,
+  idx -> reg.lang_facts_arr[idx] else #outOfBounds -> #none,
+};
 
 /// Returns all registered reductions in canonical ascending `ReductionId` digest order.
 ///

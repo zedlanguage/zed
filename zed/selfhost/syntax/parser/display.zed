@@ -9,6 +9,8 @@
 //! `syntax.parser.display_items`. Bracket groups are skipped in `O(1)` through the bracket table, so every
 //! token is inspected at most once by its immediately enclosing `{ ... }` (`O(N)` in total).
 
+import intern.interner.{interner_resolve};
+
 import span.types.{Span};
 
 import syntax.token.{Keyword};
@@ -58,9 +60,10 @@ type BodyBraceKind = #block | #display | #bareLambda;
 /// ## Fields
 /// - [j]: Index of the next token to inspect.
 /// - [saw_lambda_arrow]: Whether a top-level lambda `->` was seen.
+/// - [in_remap]: Whether a top-level `as` remap clause was seen outside a `for` head.
 /// - [in_for_head]: Whether the scan is inside a `for` head.
 /// - [head_ctrl_braces]: Number of control-form bodies still open inside the `for` head.
-struct BraceScan { j: int, saw_lambda_arrow: bool, in_for_head: bool, head_ctrl_braces: int }
+struct BraceScan { j: int, saw_lambda_arrow: bool, in_remap: bool, in_for_head: bool, head_ctrl_braces: int }
 
 /// Parses a `{ ... }` expression in ordinary expression or head position.
 ///
@@ -256,6 +259,7 @@ classify_non_record_body_brace(p: Parser, h: ParseHooks) -> BodyBraceKind = if t
     initial .st: BraceScan = BraceScan(
       j: p.pos + 1,
       saw_lambda_arrow: false,
+      in_remap: false,
       in_for_head: false,
       head_ctrl_braces: 0,
     );
@@ -288,6 +292,12 @@ classify_step(p: Parser, h: ParseHooks, st: BraceScan) -> (BraceScan, BodyBraceK
 ) {
   #none -> (st, #block),
   #kw(kw) -> classify_kw(p, h, st, kw),
+  #ident(sym) -> {
+    is_then = match interner_resolve(p.interner, sym) { #none -> false, s -> s == "then" };
+    braces = if st.in_for_head && is_then && st.head_ctrl_braces > 0 then st.head_ctrl_braces
+      - 1 else st.head_ctrl_braces;
+    (st with { head_ctrl_braces = braces, j = st.j + 1 }, #none)
+  },
   #lParen -> classify_group(p, st, false),
   #lBracket -> classify_group(p, st, false),
   #lBrace -> classify_group(p, st, true),
@@ -323,6 +333,8 @@ classify_kw(p: Parser, h: ParseHooks, st: BraceScan, kw: Keyword) -> (BraceScan,
   } else if is_ctrl {
     braces = if st.in_for_head then st.head_ctrl_braces + 1 else st.head_ctrl_braces;
     (st with { head_ctrl_braces = braces, j = next }, #none)
+  } else if kw == #as {
+    (st with { in_remap = if !st.in_for_head then true else st.in_remap, j = next }, #none)
   } else if kw == #else {
     // Resume after the arm's `->`, or right after `else` when no pattern follows.
     f_arrow = h.expr.else_pattern_arrow_end_at;
@@ -364,6 +376,7 @@ classify_group(p: Parser, st: BraceScan, is_brace: bool) -> (BraceScan, BodyBrac
 /// ## Returns
 /// The new scan state, and `#display` when the arrow is a map entry arrow.
 classify_arrow(p: Parser, st: BraceScan) -> (BraceScan, BodyBraceKind | #none) = if !st.in_for_head
+  && !st.in_remap
   && !st.saw_lambda_arrow {
   if !is_body_lambda_head(p, st.j) then (st, #display) else (
     st with { saw_lambda_arrow = true, j = st.j + 1 },
@@ -413,6 +426,7 @@ prev_ends_head_operand(p: Parser, brace_idx: int) -> bool = match kind_at(p, bra
   #atom(_) -> true,
   #wildAtom -> true,
   #underscore -> true,
+  #question -> true,
   #kw(kw) -> kw == #true || kw == #false || kw == #this,
   #rParen -> true,
   #rBracket -> true,

@@ -168,12 +168,12 @@ fixed_spec_eq(a: FixedSpec, b: FixedSpec) -> bool = a.int_bits == b.int_bits
   && a.frac_bits == b.frac_bits
   && a.signed == b.signed;
 
-/// Total bit width $m + n$ of [s].
+/// Total bit width $m + n$ of [s] (saturating at `65535` like Rust `u16::saturating_add`).
 /// ## Params
 /// - [s]: fixed-point specification.
 /// ## Returns
-/// Exact sum `s.int_bits + s.frac_bits`.
-fixed_spec_total_bits(s: FixedSpec) -> int = s.int_bits + s.frac_bits;
+/// Saturating sum `min(s.int_bits + s.frac_bits, 65535)`.
+fixed_spec_total_bits(s: FixedSpec) -> int = min(s.int_bits + s.frac_bits, 65535);
 
 /// Minimal power-of-two hardware integer storage container holding $m + n$ bits.
 /// ## Params
@@ -189,12 +189,15 @@ fixed_spec_storage(s: FixedSpec) -> FixedStorage {
   } else if s.signed { #i128 } else { #u128 }
 }
 
-/// Minimum representable scaled raw integer ($-2^{m+n-1}$ signed, $0$ unsigned).
+/// Minimum representable scaled raw integer ($-2^{m+n-1}$ signed, $0$ unsigned or zero-width).
 /// ## Params
 /// - [s]: fixed-point specification.
 /// ## Returns
 /// Exact minimum scaled raw integer.
-fixed_spec_min_raw(s: FixedSpec) -> int = if s.signed { -pow2(fixed_spec_total_bits(s) - 1) } else { 0 };
+fixed_spec_min_raw(s: FixedSpec) -> int {
+  tb = fixed_spec_total_bits(s);
+  if s.signed { if tb <= 0 then 0 else -pow2(tb - 1) } else { 0 }
+}
 
 /// Maximum representable scaled raw integer ($2^{m+n-1} - 1$ signed, $2^{m+n} - 1$ unsigned).
 /// ## Params
@@ -203,7 +206,7 @@ fixed_spec_min_raw(s: FixedSpec) -> int = if s.signed { -pow2(fixed_spec_total_b
 /// Exact maximum scaled raw integer.
 fixed_spec_max_raw(s: FixedSpec) -> int {
   tb = fixed_spec_total_bits(s);
-  if s.signed { pow2(tb - 1) - 1 } else { pow2(tb) - 1 }
+  if s.signed { if tb <= 0 then 0 else pow2(tb - 1) - 1 } else { pow2(tb) - 1 }
 }
 
 /// Exact quantum ($1\,\text{ULP} = 2^{-\text{frac\_bits}}$) for [s].

@@ -290,6 +290,67 @@ local sweep_expire(
   ExpireState(heap: st.h, active: st.act)
 }
 
+/// Binary-searches strictly ascending [sorted] for exact target [val], returning its index or `-1`.
+///
+/// ## Params
+/// - [sorted]: strictly ascending integer array.
+/// - [val]: value to locate.
+///
+/// ## Returns
+/// Matching index in `0..sorted.len`, or `-1` when absent.
+bsearch_exact_int(sorted: [int], val: int) -> int {
+  loop {
+    initial lo = 0;
+    initial hi = sorted.len;
+    initial .found = -1;
+    while lo < hi && found < 0;
+    mid = lo + (hi - lo) div 2;
+    v = sorted[mid] else #outOfBounds -> 0;
+    if v == val {
+      found' = mid;
+    } else if v < val {
+      lo' = mid + 1;
+    } else {
+      hi' = mid;
+    };
+  }.found
+}
+
+/// Removes every key in [rkeys] from [rem] (used for singleton `m == 0` groups).
+///
+/// ## Params
+/// - [rem]: remaining uncovered element set.
+/// - [rkeys]: exact singleton values to erase.
+///
+/// ## Returns
+/// Updated uncovered map.
+remove_singleton_keys(rem: Map(int, bool), rkeys: [int]) -> Map(int, bool) = loop j {
+  initial .rm = rem;
+  while j < rkeys.len;
+  rm' = rm.remove(rkeys[j] else #outOfBounds -> 0);
+}.rm;
+
+/// Checks whether a single point [x] is covered by any modulus group in [moduli].
+///
+/// ## Params
+/// - [x]: query integer.
+/// - [moduli]: unbounded modulus groups.
+///
+/// ## Returns
+/// `true` iff some `(m, residues)` contains `x mod m`.
+point_covered_by_mods(x: int, moduli: [ModResidues]) -> bool {
+  def_m = ModResidues(modulus: 1, residues: Map());
+  loop {
+    initial i = 0;
+    initial .hit = false;
+    while i < moduli.len && !hit;
+    mr = moduli[i] else #outOfBounds -> def_m;
+    r = rem_positive(x, mr.modulus) else #nonPositiveModulus -> -1;
+    i' = i + 1;
+    hit' = mr.residues.contains(r);
+  }.hit
+}
+
 /// Exact $O((P + B) \log(P + B))$ sorted sweep-line checking whether every integer in [sorted_uncovered] is
 /// covered by bounded [entries] (pre-sorted by `span.lo`).
 ///

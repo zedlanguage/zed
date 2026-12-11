@@ -253,6 +253,7 @@ type BinaryRulePlan = #structPlan([BinaryItemId]) | #unionPlan([UserRuleId]);
 /// - [clause_first]: Per-clause first-sets.
 /// - [clause_nullable]: Per-clause nullability flags.
 /// - [clause_continue]: Per-clause greedy continuation sets.
+/// - [clause_has_rule_ref]: Per-clause flag indicating transitive `#ruleRef` presence (`O(1)` lookup).
 /// - [children]: Flat child clause handle pool.
 /// - [lit_bytes]: Contiguous byte pool for literals and `bytes(...)`.
 /// - [binary_items]: Flat arena of lowered [BinaryItemPlan] nodes.
@@ -268,6 +269,7 @@ struct CompiledUserGrammar {
   clause_first: [CharSet256],
   clause_nullable: [bool],
   clause_continue: [CharSet256],
+  clause_has_rule_ref: [bool],
   children: [UserClauseId],
   lit_bytes: [int],
   binary_items: [BinaryItemPlan],
@@ -361,6 +363,14 @@ ug_rule_name(g: CompiledUserGrammar, rule: UserRuleId) -> Utf8String = match g.r
 /// Resolved UTF-8 string.
 ug_sym_str(g: CompiledUserGrammar, sym: SymId) -> Utf8String = interner_resolve_or_empty(g.interner, sym);
 
+/// Reports whether any child clause handle in `g.children[start..start + len]` has a rule reference.
+local children_have_rule_ref(g: CompiledUserGrammar, start: int, len: int) -> bool = loop i {
+  initial .hit = false;
+  while !hit && i < len;
+  cid = g.children[start + i] else #outOfBounds -> 0;
+  hit' = g.clause_has_rule_ref[cid] else #outOfBounds -> false;
+}.hit;
+
 /// Appends one compiled clause and its parallel metadata arrays to [g].
 ///
 /// Mirrors `CompiledUserGrammar::push_clause`.
@@ -381,12 +391,23 @@ ug_push_clause(
   nullable: bool,
   cont: CharSet256,
 ) -> (CompiledUserGrammar, UserClauseId) {
+  has_ref = match clause {
+    #ruleRef(_) -> true,
+    #choice(ch) -> children_have_rule_ref(g, ch.start, ch.len),
+    #seq(sq) -> children_have_rule_ref(g, sq.start, sq.len),
+    #capture(cp) -> g.clause_has_rule_ref[cp.inner] else #outOfBounds -> false,
+    #optional(inner) -> g.clause_has_rule_ref[inner] else #outOfBounds -> false,
+    #repeat(rp) -> (g.clause_has_rule_ref[rp.inner] else #outOfBounds -> false)
+      || match rp.sep { #none -> false, s -> g.clause_has_rule_ref[s] else #outOfBounds -> false },
+    _ -> false,
+  };
   id = min(g.clauses.len, u32_max());
   g2 = g with {
     clauses = g.clauses.push(clause),
     clause_first = g.clause_first.push(first),
     clause_nullable = g.clause_nullable.push(nullable),
     clause_continue = g.clause_continue.push(cont),
+    clause_has_rule_ref = g.clause_has_rule_ref.push(has_ref),
   };
   (g2, id)
 }

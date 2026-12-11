@@ -28,6 +28,30 @@ import types.int_set_index_math.{
   is_unbounded_impl,
 };
 
+/// Deduplicates [congs] preserving first-seen order in $O(k \log k)$ time.
+///
+/// Mirrors `dedup_congruences` in `crates/zed-types/src/int_set_cong.rs`.
+///
+/// ## Params
+/// - [congs]: Effective congruence classes.
+///
+/// ## Returns
+/// Deduplicated `[Congruence]` array.
+dedup_congruences(congs: [Congruence]) -> [Congruence] = if congs.len <= 1 { congs } else {
+  dc = Congruence(modulus: 1, residue: 0);
+  loop i {
+    initial .seen: Map(int, Map(int, bool)) = Map();
+    initial .out: [Congruence] = [];
+    while i < congs.len;
+    c = congs[i] else #outOfBounds -> dc;
+    rm = seen.get(c.modulus) else #notFound -> Map();
+    if !rm.contains(c.residue) {
+      seen' = seen.set(c.modulus, rm.set(c.residue, true));
+      out' = out.push(c);
+    };
+  }.out
+};
+
 /// Result of an exact integer-domain difference emptiness query.
 /// ## Variants
 /// - [#ok]: exact boolean emptiness result (`true` iff difference is empty).

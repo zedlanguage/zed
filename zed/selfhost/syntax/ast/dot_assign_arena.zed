@@ -7,7 +7,7 @@
 
 import intern.interner.{SymId};
 
-import syntax.ast.{AstArena, arena_stmt};
+import syntax.ast.{AstArena, arena_decl, arena_stmt};
 
 import syntax.ast.decl.{Stmt};
 
@@ -257,7 +257,7 @@ exposed_bind_names(meta: DotBindMeta, targets: [BindTarget]) -> [SymId] = loop i
 
 /// Collects every dot-exposed name bound by a block statement, in source order.
 ///
-/// Mirrors `AstArena::stmt_exposed_names`.
+/// Mirrors `AstArena::stmt_exposed_names` (including unwrapping `Stmt::Decl(Decl::Annotated { .. })`).
 ///
 /// ## Params
 /// - [a]: Arena to read.
@@ -265,9 +265,45 @@ exposed_bind_names(meta: DotBindMeta, targets: [BindTarget]) -> [SymId] = loop i
 ///
 /// ## Returns
 /// The exposed names; empty when the statement or its metadata is missing.
-arena_stmt_exposed_names(a: AstArena, id: StmtId) -> [SymId] = match arena_stmt_dot_meta(a, id) {
+arena_stmt_exposed_names(a: AstArena, id: StmtId) -> [SymId] = match arena_stmt(a, id) {
   #none -> [],
-  meta -> match arena_stmt(a, id) { #none -> [], stmt -> stmt_exposed_names_of(meta, stmt) },
+  #decl(d) -> {
+    cur = loop {
+      initial .c = d;
+      initial done = false;
+      while !done;
+      match arena_decl(a, c) {
+        #annotated(an) -> {
+          c' = an.decl;
+        },
+        _ -> {
+          done' = true;
+        },
+      };
+    }.c;
+    arena_decl_exposed_names(a, cur)
+  },
+  stmt -> match arena_stmt_dot_meta(a, id) { #none -> [], meta -> stmt_exposed_names_of(meta, stmt) },
+};
+
+/// Collects every dot-exposed name bound by declaration [id], in source order.
+///
+/// Mirrors `AstArena::decl_exposed_names`.
+///
+/// ## Params
+/// - [a]: Arena to read.
+/// - [id]: Declaration handle.
+///
+/// ## Returns
+/// The exposed names; empty when the declaration or its metadata is missing.
+local arena_decl_exposed_names(a: AstArena, id: DeclId) -> [SymId] = match arena_decl_dot_meta(a, id) {
+  #none -> [],
+  meta -> match arena_decl(a, id) {
+    #bind(b) -> exposed_bind_names(meta, b.targets),
+    #indexedDef(d) -> if dot_bind_meta_target_exposed(meta, 0) then [d.name] else [],
+    #push(_) -> match meta.ack_target { #none -> [], (name, exposed) -> if exposed then [name] else [] },
+    _ -> [],
+  },
 };
 
 /// Collects the dot-exposed names of one statement node under its metadata.

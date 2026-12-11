@@ -13,7 +13,7 @@
 
 import span.types.{Span, span_new};
 
-import syntax.ast.{arena_expr_span};
+import syntax.ast.{arena_alloc_expr, arena_expr_span};
 
 import syntax.ast.ids.{ExprId};
 
@@ -27,7 +27,7 @@ import syntax.error_payload.{
 
 import syntax.parser.core.{Parser};
 
-import syntax.parser.core_cursor.{at, at_kw, bump, current, prev_span, push_error};
+import syntax.parser.core_cursor.{at, at_kw, bump, current, enter_depth, leave_depth, prev_span, push_error};
 
 import syntax.parser.core_ops.{bp_or};
 
@@ -47,16 +47,23 @@ import syntax.parser.if_expr_block.{build_if_chain, is_ident_word, parse_block_i
 /// ## Returns
 /// The parser and the outermost `If` node.
 parse_if_expr_unified(p: Parser, h: ParseHooks) -> (Parser, ExprId) {
-  (p1, if_tok) = bump(p);
-  err_before = p1.errors.len;
-  parse_head_expr = h.expr.parse_head_expr;
-  (p2, first_cond) = parse_head_expr(p1, h);
-  if is_ident_word(p2, "then") then parse_then_else_chain(
-    p2,
-    h,
-    if_tok.span,
-    first_cond,
-  ) else parse_block_if_chain(p2, h, if_tok.span, first_cond, err_before)
+  (p0, ok) = enter_depth(p);
+  if !ok {
+    (a, id) = arena_alloc_expr(p0.arena, #error, current(p0).span);
+    (p0 with { arena = a }, id)
+  } else {
+    (p1, if_tok) = bump(p0);
+    err_before = p1.errors.len;
+    parse_head_expr = h.expr.parse_head_expr;
+    (p2, first_cond) = parse_head_expr(p1, h);
+    (p3, id) = if is_ident_word(p2, "then") then parse_then_else_chain(
+      p2,
+      h,
+      if_tok.span,
+      first_cond,
+    ) else parse_block_if_chain(p2, h, if_tok.span, first_cond, err_before);
+    (leave_depth(p3), id)
+  }
 }
 
 /// Parses a brace-less `then`/`else` chain after the first condition.

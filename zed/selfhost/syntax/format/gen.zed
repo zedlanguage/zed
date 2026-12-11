@@ -5,7 +5,7 @@
 
 import intern.interner.{SymId};
 
-import syntax.ast.expr_ops.{CallArg, RangeKind, range_kind_as_str};
+import syntax.ast.expr_ops.{CallArg, ParBoolOp, RangeKind, par_bool_op_as_str, range_kind_as_str};
 
 import syntax.ast.gen_keys.{BoundaryItem, IndexKey};
 
@@ -20,9 +20,23 @@ import syntax.ast.ty_pat_refine.{
 
 import syntax.format.fmt_core.{Fmt, fmt_push_expr, fmt_push_expr_call_args, fmt_push_str, fmt_push_sym};
 
-import syntax.format.prec_const.{prec_add, prec_lambda, prec_postfix, prec_reduce};
+import syntax.format.prec_const.{par_bool_prec, prec_add, prec_lambda, prec_postfix, prec_reduce};
 
 import syntax.format.ty_helpers.{is_point_range};
+
+/// Formats a parallel boolean chain `a &&& b` / `a ||| b`.
+///
+/// Mirrors `Fmt::expand_par_bool`.
+fmt_expand_par_bool(f: Fmt, op: ParBoolOp, operands: [ExprId], ind: int) -> Fmt {
+  child_prec = par_bool_prec(op) + 1;
+  sep = " " ++ par_bool_op_as_str(op) ++ " ";
+  loop i {
+    initial .cur = f;
+    while i < operands.len;
+    c1 = if i > 0 then fmt_push_str(cur, sep) else cur;
+    cur' = fmt_push_expr(c1, operands[i] else #outOfBounds -> -1, child_prec, ind, false);
+  }.cur
+}
 
 /// Formats a generation `loop` expression.
 ///

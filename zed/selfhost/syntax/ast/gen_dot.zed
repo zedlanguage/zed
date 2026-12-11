@@ -15,7 +15,7 @@ import intern.sym_set.{SymSet, sym_set_from_list, sym_set_insert, sym_set_is_emp
 
 import syntax.ast.{AstArena, arena_expr, arena_stmt};
 
-import syntax.ast.dot_assign_arena.{arena_stmt_exposed_names, arena_stmt_target_exposed};
+import syntax.ast.dot_assign_arena.{arena_stmt_exposed_names};
 
 import syntax.ast.gen.{GenVarUpdate, LoopSyntaxSummary};
 
@@ -27,6 +27,7 @@ import syntax.ast.gen_dot_state.{
   insert_init_target_names,
   scanner_flush,
   scanner_pop_shadow,
+  scanner_push_shadow,
 };
 
 import syntax.ast.gen_dot_stmt.{scanner_scan_stmt};
@@ -198,10 +199,17 @@ exposed_add_all(acc: ExposedAcc, syms: [SymId]) -> ExposedAcc = loop i {
   cur' = match syms[i] else #outOfBounds -> #none { #none -> cur, sym -> exposed_add(cur, sym) };
 }.cur;
 
+/// Reports whether [syms] contains [target].
+local syms_contain(syms: [SymId], target: SymId) -> bool = loop i {
+  initial .found = false;
+  while !found && i < syms.len;
+  found' = match syms[i] else #outOfBounds -> #none { #none -> false, s -> s.raw == target.raw };
+}.found;
+
 /// Adds the exposed targets of one top-level primed binding update.
 ///
 /// Mirrors the `for upd in &summary.gen_updates` body of `collect_exposed_gen_vars`. Only `#primedBind`
-/// updates that are top level and whose statement is a `#bind` statement count.
+/// updates that are top level and whose statement exposes `upd.sym` count.
 ///
 /// ## Params
 /// - [acc]: Accumulator.
@@ -215,21 +223,10 @@ exposed_add_bind_update(acc: ExposedAcc, arena: AstArena, upd: GenVarUpdate) -> 
   if upd.top_level && is_bind {
     match upd.stmt {
       #none -> acc,
-      stmt_id -> match arena_stmt(arena, stmt_id) {
-        #bind(b) -> loop i {
-          initial .cur = acc;
-          while i < b.targets.len;
-          // A target counts when it names the updated symbol and is written with a leading dot.
-          cur' = match b.targets[i] else #outOfBounds -> #wild {
-            #wild -> cur,
-            #name(sym) -> if sym.raw == upd.sym.raw && arena_stmt_target_exposed(arena, stmt_id, i) {
-              base = match upd.base_sym { #none -> sym, bs -> bs };
-              exposed_add(cur, base)
-            } else { cur },
-          };
-        }.cur,
-        _other -> acc,
-      },
+      stmt_id -> if syms_contain(arena_stmt_exposed_names(arena, stmt_id), upd.sym) {
+        base = match upd.base_sym { #none -> upd.sym, bs -> bs };
+        exposed_add(acc, base)
+      } else { acc },
     }
   } else { acc }
 }
@@ -265,6 +262,7 @@ scanner_run(s0: NestedLoopScanner) -> NestedLoopScanner = loop {
 /// ## Returns
 /// The updated scanner.
 scanner_step(s: NestedLoopScanner, item: ScanItem) -> NestedLoopScanner = match item {
+  #pushShadow(names) -> scanner_push_shadow(s, names),
   #popShadow -> scanner_pop_shadow(s),
   #stmt(st) -> {
     (id, nested) = st;

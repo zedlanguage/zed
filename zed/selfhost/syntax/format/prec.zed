@@ -11,6 +11,8 @@ import syntax.ast.expr_ops.{BinOp};
 
 import syntax.ast.ids.{ExprId};
 
+import syntax.ast.remap.{remap_child_exprs_rev};
+
 import syntax.format.prec_const.{
   bin_prec,
   bin_prec_bounds,
@@ -147,6 +149,9 @@ starts_with_block_of(arena: AstArena, id: ExprId) -> bool {
       #without(w) -> {
         cur' = w.base;
       },
+      #remap(r) -> {
+        cur' = r.source;
+      },
       #parBool(pb) -> if pb.operands.len > 0 {
         cur' = pb.operands[0] else #outOfBounds -> -1;
       } else {
@@ -196,6 +201,7 @@ local head_unsafe_step(arena: AstArena, stack: [ExprId], id: ExprId) -> ([ExprId
   #with(w) -> (stack.push(w.base), false),
   #withFacet(w) -> (stack.push(w.base), false),
   #without(w) -> (stack.push(w.base), false),
+  #remap(r) -> (stack.concat(remap_child_exprs_rev(r)), false),
   #range(rg) -> match rg.end {
     #none -> (stack.push(rg.start), false),
     hi -> (stack.push(rg.start).push(hi), false),
@@ -267,6 +273,7 @@ expr_prec_of(arena: AstArena, id: ExprId) -> int = match arena_expr(arena, id) {
   #with(_) -> prec_reduce(),
   #withFacet(_) -> prec_reduce(),
   #without(_) -> prec_reduce(),
+  #remap(_) -> prec_reduce(),
   #range(_) -> prec_range(),
   #infixCall(_) -> prec_infix(),
   #unary(_) -> prec_prefix(),

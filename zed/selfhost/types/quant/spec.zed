@@ -126,7 +126,7 @@ quant_rounding_display(r: QuantRounding) -> Utf8String = match r {
   },
 };
 
-/// Validates OCP MX v1.0 constraints (`block: 32`, `type: #e8m0`, MX-compatible element).
+/// Validates OCP MX v1.0 constraints (`block: 32`, `scaleType: #e8m0`, MX-compatible element).
 /// ## Params
 /// - [elem]: element carrier.
 /// - [block_size]: declared block size.
@@ -137,7 +137,7 @@ local validate_mx(elem: QuantElem, block_size: int, scale_type: ScaleCarrier) ->
   if block_size != 32 {
     #err(#invalidMxSpec("OCP MX v1.0 requires `block: 32`, got " ++ int_to_str(block_size)))
   } else if !scale_carrier_eq(scale_type, #e8m0) {
-    #err(#invalidMxSpec("OCP MX v1.0 requires `type: #e8m0`, got " ++ scale_carrier_as_str(scale_type)))
+    #err(#invalidMxSpec("OCP MX v1.0 requires `scaleType: #e8m0`, got " ++ scale_carrier_as_str(scale_type)))
   } else if !quant_elem_is_ocp_mx_elem(elem) {
     #err(#invalidMxSpec("element `" ++ quant_elem_display(elem) ++ "` is not an OCP MX v1.0 format"))
   } else { #ok }
@@ -162,7 +162,7 @@ local validate_nvfp4(
   } else if block_size != 16 {
     #err(#invalidNvFp4Spec("NVFP4 requires `block: 16`, got " ++ int_to_str(block_size)))
   } else if !scale_carrier_eq(scale_type, #fp8E4M3) {
-    #err(#invalidNvFp4Spec("NVFP4 requires `type: #fp8_e4m3`, got " ++ scale_carrier_as_str(scale_type)))
+    #err(#invalidNvFp4Spec("NVFP4 requires `scaleType: #fp8_e4m3`, got " ++ scale_carrier_as_str(scale_type)))
   } else if !scale_carrier_eq(outer_type, #f32) {
     #err(#invalidNvFp4Spec("NVFP4 requires `outer: f32`, got " ++ scale_carrier_as_str(outer_type)))
   } else { #ok }

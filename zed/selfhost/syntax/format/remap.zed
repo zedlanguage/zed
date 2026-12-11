@@ -1,0 +1,163 @@
+//! Formatting helpers for calculus-register `Expr::Remap` (`as`/`into`) in both minimal-parentheses [Fmt] and
+//! canonical [CanonFmt] formatters (`zed/selfhost/syntax/format/remap.zed`).
+//!
+//! Mirrors: crates/zed-syntax/src/format/remap.rs
+
+import syntax.ast.remap.{RemapBinder, RemapClause};
+
+import syntax.format.canon_core.{CanonFmt, canon_push_expr, canon_push_sym, canon_push_text};
+
+import syntax.format.fmt_core.{Fmt, fmt_push_expr, fmt_push_str, fmt_push_sym};
+
+import syntax.format.prec_const.{prec_postfix, prec_reduce};
+
+/// Formats one [RemapBinder] onto [f] (symbol name or `_`).
+local fmt_push_remap_binder(f: Fmt, b: RemapBinder) -> Fmt = match b.name {
+  #none -> fmt_push_str(f, "_"),
+  sym -> fmt_push_sym(f, sym),
+};
+
+/// Formats a calculus-register `#remap` expression onto minimal-parentheses [Fmt].
+///
+/// Mirrors `Fmt::expand_remap`.
+///
+/// ## Params
+/// - [f]: Minimal-parentheses formatter state.
+/// - [r]: Remap clause payload.
+/// - [ind]: Current indentation level.
+///
+/// ## Returns
+/// Updated [Fmt].
+fmt_expand_remap(f: Fmt, r: RemapClause, ind: int) -> Fmt {
+  f0 = fmt_push_str(fmt_push_expr(f, r.source, prec_reduce(), ind, false), " as ");
+  f1 = if r.input_tupled {
+    fa = loop i {
+      initial .cur = fmt_push_str(f0, "(");
+      while i < r.key_binders.len;
+      c1 = if i > 0 then fmt_push_str(cur, ", ") else cur;
+      cur' = match r.key_binders[i] else #outOfBounds -> #none {
+        #none -> c1,
+        b -> fmt_push_remap_binder(c1, b),
+      };
+    }.cur;
+    fmt_push_str(fa, ") -> ")
+  } else {
+    loop i {
+      initial .cur = f0;
+      while i < r.key_binders.len;
+      cur' = match r.key_binders[i] else #outOfBounds -> #none {
+        #none -> cur,
+        b -> fmt_push_str(fmt_push_remap_binder(cur, b), " -> "),
+      };
+    }.cur
+  };
+  f2 = fmt_push_str(fmt_push_remap_binder(f1, r.val_binder), " into ");
+  f3 = if r.output_tupled {
+    fa = loop i {
+      initial .cur = fmt_push_str(f2, "(");
+      while i < r.out_keys.len;
+      c1 = if i > 0 then fmt_push_str(cur, ", ") else cur;
+      cur' = match r.out_keys[i] else #outOfBounds -> #none {
+        #none -> c1,
+        lv -> {
+          c2 = match lv.label { #none -> c1, lbl -> fmt_push_str(fmt_push_sym(c1, lbl), ": ") };
+          fmt_push_expr(c2, lv.expr, prec_reduce() + 1, ind, false)
+        },
+      };
+    }.cur;
+    fmt_push_str(fa, ") -> ")
+  } else {
+    loop i {
+      initial .cur = f2;
+      while i < r.out_keys.len;
+      cur' = match r.out_keys[i] else #outOfBounds -> #none {
+        #none -> cur,
+        lv -> {
+          c1 = match lv.label { #none -> cur, lbl -> fmt_push_str(fmt_push_sym(cur, lbl), ": ") };
+          fmt_push_str(fmt_push_expr(c1, lv.expr, prec_reduce() + 1, ind, false), " -> ")
+        },
+      };
+    }.cur
+  };
+  f4 = match r.val_label { #none -> f3, lbl -> fmt_push_str(fmt_push_sym(f3, lbl), ": ") };
+  f5 = fmt_push_expr(f4, r.out_val, prec_reduce() + 1, ind, false);
+  match r.reducer {
+    #none -> f5,
+    red -> fmt_push_expr(fmt_push_str(f5, " >< "), red, prec_postfix(), ind, false),
+  }
+}
+
+/// Formats one [RemapBinder] onto [c] (symbol name or `_`).
+local canon_push_remap_binder(c: CanonFmt, b: RemapBinder) -> CanonFmt = match b.name {
+  #none -> canon_push_text(c, "_"),
+  sym -> canon_push_sym(c, sym),
+};
+
+/// Formats a calculus-register `#remap` expression onto canonical [CanonFmt].
+///
+/// Mirrors `CanonFmt::expand_remap`.
+///
+/// ## Params
+/// - [c]: Canonical formatter state.
+/// - [r]: Remap clause payload.
+///
+/// ## Returns
+/// Updated [CanonFmt].
+canon_expand_remap(c: CanonFmt, r: RemapClause) -> CanonFmt {
+  c0 = canon_push_text(canon_push_expr(c, r.source, prec_reduce(), false), " as ");
+  c1 = if r.input_tupled {
+    ca = loop i {
+      initial .cur = canon_push_text(c0, "(");
+      while i < r.key_binders.len;
+      k1 = if i > 0 then canon_push_text(cur, ", ") else cur;
+      cur' = match r.key_binders[i] else #outOfBounds -> #none {
+        #none -> k1,
+        b -> canon_push_remap_binder(k1, b),
+      };
+    }.cur;
+    canon_push_text(ca, ") -> ")
+  } else {
+    loop i {
+      initial .cur = c0;
+      while i < r.key_binders.len;
+      cur' = match r.key_binders[i] else #outOfBounds -> #none {
+        #none -> cur,
+        b -> canon_push_text(canon_push_remap_binder(cur, b), " -> "),
+      };
+    }.cur
+  };
+  c2 = canon_push_text(canon_push_remap_binder(c1, r.val_binder), " into ");
+  c3 = if r.output_tupled {
+    ca = loop i {
+      initial .cur = canon_push_text(c2, "(");
+      while i < r.out_keys.len;
+      k1 = if i > 0 then canon_push_text(cur, ", ") else cur;
+      cur' = match r.out_keys[i] else #outOfBounds -> #none {
+        #none -> k1,
+        lv -> {
+          k2 = match lv.label { #none -> k1, lbl -> canon_push_text(canon_push_sym(k1, lbl), ": ") };
+          canon_push_expr(k2, lv.expr, prec_reduce() + 1, false)
+        },
+      };
+    }.cur;
+    canon_push_text(ca, ") -> ")
+  } else {
+    loop i {
+      initial .cur = c2;
+      while i < r.out_keys.len;
+      cur' = match r.out_keys[i] else #outOfBounds -> #none {
+        #none -> cur,
+        lv -> {
+          k1 = match lv.label { #none -> cur, lbl -> canon_push_text(canon_push_sym(cur, lbl), ": ") };
+          canon_push_text(canon_push_expr(k1, lv.expr, prec_reduce() + 1, false), " -> ")
+        },
+      };
+    }.cur
+  };
+  c4 = match r.val_label { #none -> c3, lbl -> canon_push_text(canon_push_sym(c3, lbl), ": ") };
+  c5 = canon_push_expr(c4, r.out_val, prec_reduce() + 1, false);
+  match r.reducer {
+    #none -> c5,
+    red -> canon_push_expr(canon_push_text(c5, " >< "), red, prec_postfix(), false),
+  }
+}

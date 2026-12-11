@@ -55,6 +55,8 @@ import syntax.format.prec.{ends_with_open_if_of, expr_prec_of, needs_brace_body_
 
 import syntax.format.prec_const.{prec_else, prec_lambda, prec_or, prec_reduce};
 
+import syntax.format.remap.{canon_expand_remap};
+
 /// Formats a delimited comma-separated list of expression items (tuples, arrays, sets).
 local canon_expand_expr_list(
   c: CanonFmt,
@@ -382,6 +384,7 @@ canon_expand_expr_compound(c: CanonFmt, id: ExprId, expr: Expr, force_multiline_
       canon_push_expr(c2, lp.body, prec_lambda(), false)
     },
     #annotated(an) -> canon_expand_annotated_expr(c, id, an.annots, an.expr),
+    #remap(r) -> canon_expand_remap(c, r),
     #opFunc(op) -> canon_push_text(c, "(" ++ bin_op_as_str(op) ++ ")"),
     #error -> canon_push_text(c, "/* error */"),
     _ -> c,

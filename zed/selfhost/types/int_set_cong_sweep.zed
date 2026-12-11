@@ -22,7 +22,7 @@ import types.error.{TypeRefusal};
 
 import types.int_set.{IntSpan};
 
-import types.int_set_cong_seg.{IntDiffRes, uniform_segment_covered};
+import types.int_set_cong_seg.{IntDiffRes, dedup_congruences, uniform_segment_covered};
 
 import types.int_set_cover_sweep.{SpanCongEntry};
 
@@ -159,7 +159,7 @@ sweep_ctx_eval_segment(
     akeys = sort_ints(active.keys());
     def_e = SpanCongEntry(span: IntSpan(lo: #negInf, hi: #negInf), cong: ctx.cong);
     // Effective congruences on this segment: the full-span ones plus every active partial one.
-    effs = loop {
+    effs_raw = loop {
       initial i = 0;
       initial .acc = ctx.full_effs;
       while i < akeys.len;
@@ -167,6 +167,7 @@ sweep_ctx_eval_segment(
       i' = i + 1;
       acc' = acc.push((ctx.partial[pidx] else #outOfBounds -> def_e).cong);
     }.acc;
+    effs = dedup_congruences(effs_raw);
     match iv_as_singleton(red.interval) {
       #none -> match uniform_segment_covered(red.interval, red.congruence, effs, ctx.neg_finite) {
         #ok(cov) -> EvalSegOut(keep_going: cov, first_err:),

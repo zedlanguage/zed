@@ -1,0 +1,222 @@
+//! Parser for calculus-register `as`/`into` collection remapping
+//! (`m as k1 -> k2 -> v into e1 -> e2 -> v' [>< op]` and parenthesized
+//! `m as (k1 -> k2 -> v) into (e1 -> e2 -> v')`, `R3-02a`).
+//!
+//! Mirrors: crates/zed-syntax/src/parser/remap.rs
+
+import span.types.{Span};
+
+import syntax.ast.ids.{ExprId};
+
+import syntax.ast.remap.{RemapBinder, RemapClause};
+
+import syntax.parser.core.{Parser};
+
+import syntax.parser.core_cursor.{
+  at,
+  at_eof,
+  bump,
+  current,
+  eat,
+  eat_kw,
+  enter_depth,
+  error_unexpected,
+  expect,
+  expect_close,
+  leave_depth,
+  prev_span,
+};
+
+import syntax.parser.hooks.{ParseHooks};
+
+import syntax.parser.remap_out.{paren_contains_top_arrow, parse_remap_out_clause, remap_alloc_expr};
+
+import syntax.token.{Keyword};
+
+/// Parses `as <in_pattern> into <out_pattern>` at `bp_reduce()` precedence.
+///
+/// Mirrors `Parser::parse_remap_tail`.
+///
+/// ## Params
+/// - [p]: Parser state at `as`.
+/// - [h]: Hook record.
+/// - [start]: Span of the source expression start.
+/// - [source]: Source collection expression handle.
+/// - [in_head]: Whether inside an `if`/`match`/`for` head.
+///
+/// ## Returns
+/// Updated parser and `#remap` (or `#error`) expression handle.
+parse_remap_tail(p: Parser, h: ParseHooks, start: Span, source: ExprId, in_head: bool) -> (Parser, ExprId) {
+  (p0, ok) = enter_depth(p);
+  if !ok {
+    err_span = current(p0).span;
+    (p1, _) = bump(p0);
+    remap_alloc_expr(p1, #error, err_span)
+  } else {
+    (p1, _) = bump(p0);
+    (p2, in_res) = parse_remap_in_clause(p1);
+    match in_res {
+      #none -> remap_alloc_expr(leave_depth(p2), #error, start.merge(prev_span(p2))),
+      (key_binders, input_tupled, val_binder) -> {
+        (p3, into_sp) = expect_kw(p2, #into, "`into` after `as` remap pattern");
+        match into_sp {
+          #none -> remap_alloc_expr(leave_depth(p3), #error, start.merge(prev_span(p3))),
+          _ -> {
+            (p4, out_res) = parse_remap_out_clause(p3, h, in_head);
+            p5 = leave_depth(p4);
+            match out_res {
+              #none -> remap_alloc_expr(p5, #error, start.merge(prev_span(p5))),
+              out -> {
+                span = start.merge(prev_span(p5));
+                clause = RemapClause(
+                  source:,
+                  key_binders:,
+                  input_tupled:,
+                  val_binder:,
+                  out_keys: out.keys,
+                  output_tupled: out.tupled,
+                  val_label: out.val_label,
+                  out_val: out.val,
+                  reducer: out.reducer,
+                );
+                (p6, remap_id) = remap_alloc_expr(p5, #remap(clause), span);
+                if out.into_paren {
+                  f_suffix = h.expr.parse_postfix_suffixes;
+                  f_suffix(p6, h, start, remap_id)
+                } else { (p6, remap_id) }
+              },
+            }
+          },
+        }
+      },
+    }
+  }
+}
+
+/// Parses optional outer `(...)` wrapping around the `as` input pattern.
+///
+/// Mirrors `Parser::parse_remap_in_clause`.
+local parse_remap_in_clause(p: Parser) -> (
+  Parser,
+  ([RemapBinder], bool, RemapBinder) | #none,
+) = if paren_contains_top_arrow(p, p.pos) {
+  (p1, open_tok) = bump(p);
+  (p2, res) = parse_remap_in_pattern(p1);
+  (p3, _close) = expect_close(p2, "(", open_tok.span, #rParen);
+  match res { #none -> (p3, #none), v -> (p3, v) }
+} else { parse_remap_in_pattern(p) };
+
+/// Parses a tupled input binder list `(k1, k2, ...) -> v`.
+local parse_remap_in_tupled(p: Parser) -> (Parser, ([RemapBinder], bool, RemapBinder) | #none) {
+  (p1, open_tok) = bump(p);
+  r = loop {
+    initial .q = p1;
+    initial .binders: [RemapBinder] = [];
+    initial .ok = true;
+    initial .go = true;
+    while go && ok && !at(q, #rParen) && !at_eof(q);
+    step = parse_remap_binder(q);
+    (q1, b_opt) = step;
+    match b_opt {
+      #none -> {
+        q' = q1;
+        ok' = false;
+      },
+      b -> {
+        cstep = eat(q1, #comma);
+        (q2, comma) = cstep;
+        q' = q2;
+        binders' = binders.push(b);
+        go' = match comma { #none -> false, _ -> true };
+      },
+    };
+  };
+  if !r.ok { (r.q, #none) } else {
+    (p2, _close) = expect_close(r.q, "(", open_tok.span, #rParen);
+    if r.binders.len < 2 {
+      (error_unexpected(p2, "at least two key binders inside tuple `(...)`", current(p2)), #none)
+    } else {
+      (p3, arr) = expect(p2, #arrow);
+      match arr {
+        #none -> (p3, #none),
+        _ -> {
+          (p4, vb_opt) = parse_remap_binder(p3);
+          match vb_opt { #none -> (p4, #none), vb -> (p4, (r.binders, true, vb)) }
+        },
+      }
+    }
+  }
+}
+
+/// Parses `k1 -> k2 -> v` or `(k1, k2) -> v` input binders.
+///
+/// Mirrors `Parser::parse_remap_in_pattern`.
+local parse_remap_in_pattern(p: Parser) -> (Parser, ([RemapBinder], bool, RemapBinder) | #none) = if at(
+  p,
+  #lParen,
+) { parse_remap_in_tupled(p) } else {
+  (p1, first_opt) = parse_remap_binder(p);
+  match first_opt {
+    #none -> (p1, #none),
+    first -> {
+      r = loop {
+        initial .q = p1;
+        initial .binders: [RemapBinder] = [first];
+        initial .ok = true;
+        initial .go = true;
+        while go && ok;
+        astep = eat(q, #arrow);
+        (q1, arr) = astep;
+        match arr {
+          #none -> {
+            q' = q1;
+            go' = false;
+          },
+          _ -> {
+            bstep = parse_remap_binder(q1);
+            (q2, b_opt) = bstep;
+            match b_opt {
+              #none -> {
+                q' = q2;
+                ok' = false;
+              },
+              b -> {
+                q' = q2;
+                binders' = binders.push(b);
+              },
+            };
+          },
+        };
+      };
+      if !r.ok { (r.q, #none) } else if r.binders.len < 2 {
+        (error_unexpected(r.q, "`->` and value binder in `as` pattern", current(r.q)), #none)
+      } else { match r.binders.pop() { #empty -> (r.q, #none), (keys, vb) -> (r.q, (keys, false, vb)) } }
+    },
+  }
+};
+
+/// Parses a single identifier or `_` remap binder.
+///
+/// Mirrors `Parser::parse_remap_binder`.
+local parse_remap_binder(p: Parser) -> (Parser, RemapBinder | #none) {
+  tok = current(p);
+  match tok.kind {
+    #ident(sym) -> {
+      (p1, _) = bump(p);
+      (p1, RemapBinder(name: sym, span: tok.span))
+    },
+    #underscore -> {
+      (p1, _) = bump(p);
+      (p1, RemapBinder(name: #none, span: tok.span))
+    },
+    _ -> (error_unexpected(p, "identifier or `_` binder in `as` pattern", tok), #none),
+  }
+}
+
+/// Consumes expected keyword [kw], recording [expected] on mismatch.
+///
+/// Mirrors `Parser::expect_kw`.
+local expect_kw(p: Parser, kw: Keyword, expected: Utf8String) -> (Parser, Span | #none) {
+  (p1, tok) = eat_kw(p, kw);
+  match tok { #none -> (error_unexpected(p1, expected, current(p1)), #none), t -> (p1, t.span) }
+}

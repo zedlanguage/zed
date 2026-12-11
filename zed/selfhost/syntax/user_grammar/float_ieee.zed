@@ -283,6 +283,101 @@ parse_dec_f64_bits(bs: Bytes, start: int, end: int) -> int | #none = if start >=
   }
 };
 
+/// Packs IEEE-754 `f32` sign, biased exponent, and 23-bit fraction.
+///
+/// ## Params
+/// - [neg]: Sign flag.
+/// - [biased_exp]: 8-bit biased exponent.
+/// - [frac]: 23-bit fraction.
+///
+/// ## Returns
+/// Packed 32-bit unsigned IEEE-754 word.
+local pack_f32(neg: bool, biased_exp: int, frac: int) -> int {
+  sign = if neg then shl(1, 31) else 0;
+  bitOr(bitOr(sign, shl(biased_exp, 23)), bitAnd(frac, 0x007F_FFFF))
+}
+
+/// Converts exact non-negative rational `abs_num / abs_den` to IEEE-754 `f32` bits (single-rounded
+/// ties-to-even).
+///
+/// Mirrors `str::parse::<f32>()` directly without double rounding through `f64`.
+local rat_to_f32_bits(neg: bool, abs_num: int, abs_den: int) -> int {
+  e0 = int_bit_len(abs_num) - int_bit_len(abs_den);
+  neg_e0 = 0 - e0;
+  less = if e0 >= 0 { abs_num < shl(abs_den, e0) } else if neg_e0 >= 0 {
+    shl(abs_num, neg_e0) < abs_den
+  } else { false };
+  exp = if less then e0 - 1 else e0;
+  if exp > 127 { pack_f32(neg, 0xFF, 0) } else if exp < -150 { pack_f32(neg, 0, 0) } else {
+    is_sub = exp < -126;
+    shift = if is_sub then 149 else 23 - exp;
+    neg_sh = 0 - shift;
+    (snum, sden) = if shift >= 0 { (shl(abs_num, shift), abs_den) } else if neg_sh >= 0 {
+      (abs_num, shl(abs_den, neg_sh))
+    } else { (abs_num, abs_den) };
+    q = snum div sden else #divByZero -> 0;
+    r = snum mod sden else #divByZero -> 0;
+    r2 = shl(r, 1);
+    round_up = r2 > sden || r2 == sden && bitAnd(q, 1) == 1;
+    m = if round_up then q + 1 else q;
+    if is_sub { if m == 0x0080_0000 then pack_f32(neg, 1, 0) else pack_f32(neg, 0, m) } else if m
+      == 0x0100_0000 { if exp + 1 > 127 then pack_f32(neg, 0xFF, 0) else pack_f32(neg, exp + 128, 0) } else {
+      pack_f32(neg, exp + 127, m)
+    }
+  }
+}
+
+/// Parses decimal float parts into exact single-rounded IEEE-754 `f32` bits.
+local decimal_parts_to_f32_bits(neg: bool, digits: int, exp10: int) -> int = if digits == 0 {
+  pack_f32(neg, 0, 0)
+} else if exp10 > 50 { pack_f32(neg, 0xFF, 0) } else if exp10 < -60 { pack_f32(neg, 0, 0) } else if exp10
+  >= 0 { rat_to_f32_bits(neg, digits * pow10(exp10), 1) } else {
+  rat_to_f32_bits(neg, digits, pow10(0 - exp10))
+};
+
+/// Parses a scanned decimal float lexeme (`[-]digits[.digits][e|E[+|-]digits]`) directly into `f32` bits
+/// without double rounding through `f64`.
+///
+/// Mirrors `str::parse::<f32>()` for lexemes accepted by `scan_float_f32`.
+///
+/// ## Params
+/// - [bs]: Input UTF-8 bytes.
+/// - [start]: Start byte offset.
+/// - [end]: Exclusive end byte offset.
+///
+/// ## Returns
+/// Exact 32-bit IEEE-754 `f32` bit pattern, or `#none` when malformed.
+parse_dec_f32_bits(bs: Bytes, start: int, end: int) -> int | #none = if start >= end { #none } else {
+  neg = (bs[start] else #outOfBounds -> 0) == 45;
+  p0 = if neg then start + 1 else start;
+  st = loop {
+    initial i = p0;
+    initial .sig = 0;
+    initial .frac_len = 0;
+    initial .in_frac = false;
+    initial .digits = 0;
+    while i < end;
+    b = bs[i] else #outOfBounds -> 0;
+    if b == 46 {
+      in_frac' = true;
+      i' = i + 1;
+    } else if b == 101 || b == 69 {
+      break;
+    } else if b >= 48 && b <= 57 {
+      sig' = sig * 10 + (b - 48);
+      digits' = digits + 1;
+      frac_len' = if in_frac then frac_len + 1 else frac_len;
+      i' = i + 1;
+    } else {
+      break;
+    };
+  };
+  if st.digits == 0 { #none } else {
+    exp_part = parse_dec_exp(bs, p0, end);
+    decimal_parts_to_f32_bits(neg, st.sig, exp_part - st.frac_len)
+  }
+};
+
 /// Parses an optional `e`/`E` signed decimal exponent inside `bs[start..end]`.
 ///
 /// ## Params

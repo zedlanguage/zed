@@ -107,6 +107,7 @@ four_way_ug_print_checksum() -> int {
     clause_first: [ca, ca, ca, ca, ca, ca],
     clause_nullable: [false, false, false, false, false, false],
     clause_continue: [ca, ca, ca, ca, ca, ca],
+    clause_has_rule_ref: [false, false, true, true, true, true],
     children: [3, 4],
     lit_bytes: [],
     binary_items: [],

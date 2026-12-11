@@ -192,7 +192,18 @@ facet_arg_eq(a: FacetArg, b: FacetArg) -> bool {
   facet_arg_cmp(a, b) == 0
 }
 
-/// Formats a [FacetArg] identically to Rust `Display for FacetArg`.
+/// Explicit worklist step for strictly iterative [facet_arg_display].
+///
+/// Mirrors `Step<'a>` in `crates/zed-types/src/facet.rs::Display for FacetArg`.
+///
+/// ## Variants
+/// - [#arg]: Format one [FacetArg] value.
+/// - [#str]: Emit a literal separator or delimiter string.
+/// - [#key]: Emit a named-field key prefix `"<key>: "`.
+local type ArgDisplayStep = #arg(FacetArg) | #str(Utf8String) | #key(Utf8String);
+
+/// Formats a [FacetArg] identically to Rust `Display for FacetArg` strictly iteratively with zero native
+/// recursion.
 ///
 /// ## Params
 /// - [a]: facet argument value.
@@ -200,39 +211,79 @@ facet_arg_eq(a: FacetArg, b: FacetArg) -> bool {
 /// ## Returns
 /// Canonical surface display string (e.g., `"()"`, `"#clean"`, `"\"m/s\""`, `"[1, 2]"`).
 facet_arg_display(a: FacetArg) -> Utf8String {
-  match a {
-    #unit -> "()",
-    #bool(b) -> bool_to_str(b),
-    #int(n) -> int_to_str(n),
-    #atom(s) -> "#" ++ s,
-    #str(s) -> "\"" ++ s ++ "\"",
-    #latticeElem(e) -> "e" ++ int_to_str(e),
-    #list(xs) -> {
-      // Display each list element recursively, in order.
-      parts = loop {
-        initial i = 0;
-        initial .out: [Utf8String] = [];
-        while i < xs.len;
-        el = xs[i] else #outOfBounds -> #unit;
-        i' = i + 1;
-        out' = out.push(facet_arg_display(el));
-      }.out;
-      "[" ++ join_strs(parts, ", ") ++ "]"
-    },
-    #named(fs) -> {
-      def_f = FacetNamedField(key: "", val: #unit);
-      // Display each field as `key: value`, in order.
-      parts = loop {
-        initial i = 0;
-        initial .out: [Utf8String] = [];
-        while i < fs.len;
-        f = fs[i] else #outOfBounds -> def_f;
-        i' = i + 1;
-        out' = out.push(f.key ++ ": " ++ facet_arg_display(f.val));
-      }.out;
-      "(" ++ join_strs(parts, ", ") ++ ")"
-    },
-  }
+  es: [ArgDisplayStep] = [];
+  def_f = FacetNamedField(key: "", val: #unit);
+  parts = loop {
+    initial stack: [ArgDisplayStep] = [#arg(a)];
+    initial .out: [Utf8String] = [];
+    while stack.len > 0;
+    (rest, step) = stack.pop() else #empty -> (es, #str(""));
+    match step {
+      #str(s) -> {
+        stack' = rest;
+        out' = out.push(s);
+      },
+      #key(k) -> {
+        stack' = rest;
+        out' = out.push(k ++ ": ");
+      },
+      #arg(arg) -> match arg {
+        #unit -> {
+          stack' = rest;
+          out' = out.push("()");
+        },
+        #bool(b) -> {
+          stack' = rest;
+          out' = out.push(bool_to_str(b));
+        },
+        #int(n) -> {
+          stack' = rest;
+          out' = out.push(int_to_str(n));
+        },
+        #atom(s) -> {
+          stack' = rest;
+          out' = out.push("#" ++ s);
+        },
+        #str(s) -> {
+          stack' = rest;
+          out' = out.push("\"" ++ s ++ "\"");
+        },
+        #latticeElem(e) -> {
+          stack' = rest;
+          out' = out.push("e" ++ int_to_str(e));
+        },
+        #list(xs) -> {
+          out' = out.push("[");
+          s0 = rest.push(#str("]"));
+          stack' = loop {
+            initial i = xs.len;
+            initial .st = s0;
+            while i > 0;
+            idx = i - 1;
+            el = xs[idx] else #outOfBounds -> #unit;
+            s1 = st.push(#arg(el));
+            st' = if idx > 0 then s1.push(#str(", ")) else s1;
+            i' = idx;
+          }.st;
+        },
+        #named(fs) -> {
+          out' = out.push("(");
+          s0 = rest.push(#str(")"));
+          stack' = loop {
+            initial i = fs.len;
+            initial .st = s0;
+            while i > 0;
+            idx = i - 1;
+            f = fs[idx] else #outOfBounds -> def_f;
+            s1 = st.push(#arg(f.val)).push(#key(f.key));
+            st' = if idx > 0 then s1.push(#str(", ")) else s1;
+            i' = idx;
+          }.st;
+        },
+      },
+    };
+  }.out;
+  join_strs(parts, "")
 }
 
 /// Pops the top element off a non-empty `[FacetArg]` traversal stack.

@@ -40,8 +40,9 @@ import syntax.ast.ids.{ExprId, StmtId};
 /// ## Variants
 /// - [#expr]: Scan an expression; the flag is true inside a nested `loop` body.
 /// - [#stmt]: Scan a statement; the flag is true inside a nested `loop` body.
-/// - [#popShadow]: Leave a nested `loop` body and drop its shadow entry.
-type ScanItem = #expr((ExprId, bool)) | #stmt((StmtId, bool)) | #popShadow;
+/// - [#pushShadow]: Enter a `for` scope whose binders shadow outer loop variables.
+/// - [#popShadow]: Leave a nested `loop` or `for` body and drop its shadow entry.
+type ScanItem = #expr((ExprId, bool)) | #stmt((StmtId, bool)) | #pushShadow([SymId]) | #popShadow;
 
 /// State of one nested-loop scan.
 ///

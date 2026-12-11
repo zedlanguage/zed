@@ -80,6 +80,7 @@ ctx_step_expr(c: EqCtx, w: [EqTask], e1: ExprId, e2: ExprId) -> EqStep {
     (#bool(x), #bool(y)) -> (w, x == y),
     (#opFunc(x), #opFunc(y)) -> (w, x == y),
     (#this, #this) -> (w, true),
+    (#hole, #hole) -> (w, true),
     (#stringInterp(x), #stringInterp(y)) -> ctx_push_string_parts(c, w, x.parts, y.parts),
     (x, y) -> ctx_step_expr_ops(c, w, e1, e2, x, y),
   };

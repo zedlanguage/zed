@@ -115,6 +115,7 @@ local ctx_step_ty_node(c: EqCtx, w: [EqTask], t1: TypeId, t2: TypeId) -> ([EqTas
   ) else (w, false),
   (#anyAtom, #anyAtom) -> (w, true),
   (#infer, #infer) -> (w, true),
+  (#hole, #hole) -> (w, true),
   // Numeric literals compare the sign, then the interned text.
   (#litInt(x), #litInt(y)) -> (w, x.neg == y.neg && ctx_sym_eq(c, x.text, y.text)),
   (#litRat(x), #litRat(y)) -> (w, x.neg == y.neg && ctx_sym_eq(c, x.text, y.text)),

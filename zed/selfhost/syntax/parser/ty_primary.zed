@@ -125,6 +125,7 @@ parse_type_primary(p: Parser, h: ParseHooks) -> (Parser, TypeId) {
   f_array = h.expr.parse_array_type;
   match tok.kind {
     #underscore -> ty_bump_alloc(p, #infer, tok),
+    #question -> ty_bump_alloc(p, #hole, tok),
     #wildAtom -> ty_bump_alloc(p, #anyAtom, tok),
     #atom(name) -> parse_atom_type(p, h, tok, name),
     #ident(_s) -> {

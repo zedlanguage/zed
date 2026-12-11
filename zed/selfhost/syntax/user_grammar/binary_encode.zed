@@ -3,7 +3,7 @@
 //!
 //! Mirrors: crates/zed-syntax/src/user_grammar/binary_encode.rs
 
-import ds.id.{int_to_str};
+import ds.id.{int_to_str, u32_max};
 
 import intern.interner.{SymId};
 
@@ -112,7 +112,7 @@ local run_encode(st0: EncodeState) -> #ok([int]) | #err(GrammarExecError) {
     st1 = st with { tasks_len = idx };
     step = match task {
       #rule(rt) -> enc_rule(st1, rt.rule, rt.val),
-      #listNext(lt) -> #ok(enc_list_next(st1, lt)),
+      #listNext(lt) -> enc_list_next(st1, lt),
       #item(it) -> enc_item(st1, it.item, it.val, it.struct_ctx),
     };
     match step {
@@ -155,15 +155,17 @@ local enc_rule(st: EncodeState, rule: UserRuleId, val: ParsedValueId) -> #ok(Enc
   ),
 };
 
-/// Schedules the next list element iteratively.
-local enc_list_next(st: EncodeState, lt: EncListTask) -> EncodeState = if lt.next_idx >= lt.items_end {
-  st
+/// Schedules the next list element iteratively, checking `doc.items` bounds.
+local enc_list_next(st: EncodeState, lt: EncListTask) -> #ok(EncodeState)
+  | #err(GrammarExecError) = if lt.next_idx >= lt.items_end { #ok(st) } else if lt.next_idx < 0
+  || lt.next_idx >= st.doc.items.len {
+  #err(#serializeMismatch(ExecErrSerializeMismatch(rule: "list", detail: "list item index out of bounds")))
 } else {
   v = st.doc.items[lt.next_idx] else #outOfBounds -> 0;
   st1 = if lt.next_idx + 1 < lt.items_end {
     enc_push(st, #listNext(lt with { next_idx = lt.next_idx + 1 }))
   } else { st };
-  enc_push(st1, #item(EncItemTask(item: lt.elem, val: v, struct_ctx: #none)))
+  #ok(enc_push(st1, #item(EncItemTask(item: lt.elem, val: v, struct_ctx: #none))))
 };
 
 /// Dispatches binary serialization for item handle [item_id].
@@ -262,14 +264,14 @@ local enc_counted(
         ),
       )
     } else if l.items_len > 0 {
-      #ok(
-        enc_push(
-          st,
-          #listNext(
-            EncListTask(elem: cr.elem, items_end: l.items_start + l.items_len, next_idx: l.items_start),
+      items_end = l.items_start + l.items_len;
+      if items_end > u32_max() {
+        #err(
+          #serializeMismatch(
+            ExecErrSerializeMismatch(rule: ug_sym_str(st.gram, cr.field), detail: "list item range overflow"),
           ),
-        ),
-      )
+        )
+      } else { #ok(enc_push(st, #listNext(EncListTask(elem: cr.elem, items_end:, next_idx: l.items_start)))) }
     } else { #ok(st) },
     _ -> #err(
       #serializeMismatch(
@@ -373,7 +375,7 @@ local tag_branch_matches(
     #none -> true,
     tf_val -> match doc_node(doc, tf_val) {
       #scalar(sv) -> match scalar_as_i64(sv) {
-        #none -> true,
+        #none -> false,
         tag_num -> {
           matched = bsearch_tag_keys(tag_keys, tag_alts, tag_num);
           matched >= 0 && matched == alt_index

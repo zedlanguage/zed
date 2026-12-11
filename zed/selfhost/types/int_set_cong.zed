@@ -32,7 +32,12 @@ import types.int_set.{
 
 import types.int_set_cong_parts.{PosCongGroup, collect_pos_domains, partition_neg_domains};
 
-import types.int_set_cong_seg.{IntDiffRes, modulus_overflow_refusal, uniform_segment_covered};
+import types.int_set_cong_seg.{
+  IntDiffRes,
+  dedup_congruences,
+  modulus_overflow_refusal,
+  uniform_segment_covered,
+};
 
 import types.int_set_cong_sweep.{SweepCtx, sweep_ctx_run};
 
@@ -177,9 +182,12 @@ check_strict_residual(
       unb = meet_unbounded_congs(cong, neg_index.unbounded_congs, cap);
       if unb.overflowed { #err(modulus_overflow_refusal()) } else {
         bm = meet_bounded_hits(base, cong, unb.effs, neg_index, hits, cap);
-        if bm.overflowed { #err(modulus_overflow_refusal()) } else if bm.part.len == 0 {
-          uniform_segment_covered(iv, cong, bm.full, neg_finite)
-        } else { sweep_ctx_run(SweepCtx(cong:, full_effs: bm.full, partial: bm.part, neg_finite:), base) }
+        if bm.overflowed { #err(modulus_overflow_refusal()) } else {
+          full_dedup = dedup_congruences(bm.full);
+          if bm.part.len == 0 { uniform_segment_covered(iv, cong, full_dedup, neg_finite) } else {
+            sweep_ctx_run(SweepCtx(cong:, full_effs: full_dedup, partial: bm.part, neg_finite:), base)
+          }
+        }
       }
     },
   }

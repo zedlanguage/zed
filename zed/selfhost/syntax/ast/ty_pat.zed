@@ -159,6 +159,7 @@ struct TypeArrow { params: [ArrowParam], partial: bool, ret: TypeId }
 /// - `#atomApply`: Atom with payload type ([TypeAtomApply]).
 /// - `#anyAtom`: Wildcard atom type `#_`.
 /// - `#infer`: Inferred wildcard type `_`.
+/// - `#hole`: Typed hole `?` in type position (`syntax.peg:417`, `design/04-01 §1.1`).
 /// - `#litInt`, `#litRat`, `#litFloat`: Signed literal singleton types ([TypeLitInt], [TypeLitRat],
 ///   [TypeLitFloat]).
 /// - `#litBool`, `#litString`: Boolean and string literal singleton types.
@@ -176,6 +177,7 @@ type Type = #name([SymId])
   | #atomApply(TypeAtomApply)
   | #anyAtom
   | #infer
+  | #hole
   | #litInt(TypeLitInt)
   | #litRat(TypeLitRat)
   | #litFloat(TypeLitFloat)

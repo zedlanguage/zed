@@ -94,6 +94,7 @@ compiled_user_grammar_compile_with_report(
     clause_first: [],
     clause_nullable: [],
     clause_continue: [],
+    clause_has_rule_ref: [],
     children: [],
     lit_bytes: [],
     binary_items: [],

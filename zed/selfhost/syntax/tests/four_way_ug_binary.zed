@@ -149,6 +149,7 @@ local build_binary_pkt_grammar() -> CompiledUserGrammar {
     clause_first: [ce],
     clause_nullable: [false],
     clause_continue: [ce],
+    clause_has_rule_ref: [false],
     children: [],
     lit_bytes: [90, 69],
     binary_items: build_pkt_items(s_v, s_tag, s_body, s_n, s_elems),

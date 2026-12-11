@@ -4,13 +4,19 @@
 //!
 //! As in Rust, setting an empty list is a no-op: it neither records an entry nor clears an earlier one.
 
+import intern.interner.{SymId};
+
+import intern.sym_set.{SymSet, sym_set_insert, sym_set_new};
+
 import span.types.{Span};
 
-import syntax.ast.{AstArena};
+import syntax.ast.{AstArena, arena_decl, arena_decl_count};
+
+import syntax.ast.decl_item.{InterfaceMember};
 
 import syntax.ast.expr_ops.{Param};
 
-import syntax.ast.ids.{DeclId, ExprId};
+import syntax.ast.ids.{DeclId, ExprId, TypeId};
 
 import syntax.ast.spec_meta.{StructLaw};
 
@@ -101,3 +107,190 @@ arena_set_struct_laws(a: AstArena, id: DeclId, laws: [StructLaw]) -> AstArena = 
 /// The laws, or an empty list when none were attached.
 arena_struct_laws(a: AstArena, id: DeclId) -> [StructLaw] = a.spec_meta.struct_laws.get(id)
   else #notFound -> [];
+
+/// Builds a map from interface symbol raw ID to its first declaration handle in [a].
+///
+/// Mirrors `AstArena::build_interface_map`.
+local build_interface_map(a: AstArena) -> Map(int, DeclId) {
+  n = arena_decl_count(a);
+  loop raw {
+    initial .by_name: Map(int, DeclId) = Map();
+    while raw < n;
+    unwrapped = loop {
+      initial .cur = raw;
+      initial done = false;
+      while !done;
+      match arena_decl(a, cur) {
+        #annotated(an) -> {
+          cur' = an.decl;
+        },
+        _ -> {
+          done' = true;
+        },
+      };
+    }.cur;
+    by_name' = match arena_decl(a, unwrapped) {
+      #interface(iface) -> if by_name.contains(iface.name.raw) then by_name else by_name.set(
+        iface.name.raw,
+        unwrapped,
+      ),
+      _ -> by_name,
+    };
+  }.by_name
+}
+
+/// Iteratively collects inherited `(field_name, field_ty)` pairs from `root_iface`, threading visited and
+/// seen-field sets for cycle safety and deduplication.
+///
+/// Mirrors `AstArena::collect_inherited_interface_fields`.
+local collect_inherited_interface_fields(
+  a: AstArena,
+  by_name: Map(int, DeclId),
+  root_iface: SymId,
+  visited0: SymSet,
+  seen_fields0: SymSet,
+) -> (SymSet, SymSet, [(SymId, TypeId)]) {
+  st = loop {
+    initial .visited = visited0;
+    initial .seen = seen_fields0;
+    initial work: [SymId] = [root_iface];
+    initial .out: [(SymId, TypeId)] = [];
+    while work.len > 0;
+    match work.pop() {
+      #empty -> {
+        work' = [];
+      },
+      (rest, cur) -> {
+        (v2, fresh) = sym_set_insert(visited, cur);
+        visited' = v2;
+        if !fresh {
+          work' = rest;
+        } else {
+          match by_name.get(cur.raw) {
+            #notFound -> {
+              work' = rest;
+            },
+            did -> match arena_decl(a, did) {
+              #interface(iface) -> {
+                step = loop i {
+                  initial .s = seen;
+                  initial .w = rest;
+                  initial .acc = out;
+                  while i < iface.members.len;
+                  m = iface.members[i] else #outOfBounds -> #none;
+                  s_w_acc = match m {
+                    #field(f) -> {
+                      (s2, is_new) = sym_set_insert(s, f.name);
+                      (s2, w, if is_new then acc.push((f.name, f.ty)) else acc)
+                    },
+                    #import(imp) -> if imp.path.len == 1 {
+                      w2 = match imp.path[0] else #outOfBounds -> #none {
+                        #none -> w,
+                        target -> w.push(target),
+                      };
+                      (s, w2, acc)
+                    } else { (s, w, acc) },
+                    _ -> (s, w, acc),
+                  };
+                  (s2, w2, acc2) = s_w_acc;
+                  s' = s2;
+                  w' = w2;
+                  acc' = acc2;
+                };
+                seen' = step.s;
+                work' = step.w;
+                out' = step.acc;
+              },
+              _ -> {
+                work' = rest;
+              },
+            },
+          };
+        };
+      },
+    };
+  };
+  (st.visited, st.seen, st.out)
+}
+
+/// Collects all `(field_name, field_ty)` pairs declared directly or transitively via same-unit `import`
+/// clauses on `interface root_iface`, strictly iteratively and cycle-safely.
+///
+/// Mirrors `AstArena::inherited_interface_fields`.
+///
+/// ## Params
+/// - [a]: Arena to inspect.
+/// - [root_iface]: Root interface symbol.
+///
+/// ## Returns
+/// Deduplicated `(field_name, field_ty)` pairs.
+arena_inherited_interface_fields(a: AstArena, root_iface: SymId) -> [(SymId, TypeId)] {
+  by_name = build_interface_map(a);
+  (_, _, out) = collect_inherited_interface_fields(a, by_name, root_iface, sym_set_new(), sym_set_new());
+  out
+}
+
+/// Returns deduplicated `(field_name, field_ty, import_span)` entries inherited through `InterfaceMember`
+/// import clauses in [members] whose names are not already declared directly as field members.
+///
+/// Mirrors `AstArena::interface_imported_field_bindings`.
+///
+/// ## Params
+/// - [a]: Arena to inspect.
+/// - [members]: Interface members to scan.
+///
+/// ## Returns
+/// Deduplicated `(field_name, field_ty, import_span)` bindings.
+arena_interface_imported_field_bindings(a: AstArena, members: [InterfaceMember]) -> [(SymId, TypeId, Span)] {
+  init = loop i {
+    initial .seen = sym_set_new();
+    initial .has_imports = false;
+    while i < members.len;
+    m = members[i] else #outOfBounds -> #none;
+    s_h = match m {
+      #field(f) -> {
+        (s2, _) = sym_set_insert(seen, f.name);
+        (s2, has_imports)
+      },
+      #import(imp) -> (seen, has_imports || imp.path.len == 1),
+      _ -> (seen, has_imports),
+    };
+    (s2, h2) = s_h;
+    seen' = s2;
+    has_imports' = h2;
+  };
+  if !init.has_imports { [] } else {
+    by_name = build_interface_map(a);
+    loop i {
+      initial .visited = sym_set_new();
+      initial .seen = init.seen;
+      initial .out: [(SymId, TypeId, Span)] = [];
+      while i < members.len;
+      m = members[i] else #outOfBounds -> #none;
+      step = match m {
+        #import(imp) -> if imp.path.len == 1 {
+          match imp.path[0] else #outOfBounds -> #none {
+            #none -> (visited, seen, out),
+            target -> {
+              (v2, s2, inherited) = collect_inherited_interface_fields(a, by_name, target, visited, seen);
+              out2 = loop j {
+                initial .acc = out;
+                while j < inherited.len;
+                acc' = match inherited[j] else #outOfBounds -> #none {
+                  #none -> acc,
+                  (fname, fty) -> acc.push((fname, fty, imp.span)),
+                };
+              }.acc;
+              (v2, s2, out2)
+            },
+          }
+        } else { (visited, seen, out) },
+        _ -> (visited, seen, out),
+      };
+      (v2, s2, o2) = step;
+      visited' = v2;
+      seen' = s2;
+      out' = o2;
+    }.out
+  }
+}

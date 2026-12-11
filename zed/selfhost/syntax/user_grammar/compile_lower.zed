@@ -244,7 +244,8 @@ local finish_item(
     #zeroOrMore -> push_repeat(g, inner, 0, sep, skip_ws, f, n, c),
     #oneOrMore -> push_repeat(g, inner, 1, sep, skip_ws, f, n, c),
     #optional -> {
-      g0 = if clause_contains_rule_ref(g, inner) then g with { use_memo = true } else g;
+      has_ref = g.clause_has_rule_ref[inner] else #outOfBounds -> false;
+      g0 = if has_ref then g with { use_memo = true } else g;
       ug_push_clause(g0, #optional(inner), f, n, c)
     },
   };
@@ -281,8 +282,9 @@ local push_repeat(
   n: bool,
   c: CharSet256,
 ) -> (CompiledUserGrammar, UserClauseId) {
-  sep_has_ref = match sep { #none -> false, s -> clause_contains_rule_ref(g, s) };
-  g1 = if clause_contains_rule_ref(g, inner) || sep_has_ref { g with { use_memo = true } } else { g };
+  sep_has_ref = match sep { #none -> false, s -> g.clause_has_rule_ref[s] else #outOfBounds -> false };
+  inner_has_ref = g.clause_has_rule_ref[inner] else #outOfBounds -> false;
+  g1 = if inner_has_ref || sep_has_ref { g with { use_memo = true } } else { g };
   ug_push_clause(g1, #repeat(CompiledClauseRepeat(inner:, min:, sep:, skip_ws:)), f, n, c)
 }
 
@@ -360,73 +362,6 @@ local lower_enter(
     },
   }
 }
-
-/// Returns `true` iff compiled clause [root] transitively contains a `#ruleRef`.
-///
-/// Mirrors `CompiledUserGrammar::clause_contains_rule_ref`.
-///
-/// ## Params
-/// - [g]: Compiled grammar.
-/// - [root]: Starting clause handle.
-///
-/// ## Returns
-/// `true` iff any `#ruleRef` is reachable inside [root].
-local clause_contains_rule_ref(g: CompiledUserGrammar, root: UserClauseId) -> bool = loop {
-  initial stk: [UserClauseId] = [root];
-  initial .found = false;
-  while !found && stk.len > 0;
-  match stk.pop() {
-    #empty -> {
-      stk' = [];
-    },
-    (rest, cid) -> match g.clauses[cid] else #outOfBounds -> #charClass(#any) {
-      #ruleRef(_) -> {
-        found' = true;
-        stk' = [];
-      },
-      #choice(ch) -> {
-        stk' = push_clause_children(rest, g.children, ch.start, ch.len);
-      },
-      #seq(sq) -> {
-        stk' = push_clause_children(rest, g.children, sq.start, sq.len);
-      },
-      #capture(cp) -> {
-        stk' = rest.push(cp.inner);
-      },
-      #optional(inner) -> {
-        stk' = rest.push(inner);
-      },
-      #repeat(rp) -> {
-        s1 = rest.push(rp.inner);
-        stk' = match rp.sep { #none -> s1, s -> s1.push(s) };
-      },
-      _ -> {
-        stk' = rest;
-      },
-    },
-  };
-}.found;
-
-/// Pushes `children[start..start + len]` onto [stk].
-///
-/// ## Params
-/// - [stk]: Clause stack.
-/// - [children]: Flat child handle pool.
-/// - [start]: Start offset.
-/// - [len]: Slice length.
-///
-/// ## Returns
-/// Extended clause stack.
-local push_clause_children(
-  stk: [UserClauseId],
-  children: [UserClauseId],
-  start: int,
-  len: int,
-) -> [UserClauseId] = loop i {
-  initial .s = stk;
-  while i < len;
-  s' = s.push(children[start + i] else #outOfBounds -> 0);
-}.s;
 
 /// Pushes `#enter` steps for [kids] in reverse order so they execute left-to-right.
 ///

@@ -29,7 +29,7 @@ import types.print_doc.{
   sorted_record_fields_for_print,
 };
 
-import types.print_mu.{MuPrintCtx, choose_mu_binder_name, enter_mu_group};
+import types.print_mu.{MuPrintCtx, enter_mu_group, mu_ctx_push_single_binder};
 
 /// Explicit worklist operation executed by iterative type document construction.
 ///
@@ -145,19 +145,9 @@ enter_node(
     #mu(opt_name, { raw: body }) -> {
       has_name = match opt_name { #none -> false, _ -> true };
       name = opt_name else #none -> 0;
-      chosen = choose_mu_binder_name(
-        interner,
-        has_name,
-        name,
-        st.mu_ctx.binders.len,
-        st.mu_ctx.active_binders,
-      );
-      ctx2 = st.mu_ctx with {
-        active_binders = st.mu_ctx.active_binders.set(chosen, true),
-        binders = st.mu_ctx.binders.push(chosen),
-      };
-      w2 = st.work.push(#finishMu(chosen)).push(#enter(body));
-      st with { work = w2, mu_ctx = ctx2 }
+      pushed = mu_ctx_push_single_binder(st.mu_ctx, interner, has_name, name);
+      w2 = st.work.push(#finishMu(pushed.chosen)).push(#enter(body));
+      st with { work = w2, mu_ctx = pushed.ctx }
     },
     node -> enter_compound_node(arena, interner, id, node, st),
   },

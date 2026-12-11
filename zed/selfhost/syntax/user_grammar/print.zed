@@ -7,7 +7,7 @@
 //! re-lex differently), canonical Zed float formatting, and handles `10,000+` deep nested structures with
 //! `O(1)` call stack.
 
-import ds.id.{int_to_str};
+import ds.id.{int_to_str, u32_max};
 
 import syntax.user_grammar.charset.{charset_empty, charset_union};
 
@@ -351,21 +351,28 @@ local print_repeat_clause(
       ),
     )
   } else if l.items_len > 0 {
-    #ok(
-      printer_push_task(
-        p,
-        #listNext(
-          PrintListTask(
-            items_start: l.items_start,
-            items_end: l.items_start + l.items_len,
-            next_idx: l.items_start,
-            elem_clause: inner,
-            sep_clause: sep,
-            skip_ws:,
+    items_end = l.items_start + l.items_len;
+    if l.items_start < 0 || items_end > u32_max() || items_end > p.doc.items.len {
+      #err(
+        #serializeMismatch(ExecErrSerializeMismatch(rule: "list", detail: "list item range out of bounds")),
+      )
+    } else {
+      #ok(
+        printer_push_task(
+          p,
+          #listNext(
+            PrintListTask(
+              items_start: l.items_start,
+              items_end:,
+              next_idx: l.items_start,
+              elem_clause: inner,
+              sep_clause: sep,
+              skip_ws:,
+            ),
           ),
         ),
-      ),
-    )
+      )
+    }
   } else { #ok(p) },
   _ -> #err(
     #serializeMismatch(
@@ -426,9 +433,9 @@ local print_scalar_clause(p: TextPrinter, val: ParsedValueId) -> #ok(TextPrinter
 ///
 /// ## Returns
 /// Updated [TextPrinter].
-local print_list_next(p0: TextPrinter, lt: PrintListTask) -> TextPrinter = if lt.next_idx >= lt.items_end {
-  p0
-} else {
+local print_list_next(p0: TextPrinter, lt: PrintListTask) -> TextPrinter = if lt.next_idx >= lt.items_end
+  || lt.next_idx < 0
+  || lt.next_idx >= p0.doc.items.len { p0 } else {
   item_val = p0.doc.items[lt.next_idx] else #outOfBounds -> 0;
   p1 = if lt.next_idx + 1 < lt.items_end {
     pa = printer_push_task(p0, #listNext(lt with { next_idx = lt.next_idx + 1 }));

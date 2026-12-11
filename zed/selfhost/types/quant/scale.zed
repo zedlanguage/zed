@@ -229,33 +229,33 @@ quant_scale_write_hash(s: QuantScale, h: FramedHasher) -> FramedHasher {
 quant_scale_display(s: QuantScale) -> Utf8String {
   match s {
     #none -> "#none",
-    #perTensor(st, zp) -> "#perTensor(type: "
+    #perTensor(st, zp) -> "#perTensor(scaleType: "
       ++ scale_carrier_as_str(st)
       ++ ", zeroPoint: "
       ++ zero_point_mode_as_str(zp)
       ++ ")",
     #perChannel(axis, st, zp) -> "#perChannel(axis: "
       ++ int_to_str(axis)
-      ++ ", type: "
+      ++ ", scaleType: "
       ++ scale_carrier_as_str(st)
       ++ ", zeroPoint: "
       ++ zero_point_mode_as_str(zp)
       ++ ")",
     #group(size, st, zp) -> "#group(size: "
       ++ int_to_str(size)
-      ++ ", type: "
+      ++ ", scaleType: "
       ++ scale_carrier_as_str(st)
       ++ ", zeroPoint: "
       ++ zero_point_mode_as_str(zp)
       ++ ")",
     #mx(block_size, st) -> "#mx(block: "
       ++ int_to_str(block_size)
-      ++ ", type: "
+      ++ ", scaleType: "
       ++ scale_carrier_as_str(st)
       ++ ")",
     #nvFp4(block_size, st, ot) -> "#nvfp4(block: "
       ++ int_to_str(block_size)
-      ++ ", type: "
+      ++ ", scaleType: "
       ++ scale_carrier_as_str(st)
       ++ ", outer: "
       ++ scale_carrier_as_str(ot)

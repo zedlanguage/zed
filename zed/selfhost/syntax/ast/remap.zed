@@ -1,0 +1,94 @@
+//! AST nodes for calculus-register `as`/`into` collection remapping (`R3-02a`, `design/03-03`).
+//!
+//! Mirrors: crates/zed-syntax/src/ast/remap.rs
+
+import intern.interner.{SymId};
+
+import span.types.{Span};
+
+import syntax.ast.ids.{ExprId};
+
+/// Single key or value binder inside a calculus-register `as` pattern.
+///
+/// Mirrors `zed_syntax::ast::RemapBinder`.
+///
+/// ## Fields
+/// - [name]: Bound identifier (`#none` for wildcard `_`).
+/// - [span]: Span covering this binder.
+struct RemapBinder { name: SymId | #none, span: Span }
+
+/// Single output key level inside a calculus-register `into` target pattern.
+///
+/// Mirrors `zed_syntax::ast::RemapOutLevel`.
+///
+/// ## Fields
+/// - [label]: Optional explicit surface level name (`label: expr`).
+/// - [expr]: Output key coordinate expression.
+/// - [span]: Span covering this output key level.
+struct RemapOutLevel { label: SymId | #none, expr: ExprId, span: Span }
+
+/// Calculus-register collection remap `source as k1 -> k2 -> v into e1 -> e2 -> v' [>< op]`.
+///
+/// Mirrors `zed_syntax::ast::RemapClause`.
+///
+/// ## Fields
+/// - [source]: Source collection expression.
+/// - [key_binders]: Ordered input key binders (`k1, k2, ...`).
+/// - [input_tupled]: `true` when input keys were written as a single tuple `(k1, k2)`.
+/// - [val_binder]: Input leaf value binder (`v`).
+/// - [out_keys]: Ordered output key level expressions (`e1, e2, ...`).
+/// - [output_tupled]: `true` when output keys were written as a single tuple `(e1, e2)`.
+/// - [val_label]: Optional explicit surface label on the output leaf value (`label: v'`).
+/// - [out_val]: Output leaf value expression (`v'`).
+/// - [reducer]: Optional reduction operator expression (`>< (+)` / `>< +` / `>< f`).
+struct RemapClause {
+  source: ExprId,
+  key_binders: [RemapBinder],
+  input_tupled: bool,
+  val_binder: RemapBinder,
+  out_keys: [RemapOutLevel],
+  output_tupled: bool,
+  val_label: SymId | #none,
+  out_val: ExprId,
+  reducer: ExprId | #none,
+}
+
+/// Returns every child [ExprId] of [r] in evaluation order (`source`, `out_keys`, `out_val`, `reducer`).
+///
+/// Mirrors `RemapClause::for_each_child_expr`.
+///
+/// ## Params
+/// - [r]: Remap clause.
+///
+/// ## Returns
+/// Ordered child expression handles.
+remap_child_exprs(r: RemapClause) -> [ExprId] {
+  k_exprs = loop i {
+    initial .out: [ExprId] = [r.source];
+    while i < r.out_keys.len;
+    out' = match r.out_keys[i] else #outOfBounds -> #none { #none -> out, k -> out.push(k.expr) };
+  }.out;
+  with_val = k_exprs.push(r.out_val);
+  match r.reducer { #none -> with_val, red -> with_val.push(red) }
+}
+
+/// Returns every child [ExprId] of [r] in reverse evaluation order (for LIFO work stacks).
+///
+/// Mirrors `RemapClause::for_each_child_expr_rev`.
+///
+/// ## Params
+/// - [r]: Remap clause.
+///
+/// ## Returns
+/// Reverse-ordered child expression handles.
+remap_child_exprs_rev(r: RemapClause) -> [ExprId] {
+  seed: [ExprId] = match r.reducer { #none -> [r.out_val], red -> [red, r.out_val] };
+  with_keys = loop {
+    initial i = r.out_keys.len - 1;
+    initial .out = seed;
+    while i >= 0;
+    out' = match r.out_keys[i] else #outOfBounds -> #none { #none -> out, k -> out.push(k.expr) };
+    i' = i - 1;
+  }.out;
+  with_keys.push(r.source)
+}

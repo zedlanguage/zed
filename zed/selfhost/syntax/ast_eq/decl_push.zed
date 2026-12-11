@@ -30,11 +30,14 @@ import syntax.ast.side.{
   arena_expr_param_pat,
 };
 
+import syntax.ast.spec_meta_arena.{arena_is_erased_param};
+
 import syntax.ast_eq.ctx.{
   EqCtx,
   EqTask,
   clamp_u32_index,
   ctx_opt_sym_eq,
+  ctx_push_call_arg_val,
   ctx_push_opt_expr,
   ctx_push_opt_pat,
   ctx_push_opt_ty,
@@ -107,7 +110,7 @@ local ctx_push_annot_args(
         // Label, then sort direction, then the value pair, as the Rust `&&` chain orders them.
         y -> if ctx_opt_sym_eq(c, x.label, y.label)
           && dir_of(c.a, n1, annot_idx, arg_idx)
-            == dir_of(c.b, n2, annot_idx, arg_idx) then ctx_push_opt_expr(work, x.value, y.value) else (
+            == dir_of(c.b, n2, annot_idx, arg_idx) then ctx_push_call_arg_val(c, work, x, y) else (
           work,
           false,
         ),
@@ -261,7 +264,8 @@ local ctx_push_param_pair(
   q2: PatId | #none,
 ) -> ([EqTask], bool) {
   // Each later push runs only when every earlier part matched, as the `||` chain short-circuits.
-  (w2, pat_ok) = if ctx_sym_eq(c, x.name, y.name) then ctx_push_opt_pat(w, q1, q2) else (w, false);
+  head_ok = ctx_sym_eq(c, x.name, y.name) && arena_is_erased_param(c.a, x) == arena_is_erased_param(c.b, y);
+  (w2, pat_ok) = if head_ok then ctx_push_opt_pat(w, q1, q2) else (w, false);
   (w3, ty_ok) = if pat_ok then ctx_push_opt_ty(w2, x.ty, y.ty) else (w2, false);
   if ty_ok then ctx_push_opt_expr(w3, x.default, y.default) else (w3, false)
 }

@@ -113,18 +113,25 @@ consume_top_level_leading_dot(p: Parser, h: ParseHooks) -> (Parser, bool) {
 /// ## Returns
 /// The parser and the recovered expression.
 parse_leading_dot_expr_recovery(p: Parser, h: ParseHooks, in_head: bool) -> (Parser, ExprId) {
-  (p1, tok) = bump(p);
-  dot_span = tok.span;
-  next_span = current(p1).span;
-  span = if at_eof(p1) then dot_span else dot_span.merge(next_span);
-  p2 = push_error(p1, #leadingDotExpr(SyntaxErrorLeadingDotExpr(dot_span:, span:)));
-  if at_eof(p2) || at(p2, #semi) || at(p2, #rBrace) {
+  r = loop {
+    initial .q = p;
+    initial .last_span = current(p).span;
+    while at(q, #dot);
+    bstep = bump(q);
+    (q1, tok) = bstep;
+    dot_span = tok.span;
+    next_span = current(q1).span;
+    span = if at_eof(q1) then dot_span else dot_span.merge(next_span);
+    q' = push_error(q1, #leadingDotExpr(SyntaxErrorLeadingDotExpr(dot_span:, span:)));
+    last_span' = span;
+  };
+  if at_eof(r.q) || at(r.q, #semi) || at(r.q, #rBrace) {
     // Nothing follows the `.`; keep an error node in its place.
-    (a, id) = arena_alloc_expr(p2.arena, #error, span);
-    (p2 with { arena = a }, id)
+    (a, id) = arena_alloc_expr(r.q.arena, #error, r.last_span);
+    (r.q with { arena = a }, id)
   } else {
     parse_primary = h.expr.parse_primary;
-    parse_primary(p2, h, in_head)
+    parse_primary(r.q, h, in_head)
   }
 }
 

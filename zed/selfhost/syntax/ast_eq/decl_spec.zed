@@ -10,7 +10,7 @@
 //!
 //! Push order is exactly the Rust order, and each helper is linear in the lengths of the lists it compares.
 
-import syntax.ast.spec_meta_arena.{arena_decl_proofs};
+import syntax.ast.spec_meta_arena.{arena_decl_proofs, arena_is_erased_param};
 
 import syntax.ast.decl_item.{Decl, InterfaceMember};
 
@@ -74,6 +74,57 @@ ctx_step_expr_without(c: EqCtx, w: [EqTask], e1: ExprId, e2: ExprId, x: Expr | #
   _ -> (w, false),
 };
 
+/// Compares two calculus-register `as`/`into` remap expressions.
+///
+/// Mirrors `EqCtx::step_expr_remap`.
+///
+/// ## Params
+/// - [c]: Comparison context.
+/// - [w]: Work stack.
+/// - [x]: Expression node of the first arena, if present.
+/// - [y]: Expression node of the second arena, if present.
+///
+/// ## Returns
+/// The updated stack and `true` iff both remap clauses match structurally.
+ctx_step_expr_remap(c: EqCtx, w: [EqTask], x: Expr | #none, y: Expr | #none) -> ([EqTask], bool) = match (
+  x,
+  y,
+) {
+  (#remap(r1), #remap(r2)) -> if r1.input_tupled != r2.input_tupled
+    || r1.output_tupled != r2.output_tupled
+    || r1.key_binders.len != r2.key_binders.len
+    || r1.out_keys.len != r2.out_keys.len
+    || !ctx_opt_sym_eq(c, r1.val_binder.name, r2.val_binder.name)
+    || !ctx_opt_sym_eq(c, r1.val_label, r2.val_label) { (w, false) } else {
+    kb_ok = loop i {
+      initial .ok = true;
+      while ok && i < r1.key_binders.len;
+      ok' = match r1.key_binders[i] else #outOfBounds -> #none {
+        #none -> false,
+        a -> match r2.key_binders[i] else #outOfBounds -> #none {
+          #none -> false,
+          b -> ctx_opt_sym_eq(c, a.name, b.name),
+        },
+      };
+    }.ok;
+    ok_res = loop i {
+      initial .work = w;
+      initial .ok = true;
+      while ok && i < r1.out_keys.len;
+      (work', ok') = match r1.out_keys[i] else #outOfBounds -> #none {
+        #none -> (work, false),
+        a -> match r2.out_keys[i] else #outOfBounds -> #none {
+          #none -> (work, false),
+          b -> (work.push(#expr((a.expr, b.expr))), ctx_opt_sym_eq(c, a.label, b.label)),
+        },
+      };
+    };
+    w2 = ok_res.work.push(#expr((r1.source, r2.source))).push(#expr((r1.out_val, r2.out_val)));
+    if kb_ok && ok_res.ok then ctx_push_opt_expr(w2, r1.reducer, r2.reducer) else (w2, false)
+  },
+  _ -> (w, false),
+};
+
 /// Compares two parameter lists that carry no destructuring-pattern side table.
 ///
 /// Mirrors `EqCtx::push_plain_params`, used by struct laws and interface laws.
@@ -97,12 +148,10 @@ ctx_push_plain_params(c: EqCtx, w: [EqTask], p1: [Param], p2: [Param]) -> ([EqTa
       x -> match p2[i] else #outOfBounds -> #none {
         #none -> (work, false),
         y -> {
-          // Name, then type, then default; each later part runs only when the earlier ones matched. Bind the
-          // tuple first: a destructuring call in a loop body runs once per binder.
-          w2_ty_ok = if ctx_sym_eq(c, x.name, y.name) then ctx_push_opt_ty(work, x.ty, y.ty) else (
-            work,
-            false,
-          );
+          // Name, erased flag, type, then default; each later part runs only when earlier ones matched.
+          head_ok = ctx_sym_eq(c, x.name, y.name)
+            && arena_is_erased_param(c.a, x) == arena_is_erased_param(c.b, y);
+          w2_ty_ok = if head_ok then ctx_push_opt_ty(work, x.ty, y.ty) else (work, false);
           (w2, ty_ok) = w2_ty_ok;
           if ty_ok then ctx_push_opt_expr(w2, x.default, y.default) else (w2, false)
         },

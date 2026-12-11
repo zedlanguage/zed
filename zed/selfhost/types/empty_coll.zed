@@ -28,7 +28,7 @@ import types.empty.goal.{
   SchedRes,
   WorkCtx,
   WorkStepRes,
-  work_pop_val,
+  work_pop_val_res,
   work_push_node,
   work_push_val,
 };
@@ -54,13 +54,28 @@ import types.error.{TypeRefusal};
 /// - `#refusal` when `diff_empty` refuses a coprime-congruence cover.
 step_array_partition(st: ArrayPartitionState, ctx: WorkCtx) -> WorkStepRes {
   // Fold the verdict of the candidate scheduled on the previous step, if any.
-  (c1, st1) = if st.pending_len.has {
-    (c0, covered) = work_pop_val(ctx);
-    s = if covered { st with { covered_lens = st.covered_lens.push(st.pending_len.val) } } else {
-      st with { partial_neg_count = st.partial_neg_count + 1 }
-    };
-    (c0, s with { pending_len = opt_dom_none() })
-  } else { (ctx, st) };
+  if st.pending_len.has {
+    match work_pop_val_res(ctx) {
+      #refusal(r) -> #refusal(r),
+      #ok((c0, covered)) -> {
+        s = if covered { st with { covered_lens = st.covered_lens.push(st.pending_len.val) } } else {
+          st with { partial_neg_count = st.partial_neg_count + 1 }
+        };
+        advance_array_partition(s with { pending_len = opt_dom_none() }, c0)
+      },
+    }
+  } else { advance_array_partition(st, ctx) }
+}
+
+/// Schedules the next partition candidate or finishes once exhausted.
+///
+/// ## Params
+/// - [st1]: Partition state with no pending verdict.
+/// - [c1]: Current worklist context.
+///
+/// ## Returns
+/// [WorkStepRes].
+local advance_array_partition(st1: ArrayPartitionState, c1: WorkCtx) -> WorkStepRes {
   if st1.candidates.len > 0 {
     ec: [ArrayCand] = [];
     (rest, cand) = st1.candidates.pop() else #empty -> (ec, array_cand_empty());

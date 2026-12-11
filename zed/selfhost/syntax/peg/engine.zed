@@ -23,8 +23,6 @@ import syntax.peg.compile_types.{
   compiled_peg_rule_id,
 };
 
-import ds.id.{u32_max};
-
 import syntax.peg.engine_types.{
   PegParseResult,
   PegParseStats,
@@ -66,14 +64,14 @@ import syntax.peg.engine_state.{PegEngine, finish_parse, match_char_class, match
 ///
 /// ## Fails
 /// - [#unknownTopRule]: [top_rule] has no rule.
-/// - [#tableOverflow]: [input] has `u32::MAX` bytes or more.
+/// - [#tableOverflow]: [input] exceeds `i32::MAX` bytes.
 /// - [#nestingTooDeep]: Recursion exceeded `max_peg_depth()`.
 compiled_peg_parse(g: CompiledPeg, top_rule: Utf8String, input: Utf8String) -> PegParseResult
   | PegExecError = match compiled_peg_rule_id(g, top_rule) {
   #none -> #unknownTopRule(PegExecErrorUnknownTopRule(name: top_rule)),
   top -> {
     bs = input.bytes();
-    if bs.len >= u32_max() {
+    if bs.len > 2147483647 {
       #tableOverflow(PegExecErrorTableOverflow(rules: compiled_peg_rule_count(g), input_len: bs.len))
     } else {
       e0 = PegEngine(

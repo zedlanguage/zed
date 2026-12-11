@@ -25,6 +25,7 @@ import syntax.parser.core.{Parser, is_dot_assign};
 import syntax.parser.core_cursor.{
   at,
   at_eof,
+  at_kw,
   bump,
   current,
   eat,
@@ -284,16 +285,23 @@ parse_return_stmt(p: Parser, h: ParseHooks, start: Span) -> (Parser, StmtId) {
 /// The parser and the statement handle.
 parse_local_stmt(p: Parser, h: ParseHooks, start: Span, allow_omit_semi: bool) -> (Parser, StmtId) {
   if is_dot_assign(p) {
-    (p1, local_tok) = bump(p);
     f_retired = h.stmt.emit_retired_local;
-    p2 = f_retired(p1, h, local_tok.span);
-    (p3, item) = parse_block_item(p2, h, allow_omit_semi);
-    match item {
-      #stmt(s) -> (p3, s),
-      #tail(e) -> {
-        sp = match arena_expr_span(p3.arena, e) { #none -> start, s -> s };
-        stmt_alloc(p3, #expr(e), sp)
-      },
+    p2 = loop {
+      initial .q = p;
+      while at_kw(q, #local);
+      bstep = bump(q);
+      (q1, local_tok) = bstep;
+      q' = f_retired(q1, h, local_tok.span);
+    }.q;
+    if at_eof(p2) || at(p2, #rBrace) { stmt_alloc(p2, #error, start.merge(prev_span(p2))) } else {
+      (p3, item) = parse_block_item(p2, h, allow_omit_semi);
+      match item {
+        #stmt(s) -> (p3, s),
+        #tail(e) -> {
+          sp = match arena_expr_span(p3.arena, e) { #none -> start, s -> s };
+          stmt_alloc(p3, #expr(e), sp)
+        },
+      }
     }
   } else if tok_kind_eq(peek_at(p, 1), #kw(#initial)) {
     (p1, local_tok) = bump(p);

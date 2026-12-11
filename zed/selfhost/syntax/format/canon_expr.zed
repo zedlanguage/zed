@@ -214,9 +214,11 @@ local canon_expand_operator(c: CanonFmt, expr: Expr) -> CanonFmt = match expr {
   _ -> c,
 };
 
-/// Collects a fluent method chain (`>= 2` method calls) rooted at [id], returning `(root, reversed_steps)` or
+/// Collects any non-empty postfix chain rooted at [id], returning `(root, reversed_steps, is_fluent)` or
 /// `#none`.
-local collect_fluent_chain(c: CanonFmt, id: ExprId) -> (ExprId, [ChainStep]) | #none {
+///
+/// Mirrors `CanonFmt::collect_postfix_chain`.
+local collect_postfix_chain(c: CanonFmt, id: ExprId) -> (ExprId, [ChainStep], bool) | #none {
   st = loop {
     initial .steps: [ChainStep] = [];
     initial .method_count = 0;
@@ -255,7 +257,7 @@ local collect_fluent_chain(c: CanonFmt, id: ExprId) -> (ExprId, [ChainStep]) | #
       },
     };
   };
-  if st.method_count < 2 { #none } else {
+  if st.steps.len == 0 { #none } else {
     rev = loop {
       initial i = st.steps.len - 1;
       initial .acc: [ChainStep] = [];
@@ -263,8 +265,33 @@ local collect_fluent_chain(c: CanonFmt, id: ExprId) -> (ExprId, [ChainStep]) | #
       acc' = match st.steps[i] else #outOfBounds -> #none { #none -> acc, s -> acc.push(s) };
       i' = i - 1;
     }.acc;
-    (st.cur, rev)
+    (st.cur, rev, st.method_count >= 2)
   }
+}
+
+/// Formats a non-fluent postfix chain iteratively without recursive expression tasks.
+///
+/// Mirrors `CanonFmt::emit_plain_postfix_chain`.
+local emit_plain_postfix_chain(c: CanonFmt, root: ExprId, steps: [ChainStep]) -> CanonFmt {
+  c0 = canon_push_expr(c, root, prec_postfix(), false);
+  loop i {
+    initial .cur = c0;
+    while i < steps.len;
+    cur' = match steps[i] else #outOfBounds -> #none {
+      #none -> cur,
+      #method(m) -> {
+        ca = canon_push_sym(canon_push_text(cur, if m.mutable then "*." else "."), m.method);
+        match method_args(ca, m.id) { #none -> ca, args -> canon_push_expr_call_args(ca, m.id, args) }
+      },
+      #field(f) -> canon_push_sym(canon_push_text(cur, "."), f.name),
+      #safeField(f) -> canon_push_sym(canon_push_text(cur, "?."), f.name),
+      #readFacet(f) -> canon_push_sym(canon_push_text(cur, "::"), f.name),
+      #index(ix) -> canon_push_text(
+        canon_push_expr(canon_push_text(cur, "["), ix.index, prec_lambda(), false),
+        "]",
+      ),
+    };
+  }.cur
 }
 
 /// Returns the argument list of a `#methodCall` or `#mutMethodCall` node.
@@ -318,7 +345,7 @@ local emit_fluent_chain(c: CanonFmt, root: ExprId, steps: [ChainStep]) -> CanonF
 }
 
 /// Formats postfix calls, method chains, field/safe-field/facet reads, and indexing.
-local canon_expand_postfix(c: CanonFmt, id: ExprId, expr: Expr) -> CanonFmt = match collect_fluent_chain(
+local canon_expand_postfix(c: CanonFmt, id: ExprId, expr: Expr) -> CanonFmt = match collect_postfix_chain(
   c,
   id,
 ) {
@@ -330,44 +357,13 @@ local canon_expand_postfix(c: CanonFmt, id: ExprId, expr: Expr) -> CanonFmt = ma
       c3 = if wrap_field then canon_push_text(c2, ")") else c2;
       canon_push_expr_call_args(c3, id, cl.args)
     },
-    #methodCall(mc) -> {
-      c1 = canon_push_sym(
-        canon_push_text(canon_push_expr(c, mc.receiver, prec_postfix(), false), "."),
-        mc.method,
-      );
-      canon_push_expr_call_args(c1, id, mc.args)
-    },
-    #mutMethodCall(mc) -> {
-      c1 = canon_push_sym(
-        canon_push_text(canon_push_expr(c, mc.receiver, prec_postfix(), false), "*."),
-        mc.method,
-      );
-      canon_push_expr_call_args(c1, id, mc.args)
-    },
-    #field(f) -> canon_push_sym(
-      canon_push_text(canon_push_expr(c, f.receiver, prec_postfix(), false), "."),
-      f.field,
-    ),
-    #safeField(f) -> canon_push_sym(
-      canon_push_text(canon_push_expr(c, f.receiver, prec_postfix(), false), "?."),
-      f.field,
-    ),
-    #readFacet(f) -> canon_push_sym(
-      canon_push_text(canon_push_expr(c, f.receiver, prec_postfix(), false), "::"),
-      f.facet,
-    ),
-    #index(ix) -> canon_push_text(
-      canon_push_expr(
-        canon_push_text(canon_push_expr(c, ix.receiver, prec_postfix(), false), "["),
-        ix.index,
-        prec_lambda(),
-        false,
-      ),
-      "]",
-    ),
     _ -> c,
   },
-  (root, steps) -> emit_fluent_chain(c, root, steps),
+  (root, steps, is_fluent) -> if is_fluent then emit_fluent_chain(
+    c,
+    root,
+    steps,
+  ) else emit_plain_postfix_chain(c, root, steps),
 };
 
 /// Expands one expression task on [c].
@@ -397,6 +393,7 @@ canon_expand_expr(
       ) else canon_expand_string_interp(c1, si.parts),
       #bool(b) -> canon_push_text(c1, if b then "true" else "false"),
       #this -> canon_push_text(c1, "this"),
+      #hole -> canon_push_text(c1, "?"),
       #atom(s) -> canon_push_sym(canon_push_text(c1, "#"), s),
       #unary(_) -> canon_expand_operator(c1, expr),
       #binary(_) -> canon_expand_operator(c1, expr),

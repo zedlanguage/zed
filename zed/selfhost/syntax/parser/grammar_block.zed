@@ -193,29 +193,12 @@ parse_grammar_seq(p: Parser, buf: [Utf8String]) -> (Parser, [Utf8String]) {
 }
 
 /// Reports whether [sym] resolves to the contextual word `sep`.
-///
-/// Mirrors the Rust tests `self.interner.resolve(sym) == Some("sep")`.
-///
-/// ## Params
-/// - [p]: Parser state.
-/// - [sym]: Identifier symbol.
-///
-/// ## Returns
-/// `true` iff [sym] resolves to `"sep"`; `false` when it does not resolve.
 is_sep_sym(p: Parser, sym: SymId) -> bool = match interner_resolve(p.interner, sym) {
   #none -> false,
   text -> text == "sep",
 };
 
-/// Reports whether the current token can start a grammar item.
-///
-/// Mirrors `Parser::at_grammar_item_start`: a string literal, `(`, or an identifier other than `sep`.
-///
-/// ## Params
-/// - [p]: Parser state.
-///
-/// ## Returns
-/// `true` iff an item starts here.
+/// Reports whether the current token can start a grammar item (string literal, `(`, or non-`sep` name).
 at_grammar_item_start(p: Parser) -> bool = match peek(p) {
   #stringLit -> true,
   #lParen -> true,
@@ -224,14 +207,6 @@ at_grammar_item_start(p: Parser) -> bool = match peek(p) {
 };
 
 /// Reports whether the current token is the contextual word `sep`.
-///
-/// Mirrors `Parser::peek_is_sep`.
-///
-/// ## Params
-/// - [p]: Parser state.
-///
-/// ## Returns
-/// `true` iff the current token is an identifier spelled `sep`.
 peek_is_sep(p: Parser) -> bool = match peek(p) { #ident(sym) -> is_sep_sym(p, sym), _ -> false };
 
 /// Parses `GItem = (Name ':')? GPrimary ('*' | '+' | '?')? ('sep' GPrimary)? ('with' FacetCall)*`.
@@ -343,17 +318,7 @@ parse_grammar_facet_call(p: Parser, buf: [Utf8String]) -> (Parser, [Utf8String])
   }
 }
 
-/// Reports whether no space is written after token kind [prev].
-///
-/// Mirrors the `tight_after_prev` test of `Parser::push_facet_tokens`: after `(`, `[`, `.`, `::`, and after a
-/// unary `-` (one that follows `(`, `[`, `,`, or `:`).
-///
-/// ## Params
-/// - [prev]: Kind of the previous token.
-/// - [prev2]: Kind of the token before [prev], or `#none`.
-///
-/// ## Returns
-/// `true` iff the next token is written without a leading space.
+/// Reports whether no space is written after token kind [prev] (`(`, `[`, `.`, `::`, or unary `-`).
 facet_tight_after(prev: TokenKind, prev2: TokenKind | #none) -> bool = match prev {
   #lParen -> true,
   #lBracket -> true,
@@ -363,15 +328,7 @@ facet_tight_after(prev: TokenKind, prev2: TokenKind | #none) -> bool = match pre
   _ -> false,
 };
 
-/// Reports whether no space is written before token kind [cur].
-///
-/// Mirrors the `tight_before_cur` test of `Parser::push_facet_tokens`: before `)`, `]`, `,`, `.`, `:`, `::`.
-///
-/// ## Params
-/// - [cur]: Kind of the current token.
-///
-/// ## Returns
-/// `true` iff [cur] is written without a leading space.
+/// Reports whether no space is written before token kind [cur] (`)`, `]`, `,`, `.`, `:`, `::`).
 facet_tight_before(cur: TokenKind) -> bool = match cur {
   #rParen -> true,
   #rBracket -> true,
@@ -423,10 +380,17 @@ push_facet_tokens(p: Parser, buf: [Utf8String], open_pos: int, close_pos: int) -
   r.b
 }
 
-/// Parses `GPrimary = STRING | !'sep' Name | '(' GAlt ')'`.
+/// Reports whether [sym] resolves to the contextual word `bytes`.
+local is_bytes_sym(p: Parser, sym: SymId) -> bool = match interner_resolve(p.interner, sym) {
+  #none -> false,
+  text -> text == "bytes",
+};
+
+/// Parses `GPrimary = STRING | 'bytes' '(' ... ')' | !'sep' Name | '(' GAlt ')'`.
 ///
-/// Mirrors `Parser::parse_grammar_primary`. A string literal is copied with its quotes; a rule name is copied
-/// by its text; any other token, including `sep`, records an error and is not consumed.
+/// Mirrors `Parser::parse_grammar_primary`. A string literal is copied with its quotes; `bytes(...)` copies
+/// its parenthesized byte literal arguments verbatim; a rule name is copied by its text; any other token,
+/// including `sep`, records an error and is not consumed.
 ///
 /// ## Params
 /// - [p]: Parser state.
@@ -441,7 +405,24 @@ parse_grammar_primary(p: Parser, buf: [Utf8String]) -> (Parser, [Utf8String]) {
       (p1, tok) = bump(p);
       (p1, buf.push(slice_span(p1, tok.span)))
     },
-    #ident(sym) -> if is_sep_sym(p, sym) { (error_unexpected(p, msg, current(p)), buf) } else {
+    #ident(sym) -> if is_bytes_sym(p, sym) && tok_kind_eq(peek_at(p, 1), #lParen) {
+      (p1, _tok) = bump(p);
+      b1 = buf.push("bytes");
+      open_pos = p1.pos;
+      match find_matching_paren(p1, open_pos) {
+        #none -> {
+          (p2, open) = expect(p1, #lParen);
+          match open {
+            #none -> (p2, b1),
+            open_tok -> {
+              (p3, _c) = expect_close(p2, "(", open_tok.span, #rParen);
+              (p3, b1)
+            },
+          }
+        },
+        close_pos -> (p1 with { pos = close_pos + 1 }, push_facet_tokens(p1, b1, open_pos, close_pos)),
+      }
+    } else if is_sep_sym(p, sym) { (error_unexpected(p, msg, current(p)), buf) } else {
       (p1, _tok) = bump(p);
       (p1, buf.push(interner_resolve_or_empty(p1.interner, sym)))
     },

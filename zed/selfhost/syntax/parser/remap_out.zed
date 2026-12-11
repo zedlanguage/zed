@@ -1,0 +1,391 @@
+//! Output-clause and lookahead helpers for calculus-register `as`/`into` collection remapping
+//! (`zed/selfhost/syntax/parser/remap_out.zed`).
+//!
+//! Mirrors: crates/zed-syntax/src/parser/remap.rs
+
+import intern.interner.{SymId};
+
+import span.types.{Span};
+
+import syntax.ast.{arena_alloc_expr, arena_expr, arena_expr_span};
+
+import syntax.ast.expr.{Expr};
+
+import syntax.ast.expr_ops.{BinOp};
+
+import syntax.ast.ids.{ExprId};
+
+import syntax.ast.remap.{RemapOutLevel};
+
+import syntax.parser.core.{Parser};
+
+import syntax.parser.core_cursor.{
+  at,
+  at_eof,
+  bump,
+  current,
+  eat,
+  error_unexpected,
+  expect,
+  expect_close,
+  find_matching_paren,
+  peek,
+  peek_at,
+  prev_span,
+};
+
+import syntax.parser.core_ops.{bp_reduce};
+
+import syntax.parser.display_lookahead.{kind_at, kind_at_is};
+
+import syntax.parser.hooks.{ParseHooks};
+
+import syntax.token_eq.{tok_kind_eq};
+
+/// Parsed output side of a calculus-register `into` clause.
+///
+/// Mirrors `ParsedRemapOut`.
+///
+/// ## Fields
+/// - [keys]: Ordered output key levels.
+/// - [tupled]: `true` when output keys were written as a single tuple `(e1, e2)`.
+/// - [val_label]: Optional explicit label on the output leaf value.
+/// - [val]: Output leaf value expression.
+/// - [reducer]: Optional trailing reduction operator expression.
+/// - [into_paren]: `true` when the `into (...)` clause was wrapped in outer parentheses.
+struct ParsedRemapOut {
+  keys: [RemapOutLevel],
+  tupled: bool,
+  val_label: SymId | #none,
+  val: ExprId,
+  reducer: ExprId | #none,
+  into_paren: bool,
+}
+
+/// Allocates an expression node in [p]'s arena.
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [node]: Expression node.
+/// - [span]: Source span.
+///
+/// ## Returns
+/// Updated parser and allocated [ExprId].
+remap_alloc_expr(p: Parser, node: Expr, span: Span) -> (Parser, ExprId) {
+  (a, id) = arena_alloc_expr(p.arena, node, span);
+  (p with { arena = a }, id)
+}
+
+/// Parses optional outer `(...)` wrapping around the `into` output pattern.
+///
+/// Mirrors `Parser::parse_remap_out_clause`.
+///
+/// ## Params
+/// - [p]: Parser state after `into`.
+/// - [h]: Hook record.
+/// - [in_head]: Whether inside an `if`/`match`/`for` head.
+///
+/// ## Returns
+/// Updated parser and parsed [ParsedRemapOut] or `#none`.
+parse_remap_out_clause(p: Parser, h: ParseHooks, in_head: bool) -> (
+  Parser,
+  ParsedRemapOut | #none,
+) = if is_wrapped_into_paren(p, p.pos) {
+  (p1, open_tok) = bump(p);
+  (p2, res) = parse_remap_out_pattern(p1, h, in_head);
+  (p3, _close) = expect_close(p2, "(", open_tok.span, #rParen);
+  match res { #none -> (p3, #none), out -> (p3, out with { into_paren = true }) }
+} else { parse_remap_out_pattern(p, h, in_head) };
+
+/// Parses `e1 -> e2 -> v' [>< op]` or `(k1: e1, k2: e2) -> v' [>< op]`.
+///
+/// Mirrors `Parser::parse_remap_out_pattern`.
+local parse_remap_out_pattern(p: Parser, h: ParseHooks, in_head: bool) -> (
+  Parser,
+  ParsedRemapOut | #none,
+) = if is_labeled_tuple_key_start(p, p.pos) {
+  (p1, keys_opt) = parse_labeled_tuple_keys(p, h, in_head);
+  match keys_opt {
+    #none -> (p1, #none),
+    keys -> {
+      (p2, arr) = expect(p1, #arrow);
+      match arr {
+        #none -> (p2, #none),
+        _ -> {
+          (p3, val_label) = eat_remap_label(p2);
+          (p4, val, reducer) = parse_remap_leaf(p3, h, in_head);
+          (p4, ParsedRemapOut(keys:, tupled: true, val_label:, val:, reducer:, into_paren: false))
+        },
+      }
+    },
+  }
+} else {
+  f_pratt = h.expr.parse_pratt;
+  r = loop {
+    initial .q = p;
+    initial .levels: [RemapOutLevel] = [];
+    initial .done = false;
+    initial .res: ParsedRemapOut | #none = #none;
+    while !done;
+    seg_start = current(q).span;
+    lstep = eat_remap_label(q);
+    (q1, label) = lstep;
+    estep = f_pratt(q1, h, bp_reduce() + 1, in_head);
+    (q2, expr) = estep;
+    seg_span = seg_start.merge(prev_span(q2));
+    astep = eat(q2, #arrow);
+    (q3, arr) = astep;
+    match arr {
+      #none -> {
+        fstep = finish_remap_leaf(q3, h, expr, in_head);
+        (q4, out_val, reducer) = fstep;
+        if levels.len == 0 {
+          q' = error_unexpected(q4, "`<key> -> <val>` pattern after `into`", current(q4));
+          done' = true;
+        } else {
+          (keys, tupled) = unpack_single_tuple_key(q4, levels);
+          q' = q4;
+          res' = ParsedRemapOut(keys:, tupled:, val_label: label, val: out_val, reducer:, into_paren: false);
+          done' = true;
+        };
+      },
+      _ -> {
+        q' = q3;
+        levels' = levels.push(RemapOutLevel(label:, expr:, span: seg_span));
+      },
+    };
+  };
+  match r.res { #none -> (r.q, #none), out -> (r.q, out) }
+};
+
+/// Consumes an optional `label:` prefix inside an `into` output level.
+local eat_remap_label(p: Parser) -> (Parser, SymId | #none) = match peek(p) {
+  #ident(lbl) -> if tok_kind_eq(peek_at(p, 1), #colon) {
+    (p1, _) = bump(p);
+    (p2, _) = bump(p1);
+    (p2, lbl)
+  } else { (p, #none) },
+  _ -> (p, #none),
+};
+
+/// Parses a labeled tuple output key list `(a: e1, b: e2)`.
+local parse_labeled_tuple_keys(p: Parser, h: ParseHooks, in_head: bool) -> (Parser, [RemapOutLevel] | #none) {
+  (p1, open_tok) = bump(p);
+  f_pratt = h.expr.parse_pratt;
+  r = loop {
+    initial .q = p1;
+    initial .keys: [RemapOutLevel] = [];
+    initial .go = true;
+    while go && !at(q, #rParen) && !at_eof(q);
+    st_span = current(q).span;
+    lstep = eat_remap_label(q);
+    (q1, label) = lstep;
+    estep = f_pratt(q1, h, bp_reduce() + 1, in_head);
+    (q2, expr) = estep;
+    span = st_span.merge(prev_span(q2));
+    cstep = eat(q2, #comma);
+    (q3, comma) = cstep;
+    q' = q3;
+    keys' = keys.push(RemapOutLevel(label:, expr:, span:));
+    go' = match comma { #none -> false, _ -> true };
+  };
+  (p2, _close) = expect_close(r.q, "(", open_tok.span, #rParen);
+  if r.keys.len >= 2 then (p2, r.keys) else (p2, #none)
+}
+
+/// Unpacks a single unlabeled tuple output key `(e1, e2)` into tupled [RemapOutLevel] entries.
+local unpack_single_tuple_key(p: Parser, levels: [RemapOutLevel]) -> ([RemapOutLevel], bool) = if levels.len
+  == 1 {
+  match levels[0] else #outOfBounds -> #none {
+    #none -> (levels, false),
+    lv -> match lv.label {
+      #none -> match arena_expr(p.arena, lv.expr) {
+        #tuple(elems) -> if elems.len >= 2 {
+          unpacked = loop i {
+            initial .out: [RemapOutLevel] = [];
+            while i < elems.len;
+            e = elems[i] else #outOfBounds -> -1;
+            sp = match arena_expr_span(p.arena, e) { #none -> lv.span, s -> s };
+            out' = out.push(RemapOutLevel(label: #none, expr: e, span: sp));
+          }.out;
+          (unpacked, true)
+        } else { (levels, false) },
+        _ -> (levels, false),
+      },
+      _ -> (levels, false),
+    },
+  }
+} else { (levels, false) };
+
+/// Parses a remap leaf expression and optional `>< reducer`.
+local parse_remap_leaf(p: Parser, h: ParseHooks, in_head: bool) -> (Parser, ExprId, ExprId | #none) {
+  f_pratt = h.expr.parse_pratt;
+  (p1, expr) = f_pratt(p, h, bp_reduce() + 1, in_head);
+  finish_remap_leaf(p1, h, expr, in_head)
+}
+
+/// Attaches a trailing `>< reducer` or unwraps an already-parsed `#reduce` binary node.
+local finish_remap_leaf(p: Parser, h: ParseHooks, expr: ExprId, in_head: bool) -> (
+  Parser,
+  ExprId,
+  ExprId | #none,
+) {
+  (p1, red_tok) = eat(p, #reduce);
+  match red_tok {
+    #none -> match arena_expr(p1.arena, expr) {
+      #binary(b) -> if b.op == #reduce then (p1, b.lhs, b.rhs) else (p1, expr, #none),
+      _ -> (p1, expr, #none),
+    },
+    _ -> {
+      (p2, red) = parse_remap_reducer_rhs(p1, h, in_head);
+      (p2, expr, red)
+    },
+  }
+}
+
+/// Parses the RHS of `><`: bare `+`/`*`/`++`/`&&`/`||` (normalized to `#opFunc`) or a postfix expression.
+local parse_remap_reducer_rhs(p: Parser, h: ParseHooks, in_head: bool) -> (Parser, ExprId) {
+  tok = current(p);
+  bare: BinOp | #none = match tok.kind {
+    #plus -> #add,
+    #star -> #mul,
+    #plusPlus -> #concat,
+    #ampAmp -> #and,
+    #pipePipe -> #or,
+    _ -> #none,
+  };
+  match bare {
+    #none -> {
+      f_postfix = h.expr.parse_postfix;
+      f_postfix(p, h, in_head)
+    },
+    op -> {
+      (p1, _) = bump(p);
+      remap_alloc_expr(p1, #opFunc(op), tok.span)
+    },
+  }
+}
+
+/// Reports whether `(` at [open_pos] contains a top-level `->` before its matching `)`, jumping nested
+/// bracket groups in `O(1)`.
+///
+/// Mirrors `Parser::paren_contains_top_arrow`.
+///
+/// ## Params
+/// - [p]: Parser state.
+/// - [open_pos]: Token index of `(`.
+///
+/// ## Returns
+/// `true` iff a top-level `->` appears inside the matched parentheses.
+paren_contains_top_arrow(p: Parser, open_pos: int) -> bool = if !kind_at_is(p, open_pos, #lParen) {
+  false
+} else {
+  match find_matching_paren(p, open_pos) {
+    #none -> false,
+    close -> loop {
+      initial i = open_pos + 1;
+      initial .found = false;
+      initial done = false;
+      while !done && i < close;
+      match kind_at(p, i) {
+        #lParen -> match find_matching_paren(p, i) {
+          #none -> {
+            done' = true;
+          },
+          nx -> {
+            i' = nx + 1;
+          },
+        },
+        #lBracket -> match find_matching_paren(p, i) {
+          #none -> {
+            done' = true;
+          },
+          nx -> {
+            i' = nx + 1;
+          },
+        },
+        #lBrace -> match find_matching_paren(p, i) {
+          #none -> {
+            done' = true;
+          },
+          nx -> {
+            i' = nx + 1;
+          },
+        },
+        #arrow -> {
+          found' = true;
+          done' = true;
+        },
+        _ -> {
+          i' = i + 1;
+        },
+      };
+    }.found,
+  }
+};
+
+/// Reports whether `(` at [open_pos] wraps the entire `into (...)` clause rather than a leading tuple key.
+local is_wrapped_into_paren(p: Parser, open_pos: int) -> bool = if !paren_contains_top_arrow(p, open_pos) {
+  false
+} else {
+  match find_matching_paren(p, open_pos) { #none -> false, close -> !kind_at_is(p, close + 1, #arrow) }
+};
+
+/// Reports whether `(` at [open_pos] begins a labeled tuple output key `(a: e1, b: e2) -> ...`, jumping
+/// nested groups in `O(1)`.
+local is_labeled_tuple_key_start(p: Parser, open_pos: int) -> bool = if !kind_at_is(p, open_pos, #lParen) {
+  false
+} else {
+  match find_matching_paren(p, open_pos) {
+    #none -> false,
+    close -> if !kind_at_is(p, close + 1, #arrow) { false } else {
+      st = loop {
+        initial i = open_pos + 1;
+        initial .has_comma = false;
+        initial .has_label = false;
+        initial .ok = true;
+        while ok && i < close;
+        match kind_at(p, i) {
+          #lParen -> match find_matching_paren(p, i) {
+            #none -> {
+              ok' = false;
+            },
+            nx -> {
+              i' = nx + 1;
+            },
+          },
+          #lBracket -> match find_matching_paren(p, i) {
+            #none -> {
+              ok' = false;
+            },
+            nx -> {
+              i' = nx + 1;
+            },
+          },
+          #lBrace -> match find_matching_paren(p, i) {
+            #none -> {
+              ok' = false;
+            },
+            nx -> {
+              i' = nx + 1;
+            },
+          },
+          #comma -> {
+            has_comma' = true;
+            i' = i + 1;
+          },
+          #ident(_) -> if i + 1 < close && kind_at_is(p, i + 1, #colon) {
+            has_label' = true;
+            i' = i + 2;
+          } else {
+            i' = i + 1;
+          },
+          _ -> {
+            i' = i + 1;
+          },
+        };
+      };
+      st.ok && st.has_comma && st.has_label
+    },
+  }
+};

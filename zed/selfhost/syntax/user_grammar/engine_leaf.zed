@@ -14,9 +14,11 @@ import syntax.user_grammar.engine_doc.{join_str_parts};
 import syntax.user_grammar.error.{format_debug_str};
 
 import syntax.user_grammar.float_ieee.{
+  canon_f32_nan_bits,
   canon_f64_nan_bits,
+  canonicalize_f32_bits,
   canonicalize_f64_bits,
-  f64_bits_to_f32_bits,
+  parse_dec_f32_bits,
   parse_dec_f64_bits,
 };
 
@@ -88,9 +90,9 @@ match_text_scalar(bs: Bytes, pos: int, sc: ScalarType) -> (int, ScalarValue) | #
       #none -> #none,
       (end, bits) -> (end, #f64Bits(canonicalize_f64_bits(bits))),
     },
-    #f32 -> match scan_float_f64_bits(bs, pos) {
+    #f32 -> match scan_float_f32_bits(bs, pos) {
       #none -> #none,
-      (end, bits) -> (end, #f32Bits(f64_bits_to_f32_bits(bits))),
+      (end, bits) -> (end, #f32Bits(canonicalize_f32_bits(bits))),
     },
     _ -> match scan_signed_i64(bs, pos) { #none -> #none, (end, v) -> (end, #int(v)) },
   }
@@ -129,6 +131,20 @@ local scan_signed_i64(bs: Bytes, pos: int) -> (int, int) | #none {
   if !r.ok || r.i == d0 { #none } else { (r.i, if neg then 0 - r.mag else r.mag) }
 }
 
+/// Scans the end byte offset of a numeric decimal float lexeme at [pos], or `#none`.
+///
+/// Mirrors `scan_float_num_end`.
+local scan_float_num_end(bs: Bytes, pos: int) -> int | #none {
+  d0 = if pos < bs.len && (bs[pos] else #outOfBounds -> 0) == 45 then pos + 1 else pos;
+  i1 = scan_digits(bs, d0);
+  if i1 == d0 { #none } else {
+    i2 = if i1 + 1 < bs.len
+      && (bs[i1] else #outOfBounds -> 0) == 46
+      && is_ascii_digit(bs[i1 + 1] else #outOfBounds -> 0) { scan_digits(bs, i1 + 1) } else { i1 };
+    scan_opt_exp(bs, i2)
+  }
+}
+
 /// Scans a text `f64` literal (`-inf`, `inf`, `-nan`, `nan`, or decimal float) at [pos] in [bs].
 ///
 /// Mirrors `scan_float_f64`.
@@ -147,14 +163,34 @@ local scan_float_f64_bits(bs: Bytes, pos: int) -> (int, int) | #none {
   ) { (pos + 3, 0x7FF0_0000_0000_0000) } else if bytes_starts_ascii(bs, pos, "-nan") {
     (pos + 4, canon_f64_nan_bits())
   } else if bytes_starts_ascii(bs, pos, "nan") { (pos + 3, canon_f64_nan_bits()) } else {
-    d0 = if pos < bs.len && (bs[pos] else #outOfBounds -> 0) == 45 then pos + 1 else pos;
-    i1 = scan_digits(bs, d0);
-    if i1 == d0 { #none } else {
-      i2 = if i1 + 1 < bs.len
-        && (bs[i1] else #outOfBounds -> 0) == 46
-        && is_ascii_digit(bs[i1 + 1] else #outOfBounds -> 0) { scan_digits(bs, i1 + 1) } else { i1 };
-      i3 = scan_opt_exp(bs, i2);
-      match parse_dec_f64_bits(bs, pos, i3) { #none -> #none, bits -> (i3, bits) }
+    match scan_float_num_end(bs, pos) {
+      #none -> #none,
+      end -> match parse_dec_f64_bits(bs, pos, end) { #none -> #none, bits -> (end, bits) },
+    }
+  }
+}
+
+/// Scans a text `f32` literal (`-inf`, `inf`, `-nan`, `nan`, or decimal float) directly into `f32` bits.
+///
+/// Mirrors `scan_float_f32` without double rounding through `f64`.
+///
+/// ## Params
+/// - [bs]: Input bytes.
+/// - [pos]: Start byte offset.
+///
+/// ## Returns
+/// `(end_pos, f32_bits)` or `#none`.
+local scan_float_f32_bits(bs: Bytes, pos: int) -> (int, int) | #none {
+  if bytes_starts_ascii(bs, pos, "-inf") { (pos + 4, 0xFF80_0000) } else if bytes_starts_ascii(
+    bs,
+    pos,
+    "inf",
+  ) { (pos + 3, 0x7F80_0000) } else if bytes_starts_ascii(bs, pos, "-nan") {
+    (pos + 4, canon_f32_nan_bits())
+  } else if bytes_starts_ascii(bs, pos, "nan") { (pos + 3, canon_f32_nan_bits()) } else {
+    match scan_float_num_end(bs, pos) {
+      #none -> #none,
+      end -> match parse_dec_f32_bits(bs, pos, end) { #none -> #none, bits -> (end, bits) },
     }
   }
 }

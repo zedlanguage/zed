@@ -59,6 +59,7 @@ local leading_token_postfix_child(arena: AstArena, id: ExprId) -> (ExprId, int) 
   #with(w) -> (w.base, prec_reduce()),
   #withFacet(w) -> (w.base, prec_reduce()),
   #without(w) -> (w.base, prec_reduce()),
+  #remap(r) -> (r.source, prec_reduce()),
   #else(el) -> (el.expr, prec_else() + 1),
   _ -> #none,
 };

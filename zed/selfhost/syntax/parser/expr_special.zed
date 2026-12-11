@@ -30,6 +30,8 @@ import syntax.parser.core_ops.{bp_infix, bp_range, bp_reduce, bp_rel};
 
 import syntax.parser.hooks.{ParseHooks};
 
+import syntax.parser.remap.{parse_remap_tail};
+
 /// Allocates [node] at [span] in the parser's arena.
 ///
 /// Mirrors `self.arena.alloc_expr(node, span)`.
@@ -184,6 +186,9 @@ try_parse_reduce_tier(
   } else if at_kw(p, #without) {
     f_without = h.stmt.parse_without_tail;
     (p1, next) = f_without(p, h, start, lhs);
+    (p1, (next, bp_reduce(), #none))
+  } else if at_kw(p, #as) {
+    (p1, next) = parse_remap_tail(p, h, start, lhs, in_head);
     (p1, (next, bp_reduce(), #none))
   } else {
     (p1, reduce_tok) = eat(p, #reduce);

@@ -7,11 +7,17 @@
 //! its body, so the entry is dropped exactly when the body is finished. Lambdas are not entered. Each
 //! expression costs `$O(\text{children})$`.
 
+import intern.interner.{SymId};
+
 import span.types.{Span, span_synthetic};
 
 import syntax.ast.{arena_expr, arena_expr_span};
 
+import syntax.ast.decl_annot.{BindTarget};
+
 import syntax.ast.expr.{Expr, ExprBlock, ForGen};
+
+import syntax.ast.remap.{remap_child_exprs};
 
 import syntax.ast.expr_ops.{CallArg, ElseArm, FieldUpdate, MatchArm, RecordField, StringPart};
 
@@ -93,9 +99,12 @@ scanner_scan_expr_node(
   ),
   #match(m) -> scanner_push_match_arms(scanner_push_expr(s, m.scrutinee, n), m.arms, n),
   #for(fr) -> {
-    // A `for` body keeps the nested flag of the `for` itself.
+    // Iterators evaluate in the enclosing scope; `for` binders shadow outer loop variables across guard+body.
     s2 = scanner_push_for_iters(s, fr.gens, n);
-    scanner_push_expr(scanner_push_opt(s2, fr.guard, n), fr.body, n)
+    shadows = collect_for_binder_shadows(fr.gens);
+    s3 = s2 with { pending = s2.pending.push(#pushShadow(shadows)) };
+    s4 = scanner_push_expr(scanner_push_opt(s3, fr.guard, n), fr.body, n);
+    s4 with { pending = s4.pending.push(#popShadow) }
   },
   #mutMethodCall(m) -> scanner_scan_mut_method_call(s, id, m.receiver, m.args, span, n),
   _other -> scanner_push_other_expr_children(s, expr, n),
@@ -145,6 +154,22 @@ scanner_push_match_arms(s: NestedLoopScanner, arms: [MatchArm], n: bool) -> Nest
     arm -> scanner_push_expr(scanner_push_opt(cur, arm.guard, n), arm.body, n),
   };
 }.cur;
+
+/// Collects all named binder symbols introduced by `for` generator clauses [gens].
+///
+/// Mirrors the `shadows` collector in the `Expr::For` arm of `NestedLoopScanner::scan_expr`.
+local collect_for_binder_shadows(gens: [ForGen]) -> [SymId] = loop i {
+  initial .out: [SymId] = [];
+  while i < gens.len;
+  out' = match gens[i] else #outOfBounds -> #none {
+    #none -> out,
+    g -> loop j {
+      initial .acc = out;
+      while j < g.binders.len;
+      acc' = match g.binders[j] else #outOfBounds -> #wild { #wild -> acc, #name(sym) -> acc.push(sym) };
+    }.acc,
+  };
+}.out;
 
 /// Queues the iterator of every generator clause.
 ///
@@ -287,6 +312,7 @@ scanner_push_extra_expr_children(
   #stringInterp(si) -> scanner_push_interp_holes(s, si.parts, n),
   #record(fields) -> scanner_push_record_values(s, fields, n),
   #with(wi) -> scanner_push_update_values(scanner_push_expr(s, wi.base, n), wi.updates, n),
+  #remap(r) -> scanner_push_exprs(s, remap_child_exprs(r), n),
   #display(d) -> match d { #map(entries) -> scanner_push_map_entries(s, entries, n), _other -> s },
   _other -> s,
 };

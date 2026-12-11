@@ -9,17 +9,14 @@ import syntax.ast.decl_annot.{Annot};
 import syntax.ast.expr.{Expr, ForGen};
 
 import syntax.ast.expr_ops.{
-  BinOp,
   DisplayExpr,
   ElseArm,
   FieldUpdate,
   MatchArm,
-  ParBoolOp,
   Param,
   RecordField,
   StringPart,
   bin_op_as_str,
-  par_bool_op_as_str,
   range_kind_as_str,
 };
 
@@ -49,7 +46,12 @@ import syntax.format.fmt_core.{
   fmt_sym,
 };
 
-import syntax.format.gen.{fmt_expand_loop, fmt_expand_mut_method_call, fmt_expand_with_facet};
+import syntax.format.gen.{
+  fmt_expand_loop,
+  fmt_expand_mut_method_call,
+  fmt_expand_par_bool,
+  fmt_expand_with_facet,
+};
 
 import syntax.format.prec.{
   binary_lhs_min_prec_of,
@@ -62,9 +64,10 @@ import syntax.format.prec.{
 
 import syntax.format.prec_lead.{annot_operand_needs_parens};
 
+import syntax.format.remap.{fmt_expand_remap};
+
 import syntax.format.prec_const.{
   bin_prec_bounds,
-  par_bool_prec,
   prec_else,
   prec_infix,
   prec_lambda,
@@ -95,21 +98,21 @@ local fmt_push_arrow_body(f: Fmt, body: ExprId, min_prec: int, ind: int) -> Fmt 
   }
 }
 
-/// Formats a binary expression with canonical tight `^` and spaced other operators.
-local fmt_expand_binary(f: Fmt, op: BinOp, lhs: ExprId, rhs: ExprId, ind: int) -> Fmt {
-  (lp, rp) = bin_prec_bounds(op);
-  f1 = fmt_push_expr(f, lhs, binary_lhs_min_prec_of(f.arena, op, lhs, lp), ind, false);
-  f2 = if op == #pow then fmt_push_str(f1, "^") else fmt_push_str(f1, " " ++ bin_op_as_str(op) ++ " ");
-  fmt_push_expr(f2, rhs, rp, ind, false)
-}
-
 /// Formats unary, binary, `is`, range, and infix-call operators.
 local fmt_expand_operator(f: Fmt, expr: Expr, ind: int) -> Fmt = match expr {
-  #unary(u) -> {
-    op_str = match u.op { #neg -> "-", #not -> "!" };
-    fmt_push_expr(fmt_push_str(f, op_str), u.operand, prec_prefix(), ind, false)
+  #unary(u) -> fmt_push_expr(
+    fmt_push_str(f, match u.op { #neg -> "-", #not -> "!" }),
+    u.operand,
+    prec_prefix(),
+    ind,
+    false,
+  ),
+  #binary(b) -> {
+    (lp, rp) = bin_prec_bounds(b.op);
+    f1 = fmt_push_expr(f, b.lhs, binary_lhs_min_prec_of(f.arena, b.op, b.lhs, lp), ind, false);
+    f2 = if b.op == #pow then fmt_push_str(f1, "^") else fmt_push_str(f1, " " ++ bin_op_as_str(b.op) ++ " ");
+    fmt_push_expr(f2, b.rhs, rp, ind, false)
   },
-  #binary(b) -> fmt_expand_binary(f, b.op, b.lhs, b.rhs, ind),
   #is(e) -> {
     f1 = fmt_push_expr(f, e.expr, prec_rel() + 1, ind, false);
     fmt_push_ty(fmt_push_str(f1, if e.negated then " is not " else " is "), e.ty, tprec_union())
@@ -380,18 +383,6 @@ local fmt_expand_for(f: Fmt, gens: [ForGen], guard: ExprId | #none, body: ExprId
   fmt_push_expr(fmt_push_str(f2, " "), body, prec_lambda(), ind, false)
 }
 
-/// Formats a parallel boolean chain `a &&& b` / `a ||| b`.
-local fmt_expand_par_bool(f: Fmt, op: ParBoolOp, operands: [ExprId], ind: int) -> Fmt {
-  child_prec = par_bool_prec(op) + 1;
-  sep = " " ++ par_bool_op_as_str(op) ++ " ";
-  loop i {
-    initial .cur = f;
-    while i < operands.len;
-    c1 = if i > 0 then fmt_push_str(cur, sep) else cur;
-    cur' = fmt_push_expr(c1, operands[i] else #outOfBounds -> -1, child_prec, ind, false);
-  }.cur
-}
-
 /// Formats an annotated expression `@a @b(x) expr`.
 local fmt_expand_annotated_expr(f: Fmt, id: ExprId, annots: [Annot], expr: ExprId, ind: int) -> Fmt {
   f1 = loop ai {
@@ -476,7 +467,9 @@ local fmt_expand_expr_body(f: Fmt, id: ExprId, expr: Expr, ind: int) -> Fmt = ma
   #loop(lp) -> fmt_expand_loop(f, lp.step_var, lp.body, ind),
   #parBool(pb) -> fmt_expand_par_bool(f, pb.op, pb.operands, ind),
   #annotated(an) -> fmt_expand_annotated_expr(f, id, an.annots, an.expr, ind),
+  #remap(r) -> fmt_expand_remap(f, r, ind),
   #opFunc(op) -> fmt_push_str(f, "(" ++ bin_op_as_str(op) ++ ")"),
+  #hole -> fmt_push_str(f, "?"),
   #error -> fmt_push_str(f, "/* error */"),
 };
 

@@ -8,7 +8,7 @@
 
 import intern.interner.{interner_len, interner_new, sym_id};
 
-import span.types.{Span, file_id_new};
+import span.types.{Span, file_id_new, span_synthetic};
 
 import syntax.token.{FloatSuffix, float_suffix_split};
 
@@ -32,6 +32,7 @@ import syntax.ast.dot_assign_arena.{
   arena_is_stmt_exposed,
   arena_linked_prelude_start,
   arena_stmt_ack_target,
+  arena_stmt_target_exposed,
 };
 
 import syntax.ast.expr_ops.{call_arg_is_rest, sort_dir_as_str};
@@ -50,7 +51,13 @@ import syntax.ast.gen_keys.{IndexKey, index_key_span};
 
 import syntax.ast.gen_walk.{analyze_loop_syntax};
 
-import syntax.ast.spec_meta_arena.{arena_is_erased_param};
+import syntax.ast.remap.{RemapBinder, RemapClause, remap_child_exprs_rev};
+
+import syntax.ast.spec_meta_arena.{
+  arena_inherited_interface_fields,
+  arena_interface_imported_field_bindings,
+  arena_is_erased_param,
+};
 
 import syntax.ast.ty_pat_refine.{float_class_as_str, refine_cmp_op_as_str, refine_measure_as_str};
 
@@ -435,5 +442,21 @@ probe_api_prelude(src: Utf8String, prelude_off: int, dot: bool) -> (int | #none,
   mode: SyntaxMode = if dot then #dotAssign else #legacy;
   start: int | #none = if prelude_off < 0 then #none else prelude_off;
   (it, out) = parse_module_with_prelude(file_id_new(0), src, interner_new(), mode, start);
+  _ = arena_stmt_target_exposed(out.arena, 0, 0);
+  _ = arena_inherited_interface_fields(out.arena, sym_id(0));
+  _ = arena_interface_imported_field_bindings(out.arena, []);
+  _ = remap_child_exprs_rev(
+    RemapClause(
+      source: 0,
+      key_binders: [],
+      input_tupled: false,
+      val_binder: RemapBinder(name: #none, span: span_synthetic()),
+      out_keys: [],
+      output_tupled: false,
+      val_label: #none,
+      out_val: 0,
+      reducer: #none,
+    ),
+  );
   (arena_linked_prelude_start(out.arena), out, interner_len(it))
 }

@@ -144,15 +144,15 @@ prelude_facet_defs() -> [FacetDef] {
   fpre.prelude_facet_defs()
 }
 
-/// Returns all 34 normative language-defined facts (`design/04-04 §2.4`).
+/// Returns all 35 normative language-defined facts (`design/04-04 §2.4`, `design/05-09 §2`).
 ///
 /// ## Returns
-/// 34-element `[LangFactDef]` array.
+/// 35-element `[LangFactDef]` array.
 language_defined_facts() -> [LangFactDef] {
   fpf.language_defined_facts()
 }
 
-/// Creates an empty [FacetRegistry] preloaded only with the 34 language-defined facts.
+/// Creates an empty [FacetRegistry] preloaded only with the 35 language-defined facts.
 ///
 /// ## Returns
 /// Empty [FacetRegistry].
@@ -160,7 +160,7 @@ facet_registry_empty() -> FacetRegistry {
   freg.facet_registry_empty()
 }
 
-/// Creates a [FacetRegistry] pre-populated with all 24 prelude facets and 34 language facts.
+/// Creates a [FacetRegistry] pre-populated with all 25 prelude facets and 35 language facts.
 ///
 /// ## Returns
 /// Prelude [FacetRegistry].

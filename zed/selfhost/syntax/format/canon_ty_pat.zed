@@ -404,6 +404,7 @@ canon_expand_ty(c: CanonFmt, id: TypeId, min_prec: int) -> CanonFmt = match aren
       },
       #anyAtom -> canon_push_text(c1, "#_"),
       #infer -> canon_push_text(c1, "_"),
+      #hole -> canon_push_text(c1, "?"),
       #litInt(li) -> canon_push_signed_lit(c1, li.neg, li.text),
       #litRat(lr) -> canon_push_signed_lit(c1, lr.neg, lr.text),
       #litFloat(lf) -> canon_push_signed_lit(c1, lf.neg, lf.text),

@@ -35,19 +35,21 @@ struct DivisorChainClasses {
   mods: [int],
 }
 
-/// Counts integers in $[lo, hi]$ satisfying $x \equiv r \pmod m$ ($m \ge 1$).
+/// Counts integers in $[lo, hi]$ satisfying $x \equiv r \pmod m$ ($m = 0$ encodes singleton $\{r\}$).
 /// ## Params
 /// - [lo]: inclusive lower bound.
 /// - [hi]: inclusive upper bound.
-/// - [m]: positive modulus.
+/// - [m]: non-negative modulus (`0` for singleton).
 /// - [r]: canonical residue.
 /// ## Returns
 /// Exact count of progression members inside $[lo, hi]$.
-count_class_in_interval_impl(lo: int, hi: int, m: int, r: int) -> int {
+count_class_in_interval_impl(lo: int, hi: int, m: int, r: int) -> int = if m == 0 {
+  if r >= lo && r <= hi then 1 else 0
+} else {
   off = rem_positive(r - lo, m) else #nonPositiveModulus -> 0;
   first = lo + off;
   if first > hi { 0 } else { (floor_div(hi - first, m) else #divByZero -> 0) + 1 }
-}
+};
 
 /// Returns `true` iff [iv] has an infinite lower or upper endpoint.
 /// ## Params
@@ -169,22 +171,26 @@ combined_density_lt_one_impl(base: Congruence, effective: [Congruence]) -> bool 
     initial .ok = true;
     while i < effective.len && ok;
     c = effective[i] else #outOfBounds -> dc;
-    // `floor_div` fails only for a zero modulus, which ends the check.
-    match floor_div(c.modulus, base.modulus) {
-      #divByZero -> {
-        ok' = false;
-      },
-      step -> match rat_new(1, step) {
+    if c.modulus == 0 {
+      i' = i + 1;
+    } else {
+      // `floor_div` fails only for a zero modulus, which ends the check.
+      match floor_div(c.modulus, base.modulus) {
         #divByZero -> {
           ok' = false;
         },
-        share -> {
-          ns = rat_add(sum, share);
-          sum' = ns;
-          i' = i + 1;
-          ok' = match rat_cmp(ns, one) { #lt -> true, #eq -> false, #gt -> false };
+        step -> match rat_new(1, step) {
+          #divByZero -> {
+            ok' = false;
+          },
+          share -> {
+            ns = rat_add(sum, share);
+            sum' = ns;
+            i' = i + 1;
+            ok' = match rat_cmp(ns, one) { #lt -> true, #eq -> false, #gt -> false };
+          },
         },
-      },
+      };
     };
   };
   below_one = match rat_cmp(st.sum, one) { #lt -> true, #eq -> false, #gt -> false };

@@ -180,11 +180,9 @@ bind_target_name(
         ),
       },
     };
-    // An exposed primed name must be a valid loop state update.
-    p3 = match inner_dot {
-      #none -> p2,
-      dot_span -> validate_dot_on_primed_name(p2, sym, dot_span, name_span),
-    };
+    // An exposed primed name (via inner `.` or outer `.`) must be a valid loop state update.
+    eff_dot = match inner_dot { #none -> outer_dot, d -> d };
+    p3 = match eff_dot { #none -> p2, dot_span -> validate_dot_on_primed_name(p2, sym, dot_span, name_span) };
     (p3, (#name(sym), span_is_some(inner_dot)))
   }
 }
@@ -388,6 +386,12 @@ rec_field_plain(p: Parser, h: ParseHooks, f_start: Span, outer_dot: Span | #none
       (p2, colon) = eat(p1, #colon);
       match colon {
         #none -> {
+          p2b = if !top_level {
+            match outer_dot {
+              #none -> p2,
+              dot_span -> validate_dot_on_primed_name(p2, field, dot_span, field_span),
+            }
+          } else { p2 };
           plain = RecDestructField(
             field:,
             target: #name(field),
@@ -395,7 +399,7 @@ rec_field_plain(p: Parser, h: ParseHooks, f_start: Span, outer_dot: Span | #none
             renamed: false,
             span: f_start.merge(field_span),
           );
-          (p2, plain)
+          (p2b, plain)
         },
         _c -> {
           // A renamed field binds the target after `:`, which may carry its own `.`.
