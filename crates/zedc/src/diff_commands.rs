@@ -14,8 +14,20 @@ use zed_intern::Interner;
 use zed_span::FileId;
 use zed_syntax::ast::{Decl, StructField};
 
+use crate::agent_review_extract::extract_module_spec;
+use crate::agent_review_pack::{
+    AuthorityDiffSummary, DryRunEffectStep, compute_authority_diff, preview_dry_run_effects,
+};
 use crate::commands::read_source;
 use crate::doc_commands::unwrap_annotated_id;
+
+/// Extra CLI options augmented onto `zedc diff`.
+#[derive(Debug, Args, Default, Clone, Copy)]
+pub(crate) struct DiffExtraOptions {
+    /// Emit a deterministic `--dry-run` external effect plan preview for `<new>`.
+    #[arg(long)]
+    pub(crate) dry_run: bool,
+}
 
 /// CLI arguments for `zedc diff`.
 #[derive(Debug, Args)]
@@ -46,6 +58,12 @@ pub(crate) struct SemanticChange {
 
 /// Executes `zedc diff <old> <new> [--impact] [--json] [--dot-assign]`.
 pub(crate) fn cmd_diff(args: DiffArgs) -> Result<String> {
+    cmd_diff_with_options(args, DiffExtraOptions::default())
+}
+
+/// Executes `zedc diff` with optional `--dry-run` effect-plan preview and
+/// `capability_escalation` authority auditing.
+pub(crate) fn cmd_diff_with_options(args: DiffArgs, extra: DiffExtraOptions) -> Result<String> {
     let (old_path, new_path) = resolve_diff_paths(&args.old, args.new.as_deref())?;
     let (_, old_src) = read_source(&old_path)?;
     let (_, new_src) = read_source(&new_path)?;
@@ -55,15 +73,32 @@ pub(crate) fn cmd_diff(args: DiffArgs) -> Result<String> {
         SyntaxMode::Legacy
     };
     let changes = compute_semantic_diff(&old_src, &new_src, mode)?;
+    let old_spec = extract_module_spec(&old_path.display().to_string(), &old_src, mode).ok();
+    let new_spec = extract_module_spec(&new_path.display().to_string(), &new_src, mode).ok();
+    let authority = match (&old_spec, &new_spec) {
+        (Some(o), Some(n)) => compute_authority_diff(o, n),
+        _ => AuthorityDiffSummary::default(),
+    };
+    let effect_plan = if extra.dry_run {
+        new_spec
+            .as_ref()
+            .map(preview_dry_run_effects)
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     if args.json {
         return Ok(render_diff_json(
             &old_path,
             &new_path,
             &changes,
             args.impact,
+            &authority,
+            extra.dry_run,
+            &effect_plan,
         ));
     }
-    if changes.is_empty() {
+    if changes.is_empty() && !authority.capability_escalation && !extra.dry_run {
         return Ok(format!(
             "diff {}..{}: 0 semantic changes",
             old_path.display(),
@@ -71,10 +106,11 @@ pub(crate) fn cmd_diff(args: DiffArgs) -> Result<String> {
         ));
     }
     let mut out = format!(
-        "diff {}..{}: {} semantic change(s)",
+        "diff {}..{}: {} semantic change(s) (capability_escalation={})",
         old_path.display(),
         new_path.display(),
-        changes.len()
+        changes.len(),
+        authority.capability_escalation
     );
     for c in &changes {
         if args.impact {
@@ -85,6 +121,20 @@ pub(crate) fn cmd_diff(args: DiffArgs) -> Result<String> {
             );
         } else {
             let _ = write!(out, "\n  [{}] {} {}", c.change, c.kind, c.name);
+        }
+    }
+    if extra.dry_run {
+        let _ = write!(
+            out,
+            "\n  dry-run effect plan: {} step(s)",
+            effect_plan.len()
+        );
+        for step in &effect_plan {
+            let _ = write!(
+                out,
+                "\n    #{}: {} -> {} (writes={}, idempotent={})",
+                step.seq, step.function, step.capability, step.writes_external, step.idempotent
+            );
         }
     }
     Ok(out)
@@ -265,13 +315,32 @@ fn render_diff_json(
     new_path: &Path,
     changes: &[SemanticChange],
     impact: bool,
+    authority: &AuthorityDiffSummary,
+    dry_run: bool,
+    effect_plan: &[DryRunEffectStep],
 ) -> String {
-    let mut w = JsonWriter::with_capacity(512);
+    let mut w = JsonWriter::with_capacity(640);
     w.begin_obj();
     w.field_str("schema", "zedc.diff.v1");
     w.field_str("old", &old_path.display().to_string());
     w.field_str("new", &new_path.display().to_string());
     w.field_bool("impact", impact);
+    w.field_bool("dry_run", dry_run);
+    w.field_bool("capability_escalation", authority.capability_escalation);
+    write_str_arr(
+        &mut w,
+        "widened_capabilities",
+        &authority.widened_capabilities,
+    );
+    write_str_arr(
+        &mut w,
+        "narrowed_capabilities",
+        &authority.narrowed_capabilities,
+    );
+    write_str_arr(&mut w, "widened_effects", &authority.widened_effects);
+    write_str_arr(&mut w, "added_foreign", &authority.added_foreign);
+    write_str_arr(&mut w, "added_assume", &authority.added_assume);
+    write_str_arr(&mut w, "added_bug", &authority.added_bug);
     w.field_u64(
         "breaking_count",
         changes.iter().filter(|c| c.breaking).count() as u64,
@@ -287,6 +356,27 @@ fn render_diff_json(
         w.end_obj();
     }
     w.end_arr();
+    if dry_run {
+        w.begin_field_arr("effect_plan");
+        for step in effect_plan {
+            w.begin_obj();
+            w.field_usize("seq", step.seq);
+            w.field_str("function", &step.function);
+            w.field_str("capability", &step.capability);
+            w.field_bool("writes_external", step.writes_external);
+            w.field_bool("idempotent", step.idempotent);
+            w.end_obj();
+        }
+        w.end_arr();
+    }
     w.end_obj();
     w.finish()
+}
+
+fn write_str_arr(w: &mut JsonWriter, field: &str, items: &[String]) {
+    w.begin_field_arr(field);
+    for item in items {
+        w.str_val(item);
+    }
+    w.end_arr();
 }

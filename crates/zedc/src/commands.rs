@@ -297,6 +297,10 @@ pub(crate) fn command_wants_json(command: &crate::Command) -> bool {
             ToolingCommand::Ports(a) => a.json,
             ToolingCommand::Info(a) => a.json,
             ToolingCommand::LiveDebug(a) => a.json,
+            ToolingCommand::Skill(a) => a.json,
+            ToolingCommand::Spec(a) => a.json,
+            ToolingCommand::Context(a) => a.json,
+            ToolingCommand::CheckExe(a) => a.json,
             ToolingCommand::Mcp(_) | ToolingCommand::Lsp(_) | ToolingCommand::Kernel(_) => false,
         },
         Command::Run { .. }

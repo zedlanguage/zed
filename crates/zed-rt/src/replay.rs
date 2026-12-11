@@ -1,6 +1,8 @@
 //! Deterministic [`RecordingHost`] and [`ReplayHost`] verifying bit-identical
 //! reproduction of recorded R1 port executions.
 
+pub mod merkle;
+
 use std::collections::BTreeMap;
 
 pub use crate::port_mock::replay_v3::StoreReplayResult;
@@ -13,6 +15,10 @@ pub use crate::replay_codec::{
 };
 use crate::replay_err::{decode_port_error_event, static_capability};
 pub use crate::replay_record::RecordingHost;
+pub use merkle::{
+    REPLAY_MERKLE_MAGIC_V3, ReplayMerkleChain, ReplayMerkleEntry, ReplayMerkleError,
+    compute_replay_genesis, compute_replay_merkle_root, digest_hex, verify_replay_merkle_chain,
+};
 
 /// Deterministic offline replay host that serves recorded inputs and verifies that
 /// every output matches the recorded [`ReplayLog`] bit-for-bit.
@@ -340,5 +346,22 @@ impl ReplayHost {
 
     pub(crate) fn insert_replayed_file(&mut self, norm: String, bytes: Vec<u8>) {
         self.files.insert(norm, bytes);
+    }
+}
+
+impl ReplayLog {
+    /// Builds an optional tamper-evident `ZEDRLOG3` BLAKE3 Merkle hash-chain for this log.
+    #[must_use]
+    pub fn build_merkle_chain(&self, key: Option<&[u8; 32]>) -> ReplayMerkleChain {
+        ReplayMerkleChain::build(self, key)
+    }
+
+    /// Verifies a `ZEDRLOG3` BLAKE3 Merkle hash-chain against this log.
+    pub fn verify_merkle_chain(
+        &self,
+        chain: &ReplayMerkleChain,
+        key: Option<&[u8; 32]>,
+    ) -> Result<(), ReplayMerkleError> {
+        verify_replay_merkle_chain(self, chain, key)
     }
 }

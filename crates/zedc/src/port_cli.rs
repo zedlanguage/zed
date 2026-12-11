@@ -177,7 +177,7 @@ fn run_record_mode(
         Ok(v) => v,
         Err(e) => return (None, Err(e.into())),
     };
-    if let Err(e) = write_bytes(log_path, &log.encode_v3()) {
+    if let Err(e) = write_bytes(log_path, &log.encode()) {
         return (None, Err(e));
     }
     let nan = args.debug_nan_origin.then(|| out.surface.clone());

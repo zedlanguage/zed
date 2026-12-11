@@ -9,6 +9,9 @@ mod abi_and_proof;
 mod agent_commands;
 #[cfg(test)]
 mod agent_commands_tests;
+mod agent_review_cmd;
+mod agent_review_extract;
+mod agent_review_pack;
 mod bench_cmd;
 mod bench_eval;
 mod commands;
@@ -47,6 +50,9 @@ use crate::abi_and_proof::{AbiArgs, ProofArgs, cmd_abi, cmd_proof};
 use crate::agent_commands::{
     DevArgs, EditArgs, QueryArgs, SkillsArgs, ViewArgs, cmd_dev, cmd_edit, cmd_query, cmd_skills,
     cmd_view,
+};
+use crate::agent_review_cmd::{
+    CheckExeArgs, ContextArgs, SkillArgs, SpecArgs, cmd_check_exe, cmd_context, cmd_skill, cmd_spec,
 };
 use crate::commands::{BuildArgs, CliExitCode, RunArgs, cmd_fmt, cmd_replay};
 pub(crate) use crate::commands::{
@@ -272,6 +278,15 @@ pub(crate) enum ToolingCommand {
     /// Time-travel `Replay`/`Continue` checkpoint resume and `--debug-nan-origin` inspector.
     #[command(name = "live-debug")]
     LiveDebug(LiveDebugArgs),
+    /// Print concise summary or full version-pinned `design/ZED_AUTHORING_PROMPT.md`.
+    Skill(SkillArgs),
+    /// Extract compiler-verified function signatures, effects, capabilities, and contracts.
+    Spec(SpecArgs),
+    /// Token-budgeted `O(V + E)` BFS dependency-graph digest of signatures, effects, and contracts.
+    Context(ContextArgs),
+    /// Audit a standalone AOT ELF binary (`< 1 MB`, `0` compiler symbols, `0` RPATHs).
+    #[command(name = "check-exe")]
+    CheckExe(CheckExeArgs),
 }
 
 pub(crate) fn execute(command: Command) -> Result<String> {
@@ -316,6 +331,10 @@ fn execute_tooling_command(command: ToolingCommand) -> Result<String> {
         ToolingCommand::Kernel(args) => cmd_kernel(args),
         ToolingCommand::Info(args) => cmd_info(args),
         ToolingCommand::LiveDebug(args) => cmd_live_debug(args),
+        ToolingCommand::Skill(args) => cmd_skill(args),
+        ToolingCommand::Spec(args) => cmd_spec(args),
+        ToolingCommand::Context(args) => cmd_context(args),
+        ToolingCommand::CheckExe(args) => cmd_check_exe(args),
     }
 }
 
@@ -464,6 +483,8 @@ pub fn run_cli() -> ExitCode {
     }
 }
 
+#[doc(hidden)]
+pub use agent_review_pack::bench_extract_spec_and_context;
 #[doc(hidden)]
 pub use cover_and_ports::bench_cover_probes;
 #[doc(hidden)]

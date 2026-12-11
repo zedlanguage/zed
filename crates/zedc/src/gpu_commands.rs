@@ -3,9 +3,12 @@
 use crate::{Cli, Command as Sub, syntax_mode_flag};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use clap::{Args, ValueEnum};
-use std::{io::Write as _, path::Path, process::Command};
+use std::{path::Path, process::Command};
 use zed_codegen::{
-    gpu::{GpuTarget, compile_gpu},
+    gpu::{
+        GpuTarget, compile_gpu,
+        vulkan_exec::{compile_spirv_with_launcher, compile_zir_vulkan_runner},
+    },
     mlir::{compile_mlir, with_temporary_artifact},
 };
 use zed_driver::{PackageConfig, compile_workspace_file};
@@ -75,8 +78,17 @@ fn build_or_run(cli: &Cli, gpu: bool) -> Result<String> {
         Device::Cuda => GpuTarget::Cuda,
         Device::Spirv => GpuTarget::Spirv,
     };
-    let build = |path: &Path| {
-        if gpu {
+    if let Some(path) = output {
+        if gpu && device == GpuTarget::Spirv {
+            compile_spirv_with_launcher(
+                z,
+                &unit.interner,
+                unit.atoms,
+                d.debug_nan_origin,
+                path,
+                || admit(&karatsuba_2limb_cert()),
+            )?;
+        } else if gpu {
             compile_gpu(
                 z,
                 &unit.interner,
@@ -85,13 +97,10 @@ fn build_or_run(cli: &Cli, gpu: bool) -> Result<String> {
                 d.debug_nan_origin,
                 path,
                 || admit(&karatsuba_2limb_cert()),
-            )
+            )?;
         } else {
-            compile_mlir(z, &unit.interner, unit.atoms, d.debug_nan_origin, path)
+            compile_mlir(z, &unit.interner, unit.atoms, d.debug_nan_origin, path)?;
         }
-    };
-    if let Some(path) = output {
-        build(path)?;
         if json {
             return Ok(
                 serde_json::json!({"built":path,"target":spec.id,"backend":backend}).to_string(),
@@ -100,13 +109,30 @@ fn build_or_run(cli: &Cli, gpu: bool) -> Result<String> {
         return Ok(format!("built {}", path.display()));
     }
     with_temporary_artifact(|path| {
-        build(path)?;
         if gpu && device == GpuTarget::Spirv {
-            std::io::stdout().lock().write_all(&std::fs::read(path)?)?;
+            compile_zir_vulkan_runner(
+                z,
+                &unit.interner,
+                unit.atoms,
+                d.debug_nan_origin,
+                path,
+                || admit(&karatsuba_2limb_cert()),
+            )?;
+        } else if gpu {
+            compile_gpu(
+                z,
+                &unit.interner,
+                unit.atoms,
+                device,
+                d.debug_nan_origin,
+                path,
+                || admit(&karatsuba_2limb_cert()),
+            )?;
         } else {
-            let status = Command::new(path).status()?;
-            ensure!(status.success(), "compiled program exited with {status}");
+            compile_mlir(z, &unit.interner, unit.atoms, d.debug_nan_origin, path)?;
         }
+        let status = Command::new(path).status()?;
+        ensure!(status.success(), "compiled program exited with {status}");
         Ok(String::new())
     })
 }

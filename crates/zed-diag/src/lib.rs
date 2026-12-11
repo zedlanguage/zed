@@ -8,6 +8,12 @@ mod diag_catalog;
 mod diag_catalog_part1;
 mod diag_catalog_part2;
 mod diag_catalog_part3;
+mod diag_catalog_part4;
+mod diag_catalog_part5;
+mod diag_catalog_part6;
+mod diag_catalog_part7;
+mod diag_catalog_part8;
+mod diag_catalog_part9;
 mod dot_assign_repairs;
 mod fix_plan;
 mod model;
@@ -23,7 +29,7 @@ mod unicode_width;
 #[cfg(test)]
 mod tests;
 
-pub use diag_catalog::{RuleExplain, all_rules, lookup_rule, render_all_rules_json};
+pub use diag_catalog::{RuleExplain, RuleIndex, all_rules, lookup_rule, render_all_rules_json};
 pub use dot_assign_repairs::{
     E_BLOCK_BARE_WITH_EXPOSED, E_BRANCH_EXPOSED_MISMATCH, E_DOT_EXPOSED_UNBOUND_BLOCK,
     E_DOT_ON_STATE_UPDATE, E_DOT_WILDCARD, E_DUPLICATE_NEXT_STATE_ASSIGN, E_EMPTY_DOT_EXPOSURE,

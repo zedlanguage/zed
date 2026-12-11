@@ -3,10 +3,13 @@
 
 #![forbid(unsafe_code)]
 
+pub(crate) mod hardening;
+mod hardening_render;
 pub(crate) mod harness;
 mod property;
 mod runner;
 pub(crate) mod verdict;
+pub(crate) use hardening::HardeningOptions;
 pub(crate) use property::PropertyOptions;
 pub(crate) use verdict::CacheOptions;
 
@@ -137,6 +140,19 @@ pub(crate) fn cmd_test_ext(args: TestArgs) -> Result<String> {
         Default::default(),
         TestBenchOptions::default(),
     )
+}
+
+pub(crate) fn test_with_all_options(
+    args: TestArgs,
+    cache: CacheOptions,
+    properties: PropertyOptions,
+    bench: TestBenchOptions,
+    hardening: HardeningOptions,
+) -> Result<String> {
+    if hardening.any_enabled() {
+        return hardening::run_hardening_probes(&args, hardening);
+    }
+    test_with_bench_options(args, cache, properties, bench)
 }
 
 pub(crate) fn test_with_bench_options(

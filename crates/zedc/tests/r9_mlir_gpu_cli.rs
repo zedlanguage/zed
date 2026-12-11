@@ -94,7 +94,7 @@ fn build_run_and_provenance() -> Result {
             ],
         )?;
         assert!(run.status.success());
-        assert_eq!(run.stdout, spv);
+        assert_eq!(String::from_utf8(run.stdout)?.trim(), "42");
         for args in [
             &["run", "test.zed", "--gpu-backend", "cuda"][..],
             &[

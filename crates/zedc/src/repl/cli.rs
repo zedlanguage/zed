@@ -1,7 +1,8 @@
 //! Compose interactive and file-oriented commands with the common target dispatcher.
 #![forbid(unsafe_code)]
 use crate::bench_cmd::{BenchArgs, TestBenchOptions, cmd_bench};
-use crate::info_and_test::{CacheOptions, PropertyOptions};
+use crate::diff_commands::{DiffExtraOptions, cmd_diff_with_options};
+use crate::info_and_test::{CacheOptions, HardeningOptions, PropertyOptions};
 use crate::{Cli, Command, ToolingCommand, command_wants_json, normalize_top_level_format_args};
 use anyhow::Result;
 use clap::{Args, CommandFactory, FromArgMatches};
@@ -21,10 +22,11 @@ fn execute(json: &mut bool) -> Result<String> {
             "Run 1x -> 8x hardware-PMU and heap-allocation scaling verdicts",
         )))
         .mut_subcommand("test", |c| {
-            TestBenchOptions::augment_args(PropertyOptions::augment_args(
-                CacheOptions::augment_args(c),
+            HardeningOptions::augment_args(TestBenchOptions::augment_args(
+                PropertyOptions::augment_args(CacheOptions::augment_args(c)),
             ))
         })
+        .mut_subcommand("diff", DiffExtraOptions::augment_args)
         .mut_subcommand("doc", CacheOptions::augment_args);
     let matches = command.get_matches_from(normalize_top_level_format_args(std::env::args_os()));
     if let Some(args) = matches.subcommand_matches("repl") {
@@ -49,7 +51,14 @@ fn execute(json: &mut bool) -> Result<String> {
                 let cache = parsed::<CacheOptions>(m);
                 let props = parsed::<PropertyOptions>(m);
                 let bench = parsed::<TestBenchOptions>(m);
-                return crate::info_and_test::test_with_bench_options(args, cache, props, bench);
+                let hardening = parsed::<HardeningOptions>(m);
+                return crate::info_and_test::test_with_all_options(
+                    args, cache, props, bench, hardening,
+                );
+            }
+            Command::Tooling(ToolingCommand::Diff(args)) => {
+                let extra = parsed::<DiffExtraOptions>(m);
+                return cmd_diff_with_options(args, extra);
             }
             Command::Tooling(ToolingCommand::Doc(args)) => {
                 let cache = parsed::<CacheOptions>(m);
