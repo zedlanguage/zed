@@ -74,7 +74,9 @@ When a compile-time conditional, `match`, `else #atom -> d` handler, short-circu
 1. The `GuardSelect` node selects the live arm(s) and marks all statically unreachable arms `NodeStatus::Pruned`.
 2. **All edges originating strictly inside pruned arms are severed immediately** — including control/value dependencies **and** every outgoing external-effect (`readsExternal`, `writesExternal`), `taint`, `inexact`/`precision`, capability `grants` (`port(...)`, `store(...)`, `foreign(...)`), `mustConsume`, failure-atom bubbling, and user facet edge — decrementing `unresolved_deps` and `pe_dirty_preds` on the join node immediately.
 3. **Universal Dead-Branch Fact Exclusion (Normative):** For every monotone fact, effect, taint, capability, or facet summary lattice $\mathcal{L}$, a control-flow split $S$ with live condition/scrutinee $c$ and arms $B_1, \dots, B_k$ propagates **exclusively** from the condition and statically reachable arms:
-   $$\text{Fact}(S) = \text{Fact}(c) \;\sqcup\; \bigsqcup_{\substack{i \in \{1..k\} \\ B_i \text{ not pruned}}} \text{Fact}(B_i)$$
+   $$
+   \text{Fact}(S) = \text{Fact}(c) \;\sqcup\; \bigsqcup_{\substack{i \in \lbrace 1..k \rbrace \\ B_i \text{ not pruned}}} \text{Fact}(B_i)
+   $$
    A function, block, or expression that conditionally performs an external read/write, produces a taint, or requires a capability grant inside a statically excluded branch **does not** inherit that effect, taint, capability, or facet into the surrounding context.
 4. **Normative exceptions and boundary rules:**
    - **Condition evaluation preserved (and parallel `&&&`/`|||` symmetry):** Facts and effects inside the guard expression $c$ itself always propagate whenever $c$ executes (e.g., `if (readFlag() && false)` still inherits `readsExternal` from `readFlag()`, whereas `if (false && readFlag())` statically excludes `readFlag()` per the sequential short-circuit truth table). For parallel temporal short-circuit operators `&&&` and `|||` ([Values and Equality §2.6](../03-core-calculus-and-semantics/02-values-and-equality.md#parallel-temporal-short-circuit-operators--and-)), absorbing constants act **symmetrically** across all positions: if **any** operand in `e_1 &&& ... &&& e_k` is statically proved `false` (or `true` in `|||`), **every** sibling operand (left or right) is pruned by `GuardSelect`, excluding its facts, taints, and order-independent reads completely.
@@ -117,7 +119,7 @@ The interleaved pipeline obeys Zed's strict acyclic 5-layer crate DAG ([RUST_STA
 
 #### 1. Static Call-Site Argument Summary and Relevance Projection (`SpecMask`)
 
-At every resolved call site `f(a_1, ..., a_k)` (direct call, UFCS method call, resolved overload arrow, or statically known closure/callback invocation), each argument position $i \in \{1..k\}$ carries its post-PE / post-narrowing static summary:
+At every resolved call site `f(a_1, ..., a_k)` (direct call, UFCS method call, resolved overload arrow, or statically known closure/callback invocation), each argument position $i \in \lbrace 1..k \rbrace$ carries its post-PE / post-narrowing static summary:
 
 ```text
 SpecArg ::= Const(v)                -- exact compile-time constant (literal or settled PeEval outcome)
@@ -127,21 +129,24 @@ SpecArg ::= Const(v)                -- exact compile-time constant (literal or s
           | Dynamic                 -- no specialization information beyond f's declared signature
 ```
 
-To prevent gratuitous cloning on irrelevant static arguments (such as `add(1, 2)` vs. `add(3, 4)`), the compiler computes an $O(V + E)$ backward **specialization relevance mask** $\text{SpecMask}(f) \subseteq \{1..k\}$ as a monotone reachability fixpoint over the call graph. Parameter $p_i \in \text{SpecMask}(f)$ iff $p_i$ flows into at least one of:
+To prevent gratuitous cloning on irrelevant static arguments (such as `add(1, 2)` vs. `add(3, 4)`), the compiler computes an $O(V + E)$ backward **specialization relevance mask** $\text{SpecMask}(f) \subseteq \lbrace 1..k \rbrace$ as a monotone reachability fixpoint over the call graph. Parameter $p_i \in \text{SpecMask}(f)$ iff $p_i$ flows into at least one of:
 - a branch condition, `match` scrutinee, `else` guard, short-circuit predicate, or loop guard;
 - a compile-time `PeEval`, `EvalTypeExpr`, `GuardSelect`, `::` introspection, shape, or unit-exponent demand;
 - a facet/taint/effect/capability/refinement-sensitive operation or indirect call target $p_i(\dots)$; or
 - parameter position $q_j \in \text{SpecMask}(h)$ of a transitive callee $h$.
 
 The call site projects its argument summary onto $\text{SpecMask}(f)$:
-$$\pi_f(\vec{\alpha})_i = \begin{cases} \alpha_i & \text{if } i \in \text{SpecMask}(f) \\ \text{Dynamic} & \text{if } i \notin \text{SpecMask}(f) \end{cases}$$
+
+$$
+\pi_f(\vec{\alpha})_i = \begin{cases} \alpha_i & \text{if } i \in \text{SpecMask}(f) \\ \text{Dynamic} & \text{if } i \notin \text{SpecMask}(f) \end{cases}
+$$
 
 If $\pi_f(\vec{\alpha}) = (\text{Dynamic}, \dots, \text{Dynamic})$, no specialization is spawned: the call site targets `f`'s canonical unspecialized version directly (`CanonicalSpecId::Base(f)`), stopping specialization cleanly at the dynamic frontier.
 
 #### 2. Transitive Downward Propagation Along the Live Reachability Graph
 
 Whenever $\pi_f(\vec{\alpha})$ has at least one non-`Dynamic` component:
-1. Form the pre-specialization key $\text{SpecKey} = (\text{DefId}(f), \text{BLAKE3}(\text{DOM\_SPEC\_KEY} \parallel \pi_f(\vec{\alpha})))$.
+1. Form the pre-specialization key $\text{SpecKey} = (\text{DefId}(f), \text{BLAKE3}(\text{DOM\textunderscore{}SPEC\textunderscore{}KEY} \parallel \pi_f(\vec{\alpha})))$.
 2. Look up $\text{SpecKey}$ in the Level-1 memo table `spec_key_map`:
    - On a **hit**, reuse the existing `PeSpecialize(f, SpecKey)` node (`CompileNodeId`) immediately with zero duplicate evaluation.
    - On a **miss**, spawn a single `PeSpecialize(f, SpecKey)` (`NodeClass::Once`, `is_pe_node = true`) node and its specialized body subgraph seeded with $\pi_f(\vec{\alpha})$.
@@ -161,8 +166,10 @@ To guarantee finite specialization on recursive and mutually recursive call grap
 Distinct call-site inputs frequently produce the **exact same control flow and folded code** (for example, `f(mode: 1, x)` and `f(mode: 2, x)` when `f` only tests `if (mode > 0)` and prunes the `else` arm, discarding `mode`). Zed eliminates duplicate specialized logic via two-level content addressing:
 
 1. **Level 1 (Pre-Specialization Input Memoization):** Identical `(DefId(f), H(\pi_f(\vec{\alpha})))` keys share one `PeSpecialize` node before evaluating `f`'s body.
-2. **Level 2 (Post-Fold Canonical Residual Deduplication):** Once a `PeSpecialize` node (or specialized recursive SCC $\{S_1, \dots, S_m\}$) finishes constant folding, `GuardSelect` pruning, and dead-parameter elimination into residual RVSDG ZIR $R$ with canonicalized callee references and settled summary facts $\Phi(R)$, compute its α-invariant canonical digest:
-   $$\text{CanonicalSpecHash}(R) = \text{BLAKE3}\big(\text{DOM\_SPEC\_RESIDUAL} \;\|\; \text{AlphaInvZir}(R) \;\|\; \text{CanonicalFacts}(R)\big)$$
+2. **Level 2 (Post-Fold Canonical Residual Deduplication):** Once a `PeSpecialize` node (or specialized recursive SCC $\lbrace S_1, \dots, S_m \rbrace$) finishes constant folding, `GuardSelect` pruning, and dead-parameter elimination into residual RVSDG ZIR $R$ with canonicalized callee references and settled summary facts $\Phi(R)$, compute its α-invariant canonical digest:
+   $$
+   \text{CanonicalSpecHash}(R) = \text{BLAKE3}\big(\text{DOM\_SPEC\_RESIDUAL} \;\Vert\; \text{AlphaInvZir}(R) \;\Vert\; \text{CanonicalFacts}(R)\big)
+   $$
    (using relative intra-SCC indices `SccMember(0..m)` for recursive SCCs).
    - If `SpecDedupTable[CanonicalSpecHash(R)]` already contains a `CanonicalSpecId` `C`, the newly folded duplicate body is discarded, `SpecKey` is bound directly to `C`, and every calling site targets the **single shared** `CanonicalSpecId` `C` in `ResidualZir`, `RcPlan`, `VerifyUnit`, and native codegen — guaranteeing zero duplicated specialized functions.
    - Otherwise, a new canonical `CanonicalSpecId` is minted in deterministic topological `(unit_id, def_id, canonical_call_order)` order and registered in `SpecDedupTable`.

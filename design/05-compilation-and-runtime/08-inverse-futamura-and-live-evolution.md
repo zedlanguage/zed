@@ -12,7 +12,9 @@ $$\text{compile}(p) = \text{mix}(\text{interp}, p), \qquad \text{run}(\text{comp
 
 Zed starts from a verified, deterministic, self-hosted compiler whose front-end elaborates surface syntax into canonical, typed, RC-planned RVSDG ZIR (`zed-zir`) and whose back-end lowers ZIR into native machine code. Viewing that compiler through the **inverse-Futamura lens** means recognizing that the compiler's lowering pass is already the specialization of the canonical ZIR/kernel evaluator:
 
-$$\text{compile\_zir} : \text{Source} \to \text{ZirModule}, \qquad \text{codegen} : \text{ZirModule} \to \text{NativeImage}, \qquad \text{eval\_zir} : \text{ZirModule} \times \text{Input} \to \text{Output}.$$
+$$
+\text{compile\_zir} : \text{Source} \to \text{ZirModule}, \qquad \text{codegen} : \text{ZirModule} \to \text{NativeImage}, \qquad \text{eval\_zir} : \text{ZirModule} \times \text{Input} \to \text{Output}.
+$$
 
 Because `compile_zir` is the single shared semantic front-end (parsing, unit resolution, set-theoretic type checking, effect/capability inference, Perceus borrow/RC planning, and `TraceOrderCert` verification), **all four runtime execution modes** execute from one canonical semantics with zero duplicate checker or elaborator logic:
 
@@ -25,9 +27,11 @@ Because `compile_zir` is the single shared semantic front-end (parsing, unit res
 
 ### Normative Rule 1 — Four-Mode Exact Semantic Equivalence
 
-For every well-typed source program $S$, canonical $Z = \text{compile\_zir}(S)$, and valid input $x$ under identical deterministic port streams:
+For every well-typed source program $S$, canonical $Z = \text{compile\textunderscore{}zir}(S)$, and valid input $x$ under identical deterministic port streams:
 
-$$\text{interpret\_source}(S, x) \equiv \text{interpret\_zir}(Z, x) \equiv \text{run\_native}(\text{compile\_zir\_to\_native}(Z), x) \equiv \text{run\_native}(\text{compile\_source\_to\_native}(S), x)$$
+$$
+\text{interpret\_source}(S, x) \equiv \text{interpret\_zir}(Z, x) \equiv \text{run\_native}(\text{compile\_zir\_to\_native}(Z), x) \equiv \text{run\_native}(\text{compile\_source\_to\_native}(S), x)
+$$
 
 with bit-exact IEEE 754 `totalOrder` floats, identical canonical failure atoms, identical trace order under `TraceOrderCert`, and exact Perceus zero-leak balance (`live_objects() == 0` on teardown).
 
@@ -100,7 +104,7 @@ Every retained runtime value belongs to one of four explicit roots:
 3. **Closures** (`(FnSlotId, sig_hash, captured_env_words)`), and
 4. **Linear capability & retained-port handles** (`mustConsume` / `RetainedHandle`, Chapter 5.7 §8).
 
-Given the set of changed function slots $\Delta F$ (and changed type-layout digests $\Delta T$), `ReconcileState` classifies every live cached/root value in $O(|\text{dirty\_cone}|)$ time without scanning the entire heap:
+Given the set of changed function slots $\Delta F$ (and changed type-layout digests $\Delta T$), `ReconcileState` classifies every live cached/root value in $O(\vert\text{dirty\textunderscore{}cone}\vert)$ time without scanning the entire heap:
 
 | Partition | Condition | Action | Cost & RC Effect |
 |---|---|---|---|
@@ -136,7 +140,9 @@ A live patch **must never** preempt a thread mid-RC update, mid-heap allocation,
 
 For each paused stack, scan from outermost frame `0` toward `top` to find the **oldest (lowest-index) overlapping frame** $k^*$:
 
-$$k^* = \min \left\{ k \in [0, \text{top}] \;\middle|\; \text{frame}[k].\text{fn\_slot} \in \Delta F \;\lor\; \text{frame}[k]\text{ holds a } \Delta T\text{-incompatible value or stale closure} \right\}.$$
+$$
+k^* = \min \left\lbrace k \in [0, \text{top}] \;\middle\vert\; \text{frame}[k].\text{fn\_slot} \in \Delta F \;\lor\; \text{frame}[k]\text{ holds a } \Delta T\text{-incompatible value or stale closure} \right\rbrace.
+$$
 
 - All frames $0 \ldots k^*-1$ strictly above $k^*$ are **clean**: they never require unwinding or re-execution.
 - If no frame overlaps ($k^*$ does not exist), **Tier 0** applies immediately.
@@ -148,7 +154,7 @@ For the overlapping suffix $k^* \ldots \text{top}$, `LivePatchEngine` applies a 
 #### Tier 0 — `ZeroRewindSwap` (No Active Stack Overlap)
 - **Precondition:** No active frame on any paused stack overlaps $\Delta F$ or holds an incompatible migrated value/closure.
 - **Action:** Atomically swap `FnSlotId` entries for $\Delta F$, run `ReconcileState` on memo/reactive roots, and resume all threads at their exact paused PCs.
-- **Complexity:** $O(|\Delta F| + |\text{dirty\_roots}|)$; **0 frames unwound**.
+- **Complexity:** $O(\vert\Delta F\vert + \vert\text{dirty\textunderscore{}roots}\vert)$; **0 frames unwound**.
 
 #### Tier 1 — `StructuralOsrMigration` (In-Place On-Stack Replacement)
 - **Precondition (all 4 must hold for every overlapping frame $k \in [k^*, \text{top}]$):**

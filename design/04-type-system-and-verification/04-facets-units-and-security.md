@@ -545,7 +545,7 @@ A unit with `offset != 0r` (`°C`, offset `273.15 K`) represents an affine readi
 
 ### 4.12 Logarithmic Units
 
-`log(x)`, `log2(x)`, and `log10(x)` on a non-point unit `u` with no kind produce logarithmic units `log(u)`, `log2(u)`, and `log10(u)` (base $b \in \{e, 2, 10\}$ paired with exponent vector $u$; `log_b(1)` normalizes to `1`). Six normative rules enforce invariance under unit rescaling ($\log_b(k x) = \log_b(x) + \log_b(k)$):
+`log(x)`, `log2(x)`, and `log10(x)` on a non-point unit `u` with no kind produce logarithmic units `log(u)`, `log2(u)`, and `log10(u)` (base $b \in \lbrace e, 2, 10 \rbrace$ paired with exponent vector $u$; `log_b(1)` normalizes to `1`). Six normative rules enforce invariance under unit rescaling ($\log_b(k x) = \log_b(x) + \log_b(k)$):
 1. `log_b(u) + log_b(w)` → `log_b(u w)`; `log_b(u) - log_b(w)` → `log_b(u/w)`; `± 1` keeps `log_b(u)`; unary `-` yields `log_b(1/u)`.
 2. Multiplication by a compile-time `int`, `rat`, or decimal literal `k` gives `log_b(u^k)`; division by `k` gives `log_b(u^(1/k))`. Scaling by a runtime value is rejected.
 3. Comparisons (`==`..`>=`), `min`, `max` require matching logarithmic units; rounding functions preserve the logarithmic unit. Comparing `log(m)` with bare `0.0` is rejected (write `y > log(1.0 with units("m"))`).

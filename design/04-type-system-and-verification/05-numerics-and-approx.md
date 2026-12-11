@@ -62,7 +62,9 @@ All six rounding functions accept `places: k` (`k: int`) to round to the nearest
 
 To prevent rounded, approximate, or quantized values from silently contaminating exact or strict-IEEE code, Zed tracks numerical provenance through a monotone, non-removable flow facet (`#semantic`, transfer class 2 in [Facets, Physical Units, and Security](./04-facets-units-and-security.md#25-five-transfer-classes)):
 
-$$\texttt{\#exact} \;<\; \texttt{\#ieee} \;<\; \texttt{\#approx(relErr, absErr)} \;<\; \texttt{\#quantized}$$
+$$
+\texttt{\#exact} \;<\; \texttt{\#ieee} \;<\; \texttt{\#approx(relErr, absErr)} \;<\; \texttt{\#quantized}
+$$
 
 The boolean facet `inexact(b)` (`inexact()` short for `inexact(true)`) is a strict view of the bottom edge of this lattice:
 - `inexact(false)` is equivalent to `precision(#exact)`.
@@ -185,8 +187,8 @@ quantizeWeights(w: [f32; m, n], seed: u64) -> [BlockNvFp4; m, n] = w.quantize(
 
 | Format | Alphabet | Bits/Elem | Memory vs `f32` | Primary Hardware Kernels |
 |---|---|---:|---:|---|
-| `#i1` (Binary) | $\{-1, +1\}$ | 1.0 | 32× | `XOR` + `POPCNT` (Tensor Core `bmma`, AVX-512 `VPOPCNTD`) |
-| `#t1_58` (BitNet ternary) | $\{-1, 0, +1\}$ | $\log_2 3 \approx 1.585$ (packed 1.6 or 2.0) | 16–20× | Multiplier-free conditional add/sub or SIMD LUT (`PSHUFB`/`VPERMB`/`TBL`, `T-MAC`) |
+| `#i1` (Binary) | $\lbrace -1, +1 \rbrace$ | 1.0 | 32× | `XOR` + `POPCNT` (Tensor Core `bmma`, AVX-512 `VPOPCNTD`) |
+| `#t1_58` (BitNet ternary) | $\lbrace -1, 0, +1 \rbrace$ | $\log_2 3 \approx 1.585$ (packed 1.6 or 2.0) | 16–20× | Multiplier-free conditional add/sub or SIMD LUT (`PSHUFB`/`VPERMB`/`TBL`, `T-MAC`) |
 | `#i2` (2-bit integer) | $[-2, 1]$ or $[0, 3]$ | 2.0 (+ scale) | ~13–16× | LUT / super-block unpack (`PSHUFB`/`TBL`) |
 | `#i4` / `#u4` (4-bit integer) | $[-8, 7]$ or $[0, 15]$ | 4.0 (+ scale) | ~7–8× | `W4A16` register dequant (Marlin/CUTLASS), `PSHUFB`/`TBL`/`LUTI4` |
 | `#i8` / `#u8` (8-bit integer) | $[-128, 127]$ or $[0, 255]$ | 8.0 (+ scale) | 4× | `dp4a`, `IMMA` (`INT8->INT32`), `VPDPBUSD`, AMX-INT8, `SDOT`/`SMMLA`, Wasm `i32x4.dot` |

@@ -48,10 +48,12 @@ In a single topological pass over an acyclic RVSDG region (and Bourdoncle WTO pa
 2. **Pure Join Rule:** For any pure, non-secret node $v = \text{op}(u_1, \dots, u_m)$:
    $$\text{Stratum}(v) = \bigsqcup_{i=1}^{m} \text{Stratum}(u_i)$$
 3. **Exact Hot-Path Transitive Closure:**
-   $$\text{Reach}^+(\mathcal{R}_{\text{wave}}) = \{\, v \in V \mid \text{Stratum}(v) \ge \mathbf{W}_D \,\}$$
+   $$
+   \text{Reach}^+(\mathcal{R}_{\text{wave}}) = \lbrace\, v \in V \mid \text{Stratum}(v) \ge \mathbf{W}_D \,\rbrace
+   $$
    Every pure node $v \notin \text{Reach}^+(\mathcal{R}_{\text{wave}})$ is **provably invariant** across waves at depth $D$:
    - If $\text{Stratum}(v) = \mathbf{S}_0$, $v$ is eligible for **compile-time partial evaluation / folding / static LUT**.
-   - If $\text{Stratum}(v) \in \{\mathbf{I}_1, \mathbf{L}_d\}$ ($d < D$), $v$ is eligible for **one-shot hoisting ("soft reactivity")** into scope $d$, executing once per outer binding with zero per-wave tracking.
+   - If $\text{Stratum}(v) \in \lbrace \mathbf{I}_1, \mathbf{L}_d \rbrace$ ($d < D$), $v$ is eligible for **one-shot hoisting ("soft reactivity")** into scope $d$, executing once per outer binding with zero per-wave tracking.
 
 ---
 
@@ -104,18 +106,24 @@ The planner (`zed-stage::reactive`) assigns every node one of six deterministic 
 ### Rule 2 — Compile-Time Partial Evaluation (`mix`) & Static LUT Emission
 - **Scope:** All code (bounded by `ReactivityProfile`).
 - **Condition A (Static Precomputation):** $\text{Stratum}(G) = \mathbf{S}_0$, fits within remaining $W_{\text{compile}}$ and $M_{\text{lut}}$, and:
-  $$E_{\text{runs}} \cdot \big(C_{\text{eval}}(G) - C_{\text{const\_load}}\big) \;>\; \lambda_c \cdot C_{\text{eval}}(G) + \lambda_{\text{code}} \cdot \max\big(0,\, S_{\text{val}}(G) - S_{\text{code}}(G)\big)$$
-- **Condition B (Finite-Domain Dynamic LUT via Jones's Trick):** $K(G) < \infty$, NOT `#secret`/`@cryptosafe`, $S_{\text{lut}} = K(G) \cdot S_{\text{val}}(G) \le M_{\text{lut\_remaining}}$, $K(G) \cdot C_{\text{eval}}(G) \le W_{\text{compile\_remaining}}$, and:
-  $$E_{\text{runs}} \cdot \big(C_{\text{eval}}(G) - C_{\text{lut\_index}}\big) \;>\; \lambda_{\text{code}} \cdot S_{\text{lut}}$$
+  $$
+  E_{\text{runs}} \cdot \big(C_{\text{eval}}(G) - C_{\text{const\_load}}\big) \;>\; \lambda_c \cdot C_{\text{eval}}(G) + \lambda_{\text{code}} \cdot \max\big(0,\, S_{\text{val}}(G) - S_{\text{code}}(G)\big)
+  $$
+- **Condition B (Finite-Domain Dynamic LUT via Jones's Trick):** $K(G) < \infty$, NOT `#secret`/`@cryptosafe`, $S_{\text{lut}} = K(G) \cdot S_{\text{val}}(G) \le M_{\text{lut\textunderscore{}remaining}}$, $K(G) \cdot C_{\text{eval}}(G) \le W_{\text{compile\textunderscore{}remaining}}$, and:
+  $$
+  E_{\text{runs}} \cdot \big(C_{\text{eval}}(G) - C_{\text{lut\_index}}\big) \;>\; \lambda_{\text{code}} \cdot S_{\text{lut}}
+  $$
 - **Action:** `EmitStaticLut` / specialized constant in `.rodata`. If budget or profitability fails, fall through cleanly to Rules 3–5.
 
 ### Rule 3 — Soft-Reactive Hoisting (`InitOnce` & Loop-Invariant Code Motion)
 - **Scope:** **Automatic on ALL pure code** (no `@reactive` annotation required!).
-- **Condition:** $\text{Stratum}(G) \in \{\mathbf{I}_1, \mathbf{L}_{d'}\}$ with $d' < D_{\text{use}}$, pure, non-secret, **trap-safe** (either $G$ is total/cannot fail, OR `zed-domains` proves $T_{\min} \ge 1$, OR $G$ is guarded behind a one-shot lazy-init slot inside the loop entry so zero-trip loops NEVER trigger spurious traps!), and:
-  $$\max(1, T_{\min} - 1) \cdot C_{\text{eval}}(G) \;>\; C_{\text{slot\_spill}} + \lambda_{\text{mem}} \cdot S_{\text{val}}(G)$$
-  *(For register-sized values $S_{\text{val}} \le 32\text{ B}$ with $T_{\min} \ge 2$, $C_{\text{slot\_spill}} \approx 0$ and hoisting succeeds unconditionally with ZERO hash-table overhead. For large heap-allocated intermediates, $\lambda_{\text{mem}} \cdot S_{\text{val}}(G)$ prevents hoisting a huge buffer when memory is tight unless reuse justifies it.)*
+- **Condition:** $\text{Stratum}(G) \in \lbrace \mathbf{I}_1, \mathbf{L}_{d'} \rbrace$ with $d' < D_{\text{use}}$, pure, non-secret, **trap-safe** (either $G$ is total/cannot fail, OR `zed-domains` proves $T_{\min} \ge 1$, OR $G$ is guarded behind a one-shot lazy-init slot inside the loop entry so zero-trip loops NEVER trigger spurious traps!), and:
+  $$
+  \max(1, T_{\min} - 1) \cdot C_{\text{eval}}(G) \;>\; C_{\text{slot\_spill}} + \lambda_{\text{mem}} \cdot S_{\text{val}}(G)
+  $$
+  *(For register-sized values $S_{\text{val}} \le 32\text{ B}$ with $T_{\min} \ge 2$, $C_{\text{slot\textunderscore{}spill}} \approx 0$ and hoisting succeeds unconditionally with ZERO hash-table overhead. For large heap-allocated intermediates, $\lambda_{\text{mem}} \cdot S_{\text{val}}(G)$ prevents hoisting a huge buffer when memory is tight unless reuse justifies it.)*
 - **Action:** `HoistInitOnce` (computed once per session/dynamic input arrival into a direct slot) or `HoistLoopInvariant(target_depth)` (hoisted strictly above loop level `target_depth + 1` in `zed-opt::hoist`).
-- **One-Shot Dynamic Staging Extension:** When an $\mathbf{I}_1$ value flows into a callee's `SpecMask` across $R \gg 1$ wave invocations (e.g., a runtime regex or schema loaded once), it may be promoted to one-shot `rt_compile` specialization when $R \cdot (C_{\text{unspec}} - C_{\text{spec}}) > C_{\text{rt\_mix}} + \lambda_{\text{mem}} \cdot S_{\text{jit\_code}}$.
+- **One-Shot Dynamic Staging Extension:** When an $\mathbf{I}_1$ value flows into a callee's `SpecMask` across $R \gg 1$ wave invocations (e.g., a runtime regex or schema loaded once), it may be promoted to one-shot `rt_compile` specialization when $R \cdot (C_{\text{unspec}} - C_{\text{spec}}) > C_{\text{rt\textunderscore{}mix}} + \lambda_{\text{mem}} \cdot S_{\text{jit\textunderscore{}code}}$.
 
 ### Rule 4 — Selective Wave-Reactive Memoization (`@reactive` / Adapton Early Cutoff)
 - **Scope:** **Opt-in** via `@reactive` / `@reactive(...)` (or automatic on `Stream`/DBSP reactive pipelines and the live documentation playground). Ordinary non-`@reactive` batch functions NEVER pay dependency-graph or memo-table overhead.
@@ -171,7 +179,7 @@ Under Zed's `ChangeStratum` lattice and `ReactivityProfile` admission rules, **s
 | $\mathbf{S}_0$ (`Static`) | **Stored-Mode** | Folded or compiled into `.rodata` / static ROM / static buffer / static template fragment (`FoldStatic`, `EmitStaticLut`) | **$0$ work** (pre-baked at compile time) |
 | $\mathbf{I}_1$ (`InitOnce`) | **One-Shot Retained-Mode** | Evaluated / retained **once** on first dynamic input arrival into a direct indexed slot or retained port handle (`HoistInitOnce`, `RetainPortInitOnce`) | **$O(1)$ slot read** ($0$ hash lookup, $0$ allocation) |
 | $\mathbf{L}_{d'}$ (`LoopInvariant`) | **Pass-/Frame-Hoisted Retained-Mode** | Evaluated / retained once per outer loop or frame pass above inner depth $d' + 1$ (`HoistLoopInvariant`, `RetainPortLoop`) | **$O(1)$ per inner iteration** |
-| $\mathbf{W}_D$ (`WaveReactive`, inside $\text{Reach}^+(\mathcal{R}_{\text{wave}})$) | **Incremental Retained-Mode with Early Cutoff** | Only the dirty cone from changed roots recomputes; narrow-waist checkpoints stop propagation when `v_new == v_old`, and retained ports emit minimal $\Delta$-patches (`MemoCheckpoint`, `RetainPortPatch`) | **$O(|\text{dirty cone}|)$** ($O(1)$ on early cutoff) |
+| $\mathbf{W}_D$ (`WaveReactive`, inside $\text{Reach}^+(\mathcal{R}_{\text{wave}})$) | **Incremental Retained-Mode with Early Cutoff** | Only the dirty cone from changed roots recomputes; narrow-waist checkpoints stop propagation when `v_new == v_old`, and retained ports emit minimal $\Delta$-patches (`MemoCheckpoint`, `RetainPortPatch`) | **$O(\vert\text{dirty cone}\vert)$** ($O(1)$ on early cutoff) |
 | $\mathbf{H}$ (`HotTransient`) | **Pure Immediate-Mode Streaming** | Computed inline and streamed directly with zero memoization or retention bookkeeping (`InlineRecompute`, `SubmitImmediate`) | **$0$ cache/handle overhead** |
 
 **Key Consequence:** The programmer writes clear, pure, immediate-mode Zed code. The compiler partitions every expression and port interaction across stored-mode ($\mathbf{S}_0$), one-shot retained-mode ($\mathbf{I}_1$), pass-hoisted retained-mode ($\mathbf{L}_{d'}$), incrementally patched retained-mode ($\mathbf{W}_D$), and pure immediate-mode streaming ($\mathbf{H}$) automatically according to the active `ReactivityProfile` — without sacrificing determinism, memory bounds, or observational equivalence.
@@ -203,16 +211,20 @@ for every valid sequence of waves $(s, d_0, h_0), (s, d_1, h_1), \dots, (s, d_T,
 
 Retained port handles consume **external device/host resources** $M_{\text{port}}(h)$ (e.g., GPU VRAM bytes, live DOM node slots, DB prepared-statement cache entries, open file/socket descriptors) and incur one-time creation/upload cost $C_{\text{retain}}(s)$ plus incremental patch cost $C_{\text{patch}}(\Delta d)$ and invoke cost $C_{\text{invoke}}$, versus immediate re-submission cost $C_{\text{imm}}(s, d, h)$.
 
-We extend `ReactivityProfile` with an explicit per-port **External Retention Resource Budget** $M_{\text{port\_budget}}(P)$ (strictly bounded, zero unbounded external handle growth). An immediate port call `P.submit(s, d, h)` is promoted to `RetainPort` iff ALL four conditions hold:
+We extend `ReactivityProfile` with an explicit per-port **External Retention Resource Budget** $M_{\text{port\textunderscore{}budget}}(P)$ (strictly bounded, zero unbounded external handle growth). An immediate port call `P.submit(s, d, h)` is promoted to `RetainPort` iff ALL four conditions hold:
 
-1. **Strict Stratum Separation:** $\text{Stratum}(s) \prec \max\big(\text{Stratum}(d), \text{Stratum}(h)\big)$ with $\text{Stratum}(s) \in \{\mathbf{S}_0, \mathbf{I}_1, \mathbf{L}_{d'}\}$, so $s$ is genuinely static, init-once, or loop-invariant across multiple invocations.
+1. **Strict Stratum Separation:** $\text{Stratum}(s) \prec \max\big(\text{Stratum}(d), \text{Stratum}(h)\big)$ with $\text{Stratum}(s) \in \lbrace \mathbf{S}_0, \mathbf{I}_1, \mathbf{L}_{d'} \rbrace$, so $s$ is genuinely static, init-once, or loop-invariant across multiple invocations.
 2. **Verified Adapter & Safety Ceilings:** Port $P$ declares a verified `RetainedPort` adapter, `s` is **NOT** `@cryptosafe`/`#secret`-tainted (secrets MUST NEVER key retained caches or leak via handle reuse timing!), and `#untrusted` inputs bound their retained handle pool by `max_untrusted_entries` with deterministic eviction.
 3. **Closed-Form Port-Retention Profitability Inequality:** Over expected wave count $E_{\text{waves}}$ and dynamic-change probability $p_{\text{change}}(d)$:
-   $$E_{\text{waves}} \cdot \Big(C_{\text{imm}}(s, d, h) - C_{\text{invoke}} - p_{\text{change}}(d) \cdot C_{\text{patch}}(\Delta d)\Big) - C_{\text{retain}}(s) \;>\; \lambda_{\text{mem}} \cdot M_{\text{port}}(h)$$
-   *(Under `#tiny`, $M_{\text{port\_budget}}$ is small and $\lambda_{\text{mem}}$ is high, keeping low-reuse calls in immediate mode; under `#throughput` or `#playground`, high-reuse pipelines/templates/prepared plans retain immediately.)*
+   $$
+   E_{\text{waves}} \cdot \Big(C_{\text{imm}}(s, d, h) - C_{\text{invoke}} - p_{\text{change}}(d) \cdot C_{\text{patch}}(\Delta d)\Big) - C_{\text{retain}}(s) \;>\; \lambda_{\text{mem}} \cdot M_{\text{port}}(h)
+   $$
+   *(Under `#tiny`, $M_{\text{port\textunderscore{}budget}}$ is small and $\lambda_{\text{mem}}$ is high, keeping low-reuse calls in immediate mode; under `#throughput` or `#playground`, high-reuse pipelines/templates/prepared plans retain immediately.)*
 4. **Hard External Capacity Knapsack & Deterministic Eviction:** Admissible retained port handles are ranked by savings density:
-   $$\text{Density}_{\text{port}}(h) = \frac{\text{NetPortCyclesSaved}(h)}{M_{\text{port}}(h)}$$
-   and retained up to $\sum_{h \in \mathcal{H}_P} M_{\text{port}}(h) \le M_{\text{port\_budget}}(P)$. Any evicted handle runs `release(h)` deterministically and falls back transparently to `submit_imm` (preserving exact observational equivalence!).
+   $$
+   \text{Density}_{\text{port}}(h) = \frac{\text{NetPortCyclesSaved}(h)}{M_{\text{port}}(h)}
+   $$
+   and retained up to $\sum_{h \in \mathcal{H}_P} M_{\text{port}}(h) \le M_{\text{port\textunderscore{}budget}}(P)$. Any evicted handle runs `release(h)` deterministically and falls back transparently to `submit_imm` (preserving exact observational equivalence!).
 
 ---
 

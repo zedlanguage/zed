@@ -96,7 +96,9 @@ Types denote sets of runtime values partitioned into disjoint **carriers** (`Car
 
 Subtyping is defined strictly semantically:
 
-$$S <: T \iff \text{is\_empty}(S \mathbin{\&} !T)$$
+$$
+S <: T \iff \text{is\_empty}(S \mathbin{\&} !T)
+$$
 
 Runtime testing `x is T` evaluates to `true` iff value `x` inhabits `T`'s set; consequently, `S <: T` holds iff `x is T` is `true` for every value `x` of `S`.
 
