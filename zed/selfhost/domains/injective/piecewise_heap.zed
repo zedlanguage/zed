@@ -100,9 +100,8 @@ bound_heap_push(heap: [BoundHeapEntry], item: BoundHeapEntry) -> [BoundHeapEntry
 /// Updated min-heap array with the minimum root removed.
 bound_heap_pop(heap: [BoundHeapEntry]) -> [BoundHeapEntry] = if heap.len() <= 1 { [] } else {
   dummy = BoundHeapEntry(hi: #posInf, idx: 0);
-  last_idx = heap.len() - 1;
-  last = heap[last_idx] else #outOfBounds -> dummy;
-  shrunk = heap.slice(0, last_idx);
+  empty_b: [BoundHeapEntry] = [];
+  (shrunk, last) = heap.pop() else #empty -> (empty_b, dummy);
   h0: [BoundHeapEntry] = shrunk.set(0, last) else #outOfBounds -> [];
   n = h0.len();
   // Sift root down to restore the min-heap invariant.

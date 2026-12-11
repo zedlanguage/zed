@@ -63,7 +63,7 @@ propagate_two_atoms(
   }
 }
 
-/// Converts a kernel [Int] to a non-negative `int` count, clamping negative integers to `0`.
+/// Converts a kernel `Int` to a non-negative `int` count, clamping negative integers to `0`.
 local int_to_nonneg(n: Int) -> int | #none = match int_to_i64(n) {
   #none -> #none,
   x -> if x < 0 then 0 else x,

@@ -148,7 +148,9 @@ sym_map_insert(m: SymMap, id: SymId, value: int) -> (SymMap, int | #none) = if i
 sym_map_get(m: SymMap, id: SymId) -> int | #none = if id.raw < 0 || id.raw >= m.present.len {
   // Ids past the end, or slots marked absent, have no value.
   #none
-} else if m.present[id.raw] else _ -> false { m.values[id.raw] else _ -> #none } else { #none };
+} else if m.present[id.raw] else #outOfBounds -> false { m.values[id.raw] else #outOfBounds -> #none } else {
+  #none
+};
 
 /// Replaces the value at [id] only when already populated (mirrors `SymMap::get_mut`).
 ///
@@ -160,7 +162,7 @@ sym_map_get(m: SymMap, id: SymId) -> int | #none = if id.raw < 0 || id.raw >= m.
 /// ## Returns
 /// Updated [SymMap] or [#none] if [id] was absent.
 sym_map_set_existing(m: SymMap, id: SymId, value: int) -> SymMap | #none = if id.raw < 0
-  || id.raw >= m.present.len { #none } else if m.present[id.raw] else _ -> false {
+  || id.raw >= m.present.len { #none } else if m.present[id.raw] else #outOfBounds -> false {
   // Overwrite only an occupied slot; the count is unchanged.
   m with { values = set_int(m.values, id.raw, value) }
 } else { #none };
@@ -176,7 +178,7 @@ sym_map_set_existing(m: SymMap, id: SymId, value: int) -> SymMap | #none = if id
 /// ## Returns
 /// `true` iff slot `id.raw` is populated.
 sym_map_contains_key(m: SymMap, id: SymId) -> bool = if id.raw < 0 || id.raw >= m.present.len { false } else {
-  m.present[id.raw] else _ -> false
+  m.present[id.raw] else #outOfBounds -> false
 };
 
 /// Removes and returns the value stored at [id], if any, in `$O(1)$`.
@@ -191,9 +193,9 @@ sym_map_contains_key(m: SymMap, id: SymId) -> bool = if id.raw < 0 || id.raw >= 
 /// Pair `(next_map, removed | #none)`.
 sym_map_remove(m: SymMap, id: SymId) -> (SymMap, int | #none) = if id.raw < 0 || id.raw >= m.present.len {
   (m, #none)
-} else if m.present[id.raw] else _ -> false {
+} else if m.present[id.raw] else #outOfBounds -> false {
   // Clear the presence flag; the stale value stays in place and is never read while absent.
-  old = m.values[id.raw] else _ -> 0;
+  old = m.values[id.raw] else #outOfBounds -> 0;
   p2 = set_bool(m.present, id.raw, false);
   (m with { present = p2, len = m.len - 1 }, old)
 } else { (m, #none) };
@@ -212,7 +214,7 @@ sym_map_remove(m: SymMap, id: SymId) -> (SymMap, int | #none) = if id.raw < 0 ||
 sym_map_get_or_insert_with(m: SymMap, id: SymId, f: () -> int) -> (SymMap, int) = if sym_map_contains_key(
   m,
   id,
-) { (m, m.values[id.raw] else _ -> 0) } else {
+) { (m, m.values[id.raw] else #outOfBounds -> 0) } else {
   // Absent key (a present key returned its value above without calling `f`): compute once and store.
   val = f();
   (m2, _prev) = sym_map_insert(m, id, val);
@@ -260,12 +262,12 @@ sym_map_iter_next(it: SymMapIter) -> (SymMapIter, (SymId, int) | #none) = if it.
   pos = loop {
     initial .i = it.idx;
     // Skip absent slots; the cached `remaining` count lets the caller stop without scanning the tail.
-    while i < it.present.len && !(it.present[i] else _ -> false);
+    while i < it.present.len && !(it.present[i] else #outOfBounds -> false);
     i' = i + 1;
   }.i;
   // No occupied slot is left: return an exhausted cursor.
   if pos >= it.present.len { (it with { idx = pos, remaining = 0 }, #none) } else {
-    val = it.values[pos] else _ -> 0;
+    val = it.values[pos] else #outOfBounds -> 0;
     // Resume the next scan just past the yielded slot.
     nxt = it with { idx = pos + 1, remaining = it.remaining - 1 };
     (nxt, (SymId(raw: pos), val))
@@ -283,8 +285,8 @@ sym_map_iter(m: SymMap) -> [(SymId, int)] = loop i {
   // Collect present `(id, value)` pairs in ascending id order.
   initial .out: [(SymId, int)] = [];
   while i < m.present.len;
-  if m.present[i] else _ -> false {
-    out' = out.push((SymId(raw: i), m.values[i] else _ -> 0));
+  if m.present[i] else #outOfBounds -> false {
+    out' = out.push((SymId(raw: i), m.values[i] else #outOfBounds -> 0));
   };
 }.out;
 
@@ -301,7 +303,7 @@ sym_map_keys(m: SymMap) -> [SymId] = loop i {
   // Collect present ids in ascending order.
   initial .out: [SymId] = [];
   while i < m.present.len;
-  if m.present[i] else _ -> false {
+  if m.present[i] else #outOfBounds -> false {
     out' = out.push(SymId(raw: i));
   };
 }.out;
@@ -319,8 +321,8 @@ sym_map_values(m: SymMap) -> [int] = loop i {
   // Collect present values in ascending id order.
   initial .out: [int] = [];
   while i < m.present.len;
-  if m.present[i] else _ -> false {
-    out' = out.push(m.values[i] else _ -> 0);
+  if m.present[i] else #outOfBounds -> false {
+    out' = out.push(m.values[i] else #outOfBounds -> 0);
   };
 }.out;
 
@@ -339,7 +341,7 @@ sym_map_extend(m: SymMap, pairs: [(SymId, int)]) -> SymMap = loop i {
   initial .acc = m;
   while i < pairs.len;
   // The index is in range here; the `-1` fallback id is rejected by the insert.
-  (k, v) = pairs[i] else _ -> (SymId(raw: -1), 0);
+  (k, v) = pairs[i] else #outOfBounds -> (SymId(raw: -1), 0);
   (m2, _prev) = sym_map_insert(acc, k, v);
   acc' = m2;
 }.acc;
@@ -372,14 +374,14 @@ sym_map_eq(a: SymMap, b: SymMap) -> bool = if a.len != b.len { false } else {
   loop i {
     initial .eq = true;
     while i < min_len && eq;
-    pa = a.present[i] else _ -> false;
-    pb = b.present[i] else _ -> false;
+    pa = a.present[i] else #outOfBounds -> false;
+    pb = b.present[i] else #outOfBounds -> false;
     if pa != pb {
       eq' = false;
     } else if pa {
       // Both present: compare values. Absent slots may hold stale values, so they are never compared.
-      va = a.values[i] else _ -> 0;
-      vb = b.values[i] else _ -> 0;
+      va = a.values[i] else #outOfBounds -> 0;
+      vb = b.values[i] else #outOfBounds -> 0;
       if va != vb {
         eq' = false;
       };
@@ -426,8 +428,8 @@ sym_str_map_insert(m: SymStrMap, id: SymId, value: Utf8String) -> (SymStrMap, Ut
     m with { present = st.p, values = st.v }
   };
   // Read any previous value before overwriting; only a new slot raises the count.
-  was = grown.present[id.raw] else _ -> false;
-  prev: Utf8String | #none = if was { grown.values[id.raw] else _ -> #none } else { #none };
+  was = grown.present[id.raw] else #outOfBounds -> false;
+  prev: Utf8String | #none = if was { grown.values[id.raw] else #outOfBounds -> #none } else { #none };
   p2 = set_bool(grown.present, id.raw, true);
   v2 = set_str(grown.values, id.raw, value);
   next_len = if was then grown.len else grown.len + 1;
@@ -445,4 +447,6 @@ sym_str_map_insert(m: SymStrMap, id: SymId, value: Utf8String) -> (SymStrMap, Ut
 sym_str_map_get(m: SymStrMap, id: SymId) -> Utf8String | #none = if id.raw < 0 || id.raw >= m.present.len {
   // Ids past the end, or slots marked absent, have no value.
   #none
-} else if m.present[id.raw] else _ -> false { m.values[id.raw] else _ -> #none } else { #none };
+} else if m.present[id.raw] else #outOfBounds -> false { m.values[id.raw] else #outOfBounds -> #none } else {
+  #none
+};

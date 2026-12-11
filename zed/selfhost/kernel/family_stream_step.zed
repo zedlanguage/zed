@@ -67,9 +67,10 @@ type FinishRes = #ok(s: EvalSession, cur: StreamCursor, item: OptEntry, stack: [
   | #brk(s: EvalSession, brk: EvalBreak);
 
 /// Replaces node [cid] inside [cursor].
-local cursor_set(cursor: StreamCursor, cid: CursorId, node: CursorNode) -> StreamCursor = cursor with {
-  nodes = cursor.nodes.set(cid.raw, node) else #outOfBounds -> cursor.nodes,
-};
+local cursor_set(cursor: StreamCursor, cid: CursorId, node: CursorNode) -> StreamCursor = if cid.raw >= 0
+  && cid.raw < cursor.nodes.len {
+  cursor with { nodes = cursor.nodes.set(cid.raw, node) else #outOfBounds -> [] }
+} else { cursor };
 
 /// Evaluates and caches one streaming `Map` cursor entry (`eval_map_cursor_entry`).
 local eval_map_cursor_entry(

@@ -174,7 +174,7 @@ interner_is_empty(it: StringInterner) -> bool = it.strings.len == 0;
 /// ## Returns
 /// Cumulative UTF-8 byte length `it.starts[it.starts.len - 1]`.
 interner_byte_len(it: StringInterner) -> int = if it.starts.len > 0 then (it.starts[it.starts.len - 1]
-  else _ -> 0) else 0;
+  else #outOfBounds -> 0) else 0;
 
 /// Removes all interned symbols from [it], resetting it to empty.
 ///
@@ -286,7 +286,7 @@ interner_intern(it: StringInterner, text: Utf8String) -> (StringInterner, SymId)
 /// ## Returns
 /// Interned string or [#none].
 interner_resolve(it: StringInterner, id: SymId) -> Utf8String | #none = if id.raw < 0
-  || id.raw >= it.strings.len { #none } else { it.strings[id.raw] else _ -> #none };
+  || id.raw >= it.strings.len { #none } else { it.strings[id.raw] else #outOfBounds -> #none };
 
 /// Resolves [id] to its interned string in `$O(1)$`, or `""` if out of bounds.
 ///
@@ -299,7 +299,7 @@ interner_resolve(it: StringInterner, id: SymId) -> Utf8String | #none = if id.ra
 /// ## Returns
 /// Interned string when valid, otherwise `""`.
 interner_resolve_or_empty(it: StringInterner, id: SymId) -> Utf8String = if id.raw < 0
-  || id.raw >= it.strings.len { "" } else { it.strings[id.raw] else _ -> "" };
+  || id.raw >= it.strings.len { "" } else { it.strings[id.raw] else #outOfBounds -> "" };
 
 /// Collects all `(SymId, Utf8String)` pairs in deterministic insertion order.
 ///
@@ -312,7 +312,7 @@ interner_iter(it: StringInterner) -> [(SymId, Utf8String)] = loop i {
   // Yield `(id, text)` pairs in insertion order; `out` accumulates them.
   initial .out: [(SymId, Utf8String)] = [];
   while i < it.strings.len;
-  out' = out.push((SymId(raw: i), it.strings[i] else _ -> ""));
+  out' = out.push((SymId(raw: i), it.strings[i] else #outOfBounds -> ""));
 }.out;
 
 /// Double-ended deterministic insertion-order iterator over a [StringInterner].

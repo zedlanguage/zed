@@ -25,7 +25,14 @@ import zir.ad_jvp.shared.{
   type_has_atom_union,
 };
 
-import zir.ad_jvp.state.{JvpState, StateRes, jvp_is_func_kinky, jvp_lookup_dual, jvp_record_dual};
+import zir.ad_jvp.state.{
+  JvpState,
+  StateRes,
+  jvp_check_mapped_vals,
+  jvp_is_func_kinky,
+  jvp_lookup_dual,
+  jvp_record_dual,
+};
 
 import zir.ad_jvp.types.{MalformedOperandErr, jvp_config_not_diff_atom};
 
@@ -52,7 +59,7 @@ import span.types.{Span};
 /// - [target]: direct or indirect [ApplyTarget].
 /// - [inputs]: source input `ValueId`s.
 /// - [outputs]: source output `ValueId`s.
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// [StateRes].
@@ -76,7 +83,10 @@ translate_apply(
       };
       match emit_math_call_jvp(st1, jvp_rid, nid, math_op, carrier, inputs, span) {
         #err(e) -> #err(e),
-        #ok(dual) -> #ok(jvp_record_dual(dual.st, orig_out, dual.primal, dual.tan, dual.tan_ty)),
+        #ok(dual) -> {
+          st2 = jvp_check_mapped_vals(dual.st, inputs, nid);
+          #ok(jvp_record_dual(st2, orig_out, dual.primal, dual.tan, dual.tan_ty))
+        },
       }
     },
     #none -> #ok(translate_direct_apply(st, jvp_rid, nid, orig_fid, inputs, outputs, span)),
@@ -131,7 +141,7 @@ local typed_out_facts(tys: [ZirType]) -> [EdgeFact] = loop i {
 /// - [orig_fid]: source callee `FuncId`.
 /// - [inputs]: call argument `ValueId`s.
 /// - [outputs]: call output `ValueId`s.
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Updated [JvpState].
@@ -151,7 +161,8 @@ local translate_direct_apply(
     ),
   },
   #some(jvp_fid) -> {
-    packed = pack_dual_call_args(st, jvp_rid, #none, inputs, span);
+    st0 = jvp_check_mapped_vals(st, inputs, nid);
+    packed = pack_dual_call_args(st0, jvp_rid, #none, inputs, span);
     st1 = packed[0];
     call_args = packed[1];
     nd = jvp_config_not_diff_atom(st1.config);
@@ -214,7 +225,7 @@ local callee_sig_has_kink(st: JvpState, p_callee: int) -> bool = match zir_edge_
 /// - [nid]: source `Apply` `NodeId`.
 /// - [inputs]: `[callee, args...]` source `ValueId`s.
 /// - [outputs]: call output `ValueId`s.
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Updated [JvpState].
@@ -239,8 +250,9 @@ local translate_indirect_apply(
     v = inputs[i + 1] else #outOfBounds -> 0;
     out' = out.push(v);
   }.out;
-  p_callee = jvp_lookup_dual(st, orig_callee)[0];
-  packed = pack_dual_call_args(st, jvp_rid, #some(p_callee), arg_inputs, span);
+  st0 = jvp_check_mapped_vals(st, inputs, nid);
+  p_callee = jvp_lookup_dual(st0, orig_callee)[0];
+  packed = pack_dual_call_args(st0, jvp_rid, #some(p_callee), arg_inputs, span);
   st1 = packed[0];
   call_args = packed[1];
   nd = jvp_config_not_diff_atom(st1.config);
@@ -270,7 +282,7 @@ local translate_indirect_apply(
 /// - [jvp_rid]: enclosing JVP `RegionId`.
 /// - [callee_prefix]: optional leading primal closure `ValueId`.
 /// - [inputs]: argument source `ValueId`s.
-/// - [span]: call [Span].
+/// - [span]: call `Span`.
 ///
 /// ## Returns
 /// Pair `(state, packed_call_args)`.

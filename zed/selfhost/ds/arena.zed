@@ -124,7 +124,7 @@ arena_push(a: Arena, value: int) -> (Arena, int) {
 /// Stored value at [id], or [#none] when `id < 0 || id >= a.items.len`.
 arena_get(a: Arena, id: int) -> int | #none = if id < 0 || id >= a.items.len { #none } else {
   // The bounds check above means this fallback never fires.
-  a.items[id] else _ -> #none
+  a.items[id] else #outOfBounds -> #none
 };
 
 /// Replaces the item stored at [id] with [value] in-place (`RC=1`), mirroring `get_mut`.
@@ -175,7 +175,7 @@ arena_iter_enumerated(a: Arena) -> [(int, int)] = loop i {
   initial .out: [(int, int)] = [];
   while i < a.items.len;
   // Pair each zero-based handle with its stored value in allocation order.
-  v = a.items[i] else _ -> 0;
+  v = a.items[i] else #outOfBounds -> 0;
   out' = out.push((i, v));
 }.out;
 
@@ -282,7 +282,7 @@ str_arena_push(a: StrArena, value: Utf8String) -> (StrArena, int) {
 /// Stored string or [#none].
 str_arena_get(a: StrArena, id: int) -> Utf8String | #none = if id < 0 || id >= a.items.len { #none } else {
   // The bounds check above means this fallback never fires.
-  a.items[id] else _ -> #none
+  a.items[id] else #outOfBounds -> #none
 };
 
 /// Replaces the string at [id] with [value] in-place (`RC=1`).
@@ -309,7 +309,7 @@ str_arena_iter_enumerated(a: StrArena) -> [(int, Utf8String)] = loop i {
   initial .out: [(int, Utf8String)] = [];
   while i < a.items.len;
   // Collect handle and string value in ascending index order.
-  s = a.items[i] else _ -> "";
+  s = a.items[i] else #outOfBounds -> "";
   out' = out.push((i, s));
 }.out;
 
@@ -326,8 +326,8 @@ str_arena_eq(a: StrArena, b: StrArena) -> bool = if a.items.len != b.items.len {
   loop i {
     initial .eq = true;
     while i < a.items.len && eq;
-    sa = a.items[i] else _ -> "";
-    sb = b.items[i] else _ -> "";
+    sa = a.items[i] else #outOfBounds -> "";
+    sb = b.items[i] else #outOfBounds -> "";
     if sa != sb {
       eq' = false;
     };

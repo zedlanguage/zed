@@ -58,12 +58,12 @@ struct OverlayFacts {
 /// - [end]: exclusive end index in `plan.edits`.
 struct EditSlice { start: int, end: int }
 
-/// Result bundle threading [FnEmitter], [LowerAtoms], [StringInterner], and one handle.
+/// Result bundle threading [FnEmitter], [LowerAtoms], `StringInterner`, and one handle.
 ///
 /// ## Fields
 /// - [em]: updated [FnEmitter].
 /// - [atoms]: updated [LowerAtoms].
-/// - [interner]: updated [StringInterner].
+/// - [interner]: updated `StringInterner`.
 /// - [val]: emitted `ValueId` or `RegionId`.
 struct OverlayValOut { em: FnEmitter, atoms: LowerAtoms, interner: StringInterner, val: int }
 
@@ -78,8 +78,8 @@ struct OverlayValOut { em: FnEmitter, atoms: LowerAtoms, interner: StringInterne
 /// - [deferred_groups]: deferred [EditSlice] table.
 /// - [facts]: derived [OverlayFacts].
 /// - [atoms]: lowering atom registry.
-/// - [interner]: active string [StringInterner].
-/// - [sp]: source [Span].
+/// - [interner]: active string `StringInterner`.
+/// - [sp]: source `Span`.
 ///
 /// ## Returns
 /// [OverlayValOut] carrying the `(bool, val)` result `ValueId`.
@@ -143,8 +143,8 @@ emit_overlay_miss_branch(
 /// - [deferred_groups]: deferred [EditSlice] table.
 /// - [facts]: derived [OverlayFacts].
 /// - [atoms]: lowering atom registry.
-/// - [interner]: active string [StringInterner].
-/// - [sp]: source [Span].
+/// - [interner]: active string `StringInterner`.
+/// - [sp]: source `Span`.
 ///
 /// ## Returns
 /// [OverlayValOut] carrying the updated `(bool, val)` tuple `ValueId`.
@@ -208,8 +208,8 @@ local emit_deferred_branch_body(
 /// - [g_hi]: exclusive group index upper bound (`g_hi > g_lo`).
 /// - [val_f]: element value [EdgeFact].
 /// - [atoms]: lowering atom registry.
-/// - [interner]: active string [StringInterner].
-/// - [sp]: source [Span].
+/// - [interner]: active string `StringInterner`.
+/// - [sp]: source `Span`.
 ///
 /// ## Returns
 /// [FnFoldOut] carrying final `(present, val)` handles.

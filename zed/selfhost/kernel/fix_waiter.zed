@@ -157,6 +157,11 @@ local canon_key_cmp(s: EvalSession, a: ValId, b: ValId) -> Ord {
   if ord_is_eq(o) then val_cmp(s.store.vals, a, b) else o
 }
 
+/// Updates `xs[idx] = val` in place without keeping an `RC=2` alias in the fallback arm.
+local set_val_id(xs: [ValId], idx: int, val: ValId) -> [ValId] = if idx >= 0 && idx < xs.len {
+  xs.set(idx, val) else #outOfBounds -> []
+} else { xs };
+
 /// Pushes [key] onto a binary min-heap [heap] ordered by `canon_key_cmp` (`O(log n)`).
 min_heap_push(s: EvalSession, heap: [ValId], key: ValId) -> [ValId] {
   h0 = heap.push(key);
@@ -169,8 +174,8 @@ min_heap_push(s: EvalSession, heap: [ValId], key: ValId) -> [ValId] {
     pv = h[par] else #outOfBounds -> ValId(raw: 0);
     cv = h[idx] else #outOfBounds -> ValId(raw: 0);
     if ord_is_lt(canon_key_cmp(s, cv, pv)) {
-      h1: [ValId] = h.set(par, cv) else #outOfBounds -> h;
-      h' = h1.set(idx, pv) else #outOfBounds -> h1;
+      h1 = set_val_id(h, par, cv);
+      h' = set_val_id(h1, idx, pv);
       idx' = par;
     } else {
       done' = true;
@@ -184,9 +189,9 @@ min_heap_pop(s: EvalSession, heap: [ValId]) -> ([ValId], ValId) {
   top = heap[0] else #outOfBounds -> ValId(raw: 0);
   (rest, last) = heap.pop() else #empty -> (empty_v, top);
   if rest.len == 0 { (rest, top) } else {
-    h0: [ValId] = rest.set(0, last) else #outOfBounds -> rest;
+    h0 = set_val_id(rest, 0, last);
     h_fin = loop {
-      initial .h: [ValId] = h0;
+      initial .h = h0;
       initial idx = 0;
       initial done = false;
       while !done;
@@ -202,8 +207,8 @@ min_heap_pop(s: EvalSession, heap: [ValId]) -> ([ValId], ValId) {
         cv = h[idx] else #outOfBounds -> ValId(raw: 0);
         bv = h[best] else #outOfBounds -> ValId(raw: 0);
         if ord_is_lt(canon_key_cmp(s, bv, cv)) {
-          h1: [ValId] = h.set(idx, bv) else #outOfBounds -> h;
-          h' = h1.set(best, cv) else #outOfBounds -> h1;
+          h1 = set_val_id(h, idx, bv);
+          h' = set_val_id(h1, best, cv);
           idx' = best;
         } else {
           done' = true;

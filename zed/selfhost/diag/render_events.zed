@@ -155,10 +155,10 @@ local event_radix_pass(src: [LineEvent], dst: [LineEvent], shift: int[0..]) -> {
     initial .counts = zero_int_buf(256);
     initial .uniform = false;
     while i < n;
-    ev = src[i] else _ -> def;
+    ev = src[i] else #outOfBounds -> def;
     b = bitAnd(shr(ev.line_no, shift), 255);
-    c = (counts[b] else _ -> 0) + 1;
-    counts' = counts.set(b, c) else _ -> [];
+    c = (counts[b] else #outOfBounds -> 0) + 1;
+    counts' = counts.set(b, c) else #outOfBounds -> [];
     if c == n {
       uniform' = true;
     };
@@ -171,19 +171,19 @@ local event_radix_pass(src: [LineEvent], dst: [LineEvent], shift: int[0..]) -> {
       initial .cs = hist.counts;
       initial sum = 0;
       while b < 256;
-      v = cs[b] else _ -> 0;
-      cs' = cs.set(b, sum) else _ -> [];
+      v = cs[b] else #outOfBounds -> 0;
+      cs' = cs.set(b, sum) else #outOfBounds -> [];
       sum' = sum + v;
     }.cs;
     scattered = loop i {
       initial .out = dst;
       initial cur_offs = offs;
       while i < n;
-      ev = src[i] else _ -> def;
+      ev = src[i] else #outOfBounds -> def;
       b = bitAnd(shr(ev.line_no, shift), 255);
-      pos = cur_offs[b] else _ -> 0;
-      out' = out.set(pos, ev) else _ -> [];
-      cur_offs' = cur_offs.set(b, pos + 1) else _ -> [];
+      pos = cur_offs[b] else #outOfBounds -> 0;
+      out' = out.set(pos, ev) else #outOfBounds -> [];
+      cur_offs' = cur_offs.set(b, pos + 1) else #outOfBounds -> [];
     }.out;
     .skipped = false;
     .out = scattered;

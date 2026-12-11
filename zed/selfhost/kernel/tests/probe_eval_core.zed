@@ -127,7 +127,7 @@ probe_eval_trampoline(n: int, fuel_cap: int) -> [int] {
   r_sum.concat(r_oof).concat(r_forms)
 }
 
-/// Builds a `ParFork` term under join [mode] and a `DagSchedule` term (`build_par_dag`).
+/// Builds a `ParFork` term under join `mode` and a `DagSchedule` term (`build_par_dag`).
 local build_par_dag(c0: EvalCtx, mode_tag: int) -> (EvalCtx, TermId) {
   (c1, s_a) = ctx_sym(c0, "ca");
   (c2, s_b) = ctx_sym(c1, "cb");

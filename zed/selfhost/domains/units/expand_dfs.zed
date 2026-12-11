@@ -393,6 +393,8 @@ dfs_expand_from(
   s_st: [int],
   interner: StringInterner,
 ) -> DfsRunResult {
+  empty_s: [DfsStep] = [];
+  empty_p: [NodeKey] = [];
   st = loop {
     initial .r = reg;
     initial .it = interner;
@@ -403,9 +405,7 @@ dfs_expand_from(
     initial .err: UnitError | #none = #none;
     initial has_err = false;
     while stack.len() > 0 && !has_err;
-    top_idx = stack.len() - 1;
-    step = stack[top_idx] else #outOfBounds -> #enter(key: start);
-    popped = stack.slice(0, top_idx);
+    (popped, step) = stack.pop() else #empty -> (empty_s, #enter(key: start));
     match step {
       #enter(key) -> match handle_dfs_enter(r, key, ds, ss, path, popped) {
         #ok(r1, ds1, ss1, p1, stk1) -> {
@@ -428,7 +428,8 @@ dfs_expand_from(
             it' = it1;
             ds' = ds1;
             ss' = ss1;
-            path' = if path.len() > 0 then path.slice(0, path.len() - 1) else [];
+            (p_rest, _) = path.pop() else #empty -> (empty_p, start);
+            path' = p_rest;
             stack' = popped;
           },
           e -> {

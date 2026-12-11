@@ -128,7 +128,7 @@ struct CompBlock { height: int, sum: f64, comp: f64 }
 /// Neumaier compensated summation over the canonical balanced tree (`reduce.rs::CompensatedSum`).
 struct CompensatedSum { blocks: [CompBlock] }
 
-/// Monomorphic optional [CanonF64] result from `compensated_sum_finish`.
+/// Monomorphic optional `CanonF64` result from `compensated_sum_finish`.
 struct OptCanonF64 { valid: bool, val: CanonF64 }
 
 /// Creates an empty [CompensatedSum].

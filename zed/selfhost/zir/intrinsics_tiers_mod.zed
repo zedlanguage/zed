@@ -95,7 +95,7 @@ validate_intrinsics_metadata(m: ZirModule) -> #ok | #err(ZirError) {
 /// - [m]: Module carrying optional intrinsic side-tables.
 ///
 /// ## Returns
-/// Exact mixed BLAKE3-256 [Digest] matching `mix_intrinsics_digest`.
+/// Exact mixed BLAKE3-256 `Digest` matching `mix_intrinsics_digest`.
 mix_intrinsics_digest(base: Digest, m: ZirModule) -> Digest {
   base1 = if m.intrinsics.len == 0
     && m.cryptosafe_funcs.len == 0

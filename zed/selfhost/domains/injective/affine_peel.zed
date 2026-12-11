@@ -85,9 +85,8 @@ local int_heap_push(heap: [int], val: int) -> [int] {
 /// ## Returns
 /// Updated min-heap array with minimum element removed.
 local int_heap_pop(heap: [int]) -> [int] = if heap.len() <= 1 { [] } else {
-  last_idx = heap.len() - 1;
-  last = heap[last_idx] else #outOfBounds -> 0;
-  shrunk = heap.slice(0, last_idx);
+  empty_i: [int] = [];
+  (shrunk, last) = heap.pop() else #empty -> (empty_i, 0);
   h0: [int] = shrunk.set(0, last) else #outOfBounds -> [];
   n = h0.len();
   loop {

@@ -350,6 +350,29 @@ b3_words_from_bytes(bs: [int], start: int, count: int) -> [int] {
 /// 8 little-endian 32-bit unsigned key words.
 b3_words_from_key_bytes(key: [int]) -> [int] = b3_words_from_bytes(key, 0, 32).slice(0, 8);
 
+/// Appends [byte_count] little-endian bytes serialized from 32-bit unsigned [words] directly onto [out] in
+/// $O(\text{byte\_count})$ time with zero intermediate chunk allocation.
+///
+/// ## Params
+/// - [out]: Owned byte accumulator.
+/// - [words]: Array of 32-bit words.
+/// - [byte_count]: Exact number of output bytes to append.
+///
+/// ## Returns
+/// Updated byte array with [byte_count] appended bytes (`0..=255`).
+b3_append_words_bytes(out: [int], words: [int], byte_count: int) -> [int] {
+  n = if byte_count < 0 then 0 else byte_count;
+  loop i {
+    initial .acc = out;
+    while i < n;
+    w = words[i div 4] else #outOfBounds -> 0;
+    sh = i mod 4 * 8;
+    // Narrow `sh` explicitly into `0..=24` so `shr` proves non-negative shift count.
+    s = if sh < 0 then 0 else sh;
+    acc' = acc.push(bitAnd(shr(w, s), 0xFF));
+  }.acc
+}
+
 /// Serializes little-endian 32-bit unsigned [words] into exact [byte_count] bytes.
 ///
 /// ## Params
@@ -358,13 +381,4 @@ b3_words_from_key_bytes(key: [int]) -> [int] = b3_words_from_bytes(key, 0, 32).s
 ///
 /// ## Returns
 /// Array of [byte_count] unsigned bytes (`0..=255`).
-b3_words_to_bytes(words: [int], byte_count: int) -> [int] {
-  n = if byte_count < 0 then 0 else byte_count;
-  for i in 0..<n {
-    w = words[i div 4] else #outOfBounds -> 0;
-    sh = i mod 4 * 8;
-    // Narrow `sh` explicitly into `0..=24` so `shr` proves non-negative shift count.
-    s = if sh < 0 then 0 else sh;
-    bitAnd(shr(w, s), 0xFF)
-  }
-}
+b3_words_to_bytes(words: [int], byte_count: int) -> [int] = b3_append_words_bytes([], words, byte_count);

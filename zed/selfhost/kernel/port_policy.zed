@@ -19,7 +19,7 @@ import num.int.{Int, int_add, int_from_zed, int_mul};
 /// Tagged result for pure-region port policy checks (`#ok(0) | #err(KernelError)`).
 type PolicyRes = #ok(unit: int) | #err(err: KernelError);
 
-/// Decodes the low 8 little-endian bytes of [raw] into an exact unsigned 64-bit [Int].
+/// Decodes the low 8 little-endian bytes of [raw] into an exact unsigned 64-bit `Int`.
 u64_le_bytes_to_int(raw: [int]) -> Int {
   lo32 = loop i {
     initial .acc = 0;

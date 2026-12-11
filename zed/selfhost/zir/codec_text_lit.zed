@@ -90,7 +90,7 @@ format_hex_bytes(bs: [int]) -> Utf8String {
   }.out
 }
 
-/// Formats a source [Span] as `"(span synthetic)"` or `"(span file start end)"`.
+/// Formats a source `Span` as `"(span synthetic)"` or `"(span file start end)"`.
 ///
 /// Mirrors `crates/zed-zir/src/codec_text.rs::write_span`.
 ///

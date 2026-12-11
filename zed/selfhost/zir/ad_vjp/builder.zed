@@ -186,7 +186,7 @@ vb_expect_3(b: VjpBuilder, xs: [int], node: int, reason: Utf8String) -> (VjpBuil
 /// - [name]: interned `SymId`.
 /// - [params]: parameter specs.
 /// - [exported]: export flag.
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// [VbFuncOut] with updated builder, `FuncId`, body `RegionId`, and parameter `ValueId`s.
@@ -244,7 +244,7 @@ vb_set_region_results(
 /// - [region]: enclosing `RegionId`.
 /// - [val]: constant literal payload.
 /// - [fact]: output [EdgeFact].
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// [VbValOut] containing the emitted output `ValueId`.
@@ -266,7 +266,7 @@ vb_emit_const(
 /// - [region]: enclosing `RegionId`.
 /// - [val]: constant payload.
 /// - [ty]: output [ZirType].
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// [VbValOut] containing the emitted output `ValueId`.
@@ -286,7 +286,7 @@ vb_emit_const_ty(
 /// - [op]: primitive opcode.
 /// - [inputs]: operand `ValueId` slice.
 /// - [fact]: output [EdgeFact].
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// [VbValOut] containing the emitted output `ValueId`.
@@ -310,7 +310,7 @@ vb_emit_prim(
 /// - [op]: primitive opcode.
 /// - [inputs]: operand `ValueId` slice.
 /// - [ty]: output [ZirType].
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// [VbValOut] containing the emitted output `ValueId`.
@@ -330,7 +330,7 @@ vb_emit_prim_ty(
 /// - [region]: enclosing `RegionId`.
 /// - [index]: parameter slot index.
 /// - [fact]: output [EdgeFact].
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// [VbValOut] containing the emitted output `ValueId`.
@@ -353,7 +353,7 @@ vb_emit_load_param(
 /// - [target]: call [ApplyTarget].
 /// - [inputs]: argument (plus callee if indirect) `ValueId`s.
 /// - [out_facts]: result [EdgeFact] slice.
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// [VbValsOut] with emitted output `ValueId`s.
@@ -379,7 +379,7 @@ vb_emit_apply(
 /// - [result_count]: result count.
 /// - [captures]: captured outer `ValueId`s.
 /// - [fact]: closure output [EdgeFact].
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// [VbValOut] containing the emitted closure `ValueId`.
@@ -415,7 +415,7 @@ vb_emit_lambda(
 /// - [inputs]: forwarded input `ValueId`s.
 /// - [branches]: branch `RegionId`s.
 /// - [out_facts]: result [EdgeFact] slice.
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// [VbValsOut] containing output `ValueId`s.
@@ -440,7 +440,7 @@ vb_emit_gamma(
 /// - [body]: loop body `RegionId`.
 /// - [inputs]: initial loop-carried `ValueId`s.
 /// - [out_facts]: result [EdgeFact] slice.
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// [VbValsOut] containing output `ValueId`s.
@@ -462,7 +462,7 @@ vb_emit_theta(
 /// - [b]: active builder.
 /// - [region]: enclosing `RegionId`.
 /// - [values]: returned `ValueId`s.
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Updated [VjpBuilder].

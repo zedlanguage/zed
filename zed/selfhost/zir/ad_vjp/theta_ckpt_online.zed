@@ -34,7 +34,7 @@ import span.types.{Span};
 /// - [next_s]: current packed loop state `ValueId`.
 /// - [ckpts]: current checkpoint stack `ValueId`.
 /// - [cty]: immutable [CkptTypes] metadata.
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Pair `(updated_state, updated_ckpts_val)`.
@@ -108,7 +108,7 @@ emit_online_binomial_update(
 /// - [next_s]: current packed state `ValueId`.
 /// - [ckpts]: full checkpoint array `ValueId`.
 /// - [cty]: immutable [CkptTypes].
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Pair `(updated_state, next_ckpts_val)`.
@@ -164,7 +164,7 @@ local emit_online_evict_and_push(
 /// - [st]: active [VjpState].
 /// - [s_specs]: `[Int, state_ty, ckpts_ty, Int]` branch parameter specs.
 /// - [cty]: immutable [CkptTypes].
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Pair `(updated_state, branch_rid)`.
@@ -199,7 +199,7 @@ local build_splice_push_branch(st: VjpState, s_specs: [ParamSpec], cty: CkptType
 /// - [ckpts]: checkpoint array `ValueId`.
 /// - [r_m1]: repetition budget `r - 1`.
 /// - [cty]: immutable [CkptTypes].
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Pair `(updated_state, victim_idx_val)`.
@@ -237,7 +237,7 @@ local emit_find_online_victim(
 /// ## Params
 /// - [st]: active [VjpState].
 /// - [cty]: immutable [CkptTypes].
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Pair `(updated_state, theta_body_rid)`.
@@ -299,7 +299,7 @@ local build_victim_scan_body(st: VjpState, cty: CkptTypes, span: Span) -> (VjpSt
 /// - [next_t]: current forward step index.
 /// - [tcap]: `max_slots` constant `ValueId`.
 /// - [cty]: immutable [CkptTypes].
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Pair `(updated_state, next_t_neighbor_val)`.

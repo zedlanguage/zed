@@ -57,7 +57,7 @@ import span.types.{Span};
 /// - [b]: active builder.
 /// - [region]: enclosing `RegionId`.
 /// - [arr]: array `ValueId`.
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// [VbValOut] holding `ArrayLen(arr) > 0`.
@@ -75,7 +75,7 @@ array_emit_is_nonempty(b: VjpBuilder, region: int, arr: int, span: Span) -> VbVa
 /// - [region]: enclosing `RegionId`.
 /// - [len_v]: dynamic length `ValueId`.
 /// - [elem_ty]: element [ZirType].
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// [VbValOut] holding the zero-filled `#array(elem_ty)`.

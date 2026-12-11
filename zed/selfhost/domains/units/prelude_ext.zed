@@ -17,7 +17,7 @@ import domains.units.prefix.{OptStr, opt_str_none, opt_str_some, rat_pow_base};
 ///
 /// ## Returns
 /// Canonical reduced `Rat` $n / d$.
-rat_i(n: int, d: int) -> Rat = rat_new(n, d) else _ -> rat_one();
+rat_i(n: int, d: int) -> Rat = rat_new(n, d) else #divByZero -> rat_one();
 
 /// Exact rational power of ten $10^{\text{exp}}$.
 ///

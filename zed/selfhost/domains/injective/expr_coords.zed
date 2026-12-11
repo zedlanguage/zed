@@ -79,13 +79,12 @@ local record_rat_terms(terms: [RatTerm], active: [int], seen: [int]) -> [int] = 
 /// ## Returns
 /// Strictly ascending deduplicated array of referenced active coordinates.
 referenced_active_coords(expr: KeyExpr, active: [int]) -> [int] {
+  empty_e: [KeyExpr] = [];
   raw = loop {
     initial stack: [KeyExpr] = [expr];
     initial .seen: [int] = [];
     while stack.len() > 0;
-    top_idx = stack.len() - 1;
-    cur = stack[top_idx] else #outOfBounds -> #constInt(n: 0);
-    rest = stack.slice(0, top_idx);
+    (rest, cur) = stack.pop() else #empty -> (empty_e, #constInt(n: 0));
     (next_stack, next_seen) = match cur {
       #coord(c) -> (rest, record_active(c, active, seen)),
       #intPow(c, _) -> (rest, record_active(c, active, seen)),
@@ -133,31 +132,32 @@ referenced_active_coords(expr: KeyExpr, active: [int]) -> [int] {
 ///
 /// ## Returns
 /// `true` when any reachable `#opaque` node sets `depends_on_value == true`.
-expr_depends_on_value(expr: KeyExpr) -> bool = loop {
-  initial stack: [KeyExpr] = [expr];
-  initial .dep = false;
-  while stack.len() > 0 && !dep;
-  top_idx = stack.len() - 1;
-  cur = stack[top_idx] else #outOfBounds -> #constInt(n: 0);
-  rest = stack.slice(0, top_idx);
-  (next_stack, found) = match cur {
-    #opaque(on_val, _) -> (rest, on_val),
-    #tag(_, inner) -> (rest.push(inner), false),
-    #modExpr(inner, _) -> (rest.push(inner), false),
-    #divExpr(inner, _) -> (rest.push(inner), false),
-    #tuple(es) -> (push_key_exprs(rest, es), false),
-    #verifiedCall(_, es, _, _) -> (push_key_exprs(rest, es), false),
-    #piecewise(_, branches) -> {
-      st2 = loop i {
-        initial .st = rest;
-        while i < branches.len();
-        br_e = match branches[i] { #outOfBounds -> #constInt(n: 0), br -> br.expr };
-        st' = st.push(br_e);
-      }.st;
-      (st2, false)
-    },
-    _ -> (rest, false),
-  };
-  stack' = next_stack;
-  dep' = found;
-}.dep;
+expr_depends_on_value(expr: KeyExpr) -> bool {
+  empty_e: [KeyExpr] = [];
+  loop {
+    initial stack: [KeyExpr] = [expr];
+    initial .dep = false;
+    while stack.len() > 0 && !dep;
+    (rest, cur) = stack.pop() else #empty -> (empty_e, #constInt(n: 0));
+    (next_stack, found) = match cur {
+      #opaque(on_val, _) -> (rest, on_val),
+      #tag(_, inner) -> (rest.push(inner), false),
+      #modExpr(inner, _) -> (rest.push(inner), false),
+      #divExpr(inner, _) -> (rest.push(inner), false),
+      #tuple(es) -> (push_key_exprs(rest, es), false),
+      #verifiedCall(_, es, _, _) -> (push_key_exprs(rest, es), false),
+      #piecewise(_, branches) -> {
+        st2 = loop i {
+          initial .st = rest;
+          while i < branches.len();
+          br_e = match branches[i] { #outOfBounds -> #constInt(n: 0), br -> br.expr };
+          st' = st.push(br_e);
+        }.st;
+        (st2, false)
+      },
+      _ -> (rest, false),
+    };
+    stack' = next_stack;
+    dep' = found;
+  }.dep
+}

@@ -193,7 +193,7 @@ str_to_byte_list(s: Utf8String) -> [int] {
 /// - [den]: Decoded denominator.
 ///
 /// ## Returns
-/// Canonical reduced [Rat], or `#zeroDen` when [den] is zero.
+/// Canonical reduced `Rat`, or `#zeroDen` when [den] is zero.
 rat_from_ints(num: int, den: int) -> Rat | #zeroDen = if den == 0 { #zeroDen } else {
   rat_new(int_from_zed(num), int_from_zed(den))
     else (#divByZero

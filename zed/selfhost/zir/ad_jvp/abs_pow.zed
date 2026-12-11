@@ -49,7 +49,7 @@ import span.types.{Span};
 /// - [orig_nid]: source `NodeId`.
 /// - [carrier]: scalar [ScalarCarrier].
 /// - [orig_inputs]: source operand `ValueId` list.
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// [DualRes].
@@ -148,7 +148,7 @@ local abs_out_tangent_ty(
 /// - [dx]: branch-local tangent `dx`.
 /// - [dx_ty]: tangent input [ZirType].
 /// - [out_ty]: joined output tangent [ZirType].
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Pair `(state, branch_result_vid)`.
@@ -200,7 +200,7 @@ local emit_abs_nonpos_branch(
 /// - [dx]: branch-local tangent `dx`.
 /// - [dx_ty]: input tangent [ZirType].
 /// - [out_ty]: output tangent [ZirType].
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Pair `(state, leaf_vid)`.
@@ -251,7 +251,7 @@ local emit_kink_or_nan_branch(
 /// - [region]: target `RegionId`.
 /// - [carrier]: scalar [ScalarCarrier].
 /// - [out_ty]: output tangent [ZirType].
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Pair `(state, kink_vid)`.

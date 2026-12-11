@@ -30,7 +30,7 @@ struct SccResult { components: [[NodeId]], component_of: [int] }
 /// Zero-based component index or [#none].
 scc_component_id(res: SccResult, u: NodeId) -> int | #none = if u.raw < 0 || u.raw >= res.component_of.len {
   #none
-} else { res.component_of[u.raw] else _ -> #none };
+} else { res.component_of[u.raw] else #outOfBounds -> #none };
 
 /// Returns `true` when [g] is a DAG (every SCC is a singleton without a self-loop).
 ///
@@ -55,7 +55,7 @@ scc_is_dag(res: SccResult, g: DiGraph) -> bool {
       has_self = loop k {
         initial .found = false;
         while k < succs.len && !found;
-        if (succs[k] else _ -> NodeId(raw: -1)).raw == u {
+        if (succs[k] else #outOfBounds -> NodeId(raw: -1)).raw == u {
           found' = true;
         };
       }.found;
@@ -141,13 +141,13 @@ local tarjan_pop_component(st: TarjanState, root_u: int) -> TarjanState {
 /// ## Returns
 /// Updated [TarjanState] with SCC emitted and parent lowlink tightened.
 local tarjan_finish_vertex(st: TarjanState, u: int, u_rest: [int]) -> TarjanState {
-  fin_low = st.lowlink[u] else _ -> 0;
-  u_ind = st.index[u] else _ -> 0;
+  fin_low = st.lowlink[u] else #outOfBounds -> 0;
+  u_ind = st.index[u] else #outOfBounds -> 0;
   // Emit a new SCC iff u is the root of its strongly connected component.
   st1 = if fin_low == u_ind then tarjan_pop_component(st, u) else st;
   if u_rest.len > 0 {
-    p = u_rest[u_rest.len - 1] else _ -> 0;
-    lp = st1.lowlink[p] else _ -> 0;
+    p = u_rest[u_rest.len - 1] else #outOfBounds -> 0;
+    lp = st1.lowlink[p] else #outOfBounds -> 0;
     // Propagate the finished child's lowlink to its DFS parent, keeping the minimum.
     if fin_low < lp { st1 with { lowlink = set_int(st1.lowlink, p, fin_low) } } else { st1 }
   } else { st1 }
@@ -179,16 +179,16 @@ local tarjan_visit_root(g: DiGraph, st0: TarjanState, start: int) -> TarjanState
     initial dfs_e = [0];
     while dfs_u.len > 0;
     top = dfs_u.len - 1;
-    u = dfs_u[top] else _ -> 0;
-    e_idx = dfs_e[top] else _ -> 0;
+    u = dfs_u[top] else #outOfBounds -> 0;
+    e_idx = dfs_e[top] else #outOfBounds -> 0;
     // The out-edges of `u` are `targets[offsets[u]..offsets[u + 1]]` in the CSR layout.
-    off0 = g.offsets[u] else _ -> 0;
-    off1 = g.offsets[u + 1] else _ -> off0;
+    off0 = g.offsets[u] else #outOfBounds -> 0;
+    off1 = g.offsets[u + 1] else #outOfBounds -> off0;
     // Phase 1: `u` has an unexplored edge; advance its cursor before handling the edge.
     if e_idx < off1 - off0 {
-      w = (g.targets[off0 + e_idx] else _ -> NodeId(raw: 0)).raw;
+      w = (g.targets[off0 + e_idx] else #outOfBounds -> NodeId(raw: 0)).raw;
       dfs_e1 = set_int(dfs_e, top, e_idx + 1);
-      w_idx = st.index[w] else _ -> 0;
+      w_idx = st.index[w] else #outOfBounds -> 0;
       if w_idx == 0 {
         // Tree edge: discover w and push a fresh DFS frame.
         ni = st.next_index + 1;
@@ -203,8 +203,8 @@ local tarjan_visit_root(g: DiGraph, st0: TarjanState, start: int) -> TarjanState
         dfs_e' = dfs_e1.push(0);
       } else {
         // Back/cross edge: tighten lowlink[u] when w is active on the Tarjan stack.
-        if st.on_stack[w] else _ -> false {
-          lu = st.lowlink[u] else _ -> 0;
+        if st.on_stack[w] else #outOfBounds -> false {
+          lu = st.lowlink[u] else #outOfBounds -> 0;
           if w_idx < lu {
             st' = st with { lowlink = set_int(st.lowlink, u, w_idx) };
           };
@@ -213,8 +213,8 @@ local tarjan_visit_root(g: DiGraph, st0: TarjanState, start: int) -> TarjanState
       };
     } else {
       // Post-visit: pop DFS frame, emit SCC if root, and update parent lowlink.
-      (u_raw, _u) = dfs_u.pop() else _ -> ([], 0);
-      (e_raw, _e) = dfs_e.pop() else _ -> ([], 0);
+      (u_raw, _u) = dfs_u.pop() else #empty -> ([], 0);
+      (e_raw, _e) = dfs_e.pop() else #empty -> ([], 0);
       // The annotations fix the element type of the popped stacks.
       u_rest: [int] = u_raw;
       e_rest: [int] = e_raw;
@@ -250,7 +250,7 @@ tarjan_scc(g: DiGraph) -> SccResult {
   fin = loop start {
     initial .st = st0;
     while start < n;
-    if (st.index[start] else _ -> 0) == 0 {
+    if (st.index[start] else #outOfBounds -> 0) == 0 {
       st' = tarjan_visit_root(g, st, start);
     };
   }.st;

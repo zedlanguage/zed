@@ -54,7 +54,7 @@ cong_singleton(c: int) -> Congruence = Congruence(residue: c, modulus: 0);
 /// ## Returns
 /// Canonical [Congruence].
 cong_new(r: int, m: int) -> Congruence = if m <= 0 { Congruence(residue: r, modulus: 0) } else {
-  Congruence(residue: rem_euclid(r, m) else _ -> 0, modulus: m)
+  Congruence(residue: rem_euclid(r, m) else #divByZero -> 0, modulus: m)
 };
 
 /// Returns `true` iff integer [x] satisfies congruence [c].
@@ -66,7 +66,7 @@ cong_new(r: int, m: int) -> Congruence = if m <= 0 { Congruence(residue: r, modu
 /// ## Returns
 /// `true` when $x \equiv c.\text{residue} \pmod{c.\text{modulus}}$.
 cong_contains(c: Congruence, x: int) -> bool = if c.modulus == 0 { x == c.residue } else {
-  (rem_euclid(x, c.modulus) else _ -> -1) == c.residue
+  (rem_euclid(x, c.modulus) else #divByZero -> -1) == c.residue
 };
 
 /// Exact congruence join $a \sqcup b$.
@@ -97,14 +97,14 @@ cong_meet_bounded(a: Congruence, b: Congruence, max_bits: int) -> Congruence
   == 0 { if cong_contains(a, b.residue) then b else #empty } else {
   e = egcd(a.modulus, b.modulus);
   diff = b.residue - a.residue;
-  if (rem_euclid(diff, e.g) else _ -> 1) != 0 { #empty } else {
+  if (rem_euclid(diff, e.g) else #divByZero -> 1) != 0 { #empty } else {
     match lcm_checked(a.modulus, b.modulus, max_bits) {
       #overflow -> refusal_modulus_overflow(max_bits),
       l -> {
-        m2_red = floor_div(b.modulus, e.g) else _ -> 1;
-        k_raw = (floor_div(diff, e.g) else _ -> 0) * e.x;
-        k = rem_euclid(k_raw, m2_red) else _ -> 0;
-        x = rem_euclid(a.residue + a.modulus * k, l) else _ -> 0;
+        m2_red = floor_div(b.modulus, e.g) else #divByZero -> 1;
+        k_raw = (floor_div(diff, e.g) else #divByZero -> 0) * e.x;
+        k = rem_euclid(k_raw, m2_red) else #divByZero -> 0;
+        x = rem_euclid(a.residue + a.modulus * k, l) else #divByZero -> 0;
         Congruence(residue: x, modulus: l)
       },
     }
@@ -140,7 +140,7 @@ fset_contains(s: FiniteSet, x: int) -> bool = loop {
   initial .found = false;
   while lo < hi && !found;
   mid = (lo + hi) div 2;
-  v = s.elems[mid] else _ -> 0;
+  v = s.elems[mid] else #outOfBounds -> 0;
   if v == x {
     found' = true;
   } else if v < x {
@@ -216,14 +216,14 @@ local granger_reduce_bounds(lo: Bound, hi: Bound, congruence: Congruence) -> Int
   r = congruence.residue;
   new_lo = match lo {
     #finite(a) -> {
-      rem = rem_euclid(a - r, m) else _ -> 0;
+      rem = rem_euclid(a - r, m) else #divByZero -> 0;
       if rem == 0 then #finite(v: a) else #finite(v: a + (m - rem))
     },
     other -> other,
   };
   new_hi = match hi {
     #finite(b) -> {
-      rem = rem_euclid(b - r, m) else _ -> 0;
+      rem = rem_euclid(b - r, m) else #divByZero -> 0;
       #finite(v: b - rem)
     },
     other -> other,
@@ -244,18 +244,18 @@ local reduce_with_finite(iv: Interval, cg: Congruence, fs: FiniteSet) -> IntDoma
   kept = loop i {
     initial .acc: [int] = [];
     while i < fs.elems.len();
-    x = fs.elems[i] else _ -> 0;
+    x = fs.elems[i] else #outOfBounds -> 0;
     if iv_contains(iv, x) && cong_contains(cg, x) {
       acc' = acc.push(x);
     };
   }.acc;
   if kept.len() == 0 { #empty } else {
-    mn = kept[0] else _ -> 0;
-    mx = kept[kept.len() - 1] else _ -> mn;
+    mn = kept[0] else #outOfBounds -> 0;
+    mx = kept[kept.len() - 1] else #outOfBounds -> mn;
     fc = loop i {
       initial .c = cong_singleton(mn);
       while i < kept.len();
-      c' = cong_join(c, cong_singleton(kept[i] else _ -> mn));
+      c' = cong_join(c, cong_singleton(kept[i] else #outOfBounds -> mn));
     }.c;
     IntDomain(interval: iv_from_ints(mn, mx), congruence: fc, finite: OptFiniteSet(has: true, elems: kept))
   }

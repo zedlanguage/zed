@@ -94,7 +94,7 @@ local seq_splice_group_end(edits: [PatchEditSpec], start: int, is_end: bool, key
 /// - [coll_fact]: sequence array [EdgeFact].
 /// - [out_fact]: driver return [EdgeFact] (unioned with `#missing` when unpruned).
 /// - [atoms]: lowering atom registry.
-/// - [interner]: active string [StringInterner].
+/// - [interner]: active string `StringInterner`.
 ///
 /// ## Returns
 /// 4-tuple `(next_appender, next_atoms, next_interner, result_val)`.
@@ -164,7 +164,7 @@ lower_seq_splice_impl(
 /// - [body]: enclosing `RegionId`.
 /// - [idx_map]: `Map(K, Int)` origin-to-rank index `ValueId`.
 /// - [edits]: canonical ascending edit array.
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Pair `(next_appender, all_found_bool_val)`.
@@ -215,7 +215,7 @@ local struct SeqSpliceFacts {
 /// ## Fields
 /// - [app]: current [ZirAppender].
 /// - [atoms]: current [LowerAtoms].
-/// - [interner]: current [StringInterner].
+/// - [interner]: current `StringInterner`.
 /// - [entries]: current entry array `ValueId`.
 /// - [deleted_ranks]: current out-of-band `Map(Int, Bool)` `ValueId`.
 /// - [gap_inserts]: current pre-entry gap-inserts map `ValueId`.
@@ -254,7 +254,7 @@ local struct SeqGapPairs { app: ZirAppender, pairs: [int], has_entry: bool }
 /// - [pair_fact]: entry tuple [EdgeFact].
 /// - [val_fact]: element [EdgeFact].
 /// - [atoms]: lowering atom registry.
-/// - [interner]: active string [StringInterner].
+/// - [interner]: active string `StringInterner`.
 ///
 /// ## Returns
 /// 4-tuple `(next_appender, next_atoms, next_interner, spliced_seq_val)`.
@@ -340,7 +340,7 @@ local emit_seq_splice_wave(
 /// - [start]: inclusive group start index.
 /// - [end]: exclusive group end index.
 /// - [facts]: shared splice [SeqSpliceFacts].
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Updated [SeqSpliceSweep].
@@ -384,7 +384,7 @@ local seq_splice_group_step(
 /// - [start]: inclusive group start index.
 /// - [end]: exclusive group end index.
 /// - [pair_fact]: entry tuple [EdgeFact].
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// [SeqGapPairs] with the emitted tuples and whether any entry op follows.
@@ -432,7 +432,7 @@ local seq_gap_insert_pairs(
 /// - [start]: inclusive group start index.
 /// - [end]: exclusive group end index.
 /// - [facts]: shared splice [SeqSpliceFacts].
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// [sw] with updated `(entries, deleted_ranks, gap_inserts)` and builder state; `tail_inserts` is unchanged.

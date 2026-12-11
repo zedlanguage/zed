@@ -364,7 +364,9 @@ pseq_set(arena: PSeqArena, root: int, idx: int, val: int) -> (PSeqArena, int) | 
     };
     match pseq_node(arena, walk.cur) {
       #leaf(xs) -> {
-        updated = xs.set(walk.pos, val) else #outOfBounds -> xs;
+        updated = if walk.pos >= 0 && walk.pos < xs.len {
+          xs.set(walk.pos, val) else #outOfBounds -> []
+        } else { xs };
         (a1, leaf) = pseq_alloc_leaf(arena, updated);
         empty_p: [PSeqSetStep] = [];
         res = loop {
@@ -478,7 +480,11 @@ pseq_to_vec(arena: PSeqArena, root: int) -> [int] {
       match pseq_node(arena, id) {
         #leaf(xs) -> {
           stack' = rest;
-          out' = out.concat(xs);
+          out' = loop i {
+            initial .acc = out;
+            while i < xs.len;
+            acc' = acc.push(xs[i] else #outOfBounds -> 0);
+          }.acc;
         },
         #branch(l, r, _, _) -> {
           stack' = rest.push(r).push(l);

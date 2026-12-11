@@ -56,7 +56,7 @@ type EvalBreakUnitRes = #ok(s: EvalSession) | #brk(s: EvalSession, brk: EvalBrea
 /// Break-propagating session result carrying an [OptVal].
 type EvalBreakOptValRes = #ok(s: EvalSession, val: OptVal) | #brk(s: EvalSession, brk: EvalBreak);
 
-/// Break-propagating session result carrying an exact [Int].
+/// Break-propagating session result carrying an exact `Int`.
 type EvalBreakIntRes = #ok(s: EvalSession, num: Int) | #brk(s: EvalSession, brk: EvalBreak);
 
 /// Break-propagating session result carrying a [StreamCursor].

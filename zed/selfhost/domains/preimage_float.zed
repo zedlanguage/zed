@@ -249,8 +249,6 @@ local narrow_float_pair(a: FloatInterval, op: CmpOp, b: FloatInterval) -> (Float
 ///
 /// ## Returns
 /// Narrowed `FloatInterval` (empty if unsatisfiable).
-// Constant comparisons reuse pairwise float narrowing against a singleton interval.
-
 narrow_float_cmp_const(iv: FloatInterval, op: CmpOp, rhs: CanonFloat) -> FloatInterval = if fiv_is_empty(iv) {
   fiv_empty(iv.kind)
 } else {

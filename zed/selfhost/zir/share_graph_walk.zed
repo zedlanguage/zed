@@ -16,7 +16,7 @@ import zir.share.{ShareRoots};
 
 import ds.id.{fill_bools, fill_ints, set_bool, set_int};
 
-import zir.arr.{get_bool, get_int};
+import zir.arr.{get_bool, get_int, set_opt_int};
 
 import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
 
@@ -390,7 +390,7 @@ collect_region_forest(m: ZirModule, roots: ShareRoots) -> RegionForest {
     fd = m.funcs[fid] else #outOfBounds -> default_func_def();
     in_r = fd.body >= 0 && fd.body < r_count;
     if in_r {
-      owner_func' = owner_func.set(fd.body, #some(fid)) else #outOfBounds -> owner_func;
+      owner_func' = set_opt_int(owner_func, fd.body, #some(fid));
     };
     // A listed parallel function, or any exported one when exports may run in parallel, is an entry.
     if get_bool(par_func, fid, false) || roots.exported_may_run_parallel && fd.exported {

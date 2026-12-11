@@ -44,7 +44,7 @@ local tag_region() -> int {
 /// - [ds]: Digests to write in order.
 ///
 /// ## Returns
-/// Extended [FramedHasher].
+/// Extended `FramedHasher`.
 local write_digest_slice(h: FramedHasher, ds: [Digest]) -> FramedHasher {
   h.write_slice(ds.len, (c, i) -> c.write_digest(ds[i] else #outOfBounds -> digest_zero()))
 }
@@ -211,7 +211,7 @@ hash_region_effects_and_pure(
 /// - [params]: Region parameter `ValueId`s.
 ///
 /// ## Returns
-/// Extended [FramedHasher].
+/// Extended `FramedHasher`.
 ///
 /// ## Fails
 /// - `#valueOutOfBounds` or `#scopeViolation` from fact lookup or keypath hashing.
@@ -251,7 +251,7 @@ local hash_region_param_facts(rh: RegionHasher, h: FramedHasher, params: [ValueI
 /// - [results]: Region result `ValueId`s.
 ///
 /// ## Returns
-/// Extended [FramedHasher].
+/// Extended `FramedHasher`.
 ///
 /// ## Fails
 /// - `#scopeViolation` when a result is not in scope.

@@ -18,8 +18,8 @@ import diag.text_util.{diag_int_dec, json_quote_str};
 /// Renders the core JSON fields of [span] resolved against [sources] (without enclosing braces).
 ///
 /// ## Params
-/// - [span]: Source byte [Span].
-/// - [sources]: Active [SourceMap].
+/// - [span]: Source byte `Span`.
+/// - [sources]: Active `SourceMap`.
 ///
 /// ## Returns
 /// Comma-separated JSON fields `"file_id":...,"start":...,"end":...,"file":...`.
@@ -58,7 +58,7 @@ render_span_fields_json(span: Span, sources: SourceMap) -> Utf8String {
 ///
 /// ## Params
 /// - [edit]: Verified [TextEdit].
-/// - [sources]: Active [SourceMap].
+/// - [sources]: Active `SourceMap`.
 ///
 /// ## Returns
 /// RFC 8259 JSON object string.
@@ -74,7 +74,7 @@ local render_edit_json(edit: TextEdit, sources: SourceMap) -> Utf8String = "{"
 ///
 /// ## Params
 /// - [repair]: Candidate [RepairOption].
-/// - [sources]: Active [SourceMap].
+/// - [sources]: Active `SourceMap`.
 ///
 /// ## Returns
 /// RFC 8259 JSON object string.
@@ -100,7 +100,7 @@ render_repair_json(repair: RepairOption, sources: SourceMap) -> Utf8String {
 ///
 /// ## Params
 /// - [label]: Source-attached [Label].
-/// - [sources]: Active [SourceMap].
+/// - [sources]: Active `SourceMap`.
 ///
 /// ## Returns
 /// RFC 8259 JSON object string.
@@ -116,7 +116,7 @@ local render_label_json(label: Label, sources: SourceMap) -> Utf8String = "{\"pr
 ///
 /// ## Params
 /// - [step]: Causal [DerivationStep].
-/// - [sources]: Active [SourceMap].
+/// - [sources]: Active `SourceMap`.
 ///
 /// ## Returns
 /// RFC 8259 JSON object string (`"span":null` when `#none` or synthetic).
@@ -140,7 +140,7 @@ local render_str_list_json(items: [Utf8String]) -> Utf8String = loop i {
   initial .out = "";
   while i < items.len;
   sep = if i > 0 then "," else "";
-  out' = out ++ sep ++ json_quote_str(items[i] else _ -> "");
+  out' = out ++ sep ++ json_quote_str(items[i] else #outOfBounds -> "");
 }.out;
 
 /// Renders a single [DiagDoc] as a deterministic RFC 8259 JSON object.
@@ -149,7 +149,7 @@ local render_str_list_json(items: [Utf8String]) -> Utf8String = loop i {
 ///
 /// ## Params
 /// - [diag]: Structured [DiagDoc].
-/// - [sources]: Active [SourceMap].
+/// - [sources]: Active `SourceMap`.
 ///
 /// ## Returns
 /// Deterministic JSON object string.
@@ -208,7 +208,7 @@ render_json(diag: DiagDoc, sources: SourceMap) -> Utf8String {
 ///
 /// ## Params
 /// - [diags]: Array of diagnostics.
-/// - [sources]: Active [SourceMap].
+/// - [sources]: Active `SourceMap`.
 ///
 /// ## Returns
 /// Deterministic JSON array string `[...]`.

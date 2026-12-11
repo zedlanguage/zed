@@ -229,7 +229,7 @@ zir_layout_validate(layout: ZirLayout) -> #ok | #err(LayoutError) {
 /// - [dim]: Static or symbolic dimension.
 ///
 /// ## Returns
-/// Updated [FramedHasher]: tag `0` + integer for static, tag `1` + coeff + var count + `u32` vars otherwise.
+/// Updated `FramedHasher`: tag `0` + integer for static, tag `1` + coeff + var count + `u32` vars otherwise.
 local hash_dim(h: FramedHasher, dim: LayoutDim) -> FramedHasher {
   match dim {
     #staticDim(v) -> hash_int(h.write_tag(0), v),
@@ -252,7 +252,7 @@ local hash_dim(h: FramedHasher, dim: LayoutDim) -> FramedHasher {
 /// - [root]: Root layout mode.
 ///
 /// ## Returns
-/// Updated [FramedHasher]: leaves write tag `0` + shape + stride, tuples write tag `1` + child count.
+/// Updated `FramedHasher`: leaves write tag `0` + shape + stride, tuples write tag `1` + child count.
 local hash_mode_tree(h: FramedHasher, root: LayoutMode) -> FramedHasher {
   def_mode = layout_mode_tuple([]);
   empty_st: [LayoutMode] = [];
@@ -285,7 +285,7 @@ local hash_mode_tree(h: FramedHasher, root: LayoutMode) -> FramedHasher {
 /// - [layout]: Layout descriptor.
 ///
 /// ## Returns
-/// [Digest] over the domain tag, offset, pre-order mode tree, and optional swizzle masks.
+/// `Digest` over the domain tag, offset, pre-order mode tree, and optional swizzle masks.
 zir_layout_digest(layout: ZirLayout) -> Digest {
   h0 = hasher_new(#cert).write_str(layout_hash_domain_tag());
   h1 = hash_mode_tree(hash_dim(h0, layout.offset), layout.mode);

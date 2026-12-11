@@ -22,11 +22,11 @@ use zed_kernel::Value;
 use zed_num::Int;
 use zed_span::Span;
 use zed_zir::{
-    ClosureAllocMode, ConstVal, EdgeFact, JvpConfig, ModuleBuilder, ParamSpec, PrimOp, RegionKind,
-    ShareRoots, VjpConfig, VjpResult, ZirModule, ZirType, analyze_frame_callables, analyze_share,
-    build_zir_lineage, contify_module, detect_trmc_candidates, encode_binary, format_module,
-    format_summary, gradient_module, jvp_module, parse_module, plan_module_rc, verify_rc_balance,
-    verify_share_plan, vjp_module,
+    ClosureAllocMode, ConstVal, EdgeFact, JvpConfig, JvpError, ModuleBuilder, ParamSpec, PrimOp,
+    RegionKind, ShareRoots, VjpConfig, VjpResult, ZirModule, ZirType, analyze_frame_callables,
+    analyze_share, build_zir_lineage, contify_module, detect_trmc_candidates, encode_binary,
+    format_module, format_summary, gradient_module, jvp_module, parse_module, plan_module_rc,
+    verify_rc_balance, verify_share_plan, vjp_module,
 };
 
 /// Imports shared by every binary-decoded pass glue (no `encode_binary` or `zir_error_show`).
@@ -915,5 +915,81 @@ main() -> int {
 fn ported_zir_unit_tests_pass() -> TestRes {
     let o = Oracle::compile("units", UNIT_TESTS)?;
     assert_eq!(o.call("probe_units", &[])?, Value::Int(Int::from(511i64)));
+    Ok(())
+}
+
+#[test]
+fn regression_ad_jvp_rejects_par_bool_and_unmapped_values() -> TestRes {
+    // 1. Valid ZIR module with a pure `ParBool` node: both Rust & Zed JVP must fail closed!
+    let mut it = Interner::new();
+    let bool_f = EdgeFact::typed(ZirType::Bool);
+    let sp = Span::synthetic();
+    let mut mb = ModuleBuilder::new();
+    let (f0, r0, ps) = mb.begin_function(
+        it.intern("par_jvp"),
+        &[ParamSpec::new(bool_f.clone())],
+        true,
+        sp,
+    )?;
+    let (br0, bp0) =
+        mb.create_region(RegionKind::ParBoolBranch, &[ParamSpec::new(bool_f.clone())])?;
+    mb.set_region_results(br0, &[bp0[0]])?;
+    let (br1, bp1) =
+        mb.create_region(RegionKind::ParBoolBranch, &[ParamSpec::new(bool_f.clone())])?;
+    mb.set_region_results(br1, &[bp1[0]])?;
+    let (_, pb_out) = mb.emit_par_bool(
+        r0,
+        zed_zir::ParBoolOp::And,
+        false,
+        &[ps[0]],
+        &[br0, br1],
+        bool_f,
+        sp,
+    )?;
+    mb.set_region_results(r0, &[pb_out])?;
+    mb.set_entry(f0);
+    let m = mb.finish();
+    zed_zir::validate_module(&m)?;
+    let cfg = JvpConfig::strict_ieee(it.intern("notDifferentiable"));
+    let rust_err = jvp_module(&m, &cfg).expect_err("Rust jvp_module must reject ParBool");
+    let want_par = "parallel structured control nodes are not supported in forward-mode JVP";
+    assert!(
+        matches!(rust_err, JvpError::MalformedOperand { reason, .. } if reason == want_par),
+        "unexpected Rust JVP error: {rust_err:?}"
+    );
+    let wire = encode_binary(&m, &it)?;
+    let jvp_err_glue = glue(
+        "import zir.ad_jvp.{jvp_module};\n\
+         import zir.ad_jvp.analyze_kink.{KinkAnalysis};\n\
+         import zir.ad_jvp.state.{jvp_check_mapped_val, jvp_state_init};\n\
+         import zir.ad_jvp.types.{jvp_config_strict_ieee};\n",
+        r#"
+/// Verifies `jvp_module` rejects `ParBool` and `jvp_check_mapped_val` latches unmapped operands.
+probe_jvp_hardening(bs: [int]) -> Utf8String = match decode_binary_impl(bs, interner_new()) {
+  #err(e) -> "dec:" ++ codec_error_show(e),
+  fx -> {
+    (_, nd) = nd_sym(fx[0]);
+    cfg = jvp_config_strict_ieee(nd);
+    par_msg = match jvp_module(fx[1], cfg) {
+      #err(#malformedOperand(me)) -> me.reason,
+      #err(_) -> "other_err",
+      #ok(_) -> "ok",
+    };
+    k = KinkAnalysis(region_may_kink: [], func_may_kink: [], func_in_kink: [], slice_has_kinks: false);
+    st1 = jvp_check_mapped_val(jvp_state_init(fx[1], cfg, k), 99, 7);
+    unm_msg = match st1.builder.first_err {
+      #some(#malformedOperand(me)) -> me.reason,
+      _ -> "none",
+    };
+    par_msg ++ "|" ++ unm_msg
+  },
+};
+"#,
+    );
+    let o = Oracle::compile("jvp_hardening", &jvp_err_glue)?;
+    assert_eq!(
+        o.call("probe_jvp_hardening", &[bytes_val(&wire)])?,
+        Value::Str(format!("{want_par}|unmapped source value in JVP"))
+    );
     Ok(())
 }

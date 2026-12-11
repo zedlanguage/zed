@@ -186,7 +186,7 @@ scan_visible_direct(indexed: SymSet, ctx: QueryCtx, vis: SymSet, st0: QueryState
   loop i {
     initial .st = st0;
     while i < vis_syms.len;
-    sym = vis_syms[i] else _ -> SymId(raw: -1);
+    sym = vis_syms[i] else #outOfBounds -> SymId(raw: -1);
     // Skip symbols outside the index and symbols already matched by an earlier probe.
     if sym_set_contains(indexed, sym) && !seen_syms_contains(st.matched, sym) {
       st' = scan_one_visible(ctx, st, sym);

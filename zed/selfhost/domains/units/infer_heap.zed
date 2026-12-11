@@ -63,8 +63,8 @@ heap_pop(heap: [HeapEntry]) -> (HeapEntry, [HeapEntry]) {
   top = heap[0] else #outOfBounds -> dummy;
   n = heap.len();
   if n <= 1 { (top, []) } else {
-    last = heap[n - 1] else #outOfBounds -> dummy;
-    trimmed = heap.slice(0, n - 1);
+    empty_h: [HeapEntry] = [];
+    (trimmed, last) = heap.pop() else #empty -> (empty_h, dummy);
     h0: [HeapEntry] = trimmed.set(0, last) else #outOfBounds -> [];
     m = h0.len();
     sifted = loop {

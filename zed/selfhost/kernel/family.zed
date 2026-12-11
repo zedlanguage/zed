@@ -282,9 +282,9 @@ family_get(fa: FamilyArena, fid: FamilyId) -> OptFamilyNode = if fid.raw >= 0 &&
 
 /// Replaces the [LazyFamilyNode] at [fid] in [fa].
 family_set(fa: FamilyArena, fid: FamilyId, node: LazyFamilyNode) -> FamilyArena = if fid.raw >= 0
-  && fid.raw < fa.nodes.len {
-  fa with { nodes = fa.nodes.set(fid.raw, node) else #outOfBounds -> fa.nodes }
-} else { fa };
+  && fid.raw < fa.nodes.len { fa with { nodes = fa.nodes.set(fid.raw, node) else #outOfBounds -> [] } } else {
+  fa
+};
 
 /// Returns `true` when [vid] is a genuine family/range/lazy-family (excluding `PVec` and `PBytes`).
 family_is_family_value(fa: FamilyArena, va: ValArena, vid: ValId) -> bool = match val_get(va, vid) {

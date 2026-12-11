@@ -43,6 +43,7 @@ import kernel.eval_state.{
   session_alloc_val,
   session_consume_fuel,
   session_make_pvec,
+  session_pop_cap_fid,
   session_with_va,
 };
 
@@ -240,12 +241,7 @@ local step_apply_frame(
     #next(#apply(val)),
     frames,
   ),
-  #restoreEnv(saved) -> {
-    ac1 = if s.active_cap_fids.len > 0 { s.active_cap_fids.slice(0, s.active_cap_fids.len - 1) } else {
-      s.active_cap_fids
-    };
-    #ok(s with { env = saved, active_cap_fids = ac1 }, #next(#apply(val)), frames)
-  },
+  #restoreEnv(saved) -> #ok(session_pop_cap_fid(s) with { env = saved }, #next(#apply(val)), frames),
   #fuelBoundary(b) -> #ok(session_exit_fuel_boundary(s, b), #next(#apply(val)), frames),
   #exitLoopScope(_) -> #ok(s, #next(#apply(val)), frames),
   #letValue(name, body) -> {

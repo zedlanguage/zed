@@ -84,7 +84,7 @@ struct ArrayAddSetup { b: VjpBuilder, fin: ArrayAddFinish, ga: int, gb: int }
 /// - [vb]: right array `ValueId`.
 /// - [eb]: right element [ZirType].
 /// - [not_diff_atom]: optional `#notDifferentiable` symbol.
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// [ArrayAddSetup] containing updated builder, [ArrayAddFinish], and element values `(ga, gb)`.
@@ -163,7 +163,7 @@ begin_array_add(
 /// - [b]: active builder.
 /// - [fin]: saved [ArrayAddFinish] context.
 /// - [elem_sum]: summed element `ValueId` emitted inside `fin.theta_body`.
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Pair `(builder, final_array_val)`.
@@ -204,7 +204,7 @@ finish_array_add(b: VjpBuilder, fin: ArrayAddFinish, elem_sum: int, span: Span) 
 /// - [b]: active builder.
 /// - [fin]: saved [ArrayAddFinish] context.
 /// - [elem_sum]: summed element `ValueId`.
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Pair `(builder, summed_array_val)`.

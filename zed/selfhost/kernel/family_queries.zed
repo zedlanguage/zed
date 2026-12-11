@@ -37,7 +37,7 @@ import num.error.{ord_is_lt};
 
 import num.int.{Int, int_cmp, int_from_zed, int_sub, int_zero};
 
-/// Monomorphic optional exact [Int].
+/// Monomorphic optional exact `Int`.
 struct OptInt { valid: bool, num: Int }
 
 /// Constructs an absent [OptInt].

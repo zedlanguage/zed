@@ -22,7 +22,14 @@ import zir.ad_jvp.jvp_emit_ctrl.{jb_emit_else_handle, jb_emit_gamma, jb_emit_the
 
 import zir.ad_jvp.shared.{attach_not_diff_atom, type_has_atom_union};
 
-import zir.ad_jvp.state.{DualRegionJob, JvpState, jvp_is_region_kinky, jvp_lookup_dual, jvp_record_dual};
+import zir.ad_jvp.state.{
+  DualRegionJob,
+  JvpState,
+  jvp_check_mapped_vals,
+  jvp_is_region_kinky,
+  jvp_lookup_dual,
+  jvp_record_dual,
+};
 
 import zir.ad_jvp.types.{MalformedOperandErr, jvp_config_not_diff_atom};
 
@@ -67,7 +74,7 @@ local any_tan_has_atom(tys: [ZirType]) -> bool = loop i {
 /// - [branches]: source branch pool [IdSpan].
 /// - [inputs]: `[predicate, forwarded...]` source `ValueId`s.
 /// - [outputs]: source output `ValueId`s.
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Updated [JvpState].
@@ -93,9 +100,10 @@ translate_gamma(
     v = inputs[i + 1] else #outOfBounds -> 0;
     out' = out.push(v);
   }.out;
-  p_sel = jvp_lookup_dual(st, orig_sel)[0];
-  orig_brs: [int] = match zir_region_pool_slice(st.src, branches) { #none -> [], #some(xs) -> xs };
-  fwd = collect_forwarded_duals(st, jvp_rid, orig_fwd, span);
+  st0 = jvp_check_mapped_vals(st, inputs, nid);
+  p_sel = jvp_lookup_dual(st0, orig_sel)[0];
+  orig_brs: [int] = match zir_region_pool_slice(st0.src, branches) { #none -> [], #some(xs) -> xs };
+  fwd = collect_forwarded_duals(st0, jvp_rid, orig_fwd, span);
   br_kink = loop i {
     initial .found = false;
     while i < orig_brs.len && !found;
@@ -130,36 +138,37 @@ translate_gamma(
 /// ## Params
 /// - [st]: active [JvpState].
 /// - [jvp_rid]: enclosing JVP `RegionId`.
-/// - [_nid]: source `Theta` `NodeId`.
+/// - [nid]: source `Theta` `NodeId`.
 /// - [body]: source loop body `RegionId`.
 /// - [inputs]: initial loop-carried `ValueId`s.
 /// - [outputs]: exit loop-carried `ValueId`s.
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Updated [JvpState].
 translate_theta(
   st: JvpState,
   jvp_rid: int,
-  _nid: int,
+  nid: int,
   body: int,
   inputs: [int],
   outputs: [int],
   span: Span,
 ) -> JvpState {
-  body_may_kink = jvp_is_region_kinky(st, body);
-  nd = jvp_config_not_diff_atom(st.config);
+  st0 = jvp_check_mapped_vals(st, inputs, nid);
+  body_may_kink = jvp_is_region_kinky(st0, body);
+  nd = jvp_config_not_diff_atom(st0.config);
   built = loop i {
-    initial .jb = st.builder;
+    initial .jb = st0.builder;
     initial .init_p: [int] = [];
     initial .init_t: [int] = [];
     initial .p_specs: [ParamSpec] = [];
     initial .carried_tan_tys: [ZirType] = [];
     while i < inputs.len;
     inp = inputs[i] else #outOfBounds -> 0;
-    d = jvp_lookup_dual(st, inp);
-    pf0 = match zir_edge_fact(st.src, inp) { #none -> edge_fact_unknown(), #some(ef) -> ef };
-    pf = pf0 with { ty = dualize_primal_zir_type(pf0.ty, st.slice_has_kinks, nd) };
+    d = jvp_lookup_dual(st0, inp);
+    pf0 = match zir_edge_fact(st0.src, inp) { #none -> edge_fact_unknown(), #some(ef) -> ef };
+    pf = pf0 with { ty = dualize_primal_zir_type(pf0.ty, st0.slice_has_kinks, nd) };
     tty = if body_may_kink then attach_not_diff_atom(d[2], nd) else d[2];
     mat = materialize_tangent(jb, jvp_rid, d[1], tty, span);
     jb' = mat[0];
@@ -176,7 +185,7 @@ translate_theta(
   }.out;
   cr = jb_create_region(built.jb, #thetaBody, specs);
   jvp_body = cr[1];
-  st1 = bind_forwarded_region_params(st with { builder = cr[0] }, body, cr[2], built.carried_tan_tys, 0);
+  st1 = bind_forwarded_region_params(st0 with { builder = cr[0] }, body, cr[2], built.carried_tan_tys, 0);
   all_inits = concat_ints(built.init_p, built.init_t);
   out_facts = loop i {
     initial .out: [EdgeFact] = [];
@@ -235,20 +244,20 @@ local alloc_else_arms(
 /// ## Params
 /// - [st]: active [JvpState].
 /// - [jvp_rid]: enclosing JVP `RegionId`.
-/// - [_nid]: source `ElseHandle` `NodeId`.
+/// - [nid]: source `ElseHandle` `NodeId`.
 /// - [body]: guarded body `RegionId`.
 /// - [arms]: source [ElseArm] pool [IdSpan].
 /// - [default_arm]: optional fallback handler `RegionId`.
 /// - [inputs]: forwarded source `ValueId`s.
 /// - [outputs]: source output `ValueId`s.
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Updated [JvpState].
 translate_else_handle(
   st: JvpState,
   jvp_rid: int,
-  _nid: int,
+  nid: int,
   body: int,
   arms: IdSpan,
   default_arm: OptInt,
@@ -256,8 +265,9 @@ translate_else_handle(
   outputs: [int],
   span: Span,
 ) -> JvpState {
-  orig_arms: [ElseArm] = match zir_else_arms(st.src, arms) { #none -> [], #some(xs) -> xs };
-  fwd = collect_forwarded_duals(st, jvp_rid, inputs, span);
+  st0 = jvp_check_mapped_vals(st, inputs, nid);
+  orig_arms: [ElseArm] = match zir_else_arms(st0.src, arms) { #none -> [], #some(xs) -> xs };
+  fwd = collect_forwarded_duals(st0, jvp_rid, inputs, span);
   arm_kink = loop i {
     initial .found = false;
     while i < orig_arms.len && !found;

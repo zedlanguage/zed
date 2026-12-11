@@ -72,11 +72,11 @@ local hash_edit_sentinel() -> PatchEditSpec = PatchEditSpec(
 /// Writes an optional 64-bit integer into [h] using exact `Hasher::write_option` framing.
 ///
 /// ## Params
-/// - [h]: active framed [Hasher].
+/// - [h]: active framed `Hasher`.
 /// - [opt]: optional 64-bit integer (unsigned or two's-complement signed).
 ///
 /// ## Returns
-/// Updated [Hasher].
+/// Updated `Hasher`.
 local hash_opt_u64_val(h: Hasher, opt: OptInt) -> Hasher = match opt {
   #none -> h.write_option(false, hn -> hn),
   #some(v) -> h.write_option(true, hh -> hh.write_u64(v)),
@@ -85,11 +85,11 @@ local hash_opt_u64_val(h: Hasher, opt: OptInt) -> Hasher = match opt {
 /// Writes a [PatchUpdateOp] into [h] matching `patch_hash::write_update_op` bit-for-bit.
 ///
 /// ## Params
-/// - [h]: active framed [Hasher].
+/// - [h]: active framed `Hasher`.
 /// - [op]: update kernel variant.
 ///
 /// ## Returns
-/// Updated [Hasher].
+/// Updated `Hasher`.
 local write_update_op(h: Hasher, op: PatchUpdateOp) -> Hasher {
   h1 = h.write_u8(patch_update_op_tag(op));
   match op {
@@ -103,11 +103,11 @@ local write_update_op(h: Hasher, op: PatchUpdateOp) -> Hasher {
 /// Writes an optional [PatchUpdateOp] into [h] using `Hasher::write_option` framing.
 ///
 /// ## Params
-/// - [h]: active framed [Hasher].
+/// - [h]: active framed `Hasher`.
 /// - [opt]: optional update kernel.
 ///
 /// ## Returns
-/// Updated [Hasher].
+/// Updated `Hasher`.
 local hash_opt_update_op(h: Hasher, opt: #none | #some(PatchUpdateOp)) -> Hasher = match opt {
   #none -> h.write_option(false, hn -> hn),
   #some(op) -> h.write_option(true, hh -> write_update_op(hh, op)),
@@ -116,11 +116,11 @@ local hash_opt_update_op(h: Hasher, opt: #none | #some(PatchUpdateOp)) -> Hasher
 /// Writes a single [PatchEditSpec] into [h] matching `patch_hash::write_edit_spec` bit-for-bit.
 ///
 /// ## Params
-/// - [h]: active framed [Hasher].
+/// - [h]: active framed `Hasher`.
 /// - [edit]: canonical edit specification (omitting `debug_name`).
 ///
 /// ## Returns
-/// Updated [Hasher].
+/// Updated `Hasher`.
 local write_edit_spec(h: Hasher, edit: PatchEditSpec) -> Hasher {
   h1 = h.write_u32(edit.slot);
   h2 = h1.write_u64(edit.key);
@@ -137,12 +137,12 @@ local write_edit_spec(h: Hasher, edit: PatchEditSpec) -> Hasher {
 /// and `digest`).
 ///
 /// ## Params
-/// - [h]: active framed [Hasher].
+/// - [h]: active framed `Hasher`.
 /// - [plan]: target [PatchPlan].
 /// - [interner]: string interner used to hash symbol text inside `key_ty` / `val_ty`.
 ///
 /// ## Returns
-/// Updated [Hasher].
+/// Updated `Hasher`.
 local write_patch_plan_core(h: Hasher, plan: PatchPlan, interner: StringInterner) -> Hasher {
   h1 = h.write_str(patch_plan_hash_tag());
   h2 = h1.write_u8(patch_op_kind_tag(plan.op_kind));
@@ -170,7 +170,7 @@ local write_patch_plan_core(h: Hasher, plan: PatchPlan, interner: StringInterner
 /// - [interner]: string interner for symbol text resolution.
 ///
 /// ## Returns
-/// Exact 32-byte BLAKE3-256 [Digest] matching Rust `compute_patch_plan_digest`.
+/// Exact 32-byte BLAKE3-256 `Digest` matching Rust `compute_patch_plan_digest`.
 compute_patch_plan_digest(plan: PatchPlan, interner: StringInterner) -> Digest {
   h0 = write_patch_plan_core(hasher_new(#zir), plan, interner);
   h1 = match plan.dynamic_delta { #none -> h0, #some(spec) -> write_dynamic_patch_hash(h0, spec) };
@@ -187,7 +187,7 @@ compute_patch_plan_digest(plan: PatchPlan, interner: StringInterner) -> Digest {
 /// - [func_digests]: finalized `FuncId -> Digest` map.
 ///
 /// ## Returns
-/// Exact 32-byte BLAKE3-256 [Digest].
+/// Exact 32-byte BLAKE3-256 `Digest`.
 compute_patch_plan_alpha_digest(
   plan: PatchPlan,
   interner: StringInterner,
@@ -211,7 +211,7 @@ compute_patch_plan_alpha_digest(
 /// - [func_digests]: finalized `FuncId -> Digest` map.
 ///
 /// ## Returns
-/// Exact 32-byte BLAKE3-256 [Digest].
+/// Exact 32-byte BLAKE3-256 `Digest`.
 compute_splice_plan_alpha_digest(
   plan: SplicePlan,
   interner: StringInterner,
@@ -226,7 +226,7 @@ compute_splice_plan_alpha_digest(
 /// - [interner]: string interner.
 ///
 /// ## Returns
-/// Exact 32-byte BLAKE3-256 [Digest].
+/// Exact 32-byte BLAKE3-256 `Digest`.
 compute_splice_plan_digest(plan: SplicePlan, interner: StringInterner) -> Digest = compute_patch_plan_digest(
   plan.inner,
   interner,
@@ -241,7 +241,7 @@ compute_splice_plan_digest(plan: SplicePlan, interner: StringInterner) -> Digest
 /// - [module_digest]: α-invariant digest of the containing `ZirModule`.
 ///
 /// ## Returns
-/// Exact 32-byte BLAKE3-256 [Digest] matching Rust `compute_patch_lowered_digest`.
+/// Exact 32-byte BLAKE3-256 `Digest` matching Rust `compute_patch_lowered_digest`.
 compute_patch_lowered_digest(plan_digest: Digest, driver_fn: int, module_digest: Digest) -> Digest {
   h1 = hasher_new(#zir).write_str(patch_lower_hash_tag());
   h2 = h1.write_bytes(plan_digest.bytes);
@@ -274,7 +274,7 @@ patch_plan_verify_digest(plan: PatchPlan, interner: StringInterner) -> bool = di
 /// - [domain_prune]: domain-pruning metadata.
 /// - [edits]: canonical ascending [PatchEditSpec] list.
 /// - [debug_name]: optional debug `SymId`.
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 /// - [interner]: string interner.
 ///
 /// ## Returns
@@ -317,7 +317,7 @@ patch_plan_new(
 /// - [domain_prune]: domain-pruning metadata.
 /// - [edits]: canonical ascending edits.
 /// - [debug_name]: optional debug `SymId`.
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 /// - [interner]: string interner.
 ///
 /// ## Returns

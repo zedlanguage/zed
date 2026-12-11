@@ -130,7 +130,7 @@ clone_region_verbatim(st: JvpState, orig_rid: int, dst_rid: int) -> StateRes {
 /// - [dst_rid]: destination `RegionId`.
 /// - [nid]: source `NodeId`.
 /// - [kind]: node [NodeKind].
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// [StateRes].
@@ -192,7 +192,7 @@ local clone_node_verbatim(st: JvpState, dst_rid: int, nid: int, kind: NodeKind, 
 /// - [kind]: source [NodeKind].
 /// - [mapped_in]: mapped input `ValueId`s.
 /// - [out_facts]: output [EdgeFact] slice.
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// [StateValsRes].
@@ -258,7 +258,7 @@ local emit_verbatim_kind(
 /// - [branches]: source branch pool [IdSpan].
 /// - [mapped_in]: mapped `[predicate, forwarded...]` inputs.
 /// - [out_facts]: output [EdgeFact] slice.
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Pair `(state, out_vals)`.

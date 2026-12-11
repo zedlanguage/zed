@@ -54,7 +54,7 @@ type WrapperAdjRes = #ok((VjpState, [int], [ZirType])) | #err(VjpError);
 /// - [dst_body]: destination wrapper body `RegionId`.
 /// - [dst_params]: destination parameter `ValueId`s.
 /// - [is_gradient]: `true` to specialize at unit cotangent `u = 1`.
-/// - [span]: function source [Span].
+/// - [span]: function source `Span`.
 ///
 /// ## Returns
 /// `#ok(updated_state)` or `#err(VjpError)`.
@@ -116,7 +116,7 @@ populate_math_vjp_wrapper(
 /// - [primals]: primal argument `ValueId`s.
 /// - [py]: emitted primal result `ValueId`.
 /// - [is_gradient]: `true` to return only `dx_packed` at `u = 1`.
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// `#ok(updated_state)` or `#err(VjpError)`.
@@ -172,7 +172,7 @@ local finish_math_vjp_wrapper(
 /// - [py]: primal result `ValueId`.
 /// - [uv]: output cotangent `ValueId`.
 /// - [u_ty]: output cotangent [ZirType].
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// `#ok((state, dxs, dx_tys))` or `#err(VjpError)`.

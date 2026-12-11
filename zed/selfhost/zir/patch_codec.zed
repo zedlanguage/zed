@@ -54,14 +54,14 @@ import span.types.{span_synthetic};
 
 import zir.arr.{concat_ints};
 
-/// Result of decoding a [PatchPlan] alongside the updated [StringInterner].
+/// Result of decoding a [PatchPlan] alongside the updated `StringInterner`.
 ///
 /// ## Variants
 /// - [#ok]: pair `(next_interner, decoded_plan)`.
 /// - [#err]: codec, digest-mismatch, or validation [PatchPlanError].
 type DecodePatchPlanRes = #ok((StringInterner, PatchPlan)) | #err(PatchPlanError);
 
-/// Result of decoding a [SplicePlan] alongside the updated [StringInterner].
+/// Result of decoding a [SplicePlan] alongside the updated `StringInterner`.
 ///
 /// ## Variants
 /// - [#ok]: pair `(next_interner, decoded_splice_plan)`.

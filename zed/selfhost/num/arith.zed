@@ -115,7 +115,7 @@ local egcd_small(a: int, b: int) -> EgcdResult {
     initial .old_t = 0;
     initial t = 1;
     while r != 0;
-    q = old_r div r else _ -> 0;
+    q = old_r div r else #divByZero -> 0;
     next_r = old_r - q * r;
     next_s = old_s - q * s;
     next_t = old_t - q * t;
@@ -234,7 +234,7 @@ local isqrt_u64(n: int) -> int {
       initial .x = x0;
       initial done = false;
       while !done;
-      q = n div x else _ -> 0;
+      q = n div x else #divByZero -> 0;
       nxt = shr(x + q, 1);
       if nxt < x {
         x' = nxt;
@@ -323,7 +323,7 @@ local pow_le_u64(mid: int, k: int, n: int) -> bool {
 local iroot_u64(n: int, k: int) -> int {
   bits = nonneg_bit_len(n);
   if k >= bits { 1 } else {
-    shift = max((bits + k - 1) div k else _ -> 1, 0);
+    shift = max((bits + k - 1) div k else #divByZero -> 1, 0);
     loop {
       initial .lo = 1;
       initial hi = shl(1, shift);

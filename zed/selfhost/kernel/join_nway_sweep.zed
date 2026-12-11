@@ -36,6 +36,21 @@ expiry_lt(a: ExpiryItem, b: ExpiryItem) -> bool = if a.hi_rank != b.hi_rank { a.
   a.r_idx < b.r_idx
 };
 
+/// Updates `xs[idx] = val` in place without an `RC=2` fallback alias.
+local set_expiry(xs: [ExpiryItem], idx: int, val: ExpiryItem) -> [ExpiryItem] = if idx >= 0 && idx < xs.len {
+  xs.set(idx, val) else #outOfBounds -> []
+} else { xs };
+
+/// Updates `xs[idx] = val` in place for link arrays without an `RC=2` fallback alias.
+local set_link(xs: [int], idx: int, val: int) -> [int] = if idx >= 0 && idx < xs.len {
+  xs.set(idx, val) else #outOfBounds -> []
+} else { xs };
+
+/// Updates `xs[idx] = val` in place for span arrays without an `RC=2` fallback alias.
+local set_val_span(xs: [ValSpan], idx: int, val: ValSpan) -> [ValSpan] = if idx >= 0 && idx < xs.len {
+  xs.set(idx, val) else #outOfBounds -> []
+} else { xs };
+
 /// Pushes [item] onto binary min-heap [heap] in `O(log n)` time.
 heap_push(heap: [ExpiryItem], item: ExpiryItem) -> [ExpiryItem] {
   d = ExpiryItem(hi_rank: 0, r_idx: 0);
@@ -49,8 +64,8 @@ heap_push(heap: [ExpiryItem], item: ExpiryItem) -> [ExpiryItem] {
     cur_it = h[idx] else #outOfBounds -> d;
     par_it = h[par] else #outOfBounds -> d;
     if expiry_lt(cur_it, par_it) {
-      h1: [ExpiryItem] = h.set(idx, par_it) else #outOfBounds -> h;
-      h' = h1.set(par, cur_it) else #outOfBounds -> h1;
+      h1 = set_expiry(h, idx, par_it);
+      h' = set_expiry(h1, par, cur_it);
       idx' = par;
     } else {
       done' = true;
@@ -62,12 +77,12 @@ heap_push(heap: [ExpiryItem], item: ExpiryItem) -> [ExpiryItem] {
 heap_pop(heap: [ExpiryItem]) -> [ExpiryItem] {
   d = ExpiryItem(hi_rank: 0, r_idx: 0);
   if heap.len <= 1 { [] } else {
-    last = heap[heap.len - 1] else #outOfBounds -> d;
     empty_e: [ExpiryItem] = [];
-    h0: [ExpiryItem] = heap.slice(0, heap.len - 1).set(0, last) else #outOfBounds -> empty_e;
+    (rest, last) = heap.pop() else #empty -> (empty_e, d);
+    h0 = set_expiry(rest, 0, last);
     n = h0.len;
     loop {
-      initial .h: [ExpiryItem] = h0;
+      initial .h = h0;
       initial idx = 0;
       initial .done = false;
       while !done;
@@ -78,8 +93,8 @@ heap_pop(heap: [ExpiryItem]) -> [ExpiryItem] {
       if sm != idx {
         ci = h[idx] else #outOfBounds -> d;
         cs = h[sm] else #outOfBounds -> d;
-        h1: [ExpiryItem] = h.set(idx, cs) else #outOfBounds -> h;
-        h' = h1.set(sm, ci) else #outOfBounds -> h1;
+        h1 = set_expiry(h, idx, cs);
+        h' = set_expiry(h1, sm, ci);
         idx' = sm;
       } else {
         done' = true;
@@ -199,9 +214,9 @@ sweep_advance_active(act: SweepActive, r_ranks: [RankPair], lr_lo: int, half_ope
     while c < m && (r_ranks[c] else #outOfBounds -> dr).lo <= lr_lo;
     r_hi = (r_ranks[c] else #outOfBounds -> dr).hi;
     if overlaps(lr_lo, r_hi) {
-      p1 = p.set(c, tl) else #outOfBounds -> p;
-      nx1 = nx.set(c, -1) else #outOfBounds -> nx;
-      nx2 = if tl >= 0 then (nx1.set(tl, c) else #outOfBounds -> nx1) else nx1;
+      p1 = set_link(p, c, tl);
+      nx1 = set_link(nx, c, -1);
+      nx2 = if tl >= 0 then set_link(nx1, tl, c) else nx1;
       hd' = if tl >= 0 then hd else c;
       tl' = c;
       p' = p1;
@@ -222,12 +237,12 @@ sweep_advance_active(act: SweepActive, r_ranks: [RankPair], lr_lo: int, half_ope
     pi = p[top.r_idx] else #outOfBounds -> -1;
     ni = nx[top.r_idx] else #outOfBounds -> -1;
     if pi >= 0 {
-      nx' = nx.set(pi, ni) else #outOfBounds -> nx;
+      nx' = set_link(nx, pi, ni);
     } else {
       hd' = ni;
     };
     if ni >= 0 {
-      p' = p.set(ni, pi) else #outOfBounds -> p;
+      p' = set_link(p, ni, pi);
     } else {
       tl' = pi;
     };
@@ -247,16 +262,26 @@ sweep_interval_overlaps(
   dt = IvTriple(lo: ValId(raw: 0), hi: ValId(raw: 0), idx: 0, val: ValId(raw: 0));
   (l_ranks, r_ranks) = compress_interval_ranks(va, l_iv, r_iv, interner);
   m = r_ranks.len;
+  // Allocate independent `prev` and `next` link arrays so both remain uniquely owned (`RC=1`).
   init_links = loop i {
-    initial .ls: [int] = [];
+    initial .prev: [int] = [];
+    initial .next: [int] = [];
     while i < m;
-    ls' = ls.push(-1);
-  }.ls;
+    prev' = prev.push(-1);
+    next' = next.push(-1);
+  };
   dr = RankPair(lo: 0, hi: 0);
   overlaps = (lo: int, hi: int) -> if half_open then lo < hi else lo <= hi;
   st = loop l_idx {
     initial .cur_va = va;
-    initial .act = SweepActive(prev: init_links, next: init_links, head: -1, tail: -1, cursor: 0, expiry: []);
+    initial .act = SweepActive(
+      prev: init_links.prev,
+      next: init_links.next,
+      head: -1,
+      tail: -1,
+      cursor: 0,
+      expiry: [],
+    );
     initial .out: [ValId] = [];
     while l_idx < l_ranks.len;
     lr = l_ranks[l_idx] else #outOfBounds -> dr;
@@ -336,8 +361,7 @@ canonicalize_spans(va: ValArena, spans: [ValSpan], interner: OptInterner) -> [Va
         last = merged[merged.len - 1] else #outOfBounds -> ds;
         if !ord_is_gt(cmp_keys_opt(va, cur_s.lo, last.hi, interner)) {
           if ord_is_gt(cmp_keys_opt(va, cur_s.hi, last.hi, interner)) {
-            merged' = merged.set(merged.len - 1, ValSpan(lo: last.lo, hi: cur_s.hi))
-              else #outOfBounds -> merged;
+            merged' = set_val_span(merged, merged.len - 1, ValSpan(lo: last.lo, hi: cur_s.hi));
           };
         } else {
           merged' = merged.push(cur_s);

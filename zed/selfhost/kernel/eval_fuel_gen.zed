@@ -5,7 +5,7 @@
 
 import kernel.error.{OptVal, opt_val_none, opt_val_some};
 
-import kernel.eval_fuel.{dummy_fuel_scope, unwind_current_scc_activation};
+import kernel.eval_fuel.{dummy_fuel_scope, set_fuel_scope, unwind_current_scc_activation};
 
 import kernel.eval_hooks.{EvalBreakUnitRes};
 
@@ -27,13 +27,13 @@ session_charge_gen_step(s: EvalSession, step_tid: TermId) -> EvalBreakUnitRes = 
       sc = st.scopes[idx] else #outOfBounds -> dummy_fuel_scope();
       if sc.tripped || sc.rem <= 0 {
         sc1 = sc with { tripped = true };
-        st1 = st with { scopes = st.scopes.set(idx, sc1) else #outOfBounds -> st.scopes };
+        st1 = st with { scopes = set_fuel_scope(st.scopes, idx, sc1) };
         s1 = s with { func_fuel = OptFuncFuel(active: true, state: st1) };
         (s2, av) = session_alloc_val(s1, #atom(sc.exhaust_atom, []));
         #brk(s2, #genAtom(av))
       } else {
         sc1 = sc with { rem = sc.rem - 1 };
-        st1 = st with { scopes = st.scopes.set(idx, sc1) else #outOfBounds -> st.scopes };
+        st1 = st with { scopes = set_fuel_scope(st.scopes, idx, sc1) };
         #ok(s with { func_fuel = OptFuncFuel(active: true, state: st1) })
       }
     }

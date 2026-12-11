@@ -245,8 +245,6 @@ local narrow_var_cmp_var(
 ///
 /// ## Returns
 /// [GuardStepOut].
-// Dispatch each guard form to its integer or IEEE float backward transfer operator.
-
 local apply_guard_step(env: [ScalarDomain], guard: Guard) -> GuardStepOut = match guard {
   #varCmpConst(var, op, rhs) -> match check_env_var(env, var) {
     #err(e) -> #stepErr(err: e),

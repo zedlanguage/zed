@@ -5,7 +5,7 @@
 //!
 //! Holds the public type definitions of both Rust files in one acyclic unit so `rc_model`, `rc_outcomes*`,
 //! `rc_dismantle*`, and `rc_insert*` import them without cycles. Rust `BTreeMap`/`BTreeSet` become Zed `Map`s
-//! whose keys iterate in ascending order; a [SymId] key or key element is stored as its `raw` int.
+//! whose keys iterate in ascending order; a `SymId` key or key element is stored as its `raw` int.
 
 import ds.bitset.{BitSet, bitset_contains};
 

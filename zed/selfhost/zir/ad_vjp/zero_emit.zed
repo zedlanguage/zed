@@ -71,7 +71,7 @@ split_tail_vals(vals: [int], count: int) -> ([int], [int]) {
 /// - [names]: field `SymId` list.
 /// - [field_vals]: parallel field `ValueId`s.
 /// - [rec_ty]: resulting `#record` [ZirType].
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// [VbValOut] holding the emitted record `ValueId`.
@@ -114,7 +114,7 @@ local pop_zero_step(xs: [ZeroStep]) -> ([ZeroStep], ZeroStep) {
 /// - [b]: active builder.
 /// - [region]: enclosing `RegionId`.
 /// - [tan_ty]: target tangent/cotangent [ZirType].
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// [VbValOut] containing the synthesized zero `ValueId`.
@@ -161,7 +161,7 @@ emit_zero_for_type(b: VjpBuilder, region: int, tan_ty: ZirType, span: Span) -> V
 /// - [cur]: current [ZirType] subtree.
 /// - [steps]: remaining worklist.
 /// - [built]: built value stack.
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Updated `(builder, steps, built)`.
@@ -226,7 +226,7 @@ elem_ty_of(arr_ty: ZirType, fallback: ZirType) -> ZirType = match arr_ty { #arra
 /// - [b]: active builder.
 /// - [region]: enclosing `RegionId`.
 /// - [arr]: array `ValueId`.
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// [VbValOut] holding the boolean predicate `ArrayLen(arr) > 0`.
@@ -242,7 +242,7 @@ emit_is_nonempty_arr(b: VjpBuilder, region: int, arr: int, span: Span) -> VbValO
 /// - [b]: active builder.
 /// - [elem_ty]: element [ZirType].
 /// - [arr_ty]: `#array(elem_ty)`.
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Tuple `(builder, br_pos_rid)`.
@@ -297,7 +297,7 @@ local build_zero_arr_pos_branch(b: VjpBuilder, elem_ty: ZirType, arr_ty: ZirType
 /// - [region]: enclosing `RegionId`.
 /// - [len_v]: dynamic integer length `ValueId`.
 /// - [elem_ty]: element [ZirType].
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// [VbValOut] holding the zero-filled `#array(elem_ty)` value.

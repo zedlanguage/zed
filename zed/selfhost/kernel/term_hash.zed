@@ -54,8 +54,13 @@ term_node_digest_with_interner(
         work' = rest;
       },
       #popBinds(n) -> {
-        keep = if binders.len > n then binders.len - n else 0;
-        binders' = binders.slice(0, keep);
+        empty_s: [SymId] = [];
+        binders' = loop k {
+          initial .bs = binders;
+          while k < n && bs.len > 0;
+          (b1, _) = bs.pop() else #empty -> (empty_s, SymId(raw: 0));
+          bs' = b1;
+        }.bs;
         work' = rest;
       },
       #enter(cur) -> if cur.raw in closed_cache {
@@ -68,19 +73,28 @@ term_node_digest_with_interner(
         results' = r1;
       },
       #finish(cur, header, child_count, entry_depth) -> {
-        start = if results.len > child_count then results.len - child_count else 0;
+        take = if results.len > child_count then child_count else results.len;
+        empty_r: [TermHashRes] = [];
+        popped = loop k {
+          initial .rem = results;
+          initial .rev: [TermHashRes] = [];
+          while k < take;
+          (r1, cr) = rem.pop() else #empty -> (empty_r, d_res);
+          rem' = r1;
+          rev' = rev.push(cr);
+        };
         fin = loop i {
           initial .h = hasher_new(#value).write_tag(0xA5).write_digest(header).write_u64(child_count);
           initial .min_pos = CLOSED_BIND_POS;
-          while start + i < results.len;
-          cr = results[start + i] else #outOfBounds -> d_res;
+          while i < popped.rev.len;
+          cr = popped.rev[popped.rev.len - 1 - i] else #outOfBounds -> d_res;
           h' = h.write_digest(cr.digest);
           if cr.min_pos < min_pos {
             min_pos' = cr.min_pos;
           };
         };
         digest = fin.h.finish;
-        rem = results.slice(0, start);
+        rem = popped.rem;
         work' = rest;
         if fin.min_pos >= entry_depth {
           closed_cache' = closed_cache.set(cur.raw, digest);

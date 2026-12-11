@@ -109,7 +109,7 @@ local pick_pivot_var(lhs: [VarCoeff], col_deg: [int]) -> VarCoeff | #none = if l
 /// ## Returns
 /// Normalized [SparseRow] with pivot coefficient equal to `1`.
 local normalize_row(row: SparseRow, piv_coeff: Rat) -> SparseRow = if rat_is_one(piv_coeff) { row } else {
-  inv = rat_inv(piv_coeff) else _ -> rat_one();
+  inv = rat_inv(piv_coeff) else #divByZero -> rat_one();
   dummy = VarCoeff(var: UnitVarId(raw: 0), coeff: rat_zero());
   new_lhs = loop i {
     initial .acc: [VarCoeff] = [];

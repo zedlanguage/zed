@@ -336,7 +336,7 @@ local merge_round_runs(cur: [RoundEntry], acc: [RoundEntry], pos: int, mid: int,
   }.out
 }
 
-/// Sorts [round] entries ascending by candidate [Digest] via iterative merge sort.
+/// Sorts [round] entries ascending by candidate `Digest` via iterative merge sort.
 ///
 /// ## Params
 /// - [round]: Unsorted `[RoundEntry]` list.

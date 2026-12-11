@@ -165,7 +165,7 @@ clone_region_verbatim(
 /// - [nid]: original `NodeId`.
 /// - [kind]: node opcode.
 /// - [vm]: local value map.
-/// - [span]: node source [Span].
+/// - [span]: node source `Span`.
 ///
 /// ## Returns
 /// `#ok((updated_state, updated_val_map))` or `#err(VjpError)`.
@@ -248,7 +248,7 @@ clone_node_verbatim(
 /// - [mapped_in]: mapped operand `ValueId`s.
 /// - [out_facts]: output edge facts.
 /// - [first]: first output edge fact.
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Pair `(updated_state, emitted_outputs)`.
@@ -333,7 +333,7 @@ local clone_ctrl_verbatim(
 /// - [target]: call [ApplyTarget].
 /// - [mapped_in]: mapped operands.
 /// - [out_facts]: output edge facts.
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// `#ok((updated_state, out_vals))` or `#err(VjpError)`.

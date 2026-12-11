@@ -125,7 +125,7 @@ local pop_norm_frame(xs: [NormFrame]) -> ([NormFrame], NormFrame) {
 /// - [cotan_v]: materialized cotangent `ValueId`.
 /// - [ty]: cotangent [ZirType].
 /// - [primal_v]: aligned live primal `ValueId`.
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// [VbValOut] containing the normalized cotangent `ValueId`.
@@ -179,7 +179,7 @@ normalize_sparse_array_cotan(
 /// - [region]: enclosing `RegionId`.
 /// - [es]: normalized tuple element types.
 /// - [vals]: completed value stack.
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Updated `(builder, vals)` pair.
@@ -201,7 +201,7 @@ local pack_norm_tuple(b: VjpBuilder, region: int, es: [ZirType], vals: [int], sp
 /// - [region]: enclosing `RegionId`.
 /// - [fs]: normalized record fields.
 /// - [vals]: completed value stack.
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Updated `(builder, vals)` pair.
@@ -222,7 +222,7 @@ local pack_norm_record(b: VjpBuilder, region: int, fs: [ZirRecordField], vals: [
 /// - [nv]: [NormVisit] payload.
 /// - [stk]: remaining stack.
 /// - [vals]: completed value stack.
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Updated `(builder, stack, vals)`.
@@ -270,7 +270,7 @@ local step_norm_visit(
 /// - [pes]: primal element types.
 /// - [cur_pty]: enclosing primal type fallback.
 /// - [stk]: active normalizer stack.
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Pair `(builder, stack)`.
@@ -335,7 +335,7 @@ local lookup_rec_field_ty(pfs: [ZirRecordField], key: SymId, fallback: ZirType) 
 /// - [pfs]: primal record fields.
 /// - [cur_pty]: enclosing primal type fallback.
 /// - [stk]: active normalizer stack.
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Pair `(builder, stack)`.
@@ -379,7 +379,7 @@ local push_norm_record(
 /// - [cv]: array cotangent `ValueId`.
 /// - [elem_ty]: element cotangent [ZirType].
 /// - [pv]: aligned primal array `ValueId`.
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// [VbValOut] holding the length-matched array cotangent `ValueId`.

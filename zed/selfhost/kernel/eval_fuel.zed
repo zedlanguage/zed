@@ -12,7 +12,7 @@ import kernel.eval_memo.{session_lookup_memo_call};
 
 import kernel.eval_prov.{session_unwind_nested_prov};
 
-import kernel.eval_state.{EvalSession, session_alloc_val, session_pop_pure_ctx};
+import kernel.eval_state.{EvalSession, session_alloc_val, session_pop_cap_fid, session_pop_pure_ctx};
 
 import kernel.eval_types.{ActiveFuelScope, Frame, FuelBoundary, FuncFuelEntry, FuncFuelState, OptFuncFuel};
 
@@ -123,6 +123,10 @@ local is_loop_backedge(frames: [Frame], step_body: TermId) -> bool {
   }
 }
 
+/// Updates `scopes[idx] = sc` in place without an `RC=2` fallback alias.
+set_fuel_scope(scopes: [ActiveFuelScope], idx: int, sc: ActiveFuelScope) -> [ActiveFuelScope] = if idx >= 0
+  && idx < scopes.len { scopes.set(idx, sc) else #outOfBounds -> [] } else { scopes };
+
 /// Exits one [FuelBoundary] on [s] (`exit_fuel_boundary`).
 session_exit_fuel_boundary(s: EvalSession, boundary: FuelBoundary) -> EvalSession = if !s.func_fuel.active {
   s
@@ -132,7 +136,11 @@ session_exit_fuel_boundary(s: EvalSession, boundary: FuelBoundary) -> EvalSessio
     #exitScope(scc_id, has_prev, prev_scc) -> {
       pop_ok = st.scopes.len > 0
         && (st.scopes[st.scopes.len - 1] else #outOfBounds -> dummy_fuel_scope()).scc_id == scc_id;
-      sc1 = if pop_ok then st.scopes.slice(0, st.scopes.len - 1) else st.scopes;
+      empty_sc: [ActiveFuelScope] = [];
+      sc1 = if pop_ok {
+        (rest, _) = st.scopes.pop() else #empty -> (empty_sc, dummy_fuel_scope());
+        rest
+      } else { st.scopes };
       idx1 = if pop_ok then st.scope_idx.remove(scc_id) else st.scope_idx;
       FuncFuelState(
         table: st.table,
@@ -151,12 +159,7 @@ session_exit_fuel_boundary(s: EvalSession, boundary: FuelBoundary) -> EvalSessio
 /// Unwinds one frame's session side effects (`unwind_single_frame`).
 local unwind_single_frame(s: EvalSession, frame: Frame) -> EvalSession = match frame {
   #restoreBind(name, prev) -> s with { env = restore_env_binding(s.env, name, prev) },
-  #restoreEnv(saved) -> {
-    ac1 = if s.active_cap_fids.len > 0 { s.active_cap_fids.slice(0, s.active_cap_fids.len - 1) } else {
-      s.active_cap_fids
-    };
-    s with { env = saved, active_cap_fids = ac1 }
-  },
+  #restoreEnv(saved) -> session_pop_cap_fid(s) with { env = saved },
   #popPureCtx(_) -> session_pop_pure_ctx(s),
   #foldNested(st) -> session_unwind_nested_prov(s, st.pushed_steps),
   #fuelBoundary(b) -> session_exit_fuel_boundary(s, b),
@@ -229,7 +232,7 @@ local check_fn_body_fuel(s: EvalSession, st: FuncFuelState, entry: FuncFuelEntry
   sc = st.scopes[idx] else #outOfBounds -> dummy_fuel_scope();
   if sc.tripped || sc.rem <= 0 {
     sc1 = sc with { tripped = true };
-    st1 = st with { scopes = st.scopes.set(idx, sc1) else #outOfBounds -> st.scopes };
+    st1 = st with { scopes = set_fuel_scope(st.scopes, idx, sc1) };
     s1 = s with { func_fuel = OptFuncFuel(active: true, state: st1) };
     (s2, av) = session_alloc_val(s1, #atom(sc.exhaust_atom, []));
     (s3, fs3) = if st.has_current_scc && st.current_scc == sc.scc_id {
@@ -238,7 +241,7 @@ local check_fn_body_fuel(s: EvalSession, st: FuncFuelState, entry: FuncFuelEntry
     (s3, fs3, #exhausted(av))
   } else {
     sc1 = sc with { rem = sc.rem - 1 };
-    scopes1 = st.scopes.set(idx, sc1) else #outOfBounds -> st.scopes;
+    scopes1 = set_fuel_scope(st.scopes, idx, sc1);
     if st.has_current_scc && st.current_scc == entry.scc_id {
       st1 = st with { scopes = scopes1 };
       (s with { func_fuel = OptFuncFuel(active: true, state: st1) }, frames, #proceed(0))
@@ -283,14 +286,14 @@ local check_loop_step_fuel(
   sc = st.scopes[idx] else #outOfBounds -> dummy_fuel_scope();
   if sc.tripped || sc.rem <= 0 {
     sc1 = sc with { tripped = true };
-    st1 = st with { scopes = st.scopes.set(idx, sc1) else #outOfBounds -> st.scopes };
+    st1 = st with { scopes = set_fuel_scope(st.scopes, idx, sc1) };
     s1 = s with { func_fuel = OptFuncFuel(active: true, state: st1) };
     (s2, av) = session_alloc_val(s1, #atom(sc.exhaust_atom, []));
     (s3, fs3) = unwind_current_scc_activation(s2, frames, owner_scc);
     (s3, fs3, #exhausted(av))
   } else {
     sc1 = sc with { rem = sc.rem - 1 };
-    st1 = st with { scopes = st.scopes.set(idx, sc1) else #outOfBounds -> st.scopes };
+    st1 = st with { scopes = set_fuel_scope(st.scopes, idx, sc1) };
     (s with { func_fuel = OptFuncFuel(active: true, state: st1) }, frames, #proceed(0))
   }
 } else { (s, frames, #pushBoundary(#exitLoopScope(body))) };
@@ -334,6 +337,7 @@ invoke_closure_with_fuel(
             #proceed(_) -> {
               c_env = build_callee_env(cl.captures, cl.params, args);
               if !has_ms && tail_reaches_restore_env(fs1) {
+                empty_fr: [Frame] = [];
                 fs2 = loop {
                   initial .fs = fs1;
                   while fs.len > 0
@@ -341,7 +345,8 @@ invoke_closure_with_fuel(
                       #restoreBind(_, _) -> true,
                       _ -> false,
                     };
-                  fs' = fs.slice(0, fs.len - 1);
+                  (rest, _) = fs.pop() else #empty -> (empty_fr, #popPureCtx(0));
+                  fs' = rest;
                 }.fs;
                 #ok(s1 with { env = c_env }, #next(#eval(cl.body)), fs2)
               } else {
@@ -400,10 +405,7 @@ apply_closure_with_fuel(
           match res {
             #err(e) -> #err(e),
             #ok(s4, out) -> {
-              ac1 = if s4.active_cap_fids.len > 0 {
-                s4.active_cap_fids.slice(0, s4.active_cap_fids.len - 1)
-              } else { s4.active_cap_fids };
-              s5 = s4 with { env = saved, active_cap_fids = ac1 };
+              s5 = session_pop_cap_fid(s4) with { env = saved };
               s6 = match act {
                 #pushBoundary(#fuelBoundary(b)) -> session_exit_fuel_boundary(s5, b),
                 _ -> s5,

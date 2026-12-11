@@ -111,7 +111,7 @@ local encode_one_utvpi(c: UtvpiConstraint, edges: [DiffEdge], bounds: [Interval]
     (e1.push(DiffEdge(src: nx, dst: ny, w: b)), bounds)
   },
   #sum(x, y, b) -> if x.raw == y.raw {
-    hi = floor_div(b, 2) else _ -> 0;
+    hi = floor_div(b, 2) else #divByZero -> 0;
     cur = bounds[x.raw] else #outOfBounds -> iv_top();
     nb: [Interval] = bounds.set(x.raw, iv_meet(cur, iv_at_most(hi))) else #outOfBounds -> [];
     (edges, nb)
@@ -125,7 +125,7 @@ local encode_one_utvpi(c: UtvpiConstraint, edges: [DiffEdge], bounds: [Interval]
     (e1.push(DiffEdge(src: nx, dst: py, w: b)), bounds)
   },
   #negSum(x, y, b) -> if x.raw == y.raw {
-    lo = -(floor_div(b, 2) else _ -> 0);
+    lo = -(floor_div(b, 2) else #divByZero -> 0);
     cur = bounds[x.raw] else #outOfBounds -> iv_top();
     nb: [Interval] = bounds.set(x.raw, iv_meet(cur, iv_at_least(lo))) else #outOfBounds -> [];
     (edges, nb)
@@ -340,11 +340,11 @@ local tighten_diagonals(n: int, edges: [DiffEdge], bounds: [Interval], init_ch: 
         #ok(d_pos) -> {
           cur = b[i] else #outOfBounds -> iv_top();
           hi_diag = match d_neg[px] else #outOfBounds -> #posInf {
-            #finite(w) -> #finite(v: floor_div(w, 2) else _ -> 0),
+            #finite(w) -> #finite(v: floor_div(w, 2) else #divByZero -> 0),
             _ -> #posInf,
           };
           lo_diag = match d_pos[nx] else #outOfBounds -> #posInf {
-            #finite(w) -> #finite(v: -(floor_div(w, 2) else _ -> 0)),
+            #finite(w) -> #finite(v: -(floor_div(w, 2) else #divByZero -> 0)),
             _ -> #negInf,
           };
           next_iv = iv_meet(cur, iv_closed(lo_diag, hi_diag));

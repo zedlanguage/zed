@@ -62,7 +62,7 @@ import span.types.{Span};
 /// - [orig_body]: original `ThetaBody` `RegionId`.
 /// - [inputs]: loop-carried input `ValueId`s.
 /// - [outputs]: loop-carried output `ValueId`s.
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Updated `(VjpState, FwdRegionState)`.
@@ -153,7 +153,7 @@ fwd_theta_linear(
 /// - [state_ty]: packed state [ZirType].
 /// - [step_vjp_fid]: direct `step_vjp` helper `FuncId`.
 /// - [cotans]: active [CotanMap].
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Updated `(VjpState, CotanMap)`.
@@ -229,7 +229,7 @@ rev_theta_linear(
 /// - [bar_ty]: packed cotangent [ZirType].
 /// - [tape_ty]: `#array(state_ty)`.
 /// - [step_vjp_fid]: direct `step_vjp` helper `FuncId`.
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Pair `(updated_state, rev_body_rid)`.

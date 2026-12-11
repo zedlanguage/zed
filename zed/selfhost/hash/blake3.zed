@@ -8,6 +8,7 @@
 //! workloads.
 
 import hash.blake3_compress.{
+  b3_append_words_bytes,
   b3_block_len,
   b3_chunk_len,
   b3_compress,
@@ -23,7 +24,6 @@ import hash.blake3_compress.{
   b3_out_len,
   b3_words_from_bytes,
   b3_words_from_key_bytes,
-  b3_words_to_bytes,
 };
 
 /// Deferred BLAKE3 compression output capable of producing either an 8-word internal chaining value or
@@ -72,8 +72,7 @@ Blake3Output.root_bytes(out_len: int) -> [int] {
     rem = want - out.len;
     take = if rem < 64 then rem else 64;
     words = b3_compress(o.input_cv, o.block_words, blk_ctr, o.block_len, root_flags);
-    chunk = b3_words_to_bytes(words, take);
-    out' = out.concat(chunk);
+    out' = b3_append_words_bytes(out, words, take);
   }.out
 }
 

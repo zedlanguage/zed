@@ -92,7 +92,13 @@ local encode_node(node: TypeTestNode, out: [int]) -> [int] = match node {
   #not(inner) -> concat_ints(out.push(14), int_to_le_bytes(inner, 4)),
 };
 
-/// Serializes `spec` into the canonical `ZEDTY\x01\x00\x00` binary format.
+/// Serializes [spec] into the canonical `ZEDTY\x01\x00\x00` binary format.
+///
+/// ## Params
+/// - [spec]: Dynamic runtime type-test descriptor to encode.
+///
+/// ## Returns
+/// Little-endian wire byte array starting with `type_test_spec_magic_bytes()`.
 type_test_spec_encode(spec: TypeTestSpec) -> [int] {
   h0 = type_test_spec_magic_bytes().push(if spec.negated then 1 else 0);
   h1 = push_u32_clamped(concat_ints(h0, int_to_le_bytes(spec.root, 4)), spec.nodes.len);
@@ -261,6 +267,15 @@ local decode_node(bs: [int], cur: int, count: int) -> #none | #some((int, TypeTe
 }
 
 /// Decodes a canonical `ZEDTY\x01\x00\x00` byte slice strictly iteratively.
+///
+/// Validates magic, node count, root index, every child index `< count`, positive modulus, non-inverted
+/// intervals, and zero trailing bytes.
+///
+/// ## Params
+/// - [bytes]: Raw little-endian wire payload.
+///
+/// ## Returns
+/// `#some(TypeTestSpec)` when valid, or `#none` on any malformed or truncated input.
 type_test_spec_decode(bytes: [int]) -> #none | #some(TypeTestSpec) {
   if bytes.len < 17 || !is_type_test_spec_bytes(bytes) { #none } else {
     negated = bitAnd(bytes[8] else #outOfBounds -> 0, 1) != 0;
@@ -287,7 +302,14 @@ type_test_spec_decode(bytes: [int]) -> #none | #some(TypeTestSpec) {
   }
 }
 
-/// Returns raw `ZEDTY\x01\x00\x00` bytes if `vid` is a `#unit`-typed constant descriptor.
+/// Returns raw `ZEDTY\x01\x00\x00` bytes if [vid] is a `#unit`-typed constant descriptor in [m].
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [vid]: Candidate constant `ValueId`.
+///
+/// ## Returns
+/// `#some(raw_bytes)` when [vid] defines a `#unit`-typed `#bytes` constant with valid magic, else `#none`.
 type_test_spec_bytes(m: ZirModule, vid: ValueId) -> #none | #some([int]) {
   is_unit = match zir_edge_fact(m, vid) {
     #none -> false,
@@ -315,7 +337,14 @@ type_test_spec_bytes(m: ZirModule, vid: ValueId) -> #none | #some([int]) {
   }
 }
 
-/// Decodes a `#unit`-typed `#bytes` value `vid` in `m` into a `TypeTestSpec`.
+/// Decodes a `#unit`-typed `#bytes` value [vid] in [m] into a [TypeTestSpec].
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [vid]: Candidate constant `ValueId`.
+///
+/// ## Returns
+/// `#some(TypeTestSpec)` when valid, else `#none`.
 decode_type_test_spec_value(m: ZirModule, vid: ValueId) -> #none | #some(TypeTestSpec) {
   match type_test_spec_bytes(m, vid) { #none -> #none, #some(raw) -> type_test_spec_decode(raw) }
 }

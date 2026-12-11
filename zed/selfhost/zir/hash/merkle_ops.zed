@@ -170,7 +170,7 @@ trie_key_eq(a: [int], b: [int]) -> bool {
 /// - [count]: Positive occurrence count.
 ///
 /// ## Returns
-/// 32-byte [Digest] matching `merkle.rs::hash_leaf`.
+/// 32-byte `Digest` matching `merkle.rs::hash_leaf`.
 trie_hash_leaf(key: [int], count: int) -> Digest {
   h0 = hasher_new(#zir).write_tag(tag_trie_leaf());
   h1 = h0.write_bytes(key);
@@ -191,14 +191,14 @@ trie_set_node(nodes: [TrieNode], idx: int, val: TrieNode) -> [TrieNode] {
   if idx < 0 || idx >= nodes.len { nodes } else { nodes.set(idx, val) else #outOfBounds -> empty_ns }
 }
 
-/// Reads the cached [Digest] of arena slot [idx] (`digest_zero()` for free slots).
+/// Reads the cached `Digest` of arena slot [idx] (`digest_zero()` for free slots).
 ///
 /// ## Params
 /// - [trie]: Merkle trie.
 /// - [idx]: Arena index.
 ///
 /// ## Returns
-/// Cached 32-byte [Digest].
+/// Cached 32-byte `Digest`.
 trie_node_digest(trie: FuncDigestTrie, idx: int) -> Digest {
   def_n: TrieNode = #free(-1);
   match trie.nodes[idx] else #outOfBounds -> def_n {

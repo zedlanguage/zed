@@ -6,11 +6,19 @@
 
 import zir.ad_jvp.analyze_kink.{KinkAnalysis};
 
-import zir.ad_jvp.jvp_emit.{JvpBuilder, jb_new};
+import zir.ad_jvp.jvp_emit.{JvpBuilder, jb_latch_err, jb_new};
 
 import zir.ad_jvp.shared.{JvpMathOp, OptZirType, jvp_math_op_idx};
 
-import zir.ad_jvp.types.{JvpConfig, JvpError, JvpStats, OptTangentVal, TangentVal, jvp_stats_default};
+import zir.ad_jvp.types.{
+  JvpConfig,
+  JvpError,
+  JvpStats,
+  MalformedOperandErr,
+  OptTangentVal,
+  TangentVal,
+  jvp_stats_default,
+};
 
 import zir.arr.{OptInt, fill_opt_ints, set_opt_int};
 
@@ -232,6 +240,43 @@ jvp_lookup_dual(st: JvpState, orig: int) -> (int, TangentVal, ZirType) {
   tty = match st.tangent_types[orig] else #outOfBounds -> #none { #none -> #unit, #some(ty) -> ty };
   (p, t, tty)
 }
+
+/// Latches `#malformedOperand` on `st.builder` when source `ValueId` [orig] has no primal mapping.
+///
+/// Mirrors the fail-closed guard in `crates/zed-zir/src/ad_jvp/ctrl.rs::lookup_dual`.
+///
+/// ## Params
+/// - [st]: active [JvpState].
+/// - [orig]: source `ValueId` being read.
+/// - [site]: blaming source `NodeId` (`0` for region results).
+///
+/// ## Returns
+/// Updated [JvpState] with `#malformedOperand` latched on unmapped [orig].
+jvp_check_mapped_val(st: JvpState, orig: int, site: int) -> JvpState = match st.primal_values[orig]
+  else #outOfBounds -> #none {
+  #some(_) -> st,
+  #none -> st with {
+    builder = jb_latch_err(
+      st.builder,
+      #malformedOperand(MalformedOperandErr(node: site, reason: "unmapped source value in JVP")),
+    ),
+  },
+};
+
+/// Latches `#malformedOperand` on `st.builder` for the first unmapped source `ValueId` in [vals].
+///
+/// ## Params
+/// - [st]: active [JvpState].
+/// - [vals]: source `ValueId`s read by node [site].
+/// - [site]: blaming source `NodeId` (`0` for region results).
+///
+/// ## Returns
+/// Updated [JvpState].
+jvp_check_mapped_vals(st: JvpState, vals: [int], site: int) -> JvpState = loop i {
+  initial .cur = st;
+  while i < vals.len;
+  cur' = jvp_check_mapped_val(cur, vals[i] else #outOfBounds -> -1, site);
+}.cur;
 
 /// Records the dual `(primal, tan, tan_ty)` mapping for source `ValueId` [orig].
 ///

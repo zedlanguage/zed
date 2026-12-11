@@ -6,7 +6,7 @@
 //! Holds `RowEvalCtx`, `RowStep`, `region_outer_mentions`, `eval_prim_result_row`, `eval_direct_apply_row`,
 //! `push_gamma_row_steps`, `resolve_else_body_vid`, and `push_else_row_steps`. The driver lives in
 //! `rc_outcomes_row`. Rust `&mut Vec` work and result stacks are threaded through and returned as a pair;
-//! Rust `BTreeSet<SymId>` becomes a [SymId] array sorted by `raw`.
+//! Rust `BTreeSet<SymId>` becomes a `SymId` array sorted by `raw`.
 
 import ds.bitset.{bitset_contains};
 

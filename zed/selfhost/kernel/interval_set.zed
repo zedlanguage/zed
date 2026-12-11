@@ -184,7 +184,7 @@ kernel_intervals_union(a: [ClosedI64], b: [ClosedI64]) -> [ClosedI64] {
       if intervals_touch_or_overlap(last, nxt) {
         nlo = if last.lo < nxt.lo then last.lo else nxt.lo;
         nhi = if last.hi > nxt.hi then last.hi else nxt.hi;
-        out' = out.set(out.len - 1, ClosedI64(lo: nlo, hi: nhi)) else #outOfBounds -> out;
+        out' = out.set(out.len - 1, ClosedI64(lo: nlo, hi: nhi)) else #outOfBounds -> [];
       } else {
         out' = out.push(nxt);
       };

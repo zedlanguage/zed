@@ -87,6 +87,13 @@ sort_named_entries(entries: [RecordEntry], interner: StringInterner) -> [NamedVa
   }
 }
 
+/// Appends all items of [xs] onto [rest] in `O(|xs|)` time without `.concat` copying.
+local push_val_ids(rest: [ValId], xs: [ValId]) -> [ValId] = loop i {
+  initial .s = rest;
+  while i < xs.len;
+  s' = s.push(xs[i] else #outOfBounds -> ValId(raw: 0));
+}.s;
+
 /// Returns `true` if [val] contains any `SymId`-bearing variant (`Atom`, `Record`, or `Closure`).
 ///
 /// Mirrors `value_ord.rs::value_has_symbol`.
@@ -118,10 +125,10 @@ value_has_symbol(va: ValArena, val: ValId) -> bool {
         found' = true;
       },
       #tuple(xs) -> {
-        stack' = rest.concat(xs);
+        stack' = push_val_ids(rest, xs);
       },
       #keyPath(xs) -> {
-        stack' = rest.concat(xs);
+        stack' = push_val_ids(rest, xs);
       },
       #family(entries) -> {
         stack' = loop i {
@@ -189,13 +196,13 @@ value_has_lazy(va: ValArena, val: ValId) -> bool {
         found' = true;
       },
       #tuple(xs) -> {
-        stack' = rest.concat(xs);
+        stack' = push_val_ids(rest, xs);
       },
       #keyPath(xs) -> {
-        stack' = rest.concat(xs);
+        stack' = push_val_ids(rest, xs);
       },
       #atom(_, payload) -> {
-        stack' = rest.concat(payload);
+        stack' = push_val_ids(rest, payload);
       },
       #record(fs) -> {
         stack' = loop i {
@@ -279,7 +286,7 @@ push_canon_sym_map(
 /// - [interner]: String interner resolving `SymId` spellings.
 ///
 /// ## Returns
-/// Canonical [Ord] independent of symbol interning order.
+/// Canonical `Ord` independent of symbol interning order.
 canonical_value_cmp(va: ValArena, lhs: ValId, rhs: ValId, interner: StringInterner) -> Ord {
   empty_c: [CanonCmpWork] = [];
   loop {

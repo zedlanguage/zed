@@ -33,7 +33,9 @@ check_table_invariants(m: ZirModule) -> #ok | #err(ZirError) = if m.edge_facts.l
 } else {
   match m.entry {
     #none -> #ok,
-    #some(entry) -> if entry >= m.funcs.len then #err(#funcOutOfBounds(entry, m.funcs.len)) else #ok,
+    #some(entry) -> if entry < 0 || entry >= m.funcs.len then #err(
+      #funcOutOfBounds(entry, m.funcs.len),
+    ) else #ok,
   }
 };
 
@@ -47,10 +49,14 @@ check_table_invariants(m: ZirModule) -> #ok | #err(ZirError) = if m.edge_facts.l
 /// ## Returns
 /// Updated buckets.
 local bucket_push(buckets: [[FuncId]], idx: int, item: FuncId) -> [[FuncId]] {
-  row: [FuncId] = buckets[idx] else #outOfBounds -> [];
-  empty: [FuncId] = [];
-  taken = buckets.set(idx, empty) else #outOfBounds -> buckets;
-  taken.set(idx, row.push(item)) else #outOfBounds -> taken
+  if idx < 0 || idx >= buckets.len { buckets } else {
+    // Bounds-checked linear swap keeps both outer `buckets` and inner `row` at `RC=1`.
+    empty: [FuncId] = [];
+    empty_b: [[FuncId]] = [];
+    row: [FuncId] = buckets[idx] else #outOfBounds -> empty;
+    taken = buckets.set(idx, empty) else #outOfBounds -> empty_b;
+    taken.set(idx, row.push(item)) else #outOfBounds -> empty_b
+  }
 }
 
 /// Builds `n` empty callee buckets.
@@ -81,10 +87,10 @@ build_extra_callees(m: ZirModule) -> #ok([[FuncId]]) | #err(ZirError) {
         #outOfBounds -> {
           failed' = false;
         },
-        tv -> if tv.base_func >= f_count {
+        tv -> if tv.base_func < 0 || tv.base_func >= f_count {
           failed' = true;
           err' = #funcOutOfBounds(tv.base_func, f_count);
-        } else if tv.variant_func >= f_count {
+        } else if tv.variant_func < 0 || tv.variant_func >= f_count {
           failed' = true;
           err' = #funcOutOfBounds(tv.variant_func, f_count);
         } else {
@@ -131,10 +137,10 @@ build_tier_variant_callees(m: ZirModule) -> #ok([[FuncId]]) | #err(ZirError) = b
 /// `#some(value)` for the first out-of-bounds edge, else `#none`.
 local first_bad_version_edge(base: #none | #some(int), post: #none | #some(int), count: int) -> #none
   | #some(int) = match base {
-  #some(b) -> if b >= count { #some(b) } else {
-    match post { #some(p) -> if p >= count then #some(p) else #none, #none -> #none }
+  #some(b) -> if b < 0 || b >= count { #some(b) } else {
+    match post { #some(p) -> if p < 0 || p >= count then #some(p) else #none, #none -> #none }
   },
-  #none -> match post { #some(p) -> if p >= count then #some(p) else #none, #none -> #none },
+  #none -> match post { #some(p) -> if p < 0 || p >= count then #some(p) else #none, #none -> #none },
 };
 
 /// Validates one `DynamicPatchSpec` and records its `update_lambda` under the region of `delta_src`.
@@ -162,9 +168,11 @@ local record_dynamic_patch_callee(m: ZirModule, spec: DynamicPatchSpec, by_regio
       #some(bad) -> #err(#valueOutOfBounds(bad, val_count)),
       #none -> match spec.update_lambda {
         #none -> #ok(by_region),
-        #some(callee) -> if callee >= m.funcs.len {
+        #some(callee) -> if callee < 0 || callee >= m.funcs.len {
           #err(#funcOutOfBounds(callee, m.funcs.len))
-        } else if def.region >= m.regions.len { #err(#regionOutOfBounds(def.region, m.regions.len)) } else {
+        } else if def.region < 0 || def.region >= m.regions.len {
+          #err(#regionOutOfBounds(def.region, m.regions.len))
+        } else {
           buckets = if by_region.len == 0 then empty_buckets(m.regions.len) else by_region;
           #ok(bucket_push(buckets, def.region, callee))
         },

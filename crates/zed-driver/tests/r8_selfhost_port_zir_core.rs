@@ -635,3 +635,100 @@ main() -> Utf8String = {
 "#;
     assert_4way_and_elf("r8_selfhost_port_zir_4way_core", entry, &want)
 }
+
+#[test]
+fn regression_negative_handles_fail_closed_in_validate_and_tree_shake() -> TestRes {
+    let entry = r#"//! Regression: negative `entry`, `tier_variants`, and `dynamic_delta` handles fail closed.
+import hash.digest.{digest_zero};
+import intern.interner.{sym_id};
+import span.types.{span_synthetic};
+import zir.builder.{
+  builder_begin_function,
+  builder_finish,
+  builder_new,
+  builder_set_entry,
+  builder_set_region_results,
+  param_spec_new,
+};
+import zir.facts.{edge_fact_typed};
+import zir.intrinsics_tiers.{TierVariantEntry};
+import zir.patch.{DynamicPatchSpec, PatchPlan, patch_domain_prune_all};
+import zir.tree_shake.{tree_shake_module};
+import zir.tree_shake.types.{tree_shake_roots_entry_and_exported};
+import zir.validate.{validate_module};
+
+main() -> (bool, bool, bool, bool, bool, bool) {
+  b0 = builder_new();
+  empty_ps: [int] = [0];
+  (b1, _f0, r0, ps) = match builder_begin_function(
+    b0,
+    sym_id(0),
+    [param_spec_new(edge_fact_typed(#int))],
+    true,
+    span_synthetic(),
+  ) {
+    #err(_) -> (b0, 0, 0, empty_ps),
+    ok -> ok,
+  };
+  b2 = match builder_set_region_results(b1, r0, ps) { #err(_) -> b1, ok -> ok };
+  m = builder_finish(builder_set_entry(b2, 0));
+
+  v_neg_entry = match validate_module(m with { entry = #some(-1) }) {
+    #err(#funcOutOfBounds(-1, 1)) -> true,
+    _ -> false,
+  };
+  ts_neg_entry = match tree_shake_module(m with { entry = #some(-1) }, tree_shake_roots_entry_and_exported()) {
+    #err(#funcOutOfBounds(-1, 1)) -> true,
+    _ -> false,
+  };
+  tv_bad_base = TierVariantEntry(base_func: -1, tier_idx: 0, variant_func: 0);
+  ts_neg_base = match tree_shake_module(m with { tier_variants = [tv_bad_base] }, tree_shake_roots_entry_and_exported()) {
+    #err(#funcOutOfBounds(-1, 1)) -> true,
+    _ -> false,
+  };
+  tv_bad_var = TierVariantEntry(base_func: 0, tier_idx: 0, variant_func: -2);
+  ts_neg_var = match tree_shake_module(m with { tier_variants = [tv_bad_var] }, tree_shake_roots_entry_and_exported()) {
+    #err(#funcOutOfBounds(-2, 1)) -> true,
+    _ -> false,
+  };
+  dyn_bad_edge = DynamicPatchSpec(
+    delta_src: 0,
+    update_lambda: #none,
+    base_version_edge: #some(-3),
+    post_version_edge: #none,
+    max_dynamic_edits: #none,
+    may_contain_insert: false,
+    may_contain_delete: false,
+    may_contain_update: false,
+    keys_statically_in_domain: true,
+  );
+  plan_bad_edge = PatchPlan(
+    op_kind: #patch,
+    target_kind: #map,
+    key_ty: #int,
+    val_ty: #int,
+    static_target_len: #none,
+    domain_prune: patch_domain_prune_all(),
+    edits: [],
+    dynamic_delta: #some(dyn_bad_edge),
+    debug_name: #none,
+    span: span_synthetic(),
+    digest: digest_zero(),
+  );
+  ts_neg_edge = match tree_shake_module(m with { patch_plans = [plan_bad_edge] }, tree_shake_roots_entry_and_exported()) {
+    #err(#valueOutOfBounds(-3, 1)) -> true,
+    _ -> false,
+  };
+  dyn_bad_lam = dyn_bad_edge with { base_version_edge = #none, update_lambda = #some(-4) };
+  plan_bad_lam = plan_bad_edge with { dynamic_delta = #some(dyn_bad_lam) };
+  ts_neg_lam = match tree_shake_module(m with { patch_plans = [plan_bad_lam] }, tree_shake_roots_entry_and_exported()) {
+    #err(#funcOutOfBounds(-4, 1)) -> true,
+    _ -> false,
+  };
+  (v_neg_entry, ts_neg_entry, ts_neg_base, ts_neg_var, ts_neg_edge, ts_neg_lam)
+}
+"#;
+    let got = helpers::run_staged_jit("zir_neg_handles_reg", entry)?;
+    assert_eq!(got, "(true, true, true, true, true, true)");
+    Ok(())
+}

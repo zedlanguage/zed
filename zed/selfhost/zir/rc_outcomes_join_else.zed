@@ -3,7 +3,7 @@
 //! Mirrors: crates/zed-zir/src/rc_outcomes_join.rs
 //!
 //! Holds `join_else_present`, `collect_else_candidates`, and `filter_else_candidates`, split from
-//! `rc_outcomes_join`. Rust `BTreeSet<SymId>` becomes a [SymId] array sorted by `raw`.
+//! `rc_outcomes_join`. Rust `BTreeSet<SymId>` becomes a `SymId` array sorted by `raw`.
 
 import intern.interner.{SymId, sym_id};
 

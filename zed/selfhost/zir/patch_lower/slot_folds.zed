@@ -38,7 +38,7 @@ import zir.arr.{opt_int_or};
 /// ## Fields
 /// - [app]: updated [ZirAppender].
 /// - [atoms]: updated [LowerAtoms] (with any newly interned custom atoms).
-/// - [interner]: updated [StringInterner].
+/// - [interner]: updated `StringInterner`.
 /// - [present]: boolean `ValueId` indicating whether the slot is present or failed.
 /// - [val]: slot payload `ValueId`.
 struct SlotFoldOut { app: ZirAppender, atoms: LowerAtoms, interner: StringInterner, present: int, val: int }
@@ -48,7 +48,7 @@ struct SlotFoldOut { app: ZirAppender, atoms: LowerAtoms, interner: StringIntern
 /// ## Fields
 /// - [app]: updated [ZirAppender].
 /// - [atoms]: updated [LowerAtoms].
-/// - [interner]: updated [StringInterner].
+/// - [interner]: updated `StringInterner`.
 /// - [val]: emitted `ValueId`.
 struct UpdateOpOut { app: ZirAppender, atoms: LowerAtoms, interner: StringInterner, val: int }
 
@@ -79,7 +79,7 @@ local slot_edit_sentinel() -> PatchEditSpec = PatchEditSpec(
 /// - [val_fact]: output element [EdgeFact].
 /// - [atoms]: atom registry (extended on `#emitFailureAtom`).
 /// - [interner]: string interner.
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// [UpdateOpOut] containing updated builder state and resulting `ValueId`.
@@ -125,7 +125,7 @@ emit_update_op(
 /// - [val_fact]: slot element [EdgeFact].
 /// - [atoms]: lowering atom registry.
 /// - [interner]: string interner.
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// [SlotFoldOut] with final `(present, val)` handles and updated builder state.
@@ -187,7 +187,7 @@ fold_slot_edits_zir(
 /// - [val]: slot value `ValueId`.
 /// - [val_fact]: slot element [EdgeFact].
 /// - [missing]: interned `#missing` atom `SymId`.
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Triple `(next_appender, next_present, next_val)`.
@@ -235,7 +235,7 @@ local fold_slot_delete(
 /// - [val_fact]: slot element [EdgeFact].
 /// - [atoms]: atom registry.
 /// - [interner]: string interner.
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// [SlotFoldOut] with updated builder state and `(next_present, next_val)`.

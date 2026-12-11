@@ -41,7 +41,7 @@ import span.types.{Span, span_synthetic};
 
 import zir.arr.{slice_ints};
 
-/// Result of [run_forward_nodes] pairing updated state, forward state, and return [Span].
+/// Result of [run_forward_nodes] pairing updated state, forward state, and return `Span`.
 ///
 /// ## Variants
 /// - [#ok]: triple `(state, fwd, ret_span)`.
@@ -128,7 +128,7 @@ run_forward_nodes(st: VjpState, orig_rid: int, orig_nodes: [int], fwd: FwdRegion
 /// - [inputs]: original input `ValueId`s.
 /// - [outputs]: original output `ValueId`s.
 /// - [fwd]: active [FwdRegionState].
-/// - [span]: node source [Span].
+/// - [span]: node source `Span`.
 ///
 /// ## Returns
 /// `#ok((updated_state, updated_fwd))` or `#err(VjpError)`.
@@ -206,7 +206,7 @@ local run_forward_one(
 /// - [inputs]: original operand `ValueId`s.
 /// - [outputs]: original output `ValueId` slice.
 /// - [nd]: optional `#notDifferentiable` `SymId`.
-/// - [span]: node source [Span].
+/// - [span]: node source `Span`.
 ///
 /// ## Returns
 /// `#ok((updated_state, updated_fwd))` or `#err(VjpError)`.
@@ -332,7 +332,7 @@ local run_reverse_node(
 /// - [index]: parameter slot index.
 /// - [outputs]: output `ValueId` slice.
 /// - [cotans]: active [CotanMap].
-/// - [span]: node source [Span].
+/// - [span]: node source `Span`.
 ///
 /// ## Returns
 /// Updated `(VjpState, CotanMap)`.

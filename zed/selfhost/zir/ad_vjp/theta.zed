@@ -170,7 +170,7 @@ has_discrete_theta(src: ZirModule, target_funcs: [int]) -> bool {
 /// - [orig_body]: original `ThetaBody` `RegionId`.
 /// - [inputs]: original loop-carried input `ValueId`s.
 /// - [outputs]: original loop-carried output `ValueId`s.
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Updated `(VjpState, FwdRegionState)`.
@@ -215,7 +215,7 @@ fwd_theta(
 /// - [inputs]: original loop-carried input `ValueId`s.
 /// - [outputs]: original loop-carried output `ValueId`s.
 /// - [cotans]: active [CotanMap].
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Updated `(VjpState, CotanMap)`.
@@ -264,7 +264,7 @@ rev_theta(
 /// - [orig_body]: original `ThetaBody` `RegionId`.
 /// - [inputs]: loop-carried input `ValueId`s.
 /// - [outputs]: loop-carried output `ValueId`s.
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Updated `(VjpState, FwdRegionState)`.

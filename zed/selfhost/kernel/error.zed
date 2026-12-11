@@ -203,7 +203,7 @@ kernel_error_display(err: KernelError) -> Utf8String = match err {
 /// Tagged result for fallible kernel operations returning an updated [ValArena] and [ValId].
 type ValRes = #ok(va: ValArena, val: ValId) | #err(err: KernelError);
 
-/// Monomorphic optional [StringInterner] avoiding `UnboxedScalar | HeapRc` boundary unions.
+/// Monomorphic optional `StringInterner` avoiding `UnboxedScalar | HeapRc` boundary unions.
 struct OptInterner { has: bool, it: StringInterner }
 
 /// Constructs an absent [OptInterner].

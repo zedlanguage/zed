@@ -41,7 +41,7 @@ import zir.arr.{opt_int_or};
 /// ## Fields
 /// - [app]: updated [ZirAppender].
 /// - [atoms]: updated [LowerAtoms] registry.
-/// - [interner]: updated [StringInterner].
+/// - [interner]: updated `StringInterner`.
 /// - [cur]: resulting map `ValueId` after lowering the current edit.
 local struct MapStepOut { app: ZirAppender, atoms: LowerAtoms, interner: StringInterner, cur: int }
 
@@ -76,7 +76,7 @@ local map_edit_sentinel() -> PatchEditSpec = PatchEditSpec(
 /// - [plan]: validated static `Map` [PatchPlan].
 /// - [coll_fact]: collection map [EdgeFact].
 /// - [atoms]: interned lowering failure atoms.
-/// - [interner]: active string [StringInterner].
+/// - [interner]: active string `StringInterner`.
 ///
 /// ## Returns
 /// 4-tuple `(next_appender, next_atoms, next_interner, final_map_val)`.
@@ -174,7 +174,7 @@ lower_map_patch(
 /// - [coll_fact]: map collection [EdgeFact].
 /// - [val_fact]: element value [EdgeFact].
 /// - [br_val]: pre-built normal-value `GammaBranch` `RegionId`.
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Pair `(next_appender, guarded_map_val)`.
@@ -221,7 +221,7 @@ local guard_map_sticky(
 /// - [coll_fact]: map [EdgeFact].
 /// - [val_fact]: element [EdgeFact].
 /// - [exists_atom]: interned `#exists` `SymId`.
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Pair `(next_appender, next_map_val)`.
@@ -276,7 +276,7 @@ local emit_map_insert_sticky(
 /// - [coll_fact]: map [EdgeFact].
 /// - [val_fact]: element [EdgeFact].
 /// - [missing_atom]: interned `#missing` `SymId`.
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Pair `(next_appender, next_map_val)`.
@@ -330,8 +330,8 @@ local emit_map_delete_sticky(
 /// - [coll_fact]: map [EdgeFact].
 /// - [val_fact]: element [EdgeFact].
 /// - [atoms]: lowering atom registry (extended on `#emitFailureAtom`).
-/// - [interner]: active string [StringInterner].
-/// - [span]: source [Span].
+/// - [interner]: active string `StringInterner`.
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// 4-tuple `(next_appender, next_atoms, next_interner, next_map_val)`.

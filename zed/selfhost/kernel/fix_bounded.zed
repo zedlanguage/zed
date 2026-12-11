@@ -248,7 +248,19 @@ finalize_definedness_cone(
       if record_prov {
         ks' = ks.push(b.key);
       };
-      ps' = ps.concat(b.pushes);
+      ps' = loop j {
+        initial .acc = ps;
+        while j < b.pushes.len;
+        acc' = acc.push(
+          b.pushes[j]
+            else #outOfBounds -> BufferedPush(
+              port: SymId(raw: 0),
+              keypath: [],
+              key: opt_val_none(),
+              value: ValId(raw: 0),
+            ),
+        );
+      }.acc;
     };
     #ok(s1, agg.ks, agg.ps)
   };

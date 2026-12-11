@@ -214,7 +214,7 @@ local hash_sorted_record_fields(h: FramedHasher, stk: [ZirType], ordered: [Named
 /// - [value]: Arbitrary-precision exact integer.
 ///
 /// ## Returns
-/// Updated [FramedHasher].
+/// Updated `FramedHasher`.
 hash_int(h: FramedHasher, value: int) -> FramedHasher {
   // Reverse minimal big-endian signed bytes to get exact little-endian two's complement.
   h.write_bytes(reverse_ints(int_to_signed_bytes_be(value)))
@@ -231,7 +231,7 @@ hash_int(h: FramedHasher, value: int) -> FramedHasher {
 /// - [interner]: String interner for resolving `#atom` symbol text.
 ///
 /// ## Returns
-/// Updated [FramedHasher].
+/// Updated `FramedHasher`.
 hash_const(h: FramedHasher, val: ConstVal, interner: StringInterner) -> FramedHasher {
   match val {
     #unit -> h.write_tag(0),
@@ -312,7 +312,7 @@ local hash_type_step(h: FramedHasher, rest: [ZirType], ty: ZirType, interner: St
 /// - [interner]: String interner for resolving symbol payloads.
 ///
 /// ## Returns
-/// Updated [FramedHasher].
+/// Updated `FramedHasher`.
 hash_type(h: FramedHasher, root: ZirType, interner: StringInterner) -> FramedHasher {
   // Maintain an explicit LIFO stack so arbitrarily deep types remain stack-safe.
   empty_stk: [ZirType] = [];
@@ -334,7 +334,7 @@ hash_type(h: FramedHasher, root: ZirType, interner: StringInterner) -> FramedHas
 /// - [opt]: Optional integer bound.
 ///
 /// ## Returns
-/// Updated [FramedHasher].
+/// Updated `FramedHasher`.
 local hash_opt_int(h: FramedHasher, opt: #none | #some(int)) -> FramedHasher {
   match opt {
     #none -> h.write_option(false, hn -> hn),
@@ -353,7 +353,7 @@ local hash_opt_int(h: FramedHasher, opt: #none | #some(int)) -> FramedHasher {
 /// - [dom]: Abstract domain refinement summary.
 ///
 /// ## Returns
-/// Updated [FramedHasher].
+/// Updated `FramedHasher`.
 hash_domain(h: FramedHasher, dom: DomainSummary) -> FramedHasher {
   // 1. Bottom flag and optional interval `[lo..=hi]`.
   h1 = h.write_bool(dom.is_bottom);
@@ -389,7 +389,7 @@ hash_domain(h: FramedHasher, dom: DomainSummary) -> FramedHasher {
 /// - [region_depths]: Map from `RegionId` to canonical nesting depth.
 ///
 /// ## Returns
-/// Updated [FramedHasher].
+/// Updated `FramedHasher`.
 hash_edge_fact(
   h: FramedHasher,
   fact: EdgeFact,

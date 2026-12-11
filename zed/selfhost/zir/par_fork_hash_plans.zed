@@ -135,7 +135,7 @@ local concat_digests(a: [Digest], b: [Digest]) -> [Digest] {
   }.out
 }
 
-/// Merges two ascending [Digest] runs using [digest_cmp].
+/// Merges two ascending `Digest` runs using `digest_cmp`.
 local merge_digests(a: [Digest], b: [Digest]) -> [Digest] {
   def_d: Digest = digest_zero();
   total = a.len + b.len;
@@ -202,7 +202,7 @@ local hash_quantum(h: FramedHasher, q: WorkQuantum) -> FramedHasher {
 /// - [value_digests]: Precomputed `ValueId -> Digest` map for optional guard resolution.
 ///
 /// ## Returns
-/// 32-byte BLAKE3 [Digest].
+/// 32-byte BLAKE3 `Digest`.
 compute_par_fork_plan_digest_impl(plan: ParForkPlan, value_digests: int ->? Digest) -> Digest {
   def_q: WorkQuantum = work_quantum_zero();
   h0 = hasher_new(#zir).write_tag(tag_par_fork_plan()).write_u64(plan.branch_quanta.len);
@@ -230,7 +230,7 @@ compute_par_fork_plan_digest_impl(plan: ParForkPlan, value_digests: int ->? Dige
 /// - [plan]: Attached coarsened DAG schedule plan.
 ///
 /// ## Returns
-/// 32-byte BLAKE3 [Digest].
+/// 32-byte BLAKE3 `Digest`.
 compute_dag_schedule_plan_digest_impl(plan: DagSchedulePlan) -> Digest {
   def_meta: DagChunkMeta = DagChunkMeta(
     region: 0,
@@ -290,7 +290,7 @@ compute_dag_schedule_plan_digest_impl(plan: DagSchedulePlan) -> Digest {
 /// - [value_digests]: Precomputed `ValueId -> Digest` map.
 ///
 /// ## Returns
-/// Unchanged [base] when both tables are empty; otherwise combined BLAKE3 [Digest].
+/// Unchanged [base] when both tables are empty; otherwise combined BLAKE3 `Digest`.
 mix_par_fork_plans_digest_impl(base: Digest, m: ZirModule, value_digests: int ->? Digest) -> Digest {
   if m.par_fork_plans.len == 0 && m.dag_schedules.len == 0 { base } else {
     def_pf: ParForkPlan = ParForkPlan(

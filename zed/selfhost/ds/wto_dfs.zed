@@ -140,20 +140,20 @@ local dfs_push_node(b: DfsBuilder, node: NodeId, par_dfn: int) -> (DfsBuilder, i
 /// ## Returns
 /// Updated [DfsBuilder].
 local dfs_record_nontree_edge(b: DfsBuilder, u_dfn: int, v_dfn: int) -> DfsBuilder = if b.on_stack[v_dfn]
-  else _ -> false {
+  else #outOfBounds -> false {
   // Back-edge u_dfn -> v_dfn (v_dfn is an active ancestor or self-loop).
   idx = b.back_src.len;
   // Prepend the edge to the intrusive list headed at `back_head[v_dfn]`; the old head becomes its successor.
   b with {
     back_head = set_int(b.back_head, v_dfn, idx),
     back_src = b.back_src.push(u_dfn),
-    back_next = b.back_next.push(b.back_head[v_dfn] else _ -> 0),
+    back_next = b.back_next.push(b.back_head[v_dfn] else #outOfBounds -> 0),
   }
 } else if v_dfn < u_dfn {
   // Cross-edge u_dfn -> v_dfn: compute LCA_T(u, v) via Tarjan's online union-find.
   (uf1, rep) = uf_find(b.lca_uf, v_dfn);
-  lca = b.lca_anc[rep] else _ -> 0;
-  if b.on_stack[lca] else _ -> false {
+  lca = b.lca_anc[rep] else #outOfBounds -> 0;
+  if b.on_stack[lca] else #outOfBounds -> false {
     idx = b.cross_src.len;
     // Bucket the edge at its LCA, prepending to the intrusive list headed at `cross_head[lca]`.
     b with {
@@ -161,7 +161,7 @@ local dfs_record_nontree_edge(b: DfsBuilder, u_dfn: int, v_dfn: int) -> DfsBuild
       cross_head = set_int(b.cross_head, lca, idx),
       cross_src = b.cross_src.push(u_dfn),
       cross_dst = b.cross_dst.push(v_dfn),
-      cross_next = b.cross_next.push(b.cross_head[lca] else _ -> 0),
+      cross_next = b.cross_next.push(b.cross_head[lca] else #outOfBounds -> 0),
     }
   } else {
     // The LCA is off the stack only when `v` lies in an earlier DFS tree; then no loop contains the edge, and
@@ -181,7 +181,7 @@ local dfs_record_nontree_edge(b: DfsBuilder, u_dfn: int, v_dfn: int) -> DfsBuild
 local dfs_finish_node(b: DfsBuilder, u_dfn: int) -> DfsBuilder {
   on1 = set_bool(b.on_stack, u_dfn, false);
   po1 = b.postorder.push(u_dfn);
-  p_dfn = b.parent[u_dfn] else _ -> 0;
+  p_dfn = b.parent[u_dfn] else #outOfBounds -> 0;
   if p_dfn != 0 {
     (uf1, rep) = uf_union(b.lca_uf, p_dfn, u_dfn);
     anc1 = set_int(b.lca_anc, rep, p_dfn);
@@ -204,7 +204,8 @@ local dfs_finish_node(b: DfsBuilder, u_dfn: int) -> DfsBuilder {
 ///
 /// ## Returns
 /// Updated [DfsBuilder].
-dfs_visit_root(b0: DfsBuilder, g: DiGraph, root: NodeId) -> DfsBuilder = if (b0.dfn[root.raw] else _ -> 0)
+dfs_visit_root(b0: DfsBuilder, g: DiGraph, root: NodeId) -> DfsBuilder = if (b0.dfn[root.raw]
+  else #outOfBounds -> 0)
   != 0 { b0 } else {
   // Number the root, then run an explicit-stack DFS so deep graphs cannot overflow the call stack.
   (b_init, r_dfn) = dfs_push_node(b0, root, 0);
@@ -216,17 +217,17 @@ dfs_visit_root(b0: DfsBuilder, g: DiGraph, root: NodeId) -> DfsBuilder = if (b0.
     initial stk_e: [int] = [0];
     while stk_u.len > 0;
     top = stk_u.len - 1;
-    u = stk_u[top] else _ -> 0;
-    u_dfn = stk_d[top] else _ -> 0;
-    e_idx = stk_e[top] else _ -> 0;
+    u = stk_u[top] else #outOfBounds -> 0;
+    u_dfn = stk_d[top] else #outOfBounds -> 0;
+    e_idx = stk_e[top] else #outOfBounds -> 0;
     // The out-edges of `u` are `targets[offsets[u]..offsets[u + 1]]` in the CSR layout.
-    off0 = g.offsets[u] else _ -> 0;
-    off1 = g.offsets[u + 1] else _ -> off0;
+    off0 = g.offsets[u] else #outOfBounds -> 0;
+    off1 = g.offsets[u + 1] else #outOfBounds -> off0;
     // Phase 1: `u` has an unexplored edge; advance its cursor before handling the edge.
     if e_idx < off1 - off0 {
-      v = g.targets[off0 + e_idx] else _ -> NodeId(raw: 0);
+      v = g.targets[off0 + e_idx] else #outOfBounds -> NodeId(raw: 0);
       se1 = set_int(stk_e, top, e_idx + 1);
-      v_dfn = b.dfn[v.raw] else _ -> 0;
+      v_dfn = b.dfn[v.raw] else #outOfBounds -> 0;
       // Tree edge: number `v` and descend into it.
       if v_dfn == 0 {
         (b1, next_dfn) = dfs_push_node(b, v, u_dfn);
@@ -241,9 +242,9 @@ dfs_visit_root(b0: DfsBuilder, g: DiGraph, root: NodeId) -> DfsBuilder = if (b0.
       };
     } else {
       // Phase 2: every edge of `u` is explored; pop it and finish its post-visit.
-      (su, _u) = stk_u.pop() else _ -> ([], 0);
-      (sd, _d) = stk_d.pop() else _ -> ([], 0);
-      (se, _e) = stk_e.pop() else _ -> ([], 0);
+      (su, _u) = stk_u.pop() else #empty -> ([], 0);
+      (sd, _d) = stk_d.pop() else #empty -> ([], 0);
+      (se, _e) = stk_e.pop() else #empty -> ([], 0);
       stk_u' = su;
       stk_d' = sd;
       stk_e' = se;

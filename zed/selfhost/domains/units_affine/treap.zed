@@ -248,6 +248,18 @@ local treap_make_node(pool: TreapPool, axis: UnitAxisId, exp: Rat, left: TreapId
   }
 }
 
+/// Pushes an unexpanded [BuildFrame] onto [stk] when child index [idx] is non-negative.
+///
+/// ## Params
+/// - [stk]: Current post-order build stack.
+/// - [idx]: Child index (`-1` when absent).
+///
+/// ## Returns
+/// Updated build stack.
+local push_opt_build(stk: [BuildFrame], idx: int) -> [BuildFrame] = if idx >= 0 {
+  stk.push(BuildFrame(idx:, expanded: false))
+} else { stk };
+
 /// Materializes a pre-computed Cartesian tree `(root, left_c, right_c)` bottom-up into hash-consed treap
 /// nodes in $O(s)$ iterative post-order.
 ///
@@ -274,14 +286,13 @@ local materialize_cartesian(
     arr' = arr.push(empty_treap());
   }.arr;
   // Explicit post-order stack avoids recursion depth limits on wide unit vectors.
+  empty_bf: [BuildFrame] = [];
   st = loop {
     initial .p = pool;
     initial .built = init_built;
-    initial order = [BuildFrame(idx: root, expanded: false)];
+    initial order: [BuildFrame] = [BuildFrame(idx: root, expanded: false)];
     while order.len() > 0;
-    top_idx = order.len() - 1;
-    frame = order[top_idx] else #outOfBounds -> BuildFrame(idx: 0, expanded: true);
-    popped = order.slice(0, top_idx);
+    (popped, frame) = order.pop() else #empty -> (empty_bf, BuildFrame(idx: 0, expanded: true));
     li = left_c[frame.idx] else #outOfBounds -> -1;
     ri = right_c[frame.idx] else #outOfBounds -> -1;
     if frame.expanded {
@@ -294,8 +305,7 @@ local materialize_cartesian(
       order' = popped;
     } else {
       s1 = popped.push(BuildFrame(idx: frame.idx, expanded: true));
-      s2 = if ri >= 0 then s1.push(BuildFrame(idx: ri, expanded: false)) else s1;
-      order' = if li >= 0 then s2.push(BuildFrame(idx: li, expanded: false)) else s2;
+      order' = push_opt_build(push_opt_build(s1, ri), li);
     };
   };
   (st.p, st.built[root] else #outOfBounds -> empty_treap())
@@ -331,6 +341,7 @@ treap_build_sorted(pool: TreapPool, entries: [UnitVecEntry]) -> (TreapPool, Trea
       while i < n;
       ent_i = entries[i] else #outOfBounds -> UnitVecEntry(axis: 0, exp: rat_zero());
       ax_i = UnitAxisId(raw: ent_i.axis);
+      empty_i: [int] = [];
       pop_st = loop {
         initial .st = stack;
         initial .last = -1;
@@ -339,8 +350,9 @@ treap_build_sorted(pool: TreapPool, entries: [UnitVecEntry]) -> (TreapPool, Trea
         top = st[st.len() - 1] else #outOfBounds -> 0;
         ent_t = entries[top] else #outOfBounds -> UnitVecEntry(axis: 0, exp: rat_zero());
         if treap_prio_lt(UnitAxisId(raw: ent_t.axis), ax_i) {
+          (rest, _) = st.pop() else #empty -> (empty_i, 0);
           last' = top;
-          st' = st.slice(0, st.len() - 1);
+          st' = rest;
         } else {
           done' = true;
         };

@@ -164,7 +164,7 @@ translate_flat_top(
 /// - [dst_params]: destination function parameters.
 /// - [param_count]: original primal parameter count `m`.
 /// - [is_gradient]: `true` to seed unit cotangent `1`, `false` to read `dst_params[m..]`.
-/// - [span]: return source [Span].
+/// - [span]: return source `Span`.
 ///
 /// ## Returns
 /// Pair `(updated_state, seeded_cotans)`.
@@ -216,7 +216,7 @@ local seed_top_cotans(
 /// - [dx_vals]: materialized input cotangents.
 /// - [dx_tys]: parallel input cotangent [ZirType]s.
 /// - [is_gradient]: `true` for `gradient`, `false` for `vjp`.
-/// - [span]: return source [Span].
+/// - [span]: return source `Span`.
 ///
 /// ## Returns
 /// Pair `(updated_state, final_results)`.

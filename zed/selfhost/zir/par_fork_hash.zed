@@ -38,13 +38,13 @@ local tag_dag_schedule_node() -> int {
 /// Dispatches α-invariant hashing for `#parFork` and `#dagSchedule` nodes.
 ///
 /// ## Params
-/// - [h]: Active [FramedHasher].
+/// - [h]: Active `FramedHasher`.
 /// - [m]: Enclosing [ZirModule].
 /// - [region_digests]: Precomputed `RegionId -> Digest` map.
 /// - [kind]: Node kind.
 ///
 /// ## Returns
-/// Updated [FramedHasher], or `#err(ZirError)`.
+/// Updated `FramedHasher`, or `#err(ZirError)`.
 hash_par_fork_or_dag_node(
   h: FramedHasher,
   m: ZirModule,
@@ -76,7 +76,7 @@ hash_par_fork_or_dag_node(
 /// α-invariantly hashes `#parFork` under tag `14`.
 ///
 /// ## Params
-/// - [h]: Active [FramedHasher].
+/// - [h]: Active `FramedHasher`.
 /// - [m]: Enclosing [ZirModule].
 /// - [region_digests]: Precomputed `RegionId -> Digest` map.
 /// - [join_mode]: Join semantics.
@@ -85,7 +85,7 @@ hash_par_fork_or_dag_node(
 /// - [branches]: Branch region pool span.
 ///
 /// ## Returns
-/// Updated [FramedHasher], or `#err(ZirError)` if pool or region digest is out of bounds.
+/// Updated `FramedHasher`, or `#err(ZirError)` if pool or region digest is out of bounds.
 hash_par_fork_node(
   h: FramedHasher,
   m: ZirModule,
@@ -125,7 +125,7 @@ hash_par_fork_node(
 /// α-invariantly hashes `#dagSchedule` under tag `15`.
 ///
 /// ## Params
-/// - [h]: Active [FramedHasher].
+/// - [h]: Active `FramedHasher`.
 /// - [m]: Enclosing [ZirModule].
 /// - [region_digests]: Precomputed `RegionId -> Digest` map.
 /// - [fork_mode]: Fork admission mode.
@@ -133,7 +133,7 @@ hash_par_fork_node(
 /// - [schedule_idx]: Attached schedule index.
 ///
 /// ## Returns
-/// Updated [FramedHasher], or `#err(ZirError)` on pool or region lookup failure.
+/// Updated `FramedHasher`, or `#err(ZirError)` on pool or region lookup failure.
 hash_dag_schedule_node(
   h: FramedHasher,
   m: ZirModule,
@@ -180,7 +180,7 @@ hash_dag_schedule_node(
 /// - [value_digests]: Precomputed `ValueId -> Digest` map.
 ///
 /// ## Returns
-/// 32-byte BLAKE3 [Digest].
+/// 32-byte BLAKE3 `Digest`.
 compute_par_fork_plan_digest(plan: ParForkPlan, value_digests: int ->? Digest) -> Digest {
   compute_par_fork_plan_digest_impl(plan, value_digests)
 }
@@ -191,7 +191,7 @@ compute_par_fork_plan_digest(plan: ParForkPlan, value_digests: int ->? Digest) -
 /// - [plan]: Attached coarsened DAG schedule plan.
 ///
 /// ## Returns
-/// 32-byte BLAKE3 [Digest].
+/// 32-byte BLAKE3 `Digest`.
 compute_dag_schedule_plan_digest(plan: DagSchedulePlan) -> Digest {
   compute_dag_schedule_plan_digest_impl(plan)
 }
@@ -204,7 +204,7 @@ compute_dag_schedule_plan_digest(plan: DagSchedulePlan) -> Digest {
 /// - [value_digests]: Precomputed `ValueId -> Digest` map.
 ///
 /// ## Returns
-/// Combined BLAKE3 [Digest] (or unchanged [base] when both tables are empty).
+/// Combined BLAKE3 `Digest` (or unchanged [base] when both tables are empty).
 mix_par_fork_plans_digest(base: Digest, m: ZirModule, value_digests: int ->? Digest) -> Digest {
   mix_par_fork_plans_digest_impl(base, m, value_digests)
 }

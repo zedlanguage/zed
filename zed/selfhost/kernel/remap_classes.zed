@@ -21,6 +21,15 @@ struct ClassEdge { a: ValId, b: ValId }
 /// Extracted graph vertices and edges for `classes`.
 type GraphExtractRes = #ok(va: ValArena, nodes: [ValId], edges: [ClassEdge]) | #err(err: KernelError);
 
+/// Updates `xs[idx] = val` in place without an `RC=2` fallback alias.
+local set_uf_int(xs: [int], idx: int, val: int) -> [int] = if idx >= 0 && idx < xs.len {
+  xs.set(idx, val) else #outOfBounds -> []
+} else { xs };
+
+/// Updates `bs[idx] = val` in place without an `RC=2` fallback alias.
+local set_fam_bucket(bs: [[FamilyEntry]], idx: int, val: [FamilyEntry]) -> [[FamilyEntry]] = if idx >= 0
+  && idx < bs.len { bs.set(idx, val) else #outOfBounds -> [] } else { bs };
+
 /// Finds root of [x] in disjoint-set forest [parent] with path halving.
 uf_find(parent: [int], x: int) -> ([int], int) {
   st = loop {
@@ -29,7 +38,7 @@ uf_find(parent: [int], x: int) -> ([int], int) {
     while (p[cur] else #outOfBounds -> cur) != cur;
     par = p[cur] else #outOfBounds -> cur;
     gp = p[par] else #outOfBounds -> par;
-    p' = p.set(cur, gp) else #outOfBounds -> p;
+    p' = set_uf_int(p, cur, gp);
     cur' = gp;
   };
   (st.p, st.cur)
@@ -56,9 +65,7 @@ build_min_key_classes(va: ValArena, nodes: [ValId], edges: [ClassEdge], interner
     p' = if ia >= 0 && ib >= 0 {
       (p1, ra) = uf_find(p, ia);
       (p2, rb) = uf_find(p1, ib);
-      if ra < rb { p2.set(rb, ra) else #outOfBounds -> p2 } else if rb < ra {
-        p2.set(ra, rb) else #outOfBounds -> p2
-      } else { p2 }
+      if ra < rb { set_uf_int(p2, rb, ra) } else if rb < ra { set_uf_int(p2, ra, rb) } else { p2 }
     } else { p };
   }.p;
   (va1, unit_v) = val_unit(va);
@@ -74,8 +81,10 @@ build_min_key_classes(va: ValArena, nodes: [ValId], edges: [ClassEdge], interner
     while i < n;
     (p1, root) = uf_find(p, i);
     cur_b = bs[root] else #outOfBounds -> empty_b;
+    // Clear `bs[root]` before pushing so `cur_b` drops to `RC=1` for O(1) in-place push.
+    cleared = set_fam_bucket(bs, root, empty_b);
     nv = nodes[i] else #outOfBounds -> ValId(raw: 0);
-    bs' = bs.set(root, cur_b.push(FamilyEntry(key: nv, val: unit_v))) else #outOfBounds -> bs;
+    bs' = set_fam_bucket(cleared, root, cur_b.push(FamilyEntry(key: nv, val: unit_v)));
     p' = p1;
   }.bs;
   built = loop i {
@@ -84,12 +93,13 @@ build_min_key_classes(va: ValArena, nodes: [ValId], edges: [ClassEdge], interner
     while i < n;
     b = filled[i] else #outOfBounds -> empty_b;
     if b.len > 0 {
-      (va_next, set_v) = val_family_new(cur_va, b);
+      // When `!interner.has`, `nodes` is already strictly ascending under `val_cmp`, so `b` is canonical.
+      (va_next, set_v) = if interner.has then val_family_new(cur_va, b) else val_family_raw(cur_va, b);
       cur_va' = va_next;
       out' = out.push(FamilyEntry(key: nodes[i] else #outOfBounds -> ValId(raw: 0), val: set_v));
     };
   };
-  val_family_new(built.cur_va, built.out)
+  if interner.has then val_family_new(built.cur_va, built.out) else val_family_raw(built.cur_va, built.out)
 }
 
 /// Extracts a 2-element pair from a `Tuple` or `PVec`.

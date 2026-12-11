@@ -332,7 +332,7 @@ local ctx_collect_node(
 /// - [lv]: Precomputed [ModuleLiveness].
 ///
 /// ## Returns
-/// Converged `must_own` [BitSet] or `#err(ZirError)`.
+/// Converged `must_own` `BitSet` or `#err(ZirError)`.
 borrow_solve_must_own(m: ZirModule, lv: ModuleLiveness) -> BitSet | #err(ZirError) {
   match ctx_collect_all(m, lv) { #err(e) -> #err(e), ctx -> ctx_propagate(m, ctx) }
 }

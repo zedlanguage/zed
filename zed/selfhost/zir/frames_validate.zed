@@ -437,7 +437,7 @@ validate_frame_window_plan(plan: FrameWindowPlan, interner: StringInterner) -> #
   validate_frame_window_plan_with_sym(plan, sym_opt)
 }
 
-/// Fail-closed structural validator invoked by `ddg_validate` without requiring an [StringInterner].
+/// Fail-closed structural validator invoked by `ddg_validate` without requiring an `StringInterner`.
 ///
 /// Mirrors `crates/zed-zir/src/frames_validate.rs::validate_frame_window_plan_structural`.
 ///

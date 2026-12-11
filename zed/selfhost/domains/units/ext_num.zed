@@ -158,7 +158,7 @@ div_euclid(a: int, b: int) -> int | #divByZero = if b == 0 { #divByZero } else i
 /// ## Fails
 /// - [#divByZero]: When [b] is zero.
 rem_euclid(a: int, b: int) -> int | #divByZero = if b == 0 { #divByZero } else {
-  q = div_euclid(a, b) else _ -> 0;
+  q = div_euclid(a, b) else #divByZero -> 0;
   a - q * b
 };
 
@@ -183,7 +183,7 @@ gcd(a: int, b: int) -> int = loop {
   initial .cur = abs(a);
   initial rem = abs(b);
   while rem != 0;
-  next_rem = cur mod rem else _ -> 0;
+  next_rem = cur mod rem else #divByZero -> 0;
   cur' = rem;
   rem' = next_rem;
 }.cur;
@@ -205,7 +205,7 @@ egcd(a: int, b: int) -> Egcd {
     initial .old_t = 0;
     initial t = 1;
     while r != 0;
-    q = floor_div(old_r, r) else _ -> 0;
+    q = floor_div(old_r, r) else #divByZero -> 0;
     old_r' = r;
     r' = old_r - q * r;
     old_s' = s;
@@ -288,7 +288,7 @@ lcm_checked(a: int, b: int, max_bits: int) -> int | #overflow = if a == 0 || b =
   > max_bits
   || int_bit_len(b) > max_bits { #overflow } else {
   g = gcd(a, b);
-  a_div_g = floor_div(abs(a), g) else _ -> 0;
+  a_div_g = floor_div(abs(a), g) else #divByZero -> 0;
   min_bits = int_bit_len(a_div_g) + int_bit_len(b) - 1;
   if min_bits > max_bits { #overflow } else {
     res = abs(a_div_g * b);
@@ -391,15 +391,15 @@ iroot(n: int, k: int) -> int | #invalidRoot = if k <= 0 { #invalidRoot } else if
   bits = int_bit_len(mag);
   root_mag = if k >= bits { 1 } else {
     // Integer Newton iteration strictly decreasing from above the true root.
-    init_shift = ceil_div(bits, k) else _ -> 1;
+    init_shift = ceil_div(bits, k) else #divByZero -> 1;
     x0 = safe_shl(1, init_shift);
     loop {
       initial .x = x0;
       initial done = false;
       while !done;
       pk = int_pow_unbounded(x, k - 1);
-      q = floor_div(mag, pk) else _ -> 0;
-      nx = floor_div((k - 1) * x + q, k) else _ -> 0;
+      q = floor_div(mag, pk) else #divByZero -> 0;
+      nx = floor_div((k - 1) * x + q, k) else #divByZero -> 0;
       if nx >= x {
         done' = true;
       } else {
@@ -430,7 +430,7 @@ int_to_dec(n: int) -> Utf8String = if n == 0 { "0" } else {
     initial idx = rev.len() - 1;
     initial .out = "";
     while idx >= 0;
-    d = rev[idx] else _ -> 0;
+    d = rev[idx] else #outOfBounds -> 0;
     ch = if d >= 0 && d <= 9 then from_codepoint(48 + d) else "0";
     out' = out ++ ch;
     idx' = idx - 1;

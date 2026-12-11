@@ -288,7 +288,7 @@ local lift_region(
 /// - [vm]: local value map.
 /// - [o2l]: global `orig -> lifted` value map.
 /// - [wl]: pending [LiftJob] worklist.
-/// - [span]: node source [Span].
+/// - [span]: node source `Span`.
 ///
 /// ## Returns
 /// 4-tuple `(builder, val_map, orig_to_lifted, worklist)`.

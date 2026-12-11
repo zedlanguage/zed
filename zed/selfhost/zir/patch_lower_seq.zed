@@ -46,7 +46,7 @@ import span.types.{Span};
 /// ## Fields
 /// - [app]: updated [ZirAppender].
 /// - [atoms]: updated [LowerAtoms].
-/// - [interner]: updated [StringInterner].
+/// - [interner]: updated `StringInterner`.
 /// - [entries]: updated entry array `ValueId`.
 /// - [deleted_ranks]: updated out-of-band `Map(Int, Bool)` `ValueId`.
 /// - [appends]: updated appended-entries array `ValueId`.
@@ -64,7 +64,7 @@ local struct SeqPatchGroupOut {
 /// ## Fields
 /// - [app]: updated [ZirAppender].
 /// - [atoms]: updated [LowerAtoms].
-/// - [interner]: updated [StringInterner].
+/// - [interner]: updated `StringInterner`.
 /// - [region]: constructed `GammaBranch` `RegionId`.
 local struct SeqBranchOut { app: ZirAppender, atoms: LowerAtoms, interner: StringInterner, region: int }
 
@@ -121,7 +121,7 @@ local seq_patch_group_scan(edits: [PatchEditSpec], start: int, key: int) -> (int
 /// - [plan]: validated `Seq` patch [PatchPlan].
 /// - [coll_fact]: sequence array [EdgeFact].
 /// - [atoms]: lowering atom registry.
-/// - [interner]: active string [StringInterner].
+/// - [interner]: active string `StringInterner`.
 ///
 /// ## Returns
 /// 4-tuple `(next_appender, next_atoms, next_interner, patched_seq_val)`.
@@ -227,8 +227,8 @@ lower_seq_patch(
 /// - [val_fact]: element [EdgeFact].
 /// - [idx_fact]: origin-to-rank index map [EdgeFact].
 /// - [atoms]: lowering atom registry.
-/// - [interner]: active string [StringInterner].
-/// - [span]: source [Span].
+/// - [interner]: active string `StringInterner`.
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// [SeqPatchGroupOut] holding updated `(entries, deleted_ranks, appends)` and builder state.
@@ -321,8 +321,8 @@ local emit_seq_patch_group(
 /// - [pair_fact]: entry tuple [EdgeFact].
 /// - [val_fact]: element [EdgeFact].
 /// - [atoms]: lowering atom registry.
-/// - [interner]: active string [StringInterner].
-/// - [span]: source [Span].
+/// - [interner]: active string `StringInterner`.
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// [SeqBranchOut] carrying the absent-branch `RegionId`.
@@ -404,8 +404,8 @@ local emit_seq_patch_absent_branch(
 /// - [pair_fact]: entry tuple [EdgeFact].
 /// - [val_fact]: element [EdgeFact].
 /// - [atoms]: lowering atom registry.
-/// - [interner]: active string [StringInterner].
-/// - [span]: source [Span].
+/// - [interner]: active string `StringInterner`.
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// [SeqBranchOut] carrying the present-branch `RegionId`.
@@ -465,7 +465,7 @@ local emit_seq_patch_present_branch(
 /// - [coll_fact]: sequence array [EdgeFact].
 /// - [out_fact]: driver return [EdgeFact].
 /// - [atoms]: lowering atom registry.
-/// - [interner]: active string [StringInterner].
+/// - [interner]: active string `StringInterner`.
 ///
 /// ## Returns
 /// 4-tuple `(next_appender, next_atoms, next_interner, result_val)`.

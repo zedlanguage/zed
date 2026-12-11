@@ -19,11 +19,25 @@ import zir.ad_jvp.jvp_emit.{jb_emit_const, jb_emit_load_param, jb_expect_1};
 
 import zir.ad_jvp.shared.{is_differentiable_zir_type};
 
-import zir.ad_jvp.state.{JvpState, RegionDualMode, StateRes, jvp_lookup_dual, jvp_record_dual};
+import zir.ad_jvp.state.{
+  JvpState,
+  RegionDualMode,
+  StateRes,
+  jvp_check_mapped_val,
+  jvp_check_mapped_vals,
+  jvp_lookup_dual,
+  jvp_record_dual,
+};
 
 import zir.ad_jvp.struct_ops.{emit_prim_jvp};
 
-import zir.ad_jvp.types.{TangentVal, jvp_config_not_diff_atom, tangent_val_is_unit};
+import zir.ad_jvp.types.{
+  ImpurePortCallErr,
+  MalformedOperandErr,
+  TangentVal,
+  jvp_config_not_diff_atom,
+  tangent_val_is_unit,
+};
 
 import zir.arr.{OptInt};
 
@@ -46,7 +60,7 @@ import span.types.{Span};
 /// - [nid]: source `NodeId`.
 /// - [kind]: source [NodeKind].
 /// - [mode]: enclosing region [RegionDualMode].
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// [StateRes].
@@ -74,7 +88,16 @@ translate_node(
     #elseHandle(ed_body, ed_arms, ed_default) -> #ok(
       translate_else_handle(st, jvp_rid, nid, ed_body, ed_arms, ed_default, inputs, outputs, span),
     ),
-    _ -> #ok(st),
+    #portCall(port, op) -> #err(#impurePortCall(ImpurePortCallErr(node: nid, port:, op:))),
+    (#parBool(_, _, _) | #parFork(_, _, _, _) | #dagSchedule(_, _, _)) -> #err(
+      #malformedOperand(
+        MalformedOperandErr(
+          node: nid,
+          reason: "parallel structured control nodes are not supported in forward-mode JVP",
+        ),
+      ),
+    ),
+    #returnNode -> #ok(st),
   }
 }
 
@@ -88,7 +111,7 @@ translate_node(
 /// - [nid]: source `NodeId`.
 /// - [cid]: source `ConstId`.
 /// - [outputs]: source output `ValueId` list.
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Updated [JvpState].
@@ -122,7 +145,7 @@ local translate_const(
 /// - [index]: zero-based original parameter slot.
 /// - [outputs]: source output `ValueId` list.
 /// - [mode]: enclosing region [RegionDualMode].
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Updated [JvpState].
@@ -143,23 +166,24 @@ local translate_load_param(
       else #outOfBounds -> Region(kind: #function, params: [], nodes: [], results: []);
     r.params
   } else { [] };
-  orig_param = orig_params[index] else #outOfBounds -> 0;
-  dp = jvp_lookup_dual(st, orig_param);
+  orig_param = orig_params[index] else #outOfBounds -> -1;
+  st0 = jvp_check_mapped_val(st with { builder = ex[0] }, orig_param, nid);
+  dp = jvp_lookup_dual(st0, orig_param);
   orig_t = dp[1];
   tan_ty = dp[2];
-  nd = jvp_config_not_diff_atom(st.config);
-  f0 = match zir_edge_fact(st.src, orig_out) { #none -> edge_fact_unknown(), #some(ef) -> ef };
-  fact = f0 with { ty = dualize_primal_zir_type(f0.ty, st.slice_has_kinks, nd) };
+  nd = jvp_config_not_diff_atom(st0.config);
+  f0 = match zir_edge_fact(st0.src, orig_out) { #none -> edge_fact_unknown(), #some(ef) -> ef };
+  fact = f0 with { ty = dualize_primal_zir_type(f0.ty, st0.slice_has_kinks, nd) };
   slots = compute_load_param_slots(index, orig_params.len, mode);
-  p_em = jb_emit_load_param(ex[0], jvp_rid, slots[0], fact, span);
+  p_em = jb_emit_load_param(st0.builder, jvp_rid, slots[0], fact, span);
   if tangent_val_is_unit(orig_t) {
-    jvp_record_dual(st with { builder = p_em[0] }, orig_out, p_em[1], #unit, tan_ty)
+    jvp_record_dual(st0 with { builder = p_em[0] }, orig_out, p_em[1], #unit, tan_ty)
   } else {
     match slots[1] {
-      #none -> jvp_record_dual(st with { builder = p_em[0] }, orig_out, p_em[1], #unit, tan_ty),
+      #none -> jvp_record_dual(st0 with { builder = p_em[0] }, orig_out, p_em[1], #unit, tan_ty),
       #some(t_slot) -> {
         t_em = jb_emit_load_param(p_em[0], jvp_rid, t_slot, edge_fact_typed(tan_ty), span);
-        jvp_record_dual(st with { builder = t_em[0] }, orig_out, p_em[1], #val(t_em[1]), tan_ty)
+        jvp_record_dual(st0 with { builder = t_em[0] }, orig_out, p_em[1], #val(t_em[1]), tan_ty)
       },
     }
   }
@@ -203,7 +227,7 @@ local compute_load_param_slots(idx: int, orig_len: int, mode: RegionDualMode) ->
 /// - [op]: primitive [PrimOp].
 /// - [inputs]: source input `ValueId`s.
 /// - [outputs]: source output `ValueId`s.
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// [StateRes].
@@ -222,6 +246,9 @@ local translate_prim(
   out_fact = match zir_edge_fact(st1.src, orig_out) { #none -> edge_fact_unknown(), #some(ef) -> ef };
   match emit_prim_jvp(st1, jvp_rid, nid, op, inputs, out_fact, span) {
     #err(e) -> #err(e),
-    #ok(dual) -> #ok(jvp_record_dual(dual.st, orig_out, dual.primal, dual.tan, dual.tan_ty)),
+    #ok(dual) -> {
+      st2 = jvp_check_mapped_vals(dual.st, inputs, nid);
+      #ok(jvp_record_dual(st2, orig_out, dual.primal, dual.tan, dual.tan_ty))
+    },
   }
 }

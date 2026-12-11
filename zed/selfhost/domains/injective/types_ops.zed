@@ -180,30 +180,31 @@ local witness_node_is_affine(w: InjectivityWitness) -> bool = match w.detail {
 ///
 /// ## Returns
 /// `true` iff every node in [witness] is purely affine.
-witness_is_affine(witness: InjectivityWitness) -> bool = loop {
-  initial stack: [InjectivityWitness] = [witness];
-  initial .ok = true;
-  while stack.len() > 0 && ok;
-  top_idx = stack.len() - 1;
-  cur = stack[top_idx] else #outOfBounds -> witness;
-  rest = stack.slice(0, top_idx);
-  if !witness_node_is_affine(cur) {
-    ok' = false;
-    stack' = rest;
-  } else {
-    // Expand child witnesses strictly for component products, matching Rust.
-    next_stack = match cur.detail {
-      #dComponentProduct(_) -> loop i {
-        initial .st = rest;
-        while i < cur.sub_witnesses.len();
-        sub = cur.sub_witnesses[i] else #outOfBounds -> witness;
-        st' = st.push(sub);
-      }.st,
-      _ -> rest,
+witness_is_affine(witness: InjectivityWitness) -> bool {
+  empty_w: [InjectivityWitness] = [];
+  loop {
+    initial stack: [InjectivityWitness] = [witness];
+    initial .ok = true;
+    while stack.len() > 0 && ok;
+    (rest, cur) = stack.pop() else #empty -> (empty_w, witness);
+    if !witness_node_is_affine(cur) {
+      ok' = false;
+      stack' = rest;
+    } else {
+      // Expand child witnesses strictly for component products, matching Rust.
+      next_stack = match cur.detail {
+        #dComponentProduct(_) -> loop i {
+          initial .st = rest;
+          while i < cur.sub_witnesses.len();
+          sub = cur.sub_witnesses[i] else #outOfBounds -> witness;
+          st' = st.push(sub);
+        }.st,
+        _ -> rest,
+      };
+      stack' = next_stack;
     };
-    stack' = next_stack;
-  };
-}.ok;
+  }.ok
+}
 
 /// Iterative exact structural equality for two `WitnessVal` values (zero native recursion).
 ///

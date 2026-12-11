@@ -16,7 +16,7 @@ import zir.ad_splice_kind.{
   splice_u32_idx,
 };
 
-import zir.arr.{contains_int, get_int};
+import zir.arr.{get_int};
 
 import zir.error.{ZirError};
 
@@ -111,7 +111,12 @@ local copy_live_subgraph_into(
               if dfid >= 0 && dfid < d.funcs.len {
                 match d.funcs[dfid] {
                   #outOfBounds -> d,
-                  old_f -> d with { funcs = set_func(d.funcs, dfid, old_f with { body = dbody }) },
+                  old_f -> {
+                    // Detach `funcs` before `set_func` so Perceus updates `d.funcs` in place (`RC=1`).
+                    fs0 = d.funcs;
+                    d0 = d with { funcs = [] };
+                    d0 with { funcs = set_func(fs0, dfid, old_f with { body = dbody }) }
+                  },
                 }
               } else { d }
             },
@@ -124,6 +129,12 @@ local copy_live_subgraph_into(
 }
 
 /// Compacts orphaned regions, nodes, and values after batch splicing while preserving all `FuncId`s.
+///
+/// ## Params
+/// - [dst]: Destination module carrying spliced function bodies.
+///
+/// ## Returns
+/// Compacted `ZirModule`, or `#err(ZirError)` on structural error.
 compact_module_funcs(dst: ZirModule) -> ZirModule | #err(ZirError) {
   all_roots = loop i {
     initial .out: [FuncId] = [];
@@ -136,7 +147,15 @@ compact_module_funcs(dst: ZirModule) -> ZirModule | #err(ZirError) {
   }
 }
 
-/// Extracts `root` (and referenced `extra_roots`) into a minimal `ZirModule` in `O(|subgraph|)`.
+/// Extracts [root] (and referenced [extra_roots]) into a minimal `ZirModule` in `O(|subgraph|)`.
+///
+/// ## Params
+/// - [src]: Source module.
+/// - [root]: Entry function `FuncId` to extract.
+/// - [extra_roots]: Companion helper `FuncId`s to pull in when transitively referenced.
+///
+/// ## Returns
+/// Pair `(extracted_module, remapped_root_fid)`, or `#err(ZirError)`.
 extract_func_subgraph(src: ZirModule, root: FuncId, extra_roots: [FuncId]) -> (ZirModule, FuncId)
   | #err(ZirError) = match splice_check_func_in_bounds(src, root) {
   #err(e) -> #err(e),
@@ -145,12 +164,19 @@ extract_func_subgraph(src: ZirModule, root: FuncId, extra_roots: [FuncId]) -> (Z
     match collect_src_subgraph(src, [root], empty_ext) {
       #err(e) -> #err(e),
       #ok((lf0, lr0)) -> {
-        hit_extra = extra_roots.len > 0
-          && loop i {
+        // Index `extra_roots` in a map so checking membership across `lf0` runs in `O((|lf0| + M) log M)`.
+        hit_extra = if extra_roots.len == 0 { false } else {
+          extra_set = loop i {
+            initial .m: Map(int, bool) = Map();
+            while i < extra_roots.len;
+            m' = m.set(get_int(extra_roots, i, -1), true);
+          }.m;
+          loop i {
             initial .found = false;
             while i < lf0.len && !found;
-            found' = contains_int(extra_roots, get_int(lf0, i, -1));
-          }.found;
+            found' = extra_set.contains(get_int(lf0, i, -1));
+          }.found
+        };
         sub_res = if hit_extra {
           seeds = [root].concat(extra_roots);
           collect_src_subgraph(src, seeds, empty_ext)
@@ -173,7 +199,18 @@ extract_func_subgraph(src: ZirModule, root: FuncId, extra_roots: [FuncId]) -> (Z
   },
 };
 
-/// Splices `src_root` into `dst_fid` without compacting, reusing a caller-owned helper-symbol cursor.
+/// Splices [src_root] into [dst_fid] without compacting, reusing a caller-owned helper-symbol cursor.
+///
+/// ## Params
+/// - [dst]: Destination module.
+/// - [dst_fid]: Existing destination `FuncId` whose body is replaced.
+/// - [src]: Source module owning [src_root].
+/// - [src_root]: Root `FuncId` to copy from [src].
+/// - [extern_funcs]: `(src_fid, dst_fid)` external callee redirect pairs.
+/// - [next_helper_sym]: Monotonic synthetic symbol cursor preventing helper collisions.
+///
+/// ## Returns
+/// Pair `(updated_dst, next_helper_sym)`, or `#err(ZirError)`.
 splice_func_no_compact_seeded(
   dst: ZirModule,
   dst_fid: FuncId,
@@ -205,7 +242,17 @@ splice_func_no_compact_seeded(
   },
 };
 
-/// Splices `src_root` into `dst_fid` without compacting in `O(|subgraph|)`.
+/// Splices [src_root] into [dst_fid] without compacting in `O(|subgraph|)`.
+///
+/// ## Params
+/// - [dst]: Destination module.
+/// - [dst_fid]: Target `FuncId` in [dst].
+/// - [src]: Source module.
+/// - [src_root]: Root `FuncId` in [src].
+/// - [extern_funcs]: External callee redirect pairs `(src_fid, dst_fid)`.
+///
+/// ## Returns
+/// Updated `ZirModule`, or `#err(ZirError)`.
 splice_func_no_compact(
   dst: ZirModule,
   dst_fid: FuncId,
@@ -220,7 +267,17 @@ splice_func_no_compact(
   }
 }
 
-/// Splices `src_root` into `dst_fid` with external redirects, then compacts `dst`.
+/// Splices [src_root] into [dst_fid] with external redirects, then compacts [dst].
+///
+/// ## Params
+/// - [dst]: Destination module.
+/// - [dst_fid]: Target `FuncId` in [dst].
+/// - [src]: Source module.
+/// - [src_root]: Root `FuncId` in [src].
+/// - [extern_funcs]: External callee redirect pairs `(src_fid, dst_fid)`.
+///
+/// ## Returns
+/// Compacted `ZirModule`, or `#err(ZirError)`.
 splice_func_from_module_with_externs(
   dst: ZirModule,
   dst_fid: FuncId,
@@ -232,6 +289,15 @@ splice_func_from_module_with_externs(
   dst1 -> compact_module_funcs(dst1),
 };
 
-/// Splices `src_root` and its transitive helpers into `dst_fid`, then compacts `dst`.
+/// Splices [src_root] and its transitive helpers into [dst_fid], then compacts [dst].
+///
+/// ## Params
+/// - [dst]: Destination module.
+/// - [dst_fid]: Target `FuncId` in [dst].
+/// - [src]: Source module.
+/// - [src_root]: Root `FuncId` in [src].
+///
+/// ## Returns
+/// Compacted `ZirModule`, or `#err(ZirError)`.
 splice_func_from_module(dst: ZirModule, dst_fid: FuncId, src: ZirModule, src_root: FuncId) -> ZirModule
   | #err(ZirError) = splice_func_from_module_with_externs(dst, dst_fid, src, src_root, []);

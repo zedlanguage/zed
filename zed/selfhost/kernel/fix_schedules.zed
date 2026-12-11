@@ -165,7 +165,7 @@ local swap_remove_val(xs: [ValId], idx: int) -> ([ValId], ValId) {
   empty_v: [ValId] = [];
   chosen = xs[idx] else #outOfBounds -> ValId(raw: 0);
   (rest, last) = xs.pop() else #empty -> (empty_v, chosen);
-  if idx < rest.len then (rest.set(idx, last) else #outOfBounds -> rest, chosen) else (rest, chosen)
+  if idx >= 0 && idx < rest.len then (rest.set(idx, last) else #outOfBounds -> [], chosen) else (rest, chosen)
 }
 
 /// Loop state for [run_definedness_chaotic].

@@ -19,20 +19,20 @@ struct DecodedChar { cp: int, width: int }
 /// ## Returns
 /// [DecodedChar] with exact Unicode scalar code point and UTF-8 byte width.
 utf8_decode_at(text: Utf8String, pos: int) -> DecodedChar {
-  b0 = text.byte_at(pos) else _ -> 0;
+  b0 = text.byte_at(pos) else #outOfBounds -> 0;
   if b0 < 128 { DecodedChar(cp: b0, width: 1) } else if b0 < 224 {
-    b1 = text.byte_at(pos + 1) else _ -> 128;
+    b1 = text.byte_at(pos + 1) else #outOfBounds -> 128;
     cp = bitOr(shl(bitAnd(b0, 31), 6), bitAnd(b1, 63));
     DecodedChar(cp:, width: 2)
   } else if b0 < 240 {
-    b1 = text.byte_at(pos + 1) else _ -> 128;
-    b2 = text.byte_at(pos + 2) else _ -> 128;
+    b1 = text.byte_at(pos + 1) else #outOfBounds -> 128;
+    b2 = text.byte_at(pos + 2) else #outOfBounds -> 128;
     cp = bitOr(shl(bitAnd(b0, 15), 12), bitOr(shl(bitAnd(b1, 63), 6), bitAnd(b2, 63)));
     DecodedChar(cp:, width: 3)
   } else {
-    b1 = text.byte_at(pos + 1) else _ -> 128;
-    b2 = text.byte_at(pos + 2) else _ -> 128;
-    b3 = text.byte_at(pos + 3) else _ -> 128;
+    b1 = text.byte_at(pos + 1) else #outOfBounds -> 128;
+    b2 = text.byte_at(pos + 2) else #outOfBounds -> 128;
+    b3 = text.byte_at(pos + 3) else #outOfBounds -> 128;
     cp = bitOr(
       shl(bitAnd(b0, 7), 18),
       bitOr(shl(bitAnd(b1, 63), 12), bitOr(shl(bitAnd(b2, 63), 6), bitAnd(b3, 63))),
@@ -52,7 +52,7 @@ utf8_decode_at(text: Utf8String, pos: int) -> DecodedChar {
 /// Substring covering `[start_byte, end_byte)`, or `""` when empty/out-of-range.
 str_slice_bytes(text: Utf8String, start_byte: int, end_byte: int) -> Utf8String {
   if start_byte >= end_byte || start_byte < 0 || end_byte > text.byte_len { "" } else {
-    str_from_bytes(text.bytes().slice(start_byte, end_byte)) else _ -> ""
+    str_from_bytes(text.bytes().slice(start_byte, end_byte)) else #badEncoding -> ""
   }
 }
 
@@ -86,7 +86,7 @@ diag_int_dec(n: int) -> Utf8String {
     loop i {
       initial .out = "";
       while i < rev.len;
-      d = rev[rev.len - 1 - i] else _ -> 0;
+      d = rev[rev.len - 1 - i] else #outOfBounds -> 0;
       out' = out ++ from_codepoint(48 + bitAnd(d, 15));
     }.out
   }
@@ -135,7 +135,7 @@ int_to_hex_upper(n: int) -> Utf8String {
     loop i {
       initial .out = "";
       while i < rev.len;
-      d = rev[rev.len - 1 - i] else _ -> 0;
+      d = rev[rev.len - 1 - i] else #outOfBounds -> 0;
       out' = out ++ hex_nibble_upper(d);
     }.out
   }
@@ -196,8 +196,8 @@ str_cmp_bytes(a: Utf8String, b: Utf8String) -> int {
   res = loop i {
     initial .ord = 0;
     while i < n && ord == 0;
-    ba = a.byte_at(i) else _ -> 0;
-    bb = b.byte_at(i) else _ -> 0;
+    ba = a.byte_at(i) else #outOfBounds -> 0;
+    bb = b.byte_at(i) else #outOfBounds -> 0;
     if ba < bb {
       ord' = -1;
     } else if ba > bb {
@@ -266,7 +266,7 @@ str_trim(s: Utf8String) -> Utf8String {
     while pos > start && !done;
     prev = loop {
       initial .p = pos - 1;
-      while p > start && bitAnd(s.byte_at(p) else _ -> 0, 192) == 128;
+      while p > start && bitAnd(s.byte_at(p) else #outOfBounds -> 0, 192) == 128;
       p' = p - 1;
     }.p;
     dc = utf8_decode_at(s, prev);

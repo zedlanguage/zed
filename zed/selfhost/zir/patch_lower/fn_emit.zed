@@ -157,7 +157,7 @@ fe_set_results(em: FnEmitter, region: RegionId, results: [ValueId]) -> FnEmitter
 /// - [r]: enclosing region.
 /// - [val]: constant literal.
 /// - [fact]: output [EdgeFact].
-/// - [sp]: source [Span].
+/// - [sp]: source `Span`.
 ///
 /// ## Returns
 /// `(emitter, out_value)`; the value is 0 on error.
@@ -175,7 +175,7 @@ fe_emit_const(em: FnEmitter, r: RegionId, val: ConstVal, fact: EdgeFact, sp: Spa
 /// - [em]: active emitter.
 /// - [r]: enclosing region.
 /// - [n]: integer literal.
-/// - [sp]: source [Span].
+/// - [sp]: source `Span`.
 ///
 /// ## Returns
 /// `(emitter, out_value)`.
@@ -195,7 +195,7 @@ fe_emit_int(em: FnEmitter, r: RegionId, n: int, sp: Span) -> (FnEmitter, ValueId
 /// - [op]: primitive operation.
 /// - [ins]: input values.
 /// - [fact]: output [EdgeFact].
-/// - [sp]: source [Span].
+/// - [sp]: source `Span`.
 ///
 /// ## Returns
 /// `(emitter, out_value)`; the value is 0 on error.
@@ -220,7 +220,7 @@ fe_emit_prim(em: FnEmitter, r: RegionId, op: PrimOp, ins: [ValueId], fact: EdgeF
 /// - [fwd]: values forwarded into every branch.
 /// - [brs]: branch regions.
 /// - [outs]: output [EdgeFact] list.
-/// - [sp]: source [Span].
+/// - [sp]: source `Span`.
 ///
 /// ## Returns
 /// `(emitter, out_values)`; the list is empty on error.
@@ -249,7 +249,7 @@ fe_emit_gamma(
 /// - [kind]: node kind.
 /// - [ins]: input values.
 /// - [outs]: output [EdgeFact] list; its length is the output count.
-/// - [sp]: source [Span].
+/// - [sp]: source `Span`.
 ///
 /// ## Returns
 /// `(emitter, out_values)`; the list is empty on error.
@@ -272,7 +272,7 @@ fe_emit_node(em: FnEmitter, r: RegionId, kind: NodeKind, ins: [ValueId], outs: [
 /// - [name]: interned function name.
 /// - [body]: function body region.
 /// - [exported]: export flag.
-/// - [sp]: source [Span].
+/// - [sp]: source `Span`.
 ///
 /// ## Returns
 /// `(emitter, func_id)`; the id is 0 on error.

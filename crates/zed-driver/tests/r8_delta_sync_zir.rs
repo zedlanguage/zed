@@ -705,8 +705,16 @@ main() -> (Utf8String, int, Utf8String, int, bool) {{
       #ok -> match alpha_hash_module(sm, it_d) {{ #err(_) -> ("H_ERR", -3), d -> (d.to_hex, sm.funcs.len) }},
     }},
   }};
+  // Verify `extra_roots` hit and miss both match Rust.
+  extra_ok = match extract_func_subgraph(src, 1, [0]) {{
+    #err(_) -> false,
+    (em, _) -> em.funcs.len == 2,
+  }} && match extract_func_subgraph(src, 0, [1]) {{
+    #err(_) -> false,
+    (em, _) -> em.funcs.len == 1,
+  }};
   // Negative control: out-of-bounds root fails closed.
-  neg_ok = match extract_func_subgraph(src, 99, []) {{ #err(#funcOutOfBounds(99, 2)) -> true, _ -> false }};
+  neg_ok = extra_ok && match extract_func_subgraph(src, 99, []) {{ #err(#funcOutOfBounds(99, 2)) -> true, _ -> false }};
   (ext_hex, ext_root, sp_hex, sp_fcnt, neg_ok)
 }}
 "#

@@ -193,7 +193,7 @@ vjp_primal_zir_type(ty: ZirType, may_kink: bool, nd: #none | #some(SymId)) -> Zi
 /// - [branches]: `region_pool` span of branch regions.
 /// - [inputs]: original `[sel, fwd...]` `ValueId`s.
 /// - [outputs]: original output `ValueId`s.
-/// - [span]: node source [Span].
+/// - [span]: node source `Span`.
 ///
 /// ## Returns
 /// Updated `(VjpState, FwdRegionState)`.
@@ -276,7 +276,7 @@ fwd_gamma(
 /// - [default_arm]: optional fallback handler `RegionId`.
 /// - [inputs]: original forwarded input `ValueId`s.
 /// - [outputs]: original output `ValueId`s.
-/// - [span]: node source [Span].
+/// - [span]: node source `Span`.
 ///
 /// ## Returns
 /// Updated `(VjpState, FwdRegionState)`.

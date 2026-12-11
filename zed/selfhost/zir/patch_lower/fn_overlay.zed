@@ -51,7 +51,7 @@ import span.types.{Span};
 /// ## Fields
 /// - [em]: updated [FnEmitter].
 /// - [atoms]: updated [LowerAtoms].
-/// - [interner]: updated [StringInterner].
+/// - [interner]: updated `StringInterner`.
 /// - [eager_map]: eager override map `ValueId`.
 /// - [def_idx_map]: deferred group index map `ValueId`.
 /// - [deferred_groups]: dense list of deferred [EditSlice] descriptors.
@@ -113,7 +113,7 @@ overlay_facts_for_plan(plan: PatchPlan, atoms: LowerAtoms) -> OverlayFacts {
 /// - [module]: target [ZirModule] to extend.
 /// - [plan]: validated `FunctionOverride` [PatchPlan].
 /// - [atoms]: interned lowering atom registry.
-/// - [interner]: active string [StringInterner].
+/// - [interner]: active string `StringInterner`.
 ///
 /// ## Returns
 /// `#ok((ZirModule, FuncId, LowerAtoms, StringInterner))` or `#err(ZirError)`.
@@ -181,7 +181,7 @@ local fn_group_bounds(edits: [PatchEditSpec], start: int, key: int) -> (int, int
 /// - [plan]: validated `FunctionOverride` [PatchPlan].
 /// - [facts]: derived [OverlayFacts].
 /// - [atoms]: lowering atom registry.
-/// - [interner]: active string [StringInterner].
+/// - [interner]: active string `StringInterner`.
 ///
 /// ## Returns
 /// [PopulateOut] containing both map handles, deferred slices, and emitter state.
@@ -271,8 +271,8 @@ local populate_override_maps(
 /// - [deferred_groups]: deferred [EditSlice] table.
 /// - [facts]: derived [OverlayFacts].
 /// - [atoms]: lowering atom registry.
-/// - [interner]: active string [StringInterner].
-/// - [sp]: source [Span].
+/// - [interner]: active string `StringInterner`.
+/// - [sp]: source `Span`.
 ///
 /// ## Returns
 /// [OverlayValOut] carrying the new `RegionKind::#lambda` `RegionId`.

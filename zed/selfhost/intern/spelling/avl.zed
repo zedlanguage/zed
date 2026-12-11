@@ -64,7 +64,7 @@ local dummy_node() -> AvlNode = AvlNode(
 /// ## Returns
 /// Updated node array.
 local set_node_at(nodes: [AvlNode], idx: int, node: AvlNode) -> [AvlNode] = if idx >= 0 && idx < nodes.len {
-  nodes.set(idx, node) else _ -> []
+  nodes.set(idx, node) else #outOfBounds -> []
 } else { nodes };
 
 /// Compares two symbols strictly by `(interner_resolve_or_empty(sym), sym.raw)`.
@@ -238,12 +238,12 @@ local rotate_right(nodes: [AvlNode], y: int) -> ([AvlNode], int) {
 /// Pair `(updated_nodes, new_subtree_root)`.
 local rebalance_node(nodes0: [AvlNode], idx: int) -> ([AvlNode], int) {
   nodes = update_meta(nodes0, idx);
-  nd = nodes[idx] else _ -> dummy_node();
+  nd = nodes[idx] else #outOfBounds -> dummy_node();
   // Balance factor: left height minus right height; AVL keeps it within -1..=1.
   bf = node_height(nodes, nd.left) - node_height(nodes, nd.right);
   if bf > 1 {
     left = nd.left;
-    lnd = nodes[left] else _ -> dummy_node();
+    lnd = nodes[left] else #outOfBounds -> dummy_node();
     // Left-right case: rotate the left child first so a single right rotation suffices.
     n1 = if node_height(nodes, lnd.left) < node_height(nodes, lnd.right) {
       (na, nl) = rotate_left(nodes, left);
@@ -253,7 +253,7 @@ local rebalance_node(nodes0: [AvlNode], idx: int) -> ([AvlNode], int) {
     rotate_right(n1, idx)
   } else if bf < -1 {
     right = nd.right;
-    rnd = nodes[right] else _ -> dummy_node();
+    rnd = nodes[right] else #outOfBounds -> dummy_node();
     // Right-left case: rotate the right child first so a single left rotation suffices.
     n1 = if node_height(nodes, rnd.right) < node_height(nodes, rnd.left) {
       (na, nr) = rotate_right(nodes, right);
@@ -283,9 +283,9 @@ local rebalance_path(nodes0: [AvlNode], path_p: [int], path_r: [bool], child0: i
     initial .ns = nodes0;
     initial .ch = child0;
     while i >= 0;
-    par = path_p[i] else _ -> 0;
-    went_right = path_r[i] else _ -> false;
-    pnd = ns[par] else _ -> dummy_node();
+    par = path_p[i] else #outOfBounds -> 0;
+    went_right = path_r[i] else #outOfBounds -> false;
+    pnd = ns[par] else #outOfBounds -> dummy_node();
     // Reattach the possibly new subtree root on the side the descent took.
     upd = if went_right { pnd with { right = ch } } else { pnd with { left = ch } };
     ns1 = set_node_at(ns, par, upd);
@@ -319,7 +319,7 @@ avl_insert(arena: AvlArena, it: StringInterner, root: int, sym: SymId) -> (AvlAr
     initial .pr: [bool] = [];
     initial .dup = false;
     while cur != none && !dup;
-    nd = arena.nodes[cur] else _ -> dummy_node();
+    nd = arena.nodes[cur] else #outOfBounds -> dummy_node();
     ord = avl_cmp_sym(it, sym, nd.sym);
     if ord == 0 {
       dup' = true;
@@ -370,7 +370,7 @@ avl_remove(arena: AvlArena, it: StringInterner, root: int, sym: SymId) -> (AvlAr
     initial .pr: [bool] = [];
     initial found = false;
     while cur != none && !found;
-    nd = arena.nodes[cur] else _ -> dummy_node();
+    nd = arena.nodes[cur] else #outOfBounds -> dummy_node();
     ord = avl_cmp_sym(it, sym, nd.sym);
     if ord == 0 {
       found' = true;
@@ -388,7 +388,7 @@ avl_remove(arena: AvlArena, it: StringInterner, root: int, sym: SymId) -> (AvlAr
   if find.cur == none { (arena, root, false) } else {
     // Phase 2: unlink the target; the splice depends on how many children it has.
     target = find.cur;
-    tnd = arena.nodes[target] else _ -> dummy_node();
+    tnd = arena.nodes[target] else #outOfBounds -> dummy_node();
     if tnd.left == none || tnd.right == none {
       // 0- or 1-child deletion: splice single child and free target slot.
       child = if tnd.left != none then tnd.left else tnd.right;
@@ -401,12 +401,12 @@ avl_remove(arena: AvlArena, it: StringInterner, root: int, sym: SymId) -> (AvlAr
         initial .succ = tnd.right;
         initial .pp = find.pp.push(target);
         initial .pr = find.pr.push(true);
-        while (arena.nodes[succ] else _ -> dummy_node()).left != none;
+        while (arena.nodes[succ] else #outOfBounds -> dummy_node()).left != none;
         pp' = pp.push(succ);
         pr' = pr.push(false);
-        succ' = (arena.nodes[succ] else _ -> dummy_node()).left;
+        succ' = (arena.nodes[succ] else #outOfBounds -> dummy_node()).left;
       };
-      snd = arena.nodes[sw.succ] else _ -> dummy_node();
+      snd = arena.nodes[sw.succ] else #outOfBounds -> dummy_node();
       // Copy the successor's symbol into the target slot, then free the successor's slot instead.
       ns_swapped = set_node_at(arena.nodes, target, tnd with { sym = snd.sym });
       a0 = arena with { nodes = ns_swapped };

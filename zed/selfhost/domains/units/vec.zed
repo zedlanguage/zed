@@ -71,8 +71,8 @@ local merge_raw_entries(left: [UnitVecEntry], right: [UnitVecEntry]) -> [UnitVec
     initial .j = 0;
     initial .out: [UnitVecEntry] = [];
     while i < nl && j < nr;
-    le = left[i] else _ -> UnitVecEntry(axis: 0, exp: rat_zero());
-    re = right[j] else _ -> UnitVecEntry(axis: 0, exp: rat_zero());
+    le = left[i] else #outOfBounds -> UnitVecEntry(axis: 0, exp: rat_zero());
+    re = right[j] else #outOfBounds -> UnitVecEntry(axis: 0, exp: rat_zero());
     if le.axis <= re.axis {
       out' = out.push(le);
       i' = i + 1;
@@ -86,7 +86,7 @@ local merge_raw_entries(left: [UnitVecEntry], right: [UnitVecEntry]) -> [UnitVec
     initial k = st.i;
     initial .out = st.out;
     while k < nl;
-    out' = out.push(left[k] else _ -> UnitVecEntry(axis: 0, exp: rat_zero()));
+    out' = out.push(left[k] else #outOfBounds -> UnitVecEntry(axis: 0, exp: rat_zero()));
     k' = k + 1;
   }.out;
   // Drain remaining right entries.
@@ -94,7 +94,7 @@ local merge_raw_entries(left: [UnitVecEntry], right: [UnitVecEntry]) -> [UnitVec
     initial k = st.j;
     initial .out = tail_l;
     while k < nr;
-    out' = out.push(right[k] else _ -> UnitVecEntry(axis: 0, exp: rat_zero()));
+    out' = out.push(right[k] else #outOfBounds -> UnitVecEntry(axis: 0, exp: rat_zero()));
     k' = k + 1;
   }.out
 }
@@ -128,20 +128,23 @@ uvec_from_entries(raw: [UnitVecEntry]) -> UnitVec {
   sorted = sort_raw_entries(raw);
   n = sorted.len();
   // Collapse consecutive duplicate axes and drop cancelled zeros in a single linear pass.
+  empty_u: [UnitVecEntry] = [];
+  du = UnitVecEntry(axis: -1, exp: rat_zero());
   entries = loop i {
     initial .acc: [UnitVecEntry] = [];
     while i < n;
-    cur = sorted[i] else _ -> UnitVecEntry(axis: 0, exp: rat_zero());
+    cur = sorted[i] else #outOfBounds -> UnitVecEntry(axis: 0, exp: rat_zero());
     if !rat_is_zero(cur.exp) {
       alen = acc.len();
       if alen > 0 {
-        last = acc[alen - 1] else _ -> UnitVecEntry(axis: -1, exp: rat_zero());
+        last = acc[alen - 1] else #outOfBounds -> du;
         if last.axis == cur.axis {
           summed = rat_add(last.exp, cur.exp);
           if rat_is_zero(summed) {
-            acc' = acc.slice(0, alen - 1);
+            (rest, _) = acc.pop() else #empty -> (empty_u, du);
+            acc' = rest;
           } else {
-            acc' = acc.set(alen - 1, UnitVecEntry(axis: cur.axis, exp: summed)) else _ -> [];
+            acc' = acc.set(alen - 1, UnitVecEntry(axis: cur.axis, exp: summed)) else #outOfBounds -> [];
           };
         } else {
           acc' = acc.push(cur);
@@ -188,7 +191,7 @@ uvec_exponent(v: UnitVec, axis: int) -> Rat {
     initial .val = rat_zero();
     while lo < hi && !found;
     mid = (lo + hi) div 2;
-    e = v.entries[mid] else _ -> UnitVecEntry(axis: -1, exp: rat_zero());
+    e = v.entries[mid] else #outOfBounds -> UnitVecEntry(axis: -1, exp: rat_zero());
     if e.axis == axis {
       found' = true;
       val' = e.exp;
@@ -209,7 +212,7 @@ uvec_exponent(v: UnitVec, axis: int) -> Rat {
 /// ## Returns
 /// Single [UnitVecEntry] or [#none].
 uvec_as_single_axis(v: UnitVec) -> UnitVecEntry | #none = if v.entries.len() == 1 then (v.entries[0]
-  else _ -> #none) else #none;
+  else #outOfBounds -> #none) else #none;
 
 /// Exact structural equality over canonical [UnitVec] values.
 ///
@@ -224,8 +227,8 @@ uvec_eq(a: UnitVec, b: UnitVec) -> bool = if a.entries.len() != b.entries.len() 
   loop i {
     initial .same = true;
     while i < n && same;
-    ea = a.entries[i] else _ -> UnitVecEntry(axis: -1, exp: rat_zero());
-    eb = b.entries[i] else _ -> UnitVecEntry(axis: -2, exp: rat_zero());
+    ea = a.entries[i] else #outOfBounds -> UnitVecEntry(axis: -1, exp: rat_zero());
+    eb = b.entries[i] else #outOfBounds -> UnitVecEntry(axis: -2, exp: rat_zero());
     if ea.axis != eb.axis || !rat_eq(ea.exp, eb.exp) {
       same' = false;
     };
@@ -247,8 +250,8 @@ uvec_cmp(a: UnitVec, b: UnitVec) -> Ordering {
   st = loop i {
     initial .ord: Ordering = #eq;
     while i < limit && ord == #eq;
-    ea = a.entries[i] else _ -> UnitVecEntry(axis: 0, exp: rat_zero());
-    eb = b.entries[i] else _ -> UnitVecEntry(axis: 0, exp: rat_zero());
+    ea = a.entries[i] else #outOfBounds -> UnitVecEntry(axis: 0, exp: rat_zero());
+    eb = b.entries[i] else #outOfBounds -> UnitVecEntry(axis: 0, exp: rat_zero());
     step = ord_then(int_cmp(ea.axis, eb.axis), rat_cmp(ea.exp, eb.exp));
     if step != #eq {
       ord' = step;
@@ -275,8 +278,8 @@ local combine_linear(lhs: UnitVec, rhs: UnitVec, rhs_scale: Rat) -> UnitVec {
     initial .j = 0;
     initial .out: [UnitVecEntry] = [];
     while i < nl && j < nr;
-    le = lhs.entries[i] else _ -> UnitVecEntry(axis: 0, exp: rat_zero());
-    re = rhs.entries[j] else _ -> UnitVecEntry(axis: 0, exp: rat_zero());
+    le = lhs.entries[i] else #outOfBounds -> UnitVecEntry(axis: 0, exp: rat_zero());
+    re = rhs.entries[j] else #outOfBounds -> UnitVecEntry(axis: 0, exp: rat_zero());
     if le.axis < re.axis {
       out' = out.push(le);
       i' = i + 1;
@@ -297,7 +300,7 @@ local combine_linear(lhs: UnitVec, rhs: UnitVec, rhs_scale: Rat) -> UnitVec {
     initial k = st.i;
     initial .out = st.out;
     while k < nl;
-    out' = out.push(lhs.entries[k] else _ -> UnitVecEntry(axis: 0, exp: rat_zero()));
+    out' = out.push(lhs.entries[k] else #outOfBounds -> UnitVecEntry(axis: 0, exp: rat_zero()));
     k' = k + 1;
   }.out;
   // Append any unconsumed right entries scaled by `rhs_scale`.
@@ -305,7 +308,7 @@ local combine_linear(lhs: UnitVec, rhs: UnitVec, rhs_scale: Rat) -> UnitVec {
     initial k = st.j;
     initial .out = tail_l;
     while k < nr;
-    re = rhs.entries[k] else _ -> UnitVecEntry(axis: 0, exp: rat_zero());
+    re = rhs.entries[k] else #outOfBounds -> UnitVecEntry(axis: 0, exp: rat_zero());
     out' = out.push(UnitVecEntry(axis: re.axis, exp: rat_mul(re.exp, rhs_scale)));
     k' = k + 1;
   }.out;
@@ -327,7 +330,7 @@ uvec_pow(v: UnitVec, exp: Rat) -> UnitVec = if rat_is_zero(exp) || uvec_is_one(v
   entries = loop i {
     initial .acc: [UnitVecEntry] = [];
     while i < n;
-    e = v.entries[i] else _ -> UnitVecEntry(axis: 0, exp: rat_zero());
+    e = v.entries[i] else #outOfBounds -> UnitVecEntry(axis: 0, exp: rat_zero());
     acc' = acc.push(UnitVecEntry(axis: e.axis, exp: rat_mul(e.exp, exp)));
   }.acc;
   UnitVec(entries:)
@@ -375,7 +378,7 @@ uvec_add_scaled(lhs: UnitVec, rhs: UnitVec, scale: Rat) -> UnitVec = if rat_is_z
 /// ## Returns
 /// Square-root [UnitVec].
 uvec_sqrt(v: UnitVec) -> UnitVec {
-  half = rat_new(1, 2) else _ -> rat_zero();
+  half = rat_new(1, 2) else #divByZero -> rat_zero();
   uvec_pow(v, half)
 }
 
@@ -391,7 +394,7 @@ uvec_inv(v: UnitVec) -> UnitVec = if uvec_is_one(v) { uvec_one() } else {
   entries = loop i {
     initial .acc: [UnitVecEntry] = [];
     while i < n;
-    e = v.entries[i] else _ -> UnitVecEntry(axis: 0, exp: rat_zero());
+    e = v.entries[i] else #outOfBounds -> UnitVecEntry(axis: 0, exp: rat_zero());
     acc' = acc.push(UnitVecEntry(axis: e.axis, exp: rat_neg(e.exp)));
   }.acc;
   UnitVec(entries:)

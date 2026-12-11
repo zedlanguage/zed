@@ -69,7 +69,7 @@ limbs_to_le_u8(limbs: [int]) -> [int] {
   }
 }
 
-/// Converts any exact [Int] (both `#small` and `#big`) into Rust `BigInt::to_signed_bytes_le()`.
+/// Converts any exact `Int` (both `#small` and `#big`) into Rust `BigInt::to_signed_bytes_le()`.
 int_to_signed_bytes_le(value: Int) -> [int] = match value.repr {
   #small(small) -> if small == 0 { [0] } else {
     buf = loop i {
@@ -117,7 +117,7 @@ int_to_signed_bytes_le(value: Int) -> [int] = match value.repr {
   },
 };
 
-/// Hashes an exact [Int] identically across small and arbitrary-precision forms (`hash_int_canon`).
+/// Hashes an exact `Int` identically across small and arbitrary-precision forms (`hash_int_canon`).
 hash_int_canon(h: Hasher, value: Int) -> Hasher = h.write_bytes(int_to_signed_bytes_le(value));
 
 /// Writes [sym] into [h] as UTF-8 when [interner] is attached, or raw `u32` otherwise.
@@ -249,7 +249,7 @@ type ValueHashWork = #enter(ValId)
   | #finishFamily(int)
   | #finishClosure(TermId, [SymId], [HashNamedSym]);
 
-/// Hashes a leaf [ValNode] into a `Domain::Value` [Digest] matching `hash_leaf_value`.
+/// Hashes a leaf [ValNode] into a `Domain::Value` `Digest` matching `hash_leaf_value`.
 hash_leaf_value(node: ValNode) -> Digest {
   h0 = hasher_new(#value);
   h1 = match node {
@@ -284,10 +284,25 @@ hash_leaf_value(node: ValNode) -> Digest {
   h1.finish
 }
 
-/// Pops the top `count` digests from [results] preserving push order.
+/// Pops the top `count` digests from [results] preserving push order in `O(count)` total time.
 pop_digests(results: [Digest], count: int) -> ([Digest], [Digest]) {
-  start = if results.len > count then results.len - count else 0;
-  (results.slice(0, start), results.slice(start, results.len))
+  take = if results.len > count then count else results.len;
+  empty_d: [Digest] = [];
+  dz = hasher_new(#value).finish;
+  popped = loop k {
+    initial .rem = results;
+    initial .rev: [Digest] = [];
+    while k < take;
+    (r1, d) = rem.pop() else #empty -> (empty_d, dz);
+    rem' = r1;
+    rev' = rev.push(d);
+  };
+  ordered = loop k {
+    initial .out: [Digest] = [];
+    while k < popped.rev.len;
+    out' = out.push(popped.rev[popped.rev.len - 1 - k] else #outOfBounds -> dz);
+  }.out;
+  (popped.rem, ordered)
 }
 
 /// Writes an optional resolved symbol into [h] (`write_opt_named_sym`).

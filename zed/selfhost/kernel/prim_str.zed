@@ -115,7 +115,7 @@ is_str_val(va: ValArena, vid: ValId) -> bool = match val_get(va, vid) { #str(_) 
 /// Returns `true` when [vid] holds a `Value::Int`.
 is_int_val(va: ValArena, vid: ValId) -> bool = match val_get(va, vid) { #int(_) -> true, _ -> false };
 
-/// Clamps an exact [Int] slice endpoint into `0..=total`.
+/// Clamps an exact `Int` slice endpoint into `0..=total`.
 clamp_str_endpoint(x: Int, total: int) -> int = if int_is_negative(x) { 0 } else {
   match int_to_i64(x) { #none -> total, n -> if n < 0 then 0 else if n > total then total else n }
 };

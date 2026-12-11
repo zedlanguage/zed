@@ -41,14 +41,14 @@ local merge_rat_runs(cur: [Rat], out: [Rat], start: int, mid: int, end: int) -> 
     initial .acc = out;
     while i < mid || j < end;
     if i >= mid {
-      acc' = acc.push(cur[j] else _ -> def);
+      acc' = acc.push(cur[j] else #outOfBounds -> def);
       j' = j + 1;
     } else if j >= end {
-      acc' = acc.push(cur[i] else _ -> def);
+      acc' = acc.push(cur[i] else #outOfBounds -> def);
       i' = i + 1;
     } else {
-      ai = cur[i] else _ -> def;
-      bj = cur[j] else _ -> def;
+      ai = cur[i] else #outOfBounds -> def;
+      bj = cur[j] else #outOfBounds -> def;
       if ord_is_gt(rat_cmp(ai, bj)) {
         acc' = acc.push(bj);
         j' = j + 1;
@@ -187,7 +187,7 @@ rat_sort_slice(slice: [Rat]) -> [Rat] {
     all_exact = loop i {
       initial .ok = true;
       while i < n && ok;
-      if !fits_exact_f64_pair(slice[i] else _ -> def_r) {
+      if !fits_exact_f64_pair(slice[i] else #outOfBounds -> def_r) {
         ok' = false;
       };
     }.ok;
@@ -195,7 +195,7 @@ rat_sort_slice(slice: [Rat]) -> [Rat] {
     pairs = loop i {
       initial .out: [RadixEntry] = [];
       while i < n;
-      r = slice[i] else _ -> def_r;
+      r = slice[i] else #outOfBounds -> def_r;
       k = if all_exact then exact_f64_top32_key(r) else rat_trunc_f32_total_key(r);
       out' = out.push(RadixEntry(key: k, payload: i));
     }.out;
@@ -205,25 +205,25 @@ rat_sort_slice(slice: [Rat]) -> [Rat] {
     ordered = loop i {
       initial .out: [Rat] = [];
       while i < n;
-      idx = (sorted_pairs[i] else _ -> def_e).payload;
-      out' = out.push(slice[idx] else _ -> def_r);
+      idx = (sorted_pairs[i] else #outOfBounds -> def_e).payload;
+      out' = out.push(slice[idx] else #outOfBounds -> def_r);
     }.out;
     // Refine every equal-key tie run with exact mathematical `rat_cmp`.
     loop {
       initial run_start = 0;
       initial .out: [Rat] = [];
       while run_start < n;
-      key = (sorted_pairs[run_start] else _ -> def_e).key;
+      key = (sorted_pairs[run_start] else #outOfBounds -> def_e).key;
       run_end = loop {
         initial .e = run_start + 1;
-        while e < n && (sorted_pairs[e] else _ -> def_e).key == key;
+        while e < n && (sorted_pairs[e] else #outOfBounds -> def_e).key == key;
         e' = e + 1;
       }.e;
       if run_end - run_start > 1 {
         refined = sort_rats_exact(ordered.slice(run_start, run_end));
         out' = out ++ refined;
       } else {
-        out' = out.push(ordered[run_start] else _ -> def_r);
+        out' = out.push(ordered[run_start] else #outOfBounds -> def_r);
       };
       run_start' = run_end;
     }.out

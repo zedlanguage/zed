@@ -33,8 +33,8 @@ local min_heap_push(heap: [int], val: int) -> [int] {
     while idx > 0;
     // Children of index i sit at 2i + 1 and 2i + 2.
     parent = (idx - 1) div 2;
-    pv = h[parent] else _ -> 0;
-    cv = h[idx] else _ -> 0;
+    pv = h[parent] else #outOfBounds -> 0;
+    cv = h[idx] else #outOfBounds -> 0;
     if cv < pv {
       h1 = set_int(h, idx, pv);
       h' = set_int(h1, parent, cv);
@@ -58,7 +58,7 @@ local min_heap_pop(heap: [int]) -> ([int], int | #none) = match heap.pop() {
   #empty -> ([], #none),
   // A one-element heap needs no sift.
   (rest, last) -> if rest.len == 0 { ([], last) } else {
-    root = rest[0] else _ -> 0;
+    root = rest[0] else #outOfBounds -> 0;
     // Move the last element to the root, then sift it down.
     h0 = set_int(rest, 0, last);
     n = h0.len;
@@ -73,12 +73,12 @@ local min_heap_pop(heap: [int]) -> ([int], int | #none) = match heap.pop() {
         done' = true;
       } else {
         right = left + 1;
-        lv = h[left] else _ -> 0;
+        lv = h[left] else #outOfBounds -> 0;
         // A missing right child is treated as equal to the left one, so the left is chosen.
-        rv = if right < n then (h[right] else _ -> 0) else lv;
+        rv = if right < n then (h[right] else #outOfBounds -> 0) else lv;
         small = if right < n && rv < lv then right else left;
-        sv = h[small] else _ -> 0;
-        cv = h[idx] else _ -> 0;
+        sv = h[small] else #outOfBounds -> 0;
+        cv = h[idx] else #outOfBounds -> 0;
         if sv < cv {
           h1 = set_int(h, idx, sv);
           h' = set_int(h1, small, cv);
@@ -104,10 +104,10 @@ local compute_indegrees(g: DiGraph) -> [int] {
   loop i {
     initial .indeg = fill_ints(n, 0);
     while i < g.targets.len;
-    v = g.targets[i] else _ -> NodeId(raw: 0);
+    v = g.targets[i] else #outOfBounds -> NodeId(raw: 0);
     // In-range targets only; CSR construction already dropped out-of-range edges.
     if v.raw >= 0 && v.raw < n {
-      c = indeg[v.raw] else _ -> 0;
+      c = indeg[v.raw] else #outOfBounds -> 0;
       indeg' = set_int(indeg, v.raw, c + 1);
     };
   }.indeg
@@ -132,16 +132,16 @@ extract_cycle_witness(g: DiGraph, indeg: [int]) -> [NodeId] {
     initial .p = fill_ints(n, sent);
     while u < n;
     // Vertices left with positive in-degree lie on or downstream of a cycle.
-    if (indeg[u] else _ -> 0) > 0 {
-      start = g.offsets[u] else _ -> 0;
-      end = g.offsets[u + 1] else _ -> start;
+    if (indeg[u] else #outOfBounds -> 0) > 0 {
+      start = g.offsets[u] else #outOfBounds -> 0;
+      end = g.offsets[u + 1] else #outOfBounds -> start;
       p' = loop {
         initial k = start;
         initial .acc = p;
         while k < end;
-        v = g.targets[k] else _ -> NodeId(raw: 0);
+        v = g.targets[k] else #outOfBounds -> NodeId(raw: 0);
         // pred[v] is the smallest residual u with an edge u -> v.
-        if (indeg[v.raw] else _ -> 0) > 0 && (acc[v.raw] else _ -> sent) == sent {
+        if (indeg[v.raw] else #outOfBounds -> 0) > 0 && (acc[v.raw] else #outOfBounds -> sent) == sent {
           acc' = set_int(acc, v.raw, u);
         };
         k' = k + 1;
@@ -152,7 +152,7 @@ extract_cycle_witness(g: DiGraph, indeg: [int]) -> [NodeId] {
   start_idx = loop i {
     initial .found = -1;
     while i < n && found < 0;
-    if (indeg[i] else _ -> 0) > 0 {
+    if (indeg[i] else #outOfBounds -> 0) > 0 {
       found' = i;
     };
   }.found;
@@ -164,10 +164,10 @@ extract_cycle_witness(g: DiGraph, indeg: [int]) -> [NodeId] {
       initial .trail: [NodeId] = [];
       initial stopped = false;
       // Every residual vertex has a residual predecessor, so the walk must revisit a vertex.
-      while !stopped && (seen_at[cur] else _ -> sent) == sent;
+      while !stopped && (seen_at[cur] else #outOfBounds -> sent) == sent;
       seen_at' = set_int(seen_at, cur, trail.len);
       trail' = trail.push(NodeId(raw: cur));
-      pv = pred[cur] else _ -> sent;
+      pv = pred[cur] else #outOfBounds -> sent;
       if pv == sent {
         stopped' = true;
       } else {
@@ -175,11 +175,11 @@ extract_cycle_witness(g: DiGraph, indeg: [int]) -> [NodeId] {
       };
     };
     // The cycle is the part of the trail from the first visit of the repeated vertex onward.
-    repeat_pos = walk.seen_at[walk.cur] else _ -> 0;
+    repeat_pos = walk.seen_at[walk.cur] else #outOfBounds -> 0;
     raw_cycle = walk.trail.slice(repeat_pos, walk.trail.len);
     // Reverse backward trail into forward edge direction and close the loop.
     cyc = reverse_nodes(raw_cycle);
-    if cyc.len > 0 then cyc.push(cyc[0] else _ -> NodeId(raw: 0)) else cyc
+    if cyc.len > 0 then cyc.push(cyc[0] else #outOfBounds -> NodeId(raw: 0)) else cyc
   }
 }
 
@@ -201,7 +201,7 @@ topo_sort(g: DiGraph) -> TopoResult {
   ready0 = loop i {
     initial .h: [int] = [];
     while i < n;
-    if (indeg0[i] else _ -> 0) == 0 {
+    if (indeg0[i] else #outOfBounds -> 0) == 0 {
       h' = min_heap_push(h, i);
     };
   }.h;
@@ -220,15 +220,15 @@ topo_sort(g: DiGraph) -> TopoResult {
       },
       u -> {
         order' = order.push(NodeId(raw: u));
-        start = g.offsets[u] else _ -> 0;
-        end = g.offsets[u + 1] else _ -> start;
+        start = g.offsets[u] else #outOfBounds -> 0;
+        end = g.offsets[u + 1] else #outOfBounds -> start;
         step = loop {
           initial k = start;
           initial .r = r1;
           initial .deg = indeg;
           while k < end;
-          v = (g.targets[k] else _ -> NodeId(raw: 0)).raw;
-          d = (deg[v] else _ -> 0) - 1;
+          v = (g.targets[k] else #outOfBounds -> NodeId(raw: 0)).raw;
+          d = (deg[v] else #outOfBounds -> 0) - 1;
           // Saturate at 0, as `saturating_sub` does in graph.rs.
           nd = if d < 0 then 0 else d;
           deg' = set_int(deg, v, nd);

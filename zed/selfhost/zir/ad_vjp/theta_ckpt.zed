@@ -60,7 +60,7 @@ import zir.arr.{OptInt};
 /// - [state_orig_tys]: original loop-carried state [ZirType]s.
 /// - [state_vjp_tys]: VJP-lowered loop-carried state [ZirType]s.
 /// - [state_ty]: packed state [ZirType].
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Pair `(updated_state, step_vjp_fid)`.
@@ -115,7 +115,7 @@ alloc_theta_vjp_helper(
 /// - [outputs]: original loop-carried output `ValueId`s.
 /// - [max_slots]: maximum simultaneous checkpoints (`>= 1`).
 /// - [step_hint]: optional static trip-count hint.
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Updated `(VjpState, FwdRegionState)`.
@@ -206,7 +206,7 @@ fwd_theta_checkpointed(
 /// - [state_orig_tys]: original state types.
 /// - [state_vjp_tys]: VJP-lowered state types.
 /// - [state_ty]: packed state type.
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Triple `(updated_state, step_primal_fid, step_vjp_fid)`.
@@ -244,7 +244,7 @@ local alloc_ckpt_helpers(
 /// - [s_init]: initial packed loop state `ValueId`.
 /// - [cty]: immutable [CkptTypes].
 /// - [step_primal_fid]: pure-primal step helper `FuncId`.
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Pair `(updated_state, theta_outputs)`.
@@ -298,7 +298,7 @@ local emit_ckpt_fwd_theta(
 /// - [st]: active [VjpState].
 /// - [cty]: immutable [CkptTypes].
 /// - [step_primal_fid]: pure-primal step helper `FuncId`.
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Pair `(updated_state, fwd_body_rid)`.
@@ -343,7 +343,7 @@ local build_ckpt_fwd_body(st: VjpState, cty: CkptTypes, step_primal_fid: int, sp
 /// - [pred]: continue predicate `ValueId`.
 /// - [fwd_args]: `[next_t, next_s, next_save, ckpts]` values.
 /// - [cty]: immutable [CkptTypes].
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Triple `(updated_state, next_save, next_ckpts)`.

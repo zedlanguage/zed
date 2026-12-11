@@ -86,9 +86,9 @@ lt_compress(lt: LtForest, v: int) -> LtForest {
     initial cur = v;
     initial .stk: [int] = [];
     // Stop at a child of a forest root: it already points at the root and needs no shortcut.
-    while (lt.ancestor[lt.ancestor[cur] else _ -> 0] else _ -> 0) != 0;
+    while (lt.ancestor[lt.ancestor[cur] else #outOfBounds -> 0] else #outOfBounds -> 0) != 0;
     stk' = stk.push(cur);
-    cur' = lt.ancestor[cur] else _ -> 0;
+    cur' = lt.ancestor[cur] else #outOfBounds -> 0;
   }.stk;
   // Phase 2: unwind top-down propagating minimum-semi labels and shortcutting ancestors.
   res = loop {
@@ -104,15 +104,15 @@ lt_compress(lt: LtForest, v: int) -> LtForest {
       (rest, x) -> {
         // `a` was handled earlier in this unwind, so `label[a]` already holds the best label above it.
         p' = rest;
-        a = anc[x] else _ -> 0;
-        a_lbl = lbl[a] else _ -> 0;
-        x_lbl = lbl[x] else _ -> 0;
+        a = anc[x] else #outOfBounds -> 0;
+        a_lbl = lbl[a] else #outOfBounds -> 0;
+        x_lbl = lbl[x] else #outOfBounds -> 0;
         // Keep whichever label has the smaller semidominator number.
-        if (lt.semi[a_lbl] else _ -> 0) < (lt.semi[x_lbl] else _ -> 0) {
+        if (lt.semi[a_lbl] else #outOfBounds -> 0) < (lt.semi[x_lbl] else #outOfBounds -> 0) {
           lbl' = set_int(lbl, x, a_lbl);
         };
         // Shortcut `x` to its grandparent.
-        anc' = set_int(anc, x, anc[a] else _ -> 0);
+        anc' = set_int(anc, x, anc[a] else #outOfBounds -> 0);
       },
     };
   };
@@ -129,17 +129,18 @@ lt_compress(lt: LtForest, v: int) -> LtForest {
 ///
 /// ## Returns
 /// Pair `(updated_forest, best_vertex_dfn)`.
-lt_eval(lt: LtForest, v: int) -> (LtForest, int) = if (lt.ancestor[v] else _ -> 0) == 0 {
+lt_eval(lt: LtForest, v: int) -> (LtForest, int) = if (lt.ancestor[v] else #outOfBounds -> 0) == 0 {
   // A tree root evaluates to its own label.
-  (lt, lt.label[v] else _ -> 0)
+  (lt, lt.label[v] else #outOfBounds -> 0)
 } else {
   // Compress the path above `v`, then compare `v`'s label with the label of its new ancestor.
   lt1 = lt_compress(lt, v);
-  anc = lt1.ancestor[v] else _ -> 0;
-  anc_lbl = lt1.label[anc] else _ -> 0;
-  v_lbl = lt1.label[v] else _ -> 0;
+  anc = lt1.ancestor[v] else #outOfBounds -> 0;
+  anc_lbl = lt1.label[anc] else #outOfBounds -> 0;
+  v_lbl = lt1.label[v] else #outOfBounds -> 0;
   // Ties keep the vertex's own label, as in the Rust comparison.
-  best = if (lt1.semi[anc_lbl] else _ -> 0) >= (lt1.semi[v_lbl] else _ -> 0) then v_lbl else anc_lbl;
+  best = if (lt1.semi[anc_lbl] else #outOfBounds -> 0)
+    >= (lt1.semi[v_lbl] else #outOfBounds -> 0) then v_lbl else anc_lbl;
   (lt1, best)
 };
 
@@ -156,8 +157,8 @@ lt_eval(lt: LtForest, v: int) -> (LtForest, int) = if (lt.ancestor[v] else _ -> 
 /// Updated balanced [LtForest].
 lt_link(lt: LtForest, v: int, w: int) -> LtForest {
   // `w_semi` is the semidominator of the best label in `w`'s tree; it bounds the rebalancing below.
-  w_lbl = lt.label[w] else _ -> 0;
-  w_semi = lt.semi[w_lbl] else _ -> 0;
+  w_lbl = lt.label[w] else #outOfBounds -> 0;
+  w_semi = lt.semi[w_lbl] else #outOfBounds -> 0;
   // Rebalance child chain starting at s = w while w_semi < semi[label[child[s]]].
   p1 = loop {
     initial .s = w;
@@ -167,16 +168,20 @@ lt_link(lt: LtForest, v: int, w: int) -> LtForest {
     initial done = false;
     while !done;
     // `s` walks the child chain; `anc`, `sz` and `ch` are the ancestor, size and child arrays being updated.
-    cs = ch[s] else _ -> 0;
-    cs_lbl = lt.label[cs] else _ -> 0;
-    if w_semi < (lt.semi[cs_lbl] else _ -> 0) {
-      ccs = ch[cs] else _ -> 0;
+    cs = ch[s] else #outOfBounds -> 0;
+    cs_lbl = lt.label[cs] else #outOfBounds -> 0;
+    if w_semi < (lt.semi[cs_lbl] else #outOfBounds -> 0) {
+      ccs = ch[cs] else #outOfBounds -> 0;
       // Size heuristic: either splice `cs` out of the chain under `s`, or make `cs` the new chain root.
-      if lt_should_flatten(sz[s] else _ -> 0, sz[cs] else _ -> 0, sz[ccs] else _ -> 0) {
+      if lt_should_flatten(
+        sz[s] else #outOfBounds -> 0,
+        sz[cs] else #outOfBounds -> 0,
+        sz[ccs] else #outOfBounds -> 0,
+      ) {
         anc' = set_int(anc, cs, s);
         ch' = set_int(ch, s, ccs);
       } else {
-        sz' = set_int(sz, cs, sz[s] else _ -> 0);
+        sz' = set_int(sz, cs, sz[s] else #outOfBounds -> 0);
         anc' = set_int(anc, s, cs);
         s' = cs;
       };
@@ -186,11 +191,11 @@ lt_link(lt: LtForest, v: int, w: int) -> LtForest {
   };
   // The final chain root takes `w`'s best label; `v`'s tree absorbs `w`'s size.
   lbl1 = set_int(lt.label, p1.s, w_lbl);
-  sv_new = (p1.sz[v] else _ -> 0) + (p1.sz[w] else _ -> 0);
+  sv_new = (p1.sz[v] else #outOfBounds -> 0) + (p1.sz[w] else #outOfBounds -> 0);
   sz1 = set_int(p1.sz, v, sv_new);
   // Swap child chains when `w`'s tree holds more than half the combined size, as in the Rust code.
-  swap = lt_should_swap_child(sv_new, sz1[w] else _ -> 0);
-  s_start = if swap then (p1.ch[v] else _ -> 0) else p1.s;
+  swap = lt_should_swap_child(sv_new, sz1[w] else #outOfBounds -> 0);
+  s_start = if swap then (p1.ch[v] else #outOfBounds -> 0) else p1.s;
   ch1 = if swap then set_int(p1.ch, v, p1.s) else p1.ch;
   // Attach every remaining node on the s_start child chain under ancestor v.
   anc_fin = loop {
@@ -198,7 +203,7 @@ lt_link(lt: LtForest, v: int, w: int) -> LtForest {
     initial .a = p1.anc;
     while cur != 0;
     a' = set_int(a, cur, v);
-    cur' = ch1[cur] else _ -> 0;
+    cur' = ch1[cur] else #outOfBounds -> 0;
   }.a;
   lt with { ancestor = anc_fin, label = lbl1, size = sz1, child = ch1 }
 }
@@ -215,21 +220,21 @@ lt_link(lt: LtForest, v: int, w: int) -> LtForest {
 /// ## Returns
 /// Updated [LtForest] with finalized `semi[w]`.
 local lt_relax_semi(lt0: LtForest, w: int, vertex: [NodeId], dfn: [int], preds: DiGraph) -> LtForest {
-  w_node = (vertex[w] else _ -> NodeId(raw: 0)).raw;
+  w_node = (vertex[w] else #outOfBounds -> NodeId(raw: 0)).raw;
   // The predecessors of `w` are `targets[offsets[node]..offsets[node + 1]]` in the reverse graph.
-  p_start = preds.offsets[w_node] else _ -> 0;
-  p_end = preds.offsets[w_node + 1] else _ -> p_start;
+  p_start = preds.offsets[w_node] else #outOfBounds -> 0;
+  p_end = preds.offsets[w_node + 1] else #outOfBounds -> p_start;
   loop {
     initial idx = p_start;
     initial .lt = lt0;
     while idx < p_end;
-    p_raw = (preds.targets[idx] else _ -> NodeId(raw: 0)).raw;
-    v = dfn[p_raw] else _ -> 0;
+    p_raw = (preds.targets[idx] else #outOfBounds -> NodeId(raw: 0)).raw;
+    v = dfn[p_raw] else #outOfBounds -> 0;
     // Skip predecessors unreachable from the root (DFS number 0).
     if v != 0 {
       (lt1, u) = lt_eval(lt, v);
-      su = lt1.semi[u] else _ -> 0;
-      sw = lt1.semi[w] else _ -> 0;
+      su = lt1.semi[u] else #outOfBounds -> 0;
+      sw = lt1.semi[w] else #outOfBounds -> 0;
       // Lower `semi[w]` to the semidominator of the evaluated label when it is smaller.
       if su < sw {
         lt' = lt1 with { semi = set_int(lt1.semi, w, su) };
@@ -262,12 +267,12 @@ local lt_drain_bucket(lt0: LtForest, dom0: [int], head_v: int, bucket_next: [int
     initial .dom = dom0;
     while cur != 0;
     // Read the successor first; the bucket is a singly linked list threaded through `bucket_next`.
-    nxt = bucket_next[cur] else _ -> 0;
+    nxt = bucket_next[cur] else #outOfBounds -> 0;
     // `u` is the vertex with minimum semi on the forest path from `cur` to its root.
     (lt1, u) = lt_eval(lt, cur);
     lt' = lt1;
-    su = lt1.semi[u] else _ -> 0;
-    sc = lt1.semi[cur] else _ -> 0;
+    su = lt1.semi[u] else #outOfBounds -> 0;
+    sc = lt1.semi[cur] else #outOfBounds -> 0;
     // Equal semis give idom(cur) = pw now; otherwise the forward pass resolves it from dom[u].
     dom' = set_int(dom, cur, if su < sc then u else pw);
     cur' = nxt;
@@ -300,14 +305,14 @@ solve_lengauer_tarjan(k: int, dfn: [int], vertex: [NodeId], parent: [int], preds
     while w >= 2;
     // Semidominator theorem: semi[w] is the minimum of semi[eval(v)] over the predecessors `v` of `w`.
     lt1 = lt_relax_semi(lt, w, vertex, dfn, preds);
-    s = lt1.semi[w] else _ -> 0;
+    s = lt1.semi[w] else #outOfBounds -> 0;
     // Push `w` onto the bucket of its semi-dominator.
-    bn1 = set_int(bnext, w, bhead[s] else _ -> 0);
+    bn1 = set_int(bnext, w, bhead[s] else #outOfBounds -> 0);
     bh1 = set_int(bhead, s, w);
-    pw = parent[w] else _ -> 0;
+    pw = parent[w] else #outOfBounds -> 0;
     // Link `w` under its tree parent, then empty parent's bucket.
     lt2 = lt_link(lt1, pw, w);
-    head_v = bh1[pw] else _ -> 0;
+    head_v = bh1[pw] else #outOfBounds -> 0;
     bh2 = set_int(bh1, pw, 0);
     // Every vertex in that bucket has semidominator `pw`; the dominator corollary applies to each one.
     (lt3, dom1) = lt_drain_bucket(lt2, dom, head_v, bn1, pw);
@@ -323,10 +328,10 @@ solve_lengauer_tarjan(k: int, dfn: [int], vertex: [NodeId], parent: [int], preds
     initial .dom = pass1.dom;
     while w <= k;
     // A deferred vertex stores `u`; its idom equals idom(u), already final since u precedes w.
-    dw = dom[w] else _ -> 0;
-    sw = pass1.lt.semi[w] else _ -> 0;
+    dw = dom[w] else #outOfBounds -> 0;
+    sw = pass1.lt.semi[w] else #outOfBounds -> 0;
     if dw != sw {
-      dom' = set_int(dom, w, dom[dw] else _ -> 0);
+      dom' = set_int(dom, w, dom[dw] else #outOfBounds -> 0);
     };
     w' = w + 1;
   }.dom;

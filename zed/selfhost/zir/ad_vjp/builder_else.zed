@@ -26,7 +26,7 @@ import zir.arr.{OptInt};
 /// - [default_arm]: optional fallback handler `RegionId`.
 /// - [inputs]: forwarded `ValueId`s.
 /// - [out_facts]: result [EdgeFact] slice.
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// [VbValsOut] containing output `ValueId`s.

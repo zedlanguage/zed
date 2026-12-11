@@ -58,7 +58,7 @@ frame_lower_hash_tag() -> Utf8String {
 /// - [b]: Boolean flag.
 ///
 /// ## Returns
-/// Updated [FramedHasher].
+/// Updated `FramedHasher`.
 local write_bool_u8(h: FramedHasher, b: bool) -> FramedHasher {
   h.write_u8(if b then 1 else 0)
 }
@@ -70,7 +70,7 @@ local write_bool_u8(h: FramedHasher, b: bool) -> FramedHasher {
 /// - [opt]: Optional 32-bit unsigned integer.
 ///
 /// ## Returns
-/// Updated [FramedHasher].
+/// Updated `FramedHasher`.
 local write_opt_u32(h: FramedHasher, opt: #none | #some(int)) -> FramedHasher {
   match opt {
     #none -> h.write_option(false, hn -> hn),
@@ -87,7 +87,7 @@ local write_opt_u32(h: FramedHasher, opt: #none | #some(int)) -> FramedHasher {
 /// - [ret]: Retention specification.
 ///
 /// ## Returns
-/// Updated [FramedHasher].
+/// Updated `FramedHasher`.
 local write_retention(h: FramedHasher, ret: ThetaRetentionSpec) -> FramedHasher {
   h1 = h.write_u8(theta_retention_tag(ret));
   match ret {
@@ -107,7 +107,7 @@ local write_retention(h: FramedHasher, ret: ThetaRetentionSpec) -> FramedHasher 
 /// - [sc]: Loop step-count specification.
 ///
 /// ## Returns
-/// Updated [FramedHasher].
+/// Updated `FramedHasher`.
 local write_step_count(h: FramedHasher, sc: ThetaStepCountSpec) -> FramedHasher {
   h1 = h.write_u8(theta_step_count_tag(sc));
   match sc {
@@ -128,7 +128,7 @@ local write_step_count(h: FramedHasher, sc: ThetaStepCountSpec) -> FramedHasher 
 /// - [interner]: String interner resolving symbol names inside `vspec.ty`.
 ///
 /// ## Returns
-/// Updated [FramedHasher].
+/// Updated `FramedHasher`.
 local write_var_window(h: FramedHasher, vspec: FrameVarWindowSpec, interner: StringInterner) -> FramedHasher {
   h1 = hash_type(h.write_u32(vspec.slot), vspec.ty, interner);
   h2 = write_bool_u8(h1, vspec.local_var).write_u32(vspec.max_lookback);
@@ -145,7 +145,7 @@ local write_var_window(h: FramedHasher, vspec: FrameVarWindowSpec, interner: Str
 /// - [site]: Planned frame-window access site.
 ///
 /// ## Returns
-/// Updated [FramedHasher].
+/// Updated `FramedHasher`.
 local write_access_site(h: FramedHasher, site: FrameAccessSite) -> FramedHasher {
   h1 = h.write_u32(site.var_slot).write_u8(frame_access_kind_tag(site.kind));
   h2 = match site.kind {
@@ -166,7 +166,7 @@ local write_access_site(h: FramedHasher, site: FrameAccessSite) -> FramedHasher 
 /// - [interner]: String interner resolving type symbol names.
 ///
 /// ## Returns
-/// 32-byte BLAKE3-256 [Digest].
+/// 32-byte BLAKE3-256 `Digest`.
 compute_frame_window_digest(plan: FrameWindowPlan, interner: StringInterner) -> Digest {
   // Start with domain tag, step count, demanded bound, and break-checkpoint flag.
   h0 = hasher_new(#zir).write_str(frame_plan_hash_tag());
@@ -219,7 +219,7 @@ compute_frame_window_digest(plan: FrameWindowPlan, interner: StringInterner) -> 
 /// - [module_digest]: α-invariant digest of the emitted `ZirModule`.
 ///
 /// ## Returns
-/// 32-byte BLAKE3-256 [Digest].
+/// 32-byte BLAKE3-256 `Digest`.
 compute_frame_lowered_digest(
   plan_digest: Digest,
   step_fn: FuncId,

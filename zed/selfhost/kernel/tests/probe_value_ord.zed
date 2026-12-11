@@ -52,7 +52,7 @@ import num.error.{Ord};
 
 import num.float.{canon_f64_from_bits};
 
-/// Encodes [Ord] to `-1`, `0`, or `1`.
+/// Encodes `Ord` to `-1`, `0`, or `1`.
 enc_ord(o: Ord) -> int = match o { #lt -> -1, #eq -> 0, #gt -> 1 };
 
 /// Encodes `SurfaceOrdering | #none` to an integer tag.

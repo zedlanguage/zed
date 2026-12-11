@@ -100,7 +100,7 @@ prefix_hash_new(text: Utf8String) -> PrefixHash {
     initial prev_p = 1;
     while i < scalars.len;
     // Scalar values are shifted by one so that no character hashes to 0.
-    v = char_val(scalars[i] else _ -> 0);
+    v = char_val(scalars[i] else #outOfBounds -> 0);
     // Polynomial hash: h(s ++ c) = h(s) * base + val(c) mod (2^61 - 1).
     nh = rolling_add_mod(rolling_mul_mod(prev_h, base), v);
     np = rolling_mul_mod(prev_p, base);
@@ -135,7 +135,7 @@ prefix_hash_char_len(ph: PrefixHash) -> int = ph.len;
 ///
 /// ## Returns
 /// Biased scalar value stored at `ph.vals[index]`.
-prefix_hash_char_val_at(ph: PrefixHash, index: int) -> int = ph.vals[index] else _ -> 0;
+prefix_hash_char_val_at(ph: PrefixHash, index: int) -> int = ph.vals[index] else #outOfBounds -> 0;
 
 /// Returns the full-string Mersenne polynomial hash of [ph] in `$O(1)$`.
 ///
@@ -146,7 +146,7 @@ prefix_hash_char_val_at(ph: PrefixHash, index: int) -> int = ph.vals[index] else
 ///
 /// ## Returns
 /// Hash value `ph.pref[ph.len]`.
-prefix_hash_full_hash(ph: PrefixHash) -> int = ph.pref[ph.len] else _ -> 0;
+prefix_hash_full_hash(ph: PrefixHash) -> int = ph.pref[ph.len] else #outOfBounds -> 0;
 
 /// Computes the exact hash of [ph] with scalar [index] removed in `$O(1)$` time.
 ///
@@ -161,10 +161,10 @@ prefix_hash_full_hash(ph: PrefixHash) -> int = ph.pref[ph.len] else _ -> 0;
 prefix_hash_delete_at(ph: PrefixHash, index: int) -> int {
   // Without scalar `index`: the left part times base^(right length), plus the right part.
   rlen = ph.len - 1 - index;
-  p_right = ph.pows[rlen] else _ -> 1;
-  full = ph.pref[ph.len] else _ -> 0;
-  p_after = ph.pref[index + 1] else _ -> 0;
-  p_before = ph.pref[index] else _ -> 0;
+  p_right = ph.pows[rlen] else #outOfBounds -> 1;
+  full = ph.pref[ph.len] else #outOfBounds -> 0;
+  p_after = ph.pref[index + 1] else #outOfBounds -> 0;
+  p_before = ph.pref[index] else #outOfBounds -> 0;
   // Right part: the full hash minus the prefix through `index`, scaled to the right part's length.
   right = rolling_sub_mod(full, rolling_mul_mod(p_after, p_right));
   rolling_add_mod(rolling_mul_mod(p_before, p_right), right)
@@ -181,14 +181,14 @@ prefix_hash_delete_at(ph: PrefixHash, index: int) -> int {
 /// ## Returns
 /// Exact Mersenne hash of the string with positions `index` and `index + 1` transposed.
 prefix_hash_swap_adjacent(ph: PrefixHash, index: int) -> int {
-  v0 = ph.vals[index] else _ -> 0;
-  v1 = ph.vals[index + 1] else _ -> 0;
+  v0 = ph.vals[index] else #outOfBounds -> 0;
+  v1 = ph.vals[index + 1] else #outOfBounds -> 0;
   full = prefix_hash_full_hash(ph);
   // Swapping equal scalars leaves the text unchanged.
   if v0 == v1 { full } else {
     // Weights of the two positions: base^(len-1-index) for the higher and base^(len-2-index) for the lower.
-    p_hi = ph.pows[ph.len - 1 - index] else _ -> 1;
-    p_lo = ph.pows[ph.len - 2 - index] else _ -> 1;
+    p_hi = ph.pows[ph.len - 1 - index] else #outOfBounds -> 1;
+    p_lo = ph.pows[ph.len - 2 - index] else #outOfBounds -> 1;
     // The swap moves v1 to the higher weight and v0 to the lower: the hash changes by (v1-v0)(p_hi-p_lo).
     delta_v = rolling_sub_mod(v1, v0);
     delta_p = rolling_sub_mod(p_hi, p_lo);
@@ -212,7 +212,7 @@ hash_folded(text: Utf8String) -> (int, int) {
   h = loop i {
     initial .acc = 0;
     while i < folded.len;
-    v = char_val(folded[i] else _ -> 0);
+    v = char_val(folded[i] else #outOfBounds -> 0);
     acc' = rolling_add_mod(rolling_mul_mod(acc, base), v);
   }.acc;
   (folded.len, h)
@@ -236,7 +236,7 @@ local tails_eq(a: [int], sa: int, b: [int], sb: int) -> bool {
     loop k {
       initial .eq = true;
       while k < la && eq;
-      if (a[sa + k] else _ -> -1) != (b[sb + k] else _ -> -2) {
+      if (a[sa + k] else #outOfBounds -> -1) != (b[sb + k] else #outOfBounds -> -2) {
         eq' = false;
       };
     }.eq
@@ -270,7 +270,7 @@ osa_distance_le_one(a: Utf8String, b: Utf8String) -> int | #none = if a == b { 0
       initial .pos = 0;
       initial same = true;
       while i < min_l && same;
-      if (sa[i] else _ -> -1) == (sb[i] else _ -> -2) {
+      if (sa[i] else #outOfBounds -> -1) == (sb[i] else #outOfBounds -> -2) {
         pos' = i + 1;
       } else {
         same' = false;
@@ -281,19 +281,19 @@ osa_distance_le_one(a: Utf8String, b: Utf8String) -> int | #none = if a == b { 0
       // Length differs by 1 and shorter string is a prefix of the longer string.
       1
     } else {
-      ca = sa[p] else _ -> -1;
-      cb = sb[p] else _ -> -2;
+      ca = sa[p] else #outOfBounds -> -1;
+      cb = sb[p] else #outOfBounds -> -2;
       // Substitution: tails after p + 1 match.
       sub_ok = tails_eq(sa, p + 1, sb, p + 1);
       // Delete from a (sa[p+1] == cb and rest matches sb[p+1..]).
-      del_a = p + 1 < la && (sa[p + 1] else _ -> -1) == cb && tails_eq(sa, p + 2, sb, p + 1);
+      del_a = p + 1 < la && (sa[p + 1] else #outOfBounds -> -1) == cb && tails_eq(sa, p + 2, sb, p + 1);
       // Delete from b (sb[p+1] == ca and rest matches sa[p+1..]).
-      del_b = p + 1 < lb && (sb[p + 1] else _ -> -1) == ca && tails_eq(sa, p + 1, sb, p + 2);
+      del_b = p + 1 < lb && (sb[p + 1] else #outOfBounds -> -1) == ca && tails_eq(sa, p + 1, sb, p + 2);
       // Adjacent transposition: (sa[p], sa[p+1]) == (sb[p+1], sb[p]) and tails after p+2 match.
       swap_ok = p + 1 < la
         && p + 1 < lb
-        && (sa[p + 1] else _ -> -1) == cb
-        && (sb[p + 1] else _ -> -1) == ca
+        && (sa[p + 1] else #outOfBounds -> -1) == cb
+        && (sb[p + 1] else #outOfBounds -> -1) == ca
         && tails_eq(sa, p + 2, sb, p + 2);
       if sub_ok || del_a || del_b || swap_ok then 1 else #none
     }
@@ -318,7 +318,7 @@ matches_folded(a: Utf8String, b: Utf8String) -> bool {
     loop i {
       initial .eq = true;
       while i < fa.len && eq;
-      if (fa[i] else _ -> -1) != (fb[i] else _ -> -2) {
+      if (fa[i] else #outOfBounds -> -1) != (fb[i] else #outOfBounds -> -2) {
         eq' = false;
       };
     }.eq

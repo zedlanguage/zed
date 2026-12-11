@@ -131,6 +131,8 @@ local sort_raw_terms(raw: [AffineTerm]) -> [AffineTerm] {
 /// Canonical [AffineSize].
 aff_new(constant: int, raw_terms: [AffineTerm]) -> AffineSize {
   sorted = sort_raw_terms(raw_terms);
+  empty_a: [AffineTerm] = [];
+  da = AffineTerm(var: SizeVarId(raw: -1), coeff: 0);
   terms = loop i {
     initial .acc: [AffineTerm] = [];
     while i < sorted.len();
@@ -138,11 +140,12 @@ aff_new(constant: int, raw_terms: [AffineTerm]) -> AffineSize {
     if cur.coeff != 0 {
       alen = acc.len();
       if alen > 0 {
-        last = acc[alen - 1] else #outOfBounds -> AffineTerm(var: SizeVarId(raw: -1), coeff: 0);
+        last = acc[alen - 1] else #outOfBounds -> da;
         if last.var.raw == cur.var.raw {
           sum = last.coeff + cur.coeff;
           if sum == 0 {
-            acc' = acc.slice(0, alen - 1);
+            (rest, _) = acc.pop() else #empty -> (empty_a, da);
+            acc' = rest;
           } else {
             upd: [AffineTerm] = acc.set(alen - 1, AffineTerm(var: cur.var, coeff: sum))
               else #outOfBounds -> [];

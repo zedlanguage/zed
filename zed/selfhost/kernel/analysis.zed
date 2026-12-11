@@ -17,7 +17,7 @@ import kernel.value_types.{PatId, TermId};
 /// - [root_pat]: Root pattern handle.
 ///
 /// ## Returns
-/// Bound [SymId]s in exact worklist DFS order matching Rust `collect_pattern_bindings`.
+/// Bound `SymId`s in exact worklist DFS order matching Rust `collect_pattern_bindings`.
 collect_pattern_bindings(ta: TermArena, root_pat: PatId) -> [SymId] {
   empty_p: [PatId] = [];
   loop {
@@ -41,10 +41,18 @@ collect_pattern_bindings(ta: TermArena, root_pat: PatId) -> [SymId] {
         out' = out.push(sym);
       },
       #atom(_, payload) -> {
-        stack' = rest.concat(payload);
+        stack' = loop i {
+          initial .s = rest;
+          while i < payload.len;
+          s' = s.push(payload[i] else #outOfBounds -> PatId(raw: 0));
+        }.s;
       },
       #tuple(payload) -> {
-        stack' = rest.concat(payload);
+        stack' = loop i {
+          initial .s = rest;
+          while i < payload.len;
+          s' = s.push(payload[i] else #outOfBounds -> PatId(raw: 0));
+        }.s;
       },
     };
   }.out

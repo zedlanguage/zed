@@ -68,7 +68,7 @@ func_digest_trie_with_capacity(funcs: int) -> FuncDigestTrie {
 /// - [trie]: Function digest multiset trie.
 ///
 /// ## Returns
-/// 32-byte BLAKE3-256 root [Digest].
+/// 32-byte BLAKE3-256 root `Digest`.
 func_digest_trie_root_digest(trie: FuncDigestTrie) -> Digest {
   if trie.root < 0 { trie.empty_digest } else { trie_node_digest(trie, trie.root) }
 }

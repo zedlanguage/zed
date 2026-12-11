@@ -272,7 +272,7 @@ local lower_bound(xs: [int], x: int) -> int {
     initial lo = 0;
     initial hi = xs.len;
     while lo < hi;
-    mid = lo + (hi - lo) / 2;
+    mid = lo + (hi - lo) div 2;
     if get_int(xs, mid, 0) < x {
       lo' = mid + 1;
     } else {

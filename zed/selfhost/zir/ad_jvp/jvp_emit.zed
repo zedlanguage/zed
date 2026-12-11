@@ -191,7 +191,7 @@ jb_finish(b: JvpBuilder) -> JbFinishRes = match b.first_err {
 /// - [name]: interned function `SymId`.
 /// - [params]: parameter specs.
 /// - [exported]: export flag.
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// 4-tuple `(builder, func_id, region_id, param_values)`.
@@ -248,7 +248,7 @@ jb_set_region_results(
 /// - [region]: enclosing `RegionId`.
 /// - [val]: constant literal payload.
 /// - [fact]: output [EdgeFact].
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Pair `(builder, out_val)`.
@@ -267,7 +267,7 @@ jb_emit_const(b: JvpBuilder, region: int, val: ConstVal, fact: EdgeFact, span: S
 /// - [region]: enclosing `RegionId`.
 /// - [val]: constant literal payload.
 /// - [ty]: static [ZirType].
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Pair `(builder, out_val)`.
@@ -284,7 +284,7 @@ jb_emit_const_ty(b: JvpBuilder, region: int, val: ConstVal, ty: ZirType, span: S
 /// - [op]: primitive opcode.
 /// - [inputs]: input `ValueId` list.
 /// - [fact]: output [EdgeFact].
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Pair `(builder, out_val)`.
@@ -304,7 +304,7 @@ jb_emit_prim(b: JvpBuilder, region: int, op: PrimOp, inputs: [int], fact: EdgeFa
 /// - [op]: primitive opcode.
 /// - [inputs]: input `ValueId` list.
 /// - [ty]: static [ZirType].
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Pair `(builder, out_val)`.
@@ -320,7 +320,7 @@ jb_emit_prim_ty(b: JvpBuilder, region: int, op: PrimOp, inputs: [int], ty: ZirTy
 /// - [region]: enclosing `RegionId`.
 /// - [index]: zero-based parameter slot.
 /// - [fact]: output [EdgeFact].
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Pair `(builder, out_val)`.

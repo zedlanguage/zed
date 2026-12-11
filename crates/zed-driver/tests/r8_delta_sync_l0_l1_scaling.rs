@@ -45,73 +45,52 @@ import domains.preimage.{narrow_guards};
 import domains.preimage_int.{Guard};
 import domains.product_scalar.{ScalarDomain, sdom_int_interval};
 import domains.units.parse_num.{collapse_slash_spaces};
+import domains.wto_val.{wto_config_landmarks, wto_config_new, wto_config_with_landmarks};
+import hash.blake3.{blake3_new};
 
 make_crlf_bytes(n: int) -> Bytes = (loop i { initial .s = ""; while i < n; s' = s ++ "a"; }.s ++ "\r\n").bytes();
-
-make_dense_map(n: int) -> DenseMap = loop i {
-  initial .m = dense_map_new(); while i < n;
-  (m1, p) = dense_map_insert(m, i, i * 3); _ = p else #none -> 0; m' = m1;
-}.m;
-
+make_dense_map(n: int) -> DenseMap = loop i { initial .m = dense_map_new(); while i < n; (m1, p) = dense_map_insert(m, i, i * 3); _ = p else #none -> 0; m' = m1; }.m;
+make_landmarks(n: int) -> [int] = loop i { initial .xs: [int] = []; while i < n; xs' = xs.push(n - i); }.xs;
 struct EqSccFixture { csr: WeightedCsr, comp_of: [int], comp: [int], local_idx: [int], pots: [int] }
-
 make_eq_scc_fixture(n: int) -> EqSccFixture {
-  es = loop i {
-    initial .fs: [int] = []; initial .ts: [int] = []; initial .ws: [int] = [];
-    while i + 1 < n;
-    fs' = fs.push(i).push(i + 1); ts' = ts.push(i + 1).push(i); ws' = ws.push(2).push(-2);
-  };
+  es = loop i { initial .fs: [int] = []; initial .ts: [int] = []; initial .ws: [int] = []; while i + 1 < n; fs' = fs.push(i).push(i + 1); ts' = ts.push(i + 1).push(i); ws' = ws.push(2).push(-2); };
   idxs = loop i { initial .a: [int] = []; while i < n; a' = a.push(i); }.a;
-  EqSccFixture(
-    csr: build_weighted_csr(n, es.fs, es.ts, es.ws),
-    comp_of: repeat_int(n, 0), comp: idxs, local_idx: idxs, pots: repeat_int(n, 0),
-  )
+  EqSccFixture(csr: build_weighted_csr(n, es.fs, es.ts, es.ws), comp_of: repeat_int(n, 0), comp: idxs, local_idx: idxs, pots: repeat_int(n, 0))
 }
-
 struct RelGuardFixture { env: [ScalarDomain], guards: [Guard] }
-
 make_rel_guards(n: int) -> RelGuardFixture {
   iv = sdom_int_interval(iv_closed(#finite(v: 0), #finite(v: 1000)));
   env = loop i { initial .acc: [ScalarDomain] = []; while i < n; acc' = acc.push(iv); }.acc;
   guards = loop i { initial .gs: [Guard] = []; while i + 1 < n; gs' = gs.push(#varCmpVar(x: VarId(id: i), op: #le, y: VarId(id: i + 1))); }.gs;
   RelGuardFixture(env:, guards:)
 }
-
 make_slash_str(n: int) -> Utf8String = loop i { initial .s = "m"; while i < n; s' = s ++ "  /  s"; }.s;
-
 span_clamp_o1(bs: Bytes) -> int = clamp_source_len_bytes(bs, bs.len + 8);
-
-ds_dense_map_sentinel_o1(m: DenseMap) -> int {
-  (m1, p) = dense_map_insert(m, u32_max(), 99);
-  match p { #none -> m1.len, _ -> -1 }
-}
-
+ds_dense_map_sentinel_o1(m: DenseMap) -> int { (m1, p) = dense_map_insert(m, u32_max(), 99); match p { #none -> m1.len, _ -> -1 } }
 span_clamp_crlf_o1(bs: Bytes) -> int = clamp_source_len_bytes(bs, bs.len - 1);
-
-diff_scc_eq_chain_linear(fx: EqSccFixture) -> int = match solve_mixed_scc(fx.csr, fx.comp_of, 0, fx.comp, fx.local_idx, fx.pots) {
-  #mixedOk(ps) -> get_int(ps, ps.len - 1, 0), _ -> -1,
-};
-
+diff_scc_eq_chain_linear(fx: EqSccFixture) -> int = match solve_mixed_scc(fx.csr, fx.comp_of, 0, fx.comp, fx.local_idx, fx.pots) { #mixedOk(ps) -> get_int(ps, ps.len - 1, 0), _ -> -1 };
 preimage_rel_chain_nlogn(fx: RelGuardFixture) -> int = match narrow_guards(fx.env, fx.guards) { #preOk(#preNarrowed(out)) -> out.len, _ -> -1 };
-
 collapse_slash_linear(s: Utf8String) -> int = collapse_slash_spaces(s).byte_len();
-
+blake3_xof_linear(n: int) -> int = blake3_new().finalize_xof(n).len;
+wto_landmarks_nlogn(xs: [int]) -> int = wto_config_landmarks(wto_config_with_landmarks(wto_config_new(), xs)).len;
 collapse_slash_quadratic(n: int) -> int {
   s = make_slash_str(n);
   loop i { initial .acc = 0; while i < n; acc' = acc + collapse_slash_linear(s); }.acc
 }
-
 main() -> int = 0;
 "#;
 
-const SCALING_KERNEL_ENTRY: &str = r#"//! PMU scaling entry for synced kernel `type_test` and `eval_memo` deltas.
+const SCALING_KERNEL_ENTRY: &str = r#"//! PMU scaling entry for kernel deltas + PSeq/UF/Sweep hardening.
 import kernel.coll_store.{CollStore, coll_store_from_vals};
-import kernel.error.{builtin_atoms_from_interner};
+import kernel.error.{builtin_atoms_from_interner, opt_interner_none};
 import kernel.eval_state.{eval_session_memo_stats, eval_session_new, eval_session_with_func_memo};
 import kernel.eval_types.{FuncMemoTable, eval_config_default, func_memo_table_new};
 import kernel.eval_wire.{eval_session_eval};
+import kernel.join_nway_sweep.{IvTriple, sweep_interval_overlaps};
 import kernel.port.{memory_ports_new};
 import kernel.prim_str_ext.{store_pvec_vals};
+import kernel.pseq.{EMPTY_SEQ, PSeqArena, pseq_arena_new, pseq_push, pseq_to_vec};
+import kernel.remap_classes.{ClassEdge, build_min_key_classes};
 import kernel.term.{TermArena, term_alloc, term_arena_new};
 import kernel.type_test.{eval_test_or_interval_set_store};
 import kernel.value_types.{TermId, ValArena, ValId, val_arena_new, val_bytes, val_get, val_i64};
@@ -119,67 +98,56 @@ import intern.interner.{interner_intern, interner_new};
 import num.int.convert.{int_to_i64};
 
 struct TypeTestFixture { store: CollStore, spec_val: ValId, arr_val: ValId }
-
 make_type_test_fixture(n: int) -> TypeTestFixture {
-  spec = [
-    90, 69, 68, 84, 89, 1, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0,
-    2, 3, 0, 0, 0, 0, 0, 0, 0, 0, 160, 134, 1, 0, 0, 0, 0, 0, 11, 0, 0, 0, 0,
-  ];
+  spec = [90, 69, 68, 84, 89, 1, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 2, 3, 0, 0, 0, 0, 0, 0, 0, 0, 160, 134, 1, 0, 0, 0, 0, 0, 11, 0, 0, 0, 0];
   (va1, spec_val) = val_bytes(val_arena_new(), spec);
-  built = loop i {
-    initial .va = va1; initial .xs: [ValId] = []; while i < n;
-    (va2, v) = val_i64(va, i); va' = va2; xs' = xs.push(v);
-  };
+  built = loop i { initial .va = va1; initial .xs: [ValId] = []; while i < n; (va2, v) = val_i64(va, i); va' = va2; xs' = xs.push(v); };
   (store, arr_val) = store_pvec_vals(coll_store_from_vals(built.va), built.xs);
   TypeTestFixture(store:, spec_val:, arr_val:)
 }
-
 struct MemoFixture { arena: TermArena, vals: ValArena, root: TermId, body: TermId }
-
 make_memo_fixture(n: int) -> MemoFixture {
   (it0, _atoms) = builtin_atoms_from_interner(interner_new());
-  (it1, sym_a) = interner_intern(it0, "a");
-  (_it2, sym_f) = interner_intern(it1, "f");
+  (it1, sym_a) = interner_intern(it0, "a"); (_it2, sym_f) = interner_intern(it1, "f");
   (va1, v1) = val_i64(val_arena_new(), 1);
-  (ta1, t_a) = term_alloc(term_arena_new(), #var(sym_a));
-  (ta2, t_1) = term_alloc(ta1, #lit(v1));
-  (ta3, body) = term_alloc(ta2, #prim(#add, [t_a, t_1]));
-  (ta4, t_lam) = term_alloc(ta3, #lambda([sym_a], body));
+  (ta1, t_a) = term_alloc(term_arena_new(), #var(sym_a)); (ta2, t_1) = term_alloc(ta1, #lit(v1));
+  (ta3, body) = term_alloc(ta2, #prim(#add, [t_a, t_1])); (ta4, t_lam) = term_alloc(ta3, #lambda([sym_a], body));
   (ta5, t_f) = term_alloc(ta4, #var(sym_f));
   chain = loop i {
     initial .ta = ta5; initial .va = va1; initial .acc = t_1; while i < n;
-    (va2, vi) = val_i64(va, i);
-    (tb1, t_i) = term_alloc(ta, #lit(vi));
-    (tb2, c1) = term_alloc(tb1, #app(t_f, [t_i]));
-    (tb3, c2) = term_alloc(tb2, #app(t_f, [t_i]));
-    (tb4, s1) = term_alloc(tb3, #prim(#add, [acc, c1]));
-    (tb5, s2) = term_alloc(tb4, #prim(#add, [s1, c2]));
+    (va2, vi) = val_i64(va, i); (tb1, t_i) = term_alloc(ta, #lit(vi));
+    (tb2, c1) = term_alloc(tb1, #app(t_f, [t_i])); (tb3, c2) = term_alloc(tb2, #app(t_f, [t_i]));
+    (tb4, s1) = term_alloc(tb3, #prim(#add, [acc, c1])); (tb5, s2) = term_alloc(tb4, #prim(#add, [s1, c2]));
     ta' = tb5; va' = va2; acc' = s2;
   };
   (ta_fin, root) = term_alloc(chain.ta, #letBind(sym_f, t_lam, chain.acc));
   MemoFixture(arena: ta_fin, vals: chain.va, root:, body:)
 }
-
-kernel_type_test_array_linear(fx: TypeTestFixture) -> int = match eval_test_or_interval_set_store(fx.store, [fx.spec_val, fx.arr_val]) {
-  #ok(st, v) -> match val_get(st.vals, v) { #bool(true) -> 1, _ -> 0 }, _ -> -1,
-};
-
+struct PSeqFixture { arena: PSeqArena, root: int }
+make_pseq_fixture(n: int) -> PSeqFixture {
+  st = loop i { initial .a = pseq_arena_new(16); initial .r = EMPTY_SEQ; while i < n; (a1, r1) = pseq_push(a, r, i); a' = a1; r' = r1; };
+  PSeqFixture(arena: st.a, root: st.r)
+}
+struct RemapFixture { va: ValArena, nodes: [ValId], edges: [ClassEdge], ivs: [IvTriple] }
+make_remap_fixture(n: int) -> RemapFixture {
+  ns = loop i { initial .va = val_arena_new(); initial .vs: [ValId] = []; while i < n + 2; (v1, vid) = val_i64(va, i); va' = v1; vs' = vs.push(vid); };
+  es = loop i { initial .out: [ClassEdge] = []; while i + 1 < n; out' = out.push(ClassEdge(a: ns.vs[i] else #outOfBounds -> ValId(raw: 0), b: ns.vs[i + 1] else #outOfBounds -> ValId(raw: 0))); }.out;
+  ivs = loop i { initial .out: [IvTriple] = []; while i < n; lo = ns.vs[i] else #outOfBounds -> ValId(raw: 0); hi = ns.vs[i + 2] else #outOfBounds -> ValId(raw: 0); out' = out.push(IvTriple(lo:, hi:, idx: i, val: lo)); }.out;
+  RemapFixture(va: ns.va, nodes: ns.vs.slice(0, n), edges: es, ivs:)
+}
+kernel_type_test_array_linear(fx: TypeTestFixture) -> int = match eval_test_or_interval_set_store(fx.store, [fx.spec_val, fx.arr_val]) { #ok(st, v) -> match val_get(st.vals, v) { #bool(true) -> 1, _ -> 0 }, _ -> -1 };
 kernel_memo_chain_linear(fx: MemoFixture) -> int {
   (_it, atoms) = builtin_atoms_from_interner(interner_new());
   tbl = FuncMemoTable(fn_bodies: func_memo_table_new().fn_bodies.set(fx.body.raw, 0));
-  s0 = eval_session_with_func_memo(
-    eval_session_new(fx.arena, fx.vals, Map(), memory_ports_new(), atoms, eval_config_default()), tbl,
-  );
+  s0 = eval_session_with_func_memo(eval_session_new(fx.arena, fx.vals, Map(), memory_ports_new(), atoms, eval_config_default()), tbl);
   match eval_session_eval(s0, fx.root) {
-    #ok(s1, v) -> {
-      (hits, _misses) = eval_session_memo_stats(s1);
-      val_i = match val_get(s1.store.vals, v) { #int(k) -> int_to_i64(k) else #none -> 0, _ -> 0 };
-      hits + (if val_i > 0 then 1 else 0)
-    },
+    #ok(s1, v) -> { (hits, _m) = eval_session_memo_stats(s1); vi = match val_get(s1.store.vals, v) { #int(k) -> int_to_i64(k) else #none -> 0, _ -> 0 }; hits + (if vi > 0 then 1 else 0) },
     _ -> -1,
   }
 }
-
+kernel_pseq_to_vec_linear(fx: PSeqFixture) -> int = pseq_to_vec(fx.arena, fx.root).len;
+kernel_remap_classes_nlogn(fx: RemapFixture) -> int { (va1, cls) = build_min_key_classes(fx.va, fx.nodes, fx.edges, opt_interner_none()); match val_get(va1, cls) { #family(fs) -> fs.len, _ -> -1 } }
+kernel_join_sweep_nlogn(fx: RemapFixture) -> int { (_, ov) = sweep_interval_overlaps(fx.va, fx.ivs, fx.ivs, true, opt_interner_none()); ov.len }
 main() -> int = 0;
 "#;
 
@@ -358,7 +326,7 @@ fn verify_and_log(name: &str, rep: &ScalingReport, mode: u8, max_ratio: f64) -> 
 fn pinned_delta_sync_l0_and_domains_scaling() -> TestRes {
     let jb = JitBench::compile(
         "delta_l0_dom_scale",
-        &["span", "ds", "domains"],
+        &["span", "hash", "ds", "domains"],
         SCALING_L0_DOM_ENTRY,
     )?;
     let mut rt = RtContext::default();
@@ -386,6 +354,11 @@ fn pinned_delta_sync_l0_and_domains_scaling() -> TestRes {
         mk("make_slash_str", 128, &mut rt)?,
         mk("make_slash_str", 1024, &mut rt)?,
     );
+    let (lm_s, lm_l) = (
+        mk("make_landmarks", 512, &mut rt)?,
+        mk("make_landmarks", 4096, &mut rt)?,
+    );
+    let (xof_s, xof_l) = (OwnedWord::int(256), OwnedWord::int(2048));
 
     let mut slash_rep = None;
     for &(name, small_n, pair, mode, max_r) in &[
@@ -395,6 +368,8 @@ fn pinned_delta_sync_l0_and_domains_scaling() -> TestRes {
         ("diff_scc_eq_chain_linear", 128, [&dg_s, &dg_l], 2, 10.5),
         ("preimage_rel_chain_nlogn", 32, [&rg_s, &rg_l], 2, 10.5),
         ("collapse_slash_linear", 128, [&sl_s, &sl_l], 2, 9.0),
+        ("blake3_xof_linear", 256, [&xof_s, &xof_l], 2, 9.0),
+        ("wto_landmarks_nlogn", 512, [&lm_s, &lm_l], 2, 10.5),
     ] {
         let fid = jb.func_id(name)?;
         let mut failed = false;
@@ -432,7 +407,9 @@ fn pinned_delta_sync_l0_and_domains_scaling() -> TestRes {
     );
     assert!(!q_failed && matches!(q_res, Err(BenchError::WorkLimitExceeded { .. })));
 
-    for w in [bs_s, bs_l, dm_s, dm_l, dg_s, dg_l, rg_s, rg_l, sl_s, sl_l] {
+    for w in [
+        bs_s, bs_l, dm_s, dm_l, dg_s, dg_l, rg_s, rg_l, sl_s, sl_l, lm_s, lm_l,
+    ] {
         rt.heap.release(w).map_err(|e| format!("{e:?}"))?;
     }
     assert_eq!(rt.heap.live_objects(), 0, "RtHeap leaked");
@@ -447,24 +424,38 @@ fn pinned_delta_sync_kernel_scaling() -> TestRes {
         SCALING_KERNEL_ENTRY,
     )?;
     let mut rt = RtContext::default();
-    let mk_tt = jb.func_id("make_type_test_fixture")?;
-    let mk_mm = jb.func_id("make_memo_fixture")?;
-    let tt_s = jb
-        .jit
-        .call_func_owned(mk_tt, &mut rt, &[&OwnedWord::int(64)])?;
-    let tt_l = jb
-        .jit
-        .call_func_owned(mk_tt, &mut rt, &[&OwnedWord::int(512)])?;
-    let mm_s = jb
-        .jit
-        .call_func_owned(mk_mm, &mut rt, &[&OwnedWord::int(16)])?;
-    let mm_l = jb
-        .jit
-        .call_func_owned(mk_mm, &mut rt, &[&OwnedWord::int(128)])?;
+    let mk = |name: &str, n: i64, r: &mut RtContext| -> Res<OwnedWord> {
+        let f = jb.func_id(name)?;
+        Ok(jb.jit.call_func_owned(f, r, &[&OwnedWord::int(n)])?)
+    };
+    let (tt_s, tt_l) = (
+        mk("make_type_test_fixture", 64, &mut rt)?,
+        mk("make_type_test_fixture", 512, &mut rt)?,
+    );
+    let (mm_s, mm_l) = (
+        mk("make_memo_fixture", 16, &mut rt)?,
+        mk("make_memo_fixture", 128, &mut rt)?,
+    );
+    let (ps_s, ps_l) = (
+        mk("make_pseq_fixture", 256, &mut rt)?,
+        mk("make_pseq_fixture", 2048, &mut rt)?,
+    );
+    let (rm_s, rm_l) = (
+        mk("make_remap_fixture", 512, &mut rt)?,
+        mk("make_remap_fixture", 4096, &mut rt)?,
+    );
 
-    for &(name, small_n, pair) in &[
-        ("kernel_type_test_array_linear", 64usize, [&tt_s, &tt_l]),
-        ("kernel_memo_chain_linear", 16, [&mm_s, &mm_l]),
+    for &(name, small_n, pair, max_r) in &[
+        (
+            "kernel_type_test_array_linear",
+            64usize,
+            [&tt_s, &tt_l],
+            10.5,
+        ),
+        ("kernel_memo_chain_linear", 16, [&mm_s, &mm_l], 10.5),
+        ("kernel_pseq_to_vec_linear", 256, [&ps_s, &ps_l], 9.0),
+        ("kernel_remap_classes_nlogn", 512, [&rm_s, &rm_l], 10.5),
+        ("kernel_join_sweep_nlogn", 512, [&rm_s, &rm_l], 10.5),
     ] {
         let fid = jb.func_id(name)?;
         let mut failed = false;
@@ -476,10 +467,10 @@ fn pinned_delta_sync_kernel_scaling() -> TestRes {
             |arg| jb.call_i64(fid, &mut rt, arg, &mut failed),
         )?;
         assert!(!failed, "[{name}] call failed");
-        verify_and_log(name, &rep, 2, 10.5)?;
+        verify_and_log(name, &rep, 2, max_r)?;
     }
 
-    for w in [tt_s, tt_l, mm_s, mm_l] {
+    for w in [tt_s, tt_l, mm_s, mm_l, ps_s, ps_l, rm_s, rm_l] {
         rt.heap.release(w).map_err(|e| format!("{e:?}"))?;
     }
     assert_eq!(rt.heap.live_objects(), 0, "RtHeap leaked");

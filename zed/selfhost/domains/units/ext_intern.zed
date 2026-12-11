@@ -22,8 +22,8 @@ str_cmp(a: Utf8String, b: Utf8String) -> Ordering {
   st = loop i {
     initial .ord: Ordering = #eq;
     while i < limit && ord == #eq;
-    ba = a.byte_at(i) else _ -> 0;
-    bb = b.byte_at(i) else _ -> 0;
+    ba = a.byte_at(i) else #outOfBounds -> 0;
+    bb = b.byte_at(i) else #outOfBounds -> 0;
     if ba < bb {
       ord' = #lt;
     } else if ba > bb {
@@ -134,7 +134,7 @@ uf_find_readonly(uf: UnionFind, x: int) -> int = loop {
   initial .cur = x;
   initial done = false;
   while !done;
-  p = uf.parent[cur] else _ -> cur;
+  p = uf.parent[cur] else #outOfBounds -> cur;
   if p == cur {
     done' = true;
   } else {
@@ -157,8 +157,8 @@ uf_find(uf: UnionFind, x: int) -> (UnionFind, int) {
     initial cur = x;
     initial .p = uf.parent;
     while cur != root;
-    nxt = p[cur] else _ -> root;
-    p' = p.set(cur, root) else _ -> [];
+    nxt = p[cur] else #outOfBounds -> root;
+    p' = p.set(cur, root) else #outOfBounds -> [];
     cur' = nxt;
   }.p;
   (uf with { parent = next_parent }, root)
@@ -177,17 +177,17 @@ uf_union(uf: UnionFind, a: int, b: int) -> (UnionFind, bool) {
   (uf1, ra) = uf_find(uf, a);
   (uf2, rb) = uf_find(uf1, b);
   if ra == rb { (uf2, false) } else {
-    rank_a = uf2.rank[ra] else _ -> 0;
-    rank_b = uf2.rank[rb] else _ -> 0;
+    rank_a = uf2.rank[ra] else #outOfBounds -> 0;
+    rank_b = uf2.rank[rb] else #outOfBounds -> 0;
     if rank_a < rank_b {
-      p2 = uf2.parent.set(ra, rb) else _ -> [];
+      p2 = uf2.parent.set(ra, rb) else #outOfBounds -> [];
       (uf2 with { parent = p2 }, true)
     } else if rank_a > rank_b {
-      p2 = uf2.parent.set(rb, ra) else _ -> [];
+      p2 = uf2.parent.set(rb, ra) else #outOfBounds -> [];
       (uf2 with { parent = p2 }, true)
     } else {
-      p2 = uf2.parent.set(rb, ra) else _ -> [];
-      r2 = uf2.rank.set(ra, rank_a + 1) else _ -> [];
+      p2 = uf2.parent.set(rb, ra) else #outOfBounds -> [];
+      r2 = uf2.rank.set(ra, rank_a + 1) else #outOfBounds -> [];
       (UnionFind(parent: p2, rank: r2), true)
     }
   }

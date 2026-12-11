@@ -385,7 +385,9 @@ apply_record_with(s: EvalSession, updates: [TermField], vals: [ValId], frames: [
               has_err' = true;
               miss_sym' = nm;
             } else {
-              es' = es.set(pos, RecordEntry(key: nm, val: nv)) else #outOfBounds -> es;
+              es' = if pos < es.len {
+                es.set(pos, RecordEntry(key: nm, val: nv)) else #outOfBounds -> []
+              } else { es };
             };
           };
           if st.has_err { #err(#missingField(st.miss_sym)) } else {

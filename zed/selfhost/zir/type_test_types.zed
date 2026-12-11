@@ -27,7 +27,13 @@ type TypeTestCarrier = #unit
   | #any
   | #never;
 
-/// Returns the canonical wire byte tag (`0..=17`) for `c`.
+/// Returns the canonical wire byte tag (`0..=17`) for [c].
+///
+/// ## Params
+/// - [c]: Runtime value carrier.
+///
+/// ## Returns
+/// Wire byte discriminant in `0..=17`.
 type_test_carrier_tag(c: TypeTestCarrier) -> int = match c {
   #unit -> 0,
   #bool -> 1,
@@ -71,7 +77,13 @@ local carrier_table() -> [TypeTestCarrier] = [
   #never,
 ];
 
-/// Decodes a wire carrier tag byte into `TypeTestCarrier`, or `#none`.
+/// Decodes a wire carrier tag byte [raw] into [TypeTestCarrier], or `#none`.
+///
+/// ## Params
+/// - [raw]: Candidate carrier tag byte.
+///
+/// ## Returns
+/// `#some(TypeTestCarrier)` when `0 <= raw <= 17`, else `#none`.
 type_test_carrier_from_u8(raw: int) -> #none | #some(TypeTestCarrier) {
   if raw < 0 || raw > 17 { #none } else {
     tbl = carrier_table();
@@ -79,13 +91,21 @@ type_test_carrier_from_u8(raw: int) -> #none | #some(TypeTestCarrier) {
   }
 }
 
-/// Closed inclusive `i64` interval `(lo, hi)` inside `#intSet`.
+/// Closed inclusive `i64` interval `[lo, hi]` inside `#intSet`.
+///
+/// ## Fields
+/// - [lo]: Inclusive lower bound.
+/// - [hi]: Inclusive upper bound (`>= lo`).
 struct TypeTestIntInterval { lo: int, hi: int }
 
 /// Record field requirement `(field_sym, node_idx)` inside `#record`.
+///
+/// ## Fields
+/// - [field_sym]: Interned field name symbol ID.
+/// - [node_idx]: Child predicate node index in `TypeTestSpec.nodes`.
 struct TypeTestFieldReq { field_sym: int, node_idx: int }
 
-/// Flat arena predicate node inside `TypeTestSpec` (zero recursive pointers).
+/// Flat arena predicate node inside [TypeTestSpec] (zero recursive pointers).
 type TypeTestNode = #carrier(TypeTestCarrier)
   | #boolLit(bool)
   | #intBound(OptInt, OptInt)
@@ -103,14 +123,32 @@ type TypeTestNode = #carrier(TypeTestCarrier)
   | #not(int);
 
 /// Self-contained iterative runtime type-test descriptor.
+///
+/// ## Fields
+/// - [negated]: `true` for negated checks (`is not T`).
+/// - [root]: Entry predicate index in [nodes].
+/// - [nodes]: Flat arena of [TypeTestNode] predicates.
 struct TypeTestSpec { negated: bool, root: int, nodes: [TypeTestNode] }
 
-/// Builds a single-node carrier `TypeTestSpec`.
+/// Builds a single-node carrier [TypeTestSpec].
+///
+/// ## Params
+/// - [carrier]: Carrier predicate to match.
+/// - [negated]: Whether to invert the predicate result.
+///
+/// ## Returns
+/// Single-node [TypeTestSpec] rooted at index `0`.
 type_test_spec_carrier(carrier: TypeTestCarrier, negated: bool) -> TypeTestSpec {
   TypeTestSpec(negated:, root: 0, nodes: [#carrier(carrier)])
 }
 
-/// Returns `true` when `bytes` starts with `type_test_spec_magic_bytes()`.
+/// Returns `true` when [bytes] starts with [type_test_spec_magic_bytes] (`ZEDTY\x01\x00\x00`).
+///
+/// ## Params
+/// - [bytes]: Raw candidate byte sequence.
+///
+/// ## Returns
+/// `true` iff `bytes.len >= 8` and the first 8 bytes equal the magic header.
 is_type_test_spec_bytes(bytes: [int]) -> bool {
   magic = type_test_spec_magic_bytes();
   if bytes.len < 8 { false } else {

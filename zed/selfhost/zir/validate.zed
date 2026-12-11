@@ -118,7 +118,7 @@ validate_module(m: ZirModule) -> #ok | #err(ZirError) {
 /// `#edgeFactTableMismatch`, `#nodeSpanTableMismatch`, `#funcOutOfBounds`, or the first error from the
 /// per-fact, keypath, remap, DDG-rank, intrinsic, or attached-plan checks.
 local check_tables_and_facts(m: ZirModule) -> #ok | #err(ZirError) {
-  entry_oob = match m.entry { #some(fid) -> fid >= m.funcs.len, #none -> false };
+  entry_oob = match m.entry { #some(fid) -> fid < 0 || fid >= m.funcs.len, #none -> false };
   if m.edge_facts.len != m.values.len {
     #err(#edgeFactTableMismatch(m.values.len, m.edge_facts.len))
   } else if m.node_spans.len != m.nodes.len {

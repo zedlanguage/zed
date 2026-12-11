@@ -88,7 +88,7 @@ gcd_normalize_eq(eq: AffineSize) -> #ok(eq: AffineSize) | #err(err: ShapeError) 
       acc' = gcd(acc, abs(t.coeff));
     };
   }.acc;
-  if g <= 1 { #ok(eq:) } else if (rem_euclid(eq.constant, g) else _ -> 0) != 0 {
+  if g <= 1 { #ok(eq:) } else if (rem_euclid(eq.constant, g) else #divByZero -> 0) != 0 {
     es = aff_display(eq);
     #err(
       err: shape_unsat_err(
@@ -97,12 +97,12 @@ gcd_normalize_eq(eq: AffineSize) -> #ok(eq: AffineSize) | #err(err: ShapeError) 
       ),
     )
   } else {
-    new_const = floor_div(eq.constant, g) else _ -> 0;
+    new_const = floor_div(eq.constant, g) else #divByZero -> 0;
     terms = loop i {
       initial .acc: [AffineTerm] = [];
       while i < eq.terms.len();
       t = eq.terms[i] else #outOfBounds -> AffineTerm(var: SizeVarId(raw: 0), coeff: 0);
-      acc' = acc.push(AffineTerm(var: t.var, coeff: floor_div(t.coeff, g) else _ -> 0));
+      acc' = acc.push(AffineTerm(var: t.var, coeff: floor_div(t.coeff, g) else #divByZero -> 0));
     }.acc;
     #ok(eq: aff_new(new_const, terms))
   }

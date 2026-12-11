@@ -67,6 +67,32 @@ local is_memo_scalar(va: ValArena, v: ValId) -> bool = match val_get(va, v) {
   _ -> false,
 };
 
+/// Appends all items of [xs] onto [stack] in `O(|xs|)` time without `.concat` copying.
+local push_val_slice(stack: [ValId], xs: [ValId]) -> [ValId] = loop i {
+  initial .s = stack;
+  while i < xs.len;
+  s' = s.push(xs[i] else #outOfBounds -> ValId(raw: 0));
+}.s;
+
+/// Pops the top [n] values off [out] in original left-to-right order in `O(n)` total time.
+local pop_n_vals(out: [ValId], n: int) -> ([ValId], [ValId]) {
+  empty_v: [ValId] = [];
+  popped = loop k {
+    initial .rem = out;
+    initial .rev: [ValId] = [];
+    while k < n;
+    (r1, v) = rem.pop() else #empty -> (empty_v, ValId(raw: 0));
+    rem' = r1;
+    rev' = rev.push(v);
+  };
+  elems = loop k {
+    initial .acc: [ValId] = [];
+    while k < popped.rev.len;
+    acc' = acc.push(popped.rev[popped.rev.len - 1 - k] else #outOfBounds -> ValId(raw: 0));
+  }.acc;
+  (popped.rem, elems)
+}
+
 /// Iteratively checks whether [root] contains any `#closure` value (`eval_memo.rs::value_contains_closure`).
 value_contains_closure(va: ValArena, root: ValId) -> bool {
   empty_v: [ValId] = [];
@@ -83,13 +109,13 @@ value_contains_closure(va: ValArena, root: ValId) -> bool {
         stack' = rest;
       },
       #tuple(xs) -> {
-        stack' = rest.concat(xs);
+        stack' = push_val_slice(rest, xs);
       },
       #keyPath(xs) -> {
-        stack' = rest.concat(xs);
+        stack' = push_val_slice(rest, xs);
       },
       #atom(_, xs) -> {
-        stack' = rest.concat(xs);
+        stack' = push_val_slice(rest, xs);
       },
       #record(fs) -> {
         stack' = loop i {
@@ -185,23 +211,22 @@ local push_memo_val(store: CollStore, va: ValArena, val: ValId, work: [MemoStep]
 /// Finishes one compound reconstruction frame of [resolve_for_memo_hash].
 local finish_memo_step(step: MemoStep, va: ValArena, out: [ValId]) -> (bool, ValArena, [ValId]) = match step {
   #finishTuple(n) -> if out.len < n { (false, va, out) } else {
-    st = out.len - n;
-    (va1, tv) = val_tuple(va, out.slice(st, out.len));
-    (true, va1, out.slice(0, st).push(tv))
+    (rem, elems) = pop_n_vals(out, n);
+    (va1, tv) = val_tuple(va, elems);
+    (true, va1, rem.push(tv))
   },
   #finishKeyPath(n) -> if out.len < n { (false, va, out) } else {
-    st = out.len - n;
-    (va1, kv) = val_keypath(va, out.slice(st, out.len));
-    (true, va1, out.slice(0, st).push(kv))
+    (rem, elems) = pop_n_vals(out, n);
+    (va1, kv) = val_keypath(va, elems);
+    (true, va1, rem.push(kv))
   },
   #finishAtom(name, n) -> if out.len < n { (false, va, out) } else {
-    st = out.len - n;
-    (va1, av) = val_atom_payload(va, name, out.slice(st, out.len));
-    (true, va1, out.slice(0, st).push(av))
+    (rem, elems) = pop_n_vals(out, n);
+    (va1, av) = val_atom_payload(va, name, elems);
+    (true, va1, rem.push(av))
   },
   #finishRecord(keys) -> if out.len < keys.len { (false, va, out) } else {
-    st = out.len - keys.len;
-    vals = out.slice(st, out.len);
+    (rem, vals) = pop_n_vals(out, keys.len);
     es = loop i {
       initial .acc: [RecordEntry] = [];
       while i < keys.len;
@@ -210,11 +235,10 @@ local finish_memo_step(step: MemoStep, va: ValArena, out: [ValId]) -> (bool, Val
       acc' = acc.push(RecordEntry(key: k, val: v));
     }.acc;
     (va1, rv) = val_record_new(va, es);
-    (true, va1, out.slice(0, st).push(rv))
+    (true, va1, rem.push(rv))
   },
   #finishFamily(n) -> if out.len < n * 2 { (false, va, out) } else {
-    st = out.len - n * 2;
-    pairs = out.slice(st, out.len);
+    (rem, pairs) = pop_n_vals(out, n * 2);
     es = loop i {
       initial .acc: [FamilyEntry] = [];
       while i < n;
@@ -223,7 +247,7 @@ local finish_memo_step(step: MemoStep, va: ValArena, out: [ValId]) -> (bool, Val
       acc' = acc.push(FamilyEntry(key: k, val: v));
     }.acc;
     (va1, fv) = val_family_new(va, es);
-    (true, va1, out.slice(0, st).push(fv))
+    (true, va1, rem.push(fv))
   },
   _ -> (false, va, out),
 };

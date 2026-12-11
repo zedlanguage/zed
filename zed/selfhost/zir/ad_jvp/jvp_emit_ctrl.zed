@@ -33,7 +33,7 @@ import zir.arr.{OptInt};
 /// - [target]: direct or indirect [ApplyTarget].
 /// - [inputs]: call argument (plus callee if indirect) `ValueId`s.
 /// - [out_facts]: result [EdgeFact] slice.
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Pair `(builder, out_vals)`.
@@ -59,7 +59,7 @@ jb_emit_apply(
 /// - [result_count]: result count yielded by [body].
 /// - [captures]: captured outer `ValueId`s.
 /// - [fact]: closure [EdgeFact].
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Pair `(builder, closure_val)`.
@@ -95,7 +95,7 @@ jb_emit_lambda(
 /// - [inputs]: forwarded `ValueId`s.
 /// - [branches]: branch `RegionId`s.
 /// - [out_facts]: output [EdgeFact] slice.
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Pair `(builder, out_vals)`.
@@ -128,7 +128,7 @@ jb_emit_gamma(
 /// - [body]: loop body `RegionId`.
 /// - [inputs]: initial loop-carried `ValueId`s.
 /// - [out_facts]: output [EdgeFact] slice.
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Pair `(builder, out_vals)`.
@@ -150,7 +150,7 @@ jb_emit_theta(b: JvpBuilder, region: int, body: int, inputs: [int], out_facts: [
 /// - [default_arm]: optional fallback handler `RegionId`.
 /// - [inputs]: forwarded `ValueId`s.
 /// - [out_facts]: output [EdgeFact] slice.
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Pair `(builder, out_vals)`.
@@ -183,7 +183,7 @@ jb_emit_else_handle(
 /// - [b]: active [JvpBuilder].
 /// - [region]: enclosing `RegionId`.
 /// - [values]: returned `ValueId`s.
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Updated [JvpBuilder].

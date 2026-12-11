@@ -33,7 +33,7 @@ import span.types.{Span};
 /// - [op]: scalar arithmetic [PrimOp].
 /// - [carrier]: inferred continuous [ScalarCarrier].
 /// - [orig_inputs]: source operand `ValueId` list.
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// [DualRes].

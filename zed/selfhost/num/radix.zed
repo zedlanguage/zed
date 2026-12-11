@@ -51,11 +51,11 @@ local radix_histogram(src: [RadixEntry], shift: int[0..]) -> { counts: [int], un
     initial .counts = zero_counts(256);
     initial .uniform = false;
     while i < n;
-    e = src[i] else _ -> RadixEntry(key: 0, payload: 0);
+    e = src[i] else #outOfBounds -> RadixEntry(key: 0, payload: 0);
     bucket = bitAnd(shr(e.key, shift), 255);
-    c = (counts[bucket] else _ -> 0) + 1;
+    c = (counts[bucket] else #outOfBounds -> 0) + 1;
     // Empty fallback guarantees `counts` remains RC=1 for in-place Perceus mutation.
-    counts' = counts.set(bucket, c) else _ -> [];
+    counts' = counts.set(bucket, c) else #outOfBounds -> [];
     if c == n {
       uniform' = true;
     };
@@ -75,8 +75,8 @@ local radix_prefix_sum(counts: [int]) -> [int] = loop b {
   initial .offsets = counts;
   initial sum = 0;
   while b < 256;
-  c = offsets[b] else _ -> 0;
-  offsets' = offsets.set(b, sum) else _ -> [];
+  c = offsets[b] else #outOfBounds -> 0;
+  offsets' = offsets.set(b, sum) else #outOfBounds -> [];
   sum' = sum + c;
 }.offsets;
 
@@ -99,12 +99,12 @@ local radix_scatter(
   initial .out = dst;
   initial offs = offsets;
   while i < src.len;
-  e = src[i] else _ -> RadixEntry(key: 0, payload: 0);
+  e = src[i] else #outOfBounds -> RadixEntry(key: 0, payload: 0);
   bucket = bitAnd(shr(e.key, shift), 255);
-  pos = offs[bucket] else _ -> 0;
+  pos = offs[bucket] else #outOfBounds -> 0;
   // Both `out` and `offs` stay uniquely owned (RC=1) via empty fallbacks.
-  out' = out.set(pos, e) else _ -> [];
-  offs' = offs.set(bucket, pos + 1) else _ -> [];
+  out' = out.set(pos, e) else #outOfBounds -> [];
+  offs' = offs.set(bucket, pos + 1) else #outOfBounds -> [];
 }.out;
 
 /// Stably sorts [entries] in ascending order of `entry.key` across [passes] 8-bit LSD passes.

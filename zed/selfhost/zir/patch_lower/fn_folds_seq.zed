@@ -37,7 +37,7 @@ import span.types.{Span};
 /// ## Fields
 /// - [app]: updated [ZirAppender].
 /// - [atoms]: updated [LowerAtoms].
-/// - [interner]: updated [StringInterner].
+/// - [interner]: updated `StringInterner`.
 /// - [entries]: updated `(origin_key, val)` array `ValueId`.
 /// - [deleted_ranks]: updated out-of-band `Map(Int, Bool)` deleted-ranks `ValueId`.
 struct SeqEntryUpdateOut {
@@ -69,8 +69,8 @@ struct SeqEntryUpdateOut {
 /// - [pair_fact]: `(origin_key, elem_val)` tuple [EdgeFact].
 /// - [val_fact]: element [EdgeFact].
 /// - [atoms]: lowering atom registry.
-/// - [interner]: active string [StringInterner].
-/// - [span]: source [Span].
+/// - [interner]: active string `StringInterner`.
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// [SeqEntryUpdateOut] holding updated `(entries, deleted_ranks)` and builder state.
@@ -136,7 +136,7 @@ emit_seq_entry_update_at_rank(
 /// - [del_fact]: deleted-ranks map [EdgeFact].
 /// - [pair_fact]: entry tuple [EdgeFact].
 /// - [val_fact]: element [EdgeFact].
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Triple `(next_appender, next_entries, next_deleted_ranks)`.

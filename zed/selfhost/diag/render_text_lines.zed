@@ -235,7 +235,7 @@ local render_long_line_windows(
 ///
 /// ## Params
 /// - [severity]: Diagnostic [Severity].
-/// - [file]: Owning [SourceFile].
+/// - [file]: Owning `SourceFile`.
 /// - [line_no]: One-based line number.
 /// - [gutter_w]: Gutter column width.
 /// - [resolved]: Resolved labels array.
@@ -298,7 +298,7 @@ local render_source_line(
 ///
 /// ## Params
 /// - [resolved]: Resolved labels belonging to [file].
-/// - [file]: Owning [SourceFile].
+/// - [file]: Owning `SourceFile`.
 /// - [p]: Active [Palette].
 ///
 /// ## Returns
@@ -346,12 +346,12 @@ local build_file_group_header(resolved: [ResolvedLabel], file: SourceFile, p: Pa
     ++ "\n";
 }
 
-/// Renders all labels belonging to one [SourceFile] group with gutter arrows and omission gaps.
+/// Renders all labels belonging to one `SourceFile` group with gutter arrows and omission gaps.
 ///
 /// ## Params
 /// - [severity]: Diagnostic [Severity].
 /// - [labels]: Sorted [Label] group sharing one `FileId`.
-/// - [file]: Owning [SourceFile].
+/// - [file]: Owning `SourceFile`.
 /// - [p]: Active [Palette].
 ///
 /// ## Returns

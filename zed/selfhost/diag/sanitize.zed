@@ -116,7 +116,7 @@ sanitize_inline(text: Utf8String) -> Utf8String {
   clean_ascii = loop i {
     initial .ok = true;
     while i < n && ok;
-    b = text.byte_at(i) else _ -> 0;
+    b = text.byte_at(i) else #outOfBounds -> 0;
     if b < 32 || b > 126 {
       ok' = false;
     };
@@ -169,7 +169,7 @@ window_contains_label_focus(
 /// Zero-based display-cell column in [win].
 window_col_for_byte(win: SanitizedWindow, line_byte: int) -> int {
   clamped = min(max(line_byte, win.win_start), win.win_end);
-  win.byte_to_col[clamped - win.win_start] else _ -> 0
+  win.byte_to_col[clamped - win.win_start] else #outOfBounds -> 0
 }
 
 /// Computes `(pad, width)` for a half-open line-relative byte span inside [win].

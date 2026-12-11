@@ -6,7 +6,7 @@
 
 import zir.error.{ZirError};
 
-import zir.ir.{Node, ZirModule, zir_else_arms, zir_region_pool_slice};
+import zir.ir.{Node, ZirModule, zir_else_arms, zir_module_new, zir_region_pool_slice};
 
 import zir.ir_ids.{ConstId, NodeId, RegionId, ValueId};
 
@@ -37,6 +37,7 @@ type KindRes = #ok((NodeKind, [OptInt], ZirModule)) | #err(ZirError);
 /// ## Returns
 /// `#ok(updated_shaken)` or `#err(ZirError)`.
 rebuild_nodes(m: ZirModule, maps: RemapTables, shaken: ZirModule) -> #ok(ZirModule) | #err(ZirError) {
+  empty_cr: [OptInt] = [];
   st = loop nid {
     initial .cur = shaken;
     initial .const_remap = fill_opt_ints(m.consts.len);
@@ -46,7 +47,8 @@ rebuild_nodes(m: ZirModule, maps: RemapTables, shaken: ZirModule) -> #ok(ZirModu
       #some(_) -> match m.nodes[nid] {
         #outOfBounds -> (cur, const_remap, err),
         node -> match rebuild_one_node(m, nid, node, maps, const_remap, cur) {
-          #err(e) -> (cur, const_remap, #some(e)),
+          // Do not reference `cur`/`const_remap` in `#err`: keeps them linearly owned (`RC=1`).
+          #err(e) -> (zir_module_new(), empty_cr, #some(e)),
           #ok(res) -> (res[1], res[0], err),
         },
       },
@@ -77,29 +79,33 @@ local rebuild_one_node(
   shaken: ZirModule,
 ) -> #ok(([OptInt], ZirModule)) | #err(ZirError) = match remap_region(maps, node.region) {
   #err(e) -> #err(e),
-  #ok(new_reg) -> match copy_value_span(m, node.inputs, maps, shaken.value_pool) {
-    #err(e) -> #err(e),
-    #ok(in_res) -> match copy_value_span(m, node.outputs, maps, in_res[0]) {
+  #ok(new_reg) -> {
+    // Detach `value_pool` before appending inputs/outputs so PVec updates stay `RC=1`.
+    vp0 = shaken.value_pool;
+    s0 = shaken with { value_pool = [] };
+    match copy_value_span(m, node.inputs, maps, vp0) {
       #err(e) -> #err(e),
-      #ok(out_res) -> match remap_node_kind(
-        m,
-        node.kind,
-        maps,
-        const_remap,
-        shaken with { value_pool = out_res[0] },
-      ) {
+      #ok((vp1, in_span)) -> match copy_value_span(m, node.outputs, maps, vp1) {
         #err(e) -> #err(e),
-        #ok(k_res) -> {
-          sp = m.node_spans[nid] else #outOfBounds -> span_synthetic();
-          new_node = Node(region: new_reg, kind: k_res[0], inputs: in_res[1], outputs: out_res[1]);
-          s2 = k_res[2] with {
-            nodes = k_res[2].nodes.push(new_node),
-            node_spans = k_res[2].node_spans.push(sp),
-          };
-          #ok((k_res[1], s2))
+        #ok((vp2, out_span)) -> match remap_node_kind(
+          m,
+          node.kind,
+          maps,
+          const_remap,
+          s0 with { value_pool = vp2 },
+        ) {
+          #err(e) -> #err(e),
+          #ok((new_kind, cr1, s1)) -> {
+            sp = m.node_spans[nid] else #outOfBounds -> span_synthetic();
+            new_node = Node(region: new_reg, kind: new_kind, inputs: in_span, outputs: out_span);
+            ns0 = s1.nodes;
+            sps0 = s1.node_spans;
+            s2 = s1 with { nodes = [], node_spans = [] };
+            #ok((cr1, s2 with { nodes = ns0.push(new_node), node_spans = sps0.push(sp) }))
+          },
         },
       },
-    },
+    }
   },
 };
 
@@ -126,16 +132,22 @@ local remap_node_kind(
   #lambda(body, pc, rc) -> #ok((#lambda(remap_tables_live_region(maps, body), pc, rc), const_remap, shaken)),
   #theta(body) -> #ok((#theta(remap_tables_live_region(maps, body)), const_remap, shaken)),
   #gamma(branches) -> {
-    r = copy_live_region_span(m, branches, maps, shaken.region_pool);
-    #ok((#gamma(r[1]), const_remap, shaken with { region_pool = r[0] }))
+    rp0 = shaken.region_pool;
+    s0 = shaken with { region_pool = [] };
+    (rp1, rspan) = copy_live_region_span(m, branches, maps, rp0);
+    #ok((#gamma(rspan), const_remap, s0 with { region_pool = rp1 }))
   },
   #parBool(op, full_scan, branches) -> {
-    r = copy_live_region_span(m, branches, maps, shaken.region_pool);
-    #ok((#parBool(op, full_scan, r[1]), const_remap, shaken with { region_pool = r[0] }))
+    rp0 = shaken.region_pool;
+    s0 = shaken with { region_pool = [] };
+    (rp1, rspan) = copy_live_region_span(m, branches, maps, rp0);
+    #ok((#parBool(op, full_scan, rspan), const_remap, s0 with { region_pool = rp1 }))
   },
   #parFork(join_mode, fork_mode, mask, branches) -> {
-    r = copy_live_region_span(m, branches, maps, shaken.region_pool);
-    #ok((#parFork(join_mode, fork_mode, mask, r[1]), const_remap, shaken with { region_pool = r[0] }))
+    rp0 = shaken.region_pool;
+    s0 = shaken with { region_pool = [] };
+    (rp1, rspan) = copy_live_region_span(m, branches, maps, rp0);
+    #ok((#parFork(join_mode, fork_mode, mask, rspan), const_remap, s0 with { region_pool = rp1 }))
   },
   #dagSchedule(fork_mode, chunks, idx) -> remap_dag_schedule_kind(
     m,
@@ -184,8 +196,10 @@ local remap_dag_schedule_kind(
     #invalidAttachedPlan("dag_schedule", schedule_idx, "DagSchedule schedule_idx unmapped or out of bounds"),
   ),
   #some(new_idx) -> {
-    r = copy_live_region_span(m, chunks, maps, shaken.region_pool);
-    #ok((#dagSchedule(fork_mode, r[1], new_idx), const_remap, shaken with { region_pool = r[0] }))
+    rp0 = shaken.region_pool;
+    s0 = shaken with { region_pool = [] };
+    (rp1, rspan) = copy_live_region_span(m, chunks, maps, rp0);
+    #ok((#dagSchedule(fork_mode, rspan, new_idx), const_remap, s0 with { region_pool = rp1 }))
   },
 };
 
@@ -235,15 +249,17 @@ local remap_else_handle(
 /// [shaken] with the arms appended.
 local shaken_with_arms(m: ZirModule, arms: IdSpan, maps: RemapTables, shaken: ZirModule) -> ZirModule {
   arm_slice: [ElseArm] = match zir_else_arms(m, arms) { #none -> [], #some(xs) -> xs };
+  ep0 = shaken.else_arm_pool;
+  s0 = shaken with { else_arm_pool = [] };
   pool = loop i {
-    initial .acc = shaken.else_arm_pool;
+    initial .acc = ep0;
     while i < arm_slice.len;
     acc' = match arm_slice[i] {
       #outOfBounds -> acc,
       arm -> acc.push(ElseArm(atom: arm.atom, handler: remap_tables_live_region(maps, arm.handler))),
     };
   }.acc;
-  shaken with { else_arm_pool = pool }
+  s0 with { else_arm_pool = pool }
 }
 
 /// Returns the new id of constant [cid], copying it into `shaken.consts` on first use (Rust
@@ -267,12 +283,14 @@ local remap_or_insert_const(
   val -> match const_remap[cid] {
     #some(existing) -> #ok((#constVal(existing), const_remap, shaken)),
     (#none | #outOfBounds) -> {
-      new_cid = shaken.consts.len;
+      cs0 = shaken.consts;
+      s0 = shaken with { consts = [] };
+      new_cid = cs0.len;
       #ok(
         (
           #constVal(new_cid),
           set_opt_int(const_remap, cid, #some(new_cid)),
-          shaken with { consts = shaken.consts.push(val) },
+          s0 with { consts = cs0.push(val) },
         ),
       )
     },
@@ -295,6 +313,8 @@ local copy_value_span(m: ZirModule, span: IdSpan, maps: RemapTables, dst_pool: [
   | #err(ZirError) = if !id_span_in_bounds(span, m.value_pool.len) {
   #err(#poolRangeOutOfBounds("value_pool", span.start, span.len, m.value_pool.len))
 } else {
+  // Capture `start_len` before moving `dst_pool` into the loop so `dst_pool` stays `RC=1`.
+  start_len = dst_pool.len;
   st = loop i {
     initial .pool = dst_pool;
     initial .err: #none | #some(ZirError) = #none;
@@ -304,7 +324,7 @@ local copy_value_span(m: ZirModule, span: IdSpan, maps: RemapTables, dst_pool: [
       vid -> match remap_value(maps, vid) { #err(e) -> (pool, #some(e)), #ok(nv) -> (pool.push(nv), err) },
     };
   };
-  match st.err { #some(e) -> #err(e), #none -> #ok((st.pool, id_span_new(dst_pool.len, span.len))) }
+  match st.err { #some(e) -> #err(e), #none -> #ok((st.pool, id_span_new(start_len, span.len))) }
 };
 
 /// Copies the `region_pool` slice [span] into [dst_pool], remapping each live region (Rust

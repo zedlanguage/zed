@@ -294,10 +294,10 @@ sort_rank_vertices(xs: [RankVertex]) -> [RankVertex] {
 /// - [untouched]: Number of untouched vertices remaining at the front of the cell.
 /// - [idx]: Start offset of target cell's touched vertices in [touched_verts].
 /// - [end]: Exclusive end offset in [touched_verts].
-/// - [trace]: Owned refinement trace [FramedHasher].
+/// - [trace]: Owned refinement trace `FramedHasher`.
 ///
 /// ## Returns
-/// Updated [FramedHasher].
+/// Updated `FramedHasher`.
 write_split_trace(
   touched_verts: [int],
   vert_sigs: [[DirEdge]],

@@ -173,7 +173,7 @@ try_surface_eq(va: ValArena, lhs: ValId, rhs: ValId) -> bool | #none {
 /// Mirrors `value.rs::surface_eq`.
 surface_eq(va: ValArena, lhs: ValId, rhs: ValId) -> bool = try_surface_eq(va, lhs, rhs) else #none -> false;
 
-/// Converts a total [Ord] into a [SurfaceOrdering] or `#cont` when equal.
+/// Converts a total `Ord` into a [SurfaceOrdering] or `#cont` when equal.
 ord_to_surf(o: Ord) -> SurfaceOrdering | #cont = match o { #lt -> #less, #gt -> #greater, #eq -> #cont };
 
 /// Compares one surface-value pair step, returning updated `(stack, out)` status.
@@ -263,7 +263,11 @@ is_min_max_carrier(va: ValArena, val: ValId) -> bool {
         stack' = rest;
       },
       #tuple(xs) -> {
-        stack' = rest.concat(xs);
+        stack' = loop i {
+          initial .s = rest;
+          while i < xs.len;
+          s' = s.push(xs[i] else #outOfBounds -> ValId(raw: 0));
+        }.s;
       },
       _ -> {
         stack' = empty_v;

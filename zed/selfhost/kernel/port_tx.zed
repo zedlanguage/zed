@@ -114,7 +114,9 @@ ports_push(
       top_idx = ports.tx_stack.len - 1;
       empty_bp: [BufferedPush] = [];
       top = ports.tx_stack[top_idx] else #outOfBounds -> empty_bp;
-      tx1 = ports.tx_stack.set(top_idx, top.push(buf)) else #outOfBounds -> ports.tx_stack;
+      // Clear `tx_stack[top_idx]` before pushing so `top` drops to `RC=1` for O(1) in-place push.
+      cleared: [[BufferedPush]] = ports.tx_stack.set(top_idx, empty_bp) else #outOfBounds -> [];
+      tx1: [[BufferedPush]] = cleared.set(top_idx, top.push(buf)) else #outOfBounds -> [];
       (va1, ok_v) = val_atom(va, atoms.ok);
       p1 = MemoryPorts(
         pmaps: ports.pmaps,
@@ -217,6 +219,7 @@ ports_apply_committed(
     top_idx = ports.tx_stack.len - 1;
     empty_bp: [BufferedPush] = [];
     top0 = ports.tx_stack[top_idx] else #outOfBounds -> empty_bp;
+    cleared: [[BufferedPush]] = ports.tx_stack.set(top_idx, empty_bp) else #outOfBounds -> [];
     upd = loop i {
       initial .frame = top0;
       initial .pc = ports.pending_counts;
@@ -226,7 +229,7 @@ ports_apply_committed(
       frame' = frame.push(bp);
       pc' = pc.set(bp.port.raw, cnt + 1);
     };
-    tx1 = ports.tx_stack.set(top_idx, upd.frame) else #outOfBounds -> ports.tx_stack;
+    tx1: [[BufferedPush]] = cleared.set(top_idx, upd.frame) else #outOfBounds -> [];
     #ok(
       va,
       MemoryPorts(

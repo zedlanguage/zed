@@ -20,6 +20,7 @@ import zir.ad_jvp.state.{
   JvpState,
   LambdaDualMode,
   jvp_is_region_kinky,
+  jvp_check_mapped_vals,
   jvp_lookup_dual,
   jvp_record_dual,
 };
@@ -74,7 +75,7 @@ local struct LambdaBodySpecs {
 /// - [result_count]: original result count.
 /// - [captures]: captured outer `ValueId`s.
 /// - [outputs]: source output `ValueId` list (expected length 1).
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Updated [JvpState].
@@ -90,7 +91,7 @@ translate_lambda(
   span: Span,
 ) -> JvpState {
   ex = jb_expect_1(st.builder, outputs, nid, "Lambda expects 1 output");
-  st1 = st with { builder = ex[0] };
+  st1 = jvp_check_mapped_vals(st with { builder = ex[0] }, captures, nid);
   orig_out = ex[1];
   caps = collect_lambda_captures(st1, jvp_rid, captures, span);
   cap_has_kink = loop i {
@@ -141,7 +142,7 @@ translate_lambda(
 /// - [st]: active [JvpState].
 /// - [jvp_rid]: enclosing JVP `RegionId`.
 /// - [captures]: captured source `ValueId`s.
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Populated [LambdaCaptures].

@@ -47,22 +47,22 @@ f32_to_canon_bits(v: f64) -> int {
   }
 }
 
-/// Constructs a canonical [CanonF64] with its IEEE 754 binary64 bit pattern.
+/// Constructs a canonical `CanonF64` with its IEEE 754 binary64 bit pattern.
 ///
 /// ## Params
 /// - [v]: native `f64` scalar.
 ///
 /// ## Returns
-/// Canonical [CanonF64] payload.
+/// Canonical `CanonF64` payload.
 canon_f64_from_val(v: f64) -> CanonF64 = canon_f64_from_bits(f64_to_bits(v));
 
-/// Constructs a canonical [CanonF32] with its IEEE 754 binary32 bit pattern.
+/// Constructs a canonical `CanonF32` with its IEEE 754 binary32 bit pattern.
 ///
 /// ## Params
 /// - [v]: widened `f64` scalar.
 ///
 /// ## Returns
-/// Canonical [CanonF32] payload.
+/// Canonical `CanonF32` payload.
 canon_f32_from_val(v: f64) -> CanonF32 = canon_f32_from_bits(f32_to_canon_bits(v));
 
 /// Converts an integer [n] into a constant literal of carrier [c] (`ScalarCarrier::int_const`).

@@ -222,7 +222,7 @@ uterm_pow(t: UnitTerm, exp: Rat) -> UnitTerm = if rat_is_zero(exp) { uterm_one()
 /// ## Returns
 /// Square-root [UnitTerm].
 uterm_sqrt(t: UnitTerm) -> UnitTerm {
-  half = rat_new(1, 2) else _ -> rat_zero();
+  half = rat_new(1, 2) else #divByZero -> rat_zero();
   uterm_pow(t, half)
 }
 

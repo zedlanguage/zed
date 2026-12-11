@@ -108,7 +108,7 @@ revolve_opt_split(n: int, c: int) -> int {
 ///
 /// ## Params
 /// - [st]: active [VjpState].
-/// - [span]: synthetic or loop source [Span].
+/// - [span]: synthetic or loop source `Span`.
 ///
 /// ## Returns
 /// Pair `(updated_state, RevolveZirHelpers)`.
@@ -127,7 +127,7 @@ ensure_revolve_helpers(st: VjpState, span: Span) -> (VjpState, RevolveZirHelpers
 ///
 /// ## Params
 /// - [st]: active [VjpState].
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Pair `(updated_state, beta_fid)`.
@@ -167,7 +167,7 @@ local emit_revolve_beta_fn(st: VjpState, span: Span) -> (VjpState, int) {
 /// - [parent]: enclosing branch `RegionId`.
 /// - [c]: slot count `ValueId`.
 /// - [r]: repetition count `ValueId`.
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Pair `(updated_state, result_val)`.
@@ -224,7 +224,7 @@ local emit_beta_loop(st: VjpState, parent: int, c: int, r: int, span: Span) -> (
 /// ## Params
 /// - [st]: active [VjpState].
 /// - [beta_fn]: previously emitted `revolve_beta` `FuncId`.
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Pair `(updated_state, min_reps_fid)`.
@@ -283,7 +283,7 @@ local emit_revolve_min_reps_fn(st: VjpState, beta_fn: int, span: Span) -> (VjpSt
 /// - [st]: active [VjpState].
 /// - [beta_fn]: `revolve_beta` `FuncId`.
 /// - [min_reps_fn]: `revolve_min_reps` `FuncId`.
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Pair `(updated_state, delta_fid)`.
@@ -331,7 +331,7 @@ local emit_revolve_delta_fn(st: VjpState, beta_fn: int, min_reps_fn: int, span: 
 /// - [cond]: boolean predicate `ValueId`.
 /// - [when_true]: integer `ValueId` returned when [cond] is `true`.
 /// - [when_false]: integer `ValueId` returned when [cond] is `false`.
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Pair `(updated_state, selected_int_val)`.

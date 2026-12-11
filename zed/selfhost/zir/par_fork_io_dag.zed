@@ -237,7 +237,7 @@ local kahn_topo_sort(index: int, n: int, adj: [[int]], indeg: [int]) -> [int] | 
   }
 }
 
-/// Allocates `n` empty [BitSet] ancestor sets.
+/// Allocates `n` empty `BitSet` ancestor sets.
 local fill_empty_bitsets(n: int) -> [BitSet] {
   loop i {
     initial .out: [BitSet] = [];

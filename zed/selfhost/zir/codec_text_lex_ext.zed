@@ -311,7 +311,7 @@ text_lexer_parse_hex_bytes(lex: TextLexer) -> (TextLexer, [int]) | #err(CodecErr
   }
 }
 
-/// Parses a [Span] S-expression (`(span synthetic)` or `(span file start end)`).
+/// Parses a `Span` S-expression (`(span synthetic)` or `(span file start end)`).
 ///
 /// ## Params
 /// - [lex]: Text lexer cursor.

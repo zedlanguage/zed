@@ -85,7 +85,7 @@ local inline_has(xs: [int], raw: int) -> bool = loop i {
   // Linear scan of at most 16 entries; `found` stops the scan at the first match.
   initial .found = false;
   while i < xs.len && !found;
-  if (xs[i] else _ -> -1) == raw {
+  if (xs[i] else #outOfBounds -> -1) == raw {
     found' = true;
   };
 }.found;
@@ -124,7 +124,7 @@ seen_syms_insert(seen: SeenSyms, sym: SymId) -> (SeenSyms, bool) = if !seen.spil
     m0 = loop i {
       initial .m: Map(int, bool) = Map();
       while i < seen.inline.len;
-      m' = m.set(seen.inline[i] else _ -> 0, true);
+      m' = m.set(seen.inline[i] else #outOfBounds -> 0, true);
     }.m;
     (SeenSyms(inline: [], spill: m0.set(sym.raw, true), spilled: true), true)
   }
@@ -197,7 +197,7 @@ local dummy_sugg() -> Suggestion = Suggestion(sym: SymId(raw: 0), distance: 0, k
 /// Updated suggestion array.
 local set_sugg(items: [Suggestion], idx: int, val: Suggestion) -> [Suggestion] = if idx >= 0
   // An out-of-range index leaves the array unchanged.
-  && idx < items.len { items.set(idx, val) else _ -> [] } else { items };
+  && idx < items.len { items.set(idx, val) else #outOfBounds -> [] } else { items };
 
 /// Restores the binary max-heap property upward from [idx0] in `$O(\log k)$` time.
 ///
@@ -217,8 +217,8 @@ local sift_up_max(it: StringInterner, heap0: [Suggestion], idx0: int) -> [Sugges
   while idx > 0;
   // Swap with the parent while the entry ranks worse than it, so the worst entry rises to the root.
   parent = (idx - 1) div 2;
-  hi = h[idx] else _ -> dummy_sugg();
-  hp = h[parent] else _ -> dummy_sugg();
+  hi = h[idx] else #outOfBounds -> dummy_sugg();
+  hp = h[parent] else #outOfBounds -> dummy_sugg();
   if cmp_suggestion(it, hi, hp) > 0 {
     h1 = set_sugg(h, idx, hp);
     h' = set_sugg(h1, parent, hi);
@@ -253,13 +253,13 @@ local sift_down_max(it: StringInterner, heap0: [Suggestion], idx0: int, limit: i
     done' = true;
   } else {
     right = left + 1;
-    hl = h[left] else _ -> dummy_sugg();
+    hl = h[left] else #outOfBounds -> dummy_sugg();
     // Pick the worse-ranked child; a missing right child loses by default.
-    largest = if right < limit && cmp_suggestion(it, h[right] else _ -> dummy_sugg(), hl) > 0 { right } else {
-      left
-    };
-    hlg = h[largest] else _ -> dummy_sugg();
-    hi = h[idx] else _ -> dummy_sugg();
+    largest = if right < limit && cmp_suggestion(it, h[right] else #outOfBounds -> dummy_sugg(), hl) > 0 {
+      right
+    } else { left };
+    hlg = h[largest] else #outOfBounds -> dummy_sugg();
+    hi = h[idx] else #outOfBounds -> dummy_sugg();
     // Swap down while that child ranks worse than the moving entry.
     if cmp_suggestion(it, hlg, hi) > 0 {
       h1 = set_sugg(h, idx, hlg);
@@ -307,7 +307,7 @@ top_matches_is_exact_saturated(tm: TopMatches) -> bool = match tm {
   // Saturated when the single slot holds an exact match, which nothing can beat.
   #one(slot) -> match slot { #none -> false, best -> best.distance == 0 },
   // The heap root is the worst kept match; if it is exact, every kept match is exact.
-  #many(max_k, items) -> items.len >= max_k && (items[0] else _ -> dummy_sugg()).distance == 0,
+  #many(max_k, items) -> items.len >= max_k && (items[0] else #outOfBounds -> dummy_sugg()).distance == 0,
 };
 
 /// Returns `true` iff [tm] is full and its worst retained suggestion is `<= (1, cand_text, cand_sym)`.
@@ -332,7 +332,7 @@ top_matches_cannot_improve_dist1(
   // A full set whose worst entry ranks at or before the candidate cannot gain from any distance-1 match.
   #one(slot) -> match slot { #none -> false, best -> cmp_to_dist1(it, best, cand_text, cand_sym) <= 0 },
   #many(max_k, items) -> if items.len < max_k { false } else {
-    cmp_to_dist1(it, items[0] else _ -> dummy_sugg(), cand_text, cand_sym) <= 0
+    cmp_to_dist1(it, items[0] else #outOfBounds -> dummy_sugg(), cand_text, cand_sym) <= 0
   },
 };
 
@@ -358,7 +358,7 @@ top_matches_push(tm: TopMatches, it: StringInterner, cand: Suggestion) -> TopMat
   #many(max_k, items) -> if items.len < max_k {
     next_items = sift_up_max(it, items.push(cand), items.len);
     #many(max_k, next_items)
-  } else if cmp_suggestion(it, cand, items[0] else _ -> dummy_sugg()) < 0 {
+  } else if cmp_suggestion(it, cand, items[0] else #outOfBounds -> dummy_sugg()) < 0 {
     next_items = sift_down_max(it, set_sugg(items, 0, cand), 0, items.len);
     #many(max_k, next_items)
   } else { #many(max_k, items) },
@@ -378,9 +378,9 @@ top_matches_into_one(tm: TopMatches, it: StringInterner) -> Suggestion | #none =
   #one(slot) -> slot,
   #many(_, items) -> if items.len == 0 { #none } else {
     loop i {
-      initial .best = items[0] else _ -> dummy_sugg();
+      initial .best = items[0] else #outOfBounds -> dummy_sugg();
       while i < items.len;
-      cur = items[i] else _ -> dummy_sugg();
+      cur = items[i] else #outOfBounds -> dummy_sugg();
       if cmp_suggestion(it, cur, best) < 0 {
         best' = cur;
       };
@@ -408,8 +408,8 @@ top_matches_into_vec(tm: TopMatches, it: StringInterner) -> [Suggestion] = match
       initial end = items.len - 1;
       initial .h = items;
       while end > 0;
-      root = h[0] else _ -> dummy_sugg();
-      back = h[end] else _ -> dummy_sugg();
+      root = h[0] else #outOfBounds -> dummy_sugg();
+      back = h[end] else #outOfBounds -> dummy_sugg();
       h1 = set_sugg(set_sugg(h, 0, back), end, root);
       h' = sift_down_max(it, h1, 0, end);
       end' = end - 1;

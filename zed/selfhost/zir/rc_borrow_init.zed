@@ -46,7 +46,7 @@ borrow_value_needs_rc(m: ZirModule, value: ValueId) -> bool {
 /// - [skip]: Number of leading parameters to leave unfixed.
 ///
 /// ## Returns
-/// Updated [BitSet].
+/// Updated `BitSet`.
 local fix_region_params(m: ZirModule, fixed: BitSet, rid: RegionId, skip: int) -> BitSet {
   if rid < 0 || rid >= m.regions.len { fixed } else {
     def_reg: Region = def_empty_region();
@@ -79,7 +79,7 @@ local fix_branch_list(m: ZirModule, fixed: BitSet, brs: [RegionId]) -> BitSet {
 /// - [m]: Enclosing [ZirModule].
 ///
 /// ## Returns
-/// Fixed-borrowed [BitSet].
+/// Fixed-borrowed `BitSet`.
 collect_fixed_borrowed(m: ZirModule) -> BitSet {
   // Fix all unboxed scalars first.
   fb0 = loop vid {

@@ -45,31 +45,32 @@ struct OptAffineRow { has: bool, row: AffineRow }
 ///
 /// ## Returns
 /// Flat array of non-tuple leaf expressions in original traversal order.
-flatten_tuple(expr: KeyExpr) -> [KeyExpr] = loop {
-  initial stack: [KeyExpr] = [expr];
-  initial .out: [KeyExpr] = [];
-  while stack.len() > 0;
-  top_idx = stack.len() - 1;
-  cur = stack[top_idx] else #outOfBounds -> #constInt(n: 0);
-  rest = stack.slice(0, top_idx);
-  (next_stack, next_out) = match cur {
-    #tuple(elems) -> {
-      // Push tuple children in reverse so popping visits them left-to-right.
-      st2 = loop {
-        initial idx = elems.len() - 1;
-        initial .st = rest;
-        while idx >= 0;
-        el = elems[idx] else #outOfBounds -> #constInt(n: 0);
-        st' = st.push(el);
-        idx' = idx - 1;
-      }.st;
-      (st2, out)
-    },
-    other -> (rest, out.push(other)),
-  };
-  stack' = next_stack;
-  out' = next_out;
-}.out;
+flatten_tuple(expr: KeyExpr) -> [KeyExpr] {
+  empty_e: [KeyExpr] = [];
+  loop {
+    initial stack: [KeyExpr] = [expr];
+    initial .out: [KeyExpr] = [];
+    while stack.len() > 0;
+    (rest, cur) = stack.pop() else #empty -> (empty_e, #constInt(n: 0));
+    (next_stack, next_out) = match cur {
+      #tuple(elems) -> {
+        // Push tuple children in reverse so popping visits them left-to-right.
+        st2 = loop {
+          initial idx = elems.len() - 1;
+          initial .st = rest;
+          while idx >= 0;
+          el = elems[idx] else #outOfBounds -> #constInt(n: 0);
+          st' = st.push(el);
+          idx' = idx - 1;
+        }.st;
+        (st2, out)
+      },
+      other -> (rest, out.push(other)),
+    };
+    stack' = next_stack;
+    out' = next_out;
+  }.out
+}
 
 /// Wraps an injective residue witness [sub] in a Catalog Entry 4 (`#wideningResidue`) witness.
 ///

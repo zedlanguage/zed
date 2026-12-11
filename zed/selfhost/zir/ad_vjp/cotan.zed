@@ -185,7 +185,7 @@ cotan_map_seed(m: CotanMap, orig: int, val: CotanVal, ty: ZirType) -> CotanMap =
 /// - [orig]: target source `ValueId`.
 /// - [contrib]: incoming cotangent contribution.
 /// - [contrib_ty]: static [ZirType] of [contrib].
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Pair `(updated_state, updated_map)`.
@@ -244,7 +244,7 @@ cotan_map_add_contrib(
 /// - [region]: enclosing `RegionId`.
 /// - [cotan]: abstract [CotanVal].
 /// - [target_ty]: expected cotangent [ZirType].
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// [VbValOut] carrying the concrete `ValueId`.
@@ -269,7 +269,7 @@ materialize_cotan(
 /// - [cotan]: abstract [CotanVal].
 /// - [target_ty]: expected cotangent [ZirType].
 /// - [primal_v]: live primal `ValueId`.
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// [VbValOut] carrying the length-normalized concrete `ValueId`.
@@ -307,7 +307,7 @@ materialize_cotan_for_primal(
 /// - [region]: enclosing `RegionId`.
 /// - [vals]: values to pack.
 /// - [tys]: parallel [ZirType]s.
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// [PackedOut] containing `(builder, packed_val, packed_ty)`.
@@ -346,7 +346,7 @@ packed_tuple_type(tys: [ZirType]) -> ZirType = if tys.len == 0 { #unit } else if
 /// - [region]: enclosing `RegionId`.
 /// - [packed]: packed `ValueId`.
 /// - [tys]: expected element [ZirType]s.
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// [VbValsOut] carrying `tys.len` unpacked `ValueId`s.

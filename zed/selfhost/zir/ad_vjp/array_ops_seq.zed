@@ -282,7 +282,7 @@ emit_array_concat_vjp(st: VjpState, ctx: PrimVjpCtx, cotans: CotanMap) -> (VjpSt
 /// - [st]: active [VjpState].
 /// - [specs]: `[arr_cty, int]` branch parameter specs.
 /// - [arr_cty]: array cotangent [ZirType].
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Pair `(updated_state, br_live_rid)`.

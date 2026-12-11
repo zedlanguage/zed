@@ -27,45 +27,31 @@ import domains.interval.{
 
 import domains.product_scalar.{ScalarDomain, sdom_eq, sdom_is_subset_of, sdom_join, sdom_narrow, sdom_widen};
 
-/// Merges two sorted integer slices [a] and [b] in ascending order.
+/// Merges two adjacent sorted runs `cur[lo..mid)` and `cur[mid..hi)` directly onto [out] in
+/// $O(\text{hi} - \text{lo})$ time with zero intermediate slice or `.concat` allocations.
 ///
 /// ## Params
-/// - [a]: Sorted left slice.
-/// - [b]: Sorted right slice.
+/// - [cur]: Source integer array containing both runs.
+/// - [lo]: Inclusive start of left run.
+/// - [mid]: Exclusive end of left run / start of right run.
+/// - [hi]: Exclusive end of right run.
+/// - [out]: Owned destination accumulator.
 ///
 /// ## Returns
-/// Merged sorted array.
-local merge_sorted_ints(a: [int], b: [int]) -> [int] {
-  st = loop {
-    initial .i = 0;
-    initial .j = 0;
-    initial .out: [int] = [];
-    while i < a.len && j < b.len;
-    va = get_int(a, i, 0);
-    vb = get_int(b, j, 0);
-    if va <= vb {
-      out' = out.push(va);
-      i' = i + 1;
-    } else {
-      out' = out.push(vb);
-      j' = j + 1;
-    };
+/// [out] extended with the sorted merged run.
+local merge_int_run_into(cur: [int], lo: int, mid: int, hi: int, out: [int]) -> [int] = loop {
+  initial l = lo;
+  initial r = mid;
+  initial .acc = out;
+  while l < mid || r < hi;
+  if l < mid && (r >= hi || get_int(cur, l, 0) <= get_int(cur, r, 0)) {
+    acc' = acc.push(get_int(cur, l, 0));
+    l' = l + 1;
+  } else {
+    acc' = acc.push(get_int(cur, r, 0));
+    r' = r + 1;
   };
-  t1 = loop {
-    initial k = st.i;
-    initial .out = st.out;
-    while k < a.len;
-    out' = out.push(get_int(a, k, 0));
-    k' = k + 1;
-  }.out;
-  loop {
-    initial k = st.j;
-    initial .out = t1;
-    while k < b.len;
-    out' = out.push(get_int(b, k, 0));
-    k' = k + 1;
-  }.out
-}
+}.acc;
 
 /// Sorts and deduplicates integer landmarks in $O(L \log L)$ using iterative bottom-up merge sort.
 ///
@@ -85,8 +71,7 @@ local sort_dedup_landmarks(xs: [int]) -> [int] = if xs.len <= 1 { xs } else {
       while pos < cur.len;
       mid = if pos + width < cur.len then pos + width else cur.len;
       end = if pos + width * 2 < cur.len then pos + width * 2 else cur.len;
-      merged = merge_sorted_ints(cur.slice(pos, mid), cur.slice(mid, end));
-      nxt' = nxt.concat(merged);
+      nxt' = merge_int_run_into(cur, pos, mid, end, nxt);
       pos' = end;
     }.nxt;
     width' = width * 2;

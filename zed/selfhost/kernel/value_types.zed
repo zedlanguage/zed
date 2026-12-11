@@ -264,7 +264,7 @@ int_range_extensional_key(r: IntRange) -> ExtRangeKey = match r.end {
 /// - [b]: Right range.
 ///
 /// ## Returns
-/// Canonical extensional [Ord].
+/// Canonical extensional `Ord`.
 int_range_cmp(a: IntRange, b: IntRange) -> Ord = match (
   int_range_extensional_key(a),
   int_range_extensional_key(b),

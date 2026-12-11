@@ -306,7 +306,7 @@ zir_edge_fact(m: ZirModule, value: ValueId) -> #none | #some(EdgeFact) {
   }
 }
 
-/// Returns the source [Span] recorded for [node], or `#none` if out of bounds.
+/// Returns the source `Span` recorded for [node], or `#none` if out of bounds.
 zir_node_span(m: ZirModule, node: NodeId) -> #none | #some(Span) {
   if node < 0 || node >= m.node_spans.len { #none } else {
     sp = m.node_spans[node] else #outOfBounds -> span_synthetic();

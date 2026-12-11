@@ -82,7 +82,7 @@ struct PrefixDef { symbol: Utf8String, ascii: OptStr, name: Utf8String, pow10: O
 /// Exact reduced `Rat` equal to $\text{base}^{\text{exp}}$.
 rat_pow_base(base: int, exp: int) -> Rat {
   mag = int_pow_unbounded(base, abs(exp));
-  if exp >= 0 then rat_from_int(mag) else (rat_new(1, mag) else _ -> rat_one())
+  if exp >= 0 then rat_from_int(mag) else (rat_new(1, mag) else #divByZero -> rat_one())
 }
 
 /// Returns the exact rational scale factor of [pdef] ($10^p$ for SI, $2^p$ for IEC).

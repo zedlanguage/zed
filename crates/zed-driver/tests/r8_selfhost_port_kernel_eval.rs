@@ -361,8 +361,8 @@ fn mutation_controls_eval_and_fuel() -> TestRes {
         "mut_eval_fuel_dec",
         &hdr_fuel,
         "eval_fuel.zed",
-        "sc1 = sc with { rem = sc.rem - 1 };\n    scopes1 = st.scopes.set(idx, sc1)",
-        "sc1 = sc with { rem = sc.rem };\n    scopes1 = st.scopes.set(idx, sc1)",
+        "sc1 = sc with { rem = sc.rem - 1 };\n    scopes1 = set_fuel_scope(st.scopes, idx, sc1);",
+        "sc1 = sc with { rem = sc.rem };\n    scopes1 = set_fuel_scope(st.scopes, idx, sc1);",
         fuel_case,
     )?;
     assert_ne!(got2, want2);

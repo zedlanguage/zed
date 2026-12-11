@@ -53,7 +53,7 @@ struct Palette {
 ///
 /// ## Fields
 /// - [name]: Logical display name of the source file.
-/// - [lc]: One-based [LineCol] coordinate.
+/// - [lc]: One-based `LineCol` coordinate.
 struct ResolvedSpanLoc { name: Utf8String, lc: LineCol }
 
 /// Maximum derivation steps printed verbatim for non-cycle diagnostics (`design/04-07 §3.1`).
@@ -106,20 +106,20 @@ palette_severity_color(p: Palette, severity: Severity) -> Utf8String = match sev
   #remark -> p.remark,
 };
 
-/// Formats a one-based [LineCol] as `"line:col"`.
+/// Formats a one-based `LineCol` as `"line:col"`.
 ///
 /// ## Params
-/// - [lc]: One-based [LineCol].
+/// - [lc]: One-based `LineCol`.
 ///
 /// ## Returns
 /// `"line:col"` string.
 format_line_col(lc: LineCol) -> Utf8String = diag_int_dec(lc.line) ++ ":" ++ diag_int_dec(lc.col);
 
-/// Resolves a non-synthetic [Span] to its owning file name and start [LineCol].
+/// Resolves a non-synthetic `Span` to its owning file name and start `LineCol`.
 ///
 /// ## Params
-/// - [span]: Source [Span].
-/// - [sources]: Active [SourceMap].
+/// - [span]: Source `Span`.
+/// - [sources]: Active `SourceMap`.
 ///
 /// ## Returns
 /// [ResolvedSpanLoc], or `#none` when synthetic or missing from [sources].
@@ -137,7 +137,7 @@ resolve_span_loc(span: Span, sources: SourceMap) -> ResolvedSpanLoc | #none {
 ///
 /// ## Params
 /// - [diag]: Structured [DiagDoc].
-/// - [sources]: Active [SourceMap].
+/// - [sources]: Active `SourceMap`.
 /// - [p]: Active [Palette].
 ///
 /// ## Returns
@@ -201,7 +201,7 @@ render_active_constraints_section(constraints: [Utf8String], p: Palette) -> Utf8
       while i < constraints.len;
       // Constraints share one line, separated by `; `.
       sep = if i > 0 then "; " else "";
-      out' = out ++ sep ++ sanitize_inline(constraints[i] else _ -> "");
+      out' = out ++ sep ++ sanitize_inline(constraints[i] else #outOfBounds -> "");
     }.out;
     body ++ "\n"
   }
@@ -240,7 +240,7 @@ render_target_blocker_section(blocker: TargetBlocker | #none, p: Palette) -> Utf
 ///
 /// ## Params
 /// - [repairs]: Candidate [RepairOption] list.
-/// - [sources]: Active [SourceMap].
+/// - [sources]: Active `SourceMap`.
 /// - [p]: Active [Palette].
 ///
 /// ## Returns

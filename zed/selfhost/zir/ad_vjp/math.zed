@@ -73,7 +73,7 @@ malformed_math(node: int, reason: Utf8String) -> VjpError = #malformedOperand(Ma
 /// - [op]: elementary [JvpMathOp].
 /// - [carrier]: scalar [ScalarCarrier].
 /// - [primals]: operand primal `ValueId` slice.
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// `#ok((updated_state, primal_result))` or `#err(VjpError)`.
@@ -142,7 +142,7 @@ emit_math_primal_call(
 /// - [orig_inputs]: original operand `ValueId` slice.
 /// - [orig_out]: original output `ValueId`.
 /// - [cotans]: active [CotanMap].
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// `#ok((updated_state, updated_cotans))` or `#err(VjpError)`.
@@ -224,7 +224,7 @@ emit_math_call_vjp(
 /// - [u_ty]: output cotangent [ZirType].
 /// - [is_max]: `true` for `max`, `false` for `min`.
 /// - [cotans]: active [CotanMap].
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// `#ok((updated_state, updated_cotans))`.
@@ -275,7 +275,7 @@ local emit_minmax_call_vjp(
 /// - [u]: output cotangent.
 /// - [u_ty]: output cotangent [ZirType].
 /// - [cotans]: active [CotanMap].
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// `#ok((updated_state, updated_cotans))`.
@@ -334,7 +334,7 @@ local emit_fma_vjp(
 /// - [u]: output cotangent.
 /// - [u_ty]: output cotangent [ZirType].
 /// - [cotans]: active [CotanMap].
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// `#ok((updated_state, updated_cotans))` or `#err(VjpError)`.
@@ -393,7 +393,7 @@ local emit_unary_math_call_vjp(
 /// - [py]: primal output `ValueId`.
 /// - [uv]: output cotangent `ValueId`.
 /// - [out_ty]: output cotangent [ZirType].
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// `#ok((updated_state, dx_val))` or `#err(VjpError)`.
@@ -461,7 +461,7 @@ emit_unary_deriv(
 /// - [op]: required elementary [JvpMathOp].
 /// - [args]: operand `ValueId` list.
 /// - [base_ty]: result scalar [ZirType].
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// `#ok((updated_state, call_result_val))` or `#err(#missingMathCallee(...))`.

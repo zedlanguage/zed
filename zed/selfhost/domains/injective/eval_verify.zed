@@ -135,45 +135,46 @@ local check_call_args_invariant(args: [KeyExpr], k1: [WitnessVal], k2: [WitnessV
 ///
 /// ## Returns
 /// `true` iff all opaque, unique-field, and verified-call subexpressions are guaranteed invariant.
-opaque_is_invariant(expr: KeyExpr, k1: [WitnessVal], k2: [WitnessVal]) -> bool = loop {
-  initial stack: [KeyExpr] = [expr];
-  initial .ok = true;
-  while stack.len() > 0 && ok;
-  top_idx = stack.len() - 1;
-  cur = stack[top_idx] else #outOfBounds -> #constInt(n: 0);
-  rest = stack.slice(0, top_idx);
-  (next_ok, next_stack) = match cur {
-    #opaque(on_val, deps) -> if on_val { (false, rest) } else {
-      all_eq = loop i {
-        initial .eq = true;
-        while i < deps.len() && eq;
-        c = deps[i] else #outOfBounds -> -1;
-        if !opt_coord_eq(k1, k2, c) {
-          eq' = false;
-        };
-      }.eq;
-      (all_eq, rest)
-    },
-    #uniqueField(_, receiver_coord, _, _) -> (opt_coord_eq(k1, k2, receiver_coord), rest),
-    #verifiedCall(_, args, _, _) -> check_call_args_invariant(args, k1, k2, rest),
-    #tuple(args) -> (true, push_key_exprs(rest, args)),
-    #tag(_, inner) -> (true, rest.push(inner)),
-    #modExpr(inner, _) -> (true, rest.push(inner)),
-    #divExpr(inner, _) -> (true, rest.push(inner)),
-    #piecewise(_, branches) -> {
-      st2 = loop i {
-        initial .st = rest;
-        while i < branches.len();
-        br_e = match branches[i] { #outOfBounds -> #constInt(n: 0), br -> br.expr };
-        st' = st.push(br_e);
-      }.st;
-      (true, st2)
-    },
-    _ -> (true, rest),
-  };
-  ok' = next_ok;
-  stack' = next_stack;
-}.ok;
+opaque_is_invariant(expr: KeyExpr, k1: [WitnessVal], k2: [WitnessVal]) -> bool {
+  empty_e: [KeyExpr] = [];
+  loop {
+    initial stack: [KeyExpr] = [expr];
+    initial .ok = true;
+    while stack.len() > 0 && ok;
+    (rest, cur) = stack.pop() else #empty -> (empty_e, #constInt(n: 0));
+    (next_ok, next_stack) = match cur {
+      #opaque(on_val, deps) -> if on_val { (false, rest) } else {
+        all_eq = loop i {
+          initial .eq = true;
+          while i < deps.len() && eq;
+          c = deps[i] else #outOfBounds -> -1;
+          if !opt_coord_eq(k1, k2, c) {
+            eq' = false;
+          };
+        }.eq;
+        (all_eq, rest)
+      },
+      #uniqueField(_, receiver_coord, _, _) -> (opt_coord_eq(k1, k2, receiver_coord), rest),
+      #verifiedCall(_, args, _, _) -> check_call_args_invariant(args, k1, k2, rest),
+      #tuple(args) -> (true, push_key_exprs(rest, args)),
+      #tag(_, inner) -> (true, rest.push(inner)),
+      #modExpr(inner, _) -> (true, rest.push(inner)),
+      #divExpr(inner, _) -> (true, rest.push(inner)),
+      #piecewise(_, branches) -> {
+        st2 = loop i {
+          initial .st = rest;
+          while i < branches.len();
+          br_e = match branches[i] { #outOfBounds -> #constInt(n: 0), br -> br.expr };
+          st' = st.push(br_e);
+        }.st;
+        (true, st2)
+      },
+      _ -> (true, rest),
+    };
+    ok' = next_ok;
+    stack' = next_stack;
+  }.ok
+}
 
 /// Self-verifies `k1_vals != k2_vals`, [opaque_is_invariant], and `eval(k1) == eval(k2)`.
 ///

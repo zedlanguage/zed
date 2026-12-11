@@ -43,7 +43,7 @@ import zir.arr.{opt_int_or};
 /// ## Fields
 /// - [app]: updated [ZirAppender].
 /// - [atoms]: updated [LowerAtoms].
-/// - [interner]: updated [StringInterner].
+/// - [interner]: updated `StringInterner`.
 /// - [cur]: resulting array `ValueId`.
 local struct RankStepOut { app: ZirAppender, atoms: LowerAtoms, interner: StringInterner, cur: int }
 
@@ -77,7 +77,7 @@ local rank_edit_sentinel() -> PatchEditSpec = PatchEditSpec(
 /// - [coll_fact]: array collection [EdgeFact].
 /// - [out_fact]: driver return [EdgeFact] (unioned with `#outOfBounds` when unpruned).
 /// - [atoms]: lowering atom registry.
-/// - [interner]: active string [StringInterner].
+/// - [interner]: active string `StringInterner`.
 ///
 /// ## Returns
 /// 4-tuple `(next_appender, next_atoms, next_interner, result_val)`.
@@ -154,7 +154,7 @@ lower_rank_patch(
 /// - [plan]: validated `RankArray` patch [PatchPlan].
 /// - [coll_fact]: array collection [EdgeFact].
 /// - [atoms]: lowering atom registry.
-/// - [interner]: active string [StringInterner].
+/// - [interner]: active string `StringInterner`.
 ///
 /// ## Returns
 /// 4-tuple `(next_appender, next_atoms, next_interner, updated_array_val)`.
@@ -239,7 +239,7 @@ local emit_rank_patch_body(
 /// - [coll_fact]: array collection [EdgeFact].
 /// - [out_fact]: driver return [EdgeFact].
 /// - [atoms]: lowering atom registry.
-/// - [interner]: active string [StringInterner].
+/// - [interner]: active string `StringInterner`.
 ///
 /// ## Returns
 /// 4-tuple `(next_appender, next_atoms, next_interner, result_val)`.

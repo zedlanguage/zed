@@ -134,7 +134,7 @@ local blelloch_downsweep(
   identity: ScanEvalValue,
   combine: ScanEvalCombine,
 ) -> [ScanEvalValue] = loop {
-  initial step = m / 2;
+  initial step = m div 2;
   initial .buf = buf0;
   while step >= 1;
   stride = step * 2;
@@ -147,7 +147,7 @@ local blelloch_downsweep(
     row' = eval_set(eval_set(row, i - step, parent), i, combine(parent, left));
     i' = i + stride;
   }.row;
-  step' = step / 2;
+  step' = step div 2;
 }.buf;
 
 /// Replaces slot [idx] of [xs] with [val]; an out-of-range index leaves [xs] unchanged.

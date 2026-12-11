@@ -76,7 +76,7 @@ local bs_grow_words(words: [int], need_words: int) -> [int] = if words.len >= ne
 /// Smallest prefix length containing every non-zero word of [bs].
 bitset_trimmed_len(bs: BitSet) -> int = loop {
   initial .end = bs.words.len;
-  while end > 0 && (bs.words[end - 1] else _ -> 0) == 0;
+  while end > 0 && (bs.words[end - 1] else #outOfBounds -> 0) == 0;
   // Step backward across trailing zero words.
   end' = end - 1;
 }.end;
@@ -96,7 +96,7 @@ bitset_insert(bs: BitSet, bit: int) -> (BitSet, bool) = if bit < 0 { (bs, false)
   mask = shl(1, bit mod 60);
   // Grow backing words lazily when inserting past the current upper word.
   ws = bs_grow_words(bs.words, word_idx + 1);
-  old_w = ws[word_idx] else _ -> 0;
+  old_w = ws[word_idx] else #outOfBounds -> 0;
   fresh = bitAnd(old_w, mask) == 0;
   next_ws = set_int(ws, word_idx, bitOr(old_w, mask));
   (BitSet(words: next_ws), fresh)
@@ -116,7 +116,7 @@ bitset_remove(bs: BitSet, bit: int) -> (BitSet, bool) = if bit < 0 { (bs, false)
   word_idx = bit div 60;
   if word_idx >= bs.words.len { (bs, false) } else {
     mask = shl(1, bit mod 60);
-    old_w = bs.words[word_idx] else _ -> 0;
+    old_w = bs.words[word_idx] else #outOfBounds -> 0;
     existed = bitAnd(old_w, mask) != 0;
     next_ws = set_int(bs.words, word_idx, bitAnd(old_w, bs_word_not(mask)));
     (BitSet(words: next_ws), existed)
@@ -136,7 +136,7 @@ bitset_remove(bs: BitSet, bit: int) -> (BitSet, bool) = if bit < 0 { (bs, false)
 bitset_contains(bs: BitSet, bit: int) -> bool = if bit < 0 { false } else {
   word_idx = bit div 60;
   if word_idx >= bs.words.len { false } else {
-    w = bs.words[word_idx] else _ -> 0;
+    w = bs.words[word_idx] else #outOfBounds -> 0;
     bitAnd(w, shl(1, bit mod 60)) != 0
   }
 };
@@ -168,7 +168,7 @@ bitset_count_ones(bs: BitSet) -> int = loop i {
   initial .total = 0;
   while i < bs.words.len;
   // Accumulate O(1) SWAR popcount per 60-bit word.
-  total' = total + bs_word_popcount(bs.words[i] else _ -> 0);
+  total' = total + bs_word_popcount(bs.words[i] else #outOfBounds -> 0);
 }.total;
 
 /// Returns `true` when no bits are set in [bs].
@@ -200,8 +200,8 @@ bitset_union_with(a: BitSet, b: BitSet) -> (BitSet, bool) {
     initial .ws = ws0;
     initial .changed = false;
     while i < rhs_len;
-    dst = ws[i] else _ -> 0;
-    src = b.words[i] else _ -> 0;
+    dst = ws[i] else #outOfBounds -> 0;
+    src = b.words[i] else #outOfBounds -> 0;
     nxt = bitOr(dst, src);
     if nxt != dst {
       ws' = set_int(ws, i, nxt);
@@ -228,8 +228,8 @@ bitset_intersect_with(a: BitSet, b: BitSet) -> (BitSet, bool) {
     initial .ws = a.words;
     initial .changed = false;
     while i < n;
-    dst = ws[i] else _ -> 0;
-    src = if i < b.words.len then (b.words[i] else _ -> 0) else 0;
+    dst = ws[i] else #outOfBounds -> 0;
+    src = if i < b.words.len then (b.words[i] else #outOfBounds -> 0) else 0;
     nxt = bitAnd(dst, src);
     if nxt != dst {
       ws' = set_int(ws, i, nxt);
@@ -256,8 +256,8 @@ bitset_difference_with(a: BitSet, b: BitSet) -> (BitSet, bool) {
     initial .ws = a.words;
     initial .changed = false;
     while i < common;
-    dst = ws[i] else _ -> 0;
-    src = b.words[i] else _ -> 0;
+    dst = ws[i] else #outOfBounds -> 0;
+    src = b.words[i] else #outOfBounds -> 0;
     nxt = bitAnd(dst, bs_word_not(src));
     if nxt != dst {
       ws' = set_int(ws, i, nxt);
@@ -283,8 +283,8 @@ bitset_is_subset(a: BitSet, b: BitSet) -> bool {
   loop i {
     initial .ok = true;
     while i < lhs_len && ok;
-    wa = a.words[i] else _ -> 0;
-    wb = if i < b.words.len then (b.words[i] else _ -> 0) else 0;
+    wa = a.words[i] else #outOfBounds -> 0;
+    wb = if i < b.words.len then (b.words[i] else #outOfBounds -> 0) else 0;
     if bitAnd(wa, bs_word_not(wb)) != 0 {
       ok' = false;
     };
@@ -307,8 +307,8 @@ bitset_is_disjoint(a: BitSet, b: BitSet) -> bool {
   loop i {
     initial .disj = true;
     while i < common && disj;
-    wa = a.words[i] else _ -> 0;
-    wb = b.words[i] else _ -> 0;
+    wa = a.words[i] else #outOfBounds -> 0;
+    wb = b.words[i] else #outOfBounds -> 0;
     if bitAnd(wa, wb) != 0 {
       disj' = false;
     };
@@ -333,8 +333,8 @@ bitset_eq(a: BitSet, b: BitSet) -> bool {
     loop i {
       initial .eq = true;
       while i < la && eq;
-      wa = a.words[i] else _ -> 0;
-      wb = b.words[i] else _ -> 0;
+      wa = a.words[i] else #outOfBounds -> 0;
+      wb = b.words[i] else #outOfBounds -> 0;
       if wa != wb {
         eq' = false;
       };
@@ -352,7 +352,7 @@ bitset_eq(a: BitSet, b: BitSet) -> bool {
 /// ## Returns
 /// A [BitSetOnes] cursor positioned at the first word of [bs].
 bitset_ones(bs: BitSet) -> BitSetOnes {
-  first = if bs.words.len > 0 then (bs.words[0] else _ -> 0) else 0;
+  first = if bs.words.len > 0 then (bs.words[0] else #outOfBounds -> 0) else 0;
   BitSetOnes(words: bs.words, word_idx: 0, current: first)
 }
 
@@ -373,7 +373,7 @@ bitset_ones_next(it: BitSetOnes) -> (BitSetOnes, int | #none) {
     while cur == 0 && wi + 1 < it.words.len;
     next_wi = wi + 1;
     wi' = next_wi;
-    cur' = it.words[next_wi] else _ -> 0;
+    cur' = it.words[next_wi] else #outOfBounds -> 0;
   };
   if found.cur == 0 { (it with { word_idx = it.words.len, current = 0 }, #none) } else {
     // Extract lowest set bit via O(1) ctz and clear it with cur & (cur - 1).
@@ -433,22 +433,20 @@ bitset_has_any_in_range(bs: BitSet, lo: int, hi: int) -> bool = if bs.words.len 
     mask_lo = bitAnd(shl(full, clo mod 60), full);
     // Mask bits <= (hi mod 60) inside the ending word when w_hi lies in bounds.
     mask_hi = if w_hi == last_w then shr(full, 59 - hi mod 60) else full;
-    if w_lo == last_w { bitAnd(bs.words[w_lo] else _ -> 0, bitAnd(mask_lo, mask_hi)) != 0 } else if bitAnd(
-      bs.words[w_lo] else _ -> 0,
-      mask_lo,
-    )
-      != 0 { true } else {
+    if w_lo == last_w {
+      bitAnd(bs.words[w_lo] else #outOfBounds -> 0, bitAnd(mask_lo, mask_hi)) != 0
+    } else if bitAnd(bs.words[w_lo] else #outOfBounds -> 0, mask_lo) != 0 { true } else {
       // Scan full interior words between w_lo and last_w.
       mid_hit = loop {
         initial wi = w_lo + 1;
         initial .hit = false;
         while wi < last_w && !hit;
-        if (bs.words[wi] else _ -> 0) != 0 {
+        if (bs.words[wi] else #outOfBounds -> 0) != 0 {
           hit' = true;
         };
         wi' = wi + 1;
       }.hit;
-      if mid_hit then true else bitAnd(bs.words[last_w] else _ -> 0, mask_hi) != 0
+      if mid_hit then true else bitAnd(bs.words[last_w] else #outOfBounds -> 0, mask_hi) != 0
     }
   }
 };

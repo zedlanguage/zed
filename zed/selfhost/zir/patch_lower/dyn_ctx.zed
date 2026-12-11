@@ -40,7 +40,7 @@ import span.types.{Span};
 /// - [delta_fact]: runtime delta array [EdgeFact].
 /// - [entry_fact]: single `(key, op_tag, val)` tuple [EdgeFact].
 /// - [atoms]: interned lowering [LowerAtoms].
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 struct DynLowerCtx {
   plan: PatchPlan,
   spec: DynamicPatchSpec,

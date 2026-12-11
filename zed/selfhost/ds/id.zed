@@ -145,7 +145,7 @@ int_to_str(n: int) -> Utf8String = if n == 0 { "0" } else {
     initial i = digits.len - 1;
     initial .acc = "";
     while i >= 0;
-    d = digits[i] else _ -> 0;
+    d = digits[i] else #outOfBounds -> 0;
     ch = if d >= 0 && d <= 9 then from_codepoint(48 + d) else "0";
     acc' = acc ++ ch;
     i' = i - 1;
@@ -177,7 +177,7 @@ node_id_display(id: NodeId) -> Utf8String = "n" ++ int_to_str(id.raw);
 /// ## Returns
 /// Updated array when `$0 \le \text{idx} < \text{xs.len}$`, else [xs] unchanged.
 set_int(xs: [int], idx: int, val: int) -> [int] = if idx >= 0 && idx < xs.len {
-  xs.set(idx, val) else _ -> []
+  xs.set(idx, val) else #outOfBounds -> []
 } else { xs };
 
 /// Updates `xs[idx]` to [val] in-place when in bounds, keeping `RC=1`.
@@ -190,7 +190,7 @@ set_int(xs: [int], idx: int, val: int) -> [int] = if idx >= 0 && idx < xs.len {
 /// ## Returns
 /// Updated array when `$0 \le \text{idx} < \text{xs.len}$`, else [xs] unchanged.
 set_bool(xs: [bool], idx: int, val: bool) -> [bool] = if idx >= 0 && idx < xs.len {
-  xs.set(idx, val) else _ -> []
+  xs.set(idx, val) else #outOfBounds -> []
 } else { xs };
 
 /// Updates `xs[idx]` to [val] in-place when in bounds, keeping `RC=1`.
@@ -203,7 +203,7 @@ set_bool(xs: [bool], idx: int, val: bool) -> [bool] = if idx >= 0 && idx < xs.le
 /// ## Returns
 /// Updated array when `$0 \le \text{idx} < \text{xs.len}$`, else [xs] unchanged.
 set_str(xs: [Utf8String], idx: int, val: Utf8String) -> [Utf8String] = if idx >= 0 && idx < xs.len {
-  xs.set(idx, val) else _ -> []
+  xs.set(idx, val) else #outOfBounds -> []
 } else { xs };
 
 /// Updates `xs[idx]` to [val] in-place when in bounds, keeping `RC=1`.
@@ -216,7 +216,7 @@ set_str(xs: [Utf8String], idx: int, val: Utf8String) -> [Utf8String] = if idx >=
 /// ## Returns
 /// Updated array when `$0 \le \text{idx} < \text{xs.len}$`, else [xs] unchanged.
 set_node(xs: [NodeId], idx: int, val: NodeId) -> [NodeId] = if idx >= 0 && idx < xs.len {
-  xs.set(idx, val) else _ -> []
+  xs.set(idx, val) else #outOfBounds -> []
 } else { xs };
 
 /// Allocates a contiguous array of [n] copies of integer [v] in `$O(n)$` time.
@@ -305,7 +305,7 @@ reverse_ints(xs: [int]) -> [int] = loop {
   initial .out: [int] = [];
   while i >= 0;
   // Walk from the back index down to zero.
-  out' = out.push(xs[i] else _ -> 0);
+  out' = out.push(xs[i] else #outOfBounds -> 0);
   i' = i - 1;
 }.out;
 
@@ -321,7 +321,7 @@ reverse_nodes(xs: [NodeId]) -> [NodeId] = loop {
   initial .out: [NodeId] = [];
   while i >= 0;
   // Copy elements from tail to head deterministically.
-  out' = out.push(xs[i] else _ -> NodeId(raw: 0));
+  out' = out.push(xs[i] else #outOfBounds -> NodeId(raw: 0));
   i' = i - 1;
 }.out;
 
@@ -338,8 +338,8 @@ ints_eq(a: [int], b: [int]) -> bool = if a.len != b.len { false } else {
   loop i {
     initial .eq = true;
     while i < a.len && eq;
-    va = a[i] else _ -> 0;
-    vb = b[i] else _ -> 0;
+    va = a[i] else #outOfBounds -> 0;
+    vb = b[i] else #outOfBounds -> 0;
     if va != vb {
       eq' = false;
     };
@@ -359,8 +359,8 @@ nodes_eq(a: [NodeId], b: [NodeId]) -> bool = if a.len != b.len { false } else {
   loop i {
     initial .eq = true;
     while i < a.len && eq;
-    va = a[i] else _ -> NodeId(raw: 0);
-    vb = b[i] else _ -> NodeId(raw: 0);
+    va = a[i] else #outOfBounds -> NodeId(raw: 0);
+    vb = b[i] else #outOfBounds -> NodeId(raw: 0);
     if va.raw != vb.raw {
       eq' = false;
     };

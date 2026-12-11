@@ -38,13 +38,13 @@ local radix_build_histograms(keys: [int], passes: int) -> [int] {
     // One 256-entry histogram per byte lane, stored back to back.
     initial .counts = fill_ints(passes * 256, 0);
     while i < n;
-    k = keys[i] else _ -> 0;
+    k = keys[i] else #outOfBounds -> 0;
     // Increment one bucket per byte lane for keys[i].
     counts' = loop p {
       initial .c = counts;
       while p < passes;
       slot = p * 256 + radix_byte_at(k, p * 8);
-      cur = c[slot] else _ -> 0;
+      cur = c[slot] else #outOfBounds -> 0;
       c' = set_int(c, slot, cur + 1);
     }.c;
   }.counts
@@ -65,7 +65,7 @@ local radix_pass_is_uniform(counts: [int], pass: int, n: int) -> bool {
     initial .uniform = false;
     while b < 256 && !uniform;
     // A bucket holding all n keys means every key has the same byte in this lane.
-    if (counts[base + b] else _ -> 0) == n {
+    if (counts[base + b] else #outOfBounds -> 0) == n {
       uniform' = true;
     };
   }.uniform
@@ -87,7 +87,7 @@ local radix_pass_offsets(counts: [int], pass: int) -> [int] {
     while b < 256;
     // Exclusive prefix sum: bucket b starts after all keys with a smaller byte.
     offs' = set_int(offs, b, sum);
-    sum' = sum + (counts[base + b] else _ -> 0);
+    sum' = sum + (counts[base + b] else #outOfBounds -> 0);
   }.offs
 }
 
@@ -117,11 +117,11 @@ local radix_scatter_pass(
     initial .di = dst_i;
     initial offs = offs0;
     while j < n;
-    k = src_k[j] else _ -> 0;
-    idx = src_i[j] else _ -> 0;
+    k = src_k[j] else #outOfBounds -> 0;
+    idx = src_i[j] else #outOfBounds -> 0;
     b = radix_byte_at(k, shift);
     // Place the key at its bucket's next free slot; equal bytes keep input order, so the pass is stable.
-    pos = offs[b] else _ -> 0;
+    pos = offs[b] else #outOfBounds -> 0;
     offs' = set_int(offs, b, pos + 1);
     dk' = set_int(dk, pos, k);
     di' = set_int(di, pos, idx);
@@ -222,7 +222,7 @@ apply_permutation_ints(items: [int], perm: [int]) -> [int] {
     initial p = perm;
     while start < n;
     // -1 marks a position already placed by an earlier cycle.
-    target = p[start] else _ -> -1;
+    target = p[start] else #outOfBounds -> -1;
     if target == -1 || target == start {
       p' = set_int(p, start, -1);
     } else {
@@ -234,13 +234,13 @@ apply_permutation_ints(items: [int], perm: [int]) -> [int] {
         initial done = false;
         while !done;
         // Position `cur` receives the item at `perm[cur]`, as in `apply_permutation` in the Rust code.
-        nxt = pm[cur] else _ -> start;
+        nxt = pm[cur] else #outOfBounds -> start;
         pm' = set_int(pm, cur, -1);
         if nxt == start {
           done' = true;
         } else {
-          vc = a[cur] else _ -> 0;
-          vn = a[nxt] else _ -> 0;
+          vc = a[cur] else #outOfBounds -> 0;
+          vn = a[nxt] else #outOfBounds -> 0;
           a1 = set_int(a, cur, vn);
           a' = set_int(a1, nxt, vc);
           cur' = nxt;
@@ -267,7 +267,7 @@ apply_permutation_pairs(items: [(int, int)], perm: [int]) -> [(int, int)] {
     initial p = perm;
     while start < n;
     // -1 marks a position already placed by an earlier cycle.
-    target = p[start] else _ -> -1;
+    target = p[start] else #outOfBounds -> -1;
     if target == -1 || target == start {
       p' = set_int(p, start, -1);
     } else {
@@ -278,16 +278,18 @@ apply_permutation_pairs(items: [(int, int)], perm: [int]) -> [(int, int)] {
         initial .pm = p;
         initial done = false;
         while !done;
-        nxt = pm[cur] else _ -> start;
+        nxt = pm[cur] else #outOfBounds -> start;
         pm' = set_int(pm, cur, -1);
         if nxt == start {
           done' = true;
         } else {
-          vc = a[cur] else _ -> (0, 0);
-          vn = a[nxt] else _ -> (0, 0);
+          vc = a[cur] else #outOfBounds -> (0, 0);
+          vn = a[nxt] else #outOfBounds -> (0, 0);
           // The bounds checks hold for every valid permutation, so the `[]` fallbacks never fire.
-          a1: [(int, int)] = if cur >= 0 && cur < a.len { a.set(cur, vn) else _ -> [] } else { a };
-          a2: [(int, int)] = if nxt >= 0 && nxt < a1.len { a1.set(nxt, vc) else _ -> [] } else { a1 };
+          a1: [(int, int)] = if cur >= 0 && cur < a.len { a.set(cur, vn) else #outOfBounds -> [] } else { a };
+          a2: [(int, int)] = if nxt >= 0 && nxt < a1.len { a1.set(nxt, vc) else #outOfBounds -> [] } else {
+            a1
+          };
           a' = a2;
           cur' = nxt;
         };
@@ -313,7 +315,7 @@ radix_sort_by_u32(items: [int], key: int -> int) -> [int] {
   keys = loop i {
     initial .ks: [int] = [];
     while i < items.len;
-    ks' = ks.push(key(items[i] else _ -> 0));
+    ks' = ks.push(key(items[i] else #outOfBounds -> 0));
   }.ks;
   apply_permutation_ints(items, radix_sort_order_u32(keys))
 }
@@ -333,7 +335,7 @@ radix_sort_by_u64(items: [int], key: int -> int) -> [int] {
   keys = loop i {
     initial .ks: [int] = [];
     while i < items.len;
-    ks' = ks.push(key(items[i] else _ -> 0));
+    ks' = ks.push(key(items[i] else #outOfBounds -> 0));
   }.ks;
   apply_permutation_ints(items, radix_sort_order_u64(keys))
 }
@@ -351,7 +353,7 @@ radix_sort_pairs_u32(items: [(int, int)], key: (int, int) -> int) -> [(int, int)
   keys = loop i {
     initial .ks: [int] = [];
     while i < items.len;
-    (a, b) = items[i] else _ -> (0, 0);
+    (a, b) = items[i] else #outOfBounds -> (0, 0);
     ks' = ks.push(key(a, b));
   }.ks;
   apply_permutation_pairs(items, radix_sort_order_u32(keys))
@@ -370,7 +372,7 @@ radix_sort_pairs_u64(items: [(int, int)], key: (int, int) -> int) -> [(int, int)
   keys = loop i {
     initial .ks: [int] = [];
     while i < items.len;
-    (a, b) = items[i] else _ -> (0, 0);
+    (a, b) = items[i] else #outOfBounds -> (0, 0);
     ks' = ks.push(key(a, b));
   }.ks;
   apply_permutation_pairs(items, radix_sort_order_u64(keys))

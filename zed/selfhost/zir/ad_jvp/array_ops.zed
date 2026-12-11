@@ -42,7 +42,7 @@ type OptDualOut = #none | #some(DualOut);
 /// - [op]: candidate [PrimOp].
 /// - [orig_inputs]: source operand `ValueId`s.
 /// - [orig_out_fact]: source output [EdgeFact].
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// `#some(DualOut)` for handled array ops, or `#none`.
@@ -73,7 +73,7 @@ try_emit_array_prim_jvp(
 /// - [_orig_nid]: source `NodeId`.
 /// - [orig_inputs]: source element `ValueId`s.
 /// - [orig_out_fact]: source output [EdgeFact].
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Emitted [DualOut].
@@ -120,7 +120,7 @@ local emit_array_make_jvp(
 /// - [orig_nid]: source `NodeId`.
 /// - [orig_inputs]: `[arr, idx]` source `ValueId`s.
 /// - [orig_out_fact]: source output [EdgeFact].
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Emitted [DualOut].
@@ -155,7 +155,7 @@ local emit_array_get_jvp(
 /// - [orig_nid]: source `NodeId`.
 /// - [orig_inputs]: `[arr, idx, val]` source `ValueId`s.
 /// - [orig_out_fact]: source output [EdgeFact].
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Emitted [DualOut].
@@ -187,7 +187,7 @@ local emit_array_set_jvp(
 /// - [orig_nid]: source `NodeId`.
 /// - [orig_inputs]: `[arr, val]` source `ValueId`s.
 /// - [orig_out_fact]: source output [EdgeFact].
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Emitted [DualOut].
@@ -218,7 +218,7 @@ local emit_array_push_jvp(
 /// - [orig_nid]: source `NodeId`.
 /// - [orig_inputs]: `[arr]` source `ValueId` list.
 /// - [orig_out_fact]: source output [EdgeFact].
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Emitted [DualOut].
@@ -250,7 +250,7 @@ local emit_array_pop_jvp(
 /// - [orig_nid]: source `NodeId`.
 /// - [orig_inputs]: `[lhs, rhs]` source `ValueId`s.
 /// - [orig_out_fact]: source output [EdgeFact].
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Emitted [DualOut].
@@ -281,7 +281,7 @@ local emit_array_concat_jvp(
 /// - [orig_nid]: source `NodeId`.
 /// - [orig_inputs]: `[arr, lo, hi]` source `ValueId`s.
 /// - [orig_out_fact]: source output [EdgeFact].
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Emitted [DualOut].

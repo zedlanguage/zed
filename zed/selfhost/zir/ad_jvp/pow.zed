@@ -61,7 +61,7 @@ local type PowTermRes = #ok((JvpState, int, ZirType)) | #err(JvpError);
 /// - [orig_nid]: source `NodeId`.
 /// - [carrier]: scalar [ScalarCarrier].
 /// - [orig_inputs]: source operand `ValueId` list.
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// [DualRes].
@@ -143,7 +143,7 @@ emit_pow_jvp(
 /// - [tb_ty]: exponent tangent [ZirType].
 /// - [py]: emitted primal power `ValueId`.
 /// - [opt_cv]: optional non-integer constant exponent.
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// [DualRes].
@@ -194,7 +194,7 @@ local emit_pow_after_const(
 /// - [tb]: exponent [TangentVal].
 /// - [tb_ty]: exponent tangent [ZirType].
 /// - [py]: emitted primal power `ValueId`.
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// [DualRes].
@@ -249,7 +249,7 @@ local emit_pow_general(
 /// - [pb]: exponent primal `ValueId`.
 /// - [ta]: base [TangentVal].
 /// - [ta_ty]: base tangent [ZirType].
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Triple `(state, term_vid, term_ty)`.
@@ -286,7 +286,7 @@ local emit_pow_base_term(
 /// - [py]: emitted primal power `ValueId`.
 /// - [tb]: exponent [TangentVal].
 /// - [tb_ty]: exponent tangent [ZirType].
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// [PowTermRes].

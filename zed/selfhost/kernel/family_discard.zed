@@ -22,6 +22,7 @@ import kernel.eval_hooks.{
 import kernel.eval_state.{
   EvalSession,
   session_alloc_val,
+  session_pop_cap_fid,
   session_pop_pure_ctx,
   session_push_pure_ctx,
   session_with_va,
@@ -106,19 +107,9 @@ eval_entry_body(
     true,
   );
   match call_eval_term_internal(s1, h, body) {
-    #err(e) -> {
-      s2 = session_pop_pure_ctx(s1);
-      ac = if s2.active_cap_fids.len > 0 { s2.active_cap_fids.slice(0, s2.active_cap_fids.len - 1) } else {
-        s2.active_cap_fids
-      };
-      #brk(s2 with { env = saved, active_cap_fids = ac }, #err(e))
-    },
+    #err(e) -> #brk(session_pop_cap_fid(session_pop_pure_ctx(s1)) with { env = saved }, #err(e)),
     #ok(s2, out) -> {
-      s3 = session_pop_pure_ctx(s2);
-      ac = if s3.active_cap_fids.len > 0 { s3.active_cap_fids.slice(0, s3.active_cap_fids.len - 1) } else {
-        s3.active_cap_fids
-      };
-      s4 = s3 with { env = saved, active_cap_fids = ac };
+      s4 = session_pop_cap_fid(session_pop_pure_ctx(s2)) with { env = saved };
       match out {
         #value(v) -> #ok(s4, v),
         #undefinedDep(fix_id, dep) -> #brk(s4, #undefinedDep(fix_id, dep)),

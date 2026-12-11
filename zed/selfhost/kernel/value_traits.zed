@@ -179,10 +179,24 @@ type DeepCloneTask = #enter(ValId)
   | #finishFamily(int)
   | #finishClosure([SymId], int, [SymId]);
 
-/// Pops the top `n` cloned [ValId]s from [results] preserving order.
+/// Pops the top `n` cloned [ValId]s from [results] preserving order in `O(n)` total time.
 pop_cloned_slice(results: [ValId], n: int) -> ([ValId], [ValId]) {
-  start = if results.len > n then results.len - n else 0;
-  (results.slice(0, start), results.slice(start, results.len))
+  take = if results.len > n then n else results.len;
+  empty_v: [ValId] = [];
+  popped = loop k {
+    initial .rem = results;
+    initial .rev: [ValId] = [];
+    while k < take;
+    (r1, v) = rem.pop() else #empty -> (empty_v, ValId(raw: 0));
+    rem' = r1;
+    rev' = rev.push(v);
+  };
+  ordered = loop k {
+    initial .out: [ValId] = [];
+    while k < popped.rev.len;
+    out' = out.push(popped.rev[popped.rev.len - 1 - k] else #outOfBounds -> ValId(raw: 0));
+  }.out;
+  (popped.rem, ordered)
 }
 
 /// Pushes reversed [ValId] children as `#enter` tasks onto [work].
@@ -238,8 +252,14 @@ step_clone_enter(va: ValArena, vid: ValId, rest: [DeepCloneTask], results: [ValI
       #tuple(xs) -> (va, push_enter_vals_rev(xs, rest.push(#finishTuple(xs.len))), results),
       #keyPath(xs) -> (va, push_enter_vals_rev(xs, rest.push(#finishKeyPath(xs.len))), results),
       #record(fs) -> {
-        (ks, w_in) = push_enter_recs(fs, []);
-        (va, rest.push(#finishRecord(ks)).concat(w_in), results)
+        d = RecordEntry(key: SymId(raw: 0), val: ValId(raw: 0));
+        ks = loop i {
+          initial .acc: [SymId] = [];
+          while i < fs.len;
+          acc' = acc.push((fs[i] else #outOfBounds -> d).key);
+        }.acc;
+        (_, w1) = push_enter_recs(fs, rest.push(#finishRecord(ks)));
+        (va, w1, results)
       },
       #family(es) -> {
         d = FamilyEntry(key: ValId(raw: 0), val: ValId(raw: 0));
@@ -252,8 +272,14 @@ step_clone_enter(va: ValArena, vid: ValId, rest: [DeepCloneTask], results: [ValI
         (va, w1, results)
       },
       #closure(cl) -> {
-        (ks, w_in) = push_enter_recs(cl.captures, []);
-        (va, rest.push(#finishClosure(cl.params, cl.body.raw, ks)).concat(w_in), results)
+        d = RecordEntry(key: SymId(raw: 0), val: ValId(raw: 0));
+        ks = loop i {
+          initial .acc: [SymId] = [];
+          while i < cl.captures.len;
+          acc' = acc.push((cl.captures[i] else #outOfBounds -> d).key);
+        }.acc;
+        (_, w1) = push_enter_recs(cl.captures, rest.push(#finishClosure(cl.params, cl.body.raw, ks)));
+        (va, w1, results)
       },
       _ -> (va, rest, results),
     }

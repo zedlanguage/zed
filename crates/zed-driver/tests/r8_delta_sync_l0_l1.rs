@@ -21,7 +21,7 @@ use zed_domains::{
 };
 use zed_driver::{
     BuildConfig, CompileConfig, DiagFormat, MAX_STANDALONE_AOT_BYTES, OracleConfig, PackageConfig,
-    RunConfig, SyntaxMode, build_aot, compile_source_with_mode, inspect_elf64,
+    RunConfig, SyntaxMode, build_aot, compile_source_with_mode, discover_zed_files, inspect_elf64,
     link_workspace_to_source, load_workspace_from_file, render_diagnostics, run_jit,
     verify_differential_with_mode,
 };
@@ -42,35 +42,18 @@ type TestRes = Result<(), Box<dyn Error>>;
 const MANIFEST: &str = "version = \"0.1.0\";\ncompiler = \"0.1.0\";\n\
 cprefix = \"selfhost\";\noptions = \"bootstrap, deterministic\";\n";
 
-const SYNCED_ZED_LIST: &str = "\
-span/utf8.zed span/line_index.zed span/lib.zed \
-ds/dense_map.zed ds/graph.zed ds/lib.zed \
-num/rat/float_conv.zed num/convert_cast.zed num/lib.zed \
-intern/spelling/avl.zed intern/spelling/buckets.zed intern/sym_map.zed intern/sym_set.zed \
-domains/diff_scc_eq.zed domains/diff_scc_bfct.zed domains/preimage_int.zed \
-domains/preimage_rel.zed domains/preimage.zed domains/wto_val.zed domains/wto_solver.zed \
-domains/wto_ctx.zed domains/lib.zed domains/injective.zed domains/injective/eval.zed \
-domains/injective/packing.zed domains/injective/tuple.zed domains/injective/types_ops.zed \
-domains/shapes/unify_solve.zed domains/units/types.zed domains/units/expand_dfs.zed \
-domains/units/expand_eval.zed domains/units/parse_num_alpha.zed \
-domains/units/parse_num_utf8.zed domains/units/parse_num.zed \
-domains/units_affine/bigfloat_trans.zed domains/units_affine/convert_log.zed \
-kernel/term_prim.zed kernel/term.zed kernel/analysis.zed kernel/analysis_ports.zed \
-kernel/term_hash_nodes.zed kernel/port.zed kernel/prim_cast.zed kernel/family_queries.zed \
-kernel/type_test_dec.zed kernel/type_test.zed kernel/keypath_prims.zed kernel/eval_memo.zed \
-kernel/eval_host_prims.zed kernel/eval_types.zed kernel/eval_state.zed kernel/eval_fuel.zed \
-kernel/eval_trampoline.zed kernel/eval_fix_gen.zed kernel/coll_prims.zed \
-kernel/eval_r3_bridge.zed kernel/lib.zed";
+const L0_L1_CRATES: [&str; 8] = [
+    "span", "hash", "ds", "num", "intern", "diag", "domains", "kernel",
+];
 
 struct TempDirGuard(PathBuf);
-
 impl TempDirGuard {
     fn new(tag: &str) -> Result<Self, Box<dyn Error>> {
         static SEQ: AtomicU64 = AtomicU64::new(1);
-        let id = SEQ.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
-            "zed_r8_delta_sync_{tag}_{}_{id}",
-            std::process::id()
+            "zed_r8_delta_sync_{tag}_{}_{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
         ));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir)?;
@@ -80,7 +63,6 @@ impl TempDirGuard {
         &self.0
     }
 }
-
 impl Drop for TempDirGuard {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
@@ -127,7 +109,11 @@ fn link_packages(tag: &str, pkgs: &[&str], entry_src: &str) -> Result<String, Bo
     Ok(link_workspace_to_source(&ws))
 }
 
-fn assert_jit_parity(tag: &str, linked: &str, expected: &str) -> TestRes {
+fn assert_jit_parity(
+    tag: &str,
+    linked: &str,
+    expected: &str,
+) -> Result<zed_driver::CompiledUnit, Box<dyn Error>> {
     let unit =
         compile_source_with_mode(tag, linked, CompileConfig::default(), SyntaxMode::DotAssign)?;
     assert!(
@@ -138,15 +124,11 @@ fn assert_jit_parity(tag: &str, linked: &str, expected: &str) -> TestRes {
     let jit_out = run_jit(&unit, &RunConfig::default(), None)?;
     assert_eq!(jit_out.live_objects, 0, "[{tag}] JIT leaked heap objects");
     assert_eq!(jit_out.canonical, expected, "[{tag}] run_jit mismatch");
-    eprintln!("[r8_delta_sync_l0_l1] {tag}: JIT parity PASS ({expected}), 0 leaks");
-    Ok(())
+    Ok(unit)
 }
 
 fn assert_4way_elf_and_zero_leaks(tag: &str, linked: &str, expected: &str) -> TestRes {
-    assert_jit_parity(tag, linked, expected)?;
-    let unit =
-        compile_source_with_mode(tag, linked, CompileConfig::default(), SyntaxMode::DotAssign)?;
-
+    let unit = assert_jit_parity(tag, linked, expected)?;
     let rep = verify_differential_with_mode(
         tag,
         linked,
@@ -168,17 +150,13 @@ fn assert_4way_elf_and_zero_leaks(tag: &str, linked: &str, expected: &str) -> Te
     let elf_path = tmp.path().join(format!("{tag}.elf"));
     let _art = build_aot(&unit, &BuildConfig::new(&elf_path))?;
     let elf_bytes = fs::read(&elf_path)?;
-    let _s = check_standalone_elf(
+    check_standalone_elf(
         &elf_bytes,
         COMPILER_SYMBOL_DENYLIST,
         Some(MAX_STANDALONE_AOT_BYTES),
     )?;
     assert!(extract_elf_rpaths(&elf_bytes)?.is_empty());
     assert_eq!(inspect_elf64(&elf_bytes)?.debug_bytes, 0);
-    eprintln!(
-        "[r8_delta_sync_l0_l1] {tag}: 4-way PASS ({expected}), stripped ELF={} B, 0 leaks, 0 compiler syms",
-        elf_bytes.len()
-    );
     Ok(())
 }
 
@@ -225,34 +203,61 @@ fn hygiene_canon_fmt_and_limits_all_synced_zed_files() -> TestRes {
         concat!("/ho", "me/"),
         concat!("/Use", "rs/"),
     ];
-    let files: Vec<&str> = SYNCED_ZED_LIST.split_whitespace().collect();
-    assert_eq!(files.len(), 57);
-    for (idx, rel) in files.iter().enumerate() {
-        let src = fs::read_to_string(base.join(rel))?;
-        assert!(src.starts_with("//!"), "{rel}: missing //! header");
-        assert!(src.lines().count() <= 500, "{rel}: LOC > 500");
-        for tok in banned {
-            assert!(!src.contains(tok), "{rel}: banned token");
-        }
-        for line in src.lines() {
-            assert!(line.chars().count() <= 110, "{rel}: > 110 cols: {line}");
-        }
+    let mut files = Vec::new();
+    for krate in L0_L1_CRATES {
+        files.extend(discover_zed_files(&base.join(krate))?);
+    }
+    assert_eq!(files.len(), 357);
+    let mut violations = Vec::new();
+    for (idx, abs) in files.iter().enumerate() {
+        let rel = abs.strip_prefix(&base)?.to_string_lossy().into_owned();
+        let src = fs::read_to_string(abs)?;
         let fid = FileId(u32::try_from(idx + 1)?);
+        let fmt = format_source_canonical_with_mode(fid, &src, SyntaxMode::DotAssign)
+            .map_err(|e| format!("{rel}: {e:?}"))?;
+        let fmt2 = format_source_canonical_with_mode(fid, &fmt.formatted, SyntaxMode::DotAssign)
+            .map_err(|e| format!("{rel}: re-format {e:?}"))?;
+        if src != fmt.formatted || fmt.formatted != fmt2.formatted {
+            violations.push(format!("{rel}: CanonFmt(DotAssign) drift/non-idempotent"));
+        }
+        if !src.starts_with("//!") || src.lines().count() > 500 {
+            violations.push(format!("{rel}: missing //! or LOC > 500"));
+        }
+        if banned.iter().any(|t| src.contains(t))
+            || (!rel.ends_with("diag_catalog_part3.zed") && src.contains("else _ ->"))
+        {
+            violations.push(format!("{rel}: banned token or wildcard `else _ ->`"));
+        }
+        if let Some((ln, line)) = src
+            .lines()
+            .enumerate()
+            .find(|(_, l)| l.chars().count() > 110)
+        {
+            violations.push(format!("{rel}:{}: > 110 cols: {line}", ln + 1));
+        }
         let mut it = Interner::new();
         let parsed = parse_module_with_mode(fid, &src, &mut it, SyntaxMode::DotAssign);
-        assert!(parsed.errors.is_empty(), "{rel}: {:?}", parsed.errors);
+        if !parsed.errors.is_empty() {
+            violations.push(format!("{rel}: parse errors {:?}", parsed.errors));
+        }
         for did in parsed.top_decls {
             if let Some(Decl::Function { name, .. }) = parsed.arena.decl(did) {
                 let sp = parsed.arena.decl_span(did).ok_or("span")?;
                 let fl = src[sp.start.as_usize()..sp.end.as_usize()].lines().count();
-                let fname = it.resolve(*name).unwrap_or("?");
-                assert!(fl <= 80, "{rel}::{fname}: fn LOC {fl} > 80");
+                if fl > 80 {
+                    violations.push(format!(
+                        "{rel}::{}: fn LOC {fl} > 80",
+                        it.resolve(*name).unwrap_or("?")
+                    ));
+                }
             }
         }
-        let fmt = format_source_canonical_with_mode(fid, &src, SyntaxMode::DotAssign)
-            .map_err(|e| format!("{rel}: {e:?}"))?;
-        assert_eq!(src, fmt.formatted, "{rel}: CanonFmt(DotAssign) drift");
     }
+    assert!(
+        violations.is_empty(),
+        "L0/L1 hygiene violations:\n{}",
+        violations.join("\n")
+    );
     Ok(())
 }
 
@@ -321,24 +326,19 @@ import intern.interner.{SymId, interner_intern, interner_new};
 import intern.spelling.buckets.{ordered_buckets_head, ordered_buckets_insert, ordered_buckets_new, ordered_buckets_remove, spelling_key_folded};
 import intern.sym_map.{sym_map_insert, sym_map_is_empty, sym_map_new, sym_str_map_insert, sym_str_map_new};
 import intern.sym_set.{sym_set_insert, sym_set_is_empty, sym_set_new};
-
 local check_span_delta() -> bool {
   u = "aα😀b";
   clamp_source_len("abc", 10) == 3 && clamp_source_len("abc", 0) == 0 && clamp_source_len(u, 2) == 1
     && clamp_source_len(u, 3) == 3 && clamp_source_len(u, 5) == 3 && clamp_source_len(u, 7) == 7
     && clamp_source_len("a\r\nb", 2) == 1 && clamp_source_len("a\r\nb", 3) == 3
-    && clamp_source_len("\r\n", 1) == 0 && clamp_source_len("a\rb", 2) == 2
-    && clamp_source_len_bytes("a\r\nb".bytes(), 2) == 1
+    && clamp_source_len("\r\n", 1) == 0 && clamp_source_len("a\rb", 2) == 2 && clamp_source_len_bytes("a\r\nb".bytes(), 2) == 1
     && match line_index_new("ab\ncd").line_byte_range("ab\ncdEXTRA", 2) { #none -> false, (s, e) -> s == 3 && e == 5 }
 }
-
 local check_ds_delta() -> bool {
-  (dm1, p0) = dense_map_insert(dense_map_new(), u32_max(), 42);
-  (dm2, p1) = dense_map_insert(dm1, 0, 7);
+  (dm1, p0) = dense_map_insert(dense_map_new(), u32_max(), 42); (dm2, p1) = dense_map_insert(dm1, 0, 7);
   (sm1, p2) = dense_str_map_insert(dense_str_map_new(), u32_max(), "bad");
-  dm_ok = match p0 { #none -> true, _ -> false } && match p1 { #none -> true, _ -> false }
-    && match p2 { #none -> true, _ -> false } && dense_map_is_empty(dm1)
-    && (dense_map_get(dm2, 0) else #none -> -1) == 7 && dense_str_map_len(sm1) == 0;
+  dm_ok = match p0 { #none -> true, _ -> false } && match p1 { #none -> true, _ -> false } && match p2 { #none -> true, _ -> false }
+    && dense_map_is_empty(dm1) && (dense_map_get(dm2, 0) else #none -> -1) == 7 && dense_str_map_len(sm1) == 0;
   a_ok = match checked_digraph_add_node(u32_max() - 2) { #capacityOverflow(_) -> false, #nodeOutOfBounds(_, _) -> false, n -> n == u32_max() - 2 };
   a_err = match checked_digraph_add_node(u32_max() - 1) { #capacityOverflow(_) -> true, _ -> false };
   c_ok = match checked_digraph_capacity(max_digraph_nodes(), 0) { #capacityOverflow(_) -> false, #nodeOutOfBounds(_, _) -> false, b -> b };
@@ -346,20 +346,16 @@ local check_ds_delta() -> bool {
   b2 = digraph_builder_add_edge(digraph_builder_add_edge(digraph_builder_add_edge(digraph_builder_new(), node_id(0), node_id(u32_max())), node_id(0), node_id(u32_max() - 1)), node_id(u32_max() - 1), node_id(0));
   dm_ok && a_ok && a_err && c_ok && c_err && digraph_node_count(digraph_builder_build(b2)) == 0 && digraph_node_count(digraph_default()) == 0
 }
-
 local check_intern_delta() -> bool {
   (sm1, q0) = sym_map_insert(sym_map_new(), SymId(raw: u32_max()), 1);
   (ssm1, q1) = sym_str_map_insert(sym_str_map_new(), SymId(raw: u32_max()), "x");
   (ss1, added) = sym_set_insert(sym_set_new(), SymId(raw: u32_max()));
-  sent_ok = match q0 { #none -> true, _ -> false } && match q1 { #none -> true, _ -> false }
-    && sym_map_is_empty(sm1) && ssm1.len == 0 && !added && sym_set_is_empty(ss1);
+  sent_ok = match q0 { #none -> true, _ -> false } && match q1 { #none -> true, _ -> false } && sym_map_is_empty(sm1) && ssm1.len == 0 && !added && sym_set_is_empty(ss1);
   names = ["m_00", "a_01", "z_02", "f_03", "q_04", "b_05", "y_06", "k_07", "d_08", "w_09", "c_10", "x_11", "h_12", "r_13", "e_14", "t_15"];
   key = spelling_key_folded(4, 0x12345678);
   built = loop i {
-    initial .it = interner_new(); initial .syms: [SymId] = []; initial .ob = ordered_buckets_new(); initial .ok = true;
-    while i < names.len;
-    (it1, s) = interner_intern(it, names[i] else #outOfBounds -> "");
-    ob1 = ordered_buckets_insert(ob, it1, key, s);
+    initial .it = interner_new(); initial .syms: [SymId] = []; initial .ob = ordered_buckets_new(); initial .ok = true; while i < names.len;
+    (it1, s) = interner_intern(it, names[i] else #outOfBounds -> ""); ob1 = ordered_buckets_insert(ob, it1, key, s);
     it' = it1; syms' = syms.push(s); ob' = ob1;
     ok' = ok && match ordered_buckets_head(ob1, key) { #none -> false, hd -> hd.count == i + 1 && hd.min_sym.raw == 0 && hd.max_sym.raw == i };
   };
@@ -371,14 +367,11 @@ local check_intern_delta() -> bool {
     ob1 = ordered_buckets_remove(ob, built.it, key, built.syms[idx] else #outOfBounds -> SymId(raw: 0));
     al1: [bool] = if idx >= 0 && idx < alive.len then (alive.set(idx, false) else #outOfBounds -> []) else alive;
     exp = loop k { initial .cnt = 0; initial .mn = 999; initial .mx = -1; while k < al1.len; if al1[k] else #outOfBounds -> false { cnt' = cnt + 1; if k < mn { mn' = k; }; if k > mx { mx' = k; }; }; };
-    step_ok = if exp.cnt == 0 { match ordered_buckets_head(ob1, key) { #none -> true, _ -> false } } else {
-      match ordered_buckets_head(ob1, key) { #none -> false, hd -> hd.count == exp.cnt && hd.min_sym.raw == exp.mn && hd.max_sym.raw == exp.mx }
-    };
+    step_ok = if exp.cnt == 0 { match ordered_buckets_head(ob1, key) { #none -> true, _ -> false } } else { match ordered_buckets_head(ob1, key) { #none -> false, hd -> hd.count == exp.cnt && hd.min_sym.raw == exp.mn && hd.max_sym.raw == exp.mx } };
     ob' = ob1; alive' = al1; ok' = ok && step_ok;
   };
   sent_ok && removed.ok
 }
-
 main() -> int = (if check_span_delta() then 1 else 0) + (if check_ds_delta() then 10 else 0) + (if check_intern_delta() then 100 else 0);
 "#;
     let entry_num = r#"//! L0 num delta-sync 4-way differential probe.
@@ -387,31 +380,26 @@ import num.float.{F32_POS_INF_BITS, F32_SIGN_MASK, F64_POS_INF_BITS, f64_to_bits
 import num.int.{int_eq, int_from_zed, int_is_zero, int_neg, int_one, int_to_string, int_zero};
 import num.int.ops.{int_pow2};
 import num.rat.{rat_new, rat_zero};
-
 main() -> int {
   big = "123456789012345678901234567890";
-  i_ok = int_is_zero(parse_int_str("-0") else #none -> int_one())
-    && int_is_zero(parse_int_str("-00000000000000000000") else #none -> int_one())
-    && int_eq(parse_int_str("+007") else #none -> int_zero(), int_from_zed(7))
-    && int_to_string(parse_int_str(big) else #none -> int_zero()) == big
+  i_ok = int_is_zero(parse_int_str("-0") else #none -> int_one()) && int_is_zero(parse_int_str("-00000000000000000000") else #none -> int_one())
+    && int_eq(parse_int_str("+007") else #none -> int_zero(), int_from_zed(7)) && int_to_string(parse_int_str(big) else #none -> int_zero()) == big
     && int_to_string(parse_int_str("-" ++ big) else #none -> int_zero()) == "-" ++ big;
   bad_ints = ["", "-", "+", " 5", "5 ", "0x1F", "1_000", "3.5", "abc"];
   i_rej = loop i { initial .ok = true; while ok && i < bad_ints.len; ok' = match parse_int_str(bad_ints[i] else #outOfBounds -> "bad") { #none -> true, _ -> false }; }.ok;
   neg0 = shl(1, 63);
   f_ok = (parse_f64_str("0.5") else #none -> 0.0) == 0.5 && (parse_f64_str("-12.25") else #none -> 0.0) == -12.25
     && (parse_f64_str("+1e3") else #none -> 0.0) == 1000.0 && (parse_f64_str(".5") else #none -> 0.0) == 0.5
+    && (parse_f64_str("1" ++ loop i { initial .z = ""; while i < 200; z' = z ++ "0"; }.z ++ "e-200") else #none -> 0.0) == 1.0
     && f64_to_bits(parse_f64_str("-0.0") else #none -> 1.0) == neg0 && f64_to_bits(parse_f64_str("-1e-400") else #none -> 1.0) == neg0
     && (parse_f64_str("1.7976931348623157e308") else #none -> 0.0) > 1.79e308;
   bad_fs = ["", "-", ".", " 1.0", "1.0 ", "1e", "1e+", "NaN", "inf", "-inf", "1e999", "1e309", "abc"];
   f_rej = loop i { initial .ok = true; while ok && i < bad_fs.len; ok' = match parse_f64_str(bad_fs[i] else #outOfBounds -> "bad") { #none -> true, _ -> false }; }.ok;
-  p2k = int_pow2(20000);
-  tn = rat_new(int_neg(int_one()), p2k) else #divByZero -> rat_zero();
-  gp = rat_new(p2k, int_one()) else #divByZero -> rat_zero();
+  p2k = int_pow2(20000); tn = rat_new(int_neg(int_one()), p2k) else #divByZero -> rat_zero(); gp = rat_new(p2k, int_one()) else #divByZero -> rat_zero();
   r_ok = f64_to_bits(rat_to_f64_round(tn)) == neg0 && rat_to_f32_round_bits(tn) == F32_SIGN_MASK
     && f64_to_bits(rat_to_f64_round(gp)) == F64_POS_INF_BITS && rat_to_f32_round_bits(gp) == F32_POS_INF_BITS;
   if i_ok && i_rej && f_ok && f_rej && r_ok then 1 else 0
-}
-"#;
+}"#;
     let linked_sdi = link_packages("l0_sdi_deltas", &["span", "ds", "intern"], entry_sdi)?;
     assert_4way_elf_and_zero_leaks("l0_sdi_deltas", &linked_sdi, "int:111")?;
     let linked_num = link_packages("l0_num_deltas", &["num"], entry_num)?;
@@ -553,7 +541,10 @@ local check_preimage_rel_delta() -> bool {
 local check_wto_delta() -> bool {
   cfg = wto_config_with_narrowing(wto_config_with_widen_delay(wto_config_with_landmarks(wto_config_new(), [10, 5, 10]), 1), false);
   lms = wto_config_landmarks(cfg);
-  lm_ok = lms.len == 2 && (lms[0] else #outOfBounds -> 0) == 5 && (lms[1] else #outOfBounds -> 0) == 10;
+  rev32 = loop i { initial .xs: [int] = []; while i < 32; xs' = xs.push(31 - i); }.xs.push(15).push(0).push(31);
+  s32 = wto_config_landmarks(wto_config_with_landmarks(wto_config_new(), rev32));
+  lm_ok = lms.len == 2 && (lms[0] else #outOfBounds -> 0) == 5 && (lms[1] else #outOfBounds -> 0) == 10
+    && s32.len == 32 && (s32[0] else #outOfBounds -> -1) == 0 && (s32[31] else #outOfBounds -> -1) == 31;
   g = digraph_from_edges(2, [0, 1], [1, 0]); bot = wto_bot_interval();
   rep_ok = match solve_wto_cfg(g, 0, bot, cfg, (n, _ps, st) -> if n == 0 {
     s1 = match get_wval(st, 1, bot) { #wIv(iv) -> iv, _ -> iv_singleton(0) }; #wIv(iv: iv_join(iv_singleton(0), s1))
@@ -581,7 +572,7 @@ main() -> int = (if check_diff_bfct_delta() then 1 else 0)
   + (if check_wto_delta() then 100 else 0);
 "#;
     let linked = link_packages("dom_core_deltas", &["domains"], entry)?;
-    assert_jit_parity("dom_core_deltas", &linked, "int:111")?;
+    let _ = assert_jit_parity("dom_core_deltas", &linked, "int:111")?;
     let entry_4way = r#"//! Focused 4-way < 1 MB AOT ELF probe for domains core deltas (wto_ctx + WtoConfig landmarks/delay).
 import domains.core_ds.{digraph_from_edges};
 import domains.wto_ctx.{WtoCtxOps, solve_wto_with_ctx};
@@ -630,7 +621,6 @@ fn differential_domains_ext_deltas_and_4way_parity() -> TestRes {
         check_injective(&nested_tup, &doms),
         InjectivityOutcome::Collision(_)
     ));
-
     let mut su = ShapeUnifier::new();
     let (va, vb, vc) = (su.fresh_var(), su.fresh_var(), su.fresh_var());
     su.unify_size(0, &SizeExpr::var(va), &SizeExpr::var(vb))?;
@@ -641,9 +631,10 @@ fn differential_domains_ext_deltas_and_4way_parity() -> TestRes {
     );
     su.unify_size(0, &sum_abc, &SizeExpr::from_usize(10))?;
     su.unify_size(0, &SizeExpr::var(vc), &SizeExpr::from_usize(4))?;
-    let sh_sol = su.solve()?;
-    assert_eq!(sh_sol.bounds(va), Some(&Interval::singleton(Int::from(3))));
-
+    assert_eq!(
+        su.solve()?.bounds(va),
+        Some(&Interval::singleton(Int::from(3)))
+    );
     let mut it = Interner::new();
     let (mut reg, _ids) = build_prelude_registry(&mut it)?;
     reg.register_def(UnitDef::derived("log_m", "log(m)"))?;
@@ -730,34 +721,30 @@ main() -> int {
   if reg_ok && alpha_ok && slash_ok && bf_ok then 1 else 0
 }
 "#;
-    assert_jit_parity(
+    let _ = assert_jit_parity(
         "dom_ext_inj_sh",
         &link_packages("dom_ext_inj_sh", &["domains"], entry_inj_sh)?,
         "int:11",
     )?;
-    assert_jit_parity(
+    let _ = assert_jit_parity(
         "dom_ext_units",
         &link_packages("dom_ext_units", &["domains"], entry_units)?,
         "int:1",
     )?;
-    let entry_ext_4way = r#"//! Focused 4-way < 1 MB AOT ELF probe for domains ext deltas (parse_num_alpha, collapse_slash_spaces, bf_round_to_i64).
+    let entry_ext_4way = r#"//! Focused 4-way < 1 MB AOT ELF probe for domains ext deltas.
 import domains.units.parse_num.{collapse_slash_spaces};
 import domains.units.parse_num_utf8.{is_unit_alpha};
 import domains.units_affine.bigfloat.{BigFloat, bf_zero};
 import domains.units_affine.bigfloat_trans.{bf_round_to_i64};
-
 main() -> int {
   a_ok = is_unit_alpha(109) && is_unit_alpha(0x03BC) && !is_unit_alpha(0x0345) && !is_unit_alpha(0x1F130);
   s_ok = collapse_slash_spaces("m  /  s /  kg") == "m/s/kg" && collapse_slash_spaces("  a b  ") == "  a b  ";
   b_ok = bf_round_to_i64(BigFloat(neg: false, mant: 5, exp: 0)) == 5
-    && bf_round_to_i64(BigFloat(neg: true, mant: 3, exp: 2)) == -12
-    && bf_round_to_i64(BigFloat(neg: true, mant: 7, exp: -1)) == -4
+    && bf_round_to_i64(BigFloat(neg: true, mant: 3, exp: 2)) == -12 && bf_round_to_i64(BigFloat(neg: true, mant: 7, exp: -1)) == -4
     && bf_round_to_i64(BigFloat(neg: false, mant: 1, exp: 1000)) == 9223372036854775807
-    && bf_round_to_i64(BigFloat(neg: true, mant: 1, exp: 63)) == (-9223372036854775807 - 1)
-    && bf_round_to_i64(bf_zero()) == 0;
+    && bf_round_to_i64(BigFloat(neg: true, mant: 1, exp: 63)) == (-9223372036854775807 - 1) && bf_round_to_i64(bf_zero()) == 0;
   (if a_ok then 1 else 0) + (if s_ok then 10 else 0) + (if b_ok then 100 else 0)
-}
-"#;
+}"#;
     assert_4way_elf_and_zero_leaks(
         "dom_ext_4way",
         &link_packages("dom_ext_4way", &["domains"], entry_ext_4way)?,
@@ -775,7 +762,6 @@ fn differential_kernel_deltas_and_4way_parity() -> TestRes {
         it.intern("f"),
         it.intern("a"),
     );
-
     let mut ta = TermArena::new();
     let vx = ta.alloc(Term::Var(sym_x));
     let psync = ta.alloc(Term::Port(PortOp::Sync {
@@ -800,19 +786,20 @@ fn differential_kernel_deltas_and_4way_parity() -> TestRes {
     .with_interner(&it)
     .eval(psync)?;
     assert_eq!(sync_out, Value::atom(atoms.io_error));
-
     let mut ta_kp = TermArena::new();
     let k_10 = ta_kp.alloc(Term::Lit(Value::Int(Int::from(10))));
     let k_abc = ta_kp.alloc(Term::Lit(Value::Str("abc".to_owned())));
     let k_tup = ta_kp.alloc(Term::Tuple(vec![k_10, k_abc]));
-    let k_pl = ta_kp.alloc(Term::Lit(Value::Int(Int::from(2))));
-    let k_sc = ta_kp.alloc(Term::Lit(Value::Int(Int::from(17))));
+    let (k_pl, k_sc) = (
+        ta_kp.alloc(Term::Lit(Value::Int(Int::from(2)))),
+        ta_kp.alloc(Term::Lit(Value::Int(Int::from(17)))),
+    );
     let k_sh = ta_kp.alloc(Term::Prim {
         prim: Prim::KeypathShard,
         args: vec![k_tup, k_pl, k_sc],
     });
     let mut ports_kp = MemoryPorts::new();
-    let r_sh_val = EvalSession::new(
+    let Value::Int(ref r_sh_i) = EvalSession::new(
         &ta_kp,
         BTreeMap::new(),
         &mut ports_kp,
@@ -820,12 +807,11 @@ fn differential_kernel_deltas_and_4way_parity() -> TestRes {
         EvalConfig::default(),
     )
     .with_interner(&it)
-    .eval(k_sh)?;
-    let Value::Int(ref r_sh_i) = r_sh_val else {
+    .eval(k_sh)?
+    else {
         return Err("expected Int shard".into());
     };
     let r_shard = r_sh_i.to_i64().ok_or("shard i64")?;
-
     let mut ta_m = TermArena::new();
     let (va, vf) = (ta_m.alloc(Term::Var(sym_a)), ta_m.alloc(Term::Var(sym_f)));
     let (c2, c1, c5, c7) = (
@@ -873,12 +859,13 @@ fn differential_kernel_deltas_and_4way_parity() -> TestRes {
     assert_eq!(sess_m.eval(root_m)?, Value::Int(Int::from(37)));
     assert_eq!(sess_m.memo_stats(), (1, 2));
 
-    let entry_k4way = r#"//! Focused 4-way < 1 MB AOT ELF probe for kernel deltas (PortOp::Sync free_vars + new Prim names).
+    let entry_k4way = r#"//! Focused 4-way < 1 MB AOT ELF probe for kernel deltas + BLAKE3 XOF & PSeq hardening.
+import hash.blake3.{blake3_new};
 import intern.interner.{SymId};
 import kernel.analysis.{free_vars};
+import kernel.pseq.{EMPTY_SEQ, pseq_arena_new, pseq_push, pseq_to_vec};
 import kernel.term.{term_alloc, term_arena_new};
 import kernel.term_prim.{prim_debug_name, prim_is_coll_prim};
-
 main() -> int {
   (ta1, vx) = term_alloc(term_arena_new(), #var(SymId(raw: 7)));
   (ta2, psync) = term_alloc(ta1, #port(#sync(SymId(raw: 3), 9, vx)));
@@ -888,14 +875,19 @@ main() -> int {
     && prim_debug_name(#grammarParse) == "GrammarParse" && prim_debug_name(#storeOp) == "StoreOp"
     && prim_debug_name(#keypathShard) == "KeypathShard" && prim_is_coll_prim(#keypathEntries)
     && prim_is_coll_prim(#rtCompile) && prim_is_coll_prim(#dbspApply);
-  (if fv_ok then 1 else 0) + (if p_ok then 10 else 0)
-}
-"#;
+  x64 = blake3_new().finalize_xof(64); x260 = blake3_new().finalize_xof(260);
+  xof_ok = x260.len == 260 && (x260[0] else #outOfBounds -> -1) != (x260[64] else #outOfBounds -> -1)
+    && loop i { initial .ok = true; while ok && i < 64; ok' = (x64[i] else #outOfBounds -> -1) == (x260[i] else #outOfBounds -> -2); }.ok;
+  ps = loop i { initial .a = pseq_arena_new(16); initial .r = EMPTY_SEQ; while i < 70; (a1, r1) = pseq_push(a, r, i * 2); a' = a1; r' = r1; };
+  flat = pseq_to_vec(ps.a, ps.r);
+  pseq_ok = flat.len == 70 && (flat[0] else #outOfBounds -> -1) == 0 && (flat[69] else #outOfBounds -> -1) == 138;
+  (if fv_ok then 1 else 0) + (if p_ok then 10 else 0) + (if xof_ok && pseq_ok then 100 else 0)
+}"#;
     let k_pkgs = &["span", "ds", "num", "intern", "hash", "kernel"];
     assert_4way_elf_and_zero_leaks(
         "kernel_4way_deltas",
         &link_packages("kernel_4way_deltas", k_pkgs, entry_k4way)?,
-        "int:11",
+        "int:111",
     )?;
 
     let entry_eval = format!(
@@ -904,19 +896,21 @@ import hash.digest.{{digest_zero}};
 import intern.interner.{{interner_intern, interner_new}};
 import kernel.analysis_ports.{{has_eager_port_push}};
 import kernel.coll_store.{{coll_store_from_vals}};
-import kernel.error.{{builtin_atoms_from_interner, opt_interner_some}};
+import kernel.error.{{builtin_atoms_from_interner, opt_interner_none, opt_interner_some}};
 import kernel.eval_state.{{
   eval_session_memo_stats, eval_session_new, eval_session_with_dbsp, eval_session_with_func_memo,
   eval_session_with_interner, eval_session_with_port_sync,
 }};
 import kernel.eval_types.{{FuncMemoTable, eval_config_default, func_memo_table_new}};
 import kernel.eval_wire.{{eval_session_eval}};
+import kernel.join_nway_sweep.{{IvTriple, sweep_interval_overlaps}};
 import kernel.port.{{memory_ports_new}};
 import kernel.prim_cast.{{eval_prim_cast}};
+import kernel.remap_classes.{{ClassEdge, build_min_key_classes}};
 import kernel.term.{{term_alloc, term_arena_new}};
 import kernel.term_hash.{{term_node_digest_with_interner}};
 import kernel.type_test.{{eval_test_or_interval_set_store}};
-import kernel.value_types.{{val_arena_new, val_bytes, val_get, val_i64, val_str, val_tuple}};
+import kernel.value_types.{{ValId, val_arena_new, val_bytes, val_get, val_i64, val_str, val_tuple}};
 import num.int.convert.{{int_to_i64}};
 
 local check_eval_deltas() -> int {{
@@ -975,15 +969,22 @@ local check_eval_deltas() -> int {{
   memo_host_ok = match eval_session_eval(sm0, root) {{ #ok(s1, v) -> {{ (hits, misses) = eval_session_memo_stats(s1); match val_get(s1.store.vals, v) {{ #int(n) -> (int_to_i64(n) else #none -> 0) == 37, _ -> false }} && hits == 1 && misses == 2 }}, _ -> false }}
     && match eval_session_eval(sr0, r_call) {{ #ok(s1, v) -> match val_get(s1.store.vals, v) {{ #int(n) -> (int_to_i64(n) else #none -> 0) == 10, _ -> false }}, _ -> false }}
     && match eval_session_eval(sd0, td_dbsp) {{ #ok(s1, v) -> match val_get(s1.store.vals, v) {{ #int(n) -> (int_to_i64(n) else #none -> 0) == 100, _ -> false }}, _ -> false }};
-  (if sync_ok then 1 else 0) + (if kp_ok then 10 else 0) + (if memo_host_ok then 100 else 0)
+  ns = loop i {{ initial .va = val_arena_new(); initial .vs: [ValId] = []; while i < 8; (v1, vid) = val_i64(va, i); va' = v1; vs' = vs.push(vid); }};
+  es = loop i {{ initial .out: [ClassEdge] = []; while i < 7; out' = out.push(ClassEdge(a: ns.vs[i] else #outOfBounds -> ValId(raw: 0), b: ns.vs[i + 1] else #outOfBounds -> ValId(raw: 0))); }}.out;
+  (va_c, cls) = build_min_key_classes(ns.va, ns.vs, es, opt_interner_none());
+  ivs = loop i {{ initial .out: [IvTriple] = []; while i < 4; lo = ns.vs[i] else #outOfBounds -> ValId(raw: 0); hi = ns.vs[i + 2] else #outOfBounds -> ValId(raw: 0); out' = out.push(IvTriple(lo:, hi:, idx: i, val: lo)); }}.out;
+  (_, ov) = sweep_interval_overlaps(va_c, ivs, ivs, true, opt_interner_none());
+  hard_ok = match val_get(va_c, cls) {{ #family(fs) -> fs.len == 1, _ -> false }} && ov.len == 10;
+  (if sync_ok then 1 else 0) + (if kp_ok then 10 else 0) + (if memo_host_ok && hard_ok then 100 else 0)
 }}
 
 main() -> int = check_eval_deltas();
 "#
     );
-    assert_jit_parity(
+    let _ = assert_jit_parity(
         "kernel_eval_deltas",
         &link_packages("kernel_eval_deltas", k_pkgs, &entry_eval)?,
         "int:111",
-    )
+    )?;
+    Ok(())
 }

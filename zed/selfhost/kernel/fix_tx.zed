@@ -63,13 +63,25 @@ value_contains_fix_pending(va: ValArena, root: ValId) -> bool {
         found' = true;
         stack' = rest;
       } else {
-        stack' = rest.concat(payload);
+        stack' = loop i {
+          initial .st = rest;
+          while i < payload.len;
+          st' = st.push(payload[i] else #outOfBounds -> ValId(raw: 0));
+        }.st;
       },
       #tuple(xs) -> {
-        stack' = rest.concat(xs);
+        stack' = loop i {
+          initial .st = rest;
+          while i < xs.len;
+          st' = st.push(xs[i] else #outOfBounds -> ValId(raw: 0));
+        }.st;
       },
       #keyPath(xs) -> {
-        stack' = rest.concat(xs);
+        stack' = loop i {
+          initial .st = rest;
+          while i < xs.len;
+          st' = st.push(xs[i] else #outOfBounds -> ValId(raw: 0));
+        }.st;
       },
       #record(fs) -> {
         stack' = loop i {

@@ -225,7 +225,7 @@ ds_self_smoke() -> int {
     && uf_len(uf1) == 3
     && scc_is_dag(scc, g)
     && wto.len == 3
-    && (sorted[0] else _ -> 0) == 1
+    && (sorted[0] else #outOfBounds -> 0) == 1
     && dom_ok
     && topo_ok;
   if ok then 1 else 0

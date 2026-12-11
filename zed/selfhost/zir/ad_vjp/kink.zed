@@ -57,7 +57,7 @@ import span.types.{Span};
 /// - [orig_inputs]: original operand `ValueId` slice (expects 1 input).
 /// - [orig_out]: original `Abs` output `ValueId`.
 /// - [cotans]: active [CotanMap].
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// `#ok((updated_state, updated_cotans))` or `#err(VjpError)`.
@@ -135,7 +135,7 @@ emit_abs_vjp(
 /// - [uv]: output cotangent `ValueId`.
 /// - [u_ty]: output cotangent [ZirType].
 /// - [out_ty]: kink output [ZirType].
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Pair `(updated_state, branch_result_val)`.
@@ -179,7 +179,7 @@ local emit_abs_nonpos(
 /// - [uv]: output cotangent `ValueId`.
 /// - [u_ty]: output cotangent [ZirType].
 /// - [out_ty]: kink output [ZirType].
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Pair `(updated_state, leaf_result_val)`.
@@ -233,7 +233,7 @@ local emit_abs_zero_or_nan(
 /// - [uv]: output cotangent `ValueId`.
 /// - [u_ty]: output cotangent [ZirType].
 /// - [is_max]: `true` for `max`, `false` for `min`.
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// [MinMaxVjpOut] carrying `(st, da, db, out_ty)`.
@@ -260,7 +260,7 @@ kink_emit_minmax_vjp_raw(
 /// - [pa]: primal left operand.
 /// - [pb]: primal right operand.
 /// - [is_max]: `true` for `max`, `false` for `min`.
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Pair `(updated_state, primal_result_val)`.

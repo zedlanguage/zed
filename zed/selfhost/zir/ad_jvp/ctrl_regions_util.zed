@@ -81,7 +81,7 @@ build_paired_out_facts(st: JvpState, outputs: [int], any_kink: bool) -> ([EdgeFa
 /// - [st]: active [JvpState].
 /// - [jvp_rid]: enclosing JVP `RegionId`.
 /// - [orig_fwd]: source forwarded `ValueId`s.
-/// - [span]: node [Span].
+/// - [span]: node `Span`.
 ///
 /// ## Returns
 /// Populated [ForwardedDuals].

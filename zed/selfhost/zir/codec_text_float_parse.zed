@@ -271,7 +271,7 @@ local classify_special(tok: Utf8String) -> #posInf | #negInf | #nan | #finite {
   } else { #finite }
 }
 
-/// Parses a ZIR text `f64` literal token into canonical [CanonF64].
+/// Parses a ZIR text `f64` literal token into canonical `CanonF64`.
 ///
 /// Mirrors `TextLexer::parse_f64` in `crates/zed-zir/src/codec_text_lex.rs`: the exact tokens `nanf64`,
 /// `nan`, `inff64`, `inf`, `+inff64`, `+inf`, `-inff64`, `-inf`, then `str::parse::<f64>()`.
@@ -316,7 +316,7 @@ local strip_f32_suffix(tok: Utf8String) -> Utf8String {
   } else { tok }
 }
 
-/// Parses a ZIR text `f32` literal token into canonical [CanonF32].
+/// Parses a ZIR text `f32` literal token into canonical `CanonF32`.
 ///
 /// Mirrors `TextLexer::parse_f32` in `crates/zed-zir/src/codec_text_lex.rs`: the exact tokens `nanf32`,
 /// `nan`, `inff32`, `inf`, `+inff32`, `+inf`, `-inff32`, `-inf`, then `str::parse::<f32>()` on the token with

@@ -36,7 +36,7 @@ struct DiagCode { raw: Utf8String }
 /// Source-attached annotation on a diagnostic.
 ///
 /// ## Fields
-/// - [span]: Highlighted source byte [Span].
+/// - [span]: Highlighted source byte `Span`.
 /// - [message]: Plain-English explanation at this span.
 /// - [primary]: Whether this label is the primary failure site.
 struct Label { span: Span, message: Utf8String, primary: bool }
@@ -44,7 +44,7 @@ struct Label { span: Span, message: Utf8String, primary: bool }
 /// Single ordered step in a diagnostic's causal derivation chain.
 ///
 /// ## Fields
-/// - [span]: Optional source [Span] justifying this step (`#none` when global).
+/// - [span]: Optional source `Span` justifying this step (`#none` when global).
 /// - [message]: Concise plain-English explanation of the step.
 struct DerivationStep { span: Span | #none, message: Utf8String }
 
@@ -139,7 +139,7 @@ diag_code_is_cycle(code: DiagCode) -> bool {
     initial .hit = false;
     // Linear scan over the six cycle codes; stop at the first exact match.
     while i < cs.len && !hit;
-    if (cs[i] else _ -> "") == code.raw {
+    if (cs[i] else #outOfBounds -> "") == code.raw {
       hit' = true;
     };
   }.hit
@@ -177,7 +177,7 @@ label_style(label: Label) -> LabelStyle = if label.primary then #primary else #s
 /// Creates a [DerivationStep] with optional [span] and explanation [message].
 ///
 /// ## Params
-/// - [span]: Optional source [Span], or `#none`.
+/// - [span]: Optional source `Span`, or `#none`.
 /// - [message]: Concise causal explanation.
 ///
 /// ## Returns
@@ -192,7 +192,7 @@ derivation_step_new(span: Span | #none, message: Utf8String) -> DerivationStep =
 /// ## Params
 /// - [severity]: Diagnostic [Severity].
 /// - [code]: Diagnostic rule code string.
-/// - [span]: Primary source [Span].
+/// - [span]: Primary source `Span`.
 /// - [headline]: Concise code-form headline.
 ///
 /// ## Returns
@@ -214,7 +214,7 @@ diag_new(severity: Severity, code: Utf8String, span: Span, headline: Utf8String)
 ///
 /// ## Params
 /// - [code]: Diagnostic code string.
-/// - [span]: Primary source [Span].
+/// - [span]: Primary source `Span`.
 /// - [headline]: Error headline.
 ///
 /// ## Returns
@@ -230,7 +230,7 @@ diag_error(code: Utf8String, span: Span, headline: Utf8String) -> DiagDoc = diag
 ///
 /// ## Params
 /// - [code]: Diagnostic code string.
-/// - [span]: Primary source [Span].
+/// - [span]: Primary source `Span`.
 /// - [headline]: Warning headline.
 ///
 /// ## Returns
@@ -246,7 +246,7 @@ diag_warning(code: Utf8String, span: Span, headline: Utf8String) -> DiagDoc = di
 ///
 /// ## Params
 /// - [code]: Diagnostic code string.
-/// - [span]: Primary source [Span].
+/// - [span]: Primary source `Span`.
 /// - [headline]: Note headline.
 ///
 /// ## Returns
@@ -262,7 +262,7 @@ diag_note(code: Utf8String, span: Span, headline: Utf8String) -> DiagDoc = diag_
 ///
 /// ## Params
 /// - [code]: Remark code string.
-/// - [span]: Primary source [Span].
+/// - [span]: Primary source `Span`.
 /// - [headline]: Remark headline.
 ///
 /// ## Returns
@@ -324,7 +324,7 @@ diag_with_secondary_label(doc: DiagDoc, span: Span, message: Utf8String) -> Diag
 ///
 /// ## Params
 /// - [doc]: Target [DiagDoc].
-/// - [span]: Optional justifying [Span].
+/// - [span]: Optional justifying `Span`.
 /// - [message]: Step description.
 ///
 /// ## Returns
@@ -411,7 +411,7 @@ diag_with_target_blocker(doc: DiagDoc, blocker: TargetBlocker) -> DiagDoc = doc 
 ///
 /// ## Params
 /// - [tb]: Structured [TargetBlocker] refusal.
-/// - [span]: Failure source [Span].
+/// - [span]: Failure source `Span`.
 ///
 /// ## Returns
 /// Canonical error [DiagDoc] carrying [tb] and normative notes.
@@ -442,7 +442,7 @@ target_blocker_to_diag(tb: TargetBlocker, span: Span) -> DiagDoc {
 /// - [doc]: Diagnostic document.
 ///
 /// ## Returns
-/// Primary [Span], or `#none` if `doc.labels` is empty.
+/// Primary `Span`, or `#none` if `doc.labels` is empty.
 diag_primary_span(doc: DiagDoc) -> Span | #none {
   if doc.labels.len == 0 { #none } else {
     found = loop i {

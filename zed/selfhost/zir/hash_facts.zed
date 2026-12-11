@@ -64,7 +64,7 @@ struct NodeHashCtx {
 /// - [child]: Child region handle.
 ///
 /// ## Returns
-/// Child [Digest], or `#err(#regionOutOfBounds)`.
+/// Child `Digest`, or `#err(#regionOutOfBounds)`.
 local get_child(m: ZirModule, region_digests: int ->? Digest, child: RegionId) -> Digest | #err(ZirError) {
   match region_digests.get(child) { #notFound -> #err(#regionOutOfBounds(child, m.regions.len)), d -> d }
 }
@@ -81,7 +81,7 @@ local get_child(m: ZirModule, region_digests: int ->? Digest, child: RegionId) -
 /// - [index]: Zero-based parameter slot.
 ///
 /// ## Returns
-/// Updated [FramedHasher], or `#err(ZirError)` on OOB region/param or scope violation.
+/// Updated `FramedHasher`, or `#err(ZirError)` on OOB region/param or scope violation.
 local hash_load_param(
   h: FramedHasher,
   ctx: NodeHashCtx,
@@ -116,7 +116,7 @@ local hash_load_param(
 /// - [target]: Direct or indirect [ApplyTarget].
 ///
 /// ## Returns
-/// Updated [FramedHasher], or `#err(#funcOutOfBounds)` on unknown direct target.
+/// Updated `FramedHasher`, or `#err(#funcOutOfBounds)` on unknown direct target.
 local hash_apply_target(h: FramedHasher, ctx: NodeHashCtx, target: ApplyTarget) -> FramedHasher
   | #err(ZirError) {
   match target {
@@ -147,7 +147,7 @@ local hash_apply_target(h: FramedHasher, ctx: NodeHashCtx, target: ApplyTarget) 
 /// - [branches]: Branch span in `m.region_pool`.
 ///
 /// ## Returns
-/// Updated [FramedHasher], or `#err(ZirError)`.
+/// Updated `FramedHasher`, or `#err(ZirError)`.
 local hash_gamma(
   h: FramedHasher,
   m: ZirModule,
@@ -193,7 +193,7 @@ local hash_gamma(
 /// - [default_arm]: Optional wildcard fallback handler region.
 ///
 /// ## Returns
-/// Updated [FramedHasher], or `#err(ZirError)`.
+/// Updated `FramedHasher`, or `#err(ZirError)`.
 local hash_else_handle(
   h: FramedHasher,
   m: ZirModule,
@@ -271,7 +271,7 @@ local hash_else_handle(
 /// - [kind]: Region structural kind.
 ///
 /// ## Returns
-/// Updated [FramedHasher].
+/// Updated `FramedHasher`.
 hash_region_kind(h: FramedHasher, kind: RegionKind) -> FramedHasher {
   tag = match kind {
     #function -> 0,
@@ -294,7 +294,7 @@ hash_region_kind(h: FramedHasher, kind: RegionKind) -> FramedHasher {
 /// - [op]: Port interaction opcode.
 ///
 /// ## Returns
-/// Updated [FramedHasher].
+/// Updated `FramedHasher`.
 local hash_port_op(h: FramedHasher, op: PortOp) -> FramedHasher {
   tag = match op { #read -> 0, #push -> 1, #sync -> 2 };
   h.write_tag(tag)
@@ -310,7 +310,7 @@ local hash_port_op(h: FramedHasher, op: PortOp) -> FramedHasher {
 /// - [interner]: String interner for symbol payloads.
 ///
 /// ## Returns
-/// Updated [FramedHasher].
+/// Updated `FramedHasher`.
 hash_prim_op(h: FramedHasher, op: PrimOp, interner: StringInterner) -> FramedHasher {
   match prim_simple_meta(op) {
     #none -> match op {
@@ -337,7 +337,7 @@ hash_prim_op(h: FramedHasher, op: PrimOp, interner: StringInterner) -> FramedHas
 /// - [node]: Full RVSDG [Node] record.
 ///
 /// ## Returns
-/// Updated [FramedHasher], or `#err(ZirError)` on invalid references.
+/// Updated `FramedHasher`, or `#err(ZirError)` on invalid references.
 hash_node_kind(h: FramedHasher, ctx: NodeHashCtx, nid: NodeId, node: Node) -> FramedHasher | #err(ZirError) {
   m = ctx.module;
   it = ctx.interner;

@@ -72,7 +72,7 @@ kink_out_ty(st: VjpState, carrier: ScalarCarrier, u_ty: ZirType) -> ZirType = ma
 /// - [region]: enclosing `RegionId`.
 /// - [carrier]: scalar [ScalarCarrier].
 /// - [out_ty]: target output [ZirType].
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Pair `(updated_state, emitted_val)`.
@@ -103,7 +103,7 @@ emit_kink_val(st: VjpState, region: int, carrier: ScalarCarrier, out_ty: ZirType
 /// - [uv]: materialized output cotangent `ValueId`.
 /// - [u_ty]: output cotangent [ZirType].
 /// - [is_max]: `true` for `max`, `false` for `min`.
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// [MinMaxVjpOut] carrying updated state, `(da, db)`, and output [ZirType].
@@ -173,7 +173,7 @@ emit_minmax_vjp_raw(
 /// - [u_ty]: output cotangent [ZirType].
 /// - [out_ty]: kink output [ZirType].
 /// - [is_max]: `true` for `max`, `false` for `min`.
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Triple `(updated_state, da, db)`.
@@ -229,7 +229,7 @@ local emit_minmax_other(
 /// - [uv]: output cotangent.
 /// - [u_ty]: output cotangent [ZirType].
 /// - [out_ty]: kink output [ZirType].
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Triple `(updated_state, da, db)`.
@@ -286,7 +286,7 @@ local emit_minmax_tie_or_nan(
 /// - [pa]: primal left operand.
 /// - [pb]: primal right operand.
 /// - [is_max]: `true` for `max`, `false` for `min`.
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Pair `(updated_state, primal_result_val)`.

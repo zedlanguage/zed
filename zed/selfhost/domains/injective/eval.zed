@@ -337,6 +337,21 @@ local enter_eval_step(cur: KeyExpr, coords: [WitnessVal], work: [EvalStep], vals
   #opaque(_, _) -> (true, work, vals.push(#wOpaqueVal)),
 };
 
+/// Pops [len] tuple items off [vals] preserving left-to-right order in $O(\text{len})$ time.
+local pop_tuple_vals(vals: [WitnessVal], len: int) -> ([WitnessVal], [WitnessVal]) {
+  empty_v: [WitnessVal] = [];
+  p = loop k {
+    initial .vs = vals;
+    initial .rev: [WitnessVal] = [];
+    while k < len;
+    (vr, iv) = vs.pop() else #empty -> (empty_v, #wOpaqueVal);
+    vs' = vr;
+    rev' = rev.push(iv);
+  };
+  elems = for k in 0..<p.rev.len() { p.rev[p.rev.len() - 1 - k] else #outOfBounds -> #wOpaqueVal };
+  (p.vs, elems)
+}
+
 /// Evaluates a pure algebraic `KeyExpr` iteratively at concrete coordinate vector [coords] for self-verifying
 /// every emitted `CollisionCounterexample` (zero native recursion).
 ///
@@ -378,9 +393,8 @@ eval_key_expr(expr: KeyExpr, coords: [WitnessVal]) -> OptWitnessVal {
         if vals.len() < len {
           ok' = false;
         } else {
-          start = vals.len() - len;
-          elems = vals.slice(start, vals.len());
-          vals' = vals.slice(0, start).push(#wTuple(vals: elems));
+          (vrest, elems) = pop_tuple_vals(vals, len);
+          vals' = vrest.push(#wTuple(vals: elems));
         };
       },
       #finishMod(modulus) -> {

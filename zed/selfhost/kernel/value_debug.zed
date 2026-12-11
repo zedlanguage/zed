@@ -39,7 +39,7 @@ debug_escape_str(s: Utf8String) -> Utf8String {
   "\"" ++ body ++ "\""
 }
 
-/// Formats an [Int] in compact or alternate Rust `Debug` style (`Int(Small(n))` / `Int(Big(...))`).
+/// Formats an `Int` in compact or alternate Rust `Debug` style (`Int(Small(n))` / `Int(Big(...))`).
 debug_int_leaf(n: Int, alt: bool, indent: int) -> Utf8String = match n.repr {
   #small(v) -> if !alt { "Int(Small(" ++ int_dec_str(v) ++ "))" } else {
     i1 = indent_spaces(indent + 1);
@@ -55,7 +55,7 @@ debug_int_leaf(n: Int, alt: bool, indent: int) -> Utf8String = match n.repr {
   },
 };
 
-/// Formats a [Rat] leaf in compact or alternate Rust `Debug` style.
+/// Formats a `Rat` leaf in compact or alternate Rust `Debug` style.
 debug_rat_leaf(r: Rat, alt: bool, indent: int) -> Utf8String {
   ns = debug_int_leaf(rat_num(r), alt, indent + 1);
   ds = debug_int_leaf(rat_den(r), alt, indent + 1);
@@ -66,7 +66,7 @@ debug_rat_leaf(r: Rat, alt: bool, indent: int) -> Utf8String {
   }
 }
 
-/// Formats a [CanonF64] leaf in compact or alternate Rust `Debug` style.
+/// Formats a `CanonF64` leaf in compact or alternate Rust `Debug` style.
 debug_f64_leaf(x: CanonF64, alt: bool, indent: int) -> Utf8String {
   s = canon_f64_to_string(x);
   if !alt { "CanonF64(" ++ s ++ ")" } else {
@@ -184,7 +184,7 @@ debug_id_leaf(name: Utf8String, raw: int, alt: bool, indent: int) -> Utf8String 
   name ++ "(\n" ++ i1 ++ int_dec_str(raw) ++ ",\n" ++ i0 ++ ")"
 };
 
-/// Formats a `[SymId]` list for `Closure.params`.
+/// Formats a ``SymId`` list for `Closure.params`.
 debug_syms_leaf(syms: [SymId], alt: bool, indent: int) -> Utf8String {
   if syms.len == 0 { "[]" } else if !alt {
     inner = loop i {

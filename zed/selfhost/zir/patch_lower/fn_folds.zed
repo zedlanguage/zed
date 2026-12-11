@@ -33,12 +33,12 @@ import span.types.{Span};
 
 import zir.arr.{opt_int_or};
 
-/// Result bundle threading [FnEmitter], [LowerAtoms], [StringInterner], and `(present, val)`.
+/// Result bundle threading [FnEmitter], [LowerAtoms], `StringInterner`, and `(present, val)`.
 ///
 /// ## Fields
 /// - [em]: updated [FnEmitter].
 /// - [atoms]: updated [LowerAtoms] (with any newly interned custom atoms).
-/// - [interner]: updated [StringInterner].
+/// - [interner]: updated `StringInterner`.
 /// - [present]: presence boolean `ValueId`.
 /// - [val]: slot value or sticky failure atom `ValueId`.
 struct FnFoldOut { em: FnEmitter, atoms: LowerAtoms, interner: StringInterner, present: int, val: int }
@@ -48,7 +48,7 @@ struct FnFoldOut { em: FnEmitter, atoms: LowerAtoms, interner: StringInterner, p
 /// ## Fields
 /// - [em]: updated [FnEmitter].
 /// - [atoms]: updated [LowerAtoms].
-/// - [interner]: updated [StringInterner].
+/// - [interner]: updated `StringInterner`.
 /// - [val]: resulting `ValueId`.
 local struct FnUpdateValOut { em: FnEmitter, atoms: LowerAtoms, interner: StringInterner, val: int }
 
@@ -82,8 +82,8 @@ local fn_fold_edit_sentinel() -> PatchEditSpec = PatchEditSpec(
 /// - [end]: exclusive slice end index.
 /// - [val_f]: element value [EdgeFact].
 /// - [atoms]: lowering atom registry.
-/// - [interner]: active string [StringInterner].
-/// - [sp]: source [Span].
+/// - [interner]: active string `StringInterner`.
+/// - [sp]: source `Span`.
 ///
 /// ## Returns
 /// [FnFoldOut] with final `(present, val)` handles and updated emitter state.
@@ -151,7 +151,7 @@ fold_fn_edits(
 /// - [ins_v]: inserted integer `ValueId`.
 /// - [val_f]: element [EdgeFact].
 /// - [exists]: interned `#exists` atom `SymId`.
-/// - [sp]: source [Span].
+/// - [sp]: source `Span`.
 ///
 /// ## Returns
 /// Triple `(next_emitter, next_present, next_val)`.
@@ -199,7 +199,7 @@ local fold_fn_insert(
 /// - [val]: current slot value `ValueId`.
 /// - [val_f]: element [EdgeFact].
 /// - [missing]: interned `#missing` atom `SymId`.
-/// - [sp]: source [Span].
+/// - [sp]: source `Span`.
 ///
 /// ## Returns
 /// Triple `(next_emitter, next_present, next_val)`.
@@ -245,8 +245,8 @@ local fold_fn_delete(
 /// - [op]: update kernel to evaluate.
 /// - [val_f]: element [EdgeFact].
 /// - [atoms]: atom registry (extended on `#emitFailureAtom`).
-/// - [interner]: active string [StringInterner].
-/// - [sp]: source [Span].
+/// - [interner]: active string `StringInterner`.
+/// - [sp]: source `Span`.
 ///
 /// ## Returns
 /// [FnUpdateValOut] with updated emitter state and computed `ValueId`.
@@ -288,8 +288,8 @@ local emit_fn_update_kernel(
 /// - [op]: deterministic [PatchUpdateOp] kernel.
 /// - [val_f]: element [EdgeFact].
 /// - [atoms]: lowering atom registry.
-/// - [interner]: active string [StringInterner].
-/// - [sp]: source [Span].
+/// - [interner]: active string `StringInterner`.
+/// - [sp]: source `Span`.
 ///
 /// ## Returns
 /// [FnFoldOut] with updated emitter state and `(next_present, next_val)`.

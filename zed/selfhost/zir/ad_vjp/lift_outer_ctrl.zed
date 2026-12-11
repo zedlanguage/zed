@@ -118,7 +118,7 @@ schedule_lifted_child(
 /// - [first]: first output edge fact.
 /// - [vm]: local value map.
 /// - [wl]: pending [LiftJob] worklist.
-/// - [span]: node source [Span].
+/// - [span]: node source `Span`.
 ///
 /// ## Returns
 /// Triple `(builder, emitted_outputs, worklist)`.
@@ -210,7 +210,7 @@ lift_ctrl_node(
 /// - [extra_mapped]: mapped outer `ValueId`s.
 /// - [out_facts]: output edge facts.
 /// - [wl]: pending [LiftJob] worklist.
-/// - [span]: node source [Span].
+/// - [span]: node source `Span`.
 ///
 /// ## Returns
 /// Triple `(builder, emitted_outputs, worklist)`.

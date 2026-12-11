@@ -45,7 +45,7 @@ import span.types.{Span};
 /// - [carrier]: continuous [ScalarCarrier] of the operation.
 /// - [orig_inputs]: original operand `ValueId` slice.
 /// - [orig_out]: original scalar output `ValueId`.
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 struct ScalarVjpCtx {
   rcx: RevCtx,
   orig_nid: int,
@@ -63,7 +63,7 @@ struct ScalarVjpCtx {
 /// - [orig_inputs]: original operand `ValueId` slice.
 /// - [orig_out]: original output `ValueId`.
 /// - [orig_out_fact]: explicit [EdgeFact] attached to [orig_out].
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 struct PrimVjpCtx {
   rcx: RevCtx,
   orig_nid: int,
@@ -144,7 +144,7 @@ take_out_cotan(cotans: CotanMap, orig_out: int, carrier: ScalarCarrier) -> (Cota
 /// - [u]: output cotangent [CotanVal].
 /// - [u_ty]: output cotangent [ZirType].
 /// - [cotans]: active [CotanMap].
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Updated `(VjpState, CotanMap)`.

@@ -176,6 +176,11 @@ local finish_group_buckets(s: EvalSession, st: GroupStepState) -> (EvalSession, 
   (session_with_va(s, va_fin), out_v)
 }
 
+/// Updates `xs[idx] = val` in place without an `RC=2` fallback alias.
+local set_bucket_int(xs: [int], idx: int, val: int) -> [int] = if idx >= 0 && idx < xs.len {
+  xs.set(idx, val) else #outOfBounds -> []
+} else { xs };
+
 /// Steps one `GroupStep` entry in `O(1)` using flat linked-list buckets (`step_group_entry`).
 step_group_entry(
   s: EvalSession,
@@ -193,8 +198,8 @@ step_group_entry(
     st1 = if ks in st.bucket_by_ks {
       bidx = st.bucket_by_ks.get(ks) else #notFound -> 0;
       tail = st.bucket_tail[bidx] else #outOfBounds -> -1;
-      in2 = if tail >= 0 then (in1.set(tail, item_idx) else #outOfBounds -> in1) else in1;
-      bt1 = st.bucket_tail.set(bidx, item_idx) else #outOfBounds -> st.bucket_tail;
+      in2 = if tail >= 0 then set_bucket_int(in1, tail, item_idx) else in1;
+      bt1 = set_bucket_int(st.bucket_tail, bidx, item_idx);
       st with { bucket_tail = bt1, item_entry = ie1, item_next = in2 }
     } else {
       bidx = st.bucket_keys.len;

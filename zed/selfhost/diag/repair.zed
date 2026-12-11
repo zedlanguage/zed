@@ -33,7 +33,7 @@ type RepairSafety = #formatOnly
 /// Typed errors returned when validating or applying [RepairOption] edits.
 ///
 /// ## Variants
-/// - [#fileMismatch]: Edit targets a different [FileId] than the patched source.
+/// - [#fileMismatch]: Edit targets a different `FileId` than the patched source.
 /// - [#invertedSpan]: Edit span has `start > end`.
 /// - [#outOfBounds]: Edit span end exceeds source byte length.
 /// - [#invalidCharBoundary]: Edit span starts or ends inside a multi-byte UTF-8 scalar.
@@ -298,7 +298,7 @@ local sort_edits_by_pos(edits: [TextEdit]) -> [TextEdit] {
 /// ## Params
 /// - [opt]: Verified [RepairOption] to apply.
 /// - [source]: Original UTF-8 source text.
-/// - [file]: Expected target [FileId].
+/// - [file]: Expected target `FileId`.
 ///
 /// ## Returns
 /// Patched UTF-8 source text, or typed [DiagError].

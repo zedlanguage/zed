@@ -28,7 +28,7 @@ LIMB_MASK = 1073741823;
 ///
 /// ## Returns
 /// Limb value at [idx], or `0` if out of bounds.
-limb_at(xs: [int], idx: int) -> int = xs[idx] else _ -> 0;
+limb_at(xs: [int], idx: int) -> int = xs[idx] else #outOfBounds -> 0;
 
 /// Strips trailing zero limbs to restore canonical magnitude form.
 ///
@@ -272,13 +272,13 @@ local limbs_mul_add_row(acc: [int], a: [int], bj: int, shift: int) -> [int] {
     pos = shift + i;
     v = limb_at(cur, pos) + limb_at(a, i) * bj + carry;
     // Empty fallback keeps `cur` uniquely owned (RC=1) for in-place Perceus update.
-    cur' = cur.set(pos, bitAnd(v, LIMB_MASK)) else _ -> [];
+    cur' = cur.set(pos, bitAnd(v, LIMB_MASK)) else #outOfBounds -> [];
     carry' = shr(v, LIMB_BITS);
   };
   if st.carry > 0 {
     pos = shift + a.len;
     v = limb_at(st.cur, pos) + st.carry;
-    st.cur.set(pos, v) else _ -> []
+    st.cur.set(pos, v) else #outOfBounds -> []
   } else { st.cur }
 }
 
@@ -415,7 +415,7 @@ limbs_from_dec(s: Utf8String) -> [int] | #invalidDecimal {
       initial .acc: [int] = [];
       initial .ok = true;
       while i < s.byte_len && ok;
-      b = s.byte_at(i) else _ -> 0;
+      b = s.byte_at(i) else #outOfBounds -> 0;
       if b < 48 || b > 57 {
         ok' = false;
       } else {

@@ -124,7 +124,7 @@ dense_map_insert(m: DenseMap, id: int, value: int) -> (DenseMap, int | #none) = 
 /// Stored value when present, else [#none].
 dense_map_get(m: DenseMap, id: int) -> int | #none = if id < 0 || id >= m.present.len {
   #none
-} else if m.present[id] else _ -> false { m.values[id] else _ -> #none } else { #none };
+} else if m.present[id] else #outOfBounds -> false { m.values[id] else #outOfBounds -> #none } else { #none };
 
 /// Replaces the value at [id] only when [id] is already present (`get_mut` parity).
 ///
@@ -136,7 +136,7 @@ dense_map_get(m: DenseMap, id: int) -> int | #none = if id < 0 || id >= m.presen
 /// ## Returns
 /// Updated [DenseMap] when [id] is occupied, or [#none] when absent.
 dense_map_set_existing(m: DenseMap, id: int, value: int) -> DenseMap | #none = if id < 0
-  || id >= m.present.len { #none } else if m.present[id] else _ -> false {
+  || id >= m.present.len { #none } else if m.present[id] else #outOfBounds -> false {
   m with { values = set_int(m.values, id, value) }
 } else { #none };
 
@@ -151,7 +151,7 @@ dense_map_set_existing(m: DenseMap, id: int, value: int) -> DenseMap | #none = i
 /// ## Returns
 /// `true` iff slot [id] is occupied.
 dense_map_contains_key(m: DenseMap, id: int) -> bool = if id < 0 || id >= m.present.len { false } else {
-  m.present[id] else _ -> false
+  m.present[id] else #outOfBounds -> false
 };
 
 /// Removes and returns the value stored at [id], if any, in `$O(1)$` time.
@@ -166,9 +166,9 @@ dense_map_contains_key(m: DenseMap, id: int) -> bool = if id < 0 || id >= m.pres
 /// Pair `(next_map, removed)` where `removed` is the old value or [#none].
 dense_map_remove(m: DenseMap, id: int) -> (DenseMap, int | #none) = if id < 0 || id >= m.present.len {
   (m, #none)
-} else if m.present[id] else _ -> false {
+} else if m.present[id] else #outOfBounds -> false {
   // Save the previous value before clearing the occupancy bit.
-  old = m.values[id] else _ -> 0;
+  old = m.values[id] else #outOfBounds -> 0;
   p2 = set_bool(m.present, id, false);
   (m with { present = p2, len = m.len - 1 }, old)
 } else { (m, #none) };
@@ -186,7 +186,7 @@ dense_map_remove(m: DenseMap, id: int) -> (DenseMap, int | #none) = if id < 0 ||
 /// Pair `(next_map, val)` with the existing or newly inserted value.
 dense_map_get_or_insert_with(m: DenseMap, id: int, f: () -> int) -> (DenseMap, int) = if id >= 0
   && id < m.present.len
-  && (m.present[id] else _ -> false) { (m, m.values[id] else _ -> 0) } else {
+  && (m.present[id] else #outOfBounds -> false) { (m, m.values[id] else #outOfBounds -> 0) } else {
   // Compute factory value once and store it via dense_map_insert.
   val = f();
   (m2, _prev) = dense_map_insert(m, id, val);
@@ -206,8 +206,8 @@ dense_map_iter(m: DenseMap) -> [(int, int)] = loop i {
   initial .out: [(int, int)] = [];
   while i < m.present.len;
   // Emit only occupied slots in natural ascending index order.
-  if m.present[i] else _ -> false {
-    out' = out.push((i, m.values[i] else _ -> 0));
+  if m.present[i] else #outOfBounds -> false {
+    out' = out.push((i, m.values[i] else #outOfBounds -> 0));
   };
 }.out;
 
@@ -224,7 +224,7 @@ dense_map_keys(m: DenseMap) -> [int] = loop i {
   initial .out: [int] = [];
   while i < m.present.len;
   // Append each index whose occupancy flag is set.
-  if m.present[i] else _ -> false {
+  if m.present[i] else #outOfBounds -> false {
     out' = out.push(i);
   };
 }.out;
@@ -242,8 +242,8 @@ dense_map_values(m: DenseMap) -> [int] = loop i {
   initial .out: [int] = [];
   while i < m.present.len;
   // Append each occupied slot's value.
-  if m.present[i] else _ -> false {
-    out' = out.push(m.values[i] else _ -> 0);
+  if m.present[i] else #outOfBounds -> false {
+    out' = out.push(m.values[i] else #outOfBounds -> 0);
   };
 }.out;
 
@@ -264,13 +264,13 @@ dense_map_eq(a: DenseMap, b: DenseMap) -> bool = if a.len != b.len { false } els
   loop i {
     initial .eq = true;
     while i < common && eq;
-    pa = a.present[i] else _ -> false;
-    pb = b.present[i] else _ -> false;
+    pa = a.present[i] else #outOfBounds -> false;
+    pb = b.present[i] else #outOfBounds -> false;
     if pa != pb {
       eq' = false;
     } else if pa {
-      va = a.values[i] else _ -> 0;
-      vb = b.values[i] else _ -> 0;
+      va = a.values[i] else #outOfBounds -> 0;
+      vb = b.values[i] else #outOfBounds -> 0;
       if va != vb {
         eq' = false;
       };
@@ -359,7 +359,7 @@ dense_str_map_insert(m: DenseStrMap, id: int, value: Utf8String) -> (DenseStrMap
 /// Stored string or [#none].
 dense_str_map_get(m: DenseStrMap, id: int) -> Utf8String | #none = if id < 0 || id >= m.present.len {
   #none
-} else if m.present[id] else _ -> false { m.values[id] else _ -> #none } else { #none };
+} else if m.present[id] else #outOfBounds -> false { m.values[id] else #outOfBounds -> #none } else { #none };
 
 /// Removes and returns the string stored at [id], if present.
 ///
@@ -370,8 +370,8 @@ dense_str_map_get(m: DenseStrMap, id: int) -> Utf8String | #none = if id < 0 || 
 /// ## Returns
 /// Pair `(next_map, removed)` where `removed` is the displaced string or [#none].
 dense_str_map_remove(m: DenseStrMap, id: int) -> (DenseStrMap, Utf8String | #none) = if id < 0
-  || id >= m.present.len { (m, #none) } else if m.present[id] else _ -> false {
-  old = m.values[id] else _ -> "";
+  || id >= m.present.len { (m, #none) } else if m.present[id] else #outOfBounds -> false {
+  old = m.values[id] else #outOfBounds -> "";
   p2 = set_bool(m.present, id, false);
   (m with { present = p2, len = m.len - 1 }, old)
 } else { (m, #none) };

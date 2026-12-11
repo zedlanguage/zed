@@ -152,7 +152,7 @@ local emit_pow_general_vjp(
 /// - [orig_b]: source exponent `ValueId`.
 /// - [pa]: base primal `ValueId`.
 /// - [pb]: exponent primal `ValueId`.
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Pair `(updated_state, coef_val)`.

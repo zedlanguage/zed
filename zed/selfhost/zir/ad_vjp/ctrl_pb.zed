@@ -75,7 +75,7 @@ local empty_node() -> Node = Node(
 /// - [pb_in_tys]: original types of [pb_targets].
 /// - [pb_out_tys]: original types of [orig_results].
 /// - [fwd]: completed [FwdRegionState] for the forward pass.
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// `#ok((updated_state, pb_lambda_val))` or `#err(VjpError)`.

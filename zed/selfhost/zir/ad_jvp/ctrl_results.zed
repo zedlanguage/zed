@@ -13,7 +13,7 @@ import zir.ad_jvp.jvp_emit.{jb_emit_prim_ty, jb_expect_1, jb_latch_err};
 
 import zir.ad_jvp.shared.{attach_not_diff_atom, is_differentiable_zir_type};
 
-import zir.ad_jvp.state.{JvpState, RegionDualMode, jvp_lookup_dual, jvp_record_dual};
+import zir.ad_jvp.state.{JvpState, RegionDualMode, jvp_check_mapped_vals, jvp_lookup_dual, jvp_record_dual};
 
 import zir.ad_jvp.types.{MalformedOperandErr, TangentVal, jvp_config_not_diff_atom};
 
@@ -36,7 +36,7 @@ import span.types.{Span};
 /// - [jvp_rid]: target JVP `RegionId`.
 /// - [orig_results]: original region exit `ValueId` list.
 /// - [mode]: structural [RegionDualMode].
-/// - [span]: return [Span].
+/// - [span]: return `Span`.
 ///
 /// ## Returns
 /// Pair `(state, jvp_results)`.
@@ -46,31 +46,34 @@ build_region_dual_results(
   orig_results: [int],
   mode: RegionDualMode,
   span: Span,
-) -> (JvpState, [int]) = match mode {
-  #function(may_kink) -> build_callable_results(st, jvp_rid, orig_results, may_kink, span),
-  #lambda(lm) -> build_callable_results(st, jvp_rid, orig_results, lm.may_kink, span),
-  #forwarded(out_tan_tys) -> build_paired_results(st, jvp_rid, orig_results, out_tan_tys, #none, span),
-  #elseHandler(out_tan_tys) -> build_paired_results(st, jvp_rid, orig_results, out_tan_tys, #none, span),
-  #thetaBody(out_tan_tys) -> if orig_results.len == 0 {
-    jb1 = jb_latch_err(
-      st.builder,
-      #malformedOperand(
-        MalformedOperandErr(node: 0, reason: "Theta body region missing continue predicate result"),
-      ),
-    );
-    (st with { builder = jb1 }, [])
-  } else {
-    pred_orig = orig_results[0] else #outOfBounds -> 0;
-    carried_orig = loop i {
-      initial .out: [int] = [];
-      while i + 1 < orig_results.len;
-      v = orig_results[i + 1] else #outOfBounds -> 0;
-      out' = out.push(v);
-    }.out;
-    dp = jvp_lookup_dual(st, pred_orig);
-    build_paired_results(st, jvp_rid, carried_orig, out_tan_tys, #some(dp[0]), span)
-  },
-};
+) -> (JvpState, [int]) {
+  st0 = jvp_check_mapped_vals(st, orig_results, 0);
+  match mode {
+    #function(may_kink) -> build_callable_results(st0, jvp_rid, orig_results, may_kink, span),
+    #lambda(lm) -> build_callable_results(st0, jvp_rid, orig_results, lm.may_kink, span),
+    #forwarded(out_tan_tys) -> build_paired_results(st0, jvp_rid, orig_results, out_tan_tys, #none, span),
+    #elseHandler(out_tan_tys) -> build_paired_results(st0, jvp_rid, orig_results, out_tan_tys, #none, span),
+    #thetaBody(out_tan_tys) -> if orig_results.len == 0 {
+      jb1 = jb_latch_err(
+        st0.builder,
+        #malformedOperand(
+          MalformedOperandErr(node: 0, reason: "Theta body region missing continue predicate result"),
+        ),
+      );
+      (st0 with { builder = jb1 }, [])
+    } else {
+      pred_orig = orig_results[0] else #outOfBounds -> 0;
+      carried_orig = loop i {
+        initial .out: [int] = [];
+        while i + 1 < orig_results.len;
+        v = orig_results[i + 1] else #outOfBounds -> 0;
+        out' = out.push(v);
+      }.out;
+      dp = jvp_lookup_dual(st0, pred_orig);
+      build_paired_results(st0, jvp_rid, carried_orig, out_tan_tys, #some(dp[0]), span)
+    },
+  }
+}
 
 /// Builds `[prefix?, p_0..p_{r-1}, t_0..t_{r-1}]` paired results for internal control regions.
 ///
@@ -80,7 +83,7 @@ build_region_dual_results(
 /// - [orig_results]: source region exit values.
 /// - [out_tan_tys]: target tangent [ZirType] per slot.
 /// - [prefix]: optional leading predicate `ValueId` (for `Theta`).
-/// - [span]: return [Span].
+/// - [span]: return `Span`.
 ///
 /// ## Returns
 /// Pair `(state, jvp_results)`.
@@ -121,7 +124,7 @@ local build_paired_results(
 /// - [jvp_rid]: target JVP `RegionId`.
 /// - [orig_results]: original callable exit `ValueId`s.
 /// - [may_kink]: `true` when `#notDifferentiable` may flow out.
-/// - [span]: return [Span].
+/// - [span]: return `Span`.
 ///
 /// ## Returns
 /// Pair `(state, jvp_results)`.
@@ -176,7 +179,7 @@ local build_callable_results(st: JvpState, jvp_rid: int, orig_results: [int], ma
 /// - [orig_out_tys]: dualized primal output [ZirType]s.
 /// - [call_outs]: emitted JVP call output `ValueId`s.
 /// - [may_kink]: `true` when callee tangent outputs may carry `#notDifferentiable`.
-/// - [span]: call [Span].
+/// - [span]: call `Span`.
 ///
 /// ## Returns
 /// Updated [JvpState] with all dual outputs recorded.

@@ -38,19 +38,19 @@ local dom_walk_frontier_runner(
     initial .fs = frontiers0;
     while r >= 0 && r != stop && r < n;
     // The loop condition keeps `r` in range, so this fallback never fires.
-    cur: [NodeId] = fs[r] else _ -> [];
+    cur: [NodeId] = fs[r] else #outOfBounds -> [];
     // Stop early if b is already the back element of DF[r] (entire suffix already visited).
-    dup = cur.len > 0 && (cur[cur.len - 1] else _ -> NodeId(raw: -1)).raw == b.raw;
+    dup = cur.len > 0 && (cur[cur.len - 1] else #outOfBounds -> NodeId(raw: -1)).raw == b.raw;
     if dup {
       r' = -1;
     } else {
       // Clear DF[r] before pushing so `cur` is uniquely owned and grows in place.
       fs' = if r >= 0 && r < fs.len {
-        cleared: [[NodeId]] = fs.set(r, []) else _ -> [];
-        cleared.set(r, cur.push(b)) else _ -> []
+        cleared: [[NodeId]] = fs.set(r, []) else #outOfBounds -> [];
+        cleared.set(r, cur.push(b)) else #outOfBounds -> []
       } else { fs };
       // Step to the runner's immediate dominator; the entry maps to -1 and ends the walk.
-      r' = dom.idom[r] else _ -> -1;
+      r' = dom.idom[r] else #outOfBounds -> -1;
     };
   }.fs
 }
@@ -85,13 +85,13 @@ dom_frontiers(dom: Dominators, g: DiGraph) -> [[NodeId]] {
       while b_raw < n;
       b = NodeId(raw: b_raw);
       if dom_is_reachable(dom, b) {
-        p_start = preds.offsets[b_raw] else _ -> 0;
-        p_end = preds.offsets[b_raw + 1] else _ -> p_start;
+        p_start = preds.offsets[b_raw] else #outOfBounds -> 0;
+        p_end = preds.offsets[b_raw + 1] else #outOfBounds -> p_start;
         reach_cnt = loop {
           initial k = p_start;
           initial .cnt = 0;
           while k < p_end;
-          if dom_is_reachable(dom, preds.targets[k] else _ -> NodeId(raw: -1)) {
+          if dom_is_reachable(dom, preds.targets[k] else #outOfBounds -> NodeId(raw: -1)) {
             cnt' = cnt + 1;
           };
           k' = k + 1;
@@ -100,12 +100,12 @@ dom_frontiers(dom: Dominators, g: DiGraph) -> [[NodeId]] {
         is_join = reach_cnt > 0 && (b_raw == dom.entry.raw || reach_cnt >= 2);
         if is_join {
           // Every runner walk stops at idom(b); for the entry this is -1, so walks run to the root.
-          stop = dom.idom[b_raw] else _ -> -1;
+          stop = dom.idom[b_raw] else #outOfBounds -> -1;
           fs' = loop {
             initial k = p_start;
             initial .acc = fs;
             while k < p_end;
-            p_node = preds.targets[k] else _ -> NodeId(raw: -1);
+            p_node = preds.targets[k] else #outOfBounds -> NodeId(raw: -1);
             // Unreachable predecessors contribute nothing.
             if dom_is_reachable(dom, p_node) {
               acc' = dom_walk_frontier_runner(dom, acc, p_node.raw, stop, b);

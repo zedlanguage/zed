@@ -80,11 +80,11 @@ local nest_enqueue(uf: UnionFind, header_of: [int], in_body: [int], body: [int],
 ) {
   // Map the candidate to the header of the outermost loop already collapsed around it.
   (uf1, r) = uf_find(uf, cand);
-  rep = header_of[r] else _ -> 0;
+  rep = header_of[r] else #outOfBounds -> 0;
   // Enqueue that header once per processed `h`: `in_body[rep] == h` marks it as already queued.
-  if rep != h && (in_body[rep] else _ -> 0) != h { (uf1, set_int(in_body, rep, h), body.push(rep)) } else {
-    (uf1, in_body, body)
-  }
+  if rep != h && (in_body[rep] else #outOfBounds -> 0) != h {
+    (uf1, set_int(in_body, rep, h), body.push(rep))
+  } else { (uf1, in_body, body) }
 }
 
 /// Expands backward reachability from seeded [body0] inside [h]'s subtree.
@@ -120,25 +120,25 @@ local nest_expand_body(
     initial .ib = in_body0;
     initial .body = body0;
     while qi < body.len;
-    cur = body[qi] else _ -> 0;
+    cur = body[qi] else #outOfBounds -> 0;
     // Enqueue the tree parent, unless `cur` is a DFS root (parent 0) or the parent is `h` itself.
-    par = dfs.parent[cur] else _ -> 0;
+    par = dfs.parent[cur] else #outOfBounds -> 0;
     (uf_a, ib_a, body_a) = if par != 0 && par != h { nest_enqueue(uf, header_of, ib, body, par, h) } else {
       (uf, ib, body)
     };
     // Then follow every active cross edge that ends at `cur`, enqueueing its source.
     step = loop {
-      initial x_idx = ah[cur] else _ -> 0;
+      initial x_idx = ah[cur] else #outOfBounds -> 0;
       initial .u = uf_a;
       initial .i = ib_a;
       initial .b = body_a;
       while x_idx != 0;
-      ps = asrc[x_idx] else _ -> 0;
+      ps = asrc[x_idx] else #outOfBounds -> 0;
       (u1, i1, b1) = nest_enqueue(u, header_of, i, b, ps, h);
       u' = u1;
       i' = i1;
       b' = b1;
-      x_idx' = anxt[x_idx] else _ -> 0;
+      x_idx' = anxt[x_idx] else #outOfBounds -> 0;
     };
     uf' = step.u;
     ib' = step.i;
@@ -160,25 +160,25 @@ local nest_expand_body(
 local nest_activate_cross(st: LoopNestState, h: int, dfs: DfsForest) -> LoopNestState {
   p1 = loop {
     // Walk the cross edges bucketed at `h`, whose tree LCA is `h`.
-    initial c_idx = dfs.cross_head[h] else _ -> 0;
+    initial c_idx = dfs.cross_head[h] else #outOfBounds -> 0;
     initial .uf = st.uf;
     initial .ah = st.active_head;
     initial .asrc = st.active_src;
     initial .anxt = st.active_next;
     while c_idx != 0;
-    p_dfn = dfs.cross_src[c_idx] else _ -> 0;
-    y_dfn = dfs.cross_dst[c_idx] else _ -> 0;
-    nxt = dfs.cross_next[c_idx] else _ -> 0;
+    p_dfn = dfs.cross_src[c_idx] else #outOfBounds -> 0;
+    y_dfn = dfs.cross_dst[c_idx] else #outOfBounds -> 0;
+    nxt = dfs.cross_next[c_idx] else #outOfBounds -> 0;
     // Re-target each edge at the current header of its destination, so later expansion finds it there.
     (uf1, r) = uf_find(uf, y_dfn);
-    y_top = st.header_of[r] else _ -> 0;
+    y_top = st.header_of[r] else #outOfBounds -> 0;
     // Index of the new list node; index 0 is the end-of-list sentinel, so node ids start at 1.
     nid = asrc.len;
     uf' = uf1;
     // Prepend the edge to the active list of `y_top`; the old head becomes its successor.
     ah' = set_int(ah, y_top, nid);
     asrc' = asrc.push(p_dfn);
-    anxt' = anxt.push(ah[y_top] else _ -> 0);
+    anxt' = anxt.push(ah[y_top] else #outOfBounds -> 0);
     c_idx' = nxt;
   };
   st with { uf = p1.uf, active_head = p1.ah, active_src = p1.asrc, active_next = p1.anxt }
@@ -204,15 +204,15 @@ loop_nest_process_header(st0: LoopNestState, h: int, dfs: DfsForest) -> LoopNest
   st = nest_activate_cross(st0, h, dfs);
   // Step 2: seed body queue from back-edges p -> h (self-loop marks h as a header).
   p2 = loop {
-    initial b_idx = dfs.back_head[h] else _ -> 0;
+    initial b_idx = dfs.back_head[h] else #outOfBounds -> 0;
     initial .uf = st.uf;
     initial .ih = st.is_header;
     initial .ib = st.in_body;
     initial .body: [int] = [];
     while b_idx != 0;
     // A self-loop marks `h` as a header without adding a body member.
-    p_dfn = dfs.back_src[b_idx] else _ -> 0;
-    nxt = dfs.back_next[b_idx] else _ -> 0;
+    p_dfn = dfs.back_src[b_idx] else #outOfBounds -> 0;
+    nxt = dfs.back_next[b_idx] else #outOfBounds -> 0;
     if p_dfn == h {
       ih' = set_bool(ih, h, true);
     } else {
@@ -247,7 +247,7 @@ loop_nest_process_header(st0: LoopNestState, h: int, dfs: DfsForest) -> LoopNest
       initial .lp = st.loop_parent;
       while i < body3.len;
       // Every member joins `h`'s set; the set's representative maps to `h`, and `h` becomes its loop parent.
-      member = body3[i] else _ -> 0;
+      member = body3[i] else #outOfBounds -> 0;
       lp' = set_int(lp, member, h);
       (uf1, rep) = uf_union(uf, h, member);
       uf' = uf1;

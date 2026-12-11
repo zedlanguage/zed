@@ -80,7 +80,7 @@ can_elide_zero(st: JvpState, carrier: ScalarCarrier) -> bool = !scalar_carrier_i
 /// - [orig_nid]: source `NodeId`.
 /// - [carrier]: scalar [ScalarCarrier].
 /// - [orig_inputs]: source operand `ValueId` list.
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// [DualRes].
@@ -129,7 +129,7 @@ emit_neg_jvp(
 /// - [carrier]: scalar [ScalarCarrier].
 /// - [orig_inputs]: source operand `ValueId` list.
 /// - [is_sub]: `true` for `#sub`, `false` for `#add`.
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// [DualRes].
@@ -175,7 +175,7 @@ emit_add_sub_jvp(
 /// - [tb]: right [TangentVal].
 /// - [tb_ty]: right tangent [ZirType].
 /// - [is_sub]: `true` for subtraction, `false` for addition.
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Triple `(state, tangent_val, tangent_ty)`.
@@ -225,7 +225,7 @@ emit_tan_add_sub(
 /// - [tb_ty]: right tangent [ZirType].
 /// - [dy_ty]: joined output tangent [ZirType].
 /// - [is_sub]: `true` for `#sub`, `false` for `#add`.
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Triple `(state, #val(dy), dy_ty)`.
@@ -257,7 +257,7 @@ local emit_tan_add_sub_mat(
 /// - [orig_nid]: source `NodeId`.
 /// - [carrier]: scalar [ScalarCarrier].
 /// - [orig_inputs]: source operand `ValueId` list.
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// [DualRes].
@@ -304,7 +304,7 @@ emit_mul_jvp(
 /// - [primal]: translated primal `ValueId`.
 /// - [tan]: operand [TangentVal].
 /// - [tan_ty]: operand tangent [ZirType].
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Triple `(state, tangent_val, tangent_ty)`.
@@ -338,7 +338,7 @@ emit_primal_times_tan(
 /// - [orig_nid]: source `NodeId`.
 /// - [carrier]: scalar [ScalarCarrier].
 /// - [orig_inputs]: source operand `ValueId` list.
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// [DualRes].
@@ -397,7 +397,7 @@ emit_div_jvp(
 /// - [ta]: numerator [TangentVal].
 /// - [ta_ty]: numerator tangent [ZirType].
 /// - [py]: emitted primal quotient `ValueId`.
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Emitted [DualOut].

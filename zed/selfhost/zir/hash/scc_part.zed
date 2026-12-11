@@ -273,7 +273,7 @@ local commit_subcells(part: Partition, cid: int, start: int, len: int, subcells:
 /// - [cid]: Target cell ID.
 /// - [idx]: Start index in `touched_verts`.
 /// - [end]: Exclusive end index in `touched_verts`.
-/// - [trace]: Owned trace [FramedHasher].
+/// - [trace]: Owned trace `FramedHasher`.
 ///
 /// ## Returns
 /// Tuple `(updated_part, updated_trace)`.
@@ -342,7 +342,7 @@ local split_one_touched_cell(
 /// ## Params
 /// - [part]: Owned partition with sorted `touched_verts`.
 /// - [w_start]: Canonical start of the active splitter cell.
-/// - [trace]: Owned trace [FramedHasher].
+/// - [trace]: Owned trace `FramedHasher`.
 ///
 /// ## Returns
 /// Tuple `(updated_part, updated_trace)`.

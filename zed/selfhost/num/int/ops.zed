@@ -246,7 +246,7 @@ gcd_u64(a: int, b: int) -> int = loop {
   initial y = b;
   while y != 0;
   // Euclid's algorithm on machine integers: `(x, y) <- (y, x mod y)` until `y == 0`.
-  r = x mod y else _ -> 0;
+  r = x mod y else #divByZero -> 0;
   x' = y;
   y' = r;
 }.x;

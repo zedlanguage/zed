@@ -360,13 +360,13 @@ local finish_parse_f64_digits(neg: bool, digits0: [int], net_exp0: int) -> f64 |
   sci_exp = net_exp0 + digits0.len - 1;
   if sci_exp > 309 { #none } else if sci_exp < -325 { f64_from_bits(if neg then shl(1, 63) else 0) } else {
     trimmed = loop {
-      initial .ds = digits0;
+      initial .end = digits0.len;
       initial .ne = net_exp0;
-      while ds.len > 1 && (ds[ds.len - 1] else #outOfBounds -> 0) == 48;
-      ds' = ds.slice(0, ds.len - 1);
+      while end > 1 && (digits0[end - 1] else #outOfBounds -> 0) == 48;
+      end' = end - 1;
       ne' = ne + 1;
     };
-    mag = digits_arr_to_int(trimmed.ds);
+    mag = digits_arr_to_int(if trimmed.end == digits0.len then digits0 else digits0.slice(0, trimmed.end));
     ten = int_from_zed(10);
     (num, den) = if trimmed.ne >= 0 { (int_mul(mag, int_pow_u32(ten, trimmed.ne)), int_one()) } else {
       (mag, int_pow_u32(ten, -trimmed.ne))

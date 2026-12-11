@@ -123,8 +123,8 @@ bexp_scaled(be: BaseExpansion, factor: Rat, pi_power: int) -> BaseExpansion = be
 local swap_remove_frac(xs: [FracFactor], pos: int) -> [FracFactor] {
   n = xs.len();
   if pos < 0 || pos >= n { xs } else if pos == n - 1 { xs.slice(0, n - 1) } else {
-    last = xs[n - 1] else _ -> FracFactor(base: rat_one(), exp: rat_zero());
-    replaced: [FracFactor] = xs.set(pos, last) else _ -> [];
+    last = xs[n - 1] else #outOfBounds -> FracFactor(base: rat_one(), exp: rat_zero());
+    replaced: [FracFactor] = xs.set(pos, last) else #outOfBounds -> [];
     replaced.slice(0, n - 1)
   }
 }
@@ -140,7 +140,7 @@ local swap_remove_frac(xs: [FracFactor], pos: int) -> [FracFactor] {
 local find_frac_base(factors: [FracFactor], base: Rat) -> int = loop i {
   initial .found = -1;
   while i < factors.len() && found < 0;
-  f = factors[i] else _ -> FracFactor(base: rat_zero(), exp: rat_zero());
+  f = factors[i] else #outOfBounds -> FracFactor(base: rat_zero(), exp: rat_zero());
   if rat_eq(f.base, base) {
     found' = i;
   };
@@ -177,17 +177,19 @@ local apply_factor_pow(out: BaseExpansion, base: Rat, exp: Rat) -> BaseExpansion
 local apply_factor_pow_frac(out: BaseExpansion, base: Rat, exp: Rat) -> BaseExpansion {
   pos = find_frac_base(out.fractional_factors, base);
   if pos >= 0 {
-    prev = out.fractional_factors[pos] else _ -> FracFactor(base:, exp: rat_zero());
+    prev = out.fractional_factors[pos] else #outOfBounds -> FracFactor(base:, exp: rat_zero());
     combined = rat_add(prev.exp, exp);
     if rat_is_zero(combined) {
       out with { fractional_factors = swap_remove_frac(out.fractional_factors, pos) }
     } else if rat_is_int(combined) {
       match rat_pow_checked(base, combined.num, max_factor_bits()) {
         #divByZero -> out with {
-          fractional_factors = out.fractional_factors.set(pos, FracFactor(base:, exp: combined)) else _ -> [],
+          fractional_factors = out.fractional_factors.set(pos, FracFactor(base:, exp: combined))
+            else #outOfBounds -> [],
         },
         #overflow -> out with {
-          fractional_factors = out.fractional_factors.set(pos, FracFactor(base:, exp: combined)) else _ -> [],
+          fractional_factors = out.fractional_factors.set(pos, FracFactor(base:, exp: combined))
+            else #outOfBounds -> [],
         },
         powered -> out with {
           rational_factor = rat_mul(out.rational_factor, powered),
@@ -196,7 +198,8 @@ local apply_factor_pow_frac(out: BaseExpansion, base: Rat, exp: Rat) -> BaseExpa
       }
     } else {
       out with {
-        fractional_factors = out.fractional_factors.set(pos, FracFactor(base:, exp: combined)) else _ -> [],
+        fractional_factors = out.fractional_factors.set(pos, FracFactor(base:, exp: combined))
+          else #outOfBounds -> [],
       }
     }
   } else { out with { fractional_factors = out.fractional_factors.push(FracFactor(base:, exp:)) } }
@@ -224,7 +227,7 @@ bexp_mul_pow(lhs: BaseExpansion, other: BaseExpansion, exp: Rat) -> BaseExpansio
   loop i {
     initial .acc = with_rat;
     while i < n;
-    ff = other.fractional_factors[i] else _ -> FracFactor(base: rat_one(), exp: rat_zero());
+    ff = other.fractional_factors[i] else #outOfBounds -> FracFactor(base: rat_one(), exp: rat_zero());
     acc' = apply_factor_pow(acc, ff.base, rat_mul(ff.exp, exp));
   }.acc
 };
@@ -272,8 +275,8 @@ local cmp_pow(base: int, exp: int, target: int) -> Ordering {
 /// Exact $d$-th root integer, or [#none] when [target] is not a perfect $d$-th power.
 local exact_nth_root(target: int, d: int) -> int | #none = if d <= 1 || target == 1 { target } else {
   bits = int_bit_len(target);
-  lo_shift = floor_div(if bits > 0 then bits - 1 else 0, d) else _ -> 0;
-  hi_shift = ceil_div(bits, d) else _ -> 0;
+  lo_shift = floor_div(if bits > 0 then bits - 1 else 0, d) else #divByZero -> 0;
+  hi_shift = ceil_div(bits, d) else #divByZero -> 0;
   // Binary search in `[2^lo_shift, 2^hi_shift]` matching Rust `exact_nth_root`.
   st = loop {
     initial lo = int_pow2(lo_shift);
@@ -314,9 +317,9 @@ local resolve_fractional_factors(factors: [FracFactor]) -> Rat | #none = if fact
     initial .d = 1;
     initial .ok = true;
     while i < factors.len() && ok;
-    ff = factors[i] else _ -> FracFactor(base: rat_one(), exp: rat_zero());
+    ff = factors[i] else #outOfBounds -> FracFactor(base: rat_one(), exp: rat_zero());
     g = gcd(d, ff.exp.den);
-    nd = (floor_div(d, g) else _ -> 1) * ff.exp.den;
+    nd = (floor_div(d, g) else #divByZero -> 1) * ff.exp.den;
     if nd <= 0 || nd > max_root_degree() {
       ok' = false;
     } else {
@@ -329,8 +332,8 @@ local resolve_fractional_factors(factors: [FracFactor]) -> Rat | #none = if fact
       initial .prod = rat_one();
       initial .ok = true;
       while i < factors.len() && ok;
-      ff = factors[i] else _ -> FracFactor(base: rat_one(), exp: rat_zero());
-      mult = floor_div(d_st.d, ff.exp.den) else _ -> 1;
+      ff = factors[i] else #outOfBounds -> FracFactor(base: rat_one(), exp: rat_zero());
+      mult = floor_div(d_st.d, ff.exp.den) else #divByZero -> 1;
       scaled_exp = ff.exp.num * mult;
       match rat_pow_checked(ff.base, scaled_exp, max_factor_bits()) {
         #divByZero -> {
@@ -354,7 +357,7 @@ local resolve_fractional_factors(factors: [FracFactor]) -> Rat | #none = if fact
         #none -> #none,
         u -> match exact_nth_root(p_st.prod.den, d_st.d) {
           #none -> #none,
-          v -> rat_new(u, v) else _ -> rat_one(),
+          v -> rat_new(u, v) else #divByZero -> rat_one(),
         },
       }
     }

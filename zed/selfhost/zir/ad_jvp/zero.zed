@@ -67,7 +67,7 @@ local split_tail_ids(built: [int], count: int) -> ([int], [int]) {
 /// - [b]: active [JvpBuilder].
 /// - [region]: target `RegionId`.
 /// - [tan_ty]: static tangent [ZirType].
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Pair `(builder, zero_vid)`.
@@ -95,7 +95,7 @@ emit_zero_for_type(b: JvpBuilder, region: int, tan_ty: ZirType, span: Span) -> (
 /// - [step]: popped [ZeroStep].
 /// - [steps]: remaining step stack.
 /// - [built]: built value ID stack.
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Triple `(builder, steps, built)`.
@@ -142,7 +142,7 @@ local run_zero_step(
 /// - [cur]: tangent [ZirType] to materialize as zero.
 /// - [steps]: active step stack.
 /// - [built]: built value ID stack.
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Triple `(builder, steps, built)`.
@@ -205,7 +205,7 @@ local enter_zero_type(
 /// - [region]: target `RegionId`.
 /// - [tan]: abstract [TangentVal] (`#val`, `#unit`, or `#zero`).
 /// - [tan_ty]: static tangent [ZirType].
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Pair `(builder, materialized_vid)`.

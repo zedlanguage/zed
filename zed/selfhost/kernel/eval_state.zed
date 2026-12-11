@@ -37,6 +37,7 @@ import kernel.family.{
   family_arena_new,
   family_is_interval_domain,
   family_sync_store,
+  opt_family_id_none,
 };
 
 import kernel.lineage.{LineageMap, lineage_new};
@@ -201,7 +202,7 @@ eval_session_new(
   port_sync: default_port_sync,
 );
 
-/// Attaches a canonical [StringInterner] to [s] (`EvalSession::with_interner`).
+/// Attaches a canonical `StringInterner` to [s] (`EvalSession::with_interner`).
 eval_session_with_interner(s: EvalSession, interner: StringInterner) -> EvalSession = s with {
   interner = opt_interner_some(interner),
 };
@@ -307,10 +308,27 @@ session_push_pure_ctx(
 
 /// Pops the innermost pure-region context from [s] (`EvalSession::pop_pure_ctx`).
 session_pop_pure_ctx(s: EvalSession) -> EvalSession = if s.pure_stack.len == 0 { s } else {
-  s with {
-    pure_stack = s.pure_stack.slice(0, s.pure_stack.len - 1),
-    pure_stack_is_abs = s.pure_stack_is_abs.slice(0, s.pure_stack_is_abs.len - 1),
-  }
+  empty_p: [PureRegionCtx] = [];
+  empty_b: [bool] = [];
+  empty_v: [ValId] = [];
+  (ps1, _) = s.pure_stack.pop() else #empty -> (empty_p, PureRegionCtx(kind: #fam, keypath: empty_v));
+  (pa1, _) = s.pure_stack_is_abs.pop() else #empty -> (empty_b, false);
+  s with { pure_stack = ps1, pure_stack_is_abs = pa1 }
+};
+
+/// Pops the top active capability-family id off [s] in `O(1)` amortized time.
+session_pop_cap_fid(s: EvalSession) -> EvalSession = if s.active_cap_fids.len == 0 { s } else {
+  empty_o: [OptFamilyId] = [];
+  (ac1, _) = s.active_cap_fids.pop() else #empty -> (empty_o, opt_family_id_none());
+  s with { active_cap_fids = ac1 }
+};
+
+/// Pops the top active definedness-`fix` stack entry off [s] in `O(1)` amortized time.
+session_pop_active_fix(s: EvalSession) -> EvalSession = if s.active_fixes.len == 0 { s } else {
+  empty_af: [ActiveFixEntry] = [];
+  (af1, _) = s.active_fixes.pop()
+    else #empty -> (empty_af, ActiveFixEntry(fix_id: FamilyId(raw: 0), key: ValId(raw: 0)));
+  s with { active_fixes = af1 }
 };
 
 /// Computes the current active keypath from the last absolute pure-region marker (`current_keypath`).
@@ -329,7 +347,11 @@ session_current_keypath(s: EvalSession) -> [ValId] {
     initial .out: [ValId] = [];
     while idx < s.pure_stack.len;
     ctx = s.pure_stack[idx] else #outOfBounds -> d_ctx;
-    out' = out.concat(ctx.keypath);
+    out' = loop j {
+      initial .acc = out;
+      while j < ctx.keypath.len;
+      acc' = acc.push(ctx.keypath[j] else #outOfBounds -> ValId(raw: 0));
+    }.acc;
     idx' = idx + 1;
   }.out
 }

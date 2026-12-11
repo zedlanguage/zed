@@ -88,7 +88,7 @@ local fixed_arity(op: ZirOp) -> #none | #some(int) {
 /// - [op]: Operation to hash.
 ///
 /// ## Returns
-/// Updated [FramedHasher].
+/// Updated `FramedHasher`.
 local hash_op(h: FramedHasher, op: ZirOp) -> FramedHasher {
   match op {
     #constI64(v) -> h.write_tag(1).write_i64(v),
@@ -169,7 +169,7 @@ zir_graph_validate(g: ZirGraph) -> #ok | #err(ZirError) {
 /// - [g]: Legacy [ZirGraph].
 ///
 /// ## Returns
-/// 32-byte BLAKE3-256 [Digest].
+/// 32-byte BLAKE3-256 `Digest`.
 zir_graph_content_address(g: ZirGraph) -> Digest {
   def_reg: ZirRegion = ZirRegion(nodes: [], result: #none);
   def_nd: ZirNode = ZirNode(op: #makeTuple, inputs: []);

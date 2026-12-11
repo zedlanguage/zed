@@ -205,14 +205,14 @@ local merge_rem_runs(cur: [RemSlot], out: [RemSlot], start: int, mid: int, end: 
     while i < mid || j < end;
     // Drain whichever run remains once the other is exhausted.
     if i >= mid {
-      acc' = acc.push(cur[j] else _ -> def);
+      acc' = acc.push(cur[j] else #outOfBounds -> def);
       j' = j + 1;
     } else if j >= end {
-      acc' = acc.push(cur[i] else _ -> def);
+      acc' = acc.push(cur[i] else #outOfBounds -> def);
       i' = i + 1;
     } else {
-      ai = cur[i] else _ -> def;
-      bj = cur[j] else _ -> def;
+      ai = cur[i] else #outOfBounds -> def;
+      bj = cur[j] else #outOfBounds -> def;
       // Take the right-run head only when it strictly precedes the left one, so the merge is stable.
       if rem_slot_after(ai, bj) {
         acc' = acc.push(bj);
@@ -271,7 +271,7 @@ local allocate_units(total: Int, weights: [Int], w_sum: Int) -> [Int] {
     initial .rems: [RemSlot] = [];
     initial .base_sum = int_zero();
     while idx < weights.len;
-    w = weights[idx] else _ -> int_zero();
+    w = weights[idx] else #outOfBounds -> int_zero();
     prod = int_mul(total, w);
     q = int_div_floor_nonzero(prod, w_sum);
     r = int_mod_floor_nonzero(prod, w_sum);
@@ -288,9 +288,9 @@ local allocate_units(total: Int, weights: [Int], w_sum: Int) -> [Int] {
   loop i {
     initial .shares: [Int] = init.shares;
     while i < leftover;
-    slot = sorted[i] else _ -> def;
-    cur = shares[slot.idx] else _ -> int_zero();
-    shares' = shares.set(slot.idx, int_add(cur, int_one())) else _ -> [];
+    slot = sorted[i] else #outOfBounds -> def;
+    cur = shares[slot.idx] else #outOfBounds -> int_zero();
+    shares' = shares.set(slot.idx, int_add(cur, int_one())) else #outOfBounds -> [];
   }.shares
 }
 
@@ -316,7 +316,7 @@ rat_allocate(r: Rat, weights: [Int], k: int) -> [Rat] | #none | NumError {
       initial .w_sum = int_zero();
       initial .has_neg = false;
       while i < weights.len && !has_neg;
-      w = weights[i] else _ -> int_zero();
+      w = weights[i] else #outOfBounds -> int_zero();
       if int_is_negative(w) {
         has_neg' = true;
       } else {
@@ -345,9 +345,9 @@ rat_allocate(r: Rat, weights: [Int], k: int) -> [Rat] | #none | NumError {
             loop i {
               initial .out: [Rat] = [];
               while i < units.len;
-              u = units[i] else _ -> int_zero();
+              u = units[i] else #outOfBounds -> int_zero();
               signed = if neg then int_neg(u) else u;
-              q = rat_div(rat_from_int(signed), scale) else _ -> rat_zero();
+              q = match rat_div(rat_from_int(signed), scale) { (r is Rat) -> r, _ -> rat_zero() };
               out' = out.push(q);
             }.out
           }

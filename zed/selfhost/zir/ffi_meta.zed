@@ -24,7 +24,13 @@ type ZirFfiPrim = #void
   | #handle
   | #nullableHandle;
 
-/// Returns the stable wire discriminant (`0..=17`) for `p`.
+/// Returns the stable wire discriminant (`0..=17`) for [p].
+///
+/// ## Params
+/// - [p]: C ABI primitive marshaling tag.
+///
+/// ## Returns
+/// Wire byte discriminant in `0..=17`.
 zir_ffi_prim_tag(p: ZirFfiPrim) -> int = match p {
   #void -> 0,
   #bool -> 1,
@@ -68,8 +74,15 @@ local ffi_prim_table() -> [ZirFfiPrim] = [
   #nullableHandle,
 ];
 
-/// Decodes wire tag byte `tag` into `ZirFfiPrim`, or `#none` when out of range.
+/// Decodes wire tag byte [tag] into [ZirFfiPrim], or `#none` when out of range.
+///
+/// ## Params
+/// - [tag]: Candidate wire discriminant byte.
+///
+/// ## Returns
+/// `#some(ZirFfiPrim)` when `0 <= tag <= 17`, else `#none`.
 zir_ffi_prim_from_tag(tag: int) -> #none | #some(ZirFfiPrim) {
+  // Bounds-check before table index so out-of-range tags fail closed.
   if tag < 0 || tag > 17 { #none } else {
     tbl = ffi_prim_table();
     #some(tbl[tag] else #outOfBounds -> #void)
@@ -80,6 +93,22 @@ zir_ffi_prim_from_tag(tag: int) -> #none | #some(ZirFfiPrim) {
 type OptUtf8String = #none | #some(Utf8String);
 
 /// Side-table record describing one `@foreign` function import.
+///
+/// ## Fields
+/// - [func]: Top-level `FuncId` carrying the import signature.
+/// - [library]: Shared library name or `"c"`.
+/// - [symbol]: Resolved foreign C symbol name.
+/// - [isolated]: `true` when executed inside a sandboxed worker process.
+/// - [commutes_all]: `true` when declared pure/commuting with all effects.
+/// - [params]: Ordered C ABI parameter marshaling tags.
+/// - [param_consumes]: Per-parameter ownership-consumption flags matching [params].
+/// - [ret]: C ABI return value marshaling tag.
+/// - [ret_must_consume]: `true` when the returned handle carries linear `mustConsume`.
+/// - [release_symbol]: Optional C finalizer symbol invoked on Perceus drop.
+/// - [lost_atom]: Interned atom ID for `#lost` (`u32_max()` when unused).
+/// - [signal_atom]: Interned atom ID for `#signal` (`u32_max()` when unused).
+/// - [exit_atom]: Interned atom ID for `#exit` (`u32_max()` when unused).
+/// - [none_atom]: Interned atom ID for `#none` (`u32_max()` when unused).
 struct ZirForeignImport {
   func: FuncId,
   library: Utf8String,
@@ -98,4 +127,10 @@ struct ZirForeignImport {
 }
 
 /// Side-table record describing one `@export("c")` function export.
+///
+/// ## Fields
+/// - [func]: Exported top-level `FuncId`.
+/// - [c_symbol]: Exported C ABI symbol name.
+/// - [zed_name]: Original Zed function name.
+/// - [arena_mode]: `true` when exporting single-arena `O(N)` DAG ownership.
 struct ZirCExport { func: FuncId, c_symbol: Utf8String, zed_name: Utf8String, arena_mode: bool }

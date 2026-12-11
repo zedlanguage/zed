@@ -91,7 +91,7 @@ local pop_add_frame(xs: [AddFrame]) -> ([AddFrame], AddFrame) {
 /// - [b_val]: right cotangent `ValueId`.
 /// - [b_ty]: right cotangent [ZirType].
 /// - [not_diff_atom]: optional `#notDifferentiable` `SymId`.
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// [CotanAddOut] carrying updated builder, summed `ValueId`, and joined [ZirType].
@@ -130,7 +130,7 @@ emit_cotan_add(
 /// - [not_diff_atom]: optional `#notDifferentiable` symbol.
 /// - [frames]: remaining worklist.
 /// - [built]: completed operand value stack.
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Updated `(builder, frames, built)`.
@@ -169,7 +169,7 @@ local step_cotan_add(
 /// - [not_diff_atom]: optional `#notDifferentiable` symbol.
 /// - [frames]: remaining stack.
 /// - [built]: completed value stack.
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Updated `(builder, frames, built)`.
@@ -246,7 +246,7 @@ local enter_cotan_add(
 /// - [not_diff_atom]: optional `#notDifferentiable` symbol.
 /// - [frames]: active worklist.
 /// - [built]: value stack.
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Updated `(builder, frames, built)`.
@@ -291,7 +291,7 @@ local enter_tuple_add(
 /// - [not_diff_atom]: optional `#notDifferentiable` symbol.
 /// - [frames]: active worklist.
 /// - [built]: value stack.
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Updated `(builder, frames, built)`.

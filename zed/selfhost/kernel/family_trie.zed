@@ -252,7 +252,7 @@ kp_trie_merge_family_into(va: ValArena, trie: KpTrie, root_cid: int, inc: [Famil
           #family(sub) -> {
             cnd = KpTrieNode(is_branch: true, key: e.key, leaf_val: ValId(raw: 0), children: Map());
             pnd1 = pnd with { children = pnd.children.set(ks, nid) };
-            t' = KpTrie(nodes: (t.nodes.set(cid, pnd1) else #outOfBounds -> t.nodes).push(cnd));
+            t' = kp_trie_set_and_push(t, cid, pnd1, cnd);
             if sub.len > 0 {
               w' = w.push((nid, sub));
             };
@@ -260,7 +260,7 @@ kp_trie_merge_family_into(va: ValArena, trie: KpTrie, root_cid: int, inc: [Famil
           _ -> {
             cnd = KpTrieNode(is_branch: false, key: e.key, leaf_val: e.val, children: Map());
             pnd1 = pnd with { children = pnd.children.set(ks, nid) };
-            t' = KpTrie(nodes: (t.nodes.set(cid, pnd1) else #outOfBounds -> t.nodes).push(cnd));
+            t' = kp_trie_set_and_push(t, cid, pnd1, cnd);
           },
         };
       };
@@ -271,6 +271,14 @@ kp_trie_merge_family_into(va: ValArena, trie: KpTrie, root_cid: int, inc: [Famil
     err_val' = inner.ev;
   };
   if st.has_err then #err(va, st.err_val) else #ok(va, st.cur_t)
+}
+
+/// Replaces `nodes[idx]` in place (`RC=1`) and appends [child] to [trie].
+local kp_trie_set_and_push(trie: KpTrie, idx: int, updated: KpTrieNode, child: KpTrieNode) -> KpTrie {
+  ns: [KpTrieNode] = if idx >= 0 && idx < trie.nodes.len {
+    trie.nodes.set(idx, updated) else #outOfBounds -> []
+  } else { trie.nodes };
+  KpTrie(nodes: ns.push(child))
 }
 
 /// Finishes inserting [leaf] at the final component of [path] inside parent node [nid].
@@ -284,14 +292,14 @@ local kp_trie_insert_leaf(va: ValArena, trie: KpTrie, nid: int, path: [ValId], l
         cid = trie.nodes.len;
         cnd = KpTrieNode(is_branch: true, key: last, leaf_val: ValId(raw: 0), children: Map());
         nd1 = nd with { children = nd.children.set(ks, cid) };
-        t1 = KpTrie(nodes: (trie.nodes.set(nid, nd1) else #outOfBounds -> trie.nodes).push(cnd));
+        t1 = kp_trie_set_and_push(trie, nid, nd1, cnd);
         if inc.len == 0 then #ok(va, t1) else kp_trie_merge_family_into(va, t1, cid, inc)
       },
       _ -> {
         cid = trie.nodes.len;
         cnd = KpTrieNode(is_branch: false, key: last, leaf_val: leaf, children: Map());
         nd1 = nd with { children = nd.children.set(ks, cid) };
-        #ok(va, KpTrie(nodes: (trie.nodes.set(nid, nd1) else #outOfBounds -> trie.nodes).push(cnd)))
+        #ok(va, kp_trie_set_and_push(trie, nid, nd1, cnd))
       },
     }
   } else {
@@ -330,7 +338,7 @@ kp_trie_insert(va: ValArena, trie: KpTrie, path: [ValId], leaf: ValId) -> KpTrie
       cid = cur_t.nodes.len;
       child = KpTrieNode(is_branch: true, key: k, leaf_val: ValId(raw: 0), children: Map());
       nd1 = nd with { children = nd.children.set(ks, cid) };
-      cur_t' = KpTrie(nodes: (cur_t.nodes.set(nid, nd1) else #outOfBounds -> cur_t.nodes).push(child));
+      cur_t' = kp_trie_set_and_push(cur_t, nid, nd1, child);
       nid' = cid;
     };
   };

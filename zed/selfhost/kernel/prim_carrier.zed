@@ -17,10 +17,10 @@ import num.int.{Int, int_from_bigint, int_from_zed, int_neg, int_one, int_sub, i
 
 import num.int.bigint.{LIMB_MASK, limbs_add, limbs_norm, limbs_sub};
 
-/// Two's-complement representation of an arbitrary-precision [Int] in base-`2^30` limbs.
+/// Two's-complement representation of an arbitrary-precision `Int` in base-`2^30` limbs.
 struct IntTwoComp { sign_neg: bool, limbs: [int] }
 
-/// Converts any [Int] into its sign-extended base-`2^30` two's-complement limb form.
+/// Converts any `Int` into its sign-extended base-`2^30` two's-complement limb form.
 int_to_two_comp(x: Int) -> IntTwoComp {
   sl = int_to_signed_limbs(x);
   if !sl.neg { IntTwoComp(sign_neg: false, limbs: sl.limbs) } else {
@@ -35,7 +35,7 @@ int_to_two_comp(x: Int) -> IntTwoComp {
   }
 }
 
-/// Converts a two's-complement base-`2^30` limb representation back into a normalized [Int].
+/// Converts a two's-complement base-`2^30` limb representation back into a normalized `Int`.
 int_from_two_comp(sign_neg: bool, limbs: [int]) -> Int = if !sign_neg {
   int_from_bigint(false, limbs_norm(limbs))
 } else {
@@ -248,7 +248,11 @@ is_orderable_carrier(va: ValArena, val: ValId) -> bool {
         stack' = rest;
       },
       #tuple(items) -> {
-        stack' = rest.concat(items);
+        stack' = loop i {
+          initial .s = rest;
+          while i < items.len;
+          s' = s.push(items[i] else #outOfBounds -> ValId(raw: 0));
+        }.s;
       },
       _ -> {
         ok' = false;

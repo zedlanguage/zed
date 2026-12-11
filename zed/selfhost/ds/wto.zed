@@ -316,7 +316,7 @@ emit_wto(dfs: DfsForest) -> [WtoElem] {
       initial .slot_of = fill_ints(k + 1, 0);
       initial .buckets: [[WtoElem]] = [[]];
       while u <= k;
-      if nest.is_header[u] else _ -> false {
+      if nest.is_header[u] else #outOfBounds -> false {
         // Bucket slot 0 collects the top-level elements; each header gets its own slot.
         slot_of' = set_int(slot_of, u, buckets.len);
         buckets' = buckets.push([]);
@@ -328,17 +328,17 @@ emit_wto(dfs: DfsForest) -> [WtoElem] {
       initial .bks = alloc.buckets;
       while i < dfs.postorder.len;
       // Postorder visits every component body before its header.
-      u = dfs.postorder[i] else _ -> 0;
-      v_node = dfs.vertex[u] else _ -> NodeId(raw: 0);
+      u = dfs.postorder[i] else #outOfBounds -> 0;
+      v_node = dfs.vertex[u] else #outOfBounds -> NodeId(raw: 0);
       // A header closes its component: its bucket holds the body in reverse emission order.
-      (bks1, elem) = if nest.is_header[u] else _ -> false {
-        u_slot = alloc.slot_of[u] else _ -> 0;
+      (bks1, elem) = if nest.is_header[u] else #outOfBounds -> false {
+        u_slot = alloc.slot_of[u] else #outOfBounds -> 0;
         (b_cleared, raw_body) = wto_bucket_take(bks, u_slot);
         (b_cleared, #component(v_node, reverse_wto_elems(raw_body)))
       } else { (bks, #vertex(v_node)) };
-      par = nest.loop_parent[u] else _ -> 0;
+      par = nest.loop_parent[u] else #outOfBounds -> 0;
       // Hand the element to the bucket of its innermost enclosing loop header, or to the top level.
-      par_slot = if par == 0 then 0 else (alloc.slot_of[par] else _ -> 0);
+      par_slot = if par == 0 then 0 else (alloc.slot_of[par] else #outOfBounds -> 0);
       bks' = wto_bucket_push(bks1, par_slot, elem);
     }.bks;
     // Top-level elements were pushed in reverse order as well.

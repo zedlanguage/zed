@@ -9,6 +9,8 @@
 import zir.intrinsics.{
   IntrinsicId,
   cpu_feat_aarch64_crypto,
+  cpu_feat_aarch64_sve2,
+  cpu_feat_arm_sve2,
   cpu_feat_arm_vfpv4_neon,
   cpu_feat_avx2,
   cpu_feat_avx512f,
@@ -233,7 +235,9 @@ cpu_tier_from_name(name: Utf8String, arch: TargetArch) -> CpuTierSpec | #err(Utf
       } else { #err("unknown CPU tier `" ++ t ++ "` for " ++ target_arch_debug(arch)) },
       #aarch64 -> if t == "crypto" {
         cpu_tier_new_tier("crypto", arch, cpu_feat_aarch64_crypto(), 128, true)
-      } else { #err("unknown CPU tier `" ++ t ++ "` for " ++ target_arch_debug(arch)) },
+      } else if t == "sve2" { cpu_tier_new_tier("sve2", arch, cpu_feat_aarch64_sve2(), 256, true) } else {
+        #err("unknown CPU tier `" ++ t ++ "` for " ++ target_arch_debug(arch))
+      },
       #armSoftfp -> if t == "softfp" { cpu_tier_baseline(arch) } else if t == "vfpv4-neon" {
         cpu_tier_new_tier("vfpv4-neon", arch, cpu_feat_arm_vfpv4_neon(), 128, true)
       } else { #err("unknown CPU tier `" ++ t ++ "` for " ++ target_arch_debug(arch)) },
@@ -337,7 +341,7 @@ cpu_tier_from_host_mask(arch: TargetArch, mask: int) -> CpuTierSpec {
     #x86_64 -> if bitAnd(mask, cpu_feat_avx512f()) != 0 { 512 } else if bitAnd(mask, cpu_feat_avx2()) != 0 {
       256
     } else { 128 },
-    #aarch64 -> 128,
+    #aarch64 -> if bitAnd(mask, cpu_feat_arm_sve2()) != 0 then 256 else 128,
     #wasm32 -> 128,
     #armSoftfp -> if bitAnd(mask, cpu_feat_arm_vfpv4_neon()) != 0 then 128 else 64,
     #riscv64 -> 64,

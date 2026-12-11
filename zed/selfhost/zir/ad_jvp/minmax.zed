@@ -52,7 +52,7 @@ import span.types.{Span};
 /// - [tangents]: two operand [TangentVal]s.
 /// - [tan_tys]: two operand tangent [ZirType]s.
 /// - [is_max]: `true` for `max`, `false` for `min`.
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Emitted [DualOut].
@@ -167,7 +167,7 @@ local minmax_specs(base_ty: ZirType, ta_ty: ZirType, tb_ty: ZirType) -> [ParamSp
 /// - [ta_ty]: left tangent [ZirType].
 /// - [tb_ty]: right tangent [ZirType].
 /// - [dy_ty]: joined output tangent [ZirType].
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Triple `(state, primal_vid, tan_vid)`.
@@ -231,7 +231,7 @@ local emit_minmax_else_branch(
 /// - [ta_ty]: left tangent [ZirType].
 /// - [tb_ty]: right tangent [ZirType].
 /// - [dy_ty]: joined output tangent [ZirType].
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Triple `(state, primal_vid, tan_vid)`.
@@ -297,7 +297,7 @@ local emit_minmax_tie_or_nan(
 /// - [nan_p]: 4 branch-local parameter `ValueId`s `(a, b, da, db)`.
 /// - [base_ty]: scalar primal [ZirType].
 /// - [dy_ty]: joined output tangent [ZirType].
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Triple `(state, nan_py, nan_dy)`.

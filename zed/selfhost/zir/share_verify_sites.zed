@@ -107,7 +107,7 @@ local sites_contain(xs: [PromoteSite], s: PromoteSite) -> bool {
     initial lo = 0;
     initial hi = xs.len;
     while lo < hi;
-    mid = lo + (hi - lo) / 2;
+    mid = lo + (hi - lo) div 2;
     below = promote_site_cmp(xs[mid] else #outOfBounds -> s, s) < 0;
     (lo', hi') = if below then (mid + 1, hi) else (lo, mid);
     (lo, hi)

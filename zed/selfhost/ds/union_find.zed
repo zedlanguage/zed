@@ -121,11 +121,11 @@ uf_find(uf: UnionFind, x: int) -> (UnionFind, int) = if x < 0 || x >= uf.parent.
     initial done = false;
     while !done;
     // A root points to itself.
-    p = par[cur] else _ -> cur;
+    p = par[cur] else #outOfBounds -> cur;
     if p == cur {
       done' = true;
     } else {
-      gp = par[p] else _ -> p;
+      gp = par[p] else #outOfBounds -> p;
       par' = set_int(par, cur, gp);
       cur' = gp;
     };
@@ -150,7 +150,7 @@ uf_find_immutable(uf: UnionFind, x: int) -> int = if x < 0 || x >= uf.parent.len
     initial .cur = x;
     initial done = false;
     while !done;
-    p = uf.parent[cur] else _ -> cur;
+    p = uf.parent[cur] else #outOfBounds -> cur;
     if p == cur {
       done' = true;
     } else {
@@ -179,8 +179,8 @@ uf_union_changed(uf: UnionFind, a: int, b: int) -> (UnionFind, int, bool) {
     small = if ra < rb then ra else rb;
     (uf2, small, false)
   } else {
-    rank_a = uf2.rank[ra] else _ -> 0;
-    rank_b = uf2.rank[rb] else _ -> 0;
+    rank_a = uf2.rank[ra] else #outOfBounds -> 0;
+    rank_b = uf2.rank[rb] else #outOfBounds -> 0;
     // Select higher-rank root; on equal rank select smaller ID and bump rank.
     if rank_a > rank_b {
       par2 = set_int(uf2.parent, rb, ra);
@@ -191,7 +191,7 @@ uf_union_changed(uf: UnionFind, a: int, b: int) -> (UnionFind, int, bool) {
     } else {
       winner = if ra < rb then ra else rb;
       loser = if ra > rb then ra else rb;
-      cur_rank = uf2.rank[winner] else _ -> 0;
+      cur_rank = uf2.rank[winner] else #outOfBounds -> 0;
       // Ranks saturate at 255, matching the Rust `u8` rank.
       next_rank = if cur_rank < 255 then cur_rank + 1 else 255;
       par2 = set_int(uf2.parent, loser, winner);
@@ -245,10 +245,10 @@ uf_same_set(uf: UnionFind, a: int, b: int) -> (UnionFind, bool) {
 /// Updated array of equivalence classes.
 local uf_push_group_elem(groups: [[int]], slot: int, elem: int) -> [[int]] = if slot >= 0
   && slot < groups.len {
-  cur: [int] = groups[slot] else _ -> [];
+  cur: [int] = groups[slot] else #outOfBounds -> [];
   // Clear the slot first so `cur` is uniquely owned and the push below runs in place.
-  cleared: [[int]] = groups.set(slot, []) else _ -> [];
-  cleared.set(slot, cur.push(elem)) else _ -> []
+  cleared: [[int]] = groups.set(slot, []) else #outOfBounds -> [];
+  cleared.set(slot, cur.push(elem)) else #outOfBounds -> []
 } else { groups };
 
 /// Partitions all elements `0..len` into deterministic sorted equivalence classes.
@@ -274,7 +274,7 @@ uf_classes(uf: UnionFind) -> (UnionFind, [[int]]) {
     (uf2, root) = uf_find(cur_uf, raw);
     cur_uf' = uf2;
     // Groups are numbered in order of each class's smallest member.
-    existing = slot_of_root[root] else _ -> sent;
+    existing = slot_of_root[root] else #outOfBounds -> sent;
     if existing == sent {
       next_slot = groups.len;
       slot_of_root' = set_int(slot_of_root, root, next_slot);
@@ -310,8 +310,8 @@ uf_eq(a: UnionFind, b: UnionFind) -> bool {
       ra = uf_find_immutable(a, raw);
       rb = uf_find_immutable(b, raw);
       // Two forests are equal when every element's class has the same least member in both.
-      ma0 = a_min[ra] else _ -> sent;
-      mb0 = b_min[rb] else _ -> sent;
+      ma0 = a_min[ra] else #outOfBounds -> sent;
+      mb0 = b_min[rb] else #outOfBounds -> sent;
       ma = if ma0 == sent then raw else ma0;
       mb = if mb0 == sent then raw else mb0;
       if ma0 == sent {

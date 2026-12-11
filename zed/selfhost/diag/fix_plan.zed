@@ -217,7 +217,7 @@ fix_plan_is_empty(plan: DiagnosticFixPlan) -> bool = plan.entries.len == 0;
 fix_plan_entry_headline(
   plan: DiagnosticFixPlan,
   entry: FixPlanEntry,
-) -> Utf8String = plan.headlines[entry.headline_index] else _ -> "";
+) -> Utf8String = plan.headlines[entry.headline_index] else #outOfBounds -> "";
 
 /// Renders [plan] as concise plain text against [sources].
 ///
@@ -225,7 +225,7 @@ fix_plan_entry_headline(
 ///
 /// ## Params
 /// - [plan]: Projected [DiagnosticFixPlan].
-/// - [sources]: Active [SourceMap].
+/// - [sources]: Active `SourceMap`.
 ///
 /// ## Returns
 /// Plain-text fix-plan report.
@@ -289,7 +289,7 @@ fix_plan_render_plain(plan: DiagnosticFixPlan, sources: SourceMap) -> Utf8String
 ///
 /// ## Params
 /// - [plan]: Projected [DiagnosticFixPlan].
-/// - [sources]: Active [SourceMap].
+/// - [sources]: Active `SourceMap`.
 ///
 /// ## Returns
 /// Deterministic JSON object string.

@@ -104,7 +104,7 @@ local vjp_primal_tys(tys: [ZirType], kinks: bool, nd: #none | #some(SymId)) -> [
 /// - [param_count]: call parameter count excluding captures.
 /// - [captures]: captured outer `ValueId`s.
 /// - [outputs]: lambda output `ValueId` slice (expects 1).
-/// - [span]: node source [Span].
+/// - [span]: node source `Span`.
 ///
 /// ## Returns
 /// `#ok((updated_state, updated_fwd))` or `#err(#escapingDifferentiableCapture(...))`.
@@ -197,7 +197,7 @@ fwd_lambda(
 /// - [target]: call [ApplyTarget].
 /// - [inputs]: original call operand `ValueId`s.
 /// - [outputs]: original output `ValueId`s.
-/// - [span]: node source [Span].
+/// - [span]: node source `Span`.
 ///
 /// ## Returns
 /// `#ok((updated_state, updated_fwd))` or `#err(VjpError)`.
@@ -223,7 +223,7 @@ fwd_apply(
 /// - [orig_fid]: target `FuncId`.
 /// - [inputs]: original call argument `ValueId`s.
 /// - [outputs]: original output `ValueId`s.
-/// - [span]: node source [Span].
+/// - [span]: node source `Span`.
 ///
 /// ## Returns
 /// `#ok((updated_state, updated_fwd))` or `#err(VjpError)`.
@@ -269,7 +269,7 @@ local fwd_apply_direct(
 /// - [nid]: `Apply` `NodeId`.
 /// - [inputs]: original `[callee, args...]` `ValueId`s.
 /// - [outputs]: original output `ValueId`s.
-/// - [span]: node source [Span].
+/// - [span]: node source `Span`.
 ///
 /// ## Returns
 /// Updated `(VjpState, FwdRegionState)`.
@@ -314,7 +314,7 @@ local fwd_apply_indirect(
 /// - [outputs]: original output `ValueId`s.
 /// - [out_orig_tys]: original output [ZirType]s.
 /// - [pb_ty]: pullback closure [ZirType].
-/// - [span]: node source [Span].
+/// - [span]: node source `Span`.
 ///
 /// ## Returns
 /// Updated `(VjpState, FwdRegionState)`.
@@ -363,7 +363,7 @@ local emit_fwd_pb_call(
 /// - [orig_in_targets]: original input `ValueId`s receiving accumulated adjoints.
 /// - [orig_outputs]: original output `ValueId`s supplying cotangent arguments.
 /// - [cotans]: active [CotanMap].
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Updated `(VjpState, CotanMap)`.
@@ -436,7 +436,7 @@ rev_invoke_pullback(
 /// - [outputs]: original outputs.
 /// - [local_cap_lambdas]: local capturing closure table.
 /// - [cotans]: active [CotanMap].
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// `#ok((updated_state, updated_cotans))` or `#err(VjpError)`.

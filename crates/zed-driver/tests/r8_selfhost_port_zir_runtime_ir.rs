@@ -26,6 +26,7 @@ use zed_intern::Interner;
 use zed_kernel::Value;
 use zed_num::Int;
 use zed_span::Span;
+use zed_zir::intrinsics::cpu_feat;
 use zed_zir::intrinsics_tiers::{CpuTierSpec, TargetArch, required_feature_mask};
 use zed_zir::layout::{LayoutDim, LayoutMode, ZirLayout, eval_layout_offset};
 use zed_zir::validate::{MustConsumeSpec, validate_must_consume};
@@ -831,4 +832,78 @@ main() -> int = {
 };
 "#;
     assert_4way_and_elf("r8_selfhost_port_zir_4way_layout", entry, &want)
+}
+
+#[test]
+fn regression_intrinsics_x86_v4_sha_decoupling_arm_sve2_and_dit_doit() -> TestRes {
+    assert_eq!(cpu_feat::X86_V4 & cpu_feat::SHA, 0);
+    let x86_v4 = CpuTierSpec::from_name("v4", TargetArch::X86_64)?;
+    let x86_crypto = CpuTierSpec::from_name("crypto", TargetArch::X86_64)?;
+    assert!(!x86_v4.supports_intrinsic(IntrinsicId::CryptoSha256Compress));
+    assert!(x86_v4.supports_intrinsic(IntrinsicId::CryptoAesEncRound));
+    assert!(x86_crypto.supports_intrinsic(IntrinsicId::CryptoSha256Compress));
+
+    let arm_sve2 = CpuTierSpec::from_name("sve2", TargetArch::Aarch64)?;
+    let host_sve2 = CpuTierSpec::from_host_mask(TargetArch::Aarch64, cpu_feat::ARM_SVE2);
+    let host_dit =
+        CpuTierSpec::from_host_mask(TargetArch::Aarch64, cpu_feat::NEON | cpu_feat::DIT_DOIT);
+    assert_eq!(arm_sve2.req_mask, cpu_feat::AARCH64_SVE2);
+    assert_eq!(arm_sve2.vector_width_bits, 256);
+    assert_eq!(host_sve2.vector_width_bits, 256);
+    assert!(!host_sve2.ct_dit_active);
+    assert_eq!(host_dit.vector_width_bits, 128);
+    assert!(host_dit.ct_dit_active);
+
+    let want = format!(
+        "({}, {}, {}, {}, {}, {}, {}, {})",
+        cpu_feat::X86_V4,
+        cpu_feat::ARM_SVE2,
+        cpu_feat::AARCH64_SVE2,
+        cpu_feat::DIT_DOIT,
+        arm_sve2.vector_width_bits,
+        host_sve2.vector_width_bits,
+        host_dit.vector_width_bits,
+        true
+    );
+    let driver = r#"//! Differential check for `X86_V4` SHA decoupling, `ARM_SVE2`/`sve2`, and `DIT_DOIT`.
+import zir.intrinsics.{
+  cpu_feat_aarch64_sve2,
+  cpu_feat_arm_sve2,
+  cpu_feat_dit_doit,
+  cpu_feat_neon,
+  cpu_feat_sha,
+  cpu_feat_x86_v4,
+};
+import zir.intrinsics_tiers.{cpu_tier_from_host_mask, cpu_tier_from_name};
+import zir.intrinsics_tiers_mask.{cpu_tier_supports_intrinsic};
+
+main() -> (int, int, int, int, int, int, int, bool) {
+  v4_mask = cpu_feat_x86_v4();
+  sve2_bit = cpu_feat_arm_sve2();
+  a64_sve2 = cpu_feat_aarch64_sve2();
+  dit = cpu_feat_dit_doit();
+  v4_ok = match cpu_tier_from_name("v4", #x86_64) {
+    #err(_) -> false,
+    t -> t.req_mask == v4_mask
+      && bitAnd(t.req_mask, cpu_feat_sha()) == 0
+      && !cpu_tier_supports_intrinsic(t, #cryptoSha256Compress)
+      && cpu_tier_supports_intrinsic(t, #cryptoAesEncRound),
+  };
+  cr_ok = match cpu_tier_from_name("crypto", #x86_64) {
+    #err(_) -> false,
+    t -> cpu_tier_supports_intrinsic(t, #cryptoSha256Compress),
+  };
+  (sve2_w, sve2_ok) = match cpu_tier_from_name("sve2", #aarch64) {
+    #err(_) -> (-1, false),
+    t -> (t.vector_width_bits, t.req_mask == a64_sve2),
+  };
+  h_sve2 = cpu_tier_from_host_mask(#aarch64, sve2_bit);
+  h_dit = cpu_tier_from_host_mask(#aarch64, bitOr(cpu_feat_neon(), dit));
+  ok = v4_ok && cr_ok && sve2_ok && !h_sve2.ct_dit_active && h_dit.ct_dit_active;
+  (v4_mask, sve2_bit, a64_sve2, dit, sve2_w, h_sve2.vector_width_bits, h_dit.vector_width_bits, ok)
+}
+"#;
+    let got = helpers::run_staged_jit("zir_intrinsics_v4_sve2_dit", driver)?;
+    assert_eq!(got, want);
+    Ok(())
 }

@@ -299,7 +299,7 @@ check_keypath_scope(rh: RegionHasher, kp: ValueKeyPath) -> #ok | #err(ZirError) 
 /// - [vid]: Value whose keypath is hashed.
 ///
 /// ## Returns
-/// Extended [FramedHasher], unchanged when [vid] has no keypath.
+/// Extended `FramedHasher`, unchanged when [vid] has no keypath.
 ///
 /// ## Fails
 /// - `#scopeViolation` or `#valueOutOfBounds` from the scope check or keypath hashing.

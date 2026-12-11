@@ -106,11 +106,11 @@ local sort_indexed_labels(items: [IndexedLabel]) -> [IndexedLabel] {
   }
 }
 
-/// Renders all non-synthetic label groups of [diag] grouped by [FileId].
+/// Renders all non-synthetic label groups of [diag] grouped by `FileId`.
 ///
 /// ## Params
 /// - [diag]: Structured [DiagDoc].
-/// - [sources]: Active [SourceMap].
+/// - [sources]: Active `SourceMap`.
 /// - [p]: Active [Palette].
 ///
 /// ## Returns
@@ -156,7 +156,7 @@ local render_labels_section(diag: DiagDoc, sources: SourceMap, p: Palette) -> Ut
 ///
 /// ## Params
 /// - [diag]: Structured [DiagDoc].
-/// - [sources]: Active [SourceMap].
+/// - [sources]: Active `SourceMap`.
 /// - [p]: Active [Palette].
 ///
 /// ## Returns
@@ -199,7 +199,7 @@ local render_doc_with_palette(diag: DiagDoc, sources: SourceMap, p: Palette) -> 
 ///
 /// ## Params
 /// - [diags]: Diagnostics slice.
-/// - [sources]: Active [SourceMap].
+/// - [sources]: Active `SourceMap`.
 /// - [style]: [RenderStyle] (`#plain` or `#ansi`).
 ///
 /// ## Returns
@@ -219,7 +219,7 @@ local render_batch_with_style(diags: [DiagDoc], sources: SourceMap, style: Rende
 ///
 /// ## Params
 /// - [diag]: Structured [DiagDoc].
-/// - [sources]: Active [SourceMap].
+/// - [sources]: Active `SourceMap`.
 ///
 /// ## Returns
 /// Plain-text diagnostic string.
@@ -233,7 +233,7 @@ render_plain(diag: DiagDoc, sources: SourceMap) -> Utf8String = render_doc_with_
 ///
 /// ## Params
 /// - [diags]: Array of diagnostics.
-/// - [sources]: Active [SourceMap].
+/// - [sources]: Active `SourceMap`.
 ///
 /// ## Returns
 /// Plain-text diagnostic batch.
@@ -247,7 +247,7 @@ render_plain_batch(diags: [DiagDoc], sources: SourceMap) -> Utf8String = render_
 ///
 /// ## Params
 /// - [diag]: Structured [DiagDoc].
-/// - [sources]: Active [SourceMap].
+/// - [sources]: Active `SourceMap`.
 ///
 /// ## Returns
 /// ANSI-colored diagnostic string (stripping SGR sequences equals [render_plain] byte-for-byte).
@@ -261,7 +261,7 @@ render_ansi(diag: DiagDoc, sources: SourceMap) -> Utf8String = render_doc_with_p
 ///
 /// ## Params
 /// - [diags]: Array of diagnostics.
-/// - [sources]: Active [SourceMap].
+/// - [sources]: Active `SourceMap`.
 ///
 /// ## Returns
 /// ANSI-colored diagnostic batch.
@@ -275,7 +275,7 @@ render_ansi_batch(diags: [DiagDoc], sources: SourceMap) -> Utf8String = render_b
 ///
 /// ## Params
 /// - [diag]: Input [DiagDoc].
-/// - [target_id]: Target single-file [FileId].
+/// - [target_id]: Target single-file `FileId`.
 ///
 /// ## Returns
 /// Remapped [DiagDoc] with labels, derivation steps, and repair edits pointing at [target_id].
@@ -327,7 +327,7 @@ local remap_doc_file(diag: DiagDoc, target_id: FileId) -> DiagDoc {
 
 /// Backwards-compatible single-file plain renderer mirroring `crates/zed-diag/src/render_text.rs::render`.
 ///
-/// Builds a one-file [SourceMap] preserving raw byte offsets and remaps any non-synthetic file IDs across
+/// Builds a one-file `SourceMap` preserving raw byte offsets and remaps any non-synthetic file IDs across
 /// labels, derivations, and repair edits.
 ///
 /// ## Params

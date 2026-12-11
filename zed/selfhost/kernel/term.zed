@@ -141,7 +141,7 @@ type Term = #lit(ValId)
 ///
 /// ## Fields
 /// - [terms]: Allocated [Term] nodes indexed by `TermId.raw`.
-/// - [spans]: Parallel source [Span]s indexed by `TermId.raw`.
+/// - [spans]: Parallel source `Span`s indexed by `TermId.raw`.
 /// - [pats]: Allocated [PatNode]s indexed by `PatId.raw`.
 struct TermArena { terms: [Term], spans: [Span], pats: [PatNode] }
 
@@ -162,7 +162,7 @@ term_get(ta: TermArena, id: TermId) -> Term | #none = if id.raw >= 0 && id.raw <
   ta.terms[id.raw] else #outOfBounds -> #none
 } else { #none };
 
-/// Looks up the source [Span] associated with [id], or `#none` if out of bounds.
+/// Looks up the source `Span` associated with [id], or `#none` if out of bounds.
 term_span(ta: TermArena, id: TermId) -> Span | #none = if id.raw >= 0 && id.raw < ta.spans.len {
   ta.spans[id.raw] else #outOfBounds -> #none
 } else { #none };

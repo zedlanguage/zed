@@ -19,6 +19,8 @@ import kernel.eval_state.{
   session_alloc_val,
   session_consume_fuel,
   session_miss_atom_for,
+  session_pop_active_fix,
+  session_pop_cap_fid,
   session_pop_pure_ctx,
   session_push_pure_ctx,
   session_sort_keys,
@@ -118,17 +120,10 @@ attempt_definedness_key(
     );
     ev_res = call_eval_term_internal(s_pre, h, spec.step);
     (s_after, out_res) = match ev_res { #ok(sa, out) -> (sa, #ok(sa, out)), #err(e) -> (s_pre, #err(e)) };
-    af1 = if s_after.active_fixes.len > 0 {
-      s_after.active_fixes.slice(0, s_after.active_fixes.len - 1)
-    } else { s_after.active_fixes };
-    s_pop = session_pop_pure_ctx(s_after with { active_fixes = af1 });
-    ac1 = if s_pop.active_cap_fids.len > 0 {
-      s_pop.active_cap_fids.slice(0, s_pop.active_cap_fids.len - 1)
-    } else { s_pop.active_cap_fids };
+    s_pop = session_pop_cap_fid(session_pop_pure_ctx(session_pop_active_fix(s_after)));
     deps = if s_pop.fix_discovery.active then s_pop.fix_discovery.disc.deps else [];
     d1 = if s_pop.tx_journal_depth > 0 then s_pop.tx_journal_depth - 1 else 0;
     s_restored = s_pop with {
-      active_cap_fids = ac1,
       env = saved_env,
       fix_discovery = prev_disc,
       outer_pending_count = saved_opc,

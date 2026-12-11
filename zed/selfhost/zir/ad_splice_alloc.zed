@@ -115,7 +115,16 @@ local prealloc_region_nodes(
   if st.failed then #err(st.err) else #ok((st.d, st.mp))
 }
 
-/// Pre-allocates destination regions, parameters, nodes, and values for `live_regions`.
+/// Pre-allocates destination regions, parameters, nodes, and values for [live_regions].
+///
+/// ## Params
+/// - [src]: Source module.
+/// - [dst0]: Initial destination module.
+/// - [live_regions]: Sorted live source `RegionId`s to pre-allocate.
+/// - [maps0]: Handle remap tables updated with new region, node, and value IDs.
+///
+/// ## Returns
+/// `#ok((dst, maps))` or `#err(ZirError)` on out-of-bounds region or value handles.
 prealloc_entities(src: ZirModule, dst0: ZirModule, live_regions: [RegionId], maps0: SpliceMaps) -> #ok(
   (ZirModule, SpliceMaps),
 )
@@ -253,6 +262,15 @@ local populate_one_node(src: ZirModule, dn: ZirModule, snid: NodeId, mn: SpliceM
 };
 
 /// Populates destination regions, nodes, pools, and remapped kinds in `O(|subgraph|)`.
+///
+/// ## Params
+/// - [src]: Source module.
+/// - [dst0]: Pre-allocated destination module.
+/// - [live_regions]: Sorted live source `RegionId`s.
+/// - [maps0]: Pre-populated handle remap tables.
+///
+/// ## Returns
+/// `#ok((dst, maps))` or `#err(ZirError)` on unmapped operand or unsupported `DagSchedule`.
 populate_entities(src: ZirModule, dst0: ZirModule, live_regions: [RegionId], maps0: SpliceMaps) -> #ok(
   (ZirModule, SpliceMaps),
 )
@@ -276,7 +294,10 @@ populate_entities(src: ZirModule, dst0: ZirModule, live_regions: [RegionId], map
             nodes: map_id_vec(sreg.nodes, mp.nodes),
             results: map_id_vec(sreg.results, mp.values),
           );
-          d with { regions = set_region(d.regions, drid, nreg) }
+          // Detach `regions` before `set_region` so Perceus updates `d.regions` in place (`RC=1`).
+          rs0 = d.regions;
+          d0 = d with { regions = [] };
+          d0 with { regions = set_region(rs0, drid, nreg) }
         } else { d };
         nst = loop ni {
           initial .dn = d_reg;

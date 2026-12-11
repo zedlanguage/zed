@@ -212,7 +212,7 @@ validate_keypath_entry(kp: ValueKeyPath, value_count: int) -> #ok | #err(ZirErro
 /// - [interner]: String interner for field/atom UTF-8 text.
 ///
 /// ## Returns
-/// Updated [FramedHasher], or `#dynamic(vid)` when [step] is `#dynamicKey(vid)`.
+/// Updated `FramedHasher`, or `#dynamic(vid)` when [step] is `#dynamicKey(vid)`.
 hash_key_step(h: FramedHasher, step: KeyStep, interner: StringInterner) -> FramedHasher | #dynamic(ValueId) {
   match step {
     #constKey(val) -> h.write_variant(0, hh -> hash_const(hh, val, interner)),
@@ -238,7 +238,7 @@ hash_key_step(h: FramedHasher, step: KeyStep, interner: StringInterner) -> Frame
 /// - [transform]: Lineage transformation.
 ///
 /// ## Returns
-/// Updated [FramedHasher].
+/// Updated `FramedHasher`.
 hash_transform(h: FramedHasher, transform: LineageTransform) -> FramedHasher {
   match transform {
     #root -> h.write_tag(0),
@@ -287,7 +287,7 @@ local lookup_dep_digest(m: ZirModule, value_digests: int ->? Digest, owner: Valu
 /// - [interner]: String interner for resolving symbol text.
 ///
 /// ## Returns
-/// Updated [FramedHasher], or `#err(ZirError)` on missing/out-of-scope dependencies.
+/// Updated `FramedHasher`, or `#err(ZirError)` on missing/out-of-scope dependencies.
 hash_value_keypath(
   h: FramedHasher,
   m: ZirModule,

@@ -16,7 +16,13 @@ type OptZirLayout = #none | #some(ZirLayout);
 /// Structured matrix family tag for native linalg codegen dispatch.
 type ZirStructuredKind = #diagonal | #upperTriangular | #lowerTriangular | #symmetric;
 
-/// Returns the canonical discriminator tag (`1..=4`) for `k`.
+/// Returns the canonical discriminator tag (`1..=4`) for [k].
+///
+/// ## Params
+/// - [k]: Structured matrix family.
+///
+/// ## Returns
+/// Wire/hash discriminator in `1..=4`.
 zir_structured_kind_tag(k: ZirStructuredKind) -> int = match k {
   #diagonal -> 1,
   #upperTriangular -> 2,
@@ -38,6 +44,13 @@ type ZirLinalgOp = #matmulDense(OptInt, OptInt, OptInt, OptSwizzle)
   | #inv;
 
 /// Function-level tag binding a top-level `FuncId` to a native linalg kernel.
+///
+/// ## Fields
+/// - [func]: Target top-level `FuncId`.
+/// - [op]: Linear-algebra kernel operation and optional static dimensions/swizzle.
+/// - [layout]: Optional hierarchical `ZirLayout` facet.
+/// - [dim_mismatch_atom]: Interned symbol for `#dimensionMismatch`.
+/// - [singular_atom]: Interned symbol for `#singularMatrix`.
 struct ZirLinalgTag {
   func: FuncId,
   op: ZirLinalgOp,
@@ -46,10 +59,16 @@ struct ZirLinalgTag {
   singular_atom: SymId,
 }
 
-/// Automatic or symbolic differentiation transform kind recorded in `ZirAdSite`.
+/// Automatic or symbolic differentiation transform kind recorded in [ZirAdSite].
 type ZirAdKind = #jvp | #vjp | #grad | #hvp | #symDiff | #symSimplify | #symExpand;
 
-/// Returns the canonical discriminator tag (`1..=7`) for `k`.
+/// Returns the canonical discriminator tag (`1..=7`) for [k].
+///
+/// ## Params
+/// - [k]: Differentiation transform kind.
+///
+/// ## Returns
+/// Wire/hash discriminator in `1..=7`.
 zir_ad_kind_tag(k: ZirAdKind) -> int = match k {
   #jvp -> 1,
   #vjp -> 2,
@@ -61,6 +80,17 @@ zir_ad_kind_tag(k: ZirAdKind) -> int = match k {
 };
 
 /// Function-level metadata entry describing a synthesized or pending AD/symbolic site.
+///
+/// ## Fields
+/// - [func]: Wrapper `FuncId` carrying the AD entry point.
+/// - [primal_func]: Differentiated primal `FuncId` (kept live by tree-shaking while unlowered).
+/// - [kind]: Differentiation or symbolic transform kind.
+/// - [axis]: Differentiation axis index.
+/// - [use_reals]: `true` when real-number semantics are active.
+/// - [kinks_zero]: `true` when subgradient kinks evaluate to zero instead of `#notDifferentiable`.
+/// - [checkpoints]: Optional Revolve checkpoint slot budget.
+/// - [steps]: Optional static step-count hint for binomial checkpointing.
+/// - [lowered]: `true` once the AD pass has replaced the wrapper body.
 struct ZirAdSite {
   func: FuncId,
   primal_func: FuncId,

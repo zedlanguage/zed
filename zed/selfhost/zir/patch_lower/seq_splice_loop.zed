@@ -61,7 +61,7 @@ local seq_loop_edit_sentinel() -> PatchEditSpec = PatchEditSpec(
 /// - [del_fact]: deleted-ranks map [EdgeFact].
 /// - [pair_fact]: `(origin_key, elem_val)` tuple [EdgeFact].
 /// - [gap_map_fact]: gap-inserts map [EdgeFact].
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Pair `(next_appender, assembled_seq_val)`.
@@ -128,7 +128,7 @@ assemble_seq_splice_theta_impl(
 /// - [del_fact]: deleted-ranks map [EdgeFact].
 /// - [pair_fact]: entry pair [EdgeFact].
 /// - [gap_map_fact]: gap-inserts map [EdgeFact].
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Pair `(next_appender, theta_body_region_id)`.
@@ -177,7 +177,7 @@ local emit_seq_splice_theta_body(
 /// - [idx]: current rank `ValueId`.
 /// - [coll_fact]: sequence array [EdgeFact].
 /// - [gap_map_fact]: gap-inserts map [EdgeFact].
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Pair `(next_appender, next_acc)`.
@@ -225,7 +225,7 @@ local emit_concat_gap_inserts(
 /// - [idx]: current rank `ValueId`.
 /// - [coll_fact]: sequence array [EdgeFact].
 /// - [pair_fact]: entry pair [EdgeFact].
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Pair `(next_appender, next_acc)`.
@@ -268,7 +268,7 @@ emit_keep_unless_deleted(
 /// - [end]: exclusive `#end` group end index.
 /// - [coll_fact]: sequence array [EdgeFact].
 /// - [pair_fact]: entry pair [EdgeFact].
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Pair `(next_appender, updated_tail_inserts)`.

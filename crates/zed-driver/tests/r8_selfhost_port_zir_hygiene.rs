@@ -12,7 +12,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use helpers::{TestRes, check_file_hygiene, typecheck_modules, zed_files, zir_dir};
-use zed_driver::SyntaxMode;
+use zed_driver::{
+    DocSiteConfig, SyntaxMode, extract_doc_workspace, format_doc_issue, verify_doc_workspace,
+};
 use zed_intern::Interner;
 use zed_span::FileId;
 use zed_syntax::{
@@ -110,6 +112,40 @@ fn every_zed_zir_rust_file_is_mirrored_by_a_zed_module() -> TestRes {
     assert!(
         stale.is_empty(),
         "`Mirrors:` lines naming missing Rust files: {stale:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn every_zir_module_passes_strict_zeddoc_verification() -> TestRes {
+    let cfg = DocSiteConfig {
+        syntax_mode: SyntaxMode::DotAssign,
+        document_private: true,
+        strict_links: true,
+    };
+    let ws = extract_doc_workspace(&zir_dir(), cfg)?;
+    assert_eq!(
+        ws.modules.len(),
+        551,
+        "expected all 551 zed/selfhost/zir modules"
+    );
+    let report = verify_doc_workspace(&ws, SyntaxMode::DotAssign)?;
+    assert!(
+        report.errors.is_empty(),
+        "ZedDoc strict-links verification failed ({} errors):\n{}",
+        report.errors.len(),
+        report
+            .errors
+            .iter()
+            .take(20)
+            .map(format_doc_issue)
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    assert!(
+        report.links_checked > 25_000,
+        "unexpectedly few checked doc links: {}",
+        report.links_checked
     );
     Ok(())
 }

@@ -3,7 +3,7 @@
 //!
 //! Mirrors: crates/zed-zir/src/rc_outcomes_atoms.rs
 //!
-//! Symbol sets are arrays of [SymId] kept sorted by `raw` and deduplicated, matching the iteration order of
+//! Symbol sets are arrays of `SymId` kept sorted by `raw` and deduplicated, matching the iteration order of
 //! Rust `BTreeSet<SymId>`. The region atom-set solver of the Rust file lives in `rc_outcomes_sets`.
 
 import ds.bitset.{BitSet, bitset_insert, bitset_remove, bitset_with_capacity};

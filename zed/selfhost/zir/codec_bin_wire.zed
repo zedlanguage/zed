@@ -248,7 +248,7 @@ write_opt_int(out: [int], val: OptInt) -> [int] {
   match val { #none -> out.push(0), #some(v) -> write_int(out.push(1), v) }
 }
 
-/// Appends a source [Span] (`0` for synthetic, `1` + `file/start/end` LE `u32`s).
+/// Appends a source `Span` (`0` for synthetic, `1` + `file/start/end` LE `u32`s).
 ///
 /// ## Params
 /// - [out]: Byte accumulator.

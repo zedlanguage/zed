@@ -4,8 +4,8 @@
 //!
 //! Holds `record_else_unhandled_guards`, `record_prim_propagation`, `record_direct_apply_propagation`,
 //! `slot_locally_restituted`, `region_param`, and `push_else_children`, split from `rc_outcomes_map`. Each
-//! Rust `&mut` map or stack is threaded through and returned. Rust `BTreeSet<SymId>` tag sets are [SymId]
-//! arrays sorted by `raw`; a [SymId] map key element is stored as its `raw` int.
+//! Rust `&mut` map or stack is threaded through and returned. Rust `BTreeSet<SymId>` tag sets are `SymId`
+//! arrays sorted by `raw`; a `SymId` map key element is stored as its `raw` int.
 
 import intern.interner.{SymId, sym_id};
 
@@ -188,7 +188,7 @@ local slot_locally_restituted(restituted_calls: [RestitutedCallEntry], nid: Node
     initial .lo = 0;
     initial .hi = restituted_calls.len;
     while lo < hi;
-    mid = (lo + hi) / 2;
+    mid = (lo + hi) div 2;
     node = (restituted_calls[mid]
       else #outOfBounds -> RestitutedCallEntry(node: -1, site: empty_site())).node;
     if node < nid {

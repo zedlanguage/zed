@@ -89,7 +89,7 @@ local extract_record_key_from_fact(
 /// - [orig_nid]: source `NodeId`.
 /// - [orig_inputs]: alternating `(key, value)` operand `ValueId`s.
 /// - [orig_out_fact]: source output [EdgeFact].
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// [DualRes].
@@ -179,7 +179,7 @@ local find_rec_field_ty(fields: [ZirRecordField], sym: SymId, fallback: ZirType)
 /// - [sym]: field `SymId`.
 /// - [orig_inputs]: single-element record operand list.
 /// - [orig_out_fact]: source output [EdgeFact].
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Emitted [DualOut].
@@ -243,7 +243,7 @@ local update_rec_field_ty(fields: [ZirRecordField], sym: SymId, new_ty: ZirType)
 /// - [sym]: updated field `SymId`.
 /// - [orig_inputs]: `[rec, val]` operand `ValueId`s.
 /// - [orig_out_fact]: source output [EdgeFact].
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Emitted [DualOut].

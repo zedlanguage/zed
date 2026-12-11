@@ -100,7 +100,7 @@ key_step_write_diag(out: Utf8String, step: KeyStep, interner: StringInterner) ->
 /// - [interner]: StringInterner for atom text hashing.
 ///
 /// ## Returns
-/// Updated [FramedHasher].
+/// Updated `FramedHasher`.
 key_hash_const(h: FramedHasher, val: ConstVal, interner: StringInterner) -> FramedHasher {
   match val {
     #unit -> h.write_tag(0),
@@ -126,7 +126,7 @@ key_hash_const(h: FramedHasher, val: ConstVal, interner: StringInterner) -> Fram
 /// - [interner]: String interner.
 ///
 /// ## Returns
-/// Updated [FramedHasher], or `#dynamic` for dynamic SSA key steps.
+/// Updated `FramedHasher`, or `#dynamic` for dynamic SSA key steps.
 key_hash_static_step(h: FramedHasher, step: KeyStep, interner: StringInterner) -> FramedHasher | #dynamic {
   match step {
     #constKey(val) -> key_hash_const(h.write_tag(0), val, interner),
@@ -383,7 +383,7 @@ keypath_has_dynamic_steps(kp: KeyPath) -> bool {
 /// - [interner]: String interner for field/atom text hashing.
 ///
 /// ## Returns
-/// 32-byte [Digest], or `#none` when dynamic steps are present.
+/// 32-byte `Digest`, or `#none` when dynamic steps are present.
 keypath_static_digest(kp: KeyPath, interner: StringInterner) -> Digest | #none {
   h0 = hasher_new(#zir).write_tag(tag_static_keypath()).write_u64(kp.steps.len);
   res = loop i {
@@ -429,7 +429,7 @@ keypath_show(kp: KeyPath, interner: StringInterner) -> Utf8String {
 /// - [interner]: String interner.
 ///
 /// ## Returns
-/// Combined [Digest], or `#none` if dynamic steps exist.
+/// Combined `Digest`, or `#none` if dynamic steps exist.
 fact_addr_digest(fa: FactAddr, interner: StringInterner) -> Digest | #none {
   match keypath_static_digest(fa.dynamic_keypath, interner) {
     #none -> #none,

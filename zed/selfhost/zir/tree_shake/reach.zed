@@ -15,14 +15,38 @@ import zir.tree_shake.reach_callees.{build_extra_callees, build_region_patch_cal
 
 import zir.tree_shake.types.{Reachability, TreeShakeRoots};
 
-import ds.id.{fill_bools};
+import ds.id.{fill_bools, set_bool};
 
-/// Worklist state threaded through iterative reachability marking.
+/// Flat worklist state threaded through iterative reachability marking (avoids nested struct RC barriers).
 ///
 /// ## Fields
-/// - [reach]: per-entity liveness vectors and counts.
+/// - [funcs]: per-function liveness bitmap.
+/// - [regions]: per-region liveness bitmap.
+/// - [nodes]: per-node liveness bitmap.
+/// - [live_funcs]: live function count.
+/// - [live_regions]: live region count.
+/// - [live_nodes]: live node count.
 /// - [func_queue]: pending reachable `FuncId` stack.
-struct ReachWork { reach: Reachability, func_queue: [FuncId] }
+struct ReachWork {
+  funcs: [bool],
+  regions: [bool],
+  nodes: [bool],
+  live_funcs: int,
+  live_regions: int,
+  live_nodes: int,
+  func_queue: [FuncId],
+}
+
+/// Empty [ReachWork] returned on fail-closed error exits so live work state stays uniquely owned (`RC=1`).
+local empty_reach_work() -> ReachWork = ReachWork(
+  funcs: [],
+  regions: [],
+  nodes: [],
+  live_funcs: 0,
+  live_regions: 0,
+  live_nodes: 0,
+  func_queue: [],
+);
 
 /// Marks [fid] reachable and pushes it onto `work.func_queue` if not already seen.
 ///
@@ -37,15 +61,19 @@ struct ReachWork { reach: Reachability, func_queue: [FuncId] }
 /// ## Fails
 /// - `#funcOutOfBounds(fid, func_count)` when [fid] has no liveness slot.
 local enqueue_func(fid: FuncId, func_count: int, work: ReachWork) -> #ok(ReachWork)
-  | #err(ZirError) = match work.reach.funcs[fid] {
+  | #err(ZirError) = match work.funcs[fid] {
   #outOfBounds -> #err(#funcOutOfBounds(fid, func_count)),
   seen -> if seen { #ok(work) } else {
-    r = work.reach;
-    funcs = r.funcs.set(fid, true) else #outOfBounds -> r.funcs;
+    { funcs, regions, nodes, live_funcs, live_regions, live_nodes, func_queue } = work;
     #ok(
       ReachWork(
-        reach: r with { funcs = funcs, live_funcs = r.live_funcs + 1 },
-        func_queue: work.func_queue.push(fid),
+        funcs: set_bool(funcs, fid, true),
+        regions:,
+        nodes:,
+        live_funcs: live_funcs + 1,
+        live_regions:,
+        live_nodes:,
+        func_queue: func_queue.push(fid),
       ),
     )
   },
@@ -70,6 +98,7 @@ local enqueue_func_slice(fids: [FuncId], func_count: int, work: ReachWork) -> #o
     fid = fids[i] else #outOfBounds -> func_count;
     match enqueue_func(fid, func_count, w) {
       #err(e) -> {
+        w' = empty_reach_work();
         failed' = true;
         err' = e;
       },
@@ -223,14 +252,24 @@ local walk_region_nodes(m: ZirModule, nodes: [int], work: ReachWork, rstack: [Re
     nid = nodes[i] else #outOfBounds -> m.nodes.len;
     match m.nodes[nid] {
       #outOfBounds -> {
+        w' = empty_reach_work();
+        stk' = [];
         failed' = true;
         err' = #nodeOutOfBounds(nid, m.nodes.len);
       },
       node -> {
-        r = w.reach;
-        marked = if r.nodes[nid] else #outOfBounds -> true { w } else {
-          ns = r.nodes.set(nid, true) else #outOfBounds -> r.nodes;
-          ReachWork(reach: r with { nodes = ns, live_nodes = r.live_nodes + 1 }, func_queue: w.func_queue)
+        marked = if w.nodes[nid] else #outOfBounds -> true { w } else {
+          // Destructure `w` before `set_bool` so `r_nodes` stays uniquely owned (`RC=1`).
+          { funcs, regions, nodes: r_nodes, live_funcs, live_regions, live_nodes, func_queue } = w;
+          ReachWork(
+            funcs:,
+            regions:,
+            nodes: set_bool(r_nodes, nid, true),
+            live_funcs:,
+            live_regions:,
+            live_nodes: live_nodes + 1,
+            func_queue:,
+          )
         };
         call_res = match node.kind {
           #apply(#direct(callee)) -> enqueue_func(callee, m.funcs.len, marked),
@@ -250,11 +289,15 @@ local walk_region_nodes(m: ZirModule, nodes: [int], work: ReachWork, rstack: [Re
         };
         match call_res {
           #err(e) -> {
+            w' = empty_reach_work();
+            stk' = [];
             failed' = true;
             err' = e;
           },
           #ok(w2) -> match push_child_regions(m, node.kind, stk) {
             #err(e) -> {
+              w' = empty_reach_work();
+              stk' = [];
               failed' = true;
               err' = e;
             },
@@ -295,29 +338,41 @@ local walk_region_worklist(
     initial .failed = false;
     initial .err: ZirError = #emptyGraph;
     while rstack.len > 0 && !failed;
-    (rest, rid) = rstack.pop() else #empty -> (rstack, m.regions.len);
+    empty_rs: [RegionId] = [];
+    (rest, rid) = rstack.pop() else #empty -> (empty_rs, m.regions.len);
     match m.regions[rid] {
       #outOfBounds -> {
+        cur_w' = empty_reach_work();
+        rstack' = empty_rs;
         failed' = true;
         err' = #regionOutOfBounds(rid, m.regions.len);
       },
-      reg -> if cur_w.reach.regions[rid] else #outOfBounds -> true {
+      reg -> if cur_w.regions[rid] else #outOfBounds -> true {
         rstack' = rest;
       } else {
-        r = cur_w.reach;
-        regions = r.regions.set(rid, true) else #outOfBounds -> r.regions;
+        // Destructure `cur_w` before `set_bool` so `regions` stays `RC=1`.
+        { funcs, regions, nodes, live_funcs, live_regions, live_nodes, func_queue } = cur_w;
         w1 = ReachWork(
-          reach: r with { regions = regions, live_regions = r.live_regions + 1 },
-          func_queue: cur_w.func_queue,
+          funcs:,
+          regions: set_bool(regions, rid, true),
+          nodes:,
+          live_funcs:,
+          live_regions: live_regions + 1,
+          live_nodes:,
+          func_queue:,
         );
         callees: [FuncId] = patch_callees[rid] else #outOfBounds -> [];
         match enqueue_func_slice(callees, m.funcs.len, w1) {
           #err(e) -> {
+            cur_w' = empty_reach_work();
+            rstack' = empty_rs;
             failed' = true;
             err' = e;
           },
           #ok(w2) -> match walk_region_nodes(m, reg.nodes, w2, rest) {
             #err(e) -> {
+              cur_w' = empty_reach_work();
+              rstack' = empty_rs;
               failed' = true;
               err' = e;
             },
@@ -348,15 +403,16 @@ compute_reachability(m: ZirModule, roots: TreeShakeRoots) -> #ok(Reachability)
   | #err(ZirError) = match check_table_invariants(m) {
   #err(e) -> #err(e),
   #ok -> {
-    init_r = Reachability(
+    init_w = ReachWork(
       funcs: fill_bools(m.funcs.len, false),
       regions: fill_bools(m.regions.len, false),
       nodes: fill_bools(m.nodes.len, false),
       live_funcs: 0,
       live_regions: 0,
       live_nodes: 0,
+      func_queue: [],
     );
-    match seed_root_funcs(m, roots, ReachWork(reach: init_r, func_queue: [])) {
+    match seed_root_funcs(m, roots, init_w) {
       #err(e) -> #err(e),
       #ok(seeded) -> match build_region_patch_callees(m) {
         #err(e) -> #err(e),
@@ -393,10 +449,13 @@ local drain_func_queue(
     initial .failed = false;
     initial .err: ZirError = #emptyGraph;
     while w.func_queue.len > 0 && !failed;
-    (rest, fid) = w.func_queue.pop() else #empty -> (w.func_queue, m.funcs.len);
-    w0 = ReachWork(reach: w.reach, func_queue: rest);
+    empty_fq: [FuncId] = [];
+    { funcs, regions, nodes, live_funcs, live_regions, live_nodes, func_queue: w_fq } = w;
+    (rest, fid) = w_fq.pop() else #empty -> (empty_fq, m.funcs.len);
+    w0 = ReachWork(funcs:, regions:, nodes:, live_funcs:, live_regions:, live_nodes:, func_queue: rest);
     match m.funcs[fid] {
       #outOfBounds -> {
+        w' = empty_reach_work();
         failed' = true;
         err' = #funcOutOfBounds(fid, m.funcs.len);
       },
@@ -404,11 +463,13 @@ local drain_func_queue(
         variants: [FuncId] = tier_callees[fid] else #outOfBounds -> [];
         match enqueue_func_slice(variants, m.funcs.len, w0) {
           #err(e) -> {
+            w' = empty_reach_work();
             failed' = true;
             err' = e;
           },
           #ok(w1) -> match walk_region_worklist(m, patch_callees, w1, [fdef.body]) {
             #err(e) -> {
+              w' = empty_reach_work();
               failed' = true;
               err' = e;
             },
@@ -420,5 +481,8 @@ local drain_func_queue(
       },
     };
   };
-  if st.failed then #err(st.err) else #ok(st.w.reach)
+  if st.failed { #err(st.err) } else {
+    { funcs, regions, nodes, live_funcs, live_regions, live_nodes, func_queue: _ } = st.w;
+    #ok(Reachability(funcs:, regions:, nodes:, live_funcs:, live_regions:, live_nodes:))
+  }
 }

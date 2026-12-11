@@ -36,7 +36,7 @@ import span.types.{Span};
 /// - [out_facts]: 2-element output edge facts.
 /// - [t_hint]: static trip-count hint.
 /// - [cty]: immutable [CkptTypes].
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Pair `(updated_state, branch_rid)`.
@@ -76,7 +76,7 @@ build_hint_step_branch(
 /// - [g_specs]: 4-element parameter specs.
 /// - [t_hint]: static trip-count hint.
 /// - [cty]: immutable [CkptTypes].
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Pair `(updated_state, br_yes_rid)`.
@@ -121,7 +121,7 @@ local build_hint_save_push_branch(
 /// - [st]: active [VjpState].
 /// - [g_specs]: 4-element parameter specs.
 /// - [cty]: immutable [CkptTypes].
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Pair `(updated_state, branch_rid)`.

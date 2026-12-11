@@ -21,7 +21,7 @@ import zir.share_graph_walk.{
 
 import ds.id.{fill_bools, fill_ints, set_bool, set_int};
 
-import zir.arr.{get_bool, get_int};
+import zir.arr.{get_bool, get_int, set_opt_int};
 
 import zir.ir_ids.{RegionId, ValueId};
 
@@ -53,6 +53,20 @@ local none_owners(n: int) -> [OptParOwner] = loop i {
   out
 };
 
+/// Linearly updates index [idx] in [xs] to [val] without `RC=2` copying.
+///
+/// ## Params
+/// - [xs]: Boundary-owner table consumed linearly.
+/// - [idx]: Zero-based region index.
+/// - [val]: Replacement optional owner pair.
+///
+/// ## Returns
+/// Updated `[OptParOwner]`.
+local set_opt_owner(xs: [OptParOwner], idx: int, val: OptParOwner) -> [OptParOwner] {
+  empty_o: [OptParOwner] = [];
+  if idx >= 0 && idx < xs.len then (xs.set(idx, val) else #outOfBounds -> empty_o) else xs
+}
+
 /// Seeds the walk with every region that has no parent, in index order.
 ///
 /// ## Params
@@ -74,11 +88,11 @@ local seed_walk(forest: RegionForest, r_count: int) -> (
   while r < r_count;
   if !get_bool(forest.has_parent, r, true) {
     if get_bool(forest.is_par_boundary, r, false) {
-      nearest' = nearest.set(r, #some(r)) else #outOfBounds -> nearest;
+      nearest' = set_opt_int(nearest, r, #some(r));
       par' = set_bool(par, r, true);
     };
     owner: OptFuncId = forest.region_owner_func[r] else #outOfBounds -> #none;
-    func' = func.set(r, owner) else #outOfBounds -> func;
+    func' = set_opt_int(func, r, owner);
     stack' = stack.push(r);
   };
   (stack, nearest, par, func)
@@ -163,25 +177,25 @@ walk_region_forest(m: ZirModule, forest: RegionForest) -> WalkResult {
         is_b = get_bool(forest.is_par_boundary, c, false) || e.is_par_edge;
         boundary: OptRegionId = if is_b then #some(c) else near_p;
         if is_b {
-          parent_pb' = parent_pb.set(c, near_p) else #outOfBounds -> parent_pb;
+          parent_pb' = set_opt_int(parent_pb, c, near_p);
           owner' = match e.par_bool_owner {
-            #some(pb) -> owner.set(c, #some(p, pb)) else #outOfBounds -> owner,
+            #some(pb) -> set_opt_owner(owner, c, #some(p, pb)),
             #none -> owner,
           };
         };
-        nearest' = nearest.set(c, boundary) else #outOfBounds -> nearest;
+        nearest' = set_opt_int(nearest, c, boundary);
         on_b = match boundary { #some(_) -> true, #none -> false };
         reg_par' = set_bool(reg_par, c, get_bool(reg_par, p, false) || on_b);
         p_lam: OptLambdaIdx = reg_lam[p] else #outOfBounds -> #none;
         (c_lam, c_depth, rec) = edge_lambda(m, e, p_lam, get_int(lam_depth, p, 0), lambdas.len);
-        reg_lam' = reg_lam.set(c, c_lam) else #outOfBounds -> reg_lam;
+        reg_lam' = set_opt_int(reg_lam, c, c_lam);
         lam_depth' = set_int(lam_depth, c, c_depth);
         lambdas' = match rec { #some(info) -> lambdas.push(info), #none -> lambdas };
         p_else: OptNodeId = enc_else[p] else #outOfBounds -> #none;
         c_else: OptNodeId = match e.else_owner { #some(en) -> #some(en), #none -> p_else };
-        enc_else' = enc_else.set(c, c_else) else #outOfBounds -> enc_else;
+        enc_else' = set_opt_int(enc_else, c, c_else);
         p_func: OptFuncId = reg_func[p] else #outOfBounds -> #none;
-        reg_func' = reg_func.set(c, p_func) else #outOfBounds -> reg_func;
+        reg_func' = set_opt_int(reg_func, c, p_func);
         stack' = stack.push(c);
       };
     };

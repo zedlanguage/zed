@@ -59,7 +59,7 @@ struct CkptRevTypes {
 /// - [ctx]: [CkptRevTypes] metadata.
 /// - [s_val]: packed step-input primal state `ValueId`.
 /// - [bar_val]: packed output cotangent `ValueId`.
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Pair `(updated_state, next_bar_val)`.
@@ -88,7 +88,7 @@ apply_step_vjp(st: VjpState, reg: int, ctx: CkptRevTypes, s_val: int, bar_val: i
 /// - [br]: advance `GammaBranch` `RegionId`.
 /// - [ctx]: [CkptRevTypes].
 /// - [ap]: `[cur_t, bar, ckpts, ck_t, ck_s, len]` branch parameters.
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Pair `(updated_state, [next_cur_t, next_bar, next_ckpts])`.
@@ -136,7 +136,7 @@ emit_ckpt_advance_branch(st: VjpState, br: int, ctx: CkptRevTypes, ap: [int], sp
 /// - [gap]: `cur_t - ck_t`.
 /// - [cap]: `max_slots` constant.
 /// - [len]: current `ckpts.len`.
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Pair `(updated_state, target_t_val)`.
@@ -190,7 +190,7 @@ local emit_lazy_split_target(
 /// - [gap]: `cur_t - ck_t`.
 /// - [cap]: `max_slots` constant.
 /// - [len]: current `ckpts.len`.
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Pair `(updated_state, mid_t_val)`.
@@ -235,7 +235,7 @@ local emit_binomial_split_target(
 /// - [ck_t]: starting step index.
 /// - [ck_s]: starting packed state.
 /// - [target_t]: target step index (`> ck_t`).
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Pair `(updated_state, s_at_target_t)`.
@@ -295,7 +295,7 @@ local emit_primal_advance_theta(
 /// - [ckpts]: checkpoint stack.
 /// - [target_t]: reached step index (`mid_t` or `cur_t`).
 /// - [s_target]: primal state at `target_t`.
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Pair `(updated_state, [next_cur_t, next_bar, next_ckpts])`.

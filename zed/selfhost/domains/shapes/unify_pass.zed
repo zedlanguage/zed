@@ -226,7 +226,8 @@ handle_collapsed_eq(bounds: [Interval], eq: AffineSize) -> #ok(bounds: [Interval
 } else if eq.terms.len() == 1 {
   t = eq.terms[0] else #outOfBounds -> AffineTerm(var: SizeVarId(raw: 0), coeff: 1);
   rhs = -eq.constant;
-  if t.coeff == 0 { #ok(bounds:, handled: true) } else if (rem_euclid(rhs, t.coeff) else _ -> 0) != 0 {
+  if t.coeff == 0 { #ok(bounds:, handled: true) } else if (rem_euclid(rhs, t.coeff) else #divByZero -> 0)
+    != 0 {
     #err(
       err: #unsatConstraints(
         witness: witness_constant(
@@ -242,7 +243,7 @@ handle_collapsed_eq(bounds: [Interval], eq: AffineSize) -> #ok(bounds: [Interval
       ),
     )
   } else {
-    val = floor_div(rhs, t.coeff) else _ -> 0;
+    val = floor_div(rhs, t.coeff) else #divByZero -> 0;
     if val < 0 {
       vs = size_var_display(t.var);
       vals = int_to_dec(val);

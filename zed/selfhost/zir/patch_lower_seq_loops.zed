@@ -43,7 +43,7 @@ import span.types.{Span};
 /// - [coll_fact]: sequence array [EdgeFact].
 /// - [pair_fact]: entry tuple [EdgeFact].
 /// - [idx_fact]: origin-to-rank index map [EdgeFact].
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Pair `(next_appender, origin_index_map_val)`.
@@ -97,7 +97,7 @@ build_origin_index_theta(
 /// - [coll_fact]: sequence array [EdgeFact].
 /// - [pair_fact]: entry tuple [EdgeFact].
 /// - [idx_fact]: origin-to-rank index map [EdgeFact].
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Pair `(next_appender, theta_body_region_id)`.
@@ -142,7 +142,7 @@ local emit_origin_index_theta_body(
 /// - [coll_fact]: sequence array [EdgeFact].
 /// - [del_fact]: deleted-ranks map [EdgeFact].
 /// - [pair_fact]: entry tuple [EdgeFact].
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Pair `(next_appender, compacted_entries_val)`.
@@ -226,7 +226,7 @@ compact_deleted_seq_theta(
 /// - [del_fact]: deleted-ranks map [EdgeFact].
 /// - [pair_fact]: entry tuple [EdgeFact].
 /// - [gap_map_fact]: gap-inserts map [EdgeFact].
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Pair `(next_appender, assembled_seq_val)`.
@@ -268,7 +268,7 @@ assemble_seq_splice_theta(
 /// - [end]: exclusive `#end` group end index.
 /// - [coll_fact]: sequence array [EdgeFact].
 /// - [pair_fact]: entry tuple [EdgeFact].
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Pair `(next_appender, updated_tail_inserts)`.

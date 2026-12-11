@@ -15,6 +15,14 @@ import zir.ir_ids.{FuncId, RegionId};
 import zir.ir_ops.{ElseArm, IdSpan, NodeKind, OptRegionId, id_span_new};
 
 /// Old-to-new handle remapping tables threaded across one subgraph extraction or splice.
+///
+/// ## Fields
+/// - [funcs]: Source `FuncId` -> destination `FuncId` map (including external redirects).
+/// - [regions]: Source `RegionId` -> destination `RegionId` map.
+/// - [nodes]: Source `NodeId` -> destination `NodeId` map.
+/// - [values]: Source `ValueId` -> destination `ValueId` map.
+/// - [consts]: Source `ConstId` -> destination `ConstId` dedup map.
+/// - [dst_vids]: Freshly allocated destination `ValueId`s whose region aliases need remapping.
 struct SpliceMaps {
   funcs: Map(int, int),
   regions: Map(int, int),
@@ -134,7 +142,16 @@ local map_else_handle(
   )
 }
 
-/// Remaps one source `NodeKind` into destination handle space.
+/// Remaps one source [NodeKind] into destination handle space.
+///
+/// ## Params
+/// - [src]: Source module.
+/// - [kind]: Source node operation kind.
+/// - [maps]: Active handle remap tables.
+/// - [dst]: Destination module accumulating constants and pool slices.
+///
+/// ## Returns
+/// `#ok((new_kind, maps, dst))` or `#err(ZirError)`.
 map_spliced_kind(src: ZirModule, kind: NodeKind, maps: SpliceMaps, dst: ZirModule) -> #ok(
   (NodeKind, SpliceMaps, ZirModule),
 )
@@ -313,7 +330,15 @@ local drain_src_regions(
   if st.failed then #err(st.err) else #ok((st.sf, st.sr, st.lr, st.fq))
 }
 
-/// Collects sorted live `(funcs, regions)` reachable from `seeds` in `src`.
+/// Collects sorted live `(funcs, regions)` reachable from [seeds] in [src].
+///
+/// ## Params
+/// - [src]: Source module.
+/// - [seeds]: Root `FuncId`s to traverse iteratively.
+/// - [extern_map]: Pre-redirected external callees skipped during traversal.
+///
+/// ## Returns
+/// `#ok((sorted_live_funcs, sorted_live_regions))` or `#err(ZirError)`.
 collect_src_subgraph(src: ZirModule, seeds: [FuncId], extern_map: Map(int, int)) -> #ok(
   ([FuncId], [RegionId]),
 )

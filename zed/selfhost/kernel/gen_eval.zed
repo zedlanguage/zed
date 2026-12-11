@@ -19,7 +19,7 @@ import kernel.eval_hooks.{
 
 import kernel.eval_prov.{session_record_entry_prov};
 
-import kernel.eval_state.{EvalSession, session_alloc_val, session_consume_fuel};
+import kernel.eval_state.{EvalSession, session_alloc_val, session_consume_fuel, session_pop_cap_fid};
 
 import kernel.eval_types.{EvalBreak};
 
@@ -133,17 +133,9 @@ local eval_gen_expr(
   saved = s0.env;
   s1 = s0 with { env = gen_env, active_cap_fids = s0.active_cap_fids.push(opt_family_id_some(gen_id)) };
   match call_eval_term_internal(s1, h, expr) {
-    #err(e) -> {
-      ac = if s1.active_cap_fids.len > 0 { s1.active_cap_fids.slice(0, s1.active_cap_fids.len - 1) } else {
-        s1.active_cap_fids
-      };
-      #brk(s1 with { env = saved, active_cap_fids = ac }, #err(e))
-    },
+    #err(e) -> #brk(session_pop_cap_fid(s1) with { env = saved }, #err(e)),
     #ok(s2, out) -> {
-      ac = if s2.active_cap_fids.len > 0 { s2.active_cap_fids.slice(0, s2.active_cap_fids.len - 1) } else {
-        s2.active_cap_fids
-      };
-      s3 = s2 with { env = saved, active_cap_fids = ac };
+      s3 = session_pop_cap_fid(s2) with { env = saved };
       (s4, tripped) = session_tripped_fuel_atom(s3);
       if tripped.valid { #brk(s4, #genAtom(tripped.val)) } else {
         match out {

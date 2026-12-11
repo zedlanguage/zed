@@ -56,7 +56,7 @@ local tag_module() -> int {
 /// - [trie_root]: Root digest of the module function-digest trie.
 ///
 /// ## Returns
-/// Alpha-invariant module [Digest].
+/// Alpha-invariant module `Digest`.
 combine_module_digest_with_trie(entry_digest: #none | #some(Digest), trie_root: Digest) -> Digest {
   h0 = hasher_new(#zir).write_tag(tag_module());
   // The entry digest is written as a framed option, like Rust `write_option`.
@@ -124,7 +124,7 @@ local func_digest_entries(m: ZirModule, digests: int ->? Digest) -> [FuncDigestE
 /// - [entry_digest]: Digest of the entry function, if any.
 ///
 /// ## Returns
-/// Alpha-invariant module [Digest].
+/// Alpha-invariant module `Digest`.
 ///
 /// ## Fails
 /// - `#funcOutOfBounds` when a function has no digest.
@@ -146,7 +146,7 @@ local finish_module_digest(
   }
 }
 
-/// Computes both the alpha-invariant module [Digest] and every per-function digest in one `O(V + E)` pass.
+/// Computes both the alpha-invariant module `Digest` and every per-function digest in one `O(V + E)` pass.
 alpha_hash_module_with_funcs(m: ZirModule, interner: StringInterner) -> (Digest, int ->? Digest)
   | #err(ZirError) {
   match compute_all_func_digests_with_hasher(m, interner) {
@@ -174,7 +174,7 @@ alpha_hash_module_with_funcs(m: ZirModule, interner: StringInterner) -> (Digest,
 /// - [interner]: String interner.
 ///
 /// ## Returns
-/// Module [Digest].
+/// Module `Digest`.
 ///
 /// ## Fails
 /// - Any error from the function hash pass.
@@ -194,7 +194,7 @@ alpha_hash_module(m: ZirModule, interner: StringInterner) -> Digest | #err(ZirEr
 /// - [interner]: String interner.
 ///
 /// ## Returns
-/// Function [Digest].
+/// Function `Digest`.
 ///
 /// ## Fails
 /// - Any error from the function hash pass.
@@ -234,7 +234,7 @@ alpha_hash_funcs(m: ZirModule, interner: StringInterner) -> (int ->? Digest) | #
 /// - [interner]: String interner.
 ///
 /// ## Returns
-/// Region [Digest].
+/// Region `Digest`.
 ///
 /// ## Fails
 /// - `#regionOutOfBounds` when [region] is not a region of [m].
@@ -270,7 +270,7 @@ alpha_hash_region(m: ZirModule, region: RegionId, interner: StringInterner) -> D
 /// - [interner]: String interner for symbol text.
 ///
 /// ## Returns
-/// Certificate [Digest], independent of interning order.
+/// Certificate `Digest`, independent of interning order.
 alpha_hash_cert(cert: ZirInjectivityCert, interner: StringInterner) -> Digest {
   hash_cert_canonical(cert, interner)
 }

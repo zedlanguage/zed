@@ -11,6 +11,13 @@ import zir.ir_ids.{NodeId, RegionId, ValueId};
 import zir.rc_liveness.{ModuleLiveness, collect_child_regions, liveness_collect_child_uses_for_tracked};
 
 /// Per-region schedule and value-use index backing `O(log deg)` non-interference queries.
+///
+/// ## Fields
+/// - [pos_of]: Maps each scheduled `NodeId` to its `0`-based schedule index.
+/// - [child_owner_pos]: Maps each immediate child `RegionId` to its owning node's schedule index.
+/// - [val_slot]: Maps each directly used `ValueId` to its bucket slot in [direct_buckets].
+/// - [direct_buckets]: Ascending deduplicated schedule positions of direct uses per `ValueId`.
+/// - [child_uses]: Lazily cached sorted child-region use positions per `ValueId`.
 struct RegionUseIndex {
   pos_of: Map(int, int),
   child_owner_pos: Map(int, int),
@@ -33,7 +40,14 @@ local bucket_push_unique_pos(buckets: [[int]], slot: int, pos: int) -> [[int]] {
   }
 }
 
-/// Builds a `RegionUseIndex` for `node_order` in `m` in `O(V_reg + E_reg)` time.
+/// Builds a [RegionUseIndex] for [node_order] in [m] in `O(V_reg + E_reg)` time.
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [node_order]: Scheduled `NodeId` order of the region.
+///
+/// ## Returns
+/// Populated [RegionUseIndex] with empty lazy `child_uses` cache.
 region_use_index_build(m: ZirModule, node_order: [NodeId]) -> RegionUseIndex {
   empty_v: [ValueId] = [];
   empty_r: [RegionId] = [];
@@ -86,7 +100,14 @@ region_use_index_build(m: ZirModule, node_order: [NodeId]) -> RegionUseIndex {
   )
 }
 
-/// Returns the schedule position of `nid` in `idx`, or `#none`.
+/// Returns the schedule position of [nid] in [idx], or `#none`.
+///
+/// ## Params
+/// - [idx]: Region schedule index.
+/// - [nid]: Target `NodeId`.
+///
+/// ## Returns
+/// `#some(pos)` when [nid] appears in the schedule, else `#none`.
 region_use_index_pos_of(idx: RegionUseIndex, nid: NodeId) -> OptInt = match idx.pos_of.get(nid) {
   #notFound -> #none,
   p -> #some(p),
@@ -109,7 +130,21 @@ local has_pos_between(positions: [int], lo_excl: int, hi_excl: int) -> bool {
   first < positions.len && get_int(positions, first, hi_excl) < hi_excl
 }
 
-/// Checks whether `vid` is used strictly between `src_pos` and `gamma_pos`.
+/// Checks whether [vid] is used strictly between [src_pos] and [gamma_pos].
+///
+/// Direct operand uses are checked in `O(log deg)` via binary search; transitive child-region uses are
+/// computed lazily and cached on [idx].
+///
+/// ## Params
+/// - [idx]: Region use index (updated if lazy child-region cache is populated).
+/// - [rid]: Owning `RegionId`.
+/// - [liveness]: Precomputed module liveness summary.
+/// - [vid]: Value being checked for intervening uses.
+/// - [src_pos]: Schedule index of the producing call.
+/// - [gamma_pos]: Schedule index of the consuming `Gamma` tag guard.
+///
+/// ## Returns
+/// Pair `(updated_idx, used_strictly_between)`.
 region_use_index_used_strictly_between(
   idx: RegionUseIndex,
   rid: RegionId,

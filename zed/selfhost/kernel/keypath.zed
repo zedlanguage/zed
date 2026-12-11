@@ -229,7 +229,7 @@ keypath_repack(kp: KeyPath, perm: [int]) -> KeyPath | #none {
       if src < 0 || src >= n || (seen[src] else #outOfBounds -> true) {
         ok' = false;
       } else {
-        seen' = seen.set(src, true) else #outOfBounds -> seen;
+        seen' = seen.set(src, true) else #outOfBounds -> [];
         steps' = steps.push(kp.steps[src] else #outOfBounds -> #rank(0));
       };
     };
@@ -335,7 +335,7 @@ keypath_show(va: ValArena, kp: KeyPath, interner: StringInterner) -> Utf8String 
   "[" ++ inner ++ "]"
 }
 
-/// Content-addressed fact identity pairing a static node [Digest] with a dynamic [KeyPath].
+/// Content-addressed fact identity pairing a static node `Digest` with a dynamic [KeyPath].
 ///
 /// Mirrors `keypath.rs::FactAddr`.
 struct FactAddr { static_node_addr: Digest, dynamic_keypath: KeyPath }
@@ -429,7 +429,7 @@ origin_keypath(origin: Origin) -> KeyPath = origin.fact_addr.dynamic_keypath;
 /// Returns the [FactAddr] of [origin].
 origin_fact_addr(origin: Origin) -> FactAddr = origin.fact_addr;
 
-/// Returns the source [Span] of [origin].
+/// Returns the source `Span` of [origin].
 origin_span(origin: Origin) -> Span = origin.span;
 
 /// Returns the immediate upstream source [KeyPath], if any.

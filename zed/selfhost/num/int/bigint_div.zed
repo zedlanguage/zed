@@ -57,7 +57,7 @@ limbs_div_rem_small(a: [int], d: int) -> LimbSmallDiv {
       while i < a.len;
       idx = a.len - 1 - i;
       cur = shl(rem, LIMB_BITS) + limb_at(a, idx);
-      qv = cur div d else _ -> 0;
+      qv = cur div d else #divByZero -> 0;
       rev_q' = rev_q.push(qv);
       rem' = cur - qv * d;
     };
@@ -89,7 +89,7 @@ local knuth_step(rem: [int], d: [int], j: int) -> { q_digit: int, rem: [int] } {
   v1 = limb_at(d, n - 1);
   v0 = limb_at(d, n - 2);
   num2 = shl(u2, LIMB_BITS) + u1;
-  raw_q = if u2 >= v1 then LIMB_MASK else num2 div v1 else _ -> LIMB_MASK;
+  raw_q = if u2 >= v1 then LIMB_MASK else num2 div v1 else #divByZero -> LIMB_MASK;
   raw_r = num2 - raw_q * v1;
   // Refine `q_hat` using Knuth's two-digit test `q_hat * v0 > r_hat * B + u0` (at most 2 steps).
   est = loop {
@@ -109,31 +109,31 @@ local knuth_step(rem: [int], d: [int], j: int) -> { q_digit: int, rem: [int] } {
     p_hi = shr(prod, LIMB_BITS);
     diff = limb_at(cur, j + k) - p_lo;
     if diff < 0 {
-      cur' = cur.set(j + k, diff + LIMB_BASE) else _ -> [];
+      cur' = cur.set(j + k, diff + LIMB_BASE) else #outOfBounds -> [];
       borrow' = p_hi + 1;
     } else {
-      cur' = cur.set(j + k, diff) else _ -> [];
+      cur' = cur.set(j + k, diff) else #outOfBounds -> [];
       borrow' = p_hi;
     };
   };
   top_diff = limb_at(sub_st.cur, j + n) - sub_st.borrow;
   if top_diff >= 0 {
-    fin: [int] = sub_st.cur.set(j + n, top_diff) else _ -> [];
+    fin: [int] = sub_st.cur.set(j + n, top_diff) else #outOfBounds -> [];
     .q_digit = est;
     .rem = fin;
   } else {
     // Rare add-back step (probability < 2 / B): decrement `q_digit` and add `d` back.
-    rem_hi: [int] = sub_st.cur.set(j + n, top_diff + LIMB_BASE) else _ -> [];
+    rem_hi: [int] = sub_st.cur.set(j + n, top_diff + LIMB_BASE) else #outOfBounds -> [];
     add_st = loop k {
       initial .cur: [int] = rem_hi;
       initial .carry = 0;
       while k < n;
       s = limb_at(cur, j + k) + limb_at(d, k) + carry;
-      cur' = cur.set(j + k, bitAnd(s, LIMB_MASK)) else _ -> [];
+      cur' = cur.set(j + k, bitAnd(s, LIMB_MASK)) else #outOfBounds -> [];
       carry' = shr(s, LIMB_BITS);
     };
     top_fixed = bitAnd(limb_at(add_st.cur, j + n) + add_st.carry, LIMB_MASK);
-    fin: [int] = add_st.cur.set(j + n, top_fixed) else _ -> [];
+    fin: [int] = add_st.cur.set(j + n, top_fixed) else #outOfBounds -> [];
     .q_digit = est - 1;
     .rem = fin;
   }
@@ -172,7 +172,7 @@ limbs_div_rem(a: [int], b: [int]) -> LimbDivRem {
       j = m - step;
       ks = knuth_step(rem, d_norm, j);
       rem' = ks.rem;
-      q' = q.set(j, ks.q_digit) else _ -> [];
+      q' = q.set(j, ks.q_digit) else #outOfBounds -> [];
     };
     // Un-normalize the remainder right by `shift` bits to restore exact remainder.
     rem_slice = limbs_norm(st.rem.slice(0, n));
@@ -304,7 +304,7 @@ limbs_iroot(n: [int], k: int) -> [int] {
     bits = limbs_bit_len(n);
     if k >= bits { [1] } else {
       // Seed x0 = 2^ceil(bits / k) >= n^(1/k); Newton iteration converges monotonically downward.
-      shift = (bits + k - 1) div k else _ -> 1;
+      shift = (bits + k - 1) div k else #divByZero -> 1;
       x0 = limbs_shl([1], shift);
       km1 = limbs_from_nonneg(k - 1);
       k_limbs = limbs_from_nonneg(k);

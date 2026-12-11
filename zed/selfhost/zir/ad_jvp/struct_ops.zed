@@ -42,7 +42,7 @@ import span.types.{Span};
 /// - [op]: primitive opcode [PrimOp].
 /// - [orig_inputs]: source operand `ValueId`s.
 /// - [orig_out_fact]: source output [EdgeFact].
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// [DualRes].
@@ -75,7 +75,7 @@ emit_prim_jvp(
 /// - [op]: remaining [PrimOp].
 /// - [orig_inputs]: source operand `ValueId`s.
 /// - [orig_out_fact]: source output [EdgeFact].
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// [DualRes].
@@ -182,7 +182,7 @@ local infer_arith_carrier(
 /// - [op]: discrete [PrimOp].
 /// - [orig_inputs]: source operand `ValueId`s.
 /// - [orig_out_fact]: source output [EdgeFact].
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Emitted [DualOut] with `#unit` tangent.
@@ -214,7 +214,7 @@ local emit_discrete_passthrough(
 /// - [_orig_nid]: source `NodeId`.
 /// - [orig_inputs]: source element `ValueId`s.
 /// - [orig_out_fact]: source output [EdgeFact].
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Emitted [DualOut].
@@ -255,7 +255,7 @@ local emit_tuple_make_jvp(
 /// - [idx]: zero-based tuple slot.
 /// - [orig_inputs]: single-element tuple operand list.
 /// - [orig_out_fact]: source output [EdgeFact].
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Emitted [DualOut].

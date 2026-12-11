@@ -61,7 +61,7 @@ import span.types.{Span};
 /// - [op]: matched [JvpMathOp].
 /// - [carrier]: inferred [ScalarCarrier].
 /// - [orig_inputs]: source operand `ValueId`s.
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// [DualRes].
@@ -108,7 +108,7 @@ emit_math_call_jvp(
 /// - [primals]: operand primal `ValueId`s.
 /// - [tangents]: operand [TangentVal]s.
 /// - [tan_tys]: operand tangent [ZirType]s.
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// [DualRes].
@@ -143,7 +143,7 @@ emit_math_op_jvp_raw(
 /// - [op]: required elementary [JvpMathOp].
 /// - [args]: primal call arguments.
 /// - [base_ty]: scalar return [ZirType].
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// [StateValRes] or `#err(#missingMathCallee(...))`.
@@ -175,7 +175,7 @@ local call_primal_math(
 /// - [primals]: single-element primal operand slice.
 /// - [tangents]: single-element tangent slice.
 /// - [tan_tys]: single-element tangent type slice.
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// [DualRes].
@@ -241,7 +241,7 @@ local emit_unary_math_jvp(
 /// - [py]: primal output.
 /// - [dx]: materialized input tangent.
 /// - [dy_ty]: joined output tangent [ZirType].
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// [StateValRes].
@@ -295,7 +295,7 @@ local emit_trig_deriv(
 /// - [py]: primal output.
 /// - [dx]: materialized input tangent.
 /// - [dy_ty]: joined output tangent [ZirType].
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Pair `(state, dy_vid)`.
@@ -339,7 +339,7 @@ local emit_exp_log_sqrt_deriv(
 /// - [primals]: three primal operands `(a, b, c)`.
 /// - [tangents]: three operand tangents `(da, db, dc)`.
 /// - [tan_tys]: three operand tangent types.
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// [DualRes].
@@ -397,7 +397,7 @@ local emit_fma_jvp(
 /// - [primal]: primal factor `ValueId`.
 /// - [tan]: tangent factor [TangentVal].
 /// - [tan_ty]: tangent factor [ZirType].
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Triple `(state, tangent_val, tangent_ty)`.

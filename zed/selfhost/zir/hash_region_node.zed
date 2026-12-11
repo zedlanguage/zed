@@ -190,7 +190,7 @@ local hash_live_slot(h: FramedHasher, live_tag: #none | #some(LiveTag), nid: Nod
 /// - [node_region]: Region containing [nid].
 ///
 /// ## Returns
-/// Extended [FramedHasher].
+/// Extended `FramedHasher`.
 ///
 /// ## Fails
 /// - `#scopeViolation` when an input is not in scope.
@@ -230,7 +230,7 @@ local hash_node_inputs(
 /// - [outputs]: Output `ValueId`s of the node.
 ///
 /// ## Returns
-/// Extended [FramedHasher].
+/// Extended `FramedHasher`.
 ///
 /// ## Fails
 /// - `#valueOutOfBounds` or `#scopeViolation` from fact lookup or keypath hashing.

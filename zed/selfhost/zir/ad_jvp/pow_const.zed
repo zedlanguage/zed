@@ -58,7 +58,7 @@ type OptDecExp = #none | #some((ConstVal, ZirType));
 /// - [ta_ty]: base tangent [ZirType].
 /// - [py]: emitted primal power `ValueId`.
 /// - [n]: constant integer exponent.
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// [DualRes].
@@ -101,7 +101,7 @@ emit_pow_const_int(
 /// - [ta]: base [TangentVal].
 /// - [ta_ty]: base tangent [ZirType].
 /// - [py]: emitted primal `a^0`.
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Emitted [DualOut].
@@ -136,7 +136,7 @@ local emit_pow_zero_exp(
 /// - [carrier]: scalar [ScalarCarrier].
 /// - [pa]: base primal `ValueId`.
 /// - [n]: constant integer exponent.
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// [StateValRes].
@@ -182,7 +182,7 @@ local emit_pow_int_coef(
 /// - [py]: emitted primal power `ValueId`.
 /// - [c_m1]: pre-decremented constant exponent `b - 1`.
 /// - [exp_ty]: exponent [ZirType].
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Emitted [DualOut].

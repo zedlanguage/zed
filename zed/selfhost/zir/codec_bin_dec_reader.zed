@@ -304,7 +304,7 @@ bin_reader_read_opt_int(r: BinReader) -> (BinReader, OptInt) | #err(CodecError) 
   }
 }
 
-/// Reads a source [Span] (`0` -> synthetic, `1` -> `file`, `start`, `end` LE `u32`s).
+/// Reads a source `Span` (`0` -> synthetic, `1` -> `file`, `start`, `end` LE `u32`s).
 ///
 /// ## Params
 /// - [r]: Binary cursor.

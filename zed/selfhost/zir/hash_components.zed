@@ -383,7 +383,7 @@ local settle_scc(
 /// - [d]: Member round digest.
 ///
 /// ## Returns
-/// Final member [Digest].
+/// Final member `Digest`.
 local member_digest(group: Digest, d: Digest) -> Digest {
   h = hasher_new(#zir).write_tag(tag_scc_member());
   h.write_digest(group).write_digest(d).finish

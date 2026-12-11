@@ -53,7 +53,7 @@ import span.types.{Span};
 /// - [step_primal_fid]: pure-primal step helper `FuncId`.
 /// - [step_vjp_fid]: single-step VJP helper `FuncId`.
 /// - [cotans]: active [CotanMap].
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Updated `(VjpState, CotanMap)`.
@@ -125,7 +125,7 @@ rev_theta_checkpointed(
 /// - [bundle]: `(T, ckpts)` bundle `ValueId`.
 /// - [ctx]: [CkptRevTypes].
 /// - [cotans]: active [CotanMap].
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Pair `(updated_state, final_bar_val)`.
@@ -172,7 +172,7 @@ local emit_ckpt_rev_loop(
 /// ## Params
 /// - [st]: active [VjpState].
 /// - [ctx]: [CkptRevTypes].
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Pair `(updated_state, rev_body_rid)`.
@@ -229,7 +229,7 @@ local build_ckpt_rev_body(st: VjpState, ctx: CkptRevTypes, span: Span) -> (VjpSt
 /// - [st]: active [VjpState].
 /// - [g_specs]: 6-element branch parameter specs.
 /// - [ctx]: [CkptRevTypes].
-/// - [span]: source [Span].
+/// - [span]: source `Span`.
 ///
 /// ## Returns
 /// Pair `(updated_state, br_hit_rid)`.

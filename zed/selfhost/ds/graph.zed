@@ -208,8 +208,8 @@ local csr_prefix_sums(counts: [int], n: int) -> [int] = loop {
   initial .offs = counts;
   while i <= n;
   // Turn per-vertex counts at offs[u + 1] into start offsets: offs[u] = sum of counts below u.
-  prev = offs[i - 1] else _ -> 0;
-  cur = offs[i] else _ -> 0;
+  prev = offs[i - 1] else #outOfBounds -> 0;
+  cur = offs[i] else #outOfBounds -> 0;
   offs' = set_int(offs, i, prev + cur);
   i' = i + 1;
 }.offs;
@@ -224,17 +224,17 @@ local csr_prefix_sums(counts: [int], n: int) -> [int] = loop {
 /// ## Returns
 /// Finalized CSR [DiGraph].
 local csr_scatter_edges(n: int, offsets: [int], edges: [(NodeId, NodeId)]) -> DiGraph {
-  edge_len = offsets[n] else _ -> 0;
+  edge_len = offsets[n] else #outOfBounds -> 0;
   // Scatter each in-range edge into its vertex's contiguous slice preserving input order.
   targets = loop i {
     initial .tgts = fill_nodes(edge_len, NodeId(raw: 0));
     // Next free target slot per vertex, starting at each vertex's offset.
     initial cursor = offsets.slice(0, n);
     while i < edges.len;
-    (from, to) = edges[i] else _ -> (NodeId(raw: -1), NodeId(raw: -1));
+    (from, to) = edges[i] else #outOfBounds -> (NodeId(raw: -1), NodeId(raw: -1));
     // Edges with an endpoint outside 0..n are dropped.
     if from.raw >= 0 && from.raw < n && to.raw >= 0 && to.raw < n {
-      slot = cursor[from.raw] else _ -> 0;
+      slot = cursor[from.raw] else #outOfBounds -> 0;
       cursor' = set_int(cursor, from.raw, slot + 1);
       tgts' = set_node(tgts, slot, to);
     };
@@ -269,13 +269,13 @@ digraph_try_from_edges(node_count: int, edges: [(NodeId, NodeId)]) -> DiGraph | 
         initial .err: DsError | #none = #none;
         // Stop at the first invalid endpoint and report it, as the Rust code does.
         while i < edges.len && match err { #none -> true, _ -> false };
-        (from, to) = edges[i] else _ -> (NodeId(raw: 0), NodeId(raw: 0));
+        (from, to) = edges[i] else #outOfBounds -> (NodeId(raw: 0), NodeId(raw: 0));
         if from.raw < 0 || from.raw >= node_count {
           err' = ds_error_node_out_of_bounds(from, node_count);
         } else if to.raw < 0 || to.raw >= node_count {
           err' = ds_error_node_out_of_bounds(to, node_count);
         } else {
-          c = offs[from.raw + 1] else _ -> 0;
+          c = offs[from.raw + 1] else #outOfBounds -> 0;
           offs' = set_int(offs, from.raw + 1, c + 1);
         };
       };
@@ -307,9 +307,9 @@ digraph_from_edges(node_count: int, edges: [(NodeId, NodeId)]) -> DiGraph {
   counts = loop i {
     initial .offs = fill_ints(safe_n + 1, 0);
     while i < edges.len;
-    (from, to) = edges[i] else _ -> (NodeId(raw: -1), NodeId(raw: -1));
+    (from, to) = edges[i] else #outOfBounds -> (NodeId(raw: -1), NodeId(raw: -1));
     if from.raw >= 0 && from.raw < safe_n && to.raw >= 0 && to.raw < safe_n {
-      c = offs[from.raw + 1] else _ -> 0;
+      c = offs[from.raw + 1] else #outOfBounds -> 0;
       offs' = set_int(offs, from.raw + 1, c + 1);
     };
   }.offs;
@@ -382,8 +382,8 @@ digraph_successors(g: DiGraph, u: NodeId) -> [NodeId] {
   n = digraph_node_count(g);
   // An out-of-range node has no successors.
   if u.raw < 0 || u.raw >= n { [] } else {
-    start = g.offsets[u.raw] else _ -> 0;
-    end = g.offsets[u.raw + 1] else _ -> start;
+    start = g.offsets[u.raw] else #outOfBounds -> 0;
+    end = g.offsets[u.raw + 1] else #outOfBounds -> start;
     g.targets.slice(start, end)
   }
 }
@@ -402,8 +402,8 @@ digraph_out_degree(g: DiGraph, u: NodeId) -> int {
   n = digraph_node_count(g);
   // An out-of-range node has out-degree 0.
   if u.raw < 0 || u.raw >= n { 0 } else {
-    start = g.offsets[u.raw] else _ -> 0;
-    end = g.offsets[u.raw + 1] else _ -> start;
+    start = g.offsets[u.raw] else #outOfBounds -> 0;
+    end = g.offsets[u.raw + 1] else #outOfBounds -> start;
     end - start
   }
 }
@@ -424,9 +424,9 @@ digraph_reverse(g: DiGraph) -> DiGraph {
   in_counts = loop i {
     initial .offs = fill_ints(n + 1, 0);
     while i < g.targets.len;
-    to = g.targets[i] else _ -> NodeId(raw: 0);
+    to = g.targets[i] else #outOfBounds -> NodeId(raw: 0);
     if to.raw >= 0 && to.raw < n {
-      c = offs[to.raw + 1] else _ -> 0;
+      c = offs[to.raw + 1] else #outOfBounds -> 0;
       offs' = set_int(offs, to.raw + 1, c + 1);
     };
   }.offs;
@@ -437,15 +437,15 @@ digraph_reverse(g: DiGraph) -> DiGraph {
     initial cursor = rev_offs.slice(0, n);
     while u < n;
     // Visiting sources u in ascending order keeps each predecessor list sorted.
-    start = g.offsets[u] else _ -> 0;
-    end = g.offsets[u + 1] else _ -> start;
+    start = g.offsets[u] else #outOfBounds -> 0;
+    end = g.offsets[u + 1] else #outOfBounds -> start;
     step = loop {
       initial k = start;
       initial .t = tgts;
       initial .c = cursor;
       while k < end;
-      to = g.targets[k] else _ -> NodeId(raw: 0);
-      slot = c[to.raw] else _ -> 0;
+      to = g.targets[k] else #outOfBounds -> NodeId(raw: 0);
+      slot = c[to.raw] else #outOfBounds -> 0;
       c' = set_int(c, to.raw, slot + 1);
       t' = set_node(t, slot, NodeId(raw: u));
       k' = k + 1;

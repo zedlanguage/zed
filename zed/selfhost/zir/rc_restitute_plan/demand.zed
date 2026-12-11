@@ -83,7 +83,7 @@ local bit_length(n: int) -> int = loop b {
   initial rest = n;
   initial len = 0;
   while rest > 0;
-  (rest', len') = (rest / 2, len + 1);
+  (rest', len') = (rest div 2, len + 1);
   len
 };
 
@@ -128,7 +128,7 @@ local lower_bound(xs: [int], x: int) -> int {
     initial lo = 0;
     initial hi = xs.len;
     while lo < hi;
-    mid = lo + (hi - lo) / 2;
+    mid = lo + (hi - lo) div 2;
     if get_int(xs, mid, 0) < x {
       lo' = mid + 1;
     } else {

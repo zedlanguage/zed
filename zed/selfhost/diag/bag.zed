@@ -17,11 +17,11 @@ import diag.text_util.{str_cmp_bytes};
 /// - [items]: Recorded diagnostics in insertion or canonical sorted order.
 struct DiagBag { items: [DiagDoc] }
 
-/// Compares two [Span] values lexicographically by `(file, start, end)`.
+/// Compares two `Span` values lexicographically by `(file, start, end)`.
 ///
 /// ## Params
-/// - [a]: Left [Span].
-/// - [b]: Right [Span].
+/// - [a]: Left `Span`.
+/// - [b]: Right `Span`.
 ///
 /// ## Returns
 /// `-1`, `0`, or `1`.
@@ -35,8 +35,8 @@ span_cmp(a: Span, b: Span) -> int {
 /// Compares two optional spans (`#none < Span(...)`, matching `Option<Span>::cmp`).
 ///
 /// ## Params
-/// - [a]: Left optional [Span].
-/// - [b]: Right optional [Span].
+/// - [a]: Left optional `Span`.
+/// - [b]: Right optional `Span`.
 ///
 /// ## Returns
 /// `-1`, `0`, or `1`.
@@ -59,8 +59,8 @@ local labels_cmp(a: [Label], b: [Label]) -> int {
   c = loop i {
     initial .ord = 0;
     while i < n && ord == 0;
-    la = a[i] else _ -> def;
-    lb = b[i] else _ -> def;
+    la = a[i] else #outOfBounds -> def;
+    lb = b[i] else #outOfBounds -> def;
     sc = span_cmp(la.span, lb.span);
     if sc != 0 {
       ord' = sc;
@@ -90,8 +90,8 @@ local deriv_cmp(a: [DerivationStep], b: [DerivationStep]) -> int {
   c = loop i {
     initial .ord = 0;
     while i < n && ord == 0;
-    da = a[i] else _ -> def;
-    db = b[i] else _ -> def;
+    da = a[i] else #outOfBounds -> def;
+    db = b[i] else #outOfBounds -> def;
     sc = opt_span_cmp(da.span, db.span);
     if sc != 0 {
       ord' = sc;
@@ -115,7 +115,7 @@ local strs_cmp(a: [Utf8String], b: [Utf8String]) -> int {
   c = loop i {
     initial .ord = 0;
     while i < n && ord == 0;
-    ord' = str_cmp_bytes(a[i] else _ -> "", b[i] else _ -> "");
+    ord' = str_cmp_bytes(a[i] else #outOfBounds -> "", b[i] else #outOfBounds -> "");
   }.ord;
   if c != 0 { c } else if a.len < b.len { -1 } else if a.len > b.len { 1 } else { 0 }
 }
@@ -134,7 +134,7 @@ local repairs_cmp(a: [RepairOption], b: [RepairOption]) -> int {
   c = loop i {
     initial .ord = 0;
     while i < n && ord == 0;
-    ord' = repair_option_cmp(a[i] else _ -> def, b[i] else _ -> def);
+    ord' = repair_option_cmp(a[i] else #outOfBounds -> def, b[i] else #outOfBounds -> def);
   }.ord;
   if c != 0 { c } else if a.len < b.len { -1 } else if a.len > b.len { 1 } else { 0 }
 }

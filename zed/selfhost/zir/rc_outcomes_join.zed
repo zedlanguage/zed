@@ -4,7 +4,7 @@
 //!
 //! Holds `value_live_after_node_in`, `else_body_transfers_owned`, `resolve_else_body_call`, and
 //! `join_gamma_present`. `join_else_present` lives in `rc_outcomes_join_else`, and the primitive and type
-//! helpers in `rc_outcomes_prim`. Rust `BTreeSet<SymId>` becomes a [SymId] array sorted by `raw`.
+//! helpers in `rc_outcomes_prim`. Rust `BTreeSet<SymId>` becomes a `SymId` array sorted by `raw`.
 
 import intern.interner.{SymId, sym_id};
 

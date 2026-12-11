@@ -37,7 +37,7 @@ import kernel.value_types.{ValArena};
 
 import span.types.{span_synthetic};
 
-/// Monomorphic optional [SymId] for failure atom tagging on [LineageEntry].
+/// Monomorphic optional `SymId` for failure atom tagging on [LineageEntry].
 struct OptSym { valid: bool, sym: SymId }
 
 /// Constructs an absent [OptSym].

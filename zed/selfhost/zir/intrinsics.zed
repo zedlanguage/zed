@@ -121,6 +121,9 @@ cpu_feat_vaes() -> int = shl(1, 37);
 /// x86-64 Vector Carry-Less Multiply (`1 << 38`).
 cpu_feat_vpclmulqdq() -> int = shl(1, 38);
 
+/// ARMv9 Scalable Vector Extension 2 (`SVE2`, 256-bit nominal EVL, `1 << 39`).
+cpu_feat_arm_sve2() -> int = shl(1, 39);
+
 /// Composite capability mask for x86-64-v2+ (SSE2..SSE4.2 + POPCNT + PCLMULQDQ + AES).
 cpu_feat_x86_v2_plus() -> int = 33564687;
 
@@ -130,8 +133,8 @@ cpu_feat_x86_v3() -> int = 1023;
 /// Composite capability mask for x86-64-v3+ (v3 + SSSE3 + PCLMULQDQ + AES).
 cpu_feat_x86_v3_plus() -> int = 33565695;
 
-/// Composite capability mask for x86-64-v4 (v3 + AVX-512F + AES + SHA + PCLMULQDQ).
-cpu_feat_x86_v4() -> int = 16383;
+/// Composite capability mask for x86-64-v4 (v3 + AVX-512F + AES-NI + PCLMULQDQ, without SHA-NI).
+cpu_feat_x86_v4() -> int = 12287;
 
 /// Composite capability mask for x86-64-v4+ (v3+ + full AVX-512 + GFNI + VAES + VPCLMULQDQ).
 cpu_feat_x86_v4_plus() -> int = bitOr(bitOr(cpu_feat_x86_v3_plus(), cpu_feat_avx512f()), shl(8191, 26));
@@ -141,6 +144,9 @@ cpu_feat_x86_crypto() -> int = 15359;
 
 /// Composite capability mask for AArch64 crypto tier (NEON..ARM_DOTPROD).
 cpu_feat_aarch64_crypto() -> int = 1032192;
+
+/// Composite capability mask for AArch64 SVE2 tier (AArch64 crypto + ARMv9 SVE2).
+cpu_feat_aarch64_sve2() -> int = bitOr(cpu_feat_aarch64_crypto(), cpu_feat_arm_sve2());
 
 /// Composite capability mask for ARMv7 `vfpv4-neon` (NEON | FMA).
 cpu_feat_arm_vfpv4_neon() -> int = 16896;

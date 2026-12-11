@@ -27,6 +27,19 @@ import zir.validate_ports.consume_types.{
 import zir.validate_ports.state_graph_ext.{canon_val};
 
 /// Validates linear `mustConsume` operands on `#portCall(_, #sync)`.
+///
+/// Authorizes `storeCommit`/`storeRollback` as consumers and `storeGet`/`storePut`/`storeDelete` as
+/// pre-consumption borrows on slot `3`, rejecting all other operands as `#packedIntoPrimitive`.
+///
+/// ## Params
+/// - [c]: Read-only module and spec lookup context.
+/// - [site]: Enclosing region and node site.
+/// - [ins]: Input operands of the `#portCall` node.
+/// - [consumed0]: Running set of already-consumed canonical value IDs.
+/// - [viols0]: Accumulated consumption violations.
+///
+/// ## Returns
+/// Updated `(consumed, violations)`.
 check_port_sync_consume(
   c: ReadCtx,
   site: Site,
@@ -64,6 +77,14 @@ check_port_sync_consume(
 }
 
 /// Adjusts branch consumed and returned sets when a `#gamma` guards atom bubbling.
+///
+/// ## Params
+/// - [bg]: Optional guarded value ID returned by `atom_bubble_guarded_val`.
+/// - [bcs]: Per-branch consumed sets (`bcs[0]` success, `bcs[1]` bubble).
+/// - [brs_r]: Per-branch returned sets.
+///
+/// ## Returns
+/// Adjusted `(bcs, brs_r)` preventing false mismatch on the bubble arm.
 adjust_bubble_guard_sets(bg: OptInt, bcs: [ValSet], brs_r: [ValSet]) -> ([ValSet], [ValSet]) = match bg {
   #none -> (bcs, brs_r),
   #some(guarded) -> if bcs.len < 2 || brs_r.len < 2 { (bcs, brs_r) } else {
@@ -81,6 +102,16 @@ adjust_bubble_guard_sets(bg: OptInt, bcs: [ValSet], brs_r: [ValSet]) -> ([ValSet
 };
 
 /// Checks exposed outputs of a bubble-guarded `#gamma` via its success branch.
+///
+/// ## Params
+/// - [c]: Read-only module and spec lookup context.
+/// - [st]: Current consumption analysis state.
+/// - [site]: Enclosing region and `Gamma` node site.
+/// - [rids]: Branch `RegionId`s of the `Gamma`.
+/// - [fwd]: Forwarded inputs to the `Gamma`.
+///
+/// ## Returns
+/// Updated `[ConsumeViolation]` list.
 check_bubble_guarded_outputs(
   c: ReadCtx,
   st: ConsumeState,

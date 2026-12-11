@@ -50,7 +50,7 @@ cmp_int_slice(a: [int], b: [int]) -> Ord {
   if !ord_is_eq(res) then res else ord_cmp_int(a.len, b.len)
 }
 
-/// Compares two [SymId] arrays lexicographically by numeric `raw` handle.
+/// Compares two `SymId` arrays lexicographically by numeric `raw` handle.
 cmp_sym_slice(a: [SymId], b: [SymId]) -> Ord {
   n = if a.len < b.len then a.len else b.len;
   res = loop i {
@@ -218,7 +218,7 @@ val_cmp(va: ValArena, lhs: ValId, rhs: ValId) -> Ord {
 /// Returns `true` iff [lhs] and [rhs] are structurally equal under `Eq for Value`.
 val_eq(va: ValArena, lhs: ValId, rhs: ValId) -> bool = ord_is_eq(val_cmp(va, lhs, rhs));
 
-/// Feeds an exact [Int] into [h] using canonical `IntHashTokens` matching `zed_num::Int::hash`.
+/// Feeds an exact `Int` into [h] using canonical `IntHashTokens` matching `zed_num::Int::hash`.
 det_hash_int(h: DetHasher, n: Int) -> DetHasher {
   toks = int_hash_tokens(n);
   h1 = h.write_u8(toks.sign_tag).write_u64(toks.u64_digits.len);

@@ -400,14 +400,14 @@ canon_f64_sort_slice(xs: [CanonF64]) -> [CanonF64] {
     entries = loop i {
       initial .out: [RadixEntry] = [];
       while i < xs.len;
-      v = xs[i] else _ -> CanonF64(bits: 0);
+      v = xs[i] else #outOfBounds -> CanonF64(bits: 0);
       out' = out.push(RadixEntry(key: canon_f64_total_order_key(v), payload: v.bits));
     }.out;
     sorted = lsd_radix_sort(entries, 8);
     loop i {
       initial .out: [CanonF64] = [];
       while i < sorted.len;
-      e = sorted[i] else _ -> RadixEntry(key: 0, payload: 0);
+      e = sorted[i] else #outOfBounds -> RadixEntry(key: 0, payload: 0);
       out' = out.push(CanonF64(bits: e.payload));
     }.out
   }
