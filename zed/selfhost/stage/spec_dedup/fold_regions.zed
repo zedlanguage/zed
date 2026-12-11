@@ -252,18 +252,21 @@ local cf_step_else_dynamic(
     },
   };
   fin = #elseH(nid, parent.dst_region, new_body, built.narms, new_def, new_fwd, old_outs, out_facts, span);
+  fc0 = f3.fold_cache;
+  st0 = f3.stack;
+  f3_e = f3 with { stack = [] };
   pushed = loop {
     initial i = all_pairs.len - 1;
-    initial .fc = f3.fold_cache;
-    initial .st = f3.stack.push(#region(parent)).push(#finish(fin));
+    initial .fc = fc0;
+    initial .st = st0.push(#region(parent)).push(#finish(fin));
     while i >= 0;
     (sr, dr) = all_pairs[i] else #outOfBounds -> (0, 0);
-    (fc1, nodes) = fold_cache_topo_vec(fc, f3.src, sr);
+    (fc1, nodes) = fold_cache_topo_vec(fc, f3_e.src, sr);
     fc' = fc1;
     st' = st.push(#region(dedup_region_work_normal(sr, dr, nodes, false)));
     i' = i - 1;
   };
-  f3 with { fold_cache = pushed.fc, stack = pushed.st }
+  f3_e with { fold_cache = pushed.fc, stack = pushed.st }
 }
 
 /// Lowers `#elseHandle` with pure constant splicing when possible.

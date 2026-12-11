@@ -97,13 +97,19 @@ wire_is_clean_settled(seeds: BtaSeeds, v: ValueId) -> bool = seeds.settled_value
   && !seeds.untrusted_values.contains(v)
   && !seeds.secret_values.contains(v);
 
-/// Joins [bta] into `st.data.val_seeds[v]`.
+/// Joins [bta] into `st.data.val_seeds[v]` with `RC=1` in-place reuse.
 wire_seed_val(st: ValueWireState, v: ValueId, bta: ValueBta) -> ValueWireState {
-  if v < 0 || v >= st.data.val_seeds.len { st } else {
-    cur = st.data.val_seeds[v] else #outOfBounds -> value_bta_static();
-    next_seeds = set_value_bta(st.data.val_seeds, v, value_bta_join(cur, bta));
-    st with { data = st.data with { val_seeds = next_seeds } }
-  }
+  { gb, data, limit_err } = st;
+  { val_seeds, closure_seed, gamma_ctrl_scrutinee, indirect_apply_callee } = data;
+  next_seeds = if v >= 0 && v < val_seeds.len {
+    cur = val_seeds[v] else #outOfBounds -> value_bta_static();
+    set_value_bta(val_seeds, v, value_bta_join(cur, bta))
+  } else { val_seeds };
+  ValueWireState(
+    gb:,
+    data: WireData(val_seeds: next_seeds, closure_seed:, gamma_ctrl_scrutinee:, indirect_apply_callee:),
+    limit_err:,
+  )
 }
 
 /// Joins [bta] into `st.data.val_seeds[v]` only when [v] is not a clean settled value.
@@ -168,26 +174,32 @@ wire_add_all_deps(
   (res.st, res.w, res.m)
 }
 
-/// Marks closure-capable values in [vids] with an impure dynamic closure summary seed.
+/// Marks closure-capable values in [vids] with an impure dynamic closure summary seed (`RC=1`).
 wire_mark_closures_impure(
   st0: ValueWireState,
   m: ZirModule,
   vids: [ValueId],
   check_type: bool,
 ) -> ValueWireState {
-  loop i {
-    initial .st = st0;
+  { gb, data, limit_err } = st0;
+  { val_seeds, closure_seed, gamma_ctrl_scrutinee, indirect_apply_callee } = data;
+  cs_fin = loop i {
+    initial .cs = closure_seed;
     while i < vids.len;
     vid = vids[i] else #outOfBounds -> -1;
     needs = !check_type
       || match zir_edge_fact(m, vid) { #none -> true, #some(ef) -> zir_type_may_contain_closure(ef.ty) };
-    if needs && vid >= 0 && vid < st.data.closure_seed.len {
-      cur = st.data.closure_seed[vid] else #outOfBounds -> #none;
+    if needs && vid >= 0 && vid < cs.len {
+      cur = cs[vid] else #outOfBounds -> #none;
       merged = merge_opt_csum(cur, region_subtree_impure_dynamic());
-      next_cs = set_opt_csum(st.data.closure_seed, vid, merged);
-      st' = st with { data = st.data with { closure_seed = next_cs } };
+      cs' = set_opt_csum(cs, vid, merged);
     };
-  }.st
+  }.cs;
+  ValueWireState(
+    gb:,
+    data: WireData(val_seeds:, closure_seed: cs_fin, gamma_ctrl_scrutinee:, indirect_apply_callee:),
+    limit_err:,
+  )
 }
 
 /// Seeds impure subtree effects onto [outs] when `sub_sum` is impure.
@@ -278,12 +290,50 @@ wire_par_or_dag(
   (wire_seed_impure_outputs(wired.st, seeds, sub, outs), wired.w, wired.mem)
 }
 
-/// Records `gamma_ctrl_scrutinee[ov] = scrut` for static hint guard control isolation.
-wire_set_gamma_ctrl(st: ValueWireState, ov: ValueId, scrut: ValueId) -> ValueWireState = st with {
-  data = st.data with { gamma_ctrl_scrutinee = set_int(st.data.gamma_ctrl_scrutinee, ov, scrut) },
-};
+/// Records `closure_seed[vid] = val` with `RC=1` in-place reuse.
+wire_set_closure_seed(st: ValueWireState, vid: ValueId, val: RegionSubtreeSummary | #none) -> ValueWireState {
+  { gb, data, limit_err } = st;
+  { val_seeds, closure_seed, gamma_ctrl_scrutinee, indirect_apply_callee } = data;
+  ValueWireState(
+    gb:,
+    data: WireData(
+      val_seeds:,
+      closure_seed: set_opt_csum(closure_seed, vid, val),
+      gamma_ctrl_scrutinee:,
+      indirect_apply_callee:,
+    ),
+    limit_err:,
+  )
+}
 
-/// Records `indirect_apply_callee[ov] = callee_val` for closure effect propagation.
-wire_set_indirect_callee(st: ValueWireState, ov: ValueId, callee_val: ValueId) -> ValueWireState = st with {
-  data = st.data with { indirect_apply_callee = set_int(st.data.indirect_apply_callee, ov, callee_val) },
-};
+/// Records `gamma_ctrl_scrutinee[ov] = scrut` for static hint guard control isolation (`RC=1`).
+wire_set_gamma_ctrl(st: ValueWireState, ov: ValueId, scrut: ValueId) -> ValueWireState {
+  { gb, data, limit_err } = st;
+  { val_seeds, closure_seed, gamma_ctrl_scrutinee, indirect_apply_callee } = data;
+  ValueWireState(
+    gb:,
+    data: WireData(
+      val_seeds:,
+      closure_seed:,
+      gamma_ctrl_scrutinee: set_int(gamma_ctrl_scrutinee, ov, scrut),
+      indirect_apply_callee:,
+    ),
+    limit_err:,
+  )
+}
+
+/// Records `indirect_apply_callee[ov] = callee_val` for closure effect propagation (`RC=1`).
+wire_set_indirect_callee(st: ValueWireState, ov: ValueId, callee_val: ValueId) -> ValueWireState {
+  { gb, data, limit_err } = st;
+  { val_seeds, closure_seed, gamma_ctrl_scrutinee, indirect_apply_callee } = data;
+  ValueWireState(
+    gb:,
+    data: WireData(
+      val_seeds:,
+      closure_seed:,
+      gamma_ctrl_scrutinee:,
+      indirect_apply_callee: set_int(indirect_apply_callee, ov, callee_val),
+    ),
+    limit_err:,
+  )
+}

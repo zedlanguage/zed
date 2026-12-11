@@ -30,8 +30,8 @@ match_expr_pattern(
     initial stack: [(ExprId, ExprId)] = [(target_root, pat_root)];
     initial .ok = true;
     while stack.len > 0 && ok;
-    (tid, pid) = stack[stack.len - 1] else #outOfBounds -> (-1, -1);
-    rest = stack.slice(0, stack.len - 1);
+    (rest, pop_item) = stack.pop() else #empty -> ([], (-1, -1));
+    (tid, pid) = pop_item;
     match arena_expr(pat_ast, pid) {
       #none -> {
         ok' = false;
@@ -191,8 +191,8 @@ local exprs_structurally_equal(arena: AstArena, a: ExprId, b: ExprId, interner: 
     initial stk: [(ExprId, ExprId)] = [(a, b)];
     initial .ok = true;
     while stk.len > 0 && ok;
-    (ea, eb) = stk[stk.len - 1] else #outOfBounds -> (-1, -1);
-    rest = stk.slice(0, stk.len - 1);
+    (rest, pop_item) = stk.pop() else #empty -> ([], (-1, -1));
+    (ea, eb) = pop_item;
     match arena_expr(arena, ea) {
       #none -> {
         ok' = false;

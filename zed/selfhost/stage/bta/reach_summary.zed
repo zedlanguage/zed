@@ -209,10 +209,13 @@ finalize_region_subtree_summaries(
   rmeta0: RegionTreeMeta,
 ) -> RegionTreeMeta {
   def_reg: Region = Region(kind: #function, params: [], nodes: [], results: []);
+  ss0 = rmeta0.subtree_summary;
+  po = rmeta0.post_order;
+  rmeta_e = rmeta0 with { subtree_summary = [] };
   sums = loop i {
-    initial .ss = rmeta0.subtree_summary;
-    while i < rmeta0.post_order.len;
-    (rid, parent) = rmeta0.post_order[i] else #outOfBounds -> (-1, -1);
+    initial .ss = ss0;
+    while i < po.len;
+    (rid, parent) = po[i] else #outOfBounds -> (-1, -1);
     if rid >= 0 && rid < ss.len {
       loc = region_local_summary(m, rid, funcs, seeds);
       cur = ss[rid] else #outOfBounds -> region_subtree_pure();
@@ -227,7 +230,7 @@ finalize_region_subtree_summaries(
       };
     };
   }.ss;
-  rmeta0 with { subtree_summary = sums }
+  rmeta_e with { subtree_summary = sums }
 }
 
 /// Computes local purity and taint summary for the immediate nodes of region [rid].

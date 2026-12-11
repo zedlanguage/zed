@@ -29,13 +29,13 @@ import zir.ir_ops.{ConstVal, IdSpan};
 /// touches `#secret` values/parameters.
 has_transitive_secret_or_cryptosafe(pre_spec: ZirModule, root_fid: FuncId, seeds: BtaSeeds) -> bool {
   def_f = FuncDef(name: sym_id(0), body: -1, exported: false, span: span_synthetic());
+  empty_fs: [FuncId] = [];
   loop {
     initial visited: Set(int) = Set();
     initial fstack: [FuncId] = [root_fid];
     initial .found = false;
     while fstack.len > 0 && !found;
-    fid = fstack[fstack.len - 1] else #outOfBounds -> -1;
-    rest = fstack.slice(0, fstack.len - 1);
+    (rest, fid) = fstack.pop() else #empty -> (empty_fs, -1);
     if visited.contains(fid) {
       fstack' = rest;
     } else {
@@ -73,13 +73,13 @@ local scan_func_body_for_secrets(
     inputs: IdSpan(start: 0, len: 0),
     outputs: IdSpan(start: 0, len: 0),
   );
+  empty_rs: [RegionId] = [];
   res = loop {
     initial rstack: [RegionId] = [body];
     initial .fstack = fstack0;
     initial .found = false;
     while rstack.len > 0 && !found;
-    rid = rstack[rstack.len - 1] else #outOfBounds -> -1;
-    rest = rstack.slice(0, rstack.len - 1);
+    (rest, rid) = rstack.pop() else #empty -> (empty_rs, -1);
     if rid < 0 || rid >= pre_spec.regions.len {
       rstack' = rest;
     } else {
@@ -195,12 +195,12 @@ validate_static_arg_facts(pre_spec: ZirModule, fid: FuncId, static_inputs: [Stat
 
 /// Checks iteratively whether constant [cv] inhabits `ZirType` [root].
 local const_matches_zir_type(cv: ConstVal, root: ZirType) -> bool {
+  empty_stk: [ZirType] = [];
   loop {
     initial stack: [ZirType] = [root];
     initial .matched = false;
     while stack.len > 0 && !matched;
-    ty = stack[stack.len - 1] else #outOfBounds -> #unknown;
-    rest = stack.slice(0, stack.len - 1);
+    (rest, ty) = stack.pop() else #empty -> (empty_stk, #unknown);
     hit = match (cv, ty) {
       (_, #unknown) -> true,
       (#unit, #unit) -> true,

@@ -299,10 +299,23 @@ local is_dispatch_prim(op: PrimOp) -> bool = match op {
   _ -> false,
 };
 
+/// Initializes per-region base `(work, bytes)` estimates for [m].
+local init_region_costs(m: ZirModule, def_reg: Region) -> ([int], [int]) {
+  base_b = trick_clone_base_bytes();
+  c = loop rid {
+    initial .rw: [int] = [];
+    initial .rb: [int] = [];
+    while rid < m.regions.len;
+    reg = m.regions[rid] else #outOfBounds -> def_reg;
+    rw' = rw.push(max_int(reg.nodes.len, 1));
+    rb' = rb.push(sat_add_u64(sat_mul_u64(reg.nodes.len, 64), base_b));
+  };
+  (c.rw, c.rb)
+}
+
 /// Computes owning `FuncId` and subtree `(work, bytes)` estimates per region iteratively.
 local compute_region_owners_and_costs(m: ZirModule) -> ([int], [int], [int]) {
   r_count = m.regions.len;
-  base_b = trick_clone_base_bytes();
   def_reg: Region = Region(kind: #function, params: [], nodes: [], results: []);
   def_f = FuncDef(name: sym_id(0), body: -1, exported: false, span: span_synthetic());
   def_n = Node(
@@ -311,19 +324,13 @@ local compute_region_owners_and_costs(m: ZirModule) -> ([int], [int], [int]) {
     inputs: IdSpan(start: 0, len: 0),
     outputs: IdSpan(start: 0, len: 0),
   );
-  init_c = loop rid {
-    initial .rw: [int] = [];
-    initial .rb: [int] = [];
-    while rid < r_count;
-    reg = m.regions[rid] else #outOfBounds -> def_reg;
-    rw' = rw.push(max_int(reg.nodes.len, 1));
-    rb' = rb.push(sat_add_u64(sat_mul_u64(reg.nodes.len, 64), base_b));
-  };
+  (init_rw, init_rb) = init_region_costs(m, def_reg);
+  empty_stk: [(int, int, bool)] = [];
   res = loop fid {
     initial .vis = fill_bools(r_count, false);
     initial .owners = fill_ints(r_count, u32_sentinel());
-    initial .rw = init_c.rw;
-    initial .rb = init_c.rb;
+    initial .rw = init_rw;
+    initial .rb = init_rb;
     while fid < m.funcs.len;
     body = (m.funcs[fid] else #outOfBounds -> def_f).body;
     if body >= 0 && body < r_count && !get_bool_or(vis, body, true) {
@@ -335,8 +342,8 @@ local compute_region_owners_and_costs(m: ZirModule) -> ([int], [int], [int]) {
         initial .w2 = rw;
         initial .b2 = rb;
         while stk.len > 0;
-        (cur, parent, expanded) = stk[stk.len - 1] else #outOfBounds -> (-1, -1, true);
-        rest = stk.slice(0, stk.len - 1);
+        (rest, pop_item) = stk.pop() else #empty -> (empty_stk, (-1, -1, true));
+        (cur, parent, expanded) = pop_item;
         if expanded {
           if parent >= 0 {
             w2' = set_int(w2, parent, sat_add_u64(get_int_or(w2, parent, 0), get_int_or(w2, cur, 0)));

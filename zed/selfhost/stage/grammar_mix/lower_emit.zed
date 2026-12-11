@@ -188,37 +188,44 @@ local sort_rec_fields(xs: [ZirRecordField]) -> [ZirRecordField] {
       initial .cur = xs;
       initial width = 1;
       while width < n;
-      next = loop {
-        initial pos = 0;
-        initial .acc: [ZirRecordField] = [];
-        while pos < n;
-        mid = min_int(pos + width, n);
-        hi = min_int(pos + width * 2, n);
-        acc' = loop {
-          initial i = pos;
-          initial j = mid;
-          initial .o = acc;
-          while i < mid || j < hi;
-          if i < mid && j < hi {
-            a = cur[i] else #outOfBounds -> def_f;
-            b = cur[j] else #outOfBounds -> def_f;
-            if a.field.raw <= b.field.raw {
-              o' = o.push(a);
-              i' = i + 1;
-            } else {
-              o' = o.push(b);
-              j' = j + 1;
-            };
-          } else if i < mid {
-            o' = o.push(cur[i] else #outOfBounds -> def_f);
-            i' = i + 1;
+      next = loop k {
+        initial .out: [ZirRecordField] = [];
+        initial ia = 0;
+        initial mid = min_int(width, n);
+        initial ib = min_int(width, n);
+        initial hi = min_int(width * 2, n);
+        while k < n;
+        adv = ia >= mid && ib >= hi;
+        ia0 = if adv then hi else ia;
+        mid0 = if adv then min_int(hi + width, n) else mid;
+        ib0 = if adv then mid0 else ib;
+        hi0 = if adv then min_int(hi + width * 2, n) else hi;
+        if adv {
+          mid' = mid0;
+          hi' = hi0;
+        };
+        if ia0 < mid0 && ib0 < hi0 {
+          a = cur[ia0] else #outOfBounds -> def_f;
+          b = cur[ib0] else #outOfBounds -> def_f;
+          if a.field.raw <= b.field.raw {
+            out' = out.push(a);
+            ia' = ia0 + 1;
+            ib' = ib0;
           } else {
-            o' = o.push(cur[j] else #outOfBounds -> def_f);
-            j' = j + 1;
+            out' = out.push(b);
+            ia' = ia0;
+            ib' = ib0 + 1;
           };
-        }.o;
-        pos' = hi;
-      }.acc;
+        } else if ia0 < mid0 {
+          out' = out.push(cur[ia0] else #outOfBounds -> def_f);
+          ia' = ia0 + 1;
+          ib' = ib0;
+        } else {
+          out' = out.push(cur[ib0] else #outOfBounds -> def_f);
+          ia' = ia0;
+          ib' = ib0 + 1;
+        };
+      }.out;
       cur' = next;
       width' = width * 2;
     }.cur

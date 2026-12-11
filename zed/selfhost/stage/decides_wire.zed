@@ -1,6 +1,5 @@
 //! End-to-end post-`mix` wiring of staged `@decides` normalizers, `ProofKernel` `#chain` replay, and metered
-//! `#reflect` execution inside the interleaved staging pipeline (`R7-03b/theories`,
-//! `design/04-06 §4.1–§4.3`).
+//! `#reflect` execution inside the interleaved staging pipeline (`design/04-06 §4.1–§4.3`).
 //!
 //! Mirrors: crates/zed-stage/src/decides_wire.rs 1-to-1 in pure `SyntaxMode::DotAssign`. Executes strictly
 //! AFTER `mix` partial evaluation reaches quiescence (`MixQuiescenceProof`), with an `O(1)` zero-allocation

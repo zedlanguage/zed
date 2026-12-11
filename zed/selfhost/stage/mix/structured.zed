@@ -230,16 +230,19 @@ eng_splice_gamma_arm(
   span: Span,
 ) -> MixEngine {
   taken_rid = br_ids[taken_idx] else #outOfBounds -> 0;
+  st0 = eng0.side_table;
+  cnt0 = eng0.stats.pruned_branches;
+  eng_e = eng0 with { side_table = Map() };
   pruned = loop i {
-    initial .st = eng0.side_table;
-    initial .cnt = eng0.stats.pruned_branches;
+    initial .st = st0;
+    initial .cnt = cnt0;
     while i < br_ids.len;
     if i != taken_idx {
       cnt' = cnt + 1;
-      st' = mark_dead_region_subtree_pruned(eng0.src, br_ids[i] else #outOfBounds -> -1, st);
+      st' = mark_dead_region_subtree_pruned(eng_e.src, br_ids[i] else #outOfBounds -> -1, st);
     };
   };
-  e1 = eng0 with { side_table = pruned.st, stats = eng0.stats with { pruned_branches = pruned.cnt } };
+  e1 = eng_e with { side_table = pruned.st, stats = eng_e.stats with { pruned_branches = pruned.cnt } };
   def_reg: Region = Region(kind: #gammaBranch, params: [], nodes: [], results: []);
   taken_params: [int] = if taken_rid >= 0 && taken_rid < e1.src.regions.len {
     (e1.src.regions[taken_rid] else #outOfBounds -> def_reg).params

@@ -342,7 +342,7 @@ match_pat_const(ast: AstArena, interner: StringInterner, root_pat: PatId, val: C
           stk' = rest;
           (hit', saw_unk') = match val {
             #none -> (hit, true),
-            #bool(vb) -> (if vb == b then true else hit, saw_unk),
+            #bool(vb) -> (hit || vb == b, saw_unk),
             _ -> (hit, saw_unk),
           };
         },

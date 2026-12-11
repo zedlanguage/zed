@@ -216,15 +216,19 @@ prune_native_only_fallbacks(module0: ZirModule, tiers: [CpuTierSpec]) -> (ZirMod
   if module0.intrinsics.len == 0 { (module0, 0, 0) } else {
     imap = build_intrinsic_map(module0);
     needs = collect_needed_fallbacks(module0, tiers, imap);
+    fs0 = module0.funcs;
+    intrs = module0.intrinsics;
+    entry_opt = module0.entry;
+    mod_e = module0 with { funcs = [] };
     res = loop i {
-      initial .fs = module0.funcs;
+      initial .fs = fs0;
       initial .pruned = 0;
       initial .retained = 0;
-      while i < module0.intrinsics.len;
-      (fs', pruned', retained') = match module0.intrinsics[i] {
+      while i < intrs.len;
+      (fs', pruned', retained') = match intrs[i] {
         #outOfBounds -> (fs, pruned, retained),
         tag -> {
-          is_entry = match module0.entry { #none -> false, #some(ef) -> ef == tag.func };
+          is_entry = match entry_opt { #none -> false, #some(ef) -> ef == tag.func };
           if is_entry || needs.contains(intrinsic_to_u16(tag.id)) { (fs, pruned, retained + 1) } else {
             fs1 = match fs[tag.func] {
               #outOfBounds -> fs,
@@ -235,6 +239,6 @@ prune_native_only_fallbacks(module0: ZirModule, tiers: [CpuTierSpec]) -> (ZirMod
         },
       };
     };
-    (module0 with { funcs = res.fs }, res.pruned, res.retained)
+    (mod_e with { funcs = res.fs }, res.pruned, res.retained)
   }
 }

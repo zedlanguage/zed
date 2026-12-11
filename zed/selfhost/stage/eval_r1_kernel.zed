@@ -214,7 +214,7 @@ eval_unary_metered(op: UnaryOp, val: ConstVal, atoms: BuiltinAtoms, limits: Stag
 ///
 /// Mirrors `pow_exceeds_bit_budget`.
 pow_exceeds_bit_budget(base: int, exp: int, max_bits: int) -> bool {
-  if exp == 0 || base == 0 || base == 1 || base == -1 { false } else if exp < 0 { true } else {
+  if exp == 0 || base is int[-1..=1] { false } else if exp < 0 { true } else {
     bl = int_bit_len(int_from_zed(if base < 0 then -base else base));
     min_bits = if bl > 1 then bl - 1 else 1;
     min_bits * exp > max_bits

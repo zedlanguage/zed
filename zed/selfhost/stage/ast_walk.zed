@@ -374,8 +374,7 @@ collect_expr_def_refs(ast: AstArena, resolved: ResolvedUnit, root: ExprId, out: 
     initial stack: [ExprId] = [root];
     initial .acc = out;
     while stack.len > 0;
-    eid = stack[stack.len - 1] else #outOfBounds -> 0;
-    rest = stack.slice(0, stack.len - 1);
+    (rest, eid) = stack.pop() else #empty -> ([], 0);
     acc1 = collect_resolution_defs(resolved, eid, acc);
     acc' = collect_pun_defs(ast, resolved, eid, acc1);
     stack' = push_expr_children(ast, eid, rest);

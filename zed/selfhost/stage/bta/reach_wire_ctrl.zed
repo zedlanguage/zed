@@ -15,11 +15,11 @@ import stage.bta.hints.{
 
 import stage.bta.reach_par.{
   ValueWireState,
-  set_opt_csum,
   wire_add_dep,
   wire_seed_if_unsettled,
   wire_seed_impure_outputs,
   wire_seed_val,
+  wire_set_closure_seed,
   wire_set_gamma_ctrl,
 };
 
@@ -53,8 +53,7 @@ wire_lambda(
       while i < param_count && i < breg.params.len;
       fp = breg.params[i] else #outOfBounds -> -1;
       s1 = wire_seed_val(st, fp, value_bta_dynamic());
-      cs1 = set_opt_csum(s1.data.closure_seed, fp, region_subtree_impure_dynamic());
-      st' = s1 with { data = s1.data with { closure_seed = cs1 } };
+      st' = wire_set_closure_seed(s1, fp, region_subtree_impure_dynamic());
     }.st;
     cap = loop j {
       initial .st = s_fp;
@@ -91,8 +90,8 @@ wire_lambda(
       w' = w2;
       mem' = m2;
     };
-    cs_upd = set_opt_csum(out_step.st.data.closure_seed, lam_val, rmeta_region_summary(rmeta, body));
-    (out_step.st with { data = out_step.st.data with { closure_seed = cs_upd } }, out_step.w, out_step.mem)
+    st_fin = wire_set_closure_seed(out_step.st, lam_val, rmeta_region_summary(rmeta, body));
+    (st_fin, out_step.w, out_step.mem)
   }
 }
 

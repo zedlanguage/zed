@@ -395,87 +395,99 @@ rt_cache_state_digest(cache: RtCompileCache) -> Digest {
 
 /// Allocates a slot index from `free_slots` or appends to `slots`.
 local alloc_slot(cache: RtCompileCache, slot: CacheSlot) -> (RtCompileCache, int) {
-  if cache.free_slots.len > 0 {
-    idx = cache.free_slots[cache.free_slots.len - 1] else #outOfBounds -> 0;
-    rest = cache.free_slots.slice(0, cache.free_slots.len - 1);
-    (cache with { free_slots = rest, slots = set_slot(cache.slots, idx, slot) }, idx)
-  } else {
-    idx = cache.slots.len;
-    (cache with { slots = cache.slots.push(slot) }, idx)
+  match cache.free_slots.pop() {
+    #empty -> {
+      idx = cache.slots.len;
+      (cache with { slots = cache.slots.push(slot) }, idx)
+    },
+    (rest, idx) -> (cache with { free_slots = rest, slots = set_slot(cache.slots, idx, slot) }, idx),
   }
 }
 
 /// Moves [slot_idx] to the head of the intrusive doubly-linked LRU list in `O(1)`.
 local move_to_head(cache0: RtCompileCache, slot_idx: int) -> RtCompileCache {
   if cache0.head == slot_idx || slot_idx < 0 || slot_idx >= cache0.slots.len { cache0 } else {
-    match cache0.slots[slot_idx] else #outOfBounds -> #none {
-      #none -> cache0,
+    slots0 = cache0.slots;
+    c_e = cache0 with { slots = [] };
+    match slots0[slot_idx] else #outOfBounds -> #none {
+      #none -> c_e with { slots = slots0 },
       sl -> {
-        c1 = if sl.prev >= 0 && sl.prev < cache0.slots.len {
-          match cache0.slots[sl.prev] else #outOfBounds -> #none {
-            #none -> cache0,
-            ps -> cache0 with { slots = set_slot(cache0.slots, sl.prev, ps with { next = sl.next }) },
+        s1 = if sl.prev >= 0 && sl.prev < slots0.len {
+          match slots0[sl.prev] else #outOfBounds -> #none {
+            #none -> slots0,
+            ps -> set_slot(slots0, sl.prev, ps with { next = sl.next }),
           }
-        } else { cache0 };
-        c2 = if sl.next >= 0 && sl.next < c1.slots.len {
-          match c1.slots[sl.next] else #outOfBounds -> #none {
-            #none -> c1,
-            ns -> c1 with { slots = set_slot(c1.slots, sl.next, ns with { prev = sl.prev }) },
+        } else { slots0 };
+        s2 = if sl.next >= 0 && sl.next < s1.len {
+          match s1[sl.next] else #outOfBounds -> #none {
+            #none -> s1,
+            ns -> set_slot(s1, sl.next, ns with { prev = sl.prev }),
           }
-        } else { c1 };
-        c3 = if c2.tail == slot_idx { c2 with { tail = sl.prev } } else { c2 };
-        c4 = if c3.head >= 0 && c3.head < c3.slots.len {
-          match c3.slots[c3.head] else #outOfBounds -> #none {
-            #none -> c3,
-            hs -> c3 with { slots = set_slot(c3.slots, c3.head, hs with { prev = slot_idx }) },
+        } else { s1 };
+        tail1 = if c_e.tail == slot_idx then sl.prev else c_e.tail;
+        head0 = c_e.head;
+        s3 = if head0 >= 0 && head0 < s2.len {
+          match s2[head0] else #outOfBounds -> #none {
+            #none -> s2,
+            hs -> set_slot(s2, head0, hs with { prev = slot_idx }),
           }
-        } else { c3 };
-        c4 with {
-          slots = set_slot(c4.slots, slot_idx, sl with { prev = -1, next = c4.head }),
-          head = slot_idx,
-        }
+        } else { s2 };
+        s4 = set_slot(s3, slot_idx, sl with { prev = -1, next = head0 });
+        c_e with { slots = s4, head = slot_idx, tail = tail1 }
       },
     }
   }
 }
 
-/// Unlinks [slot_idx] from the doubly-linked list, updates stats/eviction log, and recycles its slot.
+/// Unlinks [slot_idx] from the doubly-linked list, updates stats/eviction log, and recycles its slot
+/// (`RC=1`).
 local unlink_and_free(cache0: RtCompileCache, slot_idx: int, count_ev: bool) -> RtCompileCache {
   if slot_idx < 0 || slot_idx >= cache0.slots.len { cache0 } else {
-    match cache0.slots[slot_idx] else #outOfBounds -> #none {
-      #none -> cache0,
+    slots0 = cache0.slots;
+    c_e = cache0 with { slots = [] };
+    match slots0[slot_idx] else #outOfBounds -> #none {
+      #none -> c_e with { slots = slots0 },
       sl -> {
-        c1 = cache0 with { slots = set_slot(cache0.slots, slot_idx, #none) };
-        c2 = if sl.prev >= 0 && sl.prev < c1.slots.len {
-          match c1.slots[sl.prev] else #outOfBounds -> #none {
-            #none -> c1,
-            ps -> c1 with { slots = set_slot(c1.slots, sl.prev, ps with { next = sl.next }) },
-          }
-        } else { c1 with { head = sl.next } };
-        c3 = if sl.next >= 0 && sl.next < c2.slots.len {
-          match c2.slots[sl.next] else #outOfBounds -> #none {
-            #none -> c2,
-            ns -> c2 with { slots = set_slot(c2.slots, sl.next, ns with { prev = sl.prev }) },
-          }
-        } else { c2 with { tail = sl.prev } };
-        bs2 = bucket_del_slot(c3.buckets, sl.entry.key.digest, slot_idx);
-        st2 = c3.stats with {
-          total_bytes = sat_sub_u64(c3.stats.total_bytes, sl.entry.estimated_bytes),
-          entries = sat_sub_u64(c3.stats.entries, 1),
-          evictions = if count_ev then sat_add_u64(c3.stats.evictions, 1) else c3.stats.evictions,
+        s1 = set_slot(slots0, slot_idx, #none);
+        (s2, head1) = if sl.prev >= 0 && sl.prev < s1.len {
+          (
+            match s1[sl.prev] else #outOfBounds -> #none {
+              #none -> s1,
+              ps -> set_slot(s1, sl.prev, ps with { next = sl.next }),
+            },
+            c_e.head,
+          )
+        } else { (s1, sl.next) };
+        (s3, tail1) = if sl.next >= 0 && sl.next < s2.len {
+          (
+            match s2[sl.next] else #outOfBounds -> #none {
+              #none -> s2,
+              ns -> set_slot(s2, sl.next, ns with { prev = sl.prev }),
+            },
+            c_e.tail,
+          )
+        } else { (s2, sl.prev) };
+        bs2 = bucket_del_slot(c_e.buckets, sl.entry.key.digest, slot_idx);
+        st2 = c_e.stats with {
+          total_bytes = sat_sub_u64(c_e.stats.total_bytes, sl.entry.estimated_bytes),
+          entries = sat_sub_u64(c_e.stats.entries, 1),
+          evictions = if count_ev then sat_add_u64(c_e.stats.evictions, 1) else c_e.stats.evictions,
         };
         ev_log = if count_ev {
-          log_cap = max_int(sat_mul_u64(c3.max_entries, 4), 64);
-          trimmed = if c3.evicted_log.len >= log_cap { c3.evicted_log.slice(1, c3.evicted_log.len) } else {
-            c3.evicted_log
+          log_cap = max_int(sat_mul_u64(c_e.max_entries, 4), 64);
+          trimmed = if c_e.evicted_log.len >= log_cap { c_e.evicted_log.slice(1, c_e.evicted_log.len) } else {
+            c_e.evicted_log
           };
           trimmed.push(sl.entry.key)
-        } else { c3.evicted_log };
-        c3 with {
+        } else { c_e.evicted_log };
+        c_e with {
+          slots = s3,
+          head = head1,
+          tail = tail1,
           buckets = bs2,
           stats = st2,
           evicted_log = ev_log,
-          free_slots = c3.free_slots.push(slot_idx),
+          free_slots = c_e.free_slots.push(slot_idx),
         }
       },
     }

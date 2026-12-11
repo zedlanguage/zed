@@ -150,8 +150,8 @@ local run_vm(vm0: EvalVm, m: ZirModule) -> EvalVm {
   loop {
     initial .vm = vm0;
     while vm.stack.len > 0 && match vm.stop { #none -> true, _ -> false };
-    fr = vm.stack[vm.stack.len - 1] else #outOfBounds -> def_fr;
-    vm1 = vm with { stack = vm.stack.slice(0, vm.stack.len - 1) };
+    (s_rest, fr) = vm.stack.pop() else #empty -> ([], def_fr);
+    vm1 = vm with { stack = s_rest };
     if fr.cursor < fr.nodes.len {
       w1 = sat_add_u64(vm1.work_used, 1);
       if w1 > vm1.limits.work_limit {

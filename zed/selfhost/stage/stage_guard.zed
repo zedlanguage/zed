@@ -109,7 +109,12 @@ compute_guard_feeders(dag: CompileDag) -> [bool] {
       while k < inc.len;
       e = inc[k] else #outOfBounds -> DagEdge(target: CompileNodeId(raw: -1), kind: #hardDep);
       pred = e.target;
-      is_pe_out = match e.kind { #peOutcome -> true, _ -> false };
+      is_pe_out = match e.kind {
+        #peOutcome -> true,
+        #hardDep -> false,
+        #pePrecondition -> false,
+        #dynamicDemand -> false,
+      };
       if (is_guard || is_pe_out) && pred.raw >= 0 && pred.raw < n && !get_bool(fs, pred.raw, true) {
         fs' = dsid.set_bool(fs, pred.raw, true);
         qq' = qq.push(pred);

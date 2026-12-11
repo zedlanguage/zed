@@ -128,8 +128,7 @@ hash_specialized_body(
     initial val_ord: Map(int, int) = Map();
     initial next_ord = 0;
     while rstack.len > 0;
-    rid = rstack[rstack.len - 1] else #outOfBounds -> -1;
-    rest = rstack.slice(0, rstack.len - 1);
+    (rest, rid) = rstack.pop() else #empty -> ([], -1);
     if rid < 0 || rid >= m.regions.len {
       rstack' = rest;
     } else {

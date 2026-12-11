@@ -145,12 +145,12 @@ local hash_function_bta(
   );
   def_vb = value_bta_static();
   def_nb = node_bta_default();
+  empty_stk: [RegionId] = [];
   fh_end = loop {
     initial rstack: [RegionId] = [body];
     initial .fh = fh1;
     while rstack.len > 0;
-    rid = rstack[rstack.len - 1] else #outOfBounds -> -1;
-    rest = rstack.slice(0, rstack.len - 1);
+    (rest, rid) = rstack.pop() else #empty -> (empty_stk, -1);
     if rid < 0 || rid >= m.regions.len {
       rstack' = rest;
     } else {
@@ -234,37 +234,44 @@ local sort_trigger_keys(xs: [(int, int)]) -> [(int, int)] {
       initial .cur = xs;
       initial width = 1;
       while width < n;
-      next = loop {
-        initial pos = 0;
-        initial .acc: [(int, int)] = [];
-        while pos < n;
-        mid = min_int(pos + width, n);
-        hi = min_int(pos + width * 2, n);
-        acc' = loop {
-          initial i = pos;
-          initial j = mid;
-          initial .o = acc;
-          while i < mid || j < hi;
-          if i < mid && j < hi {
-            (at, aslot) = cur[i] else #outOfBounds -> (0, -1);
-            (bt, bslot) = cur[j] else #outOfBounds -> (0, -1);
-            if at < bt || at == bt && aslot <= bslot {
-              o' = o.push((at, aslot));
-              i' = i + 1;
-            } else {
-              o' = o.push((bt, bslot));
-              j' = j + 1;
-            };
-          } else if i < mid {
-            o' = o.push(cur[i] else #outOfBounds -> (0, -1));
-            i' = i + 1;
+      next = loop k {
+        initial .out: [(int, int)] = [];
+        initial ia = 0;
+        initial mid = min_int(width, n);
+        initial ib = min_int(width, n);
+        initial hi = min_int(width * 2, n);
+        while k < n;
+        adv = ia >= mid && ib >= hi;
+        ia0 = if adv then hi else ia;
+        mid0 = if adv then min_int(hi + width, n) else mid;
+        ib0 = if adv then mid0 else ib;
+        hi0 = if adv then min_int(hi + width * 2, n) else hi;
+        if adv {
+          mid' = mid0;
+          hi' = hi0;
+        };
+        if ia0 < mid0 && ib0 < hi0 {
+          (at, aslot) = cur[ia0] else #outOfBounds -> (0, -1);
+          (bt, bslot) = cur[ib0] else #outOfBounds -> (0, -1);
+          if at < bt || at == bt && aslot <= bslot {
+            out' = out.push((at, aslot));
+            ia' = ia0 + 1;
+            ib' = ib0;
           } else {
-            o' = o.push(cur[j] else #outOfBounds -> (0, -1));
-            j' = j + 1;
+            out' = out.push((bt, bslot));
+            ia' = ia0;
+            ib' = ib0 + 1;
           };
-        }.o;
-        pos' = hi;
-      }.acc;
+        } else if ia0 < mid0 {
+          out' = out.push(cur[ia0] else #outOfBounds -> (0, -1));
+          ia' = ia0 + 1;
+          ib' = ib0;
+        } else {
+          out' = out.push(cur[ib0] else #outOfBounds -> (0, -1));
+          ia' = ia0;
+          ib' = ib0 + 1;
+        };
+      }.out;
       cur' = next;
       width' = width * 2;
     }.cur

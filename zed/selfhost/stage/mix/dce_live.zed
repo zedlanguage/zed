@@ -49,12 +49,12 @@ compute_live_nodes(m: ZirModule) -> [bool] {
       }.w2;
     };
   };
+  empty_w: [int] = [];
   loop {
     initial .live = seed.live;
     initial work = seed.work;
     while work.len > 0;
-    vid = work[work.len - 1] else #outOfBounds -> -1;
-    rest = work.slice(0, work.len - 1);
+    (rest, vid) = work.pop() else #empty -> (empty_w, -1);
     if vid >= 0 && vid < m.values.len {
       vdef = m.values[vid] else #outOfBounds -> def_v;
       match vdef.origin {

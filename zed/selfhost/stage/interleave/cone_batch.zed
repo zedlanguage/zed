@@ -33,6 +33,8 @@ import stage.p2_core.dag_types.{
   compile_dag_node,
   compile_dag_outgoing,
   compile_node_kind_class,
+  node_status_is_ready_check,
+  node_status_is_ready_pe,
 };
 
 /// Encodes a fallback discriminant key `(tag_bits | masked_val)`.
@@ -149,7 +151,7 @@ local peek_live_check(q0: [HeapItem], status: [NodeStatus], pe_dirty_preds: [int
       },
       h -> {
         idx = h.node;
-        is_chk = match status[idx] else #outOfBounds -> #pending { #inReadyCheck -> true, _ -> false };
+        is_chk = node_status_is_ready_check(status[idx] else #outOfBounds -> #pending);
         if is_chk && get_int(pe_dirty_preds, idx, 0) == 0 {
           top' = h;
           done' = true;
@@ -174,7 +176,7 @@ local collect_ready_once(
     initial .out: [ReadyConeItem] = [];
     while i < oq1.len;
     h = oq1[i] else #outOfBounds -> HeapItem(key0: 0, key1: 0, key2: 0, node: 0);
-    is_chk = match status[h.node] else #outOfBounds -> #pending { #inReadyCheck -> true, _ -> false };
+    is_chk = node_status_is_ready_check(status[h.node] else #outOfBounds -> #pending);
     if is_chk && get_int(pe_dirty_preds, h.node, 0) == 0 {
       k = keys[h.node] else #outOfBounds -> def_k;
       out' = out.push(ReadyConeItem(key: k, rank: h.key0, is_pe: false));
@@ -219,7 +221,7 @@ extract_disjoint_once_batch(
     initial .out: [ReadyConeItem] = [];
     while i < ready_pe_q.len;
     h = ready_pe_q[i] else #outOfBounds -> HeapItem(key0: 0, key1: 0, key2: 0, node: 0);
-    is_pe_r = match status[h.node] else #outOfBounds -> #pending { #inReadyPe -> true, _ -> false };
+    is_pe_r = node_status_is_ready_pe(status[h.node] else #outOfBounds -> #pending);
     if is_pe_r {
       k = keys[h.node] else #outOfBounds -> def_k;
       out' = out.push(ReadyConeItem(key: k, rank: h.key0, is_pe: true));

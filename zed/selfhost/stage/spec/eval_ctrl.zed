@@ -116,7 +116,7 @@ prune_match_arms(
         } else {
           l1 = match arm.guard { #none -> live, g -> live.push(g) };
           has_g = match arm.guard { #none -> false, _ -> true };
-          (l1.push(arm.body), d, if pat_hit == #matchHit && !has_g then true else covered)
+          (l1.push(arm.body), d, covered || pat_hit == #matchHit && !has_g)
         }
       },
     };
@@ -153,7 +153,7 @@ prune_else_arms(
         if is_dead {
           (live, spec_dead_branches_mark_subtree(d, ast, arm.body, #elseHandlerDisjoint, base), handled)
         } else {
-          nh = if !is_secret && is_atom_val && arm_hit == #matchHit then true else handled;
+          nh = handled || !is_secret && is_atom_val && arm_hit == #matchHit;
           (live.push(arm.body), d, nh)
         }
       },

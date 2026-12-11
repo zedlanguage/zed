@@ -108,7 +108,7 @@ local run_one_root_task(e0: MixEngine, task: RootRegionTask) -> (MixEngine, MixE
   ed = match task.seeded_frame {
     #none -> ec,
     fr -> {
-      popped = if ec.active_specs.len > 0 { ec.active_specs.slice(0, ec.active_specs.len - 1) } else { [] };
+      popped = match ec.active_specs.pop() { #empty -> [], (r, _) -> r };
       ent = LocalSpecEntry(
         emitted_fid: fr.emitted_fid,
         surviving_params: fr.surviving_params,
@@ -237,13 +237,12 @@ local drain_work_stack(eng0: MixEngine) -> MixEngine {
     while e.stack.len > 0
       && match e.first_err { #none -> true, _ -> false }
       && match e.budget.abort_err { #none -> true, _ -> false };
-    top_idx = e.stack.len - 1;
-    match e.stack[top_idx] {
-      #outOfBounds -> {
+    match e.stack.pop() {
+      #empty -> {
         e' = e with { stack = [] };
       },
-      item -> {
-        e1 = e with { stack = e.stack.slice(0, top_idx) };
+      (s_rest, item) -> {
+        e1 = e with { stack = s_rest };
         e' = match item {
           #regionItem(rw) -> if rw.cursor < rw.nodes.len {
             nid = rw.nodes[rw.cursor] else #outOfBounds -> -1;

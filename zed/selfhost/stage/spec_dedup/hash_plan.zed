@@ -128,24 +128,34 @@ assemble_dedup_plan(
       pl' = register_clone(input, cand, ci, cfid, ch, fd, base_hash_by_def, pl);
     }.pl;
   }.plan;
-  loop ci {
-    initial .pl = p2;
+  { table, shared_reps, cand_to_final_fid, dead_params_eliminated } = p2;
+  { shared_entries, base_entries, key_to_canonical, clone_to_canonical, hash_to_canonical } = table;
+  tail_res = loop ci {
+    initial .c2c = clone_to_canonical;
+    initial .k2c = key_to_canonical;
     while ci < input.spec.specs.len;
     if get_int(cand.clone_cand_fids, ci, -1) < 0 {
-      pl' = match input.spec.specs[ci] {
-        #outOfBounds -> pl,
+      (c2c', k2c') = match input.spec.specs[ci] {
+        #outOfBounds -> (c2c, k2c),
         outcome -> {
           cid: CanonicalSpecId = #base(outcome.def);
-          pl with {
-            table = pl.table with {
-              clone_to_canonical = set_cid_slot(pl.table.clone_to_canonical, ci, cid),
-              key_to_canonical = pl.table.key_to_canonical.set(spec_key_map_str(outcome.key), cid),
-            },
-          }
+          (set_cid_slot(c2c, ci, cid), k2c.set(spec_key_map_str(outcome.key), cid))
         },
       };
     };
-  }.pl
+  };
+  DedupPlan(
+    table: SpecDedupTable(
+      shared_entries:,
+      base_entries:,
+      key_to_canonical: tail_res.k2c,
+      clone_to_canonical: tail_res.c2c,
+      hash_to_canonical:,
+    ),
+    shared_reps:,
+    cand_to_final_fid:,
+    dead_params_eliminated:,
+  )
 }
 
 /// Seeds `base_entries` and `base_hash_by_def` from candidate base function roles.
@@ -195,6 +205,54 @@ local seed_base_entries(
   (plan0 with { table = plan0.table with { base_entries = res.be } }, res.bh)
 }
 
+/// Allocates a new `#shared` canonical entry for clone [ci] in [plan] with `RC=1` reuse.
+local register_new_shared_clone(
+  cand: CandidateOutput,
+  outcome: SpecOutcome,
+  ci: int,
+  cfid: FuncId,
+  hash: CanonicalSpecHash,
+  fact_digest: Digest,
+  surviving: [int],
+  base_arity: int,
+  khex: Utf8String,
+  hhex: Utf8String,
+  plan: DedupPlan,
+) -> DedupPlan {
+  { table, shared_reps, cand_to_final_fid, dead_params_eliminated } = plan;
+  { shared_entries, base_entries, key_to_canonical, clone_to_canonical, hash_to_canonical } = table;
+  s = shared_entries.len;
+  cid: CanonicalSpecId = #shared(s);
+  final_fid = cand.base_count + s;
+  dropped = if base_arity > surviving.len then base_arity - surviving.len else 0;
+  entry = SpecDedupEntry(
+    id: cid,
+    hash:,
+    fact_digest:,
+    source_def: outcome.def,
+    zir_func: final_fid,
+    surviving_params: surviving,
+    effects: outcome.effects,
+    facts: outcome.facts,
+    is_cryptosafe: cand.decl_meta.cryptosafe_defs.contains(outcome.def.raw),
+    is_sanitizer: cand.decl_meta.sanitizer_defs.contains(outcome.def.raw),
+    merged_keys: [outcome.key],
+    merged_clones: [ci],
+  );
+  DedupPlan(
+    table: SpecDedupTable(
+      shared_entries: shared_entries.push(entry),
+      base_entries:,
+      key_to_canonical: key_to_canonical.set(khex, cid),
+      clone_to_canonical: set_cid_slot(clone_to_canonical, ci, cid),
+      hash_to_canonical: hash_to_canonical.set(hhex, cid),
+    ),
+    shared_reps: shared_reps.push(cfid),
+    cand_to_final_fid: dsid.set_int(cand_to_final_fid, cfid, final_fid),
+    dead_params_eliminated: dead_params_eliminated + dropped,
+  )
+}
+
 /// Registers clone [ci] into an existing or new shared canonical entry in [plan].
 local register_shared_clone(
   cand: CandidateOutput,
@@ -210,66 +268,62 @@ local register_shared_clone(
   plan: DedupPlan,
 ) -> DedupPlan {
   match plan.table.hash_to_canonical.get(hhex) {
-    #notFound -> {
-      s = plan.table.shared_entries.len;
-      cid: CanonicalSpecId = #shared(s);
-      final_fid = cand.base_count + s;
-      dropped = if base_arity > surviving.len then base_arity - surviving.len else 0;
-      entry = SpecDedupEntry(
-        id: cid,
-        hash:,
-        fact_digest:,
-        source_def: outcome.def,
-        zir_func: final_fid,
-        surviving_params: surviving,
-        effects: outcome.effects,
-        facts: outcome.facts,
-        is_cryptosafe: cand.decl_meta.cryptosafe_defs.contains(outcome.def.raw),
-        is_sanitizer: cand.decl_meta.sanitizer_defs.contains(outcome.def.raw),
-        merged_keys: [outcome.key],
-        merged_clones: [ci],
-      );
-      plan with {
-        table = plan.table with {
-          shared_entries = plan.table.shared_entries.push(entry),
-          clone_to_canonical = set_cid_slot(plan.table.clone_to_canonical, ci, cid),
-          key_to_canonical = plan.table.key_to_canonical.set(khex, cid),
-          hash_to_canonical = plan.table.hash_to_canonical.set(hhex, cid),
+    #notFound -> register_new_shared_clone(
+      cand,
+      outcome,
+      ci,
+      cfid,
+      hash,
+      fact_digest,
+      surviving,
+      base_arity,
+      khex,
+      hhex,
+      plan,
+    ),
+    existing -> {
+      { table, shared_reps, cand_to_final_fid, dead_params_eliminated } = plan;
+      { shared_entries, base_entries, key_to_canonical, clone_to_canonical, hash_to_canonical } = table;
+      match existing {
+        #shared(s) -> {
+          final_fid = cand.base_count + s;
+          se1 = match shared_entries[s] {
+            #outOfBounds -> shared_entries,
+            ent -> set_entry_slot(
+              shared_entries,
+              s,
+              ent with {
+                merged_keys = ent.merged_keys.push(outcome.key),
+                merged_clones = ent.merged_clones.push(ci),
+              },
+            ),
+          };
+          DedupPlan(
+            table: SpecDedupTable(
+              shared_entries: se1,
+              base_entries:,
+              key_to_canonical: key_to_canonical.set(khex, existing),
+              clone_to_canonical: set_cid_slot(clone_to_canonical, ci, existing),
+              hash_to_canonical:,
+            ),
+            shared_reps:,
+            cand_to_final_fid: dsid.set_int(cand_to_final_fid, cfid, final_fid),
+            dead_params_eliminated:,
+          )
         },
-        shared_reps = plan.shared_reps.push(cfid),
-        cand_to_final_fid = dsid.set_int(plan.cand_to_final_fid, cfid, final_fid),
-        dead_params_eliminated = plan.dead_params_eliminated + dropped,
-      }
-    },
-    existing -> match existing {
-      #shared(s) -> {
-        final_fid = cand.base_count + s;
-        se1 = match plan.table.shared_entries[s] {
-          #outOfBounds -> plan.table.shared_entries,
-          ent -> set_entry_slot(
-            plan.table.shared_entries,
-            s,
-            ent with {
-              merged_keys = ent.merged_keys.push(outcome.key),
-              merged_clones = ent.merged_clones.push(ci),
-            },
+        #base(_) -> DedupPlan(
+          table: SpecDedupTable(
+            shared_entries:,
+            base_entries:,
+            key_to_canonical: key_to_canonical.set(khex, existing),
+            clone_to_canonical: set_cid_slot(clone_to_canonical, ci, existing),
+            hash_to_canonical:,
           ),
-        };
-        plan with {
-          table = plan.table with {
-            shared_entries = se1,
-            clone_to_canonical = set_cid_slot(plan.table.clone_to_canonical, ci, existing),
-            key_to_canonical = plan.table.key_to_canonical.set(khex, existing),
-          },
-          cand_to_final_fid = dsid.set_int(plan.cand_to_final_fid, cfid, final_fid),
-        }
-      },
-      #base(_) -> plan with {
-        table = plan.table with {
-          clone_to_canonical = set_cid_slot(plan.table.clone_to_canonical, ci, existing),
-          key_to_canonical = plan.table.key_to_canonical.set(khex, existing),
-        },
-      },
+          shared_reps:,
+          cand_to_final_fid:,
+          dead_params_eliminated:,
+        ),
+      }
     },
   }
 }
@@ -302,9 +356,11 @@ local register_clone(
       if matches_base {
         (_, bfid) = base_hash_by_def.get(outcome.def.raw) else #notFound -> (hash, 0);
         cid: CanonicalSpecId = #base(outcome.def);
-        be1 = match plan.table.base_entries.get(outcome.def.raw) {
-          #notFound -> plan.table.base_entries,
-          ent -> plan.table.base_entries.set(
+        { table, shared_reps, cand_to_final_fid, dead_params_eliminated } = plan;
+        { shared_entries, base_entries, key_to_canonical, clone_to_canonical, hash_to_canonical } = table;
+        be1 = match base_entries.get(outcome.def.raw) {
+          #notFound -> base_entries,
+          ent -> base_entries.set(
             outcome.def.raw,
             ent with {
               merged_keys = ent.merged_keys.push(outcome.key),
@@ -312,14 +368,18 @@ local register_clone(
             },
           ),
         };
-        plan with {
-          table = plan.table with {
-            base_entries = be1,
-            clone_to_canonical = set_cid_slot(plan.table.clone_to_canonical, ci, cid),
-            key_to_canonical = plan.table.key_to_canonical.set(khex, cid),
-          },
-          cand_to_final_fid = dsid.set_int(plan.cand_to_final_fid, cfid, bfid),
-        }
+        DedupPlan(
+          table: SpecDedupTable(
+            shared_entries:,
+            base_entries: be1,
+            key_to_canonical: key_to_canonical.set(khex, cid),
+            clone_to_canonical: set_cid_slot(clone_to_canonical, ci, cid),
+            hash_to_canonical:,
+          ),
+          shared_reps:,
+          cand_to_final_fid: dsid.set_int(cand_to_final_fid, cfid, bfid),
+          dead_params_eliminated:,
+        )
       } else {
         register_shared_clone(
           cand,

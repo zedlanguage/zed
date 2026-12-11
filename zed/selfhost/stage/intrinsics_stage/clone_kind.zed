@@ -152,10 +152,7 @@ eval_const_bool_prim(module: ZirModule, op: PrimOp, ins: [ValueId], cbools: Map(
       cb: bool | #none = match cbools.get(b) { #notFound -> #none, v -> v };
       match ca {
         #none -> match cb { #none -> #none, vb -> if !vb && is_bool_edge(module, a) then false else #none },
-        va -> match cb {
-          #none -> if !va && is_bool_edge(module, b) then false else #none,
-          vb -> if !va || !vb then false else true,
-        },
+        va -> match cb { #none -> if !va && is_bool_edge(module, b) then false else #none, vb -> va && vb },
       }
     } else { #none },
     #or -> if ins.len == 2 {
@@ -165,10 +162,7 @@ eval_const_bool_prim(module: ZirModule, op: PrimOp, ins: [ValueId], cbools: Map(
       cb: bool | #none = match cbools.get(b) { #notFound -> #none, v -> v };
       match ca {
         #none -> match cb { #none -> #none, vb -> if vb && is_bool_edge(module, a) then true else #none },
-        va -> match cb {
-          #none -> if va && is_bool_edge(module, b) then true else #none,
-          vb -> if va || vb then true else false,
-        },
+        va -> match cb { #none -> if va && is_bool_edge(module, b) then true else #none, vb -> va || vb },
       }
     } else { #none },
     _ -> #none,

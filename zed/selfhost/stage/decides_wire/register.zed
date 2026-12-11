@@ -1,5 +1,5 @@
 //! Soundness-law registration, `CheckerStageProfile` audit, and normalizer-kind construction for
-//! `stage.decides_wire.run_unit_decides` (`R7-03b/theories`).
+//! `stage.decides_wire.run_unit_decides` (`design/04-06 §4.1–§4.3`).
 //!
 //! Mirrors: crates/zed-stage/src/decides_wire/register.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 

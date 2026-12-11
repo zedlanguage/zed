@@ -49,6 +49,7 @@ import stage.p2_core.dag_types.{
   compile_dag_len,
   compile_dag_node,
   compile_node_kind_class,
+  node_status_is_ready_check,
   node_status_is_settled,
 };
 
@@ -169,7 +170,7 @@ local apply_item_outcome(
   id = item.key.node_id;
   i = id.raw;
   st_i = waiter_get_status(sched0.status, i);
-  is_chk = match st_i { #inReadyCheck -> true, _ -> false };
+  is_chk = node_status_is_ready_check(st_i);
   if node_status_is_settled(st_i) || !item.is_pe && (get_bool(sched0.is_pe_node, i, false) || !is_chk) {
     #ok((sched0, dag0))
   } else {
@@ -177,17 +178,11 @@ local apply_item_outcome(
       #yieldDynamicDemand(demands) -> waiter_apply_dynamic_demand(sched0, dag0, id, demands),
       other -> {
         s1 = if item.is_pe {
-          sched0 with {
-            pe_executions = dsid.set_int(sched0.pe_executions, i, get_int(sched0.pe_executions, i, 0) + 1),
-          }
+          next_pe = get_int(sched0.pe_executions, i, 0) + 1;
+          sched0 with { pe_executions = dsid.set_int(sched0.pe_executions, i, next_pe) }
         } else {
-          sched0 with {
-            check_executions = dsid.set_int(
-              sched0.check_executions,
-              i,
-              get_int(sched0.check_executions, i, 0) + 1,
-            ),
-          }
+          next_ck = get_int(sched0.check_executions, i, 0) + 1;
+          sched0 with { check_executions = dsid.set_int(sched0.check_executions, i, next_ck) }
         };
         s2 = match other {
           #settledDynamic -> waiter_settle_node(s1, dag0, id, #finalDynamic),
@@ -280,7 +275,7 @@ interleave_step_non_once(
             initial .ok = true;
             while k < ms.len && ok;
             mi = (ms[k] else #outOfBounds -> CompileNodeId(raw: 0)).raw;
-            is_r = match waiter_get_status(s1.status, mi) { #inReadyCheck -> true, _ -> false };
+            is_r = node_status_is_ready_check(waiter_get_status(s1.status, mi));
             if !is_r {
               ok' = false;
             };

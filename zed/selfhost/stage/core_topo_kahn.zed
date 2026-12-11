@@ -69,31 +69,33 @@ local min_heap_push(heap: [int], val: int) -> [int] {
 
 /// Pops minimum element from non-empty min-heap [heap] in $O(\log n)$ time.
 local min_heap_pop(heap: [int]) -> (int, [int]) {
-  top = get_int_or(heap, 0, 0);
-  if heap.len <= 1 { (top, []) } else {
-    last = get_int_or(heap, heap.len - 1, 0);
-    trimmed = set_int(heap.slice(0, heap.len - 1), 0, last);
-    n = trimmed.len;
-    fixed = loop {
-      initial .h = trimmed;
-      initial idx = 0;
-      initial done = false;
-      while !done;
-      l = idx * 2 + 1;
-      r = l + 1;
-      cur = get_int_or(h, idx, 0);
-      best = if l < n && get_int_or(h, l, 0) < cur then l else idx;
-      best2 = if r < n && get_int_or(h, r, 0) < get_int_or(h, best, 0) then r else best;
-      if best2 != idx {
-        bv = get_int_or(h, best2, 0);
-        h1 = set_int(h, idx, bv);
-        h' = set_int(h1, best2, cur);
-        idx' = best2;
-      } else {
-        done' = true;
-      };
-    }.h;
-    (top, fixed)
+  match heap.pop() {
+    #empty -> (0, []),
+    (rest, last) -> if rest.len == 0 { (last, []) } else {
+      top = get_int_or(rest, 0, 0);
+      trimmed = set_int(rest, 0, last);
+      n = trimmed.len;
+      fixed = loop {
+        initial .h = trimmed;
+        initial idx = 0;
+        initial done = false;
+        while !done;
+        l = idx * 2 + 1;
+        r = l + 1;
+        cur = get_int_or(h, idx, 0);
+        best = if l < n && get_int_or(h, l, 0) < cur then l else idx;
+        best2 = if r < n && get_int_or(h, r, 0) < get_int_or(h, best, 0) then r else best;
+        if best2 != idx {
+          bv = get_int_or(h, best2, 0);
+          h1 = set_int(h, idx, bv);
+          h' = set_int(h1, best2, cur);
+          idx' = best2;
+        } else {
+          done' = true;
+        };
+      }.h;
+      (top, fixed)
+    },
   }
 }
 

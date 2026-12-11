@@ -24,6 +24,7 @@ import stage.p2_core.dag_types.{
   compile_dag_outgoing,
   compile_node_kind_class,
   edge_kind_tag,
+  node_status_is_ready_check,
   node_status_is_settled,
 };
 
@@ -189,26 +190,30 @@ waiter_propagate_contam(
       s1 = s with { contam_propagated = dsid.set_bool(s.contam_propagated, ui, true) };
       u_scc = get_int(s1.analysis.node_iterable_scc, ui, -1);
       outs = compile_dag_outgoing(dag, u);
+      dp0 = s1.pe_dirty_preds;
+      st0 = s1.status;
+      s1_e = s1 with { pe_dirty_preds = [], status = [] };
       step = loop k {
-        initial .sc = s1;
+        initial .dp = dp0;
+        initial .st = st0;
         initial .qq = q;
         while k < outs.len;
         w = (outs[k] else #outOfBounds -> DagEdge(target: CompileNodeId(raw: -1), kind: #hardDep)).target;
         wi = w.raw;
-        w_scc = get_int(sc.analysis.node_iterable_scc, wi, -1);
+        w_scc = get_int(s1_e.analysis.node_iterable_scc, wi, -1);
         if !(u_scc >= 0 && u_scc == w_scc) {
-          d_next = get_int(sc.pe_dirty_preds, wi, 0) + 1;
-          is_rc = match waiter_get_status(sc.status, wi) { #inReadyCheck -> true, _ -> false };
-          st_next = if w_scc < 0 && is_rc then waiter_set_status(sc.status, wi, #pending) else sc.status;
-          sc1 = sc with { pe_dirty_preds = dsid.set_int(sc.pe_dirty_preds, wi, d_next), status = st_next };
-          sc' = sc1;
-          if !node_status_is_settled(waiter_get_status(sc1.status, wi))
-            && !get_bool(sc1.contam_propagated, wi, false) {
+          d_next = get_int(dp, wi, 0) + 1;
+          is_rc = node_status_is_ready_check(waiter_get_status(st, wi));
+          st_next = if w_scc < 0 && is_rc then waiter_set_status(st, wi, #pending) else st;
+          dp' = dsid.set_int(dp, wi, d_next);
+          st' = st_next;
+          if !node_status_is_settled(waiter_get_status(st_next, wi))
+            && !get_bool(s1_e.contam_propagated, wi, false) {
             qq' = qq.push(w);
           };
         };
       };
-      s' = step.sc;
+      s' = s1_e with { pe_dirty_preds = step.dp, status = step.st };
       q' = step.qq;
     };
   }.s
@@ -244,7 +249,8 @@ waiter_promote_reverse_pe_cone(
       can_enq = match st_u {
         #inReadyCheck -> true,
         #pending -> get_int(s1.unresolved_deps, ui, 1) == 0 && !get_bool(s1.poison_pending, ui, false),
-        _ -> false,
+        (#inReadyPe | #finalDynamic | #residualized | #pruned | #refused | #poisoned) -> false,
+        #finalStatic(_) -> false,
       };
       s2 = if can_enq {
         k = s1.keys[ui] else #outOfBounds -> def_k;

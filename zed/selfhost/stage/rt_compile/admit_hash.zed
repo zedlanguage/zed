@@ -35,37 +35,44 @@ local sort_pairs_2(xs: [(int, int)]) -> [(int, int)] {
       initial .cur = xs;
       initial width = 1;
       while width < n;
-      next = loop {
-        initial pos = 0;
-        initial .acc: [(int, int)] = [];
-        while pos < n;
-        mid = min_int(pos + width, n);
-        hi = min_int(pos + width * 2, n);
-        acc' = loop {
-          initial i = pos;
-          initial j = mid;
-          initial .o = acc;
-          while i < mid || j < hi;
-          if i < mid && j < hi {
-            (a0, a1) = cur[i] else #outOfBounds -> (0, 0);
-            (b0, b1) = cur[j] else #outOfBounds -> (0, 0);
-            if a0 < b0 || a0 == b0 && a1 <= b1 {
-              o' = o.push((a0, a1));
-              i' = i + 1;
-            } else {
-              o' = o.push((b0, b1));
-              j' = j + 1;
-            };
-          } else if i < mid {
-            o' = o.push(cur[i] else #outOfBounds -> (0, 0));
-            i' = i + 1;
+      next = loop k {
+        initial .out: [(int, int)] = [];
+        initial ia = 0;
+        initial mid = min_int(width, n);
+        initial ib = min_int(width, n);
+        initial hi = min_int(width * 2, n);
+        while k < n;
+        adv = ia >= mid && ib >= hi;
+        ia0 = if adv then hi else ia;
+        mid0 = if adv then min_int(hi + width, n) else mid;
+        ib0 = if adv then mid0 else ib;
+        hi0 = if adv then min_int(hi + width * 2, n) else hi;
+        if adv {
+          mid' = mid0;
+          hi' = hi0;
+        };
+        if ia0 < mid0 && ib0 < hi0 {
+          (a0, a1) = cur[ia0] else #outOfBounds -> (0, 0);
+          (b0, b1) = cur[ib0] else #outOfBounds -> (0, 0);
+          if a0 < b0 || a0 == b0 && a1 <= b1 {
+            out' = out.push((a0, a1));
+            ia' = ia0 + 1;
+            ib' = ib0;
           } else {
-            o' = o.push(cur[j] else #outOfBounds -> (0, 0));
-            j' = j + 1;
+            out' = out.push((b0, b1));
+            ia' = ia0;
+            ib' = ib0 + 1;
           };
-        }.o;
-        pos' = hi;
-      }.acc;
+        } else if ia0 < mid0 {
+          out' = out.push(cur[ia0] else #outOfBounds -> (0, 0));
+          ia' = ia0 + 1;
+          ib' = ib0;
+        } else {
+          out' = out.push(cur[ib0] else #outOfBounds -> (0, 0));
+          ia' = ia0;
+          ib' = ib0 + 1;
+        };
+      }.out;
       cur' = next;
       width' = width * 2;
     }.cur
@@ -80,38 +87,45 @@ local sort_triples(xs: [(int, int, int)]) -> [(int, int, int)] {
       initial .cur = xs;
       initial width = 1;
       while width < n;
-      next = loop {
-        initial pos = 0;
-        initial .acc: [(int, int, int)] = [];
-        while pos < n;
-        mid = min_int(pos + width, n);
-        hi = min_int(pos + width * 2, n);
-        acc' = loop {
-          initial i = pos;
-          initial j = mid;
-          initial .o = acc;
-          while i < mid || j < hi;
-          if i < mid && j < hi {
-            (a0, a1, a2) = cur[i] else #outOfBounds -> (0, 0, 0);
-            (b0, b1, b2) = cur[j] else #outOfBounds -> (0, 0, 0);
-            le = a0 < b0 || a0 == b0 && (a1 < b1 || a1 == b1 && a2 <= b2);
-            if le {
-              o' = o.push((a0, a1, a2));
-              i' = i + 1;
-            } else {
-              o' = o.push((b0, b1, b2));
-              j' = j + 1;
-            };
-          } else if i < mid {
-            o' = o.push(cur[i] else #outOfBounds -> (0, 0, 0));
-            i' = i + 1;
+      next = loop k {
+        initial .out: [(int, int, int)] = [];
+        initial ia = 0;
+        initial mid = min_int(width, n);
+        initial ib = min_int(width, n);
+        initial hi = min_int(width * 2, n);
+        while k < n;
+        adv = ia >= mid && ib >= hi;
+        ia0 = if adv then hi else ia;
+        mid0 = if adv then min_int(hi + width, n) else mid;
+        ib0 = if adv then mid0 else ib;
+        hi0 = if adv then min_int(hi + width * 2, n) else hi;
+        if adv {
+          mid' = mid0;
+          hi' = hi0;
+        };
+        if ia0 < mid0 && ib0 < hi0 {
+          (a0, a1, a2) = cur[ia0] else #outOfBounds -> (0, 0, 0);
+          (b0, b1, b2) = cur[ib0] else #outOfBounds -> (0, 0, 0);
+          le = a0 < b0 || a0 == b0 && (a1 < b1 || a1 == b1 && a2 <= b2);
+          if le {
+            out' = out.push((a0, a1, a2));
+            ia' = ia0 + 1;
+            ib' = ib0;
           } else {
-            o' = o.push(cur[j] else #outOfBounds -> (0, 0, 0));
-            j' = j + 1;
+            out' = out.push((b0, b1, b2));
+            ia' = ia0;
+            ib' = ib0 + 1;
           };
-        }.o;
-        pos' = hi;
-      }.acc;
+        } else if ia0 < mid0 {
+          out' = out.push(cur[ia0] else #outOfBounds -> (0, 0, 0));
+          ia' = ia0 + 1;
+          ib' = ib0;
+        } else {
+          out' = out.push(cur[ib0] else #outOfBounds -> (0, 0, 0));
+          ia' = ia0;
+          ib' = ib0 + 1;
+        };
+      }.out;
       cur' = next;
       width' = width * 2;
     }.cur
@@ -296,37 +310,44 @@ local sort_trig_keys(xs: [TrigHashKey]) -> [TrigHashKey] {
       initial .cur = xs;
       initial width = 1;
       while width < n;
-      next = loop {
-        initial pos = 0;
-        initial .acc: [TrigHashKey] = [];
-        while pos < n;
-        mid = min_int(pos + width, n);
-        hi = min_int(pos + width * 2, n);
-        acc' = loop {
-          initial i = pos;
-          initial j = mid;
-          initial .o = acc;
-          while i < mid || j < hi;
-          if i < mid && j < hi {
-            a = cur[i] else #outOfBounds -> def_tk;
-            b = cur[j] else #outOfBounds -> def_tk;
-            if trig_key_le(a, b) {
-              o' = o.push(a);
-              i' = i + 1;
-            } else {
-              o' = o.push(b);
-              j' = j + 1;
-            };
-          } else if i < mid {
-            o' = o.push(cur[i] else #outOfBounds -> def_tk);
-            i' = i + 1;
+      next = loop k {
+        initial .out: [TrigHashKey] = [];
+        initial ia = 0;
+        initial mid = min_int(width, n);
+        initial ib = min_int(width, n);
+        initial hi = min_int(width * 2, n);
+        while k < n;
+        adv = ia >= mid && ib >= hi;
+        ia0 = if adv then hi else ia;
+        mid0 = if adv then min_int(hi + width, n) else mid;
+        ib0 = if adv then mid0 else ib;
+        hi0 = if adv then min_int(hi + width * 2, n) else hi;
+        if adv {
+          mid' = mid0;
+          hi' = hi0;
+        };
+        if ia0 < mid0 && ib0 < hi0 {
+          a = cur[ia0] else #outOfBounds -> def_tk;
+          b = cur[ib0] else #outOfBounds -> def_tk;
+          if trig_key_le(a, b) {
+            out' = out.push(a);
+            ia' = ia0 + 1;
+            ib' = ib0;
           } else {
-            o' = o.push(cur[j] else #outOfBounds -> def_tk);
-            j' = j + 1;
+            out' = out.push(b);
+            ia' = ia0;
+            ib' = ib0 + 1;
           };
-        }.o;
-        pos' = hi;
-      }.acc;
+        } else if ia0 < mid0 {
+          out' = out.push(cur[ia0] else #outOfBounds -> def_tk);
+          ia' = ia0 + 1;
+          ib' = ib0;
+        } else {
+          out' = out.push(cur[ib0] else #outOfBounds -> def_tk);
+          ia' = ia0;
+          ib' = ib0 + 1;
+        };
+      }.out;
       cur' = next;
       width' = width * 2;
     }.cur

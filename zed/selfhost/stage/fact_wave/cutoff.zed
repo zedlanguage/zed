@@ -170,13 +170,17 @@ local apply_one_edited_seed(
       #notFound -> (fact_summary_empty(), digest_zero(), true),
       prev -> (prev.settled_facts, prev.settled_digest, false),
     };
+    ki0 = c.key_index;
+    ids0 = c.all_ids;
+    c_e = c with { key_index = Map(), all_ids = [] };
     ki1 = loop j {
-      initial .m = c.key_index;
+      initial .m = ki0;
       while j < seed.merged_keys.len;
       m' = match seed.merged_keys[j] { #outOfBounds -> m, k -> m.set(spec_key_map_str(k), seed.id) };
     }.m;
-    c1 = c with {
-      entries = c.entries.set(
+    ids1 = if is_new then ids0.push(seed.id) else ids0;
+    c1 = c_e with {
+      entries = c_e.entries.set(
         sk,
         CachedSpecEntry(
           id: seed.id,
@@ -189,7 +193,7 @@ local apply_one_edited_seed(
           clears_taints: seed.clears_taints,
         ),
       ),
-      all_ids = if is_new then c.all_ids.push(seed.id) else c.all_ids,
+      all_ids = ids1,
       key_index = ki1,
     };
     if ds.contains(sk) then (c1, rs, ds, cutoffs) else (c1, rs.push(seed.id), ds.set(sk, true), cutoffs)

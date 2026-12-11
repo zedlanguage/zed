@@ -38,7 +38,7 @@ get_stratum(xs: [ChangeStratum], idx: int) -> ChangeStratum = if idx >= 0 && idx
   xs[idx] else #outOfBounds -> #staticStratum
 } else { #staticStratum };
 
-/// Joins [s]/[sec]/[unt] into [vs] for SSA value [vid], appending [vid] to [changed] when updated.
+/// Joins [s]/[sec]/[unt] into [vs] for SSA value [vid], appending [vid] to [changed] when updated (`RC=1`).
 value_state_bump(
   vs: ValueState,
   vid: ValueId,
@@ -47,21 +47,22 @@ value_state_bump(
   unt: bool,
   changed: [ValueId],
 ) -> (ValueState, [ValueId]) {
-  if vid < 0 || vid >= vs.strata.len { (vs, changed) } else {
-    cur_s = get_stratum(vs.strata, vid);
-    cur_sec = get_bool_or(vs.secret, vid, false);
-    cur_unt = get_bool_or(vs.untrusted, vid, false);
+  { strata, secret, untrusted } = vs;
+  if vid < 0 || vid >= strata.len { (ValueState(strata:, secret:, untrusted:), changed) } else {
+    cur_s = get_stratum(strata, vid);
+    cur_sec = get_bool_or(secret, vid, false);
+    cur_unt = get_bool_or(untrusted, vid, false);
     ns: ChangeStratum = if sec then #hotTransient else stratum_join(cur_s, s);
     nsec = cur_sec || sec;
     nunt = cur_unt || unt;
     if !stratum_eq(ns, cur_s) || nsec != cur_sec || nunt != cur_unt {
       vs2 = ValueState(
-        strata: set_stratum(vs.strata, vid, ns),
-        secret: set_bool(vs.secret, vid, nsec),
-        untrusted: set_bool(vs.untrusted, vid, nunt),
+        strata: set_stratum(strata, vid, ns),
+        secret: set_bool(secret, vid, nsec),
+        untrusted: set_bool(untrusted, vid, nunt),
       );
       (vs2, changed.push(vid))
-    } else { (vs, changed) }
+    } else { (ValueState(strata:, secret:, untrusted:), changed) }
   }
 }
 

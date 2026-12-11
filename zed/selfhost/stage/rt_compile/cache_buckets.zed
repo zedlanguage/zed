@@ -25,7 +25,7 @@ local digest_eq_from(ab: [int], bb: [int], rem: int[0..=32]) -> bool = if rem <=
   idx = rem - 1;
   va = ab[idx] else #outOfBounds -> -1;
   vb = bb[idx] else #outOfBounds -> -2;
-  if va != vb then false else digest_eq_from(ab, bb, idx)
+  va == vb && digest_eq_from(ab, bb, idx)
 };
 
 /// Zero-allocation `O(1)` bytewise equality check on two 32-byte `Digest` values.

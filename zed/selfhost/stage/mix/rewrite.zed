@@ -119,17 +119,10 @@ apply_structural_rewrite(
   }
 }
 
-/// Slices UTF-8 string [s] by byte range `[lo..hi)` (ASCII-safe byte-indexed helper).
-local slice_utf8_bytes(s: Utf8String, lo: int, hi: int) -> Utf8String {
-  if lo < 0 || hi < lo || hi > s.byte_len { "" } else {
-    raw = loop i {
-      initial .acc = Bytes();
-      while i < hi - lo;
-      acc' = acc ++ Bytes(s.byte_at(lo + i) else #outOfBounds -> 0);
-    }.acc;
-    str_from_bytes(raw) else #badEncoding -> ""
-  }
-}
+/// Slices UTF-8 string [s] by byte range `[lo..hi)` in `O(1)` via zero-copy `Bytes.slice`.
+local slice_utf8_bytes(s: Utf8String, lo: int, hi: int) -> Utf8String = if lo < 0
+  || hi < lo
+  || hi > s.byte_len then "" else (str_from_bytes(s.bytes().slice(lo, hi)) else #badEncoding -> "");
 
 /// Applies sorted non-overlapping byte-offset [edits] onto [source].
 local apply_edits_bytes(source: Utf8String, edits: [RewriteEdit]) -> Utf8String {
@@ -162,12 +155,12 @@ local find_non_overlapping_edits(
     while i < roots.len;
     s' = s.push(roots[roots.len - 1 - i] else #outOfBounds -> 0);
   }.s;
+  empty_w: [ExprId] = [];
   raw_edits = loop {
     initial work = work0;
     initial .edits: [RewriteEdit] = [];
     while work.len > 0;
-    eid = work[work.len - 1] else #outOfBounds -> 0;
-    rest = work.slice(0, work.len - 1);
+    (rest, eid) = work.pop() else #empty -> (empty_w, 0);
     matched_ed: RewriteEdit | #none = match match_expr_pattern(
       target_arena,
       eid,
@@ -228,37 +221,44 @@ local sort_edits(xs: [RewriteEdit]) -> [RewriteEdit] {
       initial .cur = xs;
       initial width = 1;
       while width < n;
-      next = loop {
-        initial pos = 0;
-        initial .acc: [RewriteEdit] = [];
-        while pos < n;
-        mid = min_int(pos + width, n);
-        hi = min_int(pos + width * 2, n);
-        acc' = loop {
-          initial i = pos;
-          initial j = mid;
-          initial .o = acc;
-          while i < mid || j < hi;
-          if i < mid && j < hi {
-            a = cur[i] else #outOfBounds -> def_e;
-            b = cur[j] else #outOfBounds -> def_e;
-            if a.lo < b.lo || a.lo == b.lo && a.hi <= b.hi {
-              o' = o.push(a);
-              i' = i + 1;
-            } else {
-              o' = o.push(b);
-              j' = j + 1;
-            };
-          } else if i < mid {
-            o' = o.push(cur[i] else #outOfBounds -> def_e);
-            i' = i + 1;
+      next = loop k {
+        initial .out: [RewriteEdit] = [];
+        initial ia = 0;
+        initial mid = min_int(width, n);
+        initial ib = min_int(width, n);
+        initial hi = min_int(width * 2, n);
+        while k < n;
+        adv = ia >= mid && ib >= hi;
+        ia0 = if adv then hi else ia;
+        mid0 = if adv then min_int(hi + width, n) else mid;
+        ib0 = if adv then mid0 else ib;
+        hi0 = if adv then min_int(hi + width * 2, n) else hi;
+        if adv {
+          mid' = mid0;
+          hi' = hi0;
+        };
+        if ia0 < mid0 && ib0 < hi0 {
+          a = cur[ia0] else #outOfBounds -> def_e;
+          b = cur[ib0] else #outOfBounds -> def_e;
+          if a.lo < b.lo || a.lo == b.lo && a.hi <= b.hi {
+            out' = out.push(a);
+            ia' = ia0 + 1;
+            ib' = ib0;
           } else {
-            o' = o.push(cur[j] else #outOfBounds -> def_e);
-            j' = j + 1;
+            out' = out.push(b);
+            ia' = ia0;
+            ib' = ib0 + 1;
           };
-        }.o;
-        pos' = hi;
-      }.acc;
+        } else if ia0 < mid0 {
+          out' = out.push(cur[ia0] else #outOfBounds -> def_e);
+          ia' = ia0 + 1;
+          ib' = ib0;
+        } else {
+          out' = out.push(cur[ib0] else #outOfBounds -> def_e);
+          ia' = ia0;
+          ib' = ib0 + 1;
+        };
+      }.out;
       cur' = next;
       width' = width * 2;
     }.cur
@@ -266,28 +266,27 @@ local sort_edits(xs: [RewriteEdit]) -> [RewriteEdit] {
 }
 
 /// Returns `true` when byte [b] can start an identifier (`A-Z`, `a-z`, `_`).
-local is_ident_start(b: int) -> bool = b >= 65 && b <= 90 || b >= 97 && b <= 122 || b == 95;
+local is_ident_start(b: int[0..=255]) -> bool = b is int[65..=90, 95, 97..=122];
 
 /// Returns `true` when byte [b] can continue an identifier (`A-Z`, `a-z`, `0-9`, `_`).
-local is_ident_cont(b: int) -> bool = is_ident_start(b) || b >= 48 && b <= 57;
+local is_ident_cont(b: int[0..=255]) -> bool = b is int[48..=57, 65..=90, 95, 97..=122];
 
-/// Rewrites `$Name` metavariables outside string literals into `__zed_mv_Name`.
+/// Rewrites `$Name` metavariables outside string literals into `__zed_mv_Name` in `O(n)`.
 local preprocess_metavars(src: Utf8String) -> (Utf8String, [(Utf8String, Utf8String)]) {
-  n = src.byte_len;
+  bs = src.bytes();
+  n = bs.len;
   res = loop {
     initial i = 0;
     initial in_str = false;
-    initial .out_b = Bytes();
+    initial .seg_start = 0;
+    initial .out = "";
     initial .found: [(Utf8String, Utf8String)] = [];
     while i < n;
-    b = src.byte_at(i) else #outOfBounds -> 0;
+    b = bs[i] else #outOfBounds -> 0;
     if in_str {
       if b == 92 && i + 1 < n {
-        b2 = src.byte_at(i + 1) else #outOfBounds -> 0;
-        out_b' = out_b ++ Bytes(b) ++ Bytes(b2);
         i' = i + 2;
       } else {
-        out_b' = out_b ++ Bytes(b);
         if b == 34 {
           in_str' = false;
         };
@@ -295,26 +294,31 @@ local preprocess_metavars(src: Utf8String) -> (Utf8String, [(Utf8String, Utf8Str
       };
     } else if b == 34 {
       in_str' = true;
-      out_b' = out_b ++ Bytes(b);
       i' = i + 1;
-    } else if b == 36 && i + 1 < n && is_ident_start(src.byte_at(i + 1) else #outOfBounds -> 0) {
+    } else if b == 36 && i + 1 < n && is_ident_start(bs[i + 1] else #outOfBounds -> 0) {
       end_i = loop {
         initial .k = i + 1;
-        while k < n && is_ident_cont(src.byte_at(k) else #outOfBounds -> 0);
+        while k < n && is_ident_cont(bs[k] else #outOfBounds -> 0);
         k' = k + 1;
       }.k;
-      raw = slice_utf8_bytes(src, i, end_i);
-      name = slice_utf8_bytes(src, i + 1, end_i);
+      prefix = if i > seg_start { str_from_bytes(bs.slice(seg_start, i)) else #badEncoding -> "" } else {
+        ""
+      };
+      raw = str_from_bytes(bs.slice(i, end_i)) else #badEncoding -> "";
+      name = str_from_bytes(bs.slice(i + 1, end_i)) else #badEncoding -> "";
       synth = "__zed_mv_" ++ name;
-      out_b' = out_b ++ synth.bytes();
+      out' = out ++ prefix ++ synth;
+      seg_start' = end_i;
       found' = found.push((synth, raw));
       i' = end_i;
     } else {
-      out_b' = out_b ++ Bytes(b);
       i' = i + 1;
     };
   };
-  (str_from_bytes(res.out_b) else #badEncoding -> src, res.found)
+  final_src = if res.seg_start == 0 { src } else if res.seg_start < n {
+    res.out ++ (str_from_bytes(bs.slice(res.seg_start, n)) else #badEncoding -> "")
+  } else { res.out };
+  (final_src, res.found)
 }
 
 /// Collects body expression roots for [scope_decl] (or all top-level callables/bindings when `#none`).
@@ -382,7 +386,7 @@ local render_template(
   }
 }
 
-/// Scans [template] substituting `$Name` occurrences outside strings.
+/// Scans [template] substituting `$Name` occurrences outside strings in `O(n)`.
 local render_template_walk(
   template: Utf8String,
   tpl_needs_parens: bool,
@@ -391,20 +395,19 @@ local render_template_walk(
   source: Utf8String,
   arena: AstArena,
 ) -> Utf8String {
-  n = template.byte_len;
-  out_b = loop {
+  bs = template.bytes();
+  n = bs.len;
+  res = loop {
     initial i = 0;
     initial in_str = false;
-    initial .acc = Bytes();
+    initial .seg_start = 0;
+    initial .acc = "";
     while i < n;
-    b = template.byte_at(i) else #outOfBounds -> 0;
+    b = bs[i] else #outOfBounds -> 0;
     if in_str {
       if b == 92 && i + 1 < n {
-        b2 = template.byte_at(i + 1) else #outOfBounds -> 0;
-        acc' = acc ++ Bytes(b) ++ Bytes(b2);
         i' = i + 2;
       } else {
-        acc' = acc ++ Bytes(b);
         if b == 34 {
           in_str' = false;
         };
@@ -412,15 +415,17 @@ local render_template_walk(
       };
     } else if b == 34 {
       in_str' = true;
-      acc' = acc ++ Bytes(b);
       i' = i + 1;
-    } else if b == 36 && i + 1 < n && is_ident_start(template.byte_at(i + 1) else #outOfBounds -> 0) {
+    } else if b == 36 && i + 1 < n && is_ident_start(bs[i + 1] else #outOfBounds -> 0) {
       end_i = loop {
         initial .k = i + 1;
-        while k < n && is_ident_cont(template.byte_at(k) else #outOfBounds -> 0);
+        while k < n && is_ident_cont(bs[k] else #outOfBounds -> 0);
         k' = k + 1;
       }.k;
-      raw = slice_utf8_bytes(template, i, end_i);
+      prefix = if i > seg_start { str_from_bytes(bs.slice(seg_start, i)) else #badEncoding -> "" } else {
+        ""
+      };
+      raw = str_from_bytes(bs.slice(i, end_i)) else #badEncoding -> "";
       sub = match bindings.get(raw) {
         #notFound -> raw,
         eid -> match arena_expr_span(arena, eid) {
@@ -431,14 +436,16 @@ local render_template_walk(
           },
         },
       };
-      acc' = acc ++ sub.bytes();
+      acc' = acc ++ prefix ++ sub;
+      seg_start' = end_i;
       i' = end_i;
     } else {
-      acc' = acc ++ Bytes(b);
       i' = i + 1;
     };
-  }.acc;
-  out = str_from_bytes(out_b) else #badEncoding -> template;
+  };
+  out = if res.seg_start == 0 { template } else if res.seg_start < n {
+    res.acc ++ (str_from_bytes(bs.slice(res.seg_start, n)) else #badEncoding -> "")
+  } else { res.acc };
   if allow_outer_parens && tpl_needs_parens then "(" ++ out ++ ")" else out
 }
 

@@ -271,12 +271,12 @@ local apply_callable_seeds(
 /// Returns `true` when [root] contains a `@cryptosafe` annotation or `with cryptosafe` facet.
 local expr_has_cryptosafe(ast: AstArena, root: ExprId, interner: StringInterner) -> bool {
   def_an = Annot(name: sym_id(0), args: [], has_parens: false, span: span_synthetic());
+  empty_stk: [ExprId] = [];
   loop {
     initial stack: [ExprId] = [root];
     initial .found = false;
     while stack.len > 0 && !found;
-    eid = stack[stack.len - 1] else #outOfBounds -> 0;
-    rest = stack.slice(0, stack.len - 1);
+    (rest, eid) = stack.pop() else #empty -> (empty_stk, 0);
     hit = match arena_expr(ast, eid) {
       #withFacet(wf) -> interner_resolve(interner, wf.facet) == "cryptosafe",
       #annotated(an) -> loop i {
@@ -308,12 +308,12 @@ local ast_type_has_taint(
   def_fld = TypeField(name: sym_id(0), ty: 0, span: span_synthetic());
   def_ta = TypeArg(name: #none, ty: 0);
   def_ap = ArrowParam(name: #none, ty: 0);
+  empty_stk: [TypeId] = [];
   loop {
     initial stack: [TypeId] = [root];
     initial .found = false;
     while stack.len > 0 && !found;
-    tid = stack[stack.len - 1] else #outOfBounds -> 0;
-    rest = stack.slice(0, stack.len - 1);
+    (rest, tid) = stack.pop() else #empty -> (empty_stk, 0);
     f_hit = match arena_type_facets(ast, tid) {
       #none -> false,
       fs -> loop i {

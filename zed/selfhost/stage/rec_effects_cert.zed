@@ -55,7 +55,7 @@ struct CertBuildCtx {
 }
 
 /// Groups analyzed callable definitions in `table.def_order` into exact SCCs ordered callee-first (including
-/// direct calls and value-position callable refs `fn_refs`, `R4-R7-U1`).
+/// direct calls and value-position callable refs `fn_refs`).
 ///
 /// Mirrors `crates/zed-stage/src/rec_effects_cert.rs::group_verdicts_into_sccs`.
 group_verdicts_into_sccs(table: TerminationTable, decl_info: Map(int, DeclCertInfo)) -> [[DefId]] {

@@ -420,18 +420,21 @@ rw_step_else_handle(
       span:,
     ),
   );
+  fc0 = rw3.fold_cache;
+  st0 = rw3.stack;
+  rw3_e = rw3 with { stack = [] };
   pushed = loop {
     initial i = all_pairs.len - 1;
-    initial .fc = rw3.fold_cache;
-    initial .st = rw3.stack.push(#region(parent)).push(#finish(fin));
+    initial .fc = fc0;
+    initial .st = st0.push(#region(parent)).push(#finish(fin));
     while i >= 0;
     (sr, dr) = all_pairs[i] else #outOfBounds -> (0, 0);
-    (fc1, nodes) = fold_cache_topo_vec(fc, rw3.src, sr);
+    (fc1, nodes) = fold_cache_topo_vec(fc, rw3_e.src, sr);
     fc' = fc1;
     st' = st.push(#region(region_work_normal(sr, dr, nodes)));
     i' = i - 1;
   };
-  rw3 with { fold_cache = pushed.fc, stack = pushed.st }
+  rw3_e with { fold_cache = pushed.fc, stack = pushed.st }
 }
 
 /// Rewrites `#parBool(op, full_scan, branches)`.

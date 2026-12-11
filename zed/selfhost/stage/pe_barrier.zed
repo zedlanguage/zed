@@ -25,6 +25,8 @@ import stage.p2_core.dag_types.{
   compile_dag_analyze,
   compile_dag_compute_iterable_wto,
   compile_dag_len,
+  node_status_is_ready_check,
+  node_status_is_ready_pe,
 };
 
 import stage.pe_barrier_ops.{
@@ -154,11 +156,10 @@ local step_pe_item(
   on_pe: (CompileDag, CompileNodeId) -> PeOutcome,
 ) -> PeBarrierScheduler {
   id = CompileNodeId(raw: item.node);
-  is_ready = match pe_get_status(s1.status, id.raw) { #inReadyPe -> true, _ -> false };
+  is_ready = node_status_is_ready_pe(pe_get_status(s1.status, id.raw));
   if !is_ready { s1 } else {
-    s2 = s1 with {
-      pe_executions = dsid.set_int(s1.pe_executions, id.raw, get_int(s1.pe_executions, id.raw, 0) + 1),
-    };
+    next_pe = get_int(s1.pe_executions, id.raw, 0) + 1;
+    s2 = s1 with { pe_executions = dsid.set_int(s1.pe_executions, id.raw, next_pe) };
     match on_pe(dag, id) {
       #evaluated(v) -> pe_settle_node(s2, dag, id, #finalStatic(v)),
       #residualized -> pe_settle_node(s2, dag, id, #residualized),
@@ -180,20 +181,25 @@ local step_check_item(
   on_scc: (CompileDag, [CompileNodeId], [WtoElem]) -> bool,
 ) -> PeBarrierScheduler {
   id = CompileNodeId(raw: item.node);
-  is_ready = match pe_get_status(s1.status, id.raw) { #inReadyCheck -> true, _ -> false };
+  is_ready = node_status_is_ready_check(pe_get_status(s1.status, id.raw));
   if !is_ready { s1 } else {
     scc_idx = get_int(s1.analysis.node_iterable_scc, id.raw, -1);
     if scc_idx >= 0 {
       if get_bool(s1.scc_solved, scc_idx, true) { s1 } else {
         empty_ms: [CompileNodeId] = [];
         ms = s1.analysis.iterable_sccs[scc_idx] else #outOfBounds -> empty_ms;
+        ce0 = s1.check_executions;
+        s1_e = s1 with { check_executions = [] };
         chk1 = loop k {
-          initial .ce = s1.check_executions;
+          initial .ce = ce0;
           while k < ms.len;
           mi = (ms[k] else #outOfBounds -> CompileNodeId(raw: 0)).raw;
           ce' = dsid.set_int(ce, mi, get_int(ce, mi, 0) + 1);
         }.ce;
-        s2 = s1 with { scc_solved = dsid.set_bool(s1.scc_solved, scc_idx, true), check_executions = chk1 };
+        s2 = s1_e with {
+          scc_solved = dsid.set_bool(s1_e.scc_solved, scc_idx, true),
+          check_executions = chk1,
+        };
         wto = compile_dag_compute_iterable_wto(dag, ms);
         ok = on_scc(dag, ms, wto);
         loop k {
@@ -204,13 +210,8 @@ local step_check_item(
         }.sc
       }
     } else {
-      s2 = s1 with {
-        check_executions = dsid.set_int(
-          s1.check_executions,
-          id.raw,
-          get_int(s1.check_executions, id.raw, 0) + 1,
-        ),
-      };
+      next_ck = get_int(s1.check_executions, id.raw, 0) + 1;
+      s2 = s1 with { check_executions = dsid.set_int(s1.check_executions, id.raw, next_ck) };
       match on_check(dag, id) {
         #settledDynamic -> pe_settle_node(s2, dag, id, #finalDynamic),
         #settledStatic(v) -> pe_settle_node(s2, dag, id, #finalStatic(v)),

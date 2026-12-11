@@ -242,7 +242,7 @@ local finish_staged_summary(
 }
 
 /// Full interleaved staging pipeline with explicit `cpu_tiers`, optional `explicit_roots` tree-shake policy,
-/// and optional post-quiescence `decides_input` verification (`R9-04b/tree-shake-selfhost`).
+/// and optional post-quiescence `decides_input` verification (`design/05-02 §2.10`).
 ///
 /// Mirrors `crates/zed-stage/src/pipeline.rs::compile_parsed_unit_with_intrinsics`.
 run_staged_pipeline_full(

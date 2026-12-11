@@ -61,12 +61,14 @@ local waiter_settle_inner(
   if node_status_is_settled(waiter_get_status(sched0.status, i)) { (sched0, deferred0) } else {
     empty_ws: [CompileNodeId] = [];
     w_len = (sched0.waiters[i] else #outOfBounds -> empty_ws).len;
-    s1 = sched0 with {
+    ws0 = sched0.waiters;
+    s0 = sched0 with {
       is_pe_node = dsid.set_bool(sched0.is_pe_node, i, false),
       status = waiter_set_status(sched0.status, i, next_status),
       waiter_wakeups = sched0.waiter_wakeups + w_len,
-      waiters = if w_len > 0 then waiter_set_list(sched0.waiters, i, empty_ws) else sched0.waiters,
+      waiters = [],
     };
+    s1 = s0 with { waiters = if w_len > 0 then waiter_set_list(ws0, i, empty_ws) else ws0 };
     (s2, def1) = if get_bool(s1.contam_propagated, i, false) {
       waiter_clear_pe_dirty(s1, dag, id, deferred0)
     } else { (s1, deferred0) };
@@ -109,21 +111,23 @@ waiter_drain_poison(
         qq' = qq.push(deferred[j] else #outOfBounds -> CompileNodeId(raw: 0));
       }.qq;
       outs = compile_dag_outgoing(dag, u);
+      pp0 = s1.poison_pending;
+      s1_e = s1 with { poison_pending = [] };
       step = loop k {
-        initial .sc = s1;
+        initial .pp = pp0;
         initial .qq = q_def;
         while k < outs.len;
         w = (outs[k] else #outOfBounds -> DagEdge(target: CompileNodeId(raw: -1), kind: #hardDep)).target;
         wi = w.raw;
-        if !node_status_is_settled(waiter_get_status(sc.status, wi)) {
-          if get_int(sc.pe_dirty_preds, wi, 0) > 0 {
-            sc' = sc with { poison_pending = dsid.set_bool(sc.poison_pending, wi, true) };
+        if !node_status_is_settled(waiter_get_status(s1_e.status, wi)) {
+          if get_int(s1_e.pe_dirty_preds, wi, 0) > 0 {
+            pp' = dsid.set_bool(pp, wi, true);
           } else {
             qq' = qq.push(w);
           };
         };
       };
-      s' = step.sc;
+      s' = s1_e with { poison_pending = step.pp };
       q' = step.qq;
     };
   }.s
@@ -156,20 +160,22 @@ waiter_prune_roots(
     if !node_status_is_settled(waiter_get_status(s.status, u.raw)) {
       s1 = waiter_settle_node(s, dag, u, #pruned);
       outs = compile_dag_outgoing(dag, u);
+      pr0 = s1.pruned_in_preds;
+      s1_e = s1 with { pruned_in_preds = [] };
       step = loop k {
-        initial .sc = s1;
+        initial .pr = pr0;
         initial .qq = q;
         while k < outs.len;
         w = (outs[k] else #outOfBounds -> DagEdge(target: CompileNodeId(raw: -1), kind: #hardDep)).target;
         wi = w.raw;
-        p_next = get_int(sc.pruned_in_preds, wi, 0) + 1;
-        sc' = sc with { pruned_in_preds = dsid.set_int(sc.pruned_in_preds, wi, p_next) };
+        p_next = get_int(pr, wi, 0) + 1;
+        pr' = dsid.set_int(pr, wi, p_next);
         if p_next == compile_dag_incoming(dag, w).len
-          && !node_status_is_settled(waiter_get_status(sc.status, wi)) {
+          && !node_status_is_settled(waiter_get_status(s1_e.status, wi)) {
           qq' = qq.push(w);
         };
       };
-      s' = step.sc;
+      s' = s1_e with { pruned_in_preds = step.pr };
       q' = step.qq;
     };
   }.s
@@ -387,23 +393,15 @@ local attach_demand_edge_and_waiter(
   ekey = pack_u32_pair_tag(ti, req_i, edge_kind_tag(req.edge_kind));
   (s1, d1) = if !sched0.edge_set.contains(ekey) {
     dag1 = compile_dag_add_edge(dag0, req.target, requester, req.edge_kind);
+    next_ud = get_int(sched0.unresolved_deps, req_i, 0) + 1;
     sc_base = sched0 with {
       edge_set = sched0.edge_set.set(ekey, true),
       dynamic_demands_added = sched0.dynamic_demands_added + 1,
-      unresolved_deps = dsid.set_int(
-        sched0.unresolved_deps,
-        req_i,
-        get_int(sched0.unresolved_deps, req_i, 0) + 1,
-      ),
+      unresolved_deps = dsid.set_int(sched0.unresolved_deps, req_i, next_ud),
     };
     sc_pe = if get_bool(sc_base.contam_propagated, ti, false) || get_bool(sc_base.is_pe_node, ti, false) {
-      sc_d = sc_base with {
-        pe_dirty_preds = dsid.set_int(
-          sc_base.pe_dirty_preds,
-          req_i,
-          get_int(sc_base.pe_dirty_preds, req_i, 0) + 1,
-        ),
-      };
+      next_dp = get_int(sc_base.pe_dirty_preds, req_i, 0) + 1;
+      sc_d = sc_base with { pe_dirty_preds = dsid.set_int(sc_base.pe_dirty_preds, req_i, next_dp) };
       waiter_propagate_contam(sc_d, dag1, requester)
     } else { sc_base };
     (sc_pe, dag1)

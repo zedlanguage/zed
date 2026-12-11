@@ -161,28 +161,31 @@ cf_charge_node(f: CandidateFolder, extra_bytes: int) -> (CandidateFolder, bool) 
 
 /// Advances the per-function stamp and clears touched lazy constants and metadata lists.
 cf_begin_fn_stamp(f: CandidateFolder) -> CandidateFolder {
+  lc0 = f.lazy_consts;
+  tc = f.touched_consts;
+  f_e = f with { lazy_consts = Map(), touched_consts = [] };
   lc1 = loop i {
-    initial .m = f.lazy_consts;
-    while i < f.touched_consts.len;
-    m' = m.remove(get_int(f.touched_consts, i, -1));
+    initial .m = lc0;
+    while i < tc.len;
+    m' = m.remove(get_int(tc, i, -1));
   }.m;
-  f with {
-    cur_stamp = f.cur_stamp + 1,
+  f_e with {
+    cur_stamp = f_e.cur_stamp + 1,
     lazy_consts = lc1,
-    touched_consts = [],
     closure_params = Map(),
     touched_remaps = [],
     touched_keypaths = [],
   }
 }
 
-/// Binds `old -> new_v` under `f.cur_stamp`.
+/// Binds `old -> new_v` under `f.cur_stamp` with `RC=1` in-place reuse.
 cf_set_val(f: CandidateFolder, old: ValueId, new_v: ValueId) -> CandidateFolder {
   if old >= 0 && old < f.val_stamp.len {
-    f with {
-      val_stamp = dsid.set_int(f.val_stamp, old, f.cur_stamp),
-      val_map = dsid.set_int(f.val_map, old, new_v),
-    }
+    vs0 = f.val_stamp;
+    vm0 = f.val_map;
+    st = f.cur_stamp;
+    f_e = f with { val_stamp = [], val_map = [] };
+    f_e with { val_stamp = dsid.set_int(vs0, old, st), val_map = dsid.set_int(vm0, old, new_v) }
   } else { f }
 }
 
@@ -193,14 +196,19 @@ cf_get_val(f: CandidateFolder, old: ValueId) -> int {
   } else { -1 }
 }
 
-/// Binds `old -> new_n` under `f.cur_stamp` and records touched remaps.
+/// Binds `old -> new_n` under `f.cur_stamp` and records touched remaps with `RC=1` in-place reuse.
 cf_set_node(f: CandidateFolder, old: NodeId, new_n: NodeId) -> CandidateFolder {
   if old >= 0 && old < f.node_stamp.len {
-    tr1 = if f.remaps_by_node.contains(old) then f.touched_remaps.push(old) else f.touched_remaps;
-    f with {
-      node_stamp = dsid.set_int(f.node_stamp, old, f.cur_stamp),
-      node_map = dsid.set_int(f.node_map, old, new_n),
-      touched_remaps = tr1,
+    ns0 = f.node_stamp;
+    nm0 = f.node_map;
+    tr0 = f.touched_remaps;
+    st = f.cur_stamp;
+    has_remap = f.remaps_by_node.contains(old);
+    f_e = f with { node_stamp = [], node_map = [], touched_remaps = [] };
+    f_e with {
+      node_stamp = dsid.set_int(ns0, old, st),
+      node_map = dsid.set_int(nm0, old, new_n),
+      touched_remaps = if has_remap then tr0.push(old) else tr0,
     }
   } else { f }
 }

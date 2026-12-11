@@ -30,14 +30,22 @@ struct RegionWorklist {
   head: int,
 }
 
-/// Enqueues [nid] onto [wl] when not already queued.
+/// Enqueues [nid] onto [wl] when not already queued (`RC=1`).
 wl_enqueue(wl: RegionWorklist, nid: NodeId) -> RegionWorklist {
-  if nid >= 0 && nid < wl.in_queue.len && !get_bool_or(wl.in_queue, nid, true) {
-    wl with { in_queue = set_bool(wl.in_queue, nid, true), queue = wl.queue.push(nid) }
-  } else { wl }
+  { ctrl_strata, ctrl_secret, ctrl_untrusted, in_queue, queue, head } = wl;
+  if nid >= 0 && nid < in_queue.len && !get_bool_or(in_queue, nid, true) {
+    RegionWorklist(
+      ctrl_strata:,
+      ctrl_secret:,
+      ctrl_untrusted:,
+      in_queue: set_bool(in_queue, nid, true),
+      queue: queue.push(nid),
+      head:,
+    )
+  } else { RegionWorklist(ctrl_strata:, ctrl_secret:, ctrl_untrusted:, in_queue:, queue:, head:) }
 }
 
-/// Bumps control-dependence stratum/taint for region [rid] and re-queues its nodes on change.
+/// Bumps control-dependence stratum/taint for region [rid] and re-queues its nodes on change (`RC=1`).
 wl_bump_region(
   wl: RegionWorklist,
   m: ZirModule,
@@ -46,27 +54,41 @@ wl_bump_region(
   sec: bool,
   unt: bool,
 ) -> RegionWorklist {
-  if rid < 0 || rid >= wl.ctrl_strata.len { wl } else {
-    cur_s = get_stratum(wl.ctrl_strata, rid);
-    cur_sec = get_bool_or(wl.ctrl_secret, rid, false);
-    cur_unt = get_bool_or(wl.ctrl_untrusted, rid, false);
+  { ctrl_strata, ctrl_secret, ctrl_untrusted, in_queue, queue, head } = wl;
+  if rid < 0 || rid >= ctrl_strata.len {
+    RegionWorklist(ctrl_strata:, ctrl_secret:, ctrl_untrusted:, in_queue:, queue:, head:)
+  } else {
+    cur_s = get_stratum(ctrl_strata, rid);
+    cur_sec = get_bool_or(ctrl_secret, rid, false);
+    cur_unt = get_bool_or(ctrl_untrusted, rid, false);
     ns: ChangeStratum = if sec then #hotTransient else stratum_join(cur_s, s);
     nsec = cur_sec || sec;
     nunt = cur_unt || unt;
     if !stratum_eq(ns, cur_s) || nsec != cur_sec || nunt != cur_unt {
-      wl1 = wl with {
-        ctrl_strata = set_stratum(wl.ctrl_strata, rid, ns),
-        ctrl_secret = set_bool(wl.ctrl_secret, rid, nsec),
-        ctrl_untrusted = set_bool(wl.ctrl_untrusted, rid, nunt),
-      };
+      cs1 = set_stratum(ctrl_strata, rid, ns);
+      csec1 = set_bool(ctrl_secret, rid, nsec);
+      cunt1 = set_bool(ctrl_untrusted, rid, nunt);
       def_reg: Region = Region(kind: #function, params: [], nodes: [], results: []);
       reg = m.regions[rid] else #outOfBounds -> def_reg;
-      loop i {
-        initial .w = wl1;
+      enq = loop i {
+        initial .iq = in_queue;
+        initial .q = queue;
         while i < reg.nodes.len;
-        w' = wl_enqueue(w, reg.nodes[i] else #outOfBounds -> -1);
-      }.w
-    } else { wl }
+        nid = reg.nodes[i] else #outOfBounds -> -1;
+        if nid >= 0 && nid < iq.len && !get_bool_or(iq, nid, true) {
+          iq' = set_bool(iq, nid, true);
+          q' = q.push(nid);
+        };
+      };
+      RegionWorklist(
+        ctrl_strata: cs1,
+        ctrl_secret: csec1,
+        ctrl_untrusted: cunt1,
+        in_queue: enq.iq,
+        queue: enq.q,
+        head:,
+      )
+    } else { RegionWorklist(ctrl_strata:, ctrl_secret:, ctrl_untrusted:, in_queue:, queue:, head:) }
   }
 }
 

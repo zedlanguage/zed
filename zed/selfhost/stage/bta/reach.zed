@@ -217,23 +217,27 @@ local drain_region_dfs(m: ZirModule, stk0: [DfsFrame], vis0: BitSet, meta0: Regi
 ) {
   def_fr = DfsFrame(is_exit: true, rid: -1, parent: -1, fid: -1, enc_lam: #none);
   def_reg: Region = Region(kind: #function, params: [], nodes: [], results: []);
+  { owner_func, tin, tout, enclosing_lambda, post_order, subtree_summary } = meta0;
+  r_len = tin.len;
+  empty_stk: [DfsFrame] = [];
   res = loop {
     initial stk = stk0;
     initial .vis = vis0;
-    initial .meta = meta0;
+    initial .of = owner_func;
+    initial .ti = tin;
+    initial .to = tout;
+    initial .el = enclosing_lambda;
+    initial .po = post_order;
     initial .timer = timer0;
     while stk.len > 0;
-    fr = stk[stk.len - 1] else #outOfBounds -> def_fr;
-    rest = stk.slice(0, stk.len - 1);
+    (rest, fr) = stk.pop() else #empty -> (empty_stk, def_fr);
     if fr.is_exit {
       t1 = timer + 1;
       timer' = t1;
-      meta' = meta with {
-        tout = set_int(meta.tout, fr.rid, t1),
-        post_order = meta.post_order.push((fr.rid, fr.parent)),
-      };
+      to' = set_int(to, fr.rid, t1);
+      po' = po.push((fr.rid, fr.parent));
       stk' = rest;
-    } else if fr.rid < 0 || fr.rid >= meta.tin.len {
+    } else if fr.rid < 0 || fr.rid >= r_len {
       stk' = rest;
     } else {
       (v1, inserted) = bitset_insert(vis, fr.rid);
@@ -243,11 +247,9 @@ local drain_region_dfs(m: ZirModule, stk0: [DfsFrame], vis0: BitSet, meta0: Regi
         vis' = v1;
         t1 = timer + 1;
         timer' = t1;
-        meta' = meta with {
-          owner_func = set_int(meta.owner_func, fr.rid, fr.fid),
-          enclosing_lambda = set_enc_lam(meta.enclosing_lambda, fr.rid, fr.enc_lam),
-          tin = set_int(meta.tin, fr.rid, t1),
-        };
+        of' = set_int(of, fr.rid, fr.fid);
+        el' = set_enc_lam(el, fr.rid, fr.enc_lam);
+        ti' = set_int(ti, fr.rid, t1);
         with_exit = rest.push(
           DfsFrame(is_exit: true, rid: fr.rid, parent: fr.parent, fid: fr.fid, enc_lam: #none),
         );
@@ -256,7 +258,15 @@ local drain_region_dfs(m: ZirModule, stk0: [DfsFrame], vis0: BitSet, meta0: Regi
       };
     };
   };
-  (res.vis, res.meta, res.timer)
+  meta_out = RegionTreeMeta(
+    owner_func: res.of,
+    tin: res.ti,
+    tout: res.to,
+    enclosing_lambda: res.el,
+    post_order: res.po,
+    subtree_summary:,
+  );
+  (res.vis, meta_out, res.timer)
 }
 
 /// Collects `Gamma` nodes whose scrutinee is a `#staticBt` hint or proof witness.

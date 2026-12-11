@@ -271,37 +271,46 @@ sort_heap_items(xs: [HeapItem]) -> [HeapItem] {
       initial .cur = xs;
       initial width = 1;
       while width < n;
-      next = loop {
-        initial pos = 0;
-        initial .acc: [HeapItem] = [];
-        while pos < n;
-        mid = if pos + width < n then pos + width else n;
-        hi = if pos + width * 2 < n then pos + width * 2 else n;
-        acc' = loop {
-          initial ia = pos;
-          initial ib = mid;
-          initial .out = acc;
-          while ia < mid || ib < hi;
-          if ia >= mid {
-            out' = out.push(cur[ib] else #outOfBounds -> def_h);
-            ib' = ib + 1;
-          } else if ib >= hi {
-            out' = out.push(cur[ia] else #outOfBounds -> def_h);
-            ia' = ia + 1;
+      w0 = if width < n then width else n;
+      h0 = if width * 2 < n then width * 2 else n;
+      next = loop k {
+        initial .out: [HeapItem] = [];
+        initial ia = 0;
+        initial mid = w0;
+        initial ib = w0;
+        initial hi = h0;
+        while k < n;
+        adv = ia >= mid && ib >= hi;
+        ia0 = if adv then hi else ia;
+        mid0 = if adv then if hi + width < n then hi + width else n else mid;
+        ib0 = if adv then mid0 else ib;
+        hi0 = if adv then if hi + width * 2 < n then hi + width * 2 else n else hi;
+        if adv {
+          mid' = mid0;
+          hi' = hi0;
+        };
+        if ia0 >= mid0 {
+          out' = out.push(cur[ib0] else #outOfBounds -> def_h);
+          ia' = ia0;
+          ib' = ib0 + 1;
+        } else if ib0 >= hi0 {
+          out' = out.push(cur[ia0] else #outOfBounds -> def_h);
+          ia' = ia0 + 1;
+          ib' = ib0;
+        } else {
+          a = cur[ia0] else #outOfBounds -> def_h;
+          b = cur[ib0] else #outOfBounds -> def_h;
+          if heap_item_lt(b, a) {
+            out' = out.push(b);
+            ia' = ia0;
+            ib' = ib0 + 1;
           } else {
-            a = cur[ia] else #outOfBounds -> def_h;
-            b = cur[ib] else #outOfBounds -> def_h;
-            if heap_item_lt(b, a) {
-              out' = out.push(b);
-              ib' = ib + 1;
-            } else {
-              out' = out.push(a);
-              ia' = ia + 1;
-            };
+            out' = out.push(a);
+            ia' = ia0 + 1;
+            ib' = ib0;
           };
-        }.out;
-        pos' = hi;
-      }.acc;
+        };
+      }.out;
       cur' = next;
       width' = width * 2;
     }.cur

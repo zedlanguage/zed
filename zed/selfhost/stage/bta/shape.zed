@@ -128,8 +128,7 @@ local scan_body_triggers(
     initial stack: [ExprId] = [body];
     initial .tbl = tbl0;
     while stack.len > 0;
-    eid = stack[stack.len - 1] else #outOfBounds -> 0;
-    rest = stack.slice(0, stack.len - 1);
+    (rest, eid) = stack.pop() else #empty -> ([], 0);
     tbl' = match arena_expr(ast, eid) {
       #readFacet(rf) -> {
         fname = match interner_resolve(interner, rf.facet) { #none -> "", s -> s };

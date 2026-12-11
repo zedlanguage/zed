@@ -166,25 +166,16 @@ local is_synthesized_mix_clone(name: Utf8String, orig: Map(Utf8String, FuncId)) 
       };
     }.found;
     if split_pos < 0 { false } else {
-      base_b = loop i {
-        initial .bs = Bytes();
-        while i < split_pos;
-        bs' = bs ++ Bytes(name.byte_at(i) else #outOfBounds -> 0);
-      }.bs;
-      base = str_from_bytes(base_b) else #badEncoding -> "";
+      bs = name.bytes();
+      base = str_from_bytes(bs.slice(0, split_pos)) else #badEncoding -> "";
       suf_start = split_pos + mlen;
-      suf_b = loop i {
-        initial .bs = Bytes();
-        while i < n - suf_start;
-        bs' = bs ++ Bytes(name.byte_at(suf_start + i) else #outOfBounds -> 0);
-      }.bs;
-      suf = str_from_bytes(suf_b) else #badEncoding -> "";
+      suf = str_from_bytes(bs.slice(suf_start, n)) else #badEncoding -> "";
       all_digits = suf.byte_len > 0
         && loop i {
           initial .d = true;
           while i < suf.byte_len && d;
           b = suf.byte_at(i) else #outOfBounds -> 0;
-          if b < 48 || b > 57 {
+          if b is not int[48..=57] {
             d' = false;
           };
         }.d;
@@ -230,8 +221,7 @@ is_pure_func_tree(m: ZirModule, fid: FuncId) -> bool {
       initial rstack: [RegionId] = [body];
       initial .pure = true;
       while rstack.len > 0 && pure;
-      rid = rstack[rstack.len - 1] else #outOfBounds -> -1;
-      rest = rstack.slice(0, rstack.len - 1);
+      (rest, rid) = rstack.pop() else #empty -> ([], -1);
       if rid < 0 || rid >= m.regions.len {
         rstack' = rest;
       } else {

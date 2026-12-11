@@ -323,8 +323,7 @@ eng_is_definitely_total_non_atom(eng: MixEngine, root: ValueId) -> bool {
     initial visited = 0;
     initial .ok = true;
     while stack.len > 0 && ok;
-    vid = stack[stack.len - 1] else #outOfBounds -> -1;
-    rest = stack.slice(0, stack.len - 1);
+    (rest, vid) = stack.pop() else #empty -> ([], -1);
     if seen.contains(vid) {
       stack' = rest;
     } else {

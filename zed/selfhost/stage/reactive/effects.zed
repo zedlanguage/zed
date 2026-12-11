@@ -163,12 +163,13 @@ local map_regions_to_funcs(m: ZirModule) -> [int] {
     f = m.funcs[fid] else #outOfBounds -> def_f;
     s' = s.push((f.body, fid));
   }.s;
+  empty_stk: [(int, int)] = [];
   loop {
     initial stk = stk0;
     initial .owner = fill_ints(m.regions.len, -1);
     while stk.len > 0;
-    (rid, fid) = stk[stk.len - 1] else #outOfBounds -> (-1, -1);
-    rest = stk.slice(0, stk.len - 1);
+    (rest, pop_item) = stk.pop() else #empty -> (empty_stk, (-1, -1));
+    (rid, fid) = pop_item;
     if rid < 0 || rid >= owner.len || get_int_or(owner, rid, -1) >= 0 {
       stk' = rest;
     } else {

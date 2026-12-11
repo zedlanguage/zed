@@ -136,13 +136,15 @@ local ctx_emit_node(
 
 /// Records constant boolean value [b] on all newly mapped outputs of [orig_outs].
 local ctx_record_cbools(ctx: CloneCtx, orig_outs: [ValueId], b: bool) -> CloneCtx {
+  cb0 = ctx.cbools;
+  ctx_e = ctx with { cbools = Map() };
   cb1 = loop i {
-    initial .m = ctx.cbools;
+    initial .m = cb0;
     while i < orig_outs.len;
     oo = get_int(orig_outs, i, -1);
-    m' = match ctx.val_map.get(oo) { #notFound -> m, no -> m.set(no, b) };
+    m' = match ctx_e.val_map.get(oo) { #notFound -> m, no -> m.set(no, b) };
   }.m;
-  ctx with { cbools = cb1 }
+  ctx_e with { cbools = cb1 }
 }
 
 /// Emits a folded boolean `#constVal` node replacing a pruned query or boolean op.

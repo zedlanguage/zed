@@ -114,13 +114,11 @@ emit_expr(
           out_far' = vf;
           done' = true;
         } else {
-          top = stack.len - 1;
-          rest = stack.slice(0, top);
-          match stack[top] {
-            #outOfBounds -> {
+          match stack.pop() {
+            #empty -> {
               done' = true;
             },
-            frame -> {
+            (rest, frame) -> {
               (e2, s2, p2, r2) = step_continue_frame(em, ctx, frame, vp, vf, rest);
               em' = e2;
               stack' = s2;

@@ -98,7 +98,12 @@ type StageError = #specialization(Utf8String)
 type SpecArg = #constArg(ConstVal) | #refinedArg(Digest) | #closureArg(DefId) | #dynamicArg;
 
 /// Returns `true` iff [arg] carries no static specialization info (`#dynamicArg`).
-spec_arg_is_dynamic(arg: SpecArg) -> bool = match arg { #dynamicArg -> true, _ -> false };
+spec_arg_is_dynamic(arg: SpecArg) -> bool = match arg {
+  #dynamicArg -> true,
+  #constArg(_) -> false,
+  #refinedArg(_) -> false,
+  #closureArg(_) -> false,
+};
 
 /// Exact equality of two [SpecArg] values.
 spec_arg_eq(a: SpecArg, b: SpecArg) -> bool {

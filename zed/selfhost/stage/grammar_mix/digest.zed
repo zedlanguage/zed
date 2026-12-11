@@ -111,8 +111,8 @@ local hash_expr_iterative(spec: UserGrammarSpec, root: GExprId, h0: FramedHasher
     initial stk: [GExprId] = [root];
     initial .h = h0;
     while stk.len > 0;
-    id = stk[stk.len - 1] else #outOfBounds -> 0;
-    rest = stk.slice(0, stk.len - 1);
+    empty_stk: [GExprId] = [];
+    (rest, id) = stk.pop() else #empty -> (empty_stk, 0);
     match spec.exprs[id] else #outOfBounds -> #literal("") {
       #choice(sl) -> {
         kids = spec_child_slice(spec, sl.start, sl.len);

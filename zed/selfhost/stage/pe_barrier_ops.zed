@@ -266,21 +266,23 @@ pe_drain_poison_queue(
         qq' = qq.push(deferred[j] else #outOfBounds -> CompileNodeId(raw: 0));
       }.qq;
       outs = compile_dag_outgoing(dag, u);
+      pp0 = s1.poison_pending;
+      s1_e = s1 with { poison_pending = [] };
       step = loop k {
-        initial .sc = s1;
+        initial .pp = pp0;
         initial .qq = q_def;
         while k < outs.len;
         w = (outs[k] else #outOfBounds -> DagEdge(target: CompileNodeId(raw: -1), kind: #hardDep)).target;
         wi = w.raw;
-        if !node_status_is_settled(pe_get_status(sc.status, wi)) {
-          if get_int(sc.pe_dirty_preds, wi, 0) > 0 {
-            sc' = sc with { poison_pending = dsid.set_bool(sc.poison_pending, wi, true) };
+        if !node_status_is_settled(pe_get_status(s1_e.status, wi)) {
+          if get_int(s1_e.pe_dirty_preds, wi, 0) > 0 {
+            pp' = dsid.set_bool(pp, wi, true);
           } else {
             qq' = qq.push(w);
           };
         };
       };
-      s' = step.sc;
+      s' = s1_e with { poison_pending = step.pp };
       q' = step.qq;
     };
   }.s
@@ -309,20 +311,22 @@ pe_prune_roots(sched0: PeBarrierScheduler, dag: CompileDag, roots: [CompileNodeI
     if !node_status_is_settled(pe_get_status(s.status, u.raw)) {
       s1 = pe_settle_node(s, dag, u, #pruned);
       outs = compile_dag_outgoing(dag, u);
+      pr0 = s1.pruned_in_preds;
+      s1_e = s1 with { pruned_in_preds = [] };
       step = loop k {
-        initial .sc = s1;
+        initial .pr = pr0;
         initial .qq = q;
         while k < outs.len;
         w = (outs[k] else #outOfBounds -> DagEdge(target: CompileNodeId(raw: -1), kind: #hardDep)).target;
         wi = w.raw;
-        p_next = get_int(sc.pruned_in_preds, wi, 0) + 1;
-        sc' = sc with { pruned_in_preds = dsid.set_int(sc.pruned_in_preds, wi, p_next) };
+        p_next = get_int(pr, wi, 0) + 1;
+        pr' = dsid.set_int(pr, wi, p_next);
         if p_next == compile_dag_incoming(dag, w).len
-          && !node_status_is_settled(pe_get_status(sc.status, wi)) {
+          && !node_status_is_settled(pe_get_status(s1_e.status, wi)) {
           qq' = qq.push(w);
         };
       };
-      s' = step.sc;
+      s' = s1_e with { pruned_in_preds = step.pr };
       q' = step.qq;
     };
   }.s
@@ -337,13 +341,15 @@ pe_promote_check_to_pe(sched: PeBarrierScheduler, dag: CompileDag, id: CompileNo
   };
   s2 = if !get_bool(s1.contam_propagated, i, false) {
     outs = compile_dag_outgoing(dag, id);
+    dd0 = s1.pe_dirty_preds;
+    s1_e = s1 with { pe_dirty_preds = [], contam_propagated = dsid.set_bool(s1.contam_propagated, i, true) };
     dirty1 = loop k {
-      initial .dd = s1.pe_dirty_preds;
+      initial .dd = dd0;
       while k < outs.len;
       wi = (outs[k] else #outOfBounds -> DagEdge(target: CompileNodeId(raw: -1), kind: #hardDep)).target.raw;
       dd' = dsid.set_int(dd, wi, get_int(dd, wi, 0) + 1);
     }.dd;
-    s1 with { contam_propagated = dsid.set_bool(s1.contam_propagated, i, true), pe_dirty_preds = dirty1 }
+    s1_e with { pe_dirty_preds = dirty1 }
   } else { s1 };
   rank = get_int(s2.analysis.topo_rank, i, 0);
   item = HeapItem(key0: rank, key1: i, key2: 0, node: i);

@@ -140,12 +140,12 @@ mark_dead_region_subtree_pruned(
     inputs: IdSpan(start: 0, len: 0),
     outputs: IdSpan(start: 0, len: 0),
   );
+  empty_rs: [RegionId] = [];
   loop {
     initial rstack: [RegionId] = [dead_root];
     initial .st = side_table;
     while rstack.len > 0;
-    rid = rstack[rstack.len - 1] else #outOfBounds -> -1;
-    popped = rstack.slice(0, rstack.len - 1);
+    (popped, rid) = rstack.pop() else #empty -> (empty_rs, -1);
     if rid < 0 || rid >= m.regions.len {
       rstack' = popped;
     } else {
@@ -406,8 +406,9 @@ local walk_capture_deps(
         initial .a2 = act;
         initial .e2 = ep;
         while stk.len > 0;
-        (is_exit, rid, prid, onid) = stk[stk.len - 1] else #outOfBounds -> (true, -1, -1, -1);
-        rest = stk.slice(0, stk.len - 1);
+        empty_stk: [(bool, int, int, int)] = [];
+        (rest, pop_item) = stk.pop() else #empty -> (empty_stk, (true, -1, -1, -1));
+        (is_exit, rid, prid, onid) = pop_item;
         if is_exit {
           if prid >= 0 {
             a2' = set_int(a2, prid, -1);

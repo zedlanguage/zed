@@ -48,8 +48,8 @@ collect_regular_subterms_iterative(arena0: TypeArena, root_ty: TypeId, work_limi
     initial .work = 0;
     initial .exceeded = false;
     while worklist.len > 0 && !exceeded;
-    cur = worklist[worklist.len - 1] else #outOfBounds -> TypeId(raw: -1);
-    rest = worklist.slice(0, worklist.len - 1);
+    empty_wl: [TypeId] = [];
+    (rest, cur) = worklist.pop() else #empty -> (empty_wl, TypeId(raw: -1));
     if visited.contains(cur.raw) {
       worklist' = rest;
     } else {
@@ -92,14 +92,14 @@ collect_regular_subterms_iterative(arena0: TypeArena, root_ty: TypeId, work_limi
 /// Read-only iterative $O(|\text{subterms}|)$ regular-subterm collector over an immutable `TypeArena`.
 collect_regular_subterms_readonly(arena: TypeArena, root_ty: TypeId, work_limit: int) -> #ok((Set(int), int))
   | #err(BtaError) {
+  empty_wl: [TypeId] = [];
   res = loop {
     initial .visited: Set(int) = Set();
     initial worklist: [TypeId] = [root_ty];
     initial .work = 0;
     initial .exceeded = false;
     while worklist.len > 0 && !exceeded;
-    cur = worklist[worklist.len - 1] else #outOfBounds -> TypeId(raw: -1);
-    rest = worklist.slice(0, worklist.len - 1);
+    (rest, cur) = worklist.pop() else #empty -> (empty_wl, TypeId(raw: -1));
     if visited.contains(cur.raw) {
       worklist' = rest;
     } else {
@@ -298,8 +298,8 @@ check_introspective_scc_subterms(
         initial .work = work0;
         initial .err: BtaError | #none = #none;
         while stack.len > 0 && match err { #none -> true, _ -> false };
-        cur = stack[stack.len - 1] else #outOfBounds -> -1;
-        rest = stack.slice(0, stack.len - 1);
+        empty_stk: [int] = [];
+        (rest, cur) = stack.pop() else #empty -> (empty_stk, -1);
         if vis.contains(cur) {
           stack' = rest;
         } else {

@@ -1,5 +1,5 @@
 //! Published recursion-effects data types and fail-closed ZIR-bound re-verification of published SCCs
-//! (`R4-R4-U4`, `design/05-02 §4.1–§4.5`).
+//! (`design/05-02 §4.1–§4.5`).
 //!
 //! Mirrors: crates/zed-stage/src/rec_effects_pub/zir_reverify.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
@@ -180,7 +180,7 @@ local verify_one_scc_against_zir(
 }
 
 /// Re-verifies every published SCC certificate directly against elaborated [module], downgrading any
-/// discrepancy or uncertified caller parameter-bound violation fail-closed (`R4-R4-U4`).
+/// discrepancy or uncertified caller parameter-bound violation fail-closed.
 ///
 /// Mirrors `crates/zed-stage/src/rec_effects_pub/zir_reverify.rs::reverify_sccs_against_zir_module`.
 reverify_sccs_against_zir_module(
@@ -191,15 +191,18 @@ reverify_sccs_against_zir_module(
   interner: StringInterner,
 ) -> (RecEffectsTable, int, [DefId]) {
   ctx_res = zir_termination_context_new(module, interner);
+  sccs0 = effects0.sccs;
+  defs0 = effects0.defs;
+  eff_e = effects0 with { sccs = [], defs = Map() };
   pass1 = loop i {
     initial .sccs: [VerifiedSccEffects] = [];
-    initial .defs = effects0.defs;
+    initial .defs = defs0;
     initial .callees = verified_callee_ctx_new();
     initial .cert_fids: [int] = [];
     initial .down_sccs = 0;
     initial .down_defs: [DefId] = [];
-    while i < effects0.sccs.len;
-    (sccs', defs', callees', cert_fids', down_sccs', down_defs') = match effects0.sccs[i] {
+    while i < sccs0.len;
+    (sccs', defs', callees', cert_fids', down_sccs', down_defs') = match sccs0[i] {
       #outOfBounds -> (sccs, defs, callees, cert_fids, down_sccs, down_defs),
       scc -> match scc.encoded_cert {
         #none -> (sccs.push(scc), defs, callees, cert_fids, down_sccs, down_defs),
@@ -239,27 +242,19 @@ reverify_sccs_against_zir_module(
       },
     };
   };
+  eff1 = eff_e with { sccs = pass1.sccs, defs = pass1.defs };
   violated_list: [int] = match ctx_res {
     #err(_) -> [],
     #ok(ctx) -> zir_ctx_find_uncertified_caller_bound_violations(ctx, pass1.cert_fids, pass1.callees),
   };
-  if violated_list.len == 0 {
-    (effects0 with { sccs = pass1.sccs, defs = pass1.defs }, pass1.down_sccs, pass1.down_defs)
-  } else {
+  if violated_list.len == 0 { (eff1, pass1.down_sccs, pass1.down_defs) } else {
     viol_set = loop i {
       initial .m: Map(int, bool) = Map();
       while i < violated_list.len;
       f = violated_list[i] else #outOfBounds -> -1;
       m' = if f >= 0 then m.set(f, true) else m;
     }.m;
-    downgrade_violated_sccs(
-      effects0 with { sccs = pass1.sccs, defs = pass1.defs },
-      func_ids,
-      interner,
-      viol_set,
-      pass1.down_sccs,
-      pass1.down_defs,
-    )
+    downgrade_violated_sccs(eff1, func_ids, interner, viol_set, pass1.down_sccs, pass1.down_defs)
   }
 }
 
@@ -331,14 +326,17 @@ local downgrade_violated_sccs(
   err: TerminationVerifyError = #zirBindingMismatch(
     "uncertified caller argument does not satisfy callee proved parameter bounds",
   );
+  sccs0 = effects0.sccs;
+  defs0 = effects0.defs;
+  eff_e = effects0 with { sccs = [], defs = Map() };
   res = loop i {
     initial .sccs: [VerifiedSccEffects] = [];
-    initial .defs = effects0.defs;
+    initial .defs = defs0;
     initial bad_names: Map(Utf8String, bool) = Map();
     initial .ds = down_sccs0;
     initial .dd = down_defs0;
-    while i < effects0.sccs.len;
-    (sccs', defs', bad_names', ds', dd') = match effects0.sccs[i] {
+    while i < sccs0.len;
+    (sccs', defs', bad_names', ds', dd') = match sccs0[i] {
       #outOfBounds -> (sccs, defs, bad_names, ds, dd),
       scc -> match scc.encoded_cert {
         #none -> (sccs.push(scc), defs, bad_names, ds, dd),
@@ -358,5 +356,5 @@ local downgrade_violated_sccs(
       },
     };
   };
-  (effects0 with { sccs = res.sccs, defs = res.defs }, res.ds, res.dd)
+  (eff_e with { sccs = res.sccs, defs = res.defs }, res.ds, res.dd)
 }

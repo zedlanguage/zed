@@ -138,12 +138,12 @@ local push_pure_block_children(ast: AstArena, stmts: [int], tail: ExprId | #none
 /// Returns `true` when [root] uses only pure R1 syntactic constructs.
 is_expr_syntactically_pure(ast: AstArena, root: ExprId) -> bool {
   def_arg = CallArg(label: #none, value: #none, span: span_synthetic());
+  empty_stk: [ExprId] = [];
   loop {
     initial stack: [ExprId] = [root];
     initial .pure = true;
     while stack.len > 0 && pure;
-    eid = stack[stack.len - 1] else #outOfBounds -> 0;
-    rest = stack.slice(0, stack.len - 1);
+    (rest, eid) = stack.pop() else #empty -> (empty_stk, 0);
     match arena_expr(ast, eid) {
       #none -> {
         pure' = false;
@@ -306,13 +306,13 @@ local scan_fn_purity_edges(
     },
     _ -> ([ent.body], false),
   };
+  empty_stk: [ExprId] = [];
   res = loop {
     initial stack: [ExprId] = init_state[0];
     initial .is_impure = init_state[1];
     initial .callers = callers0;
     while stack.len > 0;
-    eid = stack[stack.len - 1] else #outOfBounds -> 0;
-    rest = stack.slice(0, stack.len - 1);
+    (rest, eid) = stack.pop() else #empty -> (empty_stk, 0);
     step = match arena_expr(ast, eid) {
       #call(c) -> {
         r_opt = match lookup_expr_resolution(resolved.tables, eid) {
@@ -413,12 +413,12 @@ local ast_type_contains_atom(
   atom_name: Utf8String,
 ) -> bool {
   def_tf = TypeField(name: sym_id(0), ty: 0, span: span_synthetic());
+  empty_stk: [TypeId] = [];
   loop {
     initial stack: [TypeId] = [root];
     initial .found = false;
     while stack.len > 0 && !found;
-    tid = stack[stack.len - 1] else #outOfBounds -> 0;
-    rest = stack.slice(0, stack.len - 1);
+    (rest, tid) = stack.pop() else #empty -> (empty_stk, 0);
     match arena_ty(ast, tid) {
       #atom(sym) -> if interner_resolve(interner, sym) == atom_name {
         found' = true;

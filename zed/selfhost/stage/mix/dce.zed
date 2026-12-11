@@ -212,11 +212,12 @@ local drain_compactor(
   rewrites: Map(int, IntervalSetRewrite),
 ) -> Compactor {
   def_reg: Region = Region(kind: #function, params: [], nodes: [], results: []);
+  empty_stk: [CompactWork] = [];
   loop {
     initial .c = c0;
     while c.stack.len > 0;
-    item = c.stack[c.stack.len - 1] else #outOfBounds -> #regionWork(-1, -1, 0);
-    c1 = c with { stack = c.stack.slice(0, c.stack.len - 1) };
+    (s_rest, item) = c.stack.pop() else #empty -> (empty_stk, #regionWork(-1, -1, 0));
+    c1 = c with { stack = s_rest };
     c' = match item {
       #regionWork(old_rid, new_rid, cur0) -> if old_rid < 0 || old_rid >= src.regions.len { c1 } else {
         old_reg = src.regions[old_rid] else #outOfBounds -> def_reg;

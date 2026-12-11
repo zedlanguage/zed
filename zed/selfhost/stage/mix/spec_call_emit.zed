@@ -48,9 +48,7 @@ import zir.ir_ops.{ApplyTarget};
 
 /// Finalizes a specialized callee clone, performs Level-2 canonical dedup, caches, and emits call/const.
 eng_finish_spec_func_impl(eng0: MixEngine, fin: SpecFuncFinish) -> MixEngine {
-  act_popped = if eng0.active_specs.len > 0 { eng0.active_specs.slice(0, eng0.active_specs.len - 1) } else {
-    []
-  };
+  act_popped = match eng0.active_specs.pop() { #empty -> [], (r, _) -> r };
   e1 = eng_rewind_to(eng0 with { active_specs = act_popped }, fin.scope_mark);
   is_pure = match bta_summary_func_summary(e1.bta, fin.callee_old_fid) {
     #none -> false,

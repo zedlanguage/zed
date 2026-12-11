@@ -25,7 +25,14 @@ import stage.ast_walk.{collect_expr_def_refs, push_expr_children};
 
 import stage.core_arr.{get_bool_or, get_int_or, sort_dedup_ints};
 
-import stage.dag.{CompileDag, CompileNodeId, EdgeKind, compile_dag_add_edge, compile_dag_add_node};
+import stage.dag.{
+  CompileDag,
+  CompileNodeId,
+  EdgeKind,
+  compile_dag_add_edge,
+  compile_dag_add_node,
+  compile_dag_new,
+};
 
 import stage.dag_build_if.{DagBuilderState, ExprNodeEntry, NodeRole, wire_wto_sig_sccs};
 
@@ -152,11 +159,13 @@ local wire_fact_read_edges(
   fn_scc: [int],
   pe_ready_scc: [CompileNodeId],
 ) -> DagBuilderState {
+  d0 = st.dag;
+  st_e = st with { dag = compile_dag_new() };
   dag1 = loop i {
-    initial .d = st.dag;
+    initial .d = d0;
     while i < freads.len;
     dep = freads[i] else #outOfBounds -> -1;
-    d' = match st.fn_idx_by_def.get(dep) {
+    d' = match st_e.fn_idx_by_def.get(dep) {
       #notFound -> d,
       tidx -> {
         tscc = get_int_or(fn_scc, tidx, 0);
@@ -164,7 +173,7 @@ local wire_fact_read_edges(
       },
     };
   }.d;
-  st with { dag = dag1 }
+  st_e with { dag = dag1 }
 }
 
 /// Wires all referenced definition dependencies for one expression node.
@@ -176,13 +185,15 @@ local wire_dep_list(
   fn_scc: [int],
   pe_ready_scc: [CompileNodeId],
 ) -> DagBuilderState {
+  d0 = st.dag;
+  st_e = st with { dag = compile_dag_new() };
   dag1 = loop i {
-    initial .d = st.dag;
+    initial .d = d0;
     while i < refs.len;
     dep = refs[i] else #outOfBounds -> -1;
-    d' = wire_single_dep(st, d, role, node_id, dep, fn_scc, pe_ready_scc);
+    d' = wire_single_dep(st_e, d, role, node_id, dep, fn_scc, pe_ready_scc);
   }.d;
-  st with { dag = dag1 }
+  st_e with { dag = dag1 }
 }
 
 /// Wires one dependency edge from [dep] to [node_id] based on [role] and SCC membership.
@@ -251,7 +262,8 @@ local wire_single_dep(
       ek: EdgeKind = match role {
         #topBind -> #pePrecondition,
         #fnGuard(_) -> #pePrecondition,
-        _ -> #hardDep,
+        #topExpr -> #hardDep,
+        #fnBody(_) -> #hardDep,
       };
       compile_dag_add_edge(dag, bnode, node_id, ek)
     },
@@ -289,8 +301,7 @@ local collect_fact_read_targets(
     initial stack: [ExprId] = [root];
     initial .out: [DefId] = [];
     while stack.len > 0;
-    eid = stack[stack.len - 1] else #outOfBounds -> 0;
-    rest = stack.slice(0, stack.len - 1);
+    (rest, eid) = stack.pop() else #empty -> ([], 0);
     out' = match arena_expr(ast, eid) {
       #readFacet(rf) -> {
         is_ct = match interner_resolve(interner, rf.facet) {

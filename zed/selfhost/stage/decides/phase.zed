@@ -68,12 +68,9 @@ mix_quiescence_from_bta_and_dag(dag: CompileDag, bta_digest: Digest, statuses: [
       if is_pe {
         st = statuses[idx] else #outOfBounds -> #pending;
         is_pend = match st {
-          #pending -> true,
-          #inReadyPe -> true,
-          #inReadyCheck -> true,
-          #refused -> true,
-          #poisoned -> true,
-          _ -> false,
+          (#pending | #inReadyPe | #inReadyCheck | #refused | #poisoned) -> true,
+          (#finalDynamic | #residualized | #pruned) -> false,
+          #finalStatic(_) -> false,
         };
         if is_pend {
           pending' = pending + 1;

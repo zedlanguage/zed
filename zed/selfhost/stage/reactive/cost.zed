@@ -76,9 +76,8 @@ compute_region_meta(m: ZirModule) -> RegionMeta {
     initial .th = fill_ints(r_len, -1);
     initial .pr = fill_ints(r_len, -1);
     while stk.len > 0;
-    fr = stk[stk.len - 1]
-      else #outOfBounds -> MetaFrame(rid: -1, depth: 0, crypto: false, theta: -1, parent: -1);
-    rest = stk.slice(0, stk.len - 1);
+    (rest, fr) = stk.pop()
+      else #empty -> ([], MetaFrame(rid: -1, depth: 0, crypto: false, theta: -1, parent: -1));
     if fr.rid < 0 || fr.rid >= r_len {
       stk' = rest;
     } else {

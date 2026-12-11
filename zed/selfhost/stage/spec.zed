@@ -56,8 +56,8 @@ type SpecId = #base(DefId) | #clone(int);
 
 /// Structural equality on [SpecId].
 spec_id_eq(a: SpecId, b: SpecId) -> bool = match a {
-  #base(da) -> match b { #base(db) -> da.raw == db.raw, _ -> false },
-  #clone(ia) -> match b { #clone(ib) -> ia == ib, _ -> false },
+  #base(da) -> match b { #base(db) -> da.raw == db.raw, #clone(_) -> false },
+  #clone(ia) -> match b { #base(_) -> false, #clone(ib) -> ia == ib },
 };
 
 /// Static argument summary attached to a single call-site argument position (`design/05-02 §2.10(1)`).
@@ -70,7 +70,12 @@ spec_id_eq(a: SpecId, b: SpecId) -> bool = match a {
 type SpecArg = #constArg(ConstVal) | #refined(Digest) | #closure(DefId) | #dynamic;
 
 /// Returns `true` when [arg] carries no static specialization info.
-spec_arg_is_dynamic(arg: SpecArg) -> bool = match arg { #dynamic -> true, _ -> false };
+spec_arg_is_dynamic(arg: SpecArg) -> bool = match arg {
+  #dynamic -> true,
+  #constArg(_) -> false,
+  #refined(_) -> false,
+  #closure(_) -> false,
+};
 
 /// Level-1 pre-specialization memoization key `(DefId, H(pi_f(args)))`.
 ///

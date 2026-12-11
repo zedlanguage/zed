@@ -65,7 +65,13 @@ compile_node_kind_class(kind: CompileNodeKind) -> NodeClass = match kind {
   #sig(_) -> #iterable,
   #domains(_) -> #iterable,
   #effects(_) -> #iterable,
-  _ -> #once,
+  #checkDecl(_, _) -> #once,
+  #checkExpr(_, _) -> #once,
+  #guardSelect(_) -> #once,
+  #evalPe(_) -> #once,
+  #peSpecialize(_, _) -> #once,
+  #evalTypeExpr(_, _) -> #once,
+  #elab(_) -> #once,
 };
 
 /// Returns `true` when [kind] starts as a partial-evaluation / guard barrier node.
@@ -74,7 +80,13 @@ compile_node_kind_is_initial_pe(kind: CompileNodeKind) -> bool = match kind {
   #peSpecialize(_, _) -> true,
   #evalTypeExpr(_, _) -> true,
   #guardSelect(_) -> true,
-  _ -> false,
+  #resolve(_) -> false,
+  #sig(_) -> false,
+  #domains(_) -> false,
+  #effects(_) -> false,
+  #checkDecl(_, _) -> false,
+  #checkExpr(_, _) -> false,
+  #elab(_) -> false,
 };
 
 /// Directed edge taxonomy between [CompileDag] fact nodes.
@@ -107,7 +119,9 @@ node_status_is_settled(status: NodeStatus) -> bool = match status {
   #pruned -> true,
   #refused -> true,
   #poisoned -> true,
-  _ -> false,
+  #pending -> false,
+  #inReadyCheck -> false,
+  #inReadyPe -> false,
 };
 
 /// Directed edge `(target, kind)` stored in [CompileDag] adjacency lists.
@@ -152,26 +166,32 @@ compile_dag_add_node(dag: CompileDag, kind: CompileNodeKind, label: Utf8String, 
   CompileDag,
   CompileNodeId,
 ) {
-  id = dag.nodes.len;
+  { nodes, out_edges, in_edges, edge_set } = dag;
+  id = nodes.len;
   empty_es: [DagEdge] = [];
-  next = dag with {
-    nodes = dag.nodes.push(CompileNode(kind:, label:, span:)),
-    out_edges = dag.out_edges.push(empty_es),
-    in_edges = dag.in_edges.push(empty_es),
-  };
+  next = CompileDag(
+    nodes: nodes.push(CompileNode(kind:, label:, span:)),
+    out_edges: out_edges.push(empty_es),
+    in_edges: in_edges.push(empty_es),
+    edge_set:,
+  );
   (next, id)
 }
 
 /// Adds directed edge `from -> to` of [kind], ignoring exact duplicates in `O(1)`.
 compile_dag_add_edge(dag: CompileDag, from: CompileNodeId, to: CompileNodeId, kind: EdgeKind) -> CompileDag {
-  if from < 0 || from >= dag.nodes.len || to < 0 || to >= dag.nodes.len { dag } else {
+  { nodes, out_edges, in_edges, edge_set } = dag;
+  if from < 0 || from >= nodes.len || to < 0 || to >= nodes.len {
+    CompileDag(nodes:, out_edges:, in_edges:, edge_set:)
+  } else {
     key = (from, to, edge_kind_tag(kind));
-    if dag.edge_set.contains(key) { dag } else {
-      dag with {
-        out_edges = push_edge_bucket(dag.out_edges, from, DagEdge(target: to, kind:)),
-        in_edges = push_edge_bucket(dag.in_edges, to, DagEdge(target: from, kind:)),
-        edge_set = dag.edge_set.set(key, true),
-      }
+    if edge_set.contains(key) { CompileDag(nodes:, out_edges:, in_edges:, edge_set:) } else {
+      CompileDag(
+        nodes:,
+        out_edges: push_edge_bucket(out_edges, from, DagEdge(target: to, kind:)),
+        in_edges: push_edge_bucket(in_edges, to, DagEdge(target: from, kind:)),
+        edge_set: edge_set.set(key, true),
+      )
     }
   }
 }
@@ -313,7 +333,12 @@ local comp_has_pe_edge(dag: CompileDag, comp: [NodeId], cid: int, component_of: 
       while j < outs.len && !f2;
       e = outs[j] else #outOfBounds -> DagEdge(target: -1, kind: #hardDep);
       if get_int_or(component_of, e.target, -1) == cid {
-        f2' = match e.kind { (#pePrecondition | #peOutcome) -> true, _ -> f2 };
+        f2' = match e.kind {
+          #pePrecondition -> true,
+          #peOutcome -> true,
+          #hardDep -> f2,
+          #dynamicDemand -> f2,
+        };
       };
     }.f2;
     if inner {

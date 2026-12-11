@@ -108,6 +108,11 @@ local seed_regions_and_values(st0: ValueWireState, m: ZirModule, seeds: BtaSeeds
       }.s2;
     };
   }.st;
+  seed_value_bta_entries(st1, m, seeds)
+}
+
+/// Applies settled value seeds, taint seeds, and impurity/state floors to `val_seeds` at `RC=1`.
+local seed_value_bta_entries(st1: ValueWireState, m: ZirModule, seeds: BtaSeeds) -> ValueWireState {
   def_v = ValueDef(region: -1, origin: #regionParam(-1, 0), name: #none);
   def_n = Node(
     region: 0,
@@ -115,8 +120,10 @@ local seed_regions_and_values(st0: ValueWireState, m: ZirModule, seeds: BtaSeeds
     inputs: IdSpan(start: 0, len: 0),
     outputs: IdSpan(start: 0, len: 0),
   );
-  loop vid {
-    initial .st = st1;
+  { gb, data, limit_err } = st1;
+  { val_seeds, closure_seed, gamma_ctrl_scrutinee, indirect_apply_callee } = data;
+  vs_fin = loop vid {
+    initial .vs = val_seeds;
     while vid < m.values.len;
     if wire_is_clean_settled(seeds, vid) {
       lvl = seeds.settled_values.get(vid) else #notFound -> stage_level_compile_time();
@@ -126,7 +133,7 @@ local seed_regions_and_values(st0: ValueWireState, m: ZirModule, seeds: BtaSeeds
           is_proof = seeds.proof_values.contains(vid),
         },
       );
-      st' = st with { data = st.data with { val_seeds = set_value_bta(st.data.val_seeds, vid, vb) } };
+      vs' = set_value_bta(vs, vid, vb);
     } else {
       vdef = m.values[vid] else #outOfBounds -> def_v;
       vb0 = value_bta_static() with {
@@ -152,9 +159,17 @@ local seed_regions_and_values(st0: ValueWireState, m: ZirModule, seeds: BtaSeeds
         },
       };
       vb1 = if make_dyn then value_bta_join(vb0, value_bta_dynamic()) else vb0;
-      st' = wire_seed_val(st, vid, value_bta_normalized(vb1));
+      if vid >= 0 && vid < vs.len {
+        cur = vs[vid] else #outOfBounds -> value_bta_static();
+        vs' = set_value_bta(vs, vid, value_bta_join(cur, value_bta_normalized(vb1)));
+      };
     };
-  }.st
+  }.vs;
+  ValueWireState(
+    gb:,
+    data: WireData(val_seeds: vs_fin, closure_seed:, gamma_ctrl_scrutinee:, indirect_apply_callee:),
+    limit_err:,
+  )
 }
 
 /// Wires captured free-variable dependencies from [ins] into the enclosing lambda value.

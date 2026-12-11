@@ -7,8 +7,6 @@ import intern.interner.{sym_id};
 
 import span.types.{span_synthetic};
 
-import stage.core_arr.{ints_contain};
-
 import stage.core_types.{
   DeduplicatedSpecUnit,
   ResidualZir,
@@ -78,11 +76,14 @@ default_residual_roots(m: ZirModule) -> TreeShakeRoots | #none {
 /// Builds an executable-focused explicit root set retaining `m.entry` plus [extra_roots].
 executable_entry_roots(m: ZirModule, extra_roots: [FuncId]) -> TreeShakeRoots {
   r0: [FuncId] = match m.entry { #none -> [], #some(e) -> [e] };
+  s0: Set(int) = match m.entry { #none -> Set(), #some(e) -> Set().insert(e) };
   roots = loop i {
     initial .acc = r0;
+    initial seen = s0;
     while i < extra_roots.len;
     fid = extra_roots[i] else #outOfBounds -> -1;
-    if !ints_contain(acc, fid) {
+    if !seen.contains(fid) {
+      seen' = seen.insert(fid);
       acc' = acc.push(fid);
     };
   }.acc;
@@ -101,18 +102,21 @@ mix_roots_for_target(m: ZirModule, target_func: #none | #some(FuncId)) -> TreeSh
       } else { false };
       if is_entry || is_exp { tree_shake_roots_entry_and_exported() } else {
         r0: [FuncId] = match m.entry { #none -> [], #some(e) -> [e] };
-        r1 = loop i {
+        s0: Set(int) = match m.entry { #none -> Set(), #some(e) -> Set().insert(e) };
+        st = loop i {
           initial .acc = r0;
+          initial .seen = s0;
           while i < m.funcs.len;
           f = m.funcs[i]
             else #outOfBounds -> FuncDef(name: sym_id(0), body: 0, exported: false, span: span_synthetic());
-          if f.exported && !ints_contain(acc, i) {
+          if f.exported && !seen.contains(i) {
+            seen' = seen.insert(i);
             acc' = acc.push(i);
           };
-        }.acc;
-        r2 = if target >= 0 && target < m.funcs.len && !ints_contain(r1, target) { r1.push(target) } else {
-          r1
         };
+        r2 = if target >= 0 && target < m.funcs.len && !st.seen.contains(target) {
+          st.acc.push(target)
+        } else { st.acc };
         if r2.len == 0 then #none else tree_shake_roots_explicit(r2)
       }
     },

@@ -67,13 +67,12 @@ pure_fn_table_register_decl(
           while i < f.params.len;
           out' = match f.params[i] { #outOfBounds -> out, p -> out.push(p.name) };
         }.out;
-        tbl with {
-          purity = tbl.purity.set(def_id.raw, p_grade),
-          funcs = if defs_pure then tbl.funcs.set(
-            def_id.raw,
-            PureFnEntry(decl_id: cur, param_names: pnames, body: f.body),
-          ) else tbl.funcs,
-        }
+        if defs_pure {
+          tbl with {
+            purity = tbl.purity.set(def_id.raw, p_grade),
+            funcs = tbl.funcs.set(def_id.raw, PureFnEntry(decl_id: cur, param_names: pnames, body: f.body)),
+          }
+        } else { tbl with { purity = tbl.purity.set(def_id.raw, p_grade) } }
       },
       #method(_) -> tbl with { purity = tbl.purity.set(def_id.raw, #impure) },
       _ -> tbl,

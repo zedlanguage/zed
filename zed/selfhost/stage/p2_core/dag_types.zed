@@ -127,7 +127,13 @@ compile_node_kind_class(kind: CompileNodeKind) -> NodeClass = match kind {
   #sig(_) -> #iterable,
   #domains(_) -> #iterable,
   #effects(_) -> #iterable,
-  _ -> #once,
+  #checkDecl(_) -> #once,
+  #checkExpr(_) -> #once,
+  #guardSelect(_) -> #once,
+  #evalPe(_) -> #once,
+  #peSpecialize(_) -> #once,
+  #evalTypeExpr(_) -> #once,
+  #elab(_) -> #once,
 };
 
 /// Returns `true` when [kind] starts as a partial-evaluation / guard barrier node.
@@ -136,7 +142,13 @@ compile_node_kind_is_initial_pe(kind: CompileNodeKind) -> bool = match kind {
   #peSpecialize(_) -> true,
   #evalTypeExpr(_) -> true,
   #guardSelect(_) -> true,
-  _ -> false,
+  #resolve(_) -> false,
+  #sig(_) -> false,
+  #domains(_) -> false,
+  #effects(_) -> false,
+  #checkDecl(_) -> false,
+  #checkExpr(_) -> false,
+  #elab(_) -> false,
 };
 
 /// Directed edge taxonomy between [CompileDag] fact nodes (`design/05-02 §2.2`).
@@ -166,10 +178,23 @@ type NodeStatus = #pending
 
 /// Returns `true` iff [st] is a terminal settled lifecycle state.
 node_status_is_settled(st: NodeStatus) -> bool = match st {
-  #pending -> false,
-  #inReadyCheck -> false,
-  #inReadyPe -> false,
-  _ -> true,
+  (#pending | #inReadyCheck | #inReadyPe) -> false,
+  (#finalDynamic | #residualized | #pruned | #refused | #poisoned) -> true,
+  #finalStatic(_) -> true,
+};
+
+/// Returns `true` iff [st] is `#inReadyCheck`.
+node_status_is_ready_check(st: NodeStatus) -> bool = match st {
+  #inReadyCheck -> true,
+  (#pending | #inReadyPe | #finalDynamic | #residualized | #pruned | #refused | #poisoned) -> false,
+  #finalStatic(_) -> false,
+};
+
+/// Returns `true` iff [st] is `#inReadyPe`.
+node_status_is_ready_pe(st: NodeStatus) -> bool = match st {
+  #inReadyPe -> true,
+  (#pending | #inReadyCheck | #finalDynamic | #residualized | #pruned | #refused | #poisoned) -> false,
+  #finalStatic(_) -> false,
 };
 
 /// Metadata stored per vertex in [CompileDag].
@@ -239,25 +264,36 @@ compile_dag_add_node(dag: CompileDag, kind: CompileNodeKind, label: Utf8String, 
   (next, id)
 }
 
-/// Replaces slot [idx] in `[NodeStatus]` with `RC=1` in-place reuse.
+/// Replaces slot [idx] in `[[DagEdge]]` with `RC=1` in-place reuse.
 local set_adj_slot(adjs: [[DagEdge]], idx: int, val: [DagEdge]) -> [[DagEdge]] {
   if idx >= 0 && idx < adjs.len { adjs.set(idx, val) else #outOfBounds -> [] } else { adjs }
 }
 
+/// Appends [edge] onto `adjs[idx]` with `RC=1` in-place take-and-replace reuse.
+local push_adj_edge(adjs: [[DagEdge]], idx: int, edge: DagEdge) -> [[DagEdge]] {
+  if idx < 0 || idx >= adjs.len { adjs } else {
+    empty: [DagEdge] = [];
+    cur = adjs[idx] else #outOfBounds -> empty;
+    cleared = adjs.set(idx, empty) else #outOfBounds -> [];
+    set_adj_slot(cleared, idx, cur.push(edge))
+  }
+}
+
 /// Adds directed edge `from -> to` of [kind] to [dag], ignoring duplicates in `O(1)`.
 compile_dag_add_edge(dag: CompileDag, from: CompileNodeId, to: CompileNodeId, kind: EdgeKind) -> CompileDag {
-  n = dag.nodes.len;
-  if from.raw < 0 || from.raw >= n || to.raw < 0 || to.raw >= n { dag } else {
+  { nodes, out_edges, in_edges, edge_seen } = dag;
+  n = nodes.len;
+  if from.raw < 0 || from.raw >= n || to.raw < 0 || to.raw >= n {
+    CompileDag(nodes:, out_edges:, in_edges:, edge_seen:)
+  } else {
     key = pack_u32_pair_tag(from.raw, to.raw, edge_kind_tag(kind));
-    if dag.edge_seen.contains(key) { dag } else {
-      empty: [DagEdge] = [];
-      outs_f = (dag.out_edges[from.raw] else #outOfBounds -> empty).push(DagEdge(target: to, kind:));
-      ins_t = (dag.in_edges[to.raw] else #outOfBounds -> empty).push(DagEdge(target: from, kind:));
-      dag with {
-        out_edges = set_adj_slot(dag.out_edges, from.raw, outs_f),
-        in_edges = set_adj_slot(dag.in_edges, to.raw, ins_t),
-        edge_seen = dag.edge_seen.set(key, true),
-      }
+    if edge_seen.contains(key) { CompileDag(nodes:, out_edges:, in_edges:, edge_seen:) } else {
+      CompileDag(
+        nodes:,
+        out_edges: push_adj_edge(out_edges, from.raw, DagEdge(target: to, kind:)),
+        in_edges: push_adj_edge(in_edges, to.raw, DagEdge(target: from, kind:)),
+        edge_seen: edge_seen.set(key, true),
+      )
     }
   }
 }

@@ -169,12 +169,12 @@ local check_pure_node(m: ZirModule, nid: NodeId, stk: [RegionId]) -> (bool, [Reg
 /// Returns `true` when [root] and all nested regions contain only pure non-loop/non-port nodes.
 local region_is_pure(m: ZirModule, root: RegionId) -> bool {
   def_reg: Region = Region(kind: #function, params: [], nodes: [], results: []);
+  empty_stk: [RegionId] = [];
   loop {
     initial stk: [RegionId] = [root];
     initial .pure = true;
     while stk.len > 0 && pure;
-    rid = stk[stk.len - 1] else #outOfBounds -> -1;
-    rest = stk.slice(0, stk.len - 1);
+    (rest, rid) = stk.pop() else #empty -> (empty_stk, -1);
     if rid < 0 || rid >= m.regions.len {
       pure' = false;
     } else {
@@ -209,8 +209,8 @@ local analyze_region_tree(m: ZirModule, st0: FoldState, root: RegionId) -> FoldS
     initial stk: [RegionId] = [root];
     initial .st = st0;
     while stk.len > 0;
-    rid = stk[stk.len - 1] else #outOfBounds -> -1;
-    rest = stk.slice(0, stk.len - 1);
+    empty_stk: [RegionId] = [];
+    (rest, rid) = stk.pop() else #empty -> (empty_stk, -1);
     if rid < 0 || rid >= m.regions.len {
       stk' = rest;
     } else {

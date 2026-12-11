@@ -89,18 +89,20 @@ mix_function(
     #ok -> if target < 0 || target >= pre_spec.funcs.len {
       (interner, cache, #err(#targetFuncOutOfBounds(target, pre_spec.funcs.len)))
     } else {
+      sp0 = seeds.static_params;
+      seeds_e = seeds with { static_params = Map() };
       aug_sp = loop idx {
-        initial .sp = seeds.static_params;
+        initial .sp = sp0;
         while idx < static_args.len;
         arg = static_args[idx] else #outOfBounds -> #dynamicArg;
         if !spec_arg_is_dynamic(arg)
-          && !seeds.untrusted_params.contains((target, idx))
-          && !seeds.secret_params.contains((target, idx))
-          && !seeds.cryptosafe_funcs.contains(target) {
+          && !seeds_e.untrusted_params.contains((target, idx))
+          && !seeds_e.secret_params.contains((target, idx))
+          && !seeds_e.cryptosafe_funcs.contains(target) {
           sp' = sp.set((target, idx), stage_level_compile_time());
         };
       }.sp;
-      aug_seeds = seeds with { static_params = aug_sp };
+      aug_seeds = seeds_e with { static_params = aug_sp };
       synced = config with { bta = config.bta with { limits = config.limits } };
       match prepare_mix_context(pre_spec, aug_seeds, interner, synced.bta) {
         #err(e) -> (interner, cache, #err(e)),

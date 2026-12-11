@@ -157,13 +157,13 @@ emit_lr_entry_wrapper(
 
 /// Collects bound field descriptors from [root] in traversal order.
 collect_rule_fields(spec: UserGrammarSpec, root: GExprId) -> [FieldDesc] {
+  empty_stk: [GExprId] = [];
   loop {
     initial stk: [GExprId] = [root];
     initial seen: Set(Utf8String) = Set();
     initial .out: [FieldDesc] = [];
     while stk.len > 0;
-    id = stk[stk.len - 1] else #outOfBounds -> 0;
-    rest = stk.slice(0, stk.len - 1);
+    (rest, id) = stk.pop() else #empty -> (empty_stk, 0);
     match spec.exprs[id] else #outOfBounds -> #literal("") {
       #choice(sl) -> {
         kids = spec_child_slice(spec, sl.start, sl.len);
@@ -224,12 +224,12 @@ local infer_primary_zir_type(spec: UserGrammarSpec, id: GExprId) -> ZirType {
 
 /// Collects text and binary literals from [root] in traversal order.
 collect_rule_literals(spec: UserGrammarSpec, root: GExprId) -> [LitDesc] {
+  empty_stk: [GExprId] = [];
   loop {
     initial stk: [GExprId] = [root];
     initial .out: [LitDesc] = [];
     while stk.len > 0;
-    id = stk[stk.len - 1] else #outOfBounds -> 0;
-    rest = stk.slice(0, stk.len - 1);
+    (rest, id) = stk.pop() else #empty -> (empty_stk, 0);
     match spec.exprs[id] else #outOfBounds -> #literal("") {
       #choice(sl) -> {
         kids = spec_child_slice(spec, sl.start, sl.len);

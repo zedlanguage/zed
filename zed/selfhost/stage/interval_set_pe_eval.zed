@@ -293,12 +293,12 @@ local eval_interval_set_eq(m: ZirModule, st: FoldState, nid: NodeId, ins: [Value
 
 /// Iteratively flattens nested [StaticVal] containers into `[ZirInterval]`.
 local collect_static_intervals(sv0: StaticVal, out0: [ZirInterval]) -> [ZirInterval] {
+  empty_stk: [StaticVal] = [];
   loop {
     initial stk: [StaticVal] = [sv0];
     initial .out = out0;
     while stk.len > 0;
-    cur = stk[stk.len - 1] else #outOfBounds -> #sUnit;
-    rest = stk.slice(0, stk.len - 1);
+    (rest, cur) = stk.pop() else #empty -> (empty_stk, #sUnit);
     match cur {
       #sUnit -> {
         stk' = rest;

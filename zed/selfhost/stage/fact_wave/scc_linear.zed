@@ -26,7 +26,7 @@ import zir.arr.{get_bool, get_int, sort_dedup_ints};
 
 import stage.fact_wave.{FactWaveError, LiveSpecEdge};
 
-import stage.p2_core.arr.{merge_sorted_syms};
+import stage.p2_core.arr.{HeapItem, merge_sorted_syms, sort_heap_items};
 
 import stage.p2_core.check_types.{FactSummary, fact_summary_empty, fact_summary_join};
 
@@ -348,25 +348,86 @@ analyze_pending_guards(n: int, callees: [[int]], pending_edges: [GuardDepPair]) 
   PendingGuardAnalysis(dep_adj: built.dep, scc_of:, has_pending_in_cone: has_pend)
 }
 
-/// Inserts [id] into sorted deduplicated `[CanonicalSpecId]` array.
-local insert_sorted_cid(xs: [CanonicalSpecId], id: CanonicalSpecId) -> [CanonicalSpecId] {
+/// Order-preserving integer key for [CanonicalSpecId] matching `canonical_spec_id_cmp`.
+local cid_ord_key(id: CanonicalSpecId) -> int = match id { #base(d) -> d.raw, #shared(i) -> 4294967296 + i };
+
+/// Groups sorted edge pairs into a `Map(int, [CanonicalSpecId])` and sorted unique source keys in
+/// `O(E log E)`.
+local build_sorted_adj_map(live_edges: [LiveSpecEdge], reverse: bool) -> (
+  Map(int, [CanonicalSpecId]),
+  [CanonicalSpecId],
+) {
+  def_e = LiveSpecEdge(caller: #shared(0), callee: #shared(0));
+  hs = loop i {
+    initial .out: [HeapItem] = [];
+    while i < live_edges.len;
+    e = live_edges[i] else #outOfBounds -> def_e;
+    s = if reverse then e.callee else e.caller;
+    t = if reverse then e.caller else e.callee;
+    out' = out.push(HeapItem(key0: cid_ord_key(s), key1: cid_ord_key(t), key2: 0, node: i));
+  }.out;
+  sorted = sort_heap_items(hs);
+  def_h = HeapItem(key0: -1, key1: -1, key2: 0, node: 0);
+  empty_cs: [CanonicalSpecId] = [];
   st = loop i {
-    initial .out: [CanonicalSpecId] = [];
-    initial .done = false;
-    while i < xs.len;
-    cur = xs[i] else #outOfBounds -> #shared(0);
-    c = canonical_spec_id_cmp(id, cur);
-    if !done && c == 0 {
-      out' = out.push(cur);
-      done' = true;
-    } else if !done && c < 0 {
-      out' = out.push(id).push(cur);
-      done' = true;
+    initial .mp: Map(int, [CanonicalSpecId]) = Map();
+    initial .keys: [CanonicalSpecId] = [];
+    initial cur_k0 = -1;
+    initial cur_src: CanonicalSpecId = #shared(0);
+    initial cur_last_k1 = -1;
+    initial .cur_list = empty_cs;
+    while i < sorted.len;
+    h = sorted[i] else #outOfBounds -> def_h;
+    e = live_edges[h.node] else #outOfBounds -> def_e;
+    s = if reverse then e.callee else e.caller;
+    t = if reverse then e.caller else e.callee;
+    if cur_k0 < 0 {
+      cur_k0' = h.key0;
+      cur_src' = s;
+      cur_last_k1' = h.key1;
+      cur_list' = [t];
+    } else if h.key0 == cur_k0 {
+      if h.key1 != cur_last_k1 {
+        cur_last_k1' = h.key1;
+        cur_list' = cur_list.push(t);
+      };
     } else {
-      out' = out.push(cur);
+      mp' = mp.set(canonical_spec_id_key(cur_src), cur_list);
+      keys' = keys.push(cur_src);
+      cur_k0' = h.key0;
+      cur_src' = s;
+      cur_last_k1' = h.key1;
+      cur_list' = [t];
     };
   };
-  if st.done then st.out else st.out.push(id)
+  if sorted.len == 0 { (st.mp, st.keys) } else {
+    last_h = sorted[sorted.len - 1] else #outOfBounds -> def_h;
+    last_e = live_edges[last_h.node] else #outOfBounds -> def_e;
+    last_s = if reverse then last_e.callee else last_e.caller;
+    (st.mp.set(canonical_spec_id_key(last_s), st.cur_list), st.keys.push(last_s))
+  }
+}
+
+/// Sorts and deduplicates `[CanonicalSpecId]` in `O(n log n)`.
+local sort_dedup_cids(xs: [CanonicalSpecId]) -> [CanonicalSpecId] {
+  hs = loop i {
+    initial .out: [HeapItem] = [];
+    while i < xs.len;
+    c = xs[i] else #outOfBounds -> #shared(0);
+    out' = out.push(HeapItem(key0: cid_ord_key(c), key1: 0, key2: 0, node: i));
+  }.out;
+  sorted = sort_heap_items(hs);
+  def_h = HeapItem(key0: -1, key1: 0, key2: 0, node: 0);
+  loop i {
+    initial .out: [CanonicalSpecId] = [];
+    initial prev_k = -1;
+    while i < sorted.len;
+    h = sorted[i] else #outOfBounds -> def_h;
+    if h.key0 != prev_k {
+      prev_k' = h.key0;
+      out' = out.push(xs[h.node] else #outOfBounds -> #shared(0));
+    };
+  }.out
 }
 
 /// Compares two sorted `[CanonicalSpecId]` arrays for exact equality.
@@ -392,7 +453,7 @@ struct RebuiltEdgeMaps {
 }
 
 /// Rebuilds canonical callee/caller adjacency maps from [live_edges] and returns every caller whose sorted
-/// callee slice changed relative to [prev_callees].
+/// callee slice changed relative to [prev_callees] in `O((V + E) log(V + E))`.
 ///
 /// Mirrors `rebuild_edge_maps`.
 rebuild_edge_maps(
@@ -401,37 +462,26 @@ rebuild_edge_maps(
   live_edges: [LiveSpecEdge],
 ) -> RebuiltEdgeMaps {
   empty_cs: [CanonicalSpecId] = [];
-  built = loop i {
-    initial .ce: Map(int, [CanonicalSpecId]) = Map();
-    initial .cr: Map(int, [CanonicalSpecId]) = Map();
-    initial .new_callers: [CanonicalSpecId] = [];
-    while i < live_edges.len;
-    e = live_edges[i] else #outOfBounds -> LiveSpecEdge(caller: #shared(0), callee: #shared(0));
-    ck = canonical_spec_id_key(e.caller);
-    tk = canonical_spec_id_key(e.callee);
-    ce_list = insert_sorted_cid(ce.get(ck) else #notFound -> empty_cs, e.callee);
-    cr_list = insert_sorted_cid(cr.get(tk) else #notFound -> empty_cs, e.caller);
-    ce' = ce.set(ck, ce_list);
-    cr' = cr.set(tk, cr_list);
-    new_callers' = insert_sorted_cid(new_callers, e.caller);
-  };
-  all_callers = loop i {
-    initial .acc = built.new_callers;
+  (ce, new_callers) = build_sorted_adj_map(live_edges, false);
+  (cr, _) = build_sorted_adj_map(live_edges, true);
+  raw_callers = loop i {
+    initial .acc = new_callers;
     while i < prev_caller_ids.len;
-    acc' = insert_sorted_cid(acc, prev_caller_ids[i] else #outOfBounds -> #shared(0));
+    acc' = acc.push(prev_caller_ids[i] else #outOfBounds -> #shared(0));
   }.acc;
+  all_callers = sort_dedup_cids(raw_callers);
   changed = loop i {
     initial .out: [CanonicalSpecId] = [];
     while i < all_callers.len;
     cid = all_callers[i] else #outOfBounds -> #shared(0);
     k = canonical_spec_id_key(cid);
     old_adj = prev_callees.get(k) else #notFound -> empty_cs;
-    new_adj = built.ce.get(k) else #notFound -> empty_cs;
+    new_adj = ce.get(k) else #notFound -> empty_cs;
     if !cid_list_eq(old_adj, new_adj) {
       out' = out.push(cid);
     };
   }.out;
-  RebuiltEdgeMaps(callees: built.ce, callers: built.cr, changed_callers: changed)
+  RebuiltEdgeMaps(callees: ce, callers: cr, changed_callers: changed)
 }
 
 /// Charges [steps] against `limits.work_limit`, returning `#err(#stage(#workLimitExceeded))` on overflow.

@@ -120,7 +120,7 @@ region_has_fuel_sensitive_op(module: ZirModule, root: RegionId) -> bool {
                 #apply(_) -> (rs, true),
                 #theta(_) -> (rs, true),
                 #lambda(_, _, _) -> (rs, true),
-                #prim(op) -> (rs, if is_callback_prim(op) then true else hit),
+                #prim(op) -> (rs, hit || is_callback_prim(op)),
                 other -> (push_rec_child_regions(module, other, rs), hit),
               },
             };
@@ -215,7 +215,7 @@ local scan_func_fuel_reach(
                   }
                 },
                 #apply(#indirect) -> (rs, w1, v1, p1, true),
-                #prim(op) -> (rs, w1, v1, p1, if is_callback_prim(op) then true else i1),
+                #prim(op) -> (rs, w1, v1, p1, i1 || is_callback_prim(op)),
                 other -> (push_rec_child_regions(module, other, rs), w1, v1, p1, i1),
               },
             };
