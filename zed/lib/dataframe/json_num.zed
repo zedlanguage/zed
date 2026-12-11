@@ -1,0 +1,365 @@
+//! Postel JSON5 normalizer and exact decimal/hex numeric token parser for `dataframe` (`PortCaps = []`).
+
+struct DfJsonNorm { ok: int, out: Vec(int) }
+
+struct DfJsonTok { ok: int, is_null: int, val: f64 }
+
+
+local df_gi(v: Vec(int), i: int, d: int) -> int = v[i] else #outOfBounds -> d;
+
+df_hash_slot(key: int, mask: int) -> int = bitAnd(bitXor(key * 2654435761, key div 16), mask);
+
+df_is_ws(b: int) -> bool = b == 32 || b == 9 || b == 10 || b == 11 || b == 12 || b == 13;
+
+local df_is_finite(x: f64) -> bool = !(x != x) && !(x - x != x - x);
+
+df_is_id_start(b: int) -> bool = b >= 65 && b <= 90
+  || b >= 97 && b <= 122
+  || b == 95
+  || b == 36
+  || b >= 128;
+
+df_is_id_cont(b: int) -> bool = df_is_id_start(b) || b >= 48 && b <= 57;
+
+local df_hex_val(b: int) -> int = if b >= 48 && b <= 57 { b - 48 } else if b >= 65 && b <= 70 {
+  b - 55
+} else if b >= 97 && b <= 102 { b - 87 } else { -1 };
+
+df_next_pow2_double(n: int) -> int {
+  target = if n < 2 { 4 } else { n * 2 };
+  loop {
+    initial .cap = 4;
+    while cap < target;
+    cap' = cap * 2;
+  }.cap
+}
+
+local df_int_to_f64(n: int) -> f64 {
+  neg = n < 0;
+  v = loop s {
+    initial cur = if neg { 0 - n } else { n };
+    initial p = 1.0;
+    initial .a = 0.0;
+    while s < 64 && cur > 0;
+    a' = if cur mod 2 != 0 { a + p } else { a };
+    p' = p * 2.0;
+    cur' = cur div 2;
+  }.a;
+  if neg { 0.0 - v } else { v }
+}
+
+local df_pow10_pos(exp: int) -> f64 = loop {
+  initial cur = exp;
+  initial base = 10.0;
+  initial .acc = 1.0;
+  while cur > 0;
+  acc' = if cur mod 2 != 0 { acc * base } else { acc };
+  base' = base * base;
+  cur' = cur div 2;
+}.acc;
+
+local df_big_pow10(e: int) -> int = loop {
+  initial cur = e;
+  initial base = 10;
+  initial .acc = 1;
+  while cur > 0;
+  acc' = if cur mod 2 != 0 { acc * base } else { acc };
+  base' = base * base;
+  cur' = cur div 2;
+}.acc;
+
+local df_bitlen(x: int) -> int {
+  if x <= 0 { 0 } else {
+    hi = loop {
+      initial .k = 1;
+      while k >= 0 && shr(x, k) > 0;
+      k' = k * 2;
+    }.k;
+    loop {
+      initial .lo = hi div 2;
+      initial h = hi;
+      while lo < h;
+      mid = (lo + h) div 2;
+      gt = if mid >= 0 { shr(x, mid) > 0 } else { false };
+      lo' = if gt { mid + 1 } else { lo };
+      h' = if gt { h } else { mid };
+    }.lo
+  }
+}
+
+local df_pow2_f64(e: int) -> f64 {
+  neg = e < 0;
+  mag = if neg { 0 - e } else { e };
+  b0 = if neg { 0.5 } else { 2.0 };
+  loop {
+    initial cur = mag;
+    initial base = b0;
+    initial .acc = 1.0;
+    while cur > 0;
+    acc' = if cur mod 2 != 0 { acc * base } else { acc };
+    base' = base * base;
+    cur' = cur div 2;
+  }.acc
+}
+
+local df_scale_pow2(x: f64, s: int) -> f64 = if s < -512 {
+  x * df_pow2_f64(-512) * df_pow2_f64(s + 512)
+} else if s > 512 { x * df_pow2_f64(512) * df_pow2_f64(s - 512) } else { x * df_pow2_f64(s) };
+
+// Exact IEEE-754 decimal-to-f64: Clinger fast path (|m| < 2^53, |e| <= 22) + exact BigInt RNE slow path.
+local df_dec_to_f64(m: int, exp10: int, sig_digs: int) -> f64 {
+  if m == 0 { 0.0 } else {
+    ord = sig_digs + exp10;
+    if ord > 310 { 1.0e308 * 10.0 } else if ord < -325 { 0.0 } else if m < 9007199254740992
+      && exp10 >= -22
+      && exp10 <= 22 {
+      if exp10 >= 0 { df_int_to_f64(m) * df_pow10_pos(exp10) } else {
+        df_int_to_f64(m) / df_pow10_pos(0 - exp10)
+      }
+    } else {
+      p10 = df_big_pow10(if exp10 < 0 { 0 - exp10 } else { exp10 });
+      num0 = if exp10 >= 0 { m * p10 } else { m };
+      den0 = if exp10 >= 0 { 1 } else { p10 };
+      k = df_bitlen(num0) - df_bitlen(den0);
+      lt = if k >= 0 { num0 < shl(den0, k) } else { shl(num0, 0 - k) < den0 };
+      b = if lt { k - 1 } else { k };
+      if b > 1023 { 1.0e308 * 10.0 } else if b < -1075 { 0.0 } else {
+        s = if b - 52 > -1074 { b - 52 } else { -1074 };
+        num = if s < 0 { shl(num0, 0 - s) } else { num0 };
+        den = if s >= 0 { shl(den0, s) } else { den0 };
+        q = num div den else #divByZero -> 0;
+        r = num mod den else #divByZero -> 0;
+        cmp = r * 2 - den;
+        q_rne = if cmp > 0 || cmp == 0 && q mod 2 != 0 { q + 1 } else { q };
+        df_scale_pow2(df_int_to_f64(q_rne), s)
+      }
+    }
+  }
+}
+
+df_push_int_ascii(buf: Vec(int), n: int) -> Vec(int) = if n == 0 { buf.push(48) } else {
+  neg = n < 0;
+  b0 = if neg { buf.push(45) } else { buf };
+  rev = loop s {
+    initial cur = if neg { 0 - n } else { n };
+    initial .ds: Vec(int) = [];
+    while s < 24 && cur > 0;
+    ds' = ds.push(48 + cur mod 10);
+    cur' = cur div 10;
+  }.ds;
+  loop i {
+    initial .o = b0;
+    while i < rev.len;
+    o' = o.push(df_gi(rev, rev.len - 1 - i, 48));
+  }.o
+};
+
+
+df_norm_json5(bs: Vec(int)) -> DfJsonNorm {
+  n = bs.len;
+  start = if n >= 3 && df_gi(bs, 0, 0) == 239 && df_gi(bs, 1, 0) == 187 && df_gi(bs, 2, 0) == 191 { 3 } else {
+    0
+  };
+  lp = loop step {
+    initial p = start;
+    initial .mode = 0;
+    initial .ok = 1;
+    initial .out: Vec(int) = [];
+    while step <= n && p < n && ok != 0;
+    b = df_gi(bs, p, 0);
+    b1 = df_gi(bs, p + 1, -1);
+    b2 = df_gi(bs, p + 2, -1);
+    if mode == 0 {
+      if b == 13 {
+        out' = out.push(10);
+        mode' = 0;
+        p' = if b1 == 10 { p + 2 } else { p + 1 };
+      } else if b == 47 && b1 == 47 {
+        mode' = 3;
+        p' = p + 2;
+      } else if b == 47 && b1 == 42 {
+        mode' = 4;
+        p' = p + 2;
+      } else if b == 194 && b1 == 160 {
+        out' = out.push(32);
+        mode' = 0;
+        p' = p + 2;
+      } else if b == 226 && b1 == 128 && (b2 == 168 || b2 == 169) {
+        out' = out.push(32);
+        mode' = 0;
+        p' = p + 3;
+      } else if b == 11 || b == 12 {
+        out' = out.push(32);
+        mode' = 0;
+        p' = p + 1;
+      } else if b == 34 || b == 39 {
+        out' = out.push(b);
+        mode' = if b == 34 { 1 } else { 2 };
+        p' = p + 1;
+      } else {
+        out' = out.push(b);
+        mode' = 0;
+        p' = p + 1;
+      };
+    } else if mode == 1 || mode == 2 {
+      q = if mode == 1 { 34 } else { 39 };
+      if b == 92 {
+        if b1 == 10 || b1 == 13 {
+          p' = if b1 == 13 && b2 == 10 { p + 3 } else { p + 2 };
+        } else if p + 1 < n {
+          out' = out.push(92).push(b1);
+          p' = p + 2;
+        } else {
+          ok' = 0;
+          p' = p + 1;
+        };
+      } else if b == q {
+        out' = out.push(q);
+        mode' = 0;
+        p' = p + 1;
+      } else {
+        out' = out.push(b);
+        p' = p + 1;
+      };
+    } else if mode == 3 {
+      if b == 10 || b == 13 {
+        out' = out.push(10);
+        mode' = 0;
+        p' = if b == 13 && b1 == 10 { p + 2 } else { p + 1 };
+      } else {
+        mode' = 3;
+        p' = p + 1;
+      };
+    } else {
+      if b == 42 && b1 == 47 {
+        out' = out.push(32);
+        mode' = 0;
+        p' = p + 2;
+      } else {
+        mode' = 4;
+        p' = p + 1;
+      };
+    };
+  };
+  DfJsonNorm(ok: if lp.ok != 0 && (lp.mode == 0 || lp.mode == 3) { 1 } else { 0 }, out: lp.out)
+}
+
+local df_is_infinity_8(bs: Vec(int), s: int) -> bool = df_gi(bs, s, 0) == 73
+  && df_gi(bs, s + 1, 0) == 110
+  && df_gi(bs, s + 2, 0) == 102
+  && df_gi(bs, s + 3, 0) == 105
+  && df_gi(bs, s + 4, 0) == 110
+  && df_gi(bs, s + 5, 0) == 105
+  && df_gi(bs, s + 6, 0) == 116
+  && df_gi(bs, s + 7, 0) == 121;
+
+df_parse_json5_val(bs: Vec(int), lo: int, hi: int) -> DfJsonTok {
+  s0 = loop s {
+    initial .p = lo;
+    while s <= hi - lo && p < hi && df_is_ws(df_gi(bs, p, 0));
+    p' = p + 1;
+  }.p;
+  e0 = loop s {
+    initial .p = hi;
+    while s <= hi - lo && p > s0 && df_is_ws(df_gi(bs, p - 1, 0));
+    p' = p - 1;
+  }.p;
+  qb = df_gi(bs, s0, 0);
+  hq = e0 - s0 >= 2 && (qb == 34 || qb == 39) && df_gi(bs, e0 - 1, 0) == qb;
+  s = if hq { s0 + 1 } else { s0 };
+  e = if hq { e0 - 1 } else { e0 };
+  len = e - s;
+  is_null = len == 4
+    && df_gi(bs, s, 0) == 110
+    && df_gi(bs, s + 1, 0) == 117
+    && df_gi(bs, s + 2, 0) == 108
+    && df_gi(bs, s + 3, 0) == 108
+    || len == 3 && df_gi(bs, s, 0) == 78 && df_gi(bs, s + 1, 0) == 97 && df_gi(bs, s + 2, 0) == 78
+    || len == 8 && df_is_infinity_8(bs, s)
+    || len == 9 && (df_gi(bs, s, 0) == 43 || df_gi(bs, s, 0) == 45) && df_is_infinity_8(bs, s + 1);
+  if len <= 0 { DfJsonTok(ok: 0, is_null: 0, val: 0.0) } else if is_null {
+    DfJsonTok(ok: 1, is_null: 1, val: 0.0)
+  } else {
+    b0 = df_gi(bs, s, 0);
+    neg = b0 == 45;
+    p0 = if neg || b0 == 43 { s + 1 } else { s };
+    is_hex = e - p0 >= 3
+      && df_gi(bs, p0, 0) == 48
+      && (df_gi(bs, p0 + 1, 0) == 120 || df_gi(bs, p0 + 1, 0) == 88);
+    if is_hex {
+      hx = loop st {
+        initial p = p0 + 2;
+        initial .ok = 1;
+        initial .acc = 0;
+        initial .digs = 0;
+        while st < e - (p0 + 2) && p < e && digs <= 16;
+        d = df_hex_val(df_gi(bs, p, 0));
+        ok' = if ok != 0 && d >= 0 { 1 } else { 0 };
+        acc' = if d >= 0 { acc * 16 + d } else { acc };
+        digs' = digs + 1;
+        p' = p + 1;
+      };
+      hv = df_dec_to_f64(hx.acc, 0, 20);
+      DfJsonTok(
+        ok: if hx.ok != 0 && hx.digs > 0 && hx.digs <= 16 && df_is_finite(hv) { 1 } else { 0 },
+        is_null: 0,
+        val: if neg { 0.0 - hv } else { hv },
+      )
+    } else {
+      lp = loop st {
+        initial p = p0;
+        initial .ok = if p0 < e { 1 } else { 0 };
+        initial dot = false;
+        initial .mant = 0;
+        initial .digs = 0;
+        initial .sig_d = 0;
+        initial .frac_d = 0;
+        initial .in_e = false;
+        initial .esgn = 1;
+        initial es_seen = false;
+        initial .eval_n = 0;
+        initial .edigs = 0;
+        while st < e - p0 && p < e && ok != 0;
+        b = df_gi(bs, p, 0);
+        if !in_e {
+          is_d = b >= 48 && b <= 57;
+          is_p = b == 46 && !dot;
+          is_e = (b == 101 || b == 69) && digs > 0;
+          d = if is_d { b - 48 } else { 0 };
+          nz_seen = sig_d > 0 || is_d && d != 0;
+          ndigs = if is_d { digs + 1 } else { digs };
+          mant' = if is_d && nz_seen { mant * 10 + d } else { mant };
+          sig_d' = if is_d && nz_seen { sig_d + 1 } else { sig_d };
+          frac_d' = if is_d && dot { frac_d + 1 } else { frac_d };
+          dot' = dot || is_p;
+          digs' = ndigs;
+          in_e' = is_e;
+          ok' = if ok != 0 && ndigs <= 800 && (is_d || is_p || is_e) { 1 } else { 0 };
+          p' = p + 1;
+        } else {
+          is_d = b >= 48 && b <= 57;
+          is_s = (b == 43 || b == 45) && !es_seen && edigs == 0;
+          in_e' = true;
+          esgn' = if is_s && b == 45 { -1 } else { esgn };
+          es_seen' = es_seen || is_s;
+          eval_n' = if is_d && eval_n < 100000 { eval_n * 10 + (b - 48) } else { eval_n };
+          edigs' = if is_d { edigs + 1 } else { edigs };
+          ok' = if ok != 0 && (is_d || is_s) { 1 } else { 0 };
+          p' = p + 1;
+        };
+      };
+      exp10 = if lp.in_e { lp.esgn * lp.eval_n } else { 0 } - lp.frac_d;
+      scaled = if lp.ok != 0 && lp.digs > 0 && (!lp.in_e || lp.edigs > 0) {
+        df_dec_to_f64(lp.mant, exp10, lp.sig_d)
+      } else { 1.0 / 0.0 };
+      DfJsonTok(
+        ok: if lp.ok != 0 && lp.digs > 0 && (!lp.in_e || lp.edigs > 0) && df_is_finite(scaled) { 1 } else {
+          0
+        },
+        is_null: 0,
+        val: if neg { 0.0 - scaled } else { scaled },
+      )
+    }
+  }
+}
+

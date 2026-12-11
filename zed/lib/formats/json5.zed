@@ -1,489 +1,496 @@
-// Resilient JSON5 decoder -> canonical RFC 8259 JSON transcoder & opt-in strict RFC 8259 validator
-// (`zed/lib/formats/json5.zed`, `PortCaps = []`): liberal input (comments, quotes, hex, trailing
-// commas), strict canonical RFC 8259 output. Pure, iterative, depth-capped.
+//! Resilient JSON5 -> RFC 8259 transcoder & strict validator (`zed/lib/formats/json5.zed`, `PortCaps = []`).
+//! Liberal input (comments, quotes, hex, trailing commas), strict canonical RFC 8259 output.
 
+/// Result of transcoding a JSON5 string, key, or number token.
 struct J5StrRes { next_pos: int = 0, out: [int] = [], err: int = 0 }
 
+/// Iterative state for JSON5 transcoding and strict RFC 8259 validation.
 struct J5Step {
-    pos: int = 0, mode: int = 0, stack: [int] = [], sp: int = 0,
-    out: [int] = [], vals: int = 0, done: bool = false, err: int = 0,
+  pos: int = 0,
+  mode: int = 0,
+  stack: [int] = [],
+  sp: int = 0,
+  out: [int] = [],
+  vals: int = 0,
+  done: bool = false,
+  err: int = 0,
 }
 
-local j5_empty() -> [int] = [];
-local j5_step(pos: int, mode: int, stack: [int], sp: int, out: [int], vals: int, done: bool, err: int) -> J5Step = {
-    pos: pos, mode: mode, stack: stack, sp: sp, out: out, vals: vals, done: done, err: err,
+local j5_b(buf: [int], i: int) -> int = if i < 0 || i >= buf.len() { -1 } else {
+  v = buf[i] else #outOfBounds -> -1;
+  if v < 0 || v > 255 then -2 else v
 };
 
-local j5_b(buf: [int], i: int) -> int =
-    if i < 0 || i >= buf.len() { -1 } else { local v = buf[i] else #outOfBounds -> -1; if v < 0 || v > 255 { -2 } else { v } };
 local j5_get(v: [int], i: int, def: int) -> int = v[i] else #outOfBounds -> def;
-local j5_is_digit(b: int) -> bool = b >= 48 && b <= 57;
-local j5_hex_val(b: int) -> int =
-    if b >= 48 && b <= 57 { b - 48 } else if b >= 65 && b <= 70 { b - 55 } else if b >= 97 && b <= 102 { b - 87 } else { -1 };
+
+local j5_hex_val(b: int) -> int = if b is int[48..=57] { b - 48 } else if b is int[65..=70] {
+  b - 55
+} else if b is int[97..=102] { b - 87 } else { -1 };
+
 local j5_hex4(buf: [int], p: int) -> int {
-    local d0 = j5_hex_val(j5_b(buf, p)); local d1 = j5_hex_val(j5_b(buf, p + 1));
-    local d2 = j5_hex_val(j5_b(buf, p + 2)); local d3 = j5_hex_val(j5_b(buf, p + 3));
-    if d0 < 0 || d1 < 0 || d2 < 0 || d3 < 0 { -1 } else { d0 * 4096 + d1 * 256 + d2 * 16 + d3 }
-}
-local j5_hex_char(n: int) -> int = if n < 10 { 48 + n } else { 87 + n };
-local j5_emit_u4(out: [int], cp: int) -> [int] =
-    out.push(92).push(117).push(j5_hex_char(shr(cp, 12))).push(j5_hex_char(bitAnd(shr(cp, 8), 15))).push(j5_hex_char(bitAnd(shr(cp, 4), 15))).push(j5_hex_char(bitAnd(cp, 15)));
-local j5_is_id_start(b: int) -> bool = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 || b == 36 || b >= 128;
-local j5_is_id_cont(b: int) -> bool = j5_is_id_start(b) || j5_is_digit(b);
-local j5_append(dst: [int], src: [int]) -> [int] {
-    local lp = loop i { initial out = dst; while i < src.len(); out' = out.push(bitAnd(src[i] else #outOfBounds -> 0, 0xFF)); }; lp.out
-}
-local j5_match_lit(buf: [int], p: int, lit: [int]) -> bool {
-    if p + lit.len() > buf.len() { false } else {
-        local lp = loop i { initial ok = true; while i < lit.len() && ok; ok' = j5_b(buf, p + i) == j5_get(lit, i, -1); }; lp.ok
-    }
-}
-local j5_push_dec(out: [int], n: int) -> [int] {
-    if n <= 0 { out.push(48) } else {
-        local d_lp = loop { initial cur = n; initial rev: [int] = []; while cur > 0; rev' = rev.push(48 + (cur mod 10)); cur' = cur div 10; };
-        local r_lp = loop i { initial acc = out; while i < d_lp.rev.len(); acc' = acc.push(j5_get(d_lp.rev, d_lp.rev.len() - 1 - i, 48)); };
-        r_lp.acc
-    }
+  d0 = j5_hex_val(j5_b(buf, p));
+  d1 = j5_hex_val(j5_b(buf, p + 1));
+  d2 = j5_hex_val(j5_b(buf, p + 2));
+  d3 = j5_hex_val(j5_b(buf, p + 3));
+  if d0 < 0 || d1 < 0 || d2 < 0 || d3 < 0 then -1 else d0 * 4096 + d1 * 256 + d2 * 16 + d3
 }
 
-// --- 1. JSON5 Whitespace (incl. BOM, NBSP, \v, \f, U+2028/U+2029) & Comments (`//`, `/* */`) ---
+local j5_hex_char(n: int) -> int = if n < 10 then 48 + n else 87 + n;
+
+local j5_emit_u4(out: [int], cp: int) -> [int] = out
+  .push(92)
+  .push(117)
+  .push(j5_hex_char(shr(cp, 12)))
+  .push(j5_hex_char(bitAnd(shr(cp, 8), 15)))
+  .push(j5_hex_char(bitAnd(shr(cp, 4), 15)))
+  .push(j5_hex_char(bitAnd(cp, 15)));
+
+local j5_is_id_start(b: int) -> bool = b is int[36, 65..=90, 95, 97..=122] || b >= 128;
+
+local j5_match_lit(buf: [int], p: int, lit: [int]) -> bool = p + lit.len() <= buf.len()
+  && loop i {
+    initial .ok = true;
+    while i < lit.len() && ok;
+    ok' = j5_b(buf, p + i) == j5_get(lit, i, -1);
+  }.ok;
+
+local j5_append(dst: [int], src: [int]) -> [int] =
+  loop i { initial .acc = dst; while i < src.len(); acc' = acc.push(j5_get(src, i, 0)); }.acc;
+
+local j5_push_dec(out: [int], n: int) -> [int] {
+  if n <= 0 { out.push(48) } else {
+    rev = loop { initial cur = n; initial .rev: [int] = []; while cur > 0; rev' = rev.push(48 + cur mod 10); cur' = cur div 10; }.rev;
+    loop i { initial .acc = out; while i < rev.len(); acc' = acc.push(j5_get(rev, rev.len() - 1 - i, 48)); }.acc
+  }
+}
+
+// --- 1. Whitespace & Comment Skipping (Strict RFC 8259 vs JSON5) ---
 
 local j5_ws_step(buf: [int], p: int, n: int) -> int {
-    local b0 = j5_b(buf, p);
-    if b0 == 32 || b0 == 9 || b0 == 10 || b0 == 13 || b0 == 11 || b0 == 12 { 1 }
-    else if b0 == 0xC2 && p + 1 < n && j5_b(buf, p + 1) == 0xA0 { 2 }
-    else if b0 == 0xEF && p + 2 < n && j5_b(buf, p + 1) == 0xBB && j5_b(buf, p + 2) == 0xBF { 3 }
-    else if b0 == 0xE2 && p + 2 < n && j5_b(buf, p + 1) == 0x80 && (j5_b(buf, p + 2) == 0xA8 || j5_b(buf, p + 2) == 0xA9) { 3 }
-    else { 0 }
+  b0 = j5_b(buf, p);
+  if b0 is int[9..=13, 32] { 1 } else if b0 == 0xC2 && p + 1 < n && j5_b(buf, p + 1) == 0xA0 { 2 } else if b0
+    == 0xEF
+    && p + 2 < n
+    && j5_b(buf, p + 1) == 0xBB
+    && j5_b(buf, p + 2) == 0xBF { 3 } else if b0 == 0xE2
+    && p + 2 < n
+    && j5_b(buf, p + 1) == 0x80
+    && j5_b(buf, p + 2) is int[0xA8..=0xA9] { 3 } else { 0 }
 }
 
-// Returns next non-ws/non-comment offset, or `-1` on unterminated `/*` block comment.
-local j5_skip_ws_comments(buf: [int], start: int) -> int {
-    local n = buf.len();
-    local lp = loop step {
-        initial p = start; initial done = false; initial err = false;
-        while p < n && !done && !err && step <= n + 4;
-        local w = j5_ws_step(buf, p, n);
-        local is_line = w == 0 && p + 1 < n && j5_b(buf, p) == 47 && j5_b(buf, p + 1) == 47;
-        local is_blk = w == 0 && p + 1 < n && j5_b(buf, p) == 47 && j5_b(buf, p + 1) == 42;
-        local np = if w > 0 {
-            p + w
-        } else if is_line {
-            local lc = loop {
-                initial q = p + 2;
-                while q < n && j5_b(buf, q) != 10 && j5_b(buf, q) != 13
-                    && !(j5_b(buf, q) == 0xE2 && q + 2 < n && j5_b(buf, q + 1) == 0x80 && (j5_b(buf, q + 2) == 0xA8 || j5_b(buf, q + 2) == 0xA9));
-                q' = q + 1;
-            };
-            lc.q
-        } else if is_blk {
-            local bc = loop {
-                initial q = p + 2; initial closed = false;
-                while q + 1 < n && !closed;
-                local hit = j5_b(buf, q) == 42 && j5_b(buf, q + 1) == 47;
-                closed' = hit;
-                q' = if hit { q + 2 } else { q + 1 };
-            };
-            if bc.closed { bc.q } else { -1 }
-        } else { p };
-        err' = np < 0;
-        done' = w == 0 && !is_line && !is_blk;
-        p' = if np < 0 { p } else { np };
+local j5_skip_ws(buf: [int], start: int, strict: bool) -> int {
+  n = buf.len();
+  if strict {
+    loop {
+      initial .p = start;
+      while p < n && j5_b(buf, p) is int[9..=10, 13, 32];
+      p' = p + 1;
+    }.p
+  } else {
+    lp = loop step {
+      initial .p = start;
+      initial done = false;
+      initial .err = false;
+      while p < n && !done && !err && step <= n + 4;
+      w = j5_ws_step(buf, p, n);
+      is_line = w == 0 && p + 1 < n && j5_b(buf, p) == 47 && j5_b(buf, p + 1) == 47;
+      is_blk = w == 0 && p + 1 < n && j5_b(buf, p) == 47 && j5_b(buf, p + 1) == 42;
+      np = if w > 0 { p + w } else if is_line {
+        loop {
+          initial .q = p + 2;
+          while q < n
+            && !(j5_b(buf, q) is int[10, 13])
+            && !(j5_b(buf, q) == 0xE2
+              && q + 2 < n
+              && j5_b(buf, q + 1) == 0x80
+              && j5_b(buf, q + 2) is int[0xA8..=0xA9]);
+          q' = q + 1;
+        }.q
+      } else if is_blk {
+        bc = loop {
+          initial .q = p + 2;
+          initial .closed = false;
+          while q + 1 < n && !closed;
+          hit = j5_b(buf, q) == 42 && j5_b(buf, q + 1) == 47;
+          closed' = hit;
+          q' = if hit then q + 2 else q + 1;
+        };
+        if bc.closed then bc.q else -1
+      } else { p };
+      err' = np < 0;
+      done' = w == 0 && !is_line && !is_blk;
+      p' = if np < 0 then p else np;
     };
-    if lp.err { -1 } else { lp.p }
+    if lp.err then -1 else lp.p
+  }
 }
 
-// --- 2. JSON5 String & Identifier Key Canonicalizer (Emits Strict RFC 8259 `"..."`) ---
+// --- 2. Unified String, Escape, UTF-8 & Identifier Key Scanner/Canonicalizer ---
 
-local j5_emit_rfc8259_byte(out: [int], b: int) -> [int] =
-    if b == 34 { out.push(92).push(34) }
-    else if b == 92 { out.push(92).push(92) }
-    else if b == 8 { out.push(92).push(98) }
-    else if b == 12 { out.push(92).push(102) }
-    else if b == 10 { out.push(92).push(110) }
-    else if b == 13 { out.push(92).push(114) }
-    else if b == 9 { out.push(92).push(116) }
-    else if b < 32 { out.push(92).push(117).push(48).push(48).push(j5_hex_char(shr(b, 4))).push(j5_hex_char(bitAnd(b, 15))) }
-    else if b < 128 { out.push(b) }
-    else { out.push(0xC0 + shr(b, 6)).push(0x80 + bitAnd(b, 63)) };
+local j5_emit_rfc8259_byte(out: [int], b: int) -> [int] = if b is int[34, 92] {
+  out.push(92).push(b)
+} else if b == 8 { out.push(92).push(98) } else if b == 12 { out.push(92).push(102) } else if b == 10 {
+  out.push(92).push(110)
+} else if b == 13 { out.push(92).push(114) } else if b == 9 { out.push(92).push(116) } else if b < 32 {
+  out.push(92).push(117).push(48).push(48).push(j5_hex_char(shr(b, 4))).push(j5_hex_char(bitAnd(b, 15)))
+} else if b < 128 { out.push(b) } else { out.push(0xC0 + shr(b, 6)).push(0x80 + bitAnd(b, 63)) };
 
 local j5_utf8_step(buf: [int], p: int, e: int) -> int {
-    local b0 = j5_b(buf, p);
-    if b0 < 0 || b0 > 0xF4 || b0 == 0xC0 || b0 == 0xC1 || (b0 >= 0x80 && b0 < 0xC2) { -1 }
-    else if b0 < 0x80 { 1 }
-    else if b0 < 0xE0 { if p + 1 < e && bitAnd(j5_b(buf, p + 1), 0xC0) == 0x80 { 2 } else { -1 } }
-    else if b0 < 0xF0 {
-        local b1 = j5_b(buf, p + 1);
-        if p + 2 < e && bitAnd(b1, 0xC0) == 0x80 && bitAnd(j5_b(buf, p + 2), 0xC0) == 0x80 && !(b0 == 0xE0 && b1 < 0xA0) && !(b0 == 0xED && b1 >= 0xA0) { 3 } else { -1 }
-    } else {
-        local b1 = j5_b(buf, p + 1);
-        if p + 3 < e && bitAnd(b1, 0xC0) == 0x80 && bitAnd(j5_b(buf, p + 2), 0xC0) == 0x80 && bitAnd(j5_b(buf, p + 3), 0xC0) == 0x80 && !(b0 == 0xF0 && b1 < 0x90) && !(b0 == 0xF4 && b1 >= 0x90) { 4 } else { -1 }
-    }
+  b0 = j5_b(buf, p);
+  if b0 < 0 || b0 > 0xF4 || b0 is int[0x80..=0xC1] { -1 } else if b0 < 0x80 { 1 } else if b0 < 0xE0 {
+    if p + 1 < e && bitAnd(j5_b(buf, p + 1), 0xC0) == 0x80 then 2 else -1
+  } else if b0 < 0xF0 {
+    b1 = j5_b(buf, p + 1);
+    if p + 2 < e
+      && bitAnd(b1, 0xC0) == 0x80
+      && bitAnd(j5_b(buf, p + 2), 0xC0) == 0x80
+      && !(b0 == 0xE0 && b1 < 0xA0)
+      && !(b0 == 0xED && b1 >= 0xA0) then 3 else -1
+  } else {
+    b1 = j5_b(buf, p + 1);
+    if p + 3 < e
+      && bitAnd(b1, 0xC0) == 0x80
+      && bitAnd(j5_b(buf, p + 2), 0xC0) == 0x80
+      && bitAnd(j5_b(buf, p + 3), 0xC0) == 0x80
+      && !(b0 == 0xF0 && b1 < 0x90)
+      && !(b0 == 0xF4 && b1 >= 0x90) then 4 else -1
+  }
 }
 
 local j5_push_span(out: [int], buf: [int], p: int, len: int) -> [int] =
-    if len == 2 { out.push(j5_b(buf, p)).push(j5_b(buf, p + 1)) }
-    else if len == 3 { out.push(j5_b(buf, p)).push(j5_b(buf, p + 1)).push(j5_b(buf, p + 2)) }
-    else { out.push(j5_b(buf, p)).push(j5_b(buf, p + 1)).push(j5_b(buf, p + 2)).push(j5_b(buf, p + 3)) };
+  loop i { initial .acc = out; while i < len; acc' = acc.push(j5_b(buf, p + i)); }.acc;
 
-local j5_transcode_string(buf: [int], start: int, dst: [int]) -> J5StrRes {
-    local n = buf.len();
-    local q = j5_b(buf, start);
-    local lp = loop step {
-        initial p = start + 1; initial out = dst.push(34); initial done = false; initial err = 0;
-        while !done && err == 0 && step <= n + 2;
-        local eof = p >= n;
-        local b = if !eof { j5_b(buf, p) } else { -1 };
-        local is_end = !eof && b == q;
-        local is_ctl = !eof && !is_end && b < 32;
-        local is_esc = !eof && b == 92;
-        local e1 = if is_esc { j5_b(buf, p + 1) } else { -1 };
-        local is_cont_crlf = is_esc && e1 == 13 && p + 2 < n && j5_b(buf, p + 2) == 10;
-        local is_cont_nl = is_esc && (e1 == 10 || (e1 == 13 && !is_cont_crlf));
-        local is_cont_ls = is_esc && e1 == 0xE2 && p + 3 < n && j5_b(buf, p + 2) == 0x80 && (j5_b(buf, p + 3) == 0xA8 || j5_b(buf, p + 3) == 0xA9);
-        local is_x = is_esc && e1 == 120;
-        local is_u = is_esc && e1 == 117;
-        local xh0 = if is_x { j5_hex_val(j5_b(buf, p + 2)) } else { 0 };
-        local xh1 = if is_x { j5_hex_val(j5_b(buf, p + 3)) } else { 0 };
-        local ucp = if is_u { j5_hex4(buf, p + 2) } else { 0 };
-        local is_hi = is_u && ucp >= 0xD800 && ucp <= 0xDBFF; local is_lo = is_u && ucp >= 0xDC00 && ucp <= 0xDFFF;
-        local lo_cp = if is_hi && j5_b(buf, p + 6) == 92 && j5_b(buf, p + 7) == 117 { j5_hex4(buf, p + 8) } else { -1 };
-        local pair_ok = !is_hi || (lo_cp >= 0xDC00 && lo_cp <= 0xDFFF);
-        local bad_zero = is_esc && e1 == 48 && p + 2 < n && j5_is_digit(j5_b(buf, p + 2));
-        local bad_oct = is_esc && e1 >= 49 && e1 <= 57;
-        local u8_e = if is_esc && e1 >= 128 { j5_utf8_step(buf, p + 1, n) } else { 1 };
-        local u8 = if !eof && !is_end && !is_ctl && !is_esc && b >= 128 { j5_utf8_step(buf, p, n) } else { 1 };
-        local bad_esc = is_esc && (e1 < 0 || u8_e < 0 || (is_x && (xh0 < 0 || xh1 < 0)) || (is_u && (ucp < 0 || is_lo || !pair_ok)) || bad_zero || bad_oct);
-        err' = if eof || is_ctl || bad_esc || u8 < 0 { 1 } else { 0 };
-        done' = is_end;
-        out' = if eof || is_ctl || bad_esc || u8 < 0 { out }
-               else if is_end { out.push(34) }
-               else if is_cont_crlf || is_cont_nl || is_cont_ls { out }
-               else if is_x { j5_emit_rfc8259_byte(out, xh0 * 16 + xh1) }
-               else if is_u { if is_hi { j5_emit_u4(j5_emit_u4(out, ucp), lo_cp) } else { j5_emit_u4(out, ucp) } }
-               else if is_esc {
-                   if e1 == 34 || e1 == 92 || e1 == 98 || e1 == 102 || e1 == 110 || e1 == 114 || e1 == 116 { out.push(92).push(e1) }
-                   else if e1 == 118 { j5_emit_rfc8259_byte(out, 11) }
-                   else if e1 == 48 { j5_emit_rfc8259_byte(out, 0) }
-                   else if e1 >= 128 { j5_push_span(out, buf, p + 1, u8_e) }
-                   else if e1 == 39 || e1 == 47 { out.push(e1) }
-                   else { j5_emit_rfc8259_byte(out, e1) }
-               } else if b == 34 { out.push(92).push(34) }
-               else if u8 > 1 { j5_push_span(out, buf, p, u8) }
-               else { out.push(b) };
-        p' = if is_end { p + 1 } else if is_cont_crlf { p + 3 } else if is_cont_ls { p + 4 }
-             else if is_x { p + 4 } else if is_hi { p + 12 } else if is_u { p + 6 }
-             else if is_esc { p + 1 + u8_e } else { p + u8 };
+local j5_scan_string(buf: [int], start: int, dst: [int], strict: bool) -> J5StrRes {
+  n = buf.len();
+  q = j5_b(buf, start);
+  if strict && q != 34 { { next_pos: start, out: dst, err: 1 } } else {
+    lp = loop step {
+      initial .p = start + 1;
+      initial .out = if strict then dst else dst.push(34);
+      initial .done = false;
+      initial .err = 0;
+      while !done && err == 0 && step <= n + 2;
+      eof = p >= n;
+      b = if !eof then j5_b(buf, p) else -1;
+      is_end = !eof && b == q;
+      is_ctl = !eof && !is_end && b < 32;
+      is_esc = !eof && b == 92;
+      e1 = if is_esc then j5_b(buf, p + 1) else -1;
+      is_cont_crlf = !strict && is_esc && e1 == 13 && p + 2 < n && j5_b(buf, p + 2) == 10;
+      is_cont_nl = !strict && is_esc && (e1 == 10 || e1 == 13 && !is_cont_crlf);
+      is_cont_ls = !strict
+        && is_esc
+        && e1 == 0xE2
+        && p + 3 < n
+        && j5_b(buf, p + 2) == 0x80
+        && j5_b(buf, p + 3) is int[0xA8..=0xA9];
+      is_x = !strict && is_esc && e1 == 120;
+      is_u = is_esc && e1 == 117;
+      xh0 = if is_x then j5_hex_val(j5_b(buf, p + 2)) else 0;
+      xh1 = if is_x then j5_hex_val(j5_b(buf, p + 3)) else 0;
+      ucp = if is_u then j5_hex4(buf, p + 2) else 0;
+      is_hi = is_u && ucp is int[0xD800..=0xDBFF];
+      is_lo = is_u && ucp is int[0xDC00..=0xDFFF];
+      lo_cp = if is_hi && j5_b(buf, p + 6) == 92 && j5_b(buf, p + 7) == 117 then j5_hex4(buf, p + 8) else -1;
+      pair_ok = !is_hi || lo_cp is int[0xDC00..=0xDFFF];
+      u8_e = if !strict && is_esc && e1 >= 128 then j5_utf8_step(buf, p + 1, n) else 1;
+      u8 = if !eof && !is_end && !is_ctl && !is_esc && b >= 128 then j5_utf8_step(buf, p, n) else 1;
+      bad_esc = is_esc
+        && (e1 < 0
+          || u8_e < 0
+          || is_x && (xh0 < 0 || xh1 < 0)
+          || is_u && (ucp < 0 || is_lo || !pair_ok)
+          || strict && !(e1 is int[34, 47, 92, 98, 102, 110, 114, 116]) && !is_u
+          || !strict && (e1 == 48 && p + 2 < n && j5_b(buf, p + 2) is int[48..=57] || e1 is int[49..=57]));
+      err' = if eof || is_ctl || bad_esc || u8 < 0 then 1 else 0;
+      done' = is_end;
+      out' = if strict || eof || is_ctl || bad_esc || u8 < 0 || is_cont_crlf || is_cont_nl || is_cont_ls {
+        out
+      } else if is_end { out.push(34) } else if is_x {
+        j5_emit_rfc8259_byte(out, xh0 * 16 + xh1)
+      } else if is_u {
+        if is_hi then j5_emit_u4(j5_emit_u4(out, ucp), lo_cp) else j5_emit_u4(out, ucp)
+      } else if is_esc {
+        if e1 is int[34, 92, 98, 102, 110, 114, 116] { out.push(92).push(e1) } else if e1 == 118 {
+          j5_emit_rfc8259_byte(out, 11)
+        } else if e1 == 48 { j5_emit_rfc8259_byte(out, 0) } else if e1 >= 128 {
+          j5_push_span(out, buf, p + 1, u8_e)
+        } else if e1 is int[39, 47] { out.push(e1) } else { j5_emit_rfc8259_byte(out, e1) }
+      } else if b == 34 { out.push(92).push(34) } else if u8 > 1 { j5_push_span(out, buf, p, u8) } else {
+        out.push(b)
+      };
+      p' = if is_end { p + 1 } else if is_cont_crlf { p + 3 } else if is_cont_ls { p + 4 } else if is_x {
+        p + 4
+      } else if is_hi { p + 12 } else if is_u { p + 6 } else if is_esc { p + 1 + u8_e } else { p + u8 };
     };
-    { next_pos: lp.p, out: lp.out, err: if lp.err != 0 || !lp.done { 1 } else { 0 } }
+    { next_pos: lp.p, out: lp.out, err: if lp.err != 0 || !lp.done then 1 else 0 }
+  }
 }
 
 local j5_transcode_ident_key(buf: [int], start: int, dst: [int]) -> J5StrRes {
-    local n = buf.len();
-    local lp = loop {
-        initial p = start; initial out = dst.push(34); initial err = 0;
-        while p < n && err == 0 && j5_ws_step(buf, p, n) == 0 && j5_is_id_cont(j5_b(buf, p));
-        local b = j5_b(buf, p);
-        local u8 = if b >= 128 { j5_utf8_step(buf, p, n) } else { 1 };
-        err' = if u8 < 0 { 1 } else { 0 };
-        out' = if u8 < 0 { out } else if u8 > 1 { j5_push_span(out, buf, p, u8) } else { out.push(b) };
-        p' = if u8 < 0 { p } else { p + u8 };
+  n = buf.len();
+  lp = loop {
+    initial .p = start;
+    initial .out = dst.push(34);
+    initial .err = 0;
+    while p < n
+      && err == 0
+      && j5_ws_step(buf, p, n) == 0
+      && (j5_is_id_start(j5_b(buf, p)) || j5_b(buf, p) is int[48..=57]);
+    b = j5_b(buf, p);
+    u8 = if b >= 128 then j5_utf8_step(buf, p, n) else 1;
+    err' = if u8 < 0 then 1 else 0;
+    out' = if u8 < 0 { out } else if u8 > 1 { j5_push_span(out, buf, p, u8) } else { out.push(b) };
+    p' = if u8 < 0 then p else p + u8;
+  };
+  { next_pos: lp.p, out: lp.out.push(34), err: if lp.err != 0 || lp.p <= start then 1 else 0 }
+}
+
+// --- 3. Unified Number Scanner / Canonicalizer ---
+
+local j5_copy_digits(buf: [int], start: int, n: int, dst: [int], active: bool, do_emit: bool) -> (
+  int,
+  [int],
+  int,
+) {
+  lp = loop {
+    initial .p = start;
+    initial .out = dst;
+    initial .digs = 0;
+    while active && p < n && j5_b(buf, p) is int[48..=57];
+    out' = if do_emit then out.push(j5_b(buf, p)) else out;
+    digs' = digs + 1;
+    p' = p + 1;
+  };
+  (lp.p, lp.out, lp.digs)
+}
+
+local j5_scan_number(buf: [int], start: int, dst: [int], strict: bool, allow_nf: bool) -> J5StrRes {
+  n = buf.len();
+  b0 = j5_b(buf, start);
+  neg = b0 == 45;
+  p0 = if b0 == 45 || !strict && b0 == 43 then start + 1 else start;
+  is_inf = !strict && j5_match_lit(buf, p0, [73, 110, 102, 105, 110, 105, 116, 121]);
+  is_nan = !strict && j5_match_lit(buf, p0, [78, 97, 78]);
+  if is_inf || is_nan {
+    if allow_nf then {
+      next_pos: p0 + (if is_inf then 8 else 3),
+      out: dst.push(110).push(117).push(108).push(108),
+      err: 0,
+    } else { next_pos: start, out: dst, err: 5 }
+  } else if !strict && j5_b(buf, p0) == 48 && j5_b(buf, p0 + 1) is int[88, 120] {
+    hx = loop {
+      initial .p = p0 + 2;
+      initial .val = 0;
+      initial .digs = 0;
+      while p < n && j5_hex_val(j5_b(buf, p)) >= 0 && digs <= 16;
+      val' = val * 16 + j5_hex_val(j5_b(buf, p));
+      digs' = digs + 1;
+      p' = p + 1;
     };
-    { next_pos: lp.p, out: lp.out.push(34), err: if lp.err != 0 || lp.p <= start { 1 } else { 0 } }
-}
-
-// --- 3. JSON5 Number Canonicalizer (Hex `0x`, Leading `+`, `.5`, `5.`, `Infinity`, `NaN`) ---
-
-local j5_transcode_number(buf: [int], start: int, dst: [int], allow_nonfinite_null: bool) -> J5StrRes {
-    local n = buf.len();
-    local b0 = j5_b(buf, start);
-    local neg = b0 == 45;
-    local p0 = if b0 == 43 || b0 == 45 { start + 1 } else { start };
-    if j5_match_lit(buf, p0, [73, 110, 102, 105, 110, 105, 116, 121]) {
-        if allow_nonfinite_null { { next_pos: p0 + 8, out: j5_append(dst, [110, 117, 108, 108]), err: 0 } }
-        else { { next_pos: start, out: dst, err: 5 } }
-    } else if j5_match_lit(buf, p0, [78, 97, 78]) {
-        if allow_nonfinite_null { { next_pos: p0 + 3, out: j5_append(dst, [110, 117, 108, 108]), err: 0 } }
-        else { { next_pos: start, out: dst, err: 5 } }
-    } else if j5_b(buf, p0) == 48 && (j5_b(buf, p0 + 1) == 120 || j5_b(buf, p0 + 1) == 88) {
-        local hx = loop {
-            initial p = p0 + 2; initial val = 0; initial digs = 0;
-            while p < n && j5_hex_val(j5_b(buf, p)) >= 0 && digs <= 16;
-            val' = val * 16 + j5_hex_val(j5_b(buf, p));
-            digs' = digs + 1; p' = p + 1;
-        };
-        if hx.digs == 0 || hx.digs > 16 { { next_pos: start, out: dst, err: 1 } }
-        else {
-            local pre = if neg && hx.val > 0 { dst.push(45) } else { dst };
-            { next_pos: hx.p, out: j5_push_dec(pre, hx.val), err: 0 }
-        }
-    } else {
-        local o0: [int] = if neg { dst.push(45) } else { dst };
-        local int_lp = loop {
-            initial p = p0; initial out: [int] = o0; initial digs = 0;
-            while p < n && j5_is_digit(j5_b(buf, p));
-            out' = out.push(j5_b(buf, p)); digs' = digs + 1; p' = p + 1;
-        };
-        local bad_lz = int_lp.digs > 1 && j5_b(buf, p0) == 48;
-        local has_dot = j5_b(buf, int_lp.p) == 46;
-        local o1: [int] = if has_dot && int_lp.digs == 0 { int_lp.out.push(48).push(46) }
-                   else if has_dot { int_lp.out.push(46) }
-                   else { int_lp.out };
-        local f_lp = loop {
-            initial p = if has_dot { int_lp.p + 1 } else { int_lp.p };
-            initial out: [int] = o1; initial fdigs = 0;
-            while has_dot && p < n && j5_is_digit(j5_b(buf, p));
-            out' = out.push(j5_b(buf, p)); fdigs' = fdigs + 1; p' = p + 1;
-        };
-        local o2: [int] = if has_dot && f_lp.fdigs == 0 { f_lp.out.push(48) } else { f_lp.out };
-        local has_exp = j5_b(buf, f_lp.p) == 101 || j5_b(buf, f_lp.p) == 69;
-        local ep0 = if has_exp { f_lp.p + 1 } else { f_lp.p };
-        local esign = if has_exp && (j5_b(buf, ep0) == 43 || j5_b(buf, ep0) == 45) { j5_b(buf, ep0) } else { 0 };
-        local ep1 = if esign != 0 { ep0 + 1 } else { ep0 };
-        local o3: [int] = if has_exp { if esign != 0 { o2.push(101).push(esign) } else { o2.push(101) } } else { o2 };
-        local e_lp = loop {
-            initial p = ep1; initial out: [int] = o3; initial edigs = 0;
-            while has_exp && p < n && j5_is_digit(j5_b(buf, p));
-            out' = out.push(j5_b(buf, p)); edigs' = edigs + 1; p' = p + 1;
-        };
-        local bad_num = bad_lz || (int_lp.digs == 0 && f_lp.fdigs == 0) || (has_exp && e_lp.edigs == 0);
-        { next_pos: e_lp.p, out: e_lp.out, err: if bad_num { 1 } else { 0 } }
+    if hx.digs == 0 || hx.digs > 16 { { next_pos: start, out: dst, err: 1 } } else {
+      { next_pos: hx.p, out: j5_push_dec(if neg && hx.val > 0 then dst.push(45) else dst, hx.val), err: 0 }
     }
+  } else {
+    do_emit = !strict;
+    ip = j5_copy_digits(buf, p0, n, if do_emit && neg then dst.push(45) else dst, true, do_emit);
+    bad_lz = ip[2] > 1 && j5_b(buf, p0) == 48;
+    has_dot = j5_b(buf, ip[0]) == 46;
+    o1 = if !do_emit || !has_dot { ip[1] } else if ip[2] == 0 { ip[1].push(48).push(46) } else {
+      ip[1].push(46)
+    };
+    fp = j5_copy_digits(buf, if has_dot then ip[0] + 1 else ip[0], n, o1, has_dot, do_emit);
+    o2 = if do_emit && has_dot && fp[2] == 0 then fp[1].push(48) else fp[1];
+    has_exp = j5_b(buf, fp[0]) is int[69, 101];
+    ep0 = if has_exp then fp[0] + 1 else fp[0];
+    es = if has_exp && j5_b(buf, ep0) is int[43, 45] then j5_b(buf, ep0) else 0;
+    o3 = if !do_emit || !has_exp { o2 } else if es != 0 { o2.push(101).push(es) } else { o2.push(101) };
+    ep = j5_copy_digits(buf, if es != 0 then ep0 + 1 else ep0, n, o3, has_exp, do_emit);
+    bad = bad_lz
+      || ip[2] == 0 && (strict || fp[2] == 0)
+      || has_dot && strict && fp[2] == 0
+      || has_exp && ep[2] == 0;
+    { next_pos: ep[0], out: ep[1], err: if bad then 1 else 0 }
+  }
 }
 
-// --- 4. Resilient JSON5 -> Strictly Canonical RFC 8259 JSON Transcoder ---
+// --- 4. Unified Iterative JSON5 Transcoder & Opt-In Strict RFC 8259 Validator ---
 
-/// Decodes valid JSON5 iteratively (depth-capped) and emits strictly canonical RFC 8259 JSON;
-/// maps non-finite `Infinity`/`NaN` to `null` iff `allow_nonfinite_null`, else `#json5NonFinite`.
-json5_transcode_to_rfc8259(
-    buf: [int], max_depth: int, allow_nonfinite_null: bool,
-) -> [int] | #json5SyntaxError | #json5DepthExceeded | #json5UnterminatedComment | #json5TrailingBytes | #json5NonFinite {
-    local n = buf.len();
-    local max_steps = n * 2 + 8;
-    // mode: 0=Val, 1=AfterVal, 2=ObjKeyOrEnd, 3=Colon, 4=ArrValOrEnd
-    // err: 1=syntax, 2=depth, 3=comment, 4=trailing, 5=nonfinite
-    local lp = loop step {
-        initial pos = 0; initial mode = 0; initial stack: [int] = []; initial sp = 0;
-        initial out: [int] = []; initial vals = 0; initial done = false; initial err = 0;
-        while !done && err == 0 && step < max_steps;
-        local p = j5_skip_ws_comments(buf, pos);
-        local ns = if p < 0 {
-            j5_step(pos, mode, stack, sp, out, vals, false, 3)
+local j5_step_val(
+  buf: [int],
+  p: int,
+  b: int,
+  max_d: int,
+  strict: bool,
+  nf: bool,
+  s: J5Step,
+) -> J5Step = if b is int[91, 123] {
+  if s.sp >= max_d { s with { pos = p, err = 2 } } else {
+    k = if b == 91 then 1 else 2;
+    nst = if s.sp < s.stack.len() then (s.stack.set(s.sp, k) else #outOfBounds -> s.stack) else s.stack.push(
+      k,
+    );
+    s with {
+      pos = p + 1,
+      mode = if b == 91 then 4 else 2,
+      stack = nst,
+      sp = s.sp + 1,
+      out = if strict then s.out else s.out.push(b),
+      vals = s.vals + 1,
+    }
+  }
+} else if b == 34 || !strict && b == 39 {
+  ss = j5_scan_string(buf, p, s.out, strict);
+  if ss.err != 0 then s with { pos = p, err = ss.err } else s with {
+    pos = ss.next_pos,
+    mode = 1,
+    out = ss.out,
+    vals = s.vals + 1,
+  }
+} else if b is int[102, 110, 116] {
+  lit: [int] = if b == 116 { [116, 114, 117, 101] } else if b == 102 { [102, 97, 108, 115, 101] } else {
+    [110, 117, 108, 108]
+  };
+  if j5_match_lit(buf, p, lit) then s with {
+    pos = p + lit.len(),
+    mode = 1,
+    out = if strict then s.out else j5_append(s.out, lit),
+    vals = s.vals + 1,
+  } else s with { pos = p, err = 1 }
+} else if b == 45 || b is int[48..=57] || !strict && b is int[43, 46, 73, 78] {
+  num = j5_scan_number(buf, p, s.out, strict, nf);
+  if num.err != 0 then s with { pos = p, err = num.err } else s with {
+    pos = num.next_pos,
+    mode = 1,
+    out = num.out,
+    vals = s.vals + 1,
+  }
+} else { s with { pos = p, err = 1 } };
+
+local j5_run(buf: [int], max_depth: int, strict: bool, allow_nf: bool) -> J5Step {
+  n = buf.len();
+  loop step {
+    initial .s: J5Step = { pos: 0, mode: 0, stack: [], sp: 0, out: [], vals: 0, done: false, err: 0 };
+    while !s.done && s.err == 0 && step < n * 2 + 8;
+    p = j5_skip_ws(buf, s.pos, strict);
+    s' = if p < 0 { s with { err = 3 } } else {
+      b = if p < n then j5_b(buf, p) else -1;
+      if s.mode == 1 {
+        if s.sp == 0 {
+          if p < n then s with { pos = p, err = if strict then 1 else 4 } else s with { pos = p, done = true }
         } else {
-            local b = if p < n { j5_b(buf, p) } else { -1 };
-            if mode == 1 {
-                if sp == 0 {
-                    if p < n { j5_step(p, mode, stack, sp, out, vals, false, 4) }
-                    else { j5_step(p, mode, stack, sp, out, vals, true, 0) }
-                } else {
-                    local top = j5_get(stack, sp - 1, 0);
-                    if b == 44 {
-                        local p2 = j5_skip_ws_comments(buf, p + 1);
-                        if p2 < 0 { j5_step(p, mode, stack, sp, out, vals, false, 3) }
-                        else {
-                            local b2 = if p2 < n { j5_b(buf, p2) } else { -1 };
-                            // JSON5 trailing comma: omit comma and close container cleanly!
-                            if top == 1 && b2 == 93 { j5_step(p2 + 1, 1, stack, sp - 1, out.push(93), vals, false, 0) }
-                            else if top == 2 && b2 == 125 { j5_step(p2 + 1, 1, stack, sp - 1, out.push(125), vals, false, 0) }
-                            else { j5_step(p2, if top == 1 { 0 } else { 2 }, stack, sp, out.push(44), vals, false, 0) }
-                        }
-                    } else if top == 1 && b == 93 {
-                        j5_step(p + 1, 1, stack, sp - 1, out.push(93), vals, false, 0)
-                    } else if top == 2 && b == 125 {
-                        j5_step(p + 1, 1, stack, sp - 1, out.push(125), vals, false, 0)
-                    } else {
-                        j5_step(p, mode, stack, sp, out, vals, false, 1)
-                    }
-                }
-            } else if mode == 2 {
-                if b == 125 {
-                    j5_step(p + 1, 1, stack, sp - 1, out.push(125), vals, false, 0)
-                } else if b == 34 || b == 39 {
-                    local ks = j5_transcode_string(buf, p, out);
-                    if ks.err != 0 { j5_step(p, mode, stack, sp, out, vals, false, ks.err) }
-                    else { j5_step(ks.next_pos, 3, stack, sp, ks.out, vals, false, 0) }
-                } else if j5_is_id_start(b) {
-                    local ks = j5_transcode_ident_key(buf, p, out);
-                    if ks.err != 0 { j5_step(p, mode, stack, sp, out, vals, false, 1) }
-                    else { j5_step(ks.next_pos, 3, stack, sp, ks.out, vals, false, 0) }
-                } else {
-                    j5_step(p, mode, stack, sp, out, vals, false, 1)
-                }
-            } else if mode == 3 {
-                if b == 58 { j5_step(p + 1, 0, stack, sp, out.push(58), vals, false, 0) }
-                else { j5_step(p, mode, stack, sp, out, vals, false, 1) }
-            } else if mode == 4 && b == 93 {
-                j5_step(p + 1, 1, stack, sp - 1, out.push(93), vals, false, 0)
-            } else if b == 91 || b == 123 {
-                if sp >= max_depth { j5_step(p, mode, stack, sp, out, vals, false, 2) }
-                else {
-                    local kind = if b == 91 { 1 } else { 2 };
-                    local nst = if sp < stack.len() { stack.set(sp, kind) else #outOfBounds -> stack } else { stack.push(kind) };
-                    j5_step(p + 1, if b == 91 { 4 } else { 2 }, nst, sp + 1, out.push(b), vals + 1, false, 0)
-                }
-            } else if b == 34 || b == 39 {
-                local ss = j5_transcode_string(buf, p, out);
-                if ss.err != 0 { j5_step(p, mode, stack, sp, out, vals, false, ss.err) }
-                else { j5_step(ss.next_pos, 1, stack, sp, ss.out, vals + 1, false, 0) }
-            } else if b == 116 && j5_match_lit(buf, p, [116, 114, 117, 101]) {
-                j5_step(p + 4, 1, stack, sp, j5_append(out, [116, 114, 117, 101]), vals + 1, false, 0)
-            } else if b == 102 && j5_match_lit(buf, p, [102, 97, 108, 115, 101]) {
-                j5_step(p + 5, 1, stack, sp, j5_append(out, [102, 97, 108, 115, 101]), vals + 1, false, 0)
-            } else if b == 110 && j5_match_lit(buf, p, [110, 117, 108, 108]) {
-                j5_step(p + 4, 1, stack, sp, j5_append(out, [110, 117, 108, 108]), vals + 1, false, 0)
-            } else if b == 43 || b == 45 || b == 46 || b == 73 || b == 78 || j5_is_digit(b) {
-                local num = j5_transcode_number(buf, p, out, allow_nonfinite_null);
-                if num.err != 0 { j5_step(p, mode, stack, sp, out, vals, false, num.err) }
-                else { j5_step(num.next_pos, 1, stack, sp, num.out, vals + 1, false, 0) }
+          top = j5_get(s.stack, s.sp - 1, 0);
+          close_b = if top == 1 then 93 else 125;
+          if b == 44 {
+            p2 = j5_skip_ws(buf, p + 1, strict);
+            b2 = if p2 >= 0 && p2 < n then j5_b(buf, p2) else -1;
+            if p2 < 0 { s with { pos = p, err = 3 } } else if b2 == close_b {
+              if strict then s with { pos = p, err = 1 } else s with {
+                pos = p2 + 1,
+                mode = 1,
+                sp = s.sp - 1,
+                out = s.out.push(close_b),
+              }
             } else {
-                j5_step(p, mode, stack, sp, out, vals, false, 1)
+              s with {
+                pos = p2,
+                mode = if top == 1 then 0 else 2,
+                out = if strict then s.out else s.out.push(44),
+              }
             }
-        };
-        pos' = ns.pos; mode' = ns.mode; stack' = ns.stack; sp' = ns.sp;
-        out' = ns.out; vals' = ns.vals; done' = ns.done; err' = ns.err;
+          } else if b == close_b {
+            s with {
+              pos = p + 1,
+              mode = 1,
+              sp = s.sp - 1,
+              out = if strict then s.out else s.out.push(close_b),
+            }
+          } else { s with { pos = p, err = 1 } }
+        }
+      } else if s.mode == 2 {
+        if b == 125 {
+          s with { pos = p + 1, mode = 1, sp = s.sp - 1, out = if strict then s.out else s.out.push(125) }
+        } else if b == 34 || !strict && (b == 39 || j5_is_id_start(b)) {
+          ks = if b is int[34, 39] then j5_scan_string(buf, p, s.out, strict) else j5_transcode_ident_key(
+            buf,
+            p,
+            s.out,
+          );
+          if ks.err != 0 then s with { pos = p, err = ks.err } else s with {
+            pos = ks.next_pos,
+            mode = 3,
+            out = ks.out,
+          }
+        } else { s with { pos = p, err = 1 } }
+      } else if s.mode == 3 {
+        if b == 58 then s with {
+          pos = p + 1,
+          mode = 0,
+          out = if strict then s.out else s.out.push(58),
+        } else s with { pos = p, err = 1 }
+      } else if s.mode == 4 && b == 93 {
+        s with { pos = p + 1, mode = 1, sp = s.sp - 1, out = if strict then s.out else s.out.push(93) }
+      } else { j5_step_val(buf, p, b, max_depth, strict, allow_nf, s) }
     };
-    if lp.err == 2 { #json5DepthExceeded }
-    else if lp.err == 3 { #json5UnterminatedComment }
-    else if lp.err == 4 { #json5TrailingBytes }
-    else if lp.err == 5 { #json5NonFinite }
-    else if lp.err != 0 || !lp.done { #json5SyntaxError }
-    else { lp.out }
+  }.s
 }
 
-// --- 5. Opt-In Strict RFC 8259 Validator (Rejects All JSON5 Relaxations!) ---
-
-local j5_strict_skip_ws(buf: [int], start: int) -> int {
-    local n = buf.len();
-    local lp = loop { initial p = start; while p < n && (j5_b(buf, p) == 32 || j5_b(buf, p) == 9 || j5_b(buf, p) == 10 || j5_b(buf, p) == 13); p' = p + 1; };
-    lp.p
-}
-
-local j5_strict_scan_str(buf: [int], start: int) -> int {
-    local n = buf.len();
-    if j5_b(buf, start) != 34 { -1 }
-    else {
-        local lp = loop step {
-            initial p = start + 1; initial done = false; initial err = false;
-            while !done && !err && step <= n;
-            local eof = p >= n;
-            local b = if !eof { j5_b(buf, p) } else { -1 };
-            local is_end = !eof && b == 34;
-            local is_esc = !eof && b == 92;
-            local e1 = if is_esc { j5_b(buf, p + 1) } else { -1 };
-            local simple = e1 == 34 || e1 == 92 || e1 == 47 || e1 == 98 || e1 == 102 || e1 == 110 || e1 == 114 || e1 == 116;
-            local is_u = is_esc && e1 == 117;
-            local ucp = if is_u { j5_hex4(buf, p + 2) } else { 0 };
-            local is_hi = is_u && ucp >= 0xD800 && ucp <= 0xDBFF;
-            local is_lo = is_u && ucp >= 0xDC00 && ucp <= 0xDFFF;
-            local lo_cp = if is_hi && j5_b(buf, p + 6) == 92 && j5_b(buf, p + 7) == 117 { j5_hex4(buf, p + 8) } else { -1 };
-            local u_ok = !is_u || (ucp >= 0 && !is_lo && (!is_hi || (lo_cp >= 0xDC00 && lo_cp <= 0xDFFF)));
-            local u8 = if !eof && !is_end && !is_esc && b >= 128 { j5_utf8_step(buf, p, n) } else { 1 };
-            err' = eof || b < 32 || u8 < 0 || (is_esc && ((!simple && !is_u) || !u_ok));
-            done' = is_end;
-            p' = if is_end { p + 1 } else if is_hi { p + 12 } else if is_u { p + 6 } else if is_esc { p + 2 } else { p + u8 };
-        };
-        if lp.err || !lp.done { -1 } else { lp.p }
-    }
-}
-
-local j5_strict_scan_num(buf: [int], start: int) -> int {
-    local n = buf.len();
-    local p0 = if j5_b(buf, start) == 45 { start + 1 } else { start };
-    if !j5_is_digit(j5_b(buf, p0)) { -1 } else {
-        local p1 = if j5_b(buf, p0) == 48 { p0 + 1 } else { loop { initial q = p0 + 1; while q < n && j5_is_digit(j5_b(buf, q)); q' = q + 1; }.q };
-        local p2 = if j5_b(buf, p1) == 46 {
-            if !j5_is_digit(j5_b(buf, p1 + 1)) { -1 } else { loop { initial q = p1 + 2; while q < n && j5_is_digit(j5_b(buf, q)); q' = q + 1; }.q }
-        } else { p1 };
-        if p2 < 0 { -1 }
-        else if j5_b(buf, p2) == 101 || j5_b(buf, p2) == 69 {
-            local ep = if j5_b(buf, p2 + 1) == 43 || j5_b(buf, p2 + 1) == 45 { p2 + 2 } else { p2 + 1 };
-            if !j5_is_digit(j5_b(buf, ep)) { -1 } else { loop { initial q = ep + 1; while q < n && j5_is_digit(j5_b(buf, q)); q' = q + 1; }.q }
-        } else { p2 }
-    }
+/// Decodes valid JSON5 iteratively (capped at [max_depth]) and emits strictly canonical RFC 8259 JSON; maps
+/// non-finite `Infinity`/`NaN` to `null` iff [allow_nonfinite_null], else [#json5NonFinite].
+json5_transcode_to_rfc8259(buf: [int], max_depth: int, allow_nonfinite_null: bool) -> [int]
+  | #json5SyntaxError
+  | #json5DepthExceeded
+  | #json5UnterminatedComment
+  | #json5TrailingBytes
+  | #json5NonFinite {
+  lp = j5_run(buf, max_depth, false, allow_nonfinite_null);
+  if lp.err == 2 { #json5DepthExceeded } else if lp.err == 3 { #json5UnterminatedComment } else if lp.err
+    == 4 { #json5TrailingBytes } else if lp.err == 5 { #json5NonFinite } else if lp.err != 0 || !lp.done {
+    #json5SyntaxError
+  } else { lp.out }
 }
 
 /// Validates strict RFC 8259 JSON (rejecting all JSON5 relaxations); returns value count on success.
 json5_validate_rfc8259_strict(buf: [int], max_depth: int) -> int | #jsonStrictError | #jsonDepthExceeded {
-    local n = buf.len();
-    local lp = loop step {
-        initial pos = 0; initial mode = 0; initial stack: [int] = []; initial sp = 0;
-        initial vals = 0; initial done = false; initial err = 0;
-        while !done && err == 0 && step < n * 2 + 8;
-        local p = j5_strict_skip_ws(buf, pos);
-        local b = if p < n { j5_b(buf, p) } else { -1 };
-        local ns = if mode == 1 {
-            if sp == 0 {
-                if p < n { j5_step(p, mode, stack, sp, j5_empty(), vals, false, 1) } else { j5_step(p, mode, stack, sp, j5_empty(), vals, true, 0) }
-            } else {
-                local top = j5_get(stack, sp - 1, 0);
-                if b == 44 {
-                    local pa = j5_strict_skip_ws(buf, p + 1);
-                    local ba = if pa < n { j5_b(buf, pa) } else { -1 };
-                    if (top == 1 && ba == 93) || (top == 2 && ba == 125) { j5_step(p, mode, stack, sp, j5_empty(), vals, false, 1) }
-                    else { j5_step(pa, if top == 1 { 0 } else { 2 }, stack, sp, j5_empty(), vals, false, 0) }
-                } else if (top == 1 && b == 93) || (top == 2 && b == 125) {
-                    j5_step(p + 1, 1, stack, sp - 1, j5_empty(), vals, false, 0)
-                } else { j5_step(p, mode, stack, sp, j5_empty(), vals, false, 1) }
-            }
-        } else if mode == 2 {
-            if b == 125 { j5_step(p + 1, 1, stack, sp - 1, j5_empty(), vals, false, 0) }
-            else {
-                local ks = j5_strict_scan_str(buf, p);
-                if ks < 0 { j5_step(p, mode, stack, sp, j5_empty(), vals, false, 1) } else { j5_step(ks, 3, stack, sp, j5_empty(), vals, false, 0) }
-            }
-        } else if mode == 3 {
-            if b == 58 { j5_step(p + 1, 0, stack, sp, j5_empty(), vals, false, 0) } else { j5_step(p, mode, stack, sp, j5_empty(), vals, false, 1) }
-        } else if mode == 4 && b == 93 {
-            j5_step(p + 1, 1, stack, sp - 1, j5_empty(), vals, false, 0)
-        } else if b == 91 || b == 123 {
-            if sp >= max_depth { j5_step(p, mode, stack, sp, j5_empty(), vals, false, 2) }
-            else {
-                local kind = if b == 91 { 1 } else { 2 };
-                local nst = if sp < stack.len() { stack.set(sp, kind) else #outOfBounds -> stack } else { stack.push(kind) };
-                j5_step(p + 1, if b == 91 { 4 } else { 2 }, nst, sp + 1, j5_empty(), vals + 1, false, 0)
-            }
-        } else if b == 34 {
-            local ss = j5_strict_scan_str(buf, p);
-            if ss < 0 { j5_step(p, mode, stack, sp, j5_empty(), vals, false, 1) } else { j5_step(ss, 1, stack, sp, j5_empty(), vals + 1, false, 0) }
-        } else if b == 116 && j5_match_lit(buf, p, [116, 114, 117, 101]) {
-            j5_step(p + 4, 1, stack, sp, j5_empty(), vals + 1, false, 0)
-        } else if b == 102 && j5_match_lit(buf, p, [102, 97, 108, 115, 101]) {
-            j5_step(p + 5, 1, stack, sp, j5_empty(), vals + 1, false, 0)
-        } else if b == 110 && j5_match_lit(buf, p, [110, 117, 108, 108]) {
-            j5_step(p + 4, 1, stack, sp, j5_empty(), vals + 1, false, 0)
-        } else if b == 45 || j5_is_digit(b) {
-            local nu = j5_strict_scan_num(buf, p);
-            if nu < 0 { j5_step(p, mode, stack, sp, j5_empty(), vals, false, 1) } else { j5_step(nu, 1, stack, sp, j5_empty(), vals + 1, false, 0) }
-        } else { j5_step(p, mode, stack, sp, j5_empty(), vals, false, 1) };
-        pos' = ns.pos; mode' = ns.mode; stack' = ns.stack; sp' = ns.sp; vals' = ns.vals; done' = ns.done; err' = ns.err;
-    };
-    if lp.err == 2 { #jsonDepthExceeded } else if lp.err != 0 || !lp.done { #jsonStrictError } else { lp.vals }
+  lp = j5_run(buf, max_depth, true, false);
+  if lp.err == 2 then #jsonDepthExceeded else if lp.err != 0 || !lp.done then #jsonStrictError else lp.vals
 }
 
-// --- 6. Linear O(N) Benchmark & Standalone 4-Way Parity Self-Check ---
+// --- 5. Linear O(N) Benchmark & Standalone 4-Way Parity Self-Check ---
 
+/// Strictly O(N) JSON5-to-RFC8259 transcode + strict validation benchmark over [n] objects.
 json5_bench_linear(n: int) -> int {
-    // Build JSON5 array of `n` objects `{k:0x1a,s:'hi',},` (unquoted keys, hex, single quotes, commas).
-    local b_lp = loop i {
-        initial acc: [int] = [91];
-        while i < n;
-        local item = [123, 107, 58, 48, 120, 49, 97, 44, 115, 58, 39, 104, 105, 39, 44, 125, 44];
-        acc' = j5_append(acc, item);
-    };
-    local j5 = b_lp.acc.push(93);
-    local canon = json5_transcode_to_rfc8259(j5, 16, true)
-        else (#json5SyntaxError | #json5DepthExceeded | #json5UnterminatedComment | #json5TrailingBytes | #json5NonFinite) -> j5_empty();
-    json5_validate_rfc8259_strict(canon, 16) else (#jsonStrictError | #jsonDepthExceeded) -> 0
+  item = [123, 107, 58, 48, 120, 49, 97, 44, 115, 58, 39, 104, 105, 39, 44, 125, 44];
+  j5 = loop i {
+    initial .acc: [int] = [91];
+    while i < n;
+    acc' = j5_append(acc, item);
+  }.acc.push(93);
+  canon = json5_transcode_to_rfc8259(j5, 16, true)
+    else (#json5SyntaxError
+    | #json5DepthExceeded
+    | #json5UnterminatedComment
+    | #json5TrailingBytes
+    | #json5NonFinite) -> [];
+  json5_validate_rfc8259_strict(canon, 16) else (#jsonStrictError | #jsonDepthExceeded) -> 0
 }
 
+/// Runs JSON5 relaxation transcoding and strict RFC 8259 rejection self-checks.
 json5_self_check() -> int {
-    // BOM + comment + unquoted keys + single quote + hex + .5 + 5. + +42 + trailing comma
-    local j5 = [0xEF, 0xBB, 0xBF, 47, 42, 99, 42, 47, 123, 102, 111, 111, 58, 48, 120, 49, 102, 44, 36, 98, 58, 46, 53, 44, 99, 58, 53, 46, 44, 100, 58, 43, 52, 50, 44, 101, 58, 39, 97, 34, 98, 39, 44, 125];
-    local raw_rejected = json5_validate_rfc8259_strict(j5, 16) else #jsonStrictError -> -99 else #jsonDepthExceeded -> 0;
-    local canon = json5_transcode_to_rfc8259(j5, 16, false)
-        else (#json5SyntaxError | #json5DepthExceeded | #json5UnterminatedComment | #json5TrailingBytes | #json5NonFinite) -> j5_empty();
-    local strict_vals = json5_validate_rfc8259_strict(canon, 16) else (#jsonStrictError | #jsonDepthExceeded) -> 0;
-    if raw_rejected == -99 && strict_vals == 6 { 42 } else { 0 }
+  j5 = [0xEF, 0xBB, 0xBF, 47, 42, 99, 42, 47, 123, 102, 111, 111, 58, 48, 120]
+    .concat([49, 102, 44, 36, 98, 58, 46, 53, 44, 99, 58, 53, 46, 44, 100])
+    .concat([58, 43, 52, 50, 44, 101, 58, 39, 97, 34, 98, 39, 44, 125]);
+  raw_rej = json5_validate_rfc8259_strict(j5, 16) else #jsonStrictError -> -99 else #jsonDepthExceeded -> 0;
+  canon = json5_transcode_to_rfc8259(j5, 16, false)
+    else (#json5SyntaxError
+    | #json5DepthExceeded
+    | #json5UnterminatedComment
+    | #json5TrailingBytes
+    | #json5NonFinite) -> [];
+  if raw_rej == -99
+    && (json5_validate_rfc8259_strict(canon, 16) else (#jsonStrictError | #jsonDepthExceeded) -> 0)
+      == 6 then 42 else 0
 }
 
+/// Runs the standalone module self-check via [json5_self_check].
 main() -> int = json5_self_check();

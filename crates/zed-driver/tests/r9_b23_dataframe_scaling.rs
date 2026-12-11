@@ -14,9 +14,13 @@ use zed_benchkit::{
     black_box, check_scaling,
 };
 use zed_codegen::{AtomTable, JitConfig, JitModule, OptLevel};
-use zed_driver::{CompileConfig, DiagFormat, compile_source};
+use zed_driver::{
+    CompileConfig, DiagFormat, PackageConfig, compile_source_with_mode, link_workspace_to_source,
+    load_workspace_from_file,
+};
 use zed_intern::SymId;
 use zed_rt::{DEFAULT_STACK_LIMIT, OwnedWord, RtContext, Word};
+use zed_syntax::SyntaxMode;
 
 #[global_allocator]
 static ALLOC: CountingAllocator = CountingAllocator;
@@ -27,7 +31,17 @@ fn load_zed_lib(rel: &str) -> Result<String, Box<dyn Error>> {
     let p = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../zed/lib")
         .join(rel);
-    Ok(fs::read_to_string(p)?)
+    let raw = fs::read_to_string(&p)?;
+    if raw.starts_with("import ") || raw.contains("\nimport ") {
+        let pkg = PackageConfig {
+            syntax_mode: SyntaxMode::DotAssign,
+            ..PackageConfig::default()
+        };
+        let ws = load_workspace_from_file(&p, &pkg)?;
+        assert!(!ws.has_errors(), "{rel}: {:?}", ws.diagnostics);
+        return Ok(link_workspace_to_source(&ws));
+    }
+    Ok(raw)
 }
 
 fn strip_main(src: &str) -> String {
@@ -38,7 +52,12 @@ fn strip_main(src: &str) -> String {
 }
 
 fn compile_bench(src: &str, fn_name: &str) -> Result<(JitModule, SymId), Box<dyn Error>> {
-    let mut unit = compile_source("df_merge_scale.zed", src, CompileConfig::default())?;
+    let mut unit = compile_source_with_mode(
+        "df_merge_scale.zed",
+        src,
+        CompileConfig::default(),
+        SyntaxMode::DotAssign,
+    )?;
     assert!(
         !unit.has_errors(),
         "compile:\n{}",
@@ -131,7 +150,7 @@ fn pb23_w7_df_sort_merge_path_pmu_scaling_and_neg_ctrl() -> BenchRes {
         strip_main(&load_zed_lib("dataframe/frame.zed")?),
         r#"
 bench_sort_merge(k1: Vec(int), zs: Vec(int), ones: Vec(int)) -> int = {
-    local perm = fr_sort_values_2k(k1, ones, zs, ones, true, true, false);
+    perm = fr_sort_values_2k(k1, ones, zs, ones, true, true, false);
     perm.len + (perm[0] else #outOfBounds -> 0)
 };
 main() -> int = 0;

@@ -13,7 +13,8 @@ use zed_driver::{PackageConfig, link_workspace_to_source, load_workspace_from_fi
 use zed_intern::{Interner, SymId};
 use zed_rt::{DEFAULT_STACK_LIMIT, OwnedWord, RtContext};
 use zed_span::FileId;
-use zed_stage::{StageLimits, compile_unit_interleaved};
+use zed_stage::{StageLimits, compile_unit_interleaved_with_mode};
+use zed_syntax::SyntaxMode;
 
 #[global_allocator]
 static ALLOC: CountingAllocator = CountingAllocator;
@@ -23,16 +24,16 @@ type Res<T> = Result<T, Box<dyn Error>>;
 const BENCH: &str = r#"
 struct Input { cap: TlsNetCap, s: TlsSession, key: [int], iv: [int], inner_type: [int], pt: [int], wire: [int] }
 prepare(n: int) -> Input {
-    local pt = for i in 0..<n { bitAnd(i,255) };
-    local key = for i in 0..<32 { i }; local iv = for i in 0..<12 { i };
-    local s = tls_session_init();
-    local cap: TlsNetCap = { can_send: true, can_recv: true, peer_bound: true };
-    local enc: TlsSealed = tls_seal(s,cap,key,iv,[23],pt) else (#capabilityDenied | #tlsSeqOverflow | #tlsRecordOverflow) -> ({ session: s, record: [] });
+    pt = for i in 0..<n { bitAnd(i,255) };
+    key = for i in 0..<32 { i }; iv = for i in 0..<12 { i };
+    s = tls_session_init();
+    cap: TlsNetCap = { can_send: true, can_recv: true, peer_bound: true };
+    enc: TlsSealed = tls_seal(s,cap,key,iv,[23],pt) else (#capabilityDenied | #tlsSeqOverflow | #tlsRecordOverflow) -> ({ session: s, record: [] });
 
     { cap: cap, s: s, key: key, iv: iv, inner_type: [23], pt: pt, wire: enc.record }
 }
 seal_size(b: Input) -> int {
-    local enc = tls_seal(b.s,b.cap,b.key,b.iv,b.inner_type,b.pt) else (#capabilityDenied | #tlsSeqOverflow | #tlsRecordOverflow) -> ({ session: b.s, record: [] });
+    enc = tls_seal(b.s,b.cap,b.key,b.iv,b.inner_type,b.pt) else (#capabilityDenied | #tlsSeqOverflow | #tlsRecordOverflow) -> ({ session: b.s, record: [] });
     enc.record.len()
 }
 open_size(b: Input) -> int {
@@ -52,13 +53,24 @@ main() -> int = 0;
 
 fn compile() -> Res<(JitModule, Interner)> {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../zed/lib/net/tls13.zed");
-    let ws = load_workspace_from_file(&path, &PackageConfig::default())?;
+    let pkg = PackageConfig {
+        syntax_mode: SyntaxMode::DotAssign,
+        ..PackageConfig::default()
+    };
+    let ws = load_workspace_from_file(&path, &pkg)?;
     assert!(!ws.has_errors());
     let linked = link_workspace_to_source(&ws);
     let (before, _) = linked.rsplit_once("\nmain(").ok_or("TLS entry missing")?;
     let src = format!("{before}\n{BENCH}");
     let mut interner = Interner::new();
-    let staged = compile_unit_interleaved(FileId(0), &src, &mut interner, StageLimits::default())?;
+    let staged = compile_unit_interleaved_with_mode(
+        FileId(0),
+        &src,
+        zed_check::intrinsics::IntrinsicCheckConfig::default(),
+        &mut interner,
+        StageLimits::default(),
+        SyntaxMode::DotAssign,
+    )?;
     assert!(
         staged.parsed.errors.is_empty(),
         "{:?}",

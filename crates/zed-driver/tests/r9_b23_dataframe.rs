@@ -15,9 +15,13 @@ use std::fs;
 use std::path::PathBuf;
 
 use zed_codegen::{AtomTable, JitConfig, JitModule, OptLevel};
-use zed_driver::{CompileConfig, DiagFormat, compile_source};
+use zed_driver::{
+    CompileConfig, DiagFormat, PackageConfig, compile_source_with_mode, link_workspace_to_source,
+    load_workspace_from_file,
+};
 use zed_intern::Interner;
 use zed_rt::{DEFAULT_STACK_LIMIT, ObjTag, OwnedWord, RtContext, Word};
+use zed_syntax::SyntaxMode;
 
 type TestRes = Result<(), Box<dyn Error>>;
 
@@ -25,7 +29,17 @@ fn load_zed_lib(rel: &str) -> Result<String, Box<dyn Error>> {
     let p = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../zed/lib")
         .join(rel);
-    Ok(fs::read_to_string(p)?)
+    let raw = fs::read_to_string(&p)?;
+    if raw.starts_with("import ") || raw.contains("\nimport ") {
+        let pkg = PackageConfig {
+            syntax_mode: SyntaxMode::DotAssign,
+            ..PackageConfig::default()
+        };
+        let ws = load_workspace_from_file(&p, &pkg)?;
+        assert!(!ws.has_errors(), "{rel}: {:?}", ws.diagnostics);
+        return Ok(link_workspace_to_source(&ws));
+    }
+    Ok(raw)
 }
 
 fn strip_main(src: &str) -> String {
@@ -42,7 +56,8 @@ struct JitLib {
 
 impl JitLib {
     fn compile(tag: &str, src: &str) -> Result<Self, Box<dyn Error>> {
-        let mut unit = compile_source(tag, src, CompileConfig::default())?;
+        let mut unit =
+            compile_source_with_mode(tag, src, CompileConfig::default(), SyntaxMode::DotAssign)?;
         assert!(
             !unit.has_errors(),
             "{tag}:\n{}",
@@ -197,26 +212,26 @@ fn p1_7_wide_span_merge_path_10k_oracle_and_no_pass_30_cap() -> TestRes {
         strip_main(&load_zed_lib("dataframe/frame.zed")?),
         r#"
 run_gb_wide(k1: Vec(int)) -> Vec(int) = {
-    local n = k1.len;
-    local zs = loop i { initial o: Vec(int) = []; while i < n; o' = o.push(0); }.o;
-    local ones = loop i { initial o: Vec(int) = []; while i < n; o' = o.push(1); }.o;
-    local fs = loop i { initial o: Vec(f64) = []; while i < n; o' = o.push(1.0); }.o;
-    local g = gj_groupby_agg(k1, zs, ones, fs, ones);
-    loop i { initial o: Vec(int) = [g.status, g.n_groups]; while i < g.n_groups; o' = o.push(g.g_k1[i] else #outOfBounds -> -1).push(g.g_count[i] else #outOfBounds -> -1); }.o
+    n = k1.len;
+    zs = loop i { initial .o: Vec(int) = []; while i < n; o' = o.push(0); }.o;
+    ones = loop i { initial .o: Vec(int) = []; while i < n; o' = o.push(1); }.o;
+    fs = loop i { initial .o: Vec(f64) = []; while i < n; o' = o.push(1.0); }.o;
+    g = gj_groupby_agg(k1, zs, ones, fs, ones);
+    loop i { initial .o: Vec(int) = [g.status, g.n_groups]; while i < g.n_groups; o' = o.push(g.g_k1[i] else #outOfBounds -> -1).push(g.g_count[i] else #outOfBounds -> -1); }.o
 };
 run_sort_wide(k1: Vec(int)) -> Vec(int) = {
-    local n = k1.len;
-    local zs = loop i { initial o: Vec(int) = []; while i < n; o' = o.push(0); }.o;
-    local ones = loop i { initial o: Vec(int) = []; while i < n; o' = o.push(1); }.o;
+    n = k1.len;
+    zs = loop i { initial .o: Vec(int) = []; while i < n; o' = o.push(0); }.o;
+    ones = loop i { initial .o: Vec(int) = []; while i < n; o' = o.push(1); }.o;
     fr_sort_values_2k(k1, ones, zs, ones, true, true, false)
 };
 run_join_wide(lk1: Vec(int), rk1: Vec(int)) -> Vec(int) = {
-    local nl = lk1.len; local nr = rk1.len;
-    local lz = loop i { initial o: Vec(int) = []; while i < nl; o' = o.push(0); }.o;
-    local lo = loop i { initial o: Vec(int) = []; while i < nl; o' = o.push(1); }.o;
-    local rz = loop i { initial o: Vec(int) = []; while i < nr; o' = o.push(0); }.o;
-    local ro = loop i { initial o: Vec(int) = []; while i < nr; o' = o.push(1); }.o;
-    local j = gj_merge(lk1, lz, lo, rk1, rz, ro, GJ_JOIN_INNER());
+    nl = lk1.len; nr = rk1.len;
+    lz = loop i { initial .o: Vec(int) = []; while i < nl; o' = o.push(0); }.o;
+    lo = loop i { initial .o: Vec(int) = []; while i < nl; o' = o.push(1); }.o;
+    rz = loop i { initial .o: Vec(int) = []; while i < nr; o' = o.push(0); }.o;
+    ro = loop i { initial .o: Vec(int) = []; while i < nr; o' = o.push(1); }.o;
+    j = gj_merge(lk1, lz, lo, rk1, rz, ro, GJ_JOIN_INNER());
     [j.status, j.len]
 };
 main() -> int = 0;
@@ -246,9 +261,9 @@ fn compile_df_io_driver() -> Result<JitLib, Box<dyn Error>> {
         strip_main(&load_zed_lib("dataframe.zed")?),
         strip_main(&load_zed_lib("dataframe/io_tensor.zed")?),
         r#"
-run_json_status(bs: Vec(int), cols: int) -> Vec(int) = { local t = df_read_json(bs, cols); [t.status, t.n_rows, t.n_cols] };
+run_json_status(bs: Vec(int), cols: int) -> Vec(int) = { t = df_read_json(bs, cols); [t.status, t.n_rows, t.n_cols] };
 run_json_fv(bs: Vec(int), cols: int) -> Vec(f64) = df_read_json(bs, cols).fv;
-run_ndjson_status(bs: Vec(int), cols: int) -> Vec(int) = { local t = df_read_ndjson(bs, cols); [t.status, t.n_rows, t.n_cols] };
+run_ndjson_status(bs: Vec(int), cols: int) -> Vec(int) = { t = df_read_ndjson(bs, cols); [t.status, t.n_rows, t.n_cols] };
 run_ndjson_fv(bs: Vec(int), cols: int) -> Vec(f64) = df_read_ndjson(bs, cols).fv;
 run_csv_fv(bs: Vec(int)) -> Vec(f64) = iot_read_delim(bs, 44, true).fv;
 main() -> int = 0;

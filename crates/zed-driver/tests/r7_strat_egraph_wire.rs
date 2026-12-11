@@ -307,7 +307,7 @@ fn strict_ieee_float_and_cryptosafe_isolation_end_to_end() -> TestRes {
         "x25519.zed",
         &crypto_src,
         MiddleEndLevel::Release,
-        SyntaxMode::Legacy,
+        SyntaxMode::DotAssign,
     )?;
     let cs_rep = report_of(&cs_unit)?;
     assert_eq!(

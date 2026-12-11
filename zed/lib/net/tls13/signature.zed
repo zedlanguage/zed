@@ -1,60 +1,121 @@
 //! TLS 1.3 server CertificateVerify with rsa_pss_rsae_sha256.
 import libzed.math.num.{pow_mod};
+
 import crypto.{sha256_bytes, ct_eq_bytes};
 
 /// Parses an unsigned big-endian integer.
 rsa_integer(b: [int], start: int, n: int) -> int {
-    local lp = loop i { initial v = 0; while i < n; v' = shl(v,8) + (b[start + i] else #outOfBounds -> 0); };
-    lp.v
+  lp = loop i {
+    initial .v = 0;
+    while i < n;
+    v' = shl(v, 8) + (b[start + i] else #outOfBounds -> 0);
+  };
+  lp.v
 }
+
 /// Serializes a nonnegative integer to a fixed width.
-rsa_bytes(n: int, width: int) -> [int] = for i in 0..<width { local shift = 8 * (width - i - 1); bitAnd(shr(n,if shift < 0 { 0 } else { shift }),255) };
+rsa_bytes(n: int, width: int) -> [int] = for i in 0..<width {
+  shift = 8 * (width - i - 1);
+  bitAnd(shr(n, if shift < 0 { 0 } else { shift }), 255)
+};
+
 /// Reads the DER RSAPublicKey modulus for full-width 2048 through 4096-bit keys with e=65537.
 local rsa_modulus(key: [int], width: int) -> int {
-    local outer = width + 10; local inner = width + 1;
-    local header = [48,130,shr(outer,8),bitAnd(outer,255),2,130,shr(inner,8),bitAnd(inner,255),0];
-    if !(width is int[256..=512]) || key.len() != width + 14 || key.slice(0,9) != header
-        || (key[9] else #outOfBounds -> -1) < 128 || bitAnd(key[width + 8] else #outOfBounds -> 0,1) != 1
-        || key.slice(width + 9,key.len()) != [2,3,1,0,1] { 0 }
-    else { rsa_integer(key,9,width) }
+  outer = width + 10;
+  inner = width + 1;
+  header = [48, 130, shr(outer, 8), bitAnd(outer, 255), 2, 130, shr(inner, 8), bitAnd(inner, 255), 0];
+  if !(width is int[256..=512])
+    || key.len() != width + 14
+    || key.slice(0, 9) != header
+    || (key[9] else #outOfBounds -> -1) < 128
+    || bitAnd(key[width + 8] else #outOfBounds -> 0, 1) != 1
+    || key.slice(width + 9, key.len()) != [2, 3, 1, 0, 1] { 0 } else { rsa_integer(key, 9, width) }
 }
+
 /// Computes the signed CertificateVerify input for the server role.
 tls_server_signature_input(transcript: [int]) -> [int] {
-    local context = [84,76,83,32,49,46,51,44,32,115,101,114,118,101,114,32,67,101,114,116,105,102,105,99,97,116,101,86,101,114,105,102,121,0];
-    local hash = sha256_bytes(transcript);
-    (for _i in 0..<64 { 32 }).concat(context).concat(hash)
+  context = [
+    84,
+    76,
+    83,
+    32,
+    49,
+    46,
+    51,
+    44,
+    32,
+    115,
+    101,
+    114,
+    118,
+    101,
+    114,
+    32,
+    67,
+    101,
+    114,
+    116,
+    105,
+    102,
+    105,
+    99,
+    97,
+    116,
+    101,
+    86,
+    101,
+    114,
+    105,
+    102,
+    121,
+    0,
+  ];
+  hash = sha256_bytes(transcript);
+  for _i in 0..<64 { 32 }.concat(context).concat(hash)
 }
+
 /// Computes the PSS message hash with the eight-octet zero prefix and 32-byte salt.
-pss_hash(message: [int], salt: [int]) -> [int] =
-    sha256_bytes([0,0,0,0,0,0,0,0].concat(sha256_bytes(message)).concat(salt));
-/// Computes the leftmost width bytes of MGF1-SHA256 as a big-endian integer.
-/// The RSA profile needs at most 15 blocks, so the high three counter bytes are zero.
+pss_hash(message: [int], salt: [int]) -> [int] = sha256_bytes(
+  [0, 0, 0, 0, 0, 0, 0, 0].concat(sha256_bytes(message)).concat(salt),
+);
+
+/// Computes the leftmost width bytes of MGF1-SHA256 as a big-endian integer. The RSA profile needs at most 15
+/// blocks, so the high three counter bytes are zero.
 pss_mask(width: int, h: [int]) -> int {
-    local blocks = (width + 31) div 32;
-    local lp = loop i {
-        initial mask = 0; while i < blocks;
-        local digest = sha256_bytes(h.push(0).push(0).push(0).push(i));
-        mask' = shl(mask,256) + rsa_integer(digest,0,32);
-    };
-    shr(lp.mask,bitAnd(0 - width,31) * 8)
+  blocks = (width + 31) div 32;
+  lp = loop i {
+    initial .mask = 0;
+    while i < blocks;
+    digest = sha256_bytes(h.push(0).push(0).push(0).push(i));
+    mask' = shl(mask, 256) + rsa_integer(digest, 0, 32);
+  };
+  shr(lp.mask, bitAnd(0 - width, 31) * 8)
 }
+
 /// Removes the unused leading bit from a full-width EMSA-PSS data block.
-pss_low_bits(value: int, width: int) -> int = bitAnd(value,shl(1,if width > 0 { width * 8 - 1 } else { 0 }) - 1);
+pss_low_bits(value: int, width: int) -> int = bitAnd(
+  value,
+  shl(1, if width > 0 { width * 8 - 1 } else { 0 }) - 1,
+);
+
 /// Checks every RFC 8017 PSS field, including the complete zero padding and the salt delimiter.
 local pss_verify(encoded: int, width: int, message: [int]) -> bool {
-    local n = width - 33;
-    local low256 = shl(1,256) - 1;
-    local h = rsa_bytes(bitAnd(shr(encoded,8),low256),32);
-    local db = pss_low_bits(bitXor(shr(encoded,264),pss_mask(n,h)),n);
-    encoded == pss_low_bits(encoded,width) && bitAnd(encoded,255) == 188 && shr(db,256) == 1
-        && ct_eq_bytes(h,pss_hash(message,rsa_bytes(bitAnd(db,low256),32))) == 1
+  n = width - 33;
+  low256 = shl(1, 256) - 1;
+  h = rsa_bytes(bitAnd(shr(encoded, 8), low256), 32);
+  db = pss_low_bits(bitXor(shr(encoded, 264), pss_mask(n, h)), n);
+  encoded == pss_low_bits(encoded, width)
+    && bitAnd(encoded, 255) == 188
+    && shr(db, 256) == 1
+    && ct_eq_bytes(h, pss_hash(message, rsa_bytes(bitAnd(db, low256), 32))) == 1
 }
+
 /// Verifies RSA-PSS using the public key bytes from the authenticated leaf.
 tls_verify_server_signature(key: [int], transcript: [int], sig: [int]) -> bool {
-    local n = rsa_modulus(key,sig.len()); local s = rsa_integer(sig,0,sig.len());
-    if n <= 0 || s >= n { false }
-    else {
-        local decoded = pow_mod(s,65537,n) else (#divByZero | #negativeExponent) -> 0;
-        pss_verify(decoded,sig.len(),tls_server_signature_input(transcript))
-    }
+  n = rsa_modulus(key, sig.len());
+  s = rsa_integer(sig, 0, sig.len());
+  if n <= 0 || s >= n { false } else {
+    decoded = pow_mod(s, 65537, n) else (#divByZero | #negativeExponent) -> 0;
+    pss_verify(decoded, sig.len(), tls_server_signature_input(transcript))
+  }
 }

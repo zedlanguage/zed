@@ -11,10 +11,11 @@ use std::path::PathBuf;
 use zed_check::effects::E_CRYPTOSAFE_UNBOUNDED_INT;
 use zed_check::{CheckConfig, check_module_source_with_config};
 use zed_codegen::{JitConfig, JitModule, OptLevel};
-use zed_driver::{CompileConfig, DiagFormat, compile_source};
+use zed_driver::{CompileConfig, DiagFormat, compile_source_with_mode};
 use zed_intern::Interner;
 use zed_rt::{DEFAULT_STACK_LIMIT, ObjTag, RtContext};
 use zed_span::FileId;
+use zed_syntax::SyntaxMode;
 
 type TestRes = Result<(), Box<dyn Error>>;
 
@@ -85,7 +86,7 @@ fn crypto_libraries_pass_cryptosafe_width_and_old_256bit_fe_mul_is_rejected() ->
             FileId(0),
             &src,
             &mut interner,
-            CheckConfig::UNIFORM_BLOCKS,
+            CheckConfig::DOT_ASSIGN,
         );
         let width_errs: Vec<_> = typed
             .diags
@@ -141,13 +142,13 @@ fe_mul_legacy(a: int with taint(#secret), b: int with taint(#secret), p: int, ma
 
 const X25519_VECTORS_DRIVER: &str = r#"
 vec1_out() -> [int] {
-    local k1 = [
+    k1 = [
         0xa5, 0x46, 0xe3, 0x6b, 0xf0, 0x52, 0x7c, 0x9d,
         0x3b, 0x16, 0x15, 0x4b, 0x82, 0x46, 0x5e, 0xdd,
         0x62, 0x14, 0x4c, 0x0a, 0xc1, 0xfc, 0x5a, 0x18,
         0x50, 0x6a, 0x22, 0x44, 0xba, 0x44, 0x9a, 0xc4,
     ];
-    local u1 = [
+    u1 = [
         0xe6, 0xdb, 0x68, 0x67, 0x58, 0x30, 0x30, 0xdb,
         0x35, 0x94, 0xc1, 0xa4, 0x24, 0xb1, 0x5f, 0x7c,
         0x72, 0x66, 0x24, 0xec, 0x26, 0xb3, 0x35, 0x3b,
@@ -157,13 +158,13 @@ vec1_out() -> [int] {
 }
 
 vec2_out() -> [int] {
-    local k2 = [
+    k2 = [
         0x4b, 0x66, 0xe9, 0xd4, 0xd1, 0xb4, 0x67, 0x3c,
         0x5a, 0xd2, 0x26, 0x91, 0x95, 0x7d, 0x6a, 0xf5,
         0xc1, 0x1b, 0x64, 0x21, 0xe0, 0xea, 0x01, 0xd4,
         0x2c, 0xa4, 0x16, 0x9e, 0x79, 0x18, 0xba, 0x0d,
     ];
-    local u2 = [
+    u2 = [
         0xe5, 0x21, 0x0f, 0x12, 0x78, 0x68, 0x11, 0xd3,
         0xf4, 0xb7, 0x95, 0x9d, 0x05, 0x38, 0xae, 0x2c,
         0x31, 0xdb, 0xe7, 0x10, 0x6f, 0xc0, 0x3c, 0x3e,
@@ -173,17 +174,17 @@ vec2_out() -> [int] {
 }
 
 iter_1_out() -> [int] {
-    local k0 = x25519_basepoint();
+    k0 = x25519_basepoint();
     x25519(k0, k0) else #invalidKey -> x25519_empty_bytes()
 }
 
 iter_1000_out() -> [int] {
-    local k0 = x25519_basepoint();
-    local lp = loop step {
-        initial k = k0;
-        initial u = k0;
+    k0 = x25519_basepoint();
+    lp = loop step {
+        initial .k = k0;
+        initial .u = k0;
         while step < 1000;
-        local nxt = x25519(k, u) else #invalidKey -> x25519_empty_bytes();
+        nxt = x25519(k, u) else #invalidKey -> x25519_empty_bytes();
         k' = nxt;
         u' = k;
     };
@@ -199,7 +200,12 @@ fn x25519_5limb_matches_all_rfc7748_vectors_including_1000_iterations() -> TestR
         "{}\n\n{X25519_VECTORS_DRIVER}",
         strip_main(&read_zed("zed/lib/crypto/x25519.zed")?)
     );
-    let unit = compile_source("a21_x25519_vectors.zed", &src, CompileConfig::default())?;
+    let unit = compile_source_with_mode(
+        "a21_x25519_vectors.zed",
+        &src,
+        CompileConfig::default(),
+        SyntaxMode::DotAssign,
+    )?;
     assert!(
         !unit.has_errors(),
         "errors:\n{}",
@@ -248,13 +254,13 @@ fn poly1305_5limb_exact_rfc8439_vector_and_pillars_real_library_dedup() -> TestR
     // 1. Exact 16-byte RFC 8439 §2.5.2 Poly1305 tag verification.
     let poly_driver = r#"
 rfc8439_poly_tag() -> [int] {
-    local k = [
+    k = [
         0x85, 0xd6, 0xbe, 0x78, 0x57, 0x55, 0x6d, 0x33,
         0x7f, 0x44, 0x52, 0xfe, 0x42, 0xd5, 0x06, 0xa8,
         0x01, 0x03, 0x80, 0x8a, 0xfb, 0x0d, 0xb2, 0xfd,
         0x4a, 0xbf, 0xf6, 0xaf, 0x41, 0x49, 0xf5, 0x1b,
     ];
-    local m = [
+    m = [
         67, 114, 121, 112, 116, 111, 103, 114, 97, 112, 104, 105, 99, 32,
         70, 111, 114, 117, 109, 32, 82, 101, 115, 101, 97, 114, 99, 104,
         32, 71, 114, 111, 117, 112,
@@ -267,7 +273,12 @@ main() -> int = 0;
         "{}\n\n{poly_driver}",
         strip_main(&read_zed("zed/lib/crypto/aead.zed")?)
     );
-    let unit = compile_source("a21_poly_vec.zed", &aead_src, CompileConfig::default())?;
+    let unit = compile_source_with_mode(
+        "a21_poly_vec.zed",
+        &aead_src,
+        CompileConfig::default(),
+        SyntaxMode::DotAssign,
+    )?;
     assert!(
         !unit.has_errors(),
         "errors:\n{}",
@@ -333,26 +344,28 @@ fn adversarial_x25519_aead_tls13_net_codec_math_hardening() -> TestRes {
     use zed_driver::format_word_surface;
     use zed_rt::{OwnedWord, Word};
 
-    let compile_jit =
-        |name: &str, src: &str| -> Result<(zed_driver::CompiledUnit, JitModule), Box<dyn Error>> {
-            let unit = compile_source(name, src, CompileConfig::default())?;
-            assert!(
-                !unit.has_errors(),
-                "{name}:\n{}",
-                unit.render_diagnostics(DiagFormat::Plain)
-            );
-            let elab = unit.elaborated().ok_or("missing elab")?;
-            let jit = JitModule::compile(
-                &elab.module,
-                &elab.rc_plan,
-                JitConfig {
-                    atoms: unit.atoms,
-                    opt_level: OptLevel::Speed,
-                    ..JitConfig::default()
-                },
-            )?;
-            Ok((unit, jit))
-        };
+    let compile_jit = |name: &str,
+                       src: &str|
+     -> Result<(zed_driver::CompiledUnit, JitModule), Box<dyn Error>> {
+        let unit =
+            compile_source_with_mode(name, src, CompileConfig::default(), SyntaxMode::DotAssign)?;
+        assert!(
+            !unit.has_errors(),
+            "{name}:\n{}",
+            unit.render_diagnostics(DiagFormat::Plain)
+        );
+        let elab = unit.elaborated().ok_or("missing elab")?;
+        let jit = JitModule::compile(
+            &elab.module,
+            &elab.rc_plan,
+            JitConfig {
+                atoms: unit.atoms,
+                opt_level: OptLevel::Speed,
+                ..JitConfig::default()
+            },
+        )?;
+        Ok((unit, jit))
+    };
     let alloc_i64s = |ctx: &mut RtContext, xs: &[i64]| -> Result<OwnedWord, Box<dyn Error>> {
         let mut ws = Vec::with_capacity(xs.len());
         for &v in xs {
@@ -524,12 +537,26 @@ fn adversarial_x25519_aead_tls13_net_codec_math_hardening() -> TestRes {
 
     // 3. TLS 1.3 RFC 8446 §4.1.3 downgrade sentinels & non-octet record framing + handshake empty DER!
     let strip_imports = |s: &str| -> String {
-        s.lines()
-            .filter(|l| {
-                !l.trim_start().starts_with("import ") && !l.trim_start().starts_with("main(")
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
+        let (mut out, mut in_imp) = (Vec::new(), false);
+        for l in s.lines() {
+            let t = l.trim_start();
+            if in_imp {
+                if t.contains(';') {
+                    in_imp = false;
+                }
+                continue;
+            }
+            if t.starts_with("import ") {
+                if !t.contains(';') {
+                    in_imp = true;
+                }
+                continue;
+            }
+            if !t.starts_with("main(") {
+                out.push(l);
+            }
+        }
+        out.join("\n")
     };
     let tls_src = format!(
         "{}\n\n{}\n\n{}\n\n{}\n\n{}\n\n{}\n\n{}\n\n{}\n\n{}\n",
@@ -543,26 +570,26 @@ fn adversarial_x25519_aead_tls13_net_codec_math_hardening() -> TestRes {
         strip_imports(&read_zed("zed/lib/net/tls13/handshake.zed")?),
         r#"
 adv_tls_checks() -> [int] {
-    local dg1 = [
+    dg1 = [
         1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,
         0x44,0x4F,0x57,0x4E,0x47,0x52,0x44,0x01,
     ];
-    local dg0 = [
+    dg0 = [
         1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,
         0x44,0x4F,0x57,0x4E,0x47,0x52,0x44,0x00,
     ];
-    local sh_good = tls_write_hello(true, for i in 0..<32 { i + 1 }, [], for i in 0..<32 { i + 2 })
+    sh_good = tls_write_hello(true, for i in 0..<32 { i + 1 }, [], for i in 0..<32 { i + 2 })
         else #tlsIllegalParameter -> tls_empty_bytes();
-    local sh_dg1 = for i in 0..<sh_good.len() {
+    sh_dg1 = for i in 0..<sh_good.len() {
         if i >= 30 && i < 38 { dg1[i - 6] } else { sh_good[i] else #outOfBounds -> 0 }
     };
-    local r_dg1 = match tls_read_hello(sh_dg1, true) { #tlsIllegalParameter -> 1, _ -> 0 };
-    local w_dg0 = match tls_write_hello(true, dg0, [], for i in 0..<32 { i + 2 }) { #tlsIllegalParameter -> 1, _ -> 0 };
-    local cap: TlsNetCap = { can_send: true, can_recv: true, peer_bound: true };
-    local s3 = tls_session_init() with { phase = 3 };
-    local sig256 = for _i in 0..<256 { 1 };
-    local empty_der = match tls_server_flight(cap, s3, [], sig256) { #tlsHandshakeFailure -> 1, _ -> 0 };
-    local bad_rec = match tls_decode_record(cap, [279, 3, 3, 0, 1, 65]) {
+    r_dg1 = match tls_read_hello(sh_dg1, true) { #tlsIllegalParameter -> 1, _ -> 0 };
+    w_dg0 = match tls_write_hello(true, dg0, [], for i in 0..<32 { i + 2 }) { #tlsIllegalParameter -> 1, _ -> 0 };
+    cap: TlsNetCap = { can_send: true, can_recv: true, peer_bound: true };
+    s3 = tls_session_init() with { phase = 3 };
+    sig256 = for _i in 0..<256 { 1 };
+    empty_der = match tls_server_flight(cap, s3, [], sig256) { #tlsHandshakeFailure -> 1, _ -> 0 };
+    bad_rec = match tls_decode_record(cap, [279, 3, 3, 0, 1, 65]) {
         #tlsInvalidContentType -> 1, _ -> 0
     };
     [r_dg1, w_dg0, empty_der, bad_rec]

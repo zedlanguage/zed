@@ -16,13 +16,15 @@ use zed_codegen::{
     link_executable,
 };
 use zed_driver::{
-    CompileConfig, CompiledUnit, DiagFormat, MAX_STANDALONE_AOT_BYTES, OracleConfig,
-    compile_source, format_source, format_word_surface, inspect_elf64, verify_differential,
+    CompileConfig, CompiledUnit, DiagFormat, MAX_STANDALONE_AOT_BYTES, OracleConfig, PackageConfig,
+    SyntaxMode, compile_source_with_mode, format_source_with_mode, format_word_surface,
+    inspect_elf64, link_workspace_to_source, load_workspace_from_file,
+    verify_differential_with_mode,
 };
 use zed_intern::Interner;
 use zed_rt::{DEFAULT_STACK_LIMIT, OwnedWord, RtContext, Word};
 use zed_span::FileId;
-use zed_syntax::parse_module;
+use zed_syntax::parse_module_with_mode;
 
 pub type TestRes = Result<(), Box<dyn Error>>;
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -212,22 +214,26 @@ pub fn check_max_fn_loc(label: &str, src: &str, max_loc: usize) {
     }
 }
 
-pub fn compile_checked(name: &str, src: &str) -> Result<CompiledUnit, Box<dyn Error>> {
+pub fn compile_checked_with_mode(
+    name: &str,
+    src: &str,
+    mode: SyntaxMode,
+) -> Result<CompiledUnit, Box<dyn Error>> {
     assert_eq!(CheckConfig::default(), CheckConfig::UNIFORM_BLOCKS);
     let mut interner = Interner::new();
-    let parsed = parse_module(FileId(0), src, &mut interner);
+    let parsed = parse_module_with_mode(FileId(0), src, &mut interner, mode);
     assert!(
         parsed.errors.is_empty(),
         "[{name}] parse errors: {:?}",
         parsed.errors
     );
-    let fmt1 = format_source(name, src)?;
-    let fmt2 = format_source(name, &fmt1.formatted)?;
+    let fmt1 = format_source_with_mode(name, src, mode)?;
+    let fmt2 = format_source_with_mode(name, &fmt1.formatted, mode)?;
     assert_eq!(
         fmt1.formatted, fmt2.formatted,
         "[{name}] formatter not idempotent"
     );
-    let unit = compile_source(name, src, CompileConfig::default())?;
+    let unit = compile_source_with_mode(name, src, CompileConfig::default(), mode)?;
     assert!(
         !unit.has_errors() && unit.diagnostics.as_slice().is_empty(),
         "[{name}] check diagnostics:\n{}",
@@ -236,13 +242,18 @@ pub fn compile_checked(name: &str, src: &str) -> Result<CompiledUnit, Box<dyn Er
     Ok(unit)
 }
 
+pub fn compile_checked(name: &str, src: &str) -> Result<CompiledUnit, Box<dyn Error>> {
+    compile_checked_with_mode(name, src, SyntaxMode::DotAssign)
+}
+
 pub fn verify_four_way_and_elf(
     tag: &str,
     src: &str,
     expected: &str,
 ) -> Result<u64, Box<dyn Error>> {
     let unit = compile_checked(&format!("{tag}.zed"), src)?;
-    let rep = verify_differential(tag, src, &OracleConfig::default())?;
+    let rep =
+        verify_differential_with_mode(tag, src, &OracleConfig::default(), SyntaxMode::DotAssign)?;
     assert!(rep.max_check_executions <= 1, "[{tag}] duplicate check");
     assert_eq!(rep.kernel_canonical, expected);
     assert_eq!(rep.jit_pre_pe_canonical, expected);
@@ -412,11 +423,51 @@ pub fn run_zed_entry_int(
     rel: &str,
     fn_name: Option<&str>,
 ) -> Result<i64, Box<dyn Error>> {
-    let mut src = read_rel(rel)?;
+    let path = repo_root().join(rel);
+    let raw = fs::read_to_string(&path)?;
+    let mode = if rel.starts_with("zed/lib/") || rel.starts_with("zed/apps/conformance") {
+        SyntaxMode::DotAssign
+    } else {
+        SyntaxMode::Legacy
+    };
+    let mut src = if mode == SyntaxMode::DotAssign
+        && (raw.starts_with("import ") || raw.contains("\nimport "))
+    {
+        let pkg = PackageConfig {
+            syntax_mode: SyntaxMode::DotAssign,
+            ..PackageConfig::default()
+        };
+        let ws = load_workspace_from_file(&path, &pkg)?;
+        assert!(
+            !ws.has_errors(),
+            "[{tag}] workspace errors: {:?}",
+            ws.diagnostics
+        );
+        link_workspace_to_source(&ws)
+    } else {
+        raw
+    };
     if let Some(f) = fn_name {
         src.push_str(&format!("\nmain() -> int = {f}();\n"));
     }
-    let b = CompiledBundle::compile(&format!("{tag}.zed"), &src)?;
+    let mut unit = compile_checked_with_mode(&format!("{tag}.zed"), &src, mode)?;
+    let elab = unit.elaborated().ok_or("missing elaborated")?;
+    let m = elab.module.clone();
+    let rc = elab.rc_plan.clone();
+    let atoms = AtomTable::from_interner(&mut unit.interner);
+    let jit = JitModule::compile(
+        &m,
+        &rc,
+        JitConfig {
+            atoms,
+            opt_level: OptLevel::Speed,
+            enable_proof_opts: true,
+        },
+    )?;
+    let b = CompiledBundle {
+        jit,
+        interner: unit.interner,
+    };
     let mut ctx = RtContext::new(DEFAULT_STACK_LIMIT);
     let out = b.jit.call_entry_owned(&mut ctx)?;
     let val = out

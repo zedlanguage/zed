@@ -1,491 +1,500 @@
-// NumPy `.npy` v1.0/v2.0 codec and Arrow-IPC / Parquet-style columnar batch wire codec
-// (`zed/lib/formats/columnar_wire.zed`, `PortCaps = []`): Plain (0), Dictionary (1), and RLE (2).
+//! NumPy `.npy` v1.0/v2.0 codec and Arrow-IPC / Parquet-style columnar batch wire codec
+//! (`zed/lib/formats/columnar_wire.zed`, `PortCaps = []`): Plain (`0`), Dictionary (`1`), and RLE (`2`).
 
-// NumPy dtype codes: 1='<i4', 2='<i8', 3='<f4', 4='<f8', 5='|u1'
+/// NumPy `<i4`/`<i8`/`<f4`/`<f8`/`|u1` dtype codes (`1..=5`) and page encodings (`0..=2`).
 colw_npy_i4() -> int = 1;
+
 colw_npy_i8() -> int = 2;
+
 colw_npy_f4() -> int = 3;
+
 colw_npy_f8() -> int = 4;
+
 colw_npy_u1() -> int = 5;
 
-// Columnar page encodings: 0=Plain, 1=Dictionary, 2=RLE
 colw_enc_plain() -> int = 0;
+
 colw_enc_dict() -> int = 1;
+
 colw_enc_rle() -> int = 2;
 
+/// Parsed NumPy `.npy` header and payload digest.
 struct NpyInfo {
-    version_major: int = 0,
-    dtype_code: int = 0,
-    elem_size: int = 0,
-    fortran_order: bool = false,
-    total_elems: int = 0,
-    payload_off: int = 0,
-    payload_len: int = 0,
-    checksum: int = 0,
+  version_major: int = 0,
+  dtype_code: int = 0,
+  elem_size: int = 0,
+  fortran_order: bool = false,
+  total_elems: int = 0,
+  payload_off: int = 0,
+  payload_len: int = 0,
+  checksum: int = 0,
 }
 
+/// Decoded Arrow/Parquet columnar batch summary and values.
 struct ColBatchDecoded {
-    magic_kind: int = 0,
-    encoding: int = 0,
-    row_count: int = 0,
-    non_null_count: int = 0,
-    values: [int] = [],
-    checksum: int = 0,
+  magic_kind: int = 0,
+  encoding: int = 0,
+  row_count: int = 0,
+  non_null_count: int = 0,
+  values: [int] = [],
+  checksum: int = 0,
 }
 
-struct NpyShapeStep { p: int = 0, prod: int = 1, dims: int = 0, st: int = 0, ovf: bool = false, bad: bool = false }
+struct NpyShapeStep {
+  p: int = 0,
+  prod: int = 1,
+  dims: int = 0,
+  st: int = 0,
+  ovf: bool = false,
+  bad: bool = false,
+}
+
 struct RleDecStep { vs: [int] = [], h: int = 2166136261, lim: bool = false }
+
 struct ColDictBuild { dict: [int] = [], idxs: [int] = [], ovf: bool = false }
 
-local cw_empty() -> [int] = [];
-local cw_empty_npy() -> NpyInfo = { version_major: 0, dtype_code: 0, elem_size: 0, fortran_order: false, total_elems: 0, payload_off: 0, payload_len: 0, checksum: 0 };
-local cw_empty_batch() -> ColBatchDecoded = { magic_kind: 0, encoding: 0, row_count: 0, non_null_count: 0, values: cw_empty(), checksum: 0 };
-local cw_shstep(p: int, prod: int, dims: int, st: int, ovf: bool, bad: bool) -> NpyShapeStep = { p: p, prod: prod, dims: dims, st: st, ovf: ovf, bad: bad };
-
-local cw_b(buf: [int], i: int) -> int =
-    if i < 0 || i >= buf.len() { -1 } else { bitAnd(buf[i] else #outOfBounds -> 0, 0xFF) };
+local cw_b(buf: [int], i: int) -> int = if i < 0 || i >= buf.len() then -1 else bitAnd(
+  buf[i] else #outOfBounds -> 0,
+  0xFF,
+);
 
 local cw_get(v: [int], i: int, def: int) -> int = v[i] else #outOfBounds -> def;
 
 local cw_mix(h: int, x: int) -> int {
-    local r = (h * 1315423911 + x * 2654435761 + 17) mod 2147483647;
-    if r < 0 { r + 2147483647 } else { r }
+  r = (h * 1315423911 + x * 2654435761 + 17) mod 2147483647;
+  if r < 0 then r + 2147483647 else r
 }
 
-local cw_push_le(out: [int], v: int, width: int) -> [int] {
-    local lp = loop i {
-        initial acc = out;
-        while i < width;
-        acc' = acc.push(bitAnd(shr(v, i * 8), 0xFF));
-    };
-    lp.acc
-}
+local cw_push_le(out: [int], v: int, width: int) -> [int] = loop i {
+  initial .acc = out;
+  while i < width;
+  acc' = acc.push(bitAnd(shr(v, i * 8), 0xFF));
+}.acc;
 
-local cw_read_le_u(buf: [int], off: int, width: int) -> int {
-    local lp = loop i {
-        initial acc = 0;
-        while i < width;
-        acc' = acc + shl(cw_b(buf, off + i), i * 8);
-    };
-    lp.acc
-}
+local cw_read_le_u(buf: [int], off: int, width: int) -> int = loop i {
+  initial .acc = 0;
+  while i < width;
+  acc' = acc + shl(cw_b(buf, off + i), i * 8);
+}.acc;
 
 local cw_read_i32_le(buf: [int], off: int) -> int {
-    local u = cw_read_le_u(buf, off, 4);
-    if cw_b(buf, off + 3) >= 128 { u - 4294967296 } else { u }
-}
-
-local cw_append(dst: [int], src: [int]) -> [int] {
-    local lp = loop i {
-        initial out = dst;
-        while i < src.len();
-        out' = out.push(bitAnd(src[i] else #outOfBounds -> 0, 0xFF));
-    };
-    lp.out
+  u = cw_read_le_u(buf, off, 4);
+  if cw_b(buf, off + 3) >= 128 then u - 4294967296 else u
 }
 
 local cw_push_dec(out: [int], n: int) -> [int] {
-    if n <= 0 {
-        out.push(48)
-    } else {
-        local d_lp = loop {
-            initial cur = n;
-            initial rev: [int] = [];
-            while cur > 0;
-            rev' = rev.push(48 + (cur mod 10));
-            cur' = cur div 10;
-        };
-        local r_lp = loop i {
-            initial acc = out;
-            while i < d_lp.rev.len();
-            acc' = acc.push(cw_get(d_lp.rev, d_lp.rev.len() - 1 - i, 48));
-        };
-        r_lp.acc
-    }
+  if n <= 0 { out.push(48) } else {
+    rev = loop {
+      initial cur = n;
+      initial .rev: [int] = [];
+      while cur > 0;
+      rev' = rev.push(48 + cur mod 10);
+      cur' = cur div 10;
+    }.rev;
+    loop i { initial .acc = out; while i < rev.len(); acc' = acc.push(cw_get(rev, rev.len() - 1 - i, 48)); }.acc
+  }
 }
 
 local cw_find_subseq(buf: [int], s: int, e: int, pat: [int]) -> int {
-    local plen = pat.len();
-    if plen == 0 || e - s < plen { -1 }
-    else {
-        local lp = loop i {
-            initial found = -1;
-            while i <= (e - s) - plen && found < 0;
-            local m_lp = loop j {
-                initial m = true;
-                while j < plen && m;
-                m' = cw_b(buf, s + i + j) == cw_get(pat, j, -1);
-            };
-            found' = if m_lp.m { s + i } else { -1 };
-        };
-        lp.found
-    }
+  plen = pat.len();
+  if plen == 0 || e - s < plen { -1 } else {
+    loop i {
+      initial .found = -1;
+      while i <= e - s - plen && found < 0;
+      m = loop j {
+        initial .ok = true;
+        while j < plen && ok;
+        ok' = cw_b(buf, s + i + j) == cw_get(pat, j, -1);
+      }.ok;
+      found' = if m then s + i else -1;
+    }.found
+  }
 }
 
 // --- 1. NumPy `.npy` v1.0 / v2.0 Encoder & Decoder ---
 
-local cw_dtype_elem_size(dtype_code: int) -> int =
-    if dtype_code == 1 || dtype_code == 3 { 4 }
-    else if dtype_code == 2 || dtype_code == 4 { 8 }
-    else if dtype_code == 5 { 1 }
-    else { 0 };
+local cw_dtype_elem_size(d: int) -> int = if d is int[1, 3] then 4 else if d is int[2, 4] then 8 else if d
+  == 5 then 1 else 0;
 
-local cw_dtype_bytes(dtype_code: int) -> [int] =
-    if dtype_code == 1 { [60, 105, 52] }
-    else if dtype_code == 2 { [60, 105, 56] }
-    else if dtype_code == 3 { [60, 102, 52] }
-    else if dtype_code == 4 { [60, 102, 56] }
-    else { [124, 117, 49] };
+local cw_dtype_bytes(d: int) -> [int] = if d == 1 { [60, 105, 52] } else if d == 2 { [60, 105, 56] } else if d
+  == 3 { [60, 102, 52] } else if d == 4 { [60, 102, 56] } else { [124, 117, 49] };
 
-// Emits a spec-exact 64-byte-aligned NumPy `.npy` v1.0 or v2.0 binary file.
-colw_encode_npy(
-    dtype_code: int, dim0: int, dim1: int, is_2d: bool, values: [int], v2: bool,
-) -> [int] | #npyInvalidHeader {
-    local esz = cw_dtype_elem_size(dtype_code);
-    local want = if is_2d { dim0 * dim1 } else { dim0 };
-    if esz == 0 || dim0 < 0 || (is_2d && dim1 < 0) || values.len() != want {
-        #npyInvalidHeader
-    } else {
-        local h0 = [123, 39, 100, 101, 115, 99, 114, 39, 58, 32, 39];
-        local h1 = cw_append(h0, cw_dtype_bytes(dtype_code));
-        local h2 = cw_append(h1, [39, 44, 32, 39, 102, 111, 114, 116, 114, 97, 110, 95, 111, 114, 100, 101, 114, 39, 58, 32, 70, 97, 108, 115, 101, 44, 32, 39, 115, 104, 97, 112, 101, 39, 58, 32, 40]);
-        local h3 = cw_push_dec(h2, dim0).push(44);
-        local h4 = if is_2d { cw_push_dec(h3.push(32), dim1) } else { h3 };
-        local h5 = cw_append(h4, [41, 44, 32, 125]);
-        local pre_len = if v2 { 12 } else { 10 };
-        local rem64 = (pre_len + h5.len() + 1) mod 64;
-        local pad = if rem64 == 0 { 0 } else { 64 - rem64 };
-        local hdr_lp = loop i { initial out = h5; while i < pad; out' = out.push(32); };
-        local hdr = hdr_lp.out.push(10);
-        local magic: [int] = [0x93, 78, 85, 77, 80, 89, if v2 { 2 } else { 1 }, 0];
-        local with_len = if v2 { cw_push_le(magic, hdr.len(), 4) } else { cw_push_le(magic, hdr.len(), 2) };
-        local with_hdr = cw_append(with_len, hdr);
-        local pay_lp = loop i {
-            initial out = with_hdr;
-            while i < values.len();
-            out' = cw_push_le(out, cw_get(values, i, 0), esz);
-        };
-        pay_lp.out
-    }
+/// Emits a spec-exact 64-byte-aligned NumPy `.npy` v1.0 or v2.0 binary file.
+colw_encode_npy(dtype_code: int, dim0: int, dim1: int, is_2d: bool, values: [int], v2: bool) -> [int]
+  | #npyInvalidHeader {
+  esz = cw_dtype_elem_size(dtype_code);
+  want = if is_2d then dim0 * dim1 else dim0;
+  if esz == 0 || dim0 < 0 || is_2d && dim1 < 0 || values.len() != want { #npyInvalidHeader } else {
+    h2 = [123, 39, 100, 101, 115, 99, 114, 39, 58, 32, 39]
+      .concat(cw_dtype_bytes(dtype_code))
+      .concat([39, 44, 32, 39, 102, 111, 114, 116, 114, 97, 110, 95, 111, 114, 100, 101, 114])
+      .concat([39, 58, 32, 70, 97, 108, 115, 101, 44, 32, 39, 115, 104, 97, 112, 101, 39, 58, 32, 40]);
+    h3 = cw_push_dec(h2, dim0).push(44);
+    h5 = (if is_2d then cw_push_dec(h3.push(32), dim1) else h3).concat([41, 44, 32, 125]);
+    rem64 = ((if v2 then 12 else 10) + h5.len() + 1) mod 64;
+    pad = if rem64 == 0 then 0 else 64 - rem64;
+    hdr = h5.concat(for _i in 0..<pad { 32 }).push(10);
+    magic: [int] = [0x93, 78, 85, 77, 80, 89, if v2 then 2 else 1, 0];
+    with_hdr = cw_push_le(magic, hdr.len(), if v2 then 4 else 2).concat(hdr);
+    loop i {
+      initial .out = with_hdr;
+      while i < values.len();
+      out' = cw_push_le(out, cw_get(values, i, 0), esz);
+    }.out
+  }
 }
 
-/// Validates `\x93NUMPY` v1..3 header, checks shape overflow against `max_elems`, and hashes payload.
-colw_decode_npy(
-    buf: [int], max_elems: int,
-) -> NpyInfo | #npyInvalidMagic | #npyInvalidHeader | #npyTruncated | #npyShapeOverflow {
-    local n = buf.len();
-    if n < 10 {
-        #npyTruncated
-    } else if cw_b(buf, 0) != 0x93 || cw_b(buf, 1) != 78 || cw_b(buf, 2) != 85
-        || cw_b(buf, 3) != 77 || cw_b(buf, 4) != 80 || cw_b(buf, 5) != 89 {
-        #npyInvalidMagic
-    } else {
-        local maj = cw_b(buf, 6);
-        local min_v = cw_b(buf, 7);
-        if (maj != 1 && maj != 2 && maj != 3) || min_v != 0 {
-            #npyInvalidHeader
-        } else {
-            local len_w = if maj >= 2 { 4 } else { 2 };
-            if n < 8 + len_w {
-                #npyTruncated
-            } else {
-                local hlen = cw_read_le_u(buf, 8, len_w);
-                local hstart = 8 + len_w;
-                if hlen < 16 || hlen > n - hstart || cw_b(buf, hstart + hlen - 1) != 10 {
-                    #npyInvalidHeader
-                } else {
-                    local hend = hstart + hlen;
-                    local dtype_code = if cw_find_subseq(buf, hstart, hend, [60, 105, 52]) >= 0 { 1 }
-                                       else if cw_find_subseq(buf, hstart, hend, [60, 105, 56]) >= 0 { 2 }
-                                       else if cw_find_subseq(buf, hstart, hend, [60, 102, 52]) >= 0 { 3 }
-                                       else if cw_find_subseq(buf, hstart, hend, [60, 102, 56]) >= 0 { 4 }
-                                       else if cw_find_subseq(buf, hstart, hend, [124, 117, 49]) >= 0 { 5 }
-                                       else { 0 };
-                    local esz = cw_dtype_elem_size(dtype_code);
-                    local fort = cw_find_subseq(buf, hstart, hend, [84, 114, 117, 101]) >= 0;
-                    local sh_pos = cw_find_subseq(buf, hstart, hend, [39, 115, 104, 97, 112, 101, 39]);
-                    if esz == 0 || sh_pos < 0 {
-                        #npyInvalidHeader
-                    } else {
-                        local lp_l = loop { initial p = sh_pos; while p < hend && cw_b(buf, p) != 40; p' = p + 1; };
-                        local rp_l = loop { initial p = lp_l.p + 1; while p < hend && cw_b(buf, p) != 41; p' = p + 1; };
-                        if rp_l.p >= hend {
-                            #npyInvalidHeader
-                        } else {
-                            local sh = loop {
-                                initial p = lp_l.p + 1; initial prod = 1; initial dims = 0;
-                                initial st = 0; initial ovf = false; initial bad = false;
-                                while p < rp_l.p && !ovf && !bad;
-                                local b = cw_b(buf, p);
-                                local ns = if b == 32 {
-                                    cw_shstep(p + 1, prod, dims, st, false, false)
-                                } else if b == 44 {
-                                    cw_shstep(p + 1, prod, dims, 2, false, st != 1)
-                                } else if b >= 48 && b <= 57 && st != 1 {
-                                    local num = loop {
-                                        initial q = p; initial acc = 0; initial toobig = max_elems < 0;
-                                        while q < rp_l.p && cw_b(buf, q) >= 48 && cw_b(buf, q) <= 57 && !toobig;
-                                        local nxt = acc * 10 + (cw_b(buf, q) - 48);
-                                        toobig' = nxt > max_elems;
-                                        acc' = nxt; q' = q + 1;
-                                    };
-                                    local mul_ovf = num.acc > 0 && (max_elems < 0 || prod > ((max_elems div num.acc) else #divByZero -> 0));
-                                    local np = if num.toobig || mul_ovf { 0 } else { prod * num.acc };
-                                    cw_shstep(num.q, np, dims + 1, 1, num.toobig || mul_ovf || np > max_elems, false)
-                                } else {
-                                    cw_shstep(p, prod, dims, st, false, true)
-                                };
-                                p' = ns.p; prod' = ns.prod; dims' = ns.dims; st' = ns.st; ovf' = ns.ovf; bad' = ns.bad;
-                            };
-                            local elems = if sh.dims == 0 { 1 } else { sh.prod };
-                            if sh.bad { #npyInvalidHeader }
-                            else if sh.ovf || elems > max_elems { #npyShapeOverflow }
-                            else {
-                                local pay_len = n - hend;
-                                if pay_len != elems * esz {
-                                    #npyTruncated
-                                } else {
-                                    local chk_lp = loop i {
-                                        initial h = 2166136261;
-                                        while i < pay_len;
-                                        h' = cw_mix(h, cw_b(buf, hend + i));
-                                    };
-                                    {
-                                        version_major: maj, dtype_code: dtype_code, elem_size: esz,
-                                        fortran_order: fort, total_elems: elems,
-                                        payload_off: hend, payload_len: pay_len, checksum: chk_lp.h,
-                                    }
-                                }
-                            }
-                        }
-                    }
+/// Parses a NumPy shape tuple between parentheses `[lo, hi)`, checking overflow against [max_elems].
+local cw_parse_npy_shape(buf: [int], lo: int, hi: int, max_elems: int) -> NpyShapeStep = loop {
+  initial .s: NpyShapeStep = { p: lo, prod: 1, dims: 0, st: 0, ovf: false, bad: false };
+  while s.p < hi && !s.ovf && !s.bad;
+  b = cw_b(buf, s.p);
+  s' = if b == 32 { s with { p = s.p + 1 } } else if b == 44 {
+    s with { p = s.p + 1, st = 2, bad = s.st != 1 }
+  } else if b is int[48..=57] && s.st != 1 {
+    num = loop {
+      initial .q = s.p;
+      initial .acc = 0;
+      initial .toobig = max_elems < 0;
+      while q < hi && cw_b(buf, q) is int[48..=57] && !toobig;
+      nxt = acc * 10 + (cw_b(buf, q) - 48);
+      toobig' = nxt > max_elems;
+      acc' = nxt;
+      q' = q + 1;
+    };
+    mul_ovf = num.acc > 0 && (max_elems < 0 || s.prod > (max_elems div num.acc else #divByZero -> 0));
+    np = if num.toobig || mul_ovf then 0 else s.prod * num.acc;
+    s with { p = num.q, prod = np, dims = s.dims + 1, st = 1, ovf = num.toobig || mul_ovf || np > max_elems }
+  } else { s with { bad = true } };
+}.s;
+
+/// Validates `\x93NUMPY` v1..3 header, checks shape overflow against [max_elems], and hashes payload.
+colw_decode_npy(buf: [int], max_elems: int) -> NpyInfo
+  | #npyInvalidMagic
+  | #npyInvalidHeader
+  | #npyTruncated
+  | #npyShapeOverflow {
+  n = buf.len();
+  if n < 10 { #npyTruncated } else if cw_b(buf, 0) != 0x93
+    || cw_b(buf, 1) != 78
+    || cw_b(buf, 2) != 85
+    || cw_b(buf, 3) != 77
+    || cw_b(buf, 4) != 80
+    || cw_b(buf, 5) != 89 { #npyInvalidMagic } else {
+    maj = cw_b(buf, 6);
+    if !(maj is int[1..=3]) || cw_b(buf, 7) != 0 { #npyInvalidHeader } else {
+      len_w = if maj >= 2 then 4 else 2;
+      if n < 8 + len_w { #npyTruncated } else {
+        hlen = cw_read_le_u(buf, 8, len_w);
+        hstart = 8 + len_w;
+        if hlen < 16 || hlen > n - hstart || cw_b(buf, hstart + hlen - 1) != 10 { #npyInvalidHeader } else {
+          hend = hstart + hlen;
+          dc = if cw_find_subseq(buf, hstart, hend, [60, 105, 52]) >= 0 { 1 } else if cw_find_subseq(
+            buf,
+            hstart,
+            hend,
+            [60, 105, 56],
+          )
+            >= 0 { 2 } else if cw_find_subseq(buf, hstart, hend, [60, 102, 52]) >= 0 {
+            3
+          } else if cw_find_subseq(buf, hstart, hend, [60, 102, 56]) >= 0 { 4 } else if cw_find_subseq(
+            buf,
+            hstart,
+            hend,
+            [124, 117, 49],
+          )
+            >= 0 { 5 } else { 0 };
+          esz = cw_dtype_elem_size(dc);
+          fort = cw_find_subseq(buf, hstart, hend, [84, 114, 117, 101]) >= 0;
+          sh_pos = cw_find_subseq(buf, hstart, hend, [39, 115, 104, 97, 112, 101, 39]);
+          if esz == 0 || sh_pos < 0 { #npyInvalidHeader } else {
+            lp_l = loop {
+              initial .p = sh_pos;
+              while p < hend && cw_b(buf, p) != 40;
+              p' = p + 1;
+            }.p;
+            rp_l = loop {
+              initial .p = lp_l + 1;
+              while p < hend && cw_b(buf, p) != 41;
+              p' = p + 1;
+            }.p;
+            if rp_l >= hend { #npyInvalidHeader } else {
+              sh = cw_parse_npy_shape(buf, lp_l + 1, rp_l, max_elems);
+              elems = if sh.dims == 0 then 1 else sh.prod;
+              if sh.bad { #npyInvalidHeader } else if sh.ovf || elems > max_elems { #npyShapeOverflow } else {
+                pay_len = n - hend;
+                if pay_len != elems * esz { #npyTruncated } else {
+                  h = loop i {
+                    initial .h = 2166136261;
+                    while i < pay_len;
+                    h' = cw_mix(h, cw_b(buf, hend + i));
+                  }.h;
+                  {
+                    version_major: maj,
+                    dtype_code: dc,
+                    elem_size: esz,
+                    fortran_order: fort,
+                    total_elems: elems,
+                    payload_off: hend,
+                    payload_len: pay_len,
+                    checksum: h,
+                  }
                 }
+              }
             }
+          }
         }
+      }
     }
+  }
 }
 
 // --- 2. Arrow-IPC / Parquet-Style Columnar Batch Wire Codec (Plain, Dictionary, RLE) ---
 
-local cw_encode_validity(valid: [int], n: int) -> [int] {
-    local nb = (n + 7) div 8;
-    local lp = loop bi {
-        initial out: [int] = [];
-        while bi < nb;
-        local b_lp = loop bit {
-            initial acc = 0; initial pow2 = 1;
-            while bit < 8;
-            local idx = bi * 8 + bit;
-            local is_v = idx < n && cw_get(valid, idx, 1) != 0;
-            acc' = if is_v { acc + pow2 } else { acc };
-            pow2' = pow2 * 2;
-        };
-        out' = out.push(b_lp.acc);
-    };
-    lp.out
-}
+local cw_encode_validity(valid: [int], n: int) -> [int] = for bi in 0..<(n + 7) div 8 {
+  loop bit {
+    initial .acc = 0;
+    initial pow2 = 1;
+    while bit < 8;
+    idx = bi * 8 + bit;
+    acc' = if idx < n && cw_get(valid, idx, 1) != 0 then acc + pow2 else acc;
+    pow2' = pow2 * 2;
+  }.acc
+};
 
 local cw_dict_build(values: [int]) -> ColDictBuild {
-    local n = values.len();
-    local hs_lp = loop { initial hs = 16; while hs < n * 2 && hs < 262144; hs' = hs * 2; };
-    local hsize = hs_lp.hs;
-    local mask = hsize - 1;
-    local init_ht = loop i { initial t: [int] = []; while i < hsize; t' = t.push(-1); };
-    local d = loop i {
-        initial ht = init_ht.t; initial dict: [int] = []; initial idxs: [int] = []; initial ovf = false;
-        while i < n && !ovf;
-        local v = cw_get(values, i, 0);
-        local h0 = bitAnd(cw_mix(2166136261, v), mask);
-        local pr = loop p {
-            initial slot = h0; initial hit = -2;
-            while p < hsize && hit == -2;
-            local cur = bitAnd(h0 + p, mask);
-            local e = cw_get(ht, cur, -1);
-            slot' = cur;
-            hit' = if e < 0 { -1 } else if cw_get(dict, e, 0) == v { e } else { -2 };
-        };
-        local is_new = pr.hit < 0;
-        local too_many = is_new && dict.len() >= 65535;
-        local uid = if is_new { dict.len() } else { pr.hit };
-        ovf' = too_many;
-        ht' = if is_new && !too_many { ht.set(pr.slot, uid) else #outOfBounds -> ht } else { ht };
-        dict' = if is_new && !too_many { dict.push(v) } else { dict };
-        idxs' = if too_many { idxs } else { idxs.push(uid) };
+  n = values.len();
+  hsize = loop {
+    initial .hs = 16;
+    while hs < n * 2 && hs < 262144;
+    hs' = hs * 2;
+  }.hs;
+  mask = hsize - 1;
+  d = loop i {
+    initial ht = for _k in 0..<hsize { -1 };
+    initial .dict: [int] = [];
+    initial .idxs: [int] = [];
+    initial .ovf = false;
+    while i < n && !ovf;
+    v = cw_get(values, i, 0);
+    h0 = bitAnd(cw_mix(2166136261, v), mask);
+    pr = loop p {
+      initial .slot = h0;
+      initial .hit = -2;
+      while p < hsize && hit == -2;
+      cur = bitAnd(h0 + p, mask);
+      e = cw_get(ht, cur, -1);
+      slot' = cur;
+      hit' = if e < 0 then -1 else if cw_get(dict, e, 0) == v then e else -2;
     };
-    { dict: d.dict, idxs: d.idxs, ovf: d.ovf }
+    is_new = pr.hit < 0;
+    too_many = is_new && dict.len() >= 65535;
+    uid = if is_new then dict.len() else pr.hit;
+    ovf' = too_many;
+    ht' = if is_new && !too_many then (ht.set(pr.slot, uid) else #outOfBounds -> ht) else ht;
+    dict' = if is_new && !too_many then dict.push(v) else dict;
+    idxs' = if too_many then idxs else idxs.push(uid);
+  };
+  { dict: d.dict, idxs: d.idxs, ovf: d.ovf }
 }
 
-/// Encodes Arrow (`ARROW1`) or Parquet (`PAR1..PAR1`) int32 batches in Plain(0), Dict(1), or RLE(2).
-colw_encode_batch(
-    use_parquet_magic: bool, enc: int, values: [int], valid: [int],
-) -> [int] | #colwBadEncoding {
-    local n = values.len();
-    if enc < 0 || enc > 2 {
-        #colwBadEncoding
+/// Encodes Arrow (`ARROW1`) or Parquet (`PAR1..PAR1`) int32 batches in Plain(`0`), Dict(`1`), or RLE(`2`).
+colw_encode_batch(use_parquet_magic: bool, enc: int, values: [int], valid: [int]) -> [int]
+  | #colwBadEncoding {
+  n = values.len();
+  if !(enc is int[0..=2]) { #colwBadEncoding } else {
+    magic: [int] = if use_parquet_magic then [80, 65, 82, 49] else [65, 82, 82, 79, 87, 49];
+    hdr = cw_push_le(magic.push(enc), n, 4).concat(cw_encode_validity(valid, n));
+    body: [int] = if enc == 0 {
+      loop i {
+        initial .out = hdr;
+        while i < n;
+        out' = cw_push_le(out, cw_get(values, i, 0), 4);
+      }.out
+    } else if enc == 1 {
+      d = cw_dict_build(values);
+      if d.ovf || d.dict.len() > 65535 { [] } else {
+        w_d = loop j {
+          initial .out = cw_push_le(hdr, d.dict.len(), 4);
+          while j < d.dict.len();
+          out' = cw_push_le(out, cw_get(d.dict, j, 0), 4);
+        }.out;
+        loop i {
+          initial .out = w_d;
+          while i < n;
+          out' = cw_push_le(out, cw_get(d.idxs, i, 0), 2);
+        }.out
+      }
     } else {
-        local magic: [int] = if use_parquet_magic { [80, 65, 82, 49] } else { [65, 82, 82, 79, 87, 49] };
-        local hdr = cw_append(cw_push_le(magic.push(enc), n, 4), cw_encode_validity(valid, n));
-        if enc == 0 {
-            local lp = loop i { initial out = hdr; while i < n; out' = cw_push_le(out, cw_get(values, i, 0), 4); };
-            if use_parquet_magic { cw_append(lp.out, [80, 65, 82, 49]) } else { lp.out }
-        } else if enc == 1 {
-            local d = cw_dict_build(values);
-            if d.ovf || d.dict.len() > 65535 {
-                #colwBadEncoding
-            } else {
-                local w_d = loop j { initial out = cw_push_le(hdr, d.dict.len(), 4); while j < d.dict.len(); out' = cw_push_le(out, cw_get(d.dict, j, 0), 4); };
-                local w_i = loop i { initial out = w_d.out; while i < n; out' = cw_push_le(out, cw_get(d.idxs, i, 0), 2); };
-                if use_parquet_magic { cw_append(w_i.out, [80, 65, 82, 49]) } else { w_i.out }
-            }
-        } else {
-            local rle = loop i {
-                initial rlens: [int] = []; initial rvals: [int] = [];
-                while i < n;
-                local v = cw_get(values, i, 0);
-                local rc = rlens.len();
-                local same = rc > 0 && cw_get(rvals, rc - 1, 0) == v;
-                rlens' = if same { rlens.set(rc - 1, cw_get(rlens, rc - 1, 0) + 1) else #outOfBounds -> rlens } else { rlens.push(1) };
-                rvals' = if same { rvals } else { rvals.push(v) };
-            };
-            local w_r = loop j {
-                initial out = cw_push_le(hdr, rle.rlens.len(), 4);
-                while j < rle.rlens.len();
-                out' = cw_push_le(cw_push_le(out, cw_get(rle.rlens, j, 0), 4), cw_get(rle.rvals, j, 0), 4);
-            };
-            if use_parquet_magic { cw_append(w_r.out, [80, 65, 82, 49]) } else { w_r.out }
-        }
+      rle = loop i {
+        initial .rlens: [int] = [];
+        initial .rvals: [int] = [];
+        while i < n;
+        v = cw_get(values, i, 0);
+        rc = rlens.len();
+        same = rc > 0 && cw_get(rvals, rc - 1, 0) == v;
+        rlens' = if same then (rlens.set(rc - 1, cw_get(rlens, rc - 1, 0) + 1)
+          else #outOfBounds -> rlens) else rlens.push(1);
+        rvals' = if same then rvals else rvals.push(v);
+      };
+      loop j {
+        initial .out = cw_push_le(hdr, rle.rlens.len(), 4);
+        while j < rle.rlens.len();
+        out' = cw_push_le(cw_push_le(out, cw_get(rle.rlens, j, 0), 4), cw_get(rle.rvals, j, 0), 4);
+      }.out
+    };
+    if body.len() == 0 { #colwBadEncoding } else if use_parquet_magic { body.concat([80, 65, 82, 49]) } else {
+      body
     }
+  }
 }
 
-/// Decodes an Arrow/Parquet batch, enforcing `max_rows`, bitmap size, dict bounds, and exact RLE row sum.
-colw_decode_batch(
-    buf: [int], max_rows: int,
-) -> ColBatchDecoded | #colwInvalidMagic | #colwTruncated | #colwBadEncoding | #colwDictOutOfBounds | #colwLimitExceeded {
-    local n = buf.len();
-    local is_arr = n >= 11 && cw_b(buf, 0) == 65 && cw_b(buf, 1) == 82 && cw_b(buf, 2) == 82 && cw_b(buf, 3) == 79 && cw_b(buf, 4) == 87 && cw_b(buf, 5) == 49;
-    local is_par = n >= 13 && cw_b(buf, 0) == 80 && cw_b(buf, 1) == 65 && cw_b(buf, 2) == 82 && cw_b(buf, 3) == 49
-        && cw_b(buf, n - 4) == 80 && cw_b(buf, n - 3) == 65 && cw_b(buf, n - 2) == 82 && cw_b(buf, n - 1) == 49;
-    if !is_arr && !is_par {
-        #colwInvalidMagic
-    } else {
-        local mlen = if is_arr { 6 } else { 4 };
-        local end_pos = if is_par { n - 4 } else { n };
-        local enc = cw_b(buf, mlen);
-        local rows = cw_read_le_u(buf, mlen + 1, 4);
-        local vbytes = (rows + 7) div 8;
-        local body_off = mlen + 5 + vbytes;
-        if enc < 0 || enc > 2 {
-            #colwBadEncoding
-        } else if rows > max_rows {
-            #colwLimitExceeded
-        } else if body_off > end_pos {
-            #colwTruncated
-        } else {
-            local nn_lp = loop i {
-                initial cnt = 0;
-                while i < rows;
-                local bv = cw_b(buf, mlen + 5 + (i div 8));
-                cnt' = cnt + bitAnd(shr(bv, i mod 8), 1);
-            };
-            local mk = if is_arr { 1 } else { 2 };
-            if enc == 0 {
-                if end_pos - body_off != rows * 4 { #colwTruncated }
-                else {
-                    local d = loop i {
-                        initial vs: [int] = []; initial h = 2166136261;
-                        while i < rows;
-                        local v = cw_read_i32_le(buf, body_off + i * 4);
-                        vs' = vs.push(v); h' = cw_mix(h, v);
-                    };
-                    { magic_kind: mk, encoding: 0, row_count: rows, non_null_count: nn_lp.cnt, values: d.vs, checksum: d.h }
-                }
-            } else if enc == 1 {
-                if body_off + 4 > end_pos { #colwTruncated }
-                else {
-                    local dlen = cw_read_le_u(buf, body_off, 4);
-                    if dlen > max_rows { #colwLimitExceeded }
-                    else if dlen * 4 > end_pos - (body_off + 4) || (end_pos - (body_off + 4 + dlen * 4)) != rows * 2 { #colwTruncated }
-                    else {
-                        local idx_off = body_off + 4 + dlen * 4;
-                        local dict_lp = loop j { initial d: [int] = []; while j < dlen; d' = d.push(cw_read_i32_le(buf, body_off + 4 + j * 4)); };
-                        local res = loop i {
-                            initial vs: [int] = []; initial h = 2166136261; initial oob = false;
-                            while i < rows && !oob;
-                            local idx = cw_read_le_u(buf, idx_off + i * 2, 2);
-                            local v = cw_get(dict_lp.d, idx, 0);
-                            oob' = idx >= dlen;
-                            vs' = if idx < dlen { vs.push(v) } else { vs };
-                            h' = if idx < dlen { cw_mix(h, v) } else { h };
-                        };
-                        if res.oob { #colwDictOutOfBounds }
-                        else { { magic_kind: mk, encoding: 1, row_count: rows, non_null_count: nn_lp.cnt, values: res.vs, checksum: res.h } }
-                    }
-                }
-            } else {
-                if body_off + 4 > end_pos { #colwTruncated }
-                else {
-                    local runs = cw_read_le_u(buf, body_off, 4);
-                    if runs > max_rows { #colwLimitExceeded }
-                    else if body_off + 4 + runs * 8 != end_pos { #colwTruncated }
-                    else {
-                        local res = loop r {
-                            initial vs: [int] = []; initial h = 2166136261; initial lim = false;
-                            while r < runs && !lim;
-                            local rlen = cw_read_le_u(buf, body_off + 4 + r * 8, 4);
-                            local rval = cw_read_i32_le(buf, body_off + 8 + r * 8);
-                            local bad_r = rlen <= 0 || rlen > rows - vs.len();
-                            local ex: RleDecStep = if bad_r {
-                                { vs: vs, h: h, lim: true }
-                            } else {
-                                local elp = loop k {
-                                    initial acc = vs; initial ih = h;
-                                    while k < rlen;
-                                    acc' = acc.push(rval); ih' = cw_mix(ih, rval);
-                                };
-                                { vs: elp.acc, h: elp.ih, lim: false }
-                            };
-                            vs' = ex.vs; h' = ex.h; lim' = ex.lim;
-                        };
-                        if res.lim || res.vs.len() != rows { #colwLimitExceeded }
-                        else { { magic_kind: mk, encoding: 2, row_count: rows, non_null_count: nn_lp.cnt, values: res.vs, checksum: res.h } }
-                    }
-                }
-            }
-        }
+/// Decodes Dictionary (`1`) or RLE (`2`) batch payload starting at [body_off].
+local cw_decode_dict_or_rle(
+  buf: [int],
+  enc: int,
+  mk: int,
+  rows: int,
+  nn: int,
+  body_off: int,
+  end_pos: int,
+  max_rows: int,
+) -> ColBatchDecoded | #colwTruncated | #colwDictOutOfBounds | #colwLimitExceeded {
+  if body_off + 4 > end_pos { #colwTruncated } else if enc == 1 {
+    dlen = cw_read_le_u(buf, body_off, 4);
+    if dlen > max_rows { #colwLimitExceeded } else if dlen * 4 > end_pos - (body_off + 4)
+      || end_pos - (body_off + 4 + dlen * 4) != rows * 2 { #colwTruncated } else {
+      idx_off = body_off + 4 + dlen * 4;
+      dict = for j in 0..<dlen { cw_read_i32_le(buf, body_off + 4 + j * 4) };
+      res = loop i {
+        initial .vs: [int] = [];
+        initial .h = 2166136261;
+        initial .oob = false;
+        while i < rows && !oob;
+        idx = cw_read_le_u(buf, idx_off + i * 2, 2);
+        v = cw_get(dict, idx, 0);
+        oob' = idx >= dlen;
+        vs' = if idx < dlen then vs.push(v) else vs;
+        h' = if idx < dlen then cw_mix(h, v) else h;
+      };
+      if res.oob { #colwDictOutOfBounds } else {
+        { magic_kind: mk, encoding: 1, row_count: rows, non_null_count: nn, values: res.vs, checksum: res.h }
+      }
     }
+  } else {
+    runs = cw_read_le_u(buf, body_off, 4);
+    if runs > max_rows { #colwLimitExceeded } else if body_off + 4 + runs * 8 != end_pos {
+      #colwTruncated
+    } else {
+      res = loop r {
+        initial .s: RleDecStep = { vs: [], h: 2166136261, lim: false };
+        while r < runs && !s.lim;
+        rlen = cw_read_le_u(buf, body_off + 4 + r * 8, 4);
+        rval = cw_read_i32_le(buf, body_off + 8 + r * 8);
+        s' = if rlen <= 0 || rlen > rows - s.vs.len() { s with { lim = true } } else {
+          elp = loop k {
+            initial .acc = s.vs;
+            initial .ih = s.h;
+            while k < rlen;
+            acc' = acc.push(rval);
+            ih' = cw_mix(ih, rval);
+          };
+          { vs: elp.acc, h: elp.ih, lim: false }
+        };
+      }.s;
+      if res.lim || res.vs.len() != rows { #colwLimitExceeded } else {
+        { magic_kind: mk, encoding: 2, row_count: rows, non_null_count: nn, values: res.vs, checksum: res.h }
+      }
+    }
+  }
+}
+
+/// Decodes an Arrow/Parquet batch, enforcing [max_rows], bitmap size, dict bounds, and exact RLE row sum.
+colw_decode_batch(buf: [int], max_rows: int) -> ColBatchDecoded
+  | #colwInvalidMagic
+  | #colwTruncated
+  | #colwBadEncoding
+  | #colwDictOutOfBounds
+  | #colwLimitExceeded {
+  n = buf.len();
+  is_arr = n >= 11 && cw_find_subseq(buf, 0, 6, [65, 82, 82, 79, 87, 49]) == 0;
+  is_par = n >= 13
+    && cw_find_subseq(buf, 0, 4, [80, 65, 82, 49]) == 0
+    && cw_find_subseq(buf, n - 4, n, [80, 65, 82, 49]) == n - 4;
+  if !is_arr && !is_par { #colwInvalidMagic } else {
+    mlen = if is_arr then 6 else 4;
+    end_pos = if is_par then n - 4 else n;
+    enc = cw_b(buf, mlen);
+    rows = cw_read_le_u(buf, mlen + 1, 4);
+    body_off = mlen + 5 + (rows + 7) div 8;
+    if !(enc is int[0..=2]) { #colwBadEncoding } else if rows > max_rows {
+      #colwLimitExceeded
+    } else if body_off > end_pos { #colwTruncated } else {
+      nn = loop i {
+        initial .cnt = 0;
+        while i < rows;
+        cnt' = cnt + bitAnd(shr(cw_b(buf, mlen + 5 + i div 8), i mod 8), 1);
+      }.cnt;
+      mk = if is_arr then 1 else 2;
+      if enc == 0 {
+        if end_pos - body_off != rows * 4 { #colwTruncated } else {
+          d = loop i {
+            initial .vs: [int] = [];
+            initial .h = 2166136261;
+            while i < rows;
+            v = cw_read_i32_le(buf, body_off + i * 4);
+            vs' = vs.push(v);
+            h' = cw_mix(h, v);
+          };
+          { magic_kind: mk, encoding: 0, row_count: rows, non_null_count: nn, values: d.vs, checksum: d.h }
+        }
+      } else { cw_decode_dict_or_rle(buf, enc, mk, rows, nn, body_off, end_pos, max_rows) }
+    }
+  }
 }
 
 // --- 3. Linear O(N) Benchmark & Standalone 4-Way Parity Self-Check ---
 
+/// Linear O(N) NumPy + Parquet dictionary batch round-trip benchmark over [n] rows.
 colw_bench_batch_linear(n: int) -> int {
-    local v_lp = loop i { initial v: [int] = []; while i < n; v' = v.push((i mod 8) * 10 - 20); };
-    local m_lp = loop i { initial v: [int] = []; while i < n; v' = v.push(1); };
-    local npy = colw_encode_npy(1, n, 0, false, v_lp.v, false) else #npyInvalidHeader -> cw_empty();
-    local ninfo = colw_decode_npy(npy, n + 16)
-        else (#npyInvalidMagic | #npyInvalidHeader | #npyTruncated | #npyShapeOverflow) -> cw_empty_npy();
-    local par = colw_encode_batch(true, 1, v_lp.v, m_lp.v) else #colwBadEncoding -> cw_empty();
-    local bdec = colw_decode_batch(par, n + 16)
-        else (#colwInvalidMagic | #colwTruncated | #colwBadEncoding | #colwDictOutOfBounds | #colwLimitExceeded) -> cw_empty_batch();
-    ninfo.total_elems + bdec.row_count
+  vs = for i in 0..<n { i mod 8 * 10 - 20 };
+  npy = colw_encode_npy(1, n, 0, false, vs, false) else #npyInvalidHeader -> [];
+  ni = colw_decode_npy(npy, n + 16)
+    else (#npyInvalidMagic | #npyInvalidHeader | #npyTruncated | #npyShapeOverflow) -> NpyInfo();
+  par = colw_encode_batch(true, 1, vs, for _i in 0..<n { 1 }) else #colwBadEncoding -> [];
+  bd = colw_decode_batch(par, n + 16)
+    else (#colwInvalidMagic
+    | #colwTruncated
+    | #colwBadEncoding
+    | #colwDictOutOfBounds
+    | #colwLimitExceeded) -> ColBatchDecoded();
+  ni.total_elems + bd.row_count
 }
 
+/// Runs `.npy` v2 and Plain/Dict/RLE columnar wire self-checks.
 colw_self_check() -> int {
-    local vals = [10, 10, 20, 20, 20, -5];
-    local valids = [1, 1, 1, 0, 1, 1];
-    local npy = colw_encode_npy(1, 2, 3, true, vals, true) else #npyInvalidHeader -> cw_empty();
-    local info = colw_decode_npy(npy, 64)
-        else (#npyInvalidMagic | #npyInvalidHeader | #npyTruncated | #npyShapeOverflow) -> cw_empty_npy();
-    local ok_npy = info.version_major == 2 && info.total_elems == 6 && info.payload_len == 24;
-    local ok_lp = loop enc {
-        initial ok = 1;
-        while enc < 3;
-        local b = colw_encode_batch(enc == 2, enc, vals, valids) else #colwBadEncoding -> cw_empty();
-        local d = colw_decode_batch(b, 64)
-            else (#colwInvalidMagic | #colwTruncated | #colwBadEncoding | #colwDictOutOfBounds | #colwLimitExceeded) -> cw_empty_batch();
-        local dec_ok = d.row_count == 6 && d.non_null_count == 5 && cw_get(d.values, 5, 0) == -5;
-        ok' = if ok == 1 && dec_ok { 1 } else { 0 };
-    };
-    if ok_npy && ok_lp.ok == 1 { 42 } else { 0 }
+  vals = [10, 10, 20, 20, 20, -5];
+  valids = [1, 1, 1, 0, 1, 1];
+  npy = colw_encode_npy(1, 2, 3, true, vals, true) else #npyInvalidHeader -> [];
+  info = colw_decode_npy(npy, 64)
+    else (#npyInvalidMagic | #npyInvalidHeader | #npyTruncated | #npyShapeOverflow) -> NpyInfo();
+  ok = loop enc {
+    initial .ok = if info.version_major == 2 && info.total_elems == 6 && info.payload_len == 24 then 1 else 0;
+    while enc < 3;
+    b = colw_encode_batch(enc == 2, enc, vals, valids) else #colwBadEncoding -> [];
+    d = colw_decode_batch(b, 64)
+      else (#colwInvalidMagic
+      | #colwTruncated
+      | #colwBadEncoding
+      | #colwDictOutOfBounds
+      | #colwLimitExceeded) -> ColBatchDecoded();
+    ok' = if ok == 1
+      && d.row_count == 6
+      && d.non_null_count == 5
+      && cw_get(d.values, 5, 0) == -5 then 1 else 0;
+  }.ok;
+  if ok == 1 then 42 else 0
 }
 
+/// Runs the standalone module self-check via [colw_self_check].
 main() -> int = colw_self_check();

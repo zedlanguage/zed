@@ -28,7 +28,8 @@ use zed_codegen::{AtomTable, JitConfig, JitModule, OptLevel};
 use zed_intern::{Interner, SymId};
 use zed_rt::{DEFAULT_STACK_LIMIT, OwnedWord, RtContext, Word};
 use zed_span::FileId;
-use zed_stage::{StageLimits, compile_unit_interleaved};
+use zed_stage::{StageLimits, compile_unit_interleaved_with_mode};
+use zed_syntax::SyntaxMode;
 
 #[global_allocator]
 static ALLOC: CountingAllocator = CountingAllocator;
@@ -50,12 +51,22 @@ fn compile_lib_entry(rel_path: &str, fn_name: &str) -> Result<PrecompiledEntry, 
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../zed/lib")
         .join(rel_path);
-    let workspace =
-        zed_driver::load_workspace_from_file(&path, &zed_driver::PackageConfig::default())?;
+    let pkg = zed_driver::PackageConfig {
+        syntax_mode: SyntaxMode::DotAssign,
+        ..zed_driver::PackageConfig::default()
+    };
+    let workspace = zed_driver::load_workspace_from_file(&path, &pkg)?;
     assert!(!workspace.has_errors(), "{:?}", workspace.diagnostics);
     let src = zed_driver::link_workspace_to_source(&workspace);
     let mut interner = Interner::new();
-    let staged = compile_unit_interleaved(FileId(0), &src, &mut interner, StageLimits::default())?;
+    let staged = compile_unit_interleaved_with_mode(
+        FileId(0),
+        &src,
+        zed_check::intrinsics::IntrinsicCheckConfig::default(),
+        &mut interner,
+        StageLimits::default(),
+        SyntaxMode::DotAssign,
+    )?;
     assert!(staged.parsed.errors.is_empty(), "{rel_path} parse errors");
     assert!(
         staged.resolved.errors.is_empty(),

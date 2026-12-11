@@ -9,8 +9,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use zed_codegen::COMPILER_SYMBOL_DENYLIST;
 use zed_driver::{
     BuildConfig, OracleConfig, PackageConfig, build_workspace_aot, inspect_elf64,
-    link_workspace_to_source, load_workspace_from_file, verify_differential,
+    link_workspace_to_source, load_workspace_from_file, verify_differential_with_mode,
 };
+use zed_syntax::SyntaxMode;
 
 type Res<T> = Result<T, Box<dyn Error>>;
 
@@ -58,10 +59,15 @@ fn parity(tag: &str, program: &str) -> Res<()> {
     let dir = Fixture::new()?;
     let entry = dir.0.join("entry.zed");
     fs::write(&entry, format!("{program}\n{FIXTURE_BYTES}"))?;
-    let workspace = load_workspace_from_file(&entry, &PackageConfig::default())?;
+    let pkg = PackageConfig {
+        syntax_mode: SyntaxMode::DotAssign,
+        ..PackageConfig::default()
+    };
+    let workspace = load_workspace_from_file(&entry, &pkg)?;
     assert!(!workspace.has_errors(), "{:?}", workspace.diagnostics);
     let src = link_workspace_to_source(&workspace);
-    let rep = verify_differential(tag, &src, &OracleConfig::default())?;
+    let rep =
+        verify_differential_with_mode(tag, &src, &OracleConfig::default(), SyntaxMode::DotAssign)?;
     assert_eq!(
         [
             &rep.kernel_canonical,
@@ -74,7 +80,7 @@ fn parity(tag: &str, program: &str) -> Res<()> {
 
     assert!(rep.aot_size_bytes < 1_000_000);
     let exe = dir.0.join("audit");
-    let audited = build_workspace_aot(&entry, PackageConfig::default(), &BuildConfig::new(&exe))?;
+    let audited = build_workspace_aot(&entry, pkg, &BuildConfig::new(&exe))?;
     assert!(audited.binary.stripped);
     assert!(audited.binary.size_bytes < 1_000_000);
     let bytes = fs::read(exe)?;
@@ -106,7 +112,7 @@ fn parity(tag: &str, program: &str) -> Res<()> {
 const FIXTURE_BYTES: &str = r#"
 // Store fixture octets as packed constants in the standalone executable.
 fixture_bytes(word: int, width: int) -> [int] = for i in 0..<width {
-    local shift = 8 * (width - i - 1);
+    shift = 8 * (width - i - 1);
     bitAnd(shr(word,if shift < 0 { 0 } else { shift }),255)
 };
 "#;
@@ -145,18 +151,18 @@ import net.tls13.{TlsNetCap, tls_session_init, tls_seal, tls_open, tls_sha256};
 empty() -> [int] = [];
 // Deterministic RFC 8017 signer for the public test key and salt.
 sign_fixture(input: [int]) -> [int] {
-    local salt = for i in 0..<32 { i };
-    local h = pss_hash(input,salt);
-    local db = shl(1,256) + rsa_integer(salt,0,32);
-    local masked = pss_low_bits(bitXor(db,pss_mask(223,h)),223);
-    local em = shl(masked,264) + shl(rsa_integer(h,0,32),8) + 188;
-    local sig = pow_mod(em,test_d(),test_n()) else (#divByZero | #negativeExponent) -> 0;
+    salt = for i in 0..<32 { i };
+    h = pss_hash(input,salt);
+    db = shl(1,256) + rsa_integer(salt,0,32);
+    masked = pss_low_bits(bitXor(db,pss_mask(223,h)),223);
+    em = shl(masked,264) + shl(rsa_integer(h,0,32),8) + 188;
+    sig = pow_mod(em,test_d(),test_n()) else (#divByZero | #negativeExponent) -> 0;
     rsa_bytes(sig,256)
 }
 cap() -> TlsNetCap = { can_send: true, can_recv: true, peer_bound: true };
 flip(b: [int], offset: int) -> [int] = b.set(offset,bitXor(b[offset] else #outOfBounds -> 0,1)) else #outOfBounds -> empty();
 send(t: TlsTraffic, pt: [int]) -> [int] {
-    local enc = tls_seal(t.state,cap(),t.write_key,t.write_iv,[23],pt)
+    enc = tls_seal(t.state,cap(),t.write_key,t.write_iv,[23],pt)
         else (#capabilityDenied | #tlsSeqOverflow | #tlsRecordOverflow) -> ({ session: t.state, record: [] });
     enc.record
 }
@@ -167,31 +173,31 @@ receive(t: TlsTraffic, enc: [int]) -> [int] {
     }
 }
 exchange(c: TlsTraffic, s: TlsTraffic) -> bool {
-    local cw = send(c,[112,105,110,103]); local sw = send(s,[112,111,110,103]);
+    cw = send(c,[112,105,110,103]); sw = send(s,[112,111,110,103]);
     cw == client_record() && sw == server_record() && receive(s,cw) == [112,105,110,103] && receive(c,sw) == [112,111,110,103]
         && receive(s,flip(cw,5)).len() == 0 && receive(s,flip(cw,cw.len() - 1)).len() == 0 && receive(s,flip(cw,2)).len() == 0
 }
 peer_scalar(role: int) -> [int] = for i in 0..<32 { 32 * role + i };
 main() -> int {
-    local hellos = for role in 0..<2 {
-        local key = peer_scalar(role);
+    hellos = for role in 0..<2 {
+        key = peer_scalar(role);
         tls_hello_record(role == 1,key,[],key) else #tlsIllegalParameter -> empty()
     };
-    local peers = for role in 0..<2 {
-        local key = peer_scalar(role);
+    peers = for role in 0..<2 {
+        key = peer_scalar(role);
         tls_negotiate(hellos[0] else #outOfBounds -> empty(),hellos[1] else #outOfBounds -> empty(),key,role == 1)
             else #tlsIllegalParameter -> tls_session_init()
     };
-    local c = peers[0] else #outOfBounds -> tls_session_init();
-    local s = peers[1] else #outOfBounds -> tls_session_init();
-    local cap = cap();
-    local signing = tls_server_signing_input(s,der()) else #tlsHandshakeFailure -> empty();
-    local sig = sign_fixture(signing);
-    local sf: TlsServerFlight = tls_server_flight(cap,s,der(),sig) else #tlsHandshakeFailure -> ({ pending: s, record: [] });
-    local invalid = sf.record.slice(0,sf.record.len() - 18).concat(bad_last());
-    local wrong_pin = match tls_client_finish(cap,c,sf.record,flip(pin(),0),20300101000000) { #tlsHandshakeFailure -> true, _ -> false };
-    local bad_finished = match tls_client_finish(cap,c,invalid,pin(),20300101000000) { #tlsHandshakeFailure -> true, _ -> false };
-    local good = match tls_client_finish(cap,c,sf.record,pin(),20300101000000) { #tlsHandshakeFailure -> false,
+    c = peers[0] else #outOfBounds -> tls_session_init();
+    s = peers[1] else #outOfBounds -> tls_session_init();
+    cap = cap();
+    signing = tls_server_signing_input(s,der()) else #tlsHandshakeFailure -> empty();
+    sig = sign_fixture(signing);
+    sf: TlsServerFlight = tls_server_flight(cap,s,der(),sig) else #tlsHandshakeFailure -> ({ pending: s, record: [] });
+    invalid = sf.record.slice(0,sf.record.len() - 18).concat(bad_last());
+    wrong_pin = match tls_client_finish(cap,c,sf.record,flip(pin(),0),20300101000000) { #tlsHandshakeFailure -> true, _ -> false };
+    bad_finished = match tls_client_finish(cap,c,invalid,pin(),20300101000000) { #tlsHandshakeFailure -> true, _ -> false };
+    good = match tls_client_finish(cap,c,sf.record,pin(),20300101000000) { #tlsHandshakeFailure -> false,
         cf -> match tls_server_finish(cap,sf.pending,cf.record) { #tlsHandshakeFailure -> false, st -> exchange(cf.traffic,st) } };
     if sig == signature() && c.phase == 3 && s.phase == 3 && wrong_pin && bad_finished && good && tls_sha256(sf.record) == server_flight_hash() { 1 } else { 0 }
 }
@@ -220,14 +226,14 @@ fn der_certificate_and_signature() -> Res<()> {
     src.push_str(r#"
 empty() -> [int] = [];
 der_ok() -> bool {
-    local cert = der();
-    local leaf_ok = match tls_parse_certificate(cert) { #tlsBadCertificate -> false,
+    cert = der();
+    leaf_ok = match tls_parse_certificate(cert) { #tlsBadCertificate -> false,
         leaf -> leaf.cn == [115,101,114,118,101,114,46,101,120,97,109,112,108,101] && leaf.before == 20200101000000
             && leaf.after == 20510101000000 && leaf.dns == [[115,101,114,118,101,114,46,101,120,97,109,112,108,101],[97,108,116,46,101,120,97,109,112,108,101]] && tls_verify_server_signature(leaf.public_key,transcript(),signature())
             && !tls_verify_server_signature(leaf.public_key,transcript().push(0),signature())
             && leaf.algorithm == [42,134,72,134,247,13,1,1,1] };
-    local indef = cert.set(1,128) else #outOfBounds -> empty();
-    local trunc = for i in 0..<(cert.len() - 1) { cert[i] else #outOfBounds -> 0 };
+    indef = cert.set(1,128) else #outOfBounds -> empty();
+    trunc = for i in 0..<(cert.len() - 1) { cert[i] else #outOfBounds -> 0 };
     leaf_ok && (match tls_parse_certificate(indef) { #tlsBadCertificate -> true, _ -> false })
         && (match tls_parse_certificate(trunc) { #tlsBadCertificate -> true, _ -> false })
         && (match tls_parse_certificate(cert.push(0)) { #tlsBadCertificate -> true, _ -> false })
@@ -301,12 +307,12 @@ import crypto.aead.{aead_chacha20_poly1305_seal,aead_chacha20_poly1305_open,aead
 import crypto.x25519.{x25519,x25519_public_key};
 empty() -> [int] = [];
 main() -> int {
-    local k = for i in 0..<32 { 128 + i }; local nonce = NONCE; local aad = ADATA; local pt = TEXT;
-    local sealed = aead_chacha20_poly1305_seal(k,nonce,aad,pt) else (#invalidKey | #counterOverflow) -> aead_empty_sealed();
-    local opened = aead_chacha20_poly1305_open(k,nonce,aad,sealed.ciphertext,sealed.tag) else (#authFailed | #counterOverflow) -> empty();
-    local ap = x25519_public_key(APRIV) else #invalidKey -> empty();
-    local bp = x25519_public_key(BPRIV) else #invalidKey -> empty();
-    local ab = x25519(APRIV,bp) else #invalidKey -> empty(); local ba = x25519(BPRIV,ap) else #invalidKey -> empty();
+    k = for i in 0..<32 { 128 + i }; nonce = NONCE; aad = ADATA; pt = TEXT;
+    sealed = aead_chacha20_poly1305_seal(k,nonce,aad,pt) else (#invalidKey | #counterOverflow) -> aead_empty_sealed();
+    opened = aead_chacha20_poly1305_open(k,nonce,aad,sealed.ciphertext,sealed.tag) else (#authFailed | #counterOverflow) -> empty();
+    ap = x25519_public_key(APRIV) else #invalidKey -> empty();
+    bp = x25519_public_key(BPRIV) else #invalidKey -> empty();
+    ab = x25519(APRIV,bp) else #invalidKey -> empty(); ba = x25519(BPRIV,ap) else #invalidKey -> empty();
     if opened == pt && sealed.ciphertext == CIPHER && sealed.tag == TAG && ap == APUB && bp == BPUB && ab == SHARED && ba == SHARED { 1 } else { 0 }
 }
 "#;
@@ -374,7 +380,7 @@ fn published_rfc8448_schedule() -> Res<()> {
     ];
     for (i, (salt, ikm, secret)) in extracts.iter().enumerate() {
         src.push_str(&format!(
-            "local extract{i} = tls_hkdf_extract({},{}) == {};\n",
+            "extract{i} = tls_hkdf_extract({},{}) == {};\n",
             octets(salt)?,
             octets(ikm)?,
             octets(secret)?
@@ -382,7 +388,7 @@ fn published_rfc8448_schedule() -> Res<()> {
     }
     for (index, (secret, label, context, output)) in SCHEDULE.iter().enumerate() {
         src.push_str(&format!(
-            "local v{index} = tls_expand_label({},{:?},{},{}) == {};\n",
+            "v{index} = tls_expand_label({},{:?},{},{}) == {};\n",
             octets(secret)?,
             label.as_bytes(),
             octets(context)?,
@@ -433,9 +439,9 @@ fn published_rfc8448_finished_transcripts() -> Res<()> {
 import net.tls13.{{tls_verify_finished,tls_append_bytes}};
 check(k: [int], t: [int], mac: [int]) -> bool = tls_verify_finished(k,t,mac) else #tlsBadRecordMac -> false;
 main() -> int {{
-    local tr = {transcript}; local server_mac = {sf}; local client_mac = {cf};
-    local next = tls_append_bytes(tls_append_bytes(tr,[20,0,0,32]),server_mac);
-    local wrong = server_mac.set(0,bitXor(server_mac[0] else #outOfBounds -> 0,1)) else #outOfBounds -> server_mac;
+    tr = {transcript}; server_mac = {sf}; client_mac = {cf};
+    next = tls_append_bytes(tls_append_bytes(tr,[20,0,0,32]),server_mac);
+    wrong = server_mac.set(0,bitXor(server_mac[0] else #outOfBounds -> 0,1)) else #outOfBounds -> server_mac;
     if check({server},tr,server_mac) && check({client},next,client_mac)
         && !check({server},tr,wrong) && !check({client},tr,client_mac) {{ 1 }} else {{ 0 }}
 }}
@@ -559,24 +565,24 @@ open_content(st: TlsSession,cap: TlsNetCap,k: [int],iv: [int],wire: [int]) -> in
     }
 }
 main() -> int {
-    local s = tls_session_init(); local cap: TlsNetCap = { can_send: true, can_recv: true, peer_bound: true };
-    local k = for _i in 0..<32 { 0 }; local iv = for _i in 0..<12 { 0 };
-    local penultimate = 18446744073709551614;
-    local n = tls_record_nonce(iv,penultimate) else #tlsSeqOverflow -> tls_empty_bytes();
-    local last = s with { send_seq = penultimate, recv_seq = penultimate };
-    local enc: TlsSealed = tls_seal_padded(last,cap,k,iv,23,[0,7,0],8)
+    s = tls_session_init(); cap: TlsNetCap = { can_send: true, can_recv: true, peer_bound: true };
+    k = for _i in 0..<32 { 0 }; iv = for _i in 0..<12 { 0 };
+    penultimate = 18446744073709551614;
+    n = tls_record_nonce(iv,penultimate) else #tlsSeqOverflow -> tls_empty_bytes();
+    last = s with { send_seq = penultimate, recv_seq = penultimate };
+    enc: TlsSealed = tls_seal_padded(last,cap,k,iv,23,[0,7,0],8)
         else (#capabilityDenied | #tlsSeqOverflow | #tlsRecordOverflow) -> ({ session: s, record: [] });
-    local overflow = match tls_seal_padded(enc.session,cap,k,iv,23,[],0) { #tlsSeqOverflow -> true, _ -> false };
-    local padded = open_content(last,cap,k,iv,enc.record);
-    local exhausted = open_content(last with { recv_seq = penultimate + 1 },cap,k,iv,enc.record);
-    local hdr = [23,3,3,0,21];
-    local z = aead_chacha20_poly1305_seal(k,iv,hdr,[0,0,0,0,0]) else (#invalidKey | #counterOverflow) -> aead_empty_sealed();
-    local no_type = tls_append_bytes(tls_append_bytes(hdr,z.ciphertext),z.tag);
-    local bad_aad = aead_chacha20_poly1305_seal(k,iv,[23,3,2,0,21],[0,7,23,0,0]) else (#invalidKey | #counterOverflow) -> aead_empty_sealed();
-    local wrong = tls_append_bytes(tls_append_bytes(hdr,bad_aad.ciphertext),bad_aad.tag);
-    local hello = tls_write_hello(true,k,[],k) else #tlsIllegalParameter -> tls_empty_bytes();
-    local broken = hello.set(hello.len() - 33,31) else #outOfBounds -> tls_empty_bytes();
-    local rejected = match tls_read_hello(broken,true) { #tlsIllegalParameter -> true, _ -> false };
+    overflow = match tls_seal_padded(enc.session,cap,k,iv,23,[],0) { #tlsSeqOverflow -> true, _ -> false };
+    padded = open_content(last,cap,k,iv,enc.record);
+    exhausted = open_content(last with { recv_seq = penultimate + 1 },cap,k,iv,enc.record);
+    hdr = [23,3,3,0,21];
+    z = aead_chacha20_poly1305_seal(k,iv,hdr,[0,0,0,0,0]) else (#invalidKey | #counterOverflow) -> aead_empty_sealed();
+    no_type = tls_append_bytes(tls_append_bytes(hdr,z.ciphertext),z.tag);
+    bad_aad = aead_chacha20_poly1305_seal(k,iv,[23,3,2,0,21],[0,7,23,0,0]) else (#invalidKey | #counterOverflow) -> aead_empty_sealed();
+    wrong = tls_append_bytes(tls_append_bytes(hdr,bad_aad.ciphertext),bad_aad.tag);
+    hello = tls_write_hello(true,k,[],k) else #tlsIllegalParameter -> tls_empty_bytes();
+    broken = hello.set(hello.len() - 33,31) else #outOfBounds -> tls_empty_bytes();
+    rejected = match tls_read_hello(broken,true) { #tlsIllegalParameter -> true, _ -> false };
     if n == [0,0,0,0,255,255,255,255,255,255,255,254] && overflow && exhausted == -3 && padded == 3 && rejected
         && open_content(s,cap,k,iv,no_type) == -1 && open_content(s,cap,k,iv,wrong) == -1 { 1 } else { 0 }
 }

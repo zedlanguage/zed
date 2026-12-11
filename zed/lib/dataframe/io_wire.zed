@@ -1,0 +1,201 @@
+//! Columnar wire codec (`ZDF1`) and tagged-table importer for `dataframe.io_tensor` (`PortCaps = []`).
+
+import dataframe.io_delim.{IotTable, iot_int_to_f64};
+
+struct IotWireTable { status: int, n_rows: int, n_cols: int, dtypes: Vec(int), iv: Vec(int), valid: Vec(int) }
+
+local iot_gi(v: Vec(int), i: int, d: int) -> int = v[i] else #outOfBounds -> d;
+
+local iot_gf(v: Vec(f64), i: int, d: f64) -> f64 = v[i] else #outOfBounds -> d;
+
+local iot_err_tbl(st: int) -> IotTable = IotTable(status: st, n_rows: 0, n_cols: 0, fv: [], valid: []);
+
+local iot_push_u32(buf: Vec(int), v: int) -> Vec(int) {
+  q1 = v div 256;
+  q2 = q1 div 256;
+  buf.push(v mod 256).push(q1 mod 256).push(q2 mod 256).push(q2 div 256 mod 256)
+}
+
+local iot_read_u32(buf: Vec(int), off: int) -> int = iot_gi(buf, off, 0)
+  + iot_gi(buf, off + 1, 0) * 256
+  + iot_gi(buf, off + 2, 0) * 65536
+  + iot_gi(buf, off + 3, 0) * 16777216;
+
+local iot_push_i64(buf: Vec(int), v: int) -> Vec(int) {
+  neg = v < 0;
+  lp = loop k {
+    initial .o = buf;
+    initial .cur = if neg { 0 - (v + 1) } else { v };
+    while k < 7;
+    o' = o.push(cur mod 256);
+    cur' = cur div 256;
+  };
+  lp.o.push(lp.cur mod 128 + if neg { 128 } else { 0 })
+}
+
+local iot_read_i64(buf: Vec(int), off: int) -> int {
+  b7 = iot_gi(buf, off + 7, 0);
+  neg = b7 >= 128;
+  mag = loop s {
+    initial .a = if neg { b7 - 128 } else { b7 };
+    while s < 7;
+    a' = a * 256 + iot_gi(buf, off + (6 - s), 0);
+  }.a;
+  if neg { 0 - mag - 1 } else { mag }
+}
+
+
+local iot_checksum(bytes: Vec(int), count: int) -> int = loop i {
+  initial .h = 2166136261;
+  while i < count;
+  h' = bitAnd(bitXor(h, iot_gi(bytes, i, 0)) * 16777619, 4294967295);
+}.h;
+
+iot_to_columnar_wire_impl(n_rows: int, n_cols: int, dtypes: Vec(int), iv: Vec(int), valid: Vec(int)) -> Vec(int) {
+  total = n_rows * n_cols;
+  dt_ok = loop c {
+    initial .g = 1;
+    while c < dtypes.len;
+    d = iot_gi(dtypes, c, -1);
+    g' = if g == 0 || d < 0 || d > 5 { 0 } else { 1 };
+  }.g;
+  if n_rows < 0
+    || n_cols <= 0
+    || dt_ok == 0
+    || dtypes.len != n_cols
+    || iv.len != total
+    || valid.len != total { [] } else {
+    h = iot_push_u32(iot_push_u32([90, 68, 70, 49, 1], n_rows), n_cols);
+    b1 = loop c {
+      initial .o = h;
+      while c < n_cols;
+      o' = o.push(iot_gi(dtypes, c, 0));
+    }.o;
+    b2 = loop i {
+      initial .o = b1;
+      while i < total;
+      o' = o.push(if iot_gi(valid, i, 0) != 0 { 1 } else { 0 });
+    }.o;
+    b3 = loop i {
+      initial .o = b2;
+      while i < total;
+      o' = iot_push_i64(o, iot_gi(iv, i, 0));
+    }.o;
+    iot_push_u32(b3, iot_checksum(b3, b3.len))
+  }
+}
+
+/// Decodes a `ZDF1\x01` columnar wire buffer, verifying magic, byte layout, FNV-1a checksum, and dtypes.
+iot_read_columnar_wire_impl(wire: Vec(int)) -> IotWireTable {
+  wlen = wire.len;
+  bytes_ok = loop i {
+    initial .g = 1;
+    while i < wlen && g != 0;
+    b = iot_gi(wire, i, -1);
+    g' = if b < 0 || b > 255 { 0 } else { 1 };
+  }.g;
+  if bytes_ok == 0
+    || wlen < 17
+    || iot_gi(wire, 0, 0) != 90
+    || iot_gi(wire, 1, 0) != 68
+    || iot_gi(wire, 2, 0) != 70
+    || iot_gi(wire, 3, 0) != 49
+    || iot_gi(wire, 4, 0) != 1 {
+    IotWireTable(status: -1, n_rows: 0, n_cols: 0, dtypes: [], iv: [], valid: [])
+  } else {
+    nr = iot_read_u32(wire, 5);
+    nc = iot_read_u32(wire, 9);
+    if nc <= 0 || nc > wlen - 17 {
+      IotWireTable(status: -1, n_rows: 0, n_cols: 0, dtypes: [], iv: [], valid: [])
+    } else {
+      rem = wlen - 17 - nc;
+      cells = rem div 9;
+      blen = wlen - 4;
+      if rem mod 9 != 0
+        || cells mod nc != 0
+        || nr != cells div nc
+        || iot_checksum(wire, blen) != iot_read_u32(wire, blen) {
+        IotWireTable(status: -1, n_rows: 0, n_cols: 0, dtypes: [], iv: [], valid: [])
+      } else {
+        dts = loop c {
+          initial .o: Vec(int) = [];
+          initial .ok = 1;
+          while c < nc;
+          d = iot_gi(wire, 13 + c, -1);
+          ok' = if ok == 0 || d < 0 || d > 5 { 0 } else { 1 };
+          o' = o.push(d);
+        };
+        val = loop i {
+          initial .o: Vec(int) = [];
+          initial .ok = 1;
+          while i < cells;
+          v = iot_gi(wire, 13 + nc + i, -1);
+          ok' = if ok == 0 || v != 0 && v != 1 { 0 } else { 1 };
+          o' = o.push(v);
+        };
+        if dts.ok == 0 || val.ok == 0 {
+          IotWireTable(status: -1, n_rows: 0, n_cols: 0, dtypes: [], iv: [], valid: [])
+        } else {
+          IotWireTable(
+            status: 0,
+            n_rows: nr,
+            n_cols: nc,
+            dtypes: dts.o,
+            iv: loop i {
+              initial .o: Vec(int) = [];
+              while i < cells;
+              o' = o.push(iot_read_i64(wire, 13 + nc + cells + i * 8));
+            }.o,
+            valid: val.o,
+          )
+        }
+      }
+    }
+  }
+}
+
+/// Imports a tagged table (`0=null,1=bool,2=int<=2^53,3=f64`), enforcing column homogeneity (`-2`).
+iot_import_tagged_table_impl(tags: Vec(int), iv: Vec(int), fv: Vec(f64), n_rows: int, n_cols: int) -> IotTable {
+  total = n_rows * n_cols;
+  if n_rows <= 0 || n_cols <= 0 || tags.len != total || iv.len != total || fv.len != total {
+    iot_err_tbl(-1)
+  } else {
+    ok = loop c {
+      initial .g = 1;
+      while c < n_cols;
+      ck = loop r {
+        initial seen = -1;
+        initial .cok = 1;
+        while r < n_rows;
+        idx = r * n_cols + c;
+        t = iot_gi(tags, idx, -1);
+        vi = iot_gi(iv, idx, 0);
+        bad_b = t == 1 && vi != 0 && vi != 1;
+        bad_i = t == 2 && (vi > 9007199254740992 || vi < -9007199254740992);
+        seen' = if t > 0 && seen < 0 { t } else { seen };
+        cok' = if cok == 0 || t < 0 || t > 3 || bad_b || bad_i || t > 0 && seen > 0 && t != seen { 0 } else {
+          1
+        };
+      }.cok;
+      g' = if g == 0 || ck == 0 { 0 } else { 1 };
+    }.g;
+    if ok == 0 { iot_err_tbl(-2) } else {
+      out = loop i {
+        initial .ofv: Vec(f64) = [];
+        initial .ov: Vec(int) = [];
+        while i < total;
+        t = iot_gi(tags, i, 0);
+        xf = iot_gf(fv, i, 0.0);
+        f_ok = t == 3 && !(xf != xf);
+        ofv' = ofv.push(
+          if f_ok { xf } else if t == 1 || t == 2 { iot_int_to_f64(iot_gi(iv, i, 0)) } else { 0.0 },
+        );
+        ov' = ov.push(if t == 0 || t == 3 && !f_ok { 0 } else { 1 });
+      };
+      IotTable(status: 0, n_rows:, n_cols:, fv: out.ofv, valid: out.ov)
+    }
+  }
+}
+
+// --- 3. Zero-Copy Numeric Matrix Bridge (to_matrix, zscore, cov/corr, matmul, Cholesky OLS) ---
+

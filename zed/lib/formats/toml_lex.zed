@@ -1,0 +1,498 @@
+//! TOML 1.0 lexer, O(1) chained byte-compared hash table, strings, dotted keys, and scalar/RFC 3339
+//! validators (`zed/lib/formats/toml_lex.zed`, `PortCaps = []`). Shared submodule of `formats.toml`.
+
+/// Token/key/value scan result: next offset [p], canonical [bytes], and status [err].
+struct TmRes { p: int = 0, bytes: [int] = [], err: int = 0 }
+
+/// Exact O(1) chained byte-compared hash table for TOML key/table deduplication.
+struct TmHt { buf: [int] = [], offs: [int] = [], lens: [int] = [], next: [int] = [], bkt: [int] = [] }
+
+/// Reads octet [i] from [buf], or `-1` out of range.
+tm_b(buf: [int], i: int) -> int = if i < 0 || i >= buf.len() then -1 else bitAnd(
+  buf[i] else #outOfBounds -> 0,
+  0xFF,
+);
+
+/// Reads index [i] from [v] with default [def].
+tm_get(v: [int], i: int, def: int) -> int = v[i] else #outOfBounds -> def;
+
+local tm_hex_val(b: int) -> int = if b is int[48..=57] { b - 48 } else if b is int[65..=70] {
+  b - 55
+} else if b is int[97..=102] { b - 87 } else { -1 };
+
+/// Mixes integer [x] into rolling 31-bit checksum [h].
+tm_mix(h: int, x: int) -> int {
+  r = (h * 1315423911 + x * 2654435761 + 17) mod 2147483647;
+  if r < 0 then r + 2147483647 else r
+}
+
+/// Hashes [len] bytes of [buf] starting at [s].
+tm_hash_span(buf: [int], s: int, len: int) -> int = loop i {
+  initial .h = 2166136261;
+  while i < len;
+  h' = tm_mix(h, tm_b(buf, s + i));
+}.h;
+
+/// Skips horizontal ASCII whitespace (`SP`/`HT`) from [s] within [n].
+tm_skip_hws(buf: [int], s: int, n: int) -> int = loop {
+  initial .p = s;
+  while p < n && tm_b(buf, p) is int[9, 32];
+  p' = p + 1;
+}.p;
+
+/// Returns `3` if [buf] begins with a UTF-8 BOM, else `0`.
+tm_bom_off(buf: [int]) -> int = if buf.len() >= 3
+  && tm_b(buf, 0) == 0xEF
+  && tm_b(buf, 1) == 0xBB
+  && tm_b(buf, 2) == 0xBF then 3 else 0;
+
+local tm_skip_nl(buf: [int], p: int, n: int) -> int = if p < n
+  && tm_b(buf, p) == 13
+  && p + 1 < n
+  && tm_b(buf, p + 1) == 10 { p + 2 } else if p < n && tm_b(buf, p) is int[10, 13] { p + 1 } else { p };
+
+local tm_utf8_step(buf: [int], p: int, e: int) -> int {
+  b0 = tm_b(buf, p);
+  b1 = tm_b(buf, p + 1);
+  if b0 < 0 || b0 > 0xF4 || b0 is int[0x80..=0xC1] { -1 } else if b0 < 0x80 { 1 } else if b0 < 0xE0 {
+    if p + 1 < e && bitAnd(b1, 0xC0) == 0x80 then 2 else -1
+  } else if b0 < 0xF0 {
+    if p + 2 < e
+      && bitAnd(b1, 0xC0) == 0x80
+      && bitAnd(tm_b(buf, p + 2), 0xC0) == 0x80
+      && !(b0 == 0xE0 && b1 < 0xA0)
+      && !(b0 == 0xED && b1 >= 0xA0) then 3 else -1
+  } else {
+    if p + 3 < e
+      && bitAnd(b1, 0xC0) == 0x80
+      && bitAnd(tm_b(buf, p + 2), 0xC0) == 0x80
+      && bitAnd(tm_b(buf, p + 3), 0xC0) == 0x80
+      && !(b0 == 0xF0 && b1 < 0x90)
+      && !(b0 == 0xF4 && b1 >= 0x90) then 4 else -1
+  }
+}
+
+local tm_push_cp_utf8(out: [int], cp: int) -> [int] = if cp < 0x80 { out.push(cp) } else if cp < 0x800 {
+  out.push(0xC0 + shr(cp, 6)).push(0x80 + bitAnd(cp, 63))
+} else if cp < 0x10000 {
+  out.push(0xE0 + shr(cp, 12)).push(0x80 + bitAnd(shr(cp, 6), 63)).push(0x80 + bitAnd(cp, 63))
+} else {
+  out
+    .push(0xF0 + shr(cp, 18))
+    .push(0x80 + bitAnd(shr(cp, 12), 63))
+    .push(0x80 + bitAnd(shr(cp, 6), 63))
+    .push(0x80 + bitAnd(cp, 63))
+};
+
+// --- 1. Exact O(1) Chained Byte-Compared Hash Table ---
+
+/// Creates an empty 32-bucket [TmHt].
+tm_ht_new() -> TmHt = { buf: [], offs: [], lens: [], next: [], bkt: for _i in 0..<32 { -1 } };
+
+local tm_eq_sub(arena: [int], off: int, len: int, tag: int, key: [int], klen: int) -> bool = len == klen + 1
+  && tm_get(arena, off, -1) == tag
+  && loop i {
+    initial .ok = true;
+    while i < klen && ok;
+    ok' = tm_get(arena, off + 1 + i, -1) == tm_get(key, i, -2);
+  }.ok;
+
+/// Returns `true` iff `(tag, key[0..klen])` exists in [ht].
+tm_ht_contains(ht: TmHt, tag: int, key: [int], klen: int) -> bool {
+  cap = ht.bkt.len();
+  if cap == 0 { false } else {
+    h = loop i {
+      initial .x = tm_mix(2166136261, tag);
+      while i < klen;
+      x' = tm_mix(x, tm_get(key, i, 0));
+    }.x;
+    slot = bitAnd(h, cap - 1);
+    loop {
+      initial cur = tm_get(ht.bkt, slot, -1);
+      initial .found = false;
+      while cur >= 0 && !found;
+      eq = tm_eq_sub(ht.buf, tm_get(ht.offs, cur, 0), tm_get(ht.lens, cur, 0), tag, key, klen);
+      found' = eq;
+      cur' = if eq then -1 else tm_get(ht.next, cur, -1);
+    }.found
+  }
+}
+
+/// Inserts `(tag, key[0..klen])` into [ht], doubling buckets at load `>= 0.5`.
+tm_ht_insert(ht: TmHt, tag: int, key: [int], klen: int) -> TmHt {
+  off = ht.buf.len();
+  len = klen + 1;
+  id = ht.offs.len();
+  nb = loop i {
+    initial .acc = ht.buf.push(tag);
+    while i < klen;
+    acc' = acc.push(tm_get(key, i, 0));
+  }.acc;
+  no = ht.offs.push(off);
+  nl = ht.lens.push(len);
+  if no.len() * 2 >= ht.bkt.len() {
+    ncap = ht.bkt.len() * 2;
+    rp = loop i {
+      initial .bkt = for _j in 0..<ncap { -1 };
+      initial .nxt: [int] = [];
+      while i < no.len();
+      s = bitAnd(tm_hash_span(nb, tm_get(no, i, 0), tm_get(nl, i, 0)), ncap - 1);
+      head = tm_get(bkt, s, -1);
+      bkt' = bkt.set(s, i) else #outOfBounds -> bkt;
+      nxt' = nxt.push(head);
+    };
+    { buf: nb, offs: no, lens: nl, next: rp.nxt, bkt: rp.bkt }
+  } else {
+    slot = bitAnd(tm_hash_span(nb, off, len), ht.bkt.len() - 1);
+    head = tm_get(ht.bkt, slot, -1);
+    {
+      buf: nb,
+      offs: no,
+      lens: nl,
+      next: ht.next.push(head),
+      bkt: ht.bkt.set(slot, id) else #outOfBounds -> ht.bkt,
+    }
+  }
+}
+
+/// Returns `true` iff any strict dotted-key prefix of [enc] from [start_off] is present under [tag].
+tm_has_prefix_tagged(ht: TmHt, tag: int, enc: [int], start_off: int) -> bool = loop {
+  initial p = start_off;
+  initial .hit = false;
+  while p + 2 <= enc.len() && !hit;
+  nxt = p + 2 + tm_get(enc, p, 0) * 256 + tm_get(enc, p + 1, 0);
+  hit' = nxt < enc.len() && tm_ht_contains(ht, tag, enc, nxt);
+  p' = if nxt > p then nxt else enc.len();
+}.hit;
+
+/// Inserts all strict dotted-key parent prefixes of [enc] from [start_off] under [tag].
+tm_insert_parents_tagged(ht0: TmHt, tag: int, enc: [int], start_off: int) -> TmHt = loop {
+  initial p = start_off;
+  initial .ht = ht0;
+  while p + 2 <= enc.len();
+  nxt = p + 2 + tm_get(enc, p, 0) * 256 + tm_get(enc, p + 1, 0);
+  ht' = if nxt < enc.len() && !tm_ht_contains(ht, tag, enc, nxt) then tm_ht_insert(ht, tag, enc, nxt) else ht;
+  p' = if nxt > p then nxt else enc.len();
+}.ht;
+
+// --- 2. TOML 1.0 Strings (Basic, Literal, Multi-Line `"""` & `'''`) & Keys ---
+
+local tm_parse_hex_esc(buf: [int], p: int, digs: int, n: int) -> int {
+  if p + digs > n { -1 } else {
+    lp = loop i {
+      initial .acc = 0;
+      initial .ok = true;
+      while i < digs && ok;
+      d = tm_hex_val(tm_b(buf, p + i));
+      ok' = d >= 0;
+      acc' = if d >= 0 then acc * 16 + d else acc;
+    };
+    if !lp.ok || lp.acc > 0x10FFFF || lp.acc is int[0xD800..=0xDFFF] then -1 else lp.acc
+  }
+}
+
+local tm_unescape(buf: [int], p: int, n: int, out: [int]) -> TmRes {
+  e1 = tm_b(buf, p + 1);
+  if e1 is int[34, 92] { { p: p + 2, bytes: out.push(e1), err: 0 } } else if e1 == 98 {
+    { p: p + 2, bytes: out.push(8), err: 0 }
+  } else if e1 == 102 { { p: p + 2, bytes: out.push(12), err: 0 } } else if e1 == 110 {
+    { p: p + 2, bytes: out.push(10), err: 0 }
+  } else if e1 == 114 { { p: p + 2, bytes: out.push(13), err: 0 } } else if e1 == 116 {
+    { p: p + 2, bytes: out.push(9), err: 0 }
+  } else if e1 is int[85, 117] {
+    ds = if e1 == 117 then 4 else 8;
+    cp = tm_parse_hex_esc(buf, p + 2, ds, n);
+    if cp < 0 then { p:, bytes: out, err: 1 } else { p: p + 2 + ds, bytes: tm_push_cp_utf8(out, cp), err: 0 }
+  } else { { p:, bytes: out, err: 1 } }
+}
+
+local tm_scan_str(buf: [int], start: int, n: int, q: int, ml: bool) -> TmRes {
+  p0 = if ml then tm_skip_nl(buf, start + 3, n) else start + 1;
+  lp = loop {
+    initial .p = p0;
+    initial .out: [int] = [];
+    initial .done = false;
+    initial .err = 0;
+    while p < n && !done && err == 0;
+    b = tm_b(buf, p);
+    if !ml && b == q {
+      done' = true;
+      p' = p + 1;
+    } else if ml && b == q && tm_b(buf, p + 1) == q && tm_b(buf, p + 2) == q {
+      ex = if tm_b(buf, p + 3) == q then if tm_b(buf, p + 4) == q then 2 else 1 else 0;
+      done' = true;
+      p' = p + 3 + ex;
+      out' = if ex == 1 { out.push(q) } else if ex == 2 { out.push(q).push(q) } else { out };
+    } else if q == 34 && b == 92 {
+      e1 = tm_b(buf, p + 1);
+      if ml && e1 is int[9..=10, 13, 32] {
+        w1 = tm_skip_hws(buf, p + 1, n);
+        if w1 < n && tm_b(buf, w1) is int[10, 13] {
+          p' = loop {
+            initial .qq = w1;
+            while qq < n && tm_b(buf, qq) is int[9..=10, 13, 32];
+            qq' = qq + 1;
+          }.qq;
+        } else {
+          err' = 1;
+        }
+      } else {
+        r = tm_unescape(buf, p, n, out);
+        p' = r.p;
+        out' = r.bytes;
+        err' = r.err;
+      }
+    } else if b < 32 && b != 9 && (!ml || !(b is int[10, 13])) || b == 127 {
+      err' = 1;
+    } else if b >= 128 {
+      u8 = tm_utf8_step(buf, p, n);
+      err' = if u8 < 0 then 1 else 0;
+      out' = if u8 > 0 then loop j {
+        initial .acc = out;
+        while j < u8;
+        acc' = acc.push(tm_b(buf, p + j));
+      }.acc else out;
+      p' = if u8 > 0 then p + u8 else p;
+    } else {
+      out' = out.push(b);
+      p' = p + 1;
+    };
+  };
+  { p: lp.p, bytes: lp.out, err: if lp.err != 0 || !lp.done then 1 else 0 }
+}
+
+/// Parses a canonical length-prefixed TOML 1.0 dotted/quoted key path appended onto [prefix].
+tm_parse_key_path(buf: [int], start: int, n: int, prefix: [int]) -> TmRes {
+  lp = loop {
+    initial .p = start;
+    initial .enc = prefix;
+    initial more = true;
+    initial .err = 0;
+    while more && err == 0;
+    q = tm_skip_hws(buf, p, n);
+    b = tm_b(buf, q);
+    seg: TmRes = if b is int[34, 39] { tm_scan_str(buf, q, n, b, false) } else {
+      bl = loop {
+        initial .r = q;
+        initial .bs: [int] = [];
+        while r < n && tm_b(buf, r) is int[45, 48..=57, 65..=90, 95, 97..=122];
+        bs' = bs.push(tm_b(buf, r));
+        r' = r + 1;
+      };
+      { p: bl.r, bytes: bl.bs, err: if bl.r <= q then 1 else 0 }
+    };
+    if seg.err != 0 {
+      err' = 1;
+      more' = false;
+      p' = q;
+    } else {
+      ne = loop j {
+        initial .acc = enc.push(bitAnd(shr(seg.bytes.len(), 8), 0xFF)).push(bitAnd(seg.bytes.len(), 0xFF));
+        while j < seg.bytes.len();
+        acc' = acc.push(tm_get(seg.bytes, j, 0));
+      }.acc;
+      q2 = tm_skip_hws(buf, seg.p, n);
+      p' = if q2 < n && tm_b(buf, q2) == 46 then q2 + 1 else q2;
+      enc' = ne;
+      more' = q2 < n && tm_b(buf, q2) == 46;
+    };
+  };
+  { p: lp.p, bytes: lp.enc, err: lp.err }
+}
+
+// --- 3. Strict TOML 1.0 Scalar, RFC 3339 Date/Time & Comment Validators ---
+
+local tm_check_digits_us(buf: [int], s: int, e: int, base: int) -> bool {
+  if s >= e { false } else {
+    lp = loop {
+      initial p = s;
+      initial .prev_us = true;
+      initial .ok = true;
+      while p < e && ok;
+      b = tm_b(buf, p);
+      dig = if base == 10 { b is int[48..=57] } else if base == 16 { tm_hex_val(b) >= 0 } else if base == 8 {
+        b is int[48..=55]
+      } else { b is int[48..=49] };
+      ok' = dig || b == 95 && !prev_us && p + 1 < e;
+      prev_us' = b == 95;
+      p' = p + 1;
+    };
+    lp.ok && !lp.prev_us
+  }
+}
+
+local tm_dig2(buf: [int], p: int) -> int {
+  a = tm_b(buf, p) - 48;
+  b = tm_b(buf, p + 1) - 48;
+  if a is int[0..=9] && b is int[0..=9] then a * 10 + b else -1
+}
+
+local tm_check_date(buf: [int], s: int) -> bool {
+  y1 = tm_dig2(buf, s);
+  y2 = tm_dig2(buf, s + 2);
+  mo = tm_dig2(buf, s + 5);
+  dy = tm_dig2(buf, s + 8);
+  yr = y1 * 100 + y2;
+  leap = yr mod 4 == 0 && (yr mod 100 != 0 || yr mod 400 == 0);
+  dim = if mo == 2 { if leap then 29 else 28 } else if mo is int[4, 6, 9, 11] { 30 } else { 31 };
+  y1 >= 0
+    && y2 >= 0
+    && tm_b(buf, s + 4) == 45
+    && tm_b(buf, s + 7) == 45
+    && mo is int[1..=12]
+    && dy >= 1
+    && dy <= dim
+}
+
+local tm_check_time(buf: [int], s: int, e: int, allow_tz: bool) -> bool {
+  if e - s < 8 || tm_b(buf, s + 2) != 58 || tm_b(buf, s + 5) != 58 { false } else {
+    hh = tm_dig2(buf, s);
+    mm = tm_dig2(buf, s + 3);
+    ss = tm_dig2(buf, s + 6);
+    if !(hh is int[0..=23]) || !(mm is int[0..=59]) || !(ss is int[0..=60]) { false } else {
+      f_end = if s + 8 < e && tm_b(buf, s + 8) == 46 {
+        q = loop {
+          initial .q = s + 9;
+          while q < e && tm_b(buf, q) is int[48..=57];
+          q' = q + 1;
+        }.q;
+        if q > s + 9 then q else -1
+      } else { s + 8 };
+      if f_end < 0 { false } else if f_end == e { true } else if !allow_tz { false } else {
+        zb = tm_b(buf, f_end);
+        if zb is int[90, 122] && f_end + 1 == e { true } else if zb is int[43, 45]
+          && f_end + 6 == e
+          && tm_b(buf, f_end + 3) == 58 {
+          tm_dig2(buf, f_end + 1) is int[0..=23] && tm_dig2(buf, f_end + 4) is int[0..=59]
+        } else { false }
+      }
+    }
+  }
+}
+
+local tm_is_valid_num_or_dt(buf: [int], s: int, e: int) -> bool {
+  len = e - s;
+  b0 = tm_b(buf, s);
+  b1 = tm_b(buf, s + 1);
+  b2 = tm_b(buf, s + 2);
+  if len == 4 && b0 == 116 && b1 == 114 && b2 == 117 && tm_b(buf, s + 3) == 101
+    || len == 5 && b0 == 102 && b1 == 97 && b2 == 108 && tm_b(buf, s + 3) == 115 && tm_b(buf, s + 4) == 101 {
+    true
+  } else if len >= 3 && b0 == 48 && b1 is int[98, 111, 120] {
+    tm_check_digits_us(buf, s + 2, e, if b1 == 120 then 16 else if b1 == 111 then 8 else 2)
+  } else {
+    p0 = if b0 is int[43, 45] then s + 1 else s;
+    c0 = tm_b(buf, p0);
+    c1 = tm_b(buf, p0 + 1);
+    c2 = tm_b(buf, p0 + 2);
+    if e - p0 == 3 && (c0 == 105 && c1 == 110 && c2 == 102 || c0 == 110 && c1 == 97 && c2 == 110) {
+      true
+    } else if p0 == s && len >= 8 && tm_b(buf, s + 2) == 58 && tm_b(buf, s + 5) == 58 {
+      tm_check_time(buf, s, e, false)
+    } else if p0 == s && len == 10 && tm_b(buf, s + 4) == 45 && tm_b(buf, s + 7) == 45 {
+      tm_check_date(buf, s)
+    } else if p0 == s && len >= 19 && tm_b(buf, s + 4) == 45 && tm_b(buf, s + 7) == 45 {
+      tm_b(buf, s + 10) is int[32, 84, 116] && tm_check_date(buf, s) && tm_check_time(buf, s + 11, e, true)
+    } else if p0 < e && c0 is int[48..=57] {
+      i_end = loop {
+        initial .q = p0;
+        while q < e && tm_b(buf, q) is int[48..=57, 95];
+        q' = q + 1;
+      }.q;
+      if i_end - p0 > 1 && c0 == 48 || !tm_check_digits_us(buf, p0, i_end, 10) { false } else if i_end == e {
+        true
+      } else {
+        has_dot = tm_b(buf, i_end) == 46;
+        f_s = if has_dot then i_end + 1 else i_end;
+        f_end = loop {
+          initial .q = f_s;
+          while has_dot && q < e && tm_b(buf, q) is int[48..=57, 95];
+          q' = q + 1;
+        }.q;
+        if has_dot && !tm_check_digits_us(buf, f_s, f_end, 10) { false } else if f_end == e {
+          has_dot
+        } else if tm_b(buf, f_end) is int[69, 101] {
+          es = if f_end + 1 < e && tm_b(buf, f_end + 1) is int[43, 45] then f_end + 2 else f_end + 1;
+          tm_check_digits_us(buf, es, e, 10)
+        } else { false }
+      }
+    } else { false }
+  }
+}
+
+/// Parses one TOML 1.0 scalar (string, number, boolean, or RFC 3339 date/time) at [s].
+tm_parse_scalar(buf: [int], s: int, n: int) -> TmRes {
+  b = tm_b(buf, s);
+  if b is int[34, 39] {
+    ml = tm_b(buf, s + 1) == b && tm_b(buf, s + 2) == b;
+    tm_scan_str(buf, s, n, b, ml)
+  } else {
+    e0 = loop {
+      initial .q = s;
+      while q < n && !(tm_b(buf, q) is int[9..=10, 13, 32, 35, 44, 93, 125]) && tm_b(buf, q) >= 0;
+      q' = q + 1;
+    }.q;
+    e1 = if e0 - s == 10
+      && tm_b(buf, s + 4) == 45
+      && tm_b(buf, s + 7) == 45
+      && tm_b(buf, e0) == 32
+      && e0 + 3 < n
+      && tm_b(buf, e0 + 1) is int[48..=57]
+      && tm_b(buf, e0 + 3) == 58 {
+      loop {
+        initial .q = e0 + 1;
+        while q < n && !(tm_b(buf, q) is int[9..=10, 13, 32, 35, 44, 93, 125]) && tm_b(buf, q) >= 0;
+        q' = q + 1;
+      }.q
+    } else { e0 };
+    if e1 <= s || !tm_is_valid_num_or_dt(buf, s, e1) then { p: s, bytes: [], err: 1 } else {
+      p: e1,
+      bytes: [],
+      err: 0,
+    }
+  }
+}
+
+/// Scans a `# comment` validating UTF-8 and forbidden control bytes; returns end offset or `-1`.
+local tm_scan_cmt(buf: [int], start: int, n: int) -> int {
+  c = loop {
+    initial .q = start;
+    initial .bad = false;
+    while q < n && !bad && !(tm_b(buf, q) is int[10, 13]);
+    cb = tm_b(buf, q);
+    u8 = if cb >= 128 then tm_utf8_step(buf, q, n) else 1;
+    bad' = u8 < 0 || cb < 32 && cb != 9 || cb == 127;
+    q' = if u8 > 0 then q + u8 else q;
+  };
+  if c.bad then -1 else c.q
+}
+
+/// Skips whitespace, newlines, and `# comments` inside multi-line TOML arrays; returns `-1` on error.
+tm_skip_ws_nl_cmt(buf: [int], start: int, n: int) -> int {
+  lp = loop {
+    initial .p = start;
+    initial done = false;
+    initial .err = false;
+    while p < n && !done && !err;
+    b = tm_b(buf, p);
+    if b is int[9..=10, 13, 32] {
+      p' = p + 1;
+    } else if b == 35 {
+      q = tm_scan_cmt(buf, p + 1, n);
+      err' = q < 0;
+      p' = if q < 0 then p else q;
+    } else {
+      done' = true;
+    };
+  };
+  if lp.err then -1 else lp.p
+}
+
+/// Checks trailing horizontal whitespace + optional UTF-8 `# comment` to EOL/EOF; returns next line or `-1`.
+tm_finish_line(buf: [int], start: int, n: int) -> int {
+  q = tm_skip_hws(buf, start, n);
+  if q >= n { n } else if tm_b(buf, q) is int[10, 13] { tm_skip_nl(buf, q, n) } else if tm_b(buf, q) == 35 {
+    c = tm_scan_cmt(buf, q + 1, n);
+    if c < 0 then -1 else tm_skip_nl(buf, c, n)
+  } else { -1 }
+}

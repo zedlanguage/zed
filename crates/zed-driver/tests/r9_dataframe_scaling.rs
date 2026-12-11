@@ -22,9 +22,13 @@ use zed_benchkit::{
     ScalingReport, WorkExpectation, WorkMetric, check_scaling, check_scaling_fresh,
 };
 use zed_codegen::{JitConfig, JitModule, OptLevel};
-use zed_driver::{CompileConfig, CompiledUnit, compile_source};
+use zed_driver::{
+    CompileConfig, CompiledUnit, PackageConfig, compile_source_with_mode, link_workspace_to_source,
+    load_workspace_from_file,
+};
 use zed_intern::SymId;
 use zed_rt::{DEFAULT_STACK_LIMIT, OwnedWord, RtContext};
+use zed_syntax::SyntaxMode;
 
 #[global_allocator]
 static ALLOC: CountingAllocator = CountingAllocator;
@@ -43,8 +47,20 @@ impl CompiledUnitJit {
         let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../..")
             .join(rel);
-        let src = fs::read_to_string(path)?;
-        let unit = compile_source(name, &src, CompileConfig::default())?;
+        let raw = fs::read_to_string(&path)?;
+        let src = if raw.starts_with("import ") || raw.contains("\nimport ") {
+            let pkg = PackageConfig {
+                syntax_mode: SyntaxMode::DotAssign,
+                ..PackageConfig::default()
+            };
+            let ws = load_workspace_from_file(&path, &pkg)?;
+            assert!(!ws.has_errors(), "{rel}: {:?}", ws.diagnostics);
+            link_workspace_to_source(&ws)
+        } else {
+            raw
+        };
+        let unit =
+            compile_source_with_mode(name, &src, CompileConfig::default(), SyntaxMode::DotAssign)?;
         assert!(!unit.has_errors(), "compile errors in `{name}`");
         let elab = unit.elaborated().ok_or("missing elaborated unit")?;
         let cfg = JitConfig {

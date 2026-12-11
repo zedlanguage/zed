@@ -1,0 +1,210 @@
+//! Reshaping helpers (`pivot_table`, `melt`, `explode`) for `dataframe.window_reshape` (`PortCaps = []`).
+
+/// Dense pivot grid paired with `(row, col)` keypaths.
+struct WrPivotTable {
+  status: int,
+  n_rows: int,
+  n_cols: int,
+  row_keys: Vec(int),
+  col_keys: Vec(int),
+  cells: Vec(f64),
+  cell_valid: Vec(int),
+  keypath_rows: Vec(int),
+  keypath_cols: Vec(int),
+}
+
+/// Output of [wr_melt_impl].
+struct WrMeltOut { status: int, len: int, id_vals: Vec(int), var_cols: Vec(int), values: Vec(f64) }
+
+/// Output of [wr_explode_impl].
+struct WrExplodeOut { status: int, len: int, row_ids: Vec(int), elem_vals: Vec(int), valid: Vec(int) }
+
+local wr_gi(v: Vec(int), i: int, d: int) -> int = v[i] else #outOfBounds -> d;
+
+local wr_si(v: Vec(int), i: int, x: int) -> Vec(int) = v.set(i, x) else #outOfBounds -> v;
+
+local wr_gf(v: Vec(f64), i: int, d: f64) -> f64 = v[i] else #outOfBounds -> d;
+
+local wr_sf(v: Vec(f64), i: int, x: f64) -> Vec(f64) = v.set(i, x) else #outOfBounds -> v;
+
+// --- 3. Reshaping: `pivot_table` (Hierarchical Keypath Grid), `melt` & `explode` ---
+
+local wr_sort_unique_i(xs: Vec(int)) -> Vec(int) {
+  n = xs.len;
+  if n == 0 { [] } else {
+    srt = loop pass {
+      initial .cur = xs;
+      initial width = 1;
+      while width < n;
+      m = loop blk {
+        initial .dst: Vec(int) = [];
+        initial lo = 0;
+        while blk < n && lo < n;
+        mid = if lo + width < n then lo + width else n;
+        hi = if lo + width * 2 < n then lo + width * 2 else n;
+        run = loop step {
+          initial .out = dst;
+          initial li = lo;
+          initial ri = mid;
+          while step < hi - lo;
+          tl = ri >= hi || li < mid && wr_gi(cur, li, 0) <= wr_gi(cur, ri, 0);
+          out' = out.push(if tl then wr_gi(cur, li, 0) else wr_gi(cur, ri, 0));
+          li' = if tl then li + 1 else li;
+          ri' = if tl then ri else ri + 1;
+        };
+        dst' = run.out;
+        lo' = lo + width * 2;
+      };
+      cur' = m.dst;
+      width' = width * 2;
+    }.cur;
+    loop i {
+      initial .out: Vec(int) = [];
+      while i < n;
+      v = wr_gi(srt, i, 0);
+      out' = if i == 0 || v != wr_gi(srt, i - 1, 0) then out.push(v) else out;
+    }.out
+  }
+}
+
+local wr_bsearch_i(sorted: Vec(int), target: int) -> int = loop step {
+  initial lo = 0;
+  initial hi = sorted.len;
+  initial .found = -1;
+  while step < 32 && lo < hi && found < 0;
+  mid = lo + (hi - lo) div 2;
+  mv = wr_gi(sorted, mid, 0);
+  found' = if mv == target then mid else -1;
+  lo' = if mv < target then mid + 1 else lo;
+  hi' = if mv > target then mid else hi;
+}.found;
+
+/// Pivot table (`agg_mode`: `0=sum, 1=mean, 2=count`) emitting dense grid + `(row, col)` keypaths.
+wr_pivot_table_impl(
+  row_keys: Vec(int),
+  col_keys: Vec(int),
+  vals: Vec(f64),
+  valid: Vec(int),
+  agg_mode: int,
+) -> WrPivotTable {
+  n = row_keys.len;
+  if col_keys.len != n || vals.len != n || valid.len != n || !(agg_mode is int[0..=2]) {
+    WrPivotTable(
+      status: -1,
+      n_rows: 0,
+      n_cols: 0,
+      row_keys: [],
+      col_keys: [],
+      cells: [],
+      cell_valid: [],
+      keypath_rows: [],
+      keypath_cols: [],
+    )
+  } else {
+    urows = wr_sort_unique_i(row_keys);
+    ucols = wr_sort_unique_i(col_keys);
+    nr = urows.len;
+    nc = ucols.len;
+    total = nr * nc;
+    acc = loop i {
+      initial .sums = for _k in 0..<total { 0.0 };
+      initial .cnts = for _k in 0..<total { 0 };
+      while i < n;
+      xv = wr_gf(vals, i, 0.0);
+      ok = wr_gi(valid, i, 0) != 0 && !(xv != xv);
+      r = wr_bsearch_i(urows, wr_gi(row_keys, i, 0));
+      c = wr_bsearch_i(ucols, wr_gi(col_keys, i, 0));
+      idx = r * nc + c;
+      sums' = if ok && r >= 0 && c >= 0 then wr_sf(sums, idx, wr_gf(sums, idx, 0.0) + xv) else sums;
+      cnts' = if ok && r >= 0 && c >= 0 then wr_si(cnts, idx, wr_gi(cnts, idx, 0) + 1) else cnts;
+    };
+    fin = loop idx {
+      initial .cells: Vec(f64) = [];
+      initial .cv: Vec(int) = [];
+      initial .kpr: Vec(int) = [];
+      initial .kpc: Vec(int) = [];
+      while idx < total;
+      c = wr_gi(acc.cnts, idx, 0);
+      s = wr_gf(acc.sums, idx, 0.0);
+      v = if c == 0 { 0.0 } else if agg_mode == 0 { s } else if agg_mode == 1 { s / f64(c) } else { f64(c) };
+      cells' = cells.push(v);
+      cv' = cv.push(if c > 0 then 1 else 0);
+      kpr' = kpr.push(wr_gi(urows, if nc > 0 then idx div nc else 0, 0));
+      kpc' = kpc.push(wr_gi(ucols, if nc > 0 then idx mod nc else 0, 0));
+    };
+    WrPivotTable(
+      status: 0,
+      n_rows: nr,
+      n_cols: nc,
+      row_keys: urows,
+      col_keys: ucols,
+      cells: fin.cells,
+      cell_valid: fin.cv,
+      keypath_rows: fin.kpr,
+      keypath_cols: fin.kpc,
+    )
+  }
+}
+
+/// Unpivots column-major [val_cols_flat] (`id_col.len * n_val_cols`) into long `(id, var_col, value)` rows.
+wr_melt_impl(id_col: Vec(int), val_cols_flat: Vec(f64), n_val_cols: int) -> WrMeltOut {
+  nr = id_col.len;
+  if n_val_cols <= 0 || val_cols_flat.len != nr * n_val_cols {
+    WrMeltOut(status: -1, len: 0, id_vals: [], var_cols: [], values: [])
+  } else if nr == 0 {
+    WrMeltOut(status: 0, len: 0, id_vals: [], var_cols: [], values: [])
+  } else {
+    tot = nr * n_val_cols;
+    WrMeltOut(
+      status: 0,
+      len: tot,
+      id_vals: for k in 0..<tot { wr_gi(id_col, k mod nr, 0) },
+      var_cols: for k in 0..<tot { k div nr },
+      values: for k in 0..<tot { wr_gf(val_cols_flat, k, 0.0) },
+    )
+  }
+}
+
+/// Flattens a CSR list column (empty lists emit one null row matching pandas `explode`).
+wr_explode_impl(row_ids: Vec(int), elem_offs: Vec(int), elem_vals: Vec(int)) -> WrExplodeOut {
+  nr = row_ids.len;
+  csr_ok = elem_offs.len == nr + 1
+    && wr_gi(elem_offs, 0, -1) >= 0
+    && wr_gi(elem_offs, nr, elem_vals.len + 1) <= elem_vals.len
+    && loop r {
+      initial .ok = true;
+      while r < nr && ok;
+      ok' = wr_gi(elem_offs, r, 0) <= wr_gi(elem_offs, r + 1, -1);
+    }.ok;
+  if !csr_ok { WrExplodeOut(status: -1, len: 0, row_ids: [], elem_vals: [], valid: []) } else {
+    lp = loop r {
+      initial .o_id: Vec(int) = [];
+      initial .o_el: Vec(int) = [];
+      initial .o_ok: Vec(int) = [];
+      while r < nr;
+      rid = wr_gi(row_ids, r, 0);
+      lo = wr_gi(elem_offs, r, 0);
+      hi = wr_gi(elem_offs, r + 1, lo);
+      if hi <= lo {
+        o_id' = o_id.push(rid);
+        o_el' = o_el.push(0);
+        o_ok' = o_ok.push(0);
+      } else {
+        inn = loop k {
+          initial .il = o_id;
+          initial .ie = o_el;
+          initial .ik = o_ok;
+          while k < hi - lo;
+          il' = il.push(rid);
+          ie' = ie.push(wr_gi(elem_vals, lo + k, 0));
+          ik' = ik.push(1);
+        };
+        o_id' = inn.il;
+        o_el' = inn.ie;
+        o_ok' = inn.ik;
+      };
+    };
+    WrExplodeOut(status: 0, len: lp.o_id.len, row_ids: lp.o_id, elem_vals: lp.o_el, valid: lp.o_ok)
+  }
+}
+

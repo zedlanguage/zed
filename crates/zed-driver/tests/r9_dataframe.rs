@@ -1,11 +1,4 @@
-//! End-to-end verification of Zed's Pure-Zed Pandas-Style DataFrame Library (`R9-02c/dataframe`):
-//! 1. All six Pure-Zed modules (`<= 500` LOC) parse, format idempotently, pass `zed-check`
-//!    (`CheckConfig::UNIFORM_BLOCKS`, 0 warnings), and compose collision-free.
-//! 2. Full 4-way differential parity (`zed-kernel == Pre-PE JIT == Post-PE JIT == stripped AOT
-//!    ELF < 1 MB`, `0` compiler symbols, `0` host rpaths, `live_objects() == 0`) on all six modules.
-//! 3. Live native JIT cross-verification vs Rust oracles (columns, Kleene logic, Neumaier stats,
-//!    O(1) schemas, multi-key sort/groupby/6-mode joins/concat, two-stack SWAG rolling & circular
-//!    deque, pivot/melt/explode, Postel JSON5-to-strict-RFC8259/CSV/TSV/ZDF1/tagged codecs, OLS).
+//! End-to-end `DotAssign` verification of Zed's Pure-Zed DataFrame Library (`R9-02c/dataframe`).
 
 #![forbid(unsafe_code)]
 
@@ -16,19 +9,19 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use zed_check::CheckConfig;
 use zed_codegen::ffi_call::{extract_elf_rpaths, extract_elf_symbol_records};
 use zed_codegen::{
     AotConfig, AotOutputMode, COMPILER_SYMBOL_DENYLIST, JitConfig, JitModule, LinkConfig, OptLevel,
     emit_module_object, link_executable,
 };
 use zed_driver::{
-    CompileConfig, CompiledUnit, DiagFormat, MAX_STANDALONE_AOT_BYTES, OracleConfig,
-    compile_source, format_source, inspect_elf64, verify_differential,
+    CompileConfig, CompiledUnit, DiagFormat, MAX_STANDALONE_AOT_BYTES, OracleConfig, PackageConfig,
+    compile_source_with_mode, format_source_with_mode, inspect_elf64, link_workspace_to_source,
+    load_workspace_from_file, verify_differential_with_mode,
 };
 use zed_rt::{DEFAULT_STACK_LIMIT, ObjTag, OwnedWord, RtContext};
 use zed_span::FileId;
-use zed_syntax::parse_module;
+use zed_syntax::{SyntaxMode, parse_module_with_mode};
 
 type TestRes = Result<(), Box<dyn Error>>;
 
@@ -71,8 +64,23 @@ fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
-fn read_zed_file(rel: &str) -> Result<String, Box<dyn Error>> {
+fn read_raw_zed_file(rel: &str) -> Result<String, Box<dyn Error>> {
     Ok(fs::read_to_string(repo_root().join(rel))?)
+}
+
+fn read_zed_file(rel: &str) -> Result<String, Box<dyn Error>> {
+    let path = repo_root().join(rel);
+    let raw = fs::read_to_string(&path)?;
+    if raw.starts_with("import ") || raw.contains("\nimport ") {
+        let pkg = PackageConfig {
+            syntax_mode: SyntaxMode::DotAssign,
+            ..PackageConfig::default()
+        };
+        let ws = load_workspace_from_file(&path, &pkg)?;
+        assert!(!ws.has_errors(), "{rel}: {:?}", ws.diagnostics);
+        return Ok(link_workspace_to_source(&ws));
+    }
+    Ok(raw)
 }
 
 fn strip_main(src: &str) -> String {
@@ -83,21 +91,21 @@ fn strip_main(src: &str) -> String {
 }
 
 fn compile_checked_default(name: &str, src: &str) -> Result<CompiledUnit, Box<dyn Error>> {
-    assert_eq!(CheckConfig::default(), CheckConfig::UNIFORM_BLOCKS);
     let mut interner = zed_intern::Interner::new();
-    let parsed = parse_module(FileId(0), src, &mut interner);
+    let parsed = parse_module_with_mode(FileId(0), src, &mut interner, SyntaxMode::DotAssign);
     assert!(
         parsed.errors.is_empty(),
         "[{name}] parse errors: {:?}",
         parsed.errors
     );
-    let fmt1 = format_source(name, src)?;
-    let fmt2 = format_source(name, &fmt1.formatted)?;
+    let fmt1 = format_source_with_mode(name, src, SyntaxMode::DotAssign)?;
+    let fmt2 = format_source_with_mode(name, &fmt1.formatted, SyntaxMode::DotAssign)?;
     assert_eq!(
         fmt1.formatted, fmt2.formatted,
         "[{name}] formatter not idempotent"
     );
-    let unit = compile_source(name, src, CompileConfig::default())?;
+    let unit =
+        compile_source_with_mode(name, src, CompileConfig::default(), SyntaxMode::DotAssign)?;
     assert!(
         !unit.has_errors() && unit.diagnostics.as_slice().is_empty(),
         "[{name}] zed-check diagnostics:\n{}",
@@ -198,7 +206,8 @@ fn assert_close(label: &str, got: f64, expected: f64, tol: f64) {
 
 fn verify_four_way_and_elf_audit(tag: &str, src: &str) -> Result<String, Box<dyn Error>> {
     let unit = compile_checked_default(&format!("{tag}.zed"), src)?;
-    let rep = verify_differential(tag, src, &OracleConfig::default())?;
+    let rep =
+        verify_differential_with_mode(tag, src, &OracleConfig::default(), SyntaxMode::DotAssign)?;
     assert_eq!(rep.max_check_executions, 1, "[{tag}] duplicated check");
     assert_eq!(
         [
@@ -267,9 +276,9 @@ fn verify_four_way_and_elf_audit(tag: &str, src: &str) -> Result<String, Box<dyn
 fn r9_dataframe_modules_parse_format_check_and_compose() -> TestRes {
     let mut combined = String::new();
     for (name, rel) in MODULES {
-        let src = read_zed_file(rel)?;
-        let loc = src.lines().count();
+        let loc = read_raw_zed_file(rel)?.lines().count();
         assert!(loc <= 500, "[{rel}] {loc} LOC exceeds 500-LOC limit");
+        let src = read_zed_file(rel)?;
         let _unit = compile_checked_default(name, &src)?;
         combined.push_str(&strip_main(&src));
         combined.push_str("\n\n");
@@ -305,12 +314,12 @@ fn r9_dataframe_column_and_frame_semantics_vs_rust_oracle() -> TestRes {
         r#"
 harness_col_kleene() -> Vec(int) {
     // 9 Kleene (AND, OR) pairs across (0=false, 1=true, 2=null) plus 3 NOT results.
-    local ts: Vec(int) = [0, 1, 2];
-    local out = loop i {
-        initial res: Vec(int) = [];
+    ts: Vec(int) = [0, 1, 2];
+    out = loop i {
+        initial .res: Vec(int) = [];
         while i < 9;
-        local a = col_gi(ts, i div 3, 2);
-        local b = col_gi(ts, i mod 3, 2);
+        a = col_gi(ts, i div 3, 2);
+        b = col_gi(ts, i mod 3, 2);
         res' = res.push(col_kleene_and(a, b)).push(col_kleene_or(a, b));
     }.res;
     out.push(col_kleene_not(0)).push(col_kleene_not(1)).push(col_kleene_not(2))
@@ -320,23 +329,23 @@ harness_col_casts_and_nulls() -> Vec(int) {
     // Exact Int64 -> Float64 OK; >53-bit Int64 -> Float64 rejected (-2);
     // fractional Float64 -> Int64 rejected (-2); non-bool Int64 -> Bool rejected (-2);
     // -0.0 sign test; NullMask bitset count & lookup.
-    local c_int = col_make_int(0, [42, -7, 0], [1, 1, 0]);
-    local ok_f = col_astype(c_int, 1);
-    local c_big = col_make_int(0, [9007199254740993], [1]);
-    local bad_big = col_astype(c_big, 1);
-    local c_flt = col_make_f64([2.0, 2.5], [1, 1]);
-    local bad_frac = col_astype(c_flt, 0);
-    local c_flt_exact = col_make_f64([3.0, -4.0], [1, 1]);
-    local ok_i = col_astype(c_flt_exact, 0);
-    local bad_bool = col_astype(col_make_int(0, [0, 2], [1, 1]), 2);
-    local ok_bool = col_astype(col_make_int(0, [0, 1], [1, 1]), 2);
-    local nz = if col_is_neg_zero(-0.0) && !col_is_neg_zero(0.0) { 1 } else { 0 };
-    local mk = col_mask_from_flags([1, 0, 1, 1, 0, 1]);
-    local mk_ok = if col_mask_valid_count(mk, 6) == 4 && col_mask_is_valid(mk, 0) && !col_mask_is_valid(mk, 1) && col_mask_is_valid(mk, 5) { 1 } else { 0 };
-    local c_f3 = col_make_f64([1.5, 0.0, 3.5], [1, 0, 1]);
-    local filled = col_fillna_f(c_f3, 9.0);
-    local dropped = col_dropna(c_f3);
-    local c_nu = col_make_int(0, [10, 20, 10, 30, 20], [1, 1, 0, 1, 1]);
+    c_int = col_make_int(0, [42, -7, 0], [1, 1, 0]);
+    ok_f = col_astype(c_int, 1);
+    c_big = col_make_int(0, [9007199254740993], [1]);
+    bad_big = col_astype(c_big, 1);
+    c_flt = col_make_f64([2.0, 2.5], [1, 1]);
+    bad_frac = col_astype(c_flt, 0);
+    c_flt_exact = col_make_f64([3.0, -4.0], [1, 1]);
+    ok_i = col_astype(c_flt_exact, 0);
+    bad_bool = col_astype(col_make_int(0, [0, 2], [1, 1]), 2);
+    ok_bool = col_astype(col_make_int(0, [0, 1], [1, 1]), 2);
+    nz = if col_is_neg_zero(-0.0) && !col_is_neg_zero(0.0) { 1 } else { 0 };
+    mk = col_mask_from_flags([1, 0, 1, 1, 0, 1]);
+    mk_ok = if col_mask_valid_count(mk, 6) == 4 && col_mask_is_valid(mk, 0) && !col_mask_is_valid(mk, 1) && col_mask_is_valid(mk, 5) { 1 } else { 0 };
+    c_f3 = col_make_f64([1.5, 0.0, 3.5], [1, 0, 1]);
+    filled = col_fillna_f(c_f3, 9.0);
+    dropped = col_dropna(c_f3);
+    c_nu = col_make_int(0, [10, 20, 10, 30, 20], [1, 1, 0, 1, 1]);
     [
         ok_f.status, bad_big.status, bad_frac.status, ok_i.status,
         bad_bool.status, ok_bool.status, nz, mk_ok,
@@ -346,40 +355,40 @@ harness_col_casts_and_nulls() -> Vec(int) {
 }
 
 harness_col_stats() -> Vec(f64) {
-    local canc = col_neumaier_sum_f([10000000000000000.0, 1.0, -10000000000000000.0, 2.0]);
-    local st = col_reduce_stats_f(col_make_f64([10.0, 20.0, 0.0, 30.0, 40.0, 50.0], [1, 1, 0, 1, 1, 1]), 1);
-    local q10 = col_quantile_sorted([10.0, 20.0, 30.0, 40.0, 50.0], 0.1) else #domainError -> -1.0;
-    local ds = fr_describe_f([10.0, 20.0, 0.0, 30.0, 40.0, 50.0], [1, 1, 0, 1, 1, 1]);
-    local inf_s = col_neumaier_sum_f([1.0 / 0.0, 1.0]);
-    local inf_d = fr_describe_f([1.0 / 0.0, 1.0], [1, 1]);
-    local inf_ok = if inf_s > 0.0 && (inf_s - inf_s) != 0.0 && inf_d.mean > 0.0 && (inf_d.mean - inf_d.mean) != 0.0 { 1.0 } else { 0.0 };
+    canc = col_neumaier_sum_f([10000000000000000.0, 1.0, -10000000000000000.0, 2.0]);
+    st = col_reduce_stats_f(col_make_f64([10.0, 20.0, 0.0, 30.0, 40.0, 50.0], [1, 1, 0, 1, 1, 1]), 1);
+    q10 = col_quantile_sorted([10.0, 20.0, 30.0, 40.0, 50.0], 0.1) else #domainError -> -1.0;
+    ds = fr_describe_f([10.0, 20.0, 0.0, 30.0, 40.0, 50.0], [1, 1, 0, 1, 1, 1]);
+    inf_s = col_neumaier_sum_f([1.0 / 0.0, 1.0]);
+    inf_d = fr_describe_f([1.0 / 0.0, 1.0], [1, 1]);
+    inf_ok = if inf_s > 0.0 && (inf_s - inf_s) != 0.0 && inf_d.mean > 0.0 && (inf_d.mean - inf_d.mean) != 0.0 { 1.0 } else { 0.0 };
     [canc, st.sum, st.mean, st.var, st.std, st.min_v, st.max_v, st.median, q10, ds.q25, ds.q50, ds.q75, inf_ok]
 }
 
 harness_frame_ops() -> Vec(int) {
-    local names = loop i { initial o: Vec(int) = []; while i < 64; o' = o.push(100 + i * 7); }.o;
-    local dts = loop i { initial o: Vec(int) = []; while i < 64; o' = o.push(i mod 6); }.o;
-    local lens = loop i { initial o: Vec(int) = []; while i < 64; o' = o.push(10); }.o;
-    local sc = fr_make_schema(names, dts, lens);
-    local hits = loop i {
-        initial ok = 1;
+    names = loop i { initial .o: Vec(int) = []; while i < 64; o' = o.push(100 + i * 7); }.o;
+    dts = loop i { initial .o: Vec(int) = []; while i < 64; o' = o.push(i mod 6); }.o;
+    lens = loop i { initial .o: Vec(int) = []; while i < 64; o' = o.push(10); }.o;
+    sc = fr_make_schema(names, dts, lens);
+    hits = loop i {
+        initial .ok = 1;
         while i < 64;
         ok' = if ok != 0 && fr_col_lookup_o1(sc.index, 100 + i * 7) == i { 1 } else { 0 };
     }.ok;
-    local miss = fr_col_lookup_o1(sc.index, 999999);
-    local sel = fr_select(sc, [100, 107]);
-    local drp1 = fr_drop(sel, 100);
-    local drp0 = fr_drop(drp1, 107);
-    local bad_drop = fr_drop(sel, 777);
-    local ren_dup = fr_rename(sel, 100, 107);
-    local upd = fr_with_col(sel, 100, 5, 10);
-    local bad_add = fr_with_col(sel, 999, 0, 9);
+    miss = fr_col_lookup_o1(sc.index, 999999);
+    sel = fr_select(sc, [100, 107]);
+    drp1 = fr_drop(sel, 100);
+    drp0 = fr_drop(drp1, 107);
+    bad_drop = fr_drop(sel, 777);
+    ren_dup = fr_rename(sel, 100, 107);
+    upd = fr_with_col(sel, 100, 5, 10);
+    bad_add = fr_with_col(sel, 999, 0, 9);
     // Stable multi-key sort with na_first=true and na_first=false.
-    local p_last = fr_sort_values_2k([2, 1, 9, 1], [1, 1, 0, 1], [30, 50, 10, 20], [1, 1, 1, 1], true, true, false);
-    local p_first = fr_sort_values_2k([2, 1, 9, 1], [1, 1, 0, 1], [30, 50, 10, 20], [1, 1, 1, 1], true, true, true);
-    local ded = fr_drop_duplicates_i([5, 2, 5, 3, 2], [1, 1, 1, 1, 1]);
-    local top2 = fr_nlargest_indices([4, 9, 1, 7], [1, 1, 1, 1], 2);
-    local bad_vc = fr_value_counts_i([1, 2], [1]).vals.len + fr_nlargest_indices([1, 2], [1], 1).len + fr_nsmallest_indices([1, 2], [1], 1).len;
+    p_last = fr_sort_values_2k([2, 1, 9, 1], [1, 1, 0, 1], [30, 50, 10, 20], [1, 1, 1, 1], true, true, false);
+    p_first = fr_sort_values_2k([2, 1, 9, 1], [1, 1, 0, 1], [30, 50, 10, 20], [1, 1, 1, 1], true, true, true);
+    ded = fr_drop_duplicates_i([5, 2, 5, 3, 2], [1, 1, 1, 1, 1]);
+    top2 = fr_nlargest_indices([4, 9, 1, 7], [1, 1, 1, 1], 2);
+    bad_vc = fr_value_counts_i([1, 2], [1]).vals.len + fr_nlargest_indices([1, 2], [1], 1).len + fr_nsmallest_indices([1, 2], [1], 1).len;
     [
         sc.status, hits, miss, sel.col_count, drp1.col_count, drp0.status, drp0.col_count,
         bad_drop.status, ren_dup.status, upd.status, fr_gi(upd.dtypes, 0, -1), bad_add.status,
@@ -447,14 +456,14 @@ fn r9_dataframe_groupby_joins_and_concat_vs_rust_oracle() -> TestRes {
         r#"
 harness_groupby_ints() -> Vec(int) {
     // Rows with multi-key (k1, k2), null keys (excluded), and null values (excluded from aggs).
-    local k1: Vec(int) = [2, 1, 1, 9, 2, 1, 1];
-    local k2: Vec(int) = [0, 1, 1, 0, 0, 2, 1];
-    local kv: Vec(int) = [1, 1, 1, 0, 1, 1, 1];
-    local fv: Vec(f64) = [10.0, 20.0, 40.0, 999.0, 30.0, 7.0, 20.0];
-    local vv: Vec(int) = [1, 1, 1, 1, 1, 1, 1];
-    local g = gj_groupby_agg(k1, k2, kv, fv, vv);
-    local out = loop i {
-        initial o: Vec(int) = [g.status, g.n_groups];
+    k1: Vec(int) = [2, 1, 1, 9, 2, 1, 1];
+    k2: Vec(int) = [0, 1, 1, 0, 0, 2, 1];
+    kv: Vec(int) = [1, 1, 1, 0, 1, 1, 1];
+    fv: Vec(f64) = [10.0, 20.0, 40.0, 999.0, 30.0, 7.0, 20.0];
+    vv: Vec(int) = [1, 1, 1, 1, 1, 1, 1];
+    g = gj_groupby_agg(k1, k2, kv, fv, vv);
+    out = loop i {
+        initial .o: Vec(int) = [g.status, g.n_groups];
         while i < g.n_groups;
         o' = o.push(gj_gi(g.g_k1, i, 0)).push(gj_gi(g.g_k2, i, 0)).push(gj_gi(g.g_count, i, 0)).push(gj_gi(g.g_nunique, i, 0));
     }.o;
@@ -462,14 +471,14 @@ harness_groupby_ints() -> Vec(int) {
 }
 
 harness_groupby_floats() -> Vec(f64) {
-    local k1: Vec(int) = [2, 1, 1, 9, 2, 1, 1];
-    local k2: Vec(int) = [0, 1, 1, 0, 0, 2, 1];
-    local kv: Vec(int) = [1, 1, 1, 0, 1, 1, 1];
-    local fv: Vec(f64) = [10.0, 20.0, 40.0, 999.0, 30.0, 7.0, 20.0];
-    local vv: Vec(int) = [1, 1, 1, 1, 1, 1, 1];
-    local g = gj_groupby_agg(k1, k2, kv, fv, vv);
+    k1: Vec(int) = [2, 1, 1, 9, 2, 1, 1];
+    k2: Vec(int) = [0, 1, 1, 0, 0, 2, 1];
+    kv: Vec(int) = [1, 1, 1, 0, 1, 1, 1];
+    fv: Vec(f64) = [10.0, 20.0, 40.0, 999.0, 30.0, 7.0, 20.0];
+    vv: Vec(int) = [1, 1, 1, 1, 1, 1, 1];
+    g = gj_groupby_agg(k1, k2, kv, fv, vv);
     loop i {
-        initial o: Vec(f64) = [];
+        initial .o: Vec(f64) = [];
         while i < g.n_groups;
         o' = o.push(gj_gf(g.g_sum, i, 0.0))
             .push(gj_gf(g.g_mean, i, 0.0))
@@ -486,27 +495,27 @@ harness_groupby_floats() -> Vec(f64) {
 harness_join_mode(mode: int) -> Vec(int) {
     // Left:  [(1,0)@0, (2,0)@1, (2,0)@2, NULL@3]
     // Right: [(2,0)@0, (2,0)@1, (3,0)@2, NULL@3]  -> SQL/pandas NULL != NULL!
-    local j = gj_merge([1, 2, 2, 2], [0, 0, 0, 0], [1, 1, 1, 0], [2, 2, 3, 2], [0, 0, 0, 0], [1, 1, 1, 0], mode);
+    j = gj_merge([1, 2, 2, 2], [0, 0, 0, 0], [1, 1, 1, 0], [2, 2, 3, 2], [0, 0, 0, 0], [1, 1, 1, 0], mode);
     loop i {
-        initial o: Vec(int) = [j.status, j.len];
+        initial .o: Vec(int) = [j.status, j.len];
         while i < j.len;
         o' = o.push(gj_gi(j.left_idx, i, -9)).push(gj_gi(j.right_idx, i, -9));
     }.o
 }
 
 harness_concat_checks() -> Vec(int) {
-    local vo = gj_concat_schema([10, 20], [0, 1], 3, [20, 30], [1, 2], 4, 0, true);
-    local vi = gj_concat_schema([10, 20], [0, 1], 3, [20, 30], [1, 2], 4, 0, false);
-    local v_bad = gj_concat_schema([10, 20], [0, 1], 3, [20, 30], [3, 2], 4, 0, true);
-    local v_dup_r = gj_concat_schema([10, 20], [0, 1], 3, [30, 30], [1, 1], 4, 0, true);
-    local v_dup_l = gj_concat_schema([10, 10], [0, 1], 3, [20, 30], [1, 2], 4, 0, true);
-    local h_ok = gj_concat_schema([10, 20], [0, 1], 5, [30], [2], 5, 1, true);
-    local h_dup_r = gj_concat_schema([10, 20], [0, 1], 5, [20], [1], 5, 1, true);
-    local h_dup_l = gj_concat_schema([10, 10], [0, 1], 5, [30], [2], 5, 1, true);
-    local h_rows = gj_concat_schema([10], [0], 5, [30], [2], 4, 1, true);
-    local g_inf = gj_groupby_agg([1, 1], [0, 0], [1, 1], [1.0 / 0.0, 1.0], [1, 1]);
-    local gs = gj_gf(g_inf.g_sum, 0, 0.0);
-    local inf_ok = if gs > 0.0 && (gs - gs) != 0.0 { 1 } else { 0 };
+    vo = gj_concat_schema([10, 20], [0, 1], 3, [20, 30], [1, 2], 4, 0, true);
+    vi = gj_concat_schema([10, 20], [0, 1], 3, [20, 30], [1, 2], 4, 0, false);
+    v_bad = gj_concat_schema([10, 20], [0, 1], 3, [20, 30], [3, 2], 4, 0, true);
+    v_dup_r = gj_concat_schema([10, 20], [0, 1], 3, [30, 30], [1, 1], 4, 0, true);
+    v_dup_l = gj_concat_schema([10, 10], [0, 1], 3, [20, 30], [1, 2], 4, 0, true);
+    h_ok = gj_concat_schema([10, 20], [0, 1], 5, [30], [2], 5, 1, true);
+    h_dup_r = gj_concat_schema([10, 20], [0, 1], 5, [20], [1], 5, 1, true);
+    h_dup_l = gj_concat_schema([10, 10], [0, 1], 5, [30], [2], 5, 1, true);
+    h_rows = gj_concat_schema([10], [0], 5, [30], [2], 4, 1, true);
+    g_inf = gj_groupby_agg([1, 1], [0, 0], [1, 1], [1.0 / 0.0, 1.0], [1, 1]);
+    gs = gj_gf(g_inf.g_sum, 0, 0.0);
+    inf_ok = if gs > 0.0 && (gs - gs) != 0.0 { 1 } else { 0 };
     [vo.status, vo.out_rows, vo.out_cols, vi.status, vi.out_cols, v_bad.status, v_dup_r.status, v_dup_l.status, h_ok.status, h_ok.out_cols, h_dup_r.status, h_dup_l.status, h_rows.status, inf_ok]
 }
 
@@ -632,12 +641,12 @@ fn r9_dataframe_windows_and_reshaping_vs_rust_oracle() -> TestRes {
         r#"
 harness_rolling_f(w: int) -> Vec(f64) {
     // Includes negatives, plateaus, interior nulls, and an all-null 3-wide region at indices 5..7.
-    local fv: Vec(f64) = [3.0, -2.0, 5.0, 0.0, 4.0, 0.0, 0.0, 0.0, 7.0, 1.0];
-    local vv: Vec(int) = [1, 1, 1, 0, 1, 0, 0, 0, 1, 1];
-    local rs = wr_rolling_sum_mean_std(fv, vv, w);
-    local rm = wr_rolling_minmax_deque(fv, vv, w);
+    fv: Vec(f64) = [3.0, -2.0, 5.0, 0.0, 4.0, 0.0, 0.0, 0.0, 7.0, 1.0];
+    vv: Vec(int) = [1, 1, 1, 0, 1, 0, 0, 0, 1, 1];
+    rs = wr_rolling_sum_mean_std(fv, vv, w);
+    rm = wr_rolling_minmax_deque(fv, vv, w);
     loop i {
-        initial o: Vec(f64) = [];
+        initial .o: Vec(f64) = [];
         while i < fv.len;
         o' = o.push(wr_gf(rs.sum, i, 0.0))
             .push(wr_gf(rs.mean, i, 0.0))
@@ -648,14 +657,14 @@ harness_rolling_f(w: int) -> Vec(f64) {
 }
 
 harness_rolling_v(w: int) -> Vec(int) {
-    local fv: Vec(f64) = [3.0, -2.0, 5.0, 0.0, 4.0, 0.0, 0.0, 0.0, 7.0, 1.0];
-    local vv: Vec(int) = [1, 1, 1, 0, 1, 0, 0, 0, 1, 1];
-    local rs = wr_rolling_sum_mean_std(fv, vv, w);
-    local rm = wr_rolling_minmax_deque(fv, vv, w);
-    local bad0 = wr_rolling_sum_mean_std(fv, vv, 0);
-    local badn = wr_rolling_minmax_deque(fv, vv, -3);
-    local out = loop i {
-        initial o: Vec(int) = [rs.status, rm.status, bad0.status, badn.status];
+    fv: Vec(f64) = [3.0, -2.0, 5.0, 0.0, 4.0, 0.0, 0.0, 0.0, 7.0, 1.0];
+    vv: Vec(int) = [1, 1, 1, 0, 1, 0, 0, 0, 1, 1];
+    rs = wr_rolling_sum_mean_std(fv, vv, w);
+    rm = wr_rolling_minmax_deque(fv, vv, w);
+    bad0 = wr_rolling_sum_mean_std(fv, vv, 0);
+    badn = wr_rolling_minmax_deque(fv, vv, -3);
+    out = loop i {
+        initial .o: Vec(int) = [rs.status, rm.status, bad0.status, badn.status];
         while i < fv.len;
         o' = o.push(wr_gi(rs.valid, i, -1)).push(wr_gi(rm.valid, i, -1));
     }.o;
@@ -663,35 +672,35 @@ harness_rolling_v(w: int) -> Vec(int) {
 }
 
 harness_series_transforms() -> Vec(f64) {
-    local fv: Vec(f64) = [2.0, 0.0, 4.0, 8.0];
-    local vv: Vec(int) = [1, 1, 1, 1];
-    local ew = wr_ewm_mean(fv, vv, 0.5);
-    local sh_p = wr_shift(fv, vv, 1);
-    local sh_n = wr_shift(fv, vv, -1);
-    local df = wr_diff(fv, vv, 1);
-    local pc = wr_pct_change(fv, vv, 1);
-    local cs = wr_cumscan(fv, vv, 0);
-    local cp = wr_cumscan([2.0, 3.0, 4.0, 5.0], vv, 1);
-    local cn = wr_cumscan([4.0, 2.0, 5.0, 1.0], vv, 2);
-    local cx = wr_cumscan([4.0, 2.0, 5.0, 1.0], vv, 3);
+    fv: Vec(f64) = [2.0, 0.0, 4.0, 8.0];
+    vv: Vec(int) = [1, 1, 1, 1];
+    ew = wr_ewm_mean(fv, vv, 0.5);
+    sh_p = wr_shift(fv, vv, 1);
+    sh_n = wr_shift(fv, vv, -1);
+    df = wr_diff(fv, vv, 1);
+    pc = wr_pct_change(fv, vv, 1);
+    cs = wr_cumscan(fv, vv, 0);
+    cp = wr_cumscan([2.0, 3.0, 4.0, 5.0], vv, 1);
+    cn = wr_cumscan([4.0, 2.0, 5.0, 1.0], vv, 2);
+    cx = wr_cumscan([4.0, 2.0, 5.0, 1.0], vv, 3);
     [
         wr_gf(ew.fv, 3, 0.0), wr_gf(sh_p.fv, 2, 0.0), wr_gf(sh_n.fv, 1, 0.0),
-        wr_gf(df.fv, 3, 0.0), wr_gf(pc.fv, 3, 0.0), wr_int_to_f64(wr_gi(pc.valid, 2, -1)),
+        wr_gf(df.fv, 3, 0.0), wr_gf(pc.fv, 3, 0.0), f64(wr_gi(pc.valid, 2, -1)),
         wr_gf(cs.fv, 3, 0.0), wr_gf(cp.fv, 3, 0.0), wr_gf(cn.fv, 3, 0.0), wr_gf(cx.fv, 3, 0.0),
     ]
 }
 
 harness_pivot_melt_explode() -> Vec(int) {
-    local pv_m = wr_pivot_table([10, 10, 20, 20], [1, 2, 1, 1], [4.0, 6.0, 10.0, 20.0], [1, 1, 1, 1], 1);
-    local ml = wr_melt([100, 200], [1.0, 2.0, 3.0, 4.0], 2);
-    local ex = wr_explode([7, 8, 9], [0, 2, 2, 3], [11, 12, 13]);
-    local ex_oob = wr_explode([7], [0, 100], [11]);
-    local ex_dec = wr_explode([7, 8], [0, 5, 2], [1, 2, 3, 4, 5]);
-    local nan_v = 0.0 / 0.0;
-    local sh_nan = wr_shift([nan_v, 2.0], [1, 1], 1);
-    local df_nan = wr_diff([nan_v, 2.0], [1, 1], 1);
-    local pc_nan = wr_pct_change([nan_v, 2.0], [1, 1], 1);
-    local pv_nan = wr_pivot_table([1, 1], [1, 1], [nan_v, 5.0], [1, 1], 0);
+    pv_m = wr_pivot_table([10, 10, 20, 20], [1, 2, 1, 1], [4.0, 6.0, 10.0, 20.0], [1, 1, 1, 1], 1);
+    ml = wr_melt([100, 200], [1.0, 2.0, 3.0, 4.0], 2);
+    ex = wr_explode([7, 8, 9], [0, 2, 2, 3], [11, 12, 13]);
+    ex_oob = wr_explode([7], [0, 100], [11]);
+    ex_dec = wr_explode([7, 8], [0, 5, 2], [1, 2, 3, 4, 5]);
+    nan_v = 0.0 / 0.0;
+    sh_nan = wr_shift([nan_v, 2.0], [1, 1], 1);
+    df_nan = wr_diff([nan_v, 2.0], [1, 1], 1);
+    pc_nan = wr_pct_change([nan_v, 2.0], [1, 1], 1);
+    pv_nan = wr_pivot_table([1, 1], [1, 1], [nan_v, 5.0], [1, 1], 0);
     [
         pv_m.status, pv_m.n_rows, pv_m.n_cols,
         wr_gi(pv_m.cell_valid, 2, 0), wr_gi(pv_m.cell_valid, 3, 1),
@@ -705,7 +714,7 @@ harness_pivot_melt_explode() -> Vec(int) {
 
 harness_swag_cancellation() -> Vec(f64) {
     // 1e17 leaves the window -> Chan two-stack SWAG preserves exact sum/mean/std!
-    local rs = wr_rolling_sum_mean_std([100000000000000000.0, 1.0, 2.0, 3.0], [1, 1, 1, 1], 2);
+    rs = wr_rolling_sum_mean_std([100000000000000000.0, 1.0, 2.0, 3.0], [1, 1, 1, 1], 2);
     [wr_gf(rs.sum, 2, 0.0), wr_gf(rs.mean, 2, 0.0), wr_gf(rs.std, 2, 0.0), wr_gf(rs.sum, 3, 0.0), wr_gf(rs.mean, 3, 0.0), wr_gf(rs.std, 3, 0.0)]
 }
 
@@ -804,23 +813,23 @@ fn r9_dataframe_io_codecs_and_matrix_ols_vs_rust_oracle() -> TestRes {
     let esc_key_json = bytes_lit("[{\"a\\nb\": 1, \"anb\": 2}, {\"anb\": 20, \"a\\nb\": 10}]");
     let src = format!(
         "{}\n\n{}\n\nharness_postel_json5_f() -> Vec(f64) {{\n\
-         local j5 = df_read_json([{json5_arr_bytes}], 3);\n\
-         local n5 = df_read_ndjson([{json5_ndj_bytes}], 2);\n\
-         local tv = iot_read_delim([{bom_crlf_tsv}], 9, true);\n\
-         local ek = df_read_json([{esc_key_json}], 2);\n\
+         j5 = df_read_json([{json5_arr_bytes}], 3);\n\
+         n5 = df_read_ndjson([{json5_ndj_bytes}], 2);\n\
+         tv = iot_read_delim([{bom_crlf_tsv}], 9, true);\n\
+         ek = df_read_json([{esc_key_json}], 2);\n\
          [df_gf(j5.fv, 0, 0.0), df_gf(j5.fv, 1, 0.0), df_gf(j5.fv, 2, 0.0), df_gf(j5.fv, 3, 0.0), df_gf(j5.fv, 4, 0.0), \
           df_gf(n5.fv, 0, 0.0), df_gf(n5.fv, 1, 0.0), df_gf(n5.fv, 2, 0.0), \
           iot_gf(tv.fv, 0, 0.0), iot_gf(tv.fv, 1, 0.0), iot_gf(tv.fv, 2, 0.0), df_gf(ek.fv, 2, 0.0), df_gf(ek.fv, 3, 0.0)]\n\
          }}\n\
          harness_postel_json5_meta() -> Vec(int) {{\n\
-         local j5 = df_read_json([{json5_arr_bytes}], 3);\n\
-         local n5 = df_read_ndjson([{json5_ndj_bytes}], 2);\n\
-         local tv = iot_read_delim([{bom_crlf_tsv}], 9, true);\n\
-         local ek = df_read_json([{esc_key_json}], 2);\n\
-         local bad_cmt = df_read_json([91, 47, 42, 123, 97, 58, 49, 125, 93], 1);\n\
-         local bi1 = df_read_json([{bad_inf_json}], 1); local bi2 = df_read_json([{bad_inf2_json}], 1);\n\
-         local bk1 = df_read_json([{bad_key1_json}], 1); local bk2 = df_read_ndjson([{bad_key2_ndj}], 1);\n\
-         local bi3 = iot_read_delim([{bad_inf_csv}], 44, true);\n\
+         j5 = df_read_json([{json5_arr_bytes}], 3);\n\
+         n5 = df_read_ndjson([{json5_ndj_bytes}], 2);\n\
+         tv = iot_read_delim([{bom_crlf_tsv}], 9, true);\n\
+         ek = df_read_json([{esc_key_json}], 2);\n\
+         bad_cmt = df_read_json([91, 47, 42, 123, 97, 58, 49, 125, 93], 1);\n\
+         bi1 = df_read_json([{bad_inf_json}], 1); bi2 = df_read_json([{bad_inf2_json}], 1);\n\
+         bk1 = df_read_json([{bad_key1_json}], 1); bk2 = df_read_ndjson([{bad_key2_ndj}], 1);\n\
+         bi3 = iot_read_delim([{bad_inf_csv}], 44, true);\n\
          [j5.status, j5.n_rows, df_gi(j5.valid, 5, 1), n5.status, n5.n_rows, df_gi(n5.valid, 3, 1), tv.status, tv.n_rows, iot_gi(tv.valid, 3, 1), bad_cmt.status, bi1.status, bi2.status, bk1.status, bk2.status, bi3.status, ek.status]\n\
          }}\n\
          harness_strict_json_emit() -> Vec(int) = df_write_json_i(2, 2, [16, 5, -16, 0], [1, 1, 1, 0]);\n\
@@ -832,34 +841,34 @@ fn r9_dataframe_io_codecs_and_matrix_ols_vs_rust_oracle() -> TestRes {
 harness_io_codecs() -> Vec(int) {
     // CSV with header, quoted number, null, NaN; ragged row rejected (-2).
     // "a,b\n\"12.5\",null\n-3.25,NaN\n"
-    local csv_ok = iot_read_delim([97, 44, 98, 10, 34, 49, 50, 46, 53, 34, 44, 110, 117, 108, 108, 10, 45, 51, 46, 50, 53, 44, 78, 97, 78, 10], 44, true);
+    csv_ok = iot_read_delim([97, 44, 98, 10, 34, 49, 50, 46, 53, 34, 44, 110, 117, 108, 108, 10, 45, 51, 46, 50, 53, 44, 78, 97, 78, 10], 44, true);
     // Ragged row: "a,b\n1,2,3\n"
-    local csv_rag = iot_read_delim([97, 44, 98, 10, 49, 44, 50, 44, 51, 10], 44, true);
+    csv_rag = iot_read_delim([97, 44, 98, 10, 49, 44, 50, 44, 51, 10], 44, true);
     // TSV round-trip.
-    local tsv_b = iot_to_delim_i(2, 2, [-10, 25, 0, 40], [1, 1, 0, 1], 9, true);
-    local tsv_t = iot_read_delim(tsv_b, 9, true);
+    tsv_b = iot_to_delim_i(2, 2, [-10, 25, 0, 40], [1, 1, 0, 1], 9, true);
+    tsv_t = iot_read_delim(tsv_b, 9, true);
     // NDJSON round-trip & malformed rejection.
-    local ndj_b = df_write_ndjson_i(2, 2, [7, 0, -4, 9], [1, 0, 1, 1]);
-    local ndj_t = df_read_ndjson(ndj_b, 2);
-    local ndj_bad = df_read_ndjson([123, 34, 99, 48, 34, 58, 49, 125, 10], 2);
+    ndj_b = df_write_ndjson_i(2, 2, [7, 0, -4, 9], [1, 0, 1, 1]);
+    ndj_t = df_read_ndjson(ndj_b, 2);
+    ndj_bad = df_read_ndjson([123, 34, 99, 48, 34, 58, 49, 125, 10], 2);
     // Lossless 64-bit ZDF1 wire round-trip (including extreme signed 64-bit ints!) & 1-bit flip rejection.
-    local extreme: Vec(int) = [-9223372036854775807, 9223372036854775807, -5000000000, 0];
-    local wire = iot_to_columnar_wire(2, 2, [0, 0], extreme, [1, 1, 1, 0]);
-    local tw = iot_read_columnar_wire(wire);
-    local flipped = wire.set(16, bitXor(iot_gi(wire, 16, 0), 1)) else #outOfBounds -> wire;
-    local tw_bad = iot_read_columnar_wire(flipped);
+    extreme: Vec(int) = [-9223372036854775807, 9223372036854775807, -5000000000, 0];
+    wire = iot_to_columnar_wire(2, 2, [0, 0], extreme, [1, 1, 1, 0]);
+    tw = iot_read_columnar_wire(wire);
+    flipped = wire.set(16, bitXor(iot_gi(wire, 16, 0), 1)) else #outOfBounds -> wire;
+    tw_bad = iot_read_columnar_wire(flipped);
     // Tagged row-table fail-closed checks (dtype conflict, str tag 4, bad bool 2, >53-bit int, NaN float -> valid=0).
-    local tg_ok = iot_import_tagged_table([2, 3, 0, 3], [5, 0, 0, 0], [0.0, 2.5, 0.0, 0.0 / 0.0], 2, 2);
-    local tg_bad = iot_import_tagged_table([2, 3, 3, 3], [5, 0, 0, 0], [0.0, 2.5, 1.0, 4.5], 2, 2);
-    local tg_str = iot_import_tagged_table([4], [0], [0.0], 1, 1);
-    local tg_bool = iot_import_tagged_table([1], [2], [0.0], 1, 1);
-    local tg_big = iot_import_tagged_table([2], [9007199254740993], [0.0], 1, 1);
+    tg_ok = iot_import_tagged_table([2, 3, 0, 3], [5, 0, 0, 0], [0.0, 2.5, 0.0, 0.0 / 0.0], 2, 2);
+    tg_bad = iot_import_tagged_table([2, 3, 3, 3], [5, 0, 0, 0], [0.0, 2.5, 1.0, 4.5], 2, 2);
+    tg_str = iot_import_tagged_table([4], [0], [0.0], 1, 1);
+    tg_bool = iot_import_tagged_table([1], [2], [0.0], 1, 1);
+    tg_big = iot_import_tagged_table([2], [9007199254740993], [0.0], 1, 1);
     // ZDF1 wire adversarial checks: u32 overflow header, out-of-range byte 256, invalid dtype 9.
-    local w_ovf = iot_read_columnar_wire([90, 68, 70, 49, 1, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0]);
-    local w_byte = iot_read_columnar_wire(wire.set(13, 256) else #outOfBounds -> wire);
-    local w_dt = iot_to_columnar_wire(1, 1, [9], [1], [1]);
-    local plan_ok = df_validate_pipeline([1, 2, 3], [0, 1, 5], [10, 10, 10], DF_JOIN_OUTER(), 32, DF_FMT_COLUMNAR_WIRE());
-    local plan_dup = df_validate_pipeline([1, 2, 1], [0, 1, 5], [10, 10, 10], DF_JOIN_OUTER(), 32, DF_FMT_COLUMNAR_WIRE());
+    w_ovf = iot_read_columnar_wire([90, 68, 70, 49, 1, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0]);
+    w_byte = iot_read_columnar_wire(wire.set(13, 256) else #outOfBounds -> wire);
+    w_dt = iot_to_columnar_wire(1, 1, [9], [1], [1]);
+    plan_ok = df_validate_pipeline([1, 2, 3], [0, 1, 5], [10, 10, 10], DF_JOIN_OUTER(), 32, DF_FMT_COLUMNAR_WIRE());
+    plan_dup = df_validate_pipeline([1, 2, 1], [0, 1, 5], [10, 10, 10], DF_JOIN_OUTER(), 32, DF_FMT_COLUMNAR_WIRE());
     [
         csv_ok.status, csv_ok.n_rows, csv_ok.n_cols, iot_gi(csv_ok.valid, 0, 0), iot_gi(csv_ok.valid, 1, 1), iot_gi(csv_ok.valid, 3, 1),
         csv_rag.status, tsv_t.status, tsv_t.n_rows, ndj_t.status, ndj_bad.status,
@@ -874,29 +883,29 @@ harness_io_codecs() -> Vec(int) {
 
 harness_matrix_and_ols() -> Vec(f64) {
     // 2x3 * 3x2 matmul + zscore + cov + corr + 3-feature OLS (`y = 1.5 + 2.0*x1 - 0.5*x2`).
-    local a = iot_df_to_matrix([1.0, 2.0, 3.0, 4.0, 5.0, 6.0], [1, 1, 1, 1, 1, 1], 2, 3);
-    local b = iot_df_to_matrix([7.0, 8.0, 9.0, 10.0, 11.0, 12.0], [1, 1, 1, 1, 1, 1], 3, 2);
-    local mm = iot_matmul(a, b);
-    local xm = iot_df_to_matrix(
+    a = iot_df_to_matrix([1.0, 2.0, 3.0, 4.0, 5.0, 6.0], [1, 1, 1, 1, 1, 1], 2, 3);
+    b = iot_df_to_matrix([7.0, 8.0, 9.0, 10.0, 11.0, 12.0], [1, 1, 1, 1, 1, 1], 3, 2);
+    mm = iot_matmul(a, b);
+    xm = iot_df_to_matrix(
         [1.0, 0.0, 1.0,  1.0, 1.0, 0.0,  1.0, 2.0, 1.0,  1.0, 3.0, 4.0,  1.0, 4.0, 2.0],
         [1, 1, 1,  1, 1, 1,  1, 1, 1,  1, 1, 1,  1, 1, 1],
         5, 3
     );
-    local y: Vec(f64) = [1.0, 3.5, 5.0, 5.5, 8.5];
-    local ols = iot_ols_fit(xm, y);
-    local bad_m = iot_df_to_matrix([1.0, 0.0], [1, 0], 1, 2);
-    local feat = iot_df_to_matrix([1.0, 2.0,  2.0, 5.0,  3.0, 4.0,  4.0, 9.0], [1, 1, 1, 1, 1, 1, 1, 1], 4, 2);
-    local zs = iot_zscore(feat);
-    local cv = iot_cov_or_corr(feat, false);
-    local cr = iot_cov_or_corr(feat, true);
-    local sing = iot_ols_fit(iot_df_to_matrix([1.0, 2.0, 2.0, 4.0, 3.0, 6.0], [1, 1, 1, 1, 1, 1], 3, 2), [1.0, 2.0, 3.0]);
-    local y_nan = iot_ols_fit(xm, [1.0, 0.0 / 0.0, 5.0, 5.5, 8.5]);
-    local y_inf = iot_ols_fit(xm, [1.0, 1.0 / 0.0, 5.0, 5.5, 8.5]);
-    local c_ols = iot_ols_fit(iot_df_to_matrix([1.0, 2.0, 3.0], [1, 1, 1], 3, 1), [5.0, 5.0, 5.0]);
+    y: Vec(f64) = [1.0, 3.5, 5.0, 5.5, 8.5];
+    ols = iot_ols_fit(xm, y);
+    bad_m = iot_df_to_matrix([1.0, 0.0], [1, 0], 1, 2);
+    feat = iot_df_to_matrix([1.0, 2.0,  2.0, 5.0,  3.0, 4.0,  4.0, 9.0], [1, 1, 1, 1, 1, 1, 1, 1], 4, 2);
+    zs = iot_zscore(feat);
+    cv = iot_cov_or_corr(feat, false);
+    cr = iot_cov_or_corr(feat, true);
+    sing = iot_ols_fit(iot_df_to_matrix([1.0, 2.0, 2.0, 4.0, 3.0, 6.0], [1, 1, 1, 1, 1, 1], 3, 2), [1.0, 2.0, 3.0]);
+    y_nan = iot_ols_fit(xm, [1.0, 0.0 / 0.0, 5.0, 5.5, 8.5]);
+    y_inf = iot_ols_fit(xm, [1.0, 1.0 / 0.0, 5.0, 5.5, 8.5]);
+    c_ols = iot_ols_fit(iot_df_to_matrix([1.0, 2.0, 3.0], [1, 1, 1], 3, 1), [5.0, 5.0, 5.0]);
     [
         iot_gf(mm.data, 0, 0.0), iot_gf(mm.data, 1, 0.0), iot_gf(mm.data, 2, 0.0), iot_gf(mm.data, 3, 0.0),
         iot_gf(ols.beta, 0, 0.0), iot_gf(ols.beta, 1, 0.0), iot_gf(ols.beta, 2, 0.0), ols.r2,
-        iot_int_to_f64(bad_m.status), iot_int_to_f64(sing.status), iot_int_to_f64(y_nan.status), iot_int_to_f64(y_inf.status), c_ols.r2,
+        f64(bad_m.status), f64(sing.status), f64(y_nan.status), f64(y_inf.status), c_ols.r2,
         iot_gf(zs.data, 0, 0.0) + iot_gf(zs.data, 2, 0.0) + iot_gf(zs.data, 4, 0.0) + iot_gf(zs.data, 6, 0.0),
         iot_gf(cv.data, 0, 0.0), iot_gf(cv.data, 1, 0.0), iot_gf(cr.data, 0, 0.0), iot_gf(cr.data, 3, 0.0),
     ]

@@ -3,228 +3,332 @@ import crypto.{valid_octets};
 
 /// DER tag and half-open content range. A negative tag marks an invalid cursor.
 struct DerItem { tag: int, start: int, end: int }
+
 /// Constructs an element cursor.
 local der_item(tag: int, start: int, end: int) -> DerItem = { tag: tag, start: start, end: end };
+
 /// Parsed certificate metadata. Times are UTC integers in YYYYMMDDhhmmss form.
-struct TlsCertificate { cn: [int], dns: [[int]], before: int, after: int, algorithm: [int], public_key: [int] }
+struct TlsCertificate {
+  cn: [int],
+  dns: [[int]],
+  before: int,
+  after: int,
+  algorithm: [int],
+  public_key: [int],
+}
 
 /// Reads a byte within an already bounded input.
 local der_at(b: [int], p: int) -> int = b[p] else #outOfBounds -> -1;
+
 /// Copies the contents of an element.
-local der_bytes(b: [int], p: int, end: int) -> [int] = b.slice(p,end);
+local der_bytes(b: [int], p: int, end: int) -> [int] = b.slice(p, end);
+
 /// Constructs a failed cursor with the parent limit as its next position.
-local der_bad(limit: int) -> DerItem = der_item(-1,limit,limit);
+local der_bad(limit: int) -> DerItem = der_item(-1, limit, limit);
+
 /// Reads one of the three possible definite lengths in a certificate of at most 16384 bytes.
 local der_read(b: [int], p: int, limit: int) -> DerItem {
-    local tag = der_at(b,p);
-    local lead = der_at(b,p + 1);
-    local count = if lead < 128 { 0 } else { lead - 128 };
-    local hi = der_at(b,p + 2);
-    local n = if count == 0 { lead } else if count == 1 { hi } else { hi * 256 + der_at(b,p + 3) };
-    local start = p + 2 + count;
-    local length_ok = lead is int[0..=127] || (lead == 129 && n >= 128) || (lead == 130 && n >= 256);
-    if p >= 0 && tag > 0 && bitAnd(tag,31) != 31 && length_ok && start + n <= limit && limit <= b.len() {
-        der_item(tag,start,start + n)
-    } else { der_bad(limit) }
+  tag = der_at(b, p);
+  lead = der_at(b, p + 1);
+  count = if lead < 128 { 0 } else { lead - 128 };
+  hi = der_at(b, p + 2);
+  n = if count == 0 { lead } else if count == 1 { hi } else { hi * 256 + der_at(b, p + 3) };
+  start = p + 2 + count;
+  length_ok = lead is int[0..=127] || lead == 129 && n >= 128 || lead == 130 && n >= 256;
+  if p >= 0 && tag > 0 && bitAnd(tag, 31) != 31 && length_ok && start + n <= limit && limit <= b.len() {
+    der_item(tag, start, start + n)
+  } else { der_bad(limit) }
 }
 
 /// Reads the first nested element within its parent.
-local der_child(b: [int], parent: DerItem) -> DerItem = der_read(b,parent.start,parent.end);
+local der_child(b: [int], parent: DerItem) -> DerItem = der_read(b, parent.start, parent.end);
+
 /// Reads the sibling immediately following an element.
-local der_next(b: [int], previous: DerItem, parent: DerItem) -> DerItem = der_read(b,previous.end,parent.end);
+local der_next(b: [int], previous: DerItem, parent: DerItem) -> DerItem = der_read(
+  b,
+  previous.end,
+  parent.end,
+);
+
 /// Gets the content length of a checked element.
 local der_size(v: DerItem) -> int = v.end - v.start;
 
 /// Tests a three-byte OID value.
-local der_oid3(b: [int], v: DerItem, last: int, middle: int) -> bool =
-    v.tag == 6 && der_size(v) == 3 && der_at(b,v.start) == 85 && der_at(b,v.start + 1) == middle && der_at(b,v.start + 2) == last;
+local der_oid3(b: [int], v: DerItem, last: int, middle: int) -> bool = v.tag == 6
+  && der_size(v) == 3
+  && der_at(b, v.start) == 85
+  && der_at(b, v.start + 1) == middle
+  && der_at(b, v.start + 2) == last;
+
 /// Checks canonical base-128 components of an object identifier.
 local der_oid(b: [int], v: DerItem) -> bool {
-    local end = v.end;
-    local lp = loop {
-        initial pos = v.start;
-        while pos < end && (der_at(b,pos) != 128 || (pos > v.start && der_at(b,pos - 1) >= 128));
-        pos' = pos + 1;
-    };
-    v.tag == 6 && der_size(v) > 0 && lp.pos == end && der_at(b,end - 1) < 128
+  end = v.end;
+  lp = loop {
+    initial .pos = v.start;
+    while pos < end && (der_at(b, pos) != 128 || pos > v.start && der_at(b, pos - 1) >= 128);
+    pos' = pos + 1;
+  };
+  v.tag == 6 && der_size(v) > 0 && lp.pos == end && der_at(b, end - 1) < 128
 }
+
 /// Validates DER primitive encodings encountered during the bounded tree walk.
 local der_primitive(b: [int], v: DerItem) -> bool {
-    local n = der_size(v);
-    local first = der_at(b,v.start);
-    if v.tag == 1 { n == 1 && (first == 0 || first == 255) }
-    else if v.tag == 2 || v.tag == 10 {
-        local second = der_at(b,v.start + 1);
-        n > 0 && (n == 1 || ((first != 0 || second >= 128) && (first != 255 || second < 128)))
-    } else if v.tag == 3 {
-        n > 0 && first <= 7 && (if n == 1 { first == 0 } else {
-            bitAnd(der_at(b,v.end - 1),shl(1,if first < 0 { 0 } else { first }) - 1) == 0
-        })
-    } else if v.tag == 5 { n == 0 }
-    else if v.tag == 6 { der_oid(b,v) }
-    else { v.tag != 16 && v.tag != 17 }
+  n = der_size(v);
+  first = der_at(b, v.start);
+  if v.tag == 1 { n == 1 && (first == 0 || first == 255) } else if v.tag == 2 || v.tag == 10 {
+    second = der_at(b, v.start + 1);
+    n > 0 && (n == 1 || (first != 0 || second >= 128) && (first != 255 || second < 128))
+  } else if v.tag == 3 {
+    n > 0
+      && first <= 7
+      && if n == 1 { first == 0 } else {
+        bitAnd(der_at(b, v.end - 1), shl(1, if first < 0 { 0 } else { first }) - 1) == 0
+      }
+  } else if v.tag == 5 { n == 0 } else if v.tag == 6 { der_oid(b, v) } else { v.tag != 16 && v.tag != 17 }
 }
+
 /// Checks all constructed children including optional algorithm parameters.
 local der_tree(b: [int]) -> bool {
-    local lp = loop {
-        initial pos = 0; initial ends: [int] = [b.len()];
-        while pos >= 0 && ends.len() > 0;
-        local last = ends.len() - 1; local bound = ends[last] else #outOfBounds -> -1;
-        local closing = pos == bound; local v = der_read(b,pos,bound);
-        local tag = v.tag; local constructed = tag >= 0 && bitAnd(tag,32) != 0;
-        local valid = if constructed { tag is int[48..=49,160..=255] } else { tag > 0 && der_primitive(b,v) };
-        pos' = if closing { pos } else if !valid { -1 } else if constructed { v.start } else { v.end };
-        ends' = if closing { match ends.pop() { #empty -> ends, popped -> popped[0] } } else if constructed { ends.push(v.end) } else { ends };
-    };
-    lp.pos == b.len()
+  lp = loop {
+    initial .pos = 0;
+    initial ends: [int] = [b.len()];
+    while pos >= 0 && ends.len() > 0;
+    last = ends.len() - 1;
+    bound = ends[last] else #outOfBounds -> -1;
+    closing = pos == bound;
+    v = der_read(b, pos, bound);
+    tag = v.tag;
+    constructed = tag >= 0 && bitAnd(tag, 32) != 0;
+    valid = if constructed { tag is int[48..=49, 160..=255] } else { tag > 0 && der_primitive(b, v) };
+    pos' = if closing { pos } else if !valid { -1 } else if constructed { v.start } else { v.end };
+    ends' = if closing { match ends.pop() { #empty -> ends, popped -> popped[0] } } else if constructed {
+      ends.push(v.end)
+    } else { ends };
+  };
+  lp.pos == b.len()
 }
+
 /// Checks an AlgorithmIdentifier and returns its OID.
 local der_algorithm(b: [int], v: DerItem) -> DerItem {
-    local oid = der_child(b,v);
-    local param = der_next(b,oid,v);
-    if v.tag == 48 && oid.tag == 6 && (oid.end == v.end || (param.tag > 0 && param.end == v.end)) { oid } else { der_bad(v.end) }
+  oid = der_child(b, v);
+  param = der_next(b, oid, v);
+  if v.tag == 48 && oid.tag == 6 && (oid.end == v.end || param.tag > 0 && param.end == v.end) { oid } else {
+    der_bad(v.end)
+  }
 }
+
 /// Extracts one AttributeTypeAndValue, retaining the last supported CN.
 local der_attribute(b: [int], attr: DerItem, previous: DerItem) -> DerItem {
-    local oid = der_child(b,attr); local val = der_next(b,oid,attr);
-    if attr.tag != 48 || oid.tag != 6 || val.tag < 1 || val.end != attr.end { der_bad(attr.end) }
-    else if !der_oid3(b,oid,3,4) { previous }
-    else if (val.tag == 12 || val.tag == 19) && der_size(val) > 0 { val }
-    else { der_bad(attr.end) }
+  oid = der_child(b, attr);
+  val = der_next(b, oid, attr);
+  if attr.tag != 48 || oid.tag != 6 || val.tag < 1 || val.end != attr.end {
+    der_bad(attr.end)
+  } else if !der_oid3(b, oid, 3, 4) { previous } else if (val.tag == 12 || val.tag == 19)
+    && der_size(val) > 0 { val } else { der_bad(attr.end) }
 }
+
 /// Walks the SETs and their AttributeTypeAndValue sequences in order.
 local der_name(b: [int], name: DerItem) -> DerItem {
-    local end = name.end;
-    local lp = loop {
-        initial pos = name.start; initial set_end = name.start; initial cn = der_item(0,0,0);
-        while pos < end && cn.tag >= 0;
-        local new_set = pos == set_end;
-        local item = der_read(b,pos,if new_set { end } else { set_end });
-        set_end' = if new_set { item.end } else { set_end };
-        pos' = if new_set { item.start } else { item.end };
-        cn' = if !new_set { der_attribute(b,item,cn) }
-            else if item.tag == 49 && der_size(item) > 0 { cn } else { der_bad(end) };
-    };
-    if name.tag == 48 { lp.cn } else { der_bad(end) }
+  end = name.end;
+  lp = loop {
+    initial pos = name.start;
+    initial set_end = name.start;
+    initial .cn = der_item(0, 0, 0);
+    while pos < end && cn.tag >= 0;
+    new_set = pos == set_end;
+    item = der_read(b, pos, if new_set { end } else { set_end });
+    set_end' = if new_set { item.end } else { set_end };
+    pos' = if new_set { item.start } else { item.end };
+    cn' = if !new_set { der_attribute(b, item, cn) } else if item.tag == 49 && der_size(item) > 0 {
+      cn
+    } else { der_bad(end) };
+  };
+  if name.tag == 48 { lp.cn } else { der_bad(end) }
 }
+
 /// Reads two ASCII decimal digits or returns an invalid marker.
 local der_pair(b: [int], p: int) -> int {
-    local a = der_at(b,p) - 48; local z = der_at(b,p + 1) - 48;
-    if a is int[0..=9] && z is int[0..=9] { a * 10 + z } else { -1 }
+  a = der_at(b, p) - 48;
+  z = der_at(b, p + 1) - 48;
+  if a is int[0..=9] && z is int[0..=9] { a * 10 + z } else { -1 }
 }
+
 /// Decodes a calendar-valid UTC or generalized time ending in Z.
 local der_time(b: [int], v: DerItem) -> int {
-    local digits = if v.tag == 23 { 2 } else { 4 };
-    local p = v.start + digits;
-    local yy = der_pair(b,p - 2);
-    local century = if digits == 4 { der_pair(b,p - 4) } else if yy < 50 { 20 } else { 19 };
-    local year = 100 * century + yy;
-    local m = der_pair(b,p); local day = der_pair(b,p + 2);
-    local h = der_pair(b,p + 4); local min = der_pair(b,p + 6); local s = der_pair(b,p + 8);
-    local leap = year mod 4 == 0 && (year mod 100 != 0 || year mod 400 == 0);
-    local days = if m == 2 { if leap { 29 } else { 28 } } else if m is int[4..=4,6..=6,9..=9,11..=11] { 30 } else { 31 };
-    if (v.tag != 23 && v.tag != 24) || der_size(v) != digits + 11 || der_at(b,v.end - 1) != 90
-        || yy < 0 || century < 0 || year <= 0 || !(m is int[1..=12]) || day < 1 || day > days || !(h is int[0..=23])
-        || !(min is int[0..=59]) || !(s is int[0..=59]) { -1 }
-    else { ((((year * 100 + m) * 100 + day) * 100 + h) * 100 + min) * 100 + s }
+  digits = if v.tag == 23 { 2 } else { 4 };
+  p = v.start + digits;
+  yy = der_pair(b, p - 2);
+  century = if digits == 4 { der_pair(b, p - 4) } else if yy < 50 { 20 } else { 19 };
+  year = 100 * century + yy;
+  m = der_pair(b, p);
+  day = der_pair(b, p + 2);
+  h = der_pair(b, p + 4);
+  min = der_pair(b, p + 6);
+  s = der_pair(b, p + 8);
+  leap = year mod 4 == 0 && (year mod 100 != 0 || year mod 400 == 0);
+  days = if m == 2 { if leap { 29 } else { 28 } } else if m is int[4..=4, 6..=6, 9..=9, 11..=11] { 30 } else {
+    31
+  };
+  if v.tag != 23 && v.tag != 24
+    || der_size(v) != digits + 11
+    || der_at(b, v.end - 1) != 90
+    || yy < 0
+    || century < 0
+    || year <= 0
+    || !(m is int[1..=12])
+    || day < 1
+    || day > days
+    || !(h is int[0..=23])
+    || !(min is int[0..=59])
+    || !(s is int[0..=59]) { -1 } else { ((((year * 100 + m) * 100 + day) * 100 + h) * 100 + min) * 100 + s }
 }
+
 /// Validates the primitive part of a GeneralName.
 local der_general_name(b: [int], v: DerItem) -> bool {
-    local tag = v.tag;
-    local n = der_size(v);
-    if n < 1 { false }
-    else if tag is int[129..=130,134..=134] {
-        local chars = loop j {
-            initial good = true; while j < n && good;
-            good' = der_at(b,v.start + j) is int[1..=127];
-        };
-        chars.good
-    } else if tag == 135 { n == 4 || n == 16 }
-    else { tag is int[136..=136,160..=160,163..=165] }
+  tag = v.tag;
+  n = der_size(v);
+  if n < 1 { false } else if tag is int[129..=130, 134..=134] {
+    chars = loop j {
+      initial .good = true;
+      while j < n && good;
+      good' = der_at(b, v.start + j) is int[1..=127];
+    };
+    chars.good
+  } else if tag == 135 { n == 4 || n == 16 } else { tag is int[136..=136, 160..=160, 163..=165] }
 }
+
 /// Reads DNS GeneralNames from the octet string encapsulating SubjectAltName.
 local der_dns(b: [int], oct: DerItem) -> [[int]] | #tlsBadCertificate {
-    local seq = der_child(b,oct);
-    local lp = loop {
-        initial p = seq.start; initial names: [[int]] = []; initial ok = true;
-        while p < seq.end && ok;
-        local v = der_read(b,p,seq.end);
-        ok' = der_general_name(b,v);
-        names' = if v.tag == 130 { names.push(der_bytes(b,v.start,v.end)) } else { names };
-        p' = v.end;
-    };
-    if seq.tag == 48 && seq.end == oct.end && seq.start < seq.end && lp.ok { lp.names } else { #tlsBadCertificate }
+  seq = der_child(b, oct);
+  lp = loop {
+    initial p = seq.start;
+    initial .names: [[int]] = [];
+    initial .ok = true;
+    while p < seq.end && ok;
+    v = der_read(b, p, seq.end);
+    ok' = der_general_name(b, v);
+    names' = if v.tag == 130 { names.push(der_bytes(b, v.start, v.end)) } else { names };
+    p' = v.end;
+  };
+  if seq.tag == 48 && seq.end == oct.end && seq.start < seq.end && lp.ok { lp.names } else {
+    #tlsBadCertificate
+  }
 }
+
 /// Returns the wrapped extension OCTET STRING. A present critical flag must be DER TRUE.
 local der_extension_value(b: [int], e: DerItem, oid: DerItem) -> DerItem {
-    local field = der_next(b,oid,e);
-    local critical = field.tag == 1;
-    local val = if critical { der_next(b,field,e) } else { field };
-    if e.tag == 48 && oid.tag == 6 && val.tag == 4 && val.end == e.end
-        && (!critical || (der_size(field) == 1 && der_at(b,field.start) == 255)) { val }
-    else { der_bad(e.end) }
+  field = der_next(b, oid, e);
+  critical = field.tag == 1;
+  val = if critical { der_next(b, field, e) } else { field };
+  if e.tag == 48
+    && oid.tag == 6
+    && val.tag == 4
+    && val.end == e.end
+    && (!critical || der_size(field) == 1 && der_at(b, field.start) == 255) { val } else { der_bad(e.end) }
 }
+
 /// Validates the v3 extension list and decodes SAN once after checking all OIDs for duplicates.
 local der_extensions(b: [int], wrapper: DerItem) -> [[int]] | #tlsBadCertificate {
-    local seq = der_child(b,wrapper);
-    local end = seq.end;
-    local lp = loop {
-        initial p = seq.start; initial san = der_item(0,0,0); initial seen: Map([int],bool) = Map();
-        while p >= 0 && p < end;
-        local e = der_read(b,p,end); local oid = der_child(b,e); local val = der_extension_value(b,e,oid);
-        local id = der_bytes(b,oid.start,oid.end);
-        p' = if val.tag < 0 || seen.contains(id) { -1 } else { e.end };
-        san' = if id == [85,29,17] { val } else { san };
-        seen' = seen.set(id,true);
-    };
-    if wrapper.tag != 163 || seq.tag != 48 || end != wrapper.end || der_size(seq) < 1 || lp.p != end { #tlsBadCertificate }
-    else if lp.san.tag == 0 { [] } else { der_dns(b,lp.san) }
+  seq = der_child(b, wrapper);
+  end = seq.end;
+  lp = loop {
+    initial .p = seq.start;
+    initial .san = der_item(0, 0, 0);
+    initial seen: Map([int], bool) = Map();
+    while p >= 0 && p < end;
+    e = der_read(b, p, end);
+    oid = der_child(b, e);
+    val = der_extension_value(b, e, oid);
+    id = der_bytes(b, oid.start, oid.end);
+    p' = if val.tag < 0 || seen.contains(id) { -1 } else { e.end };
+    san' = if id == [85, 29, 17] { val } else { san };
+    seen' = seen.set(id, true);
+  };
+  if wrapper.tag != 163 || seq.tag != 48 || end != wrapper.end || der_size(seq) < 1 || lp.p != end {
+    #tlsBadCertificate
+  } else if lp.san.tag == 0 { [] } else { der_dns(b, lp.san) }
 }
+
 /// Checks the BIT STRING that contains the public key or signature.
-local der_bits(b: [int], v: DerItem) -> bool = v.tag == 3 && der_size(v) >= 2 && der_at(b,v.start) == 0;
+local der_bits(b: [int], v: DerItem) -> bool = v.tag == 3 && der_size(v) >= 2 && der_at(b, v.start) == 0;
+
 /// Validates a strictly positive X.509 serial within the 20-byte limit. The tree pass checks minimal DER.
 local der_serial(b: [int], serial: DerItem) -> bool {
-    local first = der_at(b,serial.start); local n = der_size(serial);
-    serial.tag == 2 && n is int[1..=20] && first < 128 && (n > 1 || first != 0)
+  first = der_at(b, serial.start);
+  n = der_size(serial);
+  serial.tag == 2 && n is int[1..=20] && first < 128 && (n > 1 || first != 0)
 }
+
 /// Parses one complete DER certificate and its TBSCertificate fields.
 tls_parse_certificate(b: [int]) -> TlsCertificate | #tlsBadCertificate {
-    if b.len() < 2 || b.len() > 16384 || !valid_octets(b) || !der_tree(b) { #tlsBadCertificate }
-    else { der_certificate_body(b) }
+  if b.len() < 2 || b.len() > 16384 || !valid_octets(b) || !der_tree(b) { #tlsBadCertificate } else {
+    der_certificate_body(b)
+  }
 }
+
 /// Reads any trailing extensions of a v3 certificate; older versions cannot carry them.
-local der_certificate_dns(b: [int], spki: DerItem, tbs: DerItem, version: int) -> [[int]] | #tlsBadCertificate {
-    if spki.end == tbs.end { [] }
-    else {
-        local ext = der_next(b,spki,tbs);
-        if version != 2 || ext.end != tbs.end { #tlsBadCertificate } else { der_extensions(b,ext) }
-    }
+local der_certificate_dns(b: [int], spki: DerItem, tbs: DerItem, version: int) -> [[int]]
+  | #tlsBadCertificate {
+  if spki.end == tbs.end { [] } else {
+    ext = der_next(b, spki, tbs);
+    if version != 2 || ext.end != tbs.end { #tlsBadCertificate } else { der_extensions(b, ext) }
+  }
 }
+
 /// Decodes a bounded TLS certificate after octet validation.
 local der_certificate_body(b: [int]) -> TlsCertificate | #tlsBadCertificate {
-    local cert = der_child(b,der_item(48,0,b.len())); local tbs = der_child(b,cert);
-    local algo = der_next(b,tbs,cert); local signature = der_next(b,algo,cert);
-    local first = der_child(b,tbs); local version = der_child(b,first);
-    local serial = if first.tag == 160 { der_next(b,first,tbs) } else { first };
-    local sig = der_next(b,serial,tbs); local issuer = der_next(b,sig,tbs);
-    local validity = der_next(b,issuer,tbs); local subject = der_next(b,validity,tbs);
-    local spki = der_next(b,subject,tbs); local pk_alg = der_child(b,spki);
-    local key = der_next(b,pk_alg,spki); local oid = der_algorithm(b,pk_alg);
-    local a = der_child(b,validity); local z = der_next(b,a,validity);
-    local before = der_time(b,a); local after = der_time(b,z); local cn = der_name(b,subject);
-    local ver = if first.tag == 160 { der_at(b,version.start) } else { 0 };
-    if cert.tag != 48 || cert.end != b.len() || tbs.tag != 48 || der_algorithm(b,algo).tag < 0
-        || !der_bits(b,signature) || signature.end != cert.end || sig.tag != 48
-        || der_bytes(b,sig.start,sig.end) != der_bytes(b,algo.start,algo.end)
-        || (first.tag == 160 && (version.tag != 2 || version.end != first.end || der_size(version) != 1 || ver < 1 || ver > 2))
-        || !der_serial(b,serial)
-        || der_name(b,issuer).tag < 0 || validity.tag != 48 || before < 0 || after < before || z.end != validity.end
-        || cn.tag < 0 || spki.tag != 48 || oid.tag < 0 || !der_bits(b,key) || key.end != spki.end { #tlsBadCertificate }
-    else {
-        match der_certificate_dns(b,spki,tbs,ver) {
-            #tlsBadCertificate -> #tlsBadCertificate,
-            names -> ({ cn: der_bytes(b,cn.start,cn.end), dns: names, before: before, after: after,
-                algorithm: der_bytes(b,oid.start,oid.end), public_key: der_bytes(b,key.start + 1,key.end) })
-        }
+  cert = der_child(b, der_item(48, 0, b.len()));
+  tbs = der_child(b, cert);
+  algo = der_next(b, tbs, cert);
+  signature = der_next(b, algo, cert);
+  first = der_child(b, tbs);
+  version = der_child(b, first);
+  serial = if first.tag == 160 { der_next(b, first, tbs) } else { first };
+  sig = der_next(b, serial, tbs);
+  issuer = der_next(b, sig, tbs);
+  validity = der_next(b, issuer, tbs);
+  subject = der_next(b, validity, tbs);
+  spki = der_next(b, subject, tbs);
+  pk_alg = der_child(b, spki);
+  key = der_next(b, pk_alg, spki);
+  oid = der_algorithm(b, pk_alg);
+  a = der_child(b, validity);
+  z = der_next(b, a, validity);
+  before = der_time(b, a);
+  after = der_time(b, z);
+  cn = der_name(b, subject);
+  ver = if first.tag == 160 { der_at(b, version.start) } else { 0 };
+  if cert.tag != 48
+    || cert.end != b.len()
+    || tbs.tag != 48
+    || der_algorithm(b, algo).tag < 0
+    || !der_bits(b, signature)
+    || signature.end != cert.end
+    || sig.tag != 48
+    || der_bytes(b, sig.start, sig.end) != der_bytes(b, algo.start, algo.end)
+    || first.tag == 160
+      && (version.tag != 2 || version.end != first.end || der_size(version) != 1 || ver < 1 || ver > 2)
+    || !der_serial(b, serial)
+    || der_name(b, issuer).tag < 0
+    || validity.tag != 48
+    || before < 0
+    || after < before
+    || z.end != validity.end
+    || cn.tag < 0
+    || spki.tag != 48
+    || oid.tag < 0
+    || !der_bits(b, key)
+    || key.end != spki.end { #tlsBadCertificate } else {
+    match der_certificate_dns(b, spki, tbs, ver) {
+      #tlsBadCertificate -> #tlsBadCertificate,
+      names -> ({
+        cn: der_bytes(b, cn.start, cn.end),
+        dns: names,
+        before: before,
+        after: after,
+        algorithm: der_bytes(b, oid.start, oid.end),
+        public_key: der_bytes(b, key.start + 1, key.end),
+      }),
     }
+  }
 }

@@ -1,321 +1,299 @@
-// Deterministic numeric and math utilities (`zed/lib/math.zed`, `PortCaps = []`): compensated
-// Neumaier/TwoSum reductions, Q16.16 fixed-point ops, pure-Zed `f64` transcendentals, and exact
-// arbitrary-precision modular number theory with zero host `libm` divergence.
+//! Deterministic numeric and math utilities (`zed/lib/math.zed`, `PortCaps = []`): compensated
+//! Neumaier/[TwoSum] reductions, Q16.16 fixed-point ops, pure-Zed `f64` transcendentals, and exact
+//! arbitrary-precision modular number theory with zero host `libm` divergence.
 
 // --- 1. Compensated Floating-Point Reductions (`TwoSum` & Kahan-Babuska-Neumaier) ---
 
-struct TwoSum {
-    sum: f64 = 0.0,
-    err: f64 = 0.0,
-}
+/// Error-free sum pair holding rounded `sum` and exact rounding error `err`.
+struct TwoSum { sum: f64 = 0.0, err: f64 = 0.0 }
 
-/// Knuth error-free floating-point sum satisfying `a + b == sum + err` exactly.
+/// Knuth error-free floating-point sum of [a] and [b] returning [TwoSum] with `a + b == sum + err`.
 two_sum_f64(a: f64, b: f64) -> TwoSum {
-    local s = a + b;
-    local v = s - a;
-    local e = (a - (s - v)) + (b - v);
-    { sum: s, err: e }
+  s = a + b;
+  v = s - a;
+  e = a - (s - v) + (b - v);
+  { sum: s, err: e }
 }
 
-abs_f64(x: f64) -> f64 = if x < 0.0 { 0.0 - x } else { x };
+/// Returns the non-negative magnitude of [x].
+abs_f64(x: f64) -> f64 = if x < 0.0 then 0.0 - x else x;
 
-// Kahan-Babuska-Neumaier compensated summation (`[1e16, 1.0, -1e16, 2.0] -> exact 3.0`).
+/// Kahan-Babuska-Neumaier compensated sum over [xs] (`[1e16, 1.0, -1e16, 2.0] -> exact 3.0`).
 neumaier_sum_f64(xs: [f64]) -> f64 {
-    local lp = loop i {
-        initial sum = 0.0;
-        initial comp = 0.0;
-        while i < xs.len();
-        local x = xs[i] else #outOfBounds -> 0.0;
-        local t = sum + x;
-        local delta = if (t - t) != 0.0 {
-            0.0
-        } else if abs_f64(sum) >= abs_f64(x) {
-            (sum - t) + x
-        } else {
-            (x - t) + sum
-        };
-        sum' = t;
-        comp' = comp + delta;
-    };
-    lp.sum + lp.comp
+  lp = loop i {
+    initial .sum = 0.0;
+    initial .comp = 0.0;
+    while i < xs.len();
+    x = xs[i] else #outOfBounds -> 0.0;
+    t = sum + x;
+    delta = if t - t != 0.0 then 0.0 else if abs_f64(sum) >= abs_f64(x) then sum - t + x else x - t + sum;
+    sum' = t;
+    comp' = comp + delta;
+  };
+  lp.sum + lp.comp
 }
 
 // --- 2. Deterministic Q16.16 Fixed-Point Utilities (Zero Host `libm` Divergence) ---
 
+/// Returns the Q16.16 fixed-point unit scale (`65536`).
 q16_scale() -> int = 65536;
+
+/// Converts integer [n] to Q16.16 fixed-point representation.
 q16_from_int(n: int) -> int = n * 65536;
 
-// Round-half-away-from-zero Q16.16 multiplication.
+/// Round-half-away-from-zero Q16.16 multiplication of [a] and [b].
 q16_mul(a: int, b: int) -> int {
-    local prod = a * b;
-    if prod >= 0 {
-        (prod + 32768) div 65536
-    } else {
-        0 - (((0 - prod) + 32768) div 65536)
-    }
+  prod = a * b;
+  if prod >= 0 then (prod + 32768) div 65536 else 0 - (0 - prod + 32768) div 65536
 }
 
-/// Round-half-away-from-zero Q16.16 division; returns `#divByZero` when `b == 0`.
+/// Round-half-away-from-zero Q16.16 division of [a] by [b]; returns [#divByZero] when `b == 0`.
 q16_div(a: int, b: int) -> int | #divByZero {
-    if b == 0 {
-        #divByZero
-    } else {
-        local num = a * 65536;
-        local neg = (num < 0 && b > 0) || (num > 0 && b < 0);
-        local anum = if num < 0 { 0 - num } else { num };
-        local ab = if b < 0 { 0 - b } else { b };
-        local q = ((anum + (ab div 2)) div ab) else #divByZero -> 0;
-        if neg { 0 - q } else { q }
-    }
+  if b == 0 { #divByZero } else {
+    num = a * 65536;
+    neg = num < 0 && b > 0 || num > 0 && b < 0;
+    anum = if num < 0 then 0 - num else num;
+    ab = if b < 0 then 0 - b else b;
+    q = (anum + ab div 2) div ab else #divByZero -> 0;
+    if neg then 0 - q else q
+  }
 }
 
-// Exact integer Newton-Raphson square root in Q16.16 (`floor(sqrt(x * 65536))`).
+/// Exact integer Newton-Raphson square root of [x] in Q16.16; fails with [#domainError] for `x < 0`.
 q16_sqrt(x: int) -> int | #domainError {
-    if x < 0 {
-        #domainError
-    } else if x == 0 {
-        0
-    } else {
-        local scaled = x * 65536;
-        local lp = loop step {
-            initial g = if x > 65536 { x } else { 65536 };
-            while step < 32;
-            local q = (scaled div g) else #divByZero -> g;
-            local nxt = (g + q) div 2;
-            g' = if nxt < 1 { 1 } else { nxt };
-        };
-        lp.g
-    }
+  if x < 0 { #domainError } else if x == 0 { 0 } else {
+    scaled = x * 65536;
+    lp = loop step {
+      initial .g = if x > 65536 then x else 65536;
+      while step < 32;
+      q = scaled div g else #divByZero -> g;
+      nxt = (g + q) div 2;
+      g' = if nxt < 1 then 1 else nxt;
+    };
+    lp.g
+  }
 }
 
-// Deterministic Q16.16 sine approximation on `[0, pi/2]` via Horner minimax polynomial.
+/// Deterministic Q16.16 sine approximation of [x] on `[0, pi/2]` via Horner minimax polynomial.
 q16_sin_quadrant(x: int) -> int {
-    local x2 = q16_mul(x, x);
-    local x3 = q16_mul(x2, x);
-    local x5 = q16_mul(x3, x2);
-    x - (x3 div 6) + (x5 div 120)
+  x2 = q16_mul(x, x);
+  x3 = q16_mul(x2, x);
+  x5 = q16_mul(x3, x2);
+  x - x3 div 6 + x5 div 120
 }
 
 // --- 3. Full-Range Deterministic Pure-Zed `f64` Transcendentals (Bit-Identical Across 4 Tiers) ---
 
-// Full-range deterministic IEEE-754 `sqrt(x)`: rejects `x < 0` & `NaN` (`#domainError`),
-// preserves `0.0` & `+inf`, scales into `[0.25, 4.0]` for full 53-bit Newton convergence.
+/// Full-range deterministic IEEE-754 `sqrt` of [x]; rejects negative or NaN inputs with [#domainError].
 sqrt_newton_f64(x: f64) -> f64 | #domainError {
-    if !(x >= 0.0) {
-        #domainError
-    } else if x == 0.0 {
-        0.0
-    } else if (x - x) != 0.0 {
-        x
-    } else {
-        local hi = loop {
-            initial m = x;
-            initial sc = 1.0;
-            while m >= 4.0;
-            m' = m * 0.25;
-            sc' = sc * 2.0;
-        };
-        local lo = loop {
-            initial m = hi.m;
-            initial sc = hi.sc;
-            while m < 0.25;
-            m' = m * 4.0;
-            sc' = sc * 0.5;
-        };
-        local m0 = lo.m;
-        local lp = loop step {
-            initial g = 1.0;
-            while step < 12;
-            g' = 0.5 * (g + m0 / g);
-        };
-        lp.g * lo.sc
-    }
-}
-
-pow2_f64(exp: int) -> f64 {
-    local neg = exp < 0;
-    local ae = if neg { 0 - exp } else { exp };
-    local lp = loop {
-        initial acc = 1.0;
-        initial base = if neg { 0.5 } else { 2.0 };
-        initial rem = ae;
-        while rem > 0;
-        acc' = if bitAnd(rem, 1) == 1 { acc * base } else { acc };
-        base' = base * base;
-        rem' = shr(rem, 1);
+  if !(x >= 0.0) { #domainError } else if x == 0.0 { 0.0 } else if x - x != 0.0 { x } else {
+    hi = loop {
+      initial .m = x;
+      initial .sc = 1.0;
+      while m >= 4.0;
+      m' = m * 0.25;
+      sc' = sc * 2.0;
     };
-    lp.acc
+    lo = loop {
+      initial .m = hi.m;
+      initial .sc = hi.sc;
+      while m < 0.25;
+      m' = m * 4.0;
+      sc' = sc * 0.5;
+    };
+    m0 = lo.m;
+    lp = loop step {
+      initial .g = 1.0;
+      while step < 12;
+      g' = 0.5 * (g + m0 / g);
+    };
+    lp.g * lo.sc
+  }
 }
 
-/// Full-range deterministic IEEE-754 `exp(x)` over finite `f64` (`[-745.14, 709.78]`):
-/// 11-bit binary reduction `x = k*ln(2) + r` (`|r| <= ln(2)/2`), degree-11 Horner Taylor
-/// polynomial, and split `2^k1 * 2^k2` scaling to avoid intermediate exponent overflow/underflow.
+/// Computes exact integer power of two `2^exp` for [exp].
+pow2_f64(exp: int) -> f64 {
+  neg = exp < 0;
+  ae = if neg then 0 - exp else exp;
+  lp = loop {
+    initial .acc = 1.0;
+    initial base = if neg then 0.5 else 2.0;
+    initial rem = ae;
+    while rem > 0;
+    acc' = if bitAnd(rem, 1) == 1 then acc * base else acc;
+    base' = base * base;
+    rem' = shr(rem, 1);
+  };
+  lp.acc
+}
+
+/// Full-range deterministic IEEE-754 `exp` of [x] over finite `f64` (`[-745.14, 709.78]`).
 exp_det_f64(x: f64) -> f64 {
-    if !(x == x) {
-        x
-    } else if x > 709.78 {
-        1e308 * 1e308
-    } else if x < -745.14 {
-        0.0
-    } else {
-        local ln2 = 0.6931471805599453;
-        local half_ln2 = 0.34657359027997264;
-        local red = loop step {
-            initial r = x;
-            initial k = 0;
-            initial bit = 1024;
-            initial bit_f = 1024.0;
-            while step < 11;
-            local step_val = bit_f * ln2;
-            local sub_ok = r >= step_val - half_ln2;
-            local add_ok = r <= 0.0 - step_val + half_ln2;
-            r' = if sub_ok { r - step_val } else if add_ok { r + step_val } else { r };
-            k' = if sub_ok { k + bit } else if add_ok { k - bit } else { k };
-            bit' = bit div 2;
-            bit_f' = bit_f * 0.5;
-        };
-        local r = red.r;
-        local p = 1.0 + r * (1.0 + r * (0.5 + r * (0.16666666666666666
-            + r * (0.041666666666666664
-            + r * (0.008333333333333333
-            + r * (0.001388888888888889
-            + r * (0.0001984126984126984
-            + r * (0.000024801587301587302
-            + r * (0.0000027557319223985893
-            + r * (0.0000002755731922398589
-            + r * 0.00000002505210838544172))))))))));
-        local k1 = red.k div 2;
-        local k2 = red.k - k1;
-        p * pow2_f64(k1) * pow2_f64(k2)
-    }
+  if !(x == x) { x } else if x > 709.78 { 1e308 * 1e308 } else if x < -745.14 { 0.0 } else {
+    ln2 = 0.6931471805599453;
+    half_ln2 = 0.34657359027997264;
+    red = loop step {
+      initial .r = x;
+      initial .k = 0;
+      initial bit = 1024;
+      initial bit_f = 1024.0;
+      while step < 11;
+      step_val = bit_f * ln2;
+      sub_ok = r >= step_val - half_ln2;
+      add_ok = r <= 0.0 - step_val + half_ln2;
+      r' = if sub_ok { r - step_val } else if add_ok { r + step_val } else { r };
+      k' = if sub_ok { k + bit } else if add_ok { k - bit } else { k };
+      bit' = bit div 2;
+      bit_f' = bit_f * 0.5;
+    };
+    r = red.r;
+    p = 1.0
+      + r
+        * (1.0
+          + r
+            * (0.5
+              + r
+                * (0.16666666666666666
+                  + r
+                    * (0.041666666666666664
+                      + r
+                        * (0.008333333333333333
+                          + r
+                            * (0.001388888888888889
+                              + r
+                                * (0.0001984126984126984
+                                  + r
+                                    * (0.000024801587301587302
+                                      + r
+                                        * (0.0000027557319223985893
+                                          + r
+                                            * (0.0000002755731922398589
+                                              + r * 0.00000002505210838544172))))))))));
+    k1 = red.k div 2;
+    k2 = red.k - k1;
+    p * pow2_f64(k1) * pow2_f64(k2)
+  }
 }
 
-// Full-range deterministic IEEE-754 `sin(x)` with O(log |x|) modulo-`2*pi` quadrant reduction.
+/// Full-range deterministic IEEE-754 `sin` of [x] with O(log `|x|`) modulo-`2*pi` quadrant reduction.
 sin_det_f64(x: f64) -> f64 {
-    if (x - x) != 0.0 {
-        0.0 / 0.0
-    } else {
-        local two_pi = 6.2831853071795865;
-        local pi = 3.141592653589793;
-        local half_pi = 1.5707963267948966;
-        local ax = abs_f64(x);
-        local up = loop {
-            initial span = two_pi;
-            while span <= ax * 0.5;
-            span' = span * 2.0;
-        };
-        local dn = loop {
-            initial rem = ax;
-            initial span = up.span;
-            while span >= two_pi;
-            rem' = if rem >= span { rem - span } else { rem };
-            span' = span * 0.5;
-        };
-        local r0 = if x < 0.0 { 0.0 - dn.rem } else { dn.rem };
-        local r1 = if r0 > pi { r0 - two_pi } else if r0 < 0.0 - pi { r0 + two_pi } else { r0 };
-        local r2 = if r1 > half_pi { pi - r1 } else if r1 < 0.0 - half_pi { (0.0 - pi) - r1 } else { r1 };
-        local x2 = r2 * r2;
-        r2 * (1.0 - x2 * (0.16666666666666666
-            - x2 * (0.008333333333333333
-            - x2 * (0.0001984126984126984
-            - x2 * (0.0000027557319223985893
-            - x2 * (0.00000002505210838544172
-            - x2 * 0.00000000016059043836821613))))))
-    }
+  if x - x != 0.0 { 0.0 / 0.0 } else {
+    two_pi = 6.2831853071795865;
+    pi = 3.141592653589793;
+    half_pi = 1.5707963267948966;
+    ax = abs_f64(x);
+    up = loop {
+      initial .span = two_pi;
+      while span <= ax * 0.5;
+      span' = span * 2.0;
+    };
+    dn = loop {
+      initial .rem = ax;
+      initial span = up.span;
+      while span >= two_pi;
+      rem' = if rem >= span { rem - span } else { rem };
+      span' = span * 0.5;
+    };
+    r0 = if x < 0.0 { 0.0 - dn.rem } else { dn.rem };
+    r1 = if r0 > pi { r0 - two_pi } else if r0 < 0.0 - pi { r0 + two_pi } else { r0 };
+    r2 = if r1 > half_pi { pi - r1 } else if r1 < 0.0 - half_pi { 0.0 - pi - r1 } else { r1 };
+    x2 = r2 * r2;
+    r2
+      * (1.0
+        - x2
+          * (0.16666666666666666
+            - x2
+              * (0.008333333333333333
+                - x2
+                  * (0.0001984126984126984
+                    - x2
+                      * (0.0000027557319223985893
+                        - x2 * (0.00000002505210838544172 - x2 * 0.00000000016059043836821613))))))
+  }
 }
 
 // --- 4. Exact Arbitrary-Precision Integer Number Theory (No Artificial Step Caps) ---
 
 /// Non-negative Euclidean greatest common divisor over exact arbitrary-precision integers.
 gcd_euclid(a: int, b: int) -> int {
-    local aa = if a < 0 { 0 - a } else { a };
-    local bb = if b < 0 { 0 - b } else { b };
-    local lp = loop {
-        initial x = aa;
-        initial y = bb;
-        while y != 0;
-        local rem = x mod y else #divByZero -> 0;
-        x' = y;
-        y' = rem;
-    };
-    lp.x
+  aa = if a < 0 { 0 - a } else { a };
+  bb = if b < 0 { 0 - b } else { b };
+  lp = loop {
+    initial .x = aa;
+    initial y = bb;
+    while y != 0;
+    rem = x mod y else #divByZero -> 0;
+    x' = y;
+    y' = rem;
+  };
+  lp.x
 }
 
-/// Exact square-and-multiply modular exponentiation `base^exp mod modulus` (normalizes negative
-/// `base`); fails closed with `#invalidModulus` when `modulus <= 0 || exp < 0`.
+/// Exact square-and-multiply modular exponentiation of [base] to [exp] mod [modulus]; fails closed with
+/// [#invalidModulus] when `modulus <= 0 || exp < 0`.
 mod_pow(base: int, exp: int, modulus: int) -> int | #invalidModulus {
-    if modulus <= 0 || exp < 0 {
-        #invalidModulus
-    } else if modulus == 1 {
-        0
-    } else {
-        local b0 = base mod modulus;
-        local b_norm = if b0 < 0 { b0 + modulus } else { b0 };
-        local lp = loop {
-            initial acc = 1;
-            initial cur_b = b_norm;
-            initial cur_e = exp;
-            while cur_e > 0;
-            local odd = bitAnd(cur_e, 1) == 1;
-            acc' = if odd { (acc * cur_b) mod modulus } else { acc };
-            cur_b' = (cur_b * cur_b) mod modulus;
-            cur_e' = shr(cur_e, 1);
-        };
-        lp.acc
-    }
+  if modulus <= 0 || exp < 0 { #invalidModulus } else if modulus == 1 { 0 } else {
+    b0 = base mod modulus;
+    b_norm = if b0 < 0 { b0 + modulus } else { b0 };
+    lp = loop {
+      initial .acc = 1;
+      initial cur_b = b_norm;
+      initial cur_e = exp;
+      while cur_e > 0;
+      odd = bitAnd(cur_e, 1) == 1;
+      acc' = if odd { acc * cur_b mod modulus } else { acc };
+      cur_b' = cur_b * cur_b mod modulus;
+      cur_e' = shr(cur_e, 1);
+    };
+    lp.acc
+  }
 }
 
 // --- 5. Benchmark Entrypoint & Self-Check ---
 
-// Strictly O(N) compensated Neumaier reduction over `n` ill-conditioned floats.
+/// Strictly O(N) compensated Neumaier reduction over [n] ill-conditioned floats.
 math_bench_neumaier_linear(n: int) -> f64 {
-    local count = if n < 0 { 0 } else { n };
-    local xs = for i in 0..<count {
-        if i == 0 {
-            10000000000000000.0
-        } else if i == count - 1 {
-            -10000000000000000.0
-        } else {
-            1.0
-        }
-    };
-    neumaier_sum_f64(xs)
+  count = if n < 0 then 0 else n;
+  xs = for i in 0..<count {
+    if i == 0 then 10000000000000000.0 else if i == count - 1 then -10000000000000000.0 else 1.0
+  };
+  neumaier_sum_f64(xs)
 }
 
+/// Runs compensated, fixed-point, transcendental, and modular self-checks.
 math_self_check() -> int {
-    local ns = neumaier_sum_f64([10000000000000000.0, 1.0, -10000000000000000.0, 2.0]);
-    local ts = two_sum_f64(10000000000000000.0, 1.0);
-    local comp_ok = if abs_f64(ns - 3.0) < 1e-12 && abs_f64(ts.err - 1.0) < 1e-12 { 1 } else { 0 };
+  ns = neumaier_sum_f64([10000000000000000.0, 1.0, -10000000000000000.0, 2.0]);
+  ts = two_sum_f64(10000000000000000.0, 1.0);
+  comp_ok = if abs_f64(ns - 3.0) < 1e-12 && abs_f64(ts.err - 1.0) < 1e-12 { 1 } else { 0 };
 
-    local qm = q16_mul(q16_from_int(3), 98304);
-    local qd = q16_div(q16_from_int(5), q16_from_int(2)) else #divByZero -> 0;
-    local qs = q16_sqrt(q16_from_int(4)) else #domainError -> 0;
-    local qsin = q16_sin_quadrant(34315);
-    local q_ok = if qm == 294912 && qd == 163840 && qs == 131072 && abs(qsin - 32768) <= 8 { 1 } else { 0 };
+  qm = q16_mul(q16_from_int(3), 98304);
+  qd = q16_div(q16_from_int(5), q16_from_int(2)) else #divByZero -> 0;
+  qs = q16_sqrt(q16_from_int(4)) else #domainError -> 0;
+  qsin = q16_sin_quadrant(34315);
+  q_ok = if qm == 294912 && qd == 163840 && qs == 131072 && abs(qsin - 32768) <= 8 { 1 } else { 0 };
 
-    local sq2 = sqrt_newton_f64(2.0) else #domainError -> 0.0;
-    local sq_big = sqrt_newton_f64(1e16) else #domainError -> 0.0;
-    local sq_sm = sqrt_newton_f64(1e-16) else #domainError -> 0.0;
-    local e1 = exp_det_f64(1.0);
-    local e_neg = exp_det_f64(-25.0);
-    local s10 = sin_det_f64(10.0);
-    local flt_ok = if abs_f64(sq2 - 1.4142135623730951) < 1e-12
-        && abs_f64(sq_big - 1e8) < 1e-4
-        && abs_f64(sq_sm - 1e-8) < 1e-20
-        && abs_f64(e1 - 2.718281828459045) < 1e-12
-        && e_neg > 0.0
-        && abs_f64(e_neg - 1.3887943864964021e-11) < 1e-22
-        && abs_f64(s10 - (-0.5440211108893698)) < 1e-11
-    { 1 } else { 0 };
+  sq2 = sqrt_newton_f64(2.0) else #domainError -> 0.0;
+  sq_big = sqrt_newton_f64(1e16) else #domainError -> 0.0;
+  sq_sm = sqrt_newton_f64(1e-16) else #domainError -> 0.0;
+  e1 = exp_det_f64(1.0);
+  e_neg = exp_det_f64(-25.0);
+  s10 = sin_det_f64(10.0);
+  flt_ok = if abs_f64(sq2 - 1.4142135623730951) < 1e-12
+    && abs_f64(sq_big - 1e8) < 1e-4
+    && abs_f64(sq_sm - 1e-8) < 1e-20
+    && abs_f64(e1 - 2.718281828459045) < 1e-12
+    && e_neg > 0.0
+    && abs_f64(e_neg - 1.3887943864964021e-11) < 1e-22
+    && abs_f64(s10 - -0.5440211108893698) < 1e-11 { 1 } else { 0 };
 
-    local big_mp = mod_pow(2, shl(1, 256), 1000) else #invalidModulus -> -1;
-    local nt_ok = if gcd_euclid(1071, 462) == 21
-        && (mod_pow(2, 10, 1000) else #invalidModulus -> -1) == 24
-        && big_mp == 736
-        && (mod_pow(2, 3, 0) else #invalidModulus -> -1) == -1
-    { 1 } else { 0 };
+  big_mp = mod_pow(2, shl(1, 256), 1000) else #invalidModulus -> -1;
+  nt_ok = if gcd_euclid(1071, 462) == 21
+    && (mod_pow(2, 10, 1000) else #invalidModulus -> -1) == 24
+    && big_mp == 736
+    && (mod_pow(2, 3, 0) else #invalidModulus -> -1) == -1 { 1 } else { 0 };
 
-    comp_ok * 1000 + q_ok * 100 + flt_ok * 10 + nt_ok
+  comp_ok * 1000 + q_ok * 100 + flt_ok * 10 + nt_ok
 }
 
+/// Runs the standalone module self-check via [math_self_check].
 main() -> int = math_self_check();

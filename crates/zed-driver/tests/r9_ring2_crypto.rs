@@ -22,17 +22,18 @@ use zed_codegen::{
     LinkConfig, OptLevel, emit_module_object, link_executable,
 };
 use zed_driver::{
-    MAX_STANDALONE_AOT_BYTES, OracleConfig, format_word_surface, inspect_elf64, verify_differential,
+    MAX_STANDALONE_AOT_BYTES, OracleConfig, PackageConfig, format_word_surface, inspect_elf64,
+    verify_differential_with_mode,
 };
 use zed_intern::{Interner, SymId};
 use zed_opt::strategy::{OptStrategyMode, validate_opt_strategy_plan, zed_cryptosafe_opt_pipeline};
 use zed_rt::{DEFAULT_STACK_LIMIT, ObjTag, OwnedWord, RtContext, RtHeap, Word, WordRef};
 use zed_span::FileId;
 use zed_stage::{
-    MixConfig, MixResidualCache, StageLimits, compile_unit_interleaved, mix_staged_unit,
+    MixConfig, MixResidualCache, StageLimits, compile_unit_interleaved_with_mode, mix_staged_unit,
 };
 use zed_syntax::ast::{BinOp, Decl, Expr, ExprId, Stmt};
-use zed_syntax::{format_module, parse_module};
+use zed_syntax::{SyntaxMode, format_module, parse_module_with_mode};
 
 type TestRes = Result<(), Box<dyn Error>>;
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -62,8 +63,11 @@ fn load_zed_lib(rel_path: &str) -> Result<String, Box<dyn Error>> {
         .join("../../zed/lib")
         .join(rel_path);
     if rel_path == "net/tls13.zed" {
-        let ws =
-            zed_driver::load_workspace_from_file(&path, &zed_driver::PackageConfig::default())?;
+        let pkg = PackageConfig {
+            syntax_mode: SyntaxMode::DotAssign,
+            ..PackageConfig::default()
+        };
+        let ws = zed_driver::load_workspace_from_file(&path, &pkg)?;
         assert!(!ws.has_errors(), "{:?}", ws.diagnostics);
         return Ok(zed_driver::link_workspace_to_source(&ws));
     }
@@ -90,8 +94,14 @@ struct CompiledLib {
 impl CompiledLib {
     fn compile(src: &str) -> Result<Self, Box<dyn Error>> {
         let mut interner = Interner::new();
-        let staged =
-            compile_unit_interleaved(FileId(0), src, &mut interner, StageLimits::default())?;
+        let staged = compile_unit_interleaved_with_mode(
+            FileId(0),
+            src,
+            zed_check::intrinsics::IntrinsicCheckConfig::default(),
+            &mut interner,
+            StageLimits::default(),
+            SyntaxMode::DotAssign,
+        )?;
         assert!(
             staged.parsed.errors.is_empty()
                 && staged.resolved.errors.is_empty()
@@ -213,7 +223,7 @@ fn verify_module_four_way_and_hygiene(tag: &str, rel_path: &str, expected: &str)
     // 1. Strict uniform-block check (0 errors, 0 warnings) + formatter idempotency.
     let mut chk_int = Interner::new();
     let (parsed, resolved, typed) =
-        check_module_source_with_config(FileId(0), &src, &mut chk_int, CheckConfig::UNIFORM_BLOCKS);
+        check_module_source_with_config(FileId(0), &src, &mut chk_int, CheckConfig::DOT_ASSIGN);
     assert!(
         parsed.errors.is_empty(),
         "[{tag}] parse: {:?}",
@@ -232,7 +242,7 @@ fn verify_module_four_way_and_hygiene(tag: &str, rel_path: &str, expected: &str)
 
     let fmt1 = format_module(&parsed.arena, &chk_int, &parsed.top_decls);
     let mut fmt_int = Interner::new();
-    let p_fmt = parse_module(FileId(0), &fmt1, &mut fmt_int);
+    let p_fmt = parse_module_with_mode(FileId(0), &fmt1, &mut fmt_int, SyntaxMode::DotAssign);
     assert!(
         p_fmt.errors.is_empty(),
         "[{tag}] re-parse: {:?}",
@@ -245,7 +255,8 @@ fn verify_module_four_way_and_hygiene(tag: &str, rel_path: &str, expected: &str)
     );
 
     // 2. Full 4-way differential parity (`zed-kernel == Pre-PE JIT == Post-PE JIT == AOT ELF`).
-    let rep = verify_differential(tag, &src, &OracleConfig::default())?;
+    let rep =
+        verify_differential_with_mode(tag, &src, &OracleConfig::default(), SyntaxMode::DotAssign)?;
     assert_eq!(
         [
             &rep.kernel_canonical,
@@ -260,7 +271,14 @@ fn verify_module_four_way_and_hygiene(tag: &str, rel_path: &str, expected: &str)
 
     // 3. Explicit stripped AOT ELF audit over BOTH defined AND undefined symbols + host rpaths.
     let mut interner = Interner::new();
-    let staged = compile_unit_interleaved(FileId(0), &src, &mut interner, StageLimits::default())?;
+    let staged = compile_unit_interleaved_with_mode(
+        FileId(0),
+        &src,
+        zed_check::intrinsics::IntrinsicCheckConfig::default(),
+        &mut interner,
+        StageLimits::default(),
+        SyntaxMode::DotAssign,
+    )?;
     let mut cache = MixResidualCache::default();
     let mixed = mix_staged_unit(&staged, &mut interner, MixConfig::default(), &mut cache)?
         .ok_or("missing residual")?;
@@ -562,7 +580,7 @@ fn rfc_vectors_chacha20_poly1305_aead_and_x25519_exact_bytes() -> TestRes {
 fn audit_cryptosafe_unit(src: &str) -> Result<Vec<String>, Box<dyn Error>> {
     let mut interner = Interner::new();
     let (parsed, resolved, typed) =
-        check_module_source_with_config(FileId(0), src, &mut interner, CheckConfig::UNIFORM_BLOCKS);
+        check_module_source_with_config(FileId(0), src, &mut interner, CheckConfig::DOT_ASSIGN);
     assert!(parsed.errors.is_empty(), "parse: {:?}", parsed.errors);
     let eff = analyze_unit_effects(&parsed.arena, &parsed.top_decls, &resolved, &mut interner);
 
@@ -739,7 +757,7 @@ fn cryptosafe_positive_and_negative_controls() -> TestRes {
             .any(|s| s == "secret_branch")
     );
 
-    let bad_index = "@cryptosafe\nleaky(k: int with taint(#secret)) -> int { local tbl = [11, 22, 33, 44]; tbl[bitAnd(k, 3)] else #outOfBounds -> 0 }\nmain() -> int = leaky(2);\n";
+    let bad_index = "@cryptosafe\nleaky(k: int with taint(#secret)) -> int { tbl = [11, 22, 33, 44]; tbl[bitAnd(k, 3)] else #outOfBounds -> 0 }\nmain() -> int = leaky(2);\n";
     assert!(
         audit_cryptosafe_unit(bad_index)?
             .iter()

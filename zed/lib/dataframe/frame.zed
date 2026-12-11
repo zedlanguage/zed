@@ -1,470 +1,445 @@
-// Immutable DataFrame core (`zed/lib/dataframe/frame.zed`, `PortCaps = []`): O(1) zero-alloc
-// open-addressed column index, fail-closed schema ops (`select`/`drop`/`rename`/`with_col`), and
-// iterative O(N log N) stable multi-key `sort_values`, `drop_duplicates`, `value_counts`, `describe`.
+//! Immutable DataFrame core (`zed/lib/dataframe/frame.zed`, `PortCaps = []`): O(1) zero-alloc open-addressed
+//! column index, fail-closed schema ops (`select`/`drop`/`rename`/`with_col`), and iterative O(N log N) stable
+//! multi-key `sort_values`, `drop_duplicates`, `value_counts`, `describe`.
 
+/// Open-addressed flat column-name hash index supporting O(1) zero-alloc lookup.
 struct FrColIndex { status: int, cap: int, mask: int, col_count: int, keys: Vec(int), slots: Vec(int) }
-struct FrSchema { status: int, row_count: int, col_count: int, names: Vec(int), dtypes: Vec(int), index: FrColIndex }
+
+/// Immutable DataFrame schema descriptor with embedded [FrColIndex].
+struct FrSchema {
+  status: int,
+  row_count: int,
+  col_count: int,
+  names: Vec(int),
+  dtypes: Vec(int),
+  index: FrColIndex,
+}
+
+/// Distinct value counts sorted by descending frequency (ties ascending).
 struct FrValueCounts { vals: Vec(int), counts: Vec(int) }
-struct FrDescribe { status: int, count: int, mean: f64, std: f64, min_v: f64, q25: f64, q50: f64, q75: f64, max_v: f64 }
+
+/// Summary statistics returned by [fr_describe_f].
+struct FrDescribe {
+  status: int,
+  count: int,
+  mean: f64,
+  std: f64,
+  min_v: f64,
+  q25: f64,
+  q50: f64,
+  q75: f64,
+  max_v: f64,
+}
 
 local fr_gi(v: Vec(int), i: int, d: int) -> int = v[i] else #outOfBounds -> d;
+
 local fr_si(v: Vec(int), i: int, x: int) -> Vec(int) = v.set(i, x) else #outOfBounds -> v;
+
 local fr_gf(v: Vec(f64), i: int, d: f64) -> f64 = v[i] else #outOfBounds -> d;
-local fr_abs_f(x: f64) -> f64 = if x < 0.0 { 0.0 - x } else { x };
-local fr_fill_i(n: int, v: int) -> Vec(int) =
-    loop i { initial out: Vec(int) = []; while i < n; out' = out.push(v); }.out;
 
-local fr_int_to_f64(n: int) -> f64 {
-    local neg = n < 0;
-    local mag = if neg { 0 - n } else { n };
-    local v = loop step {
-        initial cur = mag; initial p = 1.0; initial acc = 0.0;
-        while step < 64 && cur > 0;
-        acc' = if (cur mod 2) != 0 { acc + p } else { acc };
-        p' = p * 2.0; cur' = cur div 2;
-    }.acc;
-    if neg { 0.0 - v } else { v }
-}
-
-local fr_sqrt_f64(x: f64) -> f64 {
-    if !(x > 0.0) {
-        0.0
-    } else {
-        local hi = loop step { initial m = x; initial sc = 1.0; while step < 520 && m >= 4.0; m' = m * 0.25; sc' = sc * 2.0; };
-        local lo = loop step { initial m = hi.m; initial sc = hi.sc; while step < 520 && m < 0.25; m' = m * 4.0; sc' = sc * 0.5; };
-        local m0 = lo.m;
-        local g = loop step { initial cur = 1.0; while step < 12; cur' = 0.5 * (cur + m0 / cur); }.cur;
-        g * lo.sc
-    }
-}
+local fr_err_schema(st: int, idx: FrColIndex) -> FrSchema = FrSchema(
+  status: st,
+  row_count: 0,
+  col_count: 0,
+  names: [],
+  dtypes: [],
+  index: idx,
+);
 
 // --- 1. O(1) Flat Open-Addressed Column-Name Index (Zero-Allocation Tail-Recursive Probe) ---
 
 local fr_hash_slot(name_id: int, mask: int) -> int {
-    local h0 = bitXor(name_id, shr(name_id, 16)) * 2654435761;
-    bitAnd(bitXor(h0, shr(h0, 13)), mask)
+  h0 = bitXor(name_id, shr(name_id, 16)) * 2654435761;
+  bitAnd(bitXor(h0, shr(h0, 13)), mask)
 }
 
-local fr_next_pow2_double(n: int) -> int =
-    loop step {
-        initial p = 8;
-        while step < 28 && p < n * 2 + 2;
-        p' = p * 2;
-    }.p;
+local fr_next_pow2_double(n: int) -> int = loop step {
+  initial .p = 8;
+  while step < 28 && p < n * 2 + 2;
+  p' = p * 2;
+}.p;
 
-// Tail-recursive O(1) zero-allocation linear probe (`ExpectZero`: 0 -> 0 B!).
 local fr_probe_o1(keys: Vec(int), slots: Vec(int), mask: int, pos: int, name_id: int, rem: int) -> int =
-    if rem <= 0 {
-        -1
-    } else {
-        local k = fr_gi(keys, pos, -1);
-        if k == -1 {
-            -1
-        } else if k == name_id {
-            fr_gi(slots, pos, -1)
-        } else {
-            fr_probe_o1(keys, slots, mask, bitAnd(pos + 1, mask), name_id, rem - 1)
-        }
-    };
+  if rem <= 0 { -1 } else {
+    k = fr_gi(keys, pos, -1);
+    if k == -1 then -1 else if k == name_id then fr_gi(slots, pos, -1) else fr_probe_o1(
+      keys,
+      slots,
+      mask,
+      bitAnd(pos + 1, mask),
+      name_id,
+      rem - 1,
+    )
+  };
 
-// O(1) zero-alloc column-name lookup (`-1` on `#columnNotFound`).
-fr_col_lookup_o1(idx: FrColIndex, name_id: int) -> int =
-    if idx.status != 0 || name_id < 0 {
-        -1
-    } else {
-        fr_probe_o1(idx.keys, idx.slots, idx.mask, fr_hash_slot(name_id, idx.mask), name_id, idx.cap)
-    };
+/// O(1) zero-alloc column-name lookup (`-1` when missing).
+fr_col_lookup_o1(idx: FrColIndex, name_id: int) -> int = if idx.status != 0 || name_id < 0 then -1
+else fr_probe_o1(idx.keys, idx.slots, idx.mask, fr_hash_slot(name_id, idx.mask), name_id, idx.cap);
 
 /// Builds an O(1) column-name index; rejects negative IDs or duplicates (`status: -2`).
 fr_build_col_index(names: Vec(int)) -> FrColIndex {
-    local n = names.len;
-    local cap = fr_next_pow2_double(n);
-    local mask = cap - 1;
-    local lp = loop i {
-        initial ok = 1;
-        initial keys = fr_fill_i(cap, -1);
-        initial slots = fr_fill_i(cap, -1);
-        while i < n;
-        local nid = fr_gi(names, i, -1);
-        if ok == 0 || nid < 0 {
-            ok' = 0; keys' = keys; slots' = slots;
-        } else {
-            local ins = loop step {
-                initial pos = fr_hash_slot(nid, mask);
-                initial done = false;
-                initial dup = false;
-                while step < cap && !done && !dup;
-                local k = fr_gi(keys, pos, -1);
-                if k == -1 {
-                    done' = true; dup' = false; pos' = pos;
-                } else if k == nid {
-                    done' = false; dup' = true; pos' = pos;
-                } else {
-                    done' = false; dup' = false; pos' = bitAnd(pos + 1, mask);
-                };
-            };
-            ok' = if ins.done && !ins.dup { 1 } else { 0 };
-            keys' = if ins.done { fr_si(keys, ins.pos, nid) } else { keys };
-            slots' = if ins.done { fr_si(slots, ins.pos, i) } else { slots };
-        };
+  n = names.len;
+  cap = fr_next_pow2_double(n);
+  mask = cap - 1;
+  lp = loop i {
+    initial .ok = 1;
+    initial .keys = for _k in 0..<cap { -1 };
+    initial .slots = for _k in 0..<cap { -1 };
+    while i < n;
+    nid = fr_gi(names, i, -1);
+    if ok == 0 || nid < 0 { ok' = 0; } else {
+      ins = loop step {
+        initial .pos = fr_hash_slot(nid, mask);
+        initial .done = false;
+        initial .dup = false;
+        while step < cap && !done && !dup;
+        k = fr_gi(keys, pos, -1);
+        if k == -1 { done' = true; } else if k == nid { dup' = true; } else { pos' = bitAnd(pos + 1, mask); };
+      };
+      ok' = if ins.done && !ins.dup then 1 else 0;
+      keys' = if ins.done then fr_si(keys, ins.pos, nid) else keys;
+      slots' = if ins.done then fr_si(slots, ins.pos, i) else slots;
     };
-    if lp.ok == 0 {
-        FrColIndex(status: -2, cap: 0, mask: 0, col_count: 0, keys: [], slots: [])
-    } else {
-        FrColIndex(status: 0, cap: cap, mask: mask, col_count: n, keys: lp.keys, slots: lp.slots)
-    }
+  };
+  if lp.ok == 0 then FrColIndex(status: -2, cap: 0, mask: 0, col_count: 0, keys: [], slots: [])
+  else FrColIndex(status: 0, cap:, mask:, col_count: n, keys: lp.keys, slots: lp.slots)
 }
 
 // --- 2. Schema Validation, Select, Drop, Rename, WithCol, Slice & Filter ---
 
 /// Validates schema lengths, dtypes (`0..=5`), and uniqueness (`status`: `0=ok, -1=shape/dtype, -2=dup`).
 fr_make_schema(names: Vec(int), dtypes: Vec(int), col_lens: Vec(int)) -> FrSchema {
-    local nc = names.len;
-    if nc == 0 || dtypes.len != nc || col_lens.len != nc {
-        FrSchema(status: -1, row_count: 0, col_count: 0, names: [], dtypes: [], index: fr_build_col_index([]))
-    } else {
-        local rows = fr_gi(col_lens, 0, -1);
-        local chk = loop i {
-            initial ok = if rows >= 0 { 1 } else { 0 };
-            while i < nc;
-            local dt = fr_gi(dtypes, i, -1);
-            local cl = fr_gi(col_lens, i, -1);
-            ok' = if ok == 0 || dt < 0 || dt > 5 || cl != rows { 0 } else { 1 };
-        }.ok;
-        if chk == 0 {
-            FrSchema(status: -1, row_count: 0, col_count: 0, names: [], dtypes: [], index: fr_build_col_index([]))
-        } else {
-            local idx = fr_build_col_index(names);
-            if idx.status != 0 {
-                FrSchema(status: -2, row_count: 0, col_count: 0, names: [], dtypes: [], index: idx)
-            } else {
-                FrSchema(status: 0, row_count: rows, col_count: nc, names: names, dtypes: dtypes, index: idx)
-            }
-        }
+  nc = names.len;
+  if nc == 0 || dtypes.len != nc || col_lens.len != nc { fr_err_schema(-1, fr_build_col_index([])) } else {
+    rows = fr_gi(col_lens, 0, -1);
+    chk = loop i {
+      initial .ok = if rows >= 0 then 1 else 0;
+      while i < nc;
+      dt = fr_gi(dtypes, i, -1);
+      ok' = if ok == 0 || !(dt is int[0..=5]) || fr_gi(col_lens, i, -1) != rows then 0 else 1;
+    }.ok;
+    if chk == 0 { fr_err_schema(-1, fr_build_col_index([])) } else {
+      idx = fr_build_col_index(names);
+      if idx.status != 0 then fr_err_schema(-2, idx)
+      else FrSchema(status: 0, row_count: rows, col_count: nc, names:, dtypes:, index: idx)
     }
+  }
 }
 
-/// Projects `sc` to `keep_names` (`status`: `-3=missing col`, `-2=duplicate col`).
+/// Projects [sc] to [keep_names] (`status`: `-3=missing col`, `-2=duplicate col`).
 fr_select(sc: FrSchema, keep_names: Vec(int)) -> FrSchema {
-    if sc.status != 0 || keep_names.len == 0 {
-        FrSchema(status: -3, row_count: 0, col_count: 0, names: [], dtypes: [], index: fr_build_col_index([]))
-    } else {
-        local lp = loop i {
-            initial ok = 1;
-            initial dts: Vec(int) = [];
-            while i < keep_names.len;
-            local pos = fr_col_lookup_o1(sc.index, fr_gi(keep_names, i, -1));
-            ok' = if ok == 0 || pos < 0 { 0 } else { 1 };
-            dts' = dts.push(if pos >= 0 { fr_gi(sc.dtypes, pos, 0) } else { 0 });
-        };
-        if lp.ok == 0 {
-            FrSchema(status: -3, row_count: 0, col_count: 0, names: [], dtypes: [], index: fr_build_col_index([]))
-        } else {
-            local idx = fr_build_col_index(keep_names);
-            if idx.status != 0 {
-                FrSchema(status: -2, row_count: 0, col_count: 0, names: [], dtypes: [], index: idx)
-            } else {
-                FrSchema(status: 0, row_count: sc.row_count, col_count: keep_names.len, names: keep_names, dtypes: lp.dts, index: idx)
-            }
-        }
+  if sc.status != 0 || keep_names.len == 0 { fr_err_schema(-3, fr_build_col_index([])) } else {
+    lp = loop i {
+      initial .ok = 1;
+      initial .dts: Vec(int) = [];
+      while i < keep_names.len;
+      pos = fr_col_lookup_o1(sc.index, fr_gi(keep_names, i, -1));
+      ok' = if ok == 0 || pos < 0 then 0 else 1;
+      dts' = dts.push(if pos >= 0 then fr_gi(sc.dtypes, pos, 0) else 0);
+    };
+    if lp.ok == 0 { fr_err_schema(-3, fr_build_col_index([])) } else {
+      idx = fr_build_col_index(keep_names);
+      if idx.status != 0 then fr_err_schema(-2, idx)
+      else FrSchema(status: 0, row_count: sc.row_count, col_count: keep_names.len, names: keep_names, dtypes: lp.dts, index: idx)
     }
+  }
 }
 
+/// Drops [drop_name] from [sc] (`status: -3` when absent).
 fr_drop(sc: FrSchema, drop_name: int) -> FrSchema {
-    local pos = fr_col_lookup_o1(sc.index, drop_name);
-    if sc.status != 0 || pos < 0 {
-        FrSchema(status: -3, row_count: 0, col_count: 0, names: [], dtypes: [], index: fr_build_col_index([]))
-    } else {
-        local lp = loop i {
-            initial ns: Vec(int) = [];
-            initial dts: Vec(int) = [];
-            while i < sc.col_count;
-            ns' = if i == pos { ns } else { ns.push(fr_gi(sc.names, i, 0)) };
-            dts' = if i == pos { dts } else { dts.push(fr_gi(sc.dtypes, i, 0)) };
-        };
-        local idx = fr_build_col_index(lp.ns);
-        FrSchema(status: idx.status, row_count: sc.row_count, col_count: lp.ns.len, names: lp.ns, dtypes: lp.dts, index: idx)
-    }
+  pos = fr_col_lookup_o1(sc.index, drop_name);
+  if sc.status != 0 || pos < 0 { fr_err_schema(-3, fr_build_col_index([])) } else {
+    lp = loop i {
+      initial .ns: Vec(int) = [];
+      initial .dts: Vec(int) = [];
+      while i < sc.col_count;
+      ns' = if i == pos then ns else ns.push(fr_gi(sc.names, i, 0));
+      dts' = if i == pos then dts else dts.push(fr_gi(sc.dtypes, i, 0));
+    };
+    idx = fr_build_col_index(lp.ns);
+    FrSchema(status: idx.status, row_count: sc.row_count, col_count: lp.ns.len, names: lp.ns, dtypes: lp.dts, index: idx)
+  }
 }
 
+/// Renames [old_name] to [new_name] in [sc] (`-3=missing`, `-2=duplicate`).
 fr_rename(sc: FrSchema, old_name: int, new_name: int) -> FrSchema {
-    local pos = fr_col_lookup_o1(sc.index, old_name);
-    if sc.status != 0 || pos < 0 || new_name < 0 {
-        FrSchema(status: -3, row_count: 0, col_count: 0, names: [], dtypes: [], index: fr_build_col_index([]))
-    } else {
-        local ns = fr_si(sc.names, pos, new_name);
-        local idx = fr_build_col_index(ns);
-        if idx.status != 0 {
-            FrSchema(status: -2, row_count: 0, col_count: 0, names: [], dtypes: [], index: idx)
-        } else {
-            FrSchema(status: 0, row_count: sc.row_count, col_count: sc.col_count, names: ns, dtypes: sc.dtypes, index: idx)
-        }
-    }
+  pos = fr_col_lookup_o1(sc.index, old_name);
+  if sc.status != 0 || pos < 0 || new_name < 0 { fr_err_schema(-3, fr_build_col_index([])) } else {
+    ns = fr_si(sc.names, pos, new_name);
+    idx = fr_build_col_index(ns);
+    if idx.status != 0 then fr_err_schema(-2, idx)
+    else FrSchema(status: 0, row_count: sc.row_count, col_count: sc.col_count, names: ns, dtypes: sc.dtypes, index: idx)
+  }
 }
 
+/// Inserts or replaces column [name_id] with [dtype] and length [col_len] in [sc].
 fr_with_col(sc: FrSchema, name_id: int, dtype: int, col_len: int) -> FrSchema {
-    if sc.status != 0 || col_len != sc.row_count || dtype < 0 || dtype > 5 || name_id < 0 {
-        FrSchema(status: -1, row_count: 0, col_count: 0, names: [], dtypes: [], index: fr_build_col_index([]))
+  if sc.status != 0 || col_len != sc.row_count || !(dtype is int[0..=5]) || name_id < 0 {
+    fr_err_schema(-1, fr_build_col_index([]))
+  } else {
+    existing = fr_col_lookup_o1(sc.index, name_id);
+    if existing >= 0 {
+      sc with { dtypes = fr_si(sc.dtypes, existing, dtype) }
     } else {
-        local existing = fr_col_lookup_o1(sc.index, name_id);
-        if existing >= 0 {
-            FrSchema(status: 0, row_count: sc.row_count, col_count: sc.col_count, names: sc.names, dtypes: fr_si(sc.dtypes, existing, dtype), index: sc.index)
-        } else {
-            local ns = sc.names.push(name_id);
-            local dts = sc.dtypes.push(dtype);
-            local idx = fr_build_col_index(ns);
-            FrSchema(status: idx.status, row_count: sc.row_count, col_count: ns.len, names: ns, dtypes: dts, index: idx)
-        }
+      ns = sc.names.push(name_id);
+      idx = fr_build_col_index(ns);
+      FrSchema(status: idx.status, row_count: sc.row_count, col_count: ns.len, names: ns, dtypes: sc.dtypes.push(dtype), index: idx)
     }
+  }
 }
 
+/// Clamps `[start, stop)` to `[0, row_count)` and returns row indices.
 fr_slice_indices(row_count: int, start: int, stop: int) -> Vec(int) {
-    local lo = if start < 0 { 0 } else if start > row_count { row_count } else { start };
-    local hi = if stop < lo { lo } else if stop > row_count { row_count } else { stop };
-    loop i { initial out: Vec(int) = []; while i < hi - lo; out' = out.push(lo + i); }.out
+  lo = if start < 0 { 0 } else if start > row_count { row_count } else { start };
+  hi = if stop < lo { lo } else if stop > row_count { row_count } else { stop };
+  for i in 0..<(hi - lo) { lo + i }
 }
 
+/// Returns the first [k] row indices of [row_count].
 fr_head_indices(row_count: int, k: int) -> Vec(int) = fr_slice_indices(row_count, 0, k);
-fr_tail_indices(row_count: int, k: int) -> Vec(int) = fr_slice_indices(row_count, row_count - (if k < 0 { 0 } else { k }), row_count);
 
-fr_filter_indices(mask_flags: Vec(int)) -> Vec(int) =
-    loop i {
-        initial out: Vec(int) = [];
-        while i < mask_flags.len;
-        out' = if fr_gi(mask_flags, i, 0) != 0 { out.push(i) } else { out };
-    }.out;
+/// Returns the last [k] row indices of [row_count].
+fr_tail_indices(row_count: int, k: int) -> Vec(int) = fr_slice_indices(
+  row_count,
+  row_count - (if k < 0 then 0 else k),
+  row_count,
+);
+
+/// Returns all row indices where [mask_flags] is non-zero.
+fr_filter_indices(mask_flags: Vec(int)) -> Vec(int) = loop i {
+  initial .out: Vec(int) = [];
+  while i < mask_flags.len;
+  out' = if fr_gi(mask_flags, i, 0) != 0 then out.push(i) else out;
+}.out;
 
 // --- 3. Iterative O(N log N) Sort, Dedup, Top-K, Value Counts & Describe ---
 
-// Compares `(va, ok_a)` vs `(vb, ok_b)` using `is_asc` and `na_first` (`true`: nulls first).
-// Returns `-1` if `a < b`, `0` if equal, `1` if `a > b`.
 local fr_cmp_key(va: int, ok_a: int, vb: int, ok_b: int, is_asc: bool, na_first: bool) -> int =
-    if ok_a == 0 && ok_b == 0 {
-        0
-    } else if ok_a == 0 {
-        if na_first { -1 } else { 1 }
-    } else if ok_b == 0 {
-        if na_first { 1 } else { -1 }
-    } else if va == vb {
-        0
-    } else if va < vb {
-        if is_asc { -1 } else { 1 }
-    } else {
-        if is_asc { 1 } else { -1 }
-    };
+  if ok_a == 0 && ok_b == 0 { 0 } else if ok_a == 0 { if na_first then -1 else 1 }
+  else if ok_b == 0 { if na_first then 1 else -1 } else if va == vb { 0 }
+  else if va < vb { if is_asc then -1 else 1 } else { if is_asc then 1 else -1 };
 
 /// Iterative O(N log N) bottom-up stable 2-key `sort_values` returning row permutation `Vec(int)`.
 fr_sort_values_2k(
-    k1: Vec(int),
-    v1: Vec(int),
-    k2: Vec(int),
-    v2: Vec(int),
-    asc1: bool,
-    asc2: bool,
-    na_first: bool,
+  k1: Vec(int),
+  v1: Vec(int),
+  k2: Vec(int),
+  v2: Vec(int),
+  asc1: bool,
+  asc2: bool,
+  na_first: bool,
 ) -> Vec(int) {
-    local n = k1.len;
-    local init_idx = loop i { initial out: Vec(int) = []; while i < n; out' = out.push(i); }.out;
-    if n <= 1 || v1.len != n || k2.len != n || v2.len != n {
-        init_idx
-    } else {
-        loop pass {
-            initial cur = init_idx;
-            initial width = 1;
-            while width < n;
-            local merged = loop blk {
-                initial dst: Vec(int) = [];
-                initial lo = 0;
-                while blk < n && lo < n;
-                local mid = if lo + width < n { lo + width } else { n };
-                local hi = if lo + width * 2 < n { lo + width * 2 } else { n };
-                local run = loop step {
-                    initial out = dst; initial li = lo; initial ri = mid;
-                    while step < hi - lo;
-                    local ia = fr_gi(cur, li, 0);
-                    local ib = fr_gi(cur, ri, 0);
-                    local c1 = if li < mid && ri < hi { fr_cmp_key(fr_gi(k1, ia, 0), fr_gi(v1, ia, 0), fr_gi(k1, ib, 0), fr_gi(v1, ib, 0), asc1, na_first) } else { 0 };
-                    local c2 = if li < mid && ri < hi && c1 == 0 { fr_cmp_key(fr_gi(k2, ia, 0), fr_gi(v2, ia, 0), fr_gi(k2, ib, 0), fr_gi(v2, ib, 0), asc2, na_first) } else { c1 };
-                    local take_l = ri >= hi || (li < mid && c2 <= 0);
-                    out' = out.push(if take_l { ia } else { ib });
-                    li' = if take_l { li + 1 } else { li };
-                    ri' = if take_l { ri } else { ri + 1 };
-                };
-                dst' = run.out;
-                lo' = lo + width * 2;
-            };
-            cur' = merged.dst;
-            width' = width * 2;
-        }.cur
-    }
+  n = k1.len;
+  init_idx = for i in 0..<n { i };
+  if n <= 1 || v1.len != n || k2.len != n || v2.len != n { init_idx } else {
+    loop pass {
+      initial .cur = init_idx;
+      initial width = 1;
+      while width < n;
+      merged = loop blk {
+        initial .dst: Vec(int) = [];
+        initial lo = 0;
+        while blk < n && lo < n;
+        mid = if lo + width < n then lo + width else n;
+        hi = if lo + width * 2 < n then lo + width * 2 else n;
+        run = loop step {
+          initial .out = dst;
+          initial li = lo;
+          initial ri = mid;
+          while step < hi - lo;
+          ia = fr_gi(cur, li, 0);
+          ib = fr_gi(cur, ri, 0);
+          c1 = if li < mid && ri < hi then fr_cmp_key(fr_gi(k1, ia, 0), fr_gi(v1, ia, 0), fr_gi(k1, ib, 0), fr_gi(v1, ib, 0), asc1, na_first) else 0;
+          c2 = if li < mid && ri < hi && c1 == 0 then fr_cmp_key(fr_gi(k2, ia, 0), fr_gi(v2, ia, 0), fr_gi(k2, ib, 0), fr_gi(v2, ib, 0), asc2, na_first) else c1;
+          take_l = ri >= hi || li < mid && c2 <= 0;
+          out' = out.push(if take_l then ia else ib);
+          li' = if take_l then li + 1 else li;
+          ri' = if take_l then ri else ri + 1;
+        };
+        dst' = run.out;
+        lo' = lo + width * 2;
+      };
+      cur' = merged.dst;
+      width' = width * 2;
+    }.cur
+  }
 }
 
-// O(N log N) `drop_duplicates`: keeps first occurrence in original row order!
+/// O(N log N) `drop_duplicates`: keeps first occurrence in original row order.
 fr_drop_duplicates_i(keys: Vec(int), valid: Vec(int)) -> Vec(int) {
-    local n = keys.len;
-    if n == 0 || valid.len != n {
-        []
-    } else {
-        local perm = fr_sort_values_2k(keys, valid, keys, valid, true, true, false);
-        local keep_flags = loop i {
-            initial kf = fr_fill_i(n, 0);
-            while i < n;
-            local cur = fr_gi(perm, i, 0);
-            local prev = if i > 0 { fr_gi(perm, i - 1, 0) } else { -1 };
-            local is_dup = i > 0
-                && fr_gi(valid, cur, 0) == fr_gi(valid, prev, 0)
-                && (fr_gi(valid, cur, 0) == 0 || fr_gi(keys, cur, 0) == fr_gi(keys, prev, 0));
-            kf' = if is_dup { kf } else { fr_si(kf, cur, 1) };
-        }.kf;
-        fr_filter_indices(keep_flags)
-    }
+  n = keys.len;
+  if n == 0 || valid.len != n { [] } else {
+    perm = fr_sort_values_2k(keys, valid, keys, valid, true, true, false);
+    keep_flags = loop i {
+      initial .kf = for _k in 0..<n { 0 };
+      while i < n;
+      cur = fr_gi(perm, i, 0);
+      prev = if i > 0 then fr_gi(perm, i - 1, 0) else -1;
+      is_dup = i > 0 && fr_gi(valid, cur, 0) == fr_gi(valid, prev, 0)
+        && (fr_gi(valid, cur, 0) == 0 || fr_gi(keys, cur, 0) == fr_gi(keys, prev, 0));
+      kf' = if is_dup then kf else fr_si(kf, cur, 1);
+    }.kf;
+    fr_filter_indices(keep_flags)
+  }
 }
 
-fr_nlargest_indices(keys: Vec(int), valid: Vec(int), k: int) -> Vec(int) {
-    if keys.len == 0 || valid.len != keys.len || k <= 0 { [] } else {
-        local perm = fr_sort_values_2k(keys, valid, keys, valid, false, false, false);
-        loop i {
-            initial out: Vec(int) = [];
-            while i < perm.len && out.len < k;
-            local idx = fr_gi(perm, i, 0);
-            out' = if fr_gi(valid, idx, 0) != 0 { out.push(idx) } else { out };
-        }.out
-    }
+local fr_topk_indices(keys: Vec(int), valid: Vec(int), k: int, is_asc: bool) -> Vec(int) {
+  if keys.len == 0 || valid.len != keys.len || k <= 0 { [] } else {
+    perm = fr_sort_values_2k(keys, valid, keys, valid, is_asc, is_asc, false);
+    loop i {
+      initial .out: Vec(int) = [];
+      while i < perm.len && out.len < k;
+      idx = fr_gi(perm, i, 0);
+      out' = if fr_gi(valid, idx, 0) != 0 then out.push(idx) else out;
+    }.out
+  }
 }
 
-fr_nsmallest_indices(keys: Vec(int), valid: Vec(int), k: int) -> Vec(int) {
-    if keys.len == 0 || valid.len != keys.len || k <= 0 { [] } else {
-        local perm = fr_sort_values_2k(keys, valid, keys, valid, true, true, false);
-        loop i {
-            initial out: Vec(int) = [];
-            while i < perm.len && out.len < k;
-            local idx = fr_gi(perm, i, 0);
-            out' = if fr_gi(valid, idx, 0) != 0 { out.push(idx) } else { out };
-        }.out
-    }
-}
+/// Returns indices of the [k] largest non-null entries in [keys].
+fr_nlargest_indices(keys: Vec(int), valid: Vec(int), k: int) -> Vec(int) = fr_topk_indices(keys, valid, k, false);
+
+/// Returns indices of the [k] smallest non-null entries in [keys].
+fr_nsmallest_indices(keys: Vec(int), valid: Vec(int), k: int) -> Vec(int) = fr_topk_indices(keys, valid, k, true);
 
 /// O(N log N) `value_counts`: distinct non-null values sorted by descending count (ties ascending).
 fr_value_counts_i(keys: Vec(int), valid: Vec(int)) -> FrValueCounts {
-    if keys.len == 0 || valid.len != keys.len { FrValueCounts(vals: [], counts: []) } else {
-        local perm = fr_sort_values_2k(keys, valid, keys, valid, true, true, false);
-        local runs = loop i {
-            initial vs: Vec(int) = []; initial cs: Vec(int) = [];
-            while i < perm.len;
-            local idx = fr_gi(perm, i, 0);
-            if fr_gi(valid, idx, 0) == 0 {
-                vs' = vs; cs' = cs;
-            } else {
-                local v = fr_gi(keys, idx, 0); local m = vs.len;
-                if m > 0 && fr_gi(vs, m - 1, 0) == v { vs' = vs; cs' = fr_si(cs, m - 1, fr_gi(cs, m - 1, 0) + 1); }
-                else { vs' = vs.push(v); cs' = cs.push(1); }
-            };
-        };
-        local ones = fr_fill_i(runs.vs.len, 1);
-        local ord = fr_sort_values_2k(runs.cs, ones, runs.vs, ones, false, true, false);
-        local out = loop i {
-            initial ov: Vec(int) = []; initial oc: Vec(int) = [];
-            while i < ord.len;
-            local j = fr_gi(ord, i, 0);
-            ov' = ov.push(fr_gi(runs.vs, j, 0)); oc' = oc.push(fr_gi(runs.cs, j, 0));
-        };
-        FrValueCounts(vals: out.ov, counts: out.oc)
-    }
+  if keys.len == 0 || valid.len != keys.len { FrValueCounts(vals: [], counts: []) } else {
+    perm = fr_sort_values_2k(keys, valid, keys, valid, true, true, false);
+    runs = loop i {
+      initial .vs: Vec(int) = [];
+      initial .cs: Vec(int) = [];
+      while i < perm.len;
+      idx = fr_gi(perm, i, 0);
+      if fr_gi(valid, idx, 0) != 0 {
+        v = fr_gi(keys, idx, 0);
+        m = vs.len;
+        if m > 0 && fr_gi(vs, m - 1, 0) == v {
+          cs' = fr_si(cs, m - 1, fr_gi(cs, m - 1, 0) + 1);
+        } else {
+          vs' = vs.push(v);
+          cs' = cs.push(1);
+        }
+      };
+    };
+    ones = for _k in 0..<runs.vs.len { 1 };
+    ord = fr_sort_values_2k(runs.cs, ones, runs.vs, ones, false, true, false);
+    FrValueCounts(
+      vals: for i in 0..<ord.len { fr_gi(runs.vs, fr_gi(ord, i, 0), 0) },
+      counts: for i in 0..<ord.len { fr_gi(runs.cs, fr_gi(ord, i, 0), 0) },
+    )
+  }
 }
 
 local fr_q_at(srt: Vec(f64), num: int) -> f64 {
-    local n = srt.len;
-    if n <= 1 {
-        fr_gf(srt, 0, 0.0)
-    } else {
-        local q_idx = ((n - 1) * num) div 4;
-        local rem = ((n - 1) * num) mod 4;
-        local lo_v = fr_gf(srt, q_idx, 0.0);
-        local hi_v = fr_gf(srt, if q_idx + 1 < n { q_idx + 1 } else { q_idx }, lo_v);
-        lo_v + (fr_int_to_f64(rem) * 0.25) * (hi_v - lo_v)
-    }
+  n = srt.len;
+  if n <= 1 { fr_gf(srt, 0, 0.0) } else {
+    q_idx = (n - 1) * num div 4;
+    lo_v = fr_gf(srt, q_idx, 0.0);
+    hi_v = fr_gf(srt, if q_idx + 1 < n then q_idx + 1 else q_idx, lo_v);
+    lo_v + f64((n - 1) * num mod 4) * 0.25 * (hi_v - lo_v)
+  }
 }
 
-// Exact pandas `describe` (count, mean, std(ddof=1), min, 25%, 50%, 75%, max) using Neumaier sums.
+local fr_sort_f64(clean: Vec(f64)) -> Vec(f64) {
+  n = clean.len;
+  loop pass {
+    initial .cur = clean;
+    initial width = 1;
+    while width < n;
+    merged = loop blk {
+      initial .dst: Vec(f64) = [];
+      initial lo = 0;
+      while blk < n && lo < n;
+      mid = if lo + width < n then lo + width else n;
+      hi = if lo + width * 2 < n then lo + width * 2 else n;
+      run = loop step {
+        initial .out = dst;
+        initial li = lo;
+        initial ri = mid;
+        while step < hi - lo;
+        tl = ri >= hi || li < mid && fr_gf(cur, li, 0.0) <= fr_gf(cur, ri, 0.0);
+        out' = out.push(if tl then fr_gf(cur, li, 0.0) else fr_gf(cur, ri, 0.0));
+        li' = if tl then li + 1 else li;
+        ri' = if tl then ri else ri + 1;
+      };
+      dst' = run.out;
+      lo' = lo + width * 2;
+    };
+    cur' = merged.dst;
+    width' = width * 2;
+  }.cur
+}
+
+/// Exact pandas `describe` (count, mean, std(ddof=1), min, 25%, 50%, 75%, max) using Neumaier sums.
 fr_describe_f(fv: Vec(f64), valid: Vec(int)) -> FrDescribe {
-    local clean = loop i {
-        initial out: Vec(f64) = [];
-        while i < fv.len;
-        local x = fr_gf(fv, i, 0.0);
-        out' = if fr_gi(valid, i, 0) != 0 && !(x != x) { out.push(x) } else { out };
-    }.out;
-    local n = clean.len;
-    if n == 0 || fv.len != valid.len {
-        FrDescribe(status: -1, count: 0, mean: 0.0, std: 0.0, min_v: 0.0, q25: 0.0, q50: 0.0, q75: 0.0, max_v: 0.0)
-    } else {
-        local s = loop i {
-            initial sum = 0.0; initial comp = 0.0;
-            while i < n;
-            local x = fr_gf(clean, i, 0.0);
-            local t = sum + x;
-            comp' = comp + (if (t - t) != 0.0 { 0.0 } else if fr_abs_f(sum) >= fr_abs_f(x) { (sum - t) + x } else { (x - t) + sum });
-            sum' = t;
-        };
-        local mn = (s.sum + s.comp) / fr_int_to_f64(n);
-        local ss = loop i {
-            initial sum = 0.0; initial comp = 0.0;
-            while i < n;
-            local d = fr_gf(clean, i, 0.0) - mn;
-            local x = d * d;
-            local t = sum + x;
-            comp' = comp + (if (t - t) != 0.0 { 0.0 } else if fr_abs_f(sum) >= fr_abs_f(x) { (sum - t) + x } else { (x - t) + sum });
-            sum' = t;
-        };
-        local sd = if n > 1 { fr_sqrt_f64((ss.sum + ss.comp) / fr_int_to_f64(n - 1)) } else { 0.0 };
-        local srt = loop pass {
-            initial cur = clean; initial width = 1;
-            while width < n;
-            local m = loop blk {
-                initial dst: Vec(f64) = []; initial lo = 0;
-                while blk < n && lo < n;
-                local mid = if lo + width < n { lo + width } else { n };
-                local hi = if lo + width * 2 < n { lo + width * 2 } else { n };
-                local run = loop step {
-                    initial out = dst; initial li = lo; initial ri = mid;
-                    while step < hi - lo;
-                    local tl = ri >= hi || (li < mid && fr_gf(cur, li, 0.0) <= fr_gf(cur, ri, 0.0));
-                    out' = out.push(if tl { fr_gf(cur, li, 0.0) } else { fr_gf(cur, ri, 0.0) });
-                    li' = if tl { li + 1 } else { li }; ri' = if tl { ri } else { ri + 1 };
-                };
-                dst' = run.out; lo' = lo + width * 2;
-            };
-            cur' = m.dst; width' = width * 2;
-        }.cur;
-        FrDescribe(
-            status: 0, count: n, mean: mn, std: sd,
-            min_v: fr_gf(srt, 0, 0.0), q25: fr_q_at(srt, 1), q50: fr_q_at(srt, 2), q75: fr_q_at(srt, 3), max_v: fr_gf(srt, n - 1, 0.0),
-        )
-    }
+  clean = loop i {
+    initial .out: Vec(f64) = [];
+    while i < fv.len;
+    x = fr_gf(fv, i, 0.0);
+    out' = if fr_gi(valid, i, 0) != 0 && !(x != x) then out.push(x) else out;
+  }.out;
+  n = clean.len;
+  if n == 0 || fv.len != valid.len {
+    FrDescribe(status: -1, count: 0, mean: 0.0, std: 0.0, min_v: 0.0, q25: 0.0, q50: 0.0, q75: 0.0, max_v: 0.0)
+  } else {
+    s = loop i {
+      initial .sum = 0.0;
+      initial .comp = 0.0;
+      while i < n;
+      x = fr_gf(clean, i, 0.0);
+      t = sum + x;
+      comp' = comp + if t - t != 0.0 then 0.0 else if abs(sum) >= abs(x) then sum - t + x else x - t + sum;
+      sum' = t;
+    };
+    mn = (s.sum + s.comp) / f64(n);
+    ss = loop i {
+      initial .sum = 0.0;
+      initial .comp = 0.0;
+      while i < n;
+      d = fr_gf(clean, i, 0.0) - mn;
+      x = d * d;
+      t = sum + x;
+      comp' = comp + if t - t != 0.0 then 0.0 else if abs(sum) >= abs(x) then sum - t + x else x - t + sum;
+      sum' = t;
+    };
+    sd = if n > 1 && ss.sum + ss.comp > 0.0 then sqrt((ss.sum + ss.comp) / f64(n - 1)) else 0.0;
+    srt = fr_sort_f64(clean);
+    FrDescribe(
+      status: 0,
+      count: n,
+      mean: mn,
+      std: sd,
+      min_v: fr_gf(srt, 0, 0.0),
+      q25: fr_q_at(srt, 1),
+      q50: fr_q_at(srt, 2),
+      q75: fr_q_at(srt, 3),
+      max_v: fr_gf(srt, n - 1, 0.0),
+    )
+  }
 }
 
-// Fixture builder & zero-alloc O(1) column-lookup PMU scaling driver (`1,024 -> 8,192` columns).
-fr_build_bench_index(n_cols: int) -> FrColIndex {
-    local names = loop i { initial out: Vec(int) = []; while i < n_cols; out' = out.push(i * 13 + 7); }.out;
-    fr_build_col_index(names)
-}
+/// Fixture builder for O(1) column-lookup PMU scaling (`1,024 -> 8,192` columns).
+fr_build_bench_index(n_cols: int) -> FrColIndex = fr_build_col_index(for i in 0..<n_cols { i * 13 + 7 });
 
-fr_bench_lookup_o1(idx: FrColIndex, target_col: int) -> int =
-    fr_col_lookup_o1(idx, target_col * 13 + 7);
+/// Zero-alloc O(1) column lookup scaling probe.
+fr_bench_lookup_o1(idx: FrColIndex, target_col: int) -> int = fr_col_lookup_o1(idx, target_col * 13 + 7);
 
+/// Runs schema, sort, dedup, value_counts, and describe self-checks.
 fr_self_check() -> int {
-    local sc = fr_make_schema([10, 20, 30], [0, 1, 3], [5, 5, 5]);
-    local bad_len = fr_make_schema([10, 20], [0, 1], [5, 4]);
-    local bad_dup = fr_make_schema([10, 10], [0, 1], [5, 5]);
-    local sc_ren = fr_rename(sc, 20, 25);
-    local sc_add = fr_with_col(sc_ren, 40, 2, 5);
-    local ok1 = if sc.status == 0 && bad_len.status == -1 && bad_dup.status == -2 && fr_col_lookup_o1(sc_add.index, 25) == 1 && fr_col_lookup_o1(sc_add.index, 40) == 3 { 1 } else { 0 };
-    local perm = fr_sort_values_2k([2, 1, 2, 1], [1, 1, 0, 1], [30, 50, 10, 20], [1, 1, 1, 1], true, true, false);
-    local dedup = fr_drop_duplicates_i([5, 2, 5, 3, 2], [1, 1, 1, 1, 1]);
-    local vc = fr_value_counts_i([3, 1, 3, 2, 3, 1], [1, 1, 1, 1, 1, 1]);
-    local ds = fr_describe_f([10.0, 20.0, 30.0, 40.0, 50.0], [1, 1, 1, 1, 1]);
-    local ok2 = if fr_gi(perm, 0, -1) == 3 && fr_gi(perm, 1, -1) == 1 && fr_gi(perm, 3, -1) == 2 && dedup.len == 3 { 1 } else { 0 };
-    local ok3 = if fr_gi(vc.vals, 0, 0) == 3 && fr_gi(vc.counts, 0, 0) == 3 && fr_abs_f(ds.mean - 30.0) < 1e-9 && fr_abs_f(ds.q25 - 20.0) < 1e-9 { 1 } else { 0 };
-    (ok1 + ok2 + ok3) * 10000 + sc_add.col_count
+  sc = fr_make_schema([10, 20, 30], [0, 1, 3], [5, 5, 5]);
+  bad_len = fr_make_schema([10, 20], [0, 1], [5, 4]);
+  bad_dup = fr_make_schema([10, 10], [0, 1], [5, 5]);
+  sc_add = fr_with_col(fr_rename(sc, 20, 25), 40, 2, 5);
+  ok1 = if sc.status == 0 && bad_len.status == -1 && bad_dup.status == -2
+    && fr_col_lookup_o1(sc_add.index, 25) == 1 && fr_col_lookup_o1(sc_add.index, 40) == 3 then 1 else 0;
+  perm = fr_sort_values_2k([2, 1, 2, 1], [1, 1, 0, 1], [30, 50, 10, 20], [1, 1, 1, 1], true, true, false);
+  dedup = fr_drop_duplicates_i([5, 2, 5, 3, 2], [1, 1, 1, 1, 1]);
+  vc = fr_value_counts_i([3, 1, 3, 2, 3, 1], [1, 1, 1, 1, 1, 1]);
+  ds = fr_describe_f([10.0, 20.0, 30.0, 40.0, 50.0], [1, 1, 1, 1, 1]);
+  ok2 = if fr_gi(perm, 0, -1) == 3 && fr_gi(perm, 1, -1) == 1 && fr_gi(perm, 3, -1) == 2 && dedup.len == 3 then 1 else 0;
+  ok3 = if fr_gi(vc.vals, 0, 0) == 3 && fr_gi(vc.counts, 0, 0) == 3 && abs(ds.mean - 30.0) < 1e-9 && abs(ds.q25 - 20.0) < 1e-9 then 1 else 0;
+  (ok1 + ok2 + ok3) * 10000 + sc_add.col_count
 }
 
+/// Runs the standalone module self-check via [fr_self_check].
 main() -> int = fr_self_check();

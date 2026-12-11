@@ -1,0 +1,228 @@
+//! Safe Pickle VM state helpers, byte/UTF-8 scanners, and pure-data constructor whitelist
+//! (`zed/lib/formats/pickle_ops.zed`, `PortCaps = []`). Shared submodule of `formats.pickle_safe`.
+
+/// Bounded Pickle stack-machine execution state.
+struct PklVm {
+  pos: int = 0,
+  proto: int = 0,
+  ops: int = 0,
+  stopped: bool = false,
+  err: int = 0,
+  stack: [int] = [],
+  sp: int = 0,
+  marks: [int] = [],
+  mp: int = 0,
+  m_cnt: int = 0,
+  m_vals: Map(int, int) = Map(),
+  n_kind: [int] = [],
+  n_off: [int] = [],
+  n_len: [int] = [],
+  n_moff: [int] = [],
+  n_mlen: [int] = [],
+  n_wl: [int] = [],
+  wl_cnt: int = 0,
+  opq_cnt: int = 0,
+  opq_mo: int = -1,
+  opq_ml: int = 0,
+  opq_no: int = -1,
+  opq_nl: int = 0,
+  opq_ao: int = -1,
+  opq_al: int = 0,
+  hash: int = 2166136261,
+}
+
+/// Reads octet [i] from [buf], or `-1` out of range.
+pk_b(buf: [int], i: int) -> int = if i < 0 || i >= buf.len() then -1 else bitAnd(
+  buf[i] else #outOfBounds -> 0,
+  0xFF,
+);
+
+/// Reads index [i] from [v] with default [def].
+pk_get(v: [int], i: int, def: int) -> int = v[i] else #outOfBounds -> def;
+
+/// Updates index [i] in [v] or appends when `i >= v.len()`.
+pk_set(v: [int], i: int, val: int) -> [int] = if i < 0 { v } else if i < v.len() {
+  v.set(i, val) else #outOfBounds -> v
+} else { v.push(val) };
+
+/// Mixes integer [x] into rolling checksum [h].
+pk_mix(h: int, x: int) -> int {
+  r = (h * 1315423911 + x * 2654435761 + 17) mod 2147483647;
+  if r < 0 then r + 2147483647 else r
+}
+
+/// Reads an unsigned little-endian integer of [width] bytes from [buf] at [off].
+pk_le_u(buf: [int], off: int, width: int) -> int = loop i {
+  initial .acc = 0;
+  while i < width;
+  acc' = acc + shl(pk_b(buf, off + i), i * 8);
+}.acc;
+
+/// Scans forward from [start] to the next newline byte (`0x0A`) within [n].
+pk_find_nl(buf: [int], start: int, n: int) -> int = loop {
+  initial .p = start;
+  while p < n && pk_b(buf, p) != 10;
+  p' = p + 1;
+}.p;
+
+/// Validates strict RFC 3629 §4 UTF-8 over [buf]`[s..e]`.
+pk_valid_utf8(buf: [int], s: int, e: int) -> bool = loop {
+  initial p = s;
+  initial .ok = true;
+  while p < e && ok;
+  b0 = pk_b(buf, p);
+  b1 = pk_b(buf, p + 1);
+  u = if b0 < 0 || b0 > 0xF4 || b0 is int[0x80..=0xC1] { -1 } else if b0 < 0x80 { 1 } else if b0 < 0xE0 {
+    if p + 1 < e && b1 is int[0x80..=0xBF] then 2 else -1
+  } else if b0 < 0xF0 {
+    if p + 2 < e
+      && b1 is int[0x80..=0xBF]
+      && pk_b(buf, p + 2) is int[0x80..=0xBF]
+      && !(b0 == 0xE0 && b1 < 0xA0)
+      && !(b0 == 0xED && b1 >= 0xA0) then 3 else -1
+  } else {
+    if p + 3 < e
+      && b1 is int[0x80..=0xBF]
+      && pk_b(buf, p + 2) is int[0x80..=0xBF]
+      && pk_b(buf, p + 3) is int[0x80..=0xBF]
+      && !(b0 == 0xF0 && b1 < 0x90)
+      && !(b0 == 0xF4 && b1 >= 0x90) then 4 else -1
+  };
+  ok' = u > 0;
+  p' = if u > 0 then p + u else p;
+}.ok;
+
+/// Parses a bounded ASCII decimal memo key strictly less than [max_memo].
+local pk_parse_dec(buf: [int], s: int, e: int, max_memo: int) -> int {
+  if s >= e || e - s >= 10 { -1 } else {
+    lp = loop {
+      initial .p = s;
+      initial .acc = 0;
+      initial .ok = true;
+      while p < e && ok && p - s < 10;
+      b = pk_b(buf, p);
+      ok' = b is int[48..=57];
+      acc' = if b is int[48..=57] then acc * 10 + (b - 48) else acc;
+      p' = p + 1;
+    };
+    if lp.ok && lp.p >= e && lp.acc < max_memo then lp.acc else -1
+  }
+}
+
+/// Parses a memo key for `PUT`/`BINPUT`/`LONG_BINPUT`/`GET`/`BINGET`/`LONG_BINGET`.
+pk_memo_key(buf: [int], pos: int, n: int, op: int, max_memo: int) -> (int, int) = if op is int[0x68, 0x71] {
+  if pos + 2 > n then (-2, pos) else (pk_b(buf, pos + 1), pos + 2)
+} else if op is int[0x6A, 0x72] {
+  if pos + 5 > n then (-2, pos) else (pk_le_u(buf, pos + 1, 4), pos + 5)
+} else {
+  lim = if pos + 11 < n then pos + 11 else n;
+  nl = pk_find_nl(buf, pos + 1, lim);
+  if nl == n then (-2, pos) else if nl >= lim then (-1, pos) else (
+    pk_parse_dec(buf, pos + 1, nl, max_memo),
+    nl + 1,
+  )
+};
+
+local pk_eq(buf: [int], off: int, len: int, lit: [int]) -> bool = len == lit.len()
+  && loop i {
+    initial .ok = true;
+    while i < len && ok;
+    ok' = pk_b(buf, off + i) == pk_get(lit, i, -1);
+  }.ok;
+
+/// Whitelist strictly limited to pure data constructors (zero code execution).
+pk_whitelisted(buf: [int], mo: int, ml: int, no: int, nl: int) -> bool = if pk_eq(
+  buf,
+  mo,
+  ml,
+  [98, 117, 105, 108, 116, 105, 110, 115],
+) {
+  pk_eq(buf, no, nl, [99, 111, 109, 112, 108, 101, 120])
+    || pk_eq(buf, no, nl, [98, 121, 116, 101, 97, 114, 114, 97, 121])
+} else if pk_eq(buf, mo, ml, [99, 111, 108, 108, 101, 99, 116, 105, 111, 110, 115]) {
+  pk_eq(buf, no, nl, [79, 114, 100, 101, 114, 101, 100, 68, 105, 99, 116])
+} else if pk_eq(buf, mo, ml, [100, 97, 116, 101, 116, 105, 109, 101]) {
+  pk_eq(buf, no, nl, [100, 97, 116, 101, 116, 105, 109, 101])
+    || pk_eq(buf, no, nl, [100, 97, 116, 101])
+    || pk_eq(buf, no, nl, [116, 105, 109, 101])
+    || pk_eq(buf, no, nl, [116, 105, 109, 101, 100, 101, 108, 116, 97])
+} else if pk_eq(buf, mo, ml, [95, 99, 111, 100, 101, 99, 115]) {
+  pk_eq(buf, no, nl, [101, 110, 99, 111, 100, 101])
+} else if pk_eq(buf, mo, ml, [110, 117, 109, 112, 121]) {
+  pk_eq(buf, no, nl, [100, 116, 121, 112, 101])
+} else if pk_eq(
+  buf,
+  mo,
+  ml,
+  [110, 117, 109, 112, 121, 46, 99, 111, 114, 101].concat(
+    [46, 109, 117, 108, 116, 105, 97, 114, 114, 97, 121],
+  ),
+)
+  || pk_eq(
+    buf,
+    mo,
+    ml,
+    [110, 117, 109, 112, 121, 46, 95, 99, 111, 114, 101].concat(
+      [46, 109, 117, 108, 116, 105, 97, 114, 114, 97, 121],
+    ),
+  ) { pk_eq(buf, no, nl, [95, 114, 101, 99, 111, 110, 115, 116, 114, 117, 99, 116]) } else { false };
+
+/// Pushes a scalar or container node onto [v] and advances `pos` to [np].
+pk_push(v: PklVm, np: int, bsp: int, nmp: int, kind: int, off: int, len: int) -> PklVm = v with {
+  pos = np,
+  stack = pk_set(v.stack, bsp, v.n_kind.len()),
+  sp = bsp + 1,
+  mp = nmp,
+  n_kind = v.n_kind.push(kind),
+  n_off = v.n_off.push(off),
+  n_len = v.n_len.push(len),
+  n_moff = v.n_moff.push(0),
+  n_mlen = v.n_mlen.push(0),
+  n_wl = v.n_wl.push(0),
+};
+
+/// Records either a `GLOBAL` (`is_glob == true`) or inert call (`REDUCE`/`NEWOBJ`/`INST`/`OBJ`) onto [v].
+pk_push_callable(
+  v: PklVm,
+  np: int,
+  bsp: int,
+  nmp: int,
+  is_glob: bool,
+  wl: bool,
+  mo: int,
+  ml: int,
+  no: int,
+  nl: int,
+  aid: int,
+  cid: int,
+) -> PklVm {
+  first_red = !is_glob && !wl && cid >= 0 && pk_get(v.n_kind, cid, 0) == 12 && pk_get(v.n_wl, cid, 0) == 0;
+  cap_mn = !wl && v.opq_mo < 0;
+  cap_arg = !is_glob
+    && !wl
+    && aid >= 0
+    && v.opq_ao < 0
+    && (cap_mn || first_red && v.opq_mo == mo && v.opq_no == no);
+  v with {
+    pos = np,
+    stack = pk_set(v.stack, bsp, v.n_kind.len()),
+    sp = bsp + 1,
+    mp = nmp,
+    n_kind = v.n_kind.push(if is_glob then 12 else if wl then 11 else 10),
+    n_off = v.n_off.push(no),
+    n_len = v.n_len.push(nl),
+    n_moff = v.n_moff.push(mo),
+    n_mlen = v.n_mlen.push(ml),
+    n_wl = (if first_red then pk_set(v.n_wl, cid, 2) else v.n_wl).push(
+      if wl then 1 else if is_glob then 0 else 2,
+    ),
+    wl_cnt = if !is_glob && wl then v.wl_cnt + 1 else v.wl_cnt,
+    opq_cnt = if wl || first_red then v.opq_cnt else v.opq_cnt + 1,
+    opq_mo = if cap_mn then mo else v.opq_mo,
+    opq_ml = if cap_mn then ml else v.opq_ml,
+    opq_no = if cap_mn then no else v.opq_no,
+    opq_nl = if cap_mn then nl else v.opq_nl,
+    opq_ao = if cap_arg then pk_get(v.n_off, aid, -1) else v.opq_ao,
+    opq_al = if cap_arg then pk_get(v.n_len, aid, 0) else v.opq_al,
+  }
+}

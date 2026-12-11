@@ -1,376 +1,441 @@
-// Pure-Zed BSON 1.1 binary document encoder and iterative depth/size-capped validator covering
-// all 17 element types (`zed/lib/formats/bson.zed`, `PortCaps = []`). Pure, zero recursion.
-//
-// Supported BSON 1.1 types:
-//   0x01 double (8B), 0x02 string (i32 len + bytes + 0x00), 0x03 document,
-//   0x04 array, 0x05 binary (i32 len + subtype + bytes), 0x07 objectId (12B),
-//   0x08 bool (0x00|0x01), 0x09 datetime (8B), 0x0A null (0B),
-//   0x0B regex (2 cstrings), 0x0D js_code (i32 len + bytes + 0x00),
-//   0x10 int32 (4B), 0x11 timestamp (8B), 0x12 int64 (8B), 0x13 decimal128 (16B),
-//   0x7F MaxKey (0B), 0xFF MinKey (0B).
+//! Pure-Zed BSON 1.1 binary document encoder and iterative depth/size-capped validator covering all 17
+//! element types (`zed/lib/formats/bson.zed`, `PortCaps = []`). Pure, zero recursion.
+//!
+//! Supported BSON 1.1 types: `0x01` double, `0x02` string, `0x03` document, `0x04` array, `0x05` binary,
+//! `0x07` objectId, `0x08` bool, `0x09` datetime, `0x0A` null, `0x0B` regex, `0x0D` js_code, `0x10` int32,
+//! `0x11` timestamp, `0x12` int64, `0x13` decimal128, `0x7F` MaxKey, `0xFF` MinKey.
 
 bson_ty_double() -> int = 1;
+
 bson_ty_string() -> int = 2;
+
 bson_ty_document() -> int = 3;
+
 bson_ty_array() -> int = 4;
+
 bson_ty_binary() -> int = 5;
+
 bson_ty_object_id() -> int = 7;
+
 bson_ty_bool() -> int = 8;
+
 bson_ty_datetime() -> int = 9;
+
 bson_ty_null() -> int = 10;
+
 bson_ty_regex() -> int = 11;
+
 bson_ty_js_code() -> int = 13;
+
 bson_ty_int32() -> int = 16;
+
 bson_ty_timestamp() -> int = 17;
+
 bson_ty_int64() -> int = 18;
+
 bson_ty_decimal128() -> int = 19;
+
 bson_ty_max_key() -> int = 127;
+
 bson_ty_min_key() -> int = 255;
 
-struct BsonStats {
-    elem_count: int = 0,
-    doc_count: int = 0,
-    max_depth_seen: int = 0,
-    checksum: int = 0,
-}
+struct BsonStats { elem_count: int = 0, doc_count: int = 0, max_depth_seen: int = 0, checksum: int = 0 }
 
 struct BsonStep {
-    pos: int = 0,
-    end_stack: [int] = [],
-    sp: int = 0,
-    elems: int = 0,
-    docs: int = 0,
-    peak: int = 0,
-    hash: int = 0,
-    err: int = 0,
+  pos: int = 0,
+  end_stack: [int] = [],
+  sp: int = 0,
+  elems: int = 0,
+  docs: int = 0,
+  peak: int = 0,
+  hash: int = 0,
+  err: int = 0,
 }
 
 local bs_empty() -> [int] = [];
 
 local bs_empty_stats() -> BsonStats = { elem_count: 0, doc_count: 0, max_depth_seen: 0, checksum: 0 };
 
-local bs_sentinel_stats(c: int) -> BsonStats = { elem_count: c, doc_count: 0, max_depth_seen: 0, checksum: 0 };
-
-local bs_step(
-    pos: int, end_stack: [int], sp: int, elems: int, docs: int, peak: int, hash: int, err: int,
-) -> BsonStep = {
-    pos: pos, end_stack: end_stack, sp: sp, elems: elems, docs: docs, peak: peak, hash: hash, err: err,
+local bs_sentinel_stats(c: int) -> BsonStats = {
+  elem_count: c,
+  doc_count: 0,
+  max_depth_seen: 0,
+  checksum: 0,
 };
 
-local bs_b(buf: [int], i: int) -> int =
-    if i < 0 || i >= buf.len() { -1 } else { bitAnd(buf[i] else #outOfBounds -> 0, 0xFF) };
+local bs_step(
+  pos: int,
+  end_stack: [int],
+  sp: int,
+  elems: int,
+  docs: int,
+  peak: int,
+  hash: int,
+  err: int,
+) -> BsonStep = {
+  pos: pos,
+  end_stack: end_stack,
+  sp: sp,
+  elems: elems,
+  docs: docs,
+  peak: peak,
+  hash: hash,
+  err: err,
+};
+
+local bs_b(buf: [int], i: int) -> int = if i < 0 || i >= buf.len() { -1 } else {
+  bitAnd(buf[i] else #outOfBounds -> 0, 0xFF)
+};
 
 local bs_get(v: [int], i: int, def: int) -> int = v[i] else #outOfBounds -> def;
 
 local bs_mix(h: int, x: int) -> int {
-    local r = (h * 1315423911 + x * 2654435761 + 17) mod 2147483647;
-    if r < 0 { r + 2147483647 } else { r }
+  r = (h * 1315423911 + x * 2654435761 + 17) mod 2147483647;
+  if r < 0 { r + 2147483647 } else { r }
 }
 
-local bs_push_le32(out: [int], v: int) -> [int] =
-    out.push(bitAnd(v, 0xFF))
-       .push(bitAnd(shr(v, 8), 0xFF))
-       .push(bitAnd(shr(v, 16), 0xFF))
-       .push(bitAnd(shr(v, 24), 0xFF));
+local bs_push_le32(out: [int], v: int) -> [int] = out
+  .push(bitAnd(v, 0xFF))
+  .push(bitAnd(shr(v, 8), 0xFF))
+  .push(bitAnd(shr(v, 16), 0xFF))
+  .push(bitAnd(shr(v, 24), 0xFF));
 
 local bs_push_le64(out: [int], v: int) -> [int] {
-    local lp = loop i {
-        initial acc = out;
-        while i < 8;
-        acc' = acc.push(bitAnd(shr(v, i * 8), 0xFF));
-    };
-    lp.acc
+  lp = loop i {
+    initial .acc = out;
+    while i < 8;
+    acc' = acc.push(bitAnd(shr(v, i * 8), 0xFF));
+  };
+  lp.acc
 }
 
 local bs_append(dst: [int], src: [int]) -> [int] {
-    local lp = loop i {
-        initial out = dst;
-        while i < src.len();
-        out' = out.push(bitAnd(src[i] else #outOfBounds -> 0, 0xFF));
-    };
-    lp.out
+  lp = loop i {
+    initial .out = dst;
+    while i < src.len();
+    out' = out.push(bitAnd(src[i] else #outOfBounds -> 0, 0xFF));
+  };
+  lp.out
 }
 
 local bs_read_i32_le(buf: [int], off: int) -> int {
-    local b0 = bs_b(buf, off);
-    local b1 = bs_b(buf, off + 1);
-    local b2 = bs_b(buf, off + 2);
-    local b3 = bs_b(buf, off + 3);
-    local u = b0 + b1 * 256 + b2 * 65536 + b3 * 16777216;
-    if b3 >= 128 { u - 4294967296 } else { u }
+  b0 = bs_b(buf, off);
+  b1 = bs_b(buf, off + 1);
+  b2 = bs_b(buf, off + 2);
+  b3 = bs_b(buf, off + 3);
+  u = b0 + b1 * 256 + b2 * 65536 + b3 * 16777216;
+  if b3 >= 128 { u - 4294967296 } else { u }
 }
 
 local bs_utf8_step(buf: [int], p: int, e: int) -> int {
-    local b0 = if p >= 0 && p < e { buf[p] else #outOfBounds -> -1 } else { -1 };
-    if b0 < 0 || b0 > 0xF4 || b0 == 0xC0 || b0 == 0xC1 || (b0 >= 0x80 && b0 < 0xC2) { -1 }
-    else if b0 < 0x80 { 1 }
-    else if b0 < 0xE0 {
-        local b1 = buf[p + 1] else #outOfBounds -> -1;
-        if p + 1 < e && b1 >= 0x80 && b1 <= 0xBF { 2 } else { -1 }
-    } else if b0 < 0xF0 {
-        local b1 = buf[p + 1] else #outOfBounds -> -1;
-        local b2 = buf[p + 2] else #outOfBounds -> -1;
-        if p + 2 < e && b1 >= 0x80 && b1 <= 0xBF && b2 >= 0x80 && b2 <= 0xBF
-            && !(b0 == 0xE0 && b1 < 0xA0) && !(b0 == 0xED && b1 >= 0xA0) { 3 } else { -1 }
-    } else {
-        local b1 = buf[p + 1] else #outOfBounds -> -1;
-        local b2 = buf[p + 2] else #outOfBounds -> -1;
-        local b3 = buf[p + 3] else #outOfBounds -> -1;
-        if p + 3 < e && b1 >= 0x80 && b1 <= 0xBF && b2 >= 0x80 && b2 <= 0xBF && b3 >= 0x80 && b3 <= 0xBF
-            && !(b0 == 0xF0 && b1 < 0x90) && !(b0 == 0xF4 && b1 >= 0x90) { 4 } else { -1 }
-    }
+  b0 = if p >= 0 && p < e { buf[p] else #outOfBounds -> -1 } else { -1 };
+  if b0 < 0 || b0 > 0xF4 || b0 == 0xC0 || b0 == 0xC1 || b0 >= 0x80 && b0 < 0xC2 { -1 } else if b0 < 0x80 {
+    1
+  } else if b0 < 0xE0 {
+    b1 = buf[p + 1] else #outOfBounds -> -1;
+    if p + 1 < e && b1 >= 0x80 && b1 <= 0xBF { 2 } else { -1 }
+  } else if b0 < 0xF0 {
+    b1 = buf[p + 1] else #outOfBounds -> -1;
+    b2 = buf[p + 2] else #outOfBounds -> -1;
+    if p + 2 < e
+      && b1 >= 0x80
+      && b1 <= 0xBF
+      && b2 >= 0x80
+      && b2 <= 0xBF
+      && !(b0 == 0xE0 && b1 < 0xA0)
+      && !(b0 == 0xED && b1 >= 0xA0) { 3 } else { -1 }
+  } else {
+    b1 = buf[p + 1] else #outOfBounds -> -1;
+    b2 = buf[p + 2] else #outOfBounds -> -1;
+    b3 = buf[p + 3] else #outOfBounds -> -1;
+    if p + 3 < e
+      && b1 >= 0x80
+      && b1 <= 0xBF
+      && b2 >= 0x80
+      && b2 <= 0xBF
+      && b3 >= 0x80
+      && b3 <= 0xBF
+      && !(b0 == 0xF0 && b1 < 0x90)
+      && !(b0 == 0xF4 && b1 >= 0x90) { 4 } else { -1 }
+  }
 }
 
 local bs_valid_utf8(buf: [int], s: int, e: int) -> bool {
-    local lp = loop {
-        initial p = s; initial ok = true;
-        while p < e && ok;
-        local u = bs_utf8_step(buf, p, e);
-        ok' = u > 0; p' = if u > 0 { p + u } else { p };
-    };
-    lp.ok
+  lp = loop {
+    initial p = s;
+    initial .ok = true;
+    while p < e && ok;
+    u = bs_utf8_step(buf, p, e);
+    ok' = u > 0;
+    p' = if u > 0 { p + u } else { p };
+  };
+  lp.ok
 }
 
 local bs_key_valid(key: [int]) -> bool {
-    local lp = loop i {
-        initial ok = true;
-        while i < key.len() && ok;
-        local b = key[i] else #outOfBounds -> 0;
-        ok' = b > 0 && b <= 255;
-    };
-    lp.ok && bs_valid_utf8(key, 0, key.len())
+  lp = loop i {
+    initial .ok = true;
+    while i < key.len() && ok;
+    b = key[i] else #outOfBounds -> 0;
+    ok' = b > 0 && b <= 255;
+  };
+  lp.ok && bs_valid_utf8(key, 0, key.len())
 }
 
-local bs_push_key_raw(out: [int], tag: int, key: [int]) -> [int] =
-    bs_append(out.push(tag), key).push(0);
+local bs_push_key_raw(out: [int], tag: int, key: [int]) -> [int] = bs_append(out.push(tag), key).push(0);
 
 // --- 1. BSON 1.1 Element & Document Encoders ---
 
 /// Wraps an encoded element body with its 4-byte LE total size (`body + 5`) and trailing `0x00` EOO.
 bson_finish_doc(body: [int]) -> [int] {
-    local total = body.len() + 5;
-    bs_append(bs_push_le32(bs_empty(), total), body).push(0)
+  total = body.len() + 5;
+  bs_append(bs_push_le32(bs_empty(), total), body).push(0)
 }
 
-bson_append_double(body: [int], key: [int], bits64: int) -> [int] | #bsonBadKey =
-    if !bs_key_valid(key) { #bsonBadKey } else { bs_push_le64(bs_push_key_raw(body, 1, key), bits64) };
+bson_append_double(body: [int], key: [int], bits64: int) -> [int] | #bsonBadKey = if !bs_key_valid(key) {
+  #bsonBadKey
+} else { bs_push_le64(bs_push_key_raw(body, 1, key), bits64) };
 
-bson_append_string(body: [int], key: [int], s: [int]) -> [int] | #bsonBadKey =
-    if !bs_key_valid(key) { #bsonBadKey } else { bs_append(bs_push_le32(bs_push_key_raw(body, 2, key), s.len() + 1), s).push(0) };
+bson_append_string(body: [int], key: [int], s: [int]) -> [int] | #bsonBadKey = if !bs_key_valid(key) {
+  #bsonBadKey
+} else { bs_append(bs_push_le32(bs_push_key_raw(body, 2, key), s.len() + 1), s).push(0) };
 
-bson_append_doc(body: [int], key: [int], subdoc: [int]) -> [int] | #bsonBadKey =
-    if !bs_key_valid(key) { #bsonBadKey } else { bs_append(bs_push_key_raw(body, 3, key), subdoc) };
+bson_append_doc(body: [int], key: [int], subdoc: [int]) -> [int] | #bsonBadKey = if !bs_key_valid(key) {
+  #bsonBadKey
+} else { bs_append(bs_push_key_raw(body, 3, key), subdoc) };
 
-bson_append_array(body: [int], key: [int], arr_doc: [int]) -> [int] | #bsonBadKey =
-    if !bs_key_valid(key) { #bsonBadKey } else { bs_append(bs_push_key_raw(body, 4, key), arr_doc) };
+bson_append_array(body: [int], key: [int], arr_doc: [int]) -> [int] | #bsonBadKey = if !bs_key_valid(key) {
+  #bsonBadKey
+} else { bs_append(bs_push_key_raw(body, 4, key), arr_doc) };
 
-bson_append_binary(body: [int], key: [int], subtype: int, raw: [int]) -> [int] | #bsonBadKey =
-    if !bs_key_valid(key) { #bsonBadKey } else { bs_append(bs_push_le32(bs_push_key_raw(body, 5, key), raw.len()).push(bitAnd(subtype, 0xFF)), raw) };
+bson_append_binary(body: [int], key: [int], subtype: int, raw: [int]) -> [int]
+  | #bsonBadKey = if !bs_key_valid(key) { #bsonBadKey } else {
+  bs_append(bs_push_le32(bs_push_key_raw(body, 5, key), raw.len()).push(bitAnd(subtype, 0xFF)), raw)
+};
 
 bson_append_object_id(body: [int], key: [int], oid12: [int]) -> [int] | #bsonBadLength | #bsonBadKey {
-    if !bs_key_valid(key) { #bsonBadKey }
-    else if oid12.len() != 12 { #bsonBadLength }
-    else { bs_append(bs_push_key_raw(body, 7, key), oid12) }
+  if !bs_key_valid(key) { #bsonBadKey } else if oid12.len() != 12 { #bsonBadLength } else {
+    bs_append(bs_push_key_raw(body, 7, key), oid12)
+  }
 }
 
-bson_append_bool(body: [int], key: [int], v: bool) -> [int] | #bsonBadKey =
-    if !bs_key_valid(key) { #bsonBadKey } else { bs_push_key_raw(body, 8, key).push(if v { 1 } else { 0 }) };
+bson_append_bool(body: [int], key: [int], v: bool) -> [int] | #bsonBadKey = if !bs_key_valid(key) {
+  #bsonBadKey
+} else { bs_push_key_raw(body, 8, key).push(if v { 1 } else { 0 }) };
 
-bson_append_datetime(body: [int], key: [int], utc_ms: int) -> [int] | #bsonBadKey =
-    if !bs_key_valid(key) { #bsonBadKey } else { bs_push_le64(bs_push_key_raw(body, 9, key), utc_ms) };
+bson_append_datetime(body: [int], key: [int], utc_ms: int) -> [int] | #bsonBadKey = if !bs_key_valid(key) {
+  #bsonBadKey
+} else { bs_push_le64(bs_push_key_raw(body, 9, key), utc_ms) };
 
-bson_append_null(body: [int], key: [int]) -> [int] | #bsonBadKey =
-    if !bs_key_valid(key) { #bsonBadKey } else { bs_push_key_raw(body, 10, key) };
+bson_append_null(body: [int], key: [int]) -> [int] | #bsonBadKey = if !bs_key_valid(key) {
+  #bsonBadKey
+} else { bs_push_key_raw(body, 10, key) };
 
-bson_append_int32(body: [int], key: [int], v: int) -> [int] | #bsonBadKey =
-    if !bs_key_valid(key) { #bsonBadKey } else { bs_push_le32(bs_push_key_raw(body, 16, key), v) };
+bson_append_int32(body: [int], key: [int], v: int) -> [int] | #bsonBadKey = if !bs_key_valid(key) {
+  #bsonBadKey
+} else { bs_push_le32(bs_push_key_raw(body, 16, key), v) };
 
-bson_append_timestamp(body: [int], key: [int], ts64: int) -> [int] | #bsonBadKey =
-    if !bs_key_valid(key) { #bsonBadKey } else { bs_push_le64(bs_push_key_raw(body, 17, key), ts64) };
+bson_append_timestamp(body: [int], key: [int], ts64: int) -> [int] | #bsonBadKey = if !bs_key_valid(key) {
+  #bsonBadKey
+} else { bs_push_le64(bs_push_key_raw(body, 17, key), ts64) };
 
-bson_append_int64(body: [int], key: [int], v: int) -> [int] | #bsonBadKey =
-    if !bs_key_valid(key) { #bsonBadKey } else { bs_push_le64(bs_push_key_raw(body, 18, key), v) };
+bson_append_int64(body: [int], key: [int], v: int) -> [int] | #bsonBadKey = if !bs_key_valid(key) {
+  #bsonBadKey
+} else { bs_push_le64(bs_push_key_raw(body, 18, key), v) };
 
 bson_append_decimal128(body: [int], key: [int], dec16: [int]) -> [int] | #bsonBadLength | #bsonBadKey {
-    if !bs_key_valid(key) { #bsonBadKey }
-    else if dec16.len() != 16 { #bsonBadLength }
-    else { bs_append(bs_push_key_raw(body, 19, key), dec16) }
+  if !bs_key_valid(key) { #bsonBadKey } else if dec16.len() != 16 { #bsonBadLength } else {
+    bs_append(bs_push_key_raw(body, 19, key), dec16)
+  }
 }
 
 // --- 2. Iterative Depth-Capped & Size-Capped BSON 1.1 Validator/Decoder ---
 
 local bs_find_nul(buf: [int], start: int, end_pos: int) -> int {
-    local lp = loop {
-        initial p = start;
-        while p < end_pos && bs_b(buf, p) != 0;
-        p' = p + 1;
-    };
-    lp.p
+  lp = loop {
+    initial .p = start;
+    while p < end_pos && bs_b(buf, p) != 0;
+    p' = p + 1;
+  };
+  lp.p
 }
 
-// Validates one BSON element at `pos`; `err`: `1=truncated, 2=bad type, 3=bad len, 4=bad bool, 5=depth`.
-local bs_step_elem(
-    buf: [int], pos: int, cur_end: int, end_stack: [int], sp: int,
-    elems: int, docs: int, peak: int, hash: int, max_depth: int,
-) -> BsonStep {
-    local tag = bs_b(buf, pos);
-    local nul = bs_find_nul(buf, pos + 1, cur_end - 1);
-    if nul >= cur_end - 1 {
-        bs_step(pos, end_stack, sp, elems, docs, peak, hash, 1)
-    } else if !bs_valid_utf8(buf, pos + 1, nul) {
-        bs_step(pos, end_stack, sp, elems, docs, peak, hash, 3)
-    } else {
-        local vp = nul + 1;
-        local rem = (cur_end - 1) - vp;
-        local nh = bs_mix(bs_mix(hash, tag), nul - (pos + 1));
-        if tag == 1 || tag == 9 || tag == 17 || tag == 18 {
-            if rem < 8 { bs_step(pos, end_stack, sp, elems, docs, peak, hash, 1) }
-            else { bs_step(vp + 8, end_stack, sp, elems + 1, docs, peak, bs_mix(nh, bs_read_i32_le(buf, vp)), 0) }
-        } else if tag == 16 {
-            if rem < 4 { bs_step(pos, end_stack, sp, elems, docs, peak, hash, 1) }
-            else { bs_step(vp + 4, end_stack, sp, elems + 1, docs, peak, bs_mix(nh, bs_read_i32_le(buf, vp)), 0) }
-        } else if tag == 10 || tag == 127 || tag == 255 {
-            bs_step(vp, end_stack, sp, elems + 1, docs, peak, nh, 0)
-        } else if tag == 11 {
-            local n1 = bs_find_nul(buf, vp, cur_end - 1);
-            if n1 >= cur_end - 1 { bs_step(pos, end_stack, sp, elems, docs, peak, hash, 1) }
-            else {
-                local n2 = bs_find_nul(buf, n1 + 1, cur_end - 1);
-                if n2 >= cur_end - 1 { bs_step(pos, end_stack, sp, elems, docs, peak, hash, 1) }
-                else if !bs_valid_utf8(buf, vp, n1) || !bs_valid_utf8(buf, n1 + 1, n2) {
-                    bs_step(pos, end_stack, sp, elems, docs, peak, hash, 3)
-                } else { bs_step(n2 + 1, end_stack, sp, elems + 1, docs, peak, bs_mix(nh, n2 - vp), 0) }
-            }
-        } else if tag == 8 {
-            if rem < 1 { bs_step(pos, end_stack, sp, elems, docs, peak, hash, 1) }
-            else {
-                local bv = bs_b(buf, vp);
-                if bv != 0 && bv != 1 { bs_step(pos, end_stack, sp, elems, docs, peak, hash, 4) }
-                else { bs_step(vp + 1, end_stack, sp, elems + 1, docs, peak, bs_mix(nh, bv), 0) }
-            }
-        } else if tag == 7 {
-            if rem < 12 { bs_step(pos, end_stack, sp, elems, docs, peak, hash, 1) }
-            else { bs_step(vp + 12, end_stack, sp, elems + 1, docs, peak, bs_mix(nh, bs_b(buf, vp)), 0) }
-        } else if tag == 19 {
-            if rem < 16 { bs_step(pos, end_stack, sp, elems, docs, peak, hash, 1) }
-            else { bs_step(vp + 16, end_stack, sp, elems + 1, docs, peak, bs_mix(nh, bs_b(buf, vp)), 0) }
-        } else if tag == 2 || tag == 13 {
-            if rem < 4 { bs_step(pos, end_stack, sp, elems, docs, peak, hash, 1) }
-            else {
-                local slen = bs_read_i32_le(buf, vp);
-                if slen < 1 || slen > rem - 4 || bs_b(buf, vp + 4 + slen - 1) != 0
-                    || !bs_valid_utf8(buf, vp + 4, vp + 4 + slen - 1) {
-                    bs_step(pos, end_stack, sp, elems, docs, peak, hash, 3)
-                } else { bs_step(vp + 4 + slen, end_stack, sp, elems + 1, docs, peak, bs_mix(nh, slen), 0) }
-            }
-        } else if tag == 5 {
-            if rem < 5 { bs_step(pos, end_stack, sp, elems, docs, peak, hash, 1) }
-            else {
-                local blen = bs_read_i32_le(buf, vp);
-                if blen < 0 || blen > rem - 5 { bs_step(pos, end_stack, sp, elems, docs, peak, hash, 3) }
-                else { bs_step(vp + 5 + blen, end_stack, sp, elems + 1, docs, peak, bs_mix(nh, blen), 0) }
-            }
-        } else if tag == 3 || tag == 4 {
-            if rem < 5 { bs_step(pos, end_stack, sp, elems, docs, peak, hash, 1) }
-            else if sp >= max_depth { bs_step(pos, end_stack, sp, elems, docs, peak, hash, 5) }
-            else {
-                local ssz = bs_read_i32_le(buf, vp);
-                if ssz < 5 || ssz > rem || bs_b(buf, vp + ssz - 1) != 0 {
-                    bs_step(pos, end_stack, sp, elems, docs, peak, hash, 3)
-                } else {
-                    local nend = vp + ssz;
-                    local nes = if sp < end_stack.len() { end_stack.set(sp, nend) else #outOfBounds -> end_stack } else { end_stack.push(nend) };
-                    local npk = if sp + 1 > peak { sp + 1 } else { peak };
-                    bs_step(vp + 4, nes, sp + 1, elems + 1, docs + 1, npk, bs_mix(nh, ssz), 0)
-                }
-            }
-        } else { bs_step(pos, end_stack, sp, elems, docs, peak, hash, 2) }
-    }
-}
-
-/// Iteratively validates BSON 1.1 within `max_depth` and `max_doc_bytes` (O(N), zero recursion).
-bson_validate_doc(
-    buf: [int], max_depth: int, max_doc_bytes: int,
-) -> BsonStats | #bsonTruncated | #bsonInvalidType | #bsonBadLength | #bsonBadBool | #bsonDepthExceeded | #bsonTrailingBytes {
-    local n = buf.len();
-    if max_depth < 1 { #bsonDepthExceeded }
-    else if n > max_doc_bytes { #bsonBadLength }
-    else if n < 5 { #bsonTruncated }
-    else {
-        local root_sz = bs_read_i32_le(buf, 0);
-        if root_sz < 5 { #bsonBadLength }
-        else if root_sz > n { #bsonTruncated }
-        else if root_sz < n { #bsonTrailingBytes }
-        else if bs_b(buf, root_sz - 1) != 0 { #bsonBadLength }
-        else {
-            local max_steps = n * 2 + 8;
-            local lp = loop step {
-                initial pos = 4; initial end_stack: [int] = [root_sz]; initial sp = 1;
-                initial elems = 0; initial docs = 1; initial peak = 1; initial hash = 2166136261; initial err = 0;
-                while sp > 0 && err == 0 && step < max_steps;
-                local cur_end = bs_get(end_stack, sp - 1, 0);
-                local ns = if pos == cur_end - 1 {
-                    if bs_b(buf, pos) != 0 { bs_step(pos, end_stack, sp, elems, docs, peak, hash, 3) }
-                    else { bs_step(pos + 1, end_stack, sp - 1, elems, docs, peak, hash, 0) }
-                } else if pos >= cur_end {
-                    bs_step(pos, end_stack, sp, elems, docs, peak, hash, 3)
-                } else {
-                    bs_step_elem(buf, pos, cur_end, end_stack, sp, elems, docs, peak, hash, max_depth)
-                };
-                pos' = ns.pos; end_stack' = ns.end_stack; sp' = ns.sp;
-                elems' = ns.elems; docs' = ns.docs; peak' = ns.peak; hash' = ns.hash; err' = ns.err;
-            };
-            if lp.err == 1 { #bsonTruncated }
-            else if lp.err == 2 { #bsonInvalidType }
-            else if lp.err == 3 { #bsonBadLength }
-            else if lp.err == 4 { #bsonBadBool }
-            else if lp.err == 5 { #bsonDepthExceeded }
-            else { { elem_count: lp.elems, doc_count: lp.docs, max_depth_seen: lp.peak, checksum: lp.hash } }
+/// Validates one BSON element at `s.pos`; `err`: `1=truncated, 2=bad type, 3=bad len, 4=bad bool, 5=depth`.
+local bs_step_elem(buf: [int], cur_end: int, max_depth: int, s: BsonStep) -> BsonStep {
+  pos = s.pos;
+  tag = bs_b(buf, pos);
+  nul = bs_find_nul(buf, pos + 1, cur_end - 1);
+  if nul >= cur_end - 1 { s with { err = 1 } } else if !bs_valid_utf8(buf, pos + 1, nul) {
+    s with { err = 3 }
+  } else {
+    vp = nul + 1;
+    rem = cur_end - 1 - vp;
+    nh = bs_mix(bs_mix(s.hash, tag), nul - (pos + 1));
+    if tag is int[1, 9, 17..=18] {
+      if rem < 8 then s with { err = 1 } else s with {
+        pos = vp + 8,
+        elems = s.elems + 1,
+        hash = bs_mix(nh, bs_read_i32_le(buf, vp)),
+      }
+    } else if tag == 16 {
+      if rem < 4 then s with { err = 1 } else s with {
+        pos = vp + 4,
+        elems = s.elems + 1,
+        hash = bs_mix(nh, bs_read_i32_le(buf, vp)),
+      }
+    } else if tag is int[10, 127, 255] { s with { pos = vp, elems = s.elems + 1, hash = nh } } else if tag
+      == 11 {
+      n1 = bs_find_nul(buf, vp, cur_end - 1);
+      n2 = if n1 < cur_end - 1 then bs_find_nul(buf, n1 + 1, cur_end - 1) else cur_end;
+      if n2 >= cur_end - 1 { s with { err = 1 } } else if !bs_valid_utf8(buf, vp, n1)
+        || !bs_valid_utf8(buf, n1 + 1, n2) { s with { err = 3 } } else {
+        s with { pos = n2 + 1, elems = s.elems + 1, hash = bs_mix(nh, n2 - vp) }
+      }
+    } else if tag == 8 {
+      bv = bs_b(buf, vp);
+      if rem < 1 then s with { err = 1 } else if !(bv is int[0..=1]) then s with { err = 4 } else s with {
+        pos = vp + 1,
+        elems = s.elems + 1,
+        hash = bs_mix(nh, bv),
+      }
+    } else if tag is int[7, 19] {
+      w = if tag == 7 then 12 else 16;
+      if rem < w then s with { err = 1 } else s with {
+        pos = vp + w,
+        elems = s.elems + 1,
+        hash = bs_mix(nh, bs_b(buf, vp)),
+      }
+    } else if tag is int[2, 13] {
+      if rem < 4 { s with { err = 1 } } else {
+        slen = bs_read_i32_le(buf, vp);
+        if slen < 1
+          || slen > rem - 4
+          || bs_b(buf, vp + 4 + slen - 1) != 0
+          || !bs_valid_utf8(buf, vp + 4, vp + 4 + slen - 1) { s with { err = 3 } } else {
+          s with { pos = vp + 4 + slen, elems = s.elems + 1, hash = bs_mix(nh, slen) }
         }
+      }
+    } else if tag == 5 {
+      if rem < 5 { s with { err = 1 } } else {
+        blen = bs_read_i32_le(buf, vp);
+        if blen < 0 || blen > rem - 5 then s with { err = 3 } else s with {
+          pos = vp + 5 + blen,
+          elems = s.elems + 1,
+          hash = bs_mix(nh, blen),
+        }
+      }
+    } else if tag is int[3..=4] {
+      if rem < 5 { s with { err = 1 } } else if s.sp >= max_depth { s with { err = 5 } } else {
+        ssz = bs_read_i32_le(buf, vp);
+        if ssz < 5 || ssz > rem || bs_b(buf, vp + ssz - 1) != 0 { s with { err = 3 } } else {
+          nend = vp + ssz;
+          nes = if s.sp < s.end_stack.len() {
+            s.end_stack.set(s.sp, nend) else #outOfBounds -> s.end_stack
+          } else { s.end_stack.push(nend) };
+          npk = if s.sp + 1 > s.peak then s.sp + 1 else s.peak;
+          bs_step(vp + 4, nes, s.sp + 1, s.elems + 1, s.docs + 1, npk, bs_mix(nh, ssz), 0)
+        }
+      }
+    } else { s with { err = 2 } }
+  }
+}
+
+/// Iteratively validates BSON 1.1 within [max_depth] and [max_doc_bytes] (O(N), zero recursion).
+bson_validate_doc(buf: [int], max_depth: int, max_doc_bytes: int) -> BsonStats
+  | #bsonTruncated
+  | #bsonInvalidType
+  | #bsonBadLength
+  | #bsonBadBool
+  | #bsonDepthExceeded
+  | #bsonTrailingBytes {
+  n = buf.len();
+  if max_depth < 1 { #bsonDepthExceeded } else if n > max_doc_bytes { #bsonBadLength } else if n < 5 {
+    #bsonTruncated
+  } else {
+    root_sz = bs_read_i32_le(buf, 0);
+    if root_sz < 5 { #bsonBadLength } else if root_sz > n { #bsonTruncated } else if root_sz < n {
+      #bsonTrailingBytes
+    } else if bs_b(buf, root_sz - 1) != 0 { #bsonBadLength } else {
+      lp = loop step {
+        initial .s = bs_step(4, [root_sz], 1, 0, 1, 1, 2166136261, 0);
+        while s.sp > 0 && s.err == 0 && step < n * 2 + 8;
+        cur_end = bs_get(s.end_stack, s.sp - 1, 0);
+        s' = if s.pos == cur_end - 1 {
+          if bs_b(buf, s.pos) != 0 then s with { err = 3 } else s with { pos = s.pos + 1, sp = s.sp - 1 }
+        } else if s.pos >= cur_end { s with { err = 3 } } else { bs_step_elem(buf, cur_end, max_depth, s) };
+      }.s;
+      if lp.err == 1 { #bsonTruncated } else if lp.err == 2 { #bsonInvalidType } else if lp.err == 3 {
+        #bsonBadLength
+      } else if lp.err == 4 { #bsonBadBool } else if lp.err == 5 { #bsonDepthExceeded } else {
+        { elem_count: lp.elems, doc_count: lp.docs, max_depth_seen: lp.peak, checksum: lp.hash }
+      }
     }
+  }
 }
 
 // --- 3. Linear O(N) Benchmark & Standalone 4-Way Parity Self-Check ---
 
 bson_bench_roundtrip_linear(n: int) -> int {
-    local body_lp = loop i {
-        initial acc: [int] = [];
-        while i < n;
-        local k = [107, 48 + (i mod 10)];
-        acc' = bson_append_int32(acc, k, i * 7 + 3) else #bsonBadKey -> acc;
-    };
-    local doc = bson_finish_doc(body_lp.acc);
-    local st = bson_validate_doc(doc, 16, doc.len() + 64)
-        else (#bsonTruncated | #bsonInvalidType | #bsonBadLength | #bsonBadBool | #bsonDepthExceeded | #bsonTrailingBytes) -> bs_empty_stats();
-    st.elem_count * 1000 + st.doc_count
+  body_lp = loop i {
+    initial .acc: [int] = [];
+    while i < n;
+    k = [107, 48 + i mod 10];
+    acc' = bson_append_int32(acc, k, i * 7 + 3) else #bsonBadKey -> acc;
+  };
+  doc = bson_finish_doc(body_lp.acc);
+  st = bson_validate_doc(doc, 16, doc.len() + 64)
+    else (#bsonTruncated
+    | #bsonInvalidType
+    | #bsonBadLength
+    | #bsonBadBool
+    | #bsonDepthExceeded
+    | #bsonTrailingBytes) -> bs_empty_stats();
+  st.elem_count * 1000 + st.doc_count
 }
 
 bson_self_check() -> int {
-    local spec_doc = bson_finish_doc(bson_append_string(bs_empty(), [104, 101, 108, 108, 111], [119, 111, 114, 108, 100]) else #bsonBadKey -> bs_empty());
-    local spec_ok = if spec_doc.len() == 22 && bs_b(spec_doc, 0) == 22 && bs_b(spec_doc, 4) == 2 && bs_b(spec_doc, 21) == 0 { 1 } else { 0 };
-    local sub = bson_finish_doc(bson_append_int32(bs_empty(), [97], 7) else #bsonBadKey -> bs_empty());
-    local arr = bson_finish_doc(bson_append_null(bs_empty(), [48]) else #bsonBadKey -> bs_empty());
-    local b0 = bson_append_double(bs_empty(), [100], 4607182418800017408) else #bsonBadKey -> bs_empty();
-    local b1 = bson_append_string(b0, [115], [111, 107]) else #bsonBadKey -> b0;
-    local b2 = bson_append_doc(b1, [111], sub) else #bsonBadKey -> b1;
-    local b3 = bson_append_array(b2, [97], arr) else #bsonBadKey -> b2;
-    local b4 = bson_append_binary(b3, [98], 0, [1, 2, 3]) else #bsonBadKey -> b3;
-    local b5 = bson_append_object_id(b4, [105], [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]) else (#bsonBadLength | #bsonBadKey) -> b4;
-    local b6 = bson_append_bool(b5, [102], true) else #bsonBadKey -> b5;
-    local b7 = bson_append_datetime(b6, [116], 1700000000000) else #bsonBadKey -> b6;
-    local b8 = bson_append_null(b7, [110]) else #bsonBadKey -> b7;
-    local b9 = bson_append_int32(b8, [120], -42) else #bsonBadKey -> b8;
-    local b10 = bson_append_timestamp(b9, [117], 999) else #bsonBadKey -> b9;
-    local b11 = bson_append_int64(b10, [121], 1234567890123) else #bsonBadKey -> b10;
-    local b12 = bson_append_decimal128(b11, [122], [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]) else (#bsonBadLength | #bsonBadKey) -> b11;
-    local full = bson_finish_doc(b12);
-    local st = bson_validate_doc(full, 8, 4096)
-        else (#bsonTruncated | #bsonInvalidType | #bsonBadLength | #bsonBadBool | #bsonDepthExceeded | #bsonTrailingBytes) -> bs_empty_stats();
-    local val_ok = if st.elem_count == 15 && st.doc_count == 3 && st.max_depth_seen == 2 { 1 } else { 0 };
-    local bb_st = bson_validate_doc([9, 0, 0, 0, 8, 98, 0, 2, 0], 8, 64)
-        else #bsonBadBool -> bs_sentinel_stats(99)
-        else (#bsonTruncated | #bsonInvalidType | #bsonBadLength | #bsonDepthExceeded | #bsonTrailingBytes) -> bs_empty_stats();
-    if spec_ok == 1 && val_ok == 1 && bb_st.elem_count == 99 { 42 } else { 0 }
+  spec_doc = bson_finish_doc(
+    bson_append_string(bs_empty(), [104, 101, 108, 108, 111], [119, 111, 114, 108, 100])
+      else #bsonBadKey -> bs_empty(),
+  );
+  spec_ok = if spec_doc.len() == 22
+    && bs_b(spec_doc, 0) == 22
+    && bs_b(spec_doc, 4) == 2
+    && bs_b(spec_doc, 21) == 0 { 1 } else { 0 };
+  sub = bson_finish_doc(bson_append_int32(bs_empty(), [97], 7) else #bsonBadKey -> bs_empty());
+  arr = bson_finish_doc(bson_append_null(bs_empty(), [48]) else #bsonBadKey -> bs_empty());
+  b0 = bson_append_double(bs_empty(), [100], 4607182418800017408) else #bsonBadKey -> bs_empty();
+  b1 = bson_append_string(b0, [115], [111, 107]) else #bsonBadKey -> b0;
+  b2 = bson_append_doc(b1, [111], sub) else #bsonBadKey -> b1;
+  b3 = bson_append_array(b2, [97], arr) else #bsonBadKey -> b2;
+  b4 = bson_append_binary(b3, [98], 0, [1, 2, 3]) else #bsonBadKey -> b3;
+  b5 = bson_append_object_id(b4, [105], [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12])
+    else (#bsonBadLength | #bsonBadKey) -> b4;
+  b6 = bson_append_bool(b5, [102], true) else #bsonBadKey -> b5;
+  b7 = bson_append_datetime(b6, [116], 1700000000000) else #bsonBadKey -> b6;
+  b8 = bson_append_null(b7, [110]) else #bsonBadKey -> b7;
+  b9 = bson_append_int32(b8, [120], -42) else #bsonBadKey -> b8;
+  b10 = bson_append_timestamp(b9, [117], 999) else #bsonBadKey -> b9;
+  b11 = bson_append_int64(b10, [121], 1234567890123) else #bsonBadKey -> b10;
+  b12 = bson_append_decimal128(b11, [122], [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+    else (#bsonBadLength | #bsonBadKey) -> b11;
+  full = bson_finish_doc(b12);
+  st = bson_validate_doc(full, 8, 4096)
+    else (#bsonTruncated
+    | #bsonInvalidType
+    | #bsonBadLength
+    | #bsonBadBool
+    | #bsonDepthExceeded
+    | #bsonTrailingBytes) -> bs_empty_stats();
+  val_ok = if st.elem_count == 15 && st.doc_count == 3 && st.max_depth_seen == 2 { 1 } else { 0 };
+  bb_st = bson_validate_doc([9, 0, 0, 0, 8, 98, 0, 2, 0], 8, 64)
+    else #bsonBadBool -> bs_sentinel_stats(99)
+    else (#bsonTruncated
+    | #bsonInvalidType
+    | #bsonBadLength
+    | #bsonDepthExceeded
+    | #bsonTrailingBytes) -> bs_empty_stats();
+  if spec_ok == 1 && val_ok == 1 && bb_st.elem_count == 99 { 42 } else { 0 }
 }
 
 main() -> int = bson_self_check();

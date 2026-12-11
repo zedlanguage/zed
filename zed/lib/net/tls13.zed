@@ -5,330 +5,495 @@ import crypto.{sha256_bytes, hmac_sha256, hkdf_extract, hkdf_expand, ct_eq_bytes
 
 /// Directional transport authority.
 struct TlsNetCap { can_send: bool = false, can_recv: bool = false, peer_bound: bool = false }
+
 /// Parsed TLS record header and fragment.
-struct TlsRecord { content_type: int = 23, legacy_version: int = 0x0303, payload_len: int = 0, payload: [int] = [] }
+struct TlsRecord {
+  content_type: int = 23,
+  legacy_version: int = 0x0303,
+  payload_len: int = 0,
+  payload: [int] = [],
+}
+
 /// Directional sequence numbers and transcript-derived handshake state.
 struct TlsSession {
-    phase: int = 0, send_seq: int = 0, recv_seq: int = 0,
-    transcript: [int] = [], hs_secret: [int] = [], c_hs_secret: [int] = [], s_hs_secret: [int] = [], app_secret: [int] = [],
+  phase: int = 0,
+  send_seq: int = 0,
+  recv_seq: int = 0,
+  transcript: [int] = [],
+  hs_secret: [int] = [],
+  c_hs_secret: [int] = [],
+  s_hs_secret: [int] = [],
+  app_secret: [int] = [],
 }
+
 /// A protected record and its successor write state.
 struct TlsSealed { session: TlsSession, record: [int] }
+
 /// Authenticated content and its successor read state.
 struct TlsOpened { session: TlsSession, plaintext: [int] }
 
 /// Tests the TLSPlaintext content type.
 tls_valid_content_type(ct: int) -> bool = ct >= 20 && ct <= 23;
+
 /// Checks the legacy record version.
-tls_valid_legacy_version(ct: int, ver: int) -> bool = ver == 0x0303 || (ct == 22 && ver == 0x0301);
+tls_valid_legacy_version(ct: int, ver: int) -> bool = ver == 0x0303 || ct == 22 && ver == 0x0301;
+
 /// Returns an empty byte vector.
 tls_empty_bytes() -> [int] = [];
+
 /// Returns the self-check error marker.
 tls_sentinel_bytes() -> [int] = [255];
+
 /// Returns an empty framing result.
 tls_empty_rec() -> TlsRecord = { content_type: 0, legacy_version: 0, payload_len: 0, payload: [] };
+
 /// Builds a decoded plaintext record.
-tls_make_rec(ct: int, ver: int, plen: int, body: [int]) -> TlsRecord =
-    { content_type: ct, legacy_version: ver, payload_len: plen, payload: body };
+tls_make_rec(ct: int, v: int, n: int, b: [int]) -> TlsRecord {
+  { content_type: ct, legacy_version: v, payload_len: n, payload: b }
+}
 
 /// Initializes explicit transcript and counter state.
 tls_make_session(
-    phase: int, send_seq: int, recv_seq: int,
-    transcript: [int], hs_secret: [int], c_hs_secret: [int], s_hs_secret: [int], app_secret: [int],
+  p: int,
+  ss: int,
+  rs: int,
+  tr: [int],
+  hs: [int],
+  ch: [int],
+  sh: [int],
+  ap: [int],
 ) -> TlsSession = {
-    phase: phase, send_seq: send_seq, recv_seq: recv_seq,
-    transcript: transcript, hs_secret: hs_secret, c_hs_secret: c_hs_secret, s_hs_secret: s_hs_secret, app_secret: app_secret,
+  phase: p,
+  send_seq: ss,
+  recv_seq: rs,
+  transcript: tr,
+  hs_secret: hs,
+  c_hs_secret: ch,
+  s_hs_secret: sh,
+  app_secret: ap,
 };
 
 /// Initializes an endpoint transcript.
-tls_session_init() -> TlsSession = tls_make_session(0, 0, 0, [], [], [], [], []);
+tls_session_init() -> TlsSession = TlsSession();
 
-/// Joins protocol byte vectors.
+/// Joins protocol byte vectors [dst] and [src].
 tls_append_bytes(dst: [int], src: [int]) -> [int] = dst.concat(src);
-/// Returns a vector with a checked dynamic array type.
-local record_empty() -> [int] = [];
-/// Reads a bounded range of bytes.
-local record_slice(b: [int], start: int, n: int) -> [int] = b.slice(start,start + n);
-/// Constructs the complete five-byte authenticated record header.
-local record_header(n: int) -> [int] = [23,3,3,shr(n,8),bitAnd(n,255)];
-/// Checks encrypted content types.
-local inner_type(t: int) -> bool = t == 21 || t == 22 || t == 23;
-/// Computes the RFC 8446 per-record nonce and rejects the terminal uint64 value.
+
+/// Computes the RFC 8446 per-record nonce and rejects the terminal uint64 value ([#tlsSeqOverflow]).
 @cryptosafe
 tls_record_nonce(iv12: [int], seq: int) -> [int] | #tlsSeqOverflow {
-    if iv12.len() != 12 || seq < 0 || seq >= 18446744073709551615 { #tlsSeqOverflow }
-    else { for i in 0..<12 {
-        local byte = if i < 4 { 0 } else { bitAnd(shr(seq,(11 - i) * 8),255) };
-        bitXor(iv12[i] else #outOfBounds -> 0,byte)
-    } }
+  if iv12.len() != 12 || seq < 0 || seq >= 18446744073709551615 { #tlsSeqOverflow } else {
+    for i in 0..<12 {
+      bitXor(iv12[i] else #outOfBounds -> 0, if i < 4 then 0 else bitAnd(shr(seq, (11 - i) * 8), 255))
+    }
+  }
 }
+
 /// Seals an inner plaintext and authenticates its exact outer header.
-tls_seal_padded(st: TlsSession, cap: TlsNetCap, key: [int], iv: [int], kind: int, pt: [int], pad: int)
-    -> TlsSealed | #capabilityDenied | #tlsSeqOverflow | #tlsRecordOverflow {
-    if !cap.can_send || !cap.peer_bound { #capabilityDenied }
-    else if !inner_type(kind) || (kind != 23 && pt.len() == 0) || pad < 0 || pt.len() > 16384
-        || pt.len() + pad + 1 > 16385 || key.len() != 32 || !valid_octets(key) || !valid_octets(iv) || !valid_octets(pt) { #tlsRecordOverflow }
-    else {
-        local nonce = tls_record_nonce(iv,st.send_seq) else #tlsSeqOverflow -> record_empty();
-        if nonce.len() == 0 { #tlsSeqOverflow }
-        else {
-            local inner = tls_append_bytes(pt.push(kind),for _i in 0..<pad { 0 });
-            local hdr = record_header(inner.len() + 16);
-            local enc = aead_chacha20_poly1305_seal(key,nonce,hdr,inner) else (#invalidKey | #counterOverflow) -> aead_empty_sealed();
-            if enc.tag.len() != 16 { #tlsRecordOverflow }
-            else { { session: st with { send_seq = st.send_seq + 1 }, record: tls_append_bytes(tls_append_bytes(hdr,enc.ciphertext),enc.tag) } }
+tls_seal_padded(
+  st: TlsSession,
+  cap: TlsNetCap,
+  key: [int],
+  iv: [int],
+  k: int,
+  pt: [int],
+  pad: int,
+) -> TlsSealed | #capabilityDenied | #tlsSeqOverflow | #tlsRecordOverflow {
+  if !cap.can_send || !cap.peer_bound { #capabilityDenied } else if !(k is int[21..=23])
+    || k != 23 && pt.len() == 0
+    || pad < 0
+    || pt.len() > 16384
+    || pt.len() + pad + 1 > 16385
+    || key.len() != 32
+    || !valid_octets(key)
+    || !valid_octets(iv)
+    || !valid_octets(pt) { #tlsRecordOverflow } else {
+    nonce = tls_record_nonce(iv, st.send_seq) else #tlsSeqOverflow -> tls_empty_bytes();
+    if nonce.len() == 0 { #tlsSeqOverflow } else {
+      inner = pt.push(k).concat(for _i in 0..<pad { 0 });
+      n16 = inner.len() + 16;
+      hdr = [23, 3, 3, shr(n16, 8), bitAnd(n16, 255)];
+      enc = aead_chacha20_poly1305_seal(key, nonce, hdr, inner)
+        else (#invalidKey | #counterOverflow) -> aead_empty_sealed();
+      if enc.tag.len() != 16 { #tlsRecordOverflow } else {
+        {
+          session: st with { send_seq = st.send_seq + 1 },
+          record: hdr.concat(enc.ciphertext).concat(enc.tag),
         }
+      }
     }
+  }
 }
+
 /// Seals an unpadded record. The one-byte descriptor selects the inner content type.
-tls_seal(st: TlsSession, cap: TlsNetCap, key: [int], iv12: [int], descriptor: [int], plaintext: [int])
-    -> TlsSealed | #capabilityDenied | #tlsSeqOverflow | #tlsRecordOverflow {
-    if !cap.can_send || !cap.peer_bound { #capabilityDenied }
-    else if descriptor.len() != 1 { #tlsRecordOverflow }
-    else { tls_seal_padded(st,cap,key,iv12,descriptor[0] else #outOfBounds -> -1,plaintext,0) }
+tls_seal(st: TlsSession, cap: TlsNetCap, key: [int], iv12: [int], descr: [int], pt: [int]) -> TlsSealed
+  | #capabilityDenied
+  | #tlsSeqOverflow
+  | #tlsRecordOverflow {
+  if !cap.can_send || !cap.peer_bound { #capabilityDenied } else if descr.len() != 1 {
+    #tlsRecordOverflow
+  } else { tls_seal_padded(st, cap, key, iv12, descr[0] else #outOfBounds -> -1, pt, 0) }
 }
+
 /// Validates the outer header before allocating or authenticating the fragment.
-tls_ciphertext_length(cap: TlsNetCap, frame: [int])
-    -> int | #capabilityDenied | #tlsTruncated | #tlsInvalidContentType | #tlsInvalidVersion | #tlsRecordOverflow | #tlsBadRecordMac {
-    tls_check_header(cap.can_recv,cap.peer_bound,frame.len(),frame[0] else #outOfBounds -> -1,
-        frame[1] else #outOfBounds -> -1,frame[2] else #outOfBounds -> -1,
-        frame[3] else #outOfBounds -> -1,frame[4] else #outOfBounds -> -1)
-}
+tls_ciphertext_length(cap: TlsNetCap, f: [int]) -> int
+  | #capabilityDenied
+  | #tlsTruncated
+  | #tlsInvalidContentType
+  | #tlsInvalidVersion
+  | #tlsRecordOverflow
+  | #tlsBadRecordMac = tls_check_header(
+  cap.can_recv,
+  cap.peer_bound,
+  f.len(),
+  f[0] else #outOfBounds -> -1,
+  f[1] else #outOfBounds -> -1,
+  f[2] else #outOfBounds -> -1,
+  f[3] else #outOfBounds -> -1,
+  f[4] else #outOfBounds -> -1,
+);
+
 /// Admits a complete ciphertext header and transport length before buffering any fragment.
-tls_check_header(can_recv: bool, peer_bound: bool, total: int, kind: int, major: int, minor: int, hi: int, lo: int)
-    -> int | #capabilityDenied | #tlsTruncated | #tlsInvalidContentType | #tlsInvalidVersion | #tlsRecordOverflow | #tlsBadRecordMac {
-    if !can_recv || !peer_bound { #capabilityDenied }
-    else if total < 5 { #tlsTruncated }
-    else if kind != 23 { #tlsInvalidContentType }
-    else if major != 3 || minor != 3 { #tlsInvalidVersion }
-    else {
-        local n = hi * 256 + lo;
-        if hi < 0 || hi > 255 || lo < 0 || lo > 255 || n > 16640 { #tlsRecordOverflow }
-        else if n != total - 5 { #tlsTruncated }
-        else if n < 17 || n > 16401 { #tlsBadRecordMac }
-        else { n }
-    }
+tls_check_header(cr: bool, pb: bool, total: int, k: int, maj: int, min: int, hi: int, lo: int) -> int
+  | #capabilityDenied
+  | #tlsTruncated
+  | #tlsInvalidContentType
+  | #tlsInvalidVersion
+  | #tlsRecordOverflow
+  | #tlsBadRecordMac {
+  if !cr || !pb { #capabilityDenied } else if total < 5 { #tlsTruncated } else if k != 23 {
+    #tlsInvalidContentType
+  } else if maj != 3 || min != 3 { #tlsInvalidVersion } else {
+    n = hi * 256 + lo;
+    if !(hi is int[0..=255]) || !(lo is int[0..=255]) || n > 16640 { #tlsRecordOverflow } else if n
+      != total - 5 { #tlsTruncated } else if n < 17 || n > 16401 { #tlsBadRecordMac } else { n }
+  }
 }
+
 /// Removes authenticated zero padding and enforces the expected content type.
-local record_unpack(inner: [int], kind: int, st: TlsSession) -> TlsOpened | #tlsBadRecordMac | #tlsEmptyRecord {
-    local lp = loop {
-        initial p = inner.len() - 1;
-        while p >= 0 && (inner[p] else #outOfBounds -> -1) == 0;
-        p' = p - 1;
-    };
-    if lp.p < 0 || !inner_type(kind) || (inner[lp.p] else #outOfBounds -> -1) != kind { #tlsBadRecordMac }
-    else if lp.p == 0 && kind != 23 { #tlsEmptyRecord }
-    else { { session: st with { recv_seq = st.recv_seq + 1 }, plaintext: record_slice(inner,0,lp.p) } }
+local record_unpack(inner: [int], kind: int, st: TlsSession) -> TlsOpened
+  | #tlsBadRecordMac
+  | #tlsEmptyRecord {
+  p = loop {
+    initial .p = inner.len() - 1;
+    while p >= 0 && (inner[p] else #outOfBounds -> -1) == 0;
+    p' = p - 1;
+  }.p;
+  if p < 0 || !(kind is int[21..=23]) || (inner[p] else #outOfBounds -> -1) != kind {
+    #tlsBadRecordMac
+  } else if p == 0 && kind != 23 { #tlsEmptyRecord } else {
+    { session: st with { recv_seq = st.recv_seq + 1 }, plaintext: inner.slice(0, p) }
+  }
 }
+
 /// Opens ciphertext after checking the capability, header, nonce and Poly1305 tag.
-tls_open(st: TlsSession, cap: TlsNetCap, key: [int], iv12: [int], descriptor: [int], frame: [int])
-    -> TlsOpened | #capabilityDenied | #tlsTruncated | #tlsInvalidContentType | #tlsInvalidVersion | #tlsRecordOverflow | #tlsEmptyRecord | #tlsSeqOverflow | #tlsBadRecordMac {
-    match tls_ciphertext_length(cap,frame) {
-        #capabilityDenied -> #capabilityDenied, #tlsTruncated -> #tlsTruncated, #tlsInvalidContentType -> #tlsInvalidContentType,
-        #tlsInvalidVersion -> #tlsInvalidVersion, #tlsRecordOverflow -> #tlsRecordOverflow, #tlsBadRecordMac -> #tlsBadRecordMac,
-        n -> {
-            local nonce = tls_record_nonce(iv12,st.recv_seq) else #tlsSeqOverflow -> record_empty();
-            if nonce.len() == 0 { #tlsSeqOverflow }
-            else if key.len() != 32 || descriptor.len() != 1 || !valid_octets(key) || !valid_octets(iv12) || !valid_octets(frame) { #tlsBadRecordMac }
-            else {
-                local inner = aead_chacha20_poly1305_open(key,nonce,record_slice(frame,0,5),record_slice(frame,5,n - 16),record_slice(frame,n - 11,16))
-                    else (#authFailed | #counterOverflow) -> record_empty();
-                record_unpack(inner,descriptor[0] else #outOfBounds -> -1,st)
-            }
-        }
-    }
+tls_open(st: TlsSession, cap: TlsNetCap, key: [int], iv12: [int], descr: [int], frame: [int]) -> TlsOpened
+  | #capabilityDenied
+  | #tlsTruncated
+  | #tlsInvalidContentType
+  | #tlsInvalidVersion
+  | #tlsRecordOverflow
+  | #tlsEmptyRecord
+  | #tlsSeqOverflow
+  | #tlsBadRecordMac {
+  match tls_ciphertext_length(cap, frame) {
+    #capabilityDenied -> #capabilityDenied,
+    #tlsTruncated -> #tlsTruncated,
+    #tlsInvalidContentType -> #tlsInvalidContentType,
+    #tlsInvalidVersion -> #tlsInvalidVersion,
+    #tlsRecordOverflow -> #tlsRecordOverflow,
+    #tlsBadRecordMac -> #tlsBadRecordMac,
+    n -> {
+      nonce = tls_record_nonce(iv12, st.recv_seq) else #tlsSeqOverflow -> tls_empty_bytes();
+      if nonce.len() == 0 { #tlsSeqOverflow } else if key.len() != 32
+        || descr.len() != 1
+        || !valid_octets(key)
+        || !valid_octets(iv12)
+        || !valid_octets(frame) { #tlsBadRecordMac } else {
+        inner = aead_chacha20_poly1305_open(
+          key,
+          nonce,
+          frame.slice(0, 5),
+          frame.slice(5, n - 11),
+          frame.slice(n - 11, n + 5),
+        )
+          else (#authFailed | #counterOverflow) -> tls_empty_bytes();
+        record_unpack(inner, descr[0] else #outOfBounds -> -1, st)
+      }
+    },
+  }
 }
 
-/// Frames a TLS 1.3 record after checking `can_send && peer_bound`, content type (`20..=23`),
-/// legacy version (`0x0303`, or `0x0301` for handshake), non-empty alert/handshake, and `<= 16640` B.
-tls_encode_record(
-    cap: TlsNetCap, content_type: int, legacy_version: int, payload: [int],
-) -> [int] | #capabilityDenied | #tlsInvalidContentType | #tlsInvalidVersion | #tlsRecordOverflow | #tlsEmptyRecord {
-    if !cap.can_send || !cap.peer_bound { #capabilityDenied }
-    else if !tls_valid_content_type(content_type) { #tlsInvalidContentType }
-    else if !tls_valid_legacy_version(content_type, legacy_version) { #tlsInvalidVersion }
-    else if (content_type == 21 || content_type == 22) && payload.len() == 0 { #tlsEmptyRecord }
-    else if payload.len() > 16640 || !valid_octets(payload) { #tlsRecordOverflow }
-    else {
-        local plen = payload.len();
-        local hdr = [content_type, bitAnd(shr(legacy_version, 8), 0xFF), bitAnd(legacy_version, 0xFF), bitAnd(shr(plen, 8), 0xFF), bitAnd(plen, 0xFF)];
-        tls_append_bytes(hdr, payload)
-    }
+/// Frames a TLS 1.3 record after checking [cap], [content_type], [legacy_version], and [payload].
+tls_encode_record(cap: TlsNetCap, content_type: int, legacy_version: int, payload: [int]) -> [int]
+  | #capabilityDenied
+  | #tlsInvalidContentType
+  | #tlsInvalidVersion
+  | #tlsRecordOverflow
+  | #tlsEmptyRecord {
+  if !cap.can_send || !cap.peer_bound { #capabilityDenied } else if !tls_valid_content_type(content_type) {
+    #tlsInvalidContentType
+  } else if !tls_valid_legacy_version(content_type, legacy_version) {
+    #tlsInvalidVersion
+  } else if content_type is int[21..=22] && payload.len() == 0 { #tlsEmptyRecord } else if payload.len()
+    > 16640
+    || !valid_octets(payload) { #tlsRecordOverflow } else {
+    pl = payload.len();
+    [
+      content_type,
+      bitAnd(shr(legacy_version, 8), 0xFF),
+      bitAnd(legacy_version, 0xFF),
+      bitAnd(shr(pl, 8), 0xFF),
+      bitAnd(pl, 0xFF),
+    ].concat(payload)
+  }
 }
 
-/// Parses and validates a 5-byte TLS record header + exact payload after checking `can_recv && peer_bound`.
-tls_decode_record(
-    cap: TlsNetCap, frame: [int],
-) -> TlsRecord | #capabilityDenied | #tlsTruncated | #tlsInvalidContentType | #tlsInvalidVersion | #tlsRecordOverflow | #tlsEmptyRecord {
-    if !cap.can_recv || !cap.peer_bound { #capabilityDenied }
-    else if frame.len() < 5 { #tlsTruncated }
-    else {
-        local ct = frame[0] else #outOfBounds -> -1;
-        local vhi = frame[1] else #outOfBounds -> -1;
-        local vlo = frame[2] else #outOfBounds -> -1;
-        local phi = frame[3] else #outOfBounds -> -1;
-        local plo = frame[4] else #outOfBounds -> -1;
-        local ver = vhi * 256 + vlo;
-        local plen = phi * 256 + plo;
-        if !tls_valid_content_type(ct) { #tlsInvalidContentType }
-        else if vhi < 0 || vhi > 255 || vlo < 0 || vlo > 255 || !tls_valid_legacy_version(ct, ver) { #tlsInvalidVersion }
-        else if phi < 0 || phi > 255 || plo < 0 || plo > 255 || plen > 16640 || !valid_octets(frame) { #tlsRecordOverflow }
-        else if (ct == 21 || ct == 22) && plen == 0 { #tlsEmptyRecord }
-        else if frame.len() != 5 + plen { #tlsTruncated }
-        else {
-            local body = for i in 0..<plen { bitAnd(frame[5 + i] else #outOfBounds -> 0, 0xFF) };
-            tls_make_rec(ct, ver, plen, body)
-        }
+/// Parses and validates a 5-byte TLS record header + exact payload after checking [cap].
+tls_decode_record(cap: TlsNetCap, frame: [int]) -> TlsRecord
+  | #capabilityDenied
+  | #tlsTruncated
+  | #tlsInvalidContentType
+  | #tlsInvalidVersion
+  | #tlsRecordOverflow
+  | #tlsEmptyRecord {
+  if !cap.can_recv || !cap.peer_bound { #capabilityDenied } else if frame.len() < 5 { #tlsTruncated } else {
+    ct = frame[0] else #outOfBounds -> -1;
+    vhi = frame[1] else #outOfBounds -> -1;
+    vlo = frame[2] else #outOfBounds -> -1;
+    phi = frame[3] else #outOfBounds -> -1;
+    plo = frame[4] else #outOfBounds -> -1;
+    ver = vhi * 256 + vlo;
+    plen = phi * 256 + plo;
+    if !tls_valid_content_type(ct) { #tlsInvalidContentType } else if !(vhi is int[0..=255])
+      || !(vlo is int[0..=255])
+      || !tls_valid_legacy_version(ct, ver) { #tlsInvalidVersion } else if !(phi is int[0..=255])
+      || !(plo is int[0..=255])
+      || plen > 16640
+      || !valid_octets(frame) { #tlsRecordOverflow } else if ct is int[21..=22] && plen == 0 {
+      #tlsEmptyRecord
+    } else if frame.len() != 5 + plen { #tlsTruncated } else {
+      tls_make_rec(ct, ver, plen, for i in 0..<plen { bitAnd(frame[5 + i] else #outOfBounds -> 0, 0xFF) })
     }
+  }
 }
 
 /// Computes the transcript hash.
 tls_sha256(msg: [int]) -> [int] = sha256_bytes(msg);
+
 /// Computes HMAC-SHA256.
-tls_hmac_sha256(key: [int], msg: [int]) -> [int] = hmac_sha256(key,msg);
+tls_hmac_sha256(key: [int], msg: [int]) -> [int] = hmac_sha256(key, msg);
+
 /// Extracts an HKDF-SHA256 pseudorandom key.
-tls_hkdf_extract(salt: [int], ikm: [int]) -> [int] = hkdf_extract(salt,ikm);
+tls_hkdf_extract(salt: [int], ikm: [int]) -> [int] = hkdf_extract(salt, ikm);
+
 /// Expands an HKDF-SHA256 pseudorandom key.
-tls_hkdf_expand(prk: [int], info: [int], n: int) -> [int] = hkdf_expand(prk,info,n) else #invalidLength -> tls_empty_bytes();
+tls_hkdf_expand(prk: [int], info: [int], n: int) -> [int] = hkdf_expand(prk, info, n)
+  else #invalidLength -> tls_empty_bytes();
+
 /// Compares equal-length octet strings in constant time.
 @cryptosafe
-tls_ct_eq_bytes(a: [int], b: [int]) -> int = ct_eq_bytes(a,b);
+tls_ct_eq_bytes(a: [int], b: [int]) -> int = ct_eq_bytes(a, b);
+
 /// Derives one direction's application traffic secret through the server Finished.
-tls_application_secret(hs: [int], transcript: [int], server: bool) -> [int] {
-    local master = tls_hkdf_extract(tls_derive_secret(hs,[100,101,114,105,118,101,100],[]),tls_zero32());
-    local label = [if server { 115 } else { 99 },32,97,112,32,116,114,97,102,102,105,99];
-    tls_derive_secret(master,label,transcript)
-}
+tls_application_secret(hs: [int], transcript: [int], server: bool) -> [int] = tls_derive_secret(
+  tls_hkdf_extract(tls_derive_secret(hs, [100, 101, 114, 105, 118, 101, 100], []), for _i in 0..<32 { 0 }),
+  [if server then 115 else 99, 32, 97, 112, 32, 116, 114, 97, 102, 102, 105, 99],
+  transcript,
+);
+
 /// Derives a ChaCha20 write key.
-tls_write_key(secret: [int]) -> [int] = tls_expand_label(secret,[107,101,121],[],32);
+tls_write_key(secret: [int]) -> [int] = tls_expand_label(secret, [107, 101, 121], [], 32);
+
 /// Derives the static traffic IV.
-tls_write_iv(secret: [int]) -> [int] = tls_expand_label(secret,[105,118],[],12);
+tls_write_iv(secret: [int]) -> [int] = tls_expand_label(secret, [105, 118], [], 12);
+
 /// RFC 8446 §7.1 HKDF-Expand-Label(Secret, Label, Context, Length).
 tls_expand_label(secret: [int], label: [int], context: [int], out_len: int) -> [int] {
-    if label.len() < 1 || label.len() > 249 || context.len() > 255 || out_len < 1 || out_len > 8160 { [] } else {
-    local pre = [bitAnd(shr(out_len, 8), 0xFF), bitAnd(out_len, 0xFF), 6 + label.len(), 116, 108, 115, 49, 51, 32];
-    local hkdf_label = tls_append_bytes(tls_append_bytes(pre, label).push(context.len()), context);
-    if out_len <= 32 {
-        local block = tls_hmac_sha256(secret,hkdf_label.push(1));
-        record_slice(block,0,out_len)
-    } else { tls_hkdf_expand(secret, hkdf_label, out_len) }
+  if !(label.len() is int[1..=249]) || context.len() > 255 || !(out_len is int[1..=8160]) { [] } else {
+    pre = [bitAnd(shr(out_len, 8), 0xFF), bitAnd(out_len, 0xFF), 6 + label.len(), 116, 108, 115, 49, 51, 32];
+    hkdf_label = pre.concat(label).push(context.len()).concat(context);
+    if out_len <= 32 { tls_hmac_sha256(secret, hkdf_label.push(1)).slice(0, out_len) } else {
+      tls_hkdf_expand(secret, hkdf_label, out_len)
     }
+  }
 }
 
 /// Derives a traffic secret using the hash of the supplied messages.
-tls_derive_secret(secret: [int], label: [int], messages: [int]) -> [int] =
-    tls_expand_label(secret, label, tls_sha256(messages), 32);
+tls_derive_secret(s: [int], lbl: [int], msg: [int]) -> [int] = tls_expand_label(s, lbl, tls_sha256(msg), 32);
 
 /// Computes Finished verify_data over the framed transcript.
-tls_finished_verify_data(base_secret: [int], transcript: [int]) -> [int] {
-    local fin_key = tls_expand_label(base_secret, [102, 105, 110, 105, 115, 104, 101, 100], [], 32);
-    tls_hmac_sha256(fin_key, tls_sha256(transcript))
-}
+tls_finished_verify_data(base_secret: [int], transcript: [int]) -> [int] = tls_hmac_sha256(
+  tls_expand_label(base_secret, [102, 105, 110, 105, 115, 104, 101, 100], [], 32),
+  tls_sha256(transcript),
+);
 
 /// RFC 8446 §4.4.4 constant-time Finished MAC verification (no caller-trusted boolean).
-tls_verify_finished(base_secret: [int], transcript: [int], verify_data: [int]) -> bool | #tlsBadRecordMac {
-    local expected = tls_finished_verify_data(base_secret, transcript);
-    if valid_octets(verify_data) && tls_ct_eq_bytes(expected, verify_data) == 1 { true } else { #tlsBadRecordMac }
-}
-
-/// Returns a hash-length vector of zeroes.
-local tls_zero32() -> [int] = for _i in 0..<32 { 0 };
+tls_verify_finished(base_secret: [int], transcript: [int], verify_data: [int]) -> bool
+  | #tlsBadRecordMac = if valid_octets(verify_data)
+  && tls_ct_eq_bytes(tls_finished_verify_data(base_secret, transcript), verify_data)
+    == 1 then true else #tlsBadRecordMac;
 
 /// Installs handshake keys from the two framed hellos and the checked X25519 result.
 tls_handshake_keys(tr: [int], shared: [int]) -> TlsSession | #tlsUnexpectedMessage {
-    if shared.len() != 32 || !valid_octets(shared) || tls_ct_eq_bytes(shared,tls_zero32()) == 1 { #tlsUnexpectedMessage }
-    else {
-        local z32 = tls_zero32();
-        local early = tls_hkdf_extract(z32, z32);
-        local der_e = tls_derive_secret(early, [100, 101, 114, 105, 118, 101, 100], []);
-        local hs = tls_hkdf_extract(der_e, shared);
-        local c_hs = tls_derive_secret(hs, [99, 32, 104, 115, 32, 116, 114, 97, 102, 102, 105, 99], tr);
-        local s_hs = tls_derive_secret(hs, [115, 32, 104, 115, 32, 116, 114, 97, 102, 102, 105, 99], tr);
-        tls_make_session(3, 0, 0, tr, hs, c_hs, s_hs, [])
-    }
+  z32 = for _i in 0..<32 { 0 };
+  if shared.len() != 32 || !valid_octets(shared) || tls_ct_eq_bytes(shared, z32) == 1 {
+    #tlsUnexpectedMessage
+  } else {
+    der_e = tls_derive_secret(tls_hkdf_extract(z32, z32), [100, 101, 114, 105, 118, 101, 100], []);
+    hs = tls_hkdf_extract(der_e, shared);
+    c_hs = tls_derive_secret(hs, [99, 32, 104, 115, 32, 116, 114, 97, 102, 102, 105, 99], tr);
+    s_hs = tls_derive_secret(hs, [115, 32, 104, 115, 32, 116, 114, 97, 102, 102, 105, 99], tr);
+    tls_make_session(3, 0, 0, tr, hs, c_hs, s_hs, [])
+  }
 }
 
-/// Strictly monotone TLS 1.3 handshake state machine (`0=Init, 1=CH, 2=SH, 3=HSKeys, 4=SrvFin,
-/// 5=AppData, 6=Closed`); rejects out-of-order phases (`#tlsUnexpectedMessage`) and bad MACs.
-tls_handshake_step(
-    st: TlsSession, next_phase: int, msg: [int], key_or_verify: [int],
-) -> TlsSession | #tlsUnexpectedMessage | #tlsBadRecordMac {
-    if st.phase < 0 || st.phase >= 6 || next_phase < 0 || next_phase > 6 {
-        #tlsUnexpectedMessage
-    } else if next_phase == 6 {
-        tls_make_session(6, st.send_seq, st.recv_seq, st.transcript, st.hs_secret, st.c_hs_secret, st.s_hs_secret, st.app_secret)
-    } else if next_phase != st.phase + 1 || next_phase > 5 {
-        #tlsUnexpectedMessage
-    } else if next_phase == 3 {
-        tls_handshake_keys(tls_append_bytes(st.transcript,msg),key_or_verify)
-    } else if next_phase == 4 {
-        local ok = tls_verify_finished(st.s_hs_secret, st.transcript, key_or_verify) else #tlsBadRecordMac -> false;
-        if !ok || msg != tls_append_bytes([20,0,0,32],key_or_verify) { #tlsBadRecordMac }
-        else {
-            local tr = tls_append_bytes(st.transcript, msg);
-            tls_make_session(4, st.send_seq, st.recv_seq, tr, st.hs_secret, st.c_hs_secret, st.s_hs_secret, st.app_secret)
-        }
-    } else if next_phase == 5 {
-        local ok = tls_verify_finished(st.c_hs_secret,st.transcript,key_or_verify) else #tlsBadRecordMac -> false;
-        if !ok || msg != tls_append_bytes([20,0,0,32],key_or_verify) { #tlsBadRecordMac }
-        else {
-            local app = tls_application_secret(st.hs_secret,st.transcript,false);
-            tls_make_session(5,0,0,tls_append_bytes(st.transcript,msg),st.hs_secret,st.c_hs_secret,st.s_hs_secret,app)
-        }
+/// Strictly monotone TLS 1.3 handshake state machine (`0=Init..6=Closed`); fails with [#tlsUnexpectedMessage]
+/// or [#tlsBadRecordMac].
+tls_handshake_step(st: TlsSession, next_phase: int, msg: [int], kv: [int]) -> TlsSession
+  | #tlsUnexpectedMessage
+  | #tlsBadRecordMac {
+  if !(st.phase is int[0..=5]) || !(next_phase is int[0..=6]) { #tlsUnexpectedMessage } else if next_phase
+    == 6 { st with { phase = 6 } } else if next_phase != st.phase + 1 || next_phase > 5 {
+    #tlsUnexpectedMessage
+  } else if next_phase == 3 { tls_handshake_keys(st.transcript.concat(msg), kv) } else if next_phase == 4
+    || next_phase == 5 {
+    sec = if next_phase == 4 then st.s_hs_secret else st.c_hs_secret;
+    ok = tls_verify_finished(sec, st.transcript, kv) else #tlsBadRecordMac -> false;
+    if !ok || msg != [20, 0, 0, 32].concat(kv) { #tlsBadRecordMac } else if next_phase == 4 {
+      st with { phase = 4, transcript = st.transcript.concat(msg) }
     } else {
-        local tr = tls_append_bytes(st.transcript, msg);
-        tls_make_session(next_phase, st.send_seq, st.recv_seq, tr, st.hs_secret, st.c_hs_secret, st.s_hs_secret, st.app_secret)
+      app = tls_application_secret(st.hs_secret, st.transcript, false);
+      st with {
+        phase = 5,
+        send_seq = 0,
+        recv_seq = 0,
+        transcript = st.transcript.concat(msg),
+        app_secret = app,
+      }
     }
+  } else { st with { phase = next_phase, transcript = st.transcript.concat(msg) } }
 }
 
-/// Measures plaintext framing over a deterministic payload.
+/// Encodes a plaintext record, returning `[]` on any framing error.
+local tls_enc_or_empty(c: TlsNetCap, ct: int, v: int, p: [int]) -> [int] = tls_encode_record(c, ct, v, p)
+  else (#capabilityDenied
+  | #tlsInvalidContentType
+  | #tlsInvalidVersion
+  | #tlsRecordOverflow
+  | #tlsEmptyRecord) -> [];
+
+/// Decodes a plaintext record, returning [tls_empty_rec] on any framing error.
+local tls_dec_or_empty(c: TlsNetCap, f: [int]) -> TlsRecord = tls_decode_record(c, f)
+  else (#capabilityDenied
+  | #tlsTruncated
+  | #tlsInvalidContentType
+  | #tlsInvalidVersion
+  | #tlsRecordOverflow
+  | #tlsEmptyRecord) -> tls_empty_rec();
+
+/// Maps a plaintext encode failure atom to a compact self-check tag (`0` on success).
+local tls_enc_tag(c: TlsNetCap, ct: int, v: int, p: [int]) -> int = match tls_encode_record(c, ct, v, p) {
+  #capabilityDenied -> 1,
+  #tlsInvalidContentType -> 2,
+  #tlsInvalidVersion -> 3,
+  #tlsEmptyRecord -> 4,
+  #tlsRecordOverflow -> 5,
+  _ -> 0,
+};
+
+/// Maps a plaintext decode failure atom to a compact self-check tag (`0` on success).
+local tls_dec_tag(c: TlsNetCap, f: [int]) -> int = match tls_decode_record(c, f) {
+  #capabilityDenied -> 1,
+  #tlsTruncated -> 2,
+  #tlsInvalidContentType -> 3,
+  #tlsInvalidVersion -> 4,
+  #tlsRecordOverflow -> 5,
+  #tlsEmptyRecord -> 6,
+  _ -> 0,
+};
+
+/// Measures plaintext framing over a deterministic payload of length [n].
 tls_bench_record_bytes(n: int) -> int {
-    local count = if n < 0 { 0 } else if n > 16384 { 16384 } else { n };
-    local payload = for i in 0..<count { bitAnd(i * 7 + 3, 0xFF) };
-    local cap: TlsNetCap = { can_send: true, can_recv: true, peer_bound: true };
-    local frame = tls_encode_record(cap, 23, 0x0303, payload) else (#capabilityDenied | #tlsInvalidContentType | #tlsInvalidVersion | #tlsRecordOverflow | #tlsEmptyRecord) -> tls_empty_bytes();
-    local dec = tls_decode_record(cap, frame) else (#capabilityDenied | #tlsTruncated | #tlsInvalidContentType | #tlsInvalidVersion | #tlsRecordOverflow | #tlsEmptyRecord) -> tls_empty_rec();
-    dec.payload_len
+  count = if n < 0 then 0 else if n > 16384 then 16384 else n;
+  cap: TlsNetCap = { can_send: true, can_recv: true, peer_bound: true };
+  tls_dec_or_empty(
+    cap,
+    tls_enc_or_empty(cap, 23, 0x0303, for i in 0..<count { bitAnd(i * 7 + 3, 0xFF) }),
+  ).payload_len
 }
 
 /// Exercises plaintext framing and malformed header handling.
 local tls_self_check_framing(cap: TlsNetCap) -> int {
-    local denied: TlsNetCap = { can_send: false, can_recv: false, peer_bound: false };
-    local frame = tls_encode_record(cap, 23, 0x0303, [1, 2, 3, 4]) else (#capabilityDenied | #tlsInvalidContentType | #tlsInvalidVersion | #tlsRecordOverflow | #tlsEmptyRecord) -> tls_empty_bytes();
-    local dec = tls_decode_record(cap, frame) else (#capabilityDenied | #tlsTruncated | #tlsInvalidContentType | #tlsInvalidVersion | #tlsRecordOverflow | #tlsEmptyRecord) -> tls_empty_rec();
-    local no_cap = tls_encode_record(denied, 23, 0x0303, [1]) else (#capabilityDenied | #tlsInvalidContentType | #tlsInvalidVersion | #tlsRecordOverflow | #tlsEmptyRecord) -> tls_sentinel_bytes();
-    local bad_ct = tls_encode_record(cap, 19, 0x0303, [1]) else #tlsInvalidContentType -> tls_sentinel_bytes() else (#capabilityDenied | #tlsInvalidVersion | #tlsRecordOverflow | #tlsEmptyRecord) -> tls_empty_bytes();
-    local bad_ver = tls_encode_record(cap, 23, 0x0301, [1]) else #tlsInvalidVersion -> tls_sentinel_bytes() else (#capabilityDenied | #tlsInvalidContentType | #tlsRecordOverflow | #tlsEmptyRecord) -> tls_empty_bytes();
-    local bad_ehs = tls_encode_record(cap, 22, 0x0303, []) else #tlsEmptyRecord -> tls_sentinel_bytes() else (#capabilityDenied | #tlsInvalidContentType | #tlsInvalidVersion | #tlsRecordOverflow) -> tls_empty_bytes();
-    local bad_eal = tls_decode_record(cap, [21, 3, 3, 0, 0]) else #tlsEmptyRecord -> tls_make_rec(97, 0, 0, []) else (#capabilityDenied | #tlsTruncated | #tlsInvalidContentType | #tlsInvalidVersion | #tlsRecordOverflow) -> tls_empty_rec();
-    local bad_tr = tls_decode_record(cap, [23, 3, 3, 0, 4, 1, 2]) else #tlsTruncated -> tls_make_rec(99, 0, 0, []) else (#capabilityDenied | #tlsInvalidContentType | #tlsInvalidVersion | #tlsRecordOverflow | #tlsEmptyRecord) -> tls_empty_rec();
-    local bad_ov = tls_decode_record(cap, [23, 3, 3, 0x41, 0x01]) else #tlsRecordOverflow -> tls_make_rec(98, 0, 0, []) else (#capabilityDenied | #tlsTruncated | #tlsInvalidContentType | #tlsInvalidVersion | #tlsEmptyRecord) -> tls_empty_rec();
-    if dec.content_type == 23 && dec.payload_len == 4 && no_cap.len() == 1 && bad_ct.len() == 1 && bad_ver.len() == 1 && bad_ehs.len() == 1 && bad_eal.content_type == 97 && bad_tr.content_type == 99 && bad_ov.content_type == 98 { 1 } else { 0 }
+  denied: TlsNetCap = { can_send: false, can_recv: false, peer_bound: false };
+  dec = tls_dec_or_empty(cap, tls_enc_or_empty(cap, 23, 0x0303, [1, 2, 3, 4]));
+  if dec.content_type == 23
+    && dec.payload_len == 4
+    && tls_enc_tag(denied, 23, 0x0303, [1]) == 1
+    && tls_enc_tag(cap, 19, 0x0303, [1]) == 2
+    && tls_enc_tag(cap, 23, 0x0301, [1]) == 3
+    && tls_enc_tag(cap, 22, 0x0303, []) == 4
+    && tls_dec_tag(cap, [21, 3, 3, 0, 0]) == 6
+    && tls_dec_tag(cap, [23, 3, 3, 0, 4, 1, 2]) == 2
+    && tls_dec_tag(cap, [23, 3, 3, 0x41, 0x01]) == 5 then 1 else 0
 }
+
+/// Advances one handshake step, returning [d] on error.
+local tls_step_ok(
+  st: TlsSession,
+  p: int,
+  m: [int],
+  k: [int],
+  d: TlsSession,
+) -> TlsSession = tls_handshake_step(st, p, m, k) else (#tlsUnexpectedMessage | #tlsBadRecordMac) -> d;
 
 /// Exercises key derivation, Finished and protected records.
 tls_self_check() -> int {
-    local cap: TlsNetCap = { can_send: true, can_recv: true, peer_bound: true };
-    local ok1 = tls_self_check_framing(cap);
-    local s0 = tls_session_init();
-    local s_neg = tls_make_session(-1, 0, 0, [], [], [], [], []);
-    local bad_neg = tls_handshake_step(s_neg, 0, [1], []) else #tlsUnexpectedMessage -> tls_make_session(99, 0, 0, [], [], [], [], []) else #tlsBadRecordMac -> s0;
-    local s1 = tls_handshake_step(s0, 1, [1, 2, 3], []) else (#tlsUnexpectedMessage | #tlsBadRecordMac) -> s0;
-    local s2 = tls_handshake_step(s1, 2, [4, 5, 6], []) else (#tlsUnexpectedMessage | #tlsBadRecordMac) -> s0;
-    local ecdhe = for i in 0..<32 { i + 1 };
-    local s3 = tls_handshake_step(s2, 3, [], ecdhe) else (#tlsUnexpectedMessage | #tlsBadRecordMac) -> s0;
-    local fin_mac = tls_finished_verify_data(s3.s_hs_secret, s3.transcript);
-    local bad_mac_v = fin_mac.set(0, bitXor(fin_mac[0] else #outOfBounds -> 0, 1)) else #outOfBounds -> fin_mac;
-    local bad_mac = tls_handshake_step(s3, 4, [20, 0, 0, 32], bad_mac_v) else #tlsBadRecordMac -> tls_make_session(88, 0, 0, [], [], [], [], []) else #tlsUnexpectedMessage -> s0;
-    local s4 = tls_handshake_step(s3, 4, tls_append_bytes([20,0,0,32],fin_mac), fin_mac) else (#tlsUnexpectedMessage | #tlsBadRecordMac) -> s0;
-    local cf = tls_finished_verify_data(s4.c_hs_secret,s4.transcript);
-    local s5 = tls_handshake_step(s4, 5, tls_append_bytes([20,0,0,32],cf), cf) else (#tlsUnexpectedMessage | #tlsBadRecordMac) -> s0;
-    local key = tls_write_key(s5.app_secret); local iv = tls_write_iv(s5.app_secret);
-    local sl1 = tls_seal(s5, cap, key, iv, [23], [65, 66, 67]) else (#capabilityDenied | #tlsSeqOverflow | #tlsRecordOverflow) -> ({ session: s5, record: [] });
-    local sl2 = tls_seal(sl1.session, cap, key, iv, [23], [65, 66, 67]) else (#capabilityDenied | #tlsSeqOverflow | #tlsRecordOverflow) -> ({ session: s5, record: [] });
-    local op1 = tls_open(s5, cap, key, iv, [23], sl1.record) else (#capabilityDenied | #tlsTruncated | #tlsInvalidContentType | #tlsInvalidVersion | #tlsRecordOverflow | #tlsEmptyRecord | #tlsSeqOverflow | #tlsBadRecordMac) -> ({ session: s5, plaintext: [] });
-    local ok2 = if bad_neg.phase == 99 && bad_mac.phase == 88 && s5.phase == 5 && s5.c_hs_secret.len() == 32 && s5.app_secret.len() == 32 && sl2.session.send_seq == 2 && tls_ct_eq_bytes(sl1.record, sl2.record) == 0 && tls_ct_eq_bytes(op1.plaintext, [65, 66, 67]) == 1 { 1 } else { 0 };
-    ok1 * 10 + ok2
+  cap: TlsNetCap = { can_send: true, can_recv: true, peer_bound: true };
+  ok1 = tls_self_check_framing(cap);
+  s0 = tls_session_init();
+  bad_neg = tls_handshake_step(s0 with { phase = -1 }, 0, [1], [])
+    else #tlsUnexpectedMessage -> s0 with { phase = 99 }
+    else #tlsBadRecordMac -> s0;
+  s3 = tls_step_ok(
+    tls_step_ok(tls_step_ok(s0, 1, [1, 2, 3], [], s0), 2, [4, 5, 6], [], s0),
+    3,
+    [],
+    for i in 0..<32 { i + 1 },
+    s0,
+  );
+  fin = tls_finished_verify_data(s3.s_hs_secret, s3.transcript);
+  bmv = fin.set(0, bitXor(fin[0] else #outOfBounds -> 0, 1)) else #outOfBounds -> fin;
+  bad_mac = tls_handshake_step(s3, 4, [20, 0, 0, 32], bmv)
+    else #tlsBadRecordMac -> s0 with { phase = 88 }
+    else #tlsUnexpectedMessage -> s0;
+  s4 = tls_step_ok(s3, 4, [20, 0, 0, 32].concat(fin), fin, s0);
+  cf = tls_finished_verify_data(s4.c_hs_secret, s4.transcript);
+  s5 = tls_step_ok(s4, 5, [20, 0, 0, 32].concat(cf), cf, s0);
+  key = tls_write_key(s5.app_secret);
+  iv = tls_write_iv(s5.app_secret);
+  sl1 = tls_seal(s5, cap, key, iv, [23], [65, 66, 67])
+    else (#capabilityDenied | #tlsSeqOverflow | #tlsRecordOverflow) -> ({ session: s5, record: [] });
+  sl2 = tls_seal(sl1.session, cap, key, iv, [23], [65, 66, 67])
+    else (#capabilityDenied | #tlsSeqOverflow | #tlsRecordOverflow) -> ({ session: s5, record: [] });
+  op1 = (tls_open(s5, cap, key, iv, [23], sl1.record)
+    else (#capabilityDenied
+    | #tlsTruncated
+    | #tlsInvalidContentType
+    | #tlsInvalidVersion
+    | #tlsRecordOverflow
+    | #tlsEmptyRecord
+    | #tlsSeqOverflow
+    | #tlsBadRecordMac) -> ({ session: s5, plaintext: [] })).plaintext;
+  ok2 = if bad_neg.phase == 99
+    && bad_mac.phase == 88
+    && s5.phase == 5
+    && s5.c_hs_secret.len() == 32
+    && s5.app_secret.len() == 32
+    && sl2.session.send_seq == 2
+    && tls_ct_eq_bytes(sl1.record, sl2.record) == 0
+    && tls_ct_eq_bytes(op1, [65, 66, 67]) == 1 then 1 else 0;
+  ok1 * 10 + ok2
 }
 
 /// Runs the standalone TLS regression.

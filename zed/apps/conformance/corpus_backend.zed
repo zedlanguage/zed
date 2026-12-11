@@ -1,247 +1,303 @@
-// Zero-shot 31-program corpus regression audit, `libzed` push-down coverage
-// verification, and pure-Zed native backend (`native_x64` / `native_arm64`)
-// vs. Cranelift/LLVM differential parity and performance sign-off.
+//! Zero-shot 31-program corpus regression audit, `libzed` push-down coverage
+//! verification, and pure-Zed native backend (`native_x64` / `native_arm64`)
+//! vs. Cranelift/LLVM differential parity and performance sign-off.
 
+/// Returns `v[idx]`, or `0` on `#outOfBounds`.
 local cb_get(v: [int], idx: int) -> int = v[idx] else #outOfBounds -> 0;
+
+/// Updates `v[idx]` to `val`, returning `v` unchanged on `#outOfBounds`.
 local cb_set(v: [int], idx: int, val: int) -> [int] = v.set(idx, val) else #outOfBounds -> v;
+
+/// 42-bit mask (`2^42 - 1`) keeping rolling hash products unboxed inside 64-bit ints.
 local cb_mask42() -> int = 4398046511103;
 
+/// Result of auditing all 31 falsification corpus entries (`1..=31`).
 struct CbCorpusAudit {
-    status: int,
-    passed_count: int,
-    single_file_count: int,
-    package_count: int,
-    total_units: int,
-    commitment: int,
+  status: int,
+  passed_count: int,
+  single_file_count: int,
+  package_count: int,
+  total_units: int,
+  commitment: int,
 }
 
-// Verifies all 31 falsification corpus entries (`1..=31`, 25 single-file +
-// 6 multi-unit packages = 39 `.zed` files, zero gaps, zero duplicates, all passing).
-// Status: `0=OK`, `-31` wrong length, `-32` bad/dup id, `-33` failed/0 units, `-34` topology mismatch.
+/// Verifies all 31 falsification corpus entries (`1..=31`, 25 single-file +
+/// 6 multi-unit packages = 39 `.zed` files, zero gaps, zero duplicates, all passing).
+///
+/// Status: `0=OK`, `-31` wrong length, `-32` bad/dup id, `-33` failed/0 units,
+/// `-34` topology mismatch. See [`cb_status_to_atom`].
 cb_audit_corpus_31(
-    ids: [int],
-    is_pkg: [int],
-    unit_counts: [int],
-    pass_flags: [int],
+  ids: [int],
+  is_pkg: [int],
+  unit_counts: [int],
+  pass_flags: [int],
 ) -> CbCorpusAudit {
-    local n = ids.len();
-    if n != 31 || is_pkg.len() != 31 || unit_counts.len() != 31 || pass_flags.len() != 31 {
-        CbCorpusAudit(status: -31, passed_count: 0, single_file_count: 0, package_count: 0, total_units: 0, commitment: 0)
+  n = ids.len();
+  if n != 31 || is_pkg.len() != 31 || unit_counts.len() != 31 || pass_flags.len() != 31 {
+    CbCorpusAudit(
+      status: -31,
+      passed_count: 0,
+      single_file_count: 0,
+      package_count: 0,
+      total_units: 0,
+      commitment: 0,
+    )
+  } else {
+    seen0 = for _ in 0..<32 { 0 };
+    lp = loop i {
+      initial .seen = seen0;
+      initial .passed = 0;
+      initial .singles = 0;
+      initial .pkgs = 0;
+      initial .units = 0;
+      initial .h = 2199023255579;
+      initial .bad = 0;
+      while i < 31 && bad == 0;
+      id = cb_get(ids, i);
+      pk = cb_get(is_pkg, i);
+      uc = cb_get(unit_counts, i);
+      pf = cb_get(pass_flags, i);
+      if id < 1 || id > 31 || cb_get(seen, id) != 0 {
+        bad' = -32;
+      } else if pf != 1 || uc < 1 {
+        bad' = -33;
+      } else {
+        seen' = cb_set(seen, id, 1);
+        passed' = passed + 1;
+        singles' = if pk == 0 { singles + 1 } else { singles };
+        pkgs' = if pk != 0 { pkgs + 1 } else { pkgs };
+        units' = units + uc;
+        h' = bitAnd(bitXor(h, id * 257 + uc * 17 + pf) * 1000003 + 1469598103, cb_mask42());
+        bad' = 0;
+      }
+    };
+    if lp.bad != 0 {
+      CbCorpusAudit(
+        status: lp.bad,
+        passed_count: lp.passed,
+        single_file_count: lp.singles,
+        package_count: lp.pkgs,
+        total_units: lp.units,
+        commitment: 0,
+      )
+    } else if lp.singles != 25 || lp.pkgs != 6 || lp.units != 39 {
+      CbCorpusAudit(
+        status: -34,
+        passed_count: lp.passed,
+        single_file_count: lp.singles,
+        package_count: lp.pkgs,
+        total_units: lp.units,
+        commitment: 0,
+      )
     } else {
-        local seen0 = for _ in 0..<32 { 0 };
-        local lp = loop i {
-            initial seen = seen0;
-            initial passed = 0;
-            initial singles = 0;
-            initial pkgs = 0;
-            initial units = 0;
-            initial h = 2199023255579;
-            initial bad = 0;
-            while i < 31 && bad == 0;
-            local id = cb_get(ids, i);
-            local pk = cb_get(is_pkg, i);
-            local uc = cb_get(unit_counts, i);
-            local pf = cb_get(pass_flags, i);
-            if id < 1 || id > 31 || cb_get(seen, id) != 0 {
-                seen' = seen;
-                passed' = passed;
-                singles' = singles;
-                pkgs' = pkgs;
-                units' = units;
-                h' = h;
-                bad' = -32;
-            } else if pf != 1 || uc < 1 {
-                seen' = seen;
-                passed' = passed;
-                singles' = singles;
-                pkgs' = pkgs;
-                units' = units;
-                h' = h;
-                bad' = -33;
-            } else {
-                seen' = cb_set(seen, id, 1);
-                passed' = passed + 1;
-                singles' = if pk == 0 { singles + 1 } else { singles };
-                pkgs' = if pk != 0 { pkgs + 1 } else { pkgs };
-                units' = units + uc;
-                h' = bitAnd(bitXor(h, id * 257 + uc * 17 + pf) * 1000003 + 1469598103, cb_mask42());
-                bad' = 0;
-            }
-        };
-        if lp.bad != 0 {
-            CbCorpusAudit(status: lp.bad, passed_count: lp.passed, single_file_count: lp.singles, package_count: lp.pkgs, total_units: lp.units, commitment: 0)
-        } else if lp.singles != 25 || lp.pkgs != 6 || lp.units != 39 {
-            CbCorpusAudit(status: -34, passed_count: lp.passed, single_file_count: lp.singles, package_count: lp.pkgs, total_units: lp.units, commitment: 0)
-        } else {
-            CbCorpusAudit(status: 0, passed_count: lp.passed, single_file_count: lp.singles, package_count: lp.pkgs, total_units: lp.units, commitment: lp.h)
-        }
+      CbCorpusAudit(
+        status: 0,
+        passed_count: lp.passed,
+        single_file_count: lp.singles,
+        package_count: lp.pkgs,
+        total_units: lp.units,
+        commitment: lp.h,
+      )
     }
+  }
 }
 
+/// Result of auditing `libzed` core and Ring-9 push-down module coverage.
 struct CbPushdownAudit {
-    status: int,
-    core_count: int,
-    pushdown_count: int,
-    ref_targets_mapped: int,
+  status: int,
+  core_count: int,
+  pushdown_count: int,
+  ref_targets_mapped: int,
 }
 
-// Audits `libzed` push-down coverage (14 bootstrap-core + 8 Ring-9 push-down
-// modules, zero compiler imports, zero capability leaks) and reference software targets.
-// Status: `0=OK`, `-41` core<14, `-42` pushdown<8, `-43` compiler import leak, `-44` no ref targets.
+/// Audits `libzed` push-down coverage (14 bootstrap-core + 8 Ring-9 push-down
+/// modules, zero compiler imports, zero capability leaks) and reference software targets.
+///
+/// Status: `0=OK`, `-41` core `< 14`, `-42` pushdown `< 8`,
+/// `-43` compiler import leak, `-44` no ref targets.
 cb_audit_pushdown(
-    core_present: int,
-    pushdown_present: int,
-    compiler_import_leaks: int,
-    ref_targets_mapped: int,
+  core_present: int,
+  pushdown_present: int,
+  compiler_import_leaks: int,
+  ref_targets_mapped: int,
 ) -> CbPushdownAudit {
-    if core_present < 14 {
-        CbPushdownAudit(status: -41, core_count: core_present, pushdown_count: pushdown_present, ref_targets_mapped: ref_targets_mapped)
-    } else if pushdown_present < 8 {
-        CbPushdownAudit(status: -42, core_count: core_present, pushdown_count: pushdown_present, ref_targets_mapped: ref_targets_mapped)
-    } else if compiler_import_leaks != 0 {
-        CbPushdownAudit(status: -43, core_count: core_present, pushdown_count: pushdown_present, ref_targets_mapped: ref_targets_mapped)
-    } else if ref_targets_mapped < 1 {
-        CbPushdownAudit(status: -44, core_count: core_present, pushdown_count: pushdown_present, ref_targets_mapped: ref_targets_mapped)
-    } else {
-        CbPushdownAudit(status: 0, core_count: core_present, pushdown_count: pushdown_present, ref_targets_mapped: ref_targets_mapped)
-    }
+  if core_present < 14 {
+    CbPushdownAudit(
+      status: -41,
+      core_count: core_present,
+      pushdown_count: pushdown_present,
+      ref_targets_mapped: ref_targets_mapped,
+    )
+  } else if pushdown_present < 8 {
+    CbPushdownAudit(
+      status: -42,
+      core_count: core_present,
+      pushdown_count: pushdown_present,
+      ref_targets_mapped: ref_targets_mapped,
+    )
+  } else if compiler_import_leaks != 0 {
+    CbPushdownAudit(
+      status: -43,
+      core_count: core_present,
+      pushdown_count: pushdown_present,
+      ref_targets_mapped: ref_targets_mapped,
+    )
+  } else if ref_targets_mapped < 1 {
+    CbPushdownAudit(
+      status: -44,
+      core_count: core_present,
+      pushdown_count: pushdown_present,
+      ref_targets_mapped: ref_targets_mapped,
+    )
+  } else {
+    CbPushdownAudit(
+      status: 0,
+      core_count: core_present,
+      pushdown_count: pushdown_present,
+      ref_targets_mapped: ref_targets_mapped,
+    )
+  }
 }
 
+/// Result of comparing pure-Zed native backend traces against Cranelift/LLVM traces.
 struct CbBackendSignoff {
-    status: int,
-    traces_matched: int,
-    diverge_idx: int,
-    elf_bytes: int,
-    perf_ratio_pct: int,
+  status: int,
+  traces_matched: int,
+  diverge_idx: int,
+  elf_bytes: int,
+  perf_ratio_pct: int,
 }
 
-// Compares pure-Zed native backend traces against Cranelift/LLVM reference traces
-// bit-for-bit on `(kind, val_lo, val_hi, trap)` (distinguishing `-0.0` vs `+0.0`)
-// and enforces standalone binary and performance budgets.
-// Status: `0=OK`, `-51` malformed, `-52` kind/trap/int mismatch, `-53` float bit mismatch (`kind==2`),
-// `-54` ELF/symbol/rpath/live_objs failure, `-55/-56` invalid work or perf ratio > `max_ratio_pct`.
+/// Compares pure-Zed native backend traces against Cranelift/LLVM reference traces
+/// bit-for-bit on `(kind, val_lo, val_hi, trap)` (distinguishing `-0.0` vs `+0.0`)
+/// and enforces standalone binary and performance budgets.
+///
+/// Status: `0=OK`, `-51` malformed, `-52` kind/trap/int mismatch,
+/// `-53` float bit mismatch (`kind == 2`), `-54` ELF/symbol/rpath/live_objs failure,
+/// `-55`/`-56` invalid work or perf ratio `> max_ratio_pct`.
 cb_verify_backend_signoff(
-    ref_kinds: [int],
-    ref_lo: [int],
-    ref_hi: [int],
-    ref_trap: [int],
-    zed_kinds: [int],
-    zed_lo: [int],
-    zed_hi: [int],
-    zed_trap: [int],
-    elf_bytes: int,
-    compiler_syms: int,
-    host_rpaths: int,
-    live_objs: int,
-    zed_work: int,
-    ref_work: int,
-    max_ratio_pct: int,
+  ref_kinds: [int],
+  ref_lo: [int],
+  ref_hi: [int],
+  ref_trap: [int],
+  zed_kinds: [int],
+  zed_lo: [int],
+  zed_hi: [int],
+  zed_trap: [int],
+  elf_bytes: int,
+  compiler_syms: int,
+  host_rpaths: int,
+  live_objs: int,
+  zed_work: int,
+  ref_work: int,
+  max_ratio_pct: int,
 ) -> CbBackendSignoff {
-    local n = ref_kinds.len();
-    if n == 0 || zed_kinds.len() != n || ref_lo.len() != n || zed_lo.len() != n
-        || ref_hi.len() != n || zed_hi.len() != n || ref_trap.len() != n || zed_trap.len() != n
-    {
-        CbBackendSignoff(status: -51, traces_matched: 0, diverge_idx: 0, elf_bytes: elf_bytes, perf_ratio_pct: 0)
+  n = ref_kinds.len();
+  if n == 0 || zed_kinds.len() != n || ref_lo.len() != n || zed_lo.len() != n
+    || ref_hi.len() != n || zed_hi.len() != n || ref_trap.len() != n || zed_trap.len() != n
+  {
+    CbBackendSignoff(status: -51, traces_matched: 0, diverge_idx: 0, elf_bytes: elf_bytes, perf_ratio_pct: 0)
+  } else {
+    cmp = loop i {
+      initial .matched = 0;
+      initial .bad = 0;
+      initial .div_at = -1;
+      while i < n && bad == 0;
+      rk = cb_get(ref_kinds, i);
+      zk = cb_get(zed_kinds, i);
+      rlo = cb_get(ref_lo, i);
+      zlo = cb_get(zed_lo, i);
+      rhi = cb_get(ref_hi, i);
+      zhi = cb_get(zed_hi, i);
+      rt = cb_get(ref_trap, i);
+      zt = cb_get(zed_trap, i);
+      if rk != zk || rt != zt {
+        bad' = -52;
+        div_at' = i;
+      } else if rlo != zlo || rhi != zhi {
+        bad' = if rk == 2 { -53 } else { -52 };
+        div_at' = i;
+      } else {
+        matched' = matched + 1;
+        bad' = 0;
+        div_at' = -1;
+      }
+    };
+    if cmp.bad != 0 {
+      CbBackendSignoff(status: cmp.bad, traces_matched: cmp.matched, diverge_idx: cmp.div_at, elf_bytes: elf_bytes, perf_ratio_pct: 0)
+    } else if elf_bytes <= 0 || elf_bytes >= 1000000 || compiler_syms != 0 || host_rpaths != 0 || live_objs != 0 {
+      CbBackendSignoff(status: -54, traces_matched: cmp.matched, diverge_idx: -1, elf_bytes: elf_bytes, perf_ratio_pct: 0)
+    } else if ref_work <= 0 || zed_work <= 0 {
+      CbBackendSignoff(status: -55, traces_matched: cmp.matched, diverge_idx: -1, elf_bytes: elf_bytes, perf_ratio_pct: 0)
     } else {
-        local cmp = loop i {
-            initial matched = 0;
-            initial bad = 0;
-            initial div_at = -1;
-            while i < n && bad == 0;
-            local rk = cb_get(ref_kinds, i);
-            local zk = cb_get(zed_kinds, i);
-            local rlo = cb_get(ref_lo, i);
-            local zlo = cb_get(zed_lo, i);
-            local rhi = cb_get(ref_hi, i);
-            local zhi = cb_get(zed_hi, i);
-            local rt = cb_get(ref_trap, i);
-            local zt = cb_get(zed_trap, i);
-            if rk != zk || rt != zt {
-                matched' = matched;
-                bad' = -52;
-                div_at' = i;
-            } else if rlo != zlo || rhi != zhi {
-                matched' = matched;
-                bad' = if rk == 2 { -53 } else { -52 };
-                div_at' = i;
-            } else {
-                matched' = matched + 1;
-                bad' = 0;
-                div_at' = -1;
-            }
-        };
-        if cmp.bad != 0 {
-            CbBackendSignoff(status: cmp.bad, traces_matched: cmp.matched, diverge_idx: cmp.div_at, elf_bytes: elf_bytes, perf_ratio_pct: 0)
-        } else if elf_bytes <= 0 || elf_bytes >= 1000000 || compiler_syms != 0 || host_rpaths != 0 || live_objs != 0 {
-            CbBackendSignoff(status: -54, traces_matched: cmp.matched, diverge_idx: -1, elf_bytes: elf_bytes, perf_ratio_pct: 0)
-        } else if ref_work <= 0 || zed_work <= 0 {
-            CbBackendSignoff(status: -55, traces_matched: cmp.matched, diverge_idx: -1, elf_bytes: elf_bytes, perf_ratio_pct: 0)
-        } else {
-            local pct = (zed_work * 100) div ref_work;
-            if pct > max_ratio_pct {
-                CbBackendSignoff(status: -56, traces_matched: cmp.matched, diverge_idx: -1, elf_bytes: elf_bytes, perf_ratio_pct: pct)
-            } else {
-                CbBackendSignoff(status: 0, traces_matched: cmp.matched, diverge_idx: -1, elf_bytes: elf_bytes, perf_ratio_pct: pct)
-            }
-        }
+      pct = (zed_work * 100) div ref_work;
+      if pct > max_ratio_pct {
+        CbBackendSignoff(status: -56, traces_matched: cmp.matched, diverge_idx: -1, elf_bytes: elf_bytes, perf_ratio_pct: pct)
+      } else {
+        CbBackendSignoff(status: 0, traces_matched: cmp.matched, diverge_idx: -1, elf_bytes: elf_bytes, perf_ratio_pct: pct)
+      }
     }
+  }
 }
 
+/// Maps negative corpus, push-down, and backend status codes to typed failure atoms.
 cb_status_to_atom(
-    status: int,
+  status: int,
 ) -> int | #corpusIncomplete | #corpusDuplicateId | #corpusProgramFailed | #pushdownAuditFailed | #backendParityMismatch | #backendFloatBitMismatch | #elfBudgetExceeded | #perfBudgetExceeded =
-    if status >= 0 { status }
-    else if status == -31 || status == -34 { #corpusIncomplete }
-    else if status == -32 { #corpusDuplicateId }
-    else if status == -33 { #corpusProgramFailed }
-    else if status >= -44 && status <= -41 { #pushdownAuditFailed }
-    else if status == -53 { #backendFloatBitMismatch }
-    else if status == -54 { #elfBudgetExceeded }
-    else if status == -55 || status == -56 { #perfBudgetExceeded }
-    else { #backendParityMismatch };
+  if status >= 0 { status }
+  else if status == -31 || status == -34 { #corpusIncomplete }
+  else if status == -32 { #corpusDuplicateId }
+  else if status == -33 { #corpusProgramFailed }
+  else if status >= -44 && status <= -41 { #pushdownAuditFailed }
+  else if status == -53 { #backendFloatBitMismatch }
+  else if status == -54 { #elfBudgetExceeded }
+  else if status == -55 || status == -56 { #perfBudgetExceeded }
+  else { #backendParityMismatch };
 
+/// Executes corpus, push-down, and backend sign-off self-checks, returning `318` on success.
 cb_self_check() -> int {
-    local ids = for i in 0..<31 { i + 1 };
-    // Multi-unit packages: #7, #10, #13, #21 (2 units each) and #30, #31 (3 units each).
-    local is_pkg = for i in 0..<31 {
-        local id = i + 1;
-        if id == 7 || id == 10 || id == 13 || id == 21 || id == 30 || id == 31 { 1 } else { 0 }
-    };
-    local ucnts = for i in 0..<31 {
-        local id = i + 1;
-        if id == 30 || id == 31 { 3 } else if id == 7 || id == 10 || id == 13 || id == 21 { 2 } else { 1 }
-    };
-    local pflags = for _ in 0..<31 { 1 };
-    local ca = cb_audit_corpus_31(ids, is_pkg, ucnts, pflags);
-    local bad_ca = cb_audit_corpus_31(ids, is_pkg, ucnts, cb_set(pflags, 19, 0));
-    local pd = cb_audit_pushdown(14, 8, 0, 1);
-    local bad_pd = cb_audit_pushdown(14, 8, 1, 1);
-    // Bit-exact trace check: int 42 + float -0.0 (hi = 0x80000000).
-    local be_ok = cb_verify_backend_signoff(
-        [1, 2], [42, 0], [0, 2147483648], [0, 0],
-        [1, 2], [42, 0], [0, 2147483648], [0, 0],
-        540000, 0, 0, 0, 950, 1000, 125,
-    );
-    // Rejects `-0.0` vs `+0.0` sign bit mismatch (`-53`).
-    local be_fbit = cb_verify_backend_signoff(
-        [1, 2], [42, 0], [0, 2147483648], [0, 0],
-        [1, 2], [42, 0], [0, 0], [0, 0],
-        540000, 0, 0, 0, 950, 1000, 125,
-    );
-    // Rejects ELF >= 1 MB (`-54`).
-    local be_elf = cb_verify_backend_signoff(
-        [1], [42], [0], [0], [1], [42], [0], [0],
-        1048576, 0, 0, 0, 950, 1000, 125,
-    );
-    if ca.status == 0 && ca.passed_count == 31 && ca.total_units == 39 && bad_ca.status == -33
-        && pd.status == 0 && bad_pd.status == -43
-        && be_ok.status == 0 && be_ok.perf_ratio_pct == 95
-        && be_fbit.status == -53 && be_elf.status == -54
-    {
-        ca.passed_count * 10 + pd.pushdown_count
-    } else {
-        -1
-    }
+  ids = for i in 0..<31 { i + 1 };
+  // Multi-unit packages: #7, #10, #13, #21 (2 units each) and #30, #31 (3 units each).
+  is_pkg = for i in 0..<31 {
+    id = i + 1;
+    if id == 7 || id == 10 || id == 13 || id == 21 || id == 30 || id == 31 { 1 } else { 0 }
+  };
+  ucnts = for i in 0..<31 {
+    id = i + 1;
+    if id == 30 || id == 31 { 3 } else if id == 7 || id == 10 || id == 13 || id == 21 { 2 } else { 1 }
+  };
+  pflags = for _ in 0..<31 { 1 };
+  ca = cb_audit_corpus_31(ids, is_pkg, ucnts, pflags);
+  bad_ca = cb_audit_corpus_31(ids, is_pkg, ucnts, cb_set(pflags, 19, 0));
+  pd = cb_audit_pushdown(14, 8, 0, 1);
+  bad_pd = cb_audit_pushdown(14, 8, 1, 1);
+  // Bit-exact trace check: int 42 + float -0.0 (hi = 0x80000000).
+  be_ok = cb_verify_backend_signoff(
+    [1, 2], [42, 0], [0, 2147483648], [0, 0],
+    [1, 2], [42, 0], [0, 2147483648], [0, 0],
+    540000, 0, 0, 0, 950, 1000, 125,
+  );
+  // Rejects `-0.0` vs `+0.0` sign bit mismatch (`-53`).
+  be_fbit = cb_verify_backend_signoff(
+    [1, 2], [42, 0], [0, 2147483648], [0, 0],
+    [1, 2], [42, 0], [0, 0], [0, 0],
+    540000, 0, 0, 0, 950, 1000, 125,
+  );
+  // Rejects ELF >= 1 MB (`-54`).
+  be_elf = cb_verify_backend_signoff(
+    [1], [42], [0], [0], [1], [42], [0], [0],
+    1048576, 0, 0, 0, 950, 1000, 125,
+  );
+  if ca.status == 0 && ca.passed_count == 31 && ca.total_units == 39 && bad_ca.status == -33
+    && pd.status == 0 && bad_pd.status == -43
+    && be_ok.status == 0 && be_ok.perf_ratio_pct == 95
+    && be_fbit.status == -53 && be_elf.status == -54
+  {
+    ca.passed_count * 10 + pd.pushdown_count
+  } else {
+    -1
+  }
 }
 
+/// Entry point invoking [`cb_self_check`].
 main() -> int = cb_self_check();

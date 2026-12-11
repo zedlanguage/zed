@@ -1,0 +1,278 @@
+//! JSON object-row scanner and O(1) chained schema table for `dataframe` (`PortCaps = []`).
+
+import dataframe.json_num.{
+  DfJsonTok,
+  df_is_id_cont,
+  df_is_id_start,
+  df_is_ws,
+  df_parse_json5_val,
+};
+
+struct DfKeyOut { ok: bool, bytes: Vec(int) }
+
+struct DfSchema { kbuf: Vec(int), koffs: Vec(int), klens: Vec(int), next: Vec(int), heads: Map(int, int) }
+
+struct DfRowOut { status: int, schema: DfSchema, fv: Vec(f64), valid: Vec(int) }
+
+
+local df_gi(v: Vec(int), i: int, d: int) -> int = v[i] else #outOfBounds -> d;
+
+local df_si(v: Vec(int), i: int, x: int) -> Vec(int) = v.set(i, x) else #outOfBounds -> v;
+
+local df_gf(v: Vec(f64), i: int, d: f64) -> f64 = v[i] else #outOfBounds -> d;
+
+local df_sf(v: Vec(f64), i: int, x: f64) -> Vec(f64) = v.set(i, x) else #outOfBounds -> v;
+
+df_skip_ws(bs: Vec(int), start: int, end: int) -> int = loop k {
+  initial .p = start;
+  while k <= end - start && p < end && df_is_ws(df_gi(bs, p, 0));
+  p' = p + 1;
+}.p;
+
+df_find_unquoted(bs: Vec(int), start: int, end: int, ch: int) -> int = loop k {
+  initial .p = start;
+  initial q = 0;
+  initial esc = false;
+  initial stop = false;
+  while k <= end - start && p < end && !stop;
+  b = df_gi(bs, p, 0);
+  if q != 0 {
+    if esc {
+      esc' = false;
+      stop' = false;
+      p' = p + 1;
+    } else if b == 92 {
+      esc' = true;
+      stop' = false;
+      p' = p + 1;
+    } else if b == q {
+      esc' = false;
+      q' = 0;
+      stop' = false;
+      p' = p + 1;
+    } else {
+      esc' = false;
+      stop' = false;
+      p' = p + 1;
+    };
+  } else if b == ch {
+    esc' = false;
+    q' = 0;
+    stop' = true;
+  } else if b == 34 || b == 39 {
+    esc' = false;
+    q' = b;
+    stop' = false;
+    p' = p + 1;
+  } else {
+    esc' = false;
+    q' = 0;
+    stop' = false;
+    p' = p + 1;
+  };
+}.p;
+
+// Parses and normalizes an object key (quoted or JSON5 identifier) into exact unescaped bytes.
+local df_parse_key(bs: Vec(int), lo: int, hi: int) -> DfKeyOut {
+  s = df_skip_ws(bs, lo, hi);
+  e = loop k {
+    initial .p = hi;
+    while k <= hi - s && p > s && df_is_ws(df_gi(bs, p - 1, 0));
+    p' = p - 1;
+  }.p;
+  if s >= e { DfKeyOut(ok: false, bytes: []) } else {
+    b0 = df_gi(bs, s, 0);
+    if b0 == 34 || b0 == 39 {
+      if e - s < 2 || df_gi(bs, e - 1, 0) != b0 { DfKeyOut(ok: false, bytes: []) } else {
+        chk = loop i {
+          initial p = s + 1;
+          initial .esc = false;
+          initial .ok = true;
+          initial .out: Vec(int) = [];
+          while i < e - s && p < e - 1 && ok;
+          b = df_gi(bs, p, 0);
+          if esc {
+            ch = if b == 110 { 10 } else if b == 114 { 13 } else if b == 116 { 9 } else if b == 98 {
+              8
+            } else if b == 102 { 12 } else { b };
+            esc' = false;
+            ok' = true;
+            out' = out.push(ch);
+            p' = p + 1;
+          } else if b == 92 {
+            esc' = true;
+            ok' = true;
+            p' = p + 1;
+          } else if b == b0 {
+            esc' = false;
+            ok' = false;
+            p' = p + 1;
+          } else {
+            esc' = false;
+            ok' = true;
+            out' = out.push(b);
+            p' = p + 1;
+          };
+        };
+        DfKeyOut(ok: chk.ok && !chk.esc, bytes: chk.out)
+      }
+    } else {
+      id = loop i {
+        initial p = s;
+        initial .ok = df_is_id_start(b0);
+        initial .out: Vec(int) = [];
+        while i < e - s && p < e && ok;
+        b = df_gi(bs, p, 0);
+        ok' = df_is_id_cont(b);
+        out' = out.push(b);
+        p' = p + 1;
+      };
+      DfKeyOut(ok: id.ok, bytes: id.out)
+    }
+  }
+}
+
+df_schema_new() -> DfSchema = DfSchema(kbuf: [], koffs: [], klens: [], next: [], heads: Map());
+
+local df_key_hash62(key: Vec(int)) -> int {
+  lp = loop i {
+    initial .h1 = 2166136261;
+    initial .h2 = 1469598103;
+    while i < key.len;
+    b = df_gi(key, i, 0);
+    r1 = (h1 * 1315423911 + b * 2654435761 + 17) mod 2147483647;
+    r2 = (h2 * 16777619 + b * 2246822519 + 31) mod 2147483647;
+    h1' = if r1 < 0 { r1 + 2147483647 } else { r1 };
+    h2' = if r2 < 0 { r2 + 2147483647 } else { r2 };
+  };
+  lp.h1 * 2147483648 + lp.h2
+}
+
+local df_schema_find(sc: DfSchema, key: Vec(int)) -> int {
+  hk = df_key_hash62(key);
+  head = sc.heads[hk] else #notFound -> -1;
+  loop {
+    initial cur = head;
+    initial .found = -1;
+    while cur >= 0 && found < 0;
+    o = df_gi(sc.koffs, cur, 0);
+    l = df_gi(sc.klens, cur, 0);
+    eq = if l != key.len { false } else {
+      loop i {
+        initial .ok = true;
+        while i < l && ok;
+        ok' = df_gi(sc.kbuf, o + i, -1) == df_gi(key, i, -2);
+      }.ok
+    };
+    found' = if eq { cur } else { -1 };
+    cur' = if eq { -1 } else { df_gi(sc.next, cur, -1) };
+  }.found
+}
+
+local df_schema_insert(sc: DfSchema, key: Vec(int)) -> DfSchema {
+  id = sc.koffs.len;
+  off = sc.kbuf.len;
+  hk = df_key_hash62(key);
+  nb = loop i {
+    initial .a = sc.kbuf;
+    while i < key.len;
+    a' = a.push(df_gi(key, i, 0));
+  }.a;
+  head = sc.heads[hk] else #notFound -> -1;
+  DfSchema(
+    kbuf: nb,
+    koffs: sc.koffs.push(off),
+    klens: sc.klens.push(key.len),
+    next: sc.next.push(head),
+    heads: sc.heads.set(hk, id),
+  )
+}
+
+// Parses `{ k: v, ... }` binding keys by name (row 0 fixes schema; later rows reorder/fail-closed).
+df_parse_obj_row(
+  bs: Vec(int),
+  lo: int,
+  hi: int,
+  exp_cols: int,
+  is_first: bool,
+  sc0: DfSchema,
+  fv0: Vec(f64),
+  val0: Vec(int),
+) -> DfRowOut {
+  init_rf = loop i {
+    initial .o: Vec(f64) = [];
+    while i < exp_cols;
+    o' = o.push(0.0);
+  }.o;
+  init_rv = loop i {
+    initial .o: Vec(int) = [];
+    while i < exp_cols;
+    o' = o.push(0);
+  }.o;
+  init_sn = loop i {
+    initial .o: Vec(int) = [];
+    while i < exp_cols;
+    o' = o.push(0);
+  }.o;
+  row = loop c {
+    initial fp = lo;
+    initial .cols = 0;
+    initial .st = 0;
+    initial .sc = sc0;
+    initial .rf = init_rf;
+    initial .rv = init_rv;
+    initial sn = init_sn;
+    initial done = false;
+    while c <= exp_cols + 1 && !done && st == 0;
+    ws = df_skip_ws(bs, fp, hi);
+    if ws >= hi {
+      done' = true;
+      fp' = hi;
+    } else {
+      col_p = df_find_unquoted(bs, ws, hi, 58);
+      com_p = df_find_unquoted(bs, col_p + 1, hi, 44);
+      key = if col_p < hi { df_parse_key(bs, ws, col_p) } else { DfKeyOut(ok: false, bytes: []) };
+      pt = if key.ok { df_parse_json5_val(bs, col_p + 1, com_p) } else {
+        DfJsonTok(ok: 0, is_null: 0, val: 0.0)
+      };
+      if !key.ok || pt.ok == 0 {
+        st' = -1;
+        done' = true;
+        fp' = hi;
+      } else {
+        idx0 = df_schema_find(sc, key.bytes);
+        bad_schema = if is_first { idx0 >= 0 || cols >= exp_cols } else {
+          idx0 < 0 || df_gi(sn, idx0, 1) != 0
+        };
+        if bad_schema {
+          st' = -2;
+          done' = true;
+          fp' = hi;
+        } else {
+          ci = if is_first { cols } else { idx0 };
+          sc' = if is_first { df_schema_insert(sc, key.bytes) } else { sc };
+          rf' = df_sf(rf, ci, pt.val);
+          rv' = df_si(rv, ci, if pt.is_null != 0 { 0 } else { 1 });
+          sn' = df_si(sn, ci, 1);
+          cols' = cols + 1;
+          st' = 0;
+          done' = com_p >= hi;
+          fp' = if com_p < hi { com_p + 1 } else { hi };
+        }
+      }
+    };
+  };
+  if row.st != 0 { DfRowOut(status: row.st, schema: row.sc, fv: fv0, valid: val0) } else if row.cols
+    != exp_cols { DfRowOut(status: -2, schema: row.sc, fv: fv0, valid: val0) } else {
+    app = loop i {
+      initial .ofv = fv0;
+      initial .ov = val0;
+      while i < exp_cols;
+      ofv' = ofv.push(df_gf(row.rf, i, 0.0));
+      ov' = ov.push(df_gi(row.rv, i, 0));
+    };
+    DfRowOut(status: 0, schema: row.sc, fv: app.ofv, valid: app.ov)
+  }
+}
+
+/// Parses a JSON5 array of flat objects into row-major `(fv, valid)`; `status`: `0=ok, -1=syntax, -2=schema`.

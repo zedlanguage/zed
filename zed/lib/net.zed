@@ -1,484 +1,492 @@
-// Fail-closed RFC 9112 HTTP/1.1 parser & serializer (`zed/lib/net.zed`, `PortCaps = []`):
-// pure anti-smuggling / anti-CRLF wire codec with zero host socket dependencies.
+//! Fail-closed RFC 9112 HTTP/1.1 parser & serializer (`zed/lib/net.zed`, `PortCaps = []`): pure
+//! anti-smuggling and anti-CRLF wire codec with zero host socket dependencies.
 
 // --- 1. Strict HTTP/1.1 Byte Classification & Early-Stopping Scanners ---
 
-http_is_tchar(b: int) -> bool =
-    (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
-        || b == 33 || b == 35 || b == 36 || b == 37 || b == 38 || b == 39
-        || b == 42 || b == 43 || b == 45 || b == 46 || b == 94 || b == 95
-        || b == 96 || b == 124 || b == 126;
+/// Returns `true` iff [b] is a valid RFC 9110 HTTP token byte (`tchar`).
+http_is_tchar(
+  b: int,
+) -> bool = b is int[33, 35..=39, 42..=43, 45..=46, 48..=57, 65..=90, 94..=96, 97..=122, 124, 126];
 
-http_lower_ascii(b: int) -> int =
-    if b >= 65 && b <= 90 { b + 32 } else { b };
+/// Lowercases an ASCII uppercase byte [b].
+http_lower_ascii(b: int) -> int = if b is int[65..=90] then b + 32 else b;
 
-http_eq_exact(buf: [int], start: int, end: int, target: [int]) -> bool {
-    local span = end - start;
-    if span != target.len() {
-        false
-    } else {
-        local lp = loop i {
-            initial ok = true;
-            while i < span && ok;
-            local a = buf[start + i] else #outOfBounds -> -1;
-            local b = target[i] else #outOfBounds -> -2;
-            ok' = a == b;
-        };
-        lp.ok
-    }
+/// Compares `[start, end)` in [buf] against [target], case-insensitively when [ci] is `true`.
+local http_eq_bytes(buf: [int], start: int, end: int, target: [int], ci: bool) -> bool {
+  span = end - start;
+  if span != target.len() { false } else {
+    loop i {
+      initial .ok = true;
+      while i < span && ok;
+      raw_a = buf[start + i] else #outOfBounds -> -1;
+      a = if ci then http_lower_ascii(raw_a) else raw_a;
+      ok' = a == (target[i] else #outOfBounds -> -2);
+    }.ok
+  }
 }
 
-http_eq_ci(buf: [int], start: int, end: int, target: [int]) -> bool {
-    local span = end - start;
-    if span != target.len() {
-        false
-    } else {
-        local lp = loop i {
-            initial ok = true;
-            while i < span && ok;
-            local a = http_lower_ascii(buf[start + i] else #outOfBounds -> -1);
-            local b = target[i] else #outOfBounds -> -2;
-            ok' = a == b;
-        };
-        lp.ok
-    }
-}
+/// Exact byte-slice equality between [buf]`[start..end]` and [target].
+http_eq_exact(buf: [int], start: int, end: int, target: [int]) -> bool = http_eq_bytes(
+  buf,
+  start,
+  end,
+  target,
+  false,
+);
 
-http_is_valid_token(buf: [int]) -> bool {
-    if buf.len() == 0 {
-        false
-    } else {
-        local lp = loop i {
-            initial ok = true;
-            while i < buf.len() && ok;
-            ok' = http_is_tchar(buf[i] else #outOfBounds -> 0);
-        };
-        lp.ok
-    }
-}
+/// ASCII case-insensitive equality between [buf]`[start..end]` and lowercase [target].
+http_eq_ci(buf: [int], start: int, end: int, target: [int]) -> bool = http_eq_bytes(
+  buf,
+  start,
+  end,
+  target,
+  true,
+);
 
-http_has_forbidden_ctl(buf: [int], allow_tab: bool) -> bool {
-    local lp = loop i {
-        initial bad = false;
-        while i < buf.len() && !bad;
-        local b = buf[i] else #outOfBounds -> 0;
-        local is_ctl = b <= 32 || b == 127;
-        local ctl_bad = if allow_tab && b == 9 { false } else { is_ctl };
-        bad' = ctl_bad || b > 255;
-    };
-    lp.bad
-}
+/// Returns `true` iff [buf] is a non-empty valid HTTP token.
+http_is_valid_token(buf: [int]) -> bool = buf.len() > 0
+  && loop i {
+    initial .ok = true;
+    while i < buf.len() && ok;
+    ok' = http_is_tchar(buf[i] else #outOfBounds -> 0);
+  }.ok;
 
-// Finds next `\r\n` starting at `pos`; returns index of `\r`, `-1` on EOF, `-2` on bare `\r` or `\n`.
+/// Returns `true` iff [buf] contains forbidden control bytes or non-octets.
+http_has_forbidden_ctl(buf: [int], allow_tab: bool) -> bool = loop i {
+  initial .bad = false;
+  while i < buf.len() && !bad;
+  b = buf[i] else #outOfBounds -> 0;
+  is_ctl = b <= 32 || b == 127;
+  bad' = (if allow_tab && b == 9 then false else is_ctl) || b > 255;
+}.bad;
+
+/// Finds next CRLF starting at [pos] in [raw]; returns index of CR, `-1` on EOF, or `-2` on bare CR/LF.
 http_find_crlf(raw: [int], pos: int) -> int {
-    local n = raw.len();
-    local lp = loop i {
-        initial found = -1;
-        while pos + i < n && found == -1;
-        local p = pos + i;
-        local b = raw[p] else #outOfBounds -> -1;
-        local nxt = if p + 1 < n { raw[p + 1] else #outOfBounds -> -1 } else { -1 };
-        found' = if b == 13 {
-            if nxt == 10 { p } else { -2 }
-        } else if b == 10 {
-            -2
-        } else {
-            -1
-        };
-    };
-    lp.found
+  n = raw.len();
+  loop i {
+    initial .found = -1;
+    while pos + i < n && found == -1;
+    p = pos + i;
+    b = raw[p] else #outOfBounds -> -1;
+    nxt = if p + 1 < n then (raw[p + 1] else #outOfBounds -> -1) else -1;
+    found' = if b == 13 then if nxt == 10 then p else -2 else if b == 10 then -2 else -1;
+  }.found
 }
 
-http_trim_left(raw: [int], start: int, end: int) -> int {
-    local lp = loop i {
-        initial cur = start;
-        while cur < end && ((raw[cur] else #outOfBounds -> 0) == 32 || (raw[cur] else #outOfBounds -> 0) == 9);
-        cur' = cur + 1;
-    };
-    lp.cur
-}
+/// Skips leading ASCII spaces and tabs in [raw]`[start..end]`.
+http_trim_left(raw: [int], start: int, end: int) -> int = loop i {
+  initial .cur = start;
+  while cur < end && (raw[cur] else #outOfBounds -> 0) is int[9, 32];
+  cur' = cur + 1;
+}.cur;
 
-http_trim_right(raw: [int], start: int, end: int) -> int {
-    local lp = loop i {
-        initial cur = end;
-        while cur > start && ((raw[cur - 1] else #outOfBounds -> 0) == 32 || (raw[cur - 1] else #outOfBounds -> 0) == 9);
-        cur' = cur - 1;
-    };
-    lp.cur
-}
+/// Skips trailing ASCII spaces and tabs in [raw]`[start..end]`.
+http_trim_right(raw: [int], start: int, end: int) -> int = loop i {
+  initial .cur = end;
+  while cur > start && (raw[cur - 1] else #outOfBounds -> 0) is int[9, 32];
+  cur' = cur - 1;
+}.cur;
 
-/// Parses trimmed ASCII decimal unsigned int (`0..=1_000_000_000`); returns `#httpInvalidHeader`.
+/// Parses trimmed ASCII decimal unsigned int (`0..=1_000_000_000`); fails with [#httpInvalidHeader].
 http_parse_uint_strict(raw: [int], start: int, end: int) -> int | #httpInvalidHeader {
-    local s = http_trim_left(raw, start, end);
-    local e = http_trim_right(raw, s, end);
-    if s >= e || e - s > 10 {
-        #httpInvalidHeader
-    } else {
-        local lp = loop i {
-            initial val = 0;
-            initial ok = true;
-            while s + i < e && ok;
-            local b = raw[s + i] else #outOfBounds -> 0;
-            local is_d = b >= 48 && b <= 57;
-            local next_v = if is_d && val <= 100000000 { val * 10 + (b - 48) } else { 1000000001 };
-            ok' = is_d && next_v <= 1000000000;
-            val' = next_v;
-        };
-        if lp.ok { lp.val } else { #httpInvalidHeader }
-    }
+  s = http_trim_left(raw, start, end);
+  e = http_trim_right(raw, s, end);
+  if s >= e || e - s > 10 { #httpInvalidHeader } else {
+    lp = loop i {
+      initial .val = 0;
+      initial .ok = true;
+      while s + i < e && ok;
+      b = raw[s + i] else #outOfBounds -> 0;
+      is_d = b is int[48..=57];
+      next_v = if is_d && val <= 100000000 then val * 10 + (b - 48) else 1000000001;
+      ok' = is_d && next_v <= 1000000000;
+      val' = next_v;
+    };
+    if lp.ok then lp.val else #httpInvalidHeader
+  }
 }
 
-http_hex_val(b: int) -> int =
-    if b >= 48 && b <= 57 { b - 48 }
-    else if b >= 65 && b <= 70 { b - 55 }
-    else if b >= 97 && b <= 102 { b - 87 }
-    else { -1 };
+/// Decodes ASCII hex byte [b] to `0..=15`, or `-1` if invalid.
+http_hex_val(b: int) -> int = if b is int[48..=57] then b - 48 else if b is int[65..=70] then b
+  - 55 else if b is int[97..=102] then b - 87 else -1;
 
-/// Parses a chunk-size hex prefix (1..=7 hex digits, capped at 16 MiB); returns `-1` on error.
+/// Parses a chunk-size hex prefix (`1..=7` hex digits, capped at 16 MiB); returns `-1` on error.
 http_parse_hex_chunk_size(raw: [int], start: int, end: int) -> int {
-    if start >= end || end - start > 7 {
-        -1
-    } else {
-        local lp = loop i {
-            initial val = 0;
-            initial ok = true;
-            while start + i < end && ok;
-            local d = http_hex_val(raw[start + i] else #outOfBounds -> -1);
-            ok' = d >= 0 && val <= 1048576;
-            val' = if d >= 0 { val * 16 + d } else { 0 };
-        };
-        if lp.ok && lp.val <= 16777216 { lp.val } else { -1 }
-    }
-}
-
-// Strict RFC 9112 §7.1 single-pass O(N) chunked body validator; returns decoded byte count or `-1`.
-http_validate_chunked_body(raw: [int], body_off: int) -> int {
-    local n = raw.len();
-    local lp = loop step {
-        initial pos = body_off;
-        initial decoded = 0;
-        initial done = false;
-        initial err = false;
-        while !done && !err && step <= n;
-        local cr = http_find_crlf(raw, pos);
-        local sz = if cr > pos { http_parse_hex_chunk_size(raw, pos, cr) } else { -1 };
-        local data_start = cr + 2;
-        local is_zero = sz == 0;
-        local zero_ok = is_zero
-            && data_start + 2 == n
-            && (raw[data_start] else #outOfBounds -> 0) == 13
-            && (raw[data_start + 1] else #outOfBounds -> 0) == 10;
-        local chunk_end = data_start + sz;
-        local chunk_ok = sz > 0
-            && chunk_end + 2 <= n
-            && (raw[chunk_end] else #outOfBounds -> 0) == 13
-            && (raw[chunk_end + 1] else #outOfBounds -> 0) == 10;
-        err' = (is_zero && !zero_ok) || (!is_zero && !chunk_ok);
-        done' = zero_ok;
-        decoded' = if chunk_ok { decoded + sz } else { decoded };
-        pos' = if chunk_ok { chunk_end + 2 } else if zero_ok { n } else { pos };
+  if start >= end || end - start > 7 { -1 } else {
+    lp = loop i {
+      initial .val = 0;
+      initial .ok = true;
+      while start + i < end && ok;
+      d = http_hex_val(raw[start + i] else #outOfBounds -> -1);
+      ok' = d >= 0 && val <= 1048576;
+      val' = if d >= 0 then val * 16 + d else 0;
     };
-    if lp.done && !lp.err { lp.decoded } else { -1 }
+    if lp.ok && lp.val <= 16777216 then lp.val else -1
+  }
 }
 
-// Strict RFC 9112 §7.1 single-pass O(N) chunked body extractor returning decoded payload bytes.
+/// Strict RFC 9112 §7.1 single-pass O(N) chunked body validator; returns decoded byte count or `-1`.
+http_validate_chunked_body(raw: [int], body_off: int) -> int = match http_chunked_body(raw, body_off) {
+  #httpSmuggling -> -1,
+  out -> out.len(),
+};
+
+/// Strict RFC 9112 §7.1 single-pass O(N) chunked body extractor returning decoded payload or
+/// [#httpSmuggling].
 http_chunked_body(raw: [int], body_off: int) -> [int] | #httpSmuggling {
-    local n = raw.len();
-    local lp = loop step {
-        initial pos = body_off;
-        initial out: [int] = [];
-        initial done = false;
-        initial err = false;
-        while !done && !err && step <= n;
-        local cr = http_find_crlf(raw, pos);
-        local sz = if cr > pos { http_parse_hex_chunk_size(raw, pos, cr) } else { -1 };
-        local ds = cr + 2;
-        local z_ok = sz == 0 && ds + 2 == n
-            && (raw[ds] else #outOfBounds -> 0) == 13 && (raw[ds + 1] else #outOfBounds -> 0) == 10;
-        local ce = ds + sz;
-        local c_ok = sz > 0 && ce + 2 <= n
-            && (raw[ce] else #outOfBounds -> 0) == 13 && (raw[ce + 1] else #outOfBounds -> 0) == 10;
-        err' = (sz == 0 && !z_ok) || (sz != 0 && !c_ok);
-        done' = z_ok;
-        out' = if c_ok {
-            local cp = loop j {
-                initial acc = out;
-                while j < sz;
-                acc' = acc.push(bitAnd(raw[ds + j] else #outOfBounds -> 0, 0xFF));
-            };
-            cp.acc
-        } else { out };
-        pos' = if c_ok { ce + 2 } else if z_ok { n } else { pos };
-    };
-    if lp.done && !lp.err { lp.out } else { #httpSmuggling }
+  n = raw.len();
+  lp = loop step {
+    initial pos = body_off;
+    initial .out: [int] = [];
+    initial .done = false;
+    initial .err = false;
+    while !done && !err && step <= n;
+    cr = http_find_crlf(raw, pos);
+    sz = if cr > pos then http_parse_hex_chunk_size(raw, pos, cr) else -1;
+    ds = cr + 2;
+    z_ok = sz == 0
+      && ds + 2 == n
+      && (raw[ds] else #outOfBounds -> 0) == 13
+      && (raw[ds + 1] else #outOfBounds -> 0) == 10;
+    ce = ds + sz;
+    c_ok = sz > 0
+      && ce + 2 <= n
+      && (raw[ce] else #outOfBounds -> 0) == 13
+      && (raw[ce + 1] else #outOfBounds -> 0) == 10;
+    err' = sz == 0 && !z_ok || sz != 0 && !c_ok;
+    done' = z_ok;
+    out' = if c_ok {
+      loop j {
+        initial .acc = out;
+        while j < sz;
+        acc' = acc.push(bitAnd(raw[ds + j] else #outOfBounds -> 0, 0xFF));
+      }.acc
+    } else { out };
+    pos' = if c_ok then ce + 2 else if z_ok then n else pos;
+  };
+  if lp.done && !lp.err then lp.out else #httpSmuggling
 }
 
 // --- 2. Fail-Closed HTTP/1.1 Request Parser & Safe Serializer ---
 
 struct HttpRequest {
-    method_len: int = 0,
-    target_len: int = 0,
-    header_count: int = 0,
-    content_length: int = 0,
-    has_content_length: bool = false,
-    body_offset: int = 0,
-    body_len: int = 0,
-    decoded_len: int = 0,
+  method_len: int = 0,
+  target_len: int = 0,
+  header_count: int = 0,
+  content_length: int = 0,
+  has_content_length: bool = false,
+  body_offset: int = 0,
+  body_len: int = 0,
+  decoded_len: int = 0,
 }
 
 struct HttpHeaderInfo {
-    obs_fold: bool = false, name_ok: bool = false, val_ctl_bad: bool = false,
-    is_cl: bool = false, is_te: bool = false, te_chunked: bool = false,
-    is_host: bool = false, host_ok: bool = false, cl_val: int = 0,
+  obs_fold: bool = false,
+  name_ok: bool = false,
+  val_ctl_bad: bool = false,
+  is_cl: bool = false,
+  is_te: bool = false,
+  te_chunked: bool = false,
+  is_host: bool = false,
+  host_ok: bool = false,
+  cl_val: int = 0,
 }
 
 struct HttpHdrScan {
-    done: bool = false, err_code: int = 0, h_count: int = 0, host_count: int = 0,
-    has_cl: bool = false, has_te: bool = false, cl_len: int = 0, body_off: int = 0,
+  done: bool = false,
+  err_code: int = 0,
+  h_count: int = 0,
+  host_count: int = 0,
+  has_cl: bool = false,
+  has_te: bool = false,
+  cl_len: int = 0,
+  body_off: int = 0,
 }
 
-http_empty_hl() -> HttpHeaderInfo = { obs_fold: false, name_ok: false, val_ctl_bad: false, is_cl: false, is_te: false, te_chunked: false, is_host: false, host_ok: false, cl_val: 0 };
+/// Constructs an empty [HttpHeaderInfo].
+http_empty_hl() -> HttpHeaderInfo = HttpHeaderInfo();
 
-http_empty_req() -> HttpRequest = { method_len: 0, target_len: 0, header_count: 0, content_length: 0, has_content_length: false, body_offset: 0, body_len: 0, decoded_len: 0 };
+/// Constructs an empty [HttpRequest].
+http_empty_req() -> HttpRequest = HttpRequest();
 
-struct HttpReqLine {
-    ok: bool = false,
-    crlf_bad: bool = false,
-    method_len: int = 0,
-    target_len: int = 0,
-}
+struct HttpReqLine { ok: bool = false, crlf_bad: bool = false, method_len: int = 0, target_len: int = 0 }
 
 http_validate_request_line(raw: [int], line_end: int) -> HttpReqLine {
-    local lp = loop i {
-        initial sp1 = -1;
-        initial sp2 = -1;
-        initial extra_sp = false;
-        initial bad_ctl = false;
-        while i < line_end;
-        local b = raw[i] else #outOfBounds -> 0;
-        local is_sp = b == 32;
-        bad_ctl' = bad_ctl || b < 32 || b == 127 || b > 255;
-        extra_sp' = extra_sp || (is_sp && sp1 != -1 && sp2 != -1);
-        sp2' = if is_sp && sp1 != -1 && sp2 == -1 { i } else { sp2 };
-        sp1' = if is_sp && sp1 == -1 { i } else { sp1 };
+  lp = loop i {
+    initial .sp1 = -1;
+    initial .sp2 = -1;
+    initial .extra_sp = false;
+    initial .bad_ctl = false;
+    while i < line_end;
+    b = raw[i] else #outOfBounds -> 0;
+    is_sp = b == 32;
+    bad_ctl' = bad_ctl || b < 32 || b == 127 || b > 255;
+    extra_sp' = extra_sp || is_sp && sp1 != -1 && sp2 != -1;
+    sp2' = if is_sp && sp1 != -1 && sp2 == -1 { i } else { sp2 };
+    sp1' = if is_sp && sp1 == -1 { i } else { sp1 };
+  };
+  m_ok = if lp.sp1 <= 0 { false } else {
+    ml = loop i {
+      initial .ok = true;
+      while i < lp.sp1 && ok;
+      ok' = http_is_tchar(raw[i] else #outOfBounds -> 0);
     };
-    local m_ok = if lp.sp1 <= 0 {
-        false
-    } else {
-        local ml = loop i {
-            initial ok = true;
-            while i < lp.sp1 && ok;
-            ok' = http_is_tchar(raw[i] else #outOfBounds -> 0);
-        };
-        ml.ok
-    };
-    // RFC 9112 §2.6 requires exact case-sensitive uppercase `HTTP/1.1`.
-    local ver_ok = lp.sp2 > lp.sp1 + 1
-        && http_eq_exact(raw, lp.sp2 + 1, line_end, [72, 84, 84, 80, 47, 49, 46, 49]);
-    {
-        ok: m_ok && !lp.extra_sp && !lp.bad_ctl && ver_ok,
-        crlf_bad: lp.bad_ctl,
-        method_len: if lp.sp1 > 0 { lp.sp1 } else { 0 },
-        target_len: if lp.sp2 > lp.sp1 + 1 { lp.sp2 - lp.sp1 - 1 } else { 0 },
-    }
+    ml.ok
+  };
+  // RFC 9112 §2.6 requires exact case-sensitive uppercase `HTTP/1.1`.
+  ver_ok = lp.sp2 > lp.sp1 + 1 && http_eq_exact(raw, lp.sp2 + 1, line_end, [72, 84, 84, 80, 47, 49, 46, 49]);
+  {
+    ok: m_ok && !lp.extra_sp && !lp.bad_ctl && ver_ok,
+    crlf_bad: lp.bad_ctl,
+    method_len: if lp.sp1 > 0 { lp.sp1 } else { 0 },
+    target_len: if lp.sp2 > lp.sp1 + 1 { lp.sp2 - lp.sp1 - 1 } else { 0 },
+  }
 }
 
 http_parse_header_line(raw: [int], start: int, end: int) -> HttpHeaderInfo {
-    local first = raw[start] else #outOfBounds -> 0;
-    local obs_fold = first == 32 || first == 9;
-    local lp_col = loop i {
-        initial col = -1;
-        while start + i < end && col == -1;
-        local b = raw[start + i] else #outOfBounds -> 0;
-        col' = if b == 58 { start + i } else { -1 };
+  first = raw[start] else #outOfBounds -> 0;
+  obs_fold = first == 32 || first == 9;
+  lp_col = loop i {
+    initial .col = -1;
+    while start + i < end && col == -1;
+    b = raw[start + i] else #outOfBounds -> 0;
+    col' = if b == 58 { start + i } else { -1 };
+  };
+  col = lp_col.col;
+  name_ok = if col <= start { false } else {
+    nl = loop i {
+      initial .ok = true;
+      while start + i < col && ok;
+      ok' = http_is_tchar(raw[start + i] else #outOfBounds -> 0);
     };
-    local col = lp_col.col;
-    local name_ok = if col <= start {
-        false
-    } else {
-        local nl = loop i {
-            initial ok = true;
-            while start + i < col && ok;
-            ok' = http_is_tchar(raw[start + i] else #outOfBounds -> 0);
-        };
-        nl.ok
+    nl.ok
+  };
+  val_ctl_bad = if col < 0 { false } else {
+    vl = loop i {
+      initial .bad = false;
+      while col + 1 + i < end && !bad;
+      b = raw[col + 1 + i] else #outOfBounds -> 0;
+      bad' = b < 32 && b != 9 || b == 127 || b > 255;
     };
-    local val_ctl_bad = if col < 0 {
-        false
-    } else {
-        local vl = loop i {
-            initial bad = false;
-            while col + 1 + i < end && !bad;
-            local b = raw[col + 1 + i] else #outOfBounds -> 0;
-            bad' = (b < 32 && b != 9) || b == 127 || b > 255;
-        };
-        vl.bad
+    vl.bad
+  };
+  vs = if col >= 0 { http_trim_left(raw, col + 1, end) } else { end };
+  ve = if col >= 0 { http_trim_right(raw, vs, end) } else { end };
+  is_cl = name_ok
+    && http_eq_ci(raw, start, col, [99, 111, 110, 116, 101, 110, 116, 45, 108, 101, 110, 103, 116, 104]);
+  is_te = name_ok
+    && http_eq_ci(
+      raw,
+      start,
+      col,
+      [116, 114, 97, 110, 115, 102, 101, 114, 45, 101, 110, 99, 111, 100, 105, 110, 103],
+    );
+  te_chunked = is_te && http_eq_ci(raw, vs, ve, [99, 104, 117, 110, 107, 101, 100]);
+  is_host = name_ok && http_eq_ci(raw, start, col, [104, 111, 115, 116]);
+  host_ok = if !is_host || vs >= ve { false } else {
+    hl = loop i {
+      initial .ok = true;
+      while vs + i < ve && ok;
+      b = raw[vs + i] else #outOfBounds -> 0;
+      ok' = b > 32 && b != 127 && b <= 255;
     };
-    local vs = if col >= 0 { http_trim_left(raw, col + 1, end) } else { end };
-    local ve = if col >= 0 { http_trim_right(raw, vs, end) } else { end };
-    local is_cl = name_ok && http_eq_ci(raw, start, col, [99, 111, 110, 116, 101, 110, 116, 45, 108, 101, 110, 103, 116, 104]);
-    local is_te = name_ok && http_eq_ci(raw, start, col, [116, 114, 97, 110, 115, 102, 101, 114, 45, 101, 110, 99, 111, 100, 105, 110, 103]);
-    local te_chunked = is_te && http_eq_ci(raw, vs, ve, [99, 104, 117, 110, 107, 101, 100]);
-    local is_host = name_ok && http_eq_ci(raw, start, col, [104, 111, 115, 116]);
-    local host_ok = if !is_host || vs >= ve {
-        false
-    } else {
-        local hl = loop i {
-            initial ok = true;
-            while vs + i < ve && ok;
-            local b = raw[vs + i] else #outOfBounds -> 0;
-            ok' = b > 32 && b != 127 && b <= 255;
-        };
-        hl.ok
-    };
-    local cl_val = if is_cl {
-        http_parse_uint_strict(raw, col + 1, end) else #httpInvalidHeader -> -1
-    } else {
-        0
-    };
-    { obs_fold: obs_fold, name_ok: name_ok, val_ctl_bad: val_ctl_bad, is_cl: is_cl, is_te: is_te, te_chunked: te_chunked, is_host: is_host, host_ok: host_ok, cl_val: cl_val }
+    hl.ok
+  };
+  cl_val = if is_cl then (http_parse_uint_strict(raw, col + 1, end) else #httpInvalidHeader -> -1) else 0;
+  { obs_fold:, name_ok:, val_ctl_bad:, is_cl:, is_te:, te_chunked:, is_host:, host_ok:, cl_val: }
 }
 
-http_make_req(ml: int, tl: int, hc: int, cl: int, has_cl: bool, bo: int, bl: int, dl: int) -> HttpRequest =
-    { method_len: ml, target_len: tl, header_count: hc, content_length: cl, has_content_length: has_cl, body_offset: bo, body_len: bl, decoded_len: dl };
+/// Constructs an [HttpRequest] summary from parsed lengths and offsets.
+http_make_req(ml: int, tl: int, hc: int, cl: int, has_cl: bool, bo: int, bl: int, dl: int) -> HttpRequest = {
+  method_len: ml,
+  target_len: tl,
+  header_count: hc,
+  content_length: cl,
+  has_content_length: has_cl,
+  body_offset: bo,
+  body_len: bl,
+  decoded_len: dl,
+};
 
-// Scans up to 256 CRLF-delimited header lines; `err_code`: 1=CRLF/CTL, 2=smuggling/obs-fold/
-// dup Host/CL/TE, 3=invalid header syntax, 4=unexpected EOF before blank terminator line.
-local http_scan_headers(raw: [int], start_pos: int) -> HttpHdrScan {
-    local lp = loop step {
-        initial pos = start_pos; initial done = false; initial err_code = 0;
-        initial h_count = 0; initial host_count = 0;
-        initial has_cl = false; initial has_te = false; initial cl_len = 0; initial body_off = 0;
-        while step < 256 && !done && err_code == 0;
-        local line_end = http_find_crlf(raw, pos);
-        local is_blank = line_end == pos;
-        local hl = if line_end > pos { http_parse_header_line(raw, pos, line_end) } else { http_empty_hl() };
-        local next_err = if line_end == -2 { 1 }
-            else if line_end == -1 { 4 }
-            else if is_blank { 0 }
-            else if hl.obs_fold { 2 }
-            else if hl.val_ctl_bad { 1 }
-            else if !hl.name_ok || (hl.is_cl && hl.cl_val < 0) || (hl.is_host && !hl.host_ok) { 3 }
-            else if (hl.is_cl && has_cl) || (hl.is_te && has_te) || (hl.is_cl && has_te)
-                || (hl.is_te && has_cl) || (hl.is_te && !hl.te_chunked) || (hl.is_host && host_count >= 1) { 2 }
-            else { 0 };
-        err_code' = next_err;
-        done' = is_blank;
-        body_off' = if is_blank { pos + 2 } else { body_off };
-        h_count' = if next_err == 0 && !is_blank { h_count + 1 } else { h_count };
-        host_count' = if next_err == 0 && !is_blank && hl.is_host { host_count + 1 } else { host_count };
-        has_cl' = has_cl || (next_err == 0 && !is_blank && hl.is_cl);
-        has_te' = has_te || (next_err == 0 && !is_blank && hl.is_te);
-        cl_len' = if next_err == 0 && !is_blank && hl.is_cl { hl.cl_val } else { cl_len };
-        pos' = if next_err == 0 && !is_blank { line_end + 2 } else { pos };
-    };
-    { done: lp.done, err_code: lp.err_code, h_count: lp.h_count, host_count: lp.host_count, has_cl: lp.has_cl, has_te: lp.has_te, cl_len: lp.cl_len, body_off: lp.body_off }
-}
+/// Scans up to 256 CRLF-delimited header lines starting at [start_pos].
+local http_scan_headers(raw: [int], start_pos: int) -> HttpHdrScan = loop step {
+  initial pos = start_pos;
+  initial .done = false;
+  initial .err_code = 0;
+  initial .h_count = 0;
+  initial .host_count = 0;
+  initial .has_cl = false;
+  initial .has_te = false;
+  initial .cl_len = 0;
+  initial .body_off = 0;
+  while step < 256 && !done && err_code == 0;
+  line_end = http_find_crlf(raw, pos);
+  is_blank = line_end == pos;
+  hl = if line_end > pos then http_parse_header_line(raw, pos, line_end) else http_empty_hl();
+  next_err = if line_end == -2 { 1 } else if line_end == -1 { 4 } else if is_blank { 0 } else if hl.obs_fold {
+    2
+  } else if hl.val_ctl_bad { 1 } else if !hl.name_ok
+    || hl.is_cl && hl.cl_val < 0
+    || hl.is_host && !hl.host_ok { 3 } else if hl.is_cl && has_cl
+    || hl.is_te && has_te
+    || hl.is_cl && has_te
+    || hl.is_te && has_cl
+    || hl.is_te && !hl.te_chunked
+    || hl.is_host && host_count >= 1 { 2 } else { 0 };
+  err_code' = next_err;
+  done' = is_blank;
+  body_off' = if is_blank then pos + 2 else body_off;
+  h_count' = if next_err == 0 && !is_blank then h_count + 1 else h_count;
+  host_count' = if next_err == 0 && !is_blank && hl.is_host then host_count + 1 else host_count;
+  has_cl' = has_cl || next_err == 0 && !is_blank && hl.is_cl;
+  has_te' = has_te || next_err == 0 && !is_blank && hl.is_te;
+  cl_len' = if next_err == 0 && !is_blank && hl.is_cl then hl.cl_val else cl_len;
+  pos' = if next_err == 0 && !is_blank then line_end + 2 else pos;
+};
 
-// Strict RFC 9112 HTTP/1.1 parser rejecting CRLF, obs-fold, missing/dup Host, dup CL/TE, CL+TE,
-// invalid chunked framing, and smuggled bodies without CL/TE.
-http_parse_request(
-    raw: [int],
-) -> HttpRequest | #httpMalformed | #httpCrlfInjection | #httpSmuggling | #httpInvalidHeader {
-    local rline_end = http_find_crlf(raw, 0);
-    if rline_end == -2 { #httpCrlfInjection }
-    else if rline_end <= 0 { #httpMalformed }
-    else {
-        local rl = http_validate_request_line(raw, rline_end);
-        if rl.crlf_bad { #httpCrlfInjection }
-        else if !rl.ok { #httpMalformed }
-        else {
-            local lp = http_scan_headers(raw, rline_end + 2);
-            if lp.err_code == 1 { #httpCrlfInjection }
-            else if lp.err_code == 2 { #httpSmuggling }
-            else if lp.err_code == 3 { #httpInvalidHeader }
-            else if lp.err_code != 0 || !lp.done || lp.host_count != 1 { #httpMalformed }
-            else {
-                local rem_body = raw.len() - lp.body_off;
-                if lp.has_te {
-                    local dec_len = http_validate_chunked_body(raw, lp.body_off);
-                    if dec_len < 0 { #httpSmuggling }
-                    else { http_make_req(rl.method_len, rl.target_len, lp.h_count, dec_len, false, lp.body_off, rem_body, dec_len) }
-                } else if lp.has_cl {
-                    if rem_body != lp.cl_len { #httpMalformed }
-                    else { http_make_req(rl.method_len, rl.target_len, lp.h_count, lp.cl_len, true, lp.body_off, rem_body, rem_body) }
-                } else if rem_body != 0 { #httpSmuggling }
-                else { http_make_req(rl.method_len, rl.target_len, lp.h_count, 0, false, lp.body_off, 0, 0) }
-            }
+/// Strict RFC 9112 HTTP/1.1 parser rejecting [#httpCrlfInjection], [#httpSmuggling], [#httpInvalidHeader],
+/// and [#httpMalformed].
+http_parse_request(raw: [int]) -> HttpRequest
+  | #httpMalformed
+  | #httpCrlfInjection
+  | #httpSmuggling
+  | #httpInvalidHeader {
+  rline_end = http_find_crlf(raw, 0);
+  if rline_end == -2 { #httpCrlfInjection } else if rline_end <= 0 { #httpMalformed } else {
+    rl = http_validate_request_line(raw, rline_end);
+    if rl.crlf_bad { #httpCrlfInjection } else if !rl.ok { #httpMalformed } else {
+      lp = http_scan_headers(raw, rline_end + 2);
+      if lp.err_code == 1 { #httpCrlfInjection } else if lp.err_code == 2 {
+        #httpSmuggling
+      } else if lp.err_code == 3 { #httpInvalidHeader } else if lp.err_code != 0
+        || !lp.done
+        || lp.host_count != 1 { #httpMalformed } else {
+        rem = raw.len() - lp.body_off;
+        if lp.has_te {
+          dl = http_validate_chunked_body(raw, lp.body_off);
+          if dl < 0 then #httpSmuggling else http_make_req(
+            rl.method_len,
+            rl.target_len,
+            lp.h_count,
+            dl,
+            false,
+            lp.body_off,
+            rem,
+            dl,
+          )
+        } else if lp.has_cl {
+          if rem != lp.cl_len then #httpMalformed else http_make_req(
+            rl.method_len,
+            rl.target_len,
+            lp.h_count,
+            lp.cl_len,
+            true,
+            lp.body_off,
+            rem,
+            rem,
+          )
+        } else if rem != 0 { #httpSmuggling } else {
+          http_make_req(rl.method_len, rl.target_len, lp.h_count, 0, false, lp.body_off, 0, 0)
         }
+      }
     }
+  }
 }
 
-http_append_bytes(dst: [int], src: [int]) -> [int] {
-    local lp = loop i {
-        initial acc = dst;
-        while i < src.len();
-        acc' = acc.push(bitAnd(src[i] else #outOfBounds -> 0, 0xFF));
-    };
-    lp.acc
-}
+/// Appends [src] bytes masked to `0..=255` onto [dst].
+http_append_bytes(dst: [int], src: [int]) -> [int] = loop i {
+  initial .acc = dst;
+  while i < src.len();
+  acc' = acc.push(bitAnd(src[i] else #outOfBounds -> 0, 0xFF));
+}.acc;
 
+/// Formats non-negative integer [n] as ASCII decimal bytes.
 http_uint_ascii(n: int) -> [int] {
-    if n <= 0 {
-        [48]
-    } else {
-        local lp = loop {
-            initial cur = n;
-            initial rev: [int] = [];
-            while cur > 0;
-            rev' = rev.push(48 + (cur mod 10));
-            cur' = cur div 10;
-        };
-        local len = lp.rev.len();
-        for i in 0..<len {
-            lp.rev[len - 1 - i] else #outOfBounds -> 48
-        }
-    }
+  if n <= 0 { [48] } else {
+    rev = loop {
+      initial cur = n;
+      initial .rev: [int] = [];
+      while cur > 0;
+      rev' = rev.push(48 + cur mod 10);
+      cur' = cur div 10;
+    }.rev;
+    for i in 0..<rev.len() { rev[rev.len() - 1 - i] else #outOfBounds -> 48 }
+  }
 }
 
-/// Serializes an HTTP/1.1 request with `Host` and `Content-Length`, rejecting control/CRLF
-/// injection (`#httpCrlfInjection`) and non-tchar methods (`#httpInvalidHeader`).
-http_serialize_request(method: [int], target: [int], host: [int], body: [int]) -> [int] | #httpCrlfInjection | #httpInvalidHeader {
-    if method.len() == 0 || target.len() == 0 || host.len() == 0
-        || http_has_forbidden_ctl(method, false) || http_has_forbidden_ctl(target, false) || http_has_forbidden_ctl(host, false)
-    {
-        #httpCrlfInjection
-    } else if !http_is_valid_token(method) {
-        #httpInvalidHeader
-    } else {
-        local out0 = http_append_bytes([], method);
-        local out1 = http_append_bytes(out0.push(32), target);
-        local out2 = http_append_bytes(out1, [32, 72, 84, 84, 80, 47, 49, 46, 49, 13, 10, 72, 111, 115, 116, 58, 32]);
-        local out3 = http_append_bytes(out2, host);
-        local out4 = http_append_bytes(out3, [13, 10, 67, 111, 110, 116, 101, 110, 116, 45, 76, 101, 110, 103, 116, 104, 58, 32]);
-        local out5 = http_append_bytes(out4, http_uint_ascii(body.len()));
-        local out6 = http_append_bytes(out5, [13, 10, 13, 10]);
-        http_append_bytes(out6, body)
-    }
+/// Serializes an HTTP/1.1 request with `Host` and `Content-Length`, rejecting control/CRLF injection
+/// ([#httpCrlfInjection]) and non-tchar methods ([#httpInvalidHeader]).
+http_serialize_request(method: [int], target: [int], host: [int], body: [int]) -> [int]
+  | #httpCrlfInjection
+  | #httpInvalidHeader {
+  if method.len() == 0
+    || target.len() == 0
+    || host.len() == 0
+    || http_has_forbidden_ctl(method, false)
+    || http_has_forbidden_ctl(target, false)
+    || http_has_forbidden_ctl(host, false) { #httpCrlfInjection } else if !http_is_valid_token(method) {
+    #httpInvalidHeader
+  } else {
+    http_append_bytes([], method)
+      .push(32)
+      .concat(http_append_bytes([], target))
+      .concat([32, 72, 84, 84, 80, 47, 49, 46, 49, 13, 10, 72, 111, 115, 116, 58, 32])
+      .concat(http_append_bytes([], host))
+      .concat([13, 10, 67, 111, 110, 116, 101, 110, 116, 45, 76, 101, 110, 103, 116, 104, 58, 32])
+      .concat(http_uint_ascii(body.len()))
+      .concat([13, 10, 13, 10])
+      .concat(http_append_bytes([], body))
+  }
 }
 
 // --- 3. Benchmark Entrypoint & Self-Check ---
 
+/// Returns an empty byte vector.
 http_empty_bytes() -> [int] = [];
+
+/// Returns the self-check sentinel vector.
 http_sentinel_bytes() -> [int] = [255];
 
-// Strictly O(N) HTTP/1.1 serialize + parse round-trip over an `n`-byte request body.
+/// Strictly O(N) HTTP/1.1 serialize + parse round-trip over an [n]-byte request body.
 net_bench_http_bytes(n: int) -> int {
-    local count = if n < 0 { 0 } else if n > 16384 { 16384 } else { n };
-    local body = for i in 0..<count { 65 + (i mod 26) };
-    local wire = http_serialize_request([80, 79, 83, 84], [47, 97, 112, 105], [122, 101, 100], body) else (#httpCrlfInjection | #httpInvalidHeader) -> http_empty_bytes();
-    local req = http_parse_request(wire) else (#httpMalformed | #httpCrlfInjection | #httpSmuggling | #httpInvalidHeader) -> http_empty_req();
-    req.body_len + req.header_count
+  count = if n < 0 then 0 else if n > 16384 then 16384 else n;
+  wire = http_serialize_request(
+    [80, 79, 83, 84],
+    [47, 97, 112, 105],
+    [122, 101, 100],
+    for i in 0..<count { 65 + i mod 26 },
+  )
+    else (#httpCrlfInjection | #httpInvalidHeader) -> http_empty_bytes();
+  req = http_parse_request(wire)
+    else (#httpMalformed | #httpCrlfInjection | #httpSmuggling | #httpInvalidHeader) -> http_empty_req();
+  req.body_len + req.header_count
 }
 
+/// Runs HTTP/1.1 request round-trip and CRLF/method rejection self-checks.
 http_self_check() -> int {
-    local wire = http_serialize_request([71, 69, 84], [47, 104, 101, 97, 108, 116, 104], [101, 120, 46, 105, 111], [111, 107]) else (#httpCrlfInjection | #httpInvalidHeader) -> http_empty_bytes();
-    local req = http_parse_request(wire) else (#httpMalformed | #httpCrlfInjection | #httpSmuggling | #httpInvalidHeader) -> http_empty_req();
-    local crlf_rej = http_serialize_request([71, 69, 84], [47, 13, 10, 88], [101, 120], []) else #httpCrlfInjection -> http_sentinel_bytes() else #httpInvalidHeader -> http_empty_bytes();
-    local bad_m = http_serialize_request([71, 69, 84, 47, 49], [47], [101, 120], []) else #httpInvalidHeader -> http_sentinel_bytes() else #httpCrlfInjection -> http_empty_bytes();
-    local ok1 = if req.method_len == 3 && req.target_len == 7 && req.header_count == 2 && req.content_length == 2 && req.body_len == 2 { 1 } else { 0 };
-    local ok2 = if crlf_rej.len() == 1 && bad_m.len() == 1 { 1 } else { 0 };
-    ok1 * 10 + ok2
+  wire = http_serialize_request(
+    [71, 69, 84],
+    [47, 104, 101, 97, 108, 116, 104],
+    [101, 120, 46, 105, 111],
+    [111, 107],
+  )
+    else (#httpCrlfInjection | #httpInvalidHeader) -> http_empty_bytes();
+  req = http_parse_request(wire)
+    else (#httpMalformed | #httpCrlfInjection | #httpSmuggling | #httpInvalidHeader) -> http_empty_req();
+  crlf_rej = http_serialize_request([71, 69, 84], [47, 13, 10, 88], [101, 120], [])
+    else #httpCrlfInjection -> http_sentinel_bytes()
+    else #httpInvalidHeader -> http_empty_bytes();
+  bad_m = http_serialize_request([71, 69, 84, 47, 49], [47], [101, 120], [])
+    else #httpInvalidHeader -> http_sentinel_bytes()
+    else #httpCrlfInjection -> http_empty_bytes();
+  ok1 = if req.method_len == 3
+    && req.target_len == 7
+    && req.header_count == 2
+    && req.content_length == 2
+    && req.body_len == 2 then 1 else 0;
+  ok2 = if crlf_rej.len() == 1 && bad_m.len() == 1 then 1 else 0;
+  ok1 * 10 + ok2
 }
 
+/// Runs the standalone module self-check via [http_self_check].
 main() -> int = http_self_check();

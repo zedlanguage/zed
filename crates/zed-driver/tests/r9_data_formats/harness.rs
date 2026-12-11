@@ -16,15 +16,16 @@ use zed_codegen::{
     LinkConfig, OptLevel, emit_module_object, link_executable,
 };
 use zed_driver::{
-    MAX_STANDALONE_AOT_BYTES, OracleConfig, format_word_surface, inspect_elf64, verify_differential,
+    MAX_STANDALONE_AOT_BYTES, OracleConfig, PackageConfig, format_word_surface, inspect_elf64,
+    link_workspace_to_source, load_workspace_from_file, verify_differential_with_mode,
 };
 use zed_intern::Interner;
 use zed_rt::{ObjTag, OwnedWord, RtContext, RtHeap, Word, WordRef};
 use zed_span::FileId;
 use zed_stage::{
-    MixConfig, MixResidualCache, StageLimits, compile_unit_interleaved, mix_staged_unit,
+    MixConfig, MixResidualCache, StageLimits, compile_unit_interleaved_with_mode, mix_staged_unit,
 };
-use zed_syntax::{format_module, parse_module};
+use zed_syntax::{SyntaxMode, format_module, parse_module_with_mode};
 
 pub type TestRes = Result<(), Box<dyn Error>>;
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -61,7 +62,21 @@ pub fn load_zed_lib(rel_path: &str) -> Result<String, Box<dyn Error>> {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../zed/lib")
         .join(rel_path);
-    Ok(fs::read_to_string(path)?)
+    let raw = fs::read_to_string(&path)?;
+    if raw.starts_with("import ") || raw.contains("\nimport ") {
+        let pkg = PackageConfig {
+            syntax_mode: SyntaxMode::DotAssign,
+            ..PackageConfig::default()
+        };
+        let ws = load_workspace_from_file(&path, &pkg)?;
+        assert!(
+            !ws.has_errors(),
+            "workspace load {rel_path}: {:?}",
+            ws.diagnostics
+        );
+        return Ok(link_workspace_to_source(&ws));
+    }
+    Ok(raw)
 }
 
 pub struct CompiledLib {
@@ -72,8 +87,14 @@ pub struct CompiledLib {
 impl CompiledLib {
     pub fn compile(src: &str) -> Result<Self, Box<dyn Error>> {
         let mut interner = Interner::new();
-        let staged =
-            compile_unit_interleaved(FileId(0), src, &mut interner, StageLimits::default())?;
+        let staged = compile_unit_interleaved_with_mode(
+            FileId(0),
+            src,
+            zed_check::intrinsics::IntrinsicCheckConfig::default(),
+            &mut interner,
+            StageLimits::default(),
+            SyntaxMode::DotAssign,
+        )?;
         assert!(
             staged.parsed.errors.is_empty(),
             "parse: {:?}",
@@ -269,11 +290,15 @@ pub fn field_i64(surface: &str, key: &str) -> Result<i64, Box<dyn Error>> {
 }
 
 pub fn verify_module_four_way_and_hygiene(tag: &str, rel_path: &str, expected: &str) -> TestRes {
+    let raw_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../zed/lib")
+        .join(rel_path);
+    let raw = fs::read_to_string(&raw_path)?;
+    assert!(raw.lines().count() <= 500, "[{tag}] {rel_path} > 500 LOC");
     let src = load_zed_lib(rel_path)?;
-    assert!(src.lines().count() <= 500, "[{tag}] {rel_path} > 500 LOC");
     let mut chk_int = Interner::new();
     let (parsed, resolved, typed) =
-        check_module_source_with_config(FileId(0), &src, &mut chk_int, CheckConfig::UNIFORM_BLOCKS);
+        check_module_source_with_config(FileId(0), &src, &mut chk_int, CheckConfig::DOT_ASSIGN);
     assert!(
         parsed.errors.is_empty(),
         "[{tag}] parse: {:?}",
@@ -292,7 +317,7 @@ pub fn verify_module_four_way_and_hygiene(tag: &str, rel_path: &str, expected: &
 
     let fmt1 = format_module(&parsed.arena, &chk_int, &parsed.top_decls);
     let mut fmt_int = Interner::new();
-    let p_fmt = parse_module(FileId(0), &fmt1, &mut fmt_int);
+    let p_fmt = parse_module_with_mode(FileId(0), &fmt1, &mut fmt_int, SyntaxMode::DotAssign);
     assert!(
         p_fmt.errors.is_empty(),
         "[{tag}] re-parse: {:?}",
@@ -303,7 +328,8 @@ pub fn verify_module_four_way_and_hygiene(tag: &str, rel_path: &str, expected: &
         format_module(&p_fmt.arena, &fmt_int, &p_fmt.top_decls)
     );
 
-    let rep = verify_differential(tag, &src, &OracleConfig::default())?;
+    let rep =
+        verify_differential_with_mode(tag, &src, &OracleConfig::default(), SyntaxMode::DotAssign)?;
     assert_eq!(
         [
             &rep.kernel_canonical,
@@ -316,7 +342,14 @@ pub fn verify_module_four_way_and_hygiene(tag: &str, rel_path: &str, expected: &
     assert!(rep.aot_size_bytes < MAX_STANDALONE_AOT_BYTES && rep.max_check_executions <= 1);
 
     let mut interner = Interner::new();
-    let staged = compile_unit_interleaved(FileId(0), &src, &mut interner, StageLimits::default())?;
+    let staged = compile_unit_interleaved_with_mode(
+        FileId(0),
+        &src,
+        zed_check::intrinsics::IntrinsicCheckConfig::default(),
+        &mut interner,
+        StageLimits::default(),
+        SyntaxMode::DotAssign,
+    )?;
     let mut cache = MixResidualCache::default();
     let mixed = mix_staged_unit(&staged, &mut interner, MixConfig::default(), &mut cache)?
         .ok_or("missing residual")?;

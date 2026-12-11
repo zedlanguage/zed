@@ -1,0 +1,391 @@
+//! Radix key-pair sorting, 6-mode relational merge/join, and schema concat helpers (`PortCaps = []`).
+
+/// Output of [gj_merge_impl] carrying matched `(left_idx, right_idx)` pairs (`-1` when unmatched).
+struct GjJoinOut { status: int, len: int, left_idx: Vec(int), right_idx: Vec(int) }
+
+/// Output of [gj_concat_schema_impl] carrying reconciled schema and source column indices.
+struct GjConcatPlan {
+  status: int,
+  axis: int,
+  out_rows: int,
+  out_cols: int,
+  col_names: Vec(int),
+  col_dtypes: Vec(int),
+  left_src: Vec(int),
+  right_src: Vec(int),
+}
+
+
+local gj_gi(v: Vec(int), i: int, d: int) -> int = v[i] else #outOfBounds -> d;
+
+local gj_err_concat(st: int, axis: int) -> GjConcatPlan = GjConcatPlan(
+  status: st,
+  axis:,
+  out_rows: 0,
+  out_cols: 0,
+  col_names: [],
+  col_dtypes: [],
+  left_src: [],
+  right_src: [],
+);
+
+
+gj_cmp_pair(a1: int, a2: int, b1: int, b2: int) -> int = if a1 < b1 { -1 } else if a1 > b1 {
+  1
+} else if a2 < b2 { -1 } else if a2 > b2 { 1 } else { 0 };
+
+local gj_radix_pass8(ids: Vec(int), keys: Vec(int), min_k: int, div_step: int) -> Vec(int) {
+  if div_step <= 0 { ids } else {
+    b = loop i {
+      initial .b0: Vec(int) = [];
+      initial .b1: Vec(int) = [];
+      initial .b2: Vec(int) = [];
+      initial .b3: Vec(int) = [];
+      initial .b4: Vec(int) = [];
+      initial .b5: Vec(int) = [];
+      initial .b6: Vec(int) = [];
+      initial .b7: Vec(int) = [];
+      while i < ids.len;
+      id = gj_gi(ids, i, 0);
+      d = (gj_gi(keys, id, min_k) - min_k) div div_step mod 8;
+      b0' = if d == 0 then b0.push(id) else b0;
+      b1' = if d == 1 then b1.push(id) else b1;
+      b2' = if d == 2 then b2.push(id) else b2;
+      b3' = if d == 3 then b3.push(id) else b3;
+      b4' = if d == 4 then b4.push(id) else b4;
+      b5' = if d == 5 then b5.push(id) else b5;
+      b6' = if d == 6 then b6.push(id) else b6;
+      b7' = if d == 7 then b7.push(id) else b7;
+    };
+    b.b0.concat(b.b1).concat(b.b2).concat(b.b3).concat(b.b4).concat(b.b5).concat(b.b6).concat(b.b7)
+  }
+}
+
+local gj_radix_5(ids: Vec(int), keys: Vec(int), min_k: int) -> Vec(int) = gj_radix_pass8(
+  gj_radix_pass8(
+    gj_radix_pass8(gj_radix_pass8(gj_radix_pass8(ids, keys, min_k, 1), keys, min_k, 8), keys, min_k, 64),
+    keys,
+    min_k,
+    512,
+  ),
+  keys,
+  min_k,
+  4096,
+);
+
+/// Base-8 LSD radix sort in O(N) for bounded key spans (`< 32768`), else O(N log N) bottom-up stable
+/// mergesort.
+gj_sort_valid_pairs(k1: Vec(int), k2: Vec(int), kvalid: Vec(int)) -> Vec(int) {
+  ids = loop i {
+    initial .out: Vec(int) = [];
+    while i < k1.len;
+    out' = if gj_gi(kvalid, i, 0) != 0 then out.push(i) else out;
+  }.out;
+  n = ids.len;
+  if n <= 1 { ids } else {
+    id0 = gj_gi(ids, 0, 0);
+    rng = loop i {
+      initial .mn1 = gj_gi(k1, id0, 0);
+      initial .mx1 = gj_gi(k1, id0, 0);
+      initial .mn2 = gj_gi(k2, id0, 0);
+      initial .mx2 = gj_gi(k2, id0, 0);
+      while i < n;
+      id = gj_gi(ids, i, 0);
+      a = gj_gi(k1, id, 0);
+      b = gj_gi(k2, id, 0);
+      mn1' = if a < mn1 then a else mn1;
+      mx1' = if a > mx1 then a else mx1;
+      mn2' = if b < mn2 then b else mn2;
+      mx2' = if b > mx2 then b else mx2;
+    };
+    bounded = rng.mn1 >= -1000000000
+      && rng.mx1 <= 1000000000
+      && rng.mx1 - rng.mn1 < 32768
+      && rng.mn2 >= -1000000000
+      && rng.mx2 <= 1000000000
+      && rng.mx2 - rng.mn2 < 32768;
+    if bounded {
+      s2 = if rng.mx2 == rng.mn2 { ids } else if rng.mx2 - rng.mn2 < 8 {
+        gj_radix_pass8(ids, k2, rng.mn2, 1)
+      } else { gj_radix_5(ids, k2, rng.mn2) };
+      if rng.mx1 == rng.mn1 then s2 else gj_radix_5(s2, k1, rng.mn1)
+    } else {
+      loop pass {
+        initial .cur = ids;
+        initial width = 1;
+        while width < n;
+        m = loop blk {
+          initial .dst: Vec(int) = [];
+          initial lo = 0;
+          while blk < n && lo < n;
+          mid = if lo + width < n then lo + width else n;
+          hi = if lo + width * 2 < n then lo + width * 2 else n;
+          run = loop step {
+            initial .out = dst;
+            initial li = lo;
+            initial ri = mid;
+            while step < hi - lo;
+            ia = gj_gi(cur, li, 0);
+            ib = gj_gi(cur, ri, 0);
+            c = if li < mid && ri < hi then gj_cmp_pair(
+              gj_gi(k1, ia, 0),
+              gj_gi(k2, ia, 0),
+              gj_gi(k1, ib, 0),
+              gj_gi(k2, ib, 0),
+            ) else 0;
+            tl = ri >= hi || li < mid && c <= 0;
+            out' = out.push(if tl then ia else ib);
+            li' = if tl then li + 1 else li;
+            ri' = if tl then ri else ri + 1;
+          };
+          dst' = run.out;
+          lo' = lo + width * 2;
+        };
+        cur' = m.dst;
+        width' = width * 2;
+      }.cur
+    }
+  }
+}
+
+
+// --- 2. Strictly O((N + M) log(N + M)) 6-Mode Relational Merge/Join (3-Region Sweep) ---
+
+local gj_emit_match(
+  ol: Vec(int),
+  or_: Vec(int),
+  lp: Vec(int),
+  rp: Vec(int),
+  li: int,
+  le: int,
+  ri: int,
+  re: int,
+  mode: int,
+) -> (Vec(int), Vec(int)) = if mode == 5 { (ol, or_) } else if mode == 4 {
+  em = loop a {
+    initial .al = ol;
+    initial .ar = or_;
+    while a < le - li;
+    al' = al.push(gj_gi(lp, li + a, 0));
+    ar' = ar.push(-1);
+  };
+  (em.al, em.ar)
+} else {
+  em = loop a {
+    initial .al = ol;
+    initial .ar = or_;
+    while a < le - li;
+    lrow = gj_gi(lp, li + a, 0);
+    inn = loop b {
+      initial .bl = al;
+      initial .br = ar;
+      while b < re - ri;
+      bl' = bl.push(lrow);
+      br' = br.push(gj_gi(rp, ri + b, 0));
+    };
+    al' = inn.bl;
+    ar' = inn.br;
+  };
+  (em.al, em.ar)
+};
+
+local gj_run_end(
+  perm: Vec(int),
+  k1: Vec(int),
+  k2: Vec(int),
+  start: int,
+  m: int,
+  a1: int,
+  a2: int,
+) -> int = loop k {
+  initial .p = start;
+  while k < m && p < m && gj_gi(k1, gj_gi(perm, p, 0), 0) == a1 && gj_gi(k2, gj_gi(perm, p, 0), 0) == a2;
+  p' = p + 1;
+}.p;
+
+/// 2-key relational merge ([mode]: `0=INNER..5=ANTI`); uses `-1` for unmatched indices (`NULL != NULL`).
+gj_merge_impl(
+  lk1: Vec(int),
+  lk2: Vec(int),
+  lvalid: Vec(int),
+  rk1: Vec(int),
+  rk2: Vec(int),
+  rvalid: Vec(int),
+  mode: int,
+) -> GjJoinOut {
+  nl = lk1.len;
+  nr = rk1.len;
+  if !(mode is int[0..=5]) || lk2.len != nl || lvalid.len != nl || rk2.len != nr || rvalid.len != nr {
+    GjJoinOut(status: -1, len: 0, left_idx: [], right_idx: [])
+  } else {
+    lp = gj_sort_valid_pairs(lk1, lk2, lvalid);
+    rp = gj_sort_valid_pairs(rk1, rk2, rvalid);
+    ml = lp.len;
+    mr = rp.len;
+    emit_l = mode is int[1, 3, 5];
+    emit_r = mode is int[2..=3];
+    sw = loop step {
+      initial li = 0;
+      initial ri = 0;
+      initial .ol: Vec(int) = [];
+      initial .or_: Vec(int) = [];
+      while step <= ml + mr && (li < ml || ri < mr);
+      if ri >= mr {
+        ol' = if emit_l then ol.push(gj_gi(lp, li, 0)) else ol;
+        or_' = if emit_l then or_.push(-1) else or_;
+        li' = li + 1;
+      } else if li >= ml {
+        ol' = if emit_r then ol.push(-1) else ol;
+        or_' = if emit_r then or_.push(gj_gi(rp, ri, 0)) else or_;
+        ri' = ri + 1;
+      } else {
+        lr0 = gj_gi(lp, li, 0);
+        rr0 = gj_gi(rp, ri, 0);
+        la1 = gj_gi(lk1, lr0, 0);
+        la2 = gj_gi(lk2, lr0, 0);
+        ra1 = gj_gi(rk1, rr0, 0);
+        ra2 = gj_gi(rk2, rr0, 0);
+        c = gj_cmp_pair(la1, la2, ra1, ra2);
+        if c < 0 {
+          ol' = if emit_l then ol.push(lr0) else ol;
+          or_' = if emit_l then or_.push(-1) else or_;
+          li' = li + 1;
+        } else if c > 0 {
+          ol' = if emit_r then ol.push(-1) else ol;
+          or_' = if emit_r then or_.push(rr0) else or_;
+          ri' = ri + 1;
+        } else {
+          le = gj_run_end(lp, lk1, lk2, li, ml, la1, la2);
+          re = gj_run_end(rp, rk1, rk2, ri, mr, ra1, ra2);
+          em = gj_emit_match(ol, or_, lp, rp, li, le, ri, re, mode);
+          ol' = em[0];
+          or_' = em[1];
+          li' = le;
+          ri' = re;
+        }
+      };
+    };
+    wl = loop i {
+      initial .al = sw.ol;
+      initial .ar = sw.or_;
+      while emit_l && i < nl;
+      al' = if gj_gi(lvalid, i, 0) == 0 then al.push(i) else al;
+      ar' = if gj_gi(lvalid, i, 0) == 0 then ar.push(-1) else ar;
+    };
+    wr = loop i {
+      initial .al = wl.al;
+      initial .ar = wl.ar;
+      while emit_r && i < nr;
+      al' = if gj_gi(rvalid, i, 0) == 0 then al.push(-1) else al;
+      ar' = if gj_gi(rvalid, i, 0) == 0 then ar.push(i) else ar;
+    };
+    GjJoinOut(status: 0, len: wr.al.len, left_idx: wr.al, right_idx: wr.ar)
+  }
+}
+
+// --- 3. Schema-Reconciled Vertical (`axis=0`) & Horizontal (`axis=1`) `concat` (O(C log C)) ---
+
+local gj_index_cols(names: Vec(int)) -> (Map(int, int), bool) {
+  lp = loop i {
+    initial .m: Map(int, int) = Map();
+    initial .dup = false;
+    while i < names.len && !dup;
+    nm = gj_gi(names, i, -1);
+    seen = m.contains(nm);
+    dup' = seen;
+    m' = if seen then m else m.set(nm, i);
+  };
+  (lp.m, lp.dup)
+}
+
+/// Plans vertical (`axis=0`, inner/outer) or horizontal (`axis=1`) concat in O(C log C).
+gj_concat_schema_impl(
+  l_names: Vec(int),
+  l_dtypes: Vec(int),
+  l_rows: int,
+  r_names: Vec(int),
+  r_dtypes: Vec(int),
+  r_rows: int,
+  axis: int,
+  outer_mode: bool,
+) -> GjConcatPlan {
+  l_idx = gj_index_cols(l_names);
+  r_idx = gj_index_cols(r_names);
+  if l_names.len != l_dtypes.len
+    || r_names.len != r_dtypes.len
+    || l_rows < 0
+    || r_rows < 0
+    || !(axis is int[0..=1]) { gj_err_concat(-1, axis) } else if l_idx[1] || r_idx[1] {
+    gj_err_concat(-2, axis)
+  } else if axis == 1 {
+    if l_rows != r_rows { gj_err_concat(-1, 1) } else {
+      chk = loop i {
+        initial .ok = 1;
+        initial .ns = l_names;
+        initial .dts = l_dtypes;
+        initial .ls = for k in 0..<l_names.len { k };
+        initial .rs = for _k in 0..<l_names.len { -1 };
+        while i < r_names.len && ok != 0;
+        rn = gj_gi(r_names, i, -1);
+        ok' = if l_idx[0].contains(rn) then 0 else 1;
+        ns' = ns.push(rn);
+        dts' = dts.push(gj_gi(r_dtypes, i, 0));
+        ls' = ls.push(-1);
+        rs' = rs.push(i);
+      };
+      if chk.ok == 0 then gj_err_concat(-2, 1) else GjConcatPlan(
+        status: 0,
+        axis: 1,
+        out_rows: l_rows,
+        out_cols: chk.ns.len,
+        col_names: chk.ns,
+        col_dtypes: chk.dts,
+        left_src: chk.ls,
+        right_src: chk.rs,
+      )
+    }
+  } else {
+    p1 = loop i {
+      initial .ok = 1;
+      initial .ns: Vec(int) = [];
+      initial .dts: Vec(int) = [];
+      initial .ls: Vec(int) = [];
+      initial .rs: Vec(int) = [];
+      while i < l_names.len && ok != 0;
+      ln = gj_gi(l_names, i, -1);
+      ldt = gj_gi(l_dtypes, i, 0);
+      rp = r_idx[0][ln] else #notFound -> -1;
+      keep = outer_mode || rp >= 0;
+      ok' = if rp >= 0 && gj_gi(r_dtypes, rp, -1) != ldt then 0 else 1;
+      ns' = if keep then ns.push(ln) else ns;
+      dts' = if keep then dts.push(ldt) else dts;
+      ls' = if keep then ls.push(i) else ls;
+      rs' = if keep then rs.push(rp) else rs;
+    };
+    p2 = loop i {
+      initial .ns = p1.ns;
+      initial .dts = p1.dts;
+      initial .ls = p1.ls;
+      initial .rs = p1.rs;
+      while outer_mode && p1.ok != 0 && i < r_names.len;
+      rn = gj_gi(r_names, i, -1);
+      seen = l_idx[0].contains(rn);
+      ns' = if seen then ns else ns.push(rn);
+      dts' = if seen then dts else dts.push(gj_gi(r_dtypes, i, 0));
+      ls' = if seen then ls else ls.push(-1);
+      rs' = if seen then rs else rs.push(i);
+    };
+    if p1.ok == 0 then gj_err_concat(-3, 0) else GjConcatPlan(
+      status: 0,
+      axis: 0,
+      out_rows: l_rows + r_rows,
+      out_cols: p2.ns.len,
+      col_names: p2.ns,
+      col_dtypes: p2.dts,
+      left_src: p2.ls,
+      right_src: p2.rs,
+    )
+  }
+}
+
+/// PMU scaling driver: O(N log N) filter + groupby.agg + inner & left merge over [n] rows.

@@ -14,7 +14,10 @@ use zed_benchkit::{
     ScalingReport, WorkExpectation, check_scaling,
 };
 use zed_codegen::{AtomTable, JitConfig, JitModule, OptLevel};
-use zed_driver::{CompileConfig, CompiledUnit, DiagFormat, compile_source};
+use zed_driver::{
+    CompileConfig, CompiledUnit, DiagFormat, PackageConfig, SyntaxMode, compile_source_with_mode,
+    link_workspace_to_source, load_workspace_from_file,
+};
 use zed_hash::{Domain, Hasher};
 use zed_resolve::{PinFile, PinKind};
 use zed_rt::{OwnedWord, RtContext};
@@ -66,7 +69,19 @@ fn find_func_id(unit: &CompiledUnit, name: &str) -> Result<FuncId, Box<dyn Error
 }
 
 fn read_stripped(root: &Path, rel: &str) -> Result<String, Box<dyn Error>> {
-    let s = fs::read_to_string(root.join(rel))?;
+    let path = root.join(rel);
+    let raw = fs::read_to_string(&path)?;
+    let s = if raw.starts_with("import ") || raw.contains("\nimport ") {
+        let pkg = PackageConfig {
+            syntax_mode: SyntaxMode::DotAssign,
+            ..PackageConfig::default()
+        };
+        let ws = load_workspace_from_file(&path, &pkg)?;
+        assert!(!ws.has_errors(), "{rel}: {:?}", ws.diagnostics);
+        link_workspace_to_source(&ws)
+    } else {
+        raw
+    };
     Ok(s.lines()
         .filter(|l| !l.trim_start().starts_with("main()"))
         .collect::<Vec<_>>()
@@ -74,7 +89,8 @@ fn read_stripped(root: &Path, rel: &str) -> Result<String, Box<dyn Error>> {
 }
 
 fn compile_jit(name: &str, src: &str) -> Result<(CompiledUnit, JitModule), Box<dyn Error>> {
-    let mut unit = compile_source(name, src, CompileConfig::default())?;
+    let mut unit =
+        compile_source_with_mode(name, src, CompileConfig::default(), SyntaxMode::DotAssign)?;
     assert!(
         !unit.has_errors(),
         "{name}:\n{}",
