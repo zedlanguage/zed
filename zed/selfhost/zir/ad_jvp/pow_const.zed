@@ -231,6 +231,6 @@ dec_const_exponent(cval: ConstVal, carrier: ScalarCarrier) -> OptDecExp = match 
   #f32(f) -> if carrier == #f32 then #some(
     (#f32(canon_f32_from_val(canon_f32_to_f64(f) - 1.0)), #f32),
   ) else #none,
-  #rat(r) -> #some((#rat(rat_sub(r, rat_one())), #rat)),
+  #rat(r) -> if carrier == #rat then #some((#rat(rat_sub(r, rat_one())), #rat)) else #none,
   _ -> #none,
 };

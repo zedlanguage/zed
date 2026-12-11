@@ -136,7 +136,12 @@ local link_child_reg(g: KinkGraph, parent: int, child: int) -> KinkGraph = g wit
 ///
 /// ## Returns
 /// Populated [KinkAnalysis] bitmaps.
-analyze_kink_propagation(src: ZirModule, target_funcs: [int], config: JvpConfig) -> KinkAnalysis {
+analyze_kink_propagation(
+  src: ZirModule,
+  root: OptInt,
+  target_funcs: [int],
+  config: JvpConfig,
+) -> KinkAnalysis {
   n_reg = src.regions.len;
   n_fn = src.funcs.len;
   match jvp_config_not_diff_atom(config) {
@@ -147,7 +152,7 @@ analyze_kink_propagation(src: ZirModule, target_funcs: [int], config: JvpConfig)
       slice_has_kinks: false,
     ),
     #some(_) -> {
-      reachable = collect_reachable_regions(src, target_funcs, config);
+      reachable = collect_reachable_regions(src, root, target_funcs, config);
       g0 = KinkGraph(
         reg_kink: fill_bools(n_reg, false),
         fn_kink: fill_bools(n_fn, false),

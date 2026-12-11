@@ -265,7 +265,62 @@ type PrimOp = #add
   | #strSplit
   | #strLower
   | #strUpper
-  | #strTrim;
+  | #strTrim
+  | #codecApply
+  | #parFold
+  | #dbspApply
+  | #collPatch
+  | #keypathShow
+  | #keypathOrigin
+  | #keypathOriginShow
+  | #keypathShard
+  | #keypathEntries
+  | #rtCompile
+  | #grammarParse
+  | #grammarSerialize
+  | #grammarParseRecover
+  | #storeOp;
+
+/// Returns the arity rule for non-unary (ternary, quaternary, variadic, or binary) primitives.
+local prim_op_arity_multi(op: PrimOp) -> PrimArity = match op {
+  #arraySlice -> #exact(3),
+  #arraySet -> #exact(3),
+  #mapSet -> #exact(3),
+  #bytesSlice -> #exact(3),
+  #strSlice -> #exact(3),
+  #rangeSlice -> #exact(3),
+  #seqSlice -> #exact(3),
+  #seqRangeSummary -> #exact(3),
+  #joinDiff -> #exact(3),
+  #codecApply -> #exact(3),
+  #keypathShard -> #exact(3),
+  #grammarParse -> #exact(3),
+  #grammarSerialize -> #exact(3),
+  #writeHoleSlot -> #exact(3),
+  #dbspApply -> #exact(4),
+  #grammarParseRecover -> #exact(4),
+  #tupleMake -> #atLeast(0),
+  #arrayMake -> #atLeast(0),
+  #recordMake -> #atLeast(0),
+  #mapMake -> #atLeast(0),
+  #setMake -> #atLeast(0),
+  #bytesMake -> #atLeast(0),
+  #seqMake -> #atLeast(0),
+  #atomWrap(_) -> #atLeast(1),
+  #keypathShow -> #atLeast(1),
+  #reindex -> #atLeast(2),
+  #seqSort -> #atLeast(2),
+  #boxAllocZeroed -> #atLeast(2),
+  #storeOp -> #atLeast(2),
+  #seqSliceByKey -> #atLeast(3),
+  #prefixScan -> #atLeast(3),
+  #join3 -> #atLeast(3),
+  #joinNWay -> #atLeast(3),
+  #collPatch -> #atLeast(3),
+  #keypathOrigin -> #atLeast(3),
+  #rtCompile -> #atLeast(4),
+  _ -> #exact(2),
+};
 
 /// Returns the exact input [PrimArity] rule for [op], matching `PrimOp::arity`.
 ///
@@ -275,7 +330,7 @@ type PrimOp = #add
 /// ## Returns
 /// [PrimArity] rule (`#exact` or `#atLeast`).
 prim_op_arity(op: PrimOp) -> PrimArity {
-  // Match each non-binary arity class directly; remaining binary ops fall through to `#exact(2)`.
+  // Match nullary and unary ops first; delegate multi-operand and variadic ops to `prim_op_arity_multi`.
   match op {
     #targetHasIntrinsic(_) -> #exact(0),
     #neg -> #exact(1),
@@ -305,7 +360,6 @@ prim_op_arity(op: PrimOp) -> PrimArity {
     #castToStr -> #exact(1),
     #castF32ToStr -> #exact(1),
     #strCodepoints -> #exact(1),
-    #strSplit -> #exact(2),
     #strLower -> #exact(1),
     #strUpper -> #exact(1),
     #strTrim -> #exact(1),
@@ -316,32 +370,9 @@ prim_op_arity(op: PrimOp) -> PrimArity {
     #atomIs(_) -> #exact(1),
     #isAnyAtom -> #exact(1),
     #recordGet(_) -> #exact(1),
-    #arraySlice -> #exact(3),
-    #arraySet -> #exact(3),
-    #mapSet -> #exact(3),
-    #bytesSlice -> #exact(3),
-    #strSlice -> #exact(3),
-    #rangeSlice -> #exact(3),
-    #seqSlice -> #exact(3),
-    #seqRangeSummary -> #exact(3),
-    #joinDiff -> #exact(3),
-    #writeHoleSlot -> #exact(3),
-    #tupleMake -> #atLeast(0),
-    #arrayMake -> #atLeast(0),
-    #recordMake -> #atLeast(0),
-    #mapMake -> #atLeast(0),
-    #setMake -> #atLeast(0),
-    #bytesMake -> #atLeast(0),
-    #seqMake -> #atLeast(0),
-    #atomWrap(_) -> #atLeast(1),
-    #reindex -> #atLeast(2),
-    #seqSort -> #atLeast(2),
-    #boxAllocZeroed -> #atLeast(2),
-    #seqSliceByKey -> #atLeast(3),
-    #prefixScan -> #atLeast(3),
-    #join3 -> #atLeast(3),
-    #joinNWay -> #atLeast(3),
-    _ -> #exact(2),
+    #keypathOriginShow -> #exact(1),
+    #keypathEntries -> #exact(1),
+    other -> prim_op_arity_multi(other),
   }
 }
 

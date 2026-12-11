@@ -42,8 +42,9 @@ import zir.patch_lower.fn_overlay.{build_fn_patch_driver};
 import zir.patch_lower.types.{
   LowerAtoms,
   PatchLoweredIr,
-  lower_atoms_custom_sorted,
   collection_type,
+  lower_atoms_custom_sorted,
+  lower_atoms_intern_custom,
   lower_atoms_new,
   pure_fact,
   result_fact,
@@ -214,6 +215,27 @@ local seal_lowered_module(
   }
 }
 
+/// Pre-interns every custom `#emitFailureAtom(id)` present in `plan.edits`.
+local preintern_custom_atoms(plan: PatchPlan, atoms0: LowerAtoms, interner0: StringInterner) -> (
+  LowerAtoms,
+  StringInterner,
+) = loop i {
+  initial a = atoms0;
+  initial it = interner0;
+  while i < plan.edits.len;
+  (a', it') = match plan.edits[i] {
+    #outOfBounds -> (a, it),
+    edit -> match edit.update_op {
+      #some(#emitFailureAtom(id)) -> {
+        (a1, it1, _) = lower_atoms_intern_custom(a, id, it);
+        (a1, it1)
+      },
+      _ -> (a, it),
+    },
+  };
+  (a, it)
+};
+
 /// Validates [plan], verifies its α-invariant digest, appends an $O(E)$ structured RVSDG driver into
 /// [module], and verifies ZIR structural validity plus Perceus RC balance.
 ///
@@ -231,8 +253,9 @@ lower_patch_plan_to_zir(
 ) -> LowerPatchRes = match validate_patch_plan(plan) {
   #err(e) -> #err(e),
   #ok(_) -> if !patch_plan_verify_digest(plan, interner) { #err(#digestMismatch) } else {
-    int1, atoms = lower_atoms_new(interner);
-    match emit_driver_for_plan(module, plan, atoms, int1) {
+    int1, atoms1 = lower_atoms_new(interner);
+    atoms2, int2 = preintern_custom_atoms(plan, atoms1, int1);
+    match emit_driver_for_plan(module, plan, atoms2, int2) {
       #err(e) -> #err(e),
       #ok(built) -> seal_lowered_module(built[0], plan, built[1], built[2], built[3]),
     }

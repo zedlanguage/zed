@@ -194,7 +194,13 @@ elem_val_fact(plan: PatchPlan, atoms: LowerAtoms) -> EdgeFact {
   m0: [ZirType] = [plan.val_ty];
   m1: [ZirType] = if plan.domain_prune.may_emit_exists then m0.push(#atomSym(atoms.exists)) else m0;
   m2: [ZirType] = if plan.domain_prune.may_emit_missing then m1.push(#atomSym(atoms.missing)) else m1;
-  ty = if m2.len == 1 then plan.val_ty else #union(m2);
+  customs = lower_atoms_custom_sorted(atoms);
+  m3 = loop i {
+    initial .acc = m2;
+    while i < customs.len;
+    acc' = match customs[i] { #outOfBounds -> acc, c -> acc.push(#atomSym(c.sym)) };
+  }.acc;
+  ty = if m3.len == 1 then plan.val_ty else #union(m3);
   pure_fact(ty, #constant(1))
 }
 

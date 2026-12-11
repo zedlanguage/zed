@@ -7,7 +7,7 @@
 //!
 //! Mirrors: crates/zed-zir/src/ad_jvp/math.rs.
 
-import zir.ad_jvp.arith_ops.{emit_tan_add_sub};
+import zir.ad_jvp.arith_ops.{emit_tan_add_sub, require_diff_tan};
 
 import zir.ad_jvp.jvp_emit.{jb_emit_const_ty, jb_emit_prim_ty, jb_expect_1, jb_expect_3};
 
@@ -194,31 +194,36 @@ local emit_unary_math_jvp(
   st1 = st with { builder = ex[0] };
   px = ex[1];
   tx = tangents[0] else #outOfBounds -> #zero;
-  tx_ty = tan_tys[0] else #outOfBounds -> #unit;
-  base_ty = scalar_carrier_to_zir_type(carrier);
-  match call_primal_math(st1, jvp_rid, orig_nid, op, [px], base_ty, span) {
+  match require_diff_tan(tx, orig_nid) {
     #err(e) -> #err(e),
-    #ok(p_res) -> {
-      st2 = p_res[0];
-      py = p_res[1];
-      if tangent_val_is_zero(tx) && (!scalar_carrier_is_float(carrier) || st2.config.mode == #reals) {
-        #ok(DualOut(st: jvp_inc_zero_elided(st2), primal: py, tan: #zero, tan_ty: base_ty))
-      } else {
-        mat = materialize_tangent(st2.builder, jvp_rid, tx, tx_ty, span);
-        st3 = st2 with { builder = mat[0] };
-        dx = mat[1];
-        nd = jvp_config_not_diff_atom(st3.config);
-        dy_ty = join_scalar_tangent_ty(carrier, #some(tx_ty), #none, nd);
-        d_res = match op {
-          #sin -> emit_trig_deriv(st3, jvp_rid, orig_nid, op, carrier, px, py, dx, dy_ty, span),
-          #cos -> emit_trig_deriv(st3, jvp_rid, orig_nid, op, carrier, px, py, dx, dy_ty, span),
-          #tan -> emit_trig_deriv(st3, jvp_rid, orig_nid, op, carrier, px, py, dx, dy_ty, span),
-          _ -> #ok(emit_exp_log_sqrt_deriv(st3, jvp_rid, op, carrier, px, py, dx, dy_ty, span)),
-        };
-        match d_res {
-          #err(e) -> #err(e),
-          #ok(dr) -> #ok(DualOut(st: dr[0], primal: py, tan: #val(dr[1]), tan_ty: dy_ty)),
-        }
+    #ok(_) -> {
+      tx_ty = tan_tys[0] else #outOfBounds -> #unit;
+      base_ty = scalar_carrier_to_zir_type(carrier);
+      match call_primal_math(st1, jvp_rid, orig_nid, op, [px], base_ty, span) {
+        #err(e) -> #err(e),
+        #ok(p_res) -> {
+          st2 = p_res[0];
+          py = p_res[1];
+          if tangent_val_is_zero(tx) && (!scalar_carrier_is_float(carrier) || st2.config.mode == #reals) {
+            #ok(DualOut(st: jvp_inc_zero_elided(st2), primal: py, tan: #zero, tan_ty: base_ty))
+          } else {
+            mat = materialize_tangent(st2.builder, jvp_rid, tx, tx_ty, span);
+            st3 = st2 with { builder = mat[0] };
+            dx = mat[1];
+            nd = jvp_config_not_diff_atom(st3.config);
+            dy_ty = join_scalar_tangent_ty(carrier, #some(tx_ty), #none, nd);
+            d_res = match op {
+              #sin -> emit_trig_deriv(st3, jvp_rid, orig_nid, op, carrier, px, py, dx, dy_ty, span),
+              #cos -> emit_trig_deriv(st3, jvp_rid, orig_nid, op, carrier, px, py, dx, dy_ty, span),
+              #tan -> emit_trig_deriv(st3, jvp_rid, orig_nid, op, carrier, px, py, dx, dy_ty, span),
+              _ -> #ok(emit_exp_log_sqrt_deriv(st3, jvp_rid, op, carrier, px, py, dx, dy_ty, span)),
+            };
+            match d_res {
+              #err(e) -> #err(e),
+              #ok(dr) -> #ok(DualOut(st: dr[0], primal: py, tan: #val(dr[1]), tan_ty: dy_ty)),
+            }
+          }
+        },
       }
     },
   }
@@ -356,18 +361,29 @@ local emit_fma_jvp(
   ta = tangents[0] else #outOfBounds -> #zero;
   tb = tangents[1] else #outOfBounds -> #zero;
   tc = tangents[2] else #outOfBounds -> #zero;
-  ta_ty = tan_tys[0] else #outOfBounds -> #unit;
-  tb_ty = tan_tys[1] else #outOfBounds -> #unit;
-  tc_ty = tan_tys[2] else #outOfBounds -> #unit;
-  base_ty = scalar_carrier_to_zir_type(carrier);
-  match call_primal_math(st1, jvp_rid, orig_nid, #fma, [pa, pb, pc], base_ty, span) {
+  match require_diff_tan(ta, orig_nid) {
     #err(e) -> #err(e),
-    #ok(p_res) -> {
-      t1 = emit_fma_term(p_res[0], jvp_rid, carrier, pa, tb, tb_ty, span);
-      t2 = emit_fma_term(t1[0], jvp_rid, carrier, pb, ta, ta_ty, span);
-      s12 = emit_tan_add_sub(t2[0], jvp_rid, carrier, t1[1], t1[2], t2[1], t2[2], false, span);
-      s3 = emit_tan_add_sub(s12[0], jvp_rid, carrier, s12[1], s12[2], tc, tc_ty, false, span);
-      #ok(DualOut(st: s3[0], primal: p_res[1], tan: s3[1], tan_ty: s3[2]))
+    #ok(_) -> match require_diff_tan(tb, orig_nid) {
+      #err(e) -> #err(e),
+      #ok(_) -> match require_diff_tan(tc, orig_nid) {
+        #err(e) -> #err(e),
+        #ok(_) -> {
+          ta_ty = tan_tys[0] else #outOfBounds -> #unit;
+          tb_ty = tan_tys[1] else #outOfBounds -> #unit;
+          tc_ty = tan_tys[2] else #outOfBounds -> #unit;
+          base_ty = scalar_carrier_to_zir_type(carrier);
+          match call_primal_math(st1, jvp_rid, orig_nid, #fma, [pa, pb, pc], base_ty, span) {
+            #err(e) -> #err(e),
+            #ok(p_res) -> {
+              t1 = emit_fma_term(p_res[0], jvp_rid, carrier, pa, tb, tb_ty, span);
+              t2 = emit_fma_term(t1[0], jvp_rid, carrier, pb, ta, ta_ty, span);
+              s12 = emit_tan_add_sub(t2[0], jvp_rid, carrier, t1[1], t1[2], t2[1], t2[2], false, span);
+              s3 = emit_tan_add_sub(s12[0], jvp_rid, carrier, s12[1], s12[2], tc, tc_ty, false, span);
+              #ok(DualOut(st: s3[0], primal: p_res[1], tan: s3[1], tan_ty: s3[2]))
+            },
+          }
+        },
+      },
     },
   }
 }

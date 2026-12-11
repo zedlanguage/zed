@@ -32,7 +32,6 @@ import zir.ad_vjp.builder.{
   vb_emit_const,
   vb_emit_gamma,
   vb_emit_lambda,
-  vb_emit_load_param,
   vb_emit_prim,
   vb_emit_return,
   vb_emit_theta,
@@ -43,7 +42,7 @@ import zir.ad_vjp.builder_else.{vb_emit_else_handle};
 
 import zir.ad_vjp.ctrl_clone_scan.{region_parts};
 
-import zir.ad_vjp.maps.{IntIntMap, iimap_get, iimap_new, iimap_set};
+import zir.ad_vjp.maps.{IntIntMap, iimap_get, iimap_set};
 
 import zir.ad_vjp.math.{emit_math_primal_call};
 
@@ -101,13 +100,19 @@ local empty_node() -> Node = Node(
 ///
 /// ## Returns
 /// `#ok(updated_state)` or `#err(VjpError)`.
-clone_region_verbatim(st: VjpState, orig_rid: int, dst_rid: int, dst_params: [int]) -> VjpStateRes {
+clone_region_verbatim(
+  st: VjpState,
+  orig_rid: int,
+  dst_rid: int,
+  dst_params: [int],
+  parent_map: IntIntMap,
+) -> VjpStateRes {
   parts = region_parts(st.src, orig_rid);
   orig_params = parts[0];
   orig_nodes = parts[1];
   orig_results = parts[2];
   vm0 = loop i {
-    initial .vm = iimap_new();
+    initial .vm = parent_map;
     while i < orig_params.len && i < dst_params.len;
     vm' = iimap_set(vm, orig_params[i] else #outOfBounds -> 0, dst_params[i] else #outOfBounds -> 0);
   }.vm;
@@ -198,11 +203,27 @@ clone_node_verbatim(
       #ok((st with { builder = r.b }, [r.val]))
     },
     #loadParam(index) -> {
-      r = vb_emit_load_param(st.builder, dst_rid, index, first, span);
-      #ok((st with { builder = r.b }, [r.val]))
+      nd_opt = if nid >= 0 && nid < st.src.nodes.len {
+        #some(st.src.nodes[nid] else #outOfBounds -> empty_node())
+      } else { #none };
+      mapped_opt = match nd_opt {
+        #none -> #none,
+        #some(nd) -> if nd.region >= 0 && nd.region < st.src.regions.len {
+          reg = st.src.regions[nd.region] else #outOfBounds -> empty_reg();
+          if index >= 0 && index < reg.params.len {
+            iimap_get(vm, reg.params[index] else #outOfBounds -> -1)
+          } else { #none }
+        } else { #none },
+      };
+      match mapped_opt {
+        #none -> #err(
+          #malformedOperand(MalformedOpErr(node: nid, reason: "unmapped LoadParam in VJP verbatim clone")),
+        ),
+        #some(mapped) -> #ok((st, [mapped])),
+      }
     },
     #apply(target) -> clone_apply_verbatim(st, dst_rid, nid, target, mapped_in, out_facts, span),
-    other -> #ok(clone_ctrl_verbatim(st, dst_rid, other, mapped_in, out_facts, first, span)),
+    other -> #ok(clone_ctrl_verbatim(st, dst_rid, other, mapped_in, out_facts, first, vm, span)),
   };
   match emitted {
     #err(e) -> #err(e),
@@ -238,6 +259,7 @@ local clone_ctrl_verbatim(
   mapped_in: [int],
   out_facts: [EdgeFact],
   first: EdgeFact,
+  vm: IntIntMap,
   span: Span,
 ) -> (VjpState, [int]) = match kind {
   #gamma(branches) -> {
@@ -248,7 +270,7 @@ local clone_ctrl_verbatim(
       initial .cur_st = st;
       initial .brs: [int] = [];
       while i < orig_brs.len;
-      al = alloc_verbatim_child(cur_st, orig_brs[i] else #outOfBounds -> 0);
+      al = alloc_verbatim_child(cur_st, orig_brs[i] else #outOfBounds -> 0, vm);
       cur_st' = al[0];
       brs' = brs.push(al[1]);
     };
@@ -256,31 +278,31 @@ local clone_ctrl_verbatim(
     (built.cur_st with { builder = go.b }, go.vals)
   },
   #theta(body) -> {
-    al = alloc_verbatim_child(st, body);
+    al = alloc_verbatim_child(st, body, vm);
     to = vb_emit_theta(al[0].builder, dst_rid, al[1], mapped_in, out_facts, span);
     (al[0] with { builder = to.b }, to.vals)
   },
   #lambda(ld_body, ld_pc, ld_rc) -> {
-    al = alloc_verbatim_child(st, ld_body);
+    al = alloc_verbatim_child(st, ld_body, vm);
     lo = vb_emit_lambda(al[0].builder, dst_rid, al[1], ld_pc, ld_rc, mapped_in, first, span);
     (al[0] with { builder = lo.b }, [lo.val])
   },
   #elseHandle(eh_body, eh_arms, eh_default) -> {
     orig_arms: [ElseArm] = match zir_else_arms(st.src, eh_arms) { #some(xs) -> xs, #none -> [] };
-    al_b = alloc_verbatim_child(st, eh_body);
+    al_b = alloc_verbatim_child(st, eh_body, vm);
     built = loop i {
       initial .cur_st = al_b[0];
       initial .dst_arms: [ElseArm] = [];
       while i < orig_arms.len;
       a = orig_arms[i] else #outOfBounds -> ElseArm(atom: sym_id(0), handler: 0);
-      al = alloc_verbatim_child(cur_st, a.handler);
+      al = alloc_verbatim_child(cur_st, a.handler, vm);
       cur_st' = al[0];
       dst_arms' = dst_arms.push(ElseArm(atom: a.atom, handler: al[1]));
     };
     def_res = match eh_default {
       #none -> (built.cur_st, #none),
       #some(d) -> {
-        al = alloc_verbatim_child(built.cur_st, d);
+        al = alloc_verbatim_child(built.cur_st, d, vm);
         (al[0], #some(al[1]))
       },
     };
@@ -363,7 +385,7 @@ local clone_apply_verbatim(
 ///
 /// ## Returns
 /// Pair `(updated_state, dst_rid)`.
-local alloc_verbatim_child(st: VjpState, orig_rid: int) -> (VjpState, int) {
+local alloc_verbatim_child(st: VjpState, orig_rid: int, parent_map: IntIntMap) -> (VjpState, int) {
   orig_reg = st.src.regions[orig_rid] else #outOfBounds -> empty_reg();
   specs = loop i {
     initial .out: [ParamSpec] = [];
@@ -373,6 +395,6 @@ local alloc_verbatim_child(st: VjpState, orig_rid: int) -> (VjpState, int) {
     out' = out.push(param_spec_new(ef));
   }.out;
   ro = vb_create_region(st.builder, orig_reg.kind, specs);
-  job = #verbatim(VerbatimJob(orig_rid:, dst_rid: ro.rid, dst_params: ro.params));
+  job = #verbatim(VerbatimJob(orig_rid:, dst_rid: ro.rid, dst_params: ro.params, parent_map:));
   (vjp_push_job(st with { builder = ro.b }, job), ro.rid)
 }

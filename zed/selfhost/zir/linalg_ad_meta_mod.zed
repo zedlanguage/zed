@@ -1,0 +1,333 @@
+//! ZIR module-level linalg and AD metadata accessors, validation, digest mixing, and remapping.
+//!
+//! Mirrors: crates/zed-zir/src/linalg_ad_meta.rs
+
+import hash.digest.{Digest, digest_zero};
+
+import hash.hasher.{FramedHasher, hasher_new};
+
+import intern.interner.{StringInterner, interner_resolve_or_empty};
+
+import span.types.{u32_max};
+
+import zir.arr.{OptInt};
+
+import zir.builder.{ModuleBuilder};
+
+import zir.error.{ZirError};
+
+import zir.hash.sort_util.{sort_digests};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{FuncId};
+
+import zir.layout.core_ops.{zir_layout_digest};
+
+import zir.linalg_ad_meta.{
+  ZirAdSite,
+  ZirLinalgOp,
+  ZirLinalgTag,
+  ad_spliced_helper_sym_base,
+  ad_spliced_helper_sym_limit,
+  zir_ad_kind_tag,
+  zir_structured_kind_tag,
+};
+
+/// Returns the attached `ZirLinalgTag` for `func` in `m`, or `#none`.
+zir_linalg_tag_of(m: ZirModule, func: FuncId) -> #none | #some(ZirLinalgTag) {
+  idx = loop i {
+    initial .found = -1;
+    while i < m.linalg_tags.len && found < 0;
+    hit = match m.linalg_tags[i] { #outOfBounds -> false, t -> t.func == func };
+    if hit {
+      found' = i;
+    };
+  }.found;
+  if idx < 0 { #none } else { match m.linalg_tags[idx] { #outOfBounds -> #none, t -> #some(t) } }
+}
+
+/// Returns `true` iff any attached AD/symbolic site in `m` is still unlowered.
+zir_has_pending_ad_sites(m: ZirModule) -> bool {
+  loop i {
+    initial .pending = false;
+    while i < m.ad_sites.len && !pending;
+    hit = match m.ad_sites[i] { #outOfBounds -> false, s -> !s.lowered };
+    if hit {
+      pending' = true;
+    };
+  }.pending
+}
+
+/// Records a `ZirLinalgTag` on builder `b`.
+builder_record_linalg_tag(b: ModuleBuilder, tag: ZirLinalgTag) -> ModuleBuilder {
+  m = b.module;
+  b with { module = m with { linalg_tags = m.linalg_tags.push(tag) } }
+}
+
+/// Records a `ZirAdSite` on builder `b`.
+builder_record_ad_site(b: ModuleBuilder, site: ZirAdSite) -> ModuleBuilder {
+  m = b.module;
+  b with { module = m with { ad_sites = m.ad_sites.push(site) } }
+}
+
+/// Copies and remaps `linalg_tags` and `ad_sites` from `src` onto `b`.
+builder_copy_linalg_ad_metadata(b: ModuleBuilder, src: ZirModule, func_map: [FuncId]) -> ModuleBuilder {
+  seen_l0 = loop i {
+    initial .s: int ->? bool = Map();
+    while i < b.module.linalg_tags.len;
+    s' = match b.module.linalg_tags[i] { #outOfBounds -> s, t -> s.set(t.func, true) };
+  }.s;
+  b1 = loop i {
+    initial .cur = b;
+    initial seen = seen_l0;
+    while i < src.linalg_tags.len;
+    (cur1, seen1) = match src.linalg_tags[i] {
+      #outOfBounds -> (cur, seen),
+      tag -> if tag.func >= 0 && tag.func < func_map.len {
+        nf = func_map[tag.func] else #outOfBounds -> -1;
+        if nf >= 0 && !seen.contains(nf) {
+          (builder_record_linalg_tag(cur, tag with { func = nf }), seen.set(nf, true))
+        } else { (cur, seen) }
+      } else { (cur, seen) },
+    };
+    cur' = cur1;
+    seen' = seen1;
+  }.cur;
+  seen_a0 = loop i {
+    initial .s: int ->? bool = Map();
+    while i < b1.module.ad_sites.len;
+    s' = match b1.module.ad_sites[i] { #outOfBounds -> s, s0 -> s.set(s0.func, true) };
+  }.s;
+  loop i {
+    initial .cur = b1;
+    initial seen = seen_a0;
+    while i < src.ad_sites.len;
+    (cur1, seen1) = match src.ad_sites[i] {
+      #outOfBounds -> (cur, seen),
+      site -> if site.func >= 0
+        && site.func < func_map.len
+        && site.primal_func >= 0
+        && site.primal_func < func_map.len {
+        nf = func_map[site.func] else #outOfBounds -> -1;
+        np = func_map[site.primal_func] else #outOfBounds -> -1;
+        if nf >= 0 && np >= 0 && !seen.contains(nf) {
+          (builder_record_ad_site(cur, site with { func = nf, primal_func = np }), seen.set(nf, true))
+        } else { (cur, seen) }
+      } else { (cur, seen) },
+    };
+    cur' = cur1;
+    seen' = seen1;
+  }.cur
+}
+
+/// Copies module-level function, tier, and FFI side-table tags from `src` onto `b`.
+builder_copy_module_tags(b: ModuleBuilder, src: ZirModule) -> ModuleBuilder {
+  m = b.module with {
+    cryptosafe_funcs = src.cryptosafe_funcs,
+    memoized_funcs = src.memoized_funcs,
+    cpu_tiers = src.cpu_tiers,
+    tier_variants = src.tier_variants,
+    foreign_imports = src.foreign_imports,
+    c_exports = src.c_exports,
+  };
+  b with { module = m }
+}
+
+/// Validates that every `FuncId` in `linalg_tags` and `ad_sites` lies in bounds.
+validate_linalg_ad_metadata(m: ZirModule) -> #ok | #err(ZirError) {
+  fcnt = m.funcs.len;
+  c1 = loop i {
+    initial .failed = false;
+    initial .bad = 0;
+    while i < m.linalg_tags.len && !failed;
+    (f1, b1) = match m.linalg_tags[i] {
+      #outOfBounds -> (false, 0),
+      t -> if t.func < 0 || t.func >= fcnt then (true, t.func) else (false, 0),
+    };
+    if f1 {
+      failed' = true;
+      bad' = b1;
+    };
+  };
+  if c1.failed { #err(#funcOutOfBounds(c1.bad, fcnt)) } else {
+    c2 = loop i {
+      initial .failed = false;
+      initial .bad = 0;
+      while i < m.ad_sites.len && !failed;
+      (f2, b2) = match m.ad_sites[i] {
+        #outOfBounds -> (false, 0),
+        s -> if s.func < 0 || s.func >= fcnt { (true, s.func) } else if s.primal_func < 0
+          || s.primal_func >= fcnt { (true, s.primal_func) } else { (false, 0) },
+      };
+      if f2 {
+        failed' = true;
+        bad' = b2;
+      };
+    };
+    if c2.failed { #err(#funcOutOfBounds(c2.bad, fcnt)) } else { #ok }
+  }
+}
+
+/// Writes an optional non-negative integer into `h` via `write_option`.
+local hash_opt_usize(h: FramedHasher, v: OptInt) -> FramedHasher = match v {
+  #none -> h.write_option(false, hn -> hn),
+  #some(n) -> h.write_option(true, hh -> hh.write_u64(n)),
+};
+
+/// Writes an optional function digest for `fid` into `h`.
+local write_opt_func_digest(
+  h: FramedHasher,
+  func_digests: int ->? Digest,
+  fid: FuncId,
+) -> FramedHasher = match func_digests.get(fid) {
+  #notFound -> h.write_option(false, hn -> hn),
+  d -> h.write_option(true, hh -> hh.write_digest(d)),
+};
+
+/// Writes one `ZirLinalgOp` payload into `h` matching Rust `hash_linalg_op`.
+local hash_linalg_op(h: FramedHasher, op: ZirLinalgOp) -> FramedHasher = match op {
+  #matmulDense(m, k, n, sw) -> {
+    h1 = hash_opt_usize(hash_opt_usize(hash_opt_usize(h.write_tag(1), m), k), n);
+    match sw {
+      #none -> h1.write_option(false, hn -> hn),
+      #some(s) -> h1.write_option(
+        true,
+        hh -> {
+          ha = hh.write_tag(s.width_bits);
+          loop i {
+            initial .cur = ha;
+            while i < s.basis_masks.len;
+            cur' = cur.write_u64(s.basis_masks[i] else #outOfBounds -> 0);
+          }.cur
+        },
+      ),
+    }
+  },
+  #matmulBatched(b, m, k, n) -> hash_opt_usize(
+    hash_opt_usize(hash_opt_usize(hash_opt_usize(h.write_tag(2), b), m), k),
+    n,
+  ),
+  #matmulStructured(kind, n, rhs_cols) -> hash_opt_usize(
+    hash_opt_usize(h.write_tag(3).write_tag(zir_structured_kind_tag(kind)), n),
+    rhs_cols,
+  ),
+  #matvecDense(m, k) -> hash_opt_usize(hash_opt_usize(h.write_tag(4), m), k),
+  #matvecStructured(kind, n) -> hash_opt_usize(h.write_tag(5).write_tag(zir_structured_kind_tag(kind)), n),
+  #dot(k) -> hash_opt_usize(h.write_tag(6), k),
+  #outer(m, n) -> hash_opt_usize(hash_opt_usize(h.write_tag(7), m), n),
+  #cross3 -> h.write_tag(8),
+  #cross7 -> h.write_tag(9),
+  #solve -> h.write_tag(10),
+  #inv -> h.write_tag(11),
+};
+
+/// Hashes one `ZirLinalgTag` under tag `0x59` (`89`).
+local hash_linalg_tag(tag: ZirLinalgTag, interner: StringInterner, func_digests: int ->? Digest) -> Digest {
+  h0 = write_opt_func_digest(hasher_new(#zir).write_tag(89), func_digests, tag.func);
+  h1 = hash_linalg_op(h0, tag.op);
+  h2 = match tag.layout {
+    #none -> h1.write_option(false, hn -> hn),
+    #some(lay) -> h1.write_option(true, hh -> hh.write_digest(zir_layout_digest(lay))),
+  };
+  h2
+    .write_str(interner_resolve_or_empty(interner, tag.dim_mismatch_atom))
+    .write_str(interner_resolve_or_empty(interner, tag.singular_atom)).finish
+}
+
+/// Hashes one `ZirAdSite` under tag `0x5A` (`90`).
+local hash_ad_site(site: ZirAdSite, func_digests: int ->? Digest) -> Digest {
+  h0 = write_opt_func_digest(hasher_new(#zir).write_tag(90), func_digests, site.func);
+  h1 = write_opt_func_digest(h0, func_digests, site.primal_func)
+    .write_tag(zir_ad_kind_tag(site.kind))
+    .write_u64(site.axis)
+    .write_bool(site.use_reals)
+    .write_bool(site.kinks_zero);
+  hash_opt_usize(hash_opt_usize(h1, site.checkpoints), site.steps).write_bool(site.lowered).finish
+}
+
+/// Writes `ds.len` as `u64` followed by each digest in `ds`.
+local write_digest_vec(h: FramedHasher, ds: [Digest]) -> FramedHasher {
+  loop i {
+    initial .acc = h.write_u64(ds.len);
+    while i < ds.len;
+    acc' = acc.write_digest(ds[i] else #outOfBounds -> digest_zero());
+  }.acc
+}
+
+/// Mixes `linalg_tags` and `ad_sites` of `m` into `base` under tag `0xA8`.
+mix_linalg_ad_digest(
+  base: Digest,
+  m: ZirModule,
+  interner: StringInterner,
+  func_digests: int ->? Digest,
+) -> Digest {
+  if m.linalg_tags.len == 0 && m.ad_sites.len == 0 { base } else {
+    l_entries = loop i {
+      initial .acc: [Digest] = [];
+      while i < m.linalg_tags.len;
+      acc' = match m.linalg_tags[i] {
+        #outOfBounds -> acc,
+        tag -> acc.push(hash_linalg_tag(tag, interner, func_digests)),
+      };
+    }.acc;
+    a_entries = loop i {
+      initial .acc: [Digest] = [];
+      while i < m.ad_sites.len;
+      acc' = match m.ad_sites[i] { #outOfBounds -> acc, site -> acc.push(hash_ad_site(site, func_digests)) };
+    }.acc;
+    h0 = hasher_new(#zir).write_tag(168).write_digest(base);
+    h1 = write_digest_vec(h0, sort_digests(l_entries));
+    write_digest_vec(h1, sort_digests(a_entries)).finish
+  }
+}
+
+/// Compacts and remaps `linalg_tags` and `ad_sites` through `func_remap`.
+remap_linalg_ad_metadata(m: ZirModule, func_remap: [OptInt], out: ZirModule) -> ZirModule {
+  tags = loop i {
+    initial .acc = out.linalg_tags;
+    while i < m.linalg_tags.len;
+    acc' = match m.linalg_tags[i] {
+      #outOfBounds -> acc,
+      tag -> match remapped_func(func_remap, tag.func) {
+        #none -> acc,
+        #some(nf) -> acc.push(tag with { func = nf }),
+      },
+    };
+  }.acc;
+  sites = loop i {
+    initial .acc = out.ad_sites;
+    while i < m.ad_sites.len;
+    acc' = match m.ad_sites[i] {
+      #outOfBounds -> acc,
+      site -> match remapped_func(func_remap, site.func) {
+        #none -> acc,
+        #some(nf) -> {
+          np = match remapped_func(func_remap, site.primal_func) { #none -> nf, #some(p) -> p };
+          acc.push(site with { func = nf, primal_func = np })
+        },
+      },
+    };
+  }.acc;
+  out with { linalg_tags = tags, ad_sites = sites }
+}
+
+/// Returns a synthetic `SymId` cursor strictly above every prior spliced helper in `dst`.
+ad_helper_sym_seed(dst: ZirModule) -> int {
+  base = ad_spliced_helper_sym_base();
+  lim = ad_spliced_helper_sym_limit();
+  mx = loop i {
+    initial .best = base;
+    while i < dst.funcs.len;
+    r = match dst.funcs[i] { #outOfBounds -> -1, f -> f.name.raw };
+    if r >= base && r < lim && r > best {
+      best' = r;
+    };
+  }.best;
+  if mx >= u32_max() then u32_max() else mx + 1
+}
+
+/// Looks up old `fid` in `func_remap`, returning `#none` when pruned or out of range.
+local remapped_func(func_remap: [OptInt], fid: int) -> OptInt = if fid < 0 { #none } else {
+  func_remap[fid] else #outOfBounds -> #none
+};

@@ -166,6 +166,11 @@ reader_is_eof(r: Reader) -> bool {
   r.pos == r.bytes.len
 }
 
+/// Returns the number of unread bytes remaining in [r].
+reader_remaining(r: Reader) -> int {
+  if r.bytes.len > r.pos then r.bytes.len - r.pos else 0
+}
+
 /// Reads exactly [n] bytes from [r], returning `(updated_reader, slice)` or `#err`.
 ///
 /// ## Params

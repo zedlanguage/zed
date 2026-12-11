@@ -1,0 +1,101 @@
+//! ZIR side-table metadata types for `@foreign` imports and `@export("c")` exports.
+//!
+//! Mirrors: crates/zed-zir/src/ffi_meta.rs
+
+import zir.ir_ids.{FuncId};
+
+/// C ABI scalar/pointer marshaling tag stored on `ZirForeignImport`.
+type ZirFfiPrim = #void
+  | #bool
+  | #i8
+  | #u8
+  | #i16
+  | #u16
+  | #i32
+  | #u32
+  | #i64
+  | #u64
+  | #iSize
+  | #uSize
+  | #f32
+  | #f64
+  | #ptr
+  | #nullablePtr
+  | #handle
+  | #nullableHandle;
+
+/// Returns the stable wire discriminant (`0..=17`) for `p`.
+zir_ffi_prim_tag(p: ZirFfiPrim) -> int = match p {
+  #void -> 0,
+  #bool -> 1,
+  #i8 -> 2,
+  #u8 -> 3,
+  #i16 -> 4,
+  #u16 -> 5,
+  #i32 -> 6,
+  #u32 -> 7,
+  #i64 -> 8,
+  #u64 -> 9,
+  #iSize -> 10,
+  #uSize -> 11,
+  #f32 -> 12,
+  #f64 -> 13,
+  #ptr -> 14,
+  #nullablePtr -> 15,
+  #handle -> 16,
+  #nullableHandle -> 17,
+};
+
+/// Ordered lookup table mapping wire tags `0..=17` to `ZirFfiPrim`.
+local ffi_prim_table() -> [ZirFfiPrim] = [
+  #void,
+  #bool,
+  #i8,
+  #u8,
+  #i16,
+  #u16,
+  #i32,
+  #u32,
+  #i64,
+  #u64,
+  #iSize,
+  #uSize,
+  #f32,
+  #f64,
+  #ptr,
+  #nullablePtr,
+  #handle,
+  #nullableHandle,
+];
+
+/// Decodes wire tag byte `tag` into `ZirFfiPrim`, or `#none` when out of range.
+zir_ffi_prim_from_tag(tag: int) -> #none | #some(ZirFfiPrim) {
+  if tag < 0 || tag > 17 { #none } else {
+    tbl = ffi_prim_table();
+    #some(tbl[tag] else #outOfBounds -> #void)
+  }
+}
+
+/// Optional UTF-8 finalizer symbol name.
+type OptUtf8String = #none | #some(Utf8String);
+
+/// Side-table record describing one `@foreign` function import.
+struct ZirForeignImport {
+  func: FuncId,
+  library: Utf8String,
+  symbol: Utf8String,
+  isolated: bool,
+  commutes_all: bool,
+  params: [ZirFfiPrim],
+  param_consumes: [bool],
+  ret: ZirFfiPrim,
+  ret_must_consume: bool,
+  release_symbol: OptUtf8String,
+  lost_atom: int,
+  signal_atom: int,
+  exit_atom: int,
+  none_atom: int,
+}
+
+/// Side-table record describing one `@export("c")` function export.
+struct ZirCExport { func: FuncId, c_symbol: Utf8String, zed_name: Utf8String, arena_mode: bool }

@@ -9,6 +9,10 @@
 
 import zir.validate_ports.consume_checks.{check_exposed_outputs, check_slot_agreement};
 
+import zir.validate_ports.consume_sync.{adjust_bubble_guard_sets, check_bubble_guarded_outputs};
+
+import zir.port_ops.{atom_bubble_guarded_val};
+
 import zir.validate_ports.consume_types.{
   ConsumeRegionSummary,
   ConsumeState,
@@ -336,26 +340,21 @@ check_branch_slots(
   check_exposed_outputs(c, site, first_slots, site_outputs(c.m, site), get_int(fwd, 0, 0), agreed)
 };
 
-/// Checks a `#gamma` or `#parBool` node: every branch must move the same values, mirroring `check_gamma`.
-///
-/// ## Params
-/// - [c]: Active [ReadCtx](consume_types.zed).
-/// - [st0]: Current [ConsumeState](consume_types.zed).
-/// - [site]: Branching node.
-/// - [brs]: Branch regions.
-/// - [fwd]: Forwarded node inputs.
-/// - [consumed]: Values consumed in the enclosing region.
-///
-/// ## Returns
-/// Pair `(next_state, next_consumed)`.
+/// Checks a `#gamma` node: every branch must move the same values, mirroring `check_gamma`.
 check_gamma(c: ReadCtx, st0: ConsumeState, site: Site, brs: [RegionId], fwd: [ValueId], consumed: ValSet) -> (
   ConsumeState,
   ValSet,
 ) {
-  (st1, bcs, brs_r) = children_consumed_and_returned(c, st0, site, brs, fwd, 0);
+  bg = atom_bubble_guarded_val(c.m, site.nid, brs);
+  (st1, bcs0, brs_r0) = children_consumed_and_returned(c, st0, site, brs, fwd, 0);
+  (bcs, brs_r) = adjust_bubble_guard_sets(bg, bcs0, brs_r0);
   (all_moved, vs1) = merge_gamma_branch_sets(c, site, bcs, st1.viols);
   (union_returned, vs2) = merge_gamma_branch_sets(c, site, brs_r, vs1);
-  vs3 = check_branch_slots(c, st1 with { viols = vs2 }, site, brs, fwd);
+  st2 = st1 with { viols = vs2 };
+  vs3 = match bg {
+    #none -> check_branch_slots(c, st2, site, brs, fwd),
+    #some(_) -> check_bubble_guarded_outputs(c, st2, site, brs, fwd),
+  };
   (next, vs4) = mark_all_once(c, site, union_val_sets(all_moved, union_returned), consumed, vs3);
   (st1 with { viols = vs4 }, next)
 }

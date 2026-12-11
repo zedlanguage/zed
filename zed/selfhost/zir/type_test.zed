@@ -1,0 +1,321 @@
+//! Canonical little-endian binary codec and ZIR extractor for dynamic runtime type-test descriptors.
+//!
+//! Mirrors: crates/zed-zir/src/type_test.rs
+
+import span.types.{u32_max};
+
+import zir.arr.{OptInt, concat_ints};
+
+import zir.bytes.{int_to_le_bytes, le_bytes_to_sint, le_bytes_to_uint};
+
+import zir.ir.{ZirModule, zir_const_val, zir_edge_fact};
+
+import zir.ir_ids.{ValueId};
+
+import zir.type_test_types.{
+  TypeTestFieldReq,
+  TypeTestIntInterval,
+  TypeTestNode,
+  TypeTestSpec,
+  is_type_test_spec_bytes,
+  type_test_carrier_from_u8,
+  type_test_carrier_tag,
+  type_test_spec_magic_bytes,
+};
+
+/// Clamps non-negative length `n` to `u32_max()` and appends 4 LE bytes.
+local push_u32_clamped(out: [int], n: int) -> [int] {
+  v = if n < 0 then 0 else if n > u32_max() then u32_max() else n;
+  concat_ints(out, int_to_le_bytes(v, 4))
+}
+
+/// Encodes a tagged `u32` list `[tag, len_u32, ...]` onto `out`.
+local encode_u32_list(tag: int, xs: [int], out: [int]) -> [int] {
+  o1 = push_u32_clamped(out.push(tag), xs.len);
+  loop i {
+    initial .acc = o1;
+    while i < xs.len;
+    x = xs[i] else #outOfBounds -> 0;
+    acc' = concat_ints(acc, int_to_le_bytes(x, 4));
+  }.acc
+}
+
+/// Encodes one `TypeTestNode` onto `out` in canonical little-endian wire format.
+local encode_node(node: TypeTestNode, out: [int]) -> [int] = match node {
+  #carrier(c) -> out.push(0).push(type_test_carrier_tag(c)),
+  #boolLit(b) -> out.push(1).push(if b then 1 else 0),
+  #intBound(lo, hi) -> {
+    (lo_f, lo_v) = match lo { #none -> (0, 0), #some(v) -> (1, v) };
+    (hi_f, hi_v) = match hi { #none -> (0, 0), #some(v) -> (2, v) };
+    o1 = out.push(2).push(bitOr(lo_f, hi_f));
+    concat_ints(concat_ints(o1, int_to_le_bytes(lo_v, 8)), int_to_le_bytes(hi_v, 8))
+  },
+  #intMod(modulus, rem) -> {
+    o1 = concat_ints(out.push(3), int_to_le_bytes(modulus, 8));
+    concat_ints(o1, int_to_le_bytes(rem, 8))
+  },
+  #intSet(ivs) -> {
+    o1 = push_u32_clamped(out.push(4), ivs.len);
+    loop i {
+      initial .acc = o1;
+      while i < ivs.len;
+      iv = ivs[i] else #outOfBounds -> TypeTestIntInterval(lo: 0, hi: 0);
+      acc' = concat_ints(concat_ints(acc, int_to_le_bytes(iv.lo, 8)), int_to_le_bytes(iv.hi, 8));
+    }.acc
+  },
+  #floatBound(lo_bits, hi_bits, may_nan) -> {
+    (lo_f, lo_v) = match lo_bits { #none -> (0, 0), #some(v) -> (1, v) };
+    (hi_f, hi_v) = match hi_bits { #none -> (0, 0), #some(v) -> (2, v) };
+    nan_f = if may_nan then 4 else 0;
+    o1 = out.push(5).push(bitOr(lo_f, bitOr(hi_f, nan_f)));
+    concat_ints(concat_ints(o1, int_to_le_bytes(lo_v, 8)), int_to_le_bytes(hi_v, 8))
+  },
+  #atomTag(sym) -> concat_ints(out.push(6), int_to_le_bytes(sym, 4)),
+  #atomBare(sym) -> concat_ints(out.push(7), int_to_le_bytes(sym, 4)),
+  #atomPayload(tag, payload) -> concat_ints(
+    concat_ints(out.push(8), int_to_le_bytes(tag, 4)),
+    int_to_le_bytes(payload, 4),
+  ),
+  #tuple(xs) -> encode_u32_list(9, xs, out),
+  #record(fields, open) -> {
+    o1 = push_u32_clamped(out.push(10).push(if open then 1 else 0), fields.len);
+    loop i {
+      initial .acc = o1;
+      while i < fields.len;
+      f = fields[i] else #outOfBounds -> TypeTestFieldReq(field_sym: 0, node_idx: 0);
+      acc' = concat_ints(concat_ints(acc, int_to_le_bytes(f.field_sym, 4)), int_to_le_bytes(f.node_idx, 4));
+    }.acc
+  },
+  #array(elem) -> concat_ints(out.push(11), int_to_le_bytes(elem, 4)),
+  #union(xs) -> encode_u32_list(12, xs, out),
+  #inter(xs) -> encode_u32_list(13, xs, out),
+  #not(inner) -> concat_ints(out.push(14), int_to_le_bytes(inner, 4)),
+};
+
+/// Serializes `spec` into the canonical `ZEDTY\x01\x00\x00` binary format.
+type_test_spec_encode(spec: TypeTestSpec) -> [int] {
+  h0 = type_test_spec_magic_bytes().push(if spec.negated then 1 else 0);
+  h1 = push_u32_clamped(concat_ints(h0, int_to_le_bytes(spec.root, 4)), spec.nodes.len);
+  loop i {
+    initial .out = h1;
+    while i < spec.nodes.len;
+    out' = match spec.nodes[i] { #outOfBounds -> out, nd -> encode_node(nd, out) };
+  }.out
+}
+
+/// Reads one unsigned byte at `cur`, returning `#some((next_cur, byte))` or `#none`.
+local read_u8(bs: [int], cur: int) -> #none | #some((int, int)) {
+  if cur < 0 || cur >= bs.len { #none } else { #some((cur + 1, bitAnd(bs[cur] else #outOfBounds -> 0, 255))) }
+}
+
+/// Reads one little-endian `u32` at `cur`, returning `#some((next_cur, val))` or `#none`.
+local read_u32(bs: [int], cur: int) -> #none | #some((int, int)) {
+  if cur < 0 || cur + 4 > bs.len { #none } else { #some((cur + 4, le_bytes_to_uint(bs, cur, 4))) }
+}
+
+/// Reads one validated child node index `< count` at `cur`.
+local read_child(bs: [int], cur: int, count: int) -> #none | #some((int, int)) {
+  match read_u32(bs, cur) {
+    #none -> #none,
+    #some((nc, idx)) -> if idx < count then #some((nc, idx)) else #none,
+  }
+}
+
+/// Reads a `u32`-prefixed list of validated child node indices `< count`.
+local read_child_list(bs: [int], cur: int, count: int) -> #none | #some((int, [int])) {
+  match read_u32(bs, cur) {
+    #none -> #none,
+    #some((c0, len)) -> if bs.len - c0 < len * 4 { #none } else {
+      st = loop i {
+        initial .pos = c0;
+        initial .out: [int] = [];
+        initial .ok = true;
+        while i < len && ok;
+        match read_child(bs, pos, count) {
+          #none -> {
+            ok' = false;
+          },
+          #some((np, idx)) -> {
+            pos' = np;
+            out' = out.push(idx);
+          },
+        };
+      };
+      if st.ok then #some((st.pos, st.out)) else #none
+    },
+  }
+}
+
+/// Decodes an `#intSet` interval list node starting after tag `4`.
+local decode_int_set_node(bs: [int], cur: int) -> #none | #some((int, TypeTestNode)) {
+  match read_u32(bs, cur) {
+    #none -> #none,
+    #some((c0, len)) -> if bs.len - c0 < len * 16 { #none } else {
+      st = loop i {
+        initial .pos = c0;
+        initial .ivs: [TypeTestIntInterval] = [];
+        initial .ok = true;
+        while i < len && ok;
+        lo = le_bytes_to_sint(bs, pos, 8);
+        hi = le_bytes_to_sint(bs, pos + 8, 8);
+        if lo > hi {
+          ok' = false;
+        } else {
+          pos' = pos + 16;
+          ivs' = ivs.push(TypeTestIntInterval(lo:, hi:));
+        };
+      };
+      if st.ok then #some((st.pos, #intSet(st.ivs))) else #none
+    },
+  }
+}
+
+/// Decodes a `#record` node starting after tag `10`.
+local decode_record_node(bs: [int], cur: int, count: int) -> #none | #some((int, TypeTestNode)) {
+  match read_u8(bs, cur) {
+    #none -> #none,
+    #some((c0, open_b)) -> match read_u32(bs, c0) {
+      #none -> #none,
+      #some((c1, len)) -> if bs.len - c1 < len * 8 { #none } else {
+        st = loop i {
+          initial .pos = c1;
+          initial .fields: [TypeTestFieldReq] = [];
+          initial .ok = true;
+          while i < len && ok;
+          k = le_bytes_to_uint(bs, pos, 4);
+          v = le_bytes_to_uint(bs, pos + 4, 4);
+          if v >= count {
+            ok' = false;
+          } else {
+            pos' = pos + 8;
+            fields' = fields.push(TypeTestFieldReq(field_sym: k, node_idx: v));
+          };
+        };
+        if st.ok then #some((st.pos, #record(st.fields, open_b != 0))) else #none
+      },
+    },
+  }
+}
+
+/// Decodes one `TypeTestNode` at `cur`, validating all child indices `< count`.
+local decode_node(bs: [int], cur: int, count: int) -> #none | #some((int, TypeTestNode)) {
+  match read_u8(bs, cur) {
+    #none -> #none,
+    #some((c0, tag)) -> match tag {
+      0 -> match read_u8(bs, c0) {
+        #none -> #none,
+        #some((c1, raw)) -> match type_test_carrier_from_u8(raw) {
+          #none -> #none,
+          #some(car) -> #some((c1, #carrier(car))),
+        },
+      },
+      1 -> match read_u8(bs, c0) { #none -> #none, #some((c1, b)) -> #some((c1, #boolLit(b != 0))) },
+      2 -> if c0 + 17 > bs.len { #none } else {
+        flags = bitAnd(bs[c0] else #outOfBounds -> 0, 255);
+        lo = if bitAnd(flags, 1) != 0 then #some(le_bytes_to_sint(bs, c0 + 1, 8)) else #none;
+        hi = if bitAnd(flags, 2) != 0 then #some(le_bytes_to_sint(bs, c0 + 9, 8)) else #none;
+        #some((c0 + 17, #intBound(lo, hi)))
+      },
+      3 -> if c0 + 16 > bs.len { #none } else {
+        modulus = le_bytes_to_sint(bs, c0, 8);
+        rem = le_bytes_to_sint(bs, c0 + 8, 8);
+        if modulus > 0 && rem >= 0 && rem < modulus then #some((c0 + 16, #intMod(modulus, rem))) else #none
+      },
+      4 -> decode_int_set_node(bs, c0),
+      5 -> if c0 + 17 > bs.len { #none } else {
+        flags = bitAnd(bs[c0] else #outOfBounds -> 0, 255);
+        lo = if bitAnd(flags, 1) != 0 then #some(le_bytes_to_uint(bs, c0 + 1, 8)) else #none;
+        hi = if bitAnd(flags, 2) != 0 then #some(le_bytes_to_uint(bs, c0 + 9, 8)) else #none;
+        #some((c0 + 17, #floatBound(lo, hi, bitAnd(flags, 4) != 0)))
+      },
+      6 -> match read_u32(bs, c0) { #none -> #none, #some((c1, s)) -> #some((c1, #atomTag(s))) },
+      7 -> match read_u32(bs, c0) { #none -> #none, #some((c1, s)) -> #some((c1, #atomBare(s))) },
+      8 -> match read_u32(bs, c0) {
+        #none -> #none,
+        #some((c1, s)) -> match read_child(bs, c1, count) {
+          #none -> #none,
+          #some((c2, p)) -> #some((c2, #atomPayload(s, p))),
+        },
+      },
+      9 -> match read_child_list(bs, c0, count) {
+        #none -> #none,
+        #some((c1, xs)) -> #some((c1, #tuple(xs))),
+      },
+      10 -> decode_record_node(bs, c0, count),
+      11 -> match read_child(bs, c0, count) { #none -> #none, #some((c1, e)) -> #some((c1, #array(e))) },
+      12 -> match read_child_list(bs, c0, count) {
+        #none -> #none,
+        #some((c1, xs)) -> #some((c1, #union(xs))),
+      },
+      13 -> match read_child_list(bs, c0, count) {
+        #none -> #none,
+        #some((c1, xs)) -> #some((c1, #inter(xs))),
+      },
+      14 -> match read_child(bs, c0, count) {
+        #none -> #none,
+        #some((c1, inner)) -> #some((c1, #not(inner))),
+      },
+      _ -> #none,
+    },
+  }
+}
+
+/// Decodes a canonical `ZEDTY\x01\x00\x00` byte slice strictly iteratively.
+type_test_spec_decode(bytes: [int]) -> #none | #some(TypeTestSpec) {
+  if bytes.len < 17 || !is_type_test_spec_bytes(bytes) { #none } else {
+    negated = bitAnd(bytes[8] else #outOfBounds -> 0, 1) != 0;
+    root = le_bytes_to_uint(bytes, 9, 4);
+    count = le_bytes_to_uint(bytes, 13, 4);
+    if count == 0 || root >= count { #none } else {
+      st = loop i {
+        initial .pos = 17;
+        initial .nodes: [TypeTestNode] = [];
+        initial .ok = true;
+        while i < count && ok;
+        match decode_node(bytes, pos, count) {
+          #none -> {
+            ok' = false;
+          },
+          #some((np, nd)) -> {
+            pos' = np;
+            nodes' = nodes.push(nd);
+          },
+        };
+      };
+      if st.ok && st.pos == bytes.len { #some(TypeTestSpec(negated:, root:, nodes: st.nodes)) } else { #none }
+    }
+  }
+}
+
+/// Returns raw `ZEDTY\x01\x00\x00` bytes if `vid` is a `#unit`-typed constant descriptor.
+type_test_spec_bytes(m: ZirModule, vid: ValueId) -> #none | #some([int]) {
+  is_unit = match zir_edge_fact(m, vid) {
+    #none -> false,
+    #some(ef) -> match ef.ty { #unit -> true, _ -> false },
+  };
+  if !is_unit || vid < 0 || vid >= m.values.len { #none } else {
+    match m.values[vid] {
+      #outOfBounds -> #none,
+      vdef -> match vdef.origin {
+        #nodeOutput(nid, 0) -> if nid < 0 || nid >= m.nodes.len { #none } else {
+          match m.nodes[nid] {
+            #outOfBounds -> #none,
+            nd -> match nd.kind {
+              #constVal(cid) -> match zir_const_val(m, cid) {
+                #some(#bytes(raw)) -> if is_type_test_spec_bytes(raw) then #some(raw) else #none,
+                _ -> #none,
+              },
+              _ -> #none,
+            },
+          }
+        },
+        _ -> #none,
+      },
+    }
+  }
+}
+
+/// Decodes a `#unit`-typed `#bytes` value `vid` in `m` into a `TypeTestSpec`.
+decode_type_test_spec_value(m: ZirModule, vid: ValueId) -> #none | #some(TypeTestSpec) {
+  match type_test_spec_bytes(m, vid) { #none -> #none, #some(raw) -> type_test_spec_decode(raw) }
+}

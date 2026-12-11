@@ -28,7 +28,9 @@ prim_aliases_slot(op: PrimOp, slot: int) -> bool = if prim_is_non_aliasing_scala
     #arraySet -> slot == 0 || slot == 2,
     #writeHoleSlot -> slot == 0 || slot == 2,
     #boxAllocZeroed -> slot >= 1,
+    #rtCompile -> slot >= 3,
     #joinDiff -> slot == 0 || slot == 1,
+    #collPatch -> slot == 0 || slot == 1,
     #seqSort -> slot == 0 || slot >= 2,
     #seqSliceByKey -> slot == 0 || slot >= 4,
     // Projections alias only their base operand.
@@ -41,6 +43,7 @@ prim_aliases_slot(op: PrimOp, slot: int) -> bool = if prim_is_non_aliasing_scala
     #setDiff -> slot == 0,
     #bytesSlice -> slot == 0,
     #strSlice -> slot == 0,
+    #keypathOriginShow -> slot == 0,
     _ -> prim_aliases_every_slot(op),
   }
 };
@@ -147,6 +150,16 @@ local prim_is_non_aliasing_query(op: PrimOp) -> bool = match op {
   #strLen -> true,
   #strByteLen -> true,
   #strBytes -> true,
+  #codecApply -> true,
+  #dbspApply -> true,
+  #keypathShow -> true,
+  #keypathOrigin -> true,
+  #keypathShard -> true,
+  #keypathEntries -> true,
+  #grammarParse -> true,
+  #grammarSerialize -> true,
+  #grammarParseRecover -> true,
+  #storeOp -> true,
   #strFromBytes -> true,
   #castToF64 -> true,
   #castToF32 -> true,
@@ -163,6 +176,7 @@ local prim_is_non_aliasing_query(op: PrimOp) -> bool = match op {
   #rangeContains -> true,
   #rangeSlice -> true,
   #seqRangeSummary -> true,
+  #parFold -> true,
   #atomTag -> true,
   #atomIs(_) -> true,
   #isAnyAtom -> true,
@@ -287,6 +301,7 @@ prim_slot_aliases(
 ) -> bool = if prim_aliases_slot(op, slot) { true } else if slot < 0 || slot >= inputs.len { false } else {
   inp = get_int(inputs, slot, -1);
   is_add = match op { #add -> true, _ -> false };
+  is_cast_str = match op { #castToStr -> true, #castF32ToStr -> true, _ -> false };
   is_map_get = match op { #mapGet -> true, _ -> false };
   takes_callback = match op { #seqSort -> true, #seqSliceByKey -> true, #joinDiff -> true, _ -> false };
   // The five atom predicates inspect a failure atom without forwarding it.
@@ -298,7 +313,8 @@ prim_slot_aliases(
     #isAnyAtom -> true,
     _ -> false,
   };
-  if is_add && (value_may_be_str(m, inp) || value_may_be_str(m, out)) { true } else if is_map_get
+  if is_add && (value_may_be_str(m, inp) || value_may_be_str(m, out)) { true } else if is_cast_str
+    && value_may_be_str(m, inp) { true } else if is_map_get
     && slot == 1
     && inputs.len > 0
     && value_may_be_set(m, get_int(inputs, 0, -1)) { true } else if takes_callback

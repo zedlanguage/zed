@@ -59,7 +59,7 @@ check_no_state_tokens(
 ) -> JvpUnitRes = match root {
   #none -> check_whole_module_no_state(src),
   #some(_) -> {
-    reachable = collect_reachable_regions(src, target_funcs, config);
+    reachable = collect_reachable_regions(src, root, target_funcs, config);
     check_reachable_regions_no_state(src, reachable)
   },
 };

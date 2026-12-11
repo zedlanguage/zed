@@ -18,7 +18,7 @@ import zir.ad_jvp.state.{
   StateRes,
   StateValsRes,
   VerbatimRegionJob,
-  jvp_lookup_clone_val,
+  jvp_lookup_clone_val_opt,
   jvp_record_clone_val,
   jvp_region_kind_of,
 };
@@ -95,15 +95,31 @@ clone_region_verbatim(st: JvpState, orig_rid: int, dst_rid: int) -> StateRes {
     };
   };
   if step.failed { #err(step.err) } else {
-    dst_results = loop i {
+    mapped_res = loop i {
       initial .out: [int] = [];
-      while i < reg.results.len;
+      initial .missing = false;
+      while i < reg.results.len && !missing;
       ov = reg.results[i] else #outOfBounds -> 0;
-      out' = out.push(jvp_lookup_clone_val(step.cur, ov));
-    }.out;
-    jb1 = jb_set_region_results(step.cur.builder, dst_rid, dst_results);
-    jb2 = if step.had_return { jb_emit_return(jb1, dst_rid, dst_results, step.ret_span) } else { jb1 };
-    #ok(step.cur with { builder = jb2 })
+      match jvp_lookup_clone_val_opt(step.cur, ov) {
+        #none -> {
+          missing' = true;
+        },
+        #some(dv) -> {
+          out' = out.push(dv);
+        },
+      };
+    };
+    if mapped_res.missing {
+      #err(
+        #malformedOperand(
+          MalformedOperandErr(node: 0, reason: "unmapped region result in verbatim math clone"),
+        ),
+      )
+    } else {
+      jb1 = jb_set_region_results(step.cur.builder, dst_rid, mapped_res.out);
+      jb2 = if step.had_return { jb_emit_return(jb1, dst_rid, mapped_res.out, step.ret_span) } else { jb1 };
+      #ok(step.cur with { builder = jb2 })
+    }
   }
 }
 
@@ -121,33 +137,49 @@ clone_region_verbatim(st: JvpState, orig_rid: int, dst_rid: int) -> StateRes {
 local clone_node_verbatim(st: JvpState, dst_rid: int, nid: int, kind: NodeKind, span: Span) -> StateRes {
   orig_in: [int] = match zir_node_inputs(st.src, nid) { #none -> [], #some(xs) -> xs };
   orig_out: [int] = match zir_node_outputs(st.src, nid) { #none -> [], #some(xs) -> xs };
-  mapped_in = loop i {
+  mi = loop i {
     initial .out: [int] = [];
-    while i < orig_in.len;
+    initial .missing = false;
+    while i < orig_in.len && !missing;
     iv = orig_in[i] else #outOfBounds -> 0;
-    out' = out.push(jvp_lookup_clone_val(st, iv));
-  }.out;
-  out_facts = loop i {
-    initial .out: [EdgeFact] = [];
-    while i < orig_out.len;
-    v = orig_out[i] else #outOfBounds -> 0;
-    f = match zir_edge_fact(st.src, v) { #none -> edge_fact_unknown(), #some(ef) -> ef };
-    out' = out.push(f);
-  }.out;
-  match emit_verbatim_kind(st, dst_rid, nid, kind, mapped_in, out_facts, span) {
-    #err(e) -> #err(e),
-    #ok(res) -> {
-      st1 = res[0];
-      dst_outs = res[1];
-      st2 = loop i {
-        initial .cur = st1;
-        while i < orig_out.len && i < dst_outs.len;
-        ov = orig_out[i] else #outOfBounds -> 0;
-        dv = dst_outs[i] else #outOfBounds -> 0;
-        cur' = jvp_record_clone_val(cur, ov, dv);
-      }.cur;
-      #ok(st2)
-    },
+    match jvp_lookup_clone_val_opt(st, iv) {
+      #none -> {
+        missing' = true;
+      },
+      #some(dv) -> {
+        out' = out.push(dv);
+      },
+    };
+  };
+  if mi.missing {
+    #err(
+      #malformedOperand(
+        MalformedOperandErr(node: nid, reason: "unmapped node operand in verbatim math clone"),
+      ),
+    )
+  } else {
+    out_facts = loop i {
+      initial .out: [EdgeFact] = [];
+      while i < orig_out.len;
+      v = orig_out[i] else #outOfBounds -> 0;
+      f = match zir_edge_fact(st.src, v) { #none -> edge_fact_unknown(), #some(ef) -> ef };
+      out' = out.push(f);
+    }.out;
+    match emit_verbatim_kind(st, dst_rid, nid, kind, mi.out, out_facts, span) {
+      #err(e) -> #err(e),
+      #ok(res) -> {
+        st1 = res[0];
+        dst_outs = res[1];
+        st2 = loop i {
+          initial .cur = st1;
+          while i < orig_out.len && i < dst_outs.len;
+          ov = orig_out[i] else #outOfBounds -> 0;
+          dv = dst_outs[i] else #outOfBounds -> 0;
+          cur' = jvp_record_clone_val(cur, ov, dv);
+        }.cur;
+        #ok(st2)
+      },
+    }
   }
 }
 

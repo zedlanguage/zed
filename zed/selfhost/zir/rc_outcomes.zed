@@ -19,6 +19,8 @@ import zir.error.{ZirError};
 
 import zir.ir.{FuncDef, ZirModule, zir_edge_fact, zir_node_outputs};
 
+import zir.linalg_ad_meta_mod.{zir_linalg_tag_of};
+
 import zir.ir_ids.{NodeId};
 
 import zir.rc_borrow.{BorrowPlan};
@@ -80,9 +82,12 @@ module_outcomes_is_node_slot_untouched(
         #some((prim_tag, mask)) -> prim_tag.raw == tag.raw && mask_has_slot(mask, slot),
         #none -> false,
       },
-      #apply(#direct(fid)) -> match module_outcomes_func_summary(mo, fid) {
-        #some(s) -> func_outcome_is_param_untouched(s, slot, tag),
-        #none -> false,
+      #apply(#direct(fid)) -> match zir_linalg_tag_of(m, fid) {
+        #some(_) -> false,
+        #none -> match module_outcomes_func_summary(mo, fid) {
+          #some(s) -> func_outcome_is_param_untouched(s, slot, tag),
+          #none -> false,
+        },
       },
       _ -> false,
     }
@@ -110,9 +115,12 @@ module_outcomes_node_untouched_tags(mo: ModuleOutcomes, m: ZirModule, nid: NodeI
         #some((prim_tag, mask)) -> if mask_has_slot(mask, slot) { [prim_tag] } else { empty_s },
         #none -> empty_s,
       },
-      #apply(#direct(fid)) -> match module_outcomes_func_summary(mo, fid) {
-        #some(s) -> func_outcome_untouched_tags_for_param(s, slot),
-        #none -> empty_s,
+      #apply(#direct(fid)) -> match zir_linalg_tag_of(m, fid) {
+        #some(_) -> empty_s,
+        #none -> match module_outcomes_func_summary(mo, fid) {
+          #some(s) -> func_outcome_untouched_tags_for_param(s, slot),
+          #none -> empty_s,
+        },
       },
       _ -> empty_s,
     }

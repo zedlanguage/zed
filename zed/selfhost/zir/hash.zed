@@ -146,6 +146,24 @@ local finish_module_digest(
   }
 }
 
+/// Computes both the alpha-invariant module [Digest] and every per-function digest in one `O(V + E)` pass.
+alpha_hash_module_with_funcs(m: ZirModule, interner: StringInterner) -> (Digest, int ->? Digest)
+  | #err(ZirError) {
+  match compute_all_func_digests_with_hasher(m, interner) {
+    #err(e) -> #err(e),
+    (digests, rh) -> {
+      d_res = match m.entry {
+        #none -> finish_module_digest(m, interner, digests, rh, #none),
+        #some(fid) -> match lookup_func_digest(digests, fid, m.funcs.len) {
+          #err(e) -> #err(e),
+          d -> finish_module_digest(m, interner, digests, rh, #some(d)),
+        },
+      };
+      match d_res { #err(e) -> #err(e), mod_d -> (mod_d, digests) }
+    },
+  }
+}
+
 /// Computes the alpha-invariant content address of a whole module.
 ///
 /// Mirrors `crates/zed-zir/src/hash.rs::alpha_hash_module`. The digest does not depend on binder names,
@@ -162,16 +180,7 @@ local finish_module_digest(
 /// - Any error from the function hash pass.
 /// - `#funcOutOfBounds` when the entry function has no digest.
 alpha_hash_module(m: ZirModule, interner: StringInterner) -> Digest | #err(ZirError) {
-  match compute_all_func_digests_with_hasher(m, interner) {
-    #err(e) -> #err(e),
-    (digests, rh) -> match m.entry {
-      #none -> finish_module_digest(m, interner, digests, rh, #none),
-      #some(fid) -> match lookup_func_digest(digests, fid, m.funcs.len) {
-        #err(e) -> #err(e),
-        d -> finish_module_digest(m, interner, digests, rh, #some(d)),
-      },
-    },
-  }
+  match alpha_hash_module_with_funcs(m, interner) { #err(e) -> #err(e), (mod_d, _) -> mod_d }
 }
 
 /// Computes the alpha-invariant content address of one function.

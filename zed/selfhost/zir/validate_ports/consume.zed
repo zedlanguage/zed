@@ -22,6 +22,8 @@ import zir.validate_ports.consume_else.{check_else};
 
 import zir.validate_ports.consume_graph.{propagate_must_consume_tags};
 
+import zir.validate_ports.consume_sync.{check_port_sync_consume};
+
 import zir.validate_ports.consume_types.{
   CONSUME_INDIRECT_CALLEE,
   ConsumeRegionSummary,
@@ -297,10 +299,10 @@ local check_node(
         brs: [RegionId] = match zir_region_pool_slice(c.m, branches) { #some(s) -> s, #none -> empty_r };
         with_returned(check_gamma(c, st, site, brs, par_node_fwd_inputs(n.kind, ins), consumed), returned)
       },
-      #parBool(_, _, branches) -> {
-        brs: [RegionId] = match zir_region_pool_slice(c.m, branches) { #some(s) -> s, #none -> empty_r };
-        with_returned(check_gamma(c, st, site, brs, par_node_fwd_inputs(n.kind, ins), consumed), returned)
-      },
+      #parBool(_, _, _) -> with_returned(
+        check_par_or_dag_consume(c, st, site, n.kind, ins, consumed),
+        returned,
+      ),
       #parFork(_, _, _, _) -> with_returned(
         check_par_or_dag_consume(c, st, site, n.kind, ins, consumed),
         returned,
@@ -319,6 +321,12 @@ local check_node(
         consumed,
         returned,
       ),
+      #portCall(_, #sync) -> {
+        (c2, vs2) = check_port_sync_consume(c, site, ins, consumed, st.viols);
+        (st with { viols = vs2 }, c2, returned)
+      },
+      #prim(#atomIs(_)) -> (st, consumed, returned),
+      #prim(#isAnyAtom) -> (st, consumed, returned),
       #prim(_) -> (st with { viols = record_packed(c, site, ins, st.viols) }, consumed, returned),
       #portCall(_, _) -> (st with { viols = record_packed(c, site, ins, st.viols) }, consumed, returned),
       #returnNode -> {

@@ -269,6 +269,10 @@ jvp_record_clone_val(st: JvpState, orig: int, dst: int) -> JvpState = st with {
   clone_values = set_opt_int(st.clone_values, orig, #some(dst)),
 };
 
+/// Looks up the verbatim-cloned `ValueId` for [orig], returning `#none` if absent.
+jvp_lookup_clone_val_opt(st: JvpState, orig: int) -> OptInt = st.clone_values[orig]
+  else #outOfBounds -> #none;
+
 /// Looks up the verbatim-cloned `ValueId` for [orig], defaulting to `0` if absent.
 ///
 /// ## Params
@@ -277,8 +281,7 @@ jvp_record_clone_val(st: JvpState, orig: int, dst: int) -> JvpState = st with {
 ///
 /// ## Returns
 /// Cloned `ValueId` or `0`.
-jvp_lookup_clone_val(st: JvpState, orig: int) -> int = match st.clone_values[orig]
-  else #outOfBounds -> #none {
+jvp_lookup_clone_val(st: JvpState, orig: int) -> int = match jvp_lookup_clone_val_opt(st, orig) {
   #none -> 0,
   #some(v) -> v,
 };

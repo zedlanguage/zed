@@ -1,0 +1,266 @@
+//! Canonical `#portCall(_, #sync)` sub-operation opcodes and atom-bubble guard detection.
+//!
+//! Mirrors: crates/zed-zir/src/port_ops.rs
+
+import zir.arr.{OptInt};
+
+import zir.bytes.{int_fits_u32};
+
+import zir.ir.{ZirModule, zir_node_inputs};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+/// Read UTF-8 file contents (`1`).
+op_fs_read() -> int = 1;
+
+/// Write UTF-8 file contents (`2`).
+op_fs_write() -> int = 2;
+
+/// Check file or directory existence (`3`).
+op_fs_exists() -> int = 3;
+
+/// List sorted immediate directory entries (`4`).
+op_fs_list() -> int = 4;
+
+/// Atomic `(wall_ns, monotonic_ns)` clock reading (`10`).
+op_clock_now() -> int = 10;
+
+/// Wall-clock nanoseconds reading (`11`).
+op_clock_wall_ns() -> int = 11;
+
+/// Monotonic nanoseconds reading (`12`).
+op_clock_monotonic_ns() -> int = 12;
+
+/// Read one UTF-8 line from `stdin` (`20`).
+op_stdin_read_line() -> int = 20;
+
+/// Read bounded raw bytes from `stdin` (`21`).
+op_stdin_read_bytes() -> int = 21;
+
+/// Bind a capability-checked TCP listener (`30`).
+op_net_tcp_listen() -> int = 30;
+
+/// Connect a capability-checked TCP stream (`31`).
+op_net_tcp_connect() -> int = 31;
+
+/// Accept an inbound TCP stream (`32`).
+op_net_tcp_accept() -> int = 32;
+
+/// Send UTF-8 bytes over a TCP stream (`33`).
+op_net_tcp_send() -> int = 33;
+
+/// Receive bounded UTF-8 bytes from a TCP stream (`34`).
+op_net_tcp_recv() -> int = 34;
+
+/// Query the local bound `ip:port` string (`35`).
+op_net_local_addr() -> int = 35;
+
+/// Bind a capability-checked UDP socket (`36`).
+op_net_udp_bind() -> int = 36;
+
+/// Send a UDP datagram to an allowed peer (`37`).
+op_net_udp_send_to() -> int = 37;
+
+/// Receive a bounded UDP datagram (`38`).
+op_net_udp_recv_from() -> int = 38;
+
+/// Close an open TCP or UDP handle (`39`).
+op_net_close() -> int = 39;
+
+/// Run a sandboxed child process directly (`40`).
+op_proc_run() -> int = 40;
+
+/// Write one structured log line via the `log` capability (`50`).
+op_log_write() -> int = 50;
+
+/// Open a transactional KV store (`60`).
+op_store_new() -> int = 60;
+
+/// Begin a linear `StoreTxn` with snapshot isolation (`61`).
+op_store_begin() -> int = 61;
+
+/// Read a key from an open `StoreTxn` (`62`).
+op_store_get() -> int = 62;
+
+/// Stage a put inside an open `StoreTxn` (`63`).
+op_store_put() -> int = 63;
+
+/// Stage a delete inside an open `StoreTxn` (`64`).
+op_store_delete() -> int = 64;
+
+/// Atomically commit and consume a `StoreTxn` (`65`).
+op_store_commit() -> int = 65;
+
+/// Explicitly roll back and consume a `StoreTxn` (`66`).
+op_store_rollback() -> int = 66;
+
+/// Read the store's current generation counter (`67`).
+op_store_gen() -> int = 67;
+
+/// Evaluate `@timeout(budget_ns)` (`70`).
+op_policy_timeout() -> int = 70;
+
+/// Execute deterministic `retry(n, backoff:)` policy (`71`).
+op_policy_retry() -> int = 71;
+
+/// Execute deterministic `hedge(timeout:)` raced policy (`72`).
+op_policy_hedge() -> int = 72;
+
+/// Create a `CircuitBreaker` handle (`73`).
+op_policy_breaker_new() -> int = 73;
+
+/// Execute one call check through a `CircuitBreaker` handle (`74`).
+op_policy_breaker_call() -> int = 74;
+
+/// Create a `RateLimiter` token-bucket handle (`75`).
+op_policy_rate_new() -> int = 75;
+
+/// Acquire one token from a `RateLimiter` handle (`76`).
+op_policy_rate_allow() -> int = 76;
+
+/// Create a `BoundedPortQueue` ring handle (`77`).
+op_policy_bound_new() -> int = 77;
+
+/// Push one integer item into a `BoundedPortQueue` handle (`78`).
+op_policy_bound_push() -> int = 78;
+
+/// Pop the oldest integer item from a `BoundedPortQueue` handle (`79`).
+op_policy_bound_pop() -> int = 79;
+
+/// Extracts the constant `#sync` sub-operation code from `inputs[1]`, if valid `u32`.
+port_sync_op_code(m: ZirModule, inputs: [ValueId]) -> OptInt {
+  if inputs.len < 2 { #none } else {
+    op_vid = inputs[1] else #outOfBounds -> -1;
+    if op_vid < 0 || op_vid >= m.values.len { #none } else {
+      match m.values[op_vid] {
+        #outOfBounds -> #none,
+        vdef -> match vdef.origin {
+          #regionParam(_, _) -> #none,
+          #nodeOutput(nid, _) -> if nid < 0 || nid >= m.nodes.len { #none } else {
+            match m.nodes[nid] {
+              #outOfBounds -> #none,
+              nd -> match nd.kind {
+                #constVal(cid) -> if cid < 0 || cid >= m.consts.len { #none } else {
+                  match m.consts[cid] {
+                    #outOfBounds -> #none,
+                    #int(n) -> if int_fits_u32(n) then #some(n) else #none,
+                    _ -> #none,
+                  }
+                },
+                _ -> #none,
+              },
+            }
+          },
+        },
+      }
+    }
+  }
+}
+
+/// Returns `true` iff `op` consumes a linear `StoreTxn` handle.
+is_store_txn_consumer(op: int) -> bool = op == op_store_commit() || op == op_store_rollback();
+
+/// Returns `true` iff `op` borrows an open `StoreTxn` handle.
+is_store_txn_borrower(op: int) -> bool = op == op_store_get()
+  || op == op_store_put()
+  || op == op_store_delete();
+
+/// Inspects one producer node of an atom-predicate tree.
+local step_atom_pred_node(m: ZirModule, nid: NodeId, target: ValueId, rest: [ValueId]) -> (
+  bool,
+  bool,
+  [ValueId],
+) = if nid < 0 || nid >= m.nodes.len { (false, false, []) } else {
+  match m.nodes[nid] {
+    #outOfBounds -> (false, false, []),
+    nd -> {
+      empty_v: [ValueId] = [];
+      ins: [ValueId] = match zir_node_inputs(m, nid) { #none -> empty_v, #some(xs) -> xs };
+      match nd.kind {
+        #prim(#atomIs(_)) -> if ins.len == 1 && (ins[0] else #outOfBounds -> -1) == target {
+          (true, true, rest)
+        } else { (false, false, []) },
+        #prim(#isAnyAtom) -> if ins.len == 1 && (ins[0] else #outOfBounds -> -1) == target {
+          (true, true, rest)
+        } else { (false, false, []) },
+        #prim(#or) -> if ins.len == 2 {
+          (true, false, rest.push(ins[0] else #outOfBounds -> -1).push(ins[1] else #outOfBounds -> -1))
+        } else { (false, false, []) },
+        #prim(#and) -> if ins.len == 2 {
+          (true, false, rest.push(ins[0] else #outOfBounds -> -1).push(ins[1] else #outOfBounds -> -1))
+        } else { (false, false, []) },
+        #prim(#not) -> if ins.len == 1 { (true, false, rest.push(ins[0] else #outOfBounds -> -1)) } else {
+          (false, false, [])
+        },
+        _ -> (false, false, []),
+      }
+    },
+  }
+};
+
+/// Checks iteratively (up to 64 steps) whether `cond` is a pure atom test on `target`.
+local is_atom_predicate_on(m: ZirModule, cond: ValueId, target: ValueId) -> bool {
+  empty_v: [ValueId] = [];
+  st = loop {
+    initial stack: [ValueId] = [cond];
+    initial steps = 0;
+    initial .saw = false;
+    initial .ok = true;
+    while stack.len > 0 && ok;
+    (rest, v) = stack.pop() else #empty -> (empty_v, -1);
+    next_steps = steps + 1;
+    steps' = next_steps;
+    if next_steps > 64 || v < 0 || v >= m.values.len {
+      ok' = false;
+      stack' = [];
+    } else {
+      match m.values[v] {
+        #outOfBounds -> {
+          ok' = false;
+          stack' = [];
+        },
+        vdef -> match vdef.origin {
+          #regionParam(_, _) -> {
+            ok' = false;
+            stack' = [];
+          },
+          #nodeOutput(nid, _) -> {
+            (step_ok, hit, next_stk) = step_atom_pred_node(m, nid, target, rest);
+            if !step_ok {
+              ok' = false;
+              stack' = [];
+            } else {
+              if hit {
+                saw' = true;
+              };
+              stack' = next_stk;
+            };
+          },
+        },
+      };
+    };
+  };
+  st.ok && st.saw
+}
+
+/// Returns `#some(err_val)` when `#gamma` node `nid` guards failure-atom bubbling on `err_val`.
+atom_bubble_guarded_val(m: ZirModule, nid: NodeId, brs: [RegionId]) -> OptInt {
+  if brs.len != 2 { #none } else {
+    err_rid = brs[1] else #outOfBounds -> -1;
+    if err_rid < 0 || err_rid >= m.regions.len { #none } else {
+      match m.regions[err_rid] {
+        #outOfBounds -> #none,
+        err_reg -> if err_reg.nodes.len > 0 || err_reg.results.len == 0 { #none } else {
+          err_val = err_reg.results[0] else #outOfBounds -> -1;
+          match zir_node_inputs(m, nid) {
+            #none -> #none,
+            #some(ins) -> if ins.len == 0 { #none } else {
+              cond = ins[0] else #outOfBounds -> -1;
+              if is_atom_predicate_on(m, cond, err_val) then #some(err_val) else #none
+            },
+          }
+        },
+      }
+    }
+  }
+}

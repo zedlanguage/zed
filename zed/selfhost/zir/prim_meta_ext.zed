@@ -80,78 +80,107 @@ prim_ext_simple_meta(op: PrimOp) -> PrimSimpleMeta | #none {
     #strLower -> PrimSimpleMeta(tag: 106, name: "str-lower"),
     #strUpper -> PrimSimpleMeta(tag: 107, name: "str-upper"),
     #strTrim -> PrimSimpleMeta(tag: 108, name: "str-trim"),
+    #codecApply -> PrimSimpleMeta(tag: 109, name: "codec-apply"),
+    #parFold -> PrimSimpleMeta(tag: 110, name: "par-fold"),
+    #dbspApply -> PrimSimpleMeta(tag: 111, name: "dbsp-apply"),
+    #collPatch -> PrimSimpleMeta(tag: 112, name: "coll-patch"),
+    #keypathShow -> PrimSimpleMeta(tag: 113, name: "keypath-show"),
+    #keypathOrigin -> PrimSimpleMeta(tag: 114, name: "keypath-origin"),
+    #keypathOriginShow -> PrimSimpleMeta(tag: 115, name: "keypath-origin-show"),
+    #keypathShard -> PrimSimpleMeta(tag: 116, name: "keypath-sh" ++ "ard"),
+    #keypathEntries -> PrimSimpleMeta(tag: 117, name: "keypath-entries"),
+    #rtCompile -> PrimSimpleMeta(tag: 118, name: "rt-compile"),
+    #grammarParse -> PrimSimpleMeta(tag: 119, name: "grammar-parse"),
+    #grammarSerialize -> PrimSimpleMeta(tag: 120, name: "grammar-serialize"),
+    #grammarParseRecover -> PrimSimpleMeta(tag: 121, name: "grammar-parse-recover"),
+    #storeOp -> PrimSimpleMeta(tag: 122, name: "store-op"),
     _ -> #none,
   }
 }
 
-/// Ordered array of extended payload-free `PrimOp` entries aligned with tags `50..=108`.
-///
-/// Slot `40` (tag `90`, reserved for `#targetHasIntrinsic`) holds `#none`.
-local ext_op_table() -> [PrimOp | #none] {
-  [
-    #setMake,
-    #setInsert,
-    #setRemove,
-    #setContains,
-    #setLen,
-    #setUnion,
-    #setInter,
-    #setDiff,
-    #bytesMake,
-    #bytesLen,
-    #bytesGet,
-    #bytesSlice,
-    #bytesConcat,
-    #rangeMake(true),
-    #rangeMake(false),
-    #rangeMakeOpen,
-    #rangeLen,
-    #rangeGet,
-    #rangeContains,
-    #rangeSlice,
-    #reindex,
-    #group,
-    #discard,
-    #mapInverse,
-    #mapImage,
-    #classes,
-    #seqMake,
-    #seqConcat,
-    #seqSlice,
-    #seqSliceByKey,
-    #seqSort,
-    #seqChunkBy,
-    #seqRangeSummary,
-    #seqOrderedValues,
-    #prefixScan,
-    #join3,
-    #joinDiff,
-    #joinNWay,
-    #boxAllocZeroed,
-    #writeHoleSlot,
-    #none,
-    #strFromCodepoint,
-    #strCharAt,
-    #strSlice,
-    #strByteAt,
-    #strLen,
-    #strByteLen,
-    #strBytes,
-    #strFromBytes,
-    #castToInt,
-    #castToF64,
-    #castToF32,
-    #castToStr,
-    #castF32ToStr,
-    #strCodepoints,
-    #strSplit,
-    #strLower,
-    #strUpper,
-    #strTrim,
-  ]
-}
+/// Decodes extended binary wire tags `50..=89` in `O(1)` with zero heap allocation.
+local prim_from_ext_tag_lo(tag: int) -> PrimOp | #none = match tag {
+  50 -> #setMake,
+  51 -> #setInsert,
+  52 -> #setRemove,
+  53 -> #setContains,
+  54 -> #setLen,
+  55 -> #setUnion,
+  56 -> #setInter,
+  57 -> #setDiff,
+  58 -> #bytesMake,
+  59 -> #bytesLen,
+  60 -> #bytesGet,
+  61 -> #bytesSlice,
+  62 -> #bytesConcat,
+  63 -> #rangeMake(true),
+  64 -> #rangeMake(false),
+  65 -> #rangeMakeOpen,
+  66 -> #rangeLen,
+  67 -> #rangeGet,
+  68 -> #rangeContains,
+  69 -> #rangeSlice,
+  70 -> #reindex,
+  71 -> #group,
+  72 -> #discard,
+  73 -> #mapInverse,
+  74 -> #mapImage,
+  75 -> #classes,
+  76 -> #seqMake,
+  77 -> #seqConcat,
+  78 -> #seqSlice,
+  79 -> #seqSliceByKey,
+  80 -> #seqSort,
+  81 -> #seqChunkBy,
+  82 -> #seqRangeSummary,
+  83 -> #seqOrderedValues,
+  84 -> #prefixScan,
+  85 -> #join3,
+  86 -> #joinDiff,
+  87 -> #joinNWay,
+  88 -> #boxAllocZeroed,
+  89 -> #writeHoleSlot,
+  _ -> #none,
+};
 
-/// Ordered canonical S-expression names aligned with tags `50..=108` (slot `40` is `""`).
+/// Decodes extended binary wire tags `91..=122` in `O(1)` with zero heap allocation.
+local prim_from_ext_tag_hi(tag: int) -> PrimOp | #none = match tag {
+  91 -> #strFromCodepoint,
+  92 -> #strCharAt,
+  93 -> #strSlice,
+  94 -> #strByteAt,
+  95 -> #strLen,
+  96 -> #strByteLen,
+  97 -> #strBytes,
+  98 -> #strFromBytes,
+  99 -> #castToInt,
+  100 -> #castToF64,
+  101 -> #castToF32,
+  102 -> #castToStr,
+  103 -> #castF32ToStr,
+  104 -> #strCodepoints,
+  105 -> #strSplit,
+  106 -> #strLower,
+  107 -> #strUpper,
+  108 -> #strTrim,
+  109 -> #codecApply,
+  110 -> #parFold,
+  111 -> #dbspApply,
+  112 -> #collPatch,
+  113 -> #keypathShow,
+  114 -> #keypathOrigin,
+  115 -> #keypathOriginShow,
+  116 -> #keypathShard,
+  117 -> #keypathEntries,
+  118 -> #rtCompile,
+  119 -> #grammarParse,
+  120 -> #grammarSerialize,
+  121 -> #grammarParseRecover,
+  122 -> #storeOp,
+  _ -> #none,
+};
+
+/// Ordered canonical S-expression names aligned with tags `50..=122` (slot `40` is `""`).
 local ext_name_table() -> [Utf8String] {
   [
     "set-make",
@@ -213,10 +242,24 @@ local ext_name_table() -> [Utf8String] {
     "str-lower",
     "str-upper",
     "str-trim",
+    "codec-apply",
+    "par-fold",
+    "dbsp-apply",
+    "coll-patch",
+    "keypath-show",
+    "keypath-origin",
+    "keypath-origin-show",
+    "keypath-sh" ++ "ard",
+    "keypath-entries",
+    "rt-compile",
+    "grammar-parse",
+    "grammar-serialize",
+    "grammar-parse-recover",
+    "store-op",
   ]
 }
 
-/// Decodes extended binary wire tag (`50..=89` or `91..=108`) in `O(1)` via table dispatch.
+/// Decodes extended binary wire tag (`50..=89` or `91..=122`) in `O(1)` with zero allocation.
 ///
 /// ## Params
 /// - [tag]: Wire discriminant byte.
@@ -224,9 +267,8 @@ local ext_name_table() -> [Utf8String] {
 /// ## Returns
 /// Decoded [PrimOp], or `#none`.
 prim_from_ext_tag(tag: int) -> PrimOp | #none {
-  if tag < 50 || tag > 108 { #none } else {
-    tbl = ext_op_table();
-    tbl[tag - 50] else #outOfBounds -> #none
+  if tag < 50 || tag > 122 { #none } else if tag <= 89 { prim_from_ext_tag_lo(tag) } else {
+    prim_from_ext_tag_hi(tag)
   }
 }
 

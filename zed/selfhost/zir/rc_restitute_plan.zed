@@ -56,6 +56,8 @@ import zir.rc_restitute_plan.last_use.{compute_local_outer_last_use, is_live_aft
 
 import zir.rc_restitute_gamma.{try_gamma_tag_restitution};
 
+import zir.rc_restitute_gamma_idx.{OptRegionUseIndex, region_use_index_build};
+
 import zir.rc_restitute_else.{plan_else_node};
 
 import zir.arr.{get_int, sort_dedup_ints};
@@ -199,19 +201,24 @@ local plan_region_restitutions(
         po
       };
       loop pos {
-        initial a = acc;
+        initial .a = acc;
+        initial use_idx: OptRegionUseIndex = #none;
         while pos < rl.node_order.len;
         nid = get_int(rl.node_order, pos, -1);
-        a' = match m.nodes[nid] {
-          #outOfBounds -> a,
+        (a1, idx1) = match m.nodes[nid] {
+          #outOfBounds -> (a, use_idx),
           nd -> match nd.kind {
-            #gamma(branches) -> plan_gamma_node(c, a, nid, pos, branches, pos_of, demand_idx),
-            #elseHandle(body, arms, default_arm) -> plan_else_node(c, a, nid, pos, body, arms, default_arm),
-            _ -> a,
+            #gamma(branches) -> plan_gamma_node(c, a, use_idx, nid, pos, branches, pos_of, demand_idx),
+            #elseHandle(body, arms, default_arm) -> (
+              plan_else_node(c, a, nid, pos, body, arms, default_arm),
+              use_idx,
+            ),
+            _ -> (a, use_idx),
           },
         };
-        a
-      }
+        a' = a1;
+        use_idx' = idx1;
+      }.a
     }
   },
 };
@@ -233,31 +240,27 @@ local plan_region_restitutions(
 local plan_gamma_node(
   c: RegionRestituteCtx,
   acc: RestituteAcc,
+  use_idx0: OptRegionUseIndex,
   nid: NodeId,
   pos: int,
   branches: IdSpan,
   pos_of: Map(int, int),
   demand_idx: OwnedDemandIndex,
-) -> RestituteAcc {
+) -> (RestituteAcc, OptRegionUseIndex) {
   empty_r: [RegionId] = [];
   empty_v: [ValueId] = [];
   brs: [RegionId] = match zir_region_pool_slice(c.m, branches) { #some(xs) -> xs, #none -> empty_r };
   inputs: [ValueId] = match zir_node_inputs(c.m, nid) { #some(xs) -> xs, #none -> empty_v };
   empty_s: Map(int, bool) = Map();
-  (a1, already) = match detect_gamma_tag_guard(c.m, c.outcomes, nid, branches) {
-    #none -> (acc, empty_s),
+  (a1, use_idx1, already) = match detect_gamma_tag_guard(c.m, c.outcomes, nid, branches) {
+    #none -> (acc, use_idx0, empty_s),
     #some(guard) -> {
       src_pos = pos_of.get(guard.source_node) else #notFound -> -1;
-      if src_pos >= 0 && src_pos < pos then try_gamma_tag_restitution(
-        c,
-        acc,
-        nid,
-        pos,
-        src_pos,
-        guard,
-        brs,
-        inputs,
-      ) else (acc, empty_s)
+      if src_pos >= 0 && src_pos < pos {
+        idx = match use_idx0 { #none -> region_use_index_build(c.m, c.node_order), #some(ix) -> ix };
+        (an, idxn, done) = try_gamma_tag_restitution(c, acc, idx, nid, pos, src_pos, guard, brs, inputs);
+        (an, #some(idxn), done)
+      } else { (acc, use_idx0, empty_s) }
     },
   };
   // Candidates: owned top-level captures and child uses of each branch that the Gamma does not take as
@@ -296,7 +299,7 @@ local plan_gamma_node(
     };
     p
   };
-  a1 with { plan = plan }
+  (a1 with { plan = plan }, use_idx1)
 }
 
 /// Indexes the per-child tracked uses by child region (the `BTreeMap` Rust `collect_child_uses_for_tracked`

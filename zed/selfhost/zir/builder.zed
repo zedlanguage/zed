@@ -30,6 +30,8 @@ import intern.interner.{SymId};
 
 import span.types.{Span};
 
+import zir.arr.{contains_int};
+
 import zir.bytes.{int_fits_u32};
 
 import zir.ir_ids.{ConstId, FuncId, NodeId, RegionId, ValueId};
@@ -93,6 +95,14 @@ builder_record_intrinsic(b: ModuleBuilder, func: FuncId, id: IntrinsicId) -> Mod
 builder_record_cryptosafe(b: ModuleBuilder, func: FuncId) -> ModuleBuilder {
   m = b.module;
   b with { module = m with { cryptosafe_funcs = m.cryptosafe_funcs.push(func) } }
+}
+
+/// Marks top-level function [func] as `@memoized` for content-addressed `MemoArena` lowering.
+builder_record_memoized(b: ModuleBuilder, func: FuncId) -> ModuleBuilder {
+  m = b.module;
+  if contains_int(m.memoized_funcs, func) { b } else {
+    b with { module = m with { memoized_funcs = m.memoized_funcs.push(func) } }
+  }
 }
 
 /// Replaces slot [idx] of `[Region]` without creating an `RC=2` fallback copy.

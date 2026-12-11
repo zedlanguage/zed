@@ -180,7 +180,7 @@ struct FwdWithPullbackJob {
 /// - [orig_rid]: original `RegionId`.
 /// - [dst_rid]: destination `RegionId`.
 /// - [dst_params]: destination parameter `ValueId`s.
-struct VerbatimJob { orig_rid: int, dst_rid: int, dst_params: [int] }
+struct VerbatimJob { orig_rid: int, dst_rid: int, dst_params: [int], parent_map: IntIntMap }
 
 /// Tagged union of all deferred RVSDG region translation jobs processed iteratively.
 ///

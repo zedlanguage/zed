@@ -15,6 +15,7 @@ import zir.theta_codec_ty.{
   reader_read_count,
   reader_read_str,
   reader_read_u8,
+  reader_remaining,
 };
 
 import zir.theta_validate.{ThetaError};
@@ -200,6 +201,7 @@ local struct TyDecState {
   work: [TyBuild],
   vals: [ZirType],
   open_depth: int,
+  pending_reads: int,
 }
 
 /// Decodes primitive scalar tags `0..=8`, returning `#none` for compound tags.
@@ -235,14 +237,16 @@ local decode_primitive_ty(tag: int) -> #none | #some(ZirType) {
 /// Updated [TyDecState], or `#err(#codec("ZirType nesting exceeds max depth"))`.
 local schedule_ty_list(st: TyDecState, finish: TyBuild, count: int) -> TyDecState | #err(ThetaError) {
   next_depth = st.open_depth + 1;
-  if next_depth > max_type_depth() { #err(#codec("ZirType nesting exceeds max depth")) } else {
+  next_pending = st.pending_reads + count;
+  if next_depth > max_type_depth() { #err(#codec("ZirType nesting exceeds max depth")) } else if next_pending
+    > reader_remaining(st.r) { #err(#codec("ZirType child count exceeds remaining payload")) } else {
     w1 = st.work.push(finish);
     w2 = loop i {
       initial .acc = w1;
       while i < count;
       acc' = acc.push(#readOne);
     }.acc;
-    st with { work = w2, open_depth = next_depth }
+    st with { work = w2, open_depth = next_depth, pending_reads = next_pending }
   }
 }
 
@@ -409,7 +413,10 @@ local pop_ty(vals: [ZirType]) -> ([ZirType], ZirType) | #err(ThetaError) {
 local step_ty_build(st: TyDecState, step: TyBuild) -> TyDecState | #err(ThetaError) {
   next_d = if st.open_depth > 0 then st.open_depth - 1 else 0;
   match step {
-    #readOne -> decode_ty_tag(st),
+    #readOne -> {
+      rem_reads = if st.pending_reads > 0 then st.pending_reads - 1 else 0;
+      decode_ty_tag(st with { pending_reads = rem_reads })
+    },
     #finishTuple(n) -> {
       (rem, items) = drain_tys(st.vals, n);
       st with { vals = rem.push(#tuple(items)), open_depth = next_d }
@@ -468,7 +475,7 @@ local step_ty_build(st: TyDecState, step: TyBuild) -> TyDecState | #err(ThetaErr
 /// Triple `(Reader, StringInterner, ZirType)`, or `#err(ThetaError)`.
 decode_zir_type(r: Reader, interner: StringInterner) -> (Reader, StringInterner, ZirType) | #err(ThetaError) {
   empty_w: [TyBuild] = [];
-  init = TyDecState(r:, interner:, work: [#readOne], vals: [], open_depth: 0);
+  init = TyDecState(r:, interner:, work: [#readOne], vals: [], open_depth: 0, pending_reads: 1);
   res = loop {
     initial .st = init;
     initial .failed = false;

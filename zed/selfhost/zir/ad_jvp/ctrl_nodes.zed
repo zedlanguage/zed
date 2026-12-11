@@ -106,7 +106,7 @@ local translate_const(
   fact = match zir_edge_fact(st.src, orig_out) { #none -> edge_fact_unknown(), #some(ef) -> ef };
   em = jb_emit_const(ex[0], jvp_rid, cval, fact, span);
   tan_ty = tangent_zir_type(fact.ty);
-  tan: TangentVal = if is_differentiable_zir_type(fact.ty) then #zero else #unit;
+  tan: TangentVal = if is_differentiable_zir_type(tan_ty) then #zero else #unit;
   jvp_record_dual(st with { builder = em[0] }, orig_out, em[1], tan, tan_ty)
 }
 

@@ -1,0 +1,296 @@
+//! Shared attached-plan builder hooks, compaction remapping, and `#collPatch` metadata helpers.
+//!
+//! Mirrors: crates/zed-zir/src/attached_plans.rs
+
+import zir.arr.{OptInt};
+
+import zir.builder.{ModuleBuilder};
+
+import zir.bytes.{int_fits_i64};
+
+import zir.frames.{FrameWindowPlan};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{FuncId, ValueId};
+
+import zir.keypath.{key_step_dynamic_value};
+
+import zir.patch.{DynamicPatchSpec, PatchPlan, SplicePlan};
+
+import zir.stream_ir.{StreamPlan};
+
+import zir.theta.{ThetaLoopPlan};
+
+/// Mode flag bit `0` on `#collPatch`: atomic-wave `splice`.
+coll_patch_flag_splice() -> int = 1;
+
+/// Mode flag bit `1` on `#collPatch`: nested ranked edit maps.
+coll_patch_flag_ranked() -> int = 2;
+
+/// Mode flag bit `2` on `#collPatch`: ordered `[Edit(V)]` arrays.
+coll_patch_flag_array_edits() -> int = 4;
+
+/// Mode flag bit `3` on `#collPatch`: runtime `#outOfBounds` pre-validation.
+coll_patch_flag_check_oob() -> int = 8;
+
+/// Mode flag bit `4` on `#collPatch`: target is a keyed map.
+coll_patch_flag_map() -> int = 16;
+
+/// Mode flag bit `5` on `#collPatch`: delta may contain `#update` callbacks.
+coll_patch_flag_may_update() -> int = 32;
+
+/// Attaches a validated `ThetaLoopPlan` to builder `b`.
+builder_attach_theta_plan(b: ModuleBuilder, plan: ThetaLoopPlan) -> ModuleBuilder {
+  m = b.module;
+  b with { module = m with { theta_plans = m.theta_plans.push(plan) } }
+}
+
+/// Attaches a validated `FrameWindowPlan` to builder `b`.
+builder_attach_frame_plan(b: ModuleBuilder, plan: FrameWindowPlan) -> ModuleBuilder {
+  m = b.module;
+  b with { module = m with { frame_plans = m.frame_plans.push(plan) } }
+}
+
+/// Attaches a validated `PatchPlan` to builder `b`.
+builder_attach_patch_plan(b: ModuleBuilder, plan: PatchPlan) -> ModuleBuilder {
+  m = b.module;
+  b with { module = m with { patch_plans = m.patch_plans.push(plan) } }
+}
+
+/// Attaches a validated `SplicePlan` to builder `b`.
+builder_attach_splice_plan(b: ModuleBuilder, plan: SplicePlan) -> ModuleBuilder {
+  m = b.module;
+  b with { module = m with { splice_plans = m.splice_plans.push(plan) } }
+}
+
+/// Attaches a validated `StreamPlan` to builder `b`.
+builder_attach_stream_plan(b: ModuleBuilder, plan: StreamPlan) -> ModuleBuilder {
+  m = b.module;
+  b with { module = m with { stream_plans = m.stream_plans.push(plan) } }
+}
+
+/// Extends all static attached plan tables of builder `b` from `src`.
+builder_extend_static_plans(b: ModuleBuilder, src: ZirModule) -> ModuleBuilder {
+  m0 = b.module;
+  thetas = loop i {
+    initial .acc = m0.theta_plans;
+    while i < src.theta_plans.len;
+    acc' = match src.theta_plans[i] { #outOfBounds -> acc, p -> acc.push(p) };
+  }.acc;
+  frames = loop i {
+    initial .acc = m0.frame_plans;
+    while i < src.frame_plans.len;
+    acc' = match src.frame_plans[i] { #outOfBounds -> acc, p -> acc.push(p) };
+  }.acc;
+  patches = loop i {
+    initial .acc = m0.patch_plans;
+    while i < src.patch_plans.len;
+    acc' = match src.patch_plans[i] { #outOfBounds -> acc, p -> acc.push(p) };
+  }.acc;
+  splices = loop i {
+    initial .acc = m0.splice_plans;
+    while i < src.splice_plans.len;
+    acc' = match src.splice_plans[i] { #outOfBounds -> acc, p -> acc.push(p) };
+  }.acc;
+  streams = loop i {
+    initial .acc = m0.stream_plans;
+    while i < src.stream_plans.len;
+    acc' = match src.stream_plans[i] { #outOfBounds -> acc, p -> acc.push(p) };
+  }.acc;
+  b with {
+    module = m0 with {
+      theta_plans = thetas,
+      frame_plans = frames,
+      patch_plans = patches,
+      splice_plans = splices,
+      stream_plans = streams,
+    },
+  }
+}
+
+/// Remaps a `DynamicPatchSpec` through `map_val` and `map_func`.
+local remap_dynamic_spec_opt(
+  spec: DynamicPatchSpec,
+  map_val: ValueId -> OptInt,
+  map_func: FuncId -> OptInt,
+) -> #none | #some(DynamicPatchSpec) {
+  match map_val(spec.delta_src) {
+    #none -> #none,
+    #some(delta_src) -> {
+      upd_res: #ok(OptInt) | #drop = match spec.update_lambda {
+        #none -> #ok(#none),
+        #some(fid) -> match map_func(fid) { #none -> #drop, #some(nf) -> #ok(#some(nf)) },
+      };
+      match upd_res {
+        #drop -> #none,
+        #ok(update_lambda) -> {
+          (base_ve, post_ve) = match (spec.base_version_edge, spec.post_version_edge) {
+            (#some(bv), #some(pv)) -> match (map_val(bv), map_val(pv)) {
+              (#some(nb), #some(np)) -> if nb != np && nb != delta_src && np != delta_src {
+                (#some(nb), #some(np))
+              } else { (#none, #none) },
+              _ -> (#none, #none),
+            },
+            _ -> (#none, #none),
+          };
+          #some(
+            spec with {
+              delta_src = delta_src,
+              update_lambda = update_lambda,
+              base_version_edge = base_ve,
+              post_version_edge = post_ve,
+            },
+          )
+        },
+      }
+    },
+  }
+}
+
+/// Copies and remaps all specialized attached plan tables from `src` into `dst`.
+copy_attached_plans(
+  src: ZirModule,
+  dst: ZirModule,
+  map_val: ValueId -> OptInt,
+  map_func: FuncId -> OptInt,
+) -> ZirModule {
+  thetas = loop i {
+    initial .acc = dst.theta_plans;
+    while i < src.theta_plans.len;
+    acc' = match src.theta_plans[i] { #outOfBounds -> acc, p -> acc.push(p) };
+  }.acc;
+  frames = loop i {
+    initial .acc = dst.frame_plans;
+    while i < src.frame_plans.len;
+    acc' = match src.frame_plans[i] { #outOfBounds -> acc, p -> acc.push(p) };
+  }.acc;
+  streams = loop i {
+    initial .acc = dst.stream_plans;
+    while i < src.stream_plans.len;
+    acc' = match src.stream_plans[i] { #outOfBounds -> acc, p -> acc.push(p) };
+  }.acc;
+  patches = loop i {
+    initial .acc = dst.patch_plans;
+    while i < src.patch_plans.len;
+    acc' = match src.patch_plans[i] {
+      #outOfBounds -> acc,
+      plan -> match plan.dynamic_delta {
+        #none -> acc.push(plan),
+        #some(spec) -> match remap_dynamic_spec_opt(spec, map_val, map_func) {
+          #none -> acc,
+          #some(remapped) -> acc.push(plan with { dynamic_delta = #some(remapped) }),
+        },
+      },
+    };
+  }.acc;
+  splices = loop i {
+    initial .acc = dst.splice_plans;
+    while i < src.splice_plans.len;
+    acc' = match src.splice_plans[i] {
+      #outOfBounds -> acc,
+      plan -> match plan.inner.dynamic_delta {
+        #none -> acc.push(plan),
+        #some(spec) -> match remap_dynamic_spec_opt(spec, map_val, map_func) {
+          #none -> acc,
+          #some(remapped) -> {
+            in1 = plan.inner with { dynamic_delta = #some(remapped) };
+            acc.push(plan with { inner = in1 })
+          },
+        },
+      },
+    };
+  }.acc;
+  dst with {
+    theta_plans = thetas,
+    frame_plans = frames,
+    stream_plans = streams,
+    patch_plans = patches,
+    splice_plans = splices,
+  }
+}
+
+/// Copies and remaps all specialized attached plan tables from `src` into `b`.
+copy_attached_plans_into_builder(
+  src: ZirModule,
+  b: ModuleBuilder,
+  map_val: ValueId -> OptInt,
+  map_func: FuncId -> OptInt,
+) -> ModuleBuilder {
+  b with { module = copy_attached_plans(src, b.module, map_val, map_func) }
+}
+
+/// Appends one `DynamicPatchSpec`'s value dependencies onto `acc`.
+local push_dyn_spec_deps(acc: [ValueId], spec: DynamicPatchSpec) -> [ValueId] {
+  a1 = acc.push(spec.delta_src);
+  a2 = match spec.base_version_edge { #none -> a1, #some(v) -> a1.push(v) };
+  match spec.post_version_edge { #none -> a2, #some(v) -> a2.push(v) }
+}
+
+/// Collects all `ValueId`s referenced by keypaths or dynamic patch/splice plans.
+collect_metadata_value_deps(m: ZirModule) -> [ValueId] {
+  kdeps = loop i {
+    initial .acc: [ValueId] = [];
+    while i < m.keypaths.len;
+    acc' = match m.keypaths[i] {
+      #outOfBounds -> acc,
+      kp -> {
+        a0 = match kp.source { #none -> acc, #some(sv) -> acc.push(sv) };
+        loop j {
+          initial .a1 = a0;
+          while j < kp.keypath.steps.len;
+          a1' = match kp.keypath.steps[j] {
+            #outOfBounds -> a1,
+            st -> match key_step_dynamic_value(st) { #none -> a1, #some(dv) -> a1.push(dv) },
+          };
+        }.a1
+      },
+    };
+  }.acc;
+  pdeps = loop i {
+    initial .acc = kdeps;
+    while i < m.patch_plans.len;
+    acc' = match m.patch_plans[i] {
+      #outOfBounds -> acc,
+      p -> match p.dynamic_delta { #none -> acc, #some(sp) -> push_dyn_spec_deps(acc, sp) },
+    };
+  }.acc;
+  loop i {
+    initial .acc = pdeps;
+    while i < m.splice_plans.len;
+    acc' = match m.splice_plans[i] {
+      #outOfBounds -> acc,
+      s -> match s.inner.dynamic_delta { #none -> acc, #some(sp) -> push_dyn_spec_deps(acc, sp) },
+    };
+  }.acc
+}
+
+/// Returns `true` unless `inputs[2]` proves `#update` callbacks cannot occur.
+coll_patch_may_update(m: ZirModule, inputs: [ValueId]) -> bool {
+  if inputs.len <= 2 { true } else {
+    vid = inputs[2] else #outOfBounds -> -1;
+    if vid < 0 || vid >= m.values.len { true } else {
+      match m.values[vid] {
+        #outOfBounds -> true,
+        vdef -> match vdef.origin {
+          #regionParam(_, _) -> true,
+          #nodeOutput(nid, _) -> if nid < 0 || nid >= m.nodes.len { true } else {
+            match m.nodes[nid] {
+              #outOfBounds -> true,
+              nd -> match nd.kind {
+                #constVal(cid) -> if cid < 0 || cid >= m.consts.len { true } else {
+                  match m.consts[cid] {
+                    #outOfBounds -> true,
+                    #int(f) -> !(int_fits_i64(f) && bitAnd(f, coll_patch_flag_may_update()) == 0),
+                    _ -> true,
+                  }
+                },
+                _ -> true,
+              },
+            }
+          },
+        },
+      }
+    }
+  }
+}

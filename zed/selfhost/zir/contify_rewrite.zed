@@ -5,7 +5,19 @@
 //! `rewrite_all_functions`, `drain_stack`, `step_region`, `dispatch_node`). The rewriter state, its frame
 //! types, and its small accessor methods live in `zir.contify_rewrite_types`.
 
-import zir.builder.{builder_begin_function, builder_finish, builder_new, builder_set_entry};
+import zir.builder.{
+  builder_begin_function,
+  builder_finish,
+  builder_new,
+  builder_record_memoized,
+  builder_set_entry,
+};
+
+import zir.ffi_meta_mod.{builder_copy_ffi_metadata_from};
+
+import zir.intrinsics_tiers_mod.{remap_intrinsics_metadata};
+
+import zir.linalg_ad_meta_mod.{remap_linalg_ad_metadata};
 
 import zir.contify_ctrl.{rewriter_emit_simple_node};
 
@@ -58,7 +70,7 @@ import zir.ir_ops.{NodeKind};
 
 import intern.interner.{sym_id};
 
-import zir.arr.{fill_opt_ints, set_opt_int};
+import zir.arr.{OptInt, fill_opt_ints, set_opt_int};
 
 import span.types.{Span, span_synthetic};
 
@@ -73,7 +85,20 @@ rewrite_module(module: ZirModule, planned: PlannedContify) -> ZirModule | #err(Z
   #err(e) -> #err(e),
   rw -> {
     rw1 = rewriter_rewrite_all_functions(rw);
-    match rw1.first_err { #some(e) -> #err(e), #none -> builder_finish(rw1.builder) }
+    match rw1.first_err {
+      #some(e) -> #err(e),
+      #none -> {
+        func_remap = loop i {
+          initial .acc: [OptInt] = [];
+          while i < rw1.func_map.len;
+          acc' = acc.push(#some(rw1.func_map[i] else #outOfBounds -> 0));
+        }.acc;
+        b_ffi = builder_copy_ffi_metadata_from(rw1.builder, module, func_remap);
+        out0 = builder_finish(b_ffi);
+        out1 = remap_intrinsics_metadata(module, func_remap, out0);
+        remap_linalg_ad_metadata(module, func_remap, out1)
+      },
+    }
   },
 };
 
@@ -128,10 +153,18 @@ rewriter_new(src: ZirModule, planned: PlannedContify) -> Rewriter | #err(ZirErro
         #some(e) -> builder_set_entry(fin.b, fin.func_map[e] else #outOfBounds -> 0),
         #none -> fin.b,
       };
+      b3 = loop i {
+        initial .cur = b2;
+        while i < src.memoized_funcs.len;
+        old_f = src.memoized_funcs[i] else #outOfBounds -> -1;
+        cur' = if old_f >= 0 && old_f < fin.func_map.len {
+          builder_record_memoized(cur, fin.func_map[old_f] else #outOfBounds -> 0)
+        } else { cur };
+      }.cur;
       Rewriter(
         src:,
         planned:,
-        builder: b2,
+        builder: b3,
         first_err: #none,
         exits: exit_table_new(),
         func_map: fin.func_map,

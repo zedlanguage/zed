@@ -18,9 +18,9 @@ import zir.ad_vjp.builder.{vb_emit_prim_ty, vb_set_region_results};
 
 import zir.ad_vjp.cotan.{
   CotanVal,
+  cotan_map_add_contrib,
   cotan_map_get,
   cotan_map_new,
-  cotan_map_seed,
   cotan_type_for,
   materialize_cotan,
   pack_tuple_values,
@@ -384,23 +384,21 @@ translate_theta_vjp_step(
         out' = out.push(cotan_type_for(t, st1.slice_has_kinks, nd));
       }.out;
       unp_b = unpack_tuple_values(st1.builder, dst_rid, bar_packed_param, state_ctys, ret_span);
-      cotans0 = loop i {
+      seeded = loop i {
+        initial .cur_st = st1 with { builder = unp_b.b };
         initial .c = cotan_map_new();
         while i < carried_orig.len && i < unp_b.vals.len && i < state_ctys.len;
         cv_orig = carried_orig[i] else #outOfBounds -> 0;
         bv = unp_b.vals[i] else #outOfBounds -> 0;
         cty = state_ctys[i] else #outOfBounds -> #unit;
-        cv: CotanVal = if is_differentiable_zir_type(vjp_orig_ty(st1, cv_orig)) { #val(bv) } else { #unit };
-        c' = cotan_map_seed(c, cv_orig, cv, cty);
-      }.c;
+        is_diff = is_differentiable_zir_type(vjp_orig_ty(cur_st, cv_orig));
+        cv: CotanVal = if is_diff { #val(bv) } else { #unit };
+        added = cotan_map_add_contrib(c, cur_st, dst_rid, cv_orig, cv, cty, ret_span);
+        cur_st' = added[0];
+        c' = added[1];
+      };
       rcx = RevCtx(rev_rid: dst_rid, primal_map: fwd.local_primals, pb_map: fwd.node_pullbacks);
-      match run_reverse_nodes(
-        st1 with { builder = unp_b.b },
-        rcx,
-        orig_nodes,
-        fwd.local_cap_lambdas,
-        cotans0,
-      ) {
+      match run_reverse_nodes(seeded.cur_st, rcx, orig_nodes, fwd.local_cap_lambdas, seeded.c) {
         #err(e) -> #err(e),
         #ok(rev) -> {
           mat = loop i {

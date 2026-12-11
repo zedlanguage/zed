@@ -11,11 +11,7 @@ import zir.ir_ids.{FuncId, RegionId};
 
 import zir.ir_ops.{IdSpan, NodeKind};
 
-import zir.tree_shake.reach_callees.{
-  build_region_patch_callees,
-  build_tier_variant_callees,
-  check_table_invariants,
-};
+import zir.tree_shake.reach_callees.{build_extra_callees, build_region_patch_callees, check_table_invariants};
 
 import zir.tree_shake.types.{Reachability, TreeShakeRoots};
 
@@ -98,12 +94,17 @@ local seed_root_funcs(m: ZirModule, roots: TreeShakeRoots, work: ReachWork) -> #
   | #err(ZirError) = match roots {
   #explicit(explicit_roots) -> enqueue_func_slice(explicit_roots, m.funcs.len, work),
   #entryAndExported -> {
-    // The entry comes first, then every exported function in arena order.
-    fids = loop fid {
+    // Entry first, then exported functions in arena order, then `@export("c")` functions.
+    fids0 = loop fid {
       initial .out: [FuncId] = match m.entry { #none -> [], #some(entry) -> [entry] };
       while fid < m.funcs.len;
       exported = match m.funcs[fid] { #outOfBounds -> false, fdef -> fdef.exported };
       out' = if exported then out.push(fid) else out;
+    }.out;
+    fids = loop i {
+      initial .out = fids0;
+      while i < m.c_exports.len;
+      out' = match m.c_exports[i] { #outOfBounds -> out, exp -> out.push(exp.func) };
     }.out;
     enqueue_func_slice(fids, m.funcs.len, work)
   },
@@ -359,9 +360,9 @@ compute_reachability(m: ZirModule, roots: TreeShakeRoots) -> #ok(Reachability)
       #err(e) -> #err(e),
       #ok(seeded) -> match build_region_patch_callees(m) {
         #err(e) -> #err(e),
-        #ok(patch_callees) -> match build_tier_variant_callees(m) {
+        #ok(patch_callees) -> match build_extra_callees(m) {
           #err(e) -> #err(e),
-          #ok(tier_callees) -> drain_func_queue(m, patch_callees, tier_callees, seeded),
+          #ok(extra_callees) -> drain_func_queue(m, patch_callees, extra_callees, seeded),
         },
       },
     }

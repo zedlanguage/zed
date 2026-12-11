@@ -1,0 +1,127 @@
+//! Core data model and magic prefix for canonical dynamic runtime type-test ZIR descriptors.
+//!
+//! Mirrors: crates/zed-zir/src/type_test.rs
+
+import zir.arr.{OptInt};
+
+/// 8-byte domain-separated magic prefix `b"ZEDTY\x01\x00\x00"`.
+type_test_spec_magic_bytes() -> [int] = [90, 69, 68, 84, 89, 1, 0, 0];
+
+/// Primitive or compound value carrier tested at runtime (`0..=17`).
+type TypeTestCarrier = #unit
+  | #bool
+  | #int
+  | #rat
+  | #float
+  | #utf8String
+  | #bytes
+  | #array
+  | #set
+  | #map
+  | #range
+  | #intervalSet
+  | #record
+  | #tuple
+  | #fnVal
+  | #anyAtom
+  | #any
+  | #never;
+
+/// Returns the canonical wire byte tag (`0..=17`) for `c`.
+type_test_carrier_tag(c: TypeTestCarrier) -> int = match c {
+  #unit -> 0,
+  #bool -> 1,
+  #int -> 2,
+  #rat -> 3,
+  #float -> 4,
+  #utf8String -> 5,
+  #bytes -> 6,
+  #array -> 7,
+  #set -> 8,
+  #map -> 9,
+  #range -> 10,
+  #intervalSet -> 11,
+  #record -> 12,
+  #tuple -> 13,
+  #fnVal -> 14,
+  #anyAtom -> 15,
+  #any -> 16,
+  #never -> 17,
+};
+
+/// Ordered lookup table mapping wire bytes `0..=17` to `TypeTestCarrier`.
+local carrier_table() -> [TypeTestCarrier] = [
+  #unit,
+  #bool,
+  #int,
+  #rat,
+  #float,
+  #utf8String,
+  #bytes,
+  #array,
+  #set,
+  #map,
+  #range,
+  #intervalSet,
+  #record,
+  #tuple,
+  #fnVal,
+  #anyAtom,
+  #any,
+  #never,
+];
+
+/// Decodes a wire carrier tag byte into `TypeTestCarrier`, or `#none`.
+type_test_carrier_from_u8(raw: int) -> #none | #some(TypeTestCarrier) {
+  if raw < 0 || raw > 17 { #none } else {
+    tbl = carrier_table();
+    #some(tbl[raw] else #outOfBounds -> #unit)
+  }
+}
+
+/// Closed inclusive `i64` interval `(lo, hi)` inside `#intSet`.
+struct TypeTestIntInterval { lo: int, hi: int }
+
+/// Record field requirement `(field_sym, node_idx)` inside `#record`.
+struct TypeTestFieldReq { field_sym: int, node_idx: int }
+
+/// Flat arena predicate node inside `TypeTestSpec` (zero recursive pointers).
+type TypeTestNode = #carrier(TypeTestCarrier)
+  | #boolLit(bool)
+  | #intBound(OptInt, OptInt)
+  | #intMod(int, int)
+  | #intSet([TypeTestIntInterval])
+  | #floatBound(OptInt, OptInt, bool)
+  | #atomTag(int)
+  | #atomBare(int)
+  | #atomPayload(int, int)
+  | #tuple([int])
+  | #record([TypeTestFieldReq], bool)
+  | #array(int)
+  | #union([int])
+  | #inter([int])
+  | #not(int);
+
+/// Self-contained iterative runtime type-test descriptor.
+struct TypeTestSpec { negated: bool, root: int, nodes: [TypeTestNode] }
+
+/// Builds a single-node carrier `TypeTestSpec`.
+type_test_spec_carrier(carrier: TypeTestCarrier, negated: bool) -> TypeTestSpec {
+  TypeTestSpec(negated:, root: 0, nodes: [#carrier(carrier)])
+}
+
+/// Returns `true` when `bytes` starts with `type_test_spec_magic_bytes()`.
+is_type_test_spec_bytes(bytes: [int]) -> bool {
+  magic = type_test_spec_magic_bytes();
+  if bytes.len < 8 { false } else {
+    loop i {
+      initial .ok = true;
+      while i < 8 && ok;
+      b = bytes[i] else #outOfBounds -> -1;
+      m = magic[i] else #outOfBounds -> -2;
+      if b != m {
+        ok' = false;
+      };
+    }.ok
+  }
+}

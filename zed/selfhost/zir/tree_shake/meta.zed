@@ -18,9 +18,13 @@ import zir.par_fork.{DagChunkMeta, DagSchedulePlan};
 
 import zir.remap.{NodeRemapInfo};
 
+import zir.ffi_meta_mod.{remap_ffi_metadata};
+
 import zir.intrinsics_tiers_mod.{remap_intrinsics_metadata};
 
 import zir.ir_ids.{ValueId};
+
+import zir.linalg_ad_meta_mod.{remap_linalg_ad_metadata};
 
 import zir.tree_shake.meta_plans.{
   remap_live_value_or_err,
@@ -132,7 +136,9 @@ remap_metadata_and_plans(m: ZirModule, maps: RemapTables, shaken: ZirModule) -> 
                 frame_plans = m.frame_plans,
                 stream_plans = m.stream_plans,
               };
-              #ok(remap_intrinsics_metadata(m, maps.funcs, next))
+              m1 = remap_intrinsics_metadata(m, maps.funcs, next);
+              m2 = remap_ffi_metadata(m, maps.funcs, m1);
+              #ok(remap_linalg_ad_metadata(m, maps.funcs, m2))
             },
           },
         },

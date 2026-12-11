@@ -1,0 +1,77 @@
+//! Bit-level flag encoding shared across ZIR passes for `#parFold` `(coll, flags_const)`.
+//!
+//! Mirrors: crates/zed-zir/src/par_fold_flags.rs
+
+/// Combiner opcode for addition (`+`, `1`).
+par_fold_op_add() -> int = 1;
+
+/// Combiner opcode for multiplication (`*`, `2`).
+par_fold_op_mul() -> int = 2;
+
+/// Combiner opcode for minimum (`min`, `3`).
+par_fold_op_min() -> int = 3;
+
+/// Combiner opcode for maximum (`max`, `4`).
+par_fold_op_max() -> int = 4;
+
+/// Combiner opcode for boolean conjunction (`&&`, `5`).
+par_fold_op_and() -> int = 5;
+
+/// Combiner opcode for boolean disjunction (`||`, `6`).
+par_fold_op_or() -> int = 6;
+
+/// Combiner opcode for bitwise AND (`7`).
+par_fold_op_bit_and() -> int = 7;
+
+/// Combiner opcode for bitwise OR (`8`).
+par_fold_op_bit_or() -> int = 8;
+
+/// Combiner opcode for bitwise XOR (`9`).
+par_fold_op_bit_xor() -> int = 9;
+
+/// Evaluation policy: canonical balanced binary-decomposition tree (`0`).
+par_fold_policy_canonical_tree() -> int = 0;
+
+/// Evaluation policy: Neumaier compensated canonical tree (`1`).
+par_fold_policy_compensated_f64() -> int = 1;
+
+/// Evaluation policy: exact 34-limb superaccumulator (`2`).
+par_fold_policy_exact_f64() -> int = 2;
+
+/// Element carrier hint: infer dynamically (`0`).
+par_fold_carrier_auto() -> int = 0;
+
+/// Element carrier hint: exact integer `int` (`1`).
+par_fold_carrier_int() -> int = 1;
+
+/// Element carrier hint: IEEE 754 `f64` (`2`).
+par_fold_carrier_f64() -> int = 2;
+
+/// Element carrier hint: boolean `bool` (`3`).
+par_fold_carrier_bool() -> int = 3;
+
+/// Flag bit (`256 = 1 << 8`) instructing `#parFold` to return `#empty` on empty input.
+flag_empty_atom() -> int = 256;
+
+/// Decoded `#parFold` descriptor carried in operand `1`.
+struct ParFoldFlags { op: int, policy: int, carrier: int, empty_returns_atom: bool }
+
+/// Encodes `f` into its canonical packed 9-bit non-negative integer flag word.
+par_fold_flags_encode(f: ParFoldFlags) -> int {
+  base = bitOr(bitAnd(f.op, 15), bitOr(shl(bitAnd(f.policy, 3), 4), shl(bitAnd(f.carrier, 3), 6)));
+  if f.empty_returns_atom then bitOr(base, flag_empty_atom()) else base
+}
+
+/// Decodes packed flag word `raw`, returning `#none` if any unknown or invalid bits are set.
+par_fold_flags_decode(raw: int) -> #none | #some(ParFoldFlags) {
+  if raw < 0 || raw > 511 { #none } else {
+    op = bitAnd(raw, 15);
+    policy = bitAnd(shr(raw, 4), 3);
+    carrier = bitAnd(shr(raw, 6), 3);
+    if op < par_fold_op_add() || op > par_fold_op_bit_xor() || policy > par_fold_policy_exact_f64() {
+      #none
+    } else {
+      #some(ParFoldFlags(op:, policy:, carrier:, empty_returns_atom: bitAnd(raw, flag_empty_atom()) != 0))
+    }
+  }
+}

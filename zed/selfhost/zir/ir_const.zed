@@ -1,0 +1,37 @@
+//! Compact `FuncId`-list remapping and `@memoized` BLAKE3 digest mixing helpers for ZIR.
+//!
+//! Mirrors: crates/zed-zir/src/ir_const.rs
+
+import hash.digest.{Digest};
+
+import hash.hasher.{hasher_new};
+
+import zir.arr.{OptInt};
+
+import zir.ir_ids.{FuncId};
+
+/// Mixes `@memoized` function IDs into `base` under tag `0xA8`, or returns `base` if empty.
+mix_memoized_digest(base: Digest, funcs: [FuncId]) -> Digest {
+  if funcs.len == 0 { base } else {
+    // Domain tag `0xA8 = 168` followed by base digest, count, and each `FuncId`.
+    h0 = hasher_new(#zir).write_tag(168).write_digest(base).write_u64(funcs.len);
+    h1 = loop i {
+      initial .h = h0;
+      while i < funcs.len;
+      fid = funcs[i] else #outOfBounds -> 0;
+      h' = h.write_u32(fid);
+    }.h;
+    h1.finish
+  }
+}
+
+/// Appends every surviving remapped `FuncId` from `src` onto `dst` through `func_remap`.
+remap_func_id_list(src: [FuncId], func_remap: [OptInt], dst: [FuncId]) -> [FuncId] {
+  loop i {
+    initial .acc = dst;
+    while i < src.len;
+    fid = src[i] else #outOfBounds -> -1;
+    mapped = if fid < 0 then #none else (func_remap[fid] else #outOfBounds -> #none);
+    acc' = match mapped { #some(nf) -> acc.push(nf), #none -> acc };
+  }.acc
+}

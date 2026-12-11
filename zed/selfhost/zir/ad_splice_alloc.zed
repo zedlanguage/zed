@@ -1,0 +1,310 @@
+//! Arena pre-allocation and entity population helpers backing `zir.ad_splice`.
+//!
+//! Mirrors: crates/zed-zir/src/ad_splice.rs
+
+import span.types.{span_synthetic};
+
+import zir.ad_splice_kind.{SpliceMaps, copy_mapped_pool, map_spliced_kind, splice_u32_idx};
+
+import zir.arr.{get_int};
+
+import zir.error.{ZirError};
+
+import zir.facts.{AliasClass, EdgeFact, edge_fact_unknown};
+
+import zir.ir.{Node, Region, ValueDef, ValueOrigin, ZirModule, zir_node_inputs, zir_node_outputs};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+import zir.ir_ops.{id_span_empty};
+
+/// Bounds-checked `RC=1` in-place setter on `[Region]`.
+local set_region(rs: [Region], idx: int, v: Region) -> [Region] {
+  emp: [Region] = [];
+  if idx >= 0 && idx < rs.len then (rs.set(idx, v) else #outOfBounds -> emp) else rs
+}
+
+/// Bounds-checked `RC=1` in-place setter on `[Node]`.
+local set_node(ns: [Node], idx: int, v: Node) -> [Node] {
+  emp: [Node] = [];
+  if idx >= 0 && idx < ns.len then (ns.set(idx, v) else #outOfBounds -> emp) else ns
+}
+
+/// Bounds-checked `RC=1` in-place setter on `[EdgeFact]`.
+local set_fact(fs: [EdgeFact], idx: int, v: EdgeFact) -> [EdgeFact] {
+  emp: [EdgeFact] = [];
+  if idx >= 0 && idx < fs.len then (fs.set(idx, v) else #outOfBounds -> emp) else fs
+}
+
+/// Allocates one mapped `ValueDef` and parallel `EdgeFact` in `dst`.
+local push_mapped_value(
+  src: ZirModule,
+  dst: ZirModule,
+  drid: RegionId,
+  svid: ValueId,
+  origin: ValueOrigin,
+  maps: SpliceMaps,
+) -> #ok((ZirModule, SpliceMaps)) | #err(ZirError) = if svid < 0 || svid >= src.values.len {
+  #err(#valueOutOfBounds(svid, src.values.len))
+} else {
+  match src.values[svid] {
+    #outOfBounds -> #err(#valueOutOfBounds(svid, src.values.len)),
+    sdef -> {
+      dvid = dst.values.len;
+      ef = src.edge_facts[svid] else #outOfBounds -> edge_fact_unknown();
+      dst1 = dst with {
+        values = dst.values.push(ValueDef(region: drid, origin:, name: sdef.name)),
+        edge_facts = dst.edge_facts.push(ef),
+      };
+      maps1 = maps with { values = maps.values.set(svid, dvid), dst_vids = maps.dst_vids.push(dvid) };
+      #ok((dst1, maps1))
+    },
+  }
+};
+
+/// Pre-allocates destination nodes and output values for one source region.
+local prealloc_region_nodes(
+  src: ZirModule,
+  dst0: ZirModule,
+  drid: RegionId,
+  nodes: [NodeId],
+  maps0: SpliceMaps,
+) -> #ok((ZirModule, SpliceMaps)) | #err(ZirError) {
+  st = loop ni {
+    initial .d = dst0;
+    initial .mp = maps0;
+    initial .failed = false;
+    initial .err: ZirError = #emptyGraph;
+    while ni < nodes.len && !failed;
+    snid = get_int(nodes, ni, -1);
+    dnid = d.nodes.len;
+    sp = src.node_spans[snid] else #outOfBounds -> span_synthetic();
+    d_n = d with {
+      nodes = d.nodes.push(
+        Node(region: drid, kind: #returnNode, inputs: id_span_empty(), outputs: id_span_empty()),
+      ),
+      node_spans = d.node_spans.push(sp),
+    };
+    mp_n = mp with { nodes = mp.nodes.set(snid, dnid) };
+    outs: [ValueId] = match zir_node_outputs(src, snid) { #none -> [], #some(xs) -> xs };
+    o_st = loop slot {
+      initial .do = d_n;
+      initial .mo = mp_n;
+      initial .ofail = false;
+      initial .oerr: ZirError = #emptyGraph;
+      while slot < outs.len && !ofail;
+      svid = get_int(outs, slot, -1);
+      match push_mapped_value(src, do, drid, svid, #nodeOutput(dnid, splice_u32_idx(slot)), mo) {
+        #err(e) -> {
+          ofail' = true;
+          oerr' = e;
+        },
+        #ok((do2, mo2)) -> {
+          do' = do2;
+          mo' = mo2;
+        },
+      };
+    };
+    d' = o_st.do;
+    mp' = o_st.mo;
+    if o_st.ofail {
+      failed' = true;
+      err' = o_st.oerr;
+    };
+  };
+  if st.failed then #err(st.err) else #ok((st.d, st.mp))
+}
+
+/// Pre-allocates destination regions, parameters, nodes, and values for `live_regions`.
+prealloc_entities(src: ZirModule, dst0: ZirModule, live_regions: [RegionId], maps0: SpliceMaps) -> #ok(
+  (ZirModule, SpliceMaps),
+)
+  | #err(ZirError) {
+  st = loop ri {
+    initial .d = dst0;
+    initial .mp = maps0;
+    initial .failed = false;
+    initial .err: ZirError = #emptyGraph;
+    while ri < live_regions.len && !failed;
+    srid = get_int(live_regions, ri, -1);
+    if srid < 0 || srid >= src.regions.len {
+      failed' = true;
+      err' = #regionOutOfBounds(srid, src.regions.len);
+    } else {
+      match src.regions[srid] {
+        #outOfBounds -> {
+          failed' = true;
+          err' = #regionOutOfBounds(srid, src.regions.len);
+        },
+        sreg -> {
+          drid = d.regions.len;
+          d1 = d with {
+            regions = d.regions.push(Region(kind: sreg.kind, params: [], nodes: [], results: [])),
+          };
+          mp1 = mp with { regions = mp.regions.set(srid, drid) };
+          p_st = loop idx {
+            initial .dp = d1;
+            initial .mpp = mp1;
+            initial .pf = false;
+            initial .pe: ZirError = #emptyGraph;
+            while idx < sreg.params.len && !pf;
+            svid = get_int(sreg.params, idx, -1);
+            match push_mapped_value(src, dp, drid, svid, #regionParam(drid, splice_u32_idx(idx)), mpp) {
+              #err(e) -> {
+                pf' = true;
+                pe' = e;
+              },
+              #ok((dp2, mpp2)) -> {
+                dp' = dp2;
+                mpp' = mpp2;
+              },
+            };
+          };
+          if p_st.pf {
+            failed' = true;
+            err' = p_st.pe;
+          } else {
+            match prealloc_region_nodes(src, p_st.dp, drid, sreg.nodes, p_st.mpp) {
+              #err(e) -> {
+                failed' = true;
+                err' = e;
+              },
+              #ok((d2, mp2)) -> {
+                d' = d2;
+                mp' = mp2;
+              },
+            };
+          };
+        },
+      };
+    };
+  };
+  if st.failed then #err(st.err) else #ok((st.d, st.mp))
+}
+
+/// Remaps `AliasClass::#region` on freshly spliced values in `O(|subgraph|)`.
+local remap_spliced_aliases(dst: ZirModule, maps: SpliceMaps) -> ZirModule {
+  fs0 = dst.edge_facts;
+  dst0 = dst with { edge_facts = [] };
+  facts = loop i {
+    initial .fs = fs0;
+    while i < maps.dst_vids.len;
+    dvid = get_int(maps.dst_vids, i, -1);
+    fs' = if dvid >= 0 && dvid < fs.len {
+      ef = fs[dvid] else #outOfBounds -> edge_fact_unknown();
+      match ef.alias {
+        #region(old_r) -> {
+          na: AliasClass = match maps.regions.get(old_r) { #notFound -> #unknown, nr -> #region(nr) };
+          set_fact(fs, dvid, ef with { alias = na })
+        },
+        _ -> fs,
+      }
+    } else { fs };
+  }.fs;
+  dst0 with { edge_facts = facts }
+}
+
+/// Maps every handle in `xs` through `id_map` in `O(|xs|)`.
+local map_id_vec(xs: [int], id_map: Map(int, int)) -> [int] = loop i {
+  initial .out: [int] = [];
+  while i < xs.len;
+  k = get_int(xs, i, -1);
+  out' = out.push(id_map.get(k) else #notFound -> 0);
+}.out;
+
+/// Populates one pre-allocated destination node for `snid`.
+local populate_one_node(src: ZirModule, dn: ZirModule, snid: NodeId, mn: SpliceMaps) -> #ok(
+  (ZirModule, SpliceMaps),
+)
+  | #err(ZirError) = match src.nodes[snid] {
+  #outOfBounds -> #ok((dn, mn)),
+  snode -> {
+    s_ins: [ValueId] = match zir_node_inputs(src, snid) { #none -> [], #some(xs) -> xs };
+    s_outs: [ValueId] = match zir_node_outputs(src, snid) { #none -> [], #some(xs) -> xs };
+    vp0 = dn.value_pool;
+    dn0 = dn with { value_pool = [] };
+    match copy_mapped_pool(s_ins, mn.values, vp0, false) {
+      #err(e) -> #err(e),
+      #ok((vp1, in_sp)) -> match copy_mapped_pool(s_outs, mn.values, vp1, false) {
+        #err(e) -> #err(e),
+        #ok((vp2, out_sp)) -> match map_spliced_kind(src, snode.kind, mn, dn0 with { value_pool = vp2 }) {
+          #err(e) -> #err(e),
+          #ok((dkind, mn3, dn3)) -> {
+            dnid = mn3.nodes.get(snid) else #notFound -> -1;
+            dn4 = if dnid >= 0 && dnid < dn3.nodes.len {
+              old_n = dn3.nodes[dnid]
+                else #outOfBounds -> Node(
+                  region: 0,
+                  kind: #returnNode,
+                  inputs: id_span_empty(),
+                  outputs: id_span_empty(),
+                );
+              updated_n = old_n with { kind = dkind, inputs = in_sp, outputs = out_sp };
+              ns0 = dn3.nodes;
+              dn3a = dn3 with { nodes = [] };
+              dn3a with { nodes = set_node(ns0, dnid, updated_n) }
+            } else { dn3 };
+            #ok((dn4, mn3))
+          },
+        },
+      },
+    }
+  },
+};
+
+/// Populates destination regions, nodes, pools, and remapped kinds in `O(|subgraph|)`.
+populate_entities(src: ZirModule, dst0: ZirModule, live_regions: [RegionId], maps0: SpliceMaps) -> #ok(
+  (ZirModule, SpliceMaps),
+)
+  | #err(ZirError) {
+  dst1 = remap_spliced_aliases(dst0, maps0);
+  st = loop ri {
+    initial .d = dst1;
+    initial .mp = maps0;
+    initial .failed = false;
+    initial .err: ZirError = #emptyGraph;
+    while ri < live_regions.len && !failed;
+    srid = get_int(live_regions, ri, -1);
+    (d_next, mp_next, fail_next, err_next) = match src.regions[srid] {
+      #outOfBounds -> (d, mp, false, err),
+      sreg -> {
+        drid = mp.regions.get(srid) else #notFound -> -1;
+        d_reg = if drid >= 0 && drid < d.regions.len {
+          nreg = Region(
+            kind: sreg.kind,
+            params: map_id_vec(sreg.params, mp.values),
+            nodes: map_id_vec(sreg.nodes, mp.nodes),
+            results: map_id_vec(sreg.results, mp.values),
+          );
+          d with { regions = set_region(d.regions, drid, nreg) }
+        } else { d };
+        nst = loop ni {
+          initial .dn = d_reg;
+          initial .mn = mp;
+          initial .nf = false;
+          initial .ne: ZirError = #emptyGraph;
+          while ni < sreg.nodes.len && !nf;
+          snid = get_int(sreg.nodes, ni, -1);
+          match populate_one_node(src, dn, snid, mn) {
+            #err(e) -> {
+              nf' = true;
+              ne' = e;
+            },
+            #ok((dn2, mn2)) -> {
+              dn' = dn2;
+              mn' = mn2;
+            },
+          };
+        };
+        (nst.dn, nst.mn, nst.nf, nst.ne)
+      },
+    };
+    d' = d_next;
+    mp' = mp_next;
+    if fail_next {
+      failed' = true;
+      err' = err_next;
+    };
+  };
+  if st.failed then #err(st.err) else #ok((st.d, st.mp))
+}

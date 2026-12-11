@@ -23,6 +23,8 @@ import zir.validate_ports.consume_hubs.{
 
 import zir.validate_ports.consume_types.{MustConsumeSpec, ValSet};
 
+import zir.port_ops.{atom_bubble_guarded_val};
+
 import ds.id.{fill_ints, set_int};
 
 import intern.interner.{sym_id};
@@ -255,11 +257,19 @@ local collect_node_tag_edges(
       #apply(target) -> add_apply_tag_edges(m, hubs, e, target, ins, outs),
       #gamma(branches) -> {
         brs: [RegionId] = match zir_region_pool_slice(m, branches) { #some(s) -> s, #none -> empty_r };
-        add_tag_edges_all(m, hubs, e, brs, par_node_fwd_inputs(n.kind, ins), outs, plain)
+        active = match atom_bubble_guarded_val(m, nid, brs) {
+          #some(_) -> [get_int(brs, 0, -1)],
+          #none -> brs,
+        };
+        add_tag_edges_all(m, hubs, e, active, par_node_fwd_inputs(n.kind, ins), outs, plain)
       },
       #parBool(_, _, branches) -> {
         brs: [RegionId] = match zir_region_pool_slice(m, branches) { #some(s) -> s, #none -> empty_r };
-        add_tag_edges_all(m, hubs, e, brs, par_node_fwd_inputs(n.kind, ins), outs, plain)
+        active = match atom_bubble_guarded_val(m, nid, brs) {
+          #some(_) -> [get_int(brs, 0, -1)],
+          #none -> brs,
+        };
+        add_tag_edges_all(m, hubs, e, active, par_node_fwd_inputs(n.kind, ins), outs, plain)
       },
       #parFork(_, _, _, _) -> add_par_or_dag_tag_edges(m, hubs, e, n.kind, ins, outs),
       #dagSchedule(_, _, _) -> add_par_or_dag_tag_edges(m, hubs, e, n.kind, ins, outs),

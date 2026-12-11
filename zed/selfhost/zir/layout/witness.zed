@@ -26,7 +26,7 @@ import zir.layout.eval.{FlatLeaf, flatten_leaves};
 
 import zir.layout.swizzle.{layout_swizzle_to_injectivity_cert, layout_swizzle_validate};
 
-import zir.remap_hash.{hash_cert_canonical};
+import zir.remap_hash_cert.{hash_cert_canonical};
 
 import zir.remap.{
   OptOuterAffine,

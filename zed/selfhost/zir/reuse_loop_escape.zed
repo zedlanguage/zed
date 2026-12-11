@@ -100,7 +100,20 @@ compute_escape_fixpoint(m: ZirModule) -> [bool] {
     initial ed: FlowEdges = [];
     while rid < m.regions.len;
     reg = m.regions[rid] else #outOfBounds -> empty_region();
-    seeds: [ValueId] = match reg.kind { #function -> reg.results, #lambda -> reg.results, _ -> [] };
+    is_par_reg = match reg.kind {
+      #parBoolBranch -> true,
+      #parForkBranch -> true,
+      #dagChunk -> true,
+      _ -> false,
+    };
+    seeds: [ValueId] = match reg.kind {
+      #function -> reg.results,
+      #lambda -> reg.results,
+      #parBoolBranch -> reg.results,
+      #parForkBranch -> reg.results,
+      #dagChunk -> reg.results,
+      _ -> [],
+    };
     (e1, q1) = mark_all(seeds, 0, esc, q);
     (esc', q', ed') = loop k {
       initial e = e1;
@@ -108,7 +121,19 @@ compute_escape_fixpoint(m: ZirModule) -> [bool] {
       initial d = ed;
       while k < reg.nodes.len;
       nid = reg.nodes[k] else #outOfBounds -> -1;
-      (e', qq', d') = collect_node_escape_constraints(m, rid, nid, e, qq, d);
+      (e0, qq0) = if is_par_reg {
+        ins: [ValueId] = match zir_node_inputs(m, nid) { #some(xs) -> xs, #none -> [] };
+        loop j {
+          initial ea = e;
+          initial qa = qq;
+          while j < ins.len;
+          iv = ins[j] else #outOfBounds -> -1;
+          outer = match m.values[iv] { #outOfBounds -> false, vd -> vd.region != rid };
+          (ea', qa') = if outer then mark_escaping(iv, ea, qa) else (ea, qa);
+          (ea, qa)
+        }
+      } else { (e, qq) };
+      (e', qq', d') = collect_node_escape_constraints(m, rid, nid, e0, qq0, d);
       (e, qq, d)
     };
     (esc, q, ed)

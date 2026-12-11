@@ -1,0 +1,251 @@
+//! Needed primal math helper and transitive callee collector for forward-mode JVP.
+//!
+//! Mirrors: crates/zed-zir/src/ad_jvp/clone_math.rs
+
+import zir.ad_jvp.shared.{
+  MathCatalogEntry,
+  OptMathOp,
+  jvp_math_catalog_lookup_func,
+  jvp_math_catalog_lookup_op,
+};
+
+import zir.ad_jvp.types.{JvpConfig, jvp_math_catalog_iter_funcs};
+
+import zir.arr.{OptInt, sort_ints};
+
+import zir.ir.{FuncDef, Node, Region, ZirModule};
+
+import zir.ir_ids.{FuncId};
+
+import zir.ir_ops.{IdSpan};
+
+import zir.rc_liveness.order.{collect_child_regions_raw};
+
+import intern.interner.{sym_id};
+
+import span.types.{span_synthetic};
+
+/// One needed primal math helper or transitive callee to clone verbatim.
+struct MathCloneNeed { func: FuncId, op: OptMathOp }
+
+/// Internal seeding accumulator for `collect_needed_math_clones`.
+local struct SeedAcc { seen: Map(int, bool), entries: Map(int, OptMathOp), queue: [int] }
+
+/// Returns a default `FuncDef` for unreachable bounds fallbacks.
+local empty_func() -> FuncDef = FuncDef(name: sym_id(0), body: -1, exported: false, span: span_synthetic());
+
+/// Returns an empty `Region` for unreachable bounds fallbacks.
+local empty_reg() -> Region {
+  e: [int] = [];
+  Region(kind: #function, params: e, nodes: e, results: e)
+}
+
+/// Returns a default `Node` for unreachable bounds fallbacks.
+local empty_node() -> Node = Node(
+  region: 0,
+  kind: #returnNode,
+  inputs: IdSpan(start: 0, len: 0),
+  outputs: IdSpan(start: 0, len: 0),
+);
+
+/// Seeds the catalog function implementing `op` when present and unseen.
+local seed_op(acc: SeedAcc, config: JvpConfig, op: OptMathOp) -> SeedAcc = match op {
+  #none -> acc,
+  #some(mop) -> match jvp_math_catalog_lookup_op(config.math, mop) {
+    #none -> acc,
+    #some(fid) -> if acc.seen.contains(fid) { acc } else {
+      SeedAcc(
+        seen: acc.seen.set(fid, true),
+        entries: acc.entries.set(fid, #some(mop)),
+        queue: acc.queue.push(fid),
+      )
+    },
+  },
+};
+
+/// Seeds `(fid, op)` plus its derivative companion (`sin`/`cos`), skipping `min`/`max`.
+local seed_with_companion(acc: SeedAcc, config: JvpConfig, fid: int, op: OptMathOp) -> SeedAcc = match op {
+  #none -> acc,
+  #some(mop) -> {
+    is_mm = match mop { #min -> true, #max -> true, _ -> false };
+    if is_mm { acc } else {
+      a1 = if acc.seen.contains(fid) { acc } else {
+        SeedAcc(
+          seen: acc.seen.set(fid, true),
+          entries: acc.entries.set(fid, #some(mop)),
+          queue: acc.queue.push(fid),
+        )
+      };
+      match mop {
+        #sin -> seed_op(a1, config, #some(#cos)),
+        #cos -> seed_op(a1, config, #some(#sin)),
+        _ -> a1,
+      }
+    }
+  },
+};
+
+/// Scans reachable target regions, seeding called math ops and `Pow -> Log`.
+local seed_from_targets(src: ZirModule, target_funcs: [int], config: JvpConfig, acc0: SeedAcc) -> SeedAcc {
+  init = loop i {
+    initial .acc = acc0;
+    initial .reg_seen: Map(int, bool) = Map();
+    initial .reg_stack: [int] = [];
+    while i < target_funcs.len;
+    fid = target_funcs[i] else #outOfBounds -> -1;
+    match jvp_math_catalog_lookup_func(config.math, fid) {
+      #some(op) -> {
+        acc' = seed_with_companion(acc, config, fid, #some(op));
+      },
+      #none -> if fid >= 0 && fid < src.funcs.len {
+        body = (src.funcs[fid] else #outOfBounds -> empty_func()).body;
+        if !reg_seen.contains(body) {
+          reg_seen' = reg_seen.set(body, true);
+          reg_stack' = reg_stack.push(body);
+        };
+      },
+    };
+  };
+  loop {
+    initial .acc = init.acc;
+    initial reg_seen = init.reg_seen;
+    initial reg_stack = init.reg_stack;
+    while reg_stack.len > 0;
+    (rest, rid) = reg_stack.pop() else #empty -> (reg_stack, -1);
+    reg = src.regions[rid] else #outOfBounds -> empty_reg();
+    step = loop j {
+      initial .a = acc;
+      initial .rs = reg_seen;
+      initial .stk = rest;
+      while j < reg.nodes.len;
+      nid = reg.nodes[j] else #outOfBounds -> -1;
+      if nid >= 0 && nid < src.nodes.len {
+        nd = src.nodes[nid] else #outOfBounds -> empty_node();
+        match nd.kind {
+          #apply(#direct(callee)) -> {
+            a' = match jvp_math_catalog_lookup_func(config.math, callee) {
+              #none -> a,
+              #some(op) -> seed_with_companion(a, config, callee, #some(op)),
+            };
+          },
+          #prim(#pow) -> {
+            a' = seed_op(a, config, #some(#log));
+          },
+          other -> {
+            kids: [int] = match collect_child_regions_raw(src, other) { #err(_) -> [], xs -> xs };
+            kres = loop k {
+              initial .rs2 = rs;
+              initial .stk2 = stk;
+              while k < kids.len;
+              ch = kids[k] else #outOfBounds -> -1;
+              if !rs2.contains(ch) {
+                rs2' = rs2.set(ch, true);
+                stk2' = stk2.push(ch);
+              };
+            };
+            rs' = kres.rs2;
+            stk' = kres.stk2;
+          },
+        };
+      };
+    };
+    acc' = step.a;
+    reg_seen' = step.rs;
+    reg_stack' = step.stk;
+  }.acc
+}
+
+/// Expands transitive direct callees of all seeded math helpers.
+local expand_transitive_math_callees(src: ZirModule, config: JvpConfig, acc0: SeedAcc) -> SeedAcc {
+  loop {
+    initial .acc = acc0;
+    initial reg_seen: Map(int, bool) = Map();
+    while acc.queue.len > 0;
+    (q_rest, fid) = acc.queue.pop() else #empty -> (acc.queue, -1);
+    a0 = acc with { queue = q_rest };
+    body = if fid >= 0 && fid < src.funcs.len {
+      (src.funcs[fid] else #outOfBounds -> empty_func()).body
+    } else { -1 };
+    empty_s: [int] = [];
+    rs0 = if body >= 0 && !reg_seen.contains(body) then reg_seen.set(body, true) else reg_seen;
+    stk0: [int] = if body >= 0 && !reg_seen.contains(body) then [body] else empty_s;
+    inner = loop {
+      initial .a = a0;
+      initial .rs = rs0;
+      initial stk: [int] = stk0;
+      while stk.len > 0;
+      (s_rest, rid) = stk.pop() else #empty -> (stk, -1);
+      reg = src.regions[rid] else #outOfBounds -> empty_reg();
+      nstep = loop j {
+        initial .a1 = a;
+        initial .rs1 = rs;
+        initial .stk1 = s_rest;
+        while j < reg.nodes.len;
+        nid = reg.nodes[j] else #outOfBounds -> -1;
+        if nid >= 0 && nid < src.nodes.len {
+          nd = src.nodes[nid] else #outOfBounds -> empty_node();
+          match nd.kind {
+            #apply(#direct(callee)) -> if !a1.seen.contains(callee) {
+              a1' = SeedAcc(
+                seen: a1.seen.set(callee, true),
+                entries: a1.entries.set(callee, jvp_math_catalog_lookup_func(config.math, callee)),
+                queue: a1.queue.push(callee),
+              );
+            },
+            other -> {
+              kids: [int] = match collect_child_regions_raw(src, other) { #err(_) -> [], xs -> xs };
+              kres = loop k {
+                initial .rs2 = rs1;
+                initial .stk2 = stk1;
+                while k < kids.len;
+                ch = kids[k] else #outOfBounds -> -1;
+                if !rs2.contains(ch) {
+                  rs2' = rs2.set(ch, true);
+                  stk2' = stk2.push(ch);
+                };
+              };
+              rs1' = kres.rs2;
+              stk1' = kres.stk2;
+            },
+          };
+        };
+      };
+      a' = nstep.a1;
+      rs' = nstep.rs1;
+      stk' = nstep.stk1;
+    };
+    acc' = inner.a;
+    reg_seen' = inner.rs;
+  }.acc
+}
+
+/// Computes the exact sorted set of primal math helpers and transitive callees needed for JVP.
+collect_needed_math_clones(
+  src: ZirModule,
+  root: OptInt,
+  target_funcs: [int],
+  config: JvpConfig,
+) -> [MathCloneNeed] {
+  empty_acc = SeedAcc(seen: Map(), entries: Map(), queue: []);
+  seeded = match root {
+    #none -> {
+      all = jvp_math_catalog_iter_funcs(config.math);
+      loop i {
+        initial .a = empty_acc;
+        while i < all.len;
+        e = all[i] else #outOfBounds -> MathCatalogEntry(func: -1, op: #sin);
+        a' = seed_with_companion(a, config, e.func, #some(e.op));
+      }.a
+    },
+    #some(_) -> seed_from_targets(src, target_funcs, config, empty_acc),
+  };
+  expanded = expand_transitive_math_callees(src, config, seeded);
+  sorted_fids = sort_ints(expanded.entries.keys());
+  loop i {
+    initial .out: [MathCloneNeed] = [];
+    while i < sorted_fids.len;
+    fid = sorted_fids[i] else #outOfBounds -> -1;
+    op = expanded.entries.get(fid) else #notFound -> #none;
+    out' = out.push(MathCloneNeed(func: fid, op:));
+  }.out
+}

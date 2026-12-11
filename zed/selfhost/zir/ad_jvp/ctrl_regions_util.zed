@@ -153,8 +153,7 @@ bind_forwarded_region_params(
     p_vid = jvp_params[offset + i] else #outOfBounds -> 0;
     t_vid = jvp_params[offset + k + i] else #outOfBounds -> 0;
     tty = tan_tys[i] else #outOfBounds -> #unit;
-    orig_ty = match zir_edge_fact(cur.src, orig_pv) { #none -> #unknown, #some(ef) -> ef.ty };
-    tan: TangentVal = if is_differentiable_zir_type(orig_ty) then #val(t_vid) else #unit;
+    tan: TangentVal = if is_differentiable_zir_type(tty) then #val(t_vid) else #unit;
     cur' = jvp_record_dual(cur, orig_pv, p_vid, tan, tty);
   }.cur
 }
@@ -180,8 +179,7 @@ record_paired_outputs(st: JvpState, orig_outputs: [int], jvp_outputs: [int], tan
     py = jvp_outputs[i] else #outOfBounds -> 0;
     dy = jvp_outputs[r + i] else #outOfBounds -> 0;
     tty = tan_tys[i] else #outOfBounds -> #unit;
-    orig_ty = match zir_edge_fact(cur.src, ov) { #none -> #unknown, #some(ef) -> ef.ty };
-    tval: TangentVal = if is_differentiable_zir_type(orig_ty) then #val(dy) else #unit;
+    tval: TangentVal = if is_differentiable_zir_type(tty) then #val(dy) else #unit;
     cur' = jvp_record_dual(cur, ov, py, tval, tty);
   }.cur
 }

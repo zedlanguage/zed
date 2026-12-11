@@ -304,10 +304,12 @@ local validate_stage_kind(stage: StreamStage, stages: [StreamStage]) -> #ok | #e
   sid = stage.id;
   match stage.kind {
     #map(m) -> validate_map_op_and_effect(sid, m.op, stage.effect),
-    #flatMap(fm) -> validate_map_op_and_effect(sid, fm.op, stage.effect),
-    #delay(_, depth) -> if depth <= 0 { #err(#invalidStageConfig(sid, "delay depth must be >= 1")) } else {
-      #ok
-    },
+    #flatMap(fm) -> if fm.fanout_bound > 65536 {
+      #err(#invalidStageConfig(sid, "FlatMap fanout_bound exceeds 65536"))
+    } else { validate_map_op_and_effect(sid, fm.op, stage.effect) },
+    #delay(_, depth) -> if depth <= 0 || depth > 65536 {
+      #err(#invalidStageConfig(sid, "delay depth must be in 1..=65536"))
+    } else { #ok },
     #nestedFixFeedback(_, step_inc) -> if step_inc <= 0 {
       #err(#invalidStageConfig(sid, "nested fix feedback step_inc must be >= 1"))
     } else { #ok },

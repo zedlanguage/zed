@@ -7,6 +7,8 @@
 //!
 //! Mirrors: crates/zed-zir/src/ad_vjp/ctrl_predecl.rs.
 
+import zir.ad_jvp.analyze.{for_each_child_region};
+
 import zir.ad_jvp.shared.{
   JvpMathOp,
   MathCatalogEntry,
@@ -19,7 +21,9 @@ import zir.builder.{ParamSpec, param_spec_new, param_spec_typed};
 
 import zir.facts.{ZirType, edge_fact_typed, edge_fact_unknown};
 
-import zir.ir.{FuncDef, Region, ValueDef, ZirModule, zir_edge_fact};
+import zir.ir.{FuncDef, Node, Region, ValueDef, ZirModule, zir_edge_fact};
+
+import zir.ir_ops.{IdSpan};
 
 import zir.ad_jvp.types.{jvp_math_catalog_iter_funcs};
 
@@ -29,7 +33,7 @@ import zir.ad_vjp.cotan.{cotan_type_for};
 
 import zir.ad_vjp.ctrl_flow.{vjp_primal_zir_type};
 
-import zir.ad_vjp.maps.{iimap_contains, iimap_set};
+import zir.ad_vjp.maps.{iimap_contains, iimap_new, iimap_set};
 
 import zir.ad_vjp.math_wrap.{populate_math_vjp_wrapper};
 
@@ -103,6 +107,72 @@ local value_debug_name(src: ZirModule, vid: int) -> #none | #some(SymId) = if vi
   vd.name
 } else { #none };
 
+/// Expands [cands0] with every transitive direct callee reachable from their bodies in [src].
+local expand_clone_transitive(src: ZirModule, cands0: [CloneCand]) -> [CloneCand] {
+  empty_ids: [int] = [];
+  empty_r = Region(kind: #function, params: empty_ids, nodes: empty_ids, results: empty_ids);
+  sp0 = IdSpan(start: 0, len: 0);
+  empty_n = Node(region: 0, kind: #returnNode, inputs: sp0, outputs: sp0);
+  nf = src.funcs.len;
+  seeded = loop i {
+    initial .seen = iimap_new();
+    initial .q: [int] = [];
+    while i < cands0.len;
+    f = (cands0[i] else #outOfBounds -> CloneCand(func: -1, op: #none)).func;
+    if !iimap_contains(seen, f) {
+      seen' = iimap_set(seen, f, 1);
+      q' = q.push(f);
+    };
+  };
+  loop {
+    initial .out = cands0;
+    initial seen = seeded.seen;
+    initial queue = seeded.q;
+    while queue.len > 0;
+    (q_rest, fid) = queue.pop() else #empty -> (queue, -1);
+    r0: [int] = match func_body(src, fid) { #none -> empty_ids, #some(fb) -> [fb[0].body] };
+    step = loop {
+      initial .o = out;
+      initial .sn = seen;
+      initial .fq = q_rest;
+      initial rstack = r0;
+      while rstack.len > 0;
+      (r_rest, rid) = rstack.pop() else #empty -> (rstack, -1);
+      reg = if rid >= 0 && rid < src.regions.len { src.regions[rid] else #outOfBounds -> empty_r } else {
+        empty_r
+      };
+      inner = loop i {
+        initial .o1 = o;
+        initial .sn1 = sn;
+        initial .fq1 = fq;
+        initial .rs1 = r_rest;
+        while i < reg.nodes.len;
+        nid = reg.nodes[i] else #outOfBounds -> -1;
+        if nid >= 0 && nid < src.nodes.len {
+          nd = src.nodes[nid] else #outOfBounds -> empty_n;
+          match nd.kind {
+            #apply(#direct(callee)) -> if callee >= 0 && callee < nf && !iimap_contains(sn1, callee) {
+              sn1' = iimap_set(sn1, callee, 1);
+              o1' = o1.push(CloneCand(func: callee, op: #none));
+              fq1' = fq1.push(callee);
+            },
+            other -> {
+              rs1' = rs1.concat(for_each_child_region(src, other));
+            },
+          };
+        };
+      };
+      o' = inner.o1;
+      sn' = inner.sn1;
+      fq' = inner.fq1;
+      rstack' = inner.rs1;
+    };
+    out' = step.o;
+    seen' = step.sn;
+    queue' = step.fq;
+  }.out
+}
+
 /// Builds the candidate list for [predeclare_primal_clones], sorted stably by `FuncId`.
 ///
 /// Math entries come first in the unsorted list, so a stable sort keeps a math entry ahead of a helper entry
@@ -127,7 +197,7 @@ local clone_candidates(st: VjpState, called_helpers: [int], need_helper_clones: 
     keep = e.func >= 0 && e.func < nf && match e.op { #min -> false, #max -> false, _ -> true };
     out' = if keep then out.push(CloneCand(func: e.func, op: #some(e.op))) else out;
   }.out;
-  c1 = if !need_helper_clones { c0 } else {
+  c1a = if !need_helper_clones { c0 } else {
     loop i {
       initial .out = c0;
       while i < called_helpers.len;
@@ -135,6 +205,7 @@ local clone_candidates(st: VjpState, called_helpers: [int], need_helper_clones: 
       out' = if h >= 0 && h < nf then out.push(CloneCand(func: h, op: #none)) else out;
     }.out
   };
+  c1 = expand_clone_transitive(st.src, c1a);
   // Stable sort: key `func * n + index` orders by `FuncId`, then by original position.
   n = c1.len;
   keys = loop i {
@@ -217,7 +288,12 @@ local predeclare_one_clone(st: VjpState, cand: CloneCand) -> VjpState = if iimap
         primal_func_map = iimap_set(st1.primal_func_map, cand.func, fo.fid),
         math_primal_clones = clones,
       };
-      vjp_push_job(st2, #verbatim(VerbatimJob(orig_rid: fdef.body, dst_rid: fo.body, dst_params: fo.params)))
+      vjp_push_job(
+        st2,
+        #verbatim(
+          VerbatimJob(orig_rid: fdef.body, dst_rid: fo.body, dst_params: fo.params, parent_map: iimap_new()),
+        ),
+      )
     },
   }
 };

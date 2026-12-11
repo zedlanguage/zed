@@ -17,9 +17,9 @@ import zir.ad_vjp.builder.{vb_create_region, vb_emit_lambda, vb_module, vb_set_r
 
 import zir.ad_vjp.cotan.{
   CotanVal,
+  cotan_map_add_contrib,
   cotan_map_get,
   cotan_map_new,
-  cotan_map_seed,
   cotan_type_for,
   materialize_cotan,
   pack_tuple_values,
@@ -103,18 +103,21 @@ emit_pullback_lambda(
   pb_rid = ctx_out[1];
   pb_params = ctx_out[2];
   rcx = ctx_out[3];
-  // Seed region output cotangents from the pullback closure's call parameters.
-  cotans0 = loop i {
+  // Accumulate region output cotangents from the pullback closure's call parameters.
+  seeded = loop i {
+    initial .cur_st = st1;
     initial .c = cotan_map_new();
     while i < orig_results.len;
     rv = orig_results[i] else #outOfBounds -> 0;
     cty = out_ctys[i] else #outOfBounds -> #unit;
-    cv: CotanVal = if is_differentiable_zir_type(vjp_orig_ty(st1, rv)) {
+    cv: CotanVal = if is_differentiable_zir_type(vjp_orig_ty(cur_st, rv)) {
       #val(pb_params[i] else #outOfBounds -> 0)
     } else { #unit };
-    c' = cotan_map_seed(c, rv, cv, cty);
-  }.c;
-  match run_reverse_nodes(st1, rcx, orig_nodes, fwd.local_cap_lambdas, cotans0) {
+    added = cotan_map_add_contrib(c, cur_st, pb_rid, rv, cv, cty, span);
+    cur_st' = added[0];
+    c' = added[1];
+  };
+  match run_reverse_nodes(seeded.cur_st, rcx, orig_nodes, fwd.local_cap_lambdas, seeded.c) {
     #err(e) -> #err(e),
     #ok(rev) -> {
       built = loop i {

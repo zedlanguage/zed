@@ -1,0 +1,95 @@
+//! `PortOp::Sync` linear `StoreTxn` consumption checks and atom-bubble `Gamma` helpers.
+//!
+//! Mirrors: crates/zed-zir/src/validate_ports/consume_graph.rs,
+//! crates/zed-zir/src/validate_ports/consume_ctrl.rs
+
+import zir.arr.{OptInt, get_int};
+
+import zir.ir.{zir_node_outputs};
+
+import zir.ir_ids.{RegionId, ValueId};
+
+import zir.port_ops.{is_store_txn_borrower, is_store_txn_consumer, port_sync_op_code};
+
+import zir.validate_ports.consume_checks.{check_exposed_outputs};
+
+import zir.validate_ports.consume_types.{
+  ConsumeState,
+  ConsumeViolation,
+  ReadCtx,
+  Site,
+  ValSet,
+  consume_sum_of,
+  read_ctx_record,
+  read_ctx_spec_of,
+};
+
+import zir.validate_ports.state_graph_ext.{canon_val};
+
+/// Validates linear `mustConsume` operands on `#portCall(_, #sync)`.
+check_port_sync_consume(
+  c: ReadCtx,
+  site: Site,
+  ins: [ValueId],
+  consumed0: ValSet,
+  viols0: [ConsumeViolation],
+) -> (ValSet, [ConsumeViolation]) {
+  sync_op = port_sync_op_code(c.m, ins);
+  is_cons = match sync_op { #none -> false, #some(op) -> is_store_txn_consumer(op) };
+  is_borr = match sync_op { #none -> false, #some(op) -> is_store_txn_borrower(op) };
+  loop arg_idx {
+    initial consumed = consumed0;
+    initial vs = viols0;
+    while arg_idx < ins.len;
+    v = get_int(ins, arg_idx, -1);
+    sp = read_ctx_spec_of(c, v);
+    if sp >= 0 {
+      cv = canon_val(c.m, v);
+      if arg_idx == 3 && is_cons {
+        if consumed.contains(cv) {
+          vs' = read_ctx_record(c, vs, sp, #doubleConsumed, site, v);
+        } else {
+          consumed' = consumed.set(cv, true);
+        };
+      } else if arg_idx == 3 && is_borr {
+        if consumed.contains(cv) {
+          vs' = read_ctx_record(c, vs, sp, #doubleConsumed, site, v);
+        };
+      } else {
+        vs' = read_ctx_record(c, vs, sp, #packedIntoPrimitive, site, v);
+      };
+    };
+    (consumed, vs)
+  }
+}
+
+/// Adjusts branch consumed and returned sets when a `#gamma` guards atom bubbling.
+adjust_bubble_guard_sets(bg: OptInt, bcs: [ValSet], brs_r: [ValSet]) -> ([ValSet], [ValSet]) = match bg {
+  #none -> (bcs, brs_r),
+  #some(guarded) -> if bcs.len < 2 || brs_r.len < 2 { (bcs, brs_r) } else {
+    empty_s: ValSet = Map();
+    empty_vs: [ValSet] = [];
+    r1 = (brs_r[1] else #outOfBounds -> empty_s).remove(guarded);
+    next_r = brs_r.set(1, r1) else #outOfBounds -> empty_vs;
+    c0 = bcs[0] else #outOfBounds -> empty_s;
+    next_c = if c0.contains(guarded) {
+      c1 = (bcs[1] else #outOfBounds -> empty_s).set(guarded, true);
+      bcs.set(1, c1) else #outOfBounds -> empty_vs
+    } else { bcs };
+    (next_c, next_r)
+  },
+};
+
+/// Checks exposed outputs of a bubble-guarded `#gamma` via its success branch.
+check_bubble_guarded_outputs(
+  c: ReadCtx,
+  st: ConsumeState,
+  site: Site,
+  rids: [RegionId],
+  fwd: [ValueId],
+) -> [ConsumeViolation] = if rids.len == 0 { st.viols } else {
+  first = get_int(rids, 0, -1);
+  first_slots = consume_sum_of(st, first).ret_slot_specs;
+  outs: [ValueId] = match zir_node_outputs(c.m, site.nid) { #some(xs) -> xs, #none -> [] };
+  check_exposed_outputs(c, site, first_slots, outs, get_int(fwd, 0, 0), st.viols)
+};

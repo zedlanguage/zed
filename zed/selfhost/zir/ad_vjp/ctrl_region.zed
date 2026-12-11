@@ -19,6 +19,7 @@ import zir.ad_vjp.builder.{vb_emit_const_ty, vb_emit_prim_ty, vb_emit_return, vb
 import zir.ad_vjp.cotan.{
   CotanMap,
   CotanVal,
+  cotan_map_add_contrib,
   cotan_map_get,
   cotan_map_new,
   cotan_map_seed,
@@ -188,17 +189,20 @@ local seed_top_cotans(
       (st with { builder = one.b }, c1)
     }
   } else {
-    c = loop i {
+    seeded = loop i {
+      initial .cur_st = st;
       initial .cm = cotan_map_new();
       while i < orig_results.len;
       res_v = orig_results[i] else #outOfBounds -> 0;
       u_vid = dst_params[param_count + i] else #outOfBounds -> 0;
-      orig_ty = vjp_orig_ty(st, res_v);
-      cty = cotan_type_for(orig_ty, st.slice_has_kinks, nd);
+      orig_ty = vjp_orig_ty(cur_st, res_v);
+      cty = cotan_type_for(orig_ty, cur_st.slice_has_kinks, nd);
       cv: CotanVal = if is_differentiable_zir_type(orig_ty) then #val(u_vid) else #unit;
-      cm' = cotan_map_seed(cm, res_v, cv, cty);
-    }.cm;
-    (st, c)
+      added = cotan_map_add_contrib(cm, cur_st, dst_rid, res_v, cv, cty, span);
+      cur_st' = added[0];
+      cm' = added[1];
+    };
+    (seeded.cur_st, seeded.cm)
   }
 }
 

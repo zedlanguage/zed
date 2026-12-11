@@ -19,14 +19,14 @@ import zir.rc_outcomes_types.{GammaTagGuard, UnhandledDropPair};
 
 import zir.rc_plan.{OwnershipMode};
 
+import zir.rc_restitute_gamma_idx.{RegionUseIndex, region_use_index_used_strictly_between};
+
 import zir.rc_restitute_plan.core.{
   RestituteAcc,
   RestituteEntry,
   borrow_set_node_input,
   borrow_set_region_param,
-  ids_contain,
   modes_slot_owned,
-  node_children_mention,
   node_set_insert,
   register_restituted_call,
   restitution_plan_insert_dead,
@@ -65,13 +65,14 @@ import zir.rc_borrow.{borrow_plan_node_inputs};
 try_gamma_tag_restitution(
   c: RegionRestituteCtx,
   acc: RestituteAcc,
+  use_idx0: RegionUseIndex,
   gamma_nid: NodeId,
   gamma_pos: int,
   src_pos: int,
   guard: GammaTagGuard,
   brs: [RegionId],
   gamma_inputs: [ValueId],
-) -> (RestituteAcc, Map(int, bool)) {
+) -> (RestituteAcc, RegionUseIndex, Map(int, bool)) {
   empty_v: [ValueId] = [];
   src_inputs: [ValueId] = match zir_node_inputs(c.m, guard.source_node) { #some(xs) -> xs, #none -> empty_v };
   // Rust copies the source modes before any slot is processed; later mode edits do not affect them.
@@ -81,10 +82,24 @@ try_gamma_tag_restitution(
   other_br = get_int(brs, guard.other_branch, -1);
   loop slot {
     initial a = acc;
+    initial use_idx = use_idx0;
     initial done: Map(int, bool) = Map();
     while slot < src_inputs.len;
     v = get_int(src_inputs, slot, -1);
-    if is_gamma_slot_eligible(c, slot, v, gamma_pos, src_pos, guard, src_inputs, src_modes, gamma_inputs) {
+    (idx1, eligible) = is_gamma_slot_eligible(
+      c,
+      use_idx,
+      slot,
+      v,
+      gamma_pos,
+      src_pos,
+      guard,
+      src_inputs,
+      src_modes,
+      gamma_inputs,
+    );
+    use_idx' = idx1;
+    if eligible {
       // Positions among the forwarded inputs (selector excluded) that carry `v`.
       fwd_slots = loop s {
         initial fs: [int] = [];
@@ -122,7 +137,7 @@ try_gamma_tag_restitution(
         );
       };
     };
-    (a, done)
+    (a, use_idx, done)
   }
 }
 
@@ -184,6 +199,7 @@ local try_gamma_outer_restitution(
 /// `true` iff [v] may be restituted through this guard.
 local is_gamma_slot_eligible(
   c: RegionRestituteCtx,
+  use_idx: RegionUseIndex,
   slot: int,
   v: ValueId,
   gamma_pos: int,
@@ -192,7 +208,7 @@ local is_gamma_slot_eligible(
   src_inputs: [ValueId],
   src_modes: [OwnershipMode],
   gamma_inputs: [ValueId],
-) -> bool {
+) -> (RegionUseIndex, bool) {
   basic = slot < 64
     && modes_slot_owned(src_modes, slot)
     && ctx_owns(c, v)
@@ -210,29 +226,9 @@ local is_gamma_slot_eligible(
   // The source must return the operand untouched under the guard tag and no other tag.
   tags = module_outcomes_node_untouched_tags(c.outcomes, c.m, guard.source_node, slot);
   sole_tag = tags.len == 1 && sym_id_eq(tags[0] else #outOfBounds -> sym_id(0), guard.tag);
-  basic && count == 1 && sole_tag && !value_used_in_slice(c, src_pos + 1, gamma_pos, v)
-}
-
-/// Tests whether any node at schedule positions `[lo, hi)` uses [vid] directly or in a child region (Rust
-/// `value_used_in_slice` over `node_order[lo..hi]`).
-///
-/// ## Params
-/// - [c]: Region context.
-/// - [lo]: First position.
-/// - [hi]: End position (exclusive).
-/// - [vid]: Value handle.
-///
-/// ## Returns
-/// `true` iff some node in the range mentions [vid].
-local value_used_in_slice(c: RegionRestituteCtx, lo: int, hi: int, vid: ValueId) -> bool {
-  empty_v: [ValueId] = [];
-  loop k {
-    initial hit = false;
-    while lo + k < hi && !hit;
-    nid = get_int(c.node_order, lo + k, -1);
-    ins: [ValueId] = match zir_node_inputs(c.m, nid) { #some(xs) -> xs, #none -> empty_v };
-    hit' = ids_contain(ins, vid) || node_children_mention(c.m, c.liveness, nid, vid);
-    hit
+  if !(basic && count == 1 && sole_tag) { (use_idx, false) } else {
+    (idx2, used) = region_use_index_used_strictly_between(use_idx, c.rid, c.liveness, v, src_pos, gamma_pos);
+    (idx2, !used)
   }
 }
 

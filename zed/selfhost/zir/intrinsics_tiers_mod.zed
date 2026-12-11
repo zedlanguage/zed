@@ -15,6 +15,8 @@ import zir.intrinsics_tiers.{CpuTierSpec, IntrinsicTag, TierVariantEntry};
 
 import zir.ir.{ZirModule};
 
+import zir.ir_const.{mix_memoized_digest, remap_func_id_list};
+
 import hash.digest.{Digest};
 
 import hash.hasher.{hasher_new};
@@ -31,37 +33,56 @@ validate_intrinsics_metadata(m: ZirModule) -> #ok | #err(ZirError) {
   fcnt = m.funcs.len;
   // Pass 1: validate `@intrinsic` tags.
   bad1 = loop i {
-    initial .bad = -1;
-    while i < m.intrinsics.len && bad < 0;
+    initial .failed = false;
+    initial .bad = 0;
+    while i < m.intrinsics.len && !failed;
     t = m.intrinsics[i] else #outOfBounds -> IntrinsicTag(func: -1, id: #bitPopcount);
     if t.func < 0 || t.func >= fcnt {
+      failed' = true;
       bad' = t.func;
     };
-  }.bad;
-  if bad1 >= 0 { #err(#funcOutOfBounds(bad1, fcnt)) } else {
-    // Pass 2: validate `@cryptosafe` function IDs.
+  };
+  if bad1.failed { #err(#funcOutOfBounds(bad1.bad, fcnt)) } else {
+    // Pass 2: validate `@cryptosafe` and `@memoized` function IDs.
     bad2 = loop i {
-      initial .bad = -1;
-      while i < m.cryptosafe_funcs.len && bad < 0;
+      initial .failed = false;
+      initial .bad = 0;
+      while i < m.cryptosafe_funcs.len && !failed;
       fid = m.cryptosafe_funcs[i] else #outOfBounds -> -1;
       if fid < 0 || fid >= fcnt {
+        failed' = true;
         bad' = fid;
       };
-    }.bad;
-    if bad2 >= 0 { #err(#funcOutOfBounds(bad2, fcnt)) } else {
-      // Pass 3: validate `(base_func, variant_func)` pairs in `tier_variants`.
-      bad3 = loop i {
-        initial .bad = -1;
-        while i < m.tier_variants.len && bad < 0;
-        tv = m.tier_variants[i]
-          else #outOfBounds -> TierVariantEntry(base_func: -1, tier_idx: 0, variant_func: -1);
-        if tv.base_func < 0 || tv.base_func >= fcnt {
-          bad' = tv.base_func;
-        } else if tv.variant_func < 0 || tv.variant_func >= fcnt {
-          bad' = tv.variant_func;
+    };
+    if bad2.failed { #err(#funcOutOfBounds(bad2.bad, fcnt)) } else {
+      bad2m = loop i {
+        initial .failed = false;
+        initial .bad = 0;
+        while i < m.memoized_funcs.len && !failed;
+        fid = m.memoized_funcs[i] else #outOfBounds -> -1;
+        if fid < 0 || fid >= fcnt {
+          failed' = true;
+          bad' = fid;
         };
-      }.bad;
-      if bad3 >= 0 { #err(#funcOutOfBounds(bad3, fcnt)) } else { #ok }
+      };
+      if bad2m.failed { #err(#funcOutOfBounds(bad2m.bad, fcnt)) } else {
+        // Pass 3: validate `(base_func, variant_func)` pairs in `tier_variants`.
+        bad3 = loop i {
+          initial .failed = false;
+          initial .bad = 0;
+          while i < m.tier_variants.len && !failed;
+          tv = m.tier_variants[i]
+            else #outOfBounds -> TierVariantEntry(base_func: -1, tier_idx: 0, variant_func: -1);
+          if tv.base_func < 0 || tv.base_func >= fcnt {
+            failed' = true;
+            bad' = tv.base_func;
+          } else if tv.variant_func < 0 || tv.variant_func >= fcnt {
+            failed' = true;
+            bad' = tv.variant_func;
+          };
+        };
+        if bad3.failed { #err(#funcOutOfBounds(bad3.bad, fcnt)) } else { #ok }
+      }
     }
   }
 }
@@ -76,7 +97,7 @@ validate_intrinsics_metadata(m: ZirModule) -> #ok | #err(ZirError) {
 /// ## Returns
 /// Exact mixed BLAKE3-256 [Digest] matching `mix_intrinsics_digest`.
 mix_intrinsics_digest(base: Digest, m: ZirModule) -> Digest {
-  if m.intrinsics.len == 0
+  base1 = if m.intrinsics.len == 0
     && m.cryptosafe_funcs.len == 0
     && m.cpu_tiers.len == 0
     && m.tier_variants.len == 0 { base } else {
@@ -119,7 +140,8 @@ mix_intrinsics_digest(base: Digest, m: ZirModule) -> Digest {
       h' = hb.write_u32(tv.variant_func);
     }.h;
     h4.finish
-  }
+  };
+  mix_memoized_digest(base1, m.memoized_funcs)
 }
 
 /// Compacts and remaps intrinsic, `@cryptosafe`, and multi-tier dispatch side-tables across tree-shaking
@@ -143,13 +165,9 @@ remap_intrinsics_metadata(m: ZirModule, func_remap: [OptInt], shaken: ZirModule)
       #none -> acc,
     };
   }.acc;
-  // Remap `@cryptosafe` tags.
-  new_cs = loop i {
-    initial .acc = shaken.cryptosafe_funcs;
-    while i < m.cryptosafe_funcs.len;
-    fid = m.cryptosafe_funcs[i] else #outOfBounds -> -1;
-    acc' = match remapped_func(func_remap, fid) { #some(nf) -> acc.push(nf), #none -> acc };
-  }.acc;
+  // Remap `@cryptosafe` and `@memoized` tags.
+  new_cs = remap_func_id_list(m.cryptosafe_funcs, func_remap, shaken.cryptosafe_funcs);
+  new_mem = remap_func_id_list(m.memoized_funcs, func_remap, shaken.memoized_funcs);
   // Remap `tier_variants` keeping entries where both base and variant survive.
   new_tv = loop i {
     initial .acc = shaken.tier_variants;
@@ -166,6 +184,7 @@ remap_intrinsics_metadata(m: ZirModule, func_remap: [OptInt], shaken: ZirModule)
   shaken with {
     intrinsics = new_intr,
     cryptosafe_funcs = new_cs,
+    memoized_funcs = new_mem,
     cpu_tiers = m.cpu_tiers,
     tier_variants = new_tv,
   }

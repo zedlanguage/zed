@@ -10,6 +10,8 @@ import zir.ir.{ZirModule};
 
 import zir.ir_ids.{FuncId};
 
+import zir.linalg_ad_meta_mod.{zir_has_pending_ad_sites};
+
 import zir.patch.{DynamicPatchSpec};
 
 /// Validates parallel table lengths and `module.entry` bounds before traversal.
@@ -65,6 +67,47 @@ local empty_buckets(n: int) -> [[FuncId]] = loop i {
   out' = out.push(empty);
 }.out;
 
+/// Builds per-function extra callee lists (`tier_variants` plus pending unlowered `ad_sites` primals).
+build_extra_callees(m: ZirModule) -> #ok([[FuncId]]) | #err(ZirError) {
+  has_pending_ad = zir_has_pending_ad_sites(m);
+  if m.tier_variants.len == 0 && !has_pending_ad { #ok([]) } else {
+    f_count = m.funcs.len;
+    st = loop i {
+      initial .by_base = empty_buckets(f_count);
+      initial .failed = false;
+      initial .err: ZirError = #emptyGraph;
+      while i < m.tier_variants.len && !failed;
+      match m.tier_variants[i] {
+        #outOfBounds -> {
+          failed' = false;
+        },
+        tv -> if tv.base_func >= f_count {
+          failed' = true;
+          err' = #funcOutOfBounds(tv.base_func, f_count);
+        } else if tv.variant_func >= f_count {
+          failed' = true;
+          err' = #funcOutOfBounds(tv.variant_func, f_count);
+        } else {
+          by_base' = bucket_push(by_base, tv.base_func, tv.variant_func);
+        },
+      };
+    };
+    if st.failed { #err(st.err) } else {
+      with_ad = loop i {
+        initial .by_base = st.by_base;
+        while i < m.ad_sites.len;
+        by_base' = match m.ad_sites[i] {
+          #outOfBounds -> by_base,
+          site -> if !site.lowered && site.func >= 0 && site.func < f_count {
+            bucket_push(by_base, site.func, site.primal_func)
+          } else { by_base },
+        };
+      }.by_base;
+      #ok(with_ad)
+    }
+  }
+}
+
 /// Builds the `base_func -> [variant_func]` lists from `m.tier_variants`.
 ///
 /// ## Params
@@ -75,32 +118,7 @@ local empty_buckets(n: int) -> [[FuncId]] = loop i {
 ///
 /// ## Fails
 /// - `#funcOutOfBounds` when an entry names a missing base or variant function.
-build_tier_variant_callees(m: ZirModule) -> #ok([[FuncId]]) | #err(ZirError) = if m.tier_variants.len == 0 {
-  #ok([])
-} else {
-  f_count = m.funcs.len;
-  st = loop i {
-    initial .by_base = empty_buckets(f_count);
-    initial .failed = false;
-    initial .err: ZirError = #emptyGraph;
-    while i < m.tier_variants.len && !failed;
-    match m.tier_variants[i] {
-      #outOfBounds -> {
-        failed' = false;
-      },
-      tv -> if tv.base_func >= f_count {
-        failed' = true;
-        err' = #funcOutOfBounds(tv.base_func, f_count);
-      } else if tv.variant_func >= f_count {
-        failed' = true;
-        err' = #funcOutOfBounds(tv.variant_func, f_count);
-      } else {
-        by_base' = bucket_push(by_base, tv.base_func, tv.variant_func);
-      },
-    };
-  };
-  if st.failed then #err(st.err) else #ok(st.by_base)
-};
+build_tier_variant_callees(m: ZirModule) -> #ok([[FuncId]]) | #err(ZirError) = build_extra_callees(m);
 
 /// Returns the first of the optional [base] and [post] version edges that is out of bounds for [count].
 ///

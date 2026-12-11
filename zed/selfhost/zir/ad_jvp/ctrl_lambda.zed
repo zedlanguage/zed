@@ -279,9 +279,8 @@ local bind_lambda_params(
     orig_pv = orig_params[i] else #outOfBounds -> 0;
     p_vid = jvp_params[i] else #outOfBounds -> 0;
     t_vid = jvp_params[m + i] else #outOfBounds -> 0;
-    pty = call_p_tys[i] else #outOfBounds -> #unit;
     tty = call_t_tys[i] else #outOfBounds -> #unit;
-    tan: TangentVal = if is_differentiable_zir_type(pty) then #val(t_vid) else #unit;
+    tan: TangentVal = if is_differentiable_zir_type(tty) then #val(t_vid) else #unit;
     cur' = jvp_record_dual(cur, orig_pv, p_vid, tan, tty);
   }.cur;
   // Bind captured parameters `[m..m+c)` -> primal `[2m..2m+c)` and tangent `[2m+c..2m+2c)`.
@@ -292,9 +291,8 @@ local bind_lambda_params(
     orig_pv = orig_params[m + i] else #outOfBounds -> 0;
     p_vid = jvp_params[2 * m + i] else #outOfBounds -> 0;
     t_vid = jvp_params[2 * m + c + i] else #outOfBounds -> 0;
-    pty = cap_p_tys[i] else #outOfBounds -> #unit;
     tty = cap_t_tys[i] else #outOfBounds -> #unit;
-    tan: TangentVal = if is_differentiable_zir_type(pty) then #val(t_vid) else #unit;
+    tan: TangentVal = if is_differentiable_zir_type(tty) then #val(t_vid) else #unit;
     cur' = jvp_record_dual(cur, orig_pv, p_vid, tan, tty);
   }.cur
 }

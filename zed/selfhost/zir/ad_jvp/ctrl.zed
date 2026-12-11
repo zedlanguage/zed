@@ -57,9 +57,9 @@ run_jvp(src: ZirModule, root: OptInt, config: JvpConfig) -> JvpRunRes = match va
     match check_no_state_tokens(src, root, target_funcs, config) {
       #err(e) -> #err(e),
       #ok(_) -> {
-        kink_info = analyze_kink_propagation(src, target_funcs, config);
+        kink_info = analyze_kink_propagation(src, root, target_funcs, config);
         st0 = jvp_state_init(src, config, kink_info);
-        st1 = predeclare_math_clones(st0);
+        st1 = predeclare_math_clones(st0, root, target_funcs);
         match predeclare_jvp_funcs(st1, target_funcs) {
           #err(e) -> #err(e),
           #ok(st2) -> match drain_worklist(st2) {

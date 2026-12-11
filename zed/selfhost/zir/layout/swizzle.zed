@@ -15,7 +15,7 @@ import zir.layout.swizzle_gf2.{
   width_mask,
 };
 
-import zir.remap_hash.{hash_cert_canonical};
+import zir.remap_hash_cert.{hash_cert_canonical};
 
 import zir.remap.{
   BitSwizzleDetail,

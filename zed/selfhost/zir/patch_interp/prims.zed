@@ -7,6 +7,8 @@
 //!
 //! Mirrors: crates/zed-zir/src/patch_interp/prims.rs
 
+import num.int.{I64_MAX, I64_MIN};
+
 import zir.ir_ops.{PrimOp};
 
 import zir.patch_eval.val.{checked_i64_add, checked_i64_mul};
@@ -32,6 +34,29 @@ local unsupported_prim_err() -> VmValRes = #err(
   patch_eval_err("unsupported PrimOp or operand types in patch VM"),
 );
 
+/// Checked 64-bit signed subtraction returning `#intVal(a - b)` or `#atomVal(overflow_sym)`.
+local checked_sub_vm(a: int, b: int, overflow_sym: int) -> VmVal {
+  d = a - b;
+  if d < I64_MIN || d > I64_MAX then #atomVal(overflow_sym) else #intVal(d)
+}
+
+/// Checked 64-bit signed Euclidean division matching Rust `i64::checked_div_euclid`.
+local checked_div_euclid_vm(a: int, b: int, overflow_sym: int) -> VmValRes = if b == 0 {
+  #err(patch_eval_err("division by zero in patch VM"))
+} else if a == I64_MIN && b == -1 { #ok(#atomVal(overflow_sym)) } else {
+  q = if b > 0 then a div b else -(a div -b else #divByZero -> 0);
+  if q < I64_MIN || q > I64_MAX then #ok(#atomVal(overflow_sym)) else #ok(#intVal(q))
+};
+
+/// Checked 64-bit signed Euclidean remainder matching Rust `i64::checked_rem_euclid`.
+local checked_rem_euclid_vm(a: int, b: int, overflow_sym: int) -> VmValRes = if b == 0 {
+  #err(patch_eval_err("modulo by zero in patch VM"))
+} else if a == I64_MIN && b == -1 { #ok(#atomVal(overflow_sym)) } else {
+  p = if b > 0 then b else -b;
+  q = a div p else #divByZero -> 0;
+  #ok(#intVal(a - q * p))
+};
+
 /// Evaluates binary integer arithmetic or comparison opcodes on `[#intVal(a), #intVal(b)]`.
 ///
 /// ## Params
@@ -49,19 +74,23 @@ local eval_int_binop(op: PrimOp, args: [VmVal], overflow_sym: int) -> VmValRes =
   match a0 {
     #intVal(a) -> match a1 {
       #intVal(b) -> match op {
-        // Checked 64-bit addition produces overflow atom on range exceedance.
         #add -> match checked_i64_add(a, b) {
           #some(s) -> #ok(#intVal(s)),
           #none -> #ok(#atomVal(overflow_sym)),
         },
-        // Checked 64-bit multiplication produces overflow atom on range exceedance.
+        #sub -> #ok(checked_sub_vm(a, b, overflow_sym)),
         #mul -> match checked_i64_mul(a, b) {
           #some(p) -> #ok(#intVal(p)),
           #none -> #ok(#atomVal(overflow_sym)),
         },
+        #div -> checked_div_euclid_vm(a, b, overflow_sym),
+        #mod -> checked_rem_euclid_vm(a, b, overflow_sym),
         #eq -> #ok(#boolVal(a == b)),
+        #ne -> #ok(#boolVal(a != b)),
         #lt -> #ok(#boolVal(a < b)),
         #le -> #ok(#boolVal(a <= b)),
+        #gt -> #ok(#boolVal(a > b)),
+        #ge -> #ok(#boolVal(a >= b)),
         _ -> unsupported_prim_err(),
       },
       _ -> unsupported_prim_err(),
@@ -104,11 +133,15 @@ local eval_bool_binop(op: PrimOp, args: [VmVal]) -> VmValRes = if args.len != 2 
 ///
 /// ## Returns
 /// `#ok(VmVal)` or `#err(...)`.
-local eval_unary_scalar(op: PrimOp, args: [VmVal]) -> VmValRes = if args.len != 1 {
+local eval_unary_scalar(op: PrimOp, args: [VmVal], overflow_sym: int) -> VmValRes = if args.len != 1 {
   unsupported_prim_err()
 } else {
   v = args[0] else #outOfBounds -> vm_val_sentinel();
   match op {
+    #neg -> match v {
+      #intVal(a) -> if a == I64_MIN then #ok(#atomVal(overflow_sym)) else #ok(#intVal(-a)),
+      _ -> unsupported_prim_err(),
+    },
     #not -> match v { #boolVal(b) -> #ok(#boolVal(!b)), _ -> unsupported_prim_err() },
     #isAnyAtom -> match v { #atomVal(_) -> #ok(#boolVal(true)), _ -> #ok(#boolVal(false)) },
     #atomIs(sym) -> match v { #atomVal(s) -> #ok(#boolVal(s == sym.raw)), _ -> #ok(#boolVal(false)) },
@@ -135,17 +168,24 @@ local eval_unary_scalar(op: PrimOp, args: [VmVal]) -> VmValRes = if args.len != 
 /// `#ok(VmVal)` or `#err(PatchPlanError)`.
 eval_prim(op: PrimOp, args: [VmVal], atom_map: InterpAtomMap) -> VmValRes = match op {
   #add -> eval_int_binop(op, args, atom_map.overflow_sym),
+  #sub -> eval_int_binop(op, args, atom_map.overflow_sym),
   #mul -> eval_int_binop(op, args, atom_map.overflow_sym),
+  #div -> eval_int_binop(op, args, atom_map.overflow_sym),
+  #mod -> eval_int_binop(op, args, atom_map.overflow_sym),
+  #neg -> eval_unary_scalar(op, args, atom_map.overflow_sym),
   #eq -> eval_int_binop(op, args, atom_map.overflow_sym),
+  #ne -> eval_int_binop(op, args, atom_map.overflow_sym),
   #lt -> eval_int_binop(op, args, atom_map.overflow_sym),
   #le -> eval_int_binop(op, args, atom_map.overflow_sym),
+  #gt -> eval_int_binop(op, args, atom_map.overflow_sym),
+  #ge -> eval_int_binop(op, args, atom_map.overflow_sym),
   #and -> eval_bool_binop(op, args),
   #or -> eval_bool_binop(op, args),
-  #not -> eval_unary_scalar(op, args),
-  #isAnyAtom -> eval_unary_scalar(op, args),
-  #atomIs(_) -> eval_unary_scalar(op, args),
+  #not -> eval_unary_scalar(op, args, atom_map.overflow_sym),
+  #isAnyAtom -> eval_unary_scalar(op, args, atom_map.overflow_sym),
+  #atomIs(_) -> eval_unary_scalar(op, args, atom_map.overflow_sym),
   #tupleMake -> #ok(#tupleVal(args)),
-  #tupleGet(_) -> eval_unary_scalar(op, args),
+  #tupleGet(_) -> eval_unary_scalar(op, args, atom_map.overflow_sym),
   _ -> eval_coll_prim(op, args),
 };
 

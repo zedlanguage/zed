@@ -51,6 +51,7 @@ struct PromoteCtx {
   meta: RegionShareMeta,
   modes: [ShareMode],
   deepest: [OptSharedLambda],
+  seen_par_outer: Map((int, int), bool),
 }
 
 /// Share mode of [v] (`#local` when out of range).
@@ -98,26 +99,29 @@ local push_parallel_boundary_sites(
   slot: int,
   val: ValueId,
   sites: [PromoteSite],
-) -> [PromoteSite] {
+) -> (PromoteCtx, [PromoteSite]) {
   def_par: OptRegionId = match ctx.m.values[val] {
     #outOfBounds -> #none,
     def -> ctx.meta.nearest_par_boundary[def.region] else #outOfBounds -> #none,
   };
   start: OptRegionId = ctx.meta.nearest_par_boundary[rid] else #outOfBounds -> #none;
-  (out, _cur, _emitted, _done) = loop step {
+  (seen_out, out, _cur, _emitted, _done) = loop step {
+    initial seen = ctx.seen_par_outer;
     initial acc = sites;
     initial cur = start;
     initial emitted_non_pb = false;
     initial done = false;
     while !done;
-    (acc', cur', emitted_non_pb', done') = match cur {
-      #none -> (acc, cur, emitted_non_pb, true),
-      #some(b_rid) -> if same_region(def_par, b_rid) { (acc, cur, emitted_non_pb, true) } else {
+    (seen', acc', cur', emitted_non_pb', done') = match cur {
+      #none -> (seen, acc, cur, emitted_non_pb, true),
+      #some(b_rid) -> if same_region(def_par, b_rid) { (seen, acc, cur, emitted_non_pb, true) } else {
         owner: OptParOwner = ctx.meta.par_boundary_owner[b_rid] else #outOfBounds -> #none;
         next: OptRegionId = ctx.meta.parent_par_boundary[b_rid] else #outOfBounds -> #none;
         entry: PromoteKind = #parallelRegionEntry;
         match owner {
-          #some(owner_rid, pb_nid) -> {
+          #some(owner_rid, pb_nid) -> if seen.contains((b_rid, val)) {
+            (seen, acc, cur, emitted_non_pb, true)
+          } else {
             site = PromoteSite(
               region: owner_rid,
               node: #some(pb_nid),
@@ -125,18 +129,24 @@ local push_parallel_boundary_sites(
               value: val,
               kind: entry,
             );
-            (acc.push(site), next, emitted_non_pb, false)
+            (seen.set((b_rid, val), true), acc.push(site), next, emitted_non_pb, false)
           },
           // Only the first ownerless boundary on the chain records a site at the use itself.
-          #none -> if emitted_non_pb { (acc, next, true, false) } else {
-            (acc.push(PromoteSite(region: rid, node:, slot:, value: val, kind: entry)), next, true, false)
+          #none -> if emitted_non_pb { (seen, acc, next, true, false) } else {
+            (
+              seen,
+              acc.push(PromoteSite(region: rid, node:, slot:, value: val, kind: entry)),
+              next,
+              true,
+              false,
+            )
           },
         }
       },
     };
-    (acc, cur, emitted_non_pb, done)
+    (seen, acc, cur, emitted_non_pb, done)
   };
-  out
+  (ctx with { seen_par_outer = seen_out }, out)
 }
 
 /// Returns `true` when [opt] is `#some(r)` (Rust `Some(b_rid) == def_par`).
@@ -168,18 +178,18 @@ local push_outer_ref(
   slot: int,
   val: ValueId,
   sites: [PromoteSite],
-) -> [PromoteSite] = if !value_needs_rc(ctx.m, val) { sites } else {
-  s1 = if crosses_parallel_boundary(ctx.m, ctx.meta, rid, val) {
+) -> (PromoteCtx, [PromoteSite]) = if !value_needs_rc(ctx.m, val) { (ctx, sites) } else {
+  (ctx1, s1) = if crosses_parallel_boundary(ctx.m, ctx.meta, rid, val) {
     push_parallel_boundary_sites(ctx, rid, node, slot, val, sites)
-  } else { sites };
+  } else { (ctx, sites) };
   // Crossing a shared enclosing lambda makes the reference a shared capture.
-  crossed = match deepest_shared_crossed_lambda(ctx.meta, ctx.m, ctx.deepest, rid, val) {
+  crossed = match deepest_shared_crossed_lambda(ctx1.meta, ctx1.m, ctx1.deepest, rid, val) {
     #some(_, _) -> true,
     #none -> false,
   };
   if crossed {
-    s1.push(PromoteSite(region: rid, node:, slot:, value: val, kind: #sharedLambdaCapture))
-  } else { s1 }
+    (ctx1, s1.push(PromoteSite(region: rid, node:, slot:, value: val, kind: #sharedLambdaCapture)))
+  } else { (ctx1, s1) }
 };
 
 /// Appends one site per RC-managed value in [vals], at slots `base_slot + idx`.
@@ -330,25 +340,26 @@ local collect_node_kind(
 ///
 /// ## Returns
 /// [sites] extended with outer-reference, parallel-node, and kind-specific sites.
-local collect_node(ctx: PromoteCtx, nid: NodeId, sites: [PromoteSite]) -> [PromoteSite] {
+local collect_node(ctx: PromoteCtx, nid: NodeId, sites: [PromoteSite]) -> (PromoteCtx, [PromoteSite]) {
   nd = ctx.m.nodes[nid] else #outOfBounds -> default_node();
   rid = nd.region;
   empty_v: [ValueId] = [];
   inputs = match zir_node_inputs(ctx.m, nid) { #some(xs) -> xs, #none -> empty_v };
   is_return = match nd.kind { #returnNode -> true, _ -> false };
   // Every non-return input is an outer reference that may cross a boundary.
-  s1 = if is_return { sites } else {
+  (ctx1, s1) = if is_return { (ctx, sites) } else {
     loop i {
+      initial c = ctx;
       initial acc = sites;
       while i < inputs.len;
-      acc' = push_outer_ref(ctx, rid, #some(nid), OUTER_REF_SLOT, get_int(inputs, i, -1), acc);
-      acc
+      (c', acc') = push_outer_ref(c, rid, #some(nid), OUTER_REF_SLOT, get_int(inputs, i, -1), acc);
+      (c, acc)
     }
   };
-  s2 = if ctx.roots.parallel_nodes.contains(nid) {
-    push_slice(ctx, rid, nid, 0, inputs, #parallelNodeInput, s1)
+  s2 = if ctx1.roots.parallel_nodes.contains(nid) {
+    push_slice(ctx1, rid, nid, 0, inputs, #parallelNodeInput, s1)
   } else { s1 };
-  collect_node_kind(ctx, nid, rid, nd.kind, inputs, s2)
+  (ctx1, collect_node_kind(ctx1, nid, rid, nd.kind, inputs, s2))
 }
 
 /// Collects the canonical sorted, deduplicated list of [PromoteSite](share.zed) records required for [m]
@@ -372,27 +383,31 @@ collect_required_promote_sites(
     meta,
     v -> share_mode_is_shared(modes[v] else #outOfBounds -> #local),
   );
-  ctx = PromoteCtx(m:, roots:, meta:, modes:, deepest:);
-  from_nodes = loop nid {
+  empty_seen: Map((int, int), bool) = Map();
+  ctx0 = PromoteCtx(m:, roots:, meta:, modes:, deepest:, seen_par_outer: empty_seen);
+  (ctx1, from_nodes) = loop nid {
+    initial c = ctx0;
     initial acc: [PromoteSite] = [];
     while nid < m.nodes.len;
-    acc' = collect_node(ctx, nid, acc);
-    acc
+    (c', acc') = collect_node(c, nid, acc);
+    (c, acc)
   };
   // Region results are outer references with no node.
-  all = loop rid {
+  (_ctx2, all) = loop rid {
+    initial c = ctx1;
     initial acc = from_nodes;
     while rid < m.regions.len;
-    acc' = match m.regions[rid] {
-      #outOfBounds -> acc,
+    (c', acc') = match m.regions[rid] {
+      #outOfBounds -> (c, acc),
       reg -> loop slot {
+        initial c2 = c;
         initial a2 = acc;
         while slot < reg.results.len;
-        a2' = push_outer_ref(ctx, rid, #none, slot, get_int(reg.results, slot, -1), a2);
-        a2
+        (c2', a2') = push_outer_ref(c2, rid, #none, slot, get_int(reg.results, slot, -1), a2);
+        (c2, a2)
       },
     };
-    acc
+    (c, acc)
   };
   // `None < Some(_)` in Rust's derived order; node handles are non-negative, so `-1` keys `#none` first.
   sorted = all.sortBy(s -> (s.region, node_key(s.node), s.slot, s.value, promote_kind_tag(s.kind)));

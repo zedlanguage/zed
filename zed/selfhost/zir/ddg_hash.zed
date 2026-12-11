@@ -8,11 +8,15 @@
 
 import zir.ddg_rank.{ValueDdgRank, ddg_edge_rank_tag};
 
+import zir.ffi_meta_mod.{mix_ffi_digest};
+
 import zir.frames_hash.{compute_frame_window_digest};
 
 import zir.intrinsics_tiers_mod.{mix_intrinsics_digest};
 
 import zir.ir.{ZirModule, zir_has_attached_plans};
+
+import zir.linalg_ad_meta_mod.{mix_linalg_ad_digest};
 
 import zir.par_fork_hash.{mix_par_fork_plans_digest};
 
@@ -228,5 +232,7 @@ mix_ddg_and_attached_plans_digest(
   with_plans = if zir_has_attached_plans(m) {
     mix_attached_plans(with_ranks, m, interner, value_digests, func_digests)
   } else { with_ranks };
-  mix_intrinsics_digest(mix_par_fork_plans_digest(with_plans, m, value_digests), m)
+  with_intr = mix_intrinsics_digest(mix_par_fork_plans_digest(with_plans, m, value_digests), m);
+  with_ffi = mix_ffi_digest(with_intr, m);
+  mix_linalg_ad_digest(with_ffi, m, interner, func_digests)
 }

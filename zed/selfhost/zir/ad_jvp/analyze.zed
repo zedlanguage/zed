@@ -7,6 +7,8 @@
 //!
 //! Mirrors: crates/zed-zir/src/ad_jvp/analyze.rs.
 
+import zir.ad_jvp.clone_math_need.{MathCloneNeed, collect_needed_math_clones};
+
 import zir.ad_jvp.shared.{jvp_math_catalog_lookup_func};
 
 import zir.ad_jvp.types.{JvpConfig};
@@ -293,12 +295,25 @@ local push_regions_once(rids: [int], visited: [bool], stack: [int]) -> ([bool], 
 ///
 /// ## Returns
 /// Boolean bitmap of length `src.regions.len`.
-collect_reachable_regions(src: ZirModule, target_funcs: [int], config: JvpConfig) -> [bool] {
-  seeded = loop i {
+collect_reachable_regions(src: ZirModule, root: OptInt, target_funcs: [int], config: JvpConfig) -> [bool] {
+  seeded1 = loop i {
     initial .vis = fill_bools(src.regions.len, false);
     initial .stk: [int] = [];
     while i < target_funcs.len;
     fid = target_funcs[i] else #outOfBounds -> -1;
+    if fid >= 0 && fid < src.funcs.len {
+      fdef = src.funcs[fid] else #outOfBounds -> empty_func();
+      next = push_region_once(fdef.body, vis, stk);
+      vis' = next[0];
+      stk' = next[1];
+    };
+  };
+  needed = collect_needed_math_clones(src, root, target_funcs, config);
+  seeded = loop i {
+    initial .vis = seeded1.vis;
+    initial .stk = seeded1.stk;
+    while i < needed.len;
+    fid = (needed[i] else #outOfBounds -> MathCloneNeed(func: -1, op: #none)).func;
     if fid >= 0 && fid < src.funcs.len {
       fdef = src.funcs[fid] else #outOfBounds -> empty_func();
       next = push_region_once(fdef.body, vis, stk);
@@ -311,7 +326,7 @@ collect_reachable_regions(src: ZirModule, target_funcs: [int], config: JvpConfig
     initial stk = seeded.stk;
     while stk.len > 0;
     popped = match stk.pop() { #empty -> (stk, -1), pair -> pair };
-    step = expand_reachable_region(src, popped[1], config, vis, popped[0]);
+    step = expand_reachable_region(src, popped[1], vis, popped[0]);
     vis' = step[0];
     stk' = step[1];
   }.vis
@@ -322,13 +337,12 @@ collect_reachable_regions(src: ZirModule, target_funcs: [int], config: JvpConfig
 /// ## Params
 /// - [src]: source [ZirModule].
 /// - [rid]: active `RegionId`.
-/// - [config]: active [JvpConfig].
 /// - [visited]: visited-region bitmap.
 /// - [stack]: remaining traversal stack.
 ///
 /// ## Returns
 /// Updated `(visited, stack)` pair.
-local expand_reachable_region(src: ZirModule, rid: int, config: JvpConfig, visited: [bool], stack: [int]) -> (
+local expand_reachable_region(src: ZirModule, rid: int, visited: [bool], stack: [int]) -> (
   [bool],
   [int],
 ) = if rid < 0 || rid >= src.regions.len { (visited, stack) } else {
@@ -340,38 +354,10 @@ local expand_reachable_region(src: ZirModule, rid: int, config: JvpConfig, visit
     nid = reg.nodes[i] else #outOfBounds -> -1;
     if nid >= 0 && nid < src.nodes.len {
       n = src.nodes[nid] else #outOfBounds -> empty_node();
-      next = expand_reachable_node(src, n, config, vis, stk);
+      next = push_regions_once(for_each_child_region(src, n.kind), vis, stk);
       vis' = next[0];
       stk' = next[1];
     };
   };
   (st.vis, st.stk)
-};
-
-/// Pushes child regions referenced by a single [Node] during reachability expansion.
-///
-/// ## Params
-/// - [src]: source [ZirModule].
-/// - [n]: inspected [Node].
-/// - [config]: active [JvpConfig].
-/// - [vis]: visited-region bitmap.
-/// - [stk]: active region stack.
-///
-/// ## Returns
-/// Updated `(vis, stk)` pair.
-local expand_reachable_node(src: ZirModule, n: Node, config: JvpConfig, vis: [bool], stk: [int]) -> (
-  [bool],
-  [int],
-) = match n.kind {
-  #apply(target) -> match target {
-    #direct(callee) -> match jvp_math_catalog_lookup_func(config.math, callee) {
-      #none -> (vis, stk),
-      #some(_) -> if callee >= 0 && callee < src.funcs.len {
-        fdef = src.funcs[callee] else #outOfBounds -> empty_func();
-        push_region_once(fdef.body, vis, stk)
-      } else { (vis, stk) },
-    },
-    #indirect -> (vis, stk),
-  },
-  _ -> push_regions_once(for_each_child_region(src, n.kind), vis, stk),
 };

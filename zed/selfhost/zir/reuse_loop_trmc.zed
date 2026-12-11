@@ -11,7 +11,15 @@ import zir.arr.{get_int};
 
 import zir.facts.{EdgeFact, edge_fact_unknown};
 
-import zir.ir.{FuncDef, Region, ZirModule, zir_node_inputs, zir_node_outputs, zir_region_pool_slice};
+import zir.ir.{
+  FuncDef,
+  Region,
+  ZirModule,
+  zir_is_cryptosafe_func,
+  zir_node_inputs,
+  zir_node_outputs,
+  zir_region_pool_slice,
+};
 
 import zir.rc_liveness.{ModuleLiveness, analyze_liveness};
 
@@ -113,25 +121,44 @@ local mark_keypath_regions(m: ZirModule) -> [bool] = loop i {
   };
 }.out;
 
+/// Returns `true` iff [m] contains any parallel control node (`#parBool`, `#parFork`, `#dagSchedule`).
+local module_has_par_node(m: ZirModule) -> bool {
+  loop i {
+    initial .found = false;
+    while i < m.nodes.len && !found;
+    found' = match m.nodes[i] {
+      #outOfBounds -> false,
+      nd -> match nd.kind {
+        #parBool(_, _, _) -> true,
+        #parFork(_, _, _, _) -> true,
+        #dagSchedule(_, _, _) -> true,
+        _ -> false,
+      },
+    };
+  }.found
+}
+
 /// Detects TRMC candidates of [m] with precomputed liveness [lv] (Rust
 /// `detect_trmc_candidates_with_liveness`). Functions with transitive impurity are skipped.
 detect_trmc_candidates_with_liveness(m: ZirModule, lv: ModuleLiveness) -> [TrmcCandidate] {
-  remap_nodes = mark_remap_nodes(m);
-  keypath_regions = mark_keypath_regions(m);
-  func_impure = compute_func_impure_mask(m);
-  loop fi {
-    initial .out: [TrmcCandidate] = [];
-    while fi < m.funcs.len;
-    impure = func_impure[fi] else #outOfBounds -> true;
-    def_f = FuncDef(name: sym_id(0), body: -1, exported: false, span: span_synthetic());
-    body = (m.funcs[fi] else #outOfBounds -> def_f).body;
-    out' = if impure { out } else {
-      match analyze_trmc_func(m, lv, remap_nodes, keypath_regions, fi, body) {
-        #some(c) -> out.push(c),
-        #none -> out,
-      }
-    };
-  }.out
+  if module_has_par_node(m) { [] } else {
+    remap_nodes = mark_remap_nodes(m);
+    keypath_regions = mark_keypath_regions(m);
+    func_impure = compute_func_impure_mask(m);
+    loop fi {
+      initial .out: [TrmcCandidate] = [];
+      while fi < m.funcs.len;
+      impure = func_impure[fi] else #outOfBounds -> true;
+      def_f = FuncDef(name: sym_id(0), body: -1, exported: false, span: span_synthetic());
+      body = (m.funcs[fi] else #outOfBounds -> def_f).body;
+      out' = if impure || zir_is_cryptosafe_func(m, fi) { out } else {
+        match analyze_trmc_func(m, lv, remap_nodes, keypath_regions, fi, body) {
+          #some(c) -> out.push(c),
+          #none -> out,
+        }
+      };
+    }.out
+  }
 }
 
 /// Checks the body region [body] of function [fid] and matches its dispatch `Gamma` (Rust
@@ -437,7 +464,10 @@ local lower_trmc_funcs(m: ZirModule, lv: ModuleLiveness, cands: [TrmcCandidate])
   match trmc_emitter_finish(e2) {
     #err(x) -> #err(x),
     out0 -> {
-      out = out0 with { edge_facts = remap_alias_regions(out0.edge_facts, r.sc.rmap) };
+      out = out0 with {
+        cryptosafe_funcs = m.cryptosafe_funcs,
+        edge_facts = remap_alias_regions(out0.edge_facts, r.sc.rmap),
+      };
       match validate_module(out) { #err(x) -> #err(#invalidZir(x)), #ok -> (out, r.lowered) }
     },
   }

@@ -1,0 +1,175 @@
+//! Self-tests exercising port sync opcode predicates and atom-bubble guard detection.
+//!
+//! Mirrors: crates/zed-zir/src/port_ops_tests.rs
+
+import intern.interner.{sym_id};
+
+import span.types.{span_synthetic};
+
+import zir.arr.{OptInt};
+
+import zir.builder.{
+  ModuleBuilder,
+  builder_create_region,
+  builder_finish,
+  builder_new,
+  builder_set_region_results,
+  param_spec_new,
+};
+
+import zir.builder_emit.{builder_emit_const, builder_emit_gamma, builder_emit_prim};
+
+import zir.facts.{edge_fact_typed, edge_fact_unknown};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+import zir.port_ops.{
+  atom_bubble_guarded_val,
+  is_store_txn_borrower,
+  is_store_txn_consumer,
+  op_fs_read,
+  op_store_commit,
+  op_store_delete,
+  op_store_get,
+  op_store_put,
+  op_store_rollback,
+  port_sync_op_code,
+};
+
+/// Unwraps a builder node/value result, returning fallback on error.
+local unwrap_nv(res: (ModuleBuilder, NodeId, ValueId) | #err(_), fallback: ModuleBuilder) -> (
+  ModuleBuilder,
+  NodeId,
+  ValueId,
+) = match res { #err(_) -> (fallback, -1, -1), ok -> ok };
+
+/// Unwraps a builder node/values result, returning fallback on error.
+local unwrap_nvs(res: (ModuleBuilder, NodeId, [ValueId]) | #err(_), fallback: ModuleBuilder) -> (
+  ModuleBuilder,
+  NodeId,
+) = match res { #err(_) -> (fallback, -1), (b, n, _) -> (b, n) };
+
+/// Fixture holding the module and handles built for `run_port_ops_self_tests`.
+struct PortOpsFixture {
+  m: ZirModule,
+  p0: ValueId,
+  c_ok: ValueId,
+  c_neg: ValueId,
+  c_bool: ValueId,
+  is_a: ValueId,
+  ok_br: RegionId,
+  err_br: RegionId,
+  empty_br: RegionId,
+  nonempty_br: RegionId,
+  g_good: NodeId,
+  g_deep: NodeId,
+  g_wrong: NodeId,
+  g_non_atom: NodeId,
+  g_param: NodeId,
+}
+
+/// Builds the full test fixture matching `crates/zed-zir/src/port_ops_tests.rs`.
+local build_port_ops_fixture() -> PortOpsFixture {
+  sp = span_synthetic();
+  fi = edge_fact_typed(#int);
+  fb = edge_fact_typed(#bool);
+  b0 = builder_new();
+  empty_ps: [ValueId] = [0];
+  (b1, root, params) = match builder_create_region(b0, #function, [param_spec_new(fi)]) {
+    #err(_) -> (b0, 0, empty_ps),
+    ok -> ok,
+  };
+  p0 = params[0] else #outOfBounds -> 0;
+  (b2, _, c_ok) = unwrap_nv(builder_emit_const(b1, root, #int(op_fs_read()), fi, sp), b1);
+  (b3, _, c_neg) = unwrap_nv(builder_emit_const(b2, root, #int(-1), fi, sp), b2);
+  (b4, _, c_bool) = unwrap_nv(builder_emit_const(b3, root, #bool(true), fb, sp), b3);
+  (b5, _, is_a) = unwrap_nv(builder_emit_prim(b4, root, #atomIs(sym_id(1)), [p0], fb, sp), b4);
+  (b6, _, is_any) = unwrap_nv(builder_emit_prim(b5, root, #isAnyAtom, [p0], fb, sp), b5);
+  (b7, _, or_v) = unwrap_nv(builder_emit_prim(b6, root, #or, [is_a, is_any], fb, sp), b6);
+  (b8, _, and_v) = unwrap_nv(builder_emit_prim(b7, root, #and, [is_a, is_any], fb, sp), b7);
+  (b9, _, not_v) = unwrap_nv(builder_emit_prim(b8, root, #not, [and_v], fb, sp), b8);
+  deep = loop i {
+    initial .cur_b = b9;
+    initial .cur_v = or_v;
+    while i < 70;
+    (nb, _, nv) = unwrap_nv(builder_emit_prim(cur_b, root, #not, [cur_v], fb, sp), cur_b);
+    cur_b' = nb;
+    cur_v' = nv;
+  };
+  (b10, _, wrong_a) = unwrap_nv(
+    builder_emit_prim(deep.cur_b, root, #atomIs(sym_id(1)), [c_ok], fb, sp),
+    deep.cur_b,
+  );
+  (b11, ok_br, _) = match builder_create_region(b10, #gammaBranch, []) { #err(_) -> (b10, 0, []), ok -> ok };
+  b12 = match builder_set_region_results(b11, ok_br, [c_ok]) { #err(_) -> b11, ok -> ok };
+  (b13, err_br, _) = match builder_create_region(b12, #gammaBranch, []) { #err(_) -> (b12, 0, []), ok -> ok };
+  b14 = match builder_set_region_results(b13, err_br, [p0]) { #err(_) -> b13, ok -> ok };
+  (b15, empty_br, _) = match builder_create_region(b14, #gammaBranch, []) {
+    #err(_) -> (b14, 0, []),
+    ok -> ok,
+  };
+  (b16, nonempty_br, _) = match builder_create_region(b15, #gammaBranch, []) {
+    #err(_) -> (b15, 0, []),
+    ok -> ok,
+  };
+  (b17, _, ne_c) = unwrap_nv(builder_emit_const(b16, nonempty_br, #int(1), fi, sp), b16);
+  b18 = match builder_set_region_results(b17, nonempty_br, [ne_c]) { #err(_) -> b17, ok -> ok };
+  uf = [edge_fact_unknown()];
+  (b19, g_good) = unwrap_nvs(builder_emit_gamma(b18, root, not_v, [], [ok_br, err_br], uf, sp), b18);
+  (b20, g_deep) = unwrap_nvs(builder_emit_gamma(b19, root, deep.cur_v, [], [ok_br, err_br], uf, sp), b19);
+  (b21, g_wrong) = unwrap_nvs(builder_emit_gamma(b20, root, wrong_a, [], [ok_br, err_br], uf, sp), b20);
+  (b22, g_non_atom) = unwrap_nvs(builder_emit_gamma(b21, root, c_bool, [], [ok_br, err_br], uf, sp), b21);
+  (b23, g_param) = unwrap_nvs(builder_emit_gamma(b22, root, p0, [], [ok_br, err_br], uf, sp), b22);
+  PortOpsFixture(
+    m: builder_finish(b23),
+    p0:,
+    c_ok:,
+    c_neg:,
+    c_bool:,
+    is_a:,
+    ok_br:,
+    err_br:,
+    empty_br:,
+    nonempty_br:,
+    g_good:,
+    g_deep:,
+    g_wrong:,
+    g_non_atom:,
+    g_param:,
+  )
+}
+
+/// Checks whether `opt` equals `#some(expected)`.
+local opt_is(opt: OptInt, expected: int) -> bool = match opt { #none -> false, #some(v) -> v == expected };
+
+/// Checks whether `opt` equals `#none`.
+local opt_none(opt: OptInt) -> bool = match opt { #none -> true, #some(_) -> false };
+
+/// Runs every assertion from `port_ops_tests.rs`, returning `true` iff all pass.
+run_port_ops_self_tests() -> bool {
+  preds = is_store_txn_consumer(op_store_commit())
+    && is_store_txn_consumer(op_store_rollback())
+    && !is_store_txn_consumer(op_store_get())
+    && is_store_txn_borrower(op_store_get())
+    && is_store_txn_borrower(op_store_put())
+    && is_store_txn_borrower(op_store_delete())
+    && !is_store_txn_borrower(op_store_commit());
+  fx = build_port_ops_fixture();
+  codes = opt_is(port_sync_op_code(fx.m, [fx.p0, fx.c_ok]), op_fs_read())
+    && opt_none(port_sync_op_code(fx.m, [fx.p0]))
+    && opt_none(port_sync_op_code(fx.m, [fx.p0, fx.p0]))
+    && opt_none(port_sync_op_code(fx.m, [fx.p0, fx.is_a]))
+    && opt_none(port_sync_op_code(fx.m, [fx.p0, fx.c_bool]))
+    && opt_none(port_sync_op_code(fx.m, [fx.p0, fx.c_neg]));
+  guards = opt_is(atom_bubble_guarded_val(fx.m, fx.g_good, [fx.ok_br, fx.err_br]), fx.p0)
+    && opt_none(atom_bubble_guarded_val(fx.m, fx.g_deep, [fx.ok_br, fx.err_br]))
+    && opt_none(atom_bubble_guarded_val(fx.m, fx.g_good, [fx.ok_br]))
+    && opt_none(atom_bubble_guarded_val(fx.m, fx.g_good, [fx.ok_br, fx.empty_br]))
+    && opt_none(atom_bubble_guarded_val(fx.m, fx.g_good, [fx.ok_br, fx.nonempty_br]))
+    && opt_none(atom_bubble_guarded_val(fx.m, fx.g_wrong, [fx.ok_br, fx.err_br]))
+    && opt_none(atom_bubble_guarded_val(fx.m, fx.g_non_atom, [fx.ok_br, fx.err_br]))
+    && opt_none(atom_bubble_guarded_val(fx.m, fx.g_param, [fx.ok_br, fx.err_br]));
+  preds && codes && guards
+}

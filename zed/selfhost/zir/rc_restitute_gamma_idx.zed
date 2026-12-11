@@ -1,0 +1,145 @@
+//! Per-region `O(V + E)` schedule and value-use index for `O(log deg)` Gamma restitution checks.
+//!
+//! Mirrors: crates/zed-zir/src/rc_restitute_gamma.rs
+
+import zir.arr.{OptInt, get_int, sort_dedup_ints};
+
+import zir.ir.{ZirModule, zir_node_inputs};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+import zir.rc_liveness.{ModuleLiveness, collect_child_regions, liveness_collect_child_uses_for_tracked};
+
+/// Per-region schedule and value-use index backing `O(log deg)` non-interference queries.
+struct RegionUseIndex {
+  pos_of: Map(int, int),
+  child_owner_pos: Map(int, int),
+  val_slot: Map(int, int),
+  direct_buckets: [[int]],
+  child_uses: Map(int, [int]),
+}
+
+/// Optional lazily built `RegionUseIndex` cached per region.
+type OptRegionUseIndex = #none | #some(RegionUseIndex);
+
+/// Appends `pos` onto bucket `slot` in place (`RC=1`) if distinct from the last item.
+local bucket_push_unique_pos(buckets: [[int]], slot: int, pos: int) -> [[int]] {
+  empty_row: [int] = [];
+  empty_b: [[int]] = [];
+  row = buckets[slot] else #outOfBounds -> empty_row;
+  if row.len > 0 && get_int(row, row.len - 1, -1) == pos { buckets } else {
+    taken = buckets.set(slot, empty_row) else #outOfBounds -> empty_b;
+    taken.set(slot, row.push(pos)) else #outOfBounds -> empty_b
+  }
+}
+
+/// Builds a `RegionUseIndex` for `node_order` in `m` in `O(V_reg + E_reg)` time.
+region_use_index_build(m: ZirModule, node_order: [NodeId]) -> RegionUseIndex {
+  empty_v: [ValueId] = [];
+  empty_r: [RegionId] = [];
+  st = loop pos {
+    initial .pos_of: Map(int, int) = Map();
+    initial .child_owner_pos: Map(int, int) = Map();
+    initial .val_slot: Map(int, int) = Map();
+    initial .direct_buckets: [[int]] = [];
+    while pos < node_order.len;
+    nid = get_int(node_order, pos, -1);
+    pos_of' = pos_of.set(nid, pos);
+    ins: [ValueId] = match zir_node_inputs(m, nid) { #some(xs) -> xs, #none -> empty_v };
+    (vs1, db1) = loop i {
+      initial vs = val_slot;
+      initial db = direct_buckets;
+      while i < ins.len;
+      iv = get_int(ins, i, -1);
+      match vs.get(iv) {
+        #notFound -> {
+          slot = db.len;
+          vs' = vs.set(iv, slot);
+          db' = db.push([pos]);
+        },
+        slot -> {
+          db' = bucket_push_unique_pos(db, slot, pos);
+        },
+      };
+      (vs, db)
+    };
+    val_slot' = vs1;
+    direct_buckets' = db1;
+    kids = match m.nodes[nid] {
+      #outOfBounds -> empty_r,
+      nd -> match collect_child_regions(m, nd.kind) { #err(_) -> empty_r, rs -> rs },
+    };
+    child_owner_pos' = loop k {
+      initial co = child_owner_pos;
+      while k < kids.len;
+      co' = co.set(get_int(kids, k, -1), pos);
+      co
+    };
+  };
+  empty_cu: Map(int, [int]) = Map();
+  RegionUseIndex(
+    pos_of: st.pos_of,
+    child_owner_pos: st.child_owner_pos,
+    val_slot: st.val_slot,
+    direct_buckets: st.direct_buckets,
+    child_uses: empty_cu,
+  )
+}
+
+/// Returns the schedule position of `nid` in `idx`, or `#none`.
+region_use_index_pos_of(idx: RegionUseIndex, nid: NodeId) -> OptInt = match idx.pos_of.get(nid) {
+  #notFound -> #none,
+  p -> #some(p),
+};
+
+/// Returns `true` iff sorted `positions` contains any `p` with `lo_excl < p < hi_excl`.
+local has_pos_between(positions: [int], lo_excl: int, hi_excl: int) -> bool {
+  // Lower bound: first index `lo` where `positions[lo] > lo_excl`.
+  first = loop {
+    initial .lo = 0;
+    initial hi = positions.len;
+    while lo < hi;
+    mid = lo + (hi - lo) div 2;
+    if get_int(positions, mid, -1) <= lo_excl {
+      lo' = mid + 1;
+    } else {
+      hi' = mid;
+    };
+  }.lo;
+  first < positions.len && get_int(positions, first, hi_excl) < hi_excl
+}
+
+/// Checks whether `vid` is used strictly between `src_pos` and `gamma_pos`.
+region_use_index_used_strictly_between(
+  idx: RegionUseIndex,
+  rid: RegionId,
+  liveness: ModuleLiveness,
+  vid: ValueId,
+  src_pos: int,
+  gamma_pos: int,
+) -> (RegionUseIndex, bool) {
+  empty_row: [int] = [];
+  direct_hit = match idx.val_slot.get(vid) {
+    #notFound -> false,
+    slot -> has_pos_between(idx.direct_buckets[slot] else #outOfBounds -> empty_row, src_pos, gamma_pos),
+  };
+  if direct_hit { (idx, true) } else if idx.child_owner_pos.count == 0 { (idx, false) } else {
+    match idx.child_uses.get(vid) {
+      #notFound -> {
+        hits = liveness_collect_child_uses_for_tracked(liveness, rid, [vid]);
+        raw_pos = loop i {
+          initial .acc: [int] = [];
+          while i < hits.len;
+          acc' = match hits[i] {
+            #outOfBounds -> acc,
+            u -> match idx.child_owner_pos.get(u.child) { #notFound -> acc, p -> acc.push(p) },
+          };
+        }.acc;
+        ps = sort_dedup_ints(raw_pos);
+        idx2 = idx with { child_uses = idx.child_uses.set(vid, ps) };
+        (idx2, has_pos_between(ps, src_pos, gamma_pos))
+      },
+      ps -> (idx, has_pos_between(ps, src_pos, gamma_pos)),
+    }
+  }
+}

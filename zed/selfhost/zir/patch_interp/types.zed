@@ -67,6 +67,9 @@ type VmVal = #intVal(int)
 /// - [#some]: assigned runtime [VmVal].
 type OptVmVal = #none | #some(VmVal);
 
+/// Scoped per-frame SSA value environment (`ValueId -> VmVal`).
+type VmEnv = Map(int, VmVal);
+
 /// Result wrapping a single [VmVal] or a runtime `PatchPlanError`.
 ///
 /// ## Variants
@@ -291,11 +294,20 @@ local max_existing_atom_sym(module: ZirModule, lowered: PatchLoweredIr) -> int {
     cur' = max_int(cur, entry.sym.raw);
   }.cur;
   // Fold over every pooled constant atom inside `module.consts`.
-  loop i {
+  m2 = loop i {
     initial .cur = m1;
     while i < module.consts.len;
     cv = module.consts[i] else #outOfBounds -> #unit;
     cur' = match cv { #atom(sym) -> max_int(cur, sym.raw), _ -> cur };
+  }.cur;
+  // Fold over every `#atomIs(sym)` primitive inside `module.nodes`.
+  loop i {
+    initial .cur = m2;
+    while i < module.nodes.len;
+    cur' = match module.nodes[i] {
+      #outOfBounds -> cur,
+      nd -> match nd.kind { #prim(#atomIs(sym)) -> max_int(cur, sym.raw), _ -> cur },
+    };
   }.cur
 }
 

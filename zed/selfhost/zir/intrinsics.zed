@@ -5,160 +5,148 @@
 //! ISA capability bitmasks match Rust `zed-zir` bit-for-bit.
 
 /// Target-independent ISA feature capability bit: x86-64 baseline SSE2 (`1 << 0`).
-cpu_feat_sse2() -> int {
-  1
-}
+cpu_feat_sse2() -> int = 1;
 
 /// x86-64 SSE4.1 (`roundsd`, `pshufb`, `1 << 1`).
-cpu_feat_sse41() -> int {
-  2
-}
+cpu_feat_sse41() -> int = 2;
 
 /// x86-64 SSE4.2 (`crc32`, `1 << 2`).
-cpu_feat_sse42() -> int {
-  4
-}
+cpu_feat_sse42() -> int = 4;
 
 /// x86-64 hardware `popcnt` (`1 << 3`).
-cpu_feat_popcnt() -> int {
-  8
-}
+cpu_feat_popcnt() -> int = 8;
 
 /// x86-64 hardware `lzcnt` / ABM (`1 << 4`).
-cpu_feat_lzcnt() -> int {
-  16
-}
+cpu_feat_lzcnt() -> int = 16;
 
 /// x86-64 BMI1 (`tzcnt`, `1 << 5`).
-cpu_feat_bmi1() -> int {
-  32
-}
+cpu_feat_bmi1() -> int = 32;
 
 /// x86-64 BMI2 (`rorx`, `1 << 6`).
-cpu_feat_bmi2() -> int {
-  64
-}
+cpu_feat_bmi2() -> int = 64;
 
 /// x86-64 AVX (`1 << 7`).
-cpu_feat_avx() -> int {
-  128
-}
+cpu_feat_avx() -> int = 128;
 
 /// x86-64 AVX2 256-bit integer SIMD (`1 << 8`).
-cpu_feat_avx2() -> int {
-  256
-}
+cpu_feat_avx2() -> int = 256;
 
 /// x86-64 FMA3 (`vfmadd*`, `1 << 9`).
-cpu_feat_fma() -> int {
-  512
-}
+cpu_feat_fma() -> int = 512;
 
 /// x86-64 AVX-512 Foundation (`1 << 10`).
-cpu_feat_avx512f() -> int {
-  1024
-}
+cpu_feat_avx512f() -> int = 1024;
 
 /// x86-64 AES-NI (`aesenc`/`aesdec`, `1 << 11`).
-cpu_feat_aes() -> int {
-  2048
-}
+cpu_feat_aes() -> int = 2048;
 
 /// x86-64 SHA extensions (`sha256rnds2`, `1 << 12`).
-cpu_feat_sha() -> int {
-  4096
-}
+cpu_feat_sha() -> int = 4096;
 
 /// x86-64 carry-less multiply (`pclmulqdq`, `1 << 13`).
-cpu_feat_pclmulqdq() -> int {
-  8192
-}
+cpu_feat_pclmulqdq() -> int = 8192;
 
 /// ARM / AArch64 NEON / ASIMD 128-bit SIMD (`1 << 14`).
-cpu_feat_neon() -> int {
-  16384
-}
+cpu_feat_neon() -> int = 16384;
 
 /// ARMv8 CRC32 extension (`1 << 15`).
-cpu_feat_arm_crc32() -> int {
-  32768
-}
+cpu_feat_arm_crc32() -> int = 32768;
 
 /// ARMv8 AES crypto extension (`1 << 16`).
-cpu_feat_arm_aes() -> int {
-  65536
-}
+cpu_feat_arm_aes() -> int = 65536;
 
 /// ARMv8 SHA2 crypto extension (`1 << 17`).
-cpu_feat_arm_sha2() -> int {
-  131072
-}
+cpu_feat_arm_sha2() -> int = 131072;
 
 /// ARMv8 PMULL polynomial multiply (`1 << 18`).
-cpu_feat_arm_pmull() -> int {
-  262144
-}
+cpu_feat_arm_pmull() -> int = 262144;
 
 /// ARMv8.2 DOTPROD (`sdot`/`udot`, `1 << 19`).
-cpu_feat_arm_dotprod() -> int {
-  524288
-}
+cpu_feat_arm_dotprod() -> int = 524288;
 
 /// WebAssembly SIMD128 (`i8x16.swizzle`, `1 << 20`).
-cpu_feat_wasm_simd128() -> int {
-  1048576
-}
+cpu_feat_wasm_simd128() -> int = 1048576;
 
 /// RISC-V F/D hardware floating-point extension (`1 << 21`).
-cpu_feat_rv_fpu() -> int {
-  2097152
-}
+cpu_feat_rv_fpu() -> int = 2097152;
 
 /// RISC-V `Zbb` basic bit-manipulation extension (`1 << 22`).
-cpu_feat_rv_zbb() -> int {
-  4194304
-}
+cpu_feat_rv_zbb() -> int = 4194304;
 
 /// RISC-V `Zkt` data-independent execution latency extension (`1 << 23`).
-cpu_feat_rv_zkt() -> int {
-  8388608
-}
+cpu_feat_rv_zkt() -> int = 8388608;
 
 /// Active hardware Data-Independent Timing contract (`1 << 24`).
-cpu_feat_dit_doit() -> int {
-  16777216
-}
+cpu_feat_dit_doit() -> int = 16777216;
+
+/// x86-64 SSSE3 (`pshufb`, `1 << 25`).
+cpu_feat_ssse3() -> int = shl(1, 25);
+
+/// x86-64 AVX-512 Byte and Word Instructions (`1 << 26`).
+cpu_feat_avx512bw() -> int = shl(1, 26);
+
+/// x86-64 AVX-512 Conflict Detection (`1 << 27`).
+cpu_feat_avx512cd() -> int = shl(1, 27);
+
+/// x86-64 AVX-512 Doubleword and Quadword (`1 << 28`).
+cpu_feat_avx512dq() -> int = shl(1, 28);
+
+/// x86-64 AVX-512 Vector Length Extensions (`1 << 29`).
+cpu_feat_avx512vl() -> int = shl(1, 29);
+
+/// x86-64 AVX-512 Vector Byte Manipulation (`1 << 30`).
+cpu_feat_avx512vbmi() -> int = shl(1, 30);
+
+/// x86-64 AVX-512 Vector Byte Manipulation 2 (`1 << 31`).
+cpu_feat_avx512vbmi2() -> int = shl(1, 31);
+
+/// x86-64 AVX-512 Bit Algorithms (`1 << 32`).
+cpu_feat_avx512bitalg() -> int = shl(1, 32);
+
+/// x86-64 AVX-512 Vector Popcount (`1 << 33`).
+cpu_feat_avx512vpopcntdq() -> int = shl(1, 33);
+
+/// x86-64 AVX-512 VNNI (`1 << 34`).
+cpu_feat_avx512vnni() -> int = shl(1, 34);
+
+/// x86-64 AVX-512 Integer FMA (`1 << 35`).
+cpu_feat_avx512ifma() -> int = shl(1, 35);
+
+/// x86-64 Galois Field New Instructions (`1 << 36`).
+cpu_feat_gfni() -> int = shl(1, 36);
+
+/// x86-64 Vector AES (`1 << 37`).
+cpu_feat_vaes() -> int = shl(1, 37);
+
+/// x86-64 Vector Carry-Less Multiply (`1 << 38`).
+cpu_feat_vpclmulqdq() -> int = shl(1, 38);
+
+/// Composite capability mask for x86-64-v2+ (SSE2..SSE4.2 + POPCNT + PCLMULQDQ + AES).
+cpu_feat_x86_v2_plus() -> int = 33564687;
 
 /// Composite capability mask for x86-64-v3 (SSE2..FMA3).
-cpu_feat_x86_v3() -> int {
-  // Bits 0..=9: SSE2 | SSE41 | SSE42 | POPCNT | LZCNT | BMI1 | BMI2 | AVX | AVX2 | FMA.
-  1023
-}
+cpu_feat_x86_v3() -> int = 1023;
+
+/// Composite capability mask for x86-64-v3+ (v3 + SSSE3 + PCLMULQDQ + AES).
+cpu_feat_x86_v3_plus() -> int = 33565695;
 
 /// Composite capability mask for x86-64-v4 (v3 + AVX-512F + AES + SHA + PCLMULQDQ).
-cpu_feat_x86_v4() -> int {
-  16383
-}
+cpu_feat_x86_v4() -> int = 16383;
+
+/// Composite capability mask for x86-64-v4+ (v3+ + full AVX-512 + GFNI + VAES + VPCLMULQDQ).
+cpu_feat_x86_v4_plus() -> int = bitOr(bitOr(cpu_feat_x86_v3_plus(), cpu_feat_avx512f()), shl(8191, 26));
 
 /// Composite capability mask for x86-64 crypto tier (v3 + AES + SHA + PCLMULQDQ, no AVX-512).
-cpu_feat_x86_crypto() -> int {
-  15359
-}
+cpu_feat_x86_crypto() -> int = 15359;
 
 /// Composite capability mask for AArch64 crypto tier (NEON..ARM_DOTPROD).
-cpu_feat_aarch64_crypto() -> int {
-  1032192
-}
+cpu_feat_aarch64_crypto() -> int = 1032192;
 
 /// Composite capability mask for ARMv7 `vfpv4-neon` (NEON | FMA).
-cpu_feat_arm_vfpv4_neon() -> int {
-  16896
-}
+cpu_feat_arm_vfpv4_neon() -> int = 16896;
 
 /// Composite capability mask for RISC-V `rv64gc_zbb_zkt` (FPU | Zbb | Zkt | DIT).
-cpu_feat_rv64gc_zbb_zkt() -> int {
-  31457280
-}
+cpu_feat_rv64gc_zbb_zkt() -> int = 31457280;
 
 /// Normative category of a canonical `@intrinsic("<id>")`.
 ///

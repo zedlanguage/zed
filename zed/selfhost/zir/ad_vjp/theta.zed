@@ -295,7 +295,11 @@ local fwd_theta_discrete(
   rb = vb_create_region(st.builder, #thetaBody, specs);
   job = if use_fwd {
     #theta(#discreteFwd(ThetaDiscreteFwdJob(orig_rid: orig_body, dst_rid: rb.rid, dst_params: rb.params)))
-  } else { #verbatim(VerbatimJob(orig_rid: orig_body, dst_rid: rb.rid, dst_params: rb.params)) };
+  } else {
+    #verbatim(
+      VerbatimJob(orig_rid: orig_body, dst_rid: rb.rid, dst_params: rb.params, parent_map: iimap_new()),
+    )
+  };
   st1 = vjp_push_job(st with { builder = rb.b }, job);
   inits = loop i {
     initial .out: [int] = [];

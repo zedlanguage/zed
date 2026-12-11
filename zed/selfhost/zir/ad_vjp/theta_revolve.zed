@@ -234,10 +234,13 @@ local emit_revolve_min_reps_fn(st: VjpState, beta_fn: int, span: Span) -> (VjpSt
   fo = vb_begin_function(sn[0].builder, sn[1], specs, false, span);
   p0 = fo.params[0] else #outOfBounds -> 0;
   p1 = fo.params[1] else #outOfBounds -> 0;
-  k1 = vb_emit_const_ty(fo.b, fo.body, #int(1), #int, span);
+  k0 = vb_emit_const_ty(fo.b, fo.body, #int(0), #int, span);
+  k1 = vb_emit_const_ty(k0.b, fo.body, #int(1), #int, span);
   le1 = vb_emit_prim_ty(k1.b, fo.body, #le, [p0, k1.val], #bool, span);
+  c_le0 = vb_emit_prim_ty(le1.b, fo.body, #le, [p1, k0.val], #bool, span);
+  trivial = vb_emit_prim_ty(c_le0.b, fo.body, #or, [le1.val, c_le0.val], #bool, span);
 
-  rz = vb_create_region(le1.b, #gammaBranch, specs);
+  rz = vb_create_region(trivial.b, #gammaBranch, specs);
   z0 = vb_emit_const_ty(rz.b, rz.rid, #int(0), #int, span);
   b1 = vb_set_region_results(z0.b, rz.rid, [z0.val]);
 
@@ -248,7 +251,13 @@ local emit_revolve_min_reps_fn(st: VjpState, beta_fn: int, span: Span) -> (VjpSt
   tp1 = r_tb.params[1] else #outOfBounds -> 0;
   tp2 = r_tb.params[2] else #outOfBounds -> 0;
   bv = vb_emit_apply(r_tb.b, r_tb.rid, #direct(beta_fn), [tp2, tp0], [edge_fact_typed(#int)], span);
-  need = vb_emit_prim_ty(bv.b, r_tb.rid, #lt, [bv.vals[0] else #outOfBounds -> 0, tp1], #bool, span);
+  bvv = bv.vals[0] else #outOfBounds -> 0;
+  cap = vb_emit_const_ty(bv.b, r_tb.rid, #int(1000000000000), #int, span);
+  lt_n = vb_emit_prim_ty(cap.b, r_tb.rid, #lt, [bvv, tp1], #bool, span);
+  lt_cap = vb_emit_prim_ty(lt_n.b, r_tb.rid, #lt, [bvv, cap.val], #bool, span);
+  r_lt_n = vb_emit_prim_ty(lt_cap.b, r_tb.rid, #lt, [tp0, tp1], #bool, span);
+  can_grow = vb_emit_prim_ty(r_lt_n.b, r_tb.rid, #and, [lt_cap.val, r_lt_n.val], #bool, span);
+  need = vb_emit_prim_ty(can_grow.b, r_tb.rid, #and, [lt_n.val, can_grow.val], #bool, span);
   t1 = vb_emit_const_ty(need.b, r_tb.rid, #int(1), #int, span);
   r_inc = vb_emit_prim_ty(t1.b, r_tb.rid, #add, [tp0, t1.val], #int, span);
   sel_r = emit_select_int(sn[0] with { builder = r_inc.b }, r_tb.rid, need.val, r_inc.val, tp0, span);
@@ -263,7 +272,7 @@ local emit_revolve_min_reps_fn(st: VjpState, beta_fn: int, span: Span) -> (VjpSt
     span,
   );
   b3 = vb_set_region_results(th.b, rs.rid, [th.vals[0] else #outOfBounds -> 0]);
-  g = vb_emit_gamma(b3, fo.body, le1.val, [p0, p1], [rs.rid, rz.rid], [edge_fact_typed(#int)], span);
+  g = vb_emit_gamma(b3, fo.body, trivial.val, [p0, p1], [rs.rid, rz.rid], [edge_fact_typed(#int)], span);
   b4 = vb_set_region_results(g.b, fo.body, [g.vals[0] else #outOfBounds -> 0]);
   (sel_r[0] with { builder = b4 }, fo.fid)
 }

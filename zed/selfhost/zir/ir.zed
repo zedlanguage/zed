@@ -9,6 +9,8 @@ import zir.ddg_rank.{ValueDdgRank, VersionRank};
 
 import zir.facts.{EdgeFact};
 
+import zir.ffi_meta.{ZirCExport, ZirForeignImport};
+
 import zir.frames.{FrameWindowPlan};
 
 import zir.intrinsics.{IntrinsicId};
@@ -18,6 +20,8 @@ import zir.intrinsics_tiers.{CpuTierSpec, IntrinsicTag, TierVariantEntry};
 import zir.ir_ops.{ConstVal, ElseArm, IdSpan, NodeKind, id_span_in_bounds};
 
 import zir.keypath.{KeyPath, OriginDescriptor, ValueKeyPath};
+
+import zir.linalg_ad_meta.{ZirAdSite, ZirLinalgTag};
 
 import zir.par_fork.{DagSchedulePlan, ParForkPlan};
 
@@ -180,8 +184,13 @@ struct ZirModule {
   dag_schedules: [DagSchedulePlan],
   intrinsics: [IntrinsicTag],
   cryptosafe_funcs: [FuncId],
+  memoized_funcs: [FuncId],
   cpu_tiers: [CpuTierSpec],
   tier_variants: [TierVariantEntry],
+  foreign_imports: [ZirForeignImport],
+  c_exports: [ZirCExport],
+  linalg_tags: [ZirLinalgTag],
+  ad_sites: [ZirAdSite],
 }
 
 /// Creates an empty [ZirModule].
@@ -213,8 +222,13 @@ zir_module_new() -> ZirModule {
     dag_schedules: [],
     intrinsics: [],
     cryptosafe_funcs: [],
+    memoized_funcs: [],
     cpu_tiers: [],
     tier_variants: [],
+    foreign_imports: [],
+    c_exports: [],
+    linalg_tags: [],
+    ad_sites: [],
   )
 }
 
@@ -331,36 +345,44 @@ zir_keypath_of(m: ZirModule, value: ValueId) -> #none | #some(ValueKeyPath) {
   }
 }
 
+/// Default fallback [NodeRemapInfo] for unreachable bounds arms.
+local def_remap() -> NodeRemapInfo = NodeRemapInfo(
+  node: -1,
+  op: #group,
+  cert: #none,
+  lineage: #root,
+  empty_level_policy: #preserveEmpty,
+  may_collide: false,
+);
+
+/// Default fallback [ValueDdgRank] for unreachable bounds arms.
+local def_ddg_rank() -> ValueDdgRank = ValueDdgRank(
+  value: -1,
+  source: #none,
+  edge_rank: #tier1Static,
+  version_rank: VersionRank(epoch: 0, step: 0),
+);
+
+/// Default fallback [ParForkPlan] for unreachable bounds arms.
+local def_par_fork() -> ParForkPlan = ParForkPlan(
+  node: -1,
+  branch_quanta: [],
+  guard: #none,
+  spec_mem_headroom_pct: 0,
+  cryptosafe: false,
+);
+
 /// Returns the optional [NodeRemapInfo] attached to [node].
 zir_remap_of(m: ZirModule, node: NodeId) -> #none | #some(NodeRemapInfo) {
   idx = loop i {
     initial .found = -1;
     while i < m.remaps.len && found < 0;
-    r = m.remaps[i]
-      else #outOfBounds -> NodeRemapInfo(
-        node: -1,
-        op: #group,
-        cert: #none,
-        lineage: #root,
-        empty_level_policy: #preserveEmpty,
-        may_collide: false,
-      );
+    r = m.remaps[i] else #outOfBounds -> def_remap();
     if r.node == node {
       found' = i;
     };
   }.found;
-  if idx < 0 { #none } else {
-    r = m.remaps[idx]
-      else #outOfBounds -> NodeRemapInfo(
-        node: -1,
-        op: #group,
-        cert: #none,
-        lineage: #root,
-        empty_level_policy: #preserveEmpty,
-        may_collide: false,
-      );
-    #some(r)
-  }
+  if idx < 0 { #none } else { #some(m.remaps[idx] else #outOfBounds -> def_remap()) }
 }
 
 /// Returns the optional [ValueDdgRank] attached to [value].
@@ -368,27 +390,12 @@ zir_ddg_rank_of(m: ZirModule, value: ValueId) -> #none | #some(ValueDdgRank) {
   idx = loop i {
     initial .found = -1;
     while i < m.ddg_ranks.len && found < 0;
-    r = m.ddg_ranks[i]
-      else #outOfBounds -> ValueDdgRank(
-        value: -1,
-        source: #none,
-        edge_rank: #tier1Static,
-        version_rank: VersionRank(epoch: 0, step: 0),
-      );
+    r = m.ddg_ranks[i] else #outOfBounds -> def_ddg_rank();
     if r.value == value {
       found' = i;
     };
   }.found;
-  if idx < 0 { #none } else {
-    r = m.ddg_ranks[idx]
-      else #outOfBounds -> ValueDdgRank(
-        value: -1,
-        source: #none,
-        edge_rank: #tier1Static,
-        version_rank: VersionRank(epoch: 0, step: 0),
-      );
-    #some(r)
-  }
+  if idx < 0 { #none } else { #some(m.ddg_ranks[idx] else #outOfBounds -> def_ddg_rank()) }
 }
 
 /// Indexes all `m.ddg_ranks` into a `ValueId -> VersionRank` map in `O(|ddg_ranks|)`.
@@ -396,13 +403,7 @@ zir_index_ddg_ranks(m: ZirModule) -> int ->? VersionRank {
   loop i {
     initial .tbl: int ->? VersionRank = Map();
     while i < m.ddg_ranks.len;
-    r = m.ddg_ranks[i]
-      else #outOfBounds -> ValueDdgRank(
-        value: -1,
-        source: #none,
-        edge_rank: #tier1Static,
-        version_rank: VersionRank(epoch: 0, step: 0),
-      );
+    r = m.ddg_ranks[i] else #outOfBounds -> def_ddg_rank();
     tbl' = tbl.set(r.value, r.version_rank);
   }.tbl
 }
@@ -442,34 +443,22 @@ zir_is_cryptosafe_func(m: ZirModule, func: FuncId) -> bool {
   contains_int(m.cryptosafe_funcs, func)
 }
 
+/// Returns `true` iff [func] is tagged `@memoized`.
+zir_is_memoized_func(m: ZirModule, func: FuncId) -> bool {
+  contains_int(m.memoized_funcs, func)
+}
+
 /// Returns the attached [ParForkPlan] for [node], or `#none`.
 zir_par_fork_plan_for(m: ZirModule, node: NodeId) -> #none | #some(ParForkPlan) {
   idx = loop i {
     initial .found = -1;
     while i < m.par_fork_plans.len && found < 0;
-    p = m.par_fork_plans[i]
-      else #outOfBounds -> ParForkPlan(
-        node: -1,
-        branch_quanta: [],
-        guard: #none,
-        spec_mem_headroom_pct: 0,
-        cryptosafe: false,
-      );
+    p = m.par_fork_plans[i] else #outOfBounds -> def_par_fork();
     if p.node == node {
       found' = i;
     };
   }.found;
-  if idx < 0 { #none } else {
-    p = m.par_fork_plans[idx]
-      else #outOfBounds -> ParForkPlan(
-        node: -1,
-        branch_quanta: [],
-        guard: #none,
-        spec_mem_headroom_pct: 0,
-        cryptosafe: false,
-      );
-    #some(p)
-  }
+  if idx < 0 { #none } else { #some(m.par_fork_plans[idx] else #outOfBounds -> def_par_fork()) }
 }
 
 /// Returns the attached [DagSchedulePlan] at [schedule_idx], or `#none`.

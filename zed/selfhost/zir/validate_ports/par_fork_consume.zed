@@ -97,6 +97,11 @@ check_par_or_dag_consume(
   st = st0 with { viols = vs0 };
   fwd = par_node_fwd_inputs(kind, ins);
   match kind {
+    #parBool(_, full_scan, branches) -> {
+      brs: [RegionId] = match zir_region_pool_slice(c.m, branches) { #some(s) -> s, #none -> [] };
+      jm: JoinMode = if full_scan then #all else #cancelOnFalse;
+      check_all_par_fork_consume(c, st, site, jm, brs, fwd, consumed)
+    },
     #parFork(join_mode, _, _, branches) -> {
       brs: [RegionId] = match zir_region_pool_slice(c.m, branches) { #some(s) -> s, #none -> [] };
       match join_mode {
@@ -173,13 +178,25 @@ local check_all_par_fork_consume(
   outs = site_outputs(c.m, site);
   fb = get_int(fwd, 0, 0);
   is_all = match join_mode { #all -> true, _ -> false };
+  cancellable = match join_mode { #cancelOnFalse -> true, #cancelOnTrue -> true, _ -> false };
   loop idx {
     initial st = st0;
     initial consumed = consumed0;
     while idx < brs.len;
     br = get_int(brs, idx, -1);
     (st1, moved, rset) = child_consumed_and_returned(c, st, site, br, fwd, 0);
-    (consumed', vs1) = mark_all_once(c, site, union_val_sets(moved, rset), consumed, st1.viols);
+    vs0 = if cancellable {
+      ks = moved.keys();
+      loop ki {
+        initial vs = st1.viols;
+        while ki < ks.len;
+        v = get_int(ks, ki, -1);
+        sp_c = read_ctx_spec_of(c, v);
+        vs' = if sp_c >= 0 then read_ctx_record(c, vs, sp_c, #branchConsumptionMismatch, site, v) else vs;
+        vs
+      }
+    } else { st1.viols };
+    (consumed', vs1) = mark_all_once(c, site, union_val_sets(moved, rset), consumed, vs0);
     sp = get_int(consume_sum_of(st1, br).ret_slot_specs, 0, -1);
     target = if is_all then get_int(outs, idx, -1) else -1;
     got = if target >= 0 then read_ctx_spec_of(c, target) else -1;

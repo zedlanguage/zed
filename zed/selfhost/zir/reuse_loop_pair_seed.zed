@@ -182,6 +182,9 @@ seed_non_unique_params(m: ZirModule, rc_plan: ModuleRcPlan, not_unique: [bool], 
     reg = m.regions[rid] else #outOfBounds -> def_empty_region();
     (nu', q') = match reg.kind {
       #lambda -> mark_values(reg.params, nu, q),
+      #parBoolBranch -> mark_values(reg.params, nu, q),
+      #parForkBranch -> mark_values(reg.params, nu, q),
+      #dagChunk -> mark_values(reg.params, nu, q),
       #elseHandler -> if reg.params.len > 0 then mark_not_unique(
         reg.params[0] else #outOfBounds -> -1,
         nu,

@@ -22,6 +22,8 @@ import zir.facts.{
   int_interval_is_inverted,
 };
 
+import zir.ffi_meta_mod.{validate_ffi_metadata};
+
 import zir.intrinsics_tiers_mod.{validate_intrinsics_metadata};
 
 import zir.ir.{ZirModule};
@@ -31,6 +33,8 @@ import zir.ir_ops.{NodeKind};
 import zir.keypath.{KeyPath, OriginDescriptor, ValueKeyPath};
 
 import zir.keypath_hash.{validate_keypath_entry};
+
+import zir.linalg_ad_meta_mod.{validate_linalg_ad_metadata};
 
 import zir.remap.{NodeRemapInfo};
 
@@ -133,7 +137,13 @@ local check_tables_and_facts(m: ZirModule) -> #ok | #err(ZirError) {
             #err(e) -> #err(e),
             rank_by_val -> match validate_intrinsics_metadata(m) {
               #err(e) -> #err(e),
-              #ok -> check_attached_plans(m, rank_by_val),
+              #ok -> match validate_ffi_metadata(m) {
+                #err(e) -> #err(e),
+                #ok -> match validate_linalg_ad_metadata(m) {
+                  #err(e) -> #err(e),
+                  #ok -> check_attached_plans(m, rank_by_val),
+                },
+              },
             },
           },
         },

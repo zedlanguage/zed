@@ -7,7 +7,7 @@
 
 import zir.ir.{Region, ZirModule};
 
-import zir.patch_interp.types.{InterpAtomMap, OptVmVal, VmVal, VmValRes, vm_val_sentinel};
+import zir.patch_interp.types.{InterpAtomMap, VmEnv, VmVal, VmValRes, vm_val_sentinel};
 
 import zir.patch_validate.error.{PatchPlanError, patch_eval_err};
 
@@ -39,20 +39,13 @@ struct StackEntry { parent: Frame, dest_nid: int }
 /// - [vals]: dense SSA value table indexed by `ValueId`.
 /// - [stack]: explicit call/region frame stack.
 /// - [cur]: currently executing [Frame].
-struct VmState { vals: [OptVmVal], stack: [StackEntry], cur: Frame }
+struct VmState { vals: VmEnv, saved_envs: [VmEnv], stack: [StackEntry], cur: Frame }
 
 /// Outcome of one iterative tick of [run_region] (`#cont`, `#done`, or `#err`).
 type VmTickRes = #cont(VmState) | #done(VmVal) | #err(PatchPlanError);
 
 /// Returns a default [Region] used as the fallback value of unreachable bounds checks.
 local region_sentinel() -> Region = Region(kind: #function, params: [], nodes: [], results: []);
-
-/// Allocates a dense `[OptVmVal]` table of length [len] filled with `#none`.
-local alloc_opt_vm_vals(len: int) -> [OptVmVal] = loop i {
-  initial .out: [OptVmVal] = [];
-  while i < len;
-  out' = out.push(#none);
-}.out;
 
 /// Extracts a suffix slice `xs[start..xs.len]` into a fresh `[VmVal]` array.
 local vm_vals_tail(xs: [VmVal], start: int) -> [VmVal] = loop i {
@@ -64,7 +57,9 @@ local vm_vals_tail(xs: [VmVal], start: int) -> [VmVal] = loop i {
 /// Pops the parent frame and binds [out_slice] to `dest_nid`, or returns entry result.
 local pop_or_return_frame(
   module: ZirModule,
-  vals: [OptVmVal],
+  vals: VmEnv,
+  saved_envs: [VmEnv],
+  owns_env: bool,
   stack: [StackEntry],
   raw_results: [VmVal],
   out_slice: [VmVal],
@@ -74,9 +69,23 @@ local pop_or_return_frame(
   ),
   popped -> {
     entry = popped[1];
-    match bind_node_outputs(module, entry.dest_nid, out_slice, vals) {
+    restored: #ok((VmEnv, [VmEnv])) | #err(PatchPlanError) = if owns_env {
+      match saved_envs.pop() {
+        #empty -> #err(patch_eval_err("empty VM environment stack")),
+        (rest_envs, prev_env) -> #ok((prev_env, rest_envs)),
+      }
+    } else { #ok((vals, saved_envs)) };
+    match restored {
       #err(e) -> #err(e),
-      #ok(nv) -> #cont(VmState(vals: nv, stack: popped[0], cur: entry.parent)),
+      #ok((parent_env, next_saved)) -> match bind_node_outputs(
+        module,
+        entry.dest_nid,
+        out_slice,
+        parent_env,
+      ) {
+        #err(e) -> #err(e),
+        #ok(nv) -> #cont(VmState(vals: nv, saved_envs: next_saved, stack: popped[0], cur: entry.parent)),
+      },
     }
   },
 };
@@ -88,14 +97,17 @@ local finish_region_frame(module: ZirModule, reg: Region, st: VmState) -> VmTick
 ) {
   #err(e) -> #err(e),
   #ok(results) -> match st.cur.theta_loop {
-    #none -> pop_or_return_frame(module, st.vals, st.stack, results, results),
+    #none -> pop_or_return_frame(module, st.vals, st.saved_envs, st.cur.owns_env, st.stack, results, results),
     #some(th) -> if results.len == 0 then #err(
       patch_eval_err("ThetaBody result[0] is not Bool"),
     ) else match results[0] else #outOfBounds -> vm_val_sentinel() {
       #boolVal(cont) -> {
         tail = vm_vals_tail(results, 1);
-        if !cont { pop_or_return_frame(module, st.vals, st.stack, results, tail) } else if th.iters + 1
-          > max_theta_iters() { #err(patch_eval_err("Theta iteration budget exceeded")) } else {
+        if !cont {
+          pop_or_return_frame(module, st.vals, st.saved_envs, st.cur.owns_env, st.stack, results, tail)
+        } else if th.iters + 1 > max_theta_iters() {
+          #err(patch_eval_err("Theta iteration budget exceeded"))
+        } else {
           // Rebind `ThetaBody` parameters with `results[1..]` for next iteration.
           next_th = ThetaState(body: th.body, iters: th.iters + 1);
           match bind_region_params(module, th.body, tail, st.vals) {
@@ -103,8 +115,9 @@ local finish_region_frame(module: ZirModule, reg: Region, st: VmState) -> VmTick
             #ok(nv) -> #cont(
               VmState(
                 vals: nv,
+                saved_envs: st.saved_envs,
                 stack: st.stack,
-                cur: Frame(region: th.body, cursor: 0, theta_loop: #some(next_th)),
+                cur: Frame(region: th.body, cursor: 0, theta_loop: #some(next_th), owns_env: false),
               ),
             ),
           }
@@ -123,16 +136,16 @@ local step_vm_tick(module: ZirModule, st: VmState, atom_map: InterpAtomMap) -> V
   if st.cur.cursor < reg.nodes.len {
     nid = reg.nodes[st.cur.cursor] else #outOfBounds -> -1;
     adv_cur = st.cur with { cursor = st.cur.cursor + 1 };
-    match step_node(module, nid, st.vals, atom_map) {
+    match step_node(module, nid, st.vals, st.saved_envs, atom_map) {
       #err(e) -> #err(e),
       #ok(out) -> match out.child {
-        #none -> #cont(VmState(vals: out.vals, stack: st.stack, cur: adv_cur)),
+        #none -> #cont(VmState(vals: out.vals, saved_envs: out.saved_envs, stack: st.stack, cur: adv_cur)),
         #some(child) -> if st.stack.len >= max_call_depth() {
           #err(patch_eval_err("VM frame depth budget exceeded"))
         } else {
           // Push suspended parent frame and descend into child region iteratively.
           next_stack = st.stack.push(StackEntry(parent: adv_cur, dest_nid: nid));
-          #cont(VmState(vals: out.vals, stack: next_stack, cur: child))
+          #cont(VmState(vals: out.vals, saved_envs: out.saved_envs, stack: next_stack, cur: child))
         },
       },
     }
@@ -153,14 +166,15 @@ local step_vm_tick(module: ZirModule, st: VmState, atom_map: InterpAtomMap) -> V
 /// ## Returns
 /// `#ok(VmVal)` returned by [entry_region], or `#err(PatchPlanError)`.
 run_region(module: ZirModule, entry_region: int, args: [VmVal], atom_map: InterpAtomMap) -> VmValRes {
-  init_vals = alloc_opt_vm_vals(module.values.len);
-  match bind_region_params(module, entry_region, args, init_vals) {
+  init_env: VmEnv = Map();
+  match bind_region_params(module, entry_region, args, init_env) {
     #err(e) -> #err(e),
     #ok(bound_vals) -> {
       init_st = VmState(
         vals: bound_vals,
+        saved_envs: [],
         stack: [],
-        cur: Frame(region: entry_region, cursor: 0, theta_loop: #none),
+        cur: Frame(region: entry_region, cursor: 0, theta_loop: #none, owns_env: true),
       );
       // Run strictly iterative frame-stack ticks until top-level return or runtime error.
       loop {

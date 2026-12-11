@@ -7,7 +7,7 @@
 //!
 //! Mirrors: crates/zed-zir/src/ad_vjp/ctrl.rs.
 
-import zir.ad_jvp.analyze.{collect_target_funcs};
+import zir.ad_jvp.analyze.{collect_target_funcs, for_each_child_region};
 
 import zir.ad_jvp.analyze_kink.{analyze_kink_propagation};
 
@@ -21,7 +21,9 @@ import zir.ad_jvp.shared.{
   jvp_math_catalog_register,
 };
 
-import zir.ir.{FuncDef, ZirModule, zir_edge_fact};
+import zir.ir.{FuncDef, Node, Region, ZirModule, zir_edge_fact};
+
+import zir.ir_ops.{IdSpan};
 
 import zir.validate.{validate_module};
 
@@ -41,7 +43,7 @@ import zir.ad_vjp.ctrl_region.{translate_flat_top, translate_fwd_with_pullback};
 
 import zir.ad_vjp.lift_outer.{lift_lexical_outer_refs};
 
-import zir.ad_vjp.maps.{IntIntMap, fill_none_ty, iimap_new, iimap_set, set_opt_ty};
+import zir.ad_vjp.maps.{IntIntMap, fill_none_ty, iimap_contains, iimap_new, iimap_set, set_opt_ty};
 
 import zir.ad_vjp.state.{MathCloneEntry, RegionJob, ThetaJob, VjpState, VjpStateRes, theta_info_map_new};
 
@@ -70,6 +72,63 @@ import zir.arr.{OptInt, fill_opt_ints, set_opt_int};
 
 import intern.interner.{sym_id};
 
+/// Expands [funcs0] with every transitive direct callee reachable in [src].
+local expand_transitive_direct_callees(src: ZirModule, funcs0: IntIntMap, queue0: [int]) -> IntIntMap {
+  empty_ids: [int] = [];
+  empty_r = Region(kind: #function, params: empty_ids, nodes: empty_ids, results: empty_ids);
+  empty_n = Node(
+    region: 0,
+    kind: #returnNode,
+    inputs: IdSpan(start: 0, len: 0),
+    outputs: IdSpan(start: 0, len: 0),
+  );
+  empty_f = FuncDef(name: sym_id(0), body: -1, exported: false, span: span_synthetic());
+  loop {
+    initial .funcs = funcs0;
+    initial queue = queue0;
+    while queue.len > 0;
+    (q_rest, fid) = queue.pop() else #empty -> (queue, -1);
+    r0: [int] = if fid >= 0 && fid < src.funcs.len {
+      [(src.funcs[fid] else #outOfBounds -> empty_f).body]
+    } else { empty_ids };
+    step = loop {
+      initial .fs = funcs;
+      initial .fq = q_rest;
+      initial rstack = r0;
+      while rstack.len > 0;
+      (r_rest, rid) = rstack.pop() else #empty -> (rstack, -1);
+      reg = if rid >= 0 && rid < src.regions.len { src.regions[rid] else #outOfBounds -> empty_r } else {
+        empty_r
+      };
+      inner = loop i {
+        initial .fs1 = fs;
+        initial .fq1 = fq;
+        initial .rs1 = r_rest;
+        while i < reg.nodes.len;
+        nid = reg.nodes[i] else #outOfBounds -> -1;
+        if nid >= 0 && nid < src.nodes.len {
+          nd = src.nodes[nid] else #outOfBounds -> empty_n;
+          match nd.kind {
+            #apply(#direct(callee)) -> if !iimap_contains(fs1, callee) {
+              fs1' = iimap_set(fs1, callee, 1);
+              fq1' = fq1.push(callee);
+            },
+            other -> {
+              kids = for_each_child_region(src, other);
+              rs1' = rs1.concat(kids);
+            },
+          };
+        };
+      };
+      fs' = inner.fs1;
+      fq' = inner.fq1;
+      rstack' = inner.rs1;
+    };
+    funcs' = step.fs;
+    queue' = step.fq;
+  }.funcs
+}
+
 /// Builds the set of functions lifted by `lift_lexical_outer_refs`: every target plus every math callee.
 ///
 /// ## Params
@@ -78,21 +137,30 @@ import intern.interner.{sym_id};
 ///
 /// ## Returns
 /// Integer set encoded as an [IntIntMap] with value `1`.
-local lift_func_set(cfg: VjpConfig, target_funcs: [int]) -> IntIntMap {
+local lift_func_set(src: ZirModule, cfg: VjpConfig, target_funcs: [int]) -> IntIntMap {
   s0 = loop i {
     initial .m = iimap_new();
+    initial .q: [int] = [];
     while i < target_funcs.len;
     f = target_funcs[i] else #outOfBounds -> -1;
-    m' = iimap_set(m, f, 1);
-  }.m;
+    if !iimap_contains(m, f) {
+      m' = iimap_set(m, f, 1);
+      q' = q.push(f);
+    };
+  };
   // Add every catalog function, deduplicated by `FuncId` like `iter_funcs`.
   ents: [MathCatalogEntry] = jvp_math_catalog_iter_funcs(cfg.math);
-  loop i {
-    initial .m = s0;
+  s1 = loop i {
+    initial .m = s0.m;
+    initial .q = s0.q;
     while i < ents.len;
     e = ents[i] else #outOfBounds -> MathCatalogEntry(func: -1, op: #sin);
-    m' = iimap_set(m, e.func, 1);
-  }.m
+    if !iimap_contains(m, e.func) {
+      m' = iimap_set(m, e.func, 1);
+      q' = q.push(e.func);
+    };
+  };
+  expand_transitive_direct_callees(src, s1.m, s1.q)
 }
 
 /// Runs the analysis passes and the translation on the effective (possibly lifted) source [eff_src].
@@ -123,7 +191,7 @@ local run_vjp_on(
     } {
       #err(e) -> #err(e),
       #ok(_) -> {
-        kink_info = analyze_kink_propagation(eff_src, target_funcs, jcfg);
+        kink_info = analyze_kink_propagation(eff_src, root, target_funcs, jcfg);
         st0 = init_state(eff_src, cfg, kink_info.slice_has_kinks);
         called_helpers = collect_direct_helper_callees(eff_src, target_funcs, cfg);
         // Helper clones are needed for checkpointed tapes and for discrete `Theta` bodies.
@@ -165,7 +233,7 @@ run_vjp(src: ZirModule, root: OptInt, is_gradient: bool, cfg: VjpConfig) -> VjpR
       #err(ze) -> #err(#invalidZir(ze)),
       #ok -> {
         target_funcs = collect_target_funcs(src, root, vjp_config_as_jvp_config(cfg));
-        match lift_lexical_outer_refs(src, lift_func_set(cfg, target_funcs)) {
+        match lift_lexical_outer_refs(src, lift_func_set(src, cfg, target_funcs)) {
           #err(e) -> #err(e),
           #ok(lifted_opt) -> {
             eff_src = match lifted_opt { #none -> src, #some(l) -> l.module };
@@ -330,7 +398,7 @@ local dispatch_region_job(st: VjpState, job: RegionJob) -> VjpStateRes = match j
       j.pb_out_tys,
     )
   },
-  #verbatim(j) -> clone_region_verbatim(st, j.orig_rid, j.dst_rid, j.dst_params),
+  #verbatim(j) -> clone_region_verbatim(st, j.orig_rid, j.dst_rid, j.dst_params, j.parent_map),
   #theta(tj) -> dispatch_theta_job(st, tj),
 };
 

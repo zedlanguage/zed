@@ -15,7 +15,7 @@ import zir.ir.{Node, Region, zir_const_val, zir_edge_fact, zir_node_inputs, zir_
 
 import zir.ir_ops.{IdSpan, NodeKind, PrimOp};
 
-import zir.ad_vjp.builder.{vb_emit_const, vb_emit_load_param, vb_emit_prim, vb_expect_1};
+import zir.ad_vjp.builder.{vb_emit_const, vb_emit_prim, vb_expect_1};
 
 import zir.ad_vjp.cotan.{CotanMap, cotan_map_add_contrib, cotan_map_get_with_ty};
 
@@ -35,7 +35,7 @@ import zir.ad_vjp.struct_ops.{emit_prim_vjp, validate_prim_supported};
 
 import zir.ad_vjp.theta.{fwd_theta, rev_theta};
 
-import zir.ad_vjp.types.{VjpError, vjp_config_not_diff_atom};
+import zir.ad_vjp.types.{ImpurePortErr, MalformedOpErr, VjpError, vjp_config_not_diff_atom};
 
 import span.types.{Span, span_synthetic};
 
@@ -155,10 +155,18 @@ local run_forward_one(
     #loadParam(index) -> {
       ex = vb_expect_1(st.builder, outputs, nid, "LoadParam expects 1 output");
       orig_out = ex.val;
-      ef0 = match zir_edge_fact(st.src, orig_out) { #some(f) -> f, #none -> edge_fact_unknown() };
-      ef1 = ef0 with { ty = vjp_primal_zir_type(ef0.ty, st.slice_has_kinks, nd) };
-      pv = vb_emit_load_param(ex.b, fwd.dst_rid, index, ef1, span);
-      #ok(fwd_record_primal(st with { builder = pv.b }, fwd, orig_out, pv.val))
+      if orig_rid >= 0 && orig_rid < st.src.regions.len {
+        reg = st.src.regions[orig_rid] else #outOfBounds -> empty_reg();
+        if index >= 0 && index < reg.params.len {
+          orig_param = reg.params[index] else #outOfBounds -> 0;
+          pv = fwd_primal(fwd, orig_param);
+          #ok(fwd_record_primal(st with { builder = ex.b }, fwd, orig_out, pv))
+        } else {
+          #err(#malformedOperand(MalformedOpErr(node: nid, reason: "out-of-bounds LoadParam index in VJP")))
+        }
+      } else {
+        #err(#malformedOperand(MalformedOpErr(node: nid, reason: "out-of-bounds LoadParam index in VJP")))
+      }
     },
     #prim(op) -> fwd_prim_node(st, fwd, nid, op, inputs, outputs, nd, span),
     #apply(target) -> fwd_apply(st, fwd, nid, target, inputs, outputs, span),
@@ -168,7 +176,23 @@ local run_forward_one(
     #elseHandle(eh_body, eh_arms, eh_default) -> #ok(
       fwd_else_handle(st, fwd, nid, eh_body, eh_arms, eh_default, inputs, outputs, span),
     ),
-    _ -> #ok((st, fwd)),
+    #portCall(port, op) -> #err(#impurePortCall(ImpurePortErr(node: nid, port:, op:))),
+    #parBool(_, _, _) -> #err(
+      #malformedOperand(
+        MalformedOpErr(node: nid, reason: "parallel control nodes are not supported in reverse-mode VJP"),
+      ),
+    ),
+    #parFork(_, _, _, _) -> #err(
+      #malformedOperand(
+        MalformedOpErr(node: nid, reason: "parallel control nodes are not supported in reverse-mode VJP"),
+      ),
+    ),
+    #dagSchedule(_, _, _) -> #err(
+      #malformedOperand(
+        MalformedOpErr(node: nid, reason: "parallel control nodes are not supported in reverse-mode VJP"),
+      ),
+    ),
+    #returnNode -> #ok((st, fwd)),
   }
 }
 
@@ -288,7 +312,14 @@ local run_reverse_node(
     ),
     #elseHandle(_, _, _) -> #ok(rev_invoke_pullback(st, rcx, nid, inputs, outputs, cotans, sp)),
     #theta(_) -> #ok(rev_theta(st, rcx, nid, inputs, outputs, cotans, sp)),
-    _ -> #ok((st, cotans)),
+    #constVal(_) -> #ok((st, cotans)),
+    #lambda(_, _, _) -> #ok((st, cotans)),
+    #returnNode -> #ok((st, cotans)),
+    _ -> #err(
+      #malformedOperand(
+        MalformedOpErr(node: nid, reason: "unsupported impure or parallel node in VJP reverse pass"),
+      ),
+    ),
   }
 }
 

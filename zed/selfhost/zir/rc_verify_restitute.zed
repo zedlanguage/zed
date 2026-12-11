@@ -22,9 +22,14 @@ import zir.rc_outcomes_map.{detect_gamma_tag_guard};
 
 import zir.rc_outcomes_types.{ModuleOutcomes};
 
-import zir.rc_restitute_plan.core.{node_children_mention};
+import zir.rc_restitute_gamma_idx.{
+  RegionUseIndex,
+  region_use_index_build,
+  region_use_index_pos_of,
+  region_use_index_used_strictly_between,
+};
 
-import zir.rc_verify.base.{RcCheck, VerifyExt, int_list_contains, rest_err};
+import zir.rc_verify.base.{VerifyExt, int_list_contains, rest_err};
 
 import zir.rc_verify.query.{outer_live_contains, single_owned_call_slot};
 
@@ -98,30 +103,13 @@ local resolve_gamma_restitute_parent(
   }
 }
 
-/// Returns the position of [x] in [xs], or `-1`.
-///
-/// ## Params
-/// - [xs]: List.
-/// - [x]: Probe.
-///
-/// ## Returns
-/// The first index holding [x].
-local position_of(xs: [int], x: int) -> int = loop i {
-  initial p = -1;
-  while p < 0 && i < xs.len;
-  if get_int(xs, i, -1) == x {
-    p' = i;
-  };
-  p
-};
-
 /// Checks that the source call precedes the `Gamma` and nothing in between uses the value (Rust
 /// `check_gamma_schedule_and_non_interference`).
 ///
 /// ## Params
-/// - [m]: Module.
 /// - [liveness]: Planner liveness.
 /// - [site]: Checked branch.
+/// - [use_idx]: Region schedule and value-use index.
 /// - [source_node]: Guarded source call.
 /// - [value]: Restituted value.
 /// - [v_parent]: Parent-region value.
@@ -133,46 +121,37 @@ local position_of(xs: [int], x: int) -> int = loop i {
 /// - `#invalidRestitution`: The source is unscheduled, or the value is used before the `Gamma` or is its
 ///   selector.
 local check_gamma_schedule_and_non_interference(
-  m: ZirModule,
   liveness: ModuleLiveness,
   site: GammaSite,
+  use_idx: RegionUseIndex,
   source_node: NodeId,
   value: ValueId,
   v_parent: ValueId,
-) -> RcCheck {
-  src_pos = position_of(site.parent_order, source_node);
-  g_pos = position_of(site.parent_order, site.gamma_nid);
-  empty_v: [ValueId] = [];
-  if src_pos < 0 || g_pos < 0 {
-    #err(
+) -> #ok(RegionUseIndex) | #err(RcPlanError) {
+  match (region_use_index_pos_of(use_idx, source_node), region_use_index_pos_of(use_idx, site.gamma_nid)) {
+    (#some(src_pos), #some(g_pos)) -> {
+      (idx2, between_used) = if src_pos >= g_pos { (use_idx, true) } else {
+        region_use_index_used_strictly_between(use_idx, site.parent_rid, liveness, v_parent, src_pos, g_pos)
+      };
+      if between_used || get_int(site.inputs, 0, -1) == v_parent {
+        #err(
+          rest_err(
+            site.parent_rid,
+            #some(site.gamma_nid),
+            value,
+            "Gamma Restitute value used between source_node and Gamma",
+          ),
+        )
+      } else { #ok(idx2) }
+    },
+    _ -> #err(
       rest_err(
         site.br_rid,
         #some(site.gamma_nid),
         value,
         "Gamma Restitute source_node not in parent region schedule",
       ),
-    )
-  } else {
-    // Any node strictly between the source and the `Gamma` that reads the value spoils the guard.
-    between_used = src_pos >= g_pos
-      || loop k {
-        initial used = false;
-        while !used && src_pos + 1 + k < g_pos;
-        n = get_int(site.parent_order, src_pos + 1 + k, -1);
-        ins = match zir_node_inputs(m, n) { #some(xs) -> xs, #none -> empty_v };
-        used' = int_list_contains(ins, v_parent) || node_children_mention(m, liveness, n, v_parent);
-        used
-      };
-    if between_used || get_int(site.inputs, 0, -1) == v_parent {
-      #err(
-        rest_err(
-          site.parent_rid,
-          #some(site.gamma_nid),
-          value,
-          "Gamma Restitute value used between source_node and Gamma",
-        ),
-      )
-    } else { #ok }
+    ),
   }
 }
 
@@ -268,11 +247,12 @@ local verify_single_gamma_restitute(
   liveness: ModuleLiveness,
   outcomes: ModuleOutcomes,
   site: GammaSite,
+  use_idx: RegionUseIndex,
   value: ValueId,
   source_node: NodeId,
   tag: SymId,
   ext: VerifyExt,
-) -> #ok(VerifyExt) | #err(RcPlanError) {
+) -> #ok((VerifyExt, RegionUseIndex)) | #err(RcPlanError) {
   br_rid = site.br_rid;
   match detect_gamma_tag_guard(m, outcomes, site.gamma_nid, site.branches) {
     #none -> #err(
@@ -309,15 +289,15 @@ local verify_single_gamma_restitute(
             no_sole = "source_node outcome summary does not prove sole untouched tag for Gamma Restitute";
             if !sole { #err(rest_err(br_rid, #some(source_node), value, no_sole)) } else {
               match check_gamma_schedule_and_non_interference(
-                m,
                 liveness,
                 site,
+                use_idx,
                 source_node,
                 value,
                 v_parent,
               ) {
                 #err(e) -> #err(e),
-                #ok -> record_gamma_dead_on_entry(
+                #ok(idx2) -> match record_gamma_dead_on_entry(
                   m,
                   liveness,
                   site,
@@ -326,7 +306,10 @@ local verify_single_gamma_restitute(
                   v_parent,
                   fwd_slot,
                   ext,
-                ),
+                ) {
+                  #err(e) -> #err(e),
+                  #ok(ext2) -> #ok((ext2, idx2)),
+                },
               }
             }
           },
@@ -355,26 +338,26 @@ local verify_branch_restitutions(
   outcomes: ModuleOutcomes,
   site: GammaSite,
   ext: VerifyExt,
-) -> #ok(VerifyExt) | #err(RcPlanError) {
+  indices: Map(int, RegionUseIndex),
+) -> #ok((VerifyExt, Map(int, RegionUseIndex))) | #err(RcPlanError) {
   empty_ops: [RcOp] = [];
   ops = match rc_plan_region(plan, site.br_rid) { #some(rp) -> rp.entry_ops, #none -> empty_ops };
   loop i {
-    initial res: #ok(VerifyExt) | #err(RcPlanError) = #ok(ext);
+    initial res: #ok((VerifyExt, Map(int, RegionUseIndex))) | #err(RcPlanError) = #ok((ext, indices));
     while i < ops.len && match res { #ok(_) -> true, #err(_) -> false };
     res' = match ops[i] {
       #outOfBounds -> res,
       op -> match (op, res) {
-        (#restitute(v, src, tag), #ok(x)) -> verify_single_gamma_restitute(
-          m,
-          plan,
-          liveness,
-          outcomes,
-          site,
-          v,
-          src,
-          tag,
-          x,
-        ),
+        (#restitute(v, src, tag), #ok((x, idxs))) -> {
+          idx0 = match idxs.get(site.parent_rid) {
+            #notFound -> region_use_index_build(m, site.parent_order),
+            ix -> ix,
+          };
+          match verify_single_gamma_restitute(m, plan, liveness, outcomes, site, idx0, v, src, tag, x) {
+            #err(e) -> #err(e),
+            #ok((x2, idx2)) -> #ok((x2, idxs.set(site.parent_rid, idx2))),
+          }
+        },
         _ -> res,
       },
     };
@@ -402,39 +385,43 @@ verify_gamma_restitutions_ext(
   liveness: ModuleLiveness,
   outcomes: ModuleOutcomes,
   ext: VerifyExt,
-) -> #ok(VerifyExt) | #err(RcPlanError) = loop nid {
-  initial res: #ok(VerifyExt) | #err(RcPlanError) = #ok(ext);
-  while nid < m.nodes.len && match res { #ok(_) -> true, #err(_) -> false };
-  res' = match m.nodes[nid] {
-    #outOfBounds -> res,
-    nd -> match (nd.kind, rc_plan_region(plan, nd.region)) {
-      // A `Gamma` whose parent region has no plan is skipped, as in Rust.
-      (#gamma(branches), #some(prp)) -> {
-        empty_v: [ValueId] = [];
-        brs = match zir_region_pool_slice(m, branches) { #some(xs) -> xs, #none -> empty_v };
-        inputs = match zir_node_inputs(m, nid) { #some(xs) -> xs, #none -> empty_v };
-        loop b {
-          initial acc = res;
-          while b < brs.len && match acc { #ok(_) -> true, #err(_) -> false };
-          site = GammaSite(
-            parent_rid: nd.region,
-            parent_order: prp.node_order,
-            gamma_nid: nid,
-            branches:,
-            brs:,
-            br_idx: b,
-            br_rid: get_int(brs, b, -1),
-            inputs:,
-          );
-          acc' = match acc {
-            #ok(x) -> verify_branch_restitutions(m, plan, liveness, outcomes, site, x),
-            e -> e,
-          };
-          acc
-        }
+) -> #ok(VerifyExt) | #err(RcPlanError) {
+  empty_idxs: Map(int, RegionUseIndex) = Map();
+  fin = loop nid {
+    initial res: #ok((VerifyExt, Map(int, RegionUseIndex))) | #err(RcPlanError) = #ok((ext, empty_idxs));
+    while nid < m.nodes.len && match res { #ok(_) -> true, #err(_) -> false };
+    res' = match m.nodes[nid] {
+      #outOfBounds -> res,
+      nd -> match (nd.kind, rc_plan_region(plan, nd.region)) {
+        // A `Gamma` whose parent region has no plan is skipped, as in Rust.
+        (#gamma(branches), #some(prp)) -> {
+          empty_v: [ValueId] = [];
+          brs = match zir_region_pool_slice(m, branches) { #some(xs) -> xs, #none -> empty_v };
+          inputs = match zir_node_inputs(m, nid) { #some(xs) -> xs, #none -> empty_v };
+          loop b {
+            initial acc = res;
+            while b < brs.len && match acc { #ok(_) -> true, #err(_) -> false };
+            site = GammaSite(
+              parent_rid: nd.region,
+              parent_order: prp.node_order,
+              gamma_nid: nid,
+              branches:,
+              brs:,
+              br_idx: b,
+              br_rid: get_int(brs, b, -1),
+              inputs:,
+            );
+            acc' = match acc {
+              #ok((x, idxs)) -> verify_branch_restitutions(m, plan, liveness, outcomes, site, x, idxs),
+              e -> e,
+            };
+            acc
+          }
+        },
+        _ -> res,
       },
-      _ -> res,
-    },
+    };
+    res
   };
-  res
-};
+  match fin { #err(e) -> #err(e), #ok((x, _)) -> #ok(x) }
+}

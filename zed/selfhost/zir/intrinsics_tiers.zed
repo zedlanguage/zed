@@ -18,8 +18,11 @@ import zir.intrinsics.{
   cpu_feat_sse2,
   cpu_feat_wasm_simd128,
   cpu_feat_x86_crypto,
+  cpu_feat_x86_v2_plus,
   cpu_feat_x86_v3,
+  cpu_feat_x86_v3_plus,
   cpu_feat_x86_v4,
+  cpu_feat_x86_v4_plus,
 };
 
 import zir.ir_ids.{FuncId};
@@ -220,11 +223,14 @@ cpu_tier_from_name(name: Utf8String, arch: TargetArch) -> CpuTierSpec | #err(Utf
   t = trim_unicode(name);
   if t == "baseline" { cpu_tier_baseline(arch) } else {
     match arch {
-      #x86_64 -> if t == "v3" { cpu_tier_new_tier("v3", arch, cpu_feat_x86_v3(), 256, true) } else if t
-        == "crypto" { cpu_tier_new_tier("crypto", arch, cpu_feat_x86_crypto(), 256, true) } else if t
-        == "v4" { cpu_tier_new_tier("v4", arch, cpu_feat_x86_v4(), 512, true) } else {
-        #err("unknown CPU tier `" ++ t ++ "` for " ++ target_arch_debug(arch))
-      },
+      #x86_64 -> if t == "v2+" { cpu_tier_new_tier("v2+", arch, cpu_feat_x86_v2_plus(), 128, true) } else if t
+        == "v3" { cpu_tier_new_tier("v3", arch, cpu_feat_x86_v3(), 256, true) } else if t == "v3+" {
+        cpu_tier_new_tier("v3+", arch, cpu_feat_x86_v3_plus(), 256, true)
+      } else if t == "crypto" {
+        cpu_tier_new_tier("crypto", arch, cpu_feat_x86_crypto(), 256, true)
+      } else if t == "v4" { cpu_tier_new_tier("v4", arch, cpu_feat_x86_v4(), 512, true) } else if t == "v4+" {
+        cpu_tier_new_tier("v4+", arch, cpu_feat_x86_v4_plus(), 512, true)
+      } else { #err("unknown CPU tier `" ++ t ++ "` for " ++ target_arch_debug(arch)) },
       #aarch64 -> if t == "crypto" {
         cpu_tier_new_tier("crypto", arch, cpu_feat_aarch64_crypto(), 128, true)
       } else { #err("unknown CPU tier `" ++ t ++ "` for " ++ target_arch_debug(arch)) },

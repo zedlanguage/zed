@@ -338,7 +338,9 @@ local check_one_chunk_rank(
     #outerInput(_) -> #ok,
     #chunkOutput(chunk, result_idx) -> match rank_by_val.get(dst_param) {
       #notFound -> #ok,
-      dr -> if chunk < 0 || chunk >= plan.chunks.len { #ok } else {
+      dr -> if chunk < 0 || chunk >= plan.chunks.len {
+        #err(plan_err("dag_schedule", chunk, "DagSchedule chunk input references out-of-bounds chunk index"))
+      } else {
         prod_meta = plan.chunks[chunk] else #outOfBounds -> def_meta;
         if prod_meta.region < 0 || prod_meta.region >= m.regions.len { #ok } else {
           prod_reg = m.regions[prod_meta.region] else #outOfBounds -> def_reg;

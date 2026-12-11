@@ -121,16 +121,28 @@ encode_eval_input(
   },
   #seq -> match input {
     #seq(items) -> {
+      check_unique = match lowered.plan.dynamic_delta { #none -> true, #some(_) -> false };
       st = loop i {
         initial .am = atom_map;
         initial .out: [VmVal] = [];
-        while i < items.len;
+        initial seen: Map(int, bool) = Map();
+        initial .dup = false;
+        while i < items.len && !dup;
         item = items[i] else #outOfBounds -> interp_seq_sentinel();
-        ev = eval_val_to_vm(item.val, am);
-        am' = ev[0];
-        out' = out.push(#tupleVal([#intVal(item.origin_key), ev[1]]));
+        if check_unique && seen.contains(item.origin_key) {
+          dup' = true;
+        } else {
+          if check_unique {
+            seen' = seen.set(item.origin_key, true);
+          };
+          ev = eval_val_to_vm(item.val, am);
+          am' = ev[0];
+          out' = out.push(#tupleVal([#intVal(item.origin_key), ev[1]]));
+        };
       };
-      #ok((st.am, #arrayVal(st.out)))
+      if st.dup { #err(patch_eval_err("duplicate origin key in input Seq")) } else {
+        #ok((st.am, #arrayVal(st.out)))
+      }
     },
     _ -> #err(patch_eval_err("lowered patch VM input does not match target_kind")),
   },
@@ -179,9 +191,10 @@ local decode_rank_output(xs: [VmVal], atom_map: InterpAtomMap) -> PatchEvalRes {
 }
 
 /// Decodes a `VmVal::#arrayVal` of `(Int, val)` tuples back into `PatchEvalResult::#seq`.
-local decode_seq_output(xs: [VmVal], atom_map: InterpAtomMap) -> PatchEvalRes {
+local decode_seq_output(xs: [VmVal], atom_map: InterpAtomMap, check_unique: bool) -> PatchEvalRes {
   st = loop i {
     initial .decoded: [EvalSeqEntry] = [];
+    initial seen: Map(int, bool) = Map();
     initial .failed = false;
     initial .err: PatchPlanError = patch_eval_err("expected (key, val) tuple in Seq driver output");
     while i < xs.len && !failed;
@@ -192,14 +205,22 @@ local decode_seq_output(xs: [VmVal], atom_map: InterpAtomMap) -> PatchEvalRes {
         err' = patch_eval_err("expected (Int, val) 2-tuple in Seq driver output");
       } else {
         match parts[0] else #outOfBounds -> vm_val_sentinel() {
-          #intVal(k) -> match vm_to_eval_val(parts[1] else #outOfBounds -> vm_val_sentinel(), atom_map) {
-            #err(e) -> {
-              failed' = true;
-              err' = e;
-            },
-            #ok(v) -> {
-              decoded' = decoded.push(EvalSeqEntry(origin_key: k, val: v));
-            },
+          #intVal(k) -> if check_unique && seen.contains(k) {
+            failed' = true;
+            err' = patch_eval_err("Seq splice insert collided with kept origin key");
+          } else {
+            if check_unique {
+              seen' = seen.set(k, true);
+            };
+            match vm_to_eval_val(parts[1] else #outOfBounds -> vm_val_sentinel(), atom_map) {
+              #err(e) -> {
+                failed' = true;
+                err' = e;
+              },
+              #ok(v) -> {
+                decoded' = decoded.push(EvalSeqEntry(origin_key: k, val: v));
+              },
+            };
           },
           _ -> {
             failed' = true;
@@ -255,7 +276,10 @@ decode_eval_output(
       _ -> #err(patch_eval_err("lowered patch driver output kind mismatch")),
     },
     #seq -> match out {
-      #arrayVal(xs) -> decode_seq_output(xs, atom_map),
+      #arrayVal(xs) -> {
+        is_static = match lowered.plan.dynamic_delta { #none -> true, #some(_) -> false };
+        decode_seq_output(xs, atom_map, is_static && lowered.plan.op_kind == #splice)
+      },
       _ -> #err(patch_eval_err("lowered patch driver output kind mismatch")),
     },
   },

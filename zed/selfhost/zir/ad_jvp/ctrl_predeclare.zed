@@ -11,12 +11,13 @@ import zir.ad_jvp.carrier.{tangent_zir_type};
 
 import zir.ad_jvp.carrier_dual.{dualize_primal_zir_type};
 
+import zir.ad_jvp.clone_math_need.{MathCloneNeed, collect_needed_math_clones};
+
 import zir.ad_jvp.jvp_emit.{jb_begin_function};
 
 import zir.ad_jvp.math_wrap.{populate_math_wrapper_func};
 
 import zir.ad_jvp.shared.{
-  MathCatalogEntry,
   attach_not_diff_atom,
   is_differentiable_zir_type,
   jvp_math_catalog_lookup_func,
@@ -34,13 +35,7 @@ import zir.ad_jvp.state.{
   jvp_record_dual,
 };
 
-import zir.ad_jvp.types.{
-  ImpureNodeErr,
-  JvpError,
-  TangentVal,
-  jvp_config_not_diff_atom,
-  jvp_math_catalog_iter_funcs,
-};
+import zir.ad_jvp.types.{ImpureNodeErr, JvpError, TangentVal, jvp_config_not_diff_atom};
 
 import zir.arr.{OptInt, set_opt_int};
 
@@ -72,13 +67,12 @@ local value_debug_name(src: ZirModule, vid: int) -> #none | #some(SymId) = if vi
 ///
 /// ## Params
 /// - [st]: active [JvpState].
-/// - [entry]: sorted [MathCatalogEntry].
+/// - [entry]: sorted [MathCloneNeed].
 ///
 /// ## Returns
 /// Updated [JvpState].
-local predeclare_one_math_clone(st: JvpState, entry: MathCatalogEntry) -> JvpState {
-  is_mm = match entry.op { #min -> true, #max -> true, _ -> false };
-  if is_mm || entry.func < 0 || entry.func >= st.src.funcs.len { st } else {
+local predeclare_one_math_clone(st: JvpState, entry: MathCloneNeed) -> JvpState {
+  if entry.func < 0 || entry.func >= st.src.funcs.len { st } else {
     fdef = st.src.funcs[entry.func]
       else #outOfBounds -> FuncDef(name: sym_id(0), body: -1, exported: false, span: span_synthetic());
     if fdef.body < 0 || fdef.body >= st.src.regions.len { st } else {
@@ -95,9 +89,13 @@ local predeclare_one_math_clone(st: JvpState, entry: MathCatalogEntry) -> JvpSta
       clone_fid = bf[1];
       clone_body = bf[2];
       clone_params = bf[3];
+      clones1 = match entry.op {
+        #none -> st.math_primal_clones,
+        #some(op) -> set_opt_int(st.math_primal_clones, jvp_math_op_idx(op), #some(clone_fid)),
+      };
       st1 = st with {
         builder = bf[0],
-        math_primal_clones = set_opt_int(st.math_primal_clones, jvp_math_op_idx(entry.op), #some(clone_fid)),
+        math_primal_clones = clones1,
         math_orig_to_clone = set_opt_int(st.math_orig_to_clone, entry.func, #some(clone_fid)),
       };
       st2 = loop j {
@@ -122,12 +120,12 @@ local predeclare_one_math_clone(st: JvpState, entry: MathCatalogEntry) -> JvpSta
 ///
 /// ## Returns
 /// Updated [JvpState] with math helper clones queued on `worklist`.
-predeclare_math_clones(st: JvpState) -> JvpState {
-  entries = jvp_math_catalog_iter_funcs(st.config.math);
+predeclare_math_clones(st: JvpState, root: OptInt, target_funcs: [int]) -> JvpState {
+  entries = collect_needed_math_clones(st.src, root, target_funcs, st.config);
   loop i {
     initial .cur = st;
     while i < entries.len;
-    e = entries[i] else #outOfBounds -> MathCatalogEntry(func: -1, op: #sin);
+    e = entries[i] else #outOfBounds -> MathCloneNeed(func: -1, op: #none);
     cur' = predeclare_one_math_clone(cur, e);
   }.cur
 }
@@ -225,11 +223,10 @@ local predeclare_one_jvp_func(st: JvpState, orig_fid: int) -> StateRes = if orig
       initial .cur = st1;
       while j < m && m + j < jvp_params.len;
       orig_p = orig_body.params[j] else #outOfBounds -> 0;
-      orig_ty = match zir_edge_fact(cur.src, orig_p) { #none -> #unknown, #some(ef) -> ef.ty };
       tan_ty = built[1][j] else #outOfBounds -> #unit;
       p_vid = jvp_params[j] else #outOfBounds -> 0;
       t_vid = jvp_params[m + j] else #outOfBounds -> 0;
-      tan: TangentVal = if is_differentiable_zir_type(orig_ty) then #val(t_vid) else #unit;
+      tan: TangentVal = if is_differentiable_zir_type(tan_ty) then #val(t_vid) else #unit;
       cur' = jvp_record_dual(cur, orig_p, p_vid, tan, tan_ty);
     }.cur;
     match jvp_math_catalog_lookup_func(st2.config.math, orig_fid) {

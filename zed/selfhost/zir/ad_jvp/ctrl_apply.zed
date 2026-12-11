@@ -143,27 +143,34 @@ local translate_direct_apply(
   inputs: [int],
   outputs: [int],
   span: Span,
-) -> JvpState {
-  jvp_fid = match st.func_map[orig_fid] else #outOfBounds -> #none { #none -> 0, #some(f) -> f };
-  packed = pack_dual_call_args(st, jvp_rid, #none, inputs, span);
-  st1 = packed[0];
-  call_args = packed[1];
-  nd = jvp_config_not_diff_atom(st1.config);
-  orig_out_tys = collect_dualized_out_tys(st1, outputs);
-  may_kink = jvp_is_func_kinky(st1, orig_fid);
-  call_out_facts = typed_out_facts(dual_result_types(orig_out_tys, may_kink, nd));
-  em = jb_emit_apply(st1.builder, jvp_rid, #direct(jvp_fid), call_args, call_out_facts, span);
-  unpack_callable_outputs(
-    st1 with { builder = em[0] },
-    jvp_rid,
-    nid,
-    outputs,
-    orig_out_tys,
-    em[1],
-    may_kink,
-    span,
-  )
-}
+) -> JvpState = match st.func_map[orig_fid] else #outOfBounds -> #none {
+  #none -> st with {
+    builder = jb_latch_err(
+      st.builder,
+      #malformedOperand(MalformedOperandErr(node: nid, reason: "unmapped direct callee in JVP")),
+    ),
+  },
+  #some(jvp_fid) -> {
+    packed = pack_dual_call_args(st, jvp_rid, #none, inputs, span);
+    st1 = packed[0];
+    call_args = packed[1];
+    nd = jvp_config_not_diff_atom(st1.config);
+    orig_out_tys = collect_dualized_out_tys(st1, outputs);
+    may_kink = jvp_is_func_kinky(st1, orig_fid);
+    call_out_facts = typed_out_facts(dual_result_types(orig_out_tys, may_kink, nd));
+    em = jb_emit_apply(st1.builder, jvp_rid, #direct(jvp_fid), call_args, call_out_facts, span);
+    unpack_callable_outputs(
+      st1 with { builder = em[0] },
+      jvp_rid,
+      nid,
+      outputs,
+      orig_out_tys,
+      em[1],
+      may_kink,
+      span,
+    )
+  },
+};
 
 /// Inspects a dualized closure's `#func` result types for any kink-atom union arm.
 ///

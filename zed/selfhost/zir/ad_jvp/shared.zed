@@ -138,7 +138,8 @@ jvp_math_catalog_from_module(m: ZirModule, interner: StringInterner) -> JvpMathC
       #some(op) -> {
         r: Region = m.regions[fdef.body]
           else #outOfBounds -> Region(kind: #function, params: [], nodes: [], results: []);
-        if r.params.len == jvp_math_op_arity(op) then jvp_math_catalog_register(cat, op, fid) else cat
+        free = match jvp_math_catalog_lookup_op(cat, op) { #none -> true, #some(_) -> false };
+        if r.params.len == jvp_math_op_arity(op) && free then jvp_math_catalog_register(cat, op, fid) else cat
       },
     },
   };
