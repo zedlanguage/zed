@@ -1,0 +1,405 @@
+//! WebAssembly 2.0 binary section framing, canonical RFC-3629 UTF-8 name encoding/validation, and
+//! deterministic core module binary validation (`PortCaps = []`).
+//!
+//! Covers all WebAssembly core sections: Custom (`0`), Type (`1`), Import (`2`), Function (`3`), Table (`4`),
+//! Memory (`5`), Global (`6`), Export (`7`), Start (`8`), Element (`9`), Code (`10`), Data (`11`), and
+//! DataCount (`12`).
+
+import leb128.{
+  WASM_MAX_U32,
+  append_bytes,
+  decode_uleb32,
+  get_byte,
+  push_sleb_unchecked,
+  push_uleb_unchecked,
+  str_to_bytes,
+};
+
+/// Structured validation failure atoms returned by [validate_core_module].
+type WasmModErr = #wasmBadHeader | #wasmBadSection | #wasmBadOrder | #wasmTruncated | #wasmFuncCodeMismatch;
+
+/// Result of deterministic core WebAssembly binary validation.
+///
+/// ## Fields
+/// - [section_count]: Total number of sections parsed in the module.
+/// - [type_count]: Number of entries declared in the Type section.
+/// - [func_count]: Number of functions declared in the Function section.
+/// - [code_count]: Number of function bodies declared in the Code section.
+/// - [export_count]: Number of entries declared in the Export section.
+struct ModuleValidation {
+  section_count: int,
+  type_count: int,
+  func_count: int,
+  code_count: int,
+  export_count: int,
+}
+
+/// Core WebAssembly Custom section ID (`0`).
+SEC_CUSTOM() -> int[0..=12] = 0;
+
+/// Core WebAssembly Type section ID (`1`).
+SEC_TYPE() -> int[0..=12] = 1;
+
+/// Core WebAssembly Import section ID (`2`).
+SEC_IMPORT() -> int[0..=12] = 2;
+
+/// Core WebAssembly Function section ID (`3`).
+SEC_FUNCTION() -> int[0..=12] = 3;
+
+/// Core WebAssembly Table section ID (`4`).
+SEC_TABLE() -> int[0..=12] = 4;
+
+/// Core WebAssembly Memory section ID (`5`).
+SEC_MEMORY() -> int[0..=12] = 5;
+
+/// Core WebAssembly Global section ID (`6`).
+SEC_GLOBAL() -> int[0..=12] = 6;
+
+/// Core WebAssembly Export section ID (`7`).
+SEC_EXPORT() -> int[0..=12] = 7;
+
+/// Core WebAssembly Start section ID (`8`).
+SEC_START() -> int[0..=12] = 8;
+
+/// Core WebAssembly Element section ID (`9`).
+SEC_ELEMENT() -> int[0..=12] = 9;
+
+/// Core WebAssembly Code section ID (`10`).
+SEC_CODE() -> int[0..=12] = 10;
+
+/// Core WebAssembly Data section ID (`11`).
+SEC_DATA() -> int[0..=12] = 11;
+
+/// Core WebAssembly DataCount section ID (`12`).
+SEC_DATACOUNT() -> int[0..=12] = 12;
+
+/// Core WebAssembly `i32` value type byte (`0x7F`).
+VAL_I32() -> int[0..=255] = 127;
+
+/// Core WebAssembly `i64` value type byte (`0x7E`).
+VAL_I64() -> int[0..=255] = 126;
+
+/// Core WebAssembly `f32` value type byte (`0x7D`).
+VAL_F32() -> int[0..=255] = 125;
+
+/// Core WebAssembly `f64` value type byte (`0x7C`).
+VAL_F64() -> int[0..=255] = 124;
+
+/// Core WebAssembly `v128` SIMD value type byte (`0x7B`).
+VAL_V128() -> int[0..=255] = 123;
+
+/// Core WebAssembly `funcref` reference type byte (`0x70`).
+VAL_FUNCREF() -> int[0..=255] = 112;
+
+/// Core WebAssembly empty block type byte (`0x40`).
+BLOCK_VOID() -> int[0..=255] = 64;
+
+/// Returns the canonical 8-byte core WebAssembly binary header (`\0asm\x01\x00\x00\x00`).
+wasm_core_header() -> [int] = [0, 97, 115, 109, 1, 0, 0, 0];
+
+/// Returns step length (`1..=4`) for a valid RFC-3629 UTF-8 sequence at [pos], or `0` if invalid.
+local utf8_step_len(bytes: [int], pos: int, n: int) -> int {
+  b0 = get_byte(bytes, pos, -1);
+  if b0 >= 0 && b0 < 128 { 1 } else if b0 >= 194 && b0 <= 223 {
+    b1 = get_byte(bytes, pos + 1, -1);
+    if pos + 1 < n && b1 >= 128 && b1 <= 191 then 2 else 0
+  } else if b0 >= 224 && b0 <= 239 {
+    b1 = get_byte(bytes, pos + 1, -1);
+    b2 = get_byte(bytes, pos + 2, -1);
+    lo = if b0 == 224 then 160 else 128;
+    hi = if b0 == 237 then 159 else 191;
+    if pos + 2 < n && b1 >= lo && b1 <= hi && b2 >= 128 && b2 <= 191 then 3 else 0
+  } else if b0 >= 240 && b0 <= 244 {
+    b1 = get_byte(bytes, pos + 1, -1);
+    b2 = get_byte(bytes, pos + 2, -1);
+    b3 = get_byte(bytes, pos + 3, -1);
+    lo = if b0 == 240 then 144 else 128;
+    hi = if b0 == 244 then 143 else 191;
+    if pos + 3 < n && b1 >= lo && b1 <= hi && b2 >= 128 && b2 <= 191 && b3 >= 128 && b3 <= 191 then 4 else 0
+  } else { 0 }
+}
+
+/// Validates that [bytes] is a canonical RFC-3629 UTF-8 byte sequence (`O(n)` iterative).
+is_valid_utf8_bytes(bytes: [int]) -> bool {
+  n = bytes.len;
+  loop {
+    initial pos = 0;
+    initial .ok = true;
+    while pos < n && ok;
+    step = utf8_step_len(bytes, pos, n);
+    if step == 0 {
+      ok' = false;
+    } else {
+      pos' = pos + step;
+    };
+  }.ok
+}
+
+/// Encodes validated UTF-8 [name_bytes] as a WebAssembly `name` (ULEB128 byte length + payload).
+encode_wasm_name_bytes(name_bytes: [int]) -> [int] | #invalidUtf8Name {
+  if name_bytes.len > WASM_MAX_U32() || !is_valid_utf8_bytes(name_bytes) { #invalidUtf8Name } else {
+    append_bytes(push_uleb_unchecked([], name_bytes.len), name_bytes)
+  }
+}
+
+/// Encodes UTF-8 string [name] as a WebAssembly `name` (ULEB128 byte length + UTF-8 bytes).
+encode_wasm_name(name: Utf8String) -> [int] {
+  bs = str_to_bytes(name);
+  append_bytes(push_uleb_unchecked([], bs.len), bs)
+}
+
+/// Frames a core WebAssembly section ([sec_id] in `0..=12`) with ULEB128 byte length.
+frame_section(sec_id: int[0..=12], payload: [int]) -> [int] | #wasmSectionBounds = if payload.len
+  > WASM_MAX_U32() { #wasmSectionBounds } else {
+  append_bytes(push_uleb_unchecked([sec_id], payload.len), payload)
+};
+
+/// Encodes a core function signature `0x60 <params> <results>`.
+encode_func_type(params: [int], results: [int]) -> [int] {
+  p0 = append_bytes(push_uleb_unchecked([96], params.len), params);
+  append_bytes(push_uleb_unchecked(p0, results.len), results)
+}
+
+/// Wraps a vector of already-encoded entries with explicit count prefix [count].
+encode_vec_payload(count: int[0..], entries_bytes: [int]) -> [int] = append_bytes(
+  push_uleb_unchecked([], count),
+  entries_bytes,
+);
+
+/// Frames a Type section (`1`) from [count] concatenated type entries.
+emit_type_section(count: int[0..], entries_bytes: [int]) -> [int] = frame_section(
+  1,
+  encode_vec_payload(count, entries_bytes),
+)
+  else #wasmSectionBounds -> [];
+
+/// Encodes a single function import entry (`mod`, `name`, `kind=0`, `type_idx`).
+encode_func_import(mod_name: Utf8String, field_name: Utf8String, type_idx: int[0..]) -> [int] {
+  b0 = append_bytes(encode_wasm_name(mod_name), encode_wasm_name(field_name));
+  push_uleb_unchecked(b0.push(0), type_idx)
+}
+
+/// Frames an Import section (`2`) from [count] concatenated import entries.
+emit_import_section(count: int[0..], entries_bytes: [int]) -> [int] = if count == 0 { [] } else {
+  frame_section(2, encode_vec_payload(count, entries_bytes)) else #wasmSectionBounds -> []
+};
+
+/// Frames a Function section (`3`) from the list of function [type_indices].
+emit_function_section(type_indices: [int]) -> [int] {
+  pl = loop i {
+    initial .out = push_uleb_unchecked([], type_indices.len);
+    while i < type_indices.len;
+    out' = push_uleb_unchecked(out, get_byte(type_indices, i, 0));
+  }.out;
+  frame_section(3, pl) else #wasmSectionBounds -> []
+}
+
+/// Frames a Table section (`4`) declaring one `funcref` table with limits `[min_elems..=max_elems]`.
+emit_table_section(min_elems: int[0..], max_elems: int) -> [int] {
+  pl = if max_elems >= min_elems {
+    push_uleb_unchecked(push_uleb_unchecked([1, VAL_FUNCREF(), 1], min_elems), max_elems)
+  } else { push_uleb_unchecked([1, VAL_FUNCREF(), 0], min_elems) };
+  frame_section(4, pl) else #wasmSectionBounds -> []
+}
+
+/// Frames a Memory section (`5`) with limits `[min_pages..=max_pages]` (`max_pages < 0` unbounded).
+emit_memory_section(min_pages: int[0..], max_pages: int) -> [int] {
+  pl = if max_pages >= min_pages {
+    push_uleb_unchecked(push_uleb_unchecked([1, 1], min_pages), max_pages)
+  } else { push_uleb_unchecked([1, 0], min_pages) };
+  frame_section(5, pl) else #wasmSectionBounds -> []
+}
+
+/// Encodes one `i32` global entry (`mut`/`const`) initialized to [init_val].
+encode_i32_global(is_mut: bool, init_val: int) -> [int] {
+  m_byte = if is_mut then 1 else 0;
+  push_sleb_unchecked([VAL_I32(), m_byte, 65], init_val).push(11)
+}
+
+/// Frames a Global section (`6`) from [count] concatenated global entries.
+emit_global_section(count: int[0..], entries_bytes: [int]) -> [int] = if count == 0 { [] } else {
+  frame_section(6, encode_vec_payload(count, entries_bytes)) else #wasmSectionBounds -> []
+};
+
+/// Encodes one Export entry (`kind`: `0=func, 1=table, 2=mem, 3=global`).
+encode_export_entry(name: Utf8String, kind: int[0..=3], idx: int[0..]) -> [int] = push_uleb_unchecked(
+  encode_wasm_name(name).push(kind),
+  idx,
+);
+
+/// Frames an Export section (`7`) from [count] concatenated export entries.
+emit_export_section(count: int[0..], entries_bytes: [int]) -> [int] = if count == 0 { [] } else {
+  frame_section(7, encode_vec_payload(count, entries_bytes)) else #wasmSectionBounds -> []
+};
+
+/// Frames an active Element section (`9`) populating table `0` at [offset] with [func_idxs].
+emit_element_section(offset: int[0..], func_idxs: [int]) -> [int] {
+  p0 = push_sleb_unchecked([1, 0, 65], offset).push(11);
+  p1 = push_uleb_unchecked(p0, func_idxs.len);
+  pl = loop i {
+    initial .out = p1;
+    while i < func_idxs.len;
+    out' = push_uleb_unchecked(out, get_byte(func_idxs, i, 0));
+  }.out;
+  frame_section(9, pl) else #wasmSectionBounds -> []
+}
+
+/// Frames a single function body (ULEB128 byte length + body bytes) for the Code section.
+encode_code_body(body_bytes: [int]) -> [int] = append_bytes(
+  push_uleb_unchecked([], body_bytes.len),
+  body_bytes,
+);
+
+/// Frames a Code section (`10`) from [count] length-prefixed function bodies.
+emit_code_section(count: int[0..], bodies_bytes: [int]) -> [int] = frame_section(
+  10,
+  encode_vec_payload(count, bodies_bytes),
+)
+  else #wasmSectionBounds -> [];
+
+/// Frames an active Data section (`11`) loading [data_bytes] into memory `0` at [offset].
+emit_data_section(offset: int[0..], data_bytes: [int]) -> [int] = if data_bytes.len == 0 { [] } else {
+  p0 = push_sleb_unchecked([1, 0, 65], offset).push(11);
+  p1 = append_bytes(push_uleb_unchecked(p0, data_bytes.len), data_bytes);
+  frame_section(11, p1) else #wasmSectionBounds -> []
+};
+
+/// Canonical monotonic ordering rank for non-custom Wasm 2.0 section IDs (`1..=12`).
+local section_order_rank(sec_id: int[1..=12]) -> int = match sec_id {
+  1 -> 1,
+  2 -> 2,
+  3 -> 3,
+  4 -> 4,
+  5 -> 5,
+  6 -> 6,
+  7 -> 7,
+  8 -> 8,
+  9 -> 9,
+  12 -> 10,
+  10 -> 11,
+  11 -> 12,
+};
+
+/// Checks the 8-byte core WebAssembly binary header (`\0asm\x01\x00\x00\x00`).
+local has_valid_core_header(bytes: [int]) -> bool = bytes.len >= 8
+  && get_byte(bytes, 0, -1) == 0
+  && get_byte(bytes, 1, -1) == 97
+  && get_byte(bytes, 2, -1) == 115
+  && get_byte(bytes, 3, -1) == 109
+  && get_byte(bytes, 4, -1) == 1
+  && get_byte(bytes, 5, -1) == 0
+  && get_byte(bytes, 6, -1) == 0
+  && get_byte(bytes, 7, -1) == 0;
+
+/// Reads the entry count prefix of Type/Function/Export/Code sections (`-1` on decode error).
+local read_sec_entry_count(bytes: [int], sid: int, start: int, len: int) -> int = if len > 0
+  && (sid == 1 || sid == 3 || sid == 7 || sid == 10) {
+  match decode_uleb32(bytes, start) { #lebDecodeError -> -1, cd -> cd.value }
+} else { 0 };
+
+/// Deterministically validates a core WebAssembly 2.0 binary module (`O(n)` single pass).
+validate_core_module(bytes: [int]) -> ModuleValidation | WasmModErr {
+  n = bytes.len;
+  if !has_valid_core_header(bytes) { #wasmBadHeader } else {
+    st = loop {
+      initial pos = 8;
+      initial prev_rank = 0;
+      initial .sec_cnt = 0;
+      initial .ty_cnt = 0;
+      initial .fn_cnt = 0;
+      initial .cd_cnt = 0;
+      initial .ex_cnt = 0;
+      initial .err_code = 0;
+      while pos < n && err_code == 0;
+      sid = get_byte(bytes, pos, -1);
+      if sid < 0 || sid > 12 {
+        err_code' = 1;
+      } else if sid != 0 && section_order_rank(sid) <= prev_rank {
+        err_code' = 2;
+      } else {
+        match decode_uleb32(bytes, pos + 1) {
+          #lebDecodeError -> {
+            err_code' = 3;
+          },
+          ld -> {
+            end_pos = ld.next_pos + ld.value;
+            cnt = if end_pos > n then -1 else read_sec_entry_count(bytes, sid, ld.next_pos, ld.value);
+            if cnt < 0 {
+              err_code' = 3;
+            } else {
+              if sid != 0 {
+                prev_rank' = section_order_rank(sid);
+              };
+              if sid == 1 {
+                ty_cnt' = cnt;
+              } else if sid == 3 {
+                fn_cnt' = cnt;
+              } else if sid == 7 {
+                ex_cnt' = cnt;
+              } else if sid == 10 {
+                cd_cnt' = cnt;
+              };
+              sec_cnt' = sec_cnt + 1;
+              pos' = end_pos;
+            };
+          },
+        };
+      };
+    };
+    if st.err_code == 1 { #wasmBadSection } else if st.err_code == 2 { #wasmBadOrder } else if st.err_code
+      == 3 { #wasmTruncated } else if st.fn_cnt != st.cd_cnt { #wasmFuncCodeMismatch } else {
+      ModuleValidation(
+        section_count: st.sec_cnt,
+        type_count: st.ty_cnt,
+        func_count: st.fn_cnt,
+        code_count: st.cd_cnt,
+        export_count: st.ex_cnt,
+      )
+    }
+  }
+}
+
+/// Runs positive and fail-closed negative self-checks for section framing and module validation.
+sections_self_check() -> int {
+  utf_ok = if is_valid_utf8_bytes([104, 101, 108, 108, 111])
+    && is_valid_utf8_bytes([195, 169])
+    && is_valid_utf8_bytes([226, 130, 172])
+    && is_valid_utf8_bytes([240, 159, 152, 128])
+    && !is_valid_utf8_bytes([237, 160, 128])
+    && !is_valid_utf8_bytes([192, 175])
+    && !is_valid_utf8_bytes([244, 144, 128, 128]) then 1 else 0;
+  sec_ty = emit_type_section(1, encode_func_type([], [VAL_I64()]));
+  sec_fn = emit_function_section([0]);
+  sec_tb = emit_table_section(1, 4);
+  sec_me = emit_memory_section(1, 2);
+  sec_gl = emit_global_section(1, encode_i32_global(true, 16));
+  sec_ex = emit_export_section(1, encode_export_entry("main", 0, 0));
+  sec_el = emit_element_section(0, [0]);
+  sec_cd = emit_code_section(1, encode_code_body([0, 66, 42, 11]));
+  sec_da = emit_data_section(0, [1, 2, 3, 4]);
+  m0 = append_bytes(append_bytes(append_bytes(wasm_core_header(), sec_ty), sec_fn), sec_tb);
+  m1 = append_bytes(append_bytes(append_bytes(m0, sec_me), sec_gl), sec_ex);
+  m = append_bytes(append_bytes(append_bytes(m1, sec_el), sec_cd), sec_da);
+  v_ok = match validate_core_module(m) {
+    (#wasmBadHeader | #wasmBadSection | #wasmBadOrder | #wasmTruncated | #wasmFuncCodeMismatch) -> 0,
+    v -> if v.section_count == 9
+      && v.type_count == 1
+      && v.func_count == 1
+      && v.code_count == 1
+      && v.export_count == 1 then 1 else 0,
+  };
+  bad_hdr = match validate_core_module([1, 2, 3, 4, 1, 0, 0, 0]) { #wasmBadHeader -> 1, _ -> 0 };
+  bad_ord = match validate_core_module(append_bytes(append_bytes(wasm_core_header(), sec_fn), sec_ty)) {
+    #wasmBadOrder -> 1,
+    _ -> 0,
+  };
+  bad_tr = match validate_core_module(append_bytes(wasm_core_header(), [1, 10, 0])) {
+    #wasmTruncated -> 1,
+    _ -> 0,
+  };
+  bad_fc = match validate_core_module(append_bytes(append_bytes(wasm_core_header(), sec_ty), sec_fn)) {
+    #wasmFuncCodeMismatch -> 1,
+    _ -> 0,
+  };
+  utf_ok + v_ok + bad_hdr + bad_ord + bad_tr + bad_fc + m.len
+}

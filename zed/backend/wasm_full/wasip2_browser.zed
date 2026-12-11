@@ -1,0 +1,173 @@
+//! Standalone browser Zed0 micro-compiler WebAssembly bundle emitter (`PortCaps = []`).
+//!
+//! Emits a compact core-Wasm MVP binary exporting `memory` (1..16 pages), `zed_alloc`, `zed_free`,
+//! `zed_handle_count`, `zed_last_err`, `zed_lex_count`, and `eval_expr_wasm` (a checked recursive-descent
+//! arithmetic expression compiler/evaluator with Euclidean division, overflow guards, recursion-depth cap
+//! `64`, and comment-aware lexer).
+
+import leb128.{append_bytes, decode_hex_bytes, push_sleb_unchecked};
+
+import sections.{
+  VAL_I32,
+  VAL_I64,
+  emit_code_section,
+  emit_export_section,
+  emit_function_section,
+  emit_global_section,
+  emit_memory_section,
+  emit_type_section,
+  encode_code_body,
+  encode_export_entry,
+  encode_func_type,
+  encode_i32_global,
+  validate_core_module,
+  wasm_core_header,
+};
+
+/// Browser Zed0 micro-compiler ABI version constant (`1`).
+ZED0_ABI_VERSION() -> int = 1;
+
+/// Emits func `0`: growing bump allocator `zed_alloc(len: i32) -> i32` (`-1` on invalid/OOM).
+local z0_body_alloc() -> [int] {
+  a0 = push_sleb_unchecked([1, 3, 127, 32, 0, 65, 0, 72, 32, 0, 65], 1048576);
+  a1 = append_bytes(a0, decode_hex_bytes("4a720440417f0f0b230041086a220120006a41076a417871220241"));
+  a2 = push_sleb_unchecked(a1, 1048576);
+  a3 = append_bytes(a2, decode_hex_bytes("4a0440417f0f0b3f004110742103200220034a0440200220036b41"));
+  a4 = push_sleb_unchecked(a3, 65535);
+  a5 = append_bytes(a4, decode_hex_bytes("6a4110764000417f460440417f0f0b0b200141086b41"));
+  a6 = push_sleb_unchecked(a5, 1514488881);
+  append_bytes(a6, decode_hex_bytes("36020020022400230141016a240120010b"))
+}
+
+/// Emits func `1`: idempotent header-validated `zed_free(ptr: i32) -> i32`.
+local z0_body_free() -> [int] {
+  bf0 = push_sleb_unchecked(
+    decode_hex_bytes("0020004180084e200023004c71200041077145710440200041086b28020041"),
+    1514488881,
+  );
+  append_bytes(bf0, decode_hex_bytes("460440200041086b4100360200230141016b24010b0b23010b"))
+}
+
+/// Emits func `5`: `skip_ws()` advancing `g2` past ASCII whitespace (`<= 32`) and `//...\n`.
+local z0_body_skip_ws() -> [int] = decode_hex_bytes(
+  "01017f02400340230223034e0d0123022d0000220041204c0440230241016a24020c010b2000412f"
+    ++ "460440230241016a2303480440230241016a2d0000412f460440230241026a240202400340230223"
+    ++ "034e0d0123022d0000410a460d01230241016a24020c000b0b0c030b0b0b0b0b0b",
+);
+
+/// Emits func `6`: `zed_lex_count(ptr: i32, len: i32) -> i32` counting Zed0 tokens (`-1` on error).
+local z0_body_lex_count() -> [int] = decode_hex_bytes(
+  "01037f20004100482001410048722000418080c0004a722001418080c0004a720440417f0f0b2000"
+    ++ "20016a22023f004110744b0440417f0f0b2000240220022403024003401005230223034e0d012302"
+    ++ "2d00002104200441304e200441394c71044002400340230223034e0d0123022d0000220441304820"
+    ++ "0441394a720d01230241016a24020c000b0b200341016a21030c010b200441e1004e200441fa004c"
+    ++ "71200441c1004e200441da004c7172200441df004672044002400340230223034e0d0123022d0000"
+    ++ "220441e1004e200441fa004c71200441c1004e200441da004c7172200441304e200441394c717220"
+    ++ "0441df004672450d01230241016a24020c000b0b200341016a21030c010b200441284e2004412f4c"
+    ++ "712004413b46722004413d46720440230241016a2402200341016a21030c010b417f0f0b0b20030b",
+);
+
+/// Emits func `7`: `parse_expr() -> i64` handling checked `+` and `-` with signed overflow guard.
+local z0_body_parse_expr() -> [int] = decode_hex_bytes(
+  "02037e017f100821000240034023040d011005230223034e0d0123022d00002203412b4604402302"
+    ++ "41016a2402100821012304044042000f0b200020017c210220002002852001200285834200530440"
+    ++ "4103240442000f0b200221000c010b2003412d460440230241016a2402100821012304044042000f"
+    ++ "0b200020017d2102200020018520002002858342005304404103240442000f0b200221000c010b0c"
+    ++ "010b0b20000b",
+);
+
+/// Emits func `8`: `parse_term() -> i64` handling checked `*` and Euclidean `/` (`g4=2` on `/ 0`).
+local z0_body_parse_term() -> [int] = decode_hex_bytes(
+  "02047e017f100921000240034023040d011005230223034e0d0123022d00002204412a4604402302"
+    ++ "41016a2402100921012304044042000f0b2000427f512001428080808080808080807f5171044041"
+    ++ "03240442000f0b200020017e210220004200520440200220007f20015204404103240442000f0b0b"
+    ++ "200221000c010b2004412f460440230241016a2402100921012304044042000f0b20015004404102"
+    ++ "240442000f0b2001427f512000428080808080808080807f517104404103240442000f0b20002001"
+    ++ "7f2102200020018121032003420053044020014200550440200242017d210205200242017c21020b"
+    ++ "0b200221000c010b0c010b0b20000b",
+);
+
+/// Emits func `9`: `parse_factor() -> i64` handling unary `-`, `(expr)`, integer literals, depth 64.
+local z0_body_parse_factor() -> [int] {
+  head = decode_hex_bytes(
+    "02027e027f230541c0004e04404101240442000f0b1005230223034e04404101240442000f0b2302"
+      ++ "2d00002202412d460440230241016a2402230541016a240510092100230541016b24052304044042"
+      ++ "000f0b2000428080808080808080807f5104404103240442000f0b420020007d0f0b200241284604"
+      ++ "40230241016a2402230541016a240510072100230541016b24052304044042000f0b100523022303"
+      ++ "4e04404101240442000f0b23022d000041294704404101240442000f0b230241016a240220000f0b"
+      ++ "2002413048200241394a7204404101240442000f0b02400340230223034e0d0123022d0000220341"
+      ++ "3048200341394a720d01200341306bad2101200042",
+  );
+  c1 = push_sleb_unchecked(head, 922337203685477580);
+  c2 = push_sleb_unchecked(append_bytes(c1, [85, 32, 0, 66]), 922337203685477580);
+  append_bytes(
+    c2,
+    decode_hex_bytes("512001420755717204404103240442000f0b2000420a7e20017c2100230241016a24020c000b0b20000b"),
+  )
+}
+
+/// Emits func `10`: exported `eval_expr_wasm(ptr: i32, len: i32) -> i64`.
+local z0_body_eval_expr() -> [int] = decode_hex_bytes(
+  "02017e017f410024044100240520004100482001410048722000418080c0004a722001418080c000"
+    ++ "4a7204404103240442000f0b200020016a22033f004110744b04404103240442000f0b2000240220"
+    ++ "03240310072102100523044523022303487104404101240442000f0b2304044042000f0b20020b",
+);
+
+/// Emits the complete standalone browser Zed0 micro-compiler WebAssembly binary bundle exporting `memory`,
+/// `zed_alloc`, `zed_free`, `zed_handle_count`, `zed_last_err`, `zed_abi_version`, `zed_lex_count`, and
+/// `eval_expr_wasm`.
+eval_expr_wasm() -> [int] {
+  tys = append_bytes(
+    append_bytes(
+      append_bytes(encode_func_type([VAL_I32()], [VAL_I32()]), encode_func_type([], [VAL_I32()])),
+      append_bytes(encode_func_type([], []), encode_func_type([VAL_I32(), VAL_I32()], [VAL_I32()])),
+    ),
+    append_bytes(encode_func_type([], [VAL_I64()]), encode_func_type([VAL_I32(), VAL_I32()], [VAL_I64()])),
+  );
+  sec_ty = emit_type_section(6, tys);
+  sec_fn = emit_function_section([0, 0, 1, 1, 1, 2, 3, 4, 4, 4, 5]);
+  sec_me = emit_memory_section(1, 16);
+  globs = append_bytes(
+    append_bytes(
+      append_bytes(encode_i32_global(true, 1016), encode_i32_global(true, 0)),
+      append_bytes(encode_i32_global(true, 0), encode_i32_global(true, 0)),
+    ),
+    append_bytes(encode_i32_global(true, 0), encode_i32_global(true, 0)),
+  );
+  sec_gl = emit_global_section(6, globs);
+  exps_a = append_bytes(
+    append_bytes(encode_export_entry("memory", 2, 0), encode_export_entry("zed_alloc", 0, 0)),
+    append_bytes(encode_export_entry("zed_free", 0, 1), encode_export_entry("zed_handle_count", 0, 2)),
+  );
+  exps_b = append_bytes(
+    append_bytes(encode_export_entry("zed_last_err", 0, 3), encode_export_entry("zed_abi_version", 0, 4)),
+    append_bytes(encode_export_entry("zed_lex_count", 0, 6), encode_export_entry("eval_expr_wasm", 0, 10)),
+  );
+  sec_ex = emit_export_section(8, append_bytes(exps_a, exps_b));
+  c_a = append_bytes(
+    append_bytes(encode_code_body(z0_body_alloc()), encode_code_body(z0_body_free())),
+    append_bytes(encode_code_body([0, 35, 1, 11]), encode_code_body([0, 35, 4, 11])),
+  );
+  c_b = append_bytes(
+    append_bytes(encode_code_body([0, 65, ZED0_ABI_VERSION(), 11]), encode_code_body(z0_body_skip_ws())),
+    append_bytes(encode_code_body(z0_body_lex_count()), encode_code_body(z0_body_parse_expr())),
+  );
+  c_c = append_bytes(
+    append_bytes(encode_code_body(z0_body_parse_term()), encode_code_body(z0_body_parse_factor())),
+    encode_code_body(z0_body_eval_expr()),
+  );
+  sec_cd = emit_code_section(11, append_bytes(append_bytes(c_a, c_b), c_c));
+  m0 = append_bytes(append_bytes(wasm_core_header(), sec_ty), sec_fn);
+  m1 = append_bytes(append_bytes(m0, sec_me), sec_gl);
+  append_bytes(append_bytes(m1, sec_ex), sec_cd)
+}
+
+/// Self-check validating the emitted browser Zed0 micro-compiler binary structure.
+browser_zed0_self_check() -> int {
+  b = eval_expr_wasm();
+  ok = match validate_core_module(b) {
+    (#wasmBadHeader | #wasmBadSection | #wasmBadOrder | #wasmTruncated | #wasmFuncCodeMismatch) -> 0,
+    v -> if v.section_count == 6 && v.func_count == 11 && v.export_count == 8 then 1 else 0,
+  };
+  b.len + ok
+}

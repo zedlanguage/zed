@@ -1,0 +1,431 @@
+//! Flat-array Low-ZIR intermediate representation and instruction builder for the full pure-Zed WebAssembly
+//! backend (`zed/backend/wasm_full/`, `PortCaps = []`).
+//!
+//! Represents multi-function Low-ZIR modules targeting either Linear-Memory Wasm32 or WasmGC 2.0, including
+//! `i32`/`i64`/`f64`, structured `Gamma`/`Theta` control flow, `call`/`return_call` tail calls, dense
+//! `br_table` switches, `@cryptosafe` branchless `select`, and WasmGC heap operations.
+
+import leb128.{hex_byte_at};
+
+/// Structured fail-closed lowering failure atoms returned by `lower_zir_module`.
+type LowerErr = #cryptosafeViolation | #wasmGcRequired | #wasmInvalidBrTable | #wasmInvalidZirOp;
+
+/// Low-ZIR function body and signature descriptor.
+///
+/// Negative entries in [param_types] or [local_types] encode nullable WasmGC heap references
+/// `(ref null (-code - 1))`; non-negative entries encode standard single-byte Wasm value types.
+///
+/// ## Fields
+/// - [export_name]: Exported UTF-8 name, or `""` for an internal helper function.
+/// - [param_types]: Parameter type codes.
+/// - [ret_type]: Result type code (`64` for void, `127=i32`, `126=i64`, `124=f64`).
+/// - [local_types]: Additional local variable type codes.
+/// - [ops]: Flat Low-ZIR opcode stream.
+/// - [arg0]: Primary immediate operand parallel to [ops].
+/// - [arg1]: Secondary immediate operand parallel to [ops].
+struct ZirFunc {
+  export_name: Utf8String,
+  param_types: [int],
+  ret_type: int,
+  local_types: [int],
+  ops: [int],
+  arg0: [int],
+  arg1: [int],
+}
+
+/// Complete multi-function Low-ZIR module lowered to core Wasm32 or WasmGC binary bytes.
+///
+/// ## Fields
+/// - [funcs]: Functions in deterministic module index order.
+/// - [use_gc]: `true` to emit WasmGC `rec` heap types (`0..=2`); `false` for linear memory only.
+/// - [mem_pages]: Initial 64 KiB linear memory pages (`0` omits memory section unless data present).
+/// - [data_bytes]: Optional static `.rodata` bytes loaded at linear memory offset `0`.
+/// - [br_tables]: Pool of dense `br_table` target-depth lists indexed by `OP_BR_TABLE` `arg0`.
+/// - [is_cryptosafe]: `true` to enforce constant-time lowering (forbids secret branches, `f64`, `div`/`rem`,
+///   and `br_table`).
+struct ZirModule {
+  funcs: [ZirFunc],
+  use_gc: bool,
+  mem_pages: int,
+  data_bytes: [int],
+  br_tables: [[int]],
+  is_cryptosafe: bool,
+}
+
+/// Fluent builder accumulating parallel `(ops, arg0, arg1)` Low-ZIR instruction streams (`RC=1`).
+///
+/// ## Fields
+/// - [ops]: Accumulated Low-ZIR opcodes.
+/// - [arg0]: Accumulated primary operands.
+/// - [arg1]: Accumulated secondary operands.
+struct ZirBuilder { ops: [int], arg0: [int], arg1: [int] }
+
+/// Creates an empty [ZirBuilder].
+zb_new() -> ZirBuilder = ZirBuilder(ops: [], arg0: [], arg1: []);
+
+/// Appends a zero-operand Low-ZIR instruction [op] onto [b].
+zb_op(b: ZirBuilder, op: int) -> ZirBuilder = ZirBuilder(
+  ops: b.ops.push(op),
+  arg0: b.arg0.push(0),
+  arg1: b.arg1.push(0),
+);
+
+/// Appends a single-operand Low-ZIR instruction ([op], [a0]) onto [b].
+zb_op1(b: ZirBuilder, op: int, a0: int) -> ZirBuilder = ZirBuilder(
+  ops: b.ops.push(op),
+  arg0: b.arg0.push(a0),
+  arg1: b.arg1.push(0),
+);
+
+/// Appends a two-operand Low-ZIR instruction ([op], [a0], [a1]) onto [b].
+zb_op2(b: ZirBuilder, op: int, a0: int, a1: int) -> ZirBuilder = ZirBuilder(
+  ops: b.ops.push(op),
+  arg0: b.arg0.push(a0),
+  arg1: b.arg1.push(a1),
+);
+
+/// Appends packed `[op, arg0, ...]` instruction pairs (`arg1 = 0`) onto [b] in `O(pairs.len)`.
+zb_push_pairs(b: ZirBuilder, pairs: [int]) -> ZirBuilder {
+  n = pairs.len div 2;
+  st = loop i {
+    initial .ops = b.ops;
+    initial .a0 = b.arg0;
+    initial .a1 = b.arg1;
+    while i < n;
+    ops' = ops.push(pairs[i * 2] else #outOfBounds -> 0);
+    a0' = a0.push(pairs[i * 2 + 1] else #outOfBounds -> 0);
+    a1' = a1.push(0);
+  };
+  ZirBuilder(ops: st.ops, arg0: st.a0, arg1: st.a1)
+}
+
+/// Parses whitespace-separated signed decimal `(op, arg0)` pairs from [s] (`arg1 = 0`) onto [b].
+zb_push_code(b: ZirBuilder, s: Utf8String) -> ZirBuilder {
+  bs = s.bytes();
+  n = bs.len;
+  st = loop {
+    initial pos = 0;
+    initial have_op = false;
+    initial cur_op = 0;
+    initial .ops = b.ops;
+    initial .a0 = b.arg0;
+    initial .a1 = b.arg1;
+    while pos < n;
+    c = bs[pos] else #outOfBounds -> 32;
+    if c <= 32 {
+      pos' = pos + 1;
+    } else {
+      neg = c == 45;
+      p0 = if neg then pos + 1 else pos;
+      num = loop {
+        initial .p = p0;
+        initial .val = 0;
+        while p < n;
+        d = bs[p] else #outOfBounds -> 0;
+        if d < 48 || d > 57 {
+          break;
+        };
+        val' = val * 10 + (d - 48);
+        p' = p + 1;
+      };
+      v = if neg then -num.val else num.val;
+      pos' = num.p;
+      if !have_op {
+        cur_op' = v;
+        have_op' = true;
+      } else {
+        ops' = ops.push(cur_op);
+        a0' = a0.push(v);
+        a1' = a1.push(0);
+        have_op' = false;
+      };
+    };
+  };
+  ZirBuilder(ops: st.ops, arg0: st.a0, arg1: st.a1)
+}
+
+/// Finalizes a [ZirBuilder] into a [ZirFunc] with the given signature and export name.
+zb_finish(
+  export_name: Utf8String,
+  param_types: [int],
+  ret_type: int,
+  local_types: [int],
+  b: ZirBuilder,
+) -> ZirFunc = ZirFunc(
+  export_name:,
+  param_types:,
+  ret_type:,
+  local_types:,
+  ops: b.ops,
+  arg0: b.arg0,
+  arg1: b.arg1,
+);
+
+/// Negative local/param type code for WasmGC `(ref null $ZedPair)` (`type 0`).
+TY_GC_PAIR = -1;
+
+/// Negative local/param type code for WasmGC `(ref null $ZedArrI64)` (`type 1`).
+TY_GC_ARR_I64 = -2;
+
+/// Negative local/param type code for WasmGC `(ref null $ZedArrU8)` (`type 2`).
+TY_GC_ARR_U8 = -3;
+
+/// Low-ZIR opcode: `i32.const a0`.
+ZIR_I32_CONST = 1;
+
+/// Low-ZIR opcode: `i64.const a0`.
+ZIR_I64_CONST = 2;
+
+/// Low-ZIR opcode: `f64.const (lo32=a0, hi32=a1)`.
+ZIR_F64_CONST = 3;
+
+/// Low-ZIR opcode: `local.get a0`.
+ZIR_LOCAL_GET = 4;
+
+/// Low-ZIR opcode: `local.set a0`.
+ZIR_LOCAL_SET = 5;
+
+/// Low-ZIR opcode: `local.tee a0`.
+ZIR_LOCAL_TEE = 6;
+
+/// Low-ZIR opcode: `drop`.
+ZIR_DROP = 7;
+
+/// Low-ZIR opcode: branchless `select`.
+ZIR_SELECT = 8;
+
+/// Low-ZIR opcode: branchless `i32` bool to `i64` mask (`0` or `-1`).
+ZIR_CT_MASK_FROM_BOOL = 9;
+
+/// Low-ZIR opcode: `i64.add`.
+ZIR_I64_ADD = 10;
+
+/// Low-ZIR opcode: `i64.sub`.
+ZIR_I64_SUB = 11;
+
+/// Low-ZIR opcode: `i64.mul`.
+ZIR_I64_MUL = 12;
+
+/// Low-ZIR opcode: `i64.div_s` (forbidden in `@cryptosafe`).
+ZIR_I64_DIV_S = 13;
+
+/// Low-ZIR opcode: `i64.rem_s` (forbidden in `@cryptosafe`).
+ZIR_I64_REM_S = 14;
+
+/// Low-ZIR opcode: `i64.and`.
+ZIR_I64_AND = 15;
+
+/// Low-ZIR opcode: `i64.or`.
+ZIR_I64_OR = 16;
+
+/// Low-ZIR opcode: `i64.xor`.
+ZIR_I64_XOR = 17;
+
+/// Low-ZIR opcode: `i64.shl`.
+ZIR_I64_SHL = 18;
+
+/// Low-ZIR opcode: `i64.shr_s`.
+ZIR_I64_SHR_S = 19;
+
+/// Low-ZIR opcode: `i64.shr_u`.
+ZIR_I64_SHR_U = 20;
+
+/// Low-ZIR opcode: `i64.eqz`.
+ZIR_I64_EQZ = 21;
+
+/// Low-ZIR opcode: `i64.eq`.
+ZIR_I64_EQ = 22;
+
+/// Low-ZIR opcode: `i64.ne`.
+ZIR_I64_NE = 23;
+
+/// Low-ZIR opcode: `i64.lt_s`.
+ZIR_I64_LT_S = 24;
+
+/// Low-ZIR opcode: `i64.gt_s`.
+ZIR_I64_GT_S = 25;
+
+/// Low-ZIR opcode: `i64.le_s`.
+ZIR_I64_LE_S = 26;
+
+/// Low-ZIR opcode: `i64.ge_s`.
+ZIR_I64_GE_S = 27;
+
+/// Low-ZIR opcode: `i32.add`.
+ZIR_I32_ADD = 28;
+
+/// Low-ZIR opcode: `i32.sub`.
+ZIR_I32_SUB = 29;
+
+/// Low-ZIR opcode: `i32.mul`.
+ZIR_I32_MUL = 30;
+
+/// Low-ZIR opcode: `i32.and`.
+ZIR_I32_AND = 31;
+
+/// Low-ZIR opcode: `i32.or`.
+ZIR_I32_OR = 32;
+
+/// Low-ZIR opcode: `i32.shl`.
+ZIR_I32_SHL = 33;
+
+/// Low-ZIR opcode: `i32.shr_u`.
+ZIR_I32_SHR_U = 34;
+
+/// Low-ZIR opcode: `i32.lt_s`.
+ZIR_I32_LT_S = 35;
+
+/// Low-ZIR opcode: `i32.lt_u`.
+ZIR_I32_LT_U = 36;
+
+/// Low-ZIR opcode: `i32.ge_s`.
+ZIR_I32_GE_S = 37;
+
+/// Low-ZIR opcode: `i32.eq`.
+ZIR_I32_EQ = 38;
+
+/// Low-ZIR opcode: `i32.eqz`.
+ZIR_I32_EQZ = 39;
+
+/// Low-ZIR opcode: `i32.wrap_i64`.
+ZIR_I32_WRAP_I64 = 40;
+
+/// Low-ZIR opcode: `i64.extend_i32_s`.
+ZIR_I64_EXTEND_I32_S = 41;
+
+/// Low-ZIR opcode: `i64.extend_i32_u`.
+ZIR_I64_EXTEND_I32_U = 42;
+
+/// Low-ZIR opcode: `f64.add` (forbidden in `@cryptosafe`).
+ZIR_F64_ADD = 43;
+
+/// Low-ZIR opcode: `f64.sub` (forbidden in `@cryptosafe`).
+ZIR_F64_SUB = 44;
+
+/// Low-ZIR opcode: `f64.mul` (forbidden in `@cryptosafe`).
+ZIR_F64_MUL = 45;
+
+/// Low-ZIR opcode: `f64.div` (forbidden in `@cryptosafe`).
+ZIR_F64_DIV = 46;
+
+/// Low-ZIR opcode: `f64.sqrt` (forbidden in `@cryptosafe`).
+ZIR_F64_SQRT = 47;
+
+/// Low-ZIR opcode: `f64.lt` (forbidden in `@cryptosafe`).
+ZIR_F64_LT = 48;
+
+/// Low-ZIR opcode: `f64.le` (forbidden in `@cryptosafe`).
+ZIR_F64_LE = 49;
+
+/// Low-ZIR opcode: `f64.gt` (forbidden in `@cryptosafe`).
+ZIR_F64_GT = 50;
+
+/// Low-ZIR opcode: `f64.convert_i64_s` (forbidden in `@cryptosafe`).
+ZIR_F64_CONVERT_I64_S = 51;
+
+/// Low-ZIR opcode: `i64.trunc_f64_s` (forbidden in `@cryptosafe`).
+ZIR_I64_TRUNC_F64_S = 52;
+
+/// Low-ZIR opcode: canonical quiet-NaN normalization on `f64` local `a0`.
+ZIR_F64_CANON_NAN = 53;
+
+/// Low-ZIR opcode: structured `block a0`.
+ZIR_BLOCK = 54;
+
+/// Low-ZIR opcode: structured `loop a0`.
+ZIR_LOOP = 55;
+
+/// Low-ZIR opcode: structured `Gamma` `if a0` (`a1=1` marks secret condition).
+ZIR_IF = 56;
+
+/// Low-ZIR opcode: `else`.
+ZIR_ELSE = 57;
+
+/// Low-ZIR opcode: `end`.
+ZIR_END = 58;
+
+/// Low-ZIR opcode: `br a0`.
+ZIR_BR = 59;
+
+/// Low-ZIR opcode: `br_if a0` (`a1=1` marks secret condition).
+ZIR_BR_IF = 60;
+
+/// Low-ZIR opcode: dense `br_table` referencing `br_tables[a0]` with default `a1`.
+ZIR_BR_TABLE = 61;
+
+/// Low-ZIR opcode: `return`.
+ZIR_RETURN = 62;
+
+/// Low-ZIR opcode: direct function `call a0`.
+ZIR_CALL = 63;
+
+/// Low-ZIR opcode: tail call `return_call a0` (`0x12`).
+ZIR_RETURN_CALL = 64;
+
+/// Low-ZIR opcode: `i64.load offset=a0`.
+ZIR_I64_LOAD = 70;
+
+/// Low-ZIR opcode: `i64.store offset=a0`.
+ZIR_I64_STORE = 71;
+
+/// Low-ZIR opcode: `i32.load offset=a0`.
+ZIR_I32_LOAD = 72;
+
+/// Low-ZIR opcode: `i32.store offset=a0`.
+ZIR_I32_STORE = 73;
+
+/// Low-ZIR opcode: `i32.load8_u offset=a0`.
+ZIR_I32_LOAD8_U = 74;
+
+/// Low-ZIR opcode: `i32.store8 offset=a0`.
+ZIR_I32_STORE8 = 75;
+
+/// Low-ZIR opcode: `f64.load offset=a0`.
+ZIR_F64_LOAD = 76;
+
+/// Low-ZIR opcode: `f64.store offset=a0`.
+ZIR_F64_STORE = 77;
+
+/// Low-ZIR opcode: WasmGC `struct.new a0`.
+ZIR_GC_STRUCT_NEW = 80;
+
+/// Low-ZIR opcode: WasmGC `struct.get a0 a1`.
+ZIR_GC_STRUCT_GET = 81;
+
+/// Low-ZIR opcode: WasmGC `struct.set a0 a1`.
+ZIR_GC_STRUCT_SET = 82;
+
+/// Low-ZIR opcode: WasmGC `array.new_default a0`.
+ZIR_GC_ARRAY_NEW_DEFAULT = 83;
+
+/// Low-ZIR opcode: WasmGC `array.get a0`.
+ZIR_GC_ARRAY_GET = 84;
+
+/// Low-ZIR opcode: WasmGC `array.get_u a0`.
+ZIR_GC_ARRAY_GET_U = 85;
+
+/// Low-ZIR opcode: WasmGC `array.set a0`.
+ZIR_GC_ARRAY_SET = 86;
+
+/// Low-ZIR opcode: WasmGC `array.len`.
+ZIR_GC_ARRAY_LEN = 87;
+
+/// Low-ZIR opcode: WasmGC `i31.new`.
+ZIR_GC_I31_NEW = 88;
+
+/// Low-ZIR opcode: WasmGC `i31.get_s`.
+ZIR_GC_I31_GET_S = 89;
+
+/// Low-ZIR opcode: WasmGC `ref.test a0`.
+ZIR_GC_REF_TEST = 90;
+
+/// Low-ZIR opcode: WasmGC `ref.cast a0`.
+ZIR_GC_REF_CAST = 91;
+
+/// Maps zero-operand arithmetic/comparison Low-ZIR opcodes (`10..=52`) to Wasm opcode bytes (`-1` if none).
+map_simple_core_op(op: int) -> int = if op < 10 || op > 52 { -1 } else {
+  hex_byte_at(
+    "7c7d7e7f81838485868788505152535557596a6b6c7172747648494e4645a7acada0a1a2a39f636564b9b0",
+    op - 10,
+  )
+};

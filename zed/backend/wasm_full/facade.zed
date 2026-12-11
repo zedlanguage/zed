@@ -1,0 +1,222 @@
+//! Unified pure-Zed facade for the full Wasm32 + WasmGC + WASI Preview 2 + SIMD128 backend
+//! (`zed/backend/wasm_full/`, `PortCaps = []`).
+//!
+//! Exposes clean top-level entrypoints for binary codecs, validators, WasmGC, SIMD128, WASI Preview 2
+//! components, standalone browser Zed0 bundles, Low-ZIR lowering demos, all 3 corpus apps with reference
+//! oracles, and `1x -> 8x` hardware-PMU scaling benchmarks.
+
+import corpus_apps.{
+  emit_corpus_i4_dot_module,
+  emit_corpus_json_scanner_module,
+  ref_i4_dot,
+  ref_json_escape_len,
+  wasm_full_self_check,
+};
+
+import corpus_dp.{
+  emit_corpus_knapsack_wasmgc_module,
+  emit_corpus_shortest_path_module,
+  ref_knapsack_dp,
+  ref_shortest_path_dp,
+};
+
+import corpus_fft.{emit_corpus_fft_module, ref_ntt8_spectral};
+
+import leb128.{
+  decode_sleb32,
+  decode_sleb64,
+  decode_uleb32,
+  decode_uleb64,
+  encode_sleb32,
+  encode_sleb64,
+  encode_uleb32,
+  encode_uleb64,
+  push_sleb_unchecked,
+  wasm_lookup_opcode_meta,
+  wasm_lookup_valtype_bytes,
+};
+
+import lower.{lower_bench_zir_module};
+
+import lower_demos.{
+  emit_lower_br_table_module,
+  emit_lower_cryptosafe_select_module,
+  emit_lower_dual_struct_array_module,
+  emit_lower_f64_module,
+  emit_lower_tail_call_module,
+};
+
+import sections.{WasmModErr, validate_core_module};
+
+import simd128.{emit_simd_f64x2_arith_module, emit_simd_i4_dot_module, emit_simd_t158_dot_module};
+
+import wasip2.{
+  CompErr,
+  check_wasip2_grant,
+  emit_browser_zed0_wasm_bundle,
+  emit_wasip2_component,
+  validate_component_binary,
+  wrap_core_module_as_component,
+};
+
+import wasmgc.{emit_wasmgc_full_demo_module, wasmgc_bench_emit_structs};
+
+/// Encodes `u32` as canonical ULEB128 (`#lebBoundsError` if out of range).
+wf_encode_uleb32(v: int) -> [int] | #lebBoundsError = encode_uleb32(v);
+
+/// Encodes `u64` (`0..=2^63-1`) as canonical ULEB128.
+wf_encode_uleb64(v: int) -> [int] | #lebBoundsError = encode_uleb64(v);
+
+/// Encodes `i32` as canonical SLEB128.
+wf_encode_sleb32(v: int) -> [int] | #lebBoundsError = encode_sleb32(v);
+
+/// Encodes `i64` as canonical SLEB128.
+wf_encode_sleb64(v: int) -> [int] | #lebBoundsError = encode_sleb64(v);
+
+/// Decodes `u32` ULEB128 from [buf] at `0`, returning `[value, next_pos]` or `#lebDecodeError`.
+wf_decode_uleb32(buf: [int]) -> [int] | #lebDecodeError = match decode_uleb32(buf, 0) {
+  #lebDecodeError -> #lebDecodeError,
+  d -> [d.value, d.next_pos],
+};
+
+/// Decodes `u64` ULEB128 from [buf] at `0`, returning `[value, next_pos]` or `#lebDecodeError`.
+wf_decode_uleb64(buf: [int]) -> [int] | #lebDecodeError = match decode_uleb64(buf, 0) {
+  #lebDecodeError -> #lebDecodeError,
+  d -> [d.value, d.next_pos],
+};
+
+/// Decodes `i32` SLEB128 from [buf] at `0`, returning `[value, next_pos]` or `#lebDecodeError`.
+wf_decode_sleb32(buf: [int]) -> [int] | #lebDecodeError = match decode_sleb32(buf, 0) {
+  #lebDecodeError -> #lebDecodeError,
+  d -> [d.value, d.next_pos],
+};
+
+/// Decodes `i64` SLEB128 from [buf] at `0`, returning `[value, next_pos]` or `#lebDecodeError`.
+wf_decode_sleb64(buf: [int]) -> [int] | #lebDecodeError = match decode_sleb64(buf, 0) {
+  #lebDecodeError -> #lebDecodeError,
+  d -> [d.value, d.next_pos],
+};
+
+/// Validates a core Wasm binary, returning section count or a fail-closed `#wasmBad*` atom.
+wf_validate_core(bytes: [int]) -> int | WasmModErr = match validate_core_module(bytes) {
+  #wasmBadHeader -> #wasmBadHeader,
+  #wasmBadSection -> #wasmBadSection,
+  #wasmBadOrder -> #wasmBadOrder,
+  #wasmTruncated -> #wasmTruncated,
+  #wasmFuncCodeMismatch -> #wasmFuncCodeMismatch,
+  v -> v.section_count,
+};
+
+/// Validates a Component Model binary, returning section count or a fail-closed `#cmBad*` atom.
+wf_validate_component(bytes: [int]) -> int | CompErr = match validate_component_binary(bytes) {
+  #cmBadHeader -> #cmBadHeader,
+  #cmBadSection -> #cmBadSection,
+  #cmTruncated -> #cmTruncated,
+  #cmBadCoreModule -> #cmBadCoreModule,
+  v -> v.section_count,
+};
+
+/// Emits the full WasmGC demo module (`gc_run(n) -> 4*n + 26`).
+wf_emit_wasmgc_demo() -> [int] = emit_wasmgc_full_demo_module();
+
+/// Emits the SIMD128 `f64x2` arithmetic module (`f64x2_eval`).
+wf_emit_simd_f64x2() -> [int] = emit_simd_f64x2_arith_module();
+
+/// Emits the SIMD128 `i4` quantized LUT dot-product module (`i4_dot`).
+wf_emit_simd_i4(is_cryptosafe: bool, secret_index: bool) -> [int]
+  | #cryptosafeViolation = emit_simd_i4_dot_module(is_cryptosafe, secret_index);
+
+/// Emits the SIMD128 `t1_58` ternary LUT dot-product module (`t158_dot`).
+wf_emit_simd_t158(is_cryptosafe: bool, secret_index: bool) -> [int]
+  | #cryptosafeViolation = emit_simd_t158_dot_module(is_cryptosafe, secret_index);
+
+/// Emits the live-executable WASI Preview 2 Component Model binary (`probe() -> 42`).
+wf_emit_wasip2_component(granted_mask: int, is_cryptosafe: bool) -> [int]
+  | #permissionDenied
+  | #cryptosafeViolation = emit_wasip2_component(granted_mask, is_cryptosafe);
+
+/// Checks a WASI Preview 2 capability grant fail-closed.
+wf_check_wasip2_grant(cap_id: int, granted_mask: int, is_cryptosafe: bool) -> int
+  | #targetBlocker
+  | #cryptosafeViolation
+  | #permissionDenied = check_wasip2_grant(cap_id, granted_mask, is_cryptosafe);
+
+/// Wraps a pure core Wasm module exporting `bench() -> i64` into a Component Model binary.
+wf_wrap_core_component(core_bytes: [int]) -> [int] | #wasmBadCoreModule = wrap_core_module_as_component(
+  core_bytes,
+  "bench",
+  true,
+);
+
+/// Emits the standalone browser Zed0 micro-compiler Wasm bundle (`eval_expr_wasm`).
+wf_emit_browser_zed0() -> [int] = emit_browser_zed0_wasm_bundle();
+
+/// Emits the Low-ZIR multi-function `return_call` tail-call module (`sum_entry`).
+wf_emit_tail_call() -> [int] = emit_lower_tail_call_module();
+
+/// Emits the dual Linear-Memory (`false`) or WasmGC (`true`) struct/array module (`pair_arr_sum`).
+wf_emit_dual_struct_arr(use_gc: bool) -> [int] = emit_lower_dual_struct_array_module(use_gc);
+
+/// Emits the dense `br_table` switch module (`switch_dense`).
+wf_emit_br_table() -> [int] = emit_lower_br_table_module();
+
+/// Emits the `@cryptosafe` branchless `select` module (`ct_pick`).
+wf_emit_cryptosafe_select() -> [int] = emit_lower_cryptosafe_select_module();
+
+/// Emits the IEEE-754 `f64` module (`hypot_trunc`, `canon_nan`).
+wf_emit_f64() -> [int] = emit_lower_f64_module();
+
+/// Emits Corpus App 1 (Cooley-Tukey radix-2 NTT + `f64` spectral norm).
+wf_emit_corpus_fft() -> [int] = emit_corpus_fft_module();
+
+/// Pure-Zed reference oracle for Corpus App 1 (`ntt8_spectral`).
+wf_ref_fft(seed: int) -> int = ref_ntt8_spectral(seed);
+
+/// Emits Corpus App 2A (Bellman-Ford shortest-path over `.rodata` edges).
+wf_emit_corpus_shortest_path() -> [int] = emit_corpus_shortest_path_module();
+
+/// Pure-Zed reference oracle for Corpus App 2A (`shortest_path_dp`).
+wf_ref_shortest_path(src: int, extra_w: int) -> int = ref_shortest_path_dp(src, extra_w);
+
+/// Emits Corpus App 2B (0/1 Knapsack DP over WasmGC `$ZedArrI64`).
+wf_emit_corpus_knapsack_gc() -> [int] = emit_corpus_knapsack_wasmgc_module();
+
+/// Pure-Zed reference oracle for Corpus App 2B (`knapsack_gc`).
+wf_ref_knapsack(cap: int[0..=64]) -> int = ref_knapsack_dp(cap);
+
+/// Emits Corpus App 3A (dense `br_table` JSON/UTF-8 escape scanner).
+wf_emit_corpus_json() -> [int] = emit_corpus_json_scanner_module();
+
+/// Pure-Zed reference oracle for Corpus App 3A (`json_escape_len`).
+wf_ref_json(bytes: [int]) -> int = ref_json_escape_len(bytes);
+
+/// Emits Corpus App 3B (quantized `i4` SIMD128 dot-product kernel).
+wf_emit_corpus_i4() -> [int] = emit_corpus_i4_dot_module();
+
+/// Pure-Zed reference oracle for Corpus App 3B (`i4_dot`).
+wf_ref_i4(packed_w: [int], acts: [int], n: int) -> int = ref_i4_dot(packed_w, acts, n);
+
+/// Linear `O(n)` benchmark: Low-ZIR module lowering (`n` instructions).
+wf_bench_lower_zir(n: int[0..]) -> [int] = lower_bench_zir_module(n);
+
+/// Linear `O(n)` benchmark: WasmGC struct emission (`n` struct allocations).
+wf_bench_wasmgc_structs(n: int[0..]) -> [int] = wasmgc_bench_emit_structs(n);
+
+/// Linear `O(n)` benchmark: SLEB128 stream encoding (`n` integers across fixed bit-width distribution).
+wf_bench_leb128_stream(n: int[0..]) -> [int] = loop i {
+  initial .out: [int] = [];
+  while i < n;
+  k = i mod 256;
+  v = if i mod 2 == 0 then k * 13 + 7 else -(k * 17 + 5);
+  out' = push_sleb_unchecked(out, v);
+}.out;
+
+/// `O(1)` zero-allocation benchmark: opcode & value-type metadata table probe.
+wf_bench_o1_lookup(seed: int) -> int {
+  op = seed mod 16;
+  ty = seed mod 8;
+  wasm_lookup_opcode_meta(op) + wasm_lookup_valtype_bytes(ty)
+}
+
+/// Runs the full self-check across every module in `zed/backend/wasm_full/`.
+wf_all_self_checks() -> int = wasm_full_self_check();

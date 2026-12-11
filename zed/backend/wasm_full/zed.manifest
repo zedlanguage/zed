@@ -1,0 +1,5 @@
+// Package manifest for the full pure-Zed Wasm32 + WasmGC + WASI Preview 2 + SIMD128 backend
+// (`zed/backend/wasm_full/`). Zero ambient host capabilities (`PortCaps = []`).
+
+version = "0.1.0";
+compiler = "0.1.0";

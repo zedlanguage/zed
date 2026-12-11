@@ -1,0 +1,245 @@
+//! Corpus App 2 (`PortCaps = []`): Weighted Directed Graph Shortest-Path (Bellman-Ford relaxation over
+//! `.rodata` edge tables in Linear Memory) AND 0/1 Knapsack Dynamic Programming over WasmGC `$ZedArrI64`,
+//! lowered cleanly through `lower.zed` with pure-Zed reference oracles.
+
+import leb128.{get_byte, push_u32_le, set_byte};
+
+import lower.{lower_zir_module};
+
+import lower_ir.{
+  TY_GC_ARR_I64,
+  ZIR_BLOCK,
+  ZIR_BR,
+  ZIR_BR_IF,
+  ZIR_END,
+  ZIR_GC_ARRAY_GET,
+  ZIR_GC_ARRAY_SET,
+  ZIR_I32_CONST,
+  ZIR_I32_LT_S,
+  ZIR_I32_SUB,
+  ZIR_I64_ADD,
+  ZIR_I64_CONST,
+  ZIR_I64_LT_S,
+  ZIR_IF,
+  ZIR_LOCAL_GET,
+  ZIR_LOCAL_SET,
+  ZIR_LOOP,
+  ZirModule,
+  zb_finish,
+  zb_new,
+  zb_op,
+  zb_op1,
+  zb_push_code,
+};
+
+import sections.{BLOCK_VOID, VAL_I32, VAL_I64, validate_core_module};
+
+/// Unreachable-vertex distance sentinel (`1_000_000_000`).
+SP_INF() -> int = 1000000000;
+
+/// Static 14-edge weighted directed graph `(u, v, w)` over 8 vertices `0..=7`.
+corpus_graph_edges() -> [int] = [
+  0,
+  1,
+  4,
+  0,
+  2,
+  11,
+  1,
+  2,
+  3,
+  1,
+  3,
+  9,
+  2,
+  3,
+  2,
+  2,
+  4,
+  7,
+  3,
+  4,
+  4,
+  3,
+  5,
+  12,
+  4,
+  5,
+  5,
+  4,
+  6,
+  15,
+  5,
+  6,
+  3,
+  6,
+  7,
+  6,
+  3,
+  7,
+  25,
+  5,
+  7,
+  10,
+];
+
+/// Encodes [corpus_graph_edges] into little-endian `i32` `.rodata` bytes (168 bytes).
+local encode_graph_rodata() -> [int] {
+  es = corpus_graph_edges();
+  loop i {
+    initial .out: [int] = [];
+    while i < es.len;
+    out' = push_u32_le(out, get_byte(es, i, 0));
+  }.out
+}
+
+/// Pure-Zed reference oracle for Corpus App 2A: Bellman-Ford shortest-path relaxation from [src] (`0..=7`)
+/// with edge `13` weight adjusted by [extra_w].
+ref_shortest_path_dp(src: int, extra_w: int) -> int {
+  inf = SP_INF();
+  es = corpus_graph_edges();
+  d0 = set_byte([inf, inf, inf, inf, inf, inf, inf, inf], src, 0);
+  d_fin = loop r {
+    initial .dist = d0;
+    while r < 7;
+    next_d = loop e {
+      initial .cur = dist;
+      while e < 14;
+      u = get_byte(es, e * 3, 0);
+      v = get_byte(es, e * 3 + 1, 0);
+      w0 = get_byte(es, e * 3 + 2, 0);
+      w = if e == 13 then w0 + extra_w else w0;
+      du = get_byte(cur, u, inf);
+      dv = get_byte(cur, v, inf);
+      if du < inf && du + w < dv {
+        cur' = set_byte(cur, v, du + w);
+      };
+    }.cur;
+    dist' = next_d;
+  }.dist;
+  loop v {
+    initial .acc = 0;
+    while v < 8;
+    dv = get_byte(d_fin, v, inf);
+    term = if dv == inf then -1 else dv;
+    acc' = acc + (v + 1) * term;
+  }.acc
+}
+
+/// Lowers Corpus App 2A (Bellman-Ford shortest-path over `.rodata` edges) into a Wasm32 binary exporting
+/// `shortest_path_dp(src: i32, extra_w: i64) -> i64`.
+emit_corpus_shortest_path_module() -> [int] {
+  // Init dist[0..8]=INF, dist[src]=0; 7 rounds x 14 edges loaded from .rodata[0..168).
+  b0 = zb_push_code(
+    zb_new(),
+    "1 0 5 2 54 64 55 64 4 2 1 8 37 0 60 1 4 2 1 3 33 0 2 1000000000 71 256 4 2 1 1 28 "
+      ++ "0 5 2 59 0 58 0 58 0 4 0 1 3 33 0 2 0 71 256 1 0 5 2 54 64 55 64 4 2 1 7 37 0 60 1 "
+      ++ "1 0 5 3 54 64 55 64 4 3 1 14 37 0 60 1 4 3 1 12 30 0 72 0 5 4 4 3 1 12 30 0 72 4 5 "
+      ++ "5 4 3 1 12 30 0 72 8 41 0 4 3 1 13 38 0 56 126 4 1 57 0 2 0 58 0 10 0 5 6",
+  );
+  // Relax dist[v] = min(dist[v], dist[u] + w) and return weighted shortest-path digest.
+  body = zb_push_code(
+    b0,
+    "4 4 1 3 33 0 70 256 5 7 4 5 1 3 33 0 70 256 5 8 4 7 2 1000000000 24 0 56 64 4 7 4 "
+      ++ "6 10 0 4 8 24 0 56 64 4 5 1 3 33 0 4 7 4 6 10 0 71 256 58 0 58 0 4 3 1 1 28 0 5 3 "
+      ++ "59 0 58 0 58 0 4 2 1 1 28 0 5 2 59 0 58 0 58 0 1 0 5 2 54 64 55 64 4 2 1 8 37 0 60 "
+      ++ "1 4 2 1 3 33 0 70 256 5 8 4 9 4 2 1 1 28 0 41 0 4 8 2 1000000000 22 0 56 126 2 -1 "
+      ++ "57 0 4 8 58 0 12 0 10 0 5 9 4 2 1 1 28 0 5 2 59 0 58 0 58 0 4 9",
+  );
+  f = zb_finish(
+    "shortest_path_dp",
+    [VAL_I32(), VAL_I64()],
+    VAL_I64(),
+    [VAL_I32(), VAL_I32(), VAL_I32(), VAL_I32(), VAL_I64(), VAL_I64(), VAL_I64(), VAL_I64()],
+    body,
+  );
+  m = ZirModule(
+    funcs: [f],
+    use_gc: false,
+    mem_pages: 1,
+    data_bytes: encode_graph_rodata(),
+    br_tables: [],
+    is_cryptosafe: false,
+  );
+  lower_zir_module(m)
+    else (#cryptosafeViolation | #wasmGcRequired | #wasmInvalidBrTable | #wasmInvalidZirOp) -> []
+}
+
+/// Pure-Zed reference oracle for Corpus App 2B: 0/1 Knapsack DP (`cap` in `0..=64`) over 6 items.
+ref_knapsack_dp(cap: int[0..=64]) -> int {
+  ws = [2, 3, 4, 5, 7, 9];
+  vs = [6, 10, 13, 17, 25, 33];
+  dp0 = loop c {
+    initial .out: [int] = [];
+    while c <= cap;
+    out' = out.push(0);
+  }.out;
+  dp_fin = loop it {
+    initial .dp = dp0;
+    while it < 6;
+    wi = get_byte(ws, it, 0);
+    vi = get_byte(vs, it, 0);
+    dp' = loop {
+      initial c = cap;
+      initial .cur = dp;
+      while c >= wi;
+      cand = get_byte(cur, c - wi, 0) + vi;
+      prev = get_byte(cur, c, 0);
+      if cand > prev {
+        cur' = set_byte(cur, c, cand);
+      };
+      c' = c - 1;
+    }.cur;
+  }.dp;
+  get_byte(dp_fin, cap, 0)
+}
+
+/// Lowers Corpus App 2B (0/1 Knapsack DP) directly onto WasmGC `$ZedArrI64` with ZERO linear memory,
+/// exporting `knapsack_gc(cap: i32) -> i64`.
+emit_corpus_knapsack_wasmgc_module() -> [int] {
+  b0 = zb_push_code(zb_new(), "4 0 1 1 28 0 83 1 5 1");
+  ws = [2, 3, 4, 5, 7, 9];
+  vs = [6, 10, 13, 17, 25, 33];
+  b_loop = loop it {
+    initial .b = b0;
+    while it < 6;
+    wi = get_byte(ws, it, 1);
+    vi = get_byte(vs, it, 0);
+    b1 = zb_push_code(b, "4 0 5 2 54 64 55 64 4 2")
+      .zb_op1(ZIR_I32_CONST, wi)
+      .zb_op(ZIR_I32_LT_S)
+      .zb_op1(ZIR_BR_IF, 1)
+      .zb_op1(ZIR_LOCAL_GET, 1)
+      .zb_op1(ZIR_LOCAL_GET, 2)
+      .zb_op1(ZIR_I32_CONST, wi)
+      .zb_op(ZIR_I32_SUB)
+      .zb_op1(ZIR_GC_ARRAY_GET, 1)
+      .zb_op1(ZIR_I64_CONST, vi)
+      .zb_op(ZIR_I64_ADD)
+      .zb_op1(ZIR_LOCAL_SET, 3);
+    b' = zb_push_code(
+      b1,
+      "4 1 4 2 84 1 4 3 24 0 56 64 4 1 4 2 4 3 86 1 58 0 4 2 1 1 29 0 5 2 59 0 58 0 58 0",
+    );
+  }.b;
+  body = zb_push_code(b_loop, "4 1 4 0 84 1");
+  f = zb_finish("knapsack_gc", [VAL_I32()], VAL_I64(), [TY_GC_ARR_I64, VAL_I32(), VAL_I64()], body);
+  m = ZirModule(funcs: [f], use_gc: true, mem_pages: 0, data_bytes: [], br_tables: [], is_cryptosafe: false);
+  lower_zir_module(m)
+    else (#cryptosafeViolation | #wasmGcRequired | #wasmInvalidBrTable | #wasmInvalidZirOp) -> []
+}
+
+/// Self-check for Corpus App 2 verifying both shortest-path and WasmGC knapsack modules & oracles.
+corpus_dp_self_check() -> int {
+  m_sp = emit_corpus_shortest_path_module();
+  m_ks = emit_corpus_knapsack_wasmgc_module();
+  v1 = match validate_core_module(m_sp) {
+    (#wasmBadHeader | #wasmBadSection | #wasmBadOrder | #wasmTruncated | #wasmFuncCodeMismatch) -> 0,
+    ok -> if ok.section_count == 6 then 1 else 0,
+  };
+  v2 = match validate_core_module(m_ks) {
+    (#wasmBadHeader | #wasmBadSection | #wasmBadOrder | #wasmTruncated | #wasmFuncCodeMismatch) -> 0,
+    ok -> if ok.section_count == 4 then 1 else 0,
+  };
+  m_sp.len + m_ks.len + v1 + v2 + ref_shortest_path_dp(0, 0) + ref_knapsack_dp(15)
+}

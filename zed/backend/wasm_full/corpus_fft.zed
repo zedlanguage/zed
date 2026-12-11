@@ -1,0 +1,202 @@
+//! Corpus App 1 (`PortCaps = []`): Iterative Radix-2 Cooley-Tukey Number-Theoretic Transform (FFT over
+//! `Z_998244353`, length `N = 8`) paired with IEEE-754 `f64` spectral energy norm, lowered cleanly through
+//! `lower.zed` (`ZIR_CALL`, `ZIR_LOOP`, `ZIR_IF`, `f64.sqrt`), alongside an independent pure-Zed reference
+//! oracle for 5-way bit-exact parity.
+
+import leb128.{get_byte, set_byte};
+
+import lower.{lower_zir_module};
+
+import lower_ir.{ZirFunc, ZirModule, zb_finish, zb_new, zb_push_code};
+
+import sections.{VAL_F64, VAL_I32, VAL_I64, validate_core_module};
+
+/// NTT prime modulus (`p = 998244353 = 119 * 2^23 + 1`, primitive root `g = 3`).
+NTT_MOD() -> int[1..] = 998244353;
+
+/// Pure-Zed modular exponentiation `base^exp mod 998244353` (`O(log exp)` iterative).
+local ref_mod_pow(base: int, exp: int) -> int {
+  p = NTT_MOD();
+  loop {
+    initial b = base mod p;
+    initial e = exp;
+    initial .acc = 1;
+    while e > 0;
+    if e mod 2 == 1 {
+      acc' = acc * b mod p;
+    };
+    b' = b * b mod p;
+    e' = e div 2;
+  }.acc
+}
+
+/// Pure-Zed exact integer floor square root (`floor(sqrt(n))`, iterative Newton-Raphson).
+local ref_isqrt(n: int) -> int = if n <= 0 { 0 } else {
+  loop {
+    initial .x = n;
+    initial done = false;
+    while !done;
+    nxt = (x + (n div x else #divByZero -> 0)) div 2;
+    if nxt >= x {
+      done' = true;
+    } else {
+      x' = nxt;
+    };
+  }.x
+};
+
+/// 3-bit reversal for radix-2 length `N = 8` Cooley-Tukey bit-reversal permutation.
+local ref_bit_rev3(k: int[0..=7]) -> int = match k {
+  0 -> 0,
+  1 -> 4,
+  2 -> 2,
+  3 -> 6,
+  4 -> 1,
+  5 -> 5,
+  6 -> 3,
+  7 -> 7,
+};
+
+/// Pure-Zed reference oracle for Corpus App 1: iterative radix-2 Cooley-Tukey NTT (`N = 8`) followed by
+/// Parseval spectral checksum + exact `f64` spectral energy norm.
+ref_ntt8_spectral(seed: int) -> int {
+  p = NTT_MOD();
+  a0 = loop k {
+    initial .buf = [0, 0, 0, 0, 0, 0, 0, 0];
+    while k < 8;
+    val = (seed * (k + 3) + k * k * 7 + 11) mod 97;
+    rev = if k < 8 then ref_bit_rev3(k) else 0;
+    buf' = set_byte(buf, rev, val);
+  }.buf;
+  a_ntt = loop {
+    initial len = 2;
+    initial .arr = a0;
+    while len <= 8;
+    half = len div 2;
+    wlen = ref_mod_pow(3, (p - 1) div len else #divByZero -> 0);
+    next_arr = loop {
+      initial i = 0;
+      initial .cur = arr;
+      while i < 8;
+      inner = loop j {
+        initial w = 1;
+        initial .c2 = cur;
+        while j < half;
+        u = get_byte(c2, i + j, 0);
+        v = get_byte(c2, i + j + half, 0) * w mod p;
+        s0 = (u + v) mod p;
+        s1 = (u - v + p) mod p;
+        c2' = set_byte(set_byte(c2, i + j, s0), i + j + half, s1);
+        w' = w * wlen mod p;
+      }.c2;
+      cur' = inner;
+      i' = i + len;
+    }.cur;
+    arr' = next_arr;
+    len' = len * 2;
+  }.arr;
+  res = loop k {
+    initial .chk = 0;
+    initial .sq_sum = 0;
+    while k < 8;
+    xk = get_byte(a_ntt, k, 0);
+    chk' = (chk + (k + 1) * xk) mod p;
+    rk = xk mod 257;
+    sq_sum' = sq_sum + rk * rk;
+  };
+  res.chk + ref_isqrt(res.sq_sum) * 1000000000
+}
+
+/// Builds Low-ZIR helper func `0`: `mod_pow(base: i64, exp: i64, p: i64) -> i64`.
+local build_zir_mod_pow() -> ZirFunc {
+  // Iterative square-and-multiply mod p using ZIR_LOOP, ZIR_IF, ZIR_I64_REM_S.
+  b = zb_push_code(
+    zb_new(),
+    "2 1 5 3 4 0 4 2 14 0 5 0 54 64 55 64 4 1 2 0 25 0 39 0 60 1 4 1 2 1 15 0 21 0 39 0 "
+      ++ "56 64 4 3 4 0 12 0 4 2 14 0 5 3 58 0 4 0 4 0 12 0 4 2 14 0 5 0 4 1 2 1 20 0 5 1 59 "
+      ++ "0 58 0 58 0 4 3",
+  );
+  zb_finish("", [VAL_I64(), VAL_I64(), VAL_I64()], VAL_I64(), [VAL_I64()], b)
+}
+
+/// Builds Low-ZIR helper func `1`: `bit_rev3(k: i32) -> i32`.
+local build_zir_bit_rev3() -> ZirFunc {
+  // ((k & 1) << 2) | (k & 2) | ((k >> 2) & 1)
+  b = zb_push_code(zb_new(), "4 0 1 1 31 0 1 2 33 0 4 0 1 2 31 0 32 0 4 0 1 2 34 0 1 1 31 0 32 0");
+  zb_finish("", [VAL_I32()], VAL_I32(), [], b)
+}
+
+/// Builds Low-ZIR exported func `2`: `ntt8_spectral(seed: i64) -> i64`.
+local build_zir_ntt8_entry() -> ZirFunc {
+  // Step 1 (bit-reversed sample init) + Step 2 (Cooley-Tukey stage headers for len = 2, 4, 8).
+  b0 = zb_push_code(
+    zb_new(),
+    "54 64 55 64 4 1 1 8 37 0 60 1 4 1 63 1 1 3 33 0 4 0 4 1 41 0 2 3 10 0 12 0 4 1 41 "
+      ++ "0 4 1 41 0 12 0 2 7 12 0 10 0 2 11 10 0 2 97 14 0 71 0 4 1 1 1 28 0 5 1 59 0 58 0 "
+      ++ "58 0 1 2 5 2 54 64 55 64 4 2 1 9 37 0 60 1 4 2 1 1 34 0 5 3 2 3 2 998244352 4 2 41 "
+      ++ "0 13 0 2 998244353 63 0 5 6 1 0 5 4 54 64 55 64 4 4 1 8 37 0 60 1 2 1 5 7 1 0 5 5 "
+      ++ "54 64 55 64 4 5 4 3 37 0 60 1",
+  );
+  // Step 2b (radix-2 butterfly body u +/- v*w mod p & nested loop updates).
+  b1 = zb_push_code(
+    b0,
+    "4 4 4 5 28 0 1 3 33 0 70 0 5 8 4 4 4 5 28 0 4 3 28 0 1 3 33 0 70 0 4 7 12 0 2 "
+      ++ "998244353 14 0 5 9 4 4 4 5 28 0 1 3 33 0 4 8 4 9 10 0 2 998244353 14 0 71 0 4 4 4 "
+      ++ "5 28 0 4 3 28 0 1 3 33 0 4 8 4 9 11 0 2 998244353 10 0 2 998244353 14 0 71 0 4 7 4 "
+      ++ "6 12 0 2 998244353 14 0 5 7 4 5 1 1 28 0 5 5 59 0 58 0 58 0 4 4 4 2 28 0 5 4 59 0 "
+      ++ "58 0 58 0 4 2 1 1 33 0 5 2 59 0 58 0 58 0",
+  );
+  // Step 3 (weighted Parseval checksum + IEEE-754 f64.sqrt spectral energy norm).
+  body = zb_push_code(
+    b1,
+    "1 0 5 1 54 64 55 64 4 1 1 8 37 0 60 1 4 1 1 3 33 0 70 0 6 8 4 1 1 1 28 0 41 0 12 0 "
+      ++ "4 10 10 0 2 998244353 14 0 5 10 4 8 2 257 14 0 51 0 6 12 4 12 45 0 4 11 43 0 5 11 "
+      ++ "4 1 1 1 28 0 5 1 59 0 58 0 58 0 4 10 4 11 47 0 52 0 2 1000000000 12 0 10 0",
+  );
+  zb_finish(
+    "ntt8_spectral",
+    [VAL_I64()],
+    VAL_I64(),
+    [
+      VAL_I32(),
+      VAL_I32(),
+      VAL_I32(),
+      VAL_I32(),
+      VAL_I32(),
+      VAL_I64(),
+      VAL_I64(),
+      VAL_I64(),
+      VAL_I64(),
+      VAL_I64(),
+      VAL_F64(),
+      VAL_F64(),
+    ],
+    body,
+  )
+}
+
+/// Lowers Corpus App 1 (Cooley-Tukey radix-2 NTT + `f64` spectral energy) into a complete Wasm32 module
+/// exporting `ntt8_spectral(seed: i64) -> i64`.
+emit_corpus_fft_module() -> [int] {
+  m = ZirModule(
+    funcs: [build_zir_mod_pow(), build_zir_bit_rev3(), build_zir_ntt8_entry()],
+    use_gc: false,
+    mem_pages: 1,
+    data_bytes: [],
+    br_tables: [],
+    is_cryptosafe: false,
+  );
+  lower_zir_module(m)
+    else (#cryptosafeViolation | #wasmGcRequired | #wasmInvalidBrTable | #wasmInvalidZirOp) -> []
+}
+
+/// Self-check for Corpus App 1 verifying both module binary validation and pure-Zed oracle sanity.
+corpus_fft_self_check() -> int {
+  m = emit_corpus_fft_module();
+  v = match validate_core_module(m) {
+    (#wasmBadHeader | #wasmBadSection | #wasmBadOrder | #wasmTruncated | #wasmFuncCodeMismatch) -> 0,
+    ok -> if ok.func_count == 3 then 1 else 0,
+  };
+  o = ref_ntt8_spectral(7);
+  m.len + v + o mod 1000
+}

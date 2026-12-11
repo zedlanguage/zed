@@ -1,0 +1,413 @@
+//! WasmGC 2.0 typed-heap support (`PortCaps = []`): `rec` type groups (`0x4E`), `struct` (`0x5F`), `array`
+//! (`0x5E`), subtyping (`sub`/`sub_final`), and `0xFB`-prefixed GC instructions (`struct.new`/`get`/`set`,
+//! `array.new_default`/`get`/`set`/`len`, `ref.test`/`cast`, `i31.new`/`i31.get_s`) for zero-GC-glue Zed
+//! structs, tuples, and arrays.
+
+import leb128.{append_bytes, get_byte, push_sleb_unchecked, push_uleb_unchecked};
+
+import sections.{
+  ModuleValidation,
+  VAL_I32,
+  VAL_I64,
+  emit_code_section,
+  emit_export_section,
+  emit_function_section,
+  emit_type_section,
+  encode_code_body,
+  encode_export_entry,
+  encode_func_type,
+  validate_core_module,
+  wasm_core_header,
+};
+
+/// WasmGC instruction prefix byte (`0xFB`).
+GC_PREFIX() -> int[0..=255] = 251;
+
+/// WasmGC `rec` recursive type-group constructor byte (`0x4E`).
+GC_REC() -> int[0..=255] = 78;
+
+/// WasmGC `sub_final` subtype constructor byte (`0x4F`).
+GC_SUB_FINAL() -> int[0..=255] = 79;
+
+/// WasmGC `sub` open subtype constructor byte (`0x50`).
+GC_SUB() -> int[0..=255] = 80;
+
+/// WasmGC `struct` composite type byte (`0x5F`).
+GC_STRUCT() -> int[0..=255] = 95;
+
+/// WasmGC `array` composite type byte (`0x5E`).
+GC_ARRAY() -> int[0..=255] = 94;
+
+/// WasmGC packed `i8` storage type byte (`0x78`).
+GC_I8_PACKED() -> int[0..=255] = 120;
+
+/// WasmGC packed `i16` storage type byte (`0x77`).
+GC_I16_PACKED() -> int[0..=255] = 119;
+
+/// WasmGC `anyref` abstract heap reference type (`0x6E`).
+GC_ANYREF() -> int[0..=255] = 110;
+
+/// WasmGC `eqref` abstract heap reference type (`0x6D`).
+GC_EQREF() -> int[0..=255] = 109;
+
+/// WasmGC `i31ref` unboxed 31-bit integer reference type (`0x6C`).
+GC_I31REF() -> int[0..=255] = 108;
+
+/// WasmGC `structref` abstract heap reference type (`0x6B`).
+GC_STRUCTREF() -> int[0..=255] = 107;
+
+/// WasmGC `arrayref` abstract heap reference type (`0x6A`).
+GC_ARRAYREF() -> int[0..=255] = 106;
+
+/// WasmGC nullable concrete reference constructor `(ref null $t)` (`0x63`).
+GC_REF_NULL() -> int[0..=255] = 99;
+
+/// WasmGC non-nullable concrete reference constructor `(ref $t)` (`0x64`).
+GC_REF() -> int[0..=255] = 100;
+
+/// Canonical WasmGC type index for Zed pair struct `$ZedPair = struct (mut i64, mut i64)`.
+GC_TY_ZED_PAIR() -> int[0..] = 0;
+
+/// Canonical WasmGC type index for Zed integer array `$ZedArrI64 = array (mut i64)`.
+GC_TY_ZED_ARR_I64() -> int[0..] = 1;
+
+/// Canonical WasmGC type index for Zed byte array `$ZedArrU8 = array (mut i8)`.
+GC_TY_ZED_ARR_U8() -> int[0..] = 2;
+
+/// Encodes a WasmGC `struct` composite type (`0x5F`) from parallel [field_types] and [field_muts].
+///
+/// ## Params
+/// - [field_types]: Storage type bytes for each field.
+/// - [field_muts]: Mutability flags (`0` immutable, `1` mutable) matching [field_types].
+///
+/// ## Returns
+/// Encoded `struct` type bytes, or `#wasmGcMismatch` on length/flag mismatch.
+emit_gc_struct_type(field_types: [int], field_muts: [int]) -> [int] | #wasmGcMismatch {
+  n = field_types.len;
+  if n != field_muts.len { #wasmGcMismatch } else {
+    st = loop i {
+      initial .out = push_uleb_unchecked([GC_STRUCT()], n);
+      initial .bad = false;
+      while i < n && !bad;
+      ft = get_byte(field_types, i, -1);
+      fm = get_byte(field_muts, i, -1);
+      if ft < 0 || ft > 255 || fm != 0 && fm != 1 {
+        bad' = true;
+      } else {
+        out' = out.push(ft).push(fm);
+      };
+    };
+    if st.bad { #wasmGcMismatch } else { st.out }
+  }
+}
+
+/// Encodes a WasmGC `array` composite type (`0x5E`) with element storage type [elem_type].
+///
+/// ## Params
+/// - [elem_type]: Element value or packed storage type byte.
+/// - [is_mut]: `true` for mutable array, `false` for immutable.
+///
+/// ## Returns
+/// Encoded `array` type bytes.
+emit_gc_array_type(elem_type: int[0..=255], is_mut: bool) -> [int] = [
+  GC_ARRAY(),
+  elem_type,
+  if is_mut then 1 else 0,
+];
+
+/// Encodes a WasmGC `sub` or `sub_final` subtype entry wrapping [comp_bytes].
+///
+/// ## Params
+/// - [is_final]: `true` to emit `0x4F` (`sub_final`), `false` for `0x50` (`sub`).
+/// - [super_types]: Declared supertype indices.
+/// - [comp_bytes]: Encoded composite type (`struct`, `array`, or `func`).
+///
+/// ## Returns
+/// Encoded subtype entry bytes.
+emit_gc_sub_type(is_final: bool, super_types: [int], comp_bytes: [int]) -> [int] {
+  tag = if is_final then GC_SUB_FINAL() else GC_SUB();
+  p0 = push_uleb_unchecked([tag], super_types.len);
+  p1 = loop i {
+    initial .out = p0;
+    while i < super_types.len;
+    out' = push_uleb_unchecked(out, get_byte(super_types, i, 0));
+  }.out;
+  append_bytes(p1, comp_bytes)
+}
+
+/// Wraps [member_count] concatenated type definitions in a WasmGC `rec` group (`0x4E`).
+///
+/// ## Params
+/// - [member_count]: Positive number of types in the recursive group.
+/// - [members_bytes]: Concatenated subtype definitions.
+///
+/// ## Returns
+/// Encoded `rec` group bytes, or `#wasmGcMismatch` when [member_count] is non-positive.
+emit_gc_rec_group(member_count: int, members_bytes: [int]) -> [int] | #wasmGcMismatch = if member_count <= 0 {
+  #wasmGcMismatch
+} else { append_bytes(push_uleb_unchecked([GC_REC()], member_count), members_bytes) };
+
+/// Emits the standard 3-member Zed WasmGC `rec` group (`$ZedPair`, `$ZedArrI64`, `$ZedArrU8`).
+///
+/// ## Returns
+/// Encoded `rec` group defining type indices `0`, `1`, and `2`.
+emit_zed_std_gc_rec_group() -> [int] {
+  pair_ty = emit_gc_struct_type([VAL_I64(), VAL_I64()], [1, 1]) else #wasmGcMismatch -> [];
+  arr_i64_ty = emit_gc_array_type(VAL_I64(), true);
+  arr_u8_ty = emit_gc_array_type(GC_I8_PACKED(), true);
+  members = append_bytes(append_bytes(pair_ty, arr_i64_ty), arr_u8_ty);
+  emit_gc_rec_group(3, members) else #wasmGcMismatch -> []
+}
+
+/// Emits `struct.new $t` (`0xFB 0x00`).
+///
+/// ## Params
+/// - [type_idx]: Non-negative struct type index.
+///
+/// ## Returns
+/// Encoded instruction bytes.
+emit_struct_new(type_idx: int[0..]) -> [int] = push_uleb_unchecked([GC_PREFIX(), 0], type_idx);
+
+/// Emits `struct.new_default $t` (`0xFB 0x01`).
+///
+/// ## Params
+/// - [type_idx]: Non-negative struct type index.
+///
+/// ## Returns
+/// Encoded instruction bytes.
+emit_struct_new_default(type_idx: int[0..]) -> [int] = push_uleb_unchecked([GC_PREFIX(), 1], type_idx);
+
+/// Emits `struct.get $t $f` (`0xFB 0x02`).
+///
+/// ## Params
+/// - [type_idx]: Non-negative struct type index.
+/// - [field_idx]: Non-negative field index.
+///
+/// ## Returns
+/// Encoded instruction bytes.
+emit_struct_get(type_idx: int[0..], field_idx: int[0..]) -> [int] = push_uleb_unchecked(
+  push_uleb_unchecked([GC_PREFIX(), 2], type_idx),
+  field_idx,
+);
+
+/// Emits `struct.set $t $f` (`0xFB 0x05`).
+///
+/// ## Params
+/// - [type_idx]: Non-negative struct type index.
+/// - [field_idx]: Non-negative mutable field index.
+///
+/// ## Returns
+/// Encoded instruction bytes.
+emit_struct_set(type_idx: int[0..], field_idx: int[0..]) -> [int] = push_uleb_unchecked(
+  push_uleb_unchecked([GC_PREFIX(), 5], type_idx),
+  field_idx,
+);
+
+/// Emits `array.new $t` (`0xFB 0x06`).
+///
+/// ## Params
+/// - [type_idx]: Non-negative array type index.
+///
+/// ## Returns
+/// Encoded instruction bytes.
+emit_array_new(type_idx: int[0..]) -> [int] = push_uleb_unchecked([GC_PREFIX(), 6], type_idx);
+
+/// Emits `array.new_default $t` (`0xFB 0x07`).
+///
+/// ## Params
+/// - [type_idx]: Non-negative array type index.
+///
+/// ## Returns
+/// Encoded instruction bytes.
+emit_array_new_default(type_idx: int[0..]) -> [int] = push_uleb_unchecked([GC_PREFIX(), 7], type_idx);
+
+/// Emits `array.new_fixed $t $n` (`0xFB 0x08`).
+///
+/// ## Params
+/// - [type_idx]: Non-negative array type index.
+/// - [elem_count]: Static element count.
+///
+/// ## Returns
+/// Encoded instruction bytes.
+emit_array_new_fixed(type_idx: int[0..], elem_count: int[0..]) -> [int] = push_uleb_unchecked(
+  push_uleb_unchecked([GC_PREFIX(), 8], type_idx),
+  elem_count,
+);
+
+/// Emits `array.get $t` (`0xFB 0x0B`).
+///
+/// ## Params
+/// - [type_idx]: Non-negative unpacked array type index.
+///
+/// ## Returns
+/// Encoded instruction bytes.
+emit_array_get(type_idx: int[0..]) -> [int] = push_uleb_unchecked([GC_PREFIX(), 11], type_idx);
+
+/// Emits `array.get_s $t` (`0xFB 0x0C`) for signed packed `i8`/`i16` arrays.
+///
+/// ## Params
+/// - [type_idx]: Non-negative packed array type index.
+///
+/// ## Returns
+/// Encoded instruction bytes.
+emit_array_get_s(type_idx: int[0..]) -> [int] = push_uleb_unchecked([GC_PREFIX(), 12], type_idx);
+
+/// Emits `array.get_u $t` (`0xFB 0x0D`) for unsigned packed `i8`/`i16` arrays.
+///
+/// ## Params
+/// - [type_idx]: Non-negative packed array type index.
+///
+/// ## Returns
+/// Encoded instruction bytes.
+emit_array_get_u(type_idx: int[0..]) -> [int] = push_uleb_unchecked([GC_PREFIX(), 13], type_idx);
+
+/// Emits `array.set $t` (`0xFB 0x0E`).
+///
+/// ## Params
+/// - [type_idx]: Non-negative mutable array type index.
+///
+/// ## Returns
+/// Encoded instruction bytes.
+emit_array_set(type_idx: int[0..]) -> [int] = push_uleb_unchecked([GC_PREFIX(), 14], type_idx);
+
+/// Emits `array.len` (`0xFB 0x0F`).
+///
+/// ## Returns
+/// Encoded instruction bytes.
+emit_array_len() -> [int] = [GC_PREFIX(), 15];
+
+/// Emits `ref.test (ref $t)` (`0xFB 0x14`).
+///
+/// ## Params
+/// - [type_idx]: Target heap type index.
+///
+/// ## Returns
+/// Encoded instruction bytes.
+emit_ref_test(type_idx: int[0..]) -> [int] = push_uleb_unchecked([GC_PREFIX(), 20], type_idx);
+
+/// Emits `ref.cast (ref $t)` (`0xFB 0x16`).
+///
+/// ## Params
+/// - [type_idx]: Target heap type index.
+///
+/// ## Returns
+/// Encoded instruction bytes.
+emit_ref_cast(type_idx: int[0..]) -> [int] = push_uleb_unchecked([GC_PREFIX(), 22], type_idx);
+
+/// Emits `ref.i31` / `i31.new` (`0xFB 0x1C`).
+///
+/// ## Returns
+/// Encoded instruction bytes.
+emit_i31_new() -> [int] = [GC_PREFIX(), 28];
+
+/// Emits `i31.get_s` (`0xFB 0x1D`).
+///
+/// ## Returns
+/// Encoded instruction bytes.
+emit_i31_get_s() -> [int] = [GC_PREFIX(), 29];
+
+/// Emits `i31.get_u` (`0xFB 0x1E`).
+///
+/// ## Returns
+/// Encoded instruction bytes.
+emit_i31_get_u() -> [int] = [GC_PREFIX(), 30];
+
+/// Builds a live-executable WasmGC module exporting `gc_run(n: i64) -> i64` that exercises `rec`,
+/// `struct.new/get/set`, `array.new_default/get/get_u/set/len`, `ref.test/cast`, and `i31.new`/`i31.get_s`,
+/// computing `4 * n + 26` with zero linear memory or GC glue.
+///
+/// ## Returns
+/// Complete WasmGC binary module bytes.
+emit_wasmgc_full_demo_module() -> [int] {
+  rec_grp = emit_zed_std_gc_rec_group();
+  fn_ty = encode_func_type([VAL_I64()], [VAL_I64()]);
+  sec_ty = emit_type_section(2, append_bytes(rec_grp, fn_ty));
+  sec_fn = emit_function_section([3]);
+  sec_ex = emit_export_section(1, encode_export_entry("gc_run", 0, 0));
+  // Param 0: n(i64). Locals: 1=(ref null 0), 2=(ref null 1), 3=(ref null 2), 4=anyref.
+  l_hdr = [4, 1, GC_REF_NULL(), 0, 1, GC_REF_NULL(), 1, 1, GC_REF_NULL(), 2, 1, GC_ANYREF()];
+  // local 1 = struct.new 0 (n, 10); struct.set 0 1 (struct.get 0 0 + 15)
+  b1 = append_bytes(append_bytes(l_hdr, [32, 0, 66, 10]), emit_struct_new(0));
+  b2 = append_bytes(append_bytes(b1, [34, 1, 32, 1]), emit_struct_get(0, 0));
+  b3 = append_bytes(append_bytes(b2, [66, 15, 124]), emit_struct_set(0, 1));
+  // local 2 = array.new_default 1 (4); set [0]=n, [1]=n*2, [2]=7, [3]=3
+  b4 = append_bytes(append_bytes(b3, [65, 4]), emit_array_new_default(1));
+  b5 = append_bytes(append_bytes(b4, [34, 2, 65, 0, 32, 0]), emit_array_set(1));
+  b6 = append_bytes(append_bytes(b5, [32, 2, 65, 1, 32, 0, 66, 2, 126]), emit_array_set(1));
+  b7 = append_bytes(append_bytes(b6, [32, 2, 65, 2, 66, 7]), emit_array_set(1));
+  b8 = append_bytes(append_bytes(b7, [32, 2, 65, 3, 66, 3]), emit_array_set(1));
+  // local 3 = array.new_default 2 (2); set [1]=5
+  b9 = append_bytes(append_bytes(b8, [65, 2]), emit_array_new_default(2));
+  b10 = append_bytes(append_bytes(b9, [34, 3, 65, 1, 65, 5]), emit_array_set(2));
+  // local 4 = local 1 (upcast to anyref); ref.test 0 -> i64(1)
+  b11 = append_bytes(append_bytes(b10, [32, 1, 34, 4]), emit_ref_test(0)).push(173);
+  // + struct.get 0 1 (ref.cast 0 local 4) -> n + 15
+  b12 = append_bytes(append_bytes(append_bytes(b11, [32, 4]), emit_ref_cast(0)), emit_struct_get(0, 1)).push(
+    124,
+  );
+  // + arr[0] + arr[1] + arr[2] + arr[3] + arr.len
+  b13 = append_bytes(append_bytes(b12, [32, 2, 65, 0]), emit_array_get(1)).push(124);
+  b14 = append_bytes(append_bytes(b13, [32, 2, 65, 1]), emit_array_get(1)).push(124);
+  b15 = append_bytes(append_bytes(b14, [32, 2, 65, 2]), emit_array_get(1)).push(124);
+  b16 = append_bytes(append_bytes(b15, [32, 2, 65, 3]), emit_array_get(1)).push(124);
+  b17 = append_bytes(b16.push(32).push(2), emit_array_len()).push(173).push(124);
+  // + array.get_u 2 (local 3, 1) -> 5
+  b18 = append_bytes(append_bytes(b17, [32, 3, 65, 1]), emit_array_get_u(2)).push(173).push(124);
+  // + i31.get_s(ref.i31(-9)) -> -9
+  b19 = append_bytes(push_sleb_unchecked(b18.push(65), -9), emit_i31_new());
+  body = append_bytes(b19, emit_i31_get_s()).push(172).push(124).push(11);
+  sec_cd = emit_code_section(1, encode_code_body(body));
+  m0 = append_bytes(append_bytes(wasm_core_header(), sec_ty), sec_fn);
+  append_bytes(append_bytes(m0, sec_ex), sec_cd)
+}
+
+/// Linear `O(n)` benchmark emitting a valid WasmGC module performing [n] `struct.new` + `struct.get`
+/// accumulations into an `i64` result.
+///
+/// ## Params
+/// - [n]: Number of WasmGC struct allocation/field-read operations to emit.
+///
+/// ## Returns
+/// Valid core WasmGC binary module exporting `bench() -> i64`.
+wasmgc_bench_emit_structs(n: int[0..]) -> [int] {
+  rec_grp = emit_zed_std_gc_rec_group();
+  fn_ty = encode_func_type([], [VAL_I64()]);
+  sec_ty = emit_type_section(2, append_bytes(rec_grp, fn_ty));
+  sec_fn = emit_function_section([3]);
+  sec_ex = emit_export_section(1, encode_export_entry("bench", 0, 0));
+  s_new = emit_struct_new(0);
+  s_get = emit_struct_get(0, 1);
+  body = loop i {
+    initial .out = [0, 66, 0];
+    while i < n;
+    b0 = push_sleb_unchecked(out.push(66), i mod 17);
+    b1 = push_sleb_unchecked(b0.push(66), i mod 13 + 1);
+    b2 = append_bytes(append_bytes(b1, s_new), s_get);
+    out' = b2.push(124);
+  }.out.push(11);
+  sec_cd = emit_code_section(1, encode_code_body(body));
+  m0 = append_bytes(append_bytes(wasm_core_header(), sec_ty), sec_fn);
+  append_bytes(append_bytes(m0, sec_ex), sec_cd)
+}
+
+/// Runs positive and fail-closed negative self-checks on WasmGC type/instruction encoding.
+///
+/// ## Returns
+/// Deterministic positive checksum when all checks pass.
+wasmgc_self_check() -> int {
+  demo = emit_wasmgc_full_demo_module();
+  v_ok = match validate_core_module(demo) {
+    ModuleValidation(section_count:, type_count:, func_count:, code_count:, export_count:) -> if section_count
+      == 4
+      && type_count == 2
+      && func_count == 1
+      && code_count == 1
+      && export_count == 1 then 1 else 0,
+    _ -> 0,
+  };
+  sub_b = emit_gc_sub_type(true, [0], emit_gc_array_type(VAL_I32(), false));
+  bad_s = match emit_gc_struct_type([VAL_I64()], [0, 1]) { #wasmGcMismatch -> 1, _ -> 0 };
+  bad_r = match emit_gc_rec_group(0, []) { #wasmGcMismatch -> 1, _ -> 0 };
+  bad_m = match emit_gc_struct_type([VAL_I64()], [2]) { #wasmGcMismatch -> 1, _ -> 0 };
+  demo.len + sub_b.len + v_ok + bad_s + bad_r + bad_m
+}
