@@ -15,7 +15,7 @@
 /// - [#adjMap]: Adjacency map from node to set or array of neighbors (`Map(T, Set(T) | [T])`).
 type ClassesMode = #pairSeq | #pairSet | #linkMap | #adjMap;
 
-/// Core primitive operations in the reference kernel (all 109 variants of `zed_kernel::Prim`).
+/// Core primitive operations in the reference kernel (all 120 variants of `zed_kernel::Prim`).
 ///
 /// Mirrors `crates/zed-kernel/src/term_prim.rs::Prim`.
 type Prim = #add
@@ -52,6 +52,12 @@ type Prim = #add
   | #strBytes
   | #strFromBytes
   | #codecApply
+  | #dbspApply
+  | #rtCompile
+  | #grammarParse
+  | #grammarSerialize
+  | #grammarParseRecover
+  | #storeOp
   | #castToInt
   | #castToF64
   | #castToF32
@@ -126,7 +132,12 @@ type Prim = #add
   | #joinNWay
   | #intervalSetMake
   | #intervalSetCount
-  | #testIntervalSet;
+  | #testIntervalSet
+  | #keypathShow
+  | #keypathOrigin
+  | #keypathOriginShow
+  | #keypathShard
+  | #keypathEntries;
 
 /// Returns the exact Rust `Debug` name for [mode].
 ///
@@ -184,6 +195,12 @@ prim_debug_name_scalar(prim: Prim) -> Utf8String = match prim {
   #strBytes -> "StrBytes",
   #strFromBytes -> "StrFromBytes",
   #codecApply -> "CodecApply",
+  #dbspApply -> "DbspApply",
+  #rtCompile -> "RtCompile",
+  #grammarParse -> "GrammarParse",
+  #grammarSerialize -> "GrammarSerialize",
+  #grammarParseRecover -> "GrammarParseRecover",
+  #storeOp -> "StoreOp",
   #castToInt -> "CastToInt",
   #castToF64 -> "CastToF64",
   #castToF32 -> "CastToF32",
@@ -270,6 +287,11 @@ prim_debug_name_coll(prim: Prim) -> Utf8String = match prim {
   #intervalSetMake -> "IntervalSetMake",
   #intervalSetCount -> "IntervalSetCount",
   #testIntervalSet -> "TestIntervalSet",
+  #keypathShow -> "KeypathShow",
+  #keypathOrigin -> "KeypathOrigin",
+  #keypathOriginShow -> "KeypathOriginShow",
+  #keypathShard -> "KeypathShard",
+  #keypathEntries -> "KeypathEntries",
   _ -> "",
 };
 
@@ -335,6 +357,12 @@ prim_is_coll_prim(prim: Prim) -> bool = match prim {
   #strByteLen -> true,
   #strBytes -> true,
   #codecApply -> true,
+  #dbspApply -> true,
+  #rtCompile -> true,
+  #grammarParse -> true,
+  #grammarSerialize -> true,
+  #grammarParseRecover -> true,
+  #storeOp -> true,
   #strFromBytes -> true,
   #castToInt -> true,
   #castToF64 -> true,
@@ -346,6 +374,11 @@ prim_is_coll_prim(prim: Prim) -> bool = match prim {
   #strLower -> true,
   #strUpper -> true,
   #strTrim -> true,
+  #keypathShow -> true,
+  #keypathOrigin -> true,
+  #keypathOriginShow -> true,
+  #keypathShard -> true,
+  #keypathEntries -> true,
   _ -> false,
 };
 

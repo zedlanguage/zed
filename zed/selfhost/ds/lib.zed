@@ -106,6 +106,7 @@ import ds.error.{
 import ds.graph.{
   DiGraph,
   DiGraphBuilder,
+  checked_digraph_add_node,
   checked_digraph_capacity,
   checked_digraph_node_id,
   digraph_builder_add_edge,
@@ -115,6 +116,7 @@ import ds.graph.{
   digraph_builder_try_add_edge,
   digraph_builder_with_edge_capacity,
   digraph_builder_with_nodes,
+  digraph_default,
   digraph_edge_count,
   digraph_eq,
   digraph_from_edges,
@@ -124,6 +126,7 @@ import ds.graph.{
   digraph_reverse,
   digraph_successors,
   digraph_try_from_edges,
+  max_digraph_nodes,
 };
 
 import ds.id.{

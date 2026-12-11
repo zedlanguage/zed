@@ -5,6 +5,8 @@
 //! `crates/zed-kernel/src/{eval,eval_frames,eval_fuel, eval_trampoline,eval_fold_trampoline,fix,fix_tx}.rs`
 //! cleanly below `kernel.eval_state`.
 
+import hash.digest.{Digest};
+
 import intern.interner.{SymId};
 
 import kernel.error.{KernelError, OptVal};
@@ -90,6 +92,30 @@ func_fuel_state_new(table: FuncFuelTable) -> FuncFuelState = FuncFuelState(
 
 /// Monomorphic optional [FuncFuelState].
 struct OptFuncFuel { active: bool, state: FuncFuelState }
+
+/// Per-function `@memoized` registration table mapping closure body `TermId.raw` to dense `fn_id`
+/// (`eval_memo.rs::FuncMemoTable`).
+struct FuncMemoTable { fn_bodies: Map(int, int) }
+
+/// Creates an empty [FuncMemoTable].
+func_memo_table_new() -> FuncMemoTable = FuncMemoTable(fn_bodies: Map());
+
+/// Returns `true` when [table] registers zero `@memoized` functions.
+func_memo_table_is_empty(table: FuncMemoTable) -> bool = table.fn_bodies.keys.len == 0;
+
+/// Active per-session `@memoized` cache (`eval_memo.rs::FuncMemoState`).
+struct FuncMemoState { table: FuncMemoTable, cache: Map(Utf8String, ValId), hits: int, misses: int }
+
+/// Creates a fresh [FuncMemoState] for [table].
+func_memo_state_new(table: FuncMemoTable) -> FuncMemoState = FuncMemoState(
+  table:,
+  cache: Map(),
+  hits: 0,
+  misses: 0,
+);
+
+/// Monomorphic optional [FuncMemoState].
+struct OptFuncMemo { active: bool, state: FuncMemoState }
 
 /// Fuel scope / call boundary marker on the evaluation stack (`eval_frames.rs::FuelBoundary`).
 type FuelBoundary = #exitScope(scc_id: int, has_prev: bool, prev_scc: int)
@@ -210,6 +236,7 @@ type FrameResult = #next(target: StepTarget) | #suspend(outcome: EvalOutcome);
 type Frame = #restoreBind(name: SymId, prev: OptVal)
   | #restoreEnv(saved: Map(int, ValId))
   | #fuelBoundary(boundary: FuelBoundary)
+  | #memoStore(fn_id: int, key_digest: Digest)
   | #exitLoopScope(step_body: TermId)
   | #popPureCtx(tag: int)
   | #letValue(name: SymId, body: TermId)
@@ -257,4 +284,5 @@ type Frame = #restoreBind(name: SymId, prev: OptVal)
   | #portRead(port: SymId)
   | #portLookupKey(port: SymId)
   | #portPushKey(port: SymId, value_term: TermId)
-  | #portPushVal(port: SymId, key: OptVal);
+  | #portPushVal(port: SymId, key: OptVal)
+  | #portSyncArgs(port: SymId, op: int);

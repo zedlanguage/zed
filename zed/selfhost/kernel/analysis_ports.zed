@@ -149,6 +149,7 @@ step_eager_push_term(
         };
         EagerStepOut(found: false, work: w2, defs_map:, caps_list:)
       },
+      #sync(_, _, _) -> EagerStepOut(found: true, work: rest, defs_map:, caps_list:),
       _ -> EagerStepOut(
         found: false,
         work: push_eager_control_children(term, item.call_pos, item.cap_idx, rest),

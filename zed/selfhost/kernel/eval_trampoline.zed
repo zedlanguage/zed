@@ -23,6 +23,8 @@ import kernel.eval_hooks.{
   call_step_apply_generator_frame,
 };
 
+import kernel.eval_memo.{session_store_memo_result};
+
 import kernel.eval_par_fork.{apply_dag_schedule_frame, apply_par_fork_frame};
 
 import kernel.eval_state.{EvalSession, session_alloc_val, session_pop_pure_ctx};
@@ -204,6 +206,11 @@ step_apply_trampoline_frame(
   frames: [Frame],
 ) -> FrameStepRes = match frame {
   #popPureCtx(_) -> #ok(session_pop_pure_ctx(s), #next(#apply(val)), frames),
+  #memoStore(fn_id, key_digest) -> #ok(
+    session_store_memo_result(s, fn_id, key_digest, val),
+    #next(#apply(val)),
+    frames,
+  ),
   #refineWait(orig) -> step_refine_wait(s, orig, val, frames),
   #cursorPred(st) -> break_to_frame_result(step_cursor_pred(s, h, st, val, frames)),
   #groupStep(st) -> break_to_frame_result(step_group_entry(s, h, st, val, frames)),

@@ -56,6 +56,8 @@ import span.types.{
 import span.utf8.{
   NormalizedText,
   ceil_char_boundary,
+  clamp_source_len,
+  clamp_source_len_bytes,
   floor_char_boundary,
   is_char_boundary,
   is_utf8_cont_byte,
@@ -170,6 +172,8 @@ span_facade_smoke() -> int {
         && is_valid_source_len(max_source_len())
         && line_index_text_len(idx) == 3
         && floor_char_boundary("a😀b", 2) == 1
+        && clamp_source_len("a\r\nb", 2) == 1
+        && clamp_source_len_bytes("a\r\nb".bytes(), 2) == 1
         && ceil_char_boundary("a😀b", 2) == 5
         && is_char_boundary("a😀b", 1)
         && is_utf8_cont_byte(0x80)

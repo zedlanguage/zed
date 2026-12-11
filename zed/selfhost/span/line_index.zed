@@ -11,6 +11,7 @@ import span.types.{BytePos, LineCol, SpanError};
 
 import span.utf8.{
   clamp_byte_pos,
+  clamp_source_len_bytes,
   floor_char_boundary,
   is_char_boundary,
   is_utf8_cont_byte,
@@ -119,7 +120,7 @@ line_index_try_new(source: Utf8String) -> LineIndex | SpanError {
 /// ## Returns
 /// Constructed [LineIndex] with $O(1)$ lookup tables.
 line_index_from_bytes(bs: Bytes) -> LineIndex {
-  clamped_len = min_int(bs.len, max_source_len());
+  clamped_len = clamp_source_len_bytes(bs, max_source_len());
   num_blocks = shr(clamped_len, block_shift()) + 1;
   // Single linear pass: record block directory entries, line starts, and UTF-8 cont bytes.
   scan = loop idx {
@@ -468,8 +469,8 @@ LineIndex.line_byte_range(source: Utf8String, line: int) -> (int, int) | #none {
     idx = line - 1;
     start = li.line_starts[idx] else #outOfBounds -> 0;
     raw_end = if idx + 1 < li.line_starts.len {
-      li.line_starts[idx + 1] else #outOfBounds -> source.byte_len
-    } else { source.byte_len };
+      li.line_starts[idx + 1] else #outOfBounds -> min_int(li.text_len, source.byte_len)
+    } else { min_int(li.text_len, source.byte_len) };
     // Match Rust `source.get(start..raw_end)?`: require valid bounds AND UTF-8 char boundaries.
     in_bounds = start >= 0 && raw_end >= start && raw_end <= source.byte_len;
     valid_utf8 = in_bounds && is_char_boundary(source, start) && is_char_boundary(source, raw_end);

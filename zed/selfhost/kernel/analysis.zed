@@ -71,6 +71,7 @@ collect_generator_children(term: Term) -> [TermId] = match term {
     #read(_) -> [],
     #lookup(_, key) -> [key],
     #push(_, opt_k, val) -> match opt_k { #none -> [val], k -> [k, val] },
+    #sync(_, _, args) -> [args],
   },
   _ -> [],
 };

@@ -4,7 +4,7 @@
 //! [SymId] iteration via [SymMapIter], lazy `get_or_insert_with`, and semantic equality that short-circuits
 //! long empty tails in `$O(\min(\text{cap}_a, \text{cap}_b))$`.
 
-import ds.id.{set_bool, set_int, set_str};
+import ds.id.{set_bool, set_int, set_str, u32_max};
 
 import intern.interner.{SymId};
 
@@ -109,7 +109,8 @@ local sym_map_ensure(m: SymMap, need_len: int) -> SymMap = if m.present.len >= n
 
 /// Inserts `(id, value)` into [m] and returns `(next_map, prev | #none)` in `$O(1)$` amortized.
 ///
-/// Mirrors `SymMap::insert`.
+/// Mirrors `SymMap::insert`. Ignores negative indices and the reserved `SymId(u32::MAX)` overflow sentinel
+/// without allocating.
 ///
 /// ## Params
 /// - [m]: Owned symbol map.
@@ -118,14 +119,15 @@ local sym_map_ensure(m: SymMap, need_len: int) -> SymMap = if m.present.len >= n
 ///
 /// ## Returns
 /// Pair `(next_map, previous_value)` where `previous_value` is displaced or [#none].
-sym_map_insert(m: SymMap, id: SymId, value: int) -> (SymMap, int | #none) = if id.raw < 0 {
-  // Negative ids are not valid handles; the map is unchanged.
+sym_map_insert(m: SymMap, id: SymId, value: int) -> (SymMap, int | #none) = if id.raw < 0
+  || id.raw >= u32_max() {
+  // Negative ids and the reserved `u32::MAX` overflow sentinel leave the map unchanged without allocating.
   (m, #none)
 } else {
   // Grow to cover the id, then read any previous value before overwriting it.
   g = sym_map_ensure(m, id.raw + 1);
-  was = g.present[id.raw] else _ -> false;
-  prev: int | #none = if was { g.values[id.raw] else _ -> #none } else { #none };
+  was = g.present[id.raw] else #outOfBounds -> false;
+  prev: int | #none = if was { g.values[id.raw] else #outOfBounds -> #none } else { #none };
   p2 = set_bool(g.present, id.raw, true);
   v2 = set_int(g.values, id.raw, value);
   // Only a newly occupied slot raises the cached count.
@@ -409,7 +411,8 @@ sym_str_map_new() -> SymStrMap = SymStrMap(present: [], values: [], len: 0);
 /// ## Returns
 /// Pair `(next_map, previous_string | #none)`.
 sym_str_map_insert(m: SymStrMap, id: SymId, value: Utf8String) -> (SymStrMap, Utf8String | #none) = if id.raw
-  < 0 { (m, #none) } else {
+  < 0
+  || id.raw >= u32_max() { (m, #none) } else {
   // Same layout as `SymMap`: grow both arrays together to cover the id.
   need = id.raw + 1;
   grown = if m.present.len >= need { m } else {

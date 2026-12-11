@@ -244,7 +244,7 @@ local div_rem_shifted(num: Int, den: Int, shift: int) -> { q: int, rem: Int, den
 ///
 /// ## Returns
 /// Unsigned magnitude bits ready to be OR-ed with the sign bit.
-local pack_ieee_from_ratio(num: Int, den: Int, prec: int[1..], e_min: int, e_max: int, bias: int) -> int {
+pack_ieee_from_ratio(num: Int, den: Int, prec: int[1..], e_min: int, e_max: int, bias: int) -> int {
   pm1 = max(prec - 1, 0);
   inf_bits = shl(max(e_max + bias + 1, 0), pm1);
   diff = int_bit_len(num) - int_bit_len(den);

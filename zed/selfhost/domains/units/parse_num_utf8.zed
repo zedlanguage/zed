@@ -4,6 +4,8 @@
 //! Split out of `parse_num.zed` so every module stays well below the 500 LOC ceiling and avoids any circular
 //! dependency between `parse.zed` and `parse_num.zed`.
 
+import domains.units.parse_num_alpha.{is_non_letter_alphabetic};
+
 import domains.units.types.{UnitError};
 
 /// Decoded Unicode scalar code point and its UTF-8 byte width (`0` at EOF).
@@ -341,20 +343,15 @@ local is_letterlike_alpha(cp: int) -> bool = cp == 8450
   || cp >= 8517 && cp <= 8521
   || cp == 8526;
 
-/// Checks excluded non-letter `Alphabetic` symbols (`§4.2` / `parse_num.rs:35-43`: Runic calendar symbols,
-/// Roman numerals, circled Latin letters, Suzhou numerals).
+/// Checks excluded non-letter `Alphabetic` symbols (`§4.2` / `parse_num.rs::NON_LETTER_ALPHABETIC`: all `Nl`
+/// letter numbers and `Other_Alphabetic` marks/symbols).
 ///
 /// ## Params
 /// - [cp]: Unicode scalar code point.
 ///
 /// ## Returns
 /// `true` iff [cp] must be excluded from `UnitName` `alpha`.
-local is_excluded_non_letter(cp: int) -> bool = cp >= 5870 && cp <= 5872
-  || cp >= 8544 && cp <= 8584
-  || cp >= 9398 && cp <= 9449
-  || cp == 12295
-  || cp >= 12321 && cp <= 12329
-  || cp >= 12344 && cp <= 12346;
+local is_excluded_non_letter(cp: int) -> bool = is_non_letter_alphabetic(cp);
 
 /// Returns `true` iff [cp] is a Unicode letter (`alpha` = General Category `L`, excluding non-letter
 /// `Alphabetic` symbols like Roman numerals and circled letters).

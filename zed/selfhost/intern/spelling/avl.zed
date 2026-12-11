@@ -20,10 +20,12 @@ avl_none() -> int = u32_max();
 ///
 /// ## Fields
 /// - [sym]: Interned symbol stored at this tree node (`SymId(u32::MAX)` when freed).
+/// - [sub_min]: Minimum [SymId] in this subtree (exact `O(1)` range maintenance across removals).
+/// - [sub_max]: Maximum [SymId] in this subtree (exact `O(1)` range maintenance across removals).
 /// - [left]: Index of left child or next free slot (`avl_none()` if null).
 /// - [right]: Index of right child (`avl_none()` if null).
 /// - [height]: Subtree height (`1` for leaf, `0` when freed).
-struct AvlNode { sym: SymId, left: int, right: int, height: int }
+struct AvlNode { sym: SymId, sub_min: SymId, sub_max: SymId, left: int, right: int, height: int }
 
 /// Flat-arena storage and intrusive free list shared by all AVL buckets.
 ///
@@ -45,6 +47,8 @@ avl_arena_new() -> AvlArena = AvlArena(nodes: [], free_head: avl_none(), free_co
 /// Sentinel [AvlNode].
 local dummy_node() -> AvlNode = AvlNode(
   sym: SymId(raw: avl_none()),
+  sub_min: SymId(raw: avl_none()),
+  sub_max: SymId(raw: avl_none()),
   left: avl_none(),
   right: avl_none(),
   height: 0,
@@ -93,11 +97,11 @@ avl_cmp_sym(it: StringInterner, a: SymId, b: SymId) -> int {
 /// Pair `(next_arena, node_idx | #none)` (`#none` only if `u32::MAX` nodes exhausted).
 avl_alloc_node(arena: AvlArena, sym: SymId) -> (AvlArena, int | #none) {
   none = avl_none();
-  leaf = AvlNode(sym:, left: none, right: none, height: 1);
+  leaf = AvlNode(sym:, sub_min: sym, sub_max: sym, left: none, right: none, height: 1);
   // Reuse the most recently freed slot; a freed node keeps the next free index in `left`.
   if arena.free_head != none {
     idx = arena.free_head;
-    next_free = (arena.nodes[idx] else _ -> dummy_node()).left;
+    next_free = (arena.nodes[idx] else #outOfBounds -> dummy_node()).left;
     ns = set_node_at(arena.nodes, idx, leaf);
     (arena with { nodes = ns, free_head = next_free, free_count = arena.free_count - 1 }, idx)
   } else if arena.nodes.len >= none { (arena, #none) } else {
@@ -121,7 +125,14 @@ avl_alloc_node(arena: AvlArena, sym: SymId) -> (AvlArena, int | #none) {
 avl_free_node(arena: AvlArena, idx: int) -> AvlArena {
   none = avl_none();
   // Push the slot onto the free list; the empty symbol marks it as unused.
-  freed = AvlNode(sym: SymId(raw: none), left: arena.free_head, right: none, height: 0);
+  freed = AvlNode(
+    sym: SymId(raw: none),
+    sub_min: SymId(raw: none),
+    sub_max: SymId(raw: none),
+    left: arena.free_head,
+    right: none,
+    height: 0,
+  );
   arena with {
     nodes = set_node_at(arena.nodes, idx, freed),
     free_head = idx,
@@ -138,9 +149,11 @@ avl_free_node(arena: AvlArena, idx: int) -> AvlArena {
 /// ## Returns
 /// Height in `[0, 48]`.
 local node_height(nodes: [AvlNode], idx: int) -> int = if idx == avl_none() then 0 else (nodes[idx]
-  else _ -> dummy_node()).height;
+  else #outOfBounds -> dummy_node()).height;
 
-/// Recomputes and stores `nodes[idx].height = 1 + max(h(left), h(right))`.
+/// Recomputes and stores `nodes[idx].height`, `sub_min`, and `sub_max` from its children in `$O(1)$`.
+///
+/// Mirrors `OrderedBuckets::update_meta`.
 ///
 /// ## Params
 /// - [nodes]: Owned node array.
@@ -148,13 +161,23 @@ local node_height(nodes: [AvlNode], idx: int) -> int = if idx == avl_none() then
 ///
 /// ## Returns
 /// Updated node array.
-local update_height(nodes: [AvlNode], idx: int) -> [AvlNode] {
-  nd = nodes[idx] else _ -> dummy_node();
-  hl = node_height(nodes, nd.left);
-  hr = node_height(nodes, nd.right);
-  // A node's height is one more than its taller child; empty subtrees have height 0.
+local update_meta(nodes: [AvlNode], idx: int) -> [AvlNode] {
+  none = avl_none();
+  nd = nodes[idx] else #outOfBounds -> dummy_node();
+  (hl, min1, max1) = if nd.left == none { (0, nd.sym, nd.sym) } else {
+    l = nodes[nd.left] else #outOfBounds -> dummy_node();
+    mn = if l.sub_min.raw < nd.sym.raw then l.sub_min else nd.sym;
+    mx = if l.sub_max.raw > nd.sym.raw then l.sub_max else nd.sym;
+    (l.height, mn, mx)
+  };
+  (hr, min2, max2) = if nd.right == none { (0, min1, max1) } else {
+    r = nodes[nd.right] else #outOfBounds -> dummy_node();
+    mn = if r.sub_min.raw < min1.raw then r.sub_min else min1;
+    mx = if r.sub_max.raw > max1.raw then r.sub_max else max1;
+    (r.height, mn, mx)
+  };
   h = (if hl > hr then hl else hr) + 1;
-  set_node_at(nodes, idx, nd with { height = h })
+  set_node_at(nodes, idx, nd with { height = h, sub_min = min2, sub_max = max2 })
 }
 
 /// Performs a single left AVL rotation around root [x].
@@ -168,16 +191,16 @@ local update_height(nodes: [AvlNode], idx: int) -> [AvlNode] {
 /// ## Returns
 /// Pair `(updated_nodes, new_root_y)`.
 local rotate_left(nodes: [AvlNode], x: int) -> ([AvlNode], int) {
-  nx = nodes[x] else _ -> dummy_node();
+  nx = nodes[x] else #outOfBounds -> dummy_node();
   // `x`'s right child `y` becomes the subtree root and adopts `x` as its left child.
   y = nx.right;
-  ny = nodes[y] else _ -> dummy_node();
+  ny = nodes[y] else #outOfBounds -> dummy_node();
   // `y`'s left subtree `t2` sorts between `x` and `y`, so it moves to `x`'s right side.
   t2 = ny.left;
   n1 = set_node_at(nodes, y, ny with { left = x });
   n2 = set_node_at(n1, x, nx with { right = t2 });
-  n3 = update_height(n2, x);
-  (update_height(n3, y), y)
+  n3 = update_meta(n2, x);
+  (update_meta(n3, y), y)
 }
 
 /// Performs a single right AVL rotation around root [y].
@@ -191,16 +214,16 @@ local rotate_left(nodes: [AvlNode], x: int) -> ([AvlNode], int) {
 /// ## Returns
 /// Pair `(updated_nodes, new_root_x)`.
 local rotate_right(nodes: [AvlNode], y: int) -> ([AvlNode], int) {
-  ny = nodes[y] else _ -> dummy_node();
+  ny = nodes[y] else #outOfBounds -> dummy_node();
   // Mirror of `rotate_left`: `y`'s left child `x` becomes the subtree root.
   x = ny.left;
-  nx = nodes[x] else _ -> dummy_node();
+  nx = nodes[x] else #outOfBounds -> dummy_node();
   // `x`'s right subtree `t2` sorts between `x` and `y`, so it moves to `y`'s left side.
   t2 = nx.right;
   n1 = set_node_at(nodes, x, nx with { right = y });
   n2 = set_node_at(n1, y, ny with { left = t2 });
-  n3 = update_height(n2, y);
-  (update_height(n3, x), x)
+  n3 = update_meta(n2, y);
+  (update_meta(n3, x), x)
 }
 
 /// Restores the AVL balance invariant (`|h(left) - h(right)| <= 1`) at [idx].
@@ -214,7 +237,7 @@ local rotate_right(nodes: [AvlNode], y: int) -> ([AvlNode], int) {
 /// ## Returns
 /// Pair `(updated_nodes, new_subtree_root)`.
 local rebalance_node(nodes0: [AvlNode], idx: int) -> ([AvlNode], int) {
-  nodes = update_height(nodes0, idx);
+  nodes = update_meta(nodes0, idx);
   nd = nodes[idx] else _ -> dummy_node();
   // Balance factor: left height minus right height; AVL keeps it within -1..=1.
   bf = node_height(nodes, nd.left) - node_height(nodes, nd.right);

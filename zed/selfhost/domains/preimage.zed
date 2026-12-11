@@ -35,6 +35,8 @@ import domains.preimage_int.{
   store_int_opt,
 };
 
+import domains.preimage_rel.{solve_relational_guards, validate_linear_guard};
+
 import domains.product.{idom_meet, idom_reduce};
 
 import domains.product_scalar.{ScalarDomain, sdom_is_bottom, sdom_meet};
@@ -287,6 +289,30 @@ local apply_guard_step(env: [ScalarDomain], guard: Guard) -> GuardStepOut = matc
   #addCmpConst(x, y, op, rhs) -> narrow_add_sub(env, x, y, op, rhs, true),
   #subCmpConst(x, y, op, rhs) -> narrow_add_sub(env, x, y, op, rhs, false),
   #varCmpVar(x, op, y) -> narrow_var_cmp_var(env, x, op, y),
+  #linear(lc) -> match validate_linear_guard(env, lc) {
+    #linValid -> #stepSat(env:),
+    #linInvalid(e) -> #stepErr(err: e),
+  },
+};
+
+/// Returns `true` when [guard] should be re-checked after joint relational bounds tighten (congruence / `Eq`
+/// / `Ne` guards).
+///
+/// Mirrors `preimage.rs::needs_post_rel_recheck`.
+///
+/// ## Params
+/// - [guard]: Candidate guard.
+///
+/// ## Returns
+/// `true` iff scalar re-checking can derive additional tightening after relational solving.
+local needs_post_rel_recheck(guard: Guard) -> bool = match guard {
+  #modEq(_, _, _) -> true,
+  #varCmpConst(_, op, _) -> cmp_eq(op, #ne) || cmp_eq(op, #eq),
+  #scaleCmpConst(_, _, op, _) -> cmp_eq(op, #ne) || cmp_eq(op, #eq),
+  #addCmpConst(_, _, op, _) -> cmp_eq(op, #ne) || cmp_eq(op, #eq),
+  #subCmpConst(_, _, op, _) -> cmp_eq(op, #ne) || cmp_eq(op, #eq),
+  #varCmpVar(_, op, _) -> cmp_eq(op, #ne) || cmp_eq(op, #eq),
+  #linear(_) -> false,
 };
 
 /// Tightens `env` by taking the sound backward preimage of [guard].
@@ -297,31 +323,19 @@ local apply_guard_step(env: [ScalarDomain], guard: Guard) -> GuardStepOut = matc
 ///
 /// ## Returns
 /// [PreimageOut] carrying `#preEmpty`, `#preNarrowed`, or `#preRefused`.
-// Short-circuit immediately when any variable slot is already #bottom.
+narrow_guard(env: [ScalarDomain], guard: Guard) -> PreimageOut = narrow_guards(env, [guard]);
 
-narrow_guard(env: [ScalarDomain], guard: Guard) -> PreimageOut = if env_has_bottom(env) {
-  #preOk(outcome: #preEmpty)
-} else {
-  match apply_guard_step(env, guard) {
-    #stepErr(e) -> #preRefused(err: e),
-    #stepEmpty -> #preOk(outcome: #preEmpty),
-    #stepSat(next) -> #preOk(outcome: #preNarrowed(env: next)),
-  }
-};
-
-/// Sequentially narrows `env` by every guard in [guards] until empty, refused, or complete.
+/// Runs one sequential pass of [apply_guard_step] over [guards] (optionally filtering to
+/// [needs_post_rel_recheck] guards).
 ///
 /// ## Params
-/// - `env`: Incoming per-variable `ScalarDomain` environment.
-/// - [guards]: Sequence of guard expressions.
+/// - [env]: Incoming environment.
+/// - [guards]: Guard slice.
+/// - [only_recheck]: `true` during the post-relational pass.
 ///
 /// ## Returns
-/// [PreimageOut] carrying `#preEmpty`, `#preNarrowed`, or `#preRefused`.
-// Apply guards sequentially, stopping at the first empty or refused step.
-
-narrow_guards(env: [ScalarDomain], guards: [Guard]) -> PreimageOut = if env_has_bottom(env) {
-  #preOk(outcome: #preEmpty)
-} else {
+/// [GuardStepOut].
+local apply_guards_pass(env: [ScalarDomain], guards: [Guard], only_recheck: bool) -> GuardStepOut {
   def_g: Guard = #varCmpConst(var: VarId(id: 0), op: #eq, rhs: 0);
   fin = loop i {
     initial .cur = env;
@@ -330,20 +344,53 @@ narrow_guards(env: [ScalarDomain], guards: [Guard]) -> PreimageOut = if env_has_
     initial .err_val = refusal_invalid_constraint("");
     while !empty && !has_err && i < guards.len;
     g = guards[i] else #outOfBounds -> def_g;
-    match apply_guard_step(cur, g) {
-      #stepSat(next) -> {
-        cur' = next;
-      },
-      #stepEmpty -> {
-        empty' = true;
-      },
-      #stepErr(e) -> {
-        has_err' = true;
-        err_val' = e;
-      },
+    if !only_recheck || needs_post_rel_recheck(g) {
+      match apply_guard_step(cur, g) {
+        #stepSat(next) -> {
+          cur' = next;
+        },
+        #stepEmpty -> {
+          empty' = true;
+        },
+        #stepErr(e) -> {
+          has_err' = true;
+          err_val' = e;
+        },
+      };
     };
   };
-  if fin.has_err { #preRefused(err: fin.err_val) } else if fin.empty { #preOk(outcome: #preEmpty) } else {
-    #preOk(outcome: #preNarrowed(env: fin.cur))
+  if fin.has_err { #stepErr(err: fin.err_val) } else if fin.empty { #stepEmpty } else {
+    #stepSat(env: fin.cur)
+  }
+}
+
+/// Narrows `env` over a conjunction of [guards] using scalar reduced-product preimages coupled with joint
+/// `UtvpiSolver` and `AcyclicLinearSolver` relational propagation in $\le O((k + m) \log k)$.
+///
+/// Mirrors `preimage.rs::narrow_guards`.
+///
+/// ## Params
+/// - `env`: Incoming per-variable `ScalarDomain` environment.
+/// - [guards]: Sequence of guard expressions.
+///
+/// ## Returns
+/// [PreimageOut] carrying `#preEmpty`, `#preNarrowed`, or `#preRefused`.
+narrow_guards(env: [ScalarDomain], guards: [Guard]) -> PreimageOut = if env_has_bottom(env) {
+  #preOk(outcome: #preEmpty)
+} else {
+  match apply_guards_pass(env, guards, false) {
+    #stepErr(e) -> #preRefused(err: e),
+    #stepEmpty -> #preOk(outcome: #preEmpty),
+    #stepSat(e1) -> match solve_relational_guards(e1, guards) {
+      #relErr(e) -> #preRefused(err: e),
+      #relUnsat -> #preOk(outcome: #preEmpty),
+      #relSat(e2, changed) -> if !changed { #preOk(outcome: #preNarrowed(env: e2)) } else {
+        match apply_guards_pass(e2, guards, true) {
+          #stepErr(e) -> #preRefused(err: e),
+          #stepEmpty -> #preOk(outcome: #preEmpty),
+          #stepSat(e3) -> #preOk(outcome: #preNarrowed(env: e3)),
+        }
+      },
+    },
   }
 };

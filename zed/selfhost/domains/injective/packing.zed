@@ -297,7 +297,18 @@ check_div_alone(
   active: [int],
   mode: CheckMode,
   check_fn: (KeyExpr, [KeyDomain], [int], CheckMode) -> InjectivityOutcome,
-) -> InjectivityOutcome = if divisor == 1 { check_fn(inner, domains, active, mode) } else {
+) -> InjectivityOutcome = if divisor == 0 {
+  #refused(
+    refusal: InjectivityRefusal(
+      nearest_entry: #euclideanPackUnpack,
+      domain_refusal: opt_domain_refusal_some(
+        refusal_invalid_constraint("division witness requires a non-zero divisor"),
+      ),
+      reason: "zero divisor is invalid for integer division",
+      repair_hint: "use a non-zero integer divisor",
+    ),
+  )
+} else if divisor == 1 { check_fn(inner, domains, active, mode) } else {
   a0 = active[0] else #outOfBounds -> -1;
   col = if check_mode_wants_collision(mode) && divisor > 1 && active.len() == 1 {
     match inner {

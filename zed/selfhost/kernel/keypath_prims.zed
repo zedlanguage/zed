@@ -1,0 +1,385 @@
+//! Reference kernel evaluation for runtime keypath provenance and origin queries
+//! (`Prim::{KeypathShow, KeypathOrigin, KeypathOriginShow, KeypathShard, KeypathEntries}`)
+//! (`zed/selfhost/kernel/keypath_prims.zed`).
+//!
+//! Mirrors `crates/zed-kernel/src/keypath_prims.rs` 1-to-1 with zero native recursion and exact BLAKE3 prefix
+//! sharding parity.
+
+import hash.hasher.{hasher_new};
+
+import intern.interner.{StringInterner, interner_new};
+
+import kernel.coll_store.{coll_store_pvec_root};
+
+import kernel.error.{KernelError, OptInterner};
+
+import kernel.eval_hooks.{EvalBreakValRes, EvalHooks};
+
+import kernel.eval_state.{EvalSession, session_alloc_val, session_with_va};
+
+import kernel.eval_types.{EvalBreak};
+
+import kernel.family_mat.{materialize_value};
+
+import kernel.keypath_diag.{format_value_diag};
+
+import kernel.keypath_hash.{value_digest_iter};
+
+import kernel.pseq.{pseq_len};
+
+import kernel.term_prim.{Prim};
+
+import kernel.value_ord.{canonical_sorted_entries};
+
+import kernel.value_types.{FamilyEntry, ValArena, ValId, val_get, val_i64, val_is_atom, val_str, val_tuple};
+
+import num.error.{int_dec_str};
+
+import num.int.convert.{int_to_i64};
+
+/// Keypath step-kind tags matching `keypath_prims.rs::STEP_*`.
+local STEP_KEY: int = 0;
+
+/// Rank step tag (`@r`).
+local STEP_RANK: int = 1;
+
+/// Record field step tag (`.field`).
+local STEP_FIELD: int = 2;
+
+/// Generation step tag (`gen(t)`).
+local STEP_GEN: int = 3;
+
+/// Emit-site rank step tag (`site(r)`).
+local STEP_SITE_RANK: int = 4;
+
+/// Sequence key step tag (`seq(k)`).
+local STEP_SEQ_KEY: int = 5;
+
+/// Extracts a signed 64-bit integer from [vid], defaulting to `0`.
+local val_i64_or_zero(va: ValArena, vid: ValId) -> int = match val_get(va, vid) {
+  #int(n) -> int_to_i64(n) else #none -> 0,
+  _ -> 0,
+};
+
+/// Formats a flat sequence of `(step_kind, step_val)` pairs into `"[...]"` (`format_step_pairs`).
+local format_step_pairs(va: ValArena, interner: OptInterner, pairs: [ValId], prim: Prim) -> #ok(
+  text: Utf8String,
+)
+  | #err(err: KernelError) {
+  it = if interner.has then interner.it else interner_new();
+  st = loop {
+    initial idx = 0;
+    initial .out = "[";
+    initial .ok = true;
+    while ok && idx < pairs.len;
+    sep = if idx > 0 then ", " else "";
+    kv = pairs[idx] else #outOfBounds -> ValId(raw: 0);
+    arg = pairs[idx + 1] else #outOfBounds -> ValId(raw: 0);
+    match val_get(va, kv) {
+      #int(ki) -> {
+        kind = int_to_i64(ki) else #none -> STEP_KEY;
+        piece = if kind == STEP_KEY { format_value_diag(va, arg, it) } else if kind == STEP_RANK {
+          "@" ++ int_dec_str(val_i64_or_zero(va, arg))
+        } else if kind == STEP_FIELD { match val_get(va, arg) { #str(s) -> "." ++ s, _ -> "." } } else if kind
+          == STEP_GEN { "gen(" ++ int_dec_str(val_i64_or_zero(va, arg)) ++ ")" } else if kind
+          == STEP_SITE_RANK { "site(" ++ int_dec_str(val_i64_or_zero(va, arg)) ++ ")" } else if kind
+          == STEP_SEQ_KEY { "seq(" ++ int_dec_str(val_i64_or_zero(va, arg)) ++ ")" } else {
+          format_value_diag(va, arg, it)
+        };
+        out' = out ++ sep ++ piece;
+        idx' = idx + 2;
+      },
+      _ -> {
+        ok' = false;
+      },
+    };
+  };
+  if st.ok then #ok(text: st.out ++ "]") else #err(err: #typeMismatch(prim))
+}
+
+/// Materializes slice `args[skip..]` via `materialize_value`.
+local materialize_tail(s: EvalSession, h: EvalHooks, args: [ValId], skip: int) -> #ok(
+  s: EvalSession,
+  vals: [ValId],
+)
+  | #brk(s: EvalSession, brk: EvalBreak) {
+  st = loop {
+    initial i = skip;
+    initial .cs = s;
+    initial .out: [ValId] = [];
+    initial .has_brk = false;
+    initial .brk_v: EvalBreak = #err(#outOfFuel);
+    while !has_brk && i < args.len;
+    v = args[i] else #outOfBounds -> ValId(raw: 0);
+    match materialize_value(cs, h, v) {
+      #brk(s1, b) -> {
+        cs' = s1;
+        has_brk' = true;
+        brk_v' = b;
+      },
+      #ok(s1, mv) -> {
+        cs' = s1;
+        out' = out.push(mv);
+        i' = i + 1;
+      },
+    };
+  };
+  if st.has_brk then #brk(st.cs, st.brk_v) else #ok(st.cs, st.out)
+}
+
+/// Evaluates `Prim::KeypathShow` (`keypath_prims.rs::eval_keypath_show`).
+local eval_keypath_show(s: EvalSession, h: EvalHooks, args: [ValId]) -> EvalBreakValRes = if args.len == 0
+  || (args.len - 1) mod 2 != 0 { #brk(s, #err(#arityMismatch(1, args.len))) } else {
+  match materialize_tail(s, h, args, 1) {
+    #brk(s1, b) -> #brk(s1, b),
+    #ok(s1, pairs) -> match format_step_pairs(s1.store.vals, s1.interner, pairs, #keypathShow) {
+      #err(e) -> #brk(s1, #err(e)),
+      #ok(text) -> {
+        (va2, sv) = val_str(s1.store.vals, text);
+        #ok(session_with_va(s1, va2), sv)
+      },
+    },
+  }
+};
+
+/// Evaluates `Prim::KeypathOrigin` (`keypath_prims.rs::eval_keypath_origin`).
+local eval_keypath_origin(s: EvalSession, h: EvalHooks, args: [ValId]) -> EvalBreakValRes = if args.len < 3
+  || (args.len - 3) mod 2 != 0 { #brk(s, #err(#arityMismatch(3, args.len))) } else {
+  val = args[0] else #outOfBounds -> ValId(raw: 0);
+  anchor_v = args[1] else #outOfBounds -> ValId(raw: 0);
+  kind_v = args[2] else #outOfBounds -> ValId(raw: 0);
+  match (val_get(s.store.vals, anchor_v), val_get(s.store.vals, kind_v)) {
+    (#str(anchor), #str(kind_raw)) -> match materialize_tail(s, h, args, 3) {
+      #brk(s1, b) -> #brk(s1, b),
+      #ok(s1, pairs) -> match format_step_pairs(s1.store.vals, s1.interner, pairs, #keypathOrigin) {
+        #err(e) -> #brk(s1, #err(e)),
+        #ok(kp_str) -> {
+          eff_kind = if val_is_atom(s1.store.vals, val) then "failure" else kind_raw;
+          show_str = anchor ++ "@" ++ kp_str ++ " (" ++ eff_kind ++ ")";
+          (va1, v_show) = val_str(s1.store.vals, show_str);
+          (va2, v_kp) = val_str(va1, kp_str);
+          (va3, tup) = val_tuple(va2, [v_show, v_kp]);
+          #ok(session_with_va(s1, va3), tup)
+        },
+      },
+    },
+    _ -> #brk(s, #err(#typeMismatch(#keypathOrigin))),
+  }
+};
+
+/// Evaluates `Prim::KeypathOriginShow` (`keypath_prims.rs::eval_keypath_origin_show`).
+local eval_keypath_origin_show(s: EvalSession, args: [ValId]) -> EvalBreakValRes = if args.len != 1 {
+  #brk(s, #err(#typeMismatch(#keypathOriginShow)))
+} else {
+  origin = args[0] else #outOfBounds -> ValId(raw: 0);
+  if val_is_atom(s.store.vals, origin) { #ok(s, origin) } else {
+    match val_get(s.store.vals, origin) {
+      #tuple(elems) -> if elems.len >= 2 { #ok(s, elems[0] else #outOfBounds -> ValId(raw: 0)) } else {
+        #brk(s, #err(#typeMismatch(#keypathOriginShow)))
+      },
+      _ -> #brk(s, #err(#typeMismatch(#keypathOriginShow))),
+    }
+  }
+};
+
+/// Evaluates `Prim::KeypathShard` (`keypath_prims.rs::eval_keypath_shard`).
+local eval_keypath_shard(s: EvalSession, h: EvalHooks, args: [ValId]) -> EvalBreakValRes = if args.len != 3 {
+  #brk(s, #err(#typeMismatch(#keypathShard)))
+} else {
+  kp_raw = args[0] else #outOfBounds -> ValId(raw: 0);
+  prefix_v = args[1] else #outOfBounds -> ValId(raw: 0);
+  shard_v = args[2] else #outOfBounds -> ValId(raw: 0);
+  if val_is_atom(s.store.vals, kp_raw) { #ok(s, kp_raw) } else if val_is_atom(s.store.vals, prefix_v) {
+    #ok(s, prefix_v)
+  } else if val_is_atom(s.store.vals, shard_v) { #ok(s, shard_v) } else {
+    match (val_get(s.store.vals, prefix_v), val_get(s.store.vals, shard_v)) {
+      (#int(plen_i), #int(sc_i)) -> {
+        sc = int_to_i64(sc_i) else #none -> 0;
+        if sc <= 0 {
+          (va1, zv) = val_i64(s.store.vals, 0);
+          #ok(session_with_va(s, va1), zv)
+        } else {
+          plen_raw = int_to_i64(plen_i) else #none -> 0;
+          plen = if plen_raw < 0 then 0 else plen_raw;
+          match materialize_value(s, h, kp_raw) {
+            #brk(s1, b) -> #brk(s1, b),
+            #ok(s1, kp) -> {
+              steps: [ValId] = match val_get(s1.store.vals, kp) {
+                #tuple(elems) -> elems,
+                #keyPath(elems) -> elems,
+                _ -> [kp],
+              };
+              keep = if plen < steps.len then plen else steps.len;
+              h0 = hasher_new(#value).write_tag(0xA1).write_u64(keep);
+              h_fin = loop i {
+                initial .hh = h0;
+                while i < keep;
+                step = steps[i] else #outOfBounds -> ValId(raw: 0);
+                d = value_digest_iter(s1.store.vals, step, s1.interner);
+                hh' = hh.write_variant(0, x -> x.write_digest(d));
+              }.hh;
+              bs = h_fin.finish.as_bytes;
+              raw = loop i {
+                initial .acc = 0;
+                while i < 8;
+                acc' = bitOr(acc, shl(bitAnd(bs[i] else #outOfBounds -> 0, 0xFF), i * 8));
+              }.acc;
+              idx = raw mod sc;
+              (va1, iv) = val_i64(s1.store.vals, idx);
+              #ok(session_with_va(s1, va1), iv)
+            },
+          }
+        }
+      },
+      _ -> #brk(s, #err(#typeMismatch(#keypathShard))),
+    }
+  }
+};
+
+/// Formats a vector of path keys `[k0, k1, ...]` into `"[k0, k1, ...]"`.
+local format_val_path(va: ValArena, keys: [ValId], it: StringInterner) -> Utf8String {
+  body = loop i {
+    initial .out = "[";
+    while i < keys.len;
+    sep = if i > 0 then ", " else "";
+    k = keys[i] else #outOfBounds -> ValId(raw: 0);
+    out' = out ++ sep ++ format_value_diag(va, k, it);
+  }.out;
+  body ++ "]"
+}
+
+/// Work frame for iterative nested family keypath enumeration.
+local struct NestedPathFrame { prefix: [ValId], is_map: bool, entries: [FamilyEntry] }
+
+/// Iteratively collects canonical leaf keypaths for a materialized `Family` (`collect_nested_family_paths`).
+local collect_nested_family_paths(s: EvalSession, root_entries: [FamilyEntry]) -> (EvalSession, [ValId]) {
+  it = if s.interner.has then s.interner.it else interner_new();
+  empty_f: [NestedPathFrame] = [];
+  df = FamilyEntry(key: ValId(raw: 0), val: ValId(raw: 0));
+  empty_v: [ValId] = [];
+  empty_e: [FamilyEntry] = [];
+  dfr = NestedPathFrame(prefix: empty_v, is_map: false, entries: empty_e);
+  st = loop {
+    initial .va = s.store.vals;
+    initial stack: [NestedPathFrame] = [
+      NestedPathFrame(prefix: empty_v, is_map: true, entries: root_entries),
+    ];
+    initial .out: [ValId] = [];
+    while stack.len > 0;
+    (rest, fr) = stack.pop() else #empty -> (empty_f, dfr);
+    if !fr.is_map {
+      (va1, sv) = val_str(va, format_val_path(va, fr.prefix, it));
+      va' = va1;
+      out' = out.push(sv);
+      stack' = rest;
+    } else if fr.entries.len == 0 {
+      if fr.prefix.len > 0 {
+        (va1, sv) = val_str(va, format_val_path(va, fr.prefix, it));
+        va' = va1;
+        out' = out.push(sv);
+      };
+      stack' = rest;
+    } else {
+      ordered: [FamilyEntry] = if s.interner.has {
+        canonical_sorted_entries(va, fr.entries, s.interner.it)
+      } else { fr.entries };
+      stk1 = loop i {
+        initial .st1 = rest;
+        while i < ordered.len;
+        e = ordered[ordered.len - 1 - i] else #outOfBounds -> df;
+        nxt = fr.prefix.push(e.key);
+        st1' = match val_get(va, e.val) {
+          #family(inner) -> st1.push(NestedPathFrame(prefix: nxt, is_map: true, entries: inner)),
+          _ -> st1.push(NestedPathFrame(prefix: nxt, is_map: false, entries: [])),
+        };
+      }.st1;
+      stack' = stk1;
+    };
+  };
+  (session_with_va(s, st.va), st.out)
+}
+
+/// Allocates `"[start]" .. "[last]"` string values for contiguous index ranges.
+local make_index_paths(va: ValArena, start: int, count: int) -> (ValArena, [ValId]) {
+  st = loop i {
+    initial .cur_va = va;
+    initial .out: [ValId] = [];
+    while i < count;
+    (va1, sv) = val_str(cur_va, "[" ++ int_dec_str(start + i) ++ "]");
+    cur_va' = va1;
+    out' = out.push(sv);
+  };
+  (st.cur_va, st.out)
+}
+
+/// Evaluates `Prim::KeypathEntries` (`keypath_prims.rs::eval_keypath_entries`).
+local eval_keypath_entries(s: EvalSession, h: EvalHooks, args: [ValId]) -> EvalBreakValRes = if args.len
+  != 1 { #brk(s, #err(#typeMismatch(#keypathEntries))) } else {
+  coll = args[0] else #outOfBounds -> ValId(raw: 0);
+  if val_is_atom(s.store.vals, coll) { #ok(s, coll) } else {
+    match val_get(s.store.vals, coll) {
+      #tuple(elems) -> {
+        (va1, ps) = make_index_paths(s.store.vals, 0, elems.len);
+        (va2, tv) = val_tuple(va1, ps);
+        #ok(session_with_va(s, va2), tv)
+      },
+      #lazy(fid) -> {
+        pr = coll_store_pvec_root(s.store, fid);
+        if pr.valid {
+          len = pseq_len(s.store.pvecs, pr.root);
+          (va1, ps) = make_index_paths(s.store.vals, 0, len);
+          (va2, tv) = val_tuple(va1, ps);
+          #ok(session_with_va(s, va2), tv)
+        } else {
+          match materialize_value(s, h, coll) {
+            #brk(s1, b) -> #brk(s1, b),
+            #ok(s1, mat) -> match val_get(s1.store.vals, mat) {
+              #family(es) -> {
+                (s2, ps) = collect_nested_family_paths(s1, es);
+                (va3, tv) = val_tuple(s2.store.vals, ps);
+                #ok(session_with_va(s2, va3), tv)
+              },
+              _ -> #brk(s1, #err(#typeMismatch(#keypathEntries))),
+            },
+          }
+        }
+      },
+      #range(r) -> match r.end {
+        #none -> {
+          (s1, iv) = session_alloc_val(s, #atom(s.atoms.invalid, []));
+          #ok(s1, iv)
+        },
+        end_i -> {
+          start = int_to_i64(r.start) else #none -> 0;
+          stop = int_to_i64(end_i) else #none -> 0;
+          last = if r.inclusive then stop else stop - 1;
+          cnt = if start <= last then last - start + 1 else 0;
+          (va1, ps) = make_index_paths(s.store.vals, start, cnt);
+          (va2, tv) = val_tuple(va1, ps);
+          #ok(session_with_va(s, va2), tv)
+        },
+      },
+      _ -> match materialize_value(s, h, coll) {
+        #brk(s1, b) -> #brk(s1, b),
+        #ok(s1, mat) -> match val_get(s1.store.vals, mat) {
+          #family(es) -> {
+            (s2, ps) = collect_nested_family_paths(s1, es);
+            (va3, tv) = val_tuple(s2.store.vals, ps);
+            #ok(session_with_va(s2, va3), tv)
+          },
+          _ -> #brk(s1, #err(#typeMismatch(#keypathEntries))),
+        },
+      },
+    }
+  }
+};
+
+/// Dispatches `Prim::{KeypathShow, KeypathOrigin, KeypathOriginShow, KeypathShard, KeypathEntries}`.
+eval_keypath_prim(s: EvalSession, h: EvalHooks, prim: Prim, args: [ValId]) -> EvalBreakValRes = match prim {
+  #keypathShow -> eval_keypath_show(s, h, args),
+  #keypathOrigin -> eval_keypath_origin(s, h, args),
+  #keypathOriginShow -> eval_keypath_origin_show(s, args),
+  #keypathShard -> eval_keypath_shard(s, h, args),
+  #keypathEntries -> eval_keypath_entries(s, h, args),
+  _ -> #brk(s, #err(#typeMismatch(prim))),
+};

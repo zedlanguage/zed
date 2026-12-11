@@ -11,27 +11,48 @@ import ds.error.{DsError, ds_error_capacity_overflow, ds_error_node_out_of_bound
 
 import ds.id.{NodeId, fill_ints, fill_nodes, ints_eq, nodes_eq, set_int, set_node, u32_max};
 
-/// Validates that [node_count] can allocate a fresh vertex strictly below `u32::MAX`.
+/// Maximum addressable vertex count in a CSR [DiGraph] (`u32::MAX - 1`), giving valid vertex IDs
+/// `0..u32::MAX - 1` so `offsets.len == node_count + 1` and 1-based DFS numbering fit in `u32`.
 ///
-/// Mirrors `checked_digraph_node_id` in `crates/zed-ds/src/graph.rs`.
+/// Mirrors `MAX_DIGRAPH_NODES` in `crates/zed-ds/src/graph.rs`.
+///
+/// ## Returns
+/// `u32_max() - 1` (`4294967294`).
+max_digraph_nodes() -> int = u32_max() - 1;
+
+/// Validates that [node_count] can allocate a fresh vertex strictly below [max_digraph_nodes].
+///
+/// Mirrors `checked_digraph_add_node` in `crates/zed-ds/src/graph.rs`.
 ///
 /// ## Params
 /// - [node_count]: Current number of vertices `$V$`.
 ///
 /// ## Returns
-/// Next raw vertex ID when `$0 \le V < 2^{32} - 1$`.
+/// Next raw vertex ID when `$0 \le V < 2^{32} - 2$`.
 ///
 /// ## Fails
-/// - [#capacityOverflow]: When `node_count < 0 || node_count >= u32_max()`.
-checked_digraph_node_id(node_count: int) -> int | DsError = if node_count < 0
-  || node_count >= u32_max() then ds_error_capacity_overflow("digraph") else node_count;
+/// - [#capacityOverflow]: When `node_count < 0 || node_count >= max_digraph_nodes()`.
+checked_digraph_add_node(node_count: int) -> int | DsError = if node_count < 0
+  || node_count >= max_digraph_nodes() then ds_error_capacity_overflow("digraph") else node_count;
+
+/// Backwards-compatible alias for [checked_digraph_add_node].
+///
+/// ## Params
+/// - [node_count]: Current number of vertices `$V$`.
+///
+/// ## Returns
+/// Next raw vertex ID when `$0 \le V < 2^{32} - 2$`.
+///
+/// ## Fails
+/// - [#capacityOverflow]: When `node_count < 0 || node_count >= max_digraph_nodes()`.
+checked_digraph_node_id(node_count: int) -> int | DsError = checked_digraph_add_node(node_count);
 
 /// Validates vertex and edge counts against the `u32` CSR index representation.
 ///
 /// Mirrors `checked_digraph_capacity` in `crates/zed-ds/src/graph.rs`.
 ///
 /// ## Params
-/// - [node_count]: Number of vertices `$V$` (must satisfy `$0 \le V < 2^{32} - 1$`).
+/// - [node_count]: Number of vertices `$V$` (must satisfy `$0 \le V \le 2^{32} - 2$`).
 /// - [edge_count]: Number of directed edges `$E$` (must satisfy `$0 \le E \le 2^{32} - 1$`).
 ///
 /// ## Returns
@@ -39,15 +60,10 @@ checked_digraph_node_id(node_count: int) -> int | DsError = if node_count < 0
 ///
 /// ## Fails
 /// - [#capacityOverflow]: When either [node_count] or [edge_count] overflows.
-checked_digraph_capacity(node_count: int, edge_count: int) -> bool | DsError {
-  checked = checked_digraph_node_id(node_count);
-  match checked {
-    #capacityOverflow(what) -> #capacityOverflow(what),
-    #nodeOutOfBounds(n, c) -> #nodeOutOfBounds(n, c),
-    // A valid node count still needs an edge count that fits in u32.
-    _ -> if edge_count < 0 || edge_count > u32_max() { ds_error_capacity_overflow("digraph") } else { true },
-  }
-}
+checked_digraph_capacity(node_count: int, edge_count: int) -> bool | DsError = if node_count < 0
+  || node_count > max_digraph_nodes()
+  || edge_count < 0
+  || edge_count > u32_max() then ds_error_capacity_overflow("digraph") else true;
 
 /// Builder producing an immutable flat CSR [DiGraph].
 ///
@@ -66,6 +82,14 @@ struct DiGraphBuilder { node_count: int, edges: [(NodeId, NodeId)] }
 /// - [offsets]: Length `V + 1`; vertex `u`'s successors occupy `targets[offsets[u]..offsets[u + 1]]`.
 /// - [targets]: Contiguous array of target [NodeId] handles of length `E`.
 struct DiGraph { offsets: [int], targets: [NodeId] }
+
+/// Constructs the canonical empty CSR [DiGraph] (`offsets = [0], targets = []`).
+///
+/// Mirrors `impl Default for DiGraph` in `crates/zed-ds/src/graph.rs`.
+///
+/// ## Returns
+/// Empty CSR [DiGraph] with `0` vertices and `0` edges.
+digraph_default() -> DiGraph = DiGraph(offsets: [0], targets: []);
 
 /// Creates an empty [DiGraphBuilder] with `0` nodes and `0` edges.
 ///
@@ -107,7 +131,7 @@ digraph_builder_with_edge_capacity(b: DiGraphBuilder, edge_cap: int) -> DiGraphB
 
 /// Adds a fresh vertex to [b] and returns `(next_builder, NodeId)` or [#capacityOverflow].
 ///
-/// Mirrors `DiGraphBuilder::add_node`.
+/// Mirrors `DiGraphBuilder::add_node`, enforcing the `u32::MAX - 1` vertex limit.
 ///
 /// ## Params
 /// - [b]: Owned graph builder.
@@ -116,9 +140,9 @@ digraph_builder_with_edge_capacity(b: DiGraphBuilder, edge_cap: int) -> DiGraphB
 /// Pair `(next_builder, new_node)`.
 ///
 /// ## Fails
-/// - [#capacityOverflow]: When `b.node_count >= u32_max()`.
+/// - [#capacityOverflow]: When `b.node_count >= max_digraph_nodes()`.
 digraph_builder_add_node(b: DiGraphBuilder) -> (DiGraphBuilder, NodeId) | DsError {
-  checked = checked_digraph_node_id(b.node_count);
+  checked = checked_digraph_add_node(b.node_count);
   match checked {
     #capacityOverflow(what) -> #capacityOverflow(what),
     #nodeOutOfBounds(n, c) -> #nodeOutOfBounds(n, c),
@@ -129,8 +153,8 @@ digraph_builder_add_node(b: DiGraphBuilder) -> (DiGraphBuilder, NodeId) | DsErro
 
 /// Appends edge `from -> to` to [b], growing `node_count` if needed.
 ///
-/// Mirrors `DiGraphBuilder::add_edge`, ignoring edges referencing negative IDs or the reserved `u32::MAX`
-/// sentinel handle.
+/// Mirrors `DiGraphBuilder::add_edge`, ignoring edges referencing negative IDs or endpoints at or above
+/// [max_digraph_nodes].
 ///
 /// ## Params
 /// - [b]: Owned graph builder.
@@ -141,8 +165,8 @@ digraph_builder_add_node(b: DiGraphBuilder) -> (DiGraphBuilder, NodeId) | DsErro
 /// Updated [DiGraphBuilder].
 digraph_builder_add_edge(b: DiGraphBuilder, from: NodeId, to: NodeId) -> DiGraphBuilder = if from.raw < 0
   || to.raw < 0
-  || from.raw >= u32_max()
-  || to.raw >= u32_max() { b } else {
+  || from.raw >= max_digraph_nodes()
+  || to.raw >= max_digraph_nodes() { b } else {
   // Grow node_count to cover both endpoints before appending the edge.
   hi = if from.raw > to.raw then from.raw else to.raw;
   need = hi + 1;
@@ -276,7 +300,7 @@ digraph_try_from_edges(node_count: int, edges: [(NodeId, NodeId)]) -> DiGraph | 
 /// ## Returns
 /// Immutable flat CSR [DiGraph].
 digraph_from_edges(node_count: int, edges: [(NodeId, NodeId)]) -> DiGraph {
-  max_n = u32_max() - 1;
+  max_n = max_digraph_nodes();
   // Clamp the node count to the valid id range instead of failing.
   safe_n = if node_count <= 0 then 0 else if node_count > max_n then max_n else node_count;
   // Pass 1: count valid outgoing edges per vertex.

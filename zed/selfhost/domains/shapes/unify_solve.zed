@@ -16,6 +16,8 @@ import domains.shapes.ext_utvpi.{UtvpiConstraint, UtvpiSolver, utvpi_add, utvpi_
 
 import domains.shapes.unify_verify.{ShapeIneq, shape_unsat_err};
 
+import domains.units.ext_intern.{UnionFind, uf_find, uf_new, uf_union};
+
 import domains.units.ext_rat.{rat_from_int};
 
 /// Constructs a `#structuralRefusal` `ShapeError` wrapping [refusal] and [obligation].
@@ -223,7 +225,106 @@ local run_utvpi_phase(
   }
 }
 
-/// Runs the active-variable acyclic linear solver phase on non-UTVPI constraints.
+/// Connects all active variables appearing in [expr] within [uf].
+local uf_connect_expr(
+  uf: UnionFind,
+  local_of: int ->? int,
+  expr: AffineSize,
+) -> UnionFind = if expr.terms.len() <= 1 { uf } else {
+  t0 = expr.terms[0] else #outOfBounds -> AffineTerm(var: SizeVarId(raw: 0), coeff: 0);
+  match local_of.get(t0.var.raw) {
+    #notFound -> uf,
+    r0 -> loop i {
+      initial .cur = uf;
+      while i < expr.terms.len();
+      ti = expr.terms[i] else #outOfBounds -> AffineTerm(var: SizeVarId(raw: 0), coeff: 0);
+      if i > 0 {
+        cur' = match local_of.get(ti.var.raw) { #notFound -> cur, rv -> uf_union(cur, r0, rv)[0] };
+      };
+    }.cur,
+  }
+};
+
+/// Marks the connected component of [expr] in [mixed] iff `(expr, op)` is a non-UTVPI multi-var constraint.
+local mark_if_non_utvpi(uf: UnionFind, mixed: [bool], local_of: int ->? int, expr: AffineSize, op: CmpOp) -> (
+  UnionFind,
+  [bool],
+) = if op == #ne || expr.terms.len() < 2 || is_utvpi_constraint(expr, op) { (uf, mixed) } else {
+  t0 = expr.terms[0] else #outOfBounds -> AffineTerm(var: SizeVarId(raw: 0), coeff: 0);
+  match local_of.get(t0.var.raw) {
+    #notFound -> (uf, mixed),
+    lv -> {
+      (u1, root) = uf_find(uf, lv);
+      m1 = if root >= 0 && root < mixed.len() then (mixed.set(root, true) else #outOfBounds -> []) else mixed;
+      (u1, m1)
+    },
+  }
+};
+
+/// Partitions active variables into connected components and marks mixed components
+/// (`mark_mixed_linear_components`).
+local mark_mixed_linear_components(
+  var_count: int,
+  local_of: int ->? int,
+  eqs: [AffineSize],
+  ineqs: [ShapeIneq],
+) -> (UnionFind, [bool]) {
+  u1 = loop i {
+    initial .uf = uf_new(var_count);
+    while i < eqs.len();
+    uf' = uf_connect_expr(uf, local_of, eqs[i] else #outOfBounds -> aff_zero());
+  }.uf;
+  u2 = loop i {
+    initial .uf = u1;
+    while i < ineqs.len();
+    iq = ineqs[i] else #outOfBounds -> ShapeIneq(expr: aff_zero(), op: #eq);
+    if iq.op != #ne {
+      uf' = uf_connect_expr(uf, local_of, iq.expr);
+    };
+  }.uf;
+  m0 = loop i {
+    initial .a: [bool] = [];
+    while i < var_count;
+    a' = a.push(false);
+  }.a;
+  s1 = loop i {
+    initial .uf = u2;
+    initial .mx = m0;
+    while i < eqs.len();
+    (nu, nm) = mark_if_non_utvpi(uf, mx, local_of, eqs[i] else #outOfBounds -> aff_zero(), #eq);
+    uf' = nu;
+    mx' = nm;
+  };
+  s2 = loop i {
+    initial .uf = s1.uf;
+    initial .mx = s1.mx;
+    while i < ineqs.len();
+    iq = ineqs[i] else #outOfBounds -> ShapeIneq(expr: aff_zero(), op: #eq);
+    (nu, nm) = mark_if_non_utvpi(uf, mx, local_of, iq.expr, iq.op);
+    uf' = nu;
+    mx' = nm;
+  };
+  (s2.uf, s2.mx)
+}
+
+/// Checks whether [expr] belongs to a mixed linear component.
+local expr_in_mixed(uf: UnionFind, mixed: [bool], local_of: int ->? int, expr: AffineSize) -> (
+  UnionFind,
+  bool,
+) = if expr.terms.len() == 0 { (uf, false) } else {
+  t0 = expr.terms[0] else #outOfBounds -> AffineTerm(var: SizeVarId(raw: 0), coeff: 0);
+  match local_of.get(t0.var.raw) {
+    #notFound -> (uf, false),
+    lv -> {
+      (u1, root) = uf_find(uf, lv);
+      (u1, mixed[root] else #outOfBounds -> false)
+    },
+  }
+};
+
+/// Runs the active-variable acyclic linear solver phase on all constraints belonging to mixed components.
+///
+/// Mirrors `shapes/unify_solve.rs::run_acyclic_linear_phase`.
 ///
 /// ## Params
 /// - [bounds]: Global variable bounds.
@@ -241,33 +342,43 @@ local run_acyclic_linear_phase(
   eqs: [AffineSize],
   ineqs: [ShapeIneq],
 ) -> #ok(bounds: [Interval], narrowed: bool) | #err(err: ShapeError) {
-  active_b = loop i {
-    initial .acc: [Interval] = [];
-    while i < global_of.len();
-    gv = global_of[i] else #outOfBounds -> SizeVarId(raw: 0);
-    acc' = acc.push(bounds[gv.raw] else #outOfBounds -> iv_top());
-  }.acc;
-  st_eq = loop i {
-    initial .lin = acyclic_with_bounds(active_b);
-    initial .has = false;
-    while i < eqs.len();
-    eq = eqs[i] else #outOfBounds -> aff_zero();
-    if !is_utvpi_constraint(eq, #eq) {
-      lin' = acyclic_add(lin, to_linear_constraint(local_of, eq, #eq));
-      has' = true;
+  (uf0, mixed) = mark_mixed_linear_components(global_of.len(), local_of, eqs, ineqs);
+  any_mixed = loop i {
+    initial .hit = false;
+    while !hit && i < mixed.len();
+    if mixed[i] else #outOfBounds -> false {
+      hit' = true;
     };
-  };
-  st_all = loop i {
-    initial .lin = st_eq.lin;
-    initial .has = st_eq.has;
-    while i < ineqs.len();
-    iq = ineqs[i] else #outOfBounds -> ShapeIneq(expr: aff_zero(), op: #eq);
-    if !is_utvpi_constraint(iq.expr, iq.op) {
-      lin' = acyclic_add(lin, to_linear_constraint(local_of, iq.expr, iq.op));
-      has' = true;
+  }.hit;
+  if !any_mixed { #ok(bounds:, narrowed: false) } else {
+    active_b = loop i {
+      initial .acc: [Interval] = [];
+      while i < global_of.len();
+      gv = global_of[i] else #outOfBounds -> SizeVarId(raw: 0);
+      acc' = acc.push(bounds[gv.raw] else #outOfBounds -> iv_top());
+    }.acc;
+    st_eq = loop i {
+      initial .uf = uf0;
+      initial .lin = acyclic_with_bounds(active_b);
+      while i < eqs.len();
+      eq = eqs[i] else #outOfBounds -> aff_zero();
+      (u1, in_m) = expr_in_mixed(uf, mixed, local_of, eq);
+      uf' = u1;
+      if in_m {
+        lin' = acyclic_add(lin, to_linear_constraint(local_of, eq, #eq));
+      };
     };
-  };
-  if !st_all.has { #ok(bounds:, narrowed: false) } else {
+    st_all = loop i {
+      initial .uf = st_eq.uf;
+      initial .lin = st_eq.lin;
+      while i < ineqs.len();
+      iq = ineqs[i] else #outOfBounds -> ShapeIneq(expr: aff_zero(), op: #eq);
+      (u1, in_m) = expr_in_mixed(uf, mixed, local_of, iq.expr);
+      uf' = u1;
+      if in_m {
+        lin' = acyclic_add(lin, to_linear_constraint(local_of, iq.expr, iq.op));
+      };
+    };
     match acyclic_solve(st_all.lin) {
       #unsat -> #err(
         err: shape_unsat_err(

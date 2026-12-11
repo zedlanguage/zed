@@ -8,6 +8,8 @@ import intern.interner.{SymId};
 
 import kernel.eval_hooks.{EvalHooks, EvalOutcomeRes, FrameStepRes, call_eval_term_internal};
 
+import kernel.eval_memo.{session_lookup_memo_call};
+
 import kernel.eval_prov.{session_unwind_nested_prov};
 
 import kernel.eval_state.{EvalSession, session_alloc_val, session_pop_pure_ctx};
@@ -311,8 +313,8 @@ local build_callee_env(captures: [RecordEntry], params: [SymId], args: [ValId]) 
   }.m
 }
 
-/// Invokes [callee] on [args] directly on the trampoline with `@fuel(n)` and `O(1)` tail-call reuse
-/// (`invoke_closure_with_fuel`).
+/// Invokes [callee] on [args] directly on the trampoline with `@memoized`, `@fuel(n)`, and `O(1)` tail-call
+/// reuse (`invoke_closure_with_fuel`).
 invoke_closure_with_fuel(
   s: EvalSession,
   callee: ValId,
@@ -321,31 +323,40 @@ invoke_closure_with_fuel(
 ) -> FrameStepRes = if val_is_atom(s.store.vals, callee) { #ok(s, #next(#apply(callee)), frames) } else {
   match val_get(s.store.vals, callee) {
     #closure(cl) -> if cl.params.len != args.len { #err(#arityMismatch(cl.params.len, args.len)) } else {
-      (s1, fs1, act) = check_func_fuel_on_call(s, cl.body, frames);
-      match act {
-        #exhausted(av) -> #ok(s1, #next(#apply(av)), fs1),
-        #proceed(_) -> {
-          c_env = build_callee_env(cl.captures, cl.params, args);
-          if tail_reaches_restore_env(fs1) {
-            fs2 = loop {
-              initial .fs = fs1;
-              while fs.len > 0
-                && match fs[fs.len - 1] else #outOfBounds -> #popPureCtx(0) {
-                  #restoreBind(_, _) -> true,
-                  _ -> false,
-                };
-              fs' = fs.slice(0, fs.len - 1);
-            }.fs;
-            #ok(s1 with { env = c_env }, #next(#eval(cl.body)), fs2)
-          } else {
-            s2 = s1 with { env = c_env, active_cap_fids = s1.active_cap_fids.push(opt_family_id_none()) };
-            #ok(s2, #next(#eval(cl.body)), fs1.push(#restoreEnv(s1.env)))
+      (s0, ml) = session_lookup_memo_call(s, cl.body, args);
+      match ml {
+        #hit(cached) -> #ok(s0, #next(#apply(cached)), frames),
+        other_ml -> {
+          has_ms = match other_ml { #miss(_, _) -> true, _ -> false };
+          (s1, fs1, act) = check_func_fuel_on_call(s0, cl.body, frames);
+          match act {
+            #exhausted(av) -> #ok(s1, #next(#apply(av)), fs1),
+            #proceed(_) -> {
+              c_env = build_callee_env(cl.captures, cl.params, args);
+              if !has_ms && tail_reaches_restore_env(fs1) {
+                fs2 = loop {
+                  initial .fs = fs1;
+                  while fs.len > 0
+                    && match fs[fs.len - 1] else #outOfBounds -> #popPureCtx(0) {
+                      #restoreBind(_, _) -> true,
+                      _ -> false,
+                    };
+                  fs' = fs.slice(0, fs.len - 1);
+                }.fs;
+                #ok(s1 with { env = c_env }, #next(#eval(cl.body)), fs2)
+              } else {
+                fs_ms = match other_ml { #miss(fid, kd) -> fs1.push(#memoStore(fid, kd)), _ -> fs1 };
+                s2 = s1 with { env = c_env, active_cap_fids = s1.active_cap_fids.push(opt_family_id_none()) };
+                #ok(s2, #next(#eval(cl.body)), fs_ms.push(#restoreEnv(s1.env)))
+              }
+            },
+            #pushBoundary(bf) -> {
+              c_env = build_callee_env(cl.captures, cl.params, args);
+              fs_ms = match other_ml { #miss(fid, kd) -> fs1.push(#memoStore(fid, kd)), _ -> fs1 };
+              s2 = s1 with { env = c_env, active_cap_fids = s1.active_cap_fids.push(opt_family_id_none()) };
+              #ok(s2, #next(#eval(cl.body)), fs_ms.push(bf).push(#restoreEnv(s1.env)))
+            },
           }
-        },
-        #pushBoundary(bf) -> {
-          c_env = build_callee_env(cl.captures, cl.params, args);
-          s2 = s1 with { env = c_env, active_cap_fids = s1.active_cap_fids.push(opt_family_id_none()) };
-          #ok(s2, #next(#eval(cl.body)), fs1.push(bf).push(#restoreEnv(s1.env)))
         },
       }
     },

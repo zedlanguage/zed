@@ -1,0 +1,438 @@
+//! Context-backed iterative Bourdoncle WTO fixpoint solver (`domains.wto_ctx`).
+//!
+//! Mirrors `WtoCtxLattice`, `solve_wto_with_ctx`, `solve_wto_all_with_ctx`, and
+//! `solve_precomputed_wto_with_ctx` from `crates/zed-domains/src/{wto_lattice,wto_solver}.rs`, supporting
+//! arena-indexed handle lattices (`int` handles such as `TypeId`) with explicit `on_update` notifications and
+//! value-threaded context state `[int]`.
+
+import domains.core_ds.{DiGraph, digraph_reverse, digraph_succs, get_bool, get_int, repeat_int, set_int};
+
+import domains.core_wto.{WtoForest, bourdoncle_wto, bourdoncle_wto_all};
+
+import domains.wto_val.{WtoConfig, collect_wto_component_nodes, pop_int};
+
+/// Callback table implementing `WtoCtxLattice<Ctx>` over compact `int` lattice handles and context state
+/// `[int]`.
+///
+/// ## Fields
+/// - [bottom]: Produces `(bottom_handle, next_ctx)`.
+/// - [is_leq]: Evaluates `(a <= b, next_ctx)`.
+/// - [join]: Computes `(a join b, next_ctx)`.
+/// - [widen_with]: Computes `(a widen_{landmarks, round} next, next_ctx)`.
+/// - [narrow]: Computes `(a narrow next, next_ctx)`.
+/// - [on_update]: Invoked in $O(1)$ whenever `node`'s state changes, returning `next_ctx`.
+struct WtoCtxOps {
+  bottom: [int] -> (int, [int]),
+  is_leq: (int, int, [int]) -> (bool, [int]),
+  join: (int, int, [int]) -> (int, [int]),
+  widen_with: (int, int, [int], int, [int]) -> (int, [int]),
+  narrow: (int, int, [int]) -> (int, [int]),
+  on_update: (int, int, [int]) -> [int],
+}
+
+/// Converged report returned by context-backed WTO solvers.
+///
+/// ## Fields
+/// - [states]: Final handle state per vertex `0..V`.
+/// - [ctx]: Final threaded context state.
+/// - [evaluations]: Total node transfer evaluations performed.
+/// - [widenings]: Total head widenings applied.
+/// - [narrowings]: Total narrowing updates committed.
+struct WtoCtxReport { states: [int], ctx: [int], evaluations: int, widenings: int, narrowings: int }
+
+/// Internal threaded state for context-backed WTO execution.
+///
+/// ## Fields
+/// - [states]: Per-vertex handle states.
+/// - [ctx]: Caller context state.
+/// - [comp_stamp]: Phase-2 component membership stamps.
+/// - [queued_stamp]: Phase-2 round deduplication stamps.
+/// - [comp_gen]: Monotonic component stamp generator.
+/// - [round_gen]: Monotonic round stamp generator.
+/// - [evaluations]: Transfer evaluation counter.
+/// - [widenings]: Head widening counter.
+/// - [narrowings]: Narrowing commit counter.
+local struct CtxRunState {
+  states: [int],
+  ctx: [int],
+  comp_stamp: [int],
+  queued_stamp: [int],
+  comp_gen: int,
+  round_gen: int,
+  evaluations: int,
+  widenings: int,
+  narrowings: int,
+}
+
+/// Parallel frame-stack state for iterative context-backed Bourdoncle WTO traversal.
+///
+/// ## Fields
+/// - [st]: Running [CtxRunState].
+/// - [fk]: Frame kind stack (`0=Seq`, `1=AscendHead`, `2=AscendAfterBody`, `3=NarrowComponent`).
+/// - [fi]: WTO element index stack.
+/// - [fr]: Component revisit-count stack.
+local struct CtxStack { st: CtxRunState, fk: [int], fi: [int], fr: [int] }
+
+/// Result of committing one synchronous Phase-2 narrowing batch for context-backed WTO.
+local struct CtxNarrowCommit { states: [int], ctx: [int], qs: [int], next_frontier: [int], narrowings: int }
+
+/// Commits narrowed states simultaneously and seeds the next in-component frontier.
+local commit_ctx_narrow(
+  g: DiGraph,
+  upd_nodes: [int],
+  upd_vals: [int],
+  states: [int],
+  ctx: [int],
+  cs1: [int],
+  qs: [int],
+  comp_id: int,
+  rid: int,
+  narrows: int,
+  ops: WtoCtxOps,
+) -> CtxNarrowCommit {
+  com = loop i {
+    initial .sa = states;
+    initial .c = ctx;
+    initial .qa = qs;
+    initial .nf: [int] = [];
+    initial .nc = narrows;
+    while i < upd_nodes.len;
+    node = get_int(upd_nodes, i, 0);
+    val = get_int(upd_vals, i, 0);
+    sa' = set_int(sa, node, val);
+    c' = (ops.on_update)(node, val, c);
+    nc' = nc + 1;
+    in_c = get_int(cs1, node, 0) == comp_id && get_int(qa, node, 0) != rid;
+    q1 = if in_c then set_int(qa, node, rid) else qa;
+    f1 = if in_c then nf.push(node) else nf;
+    succs = digraph_succs(g, node);
+    enq = loop j {
+      initial .q2 = q1;
+      initial .f2 = f1;
+      while j < succs.len;
+      sn = get_int(succs, j, 0);
+      if get_int(cs1, sn, 0) == comp_id && get_int(q2, sn, 0) != rid {
+        q2' = set_int(q2, sn, rid);
+        f2' = f2.push(sn);
+      };
+    };
+    qa' = enq.q2;
+    nf' = enq.f2;
+  };
+  CtxNarrowCommit(states: com.sa, ctx: com.c, qs: com.qa, next_frontier: com.nf, narrowings: com.nc)
+}
+
+/// Result of evaluating one synchronous Phase-2 narrowing frontier pass for context-backed WTO.
+local struct CtxNarrowEval { un: [int], uv: [int], ctx: [int], evals: int }
+
+/// Evaluates all vertices in [frontier] against the frozen start-of-round [states].
+local eval_ctx_narrow_frontier(
+  rev: DiGraph,
+  frontier: [int],
+  states: [int],
+  ctx: [int],
+  evals: int,
+  ops: WtoCtxOps,
+  transfer: (int, [int], [int], [int]) -> (int, [int]),
+) -> CtxNarrowEval {
+  ev_pass = loop i {
+    initial .un: [int] = [];
+    initial .uv: [int] = [];
+    initial .c = ctx;
+    initial .ev = evals;
+    while i < frontier.len;
+    node = get_int(frontier, i, 0);
+    (nxt_v, c1) = transfer(node, digraph_succs(rev, node), states, c);
+    old = get_int(states, node, 0);
+    (nar, c2) = (ops.narrow)(old, nxt_v, c1);
+    c' = c2;
+    ev' = ev + 1;
+    if nar != old {
+      un' = un.push(node);
+      uv' = uv.push(nar);
+    };
+  };
+  CtxNarrowEval(un: ev_pass.un, uv: ev_pass.uv, ctx: ev_pass.c, evals: ev_pass.ev)
+}
+
+/// Runs Phase-2 synchronous narrowing on component [comp_idx] for a context-backed lattice.
+local step_ctx_narrow(
+  g: DiGraph,
+  rev: DiGraph,
+  wto: WtoForest,
+  comp_idx: int,
+  ops: WtoCtxOps,
+  st: CtxRunState,
+  transfer: (int, [int], [int], [int]) -> (int, [int]),
+) -> CtxRunState {
+  frontier0 = collect_wto_component_nodes(wto, comp_idx);
+  comp_id = st.comp_gen + 1;
+  cs1 = loop i {
+    initial .cs = st.comp_stamp;
+    while i < frontier0.len;
+    cs' = set_int(cs, get_int(frontier0, i, 0), comp_id);
+  }.cs;
+  res = loop {
+    initial frontier = frontier0;
+    initial .states = st.states;
+    initial .ctx = st.ctx;
+    initial .qs = st.queued_stamp;
+    initial .rgen = st.round_gen;
+    initial .evals = st.evaluations;
+    initial .narrows = st.narrowings;
+    initial done = false;
+    while !done && frontier.len > 0;
+    ev_pass = eval_ctx_narrow_frontier(rev, frontier, states, ctx, evals, ops, transfer);
+    evals' = ev_pass.evals;
+    if ev_pass.un.len == 0 {
+      ctx' = ev_pass.ctx;
+      done' = true;
+    } else {
+      rid = rgen + 1;
+      com = commit_ctx_narrow(
+        g,
+        ev_pass.un,
+        ev_pass.uv,
+        states,
+        ev_pass.ctx,
+        cs1,
+        qs,
+        comp_id,
+        rid,
+        narrows,
+        ops,
+      );
+      states' = com.states;
+      ctx' = com.ctx;
+      qs' = com.qs;
+      rgen' = rid;
+      narrows' = com.narrowings;
+      frontier' = com.next_frontier;
+    };
+  };
+  CtxRunState(
+    states: res.states,
+    ctx: res.ctx,
+    comp_stamp: cs1,
+    queued_stamp: res.qs,
+    comp_gen: comp_id,
+    round_gen: res.rgen,
+    evaluations: res.evals,
+    widenings: st.widenings,
+    narrowings: res.narrows,
+  )
+}
+
+/// Processes a `Seq(idx)` frame for context-backed WTO traversal.
+///
+/// ## Params
+/// - [rev]: Reversed CFG.
+/// - [wto]: Precomputed `WtoForest`.
+/// - [idx]: Current element index.
+/// - [ops]: [WtoCtxOps] table.
+/// - [ws]: Popped [CtxStack].
+/// - [transfer]: Context-threading transfer function.
+///
+/// ## Returns
+/// Updated [CtxStack].
+local step_ctx_seq(
+  rev: DiGraph,
+  wto: WtoForest,
+  idx: int,
+  ops: WtoCtxOps,
+  ws: CtxStack,
+  transfer: (int, [int], [int], [int]) -> (int, [int]),
+) -> CtxStack = if idx < 0 { ws } else {
+  nxt = get_int(wto.elem_next, idx, -1);
+  fk1 = if nxt >= 0 then ws.fk.push(0) else ws.fk;
+  fi1 = if nxt >= 0 then ws.fi.push(nxt) else ws.fi;
+  fr1 = if nxt >= 0 then ws.fr.push(0) else ws.fr;
+  if get_bool(wto.elem_is_comp, idx, false) {
+    CtxStack(st: ws.st, fk: fk1.push(1), fi: fi1.push(idx), fr: fr1.push(0))
+  } else {
+    v = get_int(wto.elem_head, idx, 0);
+    (val, c1) = transfer(v, digraph_succs(rev, v), ws.st.states, ws.st.ctx);
+    old = get_int(ws.st.states, v, 0);
+    c2 = if val != old then (ops.on_update)(v, val, c1) else c1;
+    st1 = ws.st with {
+      states = set_int(ws.st.states, v, val),
+      ctx = c2,
+      evaluations = ws.st.evaluations + 1,
+    };
+    CtxStack(st: st1, fk: fk1, fi: fi1, fr: fr1)
+  }
+};
+
+/// Processes an `AscendHead(idx, revisits)` frame for context-backed WTO traversal.
+///
+/// ## Params
+/// - [rev]: Reversed CFG.
+/// - [wto]: Precomputed `WtoForest`.
+/// - [idx]: Component index.
+/// - [revisits]: Prior head visit count.
+/// - [ops]: [WtoCtxOps] table.
+/// - [config]: Active `WtoConfig`.
+/// - [ws]: Popped [CtxStack].
+/// - [transfer]: Context-threading transfer function.
+///
+/// ## Returns
+/// Updated [CtxStack].
+local step_ctx_ascend_head(
+  rev: DiGraph,
+  wto: WtoForest,
+  idx: int,
+  revisits: int,
+  ops: WtoCtxOps,
+  config: WtoConfig,
+  ws: CtxStack,
+  transfer: (int, [int], [int], [int]) -> (int, [int]),
+) -> CtxStack {
+  head = get_int(wto.elem_head, idx, 0);
+  (nxt_v, c1) = transfer(head, digraph_succs(rev, head), ws.st.states, ws.st.ctx);
+  old = get_int(ws.st.states, head, 0);
+  (is_le, c2) = if revisits > 0 then (ops.is_leq)(nxt_v, old, c1) else (false, c1);
+  if revisits > 0 && is_le {
+    st1 = ws.st with { ctx = c2, evaluations = ws.st.evaluations + 1 };
+    if config.narrowing {
+      CtxStack(st: st1, fk: ws.fk.push(3), fi: ws.fi.push(idx), fr: ws.fr.push(revisits))
+    } else { CtxStack(st: st1, fk: ws.fk, fi: ws.fi, fr: ws.fr) }
+  } else {
+    do_widen = revisits > config.widen_delay;
+    (upd, c3) = if do_widen {
+      widen_round = revisits - config.widen_delay - 1;
+      (ops.widen_with)(old, nxt_v, config.landmarks, widen_round, c2)
+    } else { (ops.join)(old, nxt_v, c2) };
+    c4 = if upd != old then (ops.on_update)(head, upd, c3) else c3;
+    st1 = ws.st with {
+      states = set_int(ws.st.states, head, upd),
+      ctx = c4,
+      evaluations = ws.st.evaluations + 1,
+      widenings = ws.st.widenings + (if do_widen then 1 else 0),
+    };
+    body_hd = get_int(wto.child_head, idx, -1);
+    fk1 = ws.fk.push(2);
+    fi1 = ws.fi.push(idx);
+    fr1 = ws.fr.push(revisits + 1);
+    CtxStack(
+      st: st1,
+      fk: if body_hd >= 0 then fk1.push(0) else fk1,
+      fi: if body_hd >= 0 then fi1.push(body_hd) else fi1,
+      fr: if body_hd >= 0 then fr1.push(0) else fr1,
+    )
+  }
+}
+
+/// Runs the canonical Bourdoncle WTO fixpoint over a precomputed [wto] decomposition for a context-backed
+/// lattice.
+///
+/// Mirrors `wto_solver.rs::solve_precomputed_wto_with_ctx`.
+///
+/// ## Params
+/// - [g]: Forward CFG `DiGraph`.
+/// - [wto]: Precomputed `WtoForest`.
+/// - [ctx0]: Initial context state.
+/// - [ops]: [WtoCtxOps] table.
+/// - [config]: Active `WtoConfig`.
+/// - [transfer]: Transfer function `(node, preds, states, ctx) -> (next_val, next_ctx)`.
+///
+/// ## Returns
+/// Converged [WtoCtxReport].
+solve_precomputed_wto_with_ctx(
+  g: DiGraph,
+  wto: WtoForest,
+  ctx0: [int],
+  ops: WtoCtxOps,
+  config: WtoConfig,
+  transfer: (int, [int], [int], [int]) -> (int, [int]),
+) -> WtoCtxReport {
+  n = g.node_count;
+  rev = digraph_reverse(g);
+  (bot, c0) = (ops.bottom)(ctx0);
+  init_st = CtxRunState(
+    states: repeat_int(n, bot),
+    ctx: c0,
+    comp_stamp: repeat_int(n, 0),
+    queued_stamp: repeat_int(n, 0),
+    comp_gen: 0,
+    round_gen: 0,
+    evaluations: 0,
+    widenings: 0,
+    narrowings: 0,
+  );
+  init_ws = CtxStack(
+    st: init_st,
+    fk: if wto.root_head >= 0 then [0] else [],
+    fi: if wto.root_head >= 0 then [wto.root_head] else [],
+    fr: if wto.root_head >= 0 then [0] else [],
+  );
+  fin = loop {
+    initial .ws = init_ws;
+    while ws.fk.len > 0;
+    (fk0, kind) = pop_int(ws.fk);
+    (fi0, idx) = pop_int(ws.fi);
+    (fr0, rev_cnt) = pop_int(ws.fr);
+    popped = CtxStack(st: ws.st, fk: fk0, fi: fi0, fr: fr0);
+    if kind == 0 {
+      ws' = step_ctx_seq(rev, wto, idx, ops, popped, transfer);
+    } else if kind == 1 {
+      ws' = step_ctx_ascend_head(rev, wto, idx, rev_cnt, ops, config, popped, transfer);
+    } else if kind == 2 {
+      ws' = CtxStack(st: popped.st, fk: fk0.push(1), fi: fi0.push(idx), fr: fr0.push(rev_cnt));
+    } else {
+      st1 = step_ctx_narrow(g, rev, wto, idx, ops, popped.st, transfer);
+      ws' = CtxStack(st: st1, fk: popped.fk, fi: popped.fi, fr: popped.fr);
+    };
+  }.ws.st;
+  WtoCtxReport(
+    states: fin.states,
+    ctx: fin.ctx,
+    evaluations: fin.evaluations,
+    widenings: fin.widenings,
+    narrowings: fin.narrowings,
+  )
+}
+
+/// Computes the canonical Bourdoncle WTO fixpoint over vertices reachable from [entry] for a context-backed
+/// lattice (`solve_wto_with_ctx`).
+///
+/// ## Params
+/// - [g]: Forward CFG `DiGraph`.
+/// - [entry]: Entry vertex id.
+/// - [ctx0]: Initial context state.
+/// - [ops]: [WtoCtxOps] table.
+/// - [config]: Active `WtoConfig`.
+/// - [transfer]: Context-threading transfer function.
+///
+/// ## Returns
+/// [WtoCtxReport] or `#nodeOutOfBounds`.
+solve_wto_with_ctx(
+  g: DiGraph,
+  entry: int,
+  ctx0: [int],
+  ops: WtoCtxOps,
+  config: WtoConfig,
+  transfer: (int, [int], [int], [int]) -> (int, [int]),
+) -> WtoCtxReport | #nodeOutOfBounds = match bourdoncle_wto(g, entry) {
+  #nodeOutOfBounds -> #nodeOutOfBounds,
+  wto -> solve_precomputed_wto_with_ctx(g, wto, ctx0, ops, config, transfer),
+};
+
+/// Computes the canonical Bourdoncle WTO fixpoint over every vertex in [g] for a context-backed lattice
+/// (`solve_wto_all_with_ctx`).
+///
+/// ## Params
+/// - [g]: Forward CFG `DiGraph`.
+/// - [ctx0]: Initial context state.
+/// - [ops]: [WtoCtxOps] table.
+/// - [config]: Active `WtoConfig`.
+/// - [transfer]: Context-threading transfer function.
+///
+/// ## Returns
+/// Converged [WtoCtxReport].
+solve_wto_all_with_ctx(
+  g: DiGraph,
+  ctx0: [int],
+  ops: WtoCtxOps,
+  config: WtoConfig,
+  transfer: (int, [int], [int], [int]) -> (int, [int]),
+) -> WtoCtxReport = solve_precomputed_wto_with_ctx(g, bourdoncle_wto_all(g), ctx0, ops, config, transfer);

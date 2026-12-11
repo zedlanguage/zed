@@ -1,0 +1,436 @@
+//! Binary decoder, flat node arena, and scalar/carrier matchers for `ZEDTY\x01\x00\x00` dynamic type-test
+//! descriptors inside `zed/selfhost/kernel` (`zed/selfhost/kernel/type_test_dec.zed`).
+//!
+//! Mirrors `crates/zed-kernel/src/type_test_dec.rs` 1-to-1.
+
+import kernel.coll_store.{CollStore, coll_store_pbytes_root, coll_store_pvec_root};
+
+import kernel.family.{FamilyArena, family_get};
+
+import kernel.interval_set.{kernel_intervals_contains};
+
+import kernel.pmap.{pmap_to_entries};
+
+import kernel.value.{surface_eq};
+
+import kernel.value_types.{ClosedI64, FamilyEntry, ValArena, ValId, val_get};
+
+import num.error.{ord_is_gt, ord_is_lt};
+
+import num.float.{canon_f64_cmp, canon_f64_from_bits, canon_f64_is_nan};
+
+import num.int.{int_cmp, int_eq, int_from_zed};
+
+import num.int.convert.{int_to_i64};
+
+import num.int.ops.{int_rem_positive};
+
+/// Shared 8-byte wire magic matching `zed_zir::type_test::TYPE_TEST_SPEC_MAGIC` (`b"ZEDTY\x01\x00\x00"`).
+kernel_type_test_magic() -> [int] = [90, 69, 68, 84, 89, 1, 0, 0];
+
+/// Returns `true` when raw byte array [raw] begins with [kernel_type_test_magic].
+has_type_test_magic(raw: [int]) -> bool {
+  magic = kernel_type_test_magic();
+  if raw.len < 8 { false } else {
+    loop i {
+      initial .ok = true;
+      while ok && i < 8;
+      if (raw[i] else #outOfBounds -> -1) != (magic[i] else #outOfBounds -> -2) {
+        ok' = false;
+      };
+    }.ok
+  }
+}
+
+/// Decoded field entry `(sym_raw, pred_node)` of a `Record` type-test node.
+struct KRecordField { sym_raw: int, pred_node: int }
+
+/// Decoded node in a `ZEDTY\x01\x00\x00` descriptor (`type_test_dec.rs::KTypeNode`).
+type KTypeNode = #carrier(code: int)
+  | #boolLit(expected: bool)
+  | #intBound(has_lo: bool, lo: int, has_hi: bool, hi: int)
+  | #intMod(modulus: int, rem: int)
+  | #intSet(ivs: [ClosedI64])
+  | #floatBound(has_lo: bool, lo_bits: int, has_hi: bool, hi_bits: int, may_nan: bool)
+  | #atomTag(sym_raw: int)
+  | #atomBare(sym_raw: int)
+  | #atomPayload(tag: int, payload: int)
+  | #tuple(elem_nodes: [int])
+  | #record(fields: [KRecordField], open: bool)
+  | #array(elem_node: int)
+  | #union(items: [int])
+  | #inter(items: [int])
+  | #not(inner: int);
+
+/// Decoded `ZEDTY\x01\x00\x00` type-test descriptor (`type_test_dec.rs::KTypeSpec`).
+struct KTypeSpec { negated: bool, root: int, nodes: [KTypeNode] }
+
+/// Reads one unsigned byte at `b[c]`, returning `(val, c + 1)` or `#none`.
+local read_u8(b: [int], c: int) -> (int, int) | #none = if c < 0 || c >= b.len { #none } else {
+  (bitAnd(b[c] else #outOfBounds -> 0, 0xFF), c + 1)
+};
+
+/// Reads one little-endian unsigned 32-bit integer at `b[c..c+4]`.
+local read_u32(b: [int], c: int) -> (int, int) | #none = if c < 0 || c + 4 > b.len { #none } else {
+  b0 = bitAnd(b[c] else #outOfBounds -> 0, 0xFF);
+  b1 = bitAnd(b[c + 1] else #outOfBounds -> 0, 0xFF);
+  b2 = bitAnd(b[c + 2] else #outOfBounds -> 0, 0xFF);
+  b3 = bitAnd(b[c + 3] else #outOfBounds -> 0, 0xFF);
+  (bitOr(bitOr(b0, shl(b1, 8)), bitOr(shl(b2, 16), shl(b3, 24))), c + 4)
+};
+
+/// Reads one little-endian unsigned 64-bit integer at `b[c..c+8]`.
+local read_u64(b: [int], c: int) -> (int, int) | #none = if c < 0 || c + 8 > b.len { #none } else {
+  v = loop i {
+    initial .acc = 0;
+    while i < 8;
+    byte = bitAnd(b[c + i] else #outOfBounds -> 0, 0xFF);
+    acc' = bitOr(acc, shl(byte, i * 8));
+  }.acc;
+  (v, c + 8)
+};
+
+/// Reads one little-endian signed 64-bit integer at `b[c..c+8]`.
+local read_i64(b: [int], c: int) -> (int, int) | #none = match read_u64(b, c) {
+  #none -> #none,
+  (u, nc) -> (if u >= shl(1, 63) then u - shl(1, 64) else u, nc),
+};
+
+/// Reads a validated node index `< count`.
+local read_idx(b: [int], c: int, count: int) -> (int, int) | #none = match read_u32(b, c) {
+  #none -> #none,
+  (idx, nc) -> if idx >= 0 && idx < count then (idx, nc) else #none,
+};
+
+/// Reads a length-prefixed list of node indices `< count`.
+local read_idx_list(b: [int], c: int, count: int) -> ([int], int) | #none = match read_u32(b, c) {
+  #none -> #none,
+  (len, c1) -> if b.len - c1 < len * 4 { #none } else {
+    st = loop i {
+      initial .cur = c1;
+      initial .out: [int] = [];
+      initial .ok = true;
+      while ok && i < len;
+      match read_idx(b, cur, count) {
+        #none -> {
+          ok' = false;
+        },
+        (idx, nc) -> {
+          out' = out.push(idx);
+          cur' = nc;
+        },
+      };
+    };
+    if st.ok then (st.out, st.cur) else #none
+  },
+};
+
+/// Decodes a `KTypeNode::IntSet` payload (tag `4`).
+local decode_int_set(b: [int], c: int) -> (KTypeNode, int) | #none = match read_u32(b, c) {
+  #none -> #none,
+  (len, c1) -> if b.len - c1 < len * 16 { #none } else {
+    st = loop i {
+      initial .cur = c1;
+      initial .ivs: [ClosedI64] = [];
+      initial .ok = true;
+      while ok && i < len;
+      match read_i64(b, cur) {
+        #none -> {
+          ok' = false;
+        },
+        (lo, c2) -> match read_i64(b, c2) {
+          #none -> {
+            ok' = false;
+          },
+          (hi, c3) -> if lo > hi {
+            ok' = false;
+          } else {
+            ivs' = ivs.push(ClosedI64(lo:, hi:));
+            cur' = c3;
+          },
+        },
+      };
+    };
+    if st.ok then (#intSet(ivs: st.ivs), st.cur) else #none
+  },
+};
+
+/// Decodes a `KTypeNode::Record` payload (tag `10`).
+local decode_record(b: [int], c: int, count: int) -> (KTypeNode, int) | #none = match read_u8(b, c) {
+  #none -> #none,
+  (open_b, c1) -> match read_u32(b, c1) {
+    #none -> #none,
+    (len, c2) -> if b.len - c2 < len * 8 { #none } else {
+      st = loop i {
+        initial .cur = c2;
+        initial .fs: [KRecordField] = [];
+        initial .ok = true;
+        while ok && i < len;
+        match read_u32(b, cur) {
+          #none -> {
+            ok' = false;
+          },
+          (k, c3) -> match read_idx(b, c3, count) {
+            #none -> {
+              ok' = false;
+            },
+            (p, c4) -> {
+              fs' = fs.push(KRecordField(sym_raw: k, pred_node: p));
+              cur' = c4;
+            },
+          },
+        };
+      };
+      if st.ok then (#record(fields: st.fs, open: open_b != 0), st.cur) else #none
+    },
+  },
+};
+
+/// Decodes tags `0..=5` (scalar/numeric nodes) of a `ZEDTY` binary descriptor.
+local decode_node_scalar(tag: int, b: [int], c1: int) -> (KTypeNode, int) | #none = if tag == 0 {
+  match read_u8(b, c1) { #none -> #none, (code, c2) -> (#carrier(code:), c2) }
+} else if tag == 1 {
+  match read_u8(b, c1) { #none -> #none, (v, c2) -> (#boolLit(expected: v != 0), c2) }
+} else if tag == 2 {
+  match read_u8(b, c1) {
+    #none -> #none,
+    (f, c2) -> match read_i64(b, c2) {
+      #none -> #none,
+      (lo, c3) -> match read_i64(b, c3) {
+        #none -> #none,
+        (hi, c4) -> (#intBound(has_lo: bitAnd(f, 1) != 0, lo:, has_hi: bitAnd(f, 2) != 0, hi:), c4),
+      },
+    },
+  }
+} else if tag == 3 {
+  match read_i64(b, c1) {
+    #none -> #none,
+    (modulus, c2) -> match read_i64(b, c2) {
+      #none -> #none,
+      (rem, c3) -> if modulus > 0 && rem >= 0 && rem < modulus then (#intMod(modulus:, rem:), c3) else #none,
+    },
+  }
+} else if tag == 4 { decode_int_set(b, c1) } else {
+  match read_u8(b, c1) {
+    #none -> #none,
+    (f, c2) -> match read_u64(b, c2) {
+      #none -> #none,
+      (lo_bits, c3) -> match read_u64(b, c3) {
+        #none -> #none,
+        (hi_bits, c4) -> (
+          #floatBound(
+            has_lo: bitAnd(f, 1) != 0,
+            lo_bits:,
+            has_hi: bitAnd(f, 2) != 0,
+            hi_bits:,
+            may_nan: bitAnd(f, 4) != 0,
+          ),
+          c4,
+        ),
+      },
+    },
+  }
+};
+
+/// Decodes one `KTypeNode` from `b[c..]` (`type_test_dec.rs::decode_node`).
+local decode_node(b: [int], c: int, count: int) -> (KTypeNode, int) | #none = match read_u8(b, c) {
+  #none -> #none,
+  (tag, c1) -> if tag <= 5 { decode_node_scalar(tag, b, c1) } else if tag == 6 {
+    match read_u32(b, c1) { #none -> #none, (s, c2) -> (#atomTag(sym_raw: s), c2) }
+  } else if tag == 7 {
+    match read_u32(b, c1) { #none -> #none, (s, c2) -> (#atomBare(sym_raw: s), c2) }
+  } else if tag == 8 {
+    match read_u32(b, c1) {
+      #none -> #none,
+      (tag_s, c2) -> match read_idx(b, c2, count) {
+        #none -> #none,
+        (p, c3) -> (#atomPayload(tag: tag_s, payload: p), c3),
+      },
+    }
+  } else if tag == 9 {
+    match read_idx_list(b, c1, count) { #none -> #none, (xs, c2) -> (#tuple(elem_nodes: xs), c2) }
+  } else if tag == 10 { decode_record(b, c1, count) } else if tag == 11 {
+    match read_idx(b, c1, count) { #none -> #none, (e, c2) -> (#array(elem_node: e), c2) }
+  } else if tag == 12 {
+    match read_idx_list(b, c1, count) { #none -> #none, (xs, c2) -> (#union(items: xs), c2) }
+  } else if tag == 13 {
+    match read_idx_list(b, c1, count) { #none -> #none, (xs, c2) -> (#inter(items: xs), c2) }
+  } else if tag == 14 {
+    match read_idx(b, c1, count) { #none -> #none, (inner, c2) -> (#not(inner:), c2) }
+  } else { #none },
+};
+
+/// Decodes a complete `ZEDTY\x01\x00\x00` binary descriptor (`type_test_dec.rs::decode_spec`).
+decode_type_spec(bytes: [int]) -> KTypeSpec | #none = if bytes.len < 17 || !has_type_test_magic(bytes) {
+  #none
+} else {
+  negated = bitAnd(bytes[8] else #outOfBounds -> 0, 1) != 0;
+  match read_u32(bytes, 9) {
+    #none -> #none,
+    (root, _) -> match read_u32(bytes, 13) {
+      #none -> #none,
+      (count, _) -> if count == 0 || root >= count { #none } else {
+        st = loop i {
+          initial .cur = 17;
+          initial .nodes: [KTypeNode] = [];
+          initial .ok = true;
+          while ok && i < count;
+          match decode_node(bytes, cur, count) {
+            #none -> {
+              ok' = false;
+            },
+            (nd, nc) -> {
+              nodes' = nodes.push(nd);
+              cur' = nc;
+            },
+          };
+        };
+        if st.ok && st.cur == bytes.len then KTypeSpec(negated:, root:, nodes: st.nodes) else #none
+      },
+    },
+  }
+};
+
+/// Returns `true` when all entries in [entries] satisfy `k == v` under surface equality.
+local all_entries_self_eq(va: ValArena, entries: [FamilyEntry]) -> bool {
+  df = FamilyEntry(key: ValId(raw: 0), val: ValId(raw: 0));
+  loop i {
+    initial .ok = true;
+    while ok && i < entries.len;
+    e = entries[i] else #outOfBounds -> df;
+    if !surface_eq(va, e.key, e.val) {
+      ok' = false;
+    };
+  }.ok
+}
+
+/// Returns `true` iff [val] denotes a map-like value (`type_test_dec.rs::is_map_like_value`).
+local is_map_like_value(store: CollStore, families: FamilyArena, val: ValId) -> bool = match val_get(
+  store.vals,
+  val,
+) {
+  #family(_) -> true,
+  #lazy(fid) -> {
+    nd = family_get(families, fid);
+    if !nd.valid { false } else {
+      match nd.node {
+        #pmap(_) -> true,
+        #concrete(_, _) -> true,
+        #fam(_, _, _, _, _) -> true,
+        #map(_, _, _, _, _, _) -> true,
+        #reindex(_, _, _, _, _, _, _, _) -> true,
+        #discard(_, _, _, _, _, _, _) -> true,
+        #take(_, _) -> true,
+        #drop(_, _) -> true,
+        #slice(_, _, _) -> true,
+        _ -> false,
+      }
+    }
+  },
+  _ -> false,
+};
+
+/// Returns `true` iff [val] denotes a set-like value (`k == v` for every entry).
+local is_set_like_value(store: CollStore, families: FamilyArena, val: ValId) -> bool = match val_get(
+  store.vals,
+  val,
+) {
+  #family(entries) -> all_entries_self_eq(store.vals, entries),
+  #lazy(fid) -> {
+    nd = family_get(families, fid);
+    if !nd.valid { false } else {
+      match nd.node {
+        #pmap(root) -> all_entries_self_eq(store.vals, pmap_to_entries(store.pmaps, root)),
+        #concrete(entries, _) -> all_entries_self_eq(store.vals, entries),
+        _ -> false,
+      }
+    }
+  },
+  _ -> false,
+};
+
+/// Tests whether [val] matches carrier code `0..=16` (`type_test_dec.rs::matches_carrier`).
+matches_carrier(store: CollStore, families: FamilyArena, code: int, val: ValId) -> bool {
+  v = val_get(store.vals, val);
+  if code == 0 { match v { #unit -> true, _ -> false } } else if code == 1 {
+    match v { #bool(_) -> true, _ -> false }
+  } else if code == 2 { match v { #int(_) -> true, _ -> false } } else if code == 3 {
+    match v { #rat(_) -> true, _ -> false }
+  } else if code == 4 { match v { #f64(_) -> true, _ -> false } } else if code == 5 {
+    match v { #str(_) -> true, _ -> false }
+  } else if code == 6 {
+    match v { #bytes(_) -> true, #lazy(fid) -> coll_store_pbytes_root(store, fid).valid, _ -> false }
+  } else if code == 7 {
+    match v { #lazy(fid) -> coll_store_pvec_root(store, fid).valid, _ -> false }
+  } else if code == 8 { is_set_like_value(store, families, val) } else if code == 9 {
+    is_map_like_value(store, families, val)
+  } else if code == 10 {
+    match v {
+      #range(_) -> true,
+      #lazy(fid) -> {
+        nd = family_get(families, fid);
+        nd.valid && match nd.node { #range(_) -> true, _ -> false }
+      },
+      _ -> false,
+    }
+  } else if code == 11 { match v { #intervalSet(_) -> true, _ -> false } } else if code == 12 {
+    match v { #record(_) -> true, _ -> false }
+  } else if code == 13 { match v { #tuple(_) -> true, _ -> false } } else if code == 14 {
+    match v { #closure(_) -> true, _ -> false }
+  } else if code == 15 { match v { #atom(_, _) -> true, _ -> false } } else { code == 16 }
+}
+
+/// Tests whether [val] is an `#int` within optional `[lo, hi]` bounds (`matches_int_bound`).
+matches_int_bound(
+  va: ValArena,
+  val: ValId,
+  has_lo: bool,
+  lo: int,
+  has_hi: bool,
+  hi: int,
+) -> bool = match val_get(va, val) {
+  #int(n) -> (!has_lo || !ord_is_lt(int_cmp(n, int_from_zed(lo))))
+    && (!has_hi || !ord_is_gt(int_cmp(n, int_from_zed(hi)))),
+  _ -> false,
+};
+
+/// Tests whether [val] is an `#int` congruent to `rem (mod modulus)` (`matches_int_mod`).
+matches_int_mod(va: ValArena, val: ValId, modulus: int, rem: int) -> bool = match val_get(va, val) {
+  #int(n) -> if modulus <= 0 { false } else {
+    match int_rem_positive(n, int_from_zed(modulus)) {
+      #divByZero -> false,
+      #nonPositiveModulus -> false,
+      #negativeExponent -> false,
+      #negativeRoot -> false,
+      #nonPositiveDegree -> false,
+      #exponentOverflow(_) -> false,
+      #modulusOverflow(_) -> false,
+      #invalidFloat -> false,
+      r -> int_eq(r, int_from_zed(rem)),
+    }
+  },
+  _ -> false,
+};
+
+/// Tests whether [val] is an `#int` inside canonical closed `i64` interval set [ivs] (`matches_int_set`).
+matches_int_set(va: ValArena, val: ValId, ivs: [ClosedI64]) -> bool = match val_get(va, val) {
+  #int(n) -> match int_to_i64(n) { #none -> false, x -> kernel_intervals_contains(ivs, x) },
+  _ -> false,
+};
+
+/// Tests whether [val] is an `#f64` inside IEEE 754 `totalOrder` bounds (`matches_float_bound`).
+matches_float_bound(
+  va: ValArena,
+  val: ValId,
+  has_lo: bool,
+  lo_bits: int,
+  has_hi: bool,
+  hi_bits: int,
+  may_nan: bool,
+) -> bool = match val_get(va, val) {
+  #f64(f) -> if canon_f64_is_nan(f) { may_nan } else {
+    (!has_lo || !ord_is_lt(canon_f64_cmp(f, canon_f64_from_bits(lo_bits))))
+      && (!has_hi || !ord_is_gt(canon_f64_cmp(f, canon_f64_from_bits(hi_bits))))
+  },
+  _ -> false,
+};

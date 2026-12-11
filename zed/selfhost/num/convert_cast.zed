@@ -4,8 +4,6 @@
 //! Mirrors `crates/zed-num/src/convert_cast.rs` 1-to-1. As in the rest of this port, an `f32` value is
 //! carried as its raw 32-bit IEEE 754 bit pattern (`int`), so the `f32` casts carry a `_bits` suffix.
 
-import num.error.{ord_is_lt};
-
 import num.float.{
   F32_ABS_MASK,
   F32_POS_INF_BITS,
@@ -27,19 +25,22 @@ import num.int.{
   int_add,
   int_as_small,
   int_bit_len,
-  int_cmp,
   int_eq,
   int_from_zed,
   int_is_negative,
   int_is_zero,
+  int_mul,
   int_neg,
+  int_one,
   int_to_zed,
   int_zero,
 };
 
-import num.int.ops.{int_div_floor_nonzero, int_mod_floor_nonzero, int_shl, int_shr_mag};
+import num.int.ops.{int_pow_u32, int_shl, int_shr_mag};
 
 import num.rat.{Rat, rat_trunc};
+
+import num.rat.float_conv.{pack_ieee_from_ratio, rat_to_f32_rne_bits, rat_to_f64_rne};
 
 /// Truncates finite IEEE 754 `f64` [value] toward zero into an exact unbounded [Int].
 ///
@@ -204,97 +205,8 @@ int_to_f32_round_bits(value: Int) -> int = int_to_ieee_bits(value, 24, 127, 127)
 /// The quotient rounded toward zero.
 rat_to_int_trunc(value: Rat) -> Int = rat_trunc(value);
 
-/// Rounds the positive ratio `abs_num / abs_den`, known to lie in $[2^{exp}, 2^{exp+1})$, to IEEE bits.
-///
-/// Second half of `convert_cast.rs::rat_to_ieee_bits`, from the subnormal test onward.
-///
-/// ## Params
-/// - [abs_num]: Positive numerator.
-/// - [abs_den]: Positive denominator.
-/// - [neg]: Sign flag.
-/// - [exp]: Exact `floor(log2(abs_num / abs_den))`, with `min_sub - 1 <= exp <= max_exp`.
-/// - [sig_bits]: Significand precision (`53` or `24`).
-/// - [max_exp]: Largest unbiased exponent.
-/// - [bias]: Exponent bias.
-///
-/// ## Returns
-/// The rounded bit pattern.
-local round_ratio_bits(
-  abs_num: Int,
-  abs_den: Int,
-  neg: bool,
-  exp: int,
-  sig_bits: int[1..],
-  max_exp: int,
-  bias: int,
-) -> int {
-  exp_bits = exp_bits_for(sig_bits);
-  min_normal = 1 - bias;
-  min_sub = min_normal - (sig_bits - 1);
-  is_subnormal = exp < min_normal;
-  // Scale so the integer quotient carries `sig_bits` bits, or the subnormal fraction width below
-  // `min_normal`.
-  shift = if is_subnormal then -min_sub else sig_bits - 1 - exp;
-  scaled_num = if shift >= 0 then int_shl(abs_num, shift) else abs_num;
-  scaled_den = if shift >= 0 then abs_den else int_shl(abs_den, -shift);
-  // Both operands are positive, so floor division equals Rust's truncating `div_rem`.
-  mant = int_to_zed(int_div_floor_nonzero(scaled_num, scaled_den));
-  r = int_mod_floor_nonzero(scaled_num, scaled_den);
-  // Round half to even: compare twice the remainder with the divisor.
-  round_up = match int_cmp(int_add(r, r), scaled_den) {
-    #gt -> true,
-    #eq -> bitAnd(mant, 1) == 1,
-    #lt -> false,
-  };
-  m1 = if round_up then mant + 1 else mant;
-  frac_mask = shl(1, sig_bits - 1) - 1;
-  if is_subnormal {
-    // A subnormal that rounds up to `2^(sig_bits - 1)` becomes the smallest normal.
-    if m1 == shl(1, sig_bits - 1) { pack_ieee_bits(neg, 1, 0, sig_bits, exp_bits) } else {
-      pack_ieee_bits(neg, 0, bitAnd(m1, frac_mask), sig_bits, exp_bits)
-    }
-  } else if m1 == shl(1, sig_bits) {
-    // A carry out of the significand renormalizes, which can overflow to infinity.
-    if exp + 1 > max_exp { pack_ieee_bits(neg, shl(1, exp_bits) - 1, 0, sig_bits, exp_bits) } else {
-      pack_ieee_bits(neg, exp + 1 + bias, bitAnd(shr(m1, 1), frac_mask), sig_bits, exp_bits)
-    }
-  } else { pack_ieee_bits(neg, exp + bias, bitAnd(m1, frac_mask), sig_bits, exp_bits) }
-}
-
-/// Converts the exact ratio `num / den` to IEEE 754 bits with one RNE rounding.
-///
-/// Mirrors `convert_cast.rs::rat_to_ieee_bits`, including subnormals, ties, and overflow to `±Inf`.
-///
-/// ## Params
-/// - [num]: Numerator (any sign).
-/// - [den]: Nonzero denominator.
-/// - [sig_bits]: Significand precision (`53` or `24`).
-/// - [max_exp]: Largest unbiased exponent.
-/// - [bias]: Exponent bias.
-///
-/// ## Returns
-/// The rounded bit pattern (`0` for a zero numerator).
-local rat_to_ieee_bits(num: Int, den: Int, sig_bits: int[1..], max_exp: int, bias: int) -> int {
-  exp_bits = exp_bits_for(sig_bits);
-  if int_is_zero(num) { 0 } else {
-    neg = int_is_negative(num);
-    abs_num = int_abs(num);
-    abs_den = int_abs(den);
-    // The bit-length difference is `floor(log2(|num / den|))` or one more; one comparison settles it.
-    exp0 = int_bit_len(abs_num) - int_bit_len(abs_den);
-    below = if exp0 >= 0 { ord_is_lt(int_cmp(abs_num, int_shl(abs_den, exp0))) } else {
-      ord_is_lt(int_cmp(int_shl(abs_num, -exp0), abs_den))
-    };
-    exp = if below then exp0 - 1 else exp0;
-    // Below half the smallest subnormal `2^min_sub`, the value rounds to a signed zero.
-    underflow = exp < 1 - bias - (sig_bits - 1) - 1;
-    if exp > max_exp { pack_ieee_bits(neg, shl(1, exp_bits) - 1, 0, sig_bits, exp_bits) } else if underflow {
-      pack_ieee_bits(neg, 0, 0, sig_bits, exp_bits)
-    } else { round_ratio_bits(abs_num, abs_den, neg, exp, sig_bits, max_exp, bias) }
-  }
-}
-
-/// Converts exact canonical [value] to IEEE 754 `f64` (round to nearest, ties to even).
+/// Converts exact canonical [value] to IEEE 754 `f64` (round to nearest, ties to even) in
+/// $O(\text{bit\_len})$ time with $O(1)$ zero-shift exit for out-of-range exponents.
 ///
 /// Mirrors `convert_cast.rs::rat_to_f64_round`.
 ///
@@ -303,9 +215,10 @@ local rat_to_ieee_bits(num: Int, den: Int, sig_bits: int[1..], max_exp: int, bia
 ///
 /// ## Returns
 /// The correctly rounded `f64`, including subnormals and `±Inf`.
-rat_to_f64_round(value: Rat) -> f64 = f64_from_bits(rat_to_ieee_bits(value.num, value.den, 53, 1023, 1023));
+rat_to_f64_round(value: Rat) -> f64 = rat_to_f64_rne(value);
 
-/// Converts exact canonical [value] to IEEE 754 `f32` bits with a single RNE rounding.
+/// Converts exact canonical [value] to IEEE 754 `f32` bits with a single RNE rounding in $O(\text{bit\_len})$
+/// time.
 ///
 /// Mirrors `convert_cast.rs::rat_to_f32_round`.
 ///
@@ -314,7 +227,199 @@ rat_to_f64_round(value: Rat) -> f64 = f64_from_bits(rat_to_ieee_bits(value.num, 
 ///
 /// ## Returns
 /// The correctly rounded 32-bit `f32` bit pattern.
-rat_to_f32_round_bits(value: Rat) -> int = rat_to_ieee_bits(value.num, value.den, 24, 127, 127);
+rat_to_f32_round_bits(value: Rat) -> int = rat_to_f32_rne_bits(value);
+
+/// Parses a non-empty ASCII decimal digit slice into a non-negative [Int] using 9-digit chunks.
+local parse_dec_bytes_int(bs: Bytes, start: int, end: int) -> Int {
+  chunk_base = int_from_zed(1000000000);
+  loop {
+    initial pos = start;
+    initial .acc = int_zero();
+    while pos < end;
+    lim = if pos + 9 < end then pos + 9 else end;
+    c = loop {
+      initial j = pos;
+      initial .v = 0;
+      initial .mul = 1;
+      while j < lim;
+      v' = v * 10 + (bs.get(j) else #outOfBounds -> 48) - 48;
+      mul' = mul * 10;
+      j' = j + 1;
+    };
+    scale = if lim - pos == 9 then chunk_base else int_from_zed(c.mul);
+    acc' = int_add(int_mul(acc, scale), int_from_zed(c.v));
+    pos' = lim;
+  }.acc
+}
+
+/// Parses a strict base-10 integer string (`convert_cast.rs::parse_int_str`, `design/06-04 §4.3(6)`).
+parse_int_str(raw: Utf8String) -> Int | #none {
+  bs = raw.bytes();
+  n = bs.len;
+  if n == 0 { #none } else {
+    b0 = bs.get(0) else #outOfBounds -> 0;
+    (neg, start) = if b0 == 45 { (true, 1) } else if b0 == 43 { (false, 1) } else { (false, 0) };
+    dlen = n - start;
+    if dlen <= 0 { #none } else {
+      all_dig = loop i {
+        initial .ok = true;
+        while i < dlen && ok;
+        b = bs.get(start + i) else #outOfBounds -> 0;
+        if b < 48 || b > 57 {
+          ok' = false;
+        };
+      }.ok;
+      if !all_dig { #none } else if dlen <= 18 {
+        acc = loop i {
+          initial .v = 0;
+          while i < dlen;
+          v' = v * 10 + (bs.get(start + i) else #outOfBounds -> 48) - 48;
+        }.v;
+        int_from_zed(if neg then -acc else acc)
+      } else {
+        mag = parse_dec_bytes_int(bs, start, n);
+        if neg && !int_is_zero(mag) then int_neg(mag) else mag
+      }
+    }
+  }
+}
+
+/// State threaded while scanning mantissa digits for [parse_f64_str].
+local struct DecMantState { digits: [int], exp_shift: int, sticky: bool }
+
+/// Feeds one ASCII decimal digit [b] into [st] (`convert_cast.rs::push_dec_digit`).
+local push_dec_digit(st: DecMantState, b: int, after_dot: bool) -> DecMantState = if st.digits.len == 0
+  && b == 48 { if after_dot then st with { exp_shift = st.exp_shift - 1 } else st } else if st.digits.len
+  < 770 {
+  DecMantState(
+    digits: st.digits.push(b),
+    exp_shift: if after_dot then st.exp_shift - 1 else st.exp_shift,
+    sticky: st.sticky,
+  )
+} else {
+  DecMantState(
+    digits: st.digits,
+    exp_shift: if !after_dot then st.exp_shift + 1 else st.exp_shift,
+    sticky: st.sticky || b != 48,
+  )
+};
+
+/// Parses an optional `e`/`E` decimal exponent starting at `bs[pos]` (`parse_opt_dec_exp`).
+local parse_opt_dec_exp(bs: Bytes, pos: int) -> (int, int) | #none {
+  n = bs.len;
+  if pos >= n { (pos, 0) } else {
+    c = bs.get(pos) else #outOfBounds -> 0;
+    if c != 101 && c != 69 { (pos, 0) } else {
+      i1 = pos + 1;
+      (exp_neg, i2) = if i1 < n {
+        sb = bs.get(i1) else #outOfBounds -> 0;
+        if sb == 45 { (true, i1 + 1) } else if sb == 43 { (false, i1 + 1) } else { (false, i1) }
+      } else { (false, i1) };
+      scanned = loop {
+        initial .idx = i2;
+        initial .mag = 0;
+        while idx < n
+          && (bs.get(idx) else #outOfBounds -> 0) >= 48
+          && (bs.get(idx) else #outOfBounds -> 0) <= 57;
+        d = (bs.get(idx) else #outOfBounds -> 48) - 48;
+        nxt = mag * 10 + d;
+        mag' = if nxt > 1000000000 then 1000000000 else nxt;
+        idx' = idx + 1;
+      };
+      if scanned.idx == i2 { #none } else { (scanned.idx, if exp_neg then -scanned.mag else scanned.mag) }
+    }
+  }
+}
+
+/// Converts trimmed ASCII digit bytes [digits] into a positive [Int] in base-$10^9$ chunks.
+local digits_arr_to_int(digits: [int]) -> Int {
+  n = digits.len;
+  chunk_base = int_from_zed(1000000000);
+  loop {
+    initial pos = 0;
+    initial .acc = int_zero();
+    while pos < n;
+    lim = if pos + 9 < n then pos + 9 else n;
+    c = loop {
+      initial j = pos;
+      initial .v = 0;
+      initial .mul = 1;
+      while j < lim;
+      v' = v * 10 + (digits[j] else #outOfBounds -> 48) - 48;
+      mul' = mul * 10;
+      j' = j + 1;
+    };
+    scale = if lim - pos == 9 then chunk_base else int_from_zed(c.mul);
+    acc' = int_add(int_mul(acc, scale), int_from_zed(c.v));
+    pos' = lim;
+  }.acc
+}
+
+/// Rounds non-empty parsed mantissa [digits0] and exponent [net_exp0] to finite signed `f64`.
+local finish_parse_f64_digits(neg: bool, digits0: [int], net_exp0: int) -> f64 | #none {
+  sci_exp = net_exp0 + digits0.len - 1;
+  if sci_exp > 309 { #none } else if sci_exp < -325 { f64_from_bits(if neg then shl(1, 63) else 0) } else {
+    trimmed = loop {
+      initial .ds = digits0;
+      initial .ne = net_exp0;
+      while ds.len > 1 && (ds[ds.len - 1] else #outOfBounds -> 0) == 48;
+      ds' = ds.slice(0, ds.len - 1);
+      ne' = ne + 1;
+    };
+    mag = digits_arr_to_int(trimmed.ds);
+    ten = int_from_zed(10);
+    (num, den) = if trimmed.ne >= 0 { (int_mul(mag, int_pow_u32(ten, trimmed.ne)), int_one()) } else {
+      (mag, int_pow_u32(ten, -trimmed.ne))
+    };
+    sign = if neg then shl(1, 63) else 0;
+    bits = bitOr(sign, pack_ieee_from_ratio(num, den, 53, -1022, 1023, 1023));
+    if bitAnd(bits, F64_POS_INF_BITS) == F64_POS_INF_BITS then #none else f64_from_bits(bits)
+  }
+}
+
+/// Parses a strict finite decimal IEEE-754 `f64` string (`convert_cast.rs::parse_f64_str`).
+parse_f64_str(raw: Utf8String) -> f64 | #none {
+  bs = raw.bytes();
+  n = bs.len;
+  if n == 0 { #none } else {
+    b0 = bs.get(0) else #outOfBounds -> 0;
+    (neg, i0) = if b0 == 45 { (true, 1) } else if b0 == 43 { (false, 1) } else { (false, 0) };
+    p1 = loop {
+      initial .i = i0;
+      initial .st = DecMantState(digits: [], exp_shift: 0, sticky: false);
+      initial .saw = false;
+      while i < n && (bs.get(i) else #outOfBounds -> 0) >= 48 && (bs.get(i) else #outOfBounds -> 0) <= 57;
+      b = bs.get(i) else #outOfBounds -> 48;
+      st' = push_dec_digit(st, b, false);
+      saw' = true;
+      i' = i + 1;
+    };
+    p2 = if p1.i < n && (bs.get(p1.i) else #outOfBounds -> 0) == 46 {
+      loop {
+        initial .i = p1.i + 1;
+        initial .st = p1.st;
+        initial .saw = p1.saw;
+        while i < n && (bs.get(i) else #outOfBounds -> 0) >= 48 && (bs.get(i) else #outOfBounds -> 0) <= 57;
+        b = bs.get(i) else #outOfBounds -> 48;
+        st' = push_dec_digit(st, b, true);
+        saw' = true;
+        i' = i + 1;
+      }
+    } else { p1 };
+    if !p2.saw { #none } else {
+      match parse_opt_dec_exp(bs, p2.i) {
+        #none -> #none,
+        (end_i, exp10) -> if end_i != n { #none } else if p2.st.digits.len == 0 {
+          f64_from_bits(if neg then shl(1, 63) else 0)
+        } else {
+          ds = if p2.st.sticky then p2.st.digits.push(49) else p2.st.digits;
+          esh = if p2.st.sticky then p2.st.exp_shift - 1 else p2.st.exp_shift;
+          finish_parse_f64_digits(neg, ds, exp10 + esh)
+        },
+      }
+    }
+  }
+}
 
 /// Formats [value] canonically for `Utf8String(x: f64)`: `NaN`, `inf`, `-inf`, or shortest `Display`.
 ///

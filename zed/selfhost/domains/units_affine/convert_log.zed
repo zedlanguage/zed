@@ -191,8 +191,10 @@ local fold_radical_product(ratio_exp: BaseExpansion, d_int: int) -> OptRat {
 /// Present `OptRat` with exact shift $\log_{\text{base}}(\text{ratio})$, or absent `OptRat`.
 local exact_log_base_rat(base: LogBase, ratio_exp: BaseExpansion) -> OptRat = if !rat_is_zero(
   ratio_exp.pi_power,
-) { opt_rat_none() } else if ratio_exp.fractional_factors.len() == 0
-  && rat_is_one(ratio_exp.rational_factor) { opt_rat_some(rat_zero()) } else {
+) { opt_rat_none() } else if match bexp_rational_ratio_to(ratio_exp, bexp_one()) {
+  #none -> false,
+  r -> rat_is_one(r),
+} { opt_rat_some(rat_zero()) } else {
   base_int = match base { #natural -> 0, #base2 -> 2, #base10 -> 10 };
   if base_int == 0 { opt_rat_none() } else {
     d_int = common_radical_lcm(ratio_exp.fractional_factors);

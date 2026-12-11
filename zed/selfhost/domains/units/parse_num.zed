@@ -249,39 +249,58 @@ parse_unit_power(cur: Cursor) -> PowerParseResult = if cur_peek_cp(cur) == 40 {
   }
 };
 
-/// Removes all occurrences of [needle] by replacing them with [repl] until fixpoint.
+/// Repeats ASCII space `" "` [count] times in $O(\text{count})$ time.
 ///
 /// ## Params
-/// - [input]: Source string.
-/// - [needle]: Two-character pattern (`" /"` or `"/ "`).
-/// - [repl]: Shorter replacement (`"/"`).
+/// - [count]: Non-negative number of spaces.
 ///
 /// ## Returns
-/// Rewritten string containing zero occurrences of [needle].
-local replace_until_clean(input: Utf8String, needle: Utf8String, repl: Utf8String) -> Utf8String = loop {
-  initial .cur = input;
-  initial done = false;
-  while !done;
-  idx = str_find_substr_char(cur, needle);
-  if idx < 0 {
-    done' = true;
-  } else {
-    nlen = needle.len();
-    clen = cur.len();
-    cur' = cur.slice(0, idx) ++ repl ++ cur.slice(idx + nlen, clen);
-  };
-}.cur;
+/// String consisting of [count] ASCII spaces.
+local repeat_spaces(count: int) -> Utf8String = loop i {
+  initial .s = "";
+  while i < count;
+  s' = s ++ " ";
+}.s;
 
-/// Collapses all illegal spaces immediately before or after `/` for closed repair hints.
+/// Collapses all illegal spaces immediately before or after `/` in a single $O(n)$ scan for closed repair
+/// hints.
+///
+/// Mirrors `units/parse_num.rs::collapse_slash_spaces`.
 ///
 /// ## Params
 /// - [input]: Original `UnitText` string containing spaces around `/`.
 ///
 /// ## Returns
-/// Repaired string with `" /"` and `"/ "` normalized to `"/"`.
+/// Repaired string with spaces adjacent to `/` removed.
 collapse_slash_spaces(input: Utf8String) -> Utf8String {
-  s1 = replace_until_clean(input, " /", "/");
-  replace_until_clean(s1, "/ ", "/")
+  blen = input.byte_len();
+  st = loop {
+    initial bpos = 0;
+    initial .out = "";
+    initial .pending_spaces = 0;
+    initial .after_slash = false;
+    while bpos < blen;
+    d = utf8_decode_at(input, bpos);
+    if d.width <= 0 {
+      bpos' = blen;
+    } else {
+      bpos' = bpos + d.width;
+      if d.cp == 32 {
+        if !after_slash {
+          pending_spaces' = pending_spaces + 1;
+        };
+      } else if d.cp == 47 {
+        pending_spaces' = 0;
+        after_slash' = true;
+        out' = out ++ "/";
+      } else {
+        out' = out ++ repeat_spaces(pending_spaces) ++ cp_to_str(d.cp);
+        pending_spaces' = 0;
+        after_slash' = false;
+      };
+    };
+  };
+  st.out ++ repeat_spaces(st.pending_spaces)
 }
 
 /// Wraps an unparenthesized multi-factor denominator in parentheses while keeping any trailing `" #kind"`

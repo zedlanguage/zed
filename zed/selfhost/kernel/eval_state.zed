@@ -5,7 +5,7 @@
 
 import hash.digest.{Digest, digest_zero};
 
-import intern.interner.{StringInterner};
+import intern.interner.{StringInterner, SymId};
 
 import kernel.coll_store.{CollStore, coll_store_from_vals};
 
@@ -16,13 +16,18 @@ import kernel.eval_types.{
   CacheUndo,
   EvalConfig,
   FuncFuelTable,
+  FuncMemoTable,
   OptFixDiscovery,
   OptFixTrace,
   OptFuncFuel,
+  OptFuncMemo,
   OptProvenance,
   func_fuel_state_new,
   func_fuel_table_is_empty,
   func_fuel_table_new,
+  func_memo_state_new,
+  func_memo_table_is_empty,
+  func_memo_table_new,
   opt_fix_disc_none,
 };
 
@@ -38,7 +43,7 @@ import kernel.lineage.{LineageMap, lineage_new};
 
 import kernel.lineage_hooks.{prov_new};
 
-import kernel.port.{MemoryPorts};
+import kernel.port.{MemoryPorts, PortsValRes, ports_sync};
 
 import kernel.prim_str_ext.{store_pvec_vals};
 
@@ -50,8 +55,11 @@ import kernel.value_types.{FamilyId, PureRegionCtx, PureRegionKind, ValArena, Va
 
 import num.error.{Ord, ord_is_gt};
 
+/// Result of a host-supplied persistent `StoreOp` evaluator callback.
+type StoreEvalRes = #ok(va: ValArena, st: Map(Utf8String, ValId), val: ValId) | #err(err: KernelError);
+
 /// Mutable evaluation session owning the lexical environment, lazy family arena, collection store, port host,
-/// provenance tracker, and fuel/fixpoint state (`eval.rs::EvalSession`).
+/// provenance tracker, and fuel/memo/fixpoint state (`eval.rs::EvalSession`).
 struct EvalSession {
   arena: TermArena,
   store: CollStore,
@@ -75,8 +83,26 @@ struct EvalSession {
   intrinsic_fv_cache: Map(int, [int]),
   provenance: OptProvenance,
   func_fuel: OptFuncFuel,
+  func_memo: OptFuncMemo,
   codec_enabled: bool,
   codec_eval: (ValArena, int, int, ValId, BuiltinAtoms) -> ValRes,
+  dbsp_enabled: bool,
+  dbsp_eval: (ValArena, int, ValId, ValId, ValId, BuiltinAtoms) -> ValRes,
+  grammar_enabled: bool,
+  grammar_eval: (ValArena, int, [int], int, [ValId], BuiltinAtoms) -> ValRes,
+  store_enabled: bool,
+  ext_store_state: Map(Utf8String, ValId),
+  store_eval: (
+    ValArena,
+    Map(Utf8String, ValId),
+    int,
+    [int],
+    [ValId],
+    BuiltinAtoms,
+    OptInterner,
+  ) -> StoreEvalRes,
+  port_sync_enabled: bool,
+  port_sync: (ValArena, MemoryPorts, SymId, int, [ValId], [ValId], BuiltinAtoms) -> PortsValRes,
 }
 
 /// Default placeholder codec evaluator returning `#typeMismatch(#codecApply)`.
@@ -87,6 +113,48 @@ local default_codec_eval(
   _val: ValId,
   _atoms: BuiltinAtoms,
 ) -> ValRes = #err(#typeMismatch(#codecApply));
+
+/// Default placeholder DBSP evaluator returning `#typeMismatch(#dbspApply)`.
+local default_dbsp_eval(
+  _va: ValArena,
+  _op: int,
+  _a: ValId,
+  _b: ValId,
+  _c: ValId,
+  _atoms: BuiltinAtoms,
+) -> ValRes = #err(#typeMismatch(#dbspApply));
+
+/// Default placeholder grammar evaluator returning `#typeMismatch(#grammarParse)`.
+local default_grammar_eval(
+  _va: ValArena,
+  _op: int,
+  _blob: [int],
+  _rule_idx: int,
+  _rest: [ValId],
+  _atoms: BuiltinAtoms,
+) -> ValRes = #err(#typeMismatch(#grammarParse));
+
+/// Default placeholder store evaluator returning `#typeMismatch(#storeOp)`.
+local default_store_eval(
+  _va: ValArena,
+  _st: Map(Utf8String, ValId),
+  _op: int,
+  _sym_blob: [int],
+  _rest: [ValId],
+  _atoms: BuiltinAtoms,
+  _it: OptInterner,
+) -> StoreEvalRes = #err(#typeMismatch(#storeOp));
+
+/// Default placeholder synchronous port evaluator forwarding to `ports_sync`.
+local default_port_sync(
+  va: ValArena,
+  ports: MemoryPorts,
+  port: SymId,
+  op: int,
+  args: [ValId],
+  kp: [ValId],
+  atoms: BuiltinAtoms,
+) -> PortsValRes = ports_sync(ports, va, port, op, args, kp, atoms);
 
 /// Creates a fresh [EvalSession] (`EvalSession::new`).
 eval_session_new(
@@ -119,8 +187,18 @@ eval_session_new(
   intrinsic_fv_cache: Map(),
   provenance: OptProvenance(active: false, tracker: prov_new(digest_zero())),
   func_fuel: OptFuncFuel(active: false, state: func_fuel_state_new(func_fuel_table_new())),
+  func_memo: OptFuncMemo(active: false, state: func_memo_state_new(func_memo_table_new())),
   codec_enabled: false,
   codec_eval: default_codec_eval,
+  dbsp_enabled: false,
+  dbsp_eval: default_dbsp_eval,
+  grammar_enabled: false,
+  grammar_eval: default_grammar_eval,
+  store_enabled: false,
+  ext_store_state: Map(),
+  store_eval: default_store_eval,
+  port_sync_enabled: false,
+  port_sync: default_port_sync,
 );
 
 /// Attaches a canonical [StringInterner] to [s] (`EvalSession::with_interner`).
@@ -157,6 +235,51 @@ eval_session_with_codec(
   s: EvalSession,
   codec_eval: (ValArena, int, int, ValId, BuiltinAtoms) -> ValRes,
 ) -> EvalSession = s with { codec_enabled = true, codec_eval = codec_eval };
+
+/// Attaches a per-function `@memoized` cache table to [s] (`EvalSession::with_func_memo`).
+eval_session_with_func_memo(
+  s: EvalSession,
+  table: FuncMemoTable,
+) -> EvalSession = if func_memo_table_is_empty(table) { s } else {
+  s with { func_memo = OptFuncMemo(active: true, state: func_memo_state_new(table)) }
+};
+
+/// Returns `(hits, misses)` recorded by `@memoized` calls in [s] (`EvalSession::memo_stats`).
+eval_session_memo_stats(s: EvalSession) -> (int, int) = if s.func_memo.active {
+  (s.func_memo.state.hits, s.func_memo.state.misses)
+} else { (0, 0) };
+
+/// Installs a custom `DbspApply` callback on [s].
+eval_session_with_dbsp(
+  s: EvalSession,
+  dbsp_eval: (ValArena, int, ValId, ValId, ValId, BuiltinAtoms) -> ValRes,
+) -> EvalSession = s with { dbsp_enabled = true, dbsp_eval = dbsp_eval };
+
+/// Installs a custom `ZUG1` grammar callback on [s].
+eval_session_with_grammar(
+  s: EvalSession,
+  grammar_eval: (ValArena, int, [int], int, [ValId], BuiltinAtoms) -> ValRes,
+) -> EvalSession = s with { grammar_enabled = true, grammar_eval = grammar_eval };
+
+/// Installs a custom persistent `StoreOp` callback on [s].
+eval_session_with_store(
+  s: EvalSession,
+  store_eval: (
+    ValArena,
+    Map(Utf8String, ValId),
+    int,
+    [int],
+    [ValId],
+    BuiltinAtoms,
+    OptInterner,
+  ) -> StoreEvalRes,
+) -> EvalSession = s with { store_enabled = true, store_eval = store_eval };
+
+/// Installs a custom `PortOp::Sync` callback on [s].
+eval_session_with_port_sync(
+  s: EvalSession,
+  port_sync: (ValArena, MemoryPorts, SymId, int, [ValId], [ValId], BuiltinAtoms) -> PortsValRes,
+) -> EvalSession = s with { port_sync_enabled = true, port_sync = port_sync };
 
 /// Extracts the recorded [LineageMap] from [s] (`EvalSession::take_lineage`).
 eval_session_lineage(s: EvalSession) -> LineageMap = if s.provenance.active {

@@ -45,20 +45,34 @@ local max_direct_root_den() -> int = 32;
 /// `1024`.
 local max_direct_pow_num() -> int = 1024;
 
-/// Rounds a `BigFloat` to the nearest signed 64-bit integer matching Rust `BigFloat::round_to_i64`.
+/// Rounds a `BigFloat` to the nearest signed 64-bit integer matching Rust `BigFloat::round_to_i64`
+/// (saturating at `i64::MIN`/`i64::MAX` for `top_exp >= 63` and shifting left for `exp >= 0`).
+///
+/// Mirrors `units_affine/bigfloat.rs::BigFloat::round_to_i64`.
 ///
 /// ## Params
-/// - [x]: Input `BigFloat` (called from [bf_exp] on `self / ln2` with `exp < 0`).
+/// - [x]: Input `BigFloat`.
 ///
 /// ## Returns
-/// Rounded signed integer.
-local bf_round_to_i64(x: BigFloat) -> int = if x.mant == 0 || bf_top_exp(x) < -1 { 0 } else {
-  s = if -x.exp > 1 then -x.exp else 1;
-  half = int_pow2(s - 1);
-  d = int_pow2(s);
-  mag = div_euclid(x.mant + half, d) else #divByZero -> 0;
-  if x.neg then -mag else mag
-};
+/// Rounded signed 64-bit integer.
+bf_round_to_i64(x: BigFloat) -> int {
+  i64_max = 9223372036854775807;
+  i64_min = -9223372036854775808;
+  if x.mant == 0 || bf_top_exp(x) < -1 { 0 } else if bf_top_exp(x) >= 63 {
+    if x.neg then i64_min else i64_max
+  } else if x.exp >= 0 {
+    shifted = x.mant * int_pow2(x.exp);
+    v = if shifted > i64_max then i64_max else shifted;
+    if x.neg then -v else v
+  } else {
+    s = -x.exp;
+    half = int_pow2(s - 1);
+    d = int_pow2(s);
+    mag = div_euclid(x.mant + half, d) else #divByZero -> 0;
+    v = if mag > i64_max then i64_max else mag;
+    if x.neg then -v else v
+  }
+}
 
 /// Natural logarithm $\ln(x)$ of a strictly positive `BigFloat` at ~160-bit precision.
 ///

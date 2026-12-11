@@ -205,7 +205,9 @@ witness_is_affine(witness: InjectivityWitness) -> bool = loop {
   };
 }.ok;
 
-/// Exact structural equality for two `WitnessVal` values.
+/// Iterative exact structural equality for two `WitnessVal` values (zero native recursion).
+///
+/// Mirrors `injective/eval.rs::witness_val_eq`.
 ///
 /// ## Params
 /// - [a]: Left witness value.
@@ -213,14 +215,41 @@ witness_is_affine(witness: InjectivityWitness) -> bool = loop {
 ///
 /// ## Returns
 /// `true` iff [a] and [b] are structurally equal.
-witness_val_eq(a: WitnessVal, b: WitnessVal) -> bool = match a {
-  #wInt(va) -> match b { #wInt(vb) -> va == vb, _ -> false },
-  #wRat(ra) -> match b { #wRat(rb) -> rat_eq(ra, rb), _ -> false },
-  #wOpaqueIdx(ia) -> match b { #wOpaqueIdx(ib) -> ia == ib, _ -> false },
-  #wTag(ta, pa) -> match b { #wTag(tb, pb) -> ta == tb && witness_val_eq(pa, pb), _ -> false },
-  #wTuple(va) -> match b { #wTuple(vb) -> witness_vec_eq(va, vb), _ -> false },
-  #wOpaqueVal -> match b { #wOpaqueVal -> true, _ -> false },
-};
+witness_val_eq(a: WitnessVal, b: WitnessVal) -> bool {
+  empty_pairs: [(WitnessVal, WitnessVal)] = [];
+  loop {
+    initial stack: [(WitnessVal, WitnessVal)] = [(a, b)];
+    initial .eq = true;
+    while eq && stack.len() > 0;
+    (rest, pair) = stack.pop() else #empty -> (empty_pairs, (#wOpaqueVal, #wOpaqueVal));
+    (lhs, rhs) = pair;
+    (next_eq, next_st) = match lhs {
+      #wInt(va) -> match rhs { #wInt(vb) -> (va == vb, rest), _ -> (false, rest) },
+      #wRat(ra) -> match rhs { #wRat(rb) -> (rat_eq(ra, rb), rest), _ -> (false, rest) },
+      #wOpaqueIdx(ia) -> match rhs { #wOpaqueIdx(ib) -> (ia == ib, rest), _ -> (false, rest) },
+      #wTag(ta, pa) -> match rhs {
+        #wTag(tb, pb) -> if ta == tb then (true, rest.push((pa, pb))) else (false, rest),
+        _ -> (false, rest),
+      },
+      #wTuple(xs) -> match rhs {
+        #wTuple(ys) -> if xs.len() != ys.len() { (false, rest) } else {
+          pushed = loop i {
+            initial .st = rest;
+            while i < xs.len();
+            vx = xs[i] else #outOfBounds -> #wOpaqueVal;
+            vy = ys[i] else #outOfBounds -> #wOpaqueVal;
+            st' = st.push((vx, vy));
+          }.st;
+          (true, pushed)
+        },
+        _ -> (false, rest),
+      },
+      #wOpaqueVal -> match rhs { #wOpaqueVal -> (true, rest), _ -> (false, rest) },
+    };
+    eq' = next_eq;
+    stack' = next_st;
+  }.eq
+}
 
 /// Elementwise structural equality for two `WitnessVal` arrays.
 ///

@@ -239,17 +239,189 @@ local coord_int(coords: [WitnessVal], coord: int) -> (bool, int) = if coord < 0 
   (false, 0)
 } else { match coords[coord] { #wInt(v) -> (true, v), _ -> (false, 0) } };
 
-/// Evaluates [expr] at [coords] and unwraps an exact integer result.
+/// Work item for iterative [eval_key_expr] evaluation (zero native recursion).
+///
+/// Mirrors `injective/eval.rs::EvalStep`.
+///
+/// ## Variants
+/// - [#enter]: Evaluate subexpression `expr`.
+/// - [#finishTag]: Wrap top value in `#wTag(tag_id:, payload:)`.
+/// - [#finishTuple]: Pop top `len` values into `#wTuple`.
+/// - [#finishMod]: Apply Euclidean modulo by `modulus` to top integer value.
+/// - [#finishDiv]: Apply Euclidean division by `divisor` to top integer value.
+local type EvalStep = #enter(expr: KeyExpr)
+  | #finishTag(tag_id: int)
+  | #finishTuple(len: int)
+  | #finishMod(modulus: int)
+  | #finishDiv(divisor: int);
+
+/// Steps one `#enter(cur)` work item onto `(work, vals)` without recursion.
 ///
 /// ## Params
-/// - [expr]: Subexpression expected to yield an integer.
-/// - [coords]: Concrete coordinate vector.
+/// - [cur]: Expression node to enter.
+/// - [coords]: Concrete coordinate values.
+/// - [work]: Remaining work stack.
+/// - [vals]: Value accumulator stack.
 ///
 /// ## Returns
-/// Pair `(true, v)` when evaluation yields `#wInt(v)`, else `(false, 0)`.
-local eval_int(expr: KeyExpr, coords: [WitnessVal]) -> (bool, int) {
-  ev = eval_key_expr(expr, coords);
-  if !ev.has { (false, 0) } else { match ev.val { #wInt(v) -> (true, v), _ -> (false, 0) } }
+/// Triple `(ok, next_work, next_vals)`.
+local enter_eval_step(cur: KeyExpr, coords: [WitnessVal], work: [EvalStep], vals: [WitnessVal]) -> (
+  bool,
+  [EvalStep],
+  [WitnessVal],
+) = match cur {
+  #coord(c) -> if c >= 0 && c < coords.len() {
+    (true, work, vals.push(coords[c] else #outOfBounds -> #wOpaqueVal))
+  } else { (false, work, vals) },
+  #constInt(n) -> (true, work, vals.push(#wInt(v: n))),
+  #constRat(r) -> (true, work, vals.push(#wRat(v: r))),
+  #constTag(t) -> (true, work, vals.push(#wTag(tag_id: t, payload: #wTuple(vals: [])))),
+  #tag(tag_id, inner) -> (true, work.push(#finishTag(tag_id:)).push(#enter(expr: inner)), vals),
+  #tuple(elems) -> {
+    w1 = work.push(#finishTuple(len: elems.len()));
+    w2 = loop i {
+      initial .w = w1;
+      while i < elems.len();
+      e = elems[elems.len() - 1 - i] else #outOfBounds -> #constInt(n: 0);
+      w' = w.push(#enter(expr: e));
+    }.w;
+    (true, w2, vals)
+  },
+  #intLinear(terms, offset) -> {
+    ev = eval_int_linear(terms, offset, coords);
+    if ev.has then (true, work, vals.push(ev.val)) else (false, work, vals)
+  },
+  #ratLinear(terms, offset) -> {
+    ev = eval_rat_linear(terms, offset, coords);
+    if ev.has then (true, work, vals.push(ev.val)) else (false, work, vals)
+  },
+  #intPow(coord, exp) -> {
+    (has_v, v) = coord_int(coords, coord);
+    if !has_v { (false, work, vals) } else {
+      match int_pow_checked(v, exp, injective_pow_max_bits()) {
+        #overflow -> (false, work, vals),
+        res -> (true, work, vals.push(#wInt(v: res))),
+      }
+    }
+  },
+  #modExpr(inner, modulus) -> (true, work.push(#finishMod(modulus:)).push(#enter(expr: inner)), vals),
+  #divExpr(inner, divisor) -> (true, work.push(#finishDiv(divisor:)).push(#enter(expr: inner)), vals),
+  #piecewise(coord, branches) -> {
+    (has_v, v) = coord_int(coords, coord);
+    if !has_v { (false, work, vals) } else {
+      hit = loop i {
+        initial .idx = -1;
+        while i < branches.len() && idx < 0;
+        in_dom = match branches[i] { #outOfBounds -> false, br -> iv_contains(br.domain, v) };
+        if in_dom {
+          idx' = i;
+        };
+      }.idx;
+      if hit < 0 { (false, work, vals) } else {
+        match branches[hit] {
+          #outOfBounds -> (false, work, vals),
+          br -> (true, work.push(#enter(expr: br.expr)), vals),
+        }
+      }
+    }
+  },
+  #bitSwizzle(coord, width_bits, basis_masks, outer_affine) -> {
+    (has_v, v) = coord_int(coords, coord);
+    if !has_v { (false, work, vals) } else {
+      ev = eval_bit_swizzle_int(v, width_bits, basis_masks, outer_affine);
+      if ev.has then (true, work, vals.push(#wInt(v: ev.val))) else (false, work, vals)
+    }
+  },
+  #verifiedCall(_, _, _, _) -> (true, work, vals.push(#wOpaqueVal)),
+  #uniqueField(_, _, _, _) -> (true, work, vals.push(#wOpaqueVal)),
+  #opaque(_, _) -> (true, work, vals.push(#wOpaqueVal)),
+};
+
+/// Evaluates a pure algebraic `KeyExpr` iteratively at concrete coordinate vector [coords] for self-verifying
+/// every emitted `CollisionCounterexample` (zero native recursion).
+///
+/// Mirrors `injective/eval.rs::eval_key_expr`.
+///
+/// ## Params
+/// - [expr]: Key-mapping expression.
+/// - [coords]: Concrete input coordinate values.
+///
+/// ## Returns
+/// Present [OptWitnessVal] on successful evaluation, or absent if evaluation is undefined.
+eval_key_expr(expr: KeyExpr, coords: [WitnessVal]) -> OptWitnessVal {
+  empty_steps: [EvalStep] = [];
+  empty_vals: [WitnessVal] = [];
+  st = loop {
+    initial work: [EvalStep] = [#enter(expr:)];
+    initial .vals: [WitnessVal] = [];
+    initial .ok = true;
+    while ok && work.len() > 0;
+    (rest, step) = work.pop() else #empty -> (empty_steps, #finishTag(tag_id: 0));
+    match step {
+      #enter(cur) -> {
+        (ok1, w1, v1) = enter_eval_step(cur, coords, rest, vals);
+        ok' = ok1;
+        work' = w1;
+        vals' = v1;
+      },
+      #finishTag(tag_id) -> {
+        work' = rest;
+        if vals.len() == 0 {
+          ok' = false;
+        } else {
+          (vrest, payload) = vals.pop() else #empty -> (empty_vals, #wOpaqueVal);
+          vals' = vrest.push(#wTag(tag_id:, payload:));
+        };
+      },
+      #finishTuple(len) -> {
+        work' = rest;
+        if vals.len() < len {
+          ok' = false;
+        } else {
+          start = vals.len() - len;
+          elems = vals.slice(start, vals.len());
+          vals' = vals.slice(0, start).push(#wTuple(vals: elems));
+        };
+      },
+      #finishMod(modulus) -> {
+        work' = rest;
+        if vals.len() == 0 || modulus <= 0 {
+          ok' = false;
+        } else {
+          (vrest, top) = vals.pop() else #empty -> (empty_vals, #wOpaqueVal);
+          match top {
+            #wInt(v) -> {
+              r = rem_euclid(v, modulus) else #divByZero -> 0;
+              vals' = vrest.push(#wInt(v: r));
+            },
+            _ -> {
+              ok' = false;
+            },
+          };
+        };
+      },
+      #finishDiv(divisor) -> {
+        work' = rest;
+        if vals.len() == 0 || divisor == 0 {
+          ok' = false;
+        } else {
+          (vrest, top) = vals.pop() else #empty -> (empty_vals, #wOpaqueVal);
+          match top {
+            #wInt(v) -> {
+              q = div_euclid(v, divisor) else #divByZero -> 0;
+              vals' = vrest.push(#wInt(v: q));
+            },
+            _ -> {
+              ok' = false;
+            },
+          };
+        };
+      },
+    };
+  };
+  if !st.ok || st.vals.len() == 0 { opt_witness_val_none() } else {
+    opt_witness_val_some(st.vals[st.vals.len() - 1] else #outOfBounds -> #wOpaqueVal)
+  }
 }
 
 /// Evaluates an integer linear combination `offset + sum(coeff_j * k_j)` at [coords].
@@ -308,102 +480,3 @@ local eval_rat_linear(terms: [RatTerm], offset: Rat, coords: [WitnessVal]) -> Op
   };
   if st.ok then opt_witness_val_some(#wRat(v: st.acc)) else opt_witness_val_none()
 }
-
-/// Evaluates a piecewise integer map by selecting the first branch containing `coords[coord]`.
-///
-/// ## Params
-/// - [coord]: Switched coordinate index.
-/// - [branches]: Guarded piecewise branches.
-/// - [coords]: Concrete coordinate vector.
-///
-/// ## Returns
-/// Evaluated output of the matching branch, or absent if no branch contains `coords[coord]`.
-local eval_piecewise(coord: int, branches: [PieceBranch], coords: [WitnessVal]) -> OptWitnessVal {
-  (has_v, v) = coord_int(coords, coord);
-  if !has_v { opt_witness_val_none() } else {
-    hit = loop i {
-      initial .idx = -1;
-      while i < branches.len() && idx < 0;
-      in_dom = match branches[i] { #outOfBounds -> false, br -> iv_contains(br.domain, v) };
-      if in_dom {
-        idx' = i;
-      };
-    }.idx;
-    if hit < 0 { opt_witness_val_none() } else {
-      match branches[hit] { #outOfBounds -> opt_witness_val_none(), br -> eval_key_expr(br.expr, coords) }
-    }
-  }
-}
-
-/// Evaluates a pure algebraic `KeyExpr` at concrete coordinate vector [coords] for self-verifying every
-/// emitted `CollisionCounterexample`.
-///
-/// ## Params
-/// - [expr]: Key-mapping expression.
-/// - [coords]: Concrete input coordinate values.
-///
-/// ## Returns
-/// Present [OptWitnessVal] on successful evaluation, or absent if evaluation is undefined.
-eval_key_expr(expr: KeyExpr, coords: [WitnessVal]) -> OptWitnessVal = match expr {
-  #coord(c) -> if c >= 0 && c < coords.len() {
-    opt_witness_val_some(coords[c] else #outOfBounds -> #wOpaqueVal)
-  } else { opt_witness_val_none() },
-  #constInt(n) -> opt_witness_val_some(#wInt(v: n)),
-  #constRat(r) -> opt_witness_val_some(#wRat(v: r)),
-  #constTag(t) -> opt_witness_val_some(#wTag(tag_id: t, payload: #wTuple(vals: []))),
-  #tag(tag_id, inner) -> {
-    ev = eval_key_expr(inner, coords);
-    if ev.has then opt_witness_val_some(#wTag(tag_id:, payload: ev.val)) else opt_witness_val_none()
-  },
-  #tuple(elems) -> {
-    st = loop i {
-      initial .out: [WitnessVal] = [];
-      initial .ok = true;
-      while i < elems.len() && ok;
-      e = elems[i] else #outOfBounds -> #constInt(n: 0);
-      ev = eval_key_expr(e, coords);
-      if ev.has {
-        out' = out.push(ev.val);
-      } else {
-        ok' = false;
-      };
-    };
-    if st.ok then opt_witness_val_some(#wTuple(vals: st.out)) else opt_witness_val_none()
-  },
-  #intLinear(terms, offset) -> eval_int_linear(terms, offset, coords),
-  #ratLinear(terms, offset) -> eval_rat_linear(terms, offset, coords),
-  #intPow(coord, exp) -> {
-    (has_v, v) = coord_int(coords, coord);
-    if !has_v { opt_witness_val_none() } else {
-      match int_pow_checked(v, exp, injective_pow_max_bits()) {
-        #overflow -> opt_witness_val_none(),
-        res -> opt_witness_val_some(#wInt(v: res)),
-      }
-    }
-  },
-  #modExpr(inner, modulus) -> {
-    (has_v, v) = eval_int(inner, coords);
-    if !has_v || modulus <= 0 { opt_witness_val_none() } else {
-      r = rem_euclid(v, modulus) else #divByZero -> 0;
-      opt_witness_val_some(#wInt(v: r))
-    }
-  },
-  #divExpr(inner, divisor) -> {
-    (has_v, v) = eval_int(inner, coords);
-    if !has_v || divisor == 0 { opt_witness_val_none() } else {
-      q = div_euclid(v, divisor) else #divByZero -> 0;
-      opt_witness_val_some(#wInt(v: q))
-    }
-  },
-  #piecewise(coord, branches) -> eval_piecewise(coord, branches, coords),
-  #bitSwizzle(coord, width_bits, basis_masks, outer_affine) -> {
-    (has_v, v) = coord_int(coords, coord);
-    if !has_v { opt_witness_val_none() } else {
-      ev = eval_bit_swizzle_int(v, width_bits, basis_masks, outer_affine);
-      if ev.has then opt_witness_val_some(#wInt(v: ev.val)) else opt_witness_val_none()
-    }
-  },
-  #verifiedCall(_, _, _, _) -> opt_witness_val_some(#wOpaqueVal),
-  #uniqueField(_, _, _, _) -> opt_witness_val_some(#wOpaqueVal),
-  #opaque(_, _) -> opt_witness_val_some(#wOpaqueVal),
-};

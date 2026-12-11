@@ -74,6 +74,8 @@ struct GradedUnit { unit: Unit, assumed: bool }
 /// - [#spellingCollision]: Two distinct unit meanings collide on a spelling or lookalike.
 /// - [#aliasCycle]: Cyclic alias chain detected during memoized DFS expansion.
 /// - [#pointUnitInCompound]: Point unit used inside compound product, power, or log unit.
+/// - [#logUnitInCompound]: Logarithmic unit used inside compound product, power, scaled/point decl, or nested
+///   `log(...)`.
 /// - [#conflictingKinds]: Conflicting or duplicate kind atom on one `UnitText`.
 /// - [#invalidOp]: Operator transfer rule violation.
 /// - [#dimensionMismatch]: Unsatisfiable linear unit constraint system during inference.
@@ -89,6 +91,7 @@ type UnitError = #parseError(input: Utf8String, reason: Utf8String, repairs: [Ut
   | #spellingCollision(spelling: Utf8String, first: Utf8String, second: Utf8String)
   | #aliasCycle(cycle: [Utf8String])
   | #pointUnitInCompound(name: Utf8String)
+  | #logUnitInCompound(name: Utf8String)
   | #conflictingKinds
   | #invalidOp(op: Utf8String, reason: Utf8String)
   | #dimensionMismatch(mismatch: UnitVec, mismatch_axes: [UnitAxisId], constraint_index: int)
@@ -179,6 +182,20 @@ unit_is_point(u: Unit) -> bool = match u.form { #point(_, _) -> true, _ -> false
 /// ## Returns
 /// `true` when `u.form` is `#log(...)`.
 unit_is_log(u: Unit) -> bool = match u.form { #log(_) -> true, _ -> false };
+
+/// Returns `#logUnitInCompound` when [u] is logarithmic, or `#pointUnitInCompound` otherwise.
+///
+/// Mirrors `units/expand.rs::non_linear_unit_err`.
+///
+/// ## Params
+/// - [u]: Non-linear resolved unit.
+/// - [name]: Offending unit spelling or declaration name.
+///
+/// ## Returns
+/// Matching [UnitError] variant.
+non_linear_unit_err(u: Unit, name: Utf8String) -> UnitError = if unit_is_log(u) then #logUnitInCompound(
+  name:,
+) else #pointUnitInCompound(name:);
 
 /// Returns `true` iff [u] is dimensionless `1` with no kind and linear form.
 ///

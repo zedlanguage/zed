@@ -4,27 +4,186 @@
 //! `FloatInterval`, `ScalarDomain`, and `IntDomain` so the iterative Bourdoncle WTO engine operates uniformly
 //! with zero duplication.
 
+import domains.core_ds.{get_bool, get_int};
+
 import domains.core_float_bits.{FloatKind};
+
+import domains.core_wto.{WtoForest};
 
 import domains.float_interval.{fiv_empty, fiv_eq, fiv_is_subset_of, fiv_join, fiv_narrow, fiv_widen};
 
 import domains.float_interval.carrier.{FloatInterval};
 
-import domains.interval.{Interval, iv_empty, iv_eq, iv_is_subset_of, iv_join, iv_narrow, iv_widen};
+import domains.interval.{
+  Interval,
+  iv_empty,
+  iv_eq,
+  iv_is_subset_of,
+  iv_join,
+  iv_narrow,
+  iv_widen,
+  iv_widen_with,
+};
 
 import domains.product_scalar.{ScalarDomain, sdom_eq, sdom_is_subset_of, sdom_join, sdom_narrow, sdom_widen};
 
-/// Canonical zero-budget configuration marker for Bourdoncle WTO solving.
+/// Merges two sorted integer slices [a] and [b] in ascending order.
+///
+/// ## Params
+/// - [a]: Sorted left slice.
+/// - [b]: Sorted right slice.
+///
+/// ## Returns
+/// Merged sorted array.
+local merge_sorted_ints(a: [int], b: [int]) -> [int] {
+  st = loop {
+    initial .i = 0;
+    initial .j = 0;
+    initial .out: [int] = [];
+    while i < a.len && j < b.len;
+    va = get_int(a, i, 0);
+    vb = get_int(b, j, 0);
+    if va <= vb {
+      out' = out.push(va);
+      i' = i + 1;
+    } else {
+      out' = out.push(vb);
+      j' = j + 1;
+    };
+  };
+  t1 = loop {
+    initial k = st.i;
+    initial .out = st.out;
+    while k < a.len;
+    out' = out.push(get_int(a, k, 0));
+    k' = k + 1;
+  }.out;
+  loop {
+    initial k = st.j;
+    initial .out = t1;
+    while k < b.len;
+    out' = out.push(get_int(b, k, 0));
+    k' = k + 1;
+  }.out
+}
+
+/// Sorts and deduplicates integer landmarks in $O(L \log L)$ using iterative bottom-up merge sort.
+///
+/// ## Params
+/// - [xs]: Unsorted landmark list.
+///
+/// ## Returns
+/// Strictly ascending deduplicated landmarks.
+local sort_dedup_landmarks(xs: [int]) -> [int] = if xs.len <= 1 { xs } else {
+  sorted = loop {
+    initial width = 1;
+    initial .cur = xs;
+    while width < cur.len;
+    cur' = loop {
+      initial pos = 0;
+      initial .nxt: [int] = [];
+      while pos < cur.len;
+      mid = if pos + width < cur.len then pos + width else cur.len;
+      end = if pos + width * 2 < cur.len then pos + width * 2 else cur.len;
+      merged = merge_sorted_ints(cur.slice(pos, mid), cur.slice(mid, end));
+      nxt' = nxt.concat(merged);
+      pos' = end;
+    }.nxt;
+    width' = width * 2;
+  }.cur;
+  loop i {
+    initial .out: [int] = [];
+    while i < sorted.len;
+    v = get_int(sorted, i, 0);
+    if out.len == 0 || get_int(out, out.len - 1, v - 1) != v {
+      out' = out.push(v);
+    };
+  }.out
+};
+
+/// Configuration for Bourdoncle WTO fixpoint solving (`wto_lattice.rs::WtoConfig`).
 ///
 /// ## Fields
-/// - [marker]: Zero-cost canonical configuration tag (`0`).
-struct WtoConfig { marker: int }
+/// - [landmarks]: Sorted strictly ascending syntactic integer widening landmarks.
+/// - [widen_delay]: Exact-join revisits at a component head before widening engages (`0` widens on revisit
+///   1).
+/// - [narrowing]: Whether Phase-2 synchronous narrowing runs after ascending convergence.
+struct WtoConfig { landmarks: [int], widen_delay: int, narrowing: bool }
 
-/// Returns the default zero-budget [WtoConfig].
+/// Returns the default Bourdoncle [WtoConfig] (no landmarks, `widen_delay = 0`, `narrowing = true`).
 ///
 /// ## Returns
 /// Default [WtoConfig].
-wto_config_default() -> WtoConfig = WtoConfig(marker: 0);
+wto_config_default() -> WtoConfig = WtoConfig(landmarks: [], widen_delay: 0, narrowing: true);
+
+/// Alias for [wto_config_default] mirroring `WtoConfig::new`.
+///
+/// ## Returns
+/// Default [WtoConfig].
+wto_config_new() -> WtoConfig = wto_config_default();
+
+/// Attaches syntactic integer widening landmarks, sorting and deduplicating canonically in $O(L \log L)$.
+///
+/// Mirrors `WtoConfig::with_landmarks`.
+///
+/// ## Params
+/// - [cfg]: Existing configuration.
+/// - [landmarks]: Unsorted landmark values.
+///
+/// ## Returns
+/// Updated [WtoConfig].
+wto_config_with_landmarks(cfg: WtoConfig, landmarks: [int]) -> WtoConfig = cfg with {
+  landmarks = sort_dedup_landmarks(landmarks),
+};
+
+/// Sets the number of exact-join revisits before widening engages (`WtoConfig::with_widen_delay`).
+///
+/// ## Params
+/// - [cfg]: Existing configuration.
+/// - [widen_delay]: Non-negative revisit delay.
+///
+/// ## Returns
+/// Updated [WtoConfig].
+wto_config_with_widen_delay(cfg: WtoConfig, widen_delay: int) -> WtoConfig = cfg with {
+  widen_delay = if widen_delay < 0 then 0 else widen_delay,
+};
+
+/// Enables or disables Phase-2 synchronous narrowing (`WtoConfig::with_narrowing`).
+///
+/// ## Params
+/// - [cfg]: Existing configuration.
+/// - [narrowing]: `true` to run Phase-2 narrowing, `false` to skip it.
+///
+/// ## Returns
+/// Updated [WtoConfig].
+wto_config_with_narrowing(cfg: WtoConfig, narrowing: bool) -> WtoConfig = cfg with { narrowing = narrowing };
+
+/// Returns the sorted ascending widening landmarks of [cfg] (`WtoConfig::landmarks`).
+///
+/// ## Params
+/// - [cfg]: Configuration to inspect.
+///
+/// ## Returns
+/// Sorted landmarks array.
+wto_config_landmarks(cfg: WtoConfig) -> [int] = cfg.landmarks;
+
+/// Returns the configured exact-join revisit delay (`WtoConfig::widen_delay`).
+///
+/// ## Params
+/// - [cfg]: Configuration to inspect.
+///
+/// ## Returns
+/// Revisit delay.
+wto_config_widen_delay(cfg: WtoConfig) -> int = cfg.widen_delay;
+
+/// Returns whether Phase-2 synchronous narrowing is enabled (`WtoConfig::narrowing`).
+///
+/// ## Params
+/// - [cfg]: Configuration to inspect.
+///
+/// ## Returns
+/// `true` iff narrowing is enabled.
+wto_config_narrowing(cfg: WtoConfig) -> bool = cfg.narrowing;
 
 /// Unified carrier element allowing one exact Bourdoncle WTO engine to serve `Interval`, `FloatInterval`, and
 /// `ScalarDomain` with zero logic duplication.
@@ -100,6 +259,23 @@ wval_join(a: WtoVal, b: WtoVal) -> WtoVal = match a {
 /// Widened [WtoVal].
 wval_widen(a: WtoVal, next: WtoVal) -> WtoVal = match a {
   #wIv(ia) -> match next { #wIv(ib) -> #wIv(iv: iv_widen(ia, ib)), _ -> a },
+  #wFiv(fa) -> match next { #wFiv(fb) -> #wFiv(fiv: fiv_widen(fa, fb)), _ -> a },
+  #wSdom(sa) -> match next { #wSdom(sb) -> #wSdom(sd: sdom_widen(sa, sb)), _ -> a },
+};
+
+/// Landmark-guided widening $a \nabla_L \text{next}$ on [WtoVal] using sorted [landmarks].
+///
+/// Mirrors `WtoLattice::widen_with`.
+///
+/// ## Params
+/// - [a]: Previous lattice value.
+/// - [next]: Next iterate lattice value.
+/// - [landmarks]: Sorted ascending integer landmarks.
+///
+/// ## Returns
+/// Landmark-widened [WtoVal].
+wval_widen_with(a: WtoVal, next: WtoVal, landmarks: [int]) -> WtoVal = match a {
+  #wIv(ia) -> match next { #wIv(ib) -> #wIv(iv: iv_widen_with(ia, ib, landmarks)), _ -> a },
   #wFiv(fa) -> match next { #wFiv(fb) -> #wFiv(fiv: fiv_widen(fa, fb)), _ -> a },
   #wSdom(sa) -> match next { #wSdom(sb) -> #wSdom(sd: sdom_widen(sa, sb)), _ -> a },
 };
@@ -195,3 +371,33 @@ pop_bool(xs: [bool]) -> ([bool], bool) = match xs.pop() { #empty -> ([], false),
 /// ## Returns
 /// `#wSdom(sd: #bottom)`.
 wto_bot_scalar() -> WtoVal = #wSdom(sd: #bottom);
+
+/// Iteratively collects all vertex ids in WTO component [comp_idx] in deterministic Bourdoncle order.
+///
+/// ## Params
+/// - [wto]: Flat `WtoForest` arena.
+/// - [comp_idx]: Element index of the enclosing WTO component.
+///
+/// ## Returns
+/// Ordered vertex ids belonging to the component.
+collect_wto_component_nodes(wto: WtoForest, comp_idx: int) -> [int] {
+  head = get_int(wto.elem_head, comp_idx, 0);
+  first_child = get_int(wto.child_head, comp_idx, -1);
+  init_work: [int] = if first_child >= 0 then [first_child] else [];
+  loop {
+    initial .nodes: [int] = [head];
+    initial work = init_work;
+    while work.len > 0;
+    (rest, cur) = pop_int(work);
+    if cur >= 0 {
+      nxt = get_int(wto.elem_next, cur, -1);
+      w1 = if nxt >= 0 then rest.push(nxt) else rest;
+      ch = get_int(wto.child_head, cur, -1);
+      w2 = if get_bool(wto.elem_is_comp, cur, false) && ch >= 0 then w1.push(ch) else w1;
+      nodes' = nodes.push(get_int(wto.elem_head, cur, 0));
+      work' = w2;
+    } else {
+      work' = rest;
+    };
+  }.nodes
+}

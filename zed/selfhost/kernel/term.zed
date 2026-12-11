@@ -75,7 +75,11 @@ struct KernelDagChunk { bind: SymId, body: TermId }
 /// - [#read]: Read whole input port `port`.
 /// - [#lookup]: Lookup `(port, key_tid)`.
 /// - [#push]: Push `(port, opt_key_tid, value_tid)`.
-type PortOp = #read(SymId) | #lookup(SymId, TermId) | #push(SymId, TermId | #none, TermId);
+/// - [#sync]: Synchronous port/store/policy call `(port, op, args_tid)`.
+type PortOp = #read(SymId)
+  | #lookup(SymId, TermId)
+  | #push(SymId, TermId | #none, TermId)
+  | #sync(SymId, int, TermId);
 
 /// Pattern node stored inside `TermArena.pats` (`term.rs::Pattern`).
 ///

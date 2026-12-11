@@ -24,7 +24,14 @@ import kernel.pmap.{pmap_last, pmap_len};
 
 import kernel.value_ord_sort.{canonical_last_entry};
 
-import kernel.value_types.{FamilyId, ValId, int_range_last, int_range_len, val_variant_rank};
+import kernel.value_types.{
+  FamilyId,
+  ValId,
+  int_range_is_unbounded,
+  int_range_last,
+  int_range_len,
+  val_variant_rank,
+};
 
 import num.error.{ord_is_lt};
 
@@ -108,7 +115,7 @@ local known_domain_len(s: EvalSession, fid_in: FamilyId) -> OptInt {
         },
         #range(r) -> {
           match int_range_len(r) {
-            #none -> {
+            #none -> if int_range_is_unbounded(r) {
               is_inf' = true;
             },
             n -> {
@@ -131,7 +138,10 @@ local known_domain_len(s: EvalSession, fid_in: FamilyId) -> OptInt {
           wraps' = wraps.push(#drop(skip));
           cur' = source;
         },
-        #slice(source, start, end) -> {
+        #slice(source, start, end) -> if end <= start {
+          base' = opt_int_some(int_zero());
+          done' = true;
+        } else {
           wraps' = wraps.push(#slice(start, end));
           cur' = source;
         },

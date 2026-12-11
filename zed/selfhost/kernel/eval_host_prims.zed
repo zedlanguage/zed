@@ -1,0 +1,235 @@
+//! Host-dispatched and runtime-staging primitives (`DbspApply`, `RtCompile`, `GrammarParse`,
+//! `GrammarSerialize`, `GrammarParseRecover`, `StoreOp`) (`zed/selfhost/kernel/eval_host_prims.zed`).
+//!
+//! Mirrors `eval_dbsp_apply_prim`, `eval_rt_compile_prim`, `eval_grammar_prim`, and `eval_store_prim` from
+//! `crates/zed-kernel/src/coll_prims.rs` 1-to-1.
+
+import intern.interner.{SymId, interner_get};
+
+import kernel.eval_hooks.{EvalBreakOutcomeRes, EvalHooks};
+
+import kernel.eval_state.{EvalSession, session_alloc_val, session_with_va};
+
+import kernel.eval_types.{EvalBreak};
+
+import kernel.family_mat.{materialize_value};
+
+import kernel.term_prim.{Prim};
+
+import kernel.value_coll_sort.{sort_dedup_records};
+
+import kernel.value_types.{Closure, RecordEntry, ValId, val_atom, val_closure, val_get, val_is_atom};
+
+import num.int.convert.{int_to_i64};
+
+/// Materializes all values in `args[start..]` sequentially.
+local mat_slice(s: EvalSession, h: EvalHooks, args: [ValId], start: int) -> #ok(s: EvalSession, vals: [ValId])
+  | #brk(s: EvalSession, brk: EvalBreak) {
+  st = loop {
+    initial i = start;
+    initial .cs = s;
+    initial .out: [ValId] = [];
+    initial .has_brk = false;
+    initial .brk_v: EvalBreak = #err(#outOfFuel);
+    while !has_brk && i < args.len;
+    match materialize_value(cs, h, args[i] else #outOfBounds -> ValId(raw: 0)) {
+      #brk(s1, b) -> {
+        cs' = s1;
+        has_brk' = true;
+        brk_v' = b;
+      },
+      #ok(s1, mv) -> {
+        cs' = s1;
+        out' = out.push(mv);
+        i' = i + 1;
+      },
+    };
+  };
+  if st.has_brk then #brk(st.cs, st.brk_v) else #ok(st.cs, st.out)
+}
+
+/// Evaluates `Prim::DbspApply(op, a, b, c)` (`coll_prims.rs::eval_dbsp_apply_prim`).
+eval_dbsp_apply_prim(s: EvalSession, h: EvalHooks, args: [ValId]) -> EvalBreakOutcomeRes = if args.len != 4
+  || !s.dbsp_enabled { #brk(s, #err(#typeMismatch(#dbspApply))) } else {
+  op = args[0] else #outOfBounds -> ValId(raw: 0);
+  a = args[1] else #outOfBounds -> ValId(raw: 0);
+  b = args[2] else #outOfBounds -> ValId(raw: 0);
+  c = args[3] else #outOfBounds -> ValId(raw: 0);
+  va = s.store.vals;
+  if val_is_atom(va, op) { #ok(s, #value(op)) } else if val_is_atom(va, a) {
+    #ok(s, #value(a))
+  } else if val_is_atom(va, b) { #ok(s, #value(b)) } else if val_is_atom(va, c) { #ok(s, #value(c)) } else {
+    match val_get(va, op) {
+      #int(op_i) -> match int_to_i64(op_i) {
+        #none -> {
+          (s1, iv) = session_alloc_val(s, #atom(s.atoms.invalid, []));
+          #ok(s1, #value(iv))
+        },
+        code -> match mat_slice(s, h, args, 1) {
+          #brk(s1, br) -> #brk(s1, br),
+          #ok(s1, ms) -> {
+            ma = ms[0] else #outOfBounds -> ValId(raw: 0);
+            mb = ms[1] else #outOfBounds -> ValId(raw: 0);
+            mc = ms[2] else #outOfBounds -> ValId(raw: 0);
+            match (s1.dbsp_eval)(s1.store.vals, code, ma, mb, mc, s1.atoms) {
+              #err(e) -> #brk(s1, #err(e)),
+              #ok(va2, rv) -> #ok(session_with_va(s1, va2), #value(rv)),
+            }
+          },
+        },
+      },
+      _ -> {
+        (s1, iv) = session_alloc_val(s, #atom(s.atoms.invalid, []));
+        #ok(s1, #value(iv))
+      },
+    }
+  }
+};
+
+/// Evaluates `Prim::RtCompile(fid, work_lim, mem_lim, target, static_args...)`
+/// (`coll_prims.rs::eval_rt_compile_prim`).
+eval_rt_compile_prim(s: EvalSession, args: [ValId]) -> EvalBreakOutcomeRes = if args.len < 4 {
+  #brk(s, #err(#typeMismatch(#rtCompile)))
+} else {
+  invalid_lim = if s.interner.has {
+    match interner_get(s.interner.it, "invalidLimit") { #none -> s.atoms.invalid, sym -> sym }
+  } else { s.atoms.invalid };
+  work_v = args[1] else #outOfBounds -> ValId(raw: 0);
+  mem_v = args[2] else #outOfBounds -> ValId(raw: 0);
+  target_v = args[3] else #outOfBounds -> ValId(raw: 0);
+  va = s.store.vals;
+  limits_ok = match (val_get(va, work_v), val_get(va, mem_v)) {
+    (#int(wl), #int(ml)) -> {
+      w_ok = match int_to_i64(wl) { #none -> false, w -> w > 0 };
+      m_ok = match int_to_i64(ml) { #none -> false, m -> m > 0 };
+      w_ok && m_ok
+    },
+    _ -> false,
+  };
+  if !limits_ok {
+    (va1, av) = val_atom(va, invalid_lim);
+    #ok(session_with_va(s, va1), #value(av))
+  } else {
+    match val_get(va, target_v) {
+      #closure(clo) -> {
+        n_static = args.len - 4;
+        if n_static > clo.params.len {
+          (va1, av) = val_atom(va, s.atoms.invalid);
+          #ok(session_with_va(s, va1), #value(av))
+        } else {
+          rem_params = clo.params.slice(n_static, clo.params.len);
+          added = loop i {
+            initial .es = clo.captures;
+            while i < n_static;
+            p_sym = clo.params[i] else #outOfBounds -> SymId(raw: 0);
+            s_val = args[4 + i] else #outOfBounds -> ValId(raw: 0);
+            es' = es.push(RecordEntry(key: p_sym, val: s_val));
+          }.es;
+          merged_caps = sort_dedup_records(added);
+          new_clo = Closure(params: rem_params, body: clo.body, captures: merged_caps);
+          (va1, cv) = val_closure(va, new_clo);
+          #ok(session_with_va(s, va1), #value(cv))
+        }
+      },
+      _ -> {
+        (va1, av) = val_atom(va, s.atoms.invalid);
+        #ok(session_with_va(s, va1), #value(av))
+      },
+    }
+  }
+};
+
+/// Evaluates `Prim::{GrammarParse, GrammarSerialize, GrammarParseRecover}`
+/// (`coll_prims.rs::eval_grammar_prim`).
+eval_grammar_prim(
+  s: EvalSession,
+  h: EvalHooks,
+  prim: Prim,
+  args: [ValId],
+) -> EvalBreakOutcomeRes = if !s.grammar_enabled { #brk(s, #err(#typeMismatch(prim))) } else if args.len < 2 {
+  (s1, iv) = session_alloc_val(s, #atom(s.atoms.invalid, []));
+  #ok(s1, #value(iv))
+} else {
+  op = match prim { #grammarParse -> 0, #grammarSerialize -> 1, _ -> 2 };
+  blob_v = args[0] else #outOfBounds -> ValId(raw: 0);
+  rule_v = args[1] else #outOfBounds -> ValId(raw: 0);
+  match materialize_value(s, h, blob_v) {
+    #brk(s1, br) -> #brk(s1, br),
+    #ok(s1, blob_val) -> match (val_get(s1.store.vals, blob_val), val_get(s1.store.vals, rule_v)) {
+      (#bytes(blob), #int(rule_n)) -> match int_to_i64(rule_n) {
+        #none -> {
+          (s2, iv) = session_alloc_val(s1, #atom(s1.atoms.invalid, []));
+          #ok(s2, #value(iv))
+        },
+        rule_idx -> if rule_idx < 0 || rule_idx > 4294967295 {
+          (s2, iv) = session_alloc_val(s1, #atom(s1.atoms.invalid, []));
+          #ok(s2, #value(iv))
+        } else {
+          match mat_slice(s1, h, args, 2) {
+            #brk(s2, br) -> #brk(s2, br),
+            #ok(s2, rest) -> match (s2.grammar_eval)(s2.store.vals, op, blob, rule_idx, rest, s2.atoms) {
+              #err(e) -> #brk(s2, #err(e)),
+              #ok(va3, rv) -> #ok(session_with_va(s2, va3), #value(rv)),
+            },
+          }
+        },
+      },
+      _ -> {
+        (s2, iv) = session_alloc_val(s1, #atom(s1.atoms.invalid, []));
+        #ok(s2, #value(iv))
+      },
+    },
+  }
+};
+
+/// Evaluates `Prim::StoreOp` (`coll_prims.rs::eval_store_prim`).
+eval_store_prim(s: EvalSession, h: EvalHooks, args: [ValId]) -> EvalBreakOutcomeRes = if !s.store_enabled {
+  #brk(s, #err(#typeMismatch(#storeOp)))
+} else if args.len < 2 {
+  (s1, iv) = session_alloc_val(s, #atom(s.atoms.invalid, []));
+  #ok(s1, #value(iv))
+} else {
+  op_v = args[0] else #outOfBounds -> ValId(raw: 0);
+  sym_v = args[1] else #outOfBounds -> ValId(raw: 0);
+  match val_get(s.store.vals, op_v) {
+    #int(op_n) -> match int_to_i64(op_n) {
+      #none -> {
+        (s1, iv) = session_alloc_val(s, #atom(s.atoms.invalid, []));
+        #ok(s1, #value(iv))
+      },
+      op -> if op < 0 || op > 255 {
+        (s1, iv) = session_alloc_val(s, #atom(s.atoms.invalid, []));
+        #ok(s1, #value(iv))
+      } else {
+        match materialize_value(s, h, sym_v) {
+          #brk(s1, br) -> #brk(s1, br),
+          #ok(s1, sym_val) -> match val_get(s1.store.vals, sym_val) {
+            #bytes(sym_blob) -> match mat_slice(s1, h, args, 2) {
+              #brk(s2, br) -> #brk(s2, br),
+              #ok(s2, rest) -> match (s2.store_eval)(
+                s2.store.vals,
+                s2.ext_store_state,
+                op,
+                sym_blob,
+                rest,
+                s2.atoms,
+                s2.interner,
+              ) {
+                #err(e) -> #brk(s2, #err(e)),
+                #ok(va3, st3, rv) -> #ok(session_with_va(s2, va3) with { ext_store_state = st3 }, #value(rv)),
+              },
+            },
+            _ -> {
+              (s2, iv) = session_alloc_val(s1, #atom(s1.atoms.invalid, []));
+              #ok(s2, #value(iv))
+            },
+          },
+        }
+      },
+    },
+    _ -> {
+      (s1, iv) = session_alloc_val(s, #atom(s.atoms.invalid, []));
+      #ok(s1, #value(iv))
+    },
+  }
+};

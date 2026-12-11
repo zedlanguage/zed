@@ -103,6 +103,53 @@ ceil_char_boundary(text: Utf8String, idx: int) -> int {
   }.pos
 }
 
+/// Snaps [source] length down to at most [max_len] without splitting a UTF-8 scalar or a `\r\n` line-ending
+/// pair.
+///
+/// Mirrors `zed_span::line_index::clamp_source_len`. Executes in $O(1)$ time.
+///
+/// ## Params
+/// - [source]: Valid UTF-8 source text.
+/// - [max_len]: Maximum permitted byte length.
+///
+/// ## Returns
+/// Largest valid byte length $\le \min(\text{source.byte\_len}, \max(0, \text{max\_len}))$ not splitting a
+/// UTF-8 scalar or `\r\n` pair.
+clamp_source_len(source: Utf8String, max_len: int) -> int {
+  if max_len <= 0 { 0 } else if source.byte_len <= max_len { source.byte_len } else {
+    len = floor_char_boundary(source, max_len);
+    if len > 0
+      && (source.byte_at(len - 1) else #outOfBounds -> 0) == 13
+      && (source.byte_at(len) else #outOfBounds -> 0) == 10 { len - 1 } else { len }
+  }
+}
+
+/// Snaps raw UTF-8 buffer [bs] length down to at most [max_len] without splitting a UTF-8 scalar or a `\r\n`
+/// line-ending pair.
+///
+/// Byte-buffer counterpart of [clamp_source_len] used by [span.line_index.line_index_from_bytes].
+///
+/// ## Params
+/// - [bs]: Raw UTF-8 source bytes.
+/// - [max_len]: Maximum permitted byte length.
+///
+/// ## Returns
+/// Largest valid byte length $\le \min(\text{bs.len}, \max(0, \text{max\_len}))$ not splitting a UTF-8 scalar
+/// or `\r\n` pair.
+clamp_source_len_bytes(bs: Bytes, max_len: int) -> int {
+  if max_len <= 0 { 0 } else if bs.len <= max_len { bs.len } else {
+    len = loop {
+      initial pos = max_len;
+      while pos > 0 && is_utf8_cont_byte(bs.get(pos) else #outOfBounds -> 0);
+      pos' = pos - 1;
+      pos
+    };
+    if len > 0
+      && (bs.get(len - 1) else #outOfBounds -> 0) == 13
+      && (bs.get(len) else #outOfBounds -> 0) == 10 { len - 1 } else { len }
+  }
+}
+
 /// Copy-on-write result of [normalize_newlines_cow].
 ///
 /// Mirrors `std::borrow::Cow<'_, str>` from `zed_span::normalize_newlines`.

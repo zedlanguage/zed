@@ -8,7 +8,7 @@ import ds.bit_ops.{bs_word_ctz, bs_word_not, bs_word_popcount};
 
 import ds.bitset.{BitSet, bitset_has_any_in_range};
 
-import ds.id.{set_int};
+import ds.id.{set_int, u32_max};
 
 import intern.interner.{SymId};
 
@@ -109,7 +109,8 @@ local sym_set_grow(words: [int], need_words: int) -> [int] = if words.len >= nee
 
 /// Inserts [id] into [s], returning `(next_set, was_added)` in `$O(1)$` amortized.
 ///
-/// Mirrors `SymSet::insert`.
+/// Mirrors `SymSet::insert`. Ignores negative indices and the reserved `SymId(u32::MAX)` overflow sentinel
+/// without allocating.
 ///
 /// ## Params
 /// - [s]: Owned symbol set.
@@ -117,13 +118,15 @@ local sym_set_grow(words: [int], need_words: int) -> [int] = if words.len >= nee
 ///
 /// ## Returns
 /// Pair `(next_set, newly_added)` where `newly_added` is `true` iff [id] was absent.
-sym_set_insert(s: SymSet, id: SymId) -> (SymSet, bool) = if id.raw < 0 { (s, false) } else {
+sym_set_insert(s: SymSet, id: SymId) -> (SymSet, bool) = if id.raw < 0 || id.raw >= u32_max() {
+  (s, false)
+} else {
   // Bit `raw` lives in word `raw div 60` at offset `raw mod 60` (60 payload bits per word).
   word_idx = id.raw div 60;
   mask = shl(1, id.raw mod 60);
   // Grow first so the target word exists; new words are zero and do not change `len`.
   ws = sym_set_grow(s.words, word_idx + 1);
-  old_w = ws[word_idx] else _ -> 0;
+  old_w = ws[word_idx] else #outOfBounds -> 0;
   present = bitAnd(old_w, mask) != 0;
   // Already a member: the set and its cached count are unchanged.
   if present { (s with { words = ws }, false) } else {

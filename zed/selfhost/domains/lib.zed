@@ -16,7 +16,7 @@ import domains.bound.{Bound, bound_is_finite};
 
 import domains.congruence.{Congruence, cong_top};
 
-import domains.constraint.{CmpOp, UtvpiConstraint, VarId, var_id};
+import domains.constraint.{CmpOp, LinearConstraint, UtvpiConstraint, VarId, var_id};
 
 import domains.core_ds.{digraph_from_edges};
 
@@ -34,7 +34,7 @@ import domains.preimage.{PreimageOut, narrow_guards};
 
 import domains.preimage_float.{narrow_float_cmp_const};
 
-import domains.preimage_int.{Guard, guard_to_utvpi};
+import domains.preimage_int.{Guard, guard_to_linear, guard_to_utvpi};
 
 import domains.product.{IntDomain, idom_top};
 
@@ -44,9 +44,29 @@ import domains.refusal.{DomainRefusal, refusal_kind_name};
 
 import domains.utvpi.{UtvpiSolver, utvpi_new};
 
-import domains.wto_solver.{solve_wto_all};
+import domains.wto_ctx.{
+  WtoCtxOps,
+  WtoCtxReport,
+  solve_precomputed_wto_with_ctx,
+  solve_wto_all_with_ctx,
+  solve_wto_with_ctx,
+};
 
-import domains.wto_val.{WtoConfig, WtoVal, wto_bot_interval, wto_config_default};
+import domains.wto_solver.{solve_wto_all, solve_wto_all_cfg, solve_wto_cfg};
+
+import domains.wto_val.{
+  WtoConfig,
+  WtoVal,
+  wto_bot_interval,
+  wto_config_default,
+  wto_config_landmarks,
+  wto_config_narrowing,
+  wto_config_new,
+  wto_config_widen_delay,
+  wto_config_with_landmarks,
+  wto_config_with_narrowing,
+  wto_config_with_widen_delay,
+};
 
 /// Summary record verifying linkage across every core abstract domain submodule.
 ///
@@ -122,6 +142,15 @@ core_narrow_guards(env: [ScalarDomain], guards: [Guard]) -> PreimageOut = narrow
 /// ## Returns
 /// Translated UTVPI constraints.
 core_guard_to_utvpi(g: Guard) -> [UtvpiConstraint] = guard_to_utvpi(g);
+
+/// Convenience facade re-export for `domains.preimage_int.guard_to_linear`.
+///
+/// ## Params
+/// - [g]: Guard expression.
+///
+/// ## Returns
+/// Equivalent `LinearConstraint` or `#none`.
+core_guard_to_linear(g: Guard) -> LinearConstraint | #none = guard_to_linear(g);
 
 /// Convenience facade re-export for `domains.preimage_float.narrow_float_cmp_const`.
 ///

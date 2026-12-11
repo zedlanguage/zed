@@ -16,6 +16,8 @@ import num.convert_cast.{
   format_f64_canonical,
   int_to_f32_round_bits,
   int_to_f64_round,
+  parse_f64_str,
+  parse_int_str,
   rat_to_f32_round_bits,
   rat_to_f64_round,
   rat_to_int_trunc,
@@ -91,11 +93,21 @@ eval_cast_to_int(va: ValArena, val: ValId, atoms: BuiltinAtoms) -> ValRes = matc
     (va1, v) = val_int(va, rat_to_int_trunc(r));
     #ok(va1, v)
   },
+  #str(s) -> match parse_int_str(s) {
+    #none -> {
+      (va1, v) = val_atom(va, atoms.invalid);
+      #ok(va1, v)
+    },
+    n -> {
+      (va1, v) = val_int(va, n);
+      #ok(va1, v)
+    },
+  },
   _ -> #err(#typeMismatch(#castToInt)),
 };
 
 /// Evaluates `Prim::CastToF64` on a non-atom value [val].
-eval_cast_to_f64(va: ValArena, val: ValId) -> ValRes = match val_get(va, val) {
+eval_cast_to_f64(va: ValArena, val: ValId, atoms: BuiltinAtoms) -> ValRes = match val_get(va, val) {
   #f64(f) -> {
     (va1, v) = val_f64(va, canon_f64_new(canon_f64_get(f)));
     #ok(va1, v)
@@ -107,6 +119,16 @@ eval_cast_to_f64(va: ValArena, val: ValId) -> ValRes = match val_get(va, val) {
   #rat(r) -> {
     (va1, v) = val_f64(va, canon_f64_new(rat_to_f64_round(r)));
     #ok(va1, v)
+  },
+  #str(s) -> match parse_f64_str(s) {
+    #none -> {
+      (va1, v) = val_atom(va, atoms.invalid);
+      #ok(va1, v)
+    },
+    f -> {
+      (va1, v) = val_f64(va, canon_f64_new(f));
+      #ok(va1, v)
+    },
   },
   _ -> #err(#typeMismatch(#castToF64)),
 };
@@ -164,7 +186,7 @@ eval_prim_cast(va: ValArena, prim: Prim, args: [ValId], atoms: BuiltinAtoms) -> 
     if val_is_atom(va, val) { #ok(va, val) } else {
       match prim {
         #castToInt -> eval_cast_to_int(va, val, atoms),
-        #castToF64 -> eval_cast_to_f64(va, val),
+        #castToF64 -> eval_cast_to_f64(va, val, atoms),
         #castToF32 -> eval_cast_to_f32(va, val),
         #castToStr -> eval_cast_to_str(va, val, false),
         #castF32ToStr -> eval_cast_to_str(va, val, true),

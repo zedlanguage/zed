@@ -228,6 +228,10 @@ enter_term_hash_gen_io(
         w0 = push_finish_term(tid, h1, 1 + (if has_k then 1 else 0), entry_depth, work).push(#enter(val));
         match opt_key { #none -> w0, k -> w0.push(#enter(k)) }
       },
+      #sync(port, op_code, args) -> {
+        h1 = hash_term_sym(h0.write_tag(3), port, interner).write_u64(op_code);
+        push_finish_term(tid, h1, 1, entry_depth, work).push(#enter(args))
+      },
     }
   },
   other -> enter_term_hash_par(tid, other, interner, entry_depth, h, work),

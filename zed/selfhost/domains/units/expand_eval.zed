@@ -22,8 +22,8 @@ import domains.units.types.{
   Unit,
   UnitAxisId,
   UnitError,
+  non_linear_unit_err,
   unit_is_linear,
-  unit_is_point,
   unit_linear,
   unit_log,
   unit_one,
@@ -163,7 +163,7 @@ local accum_factors(
     f = factors[i] else #outOfBounds -> ParsedUnitFactor(name: "", power: rat_one());
     match reg_lookup_resolved_factor(reg, f.name) {
       #ok(resolved) -> if !unit_is_linear(resolved.unit) {
-        err' = #pointUnitInCompound(name: f.name);
+        err' = non_linear_unit_err(resolved.unit, f.name);
         has_err' = true;
       } else {
         power = if negate then rat_neg(f.power) else f.power;
@@ -179,17 +179,17 @@ local accum_factors(
   match st.err { #none -> #ok(vec: st.v, base_exp: st.be), e -> e }
 }
 
-/// Evaluates a parsed `ParsedUnitLinear` against [reg], preserving single-factor kinds and point units unless
-/// [forbid_point] is `true` (e.g. inside `log(...)`).
+/// Evaluates a parsed `ParsedUnitLinear` against [reg], preserving single-factor kinds and non-linear units
+/// unless [forbid_non_linear] is `true` (e.g. inside `log(...)`).
 ///
 /// ## Params
 /// - [reg]: Expanded unit registry.
 /// - [linear]: Parsed numerator and denominator factors.
-/// - [forbid_point]: `true` to reject a standalone affine point unit.
+/// - [forbid_non_linear]: `true` to reject a standalone affine point or logarithmic unit.
 ///
 /// ## Returns
 /// `#ok(res:)` or `UnitError`.
-reg_eval_linear(reg: UnitRegistry, linear: ParsedUnitLinear, forbid_point: bool) -> LinearEvalResult {
+reg_eval_linear(reg: UnitRegistry, linear: ParsedUnitLinear, forbid_non_linear: bool) -> LinearEvalResult {
   total = linear.numerator.len() + linear.denominator.len();
   if total == 0 { #ok(res: UnitResolveResult(unit: unit_one(), base_expansion: bexp_one())) } else if total
     == 1
@@ -197,8 +197,8 @@ reg_eval_linear(reg: UnitRegistry, linear: ParsedUnitLinear, forbid_point: bool)
     first = linear.numerator[0] else #outOfBounds -> ParsedUnitFactor(name: "", power: rat_one());
     if rat_is_one(first.power) {
       match reg_lookup_resolved_factor(reg, first.name) {
-        #ok(res) -> if forbid_point && unit_is_point(res.unit) {
-          #pointUnitInCompound(name: first.name)
+        #ok(res) -> if forbid_non_linear && !unit_is_linear(res.unit) {
+          non_linear_unit_err(res.unit, first.name)
         } else { #ok(res:) },
         err -> err,
       }

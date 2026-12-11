@@ -436,3 +436,17 @@ ports_lookup_with_interner(
     v -> #ok(va, ports, v),
   }
 } else { #err(#unknownPort(port)) };
+
+/// Default synchronous port/store/policy call returning `#ioError` (`PortHost::sync`).
+ports_sync(
+  ports: MemoryPorts,
+  va: ValArena,
+  _port: SymId,
+  _op: int,
+  _args: [ValId],
+  _keypath: [ValId],
+  atoms: BuiltinAtoms,
+) -> PortsValRes {
+  (va1, av) = val_atom(va, atoms.io_error);
+  #ok(va1, ports, av)
+}

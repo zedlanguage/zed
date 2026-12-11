@@ -1,0 +1,458 @@
+//! Tight equality-pair contraction, equality-forest BFS, edge contraction, and cycle lifting for
+//! `domains.diff_scc_bfct`.
+//!
+//! Mirrors the equality-contraction and cycle-lifting routines of `crates/zed-domains/src/diff_scc_bfct.rs`
+//! in strictly $O(|C| + |E_C|)$ time.
+
+import domains.constraint.{VarId};
+
+import domains.core_ds.{get_int, repeat_int, set_int};
+
+import domains.diff_csr.{DiffUnsatWitness, WeightedCsr, build_weighted_csr};
+
+/// Spanning forest of tight zero-sum equality components (`u -> v` weight `w` and `v -> u` weight `-w`).
+///
+/// ## Fields
+/// - [comp_of]: Equality component id per local vertex.
+/// - [num_comps]: Total number of equality components.
+/// - [offset]: Exact potential offset of each local vertex relative to its component root.
+/// - [parent]: BFS spanning-tree parent per local vertex (`parent[root] == root`).
+/// - [depth]: BFS spanning-tree depth per local vertex (`depth[root] == 0`).
+struct EqForest { comp_of: [int], num_comps: int, offset: [int], parent: [int], depth: [int] }
+
+/// Minimum-weight contracted edge between distinct equality super-nodes, retaining original endpoints for
+/// cycle lifting.
+///
+/// ## Fields
+/// - [u]: Source super-node index.
+/// - [v]: Target super-node index.
+/// - [w]: Reduced weight `w_orig + offset[orig_u] - offset[orig_v]`.
+/// - [orig_u]: Original local source vertex.
+/// - [orig_v]: Original local target vertex.
+struct ContractedEdge { u: int, v: int, w: int, orig_u: int, orig_v: int }
+
+/// Outcome of [build_eq_forest].
+///
+/// ## Variants
+/// - [#eqOk]: Consistent equality forest.
+/// - [#eqWitness]: Exact simple negative cycle discovered inside an equality pair or component.
+type EqForestOut = #eqOk(eq: EqForest) | #eqWitness(witness: DiffUnsatWitness);
+
+/// Outcome of [contract_edges].
+///
+/// ## Variants
+/// - [#ceOk]: Deduplicated minimum-weight contracted edges between distinct super-nodes.
+/// - [#ceWitness]: Exact simple negative cycle discovered on an intra-component edge.
+type ContractedOut = #ceOk(edges: [ContractedEdge]) | #ceWitness(witness: DiffUnsatWitness);
+
+/// Returns a placeholder [ContractedEdge] for total array fallback paths.
+///
+/// ## Returns
+/// Zeroed [ContractedEdge].
+dummy_contracted_edge() -> ContractedEdge = ContractedEdge(u: 0, v: 0, w: 0, orig_u: 0, orig_v: 0);
+
+/// Returns the simple undirected tree path from [start] to [end] in the equality BFS spanning tree.
+///
+/// Mirrors `diff_scc_bfct.rs::tree_path`.
+///
+/// ## Params
+/// - [parent]: Spanning-tree parent array.
+/// - [depth]: Spanning-tree depth array.
+/// - [start]: Start local vertex.
+/// - [end]: Target local vertex.
+///
+/// ## Returns
+/// Ordered local vertex indices from [start] through LCA to [end].
+tree_path(parent: [int], depth: [int], start: int, end: int) -> [int] {
+  s1 = loop {
+    initial .a = start;
+    initial .up_s: [int] = [];
+    while get_int(depth, a, 0) > get_int(depth, end, 0);
+    up_s' = up_s.push(a);
+    a' = get_int(parent, a, a);
+  };
+  s2 = loop {
+    initial .b = end;
+    initial .up_e: [int] = [];
+    while get_int(depth, b, 0) > get_int(depth, s1.a, 0);
+    up_e' = up_e.push(b);
+    b' = get_int(parent, b, b);
+  };
+  s3 = loop {
+    initial .a = s1.a;
+    initial .b = s2.b;
+    initial .up_s = s1.up_s;
+    initial .up_e = s2.up_e;
+    while a != b;
+    up_s' = up_s.push(a);
+    a' = get_int(parent, a, a);
+    up_e' = up_e.push(b);
+    b' = get_int(parent, b, b);
+  };
+  out0 = s3.up_s.push(s3.a);
+  loop i {
+    initial .out = out0;
+    while i < s3.up_e.len;
+    idx = s3.up_e.len - 1 - i;
+    out' = out.push(get_int(s3.up_e, idx, 0));
+  }.out
+}
+
+/// Builds a `#negativeCycle` witness by closing edge `from -> to` with the equality-tree path
+/// `to -> ... -> from`.
+///
+/// Mirrors `diff_scc_bfct.rs::extract_eq_tree_cycle`.
+///
+/// ## Params
+/// - [comp]: Global vertex ids of the enclosing SCC.
+/// - [parent]: Spanning-tree parent array.
+/// - [depth]: Spanning-tree depth array.
+/// - [from]: Local source vertex of closing edge.
+/// - [to]: Local target vertex of closing edge.
+/// - [total_weight]: Negative total cycle weight.
+///
+/// ## Returns
+/// Exact `#negativeCycle` `DiffUnsatWitness`.
+extract_eq_tree_cycle(
+  comp: [int],
+  parent: [int],
+  depth: [int],
+  from: int,
+  to: int,
+  total_weight: int,
+) -> DiffUnsatWitness {
+  path = tree_path(parent, depth, to, from);
+  cycle = loop i {
+    initial .out: [VarId] = [];
+    while i < path.len;
+    li = get_int(path, i, 0);
+    out' = out.push(VarId(id: get_int(comp, li, 0)));
+  }.out;
+  #negativeCycle(cycle:, total_weight:)
+}
+
+/// Lifts a contracted negative cycle [edge_seq] back into an exact simple negative cycle over original SCC
+/// vertices by splicing equality-tree paths between consecutive edges.
+///
+/// Mirrors `diff_scc_bfct.rs::lift_contracted_cycle`.
+///
+/// ## Params
+/// - [comp]: Global vertex ids of the enclosing SCC.
+/// - [eq]: Equality spanning forest.
+/// - [edge_seq]: Cyclic sequence of indices into [edges].
+/// - [edges]: Contracted edge list.
+/// - [total_weight]: Negative cycle weight.
+///
+/// ## Returns
+/// Exact `#negativeCycle` `DiffUnsatWitness`.
+lift_contracted_cycle(
+  comp: [int],
+  eq: EqForest,
+  edge_seq: [int],
+  edges: [ContractedEdge],
+  total_weight: int,
+) -> DiffUnsatWitness {
+  t = edge_seq.len;
+  dummy = dummy_contracted_edge();
+  cycle = loop i {
+    initial .out: [VarId] = [];
+    while i < t;
+    prev_ei = get_int(edge_seq, if i == 0 then t - 1 else i - 1, 0);
+    cur_ei = get_int(edge_seq, i, 0);
+    prev_e = edges[prev_ei] else #outOfBounds -> dummy;
+    cur_e = edges[cur_ei] else #outOfBounds -> dummy;
+    seg = tree_path(eq.parent, eq.depth, prev_e.orig_v, cur_e.orig_u);
+    out' = loop j {
+      initial .acc = out;
+      while j < seg.len;
+      li = get_int(seg, j, 0);
+      acc' = acc.push(VarId(id: get_int(comp, li, 0)));
+    }.acc;
+  }.out;
+  #negativeCycle(cycle:, total_weight:)
+}
+
+/// Mutable BFS state for [bfs_eq_components].
+///
+/// ## Fields
+/// - [comp_of]: Component assignment (`-1` when unvisited).
+/// - [offset]: Exact potential offset from component root.
+/// - [parent]: Tree parent per local vertex.
+/// - [depth]: Tree depth per local vertex.
+/// - [has_w]: `true` when an inconsistent equality cycle was found.
+/// - [witness]: Negative-cycle witness when [has_w] is `true`.
+local struct EqBfsState {
+  comp_of: [int],
+  offset: [int],
+  parent: [int],
+  depth: [int],
+  has_w: bool,
+  witness: DiffUnsatWitness,
+}
+
+/// Runs BFS from equality component [root] with id [cid] over [eq_csr], checking offset consistency on every
+/// cross-edge.
+///
+/// ## Params
+/// - [comp]: Global vertex ids of the enclosing SCC.
+/// - [eq_csr]: Equality subgraph `WeightedCsr`.
+/// - [root]: Starting local vertex.
+/// - [cid]: Fresh equality component id.
+/// - [st0]: Running [EqBfsState].
+///
+/// ## Returns
+/// Updated [EqBfsState].
+local bfs_one_eq_comp(comp: [int], eq_csr: WeightedCsr, root: int, cid: int, st0: EqBfsState) -> EqBfsState {
+  { comp_of, offset, parent, depth, has_w, witness } = st0;
+  c0 = set_int(comp_of, root, cid);
+  p0 = set_int(parent, root, root);
+  d0 = set_int(depth, root, 0);
+  res = loop {
+    initial q: [int] = [root];
+    initial q_head = 0;
+    initial .co = c0;
+    initial .of = offset;
+    initial .pa = p0;
+    initial .de = d0;
+    initial .hw = has_w;
+    initial .wt = witness;
+    while !hw && q_head < q.len;
+    u = get_int(q, q_head, 0);
+    q_head' = q_head + 1;
+    eb = get_int(eq_csr.offsets, u, 0);
+    ee = get_int(eq_csr.offsets, u + 1, 0);
+    step = loop {
+      initial e = eb;
+      initial .q1 = q;
+      initial .co1 = co;
+      initial .of1 = of;
+      initial .pa1 = pa;
+      initial .de1 = de;
+      initial .hw1 = hw;
+      initial .wt1 = wt;
+      while !hw1 && e < ee;
+      v = get_int(eq_csr.graph.targets, e, 0);
+      w = get_int(eq_csr.weights, e, 0);
+      if get_int(co1, v, -1) < 0 {
+        ou = get_int(of1, u, 0);
+        du = get_int(de1, u, 0);
+        co1' = set_int(co1, v, cid);
+        pa1' = set_int(pa1, v, u);
+        de1' = set_int(de1, v, du + 1);
+        of1' = set_int(of1, v, ou + w);
+        q1' = q1.push(v);
+      } else {
+        diff = get_int(of1, u, 0) + w - get_int(of1, v, 0);
+        if diff < 0 {
+          hw1' = true;
+          wt1' = extract_eq_tree_cycle(comp, pa1, de1, u, v, diff);
+        } else if diff > 0 {
+          hw1' = true;
+          wt1' = extract_eq_tree_cycle(comp, pa1, de1, v, u, -diff);
+        };
+      };
+      e' = e + 1;
+    };
+    q' = step.q1;
+    co' = step.co1;
+    of' = step.of1;
+    pa' = step.pa1;
+    de' = step.de1;
+    hw' = step.hw1;
+    wt' = step.wt1;
+  };
+  EqBfsState(comp_of: res.co, offset: res.of, parent: res.pa, depth: res.de, has_w: res.hw, witness: res.wt)
+}
+
+/// Computes the equality spanning forest over [eq_csr], failing closed with an exact simple negative cycle if
+/// any equality component is inconsistent.
+///
+/// Mirrors `diff_scc_bfct.rs::bfs_eq_components`.
+///
+/// ## Params
+/// - [comp]: Global vertex ids of the enclosing SCC.
+/// - [eq_csr]: Equality subgraph `WeightedCsr`.
+///
+/// ## Returns
+/// [EqForestOut].
+local bfs_eq_components(comp: [int], eq_csr: WeightedCsr) -> EqForestOut {
+  k = comp.len;
+  init_st = EqBfsState(
+    comp_of: repeat_int(k, -1),
+    offset: repeat_int(k, 0),
+    parent: repeat_int(k, 0),
+    depth: repeat_int(k, 0),
+    has_w: false,
+    witness: #negativeCycle(cycle: [], total_weight: 0),
+  );
+  res = loop root {
+    initial .st = init_st;
+    initial .num_c = 0;
+    while !st.has_w && root < k;
+    if get_int(st.comp_of, root, -1) < 0 {
+      st' = bfs_one_eq_comp(comp, eq_csr, root, num_c, st);
+      num_c' = num_c + 1;
+    };
+  };
+  if res.st.has_w { #eqWitness(witness: res.st.witness) } else {
+    #eqOk(
+      eq: EqForest(
+        comp_of: res.st.comp_of,
+        num_comps: res.num_c,
+        offset: res.st.offset,
+        parent: res.st.parent,
+        depth: res.st.depth,
+      ),
+    )
+  }
+}
+
+/// Detects length-2 negative cycles and builds the tight equality spanning forest for SCC [comp] in
+/// $O(|C| + |E_C|)$ time.
+///
+/// Mirrors `diff_scc_bfct.rs::build_eq_forest`.
+///
+/// ## Params
+/// - [comp]: Global vertex ids of the enclosing SCC.
+/// - [adj]: Local SCC weighted adjacency `WeightedCsr`.
+///
+/// ## Returns
+/// [EqForestOut].
+build_eq_forest(comp: [int], adj: WeightedCsr) -> EqForestOut {
+  k = comp.len;
+  edge_w = loop lu {
+    initial .mp: Map(int, int) = Map();
+    while lu < k;
+    st = get_int(adj.offsets, lu, 0);
+    en = get_int(adj.offsets, lu + 1, 0);
+    mp' = loop {
+      initial e = st;
+      initial .m = mp;
+      while e < en;
+      lv = get_int(adj.graph.targets, e, 0);
+      w = get_int(adj.weights, e, 0);
+      m' = m.set(lu * k + lv, w);
+      e' = e + 1;
+    }.m;
+  }.mp;
+  scan = loop lu {
+    initial .ef: [int] = [];
+    initial .et: [int] = [];
+    initial .ew: [int] = [];
+    initial .has_neg = false;
+    initial .neg_w = #negativeCycle(cycle: [], total_weight: 0);
+    while !has_neg && lu < k;
+    st = get_int(adj.offsets, lu, 0);
+    en = get_int(adj.offsets, lu + 1, 0);
+    inner = loop {
+      initial e = st;
+      initial .ef1 = ef;
+      initial .et1 = et;
+      initial .ew1 = ew;
+      initial .hn = false;
+      initial .nw = neg_w;
+      while !hn && e < en;
+      lv = get_int(adj.graph.targets, e, 0);
+      if lu < lv {
+        w_uv = get_int(adj.weights, e, 0);
+        match edge_w.get(lv * k + lu) {
+          #notFound -> {
+            e' = e + 1;
+          },
+          w_vu -> {
+            sum = w_uv + w_vu;
+            if sum < 0 {
+              hn' = true;
+              nw' = #negativeCycle(
+                cycle: [VarId(id: get_int(comp, lu, 0)), VarId(id: get_int(comp, lv, 0))],
+                total_weight: sum,
+              );
+            } else if sum == 0 {
+              ef1' = ef1.push(lu).push(lv);
+              et1' = et1.push(lv).push(lu);
+              ew1' = ew1.push(w_uv).push(w_vu);
+            };
+            e' = e + 1;
+          },
+        };
+      } else {
+        e' = e + 1;
+      };
+    };
+    ef' = inner.ef1;
+    et' = inner.et1;
+    ew' = inner.ew1;
+    has_neg' = inner.hn;
+    neg_w' = inner.nw;
+  };
+  if scan.has_neg { #eqWitness(witness: scan.neg_w) } else {
+    bfs_eq_components(comp, build_weighted_csr(k, scan.ef, scan.et, scan.ew))
+  }
+}
+
+/// Contracts all internal edges of SCC [comp] onto equality super-nodes, detecting any intra-component
+/// negative edge and retaining the minimum reduced weight per `(cu, cv)` pair.
+///
+/// Mirrors `diff_scc_bfct.rs::contract_edges`.
+///
+/// ## Params
+/// - [comp]: Global vertex ids of the enclosing SCC.
+/// - [adj]: Local SCC weighted adjacency `WeightedCsr`.
+/// - [eq]: Equality spanning forest.
+///
+/// ## Returns
+/// [ContractedOut].
+contract_edges(comp: [int], adj: WeightedCsr, eq: EqForest) -> ContractedOut {
+  k = comp.len;
+  m = eq.num_comps;
+  dummy = dummy_contracted_edge();
+  res = loop lu {
+    initial .slot_of: Map(int, int) = Map();
+    initial .out: [ContractedEdge] = [];
+    initial .has_w = false;
+    initial .wit = #negativeCycle(cycle: [], total_weight: 0);
+    while !has_w && lu < k;
+    cu = get_int(eq.comp_of, lu, 0);
+    ou = get_int(eq.offset, lu, 0);
+    st = get_int(adj.offsets, lu, 0);
+    en = get_int(adj.offsets, lu + 1, 0);
+    inner = loop {
+      initial e = st;
+      initial .so = slot_of;
+      initial .es = out;
+      initial .hw = false;
+      initial .wt = wit;
+      while !hw && e < en;
+      lv = get_int(adj.graph.targets, e, 0);
+      cv = get_int(eq.comp_of, lv, 0);
+      w_red = get_int(adj.weights, e, 0) + ou - get_int(eq.offset, lv, 0);
+      if cu == cv {
+        if w_red < 0 {
+          hw' = true;
+          wt' = extract_eq_tree_cycle(comp, eq.parent, eq.depth, lu, lv, w_red);
+        };
+      } else {
+        key = cu * m + cv;
+        match so.get(key) {
+          #notFound -> {
+            so' = so.set(key, es.len);
+            es' = es.push(ContractedEdge(u: cu, v: cv, w: w_red, orig_u: lu, orig_v: lv));
+          },
+          idx -> {
+            prev = es[idx] else #outOfBounds -> dummy;
+            if w_red < prev.w {
+              ce = ContractedEdge(u: cu, v: cv, w: w_red, orig_u: lu, orig_v: lv);
+              es' = if idx >= 0 && idx < es.len then (es.set(idx, ce) else #outOfBounds -> []) else es;
+            };
+          },
+        };
+      };
+      e' = e + 1;
+    };
+    slot_of' = inner.so;
+    out' = inner.es;
+    has_w' = inner.hw;
+    wit' = inner.wt;
+  };
+  if res.has_w then #ceWitness(witness: res.wit) else #ceOk(edges: res.out)
+}

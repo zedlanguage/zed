@@ -20,7 +20,7 @@ import kernel.coll_store.{CollRes, CollStore, coll_from_val_res, coll_store_reso
 
 import kernel.error.{BuiltinAtoms, OptInterner, ValRes};
 
-import kernel.interval_set.{eval_interval_set_count, eval_interval_set_make_items, eval_test_interval_set};
+import kernel.interval_set.{eval_interval_set_count, eval_interval_set_make_items};
 
 import kernel.prim_cast.{eval_prim_cast};
 
@@ -33,6 +33,8 @@ import kernel.remap_classes.{eval_classes_core};
 import kernel.remap_prims.{eval_array_to_family, eval_map_image, eval_map_inverse};
 
 import kernel.term_prim.{ClassesMode, Prim};
+
+import kernel.type_test.{eval_test_or_interval_set_store};
 
 import kernel.value_types.{ValArena, ValId, val_atom, val_get, val_is_atom};
 
@@ -136,7 +138,7 @@ eval_coll_prim(
   #rangeSlice -> coll_from_val_res(store, eval_range_prim(store.vals, prim, args, atoms)),
   #intervalSetMake -> eval_interval_set_make_store(store, args, atoms),
   #intervalSetCount -> coll_from_val_res(store, eval_interval_set_count(store.vals, args)),
-  #testIntervalSet -> coll_from_val_res(store, eval_test_interval_set(store.vals, args)),
+  #testIntervalSet -> eval_test_or_interval_set_store(store, args),
   #strFromCodepoint -> eval_str_prim_store(store, prim, args, atoms),
   #strCharAt -> eval_str_prim_store(store, prim, args, atoms),
   #strSlice -> eval_str_prim_store(store, prim, args, atoms),

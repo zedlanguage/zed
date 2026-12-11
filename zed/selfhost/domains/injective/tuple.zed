@@ -348,6 +348,49 @@ local try_component_product(
   }
 }
 
+/// Adjusts `shared_output` on a collision returned by delegating a nested 1-element `#tuple([..[inner]..])`
+/// to `check_expr_for_active(inner)`.
+///
+/// Mirrors `injective.rs::wrap_singleton_tuple_outcome`.
+///
+/// ## Params
+/// - [outer]: Original outer tuple `KeyExpr`.
+/// - [outcome]: Outcome returned by checking the unwrapped inner expression.
+///
+/// ## Returns
+/// Adjusted `InjectivityOutcome`.
+local wrap_singleton_tuple_outcome(
+  outer: KeyExpr,
+  outcome: InjectivityOutcome,
+) -> InjectivityOutcome = match outcome {
+  #collision(col) -> {
+    depth = loop {
+      initial .d = 0;
+      initial cur = outer;
+      initial done = false;
+      while !done;
+      match cur {
+        #tuple(elems) -> if elems.len() == 1 {
+          d' = d + 1;
+          cur' = elems[0] else #outOfBounds -> #constInt(n: 0);
+        } else {
+          done' = true;
+        },
+        _ -> {
+          done' = true;
+        },
+      };
+    }.d;
+    wrapped = loop i {
+      initial .w = col.shared_output;
+      while i < depth;
+      w' = #wTuple(vals: [w]);
+    }.w;
+    #collision(col: col with { shared_output = wrapped })
+  },
+  other -> other,
+};
+
 /// Orchestrates Catalog Entries 2 (permutation), 7-unpack, 4-residue, 3-component-product, and 8-affine on a
 /// tuple key expression [expr].
 ///
@@ -378,38 +421,43 @@ check_tuple_expr(
   }.mp;
   match try_tuple_permute(flat, active, coord_to_active) {
     #matched(out) -> out,
-    #noMatch -> match try_euclidean_unpack(flat, domains, active, check_fn) {
-      #matched(out) -> out,
-      #noMatch -> {
-        elem_coords = loop i {
-          initial .acc: [[int]] = [];
-          while i < flat.len();
-          e = flat[i] else #outOfBounds -> #constInt(n: 0);
-          acc' = acc.push(referenced_active_coords(e, active));
-        }.acc;
-        res_single = if flat.len() >= 2 {
-          try_single_residue(flat, elem_coords, domains, active, check_fn)
-        } else { #noMatch };
-        match res_single {
-          #matched(out) -> out,
-          #noMatch -> match try_component_product(
-            expr,
-            flat,
-            elem_coords,
-            domains,
-            active,
-            coord_to_active,
-            mode,
-            check_fn,
-          ) {
+    #noMatch -> if flat.len() == 1 {
+      single = flat[0] else #outOfBounds -> #constInt(n: 0);
+      wrap_singleton_tuple_outcome(expr, check_fn(single, domains, active, mode))
+    } else {
+      match try_euclidean_unpack(flat, domains, active, check_fn) {
+        #matched(out) -> out,
+        #noMatch -> {
+          elem_coords = loop i {
+            initial .acc: [[int]] = [];
+            while i < flat.len();
+            e = flat[i] else #outOfBounds -> #constInt(n: 0);
+            acc' = acc.push(referenced_active_coords(e, active));
+          }.acc;
+          res_single = if flat.len() >= 2 {
+            try_single_residue(flat, elem_coords, domains, active, check_fn)
+          } else { #noMatch };
+          match res_single {
             #matched(out) -> out,
-            #noMatch -> match try_tuple_affine_rank(expr, flat, domains, active, coord_to_active, mode) {
+            #noMatch -> match try_component_product(
+              expr,
+              flat,
+              elem_coords,
+              domains,
+              active,
+              coord_to_active,
+              mode,
+              check_fn,
+            ) {
               #matched(out) -> out,
-              #noMatch -> dropped_or_refuse(expr, domains, active, #tuplePermute, mode),
+              #noMatch -> match try_tuple_affine_rank(expr, flat, domains, active, coord_to_active, mode) {
+                #matched(out) -> out,
+                #noMatch -> dropped_or_refuse(expr, domains, active, #tuplePermute, mode),
+              },
             },
-          },
-        }
-      },
+          }
+        },
+      }
     },
   }
 }

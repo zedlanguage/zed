@@ -211,19 +211,29 @@ ordered_buckets_insert(
       },
     }
   },
-  // Existing bucket: insert into its tree, then refresh the count and the cached id range.
+  // Existing bucket: insert into its tree, then refresh the count and exact subtree id range.
   entry -> {
     (a1, new_root, inserted) = avl_insert(ob.arena, it, entry.root, sym);
-    // A duplicate symbol leaves the tree, count and range unchanged.
+    none = avl_none();
+    fallback = AvlNode(
+      sym: entry.min_sym,
+      sub_min: entry.min_sym,
+      sub_max: entry.max_sym,
+      left: none,
+      right: none,
+      height: 0,
+    );
+    rnode = a1.nodes[new_root] else #outOfBounds -> fallback;
     next_cnt = if inserted then entry.count + 1 else entry.count;
-    next_min = if inserted && sym.raw < entry.min_sym.raw then sym else entry.min_sym;
-    next_max = if inserted && sym.raw > entry.max_sym.raw then sym else entry.max_sym;
+    next_min = if inserted then rnode.sub_min else entry.min_sym;
+    next_max = if inserted then rnode.sub_max else entry.max_sym;
     hd2 = BucketHead(root: new_root, count: next_cnt, min_sym: next_min, max_sym: next_max);
     OrderedBuckets(buckets: ob.buckets.set(key, hd2), arena: a1)
   },
 };
 
-/// Removes [sym] from the AVL bucket for [key], reclaiming its AVL node slot.
+/// Removes [sym] from the AVL bucket for [key], reclaiming its AVL node slot and tightening
+/// `min_sym..=max_sym`.
 ///
 /// Mirrors `OrderedBuckets::remove`.
 ///
@@ -244,14 +254,22 @@ ordered_buckets_remove(
   #notFound -> ob,
   entry -> {
     (a1, new_root, removed) = avl_remove(ob.arena, it, entry.root, sym);
+    none = avl_none();
     // Absent symbol: keep the header as is. Empty tree: drop the key so lookups miss.
-    if !removed { ob with { arena = a1 } } else if new_root == avl_none() {
+    if !removed { ob with { arena = a1 } } else if new_root == none {
       OrderedBuckets(buckets: ob.buckets.remove(key), arena: a1)
     } else {
-      // The count saturates at 0. The cached id range is kept wide, as in the Rust code, so range pruning
-      // stays correct but may be conservative after removals.
+      fallback = AvlNode(
+        sym: entry.min_sym,
+        sub_min: entry.min_sym,
+        sub_max: entry.max_sym,
+        left: none,
+        right: none,
+        height: 0,
+      );
+      rnode = a1.nodes[new_root] else #outOfBounds -> fallback;
       next_cnt = if entry.count > 0 then entry.count - 1 else 0;
-      hd2 = entry with { root = new_root, count = next_cnt };
+      hd2 = BucketHead(root: new_root, count: next_cnt, min_sym: rnode.sub_min, max_sym: rnode.sub_max);
       OrderedBuckets(buckets: ob.buckets.set(key, hd2), arena: a1)
     }
   },
@@ -286,7 +304,15 @@ local push_left_spine(nodes: [AvlNode], stack0: [int], start: int) -> [int] {
     while cur != none;
     stk' = stk.push(cur);
     // An index outside the array reads as a leaf with no children, which ends the walk.
-    cur' = (nodes[cur] else _ -> AvlNode(sym: SymId(raw: none), left: none, right: none, height: 0)).left;
+    cur' = (nodes[cur]
+      else #outOfBounds -> AvlNode(
+        sym: SymId(raw: none),
+        sub_min: SymId(raw: none),
+        sub_max: SymId(raw: none),
+        left: none,
+        right: none,
+        height: 0,
+      )).left;
   }.stk
 }
 
@@ -350,7 +376,15 @@ bucket_iter_next(it: BucketIter) -> (BucketIter, SymId | #none) = match it.stack
   #empty -> (it, #none),
   (rest, idx) -> {
     none = avl_none();
-    nd = it.nodes[idx] else _ -> AvlNode(sym: SymId(raw: none), left: none, right: none, height: 0);
+    nd = it.nodes[idx]
+      else #outOfBounds -> AvlNode(
+        sym: SymId(raw: none),
+        sub_min: SymId(raw: none),
+        sub_max: SymId(raw: none),
+        left: none,
+        right: none,
+        height: 0,
+      );
     // The popped node is the in-order successor; its right subtree's left spine comes next.
     next_stk = push_left_spine(it.nodes, rest, nd.right);
     (it with { stack = next_stk }, nd.sym)

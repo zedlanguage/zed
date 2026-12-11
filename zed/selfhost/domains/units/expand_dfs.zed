@@ -32,7 +32,15 @@ import domains.units.parse_factors.{ParsedUnitFactor, ParsedUnitText};
 
 import domains.units.registry.{UnitRegistry, reg_lookup_name, reg_target_label};
 
-import domains.units.types.{UnitAxisId, UnitDeclId, UnitError, unit_axis, unit_is_linear, unit_point};
+import domains.units.types.{
+  UnitAxisId,
+  UnitDeclId,
+  UnitError,
+  non_linear_unit_err,
+  unit_axis,
+  unit_is_linear,
+  unit_point,
+};
 
 /// Graph node key in the alias/spelling dependency DAG.
 ///
@@ -258,7 +266,7 @@ local store_resolved(reg: UnitRegistry, key: NodeKey, target: UnitResolveResult)
     );
     nr: [OptResolvedDef] = reg.resolved_decls.set(key.idx, opt_resolved_some(rec)) else #outOfBounds -> [];
     #ok(reg: reg with { resolved_decls = nr })
-  } else if !unit_is_linear(target.unit) { #pointUnitInCompound(name: def.name) } else {
+  } else if !unit_is_linear(target.unit) { non_linear_unit_err(target.unit, def.name) } else {
     ax_opt = reg.axis_of_decl[key.idx] else #outOfBounds -> opt_axis_none();
     ax = if ax_opt.has then ax_opt.val else UnitAxisId(raw: 0);
     unit = if decl_kind == #point { unit_point(ax, def.offset, target.unit.kind) } else {

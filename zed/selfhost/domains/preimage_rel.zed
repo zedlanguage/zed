@@ -1,0 +1,499 @@
+//! Relational backward preimage narrowing powered by `UtvpiSolver` (via `guard_to_utvpi`) and
+//! `AcyclicLinearSolver` (`domains.preimage_rel`).
+//!
+//! Mirrors `crates/zed-domains/src/preimage_rel.rs` line-by-line, operating strictly over a compacted index
+//! of active relational variables ($k \le O(|\text{guards}|)$) so worst-case complexity stays
+//! $O((k + m) \log k)$ independent of `env.len`.
+
+import domains.acyclic_lin.{acyclic_lin_add, acyclic_lin_solve, acyclic_lin_with_bounds};
+
+import domains.constraint.{
+  LinearConstraint,
+  LinearTerm,
+  UtvpiConstraint,
+  VarId,
+  linear_constraint_new,
+  utvpi_diff,
+  utvpi_lower,
+  utvpi_neg_sum,
+  utvpi_sum,
+  utvpi_upper,
+};
+
+import domains.core_ds.{get_int};
+
+import domains.core_rat.{rat_is_zero, rat_zero};
+
+import domains.interval.{Interval, iv_eq, iv_hi, iv_lo, iv_meet, iv_top};
+
+import domains.preimage_int.{Guard, get_sdom, guard_to_utvpi, set_sdom};
+
+import domains.product.{idom_eq, idom_reduce};
+
+import domains.product_scalar.{ScalarDomain, sdom_int_interval, sdom_is_bottom};
+
+import domains.refusal.{DomainRefusal, refusal_invalid_constraint, refusal_var_out_of_bounds};
+
+import domains.utvpi.{UtvpiSolver, utvpi_add, utvpi_new, utvpi_solve};
+
+/// Maximum alternating UTVPI <-> AcyclicLinear tightening rounds.
+///
+/// ## Returns
+/// `2`.
+local max_rel_rounds() -> int = 2;
+
+/// Outcome of validating a `#linear` guard.
+///
+/// ## Variants
+/// - [#linValid]: All variable indices are in bounds and all coefficients are non-zero.
+/// - [#linInvalid]: Deterministic `DomainRefusal`.
+type LinearValidateOut = #linValid | #linInvalid(err: DomainRefusal);
+
+/// Validates variable bounds and nonzero coefficients of a `#linear` guard.
+///
+/// Mirrors `preimage_rel.rs::validate_linear_guard`.
+///
+/// ## Params
+/// - [env]: Scalar domain environment.
+/// - [lc]: Linear constraint to validate.
+///
+/// ## Returns
+/// [LinearValidateOut].
+validate_linear_guard(env: [ScalarDomain], lc: LinearConstraint) -> LinearValidateOut {
+  d_term = LinearTerm(var: VarId(id: 0), coeff: rat_zero());
+  loop i {
+    initial .res: LinearValidateOut = #linValid;
+    initial done = false;
+    while !done && i < lc.terms.len;
+    t = lc.terms[i] else #outOfBounds -> d_term;
+    if t.var.id < 0 || t.var.id >= env.len {
+      res' = #linInvalid(err: refusal_var_out_of_bounds(t.var.id, env.len));
+      done' = true;
+    } else if rat_is_zero(t.coeff) {
+      res' = #linInvalid(err: refusal_invalid_constraint("linear constraint term has zero coefficient"));
+      done' = true;
+    };
+  }.res
+}
+
+/// Returns `true` iff [dom] is `#intDom` or `#top`.
+///
+/// ## Params
+/// - [dom]: Scalar domain element.
+///
+/// ## Returns
+/// `true` when [dom] represents integers or unconstrained `#top`.
+local is_int_or_top(dom: ScalarDomain) -> bool = match dom { #intDom(_) -> true, #top -> true, _ -> false };
+
+/// Returns `true` iff every variable referenced by [guard] has `#intDom` or `#top` carrier in [env].
+///
+/// ## Params
+/// - [env]: Scalar domain environment.
+/// - [guard]: Candidate guard.
+///
+/// ## Returns
+/// `true` iff all referenced variables are integer or top.
+local guard_all_int_or_top(env: [ScalarDomain], guard: Guard) -> bool = match guard {
+  #varCmpConst(v, _, _) -> is_int_or_top(get_sdom(env, v.id)),
+  #scaleCmpConst(_, v, _, _) -> is_int_or_top(get_sdom(env, v.id)),
+  #modEq(v, _, _) -> is_int_or_top(get_sdom(env, v.id)),
+  #addCmpConst(x, y, _, _) -> is_int_or_top(get_sdom(env, x.id)) && is_int_or_top(get_sdom(env, y.id)),
+  #subCmpConst(x, y, _, _) -> is_int_or_top(get_sdom(env, x.id)) && is_int_or_top(get_sdom(env, y.id)),
+  #varCmpVar(x, _, y) -> is_int_or_top(get_sdom(env, x.id)) && is_int_or_top(get_sdom(env, y.id)),
+  #linear(lc) -> {
+    d_term = LinearTerm(var: VarId(id: 0), coeff: rat_zero());
+    loop i {
+      initial .ok = true;
+      while ok && i < lc.terms.len;
+      t = lc.terms[i] else #outOfBounds -> d_term;
+      if !is_int_or_top(get_sdom(env, t.var.id)) {
+        ok' = false;
+      };
+    }.ok
+  },
+};
+
+/// Partitioned relational constraints collected from a guard slice.
+///
+/// ## Fields
+/// - [utvpi]: Exact UTVPI constraints translated from all UTVPI-compatible guards.
+/// - [linear_only]: Non-UTVPI `LinearConstraint`s routed to `AcyclicLinearSolver`.
+/// - [has_multi_var_utvpi]: `true` when at least one 2-variable UTVPI constraint was collected.
+local struct CollectedRel {
+  utvpi: [UtvpiConstraint],
+  linear_only: [LinearConstraint],
+  has_multi_var_utvpi: bool,
+}
+
+/// Collects UTVPI and non-UTVPI linear constraints from [guards] for variables carrying integer/top domains.
+///
+/// ## Params
+/// - [env]: Scalar domain environment.
+/// - [guards]: Guard slice.
+///
+/// ## Returns
+/// [CollectedRel].
+local collect_relational_constraints(env: [ScalarDomain], guards: [Guard]) -> CollectedRel {
+  def_g: Guard = #varCmpConst(var: VarId(id: 0), op: #eq, rhs: 0);
+  def_u: UtvpiConstraint = utvpi_upper(VarId(id: 0), 0);
+  res = loop i {
+    initial .utv: [UtvpiConstraint] = [];
+    initial .lin: [LinearConstraint] = [];
+    initial .has_mv = false;
+    while i < guards.len;
+    g = guards[i] else #outOfBounds -> def_g;
+    if guard_all_int_or_top(env, g) {
+      ucs = guard_to_utvpi(g);
+      if ucs.len > 0 {
+        step = loop j {
+          initial .u_acc = utv;
+          initial .mv = has_mv;
+          while j < ucs.len;
+          c = ucs[j] else #outOfBounds -> def_u;
+          is_mv = match c {
+            #utvDiff(_, _, _) -> true,
+            #utvSum(_, _, _) -> true,
+            #utvNegSum(_, _, _) -> true,
+            _ -> false,
+          };
+          if is_mv {
+            mv' = true;
+          };
+          u_acc' = u_acc.push(c);
+        };
+        utv' = step.u_acc;
+        has_mv' = step.mv;
+      } else {
+        lin' = match g { #linear(lc) -> lin.push(lc), _ -> lin };
+      };
+    };
+  };
+  CollectedRel(utvpi: res.utv, linear_only: res.lin, has_multi_var_utvpi: res.has_mv)
+}
+
+/// Compact bijection mapping active global variable indices onto dense local `0..k` indices.
+///
+/// ## Fields
+/// - [global_to_local]: Map `global_var -> local_var`.
+/// - [local_to_global]: Dense array `local_var -> global_var`.
+local struct LocalVarMap { global_to_local: Map(int, int), local_to_global: [int] }
+
+/// Interns [global] into [m], returning `(updated_map, local_var)`.
+///
+/// ## Params
+/// - [m]: Active local variable map.
+/// - [global]: Global `VarId`.
+///
+/// ## Returns
+/// Tuple `(next_map, local_var)`.
+local local_intern(m: LocalVarMap, global: VarId) -> (LocalVarMap, VarId) = match m.global_to_local.get(
+  global.id,
+) {
+  #notFound -> {
+    loc = m.local_to_global.len;
+    m1 = LocalVarMap(
+      global_to_local: m.global_to_local.set(global.id, loc),
+      local_to_global: m.local_to_global.push(global.id),
+    );
+    (m1, VarId(id: loc))
+  },
+  loc -> (m, VarId(id: loc)),
+};
+
+/// Remaps one `UtvpiConstraint` onto dense local variable handles.
+///
+/// ## Params
+/// - [m]: Active local variable map.
+/// - [c]: Global `UtvpiConstraint`.
+///
+/// ## Returns
+/// Tuple `(next_map, remapped_constraint)`.
+local remap_utvpi(m: LocalVarMap, c: UtvpiConstraint) -> (LocalVarMap, UtvpiConstraint) = match c {
+  #utvDiff(x, y, b) -> {
+    (m1, lx) = local_intern(m, x);
+    (m2, ly) = local_intern(m1, y);
+    (m2, utvpi_diff(lx, ly, b))
+  },
+  #utvSum(x, y, b) -> {
+    (m1, lx) = local_intern(m, x);
+    (m2, ly) = local_intern(m1, y);
+    (m2, utvpi_sum(lx, ly, b))
+  },
+  #utvNegSum(x, y, b) -> {
+    (m1, lx) = local_intern(m, x);
+    (m2, ly) = local_intern(m1, y);
+    (m2, utvpi_neg_sum(lx, ly, b))
+  },
+  #utvUpper(v, b) -> {
+    (m1, lv) = local_intern(m, v);
+    (m1, utvpi_upper(lv, b))
+  },
+  #utvLower(v, b) -> {
+    (m1, lv) = local_intern(m, v);
+    (m1, utvpi_lower(lv, b))
+  },
+};
+
+/// Remaps one `LinearConstraint` onto dense local variable handles.
+///
+/// ## Params
+/// - [m]: Active local variable map.
+/// - [lc]: Global `LinearConstraint`.
+///
+/// ## Returns
+/// Tuple `(next_map, remapped_constraint)`.
+local remap_linear(m: LocalVarMap, lc: LinearConstraint) -> (LocalVarMap, LinearConstraint) {
+  d_term = LinearTerm(var: VarId(id: 0), coeff: rat_zero());
+  st = loop i {
+    initial .mp = m;
+    initial .ts: [LinearTerm] = [];
+    while i < lc.terms.len;
+    t = lc.terms[i] else #outOfBounds -> d_term;
+    (mp1, lv) = local_intern(mp, t.var);
+    mp' = mp1;
+    ts' = ts.push(LinearTerm(var: lv, coeff: t.coeff));
+  };
+  (st.mp, linear_constraint_new(st.ts, lc.op, lc.rhs))
+}
+
+/// Outcome of one relational solver pass or the full joint relational loop.
+///
+/// ## Variants
+/// - [#relSat]: Satisfiable with updated `env` and `changed` indicator.
+/// - [#relUnsat]: Proven unsatisfiable.
+/// - [#relErr]: Deterministic `DomainRefusal`.
+type RelPassOut = #relSat(env: [ScalarDomain], changed: bool) | #relUnsat | #relErr(err: DomainRefusal);
+
+/// Meets compacted local [bounds] back into [env], tracking whether any domain tightened or became empty.
+///
+/// ## Params
+/// - [env]: Scalar domain environment.
+/// - [local_to_global]: Bijection `local_idx -> global_idx`.
+/// - [bounds]: Tightened local intervals.
+///
+/// ## Returns
+/// [RelPassOut].
+local merge_bounds_into_env(env: [ScalarDomain], local_to_global: [int], bounds: [Interval]) -> RelPassOut {
+  st = loop i {
+    initial .cur = env;
+    initial .changed = false;
+    initial .unsat = false;
+    while !unsat && i < local_to_global.len;
+    g_raw = get_int(local_to_global, i, 0);
+    new_iv = bounds[i] else #outOfBounds -> iv_top();
+    (next_cur, next_ch, next_un) = match get_sdom(cur, g_raw) {
+      #intDom(dom) -> {
+        met_iv = iv_meet(dom.interval, new_iv);
+        match idom_reduce(met_iv, dom.congruence, dom.finite) {
+          #none -> (set_sdom(cur, g_raw, #bottom), changed, true),
+          reduced -> if !idom_eq(reduced, dom) {
+            (set_sdom(cur, g_raw, #intDom(d: reduced)), true, false)
+          } else { (cur, changed, false) },
+        }
+      },
+      #top -> if !iv_eq(new_iv, iv_top()) {
+        next = sdom_int_interval(new_iv);
+        if sdom_is_bottom(next) { (set_sdom(cur, g_raw, #bottom), changed, true) } else {
+          (set_sdom(cur, g_raw, next), true, false)
+        }
+      } else { (cur, changed, false) },
+      _ -> (cur, changed, false),
+    };
+    cur' = next_cur;
+    changed' = next_ch;
+    unsat' = next_un;
+  };
+  if st.unsat then #relUnsat else #relSat(env: st.cur, changed: st.changed)
+}
+
+/// Evaluates a single `UtvpiSolver` addition step, propagating any `DomainRefusal`.
+local step_utvpi_add(sv: UtvpiSolver, c: UtvpiConstraint) -> #ok(sv: UtvpiSolver)
+  | #err(err: DomainRefusal) = match utvpi_add(sv, c) {
+  #utAddErr(e) -> #err(err: e),
+  #utAddOk(s1) -> #ok(sv: s1),
+};
+
+/// Seeds a `UtvpiSolver` with finite integer interval bounds from [env] for [local_to_global].
+local seed_utvpi_bounds(env: [ScalarDomain], local_to_global: [int]) -> #ok(sv: UtvpiSolver)
+  | #err(err: DomainRefusal) {
+  res = loop i {
+    initial .sv = utvpi_new(local_to_global.len);
+    initial .has_err = false;
+    initial .err = refusal_invalid_constraint("");
+    while !has_err && i < local_to_global.len;
+    g_raw = get_int(local_to_global, i, 0);
+    lv = VarId(id: i);
+    step_out = match get_sdom(env, g_raw) {
+      #intDom(d) -> {
+        s1_out = match iv_lo(d.interval) {
+          #finite(lo) -> step_utvpi_add(sv, utvpi_lower(lv, lo)),
+          _ -> #ok(sv:),
+        };
+        match s1_out {
+          #err(e) -> #err(err: e),
+          #ok(s1) -> match iv_hi(d.interval) {
+            #finite(hi) -> step_utvpi_add(s1, utvpi_upper(lv, hi)),
+            _ -> #ok(sv: s1),
+          },
+        }
+      },
+      _ -> #ok(sv:),
+    };
+    match step_out {
+      #err(e) -> {
+        has_err' = true;
+        err' = e;
+      },
+      #ok(s2) -> {
+        sv' = s2;
+      },
+    };
+  };
+  if res.has_err then #err(err: res.err) else #ok(sv: res.sv)
+}
+
+/// Runs one `UtvpiSolver` pass seeded with current integer interval bounds from [env].
+local run_utvpi_pass(
+  env: [ScalarDomain],
+  local_to_global: [int],
+  constraints: [UtvpiConstraint],
+) -> RelPassOut = match seed_utvpi_bounds(env, local_to_global) {
+  #err(e) -> #relErr(err: e),
+  #ok(sv0) -> {
+    def_u: UtvpiConstraint = utvpi_upper(VarId(id: 0), 0);
+    added = loop i {
+      initial .sv = sv0;
+      initial .has_err = false;
+      initial .err = refusal_invalid_constraint("");
+      while !has_err && i < constraints.len;
+      match step_utvpi_add(sv, constraints[i] else #outOfBounds -> def_u) {
+        #err(e) -> {
+          has_err' = true;
+          err' = e;
+        },
+        #ok(s1) -> {
+          sv' = s1;
+        },
+      };
+    };
+    if added.has_err { #relErr(err: added.err) } else {
+      match utvpi_solve(added.sv) {
+        #utRefused(e) -> #relErr(err: e),
+        #utSol(#utUnsat) -> #relUnsat,
+        #utSol(#utSat(bounds, _)) -> merge_bounds_into_env(env, local_to_global, bounds),
+      }
+    }
+  },
+};
+
+/// Runs one `AcyclicLinearSolver` pass seeded with current integer interval bounds from [env].
+local run_acyclic_linear_pass(
+  env: [ScalarDomain],
+  local_to_global: [int],
+  constraints: [LinearConstraint],
+) -> RelPassOut {
+  def_lc = linear_constraint_new([], #eq, rat_zero());
+  init_bounds = loop i {
+    initial .bs: [Interval] = [];
+    while i < local_to_global.len;
+    g_raw = get_int(local_to_global, i, 0);
+    bs' = bs.push(match get_sdom(env, g_raw) { #intDom(d) -> d.interval, _ -> iv_top() });
+  }.bs;
+  added = loop i {
+    initial .sv = acyclic_lin_with_bounds(init_bounds);
+    initial .has_err = false;
+    initial .err = refusal_invalid_constraint("");
+    while !has_err && i < constraints.len;
+    match acyclic_lin_add(sv, constraints[i] else #outOfBounds -> def_lc) {
+      #linAddErr(e) -> {
+        has_err' = true;
+        err' = e;
+      },
+      #linAddOk(s1) -> {
+        sv' = s1;
+      },
+    };
+  };
+  if added.has_err { #relErr(err: added.err) } else {
+    match acyclic_lin_solve(added.sv) {
+      #linRefused(e) -> #relErr(err: e),
+      #linSol(#linUnsat) -> #relUnsat,
+      #linSol(#linNarrowed(bounds)) -> merge_bounds_into_env(env, local_to_global, bounds),
+    }
+  }
+}
+
+/// Runs joint relational tightening over [guards] using `UtvpiSolver` and `AcyclicLinearSolver` on compacted
+/// active variables in $O((k + m) \log k)$ time (`preimage_rel.rs::solve_relational_guards`).
+solve_relational_guards(env: [ScalarDomain], guards: [Guard]) -> RelPassOut {
+  collected = collect_relational_constraints(env, guards);
+  if !collected.has_multi_var_utvpi && collected.linear_only.len == 0 { #relSat(env:, changed: false) } else {
+    def_u: UtvpiConstraint = utvpi_upper(VarId(id: 0), 0);
+    def_lc = linear_constraint_new([], #eq, rat_zero());
+    rm1 = loop i {
+      initial .mp = LocalVarMap(global_to_local: Map(), local_to_global: []);
+      initial .us: [UtvpiConstraint] = [];
+      while i < collected.utvpi.len;
+      (mp1, c1) = remap_utvpi(mp, collected.utvpi[i] else #outOfBounds -> def_u);
+      mp' = mp1;
+      us' = us.push(c1);
+    };
+    rm2 = loop i {
+      initial .mp = rm1.mp;
+      initial .ls: [LinearConstraint] = [];
+      while i < collected.linear_only.len;
+      (mp1, l1) = remap_linear(mp, collected.linear_only[i] else #outOfBounds -> def_lc);
+      mp' = mp1;
+      ls' = ls.push(l1);
+    };
+    has_utvpi = collected.has_multi_var_utvpi;
+    has_linear = rm2.ls.len > 0;
+    l2g = rm2.mp.local_to_global;
+    fin = loop round {
+      initial .cur = env;
+      initial .any_ch = false;
+      initial .unsat = false;
+      initial .has_err = false;
+      initial .err = refusal_invalid_constraint("");
+      initial done = false;
+      while !done && !unsat && !has_err && round < max_rel_rounds();
+      p1: RelPassOut = if has_utvpi { run_utvpi_pass(cur, l2g, rm1.us) } else {
+        #relSat(env: cur, changed: false)
+      };
+      match p1 {
+        #relErr(e) -> {
+          has_err' = true;
+          err' = e;
+        },
+        #relUnsat -> {
+          unsat' = true;
+        },
+        #relSat(e1, ch1) -> {
+          p2: RelPassOut = if has_linear { run_acyclic_linear_pass(e1, l2g, rm2.ls) } else {
+            #relSat(env: e1, changed: false)
+          };
+          match p2 {
+            #relErr(e) -> {
+              has_err' = true;
+              err' = e;
+            },
+            #relUnsat -> {
+              unsat' = true;
+            },
+            #relSat(e2, ch2) -> {
+              rc = ch1 || ch2;
+              cur' = e2;
+              any_ch' = any_ch || rc;
+              if !rc || round == 0 && !(has_utvpi && has_linear) {
+                done' = true;
+              };
+            },
+          };
+        },
+      };
+    };
+    if fin.has_err { #relErr(err: fin.err) } else if fin.unsat { #relUnsat } else {
+      #relSat(env: fin.cur, changed: fin.any_ch)
+    }
+  }
+}

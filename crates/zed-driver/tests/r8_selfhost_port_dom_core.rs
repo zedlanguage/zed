@@ -38,7 +38,7 @@ use zed_syntax::{
 
 type TestRes = Result<(), Box<dyn Error>>;
 
-const EXPECTED_CORE_FILE_COUNT: usize = 42;
+const EXPECTED_CORE_FILE_COUNT: usize = 45;
 
 fn collect_core_domain_files() -> Result<Vec<String>, Box<dyn Error>> {
     let root = repo_root();

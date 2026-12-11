@@ -51,6 +51,8 @@ import num.convert_cast.{
   format_f64_canonical,
   int_to_f32_round_bits,
   int_to_f64_round,
+  parse_f64_str,
+  parse_int_str,
   rat_to_f32_round_bits,
   rat_to_f64_round,
   rat_to_int_trunc,
@@ -302,6 +304,8 @@ num_float_self_check() -> int {
   // Exact casts: -42.9 truncates to -42, -7/2 is exact in f64 and truncates to -3, -Inf prints as `-inf`.
   r = rat_new(int_from_zed(-7), int_from_zed(2)) else _ -> rat_zero();
   ok_cast = int_eq(f64_to_int_trunc(-42.9) else #none -> int_zero(), int_from_zed(-42))
+    && int_eq(parse_int_str("+007") else #none -> int_zero(), int_from_zed(7))
+    && (parse_f64_str("-12.25") else #none -> 0.0) == -12.25
     && rat_to_f64_round(r) == -3.5
     && int_to_zed(rat_to_int_trunc(r)) == -3
     && format_f64_canonical(-1.0 / 0.0) == "-inf";

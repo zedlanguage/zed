@@ -4,7 +4,7 @@
 //! lazy factory insertion (`get_or_insert_with`), deterministic ascending-ID iteration, and semantic equality
 //! independent of trailing vacant slot capacity.
 
-import ds.id.{set_bool, set_int, set_str};
+import ds.id.{set_bool, set_int, set_str, u32_max};
 
 /// Dense side-table mapping zero-based `u32` handles to optional `int` values.
 ///
@@ -89,7 +89,8 @@ local dense_map_ensure(m: DenseMap, need_len: int) -> DenseMap = if m.present.le
 
 /// Inserts `(id, value)` into [m], returning the updated map and previous value.
 ///
-/// Mirrors `DenseMap::insert`. Negative indices leave [m] unchanged.
+/// Mirrors `DenseMap::insert`. Ignores negative indices and the reserved `u32::MAX` overflow sentinel
+/// (returning `(m, #none)` without allocating).
 ///
 /// ## Params
 /// - [m]: Owned dense map to update.
@@ -98,13 +99,13 @@ local dense_map_ensure(m: DenseMap, need_len: int) -> DenseMap = if m.present.le
 ///
 /// ## Returns
 /// Pair `(next_map, prev)` where `prev` is the displaced value or [#none].
-dense_map_insert(m: DenseMap, id: int, value: int) -> (DenseMap, int | #none) = if id < 0 {
+dense_map_insert(m: DenseMap, id: int, value: int) -> (DenseMap, int | #none) = if id < 0 || id >= u32_max() {
   (m, #none)
 } else {
   // Grow backing storage lazily up to id + 1 before updating in place.
   g = dense_map_ensure(m, id + 1);
-  was = g.present[id] else _ -> false;
-  prev: int | #none = if was { g.values[id] else _ -> #none } else { #none };
+  was = g.present[id] else #outOfBounds -> false;
+  prev: int | #none = if was { g.values[id] else #outOfBounds -> #none } else { #none };
   p2 = set_bool(g.present, id, true);
   v2 = set_int(g.values, id, value);
   next_len = if was then g.len else g.len + 1;
@@ -326,6 +327,8 @@ local dense_str_map_ensure(m: DenseStrMap, need_len: int) -> DenseStrMap = if m.
 
 /// Inserts `(id, value)` into [m], returning the updated map and displaced value.
 ///
+/// Ignores negative indices and the reserved `u32::MAX` overflow sentinel without allocating.
+///
 /// ## Params
 /// - [m]: Owned string dense map.
 /// - [id]: Zero-based handle index.
@@ -334,11 +337,12 @@ local dense_str_map_ensure(m: DenseStrMap, need_len: int) -> DenseStrMap = if m.
 /// ## Returns
 /// Pair `(next_map, prev)` where `prev` is the displaced string or [#none].
 dense_str_map_insert(m: DenseStrMap, id: int, value: Utf8String) -> (DenseStrMap, Utf8String | #none) = if id
-  < 0 { (m, #none) } else {
+  < 0
+  || id >= u32_max() { (m, #none) } else {
   // Ensure capacity and update both arrays linearly at RC=1.
   g = dense_str_map_ensure(m, id + 1);
-  was = g.present[id] else _ -> false;
-  prev: Utf8String | #none = if was { g.values[id] else _ -> #none } else { #none };
+  was = g.present[id] else #outOfBounds -> false;
+  prev: Utf8String | #none = if was { g.values[id] else #outOfBounds -> #none } else { #none };
   p2 = set_bool(g.present, id, true);
   v2 = set_str(g.values, id, value);
   next_len = if was then g.len else g.len + 1;

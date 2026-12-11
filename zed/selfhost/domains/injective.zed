@@ -56,11 +56,13 @@ import domains.injective.types_ops.{key_domain_is_empty, key_domain_is_singleton
 
 import domains.units.ext_rat.{Rat, rat_add, rat_zero};
 
-/// Checks Catalog Entry 1 (`#tag(tag_id, inner)`) by verifying [inner] and wrapping the proven witness or
-/// tagging any verified collision output.
+/// Checks Catalog Entry 1 (`#tag(tag_id, inner)`) iteratively by unwinding nested `#tag` layers, verifying
+/// the innermost payload, and re-wrapping proven witnesses or collision outputs in reverse order.
+///
+/// Mirrors `injective.rs::check_tagged`.
 ///
 /// ## Params
-/// - [tag_id]: Interned/numeric atom tag identifier.
+/// - [tag_id]: Outermost interned/numeric atom tag identifier.
 /// - [inner]: Wrapped payload key expression.
 /// - [domains]: Full source coordinate domains.
 /// - [active]: Sorted active non-singleton coordinate indices.
@@ -74,20 +76,51 @@ local check_tagged(
   domains: [KeyDomain],
   active: [int],
   mode: CheckMode,
-) -> InjectivityOutcome = match check_expr_for_active(inner, domains, active, mode) {
-  #proven(sub) -> #proven(
-    witness: InjectivityWitness(
-      catalog_version: injectivity_catalog_version(),
-      entry: #identity,
-      invertibility: edge_invertibility_meet(sub.invertibility, #injective),
-      requires_collision_atom: sub.requires_collision_atom,
-      sub_witnesses: [sub],
-      detail: #dTagged(tag_id:),
-    ),
-  ),
-  #collision(col) -> #collision(col: col with { shared_output = #wTag(tag_id:, payload: col.shared_output) }),
-  #refused(refusal) -> #refused(refusal:),
-};
+) -> InjectivityOutcome {
+  unwound = loop {
+    initial .tags: [int] = [tag_id];
+    initial .cur = inner;
+    initial done = false;
+    while !done;
+    match cur {
+      #tag(next_tag, next_inner) -> {
+        tags' = tags.push(next_tag);
+        cur' = next_inner;
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  };
+  match check_expr_for_active(unwound.cur, domains, active, mode) {
+    #proven(sub) -> {
+      w = loop i {
+        initial .acc = sub;
+        while i < unwound.tags.len();
+        t = unwound.tags[unwound.tags.len() - 1 - i] else #outOfBounds -> tag_id;
+        acc' = InjectivityWitness(
+          catalog_version: injectivity_catalog_version(),
+          entry: #identity,
+          invertibility: edge_invertibility_meet(acc.invertibility, #injective),
+          requires_collision_atom: acc.requires_collision_atom,
+          sub_witnesses: [acc],
+          detail: #dTagged(tag_id: t),
+        );
+      }.acc;
+      #proven(witness: w)
+    },
+    #collision(col) -> {
+      out_val = loop i {
+        initial .v = col.shared_output;
+        while i < unwound.tags.len();
+        t = unwound.tags[unwound.tags.len() - 1 - i] else #outOfBounds -> tag_id;
+        v' = #wTag(tag_id: t, payload: v);
+      }.v;
+      #collision(col: col with { shared_output = out_val })
+    },
+    #refused(refusal) -> #refused(refusal:),
+  }
+}
 
 /// Checks integer linear map `offset + sum(c_j * k_j)` under Entry 5 (univariate monotone affine) or Entry 7
 /// (generalized mixed-radix Euclidean packing).

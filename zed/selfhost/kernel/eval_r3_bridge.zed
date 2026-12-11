@@ -23,6 +23,13 @@ import kernel.eval_hooks.{
   call_materialize_family_id,
 };
 
+import kernel.eval_host_prims.{
+  eval_dbsp_apply_prim,
+  eval_grammar_prim,
+  eval_rt_compile_prim,
+  eval_store_prim,
+};
+
 import kernel.eval_state.{EvalSession, session_with_va};
 
 import kernel.eval_types.{EvalBreak};
@@ -38,6 +45,8 @@ import kernel.join_diff.{eval_join_diff};
 import kernel.join_nway_prims.{eval_join_nway};
 
 import kernel.join_prims.{eval_join3_with};
+
+import kernel.keypath_prims.{eval_keypath_prim};
 
 import kernel.scan_prims.{check_scan_arg_atoms, eval_prefix_scan_elems, expect_i64, scan_cfg_decode};
 
@@ -62,6 +71,8 @@ import kernel.seq_slice_key.{
 import kernel.seq_sort_prims.{eval_seq_chunk_by_with, eval_seq_sort_with};
 
 import kernel.term_prim.{Prim, prim_is_coll_prim};
+
+import kernel.type_test.{eval_test_or_interval_set};
 
 import kernel.value.{merge_failure_atoms};
 
@@ -325,32 +336,57 @@ local eval_r3_prefix_scan(s: EvalSession, h: EvalHooks, args: [ValId]) -> EvalBr
   }
 };
 
+/// Wraps an `EvalBreakValRes` into an `EvalBreakOutcomeRes`.
+local val_brk_to_out(res: EvalBreakValRes) -> EvalBreakOutcomeRes = match res {
+  #brk(s1, b) -> #brk(s1, b),
+  #ok(s1, v) -> #ok(s1, #value(v)),
+};
+
+/// Dispatches session-aware host, keypath, and dynamic type-test primitives before generic `eval_coll_prim`.
+local eval_session_coll_ext(
+  s: EvalSession,
+  h: EvalHooks,
+  prim: Prim,
+  args: [ValId],
+) -> EvalBreakOutcomeRes = match prim {
+  #codecApply -> if args.len != 3 || !s.codec_enabled { #brk(s, #err(#typeMismatch(#codecApply))) } else {
+    match materialize_value(s, h, args[2] else #outOfBounds -> ValId(raw: 0)) {
+      #brk(s1, b) -> #brk(s1, b),
+      #ok(s1, mv) -> finish_coll_res(
+        s1,
+        eval_codec_apply(
+          s1.store,
+          [args[0] else #outOfBounds -> ValId(raw: 0), args[1] else #outOfBounds -> ValId(raw: 0), mv],
+          s1.atoms,
+          s1.codec_eval,
+        ),
+      ),
+    }
+  },
+  #dbspApply -> eval_dbsp_apply_prim(s, h, args),
+  #rtCompile -> eval_rt_compile_prim(s, args),
+  #grammarParse -> eval_grammar_prim(s, h, prim, args),
+  #grammarSerialize -> eval_grammar_prim(s, h, prim, args),
+  #grammarParseRecover -> eval_grammar_prim(s, h, prim, args),
+  #storeOp -> eval_store_prim(s, h, args),
+  #keypathShow -> val_brk_to_out(eval_keypath_prim(s, h, prim, args)),
+  #keypathOrigin -> val_brk_to_out(eval_keypath_prim(s, h, prim, args)),
+  #keypathOriginShow -> val_brk_to_out(eval_keypath_prim(s, h, prim, args)),
+  #keypathShard -> val_brk_to_out(eval_keypath_prim(s, h, prim, args)),
+  #keypathEntries -> val_brk_to_out(eval_keypath_prim(s, h, prim, args)),
+  #testIntervalSet -> finish_coll_res(s, eval_test_or_interval_set(s.store, s.families, args)),
+  _ -> match normalize_coll_keys(s, h, prim, args) {
+    #brk(s1, b) -> #brk(s1, b),
+    #ok(s1, args1) -> match prepare_lazy_args(s1, h, args1, "collection") {
+      #brk(s2, b) -> #brk(s2, b),
+      #ok(s2, args2) -> finish_coll_res(s2, eval_coll_prim(s2.store, prim, args2, s2.atoms, s2.interner)),
+    },
+  },
+};
+
 /// Dispatches all `is_coll_prim()` and `is_r3_prim()` primitives for `EvalSession` (`eval_prim_coll_r3`).
 eval_prim_coll_r3(s: EvalSession, h: EvalHooks, prim: Prim, args: [ValId]) -> EvalOutcomeRes {
-  res: EvalBreakOutcomeRes = if match prim { #codecApply -> true, _ -> false } {
-    if args.len != 3 || !s.codec_enabled { #brk(s, #err(#typeMismatch(#codecApply))) } else {
-      match materialize_value(s, h, args[2] else #outOfBounds -> ValId(raw: 0)) {
-        #brk(s1, b) -> #brk(s1, b),
-        #ok(s1, mv) -> finish_coll_res(
-          s1,
-          eval_codec_apply(
-            s1.store,
-            [args[0] else #outOfBounds -> ValId(raw: 0), args[1] else #outOfBounds -> ValId(raw: 0), mv],
-            s1.atoms,
-            s1.codec_eval,
-          ),
-        ),
-      }
-    }
-  } else if prim_is_coll_prim(prim) {
-    match normalize_coll_keys(s, h, prim, args) {
-      #brk(s1, b) -> #brk(s1, b),
-      #ok(s1, args1) -> match prepare_lazy_args(s1, h, args1, "collection") {
-        #brk(s2, b) -> #brk(s2, b),
-        #ok(s2, args2) -> finish_coll_res(s2, eval_coll_prim(s2.store, prim, args2, s2.atoms, s2.interner)),
-      },
-    }
-  } else {
+  res: EvalBreakOutcomeRes = if prim_is_coll_prim(prim) { eval_session_coll_ext(s, h, prim, args) } else {
     match prim {
       #seqMake -> finish_coll_res(s, eval_seq_make(s.store, args)),
       #seqConcat -> finish_coll_res(s, eval_seq_concat(s.store, args, s.atoms)),
