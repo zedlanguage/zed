@@ -1,5 +1,9 @@
 // Package manifest for the self-hosting Zed compiler modules (`zed/selfhost/`).
-// Pure compiler modules declare zero ambient host capabilities (`PortCaps = []`).
+// Pure compiler modules declare zero ambient host capabilities (`PortCaps = []`)
+// and bind onto pure domain-qualified modules of the external `libzed` package
+// (`libzed.{core,math,algo,text,sys,proto,codec,vfs}.*`).
 
 version = "0.1.0";
 compiler = "0.1.0";
+cprefix = "zedc";
+options = "bootstrap, deterministic";

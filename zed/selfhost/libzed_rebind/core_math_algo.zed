@@ -1,0 +1,159 @@
+//! Self-hosted compiler rebind layer over external `libzed.{core,math,algo}.*` (`PortCaps = []`).
+//!
+//! Binds real `zed/selfhost/` data-structure, cryptographic digest, interning, exact number-theory, graph,
+//! e-graph, and incremental-stratum utilities directly onto domain-qualified external `libzed` packages,
+//! eliminating duplicated local helpers while preserving `PortCaps = []`.
+
+import libzed.algo.egraph as leg;
+
+import libzed.algo.graph as lgraph;
+
+import libzed.algo.incremental as linc;
+
+import libzed.core.brand as lbrand;
+
+import libzed.core.ds as lds;
+
+import libzed.core.hash as lhash;
+
+import libzed.core.intern as lintern;
+
+import libzed.math.num as lnum;
+
+/// Computes the canonical 64-character lowercase hex BLAKE3 digest of byte slice [bs] via `libzed.core.hash`.
+///
+/// ## Params
+/// - [bs]: Input byte slice (`0..=255`).
+///
+/// ## Returns
+/// Canonical 64-character hex digest string.
+rebind_blake3_hex(bs: [int]) -> Utf8String = lhash.digest_to_hex(lhash.blake3_u8(bs));
+
+/// Runs union-find over [n] vertices and undirected [edges] via `libzed.core.ds`, returning component count.
+///
+/// ## Params
+/// - [n]: Vertex count (`>= 0`).
+/// - [edges]: Edge endpoint pairs `(u, v)`.
+///
+/// ## Returns
+/// Connected component count after merging all [edges].
+rebind_uf_components(n: int, edges: [(int, int)]) -> int {
+  uf_fin = loop i {
+    initial .uf = lds.uf_new(n);
+    while i < edges.len;
+    (u, v) = edges[i] else #outOfBounds -> (0, 0);
+    uf' = lds.uf_union(uf, u, v)[0];
+  }.uf;
+  lds.uf_components(uf_fin)
+}
+
+/// Interns all [names] via `libzed.core.intern` and verifies branded `SymIdx` resolution parity.
+///
+/// ## Params
+/// - [names]: Symbol names to intern and resolve.
+///
+/// ## Returns
+/// `unique_count * 100 + matched_count + brand_code` for verification.
+rebind_intern_roundtrip(names: [Utf8String]) -> int {
+  st = loop i {
+    initial .it = lintern.interner_new();
+    initial .matched = 0;
+    while i < names.len;
+    nm = names[i] else #outOfBounds -> "";
+    (it1, sid) = lintern.interner_intern(it, nm);
+    ok = match lintern.interner_resolve(it1, sid) { #outOfBounds -> false, resolved -> resolved == nm };
+    it' = it1;
+    if ok {
+      matched' = matched + 1;
+    };
+  };
+  bcode = lbrand.brand_tag_code(#symIdx);
+  lintern.interner_len(st.it) * 100 + st.matched + bcode
+}
+
+/// Computes `(gcd, crt_rem)` via `libzed.math.num.{egcd, crt}` (`-1` when moduli are incompatible).
+///
+/// ## Params
+/// - [a]: First integer for extended GCD.
+/// - [b]: Second integer for extended GCD.
+/// - [r1]: First congruence remainder.
+/// - [m1]: First modulus.
+/// - [r2]: Second congruence remainder.
+/// - [m2]: Second modulus.
+///
+/// ## Returns
+/// Pair `(egcd(a, b).g, crt_remainder_or_minus_one)`.
+rebind_egcd_and_crt(a: int, b: int, r1: int, m1: int, r2: int, m2: int) -> (int, int) {
+  eg = lnum.egcd(a, b);
+  cr = match lnum.crt(r1, m1, r2, m2) { #incompatibleModuli -> -1, res -> res.rem };
+  (eg.g, cr)
+}
+
+/// Builds a CSR `DiGraph` via `libzed.algo.graph` and returns `(topo_order_len, scc_count)`.
+///
+/// ## Params
+/// - [n]: Vertex count.
+/// - [srcs]: Edge source indices.
+/// - [dsts]: Edge target indices.
+///
+/// ## Returns
+/// Pair `(topological_len_or_zero_if_cyclic, tarjan_scc_count)`.
+rebind_topo_and_scc(n: int, srcs: [int], dsts: [int]) -> (int, int) {
+  g = lgraph.digraph_from_edges(n, srcs, dsts);
+  tlen = match lgraph.topo_sort(g) { #acyclic(order:) -> order.len, #cyclic(remaining: _) -> 0 };
+  scc = lgraph.tarjan_scc(g);
+  (tlen, scc.comp_count)
+}
+
+/// Inserts two e-nodes into `libzed.algo.egraph` and unions their e-classes.
+///
+/// ## Params
+/// - [c_val]: Constant payload for the first e-node.
+/// - [v_idx]: Variable index for the second e-node.
+///
+/// ## Returns
+/// `true` when the union merged two distinct e-classes.
+rebind_egraph_merge(c_val: int, v_idx: int) -> bool {
+  g0 = leg.eg_new(16);
+  na = leg.eg_add_node(g0, leg.eg_op_const(), -1, -1, c_val);
+  nb = leg.eg_add_node(na[0], leg.eg_op_var(), -1, -1, v_idx);
+  leg.eg_union(nb[0], na[1], nb[1], 1)[1]
+}
+
+/// Constant-time `O(1)` incremental stratum lookup via `libzed.algo.incremental` (`0` allocations).
+///
+/// ## Params
+/// - [stratum]: Stratum index.
+/// - [profile_id]: Budget profile identifier.
+/// - [is_secret]: Whether secret clamping applies.
+///
+/// ## Returns
+/// Clamped `O(1)` stratum classification code.
+rebind_inc_stratum_o1(stratum: int, profile_id: int, is_secret: bool) -> int = linc.inc_o1_stratum_lookup(
+  stratum,
+  profile_id,
+  is_secret,
+);
+
+/// Linear `O(n)` benchmark kernel uniting [n] vertices in `libzed.core.ds` and hashing [n] bytes via
+/// `libzed.core.hash`.
+///
+/// ## Params
+/// - [n]: Problem size (`>= 1`).
+///
+/// ## Returns
+/// Checksum combining component count and first BLAKE3 word.
+rebind_core_linear_bench(n: int) -> int {
+  uf = loop i {
+    initial .u = lds.uf_new(n + 1);
+    while i < n;
+    u' = lds.uf_union(u, i, i + 1)[0];
+  }.u;
+  bs = loop i {
+    initial .xs: [int] = [];
+    while i < n;
+    xs' = xs.push(i mod 251);
+  }.xs;
+  dig = lhash.blake3_u8(bs);
+  lds.uf_components(uf) + (dig.words[0] else #outOfBounds -> 0)
+}

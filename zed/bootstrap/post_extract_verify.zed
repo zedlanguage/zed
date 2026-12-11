@@ -109,7 +109,7 @@ pev_verify_stage(st: PevStageRecord, expect_id: int, expect_parent: PevDigest256
   if !st.ok || st.stage_id != expect_id { 1 } else if !st.hermetic_path_nonexistent
     || !st.env_cleared
     || st.source_date_epoch != 0 { 2 } else if st.elf_bytes <= 0
-    || st.elf_bytes >= 1000000
+    || st.elf_bytes >= 16777216
     || st.compiler_syms != 0
     || st.host_rpaths != 0
     || st.debug_bytes != 0

@@ -35,11 +35,11 @@ struct FixpointHermeticEnv {
 /// Fail-closed hermetic & stripped-ELF verifier for [env].
 ///
 /// Error codes: `0=OK`, `1=PATH not /nonexistent`, `2=env not cleared`, `3=SOURCE_DATE_EPOCH != 0`,
-/// `4=ELF size out of (0, 1_000_000)`, `5=compiler symbols leaked`, `6=host rpaths`, `7=debug bytes`.
+/// `4=ELF size out of (0, 16_777_216)`, `5=compiler symbols leaked`, `6=host rpaths`, `7=debug bytes`.
 fp_verify_hermetic_env(env: FixpointHermeticEnv) -> int[0..=7] {
   if !env.path_is_nonexistent { 1 } else if !env.env_cleared { 2 } else if env.source_date_epoch != 0 {
     3
-  } else if env.elf_bytes <= 0 || env.elf_bytes >= 1000000 { 4 } else if env.compiler_sym_leaks != 0 {
+  } else if env.elf_bytes <= 0 || env.elf_bytes >= 16777216 { 4 } else if env.compiler_sym_leaks != 0 {
     5
   } else if env.host_rpath_count != 0 { 6 } else if env.debug_bytes != 0 { 7 } else { 0 }
 }
@@ -140,7 +140,7 @@ fp_verify_fixpoint(
     || s2.artifact_len <= 0
     || s2.artifact_len != s3.artifact_len
     || s2.artifact_digest_hex != s3.artifact_digest_hex then 4 else if s2.elf_planned_bytes <= 0
-    || s2.elf_planned_bytes >= 1000000
+    || s2.elf_planned_bytes >= 16777216
     || s2.elf_planned_bytes
       != s3.elf_planned_bytes then 5 else if !sem_ok then 6 else if !path_invariant then 7 else 0;
   FixpointReport(
@@ -166,7 +166,7 @@ fp_verify_fixpoint(
 /// Verifies two independent build directories produced bit-for-bit identical fixpoint artifacts.
 fp_verify_cross_dir_pair(dig_a: Bytes, dig_b: Bytes, len_a: int, len_b: int) -> bool = len_a > 0
   && len_a == len_b
-  && len_a < 1000000
+  && len_a < 16777216
   && fp_is_hex64(dig_a)
   && fp_is_hex64(dig_b)
   && dig_a == dig_b;

@@ -1,0 +1,111 @@
+//! Self-hosted compiler rebind layer over external `libzed.{codec,vfs}.*` (`PortCaps = []`).
+//!
+//! Binds binary framing, little-endian codec packing, archive magic detection, virtual filesystem subslice
+//! reading, path normalization, and teardown verification directly onto `libzed.{codec,vfs}.*`.
+
+import libzed.codec.archive as larch;
+
+import libzed.codec.base as lcodec;
+
+import libzed.codec.crc as lcrc;
+
+import libzed.vfs.core as lvfs;
+
+import libzed.vfs.slice as lvslice;
+
+/// Encodes a framed binary envelope via `libzed.codec.base` and reads back its leading byte and unread
+/// length.
+///
+/// ## Params
+/// - [magic]: Leading magic header bytes.
+/// - [version]: 16-bit format version.
+/// - [payload]: Framed payload bytes.
+///
+/// ## Returns
+/// `total_bytes * 1000 + first_byte` (or `-1` on read error).
+rebind_bin_frame_roundtrip(magic: [int], version: int, payload: [int]) -> int {
+  wire = lcodec.bin_writer_finish(lcodec.bin_write_frame(lcodec.bin_writer_new(), magic, version, payload));
+  r0 = lcodec.bin_reader_new(wire, 0);
+  match lcodec.bin_read_u8(r0) {
+    (r1, first) -> (lcodec.bin_reader_remaining(r1) + 1) * 1000 + first,
+    _ -> -1,
+  }
+}
+
+/// Decodes a little-endian `u32` via `libzed.codec.crc` from a 4-byte buffer built with `codec_push_u16_le`.
+///
+/// ## Params
+/// - [lo16]: Low 16-bit word.
+/// - [hi16]: High 16-bit word.
+///
+/// ## Returns
+/// Reconstructed 32-bit unsigned integer.
+rebind_codec_u32_pack(lo16: int, hi16: int) -> int {
+  b0 = lcrc.codec_push_u16_le([], lo16);
+  b1 = lcrc.codec_push_u16_le(b0, hi16);
+  lcrc.codec_u32_le(b1, 0)
+}
+
+/// Detects archive container magic via `libzed.codec.archive`.
+///
+/// ## Params
+/// - [data]: Leading header bytes.
+///
+/// ## Returns
+/// Canonical archive kind code (`0..=7`).
+rebind_detect_archive(data: [int]) -> int = larch.detect_archive(data);
+
+/// Verifies clean `VfsContext` teardown (`libzed.vfs.core`) and `O(1)` subslice byte read
+/// (`libzed.vfs.slice`).
+///
+/// ## Params
+/// - [data]: Backing byte array.
+/// - [rel_off]: Subslice relative offset.
+/// - [sub_len]: Subslice byte length.
+/// - [k]: Relative byte index inside subslice.
+///
+/// ## Returns
+/// Pair `(context_clean, byte_value)`.
+rebind_vfs_clean_and_slice(data: [int], rel_off: int, sub_len: int, k: int) -> (bool, int) {
+  ctx = lvfs.vfs_teardown_context(lvfs.vfs_context_default());
+  clean = lvfs.vfs_context_is_clean(ctx);
+  sl = lvslice.vfs_slice_from_bytes(data);
+  b = lvslice.vfs_slice_subslice_read_u8_o1(sl, rel_off, sub_len, k);
+  (clean, b)
+}
+
+/// Normalizes a virtual archive path via `libzed.vfs.slice`, returning normalized length or `-1` on
+/// traversal.
+///
+/// ## Params
+/// - [raw]: Raw ASCII path bytes.
+///
+/// ## Returns
+/// Normalized byte length, or `-1` if `#unsafeArchivePath` was rejected.
+rebind_vfs_normalize_len(raw: [int]) -> int = match lvslice.vfs_normalize_vfs_path(raw) {
+  #unsafeArchivePath -> -1,
+  clean -> clean.len,
+};
+
+/// Linear `O(n)` benchmark kernel packing [n] bytes via `libzed.codec.base` and summing via
+/// `libzed.vfs.slice`.
+///
+/// ## Params
+/// - [n]: Payload byte count (`>= 1`).
+///
+/// ## Returns
+/// Deterministic checksum over packed bytes.
+rebind_codec_vfs_linear_bench(n: int) -> int {
+  w_fin = loop i {
+    initial .w = lcodec.bin_writer_new();
+    while i < n;
+    w' = lcodec.bin_write_u8(w, i mod 251);
+  }.w;
+  bs = lcodec.bin_writer_finish(w_fin);
+  sl = lvslice.vfs_slice_from_bytes(bs);
+  loop i {
+    initial .acc = 0;
+    while i < n;
+    acc' = acc + (lvslice.vfs_slice_read_u8(sl, i) else #outOfBounds -> 0);
+  }.acc
+}

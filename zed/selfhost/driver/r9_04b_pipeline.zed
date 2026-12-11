@@ -1,0 +1,428 @@
+//! Driver-ring orchestrator and ZIR builders for all four `R9-04b` selfhost subsystems (`tree-shake`,
+//! `match-switch-lut`, `target-intrinsics`, and `interval-sets`, `PortCaps = []`).
+//!
+//! Uses exclusively lower-ring `zed/selfhost/` compiler packages (`driver`, `zir`, `rt`, `types`, `intern`,
+//! `span`, `syntax`) so every existing `driver` test stays self-contained while full cross-ring callers in
+//! `zed/selfhost/libzed_rebind/wire_{tree_shake,match_switch,intrinsics,interval_sets}.zed` drive `stage`,
+//! `opt`, `codegen`, and `zed/backend/{x64_full,arm64_full,wasm_full}/` directly from these artifacts.
+
+import driver.oracle.tree_shake_bridge.{
+  build_func_remap_from_reach,
+  executable_entry_roots,
+  has_executable_entry,
+};
+
+import intern.interner.{interner_intern, interner_new, sym_id};
+
+import rt.heap.{heap_new};
+
+import rt.heap_coll.{RtInterval};
+
+import rt.interval_set.{
+  coalesce_rt_intervals,
+  heap_alloc_interval_set,
+  heap_interval_set_contains,
+  heap_interval_set_contains_ct,
+  heap_interval_set_total_len,
+};
+
+import span.types.{span_synthetic};
+
+import types.interval_set.{ClosedInterval, closed_interval_width_u128};
+
+import zir.builder.{
+  ModuleBuilder,
+  builder_begin_function,
+  builder_create_region,
+  builder_finish,
+  builder_new,
+  builder_record_intrinsic,
+  builder_set_entry,
+  builder_set_region_results,
+  param_spec_typed,
+};
+
+import zir.builder_emit.{builder_emit_apply, builder_emit_const, builder_emit_gamma, builder_emit_prim};
+
+import zir.facts.{edge_fact_typed};
+
+import zir.interval_set.{
+  TestIntervalSetSpec,
+  interval_set_make_magic,
+  test_interval_set_classify_strategy,
+  test_interval_set_encode,
+  test_interval_set_eval_i64,
+  test_interval_set_new,
+};
+
+import zir.interval_set_ops.{ZirInterval};
+
+import zir.intrinsics.{cpu_feat_x86_v3_plus};
+
+import zir.intrinsics_tiers.{cpu_tier_parse_tier_list};
+
+import zir.intrinsics_tiers_mask.{cpu_tier_supports_intrinsic};
+
+import zir.ir.{ZirModule};
+
+import zir.rc_insert.{plan_module_rc};
+
+import zir.rc_model.{ModuleRcPlan};
+
+import zir.tree_shake.{compute_reachable_funcs, tree_shake_with_rc, ts_roots_entry_and_exported};
+
+import zir.validate.{validate_module};
+
+/// Appends one constant-returning helper function to builder [b0] with symbol id [sym_raw] and value [val].
+local add_const_helper(b0: ModuleBuilder, sym_raw: int, val: int, exported: bool) -> (ModuleBuilder, int) {
+  sp = span_synthetic();
+  fi = edge_fact_typed(#int);
+  match builder_begin_function(b0, sym_id(sym_raw), [], exported, sp) {
+    #err(_) -> (b0, 0),
+    (b1, fid, body, _) -> match builder_emit_const(b1, body, #int(val), fi, sp) {
+      #err(_) -> (b0, 0),
+      (b2, _, cv) -> match builder_set_region_results(b2, body, [cv]) { #err(_) -> (b0, 0), b3 -> (b3, fid) },
+    },
+  }
+}
+
+/// Builds a valid `ZirModule` with entry `main`, one live called helper, and [dead_count] unreachable
+/// functions.
+///
+/// ## Params
+/// - [dead_count]: Number of unreachable local helper functions to emit (`>= 0`).
+///
+/// ## Returns
+/// Validated `ZirModule` suitable for driver, stage, and codegen tree-shaking.
+r9_04b_build_shaken_sample_zir(dead_count: int) -> ZirModule {
+  sp = span_synthetic();
+  fi = edge_fact_typed(#int);
+  (it1, main_sym) = interner_intern(interner_new(), "main");
+  (it2, live_sym) = interner_intern(it1, "live_helper");
+  _ = it2;
+  (b1, live_fid) = add_const_helper(builder_new(), live_sym.raw, 41, false);
+  b2 = loop i {
+    initial .cur = b1;
+    while i < dead_count;
+    (nxt, _) = add_const_helper(cur, 100 + i, 900 + i, false);
+    cur' = nxt;
+  }.cur;
+  match builder_begin_function(b2, main_sym, [], true, sp) {
+    #err(_) -> builder_finish(builder_new()),
+    (b3, main_fid, body, _) -> match builder_emit_apply(b3, body, #direct(live_fid), [], [fi], sp) {
+      #err(_) -> builder_finish(builder_new()),
+      (b4, _, outs) -> {
+        lv = outs[0] else #outOfBounds -> 0;
+        match builder_emit_const(b4, body, #int(1), fi, sp) {
+          #err(_) -> builder_finish(builder_new()),
+          (b5, _, one) -> match builder_emit_prim(b5, body, #add, [lv, one], fi, sp) {
+            #err(_) -> builder_finish(builder_new()),
+            (b6, _, sum_v) -> match builder_set_region_results(b6, body, [sum_v]) {
+              #err(_) -> builder_finish(builder_new()),
+              b7 -> builder_finish(builder_set_entry(b7, main_fid)),
+            },
+          },
+        }
+      },
+    },
+  }
+}
+
+/// Emits one constant-int `Gamma` arm region inside [b0], returning `(next_builder, region_id)`.
+local add_const_int_branch(b0: ModuleBuilder, val: int) -> (ModuleBuilder, int) {
+  sp = span_synthetic();
+  fi = edge_fact_typed(#int);
+  match builder_create_region(b0, #gammaBranch, []) {
+    #err(_) -> (b0, -1),
+    (b1, rid, _) -> match builder_emit_const(b1, rid, #int(val), fi, sp) {
+      #err(_) -> (b0, -1),
+      (b2, _, cv) -> match builder_set_region_results(b2, rid, [cv]) { #err(_) -> (b0, -1), b3 -> (b3, rid) },
+    },
+  }
+}
+
+/// Emits one nested `else` region testing `scrut == key` and branching to `(else_rid, then_rid)`.
+local wrap_eq_else_branch(b0: ModuleBuilder, scrut: int, key: int, then_rid: int, else_rid: int) -> (
+  ModuleBuilder,
+  int,
+) {
+  sp = span_synthetic();
+  fi = edge_fact_typed(#int);
+  fb = edge_fact_typed(#bool);
+  match builder_create_region(b0, #gammaBranch, []) {
+    #err(_) -> (b0, -1),
+    (b1, rid, _) -> match builder_emit_const(b1, rid, #int(key), fi, sp) {
+      #err(_) -> (b0, -1),
+      (b2, _, kv) -> match builder_emit_prim(b2, rid, #eq, [scrut, kv], fb, sp) {
+        #err(_) -> (b0, -1),
+        (b3, _, pred) -> match builder_emit_gamma(b3, rid, pred, [], [else_rid, then_rid], [fi], sp) {
+          #err(_) -> (b0, -1),
+          (b4, _, outs) -> match builder_set_region_results(b4, rid, outs) {
+            #err(_) -> (b0, -1),
+            b5 -> (b5, rid),
+          },
+        },
+      },
+    },
+  }
+}
+
+/// Builds a valid right-nested `Gamma` switch-chain `ZirModule` over `case_count` integer arms
+/// (`0..<case_count`).
+///
+/// ## Params
+/// - [case_count]: Number of dense switch arms (`>= 2`, maps `k -> 100 + k`, default `-1`).
+///
+/// ## Returns
+/// Validated `ZirModule` recognized by `codegen.match_plan.collect_switch_chain` and `codegen.match_gen.lut`.
+r9_04b_build_switch_chain_zir(case_count: int) -> ZirModule {
+  cnt = if case_count < 2 then 2 else case_count;
+  sp = span_synthetic();
+  fi = edge_fact_typed(#int);
+  fb = edge_fact_typed(#bool);
+  match builder_begin_function(builder_new(), sym_id(1), [param_spec_typed(#none, #int)], true, sp) {
+    #err(_) -> builder_finish(builder_new()),
+    (b1, fid, body, ps) -> {
+      scrut = ps[0] else #outOfBounds -> 0;
+      (b2, def_rid) = add_const_int_branch(b1, -1);
+      tail = loop step {
+        initial .b = b2;
+        initial .cur_else = def_rid;
+        while step < cnt - 1;
+        k = cnt - 1 - step;
+        (ba, then_rid) = add_const_int_branch(b, 100 + k);
+        (bb, next_else) = wrap_eq_else_branch(ba, scrut, k, then_rid, cur_else);
+        b' = bb;
+        cur_else' = next_else;
+      };
+      (b3, then0) = add_const_int_branch(tail.b, 100);
+      match builder_emit_const(b3, body, #int(0), fi, sp) {
+        #err(_) -> builder_finish(builder_new()),
+        (b4, _, k0) -> match builder_emit_prim(b4, body, #eq, [scrut, k0], fb, sp) {
+          #err(_) -> builder_finish(builder_new()),
+          (b5, _, pred0) -> match builder_emit_gamma(b5, body, pred0, [], [tail.cur_else, then0], [fi], sp) {
+            #err(_) -> builder_finish(builder_new()),
+            (b6, _, outs) -> match builder_set_region_results(b6, body, outs) {
+              #err(_) -> builder_finish(builder_new()),
+              b7 -> builder_finish(builder_set_entry(b7, fid)),
+            },
+          },
+        },
+      }
+    },
+  }
+}
+
+/// Builds a valid `ZirModule` with an `@intrinsic("bit.popcount")` function, `#targetHasIntrinsic` dispatch,
+/// and [extra_dead] unreachable functions.
+///
+/// ## Params
+/// - [extra_dead]: Count of dead helper functions appended alongside the intrinsic dispatch entry (`>= 0`).
+///
+/// ## Returns
+/// Validated `ZirModule` ready for `driver.intrinsics_driver`, `stage.intrinsics_stage`, and
+/// `opt.intrinsic_vec`.
+r9_04b_build_intrinsics_zir(extra_dead: int) -> ZirModule {
+  sp = span_synthetic();
+  fi = edge_fact_typed(#int);
+  fb = edge_fact_typed(#bool);
+  (b1, pop_fid) = match builder_begin_function(
+    builder_new(),
+    sym_id(10),
+    [param_spec_typed(#none, #int)],
+    false,
+    sp,
+  ) {
+    #err(_) -> (builder_new(), 0),
+    (ba, fid, body, ps) -> match builder_set_region_results(ba, body, [ps[0] else #outOfBounds -> 0]) {
+      #err(_) -> (builder_new(), 0),
+      bb -> (builder_record_intrinsic(bb, fid, #bitPopcount), fid),
+    },
+  };
+  b2 = loop i {
+    initial .cur = b1;
+    while i < extra_dead;
+    (nxt, _) = add_const_helper(cur, 200 + i, 500 + i, false);
+    cur' = nxt;
+  }.cur;
+  match builder_begin_function(b2, sym_id(11), [param_spec_typed(#none, #int)], true, sp) {
+    #err(_) -> builder_finish(builder_new()),
+    (b3, main_fid, body, ps) -> {
+      x = ps[0] else #outOfBounds -> 0;
+      (b4, else_rid) = add_const_int_branch(b3, 7);
+      (b5, then_rid) = match builder_create_region(b4, #gammaBranch, []) {
+        #err(_) -> (b4, -1),
+        (ba, rid, _) -> match builder_emit_apply(ba, rid, #direct(pop_fid), [x], [fi], sp) {
+          #err(_) -> (b4, -1),
+          (bb, _, outs) -> match builder_set_region_results(bb, rid, outs) {
+            #err(_) -> (b4, -1),
+            bc -> (bc, rid),
+          },
+        },
+      };
+      match builder_emit_prim(b5, body, #targetHasIntrinsic(#bitPopcount), [], fb, sp) {
+        #err(_) -> builder_finish(builder_new()),
+        (b6, _, qv) -> match builder_emit_gamma(b6, body, qv, [], [else_rid, then_rid], [fi], sp) {
+          #err(_) -> builder_finish(builder_new()),
+          (b7, _, outs) -> match builder_set_region_results(b7, body, outs) {
+            #err(_) -> builder_finish(builder_new()),
+            b8 -> builder_finish(builder_set_entry(b8, main_fid)),
+          },
+        },
+      }
+    },
+  }
+}
+
+/// Builds a valid `ZirModule` constructing static `IntervalSet([0..=31, 92..=92, 127..=159])` and testing
+/// `x in s`.
+///
+/// ## Returns
+/// Validated `ZirModule` folded by `stage.interval_set_pe.fold_static_interval_sets`.
+r9_04b_build_interval_pe_zir() -> ZirModule {
+  sp = span_synthetic();
+  fi = edge_fact_typed(#int);
+  fb = edge_fact_typed(#bool);
+  fu = edge_fact_typed(#unit);
+  match builder_begin_function(builder_new(), sym_id(20), [param_spec_typed(#none, #int)], true, sp) {
+    #err(_) -> builder_finish(builder_new()),
+    (b1, fid, body, ps) -> {
+      x = ps[0] else #outOfBounds -> 0;
+      match builder_emit_const(b1, body, #bytes(interval_set_make_magic()), fu, sp) {
+        #err(_) -> builder_finish(builder_new()),
+        (b2, _, mk) -> match builder_emit_const(b2, body, #int(0), fi, sp) {
+          #err(_) -> builder_finish(builder_new()),
+          (b3, _, c0) -> match builder_emit_const(b3, body, #int(31), fi, sp) {
+            #err(_) -> builder_finish(builder_new()),
+            (b4, _, c31) -> match builder_emit_prim(b4, body, #rangeMake(true), [c0, c31], fu, sp) {
+              #err(_) -> builder_finish(builder_new()),
+              (b5, _, r0) -> match builder_emit_const(b5, body, #int(92), fi, sp) {
+                #err(_) -> builder_finish(builder_new()),
+                (b6, _, c92) -> match builder_emit_const(b6, body, #int(127), fi, sp) {
+                  #err(_) -> builder_finish(builder_new()),
+                  (b7, _, c127) -> match builder_emit_const(b7, body, #int(159), fi, sp) {
+                    #err(_) -> builder_finish(builder_new()),
+                    (b8, _, c159) -> match builder_emit_prim(
+                      b8,
+                      body,
+                      #rangeMake(true),
+                      [c127, c159],
+                      fu,
+                      sp,
+                    ) {
+                      #err(_) -> builder_finish(builder_new()),
+                      (b9, _, r2) -> match builder_emit_prim(b9, body, #setMake, [mk, r0, c92, r2], fu, sp) {
+                        #err(_) -> builder_finish(builder_new()),
+                        (b10, _, iset) -> match builder_emit_prim(
+                          b10,
+                          body,
+                          #setContains,
+                          [iset, x],
+                          fb,
+                          sp,
+                        ) {
+                          #err(_) -> builder_finish(builder_new()),
+                          (b11, _, hit) -> match builder_set_region_results(b11, body, [hit]) {
+                            #err(_) -> builder_finish(builder_new()),
+                            b12 -> builder_finish(builder_set_entry(b12, fid)),
+                          },
+                        },
+                      },
+                    },
+                  },
+                },
+              },
+            },
+          },
+        },
+      }
+    },
+  }
+}
+
+/// Validates [zir] and plans its `ModuleRcPlan` for downstream switch/codegen consumers.
+///
+/// ## Params
+/// - [zir]: Candidate `ZirModule`.
+///
+/// ## Returns
+/// `#ok(ModuleRcPlan)` or `#err(Utf8String)`.
+r9_04b_driver_prep_rc(zir: ZirModule) -> #ok(ModuleRcPlan) | #err(Utf8String) = match validate_module(zir) {
+  #err(_) -> #err("invalid ZIR module"),
+  #ok -> match plan_module_rc(zir) { #err(_) -> #err("RC plan failed"), #ok(rc) -> #ok(rc) },
+};
+
+/// Executes the driver-ring smoke pass across all four `R9-04b` subsystems (`1` on pass, `0` otherwise).
+///
+/// ## Returns
+/// `1` when tree-shake, switch-prep, intrinsics-driver, and interval-set driver checks all succeed.
+r9_04b_driver_smoke() -> int {
+  // 1. Tree-shake driver bridge + `zir.tree_shake`.
+  ts_zir = r9_04b_build_shaken_sample_zir(3);
+  ts_ok = has_executable_entry(ts_zir, #none)
+    && executable_entry_roots(ts_zir, []).len == 1
+    && match compute_reachable_funcs(ts_zir, ts_roots_entry_and_exported()) {
+      #err(_) -> false,
+      #ok(reach) -> build_func_remap_from_reach(reach).funcs_removed == 3,
+    }
+    && match tree_shake_with_rc(ts_zir, ts_roots_entry_and_exported()) {
+      #err(_) -> false,
+      #ok((_, _, st)) -> st.funcs_after == 2 && st.funcs_removed == 3,
+    };
+
+  // 2. Switch-chain ZIR validation + RC planning ready for `codegen.match_plan` / `codegen.match_gen`.
+  sw_ok = match r9_04b_driver_prep_rc(r9_04b_build_switch_chain_zir(4)) { #ok(_) -> true, #err(_) -> false };
+
+  // 3. Target intrinsics ZIR tier parsing and feature mask verification.
+  ti_zir = r9_04b_build_intrinsics_zir(1);
+  mask = cpu_feat_x86_v3_plus();
+  ti_ok = ti_zir.intrinsics.len == 1
+    && match cpu_tier_parse_tier_list("baseline,v3", #x86_64) {
+      #err(_) -> false,
+      tiers -> tiers.len == 2
+        && match tiers[1] {
+          #outOfBounds -> false,
+          v3 -> bitAnd(mask, v3.req_mask) == v3.req_mask && cpu_tier_supports_intrinsic(v3, #bitPopcount),
+        },
+    };
+
+  // 4. IntervalSet driver + ZIR + RT + Types parity check (`K = 5 > 4` -> `#rodataBitset`).
+  spec = test_interval_set_new(
+    [
+      ZirInterval(lo: 0, hi: 31),
+      ZirInterval(lo: 60, hi: 61),
+      ZirInterval(lo: 92, hi: 92),
+      ZirInterval(lo: 110, hi: 111),
+      ZirInterval(lo: 127, hi: 159),
+    ],
+    false,
+  );
+  enc_ok = test_interval_set_encode(spec).len > 8 && test_interval_set_eval_i64(spec, 92);
+  strat_ok = match test_interval_set_classify_strategy(spec) {
+    #rodataBitset(_, _, _, _) -> true,
+    _ -> false,
+  };
+  rt_ivs = coalesce_rt_intervals(
+    [
+      RtInterval(lo: 0, hi: 31),
+      RtInterval(lo: 60, hi: 61),
+      RtInterval(lo: 92, hi: 92),
+      RtInterval(lo: 110, hi: 111),
+      RtInterval(lo: 127, hi: 159),
+    ],
+  );
+  rt_ok = match heap_alloc_interval_set(heap_new(), rt_ivs) {
+    #rtErr(_) -> false,
+    (h1, w) -> match heap_interval_set_contains(h1, w, 92) {
+      #rtErr(_) -> false,
+      b1 -> match heap_interval_set_contains_ct(h1, w, 92) {
+        #rtErr(_) -> false,
+        b2 -> match heap_interval_set_total_len(h1, w) {
+          #rtErr(_) -> false,
+          tot -> b1 && b2 && tot == 70 && closed_interval_width_u128(ClosedInterval(lo: 0, hi: 31)) == 32,
+        },
+      },
+    },
+  };
+  if ts_ok && sw_ok && ti_ok && enc_ok && strat_ok && rt_ok then 1 else 0
+}

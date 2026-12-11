@@ -1,6 +1,6 @@
 //! Shared helpers, strict RFC-8259 JSON parser, 256-bit digest codec,
-//! standalone stripped-ELF auditor, and live filesystem layout snapshotter
-//! for `r9_post_extract_reverify`.
+//! standalone `< 1 MB` stripped-ELF auditor, live filesystem layout snapshotter,
+//! and 8-domain `libzed` workspace generator for `r9_post_extract_reverify`.
 
 #![forbid(unsafe_code)]
 
@@ -10,19 +10,14 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use zed_codegen::ffi_call::extract_elf_rpaths;
-use zed_codegen::{
-    AtomTable, COMPILER_SYMBOL_DENYLIST, JitConfig, JitModule, OptLevel, check_standalone_elf,
-};
+use zed_codegen::{COMPILER_SYMBOL_DENYLIST, check_standalone_elf};
 use zed_driver::{
-    BuildConfig, CompileConfig, CompiledUnit, DiagFormat, MAX_STANDALONE_AOT_BYTES, OracleConfig,
-    PackageConfig, SyntaxMode, build_aot, compile_source_with_mode, inspect_elf64,
-    verify_differential_with_mode,
+    BuildConfig, CompileConfig, MAX_STANDALONE_AOT_BYTES, OracleConfig, PackageConfig, SyntaxMode,
+    build_aot, compile_source_with_mode, inspect_elf64, verify_differential_with_mode,
 };
 use zed_hash::Hasher;
 use zed_resolve::parse_manifest;
-use zed_rt::RtContext;
 use zed_span::FileId;
-use zed_zir::FuncId;
 
 pub type Res<T> = Result<T, Box<dyn Error>>;
 pub type TestRes = Res<()>;
@@ -69,24 +64,34 @@ pub fn read_rel(rel: &str) -> Res<String> {
     Ok(fs::read_to_string(repo_root().join(rel))?)
 }
 
-pub fn libzed_root() -> PathBuf {
-    std::env::var_os("ZED_LIBZED_DIR")
-        .filter(|d| !d.is_empty())
-        .map_or_else(|| repo_root().join("../libzed"), PathBuf::from)
+/// Discovers the external `libzed` package root (`ZED_LIBZED_DIR` or ancestor sibling `libzed/`).
+pub fn libzed_root() -> Res<PathBuf> {
+    if let Some(raw) = std::env::var_os("ZED_LIBZED_DIR")
+        && !raw.is_empty()
+    {
+        let cand = PathBuf::from(raw);
+        if cand.join("zed.manifest").is_file() {
+            return Ok(fs::canonicalize(&cand).unwrap_or(cand));
+        }
+    }
+    let mut cur = fs::canonicalize(repo_root()).unwrap_or_else(|_| repo_root());
+    loop {
+        let sib = cur.join("libzed");
+        if sib.join("zed.manifest").is_file() {
+            return Ok(fs::canonicalize(&sib).unwrap_or(sib));
+        }
+        if !cur.pop() {
+            return Err(
+                "external libzed root not found beside workspace or via ZED_LIBZED_DIR".into(),
+            );
+        }
+    }
 }
 
 pub fn blake3_domain_hex(domain: &str, data: &[u8]) -> String {
     let mut h = Hasher::with_domain(domain);
     h.write_bytes(data);
     h.finish().to_hex()
-}
-
-pub fn rust_prog_result_hex(src: &[u8], exit_val: i64) -> String {
-    let mut payload = Vec::with_capacity(src.len() + 9);
-    payload.extend_from_slice(src);
-    payload.push(b':');
-    payload.extend_from_slice(&exit_val.to_le_bytes());
-    blake3_domain_hex("esb1", &payload)
 }
 
 pub fn hex_to_4xi64(hex64: &str) -> Res<[i64; 4]> {
@@ -131,18 +136,6 @@ pub fn zed_dig_lit(hex64: &str) -> Res<String> {
     ))
 }
 
-pub fn zed_packed_bytes7_expr(bytes: &[u8]) -> String {
-    let mut words = Vec::with_capacity(bytes.len().div_ceil(7));
-    for chunk in bytes.chunks(7) {
-        let mut w = 0u64;
-        for (j, &b) in chunk.iter().enumerate() {
-            w |= u64::from(b) << (8 * j);
-        }
-        words.push(w.to_string());
-    }
-    format!("s1_unpack_bytes7([{}, {}])", bytes.len(), words.join(", "))
-}
-
 pub fn audit_elf_strict(tag: &str, elf_bytes: &[u8]) -> TestRes {
     let audit = check_standalone_elf(
         elf_bytes,
@@ -179,14 +172,16 @@ pub fn audit_elf_strict(tag: &str, elf_bytes: &[u8]) -> TestRes {
         !elf_bytes.windows(tmp_prefix.len()).any(|w| w == tmp_prefix),
         "[{tag}] build tempdir prefix leaked into standalone ELF"
     );
-    let lz_path = libzed_root().to_string_lossy().into_owned();
-    if !lz_path.is_empty() {
-        assert!(
-            !elf_bytes
-                .windows(lz_path.len())
-                .any(|w| w == lz_path.as_bytes()),
-            "[{tag}] external libzed host path leaked into standalone ELF"
-        );
+    if let Ok(lz) = libzed_root() {
+        let lz_path = lz.to_string_lossy().into_owned();
+        if !lz_path.is_empty() {
+            assert!(
+                !elf_bytes
+                    .windows(lz_path.len())
+                    .any(|w| w == lz_path.as_bytes()),
+                "[{tag}] external libzed host path leaked into standalone ELF"
+            );
+        }
     }
     Ok(())
 }
@@ -212,103 +207,6 @@ pub fn assert_4way_with_mode(tag: &str, src: &str, want: &str, mode: SyntaxMode)
     let elf = fs::read(&built.binary.path)?;
     audit_elf_strict(tag, &elf)?;
     Ok(elf.len())
-}
-
-pub fn compile_unit_fids(
-    tag: &str,
-    src: &str,
-    names: &[&str],
-) -> Res<(CompiledUnit, AtomTable, Vec<FuncId>)> {
-    compile_unit_fids_with_mode(tag, src, names, SyntaxMode::Legacy)
-}
-
-pub fn compile_unit_fids_with_mode(
-    tag: &str,
-    src: &str,
-    names: &[&str],
-    mode: SyntaxMode,
-) -> Res<(CompiledUnit, AtomTable, Vec<FuncId>)> {
-    let mut unit = compile_source_with_mode(tag, src, CompileConfig::default(), mode)?;
-    assert!(
-        !unit.has_errors(),
-        "compile `{tag}` failed:\n{}",
-        unit.render_diagnostics(DiagFormat::Plain)
-    );
-    let rmod = &unit.residual().ok_or("missing residual")?.residual_module;
-    let mut fids = Vec::with_capacity(names.len());
-    for &nm in names {
-        let sym = unit
-            .interner
-            .get(nm)
-            .ok_or_else(|| format!("missing `{nm}`"))?;
-        let fid = rmod
-            .funcs
-            .iter_enumerated()
-            .find_map(|(id, f)| (f.name == sym).then_some(id))
-            .ok_or_else(|| format!("missing func `{nm}`"))?;
-        fids.push(fid);
-    }
-    let atoms = AtomTable::from_interner(&mut unit.interner);
-    Ok((unit, atoms, fids))
-}
-
-pub fn jit_from_unit(unit: &CompiledUnit, atoms: AtomTable) -> Res<JitModule> {
-    let res = unit.residual().ok_or("missing residual")?;
-    Ok(JitModule::compile(
-        &res.residual_module,
-        &res.residual_rc_plan,
-        JitConfig {
-            opt_level: OptLevel::Speed,
-            enable_proof_opts: true,
-            atoms,
-        },
-    )?)
-}
-
-pub fn self_esb1_hex(
-    jit: &JitModule,
-    f_hash: FuncId,
-    ctx: &mut RtContext,
-    data: &[u8],
-) -> Res<String> {
-    let before = ctx.heap.live_objects();
-    let arg = ctx.heap.alloc_bytes_owned(data)?;
-    let out = jit.call_func_owned(f_hash, ctx, &[&arg])?;
-    let hex = std::str::from_utf8(ctx.heap.inspect_bytes(out.as_ref(&ctx.heap)?)?)?.to_owned();
-    ctx.heap
-        .release(out)
-        .map_err(|e| format!("release out: {e}"))?;
-    ctx.heap
-        .release(arg)
-        .map_err(|e| format!("release arg: {e}"))?;
-    assert_eq!(ctx.heap.live_objects(), before);
-    Ok(hex)
-}
-
-pub fn self_run_prog(
-    jit: &JitModule,
-    f_run: FuncId,
-    ctx: &mut RtContext,
-    src: &[u8],
-) -> Res<(bool, i64, String)> {
-    let before = ctx.heap.live_objects();
-    let arg = ctx.heap.alloc_bytes_owned(src)?;
-    let out = jit.call_func_owned(f_run, ctx, &[&arg])?;
-    let parsed = {
-        let items = ctx.heap.inspect_tuple_items(out.as_ref(&ctx.heap)?)?;
-        let ok = items[0].as_int() == Some(1);
-        let val = items[1].as_int().ok_or("expected int")?;
-        let hex = std::str::from_utf8(ctx.heap.inspect_bytes(items[2])?)?.to_owned();
-        (ok, val, hex)
-    };
-    ctx.heap
-        .release(out)
-        .map_err(|e| format!("release tuple: {e}"))?;
-    ctx.heap
-        .release(arg)
-        .map_err(|e| format!("release src: {e}"))?;
-    assert_eq!(ctx.heap.live_objects(), before);
-    Ok(parsed)
 }
 
 // --- Pure-Rust Strict RFC-8259 JSON Parser ---
@@ -516,7 +414,7 @@ pub fn scan_layout_snapshot() -> Res<LayoutSnapshot> {
         "zed/compiler/zed.manifest must retain PortCaps = []"
     );
 
-    let lz_src = libzed_root().join("src");
+    let lz_src = libzed_root()?.join("src");
     let mut flat_libzed_files = 0usize;
     for entry in fs::read_dir(&lz_src)? {
         let p = entry?.path();
@@ -553,142 +451,170 @@ pub fn scan_layout_snapshot() -> Res<LayoutSnapshot> {
     })
 }
 
-pub const PEV_STAGE_MAIN_TEMPLATE: &str = r#"
-import manifest.{s1_b3_words_to_hex_bytes, s1_unpack_bytes7};
-import frontend.{s1_frontend_compile};
-import backend.{
-    s1_codegen_clif_and_elf, s1_elab_to_zir, s1_eval_zir, s1_opt_zir, s1_validate_zir,
-    s1_verify_zir_cert,
-};
-import fixpoint.{
-    FixpointHermeticEnv, FixpointStageArtifact, fp_frame_stage_bundle, fp_render_fixpoint_json,
-    fp_verify_fixpoint,
-};
-import hash.{blake3_u8};
+/// Stages an external 8-domain `libzed` package (`core`, `math`, `algo`, `text`, `sys`, `proto`,
+/// `codec`, `vfs`) plus a sibling `app/subpkg/` consumer compiled live by `stage2` under
+/// `env_clear() + PATH=/nonexistent`. Returns `(entry_path, combined_host_oracle_src, expected)`.
+pub fn stage_8domain_libzed_workspace(root: &Path) -> Res<(PathBuf, String, i64)> {
+    let manifest = "version = \"0.1.0\";\ncompiler = \"0.1.0\";\n";
+    let lz = root.join("libzed");
+    let app = root.join("app");
+    let sub = app.join("subpkg");
+    fs::create_dir_all(&lz)?;
+    fs::create_dir_all(&sub)?;
+    fs::write(lz.join("zed.manifest"), manifest)?;
+    fs::write(app.join("zed.manifest"), manifest)?;
 
-local compile_one(src: Bytes) -> (bool, int, int, int, [int], int) = {
-    fe = s1_frontend_compile(src);
-    if !fe.ok { (false, 0, 0, 0, [], 0) }
-    else {
-        z0 = s1_elab_to_zir(fe.fn_count, fe.fn_meta, fe.ast_flat, fe.main_fn_id);
-        if s1_validate_zir(z0) != 0 { (false, 0, 0, 0, [], 0) }
-        else {
-            z1 = s1_opt_zir(z0);
-            obls = s1_verify_zir_cert(z1);
-            cg = s1_codegen_clif_and_elf(z1, 0, 0);
-            ev = s1_eval_zir(z1);
-            if obls > 0 && cg.ok && ev[0] {
-                (true, ev[1], z1.nodes.len, obls, cg.artifact_bytes, cg.elf_planned_bytes)
-            } else {
-                (false, 0, z1.nodes.len, obls, cg.artifact_bytes, cg.elf_planned_bytes)
-            }
-        }
-    }
-};
-
-local check_trap(src: Bytes) -> bool = {
-    fe = s1_frontend_compile(src);
-    if !fe.ok { false }
-    else {
-        z0 = s1_elab_to_zir(fe.fn_count, fe.fn_meta, fe.ast_flat, fe.main_fn_id);
-        s1_validate_zir(z0) == 0 && !s1_eval_zir(z0)[0] && !s1_eval_zir(s1_opt_zir(z0))[0]
-    }
-};
-
-main() -> Utf8String = {
-    r_fa = compile_one(__P_FACT__);
-    r_fi = compile_one(__P_FIB__);
-    r_la = compile_one(__P_LAZY__);
-    r_eu = compile_one(__P_EUC__);
-    r_pu = compile_one(__P_PURE0__);
-    trapped = check_trap(__P_MUL0__);
-    ok_all = r_fa[0] && r_fi[0] && r_la[0] && r_eu[0] && r_pu[0] && trapped;
-    tot_nodes = r_fa[2] + r_fi[2] + r_la[2] + r_eu[2] + r_pu[2];
-    tot_obls = r_fa[3] + r_fi[3] + r_la[3] + r_eu[3] + r_pu[3];
-    art = r_fa[4] ++ r_fi[4] ++ r_la[4] ++ r_eu[4] ++ r_pu[4];
-    evs = [r_fa[1], r_fi[1], r_la[1], r_eu[1], r_pu[1], if trapped { 1 } else { 0 }];
-    framed = fp_frame_stage_bundle(ok_all, art, evs, tot_nodes, tot_obls);
-    dig = s1_b3_words_to_hex_bytes(blake3_u8(framed).words);
-    cur = FixpointStageArtifact(
-        stage_id: 3, ok: ok_all, zir_nodes: tot_nodes, verified_obls: tot_obls,
-        elf_planned_bytes: r_fa[5] + r_fi[5], artifact_len: framed.len, artifact_digest_hex: dig,
-        eval_fact: r_fa[1], eval_fib: r_fi[1], eval_lazy: r_la[1], eval_euc: r_eu[1],
-        eval_pure0: r_pu[1], mul0_trapped: trapped,
-    );
-    prev_dig = __PREV_DIG__;
-    s2 = cur with {
-        stage_id = 2,
-        artifact_digest_hex = if prev_dig.len == 0 { cur.artifact_digest_hex } else { prev_dig },
-    };
-    env = FixpointHermeticEnv(
-        path_is_nonexistent: true, env_cleared: true, source_date_epoch: 0,
-        elf_bytes: cur.elf_planned_bytes, compiler_sym_leaks: 0, host_rpath_count: 0, debug_bytes: 0,
-    );
-    fp_render_fixpoint_json(fp_verify_fixpoint(s2, cur, env, true))
-};
-"#;
-
-pub const SELF_WORKER_MAIN: &str = r#"
-import manifest.{s1_b3_words_to_hex_bytes};
-import frontend.{s1_frontend_compile};
-import backend.{s1_codegen_clif_and_elf, s1_elab_to_zir, s1_eval_zir, s1_opt_zir, s1_verify_zir_cert};
-import hash.{blake3_u8};
-
-self_esb1_framed_hex(bs: Bytes) -> Bytes = {
-    h = [
-        0, 4, 0, 0, 0, 0, 0, 0, 0, 101, 115, 98, 49, 9,
-        bitAnd(bs.len, 255), bitAnd(shr(bs.len, 8), 255),
-        bitAnd(shr(bs.len, 16), 255), bitAnd(shr(bs.len, 24), 255), 0, 0, 0, 0,
+    let mods: [(&str, &str, &str); 8] = [
+        ("core", "id", "core_tag(x: int) -> int = x * 2 + 1;\n"),
+        (
+            "math",
+            "ops",
+            "import src.core.id.{core_tag};\nmath_mix(a: int, b: int) -> int = core_tag(a) + b * 3;\n",
+        ),
+        (
+            "algo",
+            "rank",
+            "algo_step(n: int) -> int = (n * (n + 1)) div 2;\n",
+        ),
+        (
+            "text",
+            "scan",
+            "text_ascii(c: int) -> int = if c is int[65..=90] then c + 32 else c;\n",
+        ),
+        ("sys", "flag", "sys_mask(v: int) -> int = bitAnd(v, 255);\n"),
+        (
+            "proto",
+            "wire",
+            "proto_hdr(kind: int, len: int) -> int = shl(kind, 8) + len;\n",
+        ),
+        (
+            "codec",
+            "b64",
+            "codec_pad(n: int) -> int = ((n + 2) div 3) * 4;\n",
+        ),
+        (
+            "vfs",
+            "node",
+            "vfs_ino(a: int, b: int) -> int = a * 17 + b;\n",
+        ),
     ];
-    s = loop i {
-        while i < bs.len;
-        initial .a = h;
-        a' = a.push(bs[i] else #outOfBounds -> 0);
-    };
-    s1_b3_words_to_hex_bytes(blake3_u8(s.a).words)
-};
-
-self_compile_and_hash_prog(src: Bytes) -> (int, int, Bytes) = {
-    fe = s1_frontend_compile(src);
-    if !fe.ok { (0, -1, Bytes()) }
-    else {
-        z0 = s1_elab_to_zir(fe.fn_count, fe.fn_meta, fe.ast_flat, fe.main_fn_id);
-        z1 = s1_opt_zir(z0);
-        obls = s1_verify_zir_cert(z1);
-        cg = s1_codegen_clif_and_elf(z1, 0, 0);
-        ev = s1_eval_zir(z1);
-        if obls <= 0 || !cg.ok || !ev[0] { (0, -2, Bytes()) }
-        else {
-            v = ev[1];
-            tail = Bytes(
-                58,
-                v mod 256, shr(v, 8) mod 256, shr(v, 16) mod 256,
-                shr(v, 24) mod 256, shr(v, 32) mod 256, shr(v, 40) mod 256,
-                shr(v, 48) mod 256, shr(v, 56) mod 256,
-            );
-            (1, v, self_esb1_framed_hex(src ++ tail))
-        }
+    for (dom, nm, src) in mods {
+        let ddir = lz.join("src").join(dom);
+        fs::create_dir_all(&ddir)?;
+        fs::write(ddir.join(format!("{nm}.zed")), src)?;
     }
-};
+    fs::write(
+        sub.join("calc.zed"),
+        "import libzed.math.ops.{math_mix};\n\
+         import libzed.algo.rank.{algo_step};\n\
+         sub_score(x: int) -> int = math_mix(x, 4) + algo_step(x);\n",
+    )?;
+    let entry = app.join("main.zed");
+    fs::write(
+        &entry,
+        "import libzed.core.id.{core_tag};\n\
+         import libzed.math.ops.{math_mix};\n\
+         import libzed.algo.rank.{algo_step};\n\
+         import libzed.text.scan.{text_ascii};\n\
+         import libzed.sys.flag.{sys_mask};\n\
+         import libzed.proto.wire.{proto_hdr};\n\
+         import libzed.codec.b64.{codec_pad};\n\
+         import libzed.vfs.node.{vfs_ino};\n\
+         import subpkg.calc.{sub_score};\n\
+         main() -> int = core_tag(5) + math_mix(3, 2) + algo_step(6) + text_ascii(65) + sys_mask(300) + proto_hdr(2, 11) + codec_pad(10) + vfs_ino(4, 9) + sub_score(7);\n",
+    )?;
+    let host_combined = "core_tag(x: int) -> int = x * 2 + 1;\n\
+        math_mix(a: int, b: int) -> int = core_tag(a) + b * 3;\n\
+        algo_step(n: int) -> int = (n * (n + 1)) div 2;\n\
+        text_ascii(c: int) -> int = if c is int[65..=90] then c + 32 else c;\n\
+        sys_mask(v: int) -> int = bitAnd(v, 255);\n\
+        proto_hdr(kind: int, len: int) -> int = shl(kind, 8) + len;\n\
+        codec_pad(n: int) -> int = ((n + 2) div 3) * 4;\n\
+        vfs_ino(a: int, b: int) -> int = a * 17 + b;\n\
+        sub_score(x: int) -> int = math_mix(x, 4) + algo_step(x);\n\
+        main() -> int = core_tag(5) + math_mix(3, 2) + algo_step(6) + text_ascii(65) + sys_mask(300) + proto_hdr(2, 11) + codec_pad(10) + vfs_ino(4, 9) + sub_score(7);\n"
+        .to_owned();
+    // 11 + 13 + 21 + 97 + 44 + 523 + 16 + 77 + 55 = 857
+    Ok((entry, host_combined, 857))
+}
 
-main() -> int = 0;
-"#;
-
-pub fn build_64_scaling_progs() -> Vec<(String, String)> {
+/// Builds 64 distinct multi-function real DotAssign Zed programs compiled by BOTH Rust `zedc`
+/// and native self-compiled `stage2` for `1c -> 16c` parallel scaling benchmarks.
+pub fn build_64_scaling_progs() -> Vec<(String, String, bool)> {
     (0..64i64)
         .map(|i| {
             let k = i / 8;
-            let src = match i % 8 {
-                0 => format!("fact_{i}(n: int) -> int = if n <= 1 {{ 1 }} else {{ n * fact_{i}(n - 1) }}; main() -> int = fact_{i}({});", 4 + (k % 6)),
-                1 => format!("fib_{i}(n: int) -> int = if n <= 1 {{ n }} else {{ fib_{i}(n - 1) + fib_{i}(n - 2) }}; main() -> int = fib_{i}({});", 4 + (k % 5)),
-                2 => format!("gcd_{i}(a: int, b: int) -> int = if b <= 0 {{ a }} else {{ gcd_{i}(b, a mod b) }}; main() -> int = gcd_{i}({}, {});", 42 + i * 7, 18 + k * 5),
-                3 => format!("tri_{i}(n: int, acc: int) -> int = if n <= 0 {{ acc }} else {{ tri_{i}(n - 1, acc + n * n) }}; main() -> int = tri_{i}({}, 0);", 3 + k),
-                4 => format!("safe_{i}(x: int, y: int) -> int = if x == 0 {{ y + {} }} else {{ (y * 2) div x }}; main() -> int = safe_{i}(0, 31) + safe_{i}(3, 21);", 10 + i),
-                5 => format!("eucl_{i}(a: int, b: int) -> int = if b == 0 {{ 0 }} else {{ local q = a div b; local r = a mod {}; q * 10 + r }}; main() -> int = eucl_{i}({}, {});", 3 + k, -(7 + i * 3), -(2 + k)),
-                6 => format!("collatz_{i}(n: int, st: int) -> int = if n <= 1 {{ st }} else {{ if (n mod 2) == 0 {{ collatz_{i}(n div 2, st + 1) }} else {{ collatz_{i}(3 * n + 1, st + 1) }} }}; main() -> int = collatz_{i}({}, 0);", 5 + (k * 2)),
-                _ => format!("binom_{i}(n: int, k: int) -> int = if k == 0 {{ 1 }} else {{ if k == n {{ 1 }} else {{ binom_{i}(n - 1, k - 1) + binom_{i}(n - 1, k) }} }}; main() -> int = binom_{i}({}, {});", 4 + (k % 4), 2),
+            let (src, needs_rt) = match i % 8 {
+                0 => (
+                    format!(
+                        "fact_{i}(n: int) -> int = if n <= 1 then 1 else n * fact_{i}(n - 1);\n\
+                         main() -> int = fact_{i}({});\n",
+                        4 + (k % 6)
+                    ),
+                    false,
+                ),
+                1 => (
+                    format!(
+                        "fib_{i}(n: int) -> int = if n <= 1 then n else fib_{i}(n - 1) + fib_{i}(n - 2);\n\
+                         main() -> int = fib_{i}({});\n",
+                        6 + (k % 5)
+                    ),
+                    false,
+                ),
+                2 => (
+                    format!(
+                        "gcd_{i}(a: int, b: int) -> int = if b <= 0 then a else gcd_{i}(b, a mod b);\n\
+                         main() -> int = gcd_{i}({}, {});\n",
+                        42 + i * 7,
+                        18 + k * 5
+                    ),
+                    false,
+                ),
+                3 => (
+                    format!(
+                        "tri_{i}(n: int, acc: int) -> int = if n <= 0 then acc else tri_{i}(n - 1, acc + n * n);\n\
+                         main() -> int = tri_{i}({}, 0);\n",
+                        6 + k
+                    ),
+                    false,
+                ),
+                4 => (
+                    format!(
+                        "struct Box_{i} {{ a: int, b: int }}\n\
+                         step_{i}(x: Box_{i}) -> Box_{i} = x with {{ a = x.a + {}, b = x.b * 2 }};\n\
+                         main() -> int {{ p = step_{i}(Box_{i}(a: 3, b: 5)); p.a + p.b }}\n",
+                        i + 1
+                    ),
+                    false,
+                ),
+                5 => (
+                    format!(
+                        "sum_a_{i}(xs: [int]) -> int = loop j {{ initial .acc = 0; while j < xs.len; acc' = acc + (xs[j] else #outOfBounds -> 0); }}.acc;\n\
+                         main() -> int {{ xs = for x in 1..={} {{ x * 2 + {} }}; sum_a_{i}(xs) }}\n",
+                        6 + (k % 5),
+                        k + 1
+                    ),
+                    true,
+                ),
+                6 => (
+                    format!(
+                        "eval_f_{i}(x: f64) -> f64 = (x * 2.5 + 1.5) / 0.5;\n\
+                         main() -> int {{ int(eval_f_{i}(f64({}))) else #notFinite -> -1 }}\n",
+                        2 + (k % 7)
+                    ),
+                    false,
+                ),
+                _ => (
+                    format!(
+                        "rng_{i}(x: int) -> int = if x is int[0..=5, 10..=15] then x * 7 + {} else x + 1;\n\
+                         main() -> int = rng_{i}({}) + rng_{i}(12);\n",
+                        k + 2,
+                        k % 8
+                    ),
+                    false,
+                ),
             };
-            (format!("prog_{i:02}.zed"), src)
+            (format!("pev_u{i:02}.zed"), src, needs_rt)
         })
         .collect()
 }

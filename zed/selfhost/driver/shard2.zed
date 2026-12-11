@@ -46,6 +46,8 @@ import driver.proof_discharge.linear_ast.{lin_ast_alloc, lin_ast_arena_new};
 
 import driver.proof_discharge.solver.{split_linear_goals};
 
+import driver.r9_04b_pipeline.{r9_04b_driver_smoke};
+
 import driver.remarks.{remark_filter_as_str};
 
 import driver.replay_host.{port_recorder_new};
@@ -159,6 +161,7 @@ driver_shard2_smoke() -> int {
     && canonicalize_import_segs(["main"], ["libzed", "core", "a"]).len == 4
     && match find_ident_offset("a foo b", "foo") { #some(2) -> true, _ -> false }
     && package_config_default().link_workers == 1
-    && goals.len == 1;
+    && goals.len == 1
+    && r9_04b_driver_smoke() == 1;
   if lp_ok && rpc_ok && pd_ok && me_ok && orc_ok && wf_ok && ul_ok then 1 else 0
 }

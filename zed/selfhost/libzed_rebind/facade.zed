@@ -1,0 +1,120 @@
+//! Unified 8-domain `libzed` rebind facade for `zed/selfhost/` (`R9-00/zedc-rebind`, `PortCaps = []`).
+//!
+//! Bridges all 8 pure external `libzed` domains (`core`, `math`, `algo`, `text`, `sys`, `proto`, `codec`,
+//! `vfs`) directly with live `zed/selfhost/driver/` compiler utilities under zero ambient host capabilities
+//! (`PortCaps = []`).
+
+import driver.oracle.tree_shake_bridge.{build_func_remap_from_reach};
+
+import driver.remarks.{remark_filter_as_str};
+
+import driver.unit_link_map.{demangle_linker_text};
+
+import driver.workspace_ext.{canonicalize_import_segs};
+
+import libzed_rebind.codec_vfs.{
+  rebind_bin_frame_roundtrip,
+  rebind_codec_u32_pack,
+  rebind_codec_vfs_linear_bench,
+  rebind_detect_archive,
+  rebind_vfs_clean_and_slice,
+  rebind_vfs_normalize_len,
+};
+
+import libzed_rebind.core_math_algo.{
+  rebind_blake3_hex,
+  rebind_core_linear_bench,
+  rebind_egcd_and_crt,
+  rebind_egraph_merge,
+  rebind_inc_stratum_o1,
+  rebind_intern_roundtrip,
+  rebind_topo_and_scc,
+  rebind_uf_components,
+};
+
+import libzed_rebind.text_sys_proto.{
+  rebind_cli_flag_split,
+  rebind_diag_json_len,
+  rebind_flat_cache_probe_o1,
+  rebind_line_col_code,
+  rebind_o1_dispatch_probe,
+  rebind_parallel_waves_and_sum,
+  rebind_rpc_frame_roundtrip,
+};
+
+/// Executes one end-to-end verification pass covering all 8 external `libzed` domains plus
+/// `zed/selfhost/driver/`.
+///
+/// ## Returns
+/// 8-tuple `(core, math, algo, text, sys, proto, codec, vfs)` of domain verification codes.
+selfhost_libzed_8domain_smoke() -> (int, int, int, int, int, int, int, int) {
+  // 1. `libzed.core` (`hash`, `ds`, `intern`, `brand`) + selfhost `driver.workspace_ext`.
+  lz_hex = rebind_blake3_hex([97, 98, 99]);
+  canon_ok = canonicalize_import_segs(["main"], ["libzed", "core", "hash"]).len == 4;
+  hex_ok = if lz_hex == "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85" && canon_ok {
+    1
+  } else { 0 };
+  uf_c = rebind_uf_components(5, [(0, 1), (2, 3), (1, 3)]);
+  intern_c = rebind_intern_roundtrip(["alpha", "beta", "alpha"]);
+  d_core = hex_ok * 10000 + uf_c * 1000 + intern_c;
+
+  // 2. `libzed.math` (`egcd`, `crt`).
+  (g, cr) = rebind_egcd_and_crt(30, 12, 2, 3, 3, 5);
+  d_math = g * 100 + cr;
+
+  // 3. `libzed.algo` (`graph`, `egraph`, `incremental`).
+  (tlen, scc_c) = rebind_topo_and_scc(3, [0, 1], [1, 2]);
+  eg_ok = if rebind_egraph_merge(5, 1) then 1 else 0;
+  st_c = rebind_inc_stratum_o1(2, 1, false);
+  d_algo = tlen * 1000 + scc_c * 100 + eg_ok * 10 + st_c;
+
+  // 4. `libzed.text` (`text`, `diag`) + selfhost `driver.{remarks,unit_link_map}`.
+  lc = rebind_line_col_code([104, 105, 10, 111, 107], 3);
+  dj = if rebind_diag_json_len("E001", "ok") > 20 then 1 else 0;
+  drv_ok = if remark_filter_as_str(#rfAll) == "all" && demangle_linker_text("__zed_u1_pub_foo") == "foo" {
+    1
+  } else { 0 };
+  d_text = lc * 10 + dj + drv_ok;
+
+  // 5. `libzed.sys` pure subset (`cache`, `cli`, `parallel`) + selfhost `driver.oracle.tree_shake_bridge`.
+  c_hit = rebind_flat_cache_probe_o1(11, 22, 77);
+  fl = rebind_cli_flag_split([45, 45, 111, 117, 116, 61, 102, 111, 111]);
+  pw = rebind_parallel_waves_and_sum(3, [0, 1], [1, 2], [10, 20, 30]);
+  sh_rem = build_func_remap_from_reach([true, false, true]).funcs_removed;
+  d_sys = c_hit + fl + pw + sh_rem * 10;
+
+  // 6. `libzed.proto` (`json_rpc`).
+  d_proto = rebind_rpc_frame_roundtrip([123, 34, 97, 34, 58, 49, 125]);
+
+  // 7. `libzed.codec` (`base`, `crc`, `archive`).
+  bf = rebind_bin_frame_roundtrip([90, 69, 68, 49], 1, [7, 8, 9]);
+  u32v = rebind_codec_u32_pack(2, 1);
+  arch = rebind_detect_archive([80, 75, 3, 4, 0, 0]);
+  d_codec = bf + u32v + arch;
+
+  // 8. `libzed.vfs` (`core`, `slice`) — valid relative path + fail-closed absolute path rejection.
+  (vclean, vb) = rebind_vfs_clean_and_slice([10, 20, 30, 40, 50], 1, 3, 2);
+  vn = rebind_vfs_normalize_len([97, 47, 98, 47, 99]);
+  vabs_rej = if rebind_vfs_normalize_len([47, 97]) == -1 then 1 else 0;
+  d_vfs = (if vclean then 1000 else 0) + vb * 10 + vn + vabs_rej;
+
+  (d_core, d_math, d_algo, d_text, d_sys, d_proto, d_codec, d_vfs)
+}
+
+/// Linear `O(n)` benchmark kernel exercising external `libzed.{core,codec,vfs}.*` from `zed/selfhost/`.
+///
+/// ## Params
+/// - [n]: Input scale (`>= 1`).
+///
+/// ## Returns
+/// Deterministic combined checksum.
+selfhost_libzed_linear_bench(n: int) -> int = rebind_core_linear_bench(n) + rebind_codec_vfs_linear_bench(n);
+
+/// Strictly `O(1)` zero-allocation benchmark kernel exercising `libzed.{proto,algo}.*` from `zed/selfhost/`.
+///
+/// ## Params
+/// - [n]: Arbitrary input scale (unused for allocation; exercises constant-time lookup).
+///
+/// ## Returns
+/// Constant-time lookup checksum (`0` heap bytes).
+selfhost_libzed_o1_bench(n: int) -> int = rebind_o1_dispatch_probe(n);

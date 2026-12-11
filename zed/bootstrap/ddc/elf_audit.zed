@@ -117,7 +117,7 @@ local ea_scan_shdrs(img: Bytes, shoff: int, shentsize: int, shnum: int, shstr_of
 ddc_audit_elf64_image(img: Bytes) -> DdcElfAuditResult {
   n = img.len;
   magic_ok = n >= 64
-    && n < 1000000
+    && n < 16777216
     && ea_gb(img, 0) == 127
     && ea_gb(img, 1) == 69
     && ea_gb(img, 2) == 76

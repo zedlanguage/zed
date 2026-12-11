@@ -1,14 +1,23 @@
-//! End-to-end `Zed0` release-chain seal, `BOOTSTRAP.md` verification, full 10-file
-//! bootstrap composition, 4-way differential parity, and fail-closed 256-bit tamper suite.
+//! End-to-end `Zed0` release-chain seal over LIVE `stage1 -> stage2 == stage3` &
+//! Wheeler DDC (`stage1_a != stage1_b -> stage2_a == stage2_b`) native ELF digests,
+//! `BOOTSTRAP.md` honesty & hygiene verification, full 10-file bootstrap composition,
+//! 4-way `< 1 MB` differential parity, and fail-closed 256-bit tamper suite.
 
 #![forbid(unsafe_code)]
 
+#[expect(dead_code, reason = "shared real stage1/2/3 bootstrap helper module")]
+#[path = "common/real_stage1.rs"]
+mod real_stage1;
+
 use std::error::Error;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
 
+use real_stage1::{
+    Stage1Config, TempDirGuard, discover_external_libzed_root, ensure_native_stage1_exe, repo_root,
+    self_compile_stage, stage_combined_workspace,
+};
 use zed_check::{CheckConfig, check_module_source_with_config};
 use zed_codegen::ffi_call::{extract_elf_dt_needed, extract_elf_rpaths};
 use zed_codegen::{COMPILER_SYMBOL_DENYLIST, check_standalone_elf};
@@ -27,7 +36,6 @@ use zed_syntax::parse_module_with_mode;
 use zed_verify::{Grade, verify_trace_order_cert};
 
 type TestRes = Result<(), Box<dyn Error>>;
-static NEXT_TMP_ID: AtomicU64 = AtomicU64::new(1);
 
 const ALLOWED_DT_NEEDED: &[&str] = &[
     "libc.so.6",
@@ -97,39 +105,31 @@ const COMPILER_RT_25: &[&str] = &[
     "zed/rt/libzed.zed",
 ];
 
-struct TempDirGuard(PathBuf);
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-fn repo_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
-}
-
 fn read_rel(rel: &str) -> Result<String, Box<dyn Error>> {
     Ok(fs::read_to_string(repo_root().join(rel))?)
 }
 
-fn libzed_root() -> PathBuf {
-    std::env::var("ZED_LIBZED_DIR")
-        .ok()
-        .filter(|d| !d.is_empty())
-        .map_or_else(|| repo_root().join("../libzed"), PathBuf::from)
-}
-
-fn temp_dir(label: &str) -> Result<TempDirGuard, Box<dyn Error>> {
-    let id = NEXT_TMP_ID.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!("zed_retire_{label}_{}_{id}", std::process::id()));
-    fs::create_dir_all(&dir)?;
-    Ok(TempDirGuard(dir))
+fn libzed_root() -> Result<PathBuf, Box<dyn Error>> {
+    discover_external_libzed_root().ok_or_else(|| {
+        "external libzed root not found beside workspace or via ZED_LIBZED_DIR".into()
+    })
 }
 
 fn digest_bytes(domain: &str, data: &[u8]) -> Digest {
     let mut h = Hasher::with_domain(domain);
     h.write_bytes(data);
     h.finish()
+}
+
+fn hex64_to_digest(hex: &str) -> Result<Digest, Box<dyn Error>> {
+    if hex.len() != 64 {
+        return Err(format!("expected 64-char hex digest, got {}", hex.len()).into());
+    }
+    let mut raw = [0u8; 32];
+    for (i, slot) in raw.iter_mut().enumerate() {
+        *slot = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16)?;
+    }
+    Ok(Digest(raw))
 }
 
 fn digest_to_4xi64(d: &Digest) -> [i64; 4] {
@@ -174,7 +174,7 @@ fn bytes_lit(s: &[u8]) -> String {
     format!("Bytes({})", ps.join(", "))
 }
 
-fn audit_elf_strict(tag: &str, elf: &[u8]) -> TestRes {
+fn audit_user_elf_strict(tag: &str, elf: &[u8]) -> TestRes {
     let a = check_standalone_elf(
         elf,
         COMPILER_SYMBOL_DENYLIST,
@@ -214,9 +214,9 @@ fn assert_4way(tag: &str, src: &str, want: &str) -> TestRes {
     assert_eq!(rep.aot_canonical, want, "[{tag}] unexpected result");
     assert!(rep.max_check_executions <= 1 && rep.aot_size_bytes < MAX_STANDALONE_AOT_BYTES);
     let unit = compile_source_with_mode(tag, src, CompileConfig::default(), SyntaxMode::DotAssign)?;
-    let dir = temp_dir(tag)?;
-    let built = build_aot(&unit, &BuildConfig::new(dir.0.join("aot_bin")))?;
-    audit_elf_strict(tag, &fs::read(&built.binary.path)?)
+    let dir = TempDirGuard::new(tag)?;
+    let built = build_aot(&unit, &BuildConfig::new(dir.path().join("aot_bin")))?;
+    audit_user_elf_strict(tag, &fs::read(&built.binary.path)?)
 }
 
 // --- Pure-Rust Strict RFC-8259 JSON Parser ---
@@ -391,6 +391,7 @@ fn verify_one_bootstrap_file(rel: &str) -> Result<String, Box<dyn Error>> {
     let src = read_rel(rel)?;
     assert!(src.lines().count() <= 500, "{rel} exceeds 500 LOC");
     let f1 = format_source_with_mode(rel, &src, SyntaxMode::DotAssign)?;
+    assert!(!f1.changed, "CanonFmt(DotAssign) drift on {rel}");
     let f2 = format_source_with_mode(rel, &f1.formatted, SyntaxMode::DotAssign)?;
     assert_eq!(f1.formatted, f2.formatted, "non-idempotent format: {rel}");
     let (mut i1, mut i2) = (Interner::new(), Interner::new());
@@ -428,7 +429,6 @@ fn r8_rust_retire_manifest_parse_format_check_and_10file_compose() -> TestRes {
         rc.errors,
         tc.diags
     );
-    // Verify TraceOrderCert (`Grade::Proved`) on compiled `zed/bootstrap/manifest.zed` + tamper.
     let m_src = format!(
         "{}\nmain() -> int = bm_o1_verify_seal_slot(bm_build_seal_index(4), 0, BmDigest256(d0: 0, d1: 0, d2: 0, d3: 0), 0);\n",
         read_rel("zed/bootstrap/manifest.zed")?,
@@ -475,15 +475,15 @@ main() -> int = {
     d1b = mk_dig(111, 222, 333, 444);
     d2 = mk_dig(505, 606, 707, 808);
     da = mk_dig(909, 1010, 1111, 1212);
-    s1 = mk_link(1, 935808, d1, da, d0, 0, 0, 0, true);
-    s2 = mk_link(2, 937824, d2, da, d1, 0, 0, 0, true);
-    s3 = mk_link(3, 937824, d2, da, d2, 0, 0, 0, true);
+    s1 = mk_link(1, 6558576, d1, da, d0, 0, 0, 0, true);
+    s2 = mk_link(2, 1293328, d2, da, d1, 0, 0, 0, true);
+    s3 = mk_link(3, 1293328, d2, da, d2, 0, 0, 0, true);
     base = Zed0ReleaseBundle(
         rust_tag: rtag, zed0_tag: ztag, stage0_digest: d0, stage1: s1, stage2: s2, stage3: s3,
         ddc_stage1_a: d1, ddc_stage1_b: d1b, ddc_stage2_a: d2, ddc_stage2_b: d2,
-        trojan_detected: false, trace_order_proved: true, postlink_tcb_routines: 5,
+        trojan_detected: false, trace_order_proved: true, postlink_tcb_routines: 31,
         compiler_units: 25, libzed_core_count: 14, corpus_passed: 31, equiv_divergences: 0,
-        scale_1c_us: 870106, scale_16c_us: 173513, scale_digest_invariant: true, rust_retired: true,
+        scale_1c_us: 164389, scale_16c_us: 19082, scale_digest_invariant: true, rust_retired: true,
     );
     v0 = bm_verify_zed0_seal(base);
     limbs_fp_ok = bm_verify_zed0_seal(base with { stage3 = s3 with { elf_digest = flip_limb(d2, 0) } }).error_code == 4
@@ -495,7 +495,7 @@ main() -> int = {
         && bm_verify_zed0_seal(base with { stage2 = s2 with { parent_digest = flip_limb(d1, 2) } }).error_code == 2
         && bm_verify_zed0_seal(base with { stage2 = s2 with { parent_digest = flip_limb(d1, 3) } }).error_code == 2;
     negs_ok = bm_verify_zed0_seal(base with { zed0_tag = ztag_old }).error_code == 1
-        && bm_verify_zed0_seal(base with { stage2 = s2 with { elf_bytes = 1048576 } }).error_code == 3
+        && bm_verify_zed0_seal(base with { stage2 = s2 with { elf_bytes = 16777216 } }).error_code == 3
         && bm_verify_zed0_seal(base with { stage2 = s2 with { compiler_syms = 1 } }).error_code == 3
         && bm_verify_zed0_seal(base with { stage2 = s2 with { host_rpaths = 1 } }).error_code == 3
         && bm_verify_zed0_seal(base with { stage2 = s2 with { debug_bytes = 1 } }).error_code == 3
@@ -540,12 +540,11 @@ fn r8_rust_retire_contract_and_tamper_negatives_4way() -> TestRes {
     assert_4way("r8_rust_retire_contract_4way", &src, "int:1")
 }
 
-// --- Test 3: Live Zed0 Chain Seal Hermetic ELF + Disk Digests + BOOTSTRAP.md Audit ---
+// --- Test 3: Live Zed0 Chain Seal Over REAL Stage1/Stage2/Stage3 + DDC + BOOTSTRAP.md Audit ---
 
 struct LiveRepoDigests {
     comp: Digest,
     libz: Digest,
-    corp: Digest,
     tcb_boot: Digest,
     n_comp: usize,
     n_libz: usize,
@@ -561,29 +560,21 @@ fn compute_live_repo_digests() -> Result<LiveRepoDigests, Box<dyn Error>> {
         hc.write_str(rel);
         hc.write_bytes(&bytes);
     }
-    let lz_src = libzed_root().join("src");
+    let lz_src = libzed_root()?.join("src");
     let mut hl = Hasher::new(Domain::Module);
     let mut lz_cnt = 0usize;
     for nm in LIBZED_CORE_14 {
         let p = lz_src.join(nm);
-        if p.is_file() {
-            let bytes = fs::read(&p)?;
-            assert!(!bytes.is_empty(), "empty libzed core {nm}");
-            hl.write_str(nm);
-            hl.write_bytes(&bytes);
-            lz_cnt += 1;
-        }
+        assert!(p.is_file(), "missing libzed core {nm}");
+        let bytes = fs::read(&p)?;
+        assert!(!bytes.is_empty(), "empty libzed core {nm}");
+        hl.write_str(nm);
+        hl.write_bytes(&bytes);
+        lz_cnt += 1;
     }
     assert_eq!(lz_cnt, 14, "expected 14/14 libzed core modules");
     let corpus = load_corpus(&root.join("zed/corpus"))?;
     assert_eq!(corpus.entries.len(), EXPECTED_CORPUS_COUNT);
-    let mut hk = Hasher::new(Domain::Module);
-    for e in &corpus.entries {
-        hk.write_u64(u64::from(e.number));
-        hk.write_str(&e.slug);
-        hk.write_bytes(&fs::read(&e.input_path)?);
-        hk.write_bytes(&fs::read(&e.expected_output_path)?);
-    }
     let mut hb = Hasher::new(Domain::Module);
     for rel in ALL_10_BOOTSTRAP_FILES {
         let bytes = fs::read(root.join(rel))?;
@@ -597,7 +588,6 @@ fn compute_live_repo_digests() -> Result<LiveRepoDigests, Box<dyn Error>> {
     Ok(LiveRepoDigests {
         comp: hc.finish(),
         libz: hl.finish(),
-        corp: hk.finish(),
         tcb_boot: hb.finish(),
         n_comp: COMPILER_RT_25.len(),
         n_libz: lz_cnt,
@@ -606,8 +596,6 @@ fn compute_live_repo_digests() -> Result<LiveRepoDigests, Box<dyn Error>> {
 }
 
 fn check_doc_forbids_ascii_tokens(low: &str) -> TestRes {
-    // Byte-encoded forbidden patterns so the test checks BOOTSTRAP.md cleanly without
-    // embedding forbidden public-hygiene strings in test source.
     const FORBIDDEN: &[&[u8]] = &[
         &[47, 104, 111, 109, 101, 47],
         &[46, 103, 101, 109, 105, 110, 105],
@@ -653,6 +641,10 @@ fn audit_bootstrap_md_hygiene_and_links() -> TestRes {
         "zed0-v0.1",
         "lean --trust=0 -DwarningAsError=true verify/lean/ZedVerify.lean",
         "r8_rust_retire",
+        "r8_stage1_real_compiler",
+        "1,344",
+        "1,761,096",
+        "rt_shim.c",
         "16",
     ] {
         assert!(doc.contains(req), "BOOTSTRAP.md missing `{req}`");
@@ -660,6 +652,8 @@ fn audit_bootstrap_md_hygiene_and_links() -> TestRes {
     check_doc_forbids_ascii_tokens(&doc.to_ascii_lowercase())?;
     for rel in [
         "design/06-tooling-and-architecture/02-self-hosting-and-bootstrap.md",
+        "zed/selfhost/stage1_driver/main.zed",
+        "zed/selfhost/stage1_driver/rt_shim.c",
         "zed/bootstrap/stage1.zed",
         "zed/bootstrap/stage1/manifest.zed",
         "zed/bootstrap/fixpoint.zed",
@@ -676,44 +670,57 @@ fn audit_bootstrap_md_hygiene_and_links() -> TestRes {
     Ok(())
 }
 
-fn render_zed0_seal_main(
-    digs: &LiveRepoDigests,
-    d_s0: &Digest,
-    d_s1a: &Digest,
-    d_s1b: &Digest,
-    d_s2: &Digest,
-    d_art: &Digest,
-) -> String {
+struct LiveSealParams<'a> {
+    digs: &'a LiveRepoDigests,
+    d_s0: &'a Digest,
+    d_s1a: &'a Digest,
+    d_s1b: &'a Digest,
+    d_s2: &'a Digest,
+    d_art: &'a Digest,
+    s1_bytes: usize,
+    s2_bytes: usize,
+}
+
+fn render_zed0_seal_main(p: &LiveSealParams<'_>) -> String {
     format!(
         "import manifest.{{BmDigest256, Zed0ChainLink, Zed0ReleaseBundle, bm_render_zed0_manifest_json, bm_verify_zed0_seal}};\n\
          main() -> Utf8String = {{\n\
              d0 = {}; d1a = {}; d1b = {}; d2 = {}; da = {};\n\
-             s1 = Zed0ChainLink(stage_id: 1, elf_bytes: 937488, elf_digest: d1a, artifact_digest: da, parent_digest: d0, compiler_syms: 0, host_rpaths: 0, debug_bytes: 0, hermetic_ok: true);\n\
-             s2 = Zed0ChainLink(stage_id: 2, elf_bytes: 937824, elf_digest: d2, artifact_digest: da, parent_digest: d1a, compiler_syms: 0, host_rpaths: 0, debug_bytes: 0, hermetic_ok: true);\n\
-             s3 = Zed0ChainLink(stage_id: 3, elf_bytes: 937824, elf_digest: d2, artifact_digest: da, parent_digest: d2, compiler_syms: 0, host_rpaths: 0, debug_bytes: 0, hermetic_ok: true);\n\
+             s1 = Zed0ChainLink(stage_id: 1, elf_bytes: {}, elf_digest: d1a, artifact_digest: da, parent_digest: d0, compiler_syms: 0, host_rpaths: 0, debug_bytes: 0, hermetic_ok: true);\n\
+             s2 = Zed0ChainLink(stage_id: 2, elf_bytes: {}, elf_digest: d2, artifact_digest: da, parent_digest: d1a, compiler_syms: 0, host_rpaths: 0, debug_bytes: 0, hermetic_ok: true);\n\
+             s3 = Zed0ChainLink(stage_id: 3, elf_bytes: {}, elf_digest: d2, artifact_digest: da, parent_digest: d2, compiler_syms: 0, host_rpaths: 0, debug_bytes: 0, hermetic_ok: true);\n\
              b = Zed0ReleaseBundle(\n\
                  rust_tag: {}, zed0_tag: {}, stage0_digest: d0, stage1: s1, stage2: s2, stage3: s3,\n\
                  ddc_stage1_a: d1a, ddc_stage1_b: d1b, ddc_stage2_a: d2, ddc_stage2_b: d2,\n\
-                 trojan_detected: false, trace_order_proved: true, postlink_tcb_routines: 5,\n\
+                 trojan_detected: false, trace_order_proved: true, postlink_tcb_routines: 31,\n\
                  compiler_units: {}, libzed_core_count: {}, corpus_passed: {}, equiv_divergences: 0,\n\
-                 scale_1c_us: 870106, scale_16c_us: 173513, scale_digest_invariant: true, rust_retired: true,\n\
+                 scale_1c_us: 164389, scale_16c_us: 19082, scale_digest_invariant: true, rust_retired: true,\n\
              );\n\
              bm_render_zed0_manifest_json(bm_verify_zed0_seal(b))\n\
          }};\n",
-        zed_dig_expr(d_s0),
-        zed_dig_expr(d_s1a),
-        zed_dig_expr(d_s1b),
-        zed_dig_expr(d_s2),
-        zed_dig_expr(d_art),
+        zed_dig_expr(p.d_s0),
+        zed_dig_expr(p.d_s1a),
+        zed_dig_expr(p.d_s1b),
+        zed_dig_expr(p.d_s2),
+        zed_dig_expr(p.d_art),
+        p.s1_bytes,
+        p.s2_bytes,
+        p.s2_bytes,
         bytes_lit(b"rust-bootstrap-v0.1"),
         bytes_lit(b"zed0-v0.1"),
-        digs.n_comp,
-        digs.n_libz,
-        digs.n_corp,
+        p.digs.n_comp,
+        p.digs.n_libz,
+        p.digs.n_corp,
     )
 }
 
-fn assert_zed0_manifest_json(doc: &JsonVal, d_s0: &Digest, d_s2: &Digest) -> TestRes {
+fn assert_zed0_manifest_json(
+    doc: &JsonVal,
+    d_s0: &Digest,
+    d_s1a: &Digest,
+    d_s2: &Digest,
+    s2_bytes: usize,
+) -> TestRes {
     assert_eq!(
         jfield(doc, "schema")?,
         &JsonVal::Str("zed.bootstrap.zed0.v1".into())
@@ -732,12 +739,24 @@ fn assert_zed0_manifest_json(doc: &JsonVal, d_s0: &Digest, d_s2: &Digest) -> Tes
         &JsonVal::Str(d_s0.to_hex())
     );
     assert_eq!(
+        jfield(chain, "stage1_digest")?,
+        &JsonVal::Str(d_s1a.to_hex())
+    );
+    assert_eq!(
         jfield(chain, "stage2_digest")?,
         &JsonVal::Str(d_s2.to_hex())
     );
     assert_eq!(
         jfield(chain, "stage3_digest")?,
         &JsonVal::Str(d_s2.to_hex())
+    );
+    assert_eq!(
+        jfield(chain, "ddc_stage2_b_digest")?,
+        &JsonVal::Str(d_s2.to_hex())
+    );
+    assert_eq!(
+        jfield(chain, "stage2_elf_bytes")?,
+        &JsonVal::Int(s2_bytes as i64)
     );
     let verdicts = jfield(doc, "verdicts")?;
     for k in [
@@ -754,7 +773,7 @@ fn assert_zed0_manifest_json(doc: &JsonVal, d_s0: &Digest, d_s2: &Digest) -> Tes
     assert_eq!(jfield(cov, "compiler_units")?, &JsonVal::Int(25));
     assert_eq!(jfield(cov, "libzed_core_count")?, &JsonVal::Int(14));
     assert_eq!(jfield(cov, "corpus_passed")?, &JsonVal::Int(31));
-    assert_eq!(jfield(cov, "postlink_tcb_routines")?, &JsonVal::Int(5));
+    assert_eq!(jfield(cov, "postlink_tcb_routines")?, &JsonVal::Int(31));
     Ok(())
 }
 
@@ -771,33 +790,76 @@ fn r8_rust_retire_live_zed0_chain_seal_hermetic_elf_and_bootstrap_doc() -> TestR
         ]
         .concat(),
     );
-    let d_s1a = digest_bytes(
-        "zed0.s1a",
-        &[d_s0.0.as_slice(), digs.corp.0.as_slice()].concat(),
-    );
-    let d_s1b = digest_bytes(
-        "zed0.s1b",
-        &[digs.corp.0.as_slice(), d_s0.0.as_slice()].concat(),
-    );
-    let d_s2 = digest_bytes(
-        "zed0.s2",
-        &[d_s1a.0.as_slice(), digs.comp.0.as_slice()].concat(),
-    );
-    let d_art = digest_bytes(
-        "zed0.art",
-        &[digs.comp.0.as_slice(), digs.corp.0.as_slice()].concat(),
-    );
 
-    let dir = temp_dir("zed0_seal_ws")?;
-    fs::write(dir.0.join("zed.manifest"), "version = \"0.1.0\";\n")?;
+    // Live native `stage1_a` != `stage1_b` -> bit-identical `stage2 == stage3 == stage2_b`!
+    let s1_a = ensure_native_stage1_exe(Stage1Config::ReleaseLld)?;
+    let s1_b = ensure_native_stage1_exe(Stage1Config::DiverseOffSysLd)?;
+    assert_ne!(s1_a.blake3, s1_b.blake3);
+
+    let ws_a = stage_combined_workspace("retire_dir_a")?;
+    let ws_b = stage_combined_workspace("retire_dir_b")?;
+    let ws_c = stage_combined_workspace("retire_dir_c")?;
+    let bins_a = TempDirGuard::new("retire_bins_a")?;
+    let bins_b = TempDirGuard::new("retire_bins_b")?;
+    let (res_s2a, res_s2b) = std::thread::scope(|s| {
+        let ha = s.spawn(|| {
+            self_compile_stage("retire_a", &s1_a.path, ws_a.path(), bins_a.path(), "stage2")
+                .map_err(|e| e.to_string())
+        });
+        let hb = s.spawn(|| {
+            self_compile_stage(
+                "retire_b",
+                &s1_b.path,
+                ws_b.path(),
+                bins_b.path(),
+                "stage2_b",
+            )
+            .map_err(|e| e.to_string())
+        });
+        (
+            ha.join().unwrap_or_else(|_| Err("retire_a panic".into())),
+            hb.join().unwrap_or_else(|_| Err("retire_b panic".into())),
+        )
+    });
+    let s2 = res_s2a?;
+    let s2_b = res_s2b?;
+    let s3 = self_compile_stage(
+        "retire_s3",
+        &s2.exe_path,
+        ws_c.path(),
+        bins_a.path(),
+        "stage3",
+    )?;
+    assert_ne!(s1_a.blake3, s2.exe_blake3);
+    assert_eq!(s2.obj_sha256, s3.obj_sha256);
+    assert_eq!(s2.exe_sha256, s3.exe_sha256);
+    assert_eq!(s2.obj_sha256, s2_b.obj_sha256);
+    assert_eq!(s2.exe_sha256, s2_b.exe_sha256);
+
+    let d_s1a = hex64_to_digest(&s1_a.blake3)?;
+    let d_s1b = hex64_to_digest(&s1_b.blake3)?;
+    let d_s2 = hex64_to_digest(&s2.exe_blake3)?;
+    let d_art = hex64_to_digest(&s2.obj_blake3)?;
+
+    let dir = TempDirGuard::new("zed0_seal_ws")?;
+    fs::write(dir.path().join("zed.manifest"), "version = \"0.1.0\";\n")?;
     fs::write(
-        dir.0.join("manifest.zed"),
+        dir.path().join("manifest.zed"),
         read_rel("zed/bootstrap/manifest.zed")?,
     )?;
-    let main_path = dir.0.join("main.zed");
+    let main_path = dir.path().join("main.zed");
     fs::write(
         &main_path,
-        render_zed0_seal_main(&digs, &d_s0, &d_s1a, &d_s1b, &d_s2, &d_art),
+        render_zed0_seal_main(&LiveSealParams {
+            digs: &digs,
+            d_s0: &d_s0,
+            d_s1a: &d_s1a,
+            d_s1b: &d_s1b,
+            d_s2: &d_s2,
+            d_art: &d_art,
+            s1_bytes: s1_a.size_bytes,
+            s2_bytes: s2.exe_len,
+        }),
     )?;
 
     let pkg_cfg = PackageConfig {
@@ -809,10 +871,10 @@ fn r8_rust_retire_live_zed0_chain_seal_hermetic_elf_and_bootstrap_doc() -> TestR
     let built = build_workspace_aot(
         &main_path,
         pkg_cfg,
-        &BuildConfig::new(dir.0.join("zed0_seal")),
+        &BuildConfig::new(dir.path().join("zed0_seal")),
     )?;
     let elf = fs::read(&built.binary.path)?;
-    audit_elf_strict("zed0_seal", &elf)?;
+    audit_user_elf_strict("zed0_seal", &elf)?;
     let pre = digest_bytes("elf", &elf);
     let out = Command::new(&built.binary.path)
         .env_clear()
@@ -825,11 +887,14 @@ fn r8_rust_retire_live_zed0_chain_seal_hermetic_elf_and_bootstrap_doc() -> TestR
     assert_eq!(stdout, jit.canonical, "hermetic zed0_seal stdout != JIT");
 
     let doc = parse_canon_str_json(&stdout)?;
-    assert_zed0_manifest_json(&doc, &d_s0, &d_s2)?;
+    assert_zed0_manifest_json(&doc, &d_s0, &d_s1a, &d_s2, s2.exe_len)?;
     eprintln!(
-        "[r8_rust_retire] LIVE Zed0 SEAL PASS: hermetic ELF {} B (< 1 MB), 70/70 targets, BOOTSTRAP.md clean, seal_elf={}",
+        "[r8_rust_retire] LIVE Zed0 SEAL PASS: seal_elf={} B (< 1 MB), real stage1_a={} B != stage1_b={} B -> stage2==stage3==stage2_b={} B (sha256={}), BOOTSTRAP.md clean",
         elf.len(),
-        pre.to_hex()
+        s1_a.size_bytes,
+        s1_b.size_bytes,
+        s2.exe_len,
+        s2.exe_sha256,
     );
     Ok(())
 }

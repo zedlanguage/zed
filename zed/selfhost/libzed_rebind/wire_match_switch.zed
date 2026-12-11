@@ -1,0 +1,178 @@
+//! End-to-end `match-switch-lut-selfhost` cross-ring wiring (`PortCaps = []`).
+//!
+//! Wires `driver.r9_04b_pipeline` -> `codegen.match_plan` -> `codegen.match_gen` ->
+//! `codegen.match_gen.{lut,lut_emit}` over live constructed switch-chain `ZirModule`s.
+
+import codegen.match_gen.{analyze_module_switch_plans, dump_switch_plan_clif, emit_switch_dispatch};
+
+import codegen.match_gen.lut.{LutConst, PreparedLut, build_lut_table, prepare_lut, sort_cases};
+
+import codegen.match_gen.lut_emit.{emit_prepared_lut};
+
+import codegen.match_plan.{SwitchPlan, collect_switch_chain};
+
+import codegen.match_plan.range.{SwitchAnalysisCtx};
+
+import codegen.proof_opts.{analyze_module_opts, count_value_uses};
+
+import codegen.s2_core.abi.{SsaVal};
+
+import codegen.s2_core.clif.{clif_func_new, clif_module_new};
+
+import driver.r9_04b_pipeline.{r9_04b_build_switch_chain_zir, r9_04b_driver_prep_rc};
+
+import zir.ir.{Node, ZirModule, zir_node_inputs, zir_node_outputs, zir_region_pool_slice};
+
+import zir.ir_ops.{IdSpan};
+
+import zir.rc_model.{ModuleRcPlan, rc_plan_region};
+
+/// Extracts the first `SwitchPlan` in function 0 of [zir] via `codegen.match_plan.collect_switch_chain`.
+///
+/// ## Params
+/// - [zir]: Validated switch-chain `ZirModule`.
+/// - [rc]: Verified `ModuleRcPlan`.
+///
+/// ## Returns
+/// `#some(SwitchPlan)` when a switch chain is recognized, else `#none`.
+local first_switch_plan(zir: ZirModule, rc: ModuleRcPlan) -> #none | #some(SwitchPlan) {
+  opt = analyze_module_opts(zir, rc, true);
+  val_uses = count_value_uses(zir);
+  val_map = loop i {
+    initial .vm: [SsaVal] = [];
+    while i < zir.values.len;
+    vm' = vm.push(#i64Val(0));
+  }.vm;
+  ctx = SwitchAnalysisCtx(zir:, rc:, opt:, val_uses:, val_map:);
+  body = match zir.funcs[0] { #outOfBounds -> -1, f -> f.body };
+  def_nd = Node(
+    region: 0,
+    kind: #returnNode,
+    inputs: IdSpan(start: 0, len: 0),
+    outputs: IdSpan(start: 0, len: 0),
+  );
+  match rc_plan_region(rc, body) {
+    #none -> #none,
+    #some(rplan) -> loop i {
+      initial .found: #none | #some(SwitchPlan) = #none;
+      while i < rplan.node_order.len && found is #none;
+      nid = rplan.node_order[i] else #outOfBounds -> -1;
+      nd = zir.nodes[nid] else #outOfBounds -> def_nd;
+      found' = match nd.kind {
+        #gamma(branches) -> {
+          brs: [int] = match zir_region_pool_slice(zir, branches) { #none -> [], #some(xs) -> xs };
+          ins: [int] = match zir_node_inputs(zir, nid) { #none -> [], #some(xs) -> xs };
+          outs: [int] = match zir_node_outputs(zir, nid) { #none -> [], #some(xs) -> xs };
+          if brs.len == 2 && ins.len == 1 {
+            collect_switch_chain(
+              ctx,
+              ins[0] else #outOfBounds -> -1,
+              brs[0] else #outOfBounds -> -1,
+              brs[1] else #outOfBounds -> -1,
+              outs.len,
+            )
+          } else { #none }
+        },
+        _ -> #none,
+      };
+    }.found,
+  }
+}
+
+/// Runs full `driver` -> `codegen.{match_plan,match_gen,lut,lut_emit}` switch lowering on [case_count] arms.
+///
+/// ## Params
+/// - [case_count]: Number of dense integer switch arms (`>= 3` triggers `.rodata` LUT).
+///
+/// ## Returns
+/// 4-tuple `(plans_found, arm_count, lut_kind_code, clif_len)`.
+e2e_wire_match_switch_lut(case_count: int) -> (int, int, int, int) {
+  zir = r9_04b_build_switch_chain_zir(case_count);
+  match r9_04b_driver_prep_rc(zir) {
+    #err(_) -> (-1, -1, -1, -1),
+    #ok(rc) -> {
+      opt = analyze_module_opts(zir, rc, true);
+      plans = analyze_module_switch_plans(zir, rc, opt);
+      match first_switch_plan(zir, rc) {
+        #none -> (plans.len, 0, 0, 0),
+        #some(plan) -> {
+          lut_code = match prepare_lut(zir, rc, opt, plan, [#unboxedI64]) {
+            #none -> 0,
+            #some(prep) -> match prep.table {
+              #scalar8(_, _, _) -> 1,
+              #boxedWord16(_, _, _) -> 2,
+              #utf8Str(_, _, _) -> 3,
+            },
+          };
+          clif = dump_switch_plan_clif(zir, rc, opt, plan, [#unboxedI64]);
+          (plans.len, plan.arms.len, lut_code, clif.byte_len)
+        },
+      }
+    },
+  }
+}
+
+/// Linear `O(n log n)` switch dispatch emission benchmark kernel (`codegen.match_gen`).
+///
+/// ## Params
+/// - [n]: Number of sparse switch cases (`>= 4`).
+///
+/// ## Returns
+/// Emitted CLIF instruction count.
+bench_e2e_match_switch_linear(n: int) -> int {
+  raw = loop i {
+    initial .cs: [(int, int)] = [];
+    while i < n;
+    cs' = cs.push(((n - 1 - i) * 17, i));
+  }.cs;
+  sorted = sort_cases(raw);
+  f1 = emit_switch_dispatch(clif_func_new("sw", ["i64"], ["i64"]), "v0", sorted, "block_def");
+  f1.lines.len
+}
+
+/// Builds a pre-sorted dense `(cases, arm_consts)` fixture of length [n] outside measurement.
+///
+/// ## Params
+/// - [n]: Arm count (`4 <= n <= 4096`).
+///
+/// ## Returns
+/// Pair `(sorted_cases, arm_consts)` ready for `codegen.match_gen.lut.build_lut_table`.
+bench_e2e_prepare_sorted_switch_cases(n: int) -> ([(int, int)], [#none | #some(LutConst)]) {
+  cs = loop i {
+    initial .out: [(int, int)] = [];
+    while i < n;
+    out' = out.push((i, i));
+  }.out;
+  arms = loop i {
+    initial .out: [#none | #some(LutConst)] = [];
+    while i < n;
+    out' = out.push(#some(#int(100 + i * 7)));
+  }.out;
+  (cs, arms)
+}
+
+/// Packs a dense `.rodata` `Scalar8` LUT and emits bounded lookup CLIF (`O(n)`, zero setup noise).
+///
+/// ## Params
+/// - [cases]: Pre-sorted ascending `(key, arm_idx)` pairs.
+/// - [arm_consts]: Constant payload per arm.
+///
+/// ## Returns
+/// Emitted `.rodata` table byte length (`span * 8`), or `-1` on failure.
+bench_e2e_emit_prebuilt_switch(cases: [(int, int)], arm_consts: [#none | #some(LutConst)]) -> int {
+  span = cases.len;
+  match build_lut_table(cases, 0, span, arm_consts, #int(-1), #unboxedI64) {
+    #none -> -1,
+    #some(tbl) -> {
+      prep = PreparedLut(lo: 0, span:, pre_rc: [], post_rc: [], table: tbl);
+      (m1, _, _) = emit_prepared_lut(
+        clif_module_new("sw_lut"),
+        clif_func_new("sw", ["i64"], ["i64"]),
+        "v0",
+        prep,
+        #unboxedI64,
+      );
+      match m1.rodata[0] { #outOfBounds -> -1, ro -> ro.bytes.len }
+    },
+  }
+}

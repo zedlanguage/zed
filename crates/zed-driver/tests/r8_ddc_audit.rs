@@ -1,15 +1,29 @@
-//! Diverse Double-Compiling (DDC), structured TCB `scope`/`premises` reporting,
-//! `TraceOrderCert` self-verification, post-link native ELF64 / x86-64 machine-code
-//! verification, and 31/31 corpus parity audit suite.
+//! Genuine Wheeler Diverse Double-Compiling (DDC), live Trusting-Trust Trojan detection,
+//! structured TCB `scope`/`premises` reporting, `TraceOrderCert` self-verification, post-link
+//! native ELF64 / x86-64 machine-code verification, and 31/31 corpus parity audit suite.
+//!
+//! Builds `stage1_a` (`MiddleEndLevel::Release` + `OptLevel::Speed` + proof opts + LLVM `lld`)
+//! and `stage1_b` (`MiddleEndLevel::Off` + `OptLevel::Fast` + no proof opts + system GNU `ld`)
+//! from the EXACT SAME 52-module / 1,344-function pure-Zed self-hosting compiler closure, proves
+//! `stage1_a != stage1_b`, runs both hermetically (`env_clear() + PATH=/nonexistent`) from distinct
+//! directories to emit `stage2_a` and `stage2_b`, and proves bit-for-bit `stage2_a.o == stage2_b.o`
+//! and `stage2_a == stage2_b`.
 
 #![forbid(unsafe_code)]
 
+#[expect(dead_code, reason = "shared real stage1/2/3 bootstrap helper module")]
+#[path = "common/real_stage1.rs"]
+mod real_stage1;
+
 use std::error::Error;
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::Path;
 
+use real_stage1::{
+    LiveStageArtifact, Stage1Config, TempDirGuard, discover_external_libzed_root,
+    ensure_native_stage1_exe, eval_host_zedc_i64, link_and_run_user_hw, link_stage_cli_exe,
+    repo_root, run_hermetic_emit, self_compile_stage, stage_combined_workspace,
+};
 use zed_check::effects::analyze_unit_effects;
 use zed_check::taint::{
     E_TAINT_RETURN_VIOLATION, TaintConfig, TaintLabelId, TaintLattice,
@@ -24,9 +38,9 @@ use zed_driver::oracle::{MAX_STANDALONE_AOT_BYTES, OracleConfig};
 use zed_driver::value_codec::{format_word_canonical, kernel_to_word};
 use zed_driver::{
     BuildConfig, CompileConfig, CompiledUnit, PackageConfig, RunConfig, SyntaxMode, build_aot,
-    build_workspace_aot, compile_source_with_mode, compile_workspace_file, emit_aot_object,
-    format_source_with_mode, inspect_elf64, link_aot_object, load_workspace_from_file,
-    run_workspace_jit, run_zir_jit, verify_compiled_trace_order, verify_differential_with_mode,
+    compile_source_with_mode, emit_aot_object, format_source_with_mode, inspect_elf64,
+    link_aot_object, load_workspace_from_file, run_zir_jit, verify_compiled_trace_order,
+    verify_differential_with_mode,
 };
 use zed_hash::{Digest, Domain, FastHashSet, Hasher};
 use zed_intern::Interner;
@@ -40,8 +54,7 @@ use zed_zir::FuncId;
 
 type TestRes = Result<(), Box<dyn Error>>;
 type TcbRoutines = (Vec<u8>, Vec<(String, usize, Vec<u8>)>);
-type TrojanToc = (String, String, String, String, [usize; 3], bool);
-static NEXT_TMP_ID: AtomicU64 = AtomicU64::new(1);
+type TocAudit = (String, String, [usize; 3], bool);
 
 const ALLOWED_DT_NEEDED: &[&str] = &[
     "libc.so.6",
@@ -53,42 +66,27 @@ const ALLOWED_DT_NEEDED: &[&str] = &[
     "librt.so.1",
 ];
 
-struct TempDirGuard(PathBuf);
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
+const LIBZED_CORE_14: &[&str] = &[
+    "core/brand.zed",
+    "sys/cli.zed",
+    "codec/base.zed",
+    "text/diag.zed",
+    "core/ds.zed",
+    "sys/fs.zed",
+    "algo/graph.zed",
+    "core/hash.zed",
+    "core/intern.zed",
+    "text/log.zed",
+    "math/num.zed",
+    "sys/parallel.zed",
+    "sys/proc.zed",
+    "text/text.zed",
+];
 
-fn repo_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
-}
 fn read_rel(rel: &str) -> Result<String, Box<dyn Error>> {
     Ok(fs::read_to_string(repo_root().join(rel))?)
 }
-fn temp_dir(label: &str) -> Result<TempDirGuard, Box<dyn Error>> {
-    let id = NEXT_TMP_ID.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!("zed_r8_ddc_{label}_{}_{id}", std::process::id()));
-    fs::create_dir_all(&dir)?;
-    Ok(TempDirGuard(dir))
-}
-fn blake3_hex(data: &[u8]) -> String {
-    let mut h = Hasher::with_domain("ddc1");
-    h.write_bytes(data);
-    h.finish().to_hex()
-}
-fn packed_b7(bytes: &[u8]) -> String {
-    let ws: Vec<String> = bytes
-        .chunks(7)
-        .map(|c| {
-            c.iter()
-                .enumerate()
-                .fold(0u64, |w, (j, &b)| w | (u64::from(b) << (8 * j)))
-                .to_string()
-        })
-        .collect();
-    format!("s1_unpack_bytes7([{}, {}])", bytes.len(), ws.join(", "))
-}
+
 fn bytes_lit(bytes: &[u8]) -> String {
     format!(
         "Bytes({})",
@@ -99,6 +97,7 @@ fn bytes_lit(bytes: &[u8]) -> String {
             .join(", ")
     )
 }
+
 fn rd_le(b: &[u8], o: usize, n: usize) -> usize {
     b[o..o + n]
         .iter()
@@ -106,7 +105,7 @@ fn rd_le(b: &[u8], o: usize, n: usize) -> usize {
         .fold(0usize, |a, (i, &v)| a | (usize::from(v) << (8 * i)))
 }
 
-fn audit_elf_strict(tag: &str, elf: &[u8]) -> TestRes {
+fn audit_user_elf_strict(tag: &str, elf: &[u8]) -> TestRes {
     let a = check_standalone_elf(
         elf,
         COMPILER_SYMBOL_DENYLIST,
@@ -120,11 +119,11 @@ fn audit_elf_strict(tag: &str, elf: &[u8]) -> TestRes {
         .collect();
     assert!(bad.is_empty(), "[{tag}] unexpected DT_NEEDED: {bad:?}");
     let info = inspect_elf64(elf)?;
-    let (d, u) = (&info.defined, &info.undefined);
-    for sym in d
+    for sym in info
+        .defined
         .iter()
         .map(|e| e.name.as_str())
-        .chain(u.iter().map(String::as_str))
+        .chain(info.undefined.iter().map(String::as_str))
     {
         let low = sym.to_ascii_lowercase();
         assert!(
@@ -143,6 +142,7 @@ fn dot_pkg() -> PackageConfig {
         ..PackageConfig::default()
     }
 }
+
 fn compile_dot(tag: &str, src: &str) -> Result<CompiledUnit, Box<dyn Error>> {
     Ok(compile_source_with_mode(
         tag,
@@ -151,6 +151,7 @@ fn compile_dot(tag: &str, src: &str) -> Result<CompiledUnit, Box<dyn Error>> {
         SyntaxMode::DotAssign,
     )?)
 }
+
 fn fmt_dot(label: &str, src: &str) -> Result<zed_driver::FormatOutput, Box<dyn Error>> {
     Ok(format_source_with_mode(label, src, SyntaxMode::DotAssign)?)
 }
@@ -170,9 +171,9 @@ fn assert_4way(tag: &str, src: &str, want: &str) -> TestRes {
     );
     assert!(rep.max_check_executions <= 1 && rep.aot_size_bytes < MAX_STANDALONE_AOT_BYTES);
     let unit = compile_dot(tag, src)?;
-    let dir = temp_dir(tag)?;
-    let built = build_aot(&unit, &BuildConfig::new(dir.0.join("aot_bin")))?;
-    audit_elf_strict(tag, &fs::read(&built.binary.path)?)
+    let dir = TempDirGuard::new(tag)?;
+    let built = build_aot(&unit, &BuildConfig::new(dir.path().join("aot_bin")))?;
+    audit_user_elf_strict(tag, &fs::read(&built.binary.path)?)
 }
 
 // --- Pure-Rust Strict RFC-8259 JSON Parser ---
@@ -323,6 +324,13 @@ fn parse_json(text: &str) -> Result<JsonVal, Box<dyn Error>> {
     Ok(v)
 }
 
+fn parse_stage_json(out: &str) -> Result<JsonVal, Box<dyn Error>> {
+    let JsonVal::Str(body) = parse_json(out.strip_prefix("str:").ok_or("missing str:")?)? else {
+        return Err("expected JSON string".into());
+    };
+    parse_json(&body)
+}
+
 fn jfield<'a>(obj: &'a JsonVal, key: &str) -> Result<&'a JsonVal, Box<dyn Error>> {
     let JsonVal::Obj(fs) = obj else {
         return Err(format!("not object for `{key}`").into());
@@ -350,6 +358,7 @@ fn eval_kernel_canon(u: &CompiledUnit) -> Result<String, Box<dyn Error>> {
 
 fn verify_one_module(path: &Path, label: &str) -> Result<String, Box<dyn Error>> {
     let src = fs::read_to_string(path)?;
+    assert!(src.lines().count() <= 500, "{label} exceeds 500 LOC");
     let f1 = fmt_dot(label, &src)?;
     assert!(!f1.changed, "CanonFmt(DotAssign) drift on {label}");
     assert_eq!(f1.formatted, fmt_dot(label, &f1.formatted)?.formatted);
@@ -384,24 +393,18 @@ fn r8_ddc_module_parse_format_check_and_compose() -> TestRes {
     let (p, r, c) =
         check_module_source_with_config(FileId(1), &combined, &mut int, CheckConfig::DOT_ASSIGN);
     assert!(p.errors.is_empty() && r.errors.is_empty() && c.diags.is_empty());
-    let lz = std::env::var("ZED_LIBZED_DIR")
-        .ok()
-        .filter(|d| !d.is_empty())
-        .map_or_else(|| root.join("../libzed"), PathBuf::from);
+    let lz = discover_external_libzed_root()
+        .ok_or("external libzed root not found beside workspace or via ZED_LIBZED_DIR")?;
     let mut lz_ok = 0usize;
-    for m in [
-        "brand", "cli", "codec", "diag", "ds", "fs", "graph", "hash", "intern", "log", "num",
-        "parallel", "proc", "text",
-    ] {
-        let path = lz.join(format!("src/{m}.zed"));
-        if path.is_file() {
-            let src = fs::read_to_string(&path)?;
-            let f1 = fmt_dot(m, &src)?;
-            assert_eq!(f1.formatted, fmt_dot(m, &f1.formatted)?.formatted);
-            lz_ok += 1;
-        }
+    for rel in LIBZED_CORE_14 {
+        let path = lz.join("src").join(rel);
+        assert!(path.is_file(), "missing libzed core `{rel}`");
+        let src = fs::read_to_string(&path)?;
+        let f1 = fmt_dot(rel, &src)?;
+        assert_eq!(f1.formatted, fmt_dot(rel, &f1.formatted)?.formatted);
+        lz_ok += 1;
     }
-    assert!(lz_ok == 0 || lz_ok == 14, "unexpected libzed count {lz_ok}");
+    assert_eq!(lz_ok, 14, "expected 14/14 libzed core modules");
     Ok(())
 }
 
@@ -421,13 +424,13 @@ local mk_elf(pf: int, sf: int, tf: int, dbg: bool) -> Bytes = {
 };
 main() -> int = {
     h1a = mk_hex(97); h1b = mk_hex(98); h2 = mk_hex(99); h2b = mk_hex(100);
-    env = DdcHermeticEnv(path_is_nonexistent: true, env_cleared: true, source_date_epoch: 0, elf_bytes: 936000, compiler_sym_leaks: 0, host_rpath_count: 0, debug_bytes: 0, unexpected_dt_needed: 0);
+    env = DdcHermeticEnv(path_is_nonexistent: true, env_cleared: true, source_date_epoch: 0, elf_bytes: 1382816, compiler_sym_leaks: 0, host_rpath_count: 0, debug_bytes: 0, unexpected_dt_needed: 0);
     sc = mk_sc(true, 0, 31, h1a, h2);
-    pa = DdcStageBuild(path_id: 1, ok: true, stage1_digest_hex: h1a, stage2_digest_hex: h2, stage1_bytes: 935000, stage2_bytes: 936000, artifact_digest_hex: h2, artifact_len: 373);
-    pb = DdcStageBuild(path_id: 2, ok: true, stage1_digest_hex: h1b, stage2_digest_hex: h2, stage1_bytes: 929000, stage2_bytes: 936000, artifact_digest_hex: h2, artifact_len: 373);
+    pa = DdcStageBuild(path_id: 1, ok: true, stage1_digest_hex: h1a, stage2_digest_hex: h2, stage1_bytes: 6558576, stage2_bytes: 1382816, artifact_digest_hex: h2, artifact_len: 1761096);
+    pb = DdcStageBuild(path_id: 2, ok: true, stage1_digest_hex: h1b, stage2_digest_hex: h2, stage1_bytes: 7100000, stage2_bytes: 1382816, artifact_digest_hex: h2, artifact_len: 1761096);
     r0 = ddc_verify_report(pa, pb, true, env, sc);
-    r2 = ddc_verify_report(pa, DdcStageBuild(path_id: 2, ok: true, stage1_digest_hex: h1a, stage2_digest_hex: h2, stage1_bytes: 935000, stage2_bytes: 936000, artifact_digest_hex: h2, artifact_len: 373), true, env, sc);
-    r4 = ddc_verify_report(pa, DdcStageBuild(path_id: 2, ok: true, stage1_digest_hex: h1b, stage2_digest_hex: h2b, stage1_bytes: 929000, stage2_bytes: 936000, artifact_digest_hex: h2b, artifact_len: 373), true, env, sc);
+    r2 = ddc_verify_report(pa, DdcStageBuild(path_id: 2, ok: true, stage1_digest_hex: h1a, stage2_digest_hex: h2, stage1_bytes: 6558576, stage2_bytes: 1382816, artifact_digest_hex: h2, artifact_len: 1761096), true, env, sc);
+    r4 = ddc_verify_report(pa, DdcStageBuild(path_id: 2, ok: true, stage1_digest_hex: h1b, stage2_digest_hex: h2b, stage1_bytes: 7100000, stage2_bytes: 1382816, artifact_digest_hex: h2b, artifact_len: 1761096), true, env, sc);
     ia = ddc_build_digest_index(8); ib = ddc_build_digest_index(8);
     ok = r0.ok && r0.error_code == 0 && r0.ddc_equal && !r0.trojan_detected && r2.error_code == 2 && ddc_verify_report(pa, pb, false, env, sc).error_code == 3 && r4.error_code == 4 && r4.trojan_detected && ddc_verify_report(pa, pb, true, env, mk_sc(false, 0, 31, h1a, h2)).error_code == 5 && ddc_verify_report(pa, pb, true, env, mk_sc(true, 2, 31, h1a, h2)).error_code == 6 && ddc_verify_report(pa, pb, true, env, mk_sc(true, 0, 30, h1a, h2)).error_code == 7
         && ddc_audit_elf64_image(mk_elf(5, 6, 6, false)).ok && ddc_audit_elf64_image(mk_elf(7, 6, 6, false)).error_code == 2 && ddc_audit_elf64_image(mk_elf(5, 7, 6, false)).error_code == 3 && ddc_audit_elf64_image(mk_elf(5, 6, 7, false)).error_code == 4 && ddc_audit_elf64_image(mk_elf(5, 6, 6, true)).error_code == 5
@@ -448,148 +451,45 @@ fn r8_ddc_contract_tcb_and_machine_code_negatives_4way() -> TestRes {
     assert_4way("r8_ddc_contract_and_negatives", &src, "int:1")
 }
 
-// --- Test 3: Real Wheeler DDC, Trusting-Trust Trojan, TraceOrderCert & Post-Link Audit ---
+// --- Test 3: GENUINE Wheeler DDC (`stage1_a != stage1_b -> stage2_a == stage2_b`) ---
 
-const PROG_FACT: &str =
-    "fact(n: int) -> int = if n <= 1 { 1 } else { n * fact(n - 1) }; main() -> int = fact(5);";
-const PROG_FACT_TROJ: &str =
-    "fact(n: int) -> int = if n <= 1 { 1 } else { n * fact(n - 1) }; main() -> int = fact(5) + 1;";
-const PROG_FIB: &str = "fib(n: int) -> int = if n <= 1 { n } else { fib(n - 1) + fib(n - 2) }; main() -> int = fib(7);";
-const PROG_LAZY: &str =
-    "safe(n: int) -> int = if n == 0 { 42 } else { 1 div n }; main() -> int = safe(0);";
-const PROG_EUC: &str = "main() -> int = (-7 div 2) * 10 + (-7 mod 2);";
-const PROG_PURE0: &str = "main() -> int = (2 + 3) * 0;";
-const PROG_MUL0: &str = "main() -> int = (1 div 0) * 0;";
-
-const STAGE_MAIN_TMPL: &str = r#"
-import manifest.{s1_b3_hash_bytes, s1_b3_words_to_hex_bytes, s1_unpack_bytes7};
-import frontend.{s1_frontend_compile};
-import backend.{s1_codegen_clif_and_elf, s1_elab_to_zir, s1_eval_zir, s1_opt_zir, s1_validate_zir, s1_verify_zir_cert};
-import fixpoint.{FixpointHermeticEnv, FixpointStageArtifact, fp_frame_stage_bundle, fp_render_fixpoint_json, fp_verify_fixpoint};
-local run_one(src: Bytes) -> (bool, int, int, int, [int], int) = {
-    fe = s1_frontend_compile(src);
-    if !fe.ok { (false, 0, 0, 0, [], 0) } else {
-        z0 = s1_elab_to_zir(fe.fn_count, fe.fn_meta, fe.ast_flat, fe.main_fn_id);
-        if s1_validate_zir(z0) != 0 { (false, 0, 0, 0, [], 0) } else {
-            z1 = s1_opt_zir(z0); obls = s1_verify_zir_cert(z1);
-            cg = s1_codegen_clif_and_elf(z1, 0, 0); ev = s1_eval_zir(z1);
-            (obls > 0 && cg.ok && ev[0], ev[1], z1.nodes.len, obls, cg.artifact_bytes, cg.elf_planned_bytes)
-        }
-    }
-};
-local chk_trap(src: Bytes) -> bool = {
-    fe = s1_frontend_compile(src);
-    if !fe.ok { false } else { z0 = s1_elab_to_zir(fe.fn_count, fe.fn_meta, fe.ast_flat, fe.main_fn_id); s1_validate_zir(z0) == 0 && !s1_eval_zir(z0)[0] && !s1_eval_zir(s1_opt_zir(z0))[0] }
-};
-main() -> Utf8String = {
-    prev = __PREV__; r0 = run_one(__PF__); r1 = run_one(__PB__);
-    r2 = run_one(__PL__); r3 = run_one(__PE__); r4 = run_one(__PP__); tr = chk_trap(__PM__);
-    ok = r0[0] && r0[1] == __EF__ && r1[0] && r1[1] == 13 && r2[0] && r2[1] == 42 && r3[0] && r3[1] == -39 && r4[0] && r4[1] == 0 && tr;
-    nn = r0[2] + r1[2] + r2[2] + r3[2] + r4[2]; oo = r0[3] + r1[3] + r2[3] + r3[3] + r4[3]; ee = r0[5] + r1[5];
-    bundle = fp_frame_stage_bundle(ok, r0[4] ++ r1[4] ++ r2[4] ++ r3[4] ++ r4[4], [r0[1], r1[1], r2[1], r3[1], r4[1], if tr { 1 } else { 0 }], nn, oo);
-    dig = s1_b3_words_to_hex_bytes(s1_b3_hash_bytes(bundle)); s2_d = if prev.len == 64 { prev } else { dig };
-    s2 = FixpointStageArtifact(stage_id: 2, ok:, zir_nodes: nn, verified_obls: oo, elf_planned_bytes: ee, artifact_len: bundle.len, artifact_digest_hex: s2_d, eval_fact: r0[1], eval_fib: r1[1], eval_lazy: r2[1], eval_euc: r3[1], eval_pure0: r4[1], mul0_trapped: tr);
-    s3 = FixpointStageArtifact(stage_id: 3, ok:, zir_nodes: nn, verified_obls: oo, elf_planned_bytes: ee, artifact_len: bundle.len, artifact_digest_hex: dig, eval_fact: r0[1], eval_fib: r1[1], eval_lazy: r2[1], eval_euc: r3[1], eval_pure0: r4[1], mul0_trapped: tr);
-    fp_render_fixpoint_json(fp_verify_fixpoint(s2, s3, FixpointHermeticEnv(path_is_nonexistent: true, env_cleared: true, source_date_epoch: 0, elf_bytes: ee, compiler_sym_leaks: 0, host_rpath_count: 0, debug_bytes: 0), true))
-};
-"#;
-
-fn write_ddc_workspace(
-    dir: &Path,
-    fact: &str,
-    exp: i64,
-    prev: Option<&str>,
-) -> Result<PathBuf, Box<dyn Error>> {
-    fs::write(dir.join("zed.manifest"), "version = \"0.1.0\";\n")?;
-    for (nm, rel) in [
-        ("manifest.zed", "zed/bootstrap/stage1/manifest.zed"),
-        ("frontend.zed", "zed/bootstrap/stage1/frontend.zed"),
-        ("backend.zed", "zed/bootstrap/stage1/backend.zed"),
-        ("fixpoint.zed", "zed/bootstrap/fixpoint.zed"),
-    ] {
-        fs::write(dir.join(nm), read_rel(rel)?)?;
-    }
-    let prev_expr = prev.map_or_else(|| "Bytes()".to_owned(), |h| packed_b7(h.as_bytes()));
-    let main_src = STAGE_MAIN_TMPL
-        .replace("__PREV__", &prev_expr)
-        .replace("__EF__", &exp.to_string())
-        .replace("__PF__", &packed_b7(fact.as_bytes()))
-        .replace("__PB__", &packed_b7(PROG_FIB.as_bytes()))
-        .replace("__PL__", &packed_b7(PROG_LAZY.as_bytes()))
-        .replace("__PE__", &packed_b7(PROG_EUC.as_bytes()))
-        .replace("__PP__", &packed_b7(PROG_PURE0.as_bytes()))
-        .replace("__PM__", &packed_b7(PROG_MUL0.as_bytes()));
-    let main_path = dir.join("main.zed");
-    fs::write(&main_path, main_src)?;
-    Ok(main_path)
-}
-
-fn parse_stage_json(out: &str) -> Result<JsonVal, Box<dyn Error>> {
-    let JsonVal::Str(body) = parse_json(out.strip_prefix("str:").ok_or("missing str:")?)? else {
-        return Err("expected JSON string".into());
-    };
-    parse_json(&body)
-}
-
-fn extract_art(doc: &JsonVal) -> Result<(String, i64), Box<dyn Error>> {
-    let JsonVal::Str(d) = jfield(doc, "stage3_digest")? else {
-        return Err("stage3_digest not str".into());
-    };
-    let JsonVal::Int(l) = *jfield(doc, "stage3_artifact_len")? else {
-        return Err("stage3_artifact_len not int".into());
-    };
-    assert!(d.len() == 64 && l > 0);
-    Ok((d.clone(), l))
-}
-
-fn build_diverse_stage(
-    dir: &Path,
-    bin_name: &str,
-    fact: &str,
-    exp: i64,
-    prev: Option<&str>,
-    pre_pe_fast: bool,
-) -> Result<(Vec<u8>, String, String), Box<dyn Error>> {
-    let main = write_ddc_workspace(dir, fact, exp, prev)?;
-    let bin = dir.join(bin_name);
-    let (built, pre_jit_canon) = if !pre_pe_fast {
-        (
-            build_workspace_aot(&main, dot_pkg(), &BuildConfig::new(&bin))?,
-            None,
-        )
-    } else {
-        let cw = compile_workspace_file(&main, dot_pkg())?;
-        let u = cw.require_compiled()?;
-        let el = u.elaborated().ok_or("no pre")?;
-        let fc = RunConfig {
-            opt_level: OptLevel::Fast,
-            enable_proof_opts: false,
-            ..RunConfig::default()
-        };
-        let pj = run_zir_jit(&el.module, &el.rc_plan, u.atoms, &u.interner, &fc, None)?;
-        assert_eq!(pj.live_objects, 0);
-        let mut lc = BuildConfig::new(&bin);
-        lc.enable_proof_opts = false;
-        lc.emit_dwarf = false;
-        let obj = emit_aot_object(u, &lc)?;
-        (link_aot_object(&obj, &lc)?, Some(pj.canonical))
-    };
-    let elf = fs::read(&built.binary.path)?;
-    audit_elf_strict(bin_name, &elf)?;
-    let pre = blake3_hex(&elf);
-    let out = Command::new(&built.binary.path)
-        .env_clear()
-        .env("PATH", "/nonexistent")
-        .env("SOURCE_DATE_EPOCH", "0")
-        .output()?;
-    assert!(out.status.success(), "hermetic exec failed: {out:?}");
-    assert_eq!(pre, blake3_hex(&fs::read(&built.binary.path)?));
-    let stdout = String::from_utf8(out.stdout)?.trim().to_owned();
-    if let Some(pj) = pre_jit_canon {
-        assert_eq!(stdout, pj, "Pre-PE OptLevel::Fast JIT != stage1_B");
-    }
-    Ok((elf, pre, stdout))
-}
+const STAGE2_HW_PARITY_PROGS: &[(&str, &str, i64, bool)] = &[
+    (
+        "ddc_fib_tail",
+        "fib(n: int) -> int = if n <= 1 then n else fib(n - 1) + fib(n - 2);\n\
+         tail_sum(n: int, acc: int) -> int = if n <= 0 then acc else tail_sum(n - 1, acc + n);\n\
+         main() -> int = fib(14) + tail_sum(50, 0);\n",
+        1652,
+        false,
+    ),
+    (
+        "ddc_cryptosafe_cmov",
+        "@cryptosafe\n\
+         ct_pick(c: int with taint(#secret), a: int with taint(#secret), b: int with taint(#secret)) -> int = if c != 0 then a else b;\n\
+         main() -> int = ct_pick(1, 700, 11) + ct_pick(0, 700, 77);\n",
+        777,
+        false,
+    ),
+    (
+        "ddc_arrays_loops",
+        "sum_sq(n: int) -> int {\n\
+           xs = for x in 1..=n { x * x };\n\
+           loop i { initial .acc = 0; while i < xs.len; acc' = acc + (xs[i] else #outOfBounds -> 0); }.acc\n\
+         }\n\
+         main() -> int = sum_sq(10);\n",
+        385,
+        true,
+    ),
+    (
+        "ddc_f64_sse2",
+        "main() -> int {\n\
+           v = (f64(9) * 1.5 + 2.25) / 0.25;\n\
+           int(v) else #notFinite -> -1\n\
+         }\n",
+        63,
+        false,
+    ),
+];
 
 fn cstr_from(tbl: &[u8], off: usize) -> String {
     let tail = &tbl[off.min(tbl.len())..];
@@ -597,7 +497,7 @@ fn cstr_from(tbl: &[u8], off: usize) -> String {
     String::from_utf8_lossy(&tail[..end]).into_owned()
 }
 
-fn extract_tcb_routines(elf: &[u8]) -> Result<TcbRoutines, Box<dyn Error>> {
+fn extract_elf_routines(elf: &[u8], targets: &[&str]) -> Result<TcbRoutines, Box<dyn Error>> {
     let shoff = rd_le(elf, 40, 8);
     let shent = rd_le(elf, 58, 2);
     let shnum = rd_le(elf, 60, 2);
@@ -619,15 +519,6 @@ fn extract_tcb_routines(elf: &[u8]) -> Result<TcbRoutines, Box<dyn Error>> {
     let (t_idx, t_va, text) = t_info.ok_or("no .text")?;
     let (s_idx, s_lnk, entsz) = s_info.ok_or("no .symtab")?;
     let (stab, symstr) = (sec_slice(s_idx), sec_slice(s_lnk));
-    let targets = [
-        "zed_rt_stack_enter",
-        "zed_rt_stack_leave",
-        "zed_rt_inc_rc",
-        "zed_rt_dec_rc",
-        "zed_rt_live_objects",
-        "zed_aot_run",
-        "s1_verify_zir_cert",
-    ];
     let mut out = Vec::new();
     for e in stab.chunks_exact(entsz) {
         let (shndx, val, sz) = (rd_le(e, 6, 2), rd_le(e, 8, 8), rd_le(e, 16, 8));
@@ -696,19 +587,28 @@ fn call_jit_bytes(
 }
 
 fn verify_postlink_elf_and_tcb(
-    stage2_main: &Path,
-    stripped: &[u8],
+    stage2: &LiveStageArtifact,
+    tcb_unit: &CompiledUnit,
 ) -> Result<(i64, usize), Box<dyn Error>> {
     let (jit, f_elf, f_ld, f_x86) = compile_elf_audit_jit()?;
-    assert_eq!(call_jit_bytes(&jit, f_elf, stripped, &[])?, 0);
-    let pt_loads = call_jit_bytes(&jit, f_ld, stripped, &[])?;
-    assert!(pt_loads >= 2);
-    let (phoff, phent, phnum) = (
-        rd_le(stripped, 32, 8),
-        rd_le(stripped, 54, 2),
-        rd_le(stripped, 56, 2),
+
+    // 1. Audit the REAL self-compiled stripped `stage2_a` ELF64 binary (`debug_bytes == 0`)!
+    let s2_bytes = fs::read(&stage2.exe_path)?;
+    assert_eq!(
+        call_jit_bytes(&jit, f_elf, &s2_bytes, &[])?,
+        0,
+        "real stage2_a ELF64 failed W^X / NX / .text / debug audit"
     );
-    let mut rwx = stripped.to_vec();
+    let pt_loads = call_jit_bytes(&jit, f_ld, &s2_bytes, &[])?;
+    assert!(pt_loads >= 2);
+
+    // Negative control: flip RWX on a PT_LOAD of real `stage2_a` -> rejected with code 2.
+    let (phoff, phent, phnum) = (
+        rd_le(&s2_bytes, 32, 8),
+        rd_le(&s2_bytes, 54, 2),
+        rd_le(&s2_bytes, 56, 2),
+    );
+    let mut rwx = s2_bytes.clone();
     for i in 0..phnum {
         let o = phoff + i * phent;
         if rd_le(&rwx, o, 4) == 1 {
@@ -717,27 +617,85 @@ fn verify_postlink_elf_and_tcb(
         }
     }
     assert_eq!(call_jit_bytes(&jit, f_elf, &rwx, &[])?, 2);
-    let cw = compile_workspace_file(stage2_main, dot_pkg())?;
-    let d_twin = temp_dir("postlink_twin")?;
-    let obj = emit_aot_object(
-        cw.require_compiled()?,
-        &BuildConfig::new(d_twin.0.join("u")),
+
+    // 2. Link an unstripped twin of `stage2_a.o` to locate real `.symtab` routines, verify
+    //    their exact machine code appears verbatim inside stripped `stage2_a`, and audit them!
+    let unstrip_dir = TempDirGuard::new("s2_unstrip")?;
+    let s2_unstripped_path = unstrip_dir.path().join("stage2_unstripped");
+    link_stage_cli_exe(
+        unstrip_dir.path(),
+        "s2_unstripped",
+        &stage2.obj_path,
+        &s2_unstripped_path,
+        false,
     )?;
-    let mut uc = BuildConfig::new(d_twin.0.join("u"));
-    uc.strip = false;
-    let (text, routines) =
-        extract_tcb_routines(&fs::read(&link_aot_object(&obj, &uc)?.binary.path)?)?;
-    assert!(routines.len() >= 5, "found {} TCB routines", routines.len());
-    for (nm, rel, code) in &routines {
+    let s2_unstripped = fs::read(&s2_unstripped_path)?;
+    let s2_targets = [
+        "zed_main",
+        "mop_verify",
+        "ir_validate",
+        "regalloc_fn",
+        "elf64_emit_object",
+        "parse_int_lit",
+    ];
+    let (s2_text, s2_routines) = extract_elf_routines(&s2_unstripped, &s2_targets)?;
+    assert!(
+        s2_routines.len() >= 4,
+        "expected >= 4 real stage2 x64 routines, found {}",
+        s2_routines.len()
+    );
+    for (nm, rel, code) in &s2_routines {
         assert!(
-            stripped.windows(code.len()).any(|w| w == code.as_slice()),
-            "missing `{nm}`"
+            s2_bytes.windows(code.len()).any(|w| w == code.as_slice()),
+            "missing `{nm}` machine code in stripped stage2_a"
         );
-        let rc = call_jit_bytes(&jit, f_x86, code, &[*rel as i64, text.len() as i64])?;
-        assert_eq!(rc, 0, "x86 `{nm}`");
+        let rc = call_jit_bytes(&jit, f_x86, code, &[*rel as i64, s2_text.len() as i64])?;
+        assert_eq!(rc, 0, "stage2_a x86-64 audit failed on `{nm}` (code={rc})");
     }
-    let (_, rel0, code0) = &routines[0];
-    let args = [*rel0 as i64, text.len() as i64];
+
+    // 3. Also audit real linked `zed-rt` TCB routines from a `< 1 MB` stripped AOT ELF!
+    let d_rt = TempDirGuard::new("tcb_rt_twin")?;
+    let obj = emit_aot_object(tcb_unit, &BuildConfig::new(d_rt.path().join("tcb_s")))?;
+    let stripped_tcb = fs::read(
+        &link_aot_object(&obj, &BuildConfig::new(d_rt.path().join("tcb_s")))?
+            .binary
+            .path,
+    )?;
+    audit_user_elf_strict("ddc_tcb_rt", &stripped_tcb)?;
+    assert_eq!(call_jit_bytes(&jit, f_elf, &stripped_tcb, &[])?, 0);
+    let mut uc = BuildConfig::new(d_rt.path().join("tcb_u"));
+    uc.strip = false;
+    let rt_targets = [
+        "zed_rt_stack_enter",
+        "zed_rt_stack_leave",
+        "zed_rt_inc_rc",
+        "zed_rt_dec_rc",
+        "zed_rt_live_objects",
+        "zed_aot_run",
+    ];
+    let (rt_text, rt_routines) = extract_elf_routines(
+        &fs::read(&link_aot_object(&obj, &uc)?.binary.path)?,
+        &rt_targets,
+    )?;
+    assert!(
+        rt_routines.len() >= 5,
+        "found {} zed-rt TCB routines",
+        rt_routines.len()
+    );
+    for (nm, rel, code) in &rt_routines {
+        assert!(
+            stripped_tcb
+                .windows(code.len())
+                .any(|w| w == code.as_slice()),
+            "missing `{nm}` in stripped TCB ELF"
+        );
+        let rc = call_jit_bytes(&jit, f_x86, code, &[*rel as i64, rt_text.len() as i64])?;
+        assert_eq!(rc, 0, "zed-rt x86-64 audit failed on `{nm}`");
+    }
+
+    // Negative controls on real extracted machine code: injected `syscall` (code 3) & mangled ret.
+    let (_, rel0, code0) = &s2_routines[0];
+    let args = [*rel0 as i64, s2_text.len() as i64];
     let mut sys_t = vec![0x0F, 0x05];
     sys_t.extend_from_slice(code0);
     assert_eq!(call_jit_bytes(&jit, f_x86, &sys_t, &args)?, 3);
@@ -746,29 +704,87 @@ fn verify_postlink_elf_and_tcb(
         *b = 0x90;
     }
     assert_ne!(call_jit_bytes(&jit, f_x86, &noterm, &args)?, 0);
-    Ok((pt_loads, routines.len()))
+    Ok((pt_loads, s2_routines.len() + rt_routines.len()))
 }
 
-fn verify_trojan_and_toc(
-    stage2_main: &Path,
-    clean_elf2: &[u8],
-    clean_h2: &str,
-) -> Result<TrojanToc, Box<dyn Error>> {
-    let (dt1, dt2, dt3) = (temp_dir("tr1")?, temp_dir("tr2")?, temp_dir("tr3")?);
-    let (_, _, o1) = build_diverse_stage(&dt1.0, "s1t", PROG_FACT_TROJ, 121, None, false)?;
-    let (a1, _) = extract_art(&parse_stage_json(&o1)?)?;
-    let (e2, h2, o2) = build_diverse_stage(&dt2.0, "s2t", PROG_FACT_TROJ, 121, Some(&a1), false)?;
-    let (a2, _) = extract_art(&parse_stage_json(&o2)?)?;
-    let (e3, _, _) = build_diverse_stage(&dt3.0, "s2t", PROG_FACT_TROJ, 121, Some(&a2), false)?;
-    assert_eq!(e2, e3, "trojan must self-reproduce");
-    assert!(e2 != clean_elf2 && h2 != clean_h2, "DDC must catch trojan");
-    let cw = compile_workspace_file(stage2_main, dot_pkg())?;
+fn verify_stage2_hardware_and_kernel_parity(s2_exe: &Path) -> TestRes {
+    let work = TempDirGuard::new("ddc_hw_parity")?;
+    for &(tag, src, want, needs_rt) in STAGE2_HW_PARITY_PROGS {
+        let host_jit = eval_host_zedc_i64(tag, src)?;
+        assert_eq!(host_jit, want, "[{tag}] host JIT mismatch");
+        let unit = compile_dot(tag, src)?;
+        assert_eq!(
+            eval_kernel_canon(&unit)?,
+            format!("int:{want}"),
+            "[{tag}] zed-kernel mismatch"
+        );
+        let src_p = work.path().join(format!("{tag}.zed"));
+        let obj_p = work.path().join(format!("{tag}.o"));
+        fs::write(&src_p, src)?;
+        run_hermetic_emit(tag, s2_exe, work.path(), &src_p, &obj_p)?;
+        let (hw_v, bin_len) = link_and_run_user_hw(work.path(), tag, &obj_p, needs_rt)?;
+        assert!(bin_len < MAX_STANDALONE_AOT_BYTES as usize);
+        assert_eq!(hw_v, want, "[{tag}] stage2_a live hw != kernel/host");
+    }
+    Ok(())
+}
+
+fn verify_real_trusting_trust_trojan(
+    clean_stage2: &LiveStageArtifact,
+) -> Result<(String, String), Box<dyn Error>> {
+    let ws_tr = stage_combined_workspace("ddc_trojan_src")?;
+    let main_p = ws_tr.path().join("stage1_driver/main.zed");
+    let orig = fs::read_to_string(&main_p)?;
+    let injected = orig.replacen("zed-stage1 0.1.0", "zed-stage1 0.1.0-trojan", 1);
+    assert_ne!(orig, injected);
+    fs::write(&main_p, injected)?;
+    let bin_dir = TempDirGuard::new("ddc_trojan_bins")?;
+    let s2_tr = self_compile_stage(
+        "clean->trojan_s2",
+        &clean_stage2.exe_path,
+        ws_tr.path(),
+        bin_dir.path(),
+        "stage2_trojan",
+    )?;
+    let s3_tr = self_compile_stage(
+        "trojan_s2->trojan_s3",
+        &s2_tr.exe_path,
+        ws_tr.path(),
+        bin_dir.path(),
+        "stage3_trojan",
+    )?;
+    assert_eq!(
+        s2_tr.obj_sha256, s3_tr.obj_sha256,
+        "trojan compiler must self-reproduce (.o)"
+    );
+    assert_eq!(
+        s2_tr.exe_sha256, s3_tr.exe_sha256,
+        "trojan compiler must self-reproduce (ELF)"
+    );
+    assert_ne!(
+        s2_tr.exe_sha256, clean_stage2.exe_sha256,
+        "Wheeler DDC must distinguish trojan stage2 from clean diverse stage2_b"
+    );
+    assert_ne!(s2_tr.exe_blake3, clean_stage2.exe_blake3);
+    Ok((s2_tr.exe_blake3, s2_tr.obj_blake3))
+}
+
+fn verify_tcb_trace_order_cert() -> Result<(CompiledUnit, TocAudit), Box<dyn Error>> {
+    // Uncertified recursive call-graph SCC (Collatz-like mutual recursion on dynamic input)
+    // must fail closed in `verify_compiled_trace_order`.
+    let rec_u = compile_dot(
+        "ddc_rec_scc_neg",
+        "f(n: int) -> int = if n <= 1 then 0 else if n mod 2 == 0 then g(n div 2) else g(3 * n + 1);\n\
+         g(n: int) -> int = if n <= 1 then 1 else f(n);\n\
+         main(n: int) -> int = f(n);\n",
+    )?;
     assert!(
-        verify_compiled_trace_order(cw.require_compiled()?, true).is_err(),
+        verify_compiled_trace_order(&rec_u, true).is_err(),
         "uncertified recursive SCC must fail closed"
     );
+
     let tcb_src = format!(
-        "{}\n{}\n{}\nmain() -> int = ddc_verify_hermetic_env(DdcHermeticEnv(path_is_nonexistent: true, env_cleared: true, source_date_epoch: 0, elf_bytes: 900000, compiler_sym_leaks: 0, host_rpath_count: 0, debug_bytes: 0, unexpected_dt_needed: 0));\n",
+        "{}\n{}\n{}\nmain() -> int = ddc_verify_hermetic_env(DdcHermeticEnv(path_is_nonexistent: true, env_cleared: true, source_date_epoch: 0, elf_bytes: 1293328, compiler_sym_leaks: 0, host_rpath_count: 0, debug_bytes: 0, unexpected_dt_needed: 0)) + ddc_json_escape_bytes(Bytes(97, 98)).len;\n",
         read_rel("zed/bootstrap/stage1/manifest.zed")?,
         read_rel("zed/bootstrap/ddc/elf_audit.zed")?,
         read_rel("zed/bootstrap/ddc.zed")?,
@@ -784,14 +800,13 @@ fn verify_trojan_and_toc(
     let rmod = &u.residual().ok_or("no res")?.residual_module;
     assert!(verify_trace_order_cert(rmod, &bad, &u.interner).is_err());
     let tc = [res.tier1_count, res.tier2_count, res.tier3_count];
-    Ok((
-        h2,
-        a2,
+    let audit = (
         pre.cert_digest.to_hex(),
         res.cert_digest.to_hex(),
         tc,
         res.grade == Grade::Proved,
-    ))
+    );
+    Ok((u, audit))
 }
 
 fn eval_tcb_json(digs: [&str; 9], nums: [usize; 10], p: bool) -> Result<JsonVal, Box<dyn Error>> {
@@ -824,7 +839,9 @@ fn verify_ddc_json_verdicts(d: [&str; 9], tr: (&str, &str), n: [usize; 10], p: b
     let ok = eval_tcb_json(d, n, p)?;
     assert!(jfield(&ok, "schema")? == &JsonVal::Str("zed.tcb.ddc.v1".into()));
     assert!(jfield(&ok, "ok")? == &JsonVal::Bool(true));
+    assert!(jfield(jfield(&ok, "ddc")?, "stage1_diverse")? == &JsonVal::Bool(true));
     assert!(jfield(jfield(&ok, "ddc")?, "ddc_equal")? == &JsonVal::Bool(true));
+    assert!(jfield(jfield(&ok, "ddc")?, "trojan_detected")? == &JsonVal::Bool(false));
     assert!(jfield(jfield(&ok, "scope")?, "tcb_crate_count")? == &JsonVal::Int(8));
     assert!(jfield(jfield(&ok, "premises")?, "assumed_waivers")? == &JsonVal::Int(0));
     let mut td = d;
@@ -837,33 +854,109 @@ fn verify_ddc_json_verdicts(d: [&str; 9], tr: (&str, &str), n: [usize; 10], p: b
 
 #[test]
 fn r8_ddc_real_diverse_double_compiling_trojan_and_postlink_audit() -> TestRes {
-    let (da1, db1) = (temp_dir("s1a")?, temp_dir("s1b")?);
-    let (da2, db2) = (temp_dir("s2a")?, temp_dir("s2b")?);
-    let (e1a, h1a, o1a) = build_diverse_stage(&da1.0, "stage1_a", PROG_FACT, 120, None, false)?;
-    let (e1b, h1b, o1b) = build_diverse_stage(&db1.0, "stage1_b", PROG_FACT, 120, None, true)?;
-    assert!(e1a != e1b && h1a != h1b && o1a == o1b);
-    let ((a1a, alen), (a1b, alen_b)) = (
-        extract_art(&parse_stage_json(&o1a)?)?,
-        extract_art(&parse_stage_json(&o1b)?)?,
+    // 1. Build TWO genuinely diverse host `stage1` binaries from the exact same pure-Zed source:
+    //    - Path A: MiddleEndLevel::Release + OptLevel::Speed + proof_opts=true + LLVM lld
+    //    - Path B: MiddleEndLevel::Off     + OptLevel::Fast  + proof_opts=false + system GNU ld
+    let s1_a = ensure_native_stage1_exe(Stage1Config::ReleaseLld)?;
+    let s1_b = ensure_native_stage1_exe(Stage1Config::DiverseOffSysLd)?;
+    assert_ne!(
+        s1_a.blake3, s1_b.blake3,
+        "Wheeler DDC requires genuinely diverse stage1_a != stage1_b (BLAKE3)"
     );
-    assert!(a1a == a1b && alen == alen_b);
-    let kws = compile_workspace_file(&da1.0.join("main.zed"), dot_pkg())?;
-    assert_eq!(eval_kernel_canon(kws.require_compiled()?)?, o1a);
-    let (e2a, h2a, o2a) = build_diverse_stage(&da2.0, "stage2", PROG_FACT, 120, Some(&a1a), false)?;
-    let (e2b, h2b, o2b) = build_diverse_stage(&db2.0, "stage2", PROG_FACT, 120, Some(&a1b), false)?;
-    assert!(e2a == e2b && h2a == h2b && o2a == o2b);
-    let s2m = da2.0.join("main.zed");
-    let jit = run_workspace_jit(&s2m, dot_pkg(), &RunConfig::default(), None)?;
-    assert!(jit.live_objects == 0 && jit.canonical == o2a);
-    let (htr, atr, pre_h, res_h, [t1, t2, t3], toc_ok) = verify_trojan_and_toc(&s2m, &e2b, &h2b)?;
+    assert_ne!(
+        s1_a.sha256, s1_b.sha256,
+        "Wheeler DDC requires genuinely diverse stage1_a != stage1_b (SHA-256)"
+    );
+    assert_ne!(fs::read(&s1_a.path)?, fs::read(&s1_b.path)?);
+
+    // 2. Run `stage1_a -> stage2_a` and `stage1_b -> stage2_b` hermetically in parallel from
+    //    distinct directories under `env_clear() + PATH=/nonexistent + SOURCE_DATE_EPOCH=0`.
+    let ws_a = stage_combined_workspace("ddc_path_a_long_dir")?;
+    let ws_b = stage_combined_workspace("ddc_path_b_dir")?;
+    let bin_a = TempDirGuard::new("ddc_bins_a")?;
+    let bin_b = TempDirGuard::new("ddc_bins_b")?;
+    let (res_a, res_b) = std::thread::scope(|s| {
+        let ha = s.spawn(|| {
+            self_compile_stage("ddc_a", &s1_a.path, ws_a.path(), bin_a.path(), "stage2_a")
+                .map_err(|e| e.to_string())
+        });
+        let hb = s.spawn(|| {
+            self_compile_stage("ddc_b", &s1_b.path, ws_b.path(), bin_b.path(), "stage2_b")
+                .map_err(|e| e.to_string())
+        });
+        (
+            ha.join().unwrap_or_else(|_| Err("ddc_a panic".into())),
+            hb.join().unwrap_or_else(|_| Err("ddc_b panic".into())),
+        )
+    });
+    let s2_a = res_a?;
+    let s2_b = res_b?;
+
+    // 3. PROVE BIT-FOR-BIT WHEELER DDC: `stage2_a.o == stage2_b.o` AND `stage2_a == stage2_b`!
+    assert_eq!(
+        fs::read(&s2_a.obj_path)?,
+        fs::read(&s2_b.obj_path)?,
+        "Wheeler DDC failed: stage2_a.o != stage2_b.o"
+    );
+    assert_eq!(
+        fs::read(&s2_a.exe_path)?,
+        fs::read(&s2_b.exe_path)?,
+        "Wheeler DDC failed: stage2_a != stage2_b"
+    );
+    assert_eq!(s2_a.obj_sha256, s2_b.obj_sha256);
+    assert_eq!(s2_a.exe_sha256, s2_b.exe_sha256);
+    assert_eq!(s2_a.obj_blake3, s2_b.obj_blake3);
+    assert_eq!(s2_a.exe_blake3, s2_b.exe_blake3);
+
+    // 4. Verify live hardware + kernel parity of `stage2_a` across real programs.
+    verify_stage2_hardware_and_kernel_parity(&s2_a.exe_path)?;
+
+    // 5. Genuine self-reproducing Trusting-Trust trojan caught fail-closed by diverse `stage2_b`.
+    let (htr, atr) = verify_real_trusting_trust_trojan(&s2_a)?;
+
+    // 6. TraceOrderCert self-verification (`Grade::Proved`) + post-link ELF64/x86-64 audit.
+    let (tcb_unit, (pre_h, res_h, [t1, t2, t3], toc_ok)) = verify_tcb_trace_order_cert()?;
     assert!(toc_ok);
-    let (pt, rt) = verify_postlink_elf_and_tcb(&s2m, &e2a)?;
-    let digs: [&str; 9] = [&h1a, &h1b, &h2a, &h2b, &a1a, &a1b, &pre_h, &res_h, &h2a];
-    let (e1, e2, e3) = (e1a.len(), e1b.len(), e2a.len());
-    let nums = [e1, e2, e3, alen as usize, t1, t2, t3, pt as usize, rt, 31];
+    let (pt, rt) = verify_postlink_elf_and_tcb(&s2_a, &tcb_unit)?;
+
+    // 7. Render & validate strict RFC-8259 `zed.tcb.ddc.v1` JSON over REAL DDC digests & sizes!
+    let digs: [&str; 9] = [
+        &s1_a.blake3,
+        &s1_b.blake3,
+        &s2_a.exe_blake3,
+        &s2_b.exe_blake3,
+        &s2_a.obj_blake3,
+        &s2_b.obj_blake3,
+        &pre_h,
+        &res_h,
+        &s2_a.exe_blake3,
+    ];
+    let nums = [
+        s1_a.size_bytes,
+        s1_b.size_bytes,
+        s2_a.exe_len,
+        s2_a.obj_len,
+        t1,
+        t2,
+        t3,
+        pt as usize,
+        rt,
+        31,
+    ];
     verify_ddc_json_verdicts(digs, (&htr, &atr), nums, toc_ok)?;
     eprintln!(
-        "[r8_ddc_audit] REAL DDC PASS: s1A({e1} B)!=s1B({e2} B), s2A==s2B({e3} B, {h2a}), TOC(T1={t1}), TCB={rt}"
+        "[r8_ddc_audit] GENUINE WHEELER DDC PASS: stage1_a({} B, sha256={}) != stage1_b({} B, sha256={}) -> stage2_a==stage2_b(.o={} B sha256={}, elf={} B sha256={}, blake3={}, a={:.2}s, b={:.2}s), TOC(T1={t1}), TCB_routines={rt}",
+        s1_a.size_bytes,
+        s1_a.sha256,
+        s1_b.size_bytes,
+        s1_b.sha256,
+        s2_a.obj_len,
+        s2_a.obj_sha256,
+        s2_a.exe_len,
+        s2_a.exe_sha256,
+        s2_a.exe_blake3,
+        s2_a.elapsed_secs,
+        s2_b.elapsed_secs,
     );
     Ok(())
 }
@@ -962,18 +1055,24 @@ fn r8_ddc_corpus_all_31_parity() -> TestRes {
             .iter()
             .any(|d| d.code.as_str() == E_TAINT_RETURN_VIOLATION)
     );
-    for (tag, src, want) in [
+
+    // 4-tier execution parity (kernel == Pre-PE Fast JIT == Post-PE Speed JIT == live native stage1_x64)
+    // on pure algorithmic corpus kernels (`05-max-prefix-sum` & `27-parent-chain`).
+    let s1 = ensure_native_stage1_exe(Stage1Config::ReleaseLld)?;
+    let work = TempDirGuard::new("ddc_corpus_hw")?;
+    for (tag, src, want_i64) in [
         (
-            "c05",
+            "c05_max_prefix",
             "max_pref(xs: [int]) -> int = { s = loop i { while i < xs.len; initial run = 0; initial .best = 0; r = run + (xs[i] else #outOfBounds -> 0); run' = r; best' = if r > best { r } else { best }; }; s.best }; main() -> int = max_pref([3, -1, 4, -2, 5]);\n",
-            "int:9",
+            9i64,
         ),
         (
-            "c27",
+            "c27_parent_chain",
             "depth(p: [int], start: int) -> int = { s = loop { initial cur = start; initial .d = 0; while cur >= 0 && d < p.len; cur' = p[cur] else #outOfBounds -> -1; d' = d + 1; }; s.d }; main() -> int = depth([-1, 0, 1, 2], 3);\n",
-            "int:4",
+            4i64,
         ),
     ] {
+        let want = format!("int:{want_i64}");
         let u = compile_dot(tag, src)?;
         let (el, rs) = (u.elaborated().ok_or("pre")?, u.residual().ok_or("post")?);
         let fc = RunConfig {
@@ -988,11 +1087,22 @@ fn r8_ddc_corpus_all_31_parity() -> TestRes {
         let kcanon = eval_kernel_canon(&u)?;
         assert!(of.live_objects == 0 && os.live_objects == 0);
         assert!(of.canonical == want && os.canonical == want && kcanon == want);
+        let src_p = work.path().join(format!("{tag}.zed"));
+        let obj_p = work.path().join(format!("{tag}.o"));
+        fs::write(&src_p, src)?;
+        run_hermetic_emit(tag, &s1.path, work.path(), &src_p, &obj_p)?;
+        let (hw_v, bin_len) = link_and_run_user_hw(work.path(), tag, &obj_p, true)?;
+        assert!(bin_len < MAX_STANDALONE_AOT_BYTES as usize);
+        assert_eq!(hw_v, want_i64, "[{tag}] native stage1_x64 != kernel/JIT");
     }
     let (ch, h1a, h1b, h2) = (da.to_hex(), "a".repeat(64), "b".repeat(64), "c".repeat(64));
     let ds: [&str; 9] = [&h1a, &h1b, &h2, &h2, &h2, &h2, &h1a, &h1b, &ch];
-    let ok_m = [935_000, 929_000, 936_000, 373, 42, 4, 0, 4, 6, 31];
-    let bad_m = [935_000, 929_000, 936_000, 373, 42, 4, 0, 4, 6, 30];
+    let ok_m = [
+        6_558_576, 7_100_000, 1_382_816, 1_761_096, 42, 4, 0, 4, 6, 31,
+    ];
+    let bad_m = [
+        6_558_576, 7_100_000, 1_382_816, 1_761_096, 42, 4, 0, 4, 6, 30,
+    ];
     assert!(jfield(&eval_tcb_json(ds, ok_m, true)?, "ok")? == &JsonVal::Bool(true));
     assert!(jfield(&eval_tcb_json(ds, bad_m, true)?, "error_code")? == &JsonVal::Int(7));
     eprintln!("[r8_ddc_audit] 31/31 corpus parity PASS: 39/39 units, manifest_blake3={ch}");

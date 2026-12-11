@@ -1,0 +1,75 @@
+//! End-to-end `tree-shake-selfhost` cross-ring wiring (`PortCaps = []`).
+//!
+//! Wires `driver.r9_04b_pipeline` + `driver.oracle.tree_shake_bridge` -> `stage.tree_shake` ->
+//! `codegen.tree_shake_cg` over live constructed `ZirModule`s.
+
+import codegen.tree_shake_cg.{defensive_shake_if_needed, run_prepare_module};
+
+import driver.oracle.tree_shake_bridge.{build_func_remap_from_reach, executable_entry_roots};
+
+import driver.r9_04b_pipeline.{r9_04b_build_shaken_sample_zir};
+
+import stage.tree_shake.{shake_mix_module, shake_residual_module_default};
+
+import zir.ir.{ZirModule};
+
+import zir.rc_model.{module_rc_plan_empty};
+
+import zir.tree_shake.{compute_reachable_funcs, ts_roots_entry_and_exported};
+
+/// Executes full `driver` -> `stage.tree_shake` -> `codegen.tree_shake_cg` tree-shaking on [dead_count] dead
+/// funcs.
+///
+/// ## Params
+/// - [dead_count]: Number of unreachable local helper functions emitted before shaking (`>= 0`).
+///
+/// ## Returns
+/// 4-tuple `(driver_removed, stage_funcs_after, cg_defensive_removed, cg_post_stage_removed)`.
+e2e_wire_tree_shake(dead_count: int) -> (int, int, int, int) {
+  zir = r9_04b_build_shaken_sample_zir(dead_count);
+  roots_ok = executable_entry_roots(zir, []).len == 1;
+  drv_rem = if roots_ok {
+    match compute_reachable_funcs(zir, ts_roots_entry_and_exported()) {
+      #err(_) -> -1,
+      #ok(reach) -> build_func_remap_from_reach(reach).funcs_removed,
+    }
+  } else { -2 };
+  (st_after, st_mod, st_rc) = match shake_residual_module_default(zir) {
+    #err(_) -> (-1, zir, module_rc_plan_empty()),
+    #ok((sm, rc, st)) -> (st.funcs_after, sm, rc),
+  };
+  cg_def = match defensive_shake_if_needed(zir) {
+    #err(_) -> -1,
+    #ok(#none) -> 0,
+    #ok(#some((_, _, st))) -> st.funcs_removed,
+  };
+  cg_post = match run_prepare_module(st_mod, st_rc, true) {
+    #err(_) -> -1,
+    #ok(prep) -> match prep.shake_remap { #none -> 0, #some(_) -> 1 },
+  };
+  (drv_rem, st_after, cg_def, cg_post)
+}
+
+/// Linear `O(n)` tree-shake pipeline scaling benchmark kernel (`driver` -> `stage.tree_shake`).
+///
+/// ## Params
+/// - [n]: Number of unreachable functions to build and shake (`>= 1`).
+///
+/// ## Returns
+/// Removed function count.
+bench_e2e_tree_shake_linear(n: int) -> int {
+  zir = r9_04b_build_shaken_sample_zir(n);
+  match shake_residual_module_default(zir) { #err(_) -> -1, #ok((_, _, st)) -> st.funcs_removed }
+}
+
+/// Runs `stage.tree_shake.shake_mix_module` on a pre-built [zir] fixture (`0` builder setup noise).
+///
+/// ## Params
+/// - [zir]: Pre-built `ZirModule` containing unreachable functions.
+///
+/// ## Returns
+/// Removed function count.
+bench_e2e_shake_prebuilt_zir(zir: ZirModule) -> int = match shake_mix_module(zir, #none) {
+  #err(_) -> -1,
+  #ok((_, st)) -> st.funcs_removed,
+};

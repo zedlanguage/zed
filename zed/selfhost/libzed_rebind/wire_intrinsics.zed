@@ -1,0 +1,128 @@
+//! End-to-end `target-intrinsics-selfhost` cross-ring wiring (`PortCaps = []`).
+//!
+//! Wires `driver.r9_04b_pipeline` + `driver.intrinsics_driver` -> `stage.intrinsics_stage` ->
+//! `opt.intrinsic_vec` -> `codegen.pure_zed_dispatch` over live intrinsic-dispatch `ZirModule`s.
+
+import codegen.pure_zed_dispatch.{prepare_pure_zed_dispatch, pure_zed_default_x64_mask};
+
+import driver.intrinsics_driver.{
+  filter_host_executable_tiers,
+  parse_cpu_tiers_for_arch,
+  plan_multi_tier_module,
+};
+
+import driver.r9_04b_pipeline.{r9_04b_build_intrinsics_zir};
+
+import intern.interner.{interner_new};
+
+import opt.intrinsic_vec.{plan_multi_tier_vectorization_for, tier_wrapper_tile_and_unroll};
+
+import opt.vectorize.loop_plan_core.{loop_ddg_input_empty};
+
+import stage.intrinsics_stage.{
+  stage_intrinsics_multi_tier,
+  stage_intrinsics_single_target,
+  tier_lowers_intrinsic_natively,
+};
+
+import zir.interval_set.{test_interval_set_new};
+
+import zir.interval_set_ops.{ZirInterval};
+
+import zir.intrinsics_tiers.{cpu_tier_from_host_mask};
+
+import zir.ir.{ZirModule};
+
+import zir.rc_model.{module_rc_plan_empty};
+
+/// Runs full `driver.intrinsics_driver` -> `stage.intrinsics_stage` -> `opt.intrinsic_vec` ->
+/// `codegen.pure_zed_dispatch`.
+///
+/// ## Params
+/// - [tier_spec]: CLI `--cpu-tiers` list (e.g. `"baseline,v3"`).
+/// - [host_mask]: Host ISA feature bitmask.
+///
+/// ## Returns
+/// 4-tuple `(pruned_queries, tier_variants_created, vec_plans_len, native_and_dispatch_code)`.
+e2e_wire_target_intrinsics(tier_spec: Utf8String, host_mask: int) -> (int, int, int, int) {
+  zir = r9_04b_build_intrinsics_zir(2);
+  match parse_cpu_tiers_for_arch(tier_spec, #x86_64) {
+    #err(_) -> (-1, -1, -1, -1),
+    #ok(tiers) -> {
+      drv_plan = plan_multi_tier_module(zir, tiers, host_mask);
+      exec_t = filter_host_executable_tiers(tiers, host_mask);
+      v3_tier = cpu_tier_from_host_mask(#x86_64, host_mask);
+      nat = if tier_lowers_intrinsic_natively(v3_tier, #bitPopcount, false) then 1 else 0;
+      pq = match stage_intrinsics_single_target(zir, v3_tier) {
+        #err(_) -> -1,
+        #ok((_, _, rep)) -> rep.pruned_queries,
+      };
+      (vars, st_mod, st_rc) = match stage_intrinsics_multi_tier(zir, tiers, interner_new()) {
+        #err(_) -> (-1, zir, module_rc_plan_empty()),
+        #ok((sm, rc, rep, _)) -> (rep.tier_variants_created, sm, rc),
+      };
+      vlen = match plan_multi_tier_vectorization_for(
+        st_mod,
+        tiers,
+        #x86_64,
+        loop_ddg_input_empty(),
+        #i64,
+        false,
+      ) {
+        #nonPositiveFastDivisor(_) -> -1,
+        #invalidVectorWidth(_) -> -1,
+        #nonAffineSwizzleBlocked -> -1,
+        #scalarTargetUnsupported(_) -> -1,
+        #unsupportedF64Target(_) -> -1,
+        #cryptosafeFloatForbidden(_) -> -1,
+        #insufficientVectorRegisters(_) -> -1,
+        #ddgUnlock(_) -> -1,
+        #invalidZir(_) -> -1,
+        #missingEntity(_, _) -> -1,
+        vps -> vps.len,
+      };
+      tu = tier_wrapper_tile_and_unroll(v3_tier);
+      spec = test_interval_set_new([ZirInterval(lo: 0, hi: 31), ZirInterval(lo: 92, hi: 92)], false);
+      disp_ok = match prepare_pure_zed_dispatch(st_mod, st_rc, #x64Full, v3_tier, spec) {
+        #err(_) -> 0,
+        #ok((drep, _)) -> if drep.native_popcount
+          && drv_plan.has_target_queries
+          && exec_t.len > 0
+          && tu.tile_bytes >= 16 { 1 } else { 0 },
+      };
+      (pq, vars, vlen, nat * 10 + disp_ok)
+    },
+  }
+}
+
+/// Linear `O(n)` target-intrinsics staging scaling benchmark kernel (`driver` -> `stage.intrinsics_stage`).
+///
+/// ## Params
+/// - [n]: Number of dead helper functions alongside the intrinsic dispatch function (`>= 1`).
+///
+/// ## Returns
+/// Sum of pruned queries and removed functions.
+bench_e2e_intrinsics_linear(n: int) -> int {
+  zir = r9_04b_build_intrinsics_zir(n);
+  tier = cpu_tier_from_host_mask(#x86_64, pure_zed_default_x64_mask());
+  match stage_intrinsics_single_target(zir, tier) {
+    #err(_) -> -1,
+    #ok((_, _, rep)) -> rep.pruned_queries + rep.tree_shake.funcs_removed,
+  }
+}
+
+/// Runs `stage.intrinsics_stage.stage_intrinsics_single_target` on a pre-built [zir] fixture (`0` builder
+/// noise).
+///
+/// ## Params
+/// - [zir]: Pre-built intrinsic-dispatch `ZirModule`.
+///
+/// ## Returns
+/// Sum of pruned queries and removed functions.
+bench_e2e_stage_prebuilt_intrinsics(zir: ZirModule) -> int {
+  tier = cpu_tier_from_host_mask(#x86_64, pure_zed_default_x64_mask());
+  match stage_intrinsics_single_target(zir, tier) {
+    #err(_) -> -1,
+    #ok((_, _, rep)) -> rep.pruned_queries + rep.tree_shake.funcs_removed,
+  }
+}

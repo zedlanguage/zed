@@ -1,6 +1,6 @@
 //! Shared helpers, strict RFC-8259 JSON parser, full 256-bit digest codec,
-//! ELF audit, and apples-to-apples 64-program benchmark suite for
-//! `r8_equiv_scale_bench`.
+//! standalone `< 1 MB` ELF audit, and diverse 64-program native-codegen benchmark
+//! generator for `r8_equiv_scale_bench`.
 
 #![forbid(unsafe_code)]
 
@@ -10,65 +10,15 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use zed_codegen::ffi_call::extract_elf_rpaths;
-use zed_codegen::{
-    AtomTable, COMPILER_SYMBOL_DENYLIST, JitConfig, JitModule, OptLevel, check_standalone_elf,
-};
+use zed_codegen::{COMPILER_SYMBOL_DENYLIST, check_standalone_elf};
 use zed_driver::{
-    BuildConfig, CompileConfig, CompiledUnit, DiagFormat, MAX_STANDALONE_AOT_BYTES, OracleConfig,
-    SyntaxMode, build_aot, compile_source_with_mode, inspect_elf64, verify_differential_with_mode,
+    BuildConfig, CompileConfig, MAX_STANDALONE_AOT_BYTES, OracleConfig, SyntaxMode, build_aot,
+    compile_source_with_mode, inspect_elf64, verify_differential_with_mode,
 };
 use zed_hash::Hasher;
-use zed_rt::RtContext;
-use zed_zir::FuncId;
 
 pub type Res<T> = Result<T, Box<dyn Error>>;
 pub type TestRes = Res<()>;
-
-// Pure-Zed framed BLAKE3-256 matching `zed_hash::Hasher::with_domain("esb1") + write_bytes(bs)`.
-pub const SELF_B3_FRAMED_FN: &str = r#"
-self_esb1_framed_hex(bs: Bytes) -> Bytes = {
-    h = [
-        0, 4, 0, 0, 0, 0, 0, 0, 0, 101, 115, 98, 49, 9,
-        bitAnd(bs.len, 255), bitAnd(shr(bs.len, 8), 255),
-        bitAnd(shr(bs.len, 16), 255), bitAnd(shr(bs.len, 24), 255), 0, 0, 0, 0,
-    ];
-    s = loop i {
-        while i < bs.len;
-        initial .a = h;
-        a' = a.push(bs[i] else #outOfBounds -> 0);
-    };
-    s1_b3_words_to_hex_bytes(s1_b3_hash_bytes(s.a))
-};
-"#;
-
-// Full pure-Zed self-compiled stage1 pipeline over arbitrary raw source `Bytes`:
-// lex -> parse -> resolve -> typecheck -> ZIR -> opt -> verify -> CLIF/ELF -> eval -> 256-bit hash
-// of `src || ":" || exit_val_le8`. Returns `(ok_flag, exit_val, hex64_bytes)`.
-pub const SELF_PIPELINE_RUN_FN: &str = r#"
-self_compile_and_hash_prog(src: Bytes) -> (int, int, Bytes) = {
-    fe = s1_frontend_compile(src);
-    if !fe.ok { (0, -1, Bytes()) }
-    else {
-        z0 = s1_elab_to_zir(fe.fn_count, fe.fn_meta, fe.ast_flat, fe.main_fn_id);
-        z1 = s1_opt_zir(z0);
-        obls = s1_verify_zir_cert(z1);
-        cg = s1_codegen_clif_and_elf(z1, 0, 0);
-        ev = s1_eval_zir(z1);
-        if obls <= 0 || !cg.ok || !ev[0] {
-            (0, -2, Bytes())
-        } else {
-            v = ev[1];
-            tail = Bytes(
-                58,
-                v mod 256, shr(v, 8) mod 256, shr(v, 16) mod 256,
-                shr(v, 24) mod 256, shr(v, 32) mod 256, shr(v, 40) mod 256,
-                shr(v, 48) mod 256, shr(v, 56) mod 256,
-            );
-            (1, v, self_esb1_framed_hex(src ++ tail))
-        }
-    }
-};
-"#;
 
 pub struct TempDirGuard(pub PathBuf);
 
@@ -86,35 +36,29 @@ pub fn read_rel(rel: &str) -> Res<String> {
     Ok(fs::read_to_string(repo_root().join(rel))?)
 }
 
-pub fn libzed_root() -> PathBuf {
-    std::env::var_os("ZED_LIBZED_DIR")
-        .filter(|d| !d.is_empty())
-        .map_or_else(|| repo_root().join("../libzed"), PathBuf::from)
-}
-
 pub fn temp_dir(label: &str) -> Res<TempDirGuard> {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!("zed_r8_esb_{label}_{}_{id}", std::process::id()));
     fs::create_dir_all(&dir)?;
-    Ok(TempDirGuard(dir))
+    Ok(TempDirGuard(fs::canonicalize(&dir)?))
 }
 
-pub fn rust_esb1_hex(data: &[u8]) -> String {
-    let mut h = Hasher::with_domain("esb1");
+pub fn blake3_esb_hex(domain: &str, data: &[u8]) -> String {
+    let mut h = Hasher::with_domain(domain);
     h.write_bytes(data);
     h.finish().to_hex()
 }
 
-pub fn rust_prog_result_hex(src: &[u8], exit_val: i64) -> String {
-    let mut payload = Vec::with_capacity(src.len() + 9);
-    payload.extend_from_slice(src);
+pub fn prog_result_hex(tag: &str, exit_val: i64) -> String {
+    let mut payload = Vec::with_capacity(tag.len() + 9);
+    payload.extend_from_slice(tag.as_bytes());
     payload.push(b':');
     payload.extend_from_slice(&exit_val.to_le_bytes());
-    rust_esb1_hex(&payload)
+    blake3_esb_hex("esb_hw_v2", &payload)
 }
 
-// Decodes ALL 256 bits of a 64-char BLAKE3 hex string into 4 signed 64-bit limbs (zero truncation).
+/// Decodes ALL 256 bits of a 64-char BLAKE3 hex string into 4 signed 64-bit limbs.
 pub fn hex_to_4xi64(hex64: &str) -> Res<[i64; 4]> {
     if hex64.len() != 64 {
         return Err(format!("expected 64-char hex digest, got {}", hex64.len()).into());
@@ -123,20 +67,19 @@ pub fn hex_to_4xi64(hex64: &str) -> Res<[i64; 4]> {
     for (i, slot) in raw.iter_mut().enumerate() {
         *slot = u8::from_str_radix(&hex64[i * 2..i * 2 + 2], 16)?;
     }
-    Ok([
+    let limb = |o: usize| {
         i64::from_le_bytes([
-            raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
-        ]),
-        i64::from_le_bytes([
-            raw[8], raw[9], raw[10], raw[11], raw[12], raw[13], raw[14], raw[15],
-        ]),
-        i64::from_le_bytes([
-            raw[16], raw[17], raw[18], raw[19], raw[20], raw[21], raw[22], raw[23],
-        ]),
-        i64::from_le_bytes([
-            raw[24], raw[25], raw[26], raw[27], raw[28], raw[29], raw[30], raw[31],
-        ]),
-    ])
+            raw[o],
+            raw[o + 1],
+            raw[o + 2],
+            raw[o + 3],
+            raw[o + 4],
+            raw[o + 5],
+            raw[o + 6],
+            raw[o + 7],
+        ])
+    };
+    Ok([limb(0), limb(8), limb(16), limb(24)])
 }
 
 pub fn zed_i64_lit(v: i64) -> String {
@@ -147,16 +90,9 @@ pub fn zed_i64_lit(v: i64) -> String {
     }
 }
 
-pub fn zed_packed_bytes7_expr(bytes: &[u8]) -> String {
-    let mut words = Vec::with_capacity(bytes.len().div_ceil(7));
-    for chunk in bytes.chunks(7) {
-        let mut w = 0u64;
-        for (j, &b) in chunk.iter().enumerate() {
-            w |= u64::from(b) << (8 * j);
-        }
-        words.push(w.to_string());
-    }
-    format!("s1_unpack_bytes7([{}, {}])", bytes.len(), words.join(", "))
+pub fn bytes_lit(bytes: &[u8]) -> String {
+    let parts: Vec<String> = bytes.iter().map(u8::to_string).collect();
+    format!("Bytes({})", parts.join(", "))
 }
 
 pub fn audit_elf_strict(tag: &str, elf_bytes: &[u8]) -> TestRes {
@@ -209,105 +145,95 @@ pub fn assert_4way(tag: &str, src: &str, want: &str) -> TestRes {
     Ok(())
 }
 
-pub fn compile_unit_and_fids(
-    tag: &str,
-    src: &str,
-    names: &[&str],
-) -> Res<(CompiledUnit, AtomTable, Vec<FuncId>)> {
-    compile_unit_and_fids_with_mode(tag, src, names, SyntaxMode::Legacy)
-}
-
-pub fn compile_unit_and_fids_with_mode(
-    tag: &str,
-    src: &str,
-    names: &[&str],
-    mode: SyntaxMode,
-) -> Res<(CompiledUnit, AtomTable, Vec<FuncId>)> {
-    let mut unit = compile_source_with_mode(tag, src, CompileConfig::default(), mode)?;
-    assert!(
-        !unit.has_errors(),
-        "compile `{tag}` failed:\n{}",
-        unit.render_diagnostics(DiagFormat::Plain)
-    );
-    let rmod = &unit
-        .residual()
-        .ok_or("missing residual ZIR")?
-        .residual_module;
-    let mut ids = Vec::with_capacity(names.len());
-    for &nm in names {
-        let sym = unit
-            .interner
-            .get(nm)
-            .ok_or_else(|| format!("missing `{nm}`"))?;
-        let fid = rmod
-            .funcs
-            .iter_enumerated()
-            .find_map(|(id, f)| (f.name == sym).then_some(id))
-            .ok_or_else(|| format!("missing func `{nm}`"))?;
-        ids.push(fid);
-    }
-    let atoms = AtomTable::from_interner(&mut unit.interner);
-    Ok((unit, atoms, ids))
-}
-
-pub fn jit_from_unit(unit: &CompiledUnit, atoms: AtomTable) -> Res<JitModule> {
-    let res = unit.residual().ok_or("missing residual ZIR")?;
-    Ok(JitModule::compile(
-        &res.residual_module,
-        &res.residual_rc_plan,
-        JitConfig {
-            opt_level: OptLevel::Speed,
-            enable_proof_opts: true,
-            atoms,
-        },
-    )?)
-}
-
-pub fn self_compiled_esb1_hex(
-    jit: &JitModule,
-    fn_hash: FuncId,
-    ctx: &mut RtContext,
-    payload: &[u8],
-) -> Res<String> {
-    let before = ctx.heap.live_objects();
-    let arg = ctx.heap.alloc_bytes_owned(payload)?;
-    let out_word = jit.call_func_owned(fn_hash, ctx, &[&arg])?;
-    let hex_str =
-        std::str::from_utf8(ctx.heap.inspect_bytes(out_word.as_ref(&ctx.heap)?)?)?.to_owned();
-    ctx.heap
-        .release(out_word)
-        .map_err(|e| format!("release out: {e}"))?;
-    ctx.heap
-        .release(arg)
-        .map_err(|e| format!("release arg: {e}"))?;
-    assert_eq!(ctx.heap.live_objects(), before);
-    Ok(hex_str)
-}
-
-pub fn self_compile_and_run_prog(
-    jit: &JitModule,
-    fn_run: FuncId,
-    ctx: &mut RtContext,
-    src: &[u8],
-) -> Res<(bool, i64, String)> {
-    let before = ctx.heap.live_objects();
-    let arg = ctx.heap.alloc_bytes_owned(src)?;
-    let out_word = jit.call_func_owned(fn_run, ctx, &[&arg])?;
-    let parsed = {
-        let items = ctx.heap.inspect_tuple_items(out_word.as_ref(&ctx.heap)?)?;
-        let ok = items[0].as_int() == Some(1);
-        let val = items[1].as_int().ok_or("expected int exit_val")?;
-        let hex = std::str::from_utf8(ctx.heap.inspect_bytes(items[2])?)?.to_owned();
-        (ok, val, hex)
-    };
-    ctx.heap
-        .release(out_word)
-        .map_err(|e| format!("release tuple: {e}"))?;
-    ctx.heap
-        .release(arg)
-        .map_err(|e| format!("release src: {e}"))?;
-    assert_eq!(ctx.heap.live_objects(), before);
-    Ok(parsed)
+/// Builds 64 distinct multi-function real Zed compilation units exercising loops, structs,
+/// recursion, arrays, `for` comprehensions, SSE2 `f64`, closures, and `is` intervals.
+pub fn build_64_real_codegen_units() -> Vec<(String, String, bool)> {
+    (0..64i64)
+        .map(|i| {
+            let k = i / 8;
+            let (src, needs_rt) = match i % 8 {
+                0 => (
+                    format!(
+                        "SCALE_{i} = {};\n\
+                         mix_{i}(a: int, b: int) -> int = (a + b) * SCALE_{i} + bitXor(a, b);\n\
+                         sum_loop_{i}(n: int) -> int = loop j {{ initial .acc = 0; while j <= n; acc' = acc + mix_{i}(j, {}); }}.acc;\n\
+                         main() -> int = sum_loop_{i}({});\n",
+                        3 + k,
+                        5 + k,
+                        12 + (k * 3)
+                    ),
+                    false,
+                ),
+                1 => (
+                    format!(
+                        "fib_{i}(n: int) -> int = if n <= 1 then n else fib_{i}(n - 1) + fib_{i}(n - 2);\n\
+                         tail_{i}(n: int, acc: int) -> int = if n <= 0 then acc else tail_{i}(n - 1, acc + n * 2);\n\
+                         main() -> int = fib_{i}({}) + tail_{i}({}, 0);\n",
+                        8 + (k % 5),
+                        20 + i
+                    ),
+                    false,
+                ),
+                2 => (
+                    format!(
+                        "struct Pair_{i} {{ x: int, y: int }}\n\
+                         step_{i}(p: Pair_{i}, d: int) -> Pair_{i} = p with {{ x = p.x + d, y = p.y * 2 + 1 }};\n\
+                         run_{i}(n: int) -> int = loop t {{ initial p: Pair_{i} = Pair_{i}(x: {}, y: 1); while t < n; p' = step_{i}(p, t + 1); p.x + p.y }};\n\
+                         main() -> int = run_{i}({});\n",
+                        i + 2,
+                        4 + (k % 4)
+                    ),
+                    false,
+                ),
+                3 => (
+                    format!(
+                        "type Res_{i} = #ok(int) | #err(int);\n\
+                         safe_{i}(a: int, b: int) -> Res_{i} = if b <= 0 then #err(-7) else #ok(a div b + a mod b);\n\
+                         score_{i}(r: Res_{i}) -> int = match r {{ #ok(v) -> v * 3 + 1, #err(e) -> e }};\n\
+                         main() -> int = score_{i}(safe_{i}({}, {})) + score_{i}(safe_{i}(11, 0));\n",
+                        40 + i * 3,
+                        3 + (k % 5)
+                    ),
+                    false,
+                ),
+                4 => (
+                    format!(
+                        "sum_arr_{i}(xs: [int]) -> int = loop j {{ initial .acc = 0; while j < xs.len; acc' = acc + (xs[j] else #outOfBounds -> 0); }}.acc;\n\
+                         main() -> int {{ a = for x in 1..={} where x mod 2 == 1 {{ x * x + {} }}; sum_arr_{i}(a) }}\n",
+                        9 + (k % 5),
+                        i + 1
+                    ),
+                    true,
+                ),
+                5 => (
+                    format!(
+                        "poly_{i}(x: f64, c: f64) -> f64 {{ a = x * x + c; b = a / 2.0 - 0.5; if b > 0.0 then b * 4.0 else 0.0 }}\n\
+                         main() -> int {{ r = poly_{i}(f64({}), 1.25); int(r * 10.0) else #notFinite -> -1 }}\n",
+                        3 + (k % 6)
+                    ),
+                    false,
+                ),
+                6 => (
+                    format!(
+                        "apply2_{i}(f: (int) -> int, x: int) -> int = f(f(x));\n\
+                         main() -> int {{ bias = {}; bump = (v: int) -> v * 2 + bias; apply2_{i}(bump, {}) }}\n",
+                        3 + k,
+                        2 + (i % 7)
+                    ),
+                    true,
+                ),
+                _ => (
+                    format!(
+                        "bucket_{i}(x: int) -> int = if x is int[0..=4, 10..<15] then x * 10 + 1 else if x is not int[-5..=20] then 99 else x + 2;\n\
+                         main() -> int = bucket_{i}({}) + bucket_{i}(12) + bucket_{i}(25);\n",
+                        k % 8
+                    ),
+                    false,
+                ),
+            };
+            (format!("bench_u{i:02}.zed"), src, needs_rt)
+        })
+        .collect()
 }
 
 // --- Pure-Rust Strict RFC-8259 JSON Parser ---

@@ -1,0 +1,230 @@
+//! End-to-end `interval-sets-selfhost` cross-ring wiring (`PortCaps = []`).
+//!
+//! Wires `driver.r9_04b_pipeline` -> `stage.interval_set_pe` -> `codegen.match_gen.interval_set` ->
+//! `rt.interval_set` -> `codegen.pure_zed_dispatch`, including zero-allocation `O(1)` and `O(log K)` probes.
+
+import codegen.match_gen.interval_set.{
+  emit_test_interval_set_ssa,
+  eval_interval_lowering_plan,
+  eval_interval_set_plan,
+};
+
+import codegen.pure_zed_dispatch.{prepare_pure_zed_dispatch, pure_zed_default_x64_mask};
+
+import codegen.s2_core.clif.{clif_func_new, clif_module_new};
+
+import driver.r9_04b_pipeline.{r9_04b_build_interval_pe_zir};
+
+import rt.heap.{heap_new};
+
+import rt.heap_coll.{RtInterval};
+
+import rt.interval_set.{
+  coalesce_rt_intervals,
+  heap_alloc_interval_set,
+  heap_interval_set_contains,
+  heap_interval_set_contains_ct,
+  merge_diff_slices,
+  merge_intersect_slices,
+  merge_union_slices,
+};
+
+import stage.interval_set_pe.{fold_static_interval_sets};
+
+import zir.interval_set.{
+  IntervalLoweringPlan,
+  TestIntervalSetSpec,
+  test_interval_set_classify_strategy,
+  test_interval_set_new,
+};
+
+import zir.interval_set_ops.{ZirInterval};
+
+import zir.intrinsics_tiers.{cpu_tier_from_host_mask};
+
+import zir.rc_insert.{plan_module_rc};
+
+/// Executes full `driver` -> `stage.interval_set_pe` -> `codegen.match_gen.interval_set` -> `rt.interval_set`
+/// -> `codegen.pure_zed_dispatch` interval-set verification.
+///
+/// ## Params
+/// - [probe_xs]: Probe integers checked against both codegen lowering plan and RT heap `IntervalSet`.
+/// - [ct]: When `true`, forces constant-time branchless lowering and RT scan.
+///
+/// ## Returns
+/// 4-tuple `(pe_rewrites, rodata_bytes, mismatch_count, hit_count)`.
+e2e_wire_interval_sets(probe_xs: [int], ct: bool) -> (int, int, int, int) {
+  zir = r9_04b_build_interval_pe_zir();
+  (pe_rewrites, folded_zir) = match fold_static_interval_sets(zir) {
+    #err(_) -> (-1, zir),
+    #ok((fz, cnt)) -> (cnt, fz),
+  };
+  ivs = [
+    ZirInterval(lo: 0, hi: 31),
+    ZirInterval(lo: 60, hi: 61),
+    ZirInterval(lo: 92, hi: 92),
+    ZirInterval(lo: 110, hi: 111),
+    ZirInterval(lo: 127, hi: 159),
+  ];
+  spec = TestIntervalSetSpec(intervals: ivs, negated: false, constant_time: ct);
+  m0 = clif_module_new("is_e2e");
+  f0 = clif_func_new("probe", ["i64"], ["i8"]);
+  (m1, _, _) = emit_test_interval_set_ssa(folded_zir, -1, m0, f0, spec, "v0", #unboxedBool);
+  ro_bytes = loop i {
+    initial .tot = 0;
+    while i < m1.rodata.len;
+    tot' = tot + match m1.rodata[i] { #outOfBounds -> 0, rd -> rd.bytes.len };
+  }.tot;
+  disp_ro = match plan_module_rc(folded_zir) {
+    #err(_) -> -1,
+    #ok(rc) -> {
+      tier = cpu_tier_from_host_mask(#x86_64, pure_zed_default_x64_mask());
+      match prepare_pure_zed_dispatch(folded_zir, rc, #x64Full, tier, spec) {
+        #err(_) -> -1,
+        #ok((rep, _)) -> rep.interval_rodata_bytes,
+      }
+    },
+  };
+  rt_ivs = coalesce_rt_intervals(
+    [
+      RtInterval(lo: 0, hi: 31),
+      RtInterval(lo: 60, hi: 61),
+      RtInterval(lo: 92, hi: 92),
+      RtInterval(lo: 110, hi: 111),
+      RtInterval(lo: 127, hi: 159),
+    ],
+  );
+  match heap_alloc_interval_set(heap_new(), rt_ivs) {
+    #rtErr(_) -> (-1, -1, -1, -1),
+    (h1, w) -> {
+      sw = loop i {
+        initial .mm = 0;
+        initial .hits = 0;
+        while i < probe_xs.len;
+        x = probe_xs[i] else #outOfBounds -> 0;
+        cg_hit = eval_interval_set_plan(spec, x);
+        rt_hit = if ct { match heap_interval_set_contains_ct(h1, w, x) { #rtErr(_) -> false, b -> b } } else {
+          match heap_interval_set_contains(h1, w, x) { #rtErr(_) -> false, b -> b }
+        };
+        if cg_hit != rt_hit {
+          mm' = mm + 1;
+        };
+        if cg_hit {
+          hits' = hits + 1;
+        };
+      };
+      (pe_rewrites, if disp_ro == ro_bytes then ro_bytes else -2, sw.mm, sw.hits)
+    },
+  }
+}
+
+/// Linear `O(n)` interval-set coalescing scaling benchmark kernel (`rt.interval_set`).
+///
+/// ## Params
+/// - [n]: Number of disjoint intervals (`>= 1`).
+///
+/// ## Returns
+/// Count of coalesced intervals.
+bench_e2e_interval_set_linear(n: int) -> int {
+  raw = loop i {
+    initial .xs: [RtInterval] = [];
+    while i < n;
+    lo = i * 4;
+    xs' = xs.push(RtInterval(lo:, hi: lo + 1));
+  }.xs;
+  coalesce_rt_intervals(raw).len
+}
+
+/// Pre-classifies a `.rodata` bitset `IntervalLoweringPlan` for `O(1)` zero-alloc lookup benchmarking.
+///
+/// ## Params
+/// - [span_hi]: Upper bound of `[0..=span_hi]` bitset domain (`64 <= span_hi <= 4095`).
+///
+/// ## Returns
+/// Classified `IntervalLoweringPlan`.
+bench_e2e_prepare_o1_interval_plan(span_hi: int) -> IntervalLoweringPlan {
+  ivs = loop i {
+    initial .out: [ZirInterval] = [];
+    while i * 4 + 1 <= span_hi;
+    out' = out.push(ZirInterval(lo: i * 4, hi: i * 4 + 1));
+  }.out;
+  test_interval_set_classify_strategy(test_interval_set_new(ivs, false))
+}
+
+/// Pre-classifies a sparse `O(log K)` binary-search `IntervalLoweringPlan` over [k] wide-gapped intervals.
+///
+/// ## Params
+/// - [k]: Number of disjoint intervals (`>= 8`).
+///
+/// ## Returns
+/// Classified `#binarySearch` `IntervalLoweringPlan`.
+bench_e2e_prepare_bsearch_plan(k: int) -> IntervalLoweringPlan {
+  ivs = loop i {
+    initial .out: [ZirInterval] = [];
+    while i < k;
+    base = i * 10000;
+    out' = out.push(ZirInterval(lo: base, hi: base + 3));
+  }.out;
+  test_interval_set_classify_strategy(test_interval_set_new(ivs, false))
+}
+
+/// Zero-allocation `O(1)` / `O(log K)` interval-set membership probe over pre-classified [plan].
+///
+/// ## Params
+/// - [plan]: Pre-classified `IntervalLoweringPlan`.
+/// - [x]: Signed integer query.
+///
+/// ## Returns
+/// `1` if [x] belongs to [plan], else `0` (`0` heap allocations).
+bench_e2e_eval_interval_plan_zero_alloc(
+  plan: IntervalLoweringPlan,
+  x: int,
+) -> int = if eval_interval_lowering_plan(plan, x) { 1 } else { 0 };
+
+/// Builds a canonical sorted `[RtInterval]` slice of [n] disjoint intervals starting at [offset].
+///
+/// ## Params
+/// - [n]: Interval count (`>= 1`).
+/// - [offset]: Starting lower-bound shift (`0` or `1`).
+///
+/// ## Returns
+/// Canonical sorted `[RtInterval]` array.
+bench_e2e_prepare_rt_intervals(n: int, offset: int) -> [RtInterval] = loop i {
+  initial .xs: [RtInterval] = [];
+  while i < n;
+  lo = i * 6 + offset;
+  xs' = xs.push(RtInterval(lo:, hi: lo + 2));
+}.xs;
+
+/// Linear `O(K)` interval-set merge algebra (`.union` + `.intersect` + `.diff`) over pre-built slices.
+///
+/// ## Params
+/// - [a]: First canonical sorted interval slice.
+/// - [b]: Second canonical sorted interval slice.
+///
+/// ## Returns
+/// Combined output interval count across union, intersection, and difference.
+bench_e2e_interval_merge_algebra(a: [RtInterval], b: [RtInterval]) -> int {
+  u = merge_union_slices(a, b);
+  inter = merge_intersect_slices(a, b);
+  d = merge_diff_slices(a, b);
+  u.len + inter.len + d.len
+}
+
+/// Zero-allocation repeated `O(1)` / `O(log K)` membership probe loop over pre-classified [plan].
+///
+/// ## Params
+/// - [plan]: Pre-classified `IntervalLoweringPlan`.
+/// - [stride]: Stride between consecutive probe keys.
+/// - [iters]: Fixed probe iteration count (`>= 1`).
+///
+/// ## Returns
+/// Count of membership hits across [iters] probes (`0` heap allocations).
+bench_e2e_eval_interval_plan_batch(plan: IntervalLoweringPlan, stride: int, iters: int) -> int = loop i {
+  initial hits = 0;
+  while i < iters;
+  if eval_interval_lowering_plan(plan, i * stride) {
+    hits' = hits + 1;
+  };
+  hits
+};

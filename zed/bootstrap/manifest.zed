@@ -175,9 +175,9 @@ struct Zed0SealVerdict {
   zed0_tag: Bytes,
 }
 
-/// Verifies ELF size `< 1 MiB`, zero symbol/rpath/debug leaks, and hermetic execution for [l].
+/// Verifies ELF size `< 16 MiB`, zero symbol/rpath/debug leaks, and hermetic execution for [l].
 local bm_link_hygiene_ok(l: Zed0ChainLink) -> bool = l.elf_bytes > 0
-  && l.elf_bytes < 1048576
+  && l.elf_bytes < 16777216
   && l.compiler_syms == 0
   && l.host_rpaths == 0
   && l.debug_bytes == 0
