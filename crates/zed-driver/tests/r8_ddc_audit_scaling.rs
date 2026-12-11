@@ -15,7 +15,7 @@ use zed_benchkit::{
     WorkExpectation, check_scaling,
 };
 use zed_codegen::{AtomTable, JitConfig, JitModule, OptLevel};
-use zed_driver::{CompileConfig, DiagFormat, compile_source};
+use zed_driver::{CompileConfig, DiagFormat, SyntaxMode, compile_source_with_mode};
 use zed_rt::{OwnedWord, RtContext};
 use zed_zir::FuncId;
 
@@ -37,7 +37,8 @@ fn compile_zed_jit_named(
     src: &str,
     names: &[&str],
 ) -> Result<(JitModule, Vec<FuncId>), Box<dyn Error>> {
-    let mut unit = compile_source(tag, src, CompileConfig::default())?;
+    let mut unit =
+        compile_source_with_mode(tag, src, CompileConfig::default(), SyntaxMode::DotAssign)?;
     assert!(
         !unit.has_errors(),
         "bench compile error for {tag}:\n{}",
@@ -130,24 +131,24 @@ struct DdcLinearInput {
 }
 
 setup_ddc_linear(n: int) -> DdcLinearInput = {
-    local code_sim = loop k {
+    code_sim = loop k {
         while k < n;
-        initial b = Bytes(243, 15, 30, 250, 85, 72, 137, 229);
+        initial .b = Bytes(243, 15, 30, 250, 85, 72, 137, 229);
         b' = b ++ Bytes(72, 131, 192, 1, 72, 133, 192, 116, 2, 49, 192);
     };
-    local fin_code = code_sim.b ++ Bytes(93, 195);
-    local met_sim = loop i {
+    fin_code = code_sim.b ++ Bytes(93, 195);
+    met_sim = loop i {
         while i < n;
-        initial m: [int] = [];
+        initial .m: [int] = [];
         m' = m.push(1000 + i * 17);
     };
-    DdcLinearInput(n: n, code_bytes: fin_code, metrics: met_sim.m)
+    DdcLinearInput(n:, code_bytes: fin_code, metrics: met_sim.m)
 };
 
 run_ddc_linear(inp: DdcLinearInput) -> int = {
-    local ca = ddc_audit_x86_64_routine(inp.code_bytes, 0, inp.code_bytes.len);
-    local cb = ddc_audit_x86_64_routine(inp.code_bytes, 0, inp.code_bytes.len);
-    local framed = ddc_frame_tcb_bundle(
+    ca = ddc_audit_x86_64_routine(inp.code_bytes, 0, inp.code_bytes.len);
+    cb = ddc_audit_x86_64_routine(inp.code_bytes, 0, inp.code_bytes.len);
+    framed = ddc_frame_tcb_bundle(
         ca.ok && cb.ok && ca.insn_count == cb.insn_count,
         936000,
         ca.insn_count,
@@ -183,8 +184,8 @@ setup_ddc_o1(n: int) -> DdcO1Pack = DdcO1Pack(
 );
 
 run_ddc_o1(p: DdcO1Pack, idx: int) -> int = {
-    local cmp = ddc_o1_compare_stage2_digests(p.pa, p.pb, idx);
-    local hc = ddc_verify_hermetic_env(p.env);
+    cmp = ddc_o1_compare_stage2_digests(p.pa, p.pb, idx);
+    hc = ddc_verify_hermetic_env(p.env);
     if cmp == 0 && hc == 0 { 0 } else { 1 }
 };
 

@@ -15,13 +15,14 @@ use zed_codegen::ffi_call::extract_elf_rpaths;
 use zed_codegen::{COMPILER_SYMBOL_DENYLIST, check_standalone_elf};
 use zed_driver::{
     BuildConfig, CompileConfig, DiagFormat, MAX_STANDALONE_AOT_BYTES, OracleConfig, PackageConfig,
-    RunConfig, build_aot, build_workspace_aot, compile_source, compile_workspace_file,
-    inspect_elf64, run_workspace_jit, verify_differential,
+    RunConfig, SyntaxMode, build_aot, build_workspace_aot, compile_source_with_mode,
+    compile_workspace_file, format_source_with_mode, inspect_elf64, run_workspace_jit,
+    verify_differential_with_mode,
 };
 use zed_hash::Hasher;
 use zed_intern::Interner;
 use zed_span::FileId;
-use zed_syntax::{format_module, parse_module};
+use zed_syntax::parse_module_with_mode;
 
 type TestRes = Result<(), Box<dyn Error>>;
 
@@ -120,15 +121,23 @@ fn audit_elf_strict(tag: &str, elf_bytes: &[u8]) -> TestRes {
     Ok(())
 }
 
+fn dot_pkg() -> PackageConfig {
+    PackageConfig {
+        syntax_mode: SyntaxMode::DotAssign,
+        ..PackageConfig::default()
+    }
+}
+
 fn assert_4way(tag: &str, src: &str, want: &str) -> TestRes {
-    let rep = verify_differential(tag, src, &OracleConfig::default())?;
+    let rep =
+        verify_differential_with_mode(tag, src, &OracleConfig::default(), SyntaxMode::DotAssign)?;
     assert_eq!(rep.kernel_canonical, rep.jit_pre_pe_canonical);
     assert_eq!(rep.jit_pre_pe_canonical, rep.jit_post_pe_canonical);
     assert_eq!(rep.jit_post_pe_canonical, rep.aot_canonical);
     assert_eq!(rep.aot_canonical, want, "[{tag}] unexpected result");
     assert!(rep.max_check_executions <= 1);
     assert!(rep.aot_size_bytes < MAX_STANDALONE_AOT_BYTES);
-    let unit = compile_source(tag, src, CompileConfig::default())?;
+    let unit = compile_source_with_mode(tag, src, CompileConfig::default(), SyntaxMode::DotAssign)?;
     let dir = temp_dir(tag)?;
     let built = build_aot(&unit, &BuildConfig::new(dir.0.join("aot_audit_bin")))?;
     let elf_bytes = fs::read(&built.binary.path)?;
@@ -326,20 +335,19 @@ fn verify_one_module(rel: &str) -> Result<String, Box<dyn Error>> {
     let src = read_rel(rel)?;
     assert!(src.lines().count() <= 500, "{rel} exceeds 500 LOC");
     let mut i1 = Interner::new();
-    let p1 = parse_module(FileId(0), &src, &mut i1);
+    let p1 = parse_module_with_mode(FileId(0), &src, &mut i1, SyntaxMode::DotAssign);
     assert!(
         p1.errors.is_empty() && !p1.top_decls.is_empty(),
         "{rel}: {:?}",
         p1.errors
     );
-    let fmt1 = format_module(&p1.arena, &i1, &p1.top_decls);
-    let mut i2 = Interner::new();
-    let p2 = parse_module(FileId(1), &fmt1, &mut i2);
-    assert!(p2.errors.is_empty(), "{rel} re-parse: {:?}", p2.errors);
-    assert_eq!(fmt1, format_module(&p2.arena, &i2, &p2.top_decls));
+    let fmt1 = format_source_with_mode(rel, &src, SyntaxMode::DotAssign)?;
+    assert!(!fmt1.changed, "CanonFmt(DotAssign) drift on {rel}");
+    let fmt2 = format_source_with_mode(rel, &fmt1.formatted, SyntaxMode::DotAssign)?;
+    assert_eq!(fmt1.formatted, fmt2.formatted);
     let mut ci = Interner::new();
     let (pc, rc, tc) =
-        check_module_source_with_config(FileId(0), &src, &mut ci, CheckConfig::UNIFORM_BLOCKS);
+        check_module_source_with_config(FileId(0), &src, &mut ci, CheckConfig::DOT_ASSIGN);
     assert!(
         pc.errors.is_empty()
             && rc.errors.is_empty()
@@ -350,7 +358,8 @@ fn verify_one_module(rel: &str) -> Result<String, Box<dyn Error>> {
         rc.errors,
         tc.diags.as_slice()
     );
-    let compiled = compile_source(rel, &src, CompileConfig::default())?;
+    let compiled =
+        compile_source_with_mode(rel, &src, CompileConfig::default(), SyntaxMode::DotAssign)?;
     assert!(
         !compiled.has_errors(),
         "{rel} compile failed:\n{}",
@@ -371,7 +380,7 @@ fn r8_fixpoint_module_parse_format_check_and_compose() -> TestRes {
         FileId(0),
         &assembled,
         &mut comb_i,
-        CheckConfig::UNIFORM_BLOCKS,
+        CheckConfig::DOT_ASSIGN,
     );
     assert!(
         cp.errors.is_empty()
@@ -437,16 +446,16 @@ const PROG_FACT_MUT: &str =
 
 const FIXPOINT_STAGE_HELPER: &str = r#"
 local compile_one(src: Bytes) -> (bool, int, int, int, [int], int) = {
-    local fe = s1_frontend_compile(src);
+    fe = s1_frontend_compile(src);
     if !fe.ok { (false, 0, 0, 0, [], 0) }
     else {
-        local z0 = s1_elab_to_zir(fe.fn_count, fe.fn_meta, fe.ast_flat, fe.main_fn_id);
+        z0 = s1_elab_to_zir(fe.fn_count, fe.fn_meta, fe.ast_flat, fe.main_fn_id);
         if s1_validate_zir(z0) != 0 { (false, 0, 0, 0, [], 0) }
         else {
-            local z1 = s1_opt_zir(z0);
-            local obls = s1_verify_zir_cert(z1);
-            local cg = s1_codegen_clif_and_elf(z1, 0, 0);
-            local ev = s1_eval_zir(z1);
+            z1 = s1_opt_zir(z0);
+            obls = s1_verify_zir_cert(z1);
+            cg = s1_codegen_clif_and_elf(z1, 0, 0);
+            ev = s1_eval_zir(z1);
             if obls > 0 && cg.ok && ev[0] { (true, ev[1], z1.nodes.len, obls, cg.artifact_bytes, cg.elf_planned_bytes) }
             else { (false, 0, z1.nodes.len, obls, cg.artifact_bytes, cg.elf_planned_bytes) }
         }
@@ -454,10 +463,10 @@ local compile_one(src: Bytes) -> (bool, int, int, int, [int], int) = {
 };
 
 local check_trap_prog(src: Bytes) -> bool = {
-    local fe = s1_frontend_compile(src);
+    fe = s1_frontend_compile(src);
     if !fe.ok { false }
     else {
-        local z0 = s1_elab_to_zir(fe.fn_count, fe.fn_meta, fe.ast_flat, fe.main_fn_id);
+        z0 = s1_elab_to_zir(fe.fn_count, fe.fn_meta, fe.ast_flat, fe.main_fn_id);
         s1_validate_zir(z0) == 0 && !s1_eval_zir(z0)[0] && !s1_eval_zir(s1_opt_zir(z0))[0]
     }
 };
@@ -465,21 +474,21 @@ local check_trap_prog(src: Bytes) -> bool = {
 local run_bootstrap_stage(
     stage_id: int, p_fact: Bytes, p_fib: Bytes, p_lazy: Bytes, p_euc: Bytes, p_pure0: Bytes, p_mul0: Bytes,
 ) -> FixpointStageArtifact = {
-    local r_fa = compile_one(p_fact);
-    local r_fi = compile_one(p_fib);
-    local r_la = compile_one(p_lazy);
-    local r_eu = compile_one(p_euc);
-    local r_pu = compile_one(p_pure0);
-    local trapped = check_trap_prog(p_mul0);
-    local ok_all = r_fa[0] && r_fi[0] && r_la[0] && r_eu[0] && r_pu[0] && trapped;
-    local tot_nodes = r_fa[2] + r_fi[2] + r_la[2] + r_eu[2] + r_pu[2];
-    local tot_obls = r_fa[3] + r_fi[3] + r_la[3] + r_eu[3] + r_pu[3];
-    local art = r_fa[4] ++ r_fi[4] ++ r_la[4] ++ r_eu[4] ++ r_pu[4];
-    local evs = [r_fa[1], r_fi[1], r_la[1], r_eu[1], r_pu[1], if trapped { 1 } else { 0 }];
-    local framed = fp_frame_stage_bundle(ok_all, art, evs, tot_nodes, tot_obls);
-    local dig = s1_b3_words_to_hex_bytes(s1_b3_hash_bytes(framed));
+    r_fa = compile_one(p_fact);
+    r_fi = compile_one(p_fib);
+    r_la = compile_one(p_lazy);
+    r_eu = compile_one(p_euc);
+    r_pu = compile_one(p_pure0);
+    trapped = check_trap_prog(p_mul0);
+    ok_all = r_fa[0] && r_fi[0] && r_la[0] && r_eu[0] && r_pu[0] && trapped;
+    tot_nodes = r_fa[2] + r_fi[2] + r_la[2] + r_eu[2] + r_pu[2];
+    tot_obls = r_fa[3] + r_fi[3] + r_la[3] + r_eu[3] + r_pu[3];
+    art = r_fa[4] ++ r_fi[4] ++ r_la[4] ++ r_eu[4] ++ r_pu[4];
+    evs = [r_fa[1], r_fi[1], r_la[1], r_eu[1], r_pu[1], if trapped { 1 } else { 0 }];
+    framed = fp_frame_stage_bundle(ok_all, art, evs, tot_nodes, tot_obls);
+    dig = s1_b3_words_to_hex_bytes(s1_b3_hash_bytes(framed));
     FixpointStageArtifact(
-        stage_id: stage_id, ok: ok_all, zir_nodes: tot_nodes, verified_obls: tot_obls,
+        stage_id:, ok: ok_all, zir_nodes: tot_nodes, verified_obls: tot_obls,
         elf_planned_bytes: r_fa[5] + r_fi[5], artifact_len: framed.len, artifact_digest_hex: dig,
         eval_fact: r_fa[1], eval_fib: r_fi[1], eval_lazy: r_la[1], eval_euc: r_eu[1],
         eval_pure0: r_pu[1], mul0_trapped: trapped,
@@ -489,34 +498,34 @@ local run_bootstrap_stage(
 
 const CONTRACT_4WAY_BODY: &str = r#"
 main() -> [int] = {
-    local p_fa = __P_FACT__;
-    local p_fi = __P_FIB__;
-    local p_la = __P_LAZY__;
-    local p_eu = __P_EUC__;
-    local p_pu = __P_PURE0__;
-    local p_m0 = __P_MUL0__;
-    local s2 = run_bootstrap_stage(2, p_fa, p_fi, p_la, p_eu, p_pu, p_m0);
-    local s3 = run_bootstrap_stage(3, p_fa, p_fi, p_la, p_eu, p_pu, p_m0);
-    local env = FixpointHermeticEnv(
+    p_fa = __P_FACT__;
+    p_fi = __P_FIB__;
+    p_la = __P_LAZY__;
+    p_eu = __P_EUC__;
+    p_pu = __P_PURE0__;
+    p_m0 = __P_MUL0__;
+    s2 = run_bootstrap_stage(2, p_fa, p_fi, p_la, p_eu, p_pu, p_m0);
+    s3 = run_bootstrap_stage(3, p_fa, p_fi, p_la, p_eu, p_pu, p_m0);
+    env = FixpointHermeticEnv(
         path_is_nonexistent: true, env_cleared: true, source_date_epoch: 0,
         elf_bytes: 850000, compiler_sym_leaks: 0, host_rpath_count: 0, debug_bytes: 0,
     );
-    local rep = fp_verify_fixpoint(s2, s3, env, true);
-    local c1 = if rep.ok && rep.error_code == 0 && s2.artifact_digest_hex == s3.artifact_digest_hex { 1 } else { 0 };
-    local s2_mut = run_bootstrap_stage(2, __P_FACT_MUT__, p_fi, p_la, p_eu, p_pu, p_m0);
-    local r_mut = fp_verify_fixpoint(s2_mut, s3, env, true);
-    local c2 = if !r_mut.ok && r_mut.error_code == 4 && s2_mut.artifact_digest_hex != s3.artifact_digest_hex { 1 } else { 0 };
-    local fe_z = s1_frontend_compile(p_fa);
-    local z_ok = s1_elab_to_zir(fe_z.fn_count, fe_z.fn_meta, fe_z.ast_flat, fe_z.main_fn_id);
-    local n0 = z_ok.nodes[0] else #outOfBounds -> S1ZirNode(func_id: 0, op: 0, ty: 0, imm: 0, in0: -1, in1: -1, in2: -1);
-    local z_bad = z_ok with { nodes = z_ok.nodes.set(0, n0 with { op = 99 }) else #outOfBounds -> z_ok.nodes };
-    local c3 = if s1_validate_zir(z_bad) != 0 && s1_verify_zir_cert(z_bad) == 0
+    rep = fp_verify_fixpoint(s2, s3, env, true);
+    c1 = if rep.ok && rep.error_code == 0 && s2.artifact_digest_hex == s3.artifact_digest_hex { 1 } else { 0 };
+    s2_mut = run_bootstrap_stage(2, __P_FACT_MUT__, p_fi, p_la, p_eu, p_pu, p_m0);
+    r_mut = fp_verify_fixpoint(s2_mut, s3, env, true);
+    c2 = if !r_mut.ok && r_mut.error_code == 4 && s2_mut.artifact_digest_hex != s3.artifact_digest_hex { 1 } else { 0 };
+    fe_z = s1_frontend_compile(p_fa);
+    z_ok = s1_elab_to_zir(fe_z.fn_count, fe_z.fn_meta, fe_z.ast_flat, fe_z.main_fn_id);
+    n0 = z_ok.nodes[0] else #outOfBounds -> S1ZirNode(func_id: 0, op: 0, ty: 0, imm: 0, in0: -1, in1: -1, in2: -1);
+    z_bad = z_ok with { nodes = z_ok.nodes.set(0, n0 with { op = 99 }) else #outOfBounds -> z_ok.nodes };
+    c3 = if s1_validate_zir(z_bad) != 0 && s1_verify_zir_cert(z_bad) == 0
         && fp_verify_fixpoint(s2 with { verified_obls = s1_verify_zir_cert(z_bad) }, s3, env, true).error_code == 3 { 1 } else { 0 };
-    local b_dig = s1_b3_words_to_hex_bytes(s1_b3_hash_bytes([1, 2, 3]));
-    local c4 = if fp_verify_fixpoint(s2 with { artifact_digest_hex = b_dig }, s3, env, true).error_code == 4 { 1 } else { 0 };
-    local c5 = if fp_verify_fixpoint(s2 with { eval_fact = 119 }, s3, env, true).error_code == 6
+    b_dig = s1_b3_words_to_hex_bytes(s1_b3_hash_bytes([1, 2, 3]));
+    c4 = if fp_verify_fixpoint(s2 with { artifact_digest_hex = b_dig }, s3, env, true).error_code == 4 { 1 } else { 0 };
+    c5 = if fp_verify_fixpoint(s2 with { eval_fact = 119 }, s3, env, true).error_code == 6
         && fp_verify_fixpoint(s2, s3, env, false).error_code == 7 { 1 } else { 0 };
-    local c6 = if fp_verify_hermetic_env(env) == 0
+    c6 = if fp_verify_hermetic_env(env) == 0
         && fp_verify_hermetic_env(env with { path_is_nonexistent = false }) == 1
         && fp_verify_hermetic_env(env with { env_cleared = false }) == 2
         && fp_verify_hermetic_env(env with { source_date_epoch = 1 }) == 3
@@ -524,13 +533,13 @@ main() -> [int] = {
         && fp_verify_hermetic_env(env with { compiler_sym_leaks = 1 }) == 5
         && fp_verify_hermetic_env(env with { host_rpath_count = 1 }) == 6
         && fp_verify_hermetic_env(env with { debug_bytes = 1 }) == 7 { 1 } else { 0 };
-    local t2 = fp_build_digest_index(16);
-    local t3 = fp_build_digest_index(16);
-    local t3_bad = t3 with { w2 = t3.w2.set(7, (t3.w2[7] else #outOfBounds -> 0) + 1) else #outOfBounds -> t3.w2 };
-    local c7 = if fp_o1_compare_stage_digests(t2, t3, 7) == 0
+    t2 = fp_build_digest_index(16);
+    t3 = fp_build_digest_index(16);
+    t3_bad = t3 with { w2 = t3.w2.set(7, (t3.w2[7] else #outOfBounds -> 0) + 1) else #outOfBounds -> t3.w2 };
+    c7 = if fp_o1_compare_stage_digests(t2, t3, 7) == 0
         && fp_o1_compare_stage_digests(t2, t3_bad, 7) == 1
         && fp_o1_compare_stage_digests(t2, t3, 16) == -1 { 1 } else { 0 };
-    local c8 = if fp_verify_cross_dir_pair(s2.artifact_digest_hex, s3.artifact_digest_hex, 850000, 850000)
+    c8 = if fp_verify_cross_dir_pair(s2.artifact_digest_hex, s3.artifact_digest_hex, 850000, 850000)
         && !fp_verify_cross_dir_pair(s2.artifact_digest_hex, b_dig, 850000, 850000)
         && fp_int_to_dec(-9223372036854775807 - 1) == "-9223372036854775808"
         && fp_json_escape_bytes(Bytes(34, 92, 8, 12, 10, 13, 9, 1)) == "\\\"\\\\\\b\\f\\n\\r\\t\\u0001" { 1 } else { 0 };
@@ -542,13 +551,24 @@ main() -> [int] = {
 fn r8_fixpoint_contract_and_tamper_negatives_4way() -> TestRes {
     let mut body = format!("{FIXPOINT_STAGE_HELPER}\n{CONTRACT_4WAY_BODY}");
     for (ph, tag, src, want) in FIXPOINT_ORACLE_PROGS {
-        let rep = verify_differential(tag, src, &OracleConfig::default())?;
+        let rep = verify_differential_with_mode(
+            tag,
+            src,
+            &OracleConfig::default(),
+            SyntaxMode::DotAssign,
+        )?;
         assert_eq!(rep.kernel_canonical, want);
         assert_eq!(rep.aot_canonical, want);
         body = body.replace(ph, &zed_packed_bytes7_expr(src.as_bytes()));
     }
     assert!(
-        verify_differential("r8_fp_mul0_trap", PROG_MUL0, &OracleConfig::default()).is_err(),
+        verify_differential_with_mode(
+            "r8_fp_mul0_trap",
+            PROG_MUL0,
+            &OracleConfig::default(),
+            SyntaxMode::DotAssign,
+        )
+        .is_err(),
         "(1 div 0) * 0 must trap in kernel"
     );
     body = body
@@ -588,13 +608,13 @@ import fixpoint.{
 __HELPER__
 
 main() -> Utf8String = {
-    local cur = run_bootstrap_stage(3, __P_FACT__, __P_FIB__, __P_LAZY__, __P_EUC__, __P_PURE0__, __P_MUL0__);
-    local prev_dig = __PREV_DIG__;
-    local s2 = cur with {
+    cur = run_bootstrap_stage(3, __P_FACT__, __P_FIB__, __P_LAZY__, __P_EUC__, __P_PURE0__, __P_MUL0__);
+    prev_dig = __PREV_DIG__;
+    s2 = cur with {
         stage_id = 2,
         artifact_digest_hex = if prev_dig.len == 0 { cur.artifact_digest_hex } else { prev_dig },
     };
-    local env = FixpointHermeticEnv(
+    env = FixpointHermeticEnv(
         path_is_nonexistent: true, env_cleared: true, source_date_epoch: 0,
         elf_bytes: cur.elf_planned_bytes, compiler_sym_leaks: 0, host_rpath_count: 0, debug_bytes: 0,
     );
@@ -708,29 +728,20 @@ fn build_and_run_hermetic_stage(
     check_jit: bool,
 ) -> Result<(Vec<u8>, String, String), Box<dyn Error>> {
     let main_path = write_fixpoint_workspace(dir, fact_src, prev_digest_hex)?;
-    let ws = compile_workspace_file(&main_path, PackageConfig::default())?;
+    let ws = compile_workspace_file(&main_path, dot_pkg())?;
     assert!(
         !ws.has_errors() && ws.unit_count() == 5,
         "{bin_name} 5-unit workspace errors:\n{}",
         ws.render_diagnostics(DiagFormat::Plain)
     );
     let jit_canon = if check_jit {
-        let jit = run_workspace_jit(
-            &main_path,
-            PackageConfig::default(),
-            &RunConfig::default(),
-            None,
-        )?;
+        let jit = run_workspace_jit(&main_path, dot_pkg(), &RunConfig::default(), None)?;
         assert_eq!(jit.live_objects, 0, "{bin_name} JIT leaked heap objects");
         Some(jit.canonical)
     } else {
         None
     };
-    let built = build_workspace_aot(
-        &main_path,
-        PackageConfig::default(),
-        &BuildConfig::new(dir.join(bin_name)),
-    )?;
+    let built = build_workspace_aot(&main_path, dot_pkg(), &BuildConfig::new(dir.join(bin_name)))?;
     let elf = fs::read(&built.binary.path)?;
     audit_elf_strict(bin_name, &elf)?;
     let pre_elf_hex = blake3_hex(&elf);

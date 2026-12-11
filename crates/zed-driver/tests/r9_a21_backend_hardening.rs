@@ -512,22 +512,23 @@ fn run_x64_hw_elf(elf_bytes: &[u8]) -> Result<Vec<i64>, Box<dyn Error>> {
 }
 
 fn verify_hw_against_oracle(ctx: &mut RtContext, hw: &[i64]) -> TestRes {
-    let oracle_raw = read_zed("zed/verify/self_proofs/llvm_oracle.zed")?;
-    let oracle_mode = if oracle_raw.contains("//! ") || oracle_raw.contains("initial .") {
-        SyntaxMode::DotAssign
-    } else {
-        SyntaxMode::Legacy
-    };
     let oracle_src = compose(
         &["zed/verify/self_proofs/llvm_oracle.zed"],
-        r#"eval_div_oracle_from(tr: LowZirTrace) -> Vec(int) =
-    [tr.status, tr.val_lo[tr.val_lo.len - 1] else #outOfBounds -> 0, tr.val_hi[tr.val_lo.len - 1] else #outOfBounds -> 0, tr.fail_atoms[tr.val_lo.len - 1] else #outOfBounds -> 0];
-eval_div_oracle(a: int, b: int) -> Vec(int) =
-    eval_div_oracle_from(lo_eval_low_zir_trace([1, 1, 5, 10], [0, 0, 0, 2], [0, 0, 1, 0], [0, 1, 0, 0], [a, b]));
+        r#"eval_div_oracle(a: int, b: int) -> Vec(int) {
+  tr = lo_eval_low_zir_trace([1, 1, 5, 10], [0, 0, 0, 2], [0, 0, 1, 0], [0, 1, 0, 0], [a, b]);
+  last = tr.val_lo.len - 1;
+  [
+    tr.status,
+    tr.val_lo[last] else #outOfBounds -> 0,
+    tr.val_hi[last] else #outOfBounds -> 0,
+    tr.fail_atoms[last] else #outOfBounds -> 0,
+  ]
+}
 main() -> int = 0;
 "#,
     )?;
-    let ob = JitBundle::compile_with_mode("a21_oracle_trace.zed", &oracle_src, oracle_mode)?;
+    let ob =
+        JitBundle::compile_with_mode("a21_oracle_trace.zed", &oracle_src, SyntaxMode::DotAssign)?;
     let check_case = |ctx: &mut RtContext, a: i64, b: i64| -> Result<Vec<i64>, Box<dyn Error>> {
         ob.call_i64_vec(
             ctx,

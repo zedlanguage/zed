@@ -1,285 +1,266 @@
-// Real-World Deterministic Flagship Benchmark Ports — Part 2 (`R9-02c/flagship-apps`):
-// (c) LZ-style 256-slot prefix-table + RLE lossless compression round-trip (`O(N)`)
-// (d) Deterministic fixed-seed symplectic velocity-Verlet N-body lattice (`O(N * steps)`)
+//! Deterministic flagship benchmark ports part 2 (`zed/apps/benchmarks/codec_sim.zed`, `PortCaps = []`).
+//!
+//! Implements:
+//! - LZ-style 256-slot prefix-table plus RLE lossless compression ([wk_lz_compress], [wk_lz_decompress]).
+//! - Deterministic fixed-seed symplectic velocity-Verlet N-body lattice simulation ([wk_symplectic_sim]).
 
+/// Reads `v[idx]`, returning `0` on [#outOfBounds].
 local cs_gi(v: [int], idx: int) -> int = v[idx] else #outOfBounds -> 0;
-local cs_si(v: [int], idx: int, val: int) -> [int] = v.set(idx, val) else #outOfBounds -> v;
+
+/// Updates `v[idx]` to [val] with Perceus `RC=1` in-place reuse when [idx] is in range.
+local cs_si(v: [int], idx: int, val: int) -> [int] = if idx >= 0 && idx < v.len() {
+  v.set(idx, val) else #outOfBounds -> []
+} else { v };
+
+/// Reads `v[idx]`, returning `0.0` on [#outOfBounds].
 local cs_gf(v: [f64], idx: int) -> f64 = v[idx] else #outOfBounds -> 0.0;
-local cs_abs(x: f64) -> f64 = if x < 0.0 { 0.0 - x } else { x };
+
+/// Returns the non-negative magnitude of [x].
+local cs_abs(x: f64) -> f64 = if x < 0.0 then 0.0 - x else x;
 
 // --- (c) LZ-Style Prefix-Table + RLE Lossless Compression (`O(N)`) ---
-// Stream token tags: `0 => literal (0, b)`, `1 => RLE (1, b, len)`, `2 => match (2, dist, len)`.
 
-// Emits RLE for runs `>= 4` (max 255), else probes a 256-slot 3-byte hash table for matches
-// (`1 <= dist <= 4096`, `4 <= len <= 64`), else falls back to literal byte tokens.
+/// Compresses byte array [src] into a token stream (`0 => literal`, `1 => RLE`, `2 => match`) in `O(N)`.
+///
+/// Emits RLE for runs `>= 4` (max 255), probes a 256-slot 3-byte hash table for matches (`1 <= dist <= 4096`,
+/// `4 <= len <= 64`), and otherwise emits literal byte tokens.
 wk_lz_compress(src: [int]) -> [int] {
-    local n = src.len();
-    local ht0 = for _i in 0..<256 { -1 };
-    local lp = loop {
-        initial pos = 0;
-        initial ht = ht0;
-        initial out: [int] = [];
-        while pos < n;
-        local b0 = bitAnd(cs_gi(src, pos), 0xFF);
-        local run = loop {
-            initial rlen = 1;
-            while pos + rlen < n && rlen < 255 && bitAnd(cs_gi(src, pos + rlen), 0xFF) == b0;
-            rlen' = rlen + 1;
+  n = src.len();
+  ht0 = for _i in 0..<256 { -1 };
+  loop {
+    initial pos = 0;
+    initial ht = ht0;
+    initial .out: [int] = [];
+    while pos < n;
+    b0 = bitAnd(cs_gi(src, pos), 0xFF);
+    run = loop {
+      initial .rlen = 1;
+      while pos + rlen < n && rlen < 255 && bitAnd(cs_gi(src, pos + rlen), 0xFF) == b0;
+      rlen' = rlen + 1;
+    };
+    if run.rlen >= 4 {
+      out' = out.push(1).push(b0).push(run.rlen);
+      pos' = pos + run.rlen;
+    } else if pos + 3 < n {
+      b1 = bitAnd(cs_gi(src, pos + 1), 0xFF);
+      b2 = bitAnd(cs_gi(src, pos + 2), 0xFF);
+      h = bitAnd((b0 * 31 + b1) * 31 + b2, 255);
+      prev = cs_gi(ht, h);
+      dist = pos - prev;
+      ht' = cs_si(ht, h, pos);
+      if prev >= 0 && dist >= 1 && dist <= 4096 {
+        ml = loop {
+          initial .k = 0;
+          while pos + k < n
+            && k < 64
+            && bitAnd(cs_gi(src, prev + k), 0xFF) == bitAnd(cs_gi(src, pos + k), 0xFF);
+          k' = k + 1;
         };
-        if run.rlen >= 4 {
-            out' = out.push(1).push(b0).push(run.rlen);
-            ht' = ht;
-            pos' = pos + run.rlen;
-        } else if pos + 3 < n {
-            local b1 = bitAnd(cs_gi(src, pos + 1), 0xFF);
-            local b2 = bitAnd(cs_gi(src, pos + 2), 0xFF);
-            local h = bitAnd((b0 * 31 + b1) * 31 + b2, 255);
-            local prev = cs_gi(ht, h);
-            local dist = pos - prev;
-            local ht1 = cs_si(ht, h, pos);
-            if prev >= 0 && dist >= 1 && dist <= 4096 {
-                local ml = loop {
-                    initial k = 0;
-                    while pos + k < n && k < 64
-                        && bitAnd(cs_gi(src, prev + k), 0xFF) == bitAnd(cs_gi(src, pos + k), 0xFF);
-                    k' = k + 1;
-                };
-                if ml.k >= 4 {
-                    out' = out.push(2).push(dist).push(ml.k);
-                    ht' = ht1;
-                    pos' = pos + ml.k;
-                } else {
-                    out' = out.push(0).push(b0);
-                    ht' = ht1;
-                    pos' = pos + 1;
-                }
-            } else {
-                out' = out.push(0).push(b0);
-                ht' = ht1;
-                pos' = pos + 1;
-            }
+        if ml.k >= 4 {
+          out' = out.push(2).push(dist).push(ml.k);
+          pos' = pos + ml.k;
         } else {
-            out' = out.push(0).push(b0);
-            ht' = ht;
-            pos' = pos + 1;
-        }
-    };
-    lp.out
-}
-
-// Fail-closed LZ+RLE decoder validating tag bounds, byte ranges, and overlapping match copies;
-// returns `#corruptStream` on truncation, invalid tags, or out-of-range distances/lengths.
-wk_lz_decompress(enc: [int]) -> [int] | #corruptStream {
-    local m = enc.len();
-    local lp = loop {
-        initial ip = 0;
-        initial out: [int] = [];
-        initial err = false;
-        while ip < m && !err;
-        local tag = cs_gi(enc, ip);
-        if tag == 0 {
-            if ip + 1 >= m {
-                ip' = m;
-                out' = out;
-                err' = true;
-            } else {
-                local b = cs_gi(enc, ip + 1);
-                if b < 0 || b > 255 {
-                    ip' = m;
-                    out' = out;
-                    err' = true;
-                } else {
-                    ip' = ip + 2;
-                    out' = out.push(b);
-                    err' = false;
-                }
-            }
-        } else if tag == 1 {
-            if ip + 2 >= m {
-                ip' = m;
-                out' = out;
-                err' = true;
-            } else {
-                local b = cs_gi(enc, ip + 1);
-                local rlen = cs_gi(enc, ip + 2);
-                if b < 0 || b > 255 || rlen <= 0 || rlen > 255 {
-                    ip' = m;
-                    out' = out;
-                    err' = true;
-                } else {
-                    local fill = loop k {
-                        initial acc = out;
-                        while k < rlen;
-                        acc' = acc.push(b);
-                    };
-                    ip' = ip + 3;
-                    out' = fill.acc;
-                    err' = false;
-                }
-            }
-        } else if tag == 2 {
-            if ip + 2 >= m {
-                ip' = m;
-                out' = out;
-                err' = true;
-            } else {
-                local dist = cs_gi(enc, ip + 1);
-                local mlen = cs_gi(enc, ip + 2);
-                if dist <= 0 || dist > out.len() || mlen <= 0 || mlen > 64 {
-                    ip' = m;
-                    out' = out;
-                    err' = true;
-                } else {
-                    local cp = loop k {
-                        initial acc = out;
-                        while k < mlen;
-                        acc' = acc.push(cs_gi(acc, acc.len() - dist));
-                    };
-                    ip' = ip + 3;
-                    out' = cp.acc;
-                    err' = false;
-                }
-            }
-        } else {
-            ip' = m;
-            out' = out;
-            err' = true;
-        }
-    };
-    if lp.err { #corruptStream } else { lp.out }
-}
-
-wk_bytes_equal(a: [int], b: [int]) -> int {
-    local n = a.len();
-    if n != b.len() {
-        0
+          out' = out.push(0).push(b0);
+          pos' = pos + 1;
+        };
+      } else {
+        out' = out.push(0).push(b0);
+        pos' = pos + 1;
+      };
     } else {
-        local lp = loop i {
-            initial ok = 1;
-            while i < n && ok == 1;
-            ok' = if cs_gi(a, i) == cs_gi(b, i) { 1 } else { 0 };
-        };
-        lp.ok
-    }
+      out' = out.push(0).push(b0);
+      pos' = pos + 1;
+    };
+  }.out
+}
+
+/// Fail-closed LZ+RLE decoder validating tag bounds, byte ranges, and overlapping match copies in [enc].
+///
+/// Returns [#corruptStream] on truncation, invalid tags, or out-of-range distances or lengths.
+wk_lz_decompress(enc: [int]) -> [int] | #corruptStream {
+  m = enc.len();
+  lp = loop {
+    initial ip = 0;
+    initial .out: [int] = [];
+    initial .err = false;
+    while ip < m && !err;
+    tag = cs_gi(enc, ip);
+    if tag == 0 {
+      b = cs_gi(enc, ip + 1);
+      if ip + 1 >= m || b < 0 || b > 255 {
+        ip' = m;
+        err' = true;
+      } else {
+        ip' = ip + 2;
+        out' = out.push(b);
+      };
+    } else if tag == 1 {
+      b = cs_gi(enc, ip + 1);
+      rlen = cs_gi(enc, ip + 2);
+      if ip + 2 >= m || b < 0 || b > 255 || rlen <= 0 || rlen > 255 {
+        ip' = m;
+        err' = true;
+      } else {
+        out' = loop k {
+          initial .acc = out;
+          while k < rlen;
+          acc' = acc.push(b);
+        }.acc;
+        ip' = ip + 3;
+      };
+    } else if tag == 2 {
+      dist = cs_gi(enc, ip + 1);
+      mlen = cs_gi(enc, ip + 2);
+      if ip + 2 >= m || dist <= 0 || dist > out.len() || mlen <= 0 || mlen > 64 {
+        ip' = m;
+        err' = true;
+      } else {
+        out' = loop k {
+          initial .acc = out;
+          while k < mlen;
+          acc' = acc.push(cs_gi(acc, acc.len() - dist));
+        }.acc;
+        ip' = ip + 3;
+      };
+    } else {
+      ip' = m;
+      err' = true;
+    };
+  };
+  if lp.err { #corruptStream } else { lp.out }
+}
+
+/// Returns `1` iff integer byte vectors [a] and [b] have equal lengths and identical entries, else `0`.
+wk_bytes_equal(a: [int], b: [int]) -> int {
+  n = a.len();
+  if n != b.len() { 0 } else {
+    loop i {
+      initial .ok = 1;
+      while i < n && ok == 1;
+      ok' = if cs_gi(a, i) == cs_gi(b, i) then 1 else 0;
+    }.ok
+  }
 }
 
 // --- (d) Deterministic Fixed-Seed Symplectic Velocity-Verlet N-Body Lattice (`O(N * steps)`) ---
 
+/// Exact deterministic integer-to-`f64` conversion of [n].
 local cs_int_to_f64(n: int) -> f64 {
-    if n == 0 {
-        0.0
-    } else {
-        local neg = n < 0;
-        local mag = if neg { 0 - n } else { n };
-        local lp = loop {
-            initial rem = mag;
-            initial acc = 0.0;
-            initial bv = 1.0;
-            while rem > 0;
-            acc' = if bitAnd(rem, 1) == 1 { acc + bv } else { acc };
-            bv' = bv * 2.0;
-            rem' = shr(rem, 1);
-        };
-        if neg { 0.0 - lp.acc } else { lp.acc }
-    }
+  if n == 0 { 0.0 } else {
+    neg = n < 0;
+    mag = if neg then 0 - n else n;
+    lp = loop {
+      initial rem = mag;
+      initial .acc = 0.0;
+      initial bv = 1.0;
+      while rem > 0;
+      if bitAnd(rem, 1) == 1 {
+        acc' = acc + bv;
+      };
+      bv' = bv * 2.0;
+      rem' = shr(rem, 1);
+    };
+    if neg then 0.0 - lp.acc else lp.acc
+  }
 }
 
-// FPUT anharmonic bond restoring force `F(d) = V'(d) = d + 0.05 * d^3` (`V(d) = 0.5*d^2 + 0.0125*d^4`).
+/// FPUT anharmonic bond restoring force `F(d) = d + 0.05 * d^3` for displacement [d].
 local cs_bond_force(d: f64) -> f64 = d + 0.05 * d * d * d;
 
-// Periodic ring nearest-neighbor force vector (`F_i = F(q_{i+1} - q_i) - F(q_i - q_{i-1})`).
+/// Computes periodic-ring nearest-neighbor forces `F(q_{i+1} - q_i) - F(q_i - q_{i-1})` over [q].
 local cs_compute_forces(q: [f64]) -> [f64] {
-    local n = q.len();
-    for i in 0..<n {
-        local prev = if i == 0 { n - 1 } else { i - 1 };
-        local next = if i + 1 == n { 0 } else { i + 1 };
-        local qi = cs_gf(q, i);
-        cs_bond_force(cs_gf(q, next) - qi) - cs_bond_force(qi - cs_gf(q, prev))
-    }
+  n = q.len();
+  for i in 0..<n {
+    prev = if i == 0 then n - 1 else i - 1;
+    next = if i + 1 == n then 0 else i + 1;
+    qi = cs_gf(q, i);
+    cs_bond_force(cs_gf(q, next) - qi) - cs_bond_force(qi - cs_gf(q, prev))
+  }
 }
 
-// Computes conserved total linear momentum and Hamiltonian energy `K + V` on the periodic ring.
+/// Computes conserved total linear momentum and Hamiltonian energy `K + V` for positions [q] and momenta [p].
 local cs_lattice_invariants(q: [f64], p: [f64]) {
-    local n = q.len();
-    local lp = loop i {
-        initial mom = 0.0;
-        initial kin = 0.0;
-        initial pot = 0.0;
-        while i < n;
-        local next = if i + 1 == n { 0 } else { i + 1 };
-        local pi = cs_gf(p, i);
-        local d = cs_gf(q, next) - cs_gf(q, i);
-        local d2 = d * d;
-        mom' = mom + pi;
-        kin' = kin + 0.5 * pi * pi;
-        pot' = pot + 0.5 * d2 + 0.0125 * d2 * d2;
-    };
-    momentum = lp.mom;
-    energy = lp.kin + lp.pot;
+  n = q.len();
+  lp = loop i {
+    initial .mom = 0.0;
+    initial .kin = 0.0;
+    initial .pot = 0.0;
+    while i < n;
+    next = if i + 1 == n then 0 else i + 1;
+    pi = cs_gf(p, i);
+    d = cs_gf(q, next) - cs_gf(q, i);
+    d2 = d * d;
+    mom' = mom + pi;
+    kin' = kin + 0.5 * pi * pi;
+    pot' = pot + 0.5 * d2 + 0.0125 * d2 * d2;
+  };
+  .momentum = lp.mom;
+  .energy = lp.kin + lp.pot;
 }
 
+/// Conservation report produced by [wk_symplectic_sim].
 struct WkSimReport {
-    init_momentum: f64 = 0.0,
-    final_momentum: f64 = 0.0,
-    init_energy: f64 = 0.0,
-    final_energy: f64 = 0.0,
-    momentum_drift: f64 = 0.0,
-    rel_energy_drift: f64 = 0.0,
+  init_momentum: f64 = 0.0,
+  final_momentum: f64 = 0.0,
+  init_energy: f64 = 0.0,
+  final_energy: f64 = 0.0,
+  momentum_drift: f64 = 0.0,
+  rel_energy_drift: f64 = 0.0,
 }
 
-// Symplectic velocity-Verlet (kick-drift-kick) integration over `steps` ticks of size `dt`.
+/// Runs symplectic velocity-Verlet integration over `max(4, n_bodies)` oscillators for [steps] ticks of size
+/// [dt].
 wk_symplectic_sim(n_bodies: int, steps: int, dt: f64) -> WkSimReport {
-    local n = if n_bodies < 4 { 4 } else { n_bodies };
-    local init_st = loop i {
-        initial seed = 1234567;
-        initial q: [f64] = [];
-        initial p: [f64] = [];
-        while i < n;
-        local s1 = (seed * 1103515245 + 12345) mod 2147483647;
-        local s2 = (s1 * 1103515245 + 12345) mod 2147483647;
-        seed' = s2;
-        q' = q.push(cs_int_to_f64((s1 mod 201) - 100) * 0.005);
-        p' = p.push(cs_int_to_f64((s2 mod 201) - 100) * 0.005);
-    };
-    local inv0 = cs_lattice_invariants(init_st.q, init_st.p);
-    local f0 = cs_compute_forces(init_st.q);
-    local sim = loop s {
-        initial q = init_st.q;
-        initial p = init_st.p;
-        initial f = f0;
-        while s < steps;
-        local p_half = for i in 0..<n { cs_gf(p, i) + 0.5 * dt * cs_gf(f, i) };
-        local q_next = for i in 0..<n { cs_gf(q, i) + dt * cs_gf(p_half, i) };
-        local f_next = cs_compute_forces(q_next);
-        local p_next = for i in 0..<n { cs_gf(p_half, i) + 0.5 * dt * cs_gf(f_next, i) };
-        q' = q_next;
-        p' = p_next;
-        f' = f_next;
-    };
-    local inv1 = cs_lattice_invariants(sim.q, sim.p);
-    local denom = if inv0.energy > 1e-12 { inv0.energy } else { 1.0 };
-    {
-        init_momentum: inv0.momentum,
-        final_momentum: inv1.momentum,
-        init_energy: inv0.energy,
-        final_energy: inv1.energy,
-        momentum_drift: cs_abs(inv1.momentum - inv0.momentum),
-        rel_energy_drift: cs_abs(inv1.energy - inv0.energy) / denom,
-    }
+  n = if n_bodies < 4 then 4 else n_bodies;
+  init_st = loop i {
+    initial seed = 1234567;
+    initial .q: [f64] = [];
+    initial .p: [f64] = [];
+    while i < n;
+    s1 = (seed * 1103515245 + 12345) mod 2147483647;
+    s2 = (s1 * 1103515245 + 12345) mod 2147483647;
+    seed' = s2;
+    q' = q.push(cs_int_to_f64(s1 mod 201 - 100) * 0.005);
+    p' = p.push(cs_int_to_f64(s2 mod 201 - 100) * 0.005);
+  };
+  inv0 = cs_lattice_invariants(init_st.q, init_st.p);
+  f0 = cs_compute_forces(init_st.q);
+  sim = loop s {
+    initial .q = init_st.q;
+    initial .p = init_st.p;
+    initial f = f0;
+    while s < steps;
+    p_half = for i in 0..<n { cs_gf(p, i) + 0.5 * dt * cs_gf(f, i) };
+    q_next = for i in 0..<n { cs_gf(q, i) + dt * cs_gf(p_half, i) };
+    f_next = cs_compute_forces(q_next);
+    p_next = for i in 0..<n { cs_gf(p_half, i) + 0.5 * dt * cs_gf(f_next, i) };
+    q' = q_next;
+    p' = p_next;
+    f' = f_next;
+  };
+  inv1 = cs_lattice_invariants(sim.q, sim.p);
+  denom = if inv0.energy > 1e-12 then inv0.energy else 1.0;
+  {
+    init_momentum: inv0.momentum,
+    final_momentum: inv1.momentum,
+    init_energy: inv0.energy,
+    final_energy: inv1.energy,
+    momentum_drift: cs_abs(inv1.momentum - inv0.momentum),
+    rel_energy_drift: cs_abs(inv1.energy - inv0.energy) / denom,
+  }
 }
 
+/// Verifies LZ+RLE round-trip, [#corruptStream] rejection, and symplectic energy/momentum conservation.
 cs_self_check() -> int {
-    local raw = [65, 65, 65, 65, 65, 66, 67, 68, 69, 66, 67, 68, 69, 70];
-    local enc = wk_lz_compress(raw);
-    local dec = wk_lz_decompress(enc) else #corruptStream -> [];
-    local bad_hit = match wk_lz_decompress([2, 99, 4]) {
-        #corruptStream -> 1,
-        _ -> 0,
-    };
-    local ok_lz = if wk_bytes_equal(raw, dec) == 1 && bad_hit == 1 { 1 } else { 0 };
-    local sim = wk_symplectic_sim(8, 20, 0.02);
-    local ok_sim = if sim.momentum_drift < 1e-11 && sim.rel_energy_drift < 1e-3 { 1 } else { 0 };
-    ok_lz * 10 + ok_sim
+  raw = [65, 65, 65, 65, 65, 66, 67, 68, 69, 66, 67, 68, 69, 70];
+  enc = wk_lz_compress(raw);
+  dec = wk_lz_decompress(enc) else #corruptStream -> [];
+  bad_hit = match wk_lz_decompress([2, 99, 4]) { #corruptStream -> 1, _ -> 0 };
+  ok_lz = if wk_bytes_equal(raw, dec) == 1 && bad_hit == 1 then 1 else 0;
+  sim = wk_symplectic_sim(8, 20, 0.02);
+  ok_sim = if sim.momentum_drift < 1e-11 && sim.rel_energy_drift < 1e-3 then 1 else 0;
+  ok_lz * 10 + ok_sim
 }
 
+/// Entry point invoking [cs_self_check].
 main() -> int = cs_self_check();

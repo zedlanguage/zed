@@ -1,422 +1,496 @@
-// Pure-Zed vs. LLVM / Cranelift / Kernel Differential Oracle (`R9-02c/self-proofs`):
-//   1. Official single-chunk + multi-chunk BLAKE3-256 deterministic trace digest (`lo_trace_digest_blake3`)
-//   2. Bit-exact execution trace comparator (`lo_compare_traces`) over 64-bit `(lo_u32, hi_u32)` words:
-//      - Distinguishes `-0.0` (`0x80000000_00000000`) vs `+0.0` (`0x00000000_00000000`), canonical `NaN`,
-//        subnormals, overflow & div-by-zero traps, failure atoms, exit status, and BLAKE3 trace digests
-//      - Fails closed on ANY single-bit divergence (`#oracleDivergence` / `#oracleFloatBitMismatch`)
-//   3. Pure-Zed Low-ZIR reference interpreter matching `native_x64.zed` & `native_arm64.zed` opcodes
-//      (`0=Const`, `1=Param`, `2=Add`, `3=Sub`, `4=Mul`, `5=Div`, `6=CmpEq`, `7=Select`, `8=Wipe`,
-//       `10=Ret`, `11=BitAnd`, `12=BitOr`, `13=BitXor`, `14=Neg`) with exact overflow/div-by-zero traps
+//! Pure-Zed vs. LLVM, Cranelift, and kernel differential oracle (`zed/verify/self_proofs/llvm_oracle.zed`,
+//! `PortCaps = []`).
+//!
+//! Provides official single-chunk and Merkle-tree BLAKE3-256 trace digests ([lo_trace_digest_blake3]),
+//! bit-exact execution trace comparison ([lo_compare_traces]) distinguishing `-0.0`, `+0.0`, canonical `NaN`,
+//! traps, and failure atoms, and a Low-ZIR reference interpreter ([lo_eval_low_zir_trace]).
 
-struct OracleVerdict {
-    status: int,
-    steps_matched: int,
-    diverge_index: int,
-    digest_w0: int,
-}
+/// Differential comparison verdict returned by [lo_compare_traces].
+struct OracleVerdict { status: int, steps_matched: int, diverge_index: int, digest_w0: int }
 
+/// Reference execution trace returned by [lo_eval_low_zir_trace].
 struct LowZirTrace {
-    status: int,
-    exit_code: int,
-    kinds: Vec(int),
-    val_lo: Vec(int),
-    val_hi: Vec(int),
-    fail_atoms: Vec(int),
+  status: int,
+  exit_code: int,
+  kinds: Vec(int),
+  val_lo: Vec(int),
+  val_hi: Vec(int),
+  fail_atoms: Vec(int),
 }
 
+/// Reads `v[idx]`, returning [def] on [#outOfBounds].
 local lo_get(v: Vec(int), idx: int, def: int) -> int = v[idx] else #outOfBounds -> def;
-local lo_set(v: Vec(int), idx: int, val: int) -> Vec(int) = v.set(idx, val) else #outOfBounds -> v;
+
+/// Updates `v[idx]` to [val] with Perceus `RC=1` in-place reuse when [idx] is in range.
+local lo_set(v: Vec(int), idx: int, val: int) -> Vec(int) = if idx >= 0 && idx < v.len {
+  v.set(idx, val) else #outOfBounds -> []
+} else { v };
+
+/// Returns the 32-bit unsigned mask (`0xFFFF_FFFF`).
 local lo_u32_mask() -> int = 4294967295;
+
+/// Adds [a] and [b] modulo `2^32`.
 local lo_u32_add(a: int, b: int) -> int = bitAnd(a + b, lo_u32_mask());
-local lo_u32_rotr(x: int, r: int[0..=32]) -> int = bitAnd(bitOr(shr(bitAnd(x, lo_u32_mask()), r), shl(bitAnd(x, lo_u32_mask()), 32 - r)), lo_u32_mask());
 
-local lo_fill(n: int, val: int) -> Vec(int) = loop {
-    initial i = 0;
-    initial out: Vec(int) = [];
-    while i < n;
-    out' = out.push(val);
-    i' = i + 1;
-}.out;
+/// Rotates 32-bit word [x] right by [r] bits (`0..=32`).
+local lo_u32_rotr(x: int, r: int[0..=32]) -> int {
+  v = bitAnd(x, lo_u32_mask());
+  bitAnd(bitOr(shr(v, r), shl(v, 32 - r)), lo_u32_mask())
+}
 
-// Maps negative oracle status codes (`-80..-86`) to typed failure atoms.
-lo_status_to_atom(
-    status: int,
-) -> int | #oracleMalformed | #oracleTraceLengthMismatch | #oracleExitMismatch | #oracleDivergence | #oracleTrapMismatch | #oracleFloatBitMismatch | #oracleDigestMismatch =
-    if status >= 0 { status }
-    else if status == -80 { #oracleMalformed }
-    else if status == -81 { #oracleTraceLengthMismatch }
-    else if status == -82 { #oracleExitMismatch }
-    else if status == -84 { #oracleTrapMismatch }
-    else if status == -85 { #oracleFloatBitMismatch }
-    else if status == -86 { #oracleDigestMismatch }
-    else { #oracleDivergence };
+/// Maps negative oracle [status] codes (`-80..-86`) from [lo_compare_traces] to typed failure atoms.
+lo_status_to_atom(status: int) -> int
+  | #oracleMalformed
+  | #oracleTraceLengthMismatch
+  | #oracleExitMismatch
+  | #oracleDivergence
+  | #oracleTrapMismatch
+  | #oracleFloatBitMismatch
+  | #oracleDigestMismatch = if status >= 0 { status } else {
+  match status {
+    -80 -> #oracleMalformed,
+    -81 -> #oracleTraceLengthMismatch,
+    -82 -> #oracleExitMismatch,
+    -84 -> #oracleTrapMismatch,
+    -85 -> #oracleFloatBitMismatch,
+    -86 -> #oracleDigestMismatch,
+    _ -> #oracleDivergence,
+  }
+};
 
 // --- 1. Official BLAKE3-256 for Deterministic Trace Digests ---
 
-local lo_b3_iv() -> Vec(int) = [1779033703, 3144134277, 1013904242, 2773480762, 1359893119, 2600822924, 528734635, 1541459225];
+/// Returns the 8-word standard BLAKE3 initialization vector.
+local lo_b3_iv() -> Vec(int) = [
+  1779033703,
+  3144134277,
+  1013904242,
+  2773480762,
+  1359893119,
+  2600822924,
+  528734635,
+  1541459225,
+];
+
+/// Returns the 16-entry BLAKE3 message-word permutation table.
 local lo_b3_perm() -> Vec(int) = [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8];
 
+/// BLAKE3 quarter-round `G` mixing slots (`a`, `b`, `c`, `d`) in [st] with words [mx] and [my].
 local lo_b3_g(st: Vec(int), a: int, b: int, c: int, d: int, mx: int, my: int) -> Vec(int) {
-    local va1 = lo_u32_add(lo_u32_add(lo_get(st, a, 0), lo_get(st, b, 0)), mx);
-    local vd1 = lo_u32_rotr(bitXor(lo_get(st, d, 0), va1), 16);
-    local vc1 = lo_u32_add(lo_get(st, c, 0), vd1);
-    local vb1 = lo_u32_rotr(bitXor(lo_get(st, b, 0), vc1), 12);
-    local va2 = lo_u32_add(lo_u32_add(va1, vb1), my);
-    local vd2 = lo_u32_rotr(bitXor(vd1, va2), 8);
-    local vc2 = lo_u32_add(vc1, vd2);
-    local vb2 = lo_u32_rotr(bitXor(vb1, vc2), 7);
-    lo_set(lo_set(lo_set(lo_set(st, a, va2), b, vb2), c, vc2), d, vd2)
+  va1 = lo_u32_add(lo_u32_add(lo_get(st, a, 0), lo_get(st, b, 0)), mx);
+  vd1 = lo_u32_rotr(bitXor(lo_get(st, d, 0), va1), 16);
+  vc1 = lo_u32_add(lo_get(st, c, 0), vd1);
+  vb1 = lo_u32_rotr(bitXor(lo_get(st, b, 0), vc1), 12);
+  va2 = lo_u32_add(lo_u32_add(va1, vb1), my);
+  vd2 = lo_u32_rotr(bitXor(vd1, va2), 8);
+  vc2 = lo_u32_add(vc1, vd2);
+  vb2 = lo_u32_rotr(bitXor(vb1, vc2), 7);
+  lo_set(lo_set(lo_set(lo_set(st, a, va2), b, vb2), c, vc2), d, vd2)
 }
 
+/// Runs one full column-plus-diagonal BLAKE3 round on state [st] with message words [m].
 local lo_b3_round(st: Vec(int), m: Vec(int)) -> Vec(int) {
-    local s1 = lo_b3_g(st, 0, 4, 8, 12, lo_get(m, 0, 0), lo_get(m, 1, 0));
-    local s2 = lo_b3_g(s1, 1, 5, 9, 13, lo_get(m, 2, 0), lo_get(m, 3, 0));
-    local s3 = lo_b3_g(s2, 2, 6, 10, 14, lo_get(m, 4, 0), lo_get(m, 5, 0));
-    local s4 = lo_b3_g(s3, 3, 7, 11, 15, lo_get(m, 6, 0), lo_get(m, 7, 0));
-    local s5 = lo_b3_g(s4, 0, 5, 10, 15, lo_get(m, 8, 0), lo_get(m, 9, 0));
-    local s6 = lo_b3_g(s5, 1, 6, 11, 12, lo_get(m, 10, 0), lo_get(m, 11, 0));
-    local s7 = lo_b3_g(s6, 2, 7, 8, 13, lo_get(m, 12, 0), lo_get(m, 13, 0));
-    lo_b3_g(s7, 3, 4, 9, 14, lo_get(m, 14, 0), lo_get(m, 15, 0))
+  s1 = lo_b3_g(st, 0, 4, 8, 12, lo_get(m, 0, 0), lo_get(m, 1, 0));
+  s2 = lo_b3_g(s1, 1, 5, 9, 13, lo_get(m, 2, 0), lo_get(m, 3, 0));
+  s3 = lo_b3_g(s2, 2, 6, 10, 14, lo_get(m, 4, 0), lo_get(m, 5, 0));
+  s4 = lo_b3_g(s3, 3, 7, 11, 15, lo_get(m, 6, 0), lo_get(m, 7, 0));
+  s5 = lo_b3_g(s4, 0, 5, 10, 15, lo_get(m, 8, 0), lo_get(m, 9, 0));
+  s6 = lo_b3_g(s5, 1, 6, 11, 12, lo_get(m, 10, 0), lo_get(m, 11, 0));
+  s7 = lo_b3_g(s6, 2, 7, 8, 13, lo_get(m, 12, 0), lo_get(m, 13, 0));
+  lo_b3_g(s7, 3, 4, 9, 14, lo_get(m, 14, 0), lo_get(m, 15, 0))
 }
 
+/// Permutes 16-word message schedule [m] via [lo_b3_perm].
 local lo_b3_permute(m: Vec(int)) -> Vec(int) {
-    local perm = lo_b3_perm();
-    loop {
-        initial i = 0;
-        initial out = lo_fill(16, 0);
-        while i < 16;
-        out' = lo_set(out, i, lo_get(m, lo_get(perm, i, 0), 0));
-        i' = i + 1;
-    }.out
+  perm = lo_b3_perm();
+  for i in 0..<16 { lo_get(m, lo_get(perm, i, 0), 0) }
 }
 
+/// Combines two 8-word chaining values [left] and [right] into a 16-word parent block.
+local lo_b3_pair(left: Vec(int), right: Vec(int)) -> Vec(int) = for i in 0..<16 {
+  if i < 8 then lo_get(left, i, 0) else lo_get(right, i - 8, 0)
+};
+
+/// 7-round BLAKE3 compression over chaining value [cv], block [bw], counter [ctr], [blen], and [flags].
 local lo_b3_compress8(cv: Vec(int), bw: Vec(int), ctr: int, blen: int, flags: int) -> Vec(int) {
-    local iv = lo_b3_iv();
-    local st0 = [
-        lo_get(cv, 0, 0), lo_get(cv, 1, 0), lo_get(cv, 2, 0), lo_get(cv, 3, 0),
-        lo_get(cv, 4, 0), lo_get(cv, 5, 0), lo_get(cv, 6, 0), lo_get(cv, 7, 0),
-        lo_get(iv, 0, 0), lo_get(iv, 1, 0), lo_get(iv, 2, 0), lo_get(iv, 3, 0),
-        bitAnd(ctr, lo_u32_mask()), bitAnd(shr(ctr, 32), lo_u32_mask()), blen, flags,
-    ];
-    local r7 = loop {
-        initial r = 0;
-        initial st = st0;
-        initial mw = bw;
-        while r < 7;
-        st' = lo_b3_round(st, mw);
-        mw' = if r < 6 { lo_b3_permute(mw) } else { mw };
-        r' = r + 1;
-    }.st;
-    loop {
-        initial i = 0;
-        initial out: Vec(int) = [];
-        while i < 8;
-        out' = out.push(bitXor(lo_get(r7, i, 0), lo_get(r7, i + 8, 0)));
-        i' = i + 1;
-    }.out
+  iv = lo_b3_iv();
+  st0 = for i in 0..<16 {
+    if i < 8 then lo_get(cv, i, 0) else if i < 12 then lo_get(iv, i - 8, 0) else if i == 12 then bitAnd(
+      ctr,
+      lo_u32_mask(),
+    ) else if i == 13 then bitAnd(shr(ctr, 32), lo_u32_mask()) else if i == 14 then blen else flags
+  };
+  r7 = loop r {
+    initial .st = st0;
+    initial mw = bw;
+    while r < 7;
+    st' = lo_b3_round(st, mw);
+    if r < 6 {
+      mw' = lo_b3_permute(mw);
+    };
+  }.st;
+  for i in 0..<8 { bitXor(lo_get(r7, i, 0), lo_get(r7, i + 8, 0)) }
 }
 
-local lo_b3_words(bs: Vec(int), start: int, count: int) -> Vec(int) = loop {
-    initial wi = 0;
-    initial out: Vec(int) = [];
-    while wi < 16;
-    local base = wi * 4;
-    local b0 = if base < count { bitAnd(lo_get(bs, start + base, 0), 255) } else { 0 };
-    local b1 = if base + 1 < count { bitAnd(lo_get(bs, start + base + 1, 0), 255) } else { 0 };
-    local b2 = if base + 2 < count { bitAnd(lo_get(bs, start + base + 2, 0), 255) } else { 0 };
-    local b3 = if base + 3 < count { bitAnd(lo_get(bs, start + base + 3, 0), 255) } else { 0 };
-    out' = out.push(bitOr(bitOr(b0, shl(b1, 8)), bitOr(shl(b2, 16), shl(b3, 24))));
-    wi' = wi + 1;
+/// Packs up to 64 bytes (`count`) starting at [start] in [bs] into 16 little-endian 32-bit words.
+local lo_b3_words(bs: Vec(int), start: int, count: int) -> Vec(int) = loop wi {
+  initial .out: Vec(int) = [];
+  while wi < 16;
+  base = wi * 4;
+  b0 = if base < count then bitAnd(lo_get(bs, start + base, 0), 255) else 0;
+  b1 = if base + 1 < count then bitAnd(lo_get(bs, start + base + 1, 0), 255) else 0;
+  b2 = if base + 2 < count then bitAnd(lo_get(bs, start + base + 2, 0), 255) else 0;
+  b3 = if base + 3 < count then bitAnd(lo_get(bs, start + base + 3, 0), 255) else 0;
+  out' = out.push(bitOr(bitOr(b0, shl(b1, 8)), bitOr(shl(b2, 16), shl(b3, 24))));
 }.out;
 
-// Computes official single-chunk or Merkle-tree BLAKE3-256 returning 8 little-endian `u32` words.
+/// Computes official single-chunk or Merkle-tree BLAKE3-256 over [msg], returning 8 little-endian `u32`
+/// words.
 lo_blake3_256(msg: Vec(int)) -> Vec(int) {
-    local iv = lo_b3_iv();
-    local total = msg.len;
-    if total <= 1024 {
-        local nblk = if total == 0 { 1 } else { (total + 63) div 64 };
-        loop {
-            initial bi = 0;
-            initial cv = iv;
-            while bi < nblk;
-            local off = bi * 64;
-            local blen = if total == 0 { 0 } else { min(64, total - off) };
-            local f1 = if bi == 0 { 1 } else { 0 };
-            local f2 = if bi + 1 == nblk { bitOr(bitOr(f1, 2), 8) } else { f1 };
-            cv' = lo_b3_compress8(cv, lo_b3_words(msg, off, blen), 0, blen, f2);
-            bi' = bi + 1;
-        }.cv
-    } else {
-        local nchk = (total + 1023) div 1024;
-        local st = loop {
-            initial ci = 0;
-            initial stk: Vec(Vec(int)) = [];
-            while ci < nchk;
-            local coff = ci * 1024;
-            local clen = min(1024, total - coff);
-            local nblk = (clen + 63) div 64;
-            local ccv = loop {
-                initial bi = 0;
-                initial cv = iv;
-                while bi < nblk;
-                local boff = coff + bi * 64;
-                local blen = min(64, (coff + clen) - boff);
-                local f1 = if bi == 0 { 1 } else { 0 };
-                local f2 = if bi + 1 == nblk { bitOr(f1, 2) } else { f1 };
-                cv' = lo_b3_compress8(cv, lo_b3_words(msg, boff, blen), ci, blen, f2);
-                bi' = bi + 1;
-            }.cv;
-            local nstk = if ci + 1 == nchk {
-                stk.push(ccv)
-            } else {
-                local red = loop {
-                    initial cur = ccv;
-                    initial tc = ci + 1;
-                    initial s = stk;
-                    while (tc mod 2) == 0 && s.len > 0;
-                    local top = s.len - 1;
-                    local left = s[top] else #outOfBounds -> iv;
-                    cur' = lo_b3_compress8(iv, left.concat(cur), 0, 64, 4);
-                    s' = s.slice(0, top);
-                    tc' = tc div 2;
-                };
-                red.s.push(red.cur)
-            };
-            stk' = nstk;
-            ci' = ci + 1;
+  iv = lo_b3_iv();
+  total = msg.len;
+  if total <= 1024 {
+    nblk = if total == 0 then 1 else (total + 63) div 64;
+    loop bi {
+      initial .cv = iv;
+      while bi < nblk;
+      off = bi * 64;
+      blen = if total == 0 then 0 else min(64, total - off);
+      f1 = if bi == 0 then 1 else 0;
+      f2 = if bi + 1 == nblk then bitOr(bitOr(f1, 2), 8) else f1;
+      cv' = lo_b3_compress8(cv, lo_b3_words(msg, off, blen), 0, blen, f2);
+    }.cv
+  } else {
+    nchk = (total + 1023) div 1024;
+    fstk = loop ci {
+      initial .stk: Vec(Vec(int)) = [];
+      while ci < nchk;
+      coff = ci * 1024;
+      clen = min(1024, total - coff);
+      nblk = (clen + 63) div 64;
+      ccv = loop bi {
+        initial .cv = iv;
+        while bi < nblk;
+        boff = coff + bi * 64;
+        blen = min(64, coff + clen - boff);
+        f1 = if bi == 0 then 1 else 0;
+        f2 = if bi + 1 == nblk then bitOr(f1, 2) else f1;
+        cv' = lo_b3_compress8(cv, lo_b3_words(msg, boff, blen), ci, blen, f2);
+      }.cv;
+      stk' = if ci + 1 == nchk { stk.push(ccv) } else {
+        red = loop {
+          initial .cur = ccv;
+          initial tc = ci + 1;
+          initial .s = stk;
+          while tc mod 2 == 0 && s.len > 0;
+          top = s.len - 1;
+          left = s[top] else #outOfBounds -> iv;
+          cur' = lo_b3_compress8(iv, lo_b3_pair(left, cur), 0, 64, 4);
+          s' = s.slice(0, top);
+          tc' = tc div 2;
         };
-        local fstk = st.stk;
-        local r0 = fstk[fstk.len - 1] else #outOfBounds -> iv;
-        loop {
-            initial idx = fstk.len - 2;
-            initial right = r0;
-            while idx >= 0;
-            local left = fstk[idx] else #outOfBounds -> iv;
-            local fl = if idx == 0 { 12 } else { 4 };
-            right' = lo_b3_compress8(iv, left.concat(right), 0, 64, fl);
-            idx' = idx - 1;
-        }.right
-    }
+        red.s.push(red.cur)
+      };
+    }.stk;
+    r0 = fstk[fstk.len - 1] else #outOfBounds -> iv;
+    loop {
+      initial idx = fstk.len - 2;
+      initial .right = r0;
+      while idx >= 0;
+      left = fstk[idx] else #outOfBounds -> iv;
+      fl = if idx == 0 then 12 else 4;
+      right' = lo_b3_compress8(iv, lo_b3_pair(left, right), 0, 64, fl);
+      idx' = idx - 1;
+    }.right
+  }
 }
 
 // --- 2. Canonical Framed Trace Encoding & Exact Bit-for-Bit Differential Comparator ---
-// Step kinds: 0=Int64, 1=F64Bits, 2=Trap(atom), 3=FailAtom(atom), 4=BackendDigest(lo,hi).
 
-local lo_push_u32_le(buf: Vec(int), w: int) -> Vec(int) =
-    buf.push(bitAnd(w, 255))
-        .push(bitAnd(shr(w, 8), 255))
-        .push(bitAnd(shr(w, 16), 255))
-        .push(bitAnd(shr(w, 24), 255));
+/// Appends 32-bit integer [w] in little-endian byte order onto [buf].
+local lo_push_u32_le(buf: Vec(int), w: int) -> Vec(int) = buf
+  .push(bitAnd(w, 255))
+  .push(bitAnd(shr(w, 8), 255))
+  .push(bitAnd(shr(w, 16), 255))
+  .push(bitAnd(shr(w, 24), 255));
 
-lo_encode_trace_bytes(exit_code: int, kinds: Vec(int), val_lo: Vec(int), val_hi: Vec(int), fail_atoms: Vec(int)) -> Vec(int) {
-    // Prefix: "ZEDTRC01" + exit_code (u32 LE) + step_count (u32 LE)
-    local hdr = lo_push_u32_le(lo_push_u32_le([90, 69, 68, 84, 82, 67, 48, 49], bitAnd(exit_code, lo_u32_mask())), kinds.len);
-    loop {
-        initial i = 0;
-        initial buf = hdr;
-        while i < kinds.len;
-        local b1 = buf.push(bitAnd(lo_get(kinds, i, 0), 255));
-        local b2 = lo_push_u32_le(b1, lo_get(val_lo, i, 0));
-        local b3 = lo_push_u32_le(b2, lo_get(val_hi, i, 0));
-        buf' = lo_push_u32_le(b3, lo_get(fail_atoms, i, 0));
-        i' = i + 1;
-    }.buf
+/// Encodes a framed trace (`"ZEDTRC01"`, [exit_code], step count, and per-step kinds, words, and atoms).
+lo_encode_trace_bytes(
+  exit_code: int,
+  kinds: Vec(int),
+  val_lo: Vec(int),
+  val_hi: Vec(int),
+  fail_atoms: Vec(int),
+) -> Vec(int) {
+  hdr = lo_push_u32_le(
+    lo_push_u32_le([90, 69, 68, 84, 82, 67, 48, 49], bitAnd(exit_code, lo_u32_mask())),
+    kinds.len,
+  );
+  loop i {
+    initial .buf = hdr;
+    while i < kinds.len;
+    b1 = buf.push(bitAnd(lo_get(kinds, i, 0), 255));
+    b2 = lo_push_u32_le(b1, lo_get(val_lo, i, 0));
+    b3 = lo_push_u32_le(b2, lo_get(val_hi, i, 0));
+    buf' = lo_push_u32_le(b3, lo_get(fail_atoms, i, 0));
+  }.buf
 }
 
-lo_trace_digest_blake3(exit_code: int, kinds: Vec(int), val_lo: Vec(int), val_hi: Vec(int), fail_atoms: Vec(int)) -> Vec(int) =
-    lo_blake3_256(lo_encode_trace_bytes(exit_code, kinds, val_lo, val_hi, fail_atoms));
+/// Computes the 8-word BLAKE3-256 digest of a canonical trace via [lo_encode_trace_bytes] and
+/// [lo_blake3_256].
+lo_trace_digest_blake3(
+  exit_code: int,
+  kinds: Vec(int),
+  val_lo: Vec(int),
+  val_hi: Vec(int),
+  fail_atoms: Vec(int),
+) -> Vec(int) = lo_blake3_256(lo_encode_trace_bytes(exit_code, kinds, val_lo, val_hi, fail_atoms));
 
-local lo_dig_eq(a: Vec(int), b: Vec(int)) -> bool {
-    if a.len != 8 || b.len != 8 {
-        false
-    } else {
-        loop {
-            initial i = 0;
-            initial ok = true;
-            while i < 8 && ok;
-            ok' = lo_get(a, i, -1) == lo_get(b, i, -2);
-            i' = i + 1;
-        }.ok
-    }
-}
+/// Returns `true` iff 8-word digests [a] and [b] are identical.
+local lo_dig_eq(a: Vec(int), b: Vec(int)) -> bool = if a.len != 8 || b.len != 8 { false } else {
+  loop i {
+    initial .ok = true;
+    while i < 8 && ok;
+    ok' = lo_get(a, i, -1) == lo_get(b, i, -2);
+  }.ok
+};
 
-// Compares Pure-Zed native backend execution trace against LLVM/Cranelift/kernel reference trace.
-// Errors: -80 malformed/empty, -81 length mismatch, -82 exit mismatch, -83 int/kind divergence,
-//         -84 trap/atom mismatch, -85 float bit divergence (`-0.0`/`NaN`), -86 BLAKE3 digest mismatch.
+/// Constructs a failing [OracleVerdict] with zero digest word.
+local lo_verdict_err(status: int, steps_matched: int, diverge_index: int) -> OracleVerdict = OracleVerdict(
+  status:,
+  steps_matched:,
+  diverge_index:,
+  digest_w0: 0,
+);
+
+/// Compares a pure-Zed native trace against an LLVM/Cranelift/kernel reference trace bit-for-bit
+/// (`-80..-86`).
 lo_compare_traces(
-    pz_exit: int, pz_k: Vec(int), pz_lo: Vec(int), pz_hi: Vec(int), pz_fa: Vec(int),
-    ref_exit: int, ref_k: Vec(int), ref_lo: Vec(int), ref_hi: Vec(int), ref_fa: Vec(int),
-    expected_digest: Vec(int),
+  pz_exit: int,
+  pz_k: Vec(int),
+  pz_lo: Vec(int),
+  pz_hi: Vec(int),
+  pz_fa: Vec(int),
+  ref_exit: int,
+  ref_k: Vec(int),
+  ref_lo: Vec(int),
+  ref_hi: Vec(int),
+  ref_fa: Vec(int),
+  expected_digest: Vec(int),
 ) -> OracleVerdict {
-    local n = pz_k.len;
-    local m = ref_k.len;
-    if n == 0 || pz_lo.len != n || pz_hi.len != n || pz_fa.len != n
-        || ref_lo.len != m || ref_hi.len != m || ref_fa.len != m
-    {
-        OracleVerdict(status: -80, steps_matched: 0, diverge_index: -1, digest_w0: 0)
-    } else if n != m {
-        OracleVerdict(status: -81, steps_matched: 0, diverge_index: -1, digest_w0: 0)
-    } else if pz_exit != ref_exit {
-        OracleVerdict(status: -82, steps_matched: 0, diverge_index: -1, digest_w0: 0)
-    } else {
-        local cmp = loop {
-            initial i = 0;
-            initial err = 0;
-            initial bad_i = -1;
-            while i < n && err == 0;
-            local pk = lo_get(pz_k, i, -1);
-            local rk = lo_get(ref_k, i, -1);
-            local pl = lo_get(pz_lo, i, -1);
-            local rl = lo_get(ref_lo, i, -1);
-            local ph = lo_get(pz_hi, i, -1);
-            local rh = lo_get(ref_hi, i, -1);
-            local pf = lo_get(pz_fa, i, -1);
-            local rf = lo_get(ref_fa, i, -1);
-            if pk < 0 || pk > 4 || rk < 0 || rk > 4 || pl < 0 || pl > 4294967295 || ph < 0 || ph > 4294967295
-                || rl < 0 || rl > 4294967295 || rh < 0 || rh > 4294967295 || pf < 0 || rf < 0
-            {
-                err' = -80; bad_i' = i;
-            } else if pk != rk {
-                err' = -83; bad_i' = i;
-            } else if pf != rf || ((pk == 2 || pk == 3) && pf <= 0) {
-                err' = -84; bad_i' = i;
-            } else if pl != rl || ph != rh {
-                err' = if pk == 1 { -85 } else { -83 }; bad_i' = i;
-            } else {
-                err' = 0; bad_i' = -1;
-            };
-            i' = i + 1;
-        };
-        if cmp.err != 0 {
-            OracleVerdict(status: cmp.err, steps_matched: cmp.bad_i, diverge_index: cmp.bad_i, digest_w0: 0)
-        } else {
-            local d_pz = lo_trace_digest_blake3(pz_exit, pz_k, pz_lo, pz_hi, pz_fa);
-            local d_ref = lo_trace_digest_blake3(ref_exit, ref_k, ref_lo, ref_hi, ref_fa);
-            local exp_ok = expected_digest.len == 0 || lo_dig_eq(d_pz, expected_digest);
-            if !lo_dig_eq(d_pz, d_ref) || !exp_ok {
-                OracleVerdict(status: -86, steps_matched: n, diverge_index: -1, digest_w0: lo_get(d_pz, 0, 0))
-            } else {
-                OracleVerdict(status: 0, steps_matched: n, diverge_index: -1, digest_w0: lo_get(d_pz, 0, 0))
-            }
-        }
+  n = pz_k.len;
+  m = ref_k.len;
+  if n == 0
+    || pz_lo.len != n
+    || pz_hi.len != n
+    || pz_fa.len != n
+    || ref_lo.len != m
+    || ref_hi.len != m
+    || ref_fa.len != m { lo_verdict_err(-80, 0, -1) } else if n != m {
+    lo_verdict_err(-81, 0, -1)
+  } else if pz_exit != ref_exit { lo_verdict_err(-82, 0, -1) } else {
+    cmp = loop i {
+      initial .err = 0;
+      initial .bad_i = -1;
+      while i < n && err == 0;
+      pk = lo_get(pz_k, i, -1);
+      rk = lo_get(ref_k, i, -1);
+      pl = lo_get(pz_lo, i, -1);
+      rl = lo_get(ref_lo, i, -1);
+      ph = lo_get(pz_hi, i, -1);
+      rh = lo_get(ref_hi, i, -1);
+      pf = lo_get(pz_fa, i, -1);
+      rf = lo_get(ref_fa, i, -1);
+      u32m = 4294967295;
+      bad_range = pk < 0
+        || pk > 4
+        || rk < 0
+        || rk > 4
+        || pl < 0
+        || pl > u32m
+        || ph < 0
+        || ph > u32m
+        || rl < 0
+        || rl > u32m
+        || rh < 0
+        || rh > u32m
+        || pf < 0
+        || rf < 0;
+      if bad_range {
+        err' = -80;
+        bad_i' = i;
+      } else if pk != rk {
+        err' = -83;
+        bad_i' = i;
+      } else if pf != rf || (pk == 2 || pk == 3) && pf <= 0 {
+        err' = -84;
+        bad_i' = i;
+      } else if pl != rl || ph != rh {
+        err' = if pk == 1 then -85 else -83;
+        bad_i' = i;
+      };
+    };
+    if cmp.err != 0 { lo_verdict_err(cmp.err, cmp.bad_i, cmp.bad_i) } else {
+      d_pz = lo_trace_digest_blake3(pz_exit, pz_k, pz_lo, pz_hi, pz_fa);
+      d_ref = lo_trace_digest_blake3(ref_exit, ref_k, ref_lo, ref_hi, ref_fa);
+      exp_ok = expected_digest.len == 0 || lo_dig_eq(d_pz, expected_digest);
+      st = if !lo_dig_eq(d_pz, d_ref) || !exp_ok then -86 else 0;
+      OracleVerdict(status: st, steps_matched: n, diverge_index: -1, digest_w0: lo_get(d_pz, 0, 0))
     }
+  }
 }
 
 // --- 3. Pure-Zed Low-ZIR Reference Interpreter (Matching `native_x64`/`native_arm64` Opcodes) ---
-// Splits exact signed 64-bit two's-complement integer into `(lo_u32, hi_u32)`.
 
-local lo_i64_lo(x: int) -> int =
-    if x >= 0 { bitAnd(x, lo_u32_mask()) }
-    else { bitXor(bitAnd(-x - 1, lo_u32_mask()), lo_u32_mask()) };
+/// Returns the unsigned low 32-bit half of signed 64-bit two's-complement integer [x].
+local lo_i64_lo(x: int) -> int = if x >= 0 then bitAnd(x, lo_u32_mask()) else bitXor(
+  bitAnd(-x - 1, lo_u32_mask()),
+  lo_u32_mask(),
+);
 
-local lo_i64_hi(x: int) -> int =
-    if x >= 0 { bitAnd(shr(x, 32), lo_u32_mask()) }
-    else { bitXor(bitAnd(shr(-x - 1, 32), lo_u32_mask()), lo_u32_mask()) };
+/// Returns the unsigned high 32-bit half of signed 64-bit two's-complement integer [x].
+local lo_i64_hi(x: int) -> int = if x >= 0 then bitAnd(shr(x, 32), lo_u32_mask()) else bitXor(
+  bitAnd(shr(-x - 1, 32), lo_u32_mask()),
+  lo_u32_mask(),
+);
 
-local lo_from_u32_pair(lo: int, hi: int) -> int =
-    if hi < 2147483648 { hi * 4294967296 + lo }
-    else { (hi - 4294967296) * 4294967296 + lo };
+/// Reconstructs a signed 64-bit integer from unsigned 32-bit words [lo] and [hi].
+local lo_from_u32_pair(lo: int, hi: int) -> int = if hi < 2147483648 then hi * 4294967296 + lo else (hi
+  - 4294967296)
+  * 4294967296
+  + lo;
 
+/// Wraps exact integer [x] to signed 64-bit two's-complement arithmetic.
 local lo_wrap_i64(x: int) -> int = lo_from_u32_pair(lo_i64_lo(x), lo_i64_hi(x));
 
-// Exact truncating-toward-zero signed 64-bit division matching guarded x86-64 `cqo; idiv`
-// and guarded ARM64 `sdiv` (pre-checked for trap #101 div-by-zero and trap #102 i64::MIN / -1).
+/// Truncating-toward-zero signed 64-bit division `x / y` matching guarded x86-64 `idiv` and ARM64 `sdiv`.
 local lo_trunc_div_i64(x: int, y: int) -> int {
-    local ax = if x < 0 { -x } else { x };
-    local ay = if y < 0 { -y } else { y };
-    local q = (ax div ay) else #divByZero -> 0;
-    local signed_q = if (x < 0) != (y < 0) { -q } else { q };
-    lo_wrap_i64(signed_q)
+  ax = if x < 0 then -x else x;
+  ay = if y < 0 then -y else y;
+  q = ax div ay else #divByZero -> 0;
+  signed_q = if x < 0 != y < 0 then -q else q;
+  lo_wrap_i64(signed_q)
 }
 
-local lo_op_operands_ok(op: int, i: int, u0: int, u1: int, im: int, param_len: int) -> bool =
-    if op == 0 { true }
-    else if op == 1 { im >= 0 && im < param_len }
-    else if op == 2 || op == 3 || op == 4 || op == 5 || op == 6 || op == 11 || op == 12 || op == 13 {
-        u0 >= 0 && u0 < i && u1 >= 0 && u1 < i
-    } else if op == 7 {
-        u0 >= 0 && u0 < i && u1 >= 0 && u1 < i && im >= 0 && im < i
-    } else if op == 8 || op == 10 || op == 14 {
-        u0 >= 0 && u0 < i
-    } else {
-        false
-    };
+/// Checks SSA operand bounds for Low-ZIR opcode [op] at slot [i] with operands (`u0`, `u1`, `im`) and
+/// [param_len].
+local lo_op_operands_ok(op: int, i: int, u0: int, u1: int, im: int, param_len: int) -> bool = if op == 0 {
+  true
+} else if op == 1 { im >= 0 && im < param_len } else if op == 2
+  || op == 3
+  || op == 4
+  || op == 5
+  || op == 6
+  || op == 11
+  || op == 12
+  || op == 13 { u0 >= 0 && u0 < i && u1 >= 0 && u1 < i } else if op == 7 {
+  u0 >= 0 && u0 < i && u1 >= 0 && u1 < i && im >= 0 && im < i
+} else if op == 8 || op == 10 || op == 14 { u0 >= 0 && u0 < i } else { false };
 
-// Evaluates Low-ZIR opcodes `0..14` with exact 64-bit wrapping and traps (`101=div0`, `102=MIN/-1`).
+/// Evaluates one non-trapping Low-ZIR opcode [op] with operands (`x`, `y`, `im`), [params], and [vals].
+local lo_eval_op(op: int, x: int, y: int, im: int, params: Vec(int), vals: Vec(int)) -> int = lo_wrap_i64(
+  match op {
+    0 -> im,
+    1 -> lo_get(params, im, 0),
+    2 -> x + y,
+    3 -> x - y,
+    4 -> x * y,
+    5 -> lo_trunc_div_i64(x, y),
+    6 -> if x == y then 1 else 0,
+    7 -> if x != 0 then y else lo_get(vals, im, 0),
+    8 -> 0,
+    10 -> x,
+    11 -> lo_from_u32_pair(bitAnd(lo_i64_lo(x), lo_i64_lo(y)), bitAnd(lo_i64_hi(x), lo_i64_hi(y))),
+    12 -> lo_from_u32_pair(bitOr(lo_i64_lo(x), lo_i64_lo(y)), bitOr(lo_i64_hi(x), lo_i64_hi(y))),
+    13 -> lo_from_u32_pair(bitXor(lo_i64_lo(x), lo_i64_lo(y)), bitXor(lo_i64_hi(x), lo_i64_hi(y))),
+    _ -> -x,
+  },
+);
+
+/// Evaluates Low-ZIR opcodes `0..=14` with exact 64-bit wrapping and traps (`101=div0`, `102=MIN/-1`).
 lo_eval_low_zir_trace(
-    ops: Vec(int), a0: Vec(int), a1: Vec(int), imm: Vec(int), params: Vec(int),
+  ops: Vec(int),
+  a0: Vec(int),
+  a1: Vec(int),
+  imm: Vec(int),
+  params: Vec(int),
 ) -> LowZirTrace {
-    local n = ops.len;
-    if n <= 0 || a0.len != n || a1.len != n || imm.len != n {
-        LowZirTrace(status: -80, exit_code: 1, kinds: [], val_lo: [], val_hi: [], fail_atoms: [])
-    } else {
-        local st = loop {
-            initial i = 0;
-            initial vals: Vec(int) = [];
-            initial ks: Vec(int) = [];
-            initial vlo: Vec(int) = [];
-            initial vhi: Vec(int) = [];
-            initial fas: Vec(int) = [];
-            initial done = false;
-            initial err = 0;
-            initial exit_c = 0;
-            while i < n && !done && err == 0;
-            local op = lo_get(ops, i, -1);
-            local u0 = lo_get(a0, i, -1);
-            local u1 = lo_get(a1, i, -1);
-            local im = lo_get(imm, i, 0);
-            if !lo_op_operands_ok(op, i, u0, u1, im, params.len) {
-                vals' = vals; ks' = ks; vlo' = vlo; vhi' = vhi; fas' = fas;
-                done' = false; err' = -80; exit_c' = 1;
-            } else {
-                local x = if u0 >= 0 && u0 < vals.len { lo_get(vals, u0, 0) } else { 0 };
-                local y = if u1 >= 0 && u1 < vals.len { lo_get(vals, u1, 0) } else { 0 };
-                if op == 5 && y == 0 {
-                    vals' = vals.push(0);
-                    ks' = ks.push(2); vlo' = vlo.push(0); vhi' = vhi.push(0); fas' = fas.push(101);
-                    done' = true; err' = 0; exit_c' = 101;
-                } else if op == 5 && x == -9223372036854775807 - 1 && y == -1 {
-                    vals' = vals.push(0);
-                    ks' = ks.push(2); vlo' = vlo.push(0); vhi' = vhi.push(0); fas' = fas.push(102);
-                    done' = true; err' = 0; exit_c' = 102;
-                } else {
-                    local raw_res = if op == 0 { im }
-                        else if op == 1 { lo_get(params, im, 0) }
-                        else if op == 2 { x + y }
-                        else if op == 3 { x - y }
-                        else if op == 4 { x * y }
-                        else if op == 5 { lo_trunc_div_i64(x, y) }
-                        else if op == 6 { if x == y { 1 } else { 0 } }
-                        else if op == 7 { if x != 0 { y } else { lo_get(vals, im, 0) } }
-                        else if op == 8 { 0 }
-                        else if op == 10 { x }
-                        else if op == 11 { lo_from_u32_pair(bitAnd(lo_i64_lo(x), lo_i64_lo(y)), bitAnd(lo_i64_hi(x), lo_i64_hi(y))) }
-                        else if op == 12 { lo_from_u32_pair(bitOr(lo_i64_lo(x), lo_i64_lo(y)), bitOr(lo_i64_hi(x), lo_i64_hi(y))) }
-                        else if op == 13 { lo_from_u32_pair(bitXor(lo_i64_lo(x), lo_i64_lo(y)), bitXor(lo_i64_hi(x), lo_i64_hi(y))) }
-                        else { -x };
-                    local res = lo_wrap_i64(raw_res);
-                    vals' = vals.push(res);
-                    ks' = ks.push(0); vlo' = vlo.push(lo_i64_lo(res)); vhi' = vhi.push(lo_i64_hi(res)); fas' = fas.push(0);
-                    done' = op == 10; err' = 0; exit_c' = 0;
-                };
-            };
-            i' = i + 1;
-        };
-        if st.err != 0 || !st.done {
-            LowZirTrace(status: -80, exit_code: 1, kinds: [], val_lo: [], val_hi: [], fail_atoms: [])
+  n = ops.len;
+  if n <= 0 || a0.len != n || a1.len != n || imm.len != n {
+    LowZirTrace(status: -80, exit_code: 1, kinds: [], val_lo: [], val_hi: [], fail_atoms: [])
+  } else {
+    st = loop i {
+      initial vals: Vec(int) = [];
+      initial .ks: Vec(int) = [];
+      initial .vlo: Vec(int) = [];
+      initial .vhi: Vec(int) = [];
+      initial .fas: Vec(int) = [];
+      initial .done = false;
+      initial .err = 0;
+      initial .exit_c = 0;
+      while i < n && !done && err == 0;
+      op = lo_get(ops, i, -1);
+      u0 = lo_get(a0, i, -1);
+      u1 = lo_get(a1, i, -1);
+      im = lo_get(imm, i, 0);
+      if !lo_op_operands_ok(op, i, u0, u1, im, params.len) {
+        err' = -80;
+        exit_c' = 1;
+      } else {
+        x = if u0 >= 0 && u0 < vals.len then lo_get(vals, u0, 0) else 0;
+        y = if u1 >= 0 && u1 < vals.len then lo_get(vals, u1, 0) else 0;
+        trap = if op == 5 && y == 0 then 101 else if op == 5
+          && x == -9223372036854775807 - 1
+          && y == -1 then 102 else 0;
+        if trap != 0 {
+          vals' = vals.push(0);
+          ks' = ks.push(2);
+          vlo' = vlo.push(0);
+          vhi' = vhi.push(0);
+          fas' = fas.push(trap);
+          done' = true;
+          exit_c' = trap;
         } else {
-            LowZirTrace(status: 0, exit_code: st.exit_c, kinds: st.ks, val_lo: st.vlo, val_hi: st.vhi, fail_atoms: st.fas)
-        }
+          res = lo_eval_op(op, x, y, im, params, vals);
+          vals' = vals.push(res);
+          ks' = ks.push(0);
+          vlo' = vlo.push(lo_i64_lo(res));
+          vhi' = vhi.push(lo_i64_hi(res));
+          fas' = fas.push(0);
+          done' = op == 10;
+        };
+      };
+    };
+    if st.err != 0 || !st.done {
+      LowZirTrace(status: -80, exit_code: 1, kinds: [], val_lo: [], val_hi: [], fail_atoms: [])
+    } else {
+      LowZirTrace(
+        status: 0,
+        exit_code: st.exit_c,
+        kinds: st.ks,
+        val_lo: st.vlo,
+        val_hi: st.vhi,
+        fail_atoms: st.fas,
+      )
     }
+  }
 }
 
+/// Verifies `-0.0` vs `+0.0` distinction, canonical `NaN`, and [lo_eval_low_zir_trace]; returns `4` on pass.
 lo_self_check() -> int {
-    // Compare +0.0 vs -0.0 (hi_u32 = 0 vs 2147483648 = 0x8000_0000) and canonical NaN (0x7FF8_0000)
-    local empty_v: Vec(int) = [];
-    local v_eq = lo_compare_traces(0, [0, 1, 1], [42, 0, 0], [0, 2147483648, 2146959360], [0, 0, 0], 0, [0, 1, 1], [42, 0, 0], [0, 2147483648, 2146959360], [0, 0, 0], empty_v);
-    local v_neg0 = lo_compare_traces(0, [1], [0], [2147483648], [0], 0, [1], [0], [0], [0], empty_v);
-    local tr = lo_eval_low_zir_trace([1, 1, 2, 10], [0, 0, 0, 2], [0, 0, 1, 0], [0, 1, 0, 0], [17, 25]);
-    if v_eq.status == 0 && v_neg0.status == -85 && tr.status == 0 && lo_get(tr.val_lo, 3, 0) == 42 { 4 } else { -1 }
+  ev: Vec(int) = [];
+  ks = [0, 1, 1];
+  los = [42, 0, 0];
+  his = [0, 2147483648, 2146959360];
+  fas = [0, 0, 0];
+  v_eq = lo_compare_traces(0, ks, los, his, fas, 0, ks, los, his, fas, ev);
+  v_neg0 = lo_compare_traces(0, [1], [0], [2147483648], [0], 0, [1], [0], [0], [0], ev);
+  tr = lo_eval_low_zir_trace([1, 1, 2, 10], [0, 0, 0, 2], [0, 0, 1, 0], [0, 1, 0, 0], [17, 25]);
+  if v_eq.status == 0
+    && v_neg0.status == -85
+    && tr.status == 0
+    && lo_get(tr.val_lo, 3, 0) == 42 then 4 else -1
 }
 
+/// Entry point invoking [lo_self_check].
 main() -> int = lo_self_check();

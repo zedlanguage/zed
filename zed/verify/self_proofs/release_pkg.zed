@@ -1,416 +1,477 @@
-// Static single-binary release packaging verifier (`R9-02c/self-proofs`):
-//   1. Exact official single-chunk + multi-chunk BLAKE3-256 (`rp_blake3_256`) matching Rust `blake3`
-//   2. Real ELF64 (`0x7F "ELF"`) / Mach-O 64 (`0xFEEDFACF`) container & zero `DT_RPATH`/`DT_RUNPATH` check
-//   3. Exact case-insensitive `COMPILER_SYMBOL_DENYLIST` scan across BOTH `defined` & `undefined` symbols
-//   4. Strict `< 1 MB` (`1,048,576 B`) standalone binary size budget, reproducible mtime/uid/gid/perm
-//      normalization, `zed.release.json` manifest BLAKE3 digest & `zed.pins` cryptographic binding
-//   5. `O(1)` zero-allocation (`ExpectZero` `0 -> 0 B`) open-addressed release-manifest & denylist lookup
+//! Static single-binary release packaging verifier (`zed/verify/self_proofs/release_pkg.zed`,
+//! `PortCaps = []`).
+//!
+//! Provides official single-chunk and Merkle-tree BLAKE3-256 ([rp_blake3_256]), ELF64/Mach-O 64 container and
+//! zero-RPATH validation ([rp_verify_container_header]), case-insensitive `COMPILER_SYMBOL_DENYLIST` scanning
+//! ([rp_check_symbols_clean]), full `< 1 MB` release verification ([rp_verify_release_pkg]), and `O(1)`
+//! zero-allocation open-addressed manifest and denylist lookup ([rp_o1_lookup_manifest_and_denylist]).
 
-struct ReleasePkgVerdict {
-    status: int,
-    binary_size: int,
-    symbols_checked: int,
-    digest_w0: int,
-}
+/// Release packaging audit verdict returned by [rp_verify_release_pkg].
+struct ReleasePkgVerdict { status: int, binary_size: int, symbols_checked: int, digest_w0: int }
 
+/// Reads `v[idx]`, returning [def] on [#outOfBounds].
 local rp_get(v: Vec(int), idx: int, def: int) -> int = v[idx] else #outOfBounds -> def;
-local rp_set(v: Vec(int), idx: int, val: int) -> Vec(int) = v.set(idx, val) else #outOfBounds -> v;
-local rp_u32_mask() -> int = 4294967295;
-local rp_u32_add(a: int, b: int) -> int = bitAnd(a + b, rp_u32_mask());
-local rp_u32_rotr(x: int, r: int[0..=32]) -> int = bitAnd(bitOr(shr(bitAnd(x, rp_u32_mask()), r), shl(bitAnd(x, rp_u32_mask()), 32 - r)), rp_u32_mask());
 
-local rp_fill(n: int, val: int) -> Vec(int) = loop {
-    initial i = 0;
-    initial out: Vec(int) = [];
-    while i < n;
-    out' = out.push(val);
-    i' = i + 1;
-}.out;
+/// Updates `v[idx]` to [val] with Perceus `RC=1` in-place reuse when [idx] is in range.
+local rp_set(v: Vec(int), idx: int, val: int) -> Vec(int) = if idx >= 0 && idx < v.len {
+  v.set(idx, val) else #outOfBounds -> []
+} else { v };
+
+/// Returns the 32-bit unsigned mask (`0xFFFF_FFFF`).
+local rp_u32_mask() -> int = 4294967295;
+
+/// Adds [a] and [b] modulo `2^32`.
+local rp_u32_add(a: int, b: int) -> int = bitAnd(a + b, rp_u32_mask());
+
+/// Rotates 32-bit word [x] right by [r] bits (`0..=32`).
+local rp_u32_rotr(x: int, r: int[0..=32]) -> int {
+  v = bitAnd(x, rp_u32_mask());
+  bitAnd(bitOr(shr(v, r), shl(v, 32 - r)), rp_u32_mask())
+}
 
 // --- 1. Official BLAKE3-256 (Single-Chunk + Multi-Chunk Merkle Tree) ---
 
-local rp_b3_iv() -> Vec(int) = [1779033703, 3144134277, 1013904242, 2773480762, 1359893119, 2600822924, 528734635, 1541459225];
+/// Returns the 8-word standard BLAKE3 initialization vector.
+local rp_b3_iv() -> Vec(int) = [
+  1779033703,
+  3144134277,
+  1013904242,
+  2773480762,
+  1359893119,
+  2600822924,
+  528734635,
+  1541459225,
+];
+
+/// Returns the 16-entry BLAKE3 message-word permutation table.
 local rp_b3_perm() -> Vec(int) = [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8];
 
+/// BLAKE3 quarter-round `G` mixing slots (`a`, `b`, `c`, `d`) in [st] with words [mx] and [my].
 local rp_b3_g(st: Vec(int), a: int, b: int, c: int, d: int, mx: int, my: int) -> Vec(int) {
-    local va1 = rp_u32_add(rp_u32_add(rp_get(st, a, 0), rp_get(st, b, 0)), mx);
-    local vd1 = rp_u32_rotr(bitXor(rp_get(st, d, 0), va1), 16);
-    local vc1 = rp_u32_add(rp_get(st, c, 0), vd1);
-    local vb1 = rp_u32_rotr(bitXor(rp_get(st, b, 0), vc1), 12);
-    local va2 = rp_u32_add(rp_u32_add(va1, vb1), my);
-    local vd2 = rp_u32_rotr(bitXor(vd1, va2), 8);
-    local vc2 = rp_u32_add(vc1, vd2);
-    local vb2 = rp_u32_rotr(bitXor(vb1, vc2), 7);
-    rp_set(rp_set(rp_set(rp_set(st, a, va2), b, vb2), c, vc2), d, vd2)
+  va1 = rp_u32_add(rp_u32_add(rp_get(st, a, 0), rp_get(st, b, 0)), mx);
+  vd1 = rp_u32_rotr(bitXor(rp_get(st, d, 0), va1), 16);
+  vc1 = rp_u32_add(rp_get(st, c, 0), vd1);
+  vb1 = rp_u32_rotr(bitXor(rp_get(st, b, 0), vc1), 12);
+  va2 = rp_u32_add(rp_u32_add(va1, vb1), my);
+  vd2 = rp_u32_rotr(bitXor(vd1, va2), 8);
+  vc2 = rp_u32_add(vc1, vd2);
+  vb2 = rp_u32_rotr(bitXor(vb1, vc2), 7);
+  rp_set(rp_set(rp_set(rp_set(st, a, va2), b, vb2), c, vc2), d, vd2)
 }
 
+/// Runs one full column-plus-diagonal BLAKE3 round on state [st] with message words [m].
 local rp_b3_round(st: Vec(int), m: Vec(int)) -> Vec(int) {
-    local s1 = rp_b3_g(st, 0, 4, 8, 12, rp_get(m, 0, 0), rp_get(m, 1, 0));
-    local s2 = rp_b3_g(s1, 1, 5, 9, 13, rp_get(m, 2, 0), rp_get(m, 3, 0));
-    local s3 = rp_b3_g(s2, 2, 6, 10, 14, rp_get(m, 4, 0), rp_get(m, 5, 0));
-    local s4 = rp_b3_g(s3, 3, 7, 11, 15, rp_get(m, 6, 0), rp_get(m, 7, 0));
-    local s5 = rp_b3_g(s4, 0, 5, 10, 15, rp_get(m, 8, 0), rp_get(m, 9, 0));
-    local s6 = rp_b3_g(s5, 1, 6, 11, 12, rp_get(m, 10, 0), rp_get(m, 11, 0));
-    local s7 = rp_b3_g(s6, 2, 7, 8, 13, rp_get(m, 12, 0), rp_get(m, 13, 0));
-    rp_b3_g(s7, 3, 4, 9, 14, rp_get(m, 14, 0), rp_get(m, 15, 0))
+  s1 = rp_b3_g(st, 0, 4, 8, 12, rp_get(m, 0, 0), rp_get(m, 1, 0));
+  s2 = rp_b3_g(s1, 1, 5, 9, 13, rp_get(m, 2, 0), rp_get(m, 3, 0));
+  s3 = rp_b3_g(s2, 2, 6, 10, 14, rp_get(m, 4, 0), rp_get(m, 5, 0));
+  s4 = rp_b3_g(s3, 3, 7, 11, 15, rp_get(m, 6, 0), rp_get(m, 7, 0));
+  s5 = rp_b3_g(s4, 0, 5, 10, 15, rp_get(m, 8, 0), rp_get(m, 9, 0));
+  s6 = rp_b3_g(s5, 1, 6, 11, 12, rp_get(m, 10, 0), rp_get(m, 11, 0));
+  s7 = rp_b3_g(s6, 2, 7, 8, 13, rp_get(m, 12, 0), rp_get(m, 13, 0));
+  rp_b3_g(s7, 3, 4, 9, 14, rp_get(m, 14, 0), rp_get(m, 15, 0))
 }
 
+/// Permutes 16-word message schedule [m] via [rp_b3_perm].
 local rp_b3_permute(m: Vec(int)) -> Vec(int) {
-    local perm = rp_b3_perm();
-    loop {
-        initial i = 0;
-        initial out = rp_fill(16, 0);
-        while i < 16;
-        out' = rp_set(out, i, rp_get(m, rp_get(perm, i, 0), 0));
-        i' = i + 1;
-    }.out
+  perm = rp_b3_perm();
+  for i in 0..<16 { rp_get(m, rp_get(perm, i, 0), 0) }
 }
 
+/// Combines two 8-word chaining values [left] and [right] into a 16-word parent block.
+local rp_b3_pair(left: Vec(int), right: Vec(int)) -> Vec(int) = for i in 0..<16 {
+  if i < 8 then rp_get(left, i, 0) else rp_get(right, i - 8, 0)
+};
+
+/// 7-round BLAKE3 compression over chaining value [cv], block [bw], counter [ctr], [blen], and [flags].
 local rp_b3_compress8(cv: Vec(int), bw: Vec(int), ctr: int, blen: int, flags: int) -> Vec(int) {
-    local iv = rp_b3_iv();
-    local st0 = [
-        rp_get(cv, 0, 0), rp_get(cv, 1, 0), rp_get(cv, 2, 0), rp_get(cv, 3, 0),
-        rp_get(cv, 4, 0), rp_get(cv, 5, 0), rp_get(cv, 6, 0), rp_get(cv, 7, 0),
-        rp_get(iv, 0, 0), rp_get(iv, 1, 0), rp_get(iv, 2, 0), rp_get(iv, 3, 0),
-        bitAnd(ctr, rp_u32_mask()), bitAnd(shr(ctr, 32), rp_u32_mask()), blen, flags,
-    ];
-    local r7 = loop {
-        initial r = 0;
-        initial st = st0;
-        initial mw = bw;
-        while r < 7;
-        st' = rp_b3_round(st, mw);
-        mw' = if r < 6 { rp_b3_permute(mw) } else { mw };
-        r' = r + 1;
-    }.st;
-    loop {
-        initial i = 0;
-        initial out: Vec(int) = [];
-        while i < 8;
-        out' = out.push(bitXor(rp_get(r7, i, 0), rp_get(r7, i + 8, 0)));
-        i' = i + 1;
-    }.out
+  iv = rp_b3_iv();
+  st0 = for i in 0..<16 {
+    if i < 8 then rp_get(cv, i, 0) else if i < 12 then rp_get(iv, i - 8, 0) else if i == 12 then bitAnd(
+      ctr,
+      rp_u32_mask(),
+    ) else if i == 13 then bitAnd(shr(ctr, 32), rp_u32_mask()) else if i == 14 then blen else flags
+  };
+  r7 = loop r {
+    initial .st = st0;
+    initial mw = bw;
+    while r < 7;
+    st' = rp_b3_round(st, mw);
+    if r < 6 {
+      mw' = rp_b3_permute(mw);
+    };
+  }.st;
+  for i in 0..<8 { bitXor(rp_get(r7, i, 0), rp_get(r7, i + 8, 0)) }
 }
 
-local rp_b3_words(bs: Vec(int), start: int, count: int) -> Vec(int) = loop {
-    initial wi = 0;
-    initial out: Vec(int) = [];
-    while wi < 16;
-    local base = wi * 4;
-    local b0 = if base < count { bitAnd(rp_get(bs, start + base, 0), 255) } else { 0 };
-    local b1 = if base + 1 < count { bitAnd(rp_get(bs, start + base + 1, 0), 255) } else { 0 };
-    local b2 = if base + 2 < count { bitAnd(rp_get(bs, start + base + 2, 0), 255) } else { 0 };
-    local b3 = if base + 3 < count { bitAnd(rp_get(bs, start + base + 3, 0), 255) } else { 0 };
-    out' = out.push(bitOr(bitOr(b0, shl(b1, 8)), bitOr(shl(b2, 16), shl(b3, 24))));
-    wi' = wi + 1;
+/// Packs up to 64 bytes (`count`) starting at [start] in [bs] into 16 little-endian 32-bit words.
+local rp_b3_words(bs: Vec(int), start: int, count: int) -> Vec(int) = loop wi {
+  initial .out: Vec(int) = [];
+  while wi < 16;
+  base = wi * 4;
+  b0 = if base < count then bitAnd(rp_get(bs, start + base, 0), 255) else 0;
+  b1 = if base + 1 < count then bitAnd(rp_get(bs, start + base + 1, 0), 255) else 0;
+  b2 = if base + 2 < count then bitAnd(rp_get(bs, start + base + 2, 0), 255) else 0;
+  b3 = if base + 3 < count then bitAnd(rp_get(bs, start + base + 3, 0), 255) else 0;
+  out' = out.push(bitOr(bitOr(b0, shl(b1, 8)), bitOr(shl(b2, 16), shl(b3, 24))));
 }.out;
 
-// Computes official single-chunk or Merkle-tree BLAKE3-256 returning 8 little-endian `u32` words.
+/// Computes official single-chunk or Merkle-tree BLAKE3-256 over [msg], returning 8 little-endian `u32`
+/// words.
 rp_blake3_256(msg: Vec(int)) -> Vec(int) {
-    local iv = rp_b3_iv();
-    local total = msg.len;
-    if total <= 1024 {
-        local nblk = if total == 0 { 1 } else { (total + 63) div 64 };
-        loop {
-            initial bi = 0;
-            initial cv = iv;
-            while bi < nblk;
-            local off = bi * 64;
-            local blen = if total == 0 { 0 } else { min(64, total - off) };
-            local f1 = if bi == 0 { 1 } else { 0 };
-            local f2 = if bi + 1 == nblk { bitOr(bitOr(f1, 2), 8) } else { f1 };
-            cv' = rp_b3_compress8(cv, rp_b3_words(msg, off, blen), 0, blen, f2);
-            bi' = bi + 1;
-        }.cv
-    } else {
-        local nchk = (total + 1023) div 1024;
-        local st = loop {
-            initial ci = 0;
-            initial stk: Vec(Vec(int)) = [];
-            while ci < nchk;
-            local coff = ci * 1024;
-            local clen = min(1024, total - coff);
-            local nblk = (clen + 63) div 64;
-            local ccv = loop {
-                initial bi = 0;
-                initial cv = iv;
-                while bi < nblk;
-                local boff = coff + bi * 64;
-                local blen = min(64, (coff + clen) - boff);
-                local f1 = if bi == 0 { 1 } else { 0 };
-                local f2 = if bi + 1 == nblk { bitOr(f1, 2) } else { f1 };
-                cv' = rp_b3_compress8(cv, rp_b3_words(msg, boff, blen), ci, blen, f2);
-                bi' = bi + 1;
-            }.cv;
-            local nstk = if ci + 1 == nchk {
-                stk.push(ccv)
-            } else {
-                local red = loop {
-                    initial cur = ccv;
-                    initial tc = ci + 1;
-                    initial s = stk;
-                    while (tc mod 2) == 0 && s.len > 0;
-                    local top = s.len - 1;
-                    local left = s[top] else #outOfBounds -> iv;
-                    cur' = rp_b3_compress8(iv, left.concat(cur), 0, 64, 4);
-                    s' = s.slice(0, top);
-                    tc' = tc div 2;
-                };
-                red.s.push(red.cur)
-            };
-            stk' = nstk;
-            ci' = ci + 1;
+  iv = rp_b3_iv();
+  total = msg.len;
+  if total <= 1024 {
+    nblk = if total == 0 then 1 else (total + 63) div 64;
+    loop bi {
+      initial .cv = iv;
+      while bi < nblk;
+      off = bi * 64;
+      blen = if total == 0 then 0 else min(64, total - off);
+      f1 = if bi == 0 then 1 else 0;
+      f2 = if bi + 1 == nblk then bitOr(bitOr(f1, 2), 8) else f1;
+      cv' = rp_b3_compress8(cv, rp_b3_words(msg, off, blen), 0, blen, f2);
+    }.cv
+  } else {
+    nchk = (total + 1023) div 1024;
+    fstk = loop ci {
+      initial .stk: Vec(Vec(int)) = [];
+      while ci < nchk;
+      coff = ci * 1024;
+      clen = min(1024, total - coff);
+      nblk = (clen + 63) div 64;
+      ccv = loop bi {
+        initial .cv = iv;
+        while bi < nblk;
+        boff = coff + bi * 64;
+        blen = min(64, coff + clen - boff);
+        f1 = if bi == 0 then 1 else 0;
+        f2 = if bi + 1 == nblk then bitOr(f1, 2) else f1;
+        cv' = rp_b3_compress8(cv, rp_b3_words(msg, boff, blen), ci, blen, f2);
+      }.cv;
+      stk' = if ci + 1 == nchk { stk.push(ccv) } else {
+        red = loop {
+          initial .cur = ccv;
+          initial tc = ci + 1;
+          initial .s = stk;
+          while tc mod 2 == 0 && s.len > 0;
+          top = s.len - 1;
+          left = s[top] else #outOfBounds -> iv;
+          cur' = rp_b3_compress8(iv, rp_b3_pair(left, cur), 0, 64, 4);
+          s' = s.slice(0, top);
+          tc' = tc div 2;
         };
-        local fstk = st.stk;
-        local r0 = fstk[fstk.len - 1] else #outOfBounds -> iv;
-        loop {
-            initial idx = fstk.len - 2;
-            initial right = r0;
-            while idx >= 0;
-            local left = fstk[idx] else #outOfBounds -> iv;
-            local fl = if idx == 0 { 12 } else { 4 };
-            right' = rp_b3_compress8(iv, left.concat(right), 0, 64, fl);
-            idx' = idx - 1;
-        }.right
-    }
+        red.s.push(red.cur)
+      };
+    }.stk;
+    r0 = fstk[fstk.len - 1] else #outOfBounds -> iv;
+    loop {
+      initial idx = fstk.len - 2;
+      initial .right = r0;
+      while idx >= 0;
+      left = fstk[idx] else #outOfBounds -> iv;
+      fl = if idx == 0 then 12 else 4;
+      right' = rp_b3_compress8(iv, rp_b3_pair(left, right), 0, 64, fl);
+      idx' = idx - 1;
+    }.right
+  }
 }
 
-rp_digest_eq(a: Vec(int), b: Vec(int)) -> bool {
-    if a.len != 8 || b.len != 8 {
-        false
-    } else {
-        loop {
-            initial i = 0;
-            initial ok = true;
-            while i < 8 && ok;
-            ok' = rp_get(a, i, -1) == rp_get(b, i, -2);
-            i' = i + 1;
-        }.ok
-    }
-}
+/// Returns `true` iff 8-word digests [a] and [b] are identical.
+rp_digest_eq(a: Vec(int), b: Vec(int)) -> bool = if a.len != 8 || b.len != 8 { false } else {
+  loop i {
+    initial .ok = true;
+    while i < 8 && ok;
+    ok' = rp_get(a, i, -1) == rp_get(b, i, -2);
+  }.ok
+};
 
 // --- 2. Case-Insensitive Exact `COMPILER_SYMBOL_DENYLIST` Scanner ---
-// Matches all 16 patterns in `crates/zed-codegen/src/obj_emit.rs::COMPILER_SYMBOL_DENYLIST`.
 
-local rp_lower(b: int) -> int = if b >= 65 && b <= 90 { b + 32 } else { b };
+/// Lowercases ASCII uppercase byte [b] (`A..=Z` -> `a..=z`).
+local rp_lower(b: int) -> int = if b >= 65 && b <= 90 then b + 32 else b;
 
-local rp_match_at(buf: Vec(int), pos: int, end_p: int, pat: Vec(int)) -> bool {
-    if pos + pat.len > end_p {
-        false
-    } else {
-        loop {
-            initial k = 0;
-            initial ok = true;
-            while k < pat.len && ok;
-            ok' = rp_lower(rp_get(buf, pos + k, -1)) == rp_get(pat, k, -2);
-            k' = k + 1;
-        }.ok
-    }
-}
+/// Case-insensitively matches ASCII pattern [pat] at [pos] within `buf[pos..<end_p]`.
+local rp_match_at(buf: Vec(int), pos: int, end_p: int, pat: Vec(int)) -> bool = if pos + pat.len > end_p {
+  false
+} else {
+  loop k {
+    initial .ok = true;
+    while k < pat.len && ok;
+    ok' = rp_lower(rp_get(buf, pos + k, -1)) == rp_get(pat, k, -2);
+  }.ok
+};
 
-// Matches all 16 ASCII lowercase denylist substrings (`cranelift`, `emit_dwarf5`, `gimli*`, `zed_*`).
+/// Matches all 16 ASCII lowercase `COMPILER_SYMBOL_DENYLIST` substrings at [pos] inside `buf[..<end_p]`.
 local rp_is_denied_at(buf: Vec(int), pos: int, end_p: int) -> bool {
-    local c0 = rp_lower(rp_get(buf, pos, 0));
-    if c0 == 99 {
-        rp_match_at(buf, pos, end_p, [99, 114, 97, 110, 101, 108, 105, 102, 116])
-    } else if c0 == 101 {
-        rp_match_at(buf, pos, end_p, [101, 109, 105, 116, 95, 100, 119, 97, 114, 102, 53])
-    } else if c0 == 103 {
-        rp_match_at(buf, pos, end_p, [103, 105, 109, 108, 105, 53, 119, 114, 105, 116, 101])
-            || rp_match_at(buf, pos, end_p, [103, 105, 109, 108, 105, 58, 58, 119, 114, 105, 116, 101])
-    } else if c0 == 122 && rp_match_at(buf, pos, end_p, [122, 101, 100, 95]) {
-        local p = pos + 4;
-        rp_match_at(buf, p, end_p, [107, 101, 114, 110, 101, 108])
-            || rp_match_at(buf, p, end_p, [99, 104, 101, 99, 107])
-            || rp_match_at(buf, p, end_p, [122, 105, 114])
-            || rp_match_at(buf, p, end_p, [115, 121, 110, 116, 97, 120])
-            || rp_match_at(buf, p, end_p, [116, 121, 112, 101, 115])
-            || rp_match_at(buf, p, end_p, [115, 116, 97, 103, 101])
-            || rp_match_at(buf, p, end_p, [111, 112, 116])
-            || rp_match_at(buf, p, end_p, [118, 101, 114, 105, 102, 121])
-            || rp_match_at(buf, p, end_p, [100, 111, 109, 97, 105, 110, 115])
-            || rp_match_at(buf, p, end_p, [114, 101, 115, 111, 108, 118, 101])
-            || rp_match_at(buf, p, end_p, [112, 97, 114, 115, 101, 114])
-            || rp_match_at(buf, p, end_p, [99, 111, 100, 101, 103, 101, 110])
-    } else {
-        false
-    }
+  c0 = rp_lower(rp_get(buf, pos, 0));
+  if c0 == 99 { rp_match_at(buf, pos, end_p, [99, 114, 97, 110, 101, 108, 105, 102, 116]) } else if c0
+    == 101 { rp_match_at(buf, pos, end_p, [101, 109, 105, 116, 95, 100, 119, 97, 114, 102, 53]) } else if c0
+    == 103 {
+    rp_match_at(buf, pos, end_p, [103, 105, 109, 108, 105, 53, 119, 114, 105, 116, 101])
+      || rp_match_at(buf, pos, end_p, [103, 105, 109, 108, 105, 58, 58, 119, 114, 105, 116, 101])
+  } else if c0 == 122 && rp_match_at(buf, pos, end_p, [122, 101, 100, 95]) {
+    p = pos + 4;
+    rp_match_at(buf, p, end_p, [107, 101, 114, 110, 101, 108])
+      || rp_match_at(buf, p, end_p, [99, 104, 101, 99, 107])
+      || rp_match_at(buf, p, end_p, [122, 105, 114])
+      || rp_match_at(buf, p, end_p, [115, 121, 110, 116, 97, 120])
+      || rp_match_at(buf, p, end_p, [116, 121, 112, 101, 115])
+      || rp_match_at(buf, p, end_p, [115, 116, 97, 103, 101])
+      || rp_match_at(buf, p, end_p, [111, 112, 116])
+      || rp_match_at(buf, p, end_p, [118, 101, 114, 105, 102, 121])
+      || rp_match_at(buf, p, end_p, [100, 111, 109, 97, 105, 110, 115])
+      || rp_match_at(buf, p, end_p, [114, 101, 115, 111, 108, 118, 101])
+      || rp_match_at(buf, p, end_p, [112, 97, 114, 115, 101, 114])
+      || rp_match_at(buf, p, end_p, [99, 111, 100, 101, 103, 101, 110])
+  } else { false }
 }
 
-// Scans CSR-packed symbol table (`sym_off`, `sym_bytes`); returns checked symbol count or `-73` on leak.
+/// Scans CSR-packed symbol table (`sym_off`, `sym_bytes`); returns checked symbol count or `-73` on leak
+/// (`-70` malformed).
 rp_check_symbols_clean(sym_off: Vec(int), sym_bytes: Vec(int)) -> int {
-    if sym_off.len == 0 {
-        if sym_bytes.len == 0 { 0 } else { -70 }
-    } else {
-        local ns = sym_off.len - 1;
-        if rp_get(sym_off, 0, -1) != 0 || rp_get(sym_off, ns, -1) != sym_bytes.len {
-            -70
+  if sym_off.len == 0 { if sym_bytes.len == 0 then 0 else -70 } else {
+    ns = sym_off.len - 1;
+    if rp_get(sym_off, 0, -1) != 0 || rp_get(sym_off, ns, -1) != sym_bytes.len { -70 } else {
+      st = loop s {
+        initial .leaked = false;
+        initial .bad_off = false;
+        while s < ns && !leaked && !bad_off;
+        a = rp_get(sym_off, s, 0);
+        b = rp_get(sym_off, s + 1, 0);
+        if b < a {
+          bad_off' = true;
         } else {
-            local st = loop {
-                initial s = 0;
-                initial leaked = false;
-                initial bad_off = false;
-                while s < ns && !leaked && !bad_off;
-                local a = rp_get(sym_off, s, 0);
-                local b = rp_get(sym_off, s + 1, 0);
-                if b < a {
-                    bad_off' = true; leaked' = false;
-                } else {
-                    local hit = loop {
-                        initial p = a;
-                        initial found = false;
-                        while p < b && !found;
-                        found' = rp_is_denied_at(sym_bytes, p, b);
-                        p' = p + 1;
-                    };
-                    bad_off' = false; leaked' = hit.found;
-                };
-                s' = s + 1;
-            };
-            if st.bad_off { -70 } else if st.leaked { -73 } else { ns }
-        }
+          leaked' = loop {
+            initial p = a;
+            initial .found = false;
+            while p < b && !found;
+            found' = rp_is_denied_at(sym_bytes, p, b);
+            p' = p + 1;
+          }.found;
+        };
+      };
+      if st.bad_off then -70 else if st.leaked then -73 else ns
     }
+  }
 }
 
 // --- 3. Static Single-Binary Release Package & Container Verifier ---
-// Errors: -70 bad container/ELF/Mach-O magic, -71 size >= 1 MB or <= 0, -72 host rpath (DT_RPATH/DT_RUNPATH),
-//         -73 compiler symbol leakage (defined OR undefined), -74 non-reproducible mtime/uid/gid/perm,
-//         -75 zed.pins digest mismatch, -76 zed.release.json manifest BLAKE3 digest mismatch.
 
-// Validates ELF64 LE (`\x7fELF`, class=2, data=1, ver=1) or Mach-O 64 magic and zero RPATH tags.
+/// Validates ELF64 LE (`\x7fELF`) or Mach-O 64 magic in [hdr] and zero RPATH tags in [dyn_tags] (`-70` magic,
+/// `-72` rpath).
 rp_verify_container_header(hdr: Vec(int), dyn_tags: Vec(int)) -> int {
-    local is_elf64 = hdr.len >= 7 && rp_get(hdr, 0, 0) == 127 && rp_get(hdr, 1, 0) == 69
-        && rp_get(hdr, 2, 0) == 76 && rp_get(hdr, 3, 0) == 70
-        && rp_get(hdr, 4, 0) == 2 && rp_get(hdr, 5, 0) == 1 && rp_get(hdr, 6, 0) == 1;
-    local is_macho64 = hdr.len >= 4
-        && ((rp_get(hdr, 0, 0) == 207 && rp_get(hdr, 1, 0) == 250 && rp_get(hdr, 2, 0) == 237 && rp_get(hdr, 3, 0) == 254)
-            || (rp_get(hdr, 0, 0) == 254 && rp_get(hdr, 1, 0) == 237 && rp_get(hdr, 2, 0) == 250 && rp_get(hdr, 3, 0) == 207));
-    if !is_elf64 && !is_macho64 {
-        -70
-    } else {
-        local bad_rp = loop {
-            initial i = 0;
-            initial bad = false;
-            while i < dyn_tags.len && !bad;
-            local t = rp_get(dyn_tags, i, 0);
-            // Reject ELF DT_RPATH (15), DT_RUNPATH (29), and Mach-O LC_RPATH (0x8000_001C = 2147483676).
-            bad' = t == 15 || t == 29 || t == 2147483676;
-            i' = i + 1;
-        };
-        if bad_rp.bad { -72 } else { 0 }
-    }
+  is_elf64 = hdr.len >= 7
+    && rp_get(hdr, 0, 0) == 127
+    && rp_get(hdr, 1, 0) == 69
+    && rp_get(hdr, 2, 0) == 76
+    && rp_get(hdr, 3, 0) == 70
+    && rp_get(hdr, 4, 0) == 2
+    && rp_get(hdr, 5, 0) == 1
+    && rp_get(hdr, 6, 0) == 1;
+  is_macho64 = hdr.len >= 4
+    && (rp_get(hdr, 0, 0) == 207
+      && rp_get(hdr, 1, 0) == 250
+      && rp_get(hdr, 2, 0) == 237
+      && rp_get(hdr, 3, 0) == 254
+      || rp_get(hdr, 0, 0) == 254
+        && rp_get(hdr, 1, 0) == 237
+        && rp_get(hdr, 2, 0) == 250
+        && rp_get(hdr, 3, 0) == 207);
+  if !is_elf64 && !is_macho64 { -70 } else {
+    has_rpath = loop i {
+      initial .bad = false;
+      while i < dyn_tags.len && !bad;
+      t = rp_get(dyn_tags, i, 0);
+      bad' = t == 15 || t == 29 || t == 2147483676;
+    }.bad;
+    if has_rpath then -72 else 0
+  }
 }
 
-// Full fail-closed release check: container, `< 1 MB`, 0 rpaths, clean symbols, reproducible
-// metadata (`mtime/uid/gid == 0`, mode `0755=493` or `0644=420`), `zed.pins`, and manifest BLAKE3.
+/// Full fail-closed release check: container, `< 1 MB`, 0 rpaths, clean symbols, reproducible metadata, pins,
+/// and BLAKE3.
+///
+/// Errors: `-70` magic, `-71` size `>= 1 MB`, `-72` rpath, `-73` compiler symbol leak, `-74` metadata, `-75`
+/// `zed.pins` mismatch, `-76` manifest BLAKE3 mismatch.
 rp_verify_release_pkg(
-    hdr_bytes: Vec(int), dyn_tags: Vec(int), rpath_count: int, binary_size: int,
-    def_off: Vec(int), def_bytes: Vec(int), undef_off: Vec(int), undef_bytes: Vec(int),
-    mtime: int, uid: int, gid: int, perm_mode: int, pkg_name_len: int,
-    manifest_bytes: Vec(int), expected_manifest_dig: Vec(int),
-    artifact_dig: Vec(int), pin_dig: Vec(int),
+  hdr_bytes: Vec(int),
+  dyn_tags: Vec(int),
+  rpath_count: int,
+  binary_size: int,
+  def_off: Vec(int),
+  def_bytes: Vec(int),
+  undef_off: Vec(int),
+  undef_bytes: Vec(int),
+  mtime: int,
+  uid: int,
+  gid: int,
+  perm_mode: int,
+  pkg_name_len: int,
+  manifest_bytes: Vec(int),
+  expected_manifest_dig: Vec(int),
+  artifact_dig: Vec(int),
+  pin_dig: Vec(int),
 ) -> ReleasePkgVerdict {
-    local hc = rp_verify_container_header(hdr_bytes, dyn_tags);
-    if hc < 0 {
-        ReleasePkgVerdict(status: hc, binary_size: binary_size, symbols_checked: 0, digest_w0: 0)
-    } else if binary_size <= 0 || binary_size >= 1048576 {
-        ReleasePkgVerdict(status: -71, binary_size: binary_size, symbols_checked: 0, digest_w0: 0)
-    } else if rpath_count != 0 {
-        ReleasePkgVerdict(status: -72, binary_size: binary_size, symbols_checked: 0, digest_w0: 0)
+  hc = rp_verify_container_header(hdr_bytes, dyn_tags);
+  if hc < 0 {
+    ReleasePkgVerdict(status: hc, binary_size:, symbols_checked: 0, digest_w0: 0)
+  } else if binary_size <= 0 || binary_size >= 1048576 {
+    ReleasePkgVerdict(status: -71, binary_size:, symbols_checked: 0, digest_w0: 0)
+  } else if rpath_count != 0 {
+    ReleasePkgVerdict(status: -72, binary_size:, symbols_checked: 0, digest_w0: 0)
+  } else {
+    d_ok = rp_check_symbols_clean(def_off, def_bytes);
+    u_ok = if d_ok < 0 then d_ok else rp_check_symbols_clean(undef_off, undef_bytes);
+    if u_ok < 0 {
+      ReleasePkgVerdict(status: u_ok, binary_size:, symbols_checked: 0, digest_w0: 0)
+    } else if mtime != 0
+      || uid != 0
+      || gid != 0
+      || perm_mode != 493 && perm_mode != 420
+      || pkg_name_len <= 0
+      || pkg_name_len > 256 {
+      ReleasePkgVerdict(status: -74, binary_size:, symbols_checked: d_ok + u_ok, digest_w0: 0)
+    } else if !rp_digest_eq(artifact_dig, pin_dig) {
+      ReleasePkgVerdict(status: -75, binary_size:, symbols_checked: d_ok + u_ok, digest_w0: 0)
     } else {
-        local d_ok = rp_check_symbols_clean(def_off, def_bytes);
-        local u_ok = if d_ok < 0 { d_ok } else { rp_check_symbols_clean(undef_off, undef_bytes) };
-        if u_ok < 0 {
-            ReleasePkgVerdict(status: u_ok, binary_size: binary_size, symbols_checked: 0, digest_w0: 0)
-        } else if mtime != 0 || uid != 0 || gid != 0 || (perm_mode != 493 && perm_mode != 420) || pkg_name_len <= 0 || pkg_name_len > 256 {
-            ReleasePkgVerdict(status: -74, binary_size: binary_size, symbols_checked: d_ok + u_ok, digest_w0: 0)
-        } else if !rp_digest_eq(artifact_dig, pin_dig) {
-            ReleasePkgVerdict(status: -75, binary_size: binary_size, symbols_checked: d_ok + u_ok, digest_w0: 0)
-        } else {
-            local actual_m = rp_blake3_256(manifest_bytes);
-            if !rp_digest_eq(actual_m, expected_manifest_dig) {
-                ReleasePkgVerdict(status: -76, binary_size: binary_size, symbols_checked: d_ok + u_ok, digest_w0: rp_get(actual_m, 0, 0))
-            } else {
-                ReleasePkgVerdict(status: 0, binary_size: binary_size, symbols_checked: d_ok + u_ok, digest_w0: rp_get(actual_m, 0, 0))
-            }
-        }
+      actual_m = rp_blake3_256(manifest_bytes);
+      st = if rp_digest_eq(actual_m, expected_manifest_dig) then 0 else -76;
+      ReleasePkgVerdict(
+        status: st,
+        binary_size:,
+        symbols_checked: d_ok + u_ok,
+        digest_w0: rp_get(actual_m, 0, 0),
+      )
     }
+  }
 }
 
 // --- 4. `O(1)` Zero-Allocation Manifest Digest & Symbol-Denylist Lookup (`ExpectZero`) ---
-// Uses ONLY unboxed `i64` arithmetic (ZERO `shl`/`shr`, ZERO allocations) over pre-built power-of-2 tables.
 
+/// Probes open-addressed manifest table (`tbl_keys`, `tbl_vals`) up to 8 linear steps (`-76` miss, `-70`
+/// overflow).
 local rp_o1_probe_manifest(
-    tbl_keys: Vec(int), tbl_vals: Vec(int), mask: int, slot0: int, key: int, step: int,
-) -> int =
-    if step >= 8 {
-        -70
-    } else {
-        local idx = bitAnd(slot0 + step, mask);
-        local k = rp_get(tbl_keys, idx, -1);
-        if k < 0 {
-            -76
-        } else if k == key {
-            rp_get(tbl_vals, idx, -1)
-        } else {
-            rp_o1_probe_manifest(tbl_keys, tbl_vals, mask, slot0, key, step + 1)
-        }
-    };
+  tbl_keys: Vec(int),
+  tbl_vals: Vec(int),
+  mask: int,
+  slot0: int,
+  key: int,
+  step: int,
+) -> int = if step >= 8 { -70 } else {
+  idx = bitAnd(slot0 + step, mask);
+  k = rp_get(tbl_keys, idx, -1);
+  if k < 0 { -76 } else if k == key { rp_get(tbl_vals, idx, -1) } else {
+    rp_o1_probe_manifest(tbl_keys, tbl_vals, mask, slot0, key, step + 1)
+  }
+};
 
-// Returns `0` if clean (empty sentinel), `-73` on denylist hit, `-70` on probe overflow (fail-closed).
-local rp_o1_probe_deny(
-    deny_keys: Vec(int), mask: int, slot0: int, key: int, step: int,
-) -> int =
-    if step >= 8 {
-        -70
-    } else {
-        local idx = bitAnd(slot0 + step, mask);
-        local k = rp_get(deny_keys, idx, -1);
-        if k < 0 {
-            0
-        } else if k == key {
-            -73
-        } else {
-            rp_o1_probe_deny(deny_keys, mask, slot0, key, step + 1)
-        }
-    };
+/// Probes open-addressed symbol denylist [deny_keys] up to 8 linear steps (`0` clean, `-73` hit, `-70`
+/// overflow).
+local rp_o1_probe_deny(deny_keys: Vec(int), mask: int, slot0: int, key: int, step: int) -> int = if step
+  >= 8 { -70 } else {
+  idx = bitAnd(slot0 + step, mask);
+  k = rp_get(deny_keys, idx, -1);
+  if k < 0 { 0 } else if k == key { -73 } else { rp_o1_probe_deny(deny_keys, mask, slot0, key, step + 1) }
+};
 
-// `O(1)` zero-allocation manifest digest lookup + symbol denylist check (max 8 linear probes).
+/// `O(1)` zero-allocation manifest lookup and symbol denylist check over power-of-2 tables (`mask + 1`
+/// slots).
 rp_o1_lookup_manifest_and_denylist(
-    tbl_keys: Vec(int), tbl_vals: Vec(int), deny_keys: Vec(int),
-    mask: int, manifest_key: int, sym_key: int,
+  tbl_keys: Vec(int),
+  tbl_vals: Vec(int),
+  deny_keys: Vec(int),
+  mask: int,
+  manifest_key: int,
+  sym_key: int,
 ) -> int {
-    if mask <= 0 || bitAnd(mask + 1, mask) != 0 || manifest_key < 0 || sym_key < 0
-        || tbl_keys.len != mask + 1 || tbl_vals.len != mask + 1 || deny_keys.len != mask + 1
-    {
-        -70
-    } else {
-        local m_slot0 = bitAnd(bitXor(bitAnd(manifest_key, 268435455), 16777213) * 1000003 + 14695981, mask);
-        local m_val = rp_o1_probe_manifest(tbl_keys, tbl_vals, mask, m_slot0, manifest_key, 0);
-        if m_val <= 0 {
-            m_val
-        } else {
-            local d_slot0 = bitAnd(bitXor(bitAnd(sym_key, 268435455), 33554393) * 1000003 + 21990232, mask);
-            local d_chk = rp_o1_probe_deny(deny_keys, mask, d_slot0, sym_key, 0);
-            if d_chk != 0 { d_chk } else { m_val }
-        }
+  if mask <= 0
+    || bitAnd(mask + 1, mask) != 0
+    || manifest_key < 0
+    || sym_key < 0
+    || tbl_keys.len != mask + 1
+    || tbl_vals.len != mask + 1
+    || deny_keys.len != mask + 1 { -70 } else {
+    m_slot0 = bitAnd(bitXor(bitAnd(manifest_key, 268435455), 16777213) * 1000003 + 14695981, mask);
+    m_val = rp_o1_probe_manifest(tbl_keys, tbl_vals, mask, m_slot0, manifest_key, 0);
+    if m_val <= 0 { m_val } else {
+      d_slot0 = bitAnd(bitXor(bitAnd(sym_key, 268435455), 33554393) * 1000003 + 21990232, mask);
+      d_chk = rp_o1_probe_deny(deny_keys, mask, d_slot0, sym_key, 0);
+      if d_chk != 0 then d_chk else m_val
     }
+  }
 }
 
+/// Verifies clean release package pass, compiler-symbol leak rejection (`-73`), and `>= 1 MB` rejection
+/// (`-71`); returns `3`.
 rp_self_check() -> int {
-    local hdr = [127, 69, 76, 70, 2, 1, 1, 0];
-    local dyn_ok: Vec(int) = [1, 5, 6];
-    local sym_ok_b = [109, 97, 105, 110, 95, 101, 110, 116, 114, 121];
-    local sym_ok_o = [0, 10];
-    local sym_bad_b = [99, 114, 97, 110, 101, 108, 105, 102, 116, 95, 106, 105, 116];
-    local sym_bad_o = [0, 13];
-    local empty_v: Vec(int) = [];
-    local manifest = [123, 34, 118, 34, 58, 49, 125];
-    local mdig = rp_blake3_256(manifest);
-    local v_ok = rp_verify_release_pkg(hdr, dyn_ok, 0, 524288, sym_ok_o, sym_ok_b, [0], empty_v, 0, 0, 0, 493, 8, manifest, mdig, mdig, mdig);
-    local v_leak = rp_verify_release_pkg(hdr, dyn_ok, 0, 524288, sym_bad_o, sym_bad_b, [0], empty_v, 0, 0, 0, 493, 8, manifest, mdig, mdig, mdig);
-    local v_big = rp_verify_release_pkg(hdr, dyn_ok, 0, 1048576, sym_ok_o, sym_ok_b, [0], empty_v, 0, 0, 0, 493, 8, manifest, mdig, mdig, mdig);
-    if v_ok.status == 0 && v_leak.status == -73 && v_big.status == -71 { 3 } else { -1 }
+  hdr = [127, 69, 76, 70, 2, 1, 1, 0];
+  dyn_ok: Vec(int) = [1, 5, 6];
+  sym_ok_b = [109, 97, 105, 110, 95, 101, 110, 116, 114, 121];
+  sym_ok_o = [0, 10];
+  sym_bad_b = [99, 114, 97, 110, 101, 108, 105, 102, 116, 95, 106, 105, 116];
+  sym_bad_o = [0, 13];
+  empty_v: Vec(int) = [];
+  manifest = [123, 34, 118, 34, 58, 49, 125];
+  mdig = rp_blake3_256(manifest);
+  v_ok = rp_verify_release_pkg(
+    hdr,
+    dyn_ok,
+    0,
+    524288,
+    sym_ok_o,
+    sym_ok_b,
+    [0],
+    empty_v,
+    0,
+    0,
+    0,
+    493,
+    8,
+    manifest,
+    mdig,
+    mdig,
+    mdig,
+  );
+  v_leak = rp_verify_release_pkg(
+    hdr,
+    dyn_ok,
+    0,
+    524288,
+    sym_bad_o,
+    sym_bad_b,
+    [0],
+    empty_v,
+    0,
+    0,
+    0,
+    493,
+    8,
+    manifest,
+    mdig,
+    mdig,
+    mdig,
+  );
+  v_big = rp_verify_release_pkg(
+    hdr,
+    dyn_ok,
+    0,
+    1048576,
+    sym_ok_o,
+    sym_ok_b,
+    [0],
+    empty_v,
+    0,
+    0,
+    0,
+    493,
+    8,
+    manifest,
+    mdig,
+    mdig,
+    mdig,
+  );
+  if v_ok.status == 0 && v_leak.status == -73 && v_big.status == -71 then 3 else -1
 }
 
+/// Entry point invoking [rp_self_check].
 main() -> int = rp_self_check();

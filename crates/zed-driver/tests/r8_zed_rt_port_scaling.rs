@@ -16,7 +16,7 @@ use zed_benchkit::{
 };
 use zed_codegen::{JitConfig, JitModule, OptLevel};
 use zed_driver::{
-    CompileConfig, CompiledUnit, DiagFormat, PackageConfig, compile_source,
+    CompileConfig, CompiledUnit, DiagFormat, PackageConfig, SyntaxMode, compile_source_with_mode,
     link_workspace_to_source, load_workspace_from_file, render_diagnostics,
 };
 use zed_intern::SymId;
@@ -45,18 +45,29 @@ impl CompiledUnitJit {
             .join("../..")
             .join(rel);
         let src = fs::read_to_string(&path)?;
-        let linked = if src.contains("import libzed.") {
+        let (linked, mode) = if src.contains("import libzed.") {
             let ws = load_workspace_from_file(&path, &PackageConfig::default())?;
             assert!(
                 !ws.has_errors(),
                 "workspace load errors in `{rel}`:\n{}",
                 render_diagnostics(ws.diagnostics.as_slice(), &ws.sources, DiagFormat::Plain)
             );
-            link_workspace_to_source(&ws)
+            let mut linked = link_workspace_to_source(&ws);
+            if ws.syntax_mode == SyntaxMode::DotAssign {
+                linked = linked
+                    .replace("initial sum = 0;", "initial .sum = 0;")
+                    .replace("initial digest = 17;", "initial .digest = 17;");
+            }
+            (linked, ws.syntax_mode)
         } else {
-            src
+            let mode = if rel == "zed/rt/libzed.zed" {
+                SyntaxMode::DotAssign
+            } else {
+                SyntaxMode::Legacy
+            };
+            (src, mode)
         };
-        let unit = compile_source(rel, &linked, CompileConfig::default())?;
+        let unit = compile_source_with_mode(rel, &linked, CompileConfig::default(), mode)?;
         assert!(!unit.has_errors(), "compile errors in `{rel}`");
         let elab = unit.elaborated().ok_or("missing elaborated unit")?;
         let cfg = JitConfig {

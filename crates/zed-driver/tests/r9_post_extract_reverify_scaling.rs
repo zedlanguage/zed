@@ -15,7 +15,7 @@ use zed_benchkit::{
     ScalingReport, WorkExpectation, WorkMetric, black_box, check_scaling,
 };
 use zed_codegen::{AtomTable, JitConfig, JitModule, OptLevel};
-use zed_driver::{CompileConfig, DiagFormat, compile_source};
+use zed_driver::{CompileConfig, DiagFormat, SyntaxMode, compile_source_with_mode};
 use zed_rt::{OwnedWord, RtContext};
 use zed_zir::FuncId;
 
@@ -60,7 +60,8 @@ fn compile_zed_jit_named(
     src: &str,
     names: &[&str],
 ) -> Result<(JitModule, Vec<FuncId>), Box<dyn Error>> {
-    let mut unit = compile_source(tag, src, CompileConfig::default())?;
+    let mut unit =
+        compile_source_with_mode(tag, src, CompileConfig::default(), SyntaxMode::DotAssign)?;
     assert!(
         !unit.has_errors(),
         "bench compile error for {tag}:\n{}",
@@ -138,10 +139,10 @@ struct PevLinearInput {
 }
 
 setup_pev_linear(n: int) -> PevLinearInput = {
-    local lp = loop i {
+    lp = loop i {
         while i < n;
-        initial acc: [PevCorpusUnit] = [];
-        local d = PevDigest256(
+        initial .acc: [PevCorpusUnit] = [];
+        d = PevDigest256(
             d0: i * 17 + 11, d1: i * 31 + 23, d2: i * 47 + 37, d3: i * 61 + 53,
         );
         acc' = acc.push(PevCorpusUnit(
@@ -155,16 +156,16 @@ setup_pev_linear(n: int) -> PevLinearInput = {
 };
 
 run_pev_linear(inp: PevLinearInput) -> int = {
-    local res = pev_verify_corpus_batch(inp.units, inp.units.len);
-    local dflt = PevCorpusUnit(
+    res = pev_verify_corpus_batch(inp.units, inp.units.len);
+    dflt = PevCorpusUnit(
         corpus_num: 1, rust_ok: true, self_ok: true, rust_bytes: 512, self_bytes: 512,
         rust_decls: 4, self_decls: 4, rust_digest: res[3], self_digest: res[3],
     );
-    local lp = loop i {
+    lp = loop i {
         while i < inp.units.len;
-        initial tot = 0;
-        local u = inp.units[i] else #outOfBounds -> dflt;
-        local js = pev_render_json(PevReport(
+        initial .tot = 0;
+        u = inp.units[i] else #outOfBounds -> dflt;
+        js = pev_render_json(PevReport(
             ok: res[0], error_code: res[1], loc_reduction_bps: 5067,
             flat_libzed_files: 0, domain_count: 8, fixpoint_equal: true,
             cross_dir_equal: true, corpus_matched: res[2],
@@ -188,9 +189,9 @@ struct PevO1Pack {
 }
 
 setup_pev_o1(n: int) -> PevO1Pack = {
-    local t = pev_build_digest_index(n);
-    local idx = n - 1;
-    local e = PevDigest256(
+    t = pev_build_digest_index(n);
+    idx = n - 1;
+    e = PevDigest256(
         d0: t.w0[idx] else #outOfBounds -> 0,
         d1: t.w1[idx] else #outOfBounds -> 0,
         d2: t.w2[idx] else #outOfBounds -> 0,

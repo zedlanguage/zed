@@ -12,17 +12,18 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use zed_check::{CheckConfig, check_module_source_with_config};
 use zed_codegen::ffi_call::{extract_elf_dt_needed, extract_elf_rpaths};
 use zed_codegen::{COMPILER_SYMBOL_DENYLIST, check_standalone_elf};
-use zed_driver::oracle::{MAX_STANDALONE_AOT_BYTES, OracleConfig, verify_differential};
+use zed_driver::oracle::{MAX_STANDALONE_AOT_BYTES, OracleConfig};
 use zed_driver::{
-    BuildConfig, CompileConfig, PackageConfig, RunConfig, build_aot, build_workspace_aot,
-    compile_source, format_source, inspect_elf64, run_workspace_jit, verify_compiled_trace_order,
+    BuildConfig, CompileConfig, PackageConfig, RunConfig, SyntaxMode, build_aot,
+    build_workspace_aot, compile_source_with_mode, format_source_with_mode, inspect_elf64,
+    run_workspace_jit, verify_compiled_trace_order, verify_differential_with_mode,
 };
 use zed_hash::{Digest, Domain, Hasher};
 use zed_intern::Interner;
 use zed_span::FileId;
 use zed_syntax::ast_eq::check_modules_structurally_equal;
 use zed_syntax::corpus::{EXPECTED_CORPUS_COUNT, load_corpus};
-use zed_syntax::parse_module;
+use zed_syntax::parse_module_with_mode;
 use zed_verify::{Grade, verify_trace_order_cert};
 
 type TestRes = Result<(), Box<dyn Error>>;
@@ -205,13 +206,14 @@ fn audit_elf_strict(tag: &str, elf: &[u8]) -> TestRes {
 }
 
 fn assert_4way(tag: &str, src: &str, want: &str) -> TestRes {
-    let rep = verify_differential(tag, src, &OracleConfig::default())?;
+    let rep =
+        verify_differential_with_mode(tag, src, &OracleConfig::default(), SyntaxMode::DotAssign)?;
     assert_eq!(rep.kernel_canonical, rep.jit_pre_pe_canonical);
     assert_eq!(rep.jit_pre_pe_canonical, rep.jit_post_pe_canonical);
     assert_eq!(rep.jit_post_pe_canonical, rep.aot_canonical);
     assert_eq!(rep.aot_canonical, want, "[{tag}] unexpected result");
     assert!(rep.max_check_executions <= 1 && rep.aot_size_bytes < MAX_STANDALONE_AOT_BYTES);
-    let unit = compile_source(tag, src, CompileConfig::default())?;
+    let unit = compile_source_with_mode(tag, src, CompileConfig::default(), SyntaxMode::DotAssign)?;
     let dir = temp_dir(tag)?;
     let built = build_aot(&unit, &BuildConfig::new(dir.0.join("aot_bin")))?;
     audit_elf_strict(tag, &fs::read(&built.binary.path)?)
@@ -388,17 +390,17 @@ fn jfield<'a>(obj: &'a JsonVal, key: &str) -> Result<&'a JsonVal, Box<dyn Error>
 fn verify_one_bootstrap_file(rel: &str) -> Result<String, Box<dyn Error>> {
     let src = read_rel(rel)?;
     assert!(src.lines().count() <= 500, "{rel} exceeds 500 LOC");
-    let f1 = format_source(rel, &src)?;
-    let f2 = format_source(rel, &f1.formatted)?;
+    let f1 = format_source_with_mode(rel, &src, SyntaxMode::DotAssign)?;
+    let f2 = format_source_with_mode(rel, &f1.formatted, SyntaxMode::DotAssign)?;
     assert_eq!(f1.formatted, f2.formatted, "non-idempotent format: {rel}");
     let (mut i1, mut i2) = (Interner::new(), Interner::new());
-    let p1 = parse_module(FileId(0), &src, &mut i1);
-    let p2 = parse_module(FileId(1), &f1.formatted, &mut i2);
+    let p1 = parse_module_with_mode(FileId(0), &src, &mut i1, SyntaxMode::DotAssign);
+    let p2 = parse_module_with_mode(FileId(1), &f1.formatted, &mut i2, SyntaxMode::DotAssign);
     assert!(p1.errors.is_empty() && p2.errors.is_empty());
     check_modules_structurally_equal(&p1.arena, &i1, &p1.top_decls, &p2.arena, &i2, &p2.top_decls)?;
     let mut ci = Interner::new();
     let (pc, rc, tc) =
-        check_module_source_with_config(FileId(0), &src, &mut ci, CheckConfig::UNIFORM_BLOCKS);
+        check_module_source_with_config(FileId(0), &src, &mut ci, CheckConfig::DOT_ASSIGN);
     assert!(
         pc.errors.is_empty() && rc.errors.is_empty() && tc.diags.is_empty(),
         "check failed on {rel}: {:?} {:?} {:?}",
@@ -418,7 +420,7 @@ fn r8_rust_retire_manifest_parse_format_check_and_10file_compose() -> TestRes {
     }
     let mut ci = Interner::new();
     let (pc, rc, tc) =
-        check_module_source_with_config(FileId(9), &combined, &mut ci, CheckConfig::UNIFORM_BLOCKS);
+        check_module_source_with_config(FileId(9), &combined, &mut ci, CheckConfig::DOT_ASSIGN);
     assert!(
         pc.errors.is_empty() && rc.errors.is_empty() && tc.diags.is_empty(),
         "10-file bootstrap composition failed: {:?} {:?} {:?}",
@@ -431,7 +433,12 @@ fn r8_rust_retire_manifest_parse_format_check_and_10file_compose() -> TestRes {
         "{}\nmain() -> int = bm_o1_verify_seal_slot(bm_build_seal_index(4), 0, BmDigest256(d0: 0, d1: 0, d2: 0, d3: 0), 0);\n",
         read_rel("zed/bootstrap/manifest.zed")?,
     );
-    let unit = compile_source("bm_trace_order", &m_src, CompileConfig::default())?;
+    let unit = compile_source_with_mode(
+        "bm_trace_order",
+        &m_src,
+        CompileConfig::default(),
+        SyntaxMode::DotAssign,
+    )?;
     let pre = verify_compiled_trace_order(&unit, false)?;
     let res = verify_compiled_trace_order(&unit, true)?;
     assert_eq!(pre.grade, Grade::Proved);
@@ -460,34 +467,34 @@ local flip_limb(d: BmDigest256, which: int) -> BmDigest256 =
     else if which == 2 { d with { d2 = bitXor(d.d2, 1) } }
     else { d with { d3 = bitXor(d.d3, 1) } };
 main() -> int = {
-    local rtag = Bytes(114, 117, 115, 116, 45, 98, 111, 111, 116, 115, 116, 114, 97, 112, 45, 118, 48, 46, 49);
-    local ztag = Bytes(122, 101, 100, 48, 45, 118, 48, 46, 49);
-    local ztag_old = Bytes(122, 101, 100, 48, 45, 118, 48, 46, 48);
-    local d0 = mk_dig(11, 22, 33, 44);
-    local d1 = mk_dig(101, 202, 303, 404);
-    local d1b = mk_dig(111, 222, 333, 444);
-    local d2 = mk_dig(505, 606, 707, 808);
-    local da = mk_dig(909, 1010, 1111, 1212);
-    local s1 = mk_link(1, 935808, d1, da, d0, 0, 0, 0, true);
-    local s2 = mk_link(2, 937824, d2, da, d1, 0, 0, 0, true);
-    local s3 = mk_link(3, 937824, d2, da, d2, 0, 0, 0, true);
-    local base = Zed0ReleaseBundle(
+    rtag = Bytes(114, 117, 115, 116, 45, 98, 111, 111, 116, 115, 116, 114, 97, 112, 45, 118, 48, 46, 49);
+    ztag = Bytes(122, 101, 100, 48, 45, 118, 48, 46, 49);
+    ztag_old = Bytes(122, 101, 100, 48, 45, 118, 48, 46, 48);
+    d0 = mk_dig(11, 22, 33, 44);
+    d1 = mk_dig(101, 202, 303, 404);
+    d1b = mk_dig(111, 222, 333, 444);
+    d2 = mk_dig(505, 606, 707, 808);
+    da = mk_dig(909, 1010, 1111, 1212);
+    s1 = mk_link(1, 935808, d1, da, d0, 0, 0, 0, true);
+    s2 = mk_link(2, 937824, d2, da, d1, 0, 0, 0, true);
+    s3 = mk_link(3, 937824, d2, da, d2, 0, 0, 0, true);
+    base = Zed0ReleaseBundle(
         rust_tag: rtag, zed0_tag: ztag, stage0_digest: d0, stage1: s1, stage2: s2, stage3: s3,
         ddc_stage1_a: d1, ddc_stage1_b: d1b, ddc_stage2_a: d2, ddc_stage2_b: d2,
         trojan_detected: false, trace_order_proved: true, postlink_tcb_routines: 5,
         compiler_units: 25, libzed_core_count: 14, corpus_passed: 31, equiv_divergences: 0,
         scale_1c_us: 870106, scale_16c_us: 173513, scale_digest_invariant: true, rust_retired: true,
     );
-    local v0 = bm_verify_zed0_seal(base);
-    local limbs_fp_ok = bm_verify_zed0_seal(base with { stage3 = s3 with { elf_digest = flip_limb(d2, 0) } }).error_code == 4
+    v0 = bm_verify_zed0_seal(base);
+    limbs_fp_ok = bm_verify_zed0_seal(base with { stage3 = s3 with { elf_digest = flip_limb(d2, 0) } }).error_code == 4
         && bm_verify_zed0_seal(base with { stage3 = s3 with { elf_digest = flip_limb(d2, 1) } }).error_code == 4
         && bm_verify_zed0_seal(base with { stage3 = s3 with { elf_digest = flip_limb(d2, 2) } }).error_code == 4
         && bm_verify_zed0_seal(base with { stage3 = s3 with { elf_digest = flip_limb(d2, 3) } }).error_code == 4;
-    local limbs_par_ok = bm_verify_zed0_seal(base with { stage2 = s2 with { parent_digest = flip_limb(d1, 0) } }).error_code == 2
+    limbs_par_ok = bm_verify_zed0_seal(base with { stage2 = s2 with { parent_digest = flip_limb(d1, 0) } }).error_code == 2
         && bm_verify_zed0_seal(base with { stage2 = s2 with { parent_digest = flip_limb(d1, 1) } }).error_code == 2
         && bm_verify_zed0_seal(base with { stage2 = s2 with { parent_digest = flip_limb(d1, 2) } }).error_code == 2
         && bm_verify_zed0_seal(base with { stage2 = s2 with { parent_digest = flip_limb(d1, 3) } }).error_code == 2;
-    local negs_ok = bm_verify_zed0_seal(base with { zed0_tag = ztag_old }).error_code == 1
+    negs_ok = bm_verify_zed0_seal(base with { zed0_tag = ztag_old }).error_code == 1
         && bm_verify_zed0_seal(base with { stage2 = s2 with { elf_bytes = 1048576 } }).error_code == 3
         && bm_verify_zed0_seal(base with { stage2 = s2 with { compiler_syms = 1 } }).error_code == 3
         && bm_verify_zed0_seal(base with { stage2 = s2 with { host_rpaths = 1 } }).error_code == 3
@@ -502,21 +509,21 @@ main() -> int = {
         && bm_verify_zed0_seal(base with { compiler_units = 24 }).error_code == 7
         && bm_verify_zed0_seal(base with { scale_digest_invariant = false }).error_code == 8
         && bm_verify_zed0_seal(base with { rust_retired = false }).error_code == 9;
-    local tbl = bm_build_seal_index(8);
-    local exp_d = mk_dig(tbl.w0[3] else #outOfBounds -> 0, tbl.w1[3] else #outOfBounds -> 0, tbl.w2[3] else #outOfBounds -> 0, tbl.w3[3] else #outOfBounds -> 0);
-    local exp_sz = tbl.elf_bytes[3] else #outOfBounds -> 0;
-    local o1_ok = bm_o1_verify_seal_slot(tbl, 3, exp_d, exp_sz) == 0
+    tbl = bm_build_seal_index(8);
+    exp_d = mk_dig(tbl.w0[3] else #outOfBounds -> 0, tbl.w1[3] else #outOfBounds -> 0, tbl.w2[3] else #outOfBounds -> 0, tbl.w3[3] else #outOfBounds -> 0);
+    exp_sz = tbl.elf_bytes[3] else #outOfBounds -> 0;
+    o1_ok = bm_o1_verify_seal_slot(tbl, 3, exp_d, exp_sz) == 0
         && bm_o1_verify_seal_slot(tbl, 3, flip_limb(exp_d, 0), exp_sz) == 1
         && bm_o1_verify_seal_slot(tbl, 3, flip_limb(exp_d, 1), exp_sz) == 1
         && bm_o1_verify_seal_slot(tbl, 3, flip_limb(exp_d, 2), exp_sz) == 1
         && bm_o1_verify_seal_slot(tbl, 3, flip_limb(exp_d, 3), exp_sz) == 1
         && bm_o1_verify_seal_slot(tbl, 8, exp_d, exp_sz) == -1;
-    local batch_ok_r = bm_verify_chain_batch([s1, s2, s3], d0);
-    local batch_bad_r = bm_verify_chain_batch([s1, s2 with { parent_digest = flip_limb(d1, 2) }, s3], d0);
-    local batch_ok = batch_ok_r[0] && batch_ok_r[1] == 0 && bm_dig_nonzero(batch_ok_r[2])
+    batch_ok_r = bm_verify_chain_batch([s1, s2, s3], d0);
+    batch_bad_r = bm_verify_chain_batch([s1, s2 with { parent_digest = flip_limb(d1, 2) }, s3], d0);
+    batch_ok = batch_ok_r[0] && batch_ok_r[1] == 0 && bm_dig_nonzero(batch_ok_r[2])
         && !batch_bad_r[0] && batch_bad_r[1] == 3;
-    local min_i = -9223372036854775807 - 1;
-    local fmt_ok = bm_int_to_dec(min_i) == "-9223372036854775808"
+    min_i = -9223372036854775807 - 1;
+    fmt_ok = bm_int_to_dec(min_i) == "-9223372036854775808"
         && bm_dig_to_hex(mk_dig(min_i, 0, 0, -1)) == "000000000000008000000000000000000000000000000000ffffffffffffffff"
         && bm_json_escape_bytes(Bytes(34, 92, 10, 1)) == "\\\"\\\\\\n\\u0001"
         && bm_render_zed0_manifest_json(v0).len > 500;
@@ -680,11 +687,11 @@ fn render_zed0_seal_main(
     format!(
         "import manifest.{{BmDigest256, Zed0ChainLink, Zed0ReleaseBundle, bm_render_zed0_manifest_json, bm_verify_zed0_seal}};\n\
          main() -> Utf8String = {{\n\
-             local d0 = {}; local d1a = {}; local d1b = {}; local d2 = {}; local da = {};\n\
-             local s1 = Zed0ChainLink(stage_id: 1, elf_bytes: 937488, elf_digest: d1a, artifact_digest: da, parent_digest: d0, compiler_syms: 0, host_rpaths: 0, debug_bytes: 0, hermetic_ok: true);\n\
-             local s2 = Zed0ChainLink(stage_id: 2, elf_bytes: 937824, elf_digest: d2, artifact_digest: da, parent_digest: d1a, compiler_syms: 0, host_rpaths: 0, debug_bytes: 0, hermetic_ok: true);\n\
-             local s3 = Zed0ChainLink(stage_id: 3, elf_bytes: 937824, elf_digest: d2, artifact_digest: da, parent_digest: d2, compiler_syms: 0, host_rpaths: 0, debug_bytes: 0, hermetic_ok: true);\n\
-             local b = Zed0ReleaseBundle(\n\
+             d0 = {}; d1a = {}; d1b = {}; d2 = {}; da = {};\n\
+             s1 = Zed0ChainLink(stage_id: 1, elf_bytes: 937488, elf_digest: d1a, artifact_digest: da, parent_digest: d0, compiler_syms: 0, host_rpaths: 0, debug_bytes: 0, hermetic_ok: true);\n\
+             s2 = Zed0ChainLink(stage_id: 2, elf_bytes: 937824, elf_digest: d2, artifact_digest: da, parent_digest: d1a, compiler_syms: 0, host_rpaths: 0, debug_bytes: 0, hermetic_ok: true);\n\
+             s3 = Zed0ChainLink(stage_id: 3, elf_bytes: 937824, elf_digest: d2, artifact_digest: da, parent_digest: d2, compiler_syms: 0, host_rpaths: 0, debug_bytes: 0, hermetic_ok: true);\n\
+             b = Zed0ReleaseBundle(\n\
                  rust_tag: {}, zed0_tag: {}, stage0_digest: d0, stage1: s1, stage2: s2, stage3: s3,\n\
                  ddc_stage1_a: d1a, ddc_stage1_b: d1b, ddc_stage2_a: d2, ddc_stage2_b: d2,\n\
                  trojan_detected: false, trace_order_proved: true, postlink_tcb_routines: 5,\n\
@@ -793,16 +800,15 @@ fn r8_rust_retire_live_zed0_chain_seal_hermetic_elf_and_bootstrap_doc() -> TestR
         render_zed0_seal_main(&digs, &d_s0, &d_s1a, &d_s1b, &d_s2, &d_art),
     )?;
 
-    let jit = run_workspace_jit(
-        &main_path,
-        PackageConfig::default(),
-        &RunConfig::default(),
-        None,
-    )?;
+    let pkg_cfg = PackageConfig {
+        syntax_mode: SyntaxMode::DotAssign,
+        ..PackageConfig::default()
+    };
+    let jit = run_workspace_jit(&main_path, pkg_cfg, &RunConfig::default(), None)?;
     assert_eq!(jit.live_objects, 0);
     let built = build_workspace_aot(
         &main_path,
-        PackageConfig::default(),
+        pkg_cfg,
         &BuildConfig::new(dir.0.join("zed0_seal")),
     )?;
     let elf = fs::read(&built.binary.path)?;

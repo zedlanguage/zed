@@ -425,7 +425,10 @@ pub fn run_zed_entry_int(
 ) -> Result<i64, Box<dyn Error>> {
     let path = repo_root().join(rel);
     let raw = fs::read_to_string(&path)?;
-    let mode = if rel.starts_with("zed/lib/") || rel.starts_with("zed/apps/conformance") {
+    let mode = if rel.starts_with("zed/lib/")
+        || rel.starts_with("zed/apps/")
+        || rel.starts_with("zed/verify/self_proofs")
+    {
         SyntaxMode::DotAssign
     } else {
         SyntaxMode::Legacy

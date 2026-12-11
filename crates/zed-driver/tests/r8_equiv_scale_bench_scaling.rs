@@ -16,7 +16,7 @@ use zed_benchkit::{
     WorkExpectation, check_scaling,
 };
 use zed_codegen::{AtomTable, JitConfig, JitModule, OptLevel};
-use zed_driver::{CompileConfig, DiagFormat, compile_source};
+use zed_driver::{CompileConfig, DiagFormat, SyntaxMode, compile_source_with_mode};
 use zed_rt::{OwnedWord, RtContext};
 use zed_zir::FuncId;
 
@@ -38,7 +38,8 @@ fn compile_zed_jit_named(
     src: &str,
     names: &[&str],
 ) -> Result<(JitModule, Vec<FuncId>), Box<dyn Error>> {
-    let mut unit = compile_source(tag, src, CompileConfig::default())?;
+    let mut unit =
+        compile_source_with_mode(tag, src, CompileConfig::default(), SyntaxMode::DotAssign)?;
     assert!(
         !unit.has_errors(),
         "bench compile error for {tag}:\n{}",

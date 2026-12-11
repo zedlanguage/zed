@@ -15,7 +15,7 @@ use zed_benchkit::{
     WorkExpectation, check_scaling,
 };
 use zed_codegen::{AtomTable, JitConfig, JitModule, OptLevel};
-use zed_driver::{CompileConfig, DiagFormat, compile_source};
+use zed_driver::{CompileConfig, DiagFormat, SyntaxMode, compile_source_with_mode};
 use zed_rt::{OwnedWord, RtContext};
 use zed_zir::FuncId;
 
@@ -37,7 +37,8 @@ fn compile_zed_jit_named(
     src: &str,
     names: &[&str],
 ) -> Result<(JitModule, Vec<FuncId>), Box<dyn Error>> {
-    let mut unit = compile_source(tag, src, CompileConfig::default())?;
+    let mut unit =
+        compile_source_with_mode(tag, src, CompileConfig::default(), SyntaxMode::DotAssign)?;
     assert!(
         !unit.has_errors(),
         "bench compile error for {tag}:\n{}",
@@ -131,16 +132,16 @@ struct FpLinearInput {
 local push_dec(buf0: [int], v: int) -> [int] =
     if v == 0 { buf0.push(48) }
     else {
-        local d = loop {
+        d = loop {
             initial r = v;
-            initial rev: [int] = [];
+            initial .rev: [int] = [];
             while r > 0;
             rev' = rev.push(48 + (r mod 10));
             r' = r div 10;
         };
-        local out = loop {
+        out = loop {
             initial i = d.rev.len - 1;
-            initial b = buf0;
+            initial .b = buf0;
             while i >= 0;
             b' = b.push(d.rev[i] else #outOfBounds -> 48);
             i' = i - 1;
@@ -149,45 +150,45 @@ local push_dec(buf0: [int], v: int) -> [int] =
     };
 
 local ints_to_bytes(xs: [int]) -> Bytes = {
-    local sim = loop i {
+    sim = loop i {
         while i < xs.len;
-        initial b = Bytes();
+        initial .b = Bytes();
         b' = b ++ Bytes((xs[i] else #outOfBounds -> 0) mod 256);
     };
     sim.b
 };
 
 setup_fp_linear(n: int) -> FpLinearInput = {
-    local hdr = [109, 97, 105, 110, 40, 41, 45, 62, 105, 110, 116, 61, 123, 108, 111, 99, 97, 108, 32, 118, 48, 61, 49, 59];
-    local body = loop k {
+    hdr = [109, 97, 105, 110, 40, 41, 45, 62, 105, 110, 116, 61, 123, 108, 111, 99, 97, 108, 32, 118, 48, 61, 49, 59];
+    body = loop k {
         while k < n - 1;
-        initial buf = hdr;
-        local b1 = push_dec(buf ++ [108, 111, 99, 97, 108, 32, 118], k + 1);
-        local b2 = push_dec(b1 ++ [61, 118], k);
+        initial .buf = hdr;
+        b1 = push_dec(buf ++ [108, 111, 99, 97, 108, 32, 118], k + 1);
+        b2 = push_dec(b1 ++ [61, 118], k);
         buf' = b2 ++ [43, 49, 59];
     };
-    local fin = push_dec(body.buf.push(118), n - 1) ++ [125, 59];
-    FpLinearInput(n: n, prog_bytes: ints_to_bytes(fin))
+    fin = push_dec(body.buf.push(118), n - 1) ++ [125, 59];
+    FpLinearInput(n:, prog_bytes: ints_to_bytes(fin))
 };
 
 local run_stage_pass(prog: Bytes) -> (bool, int, Bytes) = {
-    local fe = s1_frontend_compile(prog);
+    fe = s1_frontend_compile(prog);
     if !fe.ok { (false, -1, Bytes()) }
     else {
-        local z0 = s1_elab_to_zir(fe.fn_count, fe.fn_meta, fe.ast_flat, fe.main_fn_id);
-        local z1 = s1_opt_zir(z0);
-        local obls = s1_verify_zir_cert(z1);
-        local cg = s1_codegen_clif_and_elf(z1, 0, 0);
-        local ev = s1_eval_zir(z1);
-        local framed = fp_frame_stage_bundle(obls > 0 && cg.ok && ev[0], cg.artifact_bytes, [ev[1]], z1.nodes.len, obls);
-        local dig = s1_b3_words_to_hex_bytes(s1_b3_hash_bytes(framed));
+        z0 = s1_elab_to_zir(fe.fn_count, fe.fn_meta, fe.ast_flat, fe.main_fn_id);
+        z1 = s1_opt_zir(z0);
+        obls = s1_verify_zir_cert(z1);
+        cg = s1_codegen_clif_and_elf(z1, 0, 0);
+        ev = s1_eval_zir(z1);
+        framed = fp_frame_stage_bundle(obls > 0 && cg.ok && ev[0], cg.artifact_bytes, [ev[1]], z1.nodes.len, obls);
+        dig = s1_b3_words_to_hex_bytes(s1_b3_hash_bytes(framed));
         (obls > 0 && cg.ok && ev[0] && dig.len == 64, ev[1], dig)
     }
 };
 
 run_fp_linear(inp: FpLinearInput) -> int = {
-    local s2 = run_stage_pass(inp.prog_bytes);
-    local s3 = run_stage_pass(inp.prog_bytes);
+    s2 = run_stage_pass(inp.prog_bytes);
+    s3 = run_stage_pass(inp.prog_bytes);
     if s2[0] && s3[0] && s2[1] == inp.n && s3[1] == inp.n && s2[2] == s3[2] { s3[1] } else { -1 }
 };
 
@@ -211,8 +212,8 @@ setup_fp_o1(n: int) -> FpO1Pack = FpO1Pack(
 );
 
 bench_fp_o1(pack: FpO1Pack, idx: int) -> int = {
-    local cmp = fp_o1_compare_stage_digests(pack.s2, pack.s3, idx);
-    local hc = fp_verify_hermetic_env(pack.env);
+    cmp = fp_o1_compare_stage_digests(pack.s2, pack.s3, idx);
+    hc = fp_verify_hermetic_env(pack.env);
     if cmp == 0 && hc == 0 { 0 } else { 1 }
 };
 

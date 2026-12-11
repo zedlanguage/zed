@@ -1,138 +1,135 @@
-// Ring-3 Flagship Benchmark Suite Facade (`R9-02c/flagship-apps`, `docs/reference_software.md`):
-// Deterministic fixed-seed workload generators for:
-// - Autograd JVP / VJP / Forward-over-Reverse HVP tensors (`zed/apps/benchmarks/autograd.zed`)
-// - Weighted DAG scheduler, DBSP equi-join/aggregate, LZ+RLE codec, and symplectic N-body
-//   lattice (`zed/apps/benchmarks/{graph_dbsp,codec_sim}.zed`)
+//! Ring-3 flagship benchmark suite facade (`zed/apps/benchmarks.zed`, `PortCaps = []`).
+//!
+//! Provides deterministic fixed-seed workload generators for the autograd JVP/VJP/HVP suite
+//! (`zed/apps/benchmarks/autograd.zed`), weighted DAG scheduler and DBSP equi-join/aggregate
+//! (`zed/apps/benchmarks/graph_dbsp.zed`), and LZ+RLE codec and symplectic N-body lattice
+//! (`zed/apps/benchmarks/codec_sim.zed`).
 
+/// Returns the benchmark suite schema version (`1`).
 bm_suite_schema_version() -> int = 1;
+
+/// Returns the total number of benchmark workloads in the flagship suite (`5`).
 bm_suite_workload_count() -> int = 5;
 
-// Exact deterministic integer-to-f64 conversion (works identically across kernel, JIT, and AOT).
+/// Exact deterministic integer-to-`f64` conversion of [n] (bit-identical across kernel, JIT, and AOT).
 bm_int_to_f64(n: int) -> f64 {
-    if n == 0 {
-        0.0
-    } else {
-        local neg = n < 0;
-        local mag = if neg { 0 - n } else { n };
-        local lp = loop {
-            initial rem = mag;
-            initial acc = 0.0;
-            initial bit_v = 1.0;
-            while rem > 0;
-            acc' = if bitAnd(rem, 1) == 1 { acc + bit_v } else { acc };
-            bit_v' = bit_v * 2.0;
-            rem' = shr(rem, 1);
-        };
-        if neg { 0.0 - lp.acc } else { lp.acc }
-    }
+  if n == 0 { 0.0 } else {
+    neg = n < 0;
+    mag = if neg then 0 - n else n;
+    lp = loop {
+      initial rem = mag;
+      initial .acc = 0.0;
+      initial bit_v = 1.0;
+      while rem > 0;
+      if bitAnd(rem, 1) == 1 {
+        acc' = acc + bit_v;
+      };
+      bit_v' = bit_v * 2.0;
+      rem' = shr(rem, 1);
+    };
+    if neg then 0.0 - lp.acc else lp.acc
+  }
 }
 
-// Deterministic bounded floating-point parameter/feature/tangent vector generator in `[-1.0, 1.0]`.
+/// Generates a deterministic bounded `f64` vector of length `max(1, n)` in `[-1.0, 1.0]` from [seed0].
 bm_gen_f64_vec(n: int, seed0: int) -> [f64] {
-    local count = if n < 1 { 1 } else { n };
-    local lp = loop i {
-        initial seed = seed0;
-        initial out: [f64] = [];
-        while i < count;
-        local s1 = (seed * 1103515245 + 12345) mod 2147483647;
-        local centered = (s1 mod 201) - 100;
-        seed' = s1;
-        out' = out.push(bm_int_to_f64(centered) * 0.01);
-    };
-    lp.out
+  count = if n < 1 then 1 else n;
+  loop i {
+    initial seed = seed0;
+    initial .out: [f64] = [];
+    while i < count;
+    s1 = (seed * 1103515245 + 12345) mod 2147483647;
+    centered = s1 mod 201 - 100;
+    seed' = s1;
+    out' = out.push(bm_int_to_f64(centered) * 0.01);
+  }.out
 }
 
-// Deterministic structured byte corpus generator for LZ+RLE benchmarking.
-// Repeats 32-byte blocks: 8B run + 12B ASCII `"zed_flagship"` phrase + 12B pseudo-random ASCII.
+/// Generates a deterministic structured byte corpus of length `max(16, n)` for LZ+RLE benchmarking.
+///
+/// Repeats 32-byte blocks: an 8-byte run, the 12-byte ASCII phrase `"zed_flagship"`, and 12 pseudo-random
+/// ASCII bytes.
 bm_gen_lz_corpus(n: int) -> [int] {
-    local count = if n < 16 { 16 } else { n };
-    local phrase: [int] = [122, 101, 100, 95, 102, 108, 97, 103, 115, 104, 105, 112];
-    local lp = loop i {
-        initial out: [int] = [];
-        while i < count;
-        local blk = i mod 32;
-        local b = if blk < 8 {
-            65 + ((i div 32) mod 4)
-        } else if blk < 20 {
-            phrase[blk - 8] else #outOfBounds -> 95
-        } else {
-            48 + ((i * 7 + blk) mod 42)
-        };
-        out' = out.push(b);
+  count = if n < 16 then 16 else n;
+  phrase: [int] = [122, 101, 100, 95, 102, 108, 97, 103, 115, 104, 105, 112];
+  loop i {
+    initial .out: [int] = [];
+    while i < count;
+    blk = i mod 32;
+    b = if blk < 8 { 65 + i div 32 mod 4 } else if blk < 20 { phrase[blk - 8] else #outOfBounds -> 95 } else {
+      48 + (i * 7 + blk) mod 42
     };
-    lp.out
+    out' = out.push(b);
+  }.out
 }
 
-struct BmDagGraph {
-    n_verts: int = 0,
-    u_arr: [int] = [],
-    v_arr: [int] = [],
-    w_arr: [int] = [],
-}
+/// Acyclic weighted directed graph with parallel source, destination, and weight arrays.
+struct BmDagGraph { n_verts: int = 0, u_arr: [int] = [], v_arr: [int] = [], w_arr: [int] = [] }
 
-// Generates a strictly acyclic layered DAG with `n_verts` vertices and `~2 * n_verts` weighted edges.
+/// Generates a strictly acyclic layered [BmDagGraph] with `max(4, n_verts)` vertices and `~2 * n` edges.
 bm_gen_layered_dag(n_verts: int) -> BmDagGraph {
-    local n = if n_verts < 4 { 4 } else { n_verts };
-    local lp = loop i {
-        initial us: [int] = [];
-        initial vs: [int] = [];
-        initial ws: [int] = [];
-        while i < n - 1;
-        local w1 = 1 + ((i * 5 + 3) mod 11);
-        local u1 = us.push(i);
-        local v1 = vs.push(i + 1);
-        local ww1 = ws.push(w1);
-        if i + 2 < n {
-            local w2 = 2 + ((i * 7 + 1) mod 13);
-            us' = u1.push(i);
-            vs' = v1.push(i + 2);
-            ws' = ww1.push(w2);
-        } else {
-            us' = u1;
-            vs' = v1;
-            ws' = ww1;
-        }
-    };
-    { n_verts: n, u_arr: lp.us, v_arr: lp.vs, w_arr: lp.ws }
-}
-
-struct BmDbspDim {
-    prices: [int] = [],
-    groups: [int] = [],
-    delta_prods: [int] = [],
-    delta_weights: [int] = [],
-}
-
-// Generates a deterministic DBSP dimension table and multi-delta wave batch of length `n`.
-bm_gen_dbsp_batch(n: int, n_groups: int) -> BmDbspDim {
-    local count = if n < 4 { 4 } else { n };
-    local ng = if n_groups < 2 { 2 } else { n_groups };
-    local lp = loop i {
-        initial prices: [int] = [];
-        initial groups: [int] = [];
-        initial dp: [int] = [];
-        initial dw: [int] = [];
-        while i < count;
-        prices' = prices.push(10 + ((i * 13) mod 90));
-        groups' = groups.push(i mod ng);
-        dp' = dp.push(i);
-        dw' = dw.push(if (i mod 5) == 0 { 2 } else { 1 });
-    };
-    { prices: lp.prices, groups: lp.groups, delta_prods: lp.dp, delta_weights: lp.dw }
-}
-
-// Verifies generator output shapes; returns `151` (`ok*100 + 5*10 + schema_v1`) on pass.
-bm_self_check() -> int {
-    local v = bm_gen_f64_vec(16, 42);
-    local lz = bm_gen_lz_corpus(64);
-    local dag = bm_gen_layered_dag(16);
-    local dbsp = bm_gen_dbsp_batch(16, 4);
-    local ok = if v.len() == 16 && lz.len() == 64 && dag.u_arr.len() == 29 && dbsp.prices.len() == 16 {
-        1
+  n = if n_verts < 4 then 4 else n_verts;
+  lp = loop i {
+    initial .us: [int] = [];
+    initial .vs: [int] = [];
+    initial .ws: [int] = [];
+    while i < n - 1;
+    w1 = 1 + (i * 5 + 3) mod 11;
+    u1 = us.push(i);
+    v1 = vs.push(i + 1);
+    ww1 = ws.push(w1);
+    if i + 2 < n {
+      w2 = 2 + (i * 7 + 1) mod 13;
+      us' = u1.push(i);
+      vs' = v1.push(i + 2);
+      ws' = ww1.push(w2);
     } else {
-        0
+      us' = u1;
+      vs' = v1;
+      ws' = ww1;
     };
-    ok * 100 + bm_suite_workload_count() * 10 + bm_suite_schema_version()
+  };
+  { n_verts: n, u_arr: lp.us, v_arr: lp.vs, w_arr: lp.ws }
 }
 
+/// Deterministic DBSP dimension table (`prices`, `groups`) paired with a delta wave (`delta_prods`,
+/// `delta_weights`).
+struct BmDbspDim {
+  prices: [int] = [],
+  groups: [int] = [],
+  delta_prods: [int] = [],
+  delta_weights: [int] = [],
+}
+
+/// Generates a deterministic [BmDbspDim] table and wave batch of length `max(4, n)` across `max(2, n_groups)`
+/// groups.
+bm_gen_dbsp_batch(n: int, n_groups: int) -> BmDbspDim {
+  count = if n < 4 then 4 else n;
+  ng = if n_groups < 2 then 2 else n_groups;
+  lp = loop i {
+    initial .prices: [int] = [];
+    initial .groups: [int] = [];
+    initial .dp: [int] = [];
+    initial .dw: [int] = [];
+    while i < count;
+    prices' = prices.push(10 + i * 13 mod 90);
+    groups' = groups.push(i mod ng);
+    dp' = dp.push(i);
+    dw' = dw.push(if i mod 5 == 0 then 2 else 1);
+  };
+  { prices: lp.prices, groups: lp.groups, delta_prods: lp.dp, delta_weights: lp.dw }
+}
+
+/// Verifies generator output shapes via [bm_gen_f64_vec], [bm_gen_lz_corpus], [bm_gen_layered_dag], and
+/// [bm_gen_dbsp_batch]; returns `151` on success.
+bm_self_check() -> int {
+  v = bm_gen_f64_vec(16, 42);
+  lz = bm_gen_lz_corpus(64);
+  dag = bm_gen_layered_dag(16);
+  dbsp = bm_gen_dbsp_batch(16, 4);
+  ok = if v.len() == 16 && lz.len() == 64 && dag.u_arr.len() == 29 && dbsp.prices.len() == 16 then 1 else 0;
+  ok * 100 + bm_suite_workload_count() * 10 + bm_suite_schema_version()
+}
+
+/// Entry point invoking [bm_self_check].
 main() -> int = bm_self_check();

@@ -16,9 +16,9 @@ use std::time::Instant;
 
 use helpers::{
     JsonVal, Res, SELF_B3_FRAMED_FN, SELF_PIPELINE_RUN_FN, TestRes, assert_4way, audit_elf_strict,
-    compile_unit_and_fids, hex_to_4xi64, jit_from_unit, json_field, json_int, libzed_root,
-    parse_canon_json_str, read_rel, repo_root, rust_esb1_hex, rust_prog_result_hex,
-    self_compile_and_run_prog, self_compiled_esb1_hex, temp_dir, zed_i64_lit,
+    compile_unit_and_fids, compile_unit_and_fids_with_mode, hex_to_4xi64, jit_from_unit,
+    json_field, json_int, libzed_root, parse_canon_json_str, read_rel, repo_root, rust_esb1_hex,
+    rust_prog_result_hex, self_compile_and_run_prog, self_compiled_esb1_hex, temp_dir, zed_i64_lit,
     zed_packed_bytes7_expr,
 };
 use zed_check::effects::analyze_unit_effects;
@@ -27,8 +27,8 @@ use zed_check::{CheckConfig, check_module_source_with_config, standard_prelude_w
 use zed_codegen::{AtomTable, JitModule};
 use zed_driver::{
     BuildConfig, CompileConfig, CompiledUnit, DiagFormat, OracleConfig, PackageConfig, RunConfig,
-    SyntaxMode, build_workspace_aot, compile_source, compile_workspace_file, format_source,
-    format_source_verified, format_source_with_mode, link_workspace_to_source,
+    SyntaxMode, build_workspace_aot, compile_source, compile_source_with_mode,
+    compile_workspace_file, format_source_with_mode, link_workspace_to_source,
     load_workspace_from_file, run_workspace_jit, verify_differential,
 };
 use zed_hash::Hasher;
@@ -72,7 +72,7 @@ struct CompiledUnitPair {
 fn assert_check_clean(label: &str, src: &str) {
     let mut interner = Interner::new();
     let (p, r, t) =
-        check_module_source_with_config(FileId(0), src, &mut interner, CheckConfig::UNIFORM_BLOCKS);
+        check_module_source_with_config(FileId(0), src, &mut interner, CheckConfig::DOT_ASSIGN);
     assert!(
         p.errors.is_empty()
             && r.errors.is_empty()
@@ -132,10 +132,11 @@ fn format_flat_records(records: &[CompiledUnitPair], tamper: Option<(usize, usiz
 fn r8_esb_parse_format_compose_and_4way_differential_parity() -> TestRes {
     let esb_src = read_rel("zed/bootstrap/equiv_scale_bench.zed")?;
     assert!(esb_src.lines().count() <= 500);
-    let fmt1 = format_source_verified("equiv_scale_bench.zed", &esb_src)?.formatted;
+    let fmt1 = format_source_with_mode("equiv_scale_bench.zed", &esb_src, SyntaxMode::DotAssign)?
+        .formatted;
     assert_eq!(
         fmt1,
-        format_source_verified("equiv_scale_bench.zed", &fmt1)?.formatted
+        format_source_with_mode("equiv_scale_bench.zed", &fmt1, SyntaxMode::DotAssign)?.formatted
     );
     assert_check_clean("esb_standalone", &esb_src);
 
@@ -171,31 +172,31 @@ import equiv_scale_bench.{
 };
 
 local run_self_kernel(prog: Bytes) -> (bool, int, Bytes) = {
-    local fe = s1_frontend_compile(prog);
+    fe = s1_frontend_compile(prog);
     if !fe.ok { (false, -1, Bytes()) }
     else {
-        local z0 = s1_elab_to_zir(fe.fn_count, fe.fn_meta, fe.ast_flat, fe.main_fn_id);
-        local z1 = s1_opt_zir(z0);
-        local obls = s1_verify_zir_cert(z1);
-        local cg = s1_codegen_clif_and_elf(z1, 0, 0);
-        local ev = s1_eval_zir(z1);
-        local dig = s1_b3_words_to_hex_bytes(s1_b3_hash_bytes(cg.artifact_bytes));
+        z0 = s1_elab_to_zir(fe.fn_count, fe.fn_meta, fe.ast_flat, fe.main_fn_id);
+        z1 = s1_opt_zir(z0);
+        obls = s1_verify_zir_cert(z1);
+        cg = s1_codegen_clif_and_elf(z1, 0, 0);
+        ev = s1_eval_zir(z1);
+        dig = s1_b3_words_to_hex_bytes(s1_b3_hash_bytes(cg.artifact_bytes));
         (obls > 0 && cg.ok && ev[0] && dig.len == 64, ev[1], dig)
     }
 };
 
 main() -> Utf8String = {
-    local k_fact = run_self_kernel(__P_FACT__);
-    local k_fib = run_self_kernel(__P_FIB__);
-    local k_lazy = run_self_kernel(__P_LAZY__);
-    local k_eucl = run_self_kernel(__P_EUCL__);
-    local k_trap = run_self_kernel(__P_TRAP__);
-    local k_rej = s1_frontend_compile(__P_REJ__);
-    local k_ok = k_fact[0] && k_fact[1] == 120 && k_fib[0] && k_fib[1] == 13
+    k_fact = run_self_kernel(__P_FACT__);
+    k_fib = run_self_kernel(__P_FIB__);
+    k_lazy = run_self_kernel(__P_LAZY__);
+    k_eucl = run_self_kernel(__P_EUCL__);
+    k_trap = run_self_kernel(__P_TRAP__);
+    k_rej = s1_frontend_compile(__P_REJ__);
+    k_ok = k_fact[0] && k_fact[1] == 120 && k_fib[0] && k_fib[1] == 13
         && k_lazy[0] && k_lazy[1] == 42 && k_eucl[0] && k_eucl[1] == 41
         && !k_trap[0] && !k_rej.ok;
-    local eq = esb_verify_packed_batch([__RECS__], __EXP_C__, __EXP_L__, __EXP_K__);
-    local sc = esb_analyze_core_scaling([__PTS__]);
+    eq = esb_verify_packed_batch([__RECS__], __EXP_C__, __EXP_L__, __EXP_K__);
+    sc = esb_analyze_core_scaling([__PTS__]);
     esb_render_baseline_json(eq, sc, k_ok, k_fact[2])
 };
 "#;
@@ -214,7 +215,8 @@ fn compile_and_hash_checked_unit(
     } else {
         format!("{src}\nmain() -> int = 1;\n")
     };
-    let linked = if probe.contains("import libzed.") {
+    let has_libzed = probe.contains("import libzed.");
+    let linked = if has_libzed {
         let dir = temp_dir(&format!("esb_u{unit_id}"))?;
         fs::write(dir.0.join("zed.manifest"), "version = \"0.1.0\";\n")?;
         let entry = dir.0.join("entry.zed");
@@ -233,15 +235,26 @@ fn compile_and_hash_checked_unit(
     } else {
         probe
     };
-    let compiled = compile_source(label, &linked, CompileConfig::default())?;
+    let src_mode = if domain == 1 || label == "zed/rt/libzed.zed" {
+        SyntaxMode::DotAssign
+    } else {
+        SyntaxMode::Legacy
+    };
+    let compile_mode = if has_libzed {
+        SyntaxMode::DotAssign
+    } else {
+        src_mode
+    };
+    let compiled =
+        compile_source_with_mode(label, &linked, CompileConfig::default(), compile_mode)?;
     assert!(
         !compiled.has_errors() && compiled.residual().is_some(),
         "[{label}] compile_source failed (errs={}):\n{}",
         compiled.diagnostics.error_count(),
         compiled.render_diagnostics(DiagFormat::Plain)
     );
-    let fmt1 = format_source(label, src)?.formatted;
-    let fmt2 = format_source(label, &fmt1)?.formatted;
+    let fmt1 = format_source_with_mode(label, src, src_mode)?.formatted;
+    let fmt2 = format_source_with_mode(label, &fmt1, src_mode)?.formatted;
     assert_eq!(fmt1, fmt2, "[{label}] formatter non-idempotent");
     let rust_hex = rust_esb1_hex(fmt1.as_bytes());
     let self_hex = self_compiled_esb1_hex(jit, f_hash, ctx, fmt1.as_bytes())?;
@@ -392,9 +405,13 @@ fn collect_70_verified_units(
             ctx,
         )?);
     }
+    let dot_pkg = PackageConfig {
+        syntax_mode: SyntaxMode::DotAssign,
+        ..PackageConfig::default()
+    };
     let lz_src = libzed_root().join("src");
     for name in LIBZED_CORE_FILES.split_whitespace() {
-        let ws = load_workspace_from_file(&lz_src.join(name), &PackageConfig::default())?;
+        let ws = load_workspace_from_file(&lz_src.join(name), &dot_pkg)?;
         assert!(
             !ws.has_errors(),
             "libzed `{name}` load: {:?}",
@@ -462,21 +479,16 @@ fn run_hermetic_equiv_workspace(
     let main_path = dir.0.join("main.zed");
     fs::write(&main_path, main_src)?;
 
-    let ws = compile_workspace_file(&main_path, PackageConfig::default())?;
+    let dot_pkg = PackageConfig {
+        syntax_mode: SyntaxMode::DotAssign,
+        ..PackageConfig::default()
+    };
+    let ws = compile_workspace_file(&main_path, dot_pkg)?;
     assert!(!ws.has_errors() && ws.unit_count() == 5);
-    let jit = run_workspace_jit(
-        &main_path,
-        PackageConfig::default(),
-        &RunConfig::default(),
-        None,
-    )?;
+    let jit = run_workspace_jit(&main_path, dot_pkg, &RunConfig::default(), None)?;
     assert_eq!(jit.live_objects, 0);
 
-    let built = build_workspace_aot(
-        &main_path,
-        PackageConfig::default(),
-        &BuildConfig::new(dir.0.join(tag)),
-    )?;
+    let built = build_workspace_aot(&main_path, dot_pkg, &BuildConfig::new(dir.0.join(tag)))?;
     let elf = fs::read(&built.binary.path)?;
     audit_elf_strict(tag, &elf)?;
 
@@ -504,10 +516,14 @@ fn assert_256bit_tamper_and_field_negatives(records: &[CompiledUnitPair]) -> Tes
         fs::write(
             &mp,
             format!(
-                "{esb_src}\nmain() -> (bool, int, int, int) = {{ local eq = esb_verify_packed_batch([{flat}], 25, 14, 31); (eq.ok, eq.error_code, eq.diverged_units, eq.first_divergence_id) }};"
+                "{esb_src}\nmain() -> (bool, int, int, int) = {{ eq = esb_verify_packed_batch([{flat}], 25, 14, 31); (eq.ok, eq.error_code, eq.diverged_units, eq.first_divergence_id) }};"
             ),
         )?;
-        let out = run_workspace_jit(&mp, PackageConfig::default(), &RunConfig::default(), None)?;
+        let dot_pkg = PackageConfig {
+            syntax_mode: SyntaxMode::DotAssign,
+            ..PackageConfig::default()
+        };
+        let out = run_workspace_jit(&mp, dot_pkg, &RunConfig::default(), None)?;
         assert_eq!(out.live_objects, 0);
         assert_eq!(
             out.canonical,
@@ -680,10 +696,11 @@ fn build_self_stage1_worker() -> Res<(CompiledUnit, AtomTable, FuncId, FuncId)> 
         read_rel("zed/bootstrap/stage1/frontend.zed")?,
         read_rel("zed/bootstrap/stage1/backend.zed")?,
     );
-    let (unit, atoms, fids) = compile_unit_and_fids(
+    let (unit, atoms, fids) = compile_unit_and_fids_with_mode(
         "esb_stage1_worker",
         &worker_src,
         &["self_esb1_framed_hex", "self_compile_and_hash_prog"],
+        SyntaxMode::DotAssign,
     )?;
     Ok((unit, atoms, fids[0], fids[1]))
 }
@@ -771,7 +788,10 @@ fn verify_repo_78_units_cross_core_invariance() -> TestRes {
                         if idx >= units_ref.len() {
                             break;
                         }
-                        let mode = if units_ref[idx].0.starts_with("corpus/") {
+                        let mode = if units_ref[idx].0.starts_with("corpus/")
+                            || units_ref[idx].0.starts_with("libzed/src/")
+                            || units_ref[idx].0 == "zed/rt/libzed.zed"
+                        {
                             SyntaxMode::DotAssign
                         } else {
                             SyntaxMode::Legacy
@@ -856,11 +876,15 @@ fn assert_baseline_json_and_scale_neg(
     fs::write(
         &bp,
         format!(
-            "{esb_src}\nmain() -> (bool, int, bool) = {{ local sc = esb_analyze_core_scaling([{}]); (sc.ok, sc.error_code, sc.digests_invariant) }};",
+            "{esb_src}\nmain() -> (bool, int, bool) = {{ sc = esb_analyze_core_scaling([{}]); (sc.ok, sc.error_code, sc.digests_invariant) }};",
             bad_pts.join(", ")
         ),
     )?;
-    let bad_res = run_workspace_jit(&bp, PackageConfig::default(), &RunConfig::default(), None)?;
+    let dot_pkg = PackageConfig {
+        syntax_mode: SyntaxMode::DotAssign,
+        ..PackageConfig::default()
+    };
+    let bad_res = run_workspace_jit(&bp, dot_pkg, &RunConfig::default(), None)?;
     assert_eq!(bad_res.live_objects, 0);
     assert_eq!(bad_res.canonical, "tuple:(bool:false,int:3,bool:false)");
     eprintln!(

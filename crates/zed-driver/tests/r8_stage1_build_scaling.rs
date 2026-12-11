@@ -15,7 +15,7 @@ use zed_benchkit::{
     WorkExpectation, check_scaling,
 };
 use zed_codegen::{AtomTable, JitConfig, JitModule, OptLevel};
-use zed_driver::{CompileConfig, DiagFormat, compile_source};
+use zed_driver::{CompileConfig, DiagFormat, SyntaxMode, compile_source_with_mode};
 use zed_rt::{OwnedWord, RtContext};
 use zed_zir::FuncId;
 
@@ -37,7 +37,8 @@ fn compile_zed_jit_named(
     src: &str,
     names: &[&str],
 ) -> Result<(JitModule, Vec<FuncId>), Box<dyn Error>> {
-    let mut unit = compile_source(tag, src, CompileConfig::default())?;
+    let mut unit =
+        compile_source_with_mode(tag, src, CompileConfig::default(), SyntaxMode::DotAssign)?;
     assert!(
         !unit.has_errors(),
         "bench compile error for {tag}:\n{}",
@@ -135,16 +136,16 @@ struct BenchInput {
 local push_dec(buf0: [int], v: int) -> [int] =
     if v == 0 { buf0.push(48) }
     else {
-        local d = loop {
+        d = loop {
             initial r = v;
-            initial rev: [int] = [];
+            initial .rev: [int] = [];
             while r > 0;
             rev' = rev.push(48 + (r mod 10));
             r' = r div 10;
         };
-        local out = loop {
+        out = loop {
             initial i = d.rev.len - 1;
-            initial b = buf0;
+            initial .b = buf0;
             while i >= 0;
             b' = b.push(d.rev[i] else #outOfBounds -> 48);
             i' = i - 1;
@@ -153,54 +154,54 @@ local push_dec(buf0: [int], v: int) -> [int] =
     };
 
 local ints_to_bytes(xs: [int]) -> Bytes = {
-    local sim = loop i {
+    sim = loop i {
         while i < xs.len;
-        initial b = Bytes();
+        initial .b = Bytes();
         b' = b ++ Bytes((xs[i] else #outOfBounds -> 0) mod 256);
     };
     sim.b
 };
 
 setup_linear_workload(n: int) -> BenchInput = {
-    local h0 = s1_b3_raw_bytes_to_hex(Bytes(97, 98, 99));
-    local g = loop i {
+    h0 = s1_b3_raw_bytes_to_hex(Bytes(97, 98, 99));
+    g = loop i {
         while i < n;
-        initial ls: [int] = [];
-        initial es: [(int, int)] = [];
-        initial us: [S1UnitDigest] = [];
+        initial .ls: [int] = [];
+        initial .es: [(int, int)] = [];
+        initial .us: [S1UnitDigest] = [];
         ls' = ls.push(if i < n div 2 { 0 } else { 1 });
         es' = if i > 0 { es.push((i, i - 1)) } else { es };
         us' = us.push(S1UnitDigest(unit_id: i, layer: if i < n div 2 { 0 } else { 1 }, loc: 100 + i, expected_hex: h0, actual_hex: h0));
     };
-    local hdr = [109, 97, 105, 110, 40, 41, 45, 62, 105, 110, 116, 61, 123, 108, 111, 99, 97, 108, 32, 118, 48, 61, 49, 59];
-    local body = loop k {
+    hdr = [109, 97, 105, 110, 40, 41, 45, 62, 105, 110, 116, 61, 123, 108, 111, 99, 97, 108, 32, 118, 48, 61, 49, 59];
+    body = loop k {
         while k < n - 1;
-        initial buf = hdr;
-        local b1 = push_dec(buf ++ [108, 111, 99, 97, 108, 32, 118], k + 1);
-        local b2 = push_dec(b1 ++ [61, 118], k);
+        initial .buf = hdr;
+        b1 = push_dec(buf ++ [108, 111, 99, 97, 108, 32, 118], k + 1);
+        b2 = push_dec(b1 ++ [61, 118], k);
         buf' = b2 ++ [43, 49, 59];
     };
-    local fin = push_dec(body.buf.push(118), n - 1) ++ [125, 59];
-    BenchInput(n: n, layers: g.ls, edges: g.es, units: g.us, libzed_hex: h0, prog_bytes: ints_to_bytes(fin))
+    fin = push_dec(body.buf.push(118), n - 1) ++ [125, 59];
+    BenchInput(n:, layers: g.ls, edges: g.es, units: g.us, libzed_hex: h0, prog_bytes: ints_to_bytes(fin))
 };
 
 run_linear_stage1(inp: BenchInput) -> int = {
-    local g_ok = match s1_validate_unit_graph(inp.n, inp.layers, inp.edges) {
+    g_ok = match s1_validate_unit_graph(inp.n, inp.layers, inp.edges) {
         #s1GraphOk(topo) -> topo.len == inp.n,
         #s1GraphInvalid(_) -> false,
     };
-    local m_ok = match s1_compute_source_manifest(inp.units, inp.libzed_hex) {
+    m_ok = match s1_compute_source_manifest(inp.units, inp.libzed_hex) {
         #s1ManifestOk(h) -> h.len == 64,
         #s1ManifestTampered(_) -> false,
     };
-    local fe = s1_frontend_compile(inp.prog_bytes);
+    fe = s1_frontend_compile(inp.prog_bytes);
     if !g_ok || !m_ok || !fe.ok { -1 }
     else {
-        local z0 = s1_elab_to_zir(fe.fn_count, fe.fn_meta, fe.ast_flat, fe.main_fn_id);
-        local z1 = s1_opt_zir(z0);
-        local obls = s1_verify_zir_cert(z1);
-        local cg = s1_codegen_clif_and_elf(z1, 0, 0);
-        local ev = s1_eval_zir(z1);
+        z0 = s1_elab_to_zir(fe.fn_count, fe.fn_meta, fe.ast_flat, fe.main_fn_id);
+        z1 = s1_opt_zir(z0);
+        obls = s1_verify_zir_cert(z1);
+        cg = s1_codegen_clif_and_elf(z1, 0, 0);
+        ev = s1_eval_zir(z1);
         if obls > 0 && cg.ok && ev[0] && ev[1] == inp.n { ev[1] } else { -2 }
     }
 };
@@ -212,8 +213,8 @@ const O1_BENCH_BODY: &str = r#"
 setup_digest_tbl(n: int) -> Stage1DigestTable = s1_build_digest_table(n);
 
 bench_o1_stage1(tbl: Stage1DigestTable, uid: int) -> int = {
-    local d = s1_o1_lookup_unit_digest(tbl, uid);
-    local p = s1_o1_release_probe(tbl.unit_count, 820000, 0, 0, true);
+    d = s1_o1_lookup_unit_digest(tbl, uid);
+    p = s1_o1_release_probe(tbl.unit_count, 820000, 0, 0, true);
     if d > 0 && p == 0 { d } else { -1 }
 };
 

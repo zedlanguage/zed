@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use zed_check::CheckConfig;
+use zed_check::{CheckConfig, check_module_source_with_config};
 use zed_codegen::ffi_call::{extract_elf_rpaths, extract_elf_symbol_records};
 use zed_codegen::{
     AotConfig, AotOutputMode, COMPILER_SYMBOL_DENYLIST, JitConfig, JitModule, LinkConfig, OptLevel,
@@ -22,7 +22,8 @@ use zed_codegen::{
 };
 use zed_driver::{
     CompileConfig, CompiledUnit, DiagFormat, MAX_STANDALONE_AOT_BYTES, OracleConfig, SyntaxMode,
-    compile_source_with_mode, format_source_with_mode, inspect_elf64, verify_differential,
+    compile_source_with_mode, format_source_verified_with_mode, format_source_with_mode,
+    inspect_elf64, verify_differential_with_mode,
 };
 use zed_hash::Hasher as RustHasher;
 use zed_intern::Interner;
@@ -109,20 +110,20 @@ fn compile_checked_with_mode(
     src: &str,
     mode: SyntaxMode,
 ) -> Result<CompiledUnit, Box<dyn Error>> {
-    assert_eq!(CheckConfig::default(), CheckConfig::UNIFORM_BLOCKS);
+    let cfg = if mode == SyntaxMode::DotAssign {
+        CheckConfig::DOT_ASSIGN
+    } else {
+        CheckConfig::UNIFORM_BLOCKS
+    };
     let mut interner = Interner::new();
     let parsed = parse_module_with_mode(FileId(0), src, &mut interner, mode);
-    assert!(
-        parsed.errors.is_empty(),
-        "[{name}] parse errors: {:?}",
-        parsed.errors
-    );
+    assert!(parsed.errors.is_empty(), "[{name}] {:?}", parsed.errors);
     let fmt1 = format_source_with_mode(name, src, mode)?;
     let fmt2 = format_source_with_mode(name, &fmt1.formatted, mode)?;
-    assert_eq!(
-        fmt1.formatted, fmt2.formatted,
-        "[{name}] formatter not idempotent"
-    );
+    assert_eq!(fmt1.formatted, fmt2.formatted, "[{name}] non-idempotent");
+    let mut ci = Interner::new();
+    let (pc, rc, tc) = check_module_source_with_config(FileId(0), src, &mut ci, cfg);
+    assert!(pc.errors.is_empty() && rc.errors.is_empty() && tc.diags.is_empty());
     let unit = compile_source_with_mode(name, src, CompileConfig::default(), mode)?;
     assert!(
         !unit.has_errors() && unit.diagnostics.as_slice().is_empty(),
@@ -133,7 +134,7 @@ fn compile_checked_with_mode(
 }
 
 fn compile_checked_default(name: &str, src: &str) -> Result<CompiledUnit, Box<dyn Error>> {
-    compile_checked_with_mode(name, src, SyntaxMode::Legacy)
+    compile_checked_with_mode(name, src, SyntaxMode::DotAssign)
 }
 
 struct JitMod {
@@ -143,7 +144,7 @@ struct JitMod {
 
 impl JitMod {
     fn compile(name: &str, src: &str) -> Result<Self, Box<dyn Error>> {
-        Self::compile_with_mode(name, src, SyntaxMode::Legacy)
+        Self::compile_with_mode(name, src, SyntaxMode::DotAssign)
     }
 
     fn compile_with_mode(name: &str, src: &str, mode: SyntaxMode) -> Result<Self, Box<dyn Error>> {
@@ -290,7 +291,8 @@ fn build_and_audit_stripped_elf(
 
 fn verify_four_way_and_elf_audit(tag: &str, src: &str) -> Result<String, Box<dyn Error>> {
     let unit = compile_checked_default(&format!("{tag}.zed"), src)?;
-    let rep = verify_differential(tag, src, &OracleConfig::default())?;
+    let rep =
+        verify_differential_with_mode(tag, src, &OracleConfig::default(), SyntaxMode::DotAssign)?;
     assert_eq!(rep.max_check_executions, 1);
     assert_eq!(rep.kernel_canonical, rep.jit_pre_pe_canonical);
     assert_eq!(rep.jit_pre_pe_canonical, rep.jit_post_pe_canonical);
@@ -342,39 +344,20 @@ fn split_u64_to_u32_pair(bits: u64) -> (i64, i64) {
 
 #[test]
 fn r9_self_proofs_all_modules_four_way_parity_and_elf_audit() -> TestRes {
-    let modules = [
-        ("r9_sp_root", "zed/verify/self_proofs.zed", "int:756"),
-        (
-            "r9_sp_trace_order",
-            "zed/verify/self_proofs/trace_order_self.zed",
-            "int:18028",
-        ),
-        (
-            "r9_sp_checker_inv",
-            "zed/verify/self_proofs/checker_invariants.zed",
-            "int:54",
-        ),
-        (
-            "r9_sp_proof_replay",
-            "zed/verify/self_proofs/proof_replay_self.zed",
-            "int:2",
-        ),
-        (
-            "r9_sp_release_pkg",
-            "zed/verify/self_proofs/release_pkg.zed",
-            "int:3",
-        ),
-        (
-            "r9_sp_llvm_oracle",
-            "zed/verify/self_proofs/llvm_oracle.zed",
-            "int:4",
-        ),
-    ];
-    for (tag, rel, expected) in modules {
-        assert_eq!(
-            verify_four_way_and_elf_audit(tag, &read_zed_file(rel)?)?,
-            expected
-        );
+    const P: &str = "zed/verify/self_proofs";
+    for (tag, sub, expected) in [
+        ("r9_sp_root", ".zed", "int:756"),
+        ("r9_sp_trace_order", "/trace_order_self.zed", "int:18028"),
+        ("r9_sp_checker_inv", "/checker_invariants.zed", "int:54"),
+        ("r9_sp_proof_replay", "/proof_replay_self.zed", "int:2"),
+        ("r9_sp_release_pkg", "/release_pkg.zed", "int:3"),
+        ("r9_sp_llvm_oracle", "/llvm_oracle.zed", "int:4"),
+    ] {
+        let rel = format!("{P}{sub}");
+        let src = read_zed_file(&rel)?;
+        let fmt = format_source_verified_with_mode(&rel, &src, SyntaxMode::DotAssign)?;
+        assert!(!fmt.changed, "[{rel}] CanonFmt(DotAssign) drift detected");
+        assert_eq!(verify_four_way_and_elf_audit(tag, &src)?, expected);
     }
 
     let composed_core = compose_files(
@@ -385,12 +368,12 @@ fn r9_self_proofs_all_modules_four_way_parity_and_elf_audit() -> TestRes {
             "zed/verify/self_proofs.zed",
         ],
         r#"main() -> int {
-    local lean_v = to_run_lean_vectors();
-    local to_ok = if lean_v == 18 { 0 } else { -1 };
-    local ci_ok = ci_bench_self_proofs_linear(6);
-    local pr_ok = pr_self_check();
-    local att = sp_attest_all_pillars(to_ok, 6, ci_ok, 4, pr_ok, 0, 0, 111, 222);
-    if att.status == 0 { att.pillars_passed * 1000 + lean_v } else { att.status }
+  lean_v = to_run_lean_vectors();
+  to_ok = if lean_v == 18 then 0 else -1;
+  ci_ok = ci_bench_self_proofs_linear(6);
+  pr_ok = pr_self_check();
+  att = sp_attest_all_pillars(to_ok, 6, ci_ok, 4, pr_ok, 0, 0, 111, 222);
+  if att.status == 0 then att.pillars_passed * 1000 + lean_v else att.status
 }
 "#,
     )?;
@@ -790,28 +773,28 @@ main() -> int = emit_oracle_x64_obj().len;"#,
     let lo_src = compose_files(
         &["zed/verify/self_proofs/llvm_oracle.zed"],
         r#"lo_eval_last_pair(ops: Vec(int), a0: Vec(int), a1: Vec(int), imm: Vec(int), params: Vec(int)) -> Vec(int) {
-    local tr = lo_eval_low_zir_trace(ops, a0, a1, imm, params);
-    local last = tr.val_lo.len - 1;
-    [tr.val_lo[last] else #outOfBounds -> -1, tr.val_hi[last] else #outOfBounds -> -1]
+  tr = lo_eval_low_zir_trace(ops, a0, a1, imm, params);
+  last = tr.val_lo.len - 1;
+  [tr.val_lo[last] else #outOfBounds -> -1, tr.val_hi[last] else #outOfBounds -> -1]
 }
 lo_r2_hw_semantics_check() -> int {
-    // Truncating signed div (-7)/2 == -3, (-7)/(-2) == 3; i64::MAX + 1 == i64::MIN wrapping + CmpEq + Div trap #102 + Div/2.
-    local t_d1 = lo_eval_low_zir_trace([1, 1, 5, 10], [0, 0, 0, 2], [0, 0, 1, 0], [0, 1, 0, 0], [-7, 2]);
-    local t_d2 = lo_eval_low_zir_trace([1, 1, 5, 10], [0, 0, 0, 2], [0, 0, 1, 0], [0, 1, 0, 0], [-7, -2]);
-    local i64_min = -9223372036854775807 - 1;
-    local t_wrap = lo_eval_low_zir_trace([0, 0, 2, 0, 6, 10], [0, 0, 0, 0, 2, 4], [0, 0, 1, 0, 3, 0], [9223372036854775807, 1, 0, i64_min, 0, 0], []);
-    local t_ovf = lo_eval_low_zir_trace([0, 0, 2, 0, 5, 10], [0, 0, 0, 0, 2, 4], [0, 0, 1, 0, 3, 0], [9223372036854775807, 1, 0, -1, 0, 0], []);
-    local t_h2 = lo_eval_low_zir_trace([0, 0, 2, 0, 5, 10], [0, 0, 0, 0, 2, 4], [0, 0, 1, 0, 3, 0], [9223372036854775807, 1, 0, 2, 0, 0], []);
-    if t_d1.status == 0 && (t_d1.val_lo[3] else #outOfBounds -> 0) == 4294967293 && (t_d1.val_hi[3] else #outOfBounds -> 0) == 4294967295
-        && t_d2.status == 0 && (t_d2.val_lo[3] else #outOfBounds -> 0) == 3 && (t_d2.val_hi[3] else #outOfBounds -> 0) == 0
-        && t_wrap.status == 0 && (t_wrap.val_lo[5] else #outOfBounds -> 0) == 1
-        && t_ovf.status == 0 && t_ovf.exit_code == 102 && (t_ovf.fail_atoms[4] else #outOfBounds -> 0) == 102
-        && t_h2.status == 0 && (t_h2.val_lo[5] else #outOfBounds -> 0) == 0 && (t_h2.val_hi[5] else #outOfBounds -> 0) == 3221225472
-    { 5 } else { -1 }
+  // Truncating signed div (-7)/2 == -3, (-7)/(-2) == 3; i64::MAX + 1 == i64::MIN wrapping + CmpEq + Div trap #102 + Div/2.
+  t_d1 = lo_eval_low_zir_trace([1, 1, 5, 10], [0, 0, 0, 2], [0, 0, 1, 0], [0, 1, 0, 0], [-7, 2]);
+  t_d2 = lo_eval_low_zir_trace([1, 1, 5, 10], [0, 0, 0, 2], [0, 0, 1, 0], [0, 1, 0, 0], [-7, -2]);
+  i64_min = -9223372036854775807 - 1;
+  t_wrap = lo_eval_low_zir_trace([0, 0, 2, 0, 6, 10], [0, 0, 0, 0, 2, 4], [0, 0, 1, 0, 3, 0], [9223372036854775807, 1, 0, i64_min, 0, 0], []);
+  t_ovf = lo_eval_low_zir_trace([0, 0, 2, 0, 5, 10], [0, 0, 0, 0, 2, 4], [0, 0, 1, 0, 3, 0], [9223372036854775807, 1, 0, -1, 0, 0], []);
+  t_h2 = lo_eval_low_zir_trace([0, 0, 2, 0, 5, 10], [0, 0, 0, 0, 2, 4], [0, 0, 1, 0, 3, 0], [9223372036854775807, 1, 0, 2, 0, 0], []);
+  if t_d1.status == 0 && (t_d1.val_lo[3] else #outOfBounds -> 0) == 4294967293 && (t_d1.val_hi[3] else #outOfBounds -> 0) == 4294967295
+    && t_d2.status == 0 && (t_d2.val_lo[3] else #outOfBounds -> 0) == 3 && (t_d2.val_hi[3] else #outOfBounds -> 0) == 0
+    && t_wrap.status == 0 && (t_wrap.val_lo[5] else #outOfBounds -> 0) == 1
+    && t_ovf.status == 0 && t_ovf.exit_code == 102 && (t_ovf.fail_atoms[4] else #outOfBounds -> 0) == 102
+    && t_h2.status == 0 && (t_h2.val_lo[5] else #outOfBounds -> 0) == 0 && (t_h2.val_hi[5] else #outOfBounds -> 0) == 3221225472
+  then 5 else -1
 }
 lo_compare_status(
-    pe: int, pk: Vec(int), pl: Vec(int), ph: Vec(int), pf: Vec(int),
-    re: int, rk: Vec(int), rl: Vec(int), rh: Vec(int), rf: Vec(int), ed: Vec(int),
+  pe: int, pk: Vec(int), pl: Vec(int), ph: Vec(int), pf: Vec(int),
+  re: int, rk: Vec(int), rl: Vec(int), rh: Vec(int), rf: Vec(int), ed: Vec(int),
 ) -> int = lo_compare_traces(pe, pk, pl, ph, pf, re, rk, rl, rh, rf, ed).status;
 main() -> int = lo_self_check();"#,
     )?;
@@ -889,16 +872,16 @@ main() -> int = lo_self_check();"#,
 fn r9_self_proofs_adversarial_tamper_suite_zero_false_accepts() -> TestRes {
     let composed = compose_all_self_proofs(
         r#"run_tamper_case(seed: int) -> int {
-    local empty_v: Vec(int) = [];
-    local re = [0, 0, 1, 1];
-    local rs = [0, 1, 0, 2];
-    local hdr = [127, 69, 76, 70, 2, 1, 1, 0];
-    local dyn_ok = [1, 5, 6];
-    local sym_ok_b = [109, 97, 105, 110];
-    local sym_ok_o = [0, 4];
-    local man = [123, 34, 118, 34, 58, 49, 125];
-    local mdig = rp_blake3_256(man);
-    local bad_dig = [0, 0, 0, 0, 0, 0, 0, 0];
+  empty_v: Vec(int) = [];
+  re = [0, 0, 1, 1];
+  rs = [0, 1, 0, 2];
+  hdr = [127, 69, 76, 70, 2, 1, 1, 0];
+  dyn_ok = [1, 5, 6];
+  sym_ok_b = [109, 97, 105, 110];
+  sym_ok_o = [0, 4];
+  man = [123, 34, 118, 34, 58, 49, 125];
+  mdig = rp_blake3_256(man);
+  bad_dig = [0, 0, 0, 0, 0, 0, 0, 0];
     if seed == 1 {
         to_verify_trace_order_cert(2, 1, [0], [0], empty_v, empty_v, empty_v, empty_v, empty_v, empty_v, empty_v, empty_v, empty_v, empty_v, empty_v, empty_v, empty_v, empty_v, empty_v, empty_v, empty_v, empty_v, empty_v, empty_v, empty_v, empty_v, 0, -1, empty_v, empty_v, empty_v, empty_v, empty_v, empty_v, 0, empty_v).status
     } else if seed == 2 {

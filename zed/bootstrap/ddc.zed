@@ -1,339 +1,396 @@
-// Self-hosted Diverse Double-Compiling (DDC) & TCB Audit Engine (`zed/bootstrap/ddc.zed`):
-// 1. Hermetic environment & binary hygiene verifier (`ddc_verify_hermetic_env`)
-// 2. Wheeler DDC & Trusting-Trust Trojan verifier (`ddc_verify_report`)
-// 3. Canonical path-free DDC + TCB bundle framer (`ddc_frame_tcb_bundle`)
-// 4. Pure `O(1)` zero-allocation 256-bit stage2 digest index & comparator (`ddc_o1_compare_stage2_digests`)
-// 5. Strict RFC-8259 `zed.tcb.ddc.v1` structured `scope`/`premises` JSON serializer (`ddc_render_tcb_json`)
+//! Self-hosted Diverse Double-Compiling (DDC) & TCB Audit Engine (`zed/bootstrap/ddc.zed`, `PortCaps = []`):
+//! 1. Hermetic environment & binary hygiene verifier ([ddc_verify_hermetic_env])
+//! 2. Wheeler DDC & Trusting-Trust Trojan verifier ([ddc_verify_report])
+//! 3. Canonical path-free DDC + TCB bundle framer ([ddc_frame_tcb_bundle])
+//! 4. Pure `O(1)` zero-allocation 256-bit stage2 digest index & comparator ([ddc_o1_compare_stage2_digests])
+//! 5. Strict RFC-8259 `zed.tcb.ddc.v1` structured `scope`/`premises` JSON serializer ([ddc_render_tcb_json])
 
+/// Safe integer array lookup returning `0` on `#outOfBounds`.
 local ddc_g(a: [int], i: int) -> int = a[i] else #outOfBounds -> 0;
+
+/// Safe byte lookup returning `0` on `#outOfBounds`.
 local ddc_gb(s: Bytes, i: int) -> int = s[i] else #outOfBounds -> 0;
 
-// True iff `s` is 64 lowercase ASCII hex bytes (`0-9a-f`).
-ddc_is_hex64(s: Bytes) -> bool =
-    if s.len != 64 { false }
-    else {
-        local sim = loop i {
-            while i < 64;
-            initial ok = true;
-            local b = ddc_gb(s, i);
-            ok' = ok && ((b >= 48 && b <= 57) || (b >= 97 && b <= 102));
-        };
-        sim.ok
-    };
+/// Returns `true` iff [s] is 64 lowercase ASCII hex bytes (`0-9a-f`).
+ddc_is_hex64(s: Bytes) -> bool = if s.len != 64 then false else loop i {
+  while i < 64;
+  initial .ok = true;
+  b = ddc_gb(s, i);
+  ok' = ok && (b >= 48 && b <= 57 || b >= 97 && b <= 102);
+}.ok;
 
 // --- 1. Hermetic Environment & Binary Hygiene Contract ---
 
+/// Hermetic build environment and standalone ELF binary-hygiene snapshot audited by
+/// [ddc_verify_hermetic_env].
 struct DdcHermeticEnv {
-    path_is_nonexistent: bool,
-    env_cleared: bool,
-    source_date_epoch: int,
-    elf_bytes: int,
-    compiler_sym_leaks: int,
-    host_rpath_count: int,
-    debug_bytes: int,
-    unexpected_dt_needed: int,
+  path_is_nonexistent: bool,
+  env_cleared: bool,
+  source_date_epoch: int,
+  elf_bytes: int,
+  compiler_sym_leaks: int,
+  host_rpath_count: int,
+  debug_bytes: int,
+  unexpected_dt_needed: int,
 }
 
-// Fail-closed hermetic & binary-hygiene verifier:
-// 0=OK, 1=PATH not /nonexistent, 2=env not cleared, 3=SOURCE_DATE_EPOCH != 0,
-// 4=ELF size out of (0, 1_000_000), 5=compiler symbols leaked, 6=host rpaths,
-// 7=debug bytes, 8=unexpected DT_NEEDED library.
-ddc_verify_hermetic_env(env: DdcHermeticEnv) -> int =
-    if !env.path_is_nonexistent { 1 }
-    else if !env.env_cleared { 2 }
-    else if env.source_date_epoch != 0 { 3 }
-    else if env.elf_bytes <= 0 || env.elf_bytes >= 1000000 { 4 }
-    else if env.compiler_sym_leaks != 0 { 5 }
-    else if env.host_rpath_count != 0 { 6 }
-    else if env.debug_bytes != 0 { 7 }
-    else if env.unexpected_dt_needed != 0 { 8 }
-    else { 0 };
+/// Fail-closed hermetic & binary-hygiene verifier for [env].
+///
+/// Error codes: `0=OK`, `1=PATH not /nonexistent`, `2=env not cleared`, `3=SOURCE_DATE_EPOCH != 0`,
+/// `4=ELF size out of (0, 1_000_000)`, `5=compiler symbols leaked`, `6=host rpaths`, `7=debug bytes`,
+/// `8=unexpected DT_NEEDED library`.
+ddc_verify_hermetic_env(
+  env: DdcHermeticEnv,
+) -> int = if !env.path_is_nonexistent then 1 else if !env.env_cleared then 2 else if env.source_date_epoch
+  != 0 then 3 else if env.elf_bytes <= 0 || env.elf_bytes >= 1000000 then 4 else if env.compiler_sym_leaks
+  != 0 then 5 else if env.host_rpath_count != 0 then 6 else if env.debug_bytes
+  != 0 then 7 else if env.unexpected_dt_needed != 0 then 8 else 0;
 
 // --- 2. Wheeler Diverse Double-Compiling (DDC) & TCB Scope Verifier ---
 
+/// Stage-1 and Stage-2 digest and size record for one Wheeler DDC compilation path (`path_id` in `{1, 2}`).
 struct DdcStageBuild {
-    path_id: int,
-    ok: bool,
-    stage1_digest_hex: Bytes,
-    stage2_digest_hex: Bytes,
-    stage1_bytes: int,
-    stage2_bytes: int,
-    artifact_digest_hex: Bytes,
-    artifact_len: int,
+  path_id: int,
+  ok: bool,
+  stage1_digest_hex: Bytes,
+  stage2_digest_hex: Bytes,
+  stage1_bytes: int,
+  stage2_bytes: int,
+  artifact_digest_hex: Bytes,
+  artifact_len: int,
 }
 
+/// Verified TCB crate budget, Lean `trust=0`, `TraceOrderCert`, post-link ELF audit, and 31/31 corpus scope.
 struct DdcTcbScope {
-    tcb_crate_count: int,
-    lean_trust_level: int,
-    lean_axioms_clean: bool,
-    trace_order_ok: bool,
-    trace_order_grade_proved: bool,
-    trace_order_tier1: int,
-    trace_order_tier2: int,
-    trace_order_tier3: int,
-    trace_order_pre_digest: Bytes,
-    trace_order_res_digest: Bytes,
-    elf_audit_code: int,
-    pt_load_count: int,
-    rwx_segments: int,
-    text_writable: bool,
-    tcb_routines_verified: int,
-    corpus_total: int,
-    corpus_passed: int,
-    corpus_units: int,
-    corpus_digest_hex: Bytes,
-    assumed_waivers: int,
+  tcb_crate_count: int,
+  lean_trust_level: int,
+  lean_axioms_clean: bool,
+  trace_order_ok: bool,
+  trace_order_grade_proved: bool,
+  trace_order_tier1: int,
+  trace_order_tier2: int,
+  trace_order_tier3: int,
+  trace_order_pre_digest: Bytes,
+  trace_order_res_digest: Bytes,
+  elf_audit_code: int,
+  pt_load_count: int,
+  rwx_segments: int,
+  text_writable: bool,
+  tcb_routines_verified: int,
+  corpus_total: int,
+  corpus_passed: int,
+  corpus_units: int,
+  corpus_digest_hex: Bytes,
+  assumed_waivers: int,
 }
 
+/// Consolidated Wheeler DDC, Trusting-Trust, and TCB scope verdict returned by [ddc_verify_report].
 struct DdcTcbReport {
-    ok: bool,
-    error_code: int,
-    stage1_diverse: bool,
-    ddc_equal: bool,
-    trojan_detected: bool,
-    kernel_parity_ok: bool,
-    hermetic_code: int,
-    stage1_a_digest: Bytes,
-    stage1_b_digest: Bytes,
-    stage2_a_digest: Bytes,
-    stage2_b_digest: Bytes,
-    stage2_bytes: int,
-    artifact_digest: Bytes,
-    artifact_len: int,
-    scope: DdcTcbScope,
+  ok: bool,
+  error_code: int,
+  stage1_diverse: bool,
+  ddc_equal: bool,
+  trojan_detected: bool,
+  kernel_parity_ok: bool,
+  hermetic_code: int,
+  stage1_a_digest: Bytes,
+  stage1_b_digest: Bytes,
+  stage2_a_digest: Bytes,
+  stage2_b_digest: Bytes,
+  stage2_bytes: int,
+  artifact_digest: Bytes,
+  artifact_len: int,
+  scope: DdcTcbScope,
 }
 
-// Verifies 8-crate TCB scope, Lean trust=0 clean axioms, valid TraceOrderCert, and 0 waivers.
-local ddc_scope_proof_ok(s: DdcTcbScope) -> bool =
-    s.tcb_crate_count == 8
-        && s.lean_trust_level == 0
-        && s.lean_axioms_clean
-        && s.trace_order_ok
-        && s.trace_order_tier1 > 0
-        && s.trace_order_tier2 >= 0
-        && s.trace_order_tier3 >= 0
-        && ddc_is_hex64(s.trace_order_pre_digest)
-        && ddc_is_hex64(s.trace_order_res_digest)
-        && s.assumed_waivers == 0;
+/// Verifies 8-crate TCB scope, Lean `trust=0` clean axioms, valid `TraceOrderCert`, and 0 waivers in [s].
+local ddc_scope_proof_ok(s: DdcTcbScope) -> bool = s.tcb_crate_count == 8
+  && s.lean_trust_level == 0
+  && s.lean_axioms_clean
+  && s.trace_order_ok
+  && s.trace_order_tier1 > 0
+  && s.trace_order_tier2 >= 0
+  && s.trace_order_tier3 >= 0
+  && ddc_is_hex64(s.trace_order_pre_digest)
+  && ddc_is_hex64(s.trace_order_res_digest)
+  && s.assumed_waivers == 0;
 
-// Verifies clean post-link ELF64 W^X audit (no RWX segments, non-writable `.text`, TCB checked).
-local ddc_scope_elf_ok(s: DdcTcbScope) -> bool =
-    s.elf_audit_code == 0
-        && s.pt_load_count > 0
-        && s.rwx_segments == 0
-        && !s.text_writable
-        && s.tcb_routines_verified > 0;
+/// Verifies clean post-link ELF64 W^X audit (no RWX segments, non-writable `.text`, TCB checked) in [s].
+local ddc_scope_elf_ok(s: DdcTcbScope) -> bool = s.elf_audit_code == 0
+  && s.pt_load_count > 0
+  && s.rwx_segments == 0
+  && !s.text_writable
+  && s.tcb_routines_verified > 0;
 
-// Verifies full 31/31 corpus parity (39 units) and valid 64-hex manifest digest.
-local ddc_scope_corpus_ok(s: DdcTcbScope) -> bool =
-    s.corpus_total == 31
-        && s.corpus_passed == 31
-        && s.corpus_units == 39
-        && ddc_is_hex64(s.corpus_digest_hex);
+/// Verifies full 31/31 corpus parity (39 units) and valid 64-hex manifest digest in [s].
+local ddc_scope_corpus_ok(s: DdcTcbScope) -> bool = s.corpus_total == 31
+  && s.corpus_passed == 31
+  && s.corpus_units == 39
+  && ddc_is_hex64(s.corpus_digest_hex);
 
-// Fail-closed Wheeler DDC + Trusting-Trust + TCB Scope/Premises verifier:
-// 0=OK, 1=hermetic/binary hygiene failed, 2=stage1 missing/non-diverse/invalid digests,
-// 3=kernel definitional interpreter parity failed, 4=Trusting-Trust stage2 divergence,
-// 5=TCB proof/Lean/TraceOrderCert scope failed, 6=post-link ELF/x86-64 audit failed,
-// 7=31/31 corpus parity failed.
+/// Fail-closed Wheeler DDC, Trusting-Trust, and TCB scope/premises verifier comparing [pa] against [pb].
+///
+/// Error codes: `0=OK`, `1=hermetic/binary hygiene failed`, `2=stage1 missing/non-diverse/invalid digests`,
+/// `3=kernel definitional interpreter parity failed`, `4=Trusting-Trust stage2 divergence`,
+/// `5=TCB proof/Lean/TraceOrderCert scope failed`, `6=post-link ELF/x86-64 audit failed`,
+/// `7=31/31 corpus parity failed`.
 ddc_verify_report(
-    pa: DdcStageBuild,
-    pb: DdcStageBuild,
-    kernel_parity_ok: bool,
-    env: DdcHermeticEnv,
-    scope: DdcTcbScope,
-) -> DdcTcbReport = {
-    local hc = ddc_verify_hermetic_env(env);
-    local paths_valid = pa.ok && pb.ok && pa.path_id == 1 && pb.path_id == 2
-        && pa.stage1_bytes > 0 && pa.stage1_bytes < 1000000
-        && pb.stage1_bytes > 0 && pb.stage1_bytes < 1000000
-        && ddc_is_hex64(pa.stage1_digest_hex) && ddc_is_hex64(pb.stage1_digest_hex)
-        && ddc_is_hex64(pa.stage2_digest_hex) && ddc_is_hex64(pb.stage2_digest_hex)
-        && ddc_is_hex64(pa.artifact_digest_hex) && ddc_is_hex64(pb.artifact_digest_hex);
-    local diverse = paths_valid && pa.stage1_digest_hex != pb.stage1_digest_hex;
-    local stage2_eq = paths_valid
-        && pa.stage2_bytes > 0 && pa.stage2_bytes < 1000000
-        && pa.stage2_bytes == pb.stage2_bytes
-        && pa.stage2_digest_hex == pb.stage2_digest_hex
-        && pa.artifact_len > 0 && pa.artifact_len == pb.artifact_len
-        && pa.artifact_digest_hex == pb.artifact_digest_hex;
-    local trojan = diverse && !stage2_eq;
-    local ec = if hc != 0 { 1 }
-        else if !diverse { 2 }
-        else if !kernel_parity_ok { 3 }
-        else if !stage2_eq { 4 }
-        else if !ddc_scope_proof_ok(scope) { 5 }
-        else if !ddc_scope_elf_ok(scope) { 6 }
-        else if !ddc_scope_corpus_ok(scope) { 7 }
-        else { 0 };
-    DdcTcbReport(
-        ok: ec == 0, error_code: ec, stage1_diverse: diverse,
-        ddc_equal: stage2_eq, trojan_detected: trojan,
-        kernel_parity_ok: kernel_parity_ok, hermetic_code: hc,
-        stage1_a_digest: pa.stage1_digest_hex, stage1_b_digest: pb.stage1_digest_hex,
-        stage2_a_digest: pa.stage2_digest_hex, stage2_b_digest: pb.stage2_digest_hex,
-        stage2_bytes: pa.stage2_bytes, artifact_digest: pa.artifact_digest_hex,
-        artifact_len: pa.artifact_len, scope: scope,
-    )
-};
+  pa: DdcStageBuild,
+  pb: DdcStageBuild,
+  kernel_parity_ok: bool,
+  env: DdcHermeticEnv,
+  scope: DdcTcbScope,
+) -> DdcTcbReport {
+  hc = ddc_verify_hermetic_env(env);
+  paths_valid = pa.ok
+    && pb.ok
+    && pa.path_id == 1
+    && pb.path_id == 2
+    && pa.stage1_bytes > 0
+    && pa.stage1_bytes < 1000000
+    && pb.stage1_bytes > 0
+    && pb.stage1_bytes < 1000000
+    && ddc_is_hex64(pa.stage1_digest_hex)
+    && ddc_is_hex64(pb.stage1_digest_hex)
+    && ddc_is_hex64(pa.stage2_digest_hex)
+    && ddc_is_hex64(pb.stage2_digest_hex)
+    && ddc_is_hex64(pa.artifact_digest_hex)
+    && ddc_is_hex64(pb.artifact_digest_hex);
+  diverse = paths_valid && pa.stage1_digest_hex != pb.stage1_digest_hex;
+  stage2_eq = paths_valid
+    && pa.stage2_bytes > 0
+    && pa.stage2_bytes < 1000000
+    && pa.stage2_bytes == pb.stage2_bytes
+    && pa.stage2_digest_hex == pb.stage2_digest_hex
+    && pa.artifact_len > 0
+    && pa.artifact_len == pb.artifact_len
+    && pa.artifact_digest_hex == pb.artifact_digest_hex;
+  trojan = diverse && !stage2_eq;
+  ec = if hc != 0 { 1 } else if !diverse { 2 } else if !kernel_parity_ok { 3 } else if !stage2_eq {
+    4
+  } else if !ddc_scope_proof_ok(scope) { 5 } else if !ddc_scope_elf_ok(scope) {
+    6
+  } else if !ddc_scope_corpus_ok(scope) { 7 } else { 0 };
+  DdcTcbReport(
+    ok: ec == 0,
+    error_code: ec,
+    stage1_diverse: diverse,
+    ddc_equal: stage2_eq,
+    trojan_detected: trojan,
+    kernel_parity_ok:,
+    hermetic_code: hc,
+    stage1_a_digest: pa.stage1_digest_hex,
+    stage1_b_digest: pb.stage1_digest_hex,
+    stage2_a_digest: pa.stage2_digest_hex,
+    stage2_b_digest: pb.stage2_digest_hex,
+    stage2_bytes: pa.stage2_bytes,
+    artifact_digest: pa.artifact_digest_hex,
+    artifact_len: pa.artifact_len,
+    scope:,
+  )
+}
 
 // --- 3. Canonical Path-Free DDC/TCB Bundle Framing ---
 
-local ddc_push_le4(acc: [int], v: int) -> [int] =
-    acc.push(bitAnd(v, 255))
-        .push(bitAnd(shr(v, 8), 255))
-        .push(bitAnd(shr(v, 16), 255))
-        .push(bitAnd(shr(v, 24), 255));
+/// Appends [v] as 4 little-endian bytes onto [acc].
+local ddc_push_le4(acc: [int], v: int) -> [int] = acc
+  .push(bitAnd(v, 255))
+  .push(bitAnd(shr(v, 8), 255))
+  .push(bitAnd(shr(v, 16), 255))
+  .push(bitAnd(shr(v, 24), 255));
 
-// Deterministically frames domain tag "DDC1", stage metrics, routine counts, and payload bytes.
+/// Deterministically frames domain tag `"DDC1"`, stage metrics, routine counts, and payload [metrics].
 ddc_frame_tcb_bundle(
-    ok: bool,
-    stage2_bytes: int,
-    tcb_routines: int,
-    corpus_passed: int,
-    metrics: [int],
-) -> [int] = {
-    local h0 = [68, 68, 67, 49, if ok { 1 } else { 0 }];
-    local h1 = ddc_push_le4(ddc_push_le4(ddc_push_le4(h0, stage2_bytes), tcb_routines), corpus_passed);
-    local sim = loop i {
-        while i < metrics.len;
-        initial acc = ddc_push_le4(h1, metrics.len);
-        acc' = ddc_push_le4(acc, ddc_g(metrics, i));
-    };
-    sim.acc
-};
+  ok: bool,
+  stage2_bytes: int,
+  tcb_routines: int,
+  corpus_passed: int,
+  metrics: [int],
+) -> [int] {
+  h0 = [68, 68, 67, 49, if ok then 1 else 0];
+  h1 = ddc_push_le4(ddc_push_le4(ddc_push_le4(h0, stage2_bytes), tcb_routines), corpus_passed);
+  loop i {
+    while i < metrics.len;
+    initial .acc = ddc_push_le4(h1, metrics.len);
+    acc' = ddc_push_le4(acc, ddc_g(metrics, i));
+  }.acc
+}
 
 // --- 4. Pure `O(1)` Zero-Allocation SoA 256-Bit Stage-2 DDC Digest Index & Comparator ---
 
-struct DdcDigestIndex {
-    count: int,
-    w0: [int],
-    w1: [int],
-    w2: [int],
-    w3: [int],
-    lens: [int],
+/// Structure-of-Arrays 4x64-bit Stage-2 digest table enabling `O(1)` zero-allocation DDC comparisons.
+struct DdcDigestIndex { count: int, w0: [int], w1: [int], w2: [int], w3: [int], lens: [int] }
+
+/// Populates a deterministic 4x64-bit SoA digest index of size [n] for `O(1)` lookup benchmarks.
+ddc_build_digest_index(n: int) -> DdcDigestIndex {
+  sim = loop i {
+    while i < n;
+    initial .a0: [int] = [];
+    initial .a1: [int] = [];
+    initial .a2: [int] = [];
+    initial .a3: [int] = [];
+    initial .ls: [int] = [];
+    x = bitAnd((i + 1) * 2654435761, 4294967295);
+    a0' = a0.push(bitXor(x, 1779033703));
+    a1' = a1.push(bitXor(x * 3, 3144134277));
+    a2' = a2.push(bitXor(x * 5, 1013904242));
+    a3' = a3.push(bitXor(x * 7, 2773480762));
+    ls' = ls.push(8192 + i mod 512 * 16);
+  };
+  DdcDigestIndex(count: n, w0: sim.a0, w1: sim.a1, w2: sim.a2, w3: sim.a3, lens: sim.ls)
 }
 
-// Populates a deterministic 4x64-bit SoA digest index of size `n` for `O(1)` lookup benchmarks.
-ddc_build_digest_index(n: int) -> DdcDigestIndex = {
-    local sim = loop i {
-        while i < n;
-        initial a0: [int] = [];
-        initial a1: [int] = [];
-        initial a2: [int] = [];
-        initial a3: [int] = [];
-        initial ls: [int] = [];
-        local x = bitAnd((i + 1) * 2654435761, 4294967295);
-        a0' = a0.push(bitXor(x, 1779033703));
-        a1' = a1.push(bitXor(x * 3, 3144134277));
-        a2' = a2.push(bitXor(x * 5, 1013904242));
-        a3' = a3.push(bitXor(x * 7, 2773480762));
-        ls' = ls.push(8192 + (i mod 512) * 16);
-    };
-    DdcDigestIndex(count: n, w0: sim.a0, w1: sim.a1, w2: sim.a2, w3: sim.a3, lens: sim.ls)
-};
-
-// Pure `O(1)` zero-allocation 256-bit Path-A vs Path-B Stage-2 digest comparison at slot `idx`.
-// Returns `0` on exact match, `1` on Trusting-Trust divergence, `-1` on OOB/invalid index.
-ddc_o1_compare_stage2_digests(pa: DdcDigestIndex, pb: DdcDigestIndex, idx: int) -> int =
-    if idx < 0 || idx >= pa.count || idx >= pb.count || pa.count != pb.count {
-        -1
-    } else if ddc_g(pa.w0, idx) == ddc_g(pb.w0, idx)
-        && ddc_g(pa.w1, idx) == ddc_g(pb.w1, idx)
-        && ddc_g(pa.w2, idx) == ddc_g(pb.w2, idx)
-        && ddc_g(pa.w3, idx) == ddc_g(pb.w3, idx)
-        && ddc_g(pa.lens, idx) == ddc_g(pb.lens, idx) {
-        0
-    } else {
-        1
-    };
+/// Pure `O(1)` zero-allocation 256-bit Path-A ([pa]) vs Path-B ([pb]) Stage-2 digest comparison at [idx].
+///
+/// Returns `0` on exact match, `1` on Trusting-Trust divergence, `-1` on OOB/invalid index.
+ddc_o1_compare_stage2_digests(pa: DdcDigestIndex, pb: DdcDigestIndex, idx: int) -> int = if idx < 0
+  || idx >= pa.count
+  || idx >= pb.count
+  || pa.count != pb.count then -1 else if ddc_g(pa.w0, idx) == ddc_g(pb.w0, idx)
+  && ddc_g(pa.w1, idx) == ddc_g(pb.w1, idx)
+  && ddc_g(pa.w2, idx) == ddc_g(pb.w2, idx)
+  && ddc_g(pa.w3, idx) == ddc_g(pb.w3, idx)
+  && ddc_g(pa.lens, idx) == ddc_g(pb.lens, idx) then 0 else 1;
 
 // --- 5. Strict RFC-8259 `zed.tcb.ddc.v1` Structured Scope/Premises JSON Serializer ---
 
+/// Maps nibble [n] (`0..=15`) to its lowercase hexadecimal digit string.
 local ddc_hex_nibble(n: int) -> Utf8String = match n {
-    0 -> "0", 1 -> "1", 2 -> "2", 3 -> "3", 4 -> "4", 5 -> "5", 6 -> "6", 7 -> "7",
-    8 -> "8", 9 -> "9", 10 -> "a", 11 -> "b", 12 -> "c", 13 -> "d", 14 -> "e", _ -> "f",
+  0 -> "0",
+  1 -> "1",
+  2 -> "2",
+  3 -> "3",
+  4 -> "4",
+  5 -> "5",
+  6 -> "6",
+  7 -> "7",
+  8 -> "8",
+  9 -> "9",
+  10 -> "a",
+  11 -> "b",
+  12 -> "c",
+  13 -> "d",
+  14 -> "e",
+  _ -> "f",
 };
 
-ddc_int_to_dec(n: int) -> Utf8String =
-    if n == 0 { "0" }
-    else if n == -9223372036854775807 - 1 { "-9223372036854775808" }
-    else {
-        local neg = n < 0;
-        local sim = loop {
-            initial rem = if neg { -n } else { n };
-            initial out = "";
-            while rem > 0;
-            out' = ddc_hex_nibble(rem mod 10) ++ out;
-            rem' = rem div 10;
-        };
-        if neg { "-" ++ sim.out } else { sim.out }
-    };
-
-local ddc_bool_str(v: bool) -> Utf8String = if v { "true" } else { "false" };
-
-// Strict RFC-8259 JSON string escaper over raw `Bytes`.
-ddc_json_escape_bytes(s: Bytes) -> Utf8String = {
-    local sim = loop i {
-        while i < s.len;
-        initial out = "";
-        local b = ddc_gb(s, i);
-        local seg = if b == 34 { "\\\"" }
-            else if b == 92 { "\\\\" }
-            else if b == 8 { "\\b" }
-            else if b == 12 { "\\f" }
-            else if b == 10 { "\\n" }
-            else if b == 13 { "\\r" }
-            else if b == 9 { "\\t" }
-            else if b >= 48 && b <= 57 { ddc_hex_nibble(b - 48) }
-            else if b >= 97 && b <= 102 { ddc_hex_nibble(b - 87) }
-            else { "\\u00" ++ ddc_hex_nibble(bitAnd(shr(b, 4), 15)) ++ ddc_hex_nibble(bitAnd(b, 15)) };
-        out' = out ++ seg;
-    };
-    sim.out
+/// Formats signed 64-bit integer [n] in decimal, handling `INT64_MIN` without signed negation overflow.
+ddc_int_to_dec(n: int) -> Utf8String = if n == 0 { "0" } else if n == -9223372036854775807 - 1 {
+  "-9223372036854775808"
+} else {
+  neg = n < 0;
+  sim = loop {
+    initial rem = if neg then -n else n;
+    initial .out = "";
+    while rem > 0;
+    out' = ddc_hex_nibble(rem mod 10) ++ out;
+    rem' = rem div 10;
+  };
+  if neg then "-" ++ sim.out else sim.out
 };
 
-local ddc_render_scope_json(s: DdcTcbScope) -> Utf8String =
-    "{\"tcb_crates\":[\"zed-verify\",\"zed-rt\",\"zed-zir\",\"zed-hash\",\"zed-num\",\"zed-span\",\"zed-intern\",\"zed-ds\"]"
-        ++ ",\"tcb_crate_count\":" ++ ddc_int_to_dec(s.tcb_crate_count)
-        ++ ",\"lean\":{\"trust_level\":" ++ ddc_int_to_dec(s.lean_trust_level)
-        ++ ",\"axioms\":[\"propext\",\"Classical.choice\",\"Quot.sound\"]"
-        ++ ",\"axioms_clean\":" ++ ddc_bool_str(s.lean_axioms_clean) ++ "}"
-        ++ ",\"trace_order_cert\":{\"verified\":" ++ ddc_bool_str(s.trace_order_ok)
-        ++ ",\"grade\":\"" ++ (if s.trace_order_grade_proved { "Proved" } else { "Checked" })
-        ++ "\",\"tier1_count\":" ++ ddc_int_to_dec(s.trace_order_tier1)
-        ++ ",\"tier2_count\":" ++ ddc_int_to_dec(s.trace_order_tier2)
-        ++ ",\"tier3_count\":" ++ ddc_int_to_dec(s.trace_order_tier3)
-        ++ ",\"pre_spec_digest\":\"" ++ ddc_json_escape_bytes(s.trace_order_pre_digest)
-        ++ "\",\"residual_digest\":\"" ++ ddc_json_escape_bytes(s.trace_order_res_digest) ++ "\"}"
-        ++ ",\"elf_post_link\":{\"audit_code\":" ++ ddc_int_to_dec(s.elf_audit_code)
-        ++ ",\"pt_load_count\":" ++ ddc_int_to_dec(s.pt_load_count)
-        ++ ",\"rwx_segments\":" ++ ddc_int_to_dec(s.rwx_segments)
-        ++ ",\"text_writable\":" ++ ddc_bool_str(s.text_writable)
-        ++ ",\"tcb_routines_verified\":" ++ ddc_int_to_dec(s.tcb_routines_verified) ++ "}"
-        ++ ",\"corpus_parity\":{\"total_programs\":" ++ ddc_int_to_dec(s.corpus_total)
-        ++ ",\"passed_programs\":" ++ ddc_int_to_dec(s.corpus_passed)
-        ++ ",\"total_units\":" ++ ddc_int_to_dec(s.corpus_units)
-        ++ ",\"manifest_digest\":\"" ++ ddc_json_escape_bytes(s.corpus_digest_hex) ++ "\"}}";
+/// Renders boolean [v] as a JSON literal string (`"true"` or `"false"`).
+local ddc_bool_str(v: bool) -> Utf8String = if v then "true" else "false";
 
-// Serializes a `DdcTcbReport` into strict RFC-8259 `zed.tcb.ddc.v1` JSON with escaped digests.
-ddc_render_tcb_json(r: DdcTcbReport) -> Utf8String =
-    "{\"schema\":\"zed.tcb.ddc.v1\",\"ok\":" ++ ddc_bool_str(r.ok)
-        ++ ",\"error_code\":" ++ ddc_int_to_dec(r.error_code)
-        ++ ",\"hermetic_code\":" ++ ddc_int_to_dec(r.hermetic_code)
-        ++ ",\"ddc\":{\"stage1_diverse\":" ++ ddc_bool_str(r.stage1_diverse)
-        ++ ",\"ddc_equal\":" ++ ddc_bool_str(r.ddc_equal)
-        ++ ",\"trojan_detected\":" ++ ddc_bool_str(r.trojan_detected)
-        ++ ",\"kernel_parity_ok\":" ++ ddc_bool_str(r.kernel_parity_ok)
-        ++ ",\"stage1_a_digest\":\"" ++ ddc_json_escape_bytes(r.stage1_a_digest)
-        ++ "\",\"stage1_b_digest\":\"" ++ ddc_json_escape_bytes(r.stage1_b_digest)
-        ++ "\",\"stage2_a_digest\":\"" ++ ddc_json_escape_bytes(r.stage2_a_digest)
-        ++ "\",\"stage2_b_digest\":\"" ++ ddc_json_escape_bytes(r.stage2_b_digest)
-        ++ "\",\"stage2_bytes\":" ++ ddc_int_to_dec(r.stage2_bytes)
-        ++ ",\"artifact_digest\":\"" ++ ddc_json_escape_bytes(r.artifact_digest)
-        ++ "\",\"artifact_len\":" ++ ddc_int_to_dec(r.artifact_len) ++ "}"
-        ++ ",\"scope\":" ++ ddc_render_scope_json(r.scope)
-        ++ ",\"premises\":{\"os_kernel\":\"linux-x86_64\",\"dynamic_loader\":\"glibc-ld-linux\""
-        ++ ",\"cpu_isa\":\"x86_64-sysv\",\"hermetic_path\":\"/nonexistent\""
-        ++ ",\"source_date_epoch\":0,\"assumed_waivers\":" ++ ddc_int_to_dec(r.scope.assumed_waivers)
-        ++ "}}";
+/// Strict RFC-8259 JSON string escaper over raw [s].
+ddc_json_escape_bytes(s: Bytes) -> Utf8String = loop i {
+  while i < s.len;
+  initial .out = "";
+  b = ddc_gb(s, i);
+  seg = if b == 34 then "\\\"" else if b == 92 then "\\\\" else if b == 8 then "\\b" else if b
+    == 12 then "\\f" else if b == 10 then "\\n" else if b == 13 then "\\r" else if b == 9 then "\\t" else if b
+    >= 48
+    && b <= 57 then ddc_hex_nibble(b - 48) else if b >= 97 && b <= 102 then ddc_hex_nibble(
+    b - 87,
+  ) else "\\u00" ++ ddc_hex_nibble(bitAnd(shr(b, 4), 15)) ++ ddc_hex_nibble(bitAnd(b, 15));
+  out' = out ++ seg;
+}.out;
+
+/// Serializes [DdcTcbScope] [s] into the nested `"scope"` JSON object of `zed.tcb.ddc.v1`.
+local ddc_render_scope_json(s: DdcTcbScope) -> Utf8String {
+  crates = "[\"zed-verify\",\"zed-rt\",\"zed-zir\",\"zed-hash\","
+    ++ "\"zed-num\",\"zed-span\",\"zed-intern\",\"zed-ds\"]";
+  "{\"tcb_crates\":"
+    ++ crates
+    ++ ",\"tcb_crate_count\":"
+    ++ ddc_int_to_dec(s.tcb_crate_count)
+    ++ ",\"lean\":{\"trust_level\":"
+    ++ ddc_int_to_dec(s.lean_trust_level)
+    ++ ",\"axioms\":[\"propext\",\"Classical.choice\",\"Quot.sound\"]"
+    ++ ",\"axioms_clean\":"
+    ++ ddc_bool_str(s.lean_axioms_clean)
+    ++ "}"
+    ++ ",\"trace_order_cert\":{\"verified\":"
+    ++ ddc_bool_str(s.trace_order_ok)
+    ++ ",\"grade\":\""
+    ++ (if s.trace_order_grade_proved then "Proved" else "Checked")
+    ++ "\",\"tier1_count\":"
+    ++ ddc_int_to_dec(s.trace_order_tier1)
+    ++ ",\"tier2_count\":"
+    ++ ddc_int_to_dec(s.trace_order_tier2)
+    ++ ",\"tier3_count\":"
+    ++ ddc_int_to_dec(s.trace_order_tier3)
+    ++ ",\"pre_spec_digest\":\""
+    ++ ddc_json_escape_bytes(s.trace_order_pre_digest)
+    ++ "\",\"residual_digest\":\""
+    ++ ddc_json_escape_bytes(s.trace_order_res_digest)
+    ++ "\"}"
+    ++ ",\"elf_post_link\":{\"audit_code\":"
+    ++ ddc_int_to_dec(s.elf_audit_code)
+    ++ ",\"pt_load_count\":"
+    ++ ddc_int_to_dec(s.pt_load_count)
+    ++ ",\"rwx_segments\":"
+    ++ ddc_int_to_dec(s.rwx_segments)
+    ++ ",\"text_writable\":"
+    ++ ddc_bool_str(s.text_writable)
+    ++ ",\"tcb_routines_verified\":"
+    ++ ddc_int_to_dec(s.tcb_routines_verified)
+    ++ "}"
+    ++ ",\"corpus_parity\":{\"total_programs\":"
+    ++ ddc_int_to_dec(s.corpus_total)
+    ++ ",\"passed_programs\":"
+    ++ ddc_int_to_dec(s.corpus_passed)
+    ++ ",\"total_units\":"
+    ++ ddc_int_to_dec(s.corpus_units)
+    ++ ",\"manifest_digest\":\""
+    ++ ddc_json_escape_bytes(s.corpus_digest_hex)
+    ++ "\"}}"
+}
+
+/// Serializes [DdcTcbReport] [r] into strict RFC-8259 `zed.tcb.ddc.v1` JSON with escaped digests.
+ddc_render_tcb_json(r: DdcTcbReport) -> Utf8String = "{\"schema\":\"zed.tcb.ddc.v1\",\"ok\":"
+  ++ ddc_bool_str(r.ok)
+  ++ ",\"error_code\":"
+  ++ ddc_int_to_dec(r.error_code)
+  ++ ",\"hermetic_code\":"
+  ++ ddc_int_to_dec(r.hermetic_code)
+  ++ ",\"ddc\":{\"stage1_diverse\":"
+  ++ ddc_bool_str(r.stage1_diverse)
+  ++ ",\"ddc_equal\":"
+  ++ ddc_bool_str(r.ddc_equal)
+  ++ ",\"trojan_detected\":"
+  ++ ddc_bool_str(r.trojan_detected)
+  ++ ",\"kernel_parity_ok\":"
+  ++ ddc_bool_str(r.kernel_parity_ok)
+  ++ ",\"stage1_a_digest\":\""
+  ++ ddc_json_escape_bytes(r.stage1_a_digest)
+  ++ "\",\"stage1_b_digest\":\""
+  ++ ddc_json_escape_bytes(r.stage1_b_digest)
+  ++ "\",\"stage2_a_digest\":\""
+  ++ ddc_json_escape_bytes(r.stage2_a_digest)
+  ++ "\",\"stage2_b_digest\":\""
+  ++ ddc_json_escape_bytes(r.stage2_b_digest)
+  ++ "\",\"stage2_bytes\":"
+  ++ ddc_int_to_dec(r.stage2_bytes)
+  ++ ",\"artifact_digest\":\""
+  ++ ddc_json_escape_bytes(r.artifact_digest)
+  ++ "\",\"artifact_len\":"
+  ++ ddc_int_to_dec(r.artifact_len)
+  ++ "}"
+  ++ ",\"scope\":"
+  ++ ddc_render_scope_json(r.scope)
+  ++ ",\"premises\":{\"os_kernel\":\"linux-x86_64\",\"dynamic_loader\":\"glibc-ld-linux\""
+  ++ ",\"cpu_isa\":\"x86_64-sysv\",\"hermetic_path\":\"/nonexistent\""
+  ++ ",\"source_date_epoch\":0,\"assumed_waivers\":"
+  ++ ddc_int_to_dec(r.scope.assumed_waivers)
+  ++ "}}";

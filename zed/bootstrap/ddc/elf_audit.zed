@@ -1,461 +1,490 @@
-// Post-link native ELF64 & x86-64 machine-code verifier (`zed/bootstrap/ddc/elf_audit.zed`):
-// 1. ELF64 binary header, `PT_LOAD` W^X, `PT_GNU_STACK`, `.text` flags, and `.debug_*` audit
-// 2. Instruction-boundary-aware x86-64 decoder for SysV TCB routines (`zed-rt` / `zed-verify`)
-// 3. Fail-closed verification of prologues, forbidden opcodes, terminators, and branch bounds
+//! Post-link native ELF64 & x86-64 machine-code verifier (`zed/bootstrap/ddc/elf_audit.zed`,
+//! `PortCaps = []`):
+//! 1. ELF64 binary header, `PT_LOAD` W^X, `PT_GNU_STACK`, `.text` flags, and `.debug_*` audit
+//! 2. Instruction-boundary-aware x86-64 decoder for SysV TCB routines (`zed-rt` / `zed-verify`)
+//! 3. Fail-closed verification of prologues, forbidden opcodes, terminators, and branch bounds
 
+/// Safe byte lookup returning `0` on `#outOfBounds`.
 local ea_gb(b: Bytes, i: int) -> int = b[i] else #outOfBounds -> 0;
 
-ea_u16(b: Bytes, off: int) -> int =
-    ea_gb(b, off) + shl(ea_gb(b, off + 1), 8);
+/// Reads an unsigned 16-bit little-endian integer at byte offset [off] in [b].
+ea_u16(b: Bytes, off: int) -> int = ea_gb(b, off) + shl(ea_gb(b, off + 1), 8);
 
-ea_u32(b: Bytes, off: int) -> int =
-    ea_gb(b, off)
-        + shl(ea_gb(b, off + 1), 8)
-        + shl(ea_gb(b, off + 2), 16)
-        + shl(ea_gb(b, off + 3), 24);
+/// Reads an unsigned 32-bit little-endian integer at byte offset [off] in [b].
+ea_u32(b: Bytes, off: int) -> int = ea_gb(b, off)
+  + shl(ea_gb(b, off + 1), 8)
+  + shl(ea_gb(b, off + 2), 16)
+  + shl(ea_gb(b, off + 3), 24);
 
-ea_u64(b: Bytes, off: int) -> int =
-    ea_u32(b, off) + shl(ea_u32(b, off + 4), 32);
+/// Reads an unsigned 64-bit little-endian integer at byte offset [off] in [b].
+ea_u64(b: Bytes, off: int) -> int = ea_u32(b, off) + shl(ea_u32(b, off + 4), 32);
 
-local ea_i8(v: int) -> int = if v >= 128 { v - 256 } else { v };
+/// Sign-extends unsigned byte [v] (`0..=255`) to signed `i8`.
+local ea_i8(v: int) -> int = if v >= 128 then v - 256 else v;
 
-local ea_i32(b: Bytes, off: int) -> int = {
-    local u = ea_u32(b, off);
-    if u >= 2147483648 { u - 4294967296 } else { u }
-};
+/// Reads a signed 32-bit little-endian integer at byte offset [off] in [b].
+local ea_i32(b: Bytes, off: int) -> int {
+  u = ea_u32(b, off);
+  if u >= 2147483648 then u - 4294967296 else u
+}
 
-local ea_bytes_eq_at(buf: Bytes, off: int, pat: [int]) -> bool =
-    if off < 0 || off + pat.len > buf.len { false }
-    else {
-        local sim = loop i {
-            while i < pat.len;
-            initial ok = true;
-            local want = pat[i] else #outOfBounds -> -1;
-            ok' = ok && ea_gb(buf, off + i) == want;
-        };
-        sim.ok
-    };
+/// Returns `true` iff [buf] starting at [off] matches all bytes of [pat].
+local ea_bytes_eq_at(buf: Bytes, off: int, pat: [int]) -> bool = if off < 0
+  || off + pat.len > buf.len then false else loop i {
+  while i < pat.len;
+  initial .ok = true;
+  want = pat[i] else #outOfBounds -> -1;
+  ok' = ok && ea_gb(buf, off + i) == want;
+}.ok;
 
 // --- 1. Post-Link ELF64 Header, Segment W^X & Section Verifier ---
 
+/// Structured ELF64 header, `PT_LOAD` W^X, stack NX, and `.text`/`.debug_*` verdict from
+/// [ddc_audit_elf64_image].
 struct DdcElfAuditResult {
-    ok: bool,
-    error_code: int,
-    elf_bytes: int,
-    machine: int,
-    pt_load_count: int,
-    rwx_segments: int,
-    exec_stack: bool,
-    text_found: bool,
-    text_writable: bool,
-    text_exec: bool,
-    debug_sections: int,
+  ok: bool,
+  error_code: int,
+  elf_bytes: int,
+  machine: int,
+  pt_load_count: int,
+  rwx_segments: int,
+  exec_stack: bool,
+  text_found: bool,
+  text_writable: bool,
+  text_exec: bool,
+  debug_sections: int,
 }
 
-// Scans ELF64 program headers: `PT_LOAD (1)` bounds & W^X (`PF_W=2, PF_X=1`), `PT_GNU_STACK` NX.
-local ea_scan_phdrs(img: Bytes, phoff: int, phentsize: int, phnum: int) -> (bool, int, int, bool) = {
-    local sim = loop i {
-        while i < phnum;
-        initial valid = true;
-        initial loads = 0;
-        initial rwx = 0;
-        initial xstack = false;
-        local off = phoff + i * phentsize;
-        local p_type = ea_u32(img, off);
-        local p_flags = ea_u32(img, off + 4);
-        local p_off = ea_u64(img, off + 8);
-        local p_filesz = ea_u64(img, off + 32);
-        local is_load = p_type == 1;
-        local is_stack = p_type == 1685382481;
-        local bounds_ok = !is_load || (p_off >= 0 && p_filesz >= 0 && p_off + p_filesz <= img.len);
-        local is_rwx = is_load && bitAnd(p_flags, 2) != 0 && bitAnd(p_flags, 1) != 0;
-        valid' = valid && bounds_ok;
-        loads' = loads + (if is_load { 1 } else { 0 });
-        rwx' = rwx + (if is_rwx { 1 } else { 0 });
-        xstack' = xstack || (is_stack && bitAnd(p_flags, 1) != 0);
-    };
-    (sim.valid, sim.loads, sim.rwx, sim.xstack)
-};
+/// Scans ELF64 program headers: `PT_LOAD (1)` bounds & W^X (`PF_W=2, PF_X=1`), `PT_GNU_STACK` NX.
+local ea_scan_phdrs(img: Bytes, phoff: int, phentsize: int, phnum: int) -> (bool, int, int, bool) {
+  sim = loop i {
+    while i < phnum;
+    initial .valid = true;
+    initial .loads = 0;
+    initial .rwx = 0;
+    initial .xstack = false;
+    off = phoff + i * phentsize;
+    p_type = ea_u32(img, off);
+    p_flags = ea_u32(img, off + 4);
+    p_off = ea_u64(img, off + 8);
+    p_filesz = ea_u64(img, off + 32);
+    is_load = p_type == 1;
+    is_stack = p_type == 1685382481;
+    bounds_ok = !is_load || p_off >= 0 && p_filesz >= 0 && p_off + p_filesz <= img.len;
+    is_rwx = is_load && bitAnd(p_flags, 2) != 0 && bitAnd(p_flags, 1) != 0;
+    valid' = valid && bounds_ok;
+    loads' = loads + (if is_load then 1 else 0);
+    rwx' = rwx + (if is_rwx then 1 else 0);
+    xstack' = xstack || is_stack && bitAnd(p_flags, 1) != 0;
+  };
+  (sim.valid, sim.loads, sim.rwx, sim.xstack)
+}
 
-// Scans section headers for `.text` (`SHF_WRITE=1`, `SHF_EXECINSTR=4`) and `.debug_*` sections.
-local ea_scan_shdrs(
-    img: Bytes,
-    shoff: int,
-    shentsize: int,
-    shnum: int,
-    shstr_off: int,
-    shstr_sz: int,
-) -> (bool, bool, bool, int) = {
-    local text_pat = [46, 116, 101, 120, 116, 0];
-    local dbg_pat = [46, 100, 101, 98, 117, 103, 95];
-    local sim = loop i {
-        while i < shnum;
-        initial t_found = false;
-        initial t_wr = false;
-        initial t_ex = false;
-        initial dbg = 0;
-        local off = shoff + i * shentsize;
-        local name_off = ea_u32(img, off);
-        local sh_flags = ea_u64(img, off + 8);
-        local str_ok = shstr_off > 0 && name_off >= 0 && name_off < shstr_sz;
-        local is_text = str_ok && ea_bytes_eq_at(img, shstr_off + name_off, text_pat);
-        local is_dbg = str_ok && ea_bytes_eq_at(img, shstr_off + name_off, dbg_pat);
-        t_found' = t_found || is_text;
-        t_wr' = t_wr || (is_text && bitAnd(sh_flags, 1) != 0);
-        t_ex' = t_ex || (is_text && bitAnd(sh_flags, 4) != 0);
-        dbg' = dbg + (if is_dbg { 1 } else { 0 });
-    };
-    (sim.t_found, sim.t_wr, sim.t_ex, sim.dbg)
-};
+/// Scans section headers for `.text` (`SHF_WRITE=1`, `SHF_EXECINSTR=4`) and `.debug_*` sections.
+local ea_scan_shdrs(img: Bytes, shoff: int, shentsize: int, shnum: int, shstr_off: int, shstr_sz: int) -> (
+  bool,
+  bool,
+  bool,
+  int,
+) {
+  text_pat = [46, 116, 101, 120, 116, 0];
+  dbg_pat = [46, 100, 101, 98, 117, 103, 95];
+  sim = loop i {
+    while i < shnum;
+    initial .t_found = false;
+    initial .t_wr = false;
+    initial .t_ex = false;
+    initial .dbg = 0;
+    off = shoff + i * shentsize;
+    name_off = ea_u32(img, off);
+    sh_flags = ea_u64(img, off + 8);
+    str_ok = shstr_off > 0 && name_off >= 0 && name_off < shstr_sz;
+    is_text = str_ok && ea_bytes_eq_at(img, shstr_off + name_off, text_pat);
+    is_dbg = str_ok && ea_bytes_eq_at(img, shstr_off + name_off, dbg_pat);
+    t_found' = t_found || is_text;
+    t_wr' = t_wr || is_text && bitAnd(sh_flags, 1) != 0;
+    t_ex' = t_ex || is_text && bitAnd(sh_flags, 4) != 0;
+    dbg' = dbg + (if is_dbg then 1 else 0);
+  };
+  (sim.t_found, sim.t_wr, sim.t_ex, sim.dbg)
+}
 
-// Fail-closed post-link ELF64 binary verifier:
-// 0=OK, 1=bad ELF64 header/size/machine, 2=RWX PT_LOAD segment or OOB load bounds,
-// 3=executable PT_GNU_STACK, 4=.text missing/writable/non-exec, 5=.debug_* present,
-// 6=zero PT_LOAD segments or invalid section table.
-ddc_audit_elf64_image(img: Bytes) -> DdcElfAuditResult = {
-    local n = img.len;
-    local magic_ok = n >= 64 && n < 1000000
-        && ea_gb(img, 0) == 127 && ea_gb(img, 1) == 69
-        && ea_gb(img, 2) == 76 && ea_gb(img, 3) == 70
-        && ea_gb(img, 4) == 2 && ea_gb(img, 5) == 1;
-    local machine = if magic_ok { ea_u16(img, 18) } else { 0 };
-    local phoff = if magic_ok { ea_u64(img, 32) } else { 0 };
-    local shoff = if magic_ok { ea_u64(img, 40) } else { 0 };
-    local phentsize = if magic_ok { ea_u16(img, 54) } else { 0 };
-    local phnum = if magic_ok { ea_u16(img, 56) } else { 0 };
-    local shentsize = if magic_ok { ea_u16(img, 58) } else { 0 };
-    local shnum = if magic_ok { ea_u16(img, 60) } else { 0 };
-    local shstrndx = if magic_ok { ea_u16(img, 62) } else { 0 };
-    local ph_ok = magic_ok && machine == 62 && phentsize >= 56 && phnum > 0
-        && phoff >= 64 && phoff + phnum * phentsize <= n;
-    local sh_ok = ph_ok && shentsize >= 64 && shnum > 0 && shstrndx < shnum
-        && shoff >= 64 && shoff + shnum * shentsize <= n;
-    local pr = if ph_ok {
-        ea_scan_phdrs(img, phoff, phentsize, phnum)
-    } else { (false, 0, 0, false) };
-    local shstr_hdr = if sh_ok { shoff + shstrndx * shentsize } else { 0 };
-    local shstr_off = if sh_ok { ea_u64(img, shstr_hdr + 24) } else { 0 };
-    local shstr_sz = if sh_ok { ea_u64(img, shstr_hdr + 32) } else { 0 };
-    local shstr_ok = sh_ok && shstr_off >= 0 && shstr_sz >= 0 && shstr_off + shstr_sz <= n;
-    local sr = if shstr_ok {
-        ea_scan_shdrs(img, shoff, shentsize, shnum, shstr_off, shstr_sz)
-    } else { (false, false, false, 0) };
-    local ec = if !magic_ok || machine != 62 { 1 }
-        else if !ph_ok || !pr[0] || pr[2] != 0 { 2 }
-        else if pr[3] { 3 }
-        else if !sh_ok || !shstr_ok || pr[1] <= 0 { 6 }
-        else if !sr[0] || sr[1] || !sr[2] { 4 }
-        else if sr[3] != 0 { 5 }
-        else { 0 };
-    DdcElfAuditResult(
-        ok: ec == 0, error_code: ec, elf_bytes: n, machine: machine,
-        pt_load_count: pr[1], rwx_segments: pr[2], exec_stack: pr[3],
-        text_found: sr[0], text_writable: sr[1], text_exec: sr[2], debug_sections: sr[3],
-    )
-};
+/// Fail-closed post-link ELF64 binary verifier over [img].
+///
+/// Error codes: `0=OK`, `1=bad ELF64 header/size/machine`, `2=RWX PT_LOAD or OOB bounds`,
+/// `3=exec PT_GNU_STACK`, `4=.text missing/writable/non-exec`, `5=.debug_* present`,
+/// `6=bad PT_LOAD/shdr table`.
+ddc_audit_elf64_image(img: Bytes) -> DdcElfAuditResult {
+  n = img.len;
+  magic_ok = n >= 64
+    && n < 1000000
+    && ea_gb(img, 0) == 127
+    && ea_gb(img, 1) == 69
+    && ea_gb(img, 2) == 76
+    && ea_gb(img, 3) == 70
+    && ea_gb(img, 4) == 2
+    && ea_gb(img, 5) == 1;
+  machine = if magic_ok then ea_u16(img, 18) else 0;
+  phoff = if magic_ok then ea_u64(img, 32) else 0;
+  shoff = if magic_ok then ea_u64(img, 40) else 0;
+  phentsize = if magic_ok then ea_u16(img, 54) else 0;
+  phnum = if magic_ok then ea_u16(img, 56) else 0;
+  shentsize = if magic_ok then ea_u16(img, 58) else 0;
+  shnum = if magic_ok then ea_u16(img, 60) else 0;
+  shstrndx = if magic_ok then ea_u16(img, 62) else 0;
+  ph_ok = magic_ok
+    && machine == 62
+    && phentsize >= 56
+    && phnum > 0
+    && phoff >= 64
+    && phoff + phnum * phentsize <= n;
+  sh_ok = ph_ok
+    && shentsize >= 64
+    && shnum > 0
+    && shstrndx < shnum
+    && shoff >= 64
+    && shoff + shnum * shentsize <= n;
+  pr = if ph_ok then ea_scan_phdrs(img, phoff, phentsize, phnum) else (false, 0, 0, false);
+  shstr_hdr = if sh_ok then shoff + shstrndx * shentsize else 0;
+  shstr_off = if sh_ok then ea_u64(img, shstr_hdr + 24) else 0;
+  shstr_sz = if sh_ok then ea_u64(img, shstr_hdr + 32) else 0;
+  shstr_ok = sh_ok && shstr_off >= 0 && shstr_sz >= 0 && shstr_off + shstr_sz <= n;
+  sr = if shstr_ok then ea_scan_shdrs(img, shoff, shentsize, shnum, shstr_off, shstr_sz) else (
+    false,
+    false,
+    false,
+    0,
+  );
+  ec = if !magic_ok || machine != 62 { 1 } else if !ph_ok || !pr[0] || pr[2] != 0 { 2 } else if pr[3] {
+    3
+  } else if !sh_ok || !shstr_ok || pr[1] <= 0 { 6 } else if !sr[0] || sr[1] || !sr[2] { 4 } else if sr[3]
+    != 0 { 5 } else { 0 };
+  DdcElfAuditResult(
+    ok: ec == 0,
+    error_code: ec,
+    elf_bytes: n,
+    machine:,
+    pt_load_count: pr[1],
+    rwx_segments: pr[2],
+    exec_stack: pr[3],
+    text_found: sr[0],
+    text_writable: sr[1],
+    text_exec: sr[2],
+    debug_sections: sr[3],
+  )
+}
 
 // --- 2. Instruction-Boundary x86-64 Machine-Code Decoder & TCB Routine Verifier ---
 
+/// Structured x86-64 instruction-boundary verification verdict returned by [ddc_audit_x86_64_routine].
 struct DdcCodeAuditResult {
-    ok: bool,
-    error_code: int,
-    insn_count: int,
-    branch_count: int,
-    forbidden_opcode: int,
-    has_valid_terminator: bool,
-    bad_branch_target: int,
+  ok: bool,
+  error_code: int,
+  insn_count: int,
+  branch_count: int,
+  forbidden_opcode: int,
+  has_valid_terminator: bool,
+  bad_branch_target: int,
 }
 
-// x86-64 legacy prefixes: segment overrides, `0x66` op-size, `0x67` addr-size, `LOCK`, `REP/REPNE`.
-local ea_is_legacy_prefix(b: int) -> bool =
-    b == 38 || b == 46 || b == 54 || b == 62 || b == 100 || b == 101
-        || b == 102 || b == 103 || b == 240 || b == 242 || b == 243;
+/// Returns `true` iff [b] is an x86-64 legacy prefix (segment, `0x66`, `0x67`, `LOCK`, `REP/REPNE`).
+local ea_is_legacy_prefix(b: int) -> bool = b >= 38 && b <= 62 && b mod 8 == 6
+  || b >= 100 && b <= 103
+  || b == 240
+  || b == 242
+  || b == 243;
 
-// Computes byte length of x86-64 ModRM (+ optional SIB + optional disp8/disp32), or -1 if truncated.
-local ea_modrm_len(code: Bytes, pos: int) -> int =
-    if pos >= code.len { -1 }
-    else {
-        local m = ea_gb(code, pos);
-        local md = bitAnd(shr(m, 6), 3);
-        local rm = bitAnd(m, 7);
-        if md == 3 { 1 }
-        else {
-            local has_sib = rm == 4;
-            if has_sib && pos + 1 >= code.len { -1 }
-            else {
-                local sib_base = if has_sib { bitAnd(ea_gb(code, pos + 1), 7) } else { 0 };
-                local base_len = if has_sib { 2 } else { 1 };
-                local disp = if md == 1 { 1 }
-                    else if md == 2 { 4 }
-                    else if (!has_sib && rm == 5) || (has_sib && sib_base == 5) { 4 }
-                    else { 0 };
-                if pos + base_len + disp > code.len { -1 } else { base_len + disp }
-            }
-        }
-    };
-
-// Rejects privileged/syscall `0x0F` opcodes (`SYSCALL=05`, `SYSRET=07`, `CR/DR`, `RDMSR/WRMSR`, `RSM`).
-local ea_is_0f_forbidden(op2: int) -> bool =
-    op2 == 0 || op2 == 1 || op2 == 5 || op2 == 6 || op2 == 7 || op2 == 8 || op2 == 9
-        || (op2 >= 32 && op2 <= 35) || op2 == 48 || op2 == 50 || op2 == 51
-        || op2 == 52 || op2 == 53 || op2 == 170;
-
-// Rejects unallocated or 64-bit-invalid `0x0F` opcodes.
-local ea_is_0f_invalid(op2: int) -> bool =
-    op2 == 4 || op2 == 10 || op2 == 12 || op2 == 14 || op2 == 15
-        || (op2 >= 36 && op2 <= 39) || op2 == 54 || op2 == 55 || op2 == 57
-        || (op2 >= 59 && op2 <= 63) || op2 == 166 || op2 == 167;
-
-// Decodes two-byte `0x0F` escape opcode starting at `pos` (pointing at op2).
-// Returns `(next_pos, kind, branch_rel, bad_op)` where kind:
-// 0=normal, 1=nop/endbr, 2=ret/ud2, 3=jcc_intra, 4=jmp_rel, 5=call, 6=forbidden, 7=err, 8=jmp_ind.
-local ea_decode_0f(code: Bytes, pos: int) -> (int, int, int, int) =
-    if pos >= code.len { (-1, 7, 0, 0) }
-    else {
-        local op2 = ea_gb(code, pos);
-        if ea_is_0f_forbidden(op2) { (pos + 1, 6, 0, 3840 + op2) }
-        else if ea_is_0f_invalid(op2) { (-1, 7, 0, 0) }
-        else if op2 == 11 { (pos + 1, 2, 0, 0) }
-        else if op2 >= 128 && op2 <= 143 {
-            if pos + 5 > code.len { (-1, 7, 0, 0) }
-            else { (pos + 5, 3, ea_i32(code, pos + 1), 0) }
-        } else if op2 == 56 {
-            local ml = ea_modrm_len(code, pos + 2);
-            if pos + 2 >= code.len || ml < 0 { (-1, 7, 0, 0) } else { (pos + 2 + ml, 0, 0, 0) }
-        } else if op2 == 58 {
-            local ml = ea_modrm_len(code, pos + 2);
-            if pos + 2 >= code.len || ml < 0 || pos + 2 + ml + 1 > code.len { (-1, 7, 0, 0) }
-            else { (pos + 2 + ml + 1, 0, 0, 0) }
-        } else if op2 == 30 || op2 == 31 {
-            local ml = ea_modrm_len(code, pos + 1);
-            if ml < 0 { (-1, 7, 0, 0) } else { (pos + 1 + ml, 1, 0, 0) }
-        } else if op2 == 49 || op2 == 119 || op2 == 160 || op2 == 161 || op2 == 162
-            || op2 == 168 || op2 == 169 || (op2 >= 200 && op2 <= 207) {
-            (pos + 1, 0, 0, 0)
-        } else {
-            local ml = ea_modrm_len(code, pos + 1);
-            local imm = if op2 == 112 || op2 == 113 || op2 == 114 || op2 == 115
-                || op2 == 164 || op2 == 172 || op2 == 186 || op2 == 194 || op2 == 196
-                || op2 == 197 || op2 == 198 { 1 } else { 0 };
-            if ml < 0 || pos + 1 + ml + imm > code.len { (-1, 7, 0, 0) }
-            else { (pos + 1 + ml + imm, 0, 0, 0) }
-        }
-    };
-
-local ea_modrm_imm_size(op: int, op_ext: int, rex_w: bool, has_66: bool) -> int =
-    if op == 128 || op == 131 || op == 192 || op == 193 || op == 198 || op == 107 { 1 }
-    else if op == 129 || op == 199 || op == 105 { if has_66 && !rex_w { 2 } else { 4 } }
-    else if op == 246 && (op_ext == 0 || op_ext == 1) { 1 }
-    else if op == 247 && (op_ext == 0 || op_ext == 1) { if has_66 && !rex_w { 2 } else { 4 } }
-    else { 0 };
-
-local ea_decode_modrm_op(
-    code: Bytes,
-    pos: int,
-    op: int,
-    rex_w: bool,
-    has_66: bool,
-) -> (int, int, int, int) = {
-    local ml = ea_modrm_len(code, pos + 1);
-    if ml < 0 { (-1, 7, 0, 0) }
-    else {
-        local ext = bitAnd(shr(ea_gb(code, pos + 1), 3), 7);
-        local imm = ea_modrm_imm_size(op, ext, rex_w, has_66);
-        local next = pos + 1 + ml + imm;
-        if next > code.len { (-1, 7, 0, 0) }
-        else if op == 255 && ext == 4 { (next, 8, 0, 0) }
-        else { (next, 0, 0, 0) }
+/// Computes byte length of x86-64 ModRM (+ optional SIB + disp8/disp32) at [pos] in [code], or `-1`.
+local ea_modrm_len(code: Bytes, pos: int) -> int = if pos >= code.len { -1 } else {
+  m = ea_gb(code, pos);
+  md = bitAnd(shr(m, 6), 3);
+  rm = bitAnd(m, 7);
+  if md == 3 { 1 } else {
+    has_sib = rm == 4;
+    if has_sib && pos + 1 >= code.len { -1 } else {
+      sib_base = if has_sib then bitAnd(ea_gb(code, pos + 1), 7) else 0;
+      base_len = if has_sib then 2 else 1;
+      disp = if md == 1 then 1 else if md == 2 then 4 else if !has_sib && rm == 5
+        || has_sib && sib_base == 5 then 4 else 0;
+      if pos + base_len + disp > code.len then -1 else base_len + disp
     }
+  }
 };
 
-// Rejects privileged/trap/I/O 1-byte opcodes (`RETF`, `INT`, `IRET`, `HLT`, `CLI/STI`, `IN/OUT`).
-local ea_is_1b_forbidden(op: int) -> bool =
-    op == 202 || op == 203 || op == 205 || op == 207 || op == 241 || op == 244
-        || op == 250 || op == 251 || (op >= 228 && op <= 231) || (op >= 236 && op <= 239);
+/// Rejects privileged/syscall `0x0F` opcodes (`SYSCALL=05`, `SYSRET=07`, `CR/DR`, `RDMSR/WRMSR`, `RSM`).
+local ea_is_0f_forbidden(op2: int) -> bool = op2 <= 1
+  || op2 >= 5 && op2 <= 9
+  || op2 >= 32 && op2 <= 35
+  || op2 == 48
+  || op2 >= 50 && op2 <= 53
+  || op2 == 170;
 
-// Rejects 1-byte opcodes invalid in 64-bit long mode (legacy BCD, segment push/pop, far call/jmp).
-local ea_is_1b_invalid64(op: int) -> bool =
-    op == 6 || op == 7 || op == 14 || op == 22 || op == 23 || op == 30 || op == 31
-        || op == 39 || op == 47 || op == 55 || op == 63 || op == 96 || op == 97
-        || op == 98 || op == 130 || op == 154 || op == 206 || op == 212 || op == 213
-        || op == 214 || op == 234;
+/// Rejects unallocated or 64-bit-invalid `0x0F` opcodes for [op2].
+local ea_is_0f_invalid(op2: int) -> bool = op2 <= 15 && (op2 == 4 || op2 == 10 || op2 == 12 || op2 >= 14)
+  || op2 >= 36 && op2 <= 39
+  || op2 >= 54 && op2 <= 63 && op2 != 56 && op2 != 58
+  || op2 == 166
+  || op2 == 167;
 
-// Decodes 3-byte (`0xC4 = 196`) and 2-byte (`0xC5 = 197`) VEX-prefixed AVX instructions.
-local ea_decode_vex(code: Bytes, pos: int, op: int) -> (int, int, int, int) =
-    if op == 196 {
-        if pos + 4 >= code.len { (-1, 7, 0, 0) }
-        else {
-            local mp = bitAnd(ea_gb(code, pos + 1), 31);
-            if mp < 1 || mp > 3 { (-1, 7, 0, 0) }
-            else {
-                local ml = ea_modrm_len(code, pos + 4);
-                local imm = if mp == 3 { 1 } else { 0 };
-                if ml < 0 || pos + 4 + ml + imm > code.len { (-1, 7, 0, 0) }
-                else { (pos + 4 + ml + imm, 0, 0, 0) }
-            }
-        }
-    } else {
-        if pos + 3 >= code.len { (-1, 7, 0, 0) }
-        else {
-            local vop = ea_gb(code, pos + 2);
-            local ml = ea_modrm_len(code, pos + 3);
-            local imm = if vop == 112 || vop == 113 || vop == 114 || vop == 115
-                || vop == 194 || vop == 196 || vop == 197 || vop == 198 { 1 } else { 0 };
-            if ml < 0 || pos + 3 + ml + imm > code.len { (-1, 7, 0, 0) }
-            else { (pos + 3 + ml + imm, 0, 0, 0) }
-        }
-    };
+/// Decodes two-byte `0x0F` escape opcode at [pos] in [code], returning `(next, kind, branch_rel, bad_op)`.
+local ea_decode_0f(code: Bytes, pos: int) -> (int, int, int, int) = if pos >= code.len {
+  (-1, 7, 0, 0)
+} else {
+  op2 = ea_gb(code, pos);
+  if ea_is_0f_forbidden(op2) { (pos + 1, 6, 0, 3840 + op2) } else if ea_is_0f_invalid(op2) {
+    (-1, 7, 0, 0)
+  } else if op2 == 11 { (pos + 1, 2, 0, 0) } else if op2 >= 128 && op2 <= 143 {
+    if pos + 5 > code.len then (-1, 7, 0, 0) else (pos + 5, 3, ea_i32(code, pos + 1), 0)
+  } else if op2 == 56 {
+    ml = ea_modrm_len(code, pos + 2);
+    if pos + 2 >= code.len || ml < 0 then (-1, 7, 0, 0) else (pos + 2 + ml, 0, 0, 0)
+  } else if op2 == 58 {
+    ml = ea_modrm_len(code, pos + 2);
+    if pos + 2 >= code.len || ml < 0 || pos + 3 + ml > code.len then (-1, 7, 0, 0) else (
+      pos + 3 + ml,
+      0,
+      0,
+      0,
+    )
+  } else if op2 == 30 || op2 == 31 {
+    ml = ea_modrm_len(code, pos + 1);
+    if ml < 0 then (-1, 7, 0, 0) else (pos + 1 + ml, 1, 0, 0)
+  } else if op2 == 49
+    || op2 == 119
+    || op2 == 160
+    || op2 == 161
+    || op2 == 162
+    || op2 == 168
+    || op2 == 169
+    || op2 >= 200 && op2 <= 207 { (pos + 1, 0, 0, 0) } else {
+    ml = ea_modrm_len(code, pos + 1);
+    imm = if op2 >= 112 && op2 <= 115
+      || op2 == 164
+      || op2 == 172
+      || op2 == 186
+      || op2 == 194
+      || op2 >= 196 && op2 <= 198 then 1 else 0;
+    if ml < 0 || pos + 1 + ml + imm > code.len then (-1, 7, 0, 0) else (pos + 1 + ml + imm, 0, 0, 0)
+  }
+};
 
-local ea_decode_1byte(
-    code: Bytes,
-    pos: int,
-    rex_w: bool,
-    has_66: bool,
-    has_67: bool,
-) -> (int, int, int, int) = {
-    local op = ea_gb(code, pos);
-    if ea_is_1b_forbidden(op) { (pos + 1, 6, 0, op) }
-    else if ea_is_1b_invalid64(op) { (-1, 7, 0, 0) }
-    else if op == 15 { ea_decode_0f(code, pos + 1) }
-    else if op == 195 { (pos + 1, 2, 0, 0) }
-    else if op == 194 { if pos + 3 > code.len { (-1, 7, 0, 0) } else { (pos + 3, 2, 0, 0) } }
-    else if op == 144 || op == 204 { (pos + 1, 1, 0, 0) }
-    else if (op >= 80 && op <= 95) || (op >= 145 && op <= 153) || op == 155 || op == 156
-        || op == 157 || op == 158 || op == 159 || op == 201 || op == 215 || op == 245
-        || op == 248 || op == 249 || op == 252 || op == 253
-        || (op >= 164 && op <= 167) || (op >= 170 && op <= 175) {
-        (pos + 1, 0, 0, 0)
-    } else if op == 196 || op == 197 { ea_decode_vex(code, pos, op) }
-    else if op == 200 { if pos + 4 > code.len { (-1, 7, 0, 0) } else { (pos + 4, 0, 0, 0) } }
-    else if op >= 160 && op <= 163 {
-        local msz = if has_67 { 4 } else { 8 };
-        if pos + 1 + msz > code.len { (-1, 7, 0, 0) } else { (pos + 1 + msz, 0, 0, 0) }
-    } else if (op >= 112 && op <= 127) || (op >= 224 && op <= 227) {
-        if pos + 2 > code.len { (-1, 7, 0, 0) } else { (pos + 2, 3, ea_i8(ea_gb(code, pos + 1)), 0) }
-    } else if op == 235 {
-        if pos + 2 > code.len { (-1, 7, 0, 0) } else { (pos + 2, 4, ea_i8(ea_gb(code, pos + 1)), 0) }
-    } else if op == 233 {
-        if pos + 5 > code.len { (-1, 7, 0, 0) } else { (pos + 5, 4, ea_i32(code, pos + 1), 0) }
-    } else if op == 232 {
-        if pos + 5 > code.len { (-1, 7, 0, 0) } else { (pos + 5, 5, ea_i32(code, pos + 1), 0) }
-    } else if (op >= 176 && op <= 183) || op == 4 || op == 12 || op == 20 || op == 28 || op == 36
-        || op == 44 || op == 52 || op == 60 || op == 106 || op == 168 {
-        if pos + 2 > code.len { (-1, 7, 0, 0) } else { (pos + 2, 0, 0, 0) }
-    } else if op >= 184 && op <= 191 {
-        local imm = if rex_w { 8 } else if has_66 { 2 } else { 4 };
-        if pos + 1 + imm > code.len { (-1, 7, 0, 0) } else { (pos + 1 + imm, 0, 0, 0) }
-    } else if op == 5 || op == 13 || op == 21 || op == 29 || op == 37 || op == 45
-        || op == 53 || op == 61 || op == 104 || op == 169 {
-        local imm = if has_66 && !rex_w { 2 } else { 4 };
-        if pos + 1 + imm > code.len { (-1, 7, 0, 0) } else { (pos + 1 + imm, 0, 0, 0) }
-    } else {
-        ea_decode_modrm_op(code, pos, op, rex_w, has_66)
+/// Returns immediate operand byte length for ModRM-encoded 1-byte opcode [op] with extension [op_ext].
+local ea_modrm_imm_size(op: int, op_ext: int, rex_w: bool, has_66: bool) -> int = if op == 128
+  || op == 131
+  || op == 192
+  || op == 193
+  || op == 198
+  || op == 107 { 1 } else if op == 129 || op == 199 || op == 105 {
+  if has_66 && !rex_w then 2 else 4
+} else if op == 246 && (op_ext == 0 || op_ext == 1) { 1 } else if op == 247 && (op_ext == 0 || op_ext == 1) {
+  if has_66 && !rex_w then 2 else 4
+} else { 0 };
+
+/// Decodes ModRM-bearing 1-byte opcode [op] at [pos] in [code], flagging indirect `jmp` (`FF /4`) as kind
+/// `8`.
+local ea_decode_modrm_op(code: Bytes, pos: int, op: int, rex_w: bool, has_66: bool) -> (int, int, int, int) {
+  ml = ea_modrm_len(code, pos + 1);
+  if ml < 0 { (-1, 7, 0, 0) } else {
+    ext = bitAnd(shr(ea_gb(code, pos + 1), 3), 7);
+    imm = ea_modrm_imm_size(op, ext, rex_w, has_66);
+    next = pos + 1 + ml + imm;
+    if next > code.len then (-1, 7, 0, 0) else if op == 255 && ext == 4 then (next, 8, 0, 0) else (
+      next,
+      0,
+      0,
+      0,
+    )
+  }
+}
+
+/// Rejects privileged/trap/I/O 1-byte opcodes (`RETF`, `INT`, `IRET`, `HLT`, `CLI/STI`, `IN/OUT`).
+local ea_is_1b_forbidden(op: int) -> bool = op >= 202 && op <= 207 && op != 204 && op != 206
+  || op >= 228 && op <= 231
+  || op >= 236 && op <= 239
+  || op == 241
+  || op == 244
+  || op == 250
+  || op == 251;
+
+/// Rejects 1-byte opcodes invalid in 64-bit long mode (legacy BCD, segment push/pop, far call/jmp).
+local ea_is_1b_invalid64(op: int) -> bool = op < 32 && op != 15 && op mod 8 >= 6
+  || op >= 39 && op <= 63 && op mod 8 == 7
+  || op >= 96 && op <= 98
+  || op == 130
+  || op == 154
+  || op == 206
+  || op >= 212 && op <= 214
+  || op == 234;
+
+/// Decodes 3-byte (`0xC4=196`) and 2-byte (`0xC5=197`) VEX-prefixed AVX instructions at [pos] in [code].
+local ea_decode_vex(code: Bytes, pos: int, op: int) -> (int, int, int, int) = if op == 196 {
+  if pos + 4 >= code.len { (-1, 7, 0, 0) } else {
+    mp = bitAnd(ea_gb(code, pos + 1), 31);
+    if mp < 1 || mp > 3 { (-1, 7, 0, 0) } else {
+      ml = ea_modrm_len(code, pos + 4);
+      imm = if mp == 3 then 1 else 0;
+      if ml < 0 || pos + 4 + ml + imm > code.len then (-1, 7, 0, 0) else (pos + 4 + ml + imm, 0, 0, 0)
     }
+  }
+} else if pos + 3 >= code.len { (-1, 7, 0, 0) } else {
+  vop = ea_gb(code, pos + 2);
+  ml = ea_modrm_len(code, pos + 3);
+  imm = if vop >= 112 && vop <= 115 || vop == 194 || vop >= 196 && vop <= 198 then 1 else 0;
+  if ml < 0 || pos + 3 + ml + imm > code.len then (-1, 7, 0, 0) else (pos + 3 + ml + imm, 0, 0, 0)
 };
 
-// Strips legacy prefixes & optional REX byte (`0x40..0x4F`, `REX.W = bit 3`), then decodes opcode.
-local ea_decode_insn(code: Bytes, start: int) -> (int, int, int, int) = {
-    local pref = loop {
-        initial p = start;
-        initial has_66 = false;
-        initial has_67 = false;
-        while p < code.len && ea_is_legacy_prefix(ea_gb(code, p));
-        has_66' = has_66 || ea_gb(code, p) == 102;
-        has_67' = has_67 || ea_gb(code, p) == 103;
-        p' = p + 1;
-    };
-    local p1 = pref.p;
-    if p1 >= code.len { (-1, 7, 0, 0) }
-    else {
-        local b1 = ea_gb(code, p1);
-        local has_rex = b1 >= 64 && b1 <= 79;
-        local rex_w = has_rex && bitAnd(b1, 8) != 0;
-        local op_pos = if has_rex { p1 + 1 } else { p1 };
-        if op_pos >= code.len { (-1, 7, 0, 0) }
-        else { ea_decode_1byte(code, op_pos, rex_w, pref.has_66, pref.has_67) }
-    }
+/// Decodes primary 1-byte x86-64 opcode at [pos] in [code] under active prefix flags.
+local ea_decode_1byte(code: Bytes, pos: int, rex_w: bool, has_66: bool, has_67: bool) -> (
+  int,
+  int,
+  int,
+  int,
+) {
+  op = ea_gb(code, pos);
+  if ea_is_1b_forbidden(op) { (pos + 1, 6, 0, op) } else if ea_is_1b_invalid64(op) {
+    (-1, 7, 0, 0)
+  } else if op == 15 { ea_decode_0f(code, pos + 1) } else if op == 195 { (pos + 1, 2, 0, 0) } else if op
+    == 194 { if pos + 3 > code.len then (-1, 7, 0, 0) else (pos + 3, 2, 0, 0) } else if op == 144
+    || op == 204 { (pos + 1, 1, 0, 0) } else if op >= 80 && op <= 95
+    || op >= 145 && op <= 153
+    || op >= 155 && op <= 159
+    || op == 201
+    || op == 215
+    || op == 245
+    || op == 248
+    || op == 249
+    || op == 252
+    || op == 253
+    || op >= 164 && op <= 167
+    || op >= 170 && op <= 175 { (pos + 1, 0, 0, 0) } else if op == 196 || op == 197 {
+    ea_decode_vex(code, pos, op)
+  } else if op == 200 { if pos + 4 > code.len then (-1, 7, 0, 0) else (pos + 4, 0, 0, 0) } else if op >= 160
+    && op <= 163 {
+    msz = if has_67 then 4 else 8;
+    if pos + 1 + msz > code.len then (-1, 7, 0, 0) else (pos + 1 + msz, 0, 0, 0)
+  } else if op >= 112 && op <= 127 || op >= 224 && op <= 227 {
+    if pos + 2 > code.len then (-1, 7, 0, 0) else (pos + 2, 3, ea_i8(ea_gb(code, pos + 1)), 0)
+  } else if op == 235 {
+    if pos + 2 > code.len then (-1, 7, 0, 0) else (pos + 2, 4, ea_i8(ea_gb(code, pos + 1)), 0)
+  } else if op == 233 {
+    if pos + 5 > code.len then (-1, 7, 0, 0) else (pos + 5, 4, ea_i32(code, pos + 1), 0)
+  } else if op == 232 {
+    if pos + 5 > code.len then (-1, 7, 0, 0) else (pos + 5, 5, ea_i32(code, pos + 1), 0)
+  } else if op >= 176 && op <= 183 || op <= 60 && op mod 8 == 4 || op == 106 || op == 168 {
+    if pos + 2 > code.len then (-1, 7, 0, 0) else (pos + 2, 0, 0, 0)
+  } else if op >= 184 && op <= 191 {
+    imm = if rex_w then 8 else if has_66 then 2 else 4;
+    if pos + 1 + imm > code.len then (-1, 7, 0, 0) else (pos + 1 + imm, 0, 0, 0)
+  } else if op <= 61 && op mod 8 == 5 || op == 104 || op == 169 {
+    imm = if has_66 && !rex_w then 2 else 4;
+    if pos + 1 + imm > code.len then (-1, 7, 0, 0) else (pos + 1 + imm, 0, 0, 0)
+  } else { ea_decode_modrm_op(code, pos, op, rex_w, has_66) }
+}
+
+/// Strips legacy prefixes & optional REX byte (`0x40..0x4F`, `REX.W = bit 3`) at [start] in [code].
+local ea_decode_insn(code: Bytes, start: int) -> (int, int, int, int) {
+  pref = loop {
+    initial .p = start;
+    initial .has_66 = false;
+    initial .has_67 = false;
+    while p < code.len && ea_is_legacy_prefix(ea_gb(code, p));
+    has_66' = has_66 || ea_gb(code, p) == 102;
+    has_67' = has_67 || ea_gb(code, p) == 103;
+    p' = p + 1;
+  };
+  p1 = pref.p;
+  if p1 >= code.len { (-1, 7, 0, 0) } else {
+    b1 = ea_gb(code, p1);
+    has_rex = b1 >= 64 && b1 <= 79;
+    rex_w = has_rex && bitAnd(b1, 8) != 0;
+    op_pos = if has_rex then p1 + 1 else p1;
+    if op_pos >= code.len then (-1, 7, 0, 0) else ea_decode_1byte(
+      code,
+      op_pos,
+      rex_w,
+      pref.has_66,
+      pref.has_67,
+    )
+  }
+}
+
+/// Marks instruction-start bitmap [b] with `1` at byte `0` and `0` for the remaining `span - 1` bytes.
+local ea_mark_boundary(b: [int], span: int) -> [int] = if span <= 0 then b else loop k {
+  while k < span;
+  initial .acc = b;
+  acc' = acc.push(if k == 0 then 1 else 0);
+}.acc;
+
+/// Verifies every intra-function branch target in [tgts] lands on an instruction start (`boundary[t] == 1`).
+local ea_check_targets(boundary: [int], tgts: [int]) -> int = loop i {
+  while i < tgts.len;
+  initial .bad = -1;
+  t = tgts[i] else #outOfBounds -> -1;
+  ok = t >= 0 && t < boundary.len && (boundary[t] else #outOfBounds -> 0) == 1;
+  bad' = if bad < 0 && !ok then t else bad;
+}.bad;
+
+/// Fail-closed post-link x86-64 TCB routine verifier over [code] at `.text` offset [fn_text_off].
+///
+/// Error codes: `0=OK`, `1=empty routine`, `2=truncated/malformed/invalid64 encoding`,
+/// `3=forbidden privileged opcode`, `4=OOB or mid-instruction branch target`, `5=missing terminator`.
+ddc_audit_x86_64_routine(code: Bytes, fn_text_off: int, text_len: int) -> DdcCodeAuditResult = if code.len
+  <= 0 {
+  DdcCodeAuditResult(
+    ok: false,
+    error_code: 1,
+    insn_count: 0,
+    branch_count: 0,
+    forbidden_opcode: 0,
+    has_valid_terminator: false,
+    bad_branch_target: 0,
+  )
+} else {
+  sim = loop {
+    initial pos = 0;
+    initial .insns = 0;
+    initial .branches = 0;
+    initial .err = 0;
+    initial .bad_op = 0;
+    initial .bad_tgt = 0;
+    initial .last_real_kind = 0;
+    initial .bnd: [int] = [];
+    initial .tgts: [int] = [];
+    while pos < code.len && err == 0;
+    dec = ea_decode_insn(code, pos);
+    next = dec[0];
+    kind = dec[1];
+    rel = dec[2];
+    fop = dec[3];
+    intra_tgt = next + rel;
+    global_tgt = fn_text_off + next + rel;
+    jcc_bad = kind == 3 && (intra_tgt < 0 || intra_tgt >= code.len);
+    jmp_bad = kind == 4
+      && (if text_len > 0 then global_tgt < 0 || global_tgt >= text_len else intra_tgt < 0
+        || intra_tgt >= code.len);
+    check_intra = kind == 3 || kind == 4 && (text_len <= 0 || intra_tgt >= 0 && intra_tgt < code.len);
+    err' = if next <= pos || kind == 7 then 2 else if kind == 6 then 3 else if jcc_bad
+      || jmp_bad then 4 else 0;
+    bad_op' = if kind == 6 then fop else bad_op;
+    bad_tgt' = if jcc_bad then intra_tgt else if jmp_bad then global_tgt else bad_tgt;
+    last_real_kind' = if kind == 1 then last_real_kind else kind;
+    bnd' = if next > pos then ea_mark_boundary(bnd, next - pos) else bnd;
+    tgts' = if check_intra && !jcc_bad && !jmp_bad then tgts.push(intra_tgt) else tgts;
+    insns' = insns + 1;
+    branches' = branches + (if kind == 3 || kind == 4 then 1 else 0);
+    pos' = if next > pos then next else code.len;
+  };
+  mid_bad = if sim.err == 0 then ea_check_targets(sim.bnd, sim.tgts) else -1;
+  term_ok = sim.last_real_kind == 2 || sim.last_real_kind == 4 || sim.last_real_kind == 8;
+  final_ec = if sim.err != 0 then sim.err else if mid_bad >= 0 then 4 else if !term_ok then 5 else 0;
+  final_tgt = if sim.err != 0 then sim.bad_tgt else if mid_bad >= 0 then mid_bad else 0;
+  DdcCodeAuditResult(
+    ok: final_ec == 0,
+    error_code: final_ec,
+    insn_count: sim.insns,
+    branch_count: sim.branches,
+    forbidden_opcode: sim.bad_op,
+    has_valid_terminator: term_ok,
+    bad_branch_target: final_tgt,
+  )
 };
-
-local ea_mark_boundary(b: [int], span: int) -> [int] =
-    if span <= 0 { b }
-    else {
-        local sim = loop k {
-            while k < span;
-            initial acc = b;
-            acc' = acc.push(if k == 0 { 1 } else { 0 });
-        };
-        sim.acc
-    };
-
-// Verifies every intra-function branch target lands on an instruction start (`boundary[t] == 1`).
-local ea_check_targets(boundary: [int], tgts: [int]) -> int = {
-    local sim = loop i {
-        while i < tgts.len;
-        initial bad = -1;
-        local t = tgts[i] else #outOfBounds -> -1;
-        local ok = t >= 0 && t < boundary.len && (boundary[t] else #outOfBounds -> 0) == 1;
-        bad' = if bad < 0 && !ok { t } else { bad };
-    };
-    sim.bad
-};
-
-// Fail-closed post-link x86-64 TCB routine verifier:
-// 0=OK, 1=empty routine, 2=truncated/malformed/invalid64 encoding, 3=forbidden privileged opcode,
-// 4=out-of-bounds or mid-instruction branch target, 5=missing valid terminator (`ret`/`ud2`/tail-`jmp`).
-ddc_audit_x86_64_routine(code: Bytes, fn_text_off: int, text_len: int) -> DdcCodeAuditResult =
-    if code.len <= 0 {
-        DdcCodeAuditResult(
-            ok: false, error_code: 1, insn_count: 0, branch_count: 0,
-            forbidden_opcode: 0, has_valid_terminator: false, bad_branch_target: 0,
-        )
-    } else {
-        local sim = loop {
-            initial pos = 0;
-            initial insns = 0;
-            initial branches = 0;
-            initial err = 0;
-            initial bad_op = 0;
-            initial bad_tgt = 0;
-            initial last_real_kind = 0;
-            initial bnd: [int] = [];
-            initial tgts: [int] = [];
-            while pos < code.len && err == 0;
-            local dec = ea_decode_insn(code, pos);
-            local next = dec[0];
-            local kind = dec[1];
-            local rel = dec[2];
-            local fop = dec[3];
-            local intra_tgt = next + rel;
-            local global_tgt = fn_text_off + next + rel;
-            local jcc_bad = kind == 3 && (intra_tgt < 0 || intra_tgt >= code.len);
-            local jmp_bad = kind == 4
-                && (if text_len > 0 { global_tgt < 0 || global_tgt >= text_len }
-                    else { intra_tgt < 0 || intra_tgt >= code.len });
-            local check_intra = kind == 3
-                || (kind == 4 && (text_len <= 0 || (intra_tgt >= 0 && intra_tgt < code.len)));
-            err' = if next <= pos || kind == 7 { 2 }
-                else if kind == 6 { 3 }
-                else if jcc_bad || jmp_bad { 4 }
-                else { 0 };
-            bad_op' = if kind == 6 { fop } else { bad_op };
-            bad_tgt' = if jcc_bad { intra_tgt } else if jmp_bad { global_tgt } else { bad_tgt };
-            last_real_kind' = if kind == 1 { last_real_kind } else { kind };
-            bnd' = if next > pos { ea_mark_boundary(bnd, next - pos) } else { bnd };
-            tgts' = if check_intra && !jcc_bad && !jmp_bad { tgts.push(intra_tgt) } else { tgts };
-            insns' = insns + 1;
-            branches' = branches + (if kind == 3 || kind == 4 { 1 } else { 0 });
-            pos' = if next > pos { next } else { code.len };
-        };
-        local mid_bad = if sim.err == 0 { ea_check_targets(sim.bnd, sim.tgts) } else { -1 };
-        local term_ok = sim.last_real_kind == 2 || sim.last_real_kind == 4 || sim.last_real_kind == 8;
-        local final_ec = if sim.err != 0 { sim.err }
-            else if mid_bad >= 0 { 4 }
-            else if !term_ok { 5 }
-            else { 0 };
-        local final_tgt = if sim.err != 0 { sim.bad_tgt } else if mid_bad >= 0 { mid_bad } else { 0 };
-        DdcCodeAuditResult(
-            ok: final_ec == 0, error_code: final_ec, insn_count: sim.insns,
-            branch_count: sim.branches, forbidden_opcode: sim.bad_op,
-            has_valid_terminator: term_ok, bad_branch_target: final_tgt,
-        )
-    };

@@ -15,7 +15,7 @@ use zed_benchkit::{
     WorkExpectation, check_scaling,
 };
 use zed_codegen::{AtomTable, JitConfig, JitModule, OptLevel};
-use zed_driver::{CompileConfig, DiagFormat, compile_source};
+use zed_driver::{CompileConfig, DiagFormat, SyntaxMode, compile_source_with_mode};
 use zed_rt::{OwnedWord, RtContext};
 use zed_zir::FuncId;
 
@@ -37,7 +37,8 @@ fn compile_zed_jit_named(
     src: &str,
     names: &[&str],
 ) -> Result<(JitModule, Vec<FuncId>), Box<dyn Error>> {
-    let mut unit = compile_source(tag, src, CompileConfig::default())?;
+    let mut unit =
+        compile_source_with_mode(tag, src, CompileConfig::default(), SyntaxMode::DotAssign)?;
     assert!(
         !unit.has_errors(),
         "bench compile error for {tag}:\n{}",
@@ -131,14 +132,14 @@ struct BmLinearInput {
 }
 
 setup_bm_linear(n: int) -> BmLinearInput = {
-    local anc = BmDigest256(d0: 101, d1: 202, d2: 303, d3: 404);
-    local art = BmDigest256(d0: 505, d1: 606, d2: 707, d3: 808);
-    local sim = loop i {
+    anc = BmDigest256(d0: 101, d1: 202, d2: 303, d3: 404);
+    art = BmDigest256(d0: 505, d1: 606, d2: 707, d3: 808);
+    sim = loop i {
         while i < n;
         initial prev = anc;
-        initial acc: [Zed0ChainLink] = [];
-        local nxt = bm_seal_combine(prev, BmDigest256(d0: i + 11, d1: i + 23, d2: i + 37, d3: i + 53));
-        local lk = Zed0ChainLink(
+        initial .acc: [Zed0ChainLink] = [];
+        nxt = bm_seal_combine(prev, BmDigest256(d0: i + 11, d1: i + 23, d2: i + 37, d3: i + 53));
+        lk = Zed0ChainLink(
             stage_id: i + 1, elf_bytes: 937824, elf_digest: nxt, artifact_digest: art,
             parent_digest: prev, compiler_syms: 0, host_rpaths: 0, debug_bytes: 0, hermetic_ok: true,
         );
@@ -154,15 +155,15 @@ setup_bm_linear(n: int) -> BmLinearInput = {
 };
 
 run_bm_linear(inp: BmLinearInput) -> int = {
-    local res = bm_verify_chain_batch(inp.links, inp.anchor);
-    local sim = loop i {
+    res = bm_verify_chain_batch(inp.links, inp.anchor);
+    sim = loop i {
         while i < inp.links.len;
-        initial bytes_tot = 0;
-        local d = (inp.links[i] else #outOfBounds -> Zed0ChainLink(
+        initial .bytes_tot = 0;
+        d = (inp.links[i] else #outOfBounds -> Zed0ChainLink(
             stage_id: 0, elf_bytes: 0, elf_digest: inp.anchor, artifact_digest: inp.anchor,
             parent_digest: inp.anchor, compiler_syms: 0, host_rpaths: 0, debug_bytes: 0, hermetic_ok: true,
         )).elf_digest;
-        local js = bm_render_zed0_manifest_json(Zed0SealVerdict(
+        js = bm_render_zed0_manifest_json(Zed0SealVerdict(
             ok: res[0], error_code: res[1], fixpoint_equal: true, ddc_equal: true,
             chain_linked: true, hygiene_clean: true, tags_valid: true, rust_retired: true,
             stage2_elf_bytes: 937824, compiler_units: 25, libzed_core_count: 14,
@@ -186,9 +187,9 @@ struct BmO1Pack {
 }
 
 setup_bm_o1(n: int) -> BmO1Pack = {
-    local t = bm_build_seal_index(n);
-    local idx = n - 1;
-    local e = BmDigest256(
+    t = bm_build_seal_index(n);
+    idx = n - 1;
+    e = BmDigest256(
         d0: t.w0[idx] else #outOfBounds -> 0,
         d1: t.w1[idx] else #outOfBounds -> 0,
         d2: t.w2[idx] else #outOfBounds -> 0,

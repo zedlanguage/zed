@@ -1,102 +1,111 @@
-// Top-level self-hosted verification, release packaging & differential oracle suite
-// (`R9-02c/self-proofs`, `zed/verify/self_proofs.zed`):
-// Coordinates self-proof attestation across all five verification modules:
-//   1. `self_proofs/trace_order_self.zed` — `TraceOrderCert` (1-to-1 with Lean `sound_trace_order_cert`)
-//   2. `self_proofs/checker_invariants.zed` — Tarjan SCC termination, Perceus RC balance, `@cryptosafe` NI
-//   3. `self_proofs/proof_replay_self.zed` — `zed.proof --replay-only` binary wire & schema parity
-//   4. `self_proofs/release_pkg.zed` — Static `< 1 MB` release packaging, BLAKE3 manifest & `O(1)` lookup
-//   5. `self_proofs/llvm_oracle.zed` — Pure-Zed native backend vs. LLVM/Cranelift/kernel differential oracle
+//! Top-level self-hosted verification, release packaging, and differential oracle coordinator
+//! (`zed/verify/self_proofs.zed`, `PortCaps = []`).
+//!
+//! Coordinates fail-closed attestation ([sp_attest_all_pillars]) across all five verification modules:
+//! 1. `self_proofs/trace_order_self.zed` — `TraceOrderCert` (1-to-1 with Lean `sound_trace_order_cert`).
+//! 2. `self_proofs/checker_invariants.zed` — Tarjan SCC termination, Perceus RC balance, `@cryptosafe` NI.
+//! 3. `self_proofs/proof_replay_self.zed` — `zed.proof --replay-only` binary wire and schema parity.
+//! 4. `self_proofs/release_pkg.zed` — Static `< 1 MB` release packaging, BLAKE3 manifest, and `O(1)` lookup.
+//! 5. `self_proofs/llvm_oracle.zed` — Pure-Zed native backend vs. LLVM/Cranelift/kernel differential oracle.
 
+/// Unified attestation verdict returned by [sp_attest_all_pillars].
 struct SelfProofAttestation {
-    status: int,
-    pillars_passed: int,
-    obligations_verified: int,
-    release_digest_w0: int,
-    oracle_digest_w0: int,
+  status: int,
+  pillars_passed: int,
+  obligations_verified: int,
+  release_digest_w0: int,
+  oracle_digest_w0: int,
 }
 
+/// Reads `v[idx]`, returning [def] on [#outOfBounds].
 local sp_get(v: Vec(int), idx: int, def: int) -> int = v[idx] else #outOfBounds -> def;
 
-// Fail-closed unified attestation check: ALL 7 subsystem verdicts MUST be strictly valid (`>= 0`,
-// and `trace_order_status == 0`, `release_status == 0`, `oracle_status == 0`).
-// Returns `0` on full pass, or `-101..-107` identifying the first failing pillar.
+/// Constructs a zero-digest failing [SelfProofAttestation] with error [status] and [pillars_passed] count.
+local sp_fail(status: int, pillars_passed: int) -> SelfProofAttestation = SelfProofAttestation(
+  status:,
+  pillars_passed:,
+  obligations_verified: 0,
+  release_digest_w0: 0,
+  oracle_digest_w0: 0,
+);
+
+/// Fail-closed unified attestation across all 7 verification pillars.
+///
+/// Requires `trace_order_status == 0`, `release_status == 0`, `oracle_status == 0`, and non-negative counts
+/// for the remaining four pillars. Returns `status == 0` on full pass or `-101..-107` on failure.
 sp_attest_all_pillars(
-    trace_order_status: int,
-    scc_status: int,
-    rc_status: int,
-    cryptosafe_status: int,
-    proof_replay_status: int,
-    release_status: int,
-    oracle_status: int,
-    release_digest_w0: int,
-    oracle_digest_w0: int,
-) -> SelfProofAttestation {
-    if trace_order_status != 0 {
-        SelfProofAttestation(status: -101, pillars_passed: 0, obligations_verified: 0, release_digest_w0: 0, oracle_digest_w0: 0)
-    } else if scc_status < 0 {
-        SelfProofAttestation(status: -102, pillars_passed: 1, obligations_verified: 0, release_digest_w0: 0, oracle_digest_w0: 0)
-    } else if rc_status < 0 {
-        SelfProofAttestation(status: -103, pillars_passed: 2, obligations_verified: 0, release_digest_w0: 0, oracle_digest_w0: 0)
-    } else if cryptosafe_status < 0 {
-        SelfProofAttestation(status: -104, pillars_passed: 3, obligations_verified: 0, release_digest_w0: 0, oracle_digest_w0: 0)
-    } else if proof_replay_status < 0 {
-        SelfProofAttestation(status: -105, pillars_passed: 4, obligations_verified: 0, release_digest_w0: 0, oracle_digest_w0: 0)
-    } else if release_status != 0 {
-        SelfProofAttestation(status: -106, pillars_passed: 5, obligations_verified: 0, release_digest_w0: 0, oracle_digest_w0: 0)
-    } else if oracle_status != 0 {
-        SelfProofAttestation(status: -107, pillars_passed: 6, obligations_verified: 0, release_digest_w0: 0, oracle_digest_w0: 0)
-    } else {
-        SelfProofAttestation(
-            status: 0,
-            pillars_passed: 7,
-            obligations_verified: scc_status + rc_status + cryptosafe_status + proof_replay_status,
-            release_digest_w0: release_digest_w0,
-            oracle_digest_w0: oracle_digest_w0,
-        )
-    }
-}
+  trace_order_status: int,
+  scc_status: int,
+  rc_status: int,
+  cryptosafe_status: int,
+  proof_replay_status: int,
+  release_status: int,
+  oracle_status: int,
+  release_digest_w0: int,
+  oracle_digest_w0: int,
+) -> SelfProofAttestation = if trace_order_status != 0 { sp_fail(-101, 0) } else if scc_status < 0 {
+  sp_fail(-102, 1)
+} else if rc_status < 0 { sp_fail(-103, 2) } else if cryptosafe_status < 0 {
+  sp_fail(-104, 3)
+} else if proof_replay_status < 0 { sp_fail(-105, 4) } else if release_status != 0 {
+  sp_fail(-106, 5)
+} else if oracle_status != 0 { sp_fail(-107, 6) } else {
+  SelfProofAttestation(
+    status: 0,
+    pillars_passed: 7,
+    obligations_verified: scc_status + rc_status + cryptosafe_status + proof_replay_status,
+    release_digest_w0:,
+    oracle_digest_w0:,
+  )
+};
 
-// Maps negative attestation status codes (`-101..-107`) to typed failure atoms.
-sp_attest_to_atom(
-    status: int,
-) -> int | #traceOrderFailed | #sccTerminationFailed | #rcConservationFailed | #cryptosafeFailed | #proofReplayFailed | #releasePkgFailed | #oracleDivergence =
-    if status >= 0 { status }
-    else if status == -101 { #traceOrderFailed }
-    else if status == -102 { #sccTerminationFailed }
-    else if status == -103 { #rcConservationFailed }
-    else if status == -104 { #cryptosafeFailed }
-    else if status == -105 { #proofReplayFailed }
-    else if status == -106 { #releasePkgFailed }
-    else { #oracleDivergence };
+/// Maps negative attestation [status] codes (`-101..-107`) from [sp_attest_all_pillars] to typed failure
+/// atoms.
+sp_attest_to_atom(status: int) -> int
+  | #traceOrderFailed
+  | #sccTerminationFailed
+  | #rcConservationFailed
+  | #cryptosafeFailed
+  | #proofReplayFailed
+  | #releasePkgFailed
+  | #oracleDivergence = if status >= 0 { status } else if status == -101 { #traceOrderFailed } else if status
+  == -102 { #sccTerminationFailed } else if status == -103 { #rcConservationFailed } else if status == -104 {
+  #cryptosafeFailed
+} else if status == -105 { #proofReplayFailed } else if status == -106 { #releasePkgFailed } else {
+  #oracleDivergence
+};
 
-// Deterministic summary commitment over all 7 pillar verdicts (unboxed 42-bit hash, zero BigInt).
-sp_commit_verdicts(verdicts: Vec(int)) -> int = loop {
-    initial i = 0;
-    initial h = 2199023255579;
-    while i < verdicts.len;
-    local v = bitAnd(sp_get(verdicts, i, 0), 4398046511103);
-    h' = bitAnd(bitXor(h, v) * 1000003 + 1469598103, 4398046511103);
-    i' = i + 1;
+/// Computes a deterministic 42-bit unboxed commitment hash over [verdicts].
+sp_commit_verdicts(verdicts: Vec(int)) -> int = loop i {
+  initial .h = 2199023255579;
+  while i < verdicts.len;
+  v = bitAnd(sp_get(verdicts, i, 0), 4398046511103);
+  h' = bitAnd(bitXor(h, v) * 1000003 + 1469598103, 4398046511103);
 }.h;
 
-// Standalone self-check exercising fail-closed attestation across all 7 pillars.
+/// Standalone self-check exercising fail-closed attestation across all 7 pillars; returns `756` on pass.
 sp_self_check() -> int {
-    local ok = sp_attest_all_pillars(0, 8, 40, 6, 2, 0, 0, 12345, 67890);
-    local bad_to = sp_attest_all_pillars(-5, 8, 40, 6, 2, 0, 0, 12345, 67890);
-    local bad_rc = sp_attest_all_pillars(0, 8, -36, 6, 2, 0, 0, 12345, 67890);
-    local bad_ct = sp_attest_all_pillars(0, 8, 40, -41, 2, 0, 0, 12345, 67890);
-    local bad_pr = sp_attest_all_pillars(0, 8, 40, 6, -64, 0, 0, 12345, 67890);
-    local bad_rp = sp_attest_all_pillars(0, 8, 40, 6, 2, -73, 0, 12345, 67890);
-    local bad_or = sp_attest_all_pillars(0, 8, 40, 6, 2, 0, -85, 12345, 67890);
-    local c = sp_commit_verdicts([ok.pillars_passed, ok.obligations_verified, ok.release_digest_w0, ok.oracle_digest_w0]);
-    if ok.status == 0 && ok.pillars_passed == 7 && ok.obligations_verified == 56
-        && bad_to.status == -101 && bad_rc.status == -103 && bad_ct.status == -104
-        && bad_pr.status == -105 && bad_rp.status == -106 && bad_or.status == -107 && c > 0
-    {
-        ok.pillars_passed * 100 + ok.obligations_verified
-    } else {
-        -1
-    }
+  ok = sp_attest_all_pillars(0, 8, 40, 6, 2, 0, 0, 12345, 67890);
+  bad_to = sp_attest_all_pillars(-5, 8, 40, 6, 2, 0, 0, 12345, 67890);
+  bad_rc = sp_attest_all_pillars(0, 8, -36, 6, 2, 0, 0, 12345, 67890);
+  bad_ct = sp_attest_all_pillars(0, 8, 40, -41, 2, 0, 0, 12345, 67890);
+  bad_pr = sp_attest_all_pillars(0, 8, 40, 6, -64, 0, 0, 12345, 67890);
+  bad_rp = sp_attest_all_pillars(0, 8, 40, 6, 2, -73, 0, 12345, 67890);
+  bad_or = sp_attest_all_pillars(0, 8, 40, 6, 2, 0, -85, 12345, 67890);
+  c = sp_commit_verdicts(
+    [ok.pillars_passed, ok.obligations_verified, ok.release_digest_w0, ok.oracle_digest_w0],
+  );
+  if ok.status == 0
+    && ok.pillars_passed == 7
+    && ok.obligations_verified == 56
+    && bad_to.status == -101
+    && bad_rc.status == -103
+    && bad_ct.status == -104
+    && bad_pr.status == -105
+    && bad_rp.status == -106
+    && bad_or.status == -107
+    && c > 0 then ok.pillars_passed * 100 + ok.obligations_verified else -1
 }
 
+/// Entry point invoking [sp_self_check].
 main() -> int = sp_self_check();

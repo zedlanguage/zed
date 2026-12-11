@@ -1,493 +1,482 @@
-// Post-extraction self-hosted bootstrap re-verification module (`zed/bootstrap/post_extract_verify.zed`).
-// Pure (`PortCaps = []`), standalone-compilable, and composable with rebound `zed/compiler/` units
-// linked against the hierarchical 8-domain `libzed/src/{core,math,algo,text,sys,proto,codec,vfs}/` tree:
-// 1. Hierarchical `libzed` layout & compiler rebind LOC-reduction audit (`pev_verify_layout`)
-// 2. Hermetic `stage1 -> stage2 == stage3` fixpoint & cross-directory invariance (`pev_verify_stage`)
-// 3. Full 256-bit 31/31 corpus equivalence & `1c -> 16c` parallel scaling (`pev_verify_corpus_batch`,
-//    `pev_verify_scale_points`, `pev_verify_bundle`)
-// 4. Pure `O(1)` zero-allocation SoA 256-bit digest index & probe (`pev_o1_probe_equiv`)
-// 5. Strict RFC-8259 `zed.bootstrap.post_extract.v1` JSON serializer (`pev_render_json`)
+//! Post-extraction self-hosted bootstrap re-verification module (`zed/bootstrap/post_extract_verify.zed`,
+//! `PortCaps = []`). Pure, standalone-compilable, and composable with rebound `zed/compiler/` units linked
+//! against the 8-domain `libzed/src/{core,math,algo,text,sys,proto,codec,vfs}/` tree:
+//! 1. Hierarchical `libzed` layout & compiler LOC-reduction audit ([pev_verify_layout])
+//! 2. Hermetic `stage1 -> stage2 == stage3` fixpoint & cross-dir invariance ([pev_verify_stage])
+//! 3. Full 256-bit 31/31 corpus equivalence & `1c -> 16c` scaling ([pev_verify_corpus_batch],
+//!    [pev_verify_bundle])
+//! 4. Pure `O(1)` zero-allocation SoA 256-bit digest index & probe ([pev_o1_probe_equiv])
+//! 5. Strict RFC-8259 `zed.bootstrap.post_extract.v1` JSON serializer ([pev_render_json])
 
+/// Safe integer array lookup returning `0` on `#outOfBounds`.
 local pev_g(a: [int], i: int) -> int = a[i] else #outOfBounds -> 0;
 
-// Overflow-free 30-bit mixer: all intermediates stay strictly below 2^62 (zero BigInt promotion).
-local pev_mix31(a: int, b: int) -> int = {
-    local x = bitXor(a, b);
-    local x0 = bitAnd(x, 1073741823);
-    local x1 = bitAnd(shr(x, 30), 1073741823);
-    local m0 = bitAnd(x0 * 2654435761, 2147483647);
-    local m1 = bitAnd(bitXor(m0, x1) * 2246822519, 2147483647);
-    bitAnd(bitXor(m1, shr(m1, 15)) * 1073741789, 2147483647)
-};
-
-// Full 256-bit BLAKE3 digest stored as four signed 64-bit little-endian limbs (zero truncation).
-struct PevDigest256 {
-    d0: int,
-    d1: int,
-    d2: int,
-    d3: int,
+/// Overflow-free 30-bit mixer keeping all intermediates `< 2^62` (zero BigInt promotion).
+local pev_mix31(a: int, b: int) -> int {
+  x = bitXor(a, b);
+  x0 = bitAnd(x, 1073741823);
+  x1 = bitAnd(shr(x, 30), 1073741823);
+  m0 = bitAnd(x0 * 2654435761, 2147483647);
+  m1 = bitAnd(bitXor(m0, x1) * 2246822519, 2147483647);
+  bitAnd(bitXor(m1, shr(m1, 15)) * 1073741789, 2147483647)
 }
 
-// Required 8-bit mask covering `{core, math, algo, text, sys, proto, codec, vfs}`.
+/// Full 256-bit BLAKE3 digest stored as four signed 64-bit little-endian limbs (zero truncation).
+struct PevDigest256 { d0: int, d1: int, d2: int, d3: int }
+
+/// Returns the 8-bit mask (`255`) covering `{core, math, algo, text, sys, proto, codec, vfs}`.
 pev_all_8_domains_mask() -> int = 255;
 
+/// Returns the all-zero [PevDigest256] sentinel.
 pev_zero_digest() -> PevDigest256 = PevDigest256(d0: 0, d1: 0, d2: 0, d3: 0);
 
-pev_dig_eq(a: PevDigest256, b: PevDigest256) -> bool =
-    a.d0 == b.d0 && a.d1 == b.d1 && a.d2 == b.d2 && a.d3 == b.d3;
+/// Returns `true` iff all four 64-bit limbs of [a] and [b] match.
+pev_dig_eq(a: PevDigest256, b: PevDigest256) -> bool = a.d0 == b.d0
+  && a.d1 == b.d1
+  && a.d2 == b.d2
+  && a.d3 == b.d3;
 
-pev_dig_nonzero(d: PevDigest256) -> bool =
-    d.d0 != 0 || d.d1 != 0 || d.d2 != 0 || d.d3 != 0;
+/// Returns `true` iff at least one limb of [d] is non-zero.
+pev_dig_nonzero(d: PevDigest256) -> bool = d.d0 != 0 || d.d1 != 0 || d.d2 != 0 || d.d3 != 0;
 
 // --- 1. Post-Extraction Layout & Compiler LOC-Reduction Audit ---
 
-// Snapshot of the rebound `zed/compiler/` package and hierarchical 8-domain `libzed/src/` tree.
+/// Snapshot of the rebound `zed/compiler/` package and hierarchical 8-domain `libzed/src/` tree.
 struct PevLayoutAudit {
-    baseline_compiler_loc: int,
-    rebound_compiler_loc: int,
-    compiler_units: int,
-    compiler_port_caps: int,
-    libzed_flat_files: int,
-    domain_mask: int,
-    libzed_total_files: int,
-    libzed_domain_counts: [int],
-    compiler_tree_digest: PevDigest256,
-    libzed_tree_digest: PevDigest256,
+  baseline_compiler_loc: int,
+  rebound_compiler_loc: int,
+  compiler_units: int,
+  compiler_port_caps: int,
+  libzed_flat_files: int,
+  domain_mask: int,
+  libzed_total_files: int,
+  libzed_domain_counts: [int],
+  compiler_tree_digest: PevDigest256,
+  libzed_tree_digest: PevDigest256,
 }
 
-// Exact compiler LOC reduction in basis points (`10301 -> 5081` yields `5067` = `-50.67%`).
-pev_loc_reduction_bps(baseline_loc: int, rebound_loc: int) -> int =
-    if baseline_loc <= 0 || rebound_loc <= 0 || rebound_loc > baseline_loc
-        || baseline_loc > 90000000000000 {
-        -1
-    } else {
-        ((baseline_loc - rebound_loc) * 10000) div baseline_loc
-    };
+/// Exact compiler LOC reduction in basis points (`10301 -> 5081` yields `5067` = `-50.67%`).
+pev_loc_reduction_bps(baseline_loc: int, rebound_loc: int) -> int = if baseline_loc <= 0
+  || rebound_loc <= 0
+  || rebound_loc > baseline_loc
+  || baseline_loc > 90000000000000 then -1 else (baseline_loc - rebound_loc) * 10000 div baseline_loc;
 
-// Fail-closed layout & capability audit:
-// 0=OK, 1=LOC reduction < 45.00%, 2=flat `libzed/src/*.zed` files remain,
-// 3=domain mask/counts invalid (requires all 8 non-empty domains matching total),
-// 4=ambient compiler capabilities != 0 (`PortCaps = []` required),
-// 5=missing compiler units or zero tree digests.
-pev_verify_layout(lay: PevLayoutAudit) -> int = {
-    local red_bps = pev_loc_reduction_bps(lay.baseline_compiler_loc, lay.rebound_compiler_loc);
-    local dom_sim = loop i {
-        while i < lay.libzed_domain_counts.len;
-        initial sum = 0;
-        initial all_pos = true;
-        local c = pev_g(lay.libzed_domain_counts, i);
-        sum' = sum + c;
-        all_pos' = all_pos && c > 0;
-    };
-    if red_bps < 4500 { 1 }
-    else if lay.libzed_flat_files != 0 { 2 }
-    else if lay.domain_mask != pev_all_8_domains_mask()
-        || lay.libzed_domain_counts.len != 8
-        || !dom_sim.all_pos
-        || dom_sim.sum != lay.libzed_total_files
-        || lay.libzed_total_files < 46 { 3 }
-    else if lay.compiler_port_caps != 0 { 4 }
-    else if lay.compiler_units < 24
-        || !pev_dig_nonzero(lay.compiler_tree_digest)
-        || !pev_dig_nonzero(lay.libzed_tree_digest) { 5 }
-    else { 0 }
-};
+/// Fail-closed layout & capability audit for [lay] (`0=OK`, `1=<45%`, `2=flat`, `3=domains`, `4=caps`,
+/// `5=units`).
+pev_verify_layout(lay: PevLayoutAudit) -> int {
+  red_bps = pev_loc_reduction_bps(lay.baseline_compiler_loc, lay.rebound_compiler_loc);
+  dom_sim = loop i {
+    while i < lay.libzed_domain_counts.len;
+    initial .sum = 0;
+    initial .all_pos = true;
+    c = pev_g(lay.libzed_domain_counts, i);
+    sum' = sum + c;
+    all_pos' = all_pos && c > 0;
+  };
+  if red_bps < 4500 { 1 } else if lay.libzed_flat_files != 0 { 2 } else if lay.domain_mask
+    != pev_all_8_domains_mask()
+    || lay.libzed_domain_counts.len != 8
+    || !dom_sim.all_pos
+    || dom_sim.sum != lay.libzed_total_files
+    || lay.libzed_total_files < 46 { 3 } else if lay.compiler_port_caps != 0 { 4 } else if lay.compiler_units
+    < 24
+    || !pev_dig_nonzero(lay.compiler_tree_digest)
+    || !pev_dig_nonzero(lay.libzed_tree_digest) { 5 } else { 0 }
+}
 
 // --- 2. Hermetic Stage-1 -> Stage-2 == Stage-3 Bootstrap Chain ---
 
-// Telemetry and 256-bit cryptographic digests for one hermetic bootstrap stage ELF.
+/// Telemetry and 256-bit cryptographic digests for one hermetic bootstrap stage ELF.
 struct PevStageRecord {
-    stage_id: int,
-    ok: bool,
-    hermetic_path_nonexistent: bool,
-    env_cleared: bool,
-    source_date_epoch: int,
-    elf_bytes: int,
-    compiler_syms: int,
-    host_rpaths: int,
-    debug_bytes: int,
-    path_leaks: int,
-    live_objects: int,
-    elf_digest: PevDigest256,
-    artifact_digest: PevDigest256,
-    parent_digest: PevDigest256,
+  stage_id: int,
+  ok: bool,
+  hermetic_path_nonexistent: bool,
+  env_cleared: bool,
+  source_date_epoch: int,
+  elf_bytes: int,
+  compiler_syms: int,
+  host_rpaths: int,
+  debug_bytes: int,
+  path_leaks: int,
+  live_objects: int,
+  elf_digest: PevDigest256,
+  artifact_digest: PevDigest256,
+  parent_digest: PevDigest256,
 }
 
-// Fail-closed hermetic stage check:
-// 0=OK, 1=stage id or status invalid, 2=non-hermetic execution env,
-// 3=stripped ELF >= 1 MB or symbol/rpath/debug/path/RC leak, 4=parent link or digest invalid.
-pev_verify_stage(st: PevStageRecord, expect_id: int, expect_parent: PevDigest256) -> int =
-    if !st.ok || st.stage_id != expect_id { 1 }
-    else if !st.hermetic_path_nonexistent || !st.env_cleared || st.source_date_epoch != 0 { 2 }
-    else if st.elf_bytes <= 0 || st.elf_bytes >= 1000000
-        || st.compiler_syms != 0 || st.host_rpaths != 0
-        || st.debug_bytes != 0 || st.path_leaks != 0 || st.live_objects != 0 { 3 }
-    else if !pev_dig_nonzero(st.elf_digest)
-        || !pev_dig_nonzero(st.artifact_digest)
-        || !pev_dig_eq(st.parent_digest, expect_parent) { 4 }
-    else { 0 };
+/// Fail-closed hermetic stage check (`0=OK`, `1=id/status`, `2=env`, `3=ELF/leaks`, `4=parent/digest`).
+pev_verify_stage(st: PevStageRecord, expect_id: int, expect_parent: PevDigest256) -> int {
+  if !st.ok || st.stage_id != expect_id { 1 } else if !st.hermetic_path_nonexistent
+    || !st.env_cleared
+    || st.source_date_epoch != 0 { 2 } else if st.elf_bytes <= 0
+    || st.elf_bytes >= 1000000
+    || st.compiler_syms != 0
+    || st.host_rpaths != 0
+    || st.debug_bytes != 0
+    || st.path_leaks != 0
+    || st.live_objects != 0 { 3 } else if !pev_dig_nonzero(st.elf_digest)
+    || !pev_dig_nonzero(st.artifact_digest)
+    || !pev_dig_eq(st.parent_digest, expect_parent) { 4 } else { 0 }
+}
 
 // --- 3. 31/31 Corpus Equivalence & 1c -> 16c Parallel Scaling ---
 
-// Equivalence record comparing host Rust `zedc` (`R8-02`) vs post-extract self-compiled output.
+/// Equivalence record comparing host Rust `zedc` (`R8-02`) vs post-extract self-compiled output.
 struct PevCorpusUnit {
-    corpus_num: int,
-    rust_ok: bool,
-    self_ok: bool,
-    rust_bytes: int,
-    self_bytes: int,
-    rust_decls: int,
-    self_decls: int,
-    rust_digest: PevDigest256,
-    self_digest: PevDigest256,
+  corpus_num: int,
+  rust_ok: bool,
+  self_ok: bool,
+  rust_bytes: int,
+  self_bytes: int,
+  rust_decls: int,
+  self_decls: int,
+  rust_digest: PevDigest256,
+  self_digest: PevDigest256,
 }
 
+/// Returns an invalid sentinel [PevCorpusUnit] for `#outOfBounds` fallbacks.
 local pev_empty_corpus_unit() -> PevCorpusUnit = PevCorpusUnit(
-    corpus_num: -1, rust_ok: false, self_ok: false, rust_bytes: 0, self_bytes: 0,
-    rust_decls: 0, self_decls: 0, rust_digest: pev_zero_digest(), self_digest: pev_zero_digest(),
+  corpus_num: -1,
+  rust_ok: false,
+  self_ok: false,
+  rust_bytes: 0,
+  self_bytes: 0,
+  rust_decls: 0,
+  self_decls: 0,
+  rust_digest: pev_zero_digest(),
+  self_digest: pev_zero_digest(),
 );
 
-// Iterative `O(N)` verifier over a corpus batch: enforces unique `corpus_num > 0`,
-// both compilers succeeded, matching byte lengths, decl counts, and all 256 digest bits.
-// Returns `(ok, error_code, matched_count, aggregate_digest)` (`0=OK`, `1..5`=unit err, `6`=dup, `7`=count).
-pev_verify_corpus_batch(
-    units: [PevCorpusUnit],
-    expect_count: int,
-) -> (bool, int, int, PevDigest256) =
-    if expect_count <= 0 || units.len == 0 {
-        (false, 7, 0, pev_zero_digest())
-    } else {
-        local sim = loop i {
-            while i < units.len;
-            initial seen: int ->? bool = Map();
-            initial matched = 0;
-            initial first_ec = 0;
-            initial a0 = 1779033703;
-            initial a1 = 1013904242;
-            initial a2 = 1359893119;
-            initial a3 = 1541459225;
-            local u = units[i] else #outOfBounds -> pev_empty_corpus_unit();
-            local dup = if u.corpus_num > 0 {
-                match seen.get(u.corpus_num) { #notFound -> false, _ -> true }
-            } else { false };
-            local u_ec = if u.corpus_num <= 0 { 1 }
-                else if !u.rust_ok || !u.self_ok { 2 }
-                else if u.rust_bytes <= 0 || u.rust_bytes != u.self_bytes { 3 }
-                else if u.rust_decls <= 0 || u.rust_decls != u.self_decls { 4 }
-                else if !pev_dig_nonzero(u.rust_digest)
-                    || !pev_dig_eq(u.rust_digest, u.self_digest) { 5 }
-                else if dup { 6 }
-                else { 0 };
-            local salt = u.corpus_num * 37 + u.rust_bytes * 7 + u.rust_decls * 13;
-            seen' = if u.corpus_num > 0 { seen.set(u.corpus_num, true) } else { seen };
-            matched' = matched + (if u_ec == 0 { 1 } else { 0 });
-            first_ec' = if first_ec == 0 && u_ec != 0 { u_ec } else { first_ec };
-            a0' = bitXor(a0, pev_mix31(u.rust_digest.d0, salt + 1));
-            a1' = bitXor(a1, pev_mix31(u.rust_digest.d1, salt + 3));
-            a2' = bitXor(a2, pev_mix31(u.rust_digest.d2, salt + 5));
-            a3' = bitXor(a3, pev_mix31(u.rust_digest.d3, salt + 7));
-        };
-        local ec = if sim.first_ec != 0 { sim.first_ec }
-            else if sim.matched != expect_count || units.len != expect_count { 7 }
-            else { 0 };
-        (ec == 0, ec, sim.matched, PevDigest256(d0: sim.a0, d1: sim.a1, d2: sim.a2, d3: sim.a3))
-    };
-
-// Single core-count measurement for apples-to-apples Rust vs self-hosted parallel scaling.
-struct PevCoreScalePoint {
-    cores: int,
-    rust_us: int,
-    self_us: int,
-    units_compiled: int,
-    rust_digest: PevDigest256,
-    self_digest: PevDigest256,
-}
-
-local pev_empty_scale_pt() -> PevCoreScalePoint = PevCoreScalePoint(
-    cores: 0, rust_us: 0, self_us: 0, units_compiled: 0,
-    rust_digest: pev_zero_digest(), self_digest: pev_zero_digest(),
-);
-
-local pev_expected_core(i: int) -> int = match i {
-    0 -> 1, 1 -> 2, 2 -> 4, 3 -> 8, _ -> 16,
+/// Iterative `O(N)` verifier over [units] checking unique `corpus_num > 0`, sizes, decls, and 256-bit
+/// digests.
+pev_verify_corpus_batch(units: [PevCorpusUnit], expect_count: int) -> (
+  bool,
+  int,
+  int,
+  PevDigest256,
+) = if expect_count <= 0 || units.len == 0 { (false, 7, 0, pev_zero_digest()) } else {
+  sim = loop i {
+    while i < units.len;
+    initial seen: int ->? bool = Map();
+    initial .matched = 0;
+    initial .first_ec = 0;
+    initial .a0 = 1779033703;
+    initial .a1 = 1013904242;
+    initial .a2 = 1359893119;
+    initial .a3 = 1541459225;
+    u = units[i] else #outOfBounds -> pev_empty_corpus_unit();
+    dup = if u.corpus_num > 0 then match seen.get(u.corpus_num) { #notFound -> false, _ -> true } else false;
+    u_ec = if u.corpus_num <= 0 { 1 } else if !u.rust_ok || !u.self_ok { 2 } else if u.rust_bytes <= 0
+      || u.rust_bytes != u.self_bytes { 3 } else if u.rust_decls <= 0 || u.rust_decls != u.self_decls {
+      4
+    } else if !pev_dig_nonzero(u.rust_digest) || !pev_dig_eq(u.rust_digest, u.self_digest) { 5 } else if dup {
+      6
+    } else { 0 };
+    salt = u.corpus_num * 37 + u.rust_bytes * 7 + u.rust_decls * 13;
+    seen' = if u.corpus_num > 0 then seen.set(u.corpus_num, true) else seen;
+    matched' = matched + (if u_ec == 0 then 1 else 0);
+    first_ec' = if first_ec == 0 && u_ec != 0 then u_ec else first_ec;
+    a0' = bitXor(a0, pev_mix31(u.rust_digest.d0, salt + 1));
+    a1' = bitXor(a1, pev_mix31(u.rust_digest.d1, salt + 3));
+    a2' = bitXor(a2, pev_mix31(u.rust_digest.d2, salt + 5));
+    a3' = bitXor(a3, pev_mix31(u.rust_digest.d3, salt + 7));
+  };
+  ec = if sim.first_ec != 0 then sim.first_ec else if sim.matched != expect_count
+    || units.len != expect_count then 7 else 0;
+  (ec == 0, ec, sim.matched, PevDigest256(d0: sim.a0, d1: sim.a1, d2: sim.a2, d3: sim.a3))
 };
 
-// Overflow-safe speedup multiplier in thousandths (`2500` == `2.500x`).
-pev_speedup_x1000(t1: int, tp: int) -> int =
-    if t1 <= 0 || tp <= 0 || t1 > 900000000000000 { -1 } else { (t1 * 1000) div tp };
+/// Single core-count measurement for apples-to-apples Rust vs self-hosted parallel scaling.
+struct PevCoreScalePoint {
+  cores: int,
+  rust_us: int,
+  self_us: int,
+  units_compiled: int,
+  rust_digest: PevDigest256,
+  self_digest: PevDigest256,
+}
 
-// Overflow-safe ratio in basis points (`10000` == `1.0000x`).
-pev_ratio_bps(num: int, den: int) -> int =
-    if num <= 0 || den <= 0 || num > 90000000000000 { -1 } else { (num * 10000) div den };
+/// Returns a zeroed sentinel [PevCoreScalePoint] for `#outOfBounds` fallbacks.
+local pev_empty_scale_pt() -> PevCoreScalePoint = PevCoreScalePoint(
+  cores: 0,
+  rust_us: 0,
+  self_us: 0,
+  units_compiled: 0,
+  rust_digest: pev_zero_digest(),
+  self_digest: pev_zero_digest(),
+);
 
-// Verifies the `[1, 2, 4, 8, 16]` scaling schedule, per-core Rust == self 256-bit digest equality,
-// cross-core digest invariance, and positive parallel speedup at 16 cores.
-// Returns `(ok, error_code, rust_speedup_x1000, self_speedup_x1000, parity_16c_bps)`.
-pev_verify_scale_points(pts: [PevCoreScalePoint]) -> (bool, int, int, int, int) =
-    if pts.len != 5 {
-        (false, 1, -1, -1, -1)
-    } else {
-        local p0 = pts[0] else #outOfBounds -> pev_empty_scale_pt();
-        local p4 = pts[4] else #outOfBounds -> pev_empty_scale_pt();
-        local sim = loop i {
-            while i < 5;
-            initial sched_ok = true;
-            initial vals_ok = true;
-            initial dig_ok = true;
-            local pt = pts[i] else #outOfBounds -> pev_empty_scale_pt();
-            sched_ok' = sched_ok && pt.cores == pev_expected_core(i);
-            vals_ok' = vals_ok && pt.rust_us > 0 && pt.self_us > 0
-                && pt.rust_us <= 200000000000 && pt.self_us <= 200000000000
-                && pt.units_compiled > 0 && pt.units_compiled == p0.units_compiled;
-            dig_ok' = dig_ok && pev_dig_nonzero(pt.rust_digest)
-                && pev_dig_eq(pt.rust_digest, pt.self_digest)
-                && pev_dig_eq(pt.rust_digest, p0.rust_digest);
-        };
-        local r_spd = pev_speedup_x1000(p0.rust_us, p4.rust_us);
-        local s_spd = pev_speedup_x1000(p0.self_us, p4.self_us);
-        local par16 = pev_ratio_bps(p4.self_us, p4.rust_us);
-        local ec = if !sim.sched_ok { 1 }
-            else if !sim.vals_ok { 2 }
-            else if !sim.dig_ok { 3 }
-            else if r_spd <= 1000 || s_spd <= 1000 { 4 }
-            else { 0 };
-        (ec == 0, ec, r_spd, s_spd, par16)
-    };
+/// Maps schedule index [i] (`0..=4`) to the required core count (`[1, 2, 4, 8, 16]`).
+local pev_expected_core(i: int) -> int = if i <= 0 then 1 else if i == 1 then 2 else if i
+  == 2 then 4 else if i == 3 then 8 else 16;
+
+/// Overflow-safe speedup multiplier in thousandths (`2500` == `2.500x`).
+pev_speedup_x1000(t1: int, tp: int) -> int = if t1 <= 0 || tp <= 0 || t1 > 900000000000000 then -1 else t1
+  * 1000
+  div tp;
+
+/// Overflow-safe ratio in basis points (`10000` == `1.0000x`).
+pev_ratio_bps(num: int, den: int) -> int = if num <= 0 || den <= 0 || num > 90000000000000 then -1 else num
+  * 10000
+  div den;
+
+/// Verifies `[1, 2, 4, 8, 16]` schedule [pts], 256-bit cross-core invariance, and positive 16c speedup.
+pev_verify_scale_points(pts: [PevCoreScalePoint]) -> (bool, int, int, int, int) = if pts.len != 5 {
+  (false, 1, -1, -1, -1)
+} else {
+  p0 = pts[0] else #outOfBounds -> pev_empty_scale_pt();
+  p4 = pts[4] else #outOfBounds -> pev_empty_scale_pt();
+  sim = loop i {
+    while i < 5;
+    initial .sched_ok = true;
+    initial .vals_ok = true;
+    initial .dig_ok = true;
+    pt = pts[i] else #outOfBounds -> pev_empty_scale_pt();
+    sched_ok' = sched_ok && pt.cores == pev_expected_core(i);
+    vals_ok' = vals_ok
+      && pt.rust_us > 0
+      && pt.self_us > 0
+      && pt.rust_us <= 200000000000
+      && pt.self_us <= 200000000000
+      && pt.units_compiled > 0
+      && pt.units_compiled == p0.units_compiled;
+    dig_ok' = dig_ok
+      && pev_dig_nonzero(pt.rust_digest)
+      && pev_dig_eq(pt.rust_digest, pt.self_digest)
+      && pev_dig_eq(pt.rust_digest, p0.rust_digest);
+  };
+  r_spd = pev_speedup_x1000(p0.rust_us, p4.rust_us);
+  s_spd = pev_speedup_x1000(p0.self_us, p4.self_us);
+  par16 = pev_ratio_bps(p4.self_us, p4.rust_us);
+  ec = if !sim.sched_ok { 1 } else if !sim.vals_ok { 2 } else if !sim.dig_ok { 3 } else if r_spd <= 1000
+    || s_spd <= 1000 { 4 } else { 0 };
+  (ec == 0, ec, r_spd, s_spd, par16)
+};
 
 // --- 4. Master Post-Extraction Verification Bundle & Report ---
 
+/// Complete post-extraction verification evidence bundle checked by [pev_verify_bundle].
 struct PevBundle {
-    layout: PevLayoutAudit,
-    stage0_digest: PevDigest256,
-    stage1: PevStageRecord,
-    stage2: PevStageRecord,
-    stage3: PevStageRecord,
-    cross_dir_digest: PevDigest256,
-    corpus_passed: int,
-    corpus_r8_digest: PevDigest256,
-    corpus_post_digest: PevDigest256,
-    scale_1c_rust_us: int,
-    scale_16c_rust_us: int,
-    scale_1c_self_us: int,
-    scale_16c_self_us: int,
-    scale_units: int,
-    scale_digest_invariant: bool,
+  layout: PevLayoutAudit,
+  stage0_digest: PevDigest256,
+  stage1: PevStageRecord,
+  stage2: PevStageRecord,
+  stage3: PevStageRecord,
+  cross_dir_digest: PevDigest256,
+  corpus_passed: int,
+  corpus_r8_digest: PevDigest256,
+  corpus_post_digest: PevDigest256,
+  scale_1c_rust_us: int,
+  scale_16c_rust_us: int,
+  scale_1c_self_us: int,
+  scale_16c_self_us: int,
+  scale_units: int,
+  scale_digest_invariant: bool,
 }
 
+/// Consolidated post-extraction verdict returned by [pev_verify_bundle] and rendered by [pev_render_json].
 struct PevReport {
-    ok: bool,
-    error_code: int,
-    loc_reduction_bps: int,
-    flat_libzed_files: int,
-    domain_count: int,
-    fixpoint_equal: bool,
-    cross_dir_equal: bool,
-    corpus_matched: int,
-    rust_speedup_x1000: int,
-    self_speedup_x1000: int,
-    parity_16c_bps: int,
-    stage2_elf_bytes: int,
-    stage2_digest: PevDigest256,
-    corpus_digest: PevDigest256,
+  ok: bool,
+  error_code: int,
+  loc_reduction_bps: int,
+  flat_libzed_files: int,
+  domain_count: int,
+  fixpoint_equal: bool,
+  cross_dir_equal: bool,
+  corpus_matched: int,
+  rust_speedup_x1000: int,
+  self_speedup_x1000: int,
+  parity_16c_bps: int,
+  stage2_elf_bytes: int,
+  stage2_digest: PevDigest256,
+  corpus_digest: PevDigest256,
 }
 
-// Fail-closed end-to-end post-extraction verifier:
-// 0=OK, 1=layout/LOC/capabilities invalid, 2=stage1 invalid, 3=stage2 invalid or == stage1,
-// 4=stage3 invalid, 5=stage2 != stage3 fixpoint broken, 6=cross-dir path invariance failed,
-// 7=31/31 corpus equivalence failed, 8=1c->16c scaling or cross-core invariance failed.
-pev_verify_bundle(b: PevBundle) -> PevReport = {
-    local lay_ec = pev_verify_layout(b.layout);
-    local s1_ec = pev_verify_stage(b.stage1, 1, b.stage0_digest);
-    local s2_ec = pev_verify_stage(b.stage2, 2, b.stage1.elf_digest);
-    local s3_ec = pev_verify_stage(b.stage3, 3, b.stage2.elf_digest);
-    local fp_eq = b.stage2.elf_bytes == b.stage3.elf_bytes
-        && pev_dig_eq(b.stage2.elf_digest, b.stage3.elf_digest)
-        && pev_dig_eq(b.stage2.artifact_digest, b.stage3.artifact_digest);
-    local cd_eq = pev_dig_eq(b.cross_dir_digest, b.stage2.elf_digest);
-    local corp_ok = b.corpus_passed == 31
-        && pev_dig_nonzero(b.corpus_r8_digest)
-        && pev_dig_eq(b.corpus_r8_digest, b.corpus_post_digest);
-    local r_spd = pev_speedup_x1000(b.scale_1c_rust_us, b.scale_16c_rust_us);
-    local s_spd = pev_speedup_x1000(b.scale_1c_self_us, b.scale_16c_self_us);
-    local par16 = pev_ratio_bps(b.scale_16c_self_us, b.scale_16c_rust_us);
-    local sc_ok = b.scale_units > 0 && b.scale_digest_invariant
-        && r_spd > 1000 && s_spd > 1000 && par16 > 0;
-    local ec = if lay_ec != 0 { 1 }
-        else if s1_ec != 0 { 2 }
-        else if s2_ec != 0 || pev_dig_eq(b.stage1.elf_digest, b.stage2.elf_digest) { 3 }
-        else if s3_ec != 0 { 4 }
-        else if !fp_eq { 5 }
-        else if !cd_eq { 6 }
-        else if !corp_ok { 7 }
-        else if !sc_ok { 8 }
-        else { 0 };
-    PevReport(
-        ok: ec == 0, error_code: ec,
-        loc_reduction_bps: pev_loc_reduction_bps(
-            b.layout.baseline_compiler_loc, b.layout.rebound_compiler_loc,
-        ),
-        flat_libzed_files: b.layout.libzed_flat_files,
-        domain_count: b.layout.libzed_domain_counts.len,
-        fixpoint_equal: fp_eq, cross_dir_equal: cd_eq,
-        corpus_matched: b.corpus_passed,
-        rust_speedup_x1000: r_spd, self_speedup_x1000: s_spd,
-        parity_16c_bps: par16, stage2_elf_bytes: b.stage2.elf_bytes,
-        stage2_digest: b.stage2.elf_digest, corpus_digest: b.corpus_post_digest,
-    )
-};
+/// Fail-closed end-to-end post-extraction verifier over [b] (`0=OK`, `1..8`=stage/layout/corpus/scale err).
+pev_verify_bundle(b: PevBundle) -> PevReport {
+  lay_ec = pev_verify_layout(b.layout);
+  s1_ec = pev_verify_stage(b.stage1, 1, b.stage0_digest);
+  s2_ec = pev_verify_stage(b.stage2, 2, b.stage1.elf_digest);
+  s3_ec = pev_verify_stage(b.stage3, 3, b.stage2.elf_digest);
+  fp_eq = b.stage2.elf_bytes == b.stage3.elf_bytes
+    && pev_dig_eq(b.stage2.elf_digest, b.stage3.elf_digest)
+    && pev_dig_eq(b.stage2.artifact_digest, b.stage3.artifact_digest);
+  cd_eq = pev_dig_eq(b.cross_dir_digest, b.stage2.elf_digest);
+  corp_ok = b.corpus_passed == 31
+    && pev_dig_nonzero(b.corpus_r8_digest)
+    && pev_dig_eq(b.corpus_r8_digest, b.corpus_post_digest);
+  r_spd = pev_speedup_x1000(b.scale_1c_rust_us, b.scale_16c_rust_us);
+  s_spd = pev_speedup_x1000(b.scale_1c_self_us, b.scale_16c_self_us);
+  par16 = pev_ratio_bps(b.scale_16c_self_us, b.scale_16c_rust_us);
+  sc_ok = b.scale_units > 0 && b.scale_digest_invariant && r_spd > 1000 && s_spd > 1000 && par16 > 0;
+  ec = if lay_ec != 0 { 1 } else if s1_ec != 0 { 2 } else if s2_ec != 0
+    || pev_dig_eq(b.stage1.elf_digest, b.stage2.elf_digest) { 3 } else if s3_ec != 0 { 4 } else if !fp_eq {
+    5
+  } else if !cd_eq { 6 } else if !corp_ok { 7 } else if !sc_ok { 8 } else { 0 };
+  PevReport(
+    ok: ec == 0,
+    error_code: ec,
+    loc_reduction_bps: pev_loc_reduction_bps(b.layout.baseline_compiler_loc, b.layout.rebound_compiler_loc),
+    flat_libzed_files: b.layout.libzed_flat_files,
+    domain_count: b.layout.libzed_domain_counts.len,
+    fixpoint_equal: fp_eq,
+    cross_dir_equal: cd_eq,
+    corpus_matched: b.corpus_passed,
+    rust_speedup_x1000: r_spd,
+    self_speedup_x1000: s_spd,
+    parity_16c_bps: par16,
+    stage2_elf_bytes: b.stage2.elf_bytes,
+    stage2_digest: b.stage2.elf_digest,
+    corpus_digest: b.corpus_post_digest,
+  )
+}
 
 // --- 5. Pure `O(1)` Zero-Allocation SoA 256-Bit Digest Equivalence Index ---
 
-struct PevDigestIndex {
-    count: int,
-    w0: [int],
-    w1: [int],
-    w2: [int],
-    w3: [int],
-    dom_ids: [int],
+/// Structure-of-Arrays 256-bit digest and domain index supporting `O(1)` zero-allocation probes.
+struct PevDigestIndex { count: int, w0: [int], w1: [int], w2: [int], w3: [int], dom_ids: [int] }
+
+/// Populates an [n]-entry [PevDigestIndex] (`O(N)` setup for `O(1)` zero-allocation probes).
+pev_build_digest_index(n: int) -> PevDigestIndex {
+  sim = loop i {
+    while i < n;
+    initial .a0: [int] = [];
+    initial .a1: [int] = [];
+    initial .a2: [int] = [];
+    initial .a3: [int] = [];
+    initial .dm: [int] = [];
+    a0' = a0.push(pev_mix31(i + 1, 1779033703));
+    a1' = a1.push(pev_mix31(i * 3 + 7, 1013904242));
+    a2' = a2.push(pev_mix31(i * 5 + 11, 1359893119));
+    a3' = a3.push(pev_mix31(i * 7 + 13, 1541459225));
+    dm' = dm.push(i mod 8);
+  };
+  PevDigestIndex(count: n, w0: sim.a0, w1: sim.a1, w2: sim.a2, w3: sim.a3, dom_ids: sim.dm)
 }
 
-// Populates an `n`-entry SoA digest table (`O(N)` setup for `O(1)` zero-allocation probes).
-pev_build_digest_index(n: int) -> PevDigestIndex = {
-    local sim = loop i {
-        while i < n;
-        initial a0: [int] = [];
-        initial a1: [int] = [];
-        initial a2: [int] = [];
-        initial a3: [int] = [];
-        initial dm: [int] = [];
-        a0' = a0.push(pev_mix31(i + 1, 1779033703));
-        a1' = a1.push(pev_mix31(i * 3 + 7, 1013904242));
-        a2' = a2.push(pev_mix31(i * 5 + 11, 1359893119));
-        a3' = a3.push(pev_mix31(i * 7 + 13, 1541459225));
-        dm' = dm.push(i mod 8);
-    };
-    PevDigestIndex(
-        count: n, w0: sim.a0, w1: sim.a1, w2: sim.a2, w3: sim.a3, dom_ids: sim.dm,
-    )
-};
-
-// Strictly `O(1)` zero-allocation 256-bit equivalence & domain probe at `slot`.
-// Returns `0` on exact match, `1` on digest/domain mismatch, `-1` on OOB or malformed table.
-pev_o1_probe_equiv(
-    idx: PevDigestIndex,
-    slot: int,
-    expect: PevDigest256,
-    expect_dom: int,
-) -> int =
-    if idx.count <= 0 || slot < 0 || slot >= idx.count
-        || idx.w0.len != idx.count || idx.w1.len != idx.count
-        || idx.w2.len != idx.count || idx.w3.len != idx.count
-        || idx.dom_ids.len != idx.count {
-        -1
-    } else if pev_g(idx.w0, slot) == expect.d0
-        && pev_g(idx.w1, slot) == expect.d1
-        && pev_g(idx.w2, slot) == expect.d2
-        && pev_g(idx.w3, slot) == expect.d3
-        && pev_g(idx.dom_ids, slot) == expect_dom {
-        0
-    } else {
-        1
-    };
+/// Strictly `O(1)` zero-allocation 256-bit equivalence & domain probe in [idx] at [slot] (`0`/`1`/`-1`).
+pev_o1_probe_equiv(idx: PevDigestIndex, slot: int, expect: PevDigest256, expect_dom: int) -> int {
+  c = idx.count;
+  l1 = c > 0 && idx.w0.len == c && idx.w1.len == c && idx.w2.len == c && idx.w3.len == c;
+  if !l1 || idx.dom_ids.len != c || slot < 0 || slot >= c { -1 } else {
+    h1 = pev_g(idx.w0, slot) == expect.d0 && pev_g(idx.w1, slot) == expect.d1;
+    h2 = pev_g(idx.w2, slot) == expect.d2 && pev_g(idx.w3, slot) == expect.d3;
+    if h1 && h2 && pev_g(idx.dom_ids, slot) == expect_dom then 0 else 1
+  }
+}
 
 // --- 6. Strict RFC-8259 `zed.bootstrap.post_extract.v1` JSON Serializer ---
 
-local pev_hex_nibble(n: int) -> Utf8String = match n {
-    0 -> "0", 1 -> "1", 2 -> "2", 3 -> "3", 4 -> "4", 5 -> "5", 6 -> "6", 7 -> "7",
-    8 -> "8", 9 -> "9", 10 -> "a", 11 -> "b", 12 -> "c", 13 -> "d", 14 -> "e", _ -> "f",
-};
+/// Maps nibble [n] (`0..=15`) to its lowercase hexadecimal digit string.
+local pev_hex_nibble(n: int) -> Utf8String = if n < 8 then if n == 0 then "0" else if n
+  == 1 then "1" else if n == 2 then "2" else if n == 3 then "3" else if n == 4 then "4" else if n
+  == 5 then "5" else if n == 6 then "6" else "7" else if n == 8 then "8" else if n == 9 then "9" else if n
+  == 10 then "a" else if n == 11 then "b" else if n == 12 then "c" else if n == 13 then "d" else if n
+  == 14 then "e" else "f";
 
-pev_int_to_dec(n: int) -> Utf8String =
-    if n == 0 { "0" }
-    else if n == -9223372036854775807 - 1 { "-9223372036854775808" }
-    else if n < 0 { "-" ++ pev_int_to_dec(-n) }
-    else if n < 10 { pev_hex_nibble(n) }
-    else { pev_int_to_dec(n div 10) ++ pev_hex_nibble(n mod 10) };
+/// Formats signed 64-bit integer [n] in decimal, handling `INT64_MIN` safely.
+pev_int_to_dec(n: int) -> Utf8String = if n == 0 then "0" else if n
+  == -9223372036854775807 - 1 then "-9223372036854775808" else if n < 0 then "-"
+  ++ pev_int_to_dec(-n) else if n < 10 then pev_hex_nibble(n) else pev_int_to_dec(n div 10)
+  ++ pev_hex_nibble(n mod 10);
 
-// Encodes one signed 64-bit limb as 16 lowercase little-endian hex characters.
-local pev_limb_to_hex16(v: int) -> Utf8String = {
-    local sim = loop i {
-        while i < 8;
-        initial out = "";
-        local b = bitAnd(shr(v, i * 8), 255);
-        out' = out ++ pev_hex_nibble(bitAnd(shr(b, 4), 15)) ++ pev_hex_nibble(bitAnd(b, 15));
-    };
-    sim.out
-};
+/// Encodes one signed 64-bit limb [v] as 16 lowercase little-endian hex characters.
+local pev_limb_to_hex16(v: int) -> Utf8String = loop i {
+  while i < 8;
+  initial .out = "";
+  b = bitAnd(shr(v, i * 8), 255);
+  out' = out ++ pev_hex_nibble(bitAnd(shr(b, 4), 15)) ++ pev_hex_nibble(bitAnd(b, 15));
+}.out;
 
-// Encodes all 256 bits of `d` into a canonical 64-character lowercase hex string.
-pev_dig_to_hex(d: PevDigest256) -> Utf8String =
-    pev_limb_to_hex16(d.d0) ++ pev_limb_to_hex16(d.d1)
-        ++ pev_limb_to_hex16(d.d2) ++ pev_limb_to_hex16(d.d3);
+/// Encodes all 256 bits of [d] into a canonical 64-character lowercase hex string.
+pev_dig_to_hex(d: PevDigest256) -> Utf8String = pev_limb_to_hex16(d.d0)
+  ++ pev_limb_to_hex16(d.d1)
+  ++ pev_limb_to_hex16(d.d2)
+  ++ pev_limb_to_hex16(d.d3);
 
-// Serializes a `PevReport` into strict RFC-8259 `zed.bootstrap.post_extract.v1` JSON.
-pev_render_json(r: PevReport) -> Utf8String =
-    "{\"schema\":\"zed.bootstrap.post_extract.v1\",\"ok\":"
-        ++ (if r.ok { "true" } else { "false" })
-        ++ ",\"error_code\":" ++ pev_int_to_dec(r.error_code)
-        ++ ",\"loc_reduction_bps\":" ++ pev_int_to_dec(r.loc_reduction_bps)
-        ++ ",\"flat_libzed_files\":" ++ pev_int_to_dec(r.flat_libzed_files)
-        ++ ",\"domain_count\":" ++ pev_int_to_dec(r.domain_count)
-        ++ ",\"fixpoint_equal\":" ++ (if r.fixpoint_equal { "true" } else { "false" })
-        ++ ",\"cross_dir_equal\":" ++ (if r.cross_dir_equal { "true" } else { "false" })
-        ++ ",\"corpus_matched\":" ++ pev_int_to_dec(r.corpus_matched)
-        ++ ",\"rust_speedup_x1000\":" ++ pev_int_to_dec(r.rust_speedup_x1000)
-        ++ ",\"self_speedup_x1000\":" ++ pev_int_to_dec(r.self_speedup_x1000)
-        ++ ",\"parity_16c_bps\":" ++ pev_int_to_dec(r.parity_16c_bps)
-        ++ ",\"stage2_elf_bytes\":" ++ pev_int_to_dec(r.stage2_elf_bytes)
-        ++ ",\"stage2_digest\":\"" ++ pev_dig_to_hex(r.stage2_digest)
-        ++ "\",\"corpus_digest\":\"" ++ pev_dig_to_hex(r.corpus_digest) ++ "\"}";
+/// Serializes [PevReport] [r] into strict RFC-8259 `zed.bootstrap.post_extract.v1` JSON.
+pev_render_json(r: PevReport) -> Utf8String {
+  b = (v: bool) -> if v then "true" else "false";
+  fi = (k: Utf8String, v: int) -> ",\"" ++ k ++ "\":" ++ pev_int_to_dec(v);
+  fb = (k: Utf8String, v: bool) -> ",\"" ++ k ++ "\":" ++ b(v);
+  p1 = "{\"schema\":\"zed.bootstrap.post_extract.v1\",\"ok\":" ++ b(r.ok) ++ fi("error_code", r.error_code);
+  p2 = fi("loc_reduction_bps", r.loc_reduction_bps) ++ fi("flat_libzed_files", r.flat_libzed_files);
+  p3 = fi("domain_count", r.domain_count) ++ fb("fixpoint_equal", r.fixpoint_equal);
+  p4 = fb("cross_dir_equal", r.cross_dir_equal) ++ fi("corpus_matched", r.corpus_matched);
+  p5 = fi("rust_speedup_x1000", r.rust_speedup_x1000) ++ fi("self_speedup_x1000", r.self_speedup_x1000);
+  p6 = fi("parity_16c_bps", r.parity_16c_bps) ++ fi("stage2_elf_bytes", r.stage2_elf_bytes);
+  p7 = ",\"stage2_digest\":\"" ++ pev_dig_to_hex(r.stage2_digest) ++ "\",\"corpus_digest\":\"";
+  p1 ++ p2 ++ p3 ++ p4 ++ p5 ++ p6 ++ p7 ++ pev_dig_to_hex(r.corpus_digest) ++ "\"}"
+}
 
-// Standalone 4-way self-check exercising positive paths and fail-closed tamper rejections.
-pev_self_check() -> (bool, int, int, int, int) = {
-    local d0 = PevDigest256(d0: 11, d1: 22, d2: 33, d3: 44);
-    local d1 = PevDigest256(d0: 101, d1: 202, d2: 303, d3: 404);
-    local d2 = PevDigest256(d0: 505, d1: 606, d2: 707, d3: 808);
-    local da = PevDigest256(d0: 909, d1: 1010, d2: 1111, d3: 1212);
-    local dc = PevDigest256(d0: 1313, d1: 1414, d2: 1515, d3: 1616);
-    local lay = PevLayoutAudit(
-        baseline_compiler_loc: 10301, rebound_compiler_loc: 5081,
-        compiler_units: 24, compiler_port_caps: 0,
-        libzed_flat_files: 0, domain_mask: pev_all_8_domains_mask(),
-        libzed_total_files: 46, libzed_domain_counts: [4, 2, 6, 3, 5, 1, 16, 9],
-        compiler_tree_digest: d0, libzed_tree_digest: d1,
-    );
-    local s1 = PevStageRecord(
-        stage_id: 1, ok: true, hermetic_path_nonexistent: true, env_cleared: true,
-        source_date_epoch: 0, elf_bytes: 720000, compiler_syms: 0, host_rpaths: 0,
-        debug_bytes: 0, path_leaks: 0, live_objects: 0,
-        elf_digest: d1, artifact_digest: da, parent_digest: d0,
-    );
-    local s2 = s1 with { stage_id = 2, elf_bytes = 724000, elf_digest = d2, parent_digest = d1 };
-    local s3 = s2 with { stage_id = 3, parent_digest = d2 };
-    local b = PevBundle(
-        layout: lay, stage0_digest: d0, stage1: s1, stage2: s2, stage3: s3,
-        cross_dir_digest: d2, corpus_passed: 31, corpus_r8_digest: dc, corpus_post_digest: dc,
-        scale_1c_rust_us: 80000, scale_16c_rust_us: 16000,
-        scale_1c_self_us: 64000, scale_16c_self_us: 12800,
-        scale_units: 64, scale_digest_invariant: true,
-    );
-    local r = pev_verify_bundle(b);
-    local bad_flat = pev_verify_bundle(b with { layout = lay with { libzed_flat_files = 1 } });
-    local bad_caps = pev_verify_bundle(b with { layout = lay with { compiler_port_caps = 1 } });
-    local bad_fp = pev_verify_bundle(
-        b with { stage3 = s3 with { elf_digest = d2 with { d3 = bitXor(d2.d3, 1) } } },
-    );
-    local bad_cd = pev_verify_bundle(
-        b with { cross_dir_digest = d2 with { d2 = bitXor(d2.d2, 1) } },
-    );
-    local bad_corp = pev_verify_bundle(b with { corpus_passed = 30 });
-    local tbl = pev_build_digest_index(8);
-    local exp = PevDigest256(
-        d0: pev_g(tbl.w0, 5), d1: pev_g(tbl.w1, 5), d2: pev_g(tbl.w2, 5), d3: pev_g(tbl.w3, 5),
-    );
-    local o1_ok = pev_o1_probe_equiv(tbl, 5, exp, 5) == 0
-        && pev_o1_probe_equiv(tbl, 5, exp with { d3 = bitXor(exp.d3, 1) }, 5) == 1
-        && pev_o1_probe_equiv(tbl, 8, exp, 5) == -1;
-    local js = pev_render_json(r);
-    local ok_all = r.ok && r.error_code == 0 && bad_flat.error_code == 1
-        && bad_caps.error_code == 1 && bad_fp.error_code == 5
-        && bad_cd.error_code == 6 && bad_corp.error_code == 7
-        && o1_ok && js.len > 300;
-    (ok_all, r.loc_reduction_bps, r.domain_count, r.corpus_matched, r.error_code)
-};
+/// Standalone 4-way self-check exercising positive paths and fail-closed tamper rejections.
+pev_self_check() -> (bool, int, int, int, int) {
+  mk = (a: int, b: int, c: int, d: int) -> PevDigest256(d0: a, d1: b, d2: c, d3: d);
+  d0 = mk(11, 22, 33, 44);
+  d1 = mk(101, 202, 303, 404);
+  d2 = mk(505, 606, 707, 808);
+  da = mk(909, 1010, 1111, 1212);
+  dc = mk(1313, 1414, 1515, 1616);
+  lay = PevLayoutAudit(
+    baseline_compiler_loc: 10301,
+    rebound_compiler_loc: 5081,
+    compiler_units: 24,
+    compiler_port_caps: 0,
+    libzed_flat_files: 0,
+    domain_mask: pev_all_8_domains_mask(),
+    libzed_total_files: 46,
+    libzed_domain_counts: [4, 2, 6, 3, 5, 1, 16, 9],
+    compiler_tree_digest: d0,
+    libzed_tree_digest: d1,
+  );
+  s1 = PevStageRecord(
+    stage_id: 1,
+    ok: true,
+    hermetic_path_nonexistent: true,
+    env_cleared: true,
+    source_date_epoch: 0,
+    elf_bytes: 720000,
+    compiler_syms: 0,
+    host_rpaths: 0,
+    debug_bytes: 0,
+    path_leaks: 0,
+    live_objects: 0,
+    elf_digest: d1,
+    artifact_digest: da,
+    parent_digest: d0,
+  );
+  s2 = s1 with { stage_id = 2, elf_bytes = 724000, elf_digest = d2, parent_digest = d1 };
+  s3 = s2 with { stage_id = 3, parent_digest = d2 };
+  b = PevBundle(
+    layout: lay,
+    stage0_digest: d0,
+    stage1: s1,
+    stage2: s2,
+    stage3: s3,
+    cross_dir_digest: d2,
+    corpus_passed: 31,
+    corpus_r8_digest: dc,
+    corpus_post_digest: dc,
+    scale_1c_rust_us: 80000,
+    scale_16c_rust_us: 16000,
+    scale_1c_self_us: 64000,
+    scale_16c_self_us: 12800,
+    scale_units: 64,
+    scale_digest_invariant: true,
+  );
+  r = pev_verify_bundle(b);
+  e_flat = pev_verify_bundle(b with { layout = lay with { libzed_flat_files = 1 } }).error_code;
+  e_caps = pev_verify_bundle(b with { layout = lay with { compiler_port_caps = 1 } }).error_code;
+  e_fp = pev_verify_bundle(
+    b with { stage3 = s3 with { elf_digest = d2 with { d3 = bitXor(d2.d3, 1) } } },
+  ).error_code;
+  e_cd = pev_verify_bundle(b with { cross_dir_digest = d2 with { d2 = bitXor(d2.d2, 1) } }).error_code;
+  e_corp = pev_verify_bundle(b with { corpus_passed = 30 }).error_code;
+  tbl = pev_build_digest_index(8);
+  exp = mk(pev_g(tbl.w0, 5), pev_g(tbl.w1, 5), pev_g(tbl.w2, 5), pev_g(tbl.w3, 5));
+  o1_ok = pev_o1_probe_equiv(tbl, 5, exp, 5) == 0 && pev_o1_probe_equiv(tbl, 8, exp, 5) == -1;
+  o1_neg = pev_o1_probe_equiv(tbl, 5, exp with { d3 = bitXor(exp.d3, 1) }, 5) == 1;
+  ok1 = r.ok && r.error_code == 0 && e_flat == 1 && e_caps == 1 && e_fp == 5 && e_cd == 6;
+  ok_all = ok1 && e_corp == 7 && o1_ok && o1_neg && pev_render_json(r).len > 300;
+  (ok_all, r.loc_reduction_bps, r.domain_count, r.corpus_matched, r.error_code)
+}

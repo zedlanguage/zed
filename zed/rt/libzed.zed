@@ -1,499 +1,495 @@
-// Self-hosted core runtime data and ABI models in pure Zed (`R8-01/zed-rt-port`):
-// 1. 16-byte `Word` tag/payload encoding, `ObjTag` discriminants, and builtin atom IDs
-// 2. Perceus reference-counting, atomic promotion, in-place reuse tokens, and drop-queue drain
-// 3. AVL-balanced UTF-8 rope leaf coalescing, concat height rebalancing, and checked slicing
-// 4. Persistent radix-32 vector indexing and PAM `WB(3, 2)` augmented summary monoid ops
-// 5. DBSP Z-set signed weight delta arithmetic, zero-pruning, bilinear joins, and distinct deltas
-// 6. `CancelGroup` priority/winner/lazy-compaction and heartbeat work-stealing state machine
+//! Self-hosted core runtime data and ABI models (`zed/rt/libzed.zed`, `PortCaps = []`).
+//!
+//! Zero-dependency runtime specification covering 16-byte [RtWord] tag/payload layouts ([obj_layout_bytes]),
+//! Perceus refcounting and in-place reuse tokens ([RcSlot], [ReuseToken], [rc_dec_step]), AVL UTF-8 ropes
+//! ([RopeMeta], [rope_concat], [rope_slice_bytes]), radix-32 vectors and PAM `WB(3, 2)` summaries
+//! ([PamSummary]), DBSP Z-set delta arithmetic ([zset_distinct_delta]), and `CancelGroup` / heartbeat state
+//! ([TaskDescriptor]).
 
 // --- 1. 16-Byte `Word` Tag / Payload Encoding & Object Layouts ---
 
 word_size_bytes() -> int = 16;
+
 rc_header_bytes() -> int = 24;
+
 rope_concat_body_bytes() -> int = 64;
 
 word_tag_unit() -> int = 0;
+
 word_tag_bool() -> int = 1;
+
 word_tag_int() -> int = 2;
+
 word_tag_f64() -> int = 3;
+
 word_tag_heap_ptr() -> int = 4;
+
 word_tag_atom() -> int = 5;
 
 obj_tag_bigint() -> int = 1;
+
 obj_tag_rope_leaf() -> int = 2;
+
 obj_tag_rope_concat() -> int = 3;
+
 obj_tag_tuple() -> int = 4;
+
 obj_tag_array() -> int = 5;
+
 obj_tag_atom_payload() -> int = 6;
+
 obj_tag_closure() -> int = 7;
+
 obj_tag_record() -> int = 8;
+
 obj_tag_pvec_root() -> int = 9;
+
 obj_tag_pvec_node() -> int = 10;
+
 obj_tag_pmap_node() -> int = 11;
+
 obj_tag_pmap() -> int = 12;
+
 obj_tag_pset() -> int = 13;
+
 obj_tag_bytes_buf() -> int = 14;
+
 obj_tag_bytes_slice() -> int = 15;
+
 obj_tag_range() -> int = 16;
+
 obj_tag_pam_seq() -> int = 17;
+
 obj_tag_pam_seq_node() -> int = 18;
 
 atom_div_by_zero() -> int = 1;
+
 atom_int_overflow() -> int = 2;
+
 atom_out_of_bounds() -> int = 3;
+
 atom_not_found() -> int = 4;
+
 atom_stack_overflow() -> int = 5;
+
 atom_type_mismatch() -> int = 6;
+
 atom_alloc_failed() -> int = 7;
+
 atom_invalid_utf8() -> int = 8;
+
 atom_arity_mismatch() -> int = 9;
+
 atom_timeout() -> int = 10;
+
 atom_ok() -> int = 15;
 
-struct RtWord {
-    tag: int = 0,
-    payload: int = 0,
-}
+/// Model of the 16-byte tagged runtime `Word` (`tag` in `0..=5`, 64-bit `payload`).
+struct RtWord { tag: int = 0, payload: int = 0 }
 
 word_unit() -> RtWord = { tag: 0, payload: 0 };
-word_bool(b: bool) -> RtWord = { tag: 1, payload: if b { 1 } else { 0 } };
+
+word_bool(b: bool) -> RtWord = { tag: 1, payload: if b then 1 else 0 };
+
 word_int(v: int) -> RtWord = { tag: 2, payload: v };
+
 word_f64_bits(bits: int) -> RtWord = { tag: 3, payload: bits };
+
 word_heap_ptr(addr: int) -> RtWord = { tag: 4, payload: addr };
+
 word_atom(id: int) -> RtWord = { tag: 5, payload: id };
 
 word_is_valid_tag(tag: int) -> bool = tag >= 0 && tag <= 5;
+
 word_is_inline_scalar(w: RtWord) -> bool = w.tag != 4 && word_is_valid_tag(w.tag);
+
 word_requires_rc(w: RtWord) -> bool = w.tag == 4 && w.payload != 0;
+
 word_eq(a: RtWord, b: RtWord) -> bool = a.tag == b.tag && a.payload == b.payload;
 
-// Packs `(tag, non-negative payload)` into a single transport integer for checksums/codecs.
 word_pack_transport(w: RtWord) -> int = w.payload * 8 + w.tag;
+
 word_unpack_tag(packed: int) -> int = packed mod 8;
+
 word_unpack_payload(packed: int) -> int = packed div 8;
 
-// Exact heap allocation byte size (24-byte `RcHeader` + payload) matching `zed-rt::heap_raw`.
+/// Exact heap allocation byte size (24-byte `RcHeader` + payload) for [obj_tag] and capacity [cap]; returns
+/// [#invalidTag] outside `1..=18`.
 obj_layout_bytes(obj_tag: int, cap: int) -> int | #invalidTag {
-    local c = if cap < 0 { 0 } else { cap };
-    if obj_tag < 1 || obj_tag > 18 {
-        #invalidTag
-    } else if obj_tag == 1 {
-        24 + c * 8
-    } else if obj_tag == 2 || obj_tag == 14 {
-        24 + c
-    } else if obj_tag == 3 {
-        24 + 64
-    } else if obj_tag == 4 || obj_tag == 5 || obj_tag == 10 {
-        24 + c * 16
-    } else if obj_tag == 6 || obj_tag == 12 || obj_tag == 13 || obj_tag == 17 {
-        24 + 16
-    } else if obj_tag == 7 {
-        24 + 8 + c * 16
-    } else if obj_tag == 8 {
-        24 + c * 24
-    } else if obj_tag == 9 {
-        24 + 48
-    } else if obj_tag == 11 {
-        24 + 80
-    } else if obj_tag == 15 || obj_tag == 16 {
-        24 + 32
-    } else {
-        24 + 72
-    }
+  c = if cap < 0 then 0 else cap;
+  match obj_tag {
+    1 -> 24 + c * 8,
+    (2 | 14) -> 24 + c,
+    3 -> 24 + 64,
+    (4 | 5 | 10) -> 24 + c * 16,
+    (6 | 12 | 13 | 17) -> 24 + 16,
+    7 -> 24 + 8 + c * 16,
+    8 -> 24 + c * 24,
+    9 -> 24 + 48,
+    11 -> 24 + 80,
+    (15 | 16) -> 24 + 32,
+    18 -> 24 + 72,
+    _ -> #invalidTag,
+  }
 }
 
 // --- 2. Perceus Refcount / Reuse-Token Simulator ---
 
+/// Sentinel refcount (`-1`) denoting an immortal static heap object.
 rc_immortal() -> int = -1;
 
-struct RcSlot {
-    refcount: int = 1,
-    atomic: bool = false,
-    obj_tag: int = 4,
-    cap: int = 2,
-    alive: bool = true,
-}
+/// Simulated heap slot metadata tracking `refcount`, `atomic` promotion, `obj_tag`, `cap`, and `alive` state.
+struct RcSlot { refcount: int = 1, atomic: bool = false, obj_tag: int = 4, cap: int = 2, alive: bool = true }
 
-struct ReuseToken {
-    valid: bool = false,
-    obj_tag: int = 0,
-    cap: int = 0,
-    addr: int = 0,
-}
+/// Perceus in-place reuse token emitted by [rc_dec_step] when a unique slot (`refcount == 1`) is dropped.
+struct ReuseToken { valid: bool = false, obj_tag: int = 0, cap: int = 0, addr: int = 0 }
 
-rc_alloc(obj_tag: int, cap: int) -> RcSlot = {
-    refcount: 1,
-    atomic: false,
-    obj_tag: obj_tag,
-    cap: cap,
-    alive: true,
+/// Allocates a fresh live unique [RcSlot] with [obj_tag] and capacity [cap].
+rc_alloc(obj_tag: int, cap: int) -> RcSlot = { refcount: 1, atomic: false, obj_tag:, cap:, alive: true };
+
+/// Increments the refcount of [slot] unless dead or immortal ([rc_immortal]).
+rc_inc(slot: RcSlot) -> RcSlot = if !slot.alive || slot.refcount == -1 then slot else slot with {
+  refcount = slot.refcount + 1,
 };
 
-rc_inc(slot: RcSlot) -> RcSlot =
-    if !slot.alive || slot.refcount == -1 {
-        slot
-    } else {
-        slot with { refcount = slot.refcount + 1 }
-    };
+/// Promotes a live [slot] to atomic reference counting for cross-thread sharing.
+rc_promote_atomic(slot: RcSlot) -> RcSlot = if !slot.alive then slot else slot with { atomic = true };
 
-rc_promote_atomic(slot: RcSlot) -> RcSlot =
-    if !slot.alive { slot } else { slot with { atomic = true } };
+/// Returns `true` iff reuse token [tok] is valid and matches [obj_tag] and [cap].
+rc_reuse_matches(tok: ReuseToken, obj_tag: int, cap: int) -> bool = tok.valid
+  && tok.obj_tag == obj_tag
+  && tok.cap == cap;
 
-rc_reuse_matches(tok: ReuseToken, obj_tag: int, cap: int) -> bool =
-    tok.valid && tok.obj_tag == obj_tag && tok.cap == cap;
-
-// Perceus decrement step: unique (`refcount == 1`) yields a reusable slot token in-place.
+/// Perceus decrement step on [slot] at [addr]: unique (`refcount == 1`) yields a reusable [ReuseToken].
 rc_dec_step(slot: RcSlot, addr: int) {
-    if !slot.alive || slot.refcount == -1 {
-        next_slot = slot;
-        token = { valid: false, obj_tag: 0, cap: 0, addr: 0 };
-        freed = false;
-        drop_children = false;
-    } else if slot.refcount == 1 {
-        next_slot = slot with { refcount = 0, alive = false };
-        token = { valid: true, obj_tag: slot.obj_tag, cap: slot.cap, addr: addr };
-        freed = true;
-        drop_children = true;
-    } else {
-        next_slot = slot with { refcount = slot.refcount - 1 };
-        token = { valid: false, obj_tag: 0, cap: 0, addr: 0 };
-        freed = false;
-        drop_children = false;
-    }
+  no_tok: ReuseToken = { valid: false, obj_tag: 0, cap: 0, addr: 0 };
+  if !slot.alive || slot.refcount == -1 {
+    .next_slot = slot;
+    .token = no_tok;
+    .freed = false;
+    .drop_children = false;
+  } else if slot.refcount == 1 {
+    .next_slot = slot with { refcount = 0, alive = false };
+    .token = { valid: true, obj_tag: slot.obj_tag, cap: slot.cap, addr: };
+    .freed = true;
+    .drop_children = true;
+  } else {
+    .next_slot = slot with { refcount = slot.refcount - 1 };
+    .token = no_tok;
+    .freed = false;
+    .drop_children = false;
+  }
 }
 
-// Iterative O(depth) drop-queue drain model (`IntrusiveDropQueue`, zero recursion).
+/// Iterative `O(depth)` drop-queue drain model (`IntrusiveDropQueue`) over [depth] nodes.
 rc_drop_queue_drain(depth: int) -> int {
-    local d = if depth < 0 { 0 } else { depth };
-    local lp = loop i {
-        while i < d;
-        initial drained = 0;
-        drained' = drained + 1;
-    };
-    lp.drained
+  d = if depth < 0 then 0 else depth;
+  loop i {
+    initial .drained = 0;
+    while i < d;
+    drained' = drained + 1;
+  }.drained
 }
 
 // --- 3. AVL UTF-8 Rope Concat / Slice ---
 
 rope_leaf_coalesce_bytes() -> int = 512;
+
 rope_max_leaf_bytes() -> int = 1024;
+
 rope_max_depth() -> int = 128;
 
-// UTF-8 sequence width (1..4) from lead byte, or 0 for continuation (`10xxxxxx`) / invalid bytes.
-utf8_char_width(lead_byte: int) -> int =
-    if lead_byte < 0 || lead_byte > 255 {
-        0
-    } else if lead_byte < 128 {
-        1
-    } else if lead_byte < 194 {
-        0
-    } else if lead_byte < 224 {
-        2
-    } else if lead_byte < 240 {
-        3
-    } else if lead_byte < 245 {
-        4
-    } else {
-        0
-    };
+/// RFC-3629 UTF-8 sequence width (`1..=4`) from [lead_byte], or `0` for continuation/overlong/invalid bytes.
+utf8_char_width(lead_byte: int) -> int = if lead_byte < 0 || lead_byte > 255 then 0 else if lead_byte
+  < 128 then 1 else if lead_byte < 194 then 0 else if lead_byte < 224 then 2 else if lead_byte
+  < 240 then 3 else if lead_byte < 245 then 4 else 0;
 
-// True on UTF-8 char boundaries (excludes `10xxxxxx` continuation bytes where `byte div 64 == 2`).
-utf8_is_boundary(byte: int) -> bool =
-    byte >= 0 && byte <= 255 && (byte div 64) != 2;
+/// Returns `true` iff [byte] is a UTF-8 character boundary (not a `10xxxxxx` continuation byte).
+utf8_is_boundary(byte: int) -> bool = byte >= 0 && byte <= 255 && byte div 64 != 2;
 
-struct RopeMeta {
-    height: int = 0,
-    bytes: int = 0,
-    chars: int = 0,
-    leaves: int = 1,
-}
+/// AVL rope node metadata tracking `height`, byte length, scalar count, and leaf count.
+struct RopeMeta { height: int = 0, bytes: int = 0, chars: int = 0, leaves: int = 1 }
 
+/// Constructs a height-0 leaf [RopeMeta] from clamped [bytes] and [chars].
 rope_leaf(bytes: int, chars: int) -> RopeMeta = {
-    height: 0,
-    bytes: if bytes < 0 { 0 } else { bytes },
-    chars: if chars < 0 { 0 } else { chars },
-    leaves: 1,
+  height: 0,
+  bytes: if bytes < 0 then 0 else bytes,
+  chars: if chars < 0 then 0 else chars,
+  leaves: 1,
 };
 
 rope_balance_factor(left: RopeMeta, right: RopeMeta) -> int = left.height - right.height;
 
+/// Returns `true` iff [left] and [right] satisfy the AVL height invariant (`|bf| <= 1`).
 rope_is_balanced(left: RopeMeta, right: RopeMeta) -> bool {
-    local bf = left.height - right.height;
-    bf >= -1 && bf <= 1
+  bf = left.height - right.height;
+  bf >= -1 && bf <= 1
 }
 
-// Coalesces small adjacent leaves (`<= 512 B`); otherwise computes AVL-rebalanced concat height.
+/// Concatenates [left] and [right], coalescing adjacent leaves `<= 512 B` and updating AVL height.
 rope_concat(left: RopeMeta, right: RopeMeta) -> RopeMeta {
-    local sum_b = left.bytes + right.bytes;
-    local sum_c = left.chars + right.chars;
-    if left.bytes == 0 {
-        right
-    } else if right.bytes == 0 {
-        left
-    } else if left.height == 0 && right.height == 0 && sum_b <= 512 {
-        { height: 0, bytes: sum_b, chars: sum_c, leaves: 1 }
-    } else {
-        local hi = if left.height >= right.height { left.height } else { right.height };
-        local lo = if left.height <= right.height { left.height } else { right.height };
-        local new_h = if hi - lo <= 1 { hi + 1 } else { hi };
-        { height: new_h, bytes: sum_b, chars: sum_c, leaves: left.leaves + right.leaves }
-    }
+  sum_b = left.bytes + right.bytes;
+  sum_c = left.chars + right.chars;
+  if left.bytes == 0 { right } else if right.bytes == 0 { left } else if left.height == 0
+    && right.height == 0
+    && sum_b <= 512 { { height: 0, bytes: sum_b, chars: sum_c, leaves: 1 } } else {
+    hi = if left.height >= right.height then left.height else right.height;
+    lo = if left.height <= right.height then left.height else right.height;
+    new_h = if hi - lo <= 1 then hi + 1 else hi;
+    { height: new_h, bytes: sum_b, chars: sum_c, leaves: left.leaves + right.leaves }
+  }
 }
 
-// Checked byte-range slice preserving AVL height upper bound (`#outOfBounds` on bad range).
+/// Checked byte-range slice `[start_byte..<end_byte]` on [node]; fails closed with [#outOfBounds].
 rope_slice_bytes(node: RopeMeta, start_byte: int, end_byte: int) -> RopeMeta | #outOfBounds {
-    if start_byte < 0 || end_byte < start_byte || end_byte > node.bytes {
-        #outOfBounds
-    } else {
-        local span = end_byte - start_byte;
-        local chars_est = if node.bytes == 0 {
-            0
-        } else {
-            local scaled = (node.chars * span) div node.bytes else #divByZero -> 0;
-            if scaled > span { span } else { scaled }
-        };
-        local h = if span <= 512 { 0 } else { node.height };
-        { height: h, bytes: span, chars: chars_est, leaves: if span <= 512 { 1 } else { node.leaves } }
+  if start_byte < 0 || end_byte < start_byte || end_byte > node.bytes { #outOfBounds } else {
+    span = end_byte - start_byte;
+    chars_est = if node.bytes == 0 { 0 } else {
+      scaled = node.chars * span div node.bytes else #divByZero -> 0;
+      if scaled > span then span else scaled
+    };
+    {
+      height: if span <= 512 then 0 else node.height,
+      bytes: span,
+      chars: chars_est,
+      leaves: if span <= 512 then 1 else node.leaves,
     }
+  }
 }
 
 // --- 4. Persistent Radix-32 Vector & PAM `WB(3, 2)` Summary Ops ---
 
 pvec_bits() -> int = 5;
+
 pvec_branch() -> int = 32;
+
 pvec_mask() -> int = 31;
+
 pvec_max_depth() -> int = 8;
 
-// Exact match to `zed-rt::pvec::pvec_tail_offset`.
-pvec_tail_offset(len: int) -> int =
-    if len < 32 { 0 } else { ((len - 1) div 32) * 32 };
+/// Exact radix-32 persistent vector tail offset for length [len] (matches `zed-rt::pvec::pvec_tail_offset`).
+pvec_tail_offset(len: int) -> int = if len < 32 then 0 else (len - 1) div 32 * 32;
 
-pvec_is_in_tail(idx: int, len: int) -> bool =
-    idx >= 0 && idx < len && idx >= pvec_tail_offset(len);
+/// Returns `true` iff [idx] falls inside the inline tail buffer of a length-[len] radix-32 vector.
+pvec_is_in_tail(idx: int, len: int) -> bool = idx >= 0 && idx < len && idx >= pvec_tail_offset(len);
 
+/// Computes the radix-32 trie depth required for a persistent vector of length [len].
 pvec_tree_depth(len: int) -> int {
-    local tail_off = pvec_tail_offset(len);
-    if tail_off <= 0 {
-        0
-    } else {
-        local lp = loop step {
-            while step < 8;
-            initial cap = 32;
-            initial depth = 1;
-            local done = cap >= tail_off;
-            cap' = if done { cap } else { cap * 32 };
-            depth' = if done { depth } else { depth + 1 };
-        };
-        lp.depth
-    }
+  tail_off = pvec_tail_offset(len);
+  if tail_off <= 0 { 0 } else {
+    loop step {
+      initial cap = 32;
+      initial .depth = 1;
+      while step < 8;
+      if cap < tail_off {
+        cap' = cap * 32;
+        depth' = depth + 1;
+      };
+    }.depth
+  }
 }
 
-// Extracts the 5-bit radix-32 branch slot for `idx` at tree `level` (`(idx >> 5*level) & 31`).
-pvec_radix_slot(idx: int, level: int) -> int {
-    local lp = loop i {
-        while i < level;
-        initial cur = if idx < 0 { 0 } else { idx };
-        cur' = cur div 32;
-    };
-    lp.cur mod 32
-}
+/// Extracts the 5-bit radix-32 branch slot for [idx] at trie [level].
+pvec_radix_slot(idx: int, level: int) -> int = loop i {
+  initial .cur = if idx < 0 then 0 else idx;
+  while i < level;
+  cur' = cur div 32;
+}.cur
+  mod 32;
 
 pam_weight_alpha() -> int = 3;
+
 pam_weight_beta() -> int = 2;
 
-// PAM `WB(3, 2)` balance predicate: neither subtree exceeds 3x the sibling weight (+1).
-pam_is_weight_balanced(left_sz: int, right_sz: int) -> bool =
-    (left_sz + 1) <= 3 * (right_sz + 1) && (right_sz + 1) <= 3 * (left_sz + 1);
+/// PAM `WB(3, 2)` balance predicate over sibling subtree weights [left_sz] and [right_sz].
+pam_is_weight_balanced(left_sz: int, right_sz: int) -> bool = left_sz + 1 <= 3 * (right_sz + 1)
+  && right_sz + 1 <= 3 * (left_sz + 1);
 
-pam_needs_double_rotation(inner_sz: int, outer_sz: int) -> bool =
-    (inner_sz + 1) >= 2 * (outer_sz + 1);
+/// Returns `true` iff a PAM rebalance requires a double rotation given [inner_sz] and [outer_sz].
+pam_needs_double_rotation(inner_sz: int, outer_sz: int) -> bool = inner_sz + 1 >= 2 * (outer_sz + 1);
 
-struct PamSummary {
-    count: int = 0,
-    sum: int = 0,
-    min_val: int = 0,
-    max_val: int = 0,
-}
+/// Augmented monoid summary stored on PAM sequence tree nodes.
+struct PamSummary { count: int = 0, sum: int = 0, min_val: int = 0, max_val: int = 0 }
 
-pam_summary_single(v: int) -> PamSummary = {
-    count: 1,
-    sum: v,
-    min_val: v,
-    max_val: v,
+/// Constructs a singleton [PamSummary] for value [v].
+pam_summary_single(v: int) -> PamSummary = { count: 1, sum: v, min_val: v, max_val: v };
+
+/// Associatively combines [PamSummary] values [a] and [b].
+pam_summary_combine(a: PamSummary, b: PamSummary) -> PamSummary = if a.count == 0 { b } else if b.count == 0 {
+  a
+} else {
+  {
+    count: a.count + b.count,
+    sum: a.sum + b.sum,
+    min_val: if a.min_val <= b.min_val then a.min_val else b.min_val,
+    max_val: if a.max_val >= b.max_val then a.max_val else b.max_val,
+  }
 };
-
-pam_summary_combine(a: PamSummary, b: PamSummary) -> PamSummary =
-    if a.count == 0 {
-        b
-    } else if b.count == 0 {
-        a
-    } else {
-        {
-            count: a.count + b.count,
-            sum: a.sum + b.sum,
-            min_val: if a.min_val <= b.min_val { a.min_val } else { b.min_val },
-            max_val: if a.max_val >= b.max_val { a.max_val } else { b.max_val },
-        }
-    };
 
 // --- 5. DBSP Z-Set Delta Arithmetic ---
 
 zset_add_weight(w1: int, w2: int) -> int = w1 + w2;
+
 zset_neg_weight(w: int) -> int = -w;
+
 zset_is_zero_pruned(w: int) -> bool = w == 0;
+
 zset_join_weight(w1: int, w2: int) -> int = w1 * w2;
 
-// Incremental DBSP `distinct` delta: `indicator(before + delta) - indicator(before)`.
+/// Incremental DBSP `distinct` delta `indicator(before + delta) - indicator(before)`.
 zset_distinct_delta(before: int, delta: int) -> int {
-    local was_pos = if before > 0 { 1 } else { 0 };
-    local now_pos = if before + delta > 0 { 1 } else { 0 };
-    now_pos - was_pos
+  was_pos = if before > 0 then 1 else 0;
+  now_pos = if before + delta > 0 then 1 else 0;
+  now_pos - was_pos
 }
 
 // --- 6. `CancelGroup` / Heartbeat Task Descriptor State Machine ---
 
 prio_mandatory() -> int = 0;
+
 prio_speculative() -> int = 1;
+
 winner_pending() -> int = -1;
+
 compact_threshold_init() -> int = 64;
 
 par_op_and() -> int = 0;
+
 par_op_or() -> int = 1;
+
 par_op_absorbing(op: int) -> bool = op == 1;
+
 par_op_identity(op: int) -> bool = op == 0;
 
+/// Task descriptor state for `CancelGroup` winner election and heartbeat work-stealing.
 struct TaskDescriptor {
-    lane_id: int = 0,
-    priority: int = 1,
-    cancelled: bool = false,
-    winner: int = -1,
-    active_children: int = 0,
-    compact_threshold: int = 64,
+  lane_id: int = 0,
+  priority: int = 1,
+  cancelled: bool = false,
+  winner: int = -1,
+  active_children: int = 0,
+  compact_threshold: int = 64,
 }
 
+/// Creates an uncancelled pending [TaskDescriptor] for [lane_id] at [priority].
 task_new(lane_id: int, priority: int) -> TaskDescriptor = {
-    lane_id: lane_id,
-    priority: priority,
-    cancelled: false,
-    winner: -1,
-    active_children: 0,
-    compact_threshold: 64,
+  lane_id:,
+  priority:,
+  cancelled: false,
+  winner: -1,
+  active_children: 0,
+  compact_threshold: 64,
 };
 
-task_promote_to_mandatory(t: TaskDescriptor) -> TaskDescriptor =
-    t with { priority = 0 };
+task_promote_to_mandatory(t: TaskDescriptor) -> TaskDescriptor = t with { priority = 0 };
 
-task_cancel(t: TaskDescriptor) -> TaskDescriptor =
-    t with { cancelled = true };
+task_cancel(t: TaskDescriptor) -> TaskDescriptor = t with { cancelled = true };
 
-// Linearizable first-winner claim: only the first winner transitions from `WINNER_PENDING (-1)`.
-task_claim_winner(t: TaskDescriptor, lane: int) -> TaskDescriptor =
-    if t.winner != -1 || lane < 0 {
-        t
-    } else {
-        t with { winner = lane, priority = 0 }
-    };
+/// Linearizable first-winner claim on [t] for [lane]; ignores negative lanes or already-claimed tasks.
+task_claim_winner(t: TaskDescriptor, lane: int) -> TaskDescriptor = if t.winner != -1
+  || lane < 0 then t else t with { winner = lane, priority = 0 };
 
-// Lazy power-of-two child compaction threshold matching `zed-rt::cancel_group::ChildrenList`.
+/// Lazy power-of-two child compaction decision for [live] children, [tracked] slots, and [threshold].
 task_compact_children(live: int, tracked: int, threshold: int) {
-    if tracked >= threshold {
-        local doubled = live * 2;
-        next_tracked = live;
-        next_threshold = if doubled > 64 { doubled } else { 64 };
-        compacted = true;
-    } else {
-        next_tracked = tracked;
-        next_threshold = threshold;
-        compacted = false;
-    }
+  if tracked >= threshold {
+    doubled = live * 2;
+    .next_tracked = live;
+    .next_threshold = if doubled > 64 then doubled else 64;
+    .compacted = true;
+  } else {
+    .next_tracked = tracked;
+    .next_threshold = threshold;
+    .compacted = false;
+  }
 }
 
-heartbeat_should_split(local_depth: int, idle_workers: int, ticks_since_split: int) -> bool =
-    idle_workers > 0 && local_depth >= 2 && ticks_since_split >= 1;
+/// Returns `true` iff a worker should split given [local_depth], [idle_workers], and [ticks_since_split].
+heartbeat_should_split(local_depth: int, idle_workers: int, ticks_since_split: int) -> bool = idle_workers > 0
+  && local_depth >= 2
+  && ticks_since_split >= 1;
 
 // --- 7. Benchmark Entrypoints & End-to-End Self-Check ---
 
-// Strictly O(N) unboxed kernel simulating all 6 runtime subsystems across `n` steps.
+/// Strictly `O(N)` unboxed kernel simulating all 6 runtime subsystems across [n] steps.
 libzed_bench_sim_linear(n: int) -> int {
-    local count = if n < 0 { 0 } else { n };
-    local lp = loop i {
-        while i < count;
-        initial acc = 0;
-        initial rope_b = 0;
-        initial z_w = 0;
-        initial thresh = 64;
-        local w_packed = (i + 1) * 8 + (i mod 6);
-        local rc_reuse = if (i mod 3) == 0 { 1 } else { 0 };
-        local next_b = rope_b + 128;
-        local tail_off = pvec_tail_offset(i + 1);
-        local d_dist = zset_distinct_delta(z_w, if (i mod 5) == 0 { -1 } else { 1 });
-        local next_w = z_w + (if (i mod 5) == 0 { -1 } else { 1 });
-        local tracked = i mod 80;
-        local next_thresh = if tracked >= thresh { 64 } else { thresh };
-        local step_val = (w_packed + rc_reuse + tail_off + next_thresh + d_dist + 7) mod 1000000007;
-        acc' = (acc + step_val) mod 1000000007;
-        rope_b' = next_b;
-        z_w' = next_w;
-        thresh' = next_thresh;
-    };
-    lp.acc
+  count = if n < 0 then 0 else n;
+  loop i {
+    initial .acc = 0;
+    initial z_w = 0;
+    initial thresh = 64;
+    while i < count;
+    w_packed = (i + 1) * 8 + i mod 6;
+    rc_reuse = if i mod 3 == 0 then 1 else 0;
+    tail_off = pvec_tail_offset(i + 1);
+    d_dist = zset_distinct_delta(z_w, if i mod 5 == 0 then -1 else 1);
+    next_w = z_w + (if i mod 5 == 0 then -1 else 1);
+    tracked = i mod 80;
+    next_thresh = if tracked >= thresh then 64 else thresh;
+    step_val = (w_packed + rc_reuse + tail_off + next_thresh + d_dist + 7) mod 1000000007;
+    acc' = (acc + step_val) mod 1000000007;
+    z_w' = next_w;
+    thresh' = next_thresh;
+  }.acc
 }
 
-// Strictly O(N) allocating batch builder producing `n` encoded `RtWord` records.
+/// Strictly `O(N)` allocating batch builder producing [n] encoded [RtWord] records.
 libzed_bench_word_batch(n: int) -> [RtWord] {
-    local count = if n < 0 { 0 } else { n };
-    for i in 0..<count {
-        word_int(i * 3 + 1)
-    }
+  count = if n < 0 then 0 else n;
+  for i in 0..<count { word_int(i * 3 + 1) }
 }
 
-// Strictly O(1) zero-allocation runtime tag/tail/PAM check independent of `n`.
+/// Strictly `O(1)` zero-allocation runtime tag/tail/PAM check independent of [n].
 libzed_bench_o1_check(n: int) -> int {
-    local t_off = pvec_tail_offset(n);
-    local bal = if pam_is_weight_balanced(12, 5) { 1 } else { 0 };
-    local w = utf8_char_width(240);
-    (t_off mod 32) + bal + w + word_size_bytes()
+  t_off = pvec_tail_offset(n);
+  bal = if pam_is_weight_balanced(12, 5) then 1 else 0;
+  w = utf8_char_width(240);
+  t_off mod 32 + bal + w + word_size_bytes()
 }
 
+/// Returns `1` iff [b] is `true`, else `0`.
+local rt_b(b: bool) -> int = if b then 1 else 0;
+
+/// Executes end-to-end checks across all 6 runtime subsystems; returns `8078` on pass.
 libzed_self_check() -> int {
-    local wi = word_int(42);
-    local wh = word_heap_ptr(4096);
-    local pack_ok = if word_unpack_tag(word_pack_transport(wi)) == 2 && word_unpack_payload(word_pack_transport(wi)) == 42 { 1 } else { 0 };
-    local rc_req = if word_requires_rc(wh) && word_is_inline_scalar(wi) { 1 } else { 0 };
-    local lay_tuple = obj_layout_bytes(obj_tag_tuple(), 3) else #invalidTag -> -1;
-    local lay_bad = obj_layout_bytes(99, 1) else #invalidTag -> -1;
-
-    local s0 = rc_alloc(obj_tag_array(), 4);
-    local s1 = rc_inc(rc_promote_atomic(s0));
-    local d1 = rc_dec_step(s1, 8192);
-    local d2 = rc_dec_step(d1.next_slot, 8192);
-    local reuse_ok = if !d1.freed && d2.freed && rc_reuse_matches(d2.token, obj_tag_array(), 4) { 1 } else { 0 };
-    local drained = rc_drop_queue_drain(5);
-
-    local r1 = rope_leaf(200, 180);
-    local r2 = rope_leaf(250, 220);
-    local r12 = rope_concat(r1, r2);
-    local r3 = rope_leaf(400, 400);
-    local r123 = rope_concat(r12, r3);
-    local r_sl = rope_slice_bytes(r123, 50, 350) else #outOfBounds -> rope_leaf(0, 0);
-    local r_oob = rope_slice_bytes(r123, 500, 999) else #outOfBounds -> rope_leaf(0, 0);
-    local rope_ok = if r12.height == 0 && r123.height == 1 && r_sl.bytes == 300 && r_oob.bytes == 0 && utf8_char_width(226) == 3 && !utf8_is_boundary(128) { 1 } else { 0 };
-
-    local pv_ok = if pvec_tail_offset(65) == 64 && pvec_is_in_tail(64, 65) && pvec_tree_depth(1056) == 2 && pvec_radix_slot(67, 1) == 2 { 1 } else { 0 };
-    local psum = pam_summary_combine(pam_summary_single(10), pam_summary_single(25));
-    local pam_ok = if pam_is_weight_balanced(9, 3) && !pam_is_weight_balanced(20, 3) && pam_needs_double_rotation(7, 3) && psum.count == 2 && psum.sum == 35 && psum.min_val == 10 && psum.max_val == 25 { 1 } else { 0 };
-
-    local z_ok = if zset_is_zero_pruned(zset_add_weight(4, zset_neg_weight(4))) && zset_join_weight(3, -2) == -6 && zset_distinct_delta(0, 2) == 1 && zset_distinct_delta(2, -2) == -1 { 1 } else { 0 };
-
-    local t0 = task_new(1, prio_speculative());
-    local t1 = task_claim_winner(t0, 1);
-    local t2 = task_claim_winner(t1, 2);
-    local t3 = task_cancel(t2);
-    local comp = task_compact_children(10, 64, 64);
-    local cg_ok = if t1.winner == 1 && t2.winner == 1 && t2.priority == 0 && t3.cancelled && comp.compacted && comp.next_threshold == 64 && par_op_absorbing(par_op_or()) && par_op_identity(par_op_and()) && heartbeat_should_split(3, 2, 1) { 1 } else { 0 };
-
-    local flags = pack_ok + rc_req + reuse_ok + rope_ok + pv_ok + pam_ok + z_ok + cg_ok;
-    flags * 1000 + lay_tuple + (if lay_bad == -1 { 1 } else { 0 }) + drained
+  wi = word_int(42);
+  wh = word_heap_ptr(4096);
+  p = word_pack_transport(wi);
+  ok0 = rt_b(word_unpack_tag(p) == 2 && word_unpack_payload(p) == 42);
+  ok1 = rt_b(word_requires_rc(wh) && word_is_inline_scalar(wi));
+  lay_tuple = obj_layout_bytes(obj_tag_tuple(), 3) else #invalidTag -> -1;
+  lay_bad = obj_layout_bytes(99, 1) else #invalidTag -> -1;
+  d1 = rc_dec_step(rc_inc(rc_promote_atomic(rc_alloc(obj_tag_array(), 4))), 8192);
+  d2 = rc_dec_step(d1.next_slot, 8192);
+  ok2 = rt_b(!d1.freed && d2.freed && rc_reuse_matches(d2.token, obj_tag_array(), 4));
+  r12 = rope_concat(rope_leaf(200, 180), rope_leaf(250, 220));
+  r123 = rope_concat(r12, rope_leaf(400, 400));
+  r_sl = rope_slice_bytes(r123, 50, 350) else #outOfBounds -> rope_leaf(0, 0);
+  r_oob = rope_slice_bytes(r123, 500, 999) else #outOfBounds -> rope_leaf(0, 0);
+  r_ok = r12.height == 0 && r123.height == 1 && r_sl.bytes == 300 && r_oob.bytes == 0;
+  ok3 = rt_b(r_ok && utf8_char_width(226) == 3 && !utf8_is_boundary(128));
+  p_ok = pvec_tail_offset(65) == 64 && pvec_is_in_tail(64, 65) && pvec_tree_depth(1056) == 2;
+  ok4 = rt_b(p_ok && pvec_radix_slot(67, 1) == 2);
+  ps = pam_summary_combine(pam_summary_single(10), pam_summary_single(25));
+  wb_ok = pam_is_weight_balanced(9, 3) && !pam_is_weight_balanced(20, 3) && pam_needs_double_rotation(7, 3);
+  ok5 = rt_b(wb_ok && ps.count == 2 && ps.sum == 35 && ps.min_val == 10 && ps.max_val == 25);
+  z_a = zset_is_zero_pruned(zset_add_weight(4, zset_neg_weight(4))) && zset_join_weight(3, -2) == -6;
+  ok6 = rt_b(z_a && zset_distinct_delta(0, 2) == 1 && zset_distinct_delta(2, -2) == -1);
+  t1 = task_claim_winner(task_new(1, prio_speculative()), 1);
+  t2 = task_claim_winner(t1, 2);
+  cp = task_compact_children(10, 64, 64);
+  t_ok = t1.winner == 1 && t2.winner == 1 && t2.priority == 0 && task_cancel(t2).cancelled && cp.compacted;
+  ok7 = rt_b(
+    t_ok
+      && cp.next_threshold == 64
+      && par_op_absorbing(par_op_or())
+      && par_op_identity(par_op_and())
+      && heartbeat_should_split(3, 2, 1),
+  );
+  (ok0 + ok1 + ok2 + ok3 + ok4 + ok5 + ok6 + ok7) * 1000
+    + lay_tuple
+    + rt_b(lay_bad == -1)
+    + rc_drop_queue_drain(5)
 }
 
+/// Entry point invoking [libzed_self_check].
 main() -> int = libzed_self_check();

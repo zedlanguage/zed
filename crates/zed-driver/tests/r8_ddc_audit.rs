@@ -20,13 +20,13 @@ use zed_codegen::ffi_call::{extract_elf_dt_needed, extract_elf_rpaths};
 use zed_codegen::{
     AtomTable, COMPILER_SYMBOL_DENYLIST, JitConfig, JitModule, OptLevel, check_standalone_elf,
 };
-use zed_driver::oracle::{MAX_STANDALONE_AOT_BYTES, OracleConfig, verify_differential};
+use zed_driver::oracle::{MAX_STANDALONE_AOT_BYTES, OracleConfig};
 use zed_driver::value_codec::{format_word_canonical, kernel_to_word};
 use zed_driver::{
     BuildConfig, CompileConfig, CompiledUnit, PackageConfig, RunConfig, SyntaxMode, build_aot,
-    build_workspace_aot, compile_source, compile_workspace_file, emit_aot_object, format_source,
+    build_workspace_aot, compile_source_with_mode, compile_workspace_file, emit_aot_object,
     format_source_with_mode, inspect_elf64, link_aot_object, load_workspace_from_file,
-    run_workspace_jit, run_zir_jit, verify_compiled_trace_order,
+    run_workspace_jit, run_zir_jit, verify_compiled_trace_order, verify_differential_with_mode,
 };
 use zed_hash::{Digest, Domain, FastHashSet, Hasher};
 use zed_intern::Interner;
@@ -34,7 +34,7 @@ use zed_resolve::resolve_unit;
 use zed_rt::{OwnedWord, RtContext};
 use zed_span::FileId;
 use zed_syntax::corpus::{EXPECTED_CORPUS_COUNT, ProgramLayout, load_corpus};
-use zed_syntax::{parse_module, parse_module_with_mode};
+use zed_syntax::parse_module_with_mode;
 use zed_verify::{Grade, verify_trace_order_cert};
 use zed_zir::FuncId;
 
@@ -120,11 +120,11 @@ fn audit_elf_strict(tag: &str, elf: &[u8]) -> TestRes {
         .collect();
     assert!(bad.is_empty(), "[{tag}] unexpected DT_NEEDED: {bad:?}");
     let info = inspect_elf64(elf)?;
-    for sym in info
-        .defined
+    let (d, u) = (&info.defined, &info.undefined);
+    for sym in d
         .iter()
         .map(|e| e.name.as_str())
-        .chain(info.undefined.iter().map(String::as_str))
+        .chain(u.iter().map(String::as_str))
     {
         let low = sym.to_ascii_lowercase();
         assert!(
@@ -137,14 +137,39 @@ fn audit_elf_strict(tag: &str, elf: &[u8]) -> TestRes {
     Ok(())
 }
 
+fn dot_pkg() -> PackageConfig {
+    PackageConfig {
+        syntax_mode: SyntaxMode::DotAssign,
+        ..PackageConfig::default()
+    }
+}
+fn compile_dot(tag: &str, src: &str) -> Result<CompiledUnit, Box<dyn Error>> {
+    Ok(compile_source_with_mode(
+        tag,
+        src,
+        CompileConfig::default(),
+        SyntaxMode::DotAssign,
+    )?)
+}
+fn fmt_dot(label: &str, src: &str) -> Result<zed_driver::FormatOutput, Box<dyn Error>> {
+    Ok(format_source_with_mode(label, src, SyntaxMode::DotAssign)?)
+}
+
 fn assert_4way(tag: &str, src: &str, want: &str) -> TestRes {
-    let rep = verify_differential(tag, src, &OracleConfig::default())?;
-    assert_eq!(rep.kernel_canonical, rep.jit_pre_pe_canonical);
-    assert_eq!(rep.jit_pre_pe_canonical, rep.jit_post_pe_canonical);
-    assert_eq!(rep.jit_post_pe_canonical, rep.aot_canonical);
-    assert_eq!(rep.aot_canonical, want, "[{tag}] unexpected result");
+    let rep =
+        verify_differential_with_mode(tag, src, &OracleConfig::default(), SyntaxMode::DotAssign)?;
+    let got = (
+        &rep.kernel_canonical,
+        &rep.jit_pre_pe_canonical,
+        &rep.jit_post_pe_canonical,
+        &rep.aot_canonical,
+    );
+    assert!(
+        got.0 == want && got.1 == want && got.2 == want && got.3 == want,
+        "[{tag}] 4-way mismatch: {got:?}"
+    );
     assert!(rep.max_check_executions <= 1 && rep.aot_size_bytes < MAX_STANDALONE_AOT_BYTES);
-    let unit = compile_source(tag, src, CompileConfig::default())?;
+    let unit = compile_dot(tag, src)?;
     let dir = temp_dir(tag)?;
     let built = build_aot(&unit, &BuildConfig::new(dir.0.join("aot_bin")))?;
     audit_elf_strict(tag, &fs::read(&built.binary.path)?)
@@ -325,11 +350,12 @@ fn eval_kernel_canon(u: &CompiledUnit) -> Result<String, Box<dyn Error>> {
 
 fn verify_one_module(path: &Path, label: &str) -> Result<String, Box<dyn Error>> {
     let src = fs::read_to_string(path)?;
-    let f1 = format_source(label, &src)?;
-    assert_eq!(f1.formatted, format_source(label, &f1.formatted)?.formatted);
+    let f1 = fmt_dot(label, &src)?;
+    assert!(!f1.changed, "CanonFmt(DotAssign) drift on {label}");
+    assert_eq!(f1.formatted, fmt_dot(label, &f1.formatted)?.formatted);
     let mut int = Interner::new();
     let (p, r, c) =
-        check_module_source_with_config(FileId(0), &src, &mut int, CheckConfig::UNIFORM_BLOCKS);
+        check_module_source_with_config(FileId(0), &src, &mut int, CheckConfig::DOT_ASSIGN);
     assert!(
         p.errors.is_empty() && r.errors.is_empty() && c.diags.is_empty(),
         "{label}"
@@ -355,12 +381,8 @@ fn r8_ddc_module_parse_format_check_and_compose() -> TestRes {
         combined.push('\n');
     }
     let mut int = Interner::new();
-    let (p, r, c) = check_module_source_with_config(
-        FileId(1),
-        &combined,
-        &mut int,
-        CheckConfig::UNIFORM_BLOCKS,
-    );
+    let (p, r, c) =
+        check_module_source_with_config(FileId(1), &combined, &mut int, CheckConfig::DOT_ASSIGN);
     assert!(p.errors.is_empty() && r.errors.is_empty() && c.diags.is_empty());
     let lz = std::env::var("ZED_LIBZED_DIR")
         .ok()
@@ -374,8 +396,8 @@ fn r8_ddc_module_parse_format_check_and_compose() -> TestRes {
         let path = lz.join(format!("src/{m}.zed"));
         if path.is_file() {
             let src = fs::read_to_string(&path)?;
-            let f1 = format_source(m, &src)?;
-            assert_eq!(f1.formatted, format_source(m, &f1.formatted)?.formatted);
+            let f1 = fmt_dot(m, &src)?;
+            assert_eq!(f1.formatted, fmt_dot(m, &f1.formatted)?.formatted);
             lz_ok += 1;
         }
     }
@@ -386,28 +408,28 @@ fn r8_ddc_module_parse_format_check_and_compose() -> TestRes {
 // --- Test 2: 4-Way Parity for DDC, TCB Scope & ELF/x86-64 Audit Negatives ---
 
 const DDC_CONTRACT_MAIN: &str = r#"
-local mk_hex(ch: int) -> Bytes = { local s = loop i { while i < 64; initial b = Bytes(); b' = b ++ Bytes(ch mod 256); }; s.b };
+local mk_hex(ch: int) -> Bytes = { s = loop i { while i < 64; initial .b = Bytes(); b' = b ++ Bytes(ch mod 256); }; s.b };
 local mk_sc(toc: bool, ec: int, cp: int, h1: Bytes, h2: Bytes) -> DdcTcbScope = DdcTcbScope(tcb_crate_count: 8, lean_trust_level: 0, lean_axioms_clean: true, trace_order_ok: toc, trace_order_grade_proved: true, trace_order_tier1: 42, trace_order_tier2: 4, trace_order_tier3: 0, trace_order_pre_digest: h1, trace_order_res_digest: h2, elf_audit_code: ec, pt_load_count: 4, rwx_segments: 0, text_writable: false, tcb_routines_verified: 6, corpus_total: 31, corpus_passed: cp, corpus_units: 39, corpus_digest_hex: h2, assumed_waivers: 0);
 local mk_elf(pf: int, sf: int, tf: int, dbg: bool) -> Bytes = {
-    local ss: [int] = if dbg { [0, 46, 116, 101, 120, 116, 0, 46, 100, 101, 98, 117, 103, 95, 105, 110, 102, 111, 0] } else { [0, 46, 116, 101, 120, 116, 0, 46, 115, 104, 115, 116, 114, 116, 97, 98, 0, 0, 0] };
-    local s = loop i {
-        while i < 400; initial b = Bytes();
-        local v = if i == 0 { 127 } else if i == 1 { 69 } else if i == 2 { 76 } else if i == 3 { 70 } else if i == 4 { 2 } else if i == 5 { 1 } else if i == 18 { 62 } else if i == 32 { 64 } else if i == 40 { 176 } else if i == 54 { 56 } else if i == 56 { 2 } else if i == 58 { 64 } else if i == 60 { 3 } else if i == 62 { 2 } else if i == 64 { 1 } else if i == 68 { pf } else if i == 96 { 128 } else if i == 120 { 81 } else if i == 121 { 229 } else if i == 122 { 116 } else if i == 123 { 100 } else if i == 124 { sf } else if i == 240 { 1 } else if i == 248 { tf } else if i == 304 { 7 } else if i == 328 { 112 } else if i == 329 { 1 } else if i == 336 { 19 } else if i >= 368 && i < 387 { ss[i - 368] else #outOfBounds -> 0 } else { 0 };
+    ss: [int] = if dbg { [0, 46, 116, 101, 120, 116, 0, 46, 100, 101, 98, 117, 103, 95, 105, 110, 102, 111, 0] } else { [0, 46, 116, 101, 120, 116, 0, 46, 115, 104, 115, 116, 114, 116, 97, 98, 0, 0, 0] };
+    s = loop i {
+        while i < 400; initial .b = Bytes();
+        v = if i == 0 { 127 } else if i == 1 { 69 } else if i == 2 { 76 } else if i == 3 { 70 } else if i == 4 { 2 } else if i == 5 { 1 } else if i == 18 { 62 } else if i == 32 { 64 } else if i == 40 { 176 } else if i == 54 { 56 } else if i == 56 { 2 } else if i == 58 { 64 } else if i == 60 { 3 } else if i == 62 { 2 } else if i == 64 { 1 } else if i == 68 { pf } else if i == 96 { 128 } else if i == 120 { 81 } else if i == 121 { 229 } else if i == 122 { 116 } else if i == 123 { 100 } else if i == 124 { sf } else if i == 240 { 1 } else if i == 248 { tf } else if i == 304 { 7 } else if i == 328 { 112 } else if i == 329 { 1 } else if i == 336 { 19 } else if i >= 368 && i < 387 { ss[i - 368] else #outOfBounds -> 0 } else { 0 };
         b' = b ++ Bytes(v mod 256);
     };
     s.b
 };
 main() -> int = {
-    local h1a = mk_hex(97); local h1b = mk_hex(98); local h2 = mk_hex(99); local h2b = mk_hex(100);
-    local env = DdcHermeticEnv(path_is_nonexistent: true, env_cleared: true, source_date_epoch: 0, elf_bytes: 936000, compiler_sym_leaks: 0, host_rpath_count: 0, debug_bytes: 0, unexpected_dt_needed: 0);
-    local sc = mk_sc(true, 0, 31, h1a, h2);
-    local pa = DdcStageBuild(path_id: 1, ok: true, stage1_digest_hex: h1a, stage2_digest_hex: h2, stage1_bytes: 935000, stage2_bytes: 936000, artifact_digest_hex: h2, artifact_len: 373);
-    local pb = DdcStageBuild(path_id: 2, ok: true, stage1_digest_hex: h1b, stage2_digest_hex: h2, stage1_bytes: 929000, stage2_bytes: 936000, artifact_digest_hex: h2, artifact_len: 373);
-    local r0 = ddc_verify_report(pa, pb, true, env, sc);
-    local r2 = ddc_verify_report(pa, DdcStageBuild(path_id: 2, ok: true, stage1_digest_hex: h1a, stage2_digest_hex: h2, stage1_bytes: 935000, stage2_bytes: 936000, artifact_digest_hex: h2, artifact_len: 373), true, env, sc);
-    local r4 = ddc_verify_report(pa, DdcStageBuild(path_id: 2, ok: true, stage1_digest_hex: h1b, stage2_digest_hex: h2b, stage1_bytes: 929000, stage2_bytes: 936000, artifact_digest_hex: h2b, artifact_len: 373), true, env, sc);
-    local ia = ddc_build_digest_index(8); local ib = ddc_build_digest_index(8);
-    local ok = r0.ok && r0.error_code == 0 && r0.ddc_equal && !r0.trojan_detected && r2.error_code == 2 && ddc_verify_report(pa, pb, false, env, sc).error_code == 3 && r4.error_code == 4 && r4.trojan_detected && ddc_verify_report(pa, pb, true, env, mk_sc(false, 0, 31, h1a, h2)).error_code == 5 && ddc_verify_report(pa, pb, true, env, mk_sc(true, 2, 31, h1a, h2)).error_code == 6 && ddc_verify_report(pa, pb, true, env, mk_sc(true, 0, 30, h1a, h2)).error_code == 7
+    h1a = mk_hex(97); h1b = mk_hex(98); h2 = mk_hex(99); h2b = mk_hex(100);
+    env = DdcHermeticEnv(path_is_nonexistent: true, env_cleared: true, source_date_epoch: 0, elf_bytes: 936000, compiler_sym_leaks: 0, host_rpath_count: 0, debug_bytes: 0, unexpected_dt_needed: 0);
+    sc = mk_sc(true, 0, 31, h1a, h2);
+    pa = DdcStageBuild(path_id: 1, ok: true, stage1_digest_hex: h1a, stage2_digest_hex: h2, stage1_bytes: 935000, stage2_bytes: 936000, artifact_digest_hex: h2, artifact_len: 373);
+    pb = DdcStageBuild(path_id: 2, ok: true, stage1_digest_hex: h1b, stage2_digest_hex: h2, stage1_bytes: 929000, stage2_bytes: 936000, artifact_digest_hex: h2, artifact_len: 373);
+    r0 = ddc_verify_report(pa, pb, true, env, sc);
+    r2 = ddc_verify_report(pa, DdcStageBuild(path_id: 2, ok: true, stage1_digest_hex: h1a, stage2_digest_hex: h2, stage1_bytes: 935000, stage2_bytes: 936000, artifact_digest_hex: h2, artifact_len: 373), true, env, sc);
+    r4 = ddc_verify_report(pa, DdcStageBuild(path_id: 2, ok: true, stage1_digest_hex: h1b, stage2_digest_hex: h2b, stage1_bytes: 929000, stage2_bytes: 936000, artifact_digest_hex: h2b, artifact_len: 373), true, env, sc);
+    ia = ddc_build_digest_index(8); ib = ddc_build_digest_index(8);
+    ok = r0.ok && r0.error_code == 0 && r0.ddc_equal && !r0.trojan_detected && r2.error_code == 2 && ddc_verify_report(pa, pb, false, env, sc).error_code == 3 && r4.error_code == 4 && r4.trojan_detected && ddc_verify_report(pa, pb, true, env, mk_sc(false, 0, 31, h1a, h2)).error_code == 5 && ddc_verify_report(pa, pb, true, env, mk_sc(true, 2, 31, h1a, h2)).error_code == 6 && ddc_verify_report(pa, pb, true, env, mk_sc(true, 0, 30, h1a, h2)).error_code == 7
         && ddc_audit_elf64_image(mk_elf(5, 6, 6, false)).ok && ddc_audit_elf64_image(mk_elf(7, 6, 6, false)).error_code == 2 && ddc_audit_elf64_image(mk_elf(5, 7, 6, false)).error_code == 3 && ddc_audit_elf64_image(mk_elf(5, 6, 7, false)).error_code == 4 && ddc_audit_elf64_image(mk_elf(5, 6, 6, true)).error_code == 5
         && ddc_audit_x86_64_routine(Bytes(243, 15, 30, 250, 85, 72, 137, 229, 116, 2, 49, 192, 93, 195), 0, 64).ok && ddc_audit_x86_64_routine(Bytes(168, 5, 102, 72, 5, 1, 0, 0, 0, 195), 0, 64).ok && ddc_audit_x86_64_routine(Bytes(85, 15, 5, 93, 195), 0, 64).error_code == 3 && ddc_audit_x86_64_routine(Bytes(85, 205, 128, 93, 195), 0, 64).error_code == 3 && ddc_audit_x86_64_routine(Bytes(85, 244, 195), 0, 64).error_code == 3 && ddc_audit_x86_64_routine(Bytes(168, 5, 15, 5, 144, 144, 195), 0, 64).error_code == 3 && ddc_audit_x86_64_routine(Bytes(155, 15, 5, 144, 144, 144, 144, 195), 0, 64).error_code == 3 && ddc_audit_x86_64_routine(Bytes(15, 49, 15, 5, 144, 144, 144, 144, 195), 0, 64).error_code == 3 && ddc_audit_x86_64_routine(Bytes(15, 7, 195, 195), 0, 64).error_code == 3
         && ddc_audit_x86_64_routine(Bytes(235, 2, 184, 144, 15, 5, 144, 195), 0, 64).error_code == 4 && ddc_audit_x86_64_routine(Bytes(116, 2, 184, 144, 15, 5, 144, 195), 0, 64).error_code == 4 && ddc_audit_x86_64_routine(Bytes(116, 1, 195), 0, 64).error_code == 4 && ddc_audit_x86_64_routine(Bytes(85, 116, 120, 93, 195), 0, 64).error_code == 4 && ddc_audit_x86_64_routine(Bytes(96, 195), 0, 64).error_code == 2 && ddc_audit_x86_64_routine(Bytes(85, 49, 192, 144, 144), 0, 64).error_code == 5
@@ -445,29 +467,29 @@ import frontend.{s1_frontend_compile};
 import backend.{s1_codegen_clif_and_elf, s1_elab_to_zir, s1_eval_zir, s1_opt_zir, s1_validate_zir, s1_verify_zir_cert};
 import fixpoint.{FixpointHermeticEnv, FixpointStageArtifact, fp_frame_stage_bundle, fp_render_fixpoint_json, fp_verify_fixpoint};
 local run_one(src: Bytes) -> (bool, int, int, int, [int], int) = {
-    local fe = s1_frontend_compile(src);
+    fe = s1_frontend_compile(src);
     if !fe.ok { (false, 0, 0, 0, [], 0) } else {
-        local z0 = s1_elab_to_zir(fe.fn_count, fe.fn_meta, fe.ast_flat, fe.main_fn_id);
+        z0 = s1_elab_to_zir(fe.fn_count, fe.fn_meta, fe.ast_flat, fe.main_fn_id);
         if s1_validate_zir(z0) != 0 { (false, 0, 0, 0, [], 0) } else {
-            local z1 = s1_opt_zir(z0); local obls = s1_verify_zir_cert(z1);
-            local cg = s1_codegen_clif_and_elf(z1, 0, 0); local ev = s1_eval_zir(z1);
+            z1 = s1_opt_zir(z0); obls = s1_verify_zir_cert(z1);
+            cg = s1_codegen_clif_and_elf(z1, 0, 0); ev = s1_eval_zir(z1);
             (obls > 0 && cg.ok && ev[0], ev[1], z1.nodes.len, obls, cg.artifact_bytes, cg.elf_planned_bytes)
         }
     }
 };
 local chk_trap(src: Bytes) -> bool = {
-    local fe = s1_frontend_compile(src);
-    if !fe.ok { false } else { local z0 = s1_elab_to_zir(fe.fn_count, fe.fn_meta, fe.ast_flat, fe.main_fn_id); s1_validate_zir(z0) == 0 && !s1_eval_zir(z0)[0] && !s1_eval_zir(s1_opt_zir(z0))[0] }
+    fe = s1_frontend_compile(src);
+    if !fe.ok { false } else { z0 = s1_elab_to_zir(fe.fn_count, fe.fn_meta, fe.ast_flat, fe.main_fn_id); s1_validate_zir(z0) == 0 && !s1_eval_zir(z0)[0] && !s1_eval_zir(s1_opt_zir(z0))[0] }
 };
 main() -> Utf8String = {
-    local prev = __PREV__; local r0 = run_one(__PF__); local r1 = run_one(__PB__);
-    local r2 = run_one(__PL__); local r3 = run_one(__PE__); local r4 = run_one(__PP__); local tr = chk_trap(__PM__);
-    local ok = r0[0] && r0[1] == __EF__ && r1[0] && r1[1] == 13 && r2[0] && r2[1] == 42 && r3[0] && r3[1] == -39 && r4[0] && r4[1] == 0 && tr;
-    local nn = r0[2] + r1[2] + r2[2] + r3[2] + r4[2]; local oo = r0[3] + r1[3] + r2[3] + r3[3] + r4[3]; local ee = r0[5] + r1[5];
-    local bundle = fp_frame_stage_bundle(ok, r0[4] ++ r1[4] ++ r2[4] ++ r3[4] ++ r4[4], [r0[1], r1[1], r2[1], r3[1], r4[1], if tr { 1 } else { 0 }], nn, oo);
-    local dig = s1_b3_words_to_hex_bytes(s1_b3_hash_bytes(bundle)); local s2_d = if prev.len == 64 { prev } else { dig };
-    local s2 = FixpointStageArtifact(stage_id: 2, ok: ok, zir_nodes: nn, verified_obls: oo, elf_planned_bytes: ee, artifact_len: bundle.len, artifact_digest_hex: s2_d, eval_fact: r0[1], eval_fib: r1[1], eval_lazy: r2[1], eval_euc: r3[1], eval_pure0: r4[1], mul0_trapped: tr);
-    local s3 = FixpointStageArtifact(stage_id: 3, ok: ok, zir_nodes: nn, verified_obls: oo, elf_planned_bytes: ee, artifact_len: bundle.len, artifact_digest_hex: dig, eval_fact: r0[1], eval_fib: r1[1], eval_lazy: r2[1], eval_euc: r3[1], eval_pure0: r4[1], mul0_trapped: tr);
+    prev = __PREV__; r0 = run_one(__PF__); r1 = run_one(__PB__);
+    r2 = run_one(__PL__); r3 = run_one(__PE__); r4 = run_one(__PP__); tr = chk_trap(__PM__);
+    ok = r0[0] && r0[1] == __EF__ && r1[0] && r1[1] == 13 && r2[0] && r2[1] == 42 && r3[0] && r3[1] == -39 && r4[0] && r4[1] == 0 && tr;
+    nn = r0[2] + r1[2] + r2[2] + r3[2] + r4[2]; oo = r0[3] + r1[3] + r2[3] + r3[3] + r4[3]; ee = r0[5] + r1[5];
+    bundle = fp_frame_stage_bundle(ok, r0[4] ++ r1[4] ++ r2[4] ++ r3[4] ++ r4[4], [r0[1], r1[1], r2[1], r3[1], r4[1], if tr { 1 } else { 0 }], nn, oo);
+    dig = s1_b3_words_to_hex_bytes(s1_b3_hash_bytes(bundle)); s2_d = if prev.len == 64 { prev } else { dig };
+    s2 = FixpointStageArtifact(stage_id: 2, ok:, zir_nodes: nn, verified_obls: oo, elf_planned_bytes: ee, artifact_len: bundle.len, artifact_digest_hex: s2_d, eval_fact: r0[1], eval_fib: r1[1], eval_lazy: r2[1], eval_euc: r3[1], eval_pure0: r4[1], mul0_trapped: tr);
+    s3 = FixpointStageArtifact(stage_id: 3, ok:, zir_nodes: nn, verified_obls: oo, elf_planned_bytes: ee, artifact_len: bundle.len, artifact_digest_hex: dig, eval_fact: r0[1], eval_fib: r1[1], eval_lazy: r2[1], eval_euc: r3[1], eval_pure0: r4[1], mul0_trapped: tr);
     fp_render_fixpoint_json(fp_verify_fixpoint(s2, s3, FixpointHermeticEnv(path_is_nonexistent: true, env_cleared: true, source_date_epoch: 0, elf_bytes: ee, compiler_sym_leaks: 0, host_rpath_count: 0, debug_bytes: 0), true))
 };
 "#;
@@ -532,11 +554,11 @@ fn build_diverse_stage(
     let bin = dir.join(bin_name);
     let (built, pre_jit_canon) = if !pre_pe_fast {
         (
-            build_workspace_aot(&main, PackageConfig::default(), &BuildConfig::new(&bin))?,
+            build_workspace_aot(&main, dot_pkg(), &BuildConfig::new(&bin))?,
             None,
         )
     } else {
-        let cw = compile_workspace_file(&main, PackageConfig::default())?;
+        let cw = compile_workspace_file(&main, dot_pkg())?;
         let u = cw.require_compiled()?;
         let el = u.elaborated().ok_or("no pre")?;
         let fc = RunConfig {
@@ -630,7 +652,7 @@ fn compile_elf_audit_jit() -> Result<(JitModule, FuncId, FuncId, FuncId), Box<dy
         read_rel("zed/bootstrap/ddc/elf_audit.zed")?,
         read_rel("zed/bootstrap/ddc.zed")?,
     );
-    let mut u = compile_source("ddc_elf_jit", &harness, CompileConfig::default())?;
+    let mut u = compile_dot("ddc_elf_jit", &harness)?;
     assert!(!u.has_errors());
     let res = u.residual().ok_or("no res")?;
     let (rm, rc) = (res.residual_module.clone(), res.residual_rc_plan.clone());
@@ -695,7 +717,7 @@ fn verify_postlink_elf_and_tcb(
         }
     }
     assert_eq!(call_jit_bytes(&jit, f_elf, &rwx, &[])?, 2);
-    let cw = compile_workspace_file(stage2_main, PackageConfig::default())?;
+    let cw = compile_workspace_file(stage2_main, dot_pkg())?;
     let d_twin = temp_dir("postlink_twin")?;
     let obj = emit_aot_object(
         cw.require_compiled()?,
@@ -740,7 +762,7 @@ fn verify_trojan_and_toc(
     let (e3, _, _) = build_diverse_stage(&dt3.0, "s2t", PROG_FACT_TROJ, 121, Some(&a2), false)?;
     assert_eq!(e2, e3, "trojan must self-reproduce");
     assert!(e2 != clean_elf2 && h2 != clean_h2, "DDC must catch trojan");
-    let cw = compile_workspace_file(stage2_main, PackageConfig::default())?;
+    let cw = compile_workspace_file(stage2_main, dot_pkg())?;
     assert!(
         verify_compiled_trace_order(cw.require_compiled()?, true).is_err(),
         "uncertified recursive SCC must fail closed"
@@ -751,7 +773,7 @@ fn verify_trojan_and_toc(
         read_rel("zed/bootstrap/ddc/elf_audit.zed")?,
         read_rel("zed/bootstrap/ddc.zed")?,
     );
-    let u = compile_source("ddc_tcb_trace_order", &tcb_src, CompileConfig::default())?;
+    let u = compile_dot("ddc_tcb_trace_order", &tcb_src)?;
     let (pre, res) = (
         verify_compiled_trace_order(&u, false)?,
         verify_compiled_trace_order(&u, true)?,
@@ -783,7 +805,7 @@ fn eval_tcb_json(digs: [&str; 9], nums: [usize; 10], p: bool) -> Result<JsonVal,
          true, DdcHermeticEnv(path_is_nonexistent: true, env_cleared: true, source_date_epoch: 0, elf_bytes: {s2l}, compiler_sym_leaks: 0, host_rpath_count: 0, debug_bytes: 0, unexpected_dt_needed: 0),\
          DdcTcbScope(tcb_crate_count: 8, lean_trust_level: 0, lean_axioms_clean: true, trace_order_ok: true, trace_order_grade_proved: {p}, trace_order_tier1: {t1}, trace_order_tier2: {t2}, trace_order_tier3: {t3}, trace_order_pre_digest: {d6}, trace_order_res_digest: {d7}, elf_audit_code: 0, pt_load_count: {pt}, rwx_segments: 0, text_writable: false, tcb_routines_verified: {rt}, corpus_total: 31, corpus_passed: {cp}, corpus_units: 39, corpus_digest_hex: {d8}, assumed_waivers: 0)));\n",
     );
-    let u = compile_source("ddc_tcb_json", &prog, CompileConfig::default())?;
+    let u = compile_dot("ddc_tcb_json", &prog)?;
     let r = u.residual().ok_or("no res")?;
     let cfg = RunConfig::default();
     let run = run_zir_jit(
@@ -825,13 +847,13 @@ fn r8_ddc_real_diverse_double_compiling_trojan_and_postlink_audit() -> TestRes {
         extract_art(&parse_stage_json(&o1b)?)?,
     );
     assert!(a1a == a1b && alen == alen_b);
-    let kws = compile_workspace_file(&da1.0.join("main.zed"), PackageConfig::default())?;
+    let kws = compile_workspace_file(&da1.0.join("main.zed"), dot_pkg())?;
     assert_eq!(eval_kernel_canon(kws.require_compiled()?)?, o1a);
     let (e2a, h2a, o2a) = build_diverse_stage(&da2.0, "stage2", PROG_FACT, 120, Some(&a1a), false)?;
     let (e2b, h2b, o2b) = build_diverse_stage(&db2.0, "stage2", PROG_FACT, 120, Some(&a1b), false)?;
     assert!(e2a == e2b && h2a == h2b && o2a == o2b);
     let s2m = da2.0.join("main.zed");
-    let jit = run_workspace_jit(&s2m, PackageConfig::default(), &RunConfig::default(), None)?;
+    let jit = run_workspace_jit(&s2m, dot_pkg(), &RunConfig::default(), None)?;
     assert!(jit.live_objects == 0 && jit.canonical == o2a);
     let (htr, atr, pre_h, res_h, [t1, t2, t3], toc_ok) = verify_trojan_and_toc(&s2m, &e2b, &h2b)?;
     assert!(toc_ok);
@@ -855,12 +877,10 @@ fn check_corpus_unit(
     tcfg: &TaintConfig,
 ) -> Result<(String, usize), Box<dyn Error>> {
     let mut int = Interner::new();
-    let m = SyntaxMode::DotAssign;
-    let p = parse_module_with_mode(fid, src, &mut int, m);
+    let p = parse_module_with_mode(fid, src, &mut int, SyntaxMode::DotAssign);
     assert!(p.errors.is_empty(), "parse `{lbl}`: {:?}", p.errors);
-    let f1 = format_source_with_mode(lbl, src, m)?;
-    let f2 = format_source_with_mode(lbl, &f1.formatted, m)?;
-    assert_eq!(f1.formatted, f2.formatted);
+    let f1 = fmt_dot(lbl, src)?;
+    assert_eq!(f1.formatted, fmt_dot(lbl, &f1.formatted)?.formatted);
     let prel = standard_prelude_with_collections(&mut int);
     let r = resolve_unit(&p.arena, &p.top_decls, &int, &prel);
     let e = analyze_unit_effects(&p.arena, &p.top_decls, &r, &mut int);
@@ -877,11 +897,7 @@ fn audit_corpus_31(
     assert_eq!(manifest.entries.len(), EXPECTED_CORPUS_COUNT);
     let (mut seen, mut h) = (FastHashSet::default(), Hasher::new(Domain::Module));
     h.write_str("zed.ddc.corpus31.v1");
-    let (mut units, mut c20) = (0usize, 0usize);
-    let dot_pkg = PackageConfig {
-        syntax_mode: SyntaxMode::DotAssign,
-        ..PackageConfig::default()
-    };
+    let (mut units, mut c20, pkg) = (0usize, 0usize, dot_pkg());
     for entry in &manifest.entries {
         assert!(seen.insert(entry.number));
         let inp = fs::read_to_string(&entry.input_path)?;
@@ -897,14 +913,14 @@ fn audit_corpus_31(
                 if tamper && entry.number == 1 {
                     src.push_str("\n_tamper_marker = 1;\n");
                 }
-                let fid = FileId(u32::from(entry.number));
-                let (canon, san) = check_corpus_unit(fid, &entry.slug, &src, tcfg)?;
+                let (canon, san) =
+                    check_corpus_unit(FileId(u32::from(entry.number)), &entry.slug, &src, tcfg)?;
                 c20 = if entry.number == 20 { san } else { c20 };
                 h.write_str(&canon);
                 units += 1;
             }
             ProgramLayout::Package { main, .. } => {
-                let ws = load_workspace_from_file(main, &dot_pkg)?;
+                let ws = load_workspace_from_file(main, &pkg)?;
                 assert!(ws.package_root.is_some() && ws.units.len() == ws.compile_order.len());
                 for (i, u) in ws.units.iter().enumerate() {
                     let fid = FileId(u32::from(entry.number) * 100 + u32::try_from(i)?);
@@ -935,7 +951,7 @@ fn r8_ddc_corpus_all_31_parity() -> TestRes {
         "lines.map(l -> \"<li>${l}</li>\")",
     );
     let mut ti = Interner::new();
-    let tp = parse_module(FileId(20), &unsan, &mut ti);
+    let tp = parse_module_with_mode(FileId(20), &unsan, &mut ti, SyntaxMode::DotAssign);
     let tprel = standard_prelude_with_collections(&mut ti);
     let tr = resolve_unit(&tp.arena, &tp.top_decls, &ti, &tprel);
     let te = analyze_unit_effects(&tp.arena, &tp.top_decls, &tr, &mut ti);
@@ -949,16 +965,16 @@ fn r8_ddc_corpus_all_31_parity() -> TestRes {
     for (tag, src, want) in [
         (
             "c05",
-            "max_pref(xs: [int]) -> int = { local s = loop i { while i < xs.len; initial run = 0; initial best = 0; local r = run + (xs[i] else #outOfBounds -> 0); run' = r; best' = if r > best { r } else { best }; }; s.best }; main() -> int = max_pref([3, -1, 4, -2, 5]);\n",
+            "max_pref(xs: [int]) -> int = { s = loop i { while i < xs.len; initial run = 0; initial .best = 0; r = run + (xs[i] else #outOfBounds -> 0); run' = r; best' = if r > best { r } else { best }; }; s.best }; main() -> int = max_pref([3, -1, 4, -2, 5]);\n",
             "int:9",
         ),
         (
             "c27",
-            "depth(p: [int], start: int) -> int = { local s = loop { initial cur = start; initial d = 0; while cur >= 0 && d < p.len; cur' = p[cur] else #outOfBounds -> -1; d' = d + 1; }; s.d }; main() -> int = depth([-1, 0, 1, 2], 3);\n",
+            "depth(p: [int], start: int) -> int = { s = loop { initial cur = start; initial .d = 0; while cur >= 0 && d < p.len; cur' = p[cur] else #outOfBounds -> -1; d' = d + 1; }; s.d }; main() -> int = depth([-1, 0, 1, 2], 3);\n",
             "int:4",
         ),
     ] {
-        let u = compile_source(tag, src, CompileConfig::default())?;
+        let u = compile_dot(tag, src)?;
         let (el, rs) = (u.elaborated().ok_or("pre")?, u.residual().ok_or("post")?);
         let fc = RunConfig {
             opt_level: OptLevel::Fast,
@@ -967,14 +983,8 @@ fn r8_ddc_corpus_all_31_parity() -> TestRes {
         };
         let sc = RunConfig::default();
         let of = run_zir_jit(&el.module, &el.rc_plan, u.atoms, &u.interner, &fc, None)?;
-        let os = run_zir_jit(
-            &rs.residual_module,
-            &rs.residual_rc_plan,
-            u.atoms,
-            &u.interner,
-            &sc,
-            None,
-        )?;
+        let (rm, rr) = (&rs.residual_module, &rs.residual_rc_plan);
+        let os = run_zir_jit(rm, rr, u.atoms, &u.interner, &sc, None)?;
         let kcanon = eval_kernel_canon(&u)?;
         assert!(of.live_objects == 0 && os.live_objects == 0);
         assert!(of.canonical == want && os.canonical == want && kcanon == want);
@@ -983,12 +993,8 @@ fn r8_ddc_corpus_all_31_parity() -> TestRes {
     let ds: [&str; 9] = [&h1a, &h1b, &h2, &h2, &h2, &h2, &h1a, &h1b, &ch];
     let ok_m = [935_000, 929_000, 936_000, 373, 42, 4, 0, 4, 6, 31];
     let bad_m = [935_000, 929_000, 936_000, 373, 42, 4, 0, 4, 6, 30];
-    let (d_ok, d_bad) = (
-        eval_tcb_json(ds, ok_m, true)?,
-        eval_tcb_json(ds, bad_m, true)?,
-    );
-    assert_eq!(jfield(&d_ok, "ok")?, &JsonVal::Bool(true));
-    assert_eq!(jfield(&d_bad, "error_code")?, &JsonVal::Int(7));
+    assert!(jfield(&eval_tcb_json(ds, ok_m, true)?, "ok")? == &JsonVal::Bool(true));
+    assert!(jfield(&eval_tcb_json(ds, bad_m, true)?, "error_code")? == &JsonVal::Int(7));
     eprintln!("[r8_ddc_audit] 31/31 corpus parity PASS: 39/39 units, manifest_blake3={ch}");
     Ok(())
 }

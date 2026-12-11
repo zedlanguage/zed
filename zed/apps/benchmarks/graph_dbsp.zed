@@ -1,223 +1,223 @@
-// Real-World Deterministic Flagship Benchmark Ports — Part 1 (`R9-02c/flagship-apps`):
-// (a) Weighted DAG shortest-path & critical-path topological scheduler (`O(V + E)`)
-// (b) Streaming DBSP-style columnar equi-join & aggregate Z-set maintenance (`O(|delta|)`)
+//! Deterministic flagship benchmark ports part 1 (`zed/apps/benchmarks/graph_dbsp.zed`, `PortCaps = []`).
+//!
+//! Implements:
+//! - Weighted DAG shortest-path and critical-path topological scheduler ([wk_dag_schedule]) in `O(V + E)`.
+//! - Streaming DBSP columnar equi-join and aggregate Z-set maintenance ([wk_dbsp_apply_wave]) in
+//!   `O(|delta|)`.
 
+/// Reads `v[idx]`, returning `0` on [#outOfBounds].
 local gd_gi(v: [int], idx: int) -> int = v[idx] else #outOfBounds -> 0;
-local gd_si(v: [int], idx: int, val: int) -> [int] = v.set(idx, val) else #outOfBounds -> v;
+
+/// Updates `v[idx]` to [val] with Perceus `RC=1` in-place reuse when [idx] is in range.
+local gd_si(v: [int], idx: int, val: int) -> [int] = if idx >= 0 && idx < v.len() {
+  v.set(idx, val) else #outOfBounds -> []
+} else { v };
 
 // --- (a) Weighted DAG Shortest-Path & Critical-Path Topological Scheduler (`O(V + E)`) ---
 
-struct WkDagReport {
-    topo_len: int = 0,
-    shortest_sink: int = 0,
-    makespan: int = 0,
-    topo_checksum: int = 0,
+/// Topological scheduling summary returned by [wk_dag_schedule].
+struct WkDagReport { topo_len: int = 0, shortest_sink: int = 0, makespan: int = 0, topo_checksum: int = 0 }
+
+/// Executes Kahn topological relaxation over linked adjacency (`head`, `next_e`, `indeg0`) in `O(V + E)`.
+local gd_kahn_pass(
+  n_verts: int,
+  head: [int],
+  next_e: [int],
+  indeg0: [int],
+  v_arr: [int],
+  w_arr: [int],
+) -> WkDagReport | #cycleDetected {
+  inf = 1000000000;
+  q0 = loop i {
+    initial .q: [int] = [];
+    while i < n_verts;
+    if gd_gi(indeg0, i) == 0 {
+      q' = q.push(i);
+    };
+  };
+  dist_min0 = gd_si(for _i in 0..<n_verts { inf }, 0, 0);
+  kahn = loop {
+    initial q = q0.q;
+    initial .qh = 0;
+    initial indeg = indeg0;
+    initial .dmin = dist_min0;
+    initial .dmax = for _i in 0..<n_verts { 0 };
+    initial .chk = 0;
+    while qh < q.len();
+    u = gd_gi(q, qh);
+    du_min = gd_gi(dmin, u);
+    du_max = gd_gi(dmax, u);
+    relax = loop {
+      initial e = gd_gi(head, u);
+      initial .rq = q;
+      initial .ri = indeg;
+      initial .rmin = dmin;
+      initial .rmax = dmax;
+      while e >= 0;
+      v = gd_gi(v_arr, e);
+      w = gd_gi(w_arr, e);
+      nd = gd_gi(ri, v) - 1;
+      cand_min = if du_min < inf then du_min + w else inf;
+      cand_max = du_max + w;
+      if nd == 0 {
+        rq' = rq.push(v);
+      };
+      ri' = gd_si(ri, v, nd);
+      if cand_min < gd_gi(rmin, v) {
+        rmin' = gd_si(rmin, v, cand_min);
+      };
+      if cand_max > gd_gi(rmax, v) {
+        rmax' = gd_si(rmax, v, cand_max);
+      };
+      e' = gd_gi(next_e, e);
+    };
+    q' = relax.rq;
+    qh' = qh + 1;
+    indeg' = relax.ri;
+    dmin' = relax.rmin;
+    dmax' = relax.rmax;
+    chk' = chk + (qh + 1) * (u + 1);
+  };
+  if kahn.qh != n_verts { #cycleDetected } else {
+    ms = loop i {
+      initial .best = 0;
+      while i < n_verts;
+      dm = gd_gi(kahn.dmax, i);
+      if dm > best {
+        best' = dm;
+      };
+    };
+    {
+      topo_len: kahn.qh,
+      shortest_sink: gd_gi(kahn.dmin, n_verts - 1),
+      makespan: ms.best,
+      topo_checksum: kahn.chk,
+    }
+  }
 }
 
-// Builds linked adjacency (`head`/`next_e`) and runs Kahn topological sort, relaxing shortest
-// path from vertex `0` (`inf = 1e9`) and longest critical path (`makespan`) in `O(V + E)`.
-// Returns `#cycleDetected` on invalid edge bounds, self-loops, or cycles (`qh != n_verts`).
+/// Builds linked adjacency over [n_verts] vertices and edges (`u_arr`, `v_arr`, `w_arr`) and runs
+/// [gd_kahn_pass].
+///
+/// Returns [#cycleDetected] on invalid edge bounds, self-loops, or cycles.
 wk_dag_schedule(n_verts: int, u_arr: [int], v_arr: [int], w_arr: [int]) -> WkDagReport | #cycleDetected {
-    local m = u_arr.len();
-    if n_verts <= 0 || v_arr.len() != m || w_arr.len() != m {
-        #cycleDetected
-    } else {
-        local neg1 = for _i in 0..<n_verts { -1 };
-        local inf = 1000000000;
-        local adj = loop e {
-            initial head = neg1;
-            initial next_e: [int] = [];
-            initial indeg = for _i in 0..<n_verts { 0 };
-            initial bad = false;
-            while e < m && !bad;
-            local u = gd_gi(u_arr, e);
-            local v = gd_gi(v_arr, e);
-            if u < 0 || u >= n_verts || v < 0 || v >= n_verts || u == v {
-                head' = head;
-                next_e' = next_e;
-                indeg' = indeg;
-                bad' = true;
-            } else {
-                head' = gd_si(head, u, e);
-                next_e' = next_e.push(gd_gi(head, u));
-                indeg' = gd_si(indeg, v, gd_gi(indeg, v) + 1);
-                bad' = false;
-            }
-        };
-        if adj.bad {
-            #cycleDetected
-        } else {
-            local q0 = loop i {
-                initial q: [int] = [];
-                while i < n_verts;
-                q' = if gd_gi(adj.indeg, i) == 0 { q.push(i) } else { q };
-            };
-            local dist_min0 = gd_si(for _i in 0..<n_verts { inf }, 0, 0);
-            local kahn = loop {
-                initial q = q0.q;
-                initial qh = 0;
-                initial indeg = adj.indeg;
-                initial dmin = dist_min0;
-                initial dmax = for _i in 0..<n_verts { 0 };
-                initial chk = 0;
-                while qh < q.len();
-                local u = gd_gi(q, qh);
-                local du_min = gd_gi(dmin, u);
-                local du_max = gd_gi(dmax, u);
-                local relax = loop {
-                    initial e = gd_gi(adj.head, u);
-                    initial rq = q;
-                    initial ri = indeg;
-                    initial rmin = dmin;
-                    initial rmax = dmax;
-                    while e >= 0;
-                    local v = gd_gi(v_arr, e);
-                    local w = gd_gi(w_arr, e);
-                    local nd = gd_gi(ri, v) - 1;
-                    local cand_min = if du_min < inf { du_min + w } else { inf };
-                    local cand_max = du_max + w;
-                    rq' = if nd == 0 { rq.push(v) } else { rq };
-                    ri' = gd_si(ri, v, nd);
-                    rmin' = if cand_min < gd_gi(rmin, v) { gd_si(rmin, v, cand_min) } else { rmin };
-                    rmax' = if cand_max > gd_gi(rmax, v) { gd_si(rmax, v, cand_max) } else { rmax };
-                    e' = gd_gi(adj.next_e, e);
-                };
-                q' = relax.rq;
-                qh' = qh + 1;
-                indeg' = relax.ri;
-                dmin' = relax.rmin;
-                dmax' = relax.rmax;
-                chk' = chk + (qh + 1) * (u + 1);
-            };
-            if kahn.qh != n_verts {
-                #cycleDetected
-            } else {
-                local ms = loop i {
-                    initial best = 0;
-                    while i < n_verts;
-                    local dm = gd_gi(kahn.dmax, i);
-                    best' = if dm > best { dm } else { best };
-                };
-                {
-                    topo_len: kahn.qh,
-                    shortest_sink: gd_gi(kahn.dmin, n_verts - 1),
-                    makespan: ms.best,
-                    topo_checksum: kahn.chk,
-                }
-            }
-        }
+  m = u_arr.len();
+  if n_verts <= 0 || v_arr.len() != m || w_arr.len() != m { #cycleDetected } else {
+    neg1 = for _i in 0..<n_verts { -1 };
+    adj = loop e {
+      initial .head = neg1;
+      initial .next_e: [int] = [];
+      initial .indeg = for _i in 0..<n_verts { 0 };
+      initial .bad = false;
+      while e < m && !bad;
+      u = gd_gi(u_arr, e);
+      v = gd_gi(v_arr, e);
+      if u < 0 || u >= n_verts || v < 0 || v >= n_verts || u == v {
+        bad' = true;
+      } else {
+        head' = gd_si(head, u, e);
+        next_e' = next_e.push(gd_gi(head, u));
+        indeg' = gd_si(indeg, v, gd_gi(indeg, v) + 1);
+      };
+    };
+    if adj.bad { #cycleDetected } else {
+      gd_kahn_pass(n_verts, adj.head, adj.next_e, adj.indeg, v_arr, w_arr)
     }
+  }
 }
 
 // --- (b) Streaming DBSP-Style Columnar Equi-Join & Aggregate Query ---
 
-// Materialized Z-set multiplicities per product (`row_mult`) and per-group sums/counts.
-struct WkDbspState {
-    row_mult: [int] = [],
-    group_sum: [int] = [],
-    group_cnt: [int] = [],
-    waves: int = 0,
-}
+/// Materialized Z-set multiplicities per product (`row_mult`) and per-group sums and counts.
+struct WkDbspState { row_mult: [int] = [], group_sum: [int] = [], group_cnt: [int] = [], waves: int = 0 }
 
+/// Allocates a zero-initialized [WkDbspState] for [n_prods] products and [n_groups] groups.
 wk_dbsp_init(n_prods: int, n_groups: int) -> WkDbspState = {
-    row_mult: for _i in 0..<n_prods { 0 },
-    group_sum: for _i in 0..<n_groups { 0 },
-    group_cnt: for _i in 0..<n_groups { 0 },
-    waves: 0,
+  row_mult: for _i in 0..<n_prods { 0 },
+  group_sum: for _i in 0..<n_groups { 0 },
+  group_cnt: for _i in 0..<n_groups { 0 },
+  waves: 0,
 };
 
-// Incremental Z-set wave update: strictly `O(|delta|)` touching only changed products & groups.
+/// Applies one incremental Z-set delta wave (`delta_prods`, `delta_weights`) onto [st] in `O(|delta|)`.
 wk_dbsp_apply_wave(
-    st: WkDbspState,
-    dim_price: [int],
-    dim_group: [int],
-    delta_prods: [int],
-    delta_weights: [int],
+  st: WkDbspState,
+  dim_price: [int],
+  dim_group: [int],
+  delta_prods: [int],
+  delta_weights: [int],
 ) -> WkDbspState {
-    local dlen = delta_prods.len();
-    local n_prods = dim_price.len();
-    local n_groups = st.group_sum.len();
-    if delta_weights.len() != dlen || dim_group.len() != n_prods || st.row_mult.len() != n_prods {
-        st
-    } else {
-        local lp = loop i {
-            initial mult = st.row_mult;
-            initial gsum = st.group_sum;
-            initial gcnt = st.group_cnt;
-            while i < dlen;
-            local p = gd_gi(delta_prods, i);
-            local w = gd_gi(delta_weights, i);
-            if p >= 0 && p < n_prods && w != 0 {
-                local g = gd_gi(dim_group, p);
-                local price = gd_gi(dim_price, p);
-                mult' = gd_si(mult, p, gd_gi(mult, p) + w);
-                if g >= 0 && g < n_groups {
-                    gsum' = gd_si(gsum, g, gd_gi(gsum, g) + w * price);
-                    gcnt' = gd_si(gcnt, g, gd_gi(gcnt, g) + w);
-                } else {
-                    gsum' = gsum;
-                    gcnt' = gcnt;
-                }
-            } else {
-                mult' = mult;
-                gsum' = gsum;
-                gcnt' = gcnt;
-            }
+  dlen = delta_prods.len();
+  n_prods = dim_price.len();
+  n_groups = st.group_sum.len();
+  if delta_weights.len() != dlen || dim_group.len() != n_prods || st.row_mult.len() != n_prods { st } else {
+    lp = loop i {
+      initial .mult = st.row_mult;
+      initial .gsum = st.group_sum;
+      initial .gcnt = st.group_cnt;
+      while i < dlen;
+      p = gd_gi(delta_prods, i);
+      w = gd_gi(delta_weights, i);
+      if p >= 0 && p < n_prods && w != 0 {
+        g = gd_gi(dim_group, p);
+        price = gd_gi(dim_price, p);
+        mult' = gd_si(mult, p, gd_gi(mult, p) + w);
+        if g >= 0 && g < n_groups {
+          gsum' = gd_si(gsum, g, gd_gi(gsum, g) + w * price);
+          gcnt' = gd_si(gcnt, g, gd_gi(gcnt, g) + w);
         };
-        { row_mult: lp.mult, group_sum: lp.gsum, group_cnt: lp.gcnt, waves: st.waves + 1 }
-    }
+      };
+    };
+    { row_mult: lp.mult, group_sum: lp.gsum, group_cnt: lp.gcnt, waves: st.waves + 1 }
+  }
 }
 
-// Full batch reference re-aggregation over materialized multiplicities.
+/// Full batch reference re-aggregation over materialized multiplicities [mult] across [n_groups] groups.
 wk_dbsp_batch_ref(dim_price: [int], dim_group: [int], n_groups: int, mult: [int]) -> WkDbspState {
-    local n_prods = dim_price.len();
-    if dim_group.len() != n_prods || mult.len() != n_prods || n_groups < 0 {
-        wk_dbsp_init(0, 0)
-    } else {
-        local lp = loop p {
-            initial gsum = for _i in 0..<n_groups { 0 };
-            initial gcnt = for _i in 0..<n_groups { 0 };
-            while p < n_prods;
-            local m = gd_gi(mult, p);
-            local g = gd_gi(dim_group, p);
-            if m != 0 && g >= 0 && g < n_groups {
-                gsum' = gd_si(gsum, g, gd_gi(gsum, g) + m * gd_gi(dim_price, p));
-                gcnt' = gd_si(gcnt, g, gd_gi(gcnt, g) + m);
-            } else {
-                gsum' = gsum;
-                gcnt' = gcnt;
-            }
-        };
-        { row_mult: mult, group_sum: lp.gsum, group_cnt: lp.gcnt, waves: 0 }
-    }
+  n_prods = dim_price.len();
+  if dim_group.len() != n_prods || mult.len() != n_prods || n_groups < 0 { wk_dbsp_init(0, 0) } else {
+    lp = loop p {
+      initial .gsum = for _i in 0..<n_groups { 0 };
+      initial .gcnt = for _i in 0..<n_groups { 0 };
+      while p < n_prods;
+      m = gd_gi(mult, p);
+      g = gd_gi(dim_group, p);
+      if m != 0 && g >= 0 && g < n_groups {
+        gsum' = gd_si(gsum, g, gd_gi(gsum, g) + m * gd_gi(dim_price, p));
+        gcnt' = gd_si(gcnt, g, gd_gi(gcnt, g) + m);
+      };
+    };
+    { row_mult: mult, group_sum: lp.gsum, group_cnt: lp.gcnt, waves: 0 }
+  }
 }
 
-// Returns `1` iff both states have identical `group_sum` and `group_cnt` across all groups.
+/// Returns `1` iff [a] and [b] have identical `group_sum` and `group_cnt` across all groups, else `0`.
 wk_dbsp_equal(a: WkDbspState, b: WkDbspState) -> int {
-    local ng = a.group_sum.len();
-    if ng != b.group_sum.len() {
-        0
-    } else {
-        local lp = loop i {
-            initial ok = 1;
-            while i < ng && ok == 1;
-            ok' = if gd_gi(a.group_sum, i) == gd_gi(b.group_sum, i)
-                && gd_gi(a.group_cnt, i) == gd_gi(b.group_cnt, i) { 1 } else { 0 };
-        };
-        lp.ok
-    }
+  ng = a.group_sum.len();
+  if ng != b.group_sum.len() { 0 } else {
+    loop i {
+      initial .ok = 1;
+      while i < ng && ok == 1;
+      ok' = if gd_gi(a.group_sum, i) == gd_gi(b.group_sum, i)
+        && gd_gi(a.group_cnt, i) == gd_gi(b.group_cnt, i) then 1 else 0;
+    }.ok
+  }
 }
 
+/// Verifies [wk_dag_schedule] shortest/critical paths, [#cycleDetected], and incremental-vs-batch DBSP
+/// parity.
 gd_self_check() -> int {
-    local dag = wk_dag_schedule(4, [0, 0, 1, 2], [1, 2, 3, 3], [2, 5, 4, 1]) else #cycleDetected -> WkDagReport();
-    local cyc = (wk_dag_schedule(2, [0, 1], [1, 0], [1, 1]) else #cycleDetected -> WkDagReport(topo_len: -1)).topo_len;
-    local ok_dag = if dag.topo_len == 4 && dag.shortest_sink == 6 && dag.makespan == 6 && cyc == -1 { 1 } else { 0 };
-    local dp = [10, 20, 30, 40];
-    local dg = [0, 1, 0, 1];
-    local st1 = wk_dbsp_apply_wave(wk_dbsp_init(4, 2), dp, dg, [0, 1, 2], [1, 2, 1]);
-    local st2 = wk_dbsp_apply_wave(st1, dp, dg, [1, 3], [-1, 1]);
-    local ok_dbsp = wk_dbsp_equal(st2, wk_dbsp_batch_ref(dp, dg, 2, st2.row_mult));
-    ok_dag * 10 + ok_dbsp
+  dag = wk_dag_schedule(4, [0, 0, 1, 2], [1, 2, 3, 3], [2, 5, 4, 1]) else #cycleDetected -> WkDagReport();
+  cyc = (wk_dag_schedule(2, [0, 1], [1, 0], [1, 1])
+    else #cycleDetected -> WkDagReport(topo_len: -1)).topo_len;
+  ok_dag = if dag.topo_len == 4 && dag.shortest_sink == 6 && dag.makespan == 6 && cyc == -1 then 1 else 0;
+  dp = [10, 20, 30, 40];
+  dg = [0, 1, 0, 1];
+  st1 = wk_dbsp_apply_wave(wk_dbsp_init(4, 2), dp, dg, [0, 1, 2], [1, 2, 1]);
+  st2 = wk_dbsp_apply_wave(st1, dp, dg, [1, 3], [-1, 1]);
+  ok_dbsp = wk_dbsp_equal(st2, wk_dbsp_batch_ref(dp, dg, 2, st2.row_mult));
+  ok_dag * 10 + ok_dbsp
 }
 
+/// Entry point invoking [gd_self_check].
 main() -> int = gd_self_check();

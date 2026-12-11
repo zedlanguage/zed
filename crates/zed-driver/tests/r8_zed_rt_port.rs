@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use zed_check::CheckConfig;
+use zed_check::{CheckConfig, check_module_source_with_config};
 use zed_codegen::ffi_call::{extract_elf_rpaths, extract_elf_symbol_records};
 use zed_codegen::{
     AotConfig, AotOutputMode, COMPILER_SYMBOL_DENYLIST, JitConfig, JitModule, LinkConfig, OptLevel,
@@ -30,15 +30,17 @@ use zed_codegen::{
 };
 use zed_driver::{
     CompileConfig, CompiledUnit, DiagFormat, MAX_STANDALONE_AOT_BYTES, OracleConfig, PackageConfig,
-    compile_source, format_source, format_word_canonical, format_word_surface, inspect_elf64,
-    link_workspace_to_source, load_workspace_from_file, render_diagnostics, verify_differential,
+    SyntaxMode, compile_source_with_mode, format_source_verified_with_mode,
+    format_source_with_mode, format_word_canonical, format_word_surface, inspect_elf64,
+    link_workspace_to_source, load_workspace_from_file, render_diagnostics,
+    verify_differential_with_mode,
 };
 use zed_rt::{
     DEFAULT_STACK_LIMIT, ObjTag, OwnedWord, RcHeader, RtContext, Word, builtin_atom, object_layout,
     tag,
 };
 use zed_span::FileId;
-use zed_syntax::parse_module;
+use zed_syntax::parse_module_with_mode;
 
 type TestRes = Result<(), Box<dyn Error>>;
 
@@ -77,9 +79,25 @@ fn read_zed_file(rel: &str) -> Result<String, Box<dyn Error>> {
     Ok(fs::read_to_string(&path)?)
 }
 
-fn link_rt_source(tag_name: &str, src: &str) -> Result<String, Box<dyn Error>> {
+fn detect_entry_mode(src: &str) -> SyntaxMode {
+    let mut interner = zed_intern::Interner::new();
+    if parse_module_with_mode(FileId(0), src, &mut interner, SyntaxMode::DotAssign)
+        .errors
+        .is_empty()
+    {
+        SyntaxMode::DotAssign
+    } else {
+        SyntaxMode::Legacy
+    }
+}
+
+fn link_rt_source(
+    tag_name: &str,
+    src: &str,
+    entry_mode: SyntaxMode,
+) -> Result<(String, SyntaxMode), Box<dyn Error>> {
     if !src.contains("import libzed.") {
-        return Ok(src.to_owned());
+        return Ok((src.to_owned(), entry_mode));
     }
     let mut imports: Vec<&str> = Vec::new();
     let mut body = String::with_capacity(src.len());
@@ -99,33 +117,67 @@ fn link_rt_source(tag_name: &str, src: &str) -> Result<String, Box<dyn Error>> {
     fs::write(tmp.path().join("zed.manifest"), "version = \"0.1.0\";\n")?;
     let entry = tmp.path().join("entry.zed");
     fs::write(&entry, assembled)?;
-    let ws = load_workspace_from_file(&entry, &PackageConfig::default())?;
+    let pkg = PackageConfig {
+        syntax_mode: entry_mode,
+        ..PackageConfig::default()
+    };
+    let ws = load_workspace_from_file(&entry, &pkg)?;
     assert!(
         !ws.has_errors(),
         "[{tag_name}] workspace load errors:\n{}",
         render_diagnostics(ws.diagnostics.as_slice(), &ws.sources, DiagFormat::Plain)
     );
-    Ok(link_workspace_to_source(&ws))
+    let mut linked = link_workspace_to_source(&ws);
+    if entry_mode == SyntaxMode::Legacy && ws.syntax_mode == SyntaxMode::DotAssign {
+        // Bridge legacy loop exports in `clif_shim.zed` when linked with DotAssign `libzed`.
+        linked = linked
+            .replace("initial sum = 0;", "initial .sum = 0;")
+            .replace("initial digest = 17;", "initial .digest = 17;");
+    }
+    Ok((linked, ws.syntax_mode))
 }
 
-fn compile_checked_default(name: &str, src: &str) -> Result<CompiledUnit, Box<dyn Error>> {
-    assert_eq!(CheckConfig::default(), CheckConfig::UNIFORM_BLOCKS);
+fn compile_checked_with_mode(
+    name: &str,
+    src: &str,
+    mode: SyntaxMode,
+) -> Result<CompiledUnit, Box<dyn Error>> {
     let mut interner = zed_intern::Interner::new();
-    let parsed = parse_module(FileId(0), src, &mut interner);
+    let parsed = parse_module_with_mode(FileId(0), src, &mut interner, mode);
     assert!(
         parsed.errors.is_empty(),
         "[{name}] parse errors: {:?}",
         parsed.errors
     );
-    let fmt1 = format_source(name, src)?;
-    let fmt2 = format_source(name, &fmt1.formatted)?;
+    let fmt1 = format_source_with_mode(name, src, mode)?;
+    let fmt2 = format_source_with_mode(name, &fmt1.formatted, mode)?;
     assert_eq!(
         fmt1.formatted, fmt2.formatted,
         "[{name}] formatter not idempotent"
     );
+    if mode == SyntaxMode::DotAssign {
+        let verified = format_source_verified_with_mode(name, src, SyntaxMode::DotAssign)?;
+        assert!(!verified.changed, "[{name}] CanonFmt(DotAssign) drift");
+    }
 
-    let linked = link_rt_source("compile", src)?;
-    let unit = compile_source(name, &linked, CompileConfig::default())?;
+    let (linked, eff_mode) = link_rt_source("compile", src, mode)?;
+    let check_cfg = match eff_mode {
+        SyntaxMode::DotAssign => CheckConfig::DOT_ASSIGN,
+        SyntaxMode::Legacy => CheckConfig::UNIFORM_BLOCKS,
+    };
+    let mut ci = zed_intern::Interner::new();
+    let (pc, rc, tc) = check_module_source_with_config(FileId(0), &linked, &mut ci, check_cfg);
+    assert!(
+        pc.errors.is_empty()
+            && rc.errors.is_empty()
+            && tc.diags.error_count() == 0
+            && tc.diags.warning_count() == 0,
+        "[{name}] check diagnostics under {check_cfg:?}: {:?} {:?} {:?}",
+        pc.errors,
+        rc.errors,
+        tc.diags.as_slice()
+    );
+    let unit = compile_source_with_mode(name, &linked, CompileConfig::default(), eff_mode)?;
     assert!(
         !unit.has_errors() && unit.diagnostics.as_slice().is_empty(),
         "[{name}] zed-check diagnostics:\n{}",
@@ -134,10 +186,15 @@ fn compile_checked_default(name: &str, src: &str) -> Result<CompiledUnit, Box<dy
     Ok(unit)
 }
 
-fn verify_four_way_and_elf_audit(tag_name: &str, src: &str, expected: &str) -> TestRes {
-    let unit = compile_checked_default(&format!("{tag_name}.zed"), src)?;
-    let linked = link_rt_source(tag_name, src)?;
-    let rep = verify_differential(tag_name, &linked, &OracleConfig::default())?;
+fn verify_four_way_and_elf_audit(
+    tag_name: &str,
+    src: &str,
+    expected: &str,
+    mode: SyntaxMode,
+) -> TestRes {
+    let unit = compile_checked_with_mode(&format!("{tag_name}.zed"), src, mode)?;
+    let (linked, eff_mode) = link_rt_source(tag_name, src, mode)?;
+    let rep = verify_differential_with_mode(tag_name, &linked, &OracleConfig::default(), eff_mode)?;
     assert_eq!(rep.max_check_executions, 1, "[{tag_name}] duplicated check");
     assert_eq!(rep.kernel_canonical, expected, "[{tag_name}] kernel");
     assert_eq!(rep.jit_pre_pe_canonical, expected, "[{tag_name}] pre-PE");
@@ -254,19 +311,19 @@ fn call_jit_canon(
 #[test]
 fn libzed_zed_passes_uniform_blocks_and_four_way_parity() -> TestRes {
     let src = read_zed_file("zed/rt/libzed.zed")?;
-    verify_four_way_and_elf_audit("r8_libzed", &src, "int:8078")
+    verify_four_way_and_elf_audit("r8_libzed", &src, "int:8078", SyntaxMode::DotAssign)
 }
 
 #[test]
 fn clif_shim_zed_passes_uniform_blocks_and_four_way_parity() -> TestRes {
     let src = read_zed_file("zed/compiler/clif_shim.zed")?;
-    verify_four_way_and_elf_audit("r8_clif_shim", &src, "int:46288")
+    verify_four_way_and_elf_audit("r8_clif_shim", &src, "int:46288", detect_entry_mode(&src))
 }
 
 #[test]
 fn libzed_zed_jit_matches_rust_zed_rt_abi_and_invariants() -> TestRes {
     let src = read_zed_file("zed/rt/libzed.zed")?;
-    let unit = compile_checked_default("libzed.zed", &src)?;
+    let unit = compile_checked_with_mode("libzed.zed", &src, SyntaxMode::DotAssign)?;
     let jit = compile_unit_jit(&unit)?;
     let mut ctx = RtContext::new(DEFAULT_STACK_LIMIT);
 
@@ -451,7 +508,7 @@ fn libzed_zed_jit_matches_rust_zed_rt_abi_and_invariants() -> TestRes {
 #[test]
 fn clif_shim_zed_jit_matches_rust_rt_manifest_and_fail_closed() -> TestRes {
     let src = read_zed_file("zed/compiler/clif_shim.zed")?;
-    let unit = compile_checked_default("clif_shim.zed", &src)?;
+    let unit = compile_checked_with_mode("clif_shim.zed", &src, detect_entry_mode(&src))?;
     let jit = compile_unit_jit(&unit)?;
     let mut ctx = RtContext::new(DEFAULT_STACK_LIMIT);
 
@@ -624,10 +681,10 @@ fn clif_shim_zed_jit_matches_rust_rt_manifest_and_fail_closed() -> TestRes {
 #[test]
 fn combined_libzed_and_clif_shim_compose_with_four_way_parity() -> TestRes {
     let libzed = read_zed_file("zed/rt/libzed.zed")?;
-    let clif = link_rt_source(
-        "r8_combined_clif",
-        &read_zed_file("zed/compiler/clif_shim.zed")?,
-    )?;
+    let clif_raw = read_zed_file("zed/compiler/clif_shim.zed")?;
+    let (clif_linked, clif_mode) =
+        link_rt_source("r8_combined_clif", &clif_raw, detect_entry_mode(&clif_raw))?;
+    assert_eq!(clif_mode, SyntaxMode::DotAssign);
     let strip_main = |src: &str| -> String {
         src.lines()
             .filter(|l| !l.trim_start().starts_with("main()"))
@@ -635,11 +692,16 @@ fn combined_libzed_and_clif_shim_compose_with_four_way_parity() -> TestRes {
             .join("\n")
     };
     let combined = format!(
-        "{}\n\n{}\n\nmain() -> int {{\n    local rt = libzed_self_check();\n    local cl = clif_shim_self_check();\n    local sim = libzed_bench_sim_linear(32);\n    local ser = clif_bench_serialize_linear(32);\n    (rt + cl + (sim mod 1000) + (ser mod 1000)) mod 1000000007\n}}\n",
+        "{}\n\n{}\n\nmain() -> int {{\n  rt = libzed_self_check();\n  cl = clif_shim_self_check();\n  sim = libzed_bench_sim_linear(32);\n  ser = clif_bench_serialize_linear(32);\n  (rt + cl + sim mod 1000 + ser mod 1000) mod 1000000007\n}}\n",
         strip_main(&libzed),
-        strip_main(&clif)
+        strip_main(&clif_linked)
     );
-    let rep = verify_differential("r8_combined_rt_clif", &combined, &OracleConfig::default())?;
+    let rep = verify_differential_with_mode(
+        "r8_combined_rt_clif",
+        &combined,
+        &OracleConfig::default(),
+        SyntaxMode::DotAssign,
+    )?;
     assert_eq!(rep.max_check_executions, 1);
     assert!(rep.aot_size_bytes < MAX_STANDALONE_AOT_BYTES);
     assert_eq!(rep.kernel_canonical, rep.jit_pre_pe_canonical);

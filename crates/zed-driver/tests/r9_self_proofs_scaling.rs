@@ -22,7 +22,7 @@ use zed_benchkit::{
     ScalingReport, WorkExpectation, WorkMetric, check_scaling, check_scaling_fresh,
 };
 use zed_codegen::{JitConfig, JitModule, OptLevel};
-use zed_driver::{CompileConfig, CompiledUnit, compile_source};
+use zed_driver::{CompileConfig, CompiledUnit, SyntaxMode, compile_source_with_mode};
 use zed_intern::SymId;
 use zed_rt::{DEFAULT_STACK_LIMIT, OwnedWord, RtContext};
 
@@ -45,7 +45,8 @@ struct CompiledUnitJit {
 
 impl CompiledUnitJit {
     fn compile_src(name: &str, src: &str) -> Result<Self, Box<dyn Error>> {
-        let unit = compile_source(name, src, CompileConfig::default())?;
+        let unit =
+            compile_source_with_mode(name, src, CompileConfig::default(), SyntaxMode::DotAssign)?;
         assert!(!unit.has_errors(), "compile errors in `{name}`");
         let elab = unit.elaborated().ok_or("missing elaborated unit")?;
         let cfg = JitConfig {
@@ -291,9 +292,9 @@ fn r9_self_proofs_pmu_scaling_and_negative_controls() -> TestRes {
         read_stripped("zed/verify/self_proofs/checker_invariants.zed")?,
         r#"
 sp_bench_trace_and_checker(n: int) -> int {
-    local r1 = to_bench_verify_linear(n);
-    local r2 = ci_bench_self_proofs_linear(n);
-    if r1 > 0 && r2 > 0 { r1 + r2 } else { -1 }
+  r1 = to_bench_verify_linear(n);
+  r2 = ci_bench_self_proofs_linear(n);
+  if r1 > 0 && r2 > 0 then r1 + r2 else -1
 }
 main() -> int = sp_bench_trace_and_checker(8);
 "#
@@ -305,35 +306,33 @@ main() -> int = sp_bench_trace_and_checker(8);
         read_stripped("zed/verify/self_proofs/llvm_oracle.zed")?,
         r#"
 sp_bench_oracle_and_release(n: int) -> int {
-    local count = if n < 4 { 4 } else { n };
-    local tr = loop {
-        initial i = 0;
-        initial ks: Vec(int) = [];
-        initial los: Vec(int) = [];
-        initial his: Vec(int) = [];
-        initial fas: Vec(int) = [];
-        initial sym_o: Vec(int) = [0];
-        initial sym_b: Vec(int) = [];
-        initial man: Vec(int) = [];
-        while i < count;
-        ks' = ks.push(if (i mod 4) == 0 { 1 } else { 0 });
-        los' = los.push(i * 13 + 7);
-        his' = his.push(if (i mod 4) == 0 { 2147483648 } else { 0 });
-        fas' = fas.push(0);
-        sym_b' = sym_b.push(102).push(110).push(95).push(97 + (i mod 20));
-        sym_o' = sym_o.push(sym_b.len + 4);
-        man' = man.push(65 + (i mod 26)).push(48 + (i mod 10)).push(44).push(32);
-        i' = i + 1;
-    };
-    local empty_v: Vec(int) = [];
-    local ov = lo_compare_traces(0, tr.ks, tr.los, tr.his, tr.fas, 0, tr.ks, tr.los, tr.his, tr.fas, empty_v);
-    local mdig = rp_blake3_256(tr.man);
-    local rv = rp_verify_release_pkg(
-        [127, 69, 76, 70, 2, 1, 1, 0], [1, 5, 6], 0, 524288,
-        tr.sym_o, tr.sym_b, [0], empty_v, 0, 0, 0, 493, 12,
-        tr.man, mdig, mdig, mdig
-    );
-    if ov.status == 0 && rv.status == 0 { ov.steps_matched + rv.symbols_checked } else { -1 }
+  count = if n < 4 then 4 else n;
+  tr = loop i {
+    initial .ks: Vec(int) = [];
+    initial .los: Vec(int) = [];
+    initial .his: Vec(int) = [];
+    initial .fas: Vec(int) = [];
+    initial .sym_o: Vec(int) = [0];
+    initial .sym_b: Vec(int) = [];
+    initial .man: Vec(int) = [];
+    while i < count;
+    ks' = ks.push(if i mod 4 == 0 then 1 else 0);
+    los' = los.push(i * 13 + 7);
+    his' = his.push(if i mod 4 == 0 then 2147483648 else 0);
+    fas' = fas.push(0);
+    sym_b' = sym_b.push(102).push(110).push(95).push(97 + i mod 20);
+    sym_o' = sym_o.push(sym_b.len + 4);
+    man' = man.push(65 + i mod 26).push(48 + i mod 10).push(44).push(32);
+  };
+  empty_v: Vec(int) = [];
+  ov = lo_compare_traces(0, tr.ks, tr.los, tr.his, tr.fas, 0, tr.ks, tr.los, tr.his, tr.fas, empty_v);
+  mdig = rp_blake3_256(tr.man);
+  rv = rp_verify_release_pkg(
+    [127, 69, 76, 70, 2, 1, 1, 0], [1, 5, 6], 0, 524288,
+    tr.sym_o, tr.sym_b, [0], empty_v, 0, 0, 0, 493, 12,
+    tr.man, mdig, mdig, mdig
+  );
+  if ov.status == 0 && rv.status == 0 then ov.steps_matched + rv.symbols_checked else -1
 }
 main() -> int = sp_bench_oracle_and_release(8);
 "#

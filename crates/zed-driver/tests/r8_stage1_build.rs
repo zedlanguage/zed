@@ -15,13 +15,14 @@ use zed_codegen::ffi_call::extract_elf_rpaths;
 use zed_codegen::{COMPILER_SYMBOL_DENYLIST, check_standalone_elf};
 use zed_driver::{
     BuildConfig, CompileConfig, DiagFormat, MAX_STANDALONE_AOT_BYTES, OracleConfig, PackageConfig,
-    RunConfig, build_aot, build_workspace_aot, compile_source, compile_workspace_file,
-    inspect_elf64, run_workspace_jit, verify_differential,
+    RunConfig, SyntaxMode, build_aot, build_workspace_aot, compile_source_with_mode,
+    compile_workspace_file, inspect_elf64, run_workspace_jit, verify_differential,
+    verify_differential_with_mode,
 };
 use zed_hash::Hasher;
 use zed_intern::Interner;
 use zed_span::FileId;
-use zed_syntax::{format_module, parse_module};
+use zed_syntax::{format_module_with_mode, parse_module_with_mode};
 
 type TestRes = Result<(), Box<dyn Error>>;
 
@@ -172,14 +173,15 @@ fn audit_elf_strict(tag: &str, elf_bytes: &[u8]) -> TestRes {
 }
 
 fn assert_4way(tag: &str, src: &str, want: &str) -> TestRes {
-    let rep = verify_differential(tag, src, &OracleConfig::default())?;
+    let rep =
+        verify_differential_with_mode(tag, src, &OracleConfig::default(), SyntaxMode::DotAssign)?;
     assert_eq!(rep.kernel_canonical, rep.jit_pre_pe_canonical);
     assert_eq!(rep.jit_pre_pe_canonical, rep.jit_post_pe_canonical);
     assert_eq!(rep.jit_post_pe_canonical, rep.aot_canonical);
     assert_eq!(rep.aot_canonical, want, "[{tag}] unexpected result");
     assert!(rep.max_check_executions <= 1);
     assert!(rep.aot_size_bytes < MAX_STANDALONE_AOT_BYTES);
-    let unit = compile_source(tag, src, CompileConfig::default())?;
+    let unit = compile_source_with_mode(tag, src, CompileConfig::default(), SyntaxMode::DotAssign)?;
     let dir = temp_dir(tag)?;
     let built = build_aot(&unit, &BuildConfig::new(dir.join("aot_audit_bin")))?;
     let elf_bytes = fs::read(&built.binary.path)?;
@@ -422,18 +424,18 @@ fn collect_disk_catalog() -> Result<(Vec<DiskUnitInfo>, String, String), Box<dyn
 
 fn zed_unpack_units_fn() -> &'static str {
     r#"local unpack_units(raw: [int]) -> [S1UnitDigest] = {
-    local n = raw.len div 5;
-    local m = 4294967295;
-    local sim = loop i {
+    n = raw.len div 5;
+    m = 4294967295;
+    sim = loop i {
         while i < n;
-        initial out: [S1UnitDigest] = [];
-        local b = i * 5;
-        local meta = raw[b] else #outOfBounds -> 1;
-        local q0 = raw[b + 1] else #outOfBounds -> 0;
-        local q1 = raw[b + 2] else #outOfBounds -> 0;
-        local q2 = raw[b + 3] else #outOfBounds -> 0;
-        local q3 = raw[b + 4] else #outOfBounds -> 0;
-        local hx = s1_b3_words_to_hex_bytes([
+        initial .out: [S1UnitDigest] = [];
+        b = i * 5;
+        meta = raw[b] else #outOfBounds -> 1;
+        q0 = raw[b + 1] else #outOfBounds -> 0;
+        q1 = raw[b + 2] else #outOfBounds -> 0;
+        q2 = raw[b + 3] else #outOfBounds -> 0;
+        q3 = raw[b + 4] else #outOfBounds -> 0;
+        hx = s1_b3_words_to_hex_bytes([
             bitAnd(q0, m), bitAnd(shr(q0, 32), m), bitAnd(q1, m), bitAnd(shr(q1, 32), m),
             bitAnd(q2, m), bitAnd(shr(q2, 32), m), bitAnd(q3, m), bitAnd(shr(q3, 32), m),
         ]);
@@ -450,21 +452,21 @@ fn verify_one_stage1_module(rel: &str) -> Result<String, Box<dyn Error>> {
     let loc = src.lines().count();
     assert!(loc <= 500, "{rel} exceeds 500 LOC ({loc})");
     let mut i1 = Interner::new();
-    let p1 = parse_module(FileId(0), &src, &mut i1);
+    let p1 = parse_module_with_mode(FileId(0), &src, &mut i1, SyntaxMode::DotAssign);
     assert!(
         p1.errors.is_empty() && !p1.top_decls.is_empty(),
         "{rel}: {:?}",
         p1.errors
     );
-    let fmt1 = format_module(&p1.arena, &i1, &p1.top_decls);
+    let fmt1 = format_module_with_mode(&p1.arena, &i1, &p1.top_decls, SyntaxMode::DotAssign);
     let mut i2 = Interner::new();
-    let p2 = parse_module(FileId(1), &fmt1, &mut i2);
+    let p2 = parse_module_with_mode(FileId(1), &fmt1, &mut i2, SyntaxMode::DotAssign);
     assert!(p2.errors.is_empty(), "{rel} re-parse: {:?}", p2.errors);
-    let fmt2 = format_module(&p2.arena, &i2, &p2.top_decls);
+    let fmt2 = format_module_with_mode(&p2.arena, &i2, &p2.top_decls, SyntaxMode::DotAssign);
     assert_eq!(fmt1, fmt2, "{rel} formatter is not idempotent");
     let mut ci = Interner::new();
     let (pc, rc, tc) =
-        check_module_source_with_config(FileId(0), &src, &mut ci, CheckConfig::UNIFORM_BLOCKS);
+        check_module_source_with_config(FileId(0), &src, &mut ci, CheckConfig::DOT_ASSIGN);
     assert!(
         pc.errors.is_empty()
             && rc.errors.is_empty()
@@ -475,7 +477,8 @@ fn verify_one_stage1_module(rel: &str) -> Result<String, Box<dyn Error>> {
         rc.errors,
         tc.diags.as_slice()
     );
-    let compiled = compile_source(rel, &src, CompileConfig::default())?;
+    let compiled =
+        compile_source_with_mode(rel, &src, CompileConfig::default(), SyntaxMode::DotAssign)?;
     assert!(
         !compiled.has_errors(),
         "{rel} compile errors:\n{}",
@@ -496,7 +499,7 @@ fn r8_stage1_all_modules_parse_format_check_and_disk_catalog() -> TestRes {
         FileId(0),
         &assembled,
         &mut comb_i,
-        CheckConfig::UNIFORM_BLOCKS,
+        CheckConfig::DOT_ASSIGN,
     );
     assert!(
         cp.errors.is_empty()
@@ -518,37 +521,37 @@ fn r8_stage1_all_modules_parse_format_check_and_disk_catalog() -> TestRes {
 
 const MANIFEST_HARNESS_BODY: &str = r#"
 main() -> [int] = {
-    local c1 = if s1_b3_raw_bytes_to_hex(Bytes()) == __H_EMPTY__ { 1 } else { 0 };
-    local c2 = if s1_b3_raw_bytes_to_hex(Bytes(97, 98, 99)) == __H_ABC__ { 1 } else { 0 };
-    local c3 = if s1_b3_words_to_hex_bytes(s1_b3_hash_bytes(__A1024__)) == __H_1024__ { 1 } else { 0 };
-    local c4 = if s1_b3_words_to_hex_bytes(s1_b3_hash_bytes(__A1025__)) == __H_1025__ { 1 } else { 0 };
-    local c5 = if s1_b3_words_to_hex_bytes(s1_b3_hash_bytes(__A2100__)) == __H_2100__ { 1 } else { 0 };
-    local c6 = match s1_validate_unit_graph(s1_compiler_unit_count(), s1_compiler_unit_layers(), s1_compiler_dep_edges()) { #s1GraphOk(t) -> if t.len == 25 { 1 } else { 0 }, #s1GraphInvalid(_) -> 0 };
-    local c7 = match s1_validate_unit_graph(2, [0, 0], [(0, 1), (1, 0)]) { #s1GraphInvalid(r) -> if r == 2 { 1 } else { 0 }, #s1GraphOk(_) -> 0 };
-    local c8 = match s1_validate_unit_graph(2, [0, 1], [(0, 1)]) { #s1GraphInvalid(c) -> if c == -3 { 1 } else { 0 }, #s1GraphOk(_) -> 0 };
-    local c9 = match s1_validate_unit_graph(2, [0, 1], [(1, 0), (1, 0)]) { #s1GraphInvalid(c) -> if c == -3 { 1 } else { 0 }, #s1GraphOk(_) -> 0 };
-    local units = __UNITS__;
-    local c10 = match s1_compute_source_manifest(units, __LZ__) { #s1ManifestOk(h) -> if h == __MAN__ { 1 } else { 0 }, #s1ManifestTampered(_) -> 0 };
-    local tamp_u = units.set(7, S1UnitDigest(unit_id: 7, layer: 1, loc: 50, expected_hex: __BAD__, actual_hex: __LZ__)) else #outOfBounds -> units;
-    local c11 = match s1_compute_source_manifest(tamp_u, __LZ__) { #s1ManifestTampered(i) -> if i == 7 { 1 } else { 0 }, #s1ManifestOk(_) -> 0 };
-    local clean_syms = [Bytes(122, 101, 100, 95, 114, 116, 95, 97, 108, 108, 111, 99), Bytes(122, 101, 100, 95, 114, 116, 95, 112, 118, 101, 99, 95, 112, 117, 115, 104)];
-    local dirty_syms = [Bytes(67, 114, 97, 110, 101, 108, 105, 102, 116, 95, 106, 105, 116), Bytes(90, 69, 68, 95, 75, 69, 82, 78, 69, 76, 95, 101, 118, 97, 108), Bytes(101, 109, 105, 116, 95, 100, 119, 97, 114, 102, 53)];
-    local c12 = if s1_audit_runtime_symbols(clean_syms) == 0 && s1_audit_runtime_symbols(dirty_syms) == 3 { 1 } else { 0 };
-    local c13 = if s1_int_to_dec(-9223372036854775807 - 1) == "-9223372036854775808" { 1 } else { 0 };
-    local c14 = if s1_json_escape_bytes(Bytes(34, 92, 8, 12, 10, 13, 9, 1)) == "\\\"\\\\\\b\\f\\n\\r\\t\\u0001" { 1 } else { 0 };
-    local good_chk = Stage1HermeticCheck(
+    c1 = if s1_b3_raw_bytes_to_hex(Bytes()) == __H_EMPTY__ { 1 } else { 0 };
+    c2 = if s1_b3_raw_bytes_to_hex(Bytes(97, 98, 99)) == __H_ABC__ { 1 } else { 0 };
+    c3 = if s1_b3_words_to_hex_bytes(s1_b3_hash_bytes(__A1024__)) == __H_1024__ { 1 } else { 0 };
+    c4 = if s1_b3_words_to_hex_bytes(s1_b3_hash_bytes(__A1025__)) == __H_1025__ { 1 } else { 0 };
+    c5 = if s1_b3_words_to_hex_bytes(s1_b3_hash_bytes(__A2100__)) == __H_2100__ { 1 } else { 0 };
+    c6 = match s1_validate_unit_graph(s1_compiler_unit_count(), s1_compiler_unit_layers(), s1_compiler_dep_edges()) { #s1GraphOk(t) -> if t.len == 25 { 1 } else { 0 }, #s1GraphInvalid(_) -> 0 };
+    c7 = match s1_validate_unit_graph(2, [0, 0], [(0, 1), (1, 0)]) { #s1GraphInvalid(r) -> if r == 2 { 1 } else { 0 }, #s1GraphOk(_) -> 0 };
+    c8 = match s1_validate_unit_graph(2, [0, 1], [(0, 1)]) { #s1GraphInvalid(c) -> if c == -3 { 1 } else { 0 }, #s1GraphOk(_) -> 0 };
+    c9 = match s1_validate_unit_graph(2, [0, 1], [(1, 0), (1, 0)]) { #s1GraphInvalid(c) -> if c == -3 { 1 } else { 0 }, #s1GraphOk(_) -> 0 };
+    units = __UNITS__;
+    c10 = match s1_compute_source_manifest(units, __LZ__) { #s1ManifestOk(h) -> if h == __MAN__ { 1 } else { 0 }, #s1ManifestTampered(_) -> 0 };
+    tamp_u = units.set(7, S1UnitDigest(unit_id: 7, layer: 1, loc: 50, expected_hex: __BAD__, actual_hex: __LZ__)) else #outOfBounds -> units;
+    c11 = match s1_compute_source_manifest(tamp_u, __LZ__) { #s1ManifestTampered(i) -> if i == 7 { 1 } else { 0 }, #s1ManifestOk(_) -> 0 };
+    clean_syms = [Bytes(122, 101, 100, 95, 114, 116, 95, 97, 108, 108, 111, 99), Bytes(122, 101, 100, 95, 114, 116, 95, 112, 118, 101, 99, 95, 112, 117, 115, 104)];
+    dirty_syms = [Bytes(67, 114, 97, 110, 101, 108, 105, 102, 116, 95, 106, 105, 116), Bytes(90, 69, 68, 95, 75, 69, 82, 78, 69, 76, 95, 101, 118, 97, 108), Bytes(101, 109, 105, 116, 95, 100, 119, 97, 114, 102, 53)];
+    c12 = if s1_audit_runtime_symbols(clean_syms) == 0 && s1_audit_runtime_symbols(dirty_syms) == 3 { 1 } else { 0 };
+    c13 = if s1_int_to_dec(-9223372036854775807 - 1) == "-9223372036854775808" { 1 } else { 0 };
+    c14 = if s1_json_escape_bytes(Bytes(34, 92, 8, 12, 10, 13, 9, 1)) == "\\\"\\\\\\b\\f\\n\\r\\t\\u0001" { 1 } else { 0 };
+    good_chk = Stage1HermeticCheck(
         path_is_nonexistent: true, replay_only_verified: true,
         pre_digest_hex: __MAN__, post_digest_hex: __MAN__,
         elf_bytes: 820000, compiler_sym_leaks: 0, host_rpath_count: 0,
     );
-    local c15 = if s1_verify_hermetic_release(good_chk) == 0
+    c15 = if s1_verify_hermetic_release(good_chk) == 0
         && s1_verify_hermetic_release(good_chk with { path_is_nonexistent = false }) == 1
         && s1_verify_hermetic_release(good_chk with { replay_only_verified = false }) == 2
         && s1_verify_hermetic_release(good_chk with { post_digest_hex = __BAD__ }) == 3
         && s1_verify_hermetic_release(good_chk with { elf_bytes = 1000000 }) == 4
         && s1_verify_hermetic_release(good_chk with { compiler_sym_leaks = 1 }) == 5
         && s1_verify_hermetic_release(good_chk with { host_rpath_count = 1 }) == 6 { 1 } else { 0 };
-    local c16 = if s1_verify_reproducible_pair(__MAN__, __MAN__, 820000, 820000)
+    c16 = if s1_verify_reproducible_pair(__MAN__, __MAN__, 820000, 820000)
         && !s1_verify_reproducible_pair(__MAN__, __BAD__, 820000, 820000)
         && !s1_verify_reproducible_pair(__MAN__, __MAN__, 820000, 820001) { 1 } else { 0 };
     [c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, c11, c12, c13, c14, c15, c16]
@@ -605,20 +608,20 @@ const PIPELINE_HARNESS_BODY: &str = r#"
 local bad_zir(m: S1ZirModule) -> bool = s1_validate_zir(m) != 0 && s1_verify_zir_cert(m) == 0;
 
 run_pipe(src: Bytes) -> (bool, int, int, int, int) = {
-    local fe = s1_frontend_compile(src);
+    fe = s1_frontend_compile(src);
     if !fe.ok { (false, fe.error_code, 0, 0, 0) }
     else {
-        local z0 = s1_elab_to_zir(fe.fn_count, fe.fn_meta, fe.ast_flat, fe.main_fn_id);
+        z0 = s1_elab_to_zir(fe.fn_count, fe.fn_meta, fe.ast_flat, fe.main_fn_id);
         if s1_validate_zir(z0) != 0 { (false, 5, 0, 0, 0) }
         else {
-            local z1 = s1_opt_zir(z0);
-            local obls = s1_verify_zir_cert(z1);
+            z1 = s1_opt_zir(z0);
+            obls = s1_verify_zir_cert(z1);
             if obls <= 0 { (false, 6, 0, 0, 0) }
             else {
-                local cg = s1_codegen_clif_and_elf(z1, 0, 0);
+                cg = s1_codegen_clif_and_elf(z1, 0, 0);
                 if !cg.ok { (false, cg.error_code, 0, 0, 0) }
                 else {
-                    local ev = s1_eval_zir(z1);
+                    ev = s1_eval_zir(z1);
                     (ev[0], 0, ev[1], obls, cg.elf_planned_bytes)
                 }
             }
@@ -627,21 +630,21 @@ run_pipe(src: Bytes) -> (bool, int, int, int, int) = {
 };
 
 local check_p0_1_and_2() -> (int, int) = {
-    local fm0 = s1_frontend_compile(__P_MUL0__);
-    local zm0 = s1_elab_to_zir(fm0.fn_count, fm0.fn_meta, fm0.ast_flat, fm0.main_fn_id);
-    local fm1 = s1_frontend_compile(__P_MUL0L__);
-    local zm1 = s1_elab_to_zir(fm1.fn_count, fm1.fn_meta, fm1.ast_flat, fm1.main_fn_id);
-    local rp = run_pipe(__P_PURE0__);
-    local p01 = if fm0.ok && !s1_eval_zir(zm0)[0] && !s1_eval_zir(s1_opt_zir(zm0))[0]
+    fm0 = s1_frontend_compile(__P_MUL0__);
+    zm0 = s1_elab_to_zir(fm0.fn_count, fm0.fn_meta, fm0.ast_flat, fm0.main_fn_id);
+    fm1 = s1_frontend_compile(__P_MUL0L__);
+    zm1 = s1_elab_to_zir(fm1.fn_count, fm1.fn_meta, fm1.ast_flat, fm1.main_fn_id);
+    rp = run_pipe(__P_PURE0__);
+    p01 = if fm0.ok && !s1_eval_zir(zm0)[0] && !s1_eval_zir(s1_opt_zir(zm0))[0]
         && fm1.ok && !s1_eval_zir(zm1)[0] && !s1_eval_zir(s1_opt_zir(zm1))[0]
         && rp[0] && rp[2] == 0 { 1 } else { 0 };
-    local r_fa = run_pipe(__P_FACT__);
-    local r_fi = run_pipe(__P_FIB__);
-    local fd = s1_frontend_compile(__P_DLAZ__);
-    local zd0 = s1_elab_to_zir(fd.fn_count, fd.fn_meta, fd.ast_flat, fd.main_fn_id);
-    local ed0 = s1_eval_zir(zd0);
-    local ed1 = s1_eval_zir(s1_opt_zir(zd0));
-    local p02 = if r_fa[0] && r_fa[2] == 120 && r_fi[0] && r_fi[2] == 13
+    r_fa = run_pipe(__P_FACT__);
+    r_fi = run_pipe(__P_FIB__);
+    fd = s1_frontend_compile(__P_DLAZ__);
+    zd0 = s1_elab_to_zir(fd.fn_count, fd.fn_meta, fd.ast_flat, fd.main_fn_id);
+    ed0 = s1_eval_zir(zd0);
+    ed1 = s1_eval_zir(s1_opt_zir(zd0));
+    p02 = if r_fa[0] && r_fa[2] == 120 && r_fi[0] && r_fi[2] == 13
         && fd.ok && ed0[0] && ed0[1] == 42 && ed1[0] && ed1[1] == 42 { 1 } else { 0 };
     (p01, p02)
 };
@@ -652,43 +655,43 @@ local nn(fid: int, op: int, ty: int, im: int, a: int) -> S1ZirNode =
     S1ZirNode(func_id: fid, op: op, ty: ty, imm: im, in0: a, in1: -1, in2: -1);
 
 local check_p0_3_tampers() -> int = {
-    local f0 = nf(0, 0, 0, 1, 0, 2);
-    local b_fwd = S1ZirModule(funcs: [f0], nodes: [nn(0, 4, 1, 0, 1), nn(0, 18, 1, 0, 0)], main_fn_id: 0);
-    local b_ty = S1ZirModule(funcs: [f0], nodes: [nn(0, 2, 2, 1, -1), nn(0, 18, 1, 0, 0)], main_fn_id: 0);
-    local b_call = S1ZirModule(
+    f0 = nf(0, 0, 0, 1, 0, 2);
+    b_fwd = S1ZirModule(funcs: [f0], nodes: [nn(0, 4, 1, 0, 1), nn(0, 18, 1, 0, 0)], main_fn_id: 0);
+    b_ty = S1ZirModule(funcs: [f0], nodes: [nn(0, 2, 2, 1, -1), nn(0, 18, 1, 0, 0)], main_fn_id: 0);
+    b_call = S1ZirModule(
         funcs: [nf(1, 1, 0, 1, 0, 2), nf(0, 0, 0, 1, 2, 5)],
         nodes: [nn(0, 3, 1, 0, -1), nn(0, 18, 1, 0, 0), nn(1, 2, 2, 1, -1), nn(1, 17, 1, 1, 2), nn(1, 18, 1, 0, 3)],
         main_fn_id: 1,
     );
-    local b_prm = S1ZirModule(funcs: [nf(1, 1, 0, 2, 0, 2)], nodes: [nn(0, 3, 2, 0, -1), nn(0, 18, 2, 0, 0)], main_fn_id: 0);
-    local b_bool = S1ZirModule(funcs: [nf(0, 0, 0, 2, 0, 2)], nodes: [nn(0, 2, 2, 99, -1), nn(0, 18, 2, 0, 0)], main_fn_id: 0);
-    local b_ret = S1ZirModule(funcs: [nf(0, 0, 0, 1, 0, 3)], nodes: [nn(0, 1, 1, 7, -1), nn(0, 18, 1, 0, 0), nn(0, 18, 1, 0, 0)], main_fn_id: 0);
-    local b_jmp = S1ZirModule(funcs: [nf(0, 0, 0, 1, 0, 3)], nodes: [nn(0, 1, 1, 7, -1), nn(0, 21, 1, 0, -1), nn(0, 18, 1, 0, 0)], main_fn_id: 0);
+    b_prm = S1ZirModule(funcs: [nf(1, 1, 0, 2, 0, 2)], nodes: [nn(0, 3, 2, 0, -1), nn(0, 18, 2, 0, 0)], main_fn_id: 0);
+    b_bool = S1ZirModule(funcs: [nf(0, 0, 0, 2, 0, 2)], nodes: [nn(0, 2, 2, 99, -1), nn(0, 18, 2, 0, 0)], main_fn_id: 0);
+    b_ret = S1ZirModule(funcs: [nf(0, 0, 0, 1, 0, 3)], nodes: [nn(0, 1, 1, 7, -1), nn(0, 18, 1, 0, 0), nn(0, 18, 1, 0, 0)], main_fn_id: 0);
+    b_jmp = S1ZirModule(funcs: [nf(0, 0, 0, 1, 0, 3)], nodes: [nn(0, 1, 1, 7, -1), nn(0, 21, 1, 0, -1), nn(0, 18, 1, 0, 0)], main_fn_id: 0);
     if bad_zir(b_fwd) && bad_zir(b_ty) && bad_zir(b_call) && bad_zir(b_prm)
         && bad_zir(b_bool) && bad_zir(b_ret) && bad_zir(b_jmp) { 1 } else { 0 }
 };
 
 main() -> [int] = {
-    local r1 = run_pipe(__P_ADD__);
-    local r2 = run_pipe(__P_EUC__);
-    local r3 = run_pipe(__P_LAZ__);
-    local r4 = run_pipe(__P_SHA__);
-    local rt = run_pipe(__P_TRP__);
-    local c1 = if r1[0] && r1[2] == 42 && r1[3] > 0 && r1[4] < 1000000 { 1 } else { 0 };
-    local c2 = if r2[0] && r2[2] == -39 { 1 } else { 0 };
-    local c3 = if r3[0] && r3[2] == 42 && !rt[0] { 1 } else { 0 };
-    local c4 = if r4[0] && r4[2] == 42 { 1 } else { 0 };
-    local c5 = if s1_frontend_compile(__B_LEX__).error_code == 1 && s1_frontend_compile(__B_OV__).error_code == 1 { 1 } else { 0 };
-    local c6 = if s1_frontend_compile(__B_PAR__).error_code == 2 { 1 } else { 0 };
-    local c7 = if s1_frontend_compile(__B_RES__).error_code == 3 && s1_frontend_compile(__B_DUP__).error_code == 3
+    r1 = run_pipe(__P_ADD__);
+    r2 = run_pipe(__P_EUC__);
+    r3 = run_pipe(__P_LAZ__);
+    r4 = run_pipe(__P_SHA__);
+    rt = run_pipe(__P_TRP__);
+    c1 = if r1[0] && r1[2] == 42 && r1[3] > 0 && r1[4] < 1000000 { 1 } else { 0 };
+    c2 = if r2[0] && r2[2] == -39 { 1 } else { 0 };
+    c3 = if r3[0] && r3[2] == 42 && !rt[0] { 1 } else { 0 };
+    c4 = if r4[0] && r4[2] == 42 { 1 } else { 0 };
+    c5 = if s1_frontend_compile(__B_LEX__).error_code == 1 && s1_frontend_compile(__B_OV__).error_code == 1 { 1 } else { 0 };
+    c6 = if s1_frontend_compile(__B_PAR__).error_code == 2 { 1 } else { 0 };
+    c7 = if s1_frontend_compile(__B_RES__).error_code == 3 && s1_frontend_compile(__B_DUP__).error_code == 3
         && s1_frontend_compile(__B_ARI__).error_code == 3 && s1_frontend_compile(__B_NOM__).error_code == 3 { 1 } else { 0 };
-    local c8 = if s1_frontend_compile(__B_TY__).error_code == 4 && s1_frontend_compile(__B_RET__).error_code == 4 { 1 } else { 0 };
-    local c9 = check_p0_3_tampers();
-    local fe_ok = s1_frontend_compile(__P_ADD__);
-    local z_ok = s1_opt_zir(s1_elab_to_zir(fe_ok.fn_count, fe_ok.fn_meta, fe_ok.ast_flat, fe_ok.main_fn_id));
-    local c10 = if s1_codegen_clif_and_elf(z_ok, 1, 0).error_code == 10
+    c8 = if s1_frontend_compile(__B_TY__).error_code == 4 && s1_frontend_compile(__B_RET__).error_code == 4 { 1 } else { 0 };
+    c9 = check_p0_3_tampers();
+    fe_ok = s1_frontend_compile(__P_ADD__);
+    z_ok = s1_opt_zir(s1_elab_to_zir(fe_ok.fn_count, fe_ok.fn_meta, fe_ok.ast_flat, fe_ok.main_fn_id));
+    c10 = if s1_codegen_clif_and_elf(z_ok, 1, 0).error_code == 10
         && s1_codegen_clif_and_elf(z_ok, 0, 1000000).error_code == 11 { 1 } else { 0 };
-    local p12 = check_p0_1_and_2();
+    p12 = check_p0_1_and_2();
     [c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, p12[0], p12[1]]
 };
 "#;
@@ -814,29 +817,29 @@ import report.{Stage1BuildManifest, s1_render_manifest_json, s1_verify_manifest_
 import stage1.{s1_expected_tcb_premises, s1_o1_release_probe};
 
 main() -> Utf8String = {
-    local units = __UNITS__;
-    local sym_leaks = s1_audit_runtime_symbols([__SYM0__, __SYM1__]);
-    local graph_ok = match s1_validate_unit_graph(
+    units = __UNITS__;
+    sym_leaks = s1_audit_runtime_symbols([__SYM0__, __SYM1__]);
+    graph_ok = match s1_validate_unit_graph(
         s1_compiler_unit_count(), s1_compiler_unit_layers(), s1_compiler_dep_edges()
     ) {
         #s1GraphOk(topo) -> topo.len == 25,
         #s1GraphInvalid(_) -> false,
     };
-    local man_hex = match s1_compute_source_manifest(units, __LZ__) {
+    man_hex = match s1_compute_source_manifest(units, __LZ__) {
         #s1ManifestOk(h) -> h,
         #s1ManifestTampered(_) -> Bytes(),
     };
-    local fe = s1_frontend_compile(__PROG__);
-    local z0 = s1_elab_to_zir(fe.fn_count, fe.fn_meta, fe.ast_flat, fe.main_fn_id);
-    local z_ok = fe.ok && s1_validate_zir(z0) == 0;
-    local z1 = s1_opt_zir(z0);
-    local obls = if z_ok { s1_verify_zir_cert(z1) } else { 0 };
-    local cg = s1_codegen_clif_and_elf(z1, sym_leaks, 0);
-    local ev = s1_eval_zir(z1);
-    local art_hex = s1_b3_words_to_hex_bytes(s1_b3_hash_bytes(cg.artifact_bytes));
-    local probe_ok = s1_o1_release_probe(units.len, cg.elf_planned_bytes, sym_leaks, 0, true) == 0;
-    local all_ok = graph_ok && man_hex.len == 64 && z_ok && obls > 0 && cg.ok && ev[0] && probe_ok;
-    local rec = Stage1BuildManifest(
+    fe = s1_frontend_compile(__PROG__);
+    z0 = s1_elab_to_zir(fe.fn_count, fe.fn_meta, fe.ast_flat, fe.main_fn_id);
+    z_ok = fe.ok && s1_validate_zir(z0) == 0;
+    z1 = s1_opt_zir(z0);
+    obls = if z_ok { s1_verify_zir_cert(z1) } else { 0 };
+    cg = s1_codegen_clif_and_elf(z1, sym_leaks, 0);
+    ev = s1_eval_zir(z1);
+    art_hex = s1_b3_words_to_hex_bytes(s1_b3_hash_bytes(cg.artifact_bytes));
+    probe_ok = s1_o1_release_probe(units.len, cg.elf_planned_bytes, sym_leaks, 0, true) == 0;
+    all_ok = graph_ok && man_hex.len == 64 && z_ok && obls > 0 && cg.ok && ev[0] && probe_ok;
+    rec = Stage1BuildManifest(
         ok: all_ok, error_code: if all_ok { 0 } else { 7 }, error_detail: Bytes(),
         unit_count: units.len, libzed_core_count: s1_libzed_core_count(),
         manifest_digest_hex: man_hex, artifact_digest_hex: art_hex, eval_result: ev[1],
@@ -844,7 +847,7 @@ main() -> Utf8String = {
         elf_planned_bytes: cg.elf_planned_bytes, compiler_sym_leaks: sym_leaks,
         tcb_verified_obligations: obls, tcb_premises_count: s1_expected_tcb_premises(),
     );
-    local out_rec = if s1_verify_manifest_contract(rec) { rec } else { rec with { ok = false, error_code = 7 } };
+    out_rec = if s1_verify_manifest_contract(rec) { rec } else { rec with { ok = false, error_code = 7 } };
     s1_render_manifest_json(out_rec)
 };
 "#;
@@ -941,29 +944,20 @@ fn r8_stage1_real_host_zedc_aot_binary_subprocess_and_reproducibility() -> TestR
     let dir_b = temp_dir("repro_b")?;
     let main_a = write_stage1_workspace(&dir_a, &units, &libzed_hex)?;
     let main_b = write_stage1_workspace(&dir_b, &units, &libzed_hex)?;
-    let ws_a = compile_workspace_file(&main_a, PackageConfig::default())?;
+    let pkg_cfg = PackageConfig {
+        syntax_mode: SyntaxMode::DotAssign,
+        ..PackageConfig::default()
+    };
+    let ws_a = compile_workspace_file(&main_a, pkg_cfg)?;
     assert!(
         !ws_a.has_errors() && ws_a.unit_count() == 6,
         "6-unit Stage-1 workspace errors:\n{}",
         ws_a.render_diagnostics(DiagFormat::Plain)
     );
-    let jit_run = run_workspace_jit(
-        &main_a,
-        PackageConfig::default(),
-        &RunConfig::default(),
-        None,
-    )?;
+    let jit_run = run_workspace_jit(&main_a, pkg_cfg, &RunConfig::default(), None)?;
     assert_eq!(jit_run.live_objects, 0, "Stage-1 JIT leaked heap objects");
-    let built_a = build_workspace_aot(
-        &main_a,
-        PackageConfig::default(),
-        &BuildConfig::new(dir_a.join("stage1")),
-    )?;
-    let built_b = build_workspace_aot(
-        &main_b,
-        PackageConfig::default(),
-        &BuildConfig::new(dir_b.join("stage1")),
-    )?;
+    let built_a = build_workspace_aot(&main_a, pkg_cfg, &BuildConfig::new(dir_a.join("stage1")))?;
+    let built_b = build_workspace_aot(&main_b, pkg_cfg, &BuildConfig::new(dir_b.join("stage1")))?;
     let elf_a = fs::read(&built_a.binary.path)?;
     let elf_b = fs::read(&built_b.binary.path)?;
     audit_elf_strict("r8_stage1_native_elf", &elf_a)?;

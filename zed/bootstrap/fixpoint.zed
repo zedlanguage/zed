@@ -1,257 +1,286 @@
-// Self-hosted Stage-2 == Stage-3 hermetic fixpoint engine (`zed/bootstrap/fixpoint.zed`):
-// 1. Hermetic environment & binary hygiene verifier (`fp_verify_hermetic_env`)
-// 2. Canonical path-free stage bundle framer (`fp_frame_stage_bundle`)
-// 3. Bit-for-bit Stage-2 == Stage-3 fixpoint & semantic parity verifier (`fp_verify_fixpoint`)
-// 4. Cross-directory path-invariance verifier (`fp_verify_cross_dir_pair`)
-// 5. Pure `O(1)` zero-allocation 256-bit digest index & comparator (`fp_o1_compare_stage_digests`)
-// 6. Strict RFC-8259 `zed.fixpoint.stage23.v1` JSON report serializer (`fp_render_fixpoint_json`)
+//! Self-hosted Stage-2 == Stage-3 hermetic fixpoint engine (`zed/bootstrap/fixpoint.zed`, `PortCaps = []`):
+//! 1. Hermetic environment & binary hygiene verifier ([fp_verify_hermetic_env])
+//! 2. Canonical path-free stage bundle framer ([fp_frame_stage_bundle])
+//! 3. Bit-for-bit Stage-2 == Stage-3 fixpoint & semantic parity verifier ([fp_verify_fixpoint])
+//! 4. Cross-directory path-invariance verifier ([fp_verify_cross_dir_pair])
+//! 5. Pure `O(1)` zero-allocation 256-bit digest index & comparator ([fp_o1_compare_stage_digests])
+//! 6. Strict RFC-8259 `zed.fixpoint.stage23.v1` JSON report serializer ([fp_render_fixpoint_json])
 
+/// Safe integer array lookup returning `0` on `#outOfBounds`.
 local fp_g(a: [int], i: int) -> int = a[i] else #outOfBounds -> 0;
+
+/// Safe byte lookup returning `0` on `#outOfBounds`.
 local fp_gb(s: Bytes, i: int) -> int = s[i] else #outOfBounds -> 0;
 
-// True iff `s` is 64 lowercase ASCII hex bytes (`0-9a-f`).
-fp_is_hex64(s: Bytes) -> bool =
-    if s.len != 64 { false }
-    else {
-        local sim = loop i {
-            while i < 64;
-            initial ok = true;
-            local b = fp_gb(s, i);
-            ok' = ok && ((b >= 48 && b <= 57) || (b >= 97 && b <= 102));
-        };
-        sim.ok
-    };
+/// Returns `true` iff [s] is 64 lowercase ASCII hex bytes (`0-9a-f`).
+fp_is_hex64(s: Bytes) -> bool = if s.len != 64 then false else loop i {
+  while i < 64;
+  initial .ok = true;
+  b = fp_gb(s, i);
+  ok' = ok && (b >= 48 && b <= 57 || b >= 97 && b <= 102);
+}.ok;
 
 // --- 1. Hermetic Environment & Binary Hygiene Contract ---
 
+/// Hermetic subprocess environment and stripped-ELF hygiene snapshot for Stage-2/Stage-3 verification.
 struct FixpointHermeticEnv {
-    path_is_nonexistent: bool,
-    env_cleared: bool,
-    source_date_epoch: int,
-    elf_bytes: int,
-    compiler_sym_leaks: int,
-    host_rpath_count: int,
-    debug_bytes: int,
+  path_is_nonexistent: bool,
+  env_cleared: bool,
+  source_date_epoch: int,
+  elf_bytes: int,
+  compiler_sym_leaks: int,
+  host_rpath_count: int,
+  debug_bytes: int,
 }
 
-// Fail-closed hermetic & stripped-ELF verifier:
-// 0=OK, 1=PATH not /nonexistent, 2=env not cleared, 3=SOURCE_DATE_EPOCH != 0,
-// 4=ELF size out of (0, 1_000_000), 5=compiler symbols leaked, 6=host rpaths, 7=debug bytes.
-fp_verify_hermetic_env(env: FixpointHermeticEnv) -> int =
-    if !env.path_is_nonexistent { 1 }
-    else if !env.env_cleared { 2 }
-    else if env.source_date_epoch != 0 { 3 }
-    else if env.elf_bytes <= 0 || env.elf_bytes >= 1000000 { 4 }
-    else if env.compiler_sym_leaks != 0 { 5 }
-    else if env.host_rpath_count != 0 { 6 }
-    else if env.debug_bytes != 0 { 7 }
-    else { 0 };
+/// Fail-closed hermetic & stripped-ELF verifier for [env].
+///
+/// Error codes: `0=OK`, `1=PATH not /nonexistent`, `2=env not cleared`, `3=SOURCE_DATE_EPOCH != 0`,
+/// `4=ELF size out of (0, 1_000_000)`, `5=compiler symbols leaked`, `6=host rpaths`, `7=debug bytes`.
+fp_verify_hermetic_env(
+  env: FixpointHermeticEnv,
+) -> int = if !env.path_is_nonexistent then 1 else if !env.env_cleared then 2 else if env.source_date_epoch
+  != 0 then 3 else if env.elf_bytes <= 0 || env.elf_bytes >= 1000000 then 4 else if env.compiler_sym_leaks
+  != 0 then 5 else if env.host_rpath_count != 0 then 6 else if env.debug_bytes != 0 then 7 else 0;
 
 // --- 2. Canonical Path-Free Stage Bundle Framing ---
 
-local fp_push_le4(acc: [int], v: int) -> [int] =
-    acc.push(bitAnd(v, 255))
-        .push(bitAnd(shr(v, 8), 255))
-        .push(bitAnd(shr(v, 16), 255))
-        .push(bitAnd(shr(v, 24), 255));
+/// Appends [v] as 4 little-endian bytes onto [acc].
+local fp_push_le4(acc: [int], v: int) -> [int] = acc
+  .push(bitAnd(v, 255))
+  .push(bitAnd(shr(v, 8), 255))
+  .push(bitAnd(shr(v, 16), 255))
+  .push(bitAnd(shr(v, 24), 255));
 
-// Deterministically frames domain tag "FP23", ZIR/obligation metrics, program evaluation
-// results, and emitted CLIF/ELF artifact bytes with zero host paths or timestamps.
-fp_frame_stage_bundle(
-    progs_ok: bool,
-    art_bytes: [int],
-    evals: [int],
-    zir_nodes: int,
-    obls: int,
-) -> [int] = {
-    local h0 = [70, 80, 50, 51, if progs_ok { 1 } else { 0 }];
-    local h1 = fp_push_le4(fp_push_le4(fp_push_le4(h0, zir_nodes), obls), art_bytes.len);
-    local ev_sim = loop i {
-        while i < evals.len;
-        initial acc = fp_push_le4(h1, evals.len);
-        acc' = fp_push_le4(acc, fp_g(evals, i));
-    };
-    ev_sim.acc ++ art_bytes
-};
+/// Deterministically frames domain tag `"FP23"`, ZIR/obligation metrics, program evaluation results, and
+/// emitted CLIF/ELF artifact bytes with zero host paths or timestamps.
+fp_frame_stage_bundle(progs_ok: bool, art_bytes: [int], evals: [int], zir_nodes: int, obls: int) -> [int] {
+  h0 = [70, 80, 50, 51, if progs_ok then 1 else 0];
+  h1 = fp_push_le4(fp_push_le4(fp_push_le4(h0, zir_nodes), obls), art_bytes.len);
+  ev_sim = loop i {
+    while i < evals.len;
+    initial .acc = fp_push_le4(h1, evals.len);
+    acc' = fp_push_le4(acc, fp_g(evals, i));
+  };
+  ev_sim.acc ++ art_bytes
+}
 
 // --- 3. Stage-2 == Stage-3 Fixpoint & Cross-Directory Invariance Verifier ---
 
+/// Per-stage artifact summary and semantic oracle outputs captured from Stage-2 or Stage-3.
 struct FixpointStageArtifact {
-    stage_id: int,
-    ok: bool,
-    zir_nodes: int,
-    verified_obls: int,
-    elf_planned_bytes: int,
-    artifact_len: int,
-    artifact_digest_hex: Bytes,
-    eval_fact: int,
-    eval_fib: int,
-    eval_lazy: int,
-    eval_euc: int,
-    eval_pure0: int,
-    mul0_trapped: bool,
+  stage_id: int,
+  ok: bool,
+  zir_nodes: int,
+  verified_obls: int,
+  elf_planned_bytes: int,
+  artifact_len: int,
+  artifact_digest_hex: Bytes,
+  eval_fact: int,
+  eval_fib: int,
+  eval_lazy: int,
+  eval_euc: int,
+  eval_pure0: int,
+  mul0_trapped: bool,
 }
 
+/// Consolidated Stage-2 == Stage-3 fixpoint verification report emitted by [fp_verify_fixpoint].
 struct FixpointReport {
-    ok: bool,
-    error_code: int,
-    stage2_digest_hex: Bytes,
-    stage3_digest_hex: Bytes,
-    stage2_artifact_len: int,
-    stage3_artifact_len: int,
-    eval_fact: int,
-    eval_fib: int,
-    eval_lazy: int,
-    eval_euc: int,
-    eval_pure0: int,
-    mul0_trapped: bool,
-    verified_obls: int,
-    elf_planned_bytes: int,
-    path_invariant: bool,
-    hermetic_code: int,
+  ok: bool,
+  error_code: int,
+  stage2_digest_hex: Bytes,
+  stage3_digest_hex: Bytes,
+  stage2_artifact_len: int,
+  stage3_artifact_len: int,
+  eval_fact: int,
+  eval_fib: int,
+  eval_lazy: int,
+  eval_euc: int,
+  eval_pure0: int,
+  mul0_trapped: bool,
+  verified_obls: int,
+  elf_planned_bytes: int,
+  path_invariant: bool,
+  hermetic_code: int,
 }
 
-// Fail-closed bit-for-bit Stage-2 == Stage-3 fixpoint & semantic parity verifier:
-// 0=OK, 1=hermetic env invalid, 2=stage failed/wrong stage_id, 3=ZIR/obligation mismatch,
-// 4=artifact digest or length mismatch, 5=ELF budget/plan mismatch, 6=semantic oracle mismatch,
-// 7=cross-directory path invariance failed.
+/// Fail-closed bit-for-bit Stage-2 == Stage-3 fixpoint and semantic parity verifier comparing [s2] and [s3].
+///
+/// Error codes: `0=OK`, `1=hermetic env invalid`, `2=stage failed/wrong stage_id`,
+/// `3=ZIR/obligation mismatch`, `4=artifact digest or length mismatch`, `5=ELF budget/plan mismatch`,
+/// `6=semantic oracle mismatch`, `7=cross-directory path invariance failed`.
 fp_verify_fixpoint(
-    s2: FixpointStageArtifact,
-    s3: FixpointStageArtifact,
-    env: FixpointHermeticEnv,
-    path_invariant: bool,
-) -> FixpointReport = {
-    local hc = fp_verify_hermetic_env(env);
-    local sem_ok = s2.eval_fact == 120 && s3.eval_fact == 120
-        && s2.eval_fib == 13 && s3.eval_fib == 13
-        && s2.eval_lazy == 42 && s3.eval_lazy == 42
-        && s2.eval_euc == -39 && s3.eval_euc == -39
-        && s2.eval_pure0 == 0 && s3.eval_pure0 == 0
-        && s2.mul0_trapped && s3.mul0_trapped;
-    local ec = if hc != 0 { 1 }
-        else if !s2.ok || !s3.ok || s2.stage_id != 2 || s3.stage_id != 3 { 2 }
-        else if s2.zir_nodes <= 0 || s2.zir_nodes != s3.zir_nodes
-            || s2.verified_obls <= 0 || s2.verified_obls != s3.verified_obls { 3 }
-        else if !fp_is_hex64(s2.artifact_digest_hex) || !fp_is_hex64(s3.artifact_digest_hex)
-            || s2.artifact_len <= 0 || s2.artifact_len != s3.artifact_len
-            || s2.artifact_digest_hex != s3.artifact_digest_hex { 4 }
-        else if s2.elf_planned_bytes <= 0 || s2.elf_planned_bytes >= 1000000
-            || s2.elf_planned_bytes != s3.elf_planned_bytes { 5 }
-        else if !sem_ok { 6 }
-        else if !path_invariant { 7 }
-        else { 0 };
-    FixpointReport(
-        ok: ec == 0, error_code: ec,
-        stage2_digest_hex: s2.artifact_digest_hex, stage3_digest_hex: s3.artifact_digest_hex,
-        stage2_artifact_len: s2.artifact_len, stage3_artifact_len: s3.artifact_len,
-        eval_fact: s3.eval_fact, eval_fib: s3.eval_fib, eval_lazy: s3.eval_lazy,
-        eval_euc: s3.eval_euc, eval_pure0: s3.eval_pure0, mul0_trapped: s3.mul0_trapped,
-        verified_obls: s3.verified_obls, elf_planned_bytes: s3.elf_planned_bytes,
-        path_invariant: path_invariant, hermetic_code: hc,
-    )
-};
+  s2: FixpointStageArtifact,
+  s3: FixpointStageArtifact,
+  env: FixpointHermeticEnv,
+  path_invariant: bool,
+) -> FixpointReport {
+  hc = fp_verify_hermetic_env(env);
+  sem_ok = s2.eval_fact == 120
+    && s3.eval_fact == 120
+    && s2.eval_fib == 13
+    && s3.eval_fib == 13
+    && s2.eval_lazy == 42
+    && s3.eval_lazy == 42
+    && s2.eval_euc == -39
+    && s3.eval_euc == -39
+    && s2.eval_pure0 == 0
+    && s3.eval_pure0 == 0
+    && s2.mul0_trapped
+    && s3.mul0_trapped;
+  ec = if hc != 0 then 1 else if !s2.ok
+    || !s3.ok
+    || s2.stage_id != 2
+    || s3.stage_id != 3 then 2 else if s2.zir_nodes <= 0
+    || s2.zir_nodes != s3.zir_nodes
+    || s2.verified_obls <= 0
+    || s2.verified_obls != s3.verified_obls then 3 else if !fp_is_hex64(s2.artifact_digest_hex)
+    || !fp_is_hex64(s3.artifact_digest_hex)
+    || s2.artifact_len <= 0
+    || s2.artifact_len != s3.artifact_len
+    || s2.artifact_digest_hex != s3.artifact_digest_hex then 4 else if s2.elf_planned_bytes <= 0
+    || s2.elf_planned_bytes >= 1000000
+    || s2.elf_planned_bytes
+      != s3.elf_planned_bytes then 5 else if !sem_ok then 6 else if !path_invariant then 7 else 0;
+  FixpointReport(
+    ok: ec == 0,
+    error_code: ec,
+    stage2_digest_hex: s2.artifact_digest_hex,
+    stage3_digest_hex: s3.artifact_digest_hex,
+    stage2_artifact_len: s2.artifact_len,
+    stage3_artifact_len: s3.artifact_len,
+    eval_fact: s3.eval_fact,
+    eval_fib: s3.eval_fib,
+    eval_lazy: s3.eval_lazy,
+    eval_euc: s3.eval_euc,
+    eval_pure0: s3.eval_pure0,
+    mul0_trapped: s3.mul0_trapped,
+    verified_obls: s3.verified_obls,
+    elf_planned_bytes: s3.elf_planned_bytes,
+    path_invariant:,
+    hermetic_code: hc,
+  )
+}
 
-// Verifies two independent build directories produced bit-for-bit identical fixpoint artifacts.
-fp_verify_cross_dir_pair(dig_a: Bytes, dig_b: Bytes, len_a: int, len_b: int) -> bool =
-    len_a > 0 && len_a == len_b && len_a < 1000000
-        && fp_is_hex64(dig_a) && fp_is_hex64(dig_b) && dig_a == dig_b;
+/// Verifies two independent build directories produced bit-for-bit identical fixpoint artifacts.
+fp_verify_cross_dir_pair(dig_a: Bytes, dig_b: Bytes, len_a: int, len_b: int) -> bool = len_a > 0
+  && len_a == len_b
+  && len_a < 1000000
+  && fp_is_hex64(dig_a)
+  && fp_is_hex64(dig_b)
+  && dig_a == dig_b;
 
 // --- 4. Pure `O(1)` Zero-Allocation SoA 256-Bit Stage Digest Index & Comparator ---
 
-struct FixpointDigestIndex {
-    count: int,
-    w0: [int],
-    w1: [int],
-    w2: [int],
-    w3: [int],
-    lens: [int],
+/// Structure-of-Arrays 4x64-bit stage digest table enabling `O(1)` zero-allocation slot comparison.
+struct FixpointDigestIndex { count: int, w0: [int], w1: [int], w2: [int], w3: [int], lens: [int] }
+
+/// Populates a deterministic 4x64-bit SoA digest index of size [n] for `O(1)` comparison benchmarks.
+fp_build_digest_index(n: int) -> FixpointDigestIndex {
+  sim = loop i {
+    while i < n;
+    initial .a0: [int] = [];
+    initial .a1: [int] = [];
+    initial .a2: [int] = [];
+    initial .a3: [int] = [];
+    initial .ls: [int] = [];
+    x = bitAnd((i + 1) * 2654435761, 4294967295);
+    a0' = a0.push(bitXor(x, 1779033703));
+    a1' = a1.push(bitXor(x * 3, 3144134277));
+    a2' = a2.push(bitXor(x * 5, 1013904242));
+    a3' = a3.push(bitXor(x * 7, 2773480762));
+    ls' = ls.push(4096 + i mod 512 * 16);
+  };
+  FixpointDigestIndex(count: n, w0: sim.a0, w1: sim.a1, w2: sim.a2, w3: sim.a3, lens: sim.ls)
 }
 
-// Populates a deterministic 4x64-bit SoA digest index of size `n` for `O(1)` comparison benchmarks.
-fp_build_digest_index(n: int) -> FixpointDigestIndex = {
-    local sim = loop i {
-        while i < n;
-        initial a0: [int] = [];
-        initial a1: [int] = [];
-        initial a2: [int] = [];
-        initial a3: [int] = [];
-        initial ls: [int] = [];
-        local x = bitAnd((i + 1) * 2654435761, 4294967295);
-        a0' = a0.push(bitXor(x, 1779033703));
-        a1' = a1.push(bitXor(x * 3, 3144134277));
-        a2' = a2.push(bitXor(x * 5, 1013904242));
-        a3' = a3.push(bitXor(x * 7, 2773480762));
-        ls' = ls.push(4096 + (i mod 512) * 16);
-    };
-    FixpointDigestIndex(count: n, w0: sim.a0, w1: sim.a1, w2: sim.a2, w3: sim.a3, lens: sim.ls)
-};
-
-// Pure `O(1)` zero-allocation 256-bit Stage-2 vs Stage-3 digest comparison at slot `idx`.
-// Returns `0` on exact bit-for-bit match, `1` on digest/length mismatch, `-1` on OOB/invalid.
-fp_o1_compare_stage_digests(s2: FixpointDigestIndex, s3: FixpointDigestIndex, idx: int) -> int =
-    if idx < 0 || idx >= s2.count || idx >= s3.count || s2.count != s3.count {
-        -1
-    } else if fp_g(s2.w0, idx) == fp_g(s3.w0, idx)
-        && fp_g(s2.w1, idx) == fp_g(s3.w1, idx)
-        && fp_g(s2.w2, idx) == fp_g(s3.w2, idx)
-        && fp_g(s2.w3, idx) == fp_g(s3.w3, idx)
-        && fp_g(s2.lens, idx) == fp_g(s3.lens, idx) {
-        0
-    } else {
-        1
-    };
+/// Pure `O(1)` zero-allocation 256-bit Stage-2 vs Stage-3 digest comparison at slot [idx].
+///
+/// Returns `0` on exact bit-for-bit match, `1` on digest/length mismatch, `-1` on OOB/invalid index.
+fp_o1_compare_stage_digests(s2: FixpointDigestIndex, s3: FixpointDigestIndex, idx: int) -> int = if idx < 0
+  || idx >= s2.count
+  || idx >= s3.count
+  || s2.count != s3.count then -1 else if fp_g(s2.w0, idx) == fp_g(s3.w0, idx)
+  && fp_g(s2.w1, idx) == fp_g(s3.w1, idx)
+  && fp_g(s2.w2, idx) == fp_g(s3.w2, idx)
+  && fp_g(s2.w3, idx) == fp_g(s3.w3, idx)
+  && fp_g(s2.lens, idx) == fp_g(s3.lens, idx) then 0 else 1;
 
 // --- 5. Strict RFC-8259 `zed.fixpoint.stage23.v1` JSON Serializer ---
 
+/// Maps nibble [n] (`0..=15`) to its lowercase hexadecimal digit string.
 local fp_hex_nibble(n: int) -> Utf8String = match n {
-    0 -> "0", 1 -> "1", 2 -> "2", 3 -> "3", 4 -> "4", 5 -> "5", 6 -> "6", 7 -> "7",
-    8 -> "8", 9 -> "9", 10 -> "a", 11 -> "b", 12 -> "c", 13 -> "d", 14 -> "e", _ -> "f",
+  0 -> "0",
+  1 -> "1",
+  2 -> "2",
+  3 -> "3",
+  4 -> "4",
+  5 -> "5",
+  6 -> "6",
+  7 -> "7",
+  8 -> "8",
+  9 -> "9",
+  10 -> "a",
+  11 -> "b",
+  12 -> "c",
+  13 -> "d",
+  14 -> "e",
+  _ -> "f",
 };
 
-fp_int_to_dec(n: int) -> Utf8String =
-    if n == 0 { "0" }
-    else if n == -9223372036854775807 - 1 { "-9223372036854775808" }
-    else if n < 0 { "-" ++ fp_int_to_dec(-n) }
-    else if n < 10 { fp_hex_nibble(n) }
-    else { fp_int_to_dec(n div 10) ++ fp_hex_nibble(n mod 10) };
+/// Formats signed 64-bit integer [n] in decimal, handling `INT64_MIN` without signed negation overflow.
+fp_int_to_dec(n: int) -> Utf8String = if n == 0 then "0" else if n
+  == -9223372036854775807 - 1 then "-9223372036854775808" else if n < 0 then "-"
+  ++ fp_int_to_dec(-n) else if n < 10 then fp_hex_nibble(n) else fp_int_to_dec(n div 10)
+  ++ fp_hex_nibble(n mod 10);
 
-// Strict RFC-8259 JSON string escaper over raw `Bytes`.
-fp_json_escape_bytes(s: Bytes) -> Utf8String = {
-    local sim = loop i {
-        while i < s.len;
-        initial out = "";
-        local b = fp_gb(s, i);
-        local seg = if b == 34 { "\\\"" }
-            else if b == 92 { "\\\\" }
-            else if b == 8 { "\\b" }
-            else if b == 12 { "\\f" }
-            else if b == 10 { "\\n" }
-            else if b == 13 { "\\r" }
-            else if b == 9 { "\\t" }
-            else if b >= 48 && b <= 57 { fp_hex_nibble(b - 48) }
-            else if b >= 97 && b <= 102 { fp_hex_nibble(b - 87) }
-            else { "\\u00" ++ fp_hex_nibble(bitAnd(shr(b, 4), 15)) ++ fp_hex_nibble(bitAnd(b, 15)) };
-        out' = out ++ seg;
-    };
-    sim.out
-};
+/// Strict RFC-8259 JSON string escaper over raw [s].
+fp_json_escape_bytes(s: Bytes) -> Utf8String = loop i {
+  while i < s.len;
+  initial .out = "";
+  b = fp_gb(s, i);
+  seg = if b == 34 then "\\\"" else if b == 92 then "\\\\" else if b == 8 then "\\b" else if b
+    == 12 then "\\f" else if b == 10 then "\\n" else if b == 13 then "\\r" else if b == 9 then "\\t" else if b
+    >= 48
+    && b <= 57 then fp_hex_nibble(b - 48) else if b >= 97 && b <= 102 then fp_hex_nibble(b - 87) else "\\u00"
+    ++ fp_hex_nibble(bitAnd(shr(b, 4), 15))
+    ++ fp_hex_nibble(bitAnd(b, 15));
+  out' = out ++ seg;
+}.out;
 
-// Serializes a `FixpointReport` into strict RFC-8259 `zed.fixpoint.stage23.v1` JSON.
-fp_render_fixpoint_json(r: FixpointReport) -> Utf8String =
-    "{\"schema\":\"zed.fixpoint.stage23.v1\",\"ok\":" ++ (if r.ok { "true" } else { "false" })
-        ++ ",\"error_code\":" ++ fp_int_to_dec(r.error_code)
-        ++ ",\"fixpoint_equal\":" ++ (if r.ok && r.stage2_digest_hex == r.stage3_digest_hex { "true" } else { "false" })
-        ++ ",\"stage2_digest\":\"" ++ fp_json_escape_bytes(r.stage2_digest_hex)
-        ++ "\",\"stage3_digest\":\"" ++ fp_json_escape_bytes(r.stage3_digest_hex)
-        ++ "\",\"stage2_artifact_len\":" ++ fp_int_to_dec(r.stage2_artifact_len)
-        ++ ",\"stage3_artifact_len\":" ++ fp_int_to_dec(r.stage3_artifact_len)
-        ++ ",\"evals\":{\"fact5\":" ++ fp_int_to_dec(r.eval_fact)
-        ++ ",\"fib7\":" ++ fp_int_to_dec(r.eval_fib)
-        ++ ",\"lazy_safe0\":" ++ fp_int_to_dec(r.eval_lazy)
-        ++ ",\"euc\":" ++ fp_int_to_dec(r.eval_euc)
-        ++ ",\"pure0\":" ++ fp_int_to_dec(r.eval_pure0)
-        ++ ",\"mul0_trapped\":" ++ (if r.mul0_trapped { "true" } else { "false" })
-        ++ "},\"verified_obligations\":" ++ fp_int_to_dec(r.verified_obls)
-        ++ ",\"elf_planned_bytes\":" ++ fp_int_to_dec(r.elf_planned_bytes)
-        ++ ",\"path_invariant\":" ++ (if r.path_invariant { "true" } else { "false" })
-        ++ ",\"hermetic_code\":" ++ fp_int_to_dec(r.hermetic_code) ++ "}";
+/// Serializes [FixpointReport] [r] into strict RFC-8259 `zed.fixpoint.stage23.v1` JSON.
+fp_render_fixpoint_json(r: FixpointReport) -> Utf8String = "{\"schema\":\"zed.fixpoint.stage23.v1\",\"ok\":"
+  ++ (if r.ok then "true" else "false")
+  ++ ",\"error_code\":"
+  ++ fp_int_to_dec(r.error_code)
+  ++ ",\"fixpoint_equal\":"
+  ++ (if r.ok && r.stage2_digest_hex == r.stage3_digest_hex then "true" else "false")
+  ++ ",\"stage2_digest\":\""
+  ++ fp_json_escape_bytes(r.stage2_digest_hex)
+  ++ "\",\"stage3_digest\":\""
+  ++ fp_json_escape_bytes(r.stage3_digest_hex)
+  ++ "\",\"stage2_artifact_len\":"
+  ++ fp_int_to_dec(r.stage2_artifact_len)
+  ++ ",\"stage3_artifact_len\":"
+  ++ fp_int_to_dec(r.stage3_artifact_len)
+  ++ ",\"evals\":{\"fact5\":"
+  ++ fp_int_to_dec(r.eval_fact)
+  ++ ",\"fib7\":"
+  ++ fp_int_to_dec(r.eval_fib)
+  ++ ",\"lazy_safe0\":"
+  ++ fp_int_to_dec(r.eval_lazy)
+  ++ ",\"euc\":"
+  ++ fp_int_to_dec(r.eval_euc)
+  ++ ",\"pure0\":"
+  ++ fp_int_to_dec(r.eval_pure0)
+  ++ ",\"mul0_trapped\":"
+  ++ (if r.mul0_trapped then "true" else "false")
+  ++ "},\"verified_obligations\":"
+  ++ fp_int_to_dec(r.verified_obls)
+  ++ ",\"elf_planned_bytes\":"
+  ++ fp_int_to_dec(r.elf_planned_bytes)
+  ++ ",\"path_invariant\":"
+  ++ (if r.path_invariant then "true" else "false")
+  ++ ",\"hermetic_code\":"
+  ++ fp_int_to_dec(r.hermetic_code)
+  ++ "}";

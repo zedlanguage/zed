@@ -30,9 +30,10 @@ use zed_codegen::ffi_call::extract_elf_rpaths;
 use zed_codegen::{COMPILER_SYMBOL_DENYLIST, check_standalone_elf};
 use zed_driver::{
     BuildConfig, CompileConfig, DiagFormat, MAX_STANDALONE_AOT_BYTES, OracleConfig, PackageConfig,
-    RunConfig, build_aot, compile_source, compile_workspace_file, discover_libzed_root,
-    format_source, inspect_elf64, link_workspace_to_source, load_workspace_from_file,
-    render_diagnostics, run_workspace_jit, verify_differential,
+    RunConfig, SyntaxMode, build_aot, compile_source, compile_source_with_mode,
+    compile_workspace_file, discover_libzed_root, format_source, inspect_elf64,
+    link_workspace_to_source, load_workspace_from_file, render_diagnostics, run_workspace_jit,
+    verify_differential,
 };
 use zed_intern::Interner;
 use zed_resolve::parse_manifest;
@@ -340,7 +341,12 @@ fn verify_dedup_manifest_and_rt() -> TestRes {
         !rt_src.contains("import libzed."),
         "zed/rt/libzed.zed must stay standalone"
     );
-    let rt_unit = compile_source("libzed_rt", &rt_src, CompileConfig::default())?;
+    let rt_unit = compile_source_with_mode(
+        "libzed_rt",
+        &rt_src,
+        CompileConfig::default(),
+        SyntaxMode::DotAssign,
+    )?;
     assert!(
         !rt_unit.has_errors(),
         "zed/rt/libzed.zed failed standalone compile"
