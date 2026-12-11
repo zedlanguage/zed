@@ -54,7 +54,7 @@ local alloc_bytes_slice_raw(heap: RtHeap, body: BytesSliceBody) -> (RtHeap, Word
   }
 }
 
-/// Allocates an immutable `ObjTag::BytesSlice` backed by `ObjTag::BytesBuf`.
+/// Allocates an immutable `ObjTag::BytesSlice` backed by `ObjTag::BytesBuf` (collision-free helper).
 ///
 /// Empty slices allocate only the 32-byte slice descriptor with `buf = word_unit()`.
 ///
@@ -64,7 +64,7 @@ local alloc_bytes_slice_raw(heap: RtHeap, body: BytesSliceBody) -> (RtHeap, Word
 ///
 /// ## Returns
 /// Pair `(updated_heap, bytes_slice_word)`, or [#rtErr].
-heap_alloc_bytes(heap: RtHeap, data: [int]) -> (RtHeap, Word) | RtError = if data.len == 0 {
+rt_heap_alloc_bytes(heap: RtHeap, data: [int]) -> (RtHeap, Word) | RtError = if data.len == 0 {
   alloc_bytes_slice_raw(heap, BytesSliceBody(buf: word_unit(), offset: 0, len: 0))
 } else {
   match alloc_bytes_buf(heap, data) {
@@ -75,6 +75,16 @@ heap_alloc_bytes(heap: RtHeap, data: [int]) -> (RtHeap, Word) | RtError = if dat
     },
   }
 };
+
+/// Allocates an immutable `ObjTag::BytesSlice` backed by `ObjTag::BytesBuf`.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [data]: Raw bytes (`0..=255`).
+///
+/// ## Returns
+/// Pair `(updated_heap, bytes_slice_word)`, or [#rtErr].
+heap_alloc_bytes(heap: RtHeap, data: [int]) -> (RtHeap, Word) | RtError = rt_heap_alloc_bytes(heap, data);
 
 /// Reads the exact byte slice of a validated `BytesBuf` or `BytesSlice` slot [addr].
 ///

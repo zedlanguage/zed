@@ -30,6 +30,8 @@ import zir.port_ops.{
   is_store_txn_borrower,
   is_store_txn_consumer,
   op_fs_read,
+  op_fs_read_bytes,
+  op_fs_write_bytes,
   op_store_commit,
   op_store_delete,
   op_store_get,
@@ -56,6 +58,8 @@ struct PortOpsFixture {
   m: ZirModule,
   p0: ValueId,
   c_ok: ValueId,
+  c_read_bytes: ValueId,
+  c_write_bytes: ValueId,
   c_neg: ValueId,
   c_bool: ValueId,
   is_a: ValueId,
@@ -83,7 +87,9 @@ local build_port_ops_fixture() -> PortOpsFixture {
   };
   p0 = params[0] else #outOfBounds -> 0;
   (b2, _, c_ok) = unwrap_nv(builder_emit_const(b1, root, #int(op_fs_read()), fi, sp), b1);
-  (b3, _, c_neg) = unwrap_nv(builder_emit_const(b2, root, #int(-1), fi, sp), b2);
+  (b2a, _, c_read_bytes) = unwrap_nv(builder_emit_const(b2, root, #int(op_fs_read_bytes()), fi, sp), b2);
+  (b2b, _, c_write_bytes) = unwrap_nv(builder_emit_const(b2a, root, #int(op_fs_write_bytes()), fi, sp), b2a);
+  (b3, _, c_neg) = unwrap_nv(builder_emit_const(b2b, root, #int(-1), fi, sp), b2b);
   (b4, _, c_bool) = unwrap_nv(builder_emit_const(b3, root, #bool(true), fb, sp), b3);
   (b5, _, is_a) = unwrap_nv(builder_emit_prim(b4, root, #atomIs(sym_id(1)), [p0], fb, sp), b4);
   (b6, _, is_any) = unwrap_nv(builder_emit_prim(b5, root, #isAnyAtom, [p0], fb, sp), b5);
@@ -126,6 +132,8 @@ local build_port_ops_fixture() -> PortOpsFixture {
     m: builder_finish(b23),
     p0:,
     c_ok:,
+    c_read_bytes:,
+    c_write_bytes:,
     c_neg:,
     c_bool:,
     is_a:,
@@ -158,6 +166,10 @@ run_port_ops_self_tests() -> bool {
     && !is_store_txn_borrower(op_store_commit());
   fx = build_port_ops_fixture();
   codes = opt_is(port_sync_op_code(fx.m, [fx.p0, fx.c_ok]), op_fs_read())
+    && op_fs_read_bytes() == 5
+    && op_fs_write_bytes() == 6
+    && opt_is(port_sync_op_code(fx.m, [fx.p0, fx.c_read_bytes]), op_fs_read_bytes())
+    && opt_is(port_sync_op_code(fx.m, [fx.p0, fx.c_write_bytes]), op_fs_write_bytes())
     && opt_none(port_sync_op_code(fx.m, [fx.p0]))
     && opt_none(port_sync_op_code(fx.m, [fx.p0, fx.p0]))
     && opt_none(port_sync_op_code(fx.m, [fx.p0, fx.is_a]))

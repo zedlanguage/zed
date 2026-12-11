@@ -1,0 +1,346 @@
+//! Mirrors: crates/zed-rt/src/dbsp_wave.rs
+
+import rt.word_atoms.{Ord, cmp_int, u64_max};
+
+/// Hierarchical reactive wave stamp `(epoch, coords)` matching `WaveStamp` (`design/03-05 §5.1`).
+///
+/// ## Fields
+/// - [epoch]: Outermost arrival epoch coordinate (`>= 0`).
+/// - [coords]: Nested inner scope or `fix` iteration coordinates.
+struct WaveStamp { epoch: int, coords: [int] }
+
+/// Compile-time Naiad path summary representing minimum coordinate increments (`design/03-05 §5.2`).
+///
+/// ## Fields
+/// - [epoch_delta]: Minimum increment to root `epoch`.
+/// - [coord_deltas]: Minimum increments to nested `coords[0..k]`.
+struct PathSummary { epoch_delta: int, coord_deltas: [int] }
+
+/// One active in-flight wave stamp entry with positive multiplicity.
+///
+/// ## Fields
+/// - [stamp]: Active [WaveStamp].
+/// - [count]: Positive in-flight multiplicity (`>= 1`).
+local struct ActiveStamp { stamp: WaveStamp, count: int }
+
+/// Live frontier antichain of minimal incomparable active [WaveStamp]s under `<=p`.
+///
+/// ## Fields
+/// - [active]: Sorted active `(stamp, count)` table in canonical `<=lex` order.
+/// - [frontier]: Minimal incomparable frontier stamps under `<=p` sorted by `<=lex`.
+struct FrontierAntichain { active: [ActiveStamp], frontier: [WaveStamp] }
+
+/// Fail-closed wave ordering and arithmetic error tag.
+///
+/// ## Variants
+/// - [#invalidWaveOrder]: Overflow, depth mismatch, or completing an inactive stamp.
+type DbspWaveError = #invalidWaveOrder;
+
+/// Creates a root-level [WaveStamp] `(epoch)` with no nested coordinates.
+///
+/// ## Params
+/// - [epoch]: Outermost epoch coordinate.
+///
+/// ## Returns
+/// Root [WaveStamp].
+wave_stamp_root(epoch: int) -> WaveStamp = WaveStamp(epoch:, coords: []);
+
+/// Enters a nested scope by appending inner coordinate [inner].
+///
+/// ## Params
+/// - [s]: Parent [WaveStamp].
+/// - [inner]: New innermost coordinate.
+///
+/// ## Returns
+/// Extended [WaveStamp].
+wave_stamp_enter_scope(s: WaveStamp, inner: int) -> WaveStamp = s with { coords = s.coords.push(inner) };
+
+/// Leaves the innermost nested scope, returning `#none` if already at root depth.
+///
+/// ## Params
+/// - [s]: Active [WaveStamp].
+///
+/// ## Returns
+/// Outer [WaveStamp] or `#none`.
+wave_stamp_leave_scope(s: WaveStamp) -> WaveStamp | #none = if s.coords.len == 0 { #none } else {
+  (rest, _) = s.coords.pop() else #empty -> ([], 0);
+  s with { coords = rest }
+};
+
+/// Returns [s] with its innermost coordinate incremented by [delta] (checked against `u64_max()`).
+///
+/// ## Params
+/// - [s]: Active [WaveStamp].
+/// - [delta]: Non-negative increment.
+///
+/// ## Returns
+/// Advanced [WaveStamp] or `#invalidWaveOrder` on overflow.
+wave_stamp_advance_inner(s: WaveStamp, delta: int) -> WaveStamp | DbspWaveError = if delta < 0 {
+  #invalidWaveOrder
+} else if s.coords.len == 0 {
+  if s.epoch + delta > u64_max() { #invalidWaveOrder } else { s with { epoch = s.epoch + delta } }
+} else {
+  idx = s.coords.len - 1;
+  cur = s.coords[idx] else #outOfBounds -> 0;
+  if cur + delta > u64_max() { #invalidWaveOrder } else {
+    s with { coords = s.coords.set(idx, cur + delta) else #outOfBounds -> s.coords }
+  }
+};
+
+/// Compares two [WaveStamp]s under canonical lexicographic total order (`<=lex`).
+///
+/// ## Params
+/// - [a]: Left stamp.
+/// - [b]: Right stamp.
+///
+/// ## Returns
+/// Canonical [Ord].
+wave_stamp_cmp_lex(a: WaveStamp, b: WaveStamp) -> Ord = if a.epoch != b.epoch {
+  cmp_int(a.epoch, b.epoch)
+} else {
+  lim = if a.coords.len < b.coords.len then a.coords.len else b.coords.len;
+  res = loop i {
+    initial .ord: Ord = #eq;
+    while i < lim && ord == #eq;
+    x = a.coords[i] else #outOfBounds -> 0;
+    y = b.coords[i] else #outOfBounds -> 0;
+    if x != y {
+      ord' = cmp_int(x, y);
+    };
+  }.ord;
+  if res != #eq then res else cmp_int(a.coords.len, b.coords.len)
+};
+
+/// Compares two [WaveStamp]s under causal product partial order (`<=p`); `#none` if incomparable.
+///
+/// ## Params
+/// - [a]: Left stamp.
+/// - [b]: Right stamp.
+///
+/// ## Returns
+/// `Ord` (`#lt`, `#eq`, `#gt`) or `#none` when incomparable or differing depth.
+wave_stamp_partial_cmp_product(a: WaveStamp, b: WaveStamp) -> Ord | #none = if a.coords.len != b.coords.len {
+  #none
+} else {
+  st = loop i {
+    initial .has_lt = a.epoch < b.epoch;
+    initial .has_gt = a.epoch > b.epoch;
+    while i < a.coords.len && !(has_lt && has_gt);
+    x = a.coords[i] else #outOfBounds -> 0;
+    y = b.coords[i] else #outOfBounds -> 0;
+    if x < y {
+      has_lt' = true;
+    } else if x > y {
+      has_gt' = true;
+    };
+  };
+  if !st.has_lt && !st.has_gt { #eq } else if st.has_lt && !st.has_gt { #lt } else if !st.has_lt
+    && st.has_gt { #gt } else { #none }
+};
+
+/// Returns `true` iff `a <=p b` under causal product partial order.
+///
+/// ## Params
+/// - [a]: Left stamp.
+/// - [b]: Right stamp.
+///
+/// ## Returns
+/// `true` if `a <=p b`.
+wave_stamp_le_product(a: WaveStamp, b: WaveStamp) -> bool = match wave_stamp_partial_cmp_product(a, b) {
+  #lt -> true,
+  #eq -> true,
+  #gt -> false,
+  #none -> false,
+};
+
+/// Constructs a zero-increment [PathSummary] at [inner_depth].
+///
+/// ## Params
+/// - [inner_depth]: Number of nested inner coordinates.
+///
+/// ## Returns
+/// Zero [PathSummary].
+path_summary_zero(inner_depth: int) -> PathSummary = PathSummary(
+  epoch_delta: 0,
+  coord_deltas: loop i {
+    initial .out: [int] = [];
+    while i < inner_depth;
+    out' = out.push(0);
+  }.out,
+);
+
+/// Composes two [PathSummary] values (`a + b`) with checked `u64` arithmetic.
+///
+/// ## Params
+/// - [a]: First path summary.
+/// - [b]: Second path summary.
+///
+/// ## Returns
+/// Composed [PathSummary] or `#invalidWaveOrder`.
+path_summary_compose(a: PathSummary, b: PathSummary) -> PathSummary | DbspWaveError = if a.coord_deltas.len
+  != b.coord_deltas.len
+  || a.epoch_delta + b.epoch_delta > u64_max() { #invalidWaveOrder } else {
+  st = loop i {
+    initial .out: [int] = [];
+    initial .ovf = false;
+    while i < a.coord_deltas.len && !ovf;
+    s = (a.coord_deltas[i] else #outOfBounds -> 0) + (b.coord_deltas[i] else #outOfBounds -> 0);
+    if s > u64_max() {
+      ovf' = true;
+    } else {
+      out' = out.push(s);
+    };
+  };
+  if st.ovf then #invalidWaveOrder else PathSummary(
+    epoch_delta: a.epoch_delta + b.epoch_delta,
+    coord_deltas: st.out,
+  )
+};
+
+/// Applies [summary] to [stamp] with checked `u64` arithmetic.
+///
+/// ## Params
+/// - [summary]: Path summary increments.
+/// - [stamp]: Starting [WaveStamp].
+///
+/// ## Returns
+/// Advanced [WaveStamp] or `#invalidWaveOrder`.
+path_summary_apply(summary: PathSummary, stamp: WaveStamp) -> WaveStamp
+  | DbspWaveError = if summary.coord_deltas.len != stamp.coords.len
+  || stamp.epoch + summary.epoch_delta > u64_max() { #invalidWaveOrder } else {
+  st = loop i {
+    initial .out: [int] = [];
+    initial .ovf = false;
+    while i < stamp.coords.len && !ovf;
+    s = (stamp.coords[i] else #outOfBounds -> 0) + (summary.coord_deltas[i] else #outOfBounds -> 0);
+    if s > u64_max() {
+      ovf' = true;
+    } else {
+      out' = out.push(s);
+    };
+  };
+  if st.ovf then #invalidWaveOrder else WaveStamp(epoch: stamp.epoch + summary.epoch_delta, coords: st.out)
+};
+
+/// Creates an empty [FrontierAntichain].
+///
+/// ## Returns
+/// Fresh empty [FrontierAntichain].
+frontier_new() -> FrontierAntichain = FrontierAntichain(active: [], frontier: []);
+
+/// Recomputes minimal incomparable frontier stamps from sorted [active] stamps.
+///
+/// ## Params
+/// - [active]: Sorted `<=lex` active stamps.
+///
+/// ## Returns
+/// Sorted minimal frontier stamps under `<=p`.
+local rebuild_frontier(active: [ActiveStamp]) -> [WaveStamp] = loop i {
+  initial .fr: [WaveStamp] = [];
+  while i < active.len;
+  cand = (active[i] else #outOfBounds -> ActiveStamp(stamp: wave_stamp_root(0), count: 0)).stamp;
+  dom = loop j {
+    initial .hit = false;
+    while j < fr.len && !hit;
+    f = fr[j] else #outOfBounds -> wave_stamp_root(0);
+    if wave_stamp_le_product(f, cand) {
+      hit' = true;
+    };
+  }.hit;
+  if !dom {
+    fr' = fr.push(cand);
+  };
+}.fr;
+
+/// Inserts [stamp] into sorted `active` table or increments its in-flight multiplicity.
+///
+/// ## Params
+/// - [fa]: Owned [FrontierAntichain].
+/// - [stamp]: In-flight [WaveStamp].
+///
+/// ## Returns
+/// Updated [FrontierAntichain].
+frontier_add_inflight(fa: FrontierAntichain, stamp: WaveStamp) -> FrontierAntichain {
+  st = loop i {
+    initial .out: [ActiveStamp] = [];
+    initial .done = false;
+    while i < fa.active.len;
+    a = fa.active[i] else #outOfBounds -> ActiveStamp(stamp: wave_stamp_root(0), count: 0);
+    if done {
+      out' = out.push(a);
+    } else {
+      ord = wave_stamp_cmp_lex(a.stamp, stamp);
+      if ord == #lt {
+        out' = out.push(a);
+      } else if ord == #eq {
+        out' = out.push(a with { count = a.count + 1 });
+        done' = true;
+      } else {
+        out' = out.push(ActiveStamp(stamp:, count: 1)).push(a);
+        done' = true;
+      };
+    };
+  };
+  next_act = if st.done then st.out else st.out.push(ActiveStamp(stamp:, count: 1));
+  FrontierAntichain(active: next_act, frontier: rebuild_frontier(next_act))
+}
+
+/// Completes one in-flight occurrence of [stamp], returning `#invalidWaveOrder` if inactive.
+///
+/// ## Params
+/// - [fa]: Owned [FrontierAntichain].
+/// - [stamp]: Completing [WaveStamp].
+///
+/// ## Returns
+/// Updated [FrontierAntichain] or `#invalidWaveOrder`.
+frontier_complete_inflight(fa: FrontierAntichain, stamp: WaveStamp) -> FrontierAntichain | DbspWaveError {
+  st = loop i {
+    initial .out: [ActiveStamp] = [];
+    initial .found = false;
+    while i < fa.active.len;
+    a = fa.active[i] else #outOfBounds -> ActiveStamp(stamp: wave_stamp_root(0), count: 0);
+    if !found && wave_stamp_cmp_lex(a.stamp, stamp) == #eq {
+      found' = true;
+      if a.count > 1 {
+        out' = out.push(a with { count = a.count - 1 });
+      };
+    } else {
+      out' = out.push(a);
+    };
+  };
+  if !st.found { #invalidWaveOrder } else {
+    FrontierAntichain(active: st.out, frontier: rebuild_frontier(st.out))
+  }
+}
+
+/// Returns `true` iff no active stamp `s` satisfies `s <=p target`.
+///
+/// ## Params
+/// - [fa]: Live [FrontierAntichain].
+/// - [target]: Target [WaveStamp].
+///
+/// ## Returns
+/// `true` when [target] is complete under `<=p`.
+frontier_is_complete_product(fa: FrontierAntichain, target: WaveStamp) -> bool = loop i {
+  initial .ok = true;
+  while i < fa.frontier.len && ok;
+  f = fa.frontier[i] else #outOfBounds -> wave_stamp_root(0);
+  if wave_stamp_le_product(f, target) {
+    ok' = false;
+  };
+}.ok;
+
+/// Returns `true` iff no active stamp `s` satisfies `s <=lex target` (`O(1)`).
+///
+/// ## Params
+/// - [fa]: Live [FrontierAntichain].
+/// - [target]: Target [WaveStamp].
+///
+/// ## Returns
+/// `true` when [target] is complete under `<=lex`.
+frontier_is_complete_lex(fa: FrontierAntichain, target: WaveStamp) -> bool = if fa.active.len == 0 {
+  true
+} else {
+  first = (fa.active[0] else #outOfBounds -> ActiveStamp(stamp: wave_stamp_root(0), count: 0)).stamp;
+  wave_stamp_cmp_lex(first, target) == #gt
+};

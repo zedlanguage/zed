@@ -10,7 +10,14 @@ import rt.heap_raw.{RtHeap, heap_opt_ptr, heap_ptr_of, heap_slot_at_known_addres
 
 import rt.heap_shared_view.{heap_shared_view, shared_view_pam_seq_get, shared_view_pvec_get};
 
-import rt.heap_tags.{RtError, obj_tag_pam_seq, obj_tag_pvec_root, obj_tag_rope_concat, rt_err_out_of_bounds};
+import rt.heap_tags.{
+  RtError,
+  obj_tag_pam_seq,
+  obj_tag_pvec_root,
+  obj_tag_rope_concat,
+  obj_tag_rope_leaf,
+  rt_err_out_of_bounds,
+};
 
 import rt.word.{Word, word_as_int, word_is_heap_ptr, word_unit};
 
@@ -129,6 +136,8 @@ local next_rope_chunk(heap: RtHeap, stack: [int]) -> ([int], [int]) {
 
 /// Compares two live `Rope` trees lexicographically by UTF-8 bytes without flattening.
 ///
+/// Uses a direct zero-stack fast path when both roots are `RopeLeaf` slots (`word_cmp.rs::cmp_ropes`).
+///
 /// ## Params
 /// - [heap]: Runtime heap instance.
 /// - [a]: Left rope root slot address.
@@ -137,33 +146,39 @@ local next_rope_chunk(heap: RtHeap, stack: [int]) -> ([int], [int]) {
 /// ## Returns
 /// Canonical UTF-8 byte [Ord].
 cmp_ropes(heap: RtHeap, a: int, b: int) -> Ord {
-  loop {
-    initial sa = [a];
-    initial sb = [b];
-    initial ca: [int] = [];
-    initial cb: [int] = [];
-    initial .ord: Ord = #eq;
-    initial done = false;
-    while !done;
-    (sa1, ca1) = if ca.len == 0 then next_rope_chunk(heap, sa) else (sa, ca);
-    (sb1, cb1) = if cb.len == 0 then next_rope_chunk(heap, sb) else (sb, cb);
-    if ca1.len == 0 || cb1.len == 0 {
-      ord' = cmp_int(if ca1.len > 0 then 1 else 0, if cb1.len > 0 then 1 else 0);
-      done' = true;
-    } else {
-      n = if ca1.len < cb1.len then ca1.len else cb1.len;
-      c = cmp_byte_slices(ca1.slice(0, n), cb1.slice(0, n));
-      if c != #eq {
-        ord' = c;
+  sa_slot = heap_slot_at_known_address(heap, a);
+  sb_slot = heap_slot_at_known_address(heap, b);
+  if sa_slot.hdr.tag == obj_tag_rope_leaf() && sb_slot.hdr.tag == obj_tag_rope_leaf() {
+    cmp_byte_slices(sa_slot.bytes.slice(0, sa_slot.hdr.len), sb_slot.bytes.slice(0, sb_slot.hdr.len))
+  } else {
+    loop {
+      initial sa = [a];
+      initial sb = [b];
+      initial ca: [int] = [];
+      initial cb: [int] = [];
+      initial .ord: Ord = #eq;
+      initial done = false;
+      while !done;
+      (sa1, ca1) = if ca.len == 0 then next_rope_chunk(heap, sa) else (sa, ca);
+      (sb1, cb1) = if cb.len == 0 then next_rope_chunk(heap, sb) else (sb, cb);
+      if ca1.len == 0 || cb1.len == 0 {
+        ord' = cmp_int(if ca1.len > 0 then 1 else 0, if cb1.len > 0 then 1 else 0);
         done' = true;
       } else {
-        sa' = sa1;
-        sb' = sb1;
-        ca' = ca1.slice(n, ca1.len);
-        cb' = cb1.slice(n, cb1.len);
+        n = if ca1.len < cb1.len then ca1.len else cb1.len;
+        c = cmp_byte_slices(ca1.slice(0, n), cb1.slice(0, n));
+        if c != #eq {
+          ord' = c;
+          done' = true;
+        } else {
+          sa' = sa1;
+          sb' = sb1;
+          ca' = ca1.slice(n, ca1.len);
+          cb' = cb1.slice(n, cb1.len);
+        };
       };
-    };
-  }.ord
+    }.ord
+  }
 }
 
 /// Returns the logical element length of a sequence slot (`Tuple`, `Array`, `PVecRoot`, `PamSeq`).

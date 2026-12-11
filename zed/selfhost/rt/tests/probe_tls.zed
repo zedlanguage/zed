@@ -1,0 +1,119 @@
+//! Differential probe support for the Rust runtime oracle. This module has no production counterpart.
+
+import rt.rope_utf8.{utf8_string_to_bytes};
+
+import rt.tls_chain.{
+  is_valid_dns_hostname,
+  match_dns_pattern,
+  max_cert_der_bytes,
+  read_der_elem,
+  validate_der_oid,
+  validate_der_tree,
+  verify_cert_dns_hostname,
+};
+
+import rt.tls_record.{
+  max_tls_ciphertext,
+  max_tls_plaintext,
+  tls_ct_alert,
+  tls_ct_application_data,
+  tls_ct_handshake,
+  tls_open_record,
+  tls_record_layer_new,
+  tls_record_nonce,
+  tls_seal_record,
+};
+
+import rt.tls_tcp.{
+  chacha20_block,
+  chacha20_poly1305_open,
+  chacha20_poly1305_seal,
+  chacha20_xor,
+  ct_eq_bytes,
+  derive_secret,
+  finished_verify_data,
+  hkdf_expand,
+  hkdf_expand_label,
+  hkdf_extract,
+  hmac_sha256,
+  poly1305_mac,
+};
+
+/// Exercises `tls_chain` (DER + RFC 6125), `tls_tcp` (HKDF/HMAC/ChaCha20-Poly1305), and `tls_record`.
+///
+/// ## Returns
+/// Deterministic `[int]` summary vector verified byte-for-byte against Rust `zed_rt`.
+probe_tls() -> [int] {
+  der_seq = [48, 8, 2, 1, 42, 6, 3, 42, 3, 4];
+  der_ok = match validate_der_tree(der_seq) { true -> 1, _ -> 0 };
+  _el = read_der_elem(der_seq, 0, der_seq.len);
+  _oid = validate_der_oid([42, 3, 4], 0, 3);
+  non_min_der = match validate_der_tree([2, 2, 0, 1]) { #malformedDer -> 1, _ -> 0 };
+  wc_ok = if match_dns_pattern("*.example.com", "api.example.com") then 1 else 0;
+  wc_apex_rej = if !match_dns_pattern("*.example.com", "example.com") then 1 else 0;
+  wc_sub_rej = if !match_dns_pattern("*.example.com", "a.b.example.com") then 1 else 0;
+  cert_ok = match verify_cert_dns_hostname(["*.example.com"], "", "web.example.com") { true -> 1, _ -> 0 };
+  _h_ok = is_valid_dns_hostname("example.com");
+  key = loop i {
+    initial .k: [int] = [];
+    while i < 32;
+    k' = k.push(i);
+  }.k;
+  iv = loop i {
+    initial .v: [int] = [];
+    while i < 12;
+    v' = v.push(i + 10);
+  }.v;
+  prk = hkdf_extract(utf8_string_to_bytes("salt"), utf8_string_to_bytes("ikm"));
+  _hm = hmac_sha256(key, utf8_string_to_bytes("msg"));
+  _he = hkdf_expand(prk, utf8_string_to_bytes("info"), 32);
+  _hel = hkdf_expand_label(prk, utf8_string_to_bytes("key"), [], 32);
+  ds = derive_secret(prk, utf8_string_to_bytes("derived"), []);
+  fin = finished_verify_data(prk, utf8_string_to_bytes("hello"));
+  _blk = chacha20_block(key, 0, iv);
+  _xr = chacha20_xor(key, 1, iv, [1, 2, 3]);
+  _pm = poly1305_mac(key, [1, 2, 3]);
+  _aead = match chacha20_poly1305_seal(key, iv, [9], [1, 2, 3]) {
+    #none -> 0,
+    (ct, tag) -> match chacha20_poly1305_open(key, iv, [9], ct, tag) { #none -> 0, pt -> pt.len },
+  };
+  layer0 = tls_record_layer_new(key, iv, key, iv);
+  (rec_rt, tamper_rej) = match tls_seal_record(layer0, tls_ct_application_data(), [72, 105], 4) {
+    (layer1, frame) -> {
+      ok_rt = match tls_open_record(layer1, frame) {
+        (_, ct, pt) -> if ct == tls_ct_application_data() && ct_eq_bytes(pt, [72, 105]) then 1 else 0,
+        _ -> 0,
+      };
+      bad_frame = frame.set(frame.len - 1, bitXor(frame[frame.len - 1] else #outOfBounds -> 0, 1))
+        else #outOfBounds -> frame;
+      bad_rt = match tls_open_record(layer1, bad_frame) { #badRecordMac -> 1, _ -> 0 };
+      (ok_rt, bad_rt)
+    },
+    _ -> (0, 0),
+  };
+  _meta = max_cert_der_bytes()
+    + tls_ct_alert()
+    + tls_ct_handshake()
+    + max_tls_plaintext()
+    + max_tls_ciphertext()
+    + match tls_record_nonce(iv, 0) {
+      #sequenceOverflow -> 0,
+      #invalidRecord -> 0,
+      #recordOverflow -> 0,
+      #badRecordMac -> 0,
+      bs -> bs.len,
+    };
+  [
+    der_ok,
+    non_min_der,
+    wc_ok,
+    wc_apex_rej,
+    wc_sub_rej,
+    cert_ok,
+    prk[0] else #outOfBounds -> -1,
+    ds[0] else #outOfBounds -> -1,
+    fin[0] else #outOfBounds -> -1,
+    rec_rt,
+    tamper_rej,
+  ]
+}

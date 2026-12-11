@@ -1,0 +1,332 @@
+//! Mirrors: crates/zed-rt/src/par_fold_f64.rs
+
+import rt.heartbeat.{canonical_tree_split};
+
+import rt.word_atoms.{canon_nan_bits};
+
+import rt.word_f64.{f64_to_bits};
+
+/// Built-in IEEE-754 `f64` reduction operators supported on Zed's canonical tree.
+///
+/// ## Variants
+/// - [#add]: IEEE-754 addition with canonical NaN and exact identity `-0.0`.
+/// - [#mul]: IEEE-754 multiplication with canonical NaN and exact identity `1.0`.
+/// - [#min]: IEEE 754-2019 NaN-propagating `minimum` (`-0.0 < +0.0`).
+/// - [#max]: IEEE 754-2019 NaN-propagating `maximum` (`-0.0 < +0.0`).
+type F64ReduceOp = #add | #mul | #min | #max;
+
+/// Canonicalizes any NaN value to Zed's quiet canonical NaN payload.
+///
+/// ## Params
+/// - [x]: Input `f64` value.
+///
+/// ## Returns
+/// Canonical `f64` with any NaN collapsed to `CANON_NAN_BITS`.
+f64_canon(x: f64) -> f64 = if !(x == x) then 0.0 / 0.0 else x;
+
+/// Returns `true` iff [x] is negative (including `-0.0`).
+///
+/// ## Params
+/// - [x]: Non-NaN `f64` value.
+///
+/// ## Returns
+/// `true` if the IEEE-754 sign bit of [x] is set.
+f64_is_sign_neg(x: f64) -> bool = if x == 0.0 then 1.0 / x < 0.0 else x < 0.0;
+
+/// Returns `true` iff [x] is finite (neither NaN nor infinite).
+///
+/// ## Params
+/// - [x]: Input `f64` value.
+///
+/// ## Returns
+/// `true` when [x] is finite.
+f64_is_finite(x: f64) -> bool = x == x && x != 1.0 / 0.0 && x != -1.0 / 0.0;
+
+/// Returns exact IEEE-754 `-0.0` (sign bit set, zero magnitude).
+///
+/// ## Returns
+/// Negative zero `-0.0`.
+f64_neg_zero() -> f64 = -0.0;
+
+/// Returns the exact empty-sequence identity for [op], or `#none` for `#min`/`#max`.
+///
+/// ## Params
+/// - [op]: Reduction operator.
+///
+/// ## Returns
+/// Identity `f64` or `#none`.
+f64_reduce_empty_identity(op: F64ReduceOp) -> f64 | #none = match op {
+  #add -> f64_neg_zero(),
+  #mul -> 1.0,
+  #min -> #none,
+  #max -> #none,
+};
+
+/// IEEE 754-2019 `minimum`: propagates canonical quiet NaN and orders `-0.0 < +0.0`.
+///
+/// ## Params
+/// - [a]: Left operand.
+/// - [b]: Right operand.
+///
+/// ## Returns
+/// Canonical IEEE 754-2019 minimum.
+f64_min_ieee(a: f64, b: f64) -> f64 = if !(a == a) || !(b == b) { 0.0 / 0.0 } else if a < b
+  || a == b && f64_is_sign_neg(a) { a } else { b };
+
+/// IEEE 754-2019 `maximum`: propagates canonical quiet NaN and orders `-0.0 < +0.0`.
+///
+/// ## Params
+/// - [a]: Left operand.
+/// - [b]: Right operand.
+///
+/// ## Returns
+/// Canonical IEEE 754-2019 maximum.
+f64_max_ieee(a: f64, b: f64) -> f64 = if !(a == a) || !(b == b) { 0.0 / 0.0 } else if a > b
+  || a == b && !f64_is_sign_neg(a) { a } else { b };
+
+/// Combines two canonicalized `f64` values under [op] and canonicalizes NaN.
+///
+/// ## Params
+/// - [op]: Reduction operator.
+/// - [a]: Left operand.
+/// - [b]: Right operand.
+///
+/// ## Returns
+/// Combined canonical `f64`.
+f64_reduce_apply(op: F64ReduceOp, a: f64, b: f64) -> f64 = match op {
+  #add -> f64_canon(a + b),
+  #mul -> f64_canon(a * b),
+  #min -> f64_min_ieee(a, b),
+  #max -> f64_max_ieee(a, b),
+};
+
+/// Unrounded `(sum, comp)` carrier for Neumaier compensated canonical-tree summation.
+///
+/// ## Fields
+/// - [sum]: Running primary IEEE-754 sum.
+/// - [comp]: Accumulated rounding-error compensation term.
+struct NeumaierPair { sum: f64, comp: f64 }
+
+/// Constructs a leaf [NeumaierPair] carrying `(value, 0.0)`.
+///
+/// ## Params
+/// - [value]: Leaf `f64` value.
+///
+/// ## Returns
+/// Initialized [NeumaierPair].
+neumaier_from_f64(value: f64) -> NeumaierPair = NeumaierPair(sum: value, comp: 0.0);
+
+/// Returns absolute value of [x] without branches on NaN.
+///
+/// ## Params
+/// - [x]: Input `f64`.
+///
+/// ## Returns
+/// `|x|`.
+local f64_abs(x: f64) -> f64 = if x < 0.0 then -x else x;
+
+/// Combines two unrounded [NeumaierPair] carriers bit-identically to Rust `NeumaierPair::combine`.
+///
+/// ## Params
+/// - [a]: Left carrier.
+/// - [b]: Right carrier.
+///
+/// ## Returns
+/// Combined compensated [NeumaierPair].
+neumaier_combine(a: NeumaierPair, b: NeumaierPair) -> NeumaierPair {
+  s = a.sum + b.sum;
+  err = if f64_abs(a.sum) >= f64_abs(b.sum) then a.sum - s + b.sum else b.sum - s + a.sum;
+  NeumaierPair(sum: s, comp: a.comp + b.comp + err)
+}
+
+/// Finalizes [p] preserving `-0.0` when `comp == 0.0` and canonicalizing NaN.
+///
+/// ## Params
+/// - [p]: Final [NeumaierPair].
+///
+/// ## Returns
+/// Canonical `f64` sum.
+neumaier_finish(p: NeumaierPair) -> f64 = f64_canon(
+  if f64_is_finite(p.sum) && p.comp != 0.0 then p.sum + p.comp else p.sum,
+);
+
+/// Creates a 64-entry zeroed block buffer for canonical binary-tree reduction.
+///
+/// ## Returns
+/// Array of 64 `0.0` entries.
+local make_f64_blocks() -> [f64] = loop i {
+  initial .out: [f64] = [];
+  while i < 64;
+  out' = out.push(0.0);
+}.out;
+
+/// Creates a 64-entry zeroed [NeumaierPair] block buffer.
+///
+/// ## Returns
+/// Array of 64 zeroed [NeumaierPair] entries.
+local make_neumaier_blocks() -> [NeumaierPair] = loop i {
+  initial .out: [NeumaierPair] = [];
+  while i < 64;
+  out' = out.push(neumaier_from_f64(0.0));
+}.out;
+
+/// Counts trailing zero bits of a positive integer [m].
+///
+/// ## Params
+/// - [m]: Positive bitmask.
+///
+/// ## Returns
+/// Index of lowest set bit in `[0, 63]`.
+local ctz_pos(m: int) -> int = loop {
+  initial x = m;
+  initial .k = 0;
+  while x > 0 && bitAnd(x, 1) == 0;
+  x' = shr(x, 1);
+  k' = k + 1;
+}.k;
+
+/// Reduces a non-empty `f64` array on Zed's canonical binary-decomposition tree.
+///
+/// ## Params
+/// - [values]: Non-empty input `f64` slice.
+/// - [op]: Reduction operator.
+///
+/// ## Returns
+/// Bit-identical canonical tree reduction matching `par_fold_f64_canonical`.
+local reduce_f64_canonical_nonempty(values: [f64], op: F64ReduceOp) -> f64 {
+  st = loop i {
+    initial .blocks = make_f64_blocks();
+    initial .mask = 0;
+    while i < values.len;
+    raw = values[i] else #outOfBounds -> 0.0;
+    merged = loop {
+      initial .cur = f64_canon(raw);
+      initial .m = mask;
+      initial .h: int[0..] = 0;
+      while bitAnd(shr(m, h), 1) != 0;
+      prev = blocks[h] else #outOfBounds -> 0.0;
+      m' = bitXor(m, shl(1, h));
+      cur' = f64_reduce_apply(op, prev, cur);
+      h' = h + 1;
+    };
+    blocks' = blocks.set(merged.h, merged.cur) else #outOfBounds -> blocks;
+    mask' = bitOr(merged.m, shl(1, merged.h));
+  };
+  low = ctz_pos(st.mask);
+  m0 = bitAnd(st.mask, st.mask - 1);
+  acc0 = st.blocks[low] else #outOfBounds -> 0.0;
+  loop {
+    initial m = m0;
+    initial .acc = acc0;
+    while m > 0;
+    h = ctz_pos(m);
+    blk = st.blocks[h] else #outOfBounds -> 0.0;
+    acc' = f64_reduce_apply(op, blk, acc);
+    m' = bitAnd(m, m - 1);
+  }.acc
+}
+
+/// Canonical binary-decomposition `f64` reduction with optional initial value [init].
+///
+/// ## Params
+/// - [values]: Input `f64` slice.
+/// - [op]: Reduction operator.
+/// - [init]: Optional initial accumulator.
+///
+/// ## Returns
+/// Bit-identical reduced `f64`, or `#none` for empty `#min`/`#max` with `#none` init.
+par_fold_f64_canonical_with_init(values: [f64], op: F64ReduceOp, init: f64 | #none) -> f64 | #none {
+  if values.len == 0 { match init { #none -> f64_reduce_empty_identity(op), v -> f64_canon(v) } } else {
+    _split_check = canonical_tree_split(values.len);
+    reduced = reduce_f64_canonical_nonempty(values, op);
+    match init { #none -> reduced, v -> f64_reduce_apply(op, f64_canon(v), reduced) }
+  }
+}
+
+/// Canonical binary-decomposition `f64` reduction without initial value.
+///
+/// ## Params
+/// - [values]: Input `f64` slice.
+/// - [op]: Reduction operator.
+///
+/// ## Returns
+/// Bit-identical reduced `f64`, or `#none` for empty `#min`/`#max`.
+par_fold_f64_canonical(values: [f64], op: F64ReduceOp) -> f64 | #none = par_fold_f64_canonical_with_init(
+  values,
+  op,
+  #none,
+);
+
+/// Reduces a non-empty `f64` slice with Neumaier compensation on Zed's canonical tree.
+///
+/// ## Params
+/// - [values]: Non-empty input `f64` slice.
+///
+/// ## Returns
+/// Final unrounded [NeumaierPair].
+local reduce_neumaier_nonempty(values: [f64]) -> NeumaierPair {
+  st = loop i {
+    initial .blocks = make_neumaier_blocks();
+    initial .mask = 0;
+    while i < values.len;
+    raw = values[i] else #outOfBounds -> 0.0;
+    merged = loop {
+      initial .cur = neumaier_from_f64(raw);
+      initial .m = mask;
+      initial .h: int[0..] = 0;
+      while bitAnd(shr(m, h), 1) != 0;
+      prev = blocks[h] else #outOfBounds -> neumaier_from_f64(0.0);
+      m' = bitXor(m, shl(1, h));
+      cur' = neumaier_combine(prev, cur);
+      h' = h + 1;
+    };
+    blocks' = blocks.set(merged.h, merged.cur) else #outOfBounds -> blocks;
+    mask' = bitOr(merged.m, shl(1, merged.h));
+  };
+  low = ctz_pos(st.mask);
+  m0 = bitAnd(st.mask, st.mask - 1);
+  acc0 = st.blocks[low] else #outOfBounds -> neumaier_from_f64(0.0);
+  loop {
+    initial m = m0;
+    initial .acc = acc0;
+    while m > 0;
+    h = ctz_pos(m);
+    blk = st.blocks[h] else #outOfBounds -> neumaier_from_f64(0.0);
+    acc' = neumaier_combine(blk, acc);
+    m' = bitAnd(m, m - 1);
+  }.acc
+}
+
+/// Neumaier compensated canonical-tree `f64` summation with optional initial value [init].
+///
+/// ## Params
+/// - [values]: Input `f64` slice.
+/// - [init]: Optional initial value.
+///
+/// ## Returns
+/// Bit-identical compensated `f64` sum (`-0.0` on empty input with `#none` init).
+par_fold_f64_compensated_with_init(values: [f64], init: f64 | #none) -> f64 = if values.len == 0 {
+  match init { #none -> f64_neg_zero(), v -> f64_canon(v) }
+} else {
+  pair = reduce_neumaier_nonempty(values);
+  combined = match init { #none -> pair, v -> neumaier_combine(neumaier_from_f64(f64_canon(v)), pair) };
+  neumaier_finish(combined)
+};
+
+/// Neumaier compensated canonical-tree `f64` summation (`-0.0` on empty input).
+///
+/// ## Params
+/// - [values]: Input `f64` slice.
+///
+/// ## Returns
+/// Bit-identical compensated `f64` sum.
+par_fold_f64_compensated(values: [f64]) -> f64 = par_fold_f64_compensated_with_init(values, #none);
+
+/// Returns exact canonical IEEE-754 `u64` bits for [value] (using `CANON_NAN_BITS` for NaN).
+///
+/// ## Params
+/// - [value]: Input `f64`.
+///
+/// ## Returns
+/// Unsigned 64-bit IEEE-754 bit pattern.
+par_fold_f64_bits(value: f64) -> int = if !(value == value) { canon_nan_bits() } else { f64_to_bits(value) };

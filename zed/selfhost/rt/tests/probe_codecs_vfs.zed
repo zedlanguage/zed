@@ -1,0 +1,114 @@
+//! Differential probe support for the Rust runtime oracle. This module has no production counterpart.
+
+import rt.codec_archive.{
+  archive_check_entries,
+  archive_check_output,
+  archive_limits_default,
+  crc32_bzip2,
+  crc32_ieee,
+  crc64_xz,
+  fnv1a_64_bytes,
+  normalize_archive_path_bytes,
+  sha256_bytes,
+};
+
+import rt.codec_text.{
+  CsvRow,
+  csv_config_rfc4180,
+  csv_config_validate,
+  decode_csv,
+  encode_csv_row,
+  tsv_escape_field,
+  tsv_unescape_field,
+};
+
+import rt.rope_utf8.{utf8_string_to_bytes};
+
+import rt.vfs.{
+  VfsBudget,
+  normalize_vfs_entry_bytes,
+  normalize_vfs_path_bytes,
+  split_vfs_chain_bytes,
+  vfs_budget_charge,
+  vfs_budget_new,
+};
+
+/// Exercises `codec_text` (CSV/TSV), `codec_archive` (CRC32/CRC64/SHA-256/ZipSlip), and `vfs`.
+///
+/// ## Returns
+/// Deterministic `[int]` summary vector checked against Rust `zed_rt` codecs and VFS.
+probe_codecs_vfs() -> [int] {
+  cfg = csv_config_rfc4180();
+  _v = csv_config_validate(cfg);
+  enc = match encode_csv_row(["alpha", "a, \"b\"", "plain"], cfg) {
+    #invalidConfig -> "",
+    #malformedCsv -> "",
+    #recordLimitExceeded -> "",
+    s -> s,
+  };
+  dec_fields = match decode_csv(enc, cfg, 0) {
+    #invalidConfig -> -2,
+    #malformedCsv -> -2,
+    #recordLimitExceeded -> -2,
+    rows -> match rows[0] { #outOfBounds -> -1, r -> r.fields.len },
+  };
+  tsv_e = tsv_escape_field("a\tb\nc\\d");
+  tsv_ok = match tsv_unescape_field(tsv_e) {
+    #invalidConfig -> 0,
+    #malformedCsv -> 0,
+    #recordLimitExceeded -> 0,
+    s -> if s == "a\tb\nc\\d" then 1 else 0,
+  };
+  sample = utf8_string_to_bytes("123456789");
+  c32 = crc32_ieee(sample);
+  cbz = crc32_bzip2(sample);
+  c64 = crc64_xz(sample);
+  s256 = sha256_bytes(utf8_string_to_bytes("abc"));
+  fnv = fnv1a_64_bytes(utf8_string_to_bytes("hello"));
+  lim = archive_limits_default();
+  bomb_rej = match archive_check_output(lim, 10, 200000) { #compressionRatioExceeded -> 1, _ -> 0 };
+  ent_ok = match archive_check_entries(lim, 10) { true -> 1, _ -> 0 };
+  zip_ok = match normalize_archive_path_bytes(utf8_string_to_bytes("./dir/file.txt")) {
+    #outputLimitExceeded -> -1,
+    #entryCountExceeded -> -1,
+    #compressionRatioExceeded -> -1,
+    #unsafeArchivePath -> -1,
+    #corruptChecksum -> -1,
+    bs -> bs.len,
+  };
+  zip_rej = match normalize_archive_path_bytes(utf8_string_to_bytes("../etc/passwd")) {
+    #unsafeArchivePath -> 1,
+    _ -> 0,
+  };
+  vfs_n = match normalize_vfs_entry_bytes(utf8_string_to_bytes("a/./b\\c.txt")) {
+    #unsafeVfsPath -> -1,
+    #budgetExceeded -> -1,
+    #depthExceeded -> -1,
+    bs -> bs.len,
+  };
+  _vn0 = normalize_vfs_path_bytes([]);
+  chain_n = match split_vfs_chain_bytes(utf8_string_to_bytes("outer.zip!/inner.tar!/x.txt"), 4) {
+    #unsafeVfsPath -> -1,
+    #budgetExceeded -> -1,
+    #depthExceeded -> -1,
+    segs -> segs.len,
+  };
+  b_over = match vfs_budget_charge(vfs_budget_new(100, 4), 101) { #budgetExceeded -> 1, _ -> 0 };
+  [
+    dec_fields,
+    tsv_ok,
+    c32,
+    cbz,
+    c64 mod 1000003,
+    s256[0] else #outOfBounds -> -1,
+    s256[1] else #outOfBounds -> -1,
+    fnv mod 1000003,
+    bomb_rej,
+    ent_ok,
+    zip_ok,
+    zip_rej,
+    vfs_n,
+    chain_n,
+    b_over,
+  ]
+}

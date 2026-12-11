@@ -1,0 +1,334 @@
+//! Mirrors: crates/zed-rt/src/dbsp_window.rs
+
+import rt.word.{Word, word_int};
+
+import rt.zset.{zbatch_from_unsorted_by};
+
+import rt.zset_order.{word_cmp_default};
+
+import rt.zset_types.{ZBatch, ZEntry, zbatch_empty};
+
+/// Explicit handling policy for events arriving after their tumbling window closed.
+///
+/// ## Variants
+/// - [#lateDrop]: Explicitly discard late events (`dropped_late += 1`).
+/// - [#lateRetract]: Emit a late-correction `(window_start, delta)` batch in `retractions`.
+/// - [#lateSideOutput]: Route late events to `(window_start, key, val)` in `side_output`.
+/// - [#lateReject]: Fail closed with `#lateRejected` leaving window state unmodified.
+type LatePolicy = #lateDrop | #lateRetract | #lateSideOutput | #lateReject;
+
+/// Fail-closed tumbling window error taxonomy.
+///
+/// ## Variants
+/// - [#invalidWindowConfig]: `width <= 0` or `allowed_lateness < 0`.
+/// - [#lateRejected]: Late arrival rejected under `#lateReject`.
+/// - [#weightOverflow]: Z-set weight overflow while integrating into an open window.
+type DbspWindowError = #invalidWindowConfig | #lateRejected | #weightOverflow;
+
+/// Completed tumbling window `[start, end)` emitted once `watermark >= end` or at EOF.
+///
+/// ## Fields
+/// - [start]: Inclusive window start (`div_euclid(event_time, width) * width`).
+/// - [end]: Exclusive window upper bound (`start + width`).
+/// - [entries]: Canonical consolidated [ZBatch] for this window.
+struct ClosedWindow { start: int, end: int, entries: ZBatch }
+
+/// Result produced by pushing an event into [TumblingWindow].
+///
+/// ## Fields
+/// - [closed]: Windows closed immediately by watermark advancement (ascending `start`).
+/// - [side_output]: Late events routed under `#lateSideOutput` `(window_start, key, val)`.
+/// - [retractions]: Late deltas routed under `#lateRetract` `(window_start, delta)`.
+/// - [dropped_late]: Count of late events discarded under `#lateDrop`.
+struct WindowEventOutcome {
+  closed: [ClosedWindow],
+  side_output: [(int, int, int)],
+  retractions: [(int, ZBatch)],
+  dropped_late: int,
+}
+
+/// One open tumbling window bucket accumulating weighted entries.
+///
+/// ## Fields
+/// - [start]: Inclusive window start.
+/// - [batch]: Current consolidated [ZBatch] for this open window.
+local struct OpenBucket { start: int, batch: ZBatch }
+
+/// Event-time tumbling window with monotonic watermark closure and explicit [LatePolicy].
+///
+/// ## Fields
+/// - [width]: Strictly positive tumbling width.
+/// - [allowed_lateness]: Non-negative watermark lag bound.
+/// - [late_policy]: Explicit [LatePolicy].
+/// - [has_watermark]: `true` once at least one event or external watermark arrived.
+/// - [max_event_time]: Largest event time seen so far.
+/// - [watermark]: Current monotonic event-time watermark.
+/// - [open]: Open non-empty window buckets sorted ascending by `start`.
+struct TumblingWindow {
+  width: int,
+  allowed_lateness: int,
+  late_policy: LatePolicy,
+  has_watermark: bool,
+  max_event_time: int,
+  watermark: int,
+  open: [OpenBucket],
+}
+
+/// Computes Euclidean floor division `div_euclid(a, b)` for `b > 0` matching Rust `i64::div_euclid`.
+///
+/// ## Params
+/// - [a]: Signed dividend (`event_time`).
+/// - [b]: Strictly positive divisor (`width`).
+///
+/// ## Returns
+/// Floor quotient `q` such that `a = q * b + r` with `0 <= r < b`.
+local div_euclid_pos(a: int, b: int) -> int {
+  q = a div b else #divByZero -> 0;
+  r = a - q * b;
+  if r < 0 then q - 1 else q
+}
+
+/// Empty [WindowEventOutcome].
+///
+/// ## Returns
+/// Zeroed [WindowEventOutcome].
+local empty_outcome() -> WindowEventOutcome = WindowEventOutcome(
+  closed: [],
+  side_output: [],
+  retractions: [],
+  dropped_late: 0,
+);
+
+/// Constructs a [TumblingWindow] (`width > 0`, `allowed_lateness >= 0`).
+///
+/// ## Params
+/// - [width]: Strictly positive window width.
+/// - [allowed_lateness]: Non-negative allowed lateness.
+/// - [late_policy]: Explicit [LatePolicy].
+///
+/// ## Returns
+/// Fresh [TumblingWindow] or `#invalidWindowConfig`.
+tumbling_window_new(width: int, allowed_lateness: int, late_policy: LatePolicy) -> TumblingWindow
+  | DbspWindowError = if width <= 0 || allowed_lateness < 0 { #invalidWindowConfig } else {
+  TumblingWindow(
+    width:,
+    allowed_lateness:,
+    late_policy:,
+    has_watermark: false,
+    max_event_time: 0,
+    watermark: 0,
+    open: [],
+  )
+};
+
+/// Integrates one weighted `(key, val, weight)` event into existing [batch].
+///
+/// ## Params
+/// - [batch]: Current [ZBatch].
+/// - [key]: Integer key.
+/// - [val]: Integer value.
+/// - [weight]: Signed weight delta.
+///
+/// ## Returns
+/// Consolidated [ZBatch] or `#weightOverflow`.
+local integrate_single(batch: ZBatch, key: int, val: int, weight: int) -> ZBatch | DbspWindowError {
+  e = ZEntry(key: word_int(key), val: word_int(val), weight:);
+  combined = batch.entries.push(e);
+  match zbatch_from_unsorted_by(combined, word_cmp_default, word_cmp_default) {
+    #zsetErr(_) -> #weightOverflow,
+    next_b -> next_b,
+  }
+}
+
+/// Upserts `(key, val, weight)` into sorted open bucket list [open] at [w_start].
+///
+/// ## Params
+/// - [open]: Ascending sorted [OpenBucket] array.
+/// - [w_start]: Target window start.
+/// - [key]: Event key.
+/// - [val]: Event value.
+/// - [weight]: Event weight (`!= 0`).
+///
+/// ## Returns
+/// Updated [OpenBucket] list or `#weightOverflow`.
+local upsert_open_bucket(open: [OpenBucket], w_start: int, key: int, val: int, weight: int) -> [OpenBucket]
+  | DbspWindowError {
+  empty_bk = OpenBucket(start: 0, batch: zbatch_empty());
+  st = loop i {
+    initial .out: [OpenBucket] = [];
+    initial .done = false;
+    initial .ovf = false;
+    while i < open.len && !ovf;
+    bk = open[i] else #outOfBounds -> empty_bk;
+    if done {
+      out' = out.push(bk);
+    } else if bk.start < w_start {
+      out' = out.push(bk);
+    } else if bk.start == w_start {
+      done' = true;
+      match integrate_single(bk.batch, key, val, weight) {
+        #weightOverflow -> {
+          ovf' = true;
+        },
+        #invalidWindowConfig -> {
+          ovf' = true;
+        },
+        #lateRejected -> {
+          ovf' = true;
+        },
+        nb -> {
+          if nb.entries.len > 0 {
+            out' = out.push(OpenBucket(start: w_start, batch: nb));
+          };
+        },
+      };
+    } else {
+      done' = true;
+      match integrate_single(zbatch_empty(), key, val, weight) {
+        #weightOverflow -> {
+          ovf' = true;
+        },
+        #invalidWindowConfig -> {
+          ovf' = true;
+        },
+        #lateRejected -> {
+          ovf' = true;
+        },
+        nb -> {
+          out' = out.push(OpenBucket(start: w_start, batch: nb)).push(bk);
+        },
+      };
+    };
+  };
+  if st.ovf { #weightOverflow } else if st.done { st.out } else {
+    match integrate_single(zbatch_empty(), key, val, weight) {
+      #weightOverflow -> #weightOverflow,
+      #invalidWindowConfig -> #weightOverflow,
+      #lateRejected -> #weightOverflow,
+      nb -> st.out.push(OpenBucket(start: w_start, batch: nb)),
+    }
+  }
+}
+
+/// Drains all open windows with `start + width <= wm` in ascending `start` order.
+///
+/// ## Params
+/// - [open]: Ascending sorted [OpenBucket] list.
+/// - [width]: Window width.
+/// - [wm]: Current watermark.
+///
+/// ## Returns
+/// `(remaining_open, closed_windows)`.
+local drain_closed(open: [OpenBucket], width: int, wm: int) -> ([OpenBucket], [ClosedWindow]) {
+  empty_bk = OpenBucket(start: 0, batch: zbatch_empty());
+  st = loop i {
+    initial .kept: [OpenBucket] = [];
+    initial .closed: [ClosedWindow] = [];
+    while i < open.len;
+    bk = open[i] else #outOfBounds -> empty_bk;
+    w_end = bk.start + width;
+    if w_end <= wm {
+      closed' = closed.push(ClosedWindow(start: bk.start, end: w_end, entries: bk.batch));
+    } else {
+      kept' = kept.push(bk);
+    };
+  };
+  (st.kept, st.closed)
+}
+
+/// Pushes one weighted event `(event_time, key, val, weight)` into [win].
+///
+/// ## Params
+/// - [win]: Owned [TumblingWindow].
+/// - [event_time]: Signed event timestamp.
+/// - [key]: Integer key.
+/// - [val]: Integer value.
+/// - [weight]: Signed Z-set weight.
+///
+/// ## Returns
+/// `(updated_window, outcome)` or fail-closed [DbspWindowError].
+tumbling_window_push(win: TumblingWindow, event_time: int, key: int, val: int, weight: int) -> (
+  TumblingWindow,
+  WindowEventOutcome,
+)
+  | DbspWindowError {
+  w_start = div_euclid_pos(event_time, win.width) * win.width;
+  w_end = w_start + win.width;
+  if win.has_watermark && w_end <= win.watermark {
+    match win.late_policy {
+      #lateDrop -> (win, empty_outcome() with { dropped_late = 1 }),
+      #lateSideOutput -> (win, empty_outcome() with { side_output = [(w_start, key, val)] }),
+      #lateRetract -> {
+        delta = ZBatch(entries: [ZEntry(key: word_int(key), val: word_int(val), weight:)]);
+        (win, empty_outcome() with { retractions = [(w_start, delta)] })
+      },
+      #lateReject -> #lateRejected,
+    }
+  } else {
+    next_max = if win.has_watermark && win.max_event_time > event_time { win.max_event_time } else {
+      event_time
+    };
+    cand_wm = next_max - win.allowed_lateness;
+    next_wm = if win.has_watermark && win.watermark > cand_wm { win.watermark } else { cand_wm };
+    next_open_res: [OpenBucket] | DbspWindowError = if weight == 0 { win.open } else {
+      upsert_open_bucket(win.open, w_start, key, val, weight)
+    };
+    match next_open_res {
+      #weightOverflow -> #weightOverflow,
+      #invalidWindowConfig -> #invalidWindowConfig,
+      #lateRejected -> #lateRejected,
+      open1 -> {
+        (kept, closed) = drain_closed(open1, win.width, next_wm);
+        next_w = win with {
+          has_watermark = true,
+          max_event_time = next_max,
+          watermark = next_wm,
+          open = kept,
+        };
+        (next_w, empty_outcome() with { closed = closed })
+      },
+    }
+  }
+}
+
+/// Advances external watermark monotonically, immediately closing windows with `end <= wm`.
+///
+/// ## Params
+/// - [win]: Owned [TumblingWindow].
+/// - [wm]: External watermark timestamp.
+///
+/// ## Returns
+/// `(updated_window, closed_windows)`.
+tumbling_window_advance_watermark(win: TumblingWindow, wm: int) -> (TumblingWindow, [ClosedWindow]) {
+  if win.has_watermark && wm <= win.watermark { (win, []) } else {
+    (kept, closed) = drain_closed(win.open, win.width, wm);
+    (win with { has_watermark = true, watermark = wm, open = kept }, closed)
+  }
+}
+
+/// Closes and drains all remaining open windows in ascending `start` order at EOF.
+///
+/// ## Params
+/// - [win]: Owned [TumblingWindow].
+///
+/// ## Returns
+/// `(empty_window, closed_windows)`.
+tumbling_window_finish(win: TumblingWindow) -> (TumblingWindow, [ClosedWindow]) {
+  empty_bk = OpenBucket(start: 0, batch: zbatch_empty());
+  closed = loop i {
+    initial .out: [ClosedWindow] = [];
+    while i < win.open.len;
+    bk = win.open[i] else #outOfBounds -> empty_bk;
+    out' = out.push(ClosedWindow(start: bk.start, end: bk.start + win.width, entries: bk.batch));
+  }.out;
+  (win with { open = [] }, closed)
+}
+
+/// Returns the number of currently open non-empty windows (`O(active_windows)`).
+///
+/// ## Params
+/// - [win]: Active [TumblingWindow].
+///
+/// ## Returns
+/// Active open window count.
+tumbling_window_active_count(win: TumblingWindow) -> int = win.open.len;

@@ -1,0 +1,409 @@
+//! Mirrors: crates/zed-rt/src/abi_ports.rs
+
+import rt.bytes.{heap_bytes_slice_from_ptr, rt_heap_alloc_bytes};
+
+import rt.heap.{heap_check_budget, heap_header};
+
+import rt.heap_raw.{RtHeap, heap_ptr_of};
+
+import rt.heap_tags.{RtErr, obj_tag_bytes_buf, obj_tag_bytes_slice, obj_tag_rope_concat, obj_tag_rope_leaf};
+
+import rt.port_cap.{ClockReading, PortCaps, port_caps_check_read, port_caps_check_write, port_error_to_atom};
+
+import rt.rope.{heap_alloc_rope_str, heap_rope_byte_len, heap_rope_to_string, heap_rope_to_utf8_bytes};
+
+import rt.word.{Word, word_atom, word_unit};
+
+import rt.word_atoms.{
+  atom_alloc_failed,
+  atom_invalid_utf8,
+  atom_not_found,
+  atom_permission_denied,
+  atom_type_mismatch,
+};
+
+/// Deterministic in-memory port host backing capability-enforced `abi_ports` calls.
+///
+/// ## Fields
+/// - [caps]: Granted [PortCaps] (checked fail-closed before every operation).
+/// - [files]: Virtual filesystem keyed by canonical normalized path.
+/// - [stdin_lines]: Scripted FIFO `stdin` lines.
+/// - [stdin_head]: Cursor index into [stdin_lines].
+/// - [stdout_buf]: Captured `stdout` byte stream.
+/// - [stderr_buf]: Captured `stderr` byte stream.
+/// - [clock]: Current deterministic [ClockReading].
+struct MockPortHost {
+  caps: PortCaps,
+  files: Map(Utf8String, [int]),
+  stdin_lines: [Utf8String],
+  stdin_head: int,
+  stdout_buf: [int],
+  stderr_buf: [int],
+  clock: ClockReading,
+}
+
+/// Runtime context pairing [RtHeap] and [MockPortHost] for `abi_ports` entrypoints.
+///
+/// ## Fields
+/// - [heap]: Reference-counted [RtHeap].
+/// - [host]: Capability-enforced [MockPortHost].
+struct PortAbiCtx { heap: RtHeap, host: MockPortHost }
+
+/// Creates an empty [MockPortHost] governed by [caps].
+///
+/// ## Params
+/// - [caps]: Explicit [PortCaps] authority.
+///
+/// ## Returns
+/// Fresh [MockPortHost].
+mock_port_host_new(caps: PortCaps) -> MockPortHost = MockPortHost(
+  caps:,
+  files: Map(),
+  stdin_lines: [],
+  stdin_head: 0,
+  stdout_buf: [],
+  stderr_buf: [],
+  clock: ClockReading(wall_ns: 0, monotonic_ns: 0),
+);
+
+/// Maps an [RtErr] kind to its canonical C-ABI failure atom [Word] (`abi.rs::error_atom`).
+///
+/// ## Params
+/// - [e]: Runtime heap error payload.
+///
+/// ## Returns
+/// Failure atom [Word].
+local rt_err_to_word(e: RtErr) -> Word = if e.kind == 1 { word_atom(atom_alloc_failed()) } else if e.kind
+  == 5 { word_atom(atom_invalid_utf8()) } else { word_atom(atom_type_mismatch()) };
+
+/// Validates that [w] is a live rope word and extracts its string within heap budget.
+///
+/// ## Params
+/// - [heap]: Runtime heap instance.
+/// - [w]: Candidate rope [Word].
+///
+/// ## Returns
+/// Extracted `Utf8String` or failure atom [Word].
+local budgeted_rope_str(heap: RtHeap, w: Word) -> Utf8String | #errWord(Word) = match heap_rope_byte_len(
+  heap,
+  w,
+) {
+  #rtErr(e) -> #errWord(rt_err_to_word(e)),
+  n -> match heap_check_budget(heap, n) {
+    #rtErr(e) -> #errWord(rt_err_to_word(e)),
+    _ -> match heap_rope_to_string(heap, w) { #rtErr(e) -> #errWord(rt_err_to_word(e)), s -> s },
+  },
+};
+
+/// Validates that [w] is a live `BytesBuf` or `BytesSlice` word and extracts its raw bytes.
+///
+/// ## Params
+/// - [heap]: Runtime heap instance.
+/// - [w]: Candidate `Bytes` [Word].
+///
+/// ## Returns
+/// Raw byte array (`0..=255`) or failure atom [Word].
+local extract_bytes_word(heap: RtHeap, w: Word) -> [int] | #errWord(Word) = match heap_ptr_of(w) {
+  #rtErr(e) -> #errWord(rt_err_to_word(e)),
+  addr -> match heap_header(heap, w) {
+    #rtErr(e) -> #errWord(rt_err_to_word(e)),
+    hdr -> if hdr.tag == obj_tag_bytes_buf() || hdr.tag == obj_tag_bytes_slice() {
+      bs = heap_bytes_slice_from_ptr(heap, addr);
+      match heap_check_budget(heap, bs.len) { #rtErr(e) -> #errWord(rt_err_to_word(e)), _ -> bs }
+    } else { #errWord(word_atom(atom_type_mismatch())) },
+  },
+};
+
+/// Validates that [w] is a live rope word (typecheck before permission denial).
+///
+/// ## Params
+/// - [heap]: Runtime heap instance.
+/// - [w]: Candidate rope word.
+///
+/// ## Returns
+/// `true` if valid rope, else `#errWord(atom)`.
+local check_rope_operand(heap: RtHeap, w: Word) -> bool | #errWord(Word) = match heap_header(heap, w) {
+  #rtErr(e) -> #errWord(rt_err_to_word(e)),
+  hdr -> if hdr.tag == obj_tag_rope_leaf() || hdr.tag == obj_tag_rope_concat() { true } else {
+    #errWord(word_atom(atom_type_mismatch()))
+  },
+};
+
+/// Validates that [w] is a live `BytesBuf`/`BytesSlice` word (typecheck before permission denial).
+///
+/// ## Params
+/// - [heap]: Runtime heap instance.
+/// - [w]: Candidate bytes word.
+///
+/// ## Returns
+/// `true` if valid bytes word, else `#errWord(atom)`.
+local check_bytes_operand(heap: RtHeap, w: Word) -> bool | #errWord(Word) = match heap_header(heap, w) {
+  #rtErr(e) -> #errWord(rt_err_to_word(e)),
+  hdr -> if hdr.tag == obj_tag_bytes_buf() || hdr.tag == obj_tag_bytes_slice() { true } else {
+    #errWord(word_atom(atom_type_mismatch()))
+  },
+};
+
+/// Appends [src] bytes into [dst] via `O(|src|)` push loop (zero hot-loop `.concat`).
+///
+/// ## Params
+/// - [dst]: Destination byte buffer.
+/// - [src]: Source bytes to append.
+///
+/// ## Returns
+/// Extended destination byte buffer.
+local append_bytes(dst: [int], src: [int]) -> [int] = loop i {
+  initial .out = dst;
+  while i < src.len;
+  out' = out.push(src[i] else #outOfBounds -> 0);
+}.out;
+
+/// Validates UTF-8 byte sequence [bs] strictly (RFC 3629, rejecting overlongs and surrogates).
+///
+/// ## Params
+/// - [bs]: Raw byte array (`0..=255`).
+///
+/// ## Returns
+/// Decoded `Utf8String` or `#invalidUtf8`.
+local decode_utf8_strict(bs: [int]) -> Utf8String | #invalidUtf8 {
+  st = loop {
+    initial idx = 0;
+    initial .out = "";
+    initial .ok = true;
+    while idx < bs.len && ok;
+    b0 = bs[idx] else #outOfBounds -> 0;
+    if b0 < 0 || b0 > 255 {
+      ok' = false;
+    } else if b0 < 128 {
+      out' = out ++ from_codepoint(b0);
+      idx' = idx + 1;
+    } else if b0 >= 194 && b0 <= 223 && idx + 1 < bs.len {
+      b1 = bs[idx + 1] else #outOfBounds -> 0;
+      if bitAnd(b1, 192) != 128 {
+        ok' = false;
+      } else {
+        cp = bitOr(shl(bitAnd(b0, 31), 6), bitAnd(b1, 63));
+        out' = out ++ from_codepoint(cp);
+        idx' = idx + 2;
+      };
+    } else if b0 >= 224 && b0 <= 239 && idx + 2 < bs.len {
+      b1 = bs[idx + 1] else #outOfBounds -> 0;
+      b2 = bs[idx + 2] else #outOfBounds -> 0;
+      cp = bitOr(shl(bitAnd(b0, 15), 12), bitOr(shl(bitAnd(b1, 63), 6), bitAnd(b2, 63)));
+      if bitAnd(b1, 192) != 128 || bitAnd(b2, 192) != 128 || cp < 2048 || cp >= 55296 && cp <= 57343 {
+        ok' = false;
+      } else {
+        out' = out ++ from_codepoint(cp);
+        idx' = idx + 3;
+      };
+    } else if b0 >= 240 && b0 <= 244 && idx + 3 < bs.len {
+      b1 = bs[idx + 1] else #outOfBounds -> 0;
+      b2 = bs[idx + 2] else #outOfBounds -> 0;
+      b3 = bs[idx + 3] else #outOfBounds -> 0;
+      cp = bitOr(
+        shl(bitAnd(b0, 7), 18),
+        bitOr(shl(bitAnd(b1, 63), 12), bitOr(shl(bitAnd(b2, 63), 6), bitAnd(b3, 63))),
+      );
+      if bitAnd(b1, 192) != 128
+        || bitAnd(b2, 192) != 128
+        || bitAnd(b3, 192) != 128
+        || cp < 65536
+        || cp > 1114111 {
+        ok' = false;
+      } else {
+        out' = out ++ from_codepoint(cp);
+        idx' = idx + 4;
+      };
+    } else {
+      ok' = false;
+    };
+  };
+  if st.ok then st.out else #invalidUtf8
+}
+
+/// Mirrors `zed_rt_port_file_read_bytes`: reads raw binary bytes via `PortCaps.read_paths`.
+///
+/// ## Params
+/// - [ctx]: Owned [PortAbiCtx].
+/// - [path_w]: Rope path [Word].
+///
+/// ## Returns
+/// Pair `(updated_ctx, Word)` returning `BytesSlice` or failure atom.
+abi_port_file_read_bytes(ctx: PortAbiCtx, path_w: Word) -> (
+  PortAbiCtx,
+  Word,
+) = if ctx.host.caps.read_paths.len == 0 {
+  match check_rope_operand(ctx.heap, path_w) {
+    #errWord(a) -> (ctx, a),
+    _ -> (ctx, word_atom(atom_permission_denied())),
+  }
+} else {
+  match budgeted_rope_str(ctx.heap, path_w) {
+    #errWord(a) -> (ctx, a),
+    raw_path -> match port_caps_check_read(ctx.host.caps, raw_path) {
+      #permissionDenied(c, t) -> (ctx, port_error_to_atom(#permissionDenied(c, t))),
+      #invalidPath(p) -> (ctx, port_error_to_atom(#invalidPath(p))),
+      #notFound(p) -> (ctx, port_error_to_atom(#notFound(p))),
+      #io(o, d) -> (ctx, port_error_to_atom(#io(o, d))),
+      #replayMismatch(i, d) -> (ctx, port_error_to_atom(#replayMismatch(i, d))),
+      #corruptReplayLog(i, d) -> (ctx, port_error_to_atom(#corruptReplayLog(i, d))),
+      #budgetExceeded(b, l) -> (ctx, port_error_to_atom(#budgetExceeded(b, l))),
+      norm -> if !(norm in ctx.host.files) { (ctx, word_atom(atom_not_found())) } else {
+        data = ctx.host.files.get(norm) else #notFound -> [];
+        match heap_check_budget(ctx.heap, data.len) {
+          #rtErr(e) -> (ctx, rt_err_to_word(e)),
+          _ -> match rt_heap_alloc_bytes(ctx.heap, data) {
+            #rtErr(e) -> (ctx, rt_err_to_word(e)),
+            (h1, bw) -> (ctx with { heap = h1 }, bw),
+          },
+        }
+      },
+    },
+  }
+};
+
+/// Mirrors `zed_rt_port_file_write_bytes`: writes raw binary `Bytes` via `PortCaps.write_paths`.
+///
+/// ## Params
+/// - [ctx]: Owned [PortAbiCtx].
+/// - [path_w]: Rope path [Word].
+/// - [data_w]: `BytesSlice` / `BytesBuf` [Word].
+///
+/// ## Returns
+/// Pair `(updated_ctx, Word)` returning `Word::unit()` or failure atom.
+abi_port_file_write_bytes(ctx: PortAbiCtx, path_w: Word, data_w: Word) -> (
+  PortAbiCtx,
+  Word,
+) = if ctx.host.caps.write_paths.len == 0 {
+  match check_rope_operand(ctx.heap, path_w) {
+    #errWord(a) -> (ctx, a),
+    _ -> match check_bytes_operand(ctx.heap, data_w) {
+      #errWord(a) -> (ctx, a),
+      _ -> (ctx, word_atom(atom_permission_denied())),
+    },
+  }
+} else {
+  match budgeted_rope_str(ctx.heap, path_w) {
+    #errWord(a) -> (ctx, a),
+    raw_path -> match extract_bytes_word(ctx.heap, data_w) {
+      #errWord(a) -> (ctx, a),
+      body -> match port_caps_check_write(ctx.host.caps, raw_path) {
+        #permissionDenied(c, t) -> (ctx, port_error_to_atom(#permissionDenied(c, t))),
+        #invalidPath(p) -> (ctx, port_error_to_atom(#invalidPath(p))),
+        #notFound(p) -> (ctx, port_error_to_atom(#notFound(p))),
+        #io(o, d) -> (ctx, port_error_to_atom(#io(o, d))),
+        #replayMismatch(i, d) -> (ctx, port_error_to_atom(#replayMismatch(i, d))),
+        #corruptReplayLog(i, d) -> (ctx, port_error_to_atom(#corruptReplayLog(i, d))),
+        #budgetExceeded(b, l) -> (ctx, port_error_to_atom(#budgetExceeded(b, l))),
+        norm -> (ctx with { host = ctx.host with { files = ctx.host.files.set(norm, body) } }, word_unit()),
+      },
+    },
+  }
+};
+
+/// Mirrors `zed_rt_port_file_read`: reads UTF-8 rope via `PortCaps.read_paths` (rejects invalid UTF-8).
+///
+/// ## Params
+/// - [ctx]: Owned [PortAbiCtx].
+/// - [path_w]: Rope path [Word].
+///
+/// ## Returns
+/// Pair `(updated_ctx, Word)` returning UTF-8 rope or failure atom.
+abi_port_file_read(ctx: PortAbiCtx, path_w: Word) -> (PortAbiCtx, Word) = if ctx.host.caps.read_paths.len
+  == 0 {
+  match check_rope_operand(ctx.heap, path_w) {
+    #errWord(a) -> (ctx, a),
+    _ -> (ctx, word_atom(atom_permission_denied())),
+  }
+} else {
+  match budgeted_rope_str(ctx.heap, path_w) {
+    #errWord(a) -> (ctx, a),
+    raw_path -> match port_caps_check_read(ctx.host.caps, raw_path) {
+      #permissionDenied(c, t) -> (ctx, port_error_to_atom(#permissionDenied(c, t))),
+      #invalidPath(p) -> (ctx, port_error_to_atom(#invalidPath(p))),
+      #notFound(p) -> (ctx, port_error_to_atom(#notFound(p))),
+      #io(o, d) -> (ctx, port_error_to_atom(#io(o, d))),
+      #replayMismatch(i, d) -> (ctx, port_error_to_atom(#replayMismatch(i, d))),
+      #corruptReplayLog(i, d) -> (ctx, port_error_to_atom(#corruptReplayLog(i, d))),
+      #budgetExceeded(b, l) -> (ctx, port_error_to_atom(#budgetExceeded(b, l))),
+      norm -> if !(norm in ctx.host.files) { (ctx, word_atom(atom_not_found())) } else {
+        data = ctx.host.files.get(norm) else #notFound -> [];
+        match decode_utf8_strict(data) {
+          #invalidUtf8 -> (ctx, word_atom(atom_invalid_utf8())),
+          txt -> match heap_alloc_rope_str(ctx.heap, txt) {
+            #rtErr(e) -> (ctx, rt_err_to_word(e)),
+            (h1, rw) -> (ctx with { heap = h1 }, rw),
+          },
+        }
+      },
+    },
+  }
+};
+
+/// Mirrors `zed_rt_port_file_write`: writes UTF-8 rope content via `PortCaps.write_paths`.
+///
+/// ## Params
+/// - [ctx]: Owned [PortAbiCtx].
+/// - [path_w]: Rope path [Word].
+/// - [content_w]: UTF-8 rope content [Word].
+///
+/// ## Returns
+/// Pair `(updated_ctx, Word)` returning `Word::unit()` or failure atom.
+abi_port_file_write(ctx: PortAbiCtx, path_w: Word, content_w: Word) -> (
+  PortAbiCtx,
+  Word,
+) = if ctx.host.caps.write_paths.len == 0 {
+  match check_rope_operand(ctx.heap, path_w) {
+    #errWord(a) -> (ctx, a),
+    _ -> match check_rope_operand(ctx.heap, content_w) {
+      #errWord(a) -> (ctx, a),
+      _ -> (ctx, word_atom(atom_permission_denied())),
+    },
+  }
+} else {
+  match budgeted_rope_str(ctx.heap, path_w) {
+    #errWord(a) -> (ctx, a),
+    raw_path -> match heap_rope_to_utf8_bytes(ctx.heap, content_w) {
+      #rtErr(e) -> (ctx, rt_err_to_word(e)),
+      body -> match port_caps_check_write(ctx.host.caps, raw_path) {
+        #permissionDenied(c, t) -> (ctx, port_error_to_atom(#permissionDenied(c, t))),
+        #invalidPath(p) -> (ctx, port_error_to_atom(#invalidPath(p))),
+        #notFound(p) -> (ctx, port_error_to_atom(#notFound(p))),
+        #io(o, d) -> (ctx, port_error_to_atom(#io(o, d))),
+        #replayMismatch(i, d) -> (ctx, port_error_to_atom(#replayMismatch(i, d))),
+        #corruptReplayLog(i, d) -> (ctx, port_error_to_atom(#corruptReplayLog(i, d))),
+        #budgetExceeded(b, l) -> (ctx, port_error_to_atom(#budgetExceeded(b, l))),
+        norm -> (ctx with { host = ctx.host with { files = ctx.host.files.set(norm, body) } }, word_unit()),
+      },
+    },
+  }
+};
+
+/// Mirrors `zed_rt_port_stdout_write` and `zed_rt_port_stderr_write` for [is_stderr].
+///
+/// ## Params
+/// - [ctx]: Owned [PortAbiCtx].
+/// - [text_w]: UTF-8 rope [Word].
+/// - [is_stderr]: `true` for `stderr`, `false` for `stdout`.
+///
+/// ## Returns
+/// Pair `(updated_ctx, Word)` returning `Word::unit()` or failure atom.
+abi_port_stream_write(ctx: PortAbiCtx, text_w: Word, is_stderr: bool) -> (PortAbiCtx, Word) {
+  granted = if is_stderr then ctx.host.caps.stderr else ctx.host.caps.stdout;
+  if !granted {
+    match check_rope_operand(ctx.heap, text_w) {
+      #errWord(a) -> (ctx, a),
+      _ -> (ctx, word_atom(atom_permission_denied())),
+    }
+  } else {
+    match heap_rope_to_utf8_bytes(ctx.heap, text_w) {
+      #rtErr(e) -> (ctx, rt_err_to_word(e)),
+      bs -> {
+        nh = if is_stderr { ctx.host with { stderr_buf = append_bytes(ctx.host.stderr_buf, bs) } } else {
+          ctx.host with { stdout_buf = append_bytes(ctx.host.stdout_buf, bs) }
+        };
+        (ctx with { host = nh }, word_unit())
+      },
+    }
+  }
+}

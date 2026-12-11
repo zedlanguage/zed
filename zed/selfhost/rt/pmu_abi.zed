@@ -1,0 +1,134 @@
+//! Mirrors: crates/zed-rt/src/pmu_abi.rs
+
+import rt.heap.{heap_total_alloc_bytes, rt_heap_live_objects};
+
+import rt.heap_raw.{RtHeap};
+
+import rt.pmu_port.{
+  PmuRegistry,
+  pmu_error_to_atom,
+  pmu_registry_close,
+  pmu_registry_open,
+  pmu_registry_start,
+  pmu_registry_stop_read,
+};
+
+import rt.word.{Word, word_as_int, word_atom, word_int, word_unit};
+
+import rt.word_atoms.{atom_int_overflow, atom_pmu_unavailable, atom_type_mismatch, i64_max};
+
+/// Minimal PMU-enabled runtime context view mirroring `RtContext` fields read by `pmu_abi.rs`.
+///
+/// ## Fields
+/// - [has_pmu_cap]: Whether `PortCaps::pmu` is explicitly granted.
+/// - [pmu]: Per-context generational [PmuRegistry].
+/// - [heap]: Per-context [RtHeap] supplying allocation and live-object telemetry.
+struct PmuAbiCtx { has_pmu_cap: bool, pmu: PmuRegistry, heap: RtHeap }
+
+/// Encodes non-negative counter [val] as `Word::int` or `#intOverflow` (`u64_to_int_word`).
+///
+/// ## Params
+/// - [val]: Non-negative integer count.
+///
+/// ## Returns
+/// Tagged integer [Word] or `#intOverflow` failure atom.
+local u64_to_int_word(val: int) -> Word = if val < 0 || val > i64_max() {
+  word_atom(atom_int_overflow())
+} else { word_int(val) };
+
+/// Mirrors `zed_rt_pmu_open`: opens a capability-gated PMU counter handle.
+///
+/// ## Params
+/// - [ctx]: Owned [PmuAbiCtx].
+///
+/// ## Returns
+/// Pair `(updated_ctx, Word)` where the word is `Word::int(handle)` or `#pmuUnavailable`.
+pmu_abi_open(ctx: PmuAbiCtx) -> (PmuAbiCtx, Word) = if !ctx.has_pmu_cap {
+  (ctx, word_atom(atom_pmu_unavailable()))
+} else {
+  match pmu_registry_open(ctx.pmu) {
+    #pmuUnavailable -> (ctx, pmu_error_to_atom(#pmuUnavailable)),
+    #pmuMultiplexed -> (ctx, pmu_error_to_atom(#pmuMultiplexed)),
+    (pmu1, handle) -> (ctx with { pmu = pmu1 }, word_int(handle)),
+  }
+};
+
+/// Mirrors `zed_rt_pmu_start`: resets and enables counter [handle_w].
+///
+/// ## Params
+/// - [ctx]: Owned [PmuAbiCtx].
+/// - [handle_w]: Tagged integer handle [Word].
+///
+/// ## Returns
+/// Pair `(updated_ctx, Word)` returning `()`, `#typeMismatch`, or `#pmuUnavailable`.
+pmu_abi_start(ctx: PmuAbiCtx, handle_w: Word) -> (PmuAbiCtx, Word) = match word_as_int(handle_w) {
+  #none -> (ctx, word_atom(atom_type_mismatch())),
+  h -> if !ctx.has_pmu_cap { (ctx, word_atom(atom_pmu_unavailable())) } else {
+    match pmu_registry_start(ctx.pmu, h) {
+      #pmuUnavailable -> (ctx, pmu_error_to_atom(#pmuUnavailable)),
+      #pmuMultiplexed -> (ctx, pmu_error_to_atom(#pmuMultiplexed)),
+      pmu1 -> (ctx with { pmu = pmu1 }, word_unit()),
+    }
+  },
+};
+
+/// Mirrors `zed_rt_pmu_stop_read`: stops [handle_w] and returns validated instruction count [Word].
+///
+/// ## Params
+/// - [ctx]: Owned [PmuAbiCtx].
+/// - [handle_w]: Tagged integer handle [Word].
+///
+/// ## Returns
+/// Pair `(updated_ctx, Word)` returning `Word::int(count)`, `#pmuMultiplexed`, `#pmuUnavailable`, or
+/// `#typeMismatch`.
+pmu_abi_stop_read(ctx: PmuAbiCtx, handle_w: Word) -> (PmuAbiCtx, Word) = match word_as_int(handle_w) {
+  #none -> (ctx, word_atom(atom_type_mismatch())),
+  h -> if !ctx.has_pmu_cap { (ctx, word_atom(atom_pmu_unavailable())) } else {
+    match pmu_registry_stop_read(ctx.pmu, h) {
+      #pmuUnavailable -> (ctx, pmu_error_to_atom(#pmuUnavailable)),
+      #pmuMultiplexed -> (ctx, pmu_error_to_atom(#pmuMultiplexed)),
+      (pmu1, sample) -> (ctx with { pmu = pmu1 }, u64_to_int_word(sample.count)),
+    }
+  },
+};
+
+/// Mirrors `zed_rt_pmu_close`: closes [handle_w] idempotently.
+///
+/// ## Params
+/// - [ctx]: Owned [PmuAbiCtx].
+/// - [handle_w]: Tagged integer handle [Word].
+///
+/// ## Returns
+/// Pair `(updated_ctx, Word)` returning `()`, `#pmuUnavailable`, or `#typeMismatch`.
+pmu_abi_close(ctx: PmuAbiCtx, handle_w: Word) -> (PmuAbiCtx, Word) = match word_as_int(handle_w) {
+  #none -> (ctx, word_atom(atom_type_mismatch())),
+  h -> if !ctx.has_pmu_cap { (ctx, word_atom(atom_pmu_unavailable())) } else {
+    match pmu_registry_close(ctx.pmu, h) {
+      #pmuUnavailable -> (ctx, pmu_error_to_atom(#pmuUnavailable)),
+      #pmuMultiplexed -> (ctx, pmu_error_to_atom(#pmuMultiplexed)),
+      pmu1 -> (ctx with { pmu = pmu1 }, word_unit()),
+    }
+  },
+};
+
+/// Mirrors `zed_rt_heap_alloc_bytes`: returns cumulative allocated heap bytes or `#pmuUnavailable`.
+///
+/// ## Params
+/// - [ctx]: [PmuAbiCtx] to inspect.
+///
+/// ## Returns
+/// `Word::int(total_alloc_bytes)` when `has_pmu_cap`, else `#pmuUnavailable`.
+pmu_abi_heap_alloc_bytes(ctx: PmuAbiCtx) -> Word = if !ctx.has_pmu_cap {
+  word_atom(atom_pmu_unavailable())
+} else { u64_to_int_word(heap_total_alloc_bytes(ctx.heap)) };
+
+/// Mirrors `zed_rt_heap_live_objects`: returns live heap object count or `#pmuUnavailable`.
+///
+/// ## Params
+/// - [ctx]: [PmuAbiCtx] to inspect.
+///
+/// ## Returns
+/// `Word::int(live_objects)` when `has_pmu_cap`, else `#pmuUnavailable`.
+pmu_abi_heap_live_objects(ctx: PmuAbiCtx) -> Word = if !ctx.has_pmu_cap {
+  word_atom(atom_pmu_unavailable())
+} else { u64_to_int_word(rt_heap_live_objects(ctx.heap)) };

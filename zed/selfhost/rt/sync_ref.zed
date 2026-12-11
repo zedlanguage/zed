@@ -1,0 +1,172 @@
+//! Mirrors: crates/zed-rt/src/cancel_group/sync_ref.rs
+
+/// Static/runtime effect contract carried by a state-update closure (`sync_ref.rs::UpdaterEffectContract`).
+///
+/// ## Fields
+/// - [reads_external]: `true` iff updater reads external port state (`readsExternal`).
+/// - [writes_external]: `true` iff updater mutates external port state (`writesExternal`).
+struct UpdaterEffectContract { reads_external: bool, writes_external: bool }
+
+/// Capability grant controlling access to a scoped `PureRef` or [SyncRefHandle].
+///
+/// ## Fields
+/// - [scope]: Capability scope label.
+/// - [granted]: `true` iff access is permitted.
+struct RefCapabilityGrant { scope: Utf8String, granted: bool }
+
+/// Fail-closed error returned by `PureRef` and [SyncRefHandle] operations (`sync_ref.rs::EopRefError`).
+///
+/// ## Variants
+/// - [#effectfulUpdaterForbiddenInCas]: Effectful updater passed to lock-free CAS (`reads`, `writes`).
+/// - [#capabilityDenied]: Missing capability grant for scope.
+type EopRefError = #effectfulUpdaterForbiddenInCas(bool, bool) | #capabilityDenied(Utf8String);
+
+/// Telemetry counters recorded by `PureRef` and [SyncRefHandle] (`sync_ref.rs::RefTelemetry`).
+///
+/// ## Fields
+/// - [cas_commits]: Total committed pure CAS updates/modifies.
+/// - [cas_retries]: Total CAS contention retries observed.
+/// - [effect_commits]: Total committed serialized effectful updates/modifies.
+/// - [effect_invocations]: Total serialized effectful invocations (strictly 1 per call).
+struct RefTelemetry { cas_commits: int, cas_retries: int, effect_commits: int, effect_invocations: int }
+
+/// Outcome of a pure CAS update (`sync_ref.rs::CasUpdateOutcome`).
+///
+/// ## Fields
+/// - [previous]: State before commit.
+/// - [current]: Newly committed state.
+/// - [retries]: Simulated/observed CAS retry count.
+struct CasUpdateOutcome { previous: int, current: int, retries: int }
+
+/// Outcome of a serialized single-execution effectful modify (`sync_ref.rs::EffectModifyOutcome`).
+///
+/// ## Fields
+/// - [previous]: State before critical section.
+/// - [current]: Newly committed state.
+/// - [output]: Auxiliary output produced by the single invocation.
+struct EffectModifyOutcome { previous: int, current: int, output: int }
+
+/// Capability-scoped reference enforcing strict separation between pure CAS and serialized effects.
+///
+/// ## Fields
+/// - [grant]: Active [RefCapabilityGrant].
+/// - [value]: Current stored integer state.
+/// - [telemetry]: Cumulative [RefTelemetry].
+struct SyncRefHandle { grant: RefCapabilityGrant, value: int, telemetry: RefTelemetry }
+
+/// Structurally pure updater contract (`!readsExternal && !writesExternal`), legal in CAS.
+///
+/// ## Returns
+/// Pure [UpdaterEffectContract].
+contract_pure() -> UpdaterEffectContract = UpdaterEffectContract(
+  reads_external: false,
+  writes_external: false,
+);
+
+/// Returns `true` iff [c] has neither `reads_external` nor `writes_external`.
+///
+/// ## Params
+/// - [c]: [UpdaterEffectContract] to inspect.
+///
+/// ## Returns
+/// `true` iff pure.
+contract_is_pure(c: UpdaterEffectContract) -> bool = !c.reads_external && !c.writes_external;
+
+/// Checks that [c] is pure for CAS, failing closed with `#effectfulUpdaterForbiddenInCas`.
+///
+/// ## Params
+/// - [c]: Updater contract.
+///
+/// ## Returns
+/// `true` iff pure, else [EopRefError].
+contract_require_pure_for_cas(c: UpdaterEffectContract) -> bool | EopRefError = if contract_is_pure(c) {
+  true
+} else { #effectfulUpdaterForbiddenInCas(c.reads_external, c.writes_external) };
+
+/// Creates a granted [RefCapabilityGrant] for [scope].
+///
+/// ## Params
+/// - [scope]: Scope label.
+///
+/// ## Returns
+/// Granted [RefCapabilityGrant].
+ref_grant_allowed(scope: Utf8String) -> RefCapabilityGrant = RefCapabilityGrant(scope:, granted: true);
+
+/// Creates a denied [RefCapabilityGrant] for [scope] (fails closed on access).
+///
+/// ## Params
+/// - [scope]: Scope label.
+///
+/// ## Returns
+/// Denied [RefCapabilityGrant].
+ref_grant_denied(scope: Utf8String) -> RefCapabilityGrant = RefCapabilityGrant(scope:, granted: false);
+
+/// Creates a fresh [SyncRefHandle] with [init_val] value and [grant].
+///
+/// ## Params
+/// - [init_val]: Initial integer state.
+/// - [grant]: Capability grant.
+///
+/// ## Returns
+/// Fresh [SyncRefHandle].
+sync_ref_new(init_val: int, grant: RefCapabilityGrant) -> SyncRefHandle = SyncRefHandle(
+  grant:,
+  value: init_val,
+  telemetry: RefTelemetry(cas_commits: 0, cas_retries: 0, effect_commits: 0, effect_invocations: 0),
+);
+
+/// Reads an `O(1)` non-blocking snapshot of [r] after enforcing `r.grant`.
+///
+/// ## Params
+/// - [r]: Reference handle to read.
+///
+/// ## Returns
+/// Stored value or `#capabilityDenied`.
+sync_ref_get_snapshot(r: SyncRefHandle) -> int | EopRefError = if r.grant.granted { r.value } else {
+  #capabilityDenied(r.grant.scope)
+};
+
+/// Executes a pure CAS update gated on [contract] and `r.grant` (`SyncRefHandle::update_pure`).
+///
+/// ## Params
+/// - [r]: Owned [SyncRefHandle].
+/// - [contract]: Updater [UpdaterEffectContract] (must be pure).
+/// - [updater]: Pure transition function `old -> new`.
+///
+/// ## Returns
+/// Pair `(updated_ref, CasUpdateOutcome)` or [EopRefError].
+sync_ref_update_pure(r: SyncRefHandle, contract: UpdaterEffectContract, updater: int -> int) -> (
+  SyncRefHandle,
+  CasUpdateOutcome,
+)
+  | EopRefError = if !r.grant.granted { #capabilityDenied(r.grant.scope) } else {
+  match contract_require_pure_for_cas(contract) {
+    #effectfulUpdaterForbiddenInCas(re, we) -> #effectfulUpdaterForbiddenInCas(re, we),
+    #capabilityDenied(s) -> #capabilityDenied(s),
+    _ -> {
+      prev = r.value;
+      nxt = updater(prev);
+      t1 = r.telemetry with { cas_commits = r.telemetry.cas_commits + 1 };
+      (r with { value = nxt, telemetry = t1 }, CasUpdateOutcome(previous: prev, current: nxt, retries: 0))
+    },
+  }
+};
+
+/// Executes a strictly-once serialized effectful modify (`SyncRefHandle::modify_effect`, zero retries).
+///
+/// ## Params
+/// - [r]: Owned [SyncRefHandle].
+/// - [updater]: Effectful transition `old -> (new_state, output)` invoked strictly once.
+///
+/// ## Returns
+/// Pair `(updated_ref, EffectModifyOutcome)` or `#capabilityDenied`.
+sync_ref_modify_effect(r: SyncRefHandle, updater: int -> (int, int)) -> (SyncRefHandle, EffectModifyOutcome)
+  | EopRefError = if !r.grant.granted { #capabilityDenied(r.grant.scope) } else {
+  prev = r.value;
+  (nxt, out) = updater(prev);
+  t1 = r.telemetry with {
+    effect_commits = r.telemetry.effect_commits + 1,
+    effect_invocations = r.telemetry.effect_invocations + 1,
+  };
+  (r with { value = nxt, telemetry = t1 }, EffectModifyOutcome(previous: prev, current: nxt, output: out))
+};

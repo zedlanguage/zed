@@ -1,0 +1,295 @@
+//! Mirrors: crates/zed-rt/src/abi_rpc_split.rs
+
+import hash.blake3.{blake3_hash};
+
+import rt.memo.framing.{push_le_bytes, str_to_utf8_bytes};
+
+import rt.word_atoms.{
+  atom_invalid_utf8,
+  atom_not_found,
+  atom_permission_denied,
+  atom_type_mismatch,
+  mask_u64,
+};
+
+/// 4-byte wire magic prefix `"ZRPC"` (`[90, 82, 80, 67]`).
+///
+/// ## Returns
+/// Byte array `[90, 82, 80, 67]`.
+rt_rpc_magic() -> [int] = [90, 82, 80, 67];
+
+/// Wire framing version matching `zed_driver::rpc_split::RPC_WIRE_VERSION` (`2`).
+///
+/// ## Returns
+/// Version byte `2`.
+rt_rpc_version() -> int = 2;
+
+/// Fixed wire frame header byte length (`52` bytes).
+///
+/// ## Returns
+/// Header size `52`.
+rt_rpc_header_bytes() -> int = 52;
+
+/// Trailing BLAKE3-256 frame integrity checksum length (`32` bytes).
+///
+/// ## Returns
+/// Checksum size `32`.
+rt_rpc_checksum_bytes() -> int = 32;
+
+/// Global hard upper bound on RPC wire payload bytes (`16 MiB`).
+///
+/// ## Returns
+/// `16777216`.
+rt_rpc_max_payload_bytes() -> int = 16777216;
+
+/// Request frame discriminant tag (`1`).
+///
+/// ## Returns
+/// Discriminant `1`.
+rt_rpc_kind_request() -> int = 1;
+
+/// Response frame discriminant tag (`2`).
+///
+/// ## Returns
+/// Discriminant `2`.
+rt_rpc_kind_response() -> int = 2;
+
+/// Error frame discriminant tag (`3`).
+///
+/// ## Returns
+/// Discriminant `3`.
+rt_rpc_kind_error() -> int = 3;
+
+/// Decoded `ZRPC` v2 wire frame matching `RtRpcFrame`.
+///
+/// ## Fields
+/// - [kind]: Frame kind (`1` request, `2` response, `3` error).
+/// - [nonce]: Unsigned 64-bit monotonic request/response nonce.
+/// - [schema_digest]: 32-byte BLAKE3 schema digest.
+/// - [route_id]: UTF-8 route identifier (`1..=65535` bytes).
+/// - [payload]: Raw payload byte slice.
+struct RtRpcFrame { kind: int, nonce: int, schema_digest: [int], route_id: [int], payload: [int] }
+
+/// Fail-closed RPC framing and validation error taxonomy.
+///
+/// ## Variants
+/// - [#malformedFrame]: Truncated, oversized, bad magic/version, or checksum mismatch.
+/// - [#contractMismatch]: Schema digest does not match expected contract.
+/// - [#routeNotFound]: Route identifier does not match expected route.
+/// - [#rpcReplay]: Nonce did not strictly advance beyond `last_nonce`.
+/// - [#rpcLost]: Transport loss or peer disconnect.
+/// - [#rpcDenied]: Capability or policy denial.
+type RtRpcError = #malformedFrame | #contractMismatch | #routeNotFound | #rpcReplay | #rpcLost | #rpcDenied;
+
+/// Maps an [RtRpcError] to its canonical C-ABI runtime failure atom identifier.
+///
+/// ## Params
+/// - [err]: RPC framing or boundary error.
+///
+/// ## Returns
+/// Built-in failure atom ID.
+rt_rpc_error_atom(err: RtRpcError) -> int = match err {
+  #malformedFrame -> atom_type_mismatch(),
+  #contractMismatch -> atom_invalid_utf8(),
+  #routeNotFound -> atom_not_found(),
+  #rpcReplay -> atom_permission_denied(),
+  #rpcLost -> atom_not_found(),
+  #rpcDenied -> atom_permission_denied(),
+};
+
+/// Appends [n] big-endian bytes of unsigned [val] onto [buf].
+///
+/// ## Params
+/// - [buf]: Owned byte buffer.
+/// - [val]: Unsigned integer value.
+/// - [n]: Byte count (`2`, `4`, or `8`).
+///
+/// ## Returns
+/// Extended byte buffer.
+local push_be_bytes(buf: [int], val: int, n: int) -> [int] = loop i {
+  initial .out = buf;
+  while i < n;
+  d = n - 1 - i;
+  shift = if d >= 0 then d * 8 else 0;
+  out' = out.push(bitAnd(shr(val, shift), 255));
+}.out;
+
+/// Appends every byte in [src] onto [dst] in `O(src.len)` without `.concat()`.
+///
+/// ## Params
+/// - [dst]: Owned destination buffer.
+/// - [src]: Source byte slice.
+///
+/// ## Returns
+/// Extended destination buffer.
+local append_bytes(dst: [int], src: [int]) -> [int] = loop i {
+  initial .out = dst;
+  while i < src.len;
+  out' = out.push(src[i] else #outOfBounds -> 0);
+}.out;
+
+/// Reads an unsigned big-endian integer of width [n] starting at [off].
+///
+/// ## Params
+/// - [buf]: Source byte buffer.
+/// - [off]: Starting byte offset.
+/// - [n]: Byte count (`2`, `4`, or `8`).
+///
+/// ## Returns
+/// Decoded unsigned integer.
+local read_be_uint(buf: [int], off: int, n: int) -> int = loop i {
+  initial .acc = 0;
+  while i < n;
+  b = buf[off + i] else #outOfBounds -> 0;
+  acc' = bitOr(shl(acc, 8), bitAnd(b, 255));
+}.acc;
+
+/// Compares two byte slices [a] and [b] for exact equality.
+///
+/// ## Params
+/// - [a]: First byte slice.
+/// - [b]: Second byte slice.
+///
+/// ## Returns
+/// `true` iff lengths and every byte match.
+local bytes_eq(a: [int], b: [int]) -> bool = if a.len != b.len { false } else {
+  loop i {
+    initial .ok = true;
+    while i < a.len && ok;
+    x = a[i] else #outOfBounds -> -1;
+    y = b[i] else #outOfBounds -> -2;
+    if x != y {
+      ok' = false;
+    };
+  }.ok
+};
+
+/// Slices `[start, end)` out of [buf].
+///
+/// ## Params
+/// - [buf]: Source byte slice.
+/// - [start]: Inclusive start index.
+/// - [end]: Exclusive end index.
+///
+/// ## Returns
+/// Copied subslice.
+local slice_bytes(buf: [int], start: int, end: int) -> [int] = loop i {
+  initial .out: [int] = [];
+  while start + i < end;
+  out' = out.push(buf[start + i] else #outOfBounds -> 0);
+}.out;
+
+/// Computes the byte-exact framed BLAKE3-256 checksum matching `rt_rpc_frame_checksum`
+/// (`zed_hash::Hasher::with_domain("zed.driver.rpc_wire_frame.v1").write_bytes(body)`).
+///
+/// ## Params
+/// - [body]: Wire header + route + payload bytes prior to trailing checksum.
+///
+/// ## Returns
+/// 32-byte BLAKE3-256 checksum.
+rt_rpc_frame_checksum(body: [int]) -> [int] {
+  dom = str_to_utf8_bytes("zed.driver.rpc_wire_frame.v1");
+  b0 = push_le_bytes([0], dom.len, 8);
+  b1 = append_bytes(b0, dom);
+  b2 = push_le_bytes(b1.push(9), body.len, 8);
+  b3 = append_bytes(b2, body);
+  blake3_hash(b3)
+}
+
+/// Returns `true` iff [kind] is a valid `ZRPC` v2 discriminant (`1`, `2`, or `3`).
+///
+/// ## Params
+/// - [kind]: Frame kind byte.
+///
+/// ## Returns
+/// `true` for request, response, or error frames.
+local is_valid_rpc_kind(kind: int) -> bool = kind == 1 || kind == 2 || kind == 3;
+
+/// Encodes a canonical big-endian `ZRPC` v2 wire frame with trailing BLAKE3-256 checksum.
+///
+/// ## Params
+/// - [kind]: Frame discriminant (`1`..=`3`).
+/// - [nonce]: Unsigned 64-bit nonce.
+/// - [schema_digest]: 32-byte schema digest.
+/// - [route_id]: UTF-8 route bytes (`1..=65535`).
+/// - [payload]: Payload bytes (`<= 16 MiB`).
+///
+/// ## Returns
+/// Framed wire bytes or `#malformedFrame`.
+rt_encode_rpc_frame(kind: int, nonce: int, schema_digest: [int], route_id: [int], payload: [int]) -> [int]
+  | RtRpcError {
+  if !is_valid_rpc_kind(kind)
+    || schema_digest.len != 32
+    || route_id.len == 0
+    || route_id.len > 65535
+    || payload.len > rt_rpc_max_payload_bytes() { #malformedFrame } else {
+    b0 = rt_rpc_magic().push(rt_rpc_version()).push(kind);
+    b1 = push_be_bytes(b0, route_id.len, 2);
+    b2 = push_be_bytes(b1, payload.len, 4);
+    b3 = push_be_bytes(b2, mask_u64(nonce), 8);
+    b4 = append_bytes(b3, schema_digest);
+    b5 = append_bytes(b4, route_id);
+    body = append_bytes(b5, payload);
+    csum = rt_rpc_frame_checksum(body);
+    append_bytes(body, csum)
+  }
+}
+
+/// Decodes and integrity-verifies a `ZRPC` v2 wire frame against [max_payload].
+///
+/// ## Params
+/// - [bytes]: Complete wire frame bytes.
+/// - [max_payload]: Caller payload ceiling (clamped to `16 MiB`).
+///
+/// ## Returns
+/// Decoded [RtRpcFrame] or `#malformedFrame`.
+rt_decode_rpc_frame(bytes: [int], max_payload: int) -> RtRpcFrame | RtRpcError {
+  min_len = rt_rpc_header_bytes() + rt_rpc_checksum_bytes();
+  magic_ok = bytes.len >= min_len && bytes_eq(slice_bytes(bytes, 0, 4), rt_rpc_magic());
+  ver = bytes[4] else #outOfBounds -> -1;
+  kind = bytes[5] else #outOfBounds -> -1;
+  if !magic_ok || ver != rt_rpc_version() || !is_valid_rpc_kind(kind) { #malformedFrame } else {
+    route_len = read_be_uint(bytes, 6, 2);
+    payload_len = read_be_uint(bytes, 8, 4);
+    cap = if max_payload < rt_rpc_max_payload_bytes() then max_payload else rt_rpc_max_payload_bytes();
+    route_end = rt_rpc_header_bytes() + route_len;
+    body_end = route_end + payload_len;
+    total = body_end + rt_rpc_checksum_bytes();
+    if route_len == 0 || payload_len > cap || bytes.len != total { #malformedFrame } else {
+      body = slice_bytes(bytes, 0, body_end);
+      stored = slice_bytes(bytes, body_end, total);
+      if !bytes_eq(stored, rt_rpc_frame_checksum(body)) { #malformedFrame } else {
+        RtRpcFrame(
+          kind:,
+          nonce: read_be_uint(bytes, 12, 8),
+          schema_digest: slice_bytes(bytes, 20, 52),
+          route_id: slice_bytes(bytes, 52, route_end),
+          payload: slice_bytes(bytes, route_end, body_end),
+        )
+      }
+    }
+  }
+}
+
+/// Validates decoded [frame] against expected kind, schema digest, route, and strictly advancing nonce.
+///
+/// ## Params
+/// - [frame]: Verified [RtRpcFrame].
+/// - [expected_kind]: Required kind (`1`, `2`, or `3`).
+/// - [want_digest]: Expected 32-byte schema digest.
+/// - [want_route]: Expected UTF-8 route byte slice.
+/// - [last_nonce]: Previous accepted nonce (`frame.nonce` must satisfy `frame.nonce > last_nonce`).
+///
+/// ## Returns
+/// `true` when all boundary contracts hold, or typed fail-closed [RtRpcError].
+rt_validate_rpc_frame(
+  frame: RtRpcFrame,
+  expected_kind: int,
+  want_digest: [int],
+  want_route: [int],
+  last_nonce: int,
+) -> bool | RtRpcError = if frame.kind != expected_kind { #malformedFrame } else if !bytes_eq(
+  frame.schema_digest,
+  want_digest,
+) { #contractMismatch } else if !bytes_eq(frame.route_id, want_route) { #routeNotFound } else if frame.nonce
+  <= last_nonce { #rpcReplay } else { true };

@@ -1,6 +1,6 @@
 //! Differential probe support for the Rust runtime oracle. This module has no production counterpart.
 
-import rt.heap.{heap_live_objects, heap_new, heap_release_live};
+import rt.heap.{heap_new, heap_release_live, rt_heap_live_objects};
 
 import rt.pmap.{heap_alloc_pmap, heap_pmap_insert};
 
@@ -68,7 +68,7 @@ probe_pmap(ks: [int], vs: [int], ins: [int], rem: [int]) -> [int] {
         .push(-1)
         .concat(flat2)
         .push(-2)
-        .push(heap_live_objects(fin))
+        .push(rt_heap_live_objects(fin))
     },
   }
 }

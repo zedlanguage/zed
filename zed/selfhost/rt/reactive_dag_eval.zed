@@ -1,0 +1,245 @@
+//! Mirrors: crates/zed-rt/src/reactive_dag/ops.rs
+
+import rt.reactive_dag_validate.{ReactiveDagError, RtNodeSpec, empty_node_spec};
+
+/// One bounded memo cache entry keyed by `(node_id, input_hash)`.
+///
+/// ## Fields
+/// - [node_id]: Memoized node identifier.
+/// - [key_hash]: Deterministic digest of input values.
+/// - [value]: Cached integer result.
+struct MemoEntry { node_id: int, key_hash: int, value: int }
+
+/// Looks up input slot [slot] in [table], returning its value or `#none`.
+///
+/// ## Params
+/// - [table]: `(slot_id, value)` list.
+/// - [slot]: Target slot ID.
+///
+/// ## Returns
+/// Bound integer value or `#none`.
+lookup_input_slot(table: [(int, int)], slot: int) -> int | #none = loop i {
+  initial .found: int | #none = #none;
+  while i < table.len && found == #none;
+  (sid, val) = table[i] else #outOfBounds -> (-1, 0);
+  if sid == slot {
+    found' = val;
+  };
+}.found;
+
+/// Inserts or updates `(slot, value)` in [table].
+///
+/// ## Params
+/// - [table]: Owned `(slot_id, value)` list.
+/// - [slot]: Target slot ID.
+/// - [value]: New slot value.
+///
+/// ## Returns
+/// Updated input slot table.
+upsert_input_slot(table: [(int, int)], slot: int, value: int) -> [(int, int)] {
+  idx = loop i {
+    initial .pos = -1;
+    while i < table.len && pos < 0;
+    (sid, _) = table[i] else #outOfBounds -> (-1, 0);
+    if sid == slot {
+      pos' = i;
+    };
+  }.pos;
+  if idx >= 0 { table.set(idx, (slot, value)) else #outOfBounds -> table } else { table.push((slot, value)) }
+}
+
+/// Returns `true` iff any node reading input [slot] belongs to `#stratumInitOnce`.
+///
+/// ## Params
+/// - [specs]: DAG node specifications.
+/// - [slot]: Input slot ID.
+///
+/// ## Returns
+/// `true` when [slot] feeds an `InitOnce` node.
+slot_is_init_once(specs: [RtNodeSpec], slot: int) -> bool = loop i {
+  initial .hit = false;
+  while i < specs.len && !hit;
+  s = specs[i] else #outOfBounds -> empty_node_spec();
+  if s.stratum == #stratumInitOnce {
+    is_slot = match s.op {
+      #opInputSlot(sid) -> sid == slot,
+      #opConst(_) -> false,
+      #opAdd -> false,
+      #opMul -> false,
+      #opClamp(_, _) -> false,
+      #opStaticLut(_) -> false,
+    };
+    if is_slot {
+      hit' = true;
+    };
+  };
+}.hit;
+
+/// Evaluates one node's `RtOp` from its current input node values.
+///
+/// ## Params
+/// - [spec]: Node specification.
+/// - [vals]: Current node value array.
+/// - [inputs]: Bound input slot table.
+///
+/// ## Returns
+/// Evaluated integer value or `#missingInput`.
+eval_node_op(spec: RtNodeSpec, vals: [int], inputs: [(int, int)]) -> int | #missingInput = match spec.op {
+  #opConst(v) -> v,
+  #opInputSlot(slot) -> match lookup_input_slot(inputs, slot) { #none -> #missingInput, v -> v },
+  #opAdd -> loop i {
+    initial .acc = 0;
+    while i < spec.inputs.len;
+    nid = spec.inputs[i] else #outOfBounds -> 0;
+    acc' = acc + (vals[nid] else #outOfBounds -> 0);
+  }.acc,
+  #opMul -> loop i {
+    initial .acc = 1;
+    while i < spec.inputs.len;
+    nid = spec.inputs[i] else #outOfBounds -> 0;
+    acc' = acc * (vals[nid] else #outOfBounds -> 1);
+  }.acc,
+  #opClamp(lo, hi) -> {
+    nid = spec.inputs[0] else #outOfBounds -> 0;
+    x = vals[nid] else #outOfBounds -> 0;
+    if x < lo then lo else if x > hi then hi else x
+  },
+  #opStaticLut(tbl) -> {
+    nid = spec.inputs[0] else #outOfBounds -> 0;
+    idx = vals[nid] else #outOfBounds -> 0;
+    tbl[idx] else #outOfBounds -> 0
+  },
+};
+
+/// Computes deterministic input key hash for bounded memo checkpoint lookup.
+///
+/// ## Params
+/// - [spec]: Node specification.
+/// - [vals]: Current node values.
+///
+/// ## Returns
+/// Deterministic 64-bit FNV-style mix over input values.
+memo_input_key(spec: RtNodeSpec, vals: [int]) -> int = loop i {
+  initial .h = 1469598103934665603;
+  while i < spec.inputs.len;
+  nid = spec.inputs[i] else #outOfBounds -> 0;
+  v = vals[nid] else #outOfBounds -> 0;
+  h' = bitXor(h * 1099511628211, v);
+}.h;
+
+/// Looks up `(node_id, key_hash)` in [entries].
+///
+/// ## Params
+/// - [entries]: Memo cache array.
+/// - [node_id]: Target node ID.
+/// - [key_hash]: Input key digest.
+///
+/// ## Returns
+/// Cached value or `#none`.
+memo_lookup(entries: [MemoEntry], node_id: int, key_hash: int) -> int | #none = loop i {
+  initial .found: int | #none = #none;
+  while i < entries.len && found == #none;
+  e = entries[i] else #outOfBounds -> MemoEntry(node_id: -1, key_hash: 0, value: 0);
+  if e.node_id == node_id && e.key_hash == key_hash {
+    found' = e.value;
+  };
+}.found;
+
+/// Inserts `(node_id, key_hash, value)` into bounded FIFO [entries] respecting [max_entries].
+///
+/// ## Params
+/// - [entries]: Owned memo entries.
+/// - [max_entries]: Maximum cache size.
+/// - [node_id]: Node ID.
+/// - [key_hash]: Input key digest.
+/// - [value]: Computed value.
+///
+/// ## Returns
+/// Updated bounded memo entries.
+memo_insert(
+  entries: [MemoEntry],
+  max_entries: int,
+  node_id: int,
+  key_hash: int,
+  value: int,
+) -> [MemoEntry] = if max_entries <= 0 { entries } else {
+  trimmed = if entries.len >= max_entries {
+    loop i {
+      initial .out: [MemoEntry] = [];
+      while i + 1 < entries.len;
+      out' = out.push(entries[i + 1] else #outOfBounds -> MemoEntry(node_id: -1, key_hash: 0, value: 0));
+    }.out
+  } else { entries };
+  trimmed.push(MemoEntry(node_id:, key_hash:, value:))
+};
+
+/// Pushes `(rank, node_id)` into a binary min-heap for topological dirty-cone scheduling.
+///
+/// ## Params
+/// - [heap]: Owned min-heap array.
+/// - [item]: `(topo_rank, node_id)` pair.
+///
+/// ## Returns
+/// Updated min-heap.
+heap_push_rank(heap: [(int, int)], item: (int, int)) -> [(int, int)] {
+  h0 = heap.push(item);
+  loop {
+    initial .h = h0;
+    initial idx = h0.len - 1;
+    while idx > 0;
+    par = shr(idx - 1, 1);
+    (cr, ci) = h[idx] else #outOfBounds -> (0, 0);
+    (pr, pi) = h[par] else #outOfBounds -> (0, 0);
+    if cr < pr || cr == pr && ci < pi {
+      h1 = h.set(par, (cr, ci)) else #outOfBounds -> h;
+      h' = h1.set(idx, (pr, pi)) else #outOfBounds -> h1;
+      idx' = par;
+    } else {
+      idx' = 0;
+    };
+  }.h
+}
+
+/// Pops minimum `(rank, node_id)` from non-empty binary min-heap [heap].
+///
+/// ## Params
+/// - [heap]: Non-empty min-heap.
+///
+/// ## Returns
+/// `(remaining_heap, (rank, node_id))`.
+heap_pop_rank(heap: [(int, int)]) -> ([(int, int)], (int, int)) {
+  top = heap[0] else #outOfBounds -> (0, 0);
+  (popped_raw, last) = heap.pop() else #empty -> ([], (0, 0));
+  popped: [(int, int)] = popped_raw;
+  if popped.len == 0 { ([], top) } else {
+    h0: [(int, int)] = popped.set(0, last) else #outOfBounds -> popped;
+    final_h = loop {
+      initial .h: [(int, int)] = h0;
+      initial idx = 0;
+      initial done = false;
+      while !done;
+      l = idx * 2 + 1;
+      r = l + 1;
+      (sr0, si0) = h[idx] else #outOfBounds -> (0, 0);
+      best_l = if l < h.len {
+        (lr, li) = h[l] else #outOfBounds -> (0, 0);
+        if lr < sr0 || lr == sr0 && li < si0 then l else idx
+      } else { idx };
+      (br0, bi0) = h[best_l] else #outOfBounds -> (0, 0);
+      best = if r < h.len {
+        (rr, ri) = h[r] else #outOfBounds -> (0, 0);
+        if rr < br0 || rr == br0 && ri < bi0 then r else best_l
+      } else { best_l };
+      if best == idx {
+        done' = true;
+      } else {
+        (cr, ci) = h[idx] else #outOfBounds -> (0, 0);
+        (mr, mi) = h[best] else #outOfBounds -> (0, 0);
+        h1: [(int, int)] = h.set(idx, (mr, mi)) else #outOfBounds -> h;
+        h' = h1.set(best, (cr, ci)) else #outOfBounds -> h1;
+        idx' = best;
+      };
+    }.h;
+    (final_h, top)
+  }
+}

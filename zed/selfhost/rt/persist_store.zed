@@ -1,0 +1,460 @@
+//! Mirrors: crates/zed-rt/src/persist_store/format_wal.rs
+
+import hash.blake3.{blake3_hash};
+
+import rt.memo.framing.{push_le_bytes};
+
+import rt.word_atoms.{mask_u64};
+
+/// 8-byte WAL header magic `"ZEDPWAL1"`.
+///
+/// ## Returns
+/// Byte array for `"ZEDPWAL1"`.
+wal_magic() -> [int] = [90, 69, 68, 80, 87, 65, 76, 49];
+
+/// 4-byte WAL commit frame magic `"ZFRM"`.
+///
+/// ## Returns
+/// Byte array for `"ZFRM"`.
+wal_frame_magic() -> [int] = [90, 70, 82, 77];
+
+/// Fixed WAL header length (`88` bytes = `8 + 8 + 8 + 32 + 32`).
+///
+/// ## Returns
+/// `88`.
+wal_header_len() -> int = 88;
+
+/// Fixed WAL frame header length (`61` bytes = `4 + 1 + 8 + 8 + 32 + 4 + 4`).
+///
+/// ## Returns
+/// `61`.
+wal_frame_fixed_hdr_len() -> int = 61;
+
+/// Decoded and BLAKE3-verified WAL header (`DecodedWalHeader`).
+///
+/// ## Fields
+/// - [schema_version]: Schema version `u64`.
+/// - [base_generation]: Starting generation before frame 0.
+/// - [schema_hash]: 32-byte schema BLAKE3 digest.
+/// - [header_hash]: 32-byte WAL header BLAKE3 digest (genesis chain link).
+struct DecodedWalHeader { schema_version: int, base_generation: int, schema_hash: [int], header_hash: [int] }
+
+/// One WAL mutation op (`#walPut(key, value)` or `#walDelete(key)`).
+///
+/// ## Variants
+/// - [#walPut]: Upserts `(key, payload)` bytes.
+/// - [#walDelete]: Tombstones `key`.
+type WalEntryOp = #walPut([int], [int]) | #walDelete([int]);
+
+/// Decoded and hash-chain-verified WAL commit frame (`DecodedWalFrame`).
+///
+/// ## Fields
+/// - [generation]: Contiguous monotonic commit generation (`prev_gen + 1`).
+/// - [schema_version]: Schema version tag.
+/// - [ops]: Ordered list of [WalEntryOp] mutations.
+/// - [frame_hash]: 32-byte BLAKE3 digest chaining into the next frame.
+struct DecodedWalFrame { generation: int, schema_version: int, ops: [WalEntryOp], frame_hash: [int] }
+
+/// Result of decoding and replaying a WAL buffer (`WalReplayDecoded`).
+///
+/// ## Fields
+/// - [header]: Verified [DecodedWalHeader].
+/// - [frames]: All verified contiguous [DecodedWalFrame]s.
+/// - [valid_byte_len]: Byte offset of end of last valid frame.
+/// - [truncated_tail]: `true` if a torn tail was truncated under crash recovery.
+struct WalReplayDecoded {
+  header: DecodedWalHeader,
+  frames: [DecodedWalFrame],
+  valid_byte_len: int,
+  truncated_tail: bool,
+}
+
+/// Fail-closed persistence and WAL recovery error taxonomy.
+///
+/// ## Variants
+/// - [#corruptHeader]: Bad magic, truncated header, or header BLAKE3 mismatch.
+/// - [#corruptWalFrame]: Bad frame magic, header check, chain link, generation, or checksum.
+/// - [#truncatedWalFrame]: Torn or zero-filled tail when `truncate_torn_tail == false`.
+/// - [#duplicatePrimaryKey]: Unique primary-key violation on strict insert.
+type PersistError = #corruptHeader | #corruptWalFrame | #truncatedWalFrame | #duplicatePrimaryKey;
+
+/// Appends [src] bytes onto [dst] in `O(src.len)`.
+///
+/// ## Params
+/// - [dst]: Owned destination buffer.
+/// - [src]: Source bytes.
+///
+/// ## Returns
+/// Extended buffer.
+local append_b(dst: [int], src: [int]) -> [int] = loop i {
+  initial .out = dst;
+  while i < src.len;
+  out' = out.push(src[i] else #outOfBounds -> 0);
+}.out;
+
+/// Copies `[start, end)` from [buf].
+///
+/// ## Params
+/// - [buf]: Source byte slice.
+/// - [start]: Inclusive start.
+/// - [end]: Exclusive end.
+///
+/// ## Returns
+/// Copied slice.
+local slice_b(buf: [int], start: int, end: int) -> [int] = loop i {
+  initial .out: [int] = [];
+  while start + i < end;
+  out' = out.push(buf[start + i] else #outOfBounds -> 0);
+}.out;
+
+/// Byte-slice equality.
+///
+/// ## Params
+/// - [a]: First slice.
+/// - [b]: Second slice.
+///
+/// ## Returns
+/// `true` iff identical.
+local eq_b(a: [int], b: [int]) -> bool = if a.len != b.len { false } else {
+  loop i {
+    initial .ok = true;
+    while i < a.len && ok;
+    if (a[i] else #outOfBounds -> -1) != (b[i] else #outOfBounds -> -2) {
+      ok' = false;
+    };
+  }.ok
+};
+
+/// Reads an unsigned little-endian integer of width [n] at [off].
+///
+/// ## Params
+/// - [buf]: Byte buffer.
+/// - [off]: Offset.
+/// - [n]: Width (`4` or `8`).
+///
+/// ## Returns
+/// Decoded unsigned integer.
+local read_le_u(buf: [int], off: int, n: int) -> int = loop i {
+  initial .acc = 0;
+  while i < n;
+  b = bitAnd(buf[off + i] else #outOfBounds -> 0, 255);
+  acc' = bitOr(acc, shl(b, i * 8));
+}.acc;
+
+/// Computes the 4-byte BLAKE3 frame header checksum over the 57-byte prefix.
+///
+/// ## Params
+/// - [prefix57]: First 57 bytes of a WAL frame header.
+///
+/// ## Returns
+/// First 4 bytes of `blake3_hash(prefix57)`.
+wal_frame_hdr_check(prefix57: [int]) -> [int] = slice_b(blake3_hash(prefix57), 0, 4);
+
+/// Encodes a fresh 88-byte `ZEDPWAL1` WAL header returning `(header_bytes, header_hash)`.
+///
+/// ## Params
+/// - [schema_version]: Schema version `u64`.
+/// - [base_generation]: Starting generation `u64`.
+/// - [schema_hash]: 32-byte schema digest.
+///
+/// ## Returns
+/// `(88_byte_header, 32_byte_header_hash)` or `#corruptHeader` if `schema_hash.len != 32`.
+encode_wal_header(schema_version: int, base_generation: int, schema_hash: [int]) -> ([int], [int])
+  | PersistError = if schema_hash.len != 32 { #corruptHeader } else {
+  b0 = push_le_bytes(wal_magic(), mask_u64(schema_version), 8);
+  b1 = push_le_bytes(b0, mask_u64(base_generation), 8);
+  body = append_b(b1, schema_hash);
+  h = blake3_hash(body);
+  (append_b(body, h), h)
+};
+
+/// Encodes WAL commit operations into binary payload bytes.
+///
+/// ## Params
+/// - [ops]: Ordered [WalEntryOp] mutations.
+///
+/// ## Returns
+/// Encoded payload bytes.
+local encode_wal_ops(ops: [WalEntryOp]) -> [int] = loop i {
+  initial .buf = push_le_bytes([], ops.len, 4);
+  while i < ops.len;
+  op = ops[i] else #outOfBounds -> #walDelete([]);
+  buf' = match op {
+    #walPut(k, v) -> {
+      t1 = push_le_bytes(buf.push(1), k.len, 4);
+      t2 = append_b(t1, k);
+      t3 = push_le_bytes(t2, v.len, 4);
+      append_b(t3, v)
+    },
+    #walDelete(k) -> {
+      t1 = push_le_bytes(buf.push(2), k.len, 4);
+      append_b(t1, k)
+    },
+  };
+}.buf;
+
+/// Decodes WAL commit operations from [payload], failing closed on malformed or trailing bytes.
+///
+/// ## Params
+/// - [payload]: Raw frame payload bytes.
+///
+/// ## Returns
+/// Decoded [WalEntryOp] slice or `#corruptWalFrame`.
+local decode_wal_ops(payload: [int]) -> [WalEntryOp] | PersistError = if payload.len < 4 {
+  #corruptWalFrame
+} else {
+  op_count = read_le_u(payload, 0, 4);
+  if op_count > payload.len - 4 { #corruptWalFrame } else {
+    st = loop i {
+      initial .pos = 4;
+      initial .ops: [WalEntryOp] = [];
+      initial .bad = false;
+      while i < op_count && !bad;
+      if pos + 5 > payload.len {
+        bad' = true;
+      } else {
+        tag = payload[pos] else #outOfBounds -> 0;
+        klen = read_le_u(payload, pos + 1, 4);
+        k_end = pos + 5 + klen;
+        if k_end > payload.len {
+          bad' = true;
+        } else if tag == 1 {
+          if k_end + 4 > payload.len {
+            bad' = true;
+          } else {
+            vlen = read_le_u(payload, k_end, 4);
+            v_end = k_end + 4 + vlen;
+            if v_end > payload.len {
+              bad' = true;
+            } else {
+              ops' = ops.push(#walPut(slice_b(payload, pos + 5, k_end), slice_b(payload, k_end + 4, v_end)));
+              pos' = v_end;
+            };
+          };
+        } else if tag == 2 {
+          ops' = ops.push(#walDelete(slice_b(payload, pos + 5, k_end)));
+          pos' = k_end;
+        } else {
+          bad' = true;
+        };
+      };
+    };
+    if st.bad || st.pos != payload.len then #corruptWalFrame else st.ops
+  }
+};
+
+/// Encodes one hash-chained `ZFRM` commit frame returning `(frame_bytes, frame_hash)`.
+///
+/// ## Params
+/// - [generation]: Commit generation (`prev_gen + 1`).
+/// - [schema_version]: Active schema version.
+/// - [prev_hash]: Previous 32-byte header or frame BLAKE3 hash.
+/// - [ops]: Committed mutations.
+///
+/// ## Returns
+/// `(encoded_frame_bytes, 32_byte_frame_hash)` or `#corruptWalFrame`.
+encode_wal_frame(generation: int, schema_version: int, prev_hash: [int], ops: [WalEntryOp]) -> ([int], [int])
+  | PersistError = if prev_hash.len != 32 { #corruptWalFrame } else {
+  payload = encode_wal_ops(ops);
+  h0 = wal_frame_magic().push(1);
+  h1 = push_le_bytes(h0, mask_u64(generation), 8);
+  h2 = push_le_bytes(h1, mask_u64(schema_version), 8);
+  h3 = append_b(h2, prev_hash);
+  h4 = push_le_bytes(h3, payload.len, 4);
+  hdr = append_b(h4, wal_frame_hdr_check(h4));
+  body = append_b(hdr, payload);
+  digest = blake3_hash(body);
+  (append_b(body, digest), digest)
+};
+
+/// Decodes and BLAKE3-verifies the 88-byte WAL header.
+///
+/// ## Params
+/// - [bytes]: Raw WAL buffer (`len >= 88`).
+///
+/// ## Returns
+/// Verified [DecodedWalHeader] or `#corruptHeader`.
+decode_wal_header(bytes: [int]) -> DecodedWalHeader | PersistError = if bytes.len < wal_header_len() {
+  #corruptHeader
+} else if !eq_b(slice_b(bytes, 0, 8), wal_magic()) { #corruptHeader } else {
+  stored = slice_b(bytes, 56, 88);
+  actual = blake3_hash(slice_b(bytes, 0, 56));
+  if !eq_b(stored, actual) { #corruptHeader } else {
+    DecodedWalHeader(
+      schema_version: read_le_u(bytes, 8, 8),
+      base_generation: read_le_u(bytes, 16, 8),
+      schema_hash: slice_b(bytes, 24, 56),
+      header_hash: stored,
+    )
+  }
+};
+
+/// Returns `true` iff every byte in `bytes[pos..]` is zero (zero-filled torn tail).
+///
+/// ## Params
+/// - [bytes]: WAL buffer.
+/// - [pos]: Start offset.
+///
+/// ## Returns
+/// `true` if all remaining bytes are `0`.
+local tail_all_zero(bytes: [int], pos: int) -> bool = loop i {
+  initial .z = true;
+  while pos + i < bytes.len && z;
+  if (bytes[pos + i] else #outOfBounds -> 1) != 0 {
+    z' = false;
+  };
+}.z;
+
+/// Decodes one verified `ZFRM` frame starting at [pos], enforcing contiguous generation & hash chain.
+///
+/// ## Params
+/// - [bytes]: Full WAL buffer.
+/// - [pos]: Frame start offset.
+/// - [prev_gen]: Previous generation.
+/// - [prev_hash]: Expected 32-byte previous hash.
+/// - [payload_len]: Verified payload length.
+///
+/// ## Returns
+/// Decoded [DecodedWalFrame] or `#corruptWalFrame`.
+local decode_single_frame(
+  bytes: [int],
+  pos: int,
+  prev_gen: int,
+  prev_hash: [int],
+  payload_len: int,
+) -> DecodedWalFrame | PersistError {
+  p_start = pos + wal_frame_fixed_hdr_len();
+  p_end = p_start + payload_len;
+  f_end = p_end + 32;
+  actual = blake3_hash(slice_b(bytes, pos, p_end));
+  stored = slice_b(bytes, p_end, f_end);
+  kind = bytes[pos + 4] else #outOfBounds -> 0;
+  gen = read_le_u(bytes, pos + 5, 8);
+  sver = read_le_u(bytes, pos + 13, 8);
+  link = slice_b(bytes, pos + 21, pos + 53);
+  if !eq_b(stored, actual) || kind != 1 || gen != prev_gen + 1 || !eq_b(link, prev_hash) {
+    #corruptWalFrame
+  } else {
+    match decode_wal_ops(slice_b(bytes, p_start, p_end)) {
+      #corruptWalFrame -> #corruptWalFrame,
+      #corruptHeader -> #corruptWalFrame,
+      #truncatedWalFrame -> #corruptWalFrame,
+      #duplicatePrimaryKey -> #corruptWalFrame,
+      ops -> DecodedWalFrame(generation: gen, schema_version: sver, ops:, frame_hash: actual),
+    }
+  }
+}
+
+/// Decodes and verifies a full `ZEDPWAL1` WAL buffer with optional torn-tail truncation.
+///
+/// ## Params
+/// - [bytes]: Complete WAL byte buffer.
+/// - [truncate_torn_tail]: `true` to tolerate and truncate zeroed/partial tail writes.
+///
+/// ## Returns
+/// Verified [WalReplayDecoded] or fail-closed [PersistError].
+decode_wal(bytes: [int], truncate_torn_tail: bool) -> WalReplayDecoded
+  | PersistError = match decode_wal_header(bytes) {
+  #corruptHeader -> #corruptHeader,
+  #corruptWalFrame -> #corruptWalFrame,
+  #truncatedWalFrame -> #truncatedWalFrame,
+  #duplicatePrimaryKey -> #duplicatePrimaryKey,
+  hdr -> {
+    st = loop {
+      initial .pos = wal_header_len();
+      initial .gen = hdr.base_generation;
+      initial .prev = hdr.header_hash;
+      initial .frames: [DecodedWalFrame] = [];
+      initial .trunc = false;
+      initial .err: PersistError | #none = #none;
+      while pos < bytes.len && !trunc && err == #none;
+      rem = bytes.len - pos;
+      if tail_all_zero(bytes, pos) || rem < wal_frame_fixed_hdr_len() + 32 {
+        if truncate_torn_tail {
+          trunc' = true;
+        } else {
+          err' = #truncatedWalFrame;
+        };
+      } else if !eq_b(slice_b(bytes, pos, pos + 4), wal_frame_magic()) {
+        err' = #corruptWalFrame;
+      } else if !eq_b(
+        slice_b(bytes, pos + 57, pos + 61),
+        wal_frame_hdr_check(slice_b(bytes, pos, pos + 57)),
+      ) {
+        err' = #corruptWalFrame;
+      } else {
+        plen = read_le_u(bytes, pos + 53, 4);
+        tot = wal_frame_fixed_hdr_len() + plen + 32;
+        if tot > rem {
+          if truncate_torn_tail {
+            trunc' = true;
+          } else {
+            err' = #truncatedWalFrame;
+          };
+        } else {
+          match decode_single_frame(bytes, pos, gen, prev, plen) {
+            DecodedWalFrame(generation: g, schema_version: sv, ops: ops, frame_hash: fh) -> {
+              frames' = frames.push(DecodedWalFrame(generation: g, schema_version: sv, ops:, frame_hash: fh));
+              gen' = g;
+              prev' = fh;
+              pos' = pos + tot;
+            },
+            e -> {
+              err' = e;
+            },
+          };
+        };
+      };
+    };
+    match st.err {
+      #none -> WalReplayDecoded(
+        header: hdr,
+        frames: st.frames,
+        valid_byte_len: st.pos,
+        truncated_tail: st.trunc,
+      ),
+      e -> e,
+    }
+  },
+};
+
+/// Replays decoded WAL [frames] into a compacted `(key, value)` live table (dropping tombstones).
+///
+/// ## Params
+/// - [frames]: Verified WAL frames in generation order.
+///
+/// ## Returns
+/// Live `(key, value)` entries after tombstone compaction.
+replay_wal_to_live_rows(frames: [DecodedWalFrame]) -> [([int], [int])] = loop i {
+  initial .rows: [([int], [int])] = [];
+  while i < frames.len;
+  f: DecodedWalFrame = frames[i]
+    else #outOfBounds -> DecodedWalFrame(generation: 0, schema_version: 0, ops: [], frame_hash: []);
+  f_ops: [WalEntryOp] = f.ops;
+  rows' = loop j {
+    initial .cur = rows;
+    while j < f_ops.len;
+    op = f_ops[j] else #outOfBounds -> #walDelete([]);
+    cur' = match op {
+      #walPut(k, v) -> {
+        idx = loop m {
+          initial .found = -1;
+          while m < cur.len && found < 0;
+          (rk, _) = cur[m] else #outOfBounds -> ([], []);
+          if eq_b(rk, k) {
+            found' = m;
+          };
+        }.found;
+        if idx >= 0 { cur.set(idx, (k, v)) else #outOfBounds -> cur } else { cur.push((k, v)) }
+      },
+      #walDelete(k) -> loop m {
+        initial .kept: [([int], [int])] = [];
+        while m < cur.len;
+        (rk, rv) = cur[m] else #outOfBounds -> ([], []);
+        if !eq_b(rk, k) {
+          kept' = kept.push((rk, rv));
+        };
+      }.kept,
+    };
+  }.cur;
+}.rows;

@@ -1,6 +1,6 @@
 //! Differential probe support for the Rust runtime oracle. This module has no production counterpart.
 
-import rt.heap.{heap_live_objects, heap_new, heap_release_live};
+import rt.heap.{heap_new, heap_release_live, rt_heap_live_objects};
 
 import rt.pvec.{heap_pvec_to_vec};
 
@@ -34,7 +34,7 @@ probe_rope_split(text: Utf8String, sep: Utf8String) -> [int] = match heap_alloc_
             };
           }.out;
           fin = heap_release_live(heap_release_live(heap_release_live(h, result), w), p);
-          obs.push(heap_live_objects(fin))
+          obs.push(rt_heap_live_objects(fin))
         },
       },
     },

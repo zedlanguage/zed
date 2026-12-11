@@ -1,6 +1,6 @@
 //! Differential probe support for the Rust runtime oracle. This module has no production counterpart.
 
-import rt.heap.{heap_live_objects, heap_new};
+import rt.heap.{heap_new, rt_heap_live_objects};
 
 import rt.memo.{fact_addr_from_bytes, memo_limits_unbounded, memo_limits_with_max_entries};
 
@@ -50,5 +50,5 @@ probe_memo_standard(keys: [int], limit: int) -> [int] {
     .push(stats.resizes)
     .push(released.count)
     .push(released.arena.stats.bytes_used)
-    .push(heap_live_objects(released.heap)) else [-20 - released.err.kind]
+    .push(rt_heap_live_objects(released.heap)) else [-20 - released.err.kind]
 }

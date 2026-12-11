@@ -84,6 +84,27 @@ fact_hasher_write_bytes(h: FactHasher, bytes: [int]) -> FactHasher {
   h1 with { buf = h1.buf.concat(bytes) }
 }
 
+/// Writes an enum variant tag paired with its framed payload and closing sentinel, matching
+/// `FactHasher::write_variant` / `zed_hash::Hasher::write_variant` byte-for-byte.
+///
+/// ## Params
+/// - [h]: Owned [FactHasher].
+/// - [tag]: Variant discriminant byte (`0..=255`).
+/// - [encode_payload]: Function appending framed payload bytes onto [h].
+///
+/// ## Returns
+/// Updated [FactHasher].
+fact_hasher_write_variant(
+  h: FactHasher,
+  tag: int[0..=255],
+  encode_payload: FactHasher -> FactHasher,
+) -> FactHasher {
+  ft = framing_tags();
+  h1 = h with { buf = h.buf.push(ft.variant_tag).push(tag) };
+  h2 = encode_payload(h1);
+  h2 with { buf = h2.buf.push(ft.end_tag) }
+}
+
 /// Finalizes [h] into its canonical 256-bit [FactAddr].
 ///
 /// ## Params

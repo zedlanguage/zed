@@ -1,0 +1,35 @@
+//! Differential probe support for the Rust runtime oracle. This module has no production counterpart.
+
+import rt.bytes.{rt_heap_alloc_bytes};
+
+import rt.heap.{heap_dec_rc, heap_new, rt_heap_live_objects};
+
+import rt.rope.{heap_alloc_rope_str};
+
+import rt.word.{word_unit};
+
+import rt.word_atoms.{ord_to_int};
+
+import rt.word_cmp.{heap_cmp_words};
+
+/// Exercises zero-alloc `word_cmp_leaf` fast paths for ropes and byte slices.
+///
+/// ## Returns
+/// Deterministic `[int]` vector `[cmp_rope, cmp_bytes, live_objects]`.
+probe_word_cmp_leaf() -> [int] {
+  h0 = heap_new();
+  (h1, s_user) = match heap_alloc_rope_str(h0, "user") { #rtErr(_) -> (h0, word_unit()), p -> p };
+  (h2, s_name) = match heap_alloc_rope_str(h1, "name") { #rtErr(_) -> (h1, word_unit()), p -> p };
+  (h3, b1) = match rt_heap_alloc_bytes(h2, [1, 2, 3]) { #rtErr(_) -> (h2, word_unit()), p -> p };
+  (h4, b2) = match rt_heap_alloc_bytes(h3, [1, 2, 4]) { #rtErr(_) -> (h3, word_unit()), p -> p };
+  cmp_r = match heap_cmp_words(h4, s_name, s_user) { #rtErr(_) -> 9, o -> ord_to_int(o) };
+  cmp_b = match heap_cmp_words(h4, b1, b2) { #rtErr(_) -> 9, o -> ord_to_int(o) };
+  ws = [b2, b1, s_name, s_user];
+  hf = loop i {
+    initial .h = h4;
+    while i < ws.len;
+    w = ws[i] else #outOfBounds -> word_unit();
+    h' = match heap_dec_rc(h, w) { #rtErr(_) -> h, nh -> nh };
+  }.h;
+  [cmp_r, cmp_b, rt_heap_live_objects(hf)]
+}

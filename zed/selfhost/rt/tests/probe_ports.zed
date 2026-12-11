@@ -1,0 +1,115 @@
+//! Differential probe support for the Rust runtime oracle. This module has no production counterpart.
+
+import rt.abi_ports.{
+  PortAbiCtx,
+  abi_port_file_read,
+  abi_port_file_read_bytes,
+  abi_port_file_write,
+  abi_port_file_write_bytes,
+  abi_port_stream_write,
+  mock_port_host_new,
+};
+
+import rt.bytes.{heap_bytes_slice_from_ptr, rt_heap_alloc_bytes};
+
+import rt.heap.{heap_dec_rc, heap_new, rt_heap_live_objects};
+
+import rt.port_cap.{
+  PortCaps,
+  normalize_port_path,
+  path_matches_grant,
+  port_caps_allow_read,
+  port_caps_allow_write,
+  port_caps_check_read,
+  port_caps_check_write,
+  port_caps_deny_all,
+  port_caps_narrow,
+  port_caps_stdio,
+  port_error_to_atom,
+};
+
+import rt.rope.{heap_alloc_rope_str, heap_rope_byte_len};
+
+import rt.word.{word_as_atom, word_unit};
+
+/// Builds a [PortCaps] granting stdio plus read/write under `/tmp/data`.
+///
+/// ## Returns
+/// Configured [PortCaps].
+local make_tmp_caps() -> PortCaps {
+  c0 = port_caps_stdio();
+  c1 = match port_caps_allow_write(c0, "/tmp/data") {
+    #permissionDenied(_, _) -> c0,
+    #invalidPath(_) -> c0,
+    #notFound(_) -> c0,
+    #io(_, _) -> c0,
+    #replayMismatch(_, _) -> c0,
+    #corruptReplayLog(_, _) -> c0,
+    #budgetExceeded(_, _) -> c0,
+    c -> c,
+  };
+  match port_caps_allow_read(c1, "/tmp/data") {
+    #permissionDenied(_, _) -> c1,
+    #invalidPath(_) -> c1,
+    #notFound(_) -> c1,
+    #io(_, _) -> c1,
+    #replayMismatch(_, _) -> c1,
+    #corruptReplayLog(_, _) -> c1,
+    #budgetExceeded(_, _) -> c1,
+    c -> c,
+  }
+}
+
+/// Exercises capability-checked `fs.readBytes`/`fs.writeBytes`/`fs.read`/`fs.write`/`stdout`/`stderr`.
+///
+/// ## Returns
+/// Deterministic `[int]` vector verifying round-trips, fail-closed denials, and `0` leaks.
+probe_ports() -> [int] {
+  c2 = make_tmp_caps();
+  narrowed = port_caps_narrow(c2, port_caps_deny_all());
+  _norm = normalize_port_path("/tmp/data/./bin.dat");
+  _pm = path_matches_grant("/tmp/data/a", "/tmp/data");
+  _cr = port_caps_check_read(c2, "/tmp/data/bin.dat");
+  _cw = port_caps_check_write(c2, "/tmp/data/bin.dat");
+  _ea = port_error_to_atom(#notFound("/x"));
+  h0 = heap_new();
+  (h1, pw) = match heap_alloc_rope_str(h0, "/tmp/data/bin.dat") { #rtErr(_) -> (h0, word_unit()), p -> p };
+  (h2, raw_w) = match rt_heap_alloc_bytes(h1, [0, 255, 128, 127]) { #rtErr(_) -> (h1, word_unit()), p -> p };
+  (h3, txt_path) = match heap_alloc_rope_str(h2, "/tmp/data/msg.txt") {
+    #rtErr(_) -> (h2, word_unit()),
+    p -> p,
+  };
+  (h4, txt_w) = match heap_alloc_rope_str(h3, "hello") { #rtErr(_) -> (h3, word_unit()), p -> p };
+  ctx0 = PortAbiCtx(heap: h4, host: mock_port_host_new(c2));
+  (ctx1, wb_res) = abi_port_file_write_bytes(ctx0, pw, raw_w);
+  (ctx2, rb_res) = abi_port_file_read_bytes(ctx1, pw);
+  rb_bytes = heap_bytes_slice_from_ptr(ctx2.heap, rb_res.payload);
+  (ctx3, bad_utf8_w) = abi_port_file_read(ctx2, pw);
+  (ctx4, _) = abi_port_file_write(ctx3, txt_path, txt_w);
+  (ctx5, rt_w) = abi_port_file_read(ctx4, txt_path);
+  rt_len = match heap_rope_byte_len(ctx5.heap, rt_w) { #rtErr(_) -> -1, n -> n };
+  (ctx6, _) = abi_port_stream_write(ctx5, txt_w, false);
+  (ctx7, _) = abi_port_stream_write(ctx6, txt_w, true);
+  (ctx8, deny_w) = abi_port_file_read_bytes(
+    PortAbiCtx(heap: ctx7.heap, host: mock_port_host_new(narrowed)),
+    pw,
+  );
+  ws = [pw, raw_w, txt_path, txt_w, rb_res, rt_w];
+  hf = loop i {
+    initial .h = ctx8.heap;
+    while i < ws.len;
+    w = ws[i] else #outOfBounds -> word_unit();
+    h' = match heap_dec_rc(h, w) { #rtErr(_) -> h, nh -> nh };
+  }.h;
+  [
+    wb_res.tag,
+    rb_bytes.len,
+    rb_bytes[1] else #outOfBounds -> -1,
+    match word_as_atom(bad_utf8_w) { #none -> -1, a -> a },
+    rt_len,
+    ctx7.host.stdout_buf.len,
+    ctx7.host.stderr_buf.len,
+    match word_as_atom(deny_w) { #none -> -1, a -> a },
+    rt_heap_live_objects(hf),
+  ]
+}

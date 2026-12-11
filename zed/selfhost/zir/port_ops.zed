@@ -22,6 +22,12 @@ op_fs_exists() -> int = 3;
 /// List sorted immediate directory entries (`4`).
 op_fs_list() -> int = 4;
 
+/// Read raw binary file contents (`5`).
+op_fs_read_bytes() -> int = 5;
+
+/// Write raw binary file contents (`6`).
+op_fs_write_bytes() -> int = 6;
+
 /// Atomic `(wall_ns, monotonic_ns)` clock reading (`10`).
 op_clock_now() -> int = 10;
 

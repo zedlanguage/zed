@@ -1,0 +1,405 @@
+//! Mirrors: crates/zed-rt/src/keypath_fmt.rs
+
+import rt.bytes.{heap_bytes_slice_from_ptr};
+
+import rt.heap.{heap_header};
+
+import rt.heap_coll.{range_flag_inclusive, range_flag_open, slot_read_range};
+
+import rt.heap_pam_seq.{heap_pam_seq_to_vec};
+
+import rt.heap_raw.{RtHeap, heap_ptr_of, heap_slot_get};
+
+import rt.heap_tags.{
+  RtError,
+  obj_tag_array,
+  obj_tag_atom_payload,
+  obj_tag_bytes_buf,
+  obj_tag_bytes_slice,
+  obj_tag_interval_set,
+  obj_tag_pam_seq,
+  obj_tag_pmap,
+  obj_tag_pset,
+  obj_tag_pvec_root,
+  obj_tag_range,
+  obj_tag_record,
+  obj_tag_rope_concat,
+  obj_tag_rope_leaf,
+  obj_tag_tuple,
+  rt_err_not_heap_ptr,
+  rt_err_out_of_bounds,
+};
+
+import rt.pmap.{heap_pmap_entries};
+
+import rt.pset.{heap_pset_to_vec};
+
+import rt.pvec.{heap_pvec_to_vec};
+
+import rt.rope.{heap_rope_to_utf8_bytes};
+
+import rt.rope_utf8.{utf8_bytes_to_string};
+
+import rt.word.{Word, word_as_atom, word_as_bool, word_as_int, word_is_unit, word_unit};
+
+/// Lowest reserved internal `ObjTag::AtomPayload` tag (`u32::MAX - 4 = 4294967291`).
+///
+/// ## Returns
+/// Reserved internal atom boundary `4294967291`.
+reserved_internal_atom_min() -> int = 4294967291;
+
+/// Step kind tag: dynamic collection key value `KeyStep::Key(v)` (`0`).
+///
+/// ## Returns
+/// `0`.
+step_key() -> int = 0;
+
+/// Step kind tag: positional rank `KeyStep::Rank(r)` (`1`).
+///
+/// ## Returns
+/// `1`.
+step_rank() -> int = 1;
+
+/// Step kind tag: record field label `KeyStep::Field(name)` (`2`).
+///
+/// ## Returns
+/// `2`.
+step_field() -> int = 2;
+
+/// Step kind tag: generation loop step `KeyStep::Gen(t)` (`3`).
+///
+/// ## Returns
+/// `3`.
+step_gen() -> int = 3;
+
+/// Step kind tag: static site rank `KeyStep::SiteRank(r)` (`4`).
+///
+/// ## Returns
+/// `4`.
+step_site_rank() -> int = 4;
+
+/// Step kind tag: explicit sequence key `KeyStep::SeqKey(k)` (`5`).
+///
+/// ## Returns
+/// `5`.
+step_seq_key() -> int = 5;
+
+/// Returns `true` when [word] is a user-visible loose failure `#atom` (bare or payloaded).
+///
+/// ## Params
+/// - [heap]: Live [RtHeap].
+/// - [word]: Value word to inspect.
+///
+/// ## Returns
+/// `true` for bare atoms and non-reserved `AtomPayload` heap objects.
+is_user_atom(heap: RtHeap, word: Word) -> bool = match word_as_atom(word) {
+  #none -> match heap_header(heap, word) {
+    #rtErr(_) -> false,
+    hdr -> hdr.tag == obj_tag_atom_payload() && hdr.len < reserved_internal_atom_min(),
+  },
+  _ -> true,
+};
+
+/// Appends [src] bytes onto [dst].
+///
+/// ## Params
+/// - [dst]: Destination buffer.
+/// - [src]: Source bytes.
+///
+/// ## Returns
+/// Extended byte array.
+local push_bytes(dst: [int], src: [int]) -> [int] = loop i {
+  initial .out = dst;
+  while i < src.len;
+  out' = out.push(src[i] else #outOfBounds -> 0);
+}.out;
+
+/// Appends decimal ASCII representation of signed integer [n] onto [dst].
+///
+/// ## Params
+/// - [dst]: Owned destination buffer.
+/// - [n]: Signed integer.
+///
+/// ## Returns
+/// Extended byte buffer.
+local push_int_dec(dst: [int], n: int) -> [int] = if n == 0 { dst.push(48) } else {
+  neg = n < 0;
+  mag = if neg then -n else n;
+  rev = loop {
+    initial x = mag;
+    initial .ds: [int] = [];
+    while x > 0;
+    ds' = ds.push(48 + x mod 10);
+    x' = x div 10;
+  }.ds;
+  b0 = if neg then dst.push(45) else dst;
+  loop i {
+    initial .out = b0;
+    while i < rev.len;
+    out' = out.push(rev[rev.len - 1 - i] else #outOfBounds -> 48);
+  }.out
+};
+
+/// Appends Rust-debug-escaped quoted UTF-8 string bytes (`"..."`) onto [dst].
+///
+/// ## Params
+/// - [dst]: Owned destination buffer.
+/// - [raw]: Raw UTF-8 string bytes.
+///
+/// ## Returns
+/// Extended byte buffer with quotes and escapes (`\"`, `\\`, `\n`, `\r`, `\t`).
+local push_quoted_str(dst: [int], raw: [int]) -> [int] = loop i {
+  initial .out = dst.push(34);
+  while i < raw.len;
+  b = raw[i] else #outOfBounds -> 0;
+  out' = if b == 34 { out.push(92).push(34) } else if b == 92 { out.push(92).push(92) } else if b == 10 {
+    out.push(92).push(110)
+  } else if b == 13 { out.push(92).push(114) } else if b == 9 { out.push(92).push(116) } else { out.push(b) };
+}.out.push(34);
+
+/// Iterative formatting work-stack task mirroring `FmtTask`.
+///
+/// ## Variants
+/// - [#fmtVal]: Format a runtime [Word].
+/// - [#fmtText]: Emit static ASCII bytes.
+local type FmtTask = #fmtVal(Word) | #fmtText([int]);
+
+/// Pushes `(item0, item1, ...)` formatting tasks onto [stack] and opens `(` in [out].
+///
+/// ## Params
+/// - [out]: Owned byte buffer.
+/// - [items]: Sequence element words.
+/// - [stack]: Iterative work stack.
+///
+/// ## Returns
+/// `(updated_out, updated_stack)`.
+local push_joined_seq(out: [int], items: [Word], stack: [FmtTask]) -> ([int], [FmtTask]) {
+  s0 = stack.push(#fmtText([41]));
+  s1 = loop i {
+    initial .st = s0;
+    while i < items.len;
+    idx = items.len - 1 - i;
+    w = items[idx] else #outOfBounds -> word_unit();
+    st1 = st.push(#fmtVal(w));
+    st' = if idx > 0 then st1.push(#fmtText([44, 32])) else st1;
+  }.st;
+  (out.push(40), s1)
+}
+
+/// Formats one heap-pointer [Word] into [out] and pushes child tasks onto [stack].
+///
+/// ## Params
+/// - [heap]: Live [RtHeap].
+/// - [out]: Owned byte buffer.
+/// - [w]: Live heap pointer [Word].
+/// - [stack]: Iterative work stack.
+///
+/// ## Returns
+/// `(updated_out, updated_stack)` or [#rtErr].
+local fmt_heap_word(heap: RtHeap, out: [int], w: Word, stack: [FmtTask]) -> ([int], [FmtTask])
+  | RtError = match heap_ptr_of(w) {
+  #rtErr(e) -> #rtErr(e),
+  addr -> match heap_slot_get(heap, addr) {
+    #rtErr(e) -> #rtErr(e),
+    slot -> {
+      tag = slot.hdr.tag;
+      if tag == obj_tag_rope_leaf() || tag == obj_tag_rope_concat() {
+        match heap_rope_to_utf8_bytes(heap, w) {
+          #rtErr(e) -> #rtErr(e),
+          raw -> (push_quoted_str(out, raw), stack),
+        }
+      } else if tag == obj_tag_bytes_buf() || tag == obj_tag_bytes_slice() {
+        bs = heap_bytes_slice_from_ptr(heap, addr);
+        (push_int_dec(push_bytes(out, [98, 121, 116, 101, 115, 40]), bs.len).push(41), stack)
+      } else if tag == obj_tag_tuple() || tag == obj_tag_array() {
+        push_joined_seq(out, slot.words.slice(0, slot.hdr.len), stack)
+      } else if tag == obj_tag_pvec_root() {
+        match heap_pvec_to_vec(heap, w) {
+          #rtErr(e) -> #rtErr(e),
+          items -> push_joined_seq(out, items, stack),
+        }
+      } else if tag == obj_tag_pam_seq() {
+        match heap_pam_seq_to_vec(heap, w) {
+          #rtErr(e) -> #rtErr(e),
+          items -> push_joined_seq(out, items, stack),
+        }
+      } else if tag == obj_tag_pmap() {
+        match heap_pmap_entries(heap, w) {
+          #rtErr(e) -> #rtErr(e),
+          es -> (push_int_dec(push_bytes(out, [102, 97, 109, 105, 108, 121, 40]), es.len).push(41), stack),
+        }
+      } else if tag == obj_tag_pset() {
+        match heap_pset_to_vec(heap, w) {
+          #rtErr(e) -> #rtErr(e),
+          es -> (push_int_dec(push_bytes(out, [102, 97, 109, 105, 108, 121, 40]), es.len).push(41), stack),
+        }
+      } else if tag == obj_tag_range() {
+        body = slot_read_range(slot);
+        b1 = push_int_dec(out, body.start);
+        if bitAnd(body.flags, range_flag_open()) != 0 { (push_bytes(b1, [46, 46]), stack) } else if bitAnd(
+          body.flags,
+          range_flag_inclusive(),
+        )
+          != 0 { (push_int_dec(push_bytes(b1, [46, 46, 61]), body.end), stack) } else {
+          (push_int_dec(push_bytes(b1, [46, 46, 60]), body.end), stack)
+        }
+      } else if tag == obj_tag_atom_payload() {
+        payload = slot.words[0] else #outOfBounds -> word_unit();
+        b1 = push_int_dec(out.push(35), slot.hdr.len).push(40);
+        (b1, stack.push(#fmtText([41])).push(#fmtVal(payload)))
+      } else if tag == obj_tag_record() {
+        (push_int_dec(push_bytes(out, [114, 101, 99, 111, 114, 100, 40]), slot.hdr.len).push(41), stack)
+      } else if tag == obj_tag_interval_set() {
+        iv_pfx = [73, 110, 116, 101, 114, 118, 97, 108, 83, 101, 116, 40];
+        (push_int_dec(push_bytes(out, iv_pfx), slot.hdr.len).push(41), stack)
+      } else { (push_int_dec(push_bytes(out, [111, 98, 106, 40]), tag).push(41), stack) }
+    },
+  },
+};
+
+/// Formats one [Word] into UTF-8 diagnostic bytes matching `format_word_diag`.
+///
+/// ## Params
+/// - [heap]: Live [RtHeap].
+/// - [root]: Value [Word] to format.
+///
+/// ## Returns
+/// UTF-8 byte slice or [#rtErr].
+format_word_diag_bytes(heap: RtHeap, root: Word) -> [int] | RtError {
+  st = loop {
+    initial .out: [int] = [];
+    initial .stack: [FmtTask] = [#fmtVal(root)];
+    initial .err: RtError | #none = #none;
+    initial .has_err = false;
+    while stack.len > 0 && !has_err;
+    (rest, task) = stack.pop() else #empty -> ([], #fmtText([]));
+    match task {
+      #fmtText(bs) -> {
+        out' = push_bytes(out, bs);
+        stack' = rest;
+      },
+      #fmtVal(w) -> {
+        if word_is_unit(w) {
+          out' = push_bytes(out, [40, 41]);
+          stack' = rest;
+        } else {
+          match word_as_bool(w) {
+            true -> {
+              out' = push_bytes(out, [116, 114, 117, 101]);
+              stack' = rest;
+            },
+            false -> {
+              out' = push_bytes(out, [102, 97, 108, 115, 101]);
+              stack' = rest;
+            },
+            #none -> match word_as_int(w) {
+              #none -> match word_as_atom(w) {
+                #none -> match fmt_heap_word(heap, out, w, rest) {
+                  #rtErr(e) -> {
+                    err' = #rtErr(e);
+                    has_err' = true;
+                  },
+                  (o1, s1) -> {
+                    out' = o1;
+                    stack' = s1;
+                  },
+                },
+                aid -> {
+                  out' = push_int_dec(out.push(35), aid);
+                  stack' = rest;
+                },
+              },
+              n -> {
+                out' = push_int_dec(out, n);
+                stack' = rest;
+              },
+            },
+          };
+        };
+      },
+    };
+  };
+  match st.err { #none -> st.out, #rtErr(e) -> #rtErr(e) }
+}
+
+/// Formats one [Word] in canonical diagnostic notation matching `zed_rt::keypath_fmt::format_word_diag`.
+///
+/// ## Params
+/// - [heap]: Live [RtHeap].
+/// - [root]: Value [Word].
+///
+/// ## Returns
+/// Canonical diagnostic string or [#rtErr].
+format_word_diag(heap: RtHeap, root: Word) -> Utf8String | RtError = match format_word_diag_bytes(
+  heap,
+  root,
+) {
+  #rtErr(e) -> #rtErr(e),
+  bs -> utf8_bytes_to_string(bs),
+};
+
+/// Formats `(kind, value)` step pairs into canonical `KeyPath::show` notation (`"[...]"`).
+///
+/// ## Params
+/// - [heap]: Live [RtHeap].
+/// - [pairs]: Even-length array of `(kind_word, arg_word)` pairs.
+///
+/// ## Returns
+/// Canonical `"[...]"` string or [#rtErr].
+format_keypath_steps(heap: RtHeap, pairs: [Word]) -> Utf8String | RtError = if pairs.len mod 2 != 0 {
+  rt_err_out_of_bounds(pairs.len, pairs.len)
+} else {
+  st = loop {
+    initial idx = 0;
+    initial .out: [int] = [91];
+    initial .err: RtError | #none = #none;
+    initial .has_err = false;
+    while idx < pairs.len && !has_err;
+    o0 = if idx > 0 then push_bytes(out, [44, 32]) else out;
+    kw = pairs[idx] else #outOfBounds -> word_unit();
+    arg = pairs[idx + 1] else #outOfBounds -> word_unit();
+    match word_as_int(kw) {
+      #none -> {
+        err' = rt_err_not_heap_ptr(kw.tag);
+        has_err' = true;
+      },
+      kind -> {
+        if kind == step_rank() {
+          r = match word_as_int(arg) { #none -> 0, v -> v };
+          out' = push_int_dec(o0.push(64), r);
+        } else if kind == step_field() {
+          match heap_rope_to_utf8_bytes(heap, arg) {
+            #rtErr(e) -> {
+              err' = #rtErr(e);
+              has_err' = true;
+            },
+            bs -> {
+              out' = push_bytes(o0.push(46), bs);
+            },
+          };
+        } else if kind == step_gen() {
+          t = match word_as_int(arg) { #none -> 0, v -> v };
+          out' = push_int_dec(push_bytes(o0, [103, 101, 110, 40]), t).push(41);
+        } else if kind == step_site_rank() {
+          r = match word_as_int(arg) { #none -> 0, v -> v };
+          out' = push_int_dec(push_bytes(o0, [115, 105, 116, 101, 40]), r).push(41);
+        } else if kind == step_seq_key() {
+          k = match word_as_int(arg) { #none -> 0, v -> v };
+          out' = push_int_dec(push_bytes(o0, [115, 101, 113, 40]), k).push(41);
+        } else {
+          match format_word_diag_bytes(heap, arg) {
+            #rtErr(e) -> {
+              err' = #rtErr(e);
+              has_err' = true;
+            },
+            bs -> {
+              out' = push_bytes(o0, bs);
+            },
+          };
+        };
+        idx' = idx + 2;
+      },
+    };
+  };
+  match st.err { #none -> utf8_bytes_to_string(st.out.push(93)), #rtErr(e) -> #rtErr(e) }
+};

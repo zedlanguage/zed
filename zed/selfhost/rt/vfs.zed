@@ -1,0 +1,197 @@
+//! Mirrors: crates/zed-rt/src/vfs/path.rs
+
+/// Fail-closed VFS path and budget error taxonomy.
+///
+/// ## Variants
+/// - [#unsafeVfsPath]: NUL byte, leading separator, `..` traversal, drive prefix, or empty segment.
+/// - [#budgetExceeded]: VFS byte cache or container entry limit exceeded.
+/// - [#depthExceeded]: Nested `!/` container depth exceeded configured cap.
+type VfsError = #unsafeVfsPath | #budgetExceeded | #depthExceeded;
+
+/// Deterministic VFS container cache budget tracker (`VfsBudget`).
+///
+/// ## Fields
+/// - [max_bytes]: Hard cap on cached container bytes.
+/// - [max_depth]: Maximum allowed nested `!/` container depth.
+/// - [used_bytes]: Currently charged bytes.
+struct VfsBudget { max_bytes: int, max_depth: int, used_bytes: int }
+
+/// Constructs a [VfsBudget] with byte cap [max_bytes] and nesting cap [max_depth].
+///
+/// ## Params
+/// - [max_bytes]: Byte ceiling (`>= 0`).
+/// - [max_depth]: Nesting ceiling (`>= 1`).
+///
+/// ## Returns
+/// Fresh [VfsBudget] with `used_bytes = 0`.
+vfs_budget_new(max_bytes: int, max_depth: int) -> VfsBudget = VfsBudget(
+  max_bytes: if max_bytes < 0 then 0 else max_bytes,
+  max_depth: if max_depth < 1 then 1 else max_depth,
+  used_bytes: 0,
+);
+
+/// Charges [nbytes] against [budget], failing closed with `#budgetExceeded` when over cap.
+///
+/// ## Params
+/// - [budget]: Active [VfsBudget].
+/// - [nbytes]: Non-negative byte delta to reserve.
+///
+/// ## Returns
+/// Updated [VfsBudget] or `#budgetExceeded`.
+vfs_budget_charge(budget: VfsBudget, nbytes: int) -> VfsBudget | VfsError = if nbytes < 0
+  || budget.used_bytes + nbytes > budget.max_bytes { #budgetExceeded } else {
+  budget with { used_bytes = budget.used_bytes + nbytes }
+};
+
+/// Returns `true` iff [b] is an ASCII alphabetic letter (`A-Z` or `a-z`).
+///
+/// ## Params
+/// - [b]: Byte value.
+///
+/// ## Returns
+/// `true` for ASCII letters.
+local is_alpha(b: int) -> bool = b >= 65 && b <= 90 || b >= 97 && b <= 122;
+
+/// Returns `true` iff [b] is a VFS path separator (`/` or `\`).
+///
+/// ## Params
+/// - [b]: Byte value.
+///
+/// ## Returns
+/// `true` for `47` or `92`.
+local is_sep(b: int) -> bool = b == 47 || b == 92;
+
+/// Normalizes a relative VFS path byte slice into canonical `/`-separated form (`normalize_vfs_path`).
+///
+/// Rejects NUL bytes, leading `/` or `\`, Windows drive prefixes (`C:`), and any `..` traversal. Empty or
+/// `.`-only paths normalize to `[]`.
+///
+/// ## Params
+/// - [raw]: Raw VFS path bytes.
+///
+/// ## Returns
+/// Normalized `/`-separated bytes or `#unsafeVfsPath`.
+normalize_vfs_path_bytes(raw: [int]) -> [int] | VfsError {
+  has_nul = loop i {
+    initial .hit = false;
+    while i < raw.len && !hit;
+    if (raw[i] else #outOfBounds -> 0) == 0 {
+      hit' = true;
+    };
+  }.hit;
+  leading_sep = raw.len > 0 && is_sep(raw[0] else #outOfBounds -> 0);
+  if has_nul || leading_sep { #unsafeVfsPath } else {
+    st = loop {
+      initial pos = 0;
+      initial .parts: [[int]] = [];
+      initial .bad = false;
+      while pos < raw.len && !bad;
+      seg_end = loop {
+        initial .j = pos;
+        while j < raw.len && !is_sep(raw[j] else #outOfBounds -> 47);
+        j' = j + 1;
+      }.j;
+      seg = loop k {
+        initial .s: [int] = [];
+        while pos + k < seg_end;
+        s' = s.push(raw[pos + k] else #outOfBounds -> 0);
+      }.s;
+      is_dot = seg.len == 1 && (seg[0] else #outOfBounds -> 0) == 46;
+      is_dotdot = seg.len == 2
+        && (seg[0] else #outOfBounds -> 0) == 46
+        && (seg[1] else #outOfBounds -> 0) == 46;
+      is_drive = parts.len == 0
+        && seg.len >= 2
+        && is_alpha(seg[0] else #outOfBounds -> 0)
+        && (seg[1] else #outOfBounds -> 0) == 58;
+      if is_dotdot || is_drive {
+        bad' = true;
+      } else if seg.len > 0 && !is_dot {
+        parts' = parts.push(seg);
+      };
+      pos' = seg_end + 1;
+    };
+    if st.bad { #unsafeVfsPath } else {
+      loop i {
+        initial .out: [int] = [];
+        while i < st.parts.len;
+        p: [int] = st.parts[i] else #outOfBounds -> [];
+        base = if i > 0 then out.push(47) else out;
+        out' = loop k {
+          initial .acc = base;
+          while k < p.len;
+          acc' = acc.push(p[k] else #outOfBounds -> 0);
+        }.acc;
+      }.out
+    }
+  }
+}
+
+/// Normalizes a non-empty VFS entry path (`normalize_entry_path`).
+///
+/// ## Params
+/// - [raw]: Raw VFS entry path bytes.
+///
+/// ## Returns
+/// Non-empty normalized bytes or `#unsafeVfsPath`.
+normalize_vfs_entry_bytes(raw: [int]) -> [int] | VfsError = match normalize_vfs_path_bytes(raw) {
+  #unsafeVfsPath -> #unsafeVfsPath,
+  #budgetExceeded -> #unsafeVfsPath,
+  #depthExceeded -> #unsafeVfsPath,
+  norm -> if norm.len == 0 then #unsafeVfsPath else norm,
+};
+
+/// Splits a nested VFS path chain (`outer.zip!/inner.tar!/file.txt`) on `"!/"` enforcing [max_depth].
+///
+/// ## Params
+/// - [spec]: Raw VFS chain byte slice.
+/// - [max_depth]: Maximum allowed segment count (`>= 1`).
+///
+/// ## Returns
+/// Non-empty normalized segments or `#unsafeVfsPath` / `#depthExceeded`.
+split_vfs_chain_bytes(spec: [int], max_depth: int) -> [[int]] | VfsError {
+  has_nul = loop i {
+    initial .hit = false;
+    while i < spec.len && !hit;
+    if (spec[i] else #outOfBounds -> 0) == 0 {
+      hit' = true;
+    };
+  }.hit;
+  if spec.len == 0 || has_nul { #unsafeVfsPath } else {
+    st = loop {
+      initial pos = 0;
+      initial .segs: [[int]] = [];
+      initial .bad = false;
+      initial .done = false;
+      while !done && !bad;
+      sep_pos = loop {
+        initial j = pos;
+        initial .found = -1;
+        while j + 1 < spec.len && found < 0;
+        b0 = spec[j] else #outOfBounds -> 0;
+        b1 = spec[j + 1] else #outOfBounds -> 0;
+        if b0 == 33 && b1 == 47 {
+          found' = j;
+        };
+        j' = j + 1;
+      }.found;
+      end_i = if sep_pos >= 0 then sep_pos else spec.len;
+      if end_i == pos {
+        bad' = true;
+      } else {
+        seg = loop k {
+          initial .s: [int] = [];
+          while pos + k < end_i;
+          s' = s.push(spec[pos + k] else #outOfBounds -> 0);
+        }.s;
+        segs' = segs.push(seg);
+        if sep_pos < 0 {
+          done' = true;
+        } else {
+          pos' = sep_pos + 2;
+        };
+      };
+    };
+    if st.bad { #unsafeVfsPath } else if st.segs.len > max_depth { #depthExceeded } else { st.segs }
+  }
+}

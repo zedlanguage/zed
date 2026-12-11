@@ -1,0 +1,239 @@
+//! Mirrors: crates/zed-rt/src/cancel_group/eop_ops.rs
+
+import rt.test_clock.{TestClockError, TestClockRt, test_clock_adjust_ms, test_clock_schedule_after};
+
+/// Outcome of a cancellable virtual or monotonic delay (`eop_ops.rs::DelayOutcome`).
+///
+/// ## Variants
+/// - [#completed]: Delay elapsed cleanly `(elapsed_ms, completed_at_ms)`.
+/// - [#cancelled]: Delay woke due to cancellation `(elapsed_ms)`.
+type DelayOutcome = #completed(int, int) | #cancelled(int);
+
+/// Registered strictly-once `on_interrupt` cleanup hook descriptor (`eop_ops.rs::InterruptState`).
+///
+/// ## Fields
+/// - [id]: Positive monotonic hook ID.
+/// - [tag]: Deterministic user payload tag recorded in fire log when invoked.
+/// - [armed]: `true` while hook is pending (cleared on disarm or fire).
+struct InterruptHookEntry { id: int, tag: int, armed: bool }
+
+/// Structured cooperative cancellation group with per-lane tokens and `on_interrupt` hooks.
+///
+/// ## Fields
+/// - [root_cancelled]: `true` once the enclosing root token has cancelled.
+/// - [lane_cancelled]: Per-lane cancellation flags (`len == lane_count`).
+/// - [winner_lane]: Claimed winning branch index (`-1` if unclaimed).
+/// - [next_hook_id]: Monotonic hook ID counter (`>= 1`).
+/// - [hooks]: Registered `on_interrupt` hooks on the group root.
+/// - [fired_tags]: Deterministic trace of hook tags executed strictly once.
+struct CancelGroup {
+  root_cancelled: bool,
+  lane_cancelled: [bool],
+  winner_lane: int,
+  next_hook_id: int,
+  hooks: [InterruptHookEntry],
+  fired_tags: [int],
+}
+
+/// Branch outcome fed into an N-way structured race (`eop_race.rs::RaceBranchResult`).
+///
+/// ## Variants
+/// - [#ok]: Branch succeeded with `(value, completed_at_ms)`.
+/// - [#err]: Branch failed with error code.
+/// - [#cancelled]: Branch observed cancellation before completing.
+type RaceBranchResult = #ok(int, int) | #err(int) | #cancelled;
+
+/// Final structured outcome of an N-way race (`eop_race.rs::RaceOutcome`).
+///
+/// ## Variants
+/// - [#won]: Winning `(branch_idx, value, completed_at_ms)`.
+/// - [#allFailed]: All branches failed; error codes preserved in ascending index order.
+/// - [#cancelled]: Enclosing group cancelled before winning.
+/// - [#empty]: Race had zero candidate branches (`lane_count == 0`).
+type RaceOutcome = #won(int, int, int) | #allFailed([int]) | #cancelled | #empty;
+
+/// Creates a fresh [CancelGroup] with [lanes] child lanes (`lanes >= 0`).
+///
+/// ## Params
+/// - [lanes]: Number of structured race/task lanes.
+///
+/// ## Returns
+/// Uncancelled [CancelGroup].
+cancel_group_new(lanes: int) -> CancelGroup {
+  n = if lanes > 0 then lanes else 0;
+  flags = loop i {
+    initial .out: [bool] = [];
+    while i < n;
+    out' = out.push(false);
+  }.out;
+  CancelGroup(
+    root_cancelled: false,
+    lane_cancelled: flags,
+    winner_lane: -1,
+    next_hook_id: 1,
+    hooks: [],
+    fired_tags: [],
+  )
+}
+
+/// Fires all currently armed hooks strictly once and clears them (`InterruptState::trigger`).
+///
+/// ## Params
+/// - [g]: Owned [CancelGroup].
+///
+/// ## Returns
+/// Updated [CancelGroup] with `fired_tags` populated and all hooks disarmed.
+local trigger_all_hooks(g: CancelGroup) -> CancelGroup {
+  tags = loop i {
+    initial .out = g.fired_tags;
+    while i < g.hooks.len;
+    hk = g.hooks[i] else #outOfBounds -> InterruptHookEntry(id: 0, tag: 0, armed: false);
+    if hk.armed {
+      out' = out.push(hk.tag);
+    };
+  }.out;
+  g with { hooks = [], fired_tags = tags }
+}
+
+/// Cancels the enclosing [CancelGroup], cascading to all lanes and executing armed hooks strictly once.
+///
+/// ## Params
+/// - [g]: Owned [CancelGroup].
+///
+/// ## Returns
+/// Cancelled [CancelGroup].
+cancel_group_cancel(g: CancelGroup) -> CancelGroup {
+  all_true = loop i {
+    initial .out: [bool] = [];
+    while i < g.lane_cancelled.len;
+    out' = out.push(true);
+  }.out;
+  trigger_all_hooks(g with { root_cancelled = true, lane_cancelled = all_true })
+}
+
+/// Registers a strictly-once `on_interrupt` hook carrying [tag] (`CancelGroup::on_interrupt`).
+///
+/// If [g] is already cancelled, the hook executes immediately once and returns hook ID `0`.
+///
+/// ## Params
+/// - [g]: Owned [CancelGroup].
+/// - [tag]: Payload tag recorded when the cleanup hook fires.
+///
+/// ## Returns
+/// Pair `(updated_group, hook_id)`.
+cancel_group_on_interrupt(g: CancelGroup, tag: int) -> (CancelGroup, int) = if g.root_cancelled {
+  (g with { fired_tags = g.fired_tags.push(tag) }, 0)
+} else {
+  id = g.next_hook_id;
+  hk = InterruptHookEntry(id:, tag:, armed: true);
+  (g with { next_hook_id = id + 1, hooks = g.hooks.push(hk) }, id)
+};
+
+/// Disarms hook [hook_id] before cancellation occurs (`InterruptRegistration::disarm`).
+///
+/// ## Params
+/// - [g]: Owned [CancelGroup].
+/// - [hook_id]: Hook ID returned by [cancel_group_on_interrupt].
+///
+/// ## Returns
+/// Pair `(updated_group, disarmed_now)`.
+cancel_group_disarm_hook(g: CancelGroup, hook_id: int) -> (CancelGroup, bool) = if g.root_cancelled
+  || hook_id <= 0 { (g, false) } else {
+  st = loop i {
+    initial .out: [InterruptHookEntry] = [];
+    initial .found = false;
+    while i < g.hooks.len;
+    hk = g.hooks[i] else #outOfBounds -> InterruptHookEntry(id: 0, tag: 0, armed: false);
+    if hk.id == hook_id && hk.armed {
+      found' = true;
+    } else {
+      out' = out.push(hk);
+    };
+  };
+  (g with { hooks = st.out }, st.found)
+};
+
+/// Claims [winner_idx] as the winning lane and cancels all losing lanes (`CancelGroup::claim_winner`).
+///
+/// ## Params
+/// - [g]: Owned [CancelGroup].
+/// - [winner_idx]: 0-based winning branch index.
+///
+/// ## Returns
+/// Pair `(updated_group, claimed)`.
+cancel_group_claim_winner(g: CancelGroup, winner_idx: int) -> (CancelGroup, bool) = if g.winner_lane >= 0
+  || winner_idx < 0
+  || winner_idx >= g.lane_cancelled.len { (g, false) } else {
+  next_lanes = loop i {
+    initial .out: [bool] = [];
+    while i < g.lane_cancelled.len;
+    out' = out.push(i != winner_idx);
+  }.out;
+  (g with { winner_lane = winner_idx, lane_cancelled = next_lanes }, true)
+};
+
+/// Executes a deterministic virtual delay on [clk] checked against [g] (`eop_ops.rs::delay_virtual`).
+///
+/// ## Params
+/// - [g]: Active [CancelGroup].
+/// - [clk]: Owned [TestClockRt].
+/// - [duration_ms]: Virtual delay duration in milliseconds.
+///
+/// ## Returns
+/// Pair `(updated_clock, DelayOutcome)` or [TestClockError].
+cancel_group_delay_virtual(g: CancelGroup, clk: TestClockRt, duration_ms: int) -> (TestClockRt, DelayOutcome)
+  | TestClockError = if g.root_cancelled { (clk, #cancelled(0)) } else {
+  dur = if duration_ms > 0 then duration_ms else 0;
+  (c1, _tid) = test_clock_schedule_after(clk, dur, false);
+  (c2, _fired) = test_clock_adjust_ms(c1, dur);
+  (c2, #completed(dur, c2.now_ms))
+};
+
+/// Executes a deterministic N-way structured virtual race with lowest `(completed_at_ms, branch)`
+/// tie-breaking and losing-lane cancellation (`eop_race.rs::race_virtual`).
+///
+/// ## Params
+/// - [g]: Owned [CancelGroup].
+/// - [clk]: Owned [TestClockRt].
+/// - [results]: Per-branch [RaceBranchResult] outcomes in lane order `0..<lanes`.
+///
+/// ## Returns
+/// Triple `(updated_group, updated_clock, RaceOutcome)`.
+cancel_group_race_virtual(g: CancelGroup, clk: TestClockRt, results: [RaceBranchResult]) -> (
+  CancelGroup,
+  TestClockRt,
+  RaceOutcome,
+) {
+  n = g.lane_cancelled.len;
+  if n == 0 { (g, clk, #empty) } else if g.root_cancelled { (g, clk, #cancelled) } else {
+    st = loop i {
+      initial .has_best = false;
+      initial .best_ms = 0;
+      initial .best_idx = 0;
+      initial .best_val = 0;
+      initial .errs: [int] = [];
+      while i < n;
+      r = results[i] else #outOfBounds -> #cancelled;
+      (hb1, bm1, bi1, bv1, er1) = match r {
+        #ok(v, ms) -> if !has_best || ms < best_ms || ms == best_ms && i < best_idx {
+          (true, ms, i, v, errs)
+        } else { (has_best, best_ms, best_idx, best_val, errs) },
+        #err(e) -> (has_best, best_ms, best_idx, best_val, errs.push(e)),
+        #cancelled -> (has_best, best_ms, best_idx, best_val, errs),
+      };
+      has_best' = hb1;
+      best_ms' = bm1;
+      best_idx' = bi1;
+      best_val' = bv1;
+      errs' = er1;
+    };
+    if st.has_best {
+      (g1, _claimed) = cancel_group_claim_winner(g, st.best_idx);
+      c1 = if st.best_ms > clk.now_ms {
+        (c_adv, _fs) = test_clock_adjust_ms(clk, st.best_ms - clk.now_ms);
+        c_adv
+      } else { clk };
+      (g1, c1, #won(st.best_idx, st.best_val, st.best_ms))
+    } else if st.errs.len > 0 { (g, clk, #allFailed(st.errs)) } else { (g, clk, #cancelled) }
+  }
+}

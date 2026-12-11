@@ -66,6 +66,217 @@ parse_feature_mask_str(raw: Utf8String) -> int | #none {
   }
 }
 
+/// Target-independent ISA capability bitmasks (`crates/zed-rt/src/cpu_features.rs::cpu_feat`).
+///
+/// ## Fields
+/// - [sse2]: x86-64 baseline SSE2 (`1 << 0`).
+/// - [sse41]: x86-64 SSE4.1 (`1 << 1`).
+/// - [sse42]: x86-64 SSE4.2 (`1 << 2`).
+/// - [popcnt]: x86-64 hardware `popcnt` (`1 << 3`).
+/// - [lzcnt]: x86-64 hardware `lzcnt` (`1 << 4`).
+/// - [bmi1]: x86-64 BMI1 (`1 << 5`).
+/// - [bmi2]: x86-64 BMI2 (`1 << 6`).
+/// - [avx]: x86-64 AVX (`1 << 7`).
+/// - [avx2]: x86-64 AVX2 (`1 << 8`).
+/// - [fma]: x86-64 FMA3 (`1 << 9`).
+/// - [avx512f]: x86-64 AVX-512 Foundation (`1 << 10`).
+/// - [aes]: x86-64 AES-NI (`1 << 11`).
+/// - [sha]: x86-64 SHA extensions (`1 << 12`).
+/// - [pclmulqdq]: x86-64 carry-less multiply (`1 << 13`).
+/// - [neon]: ARM / AArch64 NEON (`1 << 14`).
+/// - [arm_crc32]: ARMv8 CRC32 (`1 << 15`).
+/// - [arm_aes]: ARMv8 AES (`1 << 16`).
+/// - [arm_sha2]: ARMv8 SHA2 (`1 << 17`).
+/// - [arm_pmull]: ARMv8 PMULL (`1 << 18`).
+/// - [arm_dotprod]: ARMv8.2 DOTPROD (`1 << 19`).
+/// - [wasm_simd128]: WebAssembly SIMD128 (`1 << 20`).
+/// - [rv_fpu]: RISC-V F/D FPU (`1 << 21`).
+/// - [rv_zbb]: RISC-V `Zbb` (`1 << 22`).
+/// - [rv_zkt]: RISC-V `Zkt` (`1 << 23`).
+/// - [dit_doit]: Active hardware DIT/DOIT/`Zkt` (`1 << 24`).
+/// - [ssse3]: x86-64 SSSE3 (`1 << 25`).
+/// - [avx512bw]: x86-64 AVX-512 BW (`1 << 26`).
+/// - [avx512cd]: x86-64 AVX-512 CD (`1 << 27`).
+/// - [avx512dq]: x86-64 AVX-512 DQ (`1 << 28`).
+/// - [avx512vl]: x86-64 AVX-512 VL (`1 << 29`).
+/// - [avx512vbmi]: x86-64 AVX-512 VBMI (`1 << 30`).
+/// - [avx512vbmi2]: x86-64 AVX-512 VBMI2 (`1 << 31`).
+/// - [avx512bitalg]: x86-64 AVX-512 BITALG (`1 << 32`).
+/// - [avx512vpopcntdq]: x86-64 AVX-512 VPOPCNTDQ (`1 << 33`).
+/// - [avx512vnni]: x86-64 AVX-512 VNNI (`1 << 34`).
+/// - [avx512ifma]: x86-64 AVX-512 IFMA (`1 << 35`).
+/// - [gfni]: x86-64 GFNI (`1 << 36`).
+/// - [vaes]: x86-64 VAES (`1 << 37`).
+/// - [vpclmulqdq]: x86-64 VPCLMULQDQ (`1 << 38`).
+/// - [arm_sve2]: ARMv9 SVE2 (`1 << 39`).
+struct CpuFeatBits {
+  sse2: int,
+  sse41: int,
+  sse42: int,
+  popcnt: int,
+  lzcnt: int,
+  bmi1: int,
+  bmi2: int,
+  avx: int,
+  avx2: int,
+  fma: int,
+  avx512f: int,
+  aes: int,
+  sha: int,
+  pclmulqdq: int,
+  neon: int,
+  arm_crc32: int,
+  arm_aes: int,
+  arm_sha2: int,
+  arm_pmull: int,
+  arm_dotprod: int,
+  wasm_simd128: int,
+  rv_fpu: int,
+  rv_zbb: int,
+  rv_zkt: int,
+  dit_doit: int,
+  ssse3: int,
+  avx512bw: int,
+  avx512cd: int,
+  avx512dq: int,
+  avx512vl: int,
+  avx512vbmi: int,
+  avx512vbmi2: int,
+  avx512bitalg: int,
+  avx512vpopcntdq: int,
+  avx512vnni: int,
+  avx512ifma: int,
+  gfni: int,
+  vaes: int,
+  vpclmulqdq: int,
+  arm_sve2: int,
+}
+
+/// Composite ISA tier masks (`crates/zed-rt/src/cpu_features.rs::cpu_feat`).
+///
+/// ## Fields
+/// - [x86_v2_plus]: x86-64-v2+ (`SSE2..SSE4.2 + POPCNT + PCLMULQDQ + AES`).
+/// - [x86_v3]: x86-64-v3.
+/// - [x86_v3_plus]: x86-64-v3+ (`v3 + SSSE3 + PCLMULQDQ + AES`, without `SHA`).
+/// - [x86_v4]: x86-64-v4 (`v3 + AVX512F + AES + PCLMULQDQ`, `SHA` decoupled).
+/// - [x86_v4_plus]: x86-64-v4+ (Ice Lake / Zen 4 / Zen 5, `SHA` decoupled).
+/// - [x86_crypto]: x86-64 crypto tier (`v3 + AES + SHA + PCLMULQDQ`).
+/// - [aarch64_crypto]: AArch64 crypto tier.
+/// - [aarch64_sve2]: AArch64 SVE2 tier (`AARCH64_CRYPTO | ARM_SVE2`).
+struct CpuTierMasks {
+  x86_v2_plus: int,
+  x86_v3: int,
+  x86_v3_plus: int,
+  x86_v4: int,
+  x86_v4_plus: int,
+  x86_crypto: int,
+  aarch64_crypto: int,
+  aarch64_sve2: int,
+}
+
+/// Returns all 40 single-bit ISA capability constants (`0..=39`).
+///
+/// ## Returns
+/// Populated [CpuFeatBits] matching `crates/zed-rt/src/cpu_features.rs::cpu_feat`.
+cpu_feat_bits() -> CpuFeatBits = CpuFeatBits(
+  sse2: shl(1, 0),
+  sse41: shl(1, 1),
+  sse42: shl(1, 2),
+  popcnt: shl(1, 3),
+  lzcnt: shl(1, 4),
+  bmi1: shl(1, 5),
+  bmi2: shl(1, 6),
+  avx: shl(1, 7),
+  avx2: shl(1, 8),
+  fma: shl(1, 9),
+  avx512f: shl(1, 10),
+  aes: shl(1, 11),
+  sha: shl(1, 12),
+  pclmulqdq: shl(1, 13),
+  neon: shl(1, 14),
+  arm_crc32: shl(1, 15),
+  arm_aes: shl(1, 16),
+  arm_sha2: shl(1, 17),
+  arm_pmull: shl(1, 18),
+  arm_dotprod: shl(1, 19),
+  wasm_simd128: shl(1, 20),
+  rv_fpu: shl(1, 21),
+  rv_zbb: shl(1, 22),
+  rv_zkt: shl(1, 23),
+  dit_doit: shl(1, 24),
+  ssse3: shl(1, 25),
+  avx512bw: shl(1, 26),
+  avx512cd: shl(1, 27),
+  avx512dq: shl(1, 28),
+  avx512vl: shl(1, 29),
+  avx512vbmi: shl(1, 30),
+  avx512vbmi2: shl(1, 31),
+  avx512bitalg: shl(1, 32),
+  avx512vpopcntdq: shl(1, 33),
+  avx512vnni: shl(1, 34),
+  avx512ifma: shl(1, 35),
+  gfni: shl(1, 36),
+  vaes: shl(1, 37),
+  vpclmulqdq: shl(1, 38),
+  arm_sve2: shl(1, 39),
+);
+
+/// Combines a list of feature bitmasks via bitwise OR (`O(n)`).
+///
+/// ## Params
+/// - [bits]: Feature bits to combine.
+///
+/// ## Returns
+/// Bitwise OR of all entries in [bits].
+local or_bits(bits: [int]) -> int = loop i {
+  initial .acc = 0;
+  while i < bits.len;
+  acc' = bitOr(acc, bits[i] else #outOfBounds -> 0);
+}.acc;
+
+/// Returns all composite ISA tier masks (`X86_V2_PLUS`..`AARCH64_SVE2`, `X86_V4` SHA-decoupled).
+///
+/// ## Returns
+/// Populated [CpuTierMasks] matching `crates/zed-rt/src/cpu_features.rs::cpu_feat`.
+cpu_tier_masks() -> CpuTierMasks {
+  b = cpu_feat_bits();
+  v2p = or_bits([b.sse2, b.ssse3, b.sse41, b.sse42, b.popcnt, b.pclmulqdq, b.aes]);
+  v3 = or_bits([b.sse2, b.sse41, b.sse42, b.popcnt, b.lzcnt, b.bmi1, b.bmi2, b.avx, b.avx2, b.fma]);
+  v3p = or_bits([v3, b.ssse3, b.pclmulqdq, b.aes]);
+  v4 = or_bits([v3, b.avx512f, b.aes, b.pclmulqdq]);
+  v4p = or_bits(
+    [
+      v3p,
+      b.avx512f,
+      b.avx512bw,
+      b.avx512cd,
+      b.avx512dq,
+      b.avx512vl,
+      b.avx512vbmi,
+      b.avx512vbmi2,
+      b.avx512bitalg,
+      b.avx512vpopcntdq,
+      b.avx512vnni,
+      b.avx512ifma,
+      b.gfni,
+      b.vaes,
+      b.vpclmulqdq,
+    ],
+  );
+  x86c = or_bits([v3, b.aes, b.sha, b.pclmulqdq]);
+  ac = or_bits([b.neon, b.arm_crc32, b.arm_aes, b.arm_sha2, b.arm_pmull, b.arm_dotprod]);
+  CpuTierMasks(
+    x86_v2_plus: v2p,
+    x86_v3: v3,
+    x86_v3_plus: v3p,
+    x86_v4: v4,
+    x86_v4_plus: v4p,
+    x86_crypto: x86c,
+    aarch64_crypto: ac,
+    aarch64_sve2: bitOr(ac, b.arm_sve2),
+  )
+}
+
 /// Selects the highest-priority tier index in [tier_req_masks] satisfied by [host_mask].
 ///
 /// Scans from highest index down to `0`, always falling back to baseline tier `0`.

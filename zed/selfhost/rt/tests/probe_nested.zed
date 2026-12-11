@@ -1,6 +1,6 @@
 //! Differential probe support for the Rust runtime oracle. This module has no production counterpart.
 
-import rt.heap.{heap_fresh, heap_live_objects, heap_release_live};
+import rt.heap.{heap_fresh, heap_release_live, rt_heap_live_objects};
 
 import rt.heap_pam_seq.{heap_alloc_pam_seq};
 
@@ -33,8 +33,8 @@ probe_nested(xs: [int], pam: bool, foreign: bool) -> [int] {
           match heap_interval_set_from_words_owned(target, [heap_wrap_allocated(h1, collection)]) {
             #rtErr(e) -> [-1]
               .concat(utf8_bytes(e.msg))
-              .push(heap_live_objects(heap_release_live(h1, collection)))
-              .push(heap_live_objects(heap_release_live(other_live, marker))),
+              .push(rt_heap_live_objects(heap_release_live(h1, collection)))
+              .push(rt_heap_live_objects(heap_release_live(other_live, marker))),
             (next, result) -> match heap_interval_set_slice(next, result.word) {
               #rtErr(e) -> [-3, e.kind],
               ivs -> {
@@ -51,7 +51,7 @@ probe_nested(xs: [int], pam: bool, foreign: bool) -> [int] {
                   };
                 }.out;
                 flat.push(
-                  heap_live_objects(heap_release_live(heap_release_live(next, result.word), collection)),
+                  rt_heap_live_objects(heap_release_live(heap_release_live(next, result.word), collection)),
                 )
               },
             },

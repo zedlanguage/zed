@@ -1,0 +1,69 @@
+//! Differential probe support for the Rust runtime oracle. This module has no production counterpart.
+
+import rt.port_cap.{ClockReading};
+
+import rt.replay_merkle.{
+  ReplayLog,
+  ReplayMerkleChain,
+  bytes_eq,
+  compute_replay_genesis,
+  compute_replay_merkle_root,
+  replay_merkle_build,
+  replay_merkle_decode,
+  replay_merkle_encode,
+  replay_merkle_magic_v3,
+  replay_merkle_verify,
+};
+
+/// Exercises `ZEDRLOG3` unkeyed/keyed BLAKE3 Merkle build, encode, decode, verify, and tamper check.
+///
+/// ## Returns
+/// Deterministic `[int]` vector including prefix root bytes and tamper rejection code.
+probe_replay_merkle() -> [int] {
+  ev0 = #fileWrite("/tmp/a.bin", [1, 2, 3]);
+  ev1 = #fileRead("/tmp/a.bin", true, [1, 2, 3]);
+  ev2 = #clockNow(ClockReading(wall_ns: 1000, monotonic_ns: 42));
+  log = ReplayLog(has_initial_mono: true, initial_monotonic_ns: 77, events: [ev0, ev1, ev2]);
+  unkeyed = replay_merkle_build(log, []);
+  enc = replay_merkle_encode(unkeyed);
+  dec_ok = match replay_merkle_decode(enc) {
+    ReplayMerkleChain(
+      magic: _,
+      event_count: _,
+      genesis_hash: _,
+      chain_tip: _,
+      merkle_root: mr,
+      entries: _,
+    ) -> if bytes_eq(mr, unkeyed.merkle_root) then 1 else 0,
+    _ -> 0,
+  };
+  ver_ok = match replay_merkle_verify(log, unkeyed, []) { true -> 1, _ -> 0 };
+  tampered = ReplayLog(
+    has_initial_mono: true,
+    initial_monotonic_ns: 77,
+    events: [ev0, #fileRead("/tmp/a.bin", true, [1, 2, 4]), ev2],
+  );
+  tamper_rej = match replay_merkle_verify(tampered, unkeyed, []) { #stepHashMismatch(_) -> 1, _ -> 0 };
+  key32 = loop i {
+    initial .k: [int] = [];
+    while i < 32;
+    k' = k.push(i + 1);
+  }.k;
+  keyed = replay_merkle_build(log, key32);
+  key_ver = match replay_merkle_verify(log, keyed, key32) { true -> 1, _ -> 0 };
+  wrong_key_rej = match replay_merkle_verify(log, keyed, []) { #genesisMismatch -> 1, _ -> 0 };
+  _g = compute_replay_genesis(false, 0, []);
+  _r0 = compute_replay_merkle_root([], []);
+  [
+    replay_merkle_magic_v3().len,
+    enc.len,
+    dec_ok,
+    ver_ok,
+    tamper_rej,
+    key_ver,
+    wrong_key_rej,
+    unkeyed.merkle_root[0] else #outOfBounds -> -1,
+    unkeyed.merkle_root[1] else #outOfBounds -> -1,
+    keyed.merkle_root[0] else #outOfBounds -> -1,
+  ]
+}

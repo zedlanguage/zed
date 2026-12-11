@@ -890,8 +890,13 @@ main() -> int {
         "int:111",
     )?;
 
+    let (op_rb, op_wb) = (
+        zed_zir::port_ops::OP_FS_READ_BYTES,
+        zed_zir::port_ops::OP_FS_WRITE_BYTES,
+    );
+    assert_eq!((op_rb, op_wb), (5, 6));
     let entry_eval = format!(
-        r#"//! Full kernel delta-sync parity probe (`PortOp::Sync` hash/eval, `prim_cast`, `ZEDTY` `type_test`, `Keypath*`, `eval_memo`, `RtCompile`, `DbspApply`).
+        r#"//! Full kernel delta-sync parity probe (`PortOp::Sync` hash/eval incl. `OP_FS_READ_BYTES`/`OP_FS_WRITE_BYTES`, `prim_cast`, `ZEDTY` `type_test`, `Keypath*`, `eval_memo`, `RtCompile`, `DbspApply`).
 import hash.digest.{{digest_zero}};
 import intern.interner.{{interner_intern, interner_new}};
 import kernel.analysis_ports.{{has_eager_port_push}};
@@ -918,11 +923,34 @@ local check_eval_deltas() -> int {{
   (it1, port_fs) = interner_intern(it0, "fs"); (it2, sym_x) = interner_intern(it1, "x");
   (it3, sym_a) = interner_intern(it2, "a"); (it4, sym_b) = interner_intern(it3, "b"); (it5, sym_f) = interner_intern(it4, "f");
   (ta1, vx) = term_alloc(term_arena_new(), #var(sym_x)); (ta2, psync) = term_alloc(ta1, #port(#sync(port_fs, 7, vx)));
+  (ta3, p_wb) = term_alloc(ta2, #port(#sync(port_fs, {op_wb}, vx)));
+  (ta4, p_rb) = term_alloc(ta3, #port(#sync(port_fs, {op_rb}, vx)));
   d = term_node_digest_with_interner(val_arena_new(), ta2, psync, digest_zero(), opt_interner_some(it2)).as_bytes;
   (va1, v9) = val_i64(val_arena_new(), 9);
-  s0 = eval_session_with_interner(eval_session_new(ta2, va1, Map().set(sym_x.raw, v9), memory_ports_new(), atoms, eval_config_default()), it5);
+  (va_b1, vp_bin) = val_str(va1, "bin.dat");
+  (va_b2, v_raw) = val_bytes(va_b1, [0, 255, 13, 10, 127]);
+  (va_b3, v_wb_args) = val_tuple(va_b2, [vp_bin, v_raw]);
+  s0 = eval_session_with_interner(eval_session_new(ta4, va_b3, Map().set(sym_x.raw, v9), memory_ports_new(), atoms, eval_config_default()), it5);
+  s_bin = eval_session_with_port_sync(
+    eval_session_with_interner(eval_session_new(ta4, va_b3, Map().set(sym_x.raw, v_wb_args), memory_ports_new(), atoms, eval_config_default()), it5),
+    (va, ps, _p, op, args, _kp, _a) -> if op == {op_wb} && args.len == 2 {{
+      match val_get(va, args[1] else #outOfBounds -> ValId(raw: 0)) {{
+        #bytes(bs) -> {{ (va2, rv) = val_i64(va, bs.len); #ok(va2, ps, rv) }},
+        _ -> {{ (va2, rv) = val_i64(va, -1); #ok(va2, ps, rv) }},
+      }}
+    }} else if op == {op_rb} {{
+      (va2, bv) = val_bytes(va, [0, 255, 13, 10, 127]);
+      #ok(va2, ps, bv)
+    }} else {{ (va2, rv) = val_i64(va, -2); #ok(va2, ps, rv) }},
+  );
   (vc1, s_neg) = val_str(val_arena_new(), "-42"); (vc2, s_bad) = val_str(vc1, "0x1F"); (vc3, s_flt) = val_str(vc2, "3.5");
-  sync_ok = (d[0] else #outOfBounds -> -1) == {r_sync_b0} && (d[31] else #outOfBounds -> -1) == {r_sync_b31}
+  bin_ok = match eval_session_eval(s_bin, p_wb) {{
+      #ok(s1, v) -> match val_get(s1.store.vals, v) {{ #int(n) -> (int_to_i64(n) else #none -> 0) == 5, _ -> false }}, _ -> false,
+    }}
+    && match eval_session_eval(s_bin, p_rb) {{
+      #ok(s1, v) -> match val_get(s1.store.vals, v) {{ #bytes(bs) -> bs.len == 5 && (bs[1] else #outOfBounds -> 0) == 255, _ -> false }}, _ -> false,
+    }};
+  sync_ok = bin_ok && (d[0] else #outOfBounds -> -1) == {r_sync_b0} && (d[31] else #outOfBounds -> -1) == {r_sync_b31}
     && has_eager_port_push(val_arena_new(), ta2, psync, memory_ports_new())
     && match eval_session_eval(s0, psync) {{ #ok(s1, v) -> match val_get(s1.store.vals, v) {{ #atom(nm, _) -> nm.raw == atoms.io_error.raw, _ -> false }}, _ -> false }}
     && match eval_session_eval(eval_session_with_port_sync(s0, (va, ps, _p, op, args, _kp, _a) -> {{ (va2, rv) = val_i64(va, op * 10 + args.len); #ok(va2, ps, rv) }}), psync) {{

@@ -1,6 +1,6 @@
 //! Mirrors: crates/zed-rt/src/owned.rs
 
-import rt.bytes.{heap_alloc_bytes};
+import rt.bytes.{rt_heap_alloc_bytes};
 
 import rt.heap_raw.{RtHeap};
 
@@ -20,10 +20,8 @@ import rt.range.{heap_alloc_range};
 ///
 /// ## Returns
 /// Pair `(updated_heap, OwnedWord)`, or [#rtErr].
-heap_alloc_bytes_owned(heap: RtHeap, data: [int]) -> (RtHeap, OwnedWord) | RtError = match heap_alloc_bytes(
-  heap,
-  data,
-) {
+heap_alloc_bytes_owned(heap: RtHeap, data: [int]) -> (RtHeap, OwnedWord)
+  | RtError = match rt_heap_alloc_bytes(heap, data) {
   #rtErr(e) -> #rtErr(e),
   (h1, w) -> (h1, heap_wrap_allocated(h1, w)),
 };

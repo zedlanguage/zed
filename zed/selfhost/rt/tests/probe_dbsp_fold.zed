@@ -1,0 +1,118 @@
+//! Differential probe support for the Rust runtime oracle. This module has no production counterpart.
+
+import rt.dbsp_wave.{
+  FrontierAntichain,
+  PathSummary,
+  WaveStamp,
+  frontier_add_inflight,
+  frontier_complete_inflight,
+  frontier_is_complete_lex,
+  frontier_is_complete_product,
+  frontier_new,
+  path_summary_apply,
+  path_summary_compose,
+  path_summary_zero,
+  wave_stamp_advance_inner,
+  wave_stamp_cmp_lex,
+  wave_stamp_enter_scope,
+  wave_stamp_le_product,
+  wave_stamp_leave_scope,
+  wave_stamp_partial_cmp_product,
+  wave_stamp_root,
+};
+
+import rt.dbsp_window.{
+  TumblingWindow,
+  tumbling_window_active_count,
+  tumbling_window_advance_watermark,
+  tumbling_window_finish,
+  tumbling_window_new,
+  tumbling_window_push,
+};
+
+import rt.par_fold.{
+  f64_canon,
+  f64_is_finite,
+  f64_is_sign_neg,
+  f64_max_ieee,
+  f64_min_ieee,
+  f64_neg_zero,
+  f64_reduce_apply,
+  f64_reduce_empty_identity,
+  neumaier_combine,
+  neumaier_finish,
+  neumaier_from_f64,
+  par_fold_f64_bits,
+  par_fold_f64_canonical,
+  par_fold_f64_canonical_with_init,
+  par_fold_f64_compensated,
+  par_fold_f64_compensated_with_init,
+};
+
+/// Exercises `WaveStamp`, `PathSummary`, `FrontierAntichain`, `TumblingWindow`, and `par_fold_f64`.
+///
+/// ## Returns
+/// Deterministic `[int]` vector including exact IEEE-754 `f64` reduction bit patterns.
+probe_dbsp_fold() -> [int] {
+  s1 = wave_stamp_enter_scope(wave_stamp_root(1), 2);
+  s2 = wave_stamp_enter_scope(wave_stamp_root(2), 1);
+  _lv = wave_stamp_leave_scope(s1);
+  _adv = wave_stamp_advance_inner(s1, 3);
+  incomp = match wave_stamp_partial_cmp_product(s1, s2) { #none -> 1, _ -> 0 };
+  lex_lt = if wave_stamp_cmp_lex(s1, s2) == #lt then 1 else 0;
+  le_p = if wave_stamp_le_product(s1, wave_stamp_enter_scope(wave_stamp_root(2), 3)) then 1 else 0;
+  ps0 = path_summary_zero(1);
+  ps1 = PathSummary(epoch_delta: 1, coord_deltas: [2]);
+  _pc = path_summary_compose(ps0, ps1);
+  _pa = path_summary_apply(ps1, s1);
+  fa1 = frontier_add_inflight(frontier_add_inflight(frontier_new(), s1), s2);
+  fa2 = match frontier_complete_inflight(fa1, s1) { #invalidWaveOrder -> fa1, f -> f };
+  comp_p = if frontier_is_complete_product(fa2, s1) then 1 else 0;
+  comp_lex = if frontier_is_complete_lex(fa2, s1) then 1 else 0;
+  (win_closed, late_drop, eof_closed) = match tumbling_window_new(10, 5, #lateDrop) {
+    #invalidWindowConfig -> (-1, -1, -1),
+    #lateRejected -> (-1, -1, -1),
+    #weightOverflow -> (-1, -1, -1),
+    w0 -> match tumbling_window_push(w0, 2, 1, 10, 1) {
+      (w1, _) -> match tumbling_window_push(w1, 15, 1, 20, 1) {
+        (w2, out2) -> match tumbling_window_push(w2, 3, 1, 99, 1) {
+          (w3, out3) -> {
+            (w4, _) = tumbling_window_advance_watermark(w3, 12);
+            _act = tumbling_window_active_count(w4);
+            (_, fin_c) = tumbling_window_finish(w4);
+            (out2.closed.len, out3.dropped_late, fin_c.len)
+          },
+          _ -> (-1, -1, -1),
+        },
+        _ -> (-1, -1, -1),
+      },
+      _ -> (-1, -1, -1),
+    },
+  };
+  vals = [10000000000000000.0, 1.0, -10000000000000000.0, 2.0, 0.5];
+  canon_sum = match par_fold_f64_canonical(vals, #add) { #none -> 0.0, v -> v };
+  comp_sum = par_fold_f64_compensated(vals);
+  _init_sum = par_fold_f64_canonical_with_init([], #add, #none);
+  _init_comp = par_fold_f64_compensated_with_init([], #none);
+  min_z = f64_min_ieee(f64_neg_zero(), 0.0);
+  max_z = f64_max_ieee(f64_neg_zero(), 0.0);
+  _id_m = f64_reduce_empty_identity(#mul);
+  _ap = f64_reduce_apply(#mul, f64_canon(2.0), 3.0);
+  _nm = neumaier_finish(neumaier_combine(neumaier_from_f64(1.0), neumaier_from_f64(2.0)));
+  _fin_f = f64_is_finite(1.0);
+  [
+    incomp,
+    lex_lt,
+    le_p,
+    fa2.frontier.len,
+    comp_p,
+    comp_lex,
+    win_closed,
+    late_drop,
+    eof_closed,
+    par_fold_f64_bits(canon_sum),
+    par_fold_f64_bits(comp_sum),
+    if f64_is_sign_neg(min_z) then 1 else 0,
+    if !f64_is_sign_neg(max_z) then 1 else 0,
+  ]
+}

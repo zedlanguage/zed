@@ -1,0 +1,348 @@
+//! Mirrors: crates/zed-rt/src/cancel_group/test_clock_rt.rs
+
+/// Default maximum consecutive no-progress polls before firing `#clockHang` (`1000`).
+///
+/// ## Returns
+/// Constant `1000`.
+default_hang_poll_threshold() -> int = 1000;
+
+/// Record of one timer fired by [test_clock_adjust_ms] or [test_clock_adjust_to_next].
+///
+/// ## Fields
+/// - [id]: Positive monotonic timer ID (`>= 1`).
+/// - [fire_at_ms]: Exact virtual timestamp in milliseconds when the timer fired.
+struct FiredTimer { id: int, fire_at_ms: int }
+
+/// Immediate observation returned by [test_clock_poll_timer].
+///
+/// ## Variants
+/// - [#pending]: Remaining virtual milliseconds until firing.
+/// - [#fired]: Exact virtual firing timestamp in milliseconds.
+/// - [#cancelled]: Timer was cancelled directly or via its cancellation flag.
+type TimerPoll = #pending(int) | #fired(int) | #cancelled;
+
+/// Typed failure emitted by [TestClockRt] (`test_clock_rt.rs::TestClockError`).
+///
+/// ## Variants
+/// - [#clockHang]: Stalled without virtual time progress `(now_ms, next_fire_at_ms, polls)`.
+/// - [#unknownTimer]: Requested timer ID does not belong to this clock.
+type TestClockError = #clockHang(int, int, int) | #unknownTimer(int);
+
+/// Internal timer slot status (`0` = pending, `1` = fired, `2` = cancelled).
+///
+/// ## Fields
+/// - [state]: Status code (`0`, `1`, or `2`).
+/// - [fire_at_ms]: Scheduled or fired timestamp in milliseconds.
+/// - [cancel_lane]: Optional cancellation lane index (`-1` if unlinked).
+struct TimerSlot { state: int, fire_at_ms: int, cancel_lane: int }
+
+/// Min-heap entry ordered lexicographically by `(fire_at_ms, id)`.
+///
+/// ## Fields
+/// - [fire_at_ms]: Scheduled deadline in milliseconds.
+/// - [id]: Positive timer ID.
+struct HeapEntry { fire_at_ms: int, id: int }
+
+/// Deterministic virtual test clock with `O(log T)` min-heap ordering and `#clockHang` detection.
+///
+/// ## Fields
+/// - [now_ms]: Current virtual timestamp in milliseconds.
+/// - [heap]: Binary min-heap ordered by `(fire_at_ms, id)`.
+/// - [slots]: 1-based timer status slots (`id - 1`).
+/// - [active_pending]: Count of live pending timers.
+/// - [hang_poll_threshold]: Consecutive no-progress poll threshold (`>= 1`).
+/// - [idle_polls]: Current consecutive no-progress poll count.
+struct TestClockRt {
+  now_ms: int,
+  heap: [HeapEntry],
+  slots: [TimerSlot],
+  active_pending: int,
+  hang_poll_threshold: int,
+  idle_polls: int,
+}
+
+/// Creates a fresh [TestClockRt] starting at [start_ms].
+///
+/// ## Params
+/// - [start_ms]: Initial virtual clock timestamp in milliseconds.
+///
+/// ## Returns
+/// Fresh [TestClockRt].
+test_clock_with_start_ms(start_ms: int) -> TestClockRt = TestClockRt(
+  now_ms: start_ms,
+  heap: [],
+  slots: [],
+  active_pending: 0,
+  hang_poll_threshold: default_hang_poll_threshold(),
+  idle_polls: 0,
+);
+
+/// Creates a fresh [TestClockRt] starting at `0ms`.
+///
+/// ## Returns
+/// Fresh [TestClockRt].
+test_clock_new() -> TestClockRt = test_clock_with_start_ms(0);
+
+/// Configures the `#clockHang` poll threshold (clamping `<= 0` to `1` fail-closed).
+///
+/// ## Params
+/// - [clk]: Owned [TestClockRt].
+/// - [threshold]: Max idle polls before `#clockHang`.
+///
+/// ## Returns
+/// Updated [TestClockRt].
+test_clock_with_hang_threshold(clk: TestClockRt, threshold: int) -> TestClockRt = clk with {
+  hang_poll_threshold = if threshold <= 0 then 1 else threshold,
+};
+
+/// Returns `true` iff min-heap entry [a] sorts strictly before [b].
+///
+/// ## Params
+/// - [a]: Left [HeapEntry].
+/// - [b]: Right [HeapEntry].
+///
+/// ## Returns
+/// `true` iff `(a.fire_at_ms, a.id) < (b.fire_at_ms, b.id)`.
+local heap_lt(a: HeapEntry, b: HeapEntry) -> bool = a.fire_at_ms < b.fire_at_ms
+  || a.fire_at_ms == b.fire_at_ms && a.id < b.id;
+
+/// Safely updates element [idx] of a [HeapEntry] array without `RC=2` aliasing.
+///
+/// ## Params
+/// - [h]: Heap array.
+/// - [idx]: 0-based index.
+/// - [v]: Replacement [HeapEntry].
+///
+/// ## Returns
+/// Updated heap array.
+local set_heap(h: [HeapEntry], idx: int, v: HeapEntry) -> [HeapEntry] = if idx >= 0 && idx < h.len {
+  h.set(idx, v) else #outOfBounds -> []
+} else { h };
+
+/// Safely updates element [idx] of a [TimerSlot] array without `RC=2` aliasing.
+///
+/// ## Params
+/// - [s]: Slot array.
+/// - [idx]: 0-based index.
+/// - [v]: Replacement [TimerSlot].
+///
+/// ## Returns
+/// Updated slot array.
+local set_slot(s: [TimerSlot], idx: int, v: TimerSlot) -> [TimerSlot] = if idx >= 0 && idx < s.len {
+  s.set(idx, v) else #outOfBounds -> []
+} else { s };
+
+/// Pushes [entry] onto min-heap [h] in `O(log T)` time.
+///
+/// ## Params
+/// - [h]: Existing binary min-heap.
+/// - [entry]: Entry to insert.
+///
+/// ## Returns
+/// Updated binary min-heap.
+local heap_push(h: [HeapEntry], entry: HeapEntry) -> [HeapEntry] {
+  z = HeapEntry(fire_at_ms: 0, id: 0);
+  h0 = h.push(entry);
+  loop {
+    initial .cur = h0;
+    initial idx = h0.len - 1;
+    while idx > 0;
+    parent = (idx - 1) div 2;
+    cv = cur[idx] else #outOfBounds -> z;
+    pv = cur[parent] else #outOfBounds -> z;
+    if heap_lt(cv, pv) {
+      cur' = set_heap(set_heap(cur, idx, pv), parent, cv);
+      idx' = parent;
+    } else {
+      idx' = 0;
+    };
+  }.cur
+}
+
+/// Pops the minimum [HeapEntry] from non-empty min-heap [h] in `O(log T)` time.
+///
+/// ## Params
+/// - [h]: Non-empty binary min-heap.
+///
+/// ## Returns
+/// Pair `(updated_heap, min_entry)`.
+local heap_pop(h: [HeapEntry]) -> ([HeapEntry], HeapEntry) {
+  z = HeapEntry(fire_at_ms: 0, id: 0);
+  top = h[0] else #outOfBounds -> z;
+  (rest_raw, last) = h.pop() else #empty -> ([], z);
+  rest: [HeapEntry] = rest_raw;
+  if rest.len == 0 { (rest, top) } else {
+    h0 = set_heap(rest, 0, last);
+    n = h0.len;
+    final_h = loop {
+      initial .cur = h0;
+      initial idx = 0;
+      initial done = false;
+      while !done;
+      l = idx * 2 + 1;
+      r = l + 1;
+      cv = cur[idx] else #outOfBounds -> z;
+      best_i = if l < n && heap_lt(cur[l] else #outOfBounds -> z, cv) then l else idx;
+      bv = cur[best_i] else #outOfBounds -> z;
+      best2 = if r < n && heap_lt(cur[r] else #outOfBounds -> z, bv) then r else best_i;
+      if best2 != idx {
+        sv = cur[best2] else #outOfBounds -> z;
+        cur' = set_heap(set_heap(cur, idx, sv), best2, cv);
+        idx' = best2;
+      } else {
+        done' = true;
+      };
+    }.cur;
+    (final_h, top)
+  }
+}
+
+/// Schedules a timer firing at `now_ms + delay_ms`, optionally already cancelled (`pre_cancelled`).
+///
+/// ## Params
+/// - [clk]: Owned [TestClockRt].
+/// - [delay_ms]: Non-negative virtual delay in milliseconds.
+/// - [pre_cancelled]: `true` if linked token is already cancelled.
+///
+/// ## Returns
+/// Pair `(updated_clock, timer_id)`.
+test_clock_schedule_after(clk: TestClockRt, delay_ms: int, pre_cancelled: bool) -> (TestClockRt, int) {
+  id = clk.slots.len + 1;
+  if pre_cancelled {
+    ns = TimerSlot(state: 2, fire_at_ms: 0, cancel_lane: -1);
+    (clk with { slots = clk.slots.push(ns) }, id)
+  } else {
+    fire_at = clk.now_ms + (if delay_ms > 0 then delay_ms else 0);
+    ns = TimerSlot(state: 0, fire_at_ms: fire_at, cancel_lane: -1);
+    c1 = clk with {
+      slots = clk.slots.push(ns),
+      heap = heap_push(clk.heap, HeapEntry(fire_at_ms: fire_at, id:)),
+      active_pending = clk.active_pending + 1,
+      idle_polls = 0,
+    };
+    (c1, id)
+  }
+}
+
+/// Explicitly cancels timer [id], returning `(updated_clock, transitioned_from_pending)`.
+///
+/// ## Params
+/// - [clk]: Owned [TestClockRt].
+/// - [id]: Timer ID (`>= 1`).
+///
+/// ## Returns
+/// Pair `(updated_clock, cancelled_now)`.
+test_clock_cancel_timer(clk: TestClockRt, id: int) -> (TestClockRt, bool) = if id <= 0 || id > clk.slots.len {
+  (clk, false)
+} else {
+  idx = id - 1;
+  slot = clk.slots[idx] else #outOfBounds -> TimerSlot(state: 2, fire_at_ms: 0, cancel_lane: -1);
+  if slot.state == 0 {
+    c1 = clk with {
+      slots = set_slot(clk.slots, idx, slot with { state = 2 }),
+      active_pending = if clk.active_pending > 0 then clk.active_pending - 1 else 0,
+    };
+    (c1, true)
+  } else { (clk, false) }
+};
+
+/// Advances virtual time by [delta_ms] and fires all due pending timers in `(fire_at_ms, id)` order.
+///
+/// ## Params
+/// - [clk]: Owned [TestClockRt].
+/// - [delta_ms]: Non-negative virtual time delta in milliseconds.
+///
+/// ## Returns
+/// Pair `(updated_clock, fired_timers)`.
+test_clock_adjust_ms(clk: TestClockRt, delta_ms: int) -> (TestClockRt, [FiredTimer]) {
+  z = HeapEntry(fire_at_ms: 0, id: 0);
+  new_now = clk.now_ms + (if delta_ms > 0 then delta_ms else 0);
+  st = loop {
+    initial .c = clk with { now_ms = new_now, idle_polls = 0 };
+    initial .fired: [FiredTimer] = [];
+    initial done = false;
+    while !done && c.heap.len > 0;
+    top = c.heap[0] else #outOfBounds -> z;
+    if top.fire_at_ms > new_now {
+      done' = true;
+    } else {
+      (h1, popped) = heap_pop(c.heap);
+      idx = popped.id - 1;
+      slot = c.slots[idx] else #outOfBounds -> TimerSlot(state: 2, fire_at_ms: 0, cancel_lane: -1);
+      if slot.state == 0 {
+        c' = c with {
+          heap = h1,
+          slots = set_slot(c.slots, idx, slot with { state = 1, fire_at_ms = popped.fire_at_ms }),
+          active_pending = if c.active_pending > 0 then c.active_pending - 1 else 0,
+        };
+        fired' = fired.push(FiredTimer(id: popped.id, fire_at_ms: popped.fire_at_ms));
+      } else {
+        c' = c with { heap = h1 };
+      };
+    };
+  };
+  (st.c, st.fired)
+}
+
+/// Jumps virtual time directly to the earliest live pending timer and fires it.
+///
+/// ## Params
+/// - [clk]: Owned [TestClockRt].
+///
+/// ## Returns
+/// Pair `(updated_clock, FiredTimer)` or `(updated_clock, #none)`.
+test_clock_adjust_to_next(clk: TestClockRt) -> (TestClockRt, FiredTimer | #none) {
+  st = loop {
+    initial .c = clk;
+    initial .hit = false;
+    initial .ft = FiredTimer(id: 0, fire_at_ms: 0);
+    while !hit && c.heap.len > 0;
+    (h1, popped) = heap_pop(c.heap);
+    idx = popped.id - 1;
+    slot = c.slots[idx] else #outOfBounds -> TimerSlot(state: 2, fire_at_ms: 0, cancel_lane: -1);
+    if slot.state == 0 {
+      nn = if popped.fire_at_ms > c.now_ms then popped.fire_at_ms else c.now_ms;
+      c' = c with {
+        now_ms = nn,
+        idle_polls = 0,
+        heap = h1,
+        slots = set_slot(c.slots, idx, slot with { state = 1, fire_at_ms = popped.fire_at_ms }),
+        active_pending = if c.active_pending > 0 then c.active_pending - 1 else 0,
+      };
+      hit' = true;
+      ft' = FiredTimer(id: popped.id, fire_at_ms: popped.fire_at_ms);
+    } else {
+      c' = c with { heap = h1 };
+    };
+  };
+  if st.hit then (st.c, st.ft) else (st.c, #none)
+}
+
+/// Polls timer [id], reporting `#fired`, `#cancelled`, `#pending(rem)`, or fail-closed `#clockHang`.
+///
+/// ## Params
+/// - [clk]: Owned [TestClockRt].
+/// - [id]: Timer ID (`>= 1`).
+///
+/// ## Returns
+/// Pair `(updated_clock, TimerPoll)` or [TestClockError].
+test_clock_poll_timer(clk: TestClockRt, id: int) -> (TestClockRt, TimerPoll) | TestClockError = if id <= 0
+  || id > clk.slots.len { #unknownTimer(id) } else {
+  idx = id - 1;
+  slot = clk.slots[idx] else #outOfBounds -> TimerSlot(state: 2, fire_at_ms: 0, cancel_lane: -1);
+  if slot.state == 2 { (clk, #cancelled) } else if slot.state == 1 {
+    (clk, #fired(slot.fire_at_ms))
+  } else if slot.fire_at_ms <= clk.now_ms {
+    c1 = clk with {
+      slots = set_slot(clk.slots, idx, slot with { state = 1 }),
+      active_pending = if clk.active_pending > 0 then clk.active_pending - 1 else 0,
+      idle_polls = 0,
+    };
+    (c1, #fired(slot.fire_at_ms))
+  } else {
+    polls = clk.idle_polls + 1;
+    if polls >= clk.hang_poll_threshold { #clockHang(clk.now_ms, slot.fire_at_ms, polls) } else {
+      (clk with { idle_polls = polls }, #pending(slot.fire_at_ms - clk.now_ms))
+    }
+  }
+};

@@ -1,0 +1,356 @@
+//! Mirrors: crates/zed-rt/src/tls_chain/hostname.rs
+
+import rt.rope_utf8.{utf8_string_to_bytes};
+
+/// Decoded ASN.1 DER TLV slice offsets (`DerElem`).
+///
+/// ## Fields
+/// - [tag]: Raw DER tag byte.
+/// - [tlv_start]: Starting offset of the full TLV.
+/// - [content_start]: Starting offset of content bytes.
+/// - [end]: Exclusive end offset of content bytes.
+struct DerElem { tag: int, tlv_start: int, content_start: int, end: int }
+
+/// Fail-closed ASN.1 DER and RFC 6125 hostname verification errors (`TlsChainError`).
+///
+/// ## Variants
+/// - [#malformedDer]: Non-canonical length, bad tag, trailing bytes, or bad primitive encoding.
+/// - [#hostnameMismatch]: Hostname failed RFC 6125 DNS SAN/wildcard validation.
+type TlsChainError = #malformedDer | #hostnameMismatch;
+
+/// Maximum accepted DER certificate length (`16384` bytes).
+///
+/// ## Returns
+/// `16384`.
+max_cert_der_bytes() -> int = 16384;
+
+/// Parses one strict canonical DER TLV starting at [pos] within `buf[..limit]` (`read_der_elem`).
+///
+/// ## Params
+/// - [buf]: DER byte buffer.
+/// - [pos]: Start offset.
+/// - [limit]: Exclusive upper bound (`<= buf.len`).
+///
+/// ## Returns
+/// Decoded [DerElem] or `#malformedDer`.
+read_der_elem(buf: [int], pos: int, limit: int) -> DerElem | TlsChainError = if limit > buf.len
+  || pos >= limit
+  || limit - pos < 2 { #malformedDer } else {
+  tag = buf[pos] else #outOfBounds -> 0;
+  lead = buf[pos + 1] else #outOfBounds -> 0;
+  if tag == 0 || bitAnd(tag, 31) == 31 { #malformedDer } else if lead < 128 {
+    cstart = pos + 2;
+    end_i = cstart + lead;
+    if end_i > limit { #malformedDer } else {
+      DerElem(tag:, tlv_start: pos, content_start: cstart, end: end_i)
+    }
+  } else if lead == 129 {
+    if limit - pos < 3 { #malformedDer } else {
+      n = buf[pos + 2] else #outOfBounds -> 0;
+      end_i = pos + 3 + n;
+      if n < 128 || end_i > limit { #malformedDer } else {
+        DerElem(tag:, tlv_start: pos, content_start: pos + 3, end: end_i)
+      }
+    }
+  } else if lead == 130 {
+    if limit - pos < 4 { #malformedDer } else {
+      hi = buf[pos + 2] else #outOfBounds -> 0;
+      lo = buf[pos + 3] else #outOfBounds -> 0;
+      n = bitOr(shl(hi, 8), lo);
+      end_i = pos + 4 + n;
+      if n < 256 || end_i > limit { #malformedDer } else {
+        DerElem(tag:, tlv_start: pos, content_start: pos + 4, end: end_i)
+      }
+    }
+  } else { #malformedDer }
+};
+
+/// Validates a canonical base-128 ASN.1 OID content slice (`validate_oid_content`).
+///
+/// ## Params
+/// - [buf]: Backing DER buffer.
+/// - [start]: Content start offset.
+/// - [end_i]: Content exclusive end offset.
+///
+/// ## Returns
+/// `true` if canonical, else `#malformedDer`.
+validate_der_oid(buf: [int], start: int, end_i: int) -> bool | TlsChainError = if end_i <= start
+  || (buf[end_i - 1] else #outOfBounds -> 128) >= 128 { #malformedDer } else {
+  bad = loop i {
+    initial .hit = false;
+    while start + i < end_i && !hit;
+    b = buf[start + i] else #outOfBounds -> 0;
+    starts_sub = i == 0 || (buf[start + i - 1] else #outOfBounds -> 0) < 128;
+    if b == 128 && starts_sub {
+      hit' = true;
+    };
+  }.hit;
+  if bad then #malformedDer else true
+};
+
+/// Validates canonical primitive DER encoding rules (`BOOLEAN`, `INTEGER`, `BIT STRING`, `NULL`, `OID`).
+///
+/// ## Params
+/// - [buf]: DER buffer.
+/// - [elem]: Primitive [DerElem].
+///
+/// ## Returns
+/// `true` or `#malformedDer`.
+local validate_der_primitive(buf: [int], elem: DerElem) -> bool | TlsChainError {
+  clen = elem.end - elem.content_start;
+  b0 = buf[elem.content_start] else #outOfBounds -> 0;
+  if elem.tag == 1 { if clen != 1 || b0 != 0 && b0 != 255 then #malformedDer else true } else if elem.tag == 2
+    || elem.tag == 10 {
+    if clen == 0 { #malformedDer } else if clen > 1 {
+      b1 = buf[elem.content_start + 1] else #outOfBounds -> 0;
+      if b0 == 0 && b1 < 128 || b0 == 255 && b1 >= 128 then #malformedDer else true
+    } else { true }
+  } else if elem.tag == 3 {
+    if clen == 0 || b0 > 7 { #malformedDer } else if clen == 1 {
+      if b0 != 0 then #malformedDer else true
+    } else if b0 > 0 {
+      last_b = buf[elem.end - 1] else #outOfBounds -> 0;
+      if bitAnd(last_b, shl(1, b0) - 1) != 0 then #malformedDer else true
+    } else { true }
+  } else if elem.tag == 5 { if clen != 0 then #malformedDer else true } else if elem.tag == 6 {
+    validate_der_oid(buf, elem.content_start, elem.end)
+  } else if elem.tag == 16 || elem.tag == 17 { #malformedDer } else { true }
+}
+
+/// Iteratively validates that [buf] is a well-formed canonical DER tree up to depth `16`.
+///
+/// ## Params
+/// - [buf]: Complete DER buffer.
+///
+/// ## Returns
+/// `true` if valid canonical DER, else `#malformedDer`.
+validate_der_tree(buf: [int]) -> bool | TlsChainError = if buf.len < 2 || buf.len > max_cert_der_bytes() {
+  #malformedDer
+} else {
+  st = loop {
+    initial pos = 0;
+    initial .ends: [int] = [buf.len];
+    initial .bad = false;
+    while ends.len > 0 && !bad;
+    bound = ends[ends.len - 1] else #outOfBounds -> 0;
+    if pos == bound {
+      (rest, _) = ends.pop() else #empty -> ([], 0);
+      ends' = rest;
+    } else {
+      match read_der_elem(buf, pos, bound) {
+        #malformedDer -> {
+          bad' = true;
+        },
+        #hostnameMismatch -> {
+          bad' = true;
+        },
+        elem -> {
+          if bitAnd(elem.tag, 32) != 0 {
+            if ends.len >= 16 {
+              bad' = true;
+            } else {
+              ends' = ends.push(elem.end);
+              pos' = elem.content_start;
+            };
+          } else {
+            match validate_der_primitive(buf, elem) {
+              true -> {
+                pos' = elem.end;
+              },
+              _ -> {
+                bad' = true;
+              },
+            };
+          };
+        },
+      };
+    };
+  };
+  if st.bad then #malformedDer else true
+};
+
+/// Returns `true` iff [b] is ASCII alphanumeric (`0-9`, `A-Z`, `a-z`).
+///
+/// ## Params
+/// - [b]: Byte value.
+///
+/// ## Returns
+/// `true` for ASCII digits or letters.
+local is_alnum(b: int) -> bool = b >= 48 && b <= 57 || b >= 65 && b <= 90 || b >= 97 && b <= 122;
+
+/// Lowercases an ASCII uppercase byte (`A-Z` -> `a-z`).
+///
+/// ## Params
+/// - [b]: Byte value.
+///
+/// ## Returns
+/// Lowercased ASCII byte.
+local to_ascii_lower(b: int) -> int = if b >= 65 && b <= 90 then b + 32 else b;
+
+/// Validates one non-wildcard DNS label `bs[lo..hi]` (`1..=63` chars, `[A-Za-z0-9-]`, no edge `-`).
+///
+/// ## Params
+/// - [bs]: Hostname UTF-8 bytes.
+/// - [lo]: Label start index.
+/// - [hi]: Label exclusive end index.
+///
+/// ## Returns
+/// `true` if RFC 1035 label is valid.
+local is_valid_dns_label(bs: [int], lo: int, hi: int) -> bool {
+  n = hi - lo;
+  first = bs[lo] else #outOfBounds -> 45;
+  last = bs[hi - 1] else #outOfBounds -> 45;
+  if n <= 0 || n > 63 || first == 45 || last == 45 { false } else {
+    loop i {
+      initial .ok = true;
+      while lo + i < hi && ok;
+      b = bs[lo + i] else #outOfBounds -> 0;
+      if !is_alnum(b) && b != 45 {
+        ok' = false;
+      };
+    }.ok
+  }
+}
+
+/// Validates a non-wildcard DNS hostname rejecting empty, `> 253` bytes, bad labels, and numeric TLDs.
+///
+/// ## Params
+/// - [host]: Candidate DNS hostname string.
+///
+/// ## Returns
+/// `true` iff [host] is a valid DNS hostname per RFC 1035 / RFC 6125.
+is_valid_dns_hostname(host: Utf8String) -> bool {
+  bs = utf8_string_to_bytes(host);
+  if bs.len == 0 || bs.len > 253 { false } else {
+    st = loop {
+      initial pos = 0;
+      initial .ok = true;
+      initial .last_lo = 0;
+      initial .last_hi = 0;
+      while pos <= bs.len && ok;
+      end_i = loop {
+        initial .j = pos;
+        while j < bs.len && (bs[j] else #outOfBounds -> 46) != 46;
+        j' = j + 1;
+      }.j;
+      if !is_valid_dns_label(bs, pos, end_i) {
+        ok' = false;
+      } else {
+        last_lo' = pos;
+        last_hi' = end_i;
+      };
+      pos' = end_i + 1;
+    };
+    if !st.ok { false } else {
+      all_digits = loop i {
+        initial .dig = true;
+        while st.last_lo + i < st.last_hi && dig;
+        b = bs[st.last_lo + i] else #outOfBounds -> 0;
+        if b < 48 || b > 57 {
+          dig' = false;
+        };
+      }.dig;
+      !all_digits
+    }
+  }
+}
+
+/// ASCII case-insensitive equality on byte slices `a[ao..]` and `b[bo..]`.
+///
+/// ## Params
+/// - [a]: Left slice.
+/// - [ao]: Left start offset.
+/// - [b]: Right slice.
+/// - [bo]: Right start offset.
+///
+/// ## Returns
+/// `true` iff remaining slices match case-insensitively.
+local eq_ascii_ci_tail(a: [int], ao: int, b: [int], bo: int) -> bool = if a.len - ao != b.len - bo {
+  false
+} else {
+  loop i {
+    initial .ok = true;
+    while ao + i < a.len && ok;
+    x = to_ascii_lower(a[ao + i] else #outOfBounds -> 0);
+    y = to_ascii_lower(b[bo + i] else #outOfBounds -> 1);
+    if x != y {
+      ok' = false;
+    };
+  }.ok
+};
+
+/// RFC 6125 DNS hostname pattern matcher matching `zed_rt::tls_chain::hostname::match_dns_pattern`.
+///
+/// ## Params
+/// - [pattern]: SAN or CN pattern (exact or leftmost `*.domain.tld`).
+/// - [host]: Target DNS hostname.
+///
+/// ## Returns
+/// `true` iff [pattern] validly matches [host].
+match_dns_pattern(pattern: Utf8String, host: Utf8String) -> bool {
+  if !is_valid_dns_hostname(host) { false } else {
+    pat = utf8_string_to_bytes(pattern);
+    hb = utf8_string_to_bytes(host);
+    if pat.len == 0 || pat.len > 253 { false } else {
+      has_star = loop i {
+        initial .hit = false;
+        while i < pat.len && !hit;
+        if (pat[i] else #outOfBounds -> 0) == 42 {
+          hit' = true;
+        };
+      }.hit;
+      if !has_star { is_valid_dns_hostname(pattern) && eq_ascii_ci_tail(pat, 0, hb, 0) } else {
+        starts_wc = pat.len >= 4
+          && (pat[0] else #outOfBounds -> 0) == 42
+          && (pat[1] else #outOfBounds -> 0) == 46;
+        if !starts_wc { false } else {
+          suf_check = loop i {
+            initial .bad_star = false;
+            initial .has_dot = false;
+            while 2 + i < pat.len && !bad_star;
+            b = pat[2 + i] else #outOfBounds -> 0;
+            if b == 42 {
+              bad_star' = true;
+            } else if b == 46 {
+              has_dot' = true;
+            };
+          };
+          dot_pos = loop i {
+            initial .found = -1;
+            while i < hb.len && found < 0;
+            if (hb[i] else #outOfBounds -> 0) == 46 {
+              found' = i;
+            };
+          }.found;
+          if suf_check.bad_star || !suf_check.has_dot || dot_pos <= 0 { false } else {
+            is_valid_dns_label(hb, 0, dot_pos) && eq_ascii_ci_tail(pat, 2, hb, dot_pos + 1)
+          }
+        }
+      }
+    }
+  }
+}
+
+/// Verifies [expected_host] against certificate DNS SANs (or subject CN iff SANs are empty).
+///
+/// ## Params
+/// - [dns_sans]: DNS SAN patterns from certificate.
+/// - [subject_cn]: Optional subject Common Name (`""` if absent).
+/// - [expected_host]: Hostname to verify.
+///
+/// ## Returns
+/// `true` on match, or `#hostnameMismatch`.
+verify_cert_dns_hostname(dns_sans: [Utf8String], subject_cn: Utf8String, expected_host: Utf8String) -> bool
+  | TlsChainError = if !is_valid_dns_hostname(expected_host) { #hostnameMismatch } else if dns_sans.len > 0 {
+  hit = loop i {
+    initial .ok = false;
+    while i < dns_sans.len && !ok;
+    p = dns_sans[i] else #outOfBounds -> "";
+    if match_dns_pattern(p, expected_host) {
+      ok' = true;
+    };
+  }.ok;
+  if hit then true else #hostnameMismatch
+} else if subject_cn.byte_len > 0 && match_dns_pattern(subject_cn, expected_host) { true } else {
+  #hostnameMismatch
+};

@@ -1,0 +1,172 @@
+//! Differential probe support for the Rust runtime oracle. This module has no production counterpart.
+
+import rt.persist_store.{
+  WalReplayDecoded,
+  decode_wal,
+  decode_wal_header,
+  encode_wal_frame,
+  encode_wal_header,
+  replay_wal_to_live_rows,
+  wal_frame_fixed_hdr_len,
+  wal_frame_hdr_check,
+  wal_frame_magic,
+  wal_header_len,
+  wal_magic,
+};
+
+import rt.resource.{
+  resource_acquire,
+  resource_borrow_enter,
+  resource_borrow_exit,
+  resource_close,
+  resource_is_closed,
+  resource_is_physical_closed,
+  resource_notify_error,
+  resource_rc,
+  resource_registry_new,
+  resource_release,
+  resource_retain,
+};
+
+import rt.rpc_split.{
+  RtRpcFrame,
+  rt_decode_rpc_frame,
+  rt_encode_rpc_frame,
+  rt_rpc_checksum_bytes,
+  rt_rpc_error_atom,
+  rt_rpc_frame_checksum,
+  rt_rpc_header_bytes,
+  rt_rpc_kind_error,
+  rt_rpc_kind_request,
+  rt_rpc_kind_response,
+  rt_rpc_magic,
+  rt_rpc_max_payload_bytes,
+  rt_rpc_version,
+  rt_validate_rpc_frame,
+};
+
+/// Appends [src] onto [dst] for probe WAL assembly.
+///
+/// ## Params
+/// - [dst]: Owned buffer.
+/// - [src]: Source bytes.
+///
+/// ## Returns
+/// Extended byte array.
+local join_bs(dst: [int], src: [int]) -> [int] = loop i {
+  initial .out = dst;
+  while i < src.len;
+  out' = out.push(src[i] else #outOfBounds -> 0);
+}.out;
+
+/// Exercises `PerceusResource` lifecycle (borrow-deferred close, non-closing error, dep drop).
+///
+/// ## Returns
+/// `[init_count, physical_close_count, noop_close_count, deferred, parent_rc]`.
+local probe_resource_part() -> [int] {
+  (r1, parent_id) = resource_acquire(resource_registry_new(), "DbConn", false, []);
+  (r2, child_id) = resource_acquire(r1, "Cursor", false, [parent_id]);
+  r3 = resource_retain(r2, child_id);
+  r4 = match resource_borrow_enter(r3, child_id) { #closed -> r3, nr -> nr };
+  (r5, _) = resource_notify_error(r4, child_id, 12);
+  (r6, _) = resource_close(r5, child_id);
+  deferred = if resource_is_closed(r6, child_id) && !resource_is_physical_closed(r6, child_id) { 1 } else {
+    0
+  };
+  r7 = resource_borrow_exit(r6, child_id);
+  (r8, _) = resource_close(r7, child_id);
+  r9 = resource_release(resource_release(resource_release(r8, child_id), child_id), parent_id);
+  [r9.init_count, r9.physical_close_count, r9.noop_close_count, deferred, resource_rc(r9, parent_id)]
+}
+
+/// Exercises `ZRPC` v2 framing, BLAKE3 checksum, and replay nonce enforcement.
+///
+/// ## Params
+/// - [shash]: 32-byte schema digest.
+///
+/// ## Returns
+/// `[wire_len, rpc_ok, rpc_replay_rej, checksum_b0]`.
+local probe_rpc_part(shash: [int]) -> [int] {
+  route = [115, 118, 99, 46, 112, 105, 110, 103];
+  payload = [10, 20, 30];
+  wire: [int] = match rt_encode_rpc_frame(rt_rpc_kind_request(), 7, shash, route, payload) {
+    #malformedFrame -> [],
+    #contractMismatch -> [],
+    #routeNotFound -> [],
+    #rpcReplay -> [],
+    #rpcLost -> [],
+    #rpcDenied -> [],
+    bs -> bs,
+  };
+  (rpc_ok, rpc_replay_rej) = match rt_decode_rpc_frame(wire, 1024) {
+    #malformedFrame -> (0, 0),
+    #contractMismatch -> (0, 0),
+    #routeNotFound -> (0, 0),
+    #rpcReplay -> (0, 0),
+    #rpcLost -> (0, 0),
+    #rpcDenied -> (0, 0),
+    fr -> {
+      v1 = match rt_validate_rpc_frame(fr, rt_rpc_kind_request(), shash, route, 6) { true -> 1, _ -> 0 };
+      v2 = match rt_validate_rpc_frame(fr, rt_rpc_kind_request(), shash, route, 7) {
+        #rpcReplay -> 1,
+        _ -> 0,
+      };
+      (v1, v2)
+    },
+  };
+  _meta = rt_rpc_magic().len
+    + rt_rpc_version()
+    + rt_rpc_header_bytes()
+    + rt_rpc_checksum_bytes()
+    + rt_rpc_max_payload_bytes()
+    + rt_rpc_kind_response()
+    + rt_rpc_kind_error()
+    + rt_rpc_error_atom(#rpcDenied)
+    + rt_rpc_frame_checksum(payload).len;
+  [wire.len, rpc_ok, rpc_replay_rej, wire[wire.len - 32] else #outOfBounds -> -1]
+}
+
+/// Exercises `PerceusResource`, hash-chained `ZEDPWAL1` WAL recovery, and `ZRPC` v2 framing.
+///
+/// ## Returns
+/// Deterministic `[int]` summary vector verified against Rust `zed_rt`.
+probe_resource_store() -> [int] {
+  res_v = probe_resource_part();
+  shash = loop i {
+    initial .out: [int] = [];
+    while i < 32;
+    out' = out.push(17);
+  }.out;
+  (hdr_bs, hdr_h) = match encode_wal_header(1, 0, shash) { (b, h) -> (b, h), _ -> ([], []) };
+  _dh = decode_wal_header(hdr_bs);
+  (f1_bs, f1_h) = match encode_wal_frame(1, 1, hdr_h, [#walPut([97], [1, 2]), #walPut([98], [3])]) {
+    (b, h) -> (b, h),
+    _ -> ([], []),
+  };
+  (f2_bs, _) = match encode_wal_frame(2, 1, f1_h, [#walDelete([97])]) { (b, h) -> (b, h), _ -> ([], []) };
+  wal_torn = join_bs(join_bs(hdr_bs, f1_bs), f2_bs).push(0).push(0).push(0);
+  (frames_n, live_n, trunc_f) = match decode_wal(wal_torn, true) {
+    WalReplayDecoded(header: _, frames: fs, valid_byte_len: _, truncated_tail: tf) -> (
+      fs.len,
+      replay_wal_to_live_rows(fs).len,
+      if tf then 1 else 0,
+    ),
+    _ -> (-1, -1, 0),
+  };
+  strict_rej = match decode_wal(wal_torn, false) { #truncatedWalFrame -> 1, _ -> 0 };
+  _wm = wal_magic().len
+    + wal_frame_magic().len
+    + wal_header_len()
+    + wal_frame_fixed_hdr_len()
+    + wal_frame_hdr_check(hdr_bs).len;
+  rpc_v = probe_rpc_part(shash);
+  res_v
+    .push(frames_n)
+    .push(live_n)
+    .push(trunc_f)
+    .push(strict_rej)
+    .push(rpc_v[0] else #outOfBounds -> -1)
+    .push(rpc_v[1] else #outOfBounds -> -1)
+    .push(rpc_v[2] else #outOfBounds -> -1)
+    .push(rpc_v[3] else #outOfBounds -> -1)
+}

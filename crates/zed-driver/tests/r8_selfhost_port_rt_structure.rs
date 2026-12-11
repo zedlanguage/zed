@@ -18,7 +18,8 @@ use zed_syntax::ast::{Decl, ExprId};
 /// Entrypoints called by the independently linked Rust comparisons.
 const PROBES: &str = "interval_errors rope_split casing memo_standard rope_text interval_owned deque pam_edit backoff blake3 breaker clock frames hedge retry cmp cmp_words set_read vec_read map_insert map_remove fact fold fuel intervals limits mask nested pam
     pmap pool pset pvec queue rope rope_ints scalar_codec stack tier tree_split varint varint_stream
-    word_arith zset hex base64";
+    word_arith zset hex base64 pmu ports replay_merkle eop reactive resource_store dbsp_fold
+    keypath_shard keypath_fmt word_cmp_leaf codecs_vfs tls";
 
 #[test]
 fn differential_call_graph_reaches_port() -> TestRes {
@@ -335,7 +336,7 @@ fn memo_arena_rejects_unavailable_physical_wipe() -> TestRes {
 #[test]
 fn copied_handles_cannot_read_a_recycled_slot() -> TestRes {
     let src = r#"
-import rt.heap.{heap_new, heap_live_objects, heap_release_live};
+import rt.heap.{heap_new, heap_release_live, rt_heap_live_objects};
 import rt.owned.{heap_alloc_bytes_owned};
 import rt.owned_core.{heap_check_owned, heap_check_ref, owned_word_as_ref};
 main() -> [int] = match heap_alloc_bytes_owned(heap_new(), [17]) {
@@ -351,7 +352,7 @@ main() -> [int] = match heap_alloc_bytes_owned(heap_new(), [17]) {
           b = match heap_check_owned(again, first) { #rtErr(e) -> e.kind, _ -> -1 };
           c = match heap_check_owned(again, second) { #rtErr(e) -> -e.kind, _ -> 1 };
           end = heap_release_live(again, second.word);
-          [if first.word.payload == second.word.payload then 1 else 0, a, b, c, heap_live_objects(end)]
+          [if first.word.payload == second.word.payload then 1 else 0, a, b, c, rt_heap_live_objects(end)]
         },
       }
     },

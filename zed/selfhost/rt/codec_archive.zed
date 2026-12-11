@@ -1,0 +1,414 @@
+//! Mirrors: crates/zed-rt/src/codec_archive/crc.rs
+
+import rt.word_atoms.{mask_u32, mask_u64};
+
+/// Fail-closed resource and anti-zip-bomb limits for archive extraction (`ArchiveLimits`).
+///
+/// ## Fields
+/// - [max_uncompressed_bytes]: Maximum uncompressed bytes permitted.
+/// - [max_entry_count]: Maximum container entries permitted.
+/// - [max_compression_ratio]: Maximum output-to-input expansion ratio (applied above `16384` bytes).
+struct ArchiveLimits { max_uncompressed_bytes: int, max_entry_count: int, max_compression_ratio: int }
+
+/// Fail-closed error taxonomy for archive codecs (`ArchiveError`).
+///
+/// ## Variants
+/// - [#outputLimitExceeded]: Output exceeded `max_uncompressed_bytes`.
+/// - [#entryCountExceeded]: Entry count exceeded `max_entry_count`.
+/// - [#compressionRatioExceeded]: Expansion ratio exceeded `max_compression_ratio`.
+/// - [#unsafeArchivePath]: Path traversal, NUL, backslash, absolute path, or drive prefix.
+/// - [#corruptChecksum]: Integrity digest mismatch.
+type ArchiveError = #outputLimitExceeded
+  | #entryCountExceeded
+  | #compressionRatioExceeded
+  | #unsafeArchivePath
+  | #corruptChecksum;
+
+/// Default [ArchiveLimits] (`64 MiB`, `65536` entries, `100x` ratio).
+///
+/// ## Returns
+/// Default fail-closed [ArchiveLimits].
+archive_limits_default() -> ArchiveLimits = ArchiveLimits(
+  max_uncompressed_bytes: 67108864,
+  max_entry_count: 65536,
+  max_compression_ratio: 100,
+);
+
+/// Checks output byte budget and anti-zip-bomb expansion ratio matching `ArchiveLimits::check_output`.
+///
+/// ## Params
+/// - [lim]: Configured [ArchiveLimits].
+/// - [compressed_len]: Compressed input byte count.
+/// - [uncompressed_len]: Uncompressed output byte count.
+///
+/// ## Returns
+/// `true` if within limits, or `#outputLimitExceeded` / `#compressionRatioExceeded`.
+archive_check_output(lim: ArchiveLimits, compressed_len: int, uncompressed_len: int) -> bool
+  | ArchiveError = if uncompressed_len > lim.max_uncompressed_bytes {
+  #outputLimitExceeded
+} else if lim.max_compression_ratio > 0 && uncompressed_len > 16384 {
+  denom = if compressed_len > 1 then compressed_len else 1;
+  if uncompressed_len > denom * lim.max_compression_ratio { #compressionRatioExceeded } else { true }
+} else { true };
+
+/// Checks container entry count against `lim.max_entry_count`.
+///
+/// ## Params
+/// - [lim]: Configured [ArchiveLimits].
+/// - [count]: Container entry count.
+///
+/// ## Returns
+/// `true` if `count <= max_entry_count`, else `#entryCountExceeded`.
+archive_check_entries(lim: ArchiveLimits, count: int) -> bool | ArchiveError = if count
+  > lim.max_entry_count then #entryCountExceeded else true;
+
+/// Computes exact IEEE 802.3 LSB-first CRC-32 (`gzip`, `xz`, `zip`, `rar`).
+///
+/// ## Params
+/// - [data]: Input byte array (`0..=255`).
+///
+/// ## Returns
+/// Unsigned 32-bit IEEE CRC-32 matching `zed_rt::codec_archive::crc32_ieee`.
+crc32_ieee(data: [int]) -> int {
+  final_crc = loop i {
+    initial .crc = 4294967295;
+    while i < data.len;
+    b = bitAnd(data[i] else #outOfBounds -> 0, 255);
+    crc' = loop bit {
+      initial .c = bitXor(crc, b);
+      while bit < 8;
+      c' = if bitAnd(c, 1) != 0 then bitXor(3988292384, shr(c, 1)) else shr(c, 1);
+    }.c;
+  }.crc;
+  mask_u32(bitXor(final_crc, 4294967295))
+}
+
+/// Computes exact bzip2 MSB-first CRC-32 (polynomial `0x04C11DB7`).
+///
+/// ## Params
+/// - [data]: Input byte array (`0..=255`).
+///
+/// ## Returns
+/// Unsigned 32-bit bzip2 CRC-32 matching `zed_rt::codec_archive::crc32_bzip2`.
+crc32_bzip2(data: [int]) -> int {
+  final_crc = loop i {
+    initial .crc = 4294967295;
+    while i < data.len;
+    b = bitAnd(data[i] else #outOfBounds -> 0, 255);
+    crc' = loop bit {
+      initial .c = bitXor(crc, shl(b, 24));
+      while bit < 8;
+      shifted = mask_u32(shl(c, 1));
+      c' = if bitAnd(c, 2147483648) != 0 then bitXor(shifted, 79764919) else shifted;
+    }.c;
+  }.crc;
+  mask_u32(bitXor(final_crc, 4294967295))
+}
+
+/// Computes exact `.xz` ECMA-182 reflected CRC-64 (polynomial `0xC96C5795D7870F42`).
+///
+/// ## Params
+/// - [data]: Input byte array (`0..=255`).
+///
+/// ## Returns
+/// Unsigned 64-bit ECMA-182 CRC-64 matching `zed_rt::codec_archive::crc64_xz`.
+crc64_xz(data: [int]) -> int {
+  u64m = shl(1, 64) - 1;
+  poly = 14514072000185962306;
+  final_crc = loop i {
+    initial .crc = u64m;
+    while i < data.len;
+    b = bitAnd(data[i] else #outOfBounds -> 0, 255);
+    crc' = loop bit {
+      initial .c = bitXor(crc, b);
+      while bit < 8;
+      c' = if bitAnd(c, 1) != 0 then bitXor(poly, shr(c, 1)) else shr(c, 1);
+    }.c;
+  }.crc;
+  mask_u64(bitXor(final_crc, u64m))
+}
+
+/// Deterministic 64-bit FNV-1a hash over UTF-8 bytes matching `fnv1a_64_str`.
+///
+/// ## Params
+/// - [bytes]: Input byte array.
+///
+/// ## Returns
+/// Unsigned 64-bit FNV-1a digest.
+fnv1a_64_bytes(bytes: [int]) -> int = loop i {
+  initial .h = 14695981039346656037;
+  while i < bytes.len;
+  b = bitAnd(bytes[i] else #outOfBounds -> 0, 255);
+  h' = mask_u64(bitXor(h, b) * 1099511628211);
+}.h;
+
+/// Rotates unsigned 32-bit word [x] right by [n] bits.
+///
+/// ## Params
+/// - [x]: 32-bit unsigned integer.
+/// - [n]: Rotation amount in `1..=31`.
+///
+/// ## Returns
+/// Rotated 32-bit unsigned integer.
+local rotr32(x: int, n: int[0..=31]) -> int = mask_u32(bitOr(shr(x, n), shl(x, 32 - n)));
+
+/// Returns the 64 FIPS 180-4 SHA-256 round constants `K[0..64]`.
+///
+/// ## Returns
+/// Array of 64 32-bit round constants.
+local sha256_k() -> [int] = [
+  1116352408,
+  1899447441,
+  3049323471,
+  3921009573,
+  961987163,
+  1508970993,
+  2453635748,
+  2870763221,
+  3624381080,
+  310598401,
+  607225278,
+  1426881987,
+  1925078388,
+  2162078206,
+  2614888103,
+  3248222580,
+  3835390401,
+  4022224774,
+  264347078,
+  604807628,
+  770255983,
+  1249150122,
+  1555081692,
+  1996064986,
+  2554220882,
+  2821834349,
+  2952996808,
+  3210313671,
+  3336571891,
+  3584528711,
+  113926993,
+  338241895,
+  666307205,
+  773529912,
+  1294757372,
+  1396182291,
+  1695183700,
+  1986661051,
+  2177026350,
+  2456956037,
+  2730485921,
+  2820302411,
+  3259730800,
+  3345764771,
+  3516065817,
+  3600352804,
+  4094571909,
+  275423344,
+  430227734,
+  506948616,
+  659060556,
+  883997877,
+  958139571,
+  1322822218,
+  1537002063,
+  1747873779,
+  1955562222,
+  2024104815,
+  2227730452,
+  2361852424,
+  2428436474,
+  2756734187,
+  3204031479,
+  3329325298,
+];
+
+/// Compresses one 64-byte block starting at [off] in [buf] into 8-word SHA-256 [state].
+///
+/// ## Params
+/// - [state]: 8-element `u32` chaining state.
+/// - [buf]: Padded message bytes.
+/// - [off]: 64-byte block offset.
+/// - [ks]: 64-element SHA-256 constant table.
+///
+/// ## Returns
+/// Updated 8-element `u32` chaining state.
+local sha256_compress(state: [int], buf: [int], off: int, ks: [int]) -> [int] {
+  w0 = loop i {
+    initial .w: [int] = [];
+    while i < 16;
+    b0 = bitAnd(buf[off + i * 4] else #outOfBounds -> 0, 255);
+    b1 = bitAnd(buf[off + i * 4 + 1] else #outOfBounds -> 0, 255);
+    b2 = bitAnd(buf[off + i * 4 + 2] else #outOfBounds -> 0, 255);
+    b3 = bitAnd(buf[off + i * 4 + 3] else #outOfBounds -> 0, 255);
+    w' = w.push(bitOr(shl(b0, 24), bitOr(shl(b1, 16), bitOr(shl(b2, 8), b3))));
+  }.w;
+  w = loop i {
+    initial .arr = w0;
+    while i < 48;
+    idx = i + 16;
+    x15 = arr[idx - 15] else #outOfBounds -> 0;
+    x2 = arr[idx - 2] else #outOfBounds -> 0;
+    s0 = bitXor(rotr32(x15, 7), bitXor(rotr32(x15, 18), shr(x15, 3)));
+    s1 = bitXor(rotr32(x2, 17), bitXor(rotr32(x2, 19), shr(x2, 10)));
+    v = mask_u32((arr[idx - 16] else #outOfBounds -> 0) + s0 + (arr[idx - 7] else #outOfBounds -> 0) + s1);
+    arr' = arr.push(v);
+  }.arr;
+  r = loop i {
+    initial .a = state[0] else #outOfBounds -> 0;
+    initial .b = state[1] else #outOfBounds -> 0;
+    initial .c = state[2] else #outOfBounds -> 0;
+    initial .d = state[3] else #outOfBounds -> 0;
+    initial .e = state[4] else #outOfBounds -> 0;
+    initial .f = state[5] else #outOfBounds -> 0;
+    initial .g = state[6] else #outOfBounds -> 0;
+    initial .h = state[7] else #outOfBounds -> 0;
+    while i < 64;
+    s1 = bitXor(rotr32(e, 6), bitXor(rotr32(e, 11), rotr32(e, 25)));
+    not_e = bitXor(e, 4294967295);
+    ch = bitXor(bitAnd(e, f), bitAnd(not_e, g));
+    t1 = mask_u32(h + s1 + ch + (ks[i] else #outOfBounds -> 0) + (w[i] else #outOfBounds -> 0));
+    s0 = bitXor(rotr32(a, 2), bitXor(rotr32(a, 13), rotr32(a, 22)));
+    maj = bitXor(bitAnd(a, b), bitXor(bitAnd(a, c), bitAnd(b, c)));
+    t2 = mask_u32(s0 + maj);
+    h' = g;
+    g' = f;
+    f' = e;
+    e' = mask_u32(d + t1);
+    d' = c;
+    c' = b;
+    b' = a;
+    a' = mask_u32(t1 + t2);
+  };
+  [
+    mask_u32((state[0] else #outOfBounds -> 0) + r.a),
+    mask_u32((state[1] else #outOfBounds -> 0) + r.b),
+    mask_u32((state[2] else #outOfBounds -> 0) + r.c),
+    mask_u32((state[3] else #outOfBounds -> 0) + r.d),
+    mask_u32((state[4] else #outOfBounds -> 0) + r.e),
+    mask_u32((state[5] else #outOfBounds -> 0) + r.f),
+    mask_u32((state[6] else #outOfBounds -> 0) + r.g),
+    mask_u32((state[7] else #outOfBounds -> 0) + r.h),
+  ]
+}
+
+/// Computes exact FIPS 180-4 SHA-256 digest matching `zed_rt::codec_archive::sha256`.
+///
+/// ## Params
+/// - [data]: Input byte array (`0..=255`).
+///
+/// ## Returns
+/// 32-byte SHA-256 digest.
+sha256_bytes(data: [int]) -> [int] {
+  padded0 = loop i {
+    initial .out: [int] = [];
+    while i < data.len;
+    out' = out.push(bitAnd(data[i] else #outOfBounds -> 0, 255));
+  }.out.push(128);
+  padded1 = loop {
+    initial .out = padded0;
+    while out.len mod 64 != 56;
+    out' = out.push(0);
+  }.out;
+  bit_len = mask_u64(data.len * 8);
+  padded = loop i {
+    initial .out = padded1;
+    while i < 8;
+    d = 7 - i;
+    sh = if d >= 0 then d * 8 else 0;
+    out' = out.push(bitAnd(shr(bit_len, sh), 255));
+  }.out;
+  ks = sha256_k();
+  init_st = [1779033703, 3144134277, 1013904242, 2773480762, 1359893119, 2600822924, 528734635, 1541459225];
+  final_st = loop {
+    initial .st = init_st;
+    initial off = 0;
+    while off < padded.len;
+    st' = sha256_compress(st, padded, off, ks);
+    off' = off + 64;
+  }.st;
+  loop i {
+    initial .out: [int] = [];
+    while i < 8;
+    word = final_st[i] else #outOfBounds -> 0;
+    out' = out
+      .push(bitAnd(shr(word, 24), 255))
+      .push(bitAnd(shr(word, 16), 255))
+      .push(bitAnd(shr(word, 8), 255))
+      .push(bitAnd(word, 255));
+  }.out
+}
+
+/// Returns `true` iff [b] is an ASCII alphabetic letter (`A-Z` or `a-z`).
+///
+/// ## Params
+/// - [b]: Byte value.
+///
+/// ## Returns
+/// `true` for ASCII letters.
+local is_ascii_alpha(b: int) -> bool = b >= 65 && b <= 90 || b >= 97 && b <= 122;
+
+/// Validates and normalizes an archive entry path byte slice against ZipSlip traversal attacks.
+///
+/// ## Params
+/// - [raw]: Raw archive entry path UTF-8 bytes.
+///
+/// ## Returns
+/// Normalized `/`-joined byte slice or `#unsafeArchivePath`.
+normalize_archive_path_bytes(raw: [int]) -> [int] | ArchiveError {
+  bad_raw = raw.len == 0
+    || (raw[0] else #outOfBounds -> 0) == 47
+    || loop i {
+      initial .bad = false;
+      while i < raw.len && !bad;
+      b = raw[i] else #outOfBounds -> 0;
+      if b == 0 || b == 92 {
+        bad' = true;
+      };
+    }.bad;
+  if bad_raw { #unsafeArchivePath } else {
+    st = loop {
+      initial pos = 0;
+      initial .parts: [[int]] = [];
+      initial .bad = false;
+      while pos <= raw.len && !bad;
+      seg_end = loop {
+        initial .j = pos;
+        while j < raw.len && (raw[j] else #outOfBounds -> 47) != 47;
+        j' = j + 1;
+      }.j;
+      seg = loop k {
+        initial .s: [int] = [];
+        while pos + k < seg_end;
+        s' = s.push(raw[pos + k] else #outOfBounds -> 0);
+      }.s;
+      is_dot = seg.len == 1 && (seg[0] else #outOfBounds -> 0) == 46;
+      is_dotdot = seg.len == 2
+        && (seg[0] else #outOfBounds -> 0) == 46
+        && (seg[1] else #outOfBounds -> 0) == 46;
+      is_drive = parts.len == 0
+        && seg.len >= 2
+        && is_ascii_alpha(seg[0] else #outOfBounds -> 0)
+        && (seg[1] else #outOfBounds -> 0) == 58;
+      if is_dotdot || is_drive {
+        bad' = true;
+      } else if seg.len > 0 && !is_dot {
+        parts' = parts.push(seg);
+      };
+      pos' = seg_end + 1;
+    };
+    if st.bad || st.parts.len == 0 { #unsafeArchivePath } else {
+      loop i {
+        initial .out: [int] = [];
+        while i < st.parts.len;
+        p: [int] = st.parts[i] else #outOfBounds -> [];
+        base = if i > 0 then out.push(47) else out;
+        out' = loop k {
+          initial .acc = base;
+          while k < p.len;
+          acc' = acc.push(p[k] else #outOfBounds -> 0);
+        }.acc;
+      }.out
+    }
+  }
+}

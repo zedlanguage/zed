@@ -1,0 +1,270 @@
+//! Mirrors: crates/zed-rt/src/keypath_shard.rs
+
+import rt.heap_raw.{RtHeap, heap_ptr_of, heap_slot_get};
+
+import rt.heap_tags.{RtError, obj_tag_array, obj_tag_pam_seq, obj_tag_pvec_root, obj_tag_tuple};
+
+import rt.keypath_hash.{
+  HashTask,
+  enter_heap_hash,
+  hash_scalar_word,
+  kp_fh_addr,
+  kp_fh_tag,
+  kp_fh_u64,
+  kp_fh_vclose,
+  kp_fh_vopen,
+  kp_pam_seq_items,
+  kp_pvec_items,
+};
+
+import rt.memo.{FactAddr, fact_addr_as_bytes, fact_addr_u64_prefix, fact_addr_zero};
+
+import rt.memo.hasher.{fact_domain_value, fact_hasher_finish, fact_hasher_new};
+
+import rt.word.{Word, word_is_scalar, word_unit};
+
+/// Lexicographic less-than on 32-byte [FactAddr] digests.
+///
+/// ## Params
+/// - [a]: Left digest.
+/// - [b]: Right digest.
+///
+/// ## Returns
+/// `true` iff `a < b`.
+local addr_lt(a: FactAddr, b: FactAddr) -> bool {
+  ab = fact_addr_as_bytes(a);
+  bb = fact_addr_as_bytes(b);
+  loop i {
+    initial .decided = false;
+    initial .res = false;
+    while i < 32 && !decided;
+    x = ab[i] else #outOfBounds -> 0;
+    y = bb[i] else #outOfBounds -> 0;
+    if x != y {
+      decided' = true;
+      res' = x < y;
+    };
+  }.res
+}
+
+/// Less-than on `(key_digest, val_digest)` family entry pairs.
+///
+/// ## Params
+/// - [a]: Left pair.
+/// - [b]: Right pair.
+///
+/// ## Returns
+/// `true` iff `a < b`.
+local pair_lt(a: (FactAddr, FactAddr), b: (FactAddr, FactAddr)) -> bool {
+  (ak, av) = a;
+  (bk, bv) = b;
+  if addr_lt(ak, bk) { true } else if addr_lt(bk, ak) { false } else { addr_lt(av, bv) }
+}
+
+/// Iterative merge sort for family `(key_digest, val_digest)` pairs.
+///
+/// ## Params
+/// - [xs]: Unsorted pairs.
+///
+/// ## Returns
+/// Lexicographically sorted pairs.
+local sort_pairs(xs: [(FactAddr, FactAddr)]) -> [(FactAddr, FactAddr)] = if xs.len <= 1 { xs } else {
+  z = (fact_addr_zero(), fact_addr_zero());
+  loop {
+    initial .cur = xs;
+    initial width = 1;
+    while width < xs.len;
+    next_arr = loop {
+      initial pos = 0;
+      initial .out: [(FactAddr, FactAddr)] = [];
+      while pos < xs.len;
+      mid = if pos + width < xs.len then pos + width else xs.len;
+      end = if pos + width * 2 < xs.len then pos + width * 2 else xs.len;
+      out' = loop {
+        initial i = pos;
+        initial j = mid;
+        initial .acc = out;
+        while i < mid || j < end;
+        ai = cur[i] else #outOfBounds -> z;
+        aj = cur[j] else #outOfBounds -> z;
+        if i < mid && (j >= end || !pair_lt(aj, ai)) {
+          acc' = acc.push(ai);
+          i' = i + 1;
+        } else {
+          acc' = acc.push(aj);
+          j' = j + 1;
+        };
+      }.acc;
+      pos' = end;
+    }.out;
+    cur' = next_arr;
+    width' = width * 2;
+  }.cur
+};
+
+/// Finalizes the top [cnt] sequence digests on [res] into one tag-`8` digest.
+///
+/// ## Params
+/// - [res]: Result digest stack.
+/// - [cnt]: Element count.
+///
+/// ## Returns
+/// Updated result stack with combined sequence digest pushed.
+local finish_seq_digest(res: [FactAddr], cnt: int) -> [FactAddr] {
+  start = if res.len >= cnt then res.len - cnt else 0;
+  h0 = kp_fh_u64(kp_fh_tag(fact_hasher_new(fact_domain_value()), 8), cnt);
+  h1 = loop i {
+    initial .hh = h0;
+    while start + i < res.len;
+    hh' = kp_fh_addr(hh, res[start + i] else #outOfBounds -> fact_addr_zero());
+  }.hh;
+  res.slice(0, start).push(fact_hasher_finish(h1))
+}
+
+/// Finalizes the top `cnt * 2` key/value digests on [res] into one sorted tag-`12` family digest.
+///
+/// ## Params
+/// - [res]: Result digest stack.
+/// - [cnt]: Pair count.
+///
+/// ## Returns
+/// Updated result stack with combined family digest pushed.
+local finish_fam_digest(res: [FactAddr], cnt: int) -> [FactAddr] {
+  start = if res.len >= cnt * 2 then res.len - cnt * 2 else 0;
+  raw_pairs = loop i {
+    initial .ps: [(FactAddr, FactAddr)] = [];
+    while i < cnt;
+    kd = res[start + i * 2] else #outOfBounds -> fact_addr_zero();
+    vd = res[start + i * 2 + 1] else #outOfBounds -> fact_addr_zero();
+    ps' = ps.push((kd, vd));
+  }.ps;
+  sorted = sort_pairs(raw_pairs);
+  h0 = kp_fh_u64(kp_fh_tag(fact_hasher_new(fact_domain_value()), 12), sorted.len);
+  h1 = loop i {
+    initial .hh = h0;
+    while i < sorted.len;
+    (kd, vd) = sorted[i] else #outOfBounds -> (fact_addr_zero(), fact_addr_zero());
+    hh' = kp_fh_addr(kp_fh_addr(hh, kd), vd);
+  }.hh;
+  res.slice(0, start).push(fact_hasher_finish(h1))
+}
+
+/// Computes canonical kernel-compatible BLAKE3 digest of [root] (`hash_word_kernel_compat`).
+///
+/// ## Params
+/// - [heap]: Live [RtHeap].
+/// - [root]: Value [Word].
+///
+/// ## Returns
+/// 32-byte [FactAddr] or [#rtErr].
+hash_word_kernel_compat(heap: RtHeap, root: Word) -> FactAddr | RtError = match hash_scalar_word(root) {
+  #none -> {
+    st = loop {
+      initial .work: [HashTask] = [#htEnter(root)];
+      initial .res: [FactAddr] = [];
+      initial .err: RtError | #none = #none;
+      initial .has_err = false;
+      while work.len > 0 && !has_err;
+      (w_rest, task) = work.pop() else #empty -> ([], #htFinishSeq(0));
+      match task {
+        #htEnter(w) -> match hash_scalar_word(w) {
+          #none -> match enter_heap_hash(heap, w, w_rest, res) {
+            #rtErr(e) -> {
+              err' = #rtErr(e);
+              has_err' = true;
+            },
+            (w1, r1) -> {
+              work' = w1;
+              res' = r1;
+            },
+          },
+          d -> {
+            work' = w_rest;
+            res' = res.push(d);
+          },
+        },
+        #htFinishSeq(cnt) -> {
+          work' = w_rest;
+          res' = finish_seq_digest(res, cnt);
+        },
+        #htFinishFam(cnt) -> {
+          work' = w_rest;
+          res' = finish_fam_digest(res, cnt);
+        },
+      };
+    };
+    match st.err {
+      #none -> if st.res.len > 0 { st.res[st.res.len - 1] else #outOfBounds -> fact_addr_zero() } else {
+        fact_addr_zero()
+      },
+      #rtErr(e) -> #rtErr(e),
+    }
+  },
+  d -> d,
+};
+
+/// Hashes up to [prefix_len] keypath steps with `0xA1` framing and reduces modulo [shard_count].
+///
+/// ## Params
+/// - [heap]: Live [RtHeap].
+/// - [steps]: Keypath step words.
+/// - [prefix_len]: Prefix step count.
+/// - [shard_count]: Shard modulus (`0` returns `0`).
+///
+/// ## Returns
+/// Deterministic shard index matching `compute_keypath_shard` bit-for-bit, or [#rtErr].
+local hash_keypath_steps(heap: RtHeap, steps: [Word], prefix_len: int, shard_count: int) -> int | RtError {
+  keep = if prefix_len < steps.len then prefix_len else steps.len;
+  st = loop i {
+    initial .h = kp_fh_u64(kp_fh_tag(fact_hasher_new(fact_domain_value()), 161), keep);
+    initial .err: RtError | #none = #none;
+    initial .has_err = false;
+    while i < keep && !has_err;
+    step = steps[i] else #outOfBounds -> word_unit();
+    match hash_word_kernel_compat(heap, step) {
+      #rtErr(e) -> {
+        err' = #rtErr(e);
+        has_err' = true;
+      },
+      d -> {
+        h' = kp_fh_vclose(kp_fh_addr(kp_fh_vopen(h, 0), d));
+      },
+    };
+  };
+  match st.err {
+    #none -> fact_addr_u64_prefix(fact_hasher_finish(st.h)) mod shard_count else #divByZero -> 0,
+    #rtErr(e) -> #rtErr(e),
+  }
+}
+
+/// Computes deterministic shard index matching `zed_rt::keypath_shard::compute_keypath_shard`.
+///
+/// ## Params
+/// - [heap]: Live [RtHeap].
+/// - [kp]: Keypath word (scalar, `Tuple`, `Array`, `PVecRoot`, `PamSeq`, or single key).
+/// - [prefix_len]: Prefix length to shard on.
+/// - [shard_count]: Total shard count (`<= 0` returns `0`).
+///
+/// ## Returns
+/// Shard index in `0..shard_count` or [#rtErr].
+compute_keypath_shard(heap: RtHeap, kp: Word, prefix_len: int, shard_count: int) -> int
+  | RtError = if shard_count <= 0 { 0 } else if word_is_scalar(kp) {
+  hash_keypath_steps(heap, [kp], prefix_len, shard_count)
+} else {
+  match heap_ptr_of(kp) {
+    #rtErr(e) -> #rtErr(e),
+    addr -> match heap_slot_get(heap, addr) {
+      #rtErr(e) -> #rtErr(e),
+      slot -> {
+        tag = slot.hdr.tag;
+        if tag == obj_tag_tuple() || tag == obj_tag_array() {
+          hash_keypath_steps(heap, slot.words.slice(0, slot.hdr.len), prefix_len, shard_count)
+        } else if tag == obj_tag_pvec_root() {
+          hash_keypath_steps(heap, kp_pvec_items(heap, slot), prefix_len, shard_count)
+        } else if tag == obj_tag_pam_seq() {
+          hash_keypath_steps(heap, kp_pam_seq_items(heap, slot), prefix_len, shard_count)
+        } else { hash_keypath_steps(heap, [kp], prefix_len, shard_count) }
+      },
+    },
+  }
+};

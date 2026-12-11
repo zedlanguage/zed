@@ -1,0 +1,180 @@
+//! Differential probe support for the Rust runtime oracle. This module has no production counterpart.
+
+import rt.bytes.{rt_heap_alloc_bytes};
+
+import rt.cpu_features.{cpu_feat_bits, cpu_tier_masks};
+
+import rt.heap.{heap_can_reuse_slot, heap_dec_rc, heap_new, heap_total_alloc_bytes, rt_heap_live_objects};
+
+import rt.heap_tags.{obj_tag_bytes_slice};
+
+import rt.memo.{memo_limits_unbounded, memo_limits_with_max_entries};
+
+import rt.memo.scope.{
+  memo_scope_enter,
+  memo_scope_exit,
+  memo_scope_is_active,
+  memo_scope_release_all,
+  memo_scope_stack_new,
+  memo_scope_stack_with_limits,
+  memo_scope_stats,
+};
+
+import rt.pmu_abi.{
+  PmuAbiCtx,
+  pmu_abi_close,
+  pmu_abi_heap_alloc_bytes,
+  pmu_abi_heap_live_objects,
+  pmu_abi_open,
+  pmu_abi_start,
+  pmu_abi_stop_read,
+};
+
+import rt.pmu_port.{
+  PmuSample,
+  ScalingInput,
+  max_open_pmu_handles,
+  pack_pmu_handle,
+  pmu_cap_allowed,
+  pmu_check_leak_free,
+  pmu_delta_bytes,
+  pmu_error_to_atom,
+  pmu_eval_scaling,
+  pmu_registry_close,
+  pmu_registry_open,
+  pmu_registry_scripted,
+  pmu_registry_start,
+  pmu_registry_stop_read,
+  pmu_sample_zero,
+  pmu_validate_sample,
+  pmu_verdict_code,
+  unpack_pmu_handle,
+};
+
+import rt.word.{word_as_atom, word_as_int, word_int, word_unit};
+
+import rt.word_atoms.{
+  atom_alloc_failed,
+  atom_empty,
+  atom_invalid_utf8,
+  atom_io_error,
+  atom_not_found,
+  atom_permission_denied,
+  atom_pmu_multiplexed,
+  atom_pmu_unavailable,
+  atom_rate_limited,
+  atom_replay_mismatch,
+};
+
+/// Exercises direct `PmuRegistry` lifecycle helpers and scaling evaluator.
+///
+/// ## Returns
+/// Scaling verdict code (`0` = `#passPreferred`).
+local probe_pmu_registry() -> int {
+  s0 = PmuSample(count: 1000, time_enabled: 500, time_running: 500);
+  _err_a = pmu_error_to_atom(#pmuUnavailable);
+  _pack_ok = unpack_pmu_handle(pack_pmu_handle(0, 1));
+  _cap = pmu_cap_allowed(true, true, false);
+  _val_s = pmu_validate_sample(pmu_sample_zero());
+  _dbytes = pmu_delta_bytes(10, 42);
+  _leak = pmu_check_leak_free(0, 0);
+  _reg_res = match pmu_registry_open(pmu_registry_scripted(false, [#reading(s0)])) {
+    #pmuUnavailable -> 0,
+    #pmuMultiplexed -> 0,
+    (r1, hid) -> match pmu_registry_start(r1, hid) {
+      #pmuUnavailable -> 0,
+      #pmuMultiplexed -> 0,
+      r2 -> match pmu_registry_stop_read(r2, hid) {
+        #pmuUnavailable -> 0,
+        #pmuMultiplexed -> 0,
+        (r3, _) -> match pmu_registry_close(r3, hid) { #pmuUnavailable -> 0, #pmuMultiplexed -> 0, _ -> 1 },
+      },
+    },
+  };
+  pmu_verdict_code(
+    pmu_eval_scaling(
+      ScalingInput(small_work: 1000, large_work: 8000, small_bytes: 100, large_bytes: 800),
+      #linear,
+      #mustAllocate,
+    ),
+  )
+}
+
+/// Exercises `MemoScopeStack`, `CpuFeatBits`/`CpuTierMasks`, and extended failure atoms.
+///
+/// ## Returns
+/// `[active_flag, arm_sve2, x86_v4, aarch64_sve2, atom_sum]`.
+local probe_scope_and_cpu() -> [int] {
+  sc0 = memo_scope_enter(memo_scope_stack_new());
+  sc1 = memo_scope_stack_with_limits(memo_limits_with_max_entries(memo_limits_unbounded(), 16));
+  active_flag = if memo_scope_is_active(sc0) then 1 else 0;
+  _st = memo_scope_stats(sc1);
+  ex1 = memo_scope_exit(sc0, heap_new());
+  _ex2 = memo_scope_release_all(memo_scope_enter(sc1), ex1.heap);
+  fb = cpu_feat_bits();
+  tm = cpu_tier_masks();
+  atom_sum = atom_not_found()
+    + atom_alloc_failed()
+    + atom_invalid_utf8()
+    + atom_permission_denied()
+    + atom_io_error()
+    + atom_replay_mismatch()
+    + atom_empty()
+    + atom_rate_limited()
+    + atom_pmu_unavailable()
+    + atom_pmu_multiplexed();
+  [active_flag, fb.arm_sve2, tm.x86_v4, tm.aarch64_sve2, atom_sum]
+}
+
+/// Exercises PMU registry, C-ABI PMU functions, memo scopes, heap alloc bytes, and CPU tier masks.
+///
+/// ## Returns
+/// Deterministic `[int]` summary vector checked against Rust `zed_rt`.
+probe_pmu() -> [int] {
+  h0 = heap_new();
+  (h1, bw) = match rt_heap_alloc_bytes(h0, [1, 2, 3, 4]) { #rtErr(_) -> (h0, word_unit()), pair -> pair };
+  (h2, bw2) = match rt_heap_alloc_bytes(h1, [5, 6]) { #rtErr(_) -> (h1, word_unit()), pair -> pair };
+  alloc_bytes = heap_total_alloc_bytes(h2);
+  live_now = rt_heap_live_objects(h2);
+  reuse_ok = if heap_can_reuse_slot(h2, bw.payload, obj_tag_bytes_slice(), 0) then 1 else 0;
+  s0 = PmuSample(count: 1000, time_enabled: 500, time_running: 500);
+  s1 = PmuSample(count: 2000, time_enabled: 500, time_running: 250);
+  ctx0 = PmuAbiCtx(
+    has_pmu_cap: true,
+    pmu: pmu_registry_scripted(false, [#reading(s0), #reading(s1)]),
+    heap: h2,
+  );
+  (ctx1, hw) = pmu_abi_open(ctx0);
+  (ctx2, _) = pmu_abi_start(ctx1, hw);
+  (ctx3, cnt_w) = pmu_abi_stop_read(ctx2, hw);
+  (ctx4, _) = pmu_abi_start(ctx3, hw);
+  (ctx5, mux_w) = pmu_abi_stop_read(ctx4, hw);
+  (ctx6, _) = pmu_abi_close(ctx5, hw);
+  hab_w = pmu_abi_heap_alloc_bytes(ctx6);
+  hlo_w = pmu_abi_heap_live_objects(ctx6);
+  (_, denied_w) = pmu_abi_open(ctx6 with { has_pmu_cap = false });
+  h3 = match heap_dec_rc(ctx6.heap, bw2) {
+    #rtErr(_) -> ctx6.heap,
+    h_next -> match heap_dec_rc(h_next, bw) { #rtErr(_) -> h_next, h_fin -> h_fin },
+  };
+  sc = probe_scope_and_cpu();
+  [
+    max_open_pmu_handles(),
+    alloc_bytes,
+    live_now,
+    reuse_ok,
+    match word_as_int(cnt_w) { #none -> -1, v -> v },
+    match word_as_atom(mux_w) { #none -> -1, v -> v },
+    match word_as_int(hab_w) { #none -> -1, v -> v },
+    match word_as_int(hlo_w) { #none -> -1, v -> v },
+    match word_as_atom(denied_w) { #none -> -1, v -> v },
+    probe_pmu_registry(),
+    sc[0] else #outOfBounds -> -1,
+    rt_heap_live_objects(h3),
+    sc[1] else #outOfBounds -> -1,
+    sc[2] else #outOfBounds -> -1,
+    sc[3] else #outOfBounds -> -1,
+    sc[4] else #outOfBounds -> -1,
+    match word_as_int(word_int(1)) { #none -> 0, v -> v },
+  ]
+}

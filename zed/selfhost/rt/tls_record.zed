@@ -1,0 +1,233 @@
+//! Mirrors: crates/zed-rt/src/tls_tcp/record.rs
+
+import rt.tls_tcp.{chacha20_poly1305_open, chacha20_poly1305_seal};
+
+import rt.word_atoms.{u64_max};
+
+/// TLS Alert content type (`21`).
+///
+/// ## Returns
+/// `21`.
+tls_ct_alert() -> int = 21;
+
+/// TLS Handshake content type (`22`).
+///
+/// ## Returns
+/// `22`.
+tls_ct_handshake() -> int = 22;
+
+/// TLS Application Data content type (`23`).
+///
+/// ## Returns
+/// `23`.
+tls_ct_application_data() -> int = 23;
+
+/// Maximum RFC 8446 plaintext fragment length (`16384`).
+///
+/// ## Returns
+/// `16384`.
+max_tls_plaintext() -> int = 16384;
+
+/// Maximum RFC 8446 encrypted ciphertext payload length (`16640`).
+///
+/// ## Returns
+/// `16640`.
+max_tls_ciphertext() -> int = 16640;
+
+/// Fail-closed TLS 1.3 record layer error taxonomy (`TlsTcpError`).
+///
+/// ## Variants
+/// - [#sequenceOverflow]: Sequence counter reached `u64::MAX` (forbids nonce reuse).
+/// - [#invalidRecord]: Malformed header, legacy version, or empty handshake/alert record.
+/// - [#recordOverflow]: Plaintext or ciphertext exceeds RFC 8446 bounds.
+/// - [#badRecordMac]: AEAD authentication failure or invalid inner content type.
+type TlsRecordError = #sequenceOverflow | #invalidRecord | #recordOverflow | #badRecordMac;
+
+/// Stateful per-direction TLS 1.3 record AEAD cipher keys and sequence numbers (`TlsRecordLayer`).
+///
+/// ## Fields
+/// - [write_key]: 32-byte outbound AEAD key.
+/// - [write_iv]: 12-byte outbound static IV.
+/// - [write_seq]: Next outbound sequence number.
+/// - [read_key]: 32-byte inbound AEAD key.
+/// - [read_iv]: 12-byte inbound static IV.
+/// - [read_seq]: Next expected inbound sequence number.
+struct TlsRecordLayer {
+  write_key: [int],
+  write_iv: [int],
+  write_seq: int,
+  read_key: [int],
+  read_iv: [int],
+  read_seq: int,
+}
+
+/// Initializes a [TlsRecordLayer] for one traffic epoch with sequence numbers starting at `0`.
+///
+/// ## Params
+/// - [write_key]: 32-byte write key.
+/// - [write_iv]: 12-byte write IV.
+/// - [read_key]: 32-byte read key.
+/// - [read_iv]: 12-byte read IV.
+///
+/// ## Returns
+/// Fresh [TlsRecordLayer].
+tls_record_layer_new(
+  write_key: [int],
+  write_iv: [int],
+  read_key: [int],
+  read_iv: [int],
+) -> TlsRecordLayer = TlsRecordLayer(write_key:, write_iv:, write_seq: 0, read_key:, read_iv:, read_seq: 0);
+
+/// Computes the RFC 8446 §5.3 per-record 12-byte nonce (`iv XOR be64(seq)`), rejecting `u64::MAX`.
+///
+/// ## Params
+/// - [iv]: 12-byte traffic IV.
+/// - [seq]: Current record sequence number.
+///
+/// ## Returns
+/// 12-byte AEAD nonce or `#sequenceOverflow`.
+tls_record_nonce(iv: [int], seq: int) -> [int] | TlsRecordError = if seq < 0 || seq >= u64_max() {
+  #sequenceOverflow
+} else {
+  loop i {
+    initial .out: [int] = [];
+    while i < 12;
+    iv_b = bitAnd(iv[i] else #outOfBounds -> 0, 255);
+    out' = if i < 4 { out.push(iv_b) } else {
+      d = 11 - i;
+      sh = if d >= 0 then d * 8 else 0;
+      sb = bitAnd(shr(seq, sh), 255);
+      out.push(bitXor(iv_b, sb))
+    };
+  }.out
+};
+
+/// Appends [src] onto [dst] in `O(src.len)`.
+///
+/// ## Params
+/// - [dst]: Owned destination buffer.
+/// - [src]: Source bytes.
+///
+/// ## Returns
+/// Extended byte buffer.
+local append_bs(dst: [int], src: [int]) -> [int] = loop i {
+  initial .out = dst;
+  while i < src.len;
+  out' = out.push(bitAnd(src[i] else #outOfBounds -> 0, 255));
+}.out;
+
+/// Copies `[start, end)` from [buf].
+///
+/// ## Params
+/// - [buf]: Source buffer.
+/// - [start]: Start index.
+/// - [end]: Exclusive end index.
+///
+/// ## Returns
+/// Copied slice.
+local slice_bs(buf: [int], start: int, end: int) -> [int] = loop i {
+  initial .out: [int] = [];
+  while start + i < end;
+  out' = out.push(bitAnd(buf[start + i] else #outOfBounds -> 0, 255));
+}.out;
+
+/// Returns `true` iff [ct] is a valid TLS 1.3 inner content type (`21`, `22`, or `23`).
+///
+/// ## Params
+/// - [ct]: Content type byte.
+///
+/// ## Returns
+/// `true` for alert, handshake, or application data.
+local is_valid_inner_ct(ct: int) -> bool = ct == 21 || ct == 22 || ct == 23;
+
+/// Seals one TLS 1.3 `TLSCiphertext` record matching `TlsRecordLayer::seal_record` byte-for-byte.
+///
+/// ## Params
+/// - [layer]: Owned [TlsRecordLayer].
+/// - [inner_ct]: Inner content type (`21`, `22`, or `23`).
+/// - [plaintext]: Plaintext fragment (`<= 16384` bytes).
+/// - [pad_len]: Optional trailing zero padding length.
+///
+/// ## Returns
+/// `(updated_layer, wire_frame)` or fail-closed [TlsRecordError].
+tls_seal_record(layer: TlsRecordLayer, inner_ct: int, plaintext: [int], pad_len: int) -> (
+  TlsRecordLayer,
+  [int],
+)
+  | TlsRecordError = if !is_valid_inner_ct(inner_ct) { #invalidRecord } else if inner_ct
+  != tls_ct_application_data()
+  && plaintext.len == 0 { #invalidRecord } else if pad_len < 0
+  || plaintext.len > max_tls_plaintext()
+  || plaintext.len + 1 + pad_len > 16385 { #recordOverflow } else {
+  match tls_record_nonce(layer.write_iv, layer.write_seq) {
+    #sequenceOverflow -> #sequenceOverflow,
+    #invalidRecord -> #invalidRecord,
+    #recordOverflow -> #recordOverflow,
+    #badRecordMac -> #badRecordMac,
+    nonce -> {
+      inner0 = append_bs([], plaintext).push(inner_ct);
+      inner = loop i {
+        initial .out = inner0;
+        while i < pad_len;
+        out' = out.push(0);
+      }.out;
+      wire_len = inner.len + 16;
+      hdr = [23, 3, 3, bitAnd(shr(wire_len, 8), 255), bitAnd(wire_len, 255)];
+      match chacha20_poly1305_seal(layer.write_key, nonce, hdr, inner) {
+        #none -> #recordOverflow,
+        (ct, tag) -> {
+          frame = append_bs(append_bs(hdr, ct), tag);
+          (layer with { write_seq = layer.write_seq + 1 }, frame)
+        },
+      }
+    },
+  }
+};
+
+/// Authenticates and decrypts one TLS 1.3 `TLSCiphertext` frame (`TlsRecordLayer::open_record`).
+///
+/// ## Params
+/// - [layer]: Owned [TlsRecordLayer].
+/// - [frame]: Complete 5-byte-framed TLS wire record.
+///
+/// ## Returns
+/// `(updated_layer, inner_content_type, plaintext)` or fail-closed [TlsRecordError].
+tls_open_record(layer: TlsRecordLayer, frame: [int]) -> (TlsRecordLayer, int, [int])
+  | TlsRecordError = if frame.len < 5 { #invalidRecord } else if (frame[0] else #outOfBounds -> 0) != 23
+  || (frame[1] else #outOfBounds -> 0) != 3
+  || (frame[2] else #outOfBounds -> 0) != 3 { #invalidRecord } else {
+  hi = frame[3] else #outOfBounds -> 0;
+  lo = frame[4] else #outOfBounds -> 0;
+  n = bitOr(shl(hi, 8), lo);
+  if n > max_tls_ciphertext() { #recordOverflow } else if frame.len != 5 + n { #invalidRecord } else if n < 17
+    || n > 16401 { #badRecordMac } else {
+    match tls_record_nonce(layer.read_iv, layer.read_seq) {
+      #sequenceOverflow -> #sequenceOverflow,
+      #invalidRecord -> #invalidRecord,
+      #recordOverflow -> #recordOverflow,
+      #badRecordMac -> #badRecordMac,
+      nonce -> {
+        hdr = slice_bs(frame, 0, 5);
+        ct = slice_bs(frame, 5, 5 + n - 16);
+        tag = slice_bs(frame, 5 + n - 16, 5 + n);
+        match chacha20_poly1305_open(layer.read_key, nonce, hdr, ct, tag) {
+          #none -> #badRecordMac,
+          inner -> {
+            pos = loop {
+              initial .idx = inner.len - 1;
+              while idx >= 0 && (inner[idx] else #outOfBounds -> 0) == 0;
+              idx' = idx - 1;
+            }.idx;
+            if pos < 0 { #badRecordMac } else {
+              inner_ct = inner[pos] else #outOfBounds -> 0;
+              if !is_valid_inner_ct(inner_ct) { #badRecordMac } else if pos == 0
+                && inner_ct != tls_ct_application_data() { #invalidRecord } else {
+                (layer with { read_seq = layer.read_seq + 1 }, inner_ct, slice_bs(inner, 0, pos))
+              }
+            }
+          },
+        }
+      },
+    }
+  }
+};

@@ -1,0 +1,215 @@
+//! Mirrors: crates/zed-rt/src/cancel_group/test_aspect_rt.rs
+
+import rt.test_clock.{TestClockRt, test_clock_adjust_ms, test_clock_new, test_clock_with_hang_threshold};
+
+import rt.word_atoms.{mask_u64};
+
+/// Composable test execution aspect (`test_aspect_rt.rs::TestAspect`).
+///
+/// ## Variants
+/// - [#timeout]: Enforce a virtual elapsed-time ceiling in milliseconds.
+/// - [#repeat]: Repeat the test body `count` times (`>= 1`).
+/// - [#seeded]: Fix the deterministic SplitMix64 PRNG root seed.
+type TestAspect = #timeout(int) | #repeat(int) | #seeded(int);
+
+/// Typed failure returned by [test_aspect_run] (`test_aspect_rt.rs::TestAspectError`).
+///
+/// ## Variants
+/// - [#invalidConfig]: Invalid aspect configuration (e.g., `Repeat(0)`).
+/// - [#timeout]: Attempt exceeded virtual timeout `(attempt, elapsed_ms, limit_ms)`.
+/// - [#bodyFailed]: Test body returned an error `(attempt, seed, err_code)`.
+type TestAspectError = #invalidConfig(Utf8String) | #timeout(int, int, int) | #bodyFailed(int, int, int);
+
+/// Per-attempt virtual execution context handed to test bodies (`test_aspect_rt.rs::TestAspectCtx`).
+///
+/// ## Fields
+/// - [clock]: Virtual [TestClockRt].
+/// - [attempt]: Zero-based attempt index.
+/// - [seed]: Deterministic attempt seed derived via SplitMix64.
+/// - [rng_state]: Running SplitMix64 PRNG state.
+/// - [cancelled]: `true` if timeout limit was exceeded during this attempt.
+/// - [has_timeout]: `true` when [timeout_limit_ms] is active.
+/// - [timeout_limit_ms]: Strictest composed virtual timeout in milliseconds.
+struct TestAspectCtx {
+  clock: TestClockRt,
+  attempt: int,
+  seed: int,
+  rng_state: int,
+  cancelled: bool,
+  has_timeout: bool,
+  timeout_limit_ms: int,
+}
+
+/// Summary produced when all composed attempts succeed (`test_aspect_rt.rs::TestAspectReport`).
+///
+/// ## Fields
+/// - [attempts]: Total attempts executed.
+/// - [final_value]: Value returned by the final attempt.
+/// - [total_virtual_ms]: Cumulative virtual milliseconds elapsed across all attempts.
+/// - [seeds_used]: Deterministic seeds used per attempt in execution order.
+struct TestAspectReport { attempts: int, final_value: int, total_virtual_ms: int, seeds_used: [int] }
+
+/// Composable runner binding [TestClockRt], `timeout`, `repeat`, and `seeded` aspects.
+///
+/// ## Fields
+/// - [has_timeout]: `true` when [timeout_limit_ms] is active.
+/// - [timeout_limit_ms]: Strictest composed timeout in milliseconds.
+/// - [repeat_count]: Composed repeat count (`>= 1` when valid).
+/// - [invalid_zero_repeat]: `true` if `#repeat(0)` was composed.
+/// - [base_seed]: Base 64-bit deterministic seed.
+/// - [hang_threshold]: Optional `#clockHang` threshold (`0` = default).
+struct TestAspectRunner {
+  has_timeout: bool,
+  timeout_limit_ms: int,
+  repeat_count: int,
+  invalid_zero_repeat: bool,
+  base_seed: int,
+  hang_threshold: int,
+}
+
+/// Evaluates the exact SplitMix64 finalizer (`test_aspect_rt.rs::splitmix64`).
+///
+/// ## Params
+/// - [x]: Unsigned 64-bit input integer.
+///
+/// ## Returns
+/// Mixed unsigned 64-bit integer.
+splitmix64_mix(x: int) -> int {
+  x0 = mask_u64(x);
+  x1 = mask_u64(bitXor(x0, shr(x0, 30)) * 0xbf58476d1ce4e5b9);
+  x2 = mask_u64(bitXor(x1, shr(x1, 27)) * 0x94d049bb133111eb);
+  mask_u64(bitXor(x2, shr(x2, 31)))
+}
+
+/// Advances [ctx] PRNG state and returns `(updated_ctx, next_u64)` (`TestAspectCtx::next_u64`).
+///
+/// ## Params
+/// - [ctx]: Owned [TestAspectCtx].
+///
+/// ## Returns
+/// Pair `(updated_ctx, rand_u64)`.
+test_aspect_ctx_next_u64(ctx: TestAspectCtx) -> (TestAspectCtx, int) {
+  st = mask_u64(ctx.rng_state + 0x9e3779b97f4a7c15);
+  (ctx with { rng_state = st }, splitmix64_mix(st))
+}
+
+/// Advances virtual time on [ctx] by [delta_ms], cancelling if timeout is exceeded.
+///
+/// ## Params
+/// - [ctx]: Owned [TestAspectCtx].
+/// - [delta_ms]: Virtual time step in milliseconds.
+///
+/// ## Returns
+/// Updated [TestAspectCtx].
+test_aspect_ctx_adjust_ms(ctx: TestAspectCtx, delta_ms: int) -> TestAspectCtx {
+  (c1, _fired) = test_clock_adjust_ms(ctx.clock, delta_ms);
+  over = ctx.has_timeout && c1.now_ms > ctx.timeout_limit_ms;
+  ctx with { clock = c1, cancelled = ctx.cancelled || over }
+}
+
+/// Creates a default single-attempt [TestAspectRunner] with no timeout and seed `0`.
+///
+/// ## Returns
+/// Default [TestAspectRunner].
+test_aspect_runner_new() -> TestAspectRunner = TestAspectRunner(
+  has_timeout: false,
+  timeout_limit_ms: 0,
+  repeat_count: 1,
+  invalid_zero_repeat: false,
+  base_seed: 0,
+  hang_threshold: 0,
+);
+
+/// Composes one [TestAspect] onto [runner] (`TestAspectRunner::with_aspect`).
+///
+/// Multiple timeouts keep the strictest minimum; multiple repeats multiply.
+///
+/// ## Params
+/// - [runner]: Owned [TestAspectRunner].
+/// - [aspect]: [TestAspect] to compose.
+///
+/// ## Returns
+/// Updated [TestAspectRunner].
+test_aspect_with(runner: TestAspectRunner, aspect: TestAspect) -> TestAspectRunner = match aspect {
+  #timeout(lim) -> {
+    next_lim = if runner.has_timeout && runner.timeout_limit_ms < lim then runner.timeout_limit_ms else lim;
+    runner with { has_timeout = true, timeout_limit_ms = next_lim }
+  },
+  #repeat(cnt) -> if cnt <= 0 {
+    runner with { invalid_zero_repeat = true, repeat_count = 0 }
+  } else if runner.invalid_zero_repeat { runner } else {
+    runner with { repeat_count = runner.repeat_count * cnt }
+  },
+  #seeded(s) -> runner with { base_seed = mask_u64(s) },
+};
+
+/// Executes [body] across all composed aspects deterministically (`TestAspectRunner::run`).
+///
+/// ## Params
+/// - [runner]: Configured [TestAspectRunner].
+/// - [body]: Attempt body taking [TestAspectCtx] and returning `(next_ctx, #ok(val) | #err(code))`.
+///
+/// ## Returns
+/// [TestAspectReport] when all attempts succeed, else [TestAspectError].
+test_aspect_run(
+  runner: TestAspectRunner,
+  body: TestAspectCtx -> (TestAspectCtx, #ok(int) | #err(int)),
+) -> TestAspectReport | TestAspectError = if runner.invalid_zero_repeat || runner.repeat_count <= 0 {
+  #invalidConfig("TestAspect::Repeat requires count >= 1")
+} else {
+  st = loop att {
+    initial .seeds: [int] = [];
+    initial .total_ms = 0;
+    initial .last_val = 0;
+    initial .err_kind = 0;
+    initial .err_att = 0;
+    initial .err_a = 0;
+    initial .err_b = 0;
+    while att < runner.repeat_count && err_kind == 0;
+    c0 = if runner.hang_threshold > 0 {
+      test_clock_with_hang_threshold(test_clock_new(), runner.hang_threshold)
+    } else { test_clock_new() };
+    seed = splitmix64_mix(bitXor(runner.base_seed, att));
+    ctx0 = TestAspectCtx(
+      clock: c0,
+      attempt: att,
+      seed:,
+      rng_state: seed,
+      cancelled: false,
+      has_timeout: runner.has_timeout,
+      timeout_limit_ms: runner.timeout_limit_ms,
+    );
+    (ctx1, outcome) = body(ctx0);
+    elapsed = ctx1.clock.now_ms;
+    seeds' = seeds.push(seed);
+    if runner.has_timeout && elapsed > runner.timeout_limit_ms {
+      err_kind' = 1;
+      err_att' = att;
+      err_a' = elapsed;
+      err_b' = runner.timeout_limit_ms;
+    } else {
+      match outcome {
+        #ok(v) -> {
+          total_ms' = total_ms + elapsed;
+          last_val' = v;
+        },
+        #err(code) -> {
+          err_kind' = 2;
+          err_att' = att;
+          err_a' = seed;
+          err_b' = code;
+        },
+      };
+    };
+  };
+  if st.err_kind == 1 { #timeout(st.err_att, st.err_a, st.err_b) } else if st.err_kind == 2 {
+    #bodyFailed(st.err_att, st.err_a, st.err_b)
+  } else {
+    TestAspectReport(
+      attempts: runner.repeat_count,
+      final_value: st.last_val,
+      total_virtual_ms: st.total_ms,
+      seeds_used: st.seeds,
+    )
+  }
+};

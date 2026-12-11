@@ -1,6 +1,6 @@
 //! Differential probe support for the Rust runtime oracle. This module has no production counterpart.
 
-import rt.heap.{heap_dec_rc, heap_live_objects, heap_new};
+import rt.heap.{heap_dec_rc, heap_new, rt_heap_live_objects};
 
 import rt.heap_tags.{obj_tag_pset};
 
@@ -25,7 +25,7 @@ probe_set_read(lo: int, mid: int, hi: int) -> [int] {
             #rtErr(e) -> [-5, e.kind],
             xs -> match heap_dec_rc(d, w) {
               #rtErr(e) -> [-6, e.kind],
-              free -> for x in xs { x.payload }.push(heap_live_objects(free)),
+              free -> for x in xs { x.payload }.push(rt_heap_live_objects(free)),
             },
           },
         },

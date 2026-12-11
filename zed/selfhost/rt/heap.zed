@@ -91,6 +91,15 @@ heap_stats(heap: RtHeap) -> RtStats {
   s with { live_objects = lo, live_bytes = lb, total_frees = s.total_frees + heap.atomic_freed_objects }
 }
 
+/// Returns the number of currently live heap objects (collision-free helper).
+///
+/// ## Params
+/// - [heap]: Runtime heap instance.
+///
+/// ## Returns
+/// Live object count.
+rt_heap_live_objects(heap: RtHeap) -> int = heap_stats(heap).live_objects;
+
 /// Returns the number of currently live heap objects.
 ///
 /// ## Params
@@ -98,7 +107,43 @@ heap_stats(heap: RtHeap) -> RtStats {
 ///
 /// ## Returns
 /// Live object count.
-heap_live_objects(heap: RtHeap) -> int = heap_stats(heap).live_objects;
+heap_live_objects(heap: RtHeap) -> int = rt_heap_live_objects(heap);
+
+/// Returns cumulative heap bytes allocated on [heap] since creation (`RtHeap::total_alloc_bytes`).
+///
+/// ## Params
+/// - [heap]: Runtime heap instance.
+///
+/// ## Returns
+/// Monotonic cumulative allocated byte count.
+heap_total_alloc_bytes(heap: RtHeap) -> int = heap.stats.total_alloc_bytes;
+
+/// Checks whether slot [addr] is eligible for Perceus in-place reuse (`refcount == 1`, `flags == 0`, and
+/// matching layout size for `(target_tag, target_cap)`).
+///
+/// ## Params
+/// - [heap]: Runtime heap instance.
+/// - [addr]: 1-based slot address.
+/// - [target_tag]: Target object tag discriminant.
+/// - [target_cap]: Target allocation capacity.
+///
+/// ## Returns
+/// `true` iff in-place reuse is safe.
+heap_can_reuse_slot(heap: RtHeap, addr: int, target_tag: int, target_cap: int) -> bool = match heap_slot_get(
+  heap,
+  addr,
+) {
+  #rtErr(_) -> false,
+  slot -> if slot.hdr.refcount != 1 || slot.hdr.flags != 0 { false } else {
+    match object_layout(slot.hdr.tag, slot.hdr.cap) {
+      #rtErr(_) -> false,
+      cur_sz -> match object_layout(target_tag, target_cap) {
+        #rtErr(_) -> false,
+        tgt_sz -> cur_sz == tgt_sz,
+      },
+    }
+  },
+};
 
 /// Returns effective live bytes currently accounted to [heap].
 ///
@@ -276,6 +321,7 @@ heap_alloc_raw(heap: RtHeap, hdr: RcHeader, words: [Word], bytes: [int], ints: [
           live_bytes = st.live_bytes + size,
           total_allocs = st.total_allocs + 1,
           peak_live_bytes = peak,
+          total_alloc_bytes = st.total_alloc_bytes + size,
         };
         (h2 with { stats = next_st }, addr)
       },

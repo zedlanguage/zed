@@ -1,0 +1,205 @@
+//! Differential probe support for the Rust runtime oracle. This module has no production counterpart.
+
+import rt.reactive_dag.{
+  ReactiveDag,
+  reactive_dag_compile,
+  reactive_dag_eval_wave,
+  reactive_dag_release,
+  reactive_dag_set_input,
+};
+
+import rt.reactive_dag_eval.{heap_pop_rank, heap_push_rank, lookup_input_slot, memo_insert, memo_lookup};
+
+import rt.reactive_dag_validate.{RtNodeSpec, build_topo_and_dependents, rt_stratum_rank, validate_dag_specs};
+
+import rt.retained_port.{plan_port_retention};
+
+import rt.retained_port_types.{
+  PortSiteCandidate,
+  PortStratum,
+  port_profile_balanced,
+  port_profile_throughput,
+  port_profile_tiny,
+};
+
+/// Builds a 5-node test `ReactiveDag` covering `Static`, `InitOnce`, `Dynamic`, clamp cutoff, and memo.
+///
+/// ## Returns
+/// Dense `[RtNodeSpec]` array.
+local sample_dag_specs() -> [RtNodeSpec] = [
+  RtNodeSpec(
+    id: 0,
+    stratum: #stratumStatic,
+    action: #evalDirect,
+    op: #opConst(10),
+    inputs: [],
+    is_secret: false,
+    is_untrusted: false,
+  ),
+  RtNodeSpec(
+    id: 1,
+    stratum: #stratumInitOnce,
+    action: #evalDirect,
+    op: #opInputSlot(0),
+    inputs: [],
+    is_secret: false,
+    is_untrusted: false,
+  ),
+  RtNodeSpec(
+    id: 2,
+    stratum: #stratumDynamic,
+    action: #evalDirect,
+    op: #opInputSlot(1),
+    inputs: [],
+    is_secret: false,
+    is_untrusted: false,
+  ),
+  RtNodeSpec(
+    id: 3,
+    stratum: #stratumDynamic,
+    action: #memoCheckpoint,
+    op: #opClamp(0, 5),
+    inputs: [2],
+    is_secret: false,
+    is_untrusted: false,
+  ),
+  RtNodeSpec(
+    id: 4,
+    stratum: #stratumDynamic,
+    action: #evalDirect,
+    op: #opAdd,
+    inputs: [0, 1, 3],
+    is_secret: false,
+    is_untrusted: false,
+  ),
+];
+
+/// Runs the Rule-6 cross-port retention planner over clean + `#secret` candidates.
+///
+/// ## Returns
+/// `[retained_count, total_resources, digest_b0, digest_b1]`.
+local probe_retained_plan() -> [int] {
+  c_ok = PortSiteCandidate(
+    site_id: 1,
+    port_id: 7,
+    adapter_verified: true,
+    static_stratum: PortStratum(tier: 0, depth: 0),
+    dynamic_stratum: PortStratum(tier: 3, depth: 0),
+    hot_stratum: PortStratum(tier: 4, depth: 0),
+    safety: #clean,
+    expected_waves: 100,
+    change_prob_ppm: 100000,
+    cost_immediate: 500,
+    cost_retain: 1000,
+    cost_patch: 50,
+    cost_invoke: 20,
+    resource_cost: 16,
+  );
+  c_sec = c_ok with { site_id = 2, safety = #secret };
+  plan = plan_port_retention([c_ok, c_sec], port_profile_balanced());
+  _pt = port_profile_tiny();
+  _pth = port_profile_throughput();
+  [
+    plan.retained_site_count,
+    plan.total_resources_allocated,
+    plan.plan_digest[0] else #outOfBounds -> -1,
+    plan.plan_digest[1] else #outOfBounds -> -1,
+  ]
+}
+
+/// Evaluates initial + incremental waves and fail-closed `InitOnce`/`dagReleased` guards.
+///
+/// ## Params
+/// - [d0]: Compiled [ReactiveDag].
+///
+/// ## Returns
+/// `(out0, out1, cut1, init_rej, rel_rej)`.
+local run_dag_waves(d0: ReactiveDag) -> (int, int, int, int, int) {
+  d1 = match reactive_dag_set_input(d0, 0, 20) {
+    #emptyDag -> d0,
+    #nonDenseNodeId -> d0,
+    #nodeOutOfBounds -> d0,
+    #securityViolation -> d0,
+    #stratumViolation -> d0,
+    #cycleDetected -> d0,
+    #initOnceAlreadyBound -> d0,
+    #inputMutationAfterInit -> d0,
+    #missingInput -> d0,
+    #dagPoisoned -> d0,
+    #dagReleased -> d0,
+    d -> d,
+  };
+  match reactive_dag_eval_wave(d1, [(1, 3)]) {
+    (d2, ys0, _) -> match reactive_dag_eval_wave(d2, [(1, 9)]) {
+      (d3, ys1, _) -> match reactive_dag_eval_wave(d3, [(1, 99)]) {
+        (d4, _, tel2) -> {
+          ir = match reactive_dag_eval_wave(d4, [(0, 1)]) { #initOnceAlreadyBound -> 1, _ -> 0 };
+          rr = match reactive_dag_eval_wave(reactive_dag_release(d4), [(1, 2)]) { #dagReleased -> 1, _ -> 0 };
+          (ys0[0] else #outOfBounds -> -1, ys1[0] else #outOfBounds -> -1, tel2.cutoff_hits, ir, rr)
+        },
+        _ -> (-1, -1, -1, 0, 0),
+      },
+      _ -> (-1, -1, -1, 0, 0),
+    },
+    _ -> (-1, -1, -1, 0, 0),
+  }
+}
+
+/// Exercises `ReactiveDag` (static, InitOnce, cutoff, memo, cycle/secret checks) and Rule-6 planner.
+///
+/// ## Returns
+/// Deterministic `[int]` summary vector checked against Rust `reactive_dag` and `retained_port`.
+probe_reactive() -> [int] {
+  specs = sample_dag_specs();
+  _v = validate_dag_specs(specs, [4]);
+  _t = build_topo_and_dependents(specs);
+  _r = rt_stratum_rank(#stratumDynamic);
+  _hp = heap_pop_rank(heap_push_rank([], (1, 2)));
+  _lu = lookup_input_slot([(0, 1)], 0);
+  _ml = memo_lookup(memo_insert([], 4, 3, 9, 5), 3, 9);
+  (out0, out1, cut1, init_rej, rel_rej) = match reactive_dag_compile(specs, [4], 8) {
+    #emptyDag -> (-1, -1, -1, 0, 0),
+    #nonDenseNodeId -> (-1, -1, -1, 0, 0),
+    #nodeOutOfBounds -> (-1, -1, -1, 0, 0),
+    #securityViolation -> (-1, -1, -1, 0, 0),
+    #stratumViolation -> (-1, -1, -1, 0, 0),
+    #cycleDetected -> (-1, -1, -1, 0, 0),
+    #initOnceAlreadyBound -> (-1, -1, -1, 0, 0),
+    #inputMutationAfterInit -> (-1, -1, -1, 0, 0),
+    #missingInput -> (-1, -1, -1, 0, 0),
+    #dagPoisoned -> (-1, -1, -1, 0, 0),
+    #dagReleased -> (-1, -1, -1, 0, 0),
+    d0 -> run_dag_waves(d0),
+  };
+  sec_bad = match reactive_dag_compile(
+    [
+      RtNodeSpec(
+        id: 0,
+        stratum: #stratumDynamic,
+        action: #memoCheckpoint,
+        op: #opConst(1),
+        inputs: [],
+        is_secret: true,
+        is_untrusted: false,
+      ),
+    ],
+    [0],
+    4,
+  ) {
+    #securityViolation -> 1,
+    _ -> 0,
+  };
+  rp = probe_retained_plan();
+  [
+    out0,
+    out1,
+    cut1,
+    init_rej,
+    rel_rej,
+    sec_bad,
+    rp[0] else #outOfBounds -> -1,
+    rp[1] else #outOfBounds -> -1,
+    rp[2] else #outOfBounds -> -1,
+    rp[3] else #outOfBounds -> -1,
+  ]
+}

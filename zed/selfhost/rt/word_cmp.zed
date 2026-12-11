@@ -6,13 +6,23 @@ import rt.heap_coll.{slot_read_pmap_node, slot_read_range};
 
 import rt.heap_raw.{RtHeap, heap_slot_at_known_address};
 
-import rt.heap_tags.{RtErr, RtError, obj_tag_closure, obj_tag_pset, obj_tag_tuple};
+import rt.heap_tags.{
+  RtErr,
+  RtError,
+  obj_tag_bytes_buf,
+  obj_tag_bytes_slice,
+  obj_tag_closure,
+  obj_tag_pset,
+  obj_tag_rope_concat,
+  obj_tag_rope_leaf,
+  obj_tag_tuple,
+};
 
 import rt.interval_set.{heap_cmp_interval_sets};
 
 import rt.range.{cmp_range_bodies};
 
-import rt.word.{Word, word_as_atom, word_as_f64_bits, word_as_int, word_raw_eq, word_unit};
+import rt.word.{Word, word_as_atom, word_as_f64_bits, word_as_int, word_is_heap_ptr, word_raw_eq, word_unit};
 
 import rt.word_atoms.{Ord, cmp_int};
 
@@ -359,10 +369,37 @@ local cmp_words_worklist(heap: RtHeap, a: Word, b: Word) -> Ord | RtError {
   if done.has_err then #rtErr(done.err_val) else done.ord
 }
 
+/// Zero-allocation fast path comparing two leaf heap words (`Rope` or `Bytes`) directly without allocating
+/// [CmpState], [PtrSet], or a comparison worklist (`word_cmp.rs::try_cmp_leaf_heap`).
+///
+/// ## Params
+/// - [heap]: Runtime heap instance.
+/// - [a]: Left word.
+/// - [b]: Right word.
+///
+/// ## Returns
+/// Direct [Ord] for `(Rope, Rope)` / `(Bytes, Bytes)`, `#none` for other pairs, or [#rtErr].
+local try_cmp_leaf_heap(heap: RtHeap, a: Word, b: Word) -> Ord | #none | RtError = if !word_is_heap_ptr(a)
+  || !word_is_heap_ptr(b) { #none } else {
+  match inspect_heap_word(heap, a) {
+    #rtErr(e) -> #rtErr(e),
+    (pa, ta) -> match inspect_heap_word(heap, b) {
+      #rtErr(e) -> #rtErr(e),
+      (pb, tb) -> if (ta == obj_tag_rope_leaf() || ta == obj_tag_rope_concat())
+        && (tb == obj_tag_rope_leaf() || tb == obj_tag_rope_concat()) { cmp_ropes(heap, pa, pb) } else if (ta
+        == obj_tag_bytes_buf()
+        || ta == obj_tag_bytes_slice())
+        && (tb == obj_tag_bytes_buf() || tb == obj_tag_bytes_slice()) {
+        cmp_byte_slices(heap_bytes_slice_from_ptr(heap, pa), heap_bytes_slice_from_ptr(heap, pb))
+      } else { #none },
+    },
+  }
+};
+
 /// Compares two live [Word] values under Zed's canonical structural total order.
 ///
-/// Iterative (`O(1)` native stack) with zero-allocation fast paths for scalars and DAG equal-pair memoization
-/// for shared structures.
+/// Iterative (`O(1)` native stack) with zero-allocation fast paths for scalars and leaf `Rope`/`Bytes` values
+/// plus DAG equal-pair memoization for shared compound structures.
 ///
 /// ## Params
 /// - [heap]: Runtime heap instance.
@@ -376,7 +413,11 @@ heap_cmp_words(heap: RtHeap, a: Word, b: Word) -> Ord | RtError = if word_raw_eq
 } else {
   match word_as_int(a) {
     #none -> match word_as_f64_bits(a) {
-      #none -> cmp_words_worklist(heap, a, b),
+      #none -> match try_cmp_leaf_heap(heap, a, b) {
+        #none -> cmp_words_worklist(heap, a, b),
+        #rtErr(e) -> #rtErr(e),
+        ord -> ord,
+      },
       fa -> match word_as_f64_bits(b) {
         #none -> cmp_words_worklist(heap, a, b),
         fb -> f64_bits_total_cmp(fa, fb),

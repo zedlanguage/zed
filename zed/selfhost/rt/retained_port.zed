@@ -1,0 +1,361 @@
+//! Mirrors: crates/zed-rt/src/retained_port/planner.rs
+
+import hash.blake3.{blake3_hash};
+
+import rt.memo.framing.{push_le_bytes, str_to_utf8_bytes};
+
+import rt.retained_port_types.{
+  PortRetentionAction,
+  PortRetentionDecision,
+  PortRetentionPlan,
+  PortRetentionProfile,
+  PortSiteCandidate,
+  cmp_port_stratum,
+  empty_port_candidate,
+  empty_port_decision,
+  join_port_stratum,
+  port_action_immediate,
+};
+
+import rt.word_atoms.{u64_max};
+
+/// Internal eligible candidate prepared for deterministic density sorting.
+///
+/// ## Fields
+/// - [input_idx]: Original index in `candidates`.
+/// - [site_id]: Call-site identifier.
+/// - [density_quot]: `floor(lhs_scaled / resource_cost)`.
+/// - [density_rem]: `lhs_scaled % resource_cost`.
+/// - [resource_cost]: External resource cost `M_port`.
+/// - [action]: Admissible retained [PortRetentionAction].
+local struct EligibleCand {
+  input_idx: int,
+  site_id: int,
+  density_quot: int,
+  density_rem: int,
+  resource_cost: int,
+  action: PortRetentionAction,
+}
+
+/// Per-port resource and untrusted handle consumption entry.
+///
+/// ## Fields
+/// - [port_id]: Port identifier.
+/// - [resources]: Allocated resource units on this port.
+/// - [untrusted]: Count of retained `#untrusted` handles on this port.
+local struct PortUsage { port_id: int, resources: int, untrusted: int }
+
+/// Placeholder [EligibleCand] for bounds guards.
+///
+/// ## Returns
+/// Sentinel [EligibleCand].
+local empty_elig() -> EligibleCand = EligibleCand(
+  input_idx: 0,
+  site_id: 0,
+  density_quot: 0,
+  density_rem: 0,
+  resource_cost: 1,
+  action: port_action_immediate(),
+);
+
+/// Evaluates one [PortSiteCandidate], returning `(decision, maybe_eligible)`.
+///
+/// ## Params
+/// - [idx]: Input index.
+/// - [c]: Candidate metadata.
+/// - [prof]: Active [PortRetentionProfile].
+///
+/// ## Returns
+/// Initial immediate decision plus optional [EligibleCand] when profitable and valid.
+local eval_candidate(idx: int, c: PortSiteCandidate, prof: PortRetentionProfile) -> (
+  PortRetentionDecision,
+  EligibleCand | #none,
+) {
+  base = PortRetentionDecision(
+    site_id: c.site_id,
+    port_id: c.port_id,
+    action: port_action_immediate(),
+    reject_tag: 0,
+    net_cycles_saved: 0,
+    resources_allocated: 0,
+  );
+  if !c.adapter_verified { (base with { reject_tag = 1 }, #none) } else if c.safety == #secret {
+    (base with { reject_tag = 2 }, #none)
+  } else if c.resource_cost <= 0 { (base with { reject_tag = 5 }, #none) } else if c.change_prob_ppm < 0
+    || c.change_prob_ppm > 1000000 { (base with { reject_tag = 6 }, #none) } else if c.static_stratum.tier
+    > 2 { (base with { reject_tag = 3 }, #none) } else if cmp_port_stratum(
+    c.static_stratum,
+    join_port_stratum(c.dynamic_stratum, c.hot_stratum),
+  )
+    >= 0 { (base with { reject_tag = 4 }, #none) } else {
+    ppm = 1000000;
+    per_wave_ppm = c.cost_immediate * ppm - c.cost_invoke * ppm - c.change_prob_ppm * c.cost_patch;
+    lhs_scaled = c.expected_waves * per_wave_ppm - c.cost_retain * ppm;
+    saved0 = if lhs_scaled > 0 then lhs_scaled div 1000000 else 0;
+    saved = if saved0 > u64_max() then u64_max() else saved0;
+    rhs_scaled = prof.mem_weight * c.resource_cost * ppm;
+    if prof.mem_weight >= u64_max() || lhs_scaled <= rhs_scaled {
+      (base with { reject_tag = 7, net_cycles_saved = saved }, #none)
+    } else {
+      act = if c.static_stratum.tier == 0 {
+        PortRetentionAction(act_tag: 0, loop_depth: 0)
+      } else if c.static_stratum.tier == 1 { PortRetentionAction(act_tag: 1, loop_depth: 0) } else {
+        PortRetentionAction(act_tag: 2, loop_depth: c.static_stratum.depth)
+      };
+      elig = EligibleCand(
+        input_idx: idx,
+        site_id: c.site_id,
+        density_quot: lhs_scaled div c.resource_cost else #divByZero -> 0,
+        density_rem: lhs_scaled mod c.resource_cost else #divByZero -> 0,
+        resource_cost: c.resource_cost,
+        action: act,
+      );
+      (base with { net_cycles_saved = saved }, elig)
+    }
+  }
+}
+
+/// Returns `true` iff [a] ranks strictly before [b] in Rule-6 knapsack order.
+///
+/// ## Params
+/// - [a]: Left eligible candidate.
+/// - [b]: Right eligible candidate.
+///
+/// ## Returns
+/// `true` if `a` precedes `b`.
+local eligible_before(a: EligibleCand, b: EligibleCand) -> bool = if a.density_quot != b.density_quot {
+  a.density_quot > b.density_quot
+} else {
+  lhs = a.density_rem * b.resource_cost;
+  rhs = b.density_rem * a.resource_cost;
+  if lhs != rhs { lhs > rhs } else if a.site_id != b.site_id { a.site_id < b.site_id } else {
+    a.input_idx < b.input_idx
+  }
+};
+
+/// Sorts [xs] in deterministic Rule-6 knapsack density order via iterative merge sort.
+///
+/// ## Params
+/// - [xs]: Unsorted eligible candidates.
+///
+/// ## Returns
+/// Sorted eligible candidates.
+local sort_eligible(xs: [EligibleCand]) -> [EligibleCand] = if xs.len <= 1 { xs } else {
+  loop {
+    initial .cur = xs;
+    initial width = 1;
+    while width < xs.len;
+    next_arr = loop {
+      initial pos = 0;
+      initial .out: [EligibleCand] = [];
+      while pos < xs.len;
+      mid = if pos + width < xs.len then pos + width else xs.len;
+      end = if pos + width * 2 < xs.len then pos + width * 2 else xs.len;
+      out' = loop {
+        initial i = pos;
+        initial j = mid;
+        initial .acc = out;
+        while i < mid || j < end;
+        ei = cur[i] else #outOfBounds -> empty_elig();
+        ej = cur[j] else #outOfBounds -> empty_elig();
+        if i < mid && (j >= end || !eligible_before(ej, ei)) {
+          acc' = acc.push(ei);
+          i' = i + 1;
+        } else {
+          acc' = acc.push(ej);
+          j' = j + 1;
+        };
+      }.acc;
+      pos' = end;
+    }.out;
+    cur' = next_arr;
+    width' = width * 2;
+  }.cur
+};
+
+/// Finds index of [port_id] in [usages], or `-1` if absent.
+///
+/// ## Params
+/// - [usages]: Per-port usage list.
+/// - [port_id]: Target port ID.
+///
+/// ## Returns
+/// Matching index or `-1`.
+local find_port_usage(usages: [PortUsage], port_id: int) -> int = loop i {
+  initial .found = -1;
+  while i < usages.len && found < 0;
+  u = usages[i] else #outOfBounds -> PortUsage(port_id: -1, resources: 0, untrusted: 0);
+  if u.port_id == port_id {
+    found' = i;
+  };
+}.found;
+
+/// Applies per-port resource and `#untrusted` caps in knapsack priority order.
+///
+/// ## Params
+/// - [cands]: Original site candidates.
+/// - [elig]: Density-sorted eligible candidates.
+/// - [prof]: Active [PortRetentionProfile].
+/// - [decs]: Mutable decision table in input order.
+///
+/// ## Returns
+/// `(updated_decisions, total_resources_allocated, retained_site_count)`.
+local apply_knapsack(
+  cands: [PortSiteCandidate],
+  elig: [EligibleCand],
+  prof: PortRetentionProfile,
+  decs: [PortRetentionDecision],
+) -> ([PortRetentionDecision], int, int) {
+  empty_u = PortUsage(port_id: -1, resources: 0, untrusted: 0);
+  st = loop i {
+    initial .ds = decs;
+    initial .usages: [PortUsage] = [];
+    initial .tot_res = 0;
+    initial .ret_cnt = 0;
+    while i < elig.len;
+    e = elig[i] else #outOfBounds -> empty_elig();
+    cand = cands[e.input_idx] else #outOfBounds -> empty_port_candidate();
+    uidx = find_port_usage(usages, cand.port_id);
+    u = if uidx >= 0 { usages[uidx] else #outOfBounds -> empty_u } else {
+      PortUsage(port_id: cand.port_id, resources: 0, untrusted: 0)
+    };
+    dec = ds[e.input_idx] else #outOfBounds -> empty_port_decision();
+    if cand.safety == #untrusted && u.untrusted >= prof.max_untrusted_handles {
+      ds' = ds.set(e.input_idx, dec with { reject_tag = 8 }) else #outOfBounds -> ds;
+    } else if u.resources + e.resource_cost > prof.port_resource_budget {
+      ds' = ds.set(e.input_idx, dec with { reject_tag = 9 }) else #outOfBounds -> ds;
+    } else {
+      next_u = u with {
+        resources = u.resources + e.resource_cost,
+        untrusted = if cand.safety == #untrusted then u.untrusted + 1 else u.untrusted,
+      };
+      usages' = if uidx >= 0 { usages.set(uidx, next_u) else #outOfBounds -> usages } else {
+        usages.push(next_u)
+      };
+      next_d = dec with { action = e.action, reject_tag = 0, resources_allocated = e.resource_cost };
+      ds' = ds.set(e.input_idx, next_d) else #outOfBounds -> ds;
+      tot_res' = tot_res + e.resource_cost;
+      ret_cnt' = ret_cnt + 1;
+    };
+  };
+  (st.ds, st.tot_res, st.ret_cnt)
+}
+
+/// Returns `true` iff [a] precedes [b] by canonical digest key `(site_id, port_id, res)`.
+///
+/// ## Params
+/// - [a]: Left decision.
+/// - [b]: Right decision.
+///
+/// ## Returns
+/// `true` when `a < b`.
+local decision_key_lt(a: PortRetentionDecision, b: PortRetentionDecision) -> bool = if a.site_id
+  != b.site_id { a.site_id < b.site_id } else if a.port_id != b.port_id { a.port_id < b.port_id } else {
+  a.resources_allocated < b.resources_allocated
+};
+
+/// Sorts [ds] by canonical digest key `(site_id, port_id, resources_allocated)`.
+///
+/// ## Params
+/// - [ds]: Decisions to sort.
+///
+/// ## Returns
+/// Canonically sorted decisions.
+local sort_decisions(ds: [PortRetentionDecision]) -> [PortRetentionDecision] = if ds.len <= 1 { ds } else {
+  loop {
+    initial .cur = ds;
+    initial width = 1;
+    while width < ds.len;
+    next_arr = loop {
+      initial pos = 0;
+      initial .out: [PortRetentionDecision] = [];
+      while pos < ds.len;
+      mid = if pos + width < ds.len then pos + width else ds.len;
+      end = if pos + width * 2 < ds.len then pos + width * 2 else ds.len;
+      out' = loop {
+        initial i = pos;
+        initial j = mid;
+        initial .acc = out;
+        while i < mid || j < end;
+        di = cur[i] else #outOfBounds -> empty_port_decision();
+        dj = cur[j] else #outOfBounds -> empty_port_decision();
+        if i < mid && (j >= end || !decision_key_lt(dj, di)) {
+          acc' = acc.push(di);
+          i' = i + 1;
+        } else {
+          acc' = acc.push(dj);
+          j' = j + 1;
+        };
+      }.acc;
+      pos' = end;
+    }.out;
+    cur' = next_arr;
+    width' = width * 2;
+  }.cur
+};
+
+/// Computes canonical BLAKE3 plan digest matching `compute_plan_digest` byte-for-byte.
+///
+/// ## Params
+/// - [prof]: Active [PortRetentionProfile].
+/// - [decs]: Planned [PortRetentionDecision]s.
+///
+/// ## Returns
+/// 32-byte BLAKE3 digest.
+local compute_plan_digest(prof: PortRetentionProfile, decs: [PortRetentionDecision]) -> [int] {
+  tag = str_to_utf8_bytes("zed.rt.retained_port.plan.v1");
+  b0 = push_le_bytes([], tag.len, 8);
+  b1 = loop k {
+    initial .out = b0;
+    while k < tag.len;
+    out' = out.push(tag[k] else #outOfBounds -> 0);
+  }.out;
+  b2 = push_le_bytes(b1, prof.port_resource_budget, 8);
+  b3 = push_le_bytes(b2, prof.mem_weight, 8);
+  b4 = push_le_bytes(b3, prof.max_untrusted_handles, 8);
+  sorted = sort_decisions(decs);
+  b5 = push_le_bytes(b4, sorted.len, 8);
+  full = loop i {
+    initial .buf = b5;
+    while i < sorted.len;
+    d = sorted[i] else #outOfBounds -> empty_port_decision();
+    t1 = push_le_bytes(buf, d.site_id, 4);
+    t2 = push_le_bytes(t1, d.port_id, 4);
+    t3 = t2.push(d.action.act_tag);
+    t4 = push_le_bytes(t3, d.action.loop_depth, 2);
+    t5 = t4.push(d.reject_tag);
+    t6 = push_le_bytes(t5, d.net_cycles_saved, 8);
+    buf' = push_le_bytes(t6, d.resources_allocated, 8);
+  }.buf;
+  blake3_hash(full)
+}
+
+/// Solves Rule-6 resource-bounded cross-port retention admission deterministically in `O(N log N)`.
+///
+/// ## Params
+/// - [candidates]: Site candidates to evaluate.
+/// - [profile]: Active [PortRetentionProfile].
+///
+/// ## Returns
+/// Complete [PortRetentionPlan] with byte-identical BLAKE3 `plan_digest`.
+plan_port_retention(candidates: [PortSiteCandidate], profile: PortRetentionProfile) -> PortRetentionPlan {
+  init = loop i {
+    initial .decs: [PortRetentionDecision] = [];
+    initial .elig: [EligibleCand] = [];
+    while i < candidates.len;
+    c = candidates[i] else #outOfBounds -> empty_port_candidate();
+    (d, maybe_e) = eval_candidate(i, c, profile);
+    decs' = decs.push(d);
+    elig' = match maybe_e { #none -> elig, e -> elig.push(e) };
+  };
+  sorted_elig = sort_eligible(init.elig);
+  (final_decs, tot_res, ret_cnt) = apply_knapsack(candidates, sorted_elig, profile, init.decs);
+  digest = compute_plan_digest(profile, final_decs);
+  PortRetentionPlan(
+    profile:,
+    decisions: final_decs,
+    total_resources_allocated: tot_res,
+    retained_site_count: ret_cnt,
+    plan_digest: digest,
+  )
+}

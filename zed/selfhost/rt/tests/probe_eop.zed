@@ -1,0 +1,158 @@
+//! Differential probe support for the Rust runtime oracle. This module has no production counterpart.
+
+import rt.cancel_group.{
+  cancel_group_cancel,
+  cancel_group_claim_winner,
+  cancel_group_delay_virtual,
+  cancel_group_disarm_hook,
+  cancel_group_new,
+  cancel_group_on_interrupt,
+  cancel_group_race_virtual,
+};
+
+import rt.sync_ref.{
+  UpdaterEffectContract,
+  contract_is_pure,
+  contract_pure,
+  contract_require_pure_for_cas,
+  ref_grant_allowed,
+  ref_grant_denied,
+  sync_ref_get_snapshot,
+  sync_ref_modify_effect,
+  sync_ref_new,
+  sync_ref_update_pure,
+};
+
+import rt.test_aspect.{
+  TestAspectCtx,
+  splitmix64_mix,
+  test_aspect_ctx_adjust_ms,
+  test_aspect_ctx_next_u64,
+  test_aspect_run,
+  test_aspect_runner_new,
+  test_aspect_with,
+};
+
+import rt.test_clock.{
+  default_hang_poll_threshold,
+  test_clock_adjust_ms,
+  test_clock_adjust_to_next,
+  test_clock_cancel_timer,
+  test_clock_new,
+  test_clock_poll_timer,
+  test_clock_schedule_after,
+  test_clock_with_hang_threshold,
+  test_clock_with_start_ms,
+};
+
+/// Exercises `TestClockRt` and `CancelGroup` virtual delay/race/interrupt hooks.
+///
+/// ## Returns
+/// `[hang_thresh, p1_ok, hang_hit, next_ms, now_ms, dis_ok, del_ms, win_val, cancelled_len, root_c]`.
+local probe_clock_and_cancel() -> [int] {
+  clk0 = test_clock_with_hang_threshold(test_clock_with_start_ms(10), 2);
+  (clk1, tid1) = test_clock_schedule_after(clk0, 50, false);
+  (clk2, tid2) = test_clock_schedule_after(clk1, 20, false);
+  (clk3, _) = test_clock_cancel_timer(clk2, tid1);
+  (clk4, p1_ok) = match test_clock_poll_timer(clk3, tid2) {
+    #clockHang(_, _, _) -> (clk3, 0),
+    #unknownTimer(_) -> (clk3, 0),
+    (nc, pol) -> (nc, match pol { #pending(_) -> 1, #fired(_) -> 0, #cancelled -> 0 }),
+  };
+  (clk5, hang_hit) = match test_clock_poll_timer(clk4, tid2) {
+    #clockHang(_, _, _) -> (clk4, 1),
+    #unknownTimer(_) -> (clk4, 0),
+    (nc, _) -> (nc, 0),
+  };
+  (clk6, fired_next) = test_clock_adjust_to_next(clk5);
+  next_ms = match fired_next { #none -> -1, f -> f.fire_at_ms };
+  (clk7, _) = test_clock_adjust_ms(clk6, 5);
+  g0 = cancel_group_new(3);
+  (g1, h1) = cancel_group_on_interrupt(g0, 99);
+  (g2, dis_ok) = cancel_group_disarm_hook(g1, h1);
+  (g3, _) = cancel_group_on_interrupt(g2, 77);
+  (clk8, del_ms) = match cancel_group_delay_virtual(g3, test_clock_new(), 15) {
+    #clockHang(_, _, _) -> (test_clock_new(), -2),
+    #unknownTimer(_) -> (test_clock_new(), -3),
+    (nc, dout) -> (nc, match dout { #completed(_, ms) -> ms, #cancelled(_) -> -1 }),
+  };
+  (g5, _clk9, race_out) = cancel_group_race_virtual(g3, clk8, [#err(1), #ok(42, 7), #ok(99, 10)]);
+  win_val = match race_out { #won(_, v, _) -> v, #allFailed(_) -> -1, #cancelled -> -2, #empty -> -3 };
+  cancelled_cnt = loop i {
+    initial .cnt = 0;
+    while i < g5.lane_cancelled.len;
+    if g5.lane_cancelled[i] else #outOfBounds -> false {
+      cnt' = cnt + 1;
+    };
+  }.cnt;
+  (g6, _cl) = cancel_group_claim_winner(cancel_group_new(2), 1);
+  g7 = cancel_group_cancel(g6);
+  [
+    default_hang_poll_threshold(),
+    p1_ok,
+    hang_hit,
+    next_ms,
+    clk7.now_ms,
+    if dis_ok then 1 else 0,
+    del_ms,
+    win_val,
+    cancelled_cnt,
+    if g7.root_cancelled then 1 else 0,
+  ]
+}
+
+/// Exercises `TestClockRt`, `CancelGroup`, `SyncRefHandle`, and `TestAspectRunner`.
+///
+/// ## Returns
+/// Deterministic `[int]` summary vector checked against finalized Rust EOP runtime.
+probe_eop() -> [int] {
+  cc = probe_clock_and_cancel();
+  r0 = sync_ref_new(10, ref_grant_allowed("eop"));
+  (r1, cas_cur) = match sync_ref_update_pure(r0, contract_pure(), (v: int) -> v + 5) {
+    #effectfulUpdaterForbiddenInCas(_, _) -> (r0, -1),
+    #capabilityDenied(_) -> (r0, -2),
+    (nr, out) -> (nr, out.current),
+  };
+  impure_rej = match contract_require_pure_for_cas(
+    UpdaterEffectContract(reads_external: true, writes_external: false),
+  ) {
+    #effectfulUpdaterForbiddenInCas(_, _) -> 1,
+    #capabilityDenied(_) -> 0,
+    _ -> 0,
+  };
+  eff_out = match sync_ref_modify_effect(r1, (v: int) -> (v * 2, v + 1)) {
+    #effectfulUpdaterForbiddenInCas(_, _) -> -1,
+    #capabilityDenied(_) -> -2,
+    (_, o) -> o.output,
+  };
+  deny_snap = match sync_ref_get_snapshot(sync_ref_new(1, ref_grant_denied("no"))) {
+    #capabilityDenied(_) -> 1,
+    #effectfulUpdaterForbiddenInCas(_, _) -> 0,
+    _ -> 0,
+  };
+  runner = test_aspect_with(
+    test_aspect_with(test_aspect_with(test_aspect_runner_new(), #timeout(100)), #repeat(3)),
+    #seeded(42),
+  );
+  rep = test_aspect_run(
+    runner,
+    (ctx: TestAspectCtx) -> {
+      (c1, rnd) = test_aspect_ctx_next_u64(test_aspect_ctx_adjust_ms(ctx, 10));
+      (c1, #ok(rnd mod 1000))
+    },
+  );
+  attempts = match rep {
+    #invalidConfig(_) -> -1,
+    #timeout(_, _, _) -> -2,
+    #bodyFailed(_, _, _) -> -3,
+    r -> r.attempts,
+  };
+  cc
+    .push(if contract_is_pure(contract_pure()) then 1 else 0)
+    .push(cas_cur)
+    .push(impure_rej)
+    .push(eff_out)
+    .push(deny_snap)
+    .push(attempts)
+    .push(splitmix64_mix(42) mod 1000003)
+}

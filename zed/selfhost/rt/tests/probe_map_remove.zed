@@ -1,6 +1,6 @@
 //! Differential probe support for the Rust runtime oracle. This module has no production counterpart.
 
-import rt.heap.{heap_dec_rc, heap_live_objects, heap_new};
+import rt.heap.{heap_dec_rc, heap_new, rt_heap_live_objects};
 
 import rt.heap_tags.{obj_tag_pmap};
 
@@ -34,7 +34,7 @@ probe_map_remove(key: int) -> [int] = match heap_alloc_pmap_node_owned(
       #rtErr(e) -> [-3, e.kind],
       (b, y, removed) -> match heap_dec_rc(b, y) {
         #rtErr(e) -> [-4, e.kind],
-        c -> [match removed { #none -> -1, w -> w.payload }, heap_live_objects(c)],
+        c -> [match removed { #none -> -1, w -> w.payload }, rt_heap_live_objects(c)],
       },
     },
   },

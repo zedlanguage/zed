@@ -1,8 +1,8 @@
 //! Differential probe support for the Rust runtime oracle. This module has no production counterpart.
 
-import rt.bytes.{heap_alloc_bytes};
+import rt.bytes.{rt_heap_alloc_bytes};
 
-import rt.heap.{heap_live_objects, heap_new, heap_release_live};
+import rt.heap.{heap_new, heap_release_live, rt_heap_live_objects};
 
 import rt.objects.{heap_alloc_tuple};
 
@@ -37,7 +37,7 @@ probe_cmp(kinds: [int], ints: [int], texts: [Utf8String], blobs: [[int]]) -> [in
     k = kinds[i] else #outOfBounds -> 0;
     result = if k == 0 { (h, word_int(ints[i] else #outOfBounds -> 0)) } else if k == 1 {
       heap_alloc_rope_str(h, texts[i] else #outOfBounds -> "")
-    } else if k == 2 { heap_alloc_bytes(h, blobs[i] else #outOfBounds -> []) } else {
+    } else if k == 2 { rt_heap_alloc_bytes(h, blobs[i] else #outOfBounds -> []) } else {
       heap_alloc_tuple(h, words_of(blobs[i] else #outOfBounds -> []))
     };
     match result {
@@ -62,5 +62,5 @@ probe_cmp(kinds: [int], ints: [int], texts: [Utf8String], blobs: [[int]]) -> [in
     while i < n;
     h' = heap_release_live(h, st.ws[i] else #outOfBounds -> word_unit());
   }.h;
-  if st.error != 0 then [-100, st.error] else out.push(heap_live_objects(fin))
+  if st.error != 0 then [-100, st.error] else out.push(rt_heap_live_objects(fin))
 }

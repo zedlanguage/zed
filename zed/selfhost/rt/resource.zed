@@ -1,0 +1,338 @@
+//! Mirrors: crates/zed-rt/src/resource.rs
+
+/// Static hook contract metadata for a managed resource (`ResourceHookMeta`).
+///
+/// ## Fields
+/// - [type_name]: Canonical resource type label.
+/// - [on_error_closes]: `false` by default (shared/nested holders stay live on error).
+/// - [close_idempotent_write]: `true` when `close` is idempotent across repeated invocations.
+struct ResourceHookMeta { type_name: Utf8String, on_error_closes: bool, close_idempotent_write: bool }
+
+/// Lifecycle audit event recorded by [ResourceRegistry] mirroring `ResourceTracker`.
+///
+/// ## Variants
+/// - [#resInit]: Resource acquired (`id`, `type_name`).
+/// - [#resOnError]: `on_error` hook executed (`id`, `err_atom`).
+/// - [#resOnErrorClose]: Custom closing `on_error` triggered close (`id`).
+/// - [#resPhysicalClose]: Single physical `close` ran (`id`).
+/// - [#resNoopClose]: Subsequent `close` was an `O(1)` no-op (`id`).
+/// - [#resBorrowDeferredClose]: Close deferred until active borrow count reached `0` (`id`).
+type ResourceEvent = #resInit(int, Utf8String)
+  | #resOnError(int, int)
+  | #resOnErrorClose(int)
+  | #resPhysicalClose(int)
+  | #resNoopClose(int)
+  | #resBorrowDeferredClose(int);
+
+/// Internal state of one Perceus-counted managed resource slot (`ResourceNode`).
+///
+/// ## Fields
+/// - [id]: Monotonic 1-based resource identifier (`0` for empty slot).
+/// - [meta]: Static [ResourceHookMeta].
+/// - [rc]: Strong Perceus reference count.
+/// - [closed]: Atomic logical closed latch (`true` after first `close_once`).
+/// - [physical_closed]: `true` after the single physical finalizer ran.
+/// - [active_borrows]: Active live payload borrow count (defers physical close while `> 0`).
+/// - [deps]: Owned parent dependency resource IDs released iteratively on final drop.
+struct ResourceSlot {
+  id: int,
+  meta: ResourceHookMeta,
+  rc: int,
+  closed: bool,
+  physical_closed: bool,
+  active_borrows: int,
+  deps: [int],
+}
+
+/// Deterministic managed-resource arena and audit tracker mirroring `ManagedResource` + `ResourceTracker`.
+///
+/// ## Fields
+/// - [slots]: Indexed resource slots (`slot_index = id - 1`).
+/// - [init_count]: Total acquired resources.
+/// - [physical_close_count]: Total single physical finalizations executed.
+/// - [noop_close_count]: Total idempotent no-op close calls observed.
+/// - [on_error_count]: Total `on_error` hook invocations.
+/// - [on_error_close_count]: Total closes triggered by custom `on_error_closes = true`.
+/// - [events]: Chronological [ResourceEvent] audit log.
+struct ResourceRegistry {
+  slots: [ResourceSlot],
+  init_count: int,
+  physical_close_count: int,
+  noop_close_count: int,
+  on_error_count: int,
+  on_error_close_count: int,
+  events: [ResourceEvent],
+}
+
+/// Empty placeholder slot used on out-of-bounds guards.
+///
+/// ## Returns
+/// Sentinel inactive [ResourceSlot] with `id == 0`.
+local empty_slot() -> ResourceSlot = ResourceSlot(
+  id: 0,
+  meta: ResourceHookMeta(type_name: "", on_error_closes: false, close_idempotent_write: true),
+  rc: 0,
+  closed: true,
+  physical_closed: true,
+  active_borrows: 0,
+  deps: [],
+);
+
+/// Creates an empty [ResourceRegistry].
+///
+/// ## Returns
+/// Fresh [ResourceRegistry] with zero resources and zero events.
+resource_registry_new() -> ResourceRegistry = ResourceRegistry(
+  slots: [],
+  init_count: 0,
+  physical_close_count: 0,
+  noop_close_count: 0,
+  on_error_count: 0,
+  on_error_close_count: 0,
+  events: [],
+);
+
+/// Reads slot for 1-based [id], or `empty_slot()` if out of range.
+///
+/// ## Params
+/// - [reg]: Active [ResourceRegistry].
+/// - [id]: 1-based resource identifier.
+///
+/// ## Returns
+/// Matching [ResourceSlot] or empty sentinel.
+local get_slot(reg: ResourceRegistry, id: int) -> ResourceSlot = if id < 1 || id > reg.slots.len {
+  empty_slot()
+} else { reg.slots[id - 1] else #outOfBounds -> empty_slot() };
+
+/// Updates slot for 1-based `slot.id` in place.
+///
+/// ## Params
+/// - [reg]: Owned [ResourceRegistry].
+/// - [slot]: Updated [ResourceSlot].
+///
+/// ## Returns
+/// Updated [ResourceRegistry].
+local put_slot(reg: ResourceRegistry, slot: ResourceSlot) -> ResourceRegistry = if slot.id < 1
+  || slot.id > reg.slots.len { reg } else {
+  next_slots = reg.slots.set(slot.id - 1, slot) else #outOfBounds -> reg.slots;
+  reg with { slots = next_slots }
+};
+
+/// Acquires a managed resource with parent dependencies [deps] (incrementing each parent's RC).
+///
+/// ## Params
+/// - [reg]: Owned [ResourceRegistry].
+/// - [type_name]: Canonical resource type label.
+/// - [on_error_closes]: Whether `on_error` closes the resource (`false` by default).
+/// - [deps]: Parent resource IDs retained by this child until final drop.
+///
+/// ## Returns
+/// `(updated_registry, new_resource_id)`.
+resource_acquire(reg: ResourceRegistry, type_name: Utf8String, on_error_closes: bool, deps: [int]) -> (
+  ResourceRegistry,
+  int,
+) {
+  r_deps = loop i {
+    initial .cur = reg;
+    while i < deps.len;
+    dep_id = deps[i] else #outOfBounds -> 0;
+    cur' = resource_retain(cur, dep_id);
+  }.cur;
+  new_id = r_deps.slots.len + 1;
+  slot = ResourceSlot(
+    id: new_id,
+    meta: ResourceHookMeta(type_name:, on_error_closes:, close_idempotent_write: true),
+    rc: 1,
+    closed: false,
+    physical_closed: false,
+    active_borrows: 0,
+    deps:,
+  );
+  next_reg = r_deps with {
+    slots = r_deps.slots.push(slot),
+    init_count = r_deps.init_count + 1,
+    events = r_deps.events.push(#resInit(new_id, type_name)),
+  };
+  (next_reg, new_id)
+}
+
+/// Increments the Perceus reference count of resource [id] by `1`.
+///
+/// ## Params
+/// - [reg]: Owned [ResourceRegistry].
+/// - [id]: Target resource ID.
+///
+/// ## Returns
+/// Updated [ResourceRegistry].
+resource_retain(reg: ResourceRegistry, id: int) -> ResourceRegistry {
+  slot = get_slot(reg, id);
+  if slot.id == 0 || slot.rc <= 0 { reg } else { put_slot(reg, slot with { rc = slot.rc + 1 }) }
+}
+
+/// Finalizes physical close when `closed == true`, `active_borrows == 0`, and `!physical_closed`.
+///
+/// ## Params
+/// - [reg]: Owned [ResourceRegistry].
+/// - [id]: Target resource ID.
+///
+/// ## Returns
+/// Updated [ResourceRegistry].
+local try_finalize_physical(reg: ResourceRegistry, id: int) -> ResourceRegistry {
+  slot = get_slot(reg, id);
+  if slot.id == 0 || !slot.closed || slot.physical_closed { reg } else if slot.active_borrows > 0 {
+    reg with { events = reg.events.push(#resBorrowDeferredClose(id)) }
+  } else {
+    r1 = put_slot(reg, slot with { physical_closed = true });
+    r1 with {
+      physical_close_count = r1.physical_close_count + 1,
+      events = r1.events.push(#resPhysicalClose(id)),
+    }
+  }
+}
+
+/// Enters a live payload borrow for resource [id], failing closed (`#closed`) if already closed.
+///
+/// ## Params
+/// - [reg]: Owned [ResourceRegistry].
+/// - [id]: Target resource ID.
+///
+/// ## Returns
+/// Updated [ResourceRegistry], or `#closed` if the resource latch is set.
+resource_borrow_enter(reg: ResourceRegistry, id: int) -> ResourceRegistry | #closed {
+  slot = get_slot(reg, id);
+  if slot.id == 0 || slot.closed { #closed } else {
+    put_slot(reg, slot with { active_borrows = slot.active_borrows + 1 })
+  }
+}
+
+/// Exits an active payload borrow for [id], running deferred physical close if the latch was set.
+///
+/// ## Params
+/// - [reg]: Owned [ResourceRegistry].
+/// - [id]: Target resource ID.
+///
+/// ## Returns
+/// Updated [ResourceRegistry].
+resource_borrow_exit(reg: ResourceRegistry, id: int) -> ResourceRegistry {
+  slot = get_slot(reg, id);
+  if slot.id == 0 || slot.active_borrows <= 0 { reg } else {
+    r1 = put_slot(reg, slot with { active_borrows = slot.active_borrows - 1 });
+    try_finalize_physical(r1, id)
+  }
+}
+
+/// Invokes idempotent `close_once` on resource [id] through the atomic `closed` latch.
+///
+/// ## Params
+/// - [reg]: Owned [ResourceRegistry].
+/// - [id]: Target resource ID.
+///
+/// ## Returns
+/// `(updated_registry, closed_now)` where `closed_now` is `true` only on the first close.
+resource_close(reg: ResourceRegistry, id: int) -> (ResourceRegistry, bool) {
+  slot = get_slot(reg, id);
+  if slot.id == 0 { (reg, false) } else if slot.closed {
+    r_noop = reg with {
+      noop_close_count = reg.noop_close_count + 1,
+      events = reg.events.push(#resNoopClose(id)),
+    };
+    (r_noop, false)
+  } else {
+    r1 = put_slot(reg, slot with { closed = true });
+    r2 = try_finalize_physical(r1, id);
+    (r2, true)
+  }
+}
+
+/// Notifies resource [id] of failure atom [err_atom]; closes only if `on_error_closes == true`.
+///
+/// ## Params
+/// - [reg]: Owned [ResourceRegistry].
+/// - [id]: Target resource ID.
+/// - [err_atom]: Failure atom identifier.
+///
+/// ## Returns
+/// `(updated_registry, closed_now)`.
+resource_notify_error(reg: ResourceRegistry, id: int, err_atom: int) -> (ResourceRegistry, bool) {
+  slot = get_slot(reg, id);
+  if slot.id == 0 || slot.closed { (reg, false) } else {
+    r1 = reg with {
+      on_error_count = reg.on_error_count + 1,
+      events = reg.events.push(#resOnError(id, err_atom)),
+    };
+    if slot.meta.on_error_closes {
+      (r2, did_close) = resource_close(r1, id);
+      if did_close {
+        r3 = r2 with {
+          on_error_close_count = r2.on_error_close_count + 1,
+          events = r2.events.push(#resOnErrorClose(id)),
+        };
+        (r3, true)
+      } else { (r2, false) }
+    } else { (r1, false) }
+  }
+}
+
+/// Releases one Perceus handle to [id], draining parent dependency chains iteratively in `O(1)` stack.
+///
+/// ## Params
+/// - [reg]: Owned [ResourceRegistry].
+/// - [id]: Resource handle ID to release.
+///
+/// ## Returns
+/// Updated [ResourceRegistry] with all `rc == 0` resources finalized and dependencies dropped.
+resource_release(reg: ResourceRegistry, id: int) -> ResourceRegistry = loop {
+  initial .cur = reg;
+  initial .queue: [int] = [id];
+  while queue.len > 0;
+  (rest_raw, next_id) = queue.pop() else #empty -> ([], 0);
+  rest: [int] = rest_raw;
+  slot = get_slot(cur, next_id);
+  if slot.id == 0 || slot.rc <= 0 {
+    queue' = rest;
+  } else if slot.rc > 1 {
+    cur' = put_slot(cur, slot with { rc = slot.rc - 1 });
+    queue' = rest;
+  } else {
+    deps = slot.deps;
+    r1 = put_slot(cur, slot with { rc = 0, deps = [] });
+    (r2, _) = resource_close(r1, next_id);
+    q_next = loop k {
+      initial .acc = rest;
+      while k < deps.len;
+      acc' = acc.push(deps[k] else #outOfBounds -> 0);
+    }.acc;
+    cur' = r2;
+    queue' = q_next;
+  };
+}.cur;
+
+/// Returns `true` iff resource [id]'s logical closed latch is set.
+///
+/// ## Params
+/// - [reg]: Active [ResourceRegistry].
+/// - [id]: Target resource ID.
+///
+/// ## Returns
+/// `true` when closed or unknown.
+resource_is_closed(reg: ResourceRegistry, id: int) -> bool = get_slot(reg, id).closed;
+
+/// Returns `true` iff resource [id]'s single physical close has executed.
+///
+/// ## Params
+/// - [reg]: Active [ResourceRegistry].
+/// - [id]: Target resource ID.
+///
+/// ## Returns
+/// `true` when physically finalized or unknown.
+resource_is_physical_closed(reg: ResourceRegistry, id: int) -> bool = get_slot(reg, id).physical_closed;
+
+/// Returns the current Perceus strong reference count of resource [id].
+///
+/// ## Params
+/// - [reg]: Active [ResourceRegistry].
+/// - [id]: Target resource ID.
+///
+/// ## Returns
+/// Current strong RC (`0` if released or unknown).
+resource_rc(reg: ResourceRegistry, id: int) -> int = get_slot(reg, id).rc;

@@ -164,3 +164,63 @@ atom_stack_overflow() -> int = 5;
 /// ## Returns
 /// Atom ID `6`.
 atom_type_mismatch() -> int = 6;
+
+/// Built-in failure atom ID for `#notFound` (`4`).
+///
+/// ## Returns
+/// Atom ID `4`.
+atom_not_found() -> int = 4;
+
+/// Built-in failure atom ID for `#allocFailed` / `#outOfMemory` (`7`).
+///
+/// ## Returns
+/// Atom ID `7`.
+atom_alloc_failed() -> int = 7;
+
+/// Built-in failure atom ID for `#invalidUtf8` (`8`).
+///
+/// ## Returns
+/// Atom ID `8`.
+atom_invalid_utf8() -> int = 8;
+
+/// Built-in failure atom ID for `#permissionDenied` (`11`).
+///
+/// ## Returns
+/// Atom ID `11`.
+atom_permission_denied() -> int = 11;
+
+/// Built-in failure atom ID for `#ioError` (`12`).
+///
+/// ## Returns
+/// Atom ID `12`.
+atom_io_error() -> int = 12;
+
+/// Built-in failure atom ID for `#replayMismatch` (`13`).
+///
+/// ## Returns
+/// Atom ID `13`.
+atom_replay_mismatch() -> int = 13;
+
+/// Built-in failure atom ID for `#empty` (`37`).
+///
+/// ## Returns
+/// Atom ID `37`.
+atom_empty() -> int = 37;
+
+/// Built-in failure atom ID for `#rateLimited` (`38`).
+///
+/// ## Returns
+/// Atom ID `38`.
+atom_rate_limited() -> int = 38;
+
+/// Built-in failure atom ID for `#pmuUnavailable` (`39`).
+///
+/// ## Returns
+/// Atom ID `39`.
+atom_pmu_unavailable() -> int = 39;
+
+/// Built-in failure atom ID for `#pmuMultiplexed` (`40`).
+///
+/// ## Returns
+/// Atom ID `40`.
+atom_pmu_multiplexed() -> int = 40;

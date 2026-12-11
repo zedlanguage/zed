@@ -1,6 +1,6 @@
 //! Differential probe support for the Rust runtime oracle. This module has no production counterpart.
 
-import rt.heap.{heap_fresh, heap_live_objects, heap_release_live};
+import rt.heap.{heap_fresh, heap_release_live, rt_heap_live_objects};
 
 import rt.interval_set_ops.{heap_interval_set_from_words_owned};
 
@@ -30,8 +30,8 @@ probe_interval_errors(range_first: bool, foreign: bool) -> [int] {
                 );
                 [e.kind, e.a, e.b]
                   .concat(utf8_bytes(e.msg))
-                  .push(heap_live_objects(fin))
-                  .push(heap_live_objects(heap_release_live(d, f.word)))
+                  .push(rt_heap_live_objects(fin))
+                  .push(rt_heap_live_objects(heap_release_live(d, f.word)))
               },
               pair -> [-5],
             }

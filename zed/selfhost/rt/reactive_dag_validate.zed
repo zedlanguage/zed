@@ -1,0 +1,296 @@
+//! Mirrors: crates/zed-rt/src/reactive_dag/validate.rs
+
+/// Variability stratum (`0`=Static, `1`=InitOnce, `2`=Dynamic).
+///
+/// ## Variants
+/// - [#stratumStatic]: Compile-time pre-evaluated constant node (`0`).
+/// - [#stratumInitOnce]: Established once per session before wave 0 (`1`).
+/// - [#stratumDynamic]: Wave-reactive dynamic node (`2`).
+type RtStratum = #stratumStatic | #stratumInitOnce | #stratumDynamic;
+
+/// Numeric rank of [s] (`0` < `1` < `2`) for stratum monotonicity checks.
+///
+/// ## Params
+/// - [s]: Node variability stratum.
+///
+/// ## Returns
+/// Integer rank in `0..=2`.
+rt_stratum_rank(s: RtStratum) -> int = match s {
+  #stratumStatic -> 0,
+  #stratumInitOnce -> 1,
+  #stratumDynamic -> 2,
+};
+
+/// Node execution policy (`#evalDirect`, `#staticLut`, or `#memoCheckpoint`).
+///
+/// ## Variants
+/// - [#evalDirect]: Direct recomputation on dirty waves.
+/// - [#staticLut]: Static lookup table (forbidden on `#secret` nodes).
+/// - [#memoCheckpoint]: Content-addressed BLAKE3 memoization (forbidden on `#secret` or inputs).
+type RtAction = #evalDirect | #staticLut | #memoCheckpoint;
+
+/// Runtime node operation kind mirroring `RtOp`.
+///
+/// ## Variants
+/// - [#opConst]: Constant integer value.
+/// - [#opInputSlot]: External input slot index.
+/// - [#opAdd]: Sum of input node values.
+/// - [#opMul]: Product of input node values.
+/// - [#opClamp]: Clamp first input to `[lo, hi]` (triggers Adapton early cutoff when unchanged).
+/// - [#opStaticLut]: Static lookup table over first input (forbidden on `#secret`).
+type RtOp = #opConst(int) | #opInputSlot(int) | #opAdd | #opMul | #opClamp(int, int) | #opStaticLut([int]);
+
+/// Static descriptor for one node in a `ReactiveDag`.
+///
+/// ## Fields
+/// - [id]: Dense 0-based node identifier (`id == index`).
+/// - [stratum]: Variability [RtStratum].
+/// - [action]: Execution [RtAction].
+/// - [op]: Node [RtOp].
+/// - [inputs]: Upstream dependency node IDs.
+/// - [is_secret]: `@cryptosafe`/`#secret` taint flag.
+/// - [is_untrusted]: `#untrusted` taint flag.
+struct RtNodeSpec {
+  id: int,
+  stratum: RtStratum,
+  action: RtAction,
+  op: RtOp,
+  inputs: [int],
+  is_secret: bool,
+  is_untrusted: bool,
+}
+
+/// Fail-closed validation and execution error taxonomy for `ReactiveDag`.
+///
+/// ## Variants
+/// - [#emptyDag]: Zero nodes supplied.
+/// - [#nonDenseNodeId]: Node ID did not equal its dense array index.
+/// - [#nodeOutOfBounds]: Input or output node ID outside `0..n`.
+/// - [#securityViolation]: `@cryptosafe`/`#secret` or `#untrusted` ceiling violation.
+/// - [#stratumViolation]: Stratum monotonicity or Static/InputSlot violation.
+/// - [#cycleDetected]: Directed cycle detected by Kahn topological sort.
+/// - [#initOnceAlreadyBound]: Attempted mutation of an `InitOnce` input after wave 0.
+/// - [#inputMutationAfterInit]: Attempted `set_input` after wave 0.
+/// - [#missingInput]: Required input slot unbound at wave 0.
+/// - [#dagPoisoned]: DAG poisoned by an earlier error.
+/// - [#dagReleased]: DAG already released.
+type ReactiveDagError = #emptyDag
+  | #nonDenseNodeId
+  | #nodeOutOfBounds
+  | #securityViolation
+  | #stratumViolation
+  | #cycleDetected
+  | #initOnceAlreadyBound
+  | #inputMutationAfterInit
+  | #missingInput
+  | #dagPoisoned
+  | #dagReleased;
+
+/// Validated Kahn topological order, per-node ranks, and dependent adjacency lists.
+///
+/// ## Fields
+/// - [topo_order]: Nodes in topological evaluation order.
+/// - [topo_rank]: `topo_rank[node_id]` giving topological priority rank.
+/// - [dependents]: `dependents[u]` listing all downstream nodes reading `u`.
+struct TopoBuild { topo_order: [int], topo_rank: [int], dependents: [[int]] }
+
+/// Empty placeholder [RtNodeSpec] for bounds guards.
+///
+/// ## Returns
+/// Sentinel [RtNodeSpec].
+empty_node_spec() -> RtNodeSpec = RtNodeSpec(
+  id: -1,
+  stratum: #stratumDynamic,
+  action: #evalDirect,
+  op: #opConst(0),
+  inputs: [],
+  is_secret: false,
+  is_untrusted: false,
+);
+
+/// Returns `true` iff [op] is `#opInputSlot(_)`.
+///
+/// ## Params
+/// - [op]: Node operation.
+///
+/// ## Returns
+/// `true` for `#opInputSlot`.
+local is_input_op(op: RtOp) -> bool = match op {
+  #opInputSlot(_) -> true,
+  #opConst(_) -> false,
+  #opAdd -> false,
+  #opMul -> false,
+  #opClamp(_, _) -> false,
+  #opStaticLut(_) -> false,
+};
+
+/// Returns `true` iff [op] is `#opStaticLut(_)`.
+///
+/// ## Params
+/// - [op]: Node operation.
+///
+/// ## Returns
+/// `true` for `#opStaticLut`.
+local is_lut_op(op: RtOp) -> bool = match op {
+  #opStaticLut(_) -> true,
+  #opConst(_) -> false,
+  #opInputSlot(_) -> false,
+  #opAdd -> false,
+  #opMul -> false,
+  #opClamp(_, _) -> false,
+};
+
+/// Validates one node's inputs against dense bounds, stratum monotonicity, and security ceilings.
+///
+/// ## Params
+/// - [specs]: Full node specification slice.
+/// - [s]: Current node being validated.
+///
+/// ## Returns
+/// `true` if all inputs satisfy invariants, or fail-closed [ReactiveDagError].
+local validate_node_inputs(specs: [RtNodeSpec], s: RtNodeSpec) -> #ok | ReactiveDagError {
+  n = specs.len;
+  res = loop k {
+    initial .err: ReactiveDagError | #none = #none;
+    while k < s.inputs.len && err == #none;
+    inp = s.inputs[k] else #outOfBounds -> -1;
+    if inp < 0 || inp >= n {
+      err' = #nodeOutOfBounds;
+    } else {
+      dep = specs[inp] else #outOfBounds -> empty_node_spec();
+      if rt_stratum_rank(dep.stratum) > rt_stratum_rank(s.stratum) {
+        err' = #stratumViolation;
+      } else if dep.is_secret && !s.is_secret {
+        err' = #securityViolation;
+      } else if dep.is_untrusted && !s.is_untrusted {
+        err' = #securityViolation;
+      };
+    };
+  }.err;
+  match res { #none -> #ok, e -> e }
+}
+
+/// Validates dense node IDs, bounds, Axis-4 security ceilings, and stratum monotonicity.
+///
+/// ## Params
+/// - [specs]: Node specifications.
+/// - [outputs]: Declared output node IDs.
+///
+/// ## Returns
+/// `#ok` if valid, or fail-closed [ReactiveDagError].
+validate_dag_specs(specs: [RtNodeSpec], outputs: [int]) -> #ok | ReactiveDagError {
+  n = specs.len;
+  if n == 0 { #emptyDag } else {
+    node_err = loop i {
+      initial .err: ReactiveDagError | #none = #none;
+      while i < n && err == #none;
+      s = specs[i] else #outOfBounds -> empty_node_spec();
+      if s.id != i {
+        err' = #nonDenseNodeId;
+      } else if s.is_secret && (s.action != #evalDirect || is_lut_op(s.op)) {
+        err' = #securityViolation;
+      } else if is_input_op(s.op) && s.action == #memoCheckpoint {
+        err' = #stratumViolation;
+      } else if s.stratum == #stratumStatic && is_input_op(s.op) {
+        err' = #stratumViolation;
+      } else {
+        v_err: ReactiveDagError | #none = match validate_node_inputs(specs, s) { #ok -> #none, e -> e };
+        if v_err != #none {
+          err' = v_err;
+        };
+      };
+    }.err;
+    match node_err {
+      #none -> {
+        out_err = loop j {
+          initial .bad = false;
+          while j < outputs.len && !bad;
+          oid = outputs[j] else #outOfBounds -> -1;
+          if oid < 0 || oid >= n {
+            bad' = true;
+          };
+        }.bad;
+        if out_err then #nodeOutOfBounds else #ok
+      },
+      e -> e,
+    }
+  }
+}
+
+/// Builds initial `indeg`, `dependents`, and zero-indegree queue for Kahn topological sort.
+///
+/// ## Params
+/// - [specs]: Validated node specifications.
+///
+/// ## Returns
+/// `(indeg, dependents, initial_queue)`.
+local init_kahn_tables(specs: [RtNodeSpec]) -> ([int], [[int]], [int]) {
+  n = specs.len;
+  empty_deps = loop i {
+    initial .out: [[int]] = [];
+    while i < n;
+    out' = out.push([]);
+  }.out;
+  st = loop i {
+    initial .indeg: [int] = [];
+    initial .deps = empty_deps;
+    initial .queue: [int] = [];
+    while i < n;
+    s = specs[i] else #outOfBounds -> empty_node_spec();
+    indeg' = indeg.push(s.inputs.len);
+    queue' = if s.inputs.len == 0 then queue.push(i) else queue;
+    deps' = loop k {
+      initial .d = deps;
+      while k < s.inputs.len;
+      inp = s.inputs[k] else #outOfBounds -> 0;
+      cur_list: [int] = d[inp] else #outOfBounds -> [];
+      d' = d.set(inp, cur_list.push(i)) else #outOfBounds -> d;
+    }.d;
+  };
+  (st.indeg, st.deps, st.queue)
+}
+
+/// Computes iterative `O(V + E)` Kahn topological order, ranks, and dependent lists.
+///
+/// ## Params
+/// - [specs]: Validated node specifications.
+///
+/// ## Returns
+/// [TopoBuild] or `#cycleDetected` if the graph contains any directed cycle.
+build_topo_and_dependents(specs: [RtNodeSpec]) -> TopoBuild | ReactiveDagError {
+  n = specs.len;
+  (indeg0, dependents, q0) = init_kahn_tables(specs);
+  ranks0 = loop i {
+    initial .out: [int] = [];
+    while i < n;
+    out' = out.push(0);
+  }.out;
+  st = loop {
+    initial .indeg = indeg0;
+    initial .queue = q0;
+    initial .head = 0;
+    initial .order: [int] = [];
+    initial .ranks = ranks0;
+    while head < queue.len;
+    u = queue[head] else #outOfBounds -> 0;
+    rank_u = order.len;
+    ranks' = ranks.set(u, rank_u) else #outOfBounds -> ranks;
+    order' = order.push(u);
+    head' = head + 1;
+    dep_u: [int] = dependents[u] else #outOfBounds -> [];
+    upd = loop k {
+      initial .ind = indeg;
+      initial .q = queue;
+      while k < dep_u.len;
+      v = dep_u[k] else #outOfBounds -> 0;
+      next_d = (ind[v] else #outOfBounds -> 1) - 1;
+      ind' = ind.set(v, next_d) else #outOfBounds -> ind;
+      q' = if next_d == 0 then q.push(v) else q;
+    };
+    indeg' = upd.ind;
+    queue' = upd.q;
+  };
+  if st.order.len != n { #cycleDetected } else {
+    TopoBuild(topo_order: st.order, topo_rank: st.ranks, dependents:)
+  }
+}

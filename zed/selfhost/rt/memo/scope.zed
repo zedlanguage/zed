@@ -1,0 +1,117 @@
+//! Mirrors: crates/zed-rt/src/memo/scope.rs
+
+import rt.heap_raw.{RtHeap};
+
+import rt.memo.{MemoLimits, MemoStats, memo_limits_unbounded};
+
+import rt.memo.arena_core.{MemoArena, memo_arena_with_config};
+
+import rt.memo.arena_ops.{ReclaimOutcome, memo_arena_release_all};
+
+import rt.memo.error_promoted.{empty_memo_err};
+
+/// Per-execution scoped `@memoizationArena` lifecycle manager (`memo/scope.rs::MemoScopeStack`).
+///
+/// Supports nested scopes so outer scopes keep cached entries warm across inner calls while closing the
+/// outermost scope reclaims every cached `OwnedWord` deterministically with zero leaks.
+///
+/// ## Fields
+/// - [arena]: Backing sequential [MemoArena].
+/// - [depth]: Active scope nesting depth (`0` when inactive).
+/// - [epoch]: Monotonic scope teardown epoch counter.
+struct MemoScopeStack { arena: MemoArena, depth: int, epoch: int }
+
+/// Outcome of exiting or tearing down a [MemoScopeStack] scope.
+///
+/// ## Fields
+/// - [stack]: Updated [MemoScopeStack].
+/// - [heap]: Updated [RtHeap].
+/// - [ok]: `true` when teardown completed without heap errors.
+/// - [released]: Count of reclaimed memo entries.
+struct ScopeExitOutcome { stack: MemoScopeStack, heap: RtHeap, ok: bool, released: int }
+
+/// Creates an inactive, zero-allocation [MemoScopeStack] with unbounded standard limits.
+///
+/// ## Returns
+/// Fresh inactive [MemoScopeStack].
+memo_scope_stack_new() -> MemoScopeStack = MemoScopeStack(
+  arena: memo_arena_with_config(memo_limits_unbounded(), #standard),
+  depth: 0,
+  epoch: 0,
+);
+
+/// Creates an inactive [MemoScopeStack] configured with explicit [limits].
+///
+/// ## Params
+/// - [limits]: Configured entry and byte ceilings.
+///
+/// ## Returns
+/// Fresh inactive [MemoScopeStack].
+memo_scope_stack_with_limits(limits: MemoLimits) -> MemoScopeStack = MemoScopeStack(
+  arena: memo_arena_with_config(limits, #standard),
+  depth: 0,
+  epoch: 0,
+);
+
+/// Enters one `@memoizationArena` scope (`depth += 1`).
+///
+/// ## Params
+/// - [stack]: Owned [MemoScopeStack].
+///
+/// ## Returns
+/// Updated [MemoScopeStack].
+memo_scope_enter(stack: MemoScopeStack) -> MemoScopeStack = stack with { depth = stack.depth + 1 };
+
+/// Returns `true` iff at least one `@memoizationArena` scope is currently open.
+///
+/// ## Params
+/// - [stack]: Scope stack to inspect.
+///
+/// ## Returns
+/// `true` when `stack.depth > 0`.
+memo_scope_is_active(stack: MemoScopeStack) -> bool = stack.depth > 0;
+
+/// Returns cumulative [MemoStats] preserved across scope teardowns.
+///
+/// ## Params
+/// - [stack]: Scope stack to inspect.
+///
+/// ## Returns
+/// Current [MemoStats].
+memo_scope_stats(stack: MemoScopeStack) -> MemoStats = stack.arena.stats;
+
+/// Exits one `@memoizationArena` scope, reclaiming all cached heap values when `depth` reaches `0`.
+///
+/// ## Params
+/// - [stack]: Owned [MemoScopeStack].
+/// - [heap]: Owned [RtHeap].
+///
+/// ## Returns
+/// [ScopeExitOutcome] containing updated stack, updated heap, and reclaimed count.
+memo_scope_exit(stack: MemoScopeStack, heap: RtHeap) -> ScopeExitOutcome = if stack.depth <= 0 {
+  ScopeExitOutcome(stack:, heap:, ok: true, released: 0)
+} else {
+  next_depth = stack.depth - 1;
+  if next_depth > 0 {
+    ScopeExitOutcome(stack: stack with { depth = next_depth }, heap:, ok: true, released: 0)
+  } else {
+    rec = memo_arena_release_all(stack.arena, heap);
+    next_st = stack with { arena = rec.arena, depth = 0, epoch = stack.epoch + 1 };
+    ScopeExitOutcome(stack: next_st, heap: rec.heap, ok: rec.ok, released: rec.count)
+  }
+};
+
+/// Unconditionally clears all cached entries, resets `depth` to `0`, and increments `epoch`.
+///
+/// ## Params
+/// - [stack]: Owned [MemoScopeStack].
+/// - [heap]: Owned [RtHeap].
+///
+/// ## Returns
+/// [ScopeExitOutcome] preserving partial progress and updated heap.
+memo_scope_release_all(stack: MemoScopeStack, heap: RtHeap) -> ScopeExitOutcome {
+  rec: ReclaimOutcome = memo_arena_release_all(stack.arena, heap);
+  _ = empty_memo_err();
+  next_st = stack with { arena = rec.arena, depth = 0, epoch = stack.epoch + 1 };
+  ScopeExitOutcome(stack: next_st, heap: rec.heap, ok: rec.ok, released: rec.count)
+}

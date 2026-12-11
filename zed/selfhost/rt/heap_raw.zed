@@ -52,6 +52,7 @@ struct RcHeader { refcount: int, tag: int, aux: int, flags: int, len: int, cap: 
 /// - [total_frees]: Total deallocations performed.
 /// - [total_reuses]: Total Perceus in-place reuses performed.
 /// - [peak_live_bytes]: Peak `live_bytes` observed during this heap's lifetime.
+/// - [total_alloc_bytes]: Cumulative bytes allocated over this heap's lifetime (monotonic).
 struct RtStats {
   live_objects: int,
   live_bytes: int,
@@ -59,6 +60,7 @@ struct RtStats {
   total_frees: int,
   total_reuses: int,
   peak_live_bytes: int,
+  total_alloc_bytes: int,
 }
 
 /// Summary counters recorded during a zero-allocation iterative teardown pass.
@@ -140,6 +142,7 @@ rt_stats_zero() -> RtStats = RtStats(
   total_frees: 0,
   total_reuses: 0,
   peak_live_bytes: 0,
+  total_alloc_bytes: 0,
 );
 
 /// Constructs an empty zeroed [DropTelemetry] record.

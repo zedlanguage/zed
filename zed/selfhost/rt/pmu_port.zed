@@ -1,16 +1,17 @@
-//! Mirrors: crates/zed-rt/src/pmu_port.rs, crates/zed-rt/src/pmu_abi.rs
+//! Mirrors: crates/zed-rt/src/pmu_port.rs
 //!
-//! Pure-Zed capability-gated hardware PMU and heap-allocation telemetry wrapper
-//! plus exact integer-ratio `1x -> 8x` scaling verdict evaluator (`R8-00/pmu-port`).
-//!
-//! Mirrors the runtime's fail-closed contract:
-//! - Hardware PMU capability (`PortCaps::pmu`) is never granted to `@pure` or
-//!   `@cryptosafe` scopes (`pmu_cap_allowed` returns `false` fail-closed).
-//! - Any kernel-multiplexed reading (`time_running == 0 || time_running != time_enabled`)
-//!   is rejected with `#pmuMultiplexed`.
-//! - Scaling verdicts compare `n` vs `8 * n` using exact integer cross-multiplication
-//!   against the normative thresholds: `<= 9.0x` preferred, `< 10.5x` hard cap,
-//!   `<= 1.5x` for `O(1)` (`#expectZero`), and `<= 2.0x` for `O(log n)`.
+//! Pure-Zed capability-gated hardware PMU registry, generational handle table, multiplexing validation, and
+//! exact integer-ratio `1x -> 8x` scaling verdict evaluator (`R8-00/pmu-port`).
+
+import rt.word.{Word, word_atom};
+
+import rt.word_atoms.{atom_pmu_multiplexed, atom_pmu_unavailable, mask_u32};
+
+/// Maximum simultaneously open PMU counter descriptors per context (`64`).
+///
+/// ## Returns
+/// Constant `64`.
+max_open_pmu_handles() -> int = 64;
 
 /// Failure atoms raised by the capability-gated PMU and heap telemetry port.
 ///
@@ -39,7 +40,7 @@ type BytesPolicy = #expectZero | #mustAllocate | #anyBytes;
 /// Outcome of evaluating a `1x -> 8x` hardware-PMU and heap-allocation scaling run.
 ///
 /// ## Variants
-/// - [#passPreferred]: Both work and bytes met the preferred threshold (`<= 9.0x` / `<= 1.5x` / `<= 2.0x`).
+/// - [#passPreferred]: Both work and bytes met the preferred threshold.
 /// - [#passHardCap]: Passed `< 10.5x` hard cap on linear/`O(n log n)` while exceeding `9.0x`.
 /// - [#failWorkRegression]: Retired-instruction ratio exceeded the class ceiling.
 /// - [#failBytesRegression]: Heap-byte ratio reached or exceeded `10.5x` (or `0 -> >0`).
@@ -64,11 +65,7 @@ type BenchVerdict = #passPreferred
 /// - [count]: Retired user-space instruction count (`exclude_kernel = 1`).
 /// - [time_enabled]: Kernel time counter was enabled in nanoseconds.
 /// - [time_running]: Kernel time counter was scheduled on hardware in nanoseconds.
-struct PmuSample {
-  count: int[0..],
-  time_enabled: int[0..],
-  time_running: int[0..],
-}
+struct PmuSample { count: int[0..], time_enabled: int[0..], time_running: int[0..] }
 
 /// Paired `n` vs `8 * n` work and heap-allocation measurements.
 ///
@@ -84,10 +81,61 @@ struct ScalingInput {
   large_bytes: int[0..],
 }
 
-/// Checks whether PMU and heap telemetry access is permitted in the active scope.
+/// One deterministic scripted PMU backend step (`pmu_port.rs::ScriptedPmuStep`).
 ///
-/// Always denies access inside `@pure` and `@cryptosafe` code even when the outer
-/// host holds a PMU capability grant.
+/// ## Variants
+/// - [#reading]: Return raw [PmuSample] (validated through [pmu_validate_sample]).
+/// - [#startFailed]: Fail `start` with `#pmuUnavailable`.
+/// - [#readFailed]: Fail `stop_read` with `#pmuUnavailable`.
+type ScriptedPmuStep = #reading(PmuSample) | #startFailed | #readFailed;
+
+/// Generational slot stored inside [PmuRegistry].
+///
+/// ## Fields
+/// - [generation]: Monotonic slot generation (`>= 1`).
+/// - [is_open]: `true` while counter descriptor is live.
+/// - [started]: `true` after `start` until `stop_read`/`close`.
+/// - [has_last]: `true` when [last_reading] holds a validated sample.
+/// - [last_reading]: Most recent validated [PmuSample].
+struct PmuSlot { generation: int, is_open: bool, started: bool, has_last: bool, last_reading: PmuSample }
+
+/// Per-context generational slot registry managing PMU handles (`pmu_port.rs::PmuRegistry`).
+///
+/// ## Fields
+/// - [slots]: Generational slot table.
+/// - [free_list]: Recycled slot indices for `O(1)` reuse.
+/// - [open_handles]: Currently open counter count (`<= 64`).
+/// - [deny_open]: When `true`, every `open` fails closed with `#pmuUnavailable`.
+/// - [steps]: Scripted FIFO step queue.
+/// - [step_head]: Cursor index into [steps] (`O(1)` amortized pop).
+struct PmuRegistry {
+  slots: [PmuSlot],
+  free_list: [int],
+  open_handles: int,
+  deny_open: bool,
+  steps: [ScriptedPmuStep],
+  step_head: int,
+}
+
+/// Zeroed placeholder [PmuSample].
+///
+/// ## Returns
+/// Zeroed [PmuSample].
+pmu_sample_zero() -> PmuSample = PmuSample(count: 0, time_enabled: 0, time_running: 0);
+
+/// Maps a [PmuError] to its canonical built-in failure atom [Word] (`PmuError::to_atom`).
+///
+/// ## Params
+/// - [err]: PMU failure atom.
+///
+/// ## Returns
+/// Tagged failure atom [Word].
+pmu_error_to_atom(err: PmuError) -> Word = match err {
+  #pmuUnavailable -> word_atom(atom_pmu_unavailable()),
+  #pmuMultiplexed -> word_atom(atom_pmu_multiplexed()),
+};
+
+/// Checks whether PMU and heap telemetry access is permitted in the active scope.
 ///
 /// ## Params
 /// - [has_pmu_cap]: Whether `PortCaps::pmu` is granted by the host.
@@ -96,8 +144,9 @@ struct ScalingInput {
 ///
 /// ## Returns
 /// `true` iff `has_pmu_cap` is granted and neither `@pure` nor `@cryptosafe` is active.
-pmu_cap_allowed(has_pmu_cap: bool, in_pure_scope: bool, in_cryptosafe_scope: bool) -> bool =
-  has_pmu_cap && !in_pure_scope && !in_cryptosafe_scope;
+pmu_cap_allowed(has_pmu_cap: bool, in_pure_scope: bool, in_cryptosafe_scope: bool) -> bool = has_pmu_cap
+  && !in_pure_scope
+  && !in_cryptosafe_scope;
 
 /// Validates a raw hardware PMU sample against kernel multiplexing.
 ///
@@ -105,13 +154,212 @@ pmu_cap_allowed(has_pmu_cap: bool, in_pure_scope: bool, in_cryptosafe_scope: boo
 /// - [sample]: Raw `(count, time_enabled, time_running)` kernel sample.
 ///
 /// ## Returns
-/// Exact `sample.count` when `time_running > 0 && time_running == time_enabled`,
-/// or `#pmuMultiplexed` fail-closed.
+/// Exact `sample.count` when `time_running > 0 && time_running == time_enabled`, or `#pmuMultiplexed`.
 pmu_validate_sample(sample: PmuSample) -> int[0..] | #pmuMultiplexed = if sample.time_running == 0
-  || sample.time_running != sample.time_enabled {
-  #pmuMultiplexed
-} else {
-  sample.count
+  || sample.time_running != sample.time_enabled { #pmuMultiplexed } else { sample.count };
+
+/// Packs `(slot_idx, generation)` into a positive 64-bit PMU handle (`pmu_port.rs::pack_handle`).
+///
+/// ## Params
+/// - [idx]: 0-based slot index.
+/// - [generation]: Positive generation (`>= 1`).
+///
+/// ## Returns
+/// Packed positive handle `((generation << 32) | (idx + 1))`.
+pack_pmu_handle(idx: int, generation: int) -> int = bitOr(shl(generation, 32), idx + 1);
+
+/// Unpacks a positive handle into `(slot_idx, generation)` or `#none` (`pmu_port.rs::unpack_handle`).
+///
+/// ## Params
+/// - [handle]: Candidate handle integer.
+///
+/// ## Returns
+/// Pair `(idx, generation)` or `#none` if non-positive or malformed.
+unpack_pmu_handle(handle: int) -> (int, int) | #none = if handle <= 0 { #none } else {
+  generation = mask_u32(shr(handle, 32));
+  slot_num = mask_u32(handle);
+  if generation == 0 || slot_num == 0 { #none } else { (slot_num - 1, generation) }
+};
+
+/// Creates an empty scripted [PmuRegistry] with [deny_open] and FIFO [steps].
+///
+/// ## Params
+/// - [deny_open]: Whether `open` fails closed immediately.
+/// - [steps]: Deterministic scripted outcomes for `start`/`stop_read`.
+///
+/// ## Returns
+/// Fresh [PmuRegistry].
+pmu_registry_scripted(deny_open: bool, steps: [ScriptedPmuStep]) -> PmuRegistry = PmuRegistry(
+  slots: [],
+  free_list: [],
+  open_handles: 0,
+  deny_open:,
+  steps:,
+  step_head: 0,
+);
+
+/// Updates slot [idx] in [slots] without `RC=2` fallback aliasing.
+///
+/// ## Params
+/// - [slots]: Existing slot array.
+/// - [idx]: 0-based index.
+/// - [slot]: Replacement [PmuSlot].
+///
+/// ## Returns
+/// Updated slot array.
+local pmu_set_slot(slots: [PmuSlot], idx: int, slot: PmuSlot) -> [PmuSlot] = if idx >= 0 && idx < slots.len {
+  slots.set(idx, slot) else #outOfBounds -> []
+} else { slots };
+
+/// Opens a new counter handle on [reg] (`PmuRegistry::open`, max 64 concurrent handles).
+///
+/// ## Params
+/// - [reg]: Owned [PmuRegistry].
+///
+/// ## Returns
+/// Pair `(updated_reg, handle)` or `#pmuUnavailable`.
+pmu_registry_open(reg: PmuRegistry) -> (PmuRegistry, int) | PmuError = if reg.deny_open
+  || reg.open_handles >= max_open_pmu_handles() { #pmuUnavailable } else {
+  match reg.free_list.pop() {
+    #empty -> {
+      idx = reg.slots.len;
+      ns = PmuSlot(
+        generation: 1,
+        is_open: true,
+        started: false,
+        has_last: false,
+        last_reading: pmu_sample_zero(),
+      );
+      next = reg with { slots = reg.slots.push(ns), open_handles = reg.open_handles + 1 };
+      (next, pack_pmu_handle(idx, 1))
+    },
+    (rest_free, idx) -> {
+      prev = reg.slots[idx]
+        else #outOfBounds -> PmuSlot(
+          generation: 1,
+          is_open: false,
+          started: false,
+          has_last: false,
+          last_reading: pmu_sample_zero(),
+        );
+      ns = prev with { is_open = true, started = false, has_last = false, last_reading = pmu_sample_zero() };
+      next = reg with {
+        slots = pmu_set_slot(reg.slots, idx, ns),
+        free_list = rest_free,
+        open_handles = reg.open_handles + 1,
+      };
+      (next, pack_pmu_handle(idx, ns.generation))
+    },
+  }
+};
+
+/// Resets and enables counter [handle] (`PmuRegistry::start`).
+///
+/// ## Params
+/// - [reg]: Owned [PmuRegistry].
+/// - [handle]: Packed handle returned by [pmu_registry_open].
+///
+/// ## Returns
+/// Updated [PmuRegistry] or `#pmuUnavailable`.
+pmu_registry_start(reg: PmuRegistry, handle: int) -> PmuRegistry | PmuError = match unpack_pmu_handle(
+  handle,
+) {
+  #none -> #pmuUnavailable,
+  (idx, req_gen) -> if idx < 0 || idx >= reg.slots.len { #pmuUnavailable } else {
+    slot = reg.slots[idx]
+      else #outOfBounds -> PmuSlot(
+        generation: 0,
+        is_open: false,
+        started: false,
+        has_last: false,
+        last_reading: pmu_sample_zero(),
+      );
+    if slot.generation != req_gen || !slot.is_open { #pmuUnavailable } else if reg.step_head < reg.steps.len {
+      match reg.steps[reg.step_head] else #outOfBounds -> #readFailed {
+        #startFailed -> #pmuUnavailable,
+        _ -> reg with { slots = pmu_set_slot(reg.slots, idx, slot with { started = true }) },
+      }
+    } else { reg with { slots = pmu_set_slot(reg.slots, idx, slot with { started = true }) } }
+  },
+};
+
+/// Disables and reads a validated sample from [handle] (`PmuRegistry::stop_read`).
+///
+/// ## Params
+/// - [reg]: Owned [PmuRegistry].
+/// - [handle]: Packed handle returned by [pmu_registry_open].
+///
+/// ## Returns
+/// Pair `(updated_reg, reading)` or [PmuError] (`#pmuMultiplexed` / `#pmuUnavailable`).
+pmu_registry_stop_read(reg: PmuRegistry, handle: int) -> (PmuRegistry, PmuSample)
+  | PmuError = match unpack_pmu_handle(handle) {
+  #none -> #pmuUnavailable,
+  (idx, req_gen) -> if idx < 0 || idx >= reg.slots.len { #pmuUnavailable } else {
+    slot = reg.slots[idx]
+      else #outOfBounds -> PmuSlot(
+        generation: 0,
+        is_open: false,
+        started: false,
+        has_last: false,
+        last_reading: pmu_sample_zero(),
+      );
+    if slot.generation != req_gen || !slot.is_open || reg.step_head >= reg.steps.len {
+      #pmuUnavailable
+    } else {
+      step = reg.steps[reg.step_head] else #outOfBounds -> #readFailed;
+      reg1 = reg with { step_head = reg.step_head + 1 };
+      match step {
+        #reading(raw) -> match pmu_validate_sample(raw) {
+          #pmuMultiplexed -> #pmuMultiplexed,
+          _ -> {
+            ns = slot with { started = false, has_last = true, last_reading = raw };
+            (reg1 with { slots = pmu_set_slot(reg1.slots, idx, ns) }, raw)
+          },
+        },
+        #startFailed -> #pmuUnavailable,
+        #readFailed -> #pmuUnavailable,
+      }
+    }
+  },
+};
+
+/// Closes [handle] idempotently, releasing its slot for generational reuse (`PmuRegistry::close`).
+///
+/// ## Params
+/// - [reg]: Owned [PmuRegistry].
+/// - [handle]: Packed handle returned by [pmu_registry_open].
+///
+/// ## Returns
+/// Updated [PmuRegistry] or `#pmuUnavailable` on never-opened/invalid handle.
+pmu_registry_close(reg: PmuRegistry, handle: int) -> PmuRegistry | PmuError = match unpack_pmu_handle(
+  handle,
+) {
+  #none -> #pmuUnavailable,
+  (idx, req_gen) -> if idx < 0 || idx >= reg.slots.len { #pmuUnavailable } else {
+    slot = reg.slots[idx]
+      else #outOfBounds -> PmuSlot(
+        generation: 0,
+        is_open: false,
+        started: false,
+        has_last: false,
+        last_reading: pmu_sample_zero(),
+      );
+    if req_gen > slot.generation { #pmuUnavailable } else if req_gen < slot.generation || !slot.is_open {
+      reg
+    } else {
+      next_gen = if slot.generation < 2147483647 then slot.generation + 1 else slot.generation;
+      ns = slot with {
+        generation = next_gen,
+        is_open = false,
+        started = false,
+        has_last = false,
+        last_reading = pmu_sample_zero(),
+      };
+      next_free = if slot.generation < 2147483647 then reg.free_list.push(idx) else reg.free_list;
+      next_open = if reg.open_handles > 0 then reg.open_handles - 1 else 0;
+      reg with { slots = pmu_set_slot(reg.slots, idx, ns), free_list = next_free, open_handles = next_open }
+    }
+  },
 };
 
 /// Computes non-negative heap byte delta across a measured region (`after - before`).
@@ -130,88 +378,67 @@ pmu_delta_bytes(before_bytes: int[0..], after_bytes: int[0..]) -> int[0..] {
 /// Checks whether a measured region left zero leaked RC heap objects.
 ///
 /// ## Params
-/// - [live_before]: `heap_live_objects()` before the region.
-/// - [live_after]: `heap_live_objects()` after releasing outputs.
+/// - [live_before]: Live object count before the region.
+/// - [live_after]: Live object count after releasing outputs.
 ///
 /// ## Returns
 /// `true` iff `live_after == live_before`.
-pmu_check_leak_free(live_before: int[0..], live_after: int[0..]) -> bool =
-  live_after == live_before;
+pmu_check_leak_free(live_before: int[0..], live_after: int[0..]) -> bool = live_after == live_before;
 
 /// Checks heap-byte scaling policy over `(small_bytes, large_bytes)`.
-local check_bytes_policy(
-  small_bytes: int[0..],
-  large_bytes: int[0..],
-  policy: BytesPolicy,
-) -> #ok | #abovePreferred | #failUnexpectedAlloc | #failZeroAlloc | #failBytesRegression =
-  match policy {
-    #expectZero -> if small_bytes != 0 || large_bytes != 0 {
-      #failUnexpectedAlloc
-    } else {
-      #ok
-    },
-    #mustAllocate -> if small_bytes == 0 || large_bytes == 0 {
-      #failZeroAlloc
-    } else if large_bytes * 10 >= small_bytes * 105 {
-      #failBytesRegression
-    } else if large_bytes * 10 > small_bytes * 90 {
-      #abovePreferred
-    } else {
-      #ok
-    },
-    #anyBytes -> if small_bytes == 0 && large_bytes == 0 {
-      #ok
-    } else if small_bytes == 0 || large_bytes * 10 >= small_bytes * 105 {
-      #failBytesRegression
-    } else if large_bytes * 10 > small_bytes * 90 {
-      #abovePreferred
-    } else {
-      #ok
-    },
-  };
-
-/// Evaluates a `1x -> 8x` hardware-PMU and heap-allocation scaling verdict using
-/// exact integer cross-multiplication (zero floating-point rounding drift).
 ///
 /// ## Params
-/// - [inp]: Measured `(small_work, large_work, small_bytes, large_bytes)`.
-/// - [cls]: Target complexity class (`#o1`, `#ologn`, `#linear`, `#nlogn`).
-/// - [bytes_policy]: Allocation expectation (`#expectZero`, `#mustAllocate`, `#anyBytes`).
+/// - [small_bytes]: Heap bytes allocated at `n`.
+/// - [large_bytes]: Heap bytes allocated at `8 * n`.
+/// - [policy]: Active [BytesPolicy].
+///
+/// ## Returns
+/// Byte policy classification atom.
+local check_bytes_policy(small_bytes: int[0..], large_bytes: int[0..], policy: BytesPolicy) -> #ok
+  | #abovePreferred
+  | #failUnexpectedAlloc
+  | #failZeroAlloc
+  | #failBytesRegression = match policy {
+  #expectZero -> if small_bytes != 0 || large_bytes != 0 then #failUnexpectedAlloc else #ok,
+  #mustAllocate -> if small_bytes == 0 || large_bytes == 0 { #failZeroAlloc } else if large_bytes * 10
+    >= small_bytes * 105 { #failBytesRegression } else if large_bytes * 10 > small_bytes * 90 {
+    #abovePreferred
+  } else { #ok },
+  #anyBytes -> if small_bytes == 0 && large_bytes == 0 { #ok } else if small_bytes == 0
+    || large_bytes * 10 >= small_bytes * 105 { #failBytesRegression } else if large_bytes * 10
+    > small_bytes * 90 { #abovePreferred } else { #ok },
+};
+
+/// Evaluates a `1x -> 8x` hardware-PMU and heap-allocation scaling verdict using exact cross-multiplication.
+///
+/// ## Params
+/// - [inp]: Measured [ScalingInput].
+/// - [cls]: Target [ScalingClass].
+/// - [bytes_policy]: Active [BytesPolicy].
 ///
 /// ## Returns
 /// Normative [BenchVerdict] failing closed on any regression or policy violation.
 pmu_eval_scaling(inp: ScalingInput, cls: ScalingClass, bytes_policy: BytesPolicy) -> BenchVerdict {
   sw = inp.small_work;
   lw = inp.large_work;
-  if sw == 0 || lw == 0 {
-    #failZeroWork
-  } else {
-    b_res = check_bytes_policy(inp.small_bytes, inp.large_bytes, bytes_policy);
-    match b_res {
+  if sw == 0 || lw == 0 { #failZeroWork } else {
+    match check_bytes_policy(inp.small_bytes, inp.large_bytes, bytes_policy) {
       #failUnexpectedAlloc -> #failUnexpectedAlloc,
       #failZeroAlloc -> #failZeroAlloc,
       #failBytesRegression -> #failBytesRegression,
       #abovePreferred -> match cls {
-        #o1 -> if lw * 10 <= sw * 15 { #passPreferred } else { #failWorkRegression },
-        #ologn -> if lw * 10 <= sw * 20 { #passPreferred } else { #failWorkRegression },
-        #linear -> if lw * 10 < sw * 105 { #passHardCap } else { #failWorkRegression },
-        #nlogn -> if lw * 10 < sw * 105 { #passHardCap } else { #failWorkRegression },
+        #o1 -> if lw * 10 <= sw * 15 then #passPreferred else #failWorkRegression,
+        #ologn -> if lw * 10 <= sw * 20 then #passPreferred else #failWorkRegression,
+        #linear -> if lw * 10 < sw * 105 then #passHardCap else #failWorkRegression,
+        #nlogn -> if lw * 10 < sw * 105 then #passHardCap else #failWorkRegression,
       },
       #ok -> match cls {
-        #o1 -> if lw * 10 <= sw * 15 { #passPreferred } else { #failWorkRegression },
-        #ologn -> if lw * 10 <= sw * 20 { #passPreferred } else { #failWorkRegression },
-        #linear -> if lw * 10 <= sw * 90 {
-          #passPreferred
-        } else if lw * 10 < sw * 105 {
-          #passHardCap
-        } else {
+        #o1 -> if lw * 10 <= sw * 15 then #passPreferred else #failWorkRegression,
+        #ologn -> if lw * 10 <= sw * 20 then #passPreferred else #failWorkRegression,
+        #linear -> if lw * 10 <= sw * 90 { #passPreferred } else if lw * 10 < sw * 105 { #passHardCap } else {
           #failWorkRegression
         },
-        #nlogn -> if lw * 10 <= sw * 90 {
-          #passPreferred
-        } else if lw * 10 < sw * 105 {
-          #passHardCap
-        } else {
+        #nlogn -> if lw * 10 <= sw * 90 { #passPreferred } else if lw * 10 < sw * 105 { #passHardCap } else {
           #failWorkRegression
         },
       },
@@ -237,67 +464,3 @@ pmu_verdict_code(v: BenchVerdict) -> int[0..=7] = match v {
   #failPmuUnavailable -> 6,
   #failPmuMultiplexed -> 7,
 };
-
-/// Deterministic self-check exercising capability gating, multiplexing rejection,
-/// leak checks, and every `1x -> 8x` scaling verdict boundary for 4-way differential parity.
-///
-/// ## Returns
-/// `true` iff every normative PMU invariant holds.
-pmu_self_check() -> bool {
-  // Capability policy: granted only when host grants PMU and neither `@pure` nor `@cryptosafe`.
-  cap_ok = pmu_cap_allowed(true, false, false)
-    && !pmu_cap_allowed(false, false, false)
-    && !pmu_cap_allowed(true, true, false)
-    && !pmu_cap_allowed(true, false, true);
-  // Sample validation: exact unmultiplexed passes; zero or partial running fails closed.
-  s_good = match pmu_validate_sample(PmuSample(count: 1000, time_enabled: 500, time_running: 500)) {
-    #pmuMultiplexed -> 0,
-    n -> n,
-  };
-  s_mux = match pmu_validate_sample(PmuSample(count: 1000, time_enabled: 500, time_running: 499)) {
-    #pmuMultiplexed -> 1,
-    _ -> 0,
-  };
-  s_zero = match pmu_validate_sample(PmuSample(count: 1000, time_enabled: 500, time_running: 0)) {
-    #pmuMultiplexed -> 1,
-    _ -> 0,
-  };
-  // Scaling verdicts: O(1) ExpectZero, O(log n), linear preferred, quadratic & 1-byte fail closed.
-  v_o1 = pmu_eval_scaling(
-    ScalingInput(small_work: 1000, large_work: 1050, small_bytes: 0, large_bytes: 0),
-    #o1,
-    #expectZero,
-  );
-  v_log = pmu_eval_scaling(
-    ScalingInput(small_work: 1000, large_work: 1800, small_bytes: 0, large_bytes: 0),
-    #ologn,
-    #expectZero,
-  );
-  v_lin = pmu_eval_scaling(
-    ScalingInput(small_work: 1000, large_work: 8200, small_bytes: 256, large_bytes: 2048),
-    #linear,
-    #mustAllocate,
-  );
-  v_quad = pmu_eval_scaling(
-    ScalingInput(small_work: 1000, large_work: 64000, small_bytes: 0, large_bytes: 0),
-    #linear,
-    #expectZero,
-  );
-  v_leak_byte = pmu_eval_scaling(
-    ScalingInput(small_work: 1000, large_work: 1000, small_bytes: 0, large_bytes: 1),
-    #o1,
-    #expectZero,
-  );
-  cap_ok
-    && s_good == 1000
-    && s_mux == 1
-    && s_zero == 1
-    && pmu_delta_bytes(100, 356) == 256
-    && pmu_check_leak_free(0, 0)
-    && !pmu_check_leak_free(0, 1)
-    && pmu_verdict_code(v_o1) == 0
-    && pmu_verdict_code(v_log) == 0
-    && pmu_verdict_code(v_lin) == 0
-    && pmu_verdict_code(v_quad) == 1
-    && pmu_verdict_code(v_leak_byte) == 3
-}

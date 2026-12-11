@@ -1,0 +1,424 @@
+//! Mirrors: crates/zed-rt/src/reactive_dag/engine.rs
+
+import rt.reactive_dag_eval.{
+  MemoEntry,
+  eval_node_op,
+  heap_pop_rank,
+  heap_push_rank,
+  memo_input_key,
+  memo_insert,
+  memo_lookup,
+  slot_is_init_once,
+  upsert_input_slot,
+};
+
+import rt.reactive_dag_validate.{
+  ReactiveDagError,
+  RtNodeSpec,
+  TopoBuild,
+  build_topo_and_dependents,
+  empty_node_spec,
+  validate_dag_specs,
+};
+
+/// Telemetry emitted after every reactive wave (`WaveTelemetry`).
+///
+/// ## Fields
+/// - [wave_id]: 1-based monotonic wave sequence number.
+/// - [nodes_total]: Total nodes in the compiled DAG.
+/// - [static_folded]: Pre-computed `Static` nodes skipped on waves.
+/// - [init_once_reused]: `InitOnce` nodes reused without recomputation.
+/// - [hot_path_visited]: Nodes popped from the dirty-cone heap during this wave.
+/// - [cutoff_hits]: Dirty nodes whose value equaled their prior value (halting propagation).
+/// - [memo_hits]: Dirty `#memoCheckpoint` nodes served from bounded memo cache.
+struct WaveTelemetry {
+  wave_id: int,
+  nodes_total: int,
+  static_folded: int,
+  init_once_reused: int,
+  hot_path_visited: int,
+  cutoff_hits: int,
+  memo_hits: int,
+}
+
+/// Compiled glitch-free wave-reactive runtime DAG (`ReactiveDag`).
+///
+/// ## Fields
+/// - [specs]: Dense validated node specifications.
+/// - [outputs]: Declared output node IDs.
+/// - [topo_order]: Kahn topological evaluation order.
+/// - [topo_rank]: Per-node topological priority rank.
+/// - [dependents]: Downstream adjacency lists.
+/// - [input_slots]: Bound input `(slot_id, value)` table.
+/// - [current_vals]: Current evaluated value per node ID.
+/// - [has_val]: Whether `current_vals[i]` is populated.
+/// - [dirty_epoch]: Last wave epoch enqueuing node `i` (O(1) deduplication).
+/// - [memo_entries]: Bounded FIFO memo cache entries.
+/// - [memo_max_entries]: Hard upper bound on memo cache entries.
+/// - [wave_counter]: Monotonic wave count.
+/// - [initialized]: `true` after wave 0 establishes `InitOnce` direct slots.
+/// - [released]: `true` after `reactive_dag_release`.
+/// - [static_count]: Number of `Static` nodes.
+/// - [init_once_count]: Number of `InitOnce` nodes.
+struct ReactiveDag {
+  specs: [RtNodeSpec],
+  outputs: [int],
+  topo_order: [int],
+  topo_rank: [int],
+  dependents: [[int]],
+  input_slots: [(int, int)],
+  current_vals: [int],
+  has_val: [bool],
+  dirty_epoch: [int],
+  memo_entries: [MemoEntry],
+  memo_max_entries: int,
+  wave_counter: int,
+  initialized: bool,
+  released: bool,
+  static_count: int,
+  init_once_count: int,
+}
+
+/// Compiles, validates, and pre-evaluates `Static` nodes of a [ReactiveDag].
+///
+/// ## Params
+/// - [specs]: Dense node specifications.
+/// - [outputs]: Output node IDs.
+/// - [memo_max_entries]: Bounded memo cache capacity.
+///
+/// ## Returns
+/// Compiled [ReactiveDag] or fail-closed [ReactiveDagError].
+reactive_dag_compile(specs: [RtNodeSpec], outputs: [int], memo_max_entries: int) -> ReactiveDag
+  | ReactiveDagError = match validate_dag_specs(specs, outputs) {
+  #ok -> match build_topo_and_dependents(specs) {
+    TopoBuild(topo_order: order, topo_rank: rank, dependents: deps) -> {
+      n = specs.len;
+      zeros = loop i {
+        initial .out: [int] = [];
+        while i < n;
+        out' = out.push(0);
+      }.out;
+      falses = loop i {
+        initial .out: [bool] = [];
+        while i < n;
+        out' = out.push(false);
+      }.out;
+      pre = loop i {
+        initial .vals = zeros;
+        initial .has = falses;
+        initial .sc = 0;
+        initial .ic = 0;
+        while i < order.len;
+        nid = order[i] else #outOfBounds -> 0;
+        s = specs[nid] else #outOfBounds -> empty_node_spec();
+        if s.stratum == #stratumStatic {
+          sc' = sc + 1;
+          (nv, nh) = match eval_node_op(s, vals, []) {
+            #missingInput -> (vals, has),
+            v -> (vals.set(nid, v) else #outOfBounds -> vals, has.set(nid, true) else #outOfBounds -> has),
+          };
+          vals' = nv;
+          has' = nh;
+        } else if s.stratum == #stratumInitOnce {
+          ic' = ic + 1;
+        };
+      };
+      ReactiveDag(
+        specs:,
+        outputs:,
+        topo_order: order,
+        topo_rank: rank,
+        dependents: deps,
+        input_slots: [],
+        current_vals: pre.vals,
+        has_val: pre.has,
+        dirty_epoch: zeros,
+        memo_entries: [],
+        memo_max_entries:,
+        wave_counter: 0,
+        initialized: false,
+        released: false,
+        static_count: pre.sc,
+        init_once_count: pre.ic,
+      )
+    },
+    e -> e,
+  },
+  e -> e,
+};
+
+/// Sets an initial input slot before wave 0; rejects calls after wave 0.
+///
+/// ## Params
+/// - [dag]: Owned [ReactiveDag].
+/// - [slot]: Input slot ID.
+/// - [value]: Initial integer value.
+///
+/// ## Returns
+/// Updated [ReactiveDag] or [ReactiveDagError].
+reactive_dag_set_input(dag: ReactiveDag, slot: int, value: int) -> ReactiveDag | ReactiveDagError {
+  if dag.released { #dagReleased } else if dag.initialized {
+    if slot_is_init_once(dag.specs, slot) then #initOnceAlreadyBound else #inputMutationAfterInit
+  } else { dag with { input_slots = upsert_input_slot(dag.input_slots, slot, value) } }
+}
+
+/// Collects current output node values for [dag].
+///
+/// ## Params
+/// - [dag]: Evaluated [ReactiveDag].
+///
+/// ## Returns
+/// Output values matching `dag.outputs`.
+local collect_outputs(dag: ReactiveDag) -> [int] = loop i {
+  initial .out: [int] = [];
+  while i < dag.outputs.len;
+  oid = dag.outputs[i] else #outOfBounds -> 0;
+  out' = out.push(dag.current_vals[oid] else #outOfBounds -> 0);
+}.out;
+
+/// Evaluates initial wave 0 across all non-`Static` nodes in topological order.
+///
+/// ## Params
+/// - [dag]: Uninitialized [ReactiveDag].
+/// - [changed]: Initial `(slot_id, value)` bindings.
+///
+/// ## Returns
+/// `(updated_dag, outputs, telemetry)` or [ReactiveDagError].
+local eval_initial_wave(dag: ReactiveDag, changed: [(int, int)]) -> (ReactiveDag, [int], WaveTelemetry)
+  | ReactiveDagError {
+  inps = loop i {
+    initial .tbl = dag.input_slots;
+    while i < changed.len;
+    (sid, val) = changed[i] else #outOfBounds -> (0, 0);
+    tbl' = upsert_input_slot(tbl, sid, val);
+  }.tbl;
+  st = loop i {
+    initial .vals = dag.current_vals;
+    initial .has = dag.has_val;
+    initial .memo = dag.memo_entries;
+    initial .visited = 0;
+    initial .err: ReactiveDagError | #none = #none;
+    while i < dag.topo_order.len && err == #none;
+    nid = dag.topo_order[i] else #outOfBounds -> 0;
+    s = dag.specs[nid] else #outOfBounds -> empty_node_spec();
+    if s.stratum != #stratumStatic {
+      visited' = visited + 1;
+      match eval_node_op(s, vals, inps) {
+        #missingInput -> {
+          err' = #missingInput;
+        },
+        v -> {
+          vals' = vals.set(nid, v) else #outOfBounds -> vals;
+          has' = has.set(nid, true) else #outOfBounds -> has;
+          if s.action == #memoCheckpoint {
+            memo' = memo_insert(memo, dag.memo_max_entries, nid, memo_input_key(s, vals), v);
+          };
+        },
+      };
+    };
+  };
+  match st.err {
+    #none -> {
+      d1 = dag with {
+        input_slots = inps,
+        current_vals = st.vals,
+        has_val = st.has,
+        memo_entries = st.memo,
+        wave_counter = 1,
+        initialized = true,
+      };
+      tel = WaveTelemetry(
+        wave_id: 1,
+        nodes_total: dag.specs.len,
+        static_folded: dag.static_count,
+        init_once_reused: 0,
+        hot_path_visited: st.visited,
+        cutoff_hits: 0,
+        memo_hits: 0,
+      );
+      (d1, collect_outputs(d1), tel)
+    },
+    e -> e,
+  }
+}
+
+/// Applies changed inputs and seeds the dirty-cone min-heap for wave [wid].
+///
+/// ## Params
+/// - [dag]: Initialized [ReactiveDag].
+/// - [changed]: Changed `(slot_id, value)` inputs.
+/// - [wid]: Next wave ID.
+///
+/// ## Returns
+/// `(updated_inputs, updated_epochs, dirty_heap)`.
+local seed_dirty_wave(dag: ReactiveDag, changed: [(int, int)], wid: int) -> (
+  [(int, int)],
+  [int],
+  [(int, int)],
+) {
+  st = loop i {
+    initial .inps = dag.input_slots;
+    initial .epochs = dag.dirty_epoch;
+    initial .hq: [(int, int)] = [];
+    while i < changed.len;
+    (sid, val) = changed[i] else #outOfBounds -> (0, 0);
+    inps' = upsert_input_slot(inps, sid, val);
+    enq = loop j {
+      initial .ep = epochs;
+      initial .q = hq;
+      while j < dag.specs.len;
+      s = dag.specs[j] else #outOfBounds -> empty_node_spec();
+      is_hit = match s.op {
+        #opInputSlot(nsid) -> nsid == sid,
+        #opConst(_) -> false,
+        #opAdd -> false,
+        #opMul -> false,
+        #opClamp(_, _) -> false,
+        #opStaticLut(_) -> false,
+      };
+      if is_hit && (ep[j] else #outOfBounds -> 0) != wid {
+        ep' = ep.set(j, wid) else #outOfBounds -> ep;
+        q' = heap_push_rank(q, (dag.topo_rank[j] else #outOfBounds -> 0, j));
+      };
+    };
+    epochs' = enq.ep;
+    hq' = enq.q;
+  };
+  (st.inps, st.epochs, st.hq)
+}
+
+/// Evaluates one dirty node [nid], consulting bounded memoization when configured.
+///
+/// ## Params
+/// - [dag]: Active [ReactiveDag].
+/// - [nid]: Dirty node ID.
+/// - [vals]: Current node values.
+/// - [inps]: Active input slots.
+/// - [memo]: Active memo cache entries.
+///
+/// ## Returns
+/// `(new_val, was_memo_hit, updated_memo)`.
+local eval_dirty_node(dag: ReactiveDag, nid: int, vals: [int], inps: [(int, int)], memo: [MemoEntry]) -> (
+  int,
+  bool,
+  [MemoEntry],
+) {
+  s = dag.specs[nid] else #outOfBounds -> empty_node_spec();
+  old_v = vals[nid] else #outOfBounds -> 0;
+  if s.action == #memoCheckpoint {
+    kh = memo_input_key(s, vals);
+    match memo_lookup(memo, nid, kh) {
+      #none -> {
+        v = eval_node_op(s, vals, inps) else #missingInput -> old_v;
+        (v, false, memo_insert(memo, dag.memo_max_entries, nid, kh, v))
+      },
+      cached -> (cached, true, memo),
+    }
+  } else {
+    v = eval_node_op(s, vals, inps) else #missingInput -> old_v;
+    (v, false, memo)
+  }
+}
+
+/// Evaluates an incremental dirty-cone wave with topological min-heap, early cutoff, and memoization.
+///
+/// ## Params
+/// - [dag]: Initialized [ReactiveDag].
+/// - [changed]: Changed `(slot_id, value)` inputs.
+///
+/// ## Returns
+/// `(updated_dag, outputs, telemetry)` or [ReactiveDagError].
+local eval_incremental_wave(dag: ReactiveDag, changed: [(int, int)]) -> (ReactiveDag, [int], WaveTelemetry)
+  | ReactiveDagError {
+  bad_init = loop i {
+    initial .hit = false;
+    while i < changed.len && !hit;
+    (sid, _) = changed[i] else #outOfBounds -> (0, 0);
+    if slot_is_init_once(dag.specs, sid) {
+      hit' = true;
+    };
+  }.hit;
+  if bad_init { #initOnceAlreadyBound } else {
+    wid = dag.wave_counter + 1;
+    (inps, ep0, hq0) = seed_dirty_wave(dag, changed, wid);
+    run = loop {
+      initial .hq = hq0;
+      initial .vals = dag.current_vals;
+      initial .epochs = ep0;
+      initial .memo = dag.memo_entries;
+      initial .visited = 0;
+      initial .cutoffs = 0;
+      initial .mhits = 0;
+      while hq.len > 0;
+      (hq1, popped_item) = heap_pop_rank(hq);
+      (_, nid) = popped_item;
+      visited' = visited + 1;
+      old_v = vals[nid] else #outOfBounds -> 0;
+      (new_v, hit_m, next_m) = eval_dirty_node(dag, nid, vals, inps, memo);
+      memo' = next_m;
+      mhits' = if hit_m then mhits + 1 else mhits;
+      if new_v == old_v {
+        cutoffs' = cutoffs + 1;
+        hq' = hq1;
+      } else {
+        vals' = vals.set(nid, new_v) else #outOfBounds -> vals;
+        dep_list: [int] = dag.dependents[nid] else #outOfBounds -> [];
+        prop = loop k {
+          initial .ep = epochs;
+          initial .q = hq1;
+          while k < dep_list.len;
+          d = dep_list[k] else #outOfBounds -> 0;
+          if (ep[d] else #outOfBounds -> 0) != wid {
+            ep' = ep.set(d, wid) else #outOfBounds -> ep;
+            q' = heap_push_rank(q, (dag.topo_rank[d] else #outOfBounds -> 0, d));
+          };
+        };
+        epochs' = prop.ep;
+        hq' = prop.q;
+      };
+    };
+    d1 = dag with {
+      input_slots = inps,
+      current_vals = run.vals,
+      dirty_epoch = run.epochs,
+      memo_entries = run.memo,
+      wave_counter = wid,
+    };
+    tel = WaveTelemetry(
+      wave_id: wid,
+      nodes_total: dag.specs.len,
+      static_folded: dag.static_count,
+      init_once_reused: dag.init_once_count,
+      hot_path_visited: run.visited,
+      cutoff_hits: run.cutoffs,
+      memo_hits: run.mhits,
+    );
+    (d1, collect_outputs(d1), tel)
+  }
+}
+
+/// Evaluates the next reactive wave applying [changed] inputs through the dirty cone.
+///
+/// ## Params
+/// - [dag]: Owned [ReactiveDag].
+/// - [changed]: Changed `(slot_id, value)` pairs for this wave.
+///
+/// ## Returns
+/// `(updated_dag, outputs, telemetry)` or fail-closed [ReactiveDagError].
+reactive_dag_eval_wave(dag: ReactiveDag, changed: [(int, int)]) -> (ReactiveDag, [int], WaveTelemetry)
+  | ReactiveDagError = if dag.released { #dagReleased } else if !dag.initialized {
+  eval_initial_wave(dag, changed)
+} else { eval_incremental_wave(dag, changed) };
+
+/// Releases all cached values and memo entries in [dag], marking it `#dagReleased`.
+///
+/// ## Params
+/// - [dag]: Owned [ReactiveDag].
+///
+/// ## Returns
+/// Released [ReactiveDag].
+reactive_dag_release(dag: ReactiveDag) -> ReactiveDag = dag with {
+  input_slots = [],
+  memo_entries = [],
+  released = true,
+};
