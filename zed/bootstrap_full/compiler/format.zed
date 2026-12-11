@@ -1,468 +1,499 @@
-//! Pure-Zed canonical source formatter facade (`zed/bootstrap_full/compiler/format.zed`, `PortCaps = []`):
-//! trivia-preserving lexer, Pratt parser, minimal-paren printer, AST-equality verifier, and tree runner.
+//! Pure-Zed canonical 110-column source formatter (`zed/bootstrap_full/compiler/format.zed`,
+//! `PortCaps = []`): full 27-keyword Zed lexer, `DotAssign` & `Legacy` Pratt parser, minimal-paren printer
+//! with canonical punning, structural AST-equality verifier, and multi-file tree runner.
+
 /// Token stream produced by [fmt_lex] with byte spans, comment offsets, and lex error count.
 struct FmtToks { kinds: Vec(int), starts: Vec(int), ends: Vec(int), cmts: Vec(int), err: int }
+
+/// Compact AST node stored inside [FmtAst].
+struct FmtNd { tg: int, op: int, a: int, b: int, c: int, s: int, e: int }
+
 /// Flat-arena AST produced by [fmt_parse_module] for canonical emission and structural AST checks.
-struct FmtAst {
-  tags: Vec(int), ops: Vec(int), a: Vec(int), b: Vec(int), c: Vec(int), starts: Vec(int),
-  ends: Vec(int), items: Vec(int), decls: Vec(int), decl_ends: Vec(int), cmts: Vec(int), err: int,
-}
+struct FmtAst { ns: [FmtNd], items: Vec(int), decls: Vec(int), decl_ends: Vec(int), cmts: Vec(int), err: int }
+
+/// Paired source buffer and parsed [FmtAst] passed through emission and structural equality checks.
+struct FmtCtx { src: Vec(int), ast: FmtAst }
+
 /// Intermediate Pratt parser triple `(ast, pos, node)` threaded through expression and block rules.
 struct FmtParseRes { ast: FmtAst, pos: int, node: int }
+
 /// Verified formatter result returned by [fmt_format_canonical] (`status == 0` on clean round-trip).
 struct FmtCanonOut { status: int, changed: int, out: Vec(int) }
+
 /// Aggregate multi-file summary returned by [fmt_format_tree] with per-file failure isolation.
 struct FmtTreeSummary { files_ok: int, files_changed: int, files_failed: int, total_bytes: int }
+
 /// Error code (`4`) emitted when [fmt_format_canonical] detects dropped inline or block comments.
 fmt_err_comment_loss() -> int = 4;
-local fmt_gi(v: Vec(int), i: int, d: int) -> int = v[i] else #outOfBounds -> d;
-local fmt_is_ws(b: int) -> bool = b is int[9..=10, 13, 32];
-local fmt_is_dig(b: int) -> bool = b is int[48..=57];
-local fmt_is_id0(b: int) -> bool = b is int[65..=90, 95, 97..=122];
-local fmt_is_id(b: int) -> bool = b is int[48..=57, 65..=90, 95, 97..=122];
-local fmt_bump_err(a: FmtAst) -> FmtAst = a with { err = a.err + 1 };
-local fmt_eq_word(src: Vec(int), s: int, e: int, w: Vec(int)) -> bool =
-  if e - s != w.len then false else loop i {
-    initial .ok = true; while i < w.len && ok; ok' = fmt_gi(src, s + i, -1) == fmt_gi(w, i, -2);
+
+/// Canonical 110-column line width matching `CANON_LINE_WIDTH`.
+fmt_canon_line_width() -> int = 110;
+
+/// Number of Zed surface keywords recognized by [fmt_lex].
+fmt_keyword_count() -> int = 27;
+
+local fm_e() -> Vec(int) = [];
+
+local fm_gi(v: Vec(int), i: int, d: int) -> int = v[i] else #outOfBounds -> d;
+
+local fm_tk(t: FmtToks, i: int) -> int = t.kinds[i] else #outOfBounds -> 0;
+
+local fm_gn(a: FmtAst, i: int) -> FmtNd = a.ns[i]
+  else #outOfBounds -> FmtNd(tg: 0, op: 0, a: -1, b: -1, c: -1, s: 0, e: 0);
+
+local fm_be(a: FmtAst, ok: bool) -> FmtAst = if ok then a else a with { err = a.err + 1 };
+
+local fm_nd(a: FmtAst, tg: int, op: int, x: int, y: int, z: int, s: int, e: int) -> FmtParseRes = FmtParseRes(
+  ast: a with { ns = a.ns.push(FmtNd(tg:, op:, a: x, b: y, c: z, s:, e:)) },
+  pos: 0,
+  node: a.ns.len,
+);
+
+local fm_pk(o: Vec(int), w: int) -> Vec(int) = loop {
+  initial .r, v = (o, w);
+  while v > 0;
+  r' = r.push(bitAnd(v, 255));
+  v' = shr(v, 8);
+}.r;
+
+local fm_sl(o: Vec(int), s: Vec(int), a: int, b: int) -> Vec(int) = loop i {
+  initial .r = o;
+  while i < b - a;
+  r' = r.push(fm_gi(s, a + i, 32));
+}.r;
+
+local fm_eq(s1: Vec(int), a1: int, b1: int, s2: Vec(int), a2: int, b2: int) -> bool = b1 - a1 == b2 - a2
+  && loop i {
+    initial .ok = true;
+    while i < b1 - a1 && ok;
+    ok' = fm_gi(s1, a1 + i, -1) == fm_gi(s2, a2 + i, -2);
   }.ok;
 
-local fmt_kw_kind(src: Vec(int), s: int, e: int) -> int =
-  if fmt_eq_word(src, s, e, [108, 111, 99, 97, 108]) then 5
-  else if fmt_eq_word(src, s, e, [105, 102]) then 6
-  else if fmt_eq_word(src, s, e, [101, 108, 115, 101]) then 7
-  else if fmt_eq_word(src, s, e, [100, 105, 118]) then 33
-  else if fmt_eq_word(src, s, e, [109, 111, 100]) then 34 else 1;
-local fmt_skip_block_c(src: Vec(int), p0: int) -> int =
-  loop step {
-    initial .p, dep = (p0, 1);
-    while step <= src.len - p0 && p < src.len && dep > 0;
-    b0 = fmt_gi(src, p, 0); b1 = fmt_gi(src, p + 1, 0);
-    if b0 == 47 && b1 == 42 { p' = p + 2; dep' = dep + 1; }
-    else if b0 == 42 && b1 == 47 { p' = p + 2; dep' = dep - 1; } else { p' = p + 1; };
-  }.p;
-local fmt_scan_id(src: Vec(int), p0: int) -> int = loop j {
-  initial .k = p0; while j <= src.len - p0 && k < src.len && fmt_is_id(fmt_gi(src, k, 0)); k' = k + 1;
-}.k;
-local fmt_scan_str(src: Vec(int), p0: int) -> (int, bool) = {
-  sr = loop j {
-    initial .k, .closed = (p0, false); while j <= src.len - p0 && k < src.len && !closed;
-    c = fmt_gi(src, k, 0);
-    if c == 92 { k' = k + 2; } else if c == 34 { k' = k + 1; closed' = true; } else { k' = k + 1; };
-  };
-  (sr.k, sr.closed)
-};
-local fmt_lex_two(b: int, b1: int) -> int =
-  if b == 61 && b1 == 61 then 18 else if b == 33 && b1 == 61 then 19
-  else if b == 60 && b1 == 61 then 21 else if b == 62 && b1 == 61 then 23
-  else if b == 45 && b1 == 62 then 28 else if b == 38 && b1 == 38 then 29
-  else if b == 124 && b1 == 124 then 30 else 0;
-local fmt_lex_one(b: int) -> int = match b {
-  40 -> 10, 41 -> 11, 123 -> 12, 125 -> 13, 44 -> 14, 58 -> 15, 59 -> 16,
-  61 -> 17, 60 -> 20, 62 -> 22, 43 -> 24, 45 -> 25, 42 -> 26, 47 -> 27, 33 -> 31, 94 -> 32, _ -> 99,
-};
+local fm_ok(b: int, m: int) -> bool = if m == 0 then b is int[48..=57, 65..=90, 95, 97..=122] else if m
+  == 1 then b is int[48..=57, 95] else b is not int[10, 13];
 
-/// Lexes UTF-8 source bytes [src] into [FmtToks], recording line and nested block comment spans.
-fmt_lex(src: Vec(int)) -> FmtToks = {
-  n = src.len;
-  lp = loop step {
-    initial .p, .err = (0, 0);
-    initial .ks: Vec(int) = []; initial .ss: Vec(int) = []; initial .es: Vec(int) = [];
-    initial .cs: Vec(int) = [];
-    while step <= n + 1 && p < n;
-    b = fmt_gi(src, p, 0); b1 = fmt_gi(src, p + 1, 0); k2 = fmt_lex_two(b, b1);
-    if fmt_is_ws(b) { p' = p + 1; }
-    else if b == 47 && b1 == 47 {
-      q = loop j { initial .k = p + 2; while j < n - p && k < n && fmt_gi(src, k, 10) != 10; k' = k + 1; }.k;
-      p' = q; cs' = cs.push(p);
-    } else if b == 47 && b1 == 42 { p' = fmt_skip_block_c(src, p + 2); cs' = cs.push(p); }
-    else if fmt_is_id0(b) {
-      q = fmt_scan_id(src, p + 1);
-      p' = q; ks' = ks.push(fmt_kw_kind(src, p, q)); ss' = ss.push(p); es' = es.push(q);
-    } else if fmt_is_dig(b) {
-      q = loop j { initial .k = p + 1; while j < n - p && k < n
-        && (fmt_is_dig(fmt_gi(src, k, 0)) || fmt_gi(src, k, 0) == 95); k' = k + 1; }.k;
-      p' = q; ks' = ks.push(2); ss' = ss.push(p); es' = es.push(q);
-    } else if b == 34 {
-      sr = fmt_scan_str(src, p + 1);
-      p' = sr[0]; ks' = ks.push(3); ss' = ss.push(p); es' = es.push(sr[0]);
-      err' = if sr[1] then err else err + 1;
-    } else if b == 35 && fmt_is_id0(b1) {
-      q = fmt_scan_id(src, p + 2); p' = q; ks' = ks.push(4); ss' = ss.push(p); es' = es.push(q);
-    } else if k2 != 0 {
-      p' = p + 2; ks' = ks.push(k2); ss' = ss.push(p); es' = es.push(p + 2);
+local fm_sc(s: Vec(int), p0: int, lim: int, m: int) -> int = loop j {
+  initial .k = p0;
+  while j <= lim - p0 && k < lim && fm_ok(fm_gi(s, k, 10), m);
+  k' = k + 1;
+}.k;
+
+local fm_kw(src: Vec(int), s: int, e: int) -> int {
+  ln = e - s;
+  if ln < 2 || ln > 9 || fm_gi(src, s, 0) is not int[97..=122] { 1 } else {
+    w = loop i {
+      initial .acc = 0;
+      while i < (if ln > 7 then 7 else ln);
+      acc' = acc + shl(fm_gi(src, s + i, 0), i * 8);
+    }.acc;
+    is_if = ln == 9 && w == 27415714255367785 && fm_gi(src, s + 7, 0) == 99 && fm_gi(src, s + 8, 0) == 101;
+    if ln == 9 then if is_if then 54 else 1 else if w == 465490374508 then 5 else if w
+      == 26217 then 6 else if w == 1702063205 then 7 else if w == 1852139636 then 8 else if w
+      == 127970521019507 then 9 else if w == 7760228 then 33 else if w == 6582125 then 34 else if w
+      == 1701869940 then 35 else if w == 128034844732777 then 36 else if w == 448345170285 then 37 else if w
+      == 1886351212 then 38 else if w == 30506403037277801 then 39 else if w == 435610544247 then 40 else if w
+      == 465625706101 then 41 else if w == 461195539042 then 42 else if w == 121437875889522 then 43 else if w
+      == 7499622 then 44 else if w == 28265 then 45 else if w == 435710945399 then 46 else if w
+      == 1752459639 then 47 else if w == 29545 then 48 else if w == 7630702 then 49 else if w
+      == 29537 then 50 else if w == 1869901417 then 51 else if w == 1702195828 then 52 else if w
+      == 435728179558 then 53 else 1
+  }
+}
+
+local fm_bc(src: Vec(int), p0: int) -> int = loop st {
+  initial .p, dep = (p0, 1);
+  while st <= src.len - p0 && p < src.len && dep > 0;
+  (b0, b1) = (fm_gi(src, p, 0), fm_gi(src, p + 1, 0));
+  d = if b0 == 47 && b1 == 42 then 1 else if b0 == 42 && b1 == 47 then -1 else 0;
+  (p', dep') = (p + (if d != 0 then 2 else 1), dep + d);
+}.p;
+
+local fm_op2(b: int, b1: int) -> int {
+  p = b + shl(b1, 8);
+  if p == 15677 then 18 else if p == 15649 then 19 else if p == 15676 then 21 else if p
+    == 15678 then 23 else if p == 15917 then 28 else if p == 9766 then 29 else if p == 31868 then 30 else if p
+    == 11051 then 60 else if p == 11822 then 63 else if p == 11580 then 64 else if p
+    == 14906 then 65 else if p == 15422 then 66 else 0
+}
+
+local fm_op1(b: int) -> int = if b == 40 then 10 else if b == 41 then 11 else if b == 123 then 12 else if b
+  == 125 then 13 else if b == 44 then 14 else if b == 58 then 15 else if b == 59 then 16 else if b
+  == 61 then 17 else if b == 60 then 20 else if b == 62 then 22 else if b == 43 then 24 else if b
+  == 45 then 25 else if b == 42 then 26 else if b == 47 then 27 else if b == 33 then 31 else if b
+  == 94 then 32 else if b == 91 then 55 else if b == 93 then 56 else if b == 46 then 57 else if b
+  == 64 then 58 else if b == 39 then 59 else 99;
+
+/// Lexes UTF-8 source bytes [src] into [FmtToks], recognizing all 27 Zed keywords, multi-character operators,
+/// and line/nested block comments.
+fmt_lex(src: Vec(int)) -> FmtToks {
+  (n, emp) = (src.len, fm_e());
+  lp = loop st {
+    initial .p, .err, .ks, .ss, .es, .cs = (0, 0, emp, emp, emp, emp);
+    while st <= n + 1 && p < n;
+    (b, b1) = (fm_gi(src, p, 0), fm_gi(src, p + 1, 0));
+    if b is int[9..=10, 13, 32] {
+      p' = p + 1;
+    } else if b == 47 && b1 is int[42, 47] {
+      p' = if b1 == 47 then fm_sc(src, p + 2, n, 2) else fm_bc(src, p + 2);
+      cs' = cs.push(p);
     } else {
-      k1 = fmt_lex_one(b); p' = p + 1; ks' = ks.push(k1); ss' = ss.push(p); es' = es.push(p + 1);
-      err' = if k1 == 99 then err + 1 else err;
+      (is_id, is_at) = (b is int[65..=90, 95, 97..=122], b == 35 && b1 is int[65..=90, 95, 97..=122]);
+      sr = if b == 34 then loop j {
+        initial k, cl = (p + 1, false);
+        while j <= n - p && k < n && !cl;
+        c = fm_gi(src, k, 0);
+        (k', cl') = (k + (if c == 92 then 2 else 1), c == 34);
+        if cl then k else -k - 1
+      } else p;
+      (b2, k2) = (fm_gi(src, p + 2, 0), fm_op2(b, b1));
+      is3 = b == 46 && b1 == 46 && b2 is int[60..=61];
+      q_s = if b == 34 then if sr >= 0 then sr else -sr - 1 else p
+        + (if is3 then 3 else if k2 != 0 then 2 else 1);
+      q_a = if is_at then fm_sc(src, p + 2, n, 0) else q_s;
+      q = if is_id || b is int[48..=57] then fm_sc(src, p + 1, n, if is_id then 0 else 1) else q_a;
+      t_op = if is3 then if b2 == 61 then 61 else 62 else if k2 != 0 then k2 else fm_op1(b);
+      t_a = if b == 34 then 3 else if is_at then 4 else t_op;
+      tk = if is_id then fm_kw(src, p, q) else if b is int[48..=57] then 2 else t_a;
+      (p', err') = (q, err + (if sr < 0 || tk == 99 then 1 else 0));
+      ks' = ks.push(tk);
+      ss' = ss.push(p);
+      es' = es.push(q);
     };
   };
   FmtToks(kinds: lp.ks.push(0), starts: lp.ss.push(n), ends: lp.es.push(n), cmts: lp.cs, err: lp.err)
-};
-local fmt_push_ast(ast: FmtAst, tag: int, op: int, a: int, b: int, c: int, s: int, e: int) -> FmtParseRes = {
-  id = ast.tags.len;
-  na = ast with { tags = ast.tags.push(tag), ops = ast.ops.push(op), a = ast.a.push(a),
-    b = ast.b.push(b), c = ast.c.push(c), starts = ast.starts.push(s), ends = ast.ends.push(e) };
-  FmtParseRes(ast: na, pos: 0, node: id)
-};
-local fmt_bin_prec(k: int) -> int = match k {
-  30 -> 2, 29 -> 4, 18 -> 6, 19 -> 6, 20 -> 8, 21 -> 8, 22 -> 8, 23 -> 8,
-  24 -> 16, 25 -> 16, 26 -> 18, 27 -> 18, 33 -> 18, 34 -> 18, 32 -> 22, _ -> -1,
-};
-local fmt_parse_expr(t: FmtToks, ast: FmtAst, pos: int, min_p: int) -> FmtParseRes = {
-  pr = fmt_parse_prefix(t, ast, pos);
-  fmt_parse_infix_loop(t, pr.ast, pr.pos, pr.node, min_p)
-};
+}
 
-local fmt_parse_prefix(t: FmtToks, ast: FmtAst, pos: int) -> FmtParseRes = {
-  k = fmt_gi(t.kinds, pos, 0); s = fmt_gi(t.starts, pos, 0); e = fmt_gi(t.ends, pos, 0);
-  if k is int[1..=4] {
-    tag = match k { 2 -> 1, 1 -> 2, 3 -> 3, _ -> 4 };
-    r = fmt_push_ast(ast, tag, 0, -1, -1, -1, s, e);
-    FmtParseRes(ast: r.ast, pos: pos + 1, node: r.node)
+local fm_bp(k: int) -> int = if k == 30 then 2 else if k
+  == 29 then 4 else if k is int[18..=19] then 6 else if k is int[20..=23] then 8 else if k
+  == 60 then 14 else if k is int[24..=25] then 16 else if k is int[26..=27, 33..=34] then 18 else if k
+  == 32 then 22 else -1;
+
+local fm_expr(t: FmtToks, a: FmtAst, p: int, mp: int) -> FmtParseRes {
+  pr = fm_pref(t, a, p);
+  fm_inf(t, pr.ast, pr.pos, pr.node, mp)
+}
+
+local fm_pref(t: FmtToks, a: FmtAst, p: int) -> FmtParseRes {
+  (k, s, e) = (fm_tk(t, p), fm_gi(t.starts, p, 0), fm_gi(t.ends, p, 0));
+  if k is int[1..=4, 52..=53] {
+    r = fm_nd(a, match k { 2 -> 1, 3 -> 3, 4 -> 4, _ -> 2 }, 0, -1, -1, -1, s, e);
+    FmtParseRes(ast: r.ast, pos: p + 1, node: r.node)
   } else if k is int[25, 31] {
-    sub = fmt_parse_expr(t, ast, pos + 1, 20);
-    r = fmt_push_ast(sub.ast, 5, k, sub.node, -1, -1, s, fmt_gi(sub.ast.ends, sub.node, e));
-    FmtParseRes(ast: r.ast, pos: sub.pos, node: r.node)
+    u = fm_expr(t, a, p + 1, 20);
+    r = fm_nd(u.ast, 5, k, u.node, -1, -1, s, fm_gn(u.ast, u.node).e);
+    FmtParseRes(ast: r.ast, pos: u.pos, node: r.node)
   } else if k == 10 {
-    inner = fmt_parse_expr(t, ast, pos + 1, 0);
-    ok = fmt_gi(t.kinds, inner.pos, 0) == 11;
-    FmtParseRes(ast: if ok then inner.ast else fmt_bump_err(inner.ast),
-      pos: if ok then inner.pos + 1 else inner.pos, node: inner.node)
+    u = fm_expr(t, a, p + 1, 0);
+    ok = fm_tk(t, u.pos) == 11;
+    FmtParseRes(ast: fm_be(u.ast, ok), pos: if ok then u.pos + 1 else u.pos, node: u.node)
   } else if k == 6 {
-    cond = fmt_parse_expr(t, ast, pos + 1, 0);
-    thn = fmt_parse_expr(t, cond.ast, cond.pos, 0);
-    els = if fmt_gi(t.kinds, thn.pos, 0) == 7 then fmt_parse_expr(t, thn.ast, thn.pos + 1, 0)
-    else FmtParseRes(ast: thn.ast, pos: thn.pos, node: -1);
-    r = fmt_push_ast(els.ast, 8, 0, cond.node, thn.node, els.node, s, fmt_gi(t.ends, els.pos - 1, e));
-    FmtParseRes(ast: r.ast, pos: els.pos, node: r.node)
-  } else if k == 12 {
-    fmt_parse_block(t, ast, pos)
-  } else {
-    FmtParseRes(ast: fmt_bump_err(ast), pos: pos + 1, node: -1)
-  }
-};
+    c0 = fm_expr(t, a, p + 1, 0);
+    it = fm_tk(t, c0.pos) == 8;
+    b0 = fm_expr(t, c0.ast, if it then c0.pos + 1 else c0.pos, 0);
+    e0 = if fm_tk(t, b0.pos) == 7 then fm_expr(t, b0.ast, b0.pos + 1, 0) else b0 with { node = -1 };
+    (ea, fl, ee) = (fm_be(e0.ast, !it || e0.node >= 0), if it then 1 else 0, fm_gi(t.ends, e0.pos - 1, e));
+    r = fm_nd(ea, 8, fl, c0.node, b0.node, e0.node, s, ee);
+    FmtParseRes(ast: r.ast, pos: e0.pos, node: r.node)
+  } else if k == 12 { fm_blk(t, a, p) } else { FmtParseRes(ast: fm_be(a, false), pos: p + 1, node: -1) }
+}
 
-local fmt_push_lit(dst: Vec(int), src: Vec(int)) -> Vec(int) =
-  loop i { initial .o = dst; while i < src.len; o' = o.push(fmt_gi(src, i, 32)); }.o;
-
-local fmt_parse_block(t: FmtToks, ast: FmtAst, pos0: int) -> FmtParseRes = {
-  s0 = fmt_gi(t.starts, pos0, 0);
-  lp = loop step {
-    initial .p, .a0, .tail, .done = (pos0 + 1, ast, -1, false); initial .stmts: Vec(int) = [];
-    while step <= t.kinds.len && !done;
-    k = fmt_gi(t.kinds, p, 0);
+local fm_blk(t: FmtToks, a: FmtAst, p0: int) -> FmtParseRes {
+  (s0, emp) = (fm_gi(t.starts, p0, 0), fm_e());
+  lp = loop st {
+    initial .p, .a0, .tl, .dn, .ss = (p0 + 1, a, -1, false, emp);
+    while st <= t.kinds.len && !dn;
+    (k, k1) = (fm_tk(t, p), fm_tk(t, p + 1));
     if k is int[0, 13] {
-      p' = if k == 13 then p + 1 else p; a0' = if k == 13 then a0 else fmt_bump_err(a0); done' = true;
-    } else if k == 5 {
-      ns = fmt_gi(t.starts, p + 1, 0); ne = fmt_gi(t.ends, p + 1, 0);
-      eq_ok = fmt_gi(t.kinds, p + 1, 0) == 1 && fmt_gi(t.kinds, p + 2, 0) == 17;
-      rhs = fmt_parse_expr(t, a0, if eq_ok then p + 3 else p + 1, 0);
-      semi = fmt_gi(t.kinds, rhs.pos, 0) == 16;
-      a1 = if eq_ok && semi then rhs.ast else fmt_bump_err(rhs.ast);
-      lr = fmt_push_ast(a1, 10, 0, rhs.node, -1, -1, ns, ne);
-      p' = if semi then rhs.pos + 1 else rhs.pos; a0' = lr.ast; stmts' = stmts.push(lr.node);
+      (p', dn') = (if k == 13 then p + 1 else p, true);
+      a0' = fm_be(a0, k == 13);
+    } else if k == 5 || k == 57 && k1 == 1 && fm_tk(t, p + 2) == 17 || k == 1 && k1 == 17 {
+      (bk, n0) = (if k == 5 then 0 else if k == 57 then 2 else 1, if k == 1 then p else p + 1);
+      ok = fm_tk(t, n0) == 1 && fm_tk(t, n0 + 1) == 17;
+      rh = fm_expr(t, a0, if ok then n0 + 2 else p + 1, 0);
+      sm = fm_tk(t, rh.pos) == 16;
+      ra = fm_be(rh.ast, ok && sm);
+      (ns, ne) = (fm_gi(t.starts, n0, 0), fm_gi(t.ends, n0, 0));
+      lr = fm_nd(ra, 10, bk, rh.node, -1, -1, ns, ne);
+      p' = if sm then rh.pos + 1 else rh.pos;
+      a0' = lr.ast;
+      ss' = ss.push(lr.node);
     } else {
-      ex = fmt_parse_expr(t, a0, p, 0); has_semi = fmt_gi(t.kinds, ex.pos, 0) == 16;
-      unclosed = !has_semi && fmt_gi(t.kinds, ex.pos, 0) != 13;
-      p' = if has_semi then ex.pos + 1 else ex.pos;
-      a0' = if unclosed then fmt_bump_err(ex.ast) else ex.ast;
-      stmts' = if has_semi then stmts.push(ex.node) else stmts;
-      tail' = if has_semi then tail else ex.node; done' = unclosed;
+      ex = fm_expr(t, a0, p, 0);
+      (sm, uc) = (fm_tk(t, ex.pos) == 16, fm_tk(t, ex.pos) is not int[13, 16]);
+      (p', tl', dn') = (if sm then ex.pos + 1 else ex.pos, if sm then tl else ex.node, uc);
+      a0' = fm_be(ex.ast, !uc);
+      ss' = if sm then ss.push(ex.node) else ss;
     };
   };
-  ist = lp.a0.items.len;
-  a1 = if lp.done then lp.a0 else fmt_bump_err(lp.a0);
-  a2 = a1 with { items = fmt_push_lit(a1.items, lp.stmts) };
-  br = fmt_push_ast(a2, 9, 0, ist, lp.stmts.len, lp.tail, s0, fmt_gi(t.ends, lp.p - 1, s0));
+  a1 = fm_be(lp.a0, lp.dn);
+  a2 = a1 with { items = fm_sl(a1.items, lp.ss, 0, lp.ss.len) };
+  br = fm_nd(a2, 9, 0, lp.a0.items.len, lp.ss.len, lp.tl, s0, fm_gi(t.ends, lp.p - 1, s0));
   FmtParseRes(ast: br.ast, pos: lp.p, node: br.node)
-};
+}
 
-local fmt_parse_infix_loop(t: FmtToks, ast: FmtAst, pos: int, lhs: int, min_p: int) -> FmtParseRes = {
-  k = fmt_gi(t.kinds, pos, 0);
-  if k == 10 && 24 >= min_p {
-    lp = loop step {
-      initial .p, .a0, .done = (pos + 1, ast, false); initial .args: Vec(int) = [];
-      while step <= t.kinds.len && !done;
-      tk = fmt_gi(t.kinds, p, 0);
+local fm_inf(t: FmtToks, a: FmtAst, p: int, lh: int, mp: int) -> FmtParseRes {
+  (k, ls, emp) = (fm_tk(t, p), fm_gn(a, lh).s, fm_e());
+  if k == 10 && 24 >= mp {
+    lp = loop st {
+      initial .q, .a0, .dn, .xs = (p + 1, a, false, emp);
+      while st <= t.kinds.len && !dn;
+      tk = fm_tk(t, q);
       if tk is int[0, 11] {
-        p' = if tk == 11 then p + 1 else p; a0' = if tk == 11 then a0 else fmt_bump_err(a0); done' = true;
-      } else if tk == 1 && fmt_gi(t.kinds, p + 1, 0) == 15 {
-        ls = fmt_gi(t.starts, p, 0); le = fmt_gi(t.ends, p, 0);
-        pr = if fmt_gi(t.kinds, p + 2, 0) is int[11, 14] then FmtParseRes(ast: a0, pos: p + 2, node: -1)
-        else fmt_parse_expr(t, a0, p + 2, 0);
-        sep = fmt_gi(t.kinds, pr.pos, 0) == 14;
-        nr = fmt_push_ast(pr.ast, 12, 0, pr.node, -1, -1, ls, le);
-        p' = if sep then pr.pos + 1 else pr.pos; a0' = nr.ast; args' = args.push(nr.node);
+        (q', dn') = (if tk == 11 then q + 1 else q, true);
+        a0' = fm_be(a0, tk == 11);
       } else {
-        ar = fmt_parse_expr(t, a0, p, 0); sep = fmt_gi(t.kinds, ar.pos, 0) == 14;
-        p' = if sep then ar.pos + 1 else ar.pos; a0' = ar.ast; args' = args.push(ar.node);
+        nm = tk == 1 && fm_tk(t, q + 1) == 15;
+        (q0, pun) = (if nm then q + 2 else q, nm && fm_tk(t, if nm then q + 2 else q) is int[11, 14]);
+        pr = if pun then FmtParseRes(ast: a0, pos: q0, node: -1) else fm_expr(t, a0, q0, 0);
+        (qs, qe) = (fm_gi(t.starts, q, 0), fm_gi(t.ends, q, 0));
+        nr = if nm then fm_nd(pr.ast, 12, 0, pr.node, -1, -1, qs, qe) else pr;
+        q' = if fm_tk(t, pr.pos) == 14 then pr.pos + 1 else pr.pos;
+        a0' = nr.ast;
+        xs' = xs.push(nr.node);
       };
     };
-    ist = lp.a0.items.len;
-    a1 = if lp.done then lp.a0 else fmt_bump_err(lp.a0);
-    a2 = a1 with { items = fmt_push_lit(a1.items, lp.args) };
-    s0 = fmt_gi(a2.starts, lhs, 0); e0 = fmt_gi(t.ends, lp.p - 1, 0);
-    cr = fmt_push_ast(a2, 7, 0, lhs, ist, lp.args.len, s0, e0);
-    fmt_parse_infix_loop(t, cr.ast, lp.p, cr.node, min_p)
+    a1 = fm_be(lp.a0, lp.dn);
+    a2 = a1 with { items = fm_sl(a1.items, lp.xs, 0, lp.xs.len) };
+    cr = fm_nd(a2, 7, 0, lh, lp.a0.items.len, lp.xs.len, ls, fm_gi(t.ends, lp.q - 1, 0));
+    fm_inf(t, cr.ast, lp.q, cr.node, mp)
   } else {
-    bp = fmt_bin_prec(k);
-    if bp < min_p { FmtParseRes(ast:, pos:, node: lhs) } else {
-      rhs = fmt_parse_expr(t, ast, pos + 1, if k == 32 then bp else bp + 1);
-      s0 = fmt_gi(rhs.ast.starts, lhs, 0); e0 = fmt_gi(rhs.ast.ends, rhs.node, 0);
-      br = fmt_push_ast(rhs.ast, 6, k, lhs, rhs.node, -1, s0, e0);
-      fmt_parse_infix_loop(t, br.ast, rhs.pos, br.node, min_p)
+    bp = fm_bp(k);
+    if bp < mp { FmtParseRes(ast: a, pos: p, node: lh) } else {
+      rh = fm_expr(t, a, p + 1, if k == 32 then bp else bp + 1);
+      br = fm_nd(rh.ast, 6, k, lh, rh.node, -1, ls, fm_gn(rh.ast, rh.node).e);
+      fm_inf(t, br.ast, rh.pos, br.node, mp)
     }
   }
-};
+}
 
 /// Parses a module byte vector [src] into a flat-arena [FmtAst] via Pratt expression parsing.
-fmt_parse_module(src: Vec(int)) -> FmtAst = {
+fmt_parse_module(src: Vec(int)) -> FmtAst {
   t = fmt_lex(src);
-  init = FmtAst(tags: [], ops: [], a: [], b: [], c: [], starts: [], ends: [], items: [], decls: [],
-    decl_ends: [], cmts: t.cmts, err: t.err);
-  lp = loop step {
+  emp = fm_e();
+  init = FmtAst(ns: [], items: emp, decls: emp, decl_ends: emp, cmts: t.cmts, err: t.err);
+  lp = loop st {
     initial .p, .ast = (0, init);
-    while step <= t.kinds.len && fmt_gi(t.kinds, p, 0) != 0;
-    if fmt_gi(t.kinds, p, 0) == 1 && fmt_gi(t.kinds, p + 1, 0) == 10 {
-      plp = loop j {
-        initial .q, .pc, .ok = (p + 2, 0, true); initial .pdata: Vec(int) = [];
-        while j <= t.kinds.len && fmt_gi(t.kinds, q, 0) is not int[0, 11];
-        if fmt_gi(t.kinds, q, 0) == 1 && fmt_gi(t.kinds, q + 1, 0) == 15 && fmt_gi(t.kinds, q + 2, 0) == 1 {
-          q' = if fmt_gi(t.kinds, q + 3, 0) == 14 then q + 4 else q + 3;
-          s0 = fmt_gi(t.starts, q, 0); e0 = fmt_gi(t.ends, q, 0);
-          s2 = fmt_gi(t.starts, q + 2, 0); e2 = fmt_gi(t.ends, q + 2, 0);
-          pdata' = pdata.push(s0).push(e0).push(s2).push(e2); pc' = pc + 1;
-        } else { q' = q + 1; ok' = false; };
+    while st <= t.kinds.len && fm_tk(t, p) != 0;
+    (loc, ds) = (fm_tk(t, p) == 5, fm_gi(t.starts, p, 0));
+    q = if loc then p + 1 else p;
+    if fm_tk(t, q) == 1 && fm_tk(t, q + 1) == 10 {
+      pl = loop j {
+        initial .u, .pc, .ok, .pd = (q + 2, 0, true, emp);
+        while j <= t.kinds.len && fm_tk(t, u) is not int[0, 11];
+        if fm_tk(t, u) == 1 && fm_tk(t, u + 1) == 15 && fm_tk(t, u + 2) == 1 {
+          p1 = pd.push(fm_gi(t.starts, u, 0)).push(fm_gi(t.ends, u, 0));
+          pd' = p1.push(fm_gi(t.starts, u + 2, 0)).push(fm_gi(t.ends, u + 2, 0));
+          (u', pc') = (if fm_tk(t, u + 3) == 14 then u + 4 else u + 3, pc + 1);
+        } else {
+          (u', ok') = (u + 1, false);
+        };
       };
-      q2 = if fmt_gi(t.kinds, plp.q, 0) == 11 then plp.q + 1 else plp.q;
-      has_ret = fmt_gi(t.kinds, q2, 0) == 28 && fmt_gi(t.kinds, q2 + 1, 0) == 1;
-      q3 = if has_ret then q2 + 2 else q2;
-      has_eq = fmt_gi(t.kinds, q3, 0) == 17;
-      is_blk_fn = !has_eq && fmt_gi(t.kinds, q3, 0) == 12;
-      body = fmt_parse_expr(t, ast, if has_eq then q3 + 1 else q3, 0);
-      has_semi = fmt_gi(t.kinds, body.pos, 0) == 16;
-      term_ok = is_blk_fn || (has_eq && has_semi);
-      ist = body.ast.items.len;
-      its = fmt_push_lit(body.ast.items, plp.pdata)
-        .push(if has_ret then fmt_gi(t.starts, q2 + 1, 0) else 0)
-        .push(if has_ret then fmt_gi(t.ends, q2 + 1, 0) else 0);
-      a1 = body.ast with { items = its, err = body.ast.err + (if plp.ok && term_ok then 0 else 1) };
-      ds0 = fmt_gi(t.starts, p, 0); de0 = fmt_gi(t.ends, p, 0);
-      dr = fmt_push_ast(a1, 11, plp.pc, ist, body.node, if has_ret then 1 else 0, ds0, de0);
-      decl_end = if has_semi then fmt_gi(t.ends, body.pos, 0) else fmt_gi(body.ast.ends, body.node, 0);
-      p' = if has_semi then body.pos + 1 else body.pos;
-      ast' = dr.ast with { decls = dr.ast.decls.push(dr.node), decl_ends = dr.ast.decl_ends.push(decl_end) };
-    } else { p' = p + 1; ast' = fmt_bump_err(ast); };
+      q2 = if fm_tk(t, pl.u) == 11 then pl.u + 1 else pl.u;
+      hr = fm_tk(t, q2) == 28 && fm_tk(t, q2 + 1) == 1;
+      (q3, heq) = (if hr then q2 + 2 else q2, fm_tk(t, if hr then q2 + 2 else q2) == 17);
+      bd = fm_expr(t, ast, if heq then q3 + 1 else q3, 0);
+      hsm = fm_tk(t, bd.pos) == 16;
+      (rs, re) = if hr then (fm_gi(t.starts, q2 + 1, 0), fm_gi(t.ends, q2 + 1, 0)) else (0, 0);
+      its = fm_sl(bd.ast.items, pl.pd, 0, pl.pd.len).push(rs).push(re).push(ds);
+      a1 = fm_be(bd.ast with { items = its }, pl.ok && (!heq && fm_tk(t, q3) == 12 || heq && hsm));
+      fl = (if hr then 1 else 0) + (if loc then 2 else 0);
+      dr = fm_nd(a1, 11, pl.pc, bd.ast.items.len, bd.node, fl, fm_gi(t.starts, q, 0), fm_gi(t.ends, q, 0));
+      de = if hsm then fm_gi(t.ends, bd.pos, 0) else fm_gn(bd.ast, bd.node).e;
+      p' = if hsm then bd.pos + 1 else bd.pos;
+      ast' = dr.ast with { decls = dr.ast.decls.push(dr.node), decl_ends = dr.ast.decl_ends.push(de) };
+    } else {
+      p' = p + 1;
+      ast' = fm_be(ast, false);
+    };
   };
-  if fmt_gi(t.kinds, lp.p, 0) != 0 then fmt_bump_err(lp.ast) else lp.ast
-};
-local fmt_push_slice(o: Vec(int), src: Vec(int), s: int, e: int) -> Vec(int) =
-  loop i { initial .acc = o; while i < e - s; acc' = acc.push(fmt_gi(src, s + i, 32)); }.acc;
-local fmt_push_indent(o: Vec(int), ind: int) -> Vec(int) =
-  loop i { initial .acc = o; while i < ind; acc' = acc.push(32); }.acc;
-local fmt_op_bytes(op: int) -> Vec(int) = match op {
-  18 -> [61, 61], 19 -> [33, 61], 20 -> [60], 21 -> [60, 61], 22 -> [62], 23 -> [62, 61],
-  24 -> [43], 25 -> [45], 26 -> [42], 27 -> [47], 29 -> [38, 38], 30 -> [124, 124],
-  32 -> [94], 33 -> [100, 105, 118], 34 -> [109, 111, 100], _ -> [63],
-};
+  fm_be(lp.ast, fm_tk(t, lp.p) == 0)
+}
 
-local fmt_emit_block(o: Vec(int), src: Vec(int), ast: FmtAst, a: int, b: int, c: int, ind: int) -> Vec(int) =
-  if b == 0 && c >= 0 { fmt_emit_expr(o.push(123).push(32), src, ast, c, 0, ind).push(32).push(125) } else {
-    ni = ind + 2;
-    o2 = loop i {
-      initial .acc = o.push(123).push(10); while i < b;
-      sid = fmt_gi(ast.items, a + i, -1); a1 = fmt_push_indent(acc, ni);
-      a2 = if fmt_gi(ast.tags, sid, 0) == 10 {
-        s0 = fmt_gi(ast.starts, sid, 0); e0 = fmt_gi(ast.ends, sid, 0);
-        p1 = fmt_push_lit(fmt_push_slice(fmt_push_lit(a1, [108, 111, 99, 97, 108, 32]), src, s0, e0),
-          [32, 61, 32]);
-        fmt_emit_expr(p1, src, ast, fmt_gi(ast.a, sid, -1), 0, ni)
-      } else { fmt_emit_expr(a1, src, ast, sid, 0, ni) };
-      acc' = a2.push(59).push(10);
-    }.acc;
-    o3 = if c >= 0 then fmt_emit_expr(fmt_push_indent(o2, ni), src, ast, c, 0, ni).push(10) else o2;
-    fmt_push_indent(o3, ind).push(125)
-  };
+local fm_opw(op: int) -> int = if op == 18 then 15677 else if op == 19 then 15649 else if op
+  == 20 then 60 else if op == 21 then 15676 else if op == 22 then 62 else if op == 23 then 15678 else if op
+  == 24 then 43 else if op == 25 then 45 else if op == 26 then 42 else if op == 27 then 47 else if op
+  == 29 then 9766 else if op == 30 then 31868 else if op == 32 then 94 else if op
+  == 33 then 7760228 else if op == 34 then 6582125 else if op == 60 then 11051 else 63;
 
-local fmt_emit_expr(o: Vec(int), src: Vec(int), ast: FmtAst, nid: int, min_p: int, ind: int) -> Vec(int) = {
-  tag = fmt_gi(ast.tags, nid, 0); op = fmt_gi(ast.ops, nid, 0);
-  a = fmt_gi(ast.a, nid, -1); b = fmt_gi(ast.b, nid, -1); c = fmt_gi(ast.c, nid, -1);
-  if tag is int[1..=4] {
-    fmt_push_slice(o, src, fmt_gi(ast.starts, nid, 0), fmt_gi(ast.ends, nid, 0))
-  } else if tag == 5 {
-    o1 = if 20 < min_p then o.push(40) else o;
-    o2 = fmt_emit_expr(o1.push(if op == 25 then 45 else 33), src, ast, a, 20, ind);
-    if 20 < min_p then o2.push(41) else o2
-  } else if tag == 6 {
-    bp = fmt_bin_prec(op); need_p = bp < min_p;
-    lmin = if op is int[18..=23, 32] then bp + 1 else bp;
-    o2 = fmt_emit_expr(if need_p then o.push(40) else o, src, ast, a, lmin, ind);
-    o3 = fmt_emit_expr(fmt_push_lit(o2.push(32), fmt_op_bytes(op)).push(32), src, ast, b,
-      if op == 32 then bp else bp + 1, ind);
-    if need_p then o3.push(41) else o3
-  } else if tag == 7 {
-    o1 = fmt_emit_expr(o, src, ast, a, 24, ind).push(40);
-    loop i { initial .acc = o1; while i < c;
-      acc' = fmt_emit_expr(if i > 0 then acc.push(44).push(32) else acc, src, ast,
-        fmt_gi(ast.items, b + i, -1), 0, ind); }.acc.push(41)
-  } else if tag == 8 {
-    o0 = if min_p > 0 then o.push(40) else o;
-    o1 = fmt_emit_expr(fmt_push_lit(o0, [105, 102, 32]), src, ast, a, 0, ind).push(32);
-    o2 = fmt_emit_expr(o1, src, ast, b, 0, ind);
-    o3 = if c >= 0 then fmt_emit_expr(fmt_push_lit(o2, [32, 101, 108, 115, 101, 32]), src, ast, c, 0, ind)
-    else o2;
-    if min_p > 0 then o3.push(41) else o3
-  } else if tag == 9 { fmt_emit_block(o, src, ast, a, b, c, ind) }
-  else if tag == 12 {
-    o1 = fmt_push_slice(o, src, fmt_gi(ast.starts, nid, 0), fmt_gi(ast.ends, nid, 0)).push(58);
-    if fmt_is_pun(src, ast, nid) then o1 else fmt_emit_expr(o1.push(32), src, ast, a, 0, ind)
+local fm_pun(cx: FmtCtx, u: FmtNd) -> bool = u.a < 0
+  || fm_gn(cx.ast, u.a).tg == 2
+    && fm_eq(cx.src, u.s, u.e, cx.src, fm_gn(cx.ast, u.a).s, fm_gn(cx.ast, u.a).e);
+
+local fm_ee(o: Vec(int), cx: FmtCtx, id: int, mp: int, ind: int) -> Vec(int) {
+  u = fm_gn(cx.ast, id);
+  if u.tg is int[1..=4] { fm_sl(o, cx.src, u.s, u.e) } else if u.tg == 5 {
+    o2 = fm_ee((if 20 < mp then o.push(40) else o).push(if u.op == 25 then 45 else 33), cx, u.a, 20, ind);
+    if 20 < mp then o2.push(41) else o2
+  } else if u.tg == 6 {
+    (bp, np) = (fm_bp(u.op), fm_bp(u.op) < mp);
+    o2 = fm_ee(if np then o.push(40) else o, cx, u.a, if u.op is int[18..=23, 32] then bp + 1 else bp, ind);
+    sp = fm_pk(if u.op == 32 then o2 else o2.push(32), fm_opw(u.op));
+    o3 = fm_ee(if u.op == 32 then sp else sp.push(32), cx, u.b, if u.op == 32 then bp else bp + 1, ind);
+    if np then o3.push(41) else o3
+  } else if u.tg == 7 {
+    loop i {
+      initial .r = fm_ee(o, cx, u.a, 24, ind).push(40);
+      while i < u.c;
+      r' = fm_ee(if i > 0 then fm_pk(r, 8236) else r, cx, fm_gi(cx.ast.items, u.b + i, -1), 0, ind);
+    }.r.push(41)
+  } else if u.tg == 8 {
+    o1 = fm_ee(fm_pk(if mp > 0 then o.push(40) else o, 2123369), cx, u.a, 0, ind);
+    o2 = fm_ee(fm_pk(o1, if u.op == 1 then 35658519835680 else 32), cx, u.b, 0, ind);
+    o3 = if u.c >= 0 then fm_ee(fm_pk(o2, 35620100269344), cx, u.c, 0, ind) else o2;
+    if mp > 0 then o3.push(41) else o3
+  } else if u.tg == 9 {
+    if u.b == 0 && u.c >= 0 { fm_ee(fm_pk(o, 8315), cx, u.c, 0, ind).push(32).push(125) } else {
+      ni = ind + 2;
+      o2 = loop i {
+        initial .r = o.push(123).push(10);
+        while i < u.b;
+        sid = fm_gi(cx.ast.items, u.a + i, -1);
+        sn = fm_gn(cx.ast, sid);
+        a1 = fm_sl(r, [], 0, ni);
+        p0 = if sn.op == 0 then fm_pk(a1, 35649862463340) else if sn.op == 2 then a1.push(46) else a1;
+        p1 = fm_pk(fm_sl(p0, cx.src, sn.s, sn.e), 2112800);
+        a2 = if sn.tg == 10 then fm_ee(p1, cx, sn.a, 0, ni) else fm_ee(a1, cx, sid, 0, ni);
+        r' = a2.push(59).push(10);
+      }.r;
+      fm_sl(if u.c >= 0 then fm_ee(fm_sl(o2, [], 0, ni), cx, u.c, 0, ni).push(10) else o2, [], 0, ind).push(
+        125,
+      )
+    }
+  } else if u.tg == 12 {
+    o1 = fm_sl(o, cx.src, u.s, u.e).push(58);
+    if fm_pun(cx, u) then o1 else fm_ee(o1.push(32), cx, u.a, 0, ind)
   } else { o }
-};
-local fmt_is_pun(s: Vec(int), a: FmtAst, n: int) -> bool = {
-  v = fmt_gi(a.a, n, -1);
-  v < 0 || (fmt_gi(a.tags, v, 0) == 2 && fmt_slice_eq(s, fmt_gi(a.starts, n, 0), fmt_gi(a.ends, n, 0),
-    s, fmt_gi(a.starts, v, 0), fmt_gi(a.ends, v, 0)))
-};
-local fmt_emit_decl(o: Vec(int), src: Vec(int), ast: FmtAst, did: int) -> Vec(int) = {
-  pc = fmt_gi(ast.ops, did, 0); ist = fmt_gi(ast.a, did, 0);
-  o1 = fmt_push_slice(o, src, fmt_gi(ast.starts, did, 0), fmt_gi(ast.ends, did, 0)).push(40);
+}
+
+local fm_ed(o: Vec(int), cx: FmtCtx, did: int) -> Vec(int) {
+  (u, src, its) = (fm_gn(cx.ast, did), cx.src, cx.ast.items);
+  h0 = fm_sl(if bitAnd(u.c, 2) != 0 then fm_pk(o, 35649862463340) else o, src, u.s, u.e).push(40);
   o2 = loop i {
-    initial .acc = o1; while i < pc;
-    a1 = if i > 0 then acc.push(44).push(32) else acc; base = ist + i * 4;
-    s0 = fmt_gi(ast.items, base, 0); e0 = fmt_gi(ast.items, base + 1, 0);
-    s1 = fmt_gi(ast.items, base + 2, 0); e1 = fmt_gi(ast.items, base + 3, 0);
-    acc' = fmt_push_slice(fmt_push_slice(a1, src, s0, e0).push(58).push(32), src, s1, e1);
-  }.acc.push(41);
-  o3 = if fmt_gi(ast.c, did, 0) != 0 then fmt_push_slice(fmt_push_lit(o2, [32, 45, 62, 32]), src,
-    fmt_gi(ast.items, ist + pc * 4, 0), fmt_gi(ast.items, ist + pc * 4 + 1, 0)) else o2;
-  body = fmt_gi(ast.b, did, -1);
-  if fmt_gi(ast.tags, body, 0) == 9 then fmt_emit_expr(o3.push(32), src, ast, body, 0, 0).push(10)
-  else fmt_emit_expr(fmt_push_lit(o3, [32, 61, 32]), src, ast, body, 0, 0).push(59).push(10)
+    initial .r = h0;
+    while i < u.op;
+    bs = u.a + i * 4;
+    a1 = fm_sl(if i > 0 then fm_pk(r, 8236) else r, src, fm_gi(its, bs, 0), fm_gi(its, bs + 1, 0));
+    r' = fm_sl(fm_pk(a1, 8250), src, fm_gi(its, bs + 2, 0), fm_gi(its, bs + 3, 0));
+  }.r.push(41);
+  (ri, is_b) = (u.a + u.op * 4, fm_gn(cx.ast, u.b).tg == 9);
+  (rs, re) = (fm_gi(its, ri, 0), fm_gi(its, ri + 1, 0));
+  o3 = if bitAnd(u.c, 1) != 0 then fm_sl(fm_pk(o2, 540945696), src, rs, re) else o2;
+  o4 = fm_ee(if is_b then o3.push(32) else fm_pk(o3, 2112800), cx, u.b, 0, 0);
+  if is_b then o4.push(10) else o4.push(59).push(10)
+}
+
+local fm_eqi(c1: FmtCtx, c2: FmtCtx, i1: int, i2: int) -> bool {
+  (a1, a2) = (c1.ast.items, c2.ast.items);
+  fm_eq(c1.src, fm_gi(a1, i1, 0), fm_gi(a1, i1 + 1, 0), c2.src, fm_gi(a2, i2, 0), fm_gi(a2, i2 + 1, 0))
+}
+
+local fm_eqn(c1: FmtCtx, n1: int, c2: FmtCtx, n2: int) -> bool = if n1 < 0 && n2 < 0 { true } else if n1 < 0
+  || n2 < 0 { false } else {
+  (u, v) = (fm_gn(c1.ast, n1), fm_gn(c2.ast, n2));
+  nm = fm_eq(c1.src, u.s, u.e, c2.src, v.s, v.e);
+  if u.tg != v.tg || u.op != v.op { false } else if u.tg is int[1..=4] { nm } else if u.tg is int[5, 10] {
+    (u.tg != 10 || nm) && fm_eqn(c1, u.a, c2, v.a)
+  } else if u.tg == 6 { fm_eqn(c1, u.a, c2, v.a) && fm_eqn(c1, u.b, c2, v.b) } else if u.tg == 8 {
+    fm_eqn(c1, u.a, c2, v.a) && fm_eqn(c1, u.b, c2, v.b) && fm_eqn(c1, u.c, c2, v.c)
+  } else if u.tg is int[7, 9] {
+    (i1, i2, cnt) = if u.tg == 7 then (u.b, v.b, u.c) else (u.a, v.a, u.b);
+    cnt == (if u.tg == 7 then v.c else v.b)
+      && fm_eqn(c1, if u.tg == 7 then u.a else u.c, c2, if u.tg == 7 then v.a else v.c)
+      && loop i {
+        initial .ok = true;
+        while i < cnt && ok;
+        ok' = fm_eqn(c1, fm_gi(c1.ast.items, i1 + i, -1), c2, fm_gi(c2.ast.items, i2 + i, -1));
+      }.ok
+  } else if u.tg == 11 {
+    pok = loop i {
+      initial .p = true;
+      while i < u.op && p;
+      p' = fm_eqi(c1, c2, u.a + i * 4, v.a + i * 4) && fm_eqi(c1, c2, u.a + i * 4 + 2, v.a + i * 4 + 2);
+    }.p;
+    rok = bitAnd(u.c, 1) == 0 || fm_eqi(c1, c2, u.a + u.op * 4, v.a + v.op * 4);
+    nm && u.c == v.c && pok && rok && fm_eqn(c1, u.b, c2, v.b)
+  } else if u.tg == 12 { nm && (fm_pun(c1, u) && fm_pun(c2, v) || fm_eqn(c1, u.a, c2, v.a)) } else { false }
 };
-local fmt_slice_eq(s1: Vec(int), a1: int, b1: int, s2: Vec(int), a2: int, b2: int) -> bool =
-  if b1 - a1 != b2 - a2 then false else loop i {
-    initial .ok = true; while i < b1 - a1 && ok;
-    ok' = fmt_gi(s1, a1 + i, -1) == fmt_gi(s2, a2 + i, -2);
-  }.ok;
-local fmt_list_eq(s1: Vec(int), a1: FmtAst, st1: int, s2: Vec(int), a2: FmtAst, st2: int, cnt: int) -> bool =
-  loop i { initial .ok = true; while i < cnt && ok;
-    ok' = fmt_ast_node_eq(s1, a1, fmt_gi(a1.items, st1 + i, -1), s2, a2, fmt_gi(a2.items, st2 + i, -1)); }.ok;
-local fmt_item_eq(s1: Vec(int), a1: FmtAst, i1: int, s2: Vec(int), a2: FmtAst, i2: int) -> bool =
-  fmt_slice_eq(s1, fmt_gi(a1.items, i1, 0), fmt_gi(a1.items, i1 + 1, 0),
-    s2, fmt_gi(a2.items, i2, 0), fmt_gi(a2.items, i2 + 1, 0));
-local fmt_sig_eq(s1: Vec(int), a1: FmtAst, n1: int, s2: Vec(int), a2: FmtAst, n2: int) -> bool = {
-  pc = fmt_gi(a1.ops, n1, 0); i1 = fmt_gi(a1.a, n1, 0); i2 = fmt_gi(a2.a, n2, 0);
-  ok = loop i { initial .p = true; while i < pc && p; b1 = i1 + i * 4; b2 = i2 + i * 4;
-    p' = fmt_item_eq(s1, a1, b1, s2, a2, b2) && fmt_item_eq(s1, a1, b1 + 2, s2, a2, b2 + 2); }.p;
-  ok && (fmt_gi(a1.c, n1, 0) == 0 || fmt_item_eq(s1, a1, i1 + pc * 4, s2, a2, i2 + pc * 4))
-};
-local fmt_ast_node_eq(s1: Vec(int), a1: FmtAst, n1: int, s2: Vec(int), a2: FmtAst, n2: int) -> bool =
-  if n1 < 0 && n2 < 0 { true } else if n1 < 0 || n2 < 0 { false } else {
-    t1 = fmt_gi(a1.tags, n1, 0);
-    s1a = fmt_gi(a1.starts, n1, 0); e1a = fmt_gi(a1.ends, n1, 0);
-    s2a = fmt_gi(a2.starts, n2, 0); e2a = fmt_gi(a2.ends, n2, 0);
-    if t1 != fmt_gi(a2.tags, n2, 0) || fmt_gi(a1.ops, n1, 0) != fmt_gi(a2.ops, n2, 0) { false }
-    else if t1 is int[1..=4] { fmt_slice_eq(s1, s1a, e1a, s2, s2a, e2a) }
-    else if t1 is int[5, 10] {
-      (t1 != 10 || fmt_slice_eq(s1, s1a, e1a, s2, s2a, e2a))
-        && fmt_ast_node_eq(s1, a1, fmt_gi(a1.a, n1, -1), s2, a2, fmt_gi(a2.a, n2, -1))
-    } else if t1 == 6 {
-      fmt_ast_node_eq(s1, a1, fmt_gi(a1.a, n1, -1), s2, a2, fmt_gi(a2.a, n2, -1))
-        && fmt_ast_node_eq(s1, a1, fmt_gi(a1.b, n1, -1), s2, a2, fmt_gi(a2.b, n2, -1))
-    } else if t1 == 8 {
-      fmt_ast_node_eq(s1, a1, fmt_gi(a1.a, n1, -1), s2, a2, fmt_gi(a2.a, n2, -1))
-        && fmt_ast_node_eq(s1, a1, fmt_gi(a1.b, n1, -1), s2, a2, fmt_gi(a2.b, n2, -1))
-        && fmt_ast_node_eq(s1, a1, fmt_gi(a1.c, n1, -1), s2, a2, fmt_gi(a2.c, n2, -1))
-    } else if t1 == 7 {
-      c1 = fmt_gi(a1.c, n1, 0);
-      c1 == fmt_gi(a2.c, n2, 0) && fmt_ast_node_eq(s1, a1, fmt_gi(a1.a, n1, -1), s2, a2, fmt_gi(a2.a, n2, -1))
-        && fmt_list_eq(s1, a1, fmt_gi(a1.b, n1, 0), s2, a2, fmt_gi(a2.b, n2, 0), c1)
-    } else if t1 == 9 {
-      cnt = fmt_gi(a1.b, n1, 0);
-      cnt == fmt_gi(a2.b, n2, 0)
-        && fmt_ast_node_eq(s1, a1, fmt_gi(a1.c, n1, -1), s2, a2, fmt_gi(a2.c, n2, -1))
-        && fmt_list_eq(s1, a1, fmt_gi(a1.a, n1, 0), s2, a2, fmt_gi(a2.a, n2, 0), cnt)
-    } else if t1 == 11 {
-      fmt_slice_eq(s1, s1a, e1a, s2, s2a, e2a) && fmt_gi(a1.c, n1, 0) == fmt_gi(a2.c, n2, 0)
-        && fmt_sig_eq(s1, a1, n1, s2, a2, n2)
-        && fmt_ast_node_eq(s1, a1, fmt_gi(a1.b, n1, -1), s2, a2, fmt_gi(a2.b, n2, -1))
-    } else if t1 == 12 {
-      fmt_slice_eq(s1, s1a, e1a, s2, s2a, e2a) && ((fmt_is_pun(s1, a1, n1) && fmt_is_pun(s2, a2, n2))
-        || fmt_ast_node_eq(s1, a1, fmt_gi(a1.a, n1, -1), s2, a2, fmt_gi(a2.a, n2, -1)))
-    } else { false }
-  };
 
 /// Verifies structural AST equality between original [s1] and formatted [s2] (`0` on match).
-fmt_verify_ast_eq(s1: Vec(int), s2: Vec(int)) -> int = {
+fmt_verify_ast_eq(s1: Vec(int), s2: Vec(int)) -> int {
   a1 = fmt_parse_module(s1);
   if a1.err != 0 { 1 } else {
     a2 = fmt_parse_module(s2);
-    if a2.err != 0 { 2 } else if a1.decls.len != a2.decls.len { 3 } else {
-      eq = loop i { initial .ok = true; while i < a1.decls.len && ok;
-        ok' = fmt_ast_node_eq(s1, a1, fmt_gi(a1.decls, i, -1), s2, a2, fmt_gi(a2.decls, i, -1)); }.ok;
-      if eq then 0 else 3
-    }
+    (c1, c2) = (FmtCtx(src: s1, ast: a1), FmtCtx(src: s2, ast: a2));
+    if a2.err != 0 { 2 } else if a1.decls.len != a2.decls.len { 3 } else if loop i {
+      initial .ok = true;
+      while i < a1.decls.len && ok;
+      ok' = fm_eqn(c1, fm_gi(a1.decls, i, -1), c2, fm_gi(a2.decls, i, -1));
+    }.ok { 0 } else { 3 }
   }
-};
-local fmt_emit_gap_comments(o: Vec(int), src: Vec(int), g0: int, g1: int, at_start: bool) -> Vec(int) = {
-  lp = loop step {
-    initial .p, .out, .nls, .emitted = (g0, o, 0, 0);
-    while step <= g1 - g0 && p < g1;
-    b = fmt_gi(src, p, 0); b1 = if p + 1 < g1 then fmt_gi(src, p + 1, 0) else 0;
-    if b == 10 { p' = p + 1; nls' = nls + 1; }
-    else if b is int[9, 13, 32] { p' = p + 1; }
-    else if b == 47 && b1 == 47 {
-      ce = loop j { initial .k = p + 2; while j < g1 - p && k < g1
-        && fmt_gi(src, k, 10) is not int[10, 13]; k' = k + 1; }.k;
-      te = loop j { initial .k = ce; while j < ce - p && k > p
-        && fmt_gi(src, k - 1, 0) is int[9, 32]; k' = k - 1; }.k;
-      o1 = if (!at_start || emitted > 0) && nls >= 2 then out.push(10) else out;
-      p' = ce; out' = fmt_push_slice(o1, src, p, te).push(10); nls' = 0; emitted' = emitted + 1;
-    } else if b == 47 && b1 == 42 {
-      ce = fmt_skip_block_c(src, p + 2);
-      o1 = if (!at_start || emitted > 0) && nls >= 2 then out.push(10) else out;
-      p' = ce; out' = fmt_push_slice(o1, src, p, ce).push(10); nls' = 0; emitted' = emitted + 1;
-    } else { p' = p + 1; };
+}
+
+local fm_adv(cs: Vec(int), ci: int, lim: int) -> int = loop {
+  initial .k = ci;
+  while k < cs.len && fm_gi(cs, k, lim) < lim;
+  k' = k + 1;
+}.k;
+
+local fm_ecmts(o: Vec(int), src: Vec(int), g0: int, g1: int, at0: bool) -> Vec(int) {
+  lp = loop st {
+    initial .p, .out, .nls, .em = (g0, o, 0, 0);
+    while st <= g1 - g0 && p < g1;
+    (b, b1) = (fm_gi(src, p, 0), if p + 1 < g1 then fm_gi(src, p + 1, 0) else 0);
+    if b == 47 && b1 is int[42, 47] {
+      ce = if b1 == 47 then fm_sc(src, p + 2, g1, 2) else fm_bc(src, p + 2);
+      te = if b1 == 47 then loop j {
+        initial .k = ce;
+        while j < ce - p && k > p && fm_gi(src, k - 1, 0) is int[9, 32];
+        k' = k - 1;
+      }.k else ce;
+      (p', nls', em') = (ce, 0, em + 1);
+      out' = fm_sl(if (!at0 || em > 0) && nls >= 2 then out.push(10) else out, src, p, te).push(10);
+    } else {
+      (p', nls') = (p + 1, if b == 10 then nls + 1 else nls);
+    };
   };
-  if lp.emitted > 0 && lp.nls >= 2 && g1 < src.len then lp.out.push(10) else lp.out
-};
-/// Canonically formats [src] with comment preservation and fail-closed [fmt_verify_ast_eq] check.
-fmt_format_canonical(src: Vec(int)) -> FmtCanonOut = {
+  if lp.em > 0 && lp.nls >= 2 && g1 < src.len then lp.out.push(10) else lp.out
+}
+
+/// Canonically formats [src] with comment preservation, 110-col layout, and fail-closed [fmt_verify_ast_eq].
+fmt_format_canonical(src: Vec(int)) -> FmtCanonOut {
   a1 = fmt_parse_module(src);
   if a1.err != 0 { FmtCanonOut(status: 1, changed: 0, out: []) } else {
+    (cx, emp) = (FmtCtx(src:, ast: a1), fm_e());
     lp = loop i {
-      initial .o: Vec(int) = []; initial .prev_e, .ci, .lost = (0, 0, 0);
+      initial .o, .pe, .ci, .lost = (emp, 0, 0, 0);
       while i < a1.decls.len;
-      did = fmt_gi(a1.decls, i, -1); ds = fmt_gi(a1.starts, did, 0); de = fmt_gi(a1.decl_ends, i, ds);
-      c1 = loop { initial .k = ci; while k < a1.cmts.len && fmt_gi(a1.cmts, k, de) < ds; k' = k + 1; }.k;
-      c2 = loop { initial .k = c1; while k < a1.cmts.len && fmt_gi(a1.cmts, k, de) < de; k' = k + 1; }.k;
-      o1 = fmt_emit_gap_comments(if i > 0 then o.push(10) else o, src, prev_e, ds, true);
-      o' = fmt_emit_decl(o1, src, a1, did); prev_e' = de; ci' = c2; lost' = lost + (c2 - c1);
+      did = fm_gi(a1.decls, i, -1);
+      u = fm_gn(a1, did);
+      (ds, de) = (fm_gi(a1.items, u.a + u.op * 4 + 2, 0), fm_gi(a1.decl_ends, i, 0));
+      c1 = fm_adv(a1.cmts, ci, ds);
+      c2 = fm_adv(a1.cmts, c1, de);
+      o' = fm_ed(fm_ecmts(if i > 0 then o.push(10) else o, src, pe, ds, true), cx, did);
+      (pe', ci', lost') = (de, c2, lost + (c2 - c1));
     };
-    if lp.lost > 0 { FmtCanonOut(status: fmt_err_comment_loss(), changed: 0, out: []) } else {
-      rendered = fmt_emit_gap_comments(lp.o, src, lp.prev_e, src.len, a1.decls.len == 0);
-      st = fmt_verify_ast_eq(src, rendered);
-      if st != 0 { FmtCanonOut(status: st, changed: 0, out: []) } else {
-        same = fmt_slice_eq(src, 0, src.len, rendered, 0, rendered.len);
-        FmtCanonOut(status: 0, changed: if same then 0 else 1, out: rendered)
-      }
-    }
+    rd = if lp.lost > 0 then emp else fm_ecmts(lp.o, src, lp.pe, src.len, a1.decls.len == 0);
+    st = if lp.lost > 0 then fmt_err_comment_loss() else fmt_verify_ast_eq(src, rd);
+    chg = if st == 0 && !fm_eq(src, 0, src.len, rd, 0, rd.len) then 1 else 0;
+    FmtCanonOut(status: st, changed: chg, out: if st == 0 then rd else emp)
   }
-};
+}
+
 /// Formats packed multi-file slices in [buf] delimited by [starts] and [ends] with error isolation.
-fmt_format_tree(buf: Vec(int), starts: Vec(int), ends: Vec(int)) -> FmtTreeSummary = {
+fmt_format_tree(buf: Vec(int), starts: Vec(int), ends: Vec(int)) -> FmtTreeSummary {
   lp = loop i {
-    initial .ok, .chg, .fail, .bytes = (0, 0, 0, 0); while i < starts.len;
-    s = fmt_gi(starts, i, 0); e = fmt_gi(ends, i, s);
-    res = fmt_format_canonical(fmt_push_slice([], buf, s, e));
-    if res.status == 0 { ok' = ok + 1; chg' = chg + res.changed; bytes' = bytes + res.out.len; }
-    else { fail' = fail + 1; };
+    initial .ok, .chg, .fail, .bytes = (0, 0, 0, 0);
+    while i < starts.len;
+    r = fmt_format_canonical(fm_sl([], buf, fm_gi(starts, i, 0), fm_gi(ends, i, 0)));
+    z = r.status == 0;
+    (ok', chg') = (ok + (if z then 1 else 0), chg + (if z then r.changed else 0));
+    (fail', bytes') = (fail + (if z then 0 else 1), bytes + (if z then r.out.len else 0));
   };
   FmtTreeSummary(files_ok: lp.ok, files_changed: lp.chg, files_failed: lp.fail, total_bytes: lp.bytes)
-};
+}
 
-main() -> int = {
-  src = [102, 40, 120, 58, 32, 105, 110, 116, 41, 32, 45, 62, 32, 105, 110, 116, 32, 61, 32, 40, 40, 120, 32,
-    43, 32, 49, 41, 32, 42, 32, 50, 41, 59];
-  r1 = fmt_format_canonical(src); r2 = fmt_format_canonical(r1.out);
-  if r1.status == 0 && r2.status == 0 && r2.changed == 0 then r1.out.len else -1
-};
+main() -> int {
+  s0 = fm_pk(fm_pk(fm_pk([], 115587140823142), 68363534038126), 67209601640736);
+  r1 = fmt_format_canonical(fm_pk(fm_pk(fm_pk(s0, 47418454845472), 35365300285728), 3877170));
+  if r1.status == 0 && fmt_format_canonical(r1.out).changed == 0 then r1.out.len else -1
+}

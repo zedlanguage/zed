@@ -27,6 +27,8 @@ mod drivers;
 mod hardening;
 #[path = "r9_port_codecs_vfs/harness.rs"]
 mod harness;
+#[path = "r9_port_codecs_vfs/libzed_and_spill.rs"]
+mod libzed_and_spill;
 #[path = "r9_port_codecs_vfs/vfs_hardening.rs"]
 mod vfs_hardening;
 

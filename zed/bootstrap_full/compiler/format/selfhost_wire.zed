@@ -1,0 +1,133 @@
+//! Real self-hosted canonical 110-column formatter wiring bridge
+//! (`zed/bootstrap_full/compiler/format/selfhost_wire.zed`, `PortCaps = []`).
+//!
+//! Wires `zed/bootstrap_full/compiler/format` directly onto the finalized 35-module
+//! `zed/selfhost/syntax/format/` Wadler-Lindig formatter, fail-closed AST-equality verifier, and
+//! Markdown-aware comment reflow engine.
+
+import span.types.{file_id_new};
+
+import syntax.ast.dot_assign.{SyntaxMode};
+
+import syntax.format.canon.{
+  CanonicalFormatOutput,
+  format_source_canonical_with_mode,
+  verify_formatted_ast_equality,
+};
+
+import syntax.format.comment_reflow.{reflow_comment_block};
+
+/// Result of canonical formatting through the wired `zed/selfhost/syntax/format/canon` engine.
+///
+/// ## Fields
+/// - [status]: `0` on verified round-trip, `1` on parse error, `2` on reparse error, `3` on AST mismatch, `4`
+///   on comment relocation.
+/// - [changed]: `true` iff formatted output differs from input source.
+/// - [formatted]: Canonically formatted Zed source text (`""` on failure).
+struct BfFmtCanonResult { status: int, changed: bool, formatted: Utf8String }
+
+/// Aggregate result of batch-formatting multiple Zed files via `zed/selfhost/syntax/format/canon`.
+///
+/// ## Fields
+/// - [files_ok]: Number of files formatted cleanly with verified AST & comment preservation.
+/// - [files_changed]: Number of formatted files whose text changed.
+/// - [files_failed]: Number of files rejected fail-closed.
+/// - [total_bytes]: Cumulative UTF-8 byte length of formatted outputs.
+struct BfFmtBatchSummary { files_ok: int, files_changed: int, files_failed: int, total_bytes: int }
+
+/// Selects `SyntaxMode` from [is_dot_assign] (`true` -> `#dotAssign`, `false` -> `#legacy`).
+///
+/// ## Params
+/// - [is_dot_assign]: `true` for `SyntaxMode::DotAssign`, `false` for `SyntaxMode::Legacy`.
+///
+/// ## Returns
+/// Matching `SyntaxMode`.
+local bf_fmt_mode(is_dot_assign: bool) -> SyntaxMode = if is_dot_assign then #dotAssign else #legacy;
+
+/// Canonically formats arbitrary real Zed [source] at 110 columns using `zed/selfhost/syntax/format/canon`.
+///
+/// ## Params
+/// - [source]: Raw Zed source text (any multi-construct `DotAssign` or `Legacy` module).
+/// - [is_dot_assign]: `true` for `DotAssign`, `false` for `Legacy`.
+///
+/// ## Returns
+/// Verified [BfFmtCanonResult] with fail-closed AST & comment-anchor guarantees.
+bf_fmt_canon(
+  source: Utf8String,
+  is_dot_assign: bool,
+) -> BfFmtCanonResult = match format_source_canonical_with_mode(
+  file_id_new(0),
+  source,
+  bf_fmt_mode(is_dot_assign),
+) {
+  CanonicalFormatOutput(formatted:, changed:) -> BfFmtCanonResult(status: 0, changed:, formatted:),
+  #parseFailed(_) -> BfFmtCanonResult(status: 1, changed: false, formatted: ""),
+  #reparseFailed(_) -> BfFmtCanonResult(status: 2, changed: false, formatted: ""),
+  #astMismatch(_) -> BfFmtCanonResult(status: 3, changed: false, formatted: ""),
+  #commentRelocated(_) -> BfFmtCanonResult(status: 4, changed: false, formatted: ""),
+};
+
+/// Independently verifies structural AST and comment-anchor equality between [original] and [formatted].
+///
+/// ## Params
+/// - [original]: Original Zed source text.
+/// - [formatted]: Candidate formatted Zed source text.
+///
+/// ## Returns
+/// `0` on match, `1` on parse error, `2` on reparse error, `3` on AST mismatch, `4` on comment move.
+bf_fmt_verify_ast(original: Utf8String, formatted: Utf8String) -> int = match verify_formatted_ast_equality(
+  file_id_new(0),
+  original,
+  formatted,
+) {
+  #ok -> 0,
+  #parseFailed(_) -> 1,
+  #reparseFailed(_) -> 2,
+  #astMismatch(_) -> 3,
+  #commentRelocated(_) -> 4,
+};
+
+/// Reflows Markdown-aware comment [bodies] with [prefix] at [indent] and target column [max_width].
+///
+/// ## Params
+/// - [prefix]: Line-comment prefix (`"//"`, `"///"`, or `"//!"`).
+/// - [bodies]: Contiguous comment body lines without prefix.
+/// - [indent]: Leading indentation columns.
+/// - [max_width]: Target line width (typically `110`).
+///
+/// ## Returns
+/// Reflowed comment lines.
+bf_fmt_reflow_comment(
+  prefix: Utf8String,
+  bodies: [Utf8String],
+  indent: int,
+  max_width: int,
+) -> [Utf8String] = reflow_comment_block(prefix, bodies, indent, max_width);
+
+/// Canonically formats a batch of [sources] with per-file error isolation.
+///
+/// ## Params
+/// - [sources]: Slice of raw Zed source units.
+/// - [is_dot_assign]: `true` for `DotAssign`, `false` for `Legacy`.
+///
+/// ## Returns
+/// Aggregate [BfFmtBatchSummary].
+bf_fmt_tree_batch(sources: [Utf8String], is_dot_assign: bool) -> BfFmtBatchSummary {
+  lp = loop i {
+    initial .ok = 0;
+    initial .chg = 0;
+    initial .fail = 0;
+    initial .bytes = 0;
+    while i < sources.len;
+    src = sources[i] else #outOfBounds -> "";
+    res = bf_fmt_canon(src, is_dot_assign);
+    if res.status == 0 {
+      ok' = ok + 1;
+      chg' = if res.changed then chg + 1 else chg;
+      bytes' = bytes + res.formatted.byte_len;
+    } else {
+      fail' = fail + 1;
+    };
+  };
+  BfFmtBatchSummary(files_ok: lp.ok, files_changed: lp.chg, files_failed: lp.fail, total_bytes: lp.bytes)
+}

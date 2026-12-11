@@ -1,0 +1,166 @@
+//! External 8-domain `libzed::codec` rebinding facade (`zed/bootstrap_full/rt/codec_archive_libzed.zed`,
+//! `PortCaps = []`).
+//!
+//! Imports and rebinds `libzed.codec.{archive,archive_base,compress,crc}` directly with zero duplicated
+//! compression or container archive implementations.
+
+import libzed.codec.archive.{
+  ARCH_RAR4,
+  ARCH_RAR5,
+  ARCH_TAR,
+  ARCH_TAR_BZ2,
+  ARCH_TAR_GZ,
+  ARCH_TAR_XZ,
+  ARCH_ZIP,
+  archive_find_entry,
+  archive_pack,
+  archive_unpack_auto,
+  detect_archive,
+};
+
+import libzed.codec.archive_base.{ArchiveEntry, ArchiveLimits, archive_limits_default, archive_validate_path};
+
+import libzed.codec.compress.{
+  COMP_BZIP2,
+  COMP_GZIP,
+  COMP_XZ,
+  comp_decode_limited,
+  comp_encode,
+  detect_compression,
+};
+
+import libzed.codec.crc.{crc32_ieee};
+
+/// Re-exports `libzed.codec.crc::crc32_ieee` over [data].
+///
+/// ## Params
+/// - [data]: Raw input byte array (`0..=255`).
+///
+/// ## Returns
+/// Exact IEEE 802.3 reflected CRC-32 checksum.
+bf_lz_crc32_ieee(data: [int]) -> int = crc32_ieee(data);
+
+/// Re-exports `libzed.codec.compress::detect_compression` (`O(1)`, zero-alloc).
+///
+/// ## Params
+/// - [data]: Raw compressed stream prefix.
+///
+/// ## Returns
+/// Compression kind tag (`0=none`, `1=gzip`, `2=bzip2`, `3=xz`, `4=deflate`).
+bf_lz_detect_compression(data: [int]) -> int = detect_compression(data);
+
+/// Re-exports `libzed.codec.archive::detect_archive` (`O(1)`, zero-alloc).
+///
+/// ## Params
+/// - [data]: Raw container byte prefix.
+///
+/// ## Returns
+/// Archive container tag (`0..=7`).
+bf_lz_detect_archive(data: [int]) -> int = detect_archive(data);
+
+/// Compresses [data] with [kind] (`1=gzip`, `2=bzip2`, `3=xz`, `4=deflate`) via `libzed.codec.compress`.
+///
+/// ## Params
+/// - [kind]: Compression format tag.
+/// - [data]: Uncompressed payload bytes.
+///
+/// ## Returns
+/// Compressed bytes or `#unsupportedCompression`.
+bf_lz_comp_encode(kind: int, data: [int]) -> [int] | #unsupportedCompression = comp_encode(kind, data);
+
+/// Decompresses [data] of format [kind] under [max_out] and [max_ratio] caps via `libzed.codec.compress`.
+///
+/// ## Params
+/// - [kind]: Compression format tag (`1..=4`).
+/// - [data]: Compressed byte stream.
+/// - [max_out]: Hard output byte ceiling.
+/// - [max_ratio]: Maximum expansion ratio cap.
+///
+/// ## Returns
+/// Decompressed payload bytes or fail-closed error atom.
+bf_lz_comp_decode(kind: int, data: [int], max_out: int, max_ratio: int) -> [int]
+  | #unsupportedCompression
+  | #badGzip
+  | #badBzip2
+  | #badXz
+  | #badDeflate
+  | #corruptChecksum
+  | #limitExceeded = comp_decode_limited(kind, data, max_out, max_ratio);
+
+/// Packs [entries] into archive container [kind] via external `libzed.codec.archive::archive_pack`.
+///
+/// ## Params
+/// - [kind]: Container tag (`1=tar`, `2=zip-deflate`, `4=rar5`, `5..7=tar.{gz,bz2,xz}`).
+/// - [entries]: Normalized `ArchiveEntry` records.
+///
+/// ## Returns
+/// Serialized container bytes or fail-closed error atom.
+bf_lz_archive_pack(kind: int, entries: [ArchiveEntry]) -> [int]
+  | #unsafeArchivePath
+  | #unsupportedArchive
+  | #unsupportedCompression
+  | #limitExceeded = archive_pack(kind, entries);
+
+/// Auto-detects and unpacks [data] under [limits] via external `libzed.codec.archive::archive_unpack_auto`.
+///
+/// ## Params
+/// - [data]: Raw archive container bytes.
+/// - [limits]: Anti-zip-bomb `ArchiveLimits`.
+///
+/// ## Returns
+/// Unpacked `[ArchiveEntry]` list or fail-closed error atom.
+bf_lz_archive_unpack_auto(data: [int], limits: ArchiveLimits) -> [ArchiveEntry]
+  | #unsupportedArchive
+  | #unsupportedCompression
+  | #unsupportedMethod
+  | #unsupportedRarMethod
+  | #encryptedArchive
+  | #badGzip
+  | #badBzip2
+  | #badXz
+  | #badDeflate
+  | #badTar
+  | #badZip
+  | #badRar
+  | #corruptChecksum
+  | #unsafeArchivePath
+  | #limitExceeded = archive_unpack_auto(data, limits);
+
+/// Runs an integrated round-trip check across `libzed.codec` (gzip/bzip2/xz + tar/zip-DEFLATE/rar5 + ZipSlip
+/// refusal), returning `42` on full pass.
+bf_lz_codec_self_check() -> int {
+  body = [122, 101, 100, 45, 108, 105, 98, 122, 101, 100, 45, 111, 107];
+  path = [100, 111, 99, 115, 47, 97, 46, 116, 120, 116];
+  ents = [ArchiveEntry(path:, data: body, is_dir: false)];
+  lim = archive_limits_default();
+  zip_ok = match archive_pack(ARCH_ZIP(), ents) {
+    (bs is [int]) -> detect_archive(bs) == ARCH_ZIP()
+      && match archive_unpack_auto(bs, lim) {
+        (us is [ArchiveEntry]) -> match archive_find_entry(us, path) {
+          #notFound -> false,
+          got -> got.len == body.len && crc32_ieee(got) == crc32_ieee(body),
+        },
+        _ -> false,
+      },
+    _ -> false,
+  };
+  tgz_ok = match archive_pack(ARCH_TAR_GZ(), ents) {
+    (bs is [int]) -> detect_archive(bs) == ARCH_TAR_GZ()
+      && detect_compression(bs) == COMP_GZIP()
+      && match archive_unpack_auto(bs, lim) { (us is [ArchiveEntry]) -> us.len == 1, _ -> false },
+    _ -> false,
+  };
+  rar_ok = match archive_pack(ARCH_RAR5(), ents) {
+    (bs is [int]) -> detect_archive(bs) == ARCH_RAR5()
+      && match archive_unpack_auto(bs, lim) { (us is [ArchiveEntry]) -> us.len == 1, _ -> false },
+    _ -> false,
+  };
+  tags_ok = ARCH_TAR() == 1
+    && ARCH_RAR4() == 3
+    && ARCH_TAR_BZ2() == 6
+    && ARCH_TAR_XZ() == 7
+    && COMP_BZIP2() == 2
+    && COMP_XZ() == 3
+    && !archive_validate_path([46, 46, 47, 120]);
+  if zip_ok && tgz_ok && rar_ok && tags_ok then 42 else 0
+}

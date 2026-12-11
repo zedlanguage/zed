@@ -1,0 +1,116 @@
+//! External 8-domain `libzed::vfs` container-agnostic VFS & `PerceusResource` rebinding facade
+//! (`zed/bootstrap_full/rt/vfs_libzed.zed`, `PortCaps = []`).
+//!
+//! Imports and rebinds `libzed.vfs.{core,container,slice,policy,zip_view,resource}` directly with zero
+//! duplicated VFS mount, DEFLATE ZIP/TAR/RAR5, nested `!/` chain, or LRU cache code.
+
+import libzed.codec.archive.{ARCH_TAR, ARCH_ZIP, archive_pack};
+
+import libzed.codec.archive_base.{ArchiveEntry};
+
+import libzed.vfs.container.{VfsState, vfs_sniff_slice};
+
+import libzed.vfs.core.{
+  VfsContext,
+  vfs_context_default,
+  vfs_context_is_clean,
+  vfs_resolve_chain,
+  vfs_teardown_context,
+  vfs_teardown_state,
+};
+
+import libzed.vfs.policy.{VFS_HINT_RANDOM};
+
+import libzed.vfs.slice.{VfsSlice, vfs_normalize_vfs_path, vfs_slice_from_bytes, vfs_slice_read_all};
+
+import libzed.vfs.zip_view.{VFS_FMT_ZIP};
+
+/// Re-exports `libzed.vfs.slice::vfs_normalize_vfs_path` fail-closed traversal guard.
+///
+/// ## Params
+/// - [raw]: Unvalidated path bytes.
+///
+/// ## Returns
+/// Normalized relative POSIX path bytes or `#unsafeArchivePath`.
+bf_lz_vfs_normalize_path(raw: [int]) -> [int] | #unsafeArchivePath = vfs_normalize_vfs_path(raw);
+
+/// Re-exports `libzed.vfs.container::vfs_sniff_slice` (`O(1)`, zero-alloc).
+///
+/// ## Params
+/// - [blob]: Container bytes to inspect.
+///
+/// ## Returns
+/// Container format tag (`0=unknown`, `1=zip`, `2=tar`, `3=rar5`, `4..6=gzip/bzip2/xz`).
+bf_lz_vfs_sniff_bytes(blob: [int]) -> int = vfs_sniff_slice(vfs_slice_from_bytes(blob));
+
+/// Resolves a nested `!/` container [chain] over [root_blob] (supporting Stored AND DEFLATE ZIP, TAR, RAR5,
+/// and `.tar.{gz,bz2,xz}`) via external `libzed.vfs.core::vfs_resolve_chain`, then deterministically tears
+/// down cache & spill handles and checks Perceus conservation.
+///
+/// ## Params
+/// - [root_blob]: Root container bytes.
+/// - [chain]: `!/`-delimited nested entry path bytes.
+///
+/// ## Returns
+/// `(ok_flag, payload_bytes, is_clean_after_teardown)`.
+bf_lz_vfs_resolve_chain_bytes(root_blob: [int], chain: [int]) -> (bool, [int], bool) {
+  ctx0: VfsContext = vfs_context_default();
+  root: VfsSlice = vfs_slice_from_bytes(root_blob);
+  match vfs_resolve_chain(root, chain, VFS_HINT_RANDOM(), 1, ctx0.state) {
+    (leaf, st1) -> {
+      st2: VfsState = vfs_teardown_state(st1);
+      ctx_fin = vfs_teardown_context(ctx0 with { state = st2 });
+      clean = vfs_context_is_clean(ctx_fin);
+      match vfs_slice_read_all(leaf, 67108864) {
+        #limitExceeded -> (false, [], clean),
+        bytes -> (true, bytes, clean),
+      }
+    },
+    _ -> (false, [], vfs_context_is_clean(vfs_teardown_context(ctx0))),
+  }
+}
+
+/// Self-check verifying external `libzed.vfs` nested DEFLATE-ZIP + TAR `!/` chain resolution and clean
+/// Perceus teardown (`42` on pass).
+bf_lz_vfs_self_check() -> int {
+  leaf = [110, 101, 115, 116, 101, 100, 45, 100, 101, 102, 108, 97, 116, 101, 45, 111, 107];
+  inner_p = [115, 117, 98, 47, 109, 115, 103, 46, 116, 120, 116];
+  outer_p = [105, 110, 110, 101, 114, 46, 116, 97, 114];
+  chain = [
+    105,
+    110,
+    110,
+    101,
+    114,
+    46,
+    116,
+    97,
+    114,
+    33,
+    47,
+    115,
+    117,
+    98,
+    47,
+    109,
+    115,
+    103,
+    46,
+    116,
+    120,
+    116,
+  ];
+  match archive_pack(ARCH_TAR(), [ArchiveEntry(path: inner_p, data: leaf, is_dir: false)]) {
+    (tar_b is [int]) -> match archive_pack(
+      ARCH_ZIP(),
+      [ArchiveEntry(path: outer_p, data: tar_b, is_dir: false)],
+    ) {
+      (zip_b is [int]) -> {
+        (ok, got, clean) = bf_lz_vfs_resolve_chain_bytes(zip_b, chain);
+        if ok && clean && bf_lz_vfs_sniff_bytes(zip_b) == VFS_FMT_ZIP() && got.len == leaf.len then 42 else 0
+      },
+      _ -> 0,
+    },
+    _ -> 0,
+  }
+}

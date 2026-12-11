@@ -1,0 +1,115 @@
+//! Real self-hosted reactive `live_patch`, Perceus `ReconcileState`, & 4-tier safepoint OSR/W^X wiring bridge
+//! (`zed/bootstrap_full/compiler/live_patch/selfhost_wire.zed`, `PortCaps = []`).
+//!
+//! Wires `zed/bootstrap_full/compiler/live_patch` directly onto the finalized
+//! `zed/selfhost/driver/live_patch/` engine (`live_patch_self_check`, 3-checkpoint reactive diff,
+//! `WxBackedCodePage` staging/sealing/retirement, and subtype schema migration checks).
+
+import driver.live_patch.{live_patch_self_check};
+
+import driver.live_patch.code_table.{FnPatchSpec, code_table_live_add_fn, live_code_table_new};
+
+import driver.live_patch.diff.{SlotEdit, apply_reactive_specs};
+
+import driver.live_patch.digest.{compute_body_alpha_hash, compute_sig_hash};
+
+import driver.live_patch.types.{field_type_is_subtype, live_patch_cap_new};
+
+import driver.live_patch.wx_page.{
+  wx_page_is_executable,
+  wx_page_retire,
+  wx_page_seal_rx,
+  wx_page_stage_writable,
+};
+
+import driver.s2_core.types.{port_caps_deny_all};
+
+/// Encoded summary of live-patch reactive checkpoint & W^X page verification via `zed/selfhost/driver`.
+///
+/// ## Fields
+/// - [self_check_ok]: Result of `live_patch_self_check()` (`1` on full pass).
+/// - [cp_alpha]: Checkpoint tag (`1=AlphaCutoff`) on identical alpha-hash re-apply.
+/// - [cp_body]: Checkpoint tag (`2=BodyOnlyCutoff`) on body-only edit.
+/// - [cp_sig]: Checkpoint tag (`3=InterfaceDirtyCone`) on signature edit.
+/// - [wx_ok]: `true` iff `stage_writable -> seal_rx -> reject double seal -> retire` passed.
+/// - [sub_ok]: `true` iff `Never <: Int` and `!(Int <: Bool)` hold in `field_type_is_subtype`.
+struct BfLivePatchSummary {
+  self_check_ok: int,
+  cp_alpha: int,
+  cp_body: int,
+  cp_sig: int,
+  wx_ok: bool,
+  sub_ok: bool,
+}
+
+/// Maps a `ChangeCheckpoint` variant to canonical tag `1..=3`.
+local cp_tag(cp: #alphaCutoff | #bodyOnlyCutoff | #interfaceDirtyCone) -> int = match cp {
+  #alphaCutoff -> 1,
+  #bodyOnlyCutoff -> 2,
+  #interfaceDirtyCone -> 3,
+};
+
+/// Exercises all 3 reactive checkpoints, W^X page lifecycle, subtype checking, and `live_patch_self_check`
+/// directly on `zed/selfhost/driver/live_patch`.
+///
+/// ## Returns
+/// Populated [BfLivePatchSummary].
+bf_lp_run_parity_check() -> BfLivePatchSummary {
+  sc = live_patch_self_check();
+  caps = port_caps_deny_all();
+  cap = live_patch_cap_new(caps, true);
+  s1 = compute_sig_hash("leaf:(int)->int", false, false, caps);
+  s2 = compute_sig_hash("leaf:(int)->bool", false, false, caps);
+  a1 = compute_body_alpha_hash([10, 20, 30]);
+  a2 = compute_body_alpha_hash([10, 20, 31]);
+  a3 = compute_body_alpha_hash([10, 20, 32]);
+  spec1 = FnPatchSpec(
+    name: "leaf",
+    sig_hash: s1,
+    alpha_hash: a1,
+    verified_zir_digest: a1,
+    tier: #nativeCodePage,
+    required_caps: caps,
+    reads_external: false,
+    writes_external: false,
+    code_bytes: 64,
+    callees: [],
+  );
+  sub_ok = field_type_is_subtype(#ftNever, #ftInt) && !field_type_is_subtype(#ftInt, #ftBool);
+  match code_table_live_add_fn(live_code_table_new(), cap, spec1) {
+    #err(_) -> BfLivePatchSummary(
+      self_check_ok: sc,
+      cp_alpha: 0,
+      cp_body: 0,
+      cp_sig: 0,
+      wx_ok: false,
+      sub_ok:,
+    ),
+    #ok((t1, slot0)) -> {
+      staged = wx_page_stage_writable(slot0, 1, 1, a1, 64);
+      wx_ok = !staged.sealed_rx
+        && match wx_page_seal_rx(staged, #wxAbstractSpec) {
+          #err(_) -> false,
+          #ok(sealed) -> sealed.sealed_rx
+            && !wx_page_is_executable(sealed)
+            && match wx_page_seal_rx(sealed, #wxAbstractSpec) { #err(_) -> true, #ok(_) -> false }
+            && wx_page_retire(sealed).state is #wxRetired,
+        };
+      (c1, t2) = match apply_reactive_specs(t1, cap, [SlotEdit(slot: slot0, spec: spec1)], Map()) {
+        #ok((nt, pl)) -> (cp_tag(pl.checkpoint), nt),
+        #err(_) -> (0, t1),
+      };
+      spec2 = spec1 with { alpha_hash = a2, verified_zir_digest = a2 };
+      (c2, t3) = match apply_reactive_specs(t2, cap, [SlotEdit(slot: slot0, spec: spec2)], Map()) {
+        #ok((nt, pl)) -> (cp_tag(pl.checkpoint), nt),
+        #err(_) -> (0, t2),
+      };
+      spec3 = spec1 with { sig_hash = s2, alpha_hash = a3, verified_zir_digest = a3 };
+      c3 = match apply_reactive_specs(t3, cap, [SlotEdit(slot: slot0, spec: spec3)], Map()) {
+        #ok((_, pl)) -> cp_tag(pl.checkpoint),
+        #err(_) -> 0,
+      };
+      BfLivePatchSummary(self_check_ok: sc, cp_alpha: c1, cp_body: c2, cp_sig: c3, wx_ok:, sub_ok:)
+    },
+  }
+}

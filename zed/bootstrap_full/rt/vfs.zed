@@ -1,6 +1,7 @@
-//! Container-agnostic Perceus VFS stored-ZIP view & nested `!/` chain resolver
-//! (`zed/bootstrap_full/rt/vfs.zed`, `PortCaps = []`; composes `vfs/slice.zed` & `vfs/tar_view.zed`). Matches
-//! `crates/zed-rt/src/vfs/{container,zip_parse,zip_view}.rs` with ZIP64 and strict path checks.
+//! Container-agnostic Perceus VFS ZIP (Stored zero-copy + RFC 1951 DEFLATE) view & nested `!/` chain resolver
+//! (`zed/bootstrap_full/rt/vfs.zed`, `PortCaps = []`; composes `codec_archive/crc_deflate.zed`,
+//! `vfs/slice.zed`, & `vfs/tar_view.zed`). Matches `crates/zed-rt/src/vfs/{container,zip_parse,zip_view}.rs`
+//! with ZIP64, Stored zero-copy, DEFLATE inflation + CRC-32, and strict path/budget checks.
 
 local vf_get(v: Vec(int), i: int, fb: int) -> int = if i < 0 || i >= v.len { fb } else {
   v[i] else #outOfBounds -> fb
@@ -122,20 +123,55 @@ local vf_zip_locate_eocd(s: VfsSlice) -> (int, int, int, int, int) = if s.len < 
   }
 };
 
-local vf_zip_open_match(s: VfsSlice, is_dir: bool, gp_cd: int, meth: int, z64: (int, int, int, int)) -> (
-  int,
-  VfsSlice,
-) = if is_dir { (vfs_err_not_a_file(), s) } else if bitAnd(gp_cd, 65) != 0 {
+local vf_zip_inflate_entry(
+  s: VfsSlice,
+  data_off: int,
+  comp_sz: int,
+  uncomp_sz: int,
+  crc_cd: int,
+  max_out: int,
+  max_ratio: int,
+) -> (int, VfsSlice) = if uncomp_sz < 0 || uncomp_sz > max_out { (vfs_err_budget_inflated(), s) } else {
+  abs_s = s.offset + data_off;
+  abs_e = abs_s + comp_sz;
+  inf = arc_cd_inflate_slice(s.data, abs_s, abs_e, max_out, max_ratio);
+  if inf.err != 0 {
+    ge = if inf.err == arc_cd_err_output_limit() { vfs_err_budget_inflated() } else if inf.err
+      == arc_cd_err_ratio() { vfs_err_budget_ratio() } else if inf.err == arc_cd_err_truncated() {
+      vfs_err_truncated()
+    } else { vfs_err_corrupt() };
+    (ge, s)
+  } else if inf.out.len != uncomp_sz || arc_cd_crc32_ieee(inf.out) != crc_cd { (vfs_err_corrupt(), s) } else {
+    (0, vfs_slice_from_bytes(inf.out, s.backing_id * 31 + 13))
+  }
+};
+
+local vf_zip_open_match(
+  s: VfsSlice,
+  is_dir: bool,
+  gp_cd: int,
+  meth: int,
+  crc_cd: int,
+  z64: (int, int, int, int),
+  max_out: int,
+  max_ratio: int,
+) -> (int, VfsSlice) = if is_dir { (vfs_err_not_a_file(), s) } else if bitAnd(gp_cd, 65) != 0 {
   (vfs_err_encrypted(), s)
-} else if meth != 0 { (vfs_err_unsupported(), s) } else {
+} else if meth is not int[0, 8] { (vfs_err_unsupported(), s) } else {
   loff = z64[3];
-  if z64[2] != z64[1] || loff < 0 || loff > s.len || 30 > s.len - loff || vf_u32(s, loff) != 67324752 {
+  uncomp_sz = z64[1];
+  comp_sz = z64[2];
+  if loff < 0 || loff > s.len || 30 > s.len - loff || vf_u32(s, loff) != 67324752 {
     (vfs_err_corrupt(), s)
   } else if bitAnd(vf_u16(s, loff + 6), 65) != 0 { (vfs_err_encrypted(), s) } else {
     hdr_ex = 30 + vf_u16(s, loff + 26) + vf_u16(s, loff + 28);
-    if hdr_ex > s.len - loff || z64[1] < 0 || z64[1] > s.len - (loff + hdr_ex) {
+    if hdr_ex > s.len - loff || comp_sz < 0 || comp_sz > s.len - (loff + hdr_ex) {
       (vfs_err_corrupt(), s)
-    } else { vfs_slice_subslice(s, loff + hdr_ex, z64[1]) }
+    } else if meth == 0 {
+      if comp_sz != uncomp_sz { (vfs_err_corrupt(), s) } else {
+        vfs_slice_subslice(s, loff + hdr_ex, uncomp_sz)
+      }
+    } else { vf_zip_inflate_entry(s, loff + hdr_ex, comp_sz, uncomp_sz, crc_cd, max_out, max_ratio) }
   }
 };
 
@@ -146,6 +182,8 @@ local vf_zip_scan_cd(
   expected: int,
   nt: Vec(int),
   max_entries: int,
+  max_out: int,
+  max_ratio: int,
 ) -> (int, VfsSlice) {
   empty_seen: Map(Vec(int), int) = Map();
   lp = loop {
@@ -157,6 +195,7 @@ local vf_zip_scan_cd(
     initial .m_dir = false;
     initial .m_gp = 0;
     initial .m_meth = 0;
+    initial .m_crc = 0;
     initial .m_z64 = (0, 0, 0, 0);
     initial .err = 0;
     while pos < cd_end && err == 0 && parsed <= expected;
@@ -166,6 +205,7 @@ local vf_zip_scan_cd(
     } else {
       gp_cd = vf_u16(s, pos + 8);
       meth = vf_u16(s, pos + 10);
+      crc_cd = vf_u32(s, pos + 16);
       ns = pos + 46;
       ne = ns + vf_u16(s, pos + 28);
       ee = ne + vf_u16(s, pos + 30);
@@ -203,6 +243,7 @@ local vf_zip_scan_cd(
           m_dir' = if hit then is_dir else m_dir;
           m_gp' = if hit then gp_cd else m_gp;
           m_meth' = if hit then meth else m_meth;
+          m_crc' = if hit then crc_cd else m_crc;
           m_z64' = if hit then z64 else m_z64;
         }
       }
@@ -211,13 +252,17 @@ local vf_zip_scan_cd(
   if lp.err != 0 { (lp.err, s) } else if lp.pos != cd_end || lp.parsed != expected {
     (vfs_err_corrupt(), s)
   } else if !lp.found { (vfs_err_not_found(), s) } else {
-    vf_zip_open_match(s, lp.m_dir, lp.m_gp, lp.m_meth, lp.m_z64)
+    vf_zip_open_match(s, lp.m_dir, lp.m_gp, lp.m_meth, lp.m_crc, lp.m_z64, max_out, max_ratio)
   }
 }
 
-/// Opens a stored (method 0) ZIP entry as a zero-copy `VfsSlice`, validating EOCD/ZIP64, duplicate normalized
-/// paths, entry budget, encryption bits, and local file header bounds.
-vfs_zip_open_stored_entry(s: VfsSlice, raw_target: Vec(int), max_entries: int) -> (int, VfsSlice) {
+/// Opens a Stored (method 0, zero-copy) or RFC 1951 DEFLATE (method 8, inflated + CRC-32 verified) ZIP entry
+/// as a `VfsSlice`, validating EOCD/ZIP64, duplicate normalized paths, entry/inflation/ratio budgets,
+/// encryption bits, and local file header bounds.
+vfs_zip_open_entry(s: VfsSlice, raw_target: Vec(int), max_entries: int, max_out: int, max_ratio: int) -> (
+  int,
+  VfsSlice,
+) {
   nt = vfs_normalize_entry_path(raw_target);
   if s.closed { (vfs_err_closed(), s) } else if nt[0] != 0 { (nt[0], s) } else {
     eo = vf_zip_locate_eocd(s);
@@ -225,9 +270,15 @@ vfs_zip_open_stored_entry(s: VfsSlice, raw_target: Vec(int), max_entries: int) -
       (vfs_err_budget_entries(), s)
     } else if eo[3] < 0 || eo[4] < 0 || eo[4] > eo[1] || eo[3] > eo[1] - eo[4] {
       (vfs_err_corrupt(), s)
-    } else { vf_zip_scan_cd(s, eo[4], eo[4] + eo[3], eo[2], nt[1], max_entries) }
+    } else { vf_zip_scan_cd(s, eo[4], eo[4] + eo[3], eo[2], nt[1], max_entries, max_out, max_ratio) }
   }
 }
+
+/// Opens a Stored (method 0, zero-copy) or DEFLATE (method 8) ZIP entry under default 64 MiB / 100x budgets.
+vfs_zip_open_stored_entry(s: VfsSlice, raw_target: Vec(int), max_entries: int) -> (
+  int,
+  VfsSlice,
+) = vfs_zip_open_entry(s, raw_target, max_entries, 67108864, 100);
 
 // --- 2. Iterative Zero-Copy Nested `!/` Chain Resolver ---
 

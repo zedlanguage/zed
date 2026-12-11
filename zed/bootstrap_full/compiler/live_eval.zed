@@ -47,6 +47,80 @@ le_err_type_mismatch() -> int = -10;
 /// Constant `err_overflow` (`-11`) for the live-eval bytecode/ZIR interpreter and code table.
 le_err_overflow() -> int = -11;
 
+/// Constant `err_wx_violation` (`-12`) when a W^X page violates Writable/SealedRx/Retired mutual exclusion.
+le_err_wx_violation() -> int = -12;
+
+/// W^X page state constant (`0`): writable staging buffer (never executable).
+le_wx_state_writable() -> int = 0;
+
+/// W^X page state constant (`1`): sealed read-execute page (never writable).
+le_wx_state_sealed_rx() -> int = 1;
+
+/// W^X page state constant (`2`): retired page awaiting QSBR reclamation (neither writable nor executable).
+le_wx_state_retired() -> int = 2;
+
+/// Explicit W^X native code page lifecycle record enforcing mutual exclusion between W and X.
+///
+/// ## Fields
+/// - [page_id]: Monotonic page identifier (`>= 1`).
+/// - [slot_id]: Owning logical function slot.
+/// - [epoch]: Publication epoch when staged.
+/// - [state]: `0=Writable`, `1=SealedRx`, `2=Retired`.
+/// - [alpha_hash]: Verified ZIR alpha-hash digest pinned to this code page.
+/// - [code_bytes]: Native machine-code payload byte size (`>= 1`).
+struct LeWxPage { page_id: int, slot_id: int, epoch: int, state: int, alpha_hash: int, code_bytes: int }
+
+/// Stages a fresh writable (non-executable) W^X code page for [slot_id].
+le_wx_stage_writable(
+  page_id: int,
+  slot_id: int,
+  epoch: int,
+  alpha_hash: int,
+  code_bytes: int,
+) -> LeWxPage = LeWxPage(page_id:, slot_id:, epoch:, state: le_wx_state_writable(), alpha_hash:, code_bytes:);
+
+/// Seals a writable [page] into read-execute (`RX`) state; rejects double-seal or retired pages fail-closed.
+le_wx_seal_rx(page: LeWxPage) -> (int, LeWxPage) = if page.state != le_wx_state_writable()
+  || page.code_bytes <= 0
+  || page.alpha_hash <= 0 { (le_err_wx_violation(), page) } else {
+  (le_ok(), page with { state = le_wx_state_sealed_rx() })
+};
+
+/// Retires [page] so subsequent execution fails closed with [le_err_wx_violation].
+le_wx_retire(page: LeWxPage) -> LeWxPage = page with { state = le_wx_state_retired() };
+
+/// Returns `true` iff [page] is sealed read-execute and safe to invoke (`O(1)`, zero-alloc).
+le_wx_is_executable(page: LeWxPage) -> bool = page.state == le_wx_state_sealed_rx() && page.code_bytes > 0;
+
+/// Verifies a `ZEDLIVE` binary ZIR envelope (`"ZEDLIVE"` magic + version `1` + payload length + checksum).
+///
+/// ## Params
+/// - [env]: Raw envelope byte vector
+///   `[90, 69, 68, 76, 73, 86, 69, ver, len_lo, len_hi, csum_lo, csum_hi, ...]`.
+///
+/// ## Returns
+/// `le_ok()` when header and checksum match, else `le_err_verify_failed()`.
+le_verify_zedlive_envelope(env: [int]) -> int = if env.len < 12 { le_err_verify_failed() } else {
+  magic_ok = le_get_int(env, 0, 0) == 90
+    && le_get_int(env, 1, 0) == 69
+    && le_get_int(env, 2, 0) == 68
+    && le_get_int(env, 3, 0) == 76
+    && le_get_int(env, 4, 0) == 73
+    && le_get_int(env, 5, 0) == 86
+    && le_get_int(env, 6, 0) == 69
+    && le_get_int(env, 7, 0) == 1;
+  plen = le_get_int(env, 8, 0) + le_get_int(env, 9, 0) * 256;
+  want_cs = le_get_int(env, 10, 0) + le_get_int(env, 11, 0) * 256;
+  if !magic_ok || env.len != 12 + plen { le_err_verify_failed() } else {
+    got_cs = loop i {
+      initial .acc = 0;
+      while i < plen;
+      acc' = bitAnd(acc * 31 + le_get_int(env, 12 + i, 0) + 7, 65535);
+    }.acc;
+    if got_cs == want_cs then le_ok() else le_err_verify_failed()
+  }
+};
+
 /// Returns the `profile tiny` preset profile for the live-eval bytecode/ZIR interpreter and code table.
 le_profile_tiny() -> int = 0;
 

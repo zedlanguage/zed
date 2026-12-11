@@ -83,6 +83,7 @@ pub const COMPOSED_4WAY_1MB_CASES: &[(&str, &[&str], &str)] = &[
     (
         "r9_vfs_composed_4way",
         &[
+            "zed/bootstrap_full/rt/codec_archive/crc_deflate.zed",
             "zed/bootstrap_full/rt/vfs/cache_budget.zed",
             "zed/bootstrap_full/rt/vfs/slice.zed",
             "zed/bootstrap_full/rt/vfs/tar_view.zed",
@@ -266,6 +267,11 @@ test_vfs_tar_open(blob: Vec(int), target: Vec(int)) -> (int, Vec(int)) = {
 test_vfs_zip_open(blob: Vec(int), target: Vec(int)) -> (int, Vec(int)) = {
     empty: Vec(int) = [];
     op = vfs_zip_open_stored_entry(vfs_slice_from_bytes(blob, 33), target, 64);
+    if op[0] != 0 { (op[0], empty) } else { vfs_slice_read_exact(op[1], 0, op[1].len) }
+};
+test_vfs_zip_open_budget(blob: Vec(int), target: Vec(int), max_out: int, max_ratio: int) -> (int, Vec(int)) = {
+    empty: Vec(int) = [];
+    op = vfs_zip_open_entry(vfs_slice_from_bytes(blob, 35), target, 64, max_out, max_ratio);
     if op[0] != 0 { (op[0], empty) } else { vfs_slice_read_exact(op[1], 0, op[1].len) }
 };
 test_vfs_detect_fmt(blob: Vec(int)) -> int = vfs_detect_slice_format(vfs_slice_from_bytes(blob, 37));

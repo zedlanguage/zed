@@ -144,3 +144,37 @@ idemp_plan_adjacent_coalesce(steps: [IdempOpNode]) -> IdempCoalesceOut {
     coalesced_indices: lp.coal,
   )
 }
+
+/// EOP combinator kind constant (`0`) for `retry(...)`.
+idemp_eop_retry() -> int = 0;
+
+/// EOP combinator kind constant (`1`) for `hedge(...)`.
+idemp_eop_hedge() -> int = 1;
+
+/// EOP combinator kind constant (`2`) for `race(...)`.
+idemp_eop_race() -> int = 2;
+
+/// EOP combinator kind constant (`3`) for pure parallel `&&&` / `|||`.
+idemp_eop_pure_par() -> int = 3;
+
+/// Error code (`-6`) mirroring `E_EOP_NON_IDEMPOTENT_COMBINATOR`.
+idemp_err_eop_combinator() -> int = -6;
+
+/// Static `E_EOP_NON_IDEMPOTENT_COMBINATOR` check (`design/05-09 §§3–4`): `#purePar` requires
+/// `!reads_external && !writes_external`; `#retry`/`#hedge`/`#race` require
+/// `!writes_external || idempotent_write || has_idempotency_key`.
+///
+/// ## Params
+/// - [kind]: Combinator kind (`0=retry`, `1=hedge`, `2=race`, `3=purePar`).
+/// - [reads_external]: Whether the branch performs external reads.
+/// - [sum]: Composed `IdempSummary` for the branch.
+/// - [has_key]: Whether an explicit deduplicating `idempotencyKey` witness is supplied.
+///
+/// ## Returns
+/// `idemp_ok()` when admitted, else `idemp_err_eop_combinator()`.
+idemp_check_eop_combinator(kind: int, reads_external: bool, sum: IdempSummary, has_key: bool) -> int = if kind
+  == idemp_eop_pure_par() {
+  if !reads_external && !sum.writes_external then idemp_ok() else idemp_err_eop_combinator()
+} else if !sum.writes_external || sum.idempotent_write || has_key { idemp_ok() } else {
+  idemp_err_eop_combinator()
+};

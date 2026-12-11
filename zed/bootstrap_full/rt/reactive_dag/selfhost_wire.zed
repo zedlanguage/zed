@@ -1,0 +1,154 @@
+//! Real self-hosted Adapton early-cutoff reactive DAG runtime wiring bridge
+//! (`zed/bootstrap_full/rt/reactive_dag/selfhost_wire.zed`, `PortCaps = []`).
+//!
+//! Wires `zed/bootstrap_full/rt/reactive_dag` directly onto the finalized `zed/selfhost/rt/reactive_dag.zed`
+//! engine for glitch-free topological waves, early cutoff, bounded memoization, and fail-closed
+//! `@cryptosafe`/cycle guards.
+
+import rt.reactive_dag.{
+  ReactiveDag,
+  WaveTelemetry,
+  reactive_dag_compile,
+  reactive_dag_eval_wave,
+  reactive_dag_release,
+  reactive_dag_set_input,
+};
+
+import rt.reactive_dag_validate.{ReactiveDagError, RtNodeSpec};
+
+/// Encodes a `ReactiveDagError` into a stable non-zero integer status code (`1..=11`).
+///
+/// ## Params
+/// - [err]: Fail-closed `ReactiveDagError`.
+///
+/// ## Returns
+/// Deterministic error discriminant in `1..=11`.
+bf_rdag_err_code(err: ReactiveDagError) -> int = match err {
+  #emptyDag -> 1,
+  #nonDenseNodeId -> 2,
+  #nodeOutOfBounds -> 3,
+  #securityViolation -> 4,
+  #stratumViolation -> 5,
+  #cycleDetected -> 6,
+  #initOnceAlreadyBound -> 7,
+  #inputMutationAfterInit -> 8,
+  #missingInput -> 9,
+  #dagPoisoned -> 10,
+  #dagReleased -> 11,
+};
+
+/// Compiles [specs] and [outputs] with [memo_cap] via `zed/selfhost/rt/reactive_dag`.
+///
+/// ## Params
+/// - [specs]: Dense `RtNodeSpec` array.
+/// - [outputs]: Declared output node IDs.
+/// - [memo_cap]: Hard entry bound for memoized checkpoints.
+///
+/// ## Returns
+/// Compiled `ReactiveDag` or `ReactiveDagError`.
+bf_rdag_compile(specs: [RtNodeSpec], outputs: [int], memo_cap: int) -> ReactiveDag
+  | ReactiveDagError = reactive_dag_compile(specs, outputs, memo_cap);
+
+/// Sets pre-wave-0 input slot [slot] to [value] on [dag].
+///
+/// ## Params
+/// - [dag]: Owned `ReactiveDag`.
+/// - [slot]: Input slot identifier.
+/// - [value]: Initial integer value.
+///
+/// ## Returns
+/// Updated `ReactiveDag` or fail-closed `ReactiveDagError`.
+bf_rdag_set_input(dag: ReactiveDag, slot: int, value: int) -> ReactiveDag
+  | ReactiveDagError = reactive_dag_set_input(dag, slot, value);
+
+/// Evaluates one glitch-free reactive wave over [dag] with [changed] slot updates.
+///
+/// ## Params
+/// - [dag]: Owned `ReactiveDag`.
+/// - [changed]: Changed `(slot_id, value)` updates.
+///
+/// ## Returns
+/// `(updated_dag, outputs, WaveTelemetry)` or `ReactiveDagError`.
+bf_rdag_eval_wave(dag: ReactiveDag, changed: [(int, int)]) -> (ReactiveDag, [int], WaveTelemetry)
+  | ReactiveDagError = reactive_dag_eval_wave(dag, changed);
+
+/// Releases cached state in [dag], marking it `#dagReleased`.
+///
+/// ## Params
+/// - [dag]: Owned `ReactiveDag`.
+///
+/// ## Returns
+/// Released `ReactiveDag`.
+bf_rdag_release(dag: ReactiveDag) -> ReactiveDag = reactive_dag_release(dag);
+
+/// Builds a clamped early-cutoff benchmark DAG with [downstream_len] downstream nodes (`O(1)` cutoff).
+///
+/// ## Params
+/// - [downstream_len]: Number of downstream nodes gated behind the clamp node.
+///
+/// ## Returns
+/// Compiled `ReactiveDag` after wave 0 initialization, or `ReactiveDagError`.
+bf_rdag_build_cutoff_chain(downstream_len: int) -> ReactiveDag | ReactiveDagError {
+  n = if downstream_len < 2 then 2 else downstream_len;
+  specs = loop i {
+    initial .out: [RtNodeSpec] = [
+      RtNodeSpec(
+        id: 0,
+        stratum: #stratumStatic,
+        action: #evalDirect,
+        op: #opConst(5),
+        inputs: [],
+        is_secret: false,
+        is_untrusted: false,
+      ),
+      RtNodeSpec(
+        id: 1,
+        stratum: #stratumInitOnce,
+        action: #evalDirect,
+        op: #opInputSlot(10),
+        inputs: [],
+        is_secret: false,
+        is_untrusted: false,
+      ),
+      RtNodeSpec(
+        id: 2,
+        stratum: #stratumDynamic,
+        action: #evalDirect,
+        op: #opInputSlot(20),
+        inputs: [],
+        is_secret: false,
+        is_untrusted: false,
+      ),
+      RtNodeSpec(
+        id: 3,
+        stratum: #stratumDynamic,
+        action: #memoCheckpoint,
+        op: #opClamp(0, 10),
+        inputs: [2],
+        is_secret: false,
+        is_untrusted: false,
+      ),
+    ];
+    while i < n;
+    nid = 4 + i;
+    prev = nid - 1;
+    out' = out.push(
+      RtNodeSpec(
+        id: nid,
+        stratum: #stratumDynamic,
+        action: #evalDirect,
+        op: #opAdd,
+        inputs: [prev, if i == 0 then 1 else 0],
+        is_secret: false,
+        is_untrusted: false,
+      ),
+    );
+  }.out;
+  match reactive_dag_compile(specs, [specs.len - 1], 16) {
+    (dag is ReactiveDag) -> match reactive_dag_eval_wave(dag, [(10, 7), (20, 42)]) {
+      (d1, _, _) -> d1,
+      e -> e,
+    },
+    e -> e,
+  }
+}

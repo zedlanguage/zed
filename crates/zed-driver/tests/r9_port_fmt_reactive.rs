@@ -7,6 +7,8 @@
 
 #[path = "r9_port_fmt_reactive/rt_bridge.rs"]
 mod rt_bridge;
+#[path = "r9_port_fmt_reactive/selfhost_wire_tests.rs"]
+mod selfhost_wire_tests;
 #[path = "r9_port_fmt_reactive/zir_bridge.rs"]
 mod zir_bridge;
 

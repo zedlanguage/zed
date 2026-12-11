@@ -1,0 +1,139 @@
+//! Real self-hosted Inverse-Futamura 4-mode & W^X `LiveCodeTable` wiring bridge
+//! (`zed/bootstrap_full/compiler/live_eval/selfhost_wire.zed`, `PortCaps = []`).
+//!
+//! Wires `zed/bootstrap_full/compiler/live_eval` directly onto the finalized `zed/selfhost/driver/live_eval/`
+//! engine (`verify_external_zir`, `interpret_zir`, `compile_zir_to_native`, `run_native_handle`, QSBR
+//! `table_pin_epoch`/`table_drain_epochs`, and `live_remove_fn`).
+
+import driver.live_eval.{compile_zir_to_native, interpret_zir, run_native_handle, verify_external_zir};
+
+import driver.live_eval.cap.{
+  eval_cap_pure,
+  live_patch_cap_new,
+  live_table_config_for_profile,
+  profile_break_even_threshold,
+};
+
+import driver.live_eval.interp_cast_str.{LiveVal};
+
+import driver.live_eval.table.{live_remove_fn, live_replace_fn, live_table_new};
+
+import driver.live_eval.table.promote.{table_drain_epochs, table_pin_epoch, table_unpin_epoch};
+
+import intern.interner.{interner_new};
+
+import zir.codec_bin.{decode_binary};
+
+/// Summary of an end-to-end M3/M4 inverse-Futamura & QSBR W^X table execution over real binary ZIR.
+///
+/// ## Fields
+/// - [ok]: `true` when verification, M3 interpretation, M4 native splicing, QSBR epoch reclamation, and
+///   post-removal `#fnRemoved` rejection all succeeded.
+/// - [m3_val]: Integer result returned by Mode M3 (`interpret_zir`).
+/// - [m4_val]: Integer result returned by Mode M4 (`compile_zir_to_native` + `run_native_handle`).
+/// - [reclaimed_pinned]: Pages reclaimed while an active QSBR `EpochPin` was held (must be `0`).
+/// - [reclaimed_unpinned]: Pages reclaimed after releasing the `EpochPin` (must be `>= 1`).
+/// - [removed_rejected]: `true` iff invoking the tombstoned handle after `live_remove_fn` failed closed.
+struct BfLiveEvalSummary {
+  ok: bool,
+  m3_val: int,
+  m4_val: int,
+  reclaimed_pinned: int,
+  reclaimed_unpinned: int,
+  removed_rejected: bool,
+}
+
+/// Extracts an integer payload from a `#vInt` `LiveVal`, or `-999999` on non-int.
+local unwrap_live_int(v: LiveVal) -> int = match v { #vInt(n) -> n, _ -> -999999 };
+
+/// Computes the 4-profile break-even thresholds `(tiny, balanced, throughput, playground)`.
+///
+/// ## Params
+/// - [codegen_cost]: Native codegen cost estimate.
+/// - [interp_cost]: Per-call interpreter cost.
+/// - [native_cost]: Per-call native cost.
+///
+/// ## Returns
+/// 4-tuple of break-even invocation counts matching Rust `ReactivityProfile::break_even_threshold`.
+bf_le_break_even_all(codegen_cost: int, interp_cost: int, native_cost: int) -> (int, int, int, int) = (
+  profile_break_even_threshold(#tiny, codegen_cost, interp_cost, native_cost),
+  profile_break_even_threshold(#balanced, codegen_cost, interp_cost, native_cost),
+  profile_break_even_threshold(#throughput, codegen_cost, interp_cost, native_cost),
+  profile_break_even_threshold(#playground, codegen_cost, interp_cost, native_cost),
+);
+
+/// Runs full M3 (`interpret_zir`) + M4 (`compile_zir_to_native` / `run_native_handle`) + QSBR epoch
+/// replacement/reclamation + `#fnRemoved` rejection over real binary ZIR modules [zir_v1_bytes] and
+/// [zir_v2_bytes] with integer argument [arg0].
+///
+/// ## Params
+/// - [zir_v1_bytes]: Binary ZIR for version 1 function (`f(x)`).
+/// - [zir_v2_bytes]: Binary ZIR for replacement version 2 function (`f(x)`).
+/// - [arg0]: Integer input passed to both M3 and M4 executions.
+///
+/// ## Returns
+/// [BfLiveEvalSummary] recording M3/M4 parity and QSBR lifecycle invariants.
+bf_le_run_m3_m4_qsbr_bin(zir_v1_bytes: [int], zir_v2_bytes: [int], arg0: int) -> BfLiveEvalSummary {
+  fail = BfLiveEvalSummary(
+    ok: false,
+    m3_val: 0,
+    m4_val: 0,
+    reclaimed_pinned: 0,
+    reclaimed_unpinned: 0,
+    removed_rejected: false,
+  );
+  ecap = eval_cap_pure(1, "bf_wire");
+  pcap = live_patch_cap_new(2, "bf_wire");
+  match decode_binary(zir_v1_bytes, interner_new()) {
+    #err(_) -> fail,
+    (it1, m1) -> match verify_external_zir(ecap, m1, #none, #none, it1, #none, #clean) {
+      #err(_) -> fail,
+      #ok(art1) -> match interpret_zir(ecap, art1, [#vInt(arg0)]) {
+        #err(_) -> fail,
+        #ok(v_m3) -> {
+          t0 = live_table_new(live_table_config_for_profile(#balanced));
+          match compile_zir_to_native(pcap, art1, t0) {
+            #err(_) -> fail,
+            #ok((t1, h1)) -> match run_native_handle(t1, h1, [#vInt(arg0)]) {
+              #err(_) -> fail,
+              #ok(v_m4) -> match decode_binary(zir_v2_bytes, interner_new()) {
+                #err(_) -> fail,
+                (it2, m2) -> match verify_external_zir(ecap, m2, #none, #none, it2, #none, #clean) {
+                  #err(_) -> fail,
+                  #ok(art2) -> {
+                    (t2, pin) = table_pin_epoch(t1);
+                    match live_replace_fn(t2, pcap, h1.slot, art2, #none) {
+                      #err(_) -> fail,
+                      #ok((t3, _)) -> {
+                        (t4, rec_pin) = table_drain_epochs(t3);
+                        (t5, _) = table_unpin_epoch(t4, pin);
+                        (t6, rec_unp) = table_drain_epochs(t5);
+                        match live_remove_fn(t6, pcap, h1.slot) {
+                          #err(_) -> fail,
+                          #ok(t7) -> {
+                            rm_rej = match run_native_handle(t7, h1, [#vInt(arg0)]) {
+                              #err(_) -> true,
+                              #ok(_) -> false,
+                            };
+                            BfLiveEvalSummary(
+                              ok: true,
+                              m3_val: unwrap_live_int(v_m3),
+                              m4_val: unwrap_live_int(v_m4),
+                              reclaimed_pinned: rec_pin,
+                              reclaimed_unpinned: rec_unp,
+                              removed_rejected: rm_rej,
+                            )
+                          },
+                        }
+                      },
+                    }
+                  },
+                },
+              },
+            },
+          }
+        },
+      },
+    },
+  }
+}

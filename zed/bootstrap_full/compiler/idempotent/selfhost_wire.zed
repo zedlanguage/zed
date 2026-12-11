@@ -1,0 +1,125 @@
+//! Real self-hosted `@idempotentWrite` effect & EOP combinator checker wiring bridge
+//! (`zed/bootstrap_full/compiler/idempotent/selfhost_wire.zed`, `PortCaps = []`).
+//!
+//! Wires `zed/bootstrap_full/compiler/idempotent` directly onto the finalized
+//! `zed/selfhost/check/effects/idempotent{,_compose,_eop}.zed` analyzers.
+
+import check.effects.idempotent.{
+  E_EOP_NON_IDEMPOTENT_COMBINATOR,
+  compose_effect_sequence,
+  effect_op_read,
+  effect_op_write,
+  idemp_allows_retry_or_hedge,
+  idemp_allows_speculation,
+  idemp_allows_zero_trip_hoist,
+  idemp_is_dead_effectless,
+  idemp_summary_non_idempotent,
+  idemp_summary_pure,
+};
+
+import check.effects.idempotent_eop.{EopCombinatorSite, check_eop_combinator_idempotency};
+
+import check.effects.types.{ExternalEffects};
+
+import span.types.{span_synthetic};
+
+/// Summary of `zed/selfhost/check/effects/idempotent*` algebraic law verification (`0 != 1` & `1 == 2`).
+///
+/// ## Fields
+/// - [disjoint_idemp]: `true` iff two disjoint-key idempotent writes compose as `idempotentWrite`.
+/// - [rmw_rejected]: `true` iff `read(p); write(p)` fails closed as non-idempotent.
+/// - [zero_ne_one_ok]: `true` iff speculation, DCE, and 0-trip hoisting all reject idempotent writes.
+/// - [eop_retry_rejected]: `true` iff `retry` on non-idempotent write fails with
+///   `E_EOP_NON_IDEMPOTENT_COMBINATOR`.
+/// - [eop_pure_par_rejected]: `true` iff `&&&`/`|||` on idempotent write fails with
+///   `E_EOP_NON_IDEMPOTENT_COMBINATOR`.
+/// - [eop_keyed_ok]: `true` iff keyed `retry` and pure `&&&`/`|||` are admitted.
+struct BfIdempWireSummary {
+  disjoint_idemp: bool,
+  rmw_rejected: bool,
+  zero_ne_one_ok: bool,
+  eop_retry_rejected: bool,
+  eop_pure_par_rejected: bool,
+  eop_keyed_ok: bool,
+}
+
+/// Runs the full Rule-2 composition, `0 != 1`, `1 == 2`, and `E_EOP_NON_IDEMPOTENT_COMBINATOR` parity check
+/// directly on `zed/selfhost/check/effects/idempotent*`.
+///
+/// ## Returns
+/// Populated [BfIdempWireSummary].
+bf_idemp_run_selfhost_check() -> BfIdempWireSummary {
+  sp = span_synthetic();
+  w1 = effect_op_write("kv.put", 1, 1, true, sp) with { has_distinct_keys_proof = true };
+  w2 = effect_op_write("kv.put", 1, 2, true, sp) with { has_distinct_keys_proof = true };
+  rd = effect_op_read("kv.get", 1, false, sp);
+  s_disj = compose_effect_sequence([w1, w2]);
+  s_rmw = compose_effect_sequence([rd, w1]);
+  zero_ne_one_ok = !idemp_allows_speculation(s_disj)
+    && !idemp_is_dead_effectless(s_disj)
+    && !idemp_allows_zero_trip_hoist(s_disj)
+    && idemp_allows_retry_or_hedge(s_disj, false);
+  eff_wr = ExternalEffects(reads_external: false, writes_external: true);
+  eff_pure = ExternalEffects(reads_external: false, writes_external: false);
+  non_id = idemp_summary_non_idempotent("log.append");
+  eop_retry_rejected = match check_eop_combinator_idempotency(
+    EopCombinatorSite(
+      kind: #retry,
+      effects: eff_wr,
+      idempotency: non_id,
+      has_idempotency_key: false,
+      op_name: "log.append",
+      span: sp,
+    ),
+  ) {
+    #err(d) -> d.code.raw == E_EOP_NON_IDEMPOTENT_COMBINATOR,
+    #ok -> false,
+  };
+  eop_pure_par_rejected = match check_eop_combinator_idempotency(
+    EopCombinatorSite(
+      kind: #purePar,
+      effects: eff_wr,
+      idempotency: s_disj,
+      has_idempotency_key: true,
+      op_name: "kv.put",
+      span: sp,
+    ),
+  ) {
+    #err(d) -> d.code.raw == E_EOP_NON_IDEMPOTENT_COMBINATOR,
+    #ok -> false,
+  };
+  ok_keyed = match check_eop_combinator_idempotency(
+    EopCombinatorSite(
+      kind: #retry,
+      effects: eff_wr,
+      idempotency: non_id,
+      has_idempotency_key: true,
+      op_name: "log.append",
+      span: sp,
+    ),
+  ) {
+    #ok -> true,
+    #err(_) -> false,
+  };
+  ok_pure = match check_eop_combinator_idempotency(
+    EopCombinatorSite(
+      kind: #purePar,
+      effects: eff_pure,
+      idempotency: idemp_summary_pure(),
+      has_idempotency_key: false,
+      op_name: "pure_fn",
+      span: sp,
+    ),
+  ) {
+    #ok -> true,
+    #err(_) -> false,
+  };
+  BfIdempWireSummary(
+    disjoint_idemp: s_disj.idempotent_write,
+    rmw_rejected: !s_rmw.idempotent_write,
+    zero_ne_one_ok:,
+    eop_retry_rejected:,
+    eop_pure_par_rejected:,
+    eop_keyed_ok: ok_keyed && ok_pure,
+  )
+}

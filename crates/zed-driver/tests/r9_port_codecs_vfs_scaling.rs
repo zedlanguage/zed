@@ -15,7 +15,7 @@ use zed_benchkit::{
 use zed_codegen::{JitConfig, JitModule, OptLevel};
 use zed_driver::{CompileConfig, CompiledUnit, DiagFormat, SyntaxMode, compile_source_with_mode};
 use zed_intern::SymId;
-use zed_rt::codec_archive::{ArchiveEntry, tar_encode};
+use zed_rt::codec_archive::{ArchiveEntry, ZipMethod, tar_encode, zip_encode};
 use zed_rt::{DEFAULT_STACK_LIMIT, OwnedWord, RtContext};
 
 #[global_allocator]
@@ -45,6 +45,10 @@ bench_archive_roundtrip_n(p: Vec(Vec(int)), k: Vec(int), d: Vec(Vec(int)), gz: V
 bench_vfs_tar_walk_n(tb: Vec(int), ln: Vec(int)) -> int = {
     r = vfs_tar_open_entry(vfs_slice_from_bytes(tb, 3), ln, 2048);
     if r[0] == 0 { r[1].len + r[1].offset + 1 } else { -1 }
+};
+bench_vfs_zip_deflate_n(zb: Vec(int), ln: Vec(int)) -> int = {
+    r = vfs_zip_open_entry(vfs_slice_from_bytes(zb, 5), ln, 2048, 1048576, 100);
+    if r[0] == 0 { r[1].len + 1 } else { -1 }
 };
 bench_build_arc_index(n: int) -> ArcIndex = {
     paths = loop i {
@@ -152,26 +156,19 @@ impl OwnedFixture {
         }
     }
 
-    fn call_positive_2(&mut self, jit: &JitModule, sym: SymId, extra: &OwnedWord) -> u64 {
-        let res = jit.call_by_name_owned(sym, &mut self.ctx, &[&self.words[0], extra]);
-        self.finish_call(res)
-    }
-
-    fn call_positive_5(&mut self, jit: &JitModule, sym: SymId, extra: &OwnedWord) -> u64 {
-        let args = [
-            &self.words[0],
-            &self.words[1],
-            &self.words[2],
-            &self.words[3],
-            extra,
-        ];
-        let res = jit.call_by_name_owned(sym, &mut self.ctx, &args);
-        self.finish_call(res)
-    }
-
-    fn call_positive_owned(&mut self, jit: &JitModule, sym: SymId) -> u64 {
-        let args: Vec<&OwnedWord> = self.words.iter().collect();
-        let res = jit.call_by_name_owned(sym, &mut self.ctx, &args);
+    fn call_positive(&mut self, jit: &JitModule, sym: SymId, extra: Option<&OwnedWord>) -> u64 {
+        let mut buf = [extra.unwrap_or(&self.words[0]); 5];
+        let n = self.words.len();
+        for (i, w) in self.words.iter().enumerate() {
+            buf[i] = w;
+        }
+        let len = if let Some(ex) = extra {
+            buf[n] = ex;
+            n + 1
+        } else {
+            n
+        };
+        let res = jit.call_by_name_owned(sym, &mut self.ctx, &buf[..len]);
         self.finish_call(res)
     }
 }
@@ -275,21 +272,28 @@ fn build_archive_fixture(entries: usize) -> OwnedFixture {
     OwnedFixture::new(ctx, vec![wp, wk, wd, wg])
 }
 
-fn build_vfs_tar_fixture(entries: usize) -> OwnedFixture {
+fn build_vfs_container_fixture(entries: usize, is_zip: bool) -> OwnedFixture {
+    let ext = if is_zip { "txt" } else { "bin" };
     let ents: Vec<ArchiveEntry> = (0..entries)
         .map(|i| {
-            ArchiveEntry::file(
-                format!("pkg/f{i:04}.bin"),
-                format!("item-{i:04}-payload").into_bytes(),
-            )
+            let body = if is_zip {
+                format!("deflate-item-{i:04}-aaaaaaaa-payload")
+            } else {
+                format!("item-{i:04}-payload")
+            };
+            ArchiveEntry::file(format!("pkg/f{i:04}.{ext}"), body.into_bytes())
         })
         .collect();
-    let tar_bytes = tar_encode(&ents).unwrap_or_default();
-    let last_name = format!("pkg/f{:04}.bin", entries - 1);
+    let blob = if is_zip {
+        zip_encode(&ents, ZipMethod::Deflate).unwrap_or_default()
+    } else {
+        tar_encode(&ents).unwrap_or_default()
+    };
+    let last_name = format!("pkg/f{:04}.{ext}", entries - 1);
     let mut ctx = RtContext::new(DEFAULT_STACK_LIMIT);
-    let wt = alloc_bytes_pvec(&mut ctx, &tar_bytes);
+    let wb = alloc_bytes_pvec(&mut ctx, &blob);
     let wn = alloc_bytes_pvec(&mut ctx, last_name.as_bytes());
-    OwnedFixture::new(ctx, vec![wt, wn])
+    OwnedFixture::new(ctx, vec![wb, wn])
 }
 
 fn build_index_fixture(jit: &JitModule, build_sym: SymId, cap: usize) -> OwnedFixture {
@@ -304,21 +308,12 @@ fn build_index_fixture(jit: &JitModule, build_sym: SymId, cap: usize) -> OwnedFi
     OwnedFixture::new(ctx, vec![idx, qa, qb, qm])
 }
 
-fn build_slice_fixture(jit: &JitModule, build_sym: SymId, size: usize) -> OwnedFixture {
+fn build_jit_fixture(jit: &JitModule, build_sym: SymId, args: &[i64]) -> OwnedFixture {
     let mut ctx = RtContext::new(DEFAULT_STACK_LIMIT);
-    let built = jit.call_by_name_owned(build_sym, &mut ctx, &[&OwnedWord::int(size as i64)]);
-    assert!(built.is_ok(), "bench_build_vfs_slice failed");
-    OwnedFixture::new(ctx, vec![built.unwrap_or_else(|_| OwnedWord::int(0))])
-}
-
-fn build_lru_fixture(jit: &JitModule, build_sym: SymId, k: usize) -> OwnedFixture {
-    let mut ctx = RtContext::new(DEFAULT_STACK_LIMIT);
-    let built = jit.call_by_name_owned(
-        build_sym,
-        &mut ctx,
-        &[&OwnedWord::int(k as i64), &OwnedWord::int(64)],
-    );
-    assert!(built.is_ok(), "vfsc_lru_build_sized failed");
+    let owned: Vec<OwnedWord> = args.iter().map(|&v| OwnedWord::int(v)).collect();
+    let refs: Vec<&OwnedWord> = owned.iter().collect();
+    let built = jit.call_by_name_owned(build_sym, &mut ctx, &refs);
+    assert!(built.is_ok(), "JIT fixture builder failed");
     OwnedFixture::new(ctx, vec![built.unwrap_or_else(|_| OwnedWord::int(0))])
 }
 
@@ -345,10 +340,7 @@ fn verify_negative_controls() -> BenchRes {
         64,
         5,
         |n| n,
-        |&n| {
-            let v: Vec<u8> = (0..n).map(|i| (i & 255) as u8).collect();
-            black_box(v.len())
-        },
+        |&n| black_box((0..n).map(|i| (i & 255) as u8).collect::<Vec<u8>>().len()),
     )?;
     assert!(matches!(
         alloc_rep.assert_bytes(BytesExpectation::ExpectZero),
@@ -362,131 +354,135 @@ fn verify_negative_controls() -> BenchRes {
         |n| {
             (0..n as u64)
                 .map(|i| i.wrapping_mul(17) ^ 0x5a5a_a5a5)
-                .collect::<Vec<u64>>()
+                .collect::<Vec<_>>()
         },
-        |xs| {
-            let mut acc = 0_u64;
-            for &x in xs {
-                acc = acc.wrapping_add(black_box(x));
-            }
-            black_box(acc)
-        },
+        |xs| black_box(xs.iter().fold(0_u64, |a, &x| a.wrapping_add(black_box(x)))),
     )?;
-    let sub_chk = lin_rep.assert_work(WorkExpectation::Sublinear {
-        max_ratio: LOGN_CAP,
-    });
     assert!(matches!(
-        sub_chk,
+        lin_rep.assert_work(WorkExpectation::Sublinear {
+            max_ratio: LOGN_CAP
+        }),
         Err(BenchError::SublinearLimitExceeded { .. })
     ));
     Ok(())
 }
 
-fn run_linear_scaling(sc: &CompiledScalingJit) -> BenchRes {
-    let sym_tsv = sc.sym("bench_tsv_decode_n")?;
-    let sym_arc = sc.sym("bench_archive_roundtrip_n")?;
-    let sym_vfs_walk = sc.sym("bench_vfs_tar_walk_n")?;
+fn run_linear_case(
+    sc: &CompiledScalingJit,
+    name: &str,
+    n_small: usize,
+    iters: usize,
+    sym: SymId,
+    build: impl Fn(usize) -> OwnedFixture,
+) -> BenchRes {
+    let rep = check_scaling_fresh(name, n_small, iters, build, |mut fx| {
+        (fx.call_positive(&sc.jit, sym, None), fx)
+    })?;
+    assert_report(
+        &rep,
+        BytesExpectation::MustAllocate,
+        LINEAR_WORK_CAP,
+        LINEAR_WORK_CAP,
+    )
+}
 
-    let r_tsv = check_scaling_fresh(
+fn run_linear_scaling(sc: &CompiledScalingJit) -> BenchRes {
+    run_linear_case(
+        sc,
         "tsv_3mode_decode_linear",
         64,
         5,
+        sc.sym("bench_tsv_decode_n")?,
         build_tsv_fixture,
-        |mut fx| (fx.call_positive_owned(&sc.jit, sym_tsv), fx),
     )?;
-    assert_report(
-        &r_tsv,
-        BytesExpectation::MustAllocate,
-        LINEAR_WORK_CAP,
-        LINEAR_WORK_CAP,
-    )?;
-
-    let r_arc = check_scaling_fresh(
+    run_linear_case(
+        sc,
         "archive_tar_zip_gzip_linear",
         16,
         3,
+        sc.sym("bench_archive_roundtrip_n")?,
         build_archive_fixture,
-        |mut fx| (fx.call_positive_owned(&sc.jit, sym_arc), fx),
     )?;
-    assert_report(
-        &r_arc,
-        BytesExpectation::MustAllocate,
-        LINEAR_WORK_CAP,
-        LINEAR_WORK_CAP,
-    )?;
-
-    let r_walk = check_scaling_fresh(
+    run_linear_case(
+        sc,
         "vfs_tar_walk_linear",
         32,
         3,
-        build_vfs_tar_fixture,
-        |mut fx| (fx.call_positive_owned(&sc.jit, sym_vfs_walk), fx),
+        sc.sym("bench_vfs_tar_walk_n")?,
+        |n| build_vfs_container_fixture(n, false),
     )?;
-    assert_report(
-        &r_walk,
-        BytesExpectation::MustAllocate,
-        LINEAR_WORK_CAP,
-        LINEAR_WORK_CAP,
-    )?;
-    Ok(())
+    run_linear_case(
+        sc,
+        "vfs_zip_deflate_open_linear",
+        32,
+        3,
+        sc.sym("bench_vfs_zip_deflate_n")?,
+        |n| build_vfs_container_fixture(n, true),
+    )
+}
+
+struct SubCase<'a>(&'a str, usize, SymId, i64, BytesExpectation, f64);
+
+fn run_sublinear_case(
+    sc: &CompiledScalingJit,
+    c: SubCase<'_>,
+    build: impl Fn(usize) -> OwnedFixture,
+) -> BenchRes {
+    let extra = OwnedWord::int(c.3);
+    let rep = check_scaling_fresh(c.0, c.1, 5, build, |mut fx| {
+        (fx.call_positive(&sc.jit, c.2, Some(&extra)), fx)
+    })?;
+    if c.5 > O1_CAP {
+        rep.assert_work(WorkExpectation::Sublinear { max_ratio: c.5 })?;
+    }
+    assert_report(&rep, c.4, c.5, c.5)
 }
 
 fn run_o1_and_logn_scaling(sc: &CompiledScalingJit) -> BenchRes {
-    let sym_build_idx = sc.sym("bench_build_arc_index")?;
-    let sym_idx_o1 = sc.sym("arc_bench_index_lookup_o1")?;
-    let sym_build_sl = sc.sym("bench_build_vfs_slice")?;
-    let sym_rd_o1 = sc.sym("vfs_bench_read_byte_o1")?;
-    let sym_sl_o1 = sc.sym("vfs_bench_zero_copy_subslice_o1")?;
-    let sym_build_lru = sc.sym("vfsc_lru_build_sized")?;
-    let sym_lru_logn = sc.sym("vfsc_bench_lru_evict_logn")?;
-
-    let reps_rd = OwnedWord::int(4096);
-    let r_rd = check_scaling_fresh(
+    let (s_bi, s_bs, s_bl) = (
+        sc.sym("bench_build_arc_index")?,
+        sc.sym("bench_build_vfs_slice")?,
+        sc.sym("vfsc_lru_build_sized")?,
+    );
+    let rd = SubCase(
         "vfs_public_read_byte_o1",
         16_384,
-        5,
-        |sz| build_slice_fixture(&sc.jit, sym_build_sl, sz),
-        |mut fx| (fx.call_positive_2(&sc.jit, sym_rd_o1, &reps_rd), fx),
-    )?;
-    assert_report(&r_rd, BytesExpectation::ExpectZero, O1_CAP, O1_CAP)?;
-
-    let reps_sl = OwnedWord::int(2048);
-    let r_sl = check_scaling_fresh(
+        sc.sym("vfs_bench_read_byte_o1")?,
+        4096,
+        BytesExpectation::ExpectZero,
+        O1_CAP,
+    );
+    let sl = SubCase(
         "vfs_public_zero_copy_subslice_o1",
         16_384,
-        5,
-        |sz| build_slice_fixture(&sc.jit, sym_build_sl, sz),
-        |mut fx| (fx.call_positive_2(&sc.jit, sym_sl_o1, &reps_sl), fx),
-    )?;
-    assert_report(&r_sl, BytesExpectation::MustAllocate, O1_CAP, O1_CAP)?;
-
-    let reps_idx = OwnedWord::int(2048);
-    let r_idx = check_scaling_fresh(
+        sc.sym("vfs_bench_zero_copy_subslice_o1")?,
+        2048,
+        BytesExpectation::MustAllocate,
+        O1_CAP,
+    );
+    // `PMap::get` over `Vec(int)` keys allocates O(log K) temp compare stacks in `word_cmp.rs`.
+    let ix = SubCase(
         "archive_index_lookup_logn",
         2_048,
-        5,
-        |cap| build_index_fixture(&sc.jit, sym_build_idx, cap),
-        |mut fx| (fx.call_positive_5(&sc.jit, sym_idx_o1, &reps_idx), fx),
-    )?;
-    r_idx.assert_work(WorkExpectation::Sublinear {
-        max_ratio: LOGN_CAP,
-    })?;
-    // `PMap::get` over `Vec(int)` keys allocates O(log K) temp compare stacks in `word_cmp.rs`.
-    assert_report(&r_idx, BytesExpectation::MustAllocate, LOGN_CAP, LOGN_CAP)?;
-
-    let reps_lru = OwnedWord::int(128);
-    let r_lru = check_scaling_fresh(
+        sc.sym("arc_bench_index_lookup_o1")?,
+        2048,
+        BytesExpectation::MustAllocate,
+        LOGN_CAP,
+    );
+    let lr = SubCase(
         "vfs_lru_touch_evict_logn",
         1_024,
-        5,
-        |k| build_lru_fixture(&sc.jit, sym_build_lru, k),
-        |mut fx| (fx.call_positive_2(&sc.jit, sym_lru_logn, &reps_lru), fx),
-    )?;
-    r_lru.assert_work(WorkExpectation::Sublinear {
-        max_ratio: LOGN_CAP,
-    })?;
-    assert_report(&r_lru, BytesExpectation::MustAllocate, LOGN_CAP, LOGN_CAP)?;
-    Ok(())
+        sc.sym("vfsc_bench_lru_evict_logn")?,
+        128,
+        BytesExpectation::MustAllocate,
+        LOGN_CAP,
+    );
+    run_sublinear_case(sc, rd, |n| build_jit_fixture(&sc.jit, s_bs, &[n as i64]))?;
+    run_sublinear_case(sc, sl, |n| build_jit_fixture(&sc.jit, s_bs, &[n as i64]))?;
+    run_sublinear_case(sc, ix, |n| build_index_fixture(&sc.jit, s_bi, n))?;
+    run_sublinear_case(sc, lr, |n| {
+        build_jit_fixture(&sc.jit, s_bl, &[n as i64, 64])
+    })
 }
 
 #[test]

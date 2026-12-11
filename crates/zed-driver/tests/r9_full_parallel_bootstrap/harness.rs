@@ -110,21 +110,6 @@ pub fn zed_dig_expr(d: &Digest) -> String {
     format!("FpfDigest256({})", parts.join(", "))
 }
 
-pub fn zed_packed_bytes7_expr(bytes: &[u8]) -> String {
-    if bytes.is_empty() {
-        return "Bytes()".to_owned();
-    }
-    let mut words = Vec::with_capacity(bytes.len().div_ceil(7));
-    for chunk in bytes.chunks(7) {
-        let mut w = 0u64;
-        for (j, &b) in chunk.iter().enumerate() {
-            w |= u64::from(b) << (8 * j);
-        }
-        words.push(w.to_string());
-    }
-    format!("s1_unpack_bytes7([{}, {}])", bytes.len(), words.join(", "))
-}
-
 pub fn audit_elf_strict(tag: &str, elf: &[u8]) -> TestRes {
     let a = check_standalone_elf(
         elf,

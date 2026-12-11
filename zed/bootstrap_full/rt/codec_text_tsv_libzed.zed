@@ -1,0 +1,61 @@
+//! External 8-domain `libzed::text` rebinding facade for Postel 3-mode TSV validation & newline/field
+//! utilities (`zed/bootstrap_full/rt/codec_text_tsv_libzed.zed`, `PortCaps = []`).
+//!
+//! Imports and rebinds `libzed.text.text` (`utf8_validate_u8`, `utf8_scalar_count_range`,
+//! `normalize_newlines_u8`, `u8_split_byte`) with zero duplicated UTF-8 / line-splitting logic.
+
+import libzed.text.text.{normalize_newlines_u8, u8_split_byte, utf8_scalar_count_range, utf8_validate_u8};
+
+/// Validates RFC 3629 UTF-8 bytes [data] via external `libzed.text.text::utf8_validate_u8`.
+///
+/// ## Params
+/// - [data]: Raw input byte array.
+///
+/// ## Returns
+/// `true` iff [data] is valid UTF-8.
+bf_lz_tsv_utf8_valid(data: [int]) -> bool = match utf8_validate_u8(data) { #ok -> true, _ -> false };
+
+/// Counts Unicode scalar values in valid UTF-8 bytes [data] via external `libzed.text.text`.
+///
+/// ## Params
+/// - [data]: Valid UTF-8 byte array.
+///
+/// ## Returns
+/// Exact Unicode scalar count.
+bf_lz_tsv_scalar_count(data: [int]) -> int = utf8_scalar_count_range(data, 0, data.len);
+
+/// Normalizes CRLF/CR line endings in [data] to LF and returns `(row_count, field_count)` for strict TSV rows
+/// using external `libzed.text.text::{normalize_newlines_u8, u8_split_byte}`.
+///
+/// ## Params
+/// - [data]: Raw UTF-8 TSV byte array.
+///
+/// ## Returns
+/// `(ok, row_count, total_fields)` where `ok == false` on invalid UTF-8.
+bf_lz_tsv_count_strict_rows_and_fields(data: [int]) -> (bool, int, int) {
+  if !bf_lz_tsv_utf8_valid(data) { (false, 0, 0) } else {
+    norm = normalize_newlines_u8(data);
+    rows = u8_split_byte(norm, 10);
+    st = loop i {
+      initial .rc = 0;
+      initial .fc = 0;
+      while i < rows.len;
+      row = rows[i] else #outOfBounds -> [];
+      if row.len > 0 {
+        fields = u8_split_byte(row, 9);
+        rc' = rc + 1;
+        fc' = fc + fields.len;
+      };
+    };
+    (true, st.rc, st.fc)
+  }
+}
+
+/// Standalone self-check verifying external `libzed.text.text` UTF-8 & TSV normalization (`42` on pass).
+bf_lz_tsv_self_check() -> int {
+  // "a\tb\r\nc\td\n"
+  sample = [97, 9, 98, 13, 10, 99, 9, 100, 10];
+  (ok, rc, fc) = bf_lz_tsv_count_strict_rows_and_fields(sample);
+  bad = bf_lz_tsv_utf8_valid([255, 128]);
+  if ok && rc == 2 && fc == 4 && !bad && bf_lz_tsv_scalar_count(sample) == 9 then 42 else 0
+}

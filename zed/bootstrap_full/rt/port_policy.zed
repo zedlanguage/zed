@@ -1,0 +1,359 @@
+//! Standalone pure-Zed port resilience policy runtime (`zed/bootstrap_full/rt/port_policy.zed`,
+//! `PortCaps = []`; mirrors `crates/zed-rt/src/port_policy{,_retry,_ring}.rs`).
+//!
+//! Provides deterministic [PpClock], [PpDeadline], 4-mode backoff schedules (constant, linear, exponential,
+//! deterministic SplitMix64 jitter), `O(1)` [PpBreaker] circuit breaker (`Closed`/`Open`/`HalfOpen`),
+//! monotonic [PpRateLimiter], `O(1)` [PpRing] bounded queue (`dropOldest`/`dropNewest`/`block`/`full`), and
+//! `O(1)` zero-allocation `idempotentWrite` policy gating.
+
+/// Success status code (`0`) for `port_policy` operations.
+pp_ok() -> int = 0;
+
+/// Error status code (`-1`) indicating invalid policy configuration.
+pp_err_invalid_config() -> int = -1;
+
+/// Error status code (`-2`) indicating a tripped or half-open circuit breaker.
+pp_err_breaker_open() -> int = -2;
+
+/// Error status code (`-3`) indicating deadline expiration (`#timeout`).
+pp_err_timeout() -> int = -3;
+
+/// Error status code (`-4`) indicating token-bucket rate limit rejection.
+pp_err_rate_limited() -> int = -4;
+
+/// Error status code (`-5`) indicating a full bounded port queue.
+pp_err_full() -> int = -5;
+
+/// Error status code (`-6`) indicating non-idempotent external write retry/hedge refusal.
+pp_err_non_idempotent() -> int = -6;
+
+/// Breaker state constant (`0`) for closed normal operation.
+pp_state_closed() -> int = 0;
+
+/// Breaker state constant (`1`) for open fast-failing state.
+pp_state_open() -> int = 1;
+
+/// Breaker state constant (`2`) for half-open single-probe state.
+pp_state_half_open() -> int = 2;
+
+/// Ring overflow policy (`0`): evict oldest entry.
+pp_ovf_drop_oldest() -> int = 0;
+
+/// Ring overflow policy (`1`): drop incoming newest entry.
+pp_ovf_drop_newest() -> int = 1;
+
+/// Ring overflow policy (`2`): suspend/block producer (`blocked_waiters += 1`).
+pp_ovf_block() -> int = 2;
+
+/// Ring overflow policy (`3`): immediately fail with `#full`.
+pp_ovf_full() -> int = 3;
+
+/// Deterministic virtual monotonic and wall clock (`ManualClock`).
+///
+/// ## Fields
+/// - [wall_ns]: Current virtual wall-clock timestamp in nanoseconds.
+/// - [monotonic_ns]: Current virtual monotonic timestamp in nanoseconds.
+struct PpClock { wall_ns: int, monotonic_ns: int }
+
+/// Monotonic deadline instant (`Deadline`).
+///
+/// ## Fields
+/// - [deadline_ns]: Expiration timestamp in monotonic nanoseconds.
+struct PpDeadline { deadline_ns: int }
+
+/// Zero-allocation `O(1)` circuit breaker (`CircuitBreaker`).
+///
+/// ## Fields
+/// - [threshold]: Consecutive failures required to trip open (`>= 1`).
+/// - [open_ns]: Cooldown duration in nanoseconds before half-open probe (`>= 1`).
+/// - [state]: `0=Closed`, `1=Open`, `2=HalfOpen`.
+/// - [failures]: Consecutive failure streak while closed.
+/// - [opened_at_ns]: Monotonic timestamp when breaker entered open state.
+struct PpBreaker { threshold: int, open_ns: int, state: int, failures: int, opened_at_ns: int }
+
+/// Deterministic monotonic token-bucket rate limiter.
+///
+/// ## Fields
+/// - [capacity]: Maximum burst token capacity (`>= 1`).
+/// - [refill_per_sec]: Token refill rate per second (`>= 1`).
+/// - [tokens]: Currently available whole tokens (`0..=capacity`).
+/// - [last_ns]: Monotonic nanosecond timestamp of last refill.
+struct PpRateLimiter { capacity: int, refill_per_sec: int, tokens: int, last_ns: int }
+
+/// Fixed-capacity `O(1)` bounded ring queue enforcing [PpRing] overflow semantics.
+///
+/// ## Fields
+/// - [slots]: Fixed-capacity integer payload ring (`len == capacity`).
+/// - [head]: Ring index of oldest item.
+/// - [len]: Current item count (`0..=capacity`).
+/// - [policy]: Overflow policy (`0..=3`).
+/// - [dropped]: Cumulative dropped item count.
+/// - [blocked]: Count of producers awaiting space under `#block`.
+struct PpRing { slots: [int], head: int, len: int, policy: int, dropped: int, blocked: int }
+
+/// Outcome returned by [pp_ring_push].
+///
+/// ## Fields
+/// - [code]: `0=enqueued`, `1=droppedOldest`, `2=droppedNewest`, `3=blocked`, `4=full`.
+/// - [evicted]: Evicted or rejected payload (`0` when `code == 0`).
+/// - [ring]: Updated [PpRing].
+struct PpRingPushOut { code: int, evicted: int, ring: PpRing }
+
+local pp_sat_sub(a: int, b: int) -> int = if a > b then a - b else 0;
+
+local pp_set_i(xs: [int], idx: int, v: int) -> [int] = if idx >= 0 && idx < xs.len then (xs.set(idx, v)
+  else #outOfBounds -> []) else xs;
+
+/// Creates a [PpClock] initialized at [start_ns].
+///
+/// ## Params
+/// - [start_ns]: Initial monotonic and wall-clock nanoseconds.
+///
+/// ## Returns
+/// Initialized [PpClock].
+pp_clock_new(start_ns: int) -> PpClock = PpClock(wall_ns: start_ns, monotonic_ns: start_ns);
+
+/// Advances [clk] by non-negative [delta_ns] nanoseconds.
+///
+/// ## Params
+/// - [clk]: Active [PpClock].
+/// - [delta_ns]: Nanoseconds to advance.
+///
+/// ## Returns
+/// Advanced [PpClock].
+pp_clock_advance(clk: PpClock, delta_ns: int) -> PpClock = PpClock(
+  wall_ns: clk.wall_ns + delta_ns,
+  monotonic_ns: clk.monotonic_ns + delta_ns,
+);
+
+/// Checks whether [now_ns] is still strictly before [dl].
+///
+/// ## Params
+/// - [dl]: Active [PpDeadline].
+/// - [now_ns]: Observed monotonic timestamp.
+///
+/// ## Returns
+/// `pp_ok()` when within budget, else `pp_err_timeout()`.
+pp_deadline_check(dl: PpDeadline, now_ns: int) -> int = if now_ns
+  >= dl.deadline_ns then pp_err_timeout() else pp_ok();
+
+/// Returns remaining nanoseconds until [dl] expires (`0` once expired).
+///
+/// ## Params
+/// - [dl]: Active [PpDeadline].
+/// - [now_ns]: Observed monotonic timestamp.
+///
+/// ## Returns
+/// Non-negative remaining nanoseconds.
+pp_deadline_remaining(dl: PpDeadline, now_ns: int) -> int = pp_sat_sub(dl.deadline_ns, now_ns);
+
+/// Computes deterministic retry delay for 0-based [retry_idx] across constant (`0`), linear (`1`), and
+/// exponential (`2`) backoff schedules.
+///
+/// ## Params
+/// - [kind]: `0=constant`, `1=linear`, `2=exponential`.
+/// - [base_ns]: Initial backoff delay in nanoseconds.
+/// - [step_ns]: Linear per-retry increment (used when `kind == 1`).
+/// - [max_ns]: Upper cap in nanoseconds (`<= 0` means uncapped for constant).
+/// - [retry_idx]: Zero-based retry attempt index.
+///
+/// ## Returns
+/// Deterministic delay in nanoseconds.
+pp_backoff_delay(kind: int, base_ns: int, step_ns: int, max_ns: int, retry_idx: int) -> int = if kind == 0 {
+  base_ns
+} else if kind == 1 {
+  raw = base_ns + retry_idx * step_ns;
+  if max_ns > 0 && raw > max_ns then max_ns else raw
+} else {
+  sh = if retry_idx < 0 then 0 else if retry_idx > 30 then 30 else retry_idx;
+  raw = base_ns * shl(1, sh);
+  if max_ns > 0 && raw > max_ns then max_ns else raw
+};
+
+/// Creates a closed [PpBreaker] requiring strictly positive [threshold] and [open_ns].
+///
+/// ## Params
+/// - [threshold]: Failure count to trip open (`>= 1`).
+/// - [open_ns]: Cooldown duration in nanoseconds (`>= 1`).
+///
+/// ## Returns
+/// `(status, PpBreaker)` where `status == 0` on valid config.
+pp_breaker_new(threshold: int, open_ns: int) -> (int, PpBreaker) = if threshold <= 0 || open_ns <= 0 {
+  (pp_err_invalid_config(), PpBreaker(threshold: 1, open_ns: 1, state: 0, failures: 0, opened_at_ns: 0))
+} else { (pp_ok(), PpBreaker(threshold:, open_ns:, state: pp_state_closed(), failures: 0, opened_at_ns: 0)) };
+
+/// Evaluates circuit breaker admission at [now_ns], transitioning `Open -> HalfOpen` after cooldown.
+///
+/// ## Params
+/// - [cb]: Active [PpBreaker].
+/// - [now_ns]: Current monotonic timestamp.
+///
+/// ## Returns
+/// `(status, retry_after_ns, updated_breaker)`.
+pp_breaker_allow(cb: PpBreaker, now_ns: int) -> (int, int, PpBreaker) = if cb.state == pp_state_closed() {
+  (pp_ok(), 0, cb)
+} else if cb.state == pp_state_open() {
+  el = pp_sat_sub(now_ns, cb.opened_at_ns);
+  if el >= cb.open_ns { (pp_ok(), 0, cb with { state = pp_state_half_open() }) } else {
+    (pp_err_breaker_open(), cb.open_ns - el, cb)
+  }
+} else { (pp_err_breaker_open(), 0, cb) };
+
+/// Records a successful call, closing [cb] and resetting consecutive failures.
+///
+/// ## Params
+/// - [cb]: Active [PpBreaker].
+///
+/// ## Returns
+/// Closed [PpBreaker].
+pp_breaker_success(cb: PpBreaker) -> PpBreaker = cb with { state = pp_state_closed(), failures = 0 };
+
+/// Records a failed call at [now_ns], tripping or re-opening [cb] when reaching threshold.
+///
+/// ## Params
+/// - [cb]: Active [PpBreaker].
+/// - [now_ns]: Monotonic timestamp of the failure.
+///
+/// ## Returns
+/// Updated [PpBreaker].
+pp_breaker_failure(cb: PpBreaker, now_ns: int) -> PpBreaker = if cb.state == pp_state_closed() {
+  nxt = cb.failures + 1;
+  if nxt >= cb.threshold { cb with { state = pp_state_open(), failures = nxt, opened_at_ns = now_ns } } else {
+    cb with { failures = nxt }
+  }
+} else { cb with { state = pp_state_open(), opened_at_ns = now_ns } };
+
+/// Creates a full token-bucket [PpRateLimiter] at [start_ns].
+///
+/// ## Params
+/// - [capacity]: Maximum token capacity (`>= 1`).
+/// - [refill_per_sec]: Tokens added per second (`>= 1`).
+/// - [start_ns]: Initial monotonic timestamp.
+///
+/// ## Returns
+/// `(status, PpRateLimiter)`.
+pp_limiter_new(capacity: int, refill_per_sec: int, start_ns: int) -> (int, PpRateLimiter) = if capacity <= 0
+  || refill_per_sec <= 0 {
+  (pp_err_invalid_config(), PpRateLimiter(capacity: 1, refill_per_sec: 1, tokens: 0, last_ns: start_ns))
+} else { (pp_ok(), PpRateLimiter(capacity:, refill_per_sec:, tokens: capacity, last_ns: start_ns)) };
+
+/// Attempts to consume [cost] tokens at [now_ns], refilling monotonically from elapsed time.
+///
+/// ## Params
+/// - [rl]: Active [PpRateLimiter].
+/// - [now_ns]: Current monotonic timestamp.
+/// - [cost]: Positive token count requested.
+///
+/// ## Returns
+/// `(status, updated_limiter)` where `status == 0` on admission else `pp_err_rate_limited()`.
+pp_limiter_acquire(rl: PpRateLimiter, now_ns: int, cost: int) -> (int, PpRateLimiter) {
+  elapsed = pp_sat_sub(now_ns, rl.last_ns);
+  added = elapsed * rl.refill_per_sec div 1000000000;
+  refilled = if rl.tokens + added > rl.capacity then rl.capacity else rl.tokens + added;
+  nlast = if added > 0 then now_ns else rl.last_ns;
+  if cost <= refilled { (pp_ok(), rl with { tokens = refilled - cost, last_ns = nlast }) } else {
+    (pp_err_rate_limited(), rl with { tokens = refilled, last_ns = nlast })
+  }
+}
+
+/// Allocates a fixed-capacity `O(1)` [PpRing] with [capacity] slots (`1..=1048576`) and overflow [policy].
+///
+/// ## Params
+/// - [capacity]: Ring buffer capacity (`1..=1048576`).
+/// - [policy]: Overflow policy (`0..=3`).
+///
+/// ## Returns
+/// `(status, PpRing)`.
+pp_ring_new(capacity: int, policy: int) -> (int, PpRing) = if capacity <= 0
+  || capacity > 1048576
+  || policy is not int[0..=3] {
+  (pp_err_invalid_config(), PpRing(slots: [], head: 0, len: 0, policy: 0, dropped: 0, blocked: 0))
+} else {
+  ss = loop i {
+    initial .out: [int] = [];
+    while i < capacity;
+    out' = out.push(0);
+  }.out;
+  (pp_ok(), PpRing(slots: ss, head: 0, len: 0, policy:, dropped: 0, blocked: 0))
+};
+
+/// Pushes [item] into [q] in strictly `O(1)` time honoring `q.policy`.
+///
+/// ## Params
+/// - [q]: Owned [PpRing].
+/// - [item]: Payload integer to enqueue.
+///
+/// ## Returns
+/// [PpRingPushOut] recording outcome code, evicted/rejected item, and updated ring.
+pp_ring_push(q: PpRing, item: int) -> PpRingPushOut {
+  cap = q.slots.len;
+  if cap <= 0 { PpRingPushOut(code: 4, evicted: item, ring: q) } else if q.len < cap {
+    tail = (q.head + q.len) mod cap;
+    ns = pp_set_i(q.slots, tail, item);
+    PpRingPushOut(code: 0, evicted: 0, ring: q with { slots = ns, len = q.len + 1 })
+  } else if q.policy == pp_ovf_drop_oldest() {
+    old = q.slots[q.head] else #outOfBounds -> 0;
+    ns = pp_set_i(q.slots, q.head, item);
+    nh = (q.head + 1) mod cap;
+    PpRingPushOut(code: 1, evicted: old, ring: q with { slots = ns, head = nh, dropped = q.dropped + 1 })
+  } else if q.policy == pp_ovf_drop_newest() {
+    PpRingPushOut(code: 2, evicted: item, ring: q with { dropped = q.dropped + 1 })
+  } else if q.policy == pp_ovf_block() {
+    PpRingPushOut(code: 3, evicted: item, ring: q with { blocked = q.blocked + 1 })
+  } else { PpRingPushOut(code: 4, evicted: item, ring: q) }
+}
+
+/// Pops the oldest element from [q] in strictly `O(1)` time.
+///
+/// ## Params
+/// - [q]: Owned [PpRing].
+///
+/// ## Returns
+/// `(has_item, value, updated_ring)`.
+pp_ring_pop(q: PpRing) -> (bool, int, PpRing) {
+  cap = q.slots.len;
+  if cap <= 0 || q.len <= 0 { (false, 0, q) } else {
+    val = q.slots[q.head] else #outOfBounds -> 0;
+    nh = (q.head + 1) mod cap;
+    (true, val, q with { head = nh, len = q.len - 1 })
+  }
+}
+
+/// Pure `O(1)` zero-allocation `idempotentWrite` retry/hedge gate.
+///
+/// ## Params
+/// - [writes_external]: `true` if the operation writes to an external capability port.
+/// - [idempotent_write]: `true` if certified `@idempotentWrite`.
+/// - [has_key]: `true` if guarded by an explicit deduplicating idempotency key.
+///
+/// ## Returns
+/// `pp_ok()` if retry/hedge is sound, else `pp_err_non_idempotent()`.
+pp_allows_retry_o1(writes_external: bool, idempotent_write: bool, has_key: bool) -> int = if !writes_external
+  || idempotent_write
+  || has_key then pp_ok() else pp_err_non_idempotent();
+
+/// Runs the standalone self-check exercising breaker, rate limiter, backoff, and bounded ring (`42` on pass).
+pp_self_check() -> int {
+  (e0, cb0) = pp_breaker_new(2, 100);
+  cb1 = pp_breaker_failure(pp_breaker_failure(cb0, 10), 20);
+  (a1, _, _) = pp_breaker_allow(cb1, 50);
+  (a2, _, cb2) = pp_breaker_allow(cb1, 120);
+  cb3 = pp_breaker_success(cb2);
+  (er, q0) = pp_ring_new(2, pp_ovf_drop_oldest());
+  p1 = pp_ring_push(q0, 11);
+  p2 = pp_ring_push(p1.ring, 22);
+  p3 = pp_ring_push(p2.ring, 33);
+  (okp, v0, _) = pp_ring_pop(p3.ring);
+  ok = e0 == 0
+    && a1 == pp_err_breaker_open()
+    && a2 == 0
+    && cb3.state == pp_state_closed()
+    && er == 0
+    && p3.code == 1
+    && p3.evicted == 11
+    && okp
+    && v0 == 22
+    && pp_backoff_delay(2, 10, 0, 50, 3) == 50
+    && pp_allows_retry_o1(true, false, false) == pp_err_non_idempotent();
+  if ok then 42 else 0
+}

@@ -99,7 +99,15 @@ pub struct TempDirGuard(PathBuf);
 
 impl TempDirGuard {
     pub fn new(tag: &str) -> Result<Self, Box<dyn Error>> {
-        let dir = std::env::temp_dir().join(format!(
+        Self::new_under(&std::env::temp_dir(), tag)
+    }
+
+    pub fn new_in_repo(tag: &str) -> Result<Self, Box<dyn Error>> {
+        Self::new_under(&repo_root().join("build"), tag)
+    }
+
+    fn new_under(base: &Path, tag: &str) -> Result<Self, Box<dyn Error>> {
+        let dir = base.join(format!(
             "zed_r9_codecs_vfs_{tag}_{}_{}",
             std::process::id(),
             TMP_SEQ.fetch_add(1, Ordering::Relaxed)

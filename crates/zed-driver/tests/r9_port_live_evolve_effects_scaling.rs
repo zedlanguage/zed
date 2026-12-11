@@ -33,6 +33,7 @@ const PORTED_ZED_FILES: &[&str] = &[
     "zed/bootstrap_full/compiler/idempotent/plan.zed",
     "zed/bootstrap_full/compiler/check_r6_backpatch.zed",
     "zed/bootstrap_full/rt/resource.zed",
+    "zed/bootstrap_full/rt/port_policy.zed",
 ];
 
 fn repo_root() -> PathBuf {
@@ -152,8 +153,16 @@ bench_run_linear_ports(fx: BenchLinearFixture) -> int = {
         p' = res_release(nxt[0], tip); tip' = nxt[1]; i' = i + 1;
     };
     p_fin = res_release(res_lp.p, res_lp.tip);
+    // 5. Port-policy O(1)-per-op ring buffer churn + rate limiter across `n` ops.
+    (_, q0) = pp_ring_new(16, pp_ovf_drop_oldest());
+    pp_lp = loop i {
+        initial .q = q0; initial .s = 0;
+        while i < fx.n;
+        p = pp_ring_push(q, i + 1);
+        q' = p.ring; s' = s + p.code;
+    };
     if diff.ok && mig.ok && rec.ok && comp.idempotent_write && ast_r.writes_external && rwd.tier == idemp_tier2_rewind() && r6e == r6g_ok() && r6t.ok && res_is_conserved(p_fin) && st2.live_rc_objects == 0 {
-        le_lp.acc + le_lp.t.slots.len + st1.recomputed_dirty + mig.fields.len + coal.kept_count + p_fin.tracker.physical_close_count
+        le_lp.acc + le_lp.t.slots.len + st1.recomputed_dirty + mig.fields.len + coal.kept_count + p_fin.tracker.physical_close_count + pp_lp.s
     } else { -1 }
 };
 "#;
@@ -169,6 +178,9 @@ struct BenchO1Fixture {
     res_nodes: [ResNode],
     res_pol: ResWritePolicy,
     idemp_sum: IdempSummary,
+    wx_page: LeWxPage,
+    breaker: PpBreaker,
+    deadline: PpDeadline,
     target_idx: int,
 }
 
@@ -197,6 +209,9 @@ bench_build_o1_fixture(n: int) -> BenchO1Fixture = {
         lp_slots: lp.lptbl.slots, res_nodes: lp.rpool.nodes,
         res_pol: res_policy_idempotent(),
         idemp_sum: IdempSummary(writes_external: true, idempotent_write: true, reason: 1),
+        wx_page: le_wx_seal_rx(le_wx_stage_writable(1, 0, 1, 777, 64))[1],
+        breaker: pp_breaker_new(3, 100)[1],
+        deadline: PpDeadline(deadline_ns: 999),
         target_idx: mid,
     )
 };
@@ -212,7 +227,10 @@ local bench_o1_step(fx: BenchO1Fixture, rem: int, acc: int) -> int =
         cl = if res_is_closed_o1(fx.res_nodes, idx) { 1 } else { 0 };
         pol = if res_policy_allows_retry_o1(fx.res_pol) { 1 } else { 0 };
         cls = idemp_classify_o1(fx.idemp_sum);
-        bench_o1_step(fx, rem - 1, acc + p + sl + cut + safe + cl + pol + cls)
+        wx = if le_wx_is_executable(fx.wx_page) { 1 } else { 0 };
+        eop = idemp_check_eop_combinator(idemp_eop_retry(), false, fx.idemp_sum, false);
+        pp = pp_allows_retry_o1(true, true, false) + pp_deadline_check(fx.deadline, 10) + fx.breaker.state;
+        bench_o1_step(fx, rem - 1, acc + p + sl + cut + safe + cl + pol + cls + wx + eop + pp)
     };
 
 bench_run_o1_queries(fx: BenchO1Fixture) -> int = bench_o1_step(fx, 128, 0);

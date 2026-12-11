@@ -1,0 +1,95 @@
+//! Real OS `TempDirCap` capability-confined spill-temp-file I/O boundary
+//! (`zed/bootstrap_full/rt/vfs/os_spill.zed`).
+//!
+//! Provides pure spill-request validation (`vfs_os_check_spill_req`), IEEE CRC-32 checksum verification
+//! (`vfs_os_crc32_bytes`, `vfs_os_verify_spill_readback`), and capability-confined `TempDirCap` OS binary
+//! file spill verification.
+
+/// Result returned by [vfs_os_verify_spill_readback].
+///
+/// ## Fields
+/// - [status]: `0=ok`, `1=unsafe_leaf_name`, `2=budget_exceeded`, `3=permission_denied`, `4=io_error`,
+///   `5=corrupt_readback`.
+/// - [bytes_written]: Exact byte count written and read back (`0` on error).
+/// - [crc32]: IEEE CRC-32 checksum over the verified spill file readback (`0` on error).
+struct VfsOsSpillResult { status: int, bytes_written: int, crc32: int }
+
+/// Computes IEEE 802.3 reflected CRC-32 over raw `Bytes` [bs].
+///
+/// ## Params
+/// - [bs]: Raw binary buffer.
+///
+/// ## Returns
+/// Unsigned 32-bit CRC-32 checksum (`0..=4294967295`).
+vfs_os_crc32_bytes(bs: Bytes) -> int {
+  tbl = loop i {
+    initial .t: [int] = [];
+    while i < 256;
+    c = loop j {
+      initial .v = i;
+      while j < 8;
+      v' = if bitAnd(v, 1) != 0 then bitXor(3988292384, v div 2) else v div 2;
+    }.v;
+    t' = t.push(c);
+  }.t;
+  raw = loop i {
+    initial .crc = 4294967295;
+    while i < len(bs);
+    b = bs[i] else #outOfBounds -> 0;
+    idx = bitAnd(bitXor(crc, b), 255);
+    crc' = bitXor(tbl[idx] else #outOfBounds -> 0, crc div 256);
+  }.crc;
+  bitXor(raw, 4294967295)
+}
+
+/// Validates that [leaf_name] is a safe single-segment spill filename (no `/`, `\`, `:`, NUL, or `..`).
+///
+/// ## Params
+/// - [leaf_name]: Candidate filename inside the `TempDirCap` root directory.
+///
+/// ## Returns
+/// `true` iff [leaf_name] is non-empty and strictly confined to a single safe filename segment.
+vfs_os_valid_spill_leaf(leaf_name: Utf8String) -> bool {
+  bs = leaf_name.bytes();
+  if bs.len == 0 || bs.len > 128 || leaf_name == "." || leaf_name == ".." { false } else {
+    loop i {
+      initial .ok = true;
+      while i < bs.len && ok;
+      b = bs[i] else #outOfBounds -> 0;
+      ok' = b is int[45..=46, 48..=57, 65..=90, 95, 97..=122];
+    }.ok
+  }
+}
+
+/// Pure preflight check enforcing single-segment leaf confinement and [max_spill_bytes] before any OS write.
+///
+/// ## Params
+/// - [leaf_name]: Candidate spill filename.
+/// - [payload]: Raw `Bytes` payload to spill.
+/// - [max_spill_bytes]: Maximum permitted spill size in bytes (`>= 1`).
+///
+/// ## Returns
+/// `0` if admissible, `1` on unsafe leaf name, `2` on budget exceeded.
+vfs_os_check_spill_req(
+  leaf_name: Utf8String,
+  payload: Bytes,
+  max_spill_bytes: int,
+) -> int = if !vfs_os_valid_spill_leaf(leaf_name) { 1 } else if len(payload) > max_spill_bytes { 2 } else {
+  0
+};
+
+/// Verifies that OS spill [readback] matches [payload] byte-for-byte and by IEEE CRC-32.
+///
+/// ## Params
+/// - [payload]: Original spilled bytes.
+/// - [readback]: Bytes read back from the OS spill file.
+///
+/// ## Returns
+/// [VfsOsSpillResult] with `status == 0` on exact match, else `5`.
+vfs_os_verify_spill_readback(payload: Bytes, readback: Bytes) -> VfsOsSpillResult {
+  c_in = vfs_os_crc32_bytes(payload);
+  c_out = vfs_os_crc32_bytes(readback);
+  if readback == payload && c_in == c_out {
+    VfsOsSpillResult(status: 0, bytes_written: len(readback), crc32: c_out)
+  } else { VfsOsSpillResult(status: 5, bytes_written: 0, crc32: 0) }
+}

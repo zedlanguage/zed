@@ -1,0 +1,274 @@
+//! Real self-hosted ChangeStratum reactive planner & RVSDG hoister wiring bridge
+//! (`zed/bootstrap_full/compiler/reactive/selfhost_wire.zed`, `PortCaps = []`).
+//!
+//! Wires `zed/bootstrap_full/compiler/{reactive,hoist}` directly onto the finalized
+//! `zed/selfhost/stage/reactive/` planner and `zed/selfhost/opt/hoist/` RVSDG pass.
+
+import hash.digest.{Digest};
+
+import intern.interner.{interner_new};
+
+import opt.hoist.{hoist_default_plan, hoist_reason_tag, hoist_run};
+
+import opt.hoist.model.{HoistDirective, HoistOutcome, HoistPlan};
+
+import stage.reactive.{
+  reactive_plan_module,
+  reactive_profile_balanced,
+  reactive_profile_playground,
+  reactive_profile_throughput,
+  reactive_profile_tiny,
+  reactive_wave_root_spec,
+};
+
+import stage.reactive.model.{
+  ReactivityPlan,
+  ReactivityProfile,
+  WaveRootSpec,
+  reactive_reason_tag,
+  stratum_order_key,
+};
+
+import zir.codec_bin.{decode_binary};
+
+import zir.ir.{ZirModule};
+
+/// Encoded summary of a `ReactivityPlan` computed directly by `zed/selfhost/stage/reactive`.
+///
+/// ## Fields
+/// - [ok]: `true` when planning succeeded without structural errors.
+/// - [node_count]: Number of ZIR nodes planned.
+/// - [compile_work_used]: Total compile-time evaluation work admitted.
+/// - [lut_bytes_used]: Total static LUT code bytes admitted.
+/// - [memo_bytes_used]: Total memoization budget bytes admitted.
+/// - [strata_tiers]: Per-node `ChangeStratum` tier discriminants (`0..=4`).
+/// - [reason_tags]: Per-node `ReactiveReason` discriminants (`0..=15`).
+/// - [digest_hex]: Lowercase 64-char hex BLAKE3 digest of the plan.
+struct BfReactivePlanSummary {
+  ok: bool,
+  node_count: int,
+  compile_work_used: int,
+  lut_bytes_used: int,
+  memo_bytes_used: int,
+  strata_tiers: [int],
+  reason_tags: [int],
+  digest_hex: Utf8String,
+}
+
+/// Encoded summary of an RVSDG hoisting pass run directly via `zed/selfhost/opt/hoist`.
+///
+/// ## Fields
+/// - [ok]: `true` when both pre- and post-hoist ZIR validation succeeded.
+/// - [hoisted_init_once]: Count of nodes hoisted to function init-once scope.
+/// - [hoisted_loop_invariant]: Count of nodes hoisted above inner loops.
+/// - [witness_count]: Total verified hoist witnesses emitted.
+/// - [refusal_tags]: Per-refusal `HoistRefusalReason` discriminant codes (`0..=9`).
+/// - [lazy_guarded_count]: Count of fallible nodes retained under lazy-init guard semantics.
+/// - [digest_hex]: Lowercase 64-char hex BLAKE3 digest of the hoisting report.
+struct BfHoistSummary {
+  ok: bool,
+  hoisted_init_once: int,
+  hoisted_loop_invariant: int,
+  witness_count: int,
+  refusal_tags: [int],
+  lazy_guarded_count: int,
+  digest_hex: Utf8String,
+}
+
+/// Maps preset identifier [profile_id] (`0`..`3`) to the corresponding `ReactivityProfile`.
+///
+/// ## Params
+/// - [profile_id]: `0=#tiny`, `1=#balanced`, `2=#throughput`, `3=#playground`.
+///
+/// ## Returns
+/// Selected `ReactivityProfile`.
+bf_reactive_profile_by_id(profile_id: int) -> ReactivityProfile = match profile_id {
+  0 -> reactive_profile_tiny(),
+  2 -> reactive_profile_throughput(),
+  3 -> reactive_profile_playground(),
+  _ -> reactive_profile_balanced(),
+};
+
+/// Returns an empty default `WaveRootSpec` from `zed/selfhost/stage/reactive`.
+///
+/// ## Returns
+/// Default `WaveRootSpec`.
+bf_reactive_default_spec() -> WaveRootSpec = reactive_wave_root_spec();
+
+/// Formats [d] as a lowercase 64-character hex string.
+///
+/// ## Params
+/// - [d]: 32-byte BLAKE3 `Digest`.
+///
+/// ## Returns
+/// Canonical 64-character lowercase hex digest.
+local bf_digest_hex(d: Digest) -> Utf8String = d.to_hex;
+
+/// Extracts a compact parity summary from a successful [plan].
+///
+/// ## Params
+/// - [plan]: Completed `ReactivityPlan`.
+///
+/// ## Returns
+/// Encoded [BfReactivePlanSummary].
+local summarize_plan(plan: ReactivityPlan) -> BfReactivePlanSummary {
+  tiers = loop i {
+    initial .out: [int] = [];
+    while i < plan.node_strata.len;
+    st = plan.node_strata[i] else #outOfBounds -> #hotTransient;
+    (tier, _) = stratum_order_key(st);
+    out' = out.push(tier);
+  }.out;
+  rtags = loop i {
+    initial .out: [int] = [];
+    while i < plan.remarks.len;
+    tag = match plan.remarks[i] { #outOfBounds -> -1, rk -> reactive_reason_tag(rk.reason) };
+    out' = out.push(tag);
+  }.out;
+  BfReactivePlanSummary(
+    ok: true,
+    node_count: plan.node_strata.len,
+    compile_work_used: plan.compile_work_used,
+    lut_bytes_used: plan.lut_bytes_used,
+    memo_bytes_used: plan.memo_bytes_used,
+    strata_tiers: tiers,
+    reason_tags: rtags,
+    digest_hex: bf_digest_hex(plan.plan_digest),
+  )
+}
+
+/// Runs `zed/selfhost/stage/reactive::reactive_plan_module` over real [module] with [spec] and [profile_id].
+///
+/// ## Params
+/// - [module]: Validated `ZirModule`.
+/// - [spec]: Explicit `WaveRootSpec`.
+/// - [profile_id]: Preset profile id (`0..=3`).
+///
+/// ## Returns
+/// Encoded [BfReactivePlanSummary] with exact BLAKE3 `plan_digest`.
+bf_reactive_plan_zir(
+  module: ZirModule,
+  spec: WaveRootSpec,
+  profile_id: int,
+) -> BfReactivePlanSummary = match reactive_plan_module(module, spec, bf_reactive_profile_by_id(profile_id)) {
+  #ok(plan) -> summarize_plan(plan),
+  #err(_) -> BfReactivePlanSummary(
+    ok: false,
+    node_count: 0,
+    compile_work_used: 0,
+    lut_bytes_used: 0,
+    memo_bytes_used: 0,
+    strata_tiers: [],
+    reason_tags: [],
+    digest_hex: "",
+  ),
+};
+
+/// Builds a `HoistPlan` with [directives] over `hoist_default_plan()`.
+///
+/// ## Params
+/// - [directives]: Ordered `HoistDirective` requests.
+///
+/// ## Returns
+/// Populated `HoistPlan`.
+bf_hoist_plan_with_directives(directives: [HoistDirective]) -> HoistPlan = hoist_default_plan() with {
+  directives = directives,
+};
+
+/// Decodes a binary ZIR module [bs] and runs `zed/selfhost/stage/reactive::reactive_plan_module` under preset
+/// [profile_id], returning [BfReactivePlanSummary] with exact BLAKE3 `plan_digest`.
+///
+/// ## Params
+/// - [bs]: Binary ZIR bytes from `zed_zir::encode_binary`.
+/// - [profile_id]: Preset profile id (`0..=3`).
+/// - [wave_val]: Optional wave-varying `ValueId` (`< 0` for none).
+/// - [secret_val]: Optional `#secret` `ValueId` (`< 0` for none).
+///
+/// ## Returns
+/// Encoded [BfReactivePlanSummary].
+bf_reactive_plan_zir_bin(
+  bs: [int],
+  profile_id: int,
+  wave_val: int,
+  secret_val: int,
+) -> BfReactivePlanSummary = match decode_binary(bs, interner_new()) {
+  #err(_) -> BfReactivePlanSummary(
+    ok: false,
+    node_count: 0,
+    compile_work_used: 0,
+    lut_bytes_used: 0,
+    memo_bytes_used: 0,
+    strata_tiers: [],
+    reason_tags: [],
+    digest_hex: "",
+  ),
+  (_, m) -> {
+    s0 = bf_reactive_default_spec();
+    s1 = if wave_val >= 0 { s0 with { wave_values = s0.wave_values.set(wave_val, true) } } else { s0 };
+    spec = if secret_val >= 0 { s1 with { secret_values = s1.secret_values.set(secret_val, true) } } else {
+      s1
+    };
+    bf_reactive_plan_zir(m, spec, profile_id)
+  },
+};
+
+/// Decodes a binary ZIR module [bs] and runs `zed/selfhost/opt/hoist::hoist_run` with [directives].
+///
+/// ## Params
+/// - [bs]: Binary ZIR bytes from `zed_zir::encode_binary`.
+/// - [directives]: Ordered `HoistDirective` requests.
+///
+/// ## Returns
+/// Encoded [BfHoistSummary] with exact BLAKE3 `hoist_digest`.
+bf_hoist_zir_bin(bs: [int], directives: [HoistDirective]) -> BfHoistSummary = match decode_binary(
+  bs,
+  interner_new(),
+) {
+  #err(_) -> BfHoistSummary(
+    ok: false,
+    hoisted_init_once: 0,
+    hoisted_loop_invariant: 0,
+    witness_count: 0,
+    refusal_tags: [],
+    lazy_guarded_count: 0,
+    digest_hex: "",
+  ),
+  (_, m) -> bf_hoist_zir(m, bf_hoist_plan_with_directives(directives)),
+};
+
+/// Runs `zed/selfhost/opt/hoist::hoist_run` over real [module] using [plan].
+///
+/// ## Params
+/// - [module]: Validated input `ZirModule`.
+/// - [plan]: Configured `HoistPlan`.
+///
+/// ## Returns
+/// Encoded [BfHoistSummary] with exact BLAKE3 `hoist_digest`.
+bf_hoist_zir(module: ZirModule, plan: HoistPlan) -> BfHoistSummary = match hoist_run(module, plan) {
+  HoistOutcome(module: _, report:) -> {
+    rtags = loop i {
+      initial .out: [int] = [];
+      while i < report.refusals.len;
+      tag = match report.refusals[i] { #outOfBounds -> -1, r -> hoist_reason_tag(r.reason) };
+      out' = out.push(tag);
+    }.out;
+    BfHoistSummary(
+      ok: true,
+      hoisted_init_once: report.hoisted_init_once,
+      hoisted_loop_invariant: report.hoisted_loop_invariant,
+      witness_count: report.witnesses.len,
+      refusal_tags: rtags,
+      lazy_guarded_count: report.lazy_guarded_nodes.len,
+      digest_hex: bf_digest_hex(report.hoist_digest),
+    )
+  },
+  _ -> BfHoistSummary(
+    ok: false,
+    hoisted_init_once: 0,
+    hoisted_loop_invariant: 0,
+    witness_count: 0,
+    refusal_tags: [],
+    lazy_guarded_count: 0,
+    digest_hex: "",
+  ),
+};

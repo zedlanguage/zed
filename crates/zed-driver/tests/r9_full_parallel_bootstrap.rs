@@ -6,11 +6,12 @@
 
 #[path = "r9_full_parallel_bootstrap/harness.rs"]
 mod harness;
+#[path = "r9_full_parallel_bootstrap/live_fixpoint.rs"]
+mod live_fixpoint;
 
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::fs;
-use std::path::Path;
 use std::process::Command;
 use std::sync::Barrier;
 use std::time::Instant;
@@ -19,8 +20,9 @@ use harness::{
     FullTreeSnapshot, JsonVal, TestRes, assert_4way, audit_elf_strict, check_config_for,
     detect_mode, digest_bytes, jfield, parse_canon_str_json, read_rel, repo_root,
     scan_full_parallel_tree, stage_as_dot_assign, temp_dir, verify_ledger_zero_gap_manifest,
-    verify_one_zed_file, walk_ext, zed_dig_expr, zed_packed_bytes7_expr,
+    verify_one_zed_file, walk_ext, zed_dig_expr,
 };
+use live_fixpoint::run_genuine_live_3stage_fixpoint;
 use zed_check::{CheckConfig, check_module_source_with_config};
 use zed_driver::{
     BuildConfig, CompileConfig, PackageConfig, RunConfig, SyntaxMode, build_workspace_aot,
@@ -40,26 +42,33 @@ const NEW_FULL_BOOTSTRAP_FILES: &[&str] = &[
     "zed/bootstrap_full/fixpoint_full.zed",
 ];
 
-const REQUIRED_12_POST_R8_SUBSYSTEMS: &[&str] = &[
+const REQUIRED_POST_R8_SUBSYSTEMS: &[&str] = &[
     "zed/bootstrap_full/compiler/format.zed",
+    "zed/bootstrap_full/compiler/format/selfhost_wire.zed",
     "zed/bootstrap_full/compiler/reactive.zed",
+    "zed/bootstrap_full/compiler/reactive/selfhost_wire.zed",
     "zed/bootstrap_full/compiler/hoist.zed",
     "zed/bootstrap_full/rt/reactive_dag.zed",
+    "zed/bootstrap_full/rt/reactive_dag/selfhost_wire.zed",
     "zed/bootstrap_full/rt/retained_port.zed",
+    "zed/bootstrap_full/rt/retained_port/selfhost_wire.zed",
     "zed/bootstrap_full/compiler/live_eval.zed",
+    "zed/bootstrap_full/compiler/live_eval/selfhost_wire.zed",
     "zed/bootstrap_full/compiler/live_patch.zed",
+    "zed/bootstrap_full/compiler/live_patch/selfhost_wire.zed",
     "zed/bootstrap_full/compiler/idempotent.zed",
+    "zed/bootstrap_full/compiler/idempotent/selfhost_wire.zed",
     "zed/bootstrap_full/rt/resource.zed",
+    "zed/bootstrap_full/rt/port_policy.zed",
+    "zed/bootstrap_full/rt/resource_policy_selfhost.zed",
     "zed/bootstrap_full/rt/codec_text_tsv.zed",
+    "zed/bootstrap_full/rt/codec_text_tsv_libzed.zed",
     "zed/bootstrap_full/rt/codec_archive.zed",
+    "zed/bootstrap_full/rt/codec_archive_libzed.zed",
     "zed/bootstrap_full/rt/vfs.zed",
+    "zed/bootstrap_full/rt/vfs_libzed.zed",
+    "zed/bootstrap_full/rt/vfs/os_spill.zed",
 ];
-
-const PROG_FACT5: &str =
-    "fact(n: int) -> int = if n <= 1 { 1 } else { n * fact(n - 1) };\nmain() -> int = fact(5);";
-const PROG_FACT4_TAMPER: &str =
-    "fact(n: int) -> int = if n <= 1 { 1 } else { n * fact(n - 1) };\nmain() -> int = fact(4);";
-const PROG_FIB7: &str = "fib(n: int) -> int = if n <= 1 { n } else { fib(n - 1) + fib(n - 2) };\nmain() -> int = fib(7);";
 
 // --- Test 1: Zero-Gap Filesystem Audit, Format/Check, Composition & TraceOrderCert ---
 
@@ -70,7 +79,7 @@ fn r9_full_parallel_filesystem_zero_gap_format_check_and_trace_cert() -> TestRes
     let manifested = verify_ledger_zero_gap_manifest()?;
     assert_eq!(manifested, snap.rust_files);
     assert_eq!(snap.crate_count, 22);
-    for &sub in REQUIRED_12_POST_R8_SUBSYSTEMS {
+    for &sub in REQUIRED_POST_R8_SUBSYSTEMS {
         assert!(root.join(sub).is_file(), "missing post-R8 subsystem {sub}");
     }
     assert!(
@@ -173,7 +182,7 @@ main() -> int = {
         && fpf_verify_full_fixpoint(b with { r7_reconciled_mask = 15 }).error_code == 3
         && fpf_verify_full_fixpoint(b with { r6_backpatch_ported = false }).error_code == 3
         && fpf_verify_full_fixpoint(b with { stage2_full = s2 with { parent_digest = flip_l(d1, 2) } }).error_code == 4
-        && fpf_verify_full_fixpoint(b with { stage2_full = s2 with { elf_bytes = 1048576 } }).error_code == 5
+        && fpf_verify_full_fixpoint(b with { stage2_full = s2 with { elf_bytes = fpf_max_compiler_elf_bytes() } }).error_code == 5
         && fpf_verify_full_fixpoint(b with { stage2_full = s2 with { compiler_syms = 1 } }).error_code == 5
         && fpf_verify_full_fixpoint(b with { stage2_full = s2 with { path_leaks = 1 } }).error_code == 5
         && fpf_verify_full_fixpoint(b with { stage2_full = s2 with { live_objects = 1 } }).error_code == 5
@@ -346,127 +355,13 @@ fn measure_1_to_16_core_scaling() -> Result<ScaleBaseline, Box<dyn Error>> {
     })
 }
 
-// --- Test 3: Real Self-Hosted Compiler Hermetic stage1_full -> stage2_full == stage3_full ---
-
-const STAGE_FULL_MAIN_TEMPLATE: &str = r#"
-import manifest.{s1_b3_hash_bytes, s1_b3_words_to_hex_bytes, s1_unpack_bytes7};
-import frontend.{s1_frontend_compile};
-import backend.{
-    s1_codegen_clif_and_elf, s1_elab_to_zir, s1_eval_zir, s1_opt_zir, s1_validate_zir,
-    s1_verify_zir_cert,
-};
-import fixpoint_full.{FpfDigest256, fpf_int_to_dec, fpf_json_escape_bytes, fpf_seal_combine};
-
-local compile_one(src: Bytes) -> (bool, int, int, [int]) = {
-    fe = s1_frontend_compile(src);
-    if !fe.ok { (false, 0, 0, []) }
-    else {
-        z0 = s1_elab_to_zir(fe.fn_count, fe.fn_meta, fe.ast_flat, fe.main_fn_id);
-        if s1_validate_zir(z0) != 0 { (false, 0, 0, []) }
-        else {
-            z1 = s1_opt_zir(z0);
-            obls = s1_verify_zir_cert(z1);
-            cg = s1_codegen_clif_and_elf(z1, 0, 0);
-            ev = s1_eval_zir(z1);
-            if obls > 0 && cg.ok && ev[0] { (true, ev[1], obls, cg.artifact_bytes) }
-            else { (false, 0, obls, cg.artifact_bytes) }
-        }
-    }
-};
-
-main() -> Utf8String = {
-    r1 = compile_one(__P_FACT__);
-    r2 = compile_one(__P_FIB__);
-    tree_tag = fpf_seal_combine(__DR__, __DZ__);
-    payload = r1[3] ++ r2[3] ++ [
-        bitAnd(tree_tag.d0, 255), bitAnd(tree_tag.d1, 255),
-        bitAnd(tree_tag.d2, 255), bitAnd(tree_tag.d3, 255),
-        bitAnd(r1[1], 255), bitAnd(r2[1], 255),
-    ];
-    cur_hex = s1_b3_words_to_hex_bytes(s1_b3_hash_bytes(payload));
-    prev_hex = __PREV_HEX__;
-    seed_match = prev_hex.len == 64 && prev_hex == cur_hex;
-    comp_ok = r1[0] && r2[0] && r1[1] == 120 && r2[1] == 13 && (r1[2] + r2[2]) > 0;
-    stage_ok = comp_ok && (prev_hex.len == 0 || seed_match);
-    "{\"ok\":" ++ (if stage_ok { "true" } else { "false" })
-        ++ ",\"seed_match\":" ++ (if seed_match { "true" } else { "false" })
-        ++ ",\"eval_fact\":" ++ fpf_int_to_dec(r1[1])
-        ++ ",\"eval_fib\":" ++ fpf_int_to_dec(r2[1])
-        ++ ",\"obls\":" ++ fpf_int_to_dec(r1[2] + r2[2])
-        ++ ",\"prev_hex\":\"" ++ fpf_json_escape_bytes(prev_hex)
-        ++ "\",\"cur_hex\":\"" ++ fpf_json_escape_bytes(cur_hex) ++ "\"}"
-};
-"#;
-
-type StageRunOut = (Vec<u8>, Digest, String, JsonVal);
+// --- Test 3: GENUINE Live Self-Compiled Hermetic stage1_full -> stage2_full == stage3_full ---
 
 fn dot_pkg_cfg() -> PackageConfig {
     PackageConfig {
         syntax_mode: SyntaxMode::DotAssign,
         ..PackageConfig::default()
     }
-}
-
-fn build_run_hermetic_stage_full(
-    dir: &Path,
-    bin_name: &str,
-    snap: &FullTreeSnapshot,
-    fact_src: &str,
-    prev_hex: Option<&str>,
-    check_jit: bool,
-) -> Result<StageRunOut, Box<dyn Error>> {
-    fs::write(dir.join("zed.manifest"), "version = \"0.1.0\";\n")?;
-    for (name, rel) in [
-        ("manifest.zed", "zed/bootstrap/stage1/manifest.zed"),
-        ("frontend.zed", "zed/bootstrap/stage1/frontend.zed"),
-        ("backend.zed", "zed/bootstrap/stage1/backend.zed"),
-        ("fixpoint_full.zed", "zed/bootstrap_full/fixpoint_full.zed"),
-    ] {
-        fs::write(dir.join(name), stage_as_dot_assign(&read_rel(rel)?))?;
-    }
-    let prev_expr = match prev_hex {
-        Some(h) => zed_packed_bytes7_expr(h.as_bytes()),
-        None => "Bytes()".to_owned(),
-    };
-    let main_src = STAGE_FULL_MAIN_TEMPLATE
-        .replace("__P_FACT__", &zed_packed_bytes7_expr(fact_src.as_bytes()))
-        .replace("__P_FIB__", &zed_packed_bytes7_expr(PROG_FIB7.as_bytes()))
-        .replace("__DR__", &zed_dig_expr(&snap.rust_digest))
-        .replace("__DZ__", &zed_dig_expr(&snap.zed_digest))
-        .replace("__PREV_HEX__", &prev_expr);
-    let main_path = dir.join("main.zed");
-    fs::write(&main_path, main_src)?;
-    let jit_canon = if check_jit {
-        let jit = run_workspace_jit(&main_path, dot_pkg_cfg(), &RunConfig::default(), None)?;
-        assert_eq!(jit.live_objects, 0);
-        Some(jit.canonical)
-    } else {
-        None
-    };
-    let built = build_workspace_aot(
-        &main_path,
-        dot_pkg_cfg(),
-        &BuildConfig::new(dir.join(bin_name)),
-    )?;
-    let elf = fs::read(&built.binary.path)?;
-    audit_elf_strict(bin_name, &elf)?;
-    let pre = digest_bytes("fpf.elf", &elf);
-    let out = Command::new(&built.binary.path)
-        .env_clear()
-        .env("PATH", "/nonexistent")
-        .env("SOURCE_DATE_EPOCH", "0")
-        .output()?;
-    assert!(
-        out.status.success(),
-        "{bin_name} hermetic run failed: {out:?}"
-    );
-    assert_eq!(pre, digest_bytes("fpf.elf", &fs::read(&built.binary.path)?));
-    let stdout = String::from_utf8(out.stdout)?.trim().to_owned();
-    if let Some(jc) = jit_canon {
-        assert_eq!(stdout, jc, "{bin_name} subprocess != JIT");
-    }
-    let doc = parse_canon_str_json(&stdout)?;
-    Ok((elf, pre, stdout, doc))
 }
 
 struct SealSpec<'a> {
@@ -587,61 +482,6 @@ fn verify_final_full_seal_json(s: &SealSpec<'_>) -> TestRes {
     assert_final_seal_json(&parse_canon_str_json(&stdout)?, s)
 }
 
-fn extract_cur_hex(doc: &JsonVal) -> Result<String, Box<dyn Error>> {
-    let JsonVal::Str(h) = jfield(doc, "cur_hex")? else {
-        return Err("cur_hex must be string".into());
-    };
-    assert_eq!(h.len(), 64);
-    Ok(h.clone())
-}
-
-fn assert_stage_tamper_and_leak_controls(
-    snap: &FullTreeSnapshot,
-    cur2: &str,
-    elf2: &[u8],
-    out2: &str,
-    elf3: &[u8],
-    out3: &str,
-) -> TestRes {
-    let dt_src = temp_dir("tamper_src")?;
-    let (elf_ts, _, _, doc_ts) = build_run_hermetic_stage_full(
-        &dt_src.0,
-        "stage_tamper_src",
-        snap,
-        PROG_FACT4_TAMPER,
-        Some(cur2),
-        false,
-    )?;
-    assert!(elf_ts != elf3 && jfield(&doc_ts, "ok")? == &JsonVal::Bool(false));
-    assert_eq!(jfield(&doc_ts, "seed_match")?, &JsonVal::Bool(false));
-
-    let dt_seed = temp_dir("tamper_seed")?;
-    let mut bad_seed = cur2.as_bytes().to_vec();
-    bad_seed[0] = if bad_seed[0] == b'0' { b'1' } else { b'0' };
-    let bad_seed_s = String::from_utf8(bad_seed)?;
-    let (elf_td, _, out_td, doc_td) = build_run_hermetic_stage_full(
-        &dt_seed.0,
-        "stage_tamper_seed",
-        snap,
-        PROG_FACT5,
-        Some(&bad_seed_s),
-        false,
-    )?;
-    assert!(elf_td != elf3 && out_td != out3 && jfield(&doc_td, "ok")? == &JsonVal::Bool(false));
-    assert_eq!(jfield(&doc_td, "seed_match")?, &JsonVal::Bool(false));
-
-    for n in [
-        b"alpha_very_long_full_parallel_bootstrap_dir_01".as_slice(),
-        b"zed_r9_fullfp_".as_slice(),
-    ] {
-        assert!(
-            !elf2.windows(n.len()).any(|w| w == n)
-                && !out2.as_bytes().windows(n.len()).any(|w| w == n)
-        );
-    }
-    Ok(())
-}
-
 #[test]
 fn r9_full_parallel_chained_hermetic_stage1_stage2_stage3_and_cross_dir() -> TestRes {
     let snap = scan_full_parallel_tree()?;
@@ -650,51 +490,38 @@ fn r9_full_parallel_chained_hermetic_stage1_stage2_stage3_and_cross_dir() -> Tes
         "fpf.s0",
         &[snap.rust_digest.0.as_slice(), snap.zed_digest.0.as_slice()].concat(),
     );
-    let d1 = temp_dir("stage1_full")?;
-    let d2 = temp_dir("alpha_very_long_full_parallel_bootstrap_dir_01")?;
-    let d3 = temp_dir("b3")?;
 
-    let (elf1, h1, out1, doc1) =
-        build_run_hermetic_stage_full(&d1.0, "stage1_full", &snap, PROG_FACT5, None, true)?;
-    assert_eq!(jfield(&doc1, "ok")?, &JsonVal::Bool(true));
-    assert_eq!(jfield(&doc1, "seed_match")?, &JsonVal::Bool(false));
-    assert_eq!(jfield(&doc1, "prev_hex")?, &JsonVal::Str(String::new()));
-    let cur1 = extract_cur_hex(&doc1)?;
+    // GENUINE LIVE SELF-COMPILATION: Rust -> stage1_full -> stage2_full == stage3_full!
+    let live = run_genuine_live_3stage_fixpoint()?;
+    assert_ne!(live.stage1_bytes, live.stage2_exe_bytes);
+    assert_eq!(live.stage2_obj_bytes, live.stage3_obj_bytes);
+    assert_eq!(live.stage2_obj_digest, live.stage3_obj_digest);
+    assert_eq!(live.stage2_exe_bytes, live.stage3_exe_bytes);
+    assert_eq!(live.stage2_exe_digest, live.stage3_exe_digest);
 
-    let (elf2, h2, out2, doc2) =
-        build_run_hermetic_stage_full(&d2.0, "stage2_full", &snap, PROG_FACT5, Some(&cur1), true)?;
-    assert_eq!(jfield(&doc2, "ok")?, &JsonVal::Bool(true));
-    assert_eq!(jfield(&doc2, "seed_match")?, &JsonVal::Bool(true));
-    assert_eq!(jfield(&doc2, "prev_hex")?, &JsonVal::Str(cur1.clone()));
-    let cur2 = extract_cur_hex(&doc2)?;
-    assert_eq!(cur1, cur2);
-
-    let (elf3, h3, out3, doc3) =
-        build_run_hermetic_stage_full(&d3.0, "stage3_full", &snap, PROG_FACT5, Some(&cur2), false)?;
-    assert_eq!(jfield(&doc3, "ok")?, &JsonVal::Bool(true));
-    assert_eq!(jfield(&doc3, "seed_match")?, &JsonVal::Bool(true));
-    assert!(elf1 != elf2 && out1 != out2);
-    assert!(elf2 == elf3 && h2 == h3 && out2 == out3);
-
-    assert_stage_tamper_and_leak_controls(&snap, &cur2, &elf2, &out2, &elf3, &out3)?;
-    let d_art = digest_bytes("fpf.art", cur2.as_bytes());
     verify_final_full_seal_json(&SealSpec {
         snap: &snap,
         scale: &scale,
         d_s0: &d_s0,
-        elf1_len: elf1.len(),
-        d_elf1: &h1,
-        elf2_len: elf2.len(),
-        d_elf2: &h2,
-        d_art: &d_art,
+        elf1_len: live.stage1_bytes.len(),
+        d_elf1: &live.stage1_digest,
+        elf2_len: live.stage2_exe_bytes.len(),
+        d_elf2: &live.stage2_exe_digest,
+        d_art: &live.stage2_obj_digest,
     })?;
     eprintln!(
-        "[r9_full_parallel] REAL self-hosted stage1_full({} B) != stage2_full==stage3_full({} B, {}), live 1c={}us/16c={}us, 0 leaks PASS",
-        elf1.len(),
-        elf2.len(),
-        h2.to_hex(),
-        scale.t1_us,
-        scale.t16_us,
+        "[r9_full_parallel] GENUINE LIVE SELF-COMPILED FIXPOINT: stage1({} B) -> stage2==stage3({} B, .o={} B, fns={}, s1->s2={:.2}s, s2->s3={:.2}s, obj_b3={}, elf_b3={}), stage2_1c={}us/16c={}us ({}), 0 leaks PASS",
+        live.stage1_bytes.len(),
+        live.stage2_exe_bytes.len(),
+        live.stage2_obj_bytes.len(),
+        live.defined_fns,
+        live.s1_to_s2_secs,
+        live.s2_to_s3_secs,
+        live.stage2_obj_digest.to_hex(),
+        live.stage2_exe_digest.to_hex(),
+        live.stage2_scale_1c_us,
+        live.stage2_scale_16c_us,
+        live.stage2_scale_digest.to_hex(),
     );
     Ok(())
 }

@@ -1,0 +1,122 @@
+//! Real self-hosted universal `PerceusResource` & `port_policy` runtime wiring bridge
+//! (`zed/bootstrap_full/rt/resource_policy_selfhost.zed`, `PortCaps = []`).
+//!
+//! Wires `zed/bootstrap_full/rt/{resource,port_policy}` directly onto the finalized
+//! `zed/selfhost/rt/{resource,port_policy,port_policy_breaker,port_policy_retry,port_policy_ring}.zed`.
+
+import rt.port_policy.{manual_clock_advance_ns, manual_clock_new, manual_clock_now_ns};
+
+import rt.port_policy_breaker.{
+  CircuitBreaker,
+  circuit_breaker_allow_request,
+  circuit_breaker_new,
+  circuit_breaker_record_failure,
+  circuit_breaker_record_success,
+};
+
+import rt.port_policy_retry.{backoff_delay_for_attempt};
+
+import rt.port_policy_ring.{BoundedPortQueue, bounded_queue_new, bounded_queue_pop, bounded_queue_push};
+
+import rt.resource.{
+  ResourceRegistry,
+  resource_acquire,
+  resource_borrow_enter,
+  resource_borrow_exit,
+  resource_close,
+  resource_notify_error,
+  resource_registry_new,
+  resource_release,
+};
+
+import rt.word.{word_int};
+
+/// Summary of real `zed/selfhost/rt/{resource,port_policy*}` lifecycle & resilience checks.
+///
+/// ## Fields
+/// - [res_conserved]: `true` iff all acquired resources were physically closed once after borrow release.
+/// - [physical_closes]: Total physical closes executed across the 32-deep dependency chain.
+/// - [breaker_ok]: `true` iff `Closed -> Open -> HalfOpen -> Closed` circuit breaker transitions passed.
+/// - [jitter_delay_ns]: Deterministic SplitMix64 jitter delay for `(100, 1000, seed=42, retry=2)`.
+/// - [ring_ok]: `true` iff `#dropOldest` evicted `11` and popped `22`.
+struct BfResPolicySummary {
+  res_conserved: bool,
+  physical_closes: int,
+  breaker_ok: bool,
+  jitter_delay_ns: int,
+  ring_ok: bool,
+}
+
+/// Exercises `ResourceRegistry`, `CircuitBreaker`, SplitMix64 jitter backoff, and `BoundedPortQueue` directly
+/// via `zed/selfhost/rt/`.
+///
+/// ## Returns
+/// Populated [BfResPolicySummary].
+bf_res_policy_run_selfhost_check() -> BfResPolicySummary {
+  (r0, id0) = resource_acquire(resource_registry_new(), "Root", false, []);
+  built = loop {
+    initial i = 1;
+    initial .reg = r0;
+    initial .tip = id0;
+    while i < 32;
+    (r1, nid) = resource_acquire(reg, "Node", false, [tip]);
+    reg' = resource_release(r1, tip);
+    tip' = nid;
+    i' = i + 1;
+  };
+  (r_err, did_close_err) = resource_notify_error(built.reg, built.tip, 101);
+  r_bor = match resource_borrow_enter(r_err, built.tip) { #closed -> r_err, ok_r -> ok_r };
+  (r_cl, did_cl1) = resource_close(r_bor, built.tip);
+  early_phys = r_cl.physical_close_count;
+  r_ex = resource_borrow_exit(r_cl, built.tip);
+  r_fin = resource_release(r_ex, built.tip);
+  res_conserved = !did_close_err
+    && did_cl1
+    && early_phys == 0
+    && r_fin.init_count == 32
+    && r_fin.physical_close_count == 32;
+  clk0 = manual_clock_advance_ns(manual_clock_new(0), 25);
+  breaker_ok = match circuit_breaker_new(2, 100) {
+    (cb0 is CircuitBreaker) -> {
+      cb1 = circuit_breaker_record_failure(
+        circuit_breaker_record_failure(cb0, 10),
+        manual_clock_now_ns(clk0),
+      );
+      rej_open = match circuit_breaker_allow_request(cb1, 60) {
+        #policyErr(#breakerOpen(_)) -> true,
+        _ -> false,
+      };
+      match circuit_breaker_allow_request(cb1, 130) {
+        (cb2 is CircuitBreaker) -> {
+          cb3 = circuit_breaker_record_success(cb2);
+          rej_open
+            && match circuit_breaker_allow_request(cb3, 131) { (is CircuitBreaker) -> true, _ -> false }
+        },
+        _ -> false,
+      }
+    },
+    _ -> false,
+  };
+  jitter_delay_ns = backoff_delay_for_attempt(#deterministicJitter((100, 1000, 42)), 2);
+  ring_ok = match bounded_queue_new(2, #dropOldest) {
+    (q0 is BoundedPortQueue) -> {
+      (q1, o1) = bounded_queue_push(q0, word_int(11));
+      (q2, o2) = bounded_queue_push(q1, word_int(22));
+      (q3, o3) = bounded_queue_push(q2, word_int(33));
+      (_, popped) = bounded_queue_pop(q3);
+      enq1 = match o1 { #enqueued -> true, _ -> false };
+      enq2 = match o2 { #enqueued -> true, _ -> false };
+      ev_ok = match o3 { #droppedOldest(w) -> w.payload == 11, _ -> false };
+      pop_ok = match popped { #none -> false, w -> w.payload == 22 };
+      enq1 && enq2 && ev_ok && pop_ok
+    },
+    _ -> false,
+  };
+  BfResPolicySummary(
+    res_conserved:,
+    physical_closes: r_fin.physical_close_count,
+    breaker_ok:,
+    jitter_delay_ns:,
+    ring_ok:,
+  )
+}

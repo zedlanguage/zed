@@ -74,6 +74,9 @@ fpf_all_12_subsystems_mask() -> int = 4095;
 /// Returns constant `all 5 r7 mask` (`31`) for the full-parallel fixpoint digest and bundle verifier.
 fpf_all_5_r7_mask() -> int = 31;
 
+/// Maximum permitted stripped ELF byte size for a full native self-hosting compiler binary (`16 MiB`).
+fpf_max_compiler_elf_bytes() -> int = 16777216;
+
 /// Data record for the full-parallel fixpoint (`FpfStageLink`).
 struct FpfStageLink {
   stage_id: int,
@@ -142,7 +145,7 @@ struct FpfFullVerdict {
 }
 
 local fpf_stage_hygiene_ok(s: FpfStageLink) -> bool = s.elf_bytes > 0
-  && s.elf_bytes < 1048576
+  && s.elf_bytes < fpf_max_compiler_elf_bytes()
   && s.compiler_syms == 0
   && s.host_rpaths == 0
   && s.debug_bytes == 0

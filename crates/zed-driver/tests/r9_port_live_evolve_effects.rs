@@ -9,6 +9,9 @@
 
 #![forbid(unsafe_code)]
 
+#[path = "r9_port_live_evolve_effects/wire_tests.rs"]
+mod wire_tests;
+
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::fs;
@@ -73,6 +76,7 @@ const PORTED_ZED_FILES: &[&str] = &[
     "zed/bootstrap_full/compiler/idempotent/plan.zed",
     "zed/bootstrap_full/compiler/check_r6_backpatch.zed",
     "zed/bootstrap_full/rt/resource.zed",
+    "zed/bootstrap_full/rt/port_policy.zed",
 ];
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -262,8 +266,9 @@ fn r9_port_format_check_merge_and_4way_elf_audit() -> TestRes {
         assert_eq!(fmt1.formatted, fmt2.formatted, "not idempotent: `{rel}`");
     }
     let mut merged = read_zed_group(PORTED_ZED_FILES)?;
-    merged
-        .push_str("\nmain() -> int = le_ok() + lp_ok() + idemp_ok() + r6g_ok() + res_ok() + 42;\n");
+    merged.push_str(
+        "\nmain() -> int = le_ok() + lp_ok() + idemp_ok() + r6g_ok() + res_ok() + pp_ok() + 42;\n",
+    );
     assert_eq!(run_jit_surface("r9_port_merged_all", &merged)?, "42");
 
     let mut le_src = read_zed_group(&PORTED_ZED_FILES[0..3])?;
@@ -297,6 +302,10 @@ main() -> int = {{
     let mut res_src = read_zed_group(&PORTED_ZED_FILES[8..9])?;
     res_src.push_str(RES_4WAY_MAIN);
     assert_4way_and_elf_audit("port_resource", &res_src, "int:404")?;
+
+    let mut pp_src = read_zed_group(&PORTED_ZED_FILES[9..10])?;
+    pp_src.push_str("\nmain() -> int = pp_self_check();\n");
+    assert_4way_and_elf_audit("port_policy", &pp_src, "int:42")?;
     Ok(())
 }
 
