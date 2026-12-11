@@ -12,7 +12,7 @@ import check.block_check.prepass_unclassified.{loop_has_exposed_outputs};
 import check.block_check.sinks.{
   is_builtin_or_unresolved_callee,
   is_builtin_void_sink_method,
-  is_builtin_write_sink_name,
+  is_builtin_void_sink_name,
 };
 
 import check.block_check.types.{BlockTable};
@@ -167,7 +167,7 @@ local check_call_stmt_dep(
   is_sink = match arena_expr(ast, callee) {
     #name(s) -> match interner_resolve(interner, s) {
       #none -> false,
-      n -> is_builtin_write_sink_name(n) || n == "emit",
+      n -> is_builtin_void_sink_name(n) || n == "emit",
     },
     _ -> false,
   };

@@ -1,0 +1,134 @@
+//! `zed-kernel` lowering helpers for corpus-driven surface constructs (`is #_`, named-field atom
+//! constructors, `char32` Unicode scalar validation, first-class prelude function eta-wrapping).
+//!
+//! Mirrors: crates/zed-check/src/elab/corpus_khelpers.rs
+
+import intern.interner.{SymId, interner_get, interner_resolve};
+
+import kernel.term.{MatchArm, pat_alloc, term_alloc_spanned};
+
+import kernel.term_prim.{Prim};
+
+import kernel.value_types.{TermId, val_bool, val_int};
+
+import num.int.{int_from_zed};
+
+import span.types.{Span};
+
+import check.elab.kernel_bridge_step.{KernelLowerer, kfresh_sym};
+
+/// Emits kernel `Match` testing `#anyAtom(#none)` (optionally inverted) for `x is #_`.
+///
+/// Mirrors `crates/zed-check/src/elab/corpus_khelpers.rs::emit_kernel_is_any_atom`.
+emit_kernel_is_any_atom(ctx: KernelLowerer, target: TermId, invert: bool, span: Span) -> (
+  KernelLowerer,
+  TermId,
+) {
+  (va1, b_atom) = val_bool(ctx.va, !invert);
+  (va2, b_other) = val_bool(va1, invert);
+  (ar1, on_atom) = term_alloc_spanned(ctx.arena, #lit(b_atom), span);
+  (ar2, on_other) = term_alloc_spanned(ar1, #lit(b_other), span);
+  (ar3, pa) = pat_alloc(ar2, #anyAtom(#none));
+  (ar4, pw) = pat_alloc(ar3, #wildcard);
+  (ar5, mt) = term_alloc_spanned(
+    ar4,
+    #matchExpr(target, [MatchArm(pattern: pa, body: on_atom), MatchArm(pattern: pw, body: on_other)]),
+    span,
+  );
+  (ctx with { va = va2, arena = ar5 }, mt)
+}
+
+/// Emits kernel `Term::Atom` with optional canonical slot permutation [perm].
+///
+/// Mirrors `crates/zed-check/src/elab/corpus_khelpers.rs::emit_kernel_atom_wrap`.
+emit_kernel_atom_wrap(ctx: KernelLowerer, tag: SymId, args: [TermId], perm: [int] | #none, span: Span) -> (
+  KernelLowerer,
+  TermId,
+) {
+  ordered = match perm {
+    #none -> args,
+    p -> if p.len == args.len {
+      loop i {
+        initial .out: [TermId] = [];
+        while i < p.len;
+        src_i = p[i] else #outOfBounds -> 0;
+        out' = out.push(args[src_i] else #outOfBounds -> TermId(raw: 0));
+      }.out
+    } else { args },
+  };
+  (ar1, at) = term_alloc_spanned(ctx.arena, #atom(tag, ordered), span);
+  (ctx with { arena = ar1 }, at)
+}
+
+/// Emits kernel `char32(x)` validation over `Utf8String` or `int`, returning `#invalid` out of range.
+///
+/// Mirrors `crates/zed-check/src/elab/corpus_khelpers.rs::emit_kernel_char32`.
+emit_kernel_char32(ctx: KernelLowerer, x: TermId, arg_is_str: bool, span: Span) -> (KernelLowerer, TermId) {
+  inv_sym = match interner_get(ctx.interner, "invalid") { #none -> SymId(raw: 0), s -> s };
+  (ar0, inv_t) = term_alloc_spanned(ctx.arena, #atom(inv_sym, []), span);
+  if arg_is_str {
+    (va1, v0) = val_int(ctx.va, int_from_zed(0));
+    (va2, v1) = val_int(va1, int_from_zed(1));
+    (ar1, t0) = term_alloc_spanned(ar0, #lit(v0), span);
+    (ar2, t1) = term_alloc_spanned(ar1, #lit(v1), span);
+    (ar3, cps) = term_alloc_spanned(ar2, #prim(#strCodepoints, [x]), span);
+    (ar4, ln) = term_alloc_spanned(ar3, #prim(#arrayLen, [cps]), span);
+    (ar5, ok) = term_alloc_spanned(ar4, #prim(#eq, [ln, t1]), span);
+    (ar6, ch) = term_alloc_spanned(ar5, #prim(#tupleGet, [cps, t0]), span);
+    (ar7, ift) = term_alloc_spanned(ar6, #ifExpr(ok, ch, inv_t), span);
+    (ctx with { va = va2, arena = ar7 }, ift)
+  } else {
+    (va1, v0) = val_int(ctx.va, int_from_zed(0));
+    (va2, v_d7ff) = val_int(va1, int_from_zed(55295));
+    (va3, v_e000) = val_int(va2, int_from_zed(57344));
+    (va4, v_max) = val_int(va3, int_from_zed(1114111));
+    (ar1, c0) = term_alloc_spanned(ar0, #lit(v0), span);
+    (ar2, c_lo) = term_alloc_spanned(ar1, #lit(v_d7ff), span);
+    (ar3, c_hi) = term_alloc_spanned(ar2, #lit(v_e000), span);
+    (ar4, c_mx) = term_alloc_spanned(ar3, #lit(v_max), span);
+    (ar5, ge0) = term_alloc_spanned(ar4, #prim(#ge, [x, c0]), span);
+    (ar6, le_lo) = term_alloc_spanned(ar5, #prim(#le, [x, c_lo]), span);
+    (ar7, lo_ok) = term_alloc_spanned(ar6, #prim(#and, [ge0, le_lo]), span);
+    (ar8, ge_hi) = term_alloc_spanned(ar7, #prim(#ge, [x, c_hi]), span);
+    (ar9, le_hi) = term_alloc_spanned(ar8, #prim(#le, [x, c_mx]), span);
+    (ar10, hi_ok) = term_alloc_spanned(ar9, #prim(#and, [ge_hi, le_hi]), span);
+    (ar11, ok) = term_alloc_spanned(ar10, #prim(#or, [lo_ok, hi_ok]), span);
+    (ar12, ift) = term_alloc_spanned(ar11, #ifExpr(ok, x, inv_t), span);
+    (ctx with { va = va4, arena = ar12 }, ift)
+  }
+}
+
+/// Eta-wraps a first-class prelude function (`abs`, `min`, `max`, bitwise ops) into a kernel `Term::Lambda`.
+///
+/// Mirrors `crates/zed-check/src/elab/corpus_khelpers.rs::try_eta_wrap_kprelude`.
+try_eta_wrap_kprelude(ctx: KernelLowerer, sym: SymId, span: Span) -> (KernelLowerer, TermId | #none) {
+  nm = interner_resolve(ctx.interner, sym) else #none -> "";
+  if nm == "abs" {
+    (c1, p0) = kfresh_sym(ctx);
+    (ar1, v0) = term_alloc_spanned(c1.arena, #var(p0), span);
+    (ar2, b) = term_alloc_spanned(ar1, #prim(#abs, [v0]), span);
+    (ar3, lm) = term_alloc_spanned(ar2, #lambda([p0], b), span);
+    (c1 with { arena = ar3 }, lm)
+  } else {
+    prim_opt: Prim | #none = match nm {
+      "min" -> #min,
+      "max" -> #max,
+      "bitAnd" -> #bitAnd,
+      "bitOr" -> #bitOr,
+      "bitXor" -> #bitXor,
+      _ -> #none,
+    };
+    match prim_opt {
+      #none -> (ctx, #none),
+      pr -> {
+        (c1, p0) = kfresh_sym(ctx);
+        (c2, p1) = kfresh_sym(c1);
+        (ar1, v0) = term_alloc_spanned(c2.arena, #var(p0), span);
+        (ar2, v1) = term_alloc_spanned(ar1, #var(p1), span);
+        (ar3, b) = term_alloc_spanned(ar2, #prim(pr, [v0, v1]), span);
+        (ar4, lm) = term_alloc_spanned(ar3, #lambda([p0, p1], b), span);
+        (c2 with { arena = ar4 }, lm)
+      },
+    }
+  }
+}

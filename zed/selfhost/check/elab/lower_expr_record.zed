@@ -213,7 +213,7 @@ local match_struct_ctor_args(call_id: ExprId, fields: [StructFieldInfo], args: [
   }.out
 }
 
-/// Executes one [RecordStep] completion frame (`#finishRecord`, `#finishField`, `#finishStructCtor`).
+/// Executes one `RecordStep` completion frame (`#finishRecord`, `#finishField`, `#finishStructCtor`).
 ///
 /// Mirrors `crates/zed-check/src/elab/lower_expr_record.rs::run_record_step`.
 run_record_step(ctx: ZirLowerer, step: RecordStep, vals: [ValueId]) -> (ZirLowerer, [ValueId]) = match step {

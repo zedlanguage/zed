@@ -1,5 +1,5 @@
 //! Dispatch of the remaining facet families (`order`, `inexact`/`precision`, `@approx`, `Fixed`/`Quant`,
-//! `layout`, linear algebra, and division algebras) gated by `FacetUse`.
+//! `layout`, linear algebra, and division algebras) guarded by `FacetUse`.
 //!
 //! Mirrors: crates/zed-check/src/facet_wire/families.rs
 

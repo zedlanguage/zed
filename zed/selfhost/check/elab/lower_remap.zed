@@ -232,7 +232,7 @@ enter_remap_op(
   (ctx, w1)
 }
 
-/// Finalizes one [RemapStep], emitting the layout-abstract ZIR remap node and attaching its `NodeRemapInfo`.
+/// Finalizes one `RemapStep`, emitting the layout-abstract ZIR remap node and attaching its `NodeRemapInfo`.
 ///
 /// Mirrors `run_remap_step`.
 run_remap_step(ctx: ZirLowerer, step: RemapStep, vals: [ValueId]) -> (ZirLowerer, [ValueId]) {

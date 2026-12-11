@@ -4,7 +4,7 @@
 //!
 //! Mirrors: crates/zed-check/src/elab/block_elab/stdio_push.rs
 
-import intern.interner.{StringInterner, SymId, interner_resolve};
+import intern.interner.{StringInterner, SymId, interner_get, interner_resolve};
 
 import span.types.{Span};
 
@@ -16,14 +16,36 @@ import syntax.ast.ids.{ExprId, StmtId};
 
 import zir.builder.{ParamSpec, param_spec_new};
 
+import zir.builder_emit.{builder_emit_port_call};
+
 import zir.facts.{EdgeFact, edge_fact_typed};
+
+import zir.ir_ids.{RegionId, ValueId};
 
 import check.elab.{ElabError};
 
+import check.elab.lower_expr_step.{ZirLowerer, zir_emit_const};
+
+import check.elab.lower_ports.{port_prelude_domain};
+
 import check.s4_core.ast_walk.{push_expr_children, push_stmt_body_exprs};
 
-/// Returns the interned `"stdout"` or `"stderr"` symbol when [target] is an unkeyed stdio push target
-/// (`stdout`, `m.stdout`, `m::stdout`, `stderr`, `m.stderr`, `m::stderr`), or `#none`.
+/// Canonical linear capability port domain names threaded across ZIR control-flow regions.
+PORT_STATE_NAMES: [Utf8String] = [
+  "stderr",
+  "stdout",
+  "stdin",
+  "clock",
+  "fs",
+  "net",
+  "proc",
+  "log",
+  "store",
+  "policy",
+];
+
+/// Returns the interned `"stdout"`, `"stderr"`, or qualified `"log"` symbol when [target] is an unkeyed
+/// output push target, or `#none`.
 ///
 /// Mirrors `crates/zed-check/src/elab/block_elab/stdio_push.rs::stdio_push_port_sym`.
 ///
@@ -32,7 +54,7 @@ import check.s4_core.ast_walk.{push_expr_children, push_stmt_body_exprs};
 /// - [target]: Push target from `Stmt::Push` or `Decl::Push`.
 ///
 /// ## Returns
-/// Interned stdio port `SymId`, or `#none`.
+/// Interned output port `SymId`, or `#none`.
 stdio_push_port_sym(interner: StringInterner, target: PushTarget) -> SymId | #none {
   if target.keys.len > 0 { #none } else {
     sym_opt: SymId | #none = match target.port {
@@ -41,11 +63,12 @@ stdio_push_port_sym(interner: StringInterner, target: PushTarget) -> SymId | #no
       } else { #none },
       p -> p,
     };
+    qualified = target.port is not #none || target.path.len >= 2;
     match sym_opt {
       #none -> #none,
       sym -> {
         nm = match interner_resolve(interner, sym) { #none -> "", s -> s };
-        if nm == "stdout" || nm == "stderr" then sym else #none
+        if nm == "stdout" || nm == "stderr" || nm == "log" && qualified then sym else #none
       },
     }
   }
@@ -86,7 +109,8 @@ checked_stdio_push_port(interner: StringInterner, target: PushTarget, span: Span
   },
 };
 
-/// Collects sorted unique stdio port symbols (`stderr` / `stdout`) pushed anywhere inside [root].
+/// Collects canonical ordered port symbols (across all 10 `PORT_STATE_NAMES` domains) pushed or called
+/// anywhere inside [root].
 ///
 /// Mirrors `crates/zed-check/src/elab/block_elab/stdio_push.rs::collect_stdio_push_ports`.
 ///
@@ -96,19 +120,31 @@ checked_stdio_push_port(interner: StringInterner, target: PushTarget, span: Span
 /// - [root]: Root expression handle (e.g. function or loop body).
 ///
 /// ## Returns
-/// Deduplicated list of pushed stdio port `SymId`s.
+/// Deduplicated list of capability port `SymId`s in canonical `PORT_STATE_NAMES` order.
 collect_stdio_push_ports(ast: AstArena, interner: StringInterner, root: ExprId) -> [SymId] {
   st = loop {
     initial stack: [ExprId] = [root];
     initial .seen: Set(int) = Set();
-    initial .out: [SymId] = [];
     while stack.len > 0;
     (rest, eid) = stack.pop() else #empty -> ([], -1);
     match arena_expr(ast, eid) {
+      #lambda(_) -> {
+        stack' = rest;
+      },
+      #call(c) -> {
+        s1 = match arena_expr(ast, c.callee) {
+          #name(sym) -> match port_prelude_domain(interner_resolve(interner, sym) else #none -> "") {
+            #none -> seen,
+            dom -> match interner_get(interner, dom) { #none -> seen, psym -> seen.insert(psym.raw) },
+          },
+          _ -> seen,
+        };
+        seen' = s1;
+        stack' = push_expr_children(ast, eid, rest);
+      },
       #block(b) -> {
-        (seen1, out1, next_s) = scan_block_stdio_stmts(ast, interner, b.stmts, b.tail, seen, out, rest);
+        (seen1, _, next_s) = scan_block_stdio_stmts(ast, interner, b.stmts, b.tail, seen, [], rest);
         seen' = seen1;
-        out' = out1;
         stack' = next_s;
       },
       _ -> {
@@ -116,7 +152,53 @@ collect_stdio_push_ports(ast: AstArena, interner: StringInterner, root: ExprId) 
       },
     };
   };
-  st.out
+  loop i {
+    initial .out: [SymId] = [];
+    while i < PORT_STATE_NAMES.len;
+    nm = PORT_STATE_NAMES[i] else #outOfBounds -> "";
+    out' = match interner_get(interner, nm) {
+      #none -> out,
+      sym -> if st.seen.contains(sym.raw) then out.push(sym) else out,
+    };
+  }.out
+}
+
+/// Ensures [region] holds an active linear `ZirType::State(port)` token for [port], seeding `#push` for
+/// stdio/log domains and `#sync` for other capability domains.
+///
+/// Mirrors `crates/zed-check/src/elab/block_elab/stdio_push.rs::ensure_zir_port_state`.
+ensure_zir_port_state(ctx: ZirLowerer, region: RegionId, port: SymId, span: Span) -> (ZirLowerer, ValueId) {
+  match ctx.port_states.get((region, port.raw)) {
+    #notFound -> {
+      (c1, unit_v) = zir_emit_const(ctx, region, #unit, edge_fact_typed(#unit), span);
+      out_fact = edge_fact_typed(#state(port));
+      nm = interner_resolve(c1.interner, port) else #none -> "";
+      is_push = nm == "stdout" || nm == "stderr" || nm == "log";
+      (c2, tok) = if is_push {
+        (c_e, emp) = zir_emit_const(c1, region, #str(""), edge_fact_typed(#str), span);
+        match builder_emit_port_call(c_e.builder, region, port, #push, [unit_v, emp], [out_fact], span) {
+          #err(ze) -> (c_e with { err = #zir(ze) }, 0),
+          (b1, _, outs) -> (c_e with { builder = b1 }, outs[0] else #outOfBounds -> 0),
+        }
+      } else {
+        (c_s, seed_op) = zir_emit_const(c1, region, #int(0), edge_fact_typed(#int), span);
+        match builder_emit_port_call(
+          c_s.builder,
+          region,
+          port,
+          #sync,
+          [unit_v, seed_op],
+          [out_fact, edge_fact_typed(#unit)],
+          span,
+        ) {
+          #err(ze) -> (c_s with { err = #zir(ze) }, 0),
+          (b1, _, outs) -> (c_s with { builder = b1 }, outs[0] else #outOfBounds -> 0),
+        }
+      };
+      (c2 with { port_states = c2.port_states.set((region, port.raw), tok) }, tok)
+    },
+    tok -> (ctx, tok),
+  }
 }
 
 /// Scans block statements for stdio `#push` targets and pushes child expressions onto [stack].

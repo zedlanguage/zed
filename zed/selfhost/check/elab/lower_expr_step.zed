@@ -190,7 +190,7 @@ drain_vals(vals: [ValueId], count: int) -> ([ValueId], [ValueId]) {
   (vals.slice(0, start), vals.slice(start, n))
 }
 
-/// Captures a [ScopeMark] for the current undo-log depths of [ctx].
+/// Captures a `ScopeMark` for the current undo-log depths of [ctx].
 zir_scope_mark(ctx: ZirLowerer) -> ScopeMark = ScopeMark(
   def_undo_len: ctx.def_undo.len,
   sym_undo_len: ctx.sym_undo.len,

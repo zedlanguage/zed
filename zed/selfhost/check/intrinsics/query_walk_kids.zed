@@ -1,0 +1,288 @@
+//! Child expression, statement, and declaration worklist push helpers split from
+//! `check.intrinsics.query_walk` (`design/05-04 §5b.5`).
+//!
+//! Mirrors: crates/zed-check/src/intrinsics/query_walk.rs
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import span.types.{span_synthetic};
+
+import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt};
+
+import syntax.ast.decl_annot.{Annot};
+
+import syntax.ast.expr.{Expr};
+
+import syntax.ast.expr_ops.{CallArg, Param};
+
+import syntax.ast.gen_keys.{BoundaryItem, IndexKey};
+
+import syntax.ast.ids.{DeclId, ExprId, StmtId};
+
+import syntax.ast.remap.{remap_child_exprs};
+
+/// Worklist item tracking whether an expression lies inside an `@equivalent` switch condition.
+struct QueryFrame { expr: ExprId, in_equiv_cond: bool }
+
+/// Pushes a single [QueryFrame] onto [stack].
+qf(stack: [QueryFrame], expr: ExprId, in_equiv_cond: bool) -> [QueryFrame] = stack.push(
+  QueryFrame(expr:, in_equiv_cond:),
+);
+
+/// Pushes every expression handle in [xs] onto [stack].
+push_expr_list(stack: [QueryFrame], xs: [ExprId]) -> [QueryFrame] = loop i {
+  initial .s = stack;
+  while i < xs.len;
+  s' = match xs[i] { #outOfBounds -> s, e -> qf(s, e, false) };
+}.s;
+
+/// Pushes [base] and all present argument values in [args] onto [stack].
+push_base_and_args(stack: [QueryFrame], base: ExprId, args: [CallArg]) -> [QueryFrame] = loop i {
+  initial .s = qf(stack, base, false);
+  while i < args.len;
+  s' = match args[i] { #outOfBounds -> s, a -> match a.value { #none -> s, v -> qf(s, v, false) } };
+}.s;
+
+/// Pushes default expressions of [params] onto [stack].
+local push_param_defaults(stack: [QueryFrame], params: [Param]) -> [QueryFrame] = loop i {
+  initial .s = stack;
+  while i < params.len;
+  s' = match params[i] { #outOfBounds -> s, p -> match p.default { #none -> s, d -> qf(s, d, false) } };
+}.s;
+
+/// Pushes index key iterators/expressions onto [stack].
+local push_index_keys(stack: [QueryFrame], keys: [IndexKey]) -> [QueryFrame] = loop i {
+  initial .s = stack;
+  while i < keys.len;
+  s' = match keys[i] {
+    #outOfBounds -> s,
+    #bound(b) -> qf(s, b.iter, false),
+    #expr(e) -> qf(s, e.expr, false),
+  };
+}.s;
+
+/// Pushes boundary key expressions and values onto [stack].
+local push_boundaries(stack: [QueryFrame], boundaries: [BoundaryItem]) -> [QueryFrame] = loop i {
+  initial .s = stack;
+  while i < boundaries.len;
+  s' = match boundaries[i] { #outOfBounds -> s, b -> qf(push_index_keys(s, b.keys), b.value, false) };
+}.s;
+
+/// Returns `true` when [annots] includes `@equivalent`.
+has_equiv_annot(annots: [Annot], it: StringInterner) -> bool = loop i {
+  initial .found = false;
+  while i < annots.len && !found;
+  a = annots[i]
+    else #outOfBounds -> Annot(name: SymId(raw: 0), args: [], has_parens: false, span: span_synthetic());
+  if match interner_resolve(it, a.name) { #none -> false, s -> s == "equivalent" } {
+    found' = true;
+  };
+}.found;
+
+/// Pushes an `@equivalent`-annotated expression, unwrapping nested annotations and empty single-tail blocks.
+push_equiv_inner(ast: AstArena, target: ExprId, stack: [QueryFrame]) -> [QueryFrame] {
+  inner = loop {
+    initial .cur = target;
+    initial done = false;
+    while !done;
+    match arena_expr(ast, cur) {
+      #annotated(an) -> {
+        cur' = an.expr;
+      },
+      #block(blk) -> match blk.tail {
+        #none -> {
+          done' = true;
+        },
+        t -> if blk.stmts.len == 0 {
+          cur' = t;
+        } else {
+          done' = true;
+        },
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  }.cur;
+  match arena_expr(ast, inner) {
+    #if(ife) -> qf(
+      qf(match ife.else_branch { #none -> stack, eb -> qf(stack, eb, false) }, ife.then_branch, false),
+      ife.cond,
+      true,
+    ),
+    #match(me) -> qf(
+      loop i {
+        initial .s = stack;
+        while i < me.arms.len;
+        s' = match me.arms[i] {
+          #outOfBounds -> s,
+          a -> match a.guard { #none -> qf(s, a.body, false), g -> qf(qf(s, a.body, false), g, true) },
+        };
+      }.s,
+      me.scrutinee,
+      true,
+    ),
+    _ -> qf(stack, inner, false),
+  }
+}
+
+/// Pushes child expressions of a declaration onto [stack].
+push_decl_queries(ast: AstArena, it: StringInterner, raw_decl: DeclId, stack: [QueryFrame]) -> [QueryFrame] {
+  unw = loop {
+    initial .cur = raw_decl;
+    initial .has_equiv = false;
+    initial done = false;
+    while !done;
+    match arena_decl(ast, cur) {
+      #annotated(a) -> {
+        has_equiv' = has_equiv || has_equiv_annot(a.annots, it);
+        cur' = a.decl;
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  };
+  match arena_decl(ast, unw.cur) {
+    #function(f) -> {
+      s0 = loop i {
+        initial .s = push_param_defaults(stack, f.params);
+        while i < f.tests.len;
+        s' = match f.tests[i] { #outOfBounds -> s, tc -> qf(qf(s, tc.input, false), tc.expected, false) };
+      }.s;
+      if unw.has_equiv then push_equiv_inner(ast, f.body, s0) else qf(s0, f.body, false)
+    },
+    #method(m) -> {
+      s0 = loop i {
+        initial .s = push_param_defaults(stack, m.params);
+        while i < m.tests.len;
+        s' = match m.tests[i] { #outOfBounds -> s, tc -> qf(qf(s, tc.input, false), tc.expected, false) };
+      }.s;
+      if unw.has_equiv then push_equiv_inner(ast, m.body, s0) else qf(s0, m.body, false)
+    },
+    #bind(b) -> if unw.has_equiv then push_equiv_inner(ast, b.value, stack) else qf(stack, b.value, false),
+    #expr(e) -> if unw.has_equiv then push_equiv_inner(ast, e, stack) else qf(stack, e, false),
+    #push(p) -> push_expr_list(qf(stack, p.value, false), p.target.keys),
+    #indexedDef(ix) -> push_boundaries(push_index_keys(qf(stack, ix.value, false), ix.keys), ix.boundaries),
+    #struct(st) -> loop i {
+      initial .s = stack;
+      while i < st.fields.len;
+      s' = match st.fields[i] {
+        #outOfBounds -> s,
+        #typed(tf) -> match tf.default { #none -> s, d -> qf(s, d, false) },
+        #import(_) -> s,
+      };
+    }.s,
+    _ -> stack,
+  }
+}
+
+/// Pushes child expressions of statements in a block onto [stack].
+push_block_stmts(ast: AstArena, it: StringInterner, stmts: [StmtId], stack: [QueryFrame]) -> [QueryFrame] {
+  res = loop i {
+    initial .s = stack;
+    initial .decls: [DeclId] = [];
+    while i < stmts.len;
+    sid = stmts[i] else #outOfBounds -> -1;
+    (ns, nd) = match arena_stmt(ast, sid) {
+      #bind(b) -> (qf(s, b.value, false), decls),
+      #initial(ini) -> {
+        s1 = qf(s, ini.value, false);
+        (
+          match ini.target {
+            #frameBoundary(fb) -> push_index_keys(s1, fb.keys),
+            #indexed(ix) -> push_index_keys(s1, ix.keys),
+            _ -> s1,
+          },
+          decls,
+        )
+      },
+      #while(c) -> (qf(s, c, false), decls),
+      #until(c) -> (qf(s, c, false), decls),
+      #expr(e) -> (qf(s, e, false), decls),
+      #emit(em) -> {
+        s1 = qf(s, em.value, false);
+        (match em.target { #none -> s1, t -> push_expr_list(s1, t.keys) }, decls)
+      },
+      #push(p) -> (push_expr_list(qf(s, p.value, false), p.target.keys), decls),
+      #indexedDef(ix) -> (
+        push_boundaries(push_index_keys(qf(s, ix.value, false), ix.keys), ix.boundaries),
+        decls,
+      ),
+      #return(es) -> (push_expr_list(s, es), decls),
+      #decl(d) -> (s, decls.push(d)),
+      _ -> (s, decls),
+    };
+    s' = ns;
+    decls' = nd;
+  };
+  loop j {
+    initial .s = res.s;
+    while j < res.decls.len;
+    s' = match res.decls[j] { #outOfBounds -> s, d -> push_decl_queries(ast, it, d, s) };
+  }.s
+}
+
+/// Pushes remaining child expressions of [expr] onto [stack] (`push_expr_children_for_queries`).
+push_expr_children(expr: Expr, stack: [QueryFrame]) -> [QueryFrame] = match expr {
+  #infixCall(ic) -> qf(qf(stack, ic.lhs, false), ic.rhs, false),
+  #index(ix) -> qf(qf(stack, ix.receiver, false), ix.index, false),
+  #range(rg) -> match rg.end {
+    #none -> qf(stack, rg.start, false),
+    e -> qf(qf(stack, rg.start, false), e, false),
+  },
+  #is(ie) -> qf(stack, ie.expr, false),
+  #field(fe) -> qf(stack, fe.receiver, false),
+  #safeField(sf) -> qf(stack, sf.receiver, false),
+  #loop(lp) -> qf(stack, lp.body, false),
+  #lambda(lam) -> qf(push_param_defaults(stack, lam.params), lam.body, false),
+  #methodCall(mc) -> push_base_and_args(stack, mc.receiver, mc.args),
+  #mutMethodCall(mc) -> push_base_and_args(stack, mc.receiver, mc.args),
+  #withFacet(wf) -> push_base_and_args(stack, wf.base, wf.args),
+  #without(wo) -> match wo.args {
+    #none -> qf(stack, wo.base, false),
+    xs -> push_base_and_args(stack, wo.base, xs),
+  },
+  #with(we) -> loop i {
+    initial .s = qf(stack, we.base, false);
+    while i < we.updates.len;
+    s' = match we.updates[i] { #outOfBounds -> s, u -> qf(s, u.value, false) };
+  }.s,
+  #else(ee) -> loop i {
+    initial .s = qf(stack, ee.expr, false);
+    while i < ee.arms.len;
+    s' = match ee.arms[i] { #outOfBounds -> s, a -> qf(s, a.body, false) };
+  }.s,
+  #tuple(xs) -> push_expr_list(stack, xs),
+  #array(xs) -> push_expr_list(stack, xs),
+  #parBool(pb) -> push_expr_list(stack, pb.operands),
+  #record(fs) -> loop i {
+    initial .s = stack;
+    while i < fs.len;
+    s' = match fs[i] { #outOfBounds -> s, f -> match f.value { #none -> s, v -> qf(s, v, false) } };
+  }.s,
+  #display(disp) -> match disp {
+    #empty -> stack,
+    #set(xs) -> push_expr_list(stack, xs),
+    #map(kvs) -> loop i {
+      initial .s = stack;
+      while i < kvs.len;
+      s' = match kvs[i] { #outOfBounds -> s, (k, v) -> qf(qf(s, k, false), v, false) };
+    }.s,
+  },
+  #stringInterp(si) -> loop i {
+    initial .s = stack;
+    while i < si.parts.len;
+    s' = match si.parts[i] { #outOfBounds -> s, #hole(e) -> qf(s, e, false), #literal(_) -> s };
+  }.s,
+  #for(fe) -> {
+    s1 = loop i {
+      initial .s = stack;
+      while i < fe.gens.len;
+      s' = match fe.gens[i] { #outOfBounds -> s, g -> qf(s, g.iter, false) };
+    }.s;
+    qf(match fe.guard { #none -> s1, gd -> qf(s1, gd, false) }, fe.body, false)
+  },
+  #remap(rc) -> push_expr_list(stack, remap_child_exprs(rc)),
+  _ -> stack,
+};

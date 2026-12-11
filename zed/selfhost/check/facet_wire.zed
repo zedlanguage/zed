@@ -1,5 +1,5 @@
 //! Production wiring of the facet checkers into unit checking (`design/04-04`): physical/information units,
-//! dependent tensor shapes, taint, user facets, and remaining facet families gated by linear AST prescan
+//! dependent tensor shapes, taint, user facets, and remaining facet families guarded by linear AST prescan
 //! `scan_facet_use`.
 //!
 //! Mirrors: crates/zed-check/src/facet_wire.rs
@@ -58,6 +58,9 @@ local note_facet(name: Utf8String, u: FacetUse) -> FacetUse = match name {
   "secret" -> u with { taint = true },
   "order" -> u with { order = true },
   "nonblocking" -> u with { order = true },
+  "pure" -> u with { order = true },
+  "cryptosafe" -> u with { order = true },
+  "port" -> u with { order = true },
   "inexact" -> u with { precision = true },
   "precision" -> u with { precision = true },
   "approx" -> u with { approx = true },
@@ -72,17 +75,23 @@ local note_name(name: Utf8String, u: FacetUse) -> FacetUse = match name {
   "Quant" -> u with { quant = true },
   "quat4" -> u with { algebras = true },
   "oct8" -> u with { algebras = true },
+  "pmu_open" -> u with { order = true },
+  "pmu_start" -> u with { order = true },
+  "pmu_stop_read" -> u with { order = true },
+  "pmu_close" -> u with { order = true },
+  "heap_alloc_bytes" -> u with { order = true },
+  "heap_live_objects" -> u with { order = true },
   _ -> if s5a_contains_str(ALGEBRA_TYPES, name) then u with { algebras = true } else u,
 };
 
-/// Scans every type, expression, and declaration node once in `$O(|AST|)$` time to compute [FacetUse].
+/// Scans every type, expression, and declaration node once in `$O(|AST|)$` time to compute `FacetUse`.
 ///
 /// ## Params
 /// - [ast]: Parsed `AstArena`.
 /// - [interner]: Shared `StringInterner`.
 ///
 /// ## Returns
-/// Populated [FacetUse] summary.
+/// Populated `FacetUse` summary.
 scan_facet_use(ast: AstArena, interner: StringInterner) -> FacetUse {
   u1 = loop i {
     initial .u = facet_use_empty();
@@ -227,6 +236,61 @@ local diag_dedup_key(d: DiagDoc) -> (Utf8String, (int, int, int) | #none) {
     found' = match d.labels[i] { #outOfBounds -> #none, l -> if l.primary then span_key(l.span) else #none };
   }.found;
   (d.code.raw, psp)
+}
+
+/// Returns `true` iff [name] names a taint, security, `@cryptosafe`, `@foreign`, or input-port facet.
+local is_taint_marker(name: Utf8String) -> bool = name == "taint"
+  || name == "secret"
+  || name == "sanitizer"
+  || name == "cryptosafe"
+  || name == "foreign"
+  || name == "inStream"
+  || name == "pull"
+  || name == "store";
+
+/// Exact `$O(|AST|)$` check returning `true` iff [ast] contains any taint, secret, `@sanitizer`,
+/// `@cryptosafe`, `@foreign`, built-in input-port facet, or `compile(...)` call.
+///
+/// Mirrors `crates/zed-check/src/facet_wire.rs::unit_may_carry_taint`.
+///
+/// ## Params
+/// - [ast]: Parsed `AstArena`.
+/// - [interner]: Shared `StringInterner`.
+///
+/// ## Returns
+/// `true` iff taint analysis must execute on this unit.
+unit_may_carry_taint(ast: AstArena, interner: StringInterner) -> bool {
+  in_decls = loop i {
+    initial .hit = false;
+    while !hit && i < ast.decls.len;
+    hit' = match arena_decl(ast, i) {
+      #annotated(an) -> loop j {
+        initial .f = false;
+        while !f && j < an.annots.len;
+        f' = match an.annots[j] {
+          #outOfBounds -> false,
+          a -> is_taint_marker(interner_resolve(interner, a.name) else #none -> ""),
+        };
+      }.f,
+      _ -> false,
+    };
+  }.hit;
+  if in_decls { true } else {
+    loop i {
+      initial .hit = false;
+      while !hit && i < ast.exprs.len;
+      hit' = match arena_expr(ast, i) {
+        #withFacet(wf) -> is_taint_marker(interner_resolve(interner, wf.facet) else #none -> ""),
+        #without(wo) -> is_taint_marker(interner_resolve(interner, wo.facet) else #none -> ""),
+        #readFacet(rf) -> is_taint_marker(interner_resolve(interner, rf.facet) else #none -> ""),
+        #call(c) -> match arena_expr(ast, c.callee) {
+          #name(sym) -> (interner_resolve(interner, sym) else #none -> "") == "compile",
+          _ -> false,
+        },
+        _ -> false,
+      };
+    }.hit
+  }
 }
 
 /// Re-exports `is_facet_type` and `register_user_facet_decl_type` for facade callers.

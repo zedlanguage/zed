@@ -31,7 +31,7 @@ import syntax.ast.ids.{ExprId, StmtId};
 /// Formats [v] in canonical Zed surface syntax.
 user_val_display(v: UserVal) -> Utf8String = uval_display(v);
 
-/// Structural equality on [UserVal].
+/// Structural equality on `UserVal`.
 user_val_eq(a: UserVal, b: UserVal) -> bool = uval_eq(a, b);
 
 /// Iterative evaluation frame for [user_eval_apply].

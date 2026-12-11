@@ -1,0 +1,194 @@
+//! `zed-kernel` lowering for canonical `show(x) -> Utf8String` formatting matching
+//! `check.elab.lower_show_zir` identically for 4-way differential parity (`R1-07b`).
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_show_kernel.rs
+
+import intern.interner.{SymId};
+
+import kernel.term.{MatchArm, pat_alloc, term_alloc_spanned};
+
+import kernel.value_types.{TermId, val_int, val_str};
+
+import num.int.{int_from_zed};
+
+import span.types.{Span};
+
+import types.arena_node.{TypeId};
+
+import check.elab.kernel_bridge_step.{KernelLowerer, kfresh_sym};
+
+import check.elab.lower_is.{emit_kernel_type_test};
+
+import check.elab.lower_show_plan.{MAX_SHOW_DEPTH, ShowBranch, classify_show_plan, dynamic_scalar_spec};
+
+/// Allocates a kernel string literal term.
+local kstr(ctx: KernelLowerer, s: Utf8String, span: Span) -> (KernelLowerer, TermId) {
+  (va1, sv) = val_str(ctx.va, s);
+  (ar1, t) = term_alloc_spanned(ctx.arena, #lit(sv), span);
+  (ctx with { va = va1, arena = ar1 }, t)
+}
+
+/// Concatenates two kernel string terms via `Prim::#concat`.
+local kcat(ctx: KernelLowerer, a: TermId, b: TermId, span: Span) -> (KernelLowerer, TermId) {
+  (ar1, t) = term_alloc_spanned(ctx.arena, #prim(#concat, [a, b]), span);
+  (ctx with { arena = ar1 }, t)
+}
+
+/// Emits kernel `show(val)` for a leaf scalar, atom, or dynamic fallback.
+local emit_kernel_show_leaf(ctx: KernelLowerer, val: TermId, ty_opt: TypeId | #none, span: Span) -> (
+  KernelLowerer,
+  TermId,
+) = match classify_show_plan(ctx.typed.arena, ctx.interner, ty_opt, MAX_SHOW_DEPTH - 1) {
+  #identityStr -> (ctx, val),
+  #castToStr -> {
+    (ar1, t) = term_alloc_spanned(ctx.arena, #prim(#castToStr, [val]), span);
+    (ctx with { arena = ar1 }, t)
+  },
+  #castF32ToStr -> {
+    (ar1, t) = term_alloc_spanned(ctx.arena, #prim(#castF32ToStr, [val]), span);
+    (ctx with { arena = ar1 }, t)
+  },
+  #constStr(s) -> kstr(ctx, s, span),
+  _ -> {
+    (c1, is_sc) = emit_kernel_type_test(ctx, dynamic_scalar_spec(), val, span);
+    (ar1, sc_t) = term_alloc_spanned(c1.arena, #prim(#castToStr, [val]), span);
+    (c2, fb_t) = kstr(c1 with { arena = ar1 }, "<value>", span);
+    (ar2, if_t) = term_alloc_spanned(c2.arena, #ifExpr(is_sc, sc_t, fb_t), span);
+    (c2 with { arena = ar2 }, if_t)
+  },
+};
+
+/// Emits kernel `show(val)` for a `ShowBranch`.
+local emit_kernel_show_branch(ctx: KernelLowerer, val: TermId, br: ShowBranch, span: Span) -> (
+  KernelLowerer,
+  TermId,
+) = match br {
+  #castToStr -> {
+    (ar1, t) = term_alloc_spanned(ctx.arena, #prim(#castToStr, [val]), span);
+    (ctx with { arena = ar1 }, t)
+  },
+  #castF32ToStr -> {
+    (ar1, t) = term_alloc_spanned(ctx.arena, #prim(#castF32ToStr, [val]), span);
+    (ctx with { arena = ar1 }, t)
+  },
+  #typed(tid) -> emit_kernel_show_leaf(ctx, val, tid, span),
+};
+
+/// Formats a kernel tuple for [emit_kernel_show].
+local emit_kshow_tuple(ctx: KernelLowerer, val: TermId, es: [TypeId], span: Span) -> (KernelLowerer, TermId) {
+  (c0, open_s) = kstr(ctx, "(", span);
+  st = loop i {
+    initial .c = c0;
+    initial .acc = open_s;
+    while i < es.len;
+    (c1, a1) = if i > 0 {
+      (ca, sep) = kstr(c, ", ", span);
+      kcat(ca, acc, sep, span)
+    } else { (c, acc) };
+    (va1, iv) = val_int(c1.va, int_from_zed(i));
+    (ar1, it) = term_alloc_spanned(c1.arena, #lit(iv), span);
+    (ar2, ev) = term_alloc_spanned(ar1, #prim(#tupleGet, [val, it]), span);
+    ety: TypeId | #none = es[i] else #outOfBounds -> #none;
+    (c2, es_t) = emit_kernel_show_leaf(c1 with { va = va1, arena = ar2 }, ev, ety, span);
+    (c3, a2) = kcat(c2, a1, es_t, span);
+    c' = c3;
+    acc' = a2;
+  };
+  (cf, close_s) = kstr(st.c, if es.len == 1 then ",)" else ")", span);
+  kcat(cf, st.acc, close_s, span)
+}
+
+/// Formats a kernel structural record for [emit_kernel_show].
+local emit_kshow_record(ctx: KernelLowerer, val: TermId, fs: [(SymId, Utf8String, TypeId)], span: Span) -> (
+  KernelLowerer,
+  TermId,
+) {
+  (c0, open_s) = kstr(ctx, "{ ", span);
+  st = loop i {
+    initial .c = c0;
+    initial .acc = open_s;
+    while i < fs.len;
+    (fsym, fname, fty) = fs[i] else #outOfBounds -> (SymId(raw: 0), "_", ctx.typed.arena.any);
+    (c1, a1) = if i > 0 {
+      (ca, sep) = kstr(c, ", ", span);
+      kcat(ca, acc, sep, span)
+    } else { (c, acc) };
+    (c2, kpre) = kstr(c1, fname ++ ": ", span);
+    (c3, a2) = kcat(c2, a1, kpre, span);
+    (ar1, fv) = term_alloc_spanned(c3.arena, #field(val, fsym), span);
+    (c4, fsv) = emit_kernel_show_leaf(c3 with { arena = ar1 }, fv, fty, span);
+    (c5, a3) = kcat(c4, a2, fsv, span);
+    c' = c5;
+    acc' = a3;
+  };
+  (cf, close_s) = kstr(st.c, " }", span);
+  kcat(cf, st.acc, close_s, span)
+}
+
+/// Emits canonical `zed-kernel` term for `show(val)` guided by `classify_show_plan`.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_show_kernel.rs::emit_kernel_show`.
+emit_kernel_show(ctx: KernelLowerer, val: TermId, ty_opt: TypeId | #none, span: Span) -> (
+  KernelLowerer,
+  TermId,
+) = match classify_show_plan(ctx.typed.arena, ctx.interner, ty_opt, 0) {
+  #identityStr -> (ctx, val),
+  #castToStr -> {
+    (ar1, t) = term_alloc_spanned(ctx.arena, #prim(#castToStr, [val]), span);
+    (ctx with { arena = ar1 }, t)
+  },
+  #castF32ToStr -> {
+    (ar1, t) = term_alloc_spanned(ctx.arena, #prim(#castF32ToStr, [val]), span);
+    (ctx with { arena = ar1 }, t)
+  },
+  #constStr(s) -> kstr(ctx, s, span),
+  #atomPayload(tag, nm, pty) -> {
+    (c1, psym) = kfresh_sym(ctx);
+    (ar0, pv) = term_alloc_spanned(c1.arena, #var(psym), span);
+    (c2, p_show) = emit_kernel_show_leaf(c1 with { arena = ar0 }, pv, pty, span);
+    (c3, pre) = kstr(c2, "#" ++ nm ++ "(", span);
+    (c4, mid) = kcat(c3, pre, p_show, span);
+    (c5, suf) = kstr(c4, ")", span);
+    (c6, body) = kcat(c5, mid, suf, span);
+    (ar1, bpat) = pat_alloc(c6.arena, #bind(psym));
+    (ar2, apat) = pat_alloc(ar1, #atom(tag, [bpat]));
+    (ar3, wpat) = pat_alloc(ar2, #wildcard);
+    (c7, fb) = kstr(c6 with { arena = ar3 }, "#" ++ nm, span);
+    (ar4, mt) = term_alloc_spanned(
+      c7.arena,
+      #matchExpr(val, [MatchArm(pattern: apat, body:), MatchArm(pattern: wpat, body: fb)]),
+      span,
+    );
+    (c7 with { arena = ar4 }, mt)
+  },
+  #tuple(es) -> emit_kshow_tuple(ctx, val, es, span),
+  #record(fs) -> emit_kshow_record(ctx, val, fs, span),
+  #array(_) -> {
+    (ar1, t) = term_alloc_spanned(ctx.arena, #prim(#castToStr, [val]), span);
+    (ctx with { arena = ar1 }, t)
+  },
+  #unionPlan(branches, fb) -> {
+    (c0, cur_s) = emit_kernel_show_branch(ctx, val, fb, span);
+    res = loop {
+      initial i = branches.len;
+      initial .c = c0;
+      initial .else_t = cur_s;
+      while i > 0;
+      ni = i - 1;
+      (c_n, e_n) = match branches[ni] {
+        #outOfBounds -> (c, else_t),
+        (spec, br) -> {
+          (c1, hit) = emit_kernel_type_test(c, spec, val, span);
+          (c2, tv) = emit_kernel_show_branch(c1, val, br, span);
+          (ar1, if_t) = term_alloc_spanned(c2.arena, #ifExpr(hit, tv, else_t), span);
+          (c2 with { arena = ar1 }, if_t)
+        },
+      };
+      c' = c_n;
+      else_t' = e_n;
+      i' = ni;
+    };
+    (res.c, res.else_t)
+  },
+  #dynamicAny -> emit_kernel_show_leaf(ctx, val, #none, span),
+};

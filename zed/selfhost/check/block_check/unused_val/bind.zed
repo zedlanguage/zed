@@ -62,7 +62,7 @@ find_binder_def(inputs: CheckInputs, sym: SymId, span: Span) -> DefId | #none {
   }.hit
 }
 
-/// Maps `(meta, idx)` to a [BinderKind].
+/// Maps `(meta, idx)` to a `BinderKind`.
 local bind_kind_for(meta: DotBindMeta | #none, idx: int) -> BinderKind = match meta {
   #none -> #plainBind(idx),
   m -> match m.destruct {

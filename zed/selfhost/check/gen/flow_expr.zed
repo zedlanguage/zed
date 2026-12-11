@@ -273,19 +273,19 @@ local scan_branch_expr(
   }
 }
 
-/// Scans one expression [eid] for loop dataflow, returning updated `(tasks, out)`.
+/// Handles `Expr::ReadFacet` for `::frames` self-reads during loop dataflow scanning.
 ///
 /// ## Params
 /// - [ctx]: Active `FlowScanCtx`.
-/// - [eid]: Expression handle.
+/// - [receiver]: Facet receiver expression handle.
+/// - [facet]: Facet name symbol.
 /// - [owner]: Active `ReadOwner`.
 /// - [in_until]: True when inside a top-level `until` guard.
-/// - [shadowed]: Shadow reference-count map.
 /// - [tasks]: Worklist stack.
 /// - [out]: Accumulated `LoopFlowAnalysis`.
 ///
 /// ## Returns
-/// `(tasks, out)`. Handles `Expr::ReadFacet` for `::frames` self-reads.
+/// `(tasks, out)`.
 local scan_read_facet_expr(
   ctx: FlowScanCtx,
   receiver: ExprId,

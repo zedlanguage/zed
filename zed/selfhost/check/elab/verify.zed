@@ -6,9 +6,11 @@
 //! every returned `ZirModule` passes `validate_module`, linear `validate_must_consume`, `plan_module_rc`,
 //! `apply_alias_facts`, and `verify_rc_balance` alongside `lower_unit_to_kernel`.
 
-import intern.interner.{StringInterner, SymId};
+import intern.interner.{StringInterner, SymId, interner_get};
 
 import resolve.lookup.{ResolvedUnit};
+
+import span.types.{span_synthetic};
 
 import syntax.ast.{AstArena};
 
@@ -36,11 +38,41 @@ import check.elab.{ElabError, ElaboratedUnit, collect_top_decls};
 
 import check.elab.block_elab.resolve_check.{count_blocking_resolve_errors};
 
+import check.elab.corpus_helpers.{emit_zir_is_any_atom};
+
+import check.elab.corpus_khelpers.{emit_kernel_is_any_atom};
+
 import check.elab.kernel_bridge.{lower_unit_to_kernel};
+
+import check.elab.kernel_bridge_keypath.{run_kkeypath_step};
+
+import check.elab.kernel_bridge_remap_expr.{run_kremap_expr_step};
+
+import check.elab.kernel_coll_corpus.{plan_kcoll_prim};
+
+import check.elab.lower_ad.{pending_ad_state_new};
+
+import check.elab.lower_expr_remap.{nested_map_zir_type};
 
 import check.elab.lower_expr_with.{lower_unit_to_zir_with_seeds_and_roots};
 
+import check.elab.lower_ffi.{register_ffi_decls_and_exports};
+
+import check.elab.lower_linalg.{classify_prelude_linalg_op};
+
+import check.elab.lower_overload_val.{eval_pun_source};
+
+import check.elab.lower_r7_wire_kernel.{run_r7_kernel_step};
+
+import check.elab.lower_show_kernel.{emit_kernel_show};
+
+import check.elab.lower_show_zir.{emit_zir_show};
+
+import check.elab.lower_stream.{run_stream_step};
+
 import check.elab.reach.{ElabReachRoots};
+
+import check.elab.zir_to_kernel.{zir_module_to_kernel_oracle};
 
 import check.s4_core.check_facets.{
   MustConsumeDecl,
@@ -133,9 +165,10 @@ elaborate_unit_checked_with_roots(
       #ok(zir_res) -> match validate_module(zir_res.module) {
         #err(ze) -> #err(#zir(ze)),
         #ok -> {
-          mc_decls = append_mc_decls(
-            collect_unit_must_consume_decls(ast, top_decls, interner),
-            extra_must_consume,
+          mc_decls = append_builtin_store_txn_must_consume(
+            append_mc_decls(collect_unit_must_consume_decls(ast, top_decls, interner), extra_must_consume),
+            zir_res.mc_seeds,
+            interner,
           );
           match verify_module_must_consume(zir_res.module, mc_decls, zir_res.mc_seeds) {
             #err(e) -> #err(e),
@@ -145,11 +178,16 @@ elaborate_unit_checked_with_roots(
                 m_final = apply_alias_facts(zir_res.module, rc_plan);
                 match verify_rc_balance(m_final, rc_plan) {
                   #err(re) -> #err(#rcPlan(re)),
-                  #ok -> match lower_unit_to_kernel(ast, top_decls, resolved, typed, interner) {
-                    #err(e) -> #err(e),
-                    #ok(kernel) -> #ok(
-                      ElaboratedUnit(module: m_final, rc_plan:, kernel:, func_ids: zir_res.func_ids),
-                    ),
+                  #ok -> {
+                    k_res = if m_final.ad_sites.len == 0 {
+                      lower_unit_to_kernel(ast, top_decls, resolved, typed, interner)
+                    } else { zir_module_to_kernel_oracle(m_final, interner) };
+                    match k_res {
+                      #err(e) -> #err(e),
+                      #ok(kernel) -> #ok(
+                        ElaboratedUnit(module: m_final, rc_plan:, kernel:, func_ids: zir_res.func_ids),
+                      ),
+                    }
                   },
                 }
               },
@@ -212,6 +250,63 @@ local pick_primary_violation(vs: [ConsumeViolation]) -> ConsumeViolation | #none
     hit' = match vs[i] { #outOfBounds -> hit, v -> match v.kind { #unauthorizedConsumer(_) -> v, _ -> hit } };
   }.hit;
   match unauth { #none -> match vs[0] { #outOfBounds -> #none, v0 -> v0 }, u -> u }
+}
+
+/// Appends the built-in linear `StoreTxn` `mustConsume` contract when any seed carries `StoreTxn`.
+///
+/// Mirrors `crates/zed-check/src/elab/verify.rs::append_builtin_store_txn_must_consume`.
+append_builtin_store_txn_must_consume(
+  mc_decls: [MustConsumeDecl],
+  mc_seeds: [(ValueId, SymId)],
+  interner: StringInterner,
+) -> [MustConsumeDecl] = match interner_get(interner, "StoreTxn") {
+  #none -> mc_decls,
+  tag -> {
+    has_seed = loop i {
+      initial .hit = false;
+      while !hit && i < mc_seeds.len;
+      (_, t) = mc_seeds[i] else #outOfBounds -> (-1, SymId(raw: -1));
+      hit' = t.raw == tag.raw;
+    }.hit;
+    has_decl = loop i {
+      initial .hit = false;
+      while !hit && i < mc_decls.len;
+      hit' = match mc_decls[i] { #outOfBounds -> false, d -> d.resource_tag.raw == tag.raw };
+    }.hit;
+    if !has_seed || has_decl { mc_decls } else {
+      c0: [SymId] = match interner_get(interner, "storeCommit") { #none -> [], c -> [c] };
+      c1 = match interner_get(interner, "storeRollback") { #none -> c0, r -> c0.push(r) };
+      mc_decls.push(
+        MustConsumeDecl(
+          resource_tag: tag,
+          consumers: c1,
+          else_msg: "StoreTxn must be explicitly consumed by `storeCommit` or "
+            ++ "`storeRollback` before scope exit",
+          on_abort: match interner_get(interner, "storeRollback") { #none -> #none, s -> #some(s) },
+          decl_span: span_synthetic(),
+        ),
+      )
+    }
+  },
+};
+
+/// Anchors every Wave 1/2 elaboration submodule transitively from `check.elab.verify`.
+elab_delta_anchor_count() -> int {
+  _ = emit_zir_is_any_atom;
+  _ = emit_kernel_is_any_atom;
+  _ = run_kkeypath_step;
+  _ = run_kremap_expr_step;
+  _ = plan_kcoll_prim;
+  _ = pending_ad_state_new;
+  _ = nested_map_zir_type;
+  _ = register_ffi_decls_and_exports;
+  _ = classify_prelude_linalg_op;
+  _ = eval_pun_source;
+  _ = run_r7_kernel_step;
+  _ = emit_kernel_show;
+  _ = emit_zir_show;
+  _ = run_stream_step;
+  14
 }
 
 /// Maps a ZIR `ConsumeViolationKind` to its canonical human-readable reason string.

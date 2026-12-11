@@ -230,7 +230,7 @@ local finish_inner_loop(lt: LoopTransfer) -> LoopTransfer = if lt.inner_frames.l
   }
 };
 
-/// Dispatches one [NestedTask] for `check.gen.single_write.transfer`.
+/// Dispatches one `NestedTask` for `check.gen.single_write.transfer`.
 ///
 /// ## Params
 /// - [lt]: Active `LoopTransfer`.

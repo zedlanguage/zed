@@ -1,0 +1,111 @@
+//! Iterative `zed-kernel` lowering for `R7-01/rt-compile`, `R7-03b/user-grammar`, and `R7-03b/persist-store`.
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_r7_wire_kernel.rs
+
+import kernel.term.{term_alloc_spanned};
+
+import kernel.value_types.{TermId, val_int, val_str};
+
+import num.int.{int_from_zed};
+
+import span.types.{Span};
+
+import check.elab.kernel_bridge_step.{KernelLowerer, drain_terms};
+
+import check.elab.lower_r7_wire.{
+  DEFAULT_RT_COMPILE_MEM_LIMIT,
+  DEFAULT_RT_COMPILE_WORK_LIMIT,
+  GrammarOpKind,
+  StoreOpKind,
+  grammar_op_is_binary,
+  store_op_kind_code,
+};
+
+/// Kernel worklist step for `R7` runtime compile, user-grammar, and persistent store ops.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_r7_wire_kernel.rs::KR7Step`.
+type KR7Step = #rtCompile(int, bool, bool, int, Span)
+  | #grammar(GrammarOpKind, int, bool, Span)
+  | #store(StoreOpKind, int, Span);
+
+/// Allocates a kernel integer literal term.
+local kint(ctx: KernelLowerer, n: int, span: Span) -> (KernelLowerer, TermId) {
+  (va1, iv) = val_int(ctx.va, int_from_zed(n));
+  (ar1, t) = term_alloc_spanned(ctx.arena, #lit(iv), span);
+  (ctx with { va = va1, arena = ar1 }, t)
+}
+
+/// Finishes one [KR7Step] on the `zed-kernel` lowering value stack.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_r7_wire_kernel.rs::run_r7_kernel_step`.
+run_r7_kernel_step(ctx: KernelLowerer, step: KR7Step, vals: [TermId]) -> (
+  KernelLowerer,
+  [TermId],
+) = match step {
+  #rtCompile(target_fid, has_work, has_mem, static_count, span) -> {
+    pop_n = (if has_work then 1 else 0) + (if has_mem then 1 else 0) + 1 + static_count;
+    (v_rest, drained) = drain_terms(vals, pop_n);
+    (c1, work_t, p1) = if has_work { (ctx, drained[0] else #outOfBounds -> TermId(raw: 0), 1) } else {
+      (ca, wt) = kint(ctx, DEFAULT_RT_COMPILE_WORK_LIMIT, span);
+      (ca, wt, 0)
+    };
+    (c2, mem_t, p2) = if has_mem { (c1, drained[p1] else #outOfBounds -> TermId(raw: 0), p1 + 1) } else {
+      (ca, mt) = kint(c1, DEFAULT_RT_COMPILE_MEM_LIMIT, span);
+      (ca, mt, p1)
+    };
+    target_t = drained[p2] else #outOfBounds -> TermId(raw: 0);
+    (c3, fid_t) = kint(c2, target_fid, span);
+    rest_args = drained.slice(p2 + 1, drained.len);
+    (ar1, out) = term_alloc_spanned(
+      c3.arena,
+      #prim(#rtCompile, [fid_t, work_t, mem_t, target_t] ++ rest_args),
+      span,
+    );
+    (c3 with { arena = ar1 }, v_rest.push(out))
+  },
+  #grammar(kind, rule_idx, has_delim, span) -> {
+    pop_n = if has_delim then 2 else 1;
+    (v_rest, drained) = drain_terms(vals, pop_n);
+    payload_t = drained[0] else #outOfBounds -> TermId(raw: 0);
+    (c1, rule_t) = kint(ctx, rule_idx, span);
+    (c2, bin_t) = kint(c1, if grammar_op_is_binary(kind) then 1 else 0, span);
+    (c3, out) = match kind {
+      #parseText -> {
+        (ar1, t) = term_alloc_spanned(c2.arena, #prim(#grammarParse, [rule_t, bin_t, payload_t]), span);
+        (c2 with { arena = ar1 }, t)
+      },
+      #parseBytes -> {
+        (ar1, t) = term_alloc_spanned(c2.arena, #prim(#grammarParse, [rule_t, bin_t, payload_t]), span);
+        (c2 with { arena = ar1 }, t)
+      },
+      #serializeText -> {
+        (ar1, t) = term_alloc_spanned(c2.arena, #prim(#grammarSerialize, [rule_t, bin_t, payload_t]), span);
+        (c2 with { arena = ar1 }, t)
+      },
+      #serializeBytes -> {
+        (ar1, t) = term_alloc_spanned(c2.arena, #prim(#grammarSerialize, [rule_t, bin_t, payload_t]), span);
+        (c2 with { arena = ar1 }, t)
+      },
+      #parseRecover -> {
+        (ca, delim_t) = if has_delim { (c2, drained[1] else #outOfBounds -> TermId(raw: 0)) } else {
+          (va1, sv) = val_str(c2.va, "\n");
+          (ar1, stt) = term_alloc_spanned(c2.arena, #lit(sv), span);
+          (c2 with { va = va1, arena = ar1 }, stt)
+        };
+        (ar2, t) = term_alloc_spanned(
+          ca.arena,
+          #prim(#grammarParseRecover, [rule_t, bin_t, payload_t, delim_t]),
+          span,
+        );
+        (ca with { arena = ar2 }, t)
+      },
+    };
+    (c3, v_rest.push(out))
+  },
+  #store(kind, arg_count, span) -> {
+    (v_rest, args) = drain_terms(vals, arg_count);
+    (c1, op_t) = kint(ctx, store_op_kind_code(kind), span);
+    (ar1, out) = term_alloc_spanned(c1.arena, #prim(#storeOp, [op_t] ++ args), span);
+    (c1 with { arena = ar1 }, v_rest.push(out))
+  },
+};

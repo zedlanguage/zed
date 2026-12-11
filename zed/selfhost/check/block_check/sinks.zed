@@ -15,27 +15,58 @@ import syntax.ast.{arena_expr};
 
 import syntax.ast.ids.{ExprId};
 
-/// Returns `true` when [name] is a built-in external write sink (`print`, `println`, `eprint`, `eprintln`,
-/// `write`, `log`, `panic`, `abort`).
+/// Canonical built-in void statement-only external write-sink names used by Form 0 block classification.
+///
+/// Mirrors `crates/zed-check/src/effects/direct.rs::is_builtin_void_sink_name` (excludes value-returning
+/// Phase-2 port operations `writeFile`, `storeCommit`, `storeRollback`).
+///
+/// ## Params
+/// - [name]: Callee name string.
+///
+/// ## Returns
+/// `true` for built-in void statement-only write sinks.
+is_builtin_void_sink_name(name: Utf8String) -> bool = name == "print"
+  || name == "println"
+  || name == "eprint"
+  || name == "eprintln"
+  || name == "write"
+  || name == "flush"
+  || name == "close"
+  || name == "deleteFile"
+  || name == "removeFile"
+  || name == "mkdir"
+  || name == "rmdir"
+  || name == "renameFile"
+  || name == "storeWrite"
+  || name == "store_open"
+  || name == "store_begin"
+  || name == "store_put"
+  || name == "store_delete"
+  || name == "store_commit"
+  || name == "store_rollback"
+  || name == "store_checkpoint"
+  || name == "store_migrate"
+  || name == "store_close"
+  || name == "commit"
+  || name == "rollback";
+
+/// Returns `true` when [name] is a built-in external write sink (`is_builtin_write_sink_name`).
 ///
 /// ## Params
 /// - [name]: Callee name string.
 ///
 /// ## Returns
 /// `true` for built-in write sinks.
-is_builtin_write_sink_name(name: Utf8String) -> bool = name == "print"
-  || name == "println"
-  || name == "eprint"
-  || name == "eprintln"
-  || name == "write"
+is_builtin_write_sink_name(name: Utf8String) -> bool = is_builtin_void_sink_name(name)
   || name == "writeFile"
-  || name == "appendFile"
-  || name == "removeFile"
-  || name == "createDir"
-  || name == "log"
-  || name == "logInfo"
-  || name == "logWarn"
-  || name == "logError";
+  || name == "storeDelete"
+  || name == "storeCommit"
+  || name == "storeRollback"
+  || name == "storePut"
+  || name == "logWrite"
+  || name == "netTcpSend"
+  || name == "netUdpSendTo"
+  || name == "netClose";
 
 /// Returns `true` when [callee] resolves to a prelude builtin or is unresolved.
 ///
@@ -92,7 +123,7 @@ is_builtin_void_sink_method(interner: StringInterner, method: SymId) -> bool = m
   method,
 ) {
   #none -> false,
-  m -> is_builtin_write_sink_name(m) || m == "send" || m == "emit",
+  m -> is_builtin_void_sink_name(m) || m == "send" || m == "emit",
 };
 
 /// Returns `true` when [callee] is a built-in void sink free function call.
@@ -110,7 +141,7 @@ is_builtin_void_sink_call(inputs: CheckInputs, callee: ExprId) -> bool = match a
   #name(sym) -> is_builtin_or_unresolved_callee(inputs.resolved, callee)
     && match interner_resolve(inputs.interner, sym) {
       #none -> false,
-      n -> is_builtin_write_sink_name(n) || n == "emit",
+      n -> is_builtin_void_sink_name(n) || n == "emit",
     },
   _ -> false,
 };

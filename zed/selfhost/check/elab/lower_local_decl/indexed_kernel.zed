@@ -15,7 +15,7 @@ import span.types.{Span};
 
 import check.elab.lower_local_decl.indexed_sched.{AxisBound};
 
-/// Emits a kernel `Term::Fam` over constant integer interval `[ab.lo ..< ab.hi_excl)` binding [ab.var].
+/// Emits a kernel `Term::Fam` over constant integer interval `[ab.lo ..< ab.hi_excl)` binding `ab.var`.
 ///
 /// Mirrors `lower_kindexed_1d` in `indexed_kernel.rs`.
 ///

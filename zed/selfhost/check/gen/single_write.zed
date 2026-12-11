@@ -209,7 +209,7 @@ local push_stmt_discover_tasks(
   #error -> work,
 };
 
-/// Builds a [LoopEntry] for discovered loop [loop_id] without capturing [active_outer] variables.
+/// Builds a `LoopEntry` for discovered loop [loop_id] without capturing [active_outer] variables.
 local build_loop_entry(
   env: CheckEnv,
   inputs: CheckInputs,

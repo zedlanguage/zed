@@ -252,7 +252,7 @@ check_indexed_def_boundaries(
   if !state.self_recursive { (e1, check_1d_boundary_coverage([], []), []) } else {
     (prior_const, prior_sym) = collect_prior_1d_pieces(gen_tbl, state.name);
     all_const = const_bounds ++ prior_const;
-    use_const_fast = match dom_iv { #none -> false, iv -> match iv.lo.sym { #none -> true, _ -> false } }
+    use_const_fast = match dom_lo { #none -> false, lo -> match lo.sym { #none -> true, _ -> false } }
       && all_sym_boxes_const(sym_bounds)
       && all_sym_boxes_const(prior_sym);
     (e_sc, cr, sd) = scan_1d_self_reads(

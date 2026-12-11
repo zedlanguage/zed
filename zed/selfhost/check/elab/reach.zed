@@ -26,6 +26,8 @@ import syntax.ast.ids.{DeclId, ExprId};
 
 import check.elab.{build_binder_index, match_call_args, unwrap_annotated};
 
+import check.elab.lower_ad_fin.{collect_ad_companion_math_defs};
+
 import check.elab.reach_walk.{push_indexed_def_exprs, push_live_expr_children};
 
 import check.s4_core.ast_walk.{resolved_decl_def, resolved_expr_res};
@@ -116,32 +118,21 @@ local annots_has_export(interner: StringInterner, annots: [Annot]) -> bool = loo
   };
 }.hit;
 
-/// Computes the exact transitive set of live top-level declarations reachable from [roots] in strictly
-/// iterative `O(V + E)` time, skipping statically dead branches.
+/// Computes live top-level declarations reachable from [roots], optionally retaining AD companion math defs.
 ///
 /// Mirrors `crates/zed-check/src/elab/reach.rs::compute_live_top_decls`.
-///
-/// ## Params
-/// - [ast]: Parsed AST arena.
-/// - [top_decls]: Unit top-level declaration handles.
-/// - [resolved]: Resolved unit tables.
-/// - [typed]: Checked `TypedUnit`.
-/// - [interner]: Symbol interner.
-/// - [roots]: Active [ElabReachRoots] policy.
-///
-/// ## Returns
-/// Computed [ElabReachSummary].
-compute_live_top_decls(
+compute_live_top_decls_with_ad(
   ast: AstArena,
   top_decls: [DeclId],
   resolved: ResolvedUnit,
   typed: TypedUnit,
   interner: StringInterner,
   roots: ElabReachRoots,
+  has_ad_calls: bool,
 ) -> ElabReachSummary {
   idx = index_top_decls(ast, top_decls, resolved, typed, interner);
   total = idx.all_callable_defs.len;
-  (seed_defs, seed_exprs, fallback) = select_seed_roots(idx, roots);
+  (seed_defs0, seed_exprs, fallback) = select_seed_roots(idx, roots);
   if fallback {
     all_set = loop i {
       initial .s: Set(int) = Set();
@@ -157,6 +148,9 @@ compute_live_top_decls(
       kept_all_fallback: true,
     )
   } else {
+    seed_defs = if has_ad_calls {
+      seed_defs0 ++ collect_ad_companion_math_defs(idx.all_callable_defs, resolved, interner)
+    } else { seed_defs0 };
     live = trace_live_defs(ast, resolved, typed, idx, seed_defs, seed_exprs);
     live_cnt = loop i {
       initial .c = 0;
@@ -176,6 +170,27 @@ compute_live_top_decls(
     )
   }
 }
+
+/// Computes the exact transitive set of live top-level declarations reachable from [roots] in strictly
+/// iterative `O(V + E)` time, skipping statically dead branches.
+///
+/// Mirrors `crates/zed-check/src/elab/reach.rs::compute_live_top_decls`.
+compute_live_top_decls(
+  ast: AstArena,
+  top_decls: [DeclId],
+  resolved: ResolvedUnit,
+  typed: TypedUnit,
+  interner: StringInterner,
+  roots: ElabReachRoots,
+) -> ElabReachSummary = compute_live_top_decls_with_ad(
+  ast,
+  top_decls,
+  resolved,
+  typed,
+  interner,
+  roots,
+  false,
+);
 
 /// Builds a [TopDeclIndex] in one linear pass over [top_decls].
 local index_top_decls(

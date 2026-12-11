@@ -278,7 +278,7 @@ local compute_break_levels(input: BreakDagInput) -> ([int], int, bool) {
   (solved.lvl.slice(brk_base, total), solved.mx, acyclic)
 }
 
-/// Propagates minimum checkpoint levels backward across [bindings] in reverse topological order.
+/// Propagates minimum checkpoint levels backward across `input.bindings` in reverse topological order.
 local propagate_binding_levels(input: BreakDagInput, break_levels: [int], bind_order: [NodeId]) -> (
   [int | #none],
   bool,

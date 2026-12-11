@@ -1,0 +1,194 @@
+//! Env-seeded symbolic UTVPI multi-dimensional boundary collision checking split from
+//! `check.gen.indexed_bounds_1d` (`design/03-04 §4.1–§4.2`).
+//!
+//! Mirrors: crates/zed-check/src/gen/indexed_bounds_1d.rs
+
+import check.gen.boundary_sym.{SymBoundaryBox};
+
+import check.gen.boundary_types.{SymAxisInterval, SymEndpoint, sym_axis_is_empty, sym_ep_const};
+
+import check.s3_core.env.{CheckEnv, CheckInputs};
+
+import domains.constraint.{VarId, utvpi_diff, utvpi_lower, utvpi_upper};
+
+import domains.utvpi.{UtvpiSolver, utvpi_add, utvpi_new, utvpi_solve};
+
+import intern.interner.{SymId};
+
+import span.types.{Span};
+
+import types.arena_node.{arena_get};
+
+/// Returns `true` when any axis in [axes] carries a symbolic endpoint.
+local axes_have_sym(axes: [SymAxisInterval]) -> bool = loop i {
+  initial .h = false;
+  while !h && i < axes.len;
+  h' = match axes[i] { #outOfBounds -> false, a -> a.lo.sym is not #none || a.hi.sym is not #none };
+}.h;
+
+/// Adds one endpoint constraint `y >= ep` ([is_lower]) or `y <= ep` to [sv].
+local add_env_ep(
+  sv: UtvpiSolver,
+  y: VarId,
+  ep: SymEndpoint,
+  is_lower: bool,
+  dims: int,
+  sym_pos: Map(int, int),
+) -> UtvpiSolver {
+  c = match ep.sym {
+    #none -> if is_lower then utvpi_lower(y, ep.off) else utvpi_upper(y, ep.off),
+    s -> {
+      sv_v = VarId(id: dims + (sym_pos.get(s.raw) else #notFound -> 0));
+      if is_lower then utvpi_diff(sv_v, y, 0 - ep.off) else utvpi_diff(y, sv_v, ep.off)
+    },
+  };
+  match utvpi_add(sv, c) { #utAddOk(s1) -> s1, #utAddErr(_) -> sv }
+}
+
+/// Seeds proved `Interval` bounds of free symbolic parameter [s] from [env]/[inputs] into [sv].
+local seed_sym_bounds_from_env(
+  sv: UtvpiSolver,
+  env: CheckEnv,
+  inputs: CheckInputs,
+  s: SymId,
+  v: VarId,
+) -> UtvpiSolver {
+  def_raw = loop i {
+    initial .hit = -1;
+    while i < inputs.resolved.defs.len;
+    ok = match inputs.resolved.defs[i] {
+      #outOfBounds -> false,
+      d -> d.name.raw == s.raw && env.def_types.contains(i),
+    };
+    if ok {
+      hit' = i;
+    };
+  }.hit;
+  if def_raw < 0 { sv } else {
+    match env.def_types.get(def_raw) {
+      #notFound -> sv,
+      ty -> match arena_get(env.arena, ty) {
+        #int(dom) -> match dom.interval {
+          #empty -> sv,
+          #range(lo, hi) -> {
+            sv1 = match lo {
+              #finite(lv) -> match utvpi_add(sv, utvpi_lower(v, lv)) { #utAddOk(x) -> x, #utAddErr(_) -> sv },
+              _ -> sv,
+            };
+            match hi {
+              #finite(hv) -> match utvpi_add(sv1, utvpi_upper(v, hv)) {
+                #utAddOk(x) -> x,
+                #utAddErr(_) -> sv1,
+              },
+              _ -> sv1,
+            }
+          },
+        },
+        _ -> sv,
+      },
+    }
+  }
+}
+
+/// Checks if two symbolic boxes [a] and [b] overlap while seeding parameter intervals from [env]/[inputs].
+local check_sym_box_overlap_env(
+  env: CheckEnv,
+  inputs: CheckInputs,
+  a: [SymAxisInterval],
+  b: [SymAxisInterval],
+) -> [int] | #none {
+  dims = a.len;
+  bad = dims == 0
+    || dims != b.len
+    || loop i {
+      initial .e = false;
+      while !e && i < dims;
+      pa = a[i] else #outOfBounds -> SymAxisInterval(lo: sym_ep_const(0), hi: sym_ep_const(0));
+      pb = b[i] else #outOfBounds -> SymAxisInterval(lo: sym_ep_const(0), hi: sym_ep_const(0));
+      e' = sym_axis_is_empty(pa) || sym_axis_is_empty(pb);
+    }.e;
+  if bad { #none } else {
+    both = a ++ b;
+    col = loop i {
+      initial .syms: [SymId] = [];
+      initial .pos: Map(int, int) = Map();
+      while i < both.len;
+      iv = both[i] else #outOfBounds -> SymAxisInterval(lo: sym_ep_const(0), hi: sym_ep_const(0));
+      (s1, p1) = match iv.lo.sym {
+        #none -> (syms, pos),
+        s -> if pos.contains(s.raw) then (syms, pos) else (syms.push(s), pos.set(s.raw, syms.len)),
+      };
+      (s2, p2) = match iv.hi.sym {
+        #none -> (s1, p1),
+        s -> if p1.contains(s.raw) then (s1, p1) else (s1.push(s), p1.set(s.raw, s1.len)),
+      };
+      syms' = s2;
+      pos' = p2;
+    };
+    sv0 = loop i {
+      initial .sv = utvpi_new(dims + col.syms.len);
+      while i < col.syms.len;
+      s = col.syms[i] else #outOfBounds -> SymId(raw: -1);
+      sv' = seed_sym_bounds_from_env(sv, env, inputs, s, VarId(id: dims + i));
+    }.sv;
+    sv1 = loop ax {
+      initial .sv = sv0;
+      while ax < dims;
+      y = VarId(id: ax);
+      pa = a[ax] else #outOfBounds -> SymAxisInterval(lo: sym_ep_const(0), hi: sym_ep_const(0));
+      pb = b[ax] else #outOfBounds -> SymAxisInterval(lo: sym_ep_const(0), hi: sym_ep_const(0));
+      s1 = add_env_ep(add_env_ep(sv, y, pa.lo, true, dims, col.pos), y, pa.hi, false, dims, col.pos);
+      sv' = add_env_ep(add_env_ep(s1, y, pb.lo, true, dims, col.pos), y, pb.hi, false, dims, col.pos);
+    }.sv;
+    match utvpi_solve(sv1) {
+      #utSol(sol) -> match sol { #utSat(_, model) -> model.slice(0, dims), #utUnsat -> #none },
+      #utRefused(_) -> #none,
+    }
+  }
+}
+
+/// Checks pairwise symbolic multi-dimensional boundary collisions while seeding each free symbolic
+/// parameter's statically proved `Interval` bounds from [env] and [inputs].
+///
+/// Mirrors `crates/zed-check/src/gen/indexed_bounds_1d.rs::check_sym_boundary_collisions_env`.
+///
+/// ## Params
+/// - [env]: Active `CheckEnv`.
+/// - [inputs]: Read-only `CheckInputs`.
+/// - [boundaries]: Symbolic multi-dimensional boundary boxes.
+///
+/// ## Returns
+/// List of `(second_span, witness_coords)` pairs for overlapping symbolic boundaries.
+check_sym_boundary_collisions_env(env: CheckEnv, inputs: CheckInputs, boundaries: [SymBoundaryBox]) -> [(
+  Span,
+  [int],
+)] {
+  any_sym = loop i {
+    initial .h = false;
+    while !h && i < boundaries.len;
+    h' = match boundaries[i] { #outOfBounds -> false, b -> axes_have_sym(b.axes) };
+  }.h;
+  if !any_sym { [] } else {
+    loop j {
+      initial .out: [(Span, [int])] = [];
+      while j < boundaries.len;
+      out' = match boundaries[j] {
+        #outOfBounds -> out,
+        cur -> {
+          cur_sym = axes_have_sym(cur.axes);
+          hit = loop p {
+            initial .w: [int] | #none = #none;
+            while p < j && w is #none;
+            w' = match boundaries[p] {
+              #outOfBounds -> #none,
+              prev -> if cur_sym || axes_have_sym(prev.axes) {
+                check_sym_box_overlap_env(env, inputs, prev.axes, cur.axes)
+              } else { #none },
+            };
+          }.w;
+          match hit { #none -> out, wit -> out.push((cur.span, wit)) }
+        },
+      };
+    }.out
+  }
+}

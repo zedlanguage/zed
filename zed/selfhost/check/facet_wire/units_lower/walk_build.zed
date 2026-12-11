@@ -144,8 +144,8 @@ walk_numeric(st: UnitWalkState, e: ExprId) -> NumericKind | #none = match st.sh.
   ty -> numeric_of_ty(st.sh.typed.arena, ty),
 };
 
-/// Returns a unitless placeholder `QuantityType` in [e]'s numeric carrier.
-walk_placeholder(st: UnitWalkState, e: ExprId) -> QuantityType = match walk_numeric(st, e) {
+/// Returns a unitless default `QuantityType` in [e]'s numeric carrier.
+walk_unitless_qty(st: UnitWalkState, e: ExprId) -> QuantityType = match walk_numeric(st, e) {
   #none -> quantity_unitless(#int),
   nk -> quantity_unitless(nk),
 };
@@ -165,7 +165,7 @@ walk_pop_n(st: UnitWalkState, n: int) -> (UnitWalkState, [UnitVal]) {
 
 /// Pushes an `#opaque` node wrapping [parts], marked unknown iff [e] is numeric.
 walk_opaque(st: UnitWalkState, e: ExprId, parts: [UnitVal]) -> (UnitWalkState, UnitVal) {
-  res_q = walk_placeholder(st, e);
+  res_q = walk_unitless_qty(st, e);
   ids = loop i {
     initial .acc: [UnitExprId] = [];
     while i < parts.len;

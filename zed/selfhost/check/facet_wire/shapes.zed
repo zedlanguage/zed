@@ -18,7 +18,7 @@ import check.s5a_core.types_ops.{resolved_view_def, resolved_view_expr};
 
 import diag.bag.{DiagBag, diag_bag_push};
 
-import diag.model.{DiagDoc, diag_error, diag_with_note};
+import diag.model.{DiagDoc, Label, diag_error, diag_with_note};
 
 import domains.shapes.expr.{SizeVarId};
 
@@ -55,7 +55,42 @@ local SHAPE_EDGE: int = 4;
 /// Shaped parameter entry `(ast_ty, owner_decl)`.
 local struct ShapedParam { ty: AstTypeId, owner: DeclId }
 
+/// Cached shape-mismatch verdict re-pointed at repeated call sites in `O(args)` time.
+local struct CachedShape { slot: int, span: Span, diag: DiagDoc }
+
+/// Canonical cache key encoding `(callee_sym_raw, [(ty_raw, owner_raw), ...])`.
+local shape_cache_key(callee: int, actuals: [ShapedParam | #none]) -> (int, [(int, int)]) {
+  slots = loop i {
+    initial .out: [(int, int)] = [];
+    while i < actuals.len;
+    out' = match actuals[i] {
+      #outOfBounds -> out.push((-1, -1)),
+      #none -> out.push((-1, -1)),
+      sh -> out.push((sh.ty, sh.owner)),
+    };
+  }.out;
+  (callee, slots)
+}
+
+/// Re-points every label at [from] inside [diag] onto [to] for cached repeated calls.
+local respan_shape_diag(diag: DiagDoc, from: Span, to: Span) -> DiagDoc {
+  ls = loop i {
+    initial .out: [Label] = [];
+    while i < diag.labels.len;
+    out' = match diag.labels[i] {
+      #outOfBounds -> out,
+      l -> if l.span.file.raw == from.file.raw
+        && l.span.start.raw == from.start.raw
+        && l.span.end.raw == from.end.raw { out.push(l with { span = to }) } else { out.push(l) },
+    };
+  }.out;
+  diag with { labels = ls }
+}
+
 /// Reports every call whose sized-array arguments cannot unify with the callee's declared parameter shapes.
+///
+/// Caches verdicts by `(callee, actual_shaped_types)` so repeated calls run in `O(args)` time instead of
+/// `O(rank)` (`crates/zed-check/src/facet_wire/shapes.rs`).
 ///
 /// ## Params
 /// - [ast]: Parsed `AstArena`.
@@ -77,21 +112,25 @@ check_call_shapes(
   if indexed.shaped_count == 0 { diags0 } else {
     loop i {
       initial .diags = diags0;
+      initial cache: Map((int, [(int, int)]), CachedShape | #none) = Map();
       while i < ast.exprs.len;
-      diags' = match arena_expr(ast, i) {
+      (nd, nc) = match arena_expr(ast, i) {
         #call(c) -> check_one_call_shape(
           ast,
           resolved,
           interner,
           indexed.fns,
           indexed.shaped,
+          cache,
           i,
           c.callee,
           c.args,
           diags,
         ),
-        _ -> diags,
+        _ -> (diags, cache),
       };
+      diags' = nd;
+      cache' = nc;
     }.diags
   }
 }
@@ -141,28 +180,51 @@ local def_info_of(resolved: ResolvedUnitView, res: Resolution | #none) -> DefInf
   _ -> #none,
 };
 
-/// Checks one call expression [call] against callee's declared sized-array parameter shapes.
+/// Checks one call expression [call] against callee's declared sized-array parameter shapes with caching.
 local check_one_call_shape(
   ast: AstArena,
   resolved: ResolvedUnitView,
   interner: StringInterner,
   fns: Map(int, [Param] | #ambig),
   shaped: Map((int, int, int, int), ShapedParam),
+  cache: Map((int, [(int, int)]), CachedShape | #none),
   call: ExprId,
   callee: ExprId,
   args: [CallArg],
   diags: DiagBag,
-) -> DiagBag = match def_info_of(resolved, resolved_view_expr(resolved, callee)) {
-  #none -> diags,
-  info -> if !info.is_top { diags } else {
+) -> (DiagBag, Map((int, [(int, int)]), CachedShape | #none)) = match def_info_of(
+  resolved,
+  resolved_view_expr(resolved, callee),
+) {
+  #none -> (diags, cache),
+  info -> if !info.is_top { (diags, cache) } else {
     match fns.get(info.name.raw) {
-      #notFound -> diags,
-      #ambig -> diags,
+      #notFound -> (diags, cache),
+      #ambig -> (diags, cache),
       params -> {
         (actuals, spans) = bind_call_actuals(ast, resolved, shaped, call, params, args);
-        match check_unify_actuals(ast, interner, SymId(raw: info.name.raw), params, actuals, spans) {
-          #none -> diags,
-          d -> diag_bag_push(diags, d),
+        any_act = loop j {
+          initial .ok = false;
+          while !ok && j < actuals.len;
+          ok' = match actuals[j] { #outOfBounds -> false, #none -> false, _ -> true };
+        }.ok;
+        if !any_act { (diags, cache) } else {
+          key = shape_cache_key(info.name.raw, actuals);
+          (verdict, cache1) = match cache.get(key) {
+            #notFound -> {
+              v = check_unify_actuals(ast, interner, SymId(raw: info.name.raw), params, actuals, spans);
+              (v, cache.set(key, v))
+            },
+            hit -> (hit, cache),
+          };
+          d1 = match verdict {
+            #none -> diags,
+            c -> {
+              dst_sp = spans[c.slot] else #outOfBounds -> c.span;
+              diag_bag_push(diags, respan_shape_diag(c.diag, c.span, dst_sp))
+            },
+          };
+          (d1, cache1)
         }
       },
     }
@@ -245,12 +307,12 @@ local check_unify_actuals(
   params: [Param],
   actuals: [ShapedParam | #none],
   spans: [Span],
-) -> DiagDoc | #none {
+) -> CachedShape | #none {
   st = loop slot {
     initial u = unifier_new();
     initial c_scope: Map(int, int) = Map();
     initial o_scopes: Map(DeclId, Map(int, int)) = Map();
-    initial .err: DiagDoc | #none = #none;
+    initial .err: CachedShape | #none = #none;
     while slot < actuals.len && err is #none;
     act_opt = actuals[slot] else #outOfBounds -> #none;
     p_ty_opt = match params[slot] { #outOfBounds -> #none, p -> p.ty };
@@ -268,19 +330,17 @@ local check_unify_actuals(
             expected -> match fnd_opt {
               #none -> (u2, cs1, os_next, err),
               found -> match unify_exact_shapes(u2, expected, found, "call argument") {
-                #err(_) -> (
-                  u2,
-                  cs1,
-                  os_next,
-                  build_shape_mismatch_diag(interner, callee, params, slot, expected, found, spans),
-                ),
+                #err(_) -> {
+                  sp = spans[slot] else #outOfBounds -> span_synthetic();
+                  d = build_shape_mismatch_diag(interner, callee, params, slot, expected, found, spans);
+                  (u2, cs1, os_next, CachedShape(slot:, span: sp, diag: d))
+                },
                 #ok(u3, _) -> match unifier_solve(u3) {
-                  #err(_) -> (
-                    u3,
-                    cs1,
-                    os_next,
-                    build_shape_mismatch_diag(interner, callee, params, slot, expected, found, spans),
-                  ),
+                  #err(_) -> {
+                    sp = spans[slot] else #outOfBounds -> span_synthetic();
+                    d = build_shape_mismatch_diag(interner, callee, params, slot, expected, found, spans);
+                    (u3, cs1, os_next, CachedShape(slot:, span: sp, diag: d))
+                  },
                   #ok(_) -> (u3, cs1, os_next, err),
                 },
               },

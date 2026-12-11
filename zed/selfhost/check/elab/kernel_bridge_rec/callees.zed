@@ -20,7 +20,7 @@ import check.s4_core.typed_unit.{TypedUnit};
 ///
 /// ## Fields
 /// - [callees]: Sorted deduplicated `DefId`s referenced directly inside the item body.
-/// - [self_recursive]: `true` when [owner_def] appears in [callees].
+/// - [self_recursive]: `true` when the owning function def appears in [callees].
 struct CalleeDeps { callees: [DefId], self_recursive: bool }
 
 /// Collects all direct `DefId` dependencies referenced inside expression [body] in `O(|body| log |refs|)`.

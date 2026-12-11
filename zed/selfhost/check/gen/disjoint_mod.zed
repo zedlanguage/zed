@@ -164,7 +164,7 @@ local check_cross_modulus_residues(
   }.cols
 };
 
-/// Emits `$O(w)` fail-closed `#assertEmpty` obligations when distinct moduli exceed [MAX_DISTINCT_MODULI].
+/// Emits `$O(w)` fail-closed `#assertEmpty` obligations when distinct moduli exceed `MAX_DISTINCT_MODULI`.
 local emit_modulus_diversity_obligations(
   intervals: [IntervalItem],
   mods: [int],
@@ -319,7 +319,7 @@ local push_narrow_pieces(narrow: [NarrowPiece], iv: IntervalItem, iv_idx: int, m
   }
 }
 
-/// Checks cross-modulus residues and interval-vs-residue disjointness under [MAX_DISTINCT_MODULI].
+/// Checks cross-modulus residues and interval-vs-residue disjointness under `MAX_DISTINCT_MODULI`.
 ///
 /// ## Params
 /// - [intervals]: Sorted interval writers.

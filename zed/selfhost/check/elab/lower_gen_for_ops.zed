@@ -54,7 +54,7 @@ decompose_for_body(ast: AstArena, body_expr: ExprId) -> [ForBodyItem] = match ar
   _ -> [#yieldExpr(body_expr)],
 };
 
-/// Opens a guarded `Gamma` branch pair for a `for ... where guard` filter pushing element [elem_v] only when
+/// Opens a guarded `Gamma` branch pair for a `for ... where guard` filter pushing element `elem_v` only when
 /// [guard_v] is `true`.
 ///
 /// Mirrors `open_for_gamma`.

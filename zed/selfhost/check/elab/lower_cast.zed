@@ -23,6 +23,11 @@ import check.s4_core.ast_walk.{resolved_call_arg_pun};
 
 import check.s4_core.typed_unit.{TypedUnit, typed_def_type, typed_expr_type, typed_selected_pun_entry};
 
+/// Packed metadata carried by `CallFinishKind::Prelude`.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_cast.rs::PreludeCallMeta`.
+struct PreludeCallMeta { arg_is_str: bool, cast_kind: PreludeCastKind | #none, arg_ty: TypeId | #none }
+
 /// Lowering classification for a prelude type-application cast (`int(x)`, `f64(x)`, `f32(x)`,
 /// `Utf8String(x)`).
 ///
@@ -37,7 +42,7 @@ import check.s4_core.typed_unit.{TypedUnit, typed_def_type, typed_expr_type, typ
 /// - [#castF32ToStr]: Runtime conversion from `f32` to `Utf8String`.
 type PreludeCastKind = #identity | #castToInt | #castToF64 | #castToF32 | #castToStr | #castF32ToStr;
 
-/// Resolves the static semantic `TypeId` of an [ArgSource], including label-punned call arguments.
+/// Resolves the static semantic `TypeId` of an `ArgSource`, including label-punned call arguments.
 ///
 /// Mirrors `crates/zed-check/src/elab/lower_cast.rs::resolve_arg_source_type`.
 ///

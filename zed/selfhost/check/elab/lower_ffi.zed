@@ -1,0 +1,331 @@
+//! Elaboration wiring for `@foreign("lib", "sym", ...)` native/isolated import declarations,
+//! `@export("c", ...)` side-table records, and `zed-kernel` oracle bindings (`R7-03a`).
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_ffi.rs
+
+import intern.interner.{StringInterner, SymId, interner_get, interner_resolve_or_empty};
+
+import kernel.term.{term_alloc_spanned};
+
+import kernel.value_types.{val_unit};
+
+import num.float.{CanonF64};
+
+import num.float32.{CanonF32};
+
+import span.types.{Span, span_synthetic, u32_max};
+
+import syntax.ast.{arena_decl, arena_decl_span, arena_ty, arena_type_span};
+
+import syntax.ast.decl_annot.{Annot};
+
+import syntax.ast.expr_ops.{Param};
+
+import syntax.ast.ids.{DeclId};
+
+import syntax.ast.ty_pat.{ArrowParam};
+
+import types.arena_node as tnode;
+
+import types.arena_node.{arena_get};
+
+import zir.builder.{ParamSpec, builder_add_function, param_spec_named};
+
+import zir.facts.{EdgeFact, ZirType, edge_fact_unknown};
+
+import zir.ffi_meta.{ZirCExport, ZirFfiPrim, ZirForeignImport};
+
+import zir.ffi_meta_mod.{builder_record_c_export, builder_record_foreign_import};
+
+import zir.ir_ops.{ConstVal};
+
+import check.elab.{KernelPreambleEntry};
+
+import check.elab.kernel_bridge_step.{KFuncInfo, KernelLowerer, def_sym, kfresh_sym};
+
+import check.elab.lower_expr_step.{ZirLowerer, zir_create_region, zir_emit_const, zir_set_region_results};
+
+import check.elab.lower_ffi_meta.{
+  classify_ast_ffi_prim,
+  collect_foreign_c_symbols,
+  collect_opaque_foreign_structs,
+  extract_atom_named,
+  extract_bool_named,
+  extract_release_sym,
+  extract_str_arg,
+  extract_str_named,
+  find_annot,
+  type_has_facet,
+  type_tree_has_facet,
+  unwrap_decl_annots,
+};
+
+import check.elab.lower_ty.{lower_type_to_edge_fact};
+
+import check.s4_core.ast_walk.{resolved_decl_def};
+
+import check.s4_core.typed_unit.{typed_def_type};
+
+import check.s4_core.zir_step_types.{FuncMeta};
+
+/// Returns a default `ConstVal` matching [ty] for foreign import wrapper bodies.
+local default_const_for(ty: ZirType) -> ConstVal = match ty {
+  #unit -> #unit,
+  #bool -> #bool(false),
+  #int -> #int(0),
+  #f64 -> #f64(CanonF64(bits: 0)),
+  #f32 -> #f32(CanonF32(bits: 0)),
+  _ -> #unit,
+};
+
+/// Returns raw atom ID for [name] in [interner], or `u32_max()` when absent.
+local opt_atom_raw(interner: StringInterner, name: Utf8String) -> int = match interner_get(interner, name) {
+  #none -> u32_max(),
+  s -> s.raw,
+};
+
+/// Lowered parameter metadata for one `@foreign` signature.
+local struct LoweredForeignParams {
+  param_specs: [ParamSpec],
+  param_facts: [EdgeFact],
+  ast_params: [Param],
+  ffi_params: [ZirFfiPrim],
+  param_consumes: [bool],
+}
+
+/// Lowers arrow parameters of a `@foreign` signature into ZIR and FFI metadata vectors.
+local lower_foreign_params(
+  ctx: ZirLowerer,
+  params: [ArrowParam],
+  fn_param_tys: [tnode.TypeId],
+  opaque_structs: Set(int),
+  span: Span,
+) -> LoweredForeignParams {
+  built = loop i {
+    initial .ps: [ParamSpec] = [];
+    initial .pf: [EdgeFact] = [];
+    initial .ap: [Param] = [];
+    initial .fp: [ZirFfiPrim] = [];
+    initial .pc: [bool] = [];
+    while i < params.len;
+    (ps1, pf1, ap1, fp1, pc1) = match params[i] {
+      #outOfBounds -> (ps, pf, ap, fp, pc),
+      p -> {
+        pname = match p.name { #none -> SymId(raw: bitOr(4026531840, i)), s -> s };
+        pspan = arena_type_span(ctx.ast, p.ty) else #none -> span;
+        pfact = match fn_param_tys[i] {
+          #outOfBounds -> edge_fact_unknown(),
+          t -> lower_type_to_edge_fact(ctx.typed.arena, t),
+        };
+        (
+          ps.push(param_spec_named(pname, pfact)),
+          pf.push(pfact),
+          ap.push(Param(name: pname, ty: p.ty, default: #none, span: pspan)),
+          fp.push(classify_ast_ffi_prim(ctx.ast, p.ty, ctx.interner, opaque_structs)),
+          pc.push(type_has_facet(ctx.ast, p.ty, ctx.interner, "consumes")),
+        )
+      },
+    };
+    ps' = ps1;
+    pf' = pf1;
+    ap' = ap1;
+    fp' = fp1;
+    pc' = pc1;
+  };
+  LoweredForeignParams(
+    param_specs: built.ps,
+    param_facts: built.pf,
+    ast_params: built.ap,
+    ffi_params: built.fp,
+    param_consumes: built.pc,
+  )
+}
+
+/// Registers one `@foreign` declaration and its `ZirForeignImport` side-table entry on [ctx].
+local register_foreign_decl(
+  ctx: ZirLowerer,
+  annot: Annot,
+  inner_id: DeclId,
+  live_defs: Set(int) | #none,
+  opaque_structs: Set(int),
+  foreign_c_syms: Map(int, Utf8String),
+) -> ZirLowerer = match arena_decl(ctx.ast, inner_id) {
+  #signature(sg) -> match resolved_decl_def(ctx.resolved, inner_id) {
+    #none -> ctx,
+    def_id -> {
+      is_live = match live_defs { #none -> true, ld -> ld.contains(def_id.raw) };
+      if !is_live || ctx.func_ids.contains(def_id.raw) { ctx } else {
+        match arena_ty(ctx.ast, sg.ty) {
+          #arrow(ar) -> {
+            span = arena_decl_span(ctx.ast, inner_id) else #none -> span_synthetic();
+            (fn_params, fn_ret) = match typed_def_type(ctx.typed, def_id) {
+              #none -> ([], ctx.typed.arena.any),
+              tid -> match arena_get(ctx.typed.arena, tid) {
+                #fnTy(ps, r) -> (ps, r),
+                _ -> ([], ctx.typed.arena.any),
+              },
+            };
+            lp = lower_foreign_params(ctx, ar.params, fn_params, opaque_structs, span);
+            ret_fact = lower_type_to_edge_fact(ctx.typed.arena, fn_ret);
+            (c1, body_rid, p_vids) = zir_create_region(ctx, #function, lp.param_specs);
+            (c2, rv) = zir_emit_const(c1, body_rid, default_const_for(ret_fact.ty), ret_fact, span);
+            c3 = zir_set_region_results(c2, body_rid, [rv]);
+            match builder_add_function(c3.builder, sg.name, body_rid, false, span) {
+              #err(ze) -> c3 with { err = #zir(ze) },
+              (b1, fid) -> {
+                lib = extract_str_arg(c3.ast, annot.args, 0, c3.interner) else #none -> "c";
+                csym = extract_str_arg(c3.ast, annot.args, 1, c3.interner)
+                  else #none -> interner_resolve_or_empty(c3.interner, sg.name);
+                iso = (extract_atom_named(c3.ast, annot.args, "isolate", c3.interner) else #none -> "")
+                  == "process"
+                  || extract_bool_named(c3.ast, annot.args, "isolated", c3.interner) == true;
+                imp = ZirForeignImport(
+                  func: fid,
+                  library: lib,
+                  symbol: csym,
+                  isolated: iso,
+                  commutes_all: type_tree_has_facet(c3.ast, ar.ret, c3.interner, "commutes"),
+                  params: lp.ffi_params,
+                  param_consumes: lp.param_consumes,
+                  ret: classify_ast_ffi_prim(c3.ast, ar.ret, c3.interner, opaque_structs),
+                  ret_must_consume: type_tree_has_facet(c3.ast, ar.ret, c3.interner, "mustConsume"),
+                  release_symbol: extract_release_sym(c3.ast, ar.ret, c3.interner, foreign_c_syms),
+                  lost_atom: opt_atom_raw(c3.interner, "lost"),
+                  signal_atom: opt_atom_raw(c3.interner, "signal"),
+                  exit_atom: opt_atom_raw(c3.interner, "exit"),
+                  none_atom: opt_atom_raw(c3.interner, "none"),
+                );
+                b2 = builder_record_foreign_import(b1, imp);
+                meta = FuncMeta(
+                  func_id: fid,
+                  body_rid:,
+                  param_vids: p_vids,
+                  param_facts: lp.param_facts,
+                  ret_fact:,
+                  ast_params: lp.ast_params,
+                  is_method: false,
+                  body_expr: -1,
+                );
+                c3 with {
+                  builder = b2,
+                  func_ids = c3.func_ids.set(def_id.raw, fid),
+                  func_metas = c3.func_metas.set(def_id.raw, meta),
+                }
+              },
+            }
+          },
+          _ -> ctx,
+        }
+      }
+    },
+  },
+  _ -> ctx,
+};
+
+/// Records one `@export("c", ...)` side-table entry on [ctx].
+local register_c_export_meta(
+  ctx: ZirLowerer,
+  annot: Annot,
+  inner_id: DeclId,
+) -> ZirLowerer = match arena_decl(ctx.ast, inner_id) {
+  #function(f) -> match resolved_decl_def(ctx.resolved, inner_id) {
+    #none -> ctx,
+    def_id -> match ctx.func_ids.get(def_id.raw) {
+      #notFound -> ctx,
+      fid -> {
+        exp = ZirCExport(
+          func: fid,
+          c_symbol: extract_str_named(ctx.ast, annot.args, "name", ctx.interner) else #none -> "",
+          zed_name: interner_resolve_or_empty(ctx.interner, f.name),
+          arena_mode: extract_bool_named(ctx.ast, annot.args, "arena", ctx.interner) == true,
+        );
+        ctx with { builder = builder_record_c_export(ctx.builder, exp) }
+      },
+    },
+  },
+  _ -> ctx,
+};
+
+/// Registers ZIR functions and `ZirForeignImport` metadata for all live `@foreign` signatures, plus
+/// `ZirCExport` side-table entries for all live `@export("c")` functions.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_ffi.rs::register_ffi_decls_and_exports`.
+register_ffi_decls_and_exports(
+  ctx: ZirLowerer,
+  top_decls: [DeclId],
+  live_defs: Set(int) | #none,
+) -> ZirLowerer {
+  opaque_structs = collect_opaque_foreign_structs(ctx.ast, top_decls, ctx.interner);
+  foreign_c_syms = collect_foreign_c_symbols(ctx.ast, top_decls, ctx.interner);
+  loop i {
+    initial .c = ctx;
+    while i < top_decls.len;
+    did = top_decls[i] else #outOfBounds -> -1;
+    (annots, inner) = unwrap_decl_annots(c.ast, did);
+    c1 = match find_annot(annots, c.interner, "foreign") {
+      #none -> c,
+      fa -> register_foreign_decl(c, fa, inner, live_defs, opaque_structs, foreign_c_syms),
+    };
+    c' = match find_annot(annots, c1.interner, "export") {
+      #none -> c1,
+      ea -> register_c_export_meta(c1, ea, inner),
+    };
+  }.c
+}
+
+/// Registers callable lambdas for `@foreign` signatures in `KernelLowerer`.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_ffi.rs::collect_kernel_decls_and_ffi`.
+collect_kernel_decls_and_ffi(ctx: KernelLowerer, top_decls: [DeclId]) -> KernelLowerer {
+  loop i {
+    initial .c = ctx;
+    while i < top_decls.len;
+    did = top_decls[i] else #outOfBounds -> -1;
+    (annots, inner) = unwrap_decl_annots(c.ast, did);
+    c' = if find_annot(annots, c.interner, "foreign") is not #none {
+      match arena_decl(c.ast, inner) {
+        #signature(sg) -> match resolved_decl_def(c.resolved, inner) {
+          #none -> c,
+          def_id -> match arena_ty(c.ast, sg.ty) {
+            #arrow(ar) -> {
+              span = arena_decl_span(c.ast, inner) else #none -> span_synthetic();
+              built = loop j {
+                initial .cc = c;
+                initial .sp: [Param] = [];
+                initial .lp: [SymId] = [];
+                while j < ar.params.len;
+                (cc1, sp1, lp1) = match ar.params[j] {
+                  #outOfBounds -> (cc, sp, lp),
+                  p -> {
+                    pname = match p.name { #none -> SymId(raw: bitOr(4026531840, j)), s -> s };
+                    (cc_n, lsym) = kfresh_sym(cc);
+                    pspan = arena_type_span(cc_n.ast, p.ty) else #none -> span;
+                    (cc_n, sp.push(Param(name: pname, ty: p.ty, default: #none, span: pspan)), lp.push(lsym))
+                  },
+                };
+                cc' = cc1;
+                sp' = sp1;
+                lp' = lp1;
+              };
+              (va1, uv) = val_unit(built.cc.va);
+              (ar1, bt) = term_alloc_spanned(built.cc.arena, #lit(uv), span);
+              (ar2, lam) = term_alloc_spanned(ar1, #lambda(built.lp, bt), span);
+              fsym = def_sym(def_id);
+              info = KFuncInfo(name: sg.name, params: built.sp, is_method: false, body: 0, span:);
+              built.cc with {
+                va = va1,
+                arena = ar2,
+                scope_syms = built.cc.scope_syms.set(sg.name.raw, fsym),
+                preamble = built.cc.preamble.push(KernelPreambleEntry(sym: fsym, value: lam)),
+                def_terms = built.cc.def_terms.set(def_id.raw, lam),
+                func_infos = built.cc.func_infos.set(def_id.raw, info),
+              }
+            },
+            _ -> c,
+          },
+        },
+        _ -> c,
+      }
+    } else { c };
+  }.c
+}

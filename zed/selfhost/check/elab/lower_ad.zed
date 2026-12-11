@@ -1,0 +1,128 @@
+//! Iterative ZIR elaboration state and call-completion helpers for checked surface AD and symbolic
+//! differentiation call sites (`jvp`, `vjp`, `grad`, `hvp`, `diff`, `simplify`, `expand`, `R6-02b`).
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_ad.rs
+
+import intern.interner.{SymId};
+
+import span.types.{Span};
+
+import syntax.ast.expr_ops.{Param};
+
+import syntax.ast.ids.{ExprId};
+
+import zir.facts.{EdgeFact, ZirType, edge_fact_typed};
+
+import zir.ir_ids.{FuncId, RegionId, ValueId};
+
+import check.elab.lower_ad_fin.{AdSurfaceKind, PendingAdElab, emit_min_max_gamma};
+
+import check.elab.lower_expr_step.{ZirLowerer, zir_emit_apply};
+
+/// Invocation mode for a surface AD or symbolic differentiation call site.
+///
+/// Mirrors `crates/zed-check/src/ad/wire.rs::AdInvokeMode`.
+type AdInvokeMode = #directApply | #returnClosure | #vjpPair;
+
+/// Call-completion payload for a surface AD or symbolic call site.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_ad.rs::AdCallFinish`.
+struct AdCallFinish {
+  ad_fid: FuncId,
+  primal_fid: FuncId,
+  mode: AdInvokeMode,
+  ad_param_facts: [EdgeFact],
+  ad_ret_fact: EdgeFact,
+  primal_ret_fact: EdgeFact,
+}
+
+/// Deferred inline lambda lifted into a top-level ZIR function for AD primal differentiation.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_ad.rs::PendingInlineLambda`.
+struct PendingInlineLambda {
+  body_rid: RegionId,
+  param_vids: [ValueId],
+  ast_params: [Param],
+  body_expr: ExprId,
+}
+
+/// Deferred AD/symbolic elaboration queues attached to `ZirLowerer`.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_ad.rs::PendingAdState`.
+struct PendingAdState {
+  entries: [PendingAdElab],
+  by_call: Map(ExprId, FuncId),
+  inline_lambdas: [PendingInlineLambda],
+  lambda_funcs: Map(ExprId, FuncId),
+  min_max_funcs: Map((bool, int), FuncId),
+  next_synth_sym: int,
+}
+
+/// Creates an empty [PendingAdState].
+pending_ad_state_new() -> PendingAdState = PendingAdState(
+  entries: [],
+  by_call: Map(),
+  inline_lambdas: [],
+  lambda_funcs: Map(),
+  min_max_funcs: Map(),
+  next_synth_sym: 0,
+);
+
+/// Allocates a deterministic synthetic symbol in the AD namespace (`0x7000_0000 + seq`).
+pending_ad_fresh_name(st: PendingAdState) -> (PendingAdState, SymId) {
+  sym = SymId(raw: 1879048192 + st.next_synth_sym);
+  (st with { next_synth_sym = st.next_synth_sym + 1 }, sym)
+}
+
+/// Records one pending AD elaboration entry and maps [call_id] -> [ad_fid].
+pending_ad_push(
+  st: PendingAdState,
+  call_id: ExprId,
+  ad_fid: FuncId,
+  primal_fid: FuncId,
+  kind: AdSurfaceKind,
+  axis: int,
+) -> PendingAdState {
+  entry = PendingAdElab(
+    ad_fid:,
+    primal_fid:,
+    kind:,
+    axis:,
+    use_reals: false,
+    kinks_zero: false,
+    checkpoints: #none,
+    steps: #none,
+  );
+  st with { entries = st.entries.push(entry), by_call = st.by_call.set(call_id, ad_fid) }
+}
+
+/// Computes the tangent ZIR type corresponding to primal type [ty].
+tangent_zir_type_local(ty: ZirType) -> ZirType = match ty {
+  #f64 -> #f64,
+  #f32 -> #f32,
+  #tuple(xs) -> #tuple(
+    loop i {
+      initial .acc: [ZirType] = [];
+      while i < xs.len;
+      acc' = match xs[i] { #outOfBounds -> acc, t -> acc.push(tangent_zir_type_local(t)) };
+    }.acc,
+  ),
+  #array(el) -> #array(tangent_zir_type_local(el)),
+  _ -> #f64,
+};
+
+/// Completes a direct AD call site by emitting a direct `#apply` to `fin.ad_fid`.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_ad.rs::finish_ad_call`.
+finish_ad_call(ctx: ZirLowerer, fin: AdCallFinish, args: [ValueId], span: Span) -> (ZirLowerer, ValueId) {
+  zir_emit_apply(ctx, ctx.cur_region, #direct(fin.ad_fid), args, fin.ad_ret_fact, span)
+}
+
+/// Re-export helper forwarding to `emit_min_max_gamma` matching `lower_ad.rs`.
+ad_emit_min_max(ctx: ZirLowerer, is_min: bool, a: ValueId, b: ValueId, ret_fact: EdgeFact, span: Span) -> (
+  ZirLowerer,
+  ValueId,
+) = emit_min_max_gamma(ctx, is_min, a, b, ret_fact, span);
+
+/// Builds a default tangent `EdgeFact` for [ty].
+ad_tangent_fact(ty: ZirType) -> EdgeFact = edge_fact_typed(tangent_zir_type_local(ty));

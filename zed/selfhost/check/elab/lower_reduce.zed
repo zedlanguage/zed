@@ -3,6 +3,8 @@
 //!
 //! Mirrors: crates/zed-check/src/elab/lower_reduce.rs
 
+import intern.interner.{SymId, interner_get};
+
 import syntax.ast.{AstArena, arena_expr};
 
 import syntax.ast.expr_ops.{BinOp};
@@ -31,6 +33,12 @@ import check.elab.lower_expr_step.{
   zir_emit_theta,
   zir_set_region_results,
 };
+
+import check.elab.reduce_par_lower.{ParFoldEmitCfg, emit_zir_par_fold, plan_zir_par_fold, type_matches_atom};
+
+import check.elab.reduce_plan.{SurfaceFoldPolicy};
+
+import check.s4_core.typed_unit.{typed_expr_type};
 
 import check.s4_core.util.{get_int_or};
 
@@ -63,6 +71,35 @@ unwrap_op_func(ast: AstArena, rhs: ExprId) -> BinOp | #none = match arena_expr(a
   #annotated(an) -> unwrap_op_func(ast, an.expr),
   _ -> #none,
 };
+
+/// Emits a policy-directed `#parFold` reduction when eligible, falling back to structured `Theta` fold.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_reduce.rs::enter_zir_reduce_with_policy`.
+emit_zir_reduce_with_policy(
+  ctx: ZirLowerer,
+  lhs_expr: ExprId,
+  lhs_val: ValueId,
+  rhs_expr: ExprId,
+  pol: SurfaceFoldPolicy,
+  st: ZirReduceStep,
+) -> (ZirLowerer, ValueId | #none) {
+  (c1, plan_opt) = plan_zir_par_fold(ctx, lhs_expr, rhs_expr, pol);
+  match plan_opt {
+    #none -> (c1, #none),
+    flags -> {
+      empty_sym = match interner_get(c1.interner, "empty") { #none -> SymId(raw: 0), s -> s };
+      lhs_ty_opt = typed_expr_type(c1.typed, lhs_expr);
+      lhs_may_atom = match lhs_ty_opt { #none -> false, lt -> type_matches_atom(c1.typed.arena, lt, #none) };
+      known_empty = match lhs_ty_opt {
+        #none -> false,
+        lt -> extract_coll_elem_ty(c1.typed.arena, lt).raw == c1.typed.arena.never.raw,
+      };
+      cfg = ParFoldEmitCfg(flags:, lhs_may_atom:, known_empty:, empty_sym:, out_fact: st.fact, span: st.span);
+      (c2, v) = emit_zir_par_fold(c1, c1.cur_region, lhs_val, cfg);
+      (c2, v)
+    },
+  }
+}
 
 /// Advances one step of ZIR reduction (`xs >< op`) lowering, emitting a canonical `Theta` loop folding the
 /// collection elements with either a primitive operator or closure application.

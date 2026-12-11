@@ -206,18 +206,15 @@ local report_non_injective_mut_calls(
 /// Finalizes one checked `IndexedDef` (non-injective `*.`, boundaries, piecewise piece recording, bounded
 /// morphism publishing, and `IndexedDefPlan` registration).
 ///
+/// Collects bound key specs `(sym, def_id, key_ty)` and symbols for [keys].
+///
 /// ## Params
 /// - [env]: Active `CheckEnv`.
-/// - [gen_tbl]: Active `GenTable`.
 /// - [inputs]: Read-only `CheckInputs`.
-/// - [state]: Active `IndexedDefState`.
-/// - [b_tys]: Evaluated boundary RHS types.
-/// - [rhs_ty]: Evaluated equation RHS type.
-/// - [in_tx]: True when inside an outer speculative trial.
+/// - [keys]: Index keys on the indexed definition.
 ///
 /// ## Returns
-/// `(CheckEnv, GenTable, IndexedDefPlan)`. Collects bound key specs `(sym, def_id, key_ty)` and symbols for
-/// [keys].
+/// `(CheckEnv, specs, syms)`.
 local collect_bound_key_specs(env: CheckEnv, inputs: CheckInputs, keys: [IndexKey]) -> (
   CheckEnv,
   [(SymId, DefId | #none, TypeId)],

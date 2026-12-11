@@ -1,0 +1,326 @@
+//! ZIR (`#portCall`) and `zed-kernel` (`Term::Port`) elaboration for Phase-2 capability ports,
+//! `Store`/`StoreTxn`, hardware PMU/heap telemetry (`R8-00/pmu-port`), and port resilience policies.
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_ports.rs
+
+import intern.interner.{StringInterner, SymId, interner_get, interner_resolve};
+
+import kernel.term.{TermArena, term_alloc_spanned};
+
+import kernel.value_types.{TermId, val_int, val_unit};
+
+import num.int.{int_from_zed};
+
+import span.types.{Span};
+
+import syntax.ast.{AstArena, arena_expr};
+
+import syntax.ast.ids.{ExprId};
+
+import zir.builder_emit.{builder_emit_port_call};
+
+import zir.facts.{EdgeFact, edge_fact_typed};
+
+import zir.ir_ids.{ValueId};
+
+import zir.port_ops.{
+  op_clock_monotonic_ns,
+  op_clock_now,
+  op_clock_wall_ns,
+  op_fs_exists,
+  op_fs_list,
+  op_fs_read,
+  op_fs_write,
+  op_log_write,
+  op_net_close,
+  op_net_local_addr,
+  op_net_tcp_accept,
+  op_net_tcp_connect,
+  op_net_tcp_listen,
+  op_net_tcp_recv,
+  op_net_tcp_send,
+  op_net_udp_bind,
+  op_net_udp_recv_from,
+  op_net_udp_send_to,
+  op_policy_bound_new,
+  op_policy_bound_pop,
+  op_policy_bound_push,
+  op_policy_breaker_call,
+  op_policy_breaker_new,
+  op_policy_hedge,
+  op_policy_rate_allow,
+  op_policy_rate_new,
+  op_policy_retry,
+  op_policy_timeout,
+  op_proc_run,
+  op_stdin_read_bytes,
+  op_stdin_read_line,
+  op_store_begin,
+  op_store_commit,
+  op_store_delete,
+  op_store_gen,
+  op_store_get,
+  op_store_new,
+  op_store_put,
+  op_store_rollback,
+};
+
+import check.elab.{ElabError};
+
+import check.elab.kernel_bridge_step.{KernelLowerer};
+
+import check.elab.lower_expr_step.{ZirLowerer, zir_emit_const};
+
+import check.s4_core.ast_walk.{push_expr_children};
+
+/// `PortOp::Sync` sub-op code for `pmu_open` (`90`).
+OP_PMU_OPEN: int = 90;
+
+/// `PortOp::Sync` sub-op code for `pmu_start` (`91`).
+OP_PMU_START: int = 91;
+
+/// `PortOp::Sync` sub-op code for `pmu_stop_read` (`92`).
+OP_PMU_STOP_READ: int = 92;
+
+/// `PortOp::Sync` sub-op code for `pmu_close` (`93`).
+OP_PMU_CLOSE: int = 93;
+
+/// `PortOp::Sync` sub-op code for `heap_alloc_bytes` (`94`).
+OP_HEAP_ALLOC_BYTES: int = 94;
+
+/// `PortOp::Sync` sub-op code for `heap_live_objects` (`95`).
+OP_HEAP_LIVE_OBJECTS: int = 95;
+
+/// Classification of one Phase-2 capability port, store, PMU, or resilience prelude builtin.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_ports.rs::PortBuiltinSpec`.
+struct PortBuiltinSpec {
+  port_name: Utf8String,
+  op: int,
+  arity: int,
+  use_read_op: bool,
+  seeds_store_txn: bool,
+  zero_arg_store_new: bool,
+}
+
+/// Builds a standard `#sync` [PortBuiltinSpec].
+local sync_spec(port_name: Utf8String, op: int, arity: int) -> PortBuiltinSpec = PortBuiltinSpec(
+  port_name:,
+  op:,
+  arity:,
+  use_read_op: false,
+  seeds_store_txn: false,
+  zero_arg_store_new: false,
+);
+
+/// Classifies filesystem, stdio, clock, PMU, and network port builtins.
+local classify_port_io(name: Utf8String) -> PortBuiltinSpec | #none = match name {
+  "readLine" -> sync_spec("stdin", op_stdin_read_line(), 0) with { use_read_op = true },
+  "readStdinBytes" -> sync_spec("stdin", op_stdin_read_bytes(), 1),
+  "readFile" -> sync_spec("fs", op_fs_read(), 1),
+  "readBytes" -> sync_spec("fs", op_fs_read(), 1),
+  "writeFile" -> sync_spec("fs", op_fs_write(), 2),
+  "writeBytes" -> sync_spec("fs", op_fs_write(), 2),
+  "fileExists" -> sync_spec("fs", op_fs_exists(), 1),
+  "readDir" -> sync_spec("fs", op_fs_list(), 1),
+  "clockNow" -> sync_spec("clock", op_clock_now(), 0) with { use_read_op = true },
+  "now" -> sync_spec("clock", op_clock_monotonic_ns(), 0),
+  "wallTime" -> sync_spec("clock", op_clock_wall_ns(), 0),
+  "pmu_open" -> sync_spec("clock", OP_PMU_OPEN, 0),
+  "pmu_start" -> sync_spec("clock", OP_PMU_START, 1),
+  "pmu_stop_read" -> sync_spec("clock", OP_PMU_STOP_READ, 1),
+  "pmu_close" -> sync_spec("clock", OP_PMU_CLOSE, 1),
+  "heap_alloc_bytes" -> sync_spec("clock", OP_HEAP_ALLOC_BYTES, 0),
+  "heap_live_objects" -> sync_spec("clock", OP_HEAP_LIVE_OBJECTS, 0),
+  "netTcpListen" -> sync_spec("net", op_net_tcp_listen(), 1),
+  "netTcpConnect" -> sync_spec("net", op_net_tcp_connect(), 1),
+  "netTcpAccept" -> sync_spec("net", op_net_tcp_accept(), 1),
+  "netTcpSend" -> sync_spec("net", op_net_tcp_send(), 2),
+  "netTcpRecv" -> sync_spec("net", op_net_tcp_recv(), 2),
+  "netLocalAddr" -> sync_spec("net", op_net_local_addr(), 1),
+  "netUdpBind" -> sync_spec("net", op_net_udp_bind(), 1),
+  "netUdpSendTo" -> sync_spec("net", op_net_udp_send_to(), 3),
+  "netUdpRecvFrom" -> sync_spec("net", op_net_udp_recv_from(), 2),
+  "netClose" -> sync_spec("net", op_net_close(), 1),
+  "runProc" -> sync_spec("proc", op_proc_run(), 2),
+  "logWrite" -> sync_spec("log", op_log_write(), 1),
+  _ -> #none,
+};
+
+/// Classifies `Store`/`StoreTxn` and port resilience policy builtins.
+local classify_port_store_policy(name: Utf8String) -> PortBuiltinSpec | #none = match name {
+  "storeNew" -> sync_spec("store", op_store_new(), 0) with { zero_arg_store_new = true },
+  "storeNewGen" -> sync_spec("store", op_store_new(), 1),
+  "storeBegin" -> sync_spec("store", op_store_begin(), 1) with { seeds_store_txn = true },
+  "storeGet" -> sync_spec("store", op_store_get(), 3),
+  "storePut" -> sync_spec("store", op_store_put(), 4),
+  "storeDelete" -> sync_spec("store", op_store_delete(), 3),
+  "storeCommit" -> sync_spec("store", op_store_commit(), 2),
+  "storeRollback" -> sync_spec("store", op_store_rollback(), 2),
+  "storeGen" -> sync_spec("store", op_store_gen(), 1),
+  "policyTimeout" -> sync_spec("policy", op_policy_timeout(), 2),
+  "policyRetry" -> sync_spec("policy", op_policy_retry(), 4),
+  "policyHedge" -> sync_spec("policy", op_policy_hedge(), 4),
+  "policyBreakerNew" -> sync_spec("policy", op_policy_breaker_new(), 2),
+  "policyBreakerCall" -> sync_spec("policy", op_policy_breaker_call(), 3),
+  "policyRateNew" -> sync_spec("policy", op_policy_rate_new(), 3),
+  "policyRateAllow" -> sync_spec("policy", op_policy_rate_allow(), 2),
+  "policyBoundNew" -> sync_spec("policy", op_policy_bound_new(), 2),
+  "policyBoundPush" -> sync_spec("policy", op_policy_bound_push(), 2),
+  "policyBoundPop" -> sync_spec("policy", op_policy_bound_pop(), 1),
+  _ -> #none,
+};
+
+/// Classifies any Phase-2 capability port, store, PMU/heap, or resilience builtin by [name].
+///
+/// Mirrors `crates/zed-check/src/elab/lower_ports.rs::classify_port_builtin`.
+classify_port_builtin(name: Utf8String) -> PortBuiltinSpec | #none = match classify_port_io(name) {
+  #none -> classify_port_store_policy(name),
+  spec -> spec,
+};
+
+/// Returns `true` iff [name] is a Phase-2 capability port, store, PMU/heap, or resilience builtin.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_ports.rs::is_port_prelude_name`.
+is_port_prelude_name(name: Utf8String) -> bool = classify_port_builtin(name) is not #none;
+
+/// Returns the canonical linear port domain name for [name], if it is a Phase-2 port builtin.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_ports.rs::port_prelude_domain`.
+port_prelude_domain(name: Utf8String) -> Utf8String | #none = match classify_port_builtin(name) {
+  #none -> #none,
+  s -> s.port_name,
+};
+
+/// Iteratively returns `true` when [root] contains a Phase-2 port prelude call.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_ports.rs::expr_contains_port_op`.
+expr_contains_port_op(ast: AstArena, root: ExprId, interner: StringInterner) -> bool {
+  ee: [ExprId] = [];
+  loop {
+    initial stack: [ExprId] = [root];
+    initial .found = false;
+    while stack.len > 0 && !found;
+    (rest, eid) = stack.pop() else #empty -> (ee, -1);
+    is_port = match arena_expr(ast, eid) {
+      #call(c) -> match arena_expr(ast, c.callee) {
+        #name(sym) -> is_port_prelude_name(interner_resolve(interner, sym) else #none -> ""),
+        _ -> false,
+      },
+      _ -> false,
+    };
+    if is_port {
+      found' = true;
+      stack' = rest;
+    } else {
+      stack' = push_expr_children(ast, eid, rest);
+    };
+  }.found
+}
+
+/// Lowers a Phase-2 capability port, store, PMU, or resilience prelude call to RVSDG `#portCall`.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_ports.rs::try_emit_zir_port_prelude`.
+try_emit_zir_port_prelude(
+  ctx: ZirLowerer,
+  name: Utf8String,
+  args: [ValueId],
+  ret_fact: EdgeFact,
+  span: Span,
+) -> (ZirLowerer, #none | #ok(ValueId) | #err(ElabError)) = match classify_port_builtin(name) {
+  #none -> (ctx, #none),
+  spec -> if args.len != spec.arity { (ctx, #none) } else {
+    emit_zir_port_spec(ctx, spec, args, ret_fact, span)
+  },
+};
+
+/// Emits the RVSDG `#portCall` node and threads linear `#state(port)` tokens on [ctx].
+local emit_zir_port_spec(
+  ctx: ZirLowerer,
+  spec: PortBuiltinSpec,
+  args: [ValueId],
+  ret_fact: EdgeFact,
+  span: Span,
+) -> (ZirLowerer, #ok(ValueId) | #err(ElabError)) = match interner_get(ctx.interner, spec.port_name) {
+  #none -> (ctx, #err(#unsupportedExpr("missing interned port domain symbol", span))),
+  port_sym -> {
+    rid = ctx.cur_region;
+    (c1, state_in) = match ctx.port_states.get((rid, port_sym.raw)) {
+      #notFound -> zir_emit_const(ctx, rid, #unit, edge_fact_typed(#unit), span),
+      prev -> (ctx, prev),
+    };
+    state_fact = edge_fact_typed(#state(port_sym));
+    (c2, val_out, state_out) = if spec.use_read_op {
+      match builder_emit_port_call(
+        c1.builder,
+        rid,
+        port_sym,
+        #read,
+        [state_in],
+        [ret_fact, state_fact],
+        span,
+      ) {
+        #err(ze) -> (c1 with { err = #zir(ze) }, 0, 0),
+        (b1, _, outs) -> (
+          c1 with { builder = b1 },
+          outs[0] else #outOfBounds -> 0,
+          outs[1] else #outOfBounds -> 0,
+        ),
+      }
+    } else {
+      (c_op, op_const) = zir_emit_const(c1, rid, #int(spec.op), edge_fact_typed(#int), span);
+      (c_in, inputs) = if spec.zero_arg_store_new {
+        (cz, z) = zir_emit_const(c_op, rid, #int(0), edge_fact_typed(#int), span);
+        (cz, [state_in, op_const, z])
+      } else { (c_op, [state_in, op_const] ++ args) };
+      match builder_emit_port_call(c_in.builder, rid, port_sym, #sync, inputs, [state_fact, ret_fact], span) {
+        #err(ze) -> (c_in with { err = #zir(ze) }, 0, 0),
+        (b1, _, outs) -> (
+          c_in with { builder = b1 },
+          outs[1] else #outOfBounds -> 0,
+          outs[0] else #outOfBounds -> 0,
+        ),
+      }
+    };
+    ps1 = c2.port_states.set((rid, port_sym.raw), state_out);
+    mc1 = if spec.seeds_store_txn {
+      match interner_get(c2.interner, "StoreTxn") {
+        #none -> c2.mc_seeds,
+        tag -> c2.mc_seeds.push((val_out, tag)),
+      }
+    } else { c2.mc_seeds };
+    (c2 with { port_states = ps1, mc_seeds = mc1 }, #ok(val_out))
+  },
+};
+
+/// Lowers a Phase-2 capability port, store, PMU, or resilience prelude call to `Term::Port(#sync(..))`.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_ports.rs::try_emit_kernel_port_prelude`.
+try_emit_kernel_port_prelude(ctx: KernelLowerer, name: Utf8String, args: [TermId], span: Span) -> (
+  KernelLowerer,
+  #none | #ok(TermId) | #err(ElabError),
+) = match classify_port_builtin(name) {
+  #none -> (ctx, #none),
+  spec -> if args.len != spec.arity { (ctx, #none) } else {
+    match interner_get(ctx.interner, spec.port_name) {
+      #none -> (ctx, #err(#unsupportedExpr("missing interned port domain symbol", span))),
+      port -> {
+        (va1, a1, args_term) = if spec.zero_arg_store_new {
+          (va0, zv) = val_int(ctx.va, int_from_zed(0));
+          (ar0, zt) = term_alloc_spanned(ctx.arena, #lit(zv), span);
+          (ar1, tt) = term_alloc_spanned(ar0, #tuple([zt]), span);
+          (va0, ar1, tt)
+        } else if args.len == 0 {
+          (va0, uv) = val_unit(ctx.va);
+          (ar0, ut) = term_alloc_spanned(ctx.arena, #lit(uv), span);
+          (va0, ar0, ut)
+        } else {
+          (ar0, tt) = term_alloc_spanned(ctx.arena, #tuple(args), span);
+          (ctx.va, ar0, tt)
+        };
+        (a2, pt) = term_alloc_spanned(a1, #port(#sync(port, spec.op, args_term)), span);
+        (ctx with { va = va1, arena = a2 }, #ok(pt))
+      },
+    }
+  },
+};

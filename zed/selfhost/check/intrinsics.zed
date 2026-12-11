@@ -34,7 +34,17 @@ import syntax.ast.ids.{DeclId, ExprId};
 
 import types.arena_node.{TypeArena, TypeId, arena_get};
 
-import zir.intrinsics.{IntrinsicId, IntrinsicTy, intrinsic_canonical_name, intrinsic_signature};
+import zir.intrinsics.{
+  IntrinsicId,
+  IntrinsicTy,
+  cpu_feat_dit_doit,
+  intrinsic_canonical_name,
+  intrinsic_signature,
+};
+
+import zir.intrinsics_tiers.{CpuTierSpec};
+
+import zir.intrinsics_tiers_mask.{cpu_tier_supports_intrinsic};
 
 /// Iteratively returns `true` iff [expr_id] is a boolean condition querying `target::has_intrinsic`.
 is_target_intrinsic_cond_expr(ast: AstArena, it: StringInterner, expr_id: ExprId) -> bool {
@@ -169,7 +179,7 @@ decl_has_cryptosafe_annot(ast: AstArena, it: StringInterner, raw_decl: DeclId) -
   }.found
 }
 
-/// Parses the canonical [IntrinsicId] declared on `@intrinsic("<id>")` wrapping [raw_decl].
+/// Parses the canonical `IntrinsicId` declared on `@intrinsic("<id>")` wrapping [raw_decl].
 parse_intrinsic_annot_id(ast: AstArena, it: StringInterner, raw_decl: DeclId) -> (#ok(IntrinsicId)
   | #err(Utf8String))
   | #none = match extract_decl_intrinsic_annot(ast, it, raw_decl) {
@@ -177,10 +187,26 @@ parse_intrinsic_annot_id(ast: AstArena, it: StringInterner, raw_decl: DeclId) ->
   annot -> parse_intrinsic_id_arg(ast, it, annot.args, "@intrinsic"),
 };
 
-/// Checks whether lowered semantic type [ty] matches expected [IntrinsicTy].
+/// Returns `true` iff [tier] may natively lower [id] honoring `@cryptosafe` `DIT_DOIT` rules.
+///
+/// Mirrors `design/05-04 §5b` and `design/04-04 §7.4`: inside a `@cryptosafe` function, native lowering
+/// requires both `sig.const_time_safe` and active hardware DIT/DOIT (`tier.ct_dit_active` or
+/// `cpu_feat_dit_doit()` bit set in `tier.req_mask`).
+intrinsic_cryptosafe_allowed_on_tier(tier: CpuTierSpec, id: IntrinsicId, is_cryptosafe: bool) -> bool {
+  if !cpu_tier_supports_intrinsic(tier, id) { false } else if !is_cryptosafe { true } else {
+    sig = intrinsic_signature(id);
+    dit_ok = tier.ct_dit_active || bitAnd(tier.req_mask, cpu_feat_dit_doit()) != 0;
+    sig.const_time_safe && dit_ok
+  }
+}
+
+/// Checks whether lowered semantic type [ty] matches expected `IntrinsicTy`.
 local ty_matches_intrinsic(arena: TypeArena, ty: TypeId, expected: IntrinsicTy) -> bool = match expected {
   #intTy -> match arena_get(arena, ty) { #int(_) -> true, _ -> false },
-  #f64Ty -> match arena_get(arena, ty) { #float(_) -> true, _ -> false },
+  #f64Ty -> match arena_get(arena, ty) {
+    #float(fd) -> match fd.kind { #f64 -> true, _ -> false },
+    _ -> false,
+  },
   #boolTy -> match arena_get(arena, ty) { #bool -> true, #boolLit(_) -> true, _ -> false },
   #bytesTy -> match arena_get(arena, ty) { #bytes -> true, _ -> false },
 };
@@ -238,22 +264,25 @@ local check_single_intrinsic_decl(
   def_types: Map(int, TypeId),
   raw_decl: DeclId,
   cfg: IntrinsicCheckConfig,
+  trusted_prelude_start: int | #none,
   diags: [DiagDoc],
 ) -> [DiagDoc] = match extract_decl_intrinsic_annot(ast, it, raw_decl) {
   #none -> diags,
   annot -> {
-    sp = annot.span;
-    if !cfg.allow_stdlib_intrinsics {
+    decl_sp = match arena_decl_span(ast, raw_decl) { #none -> annot.span, s -> s };
+    trusted = cfg.allow_stdlib_intrinsics
+      || match trusted_prelude_start { #none -> false, off -> decl_sp.start.raw >= off };
+    if !trusted {
       diags.push(
         diag_error(
           e_intrinsic_restricted(),
-          sp,
-          "`@intrinsic(...)` declarations are restricted to compiler-trusted prelude and `libzed`",
+          annot.span,
+          "`@intrinsic(...)` is restricted to compiler-trusted prelude and `libzed` units",
         ),
       )
     } else {
       match parse_intrinsic_id_arg(ast, it, annot.args, "@intrinsic") {
-        #err(msg) -> diags.push(diag_error(e_intrinsic_signature_mismatch(), sp, msg)),
+        #err(msg) -> diags.push(diag_error(e_intrinsic_signature_mismatch(), annot.span, msg)),
         #ok(iid) -> {
           inner = loop {
             initial .cur = raw_decl;
@@ -268,12 +297,23 @@ local check_single_intrinsic_decl(
               },
             };
           }.cur;
-          match resolved.tables.decl_defs.get(inner) {
-            #notFound -> diags,
-            def_id -> match def_types.get(def_id.raw) {
+          is_fn = match arena_decl(ast, inner) { #function(_) -> true, _ -> false };
+          if !is_fn {
+            diags.push(
+              diag_error(
+                e_intrinsic_signature_mismatch(),
+                decl_sp,
+                "`@intrinsic` requires a function declaration with a complete pure-Zed fallback body",
+              ),
+            )
+          } else {
+            match resolved.tables.decl_defs.get(inner) {
               #notFound -> diags,
-              fty -> check_intrinsic_fn_sig(arena, fty, iid, sp, diags),
-            },
+              def_id -> match def_types.get(def_id.raw) {
+                #notFound -> diags,
+                fty -> check_intrinsic_fn_sig(arena, fty, iid, decl_sp, diags),
+              },
+            }
           }
         },
       }
@@ -294,7 +334,7 @@ check_unit_intrinsics_into_env(
     initial .acc: [DiagDoc] = [];
     while i < top_decls.len;
     did = top_decls[i] else #outOfBounds -> -1;
-    a1 = check_single_intrinsic_decl(ast, resolved, it, env.arena, env.def_types, did, cfg, acc);
+    a1 = check_single_intrinsic_decl(ast, resolved, it, env.arena, env.def_types, did, cfg, #none, acc);
     acc' = if cfg.strict_target_queries { walk_decl_target_queries(ast, it, did, a1) } else { a1 };
   }.acc;
   loop i {
@@ -305,7 +345,35 @@ check_unit_intrinsics_into_env(
   }.e
 }
 
-/// Standalone validator returning intrinsic diagnostics for an already-checked [TypedUnit].
+/// Standalone validator returning intrinsic diagnostics for an already-checked `TypedUnit` with an optional
+/// [trusted_prelude_start] byte offset (`span.start >= off` is trusted).
+check_unit_intrinsics_with_prelude_start(
+  typed: TypedUnit,
+  ast: AstArena,
+  resolved: ResolvedUnit,
+  it: StringInterner,
+  top_decls: [DeclId],
+  cfg: IntrinsicCheckConfig,
+  trusted_prelude_start: int | #none,
+) -> [DiagDoc] = loop i {
+  initial .acc: [DiagDoc] = [];
+  while i < top_decls.len;
+  did = top_decls[i] else #outOfBounds -> -1;
+  a1 = check_single_intrinsic_decl(
+    ast,
+    resolved,
+    it,
+    typed.arena,
+    typed.def_types,
+    did,
+    cfg,
+    trusted_prelude_start,
+    acc,
+  );
+  acc' = if cfg.strict_target_queries { walk_decl_target_queries(ast, it, did, a1) } else { a1 };
+}.acc;
+
+/// Standalone validator returning intrinsic diagnostics for an already-checked `TypedUnit`.
 check_unit_intrinsics(
   typed: TypedUnit,
   ast: AstArena,
@@ -313,13 +381,7 @@ check_unit_intrinsics(
   it: StringInterner,
   top_decls: [DeclId],
   cfg: IntrinsicCheckConfig,
-) -> [DiagDoc] = loop i {
-  initial .acc: [DiagDoc] = [];
-  while i < top_decls.len;
-  did = top_decls[i] else #outOfBounds -> -1;
-  a1 = check_single_intrinsic_decl(ast, resolved, it, typed.arena, typed.def_types, did, cfg, acc);
-  acc' = if cfg.strict_target_queries { walk_decl_target_queries(ast, it, did, a1) } else { a1 };
-}.acc;
+) -> [DiagDoc] = check_unit_intrinsics_with_prelude_start(typed, ast, resolved, it, top_decls, cfg, #none);
 
 /// Returns declaration span helper kept clean for intrinsic error anchors.
 intrinsic_decl_span(ast: AstArena, did: DeclId) -> Span = match arena_decl_span(ast, did) {

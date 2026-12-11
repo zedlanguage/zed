@@ -63,7 +63,7 @@ enter_kr3_join(
   (ctx, push_ksrcs_rev(work.push(#r3(#join(call_id, plan, srcs.len, span))), srcs))
 }
 
-/// Finalizes one [KR3Step] after operand terms have been evaluated onto [vals].
+/// Finalizes one `KR3Step` after operand terms have been evaluated onto [vals].
 ///
 /// Mirrors `run_kr3_step`.
 run_kr3_step(ctx: KernelLowerer, step: KR3Step, vals: [TermId]) -> (KernelLowerer, [TermId]) = match step {

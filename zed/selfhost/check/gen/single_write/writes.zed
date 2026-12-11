@@ -204,7 +204,7 @@ local check_self_assign(
   },
 };
 
-/// Commits the pending [BindWriteFrame] after RHS evaluation completes.
+/// Commits the pending `BindWriteFrame` after RHS evaluation completes.
 ///
 /// ## Params
 /// - [lt]: Active `LoopTransfer`.
@@ -283,7 +283,7 @@ lt_schedule_push_write(
   lt1 with { work = w2 }
 }
 
-/// Commits the pending [PushWriteFrame] after pushed RHS evaluation completes.
+/// Commits the pending `PushWriteFrame` after pushed RHS evaluation completes.
 ///
 /// ## Params
 /// - [lt]: Active `LoopTransfer`.

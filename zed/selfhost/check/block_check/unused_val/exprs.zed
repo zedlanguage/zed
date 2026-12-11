@@ -165,7 +165,7 @@ local record_frames_field_read(
   };
 }.c;
 
-/// Pushes child expressions of simple leaf/compound forms onto [ctx.work].
+/// Pushes child expressions of simple leaf/compound forms onto `ctx.work`.
 local push_simple_children(ctx: CollectCtx, expr: Expr, owner: int, depth: int) -> CollectCtx = match expr {
   #unary(u) -> ctx_push_expr(ctx, u.operand, owner, depth),
   #is(ix) -> ctx_push_expr(ctx, ix.expr, owner, depth),
@@ -213,7 +213,7 @@ local push_simple_children(ctx: CollectCtx, expr: Expr, owner: int, depth: int) 
   _ -> ctx,
 };
 
-/// Schedules `#match` and `#for` children onto [ctx.work].
+/// Schedules `#match` and `#for` children onto `ctx.work`.
 local step_match_or_for(ctx: CollectCtx, expr: Expr, owner: int, depth: int) -> CollectCtx = match expr {
   #match(m) -> {
     c1 = loop i {
@@ -244,7 +244,7 @@ local step_match_or_for(ctx: CollectCtx, expr: Expr, owner: int, depth: int) -> 
   _ -> ctx,
 };
 
-/// Schedules control-flow and modifier expression children onto [ctx.work].
+/// Schedules control-flow and modifier expression children onto `ctx.work`.
 local step_expr_rest(
   ctx: CollectCtx,
   id: ExprId,

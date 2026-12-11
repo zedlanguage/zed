@@ -14,7 +14,11 @@ import check.s4_core.ast_walk.{has_explicit_loose_atoms, tuple_slot_has_loose_at
 
 import check.s4_core.typed_unit.{TypedUnit, typed_expr_type};
 
-/// Returns `true` when evaluating [root] is guaranteed to exit via `return` on every path (iterative).
+/// Worklist frame for strictly iterative `$O(N)` diverging-return analysis (`expr_always_returns`).
+local type RetFrame = #eval(ExprId) | #orRest([ExprId]) | #andElse(ExprId);
+
+/// Returns `true` when evaluating [root] is guaranteed to exit via `return` on every path (strictly iterative
+/// `$O(N)` with zero recursion).
 ///
 /// Mirrors `crates/zed-check/src/elab/block_plan.rs::expr_always_returns`.
 ///
@@ -25,57 +29,81 @@ import check.s4_core.typed_unit.{TypedUnit, typed_expr_type};
 /// ## Returns
 /// `true` iff every control-flow path exits via `return`.
 expr_always_returns(ast: AstArena, root: ExprId) -> bool {
-  empty_s: [ExprId] = [];
+  ef: [RetFrame] = [];
+  ee: [ExprId] = [];
   loop {
-    initial stack: [ExprId] = [root];
-    initial .ok = true;
-    while stack.len > 0 && ok;
-    (rest, eid) = stack.pop() else #empty -> (empty_s, -1);
-    match arena_expr(ast, eid) {
-      #block(b) -> {
-        found = block_stmts_have_return(ast, b.stmts);
-        if found {
-          stack' = rest;
-        } else {
-          match b.tail {
-            #none -> {
-              stack' = rest;
-              ok' = false;
-            },
-            t -> {
-              stack' = rest.push(t);
-            },
+    initial stack: [RetFrame] = [#eval(root)];
+    initial .cur_res = false;
+    while stack.len > 0;
+    (rest, frame) = stack.pop() else #empty -> (ef, #eval(-1));
+    match frame {
+      #eval(eid) -> match arena_expr(ast, eid) {
+        #block(b) -> {
+          scan = loop i {
+            initial .alts: [ExprId] = [];
+            initial .has_ret = false;
+            while i < b.stmts.len && !has_ret;
+            sid = b.stmts[i] else #outOfBounds -> -1;
+            (hr1, al1) = match arena_stmt(ast, sid) {
+              #return(_) -> (true, alts),
+              #expr(sub) -> (has_ret, alts.push(sub)),
+              _ -> (has_ret, alts),
+            };
+            has_ret' = hr1;
+            alts' = al1;
           };
-        };
-      },
-      #if(ix) -> match ix.else_branch {
-        #none -> {
+          if scan.has_ret {
+            stack' = rest;
+            cur_res' = true;
+          } else {
+            alts1 = match b.tail { #none -> scan.alts, t -> scan.alts.push(t) };
+            if alts1.len == 0 {
+              stack' = rest;
+              cur_res' = false;
+            } else {
+              rev = loop {
+                initial i = alts1.len;
+                initial .out: [ExprId] = [];
+                while i > 0;
+                ni = i - 1;
+                out' = out.push(alts1[ni] else #outOfBounds -> -1);
+                i' = ni;
+              }.out;
+              (rem, first) = rev.pop() else #empty -> (ee, -1);
+              s1 = if rem.len > 0 then rest.push(#orRest(rem)) else rest;
+              stack' = s1.push(#eval(first));
+            };
+          };
+        },
+        #if(ix) -> match ix.else_branch {
+          #none -> {
+            stack' = rest;
+            cur_res' = false;
+          },
+          eb -> {
+            stack' = rest.push(#andElse(eb)).push(#eval(ix.then_branch));
+          },
+        },
+        _ -> {
           stack' = rest;
-          ok' = false;
-        },
-        eb -> {
-          stack' = rest.push(ix.then_branch).push(eb);
+          cur_res' = false;
         },
       },
-      _ -> {
+      #orRest(alts) -> if !cur_res && alts.len > 0 {
+        (rem, nxt) = alts.pop() else #empty -> (ee, -1);
+        s1 = if rem.len > 0 then rest.push(#orRest(rem)) else rest;
+        stack' = s1.push(#eval(nxt));
+      } else {
         stack' = rest;
-        ok' = false;
+      },
+      #andElse(eb) -> if cur_res {
+        stack' = rest.push(#eval(eb));
+      } else {
+        stack' = rest;
       },
     };
-  }.ok
+  }.cur_res
 }
-
-/// Returns `true` when any statement in [stmts] unconditionally returns.
-local block_stmts_have_return(ast: AstArena, stmts: [StmtId]) -> bool = loop i {
-  initial .hit = false;
-  while i < stmts.len && !hit;
-  sid = stmts[i] else #outOfBounds -> -1;
-  hit' = match arena_stmt(ast, sid) {
-    #return(_) -> true,
-    #expr(sub) -> expr_always_returns(ast, sub),
-    _ -> false,
-  };
-}.hit;
 
 /// Zero-copy slice handle into an `#block` statement list in `AstArena`.
 ///

@@ -39,7 +39,7 @@ import syntax.ast.{arena_decl};
 
 import syntax.ast.ids.{DeclId};
 
-/// Enqueues top-level declaration body expressions onto [ctx.work].
+/// Enqueues top-level declaration body expressions onto `ctx.work`.
 local push_top_decl(ctx: CollectCtx, raw_did: DeclId) -> CollectCtx {
   unw = loop {
     initial .c = ctx;

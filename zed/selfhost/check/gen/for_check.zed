@@ -363,18 +363,15 @@ local build_for_step_count(inputs: CheckInputs, state: ForBodyState) -> StepCoun
 /// Completes checking of an `Expr::For`, checking guards, non-injective `*.`, checkpoints, and plan.
 ///
 /// ## Params
+/// Reports any non-injective or unindexed `*.` calls inside a multi-iteration `for` body.
+///
+/// ## Params
 /// - [env]: Active `CheckEnv`.
-/// - [gen_tbl]: Active `GenTable`.
 /// - [inputs]: Read-only `CheckInputs`.
 /// - [state]: Active `ForBodyState`.
-/// - [body_ty]: Synthesized body `TypeId`.
-/// - [where_ty]: Optional synthesized `where` guard `TypeId`.
-/// - [while_tys]: Synthesized `while` guard types.
-/// - [until_tys]: Synthesized `until` guard types.
 ///
 /// ## Returns
-/// `(CheckEnv, GenTable, GenLoopPlan)`. Reports any non-injective or unindexed `*.` calls inside a
-/// multi-iteration `for` body.
+/// Updated `CheckEnv`.
 local report_for_mut_violations(
   env: CheckEnv,
   inputs: CheckInputs,

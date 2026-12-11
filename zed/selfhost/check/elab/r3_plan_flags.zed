@@ -17,7 +17,7 @@ import check.s4_core.plan_types.{
   OrderOpKind,
 };
 
-/// Encodes a 3-region [JoinRegionPolicy] into its canonical 2-bit wire tag (`0 = drop`, `1 = keep`,
+/// Encodes a 3-region `JoinRegionPolicy` into its canonical 2-bit wire tag (`0 = drop`, `1 = keep`,
 /// `2 = assertEmpty`).
 ///
 /// Mirrors `crates/zed-check/src/elab/r3_plan_flags.rs::policy_code`.
@@ -29,7 +29,7 @@ import check.s4_core.plan_types.{
 /// Integer code in `0..=2`.
 join_policy_code(pol: JoinRegionPolicy) -> int = match pol { #drop -> 0, #keep -> 1, #assertEmpty -> 2 };
 
-/// Packs a 3-region [CheckedJoinPlan]'s Venn policies into a canonical bitfield
+/// Packs a 3-region `CheckedJoinPlan`'s Venn policies into a canonical bitfield
 /// `(left_only) | (both << 2) | (right_only << 4)`.
 ///
 /// Mirrors `crates/zed-check/src/elab/r3_plan_flags.rs::encode_join_policy_flags`.
@@ -46,7 +46,7 @@ encode_join_policy_flags(plan: CheckedJoinPlan) -> int {
   bitOr(l, bitOr(shl(b, 2), shl(r, 4)))
 }
 
-/// Encodes a [CheckedScanPlan]'s execution flags (inclusive bit 0, array-source bit 1, monoid bit 2, affine
+/// Encodes a `CheckedScanPlan`'s execution flags (inclusive bit 0, array-source bit 1, monoid bit 2, affine
 /// bit 3).
 ///
 /// Mirrors `crates/zed-check/src/elab/r3_plan_flags.rs::encode_scan_flags`.
@@ -112,7 +112,7 @@ range_summary_carrier_hint(arena: TypeArena, elem_ty: TypeId) -> int {
   } else if carrier_mask_is_empty(carrier_mask_diff(na, carrier_mask(#utf8String))) { 4 } else { 0 }
 }
 
-/// Returns the canonical operation code for an [OrderOpKind].
+/// Returns the canonical operation code for an `OrderOpKind`.
 ///
 /// ## Params
 /// - [op]: Checked order operation kind.

@@ -187,7 +187,7 @@ local push_arg_sources_rev(work: [LowerStep], srcs: [ArgSource]) -> [LowerStep] 
   w' = w.push(#evalArg(s));
 }.w;
 
-/// Evaluates one [ArgSource] onto [work] or directly onto [vals] for punned bindings.
+/// Evaluates one `ArgSource` onto [work] or directly onto [vals] for punned bindings.
 ///
 /// Mirrors `eval_arg_source`.
 eval_arg_source(ctx: ZirLowerer, src: ArgSource, work: [LowerStep], vals: [ValueId]) -> (
@@ -354,7 +354,7 @@ bind_targets(ctx: ZirLowerer, targets: [BindTarget], val: ValueId, span: Span) -
   }
 }
 
-/// Returns `true` when [eid] has a recorded semantic type in [ctx.typed].
+/// Returns `true` when [eid] has a recorded semantic type in `ctx.typed`.
 call_expr_has_type(ctx: ZirLowerer, eid: ExprId) -> bool = match typed_expr_type(ctx.typed, eid) {
   #none -> false,
   _ -> true,

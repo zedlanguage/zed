@@ -1,0 +1,375 @@
+//! Strictly iterative RVSDG `ZirModule` to `zed-kernel` `KernelOracle` translator (`R6-02b`).
+//!
+//! Used for units containing surface AD / symbolic transforms (`module.ad_sites.len > 0`) so `zed-kernel`
+//! executes the exact differentiated / symbolically transformed RVSDG functions for 4-way differential parity
+//! (`zed-kernel == Pre-PE JIT == Post-PE JIT == AOT ELF`).
+//!
+//! Mirrors: crates/zed-check/src/elab/zir_to_kernel.rs
+
+import ds.graph.{
+  DiGraph,
+  digraph_builder_add_edge,
+  digraph_builder_build,
+  digraph_builder_with_nodes,
+  digraph_successors,
+};
+
+import ds.id.{NodeId};
+
+import ds.scc.{tarjan_scc};
+
+import intern.interner.{StringInterner, SymId};
+
+import kernel.value_types.{TermId};
+
+import resolve.model.{DefId};
+
+import span.types.{Span, span_synthetic};
+
+import zir.ir.{
+  Node,
+  ZirModule,
+  zir_const_val,
+  zir_else_arms,
+  zir_node_inputs,
+  zir_node_outputs,
+  zir_region_pool_slice,
+};
+
+import zir.ir_ids.{FuncId, RegionId, ValueId};
+
+import zir.ir_ops.{NodeKind};
+
+import check.elab.{ElabError, KernelFuncEntry, KernelOracle, KernelPreambleEntry};
+
+import check.elab.zir_to_kernel_ops.{
+  ZirKernelCtx,
+  func_sym,
+  lower_const,
+  lower_else_handle,
+  lower_gamma,
+  lower_lambda,
+  lower_prim,
+  lower_theta,
+  val_sym,
+  wrap_z_combinator,
+  zk_alloc,
+  zk_val_var,
+  zk_var,
+  zk_wrap_lets,
+  zir_kernel_ctx_new,
+};
+
+/// Pushes child `RegionId`s owned by [kind] onto [out0].
+local push_child_regions(m: ZirModule, kind: NodeKind, out0: [RegionId]) -> [RegionId] = match kind {
+  #lambda(body, _, _) -> out0.push(body),
+  #theta(body) -> out0.push(body),
+  #gamma(brs) -> match zir_region_pool_slice(m, brs) { #none -> out0, #some(xs) -> out0 ++ xs },
+  #elseHandle(body, arms, dflt) -> {
+    o1 = out0.push(body);
+    o2 = match zir_else_arms(m, arms) {
+      #none -> o1,
+      #some(xs) -> loop i {
+        initial .acc = o1;
+        while i < xs.len;
+        acc' = match xs[i] { #outOfBounds -> acc, a -> acc.push(a.handler) };
+      }.acc,
+    };
+    match dflt { #none -> o2, #some(dr) -> o2.push(dr) }
+  },
+  _ -> out0,
+};
+
+/// Collects direct `#apply(#direct(callee))` targets reachable from [root_body] iteratively.
+local collect_func_direct_callees(m: ZirModule, root_body: RegionId) -> [FuncId] {
+  er: [RegionId] = [];
+  st = loop {
+    initial stack: [RegionId] = [root_body];
+    initial .out: [FuncId] = [];
+    while stack.len > 0;
+    (rest, rid) = stack.pop() else #empty -> (er, -1);
+    (s1, o1) = match m.regions[rid] {
+      #outOfBounds -> (rest, out),
+      reg -> {
+        sub = loop i {
+          initial .sk = rest;
+          initial .acc = out;
+          while i < reg.nodes.len;
+          nid = reg.nodes[i] else #outOfBounds -> -1;
+          (sk1, acc1) = match m.nodes[nid] {
+            #outOfBounds -> (sk, acc),
+            nd -> {
+              a_n = match nd.kind { #apply(#direct(fid)) -> acc.push(fid), _ -> acc };
+              (push_child_regions(m, nd.kind, sk), a_n)
+            },
+          };
+          sk' = sk1;
+          acc' = acc1;
+        };
+        (sub.sk, sub.acc)
+      },
+    };
+    stack' = s1;
+    out' = o1;
+  };
+  st.out
+}
+
+/// Computes iterative post-order traversal of [root] and all nested regions in [m].
+local postorder_regions(m: ZirModule, root: RegionId) -> [RegionId] {
+  es: [(RegionId, bool)] = [];
+  loop {
+    initial stack: [(RegionId, bool)] = [(root, false)];
+    initial .order: [RegionId] = [];
+    while stack.len > 0;
+    (rest, item) = stack.pop() else #empty -> (es, (0, true));
+    (rid, expanded) = item;
+    if expanded {
+      stack' = rest;
+      order' = order.push(rid);
+    } else {
+      kids: [RegionId] = match m.regions[rid] {
+        #outOfBounds -> [],
+        reg -> loop i {
+          initial .acc: [RegionId] = [];
+          while i < reg.nodes.len;
+          nid = reg.nodes[i] else #outOfBounds -> -1;
+          acc' = match m.nodes[nid] { #outOfBounds -> acc, nd -> push_child_regions(m, nd.kind, acc) };
+        }.acc,
+      };
+      s1 = rest.push((rid, true));
+      stack' = loop i {
+        initial .sk = s1;
+        while i < kids.len;
+        sk' = sk.push((kids[i] else #outOfBounds -> 0, false));
+      }.sk;
+    };
+  }.order
+}
+
+/// Lowers one RVSDG node into a kernel term inside its enclosing region.
+local lower_node_term(
+  ctx: ZirKernelCtx,
+  nid: int,
+  nd: Node,
+  reg_terms: Map(RegionId, TermId),
+  span: Span,
+) -> (ZirKernelCtx, TermId) {
+  ev: [ValueId] = [];
+  ins: [ValueId] = match zir_node_inputs(ctx.module, nid) { #none -> ev, #some(xs) -> xs };
+  match nd.kind {
+    #constVal(cid) -> lower_const(
+      ctx,
+      match zir_const_val(ctx.module, cid) { #none -> #none, #some(c) -> c },
+      span,
+    ),
+    #prim(op) -> lower_prim(ctx, op, ins, span),
+    #lambda(body, pc, _) -> lower_lambda(ctx, body, pc, ins, reg_terms, span),
+    #gamma(brs) -> lower_gamma(ctx, brs, ins, reg_terms, span),
+    #theta(body) -> lower_theta(ctx, body, ins, reg_terms, span),
+    #elseHandle(body, arms, dflt) -> lower_else_handle(ctx, body, arms, dflt, reg_terms, span),
+    #apply(tgt) -> match tgt {
+      #direct(fid) -> {
+        (c1, callee) = zk_var(ctx, func_sym(fid), span);
+        ar = loop i {
+          initial .c = c1;
+          initial .acc: [TermId] = [];
+          while i < ins.len;
+          (cn, vt) = zk_val_var(c, ins[i] else #outOfBounds -> 0, span);
+          c' = cn;
+          acc' = acc.push(vt);
+        };
+        zk_alloc(ar.c, #app(callee, ar.acc), span)
+      },
+      #indirect -> {
+        (c1, callee) = zk_val_var(ctx, ins[0] else #outOfBounds -> 0, span);
+        ar = loop i {
+          initial .c = c1;
+          initial .acc: [TermId] = [];
+          while i + 1 < ins.len;
+          (cn, vt) = zk_val_var(c, ins[i + 1] else #outOfBounds -> 0, span);
+          c' = cn;
+          acc' = acc.push(vt);
+        };
+        zk_alloc(ar.c, #app(callee, ar.acc), span)
+      },
+    },
+    #loadParam(idx) -> {
+      pvid = match ctx.module.regions[nd.region] {
+        #outOfBounds -> 0,
+        r -> r.params[idx] else #outOfBounds -> 0,
+      };
+      zk_val_var(ctx, pvid, span)
+    },
+    _ -> lower_const(ctx, #unit, span),
+  }
+}
+
+/// Lowers one RVSDG region [rid] bottom-up using pre-lowered child [reg_terms].
+local lower_region_body(ctx: ZirKernelCtx, rid: RegionId, reg_terms: Map(RegionId, TermId), span: Span) -> (
+  ZirKernelCtx,
+  TermId,
+) = match ctx.module.regions[rid] {
+  #outOfBounds -> lower_const(ctx, #unit, span),
+  reg -> {
+    built = loop i {
+      initial .c = ctx;
+      initial .binds: [(SymId, TermId)] = [];
+      while i < reg.nodes.len;
+      nid = reg.nodes[i] else #outOfBounds -> -1;
+      nsp = ctx.module.node_spans[nid] else #outOfBounds -> span;
+      (c1, b1) = match c.module.nodes[nid] {
+        #outOfBounds -> (c, binds),
+        nd -> {
+          ev: [ValueId] = [];
+          outs: [ValueId] = match zir_node_outputs(c.module, nid) { #none -> ev, #some(xs) -> xs };
+          (ca, t) = lower_node_term(c, nid, nd, reg_terms, nsp);
+          if outs.len == 0 { (ca, binds) } else {
+            (ca, binds.push((val_sym(outs[0] else #outOfBounds -> 0), t)))
+          }
+        },
+      };
+      c' = c1;
+      binds' = b1;
+    };
+    (c2, tail_t) = if reg.results.len == 0 { lower_const(built.c, #unit, span) } else if reg.results.len
+      == 1 { zk_val_var(built.c, reg.results[0] else #outOfBounds -> 0, span) } else {
+      rs = loop i {
+        initial .c = built.c;
+        initial .acc: [TermId] = [];
+        while i < reg.results.len;
+        (cn, vt) = zk_val_var(c, reg.results[i] else #outOfBounds -> 0, span);
+        c' = cn;
+        acc' = acc.push(vt);
+      };
+      zk_alloc(rs.c, #tuple(rs.acc), span)
+    };
+    zk_wrap_lets(c2, built.binds, tail_t, span)
+  },
+};
+
+/// Lowers top-level function [fid] iteratively into `(param_syms, body_term)`.
+local lower_func_body(ctx: ZirKernelCtx, fid: FuncId) -> (
+  ZirKernelCtx,
+  [SymId],
+  TermId,
+) = match ctx.module.funcs[fid] {
+  #outOfBounds -> (ctx, [], TermId(raw: 0)),
+  fdef -> {
+    order = postorder_regions(ctx.module, fdef.body);
+    st = loop i {
+      initial .c = ctx;
+      initial .rt: Map(RegionId, TermId) = Map();
+      while i < order.len;
+      rid = order[i] else #outOfBounds -> 0;
+      (c1, t) = lower_region_body(c, rid, rt, fdef.span);
+      c' = c1;
+      rt' = rt.set(rid, t);
+    };
+    es: [SymId] = [];
+    params: [SymId] = match st.c.module.regions[fdef.body] {
+      #outOfBounds -> es,
+      r -> loop i {
+        initial .acc: [SymId] = [];
+        while i < r.params.len;
+        acc' = acc.push(val_sym(r.params[i] else #outOfBounds -> 0));
+      }.acc,
+    };
+    (st.c, params, st.rt.get(fdef.body) else #notFound -> TermId(raw: 0))
+  },
+};
+
+/// Builds the direct-call `DiGraph` over top-level functions in [module].
+local build_func_call_graph(module: ZirModule) -> DiGraph {
+  fc = module.funcs.len;
+  gb = loop fid {
+    initial .b = digraph_builder_with_nodes(fc);
+    while fid < fc;
+    b' = match module.funcs[fid] {
+      #outOfBounds -> b,
+      fdef -> {
+        callees = collect_func_direct_callees(module, fdef.body);
+        loop j {
+          initial .bb = b;
+          while j < callees.len;
+          cal = callees[j] else #outOfBounds -> -1;
+          bb' = if cal >= 0 && cal < fc then digraph_builder_add_edge(
+            bb,
+            NodeId(raw: fid),
+            NodeId(raw: cal),
+          ) else bb;
+        }.bb
+      },
+    };
+  }.b;
+  digraph_builder_build(gb)
+}
+
+/// Translates a validated `ZirModule` into a `KernelOracle` in strictly iterative `O(V + E)` time (zero
+/// native recursion).
+///
+/// Mirrors `crates/zed-check/src/elab/zir_to_kernel.rs::zir_module_to_kernel_oracle`.
+zir_module_to_kernel_oracle(module: ZirModule, _interner: StringInterner) -> #ok(KernelOracle)
+  | #err(ElabError) {
+  graph = build_func_call_graph(module);
+  sccs = tarjan_scc(graph);
+  st = loop ci {
+    initial .ctx = zir_kernel_ctx_new(module);
+    initial .pre: [KernelPreambleEntry] = [];
+    initial .fns: [KernelFuncEntry] = [];
+    initial .dt: Map(int, TermId) = Map();
+    while ci < sccs.components.len;
+    en: [NodeId] = [];
+    comp: [NodeId] = sccs.components[ci] else #outOfBounds -> en;
+    sub = loop j {
+      initial .c = ctx;
+      initial .p = pre;
+      initial .f = fns;
+      initial .d = dt;
+      while j < comp.len;
+      u = comp[j] else #outOfBounds -> NodeId(raw: -1);
+      fid = u.raw;
+      (c1, p1, f1, d1) = match module.funcs[fid] {
+        #outOfBounds -> (c, p, f, d),
+        fdef -> {
+          (ca, ps, body) = lower_func_body(c, fid);
+          (cb, lam0) = zk_alloc(ca, #lambda(ps, body), fdef.span);
+          succs = digraph_successors(graph, u);
+          self_rec = loop k {
+            initial .hit = false;
+            while !hit && k < succs.len;
+            hit' = (succs[k] else #outOfBounds -> NodeId(raw: -1)).raw == fid;
+          }.hit;
+          fsym = func_sym(fid);
+          (cc, fn_t) = if self_rec then wrap_z_combinator(cb, fsym, lam0, ps.len, fdef.span) else (cb, lam0);
+          did = DefId(raw: fid);
+          (
+            cc,
+            p.push(KernelPreambleEntry(sym: fsym, value: fn_t)),
+            f.push(KernelFuncEntry(surface_name: fdef.name, def_id: did, synth_sym: fsym)),
+            d.set(fid, fn_t),
+          )
+        },
+      };
+      c' = c1;
+      p' = p1;
+      f' = f1;
+      d' = d1;
+    };
+    ctx' = sub.c;
+    pre' = sub.p;
+    fns' = sub.f;
+    dt' = sub.d;
+  };
+  (ctx_e, entry_opt) = match module.entry {
+    #none -> (st.ctx, #none),
+    #some(efid) -> {
+      (c1, ev) = zk_var(st.ctx, func_sym(efid), span_synthetic());
+      (c2, call_t) = zk_alloc(c1, #app(ev, []), span_synthetic());
+      (c2, call_t)
+    },
+  };
+  #ok(
+    KernelOracle(arena: ctx_e.arena, entry: entry_opt, functions: st.fns, preamble: st.pre, def_terms: st.dt),
+  )
+}

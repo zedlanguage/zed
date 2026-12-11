@@ -52,7 +52,7 @@ enter_kcoll_op(
   (ctx, w1)
 }
 
-/// Finalizes one [KCollStep] into a kernel primitive or composite `.patch` / `.splice` term.
+/// Finalizes one `KCollStep` into a kernel primitive or composite `.patch` / `.splice` term.
 ///
 /// Mirrors `run_kcoll_step`.
 run_kcoll_step(ctx: KernelLowerer, step: KCollStep, vals: [TermId]) -> (KernelLowerer, [TermId]) {

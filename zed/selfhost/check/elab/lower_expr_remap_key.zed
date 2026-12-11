@@ -1,0 +1,335 @@
+//! Key/value lambda construction, binder-dependency prefix analysis, and capture threading for surface
+//! `Expr::Remap` (`as`/`into`) ZIR lowering (`R3-02a`).
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_expr_remap_key.rs
+
+import intern.interner.{SymId};
+
+import resolve.lookup.{ResolvedUnit, resolved_unit_def};
+
+import resolve.model.{DefId};
+
+import span.types.{Span};
+
+import syntax.ast.{AstArena, arena_expr};
+
+import syntax.ast.expr_ops.{Param};
+
+import syntax.ast.ids.{ExprId};
+
+import syntax.ast.remap.{RemapClause};
+
+import types.arena_node.{TypeId};
+
+import zir.builder.{ParamSpec, param_spec_new};
+
+import zir.facts.{EdgeFact, ZirType, edge_fact_typed, edge_fact_unknown};
+
+import zir.ir_ids.{RegionId, ValueId};
+
+import zir.keypath.{LineageTransform};
+
+import zir.remap.{EmptyLevelPolicy, RemapMoveKind};
+
+import check.elab.lower_expr_step.{
+  ZirLowerer,
+  zir_bind_def,
+  zir_create_region,
+  zir_emit_const,
+  zir_emit_lambda,
+  zir_emit_prim,
+  zir_set_region_results,
+};
+
+import check.elab.lower_ty.{lower_type_to_edge_fact};
+
+import check.s4_core.ast_walk.{push_expr_children, resolved_expr_res};
+
+import check.s4_core.closure_types.{CaptureScratch, CaptureSet};
+
+import check.s4_core.plan_types.{InjectivityCertificate};
+
+import check.s4_core.zir_step_types.{SavedLambdaEnv};
+
+/// Standard algebraic monoid reducer operator on a calculus-register `as`/`into` leaf (`>< op`).
+type RemapReducerKind = #monoidAdd | #monoidMul | #monoidConcat | #monoidAnd | #monoidOr | #customFn;
+
+/// Checked plan for a surface `Expr::Remap` consumed by both ZIR and kernel lowering.
+///
+/// Mirrors `crates/zed-check/src/remap_expr.rs::CheckedRemapExpr`.
+struct CheckedRemapExpr {
+  in_key_tys: [TypeId],
+  input_is_flat_tuple: bool,
+  input_is_array: bool,
+  in_val_ty: TypeId,
+  key_defs: [DefId | #none],
+  val_def: DefId | #none,
+  out_key_tys: [TypeId],
+  out_val_ty: TypeId,
+  move_kind: RemapMoveKind,
+  lineage: LineageTransform,
+  cert: InjectivityCertificate | #none,
+  may_collide: bool,
+  reducer: RemapReducerKind | #none,
+  residue_in_indices: [int],
+  level_names: [Utf8String],
+  empty_level_policy: EmptyLevelPolicy,
+}
+
+/// Output key coordinate specification (`#expr(eid)` or carried `#inputCoord(idx)`).
+///
+/// Mirrors `crates/zed-check/src/elab/lower_expr_remap_key.rs::OutKeySpec`.
+type OutKeySpec = #expr(ExprId) | #inputCoord(int);
+
+/// Computes the highest input key binder coordinate and value-binder dependency referenced by [root], used to
+/// preserve empty inner map prefixes identically across ZIR and `zed-kernel` lowering.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_expr_remap.rs::expr_binder_dep`.
+expr_binder_dep(
+  ast: AstArena,
+  resolved: ResolvedUnit,
+  root: ExprId,
+  key_defs: [DefId | #none],
+  val_def: DefId | #none,
+) -> (int | #none, bool) {
+  ee: [ExprId] = [];
+  st = loop {
+    initial stack: [ExprId] = [root];
+    initial .max_key: int | #none = #none;
+    initial .uses_val = false;
+    while stack.len > 0;
+    (rest, eid) = stack.pop() else #empty -> (ee, -1);
+    match arena_expr(ast, eid) {
+      #name(_) -> {
+        stack' = rest;
+        (uv1, mk1) = match resolved_expr_res(resolved, eid) {
+          #resSingle(d) -> {
+            is_val = match val_def { #none -> false, vd -> vd.raw == d.raw };
+            pos = find_key_def_pos(key_defs, d);
+            next_mk = if pos >= 0 { match max_key { #none -> pos, m -> if pos > m then pos else m } } else {
+              max_key
+            };
+            (uses_val || is_val, next_mk)
+          },
+          _ -> (uses_val, max_key),
+        };
+        uses_val' = uv1;
+        max_key' = mk1;
+      },
+      _ -> {
+        stack' = push_expr_children(ast, eid, rest);
+      },
+    };
+  };
+  (st.max_key, st.uses_val)
+}
+
+/// Finds index of [d] inside [key_defs], or `-1`.
+local find_key_def_pos(key_defs: [DefId | #none], d: DefId) -> int = loop i {
+  initial .found = -1;
+  while found < 0 && i < key_defs.len;
+  hit = match key_defs[i] { #outOfBounds -> false, #none -> false, kd -> kd.raw == d.raw };
+  if hit {
+    found' = i;
+  };
+}.found;
+
+/// Number of leading output key levels evaluable when only the first [d] input key coordinates are bound.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_expr_remap.rs::prefix_len_for_depth`.
+prefix_len_for_depth(deps: [(int | #none, bool)], d: int) -> int = loop i {
+  initial .keep = 0;
+  initial done = false;
+  while !done && i < deps.len;
+  (mk, uv) = deps[i] else #outOfBounds -> (#none, true);
+  blocked = uv || match mk { #none -> false, k -> k >= d };
+  if blocked {
+    done' = true;
+  } else {
+    keep' = keep + 1;
+  };
+}.keep;
+
+/// Computes the ZIR keypath parameter type for a remap key/value closure.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_expr_remap.rs::params_kp_zir_type`.
+params_kp_zir_type(in_key_zir: [ZirType], in_depth: int, flat_tuple: bool) -> ZirType = if in_depth == 1
+  && !flat_tuple { in_key_zir[0] else #outOfBounds -> #unknown } else { #tuple(in_key_zir) };
+
+/// Synthesizes formal `Param` descriptors for every named key and value binder in [r].
+///
+/// Mirrors `crates/zed-check/src/elab/lower_expr_remap.rs::synthetic_binder_params`.
+synthetic_binder_params(r: RemapClause) -> [Param] {
+  kps = loop i {
+    initial .out: [Param] = [];
+    while i < r.key_binders.len;
+    out' = match r.key_binders[i] {
+      #outOfBounds -> out,
+      b -> match b.name {
+        #none -> out,
+        nm -> out.push(Param(name: nm, ty: #none, default: #none, span: b.span)),
+      },
+    };
+  }.out;
+  match r.val_binder.name {
+    #none -> kps,
+    nm -> kps.push(Param(name: nm, ty: #none, default: #none, span: r.val_binder.span)),
+  }
+}
+
+/// Saves [ctx]'s active lexical environment and binds captured outer defs inside [lam_rid].
+///
+/// Mirrors `crates/zed-check/src/elab/lower_expr_remap.rs::swap_remap_env`.
+swap_remap_env(ctx: ZirLowerer, lam_rid: RegionId, cap_params: [ValueId], captures: CaptureSet) -> (
+  ZirLowerer,
+  SavedLambdaEnv,
+) {
+  saved = SavedLambdaEnv(
+    region: ctx.cur_region,
+    def_values: ctx.def_values,
+    scope_syms: ctx.scope_syms,
+    def_undo: ctx.def_undo,
+    sym_undo: ctx.sym_undo,
+    this_val: ctx.this_val,
+    non_tail_depth: ctx.non_tail_depth,
+  );
+  c0 = ctx with {
+    cur_region = lam_rid,
+    def_values = Map(),
+    scope_syms = Map(),
+    def_undo = [],
+    sym_undo = [],
+    this_val = #none,
+    non_tail_depth = 0,
+  };
+  (c1, idx0) = if captures.captures_this && saved.this_val is not #none {
+    (c0 with { this_val = cap_params[0] else #outOfBounds -> #none }, 1)
+  } else { (c0, 0) };
+  c2 = loop i {
+    initial .c = c1;
+    initial idx = idx0;
+    while i < captures.free_defs.len;
+    (nc, ni) = match captures.free_defs[i] {
+      #outOfBounds -> (c, idx),
+      def_id -> if saved.def_values.contains(def_id.raw) && idx < cap_params.len {
+        pv = cap_params[idx] else #outOfBounds -> 0;
+        sym = match resolved_unit_def(c.resolved, def_id) { #none -> #none, di -> di.name };
+        (zir_bind_def(c, def_id, sym, pv), idx + 1)
+      } else { (c, idx) },
+    };
+    c' = nc;
+    idx' = ni;
+  }.c;
+  (c2, saved)
+}
+
+/// Restores [ctx]'s lexical environment from [saved] and returns the parent `RegionId`.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_expr_remap.rs::restore_remap_lambda`.
+restore_remap_lambda(ctx: ZirLowerer, saved: SavedLambdaEnv) -> (ZirLowerer, RegionId) {
+  c1 = ctx with {
+    cur_region = saved.region,
+    def_values = saved.def_values,
+    scope_syms = saved.scope_syms,
+    def_undo = saved.def_undo,
+    sym_undo = saved.sym_undo,
+    this_val = saved.this_val,
+    non_tail_depth = saved.non_tail_depth,
+  };
+  (c1, saved.region)
+}
+
+/// Schedules capture discovery across `Expr::Remap` while respecting binder shadowing of `key_binders` and
+/// `val_binder`.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_expr_remap.rs::visit_remap_captures`.
+visit_remap_captures(r: RemapClause, scratch: CaptureScratch) -> CaptureScratch {
+  w0 = match r.reducer { #none -> scratch.work, red -> scratch.work.push(#expr(red)) };
+  w1 = w0.push(#popBoundScope).push(#expr(r.out_val));
+  w2 = loop {
+    initial i = r.out_keys.len;
+    initial .w = w1;
+    while i > 0;
+    ni = i - 1;
+    w' = match r.out_keys[ni] { #outOfBounds -> w, lv -> w.push(#expr(lv.expr)) };
+    i' = ni;
+  }.w;
+  w3 = match r.val_binder.name { #none -> w2, sym -> w2.push(#bindName(sym, r.val_binder.span)) };
+  w4 = loop {
+    initial i = r.key_binders.len;
+    initial .w = w3;
+    while i > 0;
+    ni = i - 1;
+    w' = match r.key_binders[ni] {
+      #outOfBounds -> w,
+      b -> match b.name { #none -> w, sym -> w.push(#bindName(sym, b.span)) },
+    };
+    i' = ni;
+  }.w;
+  scratch with { work = w4.push(#pushBoundScope).push(#expr(r.source)) }
+}
+
+/// Emits a key-projection ZIR closure `(kp, val) -> out_keys` for surface `Expr::Remap`.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_expr_remap_key.rs::build_key_lambda`.
+build_key_lambda(
+  ctx: ZirLowerer,
+  plan: CheckedRemapExpr,
+  in_key_zir: [ZirType],
+  in_val_fact: EdgeFact,
+  eff_keys: [OutKeySpec],
+  in_depth: int,
+  out_depth: int,
+  is_flat_tuple_out: bool,
+  span: Span,
+) -> (ZirLowerer, ValueId) {
+  kp_ty = params_kp_zir_type(in_key_zir, in_depth, plan.input_is_flat_tuple);
+  specs: [ParamSpec] = [param_spec_new(edge_fact_typed(kp_ty)), param_spec_new(in_val_fact)];
+  (c1, lam_rid, ps) = zir_create_region(ctx, #lambda, specs);
+  kp_param = ps[0] else #outOfBounds -> 0;
+  built = loop i {
+    initial .c = c1;
+    initial .outs: [ValueId] = [];
+    while i < eff_keys.len;
+    (c_n, v_n) = match eff_keys[i] {
+      #outOfBounds -> zir_emit_const(c, lam_rid, #int(0), edge_fact_typed(#int), span),
+      #inputCoord(idx) -> if in_depth == 1 && !plan.input_is_flat_tuple { (c, kp_param) } else {
+        kty = in_key_zir[idx] else #outOfBounds -> #unknown;
+        zir_emit_prim(c, lam_rid, #tupleGet(idx), [kp_param], edge_fact_typed(kty), span)
+      },
+      #expr(_) -> zir_emit_const(c, lam_rid, #int(i), edge_fact_typed(#int), span),
+    };
+    c' = c_n;
+    outs' = outs.push(v_n);
+  };
+  (c2, res_v) = if out_depth == 1 && !is_flat_tuple_out {
+    (built.c, built.outs[0] else #outOfBounds -> kp_param)
+  } else { zir_emit_prim(built.c, lam_rid, #tupleMake, built.outs, edge_fact_unknown(), span) };
+  c3 = zir_set_region_results(c2, lam_rid, [res_v]);
+  res_ty = if in_depth >= 2 || out_depth != 1 || is_flat_tuple_out { #unknown } else {
+    match plan.out_key_tys[0] { #outOfBounds -> #unknown, t -> lower_type_to_edge_fact(c3.typed.arena, t).ty }
+  };
+  fn_fact = edge_fact_typed(#func([kp_ty, in_val_fact.ty], [res_ty]));
+  zir_emit_lambda(c3, c3.cur_region, lam_rid, 2, [], fn_fact, span)
+}
+
+/// Emits a leaf-value projection ZIR closure `(kp, val) -> out_val` for surface `Expr::Remap`.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_expr_remap_key.rs::build_val_lambda`.
+build_val_lambda(
+  ctx: ZirLowerer,
+  plan: CheckedRemapExpr,
+  in_key_zir: [ZirType],
+  in_val_fact: EdgeFact,
+  leaf_fact: EdgeFact,
+  in_depth: int,
+  span: Span,
+) -> (ZirLowerer, ValueId) {
+  kp_ty = params_kp_zir_type(in_key_zir, in_depth, plan.input_is_flat_tuple);
+  specs: [ParamSpec] = [param_spec_new(edge_fact_typed(kp_ty)), param_spec_new(in_val_fact)];
+  (c1, lam_rid, ps) = zir_create_region(ctx, #lambda, specs);
+  val_param = ps[1] else #outOfBounds -> 0;
+  c2 = zir_set_region_results(c1, lam_rid, [val_param]);
+  fn_fact = edge_fact_typed(#func([kp_ty, in_val_fact.ty], [leaf_fact.ty]));
+  zir_emit_lambda(c2, c2.cur_region, lam_rid, 2, [], fn_fact, span)
+}

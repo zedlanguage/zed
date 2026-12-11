@@ -15,7 +15,7 @@ import intern.interner.{SymId, interner_resolve};
 
 import span.types.{Span};
 
-import syntax.ast.{arena_expr_span};
+import syntax.ast.{arena_expr, arena_expr_span};
 
 import syntax.ast.decl_annot.{BindTarget};
 
@@ -181,9 +181,10 @@ finish_bind_stmt(
   val_ty: TypeId,
   stmt_span: Span,
 ) -> CheckEnv {
+  is_hole_val = match arena_expr(inputs.ast, val_expr) { #hole -> true, _ -> false };
   (e1, eff_ty) = match ann_ty {
     #none -> (env, val_ty),
-    (exp, _) -> {
+    (exp, _) -> if is_hole_val { (env, exp) } else {
       vspan = match arena_expr_span(inputs.ast, val_expr) { #none -> stmt_span, sp -> sp };
       sub_ok = match is_subtype(env.arena, val_ty.raw, exp.raw) { #ok(b) -> b, #refusal(_) -> false };
       e_chk = if sub_ok { env } else {

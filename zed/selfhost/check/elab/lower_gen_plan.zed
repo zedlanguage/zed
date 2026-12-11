@@ -11,6 +11,14 @@ import syntax.ast.{AstArena, arena_expr_span};
 
 import syntax.ast.ids.{ExprId};
 
+import zir.attached_plans.{builder_attach_frame_plan, builder_attach_theta_plan};
+
+import zir.frames.{FrameRequestedSite, FrameWindowPlan};
+
+import zir.frames_plan.{frame_window_plan_from_theta_plan};
+
+import zir.frames_validate_err.{FramePlanError};
+
 import zir.theta.{
   ThetaCheckpointSlot,
   ThetaGenVarSpec,
@@ -23,7 +31,10 @@ import zir.theta.{
   ThetaStopKind,
   ThetaStopSpec,
   theta_key_only_split_default,
+  theta_retention_covers_lookback,
 };
+
+import check.elab.lower_expr_step.{ZirLowerer};
 
 import zir.theta_hash.{theta_plan_new};
 
@@ -98,6 +109,73 @@ build_theta_plan_from_gen(
   );
   match validate_theta_plan(tp) { #err(e) -> #err(e), #ok -> #ok(tp) }
 }
+
+/// Synthesizes a validated `FrameWindowPlan` from a validated [theta] plan, returning `#ok(#none)` when
+/// [theta] carries zero generation variables.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_gen_plan.rs::build_frame_plan_from_theta`.
+build_frame_plan_from_theta(theta: ThetaLoopPlan, interner: StringInterner) -> #ok(FrameWindowPlan | #none)
+  | #err(FramePlanError) = if theta.gen_vars.len == 0 { #ok(#none) } else {
+  sites = loop i {
+    initial .acc: [FrameRequestedSite] = [];
+    while i < theta.gen_vars.len;
+    acc' = match theta.gen_vars[i] {
+      #outOfBounds -> acc,
+      gv -> {
+        a1: [FrameRequestedSite] = if gv.max_lookback >= 1 {
+          acc.push(
+            FrameRequestedSite(
+              var_slot: gv.slot,
+              kind: #relativeLookback(gv.max_lookback),
+              min_step_at_site: 0,
+              span: theta.span,
+            ),
+          )
+        } else { acc };
+        match theta.demanded_bound {
+          #none -> a1,
+          #some(bound) -> if bound >= 1
+            && !gv.local_var
+            && theta_retention_covers_lookback(gv.retention, bound) {
+            a1.push(
+              FrameRequestedSite(
+                var_slot: gv.slot,
+                kind: #sliceLastK(bound),
+                min_step_at_site: 0,
+                span: theta.span,
+              ),
+            )
+          } else { a1 },
+        }
+      },
+    };
+  }.acc;
+  match frame_window_plan_from_theta_plan(theta, sites, interner) { #err(e) -> #err(e), fp -> #ok(fp) }
+};
+
+/// Extracts and attaches validated `ThetaLoopPlan` and `FrameWindowPlan` metadata for [eid] onto
+/// `ctx.builder`.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_gen_plan.rs::attach_loop_plans_to_builder`.
+attach_loop_plans_to_builder(
+  ctx: ZirLowerer,
+  eid: ExprId,
+) -> ZirLowerer = match ctx.typed.gen_plans.loops.get(eid) {
+  #notFound -> ctx,
+  gp -> match build_theta_plan_from_gen(ctx.ast, ctx.typed, gp, ctx.interner) {
+    #err(_) -> ctx,
+    #ok(theta) -> {
+      b1 = match build_frame_plan_from_theta(theta, ctx.interner) {
+        #ok(fp_opt) -> match fp_opt {
+          #none -> ctx.builder,
+          fp -> builder_attach_frame_plan(ctx.builder, fp),
+        },
+        #err(_) -> ctx.builder,
+      };
+      ctx with { builder = builder_attach_theta_plan(b1, theta) }
+    },
+  },
+};
 
 /// Extracts and validates canonical `ThetaLoopPlan`s for every checked loop in `typed.gen_plans`, sorted
 /// deterministically by ascending `ExprId`.
@@ -254,18 +332,7 @@ local classify_loop_kind(plan: GenLoopPlan) -> ThetaLoopKind = if plan.is_loop {
 local plan_has_guard_pos(guards: [GuardPlan], want: GenGuardPos) -> bool = loop i {
   initial .hit = false;
   while i < guards.len && !hit;
-  g = guards[i]
-    else #outOfBounds -> GuardPlan(
-      stmt: -1,
-      cond: -1,
-      pos: #before,
-      is_presburger: false,
-      can_bubble_atom: false,
-      reads_primed: false,
-    );
-  if g.pos == want {
-    hit' = true;
-  };
+  hit' = match guards[i] { #outOfBounds -> false, g -> g.pos == want };
 }.hit;
 
 /// Translates `StepCountPlan` into a canonical `ThetaStepCountSpec`.
@@ -291,29 +358,21 @@ local translate_gen_vars(
 ) -> [ThetaGenVarSpec] = loop i {
   initial .out: [ThetaGenVarSpec] = [];
   while i < gvs.len;
-  gv = gvs[i]
-    else #outOfBounds -> GenVarPlan(
-      name: SymId(raw: 0),
-      ty: typed.arena.any,
-      is_local: false,
-      carry_forward: false,
-      max_lookback: 0,
-      retention: #inPlaceZero,
-    );
-  ret = translate_retention(gv.retention, demanded);
-  ef = lower_type_to_edge_fact(typed.arena, gv.ty);
-  out' = out.push(
-    ThetaGenVarSpec(
-      slot: i,
-      ty: ef.ty,
-      local_var: gv.is_local,
-      carry_forward: gv.carry_forward,
-      max_lookback: gv.max_lookback,
-      retention: ret,
-      may_carry_skipped_sentinel: false,
-      debug_name: #some(gv.name),
+  out' = match gvs[i] {
+    #outOfBounds -> out,
+    gv -> out.push(
+      ThetaGenVarSpec(
+        slot: i,
+        ty: lower_type_to_edge_fact(typed.arena, gv.ty).ty,
+        local_var: gv.is_local,
+        carry_forward: gv.carry_forward,
+        max_lookback: gv.max_lookback,
+        retention: translate_retention(gv.retention, demanded),
+        may_carry_skipped_sentinel: false,
+        debug_name: #some(gv.name),
+      ),
     ),
-  );
+  };
 }.out;
 
 /// Translates a checked `RetentionWindow` into `ThetaRetentionSpec`.
@@ -399,24 +458,17 @@ local translate_step_locals(
 local translate_stops(guards: [GuardPlan]) -> [ThetaStopSpec] = loop i {
   initial .out: [ThetaStopSpec] = [];
   while i < guards.len;
-  g = guards[i]
-    else #outOfBounds -> GuardPlan(
-      stmt: -1,
-      cond: -1,
-      pos: #before,
-      is_presburger: false,
-      can_bubble_atom: false,
-      reads_primed: false,
-    );
-  kind: ThetaStopKind = match g.pos { #before -> #whileBefore, #after -> #untilAfter };
-  out' = out.push(
-    ThetaStopSpec(
-      kind:,
-      is_presburger: g.is_presburger,
-      can_bubble_atom: g.can_bubble_atom,
-      reads_primed: g.reads_primed,
+  out' = match guards[i] {
+    #outOfBounds -> out,
+    g -> out.push(
+      ThetaStopSpec(
+        kind: match g.pos { #before -> #whileBefore, #after -> #untilAfter },
+        is_presburger: g.is_presburger,
+        can_bubble_atom: g.can_bubble_atom,
+        reads_primed: g.reads_primed,
+      ),
     ),
-  );
+  };
 }.out;
 
 /// Builds a `ThetaKeyOnlySplit` when eligible for parallel key-only extraction.

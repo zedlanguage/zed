@@ -1,0 +1,376 @@
+//! Per-region `StreamPlan` collector synthesizing validated DBSP dataflow graphs (`#source`, `#map` +
+//! `StreamInjectivityWitness`, `#whereFilter`, `#arrangement`, `#streamJoin`, `#distinct`, `#fold`, `#delay`,
+//! `#integrate`, `#differentiate`, `#tumblingWindow`, and scoped `#enterScope`/`#nestedFixFeedback`/
+//! `#leaveScope`) into `ZirModule.stream_plans` (`R5-02a`, `R5-03`).
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_stream_plan.rs
+
+import hash.hasher.{hasher_new};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{RegionId, ValueId};
+
+import zir.remap.{ZirCatalogEntry, ZirEdgeInvertibility, zir_catalog_entry_number};
+
+import zir.stream_ir.{
+  OptStreamWitness,
+  StageArrangementInfo,
+  StageJoinInfo,
+  StageMapInfo,
+  StageWindowInfo,
+  StreamInjectivityWitness,
+  StreamPlan,
+  StreamStage,
+  StreamStageId,
+  StreamStageKind,
+  stage_use_counts,
+};
+
+import zir.stream_ir_ops.{StreamMapOp, StreamPredOp};
+
+import zir.stream_ir_validate.{validate_stream_plan};
+
+import check.s4_core.util.{sort_ints};
+
+/// Resolved DBSP / streaming operator classification stored per expression (`StreamOpKind`).
+///
+/// Mirrors `crates/zed-check/src/stream_ops_types.rs::StreamOpKind`.
+type StreamOpKind = #zsetNew
+  | #zsetInsert
+  | #zsetAdd
+  | #zsetNegate
+  | #zsetFilter
+  | #zsetMap
+  | #zsetJoin
+  | #zsetDistinct
+  | #zsetCount
+  | #streamDelay
+  | #streamIntegrate
+  | #streamDifferentiate
+  | #streamWindow
+  | #streamSlidingWindow
+  | #streamJoin
+  | #streamDistinct
+  | #streamNestedFix
+  | #waveAdvance
+  | #waveValidateGraph;
+
+/// Returns the canonical runtime `zed_rt_dbsp_apply` opcode (`1..=19`) for [kind].
+stream_op_kind_code(kind: StreamOpKind) -> int = match kind {
+  #zsetNew -> 1,
+  #zsetInsert -> 2,
+  #zsetAdd -> 3,
+  #zsetNegate -> 4,
+  #zsetFilter -> 5,
+  #zsetMap -> 6,
+  #zsetJoin -> 7,
+  #zsetDistinct -> 8,
+  #zsetCount -> 9,
+  #streamDelay -> 10,
+  #streamIntegrate -> 11,
+  #streamDifferentiate -> 12,
+  #streamWindow -> 13,
+  #streamSlidingWindow -> 14,
+  #streamJoin -> 15,
+  #streamDistinct -> 16,
+  #streamNestedFix -> 17,
+  #waveAdvance -> 18,
+  #waveValidateGraph -> 19,
+};
+
+/// Checked elaboration plan for one DBSP / streaming expression site.
+///
+/// Mirrors `crates/zed-check/src/stream_ops_types.rs::StreamOpPlan`.
+struct StreamOpPlan { kind: StreamOpKind, static_arg1: int | #none, static_arg2: int | #none }
+
+/// Per-region mutable builder state accumulating DBSP stages.
+local struct RegionStreamBuilder {
+  region_id: int,
+  stages: [StreamStage],
+  val_to_stage: Map(ValueId, StreamStageId),
+  next_source_id: int,
+}
+
+/// Per-module accumulator collecting elaborated DBSP/stream operations into deterministic, structurally
+/// validated `StreamPlan`s attached to `ZirModule.stream_plans`.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_stream_plan.rs::StreamPlanCollector`.
+struct StreamPlanCollector { regions: Map(int, RegionStreamBuilder) }
+
+/// Creates an empty [StreamPlanCollector].
+stream_plan_collector_new() -> StreamPlanCollector = StreamPlanCollector(regions: Map());
+
+/// Appends one `StreamStage` to [b] and returns `(updated_builder, stage_id)`.
+local push_stage(b: RegionStreamBuilder, scope: int, kind: StreamStageKind) -> (
+  RegionStreamBuilder,
+  StreamStageId,
+) {
+  id = b.stages.len;
+  st = StreamStage(id:, region_id: b.region_id, scope:, order: #lex, effect: #pure, kind:);
+  (b with { stages = b.stages.push(st) }, id)
+}
+
+/// Appends a `#source` stage to [b] and returns `(updated_builder, stage_id)`.
+local push_source(b: RegionStreamBuilder, initially_distinct: bool) -> (RegionStreamBuilder, StreamStageId) {
+  sid = b.next_source_id;
+  push_stage(b with { next_source_id = sid + 1 }, 0, #source(sid, initially_distinct))
+}
+
+/// Resolves [val_opt] to its upstream stage ID or synthesizes a fresh `#source` stage.
+local ensure_input(b: RegionStreamBuilder, val_opt: ValueId | #none, initially_distinct: bool) -> (
+  RegionStreamBuilder,
+  StreamStageId,
+) = match val_opt {
+  #none -> push_source(b, initially_distinct),
+  v -> match b.val_to_stage.get(v) {
+    #notFound -> {
+      (b1, sid) = push_source(b, initially_distinct);
+      (b1 with { val_to_stage = b1.val_to_stage.set(v, sid) }, sid)
+    },
+    sid -> (b, sid),
+  },
+};
+
+/// Constructs a proof-grade `StreamInjectivityWitness` committed by BLAKE3 `Domain::Cert`.
+local make_injectivity_witness(
+  catalog_entry: ZirCatalogEntry,
+  invertibility: ZirEdgeInvertibility,
+  tag_salt: int,
+) -> StreamInjectivityWitness {
+  digest = hasher_new(#cert)
+    .write_str("zed.stream.injectivity.v1")
+    .write_tag(zir_catalog_entry_number(catalog_entry))
+    .write_u64(tag_salt).finish;
+  StreamInjectivityWitness(
+    catalog_entry:,
+    invertibility:,
+    grade: #proved,
+    requires_collision_atom: false,
+    cert_digest: digest,
+  )
+}
+
+/// Lowers static filter tag/param pair into a `StreamPredOp`.
+local lower_pred_op(tag: int | #none, param: int | #none) -> StreamPredOp {
+  p = match param { #none -> 0, v -> v };
+  match tag {
+    #none -> #alwaysTrue,
+    t -> match t {
+      1 -> #valueGt(p),
+      2 -> #valueLt(p),
+      3 -> #keyGe(p),
+      4 -> #keyLt(p),
+      5 -> if p > 0 then #valueModEq(p, 0) else #alwaysTrue,
+      _ -> #alwaysTrue,
+    },
+  }
+}
+
+/// Lowers static map tag/param pair into `(StreamMapOp, ZirEdgeInvertibility, OptStreamWitness)`.
+local lower_map_op(tag: int | #none, param: int | #none) -> (
+  StreamMapOp,
+  ZirEdgeInvertibility,
+  OptStreamWitness,
+) {
+  p = match param { #none -> 0, v -> v };
+  match tag {
+    #none -> (#identity, #bijective, #some(make_injectivity_witness(#identity, #bijective, 0))),
+    t -> match t {
+      1 -> (#addConst(p), #bijective, #some(make_injectivity_witness(#strictMonotone, #bijective, 1))),
+      2 -> if p != 0 {
+        inv: ZirEdgeInvertibility = if p == 1 || p == -1 then #bijective else #injective;
+        (#mulConst(p), inv, #some(make_injectivity_witness(#strictMonotone, inv, 2)))
+      } else { (#mulConst(0), #backlinked, #none) },
+      3 -> (#keyAffine(1, p), #bijective, #some(make_injectivity_witness(#strictMonotone, #bijective, 3))),
+      4 -> if p != 0 {
+        (#keyAffine(p, 0), #injective, #some(make_injectivity_witness(#strictMonotone, #injective, 4)))
+      } else { (#identity, #bijective, #some(make_injectivity_witness(#identity, #bijective, 0))) },
+      5 -> if p > 0 { (#keyMod(p), #backlinked, #none) } else {
+        (#identity, #bijective, #some(make_injectivity_witness(#identity, #bijective, 0)))
+      },
+      _ -> (#identity, #bijective, #some(make_injectivity_witness(#identity, #bijective, 0))),
+    },
+  }
+}
+
+/// Records a binary join stage backed by an indexed `#arrangement` on the right input.
+local record_join_stage(b: RegionStreamBuilder, args: [ValueId]) -> (RegionStreamBuilder, StreamStageId) {
+  a0: ValueId | #none = if args.len > 0 { args[0] else #outOfBounds -> #none } else { #none };
+  a1: ValueId | #none = if args.len > 1 { args[1] else #outOfBounds -> #none } else { #none };
+  (b1, left) = ensure_input(b, a0, false);
+  (b2, right_in) = ensure_input(b1, a1, false);
+  (b3, right) = push_stage(
+    b2,
+    0,
+    #arrangement(StageArrangementInfo(input: right_in, key_extractor: #identityKey, order: #lex, scope: 0)),
+  );
+  push_stage(b3, 0, #streamJoin(StageJoinInfo(left:, right:, one_sided_left_ephemeral: false)))
+}
+
+/// Records one ZSet operator stage on [b].
+local record_zset_op(b: RegionStreamBuilder, plan: StreamOpPlan, args: [ValueId]) -> (
+  RegionStreamBuilder,
+  StreamStageId,
+) {
+  a0: ValueId | #none = if args.len > 0 { args[0] else #outOfBounds -> #none } else { #none };
+  match plan.kind {
+    #zsetNew -> push_source(b, false),
+    #zsetInsert -> record_identity_map(b, a0, plan.kind),
+    #zsetAdd -> record_identity_map(b, a0, plan.kind),
+    #zsetNegate -> record_identity_map(b, a0, plan.kind),
+    #zsetFilter -> {
+      (b1, inp) = ensure_input(b, a0, false);
+      push_stage(b1, 0, #whereFilter(inp, lower_pred_op(plan.static_arg1, plan.static_arg2)))
+    },
+    #zsetMap -> {
+      (b1, inp) = ensure_input(b, a0, false);
+      (op, inv, wit) = lower_map_op(plan.static_arg1, plan.static_arg2);
+      push_stage(b1, 0, #map(StageMapInfo(input: inp, op:, invertibility: inv, witness: wit)))
+    },
+    #zsetJoin -> record_join_stage(b, args),
+    #zsetDistinct -> {
+      (b1, inp) = ensure_input(b, a0, false);
+      push_stage(b1, 0, #distinct(inp))
+    },
+    _ -> {
+      (b1, inp) = ensure_input(b, a0, false);
+      push_stage(b1, 0, #fold(inp, #countWeighted))
+    },
+  }
+}
+
+/// Records an identity bijective map stage for ZSet insert/add/negate.
+local record_identity_map(b: RegionStreamBuilder, a0: ValueId | #none, kind: StreamOpKind) -> (
+  RegionStreamBuilder,
+  StreamStageId,
+) {
+  (b1, inp) = ensure_input(b, a0, false);
+  wit = make_injectivity_witness(#identity, #bijective, stream_op_kind_code(kind));
+  push_stage(
+    b1,
+    0,
+    #map(StageMapInfo(input: inp, op: #identity, invertibility: #bijective, witness: #some(wit))),
+  )
+}
+
+/// Records one temporal/window/scoped stream operator stage on [b].
+local record_temporal_op(b: RegionStreamBuilder, plan: StreamOpPlan, args: [ValueId]) -> (
+  RegionStreamBuilder,
+  StreamStageId,
+) {
+  a0: ValueId | #none = if args.len > 0 { args[0] else #outOfBounds -> #none } else { #none };
+  a1: ValueId | #none = if args.len > 1 { args[1] else #outOfBounds -> #none } else { #none };
+  match plan.kind {
+    #streamJoin -> record_join_stage(b, args),
+    #streamDistinct -> {
+      (b1, inp) = ensure_input(b, a0, false);
+      push_stage(b1, 0, #distinct(inp))
+    },
+    #streamDelay -> {
+      (b1, inp) = ensure_input(b, a0, false);
+      raw_d = match plan.static_arg1 { #none -> 1, v -> v };
+      push_stage(b1, 0, #delay(inp, if raw_d < 1 then 1 else raw_d))
+    },
+    #streamIntegrate -> {
+      (b1, inp) = ensure_input(b, a0, false);
+      push_stage(b1, 0, #integrate(inp))
+    },
+    #streamDifferentiate -> {
+      (b1, inp) = ensure_input(b, a0, false);
+      push_stage(b1, 0, #differentiate(inp))
+    },
+    #streamWindow -> record_window_stage(b, a0, plan, 0),
+    #streamSlidingWindow -> record_window_stage(b, a0, plan, 1),
+    #streamNestedFix -> {
+      (b1, seed_in) = ensure_input(b, a1, false);
+      (b2, entered) = push_stage(b1, 1, #enterScope(seed_in, 1));
+      (b3, fb) = push_stage(b2, 1, #nestedFixFeedback(entered, 1));
+      push_stage(b3, 0, #leaveScope(fb))
+    },
+    #waveAdvance -> {
+      (b1, inp) = ensure_input(b, a0, false);
+      push_stage(b1, 0, #delay(inp, 1))
+    },
+    _ -> push_source(b, true),
+  }
+}
+
+/// Records a `#tumblingWindow` stage with clamped width/lateness bounds.
+local record_window_stage(
+  b: RegionStreamBuilder,
+  a0: ValueId | #none,
+  plan: StreamOpPlan,
+  default_lat: int,
+) -> (RegionStreamBuilder, StreamStageId) {
+  (b1, inp) = ensure_input(b, a0, false);
+  w0 = match plan.static_arg1 { #none -> 1, v -> v };
+  width = if w0 < 1 then 1 else w0;
+  l0 = match plan.static_arg2 { #none -> default_lat, v -> v };
+  allowed_lateness = if l0 < 0 then 0 else l0;
+  push_stage(b1, 0, #tumblingWindow(StageWindowInfo(input: inp, width:, allowed_lateness:)))
+}
+
+/// Records one lowered stream/DBSP operation in [region] producing [out_val].
+///
+/// Mirrors `StreamPlanCollector::record`.
+stream_plan_collector_record(
+  col: StreamPlanCollector,
+  region: RegionId,
+  plan: StreamOpPlan,
+  args: [ValueId],
+  out_val: ValueId,
+) -> StreamPlanCollector {
+  b0 = col.regions.get(region)
+    else #notFound -> RegionStreamBuilder(
+      region_id: region,
+      stages: [],
+      val_to_stage: Map(),
+      next_source_id: 0,
+    );
+  is_zset = match plan.kind {
+    #zsetNew -> true,
+    #zsetInsert -> true,
+    #zsetAdd -> true,
+    #zsetNegate -> true,
+    #zsetFilter -> true,
+    #zsetMap -> true,
+    #zsetJoin -> true,
+    #zsetDistinct -> true,
+    #zsetCount -> true,
+    _ -> false,
+  };
+  (b1, out_st) = if is_zset then record_zset_op(b0, plan, args) else record_temporal_op(b0, plan, args);
+  b2 = b1 with { val_to_stage = b1.val_to_stage.set(out_val, out_st) };
+  col with { regions = col.regions.set(region, b2) }
+}
+
+/// Finalizes all non-empty per-region `StreamPlan`s in deterministic `RegionId` order and attaches valid
+/// plans onto `module.stream_plans`.
+///
+/// Mirrors `StreamPlanCollector::flush_into`.
+stream_plan_collector_flush(col: StreamPlanCollector, module: ZirModule) -> ZirModule {
+  keys = sort_ints(col.regions.keys());
+  loop i {
+    initial .m = module;
+    while i < keys.len;
+    rk = keys[i] else #outOfBounds -> -1;
+    m' = match col.regions.get(rk) {
+      #notFound -> m,
+      b -> if b.stages.len == 0 { m } else {
+        base = StreamPlan(stages: b.stages, outputs: []);
+        uses = stage_use_counts(base);
+        outs = loop j {
+          initial .acc: [StreamStageId] = [];
+          while j < uses.len;
+          acc' = if (uses[j] else #outOfBounds -> 1) == 0 then acc.push(j) else acc;
+        }.acc;
+        plan = base with { outputs = outs };
+        match validate_stream_plan(plan) {
+          #ok -> m with { stream_plans = m.stream_plans.push(plan) },
+          #err(_) -> m,
+        }
+      },
+    };
+  }.m
+}

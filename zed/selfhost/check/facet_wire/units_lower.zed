@@ -131,7 +131,7 @@ local collect_unit_bodies(
   }.acc
 }
 
-/// Lowers one body via [walk_lower_body], emits unknown-receiver diagnostics, and translates rewrites.
+/// Lowers one body via `walk_lower_body`, emits unknown-receiver diagnostics, and translates rewrites.
 local check_one_unit_body(sh0: UnitWalkShared, fb: FnBody, out0: UnitOutcome) -> (
   UnitWalkShared,
   UnitOutcome,

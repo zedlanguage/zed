@@ -81,7 +81,7 @@ local enter_kprelude_selected(
   }
 }
 
-/// Evaluates one [ArgSource] onto [work] or directly onto [vals] for punned arguments.
+/// Evaluates one `ArgSource` onto [work] or directly onto [vals] for punned arguments.
 ///
 /// Mirrors `eval_karg`.
 eval_karg(ctx: KernelLowerer, src: ArgSource, work: [KStep], vals: [TermId]) -> (

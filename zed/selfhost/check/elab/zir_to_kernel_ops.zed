@@ -1,0 +1,429 @@
+//! Compound RVSDG region (`#lambda`, `#gamma`, `#theta`, `#elseHandle`) and `PrimOp` translators for
+//! `check.elab.zir_to_kernel` (`R6-02b`).
+//!
+//! Mirrors: crates/zed-check/src/elab/zir_to_kernel_ops.rs
+
+import intern.interner.{SymId};
+
+import kernel.term.{MatchArm, Term, TermArena, pat_alloc, term_alloc_spanned, term_arena_new};
+
+import kernel.term_prim.{Prim};
+
+import kernel.value_types.{
+  TermId,
+  ValArena,
+  val_arena_new,
+  val_atom,
+  val_bool,
+  val_bytes,
+  val_f64,
+  val_int,
+  val_rat,
+  val_str,
+  val_unit,
+};
+
+import num.float.{canon_f64_new, f32_bits_to_f64};
+
+import num.int.{int_from_zed};
+
+import span.types.{Span};
+
+import zir.ir.{ZirModule, zir_else_arms, zir_region_pool_slice};
+
+import zir.ir_ids.{FuncId, RegionId, ValueId};
+
+import zir.ir_ops.{ConstVal, ElseArm, IdSpan, OptRegionId, PrimOp};
+
+/// Deterministic synthetic kernel symbol for top-level ZIR function [fid] (`0x8000_0000 | fid`).
+///
+/// Mirrors `crates/zed-check/src/elab/zir_to_kernel.rs::func_sym`.
+func_sym(fid: FuncId) -> SymId = SymId(raw: bitOr(2147483648, fid));
+
+/// Deterministic synthetic kernel symbol for ZIR SSA value [vid] (`0xA000_0000 | vid`).
+///
+/// Mirrors `crates/zed-check/src/elab/zir_to_kernel.rs::val_sym`.
+val_sym(vid: ValueId) -> SymId = SymId(raw: bitOr(2684354560, vid));
+
+/// Translation context translating a validated `ZirModule` into `zed-kernel` terms.
+///
+/// Mirrors `crates/zed-check/src/elab/zir_to_kernel.rs::ZirKernelCtx`.
+struct ZirKernelCtx { module: ZirModule, arena: TermArena, vals: ValArena, next_fresh: int }
+
+/// Creates a fresh [ZirKernelCtx] for [module].
+zir_kernel_ctx_new(module: ZirModule) -> ZirKernelCtx = ZirKernelCtx(
+  module:,
+  arena: term_arena_new(),
+  vals: val_arena_new(),
+  next_fresh: 3221225472,
+);
+
+/// Allocates a fresh synthetic kernel variable symbol on [ctx].
+zk_fresh_sym(ctx: ZirKernelCtx) -> (ZirKernelCtx, SymId) = (
+  ctx with { next_fresh = ctx.next_fresh + 1 },
+  SymId(raw: ctx.next_fresh),
+);
+
+/// Allocates a spanned kernel `Term` on [ctx].
+zk_alloc(ctx: ZirKernelCtx, term: Term, span: Span) -> (ZirKernelCtx, TermId) {
+  (ar1, tid) = term_alloc_spanned(ctx.arena, term, span);
+  (ctx with { arena = ar1 }, tid)
+}
+
+/// Allocates a kernel `#var(sym)` term on [ctx].
+zk_var(ctx: ZirKernelCtx, sym: SymId, span: Span) -> (ZirKernelCtx, TermId) = zk_alloc(ctx, #var(sym), span);
+
+/// Allocates a kernel `#var(val_sym(vid))` term on [ctx].
+zk_val_var(ctx: ZirKernelCtx, vid: ValueId, span: Span) -> (ZirKernelCtx, TermId) = zk_var(
+  ctx,
+  val_sym(vid),
+  span,
+);
+
+/// Wraps [body] in nested `#letBind` bindings from [pairs] in reverse order.
+zk_wrap_lets(ctx: ZirKernelCtx, pairs: [(SymId, TermId)], body: TermId, span: Span) -> (
+  ZirKernelCtx,
+  TermId,
+) {
+  res = loop {
+    initial i = pairs.len;
+    initial .c = ctx;
+    initial .cur = body;
+    while i > 0;
+    ni = i - 1;
+    (nm, vl) = pairs[ni] else #outOfBounds -> (SymId(raw: 0), cur);
+    (c1, lt) = zk_alloc(c, #letBind(nm, vl, cur), span);
+    c' = c1;
+    cur' = lt;
+    i' = ni;
+  };
+  (res.c, res.cur)
+}
+
+/// Wraps a recursive lambda `f -> (p_0, ...) -> body` in the call-by-value Z combinator.
+///
+/// Mirrors `crates/zed-check/src/elab/zir_to_kernel.rs::wrap_z_combinator`.
+wrap_z_combinator(ctx: ZirKernelCtx, self_sym: SymId, lam: TermId, arity: int, span: Span) -> (
+  ZirKernelCtx,
+  TermId,
+) {
+  (c1, x_sym) = zk_fresh_sym(ctx);
+  (c2, f_lam) = zk_alloc(c1, #lambda([self_sym], lam), span);
+  built = loop i {
+    initial .c = c2;
+    initial .ps: [SymId] = [];
+    initial .vs: [TermId] = [];
+    while i < arity;
+    (ca, psym) = zk_fresh_sym(c);
+    (cb, vt) = zk_var(ca, psym, span);
+    c' = cb;
+    ps' = ps.push(psym);
+    vs' = vs.push(vt);
+  };
+  (c3, xv1) = zk_var(built.c, x_sym, span);
+  (c4, xv2) = zk_var(c3, x_sym, span);
+  (c5, xx) = zk_alloc(c4, #app(xv1, [xv2]), span);
+  (c6, eta_body) = zk_alloc(c5, #app(xx, built.vs), span);
+  (c7, eta) = zk_alloc(c6, #lambda(built.ps, eta_body), span);
+  (c8, f_eta) = zk_alloc(c7, #app(f_lam, [eta]), span);
+  (c9, half) = zk_alloc(c8, #lambda([x_sym], f_eta), span);
+  zk_alloc(c9, #app(half, [half]), span)
+}
+
+/// Lowers one ZIR `ConstVal` into a `Term::Lit` on [ctx].
+///
+/// Mirrors `crates/zed-check/src/elab/zir_to_kernel_ops.rs::lower_const`.
+lower_const(ctx: ZirKernelCtx, cval: ConstVal | #none, span: Span) -> (ZirKernelCtx, TermId) {
+  (va1, vid) = match cval {
+    #none -> val_unit(ctx.vals),
+    #unit -> val_unit(ctx.vals),
+    #bool(b) -> val_bool(ctx.vals, b),
+    #int(i) -> val_int(ctx.vals, int_from_zed(i)),
+    #rat(r) -> val_rat(ctx.vals, r),
+    #f64(cf) -> val_f64(ctx.vals, cf),
+    #f32(cf) -> val_f64(ctx.vals, canon_f64_new(f32_bits_to_f64(cf.bits))),
+    #str(s) -> val_str(ctx.vals, s),
+    #bytes(bs) -> val_bytes(ctx.vals, bs),
+    #atom(nm) -> val_atom(ctx.vals, nm),
+  };
+  zk_alloc(ctx with { vals = va1 }, #lit(vid), span)
+}
+
+/// Lowers a ZIR `#lambda` region node into a `Term::Lambda` wrapped with capture `Let`s.
+///
+/// Mirrors `crates/zed-check/src/elab/zir_to_kernel_ops.rs::lower_lambda`.
+lower_lambda(
+  ctx: ZirKernelCtx,
+  body: RegionId,
+  param_count: int,
+  captures: [ValueId],
+  reg_terms: Map(RegionId, TermId),
+  span: Span,
+) -> (ZirKernelCtx, TermId) {
+  ev: [ValueId] = [];
+  bparams: [ValueId] = match ctx.module.regions[body] { #outOfBounds -> ev, r -> r.params };
+  params = loop i {
+    initial .acc: [SymId] = [];
+    while i < param_count && i < bparams.len;
+    acc' = acc.push(val_sym(bparams[i] else #outOfBounds -> 0));
+  }.acc;
+  bt = reg_terms.get(body) else #notFound -> TermId(raw: 0);
+  (c1, lam) = zk_alloc(ctx, #lambda(params, bt), span);
+  binds = loop i {
+    initial .c = c1;
+    initial .ps: [(SymId, TermId)] = [];
+    while param_count + i < bparams.len && i < captures.len;
+    cp = bparams[param_count + i] else #outOfBounds -> 0;
+    ov = captures[i] else #outOfBounds -> 0;
+    (cn, vt) = zk_val_var(c, ov, span);
+    c' = cn;
+    ps' = ps.push((val_sym(cp), vt));
+  };
+  zk_wrap_lets(binds.c, binds.ps, lam, span)
+}
+
+/// Lowers a ZIR `#gamma` multi-way branch node into a `Term::Match`.
+///
+/// Mirrors `crates/zed-check/src/elab/zir_to_kernel_ops.rs::lower_gamma`.
+lower_gamma(
+  ctx: ZirKernelCtx,
+  branches: IdSpan,
+  ins: [ValueId],
+  reg_terms: Map(RegionId, TermId),
+  span: Span,
+) -> (ZirKernelCtx, TermId) {
+  ev: [ValueId] = [];
+  er: [RegionId] = [];
+  sel_v = ins[0] else #outOfBounds -> 0;
+  fwd: [ValueId] = if ins.len > 1 then ins.slice(1, ins.len) else ev;
+  (c1, sel) = zk_val_var(ctx, sel_v, span);
+  brs: [RegionId] = match zir_region_pool_slice(ctx.module, branches) { #none -> er, #some(xs) -> xs };
+  lb = loop i {
+    initial .c = c1;
+    initial .out: [TermId] = [];
+    while i < brs.len;
+    br = brs[i] else #outOfBounds -> 0;
+    bparams: [ValueId] = match c.module.regions[br] { #outOfBounds -> ev, r -> r.params };
+    bs = loop j {
+      initial .cc = c;
+      initial .ps: [(SymId, TermId)] = [];
+      while j < bparams.len && j < fwd.len;
+      bp = bparams[j] else #outOfBounds -> 0;
+      fv = fwd[j] else #outOfBounds -> 0;
+      (cn, vt) = zk_val_var(cc, fv, span);
+      cc' = cn;
+      ps' = ps.push((val_sym(bp), vt));
+    };
+    rt = reg_terms.get(br) else #notFound -> TermId(raw: 0);
+    (c2, bt) = zk_wrap_lets(bs.cc, bs.ps, rt, span);
+    c' = c2;
+    out' = out.push(bt);
+  };
+  (c_arms, arms) = if lb.out.len == 2 {
+    b0 = lb.out[0] else #outOfBounds -> TermId(raw: 0);
+    b1 = lb.out[1] else #outOfBounds -> TermId(raw: 0);
+    (va1, vf) = val_bool(lb.c.vals, false);
+    (va2, vt) = val_bool(va1, true);
+    (va3, v0) = val_int(va2, int_from_zed(0));
+    (ar1, pf) = pat_alloc(lb.c.arena, #lit(vf));
+    (ar2, pt) = pat_alloc(ar1, #lit(vt));
+    (ar3, p0) = pat_alloc(ar2, #lit(v0));
+    (ar4, pw) = pat_alloc(ar3, #wildcard);
+    (
+      lb.c with { vals = va3, arena = ar4 },
+      [
+        MatchArm(pattern: pf, body: b0),
+        MatchArm(pattern: pt, body: b1),
+        MatchArm(pattern: p0, body: b0),
+        MatchArm(pattern: pw, body: b1),
+      ],
+    )
+  } else {
+    built = loop i {
+      initial .c = lb.c;
+      initial .acc: [MatchArm] = [];
+      while i < lb.out.len;
+      bt = lb.out[i] else #outOfBounds -> TermId(raw: 0);
+      if i + 1 == lb.out.len {
+        (ar1, pw) = pat_alloc(c.arena, #wildcard);
+        c' = c with { arena = ar1 };
+        acc' = acc.push(MatchArm(pattern: pw, body: bt));
+      } else {
+        (va1, vi) = val_int(c.vals, int_from_zed(i));
+        (ar1, pi) = pat_alloc(c.arena, #lit(vi));
+        c' = c with { vals = va1, arena = ar1 };
+        acc' = acc.push(MatchArm(pattern: pi, body: bt));
+      };
+    };
+    (built.c, built.acc)
+  };
+  zk_alloc(c_arms, #matchExpr(sel, arms), span)
+}
+
+/// Lowers a ZIR `#theta` structured loop into a Z-combinator tail-recursive kernel term.
+///
+/// Mirrors `crates/zed-check/src/elab/zir_to_kernel_ops.rs::lower_theta`.
+lower_theta(
+  ctx: ZirKernelCtx,
+  body: RegionId,
+  ins: [ValueId],
+  reg_terms: Map(RegionId, TermId),
+  span: Span,
+) -> (ZirKernelCtx, TermId) {
+  ev: [ValueId] = [];
+  bparams: [ValueId] = match ctx.module.regions[body] { #outOfBounds -> ev, r -> r.params };
+  params = loop i {
+    initial .acc: [SymId] = [];
+    while i < bparams.len;
+    acc' = acc.push(val_sym(bparams[i] else #outOfBounds -> 0));
+  }.acc;
+  (c1, loop_sym) = zk_fresh_sym(ctx);
+  (c2, res_sym) = zk_fresh_sym(c1);
+  bt = reg_terms.get(body) else #notFound -> TermId(raw: 0);
+  (c3, rv) = zk_var(c2, res_sym, span);
+  (va1, z0) = val_int(c3.vals, int_from_zed(0));
+  (c4, i0) = zk_alloc(c3 with { vals = va1 }, #lit(z0), span);
+  (c5, cond_t) = zk_alloc(c4, #prim(#tupleGet, [rv, i0]), span);
+  next_args = loop i {
+    initial .c = c5;
+    initial .args: [TermId] = [];
+    while i < params.len;
+    (va_i, vi) = val_int(c.vals, int_from_zed(i + 1));
+    (ca, it) = zk_alloc(c with { vals = va_i }, #lit(vi), span);
+    (cb, rvi) = zk_var(ca, res_sym, span);
+    (cc, slot_t) = zk_alloc(cb, #prim(#tupleGet, [rvi, it]), span);
+    c' = cc;
+    args' = args.push(slot_t);
+  };
+  (c6, lv) = zk_var(next_args.c, loop_sym, span);
+  (c7, rec_call) = zk_alloc(c6, #app(lv, next_args.args), span);
+  (c8, done_t) = if next_args.args.len == 1 { (c7, next_args.args[0] else #outOfBounds -> rv) } else {
+    zk_alloc(c7, #tuple(next_args.args), span)
+  };
+  (c9, br) = zk_alloc(c8, #ifExpr(cond_t, rec_call, done_t), span);
+  (c10, step_body) = zk_alloc(c9, #letBind(res_sym, bt, br), span);
+  (c11, lam) = zk_alloc(c10, #lambda(params, step_body), span);
+  (c12, fixed) = wrap_z_combinator(c11, loop_sym, lam, params.len, span);
+  init_vs = loop i {
+    initial .c = c12;
+    initial .acc: [TermId] = [];
+    while i < ins.len;
+    (cn, vt) = zk_val_var(c, ins[i] else #outOfBounds -> 0, span);
+    c' = cn;
+    acc' = acc.push(vt);
+  };
+  zk_alloc(init_vs.c, #app(fixed, init_vs.acc), span)
+}
+
+/// Lowers a ZIR `#elseHandle` failure-atom dispatch node into a `Term::Match`.
+///
+/// Mirrors `crates/zed-check/src/elab/zir_to_kernel_ops.rs::lower_else_handle`.
+lower_else_handle(
+  ctx: ZirKernelCtx,
+  body: RegionId,
+  arms_span: IdSpan,
+  default_arm: OptRegionId,
+  reg_terms: Map(RegionId, TermId),
+  span: Span,
+) -> (ZirKernelCtx, TermId) {
+  ea_empty: [ElseArm] = [];
+  body_t = reg_terms.get(body) else #notFound -> TermId(raw: 0);
+  raw_arms: [ElseArm] = match zir_else_arms(ctx.module, arms_span) { #none -> ea_empty, #some(xs) -> xs };
+  built = loop i {
+    initial .c = ctx;
+    initial .acc: [MatchArm] = [];
+    while i < raw_arms.len;
+    (cn, an) = match raw_arms[i] {
+      #outOfBounds -> (c, acc),
+      ea -> {
+        (ar1, pat) = pat_alloc(c.arena, #atom(ea.atom, []));
+        ht = reg_terms.get(ea.handler) else #notFound -> body_t;
+        (c with { arena = ar1 }, acc.push(MatchArm(pattern: pat, body: ht)))
+      },
+    };
+    c' = cn;
+    acc' = an;
+  };
+  (c_fin, arms_fin) = match default_arm {
+    #none -> {
+      (c1, ok_sym) = zk_fresh_sym(built.c);
+      (ar1, pat) = pat_alloc(c1.arena, #bind(ok_sym));
+      (c2, ok_v) = zk_var(c1 with { arena = ar1 }, ok_sym, span);
+      (c2, built.acc.push(MatchArm(pattern: pat, body: ok_v)))
+    },
+    #some(drid) -> {
+      (ar1, pat) = pat_alloc(built.c.arena, #wildcard);
+      dt = reg_terms.get(drid) else #notFound -> body_t;
+      (built.c with { arena = ar1 }, built.acc.push(MatchArm(pattern: pat, body: dt)))
+    },
+  };
+  zk_alloc(c_fin, #matchExpr(body_t, arms_fin), span)
+}
+
+/// Lowers one ZIR `PrimOp` node with input values [ins] into a kernel term.
+///
+/// Mirrors `crates/zed-check/src/elab/zir_to_kernel_ops.rs::lower_prim`.
+lower_prim(ctx: ZirKernelCtx, op: PrimOp, ins: [ValueId], span: Span) -> (ZirKernelCtx, TermId) {
+  args_r = loop i {
+    initial .c = ctx;
+    initial .acc: [TermId] = [];
+    while i < ins.len;
+    (cn, vt) = zk_val_var(c, ins[i] else #outOfBounds -> 0, span);
+    c' = cn;
+    acc' = acc.push(vt);
+  };
+  c0 = args_r.c;
+  ts = args_r.acc;
+  match op {
+    #tupleMake -> zk_alloc(c0, #tuple(ts), span),
+    #tupleGet(slot) -> {
+      (va1, iv) = val_int(c0.vals, int_from_zed(slot));
+      (c1, it) = zk_alloc(c0 with { vals = va1 }, #lit(iv), span);
+      zk_alloc(c1, #prim(#tupleGet, [ts[0] else #outOfBounds -> it, it]), span)
+    },
+    #atomWrap(tag) -> zk_alloc(c0, #atom(tag, ts), span),
+    #recordGet(fsym) -> zk_alloc(c0, #field(ts[0] else #outOfBounds -> TermId(raw: 0), fsym), span),
+    _ -> {
+      kprim: Prim = match op {
+        #add -> #add,
+        #sub -> #sub,
+        #mul -> #mul,
+        #div -> #div,
+        #mod -> #mod,
+        #neg -> #neg,
+        #abs -> #abs,
+        #pow -> #pow,
+        #eq -> #eq,
+        #ne -> #ne,
+        #lt -> #lt,
+        #le -> #le,
+        #gt -> #gt,
+        #ge -> #ge,
+        #not -> #not,
+        #and -> #and,
+        #or -> #or,
+        #bitAnd -> #bitAnd,
+        #bitOr -> #bitOr,
+        #bitXor -> #bitXor,
+        #arrayLen -> #arrayLen,
+        #arrayPush -> #arrayPush,
+        #arrayConcat -> #arrayConcat,
+        #castToStr -> #castToStr,
+        #castF32ToStr -> #castF32ToStr,
+        #dbspApply -> #dbspApply,
+        #rtCompile -> #rtCompile,
+        #grammarParse -> #grammarParse,
+        #grammarSerialize -> #grammarSerialize,
+        #grammarParseRecover -> #grammarParseRecover,
+        #storeOp -> #storeOp,
+        #keypathShow -> #keypathShow,
+        #keypathOrigin -> #keypathOrigin,
+        #keypathOriginShow -> #keypathOriginShow,
+        #keypathShard -> #keypathShard,
+        #keypathEntries -> #keypathEntries,
+        _ -> #add,
+      };
+      zk_alloc(c0, #prim(kprim, ts), span)
+    },
+  }
+}

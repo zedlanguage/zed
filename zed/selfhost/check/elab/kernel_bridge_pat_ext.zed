@@ -71,7 +71,7 @@ compile_range_pat_obligations(
   }
 }
 
-/// Lowers [obligations] into [WrapFrame]s wrapping [arm_body] with [fallback].
+/// Lowers [obligations] into `WrapFrame`s wrapping [arm_body] with [fallback].
 ///
 /// Mirrors `lower_karm_decision`.
 lower_karm_decision(

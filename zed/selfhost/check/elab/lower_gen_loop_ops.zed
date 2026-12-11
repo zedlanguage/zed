@@ -48,7 +48,7 @@ emit_array_set(
   span,
 );
 
-/// Emits an empty initial ring buffer `[elem_init]` or empty array `[]` of [elem_fact] in [region].
+/// Emits an empty initial ring buffer `[elem_init]` or empty array `[]` of `elem_fact` in [region].
 emit_ring_buffer_init(
   ctx: ZirLowerer,
   region: RegionId,
@@ -67,7 +67,7 @@ emit_loop_step_inc(ctx: ZirLowerer, region: RegionId, step_val: ValueId, span: S
   zir_emit_prim(c1, region, #add, [step_val, one_v], int_f, span)
 }
 
-/// Extracts ordered `initial` RHS expressions matching [parsed.initials].
+/// Extracts ordered `initial` RHS expressions matching `parsed.initials`.
 collect_loop_init_exprs(parsed: ParsedLoopBody) -> [ExprId] = loop i {
   initial .out: [ExprId] = [];
   while i < parsed.initials.len;
@@ -80,7 +80,7 @@ loop_carried_slot_count(plan: GenLoopPlan) -> int {
   1 + plan.gen_vars.len + extra
 }
 
-/// Emits a zero-initialized default value of [fact] for uninitialized loop sentinel slots.
+/// Emits a zero-initialized default value of `fact` for uninitialized loop sentinel slots.
 emit_loop_default_sentinel(ctx: ZirLowerer, region: RegionId, span: Span) -> (
   ZirLowerer,
   ValueId,

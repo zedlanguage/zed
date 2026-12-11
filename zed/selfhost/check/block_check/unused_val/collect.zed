@@ -236,7 +236,7 @@ ug_record_loop_update(g: UnusedGraph, base_def: DefId, stmt_span: Span, single_t
   g with { loop_updates = g.loop_updates.set(base_def.raw, next_val) }
 }
 
-/// Pushes an expression onto [ctx.work].
+/// Pushes an expression onto `ctx.work`.
 ///
 /// ## Params
 /// - [ctx]: Active [CollectCtx].
@@ -250,7 +250,7 @@ ctx_push_expr(ctx: CollectCtx, id: ExprId, owner: int, depth: int) -> CollectCtx
   work = ctx.work.push(#expr(id, owner, depth, #none)),
 };
 
-/// Pushes callable parameter defaults, body, and inline tests onto [ctx.work].
+/// Pushes callable parameter defaults, body, and inline tests onto `ctx.work`.
 ///
 /// ## Params
 /// - [ctx]: Active [CollectCtx].
@@ -289,7 +289,7 @@ ctx_push_callable_parts(
   }.c
 }
 
-/// Pushes struct field default expressions onto [ctx.work].
+/// Pushes struct field default expressions onto `ctx.work`.
 ///
 /// ## Params
 /// - [ctx]: Active [CollectCtx].
@@ -313,7 +313,7 @@ ctx_push_struct_defaults(
   };
 }.c;
 
-/// Pushes annotation arguments onto [ctx.work].
+/// Pushes annotation arguments onto `ctx.work`.
 ///
 /// ## Params
 /// - [ctx]: Active [CollectCtx].
@@ -339,7 +339,7 @@ ctx_push_annots(ctx: CollectCtx, annots: [Annot], owner: int, depth: int) -> Col
   };
 }.c;
 
-/// Pushes index key expressions onto [ctx.work].
+/// Pushes index key expressions onto `ctx.work`.
 ///
 /// ## Params
 /// - [ctx]: Active [CollectCtx].
@@ -391,7 +391,7 @@ ctx_record_resolution(ctx: CollectCtx, owner: int, res: Resolution) -> CollectCt
   _ -> ctx,
 };
 
-/// Pushes call arguments (resolving punned call args) onto [ctx.work].
+/// Pushes call arguments (resolving punned call args) onto `ctx.work`.
 ///
 /// ## Params
 /// - [ctx]: Active [CollectCtx].

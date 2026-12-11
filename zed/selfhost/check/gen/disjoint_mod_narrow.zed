@@ -211,18 +211,15 @@ local sort_res_q(xs: [(int, int, int, ResidueEntry)]) -> [(int, int, int, Residu
   }
 }
 
-/// Sweeps narrow intervals (`width < m`) via modular segment tree over normalized remainders.
+/// Prepares sorted residue quotient tuples and empty segment tree for narrow sweep.
 ///
 /// ## Params
-/// - [iv_count]: Total interval count.
-/// - [narrow0]: Unsorted [NarrowPiece] list.
 /// - [entries]: Residue entries for modulus [m].
+/// - [rems]: Sorted unique remainders.
 /// - [m]: Positive modulus.
-/// - [collisions]: Accumulated collisions.
 ///
 /// ## Returns
-/// Updated `[PiecewiseCollision]`. Prepares sorted residue quotient tuples and empty segment tree for narrow
-/// sweep.
+/// `(res_q, seg_n, tree0)`.
 local prep_narrow_sweep(entries: [ResidueEntry], rems: [int], m: int) -> (
   [(int, int, int, ResidueEntry)],
   int,

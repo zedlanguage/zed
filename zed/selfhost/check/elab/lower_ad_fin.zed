@@ -1,0 +1,137 @@
+//! Eager Layer-2 AD finalization (`jvp`, `vjp`, `grad`), Layer-4 pending site registration (`hvp`, `diff`,
+//! `simplify`, `expand`), `min`/`max` Gamma synthesis, and companion elementary math reachability seeding
+//! (`R6-02b`).
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_ad_fin.rs
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import resolve.lookup.{ResolvedUnit, resolved_unit_def};
+
+import resolve.model.{DefId};
+
+import span.types.{Span};
+
+import zir.facts.{EdgeFact, edge_fact_typed};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{FuncId, ValueId};
+
+import zir.linalg_ad_meta.{ZirAdKind, ZirAdSite};
+
+import check.elab.lower_expr_step.{
+  ZirLowerer,
+  zir_create_region,
+  zir_emit_gamma,
+  zir_emit_prim,
+  zir_set_region_results,
+};
+
+/// Surface AD or symbolic differentiation operation kind (`AdSurfaceKind`).
+///
+/// Mirrors `crates/zed-check/src/ad/wire.rs::AdSurfaceKind`.
+type AdSurfaceKind = #jvp | #vjp | #grad | #hvp | #symDiff | #symSimplify | #symExpand;
+
+/// Maps [AdSurfaceKind] onto canonical ZIR metadata `ZirAdKind`.
+surface_to_zir_ad_kind(kind: AdSurfaceKind) -> ZirAdKind = match kind {
+  #jvp -> #jvp,
+  #vjp -> #vjp,
+  #grad -> #grad,
+  #hvp -> #hvp,
+  #symDiff -> #symDiff,
+  #symSimplify -> #symSimplify,
+  #symExpand -> #symExpand,
+};
+
+/// Pending AD elaboration site queued for post-lowering finalization on `ZirModule`.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_ad.rs::PendingAdElab`.
+struct PendingAdElab {
+  ad_fid: FuncId,
+  primal_fid: FuncId,
+  kind: AdSurfaceKind,
+  axis: int,
+  use_reals: bool,
+  kinks_zero: bool,
+  checkpoints: int | #none,
+  steps: int | #none,
+}
+
+/// Collects top-level elementary math callables (`sin`, `cos`, `tan`, `exp`, `log`, `sqrt`, `fma`) so AST
+/// reachability retains analytic derivative companions whenever a unit contains AD calls.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_ad_fin.rs::collect_ad_companion_math_defs`.
+collect_ad_companion_math_defs(
+  all_callables: [DefId],
+  resolved: ResolvedUnit,
+  interner: StringInterner,
+) -> [DefId] = loop i {
+  initial .out: [DefId] = [];
+  while i < all_callables.len;
+  out' = match all_callables[i] {
+    #outOfBounds -> out,
+    def_id -> match resolved_unit_def(resolved, def_id) {
+      #none -> out,
+      info -> {
+        nm = interner_resolve(interner, info.name) else #none -> "";
+        is_math = nm == "sin"
+          || nm == "cos"
+          || nm == "tan"
+          || nm == "exp"
+          || nm == "log"
+          || nm == "sqrt"
+          || nm == "fma";
+        if is_math then out.push(def_id) else out
+      },
+    },
+  };
+}.out;
+
+/// Emits a branch-structured `Gamma` implementing `min(a, b)` (`is_min == true`) or `max(a, b)` so both
+/// Layer-2 AD (`jvp`/`vjp`) and Cranelift differentiate and lower it cleanly.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_ad_fin.rs::emit_min_max_gamma`.
+emit_min_max_gamma(ctx: ZirLowerer, is_min: bool, a: ValueId, b: ValueId, ret_fact: EdgeFact, span: Span) -> (
+  ZirLowerer,
+  ValueId,
+) {
+  reg = ctx.cur_region;
+  (c1, cmp) = zir_emit_prim(ctx, reg, if is_min then #le else #ge, [a, b], edge_fact_typed(#bool), span);
+  (c2, br_b, _) = zir_create_region(c1, #gammaBranch, []);
+  c3 = zir_set_region_results(c2, br_b, [b]);
+  (c4, br_a, _) = zir_create_region(c3, #gammaBranch, []);
+  c5 = zir_set_region_results(c4, br_a, [a]);
+  zir_emit_gamma(c5, reg, cmp, [], [br_b, br_a], ret_fact, span)
+}
+
+/// Records all pending AD / symbolic sites onto `module.ad_sites` in deterministic order.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_ad_fin.rs::finalize_pending_ad_sites`.
+finalize_pending_ad_sites(module: ZirModule, entries: [PendingAdElab]) -> ZirModule = if entries.len == 0 {
+  module
+} else {
+  loop i {
+    initial .m = module;
+    while i < entries.len;
+    m' = match entries[i] {
+      #outOfBounds -> m,
+      e -> {
+        ck = match e.checkpoints { #none -> #none, v -> #some(v) };
+        st = match e.steps { #none -> #none, v -> #some(v) };
+        site = ZirAdSite(
+          func: e.ad_fid,
+          primal_func: e.primal_fid,
+          kind: surface_to_zir_ad_kind(e.kind),
+          axis: e.axis,
+          use_reals: e.use_reals,
+          kinks_zero: e.kinks_zero,
+          checkpoints: ck,
+          steps: st,
+          lowered: false,
+        );
+        m with { ad_sites = m.ad_sites.push(site) }
+      },
+    };
+  }.m
+};

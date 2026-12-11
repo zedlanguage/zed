@@ -181,7 +181,7 @@ local push_for_tasks(
   }.ts
 }
 
-/// Pushes `match` or `else` arm tasks with pattern binder shadowing onto [tasks].
+/// Pushes `match` or `else` arm tasks with pattern binder shadowing onto [trest].
 local push_match_else_tasks(
   ast: AstArena,
   eid: ExprId,

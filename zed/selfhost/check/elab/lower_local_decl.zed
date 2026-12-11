@@ -35,7 +35,7 @@ struct LocalFuncStep {
   span: Span,
 }
 
-/// Closes [step.body_rid], emits a `#lambda` closure, and binds `step.def_id` in [ctx].
+/// Closes `step.body_rid`, emits a `#lambda` closure, and binds `step.def_id` in [ctx].
 ///
 /// Mirrors `finish_zir_local_func`.
 finish_zir_local_func(ctx: ZirLowerer, step: LocalFuncStep, body_val: ValueId) -> ZirLowerer {
@@ -60,7 +60,7 @@ wrap_kdef_let(ta: TermArena, name: SymId, value: TermId, body: TermId, span: Spa
   TermId,
 ) = term_alloc_spanned(ta, #letBind(name, value, body), span);
 
-/// Emits a kernel `#lambda` term for local function declaration [decl_id].
+/// Emits a kernel `#lambda` term for local function declaration `decl_id`.
 ///
 /// Mirrors `enter_klambda_impl` / `enter_kernel_local_decl`.
 emit_klambda_term(ta: TermArena, param_syms: [SymId], body_term: TermId, span: Span) -> (
@@ -68,7 +68,7 @@ emit_klambda_term(ta: TermArena, param_syms: [SymId], body_term: TermId, span: S
   TermId,
 ) = term_alloc_spanned(ta, #lambda(param_syms, body_term), span);
 
-/// Returns `true` when [decl_id] is a nested `#function` declaration inside [ctx.ast].
+/// Returns `true` when [decl_id] is a nested `#function` declaration inside `ctx.ast`.
 is_local_func_decl(ctx: ZirLowerer, decl_id: DeclId) -> bool = match arena_decl(ctx.ast, decl_id) {
   #function(_) -> true,
   _ -> false,

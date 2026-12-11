@@ -1,0 +1,156 @@
+//! Shared typed lowering plan (`ShowPlan`) for canonical `show(x) -> Utf8String` formatting used identically
+//! by `check.elab.lower_show_zir` and `check.elab.lower_show_kernel` (`R1-07b`).
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_show_plan.rs
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import types.arena_node.{TypeArena, TypeId, arena_get};
+
+import zir.type_test_types.{TypeTestCarrier, TypeTestNode, TypeTestSpec};
+
+import check.elab.lower_is.{build_type_test_spec};
+
+/// Maximum structural nesting depth expanded inline for `show(x)`.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_show_plan.rs::MAX_SHOW_DEPTH`.
+MAX_SHOW_DEPTH: int = 12;
+
+/// One dispatched arm inside `#unionPlan` of [ShowPlan].
+///
+/// Mirrors `crates/zed-check/src/elab/lower_show_plan.rs::ShowBranch`.
+type ShowBranch = #castToStr | #castF32ToStr | #typed(TypeId);
+
+/// Canonical typed lowering plan for `show(x)` shared by ZIR and `zed-kernel`.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_show_plan.rs::ShowPlan`.
+type ShowPlan = #identityStr
+  | #castToStr
+  | #castF32ToStr
+  | #constStr(Utf8String)
+  | #atomPayload(SymId, Utf8String, TypeId)
+  | #record([(SymId, Utf8String, TypeId)])
+  | #tuple([TypeId])
+  | #array(TypeId)
+  | #unionPlan([(TypeTestSpec, ShowBranch)], ShowBranch)
+  | #dynamicAny;
+
+/// Returns `true` when [ty] is a primitive directly accepted by `#castToStr`.
+local is_cast_to_str_scalar(arena: TypeArena, ty: TypeId) -> bool = match arena_get(arena, ty) {
+  #int(_) -> true,
+  #rat -> true,
+  #bool -> true,
+  #boolLit(_) -> true,
+  #utf8String -> true,
+  #float(fd) -> match fd.kind { #f32 -> false, _ -> true },
+  _ -> false,
+};
+
+/// Builds a canonical `TypeTestSpec` matching any primitive accepted by `#castToStr`.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_show_plan.rs::dynamic_scalar_spec`.
+dynamic_scalar_spec() -> TypeTestSpec = TypeTestSpec(
+  negated: false,
+  root: 5,
+  nodes: [
+    #carrier(#int),
+    #carrier(#rat),
+    #carrier(#float),
+    #carrier(#bool),
+    #carrier(#utf8String),
+    #union([0, 1, 2, 3, 4]),
+  ],
+);
+
+/// Builds a single-carrier `TypeTestSpec` matching [c].
+local single_carrier_spec(c: TypeTestCarrier) -> TypeTestSpec = TypeTestSpec(
+  negated: false,
+  root: 0,
+  nodes: [#carrier(c)],
+);
+
+/// Classifies [ty_opt] into a canonical [ShowPlan] shared identically by ZIR and kernel lowering.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_show_plan.rs::classify_show_plan`.
+classify_show_plan(
+  arena: TypeArena,
+  interner: StringInterner,
+  ty_opt: TypeId | #none,
+  depth: int,
+) -> ShowPlan {
+  if depth >= MAX_SHOW_DEPTH { #dynamicAny } else {
+    match ty_opt {
+      #none -> #dynamicAny,
+      tid -> match arena_get(arena, tid) {
+        #utf8String -> #identityStr,
+        #float(fd) -> match fd.kind { #f32 -> #castF32ToStr, _ -> #castToStr },
+        #unit -> #constStr("()"),
+        #atom(raw) -> {
+          nm = interner_resolve(interner, SymId(raw:)) else #none -> "atom";
+          #constStr("#" ++ nm)
+        },
+        #atomPayload(tag_raw, pty) -> {
+          tag = SymId(raw: tag_raw);
+          nm = interner_resolve(interner, tag) else #none -> "atom";
+          #atomPayload(tag, nm, pty)
+        },
+        #record(rec) -> if rec.fields.len == 0 { if rec.open then #dynamicAny else #constStr("{}") } else {
+          fs = loop i {
+            initial .out: [(SymId, Utf8String, TypeId)] = [];
+            while i < rec.fields.len;
+            out' = match rec.fields[i] {
+              #outOfBounds -> out,
+              f -> {
+                s = SymId(raw: f.name);
+                nm = interner_resolve(interner, s) else #none -> "_";
+                out.push((s, nm, f.ty))
+              },
+            };
+          }.out;
+          #record(fs)
+        },
+        #tuple(es) -> if es.len == 0 then #constStr("()") else #tuple(es),
+        #array(elem, _) -> #array(elem),
+        #union(ms) -> classify_union_show(arena, ms),
+        _ -> if is_cast_to_str_scalar(arena, tid) then #castToStr else #dynamicAny,
+      },
+    }
+  }
+}
+
+/// Classifies union members [ms] into ordered `(TypeTestSpec, ShowBranch)` arms plus fallback.
+local classify_union_show(arena: TypeArena, ms: [TypeId]) -> ShowPlan {
+  if ms.len == 0 { #dynamicAny } else {
+    st = loop i {
+      initial .branches: [(TypeTestSpec, ShowBranch)] = [];
+      initial .has_f32 = false;
+      initial .has_scalar = false;
+      initial .last_br: ShowBranch = #castToStr;
+      while i < ms.len;
+      m = ms[i] else #outOfBounds -> arena.never;
+      (nb, nf, ns, nl) = match arena_get(arena, m) {
+        #float(fd) -> match fd.kind {
+          #f32 -> (branches, true, has_scalar, #castF32ToStr),
+          _ -> (branches, has_f32, true, #castToStr),
+        },
+        _ -> if is_cast_to_str_scalar(arena, m) { (branches, has_f32, true, #castToStr) } else {
+          match build_type_test_spec(arena, m, false) {
+            #none -> (branches, has_f32, has_scalar, #typed(m)),
+            spec -> (branches.push((spec, #typed(m))), has_f32, has_scalar, #typed(m)),
+          }
+        },
+      };
+      branches' = nb;
+      has_f32' = nf;
+      has_scalar' = ns;
+      last_br' = nl;
+    };
+    b1 = if st.has_f32 { st.branches.push((single_carrier_spec(#float), #castF32ToStr)) } else {
+      st.branches
+    };
+    fb: ShowBranch = if st.has_scalar { #castToStr } else { st.last_br };
+    if b1.len == 0 {
+      match fb { #castToStr -> #castToStr, #castF32ToStr -> #castF32ToStr, _ -> #dynamicAny }
+    } else { #unionPlan(b1, fb) }
+  }
+}

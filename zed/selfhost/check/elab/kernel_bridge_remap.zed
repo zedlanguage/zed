@@ -46,7 +46,7 @@ enter_kremap_op(
   (ctx, w1)
 }
 
-/// Finalizes one [KRemapStep] into its corresponding 7-generator kernel term.
+/// Finalizes one `KRemapStep` into its corresponding 7-generator kernel term.
 ///
 /// Mirrors `run_kremap_step`.
 run_kremap_step(ctx: KernelLowerer, step: KRemapStep, vals: [TermId]) -> (KernelLowerer, [TermId]) {

@@ -1,0 +1,280 @@
+//! Exhaustive ZIR collection primitive planning and lowering for corpus-driven collection ops (`.sum`,
+//! `.first`, `.last`, `.concat(sep)`, `.foldl`, `.flatMap`, `::domain`, `sliceCodePoints`).
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_coll_corpus.rs
+
+import intern.interner.{SymId, interner_get};
+
+import num.float.{CanonF64};
+
+import span.types.{Span};
+
+import zir.builder.{param_spec_new};
+
+import zir.facts.{EdgeFact, edge_fact_typed, edge_fact_unknown};
+
+import zir.ir_ids.{RegionId, ValueId};
+
+import zir.ir_ops.{PrimOp};
+
+import check.elab.lower_expr_step.{
+  ZirLowerer,
+  zir_create_region,
+  zir_emit_apply,
+  zir_emit_const,
+  zir_emit_gamma,
+  zir_emit_prim,
+  zir_emit_theta,
+  zir_set_region_results,
+};
+
+import check.s4_core.check_types.{CollectionOp};
+
+/// Corpus-driven extended collection operations lowered via structured ZIR loops/branches.
+///
+/// Mirrors corpus variants of `crates/zed-check/src/coll_ops.rs::CollectionOp`.
+type CorpusCollOp = #collSum(bool)
+  | #collFirst
+  | #collLast
+  | #strJoin
+  | #collFoldl
+  | #collFlatMap
+  | #collDomain(bool, bool)
+  | #strSliceRange;
+
+/// Exhaustive ZIR lowering plan for every `CollectionOp` variant.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_coll_corpus.rs::CollPrimPlan`.
+type CollPrimPlan = #simple(PrimOp, bool)
+  | #seqRangeSummary
+  | #mapPatch(bool)
+  | #arrayPatch(bool, bool)
+  | #arraySplice(bool, bool, bool)
+  | #fnPatch(bool)
+  | #intervalSet
+  | #corpus;
+
+/// Maps every `CollectionOp` exhaustively to its [CollPrimPlan].
+///
+/// Mirrors `crates/zed-check/src/elab/lower_coll_corpus.rs::plan_coll_prim`.
+plan_coll_prim(op: CollectionOp) -> CollPrimPlan = match op {
+  #arrayGet -> #simple(#arrayGet, false),
+  #arrayLen -> #simple(#arrayLen, false),
+  #arrayPush -> #simple(#arrayPush, false),
+  #arrayPop -> #simple(#arrayPop, false),
+  #arraySet -> #simple(#arraySet, false),
+  #arraySlice -> #simple(#arraySlice, false),
+  #arrayConcat -> #simple(#arrayConcat, false),
+  #mapMake -> #simple(#mapMake, false),
+  #mapGet -> #simple(#mapGet, false),
+  #setGet -> #simple(#mapGet, false),
+  #mapSet -> #simple(#mapSet, false),
+  #mapRemove -> #simple(#mapRemove, false),
+  #mapLen -> #simple(#mapLen, false),
+  #mapContains -> #simple(#mapContains, false),
+  #mapNotContains -> #simple(#mapContains, true),
+  #mapKeys -> #simple(#mapKeys, false),
+  #mapValues -> #simple(#mapValues, false),
+  #setMake -> #simple(#setMake, false),
+  #setInsert -> #simple(#setInsert, false),
+  #setRemove -> #simple(#setRemove, false),
+  #setLen -> #simple(#setLen, false),
+  #setContains -> #simple(#setContains, false),
+  #setNotContains -> #simple(#setContains, true),
+  #setUnion -> #simple(#setUnion, false),
+  #setInter -> #simple(#setInter, false),
+  #setDiff -> #simple(#setDiff, false),
+  #bytesMake -> #simple(#bytesMake, false),
+  #bytesGet -> #simple(#bytesGet, false),
+  #bytesLen -> #simple(#bytesLen, false),
+  #bytesSlice -> #simple(#bytesSlice, false),
+  #bytesConcat -> #simple(#bytesConcat, false),
+  #strLen -> #simple(#strLen, false),
+  #strByteLen -> #simple(#strByteLen, false),
+  #strCharAt -> #simple(#strCharAt, false),
+  #strSlice -> #simple(#strSlice, false),
+  #strByteAt -> #simple(#strByteAt, false),
+  #strBytes -> #simple(#strBytes, false),
+  #strCodepoints -> #simple(#strCodepoints, false),
+  #strSplit -> #simple(#strSplit, false),
+  #strLower -> #simple(#strLower, false),
+  #strUpper -> #simple(#strUpper, false),
+  #strTrim -> #simple(#strTrim, false),
+  #rangeGet -> #simple(#rangeGet, false),
+  #rangeLen -> #simple(#rangeLen, false),
+  #rangeContains -> #simple(#rangeContains, false),
+  #rangeNotContains -> #simple(#rangeContains, true),
+  #rangeSlice -> #simple(#rangeSlice, false),
+  #seqMake -> #simple(#seqMake, false),
+  #seqConcat -> #simple(#seqConcat, false),
+  #seqRangeSummary -> #seqRangeSummary,
+  #mapPatch(r) -> #mapPatch(r),
+  #arrayPatch(r, c) -> #arrayPatch(r, c),
+  #arraySplice(r, a, c) -> #arraySplice(r, a, c),
+  #fnPatch(r) -> #fnPatch(r),
+  #intervalSetEmpty -> #intervalSet,
+  #intervalSetMake -> #intervalSet,
+  #intervalSetFromRange -> #intervalSet,
+  #intervalSetContains -> #intervalSet,
+  #intervalSetNotContains -> #intervalSet,
+  #intervalSetUnion -> #intervalSet,
+  #intervalSetIntersect -> #intervalSet,
+  #intervalSetDiff -> #intervalSet,
+};
+
+/// Emits an integer constant into [reg].
+local emit_i(ctx: ZirLowerer, reg: RegionId, n: int, span: Span) -> (ZirLowerer, ValueId) {
+  zir_emit_const(ctx, reg, #int(n), edge_fact_typed(#int), span)
+}
+
+/// Emits a `Theta` sum loop over array [arr] (zero identity `0` or `0.0`).
+local emit_zir_sum(ctx: ZirLowerer, arr: ValueId, is_float: bool, fact: EdgeFact, span: Span) -> (
+  ZirLowerer,
+  ValueId,
+) {
+  r = ctx.cur_region;
+  (c1, len_v) = zir_emit_prim(ctx, r, #arrayLen, [arr], edge_fact_typed(#int), span);
+  (c2, z_idx) = emit_i(c1, r, 0, span);
+  (c3, z_acc) = if is_float {
+    zir_emit_const(c2, r, #f64(CanonF64(bits: 0)), edge_fact_typed(#f64), span)
+  } else { emit_i(c2, r, 0, span) };
+  acc_f = if is_float then edge_fact_typed(#f64) else edge_fact_typed(#int);
+  (c4, body, ps) = zir_create_region(
+    c3,
+    #thetaBody,
+    [param_spec_new(edge_fact_typed(#int)), param_spec_new(acc_f)],
+  );
+  i_v = ps[0] else #outOfBounds -> 0;
+  a_v = ps[1] else #outOfBounds -> 0;
+  (c5, cond) = zir_emit_prim(c4, body, #lt, [i_v, len_v], edge_fact_typed(#bool), span);
+  (c6, el) = zir_emit_prim(c5, body, #arrayGet, [arr, i_v], acc_f, span);
+  (c7, a_n) = zir_emit_prim(c6, body, #add, [a_v, el], acc_f, span);
+  (c8, one) = emit_i(c7, body, 1, span);
+  (c9, i_n) = zir_emit_prim(c8, body, #add, [i_v, one], edge_fact_typed(#int), span);
+  c10 = zir_set_region_results(c9, body, [cond, i_n, a_n]);
+  (c11, outs) = zir_emit_theta(c10, r, body, [z_idx, z_acc], [edge_fact_typed(#int), fact], span);
+  (c11, outs[1] else #outOfBounds -> 0)
+}
+
+/// Emits `.first` (`is_first == true`) or `.last`, returning `#none` when empty.
+local emit_zir_first_or_last(ctx: ZirLowerer, arr: ValueId, is_first: bool, fact: EdgeFact, span: Span) -> (
+  ZirLowerer,
+  ValueId,
+) {
+  r = ctx.cur_region;
+  (c1, len_v) = zir_emit_prim(ctx, r, #arrayLen, [arr], edge_fact_typed(#int), span);
+  (c2, z0) = emit_i(c1, r, 0, span);
+  (c3, is_empty) = zir_emit_prim(c2, r, #eq, [len_v, z0], edge_fact_typed(#bool), span);
+  (c4, br_ok, _) = zir_create_region(c3, #gammaBranch, []);
+  (c5, idx_v) = if is_first { emit_i(c4, br_ok, 0, span) } else {
+    (ca, one) = emit_i(c4, br_ok, 1, span);
+    zir_emit_prim(ca, br_ok, #sub, [len_v, one], edge_fact_typed(#int), span)
+  };
+  (c6, el) = zir_emit_prim(c5, br_ok, #arrayGet, [arr, idx_v], fact, span);
+  c7 = zir_set_region_results(c6, br_ok, [el]);
+  (c8, br_em, _) = zir_create_region(c7, #gammaBranch, []);
+  none_sym = match interner_get(c8.interner, "none") { #none -> SymId(raw: 0), s -> s };
+  (c9, none_v) = zir_emit_const(c8, br_em, #atom(none_sym), edge_fact_typed(#atomSym(none_sym)), span);
+  c10 = zir_set_region_results(c9, br_em, [none_v]);
+  zir_emit_gamma(c10, r, is_empty, [], [br_ok, br_em], fact, span)
+}
+
+/// Emits `.foldl(init, f)` as a structured ZIR `Theta` loop over array [arr].
+local emit_zir_foldl(
+  ctx: ZirLowerer,
+  arr: ValueId,
+  init_v: ValueId,
+  fn_v: ValueId,
+  fact: EdgeFact,
+  span: Span,
+) -> (ZirLowerer, ValueId) {
+  r = ctx.cur_region;
+  (c1, len_v) = zir_emit_prim(ctx, r, #arrayLen, [arr], edge_fact_typed(#int), span);
+  (c2, z0) = emit_i(c1, r, 0, span);
+  (c3, body, ps) = zir_create_region(
+    c2,
+    #thetaBody,
+    [param_spec_new(edge_fact_typed(#int)), param_spec_new(fact)],
+  );
+  i_v = ps[0] else #outOfBounds -> 0;
+  a_v = ps[1] else #outOfBounds -> 0;
+  (c4, cond) = zir_emit_prim(c3, body, #lt, [i_v, len_v], edge_fact_typed(#bool), span);
+  (c5, el) = zir_emit_prim(c4, body, #arrayGet, [arr, i_v], edge_fact_unknown(), span);
+  (c6, a_n) = zir_emit_apply(c5, body, #indirect, [fn_v, a_v, el], fact, span);
+  (c7, one) = emit_i(c6, body, 1, span);
+  (c8, i_n) = zir_emit_prim(c7, body, #add, [i_v, one], edge_fact_typed(#int), span);
+  c9 = zir_set_region_results(c8, body, [cond, i_n, a_n]);
+  (c10, outs) = zir_emit_theta(c9, r, body, [z0, init_v], [edge_fact_typed(#int), fact], span);
+  (c10, outs[1] else #outOfBounds -> 0)
+}
+
+/// Emits `.flatMap(f)` as a structured ZIR `Theta` loop concatenating mapped chunks.
+local emit_zir_flat_map(ctx: ZirLowerer, arr: ValueId, fn_v: ValueId, fact: EdgeFact, span: Span) -> (
+  ZirLowerer,
+  ValueId,
+) {
+  r = ctx.cur_region;
+  (c1, len_v) = zir_emit_prim(ctx, r, #arrayLen, [arr], edge_fact_typed(#int), span);
+  (c2, z0) = emit_i(c1, r, 0, span);
+  (c3, emp) = zir_emit_prim(c2, r, #arrayMake, [], fact, span);
+  (c4, body, ps) = zir_create_region(
+    c3,
+    #thetaBody,
+    [param_spec_new(edge_fact_typed(#int)), param_spec_new(fact)],
+  );
+  i_v = ps[0] else #outOfBounds -> 0;
+  a_v = ps[1] else #outOfBounds -> 0;
+  (c5, cond) = zir_emit_prim(c4, body, #lt, [i_v, len_v], edge_fact_typed(#bool), span);
+  (c6, el) = zir_emit_prim(c5, body, #arrayGet, [arr, i_v], edge_fact_unknown(), span);
+  (c7, chunk) = zir_emit_apply(c6, body, #indirect, [fn_v, el], fact, span);
+  (c8, a_n) = zir_emit_prim(c7, body, #arrayConcat, [a_v, chunk], fact, span);
+  (c9, one) = emit_i(c8, body, 1, span);
+  (c10, i_n) = zir_emit_prim(c9, body, #add, [i_v, one], edge_fact_typed(#int), span);
+  c11 = zir_set_region_results(c10, body, [cond, i_n, a_n]);
+  (c12, outs) = zir_emit_theta(c11, r, body, [z0, emp], [edge_fact_typed(#int), fact], span);
+  (c12, outs[1] else #outOfBounds -> 0)
+}
+
+/// Emits `::domain` for arrays, maps, or sets.
+local emit_zir_domain(
+  ctx: ZirLowerer,
+  coll: ValueId,
+  is_map: bool,
+  is_set: bool,
+  fact: EdgeFact,
+  span: Span,
+) -> (ZirLowerer, ValueId) {
+  r = ctx.cur_region;
+  if is_map { zir_emit_prim(ctx, r, #mapKeys, [coll], fact, span) } else if is_set { (ctx, coll) } else {
+    (c1, len_v) = zir_emit_prim(ctx, r, #arrayLen, [coll], edge_fact_typed(#int), span);
+    (c2, z0) = emit_i(c1, r, 0, span);
+    zir_emit_prim(c2, r, #rangeMake(false), [z0, len_v], fact, span)
+  }
+}
+
+/// Emits canonical RVSDG ZIR for corpus-driven [CorpusCollOp] primitives.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_coll_corpus.rs::emit_corpus_coll_prim`.
+emit_corpus_coll_prim(ctx: ZirLowerer, op: CorpusCollOp, args: [ValueId], fact: EdgeFact, span: Span) -> (
+  ZirLowerer,
+  ValueId,
+) {
+  a0 = args[0] else #outOfBounds -> 0;
+  a1 = args[1] else #outOfBounds -> 0;
+  a2 = args[2] else #outOfBounds -> 0;
+  match op {
+    #collSum(is_f) -> emit_zir_sum(ctx, a0, is_f, fact, span),
+    #collFirst -> emit_zir_first_or_last(ctx, a0, true, fact, span),
+    #collLast -> emit_zir_first_or_last(ctx, a0, false, fact, span),
+    #strJoin -> zir_emit_prim(ctx, ctx.cur_region, #arrayConcat, [a0, a1], fact, span),
+    #collFoldl -> emit_zir_foldl(ctx, a0, a1, a2, fact, span),
+    #collFlatMap -> emit_zir_flat_map(ctx, a0, a1, fact, span),
+    #collDomain(is_m, is_s) -> emit_zir_domain(ctx, a0, is_m, is_s, fact, span),
+    #strSliceRange -> {
+      (c1, lo) = zir_emit_prim(ctx, ctx.cur_region, #rangeGet, [a1], edge_fact_typed(#int), span);
+      (c2, ln) = zir_emit_prim(c1, c1.cur_region, #rangeLen, [a1], edge_fact_typed(#int), span);
+      (c3, hi) = zir_emit_prim(c2, c2.cur_region, #add, [lo, ln], edge_fact_typed(#int), span);
+      zir_emit_prim(c3, c3.cur_region, #strSlice, [a0, lo, hi], fact, span)
+    },
+  }
+}

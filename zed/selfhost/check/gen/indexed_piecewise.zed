@@ -325,16 +325,13 @@ local emit_family_disjointness_diags(
   _ -> env,
 };
 
-/// Flushes deferred piecewise family disjointness checks once at scope exit (`#none` = top level).
+/// Computes the piecewise disjointness proof for one multi-piece family [entries].
 ///
 /// ## Params
-/// - [env]: Active `CheckEnv`.
-/// - [gen_tbl]: Active `GenTable`.
-/// - [inputs]: Read-only `CheckInputs`.
-/// - [scope]: Closing block id (`#none` for top level).
+/// - [entries]: Piecewise family entries in scope.
 ///
 /// ## Returns
-/// `(CheckEnv, GenTable)`. Computes the piecewise disjointness proof for one multi-piece family [entries].
+/// Resulting `DisjointnessProof`.
 local prove_family_entries_disjoint(entries: [FamilyPieceEntry]) -> DisjointnessProof {
   any_red = loop j {
     initial .h = false;

@@ -7,7 +7,7 @@ import check.block_check.dot_assign.{stmt_exposes_for_prepass, stmt_non_log_expr
 import check.block_check.sinks.{
   is_builtin_or_unresolved_callee,
   is_builtin_void_sink_method,
-  is_builtin_write_sink_name,
+  is_builtin_void_sink_name,
   is_prelude_def,
 };
 
@@ -110,7 +110,7 @@ local is_known_empty_call(
       && match arena_expr(ast, callee) {
         #name(s) -> match interner_resolve(interner, s) {
           #none -> false,
-          n -> is_builtin_write_sink_name(n) || n == "emit",
+          n -> is_builtin_void_sink_name(n) || n == "emit",
         },
         _ -> false,
       }

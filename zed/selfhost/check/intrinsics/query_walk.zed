@@ -3,21 +3,30 @@
 //!
 //! Mirrors: crates/zed-check/src/intrinsics/query_walk.rs
 
+import check.intrinsics.query_walk_kids.{
+  QueryFrame,
+  has_equiv_annot,
+  push_base_and_args,
+  push_block_stmts,
+  push_decl_queries,
+  push_equiv_inner,
+  push_expr_children,
+  qf,
+};
+
 import diag.model.{DiagDoc, diag_error, diag_with_repair};
 
 import diag.repair.{repair_single};
 
-import intern.interner.{StringInterner, SymId, interner_resolve, interner_resolve_or_empty};
+import intern.interner.{StringInterner, interner_resolve_or_empty};
 
 import span.types.{Span, span_synthetic};
 
-import syntax.ast.{AstArena, arena_decl, arena_expr, arena_expr_span, arena_stmt};
+import syntax.ast.{AstArena, arena_expr, arena_expr_span};
 
-import syntax.ast.decl_annot.{Annot};
+import syntax.ast.expr_ops.{CallArg};
 
-import syntax.ast.expr_ops.{CallArg, MatchArm};
-
-import syntax.ast.ids.{DeclId, ExprId, StmtId};
+import syntax.ast.ids.{DeclId, ExprId};
 
 import zir.intrinsics.{IntrinsicId, intrinsic_canonical_name, intrinsic_from_canonical};
 
@@ -33,7 +42,8 @@ e_target_query_requires_equivalent() -> Utf8String = "E_TARGET_QUERY_REQUIRES_EQ
 /// Decodes a double-quoted Zed string literal token into its unquoted content when escape-free.
 unquote_string_lit(raw: Utf8String) -> Utf8String | #none {
   n = raw.byte_len;
-  if n < 2 { #none } else if (raw.byte_at(0) else #outOfBounds -> 0) != 34
+  if n < 2
+    || (raw.byte_at(0) else #outOfBounds -> 0) != 34
     || (raw.byte_at(n - 1) else #outOfBounds -> 0) != 34 { #none } else {
     has_bs = loop i {
       initial .found = false;
@@ -46,10 +56,10 @@ unquote_string_lit(raw: Utf8String) -> Utf8String | #none {
   }
 }
 
-/// Returns `true` iff [callee] is the `target::has_intrinsic` facet read.
-is_target_has_intrinsic_callee(ast: AstArena, it: StringInterner, callee: ExprId) -> bool {
-  match arena_expr(ast, callee) {
-    #readFacet(rf) -> interner_resolve_or_empty(it, rf.facet) == "has_intrinsic"
+/// Returns `true` iff [eid] is `target::<want>` facet read.
+local is_target_facet(ast: AstArena, it: StringInterner, eid: ExprId, want: Utf8String) -> bool {
+  match arena_expr(ast, eid) {
+    #readFacet(rf) -> interner_resolve_or_empty(it, rf.facet) == want
       && match arena_expr(ast, rf.receiver) {
         #name(sym) -> interner_resolve_or_empty(it, sym) == "target",
         _ -> false,
@@ -58,17 +68,21 @@ is_target_has_intrinsic_callee(ast: AstArena, it: StringInterner, callee: ExprId
   }
 }
 
+/// Returns `true` iff [callee] is the `target::has_intrinsic` facet read.
+is_target_has_intrinsic_callee(ast: AstArena, it: StringInterner, callee: ExprId) -> bool = is_target_facet(
+  ast,
+  it,
+  callee,
+  "has_intrinsic",
+);
+
 /// Returns `true` iff [expr_id] is the `target::intrinsics` facet read.
-is_target_intrinsics_expr(ast: AstArena, it: StringInterner, expr_id: ExprId) -> bool {
-  match arena_expr(ast, expr_id) {
-    #readFacet(rf) -> interner_resolve_or_empty(it, rf.facet) == "intrinsics"
-      && match arena_expr(ast, rf.receiver) {
-        #name(sym) -> interner_resolve_or_empty(it, sym) == "target",
-        _ -> false,
-      },
-    _ -> false,
-  }
-}
+is_target_intrinsics_expr(ast: AstArena, it: StringInterner, expr_id: ExprId) -> bool = is_target_facet(
+  ast,
+  it,
+  expr_id,
+  "intrinsics",
+);
 
 /// Parses a single canonical intrinsic ID string literal from [args].
 parse_intrinsic_id_arg(ast: AstArena, it: StringInterner, args: [CallArg], label: Utf8String) -> #ok(
@@ -77,11 +91,11 @@ parse_intrinsic_id_arg(ast: AstArena, it: StringInterner, args: [CallArg], label
   | #err(Utf8String) {
   if args.len != 1 { #err("`" ++ label ++ "` expects exactly 1 canonical string literal argument") } else {
     a0 = args[0] else #outOfBounds -> CallArg(label: #none, value: #none, span: span_synthetic());
-    str_sym_opt = match a0.value {
+    str_sym = match a0.value {
       #none -> #none,
       eid -> match arena_expr(ast, eid) { #string(sym) -> sym, _ -> #none },
     };
-    match str_sym_opt {
+    match str_sym {
       #none -> #err("`" ++ label ++ "` argument must be a string literal"),
       sym -> {
         raw = interner_resolve_or_empty(it, sym);
@@ -100,99 +114,19 @@ parse_target_has_intrinsic_call(ast: AstArena, it: StringInterner, callee: ExprI
   IntrinsicId,
 )
   | #err(Utf8String))
-  | #none {
-  if !is_target_has_intrinsic_callee(ast, it, callee) { #none } else {
-    parse_intrinsic_id_arg(ast, it, args, "target::has_intrinsic")
-  }
-}
-
-/// Worklist item tracking whether an expression lies inside an `@equivalent` switch condition.
-local struct QueryFrame { expr: ExprId, in_equiv_cond: bool }
+  | #none = if !is_target_has_intrinsic_callee(ast, it, callee) { #none } else {
+  parse_intrinsic_id_arg(ast, it, args, "target::has_intrinsic")
+};
 
 /// Builds an `E_TARGET_QUERY_REQUIRES_EQUIVALENT` diagnostic with a concrete `@equivalent` wrap repair.
 local push_equiv_guard_diag(diags: [DiagDoc], span: Span, query_desc: Utf8String) -> [DiagDoc] {
-  repl = "@equivalent if " ++ query_desc ++ " { fast_path() } else { fallback_path() }";
-  rep = repair_single(span, repl, "wrap target intrinsic query inside an `@equivalent` switch");
-  msg = "`" ++ query_desc ++ "` is permitted exclusively inside an `@equivalent` switch condition";
+  repl = "@equivalent(inputs: gen, cases: []) if "
+    ++ query_desc
+    ++ " { fast_path() } else { fallback_path() }";
+  rep = repair_single(span, repl, "wrap target intrinsic query inside an `@equivalent(...)` switch");
+  msg = "`" ++ query_desc ++ "` is permitted exclusively inside an `@equivalent(...)` switch condition";
   diags.push(diag_with_repair(diag_error(e_target_query_requires_equivalent(), span, msg), rep))
 }
-
-/// Pushes child expressions of a declaration onto [stack].
-local push_decl_queries(ast: AstArena, raw_decl: DeclId, stack: [QueryFrame]) -> [QueryFrame] {
-  inner = loop {
-    initial .cur = raw_decl;
-    initial .done = false;
-    while !done;
-    match arena_decl(ast, cur) {
-      #annotated(a) -> {
-        cur' = a.decl;
-      },
-      _ -> {
-        done' = true;
-      },
-    };
-  }.cur;
-  match arena_decl(ast, inner) {
-    #function(f) -> stack.push(QueryFrame(expr: f.body, in_equiv_cond: false)),
-    #method(m) -> stack.push(QueryFrame(expr: m.body, in_equiv_cond: false)),
-    #bind(b) -> stack.push(QueryFrame(expr: b.value, in_equiv_cond: false)),
-    #expr(e) -> stack.push(QueryFrame(expr: e, in_equiv_cond: false)),
-    _ -> stack,
-  }
-}
-
-/// Pushes child expressions of statements in a block onto [stack].
-local push_block_stmts(ast: AstArena, stmts: [StmtId], stack: [QueryFrame]) -> [QueryFrame] = loop i {
-  initial .s = stack;
-  while i < stmts.len;
-  sid = stmts[i] else #outOfBounds -> -1;
-  s' = match arena_stmt(ast, sid) {
-    #bind(b) -> s.push(QueryFrame(expr: b.value, in_equiv_cond: false)),
-    #initial(ini) -> s.push(QueryFrame(expr: ini.value, in_equiv_cond: false)),
-    #while(c) -> s.push(QueryFrame(expr: c, in_equiv_cond: false)),
-    #until(c) -> s.push(QueryFrame(expr: c, in_equiv_cond: false)),
-    #expr(e) -> s.push(QueryFrame(expr: e, in_equiv_cond: false)),
-    #decl(d) -> push_decl_queries(ast, d, s),
-    _ -> s,
-  };
-}.s;
-
-/// Pushes an `@equivalent`-annotated `if`/`match` so its condition allows target intrinsic queries.
-local push_equiv_inner(ast: AstArena, inner: ExprId, stack: [QueryFrame]) -> [QueryFrame] = match arena_expr(
-  ast,
-  inner,
-) {
-  #if(ife) -> {
-    s0: [QueryFrame] = match ife.else_branch {
-      #none -> stack,
-      eb -> stack.push(QueryFrame(expr: eb, in_equiv_cond: false)),
-    };
-    s0
-      .push(QueryFrame(expr: ife.then_branch, in_equiv_cond: false))
-      .push(QueryFrame(expr: ife.cond, in_equiv_cond: true))
-  },
-  #match(me) -> {
-    s0 = loop i {
-      initial .s = stack;
-      while i < me.arms.len;
-      a = me.arms[i] else #outOfBounds -> MatchArm(pat: -1, guard: #none, body: -1, span: span_synthetic());
-      s' = s.push(QueryFrame(expr: a.body, in_equiv_cond: false));
-    }.s;
-    s0.push(QueryFrame(expr: me.scrutinee, in_equiv_cond: true))
-  },
-  _ -> stack.push(QueryFrame(expr: inner, in_equiv_cond: false)),
-};
-
-/// Returns `true` when [annots] includes `@equivalent`.
-local has_equiv_annot(annots: [Annot], it: StringInterner) -> bool = loop i {
-  initial .found = false;
-  while i < annots.len && !found;
-  a = annots[i]
-    else #outOfBounds -> Annot(name: SymId(raw: 0), args: [], has_parens: false, span: span_synthetic());
-  if match interner_resolve(it, a.name) { #none -> false, s -> s == "equivalent" } {
-    found' = true;
-  };
-}.found;
 
 /// Handles a `#call` expression frame during [step_query_frame].
 local step_call_query(
@@ -205,16 +139,7 @@ local step_call_query(
   stack: [QueryFrame],
   diags: [DiagDoc],
 ) -> ([QueryFrame], [DiagDoc]) = match parse_target_has_intrinsic_call(ast, it, callee, args) {
-  #none -> {
-    s0 = stack.push(QueryFrame(expr: callee, in_equiv_cond: false));
-    s1 = loop i {
-      initial .s = s0;
-      while i < args.len;
-      a = args[i] else #outOfBounds -> CallArg(label: #none, value: #none, span: sp);
-      s' = match a.value { #none -> s, ve -> s.push(QueryFrame(expr: ve, in_equiv_cond: false)) };
-    }.s;
-    (s1, diags)
-  },
+  #none -> (push_base_and_args(stack, callee, args), diags),
   res -> {
     d1 = if !frame.in_equiv_cond {
       desc_s = match res {
@@ -245,46 +170,40 @@ local step_query_frame(
     match expr {
       #annotated(an) -> if has_equiv_annot(an.annots, it) {
         (push_equiv_inner(ast, an.expr, stack), diags)
-      } else { (stack.push(QueryFrame(expr: an.expr, in_equiv_cond: frame.in_equiv_cond)), diags) },
+      } else { (qf(stack, an.expr, frame.in_equiv_cond), diags) },
       #call(c) -> step_call_query(ast, it, frame, c.callee, c.args, sp, stack, diags),
       #readFacet(rf) -> if is_target_intrinsics_expr(ast, it, frame.expr) {
         d1 = if !frame.in_equiv_cond then push_equiv_guard_diag(diags, sp, "target::intrinsics") else diags;
         (stack, d1)
-      } else { (stack.push(QueryFrame(expr: rf.receiver, in_equiv_cond: false)), diags) },
+      } else { (qf(stack, rf.receiver, false), diags) },
       #unary(u) -> {
         keep = frame.in_equiv_cond && match u.op { #not -> true, #neg -> false };
-        (stack.push(QueryFrame(expr: u.operand, in_equiv_cond: keep)), diags)
+        (qf(stack, u.operand, keep), diags)
       },
       #binary(b) -> {
         keep = frame.in_equiv_cond && match b.op { #and -> true, #or -> true, _ -> false };
-        (
-          stack
-            .push(QueryFrame(expr: b.lhs, in_equiv_cond: keep))
-            .push(QueryFrame(expr: b.rhs, in_equiv_cond: keep)),
-          diags,
-        )
+        (qf(qf(stack, b.lhs, keep), b.rhs, keep), diags)
       },
       #if(ife) -> {
-        s0: [QueryFrame] = match ife.else_branch {
-          #none -> stack,
-          eb -> stack.push(QueryFrame(expr: eb, in_equiv_cond: false)),
-        };
-        (
-          s0
-            .push(QueryFrame(expr: ife.then_branch, in_equiv_cond: false))
-            .push(QueryFrame(expr: ife.cond, in_equiv_cond: false)),
-          diags,
-        )
+        s1 = qf(qf(stack, ife.cond, false), ife.then_branch, false);
+        (match ife.else_branch { #none -> s1, eb -> qf(s1, eb, false) }, diags)
       },
-      #block(blk) -> {
-        s0: [QueryFrame] = match blk.tail {
-          #none -> stack,
-          t -> stack.push(QueryFrame(expr: t, in_equiv_cond: false)),
-        };
-        (push_block_stmts(ast, blk.stmts, s0), diags)
-      },
-      #lambda(lam) -> (stack.push(QueryFrame(expr: lam.body, in_equiv_cond: false)), diags),
-      _ -> (stack, diags),
+      #match(me) -> (
+        loop i {
+          initial .s = qf(stack, me.scrutinee, false);
+          while i < me.arms.len;
+          s' = match me.arms[i] {
+            #outOfBounds -> s,
+            a -> qf(match a.guard { #none -> s, g -> qf(s, g, false) }, a.body, false),
+          };
+        }.s,
+        diags,
+      ),
+      #block(blk) -> (
+        push_block_stmts(ast, it, blk.stmts, match blk.tail { #none -> stack, t -> qf(stack, t, false) }),
+        diags,
+      ),
+      other -> (push_expr_children(other, stack), diags),
     }
   },
 };
@@ -298,7 +217,7 @@ walk_decl_target_queries(
 ) -> [DiagDoc] {
   empty_qf: [QueryFrame] = [];
   loop {
-    initial .stack = push_decl_queries(ast, raw_decl, empty_qf);
+    initial .stack = push_decl_queries(ast, it, raw_decl, empty_qf);
     initial .diags = diags0;
     while stack.len > 0;
     (s_rest, frame) = stack.pop() else #empty -> (empty_qf, QueryFrame(expr: -1, in_equiv_cond: false));

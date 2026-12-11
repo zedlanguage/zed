@@ -93,7 +93,7 @@ struct FnBody { body: ExprId, params: [(DefId, QuantityType)], ret: QuantityType
 /// - [values]: Top-level unit-annotated value definitions (`DefId.raw -> QuantityType`).
 /// - [callees]: Unit-annotated callable descriptors (`DefId.raw -> UnitCallee`).
 /// - [def_syms]: Unique synthetic IR symbol per definition (`DefId.raw -> SymId`).
-/// - [hole_sym]: Discarded `Let` placeholder symbol.
+/// - [hole_sym]: Discarded `Let` wildcard symbol.
 struct UnitWalkShared {
   ast: AstArena,
   resolved: ResolvedUnitView,

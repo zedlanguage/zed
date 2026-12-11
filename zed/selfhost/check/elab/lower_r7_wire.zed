@@ -1,0 +1,214 @@
+//! Iterative ZIR lowering for `R7-01/rt-compile`, `R7-03b/user-grammar`, and `R7-03b/persist-store`.
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_r7_wire.rs
+
+import span.types.{Span};
+
+import syntax.ast.expr.{Expr};
+
+import syntax.ast.ids.{ExprId};
+
+import zir.facts.{EdgeFact, edge_fact_typed};
+
+import zir.ir_ids.{ValueId};
+
+import check.elab.lower_expr_step.{ZirLowerer, drain_vals, zir_emit_const, zir_emit_prim};
+
+/// Default runtime-compile work budget (`1_000_000` steps).
+DEFAULT_RT_COMPILE_WORK_LIMIT: int = 1000000;
+
+/// Default runtime-compile memory budget (`64 MiB`).
+DEFAULT_RT_COMPILE_MEM_LIMIT: int = 67108864;
+
+/// User-grammar operation kind (`parseText`, `serializeText`, `parseBytes`, `serializeBytes`,
+/// `parseRecover`).
+///
+/// Mirrors `crates/zed-check/src/user_grammar_wire.rs::GrammarOpKind`.
+type GrammarOpKind = #parseText | #serializeText | #parseBytes | #serializeBytes | #parseRecover;
+
+/// Persistent store operation kind (`open`, `begin`, `get`, `put`, `delete`, `commit`, `rollback`,
+/// `checkpoint`, `migrate`, `close`).
+///
+/// Mirrors `crates/zed-check/src/persist_store_wire.rs::StoreOpKind`.
+type StoreOpKind = #storeOpen
+  | #storeBegin
+  | #storeGet
+  | #storePut
+  | #storeDelete
+  | #storeCommit
+  | #storeRollback
+  | #storeCheckpoint
+  | #storeMigrate
+  | #storeClose;
+
+/// Returns the canonical numeric opcode (`1..=10`) for [kind].
+store_op_kind_code(kind: StoreOpKind) -> int = match kind {
+  #storeOpen -> 1,
+  #storeBegin -> 2,
+  #storeGet -> 3,
+  #storePut -> 4,
+  #storeDelete -> 5,
+  #storeCommit -> 6,
+  #storeRollback -> 7,
+  #storeCheckpoint -> 8,
+  #storeMigrate -> 9,
+  #storeClose -> 10,
+};
+
+/// Returns `true` iff [kind] is a binary grammar codec (`#parseBytes` / `#serializeBytes`).
+grammar_op_is_binary(kind: GrammarOpKind) -> bool = match kind {
+  #parseBytes -> true,
+  #serializeBytes -> true,
+  _ -> false,
+};
+
+/// Checked grammar operation call metadata.
+struct GrammarOpCall { kind: GrammarOpKind, rule_idx: int }
+
+/// ZIR worklist step for `R7` runtime compile, user-grammar, and persistent store ops.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_r7_wire.rs::ZirR7Step`.
+type ZirR7Step = #rtCompile(int, bool, bool, int, EdgeFact, Span)
+  | #grammar(GrammarOpKind, int, bool, EdgeFact, Span)
+  | #store(StoreOpKind, int, EdgeFact, Span);
+
+/// Extracts ordered argument expressions and delimiter flag for a grammar method/call [expr].
+///
+/// Mirrors `crates/zed-check/src/elab/lower_r7_wire.rs::extract_grammar_arg_exprs`.
+extract_grammar_arg_exprs(expr: Expr, gop: GrammarOpCall) -> ([ExprId], bool) = match expr {
+  #methodCall(mc) -> {
+    args = loop i {
+      initial .acc: [ExprId] = [];
+      while i < mc.args.len;
+      acc' = match mc.args[i] { #outOfBounds -> acc, a -> match a.value { #none -> acc, v -> acc.push(v) } };
+    }.acc;
+    is_rec = match gop.kind { #parseRecover -> true, _ -> false };
+    (args, is_rec && args.len >= 2)
+  },
+  #call(c) -> {
+    args = loop i {
+      initial .acc: [ExprId] = [];
+      while i < c.args.len;
+      acc' = match c.args[i] { #outOfBounds -> acc, a -> match a.value { #none -> acc, v -> acc.push(v) } };
+    }.acc;
+    is_rec = match gop.kind { #parseRecover -> true, _ -> false };
+    (args, is_rec && args.len >= 2)
+  },
+  _ -> ([], false),
+};
+
+/// Finishes a ZIR `#rtCompile` step on [ctx].
+local finish_zir_rt_compile(
+  ctx: ZirLowerer,
+  target_fid: int,
+  has_work: bool,
+  has_mem: bool,
+  static_count: int,
+  fact: EdgeFact,
+  span: Span,
+  vals: [ValueId],
+) -> (ZirLowerer, [ValueId]) {
+  int_f = edge_fact_typed(#int);
+  pop_n = (if has_work then 1 else 0) + (if has_mem then 1 else 0) + 1 + static_count;
+  (v_rest, drained) = drain_vals(vals, pop_n);
+  (c1, work_v, p1) = if has_work { (ctx, drained[0] else #outOfBounds -> 0, 1) } else {
+    (ca, wv) = zir_emit_const(ctx, ctx.cur_region, #int(DEFAULT_RT_COMPILE_WORK_LIMIT), int_f, span);
+    (ca, wv, 0)
+  };
+  (c2, mem_v, p2) = if has_mem { (c1, drained[p1] else #outOfBounds -> 0, p1 + 1) } else {
+    (ca, mv) = zir_emit_const(c1, c1.cur_region, #int(DEFAULT_RT_COMPILE_MEM_LIMIT), int_f, span);
+    (ca, mv, p1)
+  };
+  target_v = drained[p2] else #outOfBounds -> 0;
+  (c3, fid_v) = zir_emit_const(c2, c2.cur_region, #int(target_fid), int_f, span);
+  rest_args = drained.slice(p2 + 1, drained.len);
+  ins = [fid_v, work_v, mem_v, target_v] ++ rest_args;
+  (c4, out) = zir_emit_prim(c3, c3.cur_region, #rtCompile, ins, fact, span);
+  (c4, v_rest.push(out))
+}
+
+/// Finishes a ZIR `#grammar` step on [ctx].
+local finish_zir_grammar(
+  ctx: ZirLowerer,
+  kind: GrammarOpKind,
+  rule_idx: int,
+  has_delim: bool,
+  fact: EdgeFact,
+  span: Span,
+  vals: [ValueId],
+) -> (ZirLowerer, [ValueId]) {
+  int_f = edge_fact_typed(#int);
+  pop_n = if has_delim then 2 else 1;
+  (v_rest, drained) = drain_vals(vals, pop_n);
+  payload_v = drained[0] else #outOfBounds -> 0;
+  (c1, rule_v) = zir_emit_const(ctx, ctx.cur_region, #int(rule_idx), int_f, span);
+  (c2, bin_v) = zir_emit_const(
+    c1,
+    c1.cur_region,
+    #int(if grammar_op_is_binary(kind) then 1 else 0),
+    int_f,
+    span,
+  );
+  (c3, out) = match kind {
+    #parseText -> zir_emit_prim(c2, c2.cur_region, #grammarParse, [rule_v, bin_v, payload_v], fact, span),
+    #parseBytes -> zir_emit_prim(c2, c2.cur_region, #grammarParse, [rule_v, bin_v, payload_v], fact, span),
+    #serializeText -> zir_emit_prim(
+      c2,
+      c2.cur_region,
+      #grammarSerialize,
+      [rule_v, bin_v, payload_v],
+      fact,
+      span,
+    ),
+    #serializeBytes -> zir_emit_prim(
+      c2,
+      c2.cur_region,
+      #grammarSerialize,
+      [rule_v, bin_v, payload_v],
+      fact,
+      span,
+    ),
+    #parseRecover -> {
+      (ca, delim_v) = if has_delim { (c2, drained[1] else #outOfBounds -> 0) } else {
+        zir_emit_const(c2, c2.cur_region, #str("\n"), edge_fact_typed(#str), span)
+      };
+      zir_emit_prim(ca, ca.cur_region, #grammarParseRecover, [rule_v, bin_v, payload_v, delim_v], fact, span)
+    },
+  };
+  (c3, v_rest.push(out))
+}
+
+/// Finishes one [ZirR7Step] on the ZIR lowering value stack.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_r7_wire.rs::run_r7_zir_step`.
+run_r7_zir_step(ctx: ZirLowerer, step: ZirR7Step, vals: [ValueId]) -> (ZirLowerer, [ValueId]) = match step {
+  #rtCompile(fid, hw, hm, sc, fact, sp) -> finish_zir_rt_compile(ctx, fid, hw, hm, sc, fact, sp, vals),
+  #grammar(kind, rule_idx, has_delim, fact, sp) -> finish_zir_grammar(
+    ctx,
+    kind,
+    rule_idx,
+    has_delim,
+    fact,
+    sp,
+    vals,
+  ),
+  #store(kind, arg_count, fact, span) -> {
+    (v_rest, args) = drain_vals(vals, arg_count);
+    (c1, op_v) = zir_emit_const(
+      ctx,
+      ctx.cur_region,
+      #int(store_op_kind_code(kind)),
+      edge_fact_typed(#int),
+      span,
+    );
+    (c2, out) = zir_emit_prim(
+      c1,
+      c1.cur_region,
+      #storeOp,
+      [op_v] ++ args,
+      fact with { purity = #impure },
+      span,
+    );
+    (c2, v_rest.push(out))
+  },
+};

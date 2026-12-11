@@ -84,7 +84,7 @@ local sweep_diagonal_groups(
   (res.diags, res.cols)
 }
 
-/// Sweeps bridge intervals matching one diagonal key [k] (`by_hi` and `by_lo`).
+/// Sweeps bridge intervals matching one diagonal key (`by_hi` and `by_lo`).
 local sweep_bridge_diag_key(
   d_grp: [IndexedSym],
   b_hi_raw: [IndexedSym],

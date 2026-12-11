@@ -183,7 +183,7 @@ local find_bare_value_stmt(
   };
 }.found;
 
-/// Normalizes [stmts]/[tail] and builds a structured [BlockPlan] for ZIR lowering.
+/// Normalizes [stmts]/[tail] and builds a structured `BlockPlan` for ZIR lowering.
 ///
 /// Mirrors `plan_zir_block_with_norm`.
 plan_zir_block_with_norm(

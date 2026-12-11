@@ -1,0 +1,145 @@
+//! ZIR elaboration for surface calculus-register `Expr::Remap` (`as`/`into`), emitting validated, RC-balanced
+//! `#reindex` (with `ValueKeyPath` metadata and outer captures) (`R3-02a`).
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_expr_remap.rs
+
+import span.types.{Span};
+
+import syntax.ast.{arena_expr};
+
+import syntax.ast.ids.{ExprId};
+
+import syntax.ast.remap.{RemapClause};
+
+import zir.facts.{EdgeFact, ZirType, edge_fact_typed};
+
+import zir.ir_ids.{ValueId};
+
+import zir.keypath.{keypath_root, origin_with_span, value_keypath_derived};
+
+import zir.remap.{ReindexEmitSpec};
+
+import zir.remap_emit.{builder_emit_reindex};
+
+import check.elab.{ElabError};
+
+import check.elab.lower_expr_remap_key.{CheckedRemapExpr, OutKeySpec, build_key_lambda, build_val_lambda};
+
+import check.elab.lower_expr_step.{ZirLowerer, pop_val};
+
+import check.elab.lower_remap.{lower_cert_to_zir};
+
+import check.elab.lower_ty.{lower_type_to_edge_fact};
+
+import check.s4_core.plan_types.{synthesize_identity_cert};
+
+/// Completion frame for surface `Expr::Remap` ZIR lowering.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_expr_remap.rs::RemapExprZirStep`.
+struct RemapExprZirStep { eid: ExprId, plan: CheckedRemapExpr, fact: EdgeFact, span: Span }
+
+/// Builds the effective output key list appending trailing residue input coordinates prior to `><`.
+local build_eff_out_keys(r: RemapClause, plan: CheckedRemapExpr) -> [OutKeySpec] {
+  base = loop i {
+    initial .out: [OutKeySpec] = [];
+    while i < r.out_keys.len;
+    out' = match r.out_keys[i] { #outOfBounds -> out, lv -> out.push(#expr(lv.expr)) };
+  }.out;
+  loop i {
+    initial .out = base;
+    while i < plan.residue_in_indices.len;
+    out' = match plan.residue_in_indices[i] { #outOfBounds -> out, idx -> out.push(#inputCoord(idx)) };
+  }.out
+}
+
+/// Builds the `ReindexEmitSpec` carrying the verified `ZirInjectivityCert` and `ValueKeyPath`.
+local build_reindex_spec(plan: CheckedRemapExpr, src_val: ValueId, span: Span) -> ReindexEmitSpec {
+  cert = match plan.cert { #none -> synthesize_identity_cert(), c -> c };
+  zcert = lower_cert_to_zir(cert);
+  vkp = value_keypath_derived(0, src_val, plan.lineage, keypath_root(), origin_with_span(span));
+  ReindexEmitSpec(
+    move_kind: plan.move_kind,
+    cert: zcert,
+    lineage: plan.lineage,
+    empty_level_policy: plan.empty_level_policy,
+    may_collide: plan.may_collide,
+    keypath: #some(vkp),
+  )
+}
+
+/// Builds nested `ZirType::Map` type over [key_tys] ending at [leaf_ty].
+nested_map_zir_type(key_tys: [ZirType], leaf_ty: ZirType) -> ZirType = loop {
+  initial i = key_tys.len;
+  initial .cur = leaf_ty;
+  while i > 0;
+  ni = i - 1;
+  kt = key_tys[ni] else #outOfBounds -> #unknown;
+  cur' = #map(kt, cur);
+  i' = ni;
+}.cur;
+
+/// Completes a [RemapExprZirStep] frame, emitting `key_fn`, `val_fn`, and `builder_emit_reindex`.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_expr_remap.rs::run_zir_remap_expr_step`.
+run_zir_remap_expr_step(ctx: ZirLowerer, step: RemapExprZirStep, vals: [ValueId]) -> (ZirLowerer, [ValueId])
+  | #err(ElabError) {
+  (v_rest, src_val) = pop_val(vals);
+  match arena_expr(ctx.ast, step.eid) {
+    #remap(r) -> {
+      sp = step.span;
+      plan = step.plan;
+      in_depth = if plan.input_is_flat_tuple then 1 else r.key_binders.len;
+      in_key_zir = loop i {
+        initial .acc: [ZirType] = [];
+        while i < plan.in_key_tys.len;
+        acc' = match plan.in_key_tys[i] {
+          #outOfBounds -> acc,
+          t -> acc.push(lower_type_to_edge_fact(ctx.typed.arena, t).ty),
+        };
+      }.acc;
+      in_val_fact = lower_type_to_edge_fact(ctx.typed.arena, plan.in_val_ty);
+      eff_keys = build_eff_out_keys(r, plan);
+      is_flat_tuple_out = r.output_tupled && r.out_keys.len >= 2 && plan.reducer is #none;
+      reindex_out_depth = if is_flat_tuple_out then 1 else eff_keys.len;
+      leaf_fact = lower_type_to_edge_fact(ctx.typed.arena, plan.out_val_ty);
+      (c1, key_fn) = build_key_lambda(
+        ctx,
+        plan,
+        in_key_zir,
+        in_val_fact,
+        eff_keys,
+        in_depth,
+        reindex_out_depth,
+        is_flat_tuple_out,
+        sp,
+      );
+      (c2, val_fn) = build_val_lambda(c1, plan, in_key_zir, in_val_fact, leaf_fact, in_depth, sp);
+      spec = build_reindex_spec(plan, src_val, sp);
+      out_key_zir = loop i {
+        initial .acc: [ZirType] = [];
+        while i < plan.out_key_tys.len;
+        acc' = match plan.out_key_tys[i] {
+          #outOfBounds -> acc,
+          t -> acc.push(lower_type_to_edge_fact(c2.typed.arena, t).ty),
+        };
+      }.acc;
+      r_fact = if plan.reducer is not #none {
+        edge_fact_typed(nested_map_zir_type(out_key_zir, leaf_fact.ty))
+      } else { step.fact };
+      match builder_emit_reindex(
+        c2.builder,
+        c2.cur_region,
+        src_val,
+        key_fn,
+        #some(val_fn),
+        spec,
+        r_fact,
+        sp,
+      ) {
+        #err(ze) -> #err(#zir(ze)),
+        (b1, _, out_v) -> (c2 with { builder = b1 }, v_rest.push(out_v)),
+      }
+    },
+    _ -> #err(#missingAstNode("remap", step.eid)),
+  }
+}

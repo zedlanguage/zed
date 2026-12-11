@@ -340,7 +340,7 @@ local set_opt_arg(xs: [ArgSource | #none], idx: int, val: ArgSource | #none) -> 
   >= 0
   && idx < xs.len { xs.set(idx, val) else #outOfBounds -> [] } else { xs };
 
-/// Converts one [CallArg] into an optional [ArgSource].
+/// Converts one `CallArg` into an optional [ArgSource].
 local arg_source_from_call_arg(call_id: ExprId | #none, full_idx: int, arg: CallArg) -> ArgSource
   | #none = match arg.value {
   #none -> match arg.label {

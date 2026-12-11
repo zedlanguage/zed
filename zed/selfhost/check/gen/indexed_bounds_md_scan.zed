@@ -13,11 +13,12 @@ import check.gen.boundary_expr.{
 
 import check.gen.boundary_sym.{
   SymBoundaryBox,
-  check_sym_boundary_collisions,
   check_sym_box_overlap,
   extract_index_key_sym_interval,
   extract_sym_endpoint,
 };
+
+import check.gen.indexed_bounds_env.{check_sym_boundary_collisions_env};
 
 import check.gen.boundary_types.{
   MultiDimBoundary,
@@ -214,7 +215,7 @@ report_md_collisions(
       ),
     };
   }.e;
-  c2 = check_sym_boundary_collisions(sym_bounds);
+  c2 = check_sym_boundary_collisions_env(env, inputs, sym_bounds);
   e2 = loop i {
     initial .e = e1;
     while i < c2.len;

@@ -16,7 +16,7 @@ import span.types.{Span};
 import check.elab.kernel_bridge_step.{KernelLowerer, kalloc};
 
 /// Assembles a kernel `Term::Gen` node from initial tuple [init_t], step-state variable [state_sym], optional
-/// step clock [step_sym], next-state tuple [step_t], and guard [guard_t] at [pos].
+/// step clock [step_sym], next-state tuple `step_t`, and guard [guard_t] at [pos].
 ///
 /// Mirrors `crates/zed-check/src/elab/kernel_bridge_flow/gen_loop_step.rs::lower_kloop_tuple`.
 lower_kloop_tuple(

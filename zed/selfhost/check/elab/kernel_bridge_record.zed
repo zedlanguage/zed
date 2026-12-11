@@ -113,7 +113,7 @@ enter_kstruct_ctor(
   (ctx, w1)
 }
 
-/// Completes one [KRecordStep] (`#finishRecord`, `#finishField`, `#finishStructCtor`).
+/// Completes one `KRecordStep` (`#finishRecord`, `#finishField`, `#finishStructCtor`).
 run_krecord_step(ctx: KernelLowerer, step: KRecordStep, vals: [TermId]) -> (
   KernelLowerer,
   [TermId],

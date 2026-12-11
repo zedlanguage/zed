@@ -254,17 +254,18 @@ local add_remove_or_discard_repair(
   }
 }
 
-/// Emits `W_UNUSED_VALUE` with verified closed repairs for an unused local binder.
+/// Attaches expose/underscore-rename/remove repairs when [sp] locates the binder identifier.
 ///
 /// ## Params
-/// - [env]: Active `CheckEnv`.
+/// - [d1]: Base `W_UNUSED_VALUE` diagnostic.
 /// - [inputs]: Unit `CheckInputs`.
-/// - [binder]: Unused [BinderRecord].
+/// - [binder]: Unused `BinderRecord`.
+/// - [name]: Resolved binder identifier text.
+/// - [sp]: Exact span of the binder identifier in source.
 /// - [loop_updates]: Optional dead update spans `(single_update_spans, has_multi_target)`.
 ///
 /// ## Returns
-/// Updated `CheckEnv`. Attaches expose/underscore-rename/remove repairs when [sp] locates the binder
-/// identifier.
+/// Enriched `DiagDoc`.
 local add_located_binder_repairs(
   d1: DiagDoc,
   inputs: CheckInputs,

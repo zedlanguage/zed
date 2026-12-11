@@ -1,0 +1,157 @@
+//! ZIR lowering helpers for corpus-driven surface constructs (`is #_`, named-field atom constructors,
+//! `char32` Unicode scalar validation, first-class eta-wrapped prelude functions).
+//!
+//! Mirrors: crates/zed-check/src/elab/corpus_helpers.rs
+
+import intern.interner.{SymId, interner_get, interner_resolve};
+
+import span.types.{Span};
+
+import zir.builder.{ParamSpec, param_spec_new};
+
+import zir.facts.{EdgeFact, edge_fact_typed};
+
+import zir.ir_ids.{ValueId};
+
+import zir.ir_ops.{PrimOp};
+
+import check.elab.lower_expr_step.{
+  ZirLowerer,
+  zir_create_region,
+  zir_emit_const,
+  zir_emit_gamma,
+  zir_emit_lambda,
+  zir_emit_prim,
+  zir_set_region_results,
+};
+
+/// Emits ZIR `#isAnyAtom(target)` (optionally inverted) for `x is #_` and non-atom complement tests.
+///
+/// Mirrors `crates/zed-check/src/elab/corpus_helpers.rs::emit_zir_is_any_atom`.
+emit_zir_is_any_atom(ctx: ZirLowerer, target: ValueId, invert: bool, fact: EdgeFact, span: Span) -> (
+  ZirLowerer,
+  ValueId,
+) {
+  (c1, tested) = zir_emit_prim(ctx, ctx.cur_region, #isAnyAtom, [target], edge_fact_typed(#bool), span);
+  if invert { zir_emit_prim(c1, c1.cur_region, #not, [tested], fact, span) } else { (c1, tested) }
+}
+
+/// Emits ZIR for an atom constructor `#tag(...)`, applying optional canonical slot permutation [perm].
+///
+/// Mirrors `crates/zed-check/src/elab/corpus_helpers.rs::emit_zir_atom_wrap`.
+emit_zir_atom_wrap(
+  ctx: ZirLowerer,
+  tag: SymId,
+  args: [ValueId],
+  perm: [int] | #none,
+  ret_fact: EdgeFact,
+  span: Span,
+) -> (ZirLowerer, ValueId) = if args.len == 0 {
+  zir_emit_const(ctx, ctx.cur_region, #atom(tag), ret_fact, span)
+} else {
+  ordered = match perm {
+    #none -> args,
+    p -> if p.len == args.len {
+      loop i {
+        initial .out: [ValueId] = [];
+        while i < p.len;
+        src_i = p[i] else #outOfBounds -> 0;
+        out' = out.push(args[src_i] else #outOfBounds -> 0);
+      }.out
+    } else { args },
+  };
+  zir_emit_prim(ctx, ctx.cur_region, #atomWrap(tag), ordered, ret_fact, span)
+};
+
+/// Emits ZIR for prelude `char32(x)` over either `Utf8String` (single Unicode scalar) or `int`
+/// (`0..=0xD7FF | 0xE000..=0x10FFFF`), yielding `#invalid` outside the valid scalar range.
+///
+/// Mirrors `crates/zed-check/src/elab/corpus_helpers.rs::emit_zir_char32`.
+emit_zir_char32(ctx: ZirLowerer, x: ValueId, arg_is_str: bool, ret_fact: EdgeFact, span: Span) -> (
+  ZirLowerer,
+  ValueId,
+) {
+  reg = ctx.cur_region;
+  int_f = edge_fact_typed(#int);
+  bool_f = edge_fact_typed(#bool);
+  inv_sym = match interner_get(ctx.interner, "invalid") { #none -> SymId(raw: 0), s -> s };
+  (c1, br_bad, _) = zir_create_region(ctx, #gammaBranch, []);
+  (c2, inv_v) = zir_emit_const(c1, br_bad, #atom(inv_sym), edge_fact_typed(#atomSym(inv_sym)), span);
+  c3 = zir_set_region_results(c2, br_bad, [inv_v]);
+  if arg_is_str {
+    (c4, cps) = zir_emit_prim(c3, reg, #strCodepoints, [x], edge_fact_typed(#array(#int)), span);
+    (c5, ln) = zir_emit_prim(c4, reg, #arrayLen, [cps], int_f, span);
+    (c6, one) = zir_emit_const(c5, reg, #int(1), int_f, span);
+    (c7, ok) = zir_emit_prim(c6, reg, #eq, [ln, one], bool_f, span);
+    (c8, br_ok, _) = zir_create_region(c7, #gammaBranch, []);
+    (c9, z0) = zir_emit_const(c8, br_ok, #int(0), int_f, span);
+    (c10, ch) = zir_emit_prim(c9, br_ok, #arrayGet, [cps, z0], int_f, span);
+    c11 = zir_set_region_results(c10, br_ok, [ch]);
+    zir_emit_gamma(c11, reg, ok, [], [br_bad, br_ok], ret_fact, span)
+  } else {
+    (c4, c0) = zir_emit_const(c3, reg, #int(0), int_f, span);
+    (c5, c_d7ff) = zir_emit_const(c4, reg, #int(55295), int_f, span);
+    (c6, c_e000) = zir_emit_const(c5, reg, #int(57344), int_f, span);
+    (c7, c_max) = zir_emit_const(c6, reg, #int(1114111), int_f, span);
+    (c8, ge0) = zir_emit_prim(c7, reg, #ge, [x, c0], bool_f, span);
+    (c9, le_lo) = zir_emit_prim(c8, reg, #le, [x, c_d7ff], bool_f, span);
+    (c10, lo_ok) = zir_emit_prim(c9, reg, #and, [ge0, le_lo], bool_f, span);
+    (c11, ge_hi) = zir_emit_prim(c10, reg, #ge, [x, c_e000], bool_f, span);
+    (c12, le_hi) = zir_emit_prim(c11, reg, #le, [x, c_max], bool_f, span);
+    (c13, hi_ok) = zir_emit_prim(c12, reg, #and, [ge_hi, le_hi], bool_f, span);
+    (c14, ok) = zir_emit_prim(c13, reg, #or, [lo_ok, hi_ok], bool_f, span);
+    (c15, br_ok, _) = zir_create_region(c14, #gammaBranch, []);
+    c16 = zir_set_region_results(c15, br_ok, [x]);
+    zir_emit_gamma(c16, reg, ok, [], [br_bad, br_ok], ret_fact, span)
+  }
+}
+
+/// Eta-wraps a first-class prelude function name (`abs`, `min`, `max`, bitwise ops) into a ZIR closure.
+///
+/// Mirrors `crates/zed-check/src/elab/corpus_helpers.rs::lower_zir_prelude_name`.
+lower_zir_prelude_name(ctx: ZirLowerer, sym: SymId, span: Span) -> (ZirLowerer, ValueId | #none) {
+  nm = interner_resolve(ctx.interner, sym) else #none -> "";
+  int_f = edge_fact_typed(#int);
+  if nm == "abs" {
+    (c1, rid, ps) = zir_create_region(ctx, #lambda, [param_spec_new(int_f)]);
+    (c2, rv) = zir_emit_prim(c1, rid, #abs, [ps[0] else #outOfBounds -> 0], int_f, span);
+    c3 = zir_set_region_results(c2, rid, [rv]);
+    (c4, lv) = zir_emit_lambda(c3, c3.cur_region, rid, 1, [], edge_fact_typed(#func([#int], [#int])), span);
+    (c4, lv)
+  } else {
+    op_opt: PrimOp | #none = match nm {
+      "bitAnd" -> #bitAnd,
+      "bitOr" -> #bitOr,
+      "bitXor" -> #bitXor,
+      "shl" -> #shl,
+      "shr" -> #shr,
+      _ -> #none,
+    };
+    match op_opt {
+      #none -> (ctx, #none),
+      op -> {
+        specs: [ParamSpec] = [param_spec_new(int_f), param_spec_new(int_f)];
+        (c1, rid, ps) = zir_create_region(ctx, #lambda, specs);
+        (c2, rv) = zir_emit_prim(
+          c1,
+          rid,
+          op,
+          [ps[0] else #outOfBounds -> 0, ps[1] else #outOfBounds -> 0],
+          int_f,
+          span,
+        );
+        c3 = zir_set_region_results(c2, rid, [rv]);
+        (c4, lv) = zir_emit_lambda(
+          c3,
+          c3.cur_region,
+          rid,
+          2,
+          [],
+          edge_fact_typed(#func([#int, #int], [#int])),
+          span,
+        );
+        (c4, lv)
+      },
+    }
+  }
+}

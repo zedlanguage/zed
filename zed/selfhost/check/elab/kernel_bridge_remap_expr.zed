@@ -1,0 +1,176 @@
+//! `zed-kernel` lowering for surface calculus-register `Expr::Remap` (`as`/`into`), emitting exact
+//! `Term::Reindex` (with optional array-to-family lifting and tuple-key projection) for 4-way differential
+//! parity (`R3-02a`).
+//!
+//! Mirrors: crates/zed-check/src/elab/kernel_bridge_remap_expr.rs
+
+import intern.interner.{SymId};
+
+import kernel.term.{ReindexWitness, term_alloc_spanned};
+
+import kernel.value_types.{TermId, val_int};
+
+import num.int.{int_from_zed};
+
+import span.types.{Span};
+
+import syntax.ast.{arena_expr};
+
+import syntax.ast.ids.{ExprId};
+
+import check.elab.{ElabError};
+
+import check.elab.kernel_bridge_step.{KernelLowerer, def_sym, drain_terms, kfresh_sym};
+
+import check.elab.lower_expr_remap_key.{CheckedRemapExpr};
+
+/// Kernel lowering completion frame for surface `Expr::Remap`.
+///
+/// Mirrors `crates/zed-check/src/elab/kernel_bridge_remap_expr.rs::RemapExprKernelStep`.
+struct RemapExprKernelStep {
+  eid: ExprId,
+  plan: CheckedRemapExpr,
+  kp_sym: SymId,
+  val_sym: SymId,
+  key_syms: [SymId],
+  out_key_count: int,
+  span: Span,
+}
+
+/// Allocates fresh symbols and constructs a [RemapExprKernelStep] for checked remap [eid].
+///
+/// Mirrors `crates/zed-check/src/elab/kernel_bridge_remap_expr.rs::enter_kremap_expr`.
+prepare_kremap_step(ctx: KernelLowerer, eid: ExprId, plan: CheckedRemapExpr, span: Span) -> (
+  KernelLowerer,
+  RemapExprKernelStep,
+)
+  | #err(ElabError) = match arena_expr(ctx.ast, eid) {
+  #remap(r) -> {
+    (c1, kp_sym) = kfresh_sym(ctx);
+    (c2, val_sym) = match plan.val_def { #none -> kfresh_sym(c1), vd -> (c1, def_sym(vd)) };
+    st = loop i {
+      initial .c = c2;
+      initial .ks: [SymId] = [];
+      while i < r.key_binders.len;
+      kd = plan.key_defs[i] else #outOfBounds -> #none;
+      (cn, s) = match kd { #none -> kfresh_sym(c), d -> (c, def_sym(d)) };
+      c' = cn;
+      ks' = ks.push(s);
+    };
+    step = RemapExprKernelStep(
+      eid:,
+      plan:,
+      kp_sym:,
+      val_sym:,
+      key_syms: st.ks,
+      out_key_count: r.out_keys.len,
+      span:,
+    );
+    (st.c, step)
+  },
+  _ -> #err(#missingAstNode("remap", eid)),
+};
+
+/// Wraps [body] in `Term::Let` bindings extracting each key binder symbol from [kp_sym].
+local wrap_key_binder_lets(
+  ctx: KernelLowerer,
+  kp_sym: SymId,
+  key_syms: [SymId],
+  flat_tuple: bool,
+  body: TermId,
+  span: Span,
+) -> (KernelLowerer, TermId) = if key_syms.len == 1 && !flat_tuple {
+  ks0 = key_syms[0] else #outOfBounds -> kp_sym;
+  if ks0.raw == kp_sym.raw { (ctx, body) } else {
+    (ar1, kv) = term_alloc_spanned(ctx.arena, #var(kp_sym), span);
+    (ar2, lt) = term_alloc_spanned(ar1, #letBind(ks0, kv, body), span);
+    (ctx with { arena = ar2 }, lt)
+  }
+} else {
+  res = loop {
+    initial i = key_syms.len;
+    initial .c = ctx;
+    initial .cur = body;
+    while i > 0;
+    ni = i - 1;
+    ks = key_syms[ni] else #outOfBounds -> kp_sym;
+    (va1, iv) = val_int(c.va, int_from_zed(ni));
+    (ar1, it) = term_alloc_spanned(c.arena, #lit(iv), span);
+    (ar2, kv) = term_alloc_spanned(ar1, #var(kp_sym), span);
+    (ar3, proj) = term_alloc_spanned(ar2, #prim(#tupleGet, [kv, it]), span);
+    (ar4, lt) = term_alloc_spanned(ar3, #letBind(ks, proj, cur), span);
+    c' = c with { va = va1, arena = ar4 };
+    cur' = lt;
+    i' = ni;
+  };
+  (res.c, res.cur)
+};
+
+/// Assembles a kernel output key slice as a single term (singleton) or tuple.
+local assemble_kernel_key_slice(ctx: KernelLowerer, terms: [TermId], is_flat_tuple: bool, span: Span) -> (
+  KernelLowerer,
+  TermId,
+) = if terms.len == 1 && !is_flat_tuple { (ctx, terms[0] else #outOfBounds -> TermId(raw: 0)) } else {
+  (ar1, tt) = term_alloc_spanned(ctx.arena, #tuple(terms), span);
+  (ctx with { arena = ar1 }, tt)
+};
+
+/// Completes a [RemapExprKernelStep] frame, emitting exact `Term::Reindex`.
+///
+/// Mirrors `crates/zed-check/src/elab/kernel_bridge_remap_expr.rs::run_kremap_expr_step`.
+run_kremap_expr_step(ctx: KernelLowerer, step: RemapExprKernelStep, vals: [TermId]) -> (
+  KernelLowerer,
+  [TermId],
+)
+  | #err(ElabError) {
+  (v_rest, terms) = drain_terms(vals, 1 + step.out_key_count + 1);
+  raw_src = terms[0] else #outOfBounds -> TermId(raw: 0);
+  out_key_terms = terms.slice(1, 1 + step.out_key_count);
+  out_val_term = terms[1 + step.out_key_count] else #outOfBounds -> TermId(raw: 0);
+  match arena_expr(ctx.ast, step.eid) {
+    #remap(r) -> {
+      sp = step.span;
+      plan = step.plan;
+      (c1, source) = if plan.input_is_array {
+        (ar1, af) = term_alloc_spanned(ctx.arena, #prim(#arrayToFamily, [raw_src]), sp);
+        (ctx with { arena = ar1 }, af)
+      } else { (ctx, raw_src) };
+      is_flat_tuple_out = r.output_tupled && r.out_keys.len >= 2 && plan.reducer is #none;
+      all_keys = loop i {
+        initial .c = c1;
+        initial .acc = out_key_terms;
+        while i < plan.residue_in_indices.len;
+        idx = plan.residue_in_indices[i] else #outOfBounds -> 0;
+        sym = step.key_syms[idx] else #outOfBounds -> step.kp_sym;
+        (ar1, vt) = term_alloc_spanned(c.arena, #var(sym), sp);
+        c' = c with { arena = ar1 };
+        acc' = acc.push(vt);
+      };
+      (c2, key_body) = assemble_kernel_key_slice(all_keys.c, all_keys.acc, is_flat_tuple_out, sp);
+      (c3, new_key) = wrap_key_binder_lets(
+        c2,
+        step.kp_sym,
+        step.key_syms,
+        plan.input_is_flat_tuple,
+        key_body,
+        sp,
+      );
+      (c4, new_val) = wrap_key_binder_lets(
+        c3,
+        step.kp_sym,
+        step.key_syms,
+        plan.input_is_flat_tuple,
+        out_val_term,
+        sp,
+      );
+      wit: ReindexWitness = #identity;
+      (ar_fin, re_t) = term_alloc_spanned(
+        c4.arena,
+        #reindex(source, step.kp_sym, step.val_sym, new_key, new_val, wit),
+        sp,
+      );
+      (c4 with { arena = ar_fin }, v_rest.push(re_t))
+    },
+    _ -> #err(#missingAstNode("remap", step.eid)),
+  }
+}

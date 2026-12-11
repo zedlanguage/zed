@@ -1,0 +1,183 @@
+//! Exhaustive `zed-kernel` collection primitive planning and lowering for corpus-driven ops (`.sum`,
+//! `.first`, `.last`, `.concat(sep)`, `.foldl`, `.flatMap`, `::domain`, `sliceCodePoints`).
+//!
+//! Mirrors: crates/zed-check/src/elab/kernel_coll_corpus.rs
+
+import intern.interner.{SymId, interner_get};
+
+import kernel.term.{term_alloc_spanned};
+
+import kernel.term_prim.{Prim};
+
+import kernel.value_types.{TermId, val_int, val_unit};
+
+import num.int.{int_from_zed};
+
+import span.types.{Span};
+
+import check.elab.kernel_bridge_step.{KernelLowerer};
+
+import check.elab.lower_coll_corpus.{CorpusCollOp};
+
+import check.s4_core.check_types.{CollectionOp};
+
+/// Exhaustive `zed-kernel` lowering plan for every `CollectionOp` variant.
+///
+/// Mirrors `crates/zed-check/src/elab/kernel_coll_corpus.rs::KCollPrimPlan`.
+type KCollPrimPlan = #simple(Prim, bool, bool)
+  | #mapPatch(bool)
+  | #arrayPatch(bool, bool)
+  | #arraySplice(bool, bool, bool)
+  | #fnPatch(bool)
+  | #intervalSet
+  | #corpus;
+
+/// Maps every `CollectionOp` exhaustively to its [KCollPrimPlan].
+///
+/// Mirrors `crates/zed-check/src/elab/kernel_coll_corpus.rs::plan_kcoll_prim`.
+plan_kcoll_prim(op: CollectionOp) -> KCollPrimPlan = match op {
+  #arrayGet -> #simple(#tupleGet, false, false),
+  #arrayLen -> #simple(#arrayLen, false, false),
+  #arrayPush -> #simple(#arrayPush, false, false),
+  #arrayPop -> #simple(#arrayPop, false, false),
+  #arraySet -> #simple(#arraySet, false, false),
+  #arraySlice -> #simple(#arraySlice, false, false),
+  #arrayConcat -> #simple(#arrayConcat, false, false),
+  #mapMake -> #simple(#mapMake, false, false),
+  #mapGet -> #simple(#mapGet, false, false),
+  #setGet -> #simple(#mapGet, false, false),
+  #rangeGet -> #simple(#rangeGet, false, false),
+  #mapSet -> #simple(#mapSet, false, false),
+  #mapRemove -> #simple(#mapRemove, false, false),
+  #mapLen -> #simple(#count, false, false),
+  #setLen -> #simple(#count, false, false),
+  #rangeLen -> #simple(#count, false, false),
+  #mapContains -> #simple(#containsKey, true, false),
+  #setContains -> #simple(#containsKey, true, false),
+  #mapNotContains -> #simple(#containsKey, true, true),
+  #setNotContains -> #simple(#containsKey, true, true),
+  #rangeContains -> #simple(#rangeContains, false, false),
+  #rangeNotContains -> #simple(#rangeContains, false, true),
+  #mapKeys -> #simple(#mapKeys, false, false),
+  #mapValues -> #simple(#mapValues, false, false),
+  #setMake -> #simple(#setMake, false, false),
+  #setInsert -> #simple(#setInsert, false, false),
+  #setRemove -> #simple(#setRemove, false, false),
+  #setUnion -> #simple(#setUnion, false, false),
+  #setInter -> #simple(#setInter, false, false),
+  #setDiff -> #simple(#setDiff, false, false),
+  #bytesMake -> #simple(#bytesMake, false, false),
+  #bytesGet -> #simple(#bytesGet, false, false),
+  #bytesLen -> #simple(#bytesLen, false, false),
+  #bytesSlice -> #simple(#bytesSlice, false, false),
+  #bytesConcat -> #simple(#bytesConcat, false, false),
+  #strLen -> #simple(#strLen, false, false),
+  #strByteLen -> #simple(#strByteLen, false, false),
+  #strCharAt -> #simple(#strCharAt, false, false),
+  #strSlice -> #simple(#strSlice, false, false),
+  #strByteAt -> #simple(#strByteAt, false, false),
+  #strBytes -> #simple(#strBytes, false, false),
+  #strCodepoints -> #simple(#strCodepoints, false, false),
+  #strSplit -> #simple(#strSplit, false, false),
+  #strLower -> #simple(#strLower, false, false),
+  #strUpper -> #simple(#strUpper, false, false),
+  #strTrim -> #simple(#strTrim, false, false),
+  #rangeSlice -> #simple(#rangeSlice, false, false),
+  #seqMake -> #simple(#seqMake, false, false),
+  #seqConcat -> #simple(#seqConcat, false, false),
+  #seqRangeSummary -> #simple(#seqRangeSummary, false, false),
+  #mapPatch(r) -> #mapPatch(r),
+  #arrayPatch(r, c) -> #arrayPatch(r, c),
+  #arraySplice(r, a, c) -> #arraySplice(r, a, c),
+  #fnPatch(r) -> #fnPatch(r),
+  #intervalSetEmpty -> #intervalSet,
+  #intervalSetMake -> #intervalSet,
+  #intervalSetFromRange -> #intervalSet,
+  #intervalSetContains -> #intervalSet,
+  #intervalSetNotContains -> #intervalSet,
+  #intervalSetUnion -> #intervalSet,
+  #intervalSetIntersect -> #intervalSet,
+  #intervalSetDiff -> #intervalSet,
+};
+
+/// Allocates a kernel integer literal term on [ctx].
+local klit_i(ctx: KernelLowerer, n: int, span: Span) -> (KernelLowerer, TermId) {
+  (va1, iv) = val_int(ctx.va, int_from_zed(n));
+  (ar1, t) = term_alloc_spanned(ctx.arena, #lit(iv), span);
+  (ctx with { va = va1, arena = ar1 }, t)
+}
+
+/// Allocates a kernel primitive term on [ctx].
+local kprim(ctx: KernelLowerer, prim: Prim, args: [TermId], span: Span) -> (KernelLowerer, TermId) {
+  (ar1, t) = term_alloc_spanned(ctx.arena, #prim(prim, args), span);
+  (ctx with { arena = ar1 }, t)
+}
+
+/// Emits `zed-kernel` oracle terms for corpus-driven `CorpusCollOp` primitives.
+///
+/// Mirrors `crates/zed-check/src/elab/kernel_coll_corpus.rs::emit_corpus_kcoll_prim`.
+emit_corpus_kcoll_prim(ctx: KernelLowerer, op: CorpusCollOp, args: [TermId], span: Span) -> (
+  KernelLowerer,
+  TermId,
+) {
+  a0 = args[0] else #outOfBounds -> TermId(raw: 0);
+  a1 = args[1] else #outOfBounds -> TermId(raw: 0);
+  a2 = args[2] else #outOfBounds -> TermId(raw: 0);
+  match op {
+    #collSum(_) -> {
+      (c1, z0) = klit_i(ctx, 0, span);
+      (ar1, t) = term_alloc_spanned(c1.arena, #fold(a0, #prim(#add), z0, 0, #canonicalTree), span);
+      (c1 with { arena = ar1 }, t)
+    },
+    #collFirst -> {
+      (c1, len_t) = kprim(ctx, #arrayLen, [a0], span);
+      (c2, z0) = klit_i(c1, 0, span);
+      (c3, eq_t) = kprim(c2, #eq, [len_t, z0], span);
+      (c4, get_t) = kprim(c3, #tupleGet, [a0, z0], span);
+      none_sym = match interner_get(c4.interner, "none") { #none -> SymId(raw: 0), s -> s };
+      (ar1, nt) = term_alloc_spanned(c4.arena, #atom(none_sym, []), span);
+      (ar2, it) = term_alloc_spanned(ar1, #ifExpr(eq_t, nt, get_t), span);
+      (c4 with { arena = ar2 }, it)
+    },
+    #collLast -> {
+      (c1, len_t) = kprim(ctx, #arrayLen, [a0], span);
+      (c2, z0) = klit_i(c1, 0, span);
+      (c3, eq_t) = kprim(c2, #eq, [len_t, z0], span);
+      (c4, one_t) = klit_i(c3, 1, span);
+      (c5, last_i) = kprim(c4, #sub, [len_t, one_t], span);
+      (c6, get_t) = kprim(c5, #tupleGet, [a0, last_i], span);
+      none_sym = match interner_get(c6.interner, "none") { #none -> SymId(raw: 0), s -> s };
+      (ar1, nt) = term_alloc_spanned(c6.arena, #atom(none_sym, []), span);
+      (ar2, it) = term_alloc_spanned(ar1, #ifExpr(eq_t, nt, get_t), span);
+      (c6 with { arena = ar2 }, it)
+    },
+    #strJoin -> kprim(ctx, #arrayConcat, [a0, a1], span),
+    #collFoldl -> {
+      (ar1, t) = term_alloc_spanned(ctx.arena, #fold(a0, #func(a2, false), a1, 0, #default), span);
+      (ctx with { arena = ar1 }, t)
+    },
+    #collFlatMap -> kprim(ctx, #arrayConcat, [a0, a1], span),
+    #collDomain(is_m, is_s) -> if is_m { kprim(ctx, #mapKeys, [a0], span) } else if is_s { (ctx, a0) } else {
+      (c1, len_t) = kprim(ctx, #arrayLen, [a0], span);
+      (c2, z0) = klit_i(c1, 0, span);
+      (ar1, rt) = term_alloc_spanned(c2.arena, #range(z0, len_t, false), span);
+      (c2 with { arena = ar1 }, rt)
+    },
+    #strSliceRange -> {
+      (c1, lo) = kprim(ctx, #rangeGet, [a1], span);
+      (c2, ln) = kprim(c1, #count, [a1], span);
+      (c3, hi) = kprim(c2, #add, [lo, ln], span);
+      kprim(c3, #strSlice, [a0, lo, hi], span)
+    },
+  }
+}
+
+/// Returns a kernel `Unit` term helper.
+local kcoll_unit_term(ctx: KernelLowerer, span: Span) -> (KernelLowerer, TermId) {
+  (va1, uv) = val_unit(ctx.va);
+  (ar1, ut) = term_alloc_spanned(ctx.arena, #lit(uv), span);
+  (ctx with { va = va1, arena = ar1 }, ut)
+}
+
+/// Ensures internal unit-term helper stays wired.
+kcoll_corpus_unit(ctx: KernelLowerer, span: Span) -> (KernelLowerer, TermId) = kcoll_unit_term(ctx, span);

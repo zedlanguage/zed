@@ -1,0 +1,132 @@
+//! Multi-arm overload value lowering, punned argument/field resolution, and default-filling eta-wrapper
+//! synthesis for `ZirLowerer` and `KernelLowerer` (`R1-07b`).
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_overload_val.rs
+
+import intern.interner.{SymId};
+
+import kernel.term.{term_alloc_spanned};
+
+import kernel.value_types.{TermId};
+
+import resolve.model.{DefId};
+
+import span.types.{Span};
+
+import zir.builder.{ParamSpec, param_spec_new};
+
+import zir.facts.{ZirType, edge_fact_typed};
+
+import zir.ir_ids.{FuncId, ValueId};
+
+import check.elab.{ElabError};
+
+import check.elab.kernel_bridge_step.{KernelLowerer, def_sym, kfresh_sym};
+
+import check.elab.lower_expr_step.{
+  ZirLowerer,
+  zir_create_region,
+  zir_emit_apply,
+  zir_emit_lambda,
+  zir_set_region_results,
+};
+
+import check.s4_core.ast_walk.{resolved_call_arg_pun, resolved_record_field_pun};
+
+import check.s4_core.check_types.{PunSite};
+
+import check.s4_core.typed_unit.{typed_selected_pun_entry};
+
+/// Resolves fallback pun target from resolver tables or lexical scope when no typed selection exists.
+local resolve_pun_fallback(ctx: ZirLowerer, sym: SymId, site: PunSite | #none) -> DefId | #none {
+  res = match site {
+    #none -> #none,
+    #callArg(cid, idx) -> resolved_call_arg_pun(ctx.resolved, cid, idx),
+    #recordField(rid, idx) -> resolved_record_field_pun(ctx.resolved, rid, idx),
+  };
+  match res { #resSingle(d) -> d, _ -> ctx.scope_syms.get(sym.raw) else #notFound -> #none }
+}
+
+/// Wraps a top-level or lifted function [fid] in a first-class ZIR closure at arity [target_arity].
+///
+/// Mirrors `crates/zed-check/src/elab/lower_overload_val.rs::eta_wrap_func`.
+eta_wrap_func(ctx: ZirLowerer, def_id: DefId, fid: FuncId, target_arity: int | #none, span: Span) -> (
+  ZirLowerer,
+  ValueId,
+)
+  | #err(ElabError) = match ctx.func_metas.get(def_id.raw) {
+  #notFound -> #err(#unresolvedBinding(SymId(raw: 0), span)),
+  meta -> {
+    n_all = meta.param_facts.len;
+    k = match target_arity { #none -> n_all, a -> if a < n_all then a else n_all };
+    specs = loop i {
+      initial .acc: [ParamSpec] = [];
+      while i < k;
+      acc' = match meta.param_facts[i] { #outOfBounds -> acc, pf -> acc.push(param_spec_new(pf)) };
+    }.acc;
+    ptys = loop i {
+      initial .acc: [ZirType] = [];
+      while i < k;
+      acc' = match meta.param_facts[i] { #outOfBounds -> acc, pf -> acc.push(pf.ty) };
+    }.acc;
+    (c1, lam_rid, p_vids) = zir_create_region(ctx, #lambda, specs);
+    (c2, out) = zir_emit_apply(c1, lam_rid, #direct(fid), p_vids, meta.ret_fact, span);
+    c3 = zir_set_region_results(c2, lam_rid, [out]);
+    fn_fact = edge_fact_typed(#func(ptys, [meta.ret_fact.ty]));
+    zir_emit_lambda(c3, c3.cur_region, lam_rid, k, [], fn_fact, span)
+  },
+};
+
+/// Resolves a punned call argument (`f:`) or record field (`{ f: }`) in `ZirLowerer`, failing closed on
+/// ambiguous multi-arm overload values.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_overload_val.rs::eval_pun_source`.
+eval_pun_source(ctx: ZirLowerer, sym: SymId, span: Span, site: PunSite | #none) -> (ZirLowerer, ValueId)
+  | #err(ElabError) {
+  sel = match site { #none -> #absent, st -> typed_selected_pun_entry(ctx.typed, st) };
+  match sel {
+    #some(#none) -> #err(#unsupportedExpr("multi-arm overload value", span)),
+    _ -> {
+      target = match sel { #some(d) -> d, #absent -> resolve_pun_fallback(ctx, sym, site) };
+      match target {
+        #none -> #err(#unresolvedBinding(sym, span)),
+        def_id -> match ctx.def_values.get(def_id.raw) {
+          #notFound -> match ctx.func_ids.get(def_id.raw) {
+            #notFound -> #err(#unresolvedBinding(sym, span)),
+            fid -> eta_wrap_func(ctx, def_id, fid, #none, span),
+          },
+          v -> (ctx, v),
+        },
+      }
+    },
+  }
+}
+
+/// Emits a kernel reference or eta-wrapped lambda for top-level function [def_id].
+///
+/// Mirrors `crates/zed-check/src/elab/lower_overload_val.rs::push_kfunc_ref`.
+push_kfunc_ref(ctx: KernelLowerer, def_id: DefId, span: Span) -> (KernelLowerer, TermId) {
+  (ar1, t) = term_alloc_spanned(ctx.arena, #var(def_sym(def_id)), span);
+  (ctx with { arena = ar1 }, t)
+}
+
+/// Wraps a kernel function [def_id] in a fresh [arity]-parameter `Term::Lambda` forwarding arguments.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_overload_val.rs::eta_wrap_kfunc`.
+eta_wrap_kfunc(ctx: KernelLowerer, def_id: DefId, arity: int, span: Span) -> (KernelLowerer, TermId) {
+  built = loop i {
+    initial .c = ctx;
+    initial .ps: [SymId] = [];
+    initial .args: [TermId] = [];
+    while i < arity;
+    (c1, psym) = kfresh_sym(c);
+    (ar1, vt) = term_alloc_spanned(c1.arena, #var(psym), span);
+    c' = c1 with { arena = ar1 };
+    ps' = ps.push(psym);
+    args' = args.push(vt);
+  };
+  (ar2, fn_t) = term_alloc_spanned(built.c.arena, #var(def_sym(def_id)), span);
+  (ar3, app_t) = term_alloc_spanned(ar2, #app(fn_t, built.args), span);
+  (ar4, lam_t) = term_alloc_spanned(ar3, #lambda(built.ps, app_t), span);
+  (built.c with { arena = ar4 }, lam_t)
+}

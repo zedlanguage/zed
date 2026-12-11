@@ -1,0 +1,259 @@
+//! Iterative lowering of dynamic non-atom `x is [not] T` expressions and `match` `is` patterns into canonical
+//! `TypeTestSpec` descriptors (`ZEDTY\x01\x00\x00`, `R1-07b`).
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_is.rs
+
+import domains.product.{IntDomain};
+
+import kernel.term.{term_alloc_spanned};
+
+import kernel.value_types.{TermId, val_bytes};
+
+import span.types.{Span};
+
+import syntax.ast.ids.{ExprId, PatId};
+
+import types.arena_node.{TypeArena, TypeId, arena_get};
+
+import zir.facts.{edge_fact_typed};
+
+import zir.ir_ids.{ValueId};
+
+import zir.type_test.{type_test_spec_encode};
+
+import zir.type_test_types.{TypeTestFieldReq, TypeTestNode, TypeTestSpec};
+
+import check.elab.{ElabError};
+
+import check.elab.kernel_bridge_step.{KernelLowerer};
+
+import check.elab.lower_expr_step.{ZirLowerer, zir_emit_const, zir_emit_prim};
+
+import check.s4_core.typed_unit.{TypedUnit};
+
+/// Worklist frame for strictly iterative semantic `TypeId -> TypeTestNode` lowering.
+local type LowerIsFrame = #enter(TypeId)
+  | #buildAtomPayload(int)
+  | #buildTuple(int)
+  | #buildRecord([int], bool)
+  | #buildArray
+  | #buildUnion(int)
+  | #buildInter(int)
+  | #buildNot;
+
+/// Lowers an `IntDomain` into flat `TypeTestNode` entries on [nodes0].
+local lower_int_domain_nodes(nodes0: [TypeTestNode], dom: IntDomain) -> ([TypeTestNode], int) {
+  iv_node: TypeTestNode = match dom.interval {
+    #empty -> #carrier(#never),
+    #range(lo, hi) -> {
+      lo_opt = match lo { #finite(v) -> #some(v), _ -> #none };
+      hi_opt = match hi { #finite(v) -> #some(v), _ -> #none };
+      match (lo_opt, hi_opt) { (#none, #none) -> #carrier(#int), _ -> #intBound(lo_opt, hi_opt) }
+    },
+  };
+  iv_idx = nodes0.len;
+  n1 = nodes0.push(iv_node);
+  if dom.congruence.modulus > 1 {
+    m_idx = n1.len;
+    n2 = n1.push(#intMod(dom.congruence.modulus, dom.congruence.residue));
+    i_idx = n2.len;
+    (n2.push(#inter([iv_idx, m_idx])), i_idx)
+  } else { (n1, iv_idx) }
+}
+
+/// Pops [k] node indices from [out_idx] in order.
+local take_last_indices(out_idx: [int], k: int) -> ([int], [int]) {
+  n = out_idx.len;
+  start = if k >= n then 0 else n - k;
+  (out_idx.slice(0, start), out_idx.slice(start, n))
+}
+
+/// Handles one `#enter(tid)` frame during iterative [build_type_test_spec].
+local step_enter_type_test(
+  arena: TypeArena,
+  tid: TypeId,
+  wrest: [LowerIsFrame],
+  nodes: [TypeTestNode],
+  out: [int],
+) -> ([LowerIsFrame], [TypeTestNode], [int], bool) = match arena_get(arena, tid) {
+  #never -> (wrest, nodes.push(#carrier(#never)), out.push(nodes.len), true),
+  #any -> (wrest, nodes.push(#carrier(#any)), out.push(nodes.len), true),
+  #unit -> (wrest, nodes.push(#carrier(#unit)), out.push(nodes.len), true),
+  #bool -> (wrest, nodes.push(#carrier(#bool)), out.push(nodes.len), true),
+  #boolLit(b) -> (wrest, nodes.push(#boolLit(b)), out.push(nodes.len), true),
+  #int(dom) -> {
+    (n1, idx) = lower_int_domain_nodes(nodes, dom);
+    (wrest, n1, out.push(idx), true)
+  },
+  #rat -> (wrest, nodes.push(#carrier(#rat)), out.push(nodes.len), true),
+  #float(_) -> (wrest, nodes.push(#carrier(#float)), out.push(nodes.len), true),
+  #utf8String -> (wrest, nodes.push(#carrier(#utf8String)), out.push(nodes.len), true),
+  #bytes -> (wrest, nodes.push(#carrier(#bytes)), out.push(nodes.len), true),
+  #anyAtom -> (wrest, nodes.push(#carrier(#anyAtom)), out.push(nodes.len), true),
+  #atom(tag) -> (wrest, nodes.push(#atomBare(tag)), out.push(nodes.len), true),
+  #atomPayload(tag, pty) -> (wrest.push(#buildAtomPayload(tag)).push(#enter(pty)), nodes, out, true),
+  #tuple(es) -> (push_enter_rev(wrest.push(#buildTuple(es.len)), es, arena.never), nodes, out, true),
+  #record(rec) -> {
+    fnames = loop j {
+      initial .ns: [int] = [];
+      while j < rec.fields.len;
+      ns' = match rec.fields[j] { #outOfBounds -> ns, f -> ns.push(f.name) };
+    }.ns;
+    w1 = loop j {
+      initial .w = wrest.push(#buildRecord(fnames, rec.open));
+      while j < rec.fields.len;
+      w' = match rec.fields[rec.fields.len - 1 - j] { #outOfBounds -> w, f -> w.push(#enter(f.ty)) };
+    }.w;
+    (w1, nodes, out, true)
+  },
+  #array(elem, _) -> (wrest.push(#buildArray).push(#enter(elem)), nodes, out, true),
+  #set(_) -> (wrest, nodes.push(#carrier(#set)), out.push(nodes.len), true),
+  #morphism(_, _, _, _) -> (wrest, nodes.push(#carrier(#map)), out.push(nodes.len), true),
+  #range(_, _) -> (wrest, nodes.push(#carrier(#range)), out.push(nodes.len), true),
+  #union(ms) -> (push_enter_rev(wrest.push(#buildUnion(ms.len)), ms, arena.never), nodes, out, true),
+  #inter(ms) -> (push_enter_rev(wrest.push(#buildInter(ms.len)), ms, arena.never), nodes, out, true),
+  #neg(inner) -> (wrest.push(#buildNot).push(#enter(inner)), nodes, out, true),
+  _ -> (wrest, nodes, out, false),
+};
+
+/// Pushes `#enter(t)` onto [w0] in reverse order of [ts].
+local push_enter_rev(w0: [LowerIsFrame], ts: [TypeId], dflt: TypeId) -> [LowerIsFrame] = loop j {
+  initial .w = w0;
+  while j < ts.len;
+  w' = w.push(#enter(ts[ts.len - 1 - j] else #outOfBounds -> dflt));
+}.w;
+
+/// Completes one compound `#build*` frame during iterative [build_type_test_spec].
+local step_build_type_test(frame: LowerIsFrame, nodes: [TypeTestNode], out: [int]) -> (
+  [TypeTestNode],
+  [int],
+) = match frame {
+  #buildAtomPayload(tag) -> {
+    (o1, p) = take_last_indices(out, 1);
+    (nodes.push(#atomPayload(tag, p[0] else #outOfBounds -> 0)), o1.push(nodes.len))
+  },
+  #buildTuple(k) -> {
+    (o1, xs) = take_last_indices(out, k);
+    (nodes.push(#tuple(xs)), o1.push(nodes.len))
+  },
+  #buildRecord(fnames, open) -> {
+    (o1, xs) = take_last_indices(out, fnames.len);
+    reqs = loop j {
+      initial .rs: [TypeTestFieldReq] = [];
+      while j < fnames.len;
+      rs' = rs.push(
+        TypeTestFieldReq(field_sym: fnames[j] else #outOfBounds -> 0, node_idx: xs[j] else #outOfBounds -> 0),
+      );
+    }.rs;
+    (nodes.push(#record(reqs, open)), o1.push(nodes.len))
+  },
+  #buildArray -> {
+    (o1, xs) = take_last_indices(out, 1);
+    (nodes.push(#array(xs[0] else #outOfBounds -> 0)), o1.push(nodes.len))
+  },
+  #buildUnion(k) -> {
+    (o1, xs) = take_last_indices(out, k);
+    (nodes.push(#union(xs)), o1.push(nodes.len))
+  },
+  #buildInter(k) -> {
+    (o1, xs) = take_last_indices(out, k);
+    (nodes.push(#inter(xs)), o1.push(nodes.len))
+  },
+  _ -> {
+    (o1, xs) = take_last_indices(out, 1);
+    (nodes.push(#not(xs[0] else #outOfBounds -> 0)), o1.push(nodes.len))
+  },
+};
+
+/// Iteratively translates a semantic `TypeId` into a self-contained flat `TypeTestSpec` without recursion.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_is.rs::build_type_test_spec`.
+build_type_test_spec(arena: TypeArena, root_ty: TypeId, negated: bool) -> TypeTestSpec | #none {
+  ef: [LowerIsFrame] = [];
+  st = loop {
+    initial work: [LowerIsFrame] = [#enter(root_ty)];
+    initial .nodes: [TypeTestNode] = [];
+    initial .out: [int] = [];
+    initial .ok = true;
+    while work.len > 0 && ok;
+    (wrest, frame) = work.pop() else #empty -> (ef, #buildArray);
+    (w1, n1, o1, ok1) = match frame {
+      #enter(tid) -> step_enter_type_test(arena, tid, wrest, nodes, out),
+      other -> {
+        (nb, ob) = step_build_type_test(other, nodes, out);
+        (wrest, nb, ob, true)
+      },
+    };
+    work' = w1;
+    nodes' = n1;
+    out' = o1;
+    ok' = ok1;
+  };
+  if !st.ok || st.out.len == 0 { #none } else {
+    root = st.out[st.out.len - 1] else #outOfBounds -> 0;
+    TypeTestSpec(negated:, root:, nodes: st.nodes)
+  }
+}
+
+/// Compiles a dynamic `Expr::Is` expression's lowered test type into a canonical `TypeTestSpec`.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_is.rs::classify_dynamic_is_expr`.
+classify_dynamic_is_expr(typed: TypedUnit, eid: ExprId, negated: bool) -> TypeTestSpec
+  | #none = match typed.is_test_types.get(eid) {
+  #notFound -> #none,
+  ty -> build_type_test_spec(typed.arena, ty, negated),
+};
+
+/// Compiles a `Pat::Is` pattern's lowered test type into a canonical `TypeTestSpec`.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_is.rs::classify_dynamic_is_pat`.
+classify_dynamic_is_pat(typed: TypedUnit, pid: PatId) -> TypeTestSpec | #none = match typed.pat_is_types.get(
+  pid,
+) {
+  #notFound -> #none,
+  ty -> build_type_test_spec(typed.arena, ty, false),
+};
+
+/// Emits a ZIR dynamic type-test node (`#rangeContains` with `Unit`-typed `ZEDTY\x01\x00\x00` bytes).
+///
+/// Mirrors `crates/zed-check/src/elab/lower_is.rs::emit_zir_type_test`.
+emit_zir_type_test(ctx: ZirLowerer, spec: TypeTestSpec, target: ValueId, span: Span) -> (
+  ZirLowerer,
+  ValueId,
+) {
+  (c1, spec_val) = zir_emit_const(
+    ctx,
+    ctx.cur_region,
+    #bytes(type_test_spec_encode(spec)),
+    edge_fact_typed(#unit),
+    span,
+  );
+  zir_emit_prim(c1, c1.cur_region, #rangeContains, [spec_val, target], edge_fact_typed(#bool), span)
+}
+
+/// Emits a `zed-kernel` dynamic type-test predicate term (`Term::Prim(#rangeContains, [spec, target])`).
+///
+/// Mirrors `crates/zed-check/src/elab/lower_is.rs::emit_kernel_type_test`.
+emit_kernel_type_test(ctx: KernelLowerer, spec: TypeTestSpec, target: TermId, span: Span) -> (
+  KernelLowerer,
+  TermId,
+) {
+  (va1, bv) = val_bytes(ctx.va, type_test_spec_encode(spec));
+  (ar1, sv) = term_alloc_spanned(ctx.arena, #lit(bv), span);
+  (ar2, pt) = term_alloc_spanned(ar1, #prim(#rangeContains, [sv, target]), span);
+  (ctx with { va = va1, arena = ar2 }, pt)
+}
+
+/// Emits a `zed-kernel` dynamic `Pat::Is` predicate if runtime-decidable, or fails closed.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_is.rs::emit_kdynamic_is_pat_or_err`.
+emit_kdynamic_is_pat_or_err(
+  ctx: KernelLowerer,
+  pid: PatId,
+  val: TermId,
+  err_kind: Utf8String,
+  span: Span,
+) -> (KernelLowerer, TermId) | #err(ElabError) = match classify_dynamic_is_pat(ctx.typed, pid) {
+  #none -> #err(#unsupportedExpr(err_kind, span)),
+  spec -> emit_kernel_type_test(ctx, spec, val, span),
+};

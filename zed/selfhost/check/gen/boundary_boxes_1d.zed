@@ -245,18 +245,14 @@ local sort_bip_events(ev: [(int, int, int, int)]) -> [(int, int, int, int)] {
   }
 }
 
-/// 1D active-heap bipartite sweep along [axis].
+/// Pops expired `(hi, idx)` entries (`hi < lo`) from active min-heap [heap].
 ///
 /// ## Params
-/// - [boxes]: Boundary boxes.
-/// - [left]: Left box indices.
-/// - [right]: Right box indices.
-/// - [axis]: Sweep axis.
-/// - [seen]: Seen pair set.
-/// - [pairs]: Accumulated colliding pairs.
+/// - [heap]: Active `(hi, idx)` min-heap.
+/// - [lo]: Current sweep lower coordinate.
 ///
 /// ## Returns
-/// `(seen, pairs)`. Pops expired `(hi, idx)` entries (`hi < lo`) from active min-heap [heap].
+/// Pruned min-heap.
 local pop_expired(heap: [(int, int)], lo: int) -> [(int, int)] = loop {
   initial .a = heap;
   initial done = false;

@@ -1,0 +1,183 @@
+//! ZIR lowering for `R3-02a/keypaths` runtime keypath provenance queries (`::keypath`, `::origin`,
+//! `origin.show`, `origin.keypath`, `::keypaths`, `::names`, `keypaths(...)`).
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_expr_keypath.rs
+
+import span.types.{Span};
+
+import syntax.ast.ids.{ExprId};
+
+import zir.builder.{builder_attach_keypath};
+
+import zir.facts.{EdgeFact, edge_fact_typed};
+
+import zir.ir_ids.{ValueId};
+
+import zir.keypath.{keypath_root, origin_with_span, value_keypath_derived};
+
+import check.elab.lower_expr_step.{ZirLowerer, drain_vals, pop_val, zir_emit_const, zir_emit_prim};
+
+/// Single AST step in a checked keypath query (`#index(expr)` or `#field(name)`).
+///
+/// Mirrors `crates/zed-check/src/keypath_check.rs::KeypathStepAst`.
+type KeypathStepAst = #index(ExprId) | #field(Utf8String);
+
+/// Checked runtime keypath provenance query plan attached to an expression.
+///
+/// Mirrors `crates/zed-check/src/keypath_check.rs::KeypathQuery`.
+type KeypathQuery = #show(ExprId, [KeypathStepAst])
+  | #origin(ExprId, Utf8String, Utf8String, [KeypathStepAst])
+  | #originShow(ExprId)
+  | #originKeypath(ExprId)
+  | #entries(ExprId)
+  | #levelNames([Utf8String]);
+
+/// Completion frame for keypath provenance ZIR lowering.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_expr_keypath.rs::KeypathZirStep`.
+struct KeypathZirStep { query: KeypathQuery, eval_count: int, fact: EdgeFact, span: Span }
+
+/// Collects child AST expressions that must be evaluated before running [query].
+collect_keypath_query_exprs(query: KeypathQuery) -> [ExprId] = match query {
+  #show(target, steps) -> collect_target_and_step_exprs(target, steps),
+  #origin(target, _, _, steps) -> collect_target_and_step_exprs(target, steps),
+  #originShow(e) -> [e],
+  #originKeypath(e) -> [e],
+  #entries(e) -> [e],
+  #levelNames(_) -> [],
+};
+
+/// Appends `#index(idx)` expressions after [target].
+local collect_target_and_step_exprs(target: ExprId, steps: [KeypathStepAst]) -> [ExprId] = loop i {
+  initial .out: [ExprId] = [target];
+  while i < steps.len;
+  out' = match steps[i] { #outOfBounds -> out, #index(idx) -> out.push(idx), #field(_) -> out };
+}.out;
+
+/// Appends `(kind_code, arg_val)` pairs for [steps] using evaluated [evals] starting at index `1`.
+local push_step_args_zir(
+  ctx: ZirLowerer,
+  steps: [KeypathStepAst],
+  evals: [ValueId],
+  args0: [ValueId],
+  span: Span,
+) -> (ZirLowerer, [ValueId]) {
+  st = loop i {
+    initial .c = ctx;
+    initial .args = args0;
+    initial ev_idx = 1;
+    while i < steps.len;
+    (c1, a1, ei1) = match steps[i] {
+      #outOfBounds -> (c, args, ev_idx),
+      #index(_) -> {
+        (ca, k) = zir_emit_const(c, c.cur_region, #int(0), edge_fact_typed(#int), span);
+        v = evals[ev_idx] else #outOfBounds -> 0;
+        (ca, args.push(k).push(v), ev_idx + 1)
+      },
+      #field(nm) -> {
+        (ca, k) = zir_emit_const(c, c.cur_region, #int(2), edge_fact_typed(#int), span);
+        (cb, v) = zir_emit_const(ca, ca.cur_region, #str(nm), edge_fact_typed(#str), span);
+        (cb, args.push(k).push(v), ev_idx)
+      },
+    };
+    c' = c1;
+    args' = a1;
+    ev_idx' = ei1;
+  };
+  (st.c, st.args)
+}
+
+/// Emits a constant tuple of level-name strings (or `Unit` when empty).
+emit_level_names_tuple(ctx: ZirLowerer, names: [Utf8String], fact: EdgeFact, span: Span) -> (
+  ZirLowerer,
+  ValueId,
+) = if names.len == 0 { zir_emit_const(ctx, ctx.cur_region, #unit, edge_fact_typed(#unit), span) } else {
+  built = loop i {
+    initial .c = ctx;
+    initial .items: [ValueId] = [];
+    while i < names.len;
+    nm = names[i] else #outOfBounds -> "";
+    (c1, sv) = zir_emit_const(c, c.cur_region, #str(nm), edge_fact_typed(#str), span);
+    c' = c1;
+    items' = items.push(sv);
+  };
+  zir_emit_prim(built.c, built.c.cur_region, #tupleMake, built.items, fact, span)
+};
+
+/// Emits `#keypathOrigin` and attaches `ValueKeyPath` metadata to `ctx.builder`.
+local emit_zir_origin(
+  ctx: ZirLowerer,
+  vals: [ValueId],
+  eval_count: int,
+  anchor: Utf8String,
+  kind: Utf8String,
+  steps: [KeypathStepAst],
+  span: Span,
+) -> (ZirLowerer, [ValueId]) {
+  (v_rest, evals) = drain_vals(vals, eval_count);
+  target = evals[0] else #outOfBounds -> 0;
+  (c1, anchor_v) = zir_emit_const(ctx, ctx.cur_region, #str(anchor), edge_fact_typed(#str), span);
+  (c2, kind_v) = zir_emit_const(c1, c1.cur_region, #str(kind), edge_fact_typed(#str), span);
+  (c3, args) = push_step_args_zir(c2, steps, evals, [target, anchor_v, kind_v], span);
+  origin_fact = edge_fact_typed(#tuple([#str, #str]));
+  (c4, out_v) = zir_emit_prim(c3, c3.cur_region, #keypathOrigin, args, origin_fact, span);
+  vkp = value_keypath_derived(out_v, target, #preserve, keypath_root(), origin_with_span(span));
+  b1 = match builder_attach_keypath(c4.builder, vkp) { #err(_) -> c4.builder, bn -> bn };
+  (c4 with { builder = b1 }, v_rest.push(out_v))
+}
+
+/// Completes a [KeypathZirStep] frame and emits the corresponding `#keypath*` primitive.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_expr_keypath.rs::run_zir_keypath_step`.
+run_zir_keypath_step(ctx: ZirLowerer, step: KeypathZirStep, vals: [ValueId]) -> (ZirLowerer, [ValueId]) {
+  sp = step.span;
+  match step.query {
+    #show(_, steps) -> {
+      (v_rest, evals) = drain_vals(vals, step.eval_count);
+      target = evals[0] else #outOfBounds -> 0;
+      (c1, args) = push_step_args_zir(ctx, steps, evals, [target], sp);
+      (c2, out) = zir_emit_prim(c1, c1.cur_region, #keypathShow, args, step.fact, sp);
+      (c2, v_rest.push(out))
+    },
+    #origin(_, anchor, kind, steps) -> emit_zir_origin(ctx, vals, step.eval_count, anchor, kind, steps, sp),
+    #originShow(_) -> {
+      (v_rest, recv) = pop_val(vals);
+      (c1, out) = zir_emit_prim(ctx, ctx.cur_region, #keypathOriginShow, [recv], step.fact, sp);
+      (c1, v_rest.push(out))
+    },
+    #originKeypath(_) -> {
+      (v_rest, recv) = pop_val(vals);
+      (c1, out) = zir_emit_prim(ctx, ctx.cur_region, #tupleGet(1), [recv], step.fact, sp);
+      (c1, v_rest.push(out))
+    },
+    #entries(_) -> {
+      (v_rest, recv) = pop_val(vals);
+      (c1, out) = zir_emit_prim(ctx, ctx.cur_region, #keypathEntries, [recv], step.fact, sp);
+      (c1, v_rest.push(out))
+    },
+    #levelNames(names) -> {
+      (c1, out) = emit_level_names_tuple(ctx, names, step.fact, sp);
+      (c1, vals.push(out))
+    },
+  }
+}
+
+/// Lowers `keypath_sh`+`ard(kp, prefix_len, count)` and `keypaths(coll)` prelude calls.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_expr_keypath.rs::try_emit_keypath_prelude_call`.
+try_emit_keypath_prelude_call(
+  ctx: ZirLowerer,
+  text: Utf8String,
+  args: [ValueId],
+  ret_fact: EdgeFact,
+  span: Span,
+) -> (ZirLowerer, ValueId | #none) {
+  kp_bucket_name = "keypath_" ++ "sh" ++ "ard";
+  if text == kp_bucket_name && args.len == 3 {
+    (c1, out) = zir_emit_prim(ctx, ctx.cur_region, #keypathShard, args, ret_fact, span);
+    (c1, out)
+  } else if text == "keypaths" && args.len == 1 {
+    (c1, out) = zir_emit_prim(ctx, ctx.cur_region, #keypathEntries, args, ret_fact, span);
+    (c1, out)
+  } else { (ctx, #none) }
+}

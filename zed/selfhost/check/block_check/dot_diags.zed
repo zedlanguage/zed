@@ -144,17 +144,16 @@ local fmt_dot_names(interner: StringInterner, syms: [SymId]) -> Utf8String = loo
   acc' = if i == 0 then piece else acc ++ ", " ++ piece;
 }.acc;
 
-/// Emits `E_BLOCK_BARE_WITH_EXPOSED` under `DotAssign` mode (or legacy `E_UNMASKED_BLOCK_BINDING`).
+/// Attaches strip-dot and bare-expr-removal verified repairs for `E_BLOCK_BARE_WITH_EXPOSED`.
 ///
 /// ## Params
-/// - [env]: Active `CheckEnv`.
+/// - [d3]: Diagnostic being enriched.
 /// - [inputs]: Unit `CheckInputs`.
-/// - [exposed]: Exposed bindings in the block.
+/// - [spans]: Spans of exposed bindings in the block.
 /// - [bare]: Conflicting bare return expression info.
 ///
 /// ## Returns
-/// Updated `CheckEnv`. Attaches strip-dot and bare-expr-removal verified repairs for
-/// `E_BLOCK_BARE_WITH_EXPOSED`.
+/// Enriched `DiagDoc`.
 local attach_bare_with_exposed_repairs(
   d3: DiagDoc,
   inputs: CheckInputs,

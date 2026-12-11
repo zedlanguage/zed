@@ -14,7 +14,7 @@ import check.elab.lower_gen.rec_zir_work_ops.{push_frame, rec_op_collect, rec_op
 
 import check.s4_core.plan_types.{ShapeNode};
 
-/// Emits the enter-opcode expansion for one [ShapeNode] inside [region], updating `(work_stack, val_stack)`.
+/// Emits the enter-opcode expansion for one `ShapeNode` inside [region], updating `(work_stack, val_stack)`.
 ///
 /// Mirrors `crates/zed-check/src/elab/lower_gen/rec_zir_work_enter.rs::build_enter_op_branch`.
 ///

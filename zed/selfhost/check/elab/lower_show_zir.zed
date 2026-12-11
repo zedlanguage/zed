@@ -1,0 +1,218 @@
+//! Structured RVSDG ZIR lowering for canonical `show(x) -> Utf8String` formatting (`R1-07b`).
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_show_zir.rs
+
+import intern.interner.{SymId};
+
+import span.types.{Span};
+
+import types.arena_node.{TypeId};
+
+import zir.builder.{param_spec_new};
+
+import zir.facts.{edge_fact_typed};
+
+import zir.ir_ids.{RegionId, ValueId};
+
+import check.elab.lower_expr_step.{
+  ZirLowerer,
+  zir_create_region,
+  zir_emit_const,
+  zir_emit_gamma,
+  zir_emit_prim,
+  zir_emit_theta,
+  zir_set_region_results,
+};
+
+import check.elab.lower_is.{emit_zir_type_test};
+
+import check.elab.lower_show_plan.{MAX_SHOW_DEPTH, ShowBranch, classify_show_plan, dynamic_scalar_spec};
+
+/// Emits a string constant into [reg].
+local emit_str(ctx: ZirLowerer, reg: RegionId, s: Utf8String, span: Span) -> (ZirLowerer, ValueId) {
+  zir_emit_const(ctx, reg, #str(s), edge_fact_typed(#str), span)
+}
+
+/// Concatenates two `Utf8String` SSA values inside [reg].
+local emit_cat(ctx: ZirLowerer, reg: RegionId, a: ValueId, b: ValueId, span: Span) -> (ZirLowerer, ValueId) {
+  zir_emit_prim(ctx, reg, #arrayConcat, [a, b], edge_fact_typed(#str), span)
+}
+
+/// Emits `show(val)` for a single scalar, atom, or dynamic fallback without unbounded recursion.
+local emit_zir_show_leaf(
+  ctx: ZirLowerer,
+  reg: RegionId,
+  val: ValueId,
+  ty_opt: TypeId | #none,
+  span: Span,
+) -> (ZirLowerer, ValueId) {
+  str_f = edge_fact_typed(#str);
+  match classify_show_plan(ctx.typed.arena, ctx.interner, ty_opt, MAX_SHOW_DEPTH - 1) {
+    #identityStr -> (ctx, val),
+    #castToStr -> zir_emit_prim(ctx, reg, #castToStr, [val], str_f, span),
+    #castF32ToStr -> zir_emit_prim(ctx, reg, #castF32ToStr, [val], str_f, span),
+    #constStr(s) -> emit_str(ctx, reg, s, span),
+    _ -> {
+      c0 = ctx with { cur_region = reg };
+      (c1, is_sc) = emit_zir_type_test(c0, dynamic_scalar_spec(), val, span);
+      (c2, br_sc, _) = zir_create_region(c1, #gammaBranch, []);
+      (c3, sc_s) = zir_emit_prim(c2, br_sc, #castToStr, [val], str_f, span);
+      c4 = zir_set_region_results(c3, br_sc, [sc_s]);
+      (c5, br_fb, _) = zir_create_region(c4, #gammaBranch, []);
+      (c6, fb_s) = emit_str(c5, br_fb, "<value>", span);
+      c7 = zir_set_region_results(c6, br_fb, [fb_s]);
+      zir_emit_gamma(c7, reg, is_sc, [], [br_fb, br_sc], str_f, span)
+    },
+  }
+}
+
+/// Emits `show(val)` for a `ShowBranch` inside [reg].
+local emit_zir_show_branch(ctx: ZirLowerer, reg: RegionId, val: ValueId, br: ShowBranch, span: Span) -> (
+  ZirLowerer,
+  ValueId,
+) = match br {
+  #castToStr -> zir_emit_prim(ctx, reg, #castToStr, [val], edge_fact_typed(#str), span),
+  #castF32ToStr -> zir_emit_prim(ctx, reg, #castF32ToStr, [val], edge_fact_typed(#str), span),
+  #typed(tid) -> emit_zir_show_leaf(ctx, reg, val, tid, span),
+};
+
+/// Emits a `Theta` loop formatting array `[v_0, v_1, ...]` with halved rope tail copies.
+local emit_zir_show_array(ctx: ZirLowerer, reg: RegionId, val: ValueId, elem_ty: TypeId, span: Span) -> (
+  ZirLowerer,
+  ValueId,
+) {
+  int_f = edge_fact_typed(#int);
+  str_f = edge_fact_typed(#str);
+  (c1, len_v) = zir_emit_prim(ctx, reg, #arrayLen, [val], int_f, span);
+  (c2, z0) = zir_emit_const(c1, reg, #int(0), int_f, span);
+  (c3, open_s) = emit_str(c2, reg, "[", span);
+  (c4, body, ps) = zir_create_region(c3, #thetaBody, [param_spec_new(int_f), param_spec_new(str_f)]);
+  iv = ps[0] else #outOfBounds -> 0;
+  acc = ps[1] else #outOfBounds -> 0;
+  (c5, cond) = zir_emit_prim(c4, body, #lt, [iv, len_v], edge_fact_typed(#bool), span);
+  (c6, el) = zir_emit_prim(c5, body, #arrayGet, [val, iv], edge_fact_typed(#unknown), span);
+  (c7, el_s) = emit_zir_show_leaf(c6, body, el, elem_ty, span);
+  (c8, gt0) = zir_emit_prim(c7, body, #gt, [iv, z0], edge_fact_typed(#bool), span);
+  (c9, br_first, _) = zir_create_region(c8, #gammaBranch, []);
+  (c10, s_first) = emit_cat(c9, br_first, acc, el_s, span);
+  c11 = zir_set_region_results(c10, br_first, [s_first]);
+  (c12, br_sep, _) = zir_create_region(c11, #gammaBranch, []);
+  (c13, sep) = emit_str(c12, br_sep, ", ", span);
+  (c14, a_sep) = emit_cat(c13, br_sep, acc, sep, span);
+  (c15, s_sep) = emit_cat(c14, br_sep, a_sep, el_s, span);
+  c16 = zir_set_region_results(c15, br_sep, [s_sep]);
+  (c17, acc_n) = zir_emit_gamma(c16, body, gt0, [], [br_first, br_sep], str_f, span);
+  (c18, one) = zir_emit_const(c17, body, #int(1), int_f, span);
+  (c19, iv_n) = zir_emit_prim(c18, body, #add, [iv, one], int_f, span);
+  c20 = zir_set_region_results(c19, body, [cond, iv_n, acc_n]);
+  (c21, outs) = zir_emit_theta(c20, reg, body, [z0, open_s], [int_f, str_f], span);
+  (c22, close_s) = emit_str(c21, reg, "]", span);
+  emit_cat(c22, reg, outs[1] else #outOfBounds -> open_s, close_s, span)
+}
+
+/// Formats a tuple in ZIR for [emit_zir_show].
+local emit_zshow_tuple(ctx: ZirLowerer, reg: RegionId, val: ValueId, es: [TypeId], span: Span) -> (
+  ZirLowerer,
+  ValueId,
+) {
+  (c0, open_s) = emit_str(ctx, reg, "(", span);
+  st = loop i {
+    initial .c = c0;
+    initial .acc = open_s;
+    while i < es.len;
+    (c1, a1) = if i > 0 {
+      (ca, sep) = emit_str(c, reg, ", ", span);
+      emit_cat(ca, reg, acc, sep, span)
+    } else { (c, acc) };
+    (c2, ev) = zir_emit_prim(c1, reg, #tupleGet(i), [val], edge_fact_typed(#unknown), span);
+    ety: TypeId | #none = es[i] else #outOfBounds -> #none;
+    (c3, es_v) = emit_zir_show_leaf(c2, reg, ev, ety, span);
+    (c4, a2) = emit_cat(c3, reg, a1, es_v, span);
+    c' = c4;
+    acc' = a2;
+  };
+  (cf, close_s) = emit_str(st.c, reg, if es.len == 1 then ",)" else ")", span);
+  emit_cat(cf, reg, st.acc, close_s, span)
+}
+
+/// Formats a structural record in ZIR for [emit_zir_show].
+local emit_zshow_record(
+  ctx: ZirLowerer,
+  reg: RegionId,
+  val: ValueId,
+  fs: [(SymId, Utf8String, TypeId)],
+  span: Span,
+) -> (ZirLowerer, ValueId) {
+  (c0, open_s) = emit_str(ctx, reg, "{ ", span);
+  st = loop i {
+    initial .c = c0;
+    initial .acc = open_s;
+    while i < fs.len;
+    (fsym, fname, fty) = fs[i] else #outOfBounds -> (SymId(raw: 0), "_", ctx.typed.arena.any);
+    (c1, a1) = if i > 0 {
+      (ca, sep) = emit_str(c, reg, ", ", span);
+      emit_cat(ca, reg, acc, sep, span)
+    } else { (c, acc) };
+    (c2, kpre) = emit_str(c1, reg, fname ++ ": ", span);
+    (c3, a2) = emit_cat(c2, reg, a1, kpre, span);
+    (c4, fv) = zir_emit_prim(c3, reg, #recordGet(fsym), [val], edge_fact_typed(#unknown), span);
+    (c5, fsv) = emit_zir_show_leaf(c4, reg, fv, fty, span);
+    (c6, a3) = emit_cat(c5, reg, a2, fsv, span);
+    c' = c6;
+    acc' = a3;
+  };
+  (cf, close_s) = emit_str(st.c, reg, " }", span);
+  emit_cat(cf, reg, st.acc, close_s, span)
+}
+
+/// Emits canonical RVSDG ZIR for `show(val)` guided by `classify_show_plan`.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_show_zir.rs::emit_zir_show`.
+emit_zir_show(ctx: ZirLowerer, val: ValueId, ty_opt: TypeId | #none, span: Span) -> (ZirLowerer, ValueId) {
+  reg = ctx.cur_region;
+  str_f = edge_fact_typed(#str);
+  match classify_show_plan(ctx.typed.arena, ctx.interner, ty_opt, 0) {
+    #identityStr -> (ctx, val),
+    #castToStr -> zir_emit_prim(ctx, reg, #castToStr, [val], str_f, span),
+    #castF32ToStr -> zir_emit_prim(ctx, reg, #castF32ToStr, [val], str_f, span),
+    #constStr(s) -> emit_str(ctx, reg, s, span),
+    #atomPayload(_, nm, pty) -> {
+      (c1, pv) = zir_emit_prim(ctx, reg, #atomPayload, [val], edge_fact_typed(#unknown), span);
+      (c2, ps) = emit_zir_show_leaf(c1, reg, pv, pty, span);
+      (c3, pre) = emit_str(c2, reg, "#" ++ nm ++ "(", span);
+      (c4, mid) = emit_cat(c3, reg, pre, ps, span);
+      (c5, suf) = emit_str(c4, reg, ")", span);
+      emit_cat(c5, reg, mid, suf, span)
+    },
+    #tuple(es) -> emit_zshow_tuple(ctx, reg, val, es, span),
+    #record(fs) -> emit_zshow_record(ctx, reg, val, fs, span),
+    #array(elem_ty) -> emit_zir_show_array(ctx, reg, val, elem_ty, span),
+    #unionPlan(branches, fb) -> {
+      (c0, cur_s) = emit_zir_show_branch(ctx, reg, val, fb, span);
+      res = loop {
+        initial i = branches.len;
+        initial .c = c0;
+        initial .else_v = cur_s;
+        while i > 0;
+        ni = i - 1;
+        (c_n, e_n) = match branches[ni] {
+          #outOfBounds -> (c, else_v),
+          (spec, br) -> {
+            (c1, hit) = emit_zir_type_test(c with { cur_region = reg }, spec, val, span);
+            (c2, br_f, _) = zir_create_region(c1, #gammaBranch, []);
+            c3 = zir_set_region_results(c2, br_f, [else_v]);
+            (c4, br_t, _) = zir_create_region(c3, #gammaBranch, []);
+            (c5, tv) = emit_zir_show_branch(c4, br_t, val, br, span);
+            c6 = zir_set_region_results(c5, br_t, [tv]);
+            zir_emit_gamma(c6, reg, hit, [], [br_f, br_t], str_f, span)
+          },
+        };
+        c' = c_n;
+        else_v' = e_n;
+        i' = ni;
+      };
+      (res.c, res.else_v)
+    },
+    #dynamicAny -> emit_zir_show_leaf(ctx, reg, val, #none, span),
+  }
+}

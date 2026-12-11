@@ -1,0 +1,333 @@
+//! ZIR `#parFold` planning, direct emission, and shared type-extraction helpers for `check.elab.lower_reduce`
+//! (`R3-04`).
+//!
+//! Mirrors: crates/zed-check/src/elab/reduce_par_lower.rs
+
+import intern.interner.{SymId};
+
+import span.types.{Span};
+
+import syntax.ast.ids.{ExprId};
+
+import types.arena_node.{TypeArena, TypeId, arena_get};
+
+import zir.facts.{EdgeFact, ZirType, edge_fact_typed};
+
+import zir.intrinsics.{IntrinsicId};
+
+import zir.ir.{zir_intrinsic_of};
+
+import zir.ir_ids.{RegionId, ValueId};
+
+import zir.par_fold_flags.{
+  ParFoldFlags,
+  par_fold_carrier_auto,
+  par_fold_carrier_bool,
+  par_fold_carrier_f64,
+  par_fold_carrier_int,
+  par_fold_flags_encode,
+  par_fold_policy_canonical_tree,
+  par_fold_policy_compensated_f64,
+  par_fold_policy_exact_f64,
+};
+
+import check.elab.block_elab.ty_cache.{cache_lower_opt};
+
+import check.elab.lower_expr_step.{
+  ZirLowerer,
+  zir_create_region,
+  zir_emit_const,
+  zir_emit_gamma,
+  zir_emit_prim,
+  zir_set_region_results,
+};
+
+import check.elab.reduce_plan.{
+  ParFoldCombiner,
+  SurfaceFoldPolicy,
+  par_fold_combiner_flag_op,
+  recognize_combiner_with_intrinsics,
+};
+
+import check.s4_core.typed_unit.{typed_expr_type};
+
+/// Packed configuration for [emit_zir_par_fold].
+///
+/// Mirrors `crates/zed-check/src/elab/reduce_par_lower.rs::ParFoldEmitCfg`.
+///
+/// ## Fields
+/// - [flags]: Validated `ParFoldFlags` descriptor.
+/// - [lhs_may_atom]: `true` when collection input may bubble a loose failure atom.
+/// - [known_empty]: `true` when input is statically known empty (`never` element carrier).
+/// - [empty_sym]: Interned `#empty` symbol.
+/// - [out_fact]: Output `EdgeFact`.
+/// - [span]: Source span of the reduction.
+struct ParFoldEmitCfg {
+  flags: ParFoldFlags,
+  lhs_may_atom: bool,
+  known_empty: bool,
+  empty_sym: SymId,
+  out_fact: EdgeFact,
+  span: Span,
+}
+
+/// Maps `(ty, comb)` onto the packed `ParFoldFlags.carrier` code (`1=int, 2=f64, 3=bool`), or `#none`.
+///
+/// Mirrors `crates/zed-check/src/elab/reduce_par_lower.rs::carrier_for_combiner`.
+carrier_for_combiner(ty: ZirType, comb: ParFoldCombiner) -> int | #none = match ty {
+  #int -> match comb {
+    #add -> par_fold_carrier_int(),
+    #mul -> par_fold_carrier_int(),
+    #min -> par_fold_carrier_int(),
+    #max -> par_fold_carrier_int(),
+    #bitAnd -> par_fold_carrier_int(),
+    #bitOr -> par_fold_carrier_int(),
+    #bitXor -> par_fold_carrier_int(),
+    _ -> #none,
+  },
+  #f64 -> match comb {
+    #add -> par_fold_carrier_f64(),
+    #mul -> par_fold_carrier_f64(),
+    #min -> par_fold_carrier_f64(),
+    #max -> par_fold_carrier_f64(),
+    _ -> #none,
+  },
+  #bool -> match comb { #and -> par_fold_carrier_bool(), #or -> par_fold_carrier_bool(), _ -> #none },
+  _ -> #none,
+};
+
+/// Maps `(pol, carrier, comb)` onto the packed `ParFoldFlags.policy` code (`0..=2`), or `#none`.
+///
+/// Mirrors `crates/zed-check/src/elab/reduce_par_lower.rs::policy_code_for_carrier`.
+policy_code_for_carrier(pol: SurfaceFoldPolicy, carrier: int, comb: ParFoldCombiner) -> int | #none {
+  f64_or_empty = carrier == par_fold_carrier_f64() || carrier == par_fold_carrier_auto();
+  is_add = match comb { #add -> true, _ -> false };
+  match pol {
+    #default -> par_fold_policy_canonical_tree(),
+    #canonicalTree -> par_fold_policy_canonical_tree(),
+    #compensated -> if f64_or_empty && is_add then par_fold_policy_compensated_f64() else #none,
+    #exact -> if f64_or_empty && is_add then par_fold_policy_exact_f64() else #none,
+  }
+}
+
+/// Iteratively extracts the uniform element `TypeId` from a collection semantic type [root].
+///
+/// Mirrors `crates/zed-check/src/elab/reduce_par_lower.rs::extract_coll_elem_ty`.
+extract_coll_elem_ty(arena: TypeArena, root: TypeId) -> TypeId | #none {
+  et: [TypeId] = [];
+  st = loop {
+    initial stack: [TypeId] = [root];
+    initial .found: TypeId | #none = #none;
+    initial .ok = true;
+    while stack.len > 0 && ok;
+    (rest, tid) = stack.pop() else #empty -> (et, arena.never);
+    match arena_get(arena, tid) {
+      #array(elem, _) -> {
+        stack' = rest;
+        match found {
+          #none -> {
+            found' = elem;
+          },
+          prev -> if prev.raw != elem.raw {
+            ok' = false;
+          },
+        };
+      },
+      #range(elem, _) -> {
+        stack' = rest;
+        match found {
+          #none -> {
+            found' = elem;
+          },
+          prev -> if prev.raw != elem.raw {
+            ok' = false;
+          },
+        };
+      },
+      #set(elem) -> {
+        stack' = rest;
+        match found {
+          #none -> {
+            found' = elem;
+          },
+          prev -> if prev.raw != elem.raw {
+            ok' = false;
+          },
+        };
+      },
+      #morphism(_, _, val_ty, _) -> {
+        stack' = rest;
+        match found {
+          #none -> {
+            found' = val_ty;
+          },
+          prev -> if prev.raw != val_ty.raw {
+            ok' = false;
+          },
+        };
+      },
+      #atom(_) -> {
+        stack' = rest;
+      },
+      #never -> {
+        stack' = rest;
+      },
+      #union(ms) -> {
+        stack' = rest ++ ms;
+      },
+      _ -> {
+        stack' = rest;
+        ok' = false;
+      },
+    };
+  };
+  if st.ok then st.found else #none
+}
+
+/// Iteratively returns `true` iff [root] may inhabit atom [target] (or any atom when `#none`).
+///
+/// Mirrors `crates/zed-check/src/elab/reduce_par_lower.rs::type_matches_atom`.
+type_matches_atom(arena: TypeArena, root: TypeId, target: SymId | #none) -> bool {
+  et: [TypeId] = [];
+  loop {
+    initial stack: [TypeId] = [root];
+    initial .hit = false;
+    while stack.len > 0 && !hit;
+    (rest, tid) = stack.pop() else #empty -> (et, arena.never);
+    match arena_get(arena, tid) {
+      #atom(s) -> {
+        stack' = rest;
+        hit' = match target { #none -> true, t -> s == t.raw };
+      },
+      #any -> {
+        stack' = rest;
+        hit' = true;
+      },
+      #union(ms) -> {
+        stack' = rest ++ ms;
+      },
+      _ -> {
+        stack' = rest;
+      },
+    };
+  }.hit
+}
+
+/// Strips singleton `#atom(#some(empty_sym))` out of a ZIR type [ty], returning `#none` if nothing remains.
+///
+/// Mirrors `crates/zed-check/src/elab/reduce_par_lower.rs::strip_empty_atom`.
+strip_empty_atom(ty: ZirType, empty_sym: SymId) -> ZirType | #none = match ty {
+  #atomSym(s) -> if s.raw == empty_sym.raw then #none else ty,
+  #union(ms) -> {
+    kept = loop i {
+      initial .acc: [ZirType] = [];
+      while i < ms.len;
+      acc' = match ms[i] {
+        #outOfBounds -> acc,
+        m -> match m { #atomSym(s) -> if s.raw == empty_sym.raw then acc else acc.push(m), _ -> acc.push(m) },
+      };
+    }.acc;
+    if kept.len == 0 { #none } else if kept.len == 1 { kept[0] else #outOfBounds -> #none } else {
+      #union(kept)
+    }
+  },
+  other -> other,
+};
+
+/// Builds a `def_id.raw -> IntrinsicId` map from [ctx]'s registered function IDs.
+local collect_def_intrinsics(ctx: ZirLowerer) -> Map(int, IntrinsicId) {
+  ks = ctx.func_ids.keys();
+  loop i {
+    initial .m: Map(int, IntrinsicId) = Map();
+    while i < ks.len;
+    k = ks[i] else #outOfBounds -> -1;
+    m' = match ctx.func_ids.get(k) {
+      #notFound -> m,
+      fid -> match zir_intrinsic_of(ctx.builder.module, fid) { #none -> m, #some(iid) -> m.set(k, iid) },
+    };
+  }.m
+}
+
+/// Computes `ParFoldFlags` for ZIR lowering when `lhs >< rhs` is eligible for direct `#parFold` lowering.
+///
+/// Mirrors `crates/zed-check/src/elab/reduce_par_lower.rs::plan_zir_par_fold`.
+plan_zir_par_fold(ctx: ZirLowerer, lhs: ExprId, rhs: ExprId, pol: SurfaceFoldPolicy) -> (
+  ZirLowerer,
+  ParFoldFlags | #none,
+) {
+  def_in = collect_def_intrinsics(ctx);
+  match recognize_combiner_with_intrinsics(ctx.ast, ctx.resolved, ctx.interner, rhs, def_in) {
+    #none -> (ctx, #none),
+    comb -> match typed_expr_type(ctx.typed, lhs) {
+      #none -> (ctx, #none),
+      lhs_ty -> match extract_coll_elem_ty(ctx.typed.arena, lhs_ty) {
+        #none -> (ctx, #none),
+        elem_ty -> {
+          (c1, carrier_opt) = if elem_ty.raw == ctx.typed.arena.never.raw {
+            (ctx, par_fold_carrier_auto())
+          } else {
+            (tc1, ef) = cache_lower_opt(ctx.ty_cache, ctx.typed.arena, elem_ty);
+            (ctx with { ty_cache = tc1 }, carrier_for_combiner(ef.ty, comb))
+          };
+          match carrier_opt {
+            #none -> (c1, #none),
+            carrier -> match policy_code_for_carrier(pol, carrier, comb) {
+              #none -> (c1, #none),
+              policy -> (
+                c1,
+                ParFoldFlags(
+                  op: par_fold_combiner_flag_op(comb),
+                  policy:,
+                  carrier:,
+                  empty_returns_atom: true,
+                ),
+              ),
+            },
+          }
+        },
+      },
+    },
+  }
+}
+
+/// Extracts element `EdgeFact` from collection type [lhs_ty] through [ctx]'s DAG cache.
+///
+/// Mirrors `crates/zed-check/src/elab/reduce_par_lower.rs::extract_elem_fact`.
+extract_elem_fact(ctx: ZirLowerer, lhs_ty: TypeId) -> (ZirLowerer, EdgeFact) {
+  elem = extract_coll_elem_ty(ctx.typed.arena, lhs_ty);
+  (tc1, ef) = cache_lower_opt(ctx.ty_cache, ctx.typed.arena, elem);
+  (ctx with { ty_cache = tc1 }, ef)
+}
+
+/// Emits `#parFold` directly (wrapping an `#isAnyAtom` guard only when `cfg.lhs_may_atom`).
+///
+/// Mirrors `crates/zed-check/src/elab/reduce_par_lower.rs::emit_zir_par_fold`.
+emit_zir_par_fold(ctx: ZirLowerer, reg: RegionId, lhs_val: ValueId, cfg: ParFoldEmitCfg) -> (
+  ZirLowerer,
+  ValueId,
+) = if cfg.lhs_may_atom {
+  (c1, is_atom) = zir_emit_prim(ctx, reg, #isAnyAtom, [lhs_val], edge_fact_typed(#bool), cfg.span);
+  (c2, atom_rid, _) = zir_create_region(c1, #gammaBranch, []);
+  c3 = zir_set_region_results(c2, atom_rid, [lhs_val]);
+  (c4, ok_rid, _) = zir_create_region(c3, #gammaBranch, []);
+  (c5, inner) = emit_zir_par_fold_core(c4, ok_rid, lhs_val, cfg);
+  c6 = zir_set_region_results(c5, ok_rid, [inner]);
+  zir_emit_gamma(c6, reg, is_atom, [], [ok_rid, atom_rid], cfg.out_fact, cfg.span)
+} else { emit_zir_par_fold_core(ctx, reg, lhs_val, cfg) };
+
+/// Core non-atom-guarded `#parFold` emission (`known_empty` emits `#empty` directly).
+local emit_zir_par_fold_core(ctx: ZirLowerer, reg: RegionId, lhs_val: ValueId, cfg: ParFoldEmitCfg) -> (
+  ZirLowerer,
+  ValueId,
+) = if cfg.known_empty {
+  zir_emit_const(ctx, reg, #atom(cfg.empty_sym), edge_fact_typed(#atomSym(cfg.empty_sym)), cfg.span)
+} else {
+  (c1, flags_val) = zir_emit_const(
+    ctx,
+    reg,
+    #int(par_fold_flags_encode(cfg.flags)),
+    edge_fact_typed(#int),
+    cfg.span,
+  );
+  zir_emit_prim(c1, reg, #parFold, [lhs_val, flags_val], cfg.out_fact, cfg.span)
+};

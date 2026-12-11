@@ -334,7 +334,7 @@ local else_after_arm(lt: LoopTransfer) -> LoopTransfer = if lt.else_frames.len =
   }
 };
 
-/// Dispatches one [ControlTask] for `check.gen.single_write.transfer`.
+/// Dispatches one `ControlTask` for `check.gen.single_write.transfer`.
 ///
 /// ## Params
 /// - [lt]: Active `LoopTransfer`.

@@ -13,7 +13,7 @@ import check.elab.lower_expr_step.{ZirLowerer};
 
 import check.elab.lower_gen.lookback.{ActiveLoopCtx};
 
-/// Descriptor recording whether a call expression [call_id] inside [active] targets an inlineable local
+/// Descriptor recording whether a call expression `call_id` inside `active` targets an inlineable local
 /// helper taking the active loop context.
 ///
 /// ## Fields

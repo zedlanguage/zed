@@ -46,7 +46,7 @@ import check.s4_core.util.{get_int_or, sym_span_key};
 
 import check.s4_core.zir_step_types.{SavedLambdaEnv, ScopeMark};
 
-/// Schedules a [BranchSpec] (`#expr`, `#seq`, or `#unit`) onto [work] inside `ctx.cur_region`.
+/// Schedules a `BranchSpec` (`#expr`, `#seq`, or `#unit`) onto [work] inside `ctx.cur_region`.
 push_branch_spec(
   ctx: ZirLowerer,
   br: BranchSpec,

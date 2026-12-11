@@ -159,6 +159,7 @@ struct EmptyBlockCheck {
 /// - [dot_unbound_reported]: Set of raw `ExprId`s already diagnosed with `E_DOT_EXPOSED_UNBOUND_BLOCK`.
 /// - [record_destructs]: Projected field names keyed by `(file_raw, start_raw, end_raw)` of `Stmt::Bind`.
 /// - [selected_calls]: Map from call `ExprId` to selected callee raw `DefId`.
+/// - [in_interface_law]: `true` while checking an `interface` law body.
 struct BlockTable {
   block_forms: Map(int, BlockForm),
   empty_defs: Set(int),
@@ -168,6 +169,7 @@ struct BlockTable {
   dot_unbound_reported: Set(int),
   record_destructs: Map((int, int, int), [SymId]),
   selected_calls: Map(int, int),
+  in_interface_law: bool,
 }
 
 /// Creates an empty [BlockTable].
@@ -183,6 +185,7 @@ block_table_new() -> BlockTable = BlockTable(
   dot_unbound_reported: Set(),
   record_destructs: Map(),
   selected_calls: Map(),
+  in_interface_law: false,
 );
 
 /// Returns the classified [BlockForm] of [expr], if recorded.

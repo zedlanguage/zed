@@ -62,7 +62,7 @@ local mark_main_and_empty_defs(
   };
 }.t;
 
-/// Sorts [EmptyBlockCheck] records deterministically by `(span, expr)`.
+/// Sorts `EmptyBlockCheck` records deterministically by `(span, expr)`.
 local sort_empty_checks(checks: [EmptyBlockCheck]) -> [EmptyBlockCheck] {
   n = checks.len;
   if n <= 1 { checks } else {

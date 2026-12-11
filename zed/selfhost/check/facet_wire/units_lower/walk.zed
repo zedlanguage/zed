@@ -21,8 +21,8 @@ import check.facet_wire.units_lower.walk_build.{
   unit_arena_new,
   walk_build_node,
   walk_opaque,
-  walk_placeholder,
   walk_push_val,
+  walk_unitless_qty,
   walk_span,
 };
 
@@ -137,15 +137,15 @@ local enter_expr_unit(st: UnitWalkState, e: ExprId, work: [WalkStep]) -> (
   [WalkStep],
 ) = match arena_expr(st.sh.ast, e) {
   #int(_) -> {
-    (st1, _) = walk_push_val(st, e, #lit(walk_placeholder(st, e)), false);
+    (st1, _) = walk_push_val(st, e, #lit(walk_unitless_qty(st, e)), false);
     (st1, work)
   },
   #float(_) -> {
-    (st1, _) = walk_push_val(st, e, #lit(walk_placeholder(st, e)), false);
+    (st1, _) = walk_push_val(st, e, #lit(walk_unitless_qty(st, e)), false);
     (st1, work)
   },
   #rat(_) -> {
-    (st1, _) = walk_push_val(st, e, #lit(walk_placeholder(st, e)), false);
+    (st1, _) = walk_push_val(st, e, #lit(walk_unitless_qty(st, e)), false);
     (st1, work)
   },
   #name(_) -> (enter_name_unit(st, e), work),

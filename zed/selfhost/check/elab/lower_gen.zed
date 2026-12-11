@@ -69,7 +69,7 @@ struct LoweredGenUnit {
   func_ids: Map(int, FuncId),
 }
 
-/// Checks whether [eid] is a `#for` expression and prepares a [GenLowerFrame] for lowering.
+/// Checks whether [eid] is a `#for` expression and prepares a `GenLowerFrame` for lowering.
 ///
 /// Mirrors `try_enter_gen_expr`.
 try_enter_gen_expr(ctx: ZirLowerer, eid: ExprId, out_fact: EdgeFact, span: Span) -> GenLowerFrame
@@ -80,7 +80,7 @@ try_enter_gen_expr(ctx: ZirLowerer, eid: ExprId, out_fact: EdgeFact, span: Span)
   _ -> #none,
 };
 
-/// Drains suspended [GenLowerFrame]s on [gst] until empty.
+/// Drains suspended `GenLowerFrame`s on [gst] until empty.
 ///
 /// Mirrors `drain_gen_frames`.
 drain_gen_frames(ctx: ZirLowerer, gst: GenLowerState, vals: [ValueId]) -> (

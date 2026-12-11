@@ -23,7 +23,7 @@ import domains.utvpi.{utvpi_add, utvpi_new, utvpi_solve};
 
 import span.types.{span_synthetic};
 
-/// Sorts non-empty [Boundary1D] entries by `(lo, hi)` via iterative `$O(B \log B)` merge sort (`RC=1` safe).
+/// Sorts non-empty `Boundary1D` entries by `(lo, hi)` via iterative `$O(B \log B)` merge sort (`RC=1` safe).
 local sort_boundaries_1d(xs: [Boundary1D]) -> [Boundary1D] {
   n = xs.len;
   if n <= 1 { xs } else {
@@ -219,7 +219,7 @@ local scan_sorted_reads_1d(merged: [(int, int)], reads: [SelfRead1D]) -> [Uncove
 /// - [reads]: Self-read demands.
 ///
 /// ## Returns
-/// [BoundaryCoverageResult].
+/// `BoundaryCoverageResult`.
 check_1d_boundary_coverage(boundaries: [Boundary1D], reads: [SelfRead1D]) -> BoundaryCoverageResult {
   merged = merge_1d_boundaries(boundaries);
   unc = if reads.len > 1 && reads_sorted_by_lo(reads) { scan_sorted_reads_1d(merged, reads) } else {

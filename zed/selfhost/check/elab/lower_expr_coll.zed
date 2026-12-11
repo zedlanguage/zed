@@ -59,7 +59,7 @@ enter_coll_op(
   (ctx, w1)
 }
 
-/// Finalizes one [CollStep] after its operand values have been evaluated onto [vals].
+/// Finalizes one `CollStep` after its operand values have been evaluated onto [vals].
 ///
 /// Mirrors `crates/zed-check/src/elab/lower_expr_coll.rs::run_coll_step`.
 run_coll_step(ctx: ZirLowerer, step: CollStep, vals: [ValueId]) -> (ZirLowerer, [ValueId]) {

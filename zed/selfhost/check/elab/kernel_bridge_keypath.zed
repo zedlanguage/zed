@@ -1,0 +1,128 @@
+//! `zed-kernel` lowering for `R3-02a/keypaths` runtime keypath provenance queries (`::keypath`, `::origin`,
+//! `origin.show`, `origin.keypath`, `::keypaths`, `::names`).
+//!
+//! Mirrors: crates/zed-check/src/elab/kernel_bridge_keypath.rs
+
+import kernel.term.{term_alloc_spanned};
+
+import kernel.value_types.{TermId, val_int, val_str, val_unit};
+
+import num.int.{int_from_zed};
+
+import span.types.{Span};
+
+import check.elab.kernel_bridge_step.{KernelLowerer, drain_terms, pop_term};
+
+import check.elab.lower_expr_keypath.{KeypathQuery, KeypathStepAst};
+
+/// Kernel lowering completion frame for checked `KeypathQuery` expressions.
+///
+/// Mirrors `crates/zed-check/src/elab/kernel_bridge_keypath.rs::KeypathKernelStep`.
+struct KeypathKernelStep { query: KeypathQuery, eval_count: int, span: Span }
+
+/// Appends `(kind_code, arg_term)` pairs for [steps] into kernel primitive args.
+local push_step_args_kernel(
+  ctx: KernelLowerer,
+  steps: [KeypathStepAst],
+  evals: [TermId],
+  args0: [TermId],
+  span: Span,
+) -> (KernelLowerer, [TermId]) {
+  st = loop i {
+    initial .c = ctx;
+    initial .args = args0;
+    initial ev_idx = 1;
+    while i < steps.len;
+    (c1, a1, ei1) = match steps[i] {
+      #outOfBounds -> (c, args, ev_idx),
+      #index(_) -> {
+        (va1, kv) = val_int(c.va, int_from_zed(0));
+        (ar1, kt) = term_alloc_spanned(c.arena, #lit(kv), span);
+        vt = evals[ev_idx] else #outOfBounds -> TermId(raw: 0);
+        (c with { va = va1, arena = ar1 }, args.push(kt).push(vt), ev_idx + 1)
+      },
+      #field(nm) -> {
+        (va1, kv) = val_int(c.va, int_from_zed(2));
+        (ar1, kt) = term_alloc_spanned(c.arena, #lit(kv), span);
+        (va2, sv) = val_str(va1, nm);
+        (ar2, stt) = term_alloc_spanned(ar1, #lit(sv), span);
+        (c with { va = va2, arena = ar2 }, args.push(kt).push(stt), ev_idx)
+      },
+    };
+    c' = c1;
+    args' = a1;
+    ev_idx' = ei1;
+  };
+  (st.c, st.args)
+}
+
+/// Emits a kernel tuple term for static level names (or `Unit` when empty).
+emit_klevel_names_tuple(ctx: KernelLowerer, names: [Utf8String], span: Span) -> (KernelLowerer, TermId) {
+  if names.len == 0 {
+    (va1, uv) = val_unit(ctx.va);
+    (ar1, ut) = term_alloc_spanned(ctx.arena, #lit(uv), span);
+    (ctx with { va = va1, arena = ar1 }, ut)
+  } else {
+    built = loop i {
+      initial .c = ctx;
+      initial .items: [TermId] = [];
+      while i < names.len;
+      nm = names[i] else #outOfBounds -> "";
+      (va1, sv) = val_str(c.va, nm);
+      (ar1, stt) = term_alloc_spanned(c.arena, #lit(sv), span);
+      c' = c with { va = va1, arena = ar1 };
+      items' = items.push(stt);
+    };
+    (ar2, tt) = term_alloc_spanned(built.c.arena, #tuple(built.items), span);
+    (built.c with { arena = ar2 }, tt)
+  }
+}
+
+/// Completes a [KeypathKernelStep] frame, emitting exact `Prim::#keypath*` terms.
+///
+/// Mirrors `crates/zed-check/src/elab/kernel_bridge_keypath.rs::run_kkeypath_step`.
+run_kkeypath_step(ctx: KernelLowerer, step: KeypathKernelStep, vals: [TermId]) -> (KernelLowerer, [TermId]) {
+  sp = step.span;
+  match step.query {
+    #show(_, steps) -> {
+      (v_rest, evals) = drain_terms(vals, step.eval_count);
+      target = evals[0] else #outOfBounds -> TermId(raw: 0);
+      (c1, args) = push_step_args_kernel(ctx, steps, evals, [target], sp);
+      (ar1, out) = term_alloc_spanned(c1.arena, #prim(#keypathShow, args), sp);
+      (c1 with { arena = ar1 }, v_rest.push(out))
+    },
+    #origin(_, anchor, kind, steps) -> {
+      (v_rest, evals) = drain_terms(vals, step.eval_count);
+      target = evals[0] else #outOfBounds -> TermId(raw: 0);
+      (va1, av) = val_str(ctx.va, anchor);
+      (ar1, at) = term_alloc_spanned(ctx.arena, #lit(av), sp);
+      (va2, kv) = val_str(va1, kind);
+      (ar2, kt) = term_alloc_spanned(ar1, #lit(kv), sp);
+      c0 = ctx with { va = va2, arena = ar2 };
+      (c1, args) = push_step_args_kernel(c0, steps, evals, [target, at, kt], sp);
+      (ar3, out) = term_alloc_spanned(c1.arena, #prim(#keypathOrigin, args), sp);
+      (c1 with { arena = ar3 }, v_rest.push(out))
+    },
+    #originShow(_) -> {
+      (v_rest, recv) = pop_term(vals);
+      (ar1, out) = term_alloc_spanned(ctx.arena, #prim(#keypathOriginShow, [recv]), sp);
+      (ctx with { arena = ar1 }, v_rest.push(out))
+    },
+    #originKeypath(_) -> {
+      (v_rest, recv) = pop_term(vals);
+      (va1, ov) = val_int(ctx.va, int_from_zed(1));
+      (ar1, ot) = term_alloc_spanned(ctx.arena, #lit(ov), sp);
+      (ar2, out) = term_alloc_spanned(ar1, #prim(#tupleGet, [recv, ot]), sp);
+      (ctx with { va = va1, arena = ar2 }, v_rest.push(out))
+    },
+    #entries(_) -> {
+      (v_rest, recv) = pop_term(vals);
+      (ar1, out) = term_alloc_spanned(ctx.arena, #prim(#keypathEntries, [recv]), sp);
+      (ctx with { arena = ar1 }, v_rest.push(out))
+    },
+    #levelNames(names) -> {
+      (c1, out) = emit_klevel_names_tuple(ctx, names, sp);
+      (c1, vals.push(out))
+    },
+  }
+}

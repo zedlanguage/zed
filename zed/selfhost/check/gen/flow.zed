@@ -369,19 +369,17 @@ local seed_loop_flow(
   (FlowScanCtx(arena:, interner:, gen_set:, loop_name:, is_loop:), out0, init_tasks)
 }
 
-/// Iteratively scans a `loop` or `for` body to construct `LoopFlowAnalysis`.
+/// Iteratively scans a `loop` or `for` body to construct `LoopFlowAnalysis`. Merges popped `head_breaks`
+/// bucket into enclosing bucket and pushes [fr0] onto [cond_stack].
 ///
 /// ## Params
-/// - [arena]: Owning `AstArena`.
-/// - [interner]: Shared `StringInterner`.
-/// - [summary]: Normalized `LoopSyntaxSummary`.
-/// - [body]: Loop body expression handle.
-/// - [loop_name]: Optional enclosing loop binding name.
-/// - [is_loop]: `true` for `loop`, `false` for `for`.
+/// - [fr0]: Conditional frame to push.
+/// - [cond_stack]: Active conditional frame stack.
+/// - [cond_breaks]: Per-conditional break index stack.
+/// - [head_breaks]: Active head-condition break buckets.
 ///
 /// ## Returns
-/// Populated `LoopFlowAnalysis`. Merges popped `head_breaks` bucket into enclosing bucket and pushes [fr0]
-/// onto `cond_stack`.
+/// Updated `(cond_stack, cond_breaks, head_breaks)`.
 local push_cond_frame(
   fr0: CondFrame,
   cond_stack: [CondFrame],

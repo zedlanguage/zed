@@ -1,0 +1,141 @@
+//! Modular ZIR + `zed-kernel` elaboration for surface `Stream(T)`, `ZSet(K, V)`, `.window(...)`, `delay`,
+//! `integrate`, `differentiate`, `stream_join`, `nested_fix`, and scoped wave operations (`R5-02a`, `R5-03`).
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_stream.rs
+
+import kernel.term.{term_alloc_spanned};
+
+import kernel.value_types.{TermId, val_int, val_unit};
+
+import num.int.{int_from_zed};
+
+import span.types.{Span};
+
+import syntax.ast.expr.{Expr};
+
+import syntax.ast.expr_ops.{CallArg};
+
+import zir.facts.{EdgeFact, edge_fact_typed};
+
+import zir.ir_ids.{ValueId};
+
+import check.elab.{ArgSource, ElabError};
+
+import check.elab.kernel_bridge_step.{KernelLowerer, drain_terms};
+
+import check.elab.lower_expr_step.{ZirLowerer, drain_vals, zir_emit_const, zir_emit_prim};
+
+import check.elab.lower_stream_plan.{
+  StreamOpKind,
+  StreamOpPlan,
+  StreamPlanCollector,
+  stream_op_kind_code,
+  stream_plan_collector_record,
+};
+
+/// Worklist completion frame for ZIR lowering of a checked DBSP / stream op.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_stream.rs::StreamStep`.
+struct StreamStep { plan: StreamOpPlan, count: int, fact: EdgeFact, span: Span }
+
+/// Worklist completion frame for `zed-kernel` lowering of a checked DBSP / stream op.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_stream.rs::KStreamStep`.
+struct KStreamStep { plan: StreamOpPlan, count: int, span: Span }
+
+/// Extracts ordered argument sources from a surface stream call or method call expression.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_stream.rs::collect_stream_sources`.
+collect_stream_sources(expr: Expr, span: Span) -> #ok([ArgSource]) | #err(ElabError) = match expr {
+  #call(c) -> collect_call_arg_sources([], c.args, span),
+  #methodCall(mc) -> collect_call_arg_sources([#expr(mc.receiver)], mc.args, span),
+  _ -> #err(#unsupportedExpr("unsupported stream expression", span)),
+};
+
+/// Appends explicit `#expr` sources for each call argument in [args].
+local collect_call_arg_sources(seed: [ArgSource], args: [CallArg], span: Span) -> #ok([ArgSource])
+  | #err(ElabError) {
+  st = loop i {
+    initial .out = seed;
+    initial .err: ElabError | #none = #none;
+    while i < args.len && err is #none;
+    (o1, e1) = match args[i] {
+      #outOfBounds -> (out, err),
+      a -> match a.value {
+        #none -> (out, #unsupportedExpr("punned stream call argument", span)),
+        ve -> (out.push(#expr(ve)), err),
+      },
+    };
+    out' = o1;
+    err' = e1;
+  };
+  match st.err { #none -> #ok(st.out), e -> #err(e) }
+}
+
+/// Returns `true` iff [k] is `#streamWindow`.
+local is_stream_window(k: StreamOpKind) -> bool = match k { #streamWindow -> true, _ -> false };
+
+/// Completes ZIR lowering for one [StreamStep], emitting `#dbspApply` and recording the stage(s) into [col].
+///
+/// Mirrors `crates/zed-check/src/elab/lower_stream.rs::run_stream_step`.
+run_stream_step(ctx: ZirLowerer, col: StreamPlanCollector, step: StreamStep, vals: [ValueId]) -> (
+  ZirLowerer,
+  StreamPlanCollector,
+  [ValueId],
+) {
+  (v_rest, args) = drain_vals(vals, step.count);
+  r = ctx.cur_region;
+  (c1, op_v) = zir_emit_const(
+    ctx,
+    r,
+    #int(stream_op_kind_code(step.plan.kind)),
+    edge_fact_typed(#int),
+    step.span,
+  );
+  (c2, a) = if args.len > 0 { (c1, args[0] else #outOfBounds -> 0) } else {
+    zir_emit_const(c1, r, #unit, edge_fact_typed(#unit), step.span)
+  };
+  (c3, b) = if args.len > 1 { (c2, args[1] else #outOfBounds -> 0) } else {
+    zir_emit_const(c2, r, #unit, edge_fact_typed(#unit), step.span)
+  };
+  (c4, c) = if args.len > 2 { (c3, args[2] else #outOfBounds -> 0) } else if is_stream_window(
+    step.plan.kind,
+  ) { zir_emit_const(c3, r, #int(0), edge_fact_typed(#int), step.span) } else {
+    zir_emit_const(c3, r, #unit, edge_fact_typed(#unit), step.span)
+  };
+  (c5, out) = zir_emit_prim(c4, r, #dbspApply, [op_v, a, b, c], step.fact, step.span);
+  col1 = stream_plan_collector_record(col, r, step.plan, args, out);
+  (c5, col1, v_rest.push(out))
+}
+
+/// Completes `zed-kernel` lowering for one [KStreamStep], emitting `Term::Prim(#dbspApply, ...)`.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_stream.rs::run_kstream_step`.
+run_kstream_step(ctx: KernelLowerer, step: KStreamStep, vals: [TermId]) -> (KernelLowerer, [TermId]) {
+  (v_rest, args) = drain_terms(vals, step.count);
+  (va1, op_val) = val_int(ctx.va, int_from_zed(stream_op_kind_code(step.plan.kind)));
+  (ar1, op_t) = term_alloc_spanned(ctx.arena, #lit(op_val), step.span);
+  (va2, ar2, a) = if args.len > 0 { (va1, ar1, args[0] else #outOfBounds -> TermId(raw: 0)) } else {
+    (va_u, uv) = val_unit(va1);
+    (ar_u, ut) = term_alloc_spanned(ar1, #lit(uv), step.span);
+    (va_u, ar_u, ut)
+  };
+  (va3, ar3, b) = if args.len > 1 { (va2, ar2, args[1] else #outOfBounds -> TermId(raw: 0)) } else {
+    (va_u, uv) = val_unit(va2);
+    (ar_u, ut) = term_alloc_spanned(ar2, #lit(uv), step.span);
+    (va_u, ar_u, ut)
+  };
+  (va4, ar4, c) = if args.len > 2 {
+    (va3, ar3, args[2] else #outOfBounds -> TermId(raw: 0))
+  } else if is_stream_window(step.plan.kind) {
+    (va_z, zv) = val_int(va3, int_from_zed(0));
+    (ar_z, zt) = term_alloc_spanned(ar3, #lit(zv), step.span);
+    (va_z, ar_z, zt)
+  } else {
+    (va_u, uv) = val_unit(va3);
+    (ar_u, ut) = term_alloc_spanned(ar3, #lit(uv), step.span);
+    (va_u, ar_u, ut)
+  };
+  (ar5, out) = term_alloc_spanned(ar4, #prim(#dbspApply, [op_t, a, b, c]), step.span);
+  (ctx with { va = va4, arena = ar5 }, v_rest.push(out))
+}
