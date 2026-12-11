@@ -87,15 +87,15 @@ local eval_struct_mm_cell(
       bv = b[mat_idx(b_d, i, j)] else #outOfBounds -> 0.0;
       av * bv
     },
-    _ -> {
-      k0 = match kind { #upperTriangular -> i, _ -> 0 };
-      k1 = match kind { #lowerTriangular -> i + 1, _ -> a_d.rows };
+    (#upperTriangular | #lowerTriangular | #symmetric) -> {
+      k0 = if kind == #upperTriangular then i else 0;
+      k1 = if kind == #lowerTriangular then i + 1 else a_d.rows;
       loop k {
         initial .s = 0.0;
         while k < k1 - k0;
         kk = k0 + k;
-        ar = match kind { #symmetric -> if i < kk then i else kk, _ -> i };
-        ac = match kind { #symmetric -> if i > kk then i else kk, _ -> kk };
+        ar = if kind == #symmetric then min(i, kk) else i;
+        ac = if kind == #symmetric then max(i, kk) else kk;
         av = a[mat_idx(a_d, ar, ac)] else #outOfBounds -> 0.0;
         bv = b[mat_idx(b_d, kk, j)] else #outOfBounds -> 0.0;
         s' = s + av * bv;
@@ -151,15 +151,15 @@ eval_structured_matvec_f64_impl(
       val = match kind {
         #diagonal -> (a[mat_idx(a_d, i, i)] else #outOfBounds -> 0.0)
           * (x[i * x_d.stride] else #outOfBounds -> 0.0),
-        _ -> {
-          j0 = match kind { #upperTriangular -> i, _ -> 0 };
-          j1 = match kind { #lowerTriangular -> i + 1, _ -> a_d.rows };
+        (#upperTriangular | #lowerTriangular | #symmetric) -> {
+          j0 = if kind == #upperTriangular then i else 0;
+          j1 = if kind == #lowerTriangular then i + 1 else a_d.rows;
           loop j {
             initial .s = 0.0;
             while j < j1 - j0;
             jj = j0 + j;
-            ar = match kind { #symmetric -> if i < jj then i else jj, _ -> i };
-            ac = match kind { #symmetric -> if i > jj then i else jj, _ -> jj };
+            ar = if kind == #symmetric then min(i, jj) else i;
+            ac = if kind == #symmetric then max(i, jj) else jj;
             av = a[mat_idx(a_d, ar, ac)] else #outOfBounds -> 0.0;
             xv = x[jj * x_d.stride] else #outOfBounds -> 0.0;
             s' = s + av * xv;

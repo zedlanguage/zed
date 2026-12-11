@@ -74,7 +74,7 @@ const_scalar_to_lut(cs: ConstScalar) -> #none | #some(LutConst) {
     #bool(b) -> #some(#bool(b)),
     #int(k) -> #some(#int(k)),
     #f32Bits(b) -> #some(#f32Bits(b)),
-    _ -> #none,
+    (#unit | #f64Bits(_)) -> #none,
   }
 }
 
@@ -102,7 +102,7 @@ scalar_kind_and_bits(c: LutConst) -> #none | #some((ScalarLutKind, int)) {
     #atom(a) -> #some((#atom, a)),
     #f32Bits(b) -> #some((#f32, b)),
     #f64Bits(b) -> #some((#f64, b)),
-    _ -> #none,
+    (#unit | #str(_)) -> #none,
   }
 }
 

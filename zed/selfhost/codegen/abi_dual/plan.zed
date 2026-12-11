@@ -159,7 +159,7 @@ local niche_kind_deltas(kind: DualNicheKind) -> (int, int, int, int) = match kin
   #nichedPtr(_) -> (0, 1, 0, 0),
   #nichedF64 -> (0, 0, 1, 0),
   #unboxedSingleton -> (0, 0, 0, 1),
-  _ -> (0, 0, 0, 0),
+  (#standardWord | #unboxedScalar) -> (0, 0, 0, 0),
 };
 
 /// Collects all parameter and result `ValueId`s belonging to exported functions.

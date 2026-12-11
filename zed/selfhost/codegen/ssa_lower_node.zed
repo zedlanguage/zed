@@ -66,14 +66,14 @@ unpack_entry_vals(raw_ps: [int], p_reprs: [ValRepr]) -> [SsaVal] {
         out' = out.push(#wordReg(t, p));
         pos' = pos + 2;
       },
-      _ -> {
+      (#unboxedBool | #unboxedI64 | #unboxedF32 | #unboxedF64 | #unboxedAtom) -> {
         r = raw_ps[pos] else #outOfBounds -> 0;
         sv = match rp {
           #unboxedBool -> #boolReg(r),
           #unboxedF32 -> #f32Reg(r),
           #unboxedF64 -> #f64Reg(r),
           #unboxedAtom -> #atomReg(r),
-          _ -> #i64Reg(r),
+          #unboxedI64 -> #i64Reg(r),
         };
         out' = out.push(sv);
         pos' = pos + 1;

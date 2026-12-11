@@ -314,12 +314,8 @@ classify_sysv_eightbytes(
         initial .out: [AbiRegClass] = [];
         while i < r.tags.len;
         tg = r.tags[i] else #outOfBounds -> 0;
-        if tg == 1 {
-          out' = out.push(#integer);
-        } else if tg == 2 {
-          out' = out.push(#sse);
-        } else if tg == 3 {
-          out' = out.push(#memory);
+        if tg is int[1..=3] {
+          out' = out.push(match tg { 1 -> #integer, 2 -> #sse, 3 -> #memory });
         };
       }.out
     }

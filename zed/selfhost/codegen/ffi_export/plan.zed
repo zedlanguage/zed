@@ -376,15 +376,20 @@ local assemble_fn_plans(
     f = spec.functions[i] else #outOfBounds -> def_fn;
     w_ent, call_abi, call_digest = wabis[i] else #outOfBounds -> def_wa;
     bchecks = build_boundary_checks(arena, spec.prefix, f);
-    n_ar = match f.ret_mode { #contiguousDagArena -> true, _ -> false };
+    n_ar = match f.ret_mode {
+      #contiguousDagArena -> true,
+      (#directValue | #dlPackReadOnlyTensor(_)) -> false,
+    };
     has_ht = loop pi {
       initial .hit = false;
       while pi < f.params.len && !hit;
       p = f.params[pi] else #outOfBounds -> export_param_plain("", 0);
-      hit' = match p.contract { #heldTensorInput(_, _, _) -> true, _ -> hit };
+      if match p.contract { #heldTensorInput(_, _, _) -> true, _ -> false } {
+        hit' = true;
+      };
     }.hit;
     n_dl = f.kind == #dlPackExport
-      || match f.ret_mode { #dlPackReadOnlyTensor(_) -> true, _ -> false }
+      || match f.ret_mode { #dlPackReadOnlyTensor(_) -> true, (#directValue | #contiguousDagArena) -> false }
       || has_ht;
     if n_ar {
       u_arena' = true;

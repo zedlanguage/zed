@@ -154,7 +154,7 @@ local validate_import_decl(arena: CTypeArena, decl: ForeignImportDecl) -> #ok | 
     #dedicatedThread(t) -> if !is_valid_c_ident(t, true) { #some(#invalidIdentifier("thread_tag", t)) } else {
       #none
     },
-    _ -> #none,
+    (#callerThread | #mainThread | #isolatedChild) -> #none,
   };
   pcount = decl.sig.params.len;
   if !is_valid_c_ident(decl.library, true) {
@@ -217,7 +217,7 @@ local build_call_ops(decl: ForeignImportDecl, fp_opt: #none | #some(FpControlReg
       #heldByParam(hidx, al) -> (pro.push(#pinHeldBuffer(idx, hidx, al)), epi),
       #dropsHeld -> (pro.push(#validateLiveHandle(idx, false)), epi.push(#dropHeldForHolder(idx))),
       #transferArena(an) -> (pro.push(#transferToForeignArena(idx, an)), epi),
-      _ -> (pro, epi),
+      (#byValue | #notPassedDuringStop) -> (pro, epi),
     };
     pro' = n_pro;
     epi' = n_epi;

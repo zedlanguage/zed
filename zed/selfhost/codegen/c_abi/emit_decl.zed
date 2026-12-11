@@ -180,7 +180,7 @@ local emit_struct_members(
           match gp {
             #some(a) -> {
               ea = match fd.explicit_align { #some(x) -> x, #none -> 1 };
-              (#some(if ea > a then ea else a), #none)
+              (#some(max(ea, a)), #none)
             },
             #none -> (fd.explicit_align, #none),
           }
@@ -288,7 +288,7 @@ local emit_c_union_decl(
     raw_req, np = match pend {
       #some(a) -> {
         ea = match fd.explicit_align { #some(x) -> x, #none -> 1 };
-        (#some(if ea > a then ea else a), #none)
+        (#some(max(ea, a)), #none)
       },
       #none -> (fd.explicit_align, #none),
     };

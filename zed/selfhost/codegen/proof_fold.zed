@@ -188,12 +188,8 @@ local interval_binop(op: PrimOp, a: IntBounds, b: IntBounds) -> #none | #some(In
       p2 = a.hi * b.lo;
       p3 = a.hi * b.hi;
       if !fits_i128(p0) || !fits_i128(p1) || !fits_i128(p2) || !fits_i128(p3) { #none } else {
-        m1 = if p0 < p1 then p0 else p1;
-        m2 = if p2 < p3 then p2 else p3;
-        lo = if m1 < m2 then m1 else m2;
-        x1 = if p0 > p1 then p0 else p1;
-        x2 = if p2 > p3 then p2 else p3;
-        hi = if x1 > x2 then x1 else x2;
+        lo = min(min(p0, p1), min(p2, p3));
+        hi = max(max(p0, p1), max(p2, p3));
         #some(IntBounds(lo:, hi:))
       }
     },
@@ -244,9 +240,7 @@ local check_unary_traps(
         } else { (known_bounds, info, stats) }
       },
       #abs -> if ab.lo > i64_min() && ab.hi <= i64_max() {
-        al = if ab.lo < 0 then -ab.lo else ab.lo;
-        ah = if ab.hi < 0 then -ab.hi else ab.hi;
-        nhi = if al > ah then al else ah;
+        nhi = max(abs(ab.lo), abs(ab.hi));
         kb2 = known_bounds.set(out, IntBounds(lo: 0, hi: nhi));
         i1 = info with { elide_overflow = true };
         s1 = stats with { elided_overflow_checks = stats.elided_overflow_checks + 1 };
@@ -348,7 +342,7 @@ local fold_unary_scalar(op: PrimOp, ca: ConstScalar) -> #none | #some(ConstScala
     #int(x) -> match op {
       #neg -> if fits_i64(-x) then #some(#int(-x)) else #none,
       #abs -> {
-        ax = if x < 0 then -x else x;
+        ax = abs(x);
         if fits_i64(ax) then #some(#int(ax)) else #none
       },
       #bitNot -> #some(#int(-x - 1)),

@@ -50,7 +50,7 @@ is_valid_lock_token(raw: Utf8String) -> bool {
       initial .ok = true;
       while i < n && ok;
       b = raw.byte_at(i) else #outOfBounds -> 0;
-      good = is_ascii_alnum(b) || b == 95 || b == 45 || b == 46 || b == 43;
+      good = is_ascii_alnum(b) || b is int[43, 45..=46, 95];
       if !good {
         ok' = false;
       };

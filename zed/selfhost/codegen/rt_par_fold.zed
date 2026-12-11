@@ -35,9 +35,8 @@ empty_bigint_word(at: AtomTable, op: int, empty_returns_atom: bool) -> Word {
 /// Applies exact binary integer combiner [op] to `(a, b)`, returning `#none` on invalid opcode.
 local combine_bigint_op(op: int, a: int, b: int) -> #none | #some(int) {
   if op == par_fold_op_add() { #some(a + b) } else if op == par_fold_op_mul() { #some(a * b) } else if op
-    == par_fold_op_min() { #some(if a <= b then a else b) } else if op == par_fold_op_max() {
-    #some(if a >= b then a else b)
-  } else if op == par_fold_op_bit_and() { #some(bitAnd(a, b)) } else if op == par_fold_op_bit_or() {
+    == par_fold_op_min() { #some(min(a, b)) } else if op == par_fold_op_max() { #some(max(a, b)) } else if op
+    == par_fold_op_bit_and() { #some(bitAnd(a, b)) } else if op == par_fold_op_bit_or() {
     #some(bitOr(a, b))
   } else if op == par_fold_op_bit_xor() { #some(bitXor(a, b)) } else { #none }
 }

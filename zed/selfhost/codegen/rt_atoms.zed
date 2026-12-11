@@ -4,20 +4,6 @@
 
 import codegen.s2_core.abi.{
   AtomTable,
-  builtin_alloc_failed,
-  builtin_arity_mismatch,
-  builtin_div_by_zero,
-  builtin_int_overflow,
-  builtin_invalid_limit,
-  builtin_invalid_utf8,
-  builtin_io_error,
-  builtin_not_found,
-  builtin_out_of_bounds,
-  builtin_permission_denied,
-  builtin_replay_mismatch,
-  builtin_stack_overflow,
-  builtin_timeout,
-  builtin_type_mismatch,
   internal_bytes_tag,
   internal_multi_payload_tag,
   internal_rat_tag,
@@ -144,24 +130,34 @@ rt_user_atom_id(h: SimHeap, w: Word) -> int {
 rt_translate_port_word(at: AtomTable, w: Word) -> Word {
   if w.tag != tag_atom() { w } else {
     id = w.payload;
-    mapped = if id == builtin_div_by_zero() then at.div_by_zero else if id
-      == builtin_int_overflow() then at.int_overflow else if id
-      == builtin_out_of_bounds() then at.out_of_bounds else if id
-      == builtin_not_found() then at.not_found else if id
-      == builtin_stack_overflow() then at.stack_overflow else if id
-      == builtin_type_mismatch() then at.type_mismatch else if id
-      == builtin_alloc_failed() then at.alloc_failed else if id
-      == builtin_invalid_utf8() then at.invalid_utf8 else if id
-      == builtin_arity_mismatch() then at.arity_mismatch else if id
-      == builtin_timeout() then at.timeout else if id
-      == builtin_permission_denied() then at.permission_denied else if id == builtin_io_error()
-      || id >= 20 && id <= 35 then at.io_error else if id
-      == builtin_replay_mismatch() then at.replay_mismatch else if id
-      == builtin_invalid_limit() then at.invalid_limit else if id == 15 then at.ok else if id
-      == 16 then at.full else if id == 17 then at.breaker_open else if id
-      == 18 then at.contract_mismatch else if id == 19 then at.collision else if id
-      == 36 then at.not_finite else if id == 37 then at.empty else if id == 38 then at.rate_limited else if id
-      == 39 then at.pmu_unavailable else if id == 40 then at.pmu_multiplexed else id;
+    // Built-in runtime atom IDs `1..=14` (`s2_core.abi`) and `15..=40` (`zed_rt::builtin_atom`).
+    mapped = match id {
+      1 -> at.div_by_zero,
+      2 -> at.int_overflow,
+      3 -> at.out_of_bounds,
+      4 -> at.not_found,
+      5 -> at.stack_overflow,
+      6 -> at.type_mismatch,
+      7 -> at.alloc_failed,
+      8 -> at.invalid_utf8,
+      9 -> at.arity_mismatch,
+      10 -> at.timeout,
+      11 -> at.permission_denied,
+      (12 | (20..=35)) -> at.io_error,
+      13 -> at.replay_mismatch,
+      14 -> at.invalid_limit,
+      15 -> at.ok,
+      16 -> at.full,
+      17 -> at.breaker_open,
+      18 -> at.contract_mismatch,
+      19 -> at.collision,
+      36 -> at.not_finite,
+      37 -> at.empty,
+      38 -> at.rate_limited,
+      39 -> at.pmu_unavailable,
+      40 -> at.pmu_multiplexed,
+      _ -> id,
+    };
     word_atom(mapped)
   }
 }
@@ -293,21 +289,21 @@ local merge_field_pass(xs: [SimField], run: int) -> [SimField] {
     initial pos = 0;
     initial .out: [SimField] = [];
     while pos < n;
-    mid = if pos + run < n then pos + run else n;
-    hi = if pos + 2 * run < n then pos + 2 * run else n;
-    out' = out.concat(merge_field_two(xs, pos, mid, hi));
+    mid = min(pos + run, n);
+    hi = min(pos + 2 * run, n);
+    out' = merge_field_into(out, xs, pos, mid, hi);
     pos' = hi;
   }.out
 }
 
-/// Merges two sorted [SimField] slices.
-local merge_field_two(xs: [SimField], lo: int, mid: int, hi: int) -> [SimField] {
+/// Merges two sorted [SimField] slices directly into [dst].
+local merge_field_into(dst: [SimField], xs: [SimField], lo: int, mid: int, hi: int) -> [SimField] {
   def_f = SimField(key: 0, value: Word(tag: 0, payload: 0));
   total = hi - lo;
   loop step {
     initial ia = lo;
     initial ib = mid;
-    initial .out: [SimField] = [];
+    initial .out = dst;
     while step < total;
     if ia < mid && ib < hi {
       fa = xs[ia] else #outOfBounds -> def_f;

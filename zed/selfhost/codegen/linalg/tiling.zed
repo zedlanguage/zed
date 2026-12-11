@@ -65,7 +65,7 @@ layout_access_required_elems(p: LayoutAccessPlan) -> #ok(int) | #err(LinalgLower
           #some(sw) -> if !layout_swizzle_is_affine(sw) {
             sw_mask = width_mask(sw.width_bits);
             sw_elems = bitOr(max_raw, sw_mask) + 1;
-            need = if sw_elems > base_elems then sw_elems else base_elems;
+            need = max(sw_elems, base_elems);
             if !fits_i64(need) { #err(#dimensionOverflow("LayoutAccessPlan::swizzled_elems")) } else {
               #ok(need)
             }

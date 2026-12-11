@@ -121,13 +121,13 @@ sanitize_logical_lib_name(raw: Utf8String) -> Utf8String {
     initial .acc = "";
     while start + i < n;
     b = raw.byte_at(start + i) else #outOfBounds -> 0;
-    ok = b >= 48 && b <= 57 || b >= 65 && b <= 90 || b >= 97 && b <= 122 || b == 95 || b == 45 || b == 46;
+    ok = b is int[45..=46, 48..=57, 65..=90, 95, 97..=122];
     ch = if ok then from_codepoint(b) else "_";
     acc' = acc ++ ch;
   }.acc;
   if out.byte_len == 0 { "lib_" } else {
     b0 = out.byte_at(0) else #outOfBounds -> 0;
-    is_alpha = b0 >= 65 && b0 <= 90 || b0 >= 97 && b0 <= 122 || b0 == 95;
+    is_alpha = b0 is int[65..=90, 95, 97..=122];
     if is_alpha then out else "lib_" ++ out
   }
 }

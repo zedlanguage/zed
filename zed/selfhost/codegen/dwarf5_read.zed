@@ -50,17 +50,15 @@ local read_cstr(bs: [int], off: int) -> #ok((Utf8String, int)) | #err(CodegenErr
 
 /// Skips one DWARF5 form entry `(form_code)` starting at `bs[pos]` for directory/file headers.
 local read_form_str_or_skip(bs: [int], pos: int, form: int) -> #ok((Utf8String, int)) | #err(CodegenError) {
-  if form == 8 { read_cstr(bs, pos) } else if form == 15 {
-    match decode_uleb128(bs, pos) { #err(m) -> #err(#dwarf(m)), #ok(d) -> #ok(("", d.next_off)) }
-  } else if form == 11 {
-    if pos + 1 > bs.len then #err(#dwarf("truncated FORM_data1")) else #ok(("", pos + 1))
-  } else if form == 5 {
-    if pos + 2 > bs.len then #err(#dwarf("truncated FORM_data2")) else #ok(("", pos + 2))
-  } else if form == 6 || form == 31 {
-    if pos + 4 > bs.len then #err(#dwarf("truncated FORM_data4")) else #ok(("", pos + 4))
-  } else if form == 7 {
-    if pos + 8 > bs.len then #err(#dwarf("truncated FORM_data8")) else #ok(("", pos + 8))
-  } else { #err(#dwarf("unsupported DWARF5 line header form " ++ fmt_int(form))) }
+  match form {
+    8 -> read_cstr(bs, pos),
+    15 -> match decode_uleb128(bs, pos) { #err(m) -> #err(#dwarf(m)), #ok(d) -> #ok(("", d.next_off)) },
+    11 -> if pos + 1 > bs.len then #err(#dwarf("truncated FORM_data1")) else #ok(("", pos + 1)),
+    5 -> if pos + 2 > bs.len then #err(#dwarf("truncated FORM_data2")) else #ok(("", pos + 2)),
+    (6 | 31) -> if pos + 4 > bs.len then #err(#dwarf("truncated FORM_data4")) else #ok(("", pos + 4)),
+    7 -> if pos + 8 > bs.len then #err(#dwarf("truncated FORM_data8")) else #ok(("", pos + 8)),
+    _ -> #err(#dwarf("unsupported DWARF5 line header form " ++ fmt_int(form))),
+  }
 }
 
 /// Parses a DWARF5 format-descriptor table + entry list, collecting `DW_LNCT_path` strings.
@@ -197,59 +195,60 @@ local step_line_op(
 ) -> LineVmState {
   op = bitAnd(bs[st.pos] else #outOfBounds -> 0, 255);
   pos1 = st.pos + 1;
-  if op == 0 {
-    match decode_uleb128(bs, pos1) {
+  match op {
+    0 -> match decode_uleb128(bs, pos1) {
       #err(m) -> st with { err = m },
       #ok(elen) -> {
         ext_op = bitAnd(bs[elen.next_off] else #outOfBounds -> 0, 255);
         next_p = elen.next_off + elen.val;
-        if ext_op == 1 { st with { pos = next_p, addr = 0, file_idx = 1, line = 1, col = 0 } } else if ext_op
-          == 2 {
-          a = read_u64_le(bs, elen.next_off + 1) else #outOfBounds -> 0;
-          st with { pos = next_p, addr = a }
-        } else { st with { pos = next_p } }
+        match ext_op {
+          1 -> st with { pos = next_p, addr = 0, file_idx = 1, line = 1, col = 0 },
+          2 -> {
+            a = read_u64_le(bs, elen.next_off + 1) else #outOfBounds -> 0;
+            st with { pos = next_p, addr = a }
+          },
+          _ -> st with { pos = next_p },
+        }
       },
-    }
-  } else if op == 1 {
-    ent = DecodedLineEntry(
-      file: resolve_line_file(files, st.file_idx),
-      line: st.line,
-      column: st.col,
-      address: st.addr,
-    );
-    st with { pos = pos1, out = st.out.push(ent) }
-  } else if op == 2 {
-    match decode_uleb128(bs, pos1) {
+    },
+    1 -> {
+      ent = DecodedLineEntry(
+        file: resolve_line_file(files, st.file_idx),
+        line: st.line,
+        column: st.col,
+        address: st.addr,
+      );
+      st with { pos = pos1, out = st.out.push(ent) }
+    },
+    2 -> match decode_uleb128(bs, pos1) {
       #err(m) -> st with { err = m },
       #ok(d) -> st with { pos = d.next_off, addr = st.addr + d.val },
-    }
-  } else if op == 3 {
-    match decode_sleb128(bs, pos1) {
+    },
+    3 -> match decode_sleb128(bs, pos1) {
       #err(m) -> st with { err = m },
       #ok(d) -> st with { pos = d.next_off, line = st.line + d.val },
-    }
-  } else if op == 4 {
-    match decode_uleb128(bs, pos1) {
+    },
+    4 -> match decode_uleb128(bs, pos1) {
       #err(m) -> st with { err = m },
       #ok(d) -> st with { pos = d.next_off, file_idx = d.val },
-    }
-  } else if op == 5 {
-    match decode_uleb128(bs, pos1) {
+    },
+    5 -> match decode_uleb128(bs, pos1) {
       #err(m) -> st with { err = m },
       #ok(d) -> st with { pos = d.next_off, col = d.val },
-    }
-  } else if op >= op_base && line_range > 0 {
-    adj = op - op_base;
-    new_addr = st.addr + adj div line_range;
-    new_line = st.line + line_base + adj mod line_range;
-    ent = DecodedLineEntry(
-      file: resolve_line_file(files, st.file_idx),
-      line: new_line,
-      column: st.col,
-      address: new_addr,
-    );
-    st with { pos = pos1, addr = new_addr, line = new_line, out = st.out.push(ent) }
-  } else { st with { pos = pos1 } }
+    },
+    _ -> if op >= op_base && line_range > 0 {
+      adj = op - op_base;
+      new_addr = st.addr + adj div line_range;
+      new_line = st.line + line_base + adj mod line_range;
+      ent = DecodedLineEntry(
+        file: resolve_line_file(files, st.file_idx),
+        line: new_line,
+        column: st.col,
+        address: new_addr,
+      );
+      st with { pos = pos1, addr = new_addr, line = new_line, out = st.out.push(ent) }
+    } else { st with { pos = pos1 } },
+  }
 }
 
 /// Executes the DWARF5 line-number state machine over `bs[start..end]`.

@@ -219,8 +219,13 @@ emit_gamma_skeleton(f: IrFunc, sel: SsaVal, arm_count: int, out_reprs: [ValRepr]
         cur' = fb;
         svs' = svs.push(#wordReg(t, p));
       },
-      _ -> {
-        ty = match rp { #unboxedBool -> #i8, #unboxedF32 -> #f32, #unboxedF64 -> #f64, _ -> #i64 };
+      (#unboxedBool | #unboxedI64 | #unboxedF32 | #unboxedF64 | #unboxedAtom) -> {
+        ty = match rp {
+          #unboxedBool -> #i8,
+          #unboxedF32 -> #f32,
+          #unboxedF64 -> #f64,
+          (#unboxedI64 | #unboxedAtom) -> #i64,
+        };
         p1 = ir_append_block_param(cur, merge_blk, ty);
         (fa, r) = p1;
         cur' = fa;
@@ -229,7 +234,7 @@ emit_gamma_skeleton(f: IrFunc, sel: SsaVal, arm_count: int, out_reprs: [ValRepr]
           #unboxedF32 -> #f32Reg(r),
           #unboxedF64 -> #f64Reg(r),
           #unboxedAtom -> #atomReg(r),
-          _ -> #i64Reg(r),
+          #unboxedI64 -> #i64Reg(r),
         };
         svs' = svs.push(sv);
       },
@@ -281,15 +286,20 @@ emit_theta_skeleton(f: IrFunc, init_vals: [SsaVal], param_reprs: [ValRepr]) -> (
         hp' = hp.push(#wordReg(ht, hp_r));
         jargs' = jargs.push(t).push(p);
       },
-      _ -> {
-        ty = match rp { #unboxedBool -> #i8, #unboxedF32 -> #f32, #unboxedF64 -> #f64, _ -> #i64 };
+      (#unboxedBool | #unboxedI64 | #unboxedF32 | #unboxedF64 | #unboxedAtom) -> {
+        ty = match rp {
+          #unboxedBool -> #i8,
+          #unboxedF32 -> #f32,
+          #unboxedF64 -> #f64,
+          (#unboxedI64 | #unboxedAtom) -> #i64,
+        };
         r_in = match cv {
           #boolReg(x) -> x,
           #i64Reg(x) -> x,
           #f32Reg(x) -> x,
           #f64Reg(x) -> x,
           #atomReg(x) -> x,
-          _ -> 0,
+          (#unit | #wordReg(_, _)) -> 0,
         };
         b1 = ir_append_block_param(fa, hdr, ty);
         (fb, hr) = b1;
@@ -299,7 +309,7 @@ emit_theta_skeleton(f: IrFunc, init_vals: [SsaVal], param_reprs: [ValRepr]) -> (
           #unboxedF32 -> #f32Reg(hr),
           #unboxedF64 -> #f64Reg(hr),
           #unboxedAtom -> #atomReg(hr),
-          _ -> #i64Reg(hr),
+          #unboxedI64 -> #i64Reg(hr),
         };
         hp' = hp.push(sv);
         jargs' = jargs.push(r_in);

@@ -201,31 +201,27 @@ type BilinearKernelKind = #gaussComplexI64
 bilinear_float_kind(kind: BilinearKernelKind) -> ApproxFloatKind | #none = match kind {
   #strassenWinograd2x2F64 -> #f64,
   #strassenWinograd2x2F32 -> #f32,
-  _ -> #none,
+  (#gaussComplexI64 | #deGrooteQuatI64 | #karatsuba2LimbI64 | #strassenWinograd2x2I64) -> #none,
 };
 
 /// Number of scalar/block multiplications per item (`3`, `7`, or `8`).
 bilinear_mul_count(kind: BilinearKernelKind) -> int = match kind {
-  #gaussComplexI64 -> 3,
-  #karatsuba2LimbI64 -> 3,
-  #strassenWinograd2x2I64 -> 7,
-  #strassenWinograd2x2F64 -> 7,
-  #strassenWinograd2x2F32 -> 7,
+  (#gaussComplexI64 | #karatsuba2LimbI64) -> 3,
+  (#strassenWinograd2x2I64 | #strassenWinograd2x2F64 | #strassenWinograd2x2F32) -> 7,
   #deGrooteQuatI64 -> 8,
 };
 
 /// Number of elements consumed from each input slice per batch item (`2` or `4`).
 bilinear_in_stride(kind: BilinearKernelKind) -> int = match kind {
-  #gaussComplexI64 -> 2,
-  #karatsuba2LimbI64 -> 2,
-  _ -> 4,
+  (#gaussComplexI64 | #karatsuba2LimbI64) -> 2,
+  (#deGrooteQuatI64 | #strassenWinograd2x2I64 | #strassenWinograd2x2F64 | #strassenWinograd2x2F32) -> 4,
 };
 
 /// Number of elements written to output slice per batch item (`2`, `3`, or `4`).
 bilinear_out_stride(kind: BilinearKernelKind) -> int = match kind {
   #gaussComplexI64 -> 2,
   #karatsuba2LimbI64 -> 3,
-  _ -> 4,
+  (#deGrooteQuatI64 | #strassenWinograd2x2I64 | #strassenWinograd2x2F64 | #strassenWinograd2x2F32) -> 4,
 };
 
 /// Canonical byte discriminant of [kind] for BLAKE3 plan hashing (`1..=6`).

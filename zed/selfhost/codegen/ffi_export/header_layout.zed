@@ -112,7 +112,7 @@ emit_plain_struct_asserts(struct_name: Utf8String, fields: [(Utf8String, int, in
     initial .ovf = false;
     while i < fields.len && !ovf;
     fnm, sz, al = fields[i] else #outOfBounds -> ("", 0, 1);
-    a = if al > 1 then al else 1;
+    a = max(al, 1);
     if a > max_a {
       max_a' = a;
     };

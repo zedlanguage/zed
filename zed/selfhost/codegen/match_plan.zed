@@ -94,6 +94,17 @@ local scrut_compatible_for_switch(ctx: SwitchAnalysisCtx, scrut: ScrutineeSource
   }
 }
 
+/// Appends [extra] RC ops onto [base] in `O(|extra|)` without `.concat(`.
+local push_rc_ops(base: [RcOp], extra: [RcOp]) -> [RcOp] {
+  if extra.len == 0 { base } else {
+    loop i {
+      initial .acc = base;
+      while i < extra.len;
+      acc' = acc.push(extra[i] else #outOfBounds -> #dup(0));
+    }.acc
+  }
+}
+
 /// Attempts to recognize a right-nested 2-way `Gamma` chain testing one scrutinee.
 collect_switch_chain(
   ctx: SwitchAnalysisCtx,
@@ -126,8 +137,8 @@ collect_switch_chain(
               if rc_total > max_accum_rc_ops() || total_keys + step.keys.len > max_switch_expanded_keys() {
                 keep' = false;
               } else {
-                next_pre = pre.concat(step.pre_rc);
-                next_suf = step.suf_rc.concat(suf);
+                next_pre = push_rc_ops(pre, step.pre_rc);
+                next_suf = if step.suf_rc.len == 0 then suf else push_rc_ops(step.suf_rc, suf);
                 new_arm = SwitchArm(
                   keys: step.keys,
                   then_rid: step.then_rid,

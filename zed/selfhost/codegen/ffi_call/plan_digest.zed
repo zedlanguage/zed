@@ -41,7 +41,7 @@ local hash_param_marshaling(h0: Hasher, params: [ForeignParamMarshaling]) -> Has
       },
       #heldByParam(hidx, al) -> h1.write_u64(hidx).write_u32(al),
       #transferArena(an) -> h1.write_str(an),
-      _ -> h1,
+      (#byValue | #dropsHeld | #notPassedDuringStop) -> h1,
     };
   }.h
 }
@@ -93,7 +93,10 @@ compute_foreign_call_digest(decl: ForeignImportDecl, plan: ForeignCallLoweringPl
     .write_str(plan.symbol)
     .write_bytes(plan.abi_digest.bytes)
     .write_u8(foreign_exec_tag(decl.execution));
-  h1 = match decl.execution { #dedicatedThread(tag) -> h0.write_str(tag), _ -> h0 };
+  h1 = match decl.execution {
+    #dedicatedThread(tag) -> h0.write_str(tag),
+    (#callerThread | #mainThread | #isolatedChild) -> h0,
+  };
   h2 = h1.write_bool(plan.commutes_all).write_bool(plan.includes_lost_atom);
   h3 = match plan.fp_isolation_reg {
     #some(reg) -> h2.write_u8(1).write_u8(fp_control_reg_tag(reg)),

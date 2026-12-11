@@ -77,13 +77,13 @@ local check_symbol(sym: Utf8String) -> #ok | #err(SimdLowerError) {
   n = sym.byte_len;
   if n == 0 { #err(#invalidSymbol("symbol must not be empty")) } else {
     b0 = sym.byte_at(0) else #outOfBounds -> 0;
-    first_ok = b0 >= 65 && b0 <= 90 || b0 >= 97 && b0 <= 122 || b0 == 95;
+    first_ok = b0 is int[65..=90, 95, 97..=122];
     if !first_ok { #err(#invalidSymbol("symbol must start with ASCII letter or underscore")) } else {
       all_ok = loop i {
         initial .ok = true;
         while i < n && ok;
         b = sym.byte_at(i) else #outOfBounds -> 0;
-        good = b >= 65 && b <= 90 || b >= 97 && b <= 122 || b >= 48 && b <= 57 || b == 95;
+        good = b is int[48..=57, 65..=90, 95, 97..=122];
         if !good {
           ok' = false;
         };
@@ -169,7 +169,7 @@ simd_kernel_plan_validate(plan: SimdKernelPlan) -> #ok | #err(SimdLowerError) {
               match plan.op {
                 #slpPackedBinOp(elem, _, lanes) -> {
                   min_l = simd_elem_lanes_128(elem);
-                  ok_l = (lanes == 2 || lanes == 4 || lanes == 8) && lanes >= min_l && lanes mod min_l == 0;
+                  ok_l = lanes is int[2, 4, 8] && lanes >= min_l && lanes mod min_l == 0;
                   if !ok_l { #err(#invalidSlpLanes(elem, lanes)) } else if lanes * simd_elem_bit_width(elem)
                     > profile.simd_lane_bits {
                     #err(

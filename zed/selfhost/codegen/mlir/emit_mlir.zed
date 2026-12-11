@@ -193,20 +193,20 @@ local merge_str_pass(xs: [Utf8String], run: int) -> [Utf8String] {
     initial pos = 0;
     initial .out: [Utf8String] = [];
     while pos < n;
-    mid = if pos + run < n then pos + run else n;
-    hi = if pos + 2 * run < n then pos + 2 * run else n;
-    out' = out.concat(merge_str_two(xs, pos, mid, hi));
+    mid = min(pos + run, n);
+    hi = min(pos + 2 * run, n);
+    out' = merge_str_into(out, xs, pos, mid, hi);
     pos' = hi;
   }.out
 }
 
-/// Merges two sorted string slices `xs[lo..mid]` and `xs[mid..hi]`.
-local merge_str_two(xs: [Utf8String], lo: int, mid: int, hi: int) -> [Utf8String] {
+/// Merges two sorted string slices `xs[lo..mid]` and `xs[mid..hi]` directly into [dst].
+local merge_str_into(dst: [Utf8String], xs: [Utf8String], lo: int, mid: int, hi: int) -> [Utf8String] {
   total = hi - lo;
   loop step {
     initial ia = lo;
     initial ib = mid;
-    initial .out: [Utf8String] = [];
+    initial .out = dst;
     while step < total;
     if ia < mid && ib < hi {
       sa = xs[ia] else #outOfBounds -> "";
@@ -274,7 +274,7 @@ emit_mlir_forks(p: MlirProgram) -> Utf8String {
 
 /// Emits one C++ fork dispatch wrapper function.
 local emit_one_fork(name: Utf8String, children: [int], n: int) -> Utf8String {
-  n_arr = if n > 1 then n else 1;
+  n_arr = max(n, 1);
   params = loop i {
     initial .out: [Utf8String] = [];
     while i < n;

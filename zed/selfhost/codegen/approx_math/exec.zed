@@ -76,7 +76,7 @@ local exec_approx_unary(
       }.acc;
       #ok(out)
     },
-    _ -> #err(#kernelMismatch(kernel.plan.symbol, expected_label)),
+    #bilinear(_) -> #err(#kernelMismatch(kernel.plan.symbol, expected_label)),
   }
 }
 
@@ -145,7 +145,9 @@ exec_bilinear_i64(kernel: CompiledApproxKernel, a: [int], b: [int]) -> #ok([int]
               #gaussComplexI64 -> eval_gauss_complex_i64_ref(ai, bi),
               #deGrooteQuatI64 -> eval_de_groote_quat_i64_ref(ai, bi),
               #karatsuba2LimbI64 -> eval_karatsuba_2limb_i64_ref(ai, bi),
-              _ -> eval_strassen_2x2_i64_ref(ai, bi),
+              (#strassenWinograd2x2I64
+              | #strassenWinograd2x2F64
+              | #strassenWinograd2x2F32) -> eval_strassen_2x2_i64_ref(ai, bi),
             };
             out' = loop j {
               initial .acc = out;
@@ -156,9 +158,11 @@ exec_bilinear_i64(kernel: CompiledApproxKernel, a: [int], b: [int]) -> #ok([int]
           #ok(res)
         },
       },
-      _ -> #err(#kernelMismatch(kernel.plan.symbol, "i64 bilinear kernel")),
+      (#f64 | #f32) -> #err(#kernelMismatch(kernel.plan.symbol, "i64 bilinear kernel")),
     },
-    _ -> #err(#kernelMismatch(kernel.plan.symbol, "i64 bilinear kernel")),
+    (#remezPoly(_) | #pwlLut(_) | #newtonRefine(_)) -> #err(
+      #kernelMismatch(kernel.plan.symbol, "i64 bilinear kernel"),
+    ),
   }
 }
 
@@ -186,7 +190,9 @@ exec_bilinear_f64(kernel: CompiledApproxKernel, a: [f64], b: [f64]) -> #ok([f64]
         },
       }
     },
-    _ -> #err(#kernelMismatch(kernel.plan.symbol, "StrassenWinograd2x2F64")),
+    (#remezPoly(_) | #pwlLut(_) | #newtonRefine(_)) -> #err(
+      #kernelMismatch(kernel.plan.symbol, "StrassenWinograd2x2F64"),
+    ),
   }
 }
 
@@ -214,6 +220,8 @@ exec_bilinear_f32(kernel: CompiledApproxKernel, a: [f64], b: [f64]) -> #ok([f64]
         },
       }
     },
-    _ -> #err(#kernelMismatch(kernel.plan.symbol, "StrassenWinograd2x2F32")),
+    (#remezPoly(_) | #pwlLut(_) | #newtonRefine(_)) -> #err(
+      #kernelMismatch(kernel.plan.symbol, "StrassenWinograd2x2F32"),
+    ),
   }
 }

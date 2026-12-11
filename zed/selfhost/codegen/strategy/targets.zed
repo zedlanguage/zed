@@ -344,7 +344,7 @@ struct TargetProfile {
 /// ## Returns
 /// `#ok` or `#err(reason)`.
 validate_speculation_policy(profile: TargetProfile) -> #ok | #err(Utf8String) {
-  is_hb = match profile.scheduler { #heartbeatWorkStealing -> true, _ -> false };
+  is_hb = profile.scheduler == #heartbeatWorkStealing;
   validate_speculation_fields(profile.speculation, is_hb, profile.tau_fork_us)
 }
 
@@ -358,7 +358,7 @@ validate_speculation_policy(profile: TargetProfile) -> #ok | #err(Utf8String) {
 /// `#ok` or `#err(SpeculativeRejectReason)`.
 evaluate_speculative_select(profile: TargetProfile, cand: SpeculativeSelectCandidate) -> #ok
   | #err(SpeculativeRejectReason) {
-  is_hb = match profile.scheduler { #heartbeatWorkStealing -> true, _ -> false };
+  is_hb = profile.scheduler == #heartbeatWorkStealing;
   evaluate_speculative_select_fields(profile.speculation, is_hb, profile.tau_fork_us, cand)
 }
 

@@ -255,7 +255,16 @@ pass_descriptor(pass: LoweringPassId) -> PassDescriptor = match pass {
   | #mlirScfVectorToLlvm
   | #mlirGpuToDeviceBinary
   | #mlirCryptosafeCtGuard) -> pass_desc_mlir(pass),
-  _ -> pass_desc_checked(pass),
+  (#emitHwFpuOps
+  | #emitParFork(_)
+  | #emitAffineStrideStep(_)
+  | #emitExactAffineXorSwizzle
+  | #secretBranchIfConvert
+  | #secretIndexedLookup
+  | #secretAbsorbingZeroShortCircuit
+  | #compileTimeTensorRankSearch
+  | #borderRankDegeneration
+  | #galacticMatmulCrossover(_)) -> pass_desc_checked(pass),
 };
 
 /// Concise builder for a [ConstructLoweringEntry].
@@ -293,14 +302,14 @@ local mk_entry(
 ///
 /// ## Returns
 /// Static pass array.
-local pipe_of(kind: int) -> [LoweringPassId] = match kind {
+local pipe_of(kind: int[0..=6]) -> [LoweringPassId] = match kind {
   0 -> [#clifPreopt, #clifIsleSelect, #clifRegalloc2Fastalloc, #clifFrameSlotLower, #clifAbiTailCall],
   1 -> [#clifEgraphMidEnd, #emitAffineStrideStep(true), #clifIsleSelect, #clifRegalloc2Backtrack],
   2 -> [#clifEgraphMidEnd, #emitExactAffineXorSwizzle, #clifIsleSelect, #clifRegalloc2Backtrack],
   3 -> [#emitParFork(30), #clifIsleSelect, #clifRegalloc2Backtrack, #clifAbiTailCall],
   4 -> [#mlirZirToLinalgScfArith, #mlirLinalgToGpu, #mlirScfVectorToLlvm, #mlirGpuToDeviceBinary],
   5 -> [#mlirZirToLinalgScfArith, #emitExactAffineXorSwizzle, #mlirLinalgTileToVector, #mlirScfVectorToLlvm],
-  _ -> [#mlirZirToLinalgScfArith, #mlirCryptosafeCtGuard, #mlirScfVectorToLlvm],
+  6 -> [#mlirZirToLinalgScfArith, #mlirCryptosafeCtGuard, #mlirScfVectorToLlvm],
 };
 
 /// Helper building first 6 construct lowering entries (`#fam`..`#parFork`).
@@ -436,7 +445,12 @@ local construct_entry_b(c: ZirConstruct) -> ConstructLoweringEntry {
 /// Complete [ConstructLoweringEntry].
 construct_lowering(construct: ZirConstruct) -> ConstructLoweringEntry = match construct {
   (#fam | #reindex | #fold | #gen | #parBool | #parFork) -> construct_entry_a(construct),
-  _ -> construct_entry_b(construct),
+  (#dagSchedule
+  | #zirLayoutAffine
+  | #zirLayoutSwizzled
+  | #fixedQuantBilinear
+  | #cryptosafeCt
+  | #perceusRcTrmcReuse) -> construct_entry_b(construct),
 };
 
 /// Folds a slice of passes into [h] matching Rust `catalog_digest`.

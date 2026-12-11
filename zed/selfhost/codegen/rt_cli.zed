@@ -129,8 +129,8 @@ decode_grant_table(base: PortCaps, bytes: [int]) -> #none | #some(PortCaps) {
       },
       #some(p) -> {
         (val, pos1) = p;
-        if tag == 114 {
-          match port_caps_allow_read(caps, val) {
+        match tag {
+          114 -> match port_caps_allow_read(caps, val) {
             #err(_) -> {
               ok' = false;
             },
@@ -138,9 +138,8 @@ decode_grant_table(base: PortCaps, bytes: [int]) -> #none | #some(PortCaps) {
               caps' = c2;
               pos' = pos1;
             },
-          };
-        } else if tag == 119 {
-          match port_caps_allow_write(caps, val) {
+          },
+          119 -> match port_caps_allow_write(caps, val) {
             #err(_) -> {
               ok' = false;
             },
@@ -148,9 +147,8 @@ decode_grant_table(base: PortCaps, bytes: [int]) -> #none | #some(PortCaps) {
               caps' = c2;
               pos' = pos1;
             },
-          };
-        } else if tag == 101 {
-          match port_caps_allow_env(caps, val) {
+          },
+          101 -> match port_caps_allow_env(caps, val) {
             #err(_) -> {
               ok' = false;
             },
@@ -158,9 +156,8 @@ decode_grant_table(base: PortCaps, bytes: [int]) -> #none | #some(PortCaps) {
               caps' = c2;
               pos' = pos1;
             },
-          };
-        } else if tag == 112 {
-          match decode_proc_grant(bytes, pos1, val) {
+          },
+          112 -> match decode_proc_grant(bytes, pos1, val) {
             #none -> {
               ok' = false;
             },
@@ -169,9 +166,10 @@ decode_grant_table(base: PortCaps, bytes: [int]) -> #none | #some(PortCaps) {
               caps' = port_caps_allow_proc_spawn(caps, grant);
               pos' = pos2;
             },
-          };
-        } else {
-          ok' = false;
+          },
+          _ -> {
+            ok' = false;
+          },
         };
       },
     };

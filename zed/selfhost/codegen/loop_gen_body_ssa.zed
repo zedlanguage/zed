@@ -305,11 +305,11 @@ bin_bounds(op: BodyBinOp, a: IntBounds, b: IntBounds) -> IntBounds {
       p1 = a.lo * b.hi;
       p2 = a.hi * b.lo;
       p3 = a.hi * b.hi;
-      m1 = if p0 < p1 then p0 else p1;
-      m2 = if p2 < p3 then p2 else p3;
-      x1 = if p0 > p1 then p0 else p1;
-      x2 = if p2 > p3 then p2 else p3;
-      IntBounds(lo: if m1 < m2 then m1 else m2, hi: if x1 > x2 then x1 else x2)
+      m1 = min(p0, p1);
+      m2 = min(p2, p3);
+      x1 = max(p0, p1);
+      x2 = max(p2, p3);
+      IntBounds(lo: min(m1, m2), hi: max(x1, x2))
     },
   }
 }

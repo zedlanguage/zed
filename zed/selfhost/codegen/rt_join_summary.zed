@@ -54,20 +54,21 @@ local classify_carrier(heap: RtHeap, w: Word) -> #none | #some(NumCarrier) = mat
 /// Pair `(updated_heap, identity_word)`.
 local empty_slice_identity(heap: RtHeap, at: AtomTable, xs: [Word], hint: int) -> (RtHeap, Word) {
   neg_zero_bits = shl(1, 63);
-  if hint == 1 { (heap, word_int(0)) } else if hint == 2 {
-    (heap, Word(tag: tag_f64(), payload: neg_zero_bits))
-  } else if hint == 3 {
-    match try_rat_to_word(heap, 0, 1) { #rtErr(_) -> (heap, word_atom(at.alloc_failed)), pair -> pair }
-  } else if xs.len == 0 { (heap, word_int(0)) } else {
-    match classify_carrier(heap, xs[0] else #outOfBounds -> word_unit()) {
-      #some(#intCarrier) -> (heap, word_int(0)),
-      #some(#f64Carrier) -> (heap, Word(tag: tag_f64(), payload: neg_zero_bits)),
-      #some(#ratCarrier) -> match try_rat_to_word(heap, 0, 1) {
-        #rtErr(_) -> (heap, word_atom(at.alloc_failed)),
-        pair -> pair,
-      },
-      #none -> (heap, word_atom(at.type_mismatch)),
-    }
+  match hint {
+    1 -> (heap, word_int(0)),
+    2 -> (heap, Word(tag: tag_f64(), payload: neg_zero_bits)),
+    3 -> match try_rat_to_word(heap, 0, 1) { #rtErr(_) -> (heap, word_atom(at.alloc_failed)), pair -> pair },
+    _ -> if xs.len == 0 { (heap, word_int(0)) } else {
+      match classify_carrier(heap, xs[0] else #outOfBounds -> word_unit()) {
+        #some(#intCarrier) -> (heap, word_int(0)),
+        #some(#f64Carrier) -> (heap, Word(tag: tag_f64(), payload: neg_zero_bits)),
+        #some(#ratCarrier) -> match try_rat_to_word(heap, 0, 1) {
+          #rtErr(_) -> (heap, word_atom(at.alloc_failed)),
+          pair -> pair,
+        },
+        #none -> (heap, word_atom(at.type_mismatch)),
+      }
+    },
   }
 }
 
@@ -81,8 +82,8 @@ local empty_slice_identity(heap: RtHeap, at: AtomTable, xs: [Word], hint: int) -
 /// `gcd(a, b) >= 1` when `a > 0 || b > 0`.
 local gcd_nonneg(a: int, b: int) -> int {
   loop {
-    initial .x = if a < 0 then -a else a;
-    initial y = if b < 0 then -b else b;
+    initial .x = abs(a);
+    initial y = abs(b);
     while y > 0;
     rem = x mod y else #divByZero -> 0;
     x' = y;

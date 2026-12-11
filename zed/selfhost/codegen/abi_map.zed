@@ -55,7 +55,11 @@ val_repr_clif_types(r: ValRepr) -> [ClifType] = match r {
 };
 
 /// Returns the number of SSA registers occupied by [r] (`0`, `1`, or `2`).
-val_repr_reg_count(r: ValRepr) -> int = match r { #unboxedUnit -> 0, #boxedWord -> 2, _ -> 1 };
+val_repr_reg_count(r: ValRepr) -> int = match r {
+  #unboxedUnit -> 0,
+  #boxedWord -> 2,
+  (#unboxedBool | #unboxedI64 | #unboxedF32 | #unboxedF64 | #unboxedAtom) -> 1,
+};
 
 /// Appends the CLIF types of [r] onto [out].
 val_repr_push_types(out: [ClifType], r: ValRepr) -> [ClifType] {

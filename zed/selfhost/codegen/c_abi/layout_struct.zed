@@ -260,12 +260,9 @@ local place_struct_field(
     #err(e) -> #err(e),
     #ok -> {
       ea = match field.explicit_align { #none -> 1, #some(a) -> a };
-      nat_align = if flay.align > ea then flay.align else ea;
-      eff_align = match def.attr.pack {
-        #some(p) -> if nat_align < p then nat_align else p,
-        #none -> nat_align,
-      };
-      max_a = if st0.max_align > eff_align then st0.max_align else eff_align;
+      nat_align = max(flay.align, ea);
+      eff_align = match def.attr.pack { #some(p) -> min(nat_align, p), #none -> nat_align };
+      max_a = max(st0.max_align, eff_align);
       st = st0 with { max_align = max_a };
       match field.bit_width {
         #some(bit_w) -> match validate_bit_field_req(spec, arena, field, bit_w) {

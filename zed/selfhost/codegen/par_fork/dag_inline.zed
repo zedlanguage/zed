@@ -30,7 +30,8 @@ dag_plan_topo_order(plan: DagSchedulePlan) -> [int] {
     v = e.to_chunk;
     if u >= 0 && u < n && v >= 0 && v < n {
       row = adj[u] else #outOfBounds -> empty_row;
-      adj' = adj.set(u, row.push(v)) else #outOfBounds -> empty_tbl;
+      adj1 = adj.set(u, empty_row) else #outOfBounds -> empty_tbl;
+      adj' = adj1.set(u, row.push(v)) else #outOfBounds -> empty_tbl;
       indeg' = set_int(indeg, v, (indeg[v] else #outOfBounds -> 0) + 1);
     };
   };

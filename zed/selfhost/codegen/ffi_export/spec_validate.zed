@@ -201,7 +201,10 @@ local validate_param_contract(f: ExportFnSpec, p: ExportParam, param_names: Map(
 /// Validates return mode invariants including mandatory DLPack read-only enforcement.
 local validate_return_mode(f: ExportFnSpec, param_names: Map(Utf8String, bool)) -> #ok
   | #err(FfiExportError) {
-  is_dl_ret = match f.ret_mode { #dlPackReadOnlyTensor(_) -> true, _ -> false };
+  is_dl_ret = match f.ret_mode {
+    #dlPackReadOnlyTensor(_) -> true,
+    (#directValue | #contiguousDagArena) -> false,
+  };
   if f.kind == #dlPackExport && !is_dl_ret {
     #err(#invalidDlPackSpec(f.c_symbol, "dlpack export must return DlPackReadOnlyTensor"))
   } else {
@@ -220,7 +223,7 @@ local validate_return_mode(f: ExportFnSpec, param_names: Map(Utf8String, bool)) 
           } else { #ok },
         }
       },
-      _ -> #ok,
+      (#directValue | #contiguousDagArena) -> #ok,
     }
   }
 }
@@ -326,7 +329,7 @@ validate_module_spec(arena: CTypeArena, spec: ExportModuleSpec) -> #ok | #err(Ff
       initial .hit = false;
       while i < spec.version.byte_len && !hit;
       b = spec.version.byte_at(i) else #outOfBounds -> 0;
-      if b < 32 || b == 34 || b == 92 || b > 126 {
+      if b is not int[32..=33, 35..=91, 93..=126] {
         hit' = true;
       };
     }.hit;

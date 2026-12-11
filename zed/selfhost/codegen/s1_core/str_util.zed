@@ -7,25 +7,25 @@ import zir.arr.{get_int, get_str};
 import codegen.s1_core.bytes_util.{nibble_hex};
 
 /// Returns `true` iff [b] is an ASCII uppercase letter `'A'..'Z'`.
-is_ascii_upper(b: int) -> bool = b >= 65 && b <= 90;
+is_ascii_upper(b: int) -> bool = b is int[65..=90];
 
 /// Returns `true` iff [b] is an ASCII lowercase letter `'a'..'z'`.
-is_ascii_lower(b: int) -> bool = b >= 97 && b <= 122;
+is_ascii_lower(b: int) -> bool = b is int[97..=122];
 
 /// Returns `true` iff [b] is an ASCII letter `'A'..'Z'` or `'a'..'z'`.
-is_ascii_alpha(b: int) -> bool = is_ascii_upper(b) || is_ascii_lower(b);
+is_ascii_alpha(b: int) -> bool = b is int[65..=90, 97..=122];
 
 /// Returns `true` iff [b] is an ASCII digit `'0'..'9'`.
-is_ascii_digit(b: int) -> bool = b >= 48 && b <= 57;
+is_ascii_digit(b: int) -> bool = b is int[48..=57];
 
 /// Returns `true` iff [b] is an ASCII alphanumeric character.
-is_ascii_alnum(b: int) -> bool = is_ascii_alpha(b) || is_ascii_digit(b);
+is_ascii_alnum(b: int) -> bool = b is int[48..=57, 65..=90, 97..=122];
 
 /// Returns `true` iff [b] is a valid C identifier start character (`[A-Za-z_]`).
-is_c_ident_start(b: int) -> bool = is_ascii_alpha(b) || b == 95;
+is_c_ident_start(b: int) -> bool = b is int[65..=90, 95, 97..=122];
 
 /// Returns `true` iff [b] is a valid C identifier continuation character (`[A-Za-z0-9_]`).
-is_c_ident_continue(b: int) -> bool = is_ascii_alnum(b) || b == 95;
+is_c_ident_continue(b: int) -> bool = b is int[48..=57, 65..=90, 95, 97..=122];
 
 /// Returns `true` iff [s] starts with [prefix].
 str_starts_with(s: Utf8String, prefix: Utf8String) -> bool {
@@ -97,7 +97,7 @@ str_contains(haystack: Utf8String, needle: Utf8String) -> bool = match str_find(
 str_cmp(a: Utf8String, b: Utf8String) -> int {
   la = a.byte_len;
   lb = b.byte_len;
-  n = if la < lb then la else lb;
+  n = min(la, lb);
   diff = loop i {
     initial .res = 0;
     while i < n && res == 0;
@@ -129,8 +129,8 @@ str_to_upper_ascii(s: Utf8String) -> Utf8String {
     initial .out = "";
     while i < n;
     b = s.byte_at(i) else #outOfBounds -> 0;
-    u = if b >= 97 && b <= 122 then b - 32 else b;
-    ch = if u >= 0 && u <= 127 then from_codepoint(u) else "?";
+    u = if b is int[97..=122] then b - 32 else b;
+    ch = if u is int[0..=127] then from_codepoint(u) else "?";
     out' = out ++ ch;
   }.out
 }
@@ -142,7 +142,7 @@ fmt_hex_u32(val: int) -> Utf8String {
     initial .out = "0x";
     while i < 8;
     shift = (7 - i) * 4;
-    s = if shift < 0 then 0 else shift;
+    s = max(shift, 0);
     nib = bitAnd(shr(u, s), 15);
     out' = out ++ nibble_hex(nib);
   }.out
@@ -156,7 +156,7 @@ fmt_hex_u64(val: int) -> Utf8String {
     initial .out = "0x";
     while i < 16;
     shift = (15 - i) * 4;
-    s = if shift < 0 then 0 else shift;
+    s = max(shift, 0);
     nib = bitAnd(shr(u, s), 15);
     out' = out ++ nibble_hex(nib);
   }.out
@@ -185,17 +185,17 @@ binary_search_int(sorted: [int], target: int) -> int | #none {
   if r < 0 then #none else r
 }
 
-/// Merges two ascending sorted string slices `[a]` and `[b]` in `O(|a| + |b|)`.
-local merge_strs(a: [Utf8String], b: [Utf8String]) -> [Utf8String] {
-  total = a.len + b.len;
+/// Merges sorted string runs `xs[lo..mid]` and `xs[mid..hi]` directly into [dst] in `O(hi - lo)`.
+local merge_strs_into(dst: [Utf8String], xs: [Utf8String], lo: int, mid: int, hi: int) -> [Utf8String] {
+  total = hi - lo;
   loop step {
-    initial ia = 0;
-    initial ib = 0;
-    initial .out: [Utf8String] = [];
+    initial ia = lo;
+    initial ib = mid;
+    initial .out = dst;
     while step < total;
-    if ia < a.len && ib < b.len {
-      va = get_str(a, ia, "");
-      vb = get_str(b, ib, "");
+    if ia < mid && ib < hi {
+      va = get_str(xs, ia, "");
+      vb = get_str(xs, ib, "");
       if str_cmp(va, vb) <= 0 {
         ia' = ia + 1;
         out' = out.push(va);
@@ -203,25 +203,13 @@ local merge_strs(a: [Utf8String], b: [Utf8String]) -> [Utf8String] {
         ib' = ib + 1;
         out' = out.push(vb);
       };
-    } else if ia < a.len {
-      out' = out.push(get_str(a, ia, ""));
+    } else if ia < mid {
+      out' = out.push(get_str(xs, ia, ""));
       ia' = ia + 1;
     } else {
-      out' = out.push(get_str(b, ib, ""));
+      out' = out.push(get_str(xs, ib, ""));
       ib' = ib + 1;
     };
-  }.out
-}
-
-/// Extracts half-open string slice `xs[lo..hi]`.
-local slice_strs(xs: [Utf8String], start: int, end: int) -> [Utf8String] {
-  lo = if start < 0 then 0 else start;
-  hi = if end > xs.len then xs.len else end;
-  len = if hi > lo then hi - lo else 0;
-  loop i {
-    initial .out: [Utf8String] = [];
-    while i < len;
-    out' = out.push(get_str(xs, lo + i, ""));
   }.out
 }
 
@@ -237,16 +225,9 @@ sort_strs(xs: [Utf8String]) -> [Utf8String] {
         initial pos = 0;
         initial .built: [Utf8String] = [];
         while pos < n;
-        mid = if pos + width < n then pos + width else n;
-        end = if pos + width * 2 < n then pos + width * 2 else n;
-        left = slice_strs(cur, pos, mid);
-        right = slice_strs(cur, mid, end);
-        merged = merge_strs(left, right);
-        built' = loop j {
-          initial .acc = built;
-          while j < merged.len;
-          acc' = acc.push(get_str(merged, j, ""));
-        }.acc;
+        mid = min(pos + width, n);
+        end = min(pos + width * 2, n);
+        built' = merge_strs_into(built, cur, pos, mid, end);
         pos' = end;
       }.built;
       cur' = next_cur;

@@ -50,7 +50,7 @@ reg_allocator_new() -> RegAllocator = RegAllocator(int_used: 0, fp_used: 0, win_
 /// Reserves a stack slot for `(size, align)` rounded to `slot_min`.
 local alloc_stack(regs: RegAllocator, size: int, align: int, slot_min: int) -> #ok((RegAllocator, int))
   | #err(CLayoutError) {
-  eff_a = if align > slot_min then align else slot_min;
+  eff_a = max(align, slot_min);
   match align_up_checked(regs.stack_offset, eff_a) {
     #none -> #err(#sizeOverflow("stack argument area")),
     off -> match align_up_checked(size, slot_min) {
@@ -223,7 +223,7 @@ local classify_win64_param(
 ) -> #ok((RegAllocator, ParamPassing)) | #err(CLayoutError) {
   is_fp = !is_agg
     && match ty_opt { #prim(#f32) -> true, #prim(#f64) -> true, #prim(#longDouble) -> true, _ -> false };
-  pow2_sz = layout.size == 1 || layout.size == 2 || layout.size == 4 || layout.size == 8;
+  pow2_sz = layout.size is int[1, 2, 4, 8];
   fits_by_val = !is_agg || pow2_sz;
   if !fits_by_val {
     if regs.win_slot < 4 {

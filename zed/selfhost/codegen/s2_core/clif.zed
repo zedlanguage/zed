@@ -199,6 +199,16 @@ local sim_obj_children(obj: SimObj) -> [Word] {
   }
 }
 
+/// Appends all [items] onto worklist [stk] in `O(|items|)` preserving `RC=1` in-place reuse.
+local push_words(stk: [Word], items: [Word]) -> [Word] {
+  def_w = Word(tag: 0, payload: 0);
+  loop i {
+    initial .acc = stk;
+    while i < items.len;
+    acc' = acc.push(items[i] else #outOfBounds -> def_w);
+  }.acc
+}
+
 /// Iteratively decrements the RC of [w], freeing reachable dead subgraphs without recursion.
 sim_dec_rc(h: SimHeap, w: Word) -> SimHeap {
   empty_w: [Word] = [];
@@ -221,7 +231,7 @@ sim_dec_rc(h: SimHeap, w: Word) -> SimHeap {
           kids = sim_obj_children(sl.obj);
           freed = SimSlot(rc: 0, atomic: false, obj: #freed);
           heap' = SimHeap(slots: set_slot(heap.slots, idx, freed), live_count: heap.live_count - 1);
-          stk' = rest.concat(kids);
+          stk' = push_words(rest, kids);
         };
       },
     };

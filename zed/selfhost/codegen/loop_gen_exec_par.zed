@@ -30,7 +30,11 @@ exec_stencil_2d_jit(kernel: CompiledLoopKernel, rows: int, cols: int, init: [int
         #err(#invalidSpec(msg))
       } else { eval_stencil_2d_ref(rows, cols, init, steps) }
     },
-    _ -> #err(#invalidSpec("exec_stencil_2d_jit requires Unswitched1DStencil kernel")),
+    (#directRingBuffer(_, _, _, _)
+    | #skewed2DWavefront(_, _, _)
+    | #parallelPatchUpdate(_, _, _, _, _)) -> #err(
+      #invalidSpec("exec_stencil_2d_jit requires Unswitched1DStencil kernel"),
+    ),
   }
 }
 
@@ -47,7 +51,9 @@ exec_edit_distance_jit(kernel: CompiledLoopKernel, a: [int], b: [int]) -> #ok(in
         }
       }
     },
-    _ -> #err(#invalidSpec("kernel is not Skewed2DWavefront")),
+    (#directRingBuffer(_, _, _, _)
+    | #unswitched1DStencil(_, _, _, _, _)
+    | #parallelPatchUpdate(_, _, _, _, _)) -> #err(#invalidSpec("kernel is not Skewed2DWavefront")),
   }
 }
 
@@ -58,6 +64,8 @@ exec_parallel_patch_jit(kernel: CompiledLoopKernel, input: [int]) -> #ok([int]) 
       #some(body) -> eval_parallel_patch_body_ref(body, input),
       #none -> eval_parallel_patch_ref(input, scale, bias, fov),
     },
-    _ -> #err(#invalidSpec("kernel is not ParallelPatchUpdate")),
+    (#directRingBuffer(_, _, _, _)
+    | #unswitched1DStencil(_, _, _, _, _)
+    | #skewed2DWavefront(_, _, _)) -> #err(#invalidSpec("kernel is not ParallelPatchUpdate")),
   }
 }

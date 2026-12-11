@@ -156,7 +156,7 @@ probe_c_abi_composites() -> Utf8String {
     #err(_) -> 0,
   };
   al_ok = match c_abi_inspect_arena(a11, t_al, #sysVAmd64, #c11, 32) {
-    #ok((lay, _, aligned, _, _)) -> if lay.align == 16 && aligned == true then 1 else 0,
+    #ok((lay, _, aligned, _, _)) -> if lay.align == 16 && (aligned else #none -> false) then 1 else 0,
     #err(_) -> 0,
   };
   fmt_int(u_sz) ++ ":" ++ fmt_int(p_sz) ++ ":" ++ fmt_int(al_ok)

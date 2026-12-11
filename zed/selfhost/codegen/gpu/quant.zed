@@ -57,14 +57,8 @@ quant_carrier_info(carrier: QuantCarrier) -> QuantCarrierInfo {
     #e8m0 -> (8, 8, 0, 127),
   };
   storage_only = match carrier {
-    #i1 -> true,
-    #i2 -> true,
-    #i4 -> true,
-    #fp4E2m1 -> true,
-    #fp6E2m3 -> true,
-    #fp6E3m2 -> true,
-    #e8m0 -> true,
-    _ -> false,
+    (#i1 | #i2 | #i4 | #fp4E2m1 | #fp6E2m3 | #fp6E3m2 | #e8m0) -> true,
+    (#i8 | #fixed | #uFixed | #fp8E4m3Fn | #fp8E4m3Fnuz | #fp8E5m2 | #fp8E5m2Fnuz | #fp16 | #bf16) -> false,
   };
   is_cdna3_fnuz = carrier == #fp8E4m3Fnuz || carrier == #fp8E5m2Fnuz;
   cryptosafe_ok = carrier == #fixed || carrier == #uFixed;
@@ -116,14 +110,14 @@ lookup_quant_carrier_o1(seed: int) -> int = match bitAnd(seed, 15) {
   12 -> 124,
   13 -> 31,
   14 -> 143,
-  _ -> 136,
+  15 -> 136,
 };
 
 /// Packs two signed 4-bit integers (`-8..=7`) into one byte (`lo` low nibble, `hi` high nibble).
 pack_i4_pair(lo: int, hi: int) -> #ok(int) | #err(TiledGpuError) {
-  if lo < -8 || lo > 7 || hi < -8 || hi > 7 { #err(#quantPolicyRejected("i4 value outside [-8, 7]")) } else {
-    #ok(bitOr(bitAnd(lo, 15), shl(bitAnd(hi, 15), 4)))
-  }
+  if lo is not int[-8..=7] || hi is not int[-8..=7] {
+    #err(#quantPolicyRejected("i4 value outside [-8, 7]"))
+  } else { #ok(bitOr(bitAnd(lo, 15), shl(bitAnd(hi, 15), 4))) }
 }
 
 /// Unpacks one signed 4-bit integer (`-8..=7`) from [byte] (`hi == false` -> low nibble).

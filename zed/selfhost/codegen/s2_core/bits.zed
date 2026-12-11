@@ -97,8 +97,8 @@ i64_wrapping_rem_euclid(a: int, b: int) -> int {
 i64_trunc_div(a: int, b: int) -> int {
   if b == 0 { 0 } else if a == i64_min() && b == -1 { i64_min() } else {
     neg = a < 0 != b < 0;
-    aa = if a < 0 then -a else a;
-    bb = if b < 0 then -b else b;
+    aa = abs(a);
+    bb = abs(b);
     q = aa div bb else #divByZero -> 0;
     if neg then i64_wrap(-q) else i64_wrap(q)
   }
@@ -245,10 +245,10 @@ str_contains(hay: Utf8String, needle: Utf8String) -> bool {
 }
 
 /// Returns `true` iff byte [b] is an ASCII letter or underscore.
-is_ascii_ident_start(b: int) -> bool = b >= 65 && b <= 90 || b >= 97 && b <= 122 || b == 95;
+is_ascii_ident_start(b: int) -> bool = b is int[65..=90, 95, 97..=122];
 
 /// Returns `true` iff byte [b] is an ASCII alphanumeric or underscore.
-is_ascii_ident_char(b: int) -> bool = is_ascii_ident_start(b) || b >= 48 && b <= 57;
+is_ascii_ident_char(b: int) -> bool = b is int[48..=57, 65..=90, 95, 97..=122];
 
 /// Returns `true` iff [s] is non-empty and every byte satisfies `is_ascii_ident_char`.
 str_is_ascii_ident(s: Utf8String) -> bool {
@@ -284,9 +284,8 @@ u64_to_hex16(v: int) -> Utf8String {
     initial .out = "";
     while i < 16;
     sh = (15 - i) * 4;
-    nib = if sh >= 0 then bitAnd(shr(u, sh), 15) else 0;
-    d = if nib >= 0 && nib <= 15 then hex_nibble(nib) else "0";
-    out' = out ++ d;
+    nib = bitAnd(shr(u, max(sh, 0)), 15);
+    out' = out ++ hex_nibble(nib);
   }.out
 }
 
@@ -313,20 +312,20 @@ local merge_pair_pass(xs: [(int, int)], run: int) -> [(int, int)] {
     initial pos = 0;
     initial .out: [(int, int)] = [];
     while pos < n;
-    mid = if pos + run < n then pos + run else n;
-    hi = if pos + 2 * run < n then pos + 2 * run else n;
-    out' = out.concat(merge_pair_two(xs, pos, mid, hi));
+    mid = min(pos + run, n);
+    hi = min(pos + 2 * run, n);
+    out' = merge_pair_into(out, xs, pos, mid, hi);
     pos' = hi;
   }.out
 }
 
-/// Merges sorted `(key, val)` slices `xs[lo..mid]` and `xs[mid..hi]`.
-local merge_pair_two(xs: [(int, int)], lo: int, mid: int, hi: int) -> [(int, int)] {
+/// Merges sorted `(key, val)` slices `xs[lo..mid]` and `xs[mid..hi]` directly into [dst].
+local merge_pair_into(dst: [(int, int)], xs: [(int, int)], lo: int, mid: int, hi: int) -> [(int, int)] {
   total = hi - lo;
   loop step {
     initial ia = lo;
     initial ib = mid;
-    initial .out: [(int, int)] = [];
+    initial .out = dst;
     while step < total;
     if ia < mid && ib < hi {
       pa = xs[ia] else #outOfBounds -> (0, 0);

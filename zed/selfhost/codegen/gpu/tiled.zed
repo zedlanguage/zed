@@ -35,10 +35,7 @@ type SpirvTiledKind = #tiledGemmF32
 
 /// Validates `TiledKernelSpec` tile dimensions, padding, reduction workgroup, and SMEM cap.
 validate_kernel_spec(spec: TiledKernelSpec, arch: GpuArch) -> #ok(int) | #err(TiledGpuError) {
-  valid_reduce = spec.block_reduce_threads == 32
-    || spec.block_reduce_threads == 64
-    || spec.block_reduce_threads == 128
-    || spec.block_reduce_threads == 256;
+  valid_reduce = spec.block_reduce_threads is int[32, 64, 128, 256];
   if spec.tile_m < 4
     || spec.tile_m > 32
     || spec.tile_n < 4

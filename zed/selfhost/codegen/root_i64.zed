@@ -36,7 +36,12 @@ init_root_i64_sig(ovf_out_param: bool) -> ClifSignature {
 
 /// Evaluates checked signed 64-bit arithmetic for one binary `RootI64Op`, returning `(val, overflowed)`.
 checked_i64_binop_eval(op: RootI64Op, a: int, b: int) -> (int, bool) {
-  wide = match op { #addI64(_, _) -> a + b, #subI64(_, _) -> a - b, #mulI64(_, _) -> a * b, _ -> 0 };
+  wide = match op {
+    #addI64(_, _) -> a + b,
+    #subI64(_, _) -> a - b,
+    #mulI64(_, _) -> a * b,
+    (#constI64(_) | #constBool(_)) -> 0,
+  };
   (wide, wide < I64_MIN || wide > I64_MAX)
 }
 

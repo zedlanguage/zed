@@ -122,9 +122,9 @@ skew_checked_total_waves(sched: SkewSchedule2D, rows: int, cols: int) -> #ok(int
 
 /// Splits `0..len` into `(left, middle, right)` boundary-unswitched intervals.
 tile_middle_unswitch_boundaries(len: int, left_halo: int, right_halo: int) -> UnswitchedRegions1D {
-  left_end = if left_halo < len then left_halo else len;
-  raw_right = if len > right_halo then len - right_halo else 0;
-  right_start = if raw_right > left_end then raw_right else left_end;
+  left_end = min(left_halo, len);
+  raw_right = max(len - right_halo, 0);
+  right_start = max(raw_right, left_end);
   UnswitchedRegions1D(left_end:, right_start:, len:, left_halo:, right_halo:)
 }
 
@@ -149,8 +149,7 @@ edit_distance_memo_pull(a: [int], b: [int]) -> int {
         up = (prev[c] else #outOfBounds -> 0) + 1;
         left = (cur[c - 1] else #outOfBounds -> 0) + 1;
         diag = (prev[c - 1] else #outOfBounds -> 0) + cost;
-        m1 = if up < left then up else left;
-        if m1 < diag then m1 else diag
+        min(min(up, left), diag)
       };
       cur' = set_int(cur, c, val);
     }.cur;

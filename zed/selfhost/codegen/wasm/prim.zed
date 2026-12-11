@@ -58,50 +58,71 @@ local emit_sequence(st: WasmFuncState, p: PrimOp, a: [ValueId], out: ValueId) ->
   wf_get(s2, out)
 }
 
-/// Inserts `(key, kv_pair)` into ascending-key sorted array `entries` (`O(k)` per field).
-///
-/// ## Params
-/// - [entries]: Sorted `(sym_raw, key_vid, val_vid)` entries.
-/// - [key]: Field `SymId.raw`.
-/// - [kv]: Key `ValueId`.
-/// - [vv]: Value `ValueId`.
-///
-/// ## Returns
-/// Updated sorted entries (replacing on duplicate key like `BTreeMap::insert`).
-local insert_sorted_field(entries: [(int, ValueId, ValueId)], key: int, kv: ValueId, vv: ValueId) -> [(
-  int,
-  ValueId,
-  ValueId,
-)] {
-  r = loop i {
-    initial .out: [(int, ValueId, ValueId)] = [];
-    initial .placed = false;
-    while i < entries.len;
-    e = entries[i] else #outOfBounds -> (0, 0, 0);
-    (ek, ekv, evv) = e;
-    if !placed && key < ek {
-      out' = out.push((key, kv, vv)).push((ek, ekv, evv));
-      placed' = true;
-    } else if !placed && key == ek {
-      out' = out.push((key, kv, vv));
-      placed' = true;
+/// Merges sorted `(sym_raw, key_vid, val_vid)` runs `xs[lo..mid]` and `xs[mid..hi]` stably into [dst].
+local merge_fields_into(
+  dst: [(int, ValueId, ValueId)],
+  xs: [(int, ValueId, ValueId)],
+  lo: int,
+  mid: int,
+  hi: int,
+) -> [(int, ValueId, ValueId)] {
+  loop {
+    initial .out = dst;
+    initial i = lo;
+    initial j = mid;
+    while i < mid || j < hi;
+    if i >= mid {
+      out' = out.push(xs[j] else #outOfBounds -> (0, 0, 0));
+      j' = j + 1;
+    } else if j >= hi {
+      out' = out.push(xs[i] else #outOfBounds -> (0, 0, 0));
+      i' = i + 1;
     } else {
-      out' = out.push((ek, ekv, evv));
+      a = xs[i] else #outOfBounds -> (0, 0, 0);
+      b = xs[j] else #outOfBounds -> (0, 0, 0);
+      if a[0] <= b[0] {
+        out' = out.push(a);
+        i' = i + 1;
+      } else {
+        out' = out.push(b);
+        j' = j + 1;
+      };
     };
+  }.out
+}
+
+/// Stably sorts record fields ascending by `SymId.raw` in `O(k log k)` and deduplicates (last write wins).
+local sort_dedup_fields(xs: [(int, ValueId, ValueId)]) -> [(int, ValueId, ValueId)] {
+  n = xs.len;
+  sorted = if n <= 1 { xs } else {
+    loop {
+      initial .cur = xs;
+      initial width = 1;
+      while width < n;
+      cur' = loop {
+        initial .out: [(int, ValueId, ValueId)] = [];
+        initial lo = 0;
+        while lo < n;
+        mid = min(lo + width, n);
+        hi = min(lo + width * 2, n);
+        out' = merge_fields_into(out, cur, lo, mid, hi);
+        lo' = hi;
+      }.out;
+      width' = width * 2;
+    }.cur
   };
-  if r.placed then r.out else r.out.push((key, kv, vv))
+  loop i {
+    initial .out: [(int, ValueId, ValueId)] = [];
+    while i < sorted.len;
+    e = sorted[i] else #outOfBounds -> (0, 0, 0);
+    is_last = i + 1 == sorted.len || (sorted[i + 1] else #outOfBounds -> (0, 0, 0))[0] != e[0];
+    if is_last {
+      out' = out.push(e);
+    };
+  }.out
 }
 
 /// Lowers `PrimOp::RecordMake`, sorting fields canonically by ascending `SymId`.
-///
-/// ## Params
-/// - [zir]: ZIR module.
-/// - [st]: Function state.
-/// - [a]: Alternating `(key_atom, val)` inputs.
-/// - [out]: Output `ValueId`.
-///
-/// ## Returns
-/// `#ok(updated_state)` or `#err(WasmLowerError)`.
 local emit_record(zir: ZirModule, st: WasmFuncState, a: [ValueId], out: ValueId) -> #ok(WasmFuncState)
   | #err(WasmLowerError) {
   if a.len mod 2 != 0 { #err(#invalid("unpaired record key")) } else {
@@ -124,15 +145,16 @@ local emit_record(zir: ZirModule, st: WasmFuncState, a: [ValueId], out: ValueId)
           bad' = true;
         },
         #some(kraw) -> {
-          ent' = insert_sorted_field(ent, kraw, kv, vv);
+          ent' = ent.push((kraw, kv, vv));
         },
       };
     };
     if res.bad { #err(#invalid("record field must be a constant atom")) } else {
+      sorted = sort_dedup_fields(res.ent);
       flat = loop i {
         initial .vs: [ValueId] = [];
-        while i < res.ent.len;
-        e = res.ent[i] else #outOfBounds -> (0, 0, 0);
+        while i < sorted.len;
+        e = sorted[i] else #outOfBounds -> (0, 0, 0);
         (_k, kv, vv) = e;
         vs' = vs.push(kv).push(vv);
       }.vs;

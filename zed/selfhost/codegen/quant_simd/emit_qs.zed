@@ -104,11 +104,14 @@ inspect_quant_kernel_codegen(plan: QuantKernelPlan, opt: OptLevel) -> #ok(QuantC
       prof = target_profile(plan.target);
       vcode = match plan.op {
         #int8WideDot(mode, _) -> if prof.has_vnni_sdot {
-          match mode { #signedUnsigned -> "vpdpbusd\nret\n", _ -> "sdot\nret\n" }
+          match mode {
+            #signedUnsigned -> "vpdpbusd\nret\n",
+            (#signedSigned | #unsignedUnsigned) -> "sdot\nret\n",
+          }
         } else { "pmaddwd\nret\n" },
         #binaryI1XnorDot -> "pxor\npopcnt\nret\n",
         #fixedSimdBinOp(_, _, _) -> "paddw\nret\n",
-        _ -> "pshufb\nret\n",
+        (#ternaryT158LutDot(_) | #quantLutDot(_) | #quantLutMatvec(_)) -> "pshufb\nret\n",
       };
       uses_simd = str_contains(clif, "i8x16")
         || str_contains(clif, "i16x8")

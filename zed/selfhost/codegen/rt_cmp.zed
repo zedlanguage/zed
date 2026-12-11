@@ -98,7 +98,9 @@ word_surface_eq(h: SimHeap, lhs: Word, rhs: Word) -> bool {
       if (is_shared_heap(h, a) || is_shared_heap(h, b)) && seen.contains(pk) {
         stk' = rest;
       } else {
-        seen' = if is_shared_heap(h, a) || is_shared_heap(h, b) then seen.set(pk, true) else seen;
+        if is_shared_heap(h, a) || is_shared_heap(h, b) {
+          seen' = seen.set(pk, true);
+        };
         (step_ok, next_stk) = compound_eq_step(h, a, b, mode, rest);
         if !step_ok {
           eq' = false;
@@ -399,10 +401,7 @@ eval_order_binary(h: SimHeap, op: int, at: AtomTable, a: Word, b: Word) -> Word 
   match word_ieee_order(h, a, b) {
     #typeErr -> word_atom(at.type_mismatch),
     #unordered -> word_bool_rt(false),
-    #ord(o) -> word_bool_rt(
-      if op == 11 then o == #lt else if op == 12 then o == #lt || o == #eq else if op == 13 then o
-        == #gt else o == #gt || o == #eq,
-    ),
+    #ord(o) -> word_bool_rt(match op { 11 -> o == #lt, 12 -> o != #gt, 13 -> o == #gt, _ -> o != #lt }),
   }
 }
 

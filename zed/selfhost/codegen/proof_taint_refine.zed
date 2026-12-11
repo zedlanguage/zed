@@ -60,6 +60,15 @@ atom_bits_intern(ab: AtomBits, sym: SymId) -> (AtomBits, int) {
 /// Looks up the taint bit previously assigned to [sym], or `0` if unallocated.
 atom_bits_lookup(ab: AtomBits, sym: SymId) -> int = ab.by_sym.get(sym.raw) else #notFound -> 0;
 
+/// Appends all [items] onto [stk] in `O(|items|)` preserving Perceus `RC=1` in-place reuse.
+local push_zir_types(stk: [ZirType], items: [ZirType]) -> [ZirType] {
+  loop i {
+    initial .acc = stk;
+    while i < items.len;
+    acc' = acc.push(items[i] else #outOfBounds -> #unknown);
+  }.acc
+}
+
 /// Computes the taint bitmask for an unguarded function's atom-union result type.
 atom_bits_mask_for_type(ab: AtomBits, ty: ZirType) -> (AtomBits, int) {
   empty_t: [ZirType] = [];
@@ -85,7 +94,7 @@ atom_bits_mask_for_type(ab: AtomBits, ty: ZirType) -> (AtomBits, int) {
         stk' = rest;
       },
       #union(arms) -> {
-        stk' = rest.concat(arms);
+        stk' = push_zir_types(rest, arms);
       },
       _ -> {
         stk' = rest;
@@ -180,7 +189,7 @@ local atoms_within(ty: ZirType, has_allowed: bool, allowed: int ->? bool) -> boo
         stk' = rest;
       },
       #union(arms) -> {
-        stk' = rest.concat(arms);
+        stk' = push_zir_types(rest, arms);
       },
       _ -> {
         stk' = rest;
@@ -360,7 +369,7 @@ else_body_uncaught_fact_mask(m: ZirModule, body: RegionId, arms: IdSpan, ab: Ato
               stk' = rest;
             },
             #union(us) -> {
-              stk' = rest.concat(us);
+              stk' = push_zir_types(rest, us);
             },
             _ -> {
               stk' = rest;

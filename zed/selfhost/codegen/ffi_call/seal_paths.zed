@@ -282,7 +282,7 @@ local audit_pending_value(kind: ValueKind, val: Utf8String, full_arg: Utf8String
         if str_starts_with(val, "P,") then val.slice(2, val.byte_len) else val,
         full_arg,
       ),
-      _ -> if str_starts_with(val, "@") {
+      (#pathVal | #interpPath) -> if str_starts_with(val, "@") {
         #err(#hostPathLeak(full_arg, "linker response file `@...` forbidden in sealed link plan"))
       } else if kind == #interpPath && !str_starts_with(val, "/") {
         #err(#hostPathLeak(full_arg, "relative dynamic linker interpreter path forbidden"))
@@ -373,7 +373,7 @@ local audit_joined_or_bare(tok: Utf8String, full_arg: Utf8String) -> #ok | #err(
           match classify_flag(fl) {
             #interpPath -> audit_pending_value(#interpPath, vl, full_arg),
             #rpathList -> audit_rpath_list(vl, full_arg),
-            _ -> audit_pending_value(#pathVal, vl, full_arg),
+            (#none | #pathVal | #yDirList) -> audit_pending_value(#pathVal, vl, full_arg),
           }
         }
       },

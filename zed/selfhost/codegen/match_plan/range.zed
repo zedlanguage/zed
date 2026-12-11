@@ -48,9 +48,15 @@ type ScrutineeSource = #value(ValueId) | #recordField(ValueId, SymId) | #tupleEl
 
 /// Returns `true` iff two [ScrutineeSource] values refer to the same scrutinee.
 scrutinee_source_eq(a: ScrutineeSource, b: ScrutineeSource) -> bool = match a {
-  #value(va) -> match b { #value(vb) -> va == vb, _ -> false },
-  #recordField(va, sa) -> match b { #recordField(vb, sb) -> va == vb && sa.raw == sb.raw, _ -> false },
-  #tupleElem(va, ia) -> match b { #tupleElem(vb, ib) -> va == vb && ia == ib, _ -> false },
+  #value(va) -> match b { #value(vb) -> va == vb, (#recordField(_, _) | #tupleElem(_, _)) -> false },
+  #recordField(va, sa) -> match b {
+    #recordField(vb, sb) -> va == vb && sa.raw == sb.raw,
+    (#value(_) | #tupleElem(_, _)) -> false,
+  },
+  #tupleElem(va, ia) -> match b {
+    #tupleElem(vb, ib) -> va == vb && ia == ib,
+    (#value(_) | #recordField(_, _)) -> false,
+  },
 };
 
 /// Read-only context for RVSDG `Gamma` switch-chain analysis.
@@ -258,8 +264,8 @@ analyze_range_pred(
           (s_rhs, b_rhs, n2) = r2;
           if !scrutinee_source_eq(s_lhs, s_rhs) { #none } else {
             pair: #none | #some((int, int)) = match b_lhs {
-              #lower(l) -> match b_rhs { #upper(h) -> #some((l, h)), _ -> #none },
-              #upper(h) -> match b_rhs { #lower(l) -> #some((l, h)), _ -> #none },
+              #lower(l) -> match b_rhs { #upper(h) -> #some((l, h)), #lower(_) -> #none },
+              #upper(h) -> match b_rhs { #lower(l) -> #some((l, h)), #upper(_) -> #none },
             };
             match pair {
               #none -> #none,

@@ -123,9 +123,9 @@ struct GemmPlanRequest {
 
 /// Computes worst-case 32-bank conflict degree when a warp reads column 0 across [rows].
 smem_col_conflicts(rows: int, cols: int, pad: int, elem_bytes: int) -> #ok(int) | #err(TiledGpuError) {
-  valid_eb = elem_bytes == 1 || elem_bytes == 2 || elem_bytes == 4 || elem_bytes == 8;
+  valid_eb = elem_bytes is int[1, 2, 4, 8];
   if rows <= 0 || cols <= 0 || pad < 0 || !valid_eb { #err(#invalidTileShape) } else {
-    lanes = if rows < 32 then rows else 32;
+    lanes = min(rows, 32);
     stride_bytes = (cols + pad) * elem_bytes;
     z32 = loop i {
       initial .acc: [int] = [];
@@ -167,7 +167,7 @@ plan_gemm_schedule(req: GemmPlanRequest) -> #ok(TileSchedule) | #err(TiledGpuErr
   tn = req.tile_n;
   tk = req.tile_k;
   threads = tm * tn;
-  valid_eb = req.elem_bytes == 1 || req.elem_bytes == 2 || req.elem_bytes == 4 || req.elem_bytes == 8;
+  valid_eb = req.elem_bytes is int[1, 2, 4, 8];
   if req.mat_m <= 0
     || req.mat_n <= 0
     || req.mat_k <= 0
@@ -189,7 +189,7 @@ plan_gemm_schedule(req: GemmPlanRequest) -> #ok(TileSchedule) | #err(TiledGpuErr
           smem_bytes = stages * (tm * (tk + pad_a) + tk * (tn + pad_b)) * req.elem_bytes;
           if smem_bytes > lim.smem_limit_bytes {
             #err(#smemLimitExceeded(smem_bytes, lim.smem_limit_bytes))
-          } else if ca > 1 || cb > 1 { #err(#bankConflict(if ca > cb then ca else cb)) } else {
+          } else if ca > 1 || cb > 1 { #err(#bankConflict(max(ca, cb))) } else {
             #ok(
               TileSchedule(
                 arch: req.arch,
@@ -231,9 +231,8 @@ compute_occupancy(sched: TileSchedule, regs_per_thread: int, elem_bytes: int) ->
       by_thr = lim.max_threads_per_sm div threads;
       by_smem = if smem_b > 0 { lim.smem_limit_bytes div smem_b } else { lim.max_blocks_per_sm };
       by_reg = lim.regs_per_sm div reg_blk;
-      m1 = if lim.max_blocks_per_sm < by_thr then lim.max_blocks_per_sm else by_thr;
-      m2 = if m1 < by_smem then m1 else by_smem;
-      act = if m2 < by_reg then m2 else by_reg;
+      m1 = min(lim.max_blocks_per_sm, by_thr);
+      act = min(min(m1, by_smem), by_reg);
       max_warps = lim.max_threads_per_sm div 32;
       act_warps = act * (threads div 32);
       bytes_io = (sched.tile_m * sched.tile_k + sched.tile_k * sched.tile_n) * elem_bytes;

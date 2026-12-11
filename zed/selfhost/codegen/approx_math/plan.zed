@@ -269,7 +269,7 @@ select_newton_plan(
                 u = float_kind_unit_roundoff(float_kind);
                 b0, b1, b2 = match func {
                   #rcp -> (1.05e-2 + 8.0 * u, 1.05e-4 + 8.0 * u, 1.10e-8 + 16.0 * u),
-                  _ -> (3.50e-2 + 8.0 * u, 1.80e-3 + 8.0 * u, 5.00e-6 + 16.0 * u),
+                  (#rsqrt | #sqrt) -> (3.50e-2 + 8.0 * u, 1.80e-3 + 8.0 * u, 5.00e-6 + 16.0 * u),
                 };
                 strat, err_b = if b0 <= rl { (#refined(0), b0) } else if b1 <= rl {
                   (#refined(1), b1)

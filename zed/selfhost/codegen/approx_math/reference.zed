@@ -84,7 +84,7 @@ local ref_sincos_f64(x: f64) -> (f64, f64) {
       term' = t1;
       acc' = acc + t1;
     }.acc;
-    match q_mod { 0 -> (sv, cv), 1 -> (cv, -sv), 2 -> (-sv, -cv), _ -> (-cv, sv) }
+    match bitAnd(q_mod, 3) { 0 -> (sv, cv), 1 -> (cv, -sv), 2 -> (-sv, -cv), 3 -> (-cv, sv) }
   }
 }
 

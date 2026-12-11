@@ -48,7 +48,9 @@ exec_direct_ring_jit(kernel: CompiledLoopKernel, sentinels: [[int]], n_steps: in
         }
       }
     },
-    _ -> #err(#invalidSpec("kernel is not DirectRingBuffer")),
+    (#unswitched1DStencil(_, _, _, _, _)
+    | #skewed2DWavefront(_, _, _)
+    | #parallelPatchUpdate(_, _, _, _, _)) -> #err(#invalidSpec("kernel is not DirectRingBuffer")),
   }
 }
 
@@ -66,7 +68,9 @@ exec_stencil_1d_step_in_ring(kernel: CompiledLoopKernel, prev_row: [int]) -> #ok
         #none -> eval_stencil_1d_ref(prev_row, weights, divisor, ft, 1),
       }
     },
-    _ -> #err(#invalidSpec("kernel is not Unswitched1DStencil")),
+    (#directRingBuffer(_, _, _, _)
+    | #skewed2DWavefront(_, _, _)
+    | #parallelPatchUpdate(_, _, _, _, _)) -> #err(#invalidSpec("kernel is not Unswitched1DStencil")),
   }
 }
 
@@ -81,6 +85,8 @@ exec_stencil_1d_jit(kernel: CompiledLoopKernel, init: [int], steps: int) -> #ok(
         #none -> eval_stencil_1d_ref(init, weights, divisor, ft, steps),
       }
     },
-    _ -> #err(#invalidSpec("kernel is not Unswitched1DStencil")),
+    (#directRingBuffer(_, _, _, _)
+    | #skewed2DWavefront(_, _, _)
+    | #parallelPatchUpdate(_, _, _, _, _)) -> #err(#invalidSpec("kernel is not Unswitched1DStencil")),
   }
 }

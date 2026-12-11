@@ -164,7 +164,7 @@ zed_jit_join3_owned(
               (h2, out2, tmps2, fail2) = match p_both {
                 #drop -> (h, out, tmps, fail),
                 #assertEmpty -> (h, out, tmps, #some(word_atom(at.assert_empty))),
-                _ -> match heap_alloc_tuple(h, [lp[1], rp[1]]) {
+                (#keep | #wrapSide) -> match heap_alloc_tuple(h, [lp[1], rp[1]]) {
                   #rtErr(_) -> (h, out, tmps, #some(word_atom(at.alloc_failed))),
                   (h1, tup) -> (h1, out.push((lp[0], tup)), tmps.push(tup), fail),
                 },

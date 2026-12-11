@@ -84,7 +84,7 @@ local check_pass_specific_rules(profile: TargetProfile, index: int, pass: Loweri
   #borderRankDegeneration -> #err(#forbiddenBorderRankDegeneration(index)),
   #galacticMatmulCrossover(log2_x) -> {
     cfg_max = profile.complexity_floor.max_collection_log2;
-    max_bound = if cfg_max < MAX_COLLECTION_LOG2 then cfg_max else MAX_COLLECTION_LOG2;
+    max_bound = min(cfg_max, MAX_COLLECTION_LOG2);
     if log2_x > max_bound { #err(#forbiddenGalacticCrossover(index, log2_x, max_bound)) } else { #ok }
   },
   #emitAffineStrideStep(is_affine) -> if !is_affine { #err(#nonAffineSwizzleStrideStep(index)) } else { #ok },
@@ -92,7 +92,7 @@ local check_pass_specific_rules(profile: TargetProfile, index: int, pass: Loweri
     if !scheduler_allows_parallel_fork(profile.scheduler) {
       #err(#parForkDisallowedOnTarget(index, profile.kind, profile.scheduler))
     } else {
-      min_tau = if profile.tau_fork_us < MIN_TAU_FORK_US then MIN_TAU_FORK_US else profile.tau_fork_us;
+      min_tau = max(profile.tau_fork_us, MIN_TAU_FORK_US);
       if est_us < min_tau { #err(#parForkBelowQuantum(index, profile.kind, est_us, min_tau)) } else { #ok }
     }
   },

@@ -80,9 +80,8 @@ local widen_edge_fact(efs: [EdgeFact], vid: ValueId, fuel_atom: int) -> [EdgeFac
         has = loop i {
           initial .hit = false;
           while i < arms.len && !hit;
-          hit' = match arms[i] else #outOfBounds -> #unknown {
-            #atomSym(s) -> if s.raw == fuel_atom then true else hit,
-            _ -> hit,
+          if match arms[i] else #outOfBounds -> #unknown { #atomSym(s) -> s.raw == fuel_atom, _ -> false } {
+            hit' = true;
           };
         }.hit;
         if has then #union(arms) else #union(arms.push(atom_ty))

@@ -2,6 +2,8 @@
 //!
 //! Mirrors: crates/zed-codegen/src/gpu/vulkan_exec.rs
 
+import codegen.s1_core.bytes_util.{nibble_hex};
+
 import codegen.s1_core.str_util.{fmt_int};
 
 import zir.bytes.{le_bytes_to_uint};
@@ -22,23 +24,17 @@ check_spirv_header(spv_bytes: [int]) -> #ok | #err(Utf8String) {
     || (spv_bytes[3] else #outOfBounds -> 0) != 7 { #err("invalid SPIR-V header or alignment") } else { #ok }
 }
 
-/// Formats one nibble `0..=15` as a lowercase hex character.
-local hex_nib(n: int) -> Utf8String {
-  d = bitAnd(n, 15);
-  from_codepoint(if d < 10 then 48 + d else 87 + d)
-}
-
-/// Formats a 32-bit unsigned integer as an 8-digit uppercase hex literal `0x00000000u`.
+/// Formats a 32-bit unsigned integer as an 8-digit lowercase hex literal `0x00000000u`.
 local fmt_u32_hex(w: int) -> Utf8String {
   "0x"
-    ++ hex_nib(shr(w, 28))
-    ++ hex_nib(shr(w, 24))
-    ++ hex_nib(shr(w, 20))
-    ++ hex_nib(shr(w, 16))
-    ++ hex_nib(shr(w, 12))
-    ++ hex_nib(shr(w, 8))
-    ++ hex_nib(shr(w, 4))
-    ++ hex_nib(w)
+    ++ nibble_hex(bitAnd(shr(w, 28), 15))
+    ++ nibble_hex(bitAnd(shr(w, 24), 15))
+    ++ nibble_hex(bitAnd(shr(w, 20), 15))
+    ++ nibble_hex(bitAnd(shr(w, 16), 15))
+    ++ nibble_hex(bitAnd(shr(w, 12), 15))
+    ++ nibble_hex(bitAnd(shr(w, 8), 15))
+    ++ nibble_hex(bitAnd(shr(w, 4), 15))
+    ++ nibble_hex(bitAnd(w, 15))
     ++ "u"
 }
 

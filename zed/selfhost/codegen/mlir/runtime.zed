@@ -83,6 +83,18 @@ mlir_runtime_operations(atoms: AtomTable) -> Utf8String {
   cmp_txt ++ t1 ++ t2
 }
 
+/// Appends all child `RegionId`s in pool span [brs] onto worklist [s] in `O(|brs|)`.
+local push_region_span(s: [RegionId], z: ZirModule, brs: IdSpan) -> [RegionId] {
+  match zir_region_pool_slice(z, brs) {
+    #none -> s,
+    #some(xs) -> loop k {
+      initial .acc = s;
+      while k < xs.len;
+      acc' = acc.push(xs[k] else #outOfBounds -> -1);
+    }.acc,
+  }
+}
+
 /// Computes owning `FuncId` (`-1` if orphaned) for every `RegionId` in [z].
 mlir_region_owners(z: ZirModule) -> [int] {
   def_reg: Region = Region(kind: #function, params: [], nodes: [], results: []);
@@ -114,15 +126,9 @@ mlir_region_owners(z: ZirModule) -> [int] {
           nid = reg.nodes[ni] else #outOfBounds -> -1;
           nd = z.nodes[nid] else #outOfBounds -> def_nd;
           s' = match nd.kind {
-            #gamma(brs) -> s.concat(
-              match zir_region_pool_slice(z, brs) { #none -> empty_r, #some(xs) -> xs },
-            ),
-            #parFork(_, _, _, brs) -> s.concat(
-              match zir_region_pool_slice(z, brs) { #none -> empty_r, #some(xs) -> xs },
-            ),
-            #parBool(_, _, brs) -> s.concat(
-              match zir_region_pool_slice(z, brs) { #none -> empty_r, #some(xs) -> xs },
-            ),
+            #gamma(brs) -> push_region_span(s, z, brs),
+            #parFork(_, _, _, brs) -> push_region_span(s, z, brs),
+            #parBool(_, _, brs) -> push_region_span(s, z, brs),
             #theta(tb) -> s.push(tb),
             #elseHandle(eb, arms, def_a) -> {
               s1 = s.push(eb);

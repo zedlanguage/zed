@@ -84,9 +84,9 @@ local wire_zip(edges: Map(int, [int]), srcs: [int], dsts: [int], src_off: int, d
   int,
   [int],
 ) {
-  sn = if srcs.len > src_off then srcs.len - src_off else 0;
-  dn = if dsts.len > dst_off then dsts.len - dst_off else 0;
-  n = if sn < dn then sn else dn;
+  sn = max(srcs.len - src_off, 0);
+  dn = max(dsts.len - dst_off, 0);
+  n = min(sn, dn);
   loop i {
     initial .em = edges;
     while i < n;

@@ -32,11 +32,8 @@ type ForeignParamMarshaling = #byValue
 
 /// Returns `true` iff [pm] transfers or pins a foreign handle/resource.
 param_marshaling_involves_handle(pm: ForeignParamMarshaling) -> bool = match pm {
-  #consumesHandle(_, _) -> true,
-  #heldByParam(_, _) -> true,
-  #dropsHeld -> true,
-  #transferArena(_) -> true,
-  _ -> false,
+  (#consumesHandle(_, _) | #heldByParam(_, _) | #dropsHeld | #transferArena(_)) -> true,
+  (#byValue | #borrowedPtr(_, _) | #notPassedDuringStop) -> false,
 };
 
 /// Stable discriminant tag (`1..=7`) for [ForeignParamMarshaling].
@@ -67,9 +64,8 @@ type ForeignReturnMarshaling = #plainValue
 
 /// Returns `true` iff [rm] crosses a handle ownership boundary.
 return_marshaling_involves_handle(rm: ForeignReturnMarshaling) -> bool = match rm {
-  #ownedHandle(_) -> true,
-  #handedBackFromArg(_) -> true,
-  _ -> false,
+  (#ownedHandle(_) | #handedBackFromArg(_)) -> true,
+  (#plainValue | #fallibleStatus(_, _)) -> false,
 };
 
 /// Stable discriminant tag (`1..=4`) for [ForeignReturnMarshaling].

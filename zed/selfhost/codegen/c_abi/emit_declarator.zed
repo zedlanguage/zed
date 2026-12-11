@@ -122,10 +122,16 @@ local assemble_declarator(
     layer = layers[idx] else #outOfBounds -> #ptr(false);
     has_next = idx + 1 < layers.len;
     next_is_arr = if has_next {
-      match layers[idx + 1] else #outOfBounds -> #ptr(false) { #arr(_) -> true, _ -> false }
+      match layers[idx + 1] else #outOfBounds -> #ptr(false) {
+        #arr(_) -> true,
+        (#ptr(_) | #fnPtr(_, _)) -> false,
+      }
     } else { false };
     next_is_fn = if has_next {
-      match layers[idx + 1] else #outOfBounds -> #ptr(false) { #fnPtr(_, _) -> true, _ -> false }
+      match layers[idx + 1] else #outOfBounds -> #ptr(false) {
+        #fnPtr(_, _) -> true,
+        (#ptr(_) | #arr(_)) -> false,
+      }
     } else { false };
     match layer {
       #ptr(is_const) -> {

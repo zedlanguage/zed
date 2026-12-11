@@ -93,8 +93,13 @@ append_merge_params(f: IrFunc, blk: int, reprs: [ValRepr]) -> (IrFunc, [SsaVal])
         cur' = fb;
         svs' = svs.push(#wordReg(t, p));
       },
-      _ -> {
-        ty: IrType = match rp { #unboxedBool -> #i8, #unboxedF32 -> #f32, #unboxedF64 -> #f64, _ -> #i64 };
+      (#unboxedBool | #unboxedI64 | #unboxedF32 | #unboxedF64 | #unboxedAtom) -> {
+        ty: IrType = match rp {
+          #unboxedBool -> #i8,
+          #unboxedF32 -> #f32,
+          #unboxedF64 -> #f64,
+          (#unboxedI64 | #unboxedAtom) -> #i64,
+        };
         p1 = ir_append_block_param(cur, blk, ty);
         (fa, reg) = p1;
         cur' = fa;
@@ -103,7 +108,7 @@ append_merge_params(f: IrFunc, blk: int, reprs: [ValRepr]) -> (IrFunc, [SsaVal])
           #unboxedF32 -> #f32Reg(reg),
           #unboxedF64 -> #f64Reg(reg),
           #unboxedAtom -> #atomReg(reg),
-          _ -> #i64Reg(reg),
+          #unboxedI64 -> #i64Reg(reg),
         };
         svs' = svs.push(sv);
       },

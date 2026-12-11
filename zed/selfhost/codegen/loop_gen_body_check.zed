@@ -46,9 +46,7 @@ check_scalar_un_op(uop: BodyUnOp, ta: BodyValType, ba: #none | #some(IntBounds),
       nb: #none | #some(IntBounds) = match ba {
         #none -> #none,
         #some(b) -> if b.lo > i64_min() && b.hi <= i64_max() {
-          al = if b.lo < 0 then -b.lo else b.lo;
-          ah = if b.hi < 0 then -b.hi else b.hi;
-          #some(IntBounds(lo: 0, hi: if al > ah then al else ah))
+          #some(IntBounds(lo: 0, hi: max(abs(b.lo), abs(b.hi))))
         } else { #none },
       };
       ok = match nb { #some(_) -> true, #none -> elide_ovf };

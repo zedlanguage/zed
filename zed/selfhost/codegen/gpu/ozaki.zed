@@ -38,8 +38,8 @@ struct VerifiedOzakiCert {
 
 /// Computes greatest common divisor of two integers iteratively.
 local gcd_i(a0: int, b0: int) -> int {
-  a1 = if a0 < 0 then -a0 else a0;
-  b1 = if b0 < 0 then -b0 else b0;
+  a1 = abs(a0);
+  b1 = abs(b0);
   loop {
     initial .a = a1;
     initial .b = b1;

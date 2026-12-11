@@ -371,13 +371,18 @@ escape_json(s: Utf8String) -> Utf8String {
     initial .out = "";
     while i < n;
     b = s.byte_at(i) else #outOfBounds -> 0;
-    piece = if b == 34 { "\\\"" } else if b == 92 { "\\\\" } else if b == 10 { "\\n" } else if b == 13 {
-      "\\r"
-    } else if b == 9 { "\\t" } else if b < 32 {
-      hi = bitAnd(shr(b, 4), 15);
-      lo = bitAnd(b, 15);
-      "\\u00" ++ nibble_hex(hi) ++ nibble_hex(lo)
-    } else if b <= 127 { from_codepoint(b) } else { "?" };
+    piece = match b {
+      34 -> "\\\"",
+      92 -> "\\\\",
+      10 -> "\\n",
+      13 -> "\\r",
+      9 -> "\\t",
+      _ -> if b < 32 {
+        hi = bitAnd(shr(b, 4), 15);
+        lo = bitAnd(b, 15);
+        "\\u00" ++ nibble_hex(hi) ++ nibble_hex(lo)
+      } else if b <= 127 { from_codepoint(b) } else { "?" },
+    };
     out' = out ++ piece;
   }.out
 }

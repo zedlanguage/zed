@@ -68,9 +68,8 @@ loop_body_kind_expected_params(kind: LoopBodyKind) -> int = match kind {
 
 /// Returns `true` iff [kind] supports early failure-atom exit.
 loop_body_kind_allows_fail(kind: LoopBodyKind) -> bool = match kind {
-  #stencil1D -> true,
-  #parallelPatch -> true,
-  _ -> false,
+  (#stencil1D | #parallelPatch) -> true,
+  (#directRing | #wavefront2D) -> false,
 };
 
 /// Maps a [LoopExecPlan] to its corresponding [LoopBodyKind].

@@ -53,7 +53,8 @@ local push_int_adj(tbl: [[int]], idx: int, item: int) -> [[int]] {
   empty_tbl: [[int]] = [];
   if idx < 0 || idx >= tbl.len { tbl } else {
     row = tbl[idx] else #outOfBounds -> empty_row;
-    tbl.set(idx, row.push(item)) else #outOfBounds -> empty_tbl
+    tbl1 = tbl.set(idx, empty_row) else #outOfBounds -> empty_tbl;
+    tbl1.set(idx, row.push(item)) else #outOfBounds -> empty_tbl
   }
 }
 
@@ -63,7 +64,8 @@ local push_use_adj(tbl: [[UseSite]], idx: int, item: UseSite) -> [[UseSite]] {
   empty_tbl: [[UseSite]] = [];
   if idx < 0 || idx >= tbl.len { tbl } else {
     row = tbl[idx] else #outOfBounds -> empty_row;
-    tbl.set(idx, row.push(item)) else #outOfBounds -> empty_tbl
+    tbl1 = tbl.set(idx, empty_row) else #outOfBounds -> empty_tbl;
+    tbl1.set(idx, row.push(item)) else #outOfBounds -> empty_tbl
   }
 }
 
@@ -73,7 +75,8 @@ local push_res_adj(tbl: [[ResSite]], idx: int, item: ResSite) -> [[ResSite]] {
   empty_tbl: [[ResSite]] = [];
   if idx < 0 || idx >= tbl.len { tbl } else {
     row = tbl[idx] else #outOfBounds -> empty_row;
-    tbl.set(idx, row.push(item)) else #outOfBounds -> empty_tbl
+    tbl1 = tbl.set(idx, empty_row) else #outOfBounds -> empty_tbl;
+    tbl1.set(idx, row.push(item)) else #outOfBounds -> empty_tbl
   }
 }
 

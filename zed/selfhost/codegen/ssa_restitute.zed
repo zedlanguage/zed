@@ -292,7 +292,7 @@ compute_call_restitute_mask(
   p0 = ir_iconst(f, #i64, static_mask);
   (f0, m0) = p0;
   if parent_mask_reg < 0 { (f0, m0) } else {
-    lim = if arg_count < 64 then arg_count else 64;
+    lim = min(arg_count, 64);
     r = loop s {
       initial .cur = f0;
       initial .acc = m0;

@@ -2,13 +2,7 @@
 //!
 //! Mirrors: crates/zed-codegen/src/rt_owned.rs
 
-import codegen.s3_core.abi.{
-  INTERNAL_BYTES_TAG,
-  INTERNAL_INTERVAL_SET_TAG,
-  INTERNAL_MULTI_PAYLOAD_TAG,
-  INTERNAL_RAT_TAG,
-  INTERNAL_RESOURCE_TAG,
-};
+import codegen.s3_core.abi.{INTERNAL_MULTI_PAYLOAD_TAG, INTERNAL_RAT_TAG};
 
 import codegen.s3_core.zir_nav.{s3_func_at, s3_node_at, s3_push_child_regions, s3_region_at};
 
@@ -154,14 +148,8 @@ word_to_rat(heap: RtHeap, w: Word) -> #none | #some((int, int)) = match heap_ptr
 /// - [tag]: Atom payload tag ID.
 ///
 /// ## Returns
-/// `true` for `INTERNAL_*_TAG`.
-is_internal_atom_tag(tag: int) -> bool {
-  tag == INTERNAL_RAT_TAG
-    || tag == INTERNAL_BYTES_TAG
-    || tag == INTERNAL_MULTI_PAYLOAD_TAG
-    || tag == INTERNAL_INTERVAL_SET_TAG
-    || tag == INTERNAL_RESOURCE_TAG
-}
+/// `true` for `INTERNAL_RESOURCE_TAG..=INTERNAL_RAT_TAG` (`4294967290..=4294967294`).
+is_internal_atom_tag(tag: int) -> bool = tag is int[4294967290..=4294967294];
 
 /// Returns the user atom ID of [w] (bare atom or non-internal `AtomPayload`), or `#none`.
 ///

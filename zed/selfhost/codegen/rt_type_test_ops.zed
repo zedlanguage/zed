@@ -58,37 +58,35 @@ read_u64_at(b: [int], pos: int) -> #none | #some(int) {
 skip_type_test_node(b: [int], pos: int) -> #none | #some(int) {
   if pos < 0 || pos >= b.len { #none } else {
     op = b[pos] else #outOfBounds -> -1;
-    if op == 0 || op == 1 { if pos + 2 <= b.len then #some(pos + 2) else #none } else if op == 2 || op == 5 {
-      if pos + 18 <= b.len then #some(pos + 18) else #none
-    } else if op == 3 { if pos + 17 <= b.len then #some(pos + 17) else #none } else if op == 4 {
-      match read_u32_at(b, pos + 1) {
+    match op {
+      (0 | 1) -> if pos + 2 <= b.len then #some(pos + 2) else #none,
+      (2 | 5) -> if pos + 18 <= b.len then #some(pos + 18) else #none,
+      3 -> if pos + 17 <= b.len then #some(pos + 17) else #none,
+      4 -> match read_u32_at(b, pos + 1) {
         #none -> #none,
         #some(n) -> {
           end = pos + 5 + n * 16;
           if end <= b.len then #some(end) else #none
         },
-      }
-    } else if op == 6 || op == 7 || op == 11 || op == 14 {
-      if pos + 5 <= b.len then #some(pos + 5) else #none
-    } else if op == 8 { if pos + 9 <= b.len then #some(pos + 9) else #none } else if op == 9
-      || op == 12
-      || op == 13 {
-      match read_u32_at(b, pos + 1) {
+      },
+      (6 | 7 | 11 | 14) -> if pos + 5 <= b.len then #some(pos + 5) else #none,
+      8 -> if pos + 9 <= b.len then #some(pos + 9) else #none,
+      (9 | 12 | 13) -> match read_u32_at(b, pos + 1) {
         #none -> #none,
         #some(n) -> {
           end = pos + 5 + n * 4;
           if end <= b.len then #some(end) else #none
         },
-      }
-    } else if op == 10 {
-      match read_u32_at(b, pos + 2) {
+      },
+      10 -> match read_u32_at(b, pos + 2) {
         #none -> #none,
         #some(n) -> {
           end = pos + 6 + n * 8;
           if end <= b.len then #some(end) else #none
         },
-      }
-    } else { #none }
+      },
+      _ -> #none,
+    }
   }
 }
 
@@ -128,39 +126,34 @@ local is_internal_payload(heap: RtHeap, word: Word, want_tag: int) -> bool = mat
 };
 
 /// Tests whether live `Word` [word] satisfies `TypeTestCarrier` wire discriminant [code] (`0..=16`).
-matches_carrier(heap: RtHeap, code: int, word: Word) -> bool {
-  if code == 0 { word_is_unit(word) } else if code == 1 { word.tag == tag_bool() } else if code == 2 {
-    word_is_int(word) || match heap_header(heap, word) { #rtErr(_) -> false, h -> h.tag == obj_tag_bigint() }
-  } else if code == 3 { is_internal_payload(heap, word, 4294967294) } else if code == 4 {
-    word.tag == tag_f64()
-  } else if code == 5 { is_heap_rope(heap, word) } else if code == 6 {
-    match heap_header(heap, word) {
-      #rtErr(_) -> false,
-      h -> h.tag == obj_tag_bytes_buf() || h.tag == obj_tag_bytes_slice(),
-    }
-      || is_internal_payload(heap, word, INTERNAL_BYTES_TAG)
-  } else if code == 7 {
-    match heap_header(heap, word) {
-      #rtErr(_) -> false,
-      h -> h.tag == obj_tag_array() || h.tag == obj_tag_pvec_root() || h.tag == obj_tag_pam_seq(),
-    }
-  } else if code == 8 {
-    match heap_header(heap, word) { #rtErr(_) -> false, h -> h.tag == obj_tag_pset() }
-  } else if code == 9 {
-    match heap_header(heap, word) { #rtErr(_) -> false, h -> h.tag == obj_tag_pmap() }
-  } else if code == 10 {
-    match heap_header(heap, word) { #rtErr(_) -> false, h -> h.tag == obj_tag_range() }
-  } else if code == 11 {
-    match heap_header(heap, word) { #rtErr(_) -> false, h -> h.tag == obj_tag_interval_set() }
-  } else if code == 12 {
-    match heap_header(heap, word) { #rtErr(_) -> false, h -> h.tag == obj_tag_record() }
-  } else if code == 13 {
-    match heap_header(heap, word) { #rtErr(_) -> false, h -> h.tag == obj_tag_tuple() }
-  } else if code == 14 {
-    match heap_header(heap, word) { #rtErr(_) -> false, h -> h.tag == obj_tag_closure() }
-  } else if code == 15 { match user_atom_id_of(heap, word) { #some(_) -> true, #none -> false } } else if code
-    == 16 { true } else { false }
-}
+matches_carrier(heap: RtHeap, code: int, word: Word) -> bool = match code {
+  0 -> word_is_unit(word),
+  1 -> word.tag == tag_bool(),
+  2 -> word_is_int(word)
+    || match heap_header(heap, word) { #rtErr(_) -> false, h -> h.tag == obj_tag_bigint() },
+  3 -> is_internal_payload(heap, word, 4294967294),
+  4 -> word.tag == tag_f64(),
+  5 -> is_heap_rope(heap, word),
+  6 -> match heap_header(heap, word) {
+    #rtErr(_) -> false,
+    h -> h.tag == obj_tag_bytes_buf() || h.tag == obj_tag_bytes_slice(),
+  }
+    || is_internal_payload(heap, word, INTERNAL_BYTES_TAG),
+  7 -> match heap_header(heap, word) {
+    #rtErr(_) -> false,
+    h -> h.tag == obj_tag_array() || h.tag == obj_tag_pvec_root() || h.tag == obj_tag_pam_seq(),
+  },
+  8 -> match heap_header(heap, word) { #rtErr(_) -> false, h -> h.tag == obj_tag_pset() },
+  9 -> match heap_header(heap, word) { #rtErr(_) -> false, h -> h.tag == obj_tag_pmap() },
+  10 -> match heap_header(heap, word) { #rtErr(_) -> false, h -> h.tag == obj_tag_range() },
+  11 -> match heap_header(heap, word) { #rtErr(_) -> false, h -> h.tag == obj_tag_interval_set() },
+  12 -> match heap_header(heap, word) { #rtErr(_) -> false, h -> h.tag == obj_tag_record() },
+  13 -> match heap_header(heap, word) { #rtErr(_) -> false, h -> h.tag == obj_tag_tuple() },
+  14 -> match heap_header(heap, word) { #rtErr(_) -> false, h -> h.tag == obj_tag_closure() },
+  15 -> match user_atom_id_of(heap, word) { #some(_) -> true, #none -> false },
+  16 -> true,
+  _ -> false,
+};
 
 /// Evaluates an `IntBound` wire node (`op == 2`) at [pos] against [word].
 matches_int_bound(heap: RtHeap, b: [int], pos: int, word: Word) -> bool {

@@ -221,7 +221,7 @@ local build_from_overrides(zir: ZirModule, fuel: FuelLimits) -> FuelSccPlan {
         #none -> m,
         #some(lim) -> {
           cur = m.get(scc_id) else #notFound -> lim;
-          m.set(scc_id, if lim < cur then lim else cur)
+          m.set(scc_id, min(lim, cur))
         },
       };
     };

@@ -39,21 +39,31 @@ import zir.rc_model.{ModuleRcPlan, rc_plan_region};
 /// Summary of one recognized RVSDG `Gamma` switch decision chain.
 struct SwitchPlanSummary { arm_count: int, key_count: int }
 
-/// Decides whether sorted `(key, block_id)` [slice] warrants an `O(1)` dense `br_table`.
-should_use_br_table(slice: [(int, int)]) -> #none | #some((int, int)) {
-  if slice.len < min_lut_cases() { #none } else {
-    lo = (slice[0] else #outOfBounds -> (0, 0))[0];
-    hi = (slice[slice.len - 1] else #outOfBounds -> (0, 0))[0];
+/// Range-indexed `O(1)` `br_table` eligibility check on `cases[start..end]` without slicing.
+local should_use_br_table_range(cases: [(int, int)], start: int, end: int) -> #none | #some((int, int)) {
+  len = end - start;
+  if len < min_lut_cases() { #none } else {
+    lo = (cases[start] else #outOfBounds -> (0, 0))[0];
+    hi = (cases[end - 1] else #outOfBounds -> (0, 0))[0];
     span = hi - lo + 1;
-    if span <= max_lut_span() && (slice.len * 4 >= span || span <= 16) { #some((lo, span)) } else { #none }
+    if span <= max_lut_span() && (len * 4 >= span || span <= 16) { #some((lo, span)) } else { #none }
   }
 }
 
-/// Emits a dense `br_table` jump-table dispatch for sorted [slice] into [f].
-emit_br_table(
+/// Decides whether sorted `(key, block_id)` [slice] warrants an `O(1)` dense `br_table`.
+should_use_br_table(slice: [(int, int)]) -> #none | #some((int, int)) = should_use_br_table_range(
+  slice,
+  0,
+  slice.len,
+);
+
+/// Range-indexed dense `br_table` emission on `cases[start..end]` without slicing.
+local emit_br_table_range(
   f: ClifFunc,
   key_reg: Utf8String,
-  slice: [(int, int)],
+  cases: [(int, int)],
+  start: int,
+  end: int,
   lo: int,
   span: int,
   default_blk: Utf8String,
@@ -73,14 +83,25 @@ emit_br_table(
   g3 = clif_emit(g2, "  brif " ++ in_rng ++ ", " ++ tbl_blk ++ ", " ++ default_blk);
   g4 = clif_emit(g3, tbl_blk ++ ":");
   g5 = clif_emit(g4, "  " ++ idx32 ++ " = ireduce.i32 " ++ delta);
+  len = end - start;
   tbl_s = loop i {
     initial .out: [Utf8String] = [];
-    while i < slice.len;
-    (k, blk_id) = slice[i] else #outOfBounds -> (0, 0);
+    while i < len;
+    (k, blk_id) = cases[start + i] else #outOfBounds -> (0, 0);
     out' = out.push(int_str(k - lo) ++ ":block" ++ int_str(blk_id));
   }.out;
   clif_emit(g5, "  br_table " ++ idx32 ++ ", " ++ default_blk ++ ", [" ++ str_join(tbl_s, ", ") ++ "]")
 }
+
+/// Emits a dense `br_table` jump-table dispatch for sorted [slice] into [f].
+emit_br_table(
+  f: ClifFunc,
+  key_reg: Utf8String,
+  slice: [(int, int)],
+  lo: int,
+  span: int,
+  default_blk: Utf8String,
+) -> ClifFunc = emit_br_table_range(f, key_reg, slice, 0, slice.len, lo, span, default_blk);
 
 /// Emits iterative `O(1)` `br_table` / `O(log K)` balanced binary-split dispatch over sorted [cases].
 emit_switch_dispatch(
@@ -97,36 +118,39 @@ emit_switch_dispatch(
     (rest, item) = stk.pop() else #empty -> (empty_s, ("", 0, 0));
     (blk_name, start, end) = item;
     f0 = if blk_name == "" then cur_f else clif_emit(cur_f, blk_name ++ ":");
-    slice = cases.slice(start, end);
-    if slice.len == 0 {
-      cur_f' = clif_emit(f0, "  jump " ++ default_blk);
-      stk' = rest;
-    } else if slice.len == 1 {
-      (k, target) = slice[0] else #outOfBounds -> (0, 0);
-      (f1, kv) = clif_fresh_val(f0);
-      (f2, eq) = clif_fresh_val(f1);
-      f3 = clif_emit(f2, "  " ++ kv ++ " = iconst.i64 " ++ int_str(k));
-      f4 = clif_emit(f3, "  " ++ eq ++ " = icmp eq " ++ key_reg ++ ", " ++ kv);
-      cur_f' = clif_emit(f4, "  brif " ++ eq ++ ", block" ++ int_str(target) ++ ", " ++ default_blk);
-      stk' = rest;
-    } else if slice.len == 2 {
-      (k0, t0) = slice[0] else #outOfBounds -> (0, 0);
-      (f1, nb) = clif_fresh_blk(f0);
-      (f2, kv) = clif_fresh_val(f1);
-      (f3, eq) = clif_fresh_val(f2);
-      f4 = clif_emit(f3, "  " ++ kv ++ " = iconst.i64 " ++ int_str(k0));
-      f5 = clif_emit(f4, "  " ++ eq ++ " = icmp eq " ++ key_reg ++ ", " ++ kv);
-      cur_f' = clif_emit(f5, "  brif " ++ eq ++ ", block" ++ int_str(t0) ++ ", " ++ nb);
-      stk' = rest.push((nb, start + 1, end));
-    } else {
-      match should_use_br_table(slice) {
+    len = end - start;
+    match len {
+      0 -> {
+        cur_f' = clif_emit(f0, "  jump " ++ default_blk);
+        stk' = rest;
+      },
+      1 -> {
+        (k, target) = cases[start] else #outOfBounds -> (0, 0);
+        (f1, kv) = clif_fresh_val(f0);
+        (f2, eq) = clif_fresh_val(f1);
+        f3 = clif_emit(f2, "  " ++ kv ++ " = iconst.i64 " ++ int_str(k));
+        f4 = clif_emit(f3, "  " ++ eq ++ " = icmp eq " ++ key_reg ++ ", " ++ kv);
+        cur_f' = clif_emit(f4, "  brif " ++ eq ++ ", block" ++ int_str(target) ++ ", " ++ default_blk);
+        stk' = rest;
+      },
+      2 -> {
+        (k0, t0) = cases[start] else #outOfBounds -> (0, 0);
+        (f1, nb) = clif_fresh_blk(f0);
+        (f2, kv) = clif_fresh_val(f1);
+        (f3, eq) = clif_fresh_val(f2);
+        f4 = clif_emit(f3, "  " ++ kv ++ " = iconst.i64 " ++ int_str(k0));
+        f5 = clif_emit(f4, "  " ++ eq ++ " = icmp eq " ++ key_reg ++ ", " ++ kv);
+        cur_f' = clif_emit(f5, "  brif " ++ eq ++ ", block" ++ int_str(t0) ++ ", " ++ nb);
+        stk' = rest.push((nb, start + 1, end));
+      },
+      _ -> match should_use_br_table_range(cases, start, end) {
         #some(ls) -> {
           (lo, span) = ls;
-          cur_f' = emit_br_table(f0, key_reg, slice, lo, span, default_blk);
+          cur_f' = emit_br_table_range(f0, key_reg, cases, start, end, lo, span, default_blk);
           stk' = rest;
         },
         #none -> {
-          mid = start + slice.len div 2;
+          mid = start + len div 2;
           piv_k = (cases[mid] else #outOfBounds -> (0, 0))[0];
           (f1, lt_b) = clif_fresh_blk(f0);
           (f2, ge_b) = clif_fresh_blk(f1);
@@ -137,7 +161,7 @@ emit_switch_dispatch(
           cur_f' = clif_emit(f6, "  brif " ++ lt ++ ", " ++ lt_b ++ ", " ++ ge_b);
           stk' = rest.push((ge_b, mid, end)).push((lt_b, start, mid));
         },
-      };
+      },
     };
   }.cur_f
 }

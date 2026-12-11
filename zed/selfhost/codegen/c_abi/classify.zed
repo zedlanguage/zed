@@ -45,7 +45,7 @@ local classify_aapcs64_return(ty_opt: CType | #none, lay: TypeLayout) -> ReturnP
 local classify_win64_return(ty_opt: CType | #none, is_agg: bool, lay: TypeLayout) -> ReturnPassing {
   is_fp = !is_agg
     && match ty_opt { #prim(#f32) -> true, #prim(#f64) -> true, #prim(#longDouble) -> true, _ -> false };
-  pow2_sz = lay.size == 1 || lay.size == 2 || lay.size == 4 || lay.size == 8;
+  pow2_sz = lay.size is int[1, 2, 4, 8];
   if is_fp { #directRegs([#sse]) } else if pow2_sz { #directRegs([#integer]) } else { #indirectSret(true) }
 }
 

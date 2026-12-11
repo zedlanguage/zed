@@ -159,16 +159,16 @@ rt_prim_unary(h: SimHeap, op: int, at: AtomTable, a: Word) -> (SimHeap, Word) {
     #some(_) -> (sim_inc_rc(h, a), a),
     #none -> {
       base_op = bitAnd(op, bitXor(f32_op_flag(), 65535));
-      if base_op == 6 { eval_unary_num(h, at, a, false) } else if base_op == 7 {
-        eval_unary_num(h, at, a, true)
-      } else if base_op == 17 {
-        match word_as_bool(a) { #none -> (h, word_atom(at.type_mismatch)), b -> (h, word_bool_rt(!b)) }
-      } else if base_op == 22 {
-        match word_to_int_sim(h, a) {
+      match base_op {
+        6 -> eval_unary_num(h, at, a, false),
+        7 -> eval_unary_num(h, at, a, true),
+        17 -> match word_as_bool(a) { #none -> (h, word_atom(at.type_mismatch)), b -> (h, word_bool_rt(!b)) },
+        22 -> match word_to_int_sim(h, a) {
           #none -> (h, word_atom(at.type_mismatch)),
           #some(n) -> int_to_word_sim(h, int_from_zed(-int_to_zed(n) - 1)),
-        }
-      } else { (h, word_atom(at.type_mismatch)) }
+        },
+        _ -> (h, word_atom(at.type_mismatch)),
+      }
     },
   }
 }
@@ -247,11 +247,13 @@ local eval_arith_binary(h: SimHeap, op: int, at: AtomTable, a: Word, b: Word) ->
             } else { (h, word_atom(at.type_mismatch)) },
             bbits -> {
               fy = f64_from_bits(bbits);
-              if op == 1 { (h, word_f64_rt(fx + fy)) } else if op == 2 {
-                (h, word_f64_rt(fx - fy))
-              } else if op == 3 { (h, word_f64_rt(fx * fy)) } else if op == 4 {
-                (h, word_f64_rt(fx / fy))
-              } else { (h, word_atom(at.type_mismatch)) }
+              match op {
+                1 -> (h, word_f64_rt(fx + fy)),
+                2 -> (h, word_f64_rt(fx - fy)),
+                3 -> (h, word_f64_rt(fx * fy)),
+                4 -> (h, word_f64_rt(fx / fy)),
+                _ -> (h, word_atom(at.type_mismatch)),
+              }
             },
           }
         },
@@ -262,10 +264,11 @@ local eval_arith_binary(h: SimHeap, op: int, at: AtomTable, a: Word, b: Word) ->
 
 /// Evaluates exact integer arithmetic (`1..=5`, `8`).
 local eval_int_arith(h: SimHeap, op: int, at: AtomTable, x: Int, y: Int) -> (SimHeap, Word) {
-  if op == 1 { int_to_word_sim(h, int_add(x, y)) } else if op == 2 {
-    int_to_word_sim(h, int_sub(x, y))
-  } else if op == 3 { int_to_word_sim(h, int_mul(x, y)) } else if op == 4 {
-    match int_div_euclid(x, y) {
+  match op {
+    1 -> int_to_word_sim(h, int_add(x, y)),
+    2 -> int_to_word_sim(h, int_sub(x, y)),
+    3 -> int_to_word_sim(h, int_mul(x, y)),
+    4 -> match int_div_euclid(x, y) {
       #divByZero -> (h, word_atom(at.div_by_zero)),
       #nonPositiveModulus -> (h, word_atom(at.div_by_zero)),
       #negativeExponent -> (h, word_atom(at.div_by_zero)),
@@ -275,9 +278,8 @@ local eval_int_arith(h: SimHeap, op: int, at: AtomTable, x: Int, y: Int) -> (Sim
       #modulusOverflow(_) -> (h, word_atom(at.div_by_zero)),
       #invalidFloat -> (h, word_atom(at.div_by_zero)),
       v -> int_to_word_sim(h, v),
-    }
-  } else if op == 5 {
-    match int_rem_positive(x, y) {
+    },
+    5 -> match int_rem_positive(x, y) {
       #divByZero -> (h, word_atom(at.div_by_zero)),
       #nonPositiveModulus -> (h, word_atom(at.div_by_zero)),
       #negativeExponent -> (h, word_atom(at.div_by_zero)),
@@ -287,9 +289,8 @@ local eval_int_arith(h: SimHeap, op: int, at: AtomTable, x: Int, y: Int) -> (Sim
       #modulusOverflow(_) -> (h, word_atom(at.div_by_zero)),
       #invalidFloat -> (h, word_atom(at.div_by_zero)),
       v -> int_to_word_sim(h, v),
-    }
-  } else {
-    match int_pow_checked(x, y, DEFAULT_POW_MAX_BITS) {
+    },
+    _ -> match int_pow_checked(x, y, DEFAULT_POW_MAX_BITS) {
       #negativeExponent -> (h, word_atom(at.invalid)),
       #divByZero -> (h, word_atom(at.int_overflow)),
       #nonPositiveModulus -> (h, word_atom(at.int_overflow)),
@@ -299,16 +300,17 @@ local eval_int_arith(h: SimHeap, op: int, at: AtomTable, x: Int, y: Int) -> (Sim
       #modulusOverflow(_) -> (h, word_atom(at.int_overflow)),
       #invalidFloat -> (h, word_atom(at.int_overflow)),
       v -> int_to_word_sim(h, v),
-    }
+    },
   }
 }
 
 /// Evaluates exact rational arithmetic (`1..=4`).
 local eval_rat_arith(h: SimHeap, op: int, at: AtomTable, x: Rat, y: Rat) -> (SimHeap, Word) {
-  if op == 1 { rat_to_word_sim(h, rat_add(x, y)) } else if op == 2 {
-    rat_to_word_sim(h, rat_sub(x, y))
-  } else if op == 3 { rat_to_word_sim(h, rat_mul(x, y)) } else if op == 4 {
-    match rat_div(x, y) {
+  match op {
+    1 -> rat_to_word_sim(h, rat_add(x, y)),
+    2 -> rat_to_word_sim(h, rat_sub(x, y)),
+    3 -> rat_to_word_sim(h, rat_mul(x, y)),
+    4 -> match rat_div(x, y) {
       #divByZero -> (h, word_atom(at.div_by_zero)),
       #nonPositiveModulus -> (h, word_atom(at.div_by_zero)),
       #negativeExponent -> (h, word_atom(at.div_by_zero)),
@@ -318,8 +320,9 @@ local eval_rat_arith(h: SimHeap, op: int, at: AtomTable, x: Rat, y: Rat) -> (Sim
       #modulusOverflow(_) -> (h, word_atom(at.div_by_zero)),
       #invalidFloat -> (h, word_atom(at.div_by_zero)),
       v -> rat_to_word_sim(h, v),
-    }
-  } else { (h, word_atom(at.type_mismatch)) }
+    },
+    _ -> (h, word_atom(at.type_mismatch)),
+  }
 }
 
 /// Evaluates boolean logic (`15`, `16`, `18`) and integer bitwise ops (`19..=21`, `23`, `24`).
@@ -330,10 +333,11 @@ local eval_logic_bit_binary(h: SimHeap, op: int, at: AtomTable, a: Word, b: Word
         #some(y) -> {
           xz = int_to_zed(x);
           yz = int_to_zed(y);
-          if op == 19 { int_to_word_sim(h, int_from_zed(bitAnd(xz, yz))) } else if op == 20 {
-            int_to_word_sim(h, int_from_zed(bitOr(xz, yz)))
-          } else if op == 21 { int_to_word_sim(h, int_from_zed(bitXor(xz, yz))) } else if op == 23 {
-            if int_is_negative(y) { (h, word_atom(at.invalid)) } else if int_is_zero(x) {
+          match op {
+            19 -> int_to_word_sim(h, int_from_zed(bitAnd(xz, yz))),
+            20 -> int_to_word_sim(h, int_from_zed(bitOr(xz, yz))),
+            21 -> int_to_word_sim(h, int_from_zed(bitXor(xz, yz))),
+            23 -> if int_is_negative(y) { (h, word_atom(at.invalid)) } else if int_is_zero(x) {
               (h, word_int(0))
             } else {
               match int_to_u64(y) {
@@ -342,17 +346,17 @@ local eval_logic_bit_binary(h: SimHeap, op: int, at: AtomTable, a: Word, b: Word
                   int_to_word_sim(h, int_from_zed(shl(xz, sh)))
                 },
               }
-            }
-          } else if op == 24 {
-            if int_is_negative(y) { (h, word_atom(at.invalid)) } else {
+            },
+            24 -> if int_is_negative(y) { (h, word_atom(at.invalid)) } else {
               match int_to_u64(y) {
                 #none -> (h, word_int(if int_is_negative(x) then -1 else 0)),
                 sh -> if sh < 0 { (h, word_atom(at.invalid)) } else {
                   int_to_word_sim(h, int_from_zed(shr(xz, sh)))
                 },
               }
-            }
-          } else { (h, word_atom(at.type_mismatch)) }
+            },
+            _ -> (h, word_atom(at.type_mismatch)),
+          }
         },
         #none -> (h, word_atom(at.type_mismatch)),
       },
@@ -360,9 +364,12 @@ local eval_logic_bit_binary(h: SimHeap, op: int, at: AtomTable, a: Word, b: Word
     },
     ba -> match word_as_bool(b) {
       #none -> (h, word_atom(at.type_mismatch)),
-      bb -> if op == 15 { (h, word_bool_rt(ba && bb)) } else if op == 16 {
-        (h, word_bool_rt(ba || bb))
-      } else if op == 18 { (h, word_bool_rt(ba != bb)) } else { (h, word_atom(at.type_mismatch)) },
+      bb -> match op {
+        15 -> (h, word_bool_rt(ba && bb)),
+        16 -> (h, word_bool_rt(ba || bb)),
+        18 -> (h, word_bool_rt(ba != bb)),
+        _ -> (h, word_atom(at.type_mismatch)),
+      },
     },
   }
 }
