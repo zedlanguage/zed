@@ -1,0 +1,182 @@
+//! Generates the internal C11 bridge translation unit (`<prefix>__bridge.c`) for `@export("c")` (`R7-03a`).
+//!
+//! Mirrors: crates/zed-codegen/src/ffi_export/c_lib_bridge.rs
+
+import codegen.c_abi.emit_declarator.{emit_c_declarator};
+
+import codegen.c_abi.types.{CTypeArena};
+
+import codegen.ffi_export.spec.{ExportFnSpec, ExportManifest, ExportParam, ExportedFnPlan};
+
+import codegen.s1_core.clif_ir.{CodegenError};
+
+import codegen.s1_core.str_util.{fmt_int};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{FuncId};
+
+import zir.rc_model.{ModuleRcPlan, rc_plan_func_params};
+
+/// Resolves the exported `FuncId` for Zed function name [zed_name] from `module.c_exports`.
+find_export_func_id(module: ZirModule, zed_name: Utf8String) -> #none | #some(FuncId) = loop i {
+  initial .found: #none | #some(FuncId) = #none;
+  while i < module.c_exports.len && match found { #none -> true, #some(_) -> false };
+  found' = match module.c_exports[i] {
+    #outOfBounds -> #none,
+    exp -> if exp.zed_name == zed_name then #some(exp.func) else #none,
+  };
+}.found;
+
+/// Computes the 64-bit bitmask of `OwnershipMode::Owned` formal parameters for [fid].
+owned_param_mask(rc_plan: ModuleRcPlan, fid: FuncId) -> int {
+  modes = rc_plan_func_params(rc_plan, fid);
+  loop i {
+    initial .mask = 0;
+    while i < modes.len && i < 64;
+    if (modes[i] else #outOfBounds -> #borrowed) == #owned {
+      mask' = bitOr(mask, shl(1, i));
+    };
+  }.mask
+}
+
+/// Formats the C11 parameter list for the internal `<prefix>__impl_<zed_name>` bridge function.
+local format_bridge_params(arena: CTypeArena, manifest: ExportManifest, plan: ExportedFnPlan) -> Utf8String {
+  def_p = ExportParam(name: "", c_ty: 0, contract: #byValueScalarOrStruct, has_default: true);
+  st = loop i {
+    initial .out = "";
+    initial .first = true;
+    while i < plan.spec.params.len;
+    p = plan.spec.params[i] else #outOfBounds -> def_p;
+    if !p.has_default {
+      sep = if first then "" else ", ";
+      decl = emit_c_declarator(arena, p.c_ty, p.name, manifest.standard);
+      out' = out ++ sep ++ decl;
+      first' = false;
+    };
+  };
+  with_opts = match plan.opts_struct_name {
+    #none -> st.out,
+    #some(opts_name) -> {
+      sep = if st.first then "" else ", ";
+      st.out ++ sep ++ "const struct " ++ opts_name ++ " *opts"
+    },
+  };
+  if with_opts == "" then "void" else with_opts
+}
+
+/// Counts required (non-default) parameters on [spec].
+local count_req_params(spec: ExportFnSpec) -> int {
+  def_p = ExportParam(name: "", c_ty: 0, contract: #byValueScalarOrStruct, has_default: true);
+  loop i {
+    initial .cnt = 0;
+    while i < spec.params.len;
+    p = spec.params[i] else #outOfBounds -> def_p;
+    if !p.has_default {
+      cnt' = cnt + 1;
+    };
+  }.cnt
+}
+
+/// Emits one hidden `<prefix>__impl_<zed_name>` C11 bridge function invoking `zed_rt_export_invoke`.
+local emit_single_bridge_fn(
+  fid: FuncId,
+  rc_plan: ModuleRcPlan,
+  arena: CTypeArena,
+  manifest: ExportManifest,
+  plan: ExportedFnPlan,
+) -> Utf8String {
+  pfx = manifest.prefix;
+  sym = plan.spec.c_symbol;
+  res_ty = plan.result_struct_name;
+  impl_sym = pfx ++ "__impl_" ++ plan.spec.zed_name;
+  entry_sym = "zed_entry_" ++ fmt_int(fid);
+  param_decls = format_bridge_params(arena, manifest, plan);
+  omask = owned_param_mask(rc_plan, fid);
+  aflag = if plan.needs_arena_return then "1" else "0";
+  nreq = count_req_params(plan.spec);
+  opts_void = match plan.opts_struct_name { #some(_) -> "    (void)opts;\n", #none -> "" };
+  args_decl = if nreq == 0 { "    const zed_export_arg_t *zed_args = NULL;\n" } else {
+    "    zed_export_arg_t zed_args["
+      ++ fmt_int(nreq)
+      ++ "];\n"
+      ++ "    memset(zed_args, 0, sizeof(zed_args));\n"
+  };
+  "extern zed_word_t "
+    ++ entry_sym
+    ++ "(void *ctx, const zed_word_t *args, size_t len);\n"
+    ++ "__attribute__((visibility(\"hidden\"))) struct "
+    ++ res_ty
+    ++ " "
+    ++ impl_sym
+    ++ "("
+    ++ param_decls
+    ++ ") {\n"
+    ++ "    struct "
+    ++ res_ty
+    ++ " res;\n"
+    ++ "    memset(&res, 0, sizeof(res));\n"
+    ++ opts_void
+    ++ args_decl
+    ++ "    zed_word_t zed_ret = {0ULL, 0ULL};\n"
+    ++ "    void *zed_arena_ptr = NULL;\n"
+    ++ "    size_t zed_arena_len = 0U;\n"
+    ++ "    uint32_t zed_rc = zed_rt_export_invoke("
+    ++ entry_sym
+    ++ ", zed_args, "
+    ++ fmt_int(nreq)
+    ++ "U, "
+    ++ fmt_int(omask)
+    ++ "ULL, "
+    ++ aflag
+    ++ "U, &zed_ret, &zed_arena_ptr, &zed_arena_len);\n"
+    ++ "    if (zed_rc != 0U) {\n"
+    ++ "        res.tag = "
+    ++ sym
+    ++ "_result_invalidArgument;\n"
+    ++ "        return res;\n"
+    ++ "    }\n"
+    ++ "    res.tag = "
+    ++ sym
+    ++ "_result_ok;\n"
+    ++ "    return res;\n}\n"
+}
+
+/// Emits the complete `<prefix>__bridge.c` translation unit for [manifest].
+emit_c_bridge_source(
+  module: ZirModule,
+  rc_plan: ModuleRcPlan,
+  arena: CTypeArena,
+  manifest: ExportManifest,
+) -> #ok(Utf8String) | #err(CodegenError) {
+  pfx = manifest.prefix;
+  hdr = "/* Generated internal Zed C-library bridge ("
+    ++ pfx
+    ++ ") */\n"
+    ++ "#include \""
+    ++ pfx
+    ++ ".h\"\n#include <stddef.h>\n#include <stdint.h>\n#include <string.h>\n\n"
+    ++ "typedef struct { uint64_t tag; uint64_t payload; } zed_word_t;\n"
+    ++ "typedef struct { uint64_t kind; uint64_t a; uint64_t b; } zed_export_arg_t;\n"
+    ++ "typedef zed_word_t (*zed_entry_fn_t)(void *ctx, const zed_word_t *args, size_t len);\n"
+    ++ "extern uint32_t zed_rt_export_invoke(zed_entry_fn_t entry, const zed_export_arg_t *args, "
+    ++ "size_t len, uint64_t owned_mask, uint8_t arena_mode, zed_word_t *out_word, "
+    ++ "void **out_arena_ptr, size_t *out_arena_len);\n\n";
+  st = loop i {
+    initial .out = hdr;
+    initial .err: #none | #some(CodegenError) = #none;
+    while i < manifest.functions.len && match err { #none -> true, #some(_) -> false };
+    nxt = match manifest.functions[i] {
+      #outOfBounds -> (out, err),
+      plan -> match find_export_func_id(module, plan.spec.zed_name) {
+        #none -> (
+          out,
+          #some(#backend("exported function `" ++ plan.spec.zed_name ++ "` missing from ZIR module")),
+        ),
+        #some(fid) -> (out ++ emit_single_bridge_fn(fid, rc_plan, arena, manifest, plan) ++ "\n", err),
+      },
+    };
+    out', err' = nxt;
+  };
+  match st.err { #some(e) -> #err(e), #none -> #ok(st.out) }
+}

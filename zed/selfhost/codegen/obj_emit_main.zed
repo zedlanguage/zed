@@ -26,14 +26,15 @@ import zir.ir_ids.{FuncId};
 
 import zir.rc_model.{ModuleRcPlan, rc_plan_func_params};
 
-/// Encodes scalar [PortCaps] flags into the compact C-ABI bitmask passed to `zed_aot_run`.
+/// Encodes scalar `PortCaps` flags into the compact C-ABI bitmask passed to `zed_aot_run`.
 encode_port_caps(caps: PortCaps) -> int {
   b0 = if caps.stdin then 1 else 0;
   b1 = if caps.stdout then 2 else 0;
   b2 = if caps.stderr then 4 else 0;
   b3 = if caps.clock then 8 else 0;
   b4 = if caps.log then 16 else 0;
-  bitOr(bitOr(b0, b1), bitOr(bitOr(b2, b3), b4))
+  b5 = if caps.pmu then 32 else 0;
+  bitOr(bitOr(bitOr(b0, b1), bitOr(b2, b3)), bitOr(b4, b5))
 }
 
 /// Decodes a C-ABI capability bitmask produced by [encode_port_caps] back into [PortCaps].

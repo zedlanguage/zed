@@ -186,7 +186,7 @@ module_opt_plan_region_has_calls(plan: ModuleOptPlan, rid: RegionId) -> bool {
   }
 }
 
-/// Extracts tight integer `(lo, hi)` bounds from a [DomainSummary] when bounded on both sides.
+/// Extracts tight integer `(lo, hi)` bounds from a `DomainSummary` when bounded on both sides.
 ///
 /// ## Params
 /// - [dom]: Domain refinement summary.

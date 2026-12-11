@@ -49,7 +49,7 @@ probe_simd_fast_div(divisor: int, dividend: int) -> Utf8String {
   }
 }
 
-/// Builds, validates, and inspects a [SimdKernelPlan] for [kind_code] (`0..=4`), returning its digest.
+/// Builds, validates, and inspects a `SimdKernelPlan` for [kind_code] (`0..=4`), returning its digest.
 ///
 /// ## Params
 /// - [kind_code]: `0` MapAffine, `1` FastDiv(7), `2` BoundsRead, `3` EVL blocked, `4` SLP i64x4.

@@ -1,0 +1,88 @@
+//! Production codegen bridge wiring `ZirLinalgTag` functions into `codegen.linalg` kernels (`R6-02a`).
+//!
+//! Mirrors: crates/zed-codegen/src/linalg/lower_bridge.rs
+
+import codegen.linalg.desc_la.{LinalgLowerError, StructuredKind};
+
+import codegen.linalg.emit_la.{lower_linalg_plan_into_module};
+
+import codegen.linalg.plan.{LinalgKernelOp, LinalgKernelPlan, linalg_kernel_plan_new};
+
+import codegen.rt_linalg.{
+  OP_LINALG_CROSS3,
+  OP_LINALG_CROSS7,
+  OP_LINALG_DYN_BATCHED_GEMM,
+  OP_LINALG_DYN_DOT,
+  OP_LINALG_DYN_GEMM,
+  OP_LINALG_DYN_GEMV,
+  OP_LINALG_DYN_INV,
+  OP_LINALG_DYN_OUTER,
+  OP_LINALG_DYN_SOLVE,
+  OP_LINALG_DYN_STRUCT_MATMUL_DIAG,
+  OP_LINALG_DYN_STRUCT_MATMUL_MAT,
+  OP_LINALG_DYN_STRUCT_MATVEC_DIAG,
+  OP_LINALG_DYN_STRUCT_MATVEC_MAT,
+};
+
+import codegen.s2_core.clif.{ClifModule};
+
+import num.error.{int_dec_str};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{FuncId};
+
+import zir.linalg_ad_meta.{ZirLinalgOp, ZirLinalgTag, ZirStructuredKind};
+
+/// Maps a ZIR structured matrix tag [kind] to its `linalg` backend [StructuredKind].
+map_zir_structured_kind(kind: ZirStructuredKind) -> StructuredKind = match kind {
+  #diagonal -> #diagonal,
+  #upperTriangular -> #upperTriangular,
+  #lowerTriangular -> #lowerTriangular,
+  #symmetric -> #symmetric,
+};
+
+/// Resolves `(LinalgKernelOp, rt_linalg_op_tag)` for one `ZirLinalgOp` [op].
+select_dyn_linalg_target(op: ZirLinalgOp) -> (LinalgKernelOp, int) = match op {
+  #matmulDense(_, _, _, _) -> (#dynGemm, OP_LINALG_DYN_GEMM),
+  #matmulBatched(_, _, _, _) -> (#dynBatchedGemm, OP_LINALG_DYN_BATCHED_GEMM),
+  #matmulStructured(kind, _, _) -> {
+    code = if kind == #diagonal then OP_LINALG_DYN_STRUCT_MATMUL_DIAG else OP_LINALG_DYN_STRUCT_MATMUL_MAT;
+    (#dynStructuredMatmul(map_zir_structured_kind(kind)), code)
+  },
+  #matvecDense(_, _) -> (#dynGemv, OP_LINALG_DYN_GEMV),
+  #matvecStructured(kind, _) -> {
+    code = if kind == #diagonal then OP_LINALG_DYN_STRUCT_MATVEC_DIAG else OP_LINALG_DYN_STRUCT_MATVEC_MAT;
+    (#dynStructuredMatvec(map_zir_structured_kind(kind)), code)
+  },
+  #dot(_) -> (#dynDot, OP_LINALG_DYN_DOT),
+  #outer(_, _) -> (#dynOuter, OP_LINALG_DYN_OUTER),
+  #cross3 -> (#cross3, OP_LINALG_CROSS3),
+  #cross7 -> (#cross7, OP_LINALG_CROSS7),
+  #solve -> (#dynSolve, OP_LINALG_DYN_SOLVE),
+  #inv -> (#dynSolve, OP_LINALG_DYN_INV),
+};
+
+/// Finds an attached `ZirLinalgTag` for top-level function [fid] in [zir], if any.
+find_linalg_tag(zir: ZirModule, fid: FuncId) -> #none | #some(ZirLinalgTag) = loop i {
+  initial .found: #none | #some(ZirLinalgTag) = #none;
+  while i < zir.linalg_tags.len && match found { #none -> true, #some(_) -> false };
+  found' = match zir.linalg_tags[i] {
+    #outOfBounds -> #none,
+    tag -> if tag.func == fid then #some(tag) else #none,
+  };
+}.found;
+
+/// Lowers one `ZirLinalgTag` kernel plan into [module], returning `(updated_module, op_tag)`.
+lower_linalg_tag_into_module(module: ClifModule, tag: ZirLinalgTag) -> #ok((ClifModule, int))
+  | #err(LinalgLowerError) {
+  sym = "__zed_la_k_" ++ int_dec_str(tag.func);
+  kop, op_code = select_dyn_linalg_target(tag.op);
+  match linalg_kernel_plan_new(sym, kop) {
+    #err(e) -> #err(e),
+    #ok(plan) -> match lower_linalg_plan_into_module(module, plan) {
+      #err(e) -> #err(e),
+      #ok(m2) -> #ok((m2, op_code)),
+    },
+  }
+}

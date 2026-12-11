@@ -20,7 +20,7 @@ import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
 
 import zir.ir_ops.{ElseArm, IdSpan, NodeKind};
 
-/// Empty fallback [Node] used in unreachable bounds arms.
+/// Empty fallback `Node` used in unreachable bounds arms.
 ///
 /// ## Returns
 /// Fallback `#returnNode`.
@@ -31,25 +31,25 @@ s3_empty_node() -> Node = Node(
   outputs: IdSpan(start: 0, len: 0),
 );
 
-/// Empty fallback [Region] used in unreachable bounds arms.
+/// Empty fallback `Region` used in unreachable bounds arms.
 ///
 /// ## Returns
 /// Empty `#function` region.
 s3_empty_region() -> Region = Region(kind: #function, params: [], nodes: [], results: []);
 
-/// Empty fallback [FuncDef] used in unreachable bounds arms.
+/// Empty fallback `FuncDef` used in unreachable bounds arms.
 ///
 /// ## Returns
-/// Fallback [FuncDef].
+/// Fallback `FuncDef`.
 s3_empty_func() -> FuncDef = FuncDef(name: sym_id(0), body: 0, exported: false, span: span_synthetic());
 
-/// Empty fallback [ValueDef] used in unreachable bounds arms.
+/// Empty fallback `ValueDef` used in unreachable bounds arms.
 ///
 /// ## Returns
-/// Fallback [ValueDef].
+/// Fallback `ValueDef`.
 s3_empty_vdef() -> ValueDef = ValueDef(region: 0, origin: #regionParam(0, 0), name: #none);
 
-/// Returns [Region] at [rid] in [zir], or [s3_empty_region] if out of bounds.
+/// Returns `Region` at [rid] in [zir], or [s3_empty_region] if out of bounds.
 ///
 /// ## Params
 /// - [zir]: ZIR module.
@@ -63,7 +63,7 @@ s3_region_at(zir: ZirModule, rid: RegionId) -> Region {
   }
 }
 
-/// Returns [Node] at [nid] in [zir], or [s3_empty_node] if out of bounds.
+/// Returns `Node` at [nid] in [zir], or [s3_empty_node] if out of bounds.
 ///
 /// ## Params
 /// - [zir]: ZIR module.
@@ -77,7 +77,7 @@ s3_node_at(zir: ZirModule, nid: NodeId) -> Node {
   }
 }
 
-/// Returns [FuncDef] at [fid] in [zir], or [s3_empty_func] if out of bounds.
+/// Returns `FuncDef` at [fid] in [zir], or [s3_empty_func] if out of bounds.
 ///
 /// ## Params
 /// - [zir]: ZIR module.
@@ -91,7 +91,7 @@ s3_func_at(zir: ZirModule, fid: FuncId) -> FuncDef {
   }
 }
 
-/// Returns [ValueDef] at [vid] in [zir], or [s3_empty_vdef] if out of bounds.
+/// Returns `ValueDef` at [vid] in [zir], or [s3_empty_vdef] if out of bounds.
 ///
 /// ## Params
 /// - [zir]: ZIR module.
@@ -144,7 +144,7 @@ s3_branches(zir: ZirModule, sp: IdSpan) -> [RegionId] = match zir_region_pool_sl
   #none -> [],
 };
 
-/// Returns the [ElseArm] slice of [sp] (empty if out of bounds).
+/// Returns the `ElseArm` slice of [sp] (empty if out of bounds).
 ///
 /// ## Params
 /// - [zir]: ZIR module.

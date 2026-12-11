@@ -1,0 +1,93 @@
+//! SSA lowering for canonical dynamic `ZEDTY\x01\x00\x00` type-test descriptors (`R1-07b/lower-expr`).
+//!
+//! Mirrors: crates/zed-codegen/src/ssa_type_test.rs
+
+import codegen.s3_core.abi.{SsaVal, ValRepr};
+
+import codegen.s3_core.clif_ir.{
+  FuncValMap,
+  IrFunc,
+  IrModule,
+  box_to_word_ir,
+  convert_repr_ir,
+  func_val_map_get,
+  ir_emit1,
+  ir_iconst,
+  ir_module_declare_data,
+};
+
+import rt.word_atoms.{tag_bool, tag_f64, tag_unit};
+
+import zir.ir_ids.{ValueId};
+
+import zir.type_test.{type_test_spec_decode};
+
+import zir.type_test_types.{TypeTestCarrier, TypeTestSpec};
+
+/// Attempts a zero-call branchless inline tag test for scalar carrier predicates in [spec].
+local try_emit_inline_fast_path(f: IrFunc, spec: TypeTestSpec, val: SsaVal) -> #none | #some((IrFunc, int)) {
+  if spec.root < 0 || spec.root >= spec.nodes.len { #none } else {
+    root_node = spec.nodes[spec.root] else #outOfBounds -> #carrier(#never);
+    match root_node {
+      #carrier(carrier) -> {
+        hit_opt: #none | #some((IrFunc, int)) = match val {
+          #unit -> #some(ir_iconst(f, #i8, if carrier == #unit || carrier == #any then 1 else 0)),
+          #boolReg(_) -> #some(ir_iconst(f, #i8, if carrier == #bool || carrier == #any then 1 else 0)),
+          #i64Reg(_) -> #some(ir_iconst(f, #i8, if carrier == #int || carrier == #any then 1 else 0)),
+          #f32Reg(_) -> #some(ir_iconst(f, #i8, if carrier == #float || carrier == #any then 1 else 0)),
+          #f64Reg(_) -> #some(ir_iconst(f, #i8, if carrier == #float || carrier == #any then 1 else 0)),
+          #atomReg(_) -> #some(ir_iconst(f, #i8, if carrier == #anyAtom || carrier == #any then 1 else 0)),
+          #wordReg(wt, _) -> match carrier {
+            #unit -> #some(ir_emit1(f, "icmp_imm", #i8, [wt], tag_unit(), "eq")),
+            #bool -> #some(ir_emit1(f, "icmp_imm", #i8, [wt], tag_bool(), "eq")),
+            #float -> #some(ir_emit1(f, "icmp_imm", #i8, [wt], tag_f64(), "eq")),
+            #any -> #some(ir_iconst(f, #i8, 1)),
+            #never -> #some(ir_iconst(f, #i8, 0)),
+            _ -> #none,
+          },
+        };
+        match hit_opt {
+          #none -> #none,
+          #some((f1, raw_hit)) -> if spec.negated {
+            f2, one = ir_iconst(f1, #i8, 1);
+            #some(ir_emit1(f2, "bxor", #i8, [raw_hit, one], 0, ""))
+          } else { #some((f1, raw_hit)) },
+        }
+      },
+      _ -> #none,
+    }
+  }
+}
+
+/// Lowers a dynamic `ZEDTY\x01\x00\x00` type-test descriptor [raw_bytes] on [scrut_vid] into [out_repr].
+emit_type_test_ssa(
+  m: IrModule,
+  f: IrFunc,
+  vmap: FuncValMap,
+  ctx_reg: int,
+  raw_bytes: [int],
+  scrut_vid: ValueId,
+  out_repr: ValRepr,
+) -> (IrModule, IrFunc, SsaVal) {
+  val = match func_val_map_get(vmap, scrut_vid) { #some(v) -> v, #none -> #unit };
+  fast = match type_test_spec_decode(raw_bytes) {
+    #some(spec) -> try_emit_inline_fast_path(f, spec, val),
+    #none -> #none,
+  };
+  match fast {
+    #some((f1, b_reg)) -> {
+      f2, sv = convert_repr_ir(f1, #boolReg(b_reg), out_repr);
+      (m, f2, sv)
+    },
+    #none -> {
+      m1, did = ir_module_declare_data(m, "zed_type_test_spec", raw_bytes);
+      f1, pv = ir_iconst(f, #i64, did);
+      f2, lv = ir_iconst(f1, #i64, raw_bytes.len);
+      f3, wp = box_to_word_ir(f2, val);
+      wt, wp_r = wp;
+      f4, b = ir_emit1(f3, "call", #i8, [ctx_reg, pv, lv, wt, wp_r], 0, "zed_jit_type_test");
+      f5, sv = convert_repr_ir(f4, #boolReg(b), out_repr);
+      (m1, f5, sv)
+    },
+  }
+}

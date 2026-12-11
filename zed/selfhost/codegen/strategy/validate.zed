@@ -5,11 +5,14 @@
 import codegen.strategy.catalog.{
   LoweringPassId,
   LoweringPhase,
+  cranelift_default_pipeline,
   lowering_pass_payload_u32,
   lowering_phase_rank,
 };
 
 import codegen.strategy.catalog_data.{pass_descriptor};
+
+import codegen.strategy.profiles.{target_profile};
 
 import codegen.strategy.targets.{
   LowerSupport,
@@ -56,7 +59,7 @@ type StrategyValidationError = #emptyPipeline
 /// - [target]: Target architecture certified.
 /// - [is_cryptosafe]: Whether `@cryptosafe` constant-time rules were enforced.
 /// - [phases_mask]: Bitmask of [LoweringPhase]s present in [passes].
-/// - [plan_digest]: Canonical 32-byte BLAKE3 [Digest].
+/// - [plan_digest]: Canonical 32-byte BLAKE3 `Digest`.
 /// - [passes]: Validated pass sequence in execution order.
 struct ValidatedLoweringPlan {
   target: TargetKind,
@@ -210,3 +213,41 @@ validate_carrier_on_target(profile: TargetProfile, carrier: NumericCarrier) -> #
   #targetBlocker(reason) -> #err(#targetCarrierBlocked(profile.kind, carrier, reason)),
   sup -> #ok(sup),
 };
+
+/// Fast-mode Cranelift 5-pass pipeline matching `CLIF_FAST_PASSES`.
+clif_fast_passes() -> [LoweringPassId] = [
+  #clifPreopt,
+  #clifIsleSelect,
+  #clifRegalloc2Fastalloc,
+  #clifFrameSlotLower,
+  #clifAbiTailCall,
+];
+
+/// Zero-allocation host Cranelift lowering-plan validator returning the canonical 32-byte digest.
+validate_host_lowering_plan_zero_alloc(is_cryptosafe: bool, optimized: bool) -> Digest {
+  profile = target_profile(#x86_64Avx2);
+  passes = if optimized then cranelift_default_pipeline() else clif_fast_passes();
+  _ = match validate_carrier_on_target(profile, #i64) { #ok(_) -> 0, #err(_) -> 1 };
+  h0 = hasher_with_domain("zed.codegen.lowering_plan.v1")
+    .write_u8(target_kind_tag(profile.kind))
+    .write_bool(is_cryptosafe);
+  res = loop i {
+    initial .h = h0;
+    initial .prev: #none | #some((LoweringPassId, LoweringPhase)) = #none;
+    while i < passes.len;
+    pass = passes[i] else #outOfBounds -> #clifPreopt;
+    nxt = match validate_pass_on_target(profile, prev, i, pass, is_cryptosafe) {
+      #err(_) -> (h, prev),
+      #ok(phase) -> {
+        d = pass_descriptor(pass);
+        h2 = h
+          .write_bytes([lowering_phase_rank(phase), backend_kind_tag(d.backend)])
+          .write_u32(lowering_pass_payload_u32(pass))
+          .write_str(d.name);
+        (h2, #some((pass, phase)))
+      },
+    };
+    h', prev' = nxt;
+  };
+  res.h.finish
+}

@@ -2,7 +2,7 @@
 //!
 //! Mirrors: crates/zed-codegen/src/abi_map.rs
 
-import codegen.s1_core.clif_ir.{ClifSignature, ClifType, CodegenError, clif_sig_sysv};
+import codegen.s1_core.clif_ir.{ClifSignature, ClifType, CodegenError, clif_sig_sysv, clif_sig_tail};
 
 import ds.id.{u32_max};
 
@@ -21,6 +21,9 @@ internal_multi_payload_tag() -> int = u32_max() - 3;
 
 /// Reserved internal sentinel atom tag for `IntervalSet` allocation (`u32::MAX - 4`).
 internal_interval_set_tag() -> int = u32_max() - 4;
+
+/// Reserved internal `ObjTag::AtomPayload` tag for Perceus-managed resource boxes (`u32::MAX - 5`).
+internal_resource_tag() -> int = u32_max() - 5;
 
 /// Bit flag ORed into C-ABI primitive opcodes when arithmetic must round in IEEE-754 `f32`.
 f32_op_flag() -> int = 256;
@@ -147,6 +150,20 @@ const_blob_pool_is_empty(pool: ConstBlobPool) -> bool = pool.blobs.len == 0;
 
 /// Uniform C-ABI signature for closure trampolines: `(ctx, clo_tag, clo_pay, args_ptr, args_len) -> Word`.
 closure_trampoline_sig() -> ClifSignature = clif_sig_sysv([#i64, #i64, #i64, #i64, #i64], [#i64, #i64]);
+
+/// `CallConv::Tail` direct-argument signature for compiled closures with [param_count] formal arguments.
+closure_tail_sig(param_count: int) -> ClifSignature {
+  ps = loop i {
+    initial .acc: [ClifType] = [#i64, #i64, #i64, #i8];
+    while i < param_count;
+    acc' = acc.push(#i64).push(#i64);
+  }.acc;
+  clif_sig_tail(ps, [#i64, #i64])
+}
+
+/// Checks whether a boxed `(word_tag, word_pay)` pair unboxes to `true` under `ValRepr::UnboxedBool`
+/// (`word_tag == tag_bool() && word_pay != 0`).
+unbox_bool_word_checked(word_tag: int, word_pay: int) -> bool = word_tag == tag_bool() && word_pay != 0;
 
 /// Uniform C-ABI signature for entry wrappers: `(ctx, args_ptr, args_len) -> (I64, I64)`.
 entry_wrapper_sig() -> ClifSignature = clif_sig_sysv([#i64, #i64, #i64], [#i64, #i64]);

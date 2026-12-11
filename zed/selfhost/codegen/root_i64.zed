@@ -1,0 +1,141 @@
+//! Pure `i64` `ZirGraph` Cranelift IR lowering (`eval_i64_jit` / `emit_object`).
+//!
+//! Mirrors: crates/zed-codegen/src/root_i64.rs
+
+import codegen.s1_core.clif_ir.{
+  ClifBlock,
+  ClifFunction,
+  ClifInst,
+  ClifSignature,
+  CodegenError,
+  OptLevel,
+  clif_function_display,
+  clif_sig_sysv,
+  clif_val_name,
+};
+
+import codegen.s1_core.str_util.{fmt_int};
+
+import num.int.{I64_MAX, I64_MIN};
+
+/// Minimal scalar `i64` graph op mirroring `zed_zir::ZirOp`.
+type RootI64Op = #constI64(int)
+  | #constBool(bool)
+  | #addI64(int, int)
+  | #subI64(int, int)
+  | #mulI64(int, int);
+
+/// Pure `i64` root region graph lowered by [eval_root_i64_graph] and [lower_root_i64].
+struct RootI64Graph { ops: [RootI64Op], result: #none | #some(int) }
+
+/// Builds the `zed_root` signature (`(ovf_out_ptr: i64) -> i64` or `() -> i64`).
+init_root_i64_sig(ovf_out_param: bool) -> ClifSignature {
+  ptypes = if ovf_out_param then [#i64] else [];
+  clif_sig_sysv(ptypes, [#i64])
+}
+
+/// Evaluates checked signed 64-bit arithmetic for one binary `RootI64Op`, returning `(val, overflowed)`.
+checked_i64_binop_eval(op: RootI64Op, a: int, b: int) -> (int, bool) {
+  wide = match op { #addI64(_, _) -> a + b, #subI64(_, _) -> a - b, #mulI64(_, _) -> a * b, _ -> 0 };
+  (wide, wide < I64_MIN || wide > I64_MAX)
+}
+
+/// Evaluates [graph] checking signed 64-bit arithmetic overflow exactly.
+eval_root_i64_graph(graph: RootI64Graph) -> #ok(int) | #err(CodegenError) {
+  match graph.result {
+    #none -> #err(#missingResult),
+    #some(res_idx) -> if res_idx < 0 || res_idx >= graph.ops.len { #err(#missingResult) } else {
+      r = loop i {
+        initial .vals: [int] = [];
+        initial .ovf = false;
+        initial .bad = false;
+        while i < graph.ops.len && !bad;
+        op = graph.ops[i] else #outOfBounds -> #constI64(0);
+        match op {
+          #constI64(v) -> {
+            vals' = vals.push(v);
+          },
+          #constBool(b) -> {
+            vals' = vals.push(if b then 1 else 0);
+          },
+          #addI64(a, b) -> if a < 0 || a >= vals.len || b < 0 || b >= vals.len {
+            bad' = true;
+          } else {
+            v, o = checked_i64_binop_eval(op, vals[a] else #outOfBounds -> 0, vals[b] else #outOfBounds -> 0);
+            if o {
+              ovf' = true;
+            };
+            vals' = vals.push(v);
+          },
+          #subI64(a, b) -> if a < 0 || a >= vals.len || b < 0 || b >= vals.len {
+            bad' = true;
+          } else {
+            v, o = checked_i64_binop_eval(op, vals[a] else #outOfBounds -> 0, vals[b] else #outOfBounds -> 0);
+            if o {
+              ovf' = true;
+            };
+            vals' = vals.push(v);
+          },
+          #mulI64(a, b) -> if a < 0 || a >= vals.len || b < 0 || b >= vals.len {
+            bad' = true;
+          } else {
+            v, o = checked_i64_binop_eval(op, vals[a] else #outOfBounds -> 0, vals[b] else #outOfBounds -> 0);
+            if o {
+              ovf' = true;
+            };
+            vals' = vals.push(v);
+          },
+        };
+      };
+      if r.bad { #err(#invalidZir("out-of-range node reference")) } else if r.ovf {
+        #err(#runtime("signed i64 arithmetic overflow in eval_i64_jit"))
+      } else { #ok(r.vals[res_idx] else #outOfBounds -> 0) }
+    },
+  }
+}
+
+/// Emits one `ClifInst` for a single [RootI64Op] at node index [idx].
+local lower_one_root_op(idx: int, op: RootI64Op) -> ClifInst = match op {
+  #constI64(v) -> ClifInst(results: [idx + 1], opcode: "iconst.i64", operands: [fmt_int(v)]),
+  #constBool(b) -> ClifInst(results: [idx + 1], opcode: "iconst.i64", operands: [if b then "1" else "0"]),
+  #addI64(a, b) -> ClifInst(
+    results: [idx + 1],
+    opcode: "iadd_checked.i64",
+    operands: [clif_val_name(a + 1), clif_val_name(b + 1)],
+  ),
+  #subI64(a, b) -> ClifInst(
+    results: [idx + 1],
+    opcode: "isub_checked.i64",
+    operands: [clif_val_name(a + 1), clif_val_name(b + 1)],
+  ),
+  #mulI64(a, b) -> ClifInst(
+    results: [idx + 1],
+    opcode: "imul_checked.i64",
+    operands: [clif_val_name(a + 1), clif_val_name(b + 1)],
+  ),
+};
+
+/// Lowers [graph] into a checked `zed_root` `ClifFunction` and its canonical CLIF text.
+lower_root_i64(graph: RootI64Graph, ovf_out_param: bool, opt: OptLevel) -> #ok((ClifFunction, Utf8String))
+  | #err(CodegenError) {
+  match graph.result {
+    #none -> #err(#missingResult),
+    #some(res_idx) -> if res_idx < 0 || res_idx >= graph.ops.len { #err(#missingResult) } else {
+      sig = init_root_i64_sig(ovf_out_param);
+      _ = match opt { #fast -> 0, #speed -> 1 };
+      insts = loop i {
+        initial .acc: [ClifInst] = [];
+        while i < graph.ops.len;
+        op = graph.ops[i] else #outOfBounds -> #constI64(0);
+        acc' = acc.push(lower_one_root_op(i, op));
+      }.acc;
+      tail_inst = if ovf_out_param {
+        ClifInst(results: [], opcode: "store.i8", operands: ["v0", "ovf"])
+      } else { ClifInst(results: [], opcode: "trapnz", operands: ["ovf", "int_ovf"]) };
+      ret_inst = ClifInst(results: [], opcode: "return", operands: [clif_val_name(res_idx + 1)]);
+      blk = ClifBlock(id: 0, params: sig.params, insts: insts.push(tail_inst).push(ret_inst));
+      cf = ClifFunction(name: "zed_root", sig:, blocks: [blk]);
+      #ok((cf, clif_function_display(cf)))
+    },
+  }
+}

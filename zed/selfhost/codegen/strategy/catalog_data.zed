@@ -442,11 +442,11 @@ construct_lowering(construct: ZirConstruct) -> ConstructLoweringEntry = match co
 /// Folds a slice of passes into [h] matching Rust `catalog_digest`.
 ///
 /// ## Params
-/// - [h]: Active framed [Hasher].
+/// - [h]: Active framed `Hasher`.
 /// - [passes]: Pass slice.
 ///
 /// ## Returns
-/// Updated [Hasher].
+/// Updated `Hasher`.
 local hash_pass_list(h: Hasher, passes: [LoweringPassId]) -> Hasher {
   loop j {
     initial .cur = h;
@@ -470,7 +470,7 @@ local hash_pass_list(h: Hasher, passes: [LoweringPassId]) -> Hasher {
 /// Matches Rust `zed_codegen::strategy::catalog_digest` byte-for-byte.
 ///
 /// ## Returns
-/// 32-byte BLAKE3 [Digest].
+/// 32-byte BLAKE3 `Digest`.
 catalog_digest() -> Digest {
   cs = all_zir_constructs();
   h = loop i {

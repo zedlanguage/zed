@@ -1,0 +1,26 @@
+//! Runtime C-ABI symbol declarations for `zed_jit_linalg_*` shims (`R6-02a/linalg-lower`).
+//!
+//! Mirrors: crates/zed-codegen/src/linalg/rt_syms.rs
+
+import codegen.s3_core.clif_ir.{IrModule, IrSig, IrType, ir_module_declare_func};
+
+/// Declared `IrModule` handles for `rt_linalg` C-ABI marshalers.
+struct LinalgRtSymbols { dyn_f64: int, tiled_gemm_f64: int }
+
+/// Returns the 2 canonical `(symbol_name, param_types, return_types)` specs for `rt_linalg`.
+linalg_rt_symbol_specs() -> [(Utf8String, [IrType], [IrType])] {
+  w: [IrType] = [#i64, #i64];
+  dyn_p: [IrType] = [#i64, #i64, #i64, #i32, #i32, #i32, #i64, #i64, #i64, #i64];
+  tiled_p: [IrType] = [#i64, #i64, #i64, #i64, #i64, #i64, #i64, #i32, #i64, #i64, #i64, #i64];
+  [("zed_jit_linalg_dyn_f64", dyn_p, w), ("zed_jit_linalg_tiled_gemm_f64", tiled_p, w)]
+}
+
+/// Declares both `zed_jit_linalg_*` C-ABI imports inside [m].
+declare_linalg_rt_symbols(m: IrModule) -> (IrModule, LinalgRtSymbols) {
+  specs = linalg_rt_symbol_specs();
+  n0, p0, r0 = specs[0] else #outOfBounds -> ("", [], []);
+  n1, p1, r1 = specs[1] else #outOfBounds -> ("", [], []);
+  m1, dyn_id = ir_module_declare_func(m, n0, IrSig(params: p0, returns: r0), false);
+  m2, tiled_id = ir_module_declare_func(m1, n1, IrSig(params: p1, returns: r1), false);
+  (m2, LinalgRtSymbols(dyn_f64: dyn_id, tiled_gemm_f64: tiled_id))
+}

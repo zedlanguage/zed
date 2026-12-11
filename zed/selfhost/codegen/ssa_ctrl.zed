@@ -316,7 +316,7 @@ emit_theta_skeleton(f: IrFunc, init_vals: [SsaVal], param_reprs: [ValRepr]) -> (
 /// - [f]: Function builder.
 /// - [ctx_reg]: Runtime context register.
 /// - [body_res]: Guarded body output [SsaVal].
-/// - [arms]: Ordered [ElseArm] handlers.
+/// - [arms]: Ordered `ElseArm` handlers.
 /// - [out_repr]: Target merged return representation.
 ///
 /// ## Returns

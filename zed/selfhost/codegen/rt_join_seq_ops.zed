@@ -110,7 +110,7 @@ local stable_sort_keyed(heap: RtHeap, pairs: [(Word, Word)], descending: bool) -
 /// Sorts [coll] stably in `O(n log n)` by key extractor [key_fn], returning a balanced `PamSeq`.
 ///
 /// ## Params
-/// - [heap]: Owned [RtHeap].
+/// - [heap]: Owned `RtHeap`.
 /// - [at]: Built-in [AtomTable].
 /// - [coll]: Target sequence or collection word.
 /// - [key_fn]: Key extractor `(RtHeap, Word) -> (RtHeap, Word)`.
@@ -169,7 +169,7 @@ zed_jit_seq_sort_owned(
 /// Groups consecutive elements of [coll] sharing equal `key_fn(x)` into nested non-empty `PamSeq` runs.
 ///
 /// ## Params
-/// - [heap]: Owned [RtHeap].
+/// - [heap]: Owned `RtHeap`.
 /// - [at]: Built-in [AtomTable].
 /// - [coll]: Target sequence word.
 /// - [key_fn]: Run-key extractor `(RtHeap, Word) -> (RtHeap, Word)`.
@@ -255,7 +255,7 @@ zed_jit_seq_chunk_by_owned(
 /// Allocates a `PamSeq` of integer words `[lo..hi)` (clamped if `hi <= lo`).
 ///
 /// ## Params
-/// - [heap]: Owned [RtHeap].
+/// - [heap]: Owned `RtHeap`.
 /// - [at]: Built-in [AtomTable].
 /// - [lo]: Inclusive lower integer.
 /// - [hi]: Exclusive upper integer.

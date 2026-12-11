@@ -1,0 +1,104 @@
+//! Runtime C-ABI symbol declarations for `abi_gen` (`FrameRing`, `FrameBank`, `patch`/`splice`, wavefronts).
+//!
+//! Mirrors: crates/zed-codegen/src/ssa_gen_rt.rs
+
+import codegen.s3_core.clif_ir.{IrModule, IrSig, IrType, ir_module_declare_func};
+
+/// Declared `IrModule` handles for all 21 `abi_gen` runtime C-ABI symbols.
+struct GenRtSymbols {
+  frame_ring_new: int,
+  frame_ring_push: int,
+  frame_ring_push_sentinel: int,
+  frame_ring_get_rel: int,
+  frame_ring_get_abs: int,
+  frame_ring_len: int,
+  frame_ring_retained: int,
+  frame_ring_snapshot: int,
+  frame_ring_free: int,
+  frame_bank_new: int,
+  frame_bank_push: int,
+  frame_bank_get_rel: int,
+  frame_bank_get_abs: int,
+  frame_bank_free: int,
+  pvec_patch: int,
+  pvec_splice: int,
+  pmap_patch: int,
+  wf_hyperplane_run: int,
+  wf_grid_2d_run: int,
+  wf_stencil_1d_run: int,
+  wf_edit_distance: int,
+}
+
+/// Returns all 21 canonical `(symbol_name, param_types, return_types)` specs matching `GEN_DECL_SPECS`.
+gen_rt_symbol_specs() -> [(Utf8String, [IrType], [IrType])] {
+  w: [IrType] = [#i64, #i64];
+  patch: [IrType] = [#i64, #i64, #i64, #i64, #i64, #i32, #i64];
+  wf12: [IrType] = [#i64, #i64, #i64, #i64, #i64, #i64, #i64, #i64, #i64, #i64, #i64, #i64];
+  wf13: [IrType] = [#i64, #i64, #i64, #i64, #i64, #i64, #i64, #i64, #i64, #i64, #i64, #i64, #i64];
+  wf8: [IrType] = [#i64, #i64, #i64, #i64, #i64, #i64, #i64, #i64];
+  wf5: [IrType] = [#i64, #i64, #i64, #i64, #i64];
+  [
+    ("zed_rt_frame_ring_new", [#i8, #i32, #i64], [#i64]),
+    ("zed_rt_frame_ring_push", [#i64, #i64, #i64, #i64], w),
+    ("zed_rt_frame_ring_push_sentinel", [#i64, #i64, #i64, #i64], w),
+    ("zed_rt_frame_ring_get_rel", [#i64, #i64, #i64, #i64, #i32], w),
+    ("zed_rt_frame_ring_get_abs", [#i64, #i64, #i64, #i64, #i32], w),
+    ("zed_rt_frame_ring_len", [#i64], [#i64]),
+    ("zed_rt_frame_ring_retained", [#i64], [#i64]),
+    ("zed_rt_frame_ring_snapshot", [#i64, #i64], w),
+    ("zed_rt_frame_ring_free", [#i64, #i64], []),
+    ("zed_rt_frame_bank_new", [#i64, #i64, #i64], [#i64]),
+    ("zed_rt_frame_bank_push", [#i64, #i64, #i64, #i64], w),
+    ("zed_rt_frame_bank_get_rel", [#i64, #i64, #i64, #i64, #i32], w),
+    ("zed_rt_frame_bank_get_abs", [#i64, #i64, #i64, #i64, #i32], w),
+    ("zed_rt_frame_bank_free", [#i64, #i64], []),
+    ("zed_rt_pvec_patch", patch, w),
+    ("zed_rt_pvec_splice", patch, w),
+    ("zed_rt_pmap_patch", patch, w),
+    ("zed_rt_wavefront_hyperplane_run", wf12, [#i64]),
+    ("zed_rt_wavefront_grid_2d_run", wf13, [#i64]),
+    ("zed_rt_wavefront_stencil_1d_run", wf8, [#i64]),
+    ("zed_rt_wavefront_edit_distance", wf5, [#i64]),
+  ]
+}
+
+/// Declares all 21 `abi_gen` C-ABI runtime imports inside [m].
+declare_gen_rt_symbols(m: IrModule) -> (IrModule, GenRtSymbols) {
+  specs = gen_rt_symbol_specs();
+  st = loop i {
+    initial .cur = m;
+    initial .ids: [int] = [];
+    while i < specs.len;
+    name, ps, rs = specs[i] else #outOfBounds -> ("", [], []);
+    m2, id = ir_module_declare_func(cur, name, IrSig(params: ps, returns: rs), false);
+    cur' = m2;
+    ids' = ids.push(id);
+  };
+  g = (i: int) -> st.ids[i] else #outOfBounds -> 0;
+  (
+    st.cur,
+    GenRtSymbols(
+      frame_ring_new: g(0),
+      frame_ring_push: g(1),
+      frame_ring_push_sentinel: g(2),
+      frame_ring_get_rel: g(3),
+      frame_ring_get_abs: g(4),
+      frame_ring_len: g(5),
+      frame_ring_retained: g(6),
+      frame_ring_snapshot: g(7),
+      frame_ring_free: g(8),
+      frame_bank_new: g(9),
+      frame_bank_push: g(10),
+      frame_bank_get_rel: g(11),
+      frame_bank_get_abs: g(12),
+      frame_bank_free: g(13),
+      pvec_patch: g(14),
+      pvec_splice: g(15),
+      pmap_patch: g(16),
+      wf_hyperplane_run: g(17),
+      wf_grid_2d_run: g(18),
+      wf_stencil_1d_run: g(19),
+      wf_edit_distance: g(20),
+    ),
+  )
+}

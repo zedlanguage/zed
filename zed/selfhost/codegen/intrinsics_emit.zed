@@ -8,9 +8,13 @@ import codegen.intrinsics.{X86IsaFlags, active_tier_for_func, effective_intrinsi
 
 import codegen.intrinsics_emit.dispatch.{
   TierDispatcherPlan,
+  TierVariantIndex,
   compute_live_top_funcs,
   emit_tier_dispatcher_clif,
   plan_tier_dispatcher,
+  tier_index_intrinsic_of,
+  tier_index_is_cryptosafe,
+  tier_index_tier_of,
 };
 
 import codegen.s1_core.clif_ir.{ClifFunction, ClifInst};
@@ -33,7 +37,13 @@ import zir.intrinsics.{
   cpu_feat_sse42,
 };
 
-import zir.intrinsics_tiers.{IntrinsicTag, TargetArch, target_arch_host};
+import zir.intrinsics_tiers.{
+  IntrinsicTag,
+  TargetArch,
+  cpu_tier_baseline,
+  cpu_tier_from_host_mask,
+  target_arch_host,
+};
 
 import zir.intrinsics_tiers_mask.{required_feature_mask};
 
@@ -60,7 +70,7 @@ type ScalarIntrinsicOp = #bitPopcnt
   | #mathMaxIeee
   | #mathFma;
 
-/// Maps an [IntrinsicId] to its scalar Cranelift instruction op, or `#none` if non-scalar.
+/// Maps an `IntrinsicId` to its scalar Cranelift instruction op, or `#none` if non-scalar.
 scalar_op_from_id(id: IntrinsicId) -> ScalarIntrinsicOp | #none = match id {
   #bitPopcount -> #bitPopcnt,
   #bitClz -> #bitClz,
@@ -183,6 +193,61 @@ caller_can_lower_natively(
         isa_supports_req_mask(base_flags, info.req_mask)
       }
     },
+  }
+}
+
+/// `O(1)` indexed version of [caller_can_lower_natively] using explicit `(tier_idx, in_cs)`.
+caller_can_lower_natively_idx(
+  zir: ZirModule,
+  base_flags: X86IsaFlags,
+  tier_idx: int,
+  in_cs: bool,
+  host_mask: int,
+  id: IntrinsicId,
+) -> bool {
+  tier = if tier_idx >= 0 && tier_idx < zir.cpu_tiers.len {
+    zir.cpu_tiers[tier_idx] else #outOfBounds -> cpu_tier_baseline(target_arch_host())
+  } else if zir.cpu_tiers.len > 0 {
+    zir.cpu_tiers[0] else #outOfBounds -> cpu_tier_baseline(target_arch_host())
+  } else { cpu_tier_from_host_mask(target_arch_host(), host_mask) };
+  match effective_intrinsic_lowering(tier.arch, tier, id, in_cs) {
+    #fallbackToZedBody -> false,
+    #nativeInst(info) -> if info.req_mask == 0 { true } else if tier_idx > 0 && tier_idx < zir.cpu_tiers.len {
+      bitAnd(tier.req_mask, info.req_mask) == info.req_mask
+    } else { isa_supports_req_mask(base_flags, info.req_mask) },
+  }
+}
+
+/// Returns `true` iff a direct call to [callee_fid] from optional [caller_fid] lowers purely inline.
+is_pure_native_scalar_intrinsic_apply(
+  zir: ZirModule,
+  base_flags: X86IsaFlags,
+  tier_index: TierVariantIndex,
+  caller_fid: #none | #some(FuncId),
+  callee_fid: FuncId,
+  arg_reprs: [ValRepr],
+  host_mask: int,
+) -> bool {
+  if match caller_fid { #none -> zir.cryptosafe_funcs.len > 0, #some(_) -> false } { false } else {
+    match tier_index_intrinsic_of(tier_index, callee_fid) {
+      #none -> false,
+      #some(id) -> match scalar_op_from_id(id) {
+        #none -> false,
+        op -> {
+          tidx = match caller_fid { #some(f) -> tier_index_tier_of(tier_index, f), #none -> 0 };
+          in_cs = match caller_fid { #some(f) -> tier_index_is_cryptosafe(tier_index, f), #none -> false };
+          if !caller_can_lower_natively_idx(zir, base_flags, tidx, in_cs, host_mask, id) { false } else {
+            want = scalar_op_unboxed_repr(op);
+            arg_reprs.len == scalar_op_arity(op)
+              && loop i {
+                initial .ok = true;
+                while i < arg_reprs.len && ok;
+                ok' = (arg_reprs[i] else #outOfBounds -> #boxedWord) == want;
+              }.ok
+          }
+        },
+      },
+    }
   }
 }
 

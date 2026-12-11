@@ -1,0 +1,80 @@
+//! Vulkan 1.2 SPIR-V header validation, launcher path derivation, and C++17 host runner emission (`§4.3`).
+//!
+//! Mirrors: crates/zed-codegen/src/gpu/vulkan_exec.rs
+
+import codegen.s1_core.str_util.{fmt_int};
+
+import zir.bytes.{le_bytes_to_uint};
+
+/// Canonical SPIR-V binary magic bytes (`0x07230203` little-endian).
+spirv_magic_bytes() -> [int] = [3, 2, 35, 7];
+
+/// Returns the companion host launcher path emitted alongside a built `.spv` artifact.
+vulkan_launcher_path(spv_path: Utf8String) -> Utf8String = spv_path ++ ".launcher";
+
+/// Validates SPIR-V header framing (`>= 20` bytes, 4-byte aligned, magic `0x07230203`).
+check_spirv_header(spv_bytes: [int]) -> #ok | #err(Utf8String) {
+  if spv_bytes.len < 20
+    || spv_bytes.len mod 4 != 0
+    || (spv_bytes[0] else #outOfBounds -> 0) != 3
+    || (spv_bytes[1] else #outOfBounds -> 0) != 2
+    || (spv_bytes[2] else #outOfBounds -> 0) != 35
+    || (spv_bytes[3] else #outOfBounds -> 0) != 7 { #err("invalid SPIR-V header or alignment") } else { #ok }
+}
+
+/// Formats one nibble `0..=15` as a lowercase hex character.
+local hex_nib(n: int) -> Utf8String {
+  d = bitAnd(n, 15);
+  from_codepoint(if d < 10 then 48 + d else 87 + d)
+}
+
+/// Formats a 32-bit unsigned integer as an 8-digit uppercase hex literal `0x00000000u`.
+local fmt_u32_hex(w: int) -> Utf8String {
+  "0x"
+    ++ hex_nib(shr(w, 28))
+    ++ hex_nib(shr(w, 24))
+    ++ hex_nib(shr(w, 20))
+    ++ hex_nib(shr(w, 16))
+    ++ hex_nib(shr(w, 12))
+    ++ hex_nib(shr(w, 8))
+    ++ hex_nib(shr(w, 4))
+    ++ hex_nib(w)
+    ++ "u"
+}
+
+/// Renders embedded `ZED_SPV_WORDS[]` C++17 array initializer from validated 4-byte-aligned [spv_bytes].
+render_embedded_spv_words(spv_bytes: [int]) -> Utf8String {
+  nwords = spv_bytes.len div 4;
+  body = loop i {
+    initial .out = "static const uint32_t ZED_SPV_WORDS[] = {\n";
+    while i < nwords;
+    w = le_bytes_to_uint(spv_bytes, i * 4, 4);
+    nl = if (i + 1) mod 8 == 0 then "\n" else "";
+    out' = out ++ fmt_u32_hex(w) ++ "," ++ nl;
+  }.out;
+  body ++ "\n};\n"
+}
+
+/// Emits a self-contained C++17 Vulkan 1.2 compute host runner skeleton verifying `std430` offsets.
+emit_zir_vulkan_host_source(stride: int, spv_bytes: [int]) -> #ok(Utf8String) | #err(Utf8String) {
+  match check_spirv_header(spv_bytes) {
+    #err(e) -> #err(e),
+    #ok -> {
+      hdr = "#include <vulkan/vulkan.h>\n#include <cstddef>\n#include <cstdint>\n#include <cstdio>\n"
+        ++ "#include <cstring>\n#define FRAMES 64\n#define STRIDE "
+        ++ fmt_int(stride)
+        ++ "\n#define HEAP_SIZE 1048576\nusing I = long long;\nstruct alignas(16) W { I x; I y; };\n"
+        ++ "struct VkState { W answer; int failed; int first_nan; int used; int dest[FRAMES]; "
+        ++ "int retpc[FRAMES]; W regs[STRIDE * FRAMES]; W heap[HEAP_SIZE]; };\n"
+        ++ "static_assert(sizeof(W) == 16 && alignof(W) == 16, \"std430 i64vec2\");\n"
+        ++ "static_assert(offsetof(VkState, answer) == 0, \"std430 answer\");\n"
+        ++ "static_assert(offsetof(VkState, failed) == 16, \"std430 failed\");\n"
+        ++ "static_assert(offsetof(VkState, first_nan) == 20, \"std430 first_nan\");\n"
+        ++ "static_assert(offsetof(VkState, used) == 24, \"std430 used\");\n"
+        ++ "static_assert(offsetof(VkState, dest) == 28, \"std430 dest\");\n"
+        ++ "static_assert(offsetof(VkState, retpc) == 284, \"std430 retpc\");\n"
+        ++ "static_assert(offsetof(VkState, regs) == 544, \"std430 regs\");\n";
+      #ok(hdr ++ render_embedded_spv_words(spv_bytes))
+    },
+  }
+}

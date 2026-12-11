@@ -1,0 +1,444 @@
+//! Structural Low-ZIR lowering bridges from `zir.ir.ZirModule` into the exact wire records consumed by
+//! `zed/backend/{x64_full,arm64_full,wasm_full,gpu_full}/` (`PortCaps = []`).
+
+import codegen.gpu.ozaki.{default_ozaki_int8_spec, verify_ozaki_cert_with};
+
+import codegen.gpu.tiled_cuda.{TiledKernelSpec, tiled_kernel_spec_default};
+
+import codegen.gpu.tiled_plan.{GemmPlanRequest, GpuArch, OzakiSku, plan_gemm_schedule};
+
+import codegen.s3_core.zir_nav.{s3_func_at, s3_node_at, s3_node_ins, s3_node_outs, s3_region_at};
+
+import zir.ir.{ZirModule, zir_const_val};
+
+import zir.ir_ids.{FuncId};
+
+import zir.ir_ops.{PrimOp};
+
+/// Structural wire record identical to `zed/backend/x64_full/ir.zed::IrFunc`.
+struct X64BridgeIrFunc {
+  cryptosafe: bool,
+  host_features: int,
+  num_blocks: int,
+  block_start: [int],
+  block_len: [int],
+  ops: [int],
+  types: [int],
+  a0: [int],
+  a1: [int],
+  a2: [int],
+  imm: [int],
+  secret: [int],
+  call_args: [int],
+  phi_dsts: [int],
+  phi_srcs: [int],
+}
+
+/// Structural wire record identical to `zed/backend/arm64_full/ir.zed::IrFunc`.
+struct Arm64BridgeIrFunc {
+  num_blocks: int,
+  ops: [int],
+  vty: [int],
+  blk: [int],
+  a0: [int],
+  a1: [int],
+  a2: [int],
+  imm: [int],
+  aux: [int],
+  is_secret: [int],
+  call_args: [int],
+  edge_start: [int],
+  edge_len: [int],
+  edge_dsts: [int],
+  edge_srcs: [int],
+  switch_targets: [int],
+  rodata_words: [int],
+  cryptosafe: bool,
+  host_feats: int,
+  max_gpr: int,
+  max_fp: int,
+}
+
+/// Structural wire record identical to `zed/backend/wasm_full/lower_ir.zed::ZirFunc`.
+struct WasmBridgeFunc {
+  export_name: Utf8String,
+  param_types: [int],
+  ret_type: int,
+  local_types: [int],
+  ops: [int],
+  arg0: [int],
+  arg1: [int],
+}
+
+/// Structural wire record identical to `zed/backend/wasm_full/lower_ir.zed::ZirModule`.
+struct WasmBridgeModule {
+  funcs: [WasmBridgeFunc],
+  use_gc: bool,
+  mem_pages: int,
+  data_bytes: [int],
+  br_tables: [[int]],
+  is_cryptosafe: bool,
+}
+
+/// Structural wire record identical to `zed/backend/gpu_full/cuda_emit.zed::CuKernelSpec`.
+struct GpuCudaBridgeSpec {
+  tile_m: int,
+  tile_n: int,
+  tile_k: int,
+  pad_a: int,
+  pad_b: int,
+  block_reduce_threads: int,
+  enable_nan_origin: bool,
+}
+
+/// Structural wire record identical to `zed/backend/gpu_full/spirv_emit.zed::SpvKernelSpec`.
+struct GpuSpirvBridgeSpec {
+  local_x: int,
+  local_y: int,
+  tile_k: int,
+  pad_smem: int,
+  reduce_local_x: int,
+  ozaki_cert_verified: bool,
+  ozaki_modulus: int,
+}
+
+/// Accumulator state for lowering a scalar integer region into `X64BridgeIrFunc` arrays.
+local struct X64BuildAcc {
+  ops: [int],
+  tys: [int],
+  a0: [int],
+  a1: [int],
+  a2: [int],
+  imm: [int],
+  sec: [int],
+  vmap: Map(int, int),
+  err: Utf8String,
+}
+
+/// Appends one `X64BridgeIrFunc` instruction row onto [st].
+local x64_push(st: X64BuildAcc, op: int, a0v: int, a1v: int, immv: int, secv: int, vid: int) -> X64BuildAcc {
+  vreg = st.ops.len;
+  vm = if vid >= 0 then st.vmap.set(vid, vreg) else st.vmap;
+  X64BuildAcc(
+    ops: st.ops.push(op),
+    tys: st.tys.push(0),
+    a0: st.a0.push(a0v),
+    a1: st.a1.push(a1v),
+    a2: st.a2.push(0),
+    imm: st.imm.push(immv),
+    sec: st.sec.push(secv),
+    vmap: vm,
+    err: st.err,
+  )
+}
+
+/// Maps integer binary `PrimOp` [op] to `x64_full` opcode (`-1` if unsupported).
+local x64_prim_code(op: PrimOp) -> int = match op {
+  #add -> 4,
+  #sub -> 5,
+  #mul -> 6,
+  #bitAnd -> 9,
+  #bitOr -> 10,
+  #bitXor -> 11,
+  _ -> -1,
+};
+
+/// Lowers top-level scalar integer function [fid] from [zir] into `X64BridgeIrFunc`.
+lower_zir_func_to_x64_bridge(zir: ZirModule, fid: FuncId, host_features: int, cryptosafe: bool) -> #ok(
+  X64BridgeIrFunc,
+)
+  | #err(Utf8String) {
+  if fid < 0 || fid >= zir.funcs.len { #err("invalid FuncId") } else {
+    reg = s3_region_at(zir, s3_func_at(zir, fid).body);
+    st0 = X64BuildAcc(ops: [], tys: [], a0: [], a1: [], a2: [], imm: [], sec: [], vmap: Map(), err: "");
+    sec_bit = if cryptosafe then 1 else 0;
+    st1 = loop i {
+      initial .acc = st0;
+      while i < reg.params.len;
+      pvid = reg.params[i] else #outOfBounds -> -1;
+      acc' = x64_push(acc, 2, 0, 0, i, sec_bit, pvid);
+    }.acc;
+    st2 = loop ni {
+      initial .acc = st1;
+      while ni < reg.nodes.len && acc.err == "";
+      nid = reg.nodes[ni] else #outOfBounds -> -1;
+      nd = s3_node_at(zir, nid);
+      ins = s3_node_ins(zir, nid);
+      outs = s3_node_outs(zir, nid);
+      out_vid = outs[0] else #outOfBounds -> -1;
+      acc' = match nd.kind {
+        #constVal(cid) -> match zir_const_val(zir, cid) {
+          #some(#int(k)) -> x64_push(acc, 0, 0, 0, k, 0, out_vid),
+          _ -> acc with { err = "unsupported constant for x64 bridge" },
+        },
+        #prim(op) -> {
+          code = x64_prim_code(op);
+          if code < 0 { acc with { err = "unsupported prim for x64 bridge" } } else {
+            l = acc.vmap.get(ins[0] else #outOfBounds -> -1) else #notFound -> 0;
+            r = acc.vmap.get(ins[1] else #outOfBounds -> -1) else #notFound -> 0;
+            x64_push(acc, code, l, r, 0, 0, out_vid)
+          }
+        },
+        _ -> acc with { err = "unsupported node kind for x64 bridge" },
+      };
+    }.acc;
+    if st2.err != "" { #err(st2.err) } else {
+      ret_reg = st2.vmap.get(reg.results[0] else #outOfBounds -> -1) else #notFound -> 0;
+      fin = x64_push(st2, 44, ret_reg, 0, 0, 0, -1);
+      #ok(
+        X64BridgeIrFunc(
+          cryptosafe:,
+          host_features:,
+          num_blocks: 1,
+          block_start: [0],
+          block_len: [fin.ops.len],
+          ops: fin.ops,
+          types: fin.tys,
+          a0: fin.a0,
+          a1: fin.a1,
+          a2: fin.a2,
+          imm: fin.imm,
+          secret: fin.sec,
+          call_args: [],
+          phi_dsts: [],
+          phi_srcs: [],
+        ),
+      )
+    }
+  }
+}
+
+/// Lowers top-level scalar integer function [fid] from [zir] into `Arm64BridgeIrFunc`.
+lower_zir_func_to_arm64_bridge(zir: ZirModule, fid: FuncId, host_feats: int, cryptosafe: bool) -> #ok(
+  Arm64BridgeIrFunc,
+)
+  | #err(Utf8String) {
+  match lower_zir_func_to_x64_bridge(zir, fid, host_feats, cryptosafe) {
+    #err(e) -> #err(e),
+    #ok(xf) -> {
+      conv = loop i {
+        initial .ops: [int] = [];
+        initial .vty: [int] = [];
+        initial .blk: [int] = [];
+        initial .a1: [int] = [];
+        initial .aux: [int] = [];
+        while i < xf.ops.len;
+        xop = xf.ops[i] else #outOfBounds -> 0;
+        aop = match xop {
+          0 -> 0,
+          2 -> 2,
+          4 -> 5,
+          5 -> 6,
+          6 -> 7,
+          9 -> 9,
+          10 -> 10,
+          11 -> 11,
+          44 -> 50,
+          _ -> 0,
+        };
+        ops' = ops.push(aop);
+        vty' = vty.push(if aop == 50 then -1 else 0);
+        blk' = blk.push(0);
+        a1' = a1.push(if aop == 50 then -1 else xf.a1[i] else #outOfBounds -> 0);
+        aux' = aux.push(-1);
+      };
+      #ok(
+        Arm64BridgeIrFunc(
+          num_blocks: 1,
+          ops: conv.ops,
+          vty: conv.vty,
+          blk: conv.blk,
+          a0: xf.a0,
+          a1: conv.a1,
+          a2: xf.a2,
+          imm: xf.imm,
+          aux: conv.aux,
+          is_secret: xf.secret,
+          call_args: [],
+          edge_start: [],
+          edge_len: [],
+          edge_dsts: [],
+          edge_srcs: [],
+          switch_targets: [],
+          rodata_words: [],
+          cryptosafe:,
+          host_feats:,
+          max_gpr: 17,
+          max_fp: 21,
+        ),
+      )
+    },
+  }
+}
+
+/// Maps integer binary `PrimOp` [op] to `wasm_full` Low-ZIR opcode (`-1` if unsupported).
+local wasm_prim_code(op: PrimOp) -> int = match op {
+  #add -> 10,
+  #sub -> 11,
+  #mul -> 12,
+  #bitAnd -> 15,
+  #bitOr -> 16,
+  #bitXor -> 17,
+  _ -> -1,
+};
+
+/// Lowers body nodes of a scalar integer function into Wasm Low-ZIR op/arg streams.
+local lower_wasm_bridge_nodes(zir: ZirModule, nodes: [int], seed_map: Map(int, int), start_loc: int) -> (
+  [int],
+  [int],
+  [int],
+  Map(int, int),
+  [int],
+  Utf8String,
+) {
+  st = loop ni {
+    initial .ops: [int] = [];
+    initial .a0: [int] = [];
+    initial .a1: [int] = [];
+    initial .lmap = seed_map;
+    initial .next_loc = start_loc;
+    initial .ltys: [int] = [];
+    initial .err = "";
+    while ni < nodes.len && err == "";
+    nid = nodes[ni] else #outOfBounds -> -1;
+    nd = s3_node_at(zir, nid);
+    ins = s3_node_ins(zir, nid);
+    outs = s3_node_outs(zir, nid);
+    out_vid = outs[0] else #outOfBounds -> -1;
+    match nd.kind {
+      #constVal(cid) -> match zir_const_val(zir, cid) {
+        #some(#int(k)) -> {
+          loc = next_loc;
+          ops' = ops.push(2).push(5);
+          a0' = a0.push(k).push(loc);
+          a1' = a1.push(0).push(0);
+          lmap' = lmap.set(out_vid, loc);
+          next_loc' = loc + 1;
+          ltys' = ltys.push(126);
+        },
+        _ -> {
+          err' = "unsupported constant for wasm bridge";
+        },
+      },
+      #prim(op) -> {
+        wop = wasm_prim_code(op);
+        if wop < 0 {
+          err' = "unsupported prim for wasm bridge";
+        } else {
+          l = lmap.get(ins[0] else #outOfBounds -> -1) else #notFound -> 0;
+          r = lmap.get(ins[1] else #outOfBounds -> -1) else #notFound -> 0;
+          loc = next_loc;
+          ops' = ops.push(4).push(4).push(wop).push(5);
+          a0' = a0.push(l).push(r).push(0).push(loc);
+          a1' = a1.push(0).push(0).push(0).push(0);
+          lmap' = lmap.set(out_vid, loc);
+          next_loc' = loc + 1;
+          ltys' = ltys.push(126);
+        };
+      },
+      _ -> {
+        err' = "unsupported node kind for wasm bridge";
+      },
+    };
+  };
+  (st.ops, st.a0, st.a1, st.lmap, st.ltys, st.err)
+}
+
+/// Lowers top-level scalar integer function [fid] from [zir] into `WasmBridgeModule`.
+lower_zir_func_to_wasm_bridge(zir: ZirModule, fid: FuncId, export_name: Utf8String, cryptosafe: bool) -> #ok(
+  WasmBridgeModule,
+)
+  | #err(Utf8String) {
+  if fid < 0 || fid >= zir.funcs.len { #err("invalid FuncId") } else {
+    reg = s3_region_at(zir, s3_func_at(zir, fid).body);
+    ptys = for _i in 0..<reg.params.len { 126 };
+    seed_map = loop i {
+      initial .m: Map(int, int) = Map();
+      while i < reg.params.len;
+      m' = m.set(reg.params[i] else #outOfBounds -> -1, i);
+    }.m;
+    ops, a0, a1, lmap, ltys, err = lower_wasm_bridge_nodes(zir, reg.nodes, seed_map, reg.params.len);
+    if err != "" { #err(err) } else {
+      ret_loc = lmap.get(reg.results[0] else #outOfBounds -> -1) else #notFound -> 0;
+      wf = WasmBridgeFunc(
+        export_name:,
+        param_types: ptys,
+        ret_type: 126,
+        local_types: ltys,
+        ops: ops.push(4),
+        arg0: a0.push(ret_loc),
+        arg1: a1.push(0),
+      );
+      #ok(
+        WasmBridgeModule(
+          funcs: [wf],
+          use_gc: false,
+          mem_pages: 0,
+          data_bytes: [],
+          br_tables: [],
+          is_cryptosafe: cryptosafe,
+        ),
+      )
+    }
+  }
+}
+
+/// Plans certified CUDA & Vulkan SPIR-V multi-block bridge specs for `zed/backend/gpu_full/`.
+plan_gpu_bridge_specs(
+  arch: GpuArch,
+  mat_m: int,
+  mat_n: int,
+  mat_k: int,
+  ozaki_cert_bytes: [int],
+  expected_cert_bytes: [int],
+) -> #ok((GpuCudaBridgeSpec, GpuSpirvBridgeSpec)) | #err(Utf8String) {
+  req = GemmPlanRequest(
+    arch:,
+    mat_m:,
+    mat_n:,
+    mat_k:,
+    batch_z: 1,
+    tile_m: 16,
+    tile_n: 16,
+    tile_k: 16,
+    elem_bytes: 4,
+    double_buf: false,
+    explicit_pad: #none,
+  );
+  match plan_gemm_schedule(req) {
+    #err(_) -> #err("invalid GPU tile schedule"),
+    #ok(sched) -> {
+      sku: OzakiSku = match arch {
+        #ampereSm86 -> #ampereSm86,
+        #hopperSm90 -> #hopperSm90,
+        #blackwellSm100 -> #blackwellSm100,
+        #vulkan -> #ampereSm86,
+      };
+      oz_spec = default_ozaki_int8_spec(sku);
+      oz_ok = match verify_ozaki_cert_with(oz_spec, #ok(ozaki_cert_bytes), expected_cert_bytes) {
+        #ok(_) -> true,
+        #err(_) -> false,
+      };
+      def_k: TiledKernelSpec = tiled_kernel_spec_default();
+      cu = GpuCudaBridgeSpec(
+        tile_m: sched.tile_m,
+        tile_n: sched.tile_n,
+        tile_k: sched.tile_k,
+        pad_a: sched.pad_a,
+        pad_b: sched.pad_b,
+        block_reduce_threads: def_k.block_reduce_threads,
+        enable_nan_origin: true,
+      );
+      spv = GpuSpirvBridgeSpec(
+        local_x: sched.tile_n,
+        local_y: sched.tile_m,
+        tile_k: sched.tile_k,
+        pad_smem: sched.pad_a,
+        reduce_local_x: def_k.block_reduce_threads,
+        ozaki_cert_verified: oz_ok,
+        ozaki_modulus: 251,
+      );
+      #ok((cu, spv))
+    },
+  }
+}

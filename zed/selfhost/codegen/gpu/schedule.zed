@@ -86,7 +86,7 @@ local is_alloc_op(op: GpuInst) -> bool = match op {
   _ -> false,
 };
 
-/// Partitions [f.ops] into independent warp-parallel batches of at most 32 instructions.
+/// Partitions `f.ops` into independent warp-parallel batches of at most 32 instructions.
 gpu_batches(f: GpuFunction) -> [(int, int)] {
   loop {
     initial pc = 0;

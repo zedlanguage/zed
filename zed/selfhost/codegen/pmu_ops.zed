@@ -1,0 +1,244 @@
+//! Cranelift C-ABI symbol declarations and SSA lowering for the hardware PMU & heap port (`R8-00/pmu-port`).
+//!
+//! Mirrors: crates/zed-codegen/src/pmu_ops.rs
+
+import codegen.s3_core.abi.{AtomTable, SsaVal, ValRepr};
+
+import codegen.s3_core.clif_ir.{
+  FuncValMap,
+  IrFunc,
+  IrModule,
+  IrSig,
+  IrType,
+  box_to_word_ir,
+  func_val_map_get,
+  ir_emit0,
+  ir_emit_inst,
+  ir_module_declare_func,
+  unbox_from_word_ir,
+};
+
+import codegen.s3_core.error.{CodegenError, codegen_backend_err};
+
+import codegen.s3_core.opt_plan.{ModuleOptPlan, module_opt_plan_repr};
+
+import codegen.ssa_ports.{emit_port_call, translate_port_word};
+
+import codegen.ssa_share.{ShareLowerIndex, emit_port_promotions, share_rc_dec_sym, share_rc_inc_sym};
+
+import intern.interner.{SymId};
+
+import num.error.{int_dec_str};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{ValueId};
+
+import zir.ir_ops.{PortOp};
+
+import zir.port_ops.{port_sync_op_code};
+
+/// `PortOp::Sync` sub-op code for `pmu_open()` (`90`).
+OP_PMU_OPEN = 90;
+
+/// `PortOp::Sync` sub-op code for `pmu_start(h)` (`91`).
+OP_PMU_START = 91;
+
+/// `PortOp::Sync` sub-op code for `pmu_stop_read(h)` (`92`).
+OP_PMU_STOP_READ = 92;
+
+/// `PortOp::Sync` sub-op code for `pmu_close(h)` (`93`).
+OP_PMU_CLOSE = 93;
+
+/// `PortOp::Sync` sub-op code for `heap_alloc_bytes()` (`94`).
+OP_HEAP_ALLOC_BYTES = 94;
+
+/// `PortOp::Sync` sub-op code for `heap_live_objects()` (`95`).
+OP_HEAP_LIVE_OBJECTS = 95;
+
+/// Declared `IrModule` handles for all six `zed_rt_pmu_*` / `zed_rt_heap_*` C-ABI symbols.
+struct PmuRtSymbols {
+  pmu_open: int,
+  pmu_start: int,
+  pmu_stop_read: int,
+  pmu_close: int,
+  heap_alloc_bytes: int,
+  heap_live_objects: int,
+}
+
+/// Returns the 6 canonical `(symbol_name, param_types, return_types)` specs matching `PMU_DECL_SPECS`.
+pmu_rt_symbol_specs() -> [(Utf8String, [IrType], [IrType])] {
+  w: [IrType] = [#i64, #i64];
+  [
+    ("zed_rt_pmu_open", [#i64], w),
+    ("zed_rt_pmu_start", [#i64, #i64, #i64], w),
+    ("zed_rt_pmu_stop_read", [#i64, #i64, #i64], w),
+    ("zed_rt_pmu_close", [#i64, #i64, #i64], w),
+    ("zed_rt_heap_alloc_bytes", [#i64], w),
+    ("zed_rt_heap_live_objects", [#i64], w),
+  ]
+}
+
+/// Declares all 6 PMU and heap telemetry runtime symbols in [m].
+declare_pmu_rt_symbols(m: IrModule) -> (IrModule, PmuRtSymbols) {
+  specs = pmu_rt_symbol_specs();
+  st = loop i {
+    initial .cur = m;
+    initial .ids: [int] = [];
+    while i < specs.len;
+    name, ps, rs = specs[i] else #outOfBounds -> ("", [], []);
+    m2, id = ir_module_declare_func(cur, name, IrSig(params: ps, returns: rs), false);
+    cur' = m2;
+    ids' = ids.push(id);
+  };
+  g = (i: int) -> st.ids[i] else #outOfBounds -> 0;
+  (
+    st.cur,
+    PmuRtSymbols(
+      pmu_open: g(0),
+      pmu_start: g(1),
+      pmu_stop_read: g(2),
+      pmu_close: g(3),
+      heap_alloc_bytes: g(4),
+      heap_live_objects: g(5),
+    ),
+  )
+}
+
+/// Resolves PMU `PortOp::Sync` sub-op [op] into `(symbol_name, expected_arg_count)` or `#none`.
+resolve_pmu_sync_spec(op: int) -> #none | #some((Utf8String, int)) = match op {
+  90 -> #some(("zed_rt_pmu_open", 0)),
+  91 -> #some(("zed_rt_pmu_start", 1)),
+  92 -> #some(("zed_rt_pmu_stop_read", 1)),
+  93 -> #some(("zed_rt_pmu_close", 1)),
+  94 -> #some(("zed_rt_heap_alloc_bytes", 0)),
+  95 -> #some(("zed_rt_heap_live_objects", 0)),
+  _ -> #none,
+};
+
+/// Emits one PMU/heap sync C-ABI call with argument RC release and builtin-atom translation.
+local emit_pmu_sync_call(
+  f: IrFunc,
+  zir: ZirModule,
+  opt: ModuleOptPlan,
+  share: ShareLowerIndex,
+  vmap: FuncValMap,
+  ctx_reg: int,
+  atoms_reg: int,
+  op: int,
+  sym_name: Utf8String,
+  expected_args: int,
+  inputs: [ValueId],
+  outputs: [ValueId],
+) -> #ok((IrFunc, [SsaVal])) | #err(CodegenError) {
+  got_args = if inputs.len > 2 then inputs.len - 2 else 0;
+  if got_args != expected_args {
+    #err(
+      codegen_backend_err(
+        "PMU PortOp::Sync op "
+          ++ int_dec_str(op)
+          ++ " expected "
+          ++ int_dec_str(expected_args)
+          ++ " argument(s), got "
+          ++ int_dec_str(got_args),
+      ),
+    )
+  } else {
+    pack = loop i {
+      initial .cur = f;
+      initial .cargs: [int] = [ctx_reg];
+      initial .boxed: [(ValueId, int, int)] = [];
+      while i < expected_args;
+      vid = inputs[2 + i] else #outOfBounds -> -1;
+      sv = match func_val_map_get(vmap, vid) { #some(v) -> v, #none -> #unit };
+      f1, wp = box_to_word_ir(cur, sv);
+      wt, wp_r = wp;
+      cur' = f1;
+      cargs' = cargs.push(wt).push(wp_r);
+      boxed' = boxed.push((vid, wt, wp_r));
+    };
+    f2, raw = ir_emit_inst(pack.cur, "call", #i64, pack.cargs, 0, sym_name, 2);
+    raw0 = raw[0] else #outOfBounds -> 0;
+    raw1 = raw[1] else #outOfBounds -> 0;
+    f3 = emit_port_promotions(f2, share, vmap, ctx_reg, inputs);
+    f4 = loop i {
+      initial .cf = f3;
+      while i < pack.boxed.len;
+      vid, wt, wp = pack.boxed[i] else #outOfBounds -> (0, 0, 0);
+      cf' = ir_emit0(cf, "call", #i64, [ctx_reg, wt, wp], 0, share_rc_dec_sym(share, zir, vid));
+    }.cf;
+    f5, tw = translate_port_word(f4, atoms_reg, raw0, raw1);
+    r0, r1 = tw;
+    if outputs.len <= 1 {
+      #ok((ir_emit0(f5, "call", #i64, [ctx_reg, r0, r1], 0, "zed_rt_dec_rc_atomic"), [#unit]))
+    } else {
+      st = loop i {
+        initial .cf = f5;
+        initial .outs: [SsaVal] = [#unit];
+        while i + 1 < outputs.len;
+        ov = outputs[i + 1] else #outOfBounds -> 0;
+        cf1 = if i > 0 {
+          ir_emit0(cf, "call", #i64, [ctx_reg, r0, r1], 0, share_rc_inc_sym(share, zir, ov))
+        } else { cf };
+        repr = module_opt_plan_repr(opt, ov);
+        cf2, sv = unbox_from_word_ir(cf1, r0, r1, repr);
+        cf' = cf2;
+        outs' = outs.push(sv);
+      };
+      #ok((st.cf, st.outs))
+    }
+  }
+}
+
+/// Lowers `NodeKind::PortCall`, intercepting PMU/heap sub-ops (`90..=95`) before `emit_port_call`.
+emit_port_call_with_pmu(
+  f: IrFunc,
+  zir: ZirModule,
+  opt: ModuleOptPlan,
+  share: ShareLowerIndex,
+  atoms: AtomTable,
+  vmap: FuncValMap,
+  ctx_reg: int,
+  atoms_reg: int,
+  port: SymId,
+  op: PortOp,
+  inputs: [ValueId],
+  outputs: [ValueId],
+) -> #ok((IrFunc, [SsaVal])) | #err(CodegenError) {
+  match op {
+    #sync -> match port_sync_op_code(zir, inputs) {
+      #some(sub_op) -> match resolve_pmu_sync_spec(sub_op) {
+        #some((sym_name, exp_args)) -> emit_pmu_sync_call(
+          f,
+          zir,
+          opt,
+          share,
+          vmap,
+          ctx_reg,
+          atoms_reg,
+          sub_op,
+          sym_name,
+          exp_args,
+          inputs,
+          outputs,
+        ),
+        #none -> emit_port_call(
+          f,
+          zir,
+          opt,
+          share,
+          atoms,
+          vmap,
+          ctx_reg,
+          atoms_reg,
+          port,
+          op,
+          inputs,
+          outputs,
+        ),
+      },
+      #none -> emit_port_call(f, zir, opt, share, atoms, vmap, ctx_reg, atoms_reg, port, op, inputs, outputs),
+    },
+    _ -> emit_port_call(f, zir, opt, share, atoms, vmap, ctx_reg, atoms_reg, port, op, inputs, outputs),
+  }
+}

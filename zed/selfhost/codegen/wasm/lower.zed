@@ -206,7 +206,7 @@ local step_ctrl(
   },
 };
 
-/// Runs the strictly iterative region/node lowering loop starting from [root].
+/// Runs the strictly iterative region/node lowering loop starting from [init_st].
 ///
 /// ## Params
 /// - [zir]: ZIR module.

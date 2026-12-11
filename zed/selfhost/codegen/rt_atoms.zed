@@ -21,6 +21,7 @@ import codegen.s2_core.abi.{
   internal_bytes_tag,
   internal_multi_payload_tag,
   internal_rat_tag,
+  internal_resource_tag,
   par_bool_cancelled_atom,
 };
 
@@ -46,7 +47,8 @@ user_atom_id_of(h: SimHeap, w: Word) -> #none | #some(int) {
       #some(sl) -> match sl.obj {
         #atomPayload(id, _) -> if id == internal_rat_tag()
           || id == internal_bytes_tag()
-          || id == internal_multi_payload_tag() { #none } else { #some(id) },
+          || id == internal_multi_payload_tag()
+          || id == internal_resource_tag() { #none } else { #some(id) },
         _ -> #none,
       },
     },
@@ -138,7 +140,7 @@ rt_user_atom_id(h: SimHeap, w: Word) -> int {
   match user_atom_id_of(h, w) { #some(id) -> id, #none -> -1 }
 }
 
-/// Translates `zed_rt::builtin_atom::*` IDs into the module's shifted [AtomTable].
+/// Translates `zed_rt::builtin_atom::*` IDs into the module's shifted `AtomTable`.
 rt_translate_port_word(at: AtomTable, w: Word) -> Word {
   if w.tag != tag_atom() { w } else {
     id = w.payload;
@@ -152,10 +154,14 @@ rt_translate_port_word(at: AtomTable, w: Word) -> Word {
       == builtin_invalid_utf8() then at.invalid_utf8 else if id
       == builtin_arity_mismatch() then at.arity_mismatch else if id
       == builtin_timeout() then at.timeout else if id
-      == builtin_permission_denied() then at.permission_denied else if id
-      == builtin_io_error() then at.io_error else if id
+      == builtin_permission_denied() then at.permission_denied else if id == builtin_io_error()
+      || id >= 20 && id <= 35 then at.io_error else if id
       == builtin_replay_mismatch() then at.replay_mismatch else if id
-      == builtin_invalid_limit() then at.invalid_limit else id;
+      == builtin_invalid_limit() then at.invalid_limit else if id == 15 then at.ok else if id
+      == 16 then at.full else if id == 17 then at.breaker_open else if id
+      == 18 then at.contract_mismatch else if id == 19 then at.collision else if id
+      == 36 then at.not_finite else if id == 37 then at.empty else if id == 38 then at.rate_limited else if id
+      == 39 then at.pmu_unavailable else if id == 40 then at.pmu_multiplexed else id;
     word_atom(mapped)
   }
 }

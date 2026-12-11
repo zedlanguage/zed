@@ -102,8 +102,8 @@ import zir.share.{SharePlan, ShareRoots, ShareStats};
 /// - [loop_gen_thetas_lowered]: Count of scalar `Theta` loops lowered.
 /// - [has_lambdas]: `true` when any `Lambda` node was lowered.
 /// - [has_indirect_apply]: `true` when any indirect `Apply` was lowered.
-/// - [share_plan]: Verified [SharePlan].
-/// - [share_stats]: Summary [ShareStats].
+/// - [share_plan]: Verified `SharePlan`.
+/// - [share_stats]: Summary `ShareStats`.
 struct LoweredModule {
   ir_module: IrModule,
   funcs: [FuncMeta],
@@ -208,7 +208,7 @@ local lower_body_nodes(
   }
 }
 
-/// Lowers all scheduled nodes in [meta.body] and emits function epilogue + entry wrapper.
+/// Lowers all scheduled nodes in `meta.body` and emits function epilogue + entry wrapper.
 ///
 /// ## Returns
 /// `#ok((updated_module, updated_ext, tail_cnt, has_lam, has_ind))` or `#err(CodegenError)`.
@@ -337,7 +337,7 @@ local define_top_func_ir(
   )
 }
 
-/// Lowers an entire verified [ZirModule] into a pure-Zed [LoweredModule].
+/// Lowers an entire verified `ZirModule` into a pure-Zed [LoweredModule].
 ///
 /// ## Params
 /// - [zir]: Validated ZIR module.

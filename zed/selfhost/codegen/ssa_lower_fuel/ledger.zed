@@ -16,7 +16,7 @@ import zir.rc_model.{ModuleRcPlan, RcOp, rc_plan_node, rc_plan_region};
 
 import zir.rc_plan.{OwnershipMode};
 
-/// Fallback empty [Region].
+/// Fallback empty `Region`.
 ///
 /// ## Returns
 /// Empty `#function` region.
@@ -182,7 +182,7 @@ fuel_rc_ledger_dec(l: FuelRcLedger, vid: ValueId) -> FuelRcLedger {
   }
 }
 
-/// Applies a slice of Perceus [RcOp]s to [l].
+/// Applies a slice of Perceus `RcOp`s to [l].
 ///
 /// ## Params
 /// - [l]: Active ledger.

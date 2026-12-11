@@ -12,6 +12,20 @@ import codegen.linalg.ir_dense.{
   build_outer_ir,
 };
 
+import codegen.linalg.ir_dyn.{
+  build_cross3_ir,
+  build_cross7_ir,
+  build_dyn_batched_gemm_ir,
+  build_dyn_dot_ir,
+  build_dyn_gemm_ir,
+  build_dyn_gemv_ir,
+  build_dyn_outer_ir,
+  build_dyn_structured_matmul_ir,
+  build_dyn_structured_matvec_ir,
+};
+
+import codegen.linalg.ir_dyn_solve.{build_dyn_solve_ir};
+
 import codegen.linalg.ir_structured.{build_structured_matmul_ir, build_structured_matvec_ir};
 
 import codegen.linalg.ir_tiled.{build_tiled_gemm_ir};
@@ -34,10 +48,23 @@ import codegen.s2_core.error.{OptLevel};
 /// Compiled linalg kernel plan paired with its lowered CLIF SSA IR and optimization tier.
 struct CompiledLinalgKernel { plan: LinalgKernelPlan, opt: OptLevel, clif_text: Utf8String }
 
-/// Returns the C-ABI parameter count for [op] (`2` for `SwizzleAddrEval`, `3` otherwise).
-linalg_param_count_for_op(op: LinalgKernelOp) -> int = match op { #swizzleAddrEval(_) -> 2, _ -> 3 };
+/// Returns the C-ABI parameter count for [op] (`2` for swizzle, `4` for dynamic/cross/solve, `3` otherwise).
+linalg_param_count_for_op(op: LinalgKernelOp) -> int = match op {
+  #swizzleAddrEval(_) -> 2,
+  #dynGemm -> 4,
+  #dynBatchedGemm -> 4,
+  #dynGemv -> 4,
+  #dynDot -> 4,
+  #dynOuter -> 4,
+  #dynStructuredMatmul(_) -> 4,
+  #dynStructuredMatvec(_) -> 4,
+  #cross3 -> 4,
+  #cross7 -> 4,
+  #dynSolve -> 4,
+  _ -> 3,
+};
 
-/// Builds the [ClifFunc] implementing [plan].
+/// Builds the `ClifFunc` implementing [plan].
 build_linalg_op_ir(plan: LinalgKernelPlan) -> ClifFunc {
   sym = plan.symbol;
   match plan.op {
@@ -50,6 +77,16 @@ build_linalg_op_ir(plan: LinalgKernelPlan) -> ClifFunc {
     #structuredMatmul(kind, a, b, c) -> build_structured_matmul_ir(sym, kind, a, b, c),
     #structuredMatvec(kind, a, x, y) -> build_structured_matvec_ir(sym, kind, a, x, y),
     #swizzleAddrEval(lay) -> build_swizzle_addr_eval_ir(sym, lay),
+    #dynGemm -> build_dyn_gemm_ir(sym),
+    #dynBatchedGemm -> build_dyn_batched_gemm_ir(sym),
+    #dynGemv -> build_dyn_gemv_ir(sym),
+    #dynDot -> build_dyn_dot_ir(sym),
+    #dynOuter -> build_dyn_outer_ir(sym),
+    #dynStructuredMatmul(kind) -> build_dyn_structured_matmul_ir(sym, kind),
+    #dynStructuredMatvec(kind) -> build_dyn_structured_matvec_ir(sym, kind),
+    #cross3 -> build_cross3_ir(sym),
+    #cross7 -> build_cross7_ir(sym),
+    #dynSolve -> build_dyn_solve_ir(sym),
   }
 }
 

@@ -1,0 +1,190 @@
+//! Policy-guarded SSA lowering and `@cryptosafe` isolation audit for `ParFork` / `DagSchedule` (`R7-02b`).
+//!
+//! Mirrors: crates/zed-codegen/src/ssa_par_fork.rs
+
+import codegen.par_fork.{
+  ParForkTargetDecision,
+  validate_module_par_fork_policy,
+  validate_speculative_select_for_target,
+};
+
+import codegen.s2_core.target.{TargetKind, target_profile};
+
+import codegen.s3_core.error.{CodegenError, codegen_backend_err};
+
+import codegen.s3_core.zir_nav.{s3_func_at, s3_node_at, s3_push_child_regions, s3_region_at};
+
+import num.error.{int_dec_str};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{NodeId, RegionId};
+
+import zir.ir_ops.{ForkMode, JoinMode};
+
+import zir.par_fork.{ParForkPlan};
+
+/// Returns `true` when [fm] executes branches in parallel (`#always` or `#guarded`).
+local is_parallel_fork_mode(fm: ForkMode) -> bool = match fm {
+  #always -> true,
+  #guarded -> true,
+  #inline -> false,
+};
+
+/// Per-module active `ParFork` lowering policy stored in `LowerExtState`.
+struct ParForkPolicyState { target: TargetKind, no_speculate: bool }
+
+/// Returns the default [ParForkPolicyState] (`#x8664Avx2`, speculation permitted).
+par_fork_policy_default() -> ParForkPolicyState = ParForkPolicyState(target: #x8664Avx2, no_speculate: false);
+
+/// Summary counters returned by [audit_module_par_forks].
+struct ParForkAuditSummary {
+  total_par_forks: int,
+  total_dag_schedules: int,
+  spec_select_admitted: int,
+  spec_select_downgraded: int,
+  dag_chunks_total: int,
+}
+
+/// Returns an empty zero-initialized [ParForkAuditSummary].
+par_fork_audit_summary_empty() -> ParForkAuditSummary = ParForkAuditSummary(
+  total_par_forks: 0,
+  total_dag_schedules: 0,
+  spec_select_admitted: 0,
+  spec_select_downgraded: 0,
+  dag_chunks_total: 0,
+);
+
+/// Checks `@cryptosafe` isolation for one `NodeKind::ParFork` site, failing closed on violation.
+check_cryptosafe_par_fork(
+  nid: NodeId,
+  join_mode: JoinMode,
+  fork_mode: ForkMode,
+  spec_arm_mask: int,
+  in_cryptosafe: bool,
+) -> #ok | #err(CodegenError) {
+  if !in_cryptosafe { #ok } else {
+    is_par = is_parallel_fork_mode(fork_mode);
+    match join_mode {
+      #speculativeSelect -> if is_par || spec_arm_mask != 0 {
+        #err(codegen_backend_err("@cryptosafe forbids speculative ParFork at node " ++ int_dec_str(nid)))
+      } else { #ok },
+      #cancelOnFalse -> if is_par {
+        #err(
+          codegen_backend_err(
+            "@cryptosafe forbids parallel early-cancel ParFork at node " ++ int_dec_str(nid),
+          ),
+        )
+      } else { #ok },
+      #cancelOnTrue -> if is_par {
+        #err(
+          codegen_backend_err(
+            "@cryptosafe forbids parallel early-cancel ParFork at node " ++ int_dec_str(nid),
+          ),
+        )
+      } else { #ok },
+      #all -> #ok,
+    }
+  }
+}
+
+/// Collects every `RegionId` transitively inside `@cryptosafe` functions of [zir] (`O(V + E)`).
+local collect_cryptosafe_regions(zir: ZirModule) -> Map(int, bool) {
+  empty_r: [RegionId] = [];
+  loop fi {
+    initial .cs: Map(int, bool) = Map();
+    while fi < zir.cryptosafe_funcs.len;
+    fid = zir.cryptosafe_funcs[fi] else #outOfBounds -> -1;
+    if fid >= 0 && fid < zir.funcs.len {
+      fdef = s3_func_at(zir, fid);
+      cs' = loop {
+        initial .vis = cs;
+        initial .stk: [RegionId] = [fdef.body];
+        while stk.len > 0;
+        rest, rid = stk.pop() else #empty -> (empty_r, -1);
+        if vis.contains(rid) {
+          stk' = rest;
+        } else {
+          vis' = vis.set(rid, true);
+          reg = s3_region_at(zir, rid);
+          stk' = loop j {
+            initial .s = rest;
+            while j < reg.nodes.len;
+            nid = reg.nodes[j] else #outOfBounds -> -1;
+            s' = s3_push_child_regions(zir, s3_node_at(zir, nid).kind, s);
+          }.s;
+        };
+      }.vis;
+    };
+  }.cs
+}
+
+/// Audits every `ParFork` and `DagSchedule` in [zir] against `@cryptosafe` and `SpeculationPolicy`.
+audit_module_par_forks(zir: ZirModule, target: TargetKind, no_speculate: bool) -> #ok(ParForkAuditSummary)
+  | #err(CodegenError) {
+  def_p = ParForkPlan(node: -1, branch_quanta: [], guard: #none, spec_mem_headroom_pct: 0, cryptosafe: false);
+  cs_by_node = loop i {
+    initial .m: Map(int, bool) = Map();
+    while i < zir.par_fork_plans.len;
+    p = zir.par_fork_plans[i] else #outOfBounds -> def_p;
+    m' = m.set(p.node, p.cryptosafe);
+  }.m;
+  cs_regs = collect_cryptosafe_regions(zir);
+  scan = loop nid {
+    initial .pf = 0;
+    initial .ds = 0;
+    initial .chunks = 0;
+    initial .err: #none | #some(CodegenError) = #none;
+    while nid < zir.nodes.len && match err { #none -> true, #some(_) -> false };
+    nd = s3_node_at(zir, nid);
+    nxt = match nd.kind {
+      #parFork(jm, fm, mask, _) -> {
+        in_cs = (cs_by_node.get(nid) else #notFound -> false) || cs_regs.contains(nd.region);
+        e2 = match check_cryptosafe_par_fork(nid, jm, fm, mask, in_cs) { #ok -> err, #err(e) -> #some(e) };
+        (pf + 1, ds, chunks, e2)
+      },
+      #dagSchedule(_, sp, _) -> (pf, ds + 1, chunks + sp.len, err),
+      _ -> (pf, ds, chunks, err),
+    };
+    pf', ds', chunks', err' = nxt;
+  };
+  match scan.err {
+    #some(e) -> #err(e),
+    #none -> {
+      decs = validate_module_par_fork_policy(zir, target, no_speculate);
+      def_d = ParForkTargetDecision(downgrade_to_sequential: false, reject_reason: #none);
+      counts = loop i {
+        initial .adm = 0;
+        initial .down = 0;
+        while i < decs.len;
+        _, d = decs[i] else #outOfBounds -> (-1, def_d);
+        if d.downgrade_to_sequential {
+          down' = down + 1;
+        } else {
+          adm' = adm + 1;
+        };
+      };
+      #ok(
+        ParForkAuditSummary(
+          total_par_forks: scan.pf,
+          total_dag_schedules: scan.ds,
+          spec_select_admitted: counts.adm,
+          spec_select_downgraded: counts.down,
+          dag_chunks_total: scan.chunks,
+        ),
+      )
+    },
+  }
+}
+
+/// Checks whether a parallel `SpeculativeSelect` node should downgrade to sequential `#inline`.
+should_downgrade_spec_select(
+  policy: ParForkPolicyState,
+  plan: ParForkPlan,
+  spec_arm_mask: int,
+  arm_count: int,
+) -> bool {
+  prof = target_profile(policy.target);
+  dec = validate_speculative_select_for_target(prof, plan, spec_arm_mask, arm_count, policy.no_speculate);
+  dec.downgrade_to_sequential
+}

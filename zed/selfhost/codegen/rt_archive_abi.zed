@@ -1,0 +1,68 @@
+//! Static `abi_map` template prefix embedded into the generated standalone AOT runtime archive.
+//!
+//! Mirrors: crates/zed-codegen/src/rt_archive_abi.rs
+
+/// Returns the canonical `abi_map` Rust prefix embedded in standalone `libzed_aot_rt.a`.
+archive_abi_prefix() -> Utf8String {
+  p0 = "//! Generated standalone AOT runtime archive crate (zero compiler/kernel deps).\n\n";
+  p1 = "pub mod abi_map {\n";
+  p2 = "    pub const INTERNAL_RAT_TAG: u32 = u32::MAX - 1;\n"
+    ++ "    pub const INTERNAL_BYTES_TAG: u32 = u32::MAX - 2;\n"
+    ++ "    pub const INTERNAL_MULTI_PAYLOAD_TAG: u32 = u32::MAX - 3;\n"
+    ++ "    pub const INTERNAL_INTERVAL_SET_TAG: u32 = u32::MAX - 4;\n"
+    ++ "    pub const INTERNAL_RESOURCE_TAG: u32 = u32::MAX - 5;\n"
+    ++ "    pub const F32_OP_FLAG: u32 = 1 << 8;\n\n";
+  p3 = "    #[repr(C)]\n    #[derive(Clone, Copy, Debug, PartialEq, Eq)]\n    pub struct AtomTable {\n";
+  p4 = archive_abi_atom_fields_part1() ++ archive_abi_atom_fields_part2();
+  p0 ++ p1 ++ p2 ++ p3 ++ p4 ++ "    }\n}\n"
+}
+
+/// First 21 fields of the generated `AtomTable` struct in `libzed_aot_rt.a`.
+local archive_abi_atom_fields_part1() -> Utf8String {
+  "        pub div_by_zero: u32,\n"
+    ++ "        pub int_overflow: u32,\n"
+    ++ "        pub out_of_bounds: u32,\n"
+    ++ "        pub invalid: u32,\n"
+    ++ "        pub stack_overflow: u32,\n"
+    ++ "        pub type_mismatch: u32,\n"
+    ++ "        pub arity_mismatch: u32,\n"
+    ++ "        pub alloc_failed: u32,\n"
+    ++ "        pub errs: u32,\n"
+    ++ "        pub stderr_port: u32,\n"
+    ++ "        pub not_found: u32,\n"
+    ++ "        pub empty: u32,\n"
+    ++ "        pub invalid_utf8: u32,\n"
+    ++ "        pub timeout: u32,\n"
+    ++ "        pub permission_denied: u32,\n"
+    ++ "        pub io_error: u32,\n"
+    ++ "        pub replay_mismatch: u32,\n"
+    ++ "        pub invalid_limit: u32,\n"
+    ++ "        pub stdout_port: u32,\n"
+    ++ "        pub stdin_port: u32,\n"
+    ++ "        pub stdio_port: u32,\n"
+}
+
+/// Remaining 21 fields of the generated `AtomTable` struct in `libzed_aot_rt.a`.
+local archive_abi_atom_fields_part2() -> Utf8String {
+  "        pub clock_port: u32,\n"
+    ++ "        pub assert_empty: u32,\n"
+    ++ "        pub none: u32,\n"
+    ++ "        pub left: u32,\n"
+    ++ "        pub right: u32,\n"
+    ++ "        pub removed: u32,\n"
+    ++ "        pub changed: u32,\n"
+    ++ "        pub added: u32,\n"
+    ++ "        pub collision: u32,\n"
+    ++ "        pub boundary: u32,\n"
+    ++ "        pub fuel_exhausted: u32,\n"
+    ++ "        pub bad_encoding: u32,\n"
+    ++ "        pub not_finite: u32,\n"
+    ++ "        pub ok: u32,\n"
+    ++ "        pub full: u32,\n"
+    ++ "        pub breaker_open: u32,\n"
+    ++ "        pub contract_mismatch: u32,\n"
+    ++ "        pub rate_limited: u32,\n"
+    ++ "        pub log_port: u32,\n"
+    ++ "        pub pmu_unavailable: u32,\n"
+    ++ "        pub pmu_multiplexed: u32,\n"
+}

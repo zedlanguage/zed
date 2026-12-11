@@ -1,0 +1,234 @@
+//! Zero-copy DLPack v1.0 (`DLTensor`, `DLDevice`, `DLDataType`, `DLManagedTensorVersioned`) types and layout.
+//!
+//! Mirrors: crates/zed-codegen/src/gpu/dlpack.rs
+
+import codegen.s1_core.str_util.{fmt_int};
+
+/// Canonical DLPack v1.0 major version (`1`).
+DLPACK_MAJOR_VERSION = 1;
+
+/// Canonical DLPack v1.0 minor version (`0`).
+DLPACK_MINOR_VERSION = 0;
+
+/// Maximum tensor rank accepted by the validator (`32`).
+DLPACK_MAX_NDIM = 32;
+
+/// DLPack flag bit indicating read-only backing storage (`1 << 0`).
+DLPACK_FLAG_READ_ONLY = 1;
+
+/// DLPack flag bit indicating the tensor was copied rather than shared zero-copy (`1 << 1`).
+DLPACK_FLAG_IS_COPIED = 2;
+
+/// Supported DLPack `DLDeviceType` discriminants.
+type DlDeviceType = #cpu | #cuda | #cudaHost | #vulkan | #metal | #rocm | #cudaManaged;
+
+/// Supported DLPack v1.0 `DLDataTypeCode` discriminants (`0..=15`).
+type DlDataTypeCode = #int
+  | #uInt
+  | #float
+  | #opaqueHandle
+  | #bfloat
+  | #complex
+  | #bool
+  | #float8E3m4
+  | #float8E4m3
+  | #float8E4m3b11fnuz
+  | #float8E4m3fn
+  | #float8E4m3fnuz
+  | #float8E5m2
+  | #float4E2m1fn
+  | #float6E2m3fn
+  | #float6E3m2fn;
+
+/// DLPack device identifier matching C `DLDevice`.
+struct DlDevice { device_type: DlDeviceType, device_id: int }
+
+/// DLPack scalar/vector element type matching C `DLDataType`.
+struct DlDataType { code: DlDataTypeCode, bits: int, lanes: int }
+
+/// Validated `DLTensor` geometry descriptor.
+struct DlTensorDesc {
+  device: DlDevice,
+  ndim: int,
+  dtype: DlDataType,
+  shape: [int],
+  strides: [int],
+  byte_offset: int,
+}
+
+/// Validated `DLManagedTensorVersioned` v1.0 descriptor with contiguity and zero-copy flags.
+struct DlManagedTensorDesc {
+  version_major: int,
+  version_minor: int,
+  flags: int,
+  tensor: DlTensorDesc,
+  is_c_contiguous: bool,
+  is_f_contiguous: bool,
+  is_zero_copy: bool,
+  required_bytes: int,
+  total_elems: int,
+}
+
+/// Verified 64-bit C-ABI layout summary for DLPack v1.0 structs.
+struct DlAbiLayout {
+  device_size_align: (int, int),
+  dtype_size_align: (int, int),
+  tensor_size_align: (int, int),
+  managed_size_align: (int, int),
+  tensor_field_offsets: [int],
+  managed_field_offsets: [int],
+}
+
+/// Fail-closed DLPack validation, alignment, and wire-codec errors.
+type DlPackError = #invalidDevice(int)
+  | #invalidDeviceId(int)
+  | #invalidDtype(int, int, int)
+  | #unsupportedDeviceDtype(DlDeviceType, DlDataType)
+  | #invalidShape
+  | #invalidStride
+  | #unalignedByteOffset(int, int)
+  | #bufferTooSmall(int, int)
+  | #mutableBroadcastAlias
+  | #invalidHeader
+  | #overflow;
+
+/// Returns the numeric DLPack `DLDeviceType` wire discriminant for [d].
+dl_device_type_code(d: DlDeviceType) -> int = match d {
+  #cpu -> 1,
+  #cuda -> 2,
+  #cudaHost -> 3,
+  #vulkan -> 7,
+  #metal -> 8,
+  #rocm -> 10,
+  #cudaManaged -> 13,
+};
+
+/// Decodes a numeric DLPack `device_type` wire code into [DlDeviceType].
+dl_device_type_from_code(code: int) -> #ok(DlDeviceType) | #err(DlPackError) = match code {
+  1 -> #ok(#cpu),
+  2 -> #ok(#cuda),
+  3 -> #ok(#cudaHost),
+  7 -> #ok(#vulkan),
+  8 -> #ok(#metal),
+  10 -> #ok(#rocm),
+  13 -> #ok(#cudaManaged),
+  other -> #err(#invalidDevice(other)),
+};
+
+/// Returns the numeric DLPack `DLDataTypeCode` discriminant (`0..=15`) for [c].
+dl_dtype_code(c: DlDataTypeCode) -> int = match c {
+  #int -> 0,
+  #uInt -> 1,
+  #float -> 2,
+  #opaqueHandle -> 3,
+  #bfloat -> 4,
+  #complex -> 5,
+  #bool -> 6,
+  #float8E3m4 -> 7,
+  #float8E4m3 -> 8,
+  #float8E4m3b11fnuz -> 9,
+  #float8E4m3fn -> 10,
+  #float8E4m3fnuz -> 11,
+  #float8E5m2 -> 12,
+  #float4E2m1fn -> 13,
+  #float6E2m3fn -> 14,
+  #float6E3m2fn -> 15,
+};
+
+/// Decodes a numeric DLPack dtype code (`0..=15`) into [DlDataTypeCode].
+dl_dtype_from_code(code: int) -> #ok(DlDataTypeCode) | #err(DlPackError) = match code {
+  0 -> #ok(#int),
+  1 -> #ok(#uInt),
+  2 -> #ok(#float),
+  3 -> #ok(#opaqueHandle),
+  4 -> #ok(#bfloat),
+  5 -> #ok(#complex),
+  6 -> #ok(#bool),
+  7 -> #ok(#float8E3m4),
+  8 -> #ok(#float8E4m3),
+  9 -> #ok(#float8E4m3b11fnuz),
+  10 -> #ok(#float8E4m3fn),
+  11 -> #ok(#float8E4m3fnuz),
+  12 -> #ok(#float8E5m2),
+  13 -> #ok(#float4E2m1fn),
+  14 -> #ok(#float6E2m3fn),
+  15 -> #ok(#float6E3m2fn),
+  other -> #err(#invalidDtype(other, 0, 0)),
+};
+
+/// Returns and verifies the canonical 64-bit C-ABI layout for DLPack v1.0 structs.
+verify_dlpack_c_abi_layout() -> DlAbiLayout = DlAbiLayout(
+  device_size_align: (8, 4),
+  dtype_size_align: (4, 2),
+  tensor_size_align: (48, 8),
+  managed_size_align: (80, 8),
+  tensor_field_offsets: [0, 8, 16, 20, 24, 32, 40],
+  managed_field_offsets: [0, 8, 16, 24, 32],
+);
+
+/// Emits a self-contained C11/C++17 DLPack v1.0 header with compile-time layout assertions.
+emit_dlpack_c_header() -> Utf8String {
+  lay = verify_dlpack_c_abi_layout();
+  g_t = (i: int) -> fmt_int(lay.tensor_field_offsets[i] else #outOfBounds -> 0);
+  g_m = (i: int) -> fmt_int(lay.managed_field_offsets[i] else #outOfBounds -> 0);
+  p1 = "#ifndef ZED_DLPACK_V1_H\n#define ZED_DLPACK_V1_H\n#include <stddef.h>\n#include <stdint.h>\n"
+    ++ "#ifdef __cplusplus\n#define ZED_SASSERT(cond, msg) static_assert((cond), msg)\n"
+    ++ "#else\n#define ZED_SASSERT(cond, msg) _Static_assert((cond), msg)\n#endif\n"
+    ++ "typedef struct { int32_t device_type; int32_t device_id; } DLDevice;\n"
+    ++ "typedef struct { uint8_t code; uint8_t bits; uint16_t lanes; } DLDataType;\n"
+    ++ "typedef struct {\n  void* data;\n  DLDevice device;\n  int32_t ndim;\n  DLDataType dtype;\n"
+    ++ "  int64_t* shape;\n  int64_t* strides;\n  uint64_t byte_offset;\n} DLTensor;\n"
+    ++ "typedef struct { uint32_t major; uint32_t minor; } DLPackVersion;\n"
+    ++ "typedef struct DLManagedTensorVersioned {\n  DLPackVersion version;\n  void* manager_ctx;\n"
+    ++ "  void (*deleter)(struct DLManagedTensorVersioned* self);\n  uint64_t flags;\n"
+    ++ "  DLTensor dl_tensor;\n} DLManagedTensorVersioned;\n";
+  p2 = "ZED_SASSERT(sizeof(DLDevice) == "
+    ++ fmt_int(lay.device_size_align[0])
+    ++ ", \"DLDevice size\");\n"
+    ++ "ZED_SASSERT(sizeof(DLDataType) == "
+    ++ fmt_int(lay.dtype_size_align[0])
+    ++ ", \"DLDataType size\");\n"
+    ++ "ZED_SASSERT(sizeof(DLTensor) == "
+    ++ fmt_int(lay.tensor_size_align[0])
+    ++ ", \"DLTensor size\");\n"
+    ++ "ZED_SASSERT(sizeof(DLManagedTensorVersioned) == "
+    ++ fmt_int(lay.managed_size_align[0])
+    ++ ", \"DLManagedTensorVersioned size\");\n";
+  p3 = "ZED_SASSERT(offsetof(DLTensor, data) == "
+    ++ g_t(0)
+    ++ ", \"DLTensor.data\");\n"
+    ++ "ZED_SASSERT(offsetof(DLTensor, device) == "
+    ++ g_t(1)
+    ++ ", \"DLTensor.device\");\n"
+    ++ "ZED_SASSERT(offsetof(DLTensor, ndim) == "
+    ++ g_t(2)
+    ++ ", \"DLTensor.ndim\");\n"
+    ++ "ZED_SASSERT(offsetof(DLTensor, dtype) == "
+    ++ g_t(3)
+    ++ ", \"DLTensor.dtype\");\n"
+    ++ "ZED_SASSERT(offsetof(DLTensor, shape) == "
+    ++ g_t(4)
+    ++ ", \"DLTensor.shape\");\n"
+    ++ "ZED_SASSERT(offsetof(DLTensor, strides) == "
+    ++ g_t(5)
+    ++ ", \"DLTensor.strides\");\n"
+    ++ "ZED_SASSERT(offsetof(DLTensor, byte_offset) == "
+    ++ g_t(6)
+    ++ ", \"DLTensor.byte_offset\");\n";
+  p4 = "ZED_SASSERT(offsetof(DLManagedTensorVersioned, version) == "
+    ++ g_m(0)
+    ++ ", \"managed.version\");\n"
+    ++ "ZED_SASSERT(offsetof(DLManagedTensorVersioned, manager_ctx) == "
+    ++ g_m(1)
+    ++ ", \"managed.ctx\");\n"
+    ++ "ZED_SASSERT(offsetof(DLManagedTensorVersioned, deleter) == "
+    ++ g_m(2)
+    ++ ", \"managed.deleter\");\n"
+    ++ "ZED_SASSERT(offsetof(DLManagedTensorVersioned, flags) == "
+    ++ g_m(3)
+    ++ ", \"managed.flags\");\n"
+    ++ "ZED_SASSERT(offsetof(DLManagedTensorVersioned, dl_tensor) == "
+    ++ g_m(4)
+    ++ ", \"managed.tensor\");\n#endif\n";
+  p1 ++ p2 ++ p3 ++ p4
+}

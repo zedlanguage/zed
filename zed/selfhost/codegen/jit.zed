@@ -10,6 +10,8 @@ import codegen.closure_gen.{declare_lambdas};
 
 import codegen.code_inspect.{OptStatsSummary, opt_stats_zero};
 
+import codegen.rt_owned.{FUNC_MAY_INDIRECT, FUNC_MAY_LAMBDA, compute_func_closure_flags};
+
 import codegen.s1_core.clif_ir.{CodegenError, OptLevel};
 
 import codegen.s1_core.str_util.{fmt_int};
@@ -49,7 +51,7 @@ jit_config_default() -> JitConfig = JitConfig(
 /// Compiled parameter expectation used for boundary `Word` validation before entering native code.
 struct ParamExpectation { repr: ValRepr, bounds: #none | #some((int, int)) }
 
-/// Validates that an incoming runtime [Word] argument satisfies [spec] (`jit::validate_arg_word`).
+/// Validates that an incoming runtime `Word` argument satisfies [spec] (`jit::validate_arg_word`).
 validate_arg_word(arg: Word, spec: ParamExpectation) -> #ok | #err(CodegenError) = match spec.repr {
   #unboxedUnit -> if !word_is_unit(arg) {
     #err(#runtime("expected unit argument, got tag " ++ fmt_int(arg.tag)))
@@ -163,6 +165,21 @@ jit_resolve_unique_func(plan: JitModulePlan, name: SymId) -> #ok(FuncId) | #err(
     #none -> #err(#backend("ambiguous top-level function symbol " ++ fmt_int(name.raw))),
     #some(fid) -> #ok(fid),
   }
+}
+
+/// Computes per-function `(FUNC_MAY_LAMBDA | FUNC_MAY_INDIRECT)` closure-scan bitmasks over [zir].
+jit_func_closure_flags(zir: ZirModule) -> [int] = compute_func_closure_flags(zir);
+
+/// Returns `true` iff function [fid] in [flags] needs closure rejection on incoming `Word` arguments.
+jit_func_needs_arg_closure_scan(flags: [int], fid: FuncId) -> bool {
+  f = flags[fid] else #outOfBounds -> 0;
+  f div FUNC_MAY_INDIRECT mod 2 != 0
+}
+
+/// Returns `true` iff function [fid] in [flags] needs closure rejection on its returned `Word`.
+jit_func_needs_result_closure_scan(flags: [int], fid: FuncId) -> bool {
+  f = flags[fid] else #outOfBounds -> 0;
+  f div FUNC_MAY_LAMBDA mod 2 != 0
 }
 
 /// Validates call arity and argument `Word` expectations for invoking [func] on [plan].

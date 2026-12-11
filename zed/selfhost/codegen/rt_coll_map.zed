@@ -50,7 +50,7 @@ import rt.word_cmp.{heap_cmp_words};
 /// Allocates a persistent `PMap` from alternating key/value pairs in [items].
 ///
 /// ## Params
-/// - [heap]: Owned [RtHeap].
+/// - [heap]: Owned `RtHeap`.
 /// - [at]: Built-in [AtomTable].
 /// - [items]: Even-length flat `[k0, v0, k1, v1, ...]` word array.
 ///
@@ -76,7 +76,7 @@ zed_jit_pmap_make_owned(heap: RtHeap, at: AtomTable, items: [Word]) -> (RtHeap, 
 /// Looks up [key] in `PMap` [map_w], returning the retained value or `#notFound`.
 ///
 /// ## Params
-/// - [heap]: Owned [RtHeap].
+/// - [heap]: Owned `RtHeap`.
 /// - [at]: Built-in [AtomTable].
 /// - [map_w]: `PMap` word.
 /// - [key]: Lookup key word.
@@ -112,7 +112,7 @@ zed_jit_pmap_get_owned(heap: RtHeap, at: AtomTable, map_w: Word, key: Word) -> (
 /// Inserts or updates `(key -> val)` in `PMap` [map_w].
 ///
 /// ## Params
-/// - [heap]: Owned [RtHeap].
+/// - [heap]: Owned `RtHeap`.
 /// - [at]: Built-in [AtomTable].
 /// - [map_w]: `PMap` word.
 /// - [key]: Key word.
@@ -130,7 +130,7 @@ zed_jit_pmap_set_owned(heap: RtHeap, at: AtomTable, map_w: Word, key: Word, val:
 /// Removes [key] from `PMap` [map_w].
 ///
 /// ## Params
-/// - [heap]: Owned [RtHeap].
+/// - [heap]: Owned `RtHeap`.
 /// - [at]: Built-in [AtomTable].
 /// - [map_w]: `PMap` word.
 /// - [key]: Key word.
@@ -208,7 +208,7 @@ zed_jit_pmap_contains(heap: RtHeap, at: AtomTable, coll: Word, key: Word) -> Wor
 /// Extracts all keys (`want_values == false`) or values (`want_values == true`) from `PMap` [map_w].
 ///
 /// ## Params
-/// - [heap]: Owned [RtHeap].
+/// - [heap]: Owned `RtHeap`.
 /// - [at]: Built-in [AtomTable].
 /// - [map_w]: `PMap` word.
 /// - [want_values]: `false` for `.keys`, `true` for `.values`.
@@ -236,7 +236,7 @@ zed_jit_pmap_extract_owned(heap: RtHeap, at: AtomTable, map_w: Word, want_values
 /// Allocates a `PSet` or canonical `IntervalSet` (when `items[0]` carries `INTERNAL_INTERVAL_SET_TAG`).
 ///
 /// ## Params
-/// - [heap]: Owned [RtHeap].
+/// - [heap]: Owned `RtHeap`.
 /// - [at]: Built-in [AtomTable].
 /// - [items]: Set element words (or `[sentinel, lo0, hi0, ...]`).
 ///
@@ -275,7 +275,7 @@ zed_jit_pset_make_owned(heap: RtHeap, at: AtomTable, items: [Word]) -> (RtHeap, 
 /// Inserts [item] into `PSet` [set_w].
 ///
 /// ## Params
-/// - [heap]: Owned [RtHeap].
+/// - [heap]: Owned `RtHeap`.
 /// - [at]: Built-in [AtomTable].
 /// - [set_w]: `PSet` word.
 /// - [item]: Element word.
@@ -292,7 +292,7 @@ zed_jit_pset_insert_owned(heap: RtHeap, at: AtomTable, set_w: Word, item: Word) 
 /// Removes [item] from `PSet` [set_w].
 ///
 /// ## Params
-/// - [heap]: Owned [RtHeap].
+/// - [heap]: Owned `RtHeap`.
 /// - [at]: Built-in [AtomTable].
 /// - [set_w]: `PSet` word.
 /// - [item]: Element word.
@@ -320,7 +320,7 @@ zed_jit_pset_remove_owned(heap: RtHeap, at: AtomTable, set_w: Word, item: Word) 
 /// Executes binary set operation (`0` union, `1` intersect, `2` diff) on `PSet` or `IntervalSet`.
 ///
 /// ## Params
-/// - [heap]: Owned [RtHeap].
+/// - [heap]: Owned `RtHeap`.
 /// - [at]: Built-in [AtomTable].
 /// - [op]: Set op tag (`0` union, `1` intersect, `2` diff).
 /// - [a]: Left set word.
@@ -353,7 +353,7 @@ zed_jit_pset_binary_owned(heap: RtHeap, at: AtomTable, op: int, a: Word, b: Word
   }
 }
 
-/// Formats a canonical sorted disjoint [RtInterval] slice (`IntervalSet([a..=b, ...])`).
+/// Formats a canonical sorted disjoint `RtInterval` slice (`IntervalSet([a..=b, ...])`).
 ///
 /// ## Params
 /// - [ivs]: Disjoint interval array.

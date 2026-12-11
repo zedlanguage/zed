@@ -7,7 +7,12 @@ import codegen.s3_core.abi.{
   INTERNAL_INTERVAL_SET_TAG,
   INTERNAL_MULTI_PAYLOAD_TAG,
   INTERNAL_RAT_TAG,
+  INTERNAL_RESOURCE_TAG,
 };
+
+import codegen.s3_core.zir_nav.{s3_func_at, s3_node_at, s3_push_child_regions, s3_region_at};
+
+import ds.id.{set_int};
 
 import num.error.{int_dec_str};
 
@@ -39,19 +44,25 @@ import rt.word_cmp.{heap_cmp_words};
 
 import rt.word_f64.{f64_bits_total_cmp};
 
-/// Constructs a boolean scalar [Word] (`tag = 1`, `payload = 0 | 1`).
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{RegionId};
+
+import zir.ir_ops.{PrimOp};
+
+/// Constructs a boolean scalar `Word` (`tag = 1`, `payload = 0 | 1`).
 ///
 /// ## Params
 /// - [b]: Boolean value.
 ///
 /// ## Returns
-/// Tagged boolean [Word].
+/// Tagged boolean `Word`.
 word_bool(b: bool) -> Word = Word(tag: tag_bool(), payload: if b then 1 else 0);
 
-/// Allocates [value] as an inline `i64` [Word] or boxed `ObjTag::BigInt` in [heap].
+/// Allocates [value] as an inline `i64` `Word` or boxed `ObjTag::BigInt` in [heap].
 ///
 /// ## Params
-/// - [heap]: Owned [RtHeap].
+/// - [heap]: Owned `RtHeap`.
 /// - [value]: Exact arbitrary-precision integer.
 ///
 /// ## Returns
@@ -66,10 +77,10 @@ try_int_to_word(heap: RtHeap, value: int) -> (RtHeap, Word) | RtError {
   }
 }
 
-/// Converts [value] to a [Word], returning `word_atom(oom_atom)` on heap exhaustion.
+/// Converts [value] to a `Word`, returning `word_atom(oom_atom)` on heap exhaustion.
 ///
 /// ## Params
-/// - [heap]: Owned [RtHeap].
+/// - [heap]: Owned `RtHeap`.
 /// - [value]: Exact integer.
 /// - [oom_atom]: Fallback atom ID on allocation failure.
 ///
@@ -79,7 +90,7 @@ int_to_word_with_atom(heap: RtHeap, value: int, oom_atom: int) -> (RtHeap, Word)
   match try_int_to_word(heap, value) { #rtErr(_) -> (heap, word_atom(oom_atom)), pair -> pair }
 }
 
-/// Extracts an exact `int` from an inline `i64` or boxed `ObjTag::BigInt` [Word].
+/// Extracts an exact `int` from an inline `i64` or boxed `ObjTag::BigInt` `Word`.
 ///
 /// ## Params
 /// - [heap]: Runtime heap.
@@ -103,7 +114,7 @@ word_to_int(heap: RtHeap, w: Word) -> #none | #some(int) = match word_as_int(w) 
 /// Allocates a rational `(num, den)` as an `ObjTag::AtomPayload` tagged with `INTERNAL_RAT_TAG`.
 ///
 /// ## Params
-/// - [heap]: Owned [RtHeap].
+/// - [heap]: Owned `RtHeap`.
 /// - [num]: Numerator.
 /// - [den]: Positive denominator.
 ///
@@ -149,6 +160,7 @@ is_internal_atom_tag(tag: int) -> bool {
     || tag == INTERNAL_BYTES_TAG
     || tag == INTERNAL_MULTI_PAYLOAD_TAG
     || tag == INTERNAL_INTERVAL_SET_TAG
+    || tag == INTERNAL_RESOURCE_TAG
 }
 
 /// Returns the user atom ID of [w] (bare atom or non-internal `AtomPayload`), or `#none`.
@@ -175,7 +187,7 @@ user_atom_id_of(heap: RtHeap, w: Word) -> #none | #some(int) = match word_as_ato
 /// Encodes a payload-carrying user atom `#tag(items...)` into `ObjTag::AtomPayload`.
 ///
 /// ## Params
-/// - [heap]: Owned [RtHeap].
+/// - [heap]: Owned `RtHeap`.
 /// - [tag]: User atom ID.
 /// - [items]: Payload words (`0`, `1`, or `>= 2`).
 ///
@@ -257,7 +269,7 @@ decode_atom_payload(heap: RtHeap, w: Word) -> #none | #some((int, [Word])) = mat
   },
 };
 
-/// Structural surface equality of two live [Word] values in [heap].
+/// Structural surface equality of two live `Word` values in [heap].
 ///
 /// ## Params
 /// - [heap]: Runtime heap.
@@ -270,7 +282,7 @@ word_surface_eq(heap: RtHeap, a: Word, b: Word) -> bool {
   if word_raw_eq(a, b) { true } else { match heap_cmp_words(heap, a, b) { #eq -> true, _ -> false } }
 }
 
-/// Canonical IEEE ordering of two live [Word] values in [heap].
+/// Canonical IEEE ordering of two live `Word` values in [heap].
 ///
 /// ## Params
 /// - [heap]: Runtime heap.
@@ -278,7 +290,7 @@ word_surface_eq(heap: RtHeap, a: Word, b: Word) -> bool {
 /// - [b]: Right word.
 ///
 /// ## Returns
-/// Canonical [Ord] (`#lt`, `#eq`, `#gt`).
+/// Canonical `Ord` (`#lt`, `#eq`, `#gt`).
 word_ieee_order(heap: RtHeap, a: Word, b: Word) -> Ord = match word_as_f64_bits(a) {
   #none -> match heap_cmp_words(heap, a, b) { #rtErr(_) -> #eq, o -> o },
   ab -> match word_as_f64_bits(b) {
@@ -287,11 +299,11 @@ word_ieee_order(heap: RtHeap, a: Word, b: Word) -> Ord = match word_as_f64_bits(
   },
 };
 
-/// Formats a live [Word] into a canonical debug/differential text representation.
+/// Formats a live `Word` into a canonical debug/differential text representation.
 ///
 /// ## Params
 /// - [heap]: Runtime heap.
-/// - [w]: Live [Word].
+/// - [w]: Live `Word`.
 ///
 /// ## Returns
 /// Canonical string representation.
@@ -320,7 +332,7 @@ format_word_canonical(heap: RtHeap, w: Word) -> Utf8String {
 ///
 /// ## Params
 /// - [heap]: Runtime heap.
-/// - [root]: Starting [Word].
+/// - [root]: Starting `Word`.
 ///
 /// ## Returns
 /// `true` iff any reachable heap object is a closure.
@@ -365,4 +377,98 @@ contains_closure(heap: RtHeap, root: Word) -> bool {
       },
     };
   }.found
+}
+
+/// Per-function flag: function (or reachable direct callee) constructs a `Lambda` closure (`1`).
+FUNC_MAY_LAMBDA = 1;
+
+/// Per-function flag: function or callee performs an indirect call or closure callback (`2`).
+FUNC_MAY_INDIRECT = 2;
+
+/// Returns `true` when [op] invokes a user closure callback at runtime.
+local is_closure_callback_prim(op: PrimOp) -> bool = match op {
+  #seqSliceByKey -> true,
+  #seqSort -> true,
+  #seqChunkBy -> true,
+  #prefixScan -> true,
+  #discard -> true,
+  #group -> true,
+  #reindex -> true,
+  #join3 -> true,
+  _ -> false,
+};
+
+/// Computes per-function transitive closure-activity flags (`FUNC_MAY_LAMBDA | FUNC_MAY_INDIRECT`).
+compute_func_closure_flags(zir: ZirModule) -> [int] {
+  n = zir.funcs.len;
+  z_flags = for _i in 0..<n { 0 };
+  empty_r: [RegionId] = [];
+  empty_cs: [int] = [];
+  init = loop fi {
+    initial .flags = z_flags;
+    initial .callers: Map(int, [int]) = Map();
+    while fi < n;
+    fdef = s3_func_at(zir, fi);
+    step = loop {
+      initial .stk: [RegionId] = [fdef.body];
+      initial .fl = flags[fi] else #outOfBounds -> 0;
+      initial .cm = callers;
+      while stk.len > 0;
+      rest, rid = stk.pop() else #empty -> (empty_r, -1);
+      reg = s3_region_at(zir, rid);
+      ns = loop j {
+        initial .s = rest;
+        initial .fcur = fl;
+        initial .c = cm;
+        while j < reg.nodes.len;
+        nid = reg.nodes[j] else #outOfBounds -> -1;
+        nd = s3_node_at(zir, nid);
+        nxt = match nd.kind {
+          #lambda(body, _, _) -> (s.push(body), bitOr(fcur, FUNC_MAY_LAMBDA), c),
+          #apply(#indirect) -> (s, bitOr(fcur, FUNC_MAY_INDIRECT), c),
+          #apply(#direct(callee)) -> {
+            cur_list = c.get(callee) else #notFound -> empty_cs;
+            (s, fcur, c.set(callee, cur_list.push(fi)))
+          },
+          #prim(op) -> (s, if is_closure_callback_prim(op) then bitOr(fcur, FUNC_MAY_INDIRECT) else fcur, c),
+          other -> (s3_push_child_regions(zir, other, s), fcur, c),
+        };
+        s', fcur', c' = nxt;
+      };
+      stk' = ns.s;
+      fl' = ns.fcur;
+      cm' = ns.c;
+    };
+    flags' = set_int(flags, fi, step.fl);
+    callers' = step.cm;
+  };
+  seed_work = loop i {
+    initial .wk: [int] = [];
+    while i < n;
+    if (init.flags[i] else #outOfBounds -> 0) != 0 {
+      wk' = wk.push(i);
+    };
+  }.wk;
+  loop {
+    initial .fl = init.flags;
+    initial .wk = seed_work;
+    while wk.len > 0;
+    rest, callee = wk.pop() else #empty -> (empty_cs, -1);
+    cf = fl[callee] else #outOfBounds -> 0;
+    cs = init.callers.get(callee) else #notFound -> empty_cs;
+    prop = loop j {
+      initial .fcur = fl;
+      initial .wcur = rest;
+      while j < cs.len;
+      caller = cs[j] else #outOfBounds -> -1;
+      old = fcur[caller] else #outOfBounds -> 0;
+      nv = bitOr(old, cf);
+      if nv != old {
+        fcur' = set_int(fcur, caller, nv);
+        wcur' = wcur.push(caller);
+      };
+    };
+    fl' = prop.fcur;
+    wk' = prop.wcur;
+  }.fl
 }

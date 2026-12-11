@@ -103,7 +103,10 @@ local struct ThetaHoleFacts {
 /// - [zir]: ZIR module.
 /// - [rid]: Enclosing region ID.
 /// - [nid]: Node ID.
-/// - [st]: Running state `(work, ftp, boxes, writes)`.
+/// - [wk]: Worklist of pending regions.
+/// - [fm]: Region-to-function map.
+/// - [bs]: Box allocation table.
+/// - [ws]: Hole write-slot table.
 ///
 /// ## Returns
 /// Updated `(work, ftp, boxes, writes, optional_error)`.

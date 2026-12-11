@@ -1,0 +1,107 @@
+//! Multi-block `__shared__` GPU kernel validation & emission drivers for CUDA and Vulkan SPIR-V (`§4.3`).
+//!
+//! Mirrors: crates/zed-codegen/src/gpu/tiled.rs
+
+import codegen.gpu.ozaki.{VerifiedOzakiCert};
+
+import codegen.gpu.tiled_cuda.{
+  TiledKernelSpec,
+  emit_cuda_ozaki2_crt_gemm,
+  emit_cuda_preamble,
+  emit_cuda_quant_fp8_mxfp8,
+  emit_cuda_quant_i4_gemm,
+  emit_cuda_tiled_gemm,
+  emit_cuda_warp_reduce,
+};
+
+import codegen.gpu.tiled_plan.{GpuArch, TiledGpuError, arch_limits};
+
+import codegen.gpu.tiled_spirv.{
+  emit_spv_mxfp8_dequant,
+  emit_spv_ozaki_residue_gemm,
+  emit_spv_quant_fp8_gemm,
+  emit_spv_quant_i4_gemm,
+  emit_spv_tiled_gemm,
+  emit_spv_workgroup_reduce,
+};
+
+/// Selector for multi-block Vulkan GLSL 450 compute shader emission.
+type SpirvTiledKind = #tiledGemmF32
+  | #quantI4GemmF32
+  | #quantFp8GemmF32
+  | #mxFp8DequantF32
+  | #workgroupReduceF32
+  | #ozakiResidueGemm(int);
+
+/// Validates `TiledKernelSpec` tile dimensions, padding, reduction workgroup, and SMEM cap.
+validate_kernel_spec(spec: TiledKernelSpec, arch: GpuArch) -> #ok(int) | #err(TiledGpuError) {
+  valid_reduce = spec.block_reduce_threads == 32
+    || spec.block_reduce_threads == 64
+    || spec.block_reduce_threads == 128
+    || spec.block_reduce_threads == 256;
+  if spec.tile_m < 4
+    || spec.tile_m > 32
+    || spec.tile_n < 4
+    || spec.tile_n > 32
+    || spec.tile_k < 4
+    || spec.tile_k > 128
+    || spec.tile_m * spec.tile_n > 1024
+    || spec.pad_a < 0
+    || spec.pad_a > 8
+    || spec.pad_b < 0
+    || spec.pad_b > 8
+    || !valid_reduce { #err(#invalidTileShape) } else {
+    lim = arch_limits(arch).smem_limit_bytes;
+    smem = (spec.tile_m * (spec.tile_k + spec.pad_a) + spec.tile_k * (spec.tile_n + spec.pad_b)) * 4;
+    if smem > lim then #err(#smemLimitExceeded(smem, lim)) else #ok(smem)
+  }
+}
+
+/// Checks whether [moduli] contains [target].
+local moduli_contains(moduli: [int], target: int) -> bool = loop i {
+  initial .hit = false;
+  while i < moduli.len && !hit;
+  if (moduli[i] else #outOfBounds -> -1) == target {
+    hit' = true;
+  };
+}.hit;
+
+/// Emits the complete multi-block CUDA `.cu` module (tiled FP32, `i4`/`fp8`/`MXFP8`, warp reduce, Ozaki II).
+emit_cuda_tiled_bundle(spec: TiledKernelSpec, ozaki_cert: VerifiedOzakiCert) -> #ok(Utf8String)
+  | #err(TiledGpuError) {
+  match validate_kernel_spec(spec, #ampereSm86) {
+    #err(e) -> #err(e),
+    #ok(_) -> #ok(
+      emit_cuda_preamble(spec.enable_nan_origin)
+        ++ emit_cuda_tiled_gemm(spec)
+        ++ emit_cuda_quant_i4_gemm(spec)
+        ++ emit_cuda_quant_fp8_mxfp8(spec)
+        ++ emit_cuda_warp_reduce(spec)
+        ++ emit_cuda_ozaki2_crt_gemm(spec, ozaki_cert),
+    ),
+  }
+}
+
+/// Emits a multi-block Vulkan GLSL 450 compute shader for [kind], gating Ozaki II on [ozaki_cert].
+emit_spirv_tiled_shader(
+  spec: TiledKernelSpec,
+  kind: SpirvTiledKind,
+  ozaki_cert: #none | #some(VerifiedOzakiCert),
+) -> #ok(Utf8String) | #err(TiledGpuError) {
+  match validate_kernel_spec(spec, #vulkan) {
+    #err(e) -> #err(e),
+    #ok(_) -> match kind {
+      #tiledGemmF32 -> #ok(emit_spv_tiled_gemm(spec)),
+      #quantI4GemmF32 -> #ok(emit_spv_quant_i4_gemm(spec)),
+      #quantFp8GemmF32 -> #ok(emit_spv_quant_fp8_gemm(spec)),
+      #mxFp8DequantF32 -> #ok(emit_spv_mxfp8_dequant(spec)),
+      #workgroupReduceF32 -> #ok(emit_spv_workgroup_reduce(spec)),
+      #ozakiResidueGemm(modulus) -> match ozaki_cert {
+        #none -> #err(#unverifiedOzakiCert("SPIR-V Ozaki II shader requires a VerifiedOzakiCert")),
+        #some(cert) -> if !moduli_contains(cert.moduli, modulus) { #err(#uncertifiedModulus(modulus)) } else {
+          #ok(emit_spv_ozaki_residue_gemm(spec, modulus))
+        },
+      },
+    },
+  }
+}

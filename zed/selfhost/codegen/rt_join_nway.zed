@@ -59,11 +59,11 @@ local min_active_key(heap: RtHeap, tables: [[(Word, Word)]], cursors: [int]) -> 
 /// Releases temporary tuple words allocated during N-way join execution.
 ///
 /// ## Params
-/// - [heap]: Owned [RtHeap].
+/// - [heap]: Owned `RtHeap`.
 /// - [tmps]: Temporary tuple words.
 ///
 /// ## Returns
-/// Updated [RtHeap].
+/// Updated `RtHeap`.
 local release_join_tmps(heap: RtHeap, tmps: [Word]) -> RtHeap {
   loop k {
     initial .ch = heap;
@@ -75,7 +75,7 @@ local release_join_tmps(heap: RtHeap, tmps: [Word]) -> RtHeap {
 /// Runs the sorted multi-cursor merge loop over extracted [tables].
 ///
 /// ## Params
-/// - [heap]: Owned [RtHeap].
+/// - [heap]: Owned `RtHeap`.
 /// - [at]: Built-in [AtomTable].
 /// - [tables]: Sorted `(key, val)` arrays per input.
 /// - [mode]: [JoinNWayMode].
@@ -150,7 +150,7 @@ local merge_nway_tables(heap: RtHeap, at: AtomTable, tables: [[(Word, Word)]], m
 /// Runs an N-way sorted multi-cursor merge join over [colls] in `O(N * sum |colls_i|)`.
 ///
 /// ## Params
-/// - [heap]: Owned [RtHeap].
+/// - [heap]: Owned `RtHeap`.
 /// - [at]: Built-in [AtomTable].
 /// - [colls]: Input collection words (`len >= 1`).
 /// - [mode]: [JoinNWayMode] (`#inner`, `#outer`, `#exact`).

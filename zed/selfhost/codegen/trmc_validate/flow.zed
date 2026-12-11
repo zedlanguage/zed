@@ -394,7 +394,7 @@ local bfs_taint(edges: Map(int, [int]), back_edges: Map(int, [int]), use_back: b
 /// ## Params
 /// - [zir]: ZIR module.
 /// - [theta_body]: `Theta` body region ID.
-/// - [tb_reg]: `Theta` body [Region].
+/// - [tb_reg]: `Theta` body `Region`.
 /// - [hole_params]: `Unit`-initialized hole parameter indices.
 /// - [box_nid]: The single `BoxAllocZeroed` node ID.
 ///

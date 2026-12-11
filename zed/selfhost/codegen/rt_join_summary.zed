@@ -40,12 +40,12 @@ local classify_carrier(heap: RtHeap, w: Word) -> #none | #some(NumCarrier) = mat
   },
 };
 
-/// Returns the additive identity [Word] for carrier hint (`0` infer, `1` int, `2` f64, `3` rat).
+/// Returns the additive identity `Word` for carrier hint (`0` infer, `1` int, `2` f64, `3` rat).
 ///
 /// Note: IEEE `f64` additive identity is `-0.0` (`0x8000_0000_0000_0000`) per `design/06-04 §4.3(1)`.
 ///
 /// ## Params
-/// - [heap]: Owned [RtHeap].
+/// - [heap]: Owned `RtHeap`.
 /// - [at]: Built-in [AtomTable].
 /// - [xs]: Sequence elements (used for inference when `hint == 0`).
 /// - [hint]: Static carrier hint (`0..=3`).
@@ -93,7 +93,7 @@ local gcd_nonneg(a: int, b: int) -> int {
 /// Sums non-empty slice `xs[lo..hi]` according to the carrier of `xs[lo]`.
 ///
 /// ## Params
-/// - [heap]: Owned [RtHeap].
+/// - [heap]: Owned `RtHeap`.
 /// - [at]: Built-in [AtomTable].
 /// - [xs]: Backing sequence elements.
 /// - [lo]: Inclusive lower index (`lo < hi`).
@@ -165,7 +165,7 @@ local sum_slice_words(heap: RtHeap, at: AtomTable, xs: [Word], lo: int, hi: int)
 /// Computes range sum over `[a1..a2)` of [seq] with static [carrier_hint] (`0..=3`).
 ///
 /// ## Params
-/// - [heap]: Owned [RtHeap].
+/// - [heap]: Owned `RtHeap`.
 /// - [at]: Built-in [AtomTable].
 /// - [seq]: Sequence word.
 /// - [a1]: Start index word.
@@ -202,7 +202,7 @@ zed_jit_seq_range_summary_hinted_owned(
 /// Computes range sum over `[a1..a2)` of [seq] with inferred carrier (`carrier_hint = 0`).
 ///
 /// ## Params
-/// - [heap]: Owned [RtHeap].
+/// - [heap]: Owned `RtHeap`.
 /// - [at]: Built-in [AtomTable].
 /// - [seq]: Sequence word.
 /// - [a1]: Start index word.

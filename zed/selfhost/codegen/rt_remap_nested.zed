@@ -1,0 +1,198 @@
+//! Multi-level C-ABI runtime shim for `R3-02a` calculus-register `as`/`into` `PrimOp::Reindex`.
+//!
+//! Mirrors: crates/zed-codegen/src/rt_remap_nested.rs
+
+import codegen.rt_coll.{or_rt_err, propagate_borrowed_atoms, seq_items_vec};
+
+import codegen.rt_owned.{user_atom_id_of};
+
+import codegen.s3_core.abi.{AtomTable};
+
+import rt.heap.{heap_header};
+
+import rt.heap_pam_seq.{heap_pam_seq_to_vec};
+
+import rt.heap_raw.{RtHeap};
+
+import rt.heap_tags.{obj_tag_array, obj_tag_pam_seq, obj_tag_pmap, obj_tag_pvec_root};
+
+import rt.pmap.{heap_alloc_pmap, heap_pmap_entries};
+
+import rt.word.{Word, word_atom, word_int, word_unit};
+
+import rt.word_cmp.{heap_cmp_words};
+
+/// Flattened multi-level keypath entry paired with an optional leaf value (absent for empty inner maps).
+struct NestedFlatEntry { path: [Word], leaf: #none | #some(Word) }
+
+/// Extracts sorted `(key, val)` pairs from one level of a `PMap`, `Array`, `PVec`, or `PamSeq`.
+local extract_level_kv(heap: RtHeap, cur: Word) -> #none | #some([(Word, Word)]) = match heap_header(
+  heap,
+  cur,
+) {
+  #rtErr(_) -> #none,
+  hdr -> if hdr.tag == obj_tag_pmap() {
+    match heap_pmap_entries(heap, cur) { #rtErr(_) -> #none, es -> #some(es) }
+  } else if hdr.tag == obj_tag_pam_seq() {
+    match heap_pam_seq_to_vec(heap, cur) {
+      #rtErr(_) -> #none,
+      xs -> #some(
+        loop i {
+          initial .out: [(Word, Word)] = [];
+          while i < xs.len;
+          out' = out.push((word_int(i), xs[i] else #outOfBounds -> word_unit()));
+        }.out,
+      ),
+    }
+  } else if hdr.tag == obj_tag_array() || hdr.tag == obj_tag_pvec_root() {
+    xs = seq_items_vec(heap, cur);
+    #some(
+      loop i {
+        initial .out: [(Word, Word)] = [];
+        while i < xs.len;
+        out' = out.push((word_int(i), xs[i] else #outOfBounds -> word_unit()));
+      }.out,
+    )
+  } else { #none },
+};
+
+/// Flattens a nested collection [source] to exact depth [in_depth] iteratively (`O(N)`).
+flatten_nested_words(heap: RtHeap, source: Word, in_depth: int) -> #ok([NestedFlatEntry]) | #err(Utf8String) {
+  if in_depth < 1 { #err("invalid in_depth") } else {
+    empty_p: [Word] = [];
+    empty_sp: [[Word]] = [];
+    empty_sw: [Word] = [];
+    st = loop {
+      initial .out: [NestedFlatEntry] = [];
+      initial .stk_p: [[Word]] = [empty_p];
+      initial .stk_w: [Word] = [source];
+      initial .err_msg = "";
+      while stk_w.len > 0 && err_msg == "";
+      rp, prefix = stk_p.pop() else #empty -> (empty_sp, empty_p);
+      rw, cur = stk_w.pop() else #empty -> (empty_sw, word_unit());
+      match extract_level_kv(heap, cur) {
+        #none -> {
+          err_msg' = "typeMismatch";
+        },
+        #some(entries) -> if entries.len == 0 {
+          if prefix.len > 0 {
+            out' = out.push(NestedFlatEntry(path: prefix, leaf: #none));
+          };
+          stk_p' = rp;
+          stk_w' = rw;
+        } else if prefix.len + 1 == in_depth {
+          out' = loop j {
+            initial .o = out;
+            while j < entries.len;
+            k, v = entries[j] else #outOfBounds -> (word_unit(), word_unit());
+            o' = o.push(NestedFlatEntry(path: prefix.push(k), leaf: #some(v)));
+          }.o;
+          stk_p' = rp;
+          stk_w' = rw;
+        } else {
+          pushed = loop j {
+            initial .sp = rp;
+            initial .sw = rw;
+            while j < entries.len;
+            idx = entries.len - 1 - j;
+            k, v = entries[idx] else #outOfBounds -> (word_unit(), word_unit());
+            sp' = sp.push(prefix.push(k));
+            sw' = sw.push(v);
+          };
+          stk_p' = pushed.sp;
+          stk_w' = pushed.sw;
+        },
+      };
+    };
+    if st.err_msg != "" { #err(st.err_msg) } else { #ok(st.out) }
+  }
+}
+
+/// Checks whether two keypaths [a] and [b] are canonically equal in [heap].
+local path_eq(heap: RtHeap, a: [Word], b: [Word]) -> bool {
+  if a.len != b.len { false } else {
+    loop i {
+      initial .same = true;
+      while i < a.len && same;
+      wa = a[i] else #outOfBounds -> word_unit();
+      wb = b[i] else #outOfBounds -> word_unit();
+      same' = match heap_cmp_words(heap, wa, wb) { #eq -> true, _ -> false };
+    }.same
+  }
+}
+
+/// Checks whether a candidate output keypath [p] collides with any existing entry in [entries].
+local has_path_collision(heap: RtHeap, entries: [NestedFlatEntry], p: [Word]) -> bool = loop i {
+  initial .hit = false;
+  while i < entries.len && !hit;
+  e = entries[i] else #outOfBounds -> NestedFlatEntry(path: [], leaf: #none);
+  if path_eq(heap, e.path, p) {
+    hit' = true;
+  };
+}.hit;
+
+/// Result of evaluating a nested reindex key mapper on one flattened leaf entry.
+type NestedKeyResult = #path([Word]) | #failWord(Word);
+
+/// Evaluates multi-level `PrimOp::Reindex` over [source] with `(in_depth, out_depth)` and `key_fn`/`val_fn`.
+zed_jit_reindex_nested_owned(
+  heap: RtHeap,
+  at: AtomTable,
+  source: Word,
+  in_depth: int,
+  out_depth: int,
+  key_fn: (RtHeap, [Word], Word) -> (RtHeap, NestedKeyResult),
+  val_fn: (RtHeap, [Word], Word) -> (RtHeap, Word),
+) -> (RtHeap, Word) {
+  if in_depth < 1 || out_depth < 1 { (heap, word_atom(at.arity_mismatch)) } else {
+    match propagate_borrowed_atoms(heap, at, [source]) {
+      #some(err) -> err,
+      #none -> match flatten_nested_words(heap, source, in_depth) {
+        #err(_) -> (heap, word_atom(at.type_mismatch)),
+        #ok(flat) -> {
+          st = loop i {
+            initial .cur_h = heap;
+            initial .acc: [NestedFlatEntry] = [];
+            initial .pairs: [(Word, Word)] = [];
+            initial .abort: #none | #some(Word) = #none;
+            while i < flat.len && match abort { #none -> true, #some(_) -> false };
+            ent = flat[i] else #outOfBounds -> NestedFlatEntry(path: [], leaf: #none);
+            nxt = match ent.leaf {
+              #none -> (cur_h, acc, pairs, abort),
+              #some(lv) -> {
+                h1, kres = key_fn(cur_h, ent.path, lv);
+                match kres {
+                  #failWord(fw) -> (h1, acc, pairs, #some(fw)),
+                  #path(out_path) -> if out_path.len != out_depth {
+                    (h1, acc, pairs, #some(word_atom(at.arity_mismatch)))
+                  } else if has_path_collision(h1, acc, out_path) {
+                    (h1, acc, pairs, #some(word_atom(at.collision)))
+                  } else {
+                    h2, nv = val_fn(h1, ent.path, lv);
+                    match user_atom_id_of(h2, nv) {
+                      #some(_) -> (h2, acc, pairs, #some(nv)),
+                      #none -> {
+                        k0 = out_path[0] else #outOfBounds -> word_unit();
+                        (
+                          h2,
+                          acc.push(NestedFlatEntry(path: out_path, leaf: #some(nv))),
+                          pairs.push((k0, nv)),
+                          abort,
+                        )
+                      },
+                    }
+                  },
+                }
+              },
+            };
+            cur_h', acc', pairs', abort' = nxt;
+          };
+          match st.abort {
+            #some(err_w) -> (st.cur_h, err_w),
+            #none -> or_rt_err(st.cur_h, at, heap_alloc_pmap(st.cur_h, st.pairs)),
+          }
+        },
+      },
+    }
+  }
+}

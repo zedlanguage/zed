@@ -1,0 +1,260 @@
+//! Quantization carrier metadata (`i1`..`bf16`, CDNA3 FNUZ, OCP `MXFP8` block-32 `E8M0`) & bit-exact codecs.
+//!
+//! Mirrors: crates/zed-codegen/src/gpu/quant.rs
+
+import codegen.gpu.tiled_plan.{TiledGpuError};
+
+import num.float.{f64_to_bits};
+
+/// Exhaustive 16-carrier quantization, fixed-point, and minifloat descriptor table.
+type QuantCarrier = #i1
+  | #i2
+  | #i4
+  | #i8
+  | #fixed
+  | #uFixed
+  | #fp4E2m1
+  | #fp6E2m3
+  | #fp6E3m2
+  | #fp8E4m3Fn
+  | #fp8E5m2
+  | #fp8E4m3Fnuz
+  | #fp8E5m2Fnuz
+  | #fp16
+  | #bf16
+  | #e8m0;
+
+/// Static properties of one [QuantCarrier].
+struct QuantCarrierInfo {
+  carrier: QuantCarrier,
+  bits: int,
+  exp_bits: int,
+  mant_bits: int,
+  exp_bias: int,
+  storage_only: bool,
+  is_cdna3_fnuz: bool,
+  cryptosafe_ok: bool,
+}
+
+/// Returns the canonical [QuantCarrierInfo] for [carrier].
+quant_carrier_info(carrier: QuantCarrier) -> QuantCarrierInfo {
+  bits, exp_bits, mant_bits, exp_bias = match carrier {
+    #i1 -> (1, 0, 0, 0),
+    #i2 -> (2, 0, 0, 0),
+    #i4 -> (4, 0, 0, 0),
+    #i8 -> (8, 0, 0, 0),
+    #fixed -> (64, 0, 0, 0),
+    #uFixed -> (64, 0, 0, 0),
+    #fp4E2m1 -> (4, 2, 1, 1),
+    #fp6E2m3 -> (6, 2, 3, 1),
+    #fp6E3m2 -> (6, 3, 2, 3),
+    #fp8E4m3Fn -> (8, 4, 3, 7),
+    #fp8E5m2 -> (8, 5, 2, 15),
+    #fp8E4m3Fnuz -> (8, 4, 3, 8),
+    #fp8E5m2Fnuz -> (8, 5, 2, 16),
+    #fp16 -> (16, 5, 10, 15),
+    #bf16 -> (16, 8, 7, 127),
+    #e8m0 -> (8, 8, 0, 127),
+  };
+  storage_only = match carrier {
+    #i1 -> true,
+    #i2 -> true,
+    #i4 -> true,
+    #fp4E2m1 -> true,
+    #fp6E2m3 -> true,
+    #fp6E3m2 -> true,
+    #e8m0 -> true,
+    _ -> false,
+  };
+  is_cdna3_fnuz = carrier == #fp8E4m3Fnuz || carrier == #fp8E5m2Fnuz;
+  cryptosafe_ok = carrier == #fixed || carrier == #uFixed;
+  QuantCarrierInfo(
+    carrier:,
+    bits:,
+    exp_bits:,
+    mant_bits:,
+    exp_bias:,
+    storage_only:,
+    is_cdna3_fnuz:,
+    cryptosafe_ok:,
+  )
+}
+
+/// Fail-closed quantization policy check enforcing explicit opt-in, `storageOnly`, and `@cryptosafe`.
+check_quant_policy(
+  carrier: QuantCarrier,
+  explicit_opt_in: bool,
+  is_cryptosafe: bool,
+  direct_scalar_arith: bool,
+) -> #ok(QuantCarrierInfo) | #err(TiledGpuError) {
+  if !explicit_opt_in {
+    #err(#quantPolicyRejected("silent precision downgrade forbidden without explicit @approx/Quant opt-in"))
+  } else {
+    info = quant_carrier_info(carrier);
+    if is_cryptosafe && !info.cryptosafe_ok {
+      #err(#quantPolicyRejected("@cryptosafe forbids floating/sub-byte quantized carrier"))
+    } else if direct_scalar_arith && info.storage_only {
+      #err(#quantPolicyRejected("storageOnly carrier forbids direct scalar arithmetic"))
+    } else { #ok(info) }
+  }
+}
+
+/// Zero-allocation `O(1)` quantization carrier descriptor lookup (`ExpectZero` PMU fast path).
+lookup_quant_carrier_o1(seed: int) -> int = match bitAnd(seed, 15) {
+  0 -> 2,
+  1 -> 3,
+  2 -> 5,
+  3 -> 8,
+  4 -> 64,
+  5 -> 64,
+  6 -> 6,
+  7 -> 8,
+  8 -> 10,
+  9 -> 15,
+  10 -> 23,
+  11 -> 116,
+  12 -> 124,
+  13 -> 31,
+  14 -> 143,
+  _ -> 136,
+};
+
+/// Packs two signed 4-bit integers (`-8..=7`) into one byte (`lo` low nibble, `hi` high nibble).
+pack_i4_pair(lo: int, hi: int) -> #ok(int) | #err(TiledGpuError) {
+  if lo < -8 || lo > 7 || hi < -8 || hi > 7 { #err(#quantPolicyRejected("i4 value outside [-8, 7]")) } else {
+    #ok(bitOr(bitAnd(lo, 15), shl(bitAnd(hi, 15), 4)))
+  }
+}
+
+/// Unpacks one signed 4-bit integer (`-8..=7`) from [byte] (`hi == false` -> low nibble).
+unpack_i4(byte: int, hi: bool) -> int {
+  nib = if hi then bitAnd(shr(byte, 4), 15) else bitAnd(byte, 15);
+  if nib >= 8 then nib - 16 else nib
+}
+
+/// Computes exact `2^exp` in `f64` iteratively.
+local pow2_f64(exp: int) -> f64 = loop {
+  initial .k = exp;
+  initial .v = 1.0;
+  while k != 0;
+  dk = if k >= 16 then -16 else if k <= -16 then 16 else if k > 0 then -1 else 1;
+  fac = if k >= 16 { 65536.0 } else if k <= -16 { 0.0000152587890625 } else if k > 0 { 2.0 } else { 0.5 };
+  k' = k + dk;
+  v' = v * fac;
+}.v;
+
+/// Decodes one IEEE P3109 / OCP `fp8` E4M3FN byte (`0x7F`/`0xFF` = NaN) into exact `f64`.
+decode_fp8_e4m3fn(byte: int) -> f64 {
+  if bitAnd(byte, 127) == 127 { 0.0 / 0.0 } else {
+    e = bitAnd(shr(byte, 3), 15);
+    m = bitAnd(byte, 7);
+    neg = bitAnd(byte, 128) != 0;
+    if e == 0 && m == 0 { if neg then -0.0 else 0.0 } else {
+      mag = if e == 0 { f64(m) * pow2_f64(-9) } else { f64(8 + m) * pow2_f64(e - 10) };
+      if neg then -mag else mag
+    }
+  }
+}
+
+/// Encodes finite `f64` [val] into `fp8` E4M3FN byte (ties-to-even, saturating at `±448.0`).
+encode_fp8_e4m3fn(val: f64) -> int {
+  if val != val { 127 } else {
+    sign = if shr(f64_to_bits(val), 63) != 0 then 128 else 0;
+    ax = if val < 0.0 then -val else val;
+    if ax == 0.0 { sign } else if ax >= 448.0 { bitOr(sign, 126) } else {
+      best = loop code {
+        initial .bc = 0;
+        initial .be = 1.0 / 0.0;
+        while code <= 126;
+        cand = decode_fp8_e4m3fn(code);
+        diff = ax - cand;
+        err = if diff < 0.0 then -diff else diff;
+        tie_even = err == be && bitAnd(code, 1) == 0 && bitAnd(bc, 1) == 1;
+        if err < be || tie_even {
+          bc' = code;
+          be' = err;
+        };
+      }.bc;
+      bitOr(sign, best)
+    }
+  }
+}
+
+/// Encodes shared exponent [exp] (`-127..=127`) into an OCP `E8M0` scale byte (`0..=254`).
+encode_e8m0(exp: int) -> #ok(int) | #err(TiledGpuError) {
+  if exp < -127 || exp > 127 { #err(#quantPolicyRejected("E8M0 exponent outside [-127, 127]")) } else {
+    #ok(exp + 127)
+  }
+}
+
+/// Decodes an OCP `E8M0` scale byte (`255` = NaN) into an exact `f64` power of two.
+decode_e8m0(byte: int) -> f64 = if byte == 255 then 0.0 / 0.0 else pow2_f64(byte - 127);
+
+/// Packed OCP MX v1.0 block-32 `MXFP8` payload (`32` E4M3FN bytes + `1` shared `E8M0` scale byte).
+struct MxFp8Block { e8m0_scale: int, payload: [int] }
+
+/// Computes `floor(log2(x))` for positive finite `f64` [x] iteratively.
+local floor_log2_pos(x: f64) -> int = loop {
+  initial .m = x;
+  initial .e = 0;
+  while m >= 2.0 || m < 1.0;
+  if m >= 65536.0 {
+    m' = m * 0.0000152587890625;
+    e' = e + 16;
+  } else if m < 0.0000152587890625 {
+    m' = m * 65536.0;
+    e' = e - 16;
+  } else if m >= 2.0 {
+    m' = m * 0.5;
+    e' = e + 1;
+  } else {
+    m' = m * 2.0;
+    e' = e - 1;
+  };
+}.e;
+
+/// Quantizes 32 finite `f64` values [vals] into an OCP MX v1.0 [MxFp8Block] matching `quant.rs`.
+quantize_mxfp8_block32(vals: [f64]) -> #ok(MxFp8Block) | #err(TiledGpuError) {
+  if vals.len != 32 { #err(#invalidTileShape) } else {
+    scan = loop i {
+      initial .mx = 0.0;
+      initial .bad = false;
+      while i < 32 && !bad;
+      v = vals[i] else #outOfBounds -> 0.0;
+      if v != v || v == 1.0 / 0.0 || v == -1.0 / 0.0 {
+        bad' = true;
+      } else {
+        av = if v < 0.0 then -v else v;
+        if av > mx {
+          mx' = av;
+        };
+      };
+    };
+    if scan.bad { #err(#nonFiniteInput) } else {
+      raw_e = if scan.mx == 0.0 then 0 else floor_log2_pos(scan.mx) - 8;
+      exp = if raw_e < -127 then -127 else if raw_e > 127 then 127 else raw_e;
+      match encode_e8m0(exp) {
+        #err(e) -> #err(e),
+        #ok(e8m0_scale) -> {
+          inv_scale = pow2_f64(-exp);
+          payload = loop i {
+            initial .acc: [int] = [];
+            while i < 32;
+            acc' = acc.push(encode_fp8_e4m3fn((vals[i] else #outOfBounds -> 0.0) * inv_scale));
+          }.acc;
+          #ok(MxFp8Block(e8m0_scale:, payload:))
+        },
+      }
+    }
+  }
+}
+
+/// Dequantizes an OCP MX v1.0 [MxFp8Block] back to 32 `f64` values.
+dequantize_mxfp8_block32(block: MxFp8Block) -> [f64] {
+  scale = decode_e8m0(block.e8m0_scale);
+  loop i {
+    initial .out: [f64] = [];
+    while i < 32;
+    out' = out.push(decode_fp8_e4m3fn(block.payload[i] else #outOfBounds -> 0) * scale);
+  }.out
+}

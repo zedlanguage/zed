@@ -14,6 +14,7 @@ struct PortCaps {
   stderr: bool,
   clock: bool,
   log: bool,
+  pmu: bool,
   read_paths: [Utf8String],
   write_paths: [Utf8String],
   env_vars: [Utf8String],
@@ -28,6 +29,7 @@ port_caps_deny_all() -> PortCaps {
     stderr: false,
     clock: false,
     log: false,
+    pmu: false,
     read_paths: [],
     write_paths: [],
     env_vars: [],
@@ -165,7 +167,8 @@ port_caps_eq(a: PortCaps, b: PortCaps) -> bool {
     && a.stdout == b.stdout
     && a.stderr == b.stderr
     && a.clock == b.clock
-    && a.log == b.log;
+    && a.log == b.log
+    && a.pmu == b.pmu;
   lists = strs_eq(a.read_paths, b.read_paths)
     && strs_eq(a.write_paths, b.write_paths)
     && strs_eq(a.env_vars, b.env_vars)

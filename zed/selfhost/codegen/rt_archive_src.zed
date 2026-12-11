@@ -2,6 +2,8 @@
 //!
 //! Mirrors: crates/zed-codegen/src/rt_archive_src.rs
 
+import codegen.rt_archive_abi.{archive_abi_prefix};
+
 /// Canonical list of `zed-codegen` runtime shim modules embedded into `libzed_aot_rt.a`.
 archive_rt_modules() -> [Utf8String] {
   [
@@ -26,8 +28,14 @@ archive_rt_modules() -> [Utf8String] {
     "rt_join_ops",
     "rt_join_nway",
     "rt_remap",
+    "rt_remap_nested",
     "rt_str",
     "rt_cast_str",
+    "rt_par_fold",
+    "rt_type_test_ops",
+    "rt_type_test",
+    "rt_linalg_buf",
+    "rt_linalg",
   ]
 }
 
@@ -41,7 +49,7 @@ render_archive_cargo_toml(ws_root: Utf8String) -> Utf8String {
     ++ num_dir
     ++ "\" }\nzed-rt = { path = \""
     ++ rt_dir
-    ++ "\" }\n\n[profile.release]\nopt-level = \"z\"\nlto = \"thin\"\ncodegen-units = 1\n"
+    ++ "\" }\n\n[profile.release]\nopt-level = \"z\"\nlto = \"fat\"\ncodegen-units = 1\n"
     ++ "panic = \"abort\"\n\n[lints.rust]\nunsafe_code = \"deny\"\n"
 }
 
@@ -49,7 +57,7 @@ render_archive_cargo_toml(ws_root: Utf8String) -> Utf8String {
 render_archive_lib_rs(ws_root: Utf8String) -> Utf8String {
   cg_src = ws_root ++ "/crates/zed-codegen/src/";
   mods = archive_rt_modules();
-  prefix = "//! Generated standalone AOT runtime archive crate (zero compiler/kernel deps).\n\n";
+  prefix = archive_abi_prefix() ++ "\n";
   decls = loop i {
     initial .out = prefix;
     while i < mods.len;

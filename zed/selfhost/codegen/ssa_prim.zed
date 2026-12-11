@@ -45,7 +45,7 @@ import zir.ir_ops.{PrimOp};
 
 import zir.rc_model.{ModuleRcPlan};
 
-/// Encodes a scalar/boxed [PrimOp] into its compact C-ABI opcode (`1..=24`), fail-closed on others.
+/// Encodes a scalar/boxed `PrimOp` into its compact C-ABI opcode (`1..=24`), fail-closed on others.
 ///
 /// Matches Rust `zed_codegen::ssa_prim::prim_opcode` 1-to-1.
 ///
@@ -175,7 +175,7 @@ emit_const(f: IrFunc, zir: ZirModule, ctx_reg: int, atoms_reg: int, cid: ConstId
 ///
 /// ## Params
 /// - [f]: Function builder.
-/// - [op]: Scalar [PrimOp].
+/// - [op]: Scalar `PrimOp`.
 /// - [a_reg]: Left `i64` register.
 /// - [b_reg]: Right `i64` register.
 /// - [nopt]: Proof optimization info.
@@ -214,7 +214,7 @@ local try_unboxed_i64_bin(
   _ -> #none,
 };
 
-/// Lowers a boxed or unboxed scalar [PrimOp] with C-ABI opcode [code].
+/// Lowers a boxed or unboxed scalar `PrimOp` with C-ABI opcode [code].
 ///
 /// ## Params
 /// - [f]: Function builder.

@@ -1,0 +1,122 @@
+//! Modular SSA lowering for `R4` generations (`CollPatch`, `FrameRing`/`FrameBank`, hyperplane wavefronts).
+//!
+//! Mirrors: crates/zed-codegen/src/ssa_gen.rs
+
+import codegen.s3_core.abi.{SsaVal, ValRepr};
+
+import codegen.s3_core.clif_ir.{
+  FuncValMap,
+  IrFunc,
+  box_to_word_ir,
+  func_val_map_get,
+  ir_alloc_slot,
+  ir_emit0,
+  ir_emit1,
+  ir_emit_inst,
+  ir_iconst,
+  unbox_from_word_ir,
+};
+
+import codegen.s3_core.zir_nav.{s3_node_at, s3_vdef_at};
+
+import codegen.ssa_gen_rt.{GenRtSymbols, declare_gen_rt_symbols, gen_rt_symbol_specs};
+
+import zir.attached_plans.{coll_patch_flag_map, coll_patch_flag_splice};
+
+import zir.ir.{ZirModule, zir_const_val};
+
+import zir.ir_ids.{ValueId};
+
+import zir.ir_ops.{PrimOp};
+
+import zir.theta.{ThetaRetentionSpec};
+
+/// Extracts constant integer from `ValueId` [vid] in [zir], or `#none`.
+local const_int_gen(zir: ZirModule, vid: ValueId) -> #none | #some(int) {
+  if vid < 0 || vid >= zir.values.len { #none } else {
+    match s3_vdef_at(zir, vid).origin {
+      #nodeOutput(nid, _) -> match s3_node_at(zir, nid).kind {
+        #constVal(cid) -> match zir_const_val(zir, cid) { #some(#int(k)) -> #some(k), _ -> #none },
+        _ -> #none,
+      },
+      _ -> #none,
+    }
+  }
+}
+
+/// Extracts constant atom symbol ID from `ValueId` [vid] in [zir], or `#none`.
+local const_atom_gen(zir: ZirModule, vid: ValueId) -> #none | #some(int) {
+  if vid < 0 || vid >= zir.values.len { #none } else {
+    match s3_vdef_at(zir, vid).origin {
+      #nodeOutput(nid, _) -> match s3_node_at(zir, nid).kind {
+        #constVal(cid) -> match zir_const_val(zir, cid) { #some(#atom(sym)) -> #some(sym.raw), _ -> #none },
+        _ -> #none,
+      },
+      _ -> #none,
+    }
+  }
+}
+
+/// Maps `ThetaRetentionSpec` to its C-ABI `(retention_tag, capacity)` pair (`retention_to_abi_tag_cap`).
+retention_to_abi_tag_cap(spec: ThetaRetentionSpec) -> (int, int) = match spec {
+  #inPlaceZero -> (0, 0),
+  #fixedRing(k) -> (1, k),
+  #boundedHistory(n) -> (2, n),
+  #fullHistory -> (3, 0),
+};
+
+/// Stores a 7-entry `u32` failure-atom ID table on an explicit 28-byte stack slot, returning its pointer.
+local store_u32_atoms7(f: IrFunc, vals: [int]) -> (IrFunc, int) {
+  f1, slot = ir_alloc_slot(f, 28, 2);
+  f2 = loop i {
+    initial .cur = f1;
+    while i < 7;
+    v = vals[i] else #outOfBounds -> 0;
+    fa, iv = ir_iconst(cur, #i32, v);
+    cur' = ir_emit0(fa, "stack_store", #i32, [iv, slot], i * 4, "");
+  }.cur;
+  ir_emit1(f2, "stack_addr", #i64, [slot], 0, "")
+}
+
+/// Selects the runtime C-ABI symbol for `PrimOp::CollPatch` based on packed [flags].
+coll_patch_symbol_for_flags(flags: int) -> Utf8String = if bitAnd(flags, coll_patch_flag_map()) != 0 {
+  "zed_rt_pmap_patch"
+} else if bitAnd(flags, coll_patch_flag_splice()) != 0 { "zed_rt_pvec_splice" } else { "zed_rt_pvec_patch" };
+
+/// Lowers `PrimOp::CollPatch` directly into an `O(|Delta| log n)` C-ABI patch/splice call.
+try_emit_gen_prim(
+  f: IrFunc,
+  zir: ZirModule,
+  vmap: FuncValMap,
+  ctx_reg: int,
+  op: PrimOp,
+  inputs: [ValueId],
+  out_repr: ValRepr,
+) -> #none | #some((IrFunc, SsaVal)) = match op {
+  #collPatch -> if inputs.len < 3 { #none } else {
+    flags = match const_int_gen(zir, inputs[2] else #outOfBounds -> -1) { #some(k) -> k, #none -> 0 };
+    atom_ids = loop i {
+      initial .acc: [int] = [];
+      while i < 7;
+      id = if 3 + i < inputs.len {
+        match const_atom_gen(zir, inputs[3 + i] else #outOfBounds -> -1) { #some(a) -> a, #none -> 0 }
+      } else { 0 };
+      acc' = acc.push(id);
+    }.acc;
+    c_sv = match func_val_map_get(vmap, inputs[0] else #outOfBounds -> -1) { #some(v) -> v, #none -> #unit };
+    d_sv = match func_val_map_get(vmap, inputs[1] else #outOfBounds -> -1) { #some(v) -> v, #none -> #unit };
+    f1, cw = box_to_word_ir(f, c_sv);
+    f2, dw = box_to_word_ir(f1, d_sv);
+    ct, cp = cw;
+    dt, dp = dw;
+    f3, fv = ir_iconst(f2, #i32, flags);
+    f4, aptr = store_u32_atoms7(f3, atom_ids);
+    sym = coll_patch_symbol_for_flags(flags);
+    f5, r = ir_emit_inst(f4, "call", #i64, [ctx_reg, ct, cp, dt, dp, fv, aptr], 0, sym, 2);
+    #some(unbox_from_word_ir(f5, r[0] else #outOfBounds -> 0, r[1] else #outOfBounds -> 0, out_repr))
+  },
+  _ -> #none,
+};
+
+/// Re-exports `declare_gen_rt_symbols` and `gen_rt_symbol_specs` wiring confirmation.
+ssa_gen_symbol_count() -> int = gen_rt_symbol_specs().len;

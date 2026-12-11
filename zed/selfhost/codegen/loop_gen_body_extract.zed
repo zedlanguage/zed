@@ -226,7 +226,7 @@ local lower_one_body_node(
   }
 }
 
-/// Extracts and validates [reg] body params and lowers the region into a [LoopBodyProgram].
+/// Extracts and validates [region] body params and lowers the region into a `LoopBodyProgram`.
 local extract_verified_region(
   m: ZirModule,
   opt: ModuleOptPlan,

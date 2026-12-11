@@ -52,7 +52,7 @@ struct FuncDebugRecord {
   line_locs: [FuncLineLoc],
 }
 
-/// Relocation target recorded by [ElfDwarfWriter].
+/// Relocation target recorded by `ElfDwarfWriter`.
 type DwarfRelocTarget = #sym(int) | #section(Utf8String);
 
 /// Single DWARF section relocation entry.

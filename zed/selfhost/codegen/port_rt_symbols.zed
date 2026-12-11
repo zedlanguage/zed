@@ -1,0 +1,170 @@
+//! Runtime C-ABI symbol declarations for Phase-1/Phase-2 capability ports, stores, and resilience policies.
+//!
+//! Mirrors: crates/zed-codegen/src/port_rt_symbols.rs
+
+import codegen.s3_core.clif_ir.{IrModule, IrSig, IrType, ir_module_declare_func};
+
+/// Declared `IrModule` handles for all 41 `zed_rt_port_*` C-ABI symbols.
+struct PortRtSymbols {
+  stdout_write: int,
+  stderr_write: int,
+  stdin_read_line: int,
+  stdin_read_bytes: int,
+  clock_monotonic_ns: int,
+  clock_wall_ns: int,
+  clock_now: int,
+  file_read: int,
+  file_write: int,
+  file_exists: int,
+  file_list: int,
+  log_write: int,
+  proc_run: int,
+  net_tcp_listen: int,
+  net_tcp_connect: int,
+  net_tcp_accept: int,
+  net_tcp_send: int,
+  net_tcp_recv: int,
+  net_local_addr: int,
+  net_udp_bind: int,
+  net_udp_send_to: int,
+  net_udp_recv_from: int,
+  net_close: int,
+  store_new: int,
+  store_begin: int,
+  store_get: int,
+  store_put: int,
+  store_delete: int,
+  store_commit: int,
+  store_rollback: int,
+  store_gen: int,
+  policy_timeout: int,
+  policy_retry: int,
+  policy_hedge: int,
+  policy_breaker_new: int,
+  policy_breaker_call: int,
+  policy_rate_new: int,
+  policy_rate_allow: int,
+  policy_bound_new: int,
+  policy_bound_push: int,
+  policy_bound_pop: int,
+}
+
+/// Builds the parameter `IrType` list for a `zed_rt_port_*` entrypoint taking [word_args] `Word` values.
+local port_word_params(word_args: int) -> [IrType] = loop i {
+  initial .ps: [IrType] = [#i64];
+  while i < word_args;
+  ps' = ps.push(#i64).push(#i64);
+}.ps;
+
+/// Returns all 41 canonical `(symbol_name, word_arg_count)` specs matching `PORT_DECL_SPECS`.
+port_rt_symbol_specs() -> [(Utf8String, int)] = [
+  ("zed_rt_port_stdout_write", 1),
+  ("zed_rt_port_stderr_write", 1),
+  ("zed_rt_port_stdin_read_line", 0),
+  ("zed_rt_port_stdin_read_bytes", 1),
+  ("zed_rt_port_clock_monotonic_ns", 0),
+  ("zed_rt_port_clock_wall_ns", 0),
+  ("zed_rt_port_clock_now", 0),
+  ("zed_rt_port_file_read", 1),
+  ("zed_rt_port_file_write", 2),
+  ("zed_rt_port_file_exists", 1),
+  ("zed_rt_port_file_list", 1),
+  ("zed_rt_port_log_write", 1),
+  ("zed_rt_port_proc_run", 2),
+  ("zed_rt_port_net_tcp_listen", 1),
+  ("zed_rt_port_net_tcp_connect", 1),
+  ("zed_rt_port_net_tcp_accept", 1),
+  ("zed_rt_port_net_tcp_send", 2),
+  ("zed_rt_port_net_tcp_recv", 2),
+  ("zed_rt_port_net_local_addr", 1),
+  ("zed_rt_port_net_udp_bind", 1),
+  ("zed_rt_port_net_udp_send_to", 3),
+  ("zed_rt_port_net_udp_recv_from", 2),
+  ("zed_rt_port_net_close", 1),
+  ("zed_rt_port_store_new", 1),
+  ("zed_rt_port_store_begin", 1),
+  ("zed_rt_port_store_get", 3),
+  ("zed_rt_port_store_put", 4),
+  ("zed_rt_port_store_delete", 3),
+  ("zed_rt_port_store_commit", 2),
+  ("zed_rt_port_store_rollback", 2),
+  ("zed_rt_port_store_gen", 1),
+  ("zed_rt_port_policy_timeout", 2),
+  ("zed_rt_port_policy_retry", 4),
+  ("zed_rt_port_policy_hedge", 4),
+  ("zed_rt_port_policy_breaker_new", 2),
+  ("zed_rt_port_policy_breaker_call", 3),
+  ("zed_rt_port_policy_rate_new", 3),
+  ("zed_rt_port_policy_rate_allow", 2),
+  ("zed_rt_port_policy_bound_new", 2),
+  ("zed_rt_port_policy_bound_push", 2),
+  ("zed_rt_port_policy_bound_pop", 1),
+];
+
+/// Assembles a [PortRtSymbols] handle bundle from the 41 declared function IDs [ids].
+local build_port_rt_symbols(ids: [int]) -> PortRtSymbols {
+  g = (i: int) -> ids[i] else #outOfBounds -> 0;
+  PortRtSymbols(
+    stdout_write: g(0),
+    stderr_write: g(1),
+    stdin_read_line: g(2),
+    stdin_read_bytes: g(3),
+    clock_monotonic_ns: g(4),
+    clock_wall_ns: g(5),
+    clock_now: g(6),
+    file_read: g(7),
+    file_write: g(8),
+    file_exists: g(9),
+    file_list: g(10),
+    log_write: g(11),
+    proc_run: g(12),
+    net_tcp_listen: g(13),
+    net_tcp_connect: g(14),
+    net_tcp_accept: g(15),
+    net_tcp_send: g(16),
+    net_tcp_recv: g(17),
+    net_local_addr: g(18),
+    net_udp_bind: g(19),
+    net_udp_send_to: g(20),
+    net_udp_recv_from: g(21),
+    net_close: g(22),
+    store_new: g(23),
+    store_begin: g(24),
+    store_get: g(25),
+    store_put: g(26),
+    store_delete: g(27),
+    store_commit: g(28),
+    store_rollback: g(29),
+    store_gen: g(30),
+    policy_timeout: g(31),
+    policy_retry: g(32),
+    policy_hedge: g(33),
+    policy_breaker_new: g(34),
+    policy_breaker_call: g(35),
+    policy_rate_new: g(36),
+    policy_rate_allow: g(37),
+    policy_bound_new: g(38),
+    policy_bound_push: g(39),
+    policy_bound_pop: g(40),
+  )
+}
+
+/// Declares all 41 `zed_rt_port_*` C-ABI symbols inside [m], returning `(updated_module, symbols)`.
+declare_port_rt_symbols(m: IrModule) -> (IrModule, PortRtSymbols) {
+  specs = port_rt_symbol_specs();
+  st = loop i {
+    initial .cur = m;
+    initial .ids: [int] = [];
+    while i < specs.len;
+    name, nargs = specs[i] else #outOfBounds -> ("", 0);
+    m2, id = ir_module_declare_func(
+      cur,
+      name,
+      IrSig(params: port_word_params(nargs), returns: [#i64, #i64]),
+      false,
+    );
+    cur' = m2;
+    ids' = ids.push(id);
+  };
+  (st.cur, build_port_rt_symbols(st.ids))
+}

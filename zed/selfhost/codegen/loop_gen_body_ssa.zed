@@ -340,7 +340,7 @@ div_bounds(ba: #none | #some(IntBounds), bb: #none | #some(IntBounds)) -> #none 
   }
 }
 
-/// Maps a ZIR [PrimOp] to [BodyUnOp], or `#none`.
+/// Maps a ZIR `PrimOp` to [BodyUnOp], or `#none`.
 map_un_op(op: PrimOp) -> #none | #some(BodyUnOp) = match op {
   #neg -> #some(#neg),
   #abs -> #some(#abs),
@@ -349,7 +349,7 @@ map_un_op(op: PrimOp) -> #none | #some(BodyUnOp) = match op {
   _ -> #none,
 };
 
-/// Maps a ZIR [PrimOp] to [BodyBinOp], or `#none`.
+/// Maps a ZIR `PrimOp` to [BodyBinOp], or `#none`.
 map_bin_op(op: PrimOp) -> #none | #some(BodyBinOp) = match op {
   #add -> #some(#add),
   #sub -> #some(#sub),

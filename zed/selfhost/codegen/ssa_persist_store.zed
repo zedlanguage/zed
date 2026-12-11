@@ -1,0 +1,67 @@
+//! Native SSA lowering and C-ABI symbol wiring for persistent WAL/snapshot store ops (`R7-03b`).
+//!
+//! Mirrors: crates/zed-codegen/src/ssa_persist_store.rs
+
+import codegen.s3_core.abi.{AtomTable, SsaVal, ValRepr};
+
+import codegen.s3_core.clif_ir.{
+  FuncValMap,
+  IrFunc,
+  IrModule,
+  IrSig,
+  func_val_map_get,
+  ir_emit_inst,
+  ir_iconst,
+  ir_module_declare_func,
+  unbox_from_word_ir,
+};
+
+import codegen.ssa_coll.{pack_words_to_slot_ir};
+
+import zir.ir_ids.{ValueId};
+
+/// Declared `IrModule` handles for persistent store runtime dispatch.
+struct PersistStoreRtSymbols { store_op: int }
+
+/// Declares `zed_rt_persist_store_op` as an external import inside [m].
+declare_persist_store_symbols(m: IrModule) -> (IrModule, PersistStoreRtSymbols) {
+  m2, id = ir_module_declare_func(
+    m,
+    "zed_rt_persist_store_op",
+    IrSig(params: [#i64, #i64, #i64, #i64, #i64, #i64], returns: [#i64, #i64]),
+    false,
+  );
+  (m2, PersistStoreRtSymbols(store_op: id))
+}
+
+/// Lowers `PrimOp::StoreOp` into a C-ABI call to `zed_rt_persist_store_op`.
+emit_persist_store_op(
+  f: IrFunc,
+  vmap: FuncValMap,
+  at: AtomTable,
+  ctx_reg: int,
+  inputs: [ValueId],
+  out_repr: ValRepr,
+) -> (IrFunc, SsaVal) {
+  arg_vals = loop i {
+    initial .acc: [SsaVal] = [];
+    while i < inputs.len;
+    sv = match func_val_map_get(vmap, inputs[i] else #outOfBounds -> -1) { #some(v) -> v, #none -> #unit };
+    acc' = acc.push(sv);
+  }.acc;
+  f1, pl = pack_words_to_slot_ir(f, arg_vals);
+  args_ptr, args_len = pl;
+  f2, p0 = ir_iconst(f1, #i64, bitOr(at.not_found, shl(at.collision, 32)));
+  f3, p1 = ir_iconst(f2, #i64, bitOr(at.io_error, shl(at.invalid, 32)));
+  f4, p2 = ir_iconst(f3, #i64, bitOr(at.none, shl(at.alloc_failed, 32)));
+  f5, r = ir_emit_inst(
+    f4,
+    "call",
+    #i64,
+    [ctx_reg, p0, p1, p2, args_ptr, args_len],
+    0,
+    "zed_rt_persist_store_op",
+    2,
+  );
+  unbox_from_word_ir(f5, r[0] else #outOfBounds -> 0, r[1] else #outOfBounds -> 0, out_repr)
+}

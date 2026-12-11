@@ -47,7 +47,7 @@ standard_word_dual_plan() -> DualNichePlan = DualNichePlan(
   scalar_is_f32: false,
 );
 
-/// Maps [CanonicalNicheKind] to [DualNicheKind].
+/// Maps `CanonicalNicheKind` to [DualNicheKind].
 local from_canonical_kind(kind: CanonicalNicheKind) -> DualNicheKind = match kind {
   #nichedI64(k) -> #nichedI64(k),
   #nichedPtr(k) -> #nichedPtr(k),
@@ -57,7 +57,7 @@ local from_canonical_kind(kind: CanonicalNicheKind) -> DualNicheKind = match kin
   #standardWord -> #standardWord,
 };
 
-/// Maps [CanonicalScalarKind] to its runtime `Word` tag discriminant.
+/// Maps `CanonicalScalarKind` to its runtime `Word` tag discriminant.
 local word_tag_for_scalar_kind(kind: CanonicalScalarKind) -> int = match kind {
   #unit -> tag_unit(),
   #bool -> tag_bool(),

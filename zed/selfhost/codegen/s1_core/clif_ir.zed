@@ -87,7 +87,7 @@ clif_type_bytes(t: ClifType) -> int = match t {
 };
 
 /// Cranelift calling convention identifier.
-type ClifCallConv = #systemV | #windowsFastcall | #appleAarch64 | #fast;
+type ClifCallConv = #systemV | #windowsFastcall | #appleAarch64 | #fast | #tail;
 
 /// Formats [cc] in canonical Cranelift CLIF spelling.
 clif_call_conv_name(cc: ClifCallConv) -> Utf8String = match cc {
@@ -95,6 +95,7 @@ clif_call_conv_name(cc: ClifCallConv) -> Utf8String = match cc {
   #windowsFastcall -> "windows_fastcall",
   #appleAarch64 -> "apple_aarch64",
   #fast -> "fast",
+  #tail -> "tail",
 };
 
 /// Cranelift function ABI signature `(params) -> (returns)` under `call_conv`.
@@ -103,6 +104,13 @@ struct ClifSignature { call_conv: ClifCallConv, params: [ClifType], returns: [Cl
 /// Constructs a `SystemV` [ClifSignature] with [params] and [returns].
 clif_sig_sysv(params: [ClifType], returns: [ClifType]) -> ClifSignature = ClifSignature(
   call_conv: #systemV,
+  params:,
+  returns:,
+);
+
+/// Constructs a `CallConv::Tail` [ClifSignature] with [params] and [returns].
+clif_sig_tail(params: [ClifType], returns: [ClifType]) -> ClifSignature = ClifSignature(
+  call_conv: #tail,
   params:,
   returns:,
 );

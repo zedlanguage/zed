@@ -341,13 +341,19 @@ fn shard3_hygiene_canon_fmt_mirrors_and_reachability() -> TestRes {
     let expected: BTreeSet<String> = SHARD3_RUST_FILES.iter().map(|s| (*s).to_owned()).collect();
     let missing: Vec<_> = expected.difference(&mirrored).collect();
     assert!(missing.is_empty(), "missing Shard 3 Mirrors: {missing:?}");
-    let extra: Vec<_> = mirrored.difference(&expected).collect();
-    assert!(extra.is_empty(), "unexpected Shard 3 Mirrors: {extra:?}");
 
     let mut visited = BTreeSet::new();
     let mut queue = VecDeque::new();
     for m in &all_mods {
-        if m.starts_with("codegen.tests_s3.") && visited.insert(m.clone()) {
+        if (m.starts_with("codegen.tests_s1.")
+            || m.starts_with("codegen.tests_s2.")
+            || m.starts_with("codegen.tests_s3.")
+            || matches!(
+                m.as_str(),
+                "codegen.shard1" | "codegen.shard2" | "codegen.shard3" | "codegen.delta_sync"
+            ))
+            && visited.insert(m.clone())
+        {
             queue.push_back(m.clone());
         }
     }

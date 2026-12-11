@@ -1,0 +1,221 @@
+//! Native SSA lowering for `@memoized` pure functions (`R5-02b/fact-cache`, `design/05-05 §4.1–§4.2`).
+//!
+//! Mirrors: crates/zed-codegen/src/ssa_memo.rs
+
+import codegen.s3_core.abi.{AtomTable, SsaVal, ValRepr};
+
+import codegen.s3_core.clif_ir.{
+  FuncValMap,
+  IrFunc,
+  IrModule,
+  IrSig,
+  box_to_word_ir,
+  func_val_map_get,
+  ir_alloc_slot,
+  ir_create_block,
+  ir_emit0,
+  ir_emit1,
+  ir_iconst,
+  ir_module_declare_func,
+  ir_seal_block,
+  ir_switch_to_block,
+  unbox_from_word_ir,
+};
+
+import codegen.ssa_share.{ShareLowerIndex, share_rc_dec_sym};
+
+import rt.word_atoms.{tag_atom};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{FuncId, RegionId, ValueId};
+
+import zir.rc_model.{ModuleRcPlan, rc_plan_region};
+
+/// Status code returned by `zed_rt_memo_ctx_lookup` on cache hit (`1`).
+MEMO_STATUS_HIT = 1;
+
+/// Status code returned by `zed_rt_memo_ctx_lookup` on cache miss (`0`).
+MEMO_STATUS_MISS = 0;
+
+/// Declared `IrModule` handles for `@memoized` runtime C-ABI calls.
+struct MemoRtSymbols { scope_enter: int, scope_exit: int, ctx_lookup: int, ctx_insert: int }
+
+/// Active per-function `@memoized` prologue state carried to the function epilogue.
+struct FuncMemoState { key_ptr: int, lookup_status: int }
+
+/// Returns all 14 registered `zed_rt_memo_*` and `zed_rt_concurrent_memo_*` C-ABI symbol names.
+memo_registered_symbol_names() -> [Utf8String] = [
+  "zed_rt_memo_scope_enter",
+  "zed_rt_memo_scope_exit",
+  "zed_rt_memo_ctx_lookup",
+  "zed_rt_memo_ctx_insert",
+  "zed_rt_memo_arena_new",
+  "zed_rt_memo_arena_free",
+  "zed_rt_memo_lookup",
+  "zed_rt_memo_insert",
+  "zed_rt_memo_cutoff_update",
+  "zed_rt_memo_arena_stats",
+  "zed_rt_concurrent_memo_new",
+  "zed_rt_concurrent_memo_free",
+  "zed_rt_concurrent_memo_lookup",
+  "zed_rt_concurrent_memo_insert",
+];
+
+/// Declares the 4 codegen-invoked `@memoized` runtime symbols inside [m].
+declare_memo_rt_symbols(m: IrModule) -> (IrModule, MemoRtSymbols) {
+  m1, s_enter = ir_module_declare_func(
+    m,
+    "zed_rt_memo_scope_enter",
+    IrSig(params: [#i64], returns: []),
+    false,
+  );
+  m2, s_exit = ir_module_declare_func(
+    m1,
+    "zed_rt_memo_scope_exit",
+    IrSig(params: [#i64], returns: [#i64]),
+    false,
+  );
+  m3, s_look = ir_module_declare_func(
+    m2,
+    "zed_rt_memo_ctx_lookup",
+    IrSig(params: [#i64, #i64, #i64, #i64, #i64, #i64], returns: [#i8]),
+    false,
+  );
+  m4, s_ins = ir_module_declare_func(
+    m3,
+    "zed_rt_memo_ctx_insert",
+    IrSig(params: [#i64, #i64, #i64, #i64], returns: [#i8]),
+    false,
+  );
+  (m4, MemoRtSymbols(scope_enter: s_enter, scope_exit: s_exit, ctx_lookup: s_look, ctx_insert: s_ins))
+}
+
+/// Checks whether [fid] is tagged `@memoized` in `zir.memoized_funcs`.
+zir_is_memoized_func(zir: ZirModule, fid: FuncId) -> bool = loop i {
+  initial .hit = false;
+  while i < zir.memoized_funcs.len && !hit;
+  if (zir.memoized_funcs[i] else #outOfBounds -> -1) == fid {
+    hit' = true;
+  };
+}.hit;
+
+/// Opens a `@memoizationArena` scope in `zed_entry_*` when [zir] has `@memoized` functions.
+emit_memo_scope_enter(f: IrFunc, zir: ZirModule, ctx_reg: int) -> IrFunc = if zir.memoized_funcs.len == 0 {
+  f
+} else { ir_emit0(f, "call", #i64, [ctx_reg], 0, "zed_rt_memo_scope_enter") };
+
+/// Closes the `@memoizationArena` scope in `zed_entry_*` when [zir] has `@memoized` functions.
+emit_memo_scope_exit(f: IrFunc, zir: ZirModule, ctx_reg: int) -> IrFunc = if zir.memoized_funcs.len == 0 {
+  f
+} else { ir_emit0(f, "call", #i64, [ctx_reg], 0, "zed_rt_memo_scope_exit") };
+
+/// Emits the `@memoized` cache-lookup prologue for [fid], returning `(updated_func, optional_state)`.
+emit_memo_prologue(
+  f: IrFunc,
+  zir: ZirModule,
+  rc: ModuleRcPlan,
+  share: ShareLowerIndex,
+  vmap: FuncValMap,
+  ctx_reg: int,
+  fid: FuncId,
+  body_rid: RegionId,
+  param_vids: [ValueId],
+  result_reprs: [ValRepr],
+) -> (IrFunc, #none | #some(FuncMemoState)) {
+  if !zir_is_memoized_func(zir, fid) || result_reprs.len != 1 { (f, #none) } else {
+    f1, args_len = ir_iconst(f, #i64, param_vids.len);
+    f2, args_ptr = if param_vids.len == 0 { ir_iconst(f1, #i64, 0) } else {
+      fa, slot = ir_alloc_slot(f1, param_vids.len * 16, 3);
+      fb = loop i {
+        initial .cur = fa;
+        while i < param_vids.len;
+        pvid = param_vids[i] else #outOfBounds -> -1;
+        sv = match func_val_map_get(vmap, pvid) { #some(v) -> v, #none -> #unit };
+        fc, wp = box_to_word_ir(cur, sv);
+        wt, wp_r = wp;
+        fd = ir_emit0(fc, "stack_store", #i64, [wt, slot], i * 16, "");
+        cur' = ir_emit0(fd, "stack_store", #i64, [wp_r, slot], i * 16 + 8, "");
+      }.cur;
+      ir_emit1(fb, "stack_addr", #i64, [slot], 0, "")
+    };
+    f3, key_slot = ir_alloc_slot(f2, 32, 3);
+    f4, out_slot = ir_alloc_slot(f3, 16, 3);
+    f5, key_ptr = ir_emit1(f4, "stack_addr", #i64, [key_slot], 0, "");
+    f6, out_ptr = ir_emit1(f5, "stack_addr", #i64, [out_slot], 0, "");
+    f7, fn_id_v = ir_iconst(f6, #i64, fid + 1);
+    f8, status = ir_emit1(
+      f7,
+      "call",
+      #i8,
+      [ctx_reg, fn_id_v, args_ptr, args_len, key_ptr, out_ptr],
+      0,
+      "zed_rt_memo_ctx_lookup",
+    );
+    f9, is_hit = ir_emit1(f8, "icmp_imm", #i8, [status], MEMO_STATUS_HIT, "eq");
+    f10, hit_blk = ir_create_block(f9);
+    f11, miss_blk = ir_create_block(f10);
+    f12 = ir_emit0(f11, "brif", #i8, [is_hit, hit_blk, miss_blk], 0, "");
+    f13 = ir_seal_block(ir_switch_to_block(f12, hit_blk), hit_blk);
+    f14 = match rc_plan_region(rc, body_rid) {
+      #none -> f13,
+      #some(rp) -> loop i {
+        initial .cur = f13;
+        while i < param_vids.len && i < rp.param_modes.len;
+        if (rp.param_modes[i] else #outOfBounds -> #borrowed) == #owned {
+          pvid = param_vids[i] else #outOfBounds -> -1;
+          sv = match func_val_map_get(vmap, pvid) { #some(v) -> v, #none -> #unit };
+          fa, wp = box_to_word_ir(cur, sv);
+          wt, wp_r = wp;
+          cur' = ir_emit0(fa, "call", #i64, [ctx_reg, wt, wp_r], 0, share_rc_dec_sym(share, zir, pvid));
+        };
+      }.cur,
+    };
+    f15, rt = ir_emit1(f14, "load", #i64, [out_ptr], 0, "");
+    f16, rp = ir_emit1(f15, "load", #i64, [out_ptr], 8, "");
+    f17, unboxed = unbox_from_word_ir(f16, rt, rp, result_reprs[0] else #outOfBounds -> #boxedWord);
+    ret_regs = match unboxed {
+      #unit -> [],
+      #boolReg(r) -> [r],
+      #i64Reg(r) -> [r],
+      #f32Reg(r) -> [r],
+      #f64Reg(r) -> [r],
+      #atomReg(r) -> [r],
+      #wordReg(t, p) -> [t, p],
+    };
+    f18 = ir_emit0(f17, "return", #i64, ret_regs, 0, "");
+    f19 = ir_seal_block(ir_switch_to_block(f18, miss_blk), miss_blk);
+    (f19, #some(FuncMemoState(key_ptr:, lookup_status: status)))
+  }
+}
+
+/// Emits the `@memoized` cache-insert epilogue skipping resource-exhaustion atoms.
+emit_memo_epilogue(
+  f: IrFunc,
+  at: AtomTable,
+  ctx_reg: int,
+  memo: #none | #some(FuncMemoState),
+  results: [SsaVal],
+) -> IrFunc = match memo {
+  #none -> f,
+  #some(st) -> if results.len != 1 { f } else {
+    f1, wp = box_to_word_ir(f, results[0] else #outOfBounds -> #unit);
+    vt, vp = wp;
+    f2, is_miss = ir_emit1(f1, "icmp_imm", #i8, [st.lookup_status], MEMO_STATUS_MISS, "eq");
+    f3, is_at = ir_emit1(f2, "icmp_imm", #i8, [vt], tag_atom(), "eq");
+    f4, is_so = ir_emit1(f3, "icmp_imm", #i8, [vp], at.stack_overflow, "eq");
+    f5, is_fe = ir_emit1(f4, "icmp_imm", #i8, [vp], at.fuel_exhausted, "eq");
+    f6, is_ex = ir_emit1(f5, "bor", #i8, [is_so, is_fe], 0, "");
+    f7, skip = ir_emit1(f6, "band", #i8, [is_at, is_ex], 0, "");
+    f8, one = ir_iconst(f7, #i8, 1);
+    f9, keep = ir_emit1(f8, "bxor", #i8, [skip, one], 0, "");
+    f10, do_ins = ir_emit1(f9, "band", #i8, [is_miss, keep], 0, "");
+    f11, ins_blk = ir_create_block(f10);
+    f12, cont_blk = ir_create_block(f11);
+    f13 = ir_emit0(f12, "brif", #i8, [do_ins, ins_blk, cont_blk], 0, "");
+    f14 = ir_seal_block(ir_switch_to_block(f13, ins_blk), ins_blk);
+    f15 = ir_emit0(f14, "call", #i8, [ctx_reg, st.key_ptr, vt, vp], 0, "zed_rt_memo_ctx_insert");
+    f16 = ir_emit0(f15, "jump", #i64, [cont_blk], 0, "");
+    ir_seal_block(ir_switch_to_block(f16, cont_blk), cont_blk)
+  },
+};

@@ -29,7 +29,7 @@ import rt.word_atoms.{
 /// 16-byte `(tag, payload)` mirror of runtime `Word` for niche codec verification.
 struct TaggedWord { tag: int, payload: int }
 
-/// Projects a runtime [Word] into a [TaggedWord].
+/// Projects a runtime `Word` into a [TaggedWord].
 tagged_word_from_word(w: Word) -> TaggedWord = TaggedWord(tag: w.tag, payload: w.payload);
 
 /// Constructs a signed integer [TaggedWord].

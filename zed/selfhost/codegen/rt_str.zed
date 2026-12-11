@@ -6,7 +6,9 @@ import codegen.rt_owned.{user_atom_id_of, word_to_int};
 
 import codegen.s3_core.abi.{AtomTable};
 
-import rt.bytes.{heap_alloc_bytes, heap_bytes_slice_from_ptr};
+import rt.bytes as rt_bytes;
+
+import rt.bytes.{heap_bytes_slice_from_ptr};
 
 import rt.heap.{heap_retain_live};
 
@@ -34,7 +36,7 @@ local is_unicode_scalar(cp: int) -> bool {
 /// Constructs a single-scalar `Utf8String` rope from integer codepoint [cp_w].
 ///
 /// ## Params
-/// - [heap]: Owned [RtHeap].
+/// - [heap]: Owned `RtHeap`.
 /// - [atoms]: Built-in [AtomTable].
 /// - [cp_w]: Codepoint word.
 ///
@@ -61,7 +63,7 @@ zed_jit_str_from_codepoint_owned(heap: RtHeap, atoms: AtomTable, cp_w: Word) -> 
 /// Returns the single-character `Utf8String` at scalar index [idx_w] in rope [s_w].
 ///
 /// ## Params
-/// - [heap]: Owned [RtHeap].
+/// - [heap]: Owned `RtHeap`.
 /// - [atoms]: Built-in [AtomTable].
 /// - [s_w]: Rope word.
 /// - [idx_w]: Character index word.
@@ -92,7 +94,7 @@ zed_jit_str_char_at_owned(heap: RtHeap, atoms: AtomTable, s_w: Word, idx_w: Word
 /// Slices rope [s_w] across scalar indices `[start..end)`.
 ///
 /// ## Params
-/// - [heap]: Owned [RtHeap].
+/// - [heap]: Owned `RtHeap`.
 /// - [atoms]: Built-in [AtomTable].
 /// - [s_w]: Rope word.
 /// - [start_w]: Start scalar index word.
@@ -190,7 +192,7 @@ zed_jit_str_byte_len(heap: RtHeap, atoms: AtomTable, s_w: Word) -> Word {
 /// Converts rope [s_w] into an immutable `Bytes` buffer in [heap].
 ///
 /// ## Params
-/// - [heap]: Owned [RtHeap].
+/// - [heap]: Owned `RtHeap`.
 /// - [atoms]: Built-in [AtomTable].
 /// - [s_w]: Rope word.
 ///
@@ -201,7 +203,7 @@ zed_jit_str_bytes_owned(heap: RtHeap, atoms: AtomTable, s_w: Word) -> (RtHeap, W
     #some(_) -> (heap_retain_live(heap, s_w), s_w),
     #none -> match heap_rope_to_utf8_bytes(heap, s_w) {
       #rtErr(_) -> (heap, word_atom(atoms.type_mismatch)),
-      bs -> match heap_alloc_bytes(heap, bs) {
+      bs -> match rt_bytes.heap_alloc_bytes(heap, bs) {
         #rtErr(_) -> (heap, word_atom(atoms.alloc_failed)),
         pair -> pair,
       },
@@ -212,7 +214,7 @@ zed_jit_str_bytes_owned(heap: RtHeap, atoms: AtomTable, s_w: Word) -> (RtHeap, W
 /// Strictly validates UTF-8 bytes [bs_w] and allocates a `Utf8String` rope (`#badEncoding` on invalid UTF-8).
 ///
 /// ## Params
-/// - [heap]: Owned [RtHeap].
+/// - [heap]: Owned `RtHeap`.
 /// - [atoms]: Built-in [AtomTable].
 /// - [bs_w]: `Bytes` buffer or slice word.
 ///

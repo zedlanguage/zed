@@ -109,7 +109,7 @@ mlir_eval(b: MlirBuilder, d: int, name: Utf8String, args: [MlirArg]) -> MlirBuil
   b with { ops = b.ops.push(#eval(d, name, args)) }
 }
 
-/// Maps supported scalar/array [PrimOp] variants to their `z_<name>` runtime helper name.
+/// Maps supported scalar/array `PrimOp` variants to their `z_<name>` runtime helper name.
 mlir_scalar_name(p: PrimOp) -> #none | #some(Utf8String) {
   match p {
     #add -> #some("add"),
@@ -138,6 +138,62 @@ mlir_scalar_name(p: PrimOp) -> #none | #some(Utf8String) {
     #castToF64 -> #some("as64"),
     #castToF32 -> #some("as32"),
     _ -> #none,
+  }
+}
+
+/// Maps host-only MLIR `PrimOp` variants (UTF-8 strings, `Bytes`, bitwise, `Range`, `Atom`) to `z_<name>`.
+mlir_scalar_host_name(p: PrimOp) -> #none | #some(Utf8String) = match p {
+  #strFromCodepoint -> #some("str_from_cp"),
+  #strCharAt -> #some("str_char_at"),
+  #strSlice -> #some("str_slice"),
+  #strByteAt -> #some("str_byte_at"),
+  #strLen -> #some("str_len"),
+  #strByteLen -> #some("str_byte_len"),
+  #strBytes -> #some("str_bytes"),
+  #strFromBytes -> #some("str_from_bytes"),
+  #strCodepoints -> #some("str_codepoints"),
+  #strSplit -> #some("str_split"),
+  #strLower -> #some("str_lower"),
+  #strUpper -> #some("str_upper"),
+  #strTrim -> #some("str_trim"),
+  #bytesLen -> #some("bytes_len"),
+  #bytesGet -> #some("bytes_get"),
+  #bytesSlice -> #some("bytes_slice"),
+  #bytesConcat -> #some("bytes_concat"),
+  #bitAnd -> #some("bit_and"),
+  #bitOr -> #some("bit_or"),
+  #bitXor -> #some("bit_xor"),
+  #bitNot -> #some("bit_not"),
+  #shl -> #some("shl"),
+  #shr -> #some("shr"),
+  #castToInt -> #some("asint"),
+  #castToStr -> #some("asstr"),
+  #castF32ToStr -> #some("asf32str"),
+  #arraySlice -> #some("arr_slice"),
+  #atomTag -> #some("atom_tag"),
+  #atomPayload -> #some("atom_payload"),
+  #rangeMake(false) -> #some("range_excl"),
+  #rangeMake(true) -> #some("range_incl"),
+  #rangeMakeOpen -> #some("range_open"),
+  #rangeLen -> #some("range_len"),
+  #rangeGet -> #some("range_get"),
+  #rangeContains -> #some("range_contains"),
+  #rangeSlice -> #some("range_slice"),
+  _ -> #none,
+};
+
+/// Returns `true` iff [p] is supported by MLIR lowering under [host] mode (`false` = GPU device subset).
+mlir_prim_supported_mode(p: PrimOp, host: bool) -> bool {
+  if mlir_prim_supported(p) { true } else if !host { false } else {
+    match mlir_scalar_host_name(p) {
+      #some(_) -> true,
+      #none -> match p {
+        #bytesMake -> true,
+        #atomWrap(_) -> true,
+        #targetHasIntrinsic(_) -> true,
+        _ -> false,
+      },
+    }
   }
 }
 

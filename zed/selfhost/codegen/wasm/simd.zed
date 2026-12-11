@@ -210,7 +210,7 @@ wf_literal(st: WasmFuncState, bytes: [int], tag: int) -> WasmFuncState {
   wf_word(st with { data = d3 }, bitOr(offset + 64, tag))
 }
 
-/// Lowers one ZIR [ConstVal] into WAT instructions.
+/// Lowers one ZIR `ConstVal` into WAT instructions.
 ///
 /// ## Params
 /// - [st]: Function state.
@@ -239,7 +239,7 @@ wf_constant(st: WasmFuncState, val: ConstVal) -> #ok(WasmFuncState) | #err(WasmL
 /// - [v]: Value ID.
 ///
 /// ## Returns
-/// Edge [ZirType].
+/// Edge `ZirType`.
 wf_val_ty(zir: ZirModule, v: ValueId) -> ZirType = match zir_edge_fact(zir, v) {
   #some(ef) -> ef.ty,
   #none -> #unknown,
@@ -262,7 +262,7 @@ wf_producer(zir: ZirModule, v: ValueId) -> #none | #some(NodeId) {
 /// Returns the Wasm SIMD128 kernel symbol for canonical byte-vector intrinsic [id].
 ///
 /// ## Params
-/// - [id]: Canonical [IntrinsicId].
+/// - [id]: Canonical `IntrinsicId`.
 ///
 /// ## Returns
 /// `#some("$swizzle16")`, `#some("$dot16")`, or `#none`.
@@ -278,7 +278,7 @@ wasm_simd_kernel(id: IntrinsicId) -> #none | #some(Utf8String) = match id {
 /// - [st]: Function state.
 /// - [kernel]: SIMD kernel symbol (`"$swizzle16"` or `"$dot16"`).
 /// - [zir]: ZIR module.
-/// - [reg]: Function body [Region].
+/// - [reg]: Function body `Region`.
 ///
 /// ## Returns
 /// `#ok(updated_state)` or `#err(WasmLowerError)`.

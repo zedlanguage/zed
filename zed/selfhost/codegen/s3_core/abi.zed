@@ -18,6 +18,9 @@ INTERNAL_MULTI_PAYLOAD_TAG = 4294967292;
 /// Reserved internal sentinel atom tag for `IntervalSet` allocation (`u32::MAX - 4`).
 INTERNAL_INTERVAL_SET_TAG = 4294967291;
 
+/// Reserved internal `AtomPayload` tag for Perceus-managed resource boxes (`u32::MAX - 5`).
+INTERNAL_RESOURCE_TAG = 4294967290;
+
 /// Bit flag ORed into C-ABI primitive opcodes for IEEE-754 `f32` rounding (`1 << 8`).
 F32_OP_FLAG = 256;
 
@@ -174,6 +177,14 @@ ssa_val_from_regs(repr: ValRepr, regs: [int], pos: int) -> #ok((SsaVal, int))
 /// - [fuel_exhausted]: Atom ID for `#fuelExhausted`.
 /// - [bad_encoding]: Atom ID for `#badEncoding`.
 /// - [not_finite]: Atom ID for `#notFinite`.
+/// - [ok]: Atom ID for `#ok`.
+/// - [full]: Atom ID for `#full`.
+/// - [breaker_open]: Atom ID for `#breakerOpen`.
+/// - [contract_mismatch]: Atom ID for `#contractMismatch`.
+/// - [rate_limited]: Atom ID for `#rateLimited`.
+/// - [log_port]: Atom ID for `#log`.
+/// - [pmu_unavailable]: Atom ID for `#pmuUnavailable`.
+/// - [pmu_multiplexed]: Atom ID for `#pmuMultiplexed`.
 struct AtomTable {
   div_by_zero: int,
   int_overflow: int,
@@ -209,6 +220,14 @@ struct AtomTable {
   fuel_exhausted: int,
   bad_encoding: int,
   not_finite: int,
+  ok: int,
+  full: int,
+  breaker_open: int,
+  contract_mismatch: int,
+  rate_limited: int,
+  log_port: int,
+  pmu_unavailable: int,
+  pmu_multiplexed: int,
 }
 
 /// Returns the default [AtomTable] matching Rust `AtomTable::default()`.
@@ -252,13 +271,21 @@ atom_table_default() -> AtomTable {
     fuel_exhausted: 32,
     bad_encoding: 33,
     not_finite: 36,
+    ok: 15,
+    full: 16,
+    breaker_open: 17,
+    contract_mismatch: 18,
+    rate_limited: 38,
+    log_port: umax,
+    pmu_unavailable: 39,
+    pmu_multiplexed: 40,
   )
 }
 
-/// Canonical ordered list of the 34 built-in atom names interned by `AtomTable::from_interner`.
+/// Canonical ordered list of the 42 built-in atom names interned by `AtomTable::from_interner`.
 ///
 /// ## Returns
-/// 34-element array of atom spellings in exact Rust interning order.
+/// 42-element array of atom spellings in exact Rust interning order.
 local atom_table_names() -> [Utf8String] = [
   "divByZero",
   "intOverflow",
@@ -294,9 +321,17 @@ local atom_table_names() -> [Utf8String] = [
   "fuelExhausted",
   "badEncoding",
   "notFinite",
+  "ok",
+  "full",
+  "breakerOpen",
+  "contractMismatch",
+  "rateLimited",
+  "log",
+  "pmuUnavailable",
+  "pmuMultiplexed",
 ];
 
-/// Builds an [AtomTable] from a 34-element raw symbol ID array.
+/// Builds an [AtomTable] from a 42-element raw symbol ID array.
 ///
 /// ## Params
 /// - [ids]: Raw `SymId` values aligned with [atom_table_names].
@@ -340,10 +375,18 @@ local atom_table_from_ids(ids: [int]) -> AtomTable {
     fuel_exhausted: g(31),
     bad_encoding: g(32),
     not_finite: g(33),
+    ok: g(34),
+    full: g(35),
+    breaker_open: g(36),
+    contract_mismatch: g(37),
+    rate_limited: g(38),
+    log_port: g(39),
+    pmu_unavailable: g(40),
+    pmu_multiplexed: g(41),
   )
 }
 
-/// Interns all 34 built-in failure and structural atoms into [it], mirroring `AtomTable::from_interner`.
+/// Interns all 42 built-in failure and structural atoms into [it], mirroring `AtomTable::from_interner`.
 ///
 /// ## Params
 /// - [it]: Symbol interner to extend.
@@ -364,13 +407,13 @@ atom_table_from_interner(it: StringInterner) -> (StringInterner, AtomTable) {
   (res.cur, atom_table_from_ids(res.ids))
 }
 
-/// Serializes [t] into its exact 136-byte little-endian layout matching `AtomTable::to_le_bytes`.
+/// Serializes [t] into its exact 168-byte little-endian layout matching `AtomTable::to_le_bytes`.
 ///
 /// ## Params
 /// - [t]: Atom table to serialize.
 ///
 /// ## Returns
-/// 136-byte `[int]` array (`0..=255`).
+/// 168-byte `[int]` array (`0..=255`).
 atom_table_to_le_bytes(t: AtomTable) -> [int] {
   fields = [
     t.div_by_zero,
@@ -407,6 +450,14 @@ atom_table_to_le_bytes(t: AtomTable) -> [int] {
     t.fuel_exhausted,
     t.bad_encoding,
     t.not_finite,
+    t.ok,
+    t.full,
+    t.breaker_open,
+    t.contract_mismatch,
+    t.rate_limited,
+    t.log_port,
+    t.pmu_unavailable,
+    t.pmu_multiplexed,
   ];
   loop i {
     initial .out: [int] = [];

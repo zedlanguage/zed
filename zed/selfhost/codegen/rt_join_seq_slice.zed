@@ -81,7 +81,7 @@ local upper_bound_kv(heap: RtHeap, pairs: [(Word, Word)], hi: Word, inclusive: b
 /// Slices ordered collection [coll] by key interval `(lo_key, hi_key)` in `O(log n + k)` time.
 ///
 /// ## Params
-/// - [heap]: Owned [RtHeap].
+/// - [heap]: Owned `RtHeap`.
 /// - [at]: Built-in [AtomTable].
 /// - [coll]: Target `PMap`, `PSet`, or sequence word.
 /// - [lo_key]: Lower key bound word (ignored when `!has_lo`).

@@ -1,0 +1,331 @@
+//! Module-wide tail-call borrowed-parameter ownership planning and return-ABI eligibility (`R2-04`).
+//!
+//! Mirrors: crates/zed-codegen/src/tail_borrow.rs
+
+import codegen.s3_core.abi.{ValRepr};
+
+import codegen.s3_core.opt_plan.{ModuleOptPlan, module_opt_plan_repr};
+
+import codegen.s3_core.zir_nav.{
+  s3_branches,
+  s3_else_arms,
+  s3_func_at,
+  s3_node_at,
+  s3_node_outs,
+  s3_region_at,
+};
+
+import codegen.ssa_lower_fuel.scc.{FuelSccPlan, fuel_limits_limit_of, fuel_scc_in_same_scc};
+
+import ds.id.{set_bool};
+
+import intern.interner.{sym_id};
+
+import num.int.{I64_MAX, I64_MIN};
+
+import zir.facts.{DomainSummary};
+
+import zir.facts_repr.{edge_fact_needs_rc};
+
+import zir.intrinsics_tiers.{IntrinsicTag, TierVariantEntry};
+
+import zir.ir.{ZirModule, zir_edge_fact};
+
+import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
+
+import zir.ir_ops.{ElseArm};
+
+import zir.rc_model.{ModuleRcPlan, rc_plan_region, rc_plan_restituted_call};
+
+/// Returns `true` iff [fid] is tagged with an `@intrinsic` in `zir.intrinsics`.
+local func_has_intrinsic(zir: ZirModule, fid: FuncId) -> bool {
+  def_t = IntrinsicTag(func: -1, id: #bitPopcount);
+  loop i {
+    initial .hit = false;
+    while i < zir.intrinsics.len && !hit;
+    t = zir.intrinsics[i] else #outOfBounds -> def_t;
+    if t.func == fid {
+      hit' = true;
+    };
+  }.hit
+}
+
+/// Module-wide table recording which top-level functions append a `tail_borrow_mask: I64` parameter.
+struct TailBorrowPlan { needs_mask: [bool], borrowed_params: [[(int, ValueId)]] }
+
+/// Creates an empty [TailBorrowPlan].
+tail_borrow_plan_empty() -> TailBorrowPlan = TailBorrowPlan(needs_mask: [], borrowed_params: []);
+
+/// Returns `true` when value [vid] in [zir] requires Perceus RC tracking.
+tail_value_needs_rc(zir: ZirModule, vid: ValueId) -> bool = match zir_edge_fact(zir, vid) {
+  #none -> true,
+  #some(f) -> edge_fact_needs_rc(f),
+};
+
+/// Collects `(param_index, param_vid)` pairs for RC-tracked `Borrowed` formal parameters of [body_rid].
+collect_borrowed_rc_params(zir: ZirModule, rc: ModuleRcPlan, body_rid: RegionId) -> [(int, ValueId)] {
+  match rc_plan_region(rc, body_rid) {
+    #none -> [],
+    #some(rplan) -> {
+      reg = s3_region_at(zir, body_rid);
+      loop i {
+        initial .out: [(int, ValueId)] = [];
+        while i < reg.params.len && i < rplan.param_modes.len;
+        pvid = reg.params[i] else #outOfBounds -> -1;
+        mode = rplan.param_modes[i] else #outOfBounds -> #owned;
+        if mode == #borrowed && tail_value_needs_rc(zir, pvid) {
+          out' = out.push((i, pvid));
+        };
+      }.out
+    },
+  }
+}
+
+/// Checks whether two `ValueId` slices have identical element sequences.
+local vids_eq(a: [ValueId], b: [ValueId]) -> bool {
+  if a.len != b.len { false } else {
+    loop i {
+      initial .ok = true;
+      while i < a.len && ok;
+      ok' = (a[i] else #outOfBounds -> -1) == (b[i] else #outOfBounds -> -2);
+    }.ok
+  }
+}
+
+/// Scans tail-position `ApplyTarget::Direct` callees reachable from [root_rid] and marks [needs_mask].
+local mark_tail_callees_in_root(
+  zir: ZirModule,
+  rc: ModuleRcPlan,
+  caller_fid: #none | #some(FuncId),
+  root_rid: RegionId,
+  eligible: [bool],
+  needs_mask: [bool],
+) -> [bool] {
+  empty_r: [RegionId] = [];
+  loop {
+    initial .work: [RegionId] = [root_rid];
+    initial .mask = needs_mask;
+    while work.len > 0;
+    rest, rid = work.pop() else #empty -> (empty_r, -1);
+    match rc_plan_region(rc, rid) {
+      #none -> {
+        work' = rest;
+      },
+      #some(rplan) -> {
+        reg = s3_region_at(zir, rid);
+        tail_nid = loop j {
+          initial .found = -1;
+          while j < rplan.node_order.len && found == -1;
+          nid = rplan.node_order[rplan.node_order.len - 1 - j] else #outOfBounds -> -1;
+          if vids_eq(s3_node_outs(zir, nid), reg.results) {
+            found' = nid;
+          };
+        }.found;
+        if tail_nid < 0 {
+          work' = rest;
+        } else {
+          nd = s3_node_at(zir, tail_nid);
+          match nd.kind {
+            #apply(#direct(target_fid)) -> {
+              same_caller = match caller_fid { #some(cf) -> cf == target_fid, #none -> false };
+              if !same_caller && (eligible[target_fid] else #outOfBounds -> false) {
+                mask' = set_bool(mask, target_fid, true);
+              };
+              work' = rest;
+            },
+            #gamma(branches) -> {
+              brs = s3_branches(zir, branches);
+              work' = loop k {
+                initial .w = rest;
+                while k < brs.len;
+                w' = w.push(brs[k] else #outOfBounds -> -1);
+              }.w;
+            },
+            #elseHandle(_, arms_sp, def_arm) -> {
+              arms = s3_else_arms(zir, arms_sp);
+              def_a = ElseArm(atom: sym_id(0), handler: -1);
+              w1 = loop k {
+                initial .w = rest;
+                while k < arms.len;
+                arm = arms[k] else #outOfBounds -> def_a;
+                w' = w.push(arm.handler);
+              }.w;
+              work' = match def_arm { #some(d) -> w1.push(d), #none -> w1 };
+            },
+            _ -> {
+              work' = rest;
+            },
+          };
+        };
+      },
+    };
+  }.mask
+}
+
+/// Scans [zir] and [rc] once in `O(|nodes|)` time to build the module's [TailBorrowPlan].
+tail_borrow_plan_build(zir: ZirModule, rc: ModuleRcPlan) -> TailBorrowPlan {
+  n = zir.funcs.len;
+  init_false = loop i {
+    initial .acc: [bool] = [];
+    while i < n;
+    acc' = acc.push(false);
+  }.acc;
+  def_tv = TierVariantEntry(base_func: -1, tier_idx: 0, variant_func: -1);
+  is_tier = loop i {
+    initial .t = init_false;
+    while i < zir.tier_variants.len;
+    tv = zir.tier_variants[i] else #outOfBounds -> def_tv;
+    t1 = set_bool(t, tv.base_func, true);
+    t' = set_bool(t1, tv.variant_func, true);
+  }.t;
+  prep = loop fid {
+    initial .elig = init_false;
+    initial .bparams: [[(int, ValueId)]] = [];
+    while fid < n;
+    fdef = s3_func_at(zir, fid);
+    bp = collect_borrowed_rc_params(zir, rc, fdef.body);
+    all_lt64 = loop j {
+      initial .ok = true;
+      while j < bp.len && ok;
+      idx, _ = bp[j] else #outOfBounds -> (64, -1);
+      ok' = idx < 64;
+    }.ok;
+    no_intr = !func_has_intrinsic(zir, fid);
+    ok = bp.len > 0 && !(is_tier[fid] else #outOfBounds -> false) && no_intr && all_lt64;
+    elig' = set_bool(elig, fid, ok);
+    bparams' = bparams.push(bp);
+  };
+  mask1 = loop fid {
+    initial .m = init_false;
+    while fid < n;
+    fdef = s3_func_at(zir, fid);
+    m' = mark_tail_callees_in_root(zir, rc, #some(fid), fdef.body, prep.elig, m);
+  }.m;
+  mask2 = loop nid {
+    initial .m = mask1;
+    while nid < zir.nodes.len;
+    nd = s3_node_at(zir, nid);
+    m' = match nd.kind {
+      #lambda(body, _, _) -> mark_tail_callees_in_root(zir, rc, #none, body, prep.elig, m),
+      _ -> m,
+    };
+  }.m;
+  TailBorrowPlan(needs_mask: mask2, borrowed_params: prep.bparams)
+}
+
+/// Returns `true` when [fid] appends `tail_borrow_mask: I64` under [plan].
+tail_borrow_has_mask(plan: TailBorrowPlan, fid: FuncId) -> bool = plan.needs_mask[fid]
+  else #outOfBounds -> false;
+
+/// Returns `(param_index, param_vid)` pairs for RC-tracked `Borrowed` formal parameters of [fid].
+tail_borrow_params_of(plan: TailBorrowPlan, fid: FuncId) -> [(int, ValueId)] = plan.borrowed_params[fid]
+  else #outOfBounds -> [];
+
+/// Checks whether [dom] statically proves integer bounds within signed 64-bit `[I64_MIN..=I64_MAX]`.
+local dom_fits_i64(dom: DomainSummary) -> bool = match dom.interval {
+  #none -> false,
+  iv -> match (iv.lo, iv.hi) { (#some(lo), #some(hi)) -> lo >= I64_MIN && hi <= I64_MAX, _ -> false },
+};
+
+/// Pure `EdgeFact`-only `ValRepr` matching `select_unopt_repr` before `ModuleOptPlan` is finalized.
+select_unopt_repr(zir: ZirModule, vid: ValueId) -> ValRepr = match zir_edge_fact(zir, vid) {
+  #none -> #boxedWord,
+  #some(f) -> if edge_fact_needs_rc(f) { #boxedWord } else {
+    match f.ty {
+      #unit -> #unboxedUnit,
+      #state(_) -> #unboxedUnit,
+      #bool -> #unboxedBool,
+      #f32 -> #unboxedF32,
+      #f64 -> #unboxedF64,
+      #atomSym(_) -> #unboxedAtom,
+      #int -> match f.domain {
+        #none -> #boxedWord,
+        d -> if dom_fits_i64(d) then #unboxedI64 else #boxedWord,
+      },
+      _ -> #boxedWord,
+    }
+  },
+};
+
+/// Checks whether a tail-position direct call to [target_fid] can lower safely to Cranelift `return_call`.
+can_direct_tail_call(
+  zir: ZirModule,
+  rc: ModuleRcPlan,
+  opt: #none | #some(ModuleOptPlan),
+  borrow: TailBorrowPlan,
+  fuel_scc: #none | #some(FuelSccPlan),
+  caller_fid: #none | #some(FuncId),
+  caller_results: [ValueId],
+  nid: NodeId,
+  target_fid: FuncId,
+  inputs: [ValueId],
+  outputs: [ValueId],
+) -> bool {
+  has_intr = func_has_intrinsic(zir, target_fid);
+  has_rest = match rc_plan_restituted_call(rc, nid) { #some(_) -> true, #none -> false };
+  if has_intr || has_rest || target_fid < 0 || target_fid >= zir.funcs.len { false } else {
+    callee_def = s3_func_at(zir, target_fid);
+    callee_reg = s3_region_at(zir, callee_def.body);
+    arity_ok = inputs.len == callee_reg.params.len && outputs.len == callee_reg.results.len;
+    mask_ok = tail_borrow_params_of(borrow, target_fid).len == 0 || tail_borrow_has_mask(borrow, target_fid);
+    fuel_ok = match (caller_fid, fuel_scc) {
+      (#some(cfid), #some(scc)) -> match fuel_limits_limit_of(scc.effective, cfid) {
+        #some(_) -> fuel_scc_in_same_scc(scc, cfid, target_fid),
+        #none -> true,
+      },
+      _ -> true,
+    };
+    if !arity_ok || !mask_ok || !fuel_ok { false } else {
+      match caller_fid {
+        #none -> callee_reg.results.len == 1
+          && match opt {
+            #some(o) -> module_opt_plan_repr(o, callee_reg.results[0] else #outOfBounds -> -1) == #boxedWord,
+            #none -> false,
+          },
+        #some(_) -> if caller_results.len != callee_reg.results.len { false } else {
+          match opt {
+            #some(o) -> loop i {
+              initial .same = true;
+              while i < caller_results.len && same;
+              cr = caller_results[i] else #outOfBounds -> -1;
+              tr = callee_reg.results[i] else #outOfBounds -> -1;
+              same' = module_opt_plan_repr(o, cr) == module_opt_plan_repr(o, tr);
+            }.same,
+            #none -> caller_results.len == 1
+              && select_unopt_repr(zir, caller_results[0] else #outOfBounds -> -1)
+                == select_unopt_repr(zir, callee_reg.results[0] else #outOfBounds -> -1),
+          }
+        },
+      }
+    }
+  }
+}
+
+/// Checks whether a tail-position indirect closure call can lower safely to `return_call_indirect`.
+can_indirect_tail_call(
+  opt: #none | #some(ModuleOptPlan),
+  fuel_scc: #none | #some(FuelSccPlan),
+  caller_fid: #none | #some(FuncId),
+  caller_results: [ValueId],
+  inputs: [ValueId],
+  outputs: [ValueId],
+) -> bool {
+  if inputs.len == 0 || outputs.len != 1 || caller_results.len != 1 { false } else {
+    fuel_blocked = match (caller_fid, fuel_scc) {
+      (#some(cfid), #some(scc)) -> match fuel_limits_limit_of(scc.effective, cfid) {
+        #some(_) -> true,
+        #none -> false,
+      },
+      _ -> false,
+    };
+    if fuel_blocked { false } else {
+      match caller_fid {
+        #none -> true,
+        #some(_) -> match opt {
+          #some(o) -> module_opt_plan_repr(o, caller_results[0] else #outOfBounds -> -1) == #boxedWord,
+          #none -> false,
+        },
+      }
+    }
+  }
+}

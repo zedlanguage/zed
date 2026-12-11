@@ -55,7 +55,29 @@ aot_cli_spec_to_le_bytes(spec: AotCliSpec) -> [int] {
   }.out
 }
 
-/// Decodes scalar port capability bitmask (`stdin=1, stdout=2, stderr=4, clock=8, log=16`).
+/// Bit flag ORed into `output_mode` to select `#exitNoFreePure` (`1 << 8`).
+AOT_MODE_EXIT_NOFREE_FLAG = 256;
+
+/// Standalone AOT normal-exit reclamation policy (`EXIT-nofree`, `design/05-01 §2.9(3)`).
+type ExitReclaimPolicy = #fullTeardownVerify | #exitNoFreePure;
+
+/// Splits a packed C-ABI AOT `raw_mode` word into `(output_mode, ExitReclaimPolicy)`.
+decode_output_mode_and_reclaim(raw_mode: int) -> (int, ExitReclaimPolicy) {
+  has_flag = bitAnd(raw_mode, AOT_MODE_EXIT_NOFREE_FLAG) != 0;
+  policy: ExitReclaimPolicy = if has_flag then #exitNoFreePure else #fullTeardownVerify;
+  base = if has_flag then bitXor(raw_mode, AOT_MODE_EXIT_NOFREE_FLAG) else raw_mode;
+  (base, policy)
+}
+
+/// Encodes `(output_mode, policy)` into the packed C-ABI AOT `mode_bits` word.
+encode_output_mode_and_reclaim(output_mode: int, policy: ExitReclaimPolicy) -> int = match policy {
+  #fullTeardownVerify -> if bitAnd(output_mode, AOT_MODE_EXIT_NOFREE_FLAG) != 0 {
+    bitXor(output_mode, AOT_MODE_EXIT_NOFREE_FLAG)
+  } else { output_mode },
+  #exitNoFreePure -> bitOr(output_mode, AOT_MODE_EXIT_NOFREE_FLAG),
+};
+
+/// Decodes scalar port capability bitmask (`stdin=1, stdout=2, stderr=4, clock=8, log=16, pmu=32`).
 scalar_port_caps(bits: int) -> PortCaps {
   base = port_caps_deny_all();
   base with {
@@ -64,6 +86,7 @@ scalar_port_caps(bits: int) -> PortCaps {
     stderr = bitAnd(bits, 4) != 0,
     clock = bitAnd(bits, 8) != 0,
     log = bitAnd(bits, 16) != 0,
+    pmu = bitAnd(bits, 32) != 0,
   }
 }
 

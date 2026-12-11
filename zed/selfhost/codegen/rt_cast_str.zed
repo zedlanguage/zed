@@ -33,10 +33,10 @@ import rt.word.{Word, word_as_bool, word_as_f64_bits, word_atom, word_int};
 
 import rt.word_atoms.{tag_f64};
 
-/// Constructs a canonical `f64` [Word].
+/// Constructs a canonical `f64` `Word`.
 local mk_f64_word(v: f64) -> Word = Word(tag: tag_f64(), payload: f64_to_bits(v));
 
-/// Converts a borrowed `int | f64 | f32 | rat` [Word] to `int | #notFinite`.
+/// Converts a borrowed `int | f64 | f32 | rat` `Word` to `int | #notFinite`.
 rt_cast_to_int(h: SimHeap, at: AtomTable, w: Word) -> (SimHeap, Word) {
   match user_atom_id_of(h, w) {
     #some(_) -> (sim_inc_rc(h, w), w),
@@ -56,7 +56,7 @@ rt_cast_to_int(h: SimHeap, at: AtomTable, w: Word) -> (SimHeap, Word) {
   }
 }
 
-/// Converts a borrowed `int | f64 | f32 | rat` [Word] to canonical IEEE `f64`.
+/// Converts a borrowed `int | f64 | f32 | rat` `Word` to canonical IEEE `f64`.
 rt_cast_to_f64(h: SimHeap, at: AtomTable, w: Word) -> (SimHeap, Word) {
   match user_atom_id_of(h, w) {
     #some(_) -> (sim_inc_rc(h, w), w),
@@ -73,7 +73,7 @@ rt_cast_to_f64(h: SimHeap, at: AtomTable, w: Word) -> (SimHeap, Word) {
   }
 }
 
-/// Converts a borrowed `int | f64 | f32 | rat` [Word] to canonical `f32` widened into `Word::f64`.
+/// Converts a borrowed `int | f64 | f32 | rat` `Word` to canonical `f32` widened into `Word::f64`.
 rt_cast_to_f32(h: SimHeap, at: AtomTable, w: Word) -> (SimHeap, Word) {
   match user_atom_id_of(h, w) {
     #some(_) -> (sim_inc_rc(h, w), w),
@@ -90,7 +90,7 @@ rt_cast_to_f32(h: SimHeap, at: AtomTable, w: Word) -> (SimHeap, Word) {
   }
 }
 
-/// Converts a borrowed scalar or string [Word] into an owned `Utf8String` rope.
+/// Converts a borrowed scalar or string `Word` into an owned `Utf8String` rope.
 rt_cast_to_str(h: SimHeap, at: AtomTable, w: Word, is_f32: bool) -> (SimHeap, Word) {
   match user_atom_id_of(h, w) {
     #some(_) -> (sim_inc_rc(h, w), w),

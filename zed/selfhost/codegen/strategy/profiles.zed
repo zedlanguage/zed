@@ -410,7 +410,7 @@ supports_speculative_select(kind: TargetKind, cond_us: int, arm_us: int) -> bool
 /// Matches Rust `zed_codegen::strategy::manifest_digest` byte-for-byte.
 ///
 /// ## Returns
-/// 32-byte BLAKE3 [Digest].
+/// 32-byte BLAKE3 `Digest`.
 manifest_digest() -> Digest {
   ts = all_targets();
   cs = all_carriers();

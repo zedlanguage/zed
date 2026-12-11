@@ -8,7 +8,7 @@ import ds.id.{u32_max};
 
 import intern.interner.{StringInterner, interner_intern};
 
-/// Built-in failure and structural atom IDs used by JIT and AOT compiled code (`136` bytes LE).
+/// Built-in failure and structural atom IDs used by JIT and AOT compiled code (`168` bytes LE).
 struct AtomTable {
   div_by_zero: int,
   int_overflow: int,
@@ -44,10 +44,18 @@ struct AtomTable {
   fuel_exhausted: int,
   bad_encoding: int,
   not_finite: int,
+  ok: int,
+  full: int,
+  breaker_open: int,
+  contract_mismatch: int,
+  rate_limited: int,
+  log_port: int,
+  pmu_unavailable: int,
+  pmu_multiplexed: int,
 }
 
-/// Exact serialized byte width of [AtomTable] (`34 * 4 = 136` bytes).
-atom_table_byte_len() -> int = 136;
+/// Exact serialized byte width of [AtomTable] (`42 * 4 = 168` bytes).
+atom_table_byte_len() -> int = 168;
 
 /// Returns the default [AtomTable] matching `zed_codegen::AtomTable::default()`.
 atom_table_default() -> AtomTable {
@@ -87,85 +95,127 @@ atom_table_default() -> AtomTable {
     fuel_exhausted: 32,
     bad_encoding: 33,
     not_finite: 36,
+    ok: 15,
+    full: 16,
+    breaker_open: 17,
+    contract_mismatch: 18,
+    rate_limited: 38,
+    log_port: umax,
+    pmu_unavailable: 39,
+    pmu_multiplexed: 40,
   )
 }
 
-/// Interns all 34 built-in atom names in [it] in Rust `AtomTable::from_interner` order.
-atom_table_from_interner(it: StringInterner) -> (StringInterner, AtomTable) {
-  it1, s0 = interner_intern(it, "divByZero");
-  it2, s1 = interner_intern(it1, "intOverflow");
-  it3, s2 = interner_intern(it2, "outOfBounds");
-  it4, s3 = interner_intern(it3, "invalid");
-  it5, s4 = interner_intern(it4, "stackOverflow");
-  it6, s5 = interner_intern(it5, "typeMismatch");
-  it7, s6 = interner_intern(it6, "arityMismatch");
-  it8, s7 = interner_intern(it7, "allocFailed");
-  it9, s8 = interner_intern(it8, "errs");
-  it10, s9 = interner_intern(it9, "stderr");
-  it11, s10 = interner_intern(it10, "notFound");
-  it12, s11 = interner_intern(it11, "empty");
-  it13, s12 = interner_intern(it12, "invalidUtf8");
-  it14, s13 = interner_intern(it13, "timeout");
-  it15, s14 = interner_intern(it14, "permissionDenied");
-  it16, s15 = interner_intern(it15, "ioError");
-  it17, s16 = interner_intern(it16, "replayMismatch");
-  it18, s17 = interner_intern(it17, "invalidLimit");
-  it19, s18 = interner_intern(it18, "stdout");
-  it20, s19 = interner_intern(it19, "stdin");
-  it21, s20 = interner_intern(it20, "stdio");
-  it22, s21 = interner_intern(it21, "clock");
-  it23, s22 = interner_intern(it22, "assertEmpty");
-  it24, s23 = interner_intern(it23, "none");
-  it25, s24 = interner_intern(it24, "left");
-  it26, s25 = interner_intern(it25, "right");
-  it27, s26 = interner_intern(it26, "removed");
-  it28, s27 = interner_intern(it27, "changed");
-  it29, s28 = interner_intern(it28, "added");
-  it30, s29 = interner_intern(it29, "collision");
-  it31, s30 = interner_intern(it30, "boundary");
-  it32, s31 = interner_intern(it31, "fuelExhausted");
-  it33, s32 = interner_intern(it32, "badEncoding");
-  it34, s33 = interner_intern(it33, "notFinite");
-  tbl = AtomTable(
-    div_by_zero: s0.raw,
-    int_overflow: s1.raw,
-    out_of_bounds: s2.raw,
-    invalid: s3.raw,
-    stack_overflow: s4.raw,
-    type_mismatch: s5.raw,
-    arity_mismatch: s6.raw,
-    alloc_failed: s7.raw,
-    errs: s8.raw,
-    stderr_port: s9.raw,
-    not_found: s10.raw,
-    empty: s11.raw,
-    invalid_utf8: s12.raw,
-    timeout: s13.raw,
-    permission_denied: s14.raw,
-    io_error: s15.raw,
-    replay_mismatch: s16.raw,
-    invalid_limit: s17.raw,
-    stdout_port: s18.raw,
-    stdin_port: s19.raw,
-    stdio_port: s20.raw,
-    clock_port: s21.raw,
-    assert_empty: s22.raw,
-    none: s23.raw,
-    left: s24.raw,
-    right: s25.raw,
-    removed: s26.raw,
-    changed: s27.raw,
-    added: s28.raw,
-    collision: s29.raw,
-    boundary: s30.raw,
-    fuel_exhausted: s31.raw,
-    bad_encoding: s32.raw,
-    not_finite: s33.raw,
-  );
-  (it34, tbl)
+/// Ordered 42 built-in atom names interned by `AtomTable::from_interner`.
+local atom_table_names() -> [Utf8String] = [
+  "divByZero",
+  "intOverflow",
+  "outOfBounds",
+  "invalid",
+  "stackOverflow",
+  "typeMismatch",
+  "arityMismatch",
+  "allocFailed",
+  "errs",
+  "stderr",
+  "notFound",
+  "empty",
+  "invalidUtf8",
+  "timeout",
+  "permissionDenied",
+  "ioError",
+  "replayMismatch",
+  "invalidLimit",
+  "stdout",
+  "stdin",
+  "stdio",
+  "clock",
+  "assertEmpty",
+  "none",
+  "left",
+  "right",
+  "removed",
+  "changed",
+  "added",
+  "collision",
+  "boundary",
+  "fuelExhausted",
+  "badEncoding",
+  "notFinite",
+  "ok",
+  "full",
+  "breakerOpen",
+  "contractMismatch",
+  "rateLimited",
+  "log",
+  "pmuUnavailable",
+  "pmuMultiplexed",
+];
+
+/// Builds an [AtomTable] from a 42-element raw symbol ID slice [ids].
+local atom_table_from_ids(ids: [int]) -> AtomTable {
+  g = (i: int) -> ids[i] else #outOfBounds -> 0;
+  AtomTable(
+    div_by_zero: g(0),
+    int_overflow: g(1),
+    out_of_bounds: g(2),
+    invalid: g(3),
+    stack_overflow: g(4),
+    type_mismatch: g(5),
+    arity_mismatch: g(6),
+    alloc_failed: g(7),
+    errs: g(8),
+    stderr_port: g(9),
+    not_found: g(10),
+    empty: g(11),
+    invalid_utf8: g(12),
+    timeout: g(13),
+    permission_denied: g(14),
+    io_error: g(15),
+    replay_mismatch: g(16),
+    invalid_limit: g(17),
+    stdout_port: g(18),
+    stdin_port: g(19),
+    stdio_port: g(20),
+    clock_port: g(21),
+    assert_empty: g(22),
+    none: g(23),
+    left: g(24),
+    right: g(25),
+    removed: g(26),
+    changed: g(27),
+    added: g(28),
+    collision: g(29),
+    boundary: g(30),
+    fuel_exhausted: g(31),
+    bad_encoding: g(32),
+    not_finite: g(33),
+    ok: g(34),
+    full: g(35),
+    breaker_open: g(36),
+    contract_mismatch: g(37),
+    rate_limited: g(38),
+    log_port: g(39),
+    pmu_unavailable: g(40),
+    pmu_multiplexed: g(41),
+  )
 }
 
-/// Returns the 34 fields of [t] in exact `#[repr(C)]` declaration order.
+/// Interns all 42 built-in atom names in [it] in Rust `AtomTable::from_interner` order.
+atom_table_from_interner(it: StringInterner) -> (StringInterner, AtomTable) {
+  names = atom_table_names();
+  st = loop i {
+    initial .cur = it;
+    initial .ids: [int] = [];
+    while i < names.len;
+    next_it, sym = interner_intern(cur, names[i] else #outOfBounds -> "");
+    cur' = next_it;
+    ids' = ids.push(sym.raw);
+  };
+  (st.cur, atom_table_from_ids(st.ids))
+}
+
+/// Returns the 42 fields of [t] in exact `#[repr(C)]` declaration order.
 atom_table_fields(t: AtomTable) -> [int] = [
   t.div_by_zero,
   t.int_overflow,
@@ -201,9 +251,17 @@ atom_table_fields(t: AtomTable) -> [int] = [
   t.fuel_exhausted,
   t.bad_encoding,
   t.not_finite,
+  t.ok,
+  t.full,
+  t.breaker_open,
+  t.contract_mismatch,
+  t.rate_limited,
+  t.log_port,
+  t.pmu_unavailable,
+  t.pmu_multiplexed,
 ];
 
-/// Serializes [t] into its exact 136-byte little-endian `.rodata` layout.
+/// Serializes [t] into its exact 168-byte little-endian `.rodata` layout.
 atom_table_to_le_bytes(t: AtomTable) -> [int] {
   fields = atom_table_fields(t);
   loop i {

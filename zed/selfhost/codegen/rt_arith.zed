@@ -57,15 +57,15 @@ import rt.word.{Word, word_as_bool, word_as_f64_bits, word_atom, word_int};
 
 import rt.word_atoms.{tag_f64};
 
-/// Constructs a canonical `f64` [Word].
+/// Constructs a canonical `f64` `Word`.
 local word_f64_rt(v: f64) -> Word = Word(tag: tag_f64(), payload: f64_to_bits(v));
 
-/// Converts an exact `Int` into a runtime [Word] (inline `i64` or heap `#bigint`).
+/// Converts an exact `Int` into a runtime `Word` (inline `i64` or heap `#bigint`).
 int_to_word_sim(h: SimHeap, value: Int) -> (SimHeap, Word) {
   match int_as_small(value) { #none -> sim_alloc(h, #bigint(value)), small -> (h, word_int(small)) }
 }
 
-/// Converts an exact `Rat` into a heap-allocated [Word].
+/// Converts an exact `Rat` into a heap-allocated `Word`.
 rat_to_word_sim(h: SimHeap, value: Rat) -> (SimHeap, Word) = sim_alloc(h, #rat(value));
 
 /// Converts a non-negative integer into little-endian 64-bit unsigned magnitude limbs.
@@ -112,7 +112,7 @@ encode_rat_blob(r: Rat) -> [int] {
   }.out
 }
 
-/// Decodes a binary blob produced by [encode_rat_blob] back into an exact [Rat].
+/// Decodes a binary blob produced by [encode_rat_blob] back into an exact `Rat`.
 decode_rat_blob(raw: [int]) -> #none | #some(Rat) {
   if raw.len < 9 { #none } else {
     sb = raw[0] else #outOfBounds -> 0;

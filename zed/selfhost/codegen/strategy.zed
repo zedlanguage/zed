@@ -54,13 +54,13 @@ import hash.digest.{Digest};
 /// Computes the canonical 32-byte BLAKE3 manifest digest across all 12 targets.
 ///
 /// ## Returns
-/// 32-byte BLAKE3 [Digest].
+/// 32-byte BLAKE3 `Digest`.
 strategy_manifest_digest() -> Digest = manifest_digest();
 
 /// Computes the canonical 32-byte BLAKE3 catalog digest across all 12 ZIR constructs.
 ///
 /// ## Returns
-/// 32-byte BLAKE3 [Digest].
+/// 32-byte BLAKE3 `Digest`.
 strategy_catalog_digest() -> Digest = catalog_digest();
 
 /// Validates a lowering plan against [target] and [is_cryptosafe].

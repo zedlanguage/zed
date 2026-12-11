@@ -40,14 +40,14 @@ import rt.rope.{heap_rope_char_len};
 
 import rt.word.{Word, word_atom, word_raw_eq, word_unit};
 
-/// Maps an [RtErr] variant code (`1..=7`) into its canonical failure atom [Word] in [at].
+/// Maps an `RtErr` variant code (`1..=7`) into its canonical failure atom `Word` in [at].
 ///
 /// ## Params
 /// - [at]: Built-in [AtomTable].
 /// - [err]: Structured runtime error.
 ///
 /// ## Returns
-/// Bare failure atom [Word].
+/// Bare failure atom `Word`.
 rt_err_atom(at: AtomTable, err: RtErr) -> Word = match err.kind {
   4 -> word_atom(at.out_of_bounds),
   5 -> word_atom(at.invalid_utf8),
@@ -73,7 +73,7 @@ or_rt_err(heap: RtHeap, at: AtomTable, res: (RtHeap, Word) | RtError) -> (RtHeap
 /// Merges a non-empty list of failure atom words (deduplicating and wrapping `#errs(...)` if >= 2).
 ///
 /// ## Params
-/// - [heap]: Owned [RtHeap].
+/// - [heap]: Owned `RtHeap`.
 /// - [at]: Built-in [AtomTable].
 /// - [atoms]: Failure atom words.
 ///
@@ -104,7 +104,7 @@ merge_failure_words(heap: RtHeap, at: AtomTable, atoms: [Word]) -> (RtHeap, Word
 /// Checks borrowed arguments [args] for user failure atoms, propagating and merging if any occur.
 ///
 /// ## Params
-/// - [heap]: Owned [RtHeap].
+/// - [heap]: Owned `RtHeap`.
 /// - [at]: Built-in [AtomTable].
 /// - [args]: Borrowed argument words.
 ///
@@ -120,13 +120,13 @@ propagate_borrowed_atoms(heap: RtHeap, at: AtomTable, args: [Word]) -> #none | #
   if fails.len == 0 { #none } else { #some(merge_failure_words(heap, at, fails)) }
 }
 
-/// Resolves and clamps slice bounds `(start_w, end_w)` against collection length [len].
+/// Resolves and clamps slice bounds `(start_w, end_w)` against collection length `len`.
 ///
 /// ## Params
 /// - [heap]: Runtime heap.
 /// - [start_w]: Start index word.
 /// - [end_w]: Exclusive end index word.
-/// - [len]: Collection length.
+/// - `len`: Collection length.
 ///
 /// ## Returns
 /// `#some((lo, hi))` when valid (`0 <= lo <= hi <= len`), else `#none`.
@@ -147,7 +147,7 @@ clamp_slice_words(heap: RtHeap, start_w: Word, end_w: Word, len: int) -> #none |
 /// Upgrades a flat `Array` word into a persistent `PVecRoot` (or retains an existing `PVecRoot`).
 ///
 /// ## Params
-/// - [heap]: Owned [RtHeap].
+/// - [heap]: Owned `RtHeap`.
 /// - [w]: Array or `PVec` word.
 ///
 /// ## Returns
@@ -187,7 +187,7 @@ seq_items_vec(heap: RtHeap, w: Word) -> [Word] = match heap_array_items(heap, w)
   xs -> xs,
 };
 
-/// Preflight classification of an index word against sequence length [len].
+/// Preflight classification of an index word against sequence length `len`.
 ///
 /// ## Variants
 /// - [#inBounds]: Valid non-negative index in `0..<len`.
@@ -195,11 +195,11 @@ seq_items_vec(heap: RtHeap, w: Word) -> [Word] = match heap_array_items(heap, w)
 /// - [#typeErr]: Non-integer index.
 type PreflightIdx = #inBounds(int) | #oob | #typeErr;
 
-/// Validates [idx_w] against [len] without mutating [heap].
+/// Validates [idx_w] against `len` without mutating [heap].
 ///
 /// ## Params
 /// - [heap]: Runtime heap.
-/// - [len]: Sequence length.
+/// - `len`: Sequence length.
 /// - [idx_w]: Candidate index word.
 ///
 /// ## Returns
@@ -215,7 +215,7 @@ preflight_seq_set_index(heap: RtHeap, len: int, idx_w: Word) -> PreflightIdx = m
 /// Appends [val] onto array/`PVec` [arr] via `heap_pvec_push`.
 ///
 /// ## Params
-/// - [heap]: Owned [RtHeap].
+/// - [heap]: Owned `RtHeap`.
 /// - [at]: Built-in [AtomTable].
 /// - [arr]: Array or `PVec` word.
 /// - [val]: Element word to append.
@@ -239,7 +239,7 @@ zed_jit_pvec_push_owned(heap: RtHeap, at: AtomTable, arr: Word, val: Word) -> (R
 /// Pops the last element from array/`PVec` [arr], returning `(rest, popped)` tuple or `#empty`.
 ///
 /// ## Params
-/// - [heap]: Owned [RtHeap].
+/// - [heap]: Owned `RtHeap`.
 /// - [at]: Built-in [AtomTable].
 /// - [arr]: Array or `PVec` word.
 ///
@@ -272,7 +272,7 @@ zed_jit_pvec_pop_owned(heap: RtHeap, at: AtomTable, arr: Word) -> (RtHeap, Word)
 /// Sets `arr[idx] = val` on array/`PVec` [arr] via `heap_pvec_set`.
 ///
 /// ## Params
-/// - [heap]: Owned [RtHeap].
+/// - [heap]: Owned `RtHeap`.
 /// - [at]: Built-in [AtomTable].
 /// - [arr]: Array or `PVec` word.
 /// - [idx_w]: Index word.
@@ -304,7 +304,7 @@ zed_jit_pvec_set_owned(heap: RtHeap, at: AtomTable, arr: Word, idx_w: Word, val:
 /// Concatenates two array/`PVec` words [a] and [b] into a new persistent `PVec`.
 ///
 /// ## Params
-/// - [heap]: Owned [RtHeap].
+/// - [heap]: Owned `RtHeap`.
 /// - [at]: Built-in [AtomTable].
 /// - [a]: Left sequence.
 /// - [b]: Right sequence.

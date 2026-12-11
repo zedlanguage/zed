@@ -10,7 +10,12 @@ import zir.intrinsics.{
   IntrinsicId,
   cpu_feat_avx,
   cpu_feat_avx2,
+  cpu_feat_avx512bitalg,
+  cpu_feat_avx512dq,
   cpu_feat_avx512f,
+  cpu_feat_avx512vbmi,
+  cpu_feat_avx512vl,
+  cpu_feat_avx512vnni,
   cpu_feat_bmi1,
   cpu_feat_bmi2,
   cpu_feat_fma,
@@ -18,6 +23,7 @@ import zir.intrinsics.{
   cpu_feat_popcnt,
   cpu_feat_sse41,
   cpu_feat_sse42,
+  cpu_feat_ssse3,
   intrinsic_signature,
 };
 
@@ -248,7 +254,7 @@ func_tier_index(zir: ZirModule, fid: FuncId) -> int {
   }.tidx
 }
 
-/// Resolves the active [CpuTierSpec] governing function [fid] inside [zir] given [host_mask].
+/// Resolves the active `CpuTierSpec` governing function [fid] inside [zir] given [host_mask].
 active_tier_for_func(zir: ZirModule, fid: FuncId, host_mask: int) -> CpuTierSpec {
   tidx = func_tier_index(zir, fid);
   if tidx > 0 && tidx < zir.cpu_tiers.len {
@@ -258,10 +264,11 @@ active_tier_for_func(zir: ZirModule, fid: FuncId, host_mask: int) -> CpuTierSpec
   } else { cpu_tier_from_host_mask(target_arch_host(), host_mask) }
 }
 
-/// Per-tier x86-64 ISA feature flag descriptor mirroring `apply_x86_64_mask_flags`.
+/// Per-tier x86-64 ISA feature flag descriptor mirroring `apply_x86_64_mask_flags` (17 flags + FP).
 struct X86IsaFlags {
   opt: OptLevel,
   is_pic: bool,
+  preserve_frame_pointers: bool,
   has_sse3: bool,
   has_ssse3: bool,
   has_sse41: bool,
@@ -274,30 +281,52 @@ struct X86IsaFlags {
   has_avx2: bool,
   has_fma: bool,
   has_avx512f: bool,
+  has_avx512dq: bool,
+  has_avx512vl: bool,
+  has_avx512vbmi: bool,
+  has_avx512bitalg: bool,
+  has_avx512vnni: bool,
 }
 
-/// Derives exact Cranelift x86-64 ISA feature flags from [mask], [opt], and [is_pic].
+/// Derives all 17 Cranelift x86-64 ISA feature flags from [mask], [opt], and [is_pic].
 build_x86_isa_flags(opt: OptLevel, is_pic: bool, mask: int) -> X86IsaFlags {
-  sse41 = bitAnd(mask, cpu_feat_sse41()) == cpu_feat_sse41();
-  sse42 = sse41 && bitAnd(mask, cpu_feat_sse42()) == cpu_feat_sse42();
-  avx = sse42 && bitAnd(mask, cpu_feat_avx()) == cpu_feat_avx();
-  avx2 = avx && bitAnd(mask, cpu_feat_avx2()) == cpu_feat_avx2();
-  fma = avx && bitAnd(mask, cpu_feat_fma()) == cpu_feat_fma();
-  avx512f = avx2 && bitAnd(mask, cpu_feat_avx512f()) == cpu_feat_avx512f();
+  has = (bit: int) -> bitAnd(mask, bit) == bit;
+  ssse3 = has(cpu_feat_ssse3()) || has(cpu_feat_sse41());
+  sse41 = ssse3 && has(cpu_feat_sse41());
+  sse42 = sse41 && has(cpu_feat_sse42());
+  avx = sse42 && has(cpu_feat_avx());
+  avx2 = avx && has(cpu_feat_avx2());
+  fma = avx && has(cpu_feat_fma());
+  avx512f = avx2 && has(cpu_feat_avx512f());
   X86IsaFlags(
     opt:,
     is_pic:,
-    has_sse3: sse41,
-    has_ssse3: sse41,
+    preserve_frame_pointers: true,
+    has_sse3: ssse3,
+    has_ssse3: ssse3,
     has_sse41: sse41,
     has_sse42: sse42,
-    has_popcnt: bitAnd(mask, cpu_feat_popcnt()) == cpu_feat_popcnt(),
-    has_lzcnt: bitAnd(mask, cpu_feat_lzcnt()) == cpu_feat_lzcnt(),
-    has_bmi1: bitAnd(mask, cpu_feat_bmi1()) == cpu_feat_bmi1(),
-    has_bmi2: bitAnd(mask, cpu_feat_bmi2()) == cpu_feat_bmi2(),
+    has_popcnt: has(cpu_feat_popcnt()),
+    has_lzcnt: has(cpu_feat_lzcnt()),
+    has_bmi1: has(cpu_feat_bmi1()),
+    has_bmi2: has(cpu_feat_bmi2()),
     has_avx: avx,
     has_avx2: avx2,
     has_fma: fma,
     has_avx512f: avx512f,
+    has_avx512dq: avx512f && has(cpu_feat_avx512dq()),
+    has_avx512vl: avx512f && has(cpu_feat_avx512vl()),
+    has_avx512vbmi: avx512f && has(cpu_feat_avx512vbmi()),
+    has_avx512bitalg: avx512f && has(cpu_feat_avx512bitalg()),
+    has_avx512vnni: avx512f && has(cpu_feat_avx512vnni()),
   )
+}
+
+/// Builds a per-tier `X86IsaFlags` override for explicit `tier_idx > 0` (`O(1)` lookup).
+tier_isa_override_for_idx(base_flags: X86IsaFlags, zir: ZirModule, tier_idx: int) -> #none
+  | #some(X86IsaFlags) {
+  if tier_idx <= 0 || tier_idx >= zir.cpu_tiers.len { #none } else {
+    tier = zir.cpu_tiers[tier_idx] else #outOfBounds -> cpu_tier_baseline(target_arch_host());
+    #some(build_x86_isa_flags(base_flags.opt, base_flags.is_pic, tier.req_mask))
+  }
 }

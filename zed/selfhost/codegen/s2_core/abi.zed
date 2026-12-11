@@ -16,6 +16,9 @@ internal_multi_payload_tag() -> int = 4294967292;
 /// Internal atom tag marking dynamic `IntervalSet` constructors (`u32::MAX - 4`).
 internal_interval_set_tag() -> int = 4294967291;
 
+/// Internal atom tag marking Perceus-managed resource boxes (`u32::MAX - 5`).
+internal_resource_tag() -> int = 4294967290;
+
 /// Flag bit distinguishing `f32` arithmetic opcodes in boxed runtime dispatch (`1 << 8`).
 f32_op_flag() -> int = 256;
 
@@ -136,6 +139,14 @@ struct AtomTable {
   fuel_exhausted: int,
   bad_encoding: int,
   not_finite: int,
+  ok: int,
+  full: int,
+  breaker_open: int,
+  contract_mismatch: int,
+  rate_limited: int,
+  log_port: int,
+  pmu_unavailable: int,
+  pmu_multiplexed: int,
 }
 
 /// Returns the default `AtomTable` populated with built-in IDs.
@@ -174,11 +185,19 @@ atom_table_default() -> AtomTable {
     boundary: 31,
     fuel_exhausted: 32,
     bad_encoding: 33,
-    not_finite: 34,
+    not_finite: 36,
+    ok: 15,
+    full: 16,
+    breaker_open: 17,
+    contract_mismatch: 18,
+    rate_limited: 38,
+    log_port: 4294967295,
+    pmu_unavailable: 39,
+    pmu_multiplexed: 40,
   )
 }
 
-/// Serializes [at] into its exact 136-byte (`34 * 4`) little-endian `.rodata` representation.
+/// Serializes [at] into its exact 168-byte (`42 * 4`) little-endian `.rodata` representation.
 atom_table_to_le_bytes(at: AtomTable) -> [int] {
   fields = [
     at.div_by_zero,
@@ -215,6 +234,14 @@ atom_table_to_le_bytes(at: AtomTable) -> [int] {
     at.fuel_exhausted,
     at.bad_encoding,
     at.not_finite,
+    at.ok,
+    at.full,
+    at.breaker_open,
+    at.contract_mismatch,
+    at.rate_limited,
+    at.log_port,
+    at.pmu_unavailable,
+    at.pmu_multiplexed,
   ];
   loop i {
     initial .out: [int] = [];

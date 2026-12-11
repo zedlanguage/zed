@@ -1,0 +1,202 @@
+//! `verify_bilinear_cert`-gated Ozaki II CRT certificate verification and hardware SKU manifest (`04-05 §7`).
+//!
+//! Mirrors: crates/zed-codegen/src/gpu/ozaki.rs
+
+import codegen.gpu.tiled_plan.{OzakiAlphabet, OzakiSku, TiledGpuError};
+
+/// Returns verified hardware accumulator bit precision, or blocks unsupported `(sku, alpha)` pairs.
+sku_accum_bits(sku: OzakiSku, alpha: OzakiAlphabet) -> #ok(int) | #err(TiledGpuError) = match (sku, alpha) {
+  (#unverified, _) -> #err(#unsupportedSkuAlphabet(sku, alpha)),
+  (_, #fp6E2m3) -> #err(#unsupportedSkuAlphabet(sku, alpha)),
+  (_, #int8) -> #ok(31),
+  (#blackwellSm100, #fp8E4m3) -> #ok(24),
+  (#blackwellSm100, #fp4E2m1) -> #ok(24),
+  (#cdna4, #fp8E4m3) -> #ok(24),
+  (#cdna4, #fp4E2m1) -> #ok(24),
+  _ -> #err(#unsupportedSkuAlphabet(sku, alpha)),
+};
+
+/// Candidate Ozaki II CRT table specification submitted for pre-emission verification.
+struct OzakiCertSpec {
+  sku: OzakiSku,
+  alphabet: OzakiAlphabet,
+  moduli: [int],
+  garner_invs: [int],
+  k_max: int,
+  retention_bits: int,
+}
+
+/// Sealed proof receipt certifying that an Ozaki II CRT table and its `BilinearCert` passed verification.
+struct VerifiedOzakiCert {
+  sku: OzakiSku,
+  alphabet: OzakiAlphabet,
+  accum_bits: int,
+  moduli: [int],
+  garner_invs: [int],
+  bilinear_cert_bytes: [int],
+}
+
+/// Computes greatest common divisor of two integers iteratively.
+local gcd_i(a0: int, b0: int) -> int {
+  a1 = if a0 < 0 then -a0 else a0;
+  b1 = if b0 < 0 then -b0 else b0;
+  loop {
+    initial .a = a1;
+    initial .b = b1;
+    while b > 0;
+    t = a mod b else #divByZero -> 0;
+    a' = b;
+    b' = t;
+  }.a
+}
+
+/// Computes modular inverse `a0^{-1} mod m` (`m > 0`) via extended Euclidean algorithm, or `#none`.
+local mod_inv_i(a0: int, m: int) -> #none | #some(int) {
+  if m <= 0 { #none } else {
+    r1_0 = a0 mod m;
+    r1_pos = if r1_0 < 0 then r1_0 + m else r1_0;
+    st = loop {
+      initial .r0 = m;
+      initial .r1 = r1_pos;
+      initial .t0 = 0;
+      initial .t1 = 1;
+      while r1 > 0;
+      q = r0 div r1 else #divByZero -> 0;
+      r0' = r1;
+      r1' = r0 - q * r1;
+      t0' = t1;
+      t1' = t0 - q * t1;
+    };
+    if st.r0 != 1 { #none } else {
+      out = st.t0 mod m;
+      #some(if out < 0 then out + m else out)
+    }
+  }
+}
+
+/// Computes exact Garner mixed-radix inverse weights `(prod_{i<j} m_i)^{-1} mod m_j`.
+compute_garner_inverses(moduli: [int]) -> [int] = loop j {
+  initial .invs: [int] = [];
+  while j < moduli.len;
+  mj = moduli[j] else #outOfBounds -> 1;
+  inv = if j == 0 { 1 } else if mj <= 0 { -1 } else {
+    pref = loop i {
+      initial .p = 1;
+      while i < j;
+      mi = moduli[i] else #outOfBounds -> 1;
+      p' = p * mi mod mj;
+    }.p;
+    match mod_inv_i(pref, mj) { #some(v) -> v, #none -> -1 }
+  };
+  invs' = invs.push(inv);
+}.invs;
+
+/// Default 16-modulus pairwise-coprime INT8 Ozaki II CRT specification (`K_max = 65536`, `53` bits).
+default_ozaki_int8_spec(sku: OzakiSku) -> OzakiCertSpec {
+  moduli = [251, 241, 239, 233, 229, 227, 223, 211, 199, 197, 193, 191, 181, 179, 173, 167];
+  OzakiCertSpec(
+    sku:,
+    alphabet: #int8,
+    moduli:,
+    garner_invs: compute_garner_inverses(moduli),
+    k_max: 65536,
+    retention_bits: 53,
+  )
+}
+
+/// Checks byte-slice equality between [a] and [b].
+local bytes_eq(a: [int], b: [int]) -> bool {
+  if a.len != b.len { false } else {
+    loop i {
+      initial .same = true;
+      while i < a.len && same;
+      same' = (a[i] else #outOfBounds -> -1) == (b[i] else #outOfBounds -> -2);
+    }.same
+  }
+}
+
+/// Verifies moduli bounds, pairwise coprimality, Garner inverses, and computes exact modulus product.
+local verify_moduli_and_garner(moduli: [int], garner_invs: [int], max_m: int) -> #ok(int)
+  | #err(TiledGpuError) {
+  st = loop i {
+    initial .prod = 1;
+    initial .err: #none | #some(TiledGpuError) = #none;
+    while i < moduli.len && match err { #none -> true, #some(_) -> false };
+    mi = moduli[i] else #outOfBounds -> 0;
+    inv = garner_invs[i] else #outOfBounds -> -1;
+    if mi < 2 || mi > max_m {
+      err' = #some(#invalidOzakiTable);
+    } else {
+      coprime = loop k {
+        initial .ok = true;
+        while k < i && ok;
+        ok' = gcd_i(mi, moduli[k] else #outOfBounds -> 0) == 1;
+      }.ok;
+      if !coprime {
+        err' = #some(#nonCoprimeModuli);
+      } else if i == 0 {
+        if inv != 1 {
+          err' = #some(#invalidGarnerInverse);
+        } else {
+          prod' = prod * mi;
+        };
+      } else {
+        pref = loop k {
+          initial .p = 1;
+          while k < i;
+          p' = p * (moduli[k] else #outOfBounds -> 1) mod mi;
+        }.p;
+        if inv <= 0 || inv >= mi || pref * inv mod mi != 1 {
+          err' = #some(#invalidGarnerInverse);
+        } else {
+          prod' = prod * mi;
+        };
+      };
+    };
+  };
+  match st.err { #some(e) -> #err(e), #none -> #ok(st.prod) }
+}
+
+/// Verifies an [OzakiCertSpec] against expected certified `BilinearCert` bytes [expected_cert_bytes].
+verify_ozaki_cert_with(
+  spec: OzakiCertSpec,
+  cert_bytes_res: #ok([int]) | #err(Utf8String),
+  expected_cert_bytes: [int],
+) -> #ok(VerifiedOzakiCert) | #err(TiledGpuError) {
+  match sku_accum_bits(spec.sku, spec.alphabet) {
+    #err(e) -> #err(e),
+    #ok(accum_bits) -> match cert_bytes_res {
+      #err(msg) -> #err(#unverifiedOzakiCert(msg)),
+      #ok(cert_bytes) -> {
+        rb = spec.retention_bits;
+        if !bytes_eq(cert_bytes, expected_cert_bytes) {
+          #err(#unverifiedOzakiCert("bilinear certificate does not match emitted limb product"))
+        } else if spec.moduli.len == 0
+          || spec.moduli.len > 16
+          || spec.moduli.len != spec.garner_invs.len
+          || spec.k_max <= 0
+          || rb <= 0 { #err(#invalidOzakiTable) } else {
+          max_m = if spec.alphabet == #fp4E2m1 then 83 else 251;
+          match verify_moduli_and_garner(spec.moduli, spec.garner_invs, max_m) {
+            #err(e) -> #err(e),
+            #ok(prod) -> {
+              needed = shl(spec.k_max, 2 * rb + 1) + 1;
+              if prod < needed { #err(#insufficientDynamicRange) } else {
+                #ok(
+                  VerifiedOzakiCert(
+                    sku: spec.sku,
+                    alphabet: spec.alphabet,
+                    accum_bits:,
+                    moduli: spec.moduli,
+                    garner_invs: spec.garner_invs,
+                    bilinear_cert_bytes: cert_bytes,
+                  ),
+                )
+              }
+            },
+          }
+        }
+      },
+    },
+  }
+}

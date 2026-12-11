@@ -31,7 +31,7 @@ struct PredMatch {
   pred_node_count: int,
 }
 
-/// Sentinel empty [Node] for bounds-checked arena reads.
+/// Sentinel empty `Node` for bounds-checked arena reads.
 local dummy_node() -> Node {
   Node(region: 0, kind: #returnNode, inputs: IdSpan(start: 0, len: 0), outputs: IdSpan(start: 0, len: 0))
 }

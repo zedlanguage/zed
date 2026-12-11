@@ -46,7 +46,7 @@ import zir.ir_ids.{FuncId, ValueId};
 
 import zir.validate.{validate_module};
 
-/// Typed empty [Region] fallback preventing `[never; 0]` union widening.
+/// Typed empty `Region` fallback preventing `[never; 0]` union widening.
 local empty_region() -> Region = Region(kind: #function, params: [], nodes: [], results: []);
 
 /// Typed empty [LayoutWitnessTable] fallback for unreachable bounds arms.
@@ -199,7 +199,7 @@ local effective_value_ctx(
   if is_exp then base with { boundary = #externalCAbi } else base
 }
 
-/// Reads the [EdgeFact] of [vid] in [module], defaulting to `#unknown`.
+/// Reads the `EdgeFact` of [vid] in [module], defaulting to `#unknown`.
 local module_edge_fact(module: ZirModule, vid: ValueId) -> EdgeFact {
   if vid >= 0 && vid < module.edge_facts.len {
     module.edge_facts[vid] else #outOfBounds -> edge_fact_unknown()

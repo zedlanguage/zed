@@ -1,0 +1,119 @@
+//! End-to-end `@export("c")` native C library artifact planner & Sealed Object Boundary builder (`R7-03a`).
+//!
+//! Mirrors: crates/zed-codegen/src/ffi_export/c_lib_build.rs
+
+import codegen.atom_table.{AtomTable, atom_table_default};
+
+import codegen.c_abi.types.{CTypeArena};
+
+import codegen.ffi_export.c_lib_bridge.{emit_c_bridge_source};
+
+import codegen.ffi_export.emit_wrapper.{emit_c_wrappers};
+
+import codegen.ffi_export.header.{emit_abi_dump_json, emit_c_header};
+
+import codegen.ffi_export.plan.{plan_c_exports};
+
+import codegen.ffi_export.spec.{ExportManifest, ExportModuleSpec};
+
+import codegen.s1_core.clif_ir.{CodegenError, OptLevel};
+
+import hash.digest.{Digest};
+
+import zir.ir.{ZirModule};
+
+import zir.rc_model.{ModuleRcPlan};
+
+/// Configuration for building a standalone `@export("c")` `.so` or `.a` C library.
+struct CLibraryConfig {
+  output_path: Utf8String,
+  strip: bool,
+  opt_level: OptLevel,
+  enable_proof_opts: bool,
+  atoms: AtomTable,
+}
+
+/// Constructs a default release [CLibraryConfig] targeting [output_path].
+c_library_config_new(output_path: Utf8String) -> CLibraryConfig = CLibraryConfig(
+  output_path:,
+  strip: true,
+  opt_level: #speed,
+  enable_proof_opts: true,
+  atoms: atom_table_default(),
+);
+
+/// Planned C-library artifact bundle containing generated C11 header, wrappers, bridge, and ABI JSON.
+struct CLibraryArtifactPlan {
+  library_path: Utf8String,
+  header_path: Utf8String,
+  abi_json_path: Utf8String,
+  is_static: bool,
+  abi_hash: Digest,
+  exported_symbols: [Utf8String],
+  header_src: Utf8String,
+  wrappers_src: Utf8String,
+  bridge_src: Utf8String,
+  abi_json_src: Utf8String,
+}
+
+/// Checks whether [path] requests a static archive (ends with `".a"` or `".A"`).
+is_static_library_path(path: Utf8String) -> bool {
+  n = path.byte_len;
+  if n < 2 { false } else {
+    b0 = path.byte_at(n - 2) else #outOfBounds -> 0;
+    b1 = path.byte_at(n - 1) else #outOfBounds -> 0;
+    b0 == 46 && (b1 == 97 || b1 == 65)
+  }
+}
+
+/// Collects the sorted list of publicly exported C symbol names for Sealed Object Boundary auditing.
+collect_public_export_symbols(manifest: ExportManifest) -> [Utf8String] {
+  base = loop i {
+    initial .acc: [Utf8String] = [];
+    while i < manifest.functions.len;
+    acc' = match manifest.functions[i] { #outOfBounds -> acc, f -> acc.push(f.spec.c_symbol) };
+  }.acc;
+  if manifest.uses_arena { base.push(manifest.prefix ++ "_free") } else { base }
+}
+
+/// Plans and generates all pure artifacts (`.h`, wrappers `.c`, bridge `.c`, `.abi.json`, symbol allowlist).
+plan_c_library_build(
+  module: ZirModule,
+  rc_plan: ModuleRcPlan,
+  spec: ExportModuleSpec,
+  arena: CTypeArena,
+  config: CLibraryConfig,
+) -> #ok(CLibraryArtifactPlan) | #err(CodegenError) {
+  match plan_c_exports(arena, spec) {
+    #err(_) -> #err(#backend("failed to plan @export(\"c\") manifest")),
+    #ok((cache, manifest)) -> match emit_c_bridge_source(module, rc_plan, arena, manifest) {
+      #err(e) -> #err(e),
+      #ok(bridge_src) -> match emit_c_header(arena, cache, manifest) {
+        #err(_) -> #err(#backend("failed to emit C header")),
+        #ok(header_src) -> match emit_c_wrappers(arena, cache, manifest) {
+          #err(_) -> #err(#backend("failed to emit C wrappers")),
+          #ok(wrappers_src) -> match emit_abi_dump_json(arena, cache, manifest) {
+            #err(_) -> #err(#backend("failed to emit ABI JSON")),
+            #ok(abi_json_src) -> {
+              exported_symbols = collect_public_export_symbols(manifest);
+              #ok(
+                CLibraryArtifactPlan(
+                  library_path: config.output_path,
+                  header_path: manifest.prefix ++ ".h",
+                  abi_json_path: manifest.prefix ++ ".abi.json",
+                  is_static: is_static_library_path(config.output_path),
+                  abi_hash: manifest.abi_hash,
+                  exported_symbols:,
+                  header_src:,
+                  wrappers_src:,
+                  bridge_src:,
+                  abi_json_src:,
+                ),
+              )
+            },
+          },
+        },
+      },
+    },
+  }
+}

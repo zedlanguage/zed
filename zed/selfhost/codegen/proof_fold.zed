@@ -153,7 +153,7 @@ domain_singleton_i64(dom: DomainSummary) -> #none | #some(int) {
   }
 }
 
-/// Extracts optional [ConstScalar] and [IntBounds] from a ZIR [ConstVal].
+/// Extracts optional [ConstScalar] and [IntBounds] from a ZIR `ConstVal`.
 record_const_val(cv: ConstVal) -> (#none | #some(ConstScalar), #none | #some(IntBounds)) {
   match cv {
     #unit -> (#some(#unit), #none),
@@ -327,7 +327,7 @@ local check_bin_ovf(
   }
 }
 
-/// Attempts compile-time constant folding of a pure unary or binary [PrimOp].
+/// Attempts compile-time constant folding of a pure unary or binary `PrimOp`.
 try_fold_prim(op: PrimOp, inputs: [ValueId], consts: int ->? ConstScalar) -> #none | #some(ConstScalar) {
   if inputs.len == 1 {
     a_id = inputs[0] else #outOfBounds -> -1;

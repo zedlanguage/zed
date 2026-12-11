@@ -117,7 +117,7 @@ ieee_max_f64(a: f64, b: f64) -> f64 {
 /// `#empty` (`design/06-04 §4.2`).
 ///
 /// ## Params
-/// - [heap]: Owned [RtHeap].
+/// - [heap]: Owned `RtHeap`.
 /// - [at]: Built-in [AtomTable].
 /// - [coll]: Input sequence word.
 /// - [flags]: Packed scan flags (`bit 0`: inclusive, `bits 2..=3`: strategy).
@@ -172,7 +172,7 @@ zed_jit_prefix_scan_owned(
 /// Fast-path integer addition prefix scan delegating to Blelloch `try_blelloch_fast_scan`.
 ///
 /// ## Params
-/// - [heap]: Owned [RtHeap].
+/// - [heap]: Owned `RtHeap`.
 /// - [at]: Built-in [AtomTable].
 /// - [coll]: Integer sequence word.
 /// - [init_int]: Initial integer accumulator.

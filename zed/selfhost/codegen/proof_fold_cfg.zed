@@ -12,7 +12,7 @@ import zir.ir_ids.{RegionId};
 
 import zir.ir_ops.{ElseArm, IdSpan, NodeKind};
 
-/// Sentinel empty [Node] for bounds-checked arena lookups.
+/// Sentinel empty `Node` for bounds-checked arena lookups.
 local dummy_node() -> Node {
   Node(region: 0, kind: #returnNode, inputs: IdSpan(start: 0, len: 0), outputs: IdSpan(start: 0, len: 0))
 }

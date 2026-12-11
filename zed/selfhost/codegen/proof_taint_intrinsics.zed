@@ -1,0 +1,178 @@
+//! Straight-line hardware scalar `@intrinsic` taint exemption with `O(1)` `tier_by_func` index (`Phase C`).
+//!
+//! Mirrors: crates/zed-codegen/src/proof_taint_refine.rs
+
+import codegen.intrinsics.{effective_intrinsic_lowering};
+
+import codegen.s3_core.zir_nav.{
+  s3_func_at,
+  s3_node_at,
+  s3_node_ins,
+  s3_node_outs,
+  s3_push_child_regions,
+  s3_region_at,
+};
+
+import ds.id.{set_bool, set_int};
+
+import num.int.{I64_MAX, I64_MIN};
+
+import zir.facts.{DomainSummary, EdgeFact};
+
+import zir.facts_repr.{edge_fact_needs_rc};
+
+import zir.intrinsics.{IntrinsicId};
+
+import zir.intrinsics_tiers.{
+  IntrinsicTag,
+  TierVariantEntry,
+  cpu_tier_baseline,
+  cpu_tier_from_host_mask,
+  target_arch_host,
+};
+
+import zir.ir.{ZirModule, zir_edge_fact};
+
+import zir.ir_ids.{FuncId, RegionId};
+
+/// Returns `(arity, is_math)` for straight-line scalar hardware `@intrinsic` IDs, or `#none`.
+scalar_intrinsic_spec(id: IntrinsicId) -> #none | #some((int, bool)) = match id {
+  #bitPopcount -> #some((1, false)),
+  #bitClz -> #some((1, false)),
+  #bitCtz -> #some((1, false)),
+  #bitBswap -> #some((1, false)),
+  #bitBitreverse -> #some((1, false)),
+  #bitRotl -> #some((2, false)),
+  #bitRotr -> #some((2, false)),
+  #mathSqrt -> #some((1, true)),
+  #mathAbs -> #some((1, true)),
+  #mathFloor -> #some((1, true)),
+  #mathCeil -> #some((1, true)),
+  #mathTrunc -> #some((1, true)),
+  #mathRoundEven -> #some((1, true)),
+  #mathCopysign -> #some((2, true)),
+  #mathMinIeee -> #some((2, true)),
+  #mathMaxIeee -> #some((2, true)),
+  #mathFma -> #some((3, true)),
+  _ -> #none,
+};
+
+/// Maps every `RegionId` to its directly owning top-level `FuncId` (`-1` if none) in `O(V + E)`.
+local compute_region_direct_func_owner(zir: ZirModule) -> [int] {
+  init = for _i in 0..<zir.regions.len { -1 };
+  empty_r: [RegionId] = [];
+  loop fid {
+    initial .owners = init;
+    while fid < zir.funcs.len;
+    fdef = s3_func_at(zir, fid);
+    owners' = loop {
+      initial .cur = owners;
+      initial .stk: [RegionId] = [fdef.body];
+      while stk.len > 0;
+      rest, rid = stk.pop() else #empty -> (empty_r, -1);
+      cur' = set_int(cur, rid, fid);
+      reg = s3_region_at(zir, rid);
+      stk' = loop j {
+        initial .s = rest;
+        while j < reg.nodes.len;
+        nid = reg.nodes[j] else #outOfBounds -> -1;
+        s' = s3_push_child_regions(zir, s3_node_at(zir, nid).kind, s);
+      }.s;
+    }.cur;
+  }.owners
+}
+
+/// Checks whether [dom] fits within signed 64-bit integer bounds.
+local dom_fits_signed_i64(dom: DomainSummary) -> bool = match dom.interval {
+  #none -> false,
+  iv -> match (iv.lo, iv.hi) { (#some(lo), #some(hi)) -> lo >= I64_MIN && hi <= I64_MAX, _ -> false },
+};
+
+/// Checks whether [fact] matches an unboxed scalar operand for [is_math] (`f64` vs `i64`).
+local fact_matches_scalar_intrinsic(fact: #none | #some(EdgeFact), is_math: bool) -> bool = match fact {
+  #none -> false,
+  #some(f) -> if edge_fact_needs_rc(f) { false } else if is_math {
+    match f.ty { #f64 -> true, _ -> false }
+  } else {
+    match f.ty { #int -> match f.domain { #none -> false, d -> dom_fits_signed_i64(d) }, _ -> false }
+  },
+};
+
+/// Returns per-`NodeId` exemption flags for straight-line native scalar `@intrinsic` calls (`O(N + F + T)`).
+compute_native_intrinsic_calls(zir: ZirModule, host_mask: int) -> [bool] {
+  init = for _i in 0..<zir.nodes.len { false };
+  if zir.intrinsics.len == 0 { init } else {
+    // Phase-C O(1) indexed tables (zero nested linear scans).
+    tier_by_func = loop i {
+      initial .t = for _k in 0..<zir.funcs.len { 0 };
+      while i < zir.tier_variants.len;
+      tv = zir.tier_variants[i]
+        else #outOfBounds -> TierVariantEntry(base_func: -1, tier_idx: 0, variant_func: -1);
+      t' = set_int(t, tv.variant_func, tv.tier_idx);
+    }.t;
+    cs_by_func = loop i {
+      initial .c = for _k in 0..<zir.funcs.len { false };
+      while i < zir.cryptosafe_funcs.len;
+      c' = set_bool(c, zir.cryptosafe_funcs[i] else #outOfBounds -> -1, true);
+    }.c;
+    intr_map = loop i {
+      initial .m: Map(int, IntrinsicId) = Map();
+      while i < zir.intrinsics.len;
+      tag = zir.intrinsics[i] else #outOfBounds -> IntrinsicTag(func: -1, id: #bitPopcount);
+      m' = m.set(tag.func, tag.id);
+    }.m;
+    owners = compute_region_direct_func_owner(zir);
+    loop nid {
+      initial .ex = init;
+      while nid < zir.nodes.len;
+      nd = s3_node_at(zir, nid);
+      hit = match nd.kind {
+        #apply(#direct(callee_fid)) -> match intr_map.get(callee_fid) {
+          #notFound -> false,
+          id -> match scalar_intrinsic_spec(id) {
+            #none -> false,
+            #some((arity, is_math)) -> {
+              caller_fid = owners[nd.region] else #outOfBounds -> -1;
+              if caller_fid < 0 { false } else {
+                tidx = tier_by_func[caller_fid] else #outOfBounds -> 0;
+                tier = if tidx >= 0 && tidx < zir.cpu_tiers.len {
+                  zir.cpu_tiers[tidx] else #outOfBounds -> cpu_tier_baseline(target_arch_host())
+                } else if zir.cpu_tiers.len > 0 {
+                  zir.cpu_tiers[0] else #outOfBounds -> cpu_tier_baseline(target_arch_host())
+                } else { cpu_tier_from_host_mask(target_arch_host(), host_mask) };
+                in_cs = cs_by_func[caller_fid] else #outOfBounds -> false;
+                native_ok = match effective_intrinsic_lowering(tier.arch, tier, id, in_cs) {
+                  #fallbackToZedBody -> false,
+                  #nativeInst(info) -> tidx > 0 || bitAnd(host_mask, info.req_mask) == info.req_mask,
+                };
+                if !native_ok { false } else {
+                  ins = s3_node_ins(zir, nid);
+                  outs = s3_node_outs(zir, nid);
+                  if ins.len != arity || outs.len != 1 { false } else {
+                    ins_ok = loop k {
+                      initial .ok = true;
+                      while k < ins.len && ok;
+                      ok' = fact_matches_scalar_intrinsic(
+                        zir_edge_fact(zir, ins[k] else #outOfBounds -> -1),
+                        is_math,
+                      );
+                    }.ok;
+                    ins_ok
+                      && fact_matches_scalar_intrinsic(
+                        zir_edge_fact(zir, outs[0] else #outOfBounds -> -1),
+                        is_math,
+                      )
+                  }
+                }
+              }
+            },
+          },
+        },
+        _ -> false,
+      };
+      if hit {
+        ex' = set_bool(ex, nid, true);
+      };
+    }.ex
+  }
+}

@@ -365,11 +365,11 @@ evaluate_speculative_select(profile: TargetProfile, cand: SpeculativeSelectCandi
 /// Folds a [CoarsenPolicy] into [h] matching Rust `hash_coarsen`.
 ///
 /// ## Params
-/// - [h]: Active framed [Hasher].
+/// - [h]: Active framed `Hasher`.
 /// - [policy]: Coarsening policy.
 ///
 /// ## Returns
-/// Updated [Hasher].
+/// Updated `Hasher`.
 hash_coarsen(h: Hasher, policy: CoarsenPolicy) -> Hasher = match policy {
   #heartbeatDynamic(min_us, max_k) -> h.write_tag(1).write_u32(min_us).write_u32(max_k),
   #gpuOccupancySwitch(min_us, warp_w) -> h.write_tag(2).write_u32(min_us).write_u32(warp_w),
@@ -380,11 +380,11 @@ hash_coarsen(h: Hasher, policy: CoarsenPolicy) -> Hasher = match policy {
 /// Folds a [LowerSupport] value into [h] matching Rust `hash_support`.
 ///
 /// ## Params
-/// - [h]: Active framed [Hasher].
+/// - [h]: Active framed `Hasher`.
 /// - [support]: Lowering support disposition.
 ///
 /// ## Returns
-/// Updated [Hasher].
+/// Updated `Hasher`.
 hash_support(h: Hasher, support: LowerSupport) -> Hasher = match support {
   #native -> h.write_tag(1),
   #verifiedEmulation -> h.write_tag(2),

@@ -1,0 +1,104 @@
+//! Native SSA lowering and C-ABI symbols for universal `PerceusResource` (`R9-02c`, `design/05-09 §1`).
+//!
+//! Mirrors: crates/zed-codegen/src/ssa_resource.rs
+
+import codegen.s3_core.abi.{SsaVal};
+
+import codegen.s3_core.clif_ir.{
+  IrFunc,
+  IrModule,
+  IrSig,
+  IrType,
+  box_to_word_ir,
+  ir_emit1,
+  ir_emit_inst,
+  ir_module_declare_func,
+  unbox_from_word_ir,
+};
+
+/// Declared `IrModule` handles for all 5 `zed_rt_resource_*` lifecycle entrypoints.
+struct ResourceRtSymbols { acquire: int, close: int, on_error: int, is_closed: int, stats: int }
+
+/// Returns all 5 canonical `(symbol_name, param_types, return_types)` specs matching `RESOURCE_DECL_SPECS`.
+resource_rt_symbol_specs() -> [(Utf8String, [IrType], [IrType])] {
+  w: [IrType] = [#i64, #i64];
+  [
+    ("zed_rt_resource_acquire", [#i64, #i64, #i64, #i64, #i64, #i8], w),
+    ("zed_rt_resource_close", [#i64, #i64, #i64], w),
+    ("zed_rt_resource_on_error", [#i64, #i64, #i64, #i32], w),
+    ("zed_rt_resource_is_closed", [#i64, #i64, #i64], [#i8]),
+    ("zed_rt_resource_stats", [#i64, #i32], [#i64]),
+  ]
+}
+
+/// Declares all 5 `zed_rt_resource_*` C-ABI symbols inside [m].
+declare_resource_rt_symbols(m: IrModule) -> (IrModule, ResourceRtSymbols) {
+  specs = resource_rt_symbol_specs();
+  st = loop i {
+    initial .cur = m;
+    initial .ids: [int] = [];
+    while i < specs.len;
+    name, ps, rs = specs[i] else #outOfBounds -> ("", [], []);
+    m2, id = ir_module_declare_func(cur, name, IrSig(params: ps, returns: rs), false);
+    cur' = m2;
+    ids' = ids.push(id);
+  };
+  g = (i: int) -> st.ids[i] else #outOfBounds -> 0;
+  (st.cur, ResourceRtSymbols(acquire: g(0), close: g(1), on_error: g(2), is_closed: g(3), stats: g(4)))
+}
+
+/// Emits an SSA call acquiring a Perceus-counted resource `Word`.
+emit_resource_acquire(
+  f: IrFunc,
+  ctx_reg: int,
+  kind_tag: int,
+  user_payload: int,
+  parent: SsaVal,
+  on_error_closes: int,
+) -> (IrFunc, SsaVal) {
+  f1, pw = box_to_word_ir(f, parent);
+  pt, pp = pw;
+  f2, r = ir_emit_inst(
+    f1,
+    "call",
+    #i64,
+    [ctx_reg, kind_tag, user_payload, pt, pp, on_error_closes],
+    0,
+    "zed_rt_resource_acquire",
+    2,
+  );
+  unbox_from_word_ir(f2, r[0] else #outOfBounds -> 0, r[1] else #outOfBounds -> 0, #boxedWord)
+}
+
+/// Emits an SSA call invoking idempotent `close_once` on resource [res].
+emit_resource_close(f: IrFunc, ctx_reg: int, res: SsaVal) -> (IrFunc, SsaVal) {
+  f1, rw = box_to_word_ir(f, res);
+  rt, rp = rw;
+  f2, r = ir_emit_inst(f1, "call", #i64, [ctx_reg, rt, rp], 0, "zed_rt_resource_close", 2);
+  unbox_from_word_ir(f2, r[0] else #outOfBounds -> 0, r[1] else #outOfBounds -> 0, #unboxedBool)
+}
+
+/// Emits an SSA call delivering `on_error(err_code)` to resource [res].
+emit_resource_on_error(f: IrFunc, ctx_reg: int, res: SsaVal, err_code: int) -> (IrFunc, SsaVal) {
+  f1, rw = box_to_word_ir(f, res);
+  rt, rp = rw;
+  f2, r = ir_emit_inst(f1, "call", #i64, [ctx_reg, rt, rp, err_code], 0, "zed_rt_resource_on_error", 2);
+  unbox_from_word_ir(f2, r[0] else #outOfBounds -> 0, r[1] else #outOfBounds -> 0, #unboxedBool)
+}
+
+/// Emits an SSA call querying `zed_rt_resource_is_closed`.
+emit_resource_is_closed(f: IrFunc, ctx_reg: int, res: SsaVal) -> (IrFunc, int) {
+  f1, rw = box_to_word_ir(f, res);
+  rt, rp = rw;
+  ir_emit1(f1, "call", #i8, [ctx_reg, rt, rp], 0, "zed_rt_resource_is_closed")
+}
+
+/// Emits an SSA call reading a conservation counter via `zed_rt_resource_stats`.
+emit_resource_stats(f: IrFunc, ctx_reg: int, which: int) -> (IrFunc, int) = ir_emit1(
+  f,
+  "call",
+  #i64,
+  [ctx_reg, which],
+  0,
+  "zed_rt_resource_stats",
+);

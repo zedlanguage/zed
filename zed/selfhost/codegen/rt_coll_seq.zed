@@ -8,7 +8,9 @@ import codegen.rt_owned.{int_to_word_with_atom, user_atom_id_of, word_bool, word
 
 import codegen.s3_core.abi.{AtomTable};
 
-import rt.bytes.{heap_alloc_bytes, heap_bytes_slice_from_ptr};
+import rt.bytes as rt_bytes;
+
+import rt.bytes.{heap_bytes_slice_from_ptr};
 
 import rt.heap.{heap_alloc_raw, heap_header};
 
@@ -25,7 +27,7 @@ import rt.word.{Word, word_atom, word_int, word_unit};
 /// Allocates a `Bytes` buffer from integer words (each must lie in `0..=255`).
 ///
 /// ## Params
-/// - [heap]: Owned [RtHeap].
+/// - [heap]: Owned `RtHeap`.
 /// - [at]: Built-in [AtomTable].
 /// - [items]: Byte element words.
 ///
@@ -50,7 +52,9 @@ zed_jit_bytes_make_owned(heap: RtHeap, at: AtomTable, items: [Word]) -> (RtHeap,
           },
         };
       };
-      if st.err != 0 { (heap, word_atom(st.err)) } else { or_rt_err(heap, at, heap_alloc_bytes(heap, st.bs)) }
+      if st.err != 0 { (heap, word_atom(st.err)) } else {
+        or_rt_err(heap, at, rt_bytes.heap_alloc_bytes(heap, st.bs))
+      }
     },
   }
 }
@@ -101,7 +105,7 @@ zed_jit_bytes_get(heap: RtHeap, at: AtomTable, bs_w: Word, idx_w: Word) -> Word 
 /// Slices `bs[start..end]` with clamped bounds.
 ///
 /// ## Params
-/// - [heap]: Owned [RtHeap].
+/// - [heap]: Owned `RtHeap`.
 /// - [at]: Built-in [AtomTable].
 /// - [bs_w]: Bytes word.
 /// - [start_w]: Start index word.
@@ -126,7 +130,7 @@ zed_jit_bytes_slice_owned(heap: RtHeap, at: AtomTable, bs_w: Word, start_w: Word
             while i < hi - lo;
             out' = out.push(bs[lo + i] else #outOfBounds -> 0);
           }.out;
-          or_rt_err(heap, at, heap_alloc_bytes(heap, sub))
+          or_rt_err(heap, at, rt_bytes.heap_alloc_bytes(heap, sub))
         },
       },
     },
@@ -136,7 +140,7 @@ zed_jit_bytes_slice_owned(heap: RtHeap, at: AtomTable, bs_w: Word, start_w: Word
 /// Concatenates two `Bytes` words [a] and [b].
 ///
 /// ## Params
-/// - [heap]: Owned [RtHeap].
+/// - [heap]: Owned `RtHeap`.
 /// - [at]: Built-in [AtomTable].
 /// - [a]: Left bytes word.
 /// - [b]: Right bytes word.
@@ -156,7 +160,7 @@ zed_jit_bytes_concat_owned(heap: RtHeap, at: AtomTable, a: Word, b: Word) -> (Rt
             while i < bb.len;
             out' = out.push(bb[i] else #outOfBounds -> 0);
           }.out;
-          or_rt_err(heap, at, heap_alloc_bytes(heap, both))
+          or_rt_err(heap, at, rt_bytes.heap_alloc_bytes(heap, both))
         },
       },
     },
@@ -166,7 +170,7 @@ zed_jit_bytes_concat_owned(heap: RtHeap, at: AtomTable, a: Word, b: Word) -> (Rt
 /// Allocates a finite `Range(start..end)` or `Range(start..=end)` with unit step `1`.
 ///
 /// ## Params
-/// - [heap]: Owned [RtHeap].
+/// - [heap]: Owned `RtHeap`.
 /// - [at]: Built-in [AtomTable].
 /// - [start_w]: Start integer word.
 /// - [end_w]: End integer word.
@@ -193,7 +197,7 @@ zed_jit_range_make_owned(heap: RtHeap, at: AtomTable, start_w: Word, end_w: Word
 /// Allocates an open-ended `Range(start..)` with unit step `1`.
 ///
 /// ## Params
-/// - [heap]: Owned [RtHeap].
+/// - [heap]: Owned `RtHeap`.
 /// - [at]: Built-in [AtomTable].
 /// - [start_w]: Start integer word.
 ///
@@ -218,7 +222,7 @@ zed_jit_range_make_open_owned(heap: RtHeap, at: AtomTable, start_w: Word) -> (Rt
 /// Reads the `idx`-th element of a finite or open `Range` [range_w].
 ///
 /// ## Params
-/// - [heap]: Owned [RtHeap].
+/// - [heap]: Owned `RtHeap`.
 /// - [at]: Built-in [AtomTable].
 /// - [range_w]: Range word.
 /// - [idx_w]: Zero-based index word.
@@ -285,7 +289,7 @@ zed_jit_range_contains(heap: RtHeap, at: AtomTable, range_w: Word, x_w: Word) ->
 /// Slices finite `Range` [range_w] over `[start_w..end_w)` in `O(1)`.
 ///
 /// ## Params
-/// - [heap]: Owned [RtHeap].
+/// - [heap]: Owned `RtHeap`.
 /// - [at]: Built-in [AtomTable].
 /// - [range_w]: Range word.
 /// - [start_w]: Start index word.

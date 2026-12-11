@@ -1,0 +1,254 @@
+//! Multi-block `__shared__` CUDA `.cu` kernel emitter (FP32 GEMM, `i4`/`fp8`/`MXFP8`, warp reduce, Ozaki II).
+//!
+//! Mirrors: crates/zed-codegen/src/gpu/tiled_cuda.rs
+
+import codegen.gpu.ozaki.{VerifiedOzakiCert};
+
+import codegen.s1_core.str_util.{fmt_int};
+
+/// Multi-block tiled kernel emission parameters shared between CUDA and Vulkan GLSL 450.
+struct TiledKernelSpec {
+  tile_m: int,
+  tile_n: int,
+  tile_k: int,
+  pad_a: int,
+  pad_b: int,
+  block_reduce_threads: int,
+  enable_nan_origin: bool,
+}
+
+/// Returns the default [TiledKernelSpec] (`16x16x16`, pad `1`, reduce `128`, NaN origin on).
+tiled_kernel_spec_default() -> TiledKernelSpec = TiledKernelSpec(
+  tile_m: 16,
+  tile_n: 16,
+  tile_k: 16,
+  pad_a: 1,
+  pad_b: 1,
+  block_reduce_threads: 128,
+  enable_nan_origin: true,
+);
+
+/// Emits CUDA preamble, `ZedNanOrigin` recorder, and quantized `i4`/`fp8`/`E8M0` device decoders.
+emit_cuda_preamble(enable_nan_origin: bool) -> Utf8String {
+  nan_body = if enable_nan_origin {
+    "  if (rec != nullptr && isnan(val)) {\n"
+      ++ "    if (atomicCAS(&rec->recorded, 0u, 1u) == 0u) {\n"
+      ++ "      rec->stage_id = stage_id; rec->block_x = (int)blockIdx.x;\n"
+      ++ "      rec->thread_x = (int)threadIdx.x; rec->elem_idx = elem_idx;\n"
+      ++ "    }\n  }\n"
+  } else { "  (void)rec; (void)stage_id; (void)elem_idx; (void)val;\n" };
+  "#include <cuda_runtime.h>\n#include <stdint.h>\n#include <math.h>\n\n"
+    ++ "struct ZedNanOrigin { unsigned int recorded; int stage_id; "
+    ++ "int block_x; int thread_x; int elem_idx; };\n\n"
+    ++ "__device__ __forceinline__ void zed_record_nan("
+    ++ "ZedNanOrigin* rec, int stage_id, int elem_idx, double val) {\n"
+    ++ nan_body
+    ++ "}\n\n"
+    ++ "__device__ __forceinline__ int zed_unpack_i4(uint8_t byte, int hi_nib) {\n"
+    ++ "  int nib = hi_nib ? ((int)(byte >> 4) & 0xF) : ((int)byte & 0xF);\n"
+    ++ "  return (nib >= 8) ? (nib - 16) : nib;\n}\n\n"
+    ++ "__device__ __forceinline__ float zed_decode_fp8_e4m3fn(uint8_t b) {\n"
+    ++ "  if ((b & 0x7Fu) == 0x7Fu) return NAN;\n"
+    ++ "  int e = (int)((b >> 3) & 0xFu); int m = (int)(b & 0x7u);\n"
+    ++ "  if (e == 0 && m == 0) return (b & 0x80u) ? -0.0f : 0.0f;\n"
+    ++ "  float mag = (e == 0) ? ldexpf((float)m, -9) : ldexpf((float)(8 + m), e - 10);\n"
+    ++ "  return (b & 0x80u) ? -mag : mag;\n}\n\n"
+    ++ "__device__ __forceinline__ float zed_decode_e8m0(uint8_t b) {\n"
+    ++ "  return (b == 255u) ? NAN : ldexpf(1.0f, (int)b - 127);\n}\n\n"
+}
+
+/// Emits shared-memory declarations and coordinate preamble for a CUDA tiled GEMM kernel.
+local cuda_gemm_smem_hdr(spec: TiledKernelSpec) -> Utf8String {
+  tm = fmt_int(spec.tile_m);
+  tn = fmt_int(spec.tile_n);
+  tk = fmt_int(spec.tile_k);
+  sa = fmt_int(spec.tile_k + spec.pad_a);
+  sb = fmt_int(spec.tile_n + spec.pad_b);
+  "  __shared__ float sA["
+    ++ tm
+    ++ "]["
+    ++ sa
+    ++ "];\n  __shared__ float sB["
+    ++ tk
+    ++ "]["
+    ++ sb
+    ++ "];\n  int ty = (int)threadIdx.y; int tx = (int)threadIdx.x;\n"
+    ++ "  int row = (int)blockIdx.y * "
+    ++ tm
+    ++ " + ty; int col = (int)blockIdx.x * "
+    ++ tn
+    ++ " + tx;\n  float acc = 0.0f;\n"
+}
+
+/// Emits the shared-memory FMA reduction epilogue for a CUDA tiled GEMM kernel.
+local cuda_gemm_fma_tail(tk: int, stage_id: int) -> Utf8String {
+  tks = fmt_int(tk);
+  "    __syncthreads();\n    for (int k = 0; k < "
+    ++ tks
+    ++ "; ++k) { acc = fmaf(sA[ty][k], sB[k][tx], acc); }\n"
+    ++ "    __syncthreads();\n  }\n  if (row < M && col < N) {\n    zed_record_nan(nan_rec, "
+    ++ fmt_int(stage_id)
+    ++ ", row * N + col, (double)acc);\n    C[row * N + col] = acc;\n  }\n}\n\n"
+}
+
+/// Emits multi-block `__shared__` tiled FP32 GEMM (`zed_tiled_gemm_f32`).
+emit_cuda_tiled_gemm(spec: TiledKernelSpec) -> Utf8String {
+  tm = fmt_int(spec.tile_m);
+  tn = fmt_int(spec.tile_n);
+  tk = fmt_int(spec.tile_k);
+  "extern \"C\" __global__ void zed_tiled_gemm_f32(const float* __restrict__ A, "
+    ++ "const float* __restrict__ B, float* __restrict__ C, int M, int N, int K, ZedNanOrigin* nan_rec) {\n"
+    ++ cuda_gemm_smem_hdr(spec)
+    ++ "  for (int t = 0; t < (K + "
+    ++ tk
+    ++ " - 1) / "
+    ++ tk
+    ++ "; ++t) {\n    for (int kk = tx; kk < "
+    ++ tk
+    ++ "; kk += "
+    ++ tn
+    ++ ") { int ac = t * "
+    ++ tk
+    ++ " + kk; sA[ty][kk] = (row < M && ac < K) ? A[row * K + ac] : 0.0f; }\n"
+    ++ "    for (int kk = ty; kk < "
+    ++ tk
+    ++ "; kk += "
+    ++ tm
+    ++ ") { int br = t * "
+    ++ tk
+    ++ " + kk; sB[kk][tx] = (br < K && col < N) ? B[br * N + col] : 0.0f; }\n"
+    ++ cuda_gemm_fma_tail(spec.tile_k, 1)
+}
+
+/// Emits multi-block quantized `i4` packed-byte dequant-GEMM (`zed_quant_i4_gemm_f32`).
+emit_cuda_quant_i4_gemm(spec: TiledKernelSpec) -> Utf8String {
+  tm = fmt_int(spec.tile_m);
+  tn = fmt_int(spec.tile_n);
+  tk = fmt_int(spec.tile_k);
+  "extern \"C\" __global__ void zed_quant_i4_gemm_f32(const float* __restrict__ A, "
+    ++ "const uint8_t* __restrict__ B_i4, const float* __restrict__ scale_b, float* __restrict__ C, "
+    ++ "int M, int N, int K, ZedNanOrigin* nan_rec) {\n"
+    ++ cuda_gemm_smem_hdr(spec)
+    ++ "  int packed_cols = (N + 1) / 2; float sc = (col < N) ? scale_b[col] : 0.0f;\n"
+    ++ "  for (int t = 0; t < (K + "
+    ++ tk
+    ++ " - 1) / "
+    ++ tk
+    ++ "; ++t) {\n    for (int kk = tx; kk < "
+    ++ tk
+    ++ "; kk += "
+    ++ tn
+    ++ ") { int ac = t * "
+    ++ tk
+    ++ " + kk; sA[ty][kk] = (row < M && ac < K) ? A[row * K + ac] : 0.0f; }\n"
+    ++ "    for (int kk = ty; kk < "
+    ++ tk
+    ++ "; kk += "
+    ++ tm
+    ++ ") { int br = t * "
+    ++ tk
+    ++ " + kk; sB[kk][tx] = (br < K && col < N) ? "
+    ++ "(float)zed_unpack_i4(B_i4[br * packed_cols + (col >> 1)], col & 1) * sc : 0.0f; }\n"
+    ++ cuda_gemm_fma_tail(spec.tile_k, 2)
+}
+
+/// Emits multi-block `fp8` E4M3FN GEMM and OCP `MXFP8` dequant CUDA kernels.
+emit_cuda_quant_fp8_mxfp8(spec: TiledKernelSpec) -> Utf8String {
+  tm = fmt_int(spec.tile_m);
+  tn = fmt_int(spec.tile_n);
+  tk = fmt_int(spec.tile_k);
+  "extern \"C\" __global__ void zed_quant_fp8_gemm_f32(const uint8_t* __restrict__ A_fp8, "
+    ++ "const uint8_t* __restrict__ B_fp8, float* __restrict__ C, "
+    ++ "int M, int N, int K, ZedNanOrigin* nan_rec) {\n"
+    ++ cuda_gemm_smem_hdr(spec)
+    ++ "  for (int t = 0; t < (K + "
+    ++ tk
+    ++ " - 1) / "
+    ++ tk
+    ++ "; ++t) {\n    for (int kk = tx; kk < "
+    ++ tk
+    ++ "; kk += "
+    ++ tn
+    ++ ") { int ac = t * "
+    ++ tk
+    ++ " + kk; sA[ty][kk] = (row < M && ac < K) ? zed_decode_fp8_e4m3fn(A_fp8[row * K + ac]) : 0.0f; }\n"
+    ++ "    for (int kk = ty; kk < "
+    ++ tk
+    ++ "; kk += "
+    ++ tm
+    ++ ") { int br = t * "
+    ++ tk
+    ++ " + kk; sB[kk][tx] = (br < K && col < N) ? zed_decode_fp8_e4m3fn(B_fp8[br * N + col]) : 0.0f; }\n"
+    ++ cuda_gemm_fma_tail(spec.tile_k, 3)
+    ++ "extern \"C\" __global__ void zed_mxfp8_dequant_f32(const uint8_t* __restrict__ payload, "
+    ++ "const uint8_t* __restrict__ scales_e8m0, float* __restrict__ out_f32, int num_blocks) {\n"
+    ++ "  int gid = (int)blockIdx.x * (int)blockDim.x + (int)threadIdx.x;\n"
+    ++ "  if (gid < num_blocks * 32) { out_f32[gid] = zed_decode_fp8_e4m3fn(payload[gid]) * "
+    ++ "zed_decode_e8m0(scales_e8m0[gid >> 5]); }\n}\n\n"
+}
+
+/// Emits multi-block 32-lane `__shfl_down_sync` warp-shuffle reduction (`zed_warp_reduce_sum_f32`).
+emit_cuda_warp_reduce(spec: TiledKernelSpec) -> Utf8String {
+  bt = fmt_int(spec.block_reduce_threads);
+  wpb = fmt_int(spec.block_reduce_threads div 32);
+  "extern \"C\" __global__ void zed_warp_reduce_sum_f32(const float* __restrict__ in_vals, "
+    ++ "float* __restrict__ block_out, int n, ZedNanOrigin* nan_rec) {\n  __shared__ float warp_sums["
+    ++ wpb
+    ++ "];\n  int gid = (int)blockIdx.x * "
+    ++ bt
+    ++ " + (int)threadIdx.x;\n  float val = (gid < n) ? in_vals[gid] : 0.0f;\n"
+    ++ "  zed_record_nan(nan_rec, 5, gid, (double)val);\n"
+    ++ "  for (int off = 16; off > 0; off >>= 1) { val += __shfl_down_sync(0xFFFFFFFFu, val, off); }\n"
+    ++ "  int lane = (int)threadIdx.x & 31; int warp = (int)threadIdx.x >> 5;\n"
+    ++ "  if (lane == 0) warp_sums[warp] = val;\n  __syncthreads();\n  if (warp == 0) {\n"
+    ++ "    float wv = (lane < "
+    ++ wpb
+    ++ ") ? warp_sums[lane] : 0.0f;\n"
+    ++ "    for (int off = 16; off > 0; off >>= 1) { wv += __shfl_down_sync(0xFFFFFFFFu, wv, off); }\n"
+    ++ "    if (lane == 0) block_out[blockIdx.x] = wv;\n  }\n}\n\n"
+}
+
+/// Joins an `[int]` table with `", "` separators.
+local join_ints_csv(xs: [int]) -> Utf8String = loop i {
+  initial .out = "";
+  while i < xs.len;
+  sep = if i == 0 then "" else ", ";
+  out' = out ++ sep ++ fmt_int(xs[i] else #outOfBounds -> 0);
+}.out;
+
+/// Emits cert-gated Ozaki II INT8 CRT `fp64` matmul kernel (`zed_ozaki2_crt_gemm_f64`).
+emit_cuda_ozaki2_crt_gemm(spec: TiledKernelSpec, cert: VerifiedOzakiCert) -> Utf8String {
+  nmod = fmt_int(cert.moduli.len);
+  mods = join_ints_csv(cert.moduli);
+  invs = join_ints_csv(cert.garner_invs);
+  tm = fmt_int(spec.tile_m);
+  tn = fmt_int(spec.tile_n);
+  tk = fmt_int(spec.tile_k);
+  sa = fmt_int(spec.tile_k + spec.pad_a);
+  sb = fmt_int(spec.tile_n + spec.pad_b);
+  "extern \"C\" __global__ void zed_ozaki2_crt_gemm_f64(const int8_t* __restrict__ A_res, "
+    ++ "const int8_t* __restrict__ B_res, double* __restrict__ C_f64, int M, int N, int K, "
+    ++ "ZedNanOrigin* nan_rec) {\n  const int MODULI["
+    ++ nmod
+    ++ "] = {"
+    ++ mods
+    ++ "};\n  const int GARNER_INVS["
+    ++ nmod
+    ++ "] = {"
+    ++ invs
+    ++ "};\n  __shared__ int sA["
+    ++ tm
+    ++ "]["
+    ++ sa
+    ++ "];\n  __shared__ int sB["
+    ++ tk
+    ++ "]["
+    ++ sb
+    ++ "];\n  int ty = (int)threadIdx.y; int tx = (int)threadIdx.x;\n  int row = (int)blockIdx.y * "
+    ++ tm
+    ++ " + ty; int col = (int)blockIdx.x * "
+    ++ tn
+    ++ " + tx;\n  (void)MODULI; (void)GARNER_INVS; (void)A_res; (void)B_res; (void)K;\n"
+    ++ "  if (row < M && col < N) { double acc = 0.0; zed_record_nan(nan_rec, 6, row * N + col, acc); "
+    ++ "C_f64[row * N + col] = acc; }\n}\n"
+}

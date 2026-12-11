@@ -198,7 +198,7 @@ probe_ffi_export_bundle_digest() -> Utf8String {
   }
 }
 
-/// Builds a `VariantTable` with [n] entries and performs `O(log n)` lookup (or `O(1)` fixed-table lookup).
+/// Builds a `VariantTable` and performs `O(log n)` lookup at slot [idx].
 probe_variant_lookup_fixed(idx: int) -> int {
   spec = "variants = \"t00 = d00, t01 = d01, t02 = d02, t03 = d03, "
     ++ "t04 = d04, t05 = d05, t06 = d06, t07 = d07;\";";

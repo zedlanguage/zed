@@ -1,0 +1,240 @@
+//! Flat `f64` buffer marshaling and `RtHeap` `PVec` / `Record` codecs for `rt_linalg` (`R6-02a`).
+//!
+//! Mirrors: crates/zed-codegen/src/rt_linalg_buf.rs
+
+import codegen.rt_coll.{seq_items_vec};
+
+import codegen.s3_core.abi.{AtomTable};
+
+import num.float.{f64_from_bits};
+
+import rt.heap.{heap_header};
+
+import rt.heap_raw.{RtHeap, heap_ptr_of, heap_slot_get};
+
+import rt.heap_tags.{obj_tag_array, obj_tag_pvec_root, obj_tag_record};
+
+import rt.pvec.{heap_alloc_pvec};
+
+import rt.word.{Word, word_as_f64_bits, word_atom, word_unit};
+
+import rt.word_atoms.{tag_f64};
+
+import rt.word_f64.{f64_to_bits};
+
+/// Decoded rectangular 2D `f64` matrix buffer `(rows, cols, row_major_data)`.
+struct FlatMatF64 { rows: int, cols: int, data: [f64] }
+
+/// Decoded rectangular 3D batched `f64` matrix buffer `(batch, rows, cols, data)`.
+struct FlatBatchMatF64 { batch: int, rows: int, cols: int, data: [f64] }
+
+/// Extracts the underlying `PVec`/`Array` word from a structured matrix `Record` or direct collection.
+unwrap_struct_pvec(heap: RtHeap, word: Word) -> #none | #some(Word) {
+  is_seq = match heap_header(heap, word) {
+    #rtErr(_) -> false,
+    h -> h.tag == obj_tag_pvec_root() || h.tag == obj_tag_array(),
+  };
+  if is_seq { #some(word) } else {
+    match heap_ptr_of(word) {
+      #rtErr(_) -> #none,
+      addr -> match heap_slot_get(heap, addr) {
+        #rtErr(_) -> #none,
+        slot -> if slot.hdr.tag != obj_tag_record() { #none } else {
+          loop i {
+            initial .found: #none | #some(Word) = #none;
+            while i < slot.words.len && match found { #none -> true, #some(_) -> false };
+            fw = slot.words[i] else #outOfBounds -> word_unit();
+            ok = match heap_header(heap, fw) {
+              #rtErr(_) -> false,
+              fh -> fh.tag == obj_tag_pvec_root() || fh.tag == obj_tag_array(),
+            };
+            if ok {
+              found' = #some(fw);
+            };
+          }.found
+        },
+      },
+    }
+  }
+}
+
+/// Reads a flat 1D `[f64]` vector from a live `PVec`/`Array` word in [heap].
+read_vec_f64(heap: RtHeap, word: Word) -> #none | #some([f64]) {
+  is_seq = match heap_header(heap, word) {
+    #rtErr(_) -> false,
+    h -> h.tag == obj_tag_pvec_root() || h.tag == obj_tag_array(),
+  };
+  if !is_seq { #none } else {
+    items = seq_items_vec(heap, word);
+    st = loop i {
+      initial .out: [f64] = [];
+      initial .ok = true;
+      while i < items.len && ok;
+      w = items[i] else #outOfBounds -> word_unit();
+      match word_as_f64_bits(w) {
+        #none -> {
+          ok' = false;
+        },
+        bits -> {
+          out' = out.push(f64_from_bits(bits));
+        },
+      };
+    };
+    if st.ok then #some(st.out) else #none
+  }
+}
+
+/// Reads a rectangular 2D `f64` matrix from a nested `PVec`/`Array` word in [heap].
+read_mat_f64(heap: RtHeap, word: Word) -> #none | #some(FlatMatF64) {
+  is_seq = match heap_header(heap, word) {
+    #rtErr(_) -> false,
+    h -> h.tag == obj_tag_pvec_root() || h.tag == obj_tag_array(),
+  };
+  if !is_seq { #none } else {
+    row_ws = seq_items_vec(heap, word);
+    if row_ws.len == 0 { #some(FlatMatF64(rows: 0, cols: 0, data: [])) } else {
+      match read_vec_f64(heap, row_ws[0] else #outOfBounds -> word_unit()) {
+        #none -> #none,
+        #some(r0) -> {
+          cols = r0.len;
+          st = loop i {
+            initial .acc = r0;
+            initial .ok = true;
+            while i + 1 < row_ws.len && ok;
+            rw = row_ws[i + 1] else #outOfBounds -> word_unit();
+            match read_vec_f64(heap, rw) {
+              #none -> {
+                ok' = false;
+              },
+              #some(rv) -> if rv.len != cols {
+                ok' = false;
+              } else {
+                acc' = loop j {
+                  initial .a = acc;
+                  while j < rv.len;
+                  a' = a.push(rv[j] else #outOfBounds -> 0.0);
+                }.a;
+              },
+            };
+          };
+          if st.ok then #some(FlatMatF64(rows: row_ws.len, cols:, data: st.acc)) else #none
+        },
+      }
+    }
+  }
+}
+
+/// Reads a rectangular 3D batched `f64` matrix tensor from a nested `PVec`/`Array` word in [heap].
+read_batch_mat_f64(heap: RtHeap, word: Word) -> #none | #some(FlatBatchMatF64) {
+  is_seq = match heap_header(heap, word) {
+    #rtErr(_) -> false,
+    h -> h.tag == obj_tag_pvec_root() || h.tag == obj_tag_array(),
+  };
+  if !is_seq { #none } else {
+    mats = seq_items_vec(heap, word);
+    if mats.len == 0 { #none } else {
+      match read_mat_f64(heap, mats[0] else #outOfBounds -> word_unit()) {
+        #none -> #none,
+        #some(m0) -> if m0.rows == 0 { #none } else {
+          st = loop i {
+            initial .acc = m0.data;
+            initial .ok = true;
+            while i + 1 < mats.len && ok;
+            mw = mats[i + 1] else #outOfBounds -> word_unit();
+            match read_mat_f64(heap, mw) {
+              #none -> {
+                ok' = false;
+              },
+              #some(mi) -> if mi.rows != m0.rows || mi.cols != m0.cols {
+                ok' = false;
+              } else {
+                acc' = loop j {
+                  initial .a = acc;
+                  while j < mi.data.len;
+                  a' = a.push(mi.data[j] else #outOfBounds -> 0.0);
+                }.a;
+              },
+            };
+          };
+          if st.ok {
+            #some(FlatBatchMatF64(batch: mats.len, rows: m0.rows, cols: m0.cols, data: st.acc))
+          } else { #none }
+        },
+      }
+    }
+  }
+}
+
+/// Allocates a 1D owned `f64` `PVec` in [heap], returning `#allocFailed` atom on heap exhaustion.
+write_vec_f64(heap: RtHeap, at: AtomTable, data: [f64]) -> (RtHeap, Word) {
+  ws = loop i {
+    initial .acc: [Word] = [];
+    while i < data.len;
+    acc' = acc.push(Word(tag: tag_f64(), payload: f64_to_bits(data[i] else #outOfBounds -> 0.0)));
+  }.acc;
+  match heap_alloc_pvec(heap, ws) { #rtErr(_) -> (heap, word_atom(at.alloc_failed)), pair -> pair }
+}
+
+/// Allocates a 2D owned `f64` `PVec` in [heap] from row-major [data] of shape `(rows, cols)`.
+write_mat_f64(heap: RtHeap, at: AtomTable, rows: int, cols: int, data: [f64]) -> (RtHeap, Word) {
+  st = loop r {
+    initial .cur_h = heap;
+    initial .rws: [Word] = [];
+    initial .oom = false;
+    while r < rows && !oom;
+    row_ws = loop c {
+      initial .acc: [Word] = [];
+      while c < cols;
+      v = data[r * cols + c] else #outOfBounds -> 0.0;
+      acc' = acc.push(Word(tag: tag_f64(), payload: f64_to_bits(v)));
+    }.acc;
+    match heap_alloc_pvec(cur_h, row_ws) {
+      #rtErr(_) -> {
+        oom' = true;
+      },
+      (h1, rw) -> {
+        cur_h' = h1;
+        rws' = rws.push(rw);
+      },
+    };
+  };
+  if st.oom { (st.cur_h, word_atom(at.alloc_failed)) } else {
+    match heap_alloc_pvec(st.cur_h, st.rws) {
+      #rtErr(_) -> (st.cur_h, word_atom(at.alloc_failed)),
+      pair -> pair,
+    }
+  }
+}
+
+/// Allocates a 3D batched owned `f64` `PVec` in [heap] of shape `(batch, rows, cols)`.
+write_batch_mat_f64(heap: RtHeap, at: AtomTable, batch: int, rows: int, cols: int, data: [f64]) -> (
+  RtHeap,
+  Word,
+) {
+  stride = rows * cols;
+  st = loop b {
+    initial .cur_h = heap;
+    initial .mws: [Word] = [];
+    initial .oom = false;
+    while b < batch && !oom;
+    sub = loop k {
+      initial .acc: [f64] = [];
+      while k < stride;
+      acc' = acc.push(data[b * stride + k] else #outOfBounds -> 0.0);
+    }.acc;
+    h1, mw = write_mat_f64(cur_h, at, rows, cols, sub);
+    if mw.tag == 5 && mw.payload == at.alloc_failed {
+      cur_h' = h1;
+      oom' = true;
+    } else {
+      cur_h' = h1;
+      mws' = mws.push(mw);
+    };
+  };
+  if st.oom { (st.cur_h, word_atom(at.alloc_failed)) } else {
+    match heap_alloc_pvec(st.cur_h, st.mws) {
+      #rtErr(_) -> (st.cur_h, word_atom(at.alloc_failed)),
+      pair -> pair,
+    }
+  }
+}

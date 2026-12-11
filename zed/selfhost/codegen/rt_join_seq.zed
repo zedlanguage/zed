@@ -33,20 +33,20 @@ import rt.word_cmp.{heap_cmp_words};
 /// - [#oom]: Memory budget exceeded while extracting.
 type ConvErr = #typeMismatch | #oom;
 
-/// Maps [ConvErr] into its failure atom [Word] in [at].
+/// Maps [ConvErr] into its failure atom `Word` in [at].
 ///
 /// ## Params
 /// - [at]: Built-in [AtomTable].
 /// - [err]: Conversion error.
 ///
 /// ## Returns
-/// Bare failure atom [Word].
+/// Bare failure atom `Word`.
 conv_err_word(at: AtomTable, err: ConvErr) -> Word = match err {
   #typeMismatch -> word_atom(at.type_mismatch),
   #oom -> word_atom(at.alloc_failed),
 };
 
-/// Canonical total comparison of two live [Word]s in [heap].
+/// Canonical total comparison of two live `Word`s in [heap].
 ///
 /// ## Params
 /// - [heap]: Runtime heap.
@@ -54,7 +54,7 @@ conv_err_word(at: AtomTable, err: ConvErr) -> Word = match err {
 /// - [b]: Right word.
 ///
 /// ## Returns
-/// Canonical [Ord].
+/// Canonical `Ord`.
 cmp_words_canon(heap: RtHeap, a: Word, b: Word) -> Ord = match heap_cmp_words(heap, a, b) {
   #rtErr(_) -> #eq,
   o -> o,
@@ -158,7 +158,7 @@ resolve_pos_bounds(heap: RtHeap, lo_w: Word, hi_w: Word, len: int) -> #none | #s
 /// Allocates a balanced persistent `PamSeq` from [items].
 ///
 /// ## Params
-/// - [heap]: Owned [RtHeap].
+/// - [heap]: Owned `RtHeap`.
 /// - [at]: Built-in [AtomTable].
 /// - [items]: Element words.
 ///
@@ -174,7 +174,7 @@ zed_jit_seq_make_owned(heap: RtHeap, at: AtomTable, items: [Word]) -> (RtHeap, W
 /// Concatenates two sequences [a] and [b] into a balanced `PamSeq`.
 ///
 /// ## Params
-/// - [heap]: Owned [RtHeap].
+/// - [heap]: Owned `RtHeap`.
 /// - [at]: Built-in [AtomTable].
 /// - [a]: Left sequence.
 /// - [b]: Right sequence.
@@ -204,7 +204,7 @@ zed_jit_seq_concat_owned(heap: RtHeap, at: AtomTable, a: Word, b: Word) -> (RtHe
 /// Positively slices [seq] over `[lo_w..hi_w)` returning a new `PamSeq` or `#outOfBounds`.
 ///
 /// ## Params
-/// - [heap]: Owned [RtHeap].
+/// - [heap]: Owned `RtHeap`.
 /// - [at]: Built-in [AtomTable].
 /// - [seq]: Target sequence word.
 /// - [lo_w]: Inclusive start bound word.
@@ -236,7 +236,7 @@ zed_jit_seq_slice_owned(heap: RtHeap, at: AtomTable, seq: Word, lo_w: Word, hi_w
 /// Projects any finite collection into its flat ordered-values `PamSeq` (`0..<N`).
 ///
 /// ## Params
-/// - [heap]: Owned [RtHeap].
+/// - [heap]: Owned `RtHeap`.
 /// - [at]: Built-in [AtomTable].
 /// - [coll]: Source collection word.
 ///

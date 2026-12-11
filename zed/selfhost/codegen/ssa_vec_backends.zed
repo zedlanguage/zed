@@ -1,0 +1,211 @@
+//! Unified SSA backend bridge wiring `simd`, `quant_simd`, `approx_math`, `abi_dual`, and `ssa_par_fork`.
+//!
+//! Mirrors: crates/zed-codegen/src/ssa_vec_backends.rs
+
+import codegen.approx_math.model.{ApproxMathPlan};
+
+import codegen.approx_math.types.{bilinear_float_kind};
+
+import codegen.quant_simd.plan.{QuantKernelPlan};
+
+import codegen.s2_core.target.{TargetKind};
+
+import codegen.s3_core.error.{CodegenError, codegen_backend_err};
+
+import codegen.simd.plan.{SimdKernelPlan};
+
+import codegen.simd.types.{simd_elem_is_float, simd_kernel_op_elem};
+
+import codegen.ssa_par_fork.{ParForkAuditSummary, audit_module_par_forks, par_fork_audit_summary_empty};
+
+import codegen.ssa_vec_backends.isa_gate.{
+  X86IsaTier,
+  active_x86_isa_tier,
+  validate_isa_tier_for_mask,
+  validate_quant_isa_gate,
+  validate_simd_isa_gate,
+};
+
+import zir.intrinsics_tiers.{cpu_tier_baseline};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{FuncId};
+
+/// Optional bundle of validated SIMD, quantized SIMD, `@approx`, and Dual-Strategy descriptors.
+struct BackendKernelBundle {
+  simd_plans: [SimdKernelPlan],
+  quant_plans: [QuantKernelPlan],
+  approx_plans: [ApproxMathPlan],
+  requested_isa_tier: #none | #some(X86IsaTier),
+  feature_mask_override: #none | #some(int),
+  no_speculate: bool,
+  polymorphic_funcs: [FuncId],
+}
+
+/// Returns an empty default [BackendKernelBundle].
+backend_kernel_bundle_empty() -> BackendKernelBundle = BackendKernelBundle(
+  simd_plans: [],
+  quant_plans: [],
+  approx_plans: [],
+  requested_isa_tier: #none,
+  feature_mask_override: #none,
+  no_speculate: false,
+  polymorphic_funcs: [],
+);
+
+/// Summary counters describing every wired `R7-02b` backend artifact lowered alongside a `ZirModule`.
+struct VecBackendSummary {
+  isa_tier: X86IsaTier,
+  simd_kernels_lowered: int,
+  quant_kernels_lowered: int,
+  approx_kernels_lowered: int,
+  dual_niched_values: int,
+  dual_witness_funcs: int,
+  dual_exported_boundaries: int,
+  par_fork_audit: ParForkAuditSummary,
+}
+
+/// Returns a zero-initialized default [VecBackendSummary].
+vec_backend_summary_empty() -> VecBackendSummary = VecBackendSummary(
+  isa_tier: #baselineSse2,
+  simd_kernels_lowered: 0,
+  quant_kernels_lowered: 0,
+  approx_kernels_lowered: 0,
+  dual_niched_values: 0,
+  dual_witness_funcs: 0,
+  dual_exported_boundaries: 0,
+  par_fork_audit: par_fork_audit_summary_empty(),
+);
+
+/// Checks `@approx` and `@cryptosafe` safety invariants for one `ApproxMathPlan`.
+check_approx_plan_safety(zir: ZirModule, plan: ApproxMathPlan) -> #ok | #err(CodegenError) {
+  module_cs = zir.cryptosafe_funcs.len > 0;
+  res = match plan.op {
+    #remezPoly(_) -> #ok(true),
+    #pwlLut(_) -> #ok(true),
+    #newtonRefine(_) -> #ok(true),
+    #bilinear(b) -> {
+      is_fp = match bilinear_float_kind(b.kind) { #none -> false, _ -> true };
+      if is_fp && !b.approx_opt_in {
+        #err(
+          codegen_backend_err(
+            "strict IEEE float forbids bilinear kernel `" ++ plan.symbol ++ "` without @approx",
+          ),
+        )
+      } else { #ok(is_fp) }
+    },
+  };
+  match res {
+    #err(e) -> #err(e),
+    #ok(is_float_approx) -> if is_float_approx && (module_cs || plan.is_cryptosafe) {
+      #err(codegen_backend_err("@cryptosafe forbids @approx float kernel `" ++ plan.symbol ++ "`"))
+    } else { #ok },
+  }
+}
+
+/// Maps `X86IsaTier` to Shard-2 `TargetKind` for `audit_module_par_forks`.
+local s2_target_of_tier(tier: X86IsaTier) -> TargetKind = match tier {
+  #v4Plus -> #x8664Avx512,
+  _ -> #x8664Avx2,
+};
+
+/// Resolves the active `(X86IsaTier, available_mask)` for [zir] and [bundle] fail-closed.
+resolve_module_isa_tier(zir: ZirModule, bundle: BackendKernelBundle, host_mask: int) -> #ok((X86IsaTier, int))
+  | #err(CodegenError) {
+  avail = match bundle.feature_mask_override { #some(m) -> m, #none -> host_mask };
+  match bundle.requested_isa_tier {
+    #some(req) -> match validate_isa_tier_for_mask(req, avail) {
+      #err(e) -> #err(e),
+      #ok -> #ok((req, avail)),
+    },
+    #none -> if zir.cpu_tiers.len > 0 {
+      t0 = zir.cpu_tiers[0] else #outOfBounds -> cpu_tier_baseline(#x86_64);
+      #ok((active_x86_isa_tier(bitAnd(t0.req_mask, avail)), avail))
+    } else { #ok((active_x86_isa_tier(avail), avail)) },
+  }
+}
+
+/// Audits ISA gating, `@cryptosafe` safety, and `ParFork` policies for [bundle] against [zir].
+prepare_vec_backends_summary(zir: ZirModule, bundle: BackendKernelBundle, host_mask: int) -> #ok(
+  VecBackendSummary,
+)
+  | #err(CodegenError) {
+  match resolve_module_isa_tier(zir, bundle, host_mask) {
+    #err(e) -> #err(e),
+    #ok((tier, avail)) -> match audit_module_par_forks(zir, s2_target_of_tier(tier), bundle.no_speculate) {
+      #err(e) -> #err(e),
+      #ok(pf_audit) -> {
+        simd_err = loop i {
+          initial .err: #none | #some(CodegenError) = #none;
+          while i < bundle.simd_plans.len && match err { #none -> true, #some(_) -> false };
+          err' = match bundle.simd_plans[i] {
+            #outOfBounds -> #none,
+            sp -> match validate_simd_isa_gate(sp, tier, avail) {
+              #err(e) -> #some(e),
+              #ok -> if zir.cryptosafe_funcs.len > 0 {
+                is_fp = match simd_kernel_op_elem(sp.op) {
+                  #some(el) -> simd_elem_is_float(el),
+                  #none -> false,
+                };
+                if is_fp {
+                  #some(codegen_backend_err("@cryptosafe forbids float SIMD kernel `" ++ sp.symbol ++ "`"))
+                } else { #none }
+              } else { #none },
+            },
+          };
+        }.err;
+        match simd_err {
+          #some(e) -> #err(e),
+          #none -> validate_quant_and_approx_bundle(zir, bundle, tier, avail, pf_audit),
+        }
+      },
+    },
+  }
+}
+
+/// Completes quantization and `@approx` safety validation for [prepare_vec_backends_summary].
+local validate_quant_and_approx_bundle(
+  zir: ZirModule,
+  bundle: BackendKernelBundle,
+  tier: X86IsaTier,
+  avail: int,
+  pf_audit: ParForkAuditSummary,
+) -> #ok(VecBackendSummary) | #err(CodegenError) {
+  q_err = loop i {
+    initial .err: #none | #some(CodegenError) = #none;
+    while i < bundle.quant_plans.len && match err { #none -> true, #some(_) -> false };
+    err' = match bundle.quant_plans[i] {
+      #outOfBounds -> #none,
+      qp -> match validate_quant_isa_gate(qp.op, avail) { #err(e) -> #some(e), #ok -> #none },
+    };
+  }.err;
+  match q_err {
+    #some(e) -> #err(e),
+    #none -> {
+      a_err = loop i {
+        initial .err: #none | #some(CodegenError) = #none;
+        while i < bundle.approx_plans.len && match err { #none -> true, #some(_) -> false };
+        err' = match bundle.approx_plans[i] {
+          #outOfBounds -> #none,
+          ap -> match check_approx_plan_safety(zir, ap) { #err(e) -> #some(e), #ok -> #none },
+        };
+      }.err;
+      match a_err {
+        #some(e) -> #err(e),
+        #none -> #ok(
+          VecBackendSummary(
+            isa_tier: tier,
+            simd_kernels_lowered: bundle.simd_plans.len,
+            quant_kernels_lowered: bundle.quant_plans.len,
+            approx_kernels_lowered: bundle.approx_plans.len,
+            dual_niched_values: 0,
+            dual_witness_funcs: bundle.polymorphic_funcs.len,
+            dual_exported_boundaries: 0,
+            par_fork_audit: pf_audit,
+          ),
+        ),
+      }
+    },
+  }
+}

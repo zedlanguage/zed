@@ -83,7 +83,7 @@ is_callback_join_prim(op: PrimOp) -> bool = match op {
   _ -> false,
 };
 
-/// Looks up [NodeRemapInfo] attached to [nid] in [zir], or `#none`.
+/// Looks up `NodeRemapInfo` attached to [nid] in [zir], or `#none`.
 local remap_of_node(zir: ZirModule, nid: NodeId) -> NodeRemapInfo | #none {
   r = loop i {
     initial .hit: #none | #some(NodeRemapInfo) = #none;

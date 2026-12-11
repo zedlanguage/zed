@@ -1,0 +1,222 @@
+//! Unified Delta-Sync umbrella importing all 47 newly synced modules, `proof_taint_intrinsics`, and
+//! `pure_zed_dispatch` inside `zed/selfhost/codegen/` (`PortCaps = []`).
+
+import codegen.closure_gen_entry.{emit_direct_word_drops, expected_lambda_word_tag};
+
+import codegen.ffi_call.lower_ssa.{encode_ffi_desc, plan_foreign_import, sanitize_logical_lib_name};
+
+import codegen.ffi_export.c_lib_bridge.{emit_c_bridge_source, find_export_func_id, owned_param_mask};
+
+import codegen.ffi_export.c_lib_build.{c_library_config_new, is_static_library_path, plan_c_library_build};
+
+import codegen.gpu.dlpack.{
+  DLPACK_MAJOR_VERSION,
+  dl_device_type_code,
+  dl_dtype_code,
+  emit_dlpack_c_header,
+  verify_dlpack_c_abi_layout,
+};
+
+import codegen.gpu.dlpack_codec.{
+  build_dlpack_managed,
+  c_contiguous_strides,
+  encode_dlpack_words,
+  lookup_dlpack_descriptor_o1,
+  verify_dlpack_words,
+};
+
+import codegen.gpu.ozaki.{
+  compute_garner_inverses,
+  default_ozaki_int8_spec,
+  sku_accum_bits,
+  verify_ozaki_cert_with,
+};
+
+import codegen.gpu.quant.{
+  check_quant_policy,
+  decode_e8m0,
+  decode_fp8_e4m3fn,
+  dequantize_mxfp8_block32,
+  encode_e8m0,
+  encode_fp8_e4m3fn,
+  lookup_quant_carrier_o1,
+  pack_i4_pair,
+  quant_carrier_info,
+  quantize_mxfp8_block32,
+  unpack_i4,
+};
+
+import codegen.gpu.tiled.{emit_cuda_tiled_bundle, emit_spirv_tiled_shader, validate_kernel_spec};
+
+import codegen.gpu.tiled_cuda.{tiled_kernel_spec_default};
+
+import codegen.gpu.tiled_plan.{
+  arch_limits,
+  choose_bank_free_pad,
+  compute_occupancy,
+  plan_gemm_schedule,
+  smem_col_conflicts,
+};
+
+import codegen.gpu.tiled_spirv.{emit_spv_tiled_gemm};
+
+import codegen.gpu.vulkan_exec.{
+  check_spirv_header,
+  emit_zir_vulkan_host_source,
+  spirv_magic_bytes,
+  vulkan_launcher_path,
+};
+
+import codegen.keypath_ops.{
+  declare_keypath_rt_symbols,
+  emit_reindex_prim,
+  try_emit_keypath_prim,
+  zir_coll_depth,
+};
+
+import codegen.linalg.ir_dyn.{build_cross3_ir, build_cross7_ir, build_dyn_gemm_ir};
+
+import codegen.linalg.ir_dyn_solve.{build_dyn_solve_ir, eval_dyn_solve_ref};
+
+import codegen.linalg.lower_bridge.{find_linalg_tag, lower_linalg_tag_into_module, select_dyn_linalg_target};
+
+import codegen.linalg.rt_syms.{declare_linalg_rt_symbols, linalg_rt_symbol_specs};
+
+import codegen.pmu_ops.{
+  OP_HEAP_ALLOC_BYTES,
+  OP_PMU_OPEN,
+  declare_pmu_rt_symbols,
+  emit_port_call_with_pmu,
+  resolve_pmu_sync_spec,
+};
+
+import codegen.port_rt_symbols.{declare_port_rt_symbols, port_rt_symbol_specs};
+
+import codegen.proof_taint_intrinsics.{compute_native_intrinsic_calls, scalar_intrinsic_spec};
+
+import codegen.pure_zed_bridge.{
+  lower_zir_func_to_arm64_bridge,
+  lower_zir_func_to_wasm_bridge,
+  lower_zir_func_to_x64_bridge,
+  plan_gpu_bridge_specs,
+};
+
+import codegen.pure_zed_dispatch.{
+  dispatch_pure_zed_arm64,
+  dispatch_pure_zed_gpu,
+  dispatch_pure_zed_wasm,
+  dispatch_pure_zed_x64,
+  prepare_pure_zed_dispatch,
+  pure_zed_default_x64_mask,
+};
+
+import codegen.root_i64.{RootI64Graph, eval_root_i64_graph, lower_root_i64};
+
+import codegen.rt_archive_abi.{archive_abi_prefix};
+
+import codegen.rt_linalg.{OP_LINALG_DYN_GEMM, eval_cross3_f64, eval_dyn_gemm_f64, zed_jit_linalg_dyn_f64};
+
+import codegen.rt_linalg_buf.{read_mat_f64, write_mat_f64};
+
+import codegen.rt_par_fold.{
+  empty_bigint_word,
+  reduce_bigints_canonical_tree,
+  zed_jit_par_fold_bigint_fallback,
+};
+
+import codegen.rt_remap_nested.{flatten_nested_words, zed_jit_reindex_nested_owned};
+
+import codegen.rt_type_test.{zed_jit_type_test};
+
+import codegen.rt_type_test_ops.{index_node_offsets, matches_carrier};
+
+import codegen.ssa_dbsp.{dbsp_registered_symbol_names, declare_dbsp_rt_symbols, try_emit_dbsp_prim};
+
+import codegen.ssa_gen.{
+  coll_patch_symbol_for_flags,
+  retention_to_abi_tag_cap,
+  ssa_gen_symbol_count,
+  try_emit_gen_prim,
+};
+
+import codegen.ssa_gen_rt.{declare_gen_rt_symbols, gen_rt_symbol_specs};
+
+import codegen.ssa_memo.{
+  declare_memo_rt_symbols,
+  emit_memo_epilogue,
+  emit_memo_prologue,
+  memo_registered_symbol_names,
+};
+
+import codegen.ssa_par_fold.{declare_par_fold_rt_symbols, par_fold_rt_symbol_specs, try_emit_par_fold};
+
+import codegen.ssa_par_fork.{audit_module_par_forks, check_cryptosafe_par_fork, should_downgrade_spec_select};
+
+import codegen.ssa_persist_store.{declare_persist_store_symbols, emit_persist_store_op};
+
+import codegen.ssa_ports_ext.{emit_port_sync_op, resolve_port_sync_spec};
+
+import codegen.ssa_reactive.{
+  declare_reactive_rt_symbols,
+  emit_memo_checkpoint_lookup,
+  emit_static_lut_lookup,
+  encode_static_lut_bytes,
+};
+
+import codegen.ssa_resource.{declare_resource_rt_symbols, emit_resource_acquire, emit_resource_close};
+
+import codegen.ssa_rpc_split.{declare_rpc_split_rt_symbols, emit_rpc_call, emit_rpc_frame_encode};
+
+import codegen.ssa_rt_compile.{declare_r7_rt_symbols, emit_rt_compile, try_emit_r7_prim};
+
+import codegen.ssa_type_test.{emit_type_test_ssa};
+
+import codegen.ssa_user_grammar.{declare_user_grammar_symbols, try_emit_user_grammar_prim};
+
+import codegen.ssa_vec_backends.{
+  backend_kernel_bundle_empty,
+  check_approx_plan_safety,
+  prepare_vec_backends_summary,
+};
+
+import codegen.ssa_vec_backends.isa_gate.{
+  active_x86_isa_tier,
+  isa_tier_supported,
+  quant_isa_gate_ok,
+  validate_isa_tier_for_mask,
+  validate_quant_isa_gate,
+  validate_simd_isa_gate,
+};
+
+import codegen.tail_borrow.{
+  can_direct_tail_call,
+  can_indirect_tail_call,
+  select_unopt_repr,
+  tail_borrow_plan_build,
+};
+
+import codegen.tail_return_call.{
+  emit_direct_tail_return_call,
+  find_drop_pos,
+  func_tail_sig,
+  init_borrowed_flags_from_mask,
+};
+
+import codegen.tail_return_indirect.{emit_c_closure_wrapper, emit_indirect_apply, emit_indirect_tail_call};
+
+/// Returns the deterministic smoke checksum verifying all synced delta-sync codegen subsystems load cleanly.
+delta_sync_smoke_checksum() -> int {
+  c1 = port_rt_symbol_specs().len;
+  c2 = gen_rt_symbol_specs().len;
+  c3 = dbsp_registered_symbol_names().len;
+  c4 = memo_registered_symbol_names().len;
+  c5 = linalg_rt_symbol_specs().len;
+  c6 = par_fold_rt_symbol_specs().len;
+  c7 = ssa_gen_symbol_count();
+  c8 = lookup_dlpack_descriptor_o1(5);
+  c9 = lookup_quant_carrier_o1(11);
+  c10 = if DLPACK_MAJOR_VERSION == 1 && OP_PMU_OPEN == 90 && OP_HEAP_ALLOC_BYTES == 94 { 1 } else { 0 };
+  c11 = if OP_LINALG_DYN_GEMM == 1 && pure_zed_default_x64_mask() > 0 { 1 } else { 0 };
+  c12 = archive_abi_prefix().byte_len;
+  c1 + c2 + c3 + c4 + c5 + c6 + c7 + c8 + c9 + c10 + c11 + (if c12 > 100 then 1 else 0)
+}

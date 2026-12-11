@@ -63,7 +63,7 @@ local hash_layout_attr(h: Hasher, attr: LayoutAttr) -> Hasher = hash_opt_u32(
   attr.min_align,
 );
 
-/// Hashes a [TypeLayout] header into [h] matching `c_abi::emit::hash_layout_header` bit-for-bit.
+/// Hashes a [TypeLayout] header into [h0] matching `c_abi::emit::hash_layout_header` bit-for-bit.
 local hash_layout_header(h0: Hasher, lay: TypeLayout) -> Hasher {
   h1 = h0
     .write_u64(lay.size)

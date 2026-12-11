@@ -241,7 +241,7 @@ local place_normal_offset(field: CFieldDef, eff_align: int, cur_offset: int) -> 
   }
 }
 
-/// Places one field into [st] with solved field layout [flay].
+/// Places one field into `st0` with solved field layout [flay].
 local place_struct_field(
   spec: TargetAbiSpec,
   arena: CTypeArena,

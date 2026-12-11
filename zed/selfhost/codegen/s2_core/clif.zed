@@ -173,7 +173,7 @@ sim_replace_obj(h: SimHeap, w: Word, obj: SimObj) -> SimHeap {
   }
 }
 
-/// Collects direct child [Word] references owned by [obj] for iterative RC teardown.
+/// Collects direct child `Word` references owned by [obj] for iterative RC teardown.
 local sim_obj_children(obj: SimObj) -> [Word] {
   empty: [Word] = [];
   match obj {

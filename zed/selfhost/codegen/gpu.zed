@@ -16,6 +16,65 @@ type GpuTarget = #cuda | #spirv;
 /// Pure-Zed GPU lowering error variants.
 type GpuLowerError = #invalid(Utf8String) | #certMismatch;
 
+/// Verified placement metadata bridged from `PlacementPlan` into CUDA/SPIR-V GPU lowering.
+struct GpuPlacementMetadata {
+  gpu_offloaded_values: int,
+  max_antichain_width: int,
+  estimated_makespan_us: int,
+  wavefront_schedule_ids: [int],
+  plan_digest: [int],
+}
+
+/// Returns a default zero-initialized [GpuPlacementMetadata].
+gpu_placement_metadata_default() -> GpuPlacementMetadata = GpuPlacementMetadata(
+  gpu_offloaded_values: 0,
+  max_antichain_width: 0,
+  estimated_makespan_us: 0,
+  wavefront_schedule_ids: [],
+  plan_digest: [],
+);
+
+/// Strict IEEE-754 GLSL 450 software arithmetic helpers ensuring `0.0 / 0.0 -> qNaN` on Vulkan drivers.
+spirv_ieee_ops_preamble() -> Utf8String {
+  "double zed_qnan64() { return int64BitsToDouble(int64_t(0x7ff8000000000000UL)); }\n"
+    ++ "double zed_ieee_div64(double a, double b) {\n"
+    ++ "  uint64_t ab = uint64_t(doubleBitsToInt64(a)), bb = uint64_t(doubleBitsToInt64(b));\n"
+    ++ "  bool az = (ab & 0x7fffffffffffffffUL) == 0UL, bz = (bb & 0x7fffffffffffffffUL) == 0UL;\n"
+    ++ "  if (az && bz) return zed_qnan64();\n  precise double r = a / b; return r;\n}\n"
+}
+
+/// Lowers [prog] with [placement] metadata, rejecting `@cryptosafe` GPU kernel offload fail-closed.
+lower_gpu_with_placement(
+  prog: GpuProgram,
+  atoms: AtomTable,
+  target: GpuTarget,
+  is_cryptosafe: bool,
+  placement: GpuPlacementMetadata,
+  cert_bytes: [int],
+  expected_cert: [int],
+) -> #ok(Utf8String) | #err(GpuLowerError) {
+  if is_cryptosafe && placement.gpu_offloaded_values > 0 {
+    #err(#invalid("cryptosafe module forbids GPU kernel offload in placement metadata"))
+  } else {
+    match lower_gpu_program(prog, atoms, target, cert_bytes, expected_cert) {
+      #err(e) -> #err(e),
+      #ok(body) -> {
+        hdr = "// zed-gpu-placement: offloaded="
+          ++ fmt_int(placement.gpu_offloaded_values)
+          ++ " width="
+          ++ fmt_int(placement.max_antichain_width)
+          ++ " makespan_us="
+          ++ fmt_int(placement.estimated_makespan_us)
+          ++ " wavefronts="
+          ++ fmt_int(placement.wavefront_schedule_ids.len)
+          ++ "\n";
+        ieee = if target == #spirv then spirv_ieee_ops_preamble() else "";
+        #ok(hdr ++ ieee ++ body)
+      },
+    }
+  }
+}
+
 /// Validates a CUDA target architecture string (must match `sm_<digits>`).
 validate_cuda_arch(arch: Utf8String) -> #ok | #err(GpuLowerError) {
   if !str_starts_with(arch, "sm_") || arch.byte_len <= 3 {

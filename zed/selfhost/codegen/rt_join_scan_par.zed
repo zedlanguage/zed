@@ -35,13 +35,13 @@ type BlellochOp = #add | #mul | #min | #max | #bitXor;
 /// - [workers]: Configured heartbeat worker count.
 struct BlellochScanStats { len: int, tree_split: int, workers: int }
 
-/// Computes calibrated [HeartbeatConfig] for a Blelloch scan over [len] elements.
+/// Computes calibrated `HeartbeatConfig` for a Blelloch scan over [len] elements.
 ///
 /// ## Params
 /// - [len]: Input sequence length.
 ///
 /// ## Returns
-/// Validated [HeartbeatConfig].
+/// Validated `HeartbeatConfig`.
 scan_scheduler_config(len: int) -> HeartbeatConfig {
   workers = if len >= 1024 then 4 else if len >= 64 then 2 else 1;
   heartbeat_config_manual(workers, 100000)

@@ -18,6 +18,8 @@ import codegen.s3_core.error.{CodegenError, codegen_backend_err};
 
 import codegen.s3_core.opt_plan.{ModuleOptPlan, module_opt_plan_repr};
 
+import codegen.ssa_ports_ext.{emit_port_sync_op};
+
 import codegen.ssa_share.{ShareLowerIndex, emit_port_promotions, share_rc_dec_sym};
 
 import ds.id.{u32_max};
@@ -32,7 +34,9 @@ import zir.ir_ids.{ValueId};
 
 import zir.ir_ops.{PortOp};
 
-/// Translates a runtime `Word` from `zed-rt` builtin atoms into the module's [AtomTable].
+import zir.port_ops.{port_sync_op_code};
+
+/// Translates a runtime `Word` from `zed-rt` builtin atoms into the module's `AtomTable`.
 ///
 /// ## Params
 /// - [f]: Function builder.
@@ -42,7 +46,7 @@ import zir.ir_ops.{PortOp};
 ///
 /// ## Returns
 /// Pair `(updated_func, (translated_tag, translated_payload))`.
-local translate_port_word(f: IrFunc, atoms_reg: int, wt: int, wp: int) -> (IrFunc, (int, int)) {
+translate_port_word(f: IrFunc, atoms_reg: int, wt: int, wp: int) -> (IrFunc, (int, int)) {
   p = ir_emit_inst(f, "call", #i64, [atoms_reg, wt, wp], 0, "zed_jit_translate_port_word", 2);
   (f1, rs) = p;
   (f1, (rs[0] else #outOfBounds -> 0, rs[1] else #outOfBounds -> 0))
@@ -121,6 +125,8 @@ local emit_port_push(
   umax = u32_max();
   sym_opt: #none | #some(Utf8String) = if port.raw == atoms.stderr_port {
     #some("zed_rt_port_stderr_write")
+  } else if atoms.log_port != umax && port.raw == atoms.log_port {
+    #some("zed_rt_port_log_write")
   } else if atoms.stdout_port == umax || port.raw == atoms.stdout_port || port.raw == atoms.stdio_port {
     #some("zed_rt_port_stdout_write")
   } else { #none };
@@ -160,7 +166,7 @@ local emit_port_push(
 /// - [ctx_reg]: Runtime context register.
 /// - [atoms_reg]: Atom table pointer register.
 /// - [port]: Target port symbol.
-/// - [op]: [PortOp] kind.
+/// - [op]: `PortOp` kind.
 /// - [inputs]: Node input `ValueId`s.
 /// - [outputs]: Node output `ValueId`s.
 ///
@@ -184,49 +190,63 @@ emit_port_call(
   match op {
     #read -> emit_port_read(f, opt, atoms, ctx_reg, atoms_reg, port, outputs),
     #push -> emit_port_push(f, zir, share, atoms, vmap, ctx_reg, port, inputs),
-    #sync -> {
-      bad_sync = atoms.clock_port != umax
-        && port.raw != atoms.clock_port
-        && port.raw != atoms.stdio_port
-        && port.raw != atoms.stderr_port
-        && port.raw != atoms.stdout_port;
-      if bad_sync {
-        #err(codegen_backend_err("unsupported PortOp::Sync target port " ++ int_dec_str(port.raw)))
-      } else {
-        p1 = ir_emit_inst(f, "call", #i64, [ctx_reg], 0, "zed_rt_port_clock_monotonic_ns", 2);
-        (f1, rs) = p1;
-        f2 = emit_port_promotions(f1, share, vmap, ctx_reg, inputs);
-        f3 = loop i {
-          initial .cur = f2;
-          while i + 1 < inputs.len;
-          iv = inputs[i + 1] else #outOfBounds -> -1;
-          sv = match func_val_map_get(vmap, iv) { #some(v) -> v, #none -> #unit };
-          pw = box_to_word_ir(cur, sv);
-          (fa, wp) = pw;
-          (wt, wp_r) = wp;
-          cur' = ir_emit0(fa, "call", #i64, [ctx_reg, wt, wp_r], 0, share_rc_dec_sym(share, zir, iv));
-        }.cur;
-        pt = translate_port_word(f3, atoms_reg, rs[0] else #outOfBounds -> 0, rs[1] else #outOfBounds -> 0);
-        (f4, tw) = pt;
-        (r0, r1) = tw;
-        if outputs.len <= 1 {
-          f5 = ir_emit0(f4, "call", #i64, [ctx_reg, r0, r1], 0, "zed_rt_dec_rc_atomic");
-          #ok((f5, [#unit]))
+    #sync -> match port_sync_op_code(zir, inputs) {
+      #some(sub_op) -> emit_port_sync_op(
+        f,
+        zir,
+        opt,
+        share,
+        vmap,
+        ctx_reg,
+        atoms_reg,
+        sub_op,
+        inputs,
+        outputs,
+      ),
+      #none -> {
+        bad_sync = atoms.clock_port != umax
+          && port.raw != atoms.clock_port
+          && port.raw != atoms.stdio_port
+          && port.raw != atoms.stderr_port
+          && port.raw != atoms.stdout_port;
+        if bad_sync {
+          #err(codegen_backend_err("unsupported PortOp::Sync target port " ++ int_dec_str(port.raw)))
         } else {
-          res = loop i {
-            initial .cur = f4;
-            initial .outs: [SsaVal] = [#unit];
-            while i + 1 < outputs.len;
-            ov = outputs[i + 1] else #outOfBounds -> 0;
-            rp: ValRepr = module_opt_plan_repr(opt, ov);
-            pu = unbox_from_word_ir(cur, r0, r1, rp);
-            (fn, sv) = pu;
-            cur' = fn;
-            outs' = outs.push(sv);
-          };
-          #ok((res.cur, res.outs))
+          p1 = ir_emit_inst(f, "call", #i64, [ctx_reg], 0, "zed_rt_port_clock_monotonic_ns", 2);
+          (f1, rs) = p1;
+          f2 = emit_port_promotions(f1, share, vmap, ctx_reg, inputs);
+          f3 = loop i {
+            initial .cur = f2;
+            while i + 1 < inputs.len;
+            iv = inputs[i + 1] else #outOfBounds -> -1;
+            sv = match func_val_map_get(vmap, iv) { #some(v) -> v, #none -> #unit };
+            pw = box_to_word_ir(cur, sv);
+            (fa, wp) = pw;
+            (wt, wp_r) = wp;
+            cur' = ir_emit0(fa, "call", #i64, [ctx_reg, wt, wp_r], 0, share_rc_dec_sym(share, zir, iv));
+          }.cur;
+          pt = translate_port_word(f3, atoms_reg, rs[0] else #outOfBounds -> 0, rs[1] else #outOfBounds -> 0);
+          (f4, tw) = pt;
+          (r0, r1) = tw;
+          if outputs.len <= 1 {
+            f5 = ir_emit0(f4, "call", #i64, [ctx_reg, r0, r1], 0, "zed_rt_dec_rc_atomic");
+            #ok((f5, [#unit]))
+          } else {
+            res = loop i {
+              initial .cur = f4;
+              initial .outs: [SsaVal] = [#unit];
+              while i + 1 < outputs.len;
+              ov = outputs[i + 1] else #outOfBounds -> 0;
+              rp: ValRepr = module_opt_plan_repr(opt, ov);
+              pu = unbox_from_word_ir(cur, r0, r1, rp);
+              (fn, sv) = pu;
+              cur' = fn;
+              outs' = outs.push(sv);
+            };
+            #ok((res.cur, res.outs))
+          }
         }
-      }
+      },
     },
   }
 }

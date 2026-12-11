@@ -97,11 +97,11 @@ share_roots_has_raw_ids(roots: ShareRoots) -> bool {
 /// Remaps `roots.parallel_funcs` through [func_remap] in `O(|funcs|)`.
 ///
 /// ## Params
-/// - [roots]: Source [ShareRoots].
+/// - [roots]: Source `ShareRoots`.
 /// - [func_remap]: Dense remap table.
 ///
 /// ## Returns
-/// Remapped [ShareRoots].
+/// Remapped `ShareRoots`.
 remap_share_roots(roots: ShareRoots, func_remap: [OptInt]) -> ShareRoots {
   fids = share_id_set_sorted(roots.parallel_funcs);
   pf = loop i {
@@ -122,12 +122,12 @@ remap_share_roots(roots: ShareRoots, func_remap: [OptInt]) -> ShareRoots {
   )
 }
 
-/// Remaps optional [FuelLimits] and [ShareRoots] across defensive tree-shaking compaction.
+/// Remaps optional [FuelLimits] and `ShareRoots` across defensive tree-shaking compaction.
 ///
 /// ## Params
 /// - [shake_remap]: Optional dense remap table.
 /// - [fuel_limits]: Optional [FuelLimits].
-/// - [share_roots]: Optional [ShareRoots].
+/// - [share_roots]: Optional `ShareRoots`.
 ///
 /// ## Returns
 /// Pair `(remapped_fuel, remapped_share)`.
@@ -192,7 +192,7 @@ local plan_apply_verify_rc(m: ZirModule) -> #ok((ZirModule, ModuleRcPlan)) | #er
 /// - [m]: Shaken ZIR module.
 ///
 /// ## Returns
-/// Updated [ZirModule].
+/// Updated `ZirModule`.
 local reset_alias_facts(m: ZirModule) -> ZirModule {
   efs = loop i {
     initial .out: [EdgeFact] = [];
@@ -337,7 +337,7 @@ run_prepare_module(zir: ZirModule, rc_plan: ModuleRcPlan, allow_shake: bool) -> 
 /// - [prepared]: Base [PreparedModule].
 /// - [widened_zir]: Optional fuel-widened ZIR module.
 /// - [remapped_fuel]: Optional remapped [FuelLimits].
-/// - [remapped_share]: Optional remapped [ShareRoots].
+/// - [remapped_share]: Optional remapped `ShareRoots`.
 struct PreparedCodegen {
   prepared: PreparedModule,
   widened_zir: #none | #some(ZirModule),
@@ -345,13 +345,13 @@ struct PreparedCodegen {
   remapped_share: #none | #some(ShareRoots),
 }
 
-/// Returns the active [ZirModule] from [pc] (fuel-widened if present).
+/// Returns the active `ZirModule` from [pc] (fuel-widened if present).
 ///
 /// ## Params
 /// - [pc]: Prepared codegen state.
 ///
 /// ## Returns
-/// Active [ZirModule].
+/// Active `ZirModule`.
 prepared_codegen_zir(pc: PreparedCodegen) -> ZirModule = match pc.widened_zir {
   #some(z) -> z,
   #none -> pc.prepared.zir,

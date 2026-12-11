@@ -294,12 +294,12 @@ local plan_fork(
   }
 }
 
-/// Plans structured Wasm32 control-flow work items for one control [NodeKind].
+/// Plans structured Wasm32 control-flow work items for one control `NodeKind`.
 ///
 /// ## Params
 /// - [zir]: ZIR module.
 /// - [id]: Node ID.
-/// - [kind]: Control [NodeKind].
+/// - [kind]: Control `NodeKind`.
 /// - [a]: Node inputs.
 /// - [out]: Node outputs.
 ///

@@ -35,20 +35,53 @@ safe_cc_path(path: Utf8String) -> Utf8String {
   if str_starts_with(path, "-") then "./" ++ path else path
 }
 
-/// Builds the exact ordered `cc` linker argument vector matching `lld_link.rs::build_link_args`.
-build_link_args(cfg: LinkConfig, tmp_obj: Utf8String, archive_path: Utf8String) -> [Utf8String] {
+/// Builds the exact ordered `cc` linker argument vector including explicit [native_libs].
+build_link_args_with_libs(
+  cfg: LinkConfig,
+  tmp_obj: Utf8String,
+  archive_path: Utf8String,
+  native_libs: [Utf8String],
+) -> [Utf8String] {
   a0: [Utf8String] = match cfg.linker { #lld -> ["-fuse-ld=lld", "-Wl,--icf=safe"], #systemDriver -> [] };
   a1 = a0.push("-Wl,--gc-sections").push("-Wl,--as-needed");
   a2 = if cfg.strip then a1.push("-Wl,--strip-all") else a1;
-  a2
-    .push(safe_cc_path(tmp_obj))
-    .push(safe_cc_path(archive_path))
-    .push("-lpthread")
-    .push("-ldl")
-    .push("-lm")
-    .push("-o")
-    .push(safe_cc_path(cfg.output_path))
+  a3 = a2.push(safe_cc_path(tmp_obj)).push(safe_cc_path(archive_path));
+  a4 = loop i {
+    initial .acc = a3;
+    while i < native_libs.len;
+    acc' = acc.push(safe_cc_path(native_libs[i] else #outOfBounds -> ""));
+  }.acc;
+  a4.push("-lpthread").push("-ldl").push("-lm").push("-o").push(safe_cc_path(cfg.output_path))
 }
+
+/// Validates [native_libs] paths fail-closed (rejecting empty strings and ASCII control bytes).
+validate_native_lib_paths(native_libs: [Utf8String]) -> #ok | #err(Utf8String) {
+  bad = loop i {
+    initial .err = "";
+    while i < native_libs.len && err == "";
+    raw = native_libs[i] else #outOfBounds -> "";
+    ctrl = raw.byte_len == 0
+      || loop j {
+        initial .hit = false;
+        while j < raw.byte_len && !hit;
+        b = raw.byte_at(j) else #outOfBounds -> 0;
+        if b < 32 || b == 127 {
+          hit' = true;
+        };
+      }.hit;
+    if ctrl {
+      err' = "invalid native library path `" ++ raw ++ "`";
+    };
+  }.err;
+  if bad != "" then #err(bad) else #ok
+}
+
+/// Builds the exact ordered `cc` linker argument vector matching `lld_link.rs::build_link_args`.
+build_link_args(
+  cfg: LinkConfig,
+  tmp_obj: Utf8String,
+  archive_path: Utf8String,
+) -> [Utf8String] = build_link_args_with_libs(cfg, tmp_obj, archive_path, []);
 
 /// Builds a pure-Zed [LinkInvocationPlan] pairing [obj], [cfg], and [archive].
 plan_link_executable(

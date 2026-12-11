@@ -100,7 +100,7 @@ local probe_rt_part_a(at: AtomTable) -> (RtHeap, int) {
 /// Runs `PMap`, `PSet`, `Range`, `Discard`, `Remap`, `PamSeq`, `Join`, and `PrefixScan` checks.
 ///
 /// ## Params
-/// - [heap]: Active [RtHeap].
+/// - [heap]: Active `RtHeap`.
 /// - [at]: Default [AtomTable].
 ///
 /// ## Returns

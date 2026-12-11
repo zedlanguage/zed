@@ -41,7 +41,7 @@ import zir.ir_ops.{ConstVal, ElseArm, ForkMode, IdSpan, NodeKind};
 
 import zir.rc_model.{ModuleRcPlan, rc_plan_region};
 
-/// Encodes a ZIR [ConstVal] literal into a tagged 2-word [MlirArg].
+/// Encodes a ZIR `ConstVal` literal into a tagged 2-word [MlirArg].
 mlir_literal(c: ConstVal) -> #ok(MlirArg) | #err(MlirLowerError) {
   match c {
     #int(i) -> if fits_i64(i) then #ok(#word(0, i)) else #err(#invalid("integer exceeds i64")),

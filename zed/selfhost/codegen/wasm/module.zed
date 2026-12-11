@@ -186,7 +186,7 @@ local emit_main_args(names: StringInterner, host: WasmHost) -> Utf8String {
 /// Emits the exported `main` ABI wrapper matching Rust `wasm::module::export`.
 ///
 /// ## Params
-/// - [ty]: Entry return [ZirType].
+/// - [ty]: Entry return `ZirType`.
 ///
 /// ## Returns
 /// `#ok(wat_text)` or `#err(WasmLowerError)`.
@@ -222,7 +222,7 @@ local emit_export(ty: ZirType) -> #ok(Utf8String) | #err(WasmLowerError) {
 ///
 /// ## Params
 /// - [cli]: Whether entry takes `MainArgs`.
-/// - [ty]: Entry return [ZirType].
+/// - [ty]: Entry return `ZirType`.
 ///
 /// ## Returns
 /// `#ok(wat_text)` or `#err(WasmLowerError)`.

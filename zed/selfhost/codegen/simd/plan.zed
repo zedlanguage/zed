@@ -36,7 +36,7 @@ import rt.word_atoms.{i64_to_u64_bits};
 /// - [op]: Lowered SIMD / `FastDiv` / bounds kernel operation.
 /// - [is_cryptosafe]: Whether `@cryptosafe` constant-time rules apply.
 /// - [is_affine_layout]: `true` iff backing storage obeys `is_affine == true`.
-/// - [plan_digest]: Deterministic 32-byte BLAKE3 [Digest].
+/// - [plan_digest]: Deterministic 32-byte BLAKE3 `Digest`.
 struct SimdKernelPlan {
   symbol: Utf8String,
   target: TargetKind,
@@ -98,11 +98,11 @@ local check_symbol(sym: Utf8String) -> #ok | #err(SimdLowerError) {
 /// Folds [op] into framed BLAKE3 [h] matching Rust `hash_simd_op` byte-for-byte.
 ///
 /// ## Params
-/// - [h]: Active framed [Hasher].
+/// - [h]: Active framed `Hasher`.
 /// - [op]: Kernel operation.
 ///
 /// ## Returns
-/// Updated [Hasher].
+/// Updated `Hasher`.
 local hash_simd_op(h: Hasher, op: SimdKernelOp) -> Hasher = match op {
   #mapAffine(elem, scale_bits, bias_bits, tail) -> h
     .write_bytes([1, simd_elem_tag(elem), simd_tail_mode_tag(tail)])

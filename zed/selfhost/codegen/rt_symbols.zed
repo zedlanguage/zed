@@ -2,7 +2,31 @@
 //!
 //! Mirrors: crates/zed-codegen/src/rt_symbols.rs
 
+import codegen.keypath_ops.{KeypathRtSymbols, declare_keypath_rt_symbols};
+
+import codegen.linalg.rt_syms.{LinalgRtSymbols, declare_linalg_rt_symbols};
+
+import codegen.pmu_ops.{PmuRtSymbols, declare_pmu_rt_symbols};
+
+import codegen.port_rt_symbols.{PortRtSymbols, declare_port_rt_symbols};
+
 import codegen.s3_core.clif_ir.{IrModule, IrSig, IrType, ir_module_declare_func};
+
+import codegen.ssa_dbsp.{DbspRtSymbols, declare_dbsp_rt_symbols};
+
+import codegen.ssa_gen_rt.{GenRtSymbols, declare_gen_rt_symbols};
+
+import codegen.ssa_memo.{MemoRtSymbols, declare_memo_rt_symbols};
+
+import codegen.ssa_par_fold.{ParFoldRtSymbols, declare_par_fold_rt_symbols};
+
+import codegen.ssa_reactive.{ReactiveRtSymbols, declare_reactive_rt_symbols};
+
+import codegen.ssa_resource.{ResourceRtSymbols, declare_resource_rt_symbols};
+
+import codegen.ssa_rpc_split.{RpcSplitRtSymbols, declare_rpc_split_rt_symbols};
+
+import codegen.ssa_rt_compile.{R7RtSymbols, declare_r7_rt_symbols};
 
 import codegen.str_ops.{StrRtSymbols, declare_str_rt_symbols};
 
@@ -70,7 +94,24 @@ struct RtSymbols {
   write_hole_slot: int,
   par_bool_run: int,
   par_bool_combine_full_scan: int,
+  codec_apply: int,
+  cpu_features_mask: int,
+  tls_match_hostname: int,
+  tls_verify_chain: int,
+  tls_seal_record: int,
   str_syms: StrRtSymbols,
+  ports: PortRtSymbols,
+  keypath: KeypathRtSymbols,
+  par_fold: ParFoldRtSymbols,
+  pmu: PmuRtSymbols,
+  reactive: ReactiveRtSymbols,
+  dbsp: DbspRtSymbols,
+  memo: MemoRtSymbols,
+  rpc_split: RpcSplitRtSymbols,
+  resource: ResourceRtSymbols,
+  gen_ops: GenRtSymbols,
+  r7: R7RtSymbols,
+  linalg: LinalgRtSymbols,
   total_declared: int,
 }
 
@@ -142,92 +183,164 @@ rt_core_symbol_specs() -> [(Utf8String, [IrType], [IrType])] {
     ("zed_jit_write_hole_slot_owned", [#i64, #i64, #i64, #i64, #i64, #i64, #i64, #i64], v0),
     ("zed_rt_par_bool_run", [#i64, #i8, #i64, #i64], w),
     ("zed_rt_par_bool_combine_full_scan", [#i64, #i8, #i64, #i64], w),
+    ("zed_rt_codec_apply", [#i64, #i32, #i32, #i32, #i64, #i64, #i64, #i64, #i64, #i64], w),
+    ("zed_rt_cpu_features_mask", v0, [#i64]),
+    ("zed_rt_tls_match_hostname", [#i64, #i64, #i64, #i64, #i64], w),
+    ("zed_rt_tls_verify_chain", [#i64, #i64, #i64, #i64, #i64, #i64, #i64, #i64], w),
+    ("zed_rt_tls_seal_record", [#i64, #i64, #i64, #i64, #i64, #i64, #i64, #i64], w),
   ]
 }
 
-/// Declares every core and string runtime symbol in [m], returning `(updated_module, RtSymbols)`.
-///
-/// ## Params
-/// - [m]: Target [IrModule].
-///
-/// ## Returns
-/// Pair `(updated_module, RtSymbols)`.
-declare_rt_symbols(m: IrModule) -> (IrModule, RtSymbols) {
-  specs = rt_core_symbol_specs();
+/// Declares the core runtime symbol table [specs] inside [m], returning `(updated_module, ids)`.
+local declare_core_specs(m: IrModule, specs: [(Utf8String, [IrType], [IrType])]) -> (IrModule, [int]) {
   r = loop i {
     initial .mc = m;
     initial .ids: [int] = [];
     while i < specs.len;
-    sp = specs[i] else #outOfBounds -> ("", [], []);
-    (name, ps, rs) = sp;
-    p = ir_module_declare_func(mc, name, IrSig(params: ps, returns: rs), false);
-    (m2, fid) = p;
+    name, ps, rs = specs[i] else #outOfBounds -> ("", [], []);
+    m2, fid = ir_module_declare_func(mc, name, IrSig(params: ps, returns: rs), false);
     mc' = m2;
     ids' = ids.push(fid);
   };
-  ps = declare_str_rt_symbols(r.mc);
-  (m_fin, str_syms) = ps;
-  g = (k: int) -> r.ids[k] else #outOfBounds -> 0;
-  syms = RtSymbols(
-    inc_rc: g(0),
-    dec_rc: g(1),
-    promote_rc_atomic: g(2),
-    inc_rc_atomic: g(3),
-    dec_rc_atomic: g(4),
-    stack_enter: g(5),
-    stack_leave: g(6),
-    fuel_enter: g(7),
-    fuel_exit: g(8),
-    str_new: g(9),
-    str_concat: g(10),
-    closure_fn_ptr: g(11),
-    closure_capture: g(12),
-    port_stdout: g(13),
-    port_stderr: g(14),
-    port_stdin: g(15),
-    port_clock: g(16),
-    port_clock_now: g(17),
-    tuple_new: g(18),
-    tuple_reuse: g(19),
-    tuple_get: g(20),
-    array_new: g(21),
-    array_reuse: g(22),
-    array_get: g(23),
-    array_get_unchecked: g(24),
-    array_slice: g(25),
-    len: g(26),
-    atom_wrap: g(27),
-    atom_wrap_reuse: g(28),
-    atom_tag: g(29),
-    atom_payload: g(30),
-    atom_is: g(31),
-    user_atom_id: g(32),
-    closure_new: g(33),
-    closure_reuse: g(34),
-    drop_words: g(35),
-    const_bigint: g(36),
-    const_rat: g(37),
-    const_bytes: g(38),
-    const_str: g(39),
-    prim_unary: g(40),
-    prim_binary: g(41),
-    i64_div_euclid: g(42),
-    i64_rem_pos: g(43),
-    record_make: g(44),
-    record_get: g(45),
-    record_with: g(46),
-    record_take: g(47),
-    tuple_take: g(48),
-    record_refill: g(49),
-    tuple_refill: g(50),
-    drop_residual: g(51),
-    translate_port_word: g(52),
-    box_alloc_zeroed: g(53),
-    write_hole_slot: g(54),
-    par_bool_run: g(55),
-    par_bool_combine_full_scan: g(56),
-    str_syms:,
-    total_declared: specs.len + 17,
-  );
-  (m_fin, syms)
+  (r.mc, r.ids)
 }
+
+/// Internal bundle of declared subsystem symbol tables for compact [RtSymbols] assembly.
+local struct RtSubTables {
+  str_syms: StrRtSymbols,
+  ports: PortRtSymbols,
+  keypath: KeypathRtSymbols,
+  par_fold: ParFoldRtSymbols,
+  pmu: PmuRtSymbols,
+  reactive: ReactiveRtSymbols,
+  dbsp: DbspRtSymbols,
+  memo: MemoRtSymbols,
+  rpc_split: RpcSplitRtSymbols,
+  resource: ResourceRtSymbols,
+  gen_ops: GenRtSymbols,
+  r7: R7RtSymbols,
+  linalg: LinalgRtSymbols,
+  total_declared: int,
+}
+
+/// Declares every core, port, PMU, DBSP, memo, RPC, resource, gen, R7, linalg, and string symbol in [m].
+///
+/// ## Params
+/// - [m]: Target `IrModule`.
+///
+/// ## Returns
+/// Pair `(updated_module, RtSymbols)`.
+declare_rt_symbols(m: IrModule) -> (IrModule, RtSymbols) {
+  m0, ids = declare_core_specs(m, rt_core_symbol_specs());
+  m1, str_syms = declare_str_rt_symbols(m0);
+  m2, ports = declare_port_rt_symbols(m1);
+  m3, keypath = declare_keypath_rt_symbols(m2);
+  m4, par_fold = declare_par_fold_rt_symbols(m3);
+  m5, pmu = declare_pmu_rt_symbols(m4);
+  m6, reactive = declare_reactive_rt_symbols(m5);
+  m7, dbsp = declare_dbsp_rt_symbols(m6);
+  m8, memo = declare_memo_rt_symbols(m7);
+  m9, rpc_split = declare_rpc_split_rt_symbols(m8);
+  m10, resource = declare_resource_rt_symbols(m9);
+  m11, gen_ops = declare_gen_rt_symbols(m10);
+  m12, r7 = declare_r7_rt_symbols(m11);
+  m_fin, linalg = declare_linalg_rt_symbols(m12);
+  g = (k: int) -> ids[k] else #outOfBounds -> 0;
+  subs = RtSubTables(
+    str_syms:,
+    ports:,
+    keypath:,
+    par_fold:,
+    pmu:,
+    reactive:,
+    dbsp:,
+    memo:,
+    rpc_split:,
+    resource:,
+    gen_ops:,
+    r7:,
+    linalg:,
+    total_declared: m_fin.decls.len,
+  );
+  (m_fin, build_rt_symbols_struct(g, subs))
+}
+
+/// Assembles [RtSymbols] from core lookup [g] and subsystem bundle [s].
+local build_rt_symbols_struct(g: int -> int, s: RtSubTables) -> RtSymbols = RtSymbols(
+  inc_rc: g(0),
+  dec_rc: g(1),
+  promote_rc_atomic: g(2),
+  inc_rc_atomic: g(3),
+  dec_rc_atomic: g(4),
+  stack_enter: g(5),
+  stack_leave: g(6),
+  fuel_enter: g(7),
+  fuel_exit: g(8),
+  str_new: g(9),
+  str_concat: g(10),
+  closure_fn_ptr: g(11),
+  closure_capture: g(12),
+  port_stdout: s.ports.stdout_write,
+  port_stderr: s.ports.stderr_write,
+  port_stdin: s.ports.stdin_read_line,
+  port_clock: s.ports.clock_monotonic_ns,
+  port_clock_now: s.ports.clock_now,
+  tuple_new: g(18),
+  tuple_reuse: g(19),
+  tuple_get: g(20),
+  array_new: g(21),
+  array_reuse: g(22),
+  array_get: g(23),
+  array_get_unchecked: g(24),
+  array_slice: g(25),
+  len: g(26),
+  atom_wrap: g(27),
+  atom_wrap_reuse: g(28),
+  atom_tag: g(29),
+  atom_payload: g(30),
+  atom_is: g(31),
+  user_atom_id: g(32),
+  closure_new: g(33),
+  closure_reuse: g(34),
+  drop_words: g(35),
+  const_bigint: g(36),
+  const_rat: g(37),
+  const_bytes: g(38),
+  const_str: g(39),
+  prim_unary: g(40),
+  prim_binary: g(41),
+  i64_div_euclid: g(42),
+  i64_rem_pos: g(43),
+  record_make: g(44),
+  record_get: g(45),
+  record_with: g(46),
+  record_take: g(47),
+  tuple_take: g(48),
+  record_refill: g(49),
+  tuple_refill: g(50),
+  drop_residual: g(51),
+  translate_port_word: g(52),
+  box_alloc_zeroed: g(53),
+  write_hole_slot: g(54),
+  par_bool_run: g(55),
+  par_bool_combine_full_scan: g(56),
+  codec_apply: g(57),
+  cpu_features_mask: g(58),
+  tls_match_hostname: g(59),
+  tls_verify_chain: g(60),
+  tls_seal_record: g(61),
+  str_syms: s.str_syms,
+  ports: s.ports,
+  keypath: s.keypath,
+  par_fold: s.par_fold,
+  pmu: s.pmu,
+  reactive: s.reactive,
+  dbsp: s.dbsp,
+  memo: s.memo,
+  rpc_split: s.rpc_split,
+  resource: s.resource,
+  gen_ops: s.gen_ops,
+  r7: s.r7,
+  linalg: s.linalg,
+  total_declared: s.total_declared,
+);

@@ -33,7 +33,7 @@ import rt.word_atoms.{Ord};
 /// - [#wrapSide]: Tag value with `#left(v)` or `#right(v)` (`3`).
 type JoinRegionPolicy = #drop | #keep | #assertEmpty | #wrapSide;
 
-/// Derives a [PamBudget] mirroring the remaining live-byte ceiling of [heap], if configured.
+/// Derives a `PamBudget` mirroring the remaining live-byte ceiling of [heap], if configured.
 ///
 /// ## Params
 /// - [heap]: Runtime heap.
@@ -51,11 +51,11 @@ pam_budget_from_heap(heap: RtHeap) -> #none | #some(PamBudget) {
 /// Releases temporary words allocated during a join pass.
 ///
 /// ## Params
-/// - [heap]: Owned [RtHeap].
+/// - [heap]: Owned `RtHeap`.
 /// - [tmps]: Temporary words to release.
 ///
 /// ## Returns
-/// Updated [RtHeap].
+/// Updated `RtHeap`.
 local release_tmps(heap: RtHeap, tmps: [Word]) -> RtHeap {
   loop k {
     initial .ch = heap;
@@ -67,7 +67,7 @@ local release_tmps(heap: RtHeap, tmps: [Word]) -> RtHeap {
 /// Applies one single-sided region policy (`p_left` or `p_right`) to pair `(k, v)`.
 ///
 /// ## Params
-/// - [h]: Owned [RtHeap].
+/// - [h]: Owned `RtHeap`.
 /// - [at]: Built-in [AtomTable].
 /// - [policy]: Region policy.
 /// - [wrap_tag]: Atom tag for `#wrapSide` (`at.left` or `at.right`).
@@ -98,7 +98,7 @@ local apply_side_policy(
 /// Runs a sorted two-way merge three-region join (`Join3`) over [left] and [right] in `O(m + n)`.
 ///
 /// ## Params
-/// - [heap]: Owned [RtHeap].
+/// - [heap]: Owned `RtHeap`.
 /// - [at]: Built-in [AtomTable].
 /// - [left]: Left collection word.
 /// - [right]: Right collection word.
@@ -192,7 +192,7 @@ zed_jit_join3_owned(
 /// Encodes a diff entry `(key -> #tag(vals))` and appends it to [out] and [tmps].
 ///
 /// ## Params
-/// - [h]: Owned [RtHeap].
+/// - [h]: Owned `RtHeap`.
 /// - [at]: Built-in [AtomTable].
 /// - [key]: Map key word.
 /// - [tag]: Atom tag (`removed`, `added`, or `changed`).
@@ -220,7 +220,7 @@ local push_diff_entry(
 /// Computes structural key-value diff between [left] and [right] (`#removed`, `#changed`, `#added`).
 ///
 /// ## Params
-/// - [heap]: Owned [RtHeap].
+/// - [heap]: Owned `RtHeap`.
 /// - [at]: Built-in [AtomTable].
 /// - [left]: Baseline collection word.
 /// - [right]: Updated collection word.

@@ -103,7 +103,7 @@ local widen_edge_fact(efs: [EdgeFact], vid: ValueId, fuel_atom: int) -> [EdgeFac
 /// - [fuel_atom]: Raw `SymId` of `#fuelExhausted`.
 ///
 /// ## Returns
-/// Widened [ZirModule].
+/// Widened `ZirModule`.
 widen_zir_for_fuel(zir: ZirModule, fuel: FuelLimits, fuel_atom: int) -> ZirModule {
   scc_plan = fuel_scc_plan_build(zir, fuel);
   eff = scc_plan.effective;

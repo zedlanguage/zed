@@ -52,7 +52,7 @@ struct FrameDescEntry { cie_offset: int, sym_idx: int, initial_loc: int, addr_ra
 /// Assembled DWARF `.debug_frame` table containing one CIE and zero or more FDEs.
 struct FrameTable { cie: CommonInfoEntry, fdes: [FrameDescEntry] }
 
-/// Builds a [FrameTable] from an optional [cie], `(func_id, sym_idx)` entries, and unwind map.
+/// Builds a [FrameTable] from an optional [cie_opt], `(func_id, sym_idx)` entries, and unwind map.
 build_frame_table(
   cie_opt: #none | #some(CommonInfoEntry),
   entries: [(FuncId, int)],

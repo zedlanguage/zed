@@ -1,0 +1,221 @@
+//! Phase-2 `PortOp::Sync` op-code dispatch for capability ports, `Store`/`StoreTxn`, and resilience policies.
+//!
+//! Mirrors: crates/zed-codegen/src/ssa_ports_ext.rs
+
+import codegen.s3_core.abi.{SsaVal, ValRepr};
+
+import codegen.s3_core.clif_ir.{
+  FuncValMap,
+  IrFunc,
+  box_to_word_ir,
+  func_val_map_get,
+  ir_emit0,
+  ir_emit_inst,
+  unbox_from_word_ir,
+};
+
+import codegen.s3_core.error.{CodegenError, codegen_backend_err};
+
+import codegen.s3_core.opt_plan.{ModuleOptPlan, module_opt_plan_repr};
+
+import codegen.ssa_share.{ShareLowerIndex, emit_port_promotions, share_rc_dec_sym, share_rc_inc_sym};
+
+import num.error.{int_dec_str};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{ValueId};
+
+import zir.port_ops.{
+  op_clock_monotonic_ns,
+  op_clock_now,
+  op_clock_wall_ns,
+  op_fs_exists,
+  op_fs_list,
+  op_fs_read,
+  op_fs_write,
+  op_log_write,
+  op_net_close,
+  op_net_local_addr,
+  op_net_tcp_accept,
+  op_net_tcp_connect,
+  op_net_tcp_listen,
+  op_net_tcp_recv,
+  op_net_tcp_send,
+  op_net_udp_bind,
+  op_net_udp_recv_from,
+  op_net_udp_send_to,
+  op_policy_bound_new,
+  op_policy_bound_pop,
+  op_policy_bound_push,
+  op_policy_breaker_call,
+  op_policy_breaker_new,
+  op_policy_hedge,
+  op_policy_rate_allow,
+  op_policy_rate_new,
+  op_policy_retry,
+  op_policy_timeout,
+  op_proc_run,
+  op_stdin_read_bytes,
+  op_stdin_read_line,
+  op_store_begin,
+  op_store_commit,
+  op_store_delete,
+  op_store_gen,
+  op_store_get,
+  op_store_new,
+  op_store_put,
+  op_store_rollback,
+};
+
+/// Resolves a Phase-2 `PortOp::Sync` sub-op code [op] into `(c_abi_symbol, expected_word_args)` or `#none`.
+resolve_port_sync_spec(op: int) -> #none | #some((Utf8String, int)) {
+  if op == op_fs_read() { #some(("zed_rt_port_file_read", 1)) } else if op == op_fs_write() {
+    #some(("zed_rt_port_file_write", 2))
+  } else if op == op_fs_exists() { #some(("zed_rt_port_file_exists", 1)) } else if op == op_fs_list() {
+    #some(("zed_rt_port_file_list", 1))
+  } else if op == op_clock_now() { #some(("zed_rt_port_clock_now", 0)) } else if op == op_clock_wall_ns() {
+    #some(("zed_rt_port_clock_wall_ns", 0))
+  } else if op == op_clock_monotonic_ns() { #some(("zed_rt_port_clock_monotonic_ns", 0)) } else if op
+    == op_stdin_read_line() { #some(("zed_rt_port_stdin_read_line", 0)) } else if op
+    == op_stdin_read_bytes() { #some(("zed_rt_port_stdin_read_bytes", 1)) } else if op
+    == op_net_tcp_listen() { #some(("zed_rt_port_net_tcp_listen", 1)) } else if op == op_net_tcp_connect() {
+    #some(("zed_rt_port_net_tcp_connect", 1))
+  } else if op == op_net_tcp_accept() { #some(("zed_rt_port_net_tcp_accept", 1)) } else if op
+    == op_net_tcp_send() { #some(("zed_rt_port_net_tcp_send", 2)) } else if op == op_net_tcp_recv() {
+    #some(("zed_rt_port_net_tcp_recv", 2))
+  } else if op == op_net_local_addr() { #some(("zed_rt_port_net_local_addr", 1)) } else if op
+    == op_net_udp_bind() { #some(("zed_rt_port_net_udp_bind", 1)) } else if op == op_net_udp_send_to() {
+    #some(("zed_rt_port_net_udp_send_to", 3))
+  } else if op == op_net_udp_recv_from() { #some(("zed_rt_port_net_udp_recv_from", 2)) } else if op
+    == op_net_close() { #some(("zed_rt_port_net_close", 1)) } else if op == op_proc_run() {
+    #some(("zed_rt_port_proc_run", 2))
+  } else if op == op_log_write() { #some(("zed_rt_port_log_write", 1)) } else {
+    resolve_port_sync_store_policy(op)
+  }
+}
+
+/// Resolves store and resilience policy `PortOp::Sync` sub-op codes (`60..=79`).
+local resolve_port_sync_store_policy(op: int) -> #none | #some((Utf8String, int)) {
+  if op == op_store_new() { #some(("zed_rt_port_store_new", 1)) } else if op == op_store_begin() {
+    #some(("zed_rt_port_store_begin", 1))
+  } else if op == op_store_get() { #some(("zed_rt_port_store_get", 3)) } else if op == op_store_put() {
+    #some(("zed_rt_port_store_put", 4))
+  } else if op == op_store_delete() { #some(("zed_rt_port_store_delete", 3)) } else if op
+    == op_store_commit() { #some(("zed_rt_port_store_commit", 2)) } else if op == op_store_rollback() {
+    #some(("zed_rt_port_store_rollback", 2))
+  } else if op == op_store_gen() { #some(("zed_rt_port_store_gen", 1)) } else if op == op_policy_timeout() {
+    #some(("zed_rt_port_policy_timeout", 2))
+  } else if op == op_policy_retry() { #some(("zed_rt_port_policy_retry", 4)) } else if op
+    == op_policy_hedge() { #some(("zed_rt_port_policy_hedge", 4)) } else if op == op_policy_breaker_new() {
+    #some(("zed_rt_port_policy_breaker_new", 2))
+  } else if op == op_policy_breaker_call() { #some(("zed_rt_port_policy_breaker_call", 3)) } else if op
+    == op_policy_rate_new() { #some(("zed_rt_port_policy_rate_new", 3)) } else if op
+    == op_policy_rate_allow() { #some(("zed_rt_port_policy_rate_allow", 2)) } else if op
+    == op_policy_bound_new() { #some(("zed_rt_port_policy_bound_new", 2)) } else if op
+    == op_policy_bound_push() { #some(("zed_rt_port_policy_bound_push", 2)) } else if op
+    == op_policy_bound_pop() { #some(("zed_rt_port_policy_bound_pop", 1)) } else { #none }
+}
+
+/// Emits the C-ABI call, deferred promotions, argument drops, and translated outputs for one sync op.
+local emit_port_sync_body(
+  f: IrFunc,
+  zir: ZirModule,
+  opt: ModuleOptPlan,
+  share: ShareLowerIndex,
+  vmap: FuncValMap,
+  ctx_reg: int,
+  atoms_reg: int,
+  sym: Utf8String,
+  exp_args: int,
+  inputs: [ValueId],
+  outputs: [ValueId],
+) -> (IrFunc, [SsaVal]) {
+  pack = loop i {
+    initial .cur = f;
+    initial .cargs: [int] = [ctx_reg];
+    initial .boxed: [(ValueId, int, int)] = [];
+    while i < exp_args;
+    vid = inputs[2 + i] else #outOfBounds -> -1;
+    sv = match func_val_map_get(vmap, vid) { #some(v) -> v, #none -> #unit };
+    f1, wp = box_to_word_ir(cur, sv);
+    wt, wp_r = wp;
+    cur' = f1;
+    cargs' = cargs.push(wt).push(wp_r);
+    boxed' = boxed.push((vid, wt, wp_r));
+  };
+  f2, raw = ir_emit_inst(pack.cur, "call", #i64, pack.cargs, 0, sym, 2);
+  raw0 = raw[0] else #outOfBounds -> 0;
+  raw1 = raw[1] else #outOfBounds -> 0;
+  f3 = emit_port_promotions(f2, share, vmap, ctx_reg, inputs);
+  f4 = loop i {
+    initial .cur = f3;
+    while i < pack.boxed.len;
+    vid, wt, wp = pack.boxed[i] else #outOfBounds -> (0, 0, 0);
+    cur' = ir_emit0(cur, "call", #i64, [ctx_reg, wt, wp], 0, share_rc_dec_sym(share, zir, vid));
+  }.cur;
+  f5, tr = ir_emit_inst(f4, "call", #i64, [atoms_reg, raw0, raw1], 0, "zed_jit_translate_port_word", 2);
+  r0 = tr[0] else #outOfBounds -> 0;
+  r1 = tr[1] else #outOfBounds -> 0;
+  if outputs.len <= 1 {
+    (ir_emit0(f5, "call", #i64, [ctx_reg, r0, r1], 0, "zed_rt_dec_rc_atomic"), [#unit])
+  } else {
+    res = loop i {
+      initial .cur = f5;
+      initial .outs: [SsaVal] = [#unit];
+      while i + 1 < outputs.len;
+      ov = outputs[i + 1] else #outOfBounds -> 0;
+      c1 = if i > 0 {
+        ir_emit0(cur, "call", #i64, [ctx_reg, r0, r1], 0, share_rc_inc_sym(share, zir, ov))
+      } else { cur };
+      rp: ValRepr = module_opt_plan_repr(opt, ov);
+      c2, sv = unbox_from_word_ir(c1, r0, r1, rp);
+      cur' = c2;
+      outs' = outs.push(sv);
+    };
+    (res.cur, res.outs)
+  }
+}
+
+/// Emits one Phase-2 `PortOp::Sync` call with deferred `PortChannelEscape` promotion and atom translation.
+emit_port_sync_op(
+  f: IrFunc,
+  zir: ZirModule,
+  opt: ModuleOptPlan,
+  share: ShareLowerIndex,
+  vmap: FuncValMap,
+  ctx_reg: int,
+  atoms_reg: int,
+  op: int,
+  inputs: [ValueId],
+  outputs: [ValueId],
+) -> #ok((IrFunc, [SsaVal])) | #err(CodegenError) {
+  if op == 0 {
+    n = if outputs.len > 1 then outputs.len else 1;
+    outs = for _i in 0..<n { #unit };
+    #ok((f, outs))
+  } else {
+    match resolve_port_sync_spec(op) {
+      #none -> #err(codegen_backend_err("unsupported PortOp::Sync sub-op code " ++ int_dec_str(op))),
+      #some((sym, exp_args)) -> {
+        got_args = if inputs.len > 2 then inputs.len - 2 else 0;
+        if got_args != exp_args {
+          #err(
+            codegen_backend_err(
+              "PortOp::Sync op "
+                ++ int_dec_str(op)
+                ++ " expected "
+                ++ int_dec_str(exp_args)
+                ++ " argument(s), got "
+                ++ int_dec_str(got_args),
+            ),
+          )
+        } else {
+          #ok(
+            emit_port_sync_body(f, zir, opt, share, vmap, ctx_reg, atoms_reg, sym, exp_args, inputs, outputs),
+          )
+        }
+      },
+    }
+  }
+}

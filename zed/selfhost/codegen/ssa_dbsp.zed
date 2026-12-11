@@ -1,0 +1,118 @@
+//! Native SSA lowering and C-ABI symbol declarations for DBSP `ZSet`, delay, window, wave, and nested fix.
+//!
+//! Mirrors: crates/zed-codegen/src/ssa_dbsp.rs
+
+import codegen.s3_core.abi.{AtomTable, SsaVal, ValRepr};
+
+import codegen.s3_core.clif_ir.{
+  FuncValMap,
+  IrFunc,
+  IrModule,
+  IrSig,
+  IrType,
+  box_to_word_ir,
+  func_val_map_get,
+  ir_emit_inst,
+  ir_iconst,
+  ir_module_declare_func,
+  unbox_from_word_ir,
+};
+
+import zir.ir_ids.{ValueId};
+
+import zir.ir_ops.{PrimOp};
+
+/// Declared `IrModule` handles for DBSP C-ABI runtime entrypoints.
+struct DbspRtSymbols { dbsp_apply: int }
+
+/// Returns all 36 registered DBSP / Z-set / wave / nested-fix C-ABI symbol names.
+dbsp_registered_symbol_names() -> [Utf8String] = [
+  "zed_rt_dbsp_apply",
+  "zed_rt_dbsp_live_handles",
+  "zed_rt_dbsp_handle_free",
+  "zed_rt_zset_new",
+  "zed_rt_zset_insert",
+  "zed_rt_zset_insert_batch",
+  "zed_rt_zset_add",
+  "zed_rt_zset_negate",
+  "zed_rt_zset_filter",
+  "zed_rt_zset_map",
+  "zed_rt_zset_join",
+  "zed_rt_zset_distinct",
+  "zed_rt_zset_count",
+  "zed_rt_zset_len",
+  "zed_rt_zset_weight_of",
+  "zed_rt_dbsp_delay_new",
+  "zed_rt_dbsp_delay_step",
+  "zed_rt_dbsp_integrator_new",
+  "zed_rt_dbsp_integrator_step",
+  "zed_rt_dbsp_integrator_len",
+  "zed_rt_dbsp_integrator_weight_of",
+  "zed_rt_dbsp_differentiator_new",
+  "zed_rt_dbsp_differentiator_step",
+  "zed_rt_dbsp_window_new",
+  "zed_rt_dbsp_window_push",
+  "zed_rt_dbsp_window_active",
+  "zed_rt_dbsp_sliding_window_new",
+  "zed_rt_dbsp_sliding_window_push",
+  "zed_rt_dbsp_wave_new",
+  "zed_rt_dbsp_wave_enter_scope",
+  "zed_rt_dbsp_wave_leave_scope",
+  "zed_rt_dbsp_wave_advance",
+  "zed_rt_dbsp_wave_depth",
+  "zed_rt_dbsp_wave_validate_graph",
+  "zed_rt_dbsp_fix_new",
+  "zed_rt_dbsp_fix_step_reach",
+];
+
+/// Declares `zed_rt_dbsp_apply` as an external import inside [m].
+declare_dbsp_rt_symbols(m: IrModule) -> (IrModule, DbspRtSymbols) {
+  ps: [IrType] = [#i64, #i64, #i64, #i64, #i64, #i64, #i64, #i64, #i64, #i64, #i64];
+  m2, id = ir_module_declare_func(m, "zed_rt_dbsp_apply", IrSig(params: ps, returns: [#i64, #i64]), false);
+  (m2, DbspRtSymbols(dbsp_apply: id))
+}
+
+/// Boxes operand [idx] of [inputs] into a `(tag, pay)` word pair inside [f].
+local box_dbsp_in(f: IrFunc, vm: FuncValMap, inputs: [ValueId], idx: int) -> (IrFunc, (int, int)) {
+  sv = if idx >= 0 && idx < inputs.len {
+    match func_val_map_get(vm, inputs[idx] else #outOfBounds -> -1) { #some(v) -> v, #none -> #unit }
+  } else { #unit };
+  box_to_word_ir(f, sv)
+}
+
+/// Lowers `PrimOp::DbspApply` into a direct C-ABI call to `zed_rt_dbsp_apply`.
+try_emit_dbsp_prim(
+  f: IrFunc,
+  vm: FuncValMap,
+  at: AtomTable,
+  ctx_reg: int,
+  op: PrimOp,
+  inputs: [ValueId],
+  out_repr: ValRepr,
+) -> #none | #some((IrFunc, SsaVal)) = match op {
+  #dbspApply -> {
+    f1, ow = box_dbsp_in(f, vm, inputs, 0);
+    f2, aw = box_dbsp_in(f1, vm, inputs, 1);
+    f3, bw = box_dbsp_in(f2, vm, inputs, 2);
+    f4, cw = box_dbsp_in(f3, vm, inputs, 3);
+    ot, op_p = ow;
+    a_t, a_p = aw;
+    b_t, b_p = bw;
+    c_t, c_p = cw;
+    lo_bits = bitOr(at.invalid, shl(at.out_of_bounds, 32));
+    hi_bits = bitOr(at.boundary, shl(at.alloc_failed, 32));
+    f5, atoms_lo = ir_iconst(f4, #i64, lo_bits);
+    f6, atoms_hi = ir_iconst(f5, #i64, hi_bits);
+    f7, r = ir_emit_inst(
+      f6,
+      "call",
+      #i64,
+      [ctx_reg, atoms_lo, atoms_hi, ot, op_p, a_t, a_p, b_t, b_p, c_t, c_p],
+      0,
+      "zed_rt_dbsp_apply",
+      2,
+    );
+    #some(unbox_from_word_ir(f7, r[0] else #outOfBounds -> 0, r[1] else #outOfBounds -> 0, out_repr))
+  },
+  _ -> #none,
+};

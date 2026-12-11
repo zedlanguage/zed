@@ -85,7 +85,17 @@ type LinalgKernelOp = #gemm(DenseMatDesc, DenseMatDesc, DenseMatDesc)
   | #outer(VecDesc, VecDesc, DenseMatDesc)
   | #structuredMatmul(StructuredKind, DenseMatDesc, DenseMatDesc, DenseMatDesc)
   | #structuredMatvec(StructuredKind, DenseMatDesc, VecDesc, VecDesc)
-  | #swizzleAddrEval(LayoutAccessPlan);
+  | #swizzleAddrEval(LayoutAccessPlan)
+  | #dynGemm
+  | #dynBatchedGemm
+  | #dynGemv
+  | #dynDot
+  | #dynOuter
+  | #dynStructuredMatmul(StructuredKind)
+  | #dynStructuredMatvec(StructuredKind)
+  | #cross3
+  | #cross7
+  | #dynSolve;
 
 /// Validated kernel lowering plan pairing an exported C-ABI symbol with its op.
 struct LinalgKernelPlan { symbol: Utf8String, op: LinalgKernelOp }
@@ -247,6 +257,16 @@ validate_linalg_kernel_op(op: LinalgKernelOp) -> #ok | #err(LinalgLowerError) {
       #err(#dimensionMismatch("structured_matvec", "structured operand A must be square"))
     } else { validate_gemv_dims("structured_matvec", a, x, y) },
     #swizzleAddrEval(lay) -> layout_access_validate_for_lowering(lay),
+    #dynGemm -> #ok,
+    #dynBatchedGemm -> #ok,
+    #dynGemv -> #ok,
+    #dynDot -> #ok,
+    #dynOuter -> #ok,
+    #dynStructuredMatmul(_) -> #ok,
+    #dynStructuredMatvec(_) -> #ok,
+    #cross3 -> #ok,
+    #cross7 -> #ok,
+    #dynSolve -> #ok,
   }
 }
 

@@ -1,0 +1,254 @@
+//! Wire indexing and scalar/carrier leaf matchers for `rt_type_test` (`ZEDTY\x01\x00\x00`).
+//!
+//! Mirrors: crates/zed-codegen/src/rt_type_test_ops.rs
+
+import codegen.rt_owned.{user_atom_id_of, word_to_int};
+
+import codegen.s3_core.abi.{INTERNAL_BYTES_TAG};
+
+import num.float.{canon_f64_from_bits, canon_f64_is_nan};
+
+import rt.heap.{heap_header};
+
+import rt.heap_raw.{RtHeap, heap_ptr_of, heap_slot_get};
+
+import rt.heap_tags.{
+  obj_tag_array,
+  obj_tag_atom_payload,
+  obj_tag_bigint,
+  obj_tag_bytes_buf,
+  obj_tag_bytes_slice,
+  obj_tag_closure,
+  obj_tag_interval_set,
+  obj_tag_pam_seq,
+  obj_tag_pmap,
+  obj_tag_pset,
+  obj_tag_pvec_root,
+  obj_tag_range,
+  obj_tag_record,
+  obj_tag_rope_concat,
+  obj_tag_rope_leaf,
+  obj_tag_tuple,
+};
+
+import rt.word.{Word, word_as_f64_bits, word_is_int, word_is_unit};
+
+import rt.word_atoms.{tag_bool, tag_f64};
+
+import rt.word_f64.{f64_bits_total_cmp};
+
+import zir.bytes.{le_bytes_to_sint, le_bytes_to_uint};
+
+/// Reads an unsigned 32-bit LE integer at byte offset [pos] in [b], or `#none` on EOF.
+read_u32_at(b: [int], pos: int) -> #none | #some(int) {
+  if pos < 0 || pos + 4 > b.len { #none } else { #some(le_bytes_to_uint(b, pos, 4)) }
+}
+
+/// Reads a signed 64-bit LE integer at byte offset [pos] in [b], or `#none` on EOF.
+read_i64_at(b: [int], pos: int) -> #none | #some(int) {
+  if pos < 0 || pos + 8 > b.len { #none } else { #some(le_bytes_to_sint(b, pos, 8)) }
+}
+
+/// Reads an unsigned 64-bit LE integer at byte offset [pos] in [b], or `#none` on EOF.
+read_u64_at(b: [int], pos: int) -> #none | #some(int) {
+  if pos < 0 || pos + 8 > b.len { #none } else { #some(le_bytes_to_uint(b, pos, 8)) }
+}
+
+/// Computes the byte offset immediately following one encoded `TypeTestNode` at [pos].
+skip_type_test_node(b: [int], pos: int) -> #none | #some(int) {
+  if pos < 0 || pos >= b.len { #none } else {
+    op = b[pos] else #outOfBounds -> -1;
+    if op == 0 || op == 1 { if pos + 2 <= b.len then #some(pos + 2) else #none } else if op == 2 || op == 5 {
+      if pos + 18 <= b.len then #some(pos + 18) else #none
+    } else if op == 3 { if pos + 17 <= b.len then #some(pos + 17) else #none } else if op == 4 {
+      match read_u32_at(b, pos + 1) {
+        #none -> #none,
+        #some(n) -> {
+          end = pos + 5 + n * 16;
+          if end <= b.len then #some(end) else #none
+        },
+      }
+    } else if op == 6 || op == 7 || op == 11 || op == 14 {
+      if pos + 5 <= b.len then #some(pos + 5) else #none
+    } else if op == 8 { if pos + 9 <= b.len then #some(pos + 9) else #none } else if op == 9
+      || op == 12
+      || op == 13 {
+      match read_u32_at(b, pos + 1) {
+        #none -> #none,
+        #some(n) -> {
+          end = pos + 5 + n * 4;
+          if end <= b.len then #some(end) else #none
+        },
+      }
+    } else if op == 10 {
+      match read_u32_at(b, pos + 2) {
+        #none -> #none,
+        #some(n) -> {
+          end = pos + 6 + n * 8;
+          if end <= b.len then #some(end) else #none
+        },
+      }
+    } else { #none }
+  }
+}
+
+/// Scans wire [bytes] from offset `17` into [count] exact node offsets, failing on trailing/short data.
+index_node_offsets(bytes: [int], count: int) -> #none | #some([int]) {
+  st = loop i {
+    initial .cur = 17;
+    initial .offs: [int] = [];
+    initial .ok = true;
+    while i < count && ok;
+    offs' = offs.push(cur);
+    match skip_type_test_node(bytes, cur) {
+      #none -> {
+        ok' = false;
+      },
+      #some(nxt) -> {
+        cur' = nxt;
+      },
+    };
+  };
+  if st.ok && st.cur == bytes.len { #some(st.offs) } else { #none }
+}
+
+/// Checks whether [word] is a heap-allocated `Rope` (`ObjTag::RopeLeaf` or `RopeConcat`).
+local is_heap_rope(heap: RtHeap, word: Word) -> bool = match heap_header(heap, word) {
+  #rtErr(_) -> false,
+  h -> h.tag == obj_tag_rope_leaf() || h.tag == obj_tag_rope_concat(),
+};
+
+/// Checks whether [word] is an internal `AtomPayload` carrying [want_tag].
+local is_internal_payload(heap: RtHeap, word: Word, want_tag: int) -> bool = match heap_ptr_of(word) {
+  #rtErr(_) -> false,
+  addr -> match heap_slot_get(heap, addr) {
+    #rtErr(_) -> false,
+    slot -> slot.hdr.tag == obj_tag_atom_payload() && slot.hdr.reserved == want_tag,
+  },
+};
+
+/// Tests whether live `Word` [word] satisfies `TypeTestCarrier` wire discriminant [code] (`0..=16`).
+matches_carrier(heap: RtHeap, code: int, word: Word) -> bool {
+  if code == 0 { word_is_unit(word) } else if code == 1 { word.tag == tag_bool() } else if code == 2 {
+    word_is_int(word) || match heap_header(heap, word) { #rtErr(_) -> false, h -> h.tag == obj_tag_bigint() }
+  } else if code == 3 { is_internal_payload(heap, word, 4294967294) } else if code == 4 {
+    word.tag == tag_f64()
+  } else if code == 5 { is_heap_rope(heap, word) } else if code == 6 {
+    match heap_header(heap, word) {
+      #rtErr(_) -> false,
+      h -> h.tag == obj_tag_bytes_buf() || h.tag == obj_tag_bytes_slice(),
+    }
+      || is_internal_payload(heap, word, INTERNAL_BYTES_TAG)
+  } else if code == 7 {
+    match heap_header(heap, word) {
+      #rtErr(_) -> false,
+      h -> h.tag == obj_tag_array() || h.tag == obj_tag_pvec_root() || h.tag == obj_tag_pam_seq(),
+    }
+  } else if code == 8 {
+    match heap_header(heap, word) { #rtErr(_) -> false, h -> h.tag == obj_tag_pset() }
+  } else if code == 9 {
+    match heap_header(heap, word) { #rtErr(_) -> false, h -> h.tag == obj_tag_pmap() }
+  } else if code == 10 {
+    match heap_header(heap, word) { #rtErr(_) -> false, h -> h.tag == obj_tag_range() }
+  } else if code == 11 {
+    match heap_header(heap, word) { #rtErr(_) -> false, h -> h.tag == obj_tag_interval_set() }
+  } else if code == 12 {
+    match heap_header(heap, word) { #rtErr(_) -> false, h -> h.tag == obj_tag_record() }
+  } else if code == 13 {
+    match heap_header(heap, word) { #rtErr(_) -> false, h -> h.tag == obj_tag_tuple() }
+  } else if code == 14 {
+    match heap_header(heap, word) { #rtErr(_) -> false, h -> h.tag == obj_tag_closure() }
+  } else if code == 15 { match user_atom_id_of(heap, word) { #some(_) -> true, #none -> false } } else if code
+    == 16 { true } else { false }
+}
+
+/// Evaluates an `IntBound` wire node (`op == 2`) at [pos] against [word].
+matches_int_bound(heap: RtHeap, b: [int], pos: int, word: Word) -> bool {
+  match word_to_int(heap, word) {
+    #none -> false,
+    #some(v) -> {
+      flags = b[pos + 1] else #outOfBounds -> 0;
+      lo_ok = if bitAnd(flags, 1) != 0 {
+        match read_i64_at(b, pos + 2) { #some(lo) -> v >= lo, #none -> false }
+      } else { true };
+      hi_ok = if bitAnd(flags, 2) != 0 {
+        match read_i64_at(b, pos + 10) { #some(hi) -> v <= hi, #none -> false }
+      } else { true };
+      lo_ok && hi_ok
+    },
+  }
+}
+
+/// Evaluates an `IntMod` wire node (`op == 3`) at [pos] against [word].
+matches_int_mod(heap: RtHeap, b: [int], pos: int, word: Word) -> bool {
+  match word_to_int(heap, word) {
+    #none -> false,
+    #some(v) -> match read_i64_at(b, pos + 1) {
+      #none -> false,
+      #some(m) -> if m <= 0 { false } else {
+        match read_i64_at(b, pos + 9) {
+          #none -> false,
+          #some(rem) -> {
+            r0 = v mod m;
+            r = if r0 < 0 then r0 + m else r0;
+            r == rem
+          },
+        }
+      },
+    },
+  }
+}
+
+/// Evaluates an `IntSet` wire node (`op == 4`) at [pos] against [word] via `O(log K)` binary search.
+matches_int_set(heap: RtHeap, b: [int], pos: int, word: Word) -> bool {
+  match word_to_int(heap, word) {
+    #none -> false,
+    #some(v) -> match read_u32_at(b, pos + 1) {
+      #none -> false,
+      #some(n) -> if n == 0 { false } else {
+        loop {
+          initial .lo = 0;
+          initial .hi = n;
+          initial .hit = false;
+          while lo < hi && !hit;
+          mid = (lo + hi) div 2;
+          base = pos + 5 + mid * 16;
+          lo_v = match read_i64_at(b, base) { #some(x) -> x, #none -> 0 };
+          hi_v = match read_i64_at(b, base + 8) { #some(x) -> x, #none -> -1 };
+          if v < lo_v {
+            hi' = mid;
+          } else if v > hi_v {
+            lo' = mid + 1;
+          } else {
+            hit' = true;
+          };
+        }.hit
+      },
+    },
+  }
+}
+
+/// Evaluates a `FloatBound` wire node (`op == 5`) at [pos] against [word].
+matches_float_bound(b: [int], pos: int, word: Word) -> bool {
+  match word_as_f64_bits(word) {
+    #none -> false,
+    bits -> {
+      flags = b[pos + 1] else #outOfBounds -> 0;
+      if canon_f64_is_nan(canon_f64_from_bits(bits)) { bitAnd(flags, 4) != 0 } else {
+        lo_ok = if bitAnd(flags, 1) != 0 {
+          match read_u64_at(b, pos + 2) {
+            #some(lb) -> match f64_bits_total_cmp(bits, lb) { #lt -> false, _ -> true },
+            #none -> false,
+          }
+        } else { true };
+        hi_ok = if bitAnd(flags, 2) != 0 {
+          match read_u64_at(b, pos + 10) {
+            #some(hb) -> match f64_bits_total_cmp(bits, hb) { #gt -> false, _ -> true },
+            #none -> false,
+          }
+        } else { true };
+        lo_ok && hi_ok
+      }
+    },
+  }
+}

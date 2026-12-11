@@ -1,0 +1,174 @@
+//! SSA lowering and C-ABI symbols for reactive staging (`EmitStaticLut`, `MemoCheckpoint`, `RetainedPort`).
+//!
+//! Mirrors: crates/zed-codegen/src/ssa_reactive.rs
+
+import codegen.s3_core.abi.{AtomTable, SsaVal, ValRepr};
+
+import codegen.s3_core.clif_ir.{
+  IrFunc,
+  IrModule,
+  IrSig,
+  IrType,
+  box_to_word_ir,
+  ir_alloc_slot,
+  ir_emit1,
+  ir_emit_inst,
+  ir_iconst,
+  ir_module_declare_data,
+  ir_module_declare_func,
+  unbox_from_word_ir,
+};
+
+import zir.bytes.{int_to_le_bytes};
+
+/// Declared `IrModule` handles for all 12 reactive LUT, memo checkpoint, and retained-port symbols.
+struct ReactiveRtSymbols {
+  lut_index: int,
+  memo_new: int,
+  memo_free: int,
+  memo_lookup: int,
+  memo_store: int,
+  port_new: int,
+  port_retain: int,
+  port_wave: int,
+  port_submit_imm: int,
+  port_release: int,
+  port_live_handles: int,
+  port_free: int,
+}
+
+/// Returns all 12 canonical `(symbol_name, param_types, return_types)` specs matching `REACTIVE_DECL_SPECS`.
+reactive_rt_symbol_specs() -> [(Utf8String, [IrType], [IrType])] {
+  w: [IrType] = [#i64, #i64];
+  [
+    ("zed_rt_reactive_lut_index", [#i64, #i64, #i64, #i32], w),
+    ("zed_rt_reactive_memo_new", [#i64, #i64], [#i64]),
+    ("zed_rt_reactive_memo_free", [#i64, #i64], [#i64]),
+    ("zed_rt_reactive_memo_lookup", [#i64, #i64, #i32, #i64, #i64, #i64], w),
+    ("zed_rt_reactive_memo_store", [#i64, #i64, #i32, #i64, #i64, #i64, #i64, #i32], [#i8]),
+    ("zed_rt_retained_port_new", [#i32, #i64, #i64, #i64], [#i64]),
+    ("zed_rt_retained_port_retain", [#i64, #i64, #i64, #i64, #i8], [#i64]),
+    ("zed_rt_retained_port_wave", [#i64, #i64, #i64, #i64, #i64, #i64, #i64], [#i64]),
+    ("zed_rt_retained_port_submit_imm", [#i64, #i64, #i64, #i64, #i64, #i64, #i64], [#i64]),
+    ("zed_rt_retained_port_release", [#i64, #i64], [#i8]),
+    ("zed_rt_retained_port_live_handles", [#i64], [#i64]),
+    ("zed_rt_retained_port_free", [#i64], [#i64]),
+  ]
+}
+
+/// Declares all 12 reactive staging & retained-port C-ABI runtime symbols inside [m].
+declare_reactive_rt_symbols(m: IrModule) -> (IrModule, ReactiveRtSymbols) {
+  specs = reactive_rt_symbol_specs();
+  st = loop i {
+    initial .cur = m;
+    initial .ids: [int] = [];
+    while i < specs.len;
+    name, ps, rs = specs[i] else #outOfBounds -> ("", [], []);
+    m2, id = ir_module_declare_func(cur, name, IrSig(params: ps, returns: rs), false);
+    cur' = m2;
+    ids' = ids.push(id);
+  };
+  g = (i: int) -> st.ids[i] else #outOfBounds -> 0;
+  (
+    st.cur,
+    ReactiveRtSymbols(
+      lut_index: g(0),
+      memo_new: g(1),
+      memo_free: g(2),
+      memo_lookup: g(3),
+      memo_store: g(4),
+      port_new: g(5),
+      port_retain: g(6),
+      port_wave: g(7),
+      port_submit_imm: g(8),
+      port_release: g(9),
+      port_live_handles: g(10),
+      port_free: g(11),
+    ),
+  )
+}
+
+/// Encodes a static finite-domain LUT slice [table] into packed little-endian 8-byte entries.
+encode_static_lut_bytes(table: [int]) -> [int] = loop i {
+  initial .out: [int] = [];
+  while i < table.len;
+  bs = int_to_le_bytes(table[i] else #outOfBounds -> 0, 8);
+  out' = loop j {
+    initial .o = out;
+    while j < 8;
+    o' = o.push(bs[j] else #outOfBounds -> 0);
+  }.o;
+}.out;
+
+/// Lowers a Rule-2 `EmitStaticLut` lookup into `.rodata` + `zed_rt_reactive_lut_index`.
+emit_static_lut_lookup(
+  m: IrModule,
+  f: IrFunc,
+  at: AtomTable,
+  table: [int],
+  idx: SsaVal,
+  out_repr: ValRepr,
+) -> (IrModule, IrFunc, SsaVal) {
+  bytes = encode_static_lut_bytes(table);
+  m1, did = ir_module_declare_data(m, "zed_reactive_lut", bytes);
+  f1, ptr_val = ir_iconst(f, #i64, did);
+  f2, len_val = ir_iconst(f1, #i64, table.len);
+  f3, idx_i64 = match idx {
+    #i64Reg(v) -> (f2, v),
+    other -> {
+      fa, wp = box_to_word_ir(f2, other);
+      (fa, wp[1])
+    },
+  };
+  f4, oob = ir_iconst(f3, #i32, at.out_of_bounds);
+  f5, r = ir_emit_inst(f4, "call", #i64, [ptr_val, len_val, idx_i64, oob], 0, "zed_rt_reactive_lut_index", 2);
+  f6, sv = unbox_from_word_ir(f5, r[0] else #outOfBounds -> 0, r[1] else #outOfBounds -> 0, out_repr);
+  (m1, f6, sv)
+}
+
+/// Lowers a Rule-4 `MemoCheckpoint` lookup into SSA IR, returning `(updated_func, val, hit_i8)`.
+emit_memo_checkpoint_lookup(
+  f: IrFunc,
+  ctx_reg: int,
+  memo_ptr: int,
+  node_id: int,
+  key: SsaVal,
+  out_repr: ValRepr,
+) -> (IrFunc, SsaVal, int) {
+  f1, kw = box_to_word_ir(f, key);
+  kt, kp = kw;
+  f2, hit_slot = ir_alloc_slot(f1, 8, 3);
+  f3, hit_ptr = ir_emit1(f2, "stack_addr", #i64, [hit_slot], 0, "");
+  f4, nid_v = ir_iconst(f3, #i32, node_id);
+  f5, r = ir_emit_inst(
+    f4,
+    "call",
+    #i64,
+    [ctx_reg, memo_ptr, nid_v, kt, kp, hit_ptr],
+    0,
+    "zed_rt_reactive_memo_lookup",
+    2,
+  );
+  f6, hit_i8 = ir_emit1(f5, "stack_load", #i8, [hit_slot], 0, "");
+  f7, sv = unbox_from_word_ir(f6, r[0] else #outOfBounds -> 0, r[1] else #outOfBounds -> 0, out_repr);
+  (f7, sv, hit_i8)
+}
+
+/// Lowers a Rule-4 `MemoCheckpoint` store into SSA IR, returning `(updated_func, status_i8)`.
+emit_memo_checkpoint_store(
+  f: IrFunc,
+  ctx_reg: int,
+  memo_ptr: int,
+  node_id: int,
+  key: SsaVal,
+  val: SsaVal,
+  flags: int,
+) -> (IrFunc, int) {
+  f1, kw = box_to_word_ir(f, key);
+  f2, vw = box_to_word_ir(f1, val);
+  kt, kp = kw;
+  vt, vp = vw;
+  f3, nid_v = ir_iconst(f2, #i32, node_id);
+  f4, fl_v = ir_iconst(f3, #i32, flags);
+  ir_emit1(f4, "call", #i8, [ctx_reg, memo_ptr, nid_v, kt, kp, vt, vp, fl_v], 0, "zed_rt_reactive_memo_store")
+}

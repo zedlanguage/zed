@@ -442,6 +442,18 @@ local analyze_func_tail_inner(
   }
 }
 
+/// Returns `true` when [plan] has at least one self-tail loop back-edge.
+func_tail_plan_has_self_tail(plan: FuncTailPlan) -> bool = plan.self_tail_applies.len > 0;
+
+/// Returns `true` when [fid] is tagged `@memoized` in [zir] (disqualifying loop-header tail rewriting).
+local is_memoized_in_tail(zir: ZirModule, fid: FuncId) -> bool = loop i {
+  initial .hit = false;
+  while i < zir.memoized_funcs.len && !hit;
+  if (zir.memoized_funcs[i] else #outOfBounds -> -1) == fid {
+    hit' = true;
+  };
+}.hit;
+
 /// Analyzes function [fid] ([body_rid]) with proof optimization plan [opt] for zero-frame tail calls.
 ///
 /// ## Params
@@ -459,7 +471,9 @@ analyze_func_tail_calls(
   opt: ModuleOptPlan,
   fid: FuncId,
   body_rid: RegionId,
-) -> FuncTailPlan = analyze_func_tail_inner(zir, rc, #some(opt), fid, body_rid);
+) -> FuncTailPlan = if is_memoized_in_tail(zir, fid) { func_tail_plan_empty() } else {
+  analyze_func_tail_inner(zir, rc, #some(opt), fid, body_rid)
+};
 
 /// Analyzes function [fid] ([body_rid]) without an optimization plan (used by Wasm lowering).
 ///
@@ -476,4 +490,6 @@ analyze_func_tail_calls_unopt(
   rc: ModuleRcPlan,
   fid: FuncId,
   body_rid: RegionId,
-) -> FuncTailPlan = analyze_func_tail_inner(zir, rc, #none, fid, body_rid);
+) -> FuncTailPlan = if is_memoized_in_tail(zir, fid) { func_tail_plan_empty() } else {
+  analyze_func_tail_inner(zir, rc, #none, fid, body_rid)
+};

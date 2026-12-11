@@ -80,7 +80,7 @@ local has_key_collision(heap: RtHeap, entries: [(Word, Word)], k: Word) -> bool 
 /// Applies `PrimOp::Reindex` over [coll] using key mapper [key_fn], failing closed on `#collision`.
 ///
 /// ## Params
-/// - [heap]: Owned [RtHeap].
+/// - [heap]: Owned `RtHeap`.
 /// - [at]: Built-in [AtomTable].
 /// - [coll]: Source collection word.
 /// - [key_fn]: Pure mapper `(RtHeap, Word, Word) -> (RtHeap, Word)` computing new key from `(k, v)`.
@@ -128,7 +128,7 @@ zed_jit_reindex_owned(
 /// Allocates the outer `PMap` from [outer] and releases temporary inner collection handles.
 ///
 /// ## Params
-/// - [heap]: Owned [RtHeap].
+/// - [heap]: Owned `RtHeap`.
 /// - [at]: Built-in [AtomTable].
 /// - [outer]: Key-to-inner-collection pairs.
 ///
@@ -150,7 +150,7 @@ local finalize_outer_pmap(heap: RtHeap, at: AtomTable, outer: [(Word, Word)]) ->
 /// Guarantees every emitted group has cardinality `>= 1` (`design/06-04 §4.3(3)`).
 ///
 /// ## Params
-/// - [heap]: Owned [RtHeap].
+/// - [heap]: Owned `RtHeap`.
 /// - [at]: Built-in [AtomTable].
 /// - [coll]: Source collection word.
 /// - [key_fn]: Group-key selector `(RtHeap, Word, Word) -> (RtHeap, Word)`.
@@ -232,7 +232,7 @@ zed_jit_group_owned(
 /// Inverts a bijective `PMap(K, V)` into `PMap(V, K)`, failing with `#collision` on duplicate values.
 ///
 /// ## Params
-/// - [heap]: Owned [RtHeap].
+/// - [heap]: Owned `RtHeap`.
 /// - [at]: Built-in [AtomTable].
 /// - [map_w]: Source `PMap` word.
 ///
@@ -267,7 +267,7 @@ zed_jit_map_inverse_owned(heap: RtHeap, at: AtomTable, map_w: Word) -> (RtHeap, 
 /// Computes `m.image` — the `PSet(V)` of all leaf values in [coll].
 ///
 /// ## Params
-/// - [heap]: Owned [RtHeap].
+/// - [heap]: Owned `RtHeap`.
 /// - [at]: Built-in [AtomTable].
 /// - [coll]: Source collection word.
 ///
@@ -294,7 +294,7 @@ zed_jit_map_image_owned(heap: RtHeap, at: AtomTable, coll: Word) -> (RtHeap, Wor
 /// Computes equivalence classes `PMap(V, PSet(K))` grouping keys sharing equal values in [coll].
 ///
 /// ## Params
-/// - [heap]: Owned [RtHeap].
+/// - [heap]: Owned `RtHeap`.
 /// - [at]: Built-in [AtomTable].
 /// - [coll]: Source collection word.
 ///

@@ -180,7 +180,7 @@ emit_stack_guard_prologue(f: IrFunc, ctx_reg: int, result_reprs: [ValRepr]) -> I
   ir_seal_block(ir_switch_to_block(f7, cont_blk), cont_blk)
 }
 
-/// Emits a sequence of Perceus [RcOp]s (`#dup`, `#drop`, `#dropResidual`) with share specialization.
+/// Emits a sequence of Perceus `RcOp`s (`#dup`, `#drop`, `#dropResidual`) with share specialization.
 ///
 /// ## Params
 /// - [f]: Function builder.

@@ -1,0 +1,257 @@
+//! C-ABI runtime marshaling shims bridging Zed `PVec` / `Record` `Word` values to linalg kernels (`R6-02a`).
+//!
+//! Mirrors: crates/zed-codegen/src/rt_linalg.rs
+
+import codegen.rt_coll.{propagate_borrowed_atoms};
+
+import codegen.rt_linalg_buf.{
+  read_batch_mat_f64,
+  read_mat_f64,
+  read_vec_f64,
+  unwrap_struct_pvec,
+  write_batch_mat_f64,
+  write_mat_f64,
+  write_vec_f64,
+};
+
+import codegen.s3_core.abi.{AtomTable};
+
+import rt.heap_raw.{RtHeap};
+
+import rt.word.{Word, word_atom};
+
+import rt.word_atoms.{tag_f64};
+
+import rt.word_f64.{f64_to_bits};
+
+/// Operation tag: dynamic dense `f64` GEMM (`1`).
+OP_LINALG_DYN_GEMM = 1;
+
+/// Operation tag: dynamic batched 3D `f64` GEMM (`2`).
+OP_LINALG_DYN_BATCHED_GEMM = 2;
+
+/// Operation tag: dynamic dense `f64` GEMV (`3`).
+OP_LINALG_DYN_GEMV = 3;
+
+/// Operation tag: dynamic `f64` dot product (`4`).
+OP_LINALG_DYN_DOT = 4;
+
+/// Operation tag: dynamic `f64` outer product (`5`).
+OP_LINALG_DYN_OUTER = 5;
+
+/// Operation tag: dynamic diagonal structured matmul (`6`).
+OP_LINALG_DYN_STRUCT_MATMUL_DIAG = 6;
+
+/// Operation tag: dynamic full-matrix structured matmul (`7`).
+OP_LINALG_DYN_STRUCT_MATMUL_MAT = 7;
+
+/// Operation tag: dynamic diagonal structured matvec (`8`).
+OP_LINALG_DYN_STRUCT_MATVEC_DIAG = 8;
+
+/// Operation tag: dynamic full-matrix structured matvec (`9`).
+OP_LINALG_DYN_STRUCT_MATVEC_MAT = 9;
+
+/// Operation tag: 3D cross product (`10`).
+OP_LINALG_CROSS3 = 10;
+
+/// Operation tag: 7D octonionic cross product (`11`).
+OP_LINALG_CROSS7 = 11;
+
+/// Operation tag: partial-pivoting Gaussian solve (`12`).
+OP_LINALG_DYN_SOLVE = 12;
+
+/// Operation tag: dense matrix inverse (`13`).
+OP_LINALG_DYN_INV = 13;
+
+/// Evaluates strict left-to-right IEEE-754 dense `f64` GEMM `(m, k) * (k, n) -> (m, n)`.
+eval_dyn_gemm_f64(a: [f64], b: [f64], m: int, k: int, n: int) -> [f64] = loop r {
+  initial .out: [f64] = [];
+  while r < m;
+  out' = loop c {
+    initial .o = out;
+    while c < n;
+    acc = loop j {
+      initial .s = 0.0;
+      while j < k;
+      av = a[r * k + j] else #outOfBounds -> 0.0;
+      bv = b[j * n + c] else #outOfBounds -> 0.0;
+      s' = s + av * bv;
+    }.s;
+    o' = o.push(acc);
+  }.o;
+}.out;
+
+/// Evaluates strict left-to-right IEEE-754 dense `f64` GEMV `(m, k) * (k) -> (m)`.
+eval_dyn_gemv_f64(a: [f64], x: [f64], m: int, k: int) -> [f64] = loop r {
+  initial .out: [f64] = [];
+  while r < m;
+  acc = loop j {
+    initial .s = 0.0;
+    while j < k;
+    av = a[r * k + j] else #outOfBounds -> 0.0;
+    xv = x[j] else #outOfBounds -> 0.0;
+    s' = s + av * xv;
+  }.s;
+  out' = out.push(acc);
+}.out;
+
+/// Evaluates strict left-to-right IEEE-754 `f64` dot product `u . v`.
+eval_dyn_dot_f64(u: [f64], v: [f64]) -> f64 = loop i {
+  initial .s = 0.0;
+  while i < u.len;
+  s' = s + (u[i] else #outOfBounds -> 0.0) * (v[i] else #outOfBounds -> 0.0);
+}.s;
+
+/// Evaluates strict IEEE-754 3D cross product `u x v`.
+eval_cross3_f64(u: [f64], v: [f64]) -> [f64] {
+  u0 = u[0] else #outOfBounds -> 0.0;
+  u1 = u[1] else #outOfBounds -> 0.0;
+  u2 = u[2] else #outOfBounds -> 0.0;
+  v0 = v[0] else #outOfBounds -> 0.0;
+  v1 = v[1] else #outOfBounds -> 0.0;
+  v2 = v[2] else #outOfBounds -> 0.0;
+  [u1 * v2 - u2 * v1, u2 * v0 - u0 * v2, u0 * v1 - u1 * v0]
+}
+
+/// Evaluates strict IEEE-754 7D octonionic cross product `u x v`.
+eval_cross7_f64(u: [f64], v: [f64]) -> [f64] {
+  u0 = u[0] else #outOfBounds -> 0.0;
+  u1 = u[1] else #outOfBounds -> 0.0;
+  u2 = u[2] else #outOfBounds -> 0.0;
+  u3 = u[3] else #outOfBounds -> 0.0;
+  u4 = u[4] else #outOfBounds -> 0.0;
+  u5 = u[5] else #outOfBounds -> 0.0;
+  u6 = u[6] else #outOfBounds -> 0.0;
+  v0 = v[0] else #outOfBounds -> 0.0;
+  v1 = v[1] else #outOfBounds -> 0.0;
+  v2 = v[2] else #outOfBounds -> 0.0;
+  v3 = v[3] else #outOfBounds -> 0.0;
+  v4 = v[4] else #outOfBounds -> 0.0;
+  v5 = v[5] else #outOfBounds -> 0.0;
+  v6 = v[6] else #outOfBounds -> 0.0;
+  [
+    u1 * v3 - u3 * v1 + (u2 * v6 - u6 * v2) + (u4 * v5 - u5 * v4),
+    u2 * v4 - u4 * v2 + (u3 * v0 - u0 * v3) + (u5 * v6 - u6 * v5),
+    u3 * v5 - u5 * v3 + (u4 * v1 - u1 * v4) + (u6 * v0 - u0 * v6),
+    u4 * v6 - u6 * v4 + (u5 * v2 - u2 * v5) + (u0 * v1 - u1 * v0),
+    u5 * v0 - u0 * v5 + (u6 * v3 - u3 * v6) + (u1 * v2 - u2 * v1),
+    u6 * v1 - u1 * v6 + (u0 * v4 - u4 * v0) + (u2 * v3 - u3 * v2),
+    u0 * v2 - u2 * v0 + (u1 * v5 - u5 * v1) + (u3 * v4 - u4 * v3),
+  ]
+}
+
+/// Evaluates dynamic `f64` outer product `u (x) v`.
+eval_dyn_outer_f64(u: [f64], v: [f64]) -> [f64] = loop i {
+  initial .out: [f64] = [];
+  while i < u.len;
+  ui = u[i] else #outOfBounds -> 0.0;
+  out' = loop j {
+    initial .o = out;
+    while j < v.len;
+    o' = o.push(ui * (v[j] else #outOfBounds -> 0.0));
+  }.o;
+}.out;
+
+/// Dispatches a dynamic-dimension native linalg operation over `RtHeap` `Word` operands `(wa, wb)`.
+zed_jit_linalg_dyn_f64(heap: RtHeap, at: AtomTable, op: int, dim_atom: int, wa: Word, wb: Word) -> (
+  RtHeap,
+  Word,
+) {
+  ins = if op == OP_LINALG_DYN_INV then [wa] else [wa, wb];
+  match propagate_borrowed_atoms(heap, at, ins) {
+    #some(err) -> err,
+    #none -> if op == OP_LINALG_DYN_GEMM {
+      match (read_mat_f64(heap, wa), read_mat_f64(heap, wb)) {
+        (#some(ma), #some(mb)) -> if ma.rows == 0 || mb.rows == 0 || ma.cols != mb.rows {
+          (heap, word_atom(dim_atom))
+        } else {
+          out = eval_dyn_gemm_f64(ma.data, mb.data, ma.rows, ma.cols, mb.cols);
+          write_mat_f64(heap, at, ma.rows, mb.cols, out)
+        },
+        _ -> (heap, word_atom(dim_atom)),
+      }
+    } else if op == OP_LINALG_DYN_BATCHED_GEMM {
+      match (read_batch_mat_f64(heap, wa), read_batch_mat_f64(heap, wb)) {
+        (#some(ba), #some(bb)) -> if ba.batch != bb.batch || ba.cols != bb.rows {
+          (heap, word_atom(dim_atom))
+        } else {
+          stride_a = ba.rows * ba.cols;
+          stride_b = bb.rows * bb.cols;
+          out = loop bi {
+            initial .acc: [f64] = [];
+            while bi < ba.batch;
+            sa = loop k {
+              initial .x: [f64] = [];
+              while k < stride_a;
+              x' = x.push(ba.data[bi * stride_a + k] else #outOfBounds -> 0.0);
+            }.x;
+            sb = loop k {
+              initial .x: [f64] = [];
+              while k < stride_b;
+              x' = x.push(bb.data[bi * stride_b + k] else #outOfBounds -> 0.0);
+            }.x;
+            prod = eval_dyn_gemm_f64(sa, sb, ba.rows, ba.cols, bb.cols);
+            acc' = loop k {
+              initial .a = acc;
+              while k < prod.len;
+              a' = a.push(prod[k] else #outOfBounds -> 0.0);
+            }.a;
+          }.acc;
+          write_batch_mat_f64(heap, at, ba.batch, ba.rows, bb.cols, out)
+        },
+        _ -> (heap, word_atom(dim_atom)),
+      }
+    } else { dispatch_dyn_vec_ops(heap, at, op, dim_atom, wa, wb) },
+  }
+}
+
+/// Handles vector, outer, cross, and structured dynamic linalg dispatches for [zed_jit_linalg_dyn_f64].
+local dispatch_dyn_vec_ops(heap: RtHeap, at: AtomTable, op: int, dim_atom: int, wa: Word, wb: Word) -> (
+  RtHeap,
+  Word,
+) {
+  if op == OP_LINALG_DYN_GEMV {
+    match (read_mat_f64(heap, wa), read_vec_f64(heap, wb)) {
+      (#some(ma), #some(xv)) -> if ma.rows == 0 || ma.cols != xv.len { (heap, word_atom(dim_atom)) } else {
+        write_vec_f64(heap, at, eval_dyn_gemv_f64(ma.data, xv, ma.rows, ma.cols))
+      },
+      _ -> (heap, word_atom(dim_atom)),
+    }
+  } else if op == OP_LINALG_DYN_DOT {
+    match (read_vec_f64(heap, wa), read_vec_f64(heap, wb)) {
+      (#some(u), #some(v)) -> if u.len != v.len { (heap, word_atom(dim_atom)) } else {
+        (heap, Word(tag: tag_f64(), payload: f64_to_bits(eval_dyn_dot_f64(u, v))))
+      },
+      _ -> (heap, word_atom(dim_atom)),
+    }
+  } else if op == OP_LINALG_DYN_OUTER {
+    match (read_vec_f64(heap, wa), read_vec_f64(heap, wb)) {
+      (#some(u), #some(v)) -> write_mat_f64(heap, at, u.len, v.len, eval_dyn_outer_f64(u, v)),
+      _ -> (heap, word_atom(dim_atom)),
+    }
+  } else if op == OP_LINALG_CROSS3 || op == OP_LINALG_CROSS7 {
+    want = if op == OP_LINALG_CROSS3 then 3 else 7;
+    match (read_vec_f64(heap, wa), read_vec_f64(heap, wb)) {
+      (#some(u), #some(v)) -> if u.len != want || v.len != want { (heap, word_atom(dim_atom)) } else {
+        res = if want == 3 then eval_cross3_f64(u, v) else eval_cross7_f64(u, v);
+        write_vec_f64(heap, at, res)
+      },
+      _ -> (heap, word_atom(dim_atom)),
+    }
+  } else if op == OP_LINALG_DYN_STRUCT_MATMUL_DIAG || op == OP_LINALG_DYN_STRUCT_MATVEC_DIAG {
+    match unwrap_struct_pvec(heap, wa) {
+      #none -> (heap, word_atom(dim_atom)),
+      #some(inner) -> match (read_vec_f64(heap, inner), read_vec_f64(heap, wb)) {
+        (#some(d), #some(x)) -> if d.len != x.len { (heap, word_atom(dim_atom)) } else {
+          out = loop i {
+            initial .acc: [f64] = [];
+            while i < d.len;
+            acc' = acc.push((d[i] else #outOfBounds -> 0.0) * (x[i] else #outOfBounds -> 0.0));
+          }.acc;
+          write_vec_f64(heap, at, out)
+        },
+        _ -> (heap, word_atom(dim_atom)),
+      },
+    }
+  } else { (heap, word_atom(at.type_mismatch)) }
+}

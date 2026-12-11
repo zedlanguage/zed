@@ -2,6 +2,8 @@
 //!
 //! Mirrors: crates/zed-codegen/src/obj_emit.rs
 
+import codegen.rt_cli.{ExitReclaimPolicy, encode_output_mode_and_reclaim};
+
 import codegen.obj_emit_main.{build_aot_cli_spec, build_main_shim_clif, decode_port_caps, encode_port_caps};
 
 import codegen.proof_fold.{OptStats};
@@ -184,12 +186,13 @@ check_standalone_elf_summary(
   }
 }
 
-/// Runs proof-opts, builds `.rodata` atom table + optional C `main` shim, and returns [AotObject].
-emit_module_object_plan(
+/// Runs proof-opts and emits [AotObject] with an explicit standalone [ExitReclaimPolicy].
+emit_module_object_with_exit_reclaim(
   zir: ZirModule,
   rc: ModuleRcPlan,
   names: #none | #some(StringInterner),
   cfg: AotConfig,
+  reclaim: ExitReclaimPolicy,
 ) -> #ok(AotObject) | #err(CodegenError) {
   opt_plan = analyze_module_opts(zir, rc, cfg.enable_proof_opts);
   _ = decode_port_caps(encode_port_caps(cfg.port_caps));
@@ -199,6 +202,7 @@ emit_module_object_plan(
     4,
     atom_table_to_le_bytes(cfg.atoms),
   );
+  mode_code = encode_output_mode_and_reclaim(aot_output_mode_code(cfg.output_mode), reclaim);
   m_res: #ok(ClifModule) | #err(CodegenError) = if cfg.emit_main {
     match zir.entry {
       #none -> #err(#missingEntry),
@@ -210,7 +214,7 @@ emit_module_object_plan(
           cli_spec,
           cfg.stack_limit,
           cfg.port_caps,
-          aot_output_mode_code(cfg.output_mode),
+          mode_code,
         )
       },
     }
@@ -226,3 +230,17 @@ emit_module_object_plan(
     },
   }
 }
+
+/// Runs proof-opts, builds `.rodata` atom table + optional C `main` shim, and returns [AotObject].
+emit_module_object_plan(
+  zir: ZirModule,
+  rc: ModuleRcPlan,
+  names: #none | #some(StringInterner),
+  cfg: AotConfig,
+) -> #ok(AotObject) | #err(CodegenError) = emit_module_object_with_exit_reclaim(
+  zir,
+  rc,
+  names,
+  cfg,
+  #fullTeardownVerify,
+);

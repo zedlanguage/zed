@@ -27,7 +27,7 @@ import rt.word.{Word, word_as_bool, word_atom, word_unit};
 /// Filters a sequence (`Array`, `PVec`, or `PamSeq`) using pure predicate callback [pred].
 ///
 /// ## Params
-/// - [heap]: Owned [RtHeap].
+/// - [heap]: Owned `RtHeap`.
 /// - [at]: Built-in [AtomTable].
 /// - [coll]: Target sequence word.
 /// - [pred]: Predicate `(RtHeap, Word) -> (RtHeap, Word)` returning `bool` or failure atom.
@@ -87,7 +87,7 @@ zed_jit_seq_filter_owned(heap: RtHeap, at: AtomTable, coll: Word, pred: (RtHeap,
 /// Applies `PrimOp::Discard` over `PMap`, `PSet`, `Array`, `PVec`, or `PamSeq` via [pred].
 ///
 /// ## Params
-/// - [heap]: Owned [RtHeap].
+/// - [heap]: Owned `RtHeap`.
 /// - [at]: Built-in [AtomTable].
 /// - [coll]: Target collection word.
 /// - [pred]: Filter predicate `(RtHeap, Word) -> (RtHeap, Word)` returning `bool` or failure atom.

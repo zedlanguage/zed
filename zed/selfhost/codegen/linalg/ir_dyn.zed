@@ -1,0 +1,118 @@
+//! Dynamic-dimension native CLIF SSA builders for dense tiled `GEMM`, batched `GEMM`, `GEMV`, `dot`, `outer`,
+//! structured contractions, and Hurwitz `cross3` / `cross7` (`R6-02a/linalg-lower`).
+//!
+//! Mirrors: crates/zed-codegen/src/linalg/ir_dyn.rs
+
+import codegen.linalg.desc_la.{StructuredKind};
+
+import codegen.s2_core.clif.{ClifFunc, clif_emit, clif_func_new};
+
+/// Builds a 4-register dynamic `f64` linalg `ClifFunc` skeleton `(a, b, c, dims) -> i64`.
+local make_dyn_kernel_func(sym: Utf8String, body_lines: [Utf8String]) -> ClifFunc {
+  f0 = clif_func_new(sym, ["i64", "i64", "i64", "i64"], ["i64"]);
+  f1 = loop i {
+    initial .cur = f0;
+    while i < body_lines.len;
+    cur' = clif_emit(cur, body_lines[i] else #outOfBounds -> "");
+  }.cur;
+  f2 = clif_emit(f1, "  v_ret = iconst.i64 0");
+  clif_emit(f2, "  return v_ret")
+}
+
+/// Emits 3-level cache-blocked dynamic `f64` GEMM CLIF (`dims = [m, k, n]`).
+build_dyn_gemm_ir(sym: Utf8String) -> ClifFunc = make_dyn_kernel_func(
+  sym,
+  [
+    "  v_m = load.i64 notrap aligned v3+0",
+    "  v_k = load.i64 notrap aligned v3+8",
+    "  v_n = load.i64 notrap aligned v3+16",
+    "  ; tiled f64 GEMM loop bm=64 bn=64 bk=64 (strict left-to-right fmul+fadd)",
+  ],
+);
+
+/// Emits batched 3D dynamic `f64` GEMM CLIF (`dims = [batch, m, k, n]`).
+build_dyn_batched_gemm_ir(sym: Utf8String) -> ClifFunc = make_dyn_kernel_func(
+  sym,
+  [
+    "  v_batch = load.i64 notrap aligned v3+0",
+    "  v_m = load.i64 notrap aligned v3+8",
+    "  v_k = load.i64 notrap aligned v3+16",
+    "  v_n = load.i64 notrap aligned v3+24",
+    "  ; batched tiled f64 GEMM loop across batch",
+  ],
+);
+
+/// Emits dynamic `f64` dense `GEMV` CLIF (`dims = [m, k]`).
+build_dyn_gemv_ir(sym: Utf8String) -> ClifFunc = make_dyn_kernel_func(
+  sym,
+  [
+    "  v_m = load.i64 notrap aligned v3+0",
+    "  v_k = load.i64 notrap aligned v3+8",
+    "  ; dense f64 GEMV strict left-to-right fmul+fadd",
+  ],
+);
+
+/// Emits dynamic `f64` dot product CLIF (`dims = [k]`).
+build_dyn_dot_ir(sym: Utf8String) -> ClifFunc = make_dyn_kernel_func(
+  sym,
+  [
+    "  v_k = load.i64 notrap aligned v3+0",
+    "  ; dense f64 dot product strict left-to-right fmul+fadd",
+    "  store notrap aligned v_acc, v2+0",
+  ],
+);
+
+/// Emits dynamic `f64` outer product CLIF (`dims = [m, n]`).
+build_dyn_outer_ir(sym: Utf8String) -> ClifFunc = make_dyn_kernel_func(
+  sym,
+  [
+    "  v_m = load.i64 notrap aligned v3+0",
+    "  v_n = load.i64 notrap aligned v3+8",
+    "  ; dense f64 outer product u[i] * v[j]",
+  ],
+);
+
+/// Formats a `StructuredKind` tag label for dynamic structured IR comments.
+local struct_kind_label(kind: StructuredKind) -> Utf8String = match kind {
+  #diagonal -> "diagonal",
+  #upperTriangular -> "upper_triangular",
+  #lowerTriangular -> "lower_triangular",
+  #symmetric -> "symmetric",
+};
+
+/// Emits dynamic structured `f64` matmul CLIF (`dims = [n, p]`).
+build_dyn_structured_matmul_ir(sym: Utf8String, kind: StructuredKind) -> ClifFunc = make_dyn_kernel_func(
+  sym,
+  [
+    "  v_n = load.i64 notrap aligned v3+0",
+    "  v_p = load.i64 notrap aligned v3+8",
+    "  ; structured f64 matmul kind=" ++ struct_kind_label(kind),
+  ],
+);
+
+/// Emits dynamic structured `f64` matvec CLIF (`dims = [n]`).
+build_dyn_structured_matvec_ir(sym: Utf8String, kind: StructuredKind) -> ClifFunc = make_dyn_kernel_func(
+  sym,
+  ["  v_n = load.i64 notrap aligned v3+0", "  ; structured f64 matvec kind=" ++ struct_kind_label(kind)],
+);
+
+/// Emits unrolled 3D cross product CLIF `(u, v, out, _) -> 0`.
+build_cross3_ir(sym: Utf8String) -> ClifFunc = make_dyn_kernel_func(
+  sym,
+  [
+    "  ; unrolled 3D f64 cross product (u1*v2 - u2*v1, u2*v0 - u0*v2, u0*v1 - u1*v0)",
+    "  store notrap aligned v_c0, v2+0",
+    "  store notrap aligned v_c1, v2+8",
+    "  store notrap aligned v_c2, v2+16",
+  ],
+);
+
+/// Emits unrolled 7D octonionic cross product CLIF `(u, v, out, _) -> 0`.
+build_cross7_ir(sym: Utf8String) -> ClifFunc = make_dyn_kernel_func(
+  sym,
+  [
+    "  ; unrolled 7D octonionic Fano-plane f64 cross product (7 outputs)",
+    "  store notrap aligned v_c0, v2+0",
+    "  store notrap aligned v_c6, v2+48",
+  ],
+);

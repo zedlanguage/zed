@@ -46,10 +46,10 @@ coll_decl_specs() -> [CollRtDeclSpec] {
   ]
 }
 
-/// Dispatch call shape selected for an `R3-01` collection [PrimOp].
+/// Dispatch call shape selected for an `R3-01` collection `PrimOp`.
 type CollDispatchShape = #w1 | #w1Flag(int) | #w2 | #w2Flag(int) | #w2Op(int) | #w3 | #pack;
 
-/// Lowering target descriptor for an `R3-01` collection [PrimOp].
+/// Lowering target descriptor for an `R3-01` collection `PrimOp`.
 struct CollPrimTarget { symbol: Utf8String, shape: CollDispatchShape, releases_deferred_reuse: bool }
 
 /// Helper constructing a [CollPrimTarget].

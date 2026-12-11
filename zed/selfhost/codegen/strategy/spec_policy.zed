@@ -163,11 +163,11 @@ evaluate_speculative_select_fields(
 /// Folds [spec] into framed BLAKE3 [h] matching Rust `hash_speculation` byte-for-byte.
 ///
 /// ## Params
-/// - [h]: Active framed [Hasher].
+/// - [h]: Active framed `Hasher`.
 /// - [spec]: Speculation policy.
 ///
 /// ## Returns
-/// Updated [Hasher].
+/// Updated `Hasher`.
 hash_speculation(h: Hasher, spec: SpeculationPolicy) -> Hasher {
   h1 = h.write_u32(spec.tau_spec_cond_us).write_u32(spec.tau_spec_arm_us);
   sup = if spec.speculation_supported then 1 else 0;

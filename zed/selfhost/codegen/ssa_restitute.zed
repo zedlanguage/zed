@@ -105,7 +105,7 @@ local map_regions_to_funcs(zir: ZirModule) -> [int] {
   }.own
 }
 
-/// Fallback empty [RestitutedCallSite] with concrete field types.
+/// Fallback empty `RestitutedCallSite` with concrete field types.
 local empty_rest_site() -> RestitutedCallSite = RestitutedCallSite(
   slot_mask: 0,
   tags: [],

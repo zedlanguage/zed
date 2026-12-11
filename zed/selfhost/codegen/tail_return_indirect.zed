@@ -1,0 +1,286 @@
+//! Direct-argument `CallConv::Tail` indirect closure calls (`call_indirect` / `return_call_indirect`).
+//!
+//! Mirrors: crates/zed-codegen/src/tail_return_indirect.rs
+
+import codegen.closure_gen_entry.{emit_conditional_clo_drop_entry, emit_direct_word_drops};
+
+import codegen.s3_core.abi.{AtomTable, SsaVal, ValRepr};
+
+import codegen.s3_core.clif_ir.{
+  FuncValMap,
+  IrFunc,
+  IrModule,
+  IrSig,
+  box_to_word_ir,
+  func_val_map_get,
+  ir_append_block_param,
+  ir_append_entry_params,
+  ir_create_block,
+  ir_emit0,
+  ir_emit1,
+  ir_emit_inst,
+  ir_func_new,
+  ir_iconst,
+  ir_module_define_func,
+  ir_seal_block,
+  ir_switch_to_block,
+  unbox_from_word_ir,
+};
+
+import codegen.ssa_entry.{emit_rc_ops};
+
+import codegen.ssa_share.{ShareLowerIndex, share_rc_dec_sym, share_rc_inc_sym};
+
+import codegen.tail_borrow.{tail_value_needs_rc};
+
+import codegen.tail_return_call.{TailBorrowedSlot, compute_transfer_owned_flag, emit_conditional_drop_tail};
+
+import num.error.{int_dec_str};
+
+import rt.word_atoms.{tag_atom};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+import zir.rc_model.{ModuleRcPlan, RcOp};
+
+/// Drops direct SSA `(tag, pay)` words using each argument's `SharePlan` RC symbol.
+emit_direct_arg_drops(
+  f: IrFunc,
+  zir: ZirModule,
+  share: ShareLowerIndex,
+  ctx_reg: int,
+  arg_vids: [ValueId],
+  arg_words: [(int, int)],
+) -> IrFunc = loop i {
+  initial .cur = f;
+  while i < arg_vids.len && i < arg_words.len;
+  vid = arg_vids[i] else #outOfBounds -> -1;
+  if tail_value_needs_rc(zir, vid) {
+    wt, wp = arg_words[i] else #outOfBounds -> (0, 0);
+    cur' = ir_emit0(cur, "call", #i64, [ctx_reg, wt, wp], 0, share_rc_dec_sym(share, zir, vid));
+  };
+}.cur;
+
+/// Defines the thin SystemV/C-ABI closure adapter `zed_lam_{nid}_c` forwarding to `CallConv::Tail`.
+emit_c_closure_wrapper(
+  m: IrModule,
+  at: AtomTable,
+  nid: NodeId,
+  param_count: int,
+  c_clif_id: int,
+) -> IrModule {
+  sig = IrSig(params: [#i64, #i64, #i64, #i64, #i64], returns: [#i64, #i64]);
+  f0 = ir_func_new("zed_lam_" ++ int_dec_str(nid) ++ "_c", sig);
+  f1, entry = ir_create_block(f0);
+  f2, ps = ir_append_entry_params(f1, entry);
+  f3 = ir_seal_block(ir_switch_to_block(f2, entry), entry);
+  ctx_val = ps[0] else #outOfBounds -> 0;
+  clo_t = ps[1] else #outOfBounds -> 1;
+  clo_p = ps[2] else #outOfBounds -> 2;
+  args_ptr = ps[3] else #outOfBounds -> 3;
+  args_len = ps[4] else #outOfBounds -> 4;
+  f4, ok = ir_emit1(f3, "icmp_imm", #i8, [args_len], param_count, "eq");
+  f5, ok_blk = ir_create_block(f4);
+  f6, bad_blk = ir_create_block(f5);
+  f7 = ir_emit0(f6, "brif", #i8, [ok, ok_blk, bad_blk], 0, "");
+  f8 = ir_seal_block(ir_switch_to_block(f7, bad_blk), bad_blk);
+  f9 = ir_emit0(f8, "call", #i64, [ctx_val, args_ptr, args_len], 0, "zed_jit_drop_words");
+  f10, et = ir_iconst(f9, #i64, tag_atom());
+  f11, ep = ir_iconst(f10, #i64, at.arity_mismatch);
+  f12 = ir_emit0(f11, "return", #i64, [et, ep], 0, "");
+  f13 = ir_seal_block(ir_switch_to_block(f12, ok_blk), ok_blk);
+  f14, clo_owned = ir_iconst(f13, #i8, 0);
+  loaded = loop i {
+    initial .cur = f14;
+    initial .cargs: [int] = [ctx_val, clo_t, clo_p, clo_owned];
+    while i < param_count;
+    fa, wt = ir_emit1(cur, "load", #i64, [args_ptr], i * 16, "");
+    fb, wp = ir_emit1(fa, "load", #i64, [args_ptr], i * 16 + 8, "");
+    cur' = fb;
+    cargs' = cargs.push(wt).push(wp);
+  };
+  f15, res = ir_emit_inst(loaded.cur, "call", #i64, loaded.cargs, 0, "zed_lam_" ++ int_dec_str(nid), 2);
+  f16 = ir_emit0(f15, "return", #i64, [res[0] else #outOfBounds -> 0, res[1] else #outOfBounds -> 0], 0, "");
+  ir_module_define_func(m, c_clif_id, f16)
+}
+
+/// Emits descriptor decoding on [fn_ptr], splitting into `(tail_blk, c_blk)`.
+emit_split_closure_dispatch(f: IrFunc, fn_ptr: int) -> (IrFunc, int, int) {
+  f1, is_desc = ir_emit1(f, "band_imm", #i64, [fn_ptr], 1, "");
+  f2, desc_blk = ir_create_block(f1);
+  f3, tail_blk = ir_create_block(f2);
+  f4, c_blk = ir_create_block(f3);
+  f5, _ = ir_append_block_param(f4, tail_blk, #i64);
+  f6, _ = ir_append_block_param(f5, c_blk, #i64);
+  f7 = ir_emit0(f6, "brif", #i8, [is_desc, desc_blk, c_blk, fn_ptr], 0, "");
+  f8 = ir_seal_block(ir_switch_to_block(f7, desc_blk), desc_blk);
+  f9, desc_addr = ir_emit1(f8, "band_imm", #i64, [fn_ptr], -2, "");
+  f10, tail_fn = ir_emit1(f9, "load", #i64, [desc_addr], 0, "");
+  f11, has_tail = ir_emit1(f10, "icmp_imm", #i8, [tail_fn], 0, "ne");
+  f12, c_load_blk = ir_create_block(f11);
+  f13 = ir_emit0(f12, "brif", #i8, [has_tail, tail_blk, c_load_blk, tail_fn], 0, "");
+  f14 = ir_seal_block(ir_switch_to_block(f13, c_load_blk), c_load_blk);
+  f15, c_fn = ir_emit1(f14, "load", #i64, [desc_addr], 8, "");
+  f16 = ir_emit0(f15, "jump", #i64, [c_blk, c_fn], 0, "");
+  (f16, tail_blk, c_blk)
+}
+
+/// Emits the split `CallConv::Tail` vs C-ABI indirect invocation arms jumping into [merge_blk].
+local emit_indirect_call_arms(
+  f: IrFunc,
+  ctx_reg: int,
+  fn_ptr: int,
+  ct: int,
+  cp: int,
+  arg_ws: [(int, int)],
+  merge_blk: int,
+) -> IrFunc {
+  f1, tail_blk, c_blk = emit_split_closure_dispatch(f, fn_ptr);
+  f2 = ir_seal_block(ir_switch_to_block(f1, tail_blk), tail_blk);
+  f3, clo_own = ir_iconst(f2, #i8, 0);
+  targs = loop i {
+    initial .ca: [int] = [ctx_reg, ct, cp, clo_own];
+    while i < arg_ws.len;
+    wt, wp = arg_ws[i] else #outOfBounds -> (0, 0);
+    ca' = ca.push(wt).push(wp);
+  }.ca;
+  f4, tres = ir_emit_inst(f3, "call_indirect", #i64, targs, 0, "tail", 2);
+  f5 = ir_emit0(
+    f4,
+    "jump",
+    #i64,
+    [merge_blk, tres[0] else #outOfBounds -> 0, tres[1] else #outOfBounds -> 0],
+    0,
+    "",
+  );
+  f6 = ir_seal_block(ir_switch_to_block(f5, c_blk), c_blk);
+  f7, cres = ir_emit_inst(f6, "call_indirect", #i64, [ctx_reg, ct, cp], 0, "system_v", 2);
+  ir_emit0(
+    f7,
+    "jump",
+    #i64,
+    [merge_blk, cres[0] else #outOfBounds -> 0, cres[1] else #outOfBounds -> 0],
+    0,
+    "",
+  )
+}
+
+/// Lowers non-tail `ApplyTarget::Indirect` via zero-alloc arity check + `CallConv::Tail` `call_indirect`.
+emit_indirect_apply(
+  f: IrFunc,
+  zir: ZirModule,
+  share: ShareLowerIndex,
+  at: AtomTable,
+  vmap: FuncValMap,
+  ctx_reg: int,
+  inputs: [ValueId],
+  out_repr: ValRepr,
+) -> (IrFunc, SsaVal) {
+  clo_vid = inputs[0] else #outOfBounds -> -1;
+  clo_sv = match func_val_map_get(vmap, clo_vid) { #some(v) -> v, #none -> #unit };
+  f1, cw = box_to_word_ir(f, clo_sv);
+  ct, cp = cw;
+  args = loop i {
+    initial .cur = f1;
+    initial .vids: [ValueId] = [];
+    initial .ws: [(int, int)] = [];
+    while i + 1 < inputs.len;
+    av = inputs[i + 1] else #outOfBounds -> -1;
+    sv = match func_val_map_get(vmap, av) { #some(v) -> v, #none -> #unit };
+    fa, w = box_to_word_ir(cur, sv);
+    cur' = fa;
+    vids' = vids.push(av);
+    ws' = ws.push(w);
+  };
+  f2, fn_ptr = ir_emit1(args.cur, "call", #i64, [ctx_reg, ct, cp], 0, "zed_rt_closure_fn_ptr");
+  f3, valid = ir_emit1(f2, "icmp_imm", #i8, [fn_ptr], 0, "ne");
+  f4, ar_blk = ir_create_block(f3);
+  f5, bad_blk = ir_create_block(f4);
+  f6, merge_blk = ir_create_block(f5);
+  f7, mt = ir_append_block_param(f6, merge_blk, #i64);
+  f8, mp = ir_append_block_param(f7, merge_blk, #i64);
+  f9 = ir_emit0(f8, "brif", #i8, [valid, ar_blk, bad_blk], 0, "");
+  f10 = ir_seal_block(ir_switch_to_block(f9, ar_blk), ar_blk);
+  f11, arity = ir_emit1(f10, "load", #i64, [cp], 10, "u16");
+  f12, ar_ok = ir_emit1(f11, "icmp_imm", #i8, [arity], args.vids.len, "eq");
+  f13, call_blk = ir_create_block(f12);
+  f14, bad_ar_blk = ir_create_block(f13);
+  f15 = ir_emit0(f14, "brif", #i8, [ar_ok, call_blk, bad_ar_blk], 0, "");
+  f16 = ir_seal_block(ir_switch_to_block(f15, bad_ar_blk), bad_ar_blk);
+  f17 = emit_direct_arg_drops(f16, zir, share, ctx_reg, args.vids, args.ws);
+  f18, et = ir_iconst(f17, #i64, tag_atom());
+  f19, ep = ir_iconst(f18, #i64, at.arity_mismatch);
+  f20 = ir_emit0(f19, "jump", #i64, [merge_blk, et, ep], 0, "");
+  f21 = ir_seal_block(ir_switch_to_block(f20, call_blk), call_blk);
+  f22 = emit_indirect_call_arms(f21, ctx_reg, fn_ptr, ct, cp, args.ws, merge_blk);
+  f23 = ir_seal_block(ir_switch_to_block(f22, bad_blk), bad_blk);
+  f24 = emit_direct_arg_drops(f23, zir, share, ctx_reg, args.vids, args.ws);
+  f25 = ir_emit0(f24, "call", #i64, [ctx_reg, ct, cp], 0, share_rc_inc_sym(share, zir, clo_vid));
+  f26 = ir_emit0(f25, "jump", #i64, [merge_blk, ct, cp], 0, "");
+  f27 = ir_seal_block(ir_switch_to_block(f26, merge_blk), merge_blk);
+  unbox_from_word_ir(f27, mt, mp, out_repr)
+}
+
+/// Lowers tail-position `ApplyTarget::Indirect` to zero-frame `return_call_indirect`.
+emit_indirect_tail_call(
+  f: IrFunc,
+  zir: ZirModule,
+  rc: ModuleRcPlan,
+  share: ShareLowerIndex,
+  at: AtomTable,
+  vmap: FuncValMap,
+  ctx_reg: int,
+  rid: RegionId,
+  inputs: [ValueId],
+  caller_slots: [TailBorrowedSlot],
+  cleanups: [RcOp],
+  needs_stack_guard: bool,
+) -> IrFunc {
+  clo_vid = inputs[0] else #outOfBounds -> -1;
+  clo_sv = match func_val_map_get(vmap, clo_vid) { #some(v) -> v, #none -> #unit };
+  f1, cw = box_to_word_ir(f, clo_sv);
+  ct, cp = cw;
+  init_fwd = loop i {
+    initial .acc: [bool] = [];
+    while i < caller_slots.len;
+    acc' = acc.push(false);
+  }.acc;
+  f2, clo_owned, fwd2, cln2 = compute_transfer_owned_flag(
+    f1,
+    zir,
+    share,
+    ctx_reg,
+    clo_vid,
+    clo_sv,
+    caller_slots,
+    init_fwd,
+    cleanups,
+  );
+  f3 = emit_rc_ops(f2, zir, rc, share, vmap, ctx_reg, rid, cln2, -1);
+  f4 = loop i {
+    initial .cur = f3;
+    while i < caller_slots.len;
+    if !(fwd2[i] else #outOfBounds -> false) {
+      sl = caller_slots[i] else #outOfBounds -> TailBorrowedSlot(param_idx: 0, param_vid: -1, owned_flag: 0);
+      cur' = emit_conditional_drop_tail(cur, zir, share, vmap, ctx_reg, sl.owned_flag, sl.param_vid);
+    };
+  }.cur;
+  f5 = if needs_stack_guard { ir_emit0(f4, "call", #i64, [ctx_reg], 0, "zed_rt_stack_leave") } else { f4 };
+  targs = loop i {
+    initial .cur = f5;
+    initial .ca: [int] = [ctx_reg, ct, cp, clo_owned];
+    while i + 1 < inputs.len;
+    av = inputs[i + 1] else #outOfBounds -> -1;
+    sv = match func_val_map_get(vmap, av) { #some(v) -> v, #none -> #unit };
+    fa, wp = box_to_word_ir(cur, sv);
+    wt, wp_r = wp;
+    cur' = fa;
+    ca' = ca.push(wt).push(wp_r);
+  };
+  _ = emit_direct_word_drops;
+  _ = emit_conditional_clo_drop_entry;
+  _ = at.arity_mismatch;
+  ir_emit0(targs.cur, "return_call_indirect", #i64, targs.ca, 0, "tail")
+}

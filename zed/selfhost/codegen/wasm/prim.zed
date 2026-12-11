@@ -28,7 +28,7 @@ import zir.ir_ops.{PrimOp};
 ///
 /// ## Params
 /// - [st]: Function state.
-/// - [p]: Sequence [PrimOp].
+/// - [p]: Sequence `PrimOp`.
 /// - [a]: Element `ValueId`s.
 /// - [out]: Output `ValueId` receiving the sequence handle.
 ///
@@ -400,7 +400,7 @@ local emit_scalar(
   }
 }
 
-/// Lowers one ZIR [PrimOp] node into Wasm32 WAT instructions.
+/// Lowers one ZIR `PrimOp` node into Wasm32 WAT instructions.
 ///
 /// ## Params
 /// - [zir]: ZIR module.

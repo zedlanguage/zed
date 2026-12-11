@@ -14,7 +14,7 @@ import rt.word.{Word, word_as_atom, word_as_bool, word_as_int, word_is_unit};
 
 import rt.word_atoms.{tag_f64};
 
-/// Decodes an inline `Int` or heap `#bigint` [Word] into exact `Int`.
+/// Decodes an inline `Int` or heap `#bigint` `Word` into exact `Int`.
 local fmt_word_to_int(h: SimHeap, w: Word) -> #none | #some(Int) {
   match word_as_int(w) {
     #none -> match sim_get_slot(h, w) {
@@ -28,7 +28,7 @@ local fmt_word_to_int(h: SimHeap, w: Word) -> #none | #some(Int) {
 /// Worklist step for iterative canonical `Word` formatting.
 local type FmtStep = #wordStep(Word) | #textStep(Utf8String);
 
-/// Formats any runtime [Word] into deterministic canonical string encoding exact identity.
+/// Formats any runtime `Word` into deterministic canonical string encoding exact identity.
 format_word_canonical_impl(h: SimHeap, word: Word) -> Utf8String {
   empty_w: [FmtStep] = [];
   loop {
@@ -50,7 +50,7 @@ format_word_canonical_impl(h: SimHeap, word: Word) -> Utf8String {
   }.out
 }
 
-/// Formats one [Word] step onto `(text_prefix, updated_worklist)`.
+/// Formats one `Word` step onto `(text_prefix, updated_worklist)`.
 local format_one_word(h: SimHeap, w: Word, work: [FmtStep]) -> (Utf8String, [FmtStep]) {
   if word_is_unit(w) { ("unit", work) } else {
     match word_as_bool(w) {
@@ -68,7 +68,7 @@ local format_one_word(h: SimHeap, w: Word, work: [FmtStep]) -> (Utf8String, [Fmt
   }
 }
 
-/// Formats one heap-allocated [Word] step onto `(prefix, work)`.
+/// Formats one heap-allocated `Word` step onto `(prefix, work)`.
 local format_heap_word(h: SimHeap, w: Word, work: [FmtStep]) -> (Utf8String, [FmtStep]) {
   def_w = Word(tag: 0, payload: 0);
   def_f = SimField(key: 0, value: def_w);

@@ -1,0 +1,166 @@
+//! Real-hardware x86-64 ISA tier gating (`BaselineSse2`, `V2Plus`, `V3Avx2`, `V3Plus`, `V4Plus`).
+//!
+//! Mirrors: crates/zed-codegen/src/ssa_vec_backends/isa_gate.rs
+
+import codegen.quant_simd.types.{QuantKernelOp, quant_op_requires_hw_vnni_sdot, quant_op_requires_pshufb_tbl};
+
+import codegen.s3_core.error.{CodegenError, codegen_backend_err};
+
+import codegen.simd.plan.{SimdKernelPlan, simd_kernel_plan_validate};
+
+import codegen.simd.types.{simd_kernel_op_tail_mode};
+
+import codegen.strategy.targets.{TargetKind};
+
+import zir.intrinsics.{
+  cpu_feat_avx512vnni,
+  cpu_feat_sse2,
+  cpu_feat_sse41,
+  cpu_feat_ssse3,
+  cpu_feat_x86_v2_plus,
+  cpu_feat_x86_v3,
+  cpu_feat_x86_v3_plus,
+  cpu_feat_x86_v4_plus,
+};
+
+import zir.intrinsics_tiers.{CpuTierSpec};
+
+/// Real-hardware x86-64 microarchitecture ISA tier (`design/05-04 §5b`).
+type X86IsaTier = #baselineSse2 | #v2Plus | #v3Avx2 | #v3Plus | #v4Plus;
+
+/// Numeric ordinal for monotonic tier ordering (`0..=4`).
+x86_isa_tier_rank(tier: X86IsaTier) -> int = match tier {
+  #baselineSse2 -> 0,
+  #v2Plus -> 1,
+  #v3Avx2 -> 2,
+  #v3Plus -> 3,
+  #v4Plus -> 4,
+};
+
+/// Required capability bitmask from `zir.intrinsics` for [tier].
+x86_isa_tier_required_mask(tier: X86IsaTier) -> int = match tier {
+  #baselineSse2 -> cpu_feat_sse2(),
+  #v2Plus -> cpu_feat_x86_v2_plus(),
+  #v3Avx2 -> cpu_feat_x86_v3(),
+  #v3Plus -> cpu_feat_x86_v3_plus(),
+  #v4Plus -> cpu_feat_x86_v4_plus(),
+};
+
+/// Native vector register width in bits (`128`, `256`, or `512`) for [tier].
+x86_isa_tier_vector_width_bits(tier: X86IsaTier) -> int = match tier {
+  #baselineSse2 -> 128,
+  #v2Plus -> 128,
+  #v3Avx2 -> 256,
+  #v3Plus -> 256,
+  #v4Plus -> 512,
+};
+
+/// Canonical tier slug matching `CpuTierSpec::from_name`.
+x86_isa_tier_slug(tier: X86IsaTier) -> Utf8String = match tier {
+  #baselineSse2 -> "baseline",
+  #v2Plus -> "v2+",
+  #v3Avx2 -> "v3",
+  #v3Plus -> "v3+",
+  #v4Plus -> "v4+",
+};
+
+/// Corresponding `TargetKind` profile for strategy validation.
+x86_isa_tier_target_kind(tier: X86IsaTier) -> TargetKind = match tier {
+  #v4Plus -> #x86_64Avx512,
+  #baselineSse2 -> #x86_64Avx2,
+  #v2Plus -> #x86_64Avx2,
+  #v3Avx2 -> #x86_64Avx2,
+  #v3Plus -> #x86_64Avx2,
+};
+
+/// Builds a `CpuTierSpec` for x86-64 [tier] with constant-time flag [ct_dit_active].
+x86_isa_tier_to_cpu_tier_spec(tier: X86IsaTier, ct_dit_active: bool) -> CpuTierSpec = CpuTierSpec(
+  name: x86_isa_tier_slug(tier),
+  arch: #x86_64,
+  req_mask: x86_isa_tier_required_mask(tier),
+  vector_width_bits: x86_isa_tier_vector_width_bits(tier),
+  ct_dit_active:,
+);
+
+/// `O(1)` zero-allocation classifier returning the highest safe [X86IsaTier] supported by [mask].
+active_x86_isa_tier(mask: int) -> X86IsaTier {
+  v4p = cpu_feat_x86_v4_plus();
+  v3p = cpu_feat_x86_v3_plus();
+  v3 = cpu_feat_x86_v3();
+  v2p = cpu_feat_x86_v2_plus();
+  if bitAnd(mask, v4p) == v4p { #v4Plus } else if bitAnd(mask, v3p) == v3p { #v3Plus } else if bitAnd(
+    mask,
+    v3,
+  )
+    == v3 { #v3Avx2 } else if bitAnd(mask, v2p) == v2p { #v2Plus } else { #baselineSse2 }
+}
+
+/// `O(1)` predicate returning `true` iff [available_mask] satisfies every capability bit of [requested].
+isa_tier_supported(requested: X86IsaTier, available_mask: int) -> bool {
+  req = x86_isa_tier_required_mask(requested);
+  requested == #baselineSse2 || bitAnd(available_mask, req) == req
+}
+
+/// `O(1)` fail-closed ISA guard checking [available_mask] against [requested].
+validate_isa_tier_for_mask(requested: X86IsaTier, available_mask: int) -> #ok | #err(CodegenError) {
+  if isa_tier_supported(requested, available_mask) { #ok } else {
+    #err(
+      #targetErr(
+        "unguarded x86-64 ISA tier `"
+          ++ x86_isa_tier_slug(requested)
+          ++ "` requested: missing capability bits",
+      ),
+    )
+  }
+}
+
+/// `O(1)` ISA guard verifying that SIMD [plan] is legal under [tier] and [available_mask].
+validate_simd_isa_gate(plan: SimdKernelPlan, tier: X86IsaTier, available_mask: int) -> #ok
+  | #err(CodegenError) {
+  match validate_isa_tier_for_mask(tier, available_mask) {
+    #err(e) -> #err(e),
+    #ok -> match simd_kernel_plan_validate(plan) {
+      #err(_) -> #err(codegen_backend_err("invalid SIMD kernel plan `" ++ plan.symbol ++ "`")),
+      #ok -> {
+        needs_v4 = match simd_kernel_op_tail_mode(plan.op) { #some(#evlPredicated) -> true, _ -> false };
+        if needs_v4 && x86_isa_tier_rank(tier) < x86_isa_tier_rank(#v4Plus) {
+          #err(
+            #targetErr(
+              "EvlPredicated SIMD tail requires x86-64-v4+, active tier is `"
+                ++ x86_isa_tier_slug(tier)
+                ++ "`",
+            ),
+          )
+        } else if plan.target == #x86_64Avx512 && x86_isa_tier_rank(tier) < x86_isa_tier_rank(#v4Plus) {
+          #err(
+            #targetErr(
+              "AVX-512 SIMD kernel `"
+                ++ plan.symbol
+                ++ "` requires full x86-64-v4+ tier, active tier is `"
+                ++ x86_isa_tier_slug(tier)
+                ++ "`",
+            ),
+          )
+        } else { #ok }
+      },
+    },
+  }
+}
+
+/// `O(1)` predicate returning `true` iff [available_mask] satisfies `SSSE3` and `AVX512VNNI` for [op].
+quant_isa_gate_ok(op: QuantKernelOp, available_mask: int) -> bool {
+  ps_ok = !quant_op_requires_pshufb_tbl(op)
+    || bitAnd(available_mask, bitOr(cpu_feat_ssse3(), cpu_feat_sse41())) != 0;
+  vnni_ok = !quant_op_requires_hw_vnni_sdot(op) || bitAnd(available_mask, cpu_feat_avx512vnni()) != 0;
+  ps_ok && vnni_ok
+}
+
+/// `O(1)` fail-closed ISA guard checking `SSSE3` (`pshufb`) and `AVX512VNNI` for [op].
+validate_quant_isa_gate(op: QuantKernelOp, available_mask: int) -> #ok | #err(CodegenError) {
+  if quant_op_requires_pshufb_tbl(op)
+    && bitAnd(available_mask, bitOr(cpu_feat_ssse3(), cpu_feat_sse41())) == 0 {
+    #err(#targetErr("quant_simd PSHUFB LUT lowering requires SSSE3 capability bit"))
+  } else if quant_op_requires_hw_vnni_sdot(op) && bitAnd(available_mask, cpu_feat_avx512vnni()) == 0 {
+    #err(#targetErr("quant_simd hardware VNNI dot lowering requires AVX512VNNI capability bit"))
+  } else { #ok }
+}

@@ -1,0 +1,220 @@
+//! Stack-guard prologue and direct-argument parameter/capture unpacking for `CallConv::Tail` closures.
+//!
+//! Mirrors: crates/zed-codegen/src/closure_gen_entry.rs
+
+import codegen.s3_core.abi.{AtomTable, ValRepr};
+
+import codegen.s3_core.clif_ir.{
+  FuncValMap,
+  IrFunc,
+  func_val_map_insert,
+  func_val_map_new,
+  ir_create_block,
+  ir_emit0,
+  ir_emit1,
+  ir_emit_inst,
+  ir_iconst,
+  ir_seal_block,
+  ir_switch_to_block,
+  unbox_from_word_ir,
+};
+
+import codegen.s3_core.opt_plan.{ModuleOptPlan, module_opt_plan_repr};
+
+import codegen.ssa_share.{
+  ShareLowerIndex,
+  share_is_atomic,
+  share_is_region_parallel,
+  share_rc_dec_for_flag,
+  share_rc_inc_for_flag,
+};
+
+import rt.word_atoms.{tag_atom, tag_bool, tag_f64, tag_int, tag_unit};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{RegionId, ValueId};
+
+/// Drops a slice of direct SSA `(tag_reg, pay_reg)` words without allocating a stack slot.
+emit_direct_word_drops(f: IrFunc, ctx_val: int, words: [(int, int)], use_atomic: bool) -> IrFunc {
+  if words.len == 0 { f } else {
+    dec_sym = share_rc_dec_for_flag(use_atomic);
+    loop i {
+      initial .cur = f;
+      while i < words.len;
+      wt, wp = words[i] else #outOfBounds -> (0, 0);
+      cur' = ir_emit0(cur, "call", #i64, [ctx_val, wt, wp], 0, dec_sym);
+    }.cur
+  }
+}
+
+/// Emits `if clo_owned != 0 { dec_rc(ctx, ct, cp); }` directly in SSA IR.
+emit_conditional_clo_drop_entry(
+  f: IrFunc,
+  ctx_val: int,
+  ct: int,
+  cp: int,
+  clo_owned: int,
+  use_atomic: bool,
+) -> IrFunc {
+  f1, drop_blk = ir_create_block(f);
+  f2, cont_blk = ir_create_block(f1);
+  f3 = ir_emit0(f2, "brif", #i8, [clo_owned, drop_blk, cont_blk], 0, "");
+  f4 = ir_seal_block(ir_switch_to_block(f3, drop_blk), drop_blk);
+  dec_sym = share_rc_dec_for_flag(use_atomic);
+  f5 = ir_emit0(f4, "call", #i64, [ctx_val, ct, cp], 0, dec_sym);
+  f6 = ir_emit0(f5, "jump", #i64, [cont_blk], 0, "");
+  ir_seal_block(ir_switch_to_block(f6, cont_blk), cont_blk)
+}
+
+/// Emits the stack-depth entry guard for a `CallConv::Tail` closure trampoline.
+emit_lambda_stack_guard(
+  f: IrFunc,
+  at: AtomTable,
+  ctx_val: int,
+  clo_t: int,
+  clo_p: int,
+  clo_owned: int,
+  clo_atomic: bool,
+  arg_words: [(int, int)],
+  args_atomic: bool,
+) -> IrFunc {
+  f1, st_res = ir_emit_inst(f, "call", #i64, [ctx_val], 0, "zed_rt_stack_enter", 2);
+  st = st_res[0] else #outOfBounds -> 0;
+  sp = st_res[1] else #outOfBounds -> 0;
+  f2, ok = ir_emit1(f1, "icmp_imm", #i8, [st], tag_unit(), "eq");
+  f3, is_cancel = ir_emit1(f2, "icmp_imm", #i8, [sp], 4294967295, "eq");
+  f4, ovf_id = ir_iconst(f3, #i64, at.stack_overflow);
+  f5, ret_p = ir_emit1(f4, "select", #i64, [is_cancel, sp, ovf_id], 0, "");
+  f6, body_blk = ir_create_block(f5);
+  f7, fail_blk = ir_create_block(f6);
+  f8 = ir_emit0(f7, "brif", #i8, [ok, body_blk, fail_blk], 0, "");
+  f9 = ir_seal_block(ir_switch_to_block(f8, fail_blk), fail_blk);
+  f10 = emit_direct_word_drops(f9, ctx_val, arg_words, args_atomic);
+  f11 = emit_conditional_clo_drop_entry(f10, ctx_val, clo_t, clo_p, clo_owned, clo_atomic);
+  f12 = ir_emit0(f11, "return", #i64, [st, ret_p], 0, "");
+  ir_seal_block(ir_switch_to_block(f12, body_blk), body_blk)
+}
+
+/// Returns the expected `Word` tag discriminant for an unboxed `ValRepr`, or `#none` for `#boxedWord`.
+expected_lambda_word_tag(repr: ValRepr) -> #none | #some(int) = match repr {
+  #unboxedUnit -> #some(tag_unit()),
+  #unboxedBool -> #some(tag_bool()),
+  #unboxedI64 -> #some(tag_int()),
+  #unboxedF32 -> #some(tag_f64()),
+  #unboxedF64 -> #some(tag_f64()),
+  #unboxedAtom -> #some(tag_atom()),
+  #boxedWord -> #none,
+};
+
+/// Emits a dynamic tag guard on one direct-arg closure parameter with cleanup on failure.
+local emit_direct_param_tag_guard(
+  f: IrFunc,
+  at: AtomTable,
+  want_tag: int,
+  needs_stack_guard: bool,
+  use_atomic: bool,
+  ctx_val: int,
+  clo_t: int,
+  clo_p: int,
+  clo_owned: int,
+  clo_atomic: bool,
+  arg_words: [(int, int)],
+  wt: int,
+  wp: int,
+) -> IrFunc {
+  f1, ok = ir_emit1(f, "icmp_imm", #i8, [wt], want_tag, "eq");
+  f2, ok_blk = ir_create_block(f1);
+  f3, bad_blk = ir_create_block(f2);
+  f4 = ir_emit0(f3, "brif", #i8, [ok, ok_blk, bad_blk], 0, "");
+  f5 = ir_seal_block(ir_switch_to_block(f4, bad_blk), bad_blk);
+  f6, aid = ir_emit1(f5, "call", #i64, [ctx_val, wt, wp], 0, "zed_jit_user_atom_id");
+  f7, is_at = ir_emit1(f6, "icmp_imm", #i8, [aid], -1, "ne");
+  f8, atom_blk = ir_create_block(f7);
+  f9, tm_blk = ir_create_block(f8);
+  f10 = ir_emit0(f9, "brif", #i8, [is_at, atom_blk, tm_blk], 0, "");
+  f11 = ir_seal_block(ir_switch_to_block(f10, atom_blk), atom_blk);
+  f12 = ir_emit0(f11, "call", #i64, [ctx_val, wt, wp], 0, share_rc_inc_for_flag(use_atomic));
+  f13 = emit_direct_word_drops(f12, ctx_val, arg_words, use_atomic);
+  f14 = emit_conditional_clo_drop_entry(f13, ctx_val, clo_t, clo_p, clo_owned, clo_atomic);
+  f15 = if needs_stack_guard { ir_emit0(f14, "call", #i64, [ctx_val], 0, "zed_rt_stack_leave") } else { f14 };
+  f16 = ir_emit0(f15, "return", #i64, [wt, wp], 0, "");
+  f17 = ir_seal_block(ir_switch_to_block(f16, tm_blk), tm_blk);
+  f18 = emit_direct_word_drops(f17, ctx_val, arg_words, use_atomic);
+  f19 = emit_conditional_clo_drop_entry(f18, ctx_val, clo_t, clo_p, clo_owned, clo_atomic);
+  f20 = if needs_stack_guard { ir_emit0(f19, "call", #i64, [ctx_val], 0, "zed_rt_stack_leave") } else { f19 };
+  f21, et = ir_iconst(f20, #i64, tag_atom());
+  f22, ep = ir_iconst(f21, #i64, at.type_mismatch);
+  f23 = ir_emit0(f22, "return", #i64, [et, ep], 0, "");
+  ir_seal_block(ir_switch_to_block(f23, ok_blk), ok_blk)
+}
+
+/// Unpacks direct-arg closure parameters (with tag guards) and captured environment slots into `FuncValMap`.
+load_lambda_params(
+  zir: ZirModule,
+  opt: ModuleOptPlan,
+  share: ShareLowerIndex,
+  at: AtomTable,
+  f: IrFunc,
+  body_rid: RegionId,
+  param_count: int,
+  region_params: [ValueId],
+  needs_stack_guard: bool,
+  ctx_val: int,
+  clo_t: int,
+  clo_p: int,
+  clo_owned: int,
+  clo_atomic: bool,
+  arg_words: [(int, int)],
+) -> (IrFunc, FuncValMap) {
+  par_body = share_is_region_parallel(share, body_rid);
+  st = loop i {
+    initial .cur_f = f;
+    initial .vm = func_val_map_new();
+    while i < region_params.len;
+    pvid = region_params[i] else #outOfBounds -> 0;
+    repr = module_opt_plan_repr(opt, pvid);
+    if i < param_count {
+      wt, wp = arg_words[i] else #outOfBounds -> (0, 0);
+      f_guard = match expected_lambda_word_tag(repr) {
+        #some(want_tag) -> {
+          use_atom = par_body || share_is_atomic(share, zir, pvid);
+          emit_direct_param_tag_guard(
+            cur_f,
+            at,
+            want_tag,
+            needs_stack_guard,
+            use_atom,
+            ctx_val,
+            clo_t,
+            clo_p,
+            clo_owned,
+            clo_atomic,
+            arg_words,
+            wt,
+            wp,
+          )
+        },
+        #none -> cur_f,
+      };
+      f_unbox, sv = unbox_from_word_ir(f_guard, wt, wp, repr);
+      cur_f' = f_unbox;
+      vm' = func_val_map_insert(vm, pvid, sv);
+    } else {
+      f1, cap_idx = ir_iconst(cur_f, #i64, i - param_count);
+      f2, res = ir_emit_inst(
+        f1,
+        "call",
+        #i64,
+        [ctx_val, clo_t, clo_p, cap_idx],
+        0,
+        "zed_rt_closure_capture",
+        2,
+      );
+      f3, sv = unbox_from_word_ir(f2, res[0] else #outOfBounds -> 0, res[1] else #outOfBounds -> 0, repr);
+      cur_f' = f3;
+      vm' = func_val_map_insert(vm, pvid, sv);
+    };
+  };
+  (st.cur_f, st.vm)
+}

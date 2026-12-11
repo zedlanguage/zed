@@ -63,13 +63,13 @@ local is_parallel_scan_node(zir: ZirModule, nid: NodeId) -> bool {
   }
 }
 
-/// Derives default [ShareRoots] from [zir], seeding inter-thread ports and parallel scans.
+/// Derives default `ShareRoots` from [zir], seeding inter-thread ports and parallel scans.
 ///
 /// ## Params
 /// - [zir]: ZIR module.
 ///
 /// ## Returns
-/// Populated [ShareRoots].
+/// Populated `ShareRoots`.
 derive_share_roots(zir: ZirModule) -> ShareRoots {
   base = share_roots_new();
   pnodes = loop nid {
@@ -90,7 +90,7 @@ derive_share_roots(zir: ZirModule) -> ShareRoots {
 ///
 /// ## Params
 /// - [zir]: ZIR module.
-/// - [roots]: Active [ShareRoots].
+/// - [roots]: Active `ShareRoots`.
 ///
 /// ## Returns
 /// `true` when strictly single-threaded.
@@ -124,7 +124,7 @@ has_no_sharing_roots(zir: ZirModule, roots: ShareRoots) -> bool {
 ///
 /// ## Params
 /// - [zir]: ZIR module.
-/// - [roots]: Active [ShareRoots].
+/// - [roots]: Active `ShareRoots`.
 ///
 /// ## Returns
 /// `#ok(SharePlan)` or `#err(CodegenError)`.
@@ -138,11 +138,11 @@ analyze_and_verify_share_plan(zir: ZirModule, roots: ShareRoots) -> #ok(SharePla
   }
 }
 
-/// Indexed view of a verified [SharePlan] for `O(1)` codegen RC symbol and promotion lookup.
+/// Indexed view of a verified `SharePlan` for `O(1)` codegen RC symbol and promotion lookup.
 ///
 /// ## Fields
-/// - [plan]: Verified [SharePlan].
-/// - [stats]: Summary [ShareStats].
+/// - [plan]: Verified `SharePlan`.
+/// - [stats]: Summary `ShareStats`.
 /// - [promote_before_node]: Map from `NodeId` to deduplicated values promoted before the node.
 /// - [port_payloads]: Set of values promoted specifically at port-channel escape.
 /// - [promote_at_region_exit]: Map from `RegionId` to values promoted before region exit.
@@ -199,7 +199,7 @@ local fallback_local_index(zir: ZirModule) -> ShareLowerIndex {
 ///
 /// ## Params
 /// - [zir]: ZIR module.
-/// - [override_roots]: Optional explicit [ShareRoots].
+/// - [override_roots]: Optional explicit `ShareRoots`.
 /// - [strict_zir]: When `false`, permits single-threaded fallback on legacy minimal ZIR.
 ///
 /// ## Returns
@@ -284,6 +284,26 @@ share_rc_inc_sym(idx: ShareLowerIndex, zir: ZirModule, vid: ValueId) -> Utf8Stri
 share_rc_dec_sym(idx: ShareLowerIndex, zir: ZirModule, vid: ValueId) -> Utf8String {
   k: RcKind = share_plan_rc_kind(idx.plan, zir, vid);
   if k == #atomic then "zed_rt_dec_rc_atomic" else "zed_rt_dec_rc"
+}
+
+/// Selects `"zed_rt_dec_rc_atomic"` when [use_atomic] is `true`, else `"zed_rt_dec_rc"`.
+share_rc_dec_for_flag(use_atomic: bool) -> Utf8String = if use_atomic { "zed_rt_dec_rc_atomic" } else {
+  "zed_rt_dec_rc"
+};
+
+/// Selects `"zed_rt_inc_rc_atomic"` when [use_atomic] is `true`, else `"zed_rt_inc_rc"`.
+share_rc_inc_for_flag(use_atomic: bool) -> Utf8String = if use_atomic { "zed_rt_inc_rc_atomic" } else {
+  "zed_rt_inc_rc"
+};
+
+/// Returns `true` when region [rid] executes inside a parallel region in [idx].
+share_is_region_parallel(idx: ShareLowerIndex, rid: RegionId) -> bool = idx.plan.region_parallel[rid]
+  else #outOfBounds -> false;
+
+/// Returns `true` when value [vid] requires atomic RC under [idx].
+share_is_atomic(idx: ShareLowerIndex, zir: ZirModule, vid: ValueId) -> bool {
+  k: RcKind = share_plan_rc_kind(idx.plan, zir, vid);
+  k == #atomic
 }
 
 /// Emits `zed_rt_promote_rc_atomic` calls for every value promoted before node [nid].

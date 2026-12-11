@@ -1,0 +1,269 @@
+//! Native SSA lowering and C-ABI symbol declarations for `PrimOp::Keypath*` and multi-level `Reindex`.
+//!
+//! Mirrors: crates/zed-codegen/src/keypath_ops.rs
+
+import codegen.s3_core.abi.{AtomTable, SsaVal, ValRepr};
+
+import codegen.s3_core.clif_ir.{
+  FuncValMap,
+  IrFunc,
+  IrModule,
+  IrSig,
+  IrType,
+  box_to_word_ir,
+  func_val_map_get,
+  ir_emit_inst,
+  ir_iconst,
+  ir_module_declare_func,
+  unbox_from_word_ir,
+};
+
+import codegen.ssa_coll.{pack_words_to_slot_ir};
+
+import zir.facts.{ZirType};
+
+import zir.ir.{ZirModule, zir_edge_fact, zir_node_outputs};
+
+import zir.ir_ids.{NodeId, ValueId};
+
+import zir.ir_ops.{PrimOp};
+
+/// Declared `IrModule` handles for all five `zed_rt_keypath_*` C-ABI symbols.
+struct KeypathRtSymbols { show: int, origin: int, origin_show: int, shard: int, entries: int }
+
+/// Returns the 5 canonical `(symbol_name, param_types, return_types)` specs matching `KEYPATH_DECL_SPECS`.
+keypath_rt_symbol_specs() -> [(Utf8String, [IrType], [IrType])] {
+  w: [IrType] = [#i64, #i64];
+  [
+    ("zed_rt_keypath_show", [#i64, #i64, #i64], w),
+    ("zed_rt_keypath_origin", [#i64, #i64, #i64], w),
+    ("zed_rt_keypath_origin_show", [#i64, #i64, #i64], w),
+    ("zed_rt_keypath_shard", [#i64, #i64, #i64, #i64, #i64, #i64, #i64], w),
+    ("zed_rt_keypath_entries", [#i64, #i32, #i64, #i64], w),
+  ]
+}
+
+/// Declares all 5 `zed_rt_keypath_*` C-ABI symbols inside [m].
+declare_keypath_rt_symbols(m: IrModule) -> (IrModule, KeypathRtSymbols) {
+  specs = keypath_rt_symbol_specs();
+  st = loop i {
+    initial .cur = m;
+    initial .ids: [int] = [];
+    while i < specs.len;
+    name, ps, rs = specs[i] else #outOfBounds -> ("", [], []);
+    m2, id = ir_module_declare_func(cur, name, IrSig(params: ps, returns: rs), false);
+    cur' = m2;
+    ids' = ids.push(id);
+  };
+  g = (i: int) -> st.ids[i] else #outOfBounds -> 0;
+  (st.cur, KeypathRtSymbols(show: g(0), origin: g(1), origin_show: g(2), shard: g(3), entries: g(4)))
+}
+
+/// Computes the maximum nested collection depth of `ZirType` [ty] iteratively (`O(|ty|)`).
+zir_coll_depth(ty: ZirType) -> int {
+  empty_t: [ZirType] = [];
+  empty_d: [int] = [];
+  loop {
+    initial .best = 0;
+    initial .st: [ZirType] = [ty];
+    initial .sd: [int] = [0];
+    while st.len > 0;
+    rest_t, cur = st.pop() else #empty -> (empty_t, #unit);
+    rest_d, depth = sd.pop() else #empty -> (empty_d, 0);
+    match cur {
+      #map((_, v)) -> {
+        nxt = depth + 1;
+        if nxt > best {
+          best' = nxt;
+        };
+        st' = rest_t.push(v);
+        sd' = rest_d.push(nxt);
+      },
+      #array(v) -> {
+        nxt = depth + 1;
+        if nxt > best {
+          best' = nxt;
+        };
+        st' = rest_t.push(v);
+        sd' = rest_d.push(nxt);
+      },
+      #set(_) -> {
+        nxt = depth + 1;
+        if nxt > best {
+          best' = nxt;
+        };
+        st' = rest_t;
+        sd' = rest_d;
+      },
+      #range(_) -> {
+        nxt = depth + 1;
+        if nxt > best {
+          best' = nxt;
+        };
+        st' = rest_t;
+        sd' = rest_d;
+      },
+      #union(arms) -> {
+        pushed = loop j {
+          initial .t_acc = rest_t;
+          initial .d_acc = rest_d;
+          while j < arms.len;
+          arm = arms[j] else #outOfBounds -> #unit;
+          if match arm { #atomAny -> false, #atomSym(_) -> false, _ -> true } {
+            t_acc' = t_acc.push(arm);
+            d_acc' = d_acc.push(depth);
+          };
+        };
+        st' = pushed.t_acc;
+        sd' = pushed.d_acc;
+      },
+      _ -> {
+        if depth > best {
+          best' = depth;
+        };
+        st' = rest_t;
+        sd' = rest_d;
+      },
+    };
+  }.best
+}
+
+/// Infers `(in_depth, out_depth)` collection nesting levels for a `PrimOp::Reindex` node [nid].
+reindex_depths_for_node(zir: ZirModule, nid: NodeId, inputs: [ValueId]) -> (int, int) {
+  src_d = if inputs.len > 0 {
+    match zir_edge_fact(zir, inputs[0] else #outOfBounds -> 0) {
+      #some(f) -> zir_coll_depth(f.ty),
+      #none -> 1,
+    }
+  } else { 1 };
+  out_d = match zir_node_outputs(zir, nid) {
+    #none -> 1,
+    #some(os) -> if os.len > 0 {
+      match zir_edge_fact(zir, os[0] else #outOfBounds -> 0) { #some(f) -> zir_coll_depth(f.ty), #none -> 1 }
+    } else { 1 },
+  };
+  val_fn_fact = if inputs.len > 2 { zir_edge_fact(zir, inputs[2] else #outOfBounds -> 0) } else { #none };
+  key_fn_fact = if inputs.len > 1 { zir_edge_fact(zir, inputs[1] else #outOfBounds -> 0) } else { #none };
+  pair = match val_fn_fact {
+    #some(vf) -> match vf.ty {
+      #func((ps, rs)) -> {
+        vi = if ps.len > 0 { zir_coll_depth(ps[ps.len - 1] else #outOfBounds -> #unit) } else { 0 };
+        vo = if rs.len > 0 { zir_coll_depth(rs[0] else #outOfBounds -> #unit) } else { 0 };
+        #some((vi, vo))
+      },
+      _ -> #none,
+    },
+    #none -> match key_fn_fact {
+      #some(kf) -> match kf.ty {
+        #func((ps, _)) -> if ps.len == 2 {
+          vi = zir_coll_depth(ps[1] else #outOfBounds -> #unit);
+          #some((vi, vi))
+        } else { #none },
+        _ -> #none,
+      },
+      #none -> #none,
+    },
+  };
+  match pair {
+    #none -> (1, 1),
+    #some((vin_d, vout_d)) -> {
+      id_raw = src_d - vin_d;
+      od_raw = out_d - vout_d;
+      (if id_raw < 1 then 1 else id_raw, if od_raw < 1 then 1 else od_raw)
+    },
+  }
+}
+
+/// Resolves [inputs] slice index [idx] and boxes it to `(tag, payload)`.
+local box_in_kp(f: IrFunc, vm: FuncValMap, inputs: [ValueId], idx: int) -> (IrFunc, (int, int)) {
+  sv = if idx >= 0 && idx < inputs.len {
+    match func_val_map_get(vm, inputs[idx] else #outOfBounds -> -1) { #some(v) -> v, #none -> #unit }
+  } else { #unit };
+  box_to_word_ir(f, sv)
+}
+
+/// Calls [sym_name] with [args] and unboxes the returned `Word` into [out_repr].
+local call_unbox_kp(f: IrFunc, sym_name: Utf8String, args: [int], out_repr: ValRepr) -> (IrFunc, SsaVal) {
+  f1, res = ir_emit_inst(f, "call", #i64, args, 0, sym_name, 2);
+  unbox_from_word_ir(f1, res[0] else #outOfBounds -> 0, res[1] else #outOfBounds -> 0, out_repr)
+}
+
+/// Resolves all [inputs] into `SsaVal`s from [vm].
+local lookup_kp_vals(vm: FuncValMap, inputs: [ValueId]) -> [SsaVal] = loop i {
+  initial .acc: [SsaVal] = [];
+  while i < inputs.len;
+  sv = match func_val_map_get(vm, inputs[i] else #outOfBounds -> -1) { #some(v) -> v, #none -> #unit };
+  acc' = acc.push(sv);
+}.acc;
+
+/// Emits a packed-argument keypath C-ABI call `(ctx, ptr, len) -> Word`.
+local emit_pack_ctx_only(
+  f: IrFunc,
+  vm: FuncValMap,
+  ctx_val: int,
+  sym_name: Utf8String,
+  inputs: [ValueId],
+  out_repr: ValRepr,
+) -> (IrFunc, SsaVal) {
+  f1, pl = pack_words_to_slot_ir(f, lookup_kp_vals(vm, inputs));
+  ptr, len = pl;
+  call_unbox_kp(f1, sym_name, [ctx_val, ptr, len], out_repr)
+}
+
+/// Lowers any `PrimOp::Keypath*` primitive into SSA IR, returning `#none` for unrelated primitives.
+try_emit_keypath_prim(
+  f: IrFunc,
+  vm: FuncValMap,
+  at: AtomTable,
+  ctx_val: int,
+  op: PrimOp,
+  inputs: [ValueId],
+  out_repr: ValRepr,
+) -> #none | #some((IrFunc, SsaVal)) = match op {
+  #keypathShow -> #some(emit_pack_ctx_only(f, vm, ctx_val, "zed_rt_keypath_show", inputs, out_repr)),
+  #keypathOrigin -> #some(emit_pack_ctx_only(f, vm, ctx_val, "zed_rt_keypath_origin", inputs, out_repr)),
+  #keypathOriginShow -> {
+    f1, ow = box_in_kp(f, vm, inputs, 0);
+    ot, opv = ow;
+    #some(call_unbox_kp(f1, "zed_rt_keypath_origin_show", [ctx_val, ot, opv], out_repr))
+  },
+  #keypathShard -> {
+    f1, kw = box_in_kp(f, vm, inputs, 0);
+    f2, pw = box_in_kp(f1, vm, inputs, 1);
+    f3, sw = box_in_kp(f2, vm, inputs, 2);
+    kt, kp = kw;
+    pt, pp = pw;
+    st, sp = sw;
+    #some(call_unbox_kp(f3, "zed_rt_keypath_shard", [ctx_val, kt, kp, pt, pp, st, sp], out_repr))
+  },
+  #keypathEntries -> {
+    f1, cw = box_in_kp(f, vm, inputs, 0);
+    ct, cp = cw;
+    f2, inv = ir_iconst(f1, #i32, at.invalid);
+    #some(call_unbox_kp(f2, "zed_rt_keypath_entries", [ctx_val, inv, ct, cp], out_repr))
+  },
+  _ -> #none,
+};
+
+/// Emits `PrimOp::Reindex`, dispatching 1-level remaps to `zed_jit_reindex_owned` and multi-level to nested.
+emit_reindex_prim(
+  zir: ZirModule,
+  f: IrFunc,
+  vm: FuncValMap,
+  ctx_val: int,
+  atoms_ptr: int,
+  nid: NodeId,
+  inputs: [ValueId],
+  out_repr: ValRepr,
+) -> (IrFunc, SsaVal) {
+  in_d, out_d = reindex_depths_for_node(zir, nid, inputs);
+  f1, pl = pack_words_to_slot_ir(f, lookup_kp_vals(vm, inputs));
+  ptr, len = pl;
+  if in_d == 1 && out_d == 1 {
+    call_unbox_kp(f1, "zed_jit_reindex_owned", [ctx_val, atoms_ptr, ptr, len], out_repr)
+  } else {
+    f2, id_v = ir_iconst(f1, #i32, in_d);
+    f3, od_v = ir_iconst(f2, #i32, out_d);
+    call_unbox_kp(f3, "zed_jit_reindex_nested_owned", [ctx_val, atoms_ptr, ptr, len, id_v, od_v], out_repr)
+  }
+}

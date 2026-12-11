@@ -1,0 +1,81 @@
+//! Native SSA lowering and C-ABI symbol wiring for embedded PEG user grammars (`R7-03b/user-grammar`).
+//!
+//! Mirrors: crates/zed-codegen/src/ssa_user_grammar.rs
+
+import codegen.s3_core.abi.{AtomTable, SsaVal, ValRepr};
+
+import codegen.s3_core.clif_ir.{
+  FuncValMap,
+  IrFunc,
+  IrModule,
+  IrSig,
+  func_val_map_get,
+  ir_emit_inst,
+  ir_iconst,
+  ir_module_declare_func,
+  unbox_from_word_ir,
+};
+
+import codegen.ssa_coll.{pack_words_to_slot_ir};
+
+import zir.ir_ids.{ValueId};
+
+import zir.ir_ops.{PrimOp};
+
+/// Declared `IrModule` handles for embedded user-grammar C-ABI shims.
+struct UserGrammarRtSymbols { parse: int, serialize: int, parse_recover: int }
+
+/// Declares all 3 embedded user-grammar C-ABI symbols inside [m].
+declare_user_grammar_symbols(m: IrModule) -> (IrModule, UserGrammarRtSymbols) {
+  sig = IrSig(params: [#i64, #i32, #i32, #i64, #i64], returns: [#i64, #i64]);
+  m1, p = ir_module_declare_func(m, "zed_rt_user_grammar_parse", sig, false);
+  m2, s = ir_module_declare_func(m1, "zed_rt_user_grammar_serialize", sig, false);
+  m3, r = ir_module_declare_func(m2, "zed_rt_user_grammar_parse_recover", sig, false);
+  (m3, UserGrammarRtSymbols(parse: p, serialize: s, parse_recover: r))
+}
+
+/// Emits one user-grammar C-ABI call to [sym_name] packing [inputs] into a stack slot.
+local emit_grammar_call(
+  f: IrFunc,
+  vmap: FuncValMap,
+  at: AtomTable,
+  ctx_reg: int,
+  sym_name: Utf8String,
+  inputs: [ValueId],
+  out_repr: ValRepr,
+) -> (IrFunc, SsaVal) {
+  arg_vals = loop i {
+    initial .acc: [SsaVal] = [];
+    while i < inputs.len;
+    sv = match func_val_map_get(vmap, inputs[i] else #outOfBounds -> -1) { #some(v) -> v, #none -> #unit };
+    acc' = acc.push(sv);
+  }.acc;
+  f1, pl = pack_words_to_slot_ir(f, arg_vals);
+  args_ptr, args_len = pl;
+  f2, inv = ir_iconst(f1, #i32, at.invalid);
+  f3, alc = ir_iconst(f2, #i32, at.alloc_failed);
+  f4, r = ir_emit_inst(f3, "call", #i64, [ctx_reg, inv, alc, args_ptr, args_len], 0, sym_name, 2);
+  unbox_from_word_ir(f4, r[0] else #outOfBounds -> 0, r[1] else #outOfBounds -> 0, out_repr)
+}
+
+/// Lowers `GrammarParse`, `GrammarSerialize`, or `GrammarParseRecover` into SSA IR.
+try_emit_user_grammar_prim(
+  f: IrFunc,
+  vmap: FuncValMap,
+  at: AtomTable,
+  ctx_reg: int,
+  op: PrimOp,
+  inputs: [ValueId],
+  out_repr: ValRepr,
+) -> #none | #some((IrFunc, SsaVal)) = match op {
+  #grammarParse -> #some(
+    emit_grammar_call(f, vmap, at, ctx_reg, "zed_rt_user_grammar_parse", inputs, out_repr),
+  ),
+  #grammarSerialize -> #some(
+    emit_grammar_call(f, vmap, at, ctx_reg, "zed_rt_user_grammar_serialize", inputs, out_repr),
+  ),
+  #grammarParseRecover -> #some(
+    emit_grammar_call(f, vmap, at, ctx_reg, "zed_rt_user_grammar_parse_recover", inputs, out_repr),
+  ),
+  _ -> #none,
+};

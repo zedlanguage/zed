@@ -1,0 +1,199 @@
+//! Native SSA lowering and `ZFFI` binary descriptor codec for `@foreign` direct & isolated stubs (`R7-03a`).
+//!
+//! Mirrors: crates/zed-codegen/src/ffi_call/lower_ssa.rs
+
+import codegen.c_abi.layout.{layout_cache_new};
+
+import codegen.c_abi.types.{
+  CFnPtrSig,
+  CTypeArena,
+  CTypeId,
+  c_arena_opaque,
+  c_arena_ptr,
+  c_arena_prim,
+  c_type_arena_new,
+};
+
+import codegen.ffi_call.plan.{lower_foreign_call};
+
+import codegen.ffi_call.plan_types.{
+  ForeignCallLoweringPlan,
+  ForeignImportDecl,
+  ForeignParamMarshaling,
+  ForeignReturnMarshaling,
+  OwnedHandleReturn,
+};
+
+import codegen.s1_core.bytes_util.{push_u16_le, push_u32_le};
+
+import codegen.s1_core.clif_ir.{CodegenError};
+
+import ds.id.{u32_max};
+
+import zir.ffi_meta.{ZirFfiPrim, ZirForeignImport, zir_ffi_prim_tag};
+
+/// Appends length-prefixed UTF-8 string (`u16_le len + bytes`) onto [out], failing if `> 65535` bytes.
+local push_u16_str(out: [int], s: Utf8String) -> #ok([int]) | #err(CodegenError) {
+  n = s.byte_len;
+  if n > 65535 { #err(#backend("@foreign descriptor string exceeds 65535 bytes: `" ++ s ++ "`")) } else {
+    b1 = push_u16_le(out, n);
+    b2 = loop i {
+      initial .acc = b1;
+      while i < n;
+      acc' = acc.push(s.byte_at(i) else #outOfBounds -> 0);
+    }.acc;
+    #ok(b2)
+  }
+}
+
+/// Encodes `ZirForeignImport` [imp] into the canonical binary `ZFFI` wire descriptor decoded by `zed-rt`.
+encode_ffi_desc(imp: ZirForeignImport) -> #ok([int]) | #err(CodegenError) {
+  if imp.params.len > 255 {
+    #err(#backend("@foreign `" ++ imp.symbol ++ "` parameter count exceeds u8 limit"))
+  } else {
+    f0 = if imp.isolated then 1 else 0;
+    f1 = if imp.ret_must_consume then bitOr(f0, 2) else f0;
+    flags = if imp.commutes_all then bitOr(f1, 4) else f1;
+    // "ZFFI" = [90, 70, 70, 73]
+    h0 = [90, 70, 70, 73, flags, zir_ffi_prim_tag(imp.ret), imp.params.len, 0];
+    h1 = push_u32_le(
+      push_u32_le(push_u32_le(push_u32_le(h0, imp.lost_atom), imp.signal_atom), imp.exit_atom),
+      imp.none_atom,
+    );
+    h2 = loop i {
+      initial .acc = h1;
+      while i < imp.params.len;
+      p = imp.params[i] else #outOfBounds -> #void;
+      acc' = acc.push(zir_ffi_prim_tag(p));
+    }.acc;
+    h3 = loop i {
+      initial .acc = h2;
+      while i < imp.params.len;
+      cons = imp.param_consumes[i] else #outOfBounds -> false;
+      acc' = acc.push(if cons then 1 else 0);
+    }.acc;
+    rel = match imp.release_symbol { #some(r) -> r, #none -> "" };
+    match push_u16_str(h3, imp.library) {
+      #err(e) -> #err(e),
+      #ok(h4) -> match push_u16_str(h4, imp.symbol) { #err(e) -> #err(e), #ok(h5) -> push_u16_str(h5, rel) },
+    }
+  }
+}
+
+/// Maps one `ZirFfiPrim` [p] into a `CTypeId` inside [arena].
+local map_zir_prim_to_c(arena: CTypeArena, p: ZirFfiPrim, void_t: CTypeId, opaque_h: CTypeId) -> (
+  CTypeArena,
+  CTypeId,
+) = match p {
+  #void -> (arena, void_t),
+  #bool -> c_arena_prim(arena, #bool),
+  #i8 -> c_arena_prim(arena, #i8),
+  #u8 -> c_arena_prim(arena, #u8),
+  #i16 -> c_arena_prim(arena, #i16),
+  #u16 -> c_arena_prim(arena, #u16),
+  #i32 -> c_arena_prim(arena, #i32),
+  #u32 -> c_arena_prim(arena, #u32),
+  #i64 -> c_arena_prim(arena, #i64),
+  #u64 -> c_arena_prim(arena, #u64),
+  #iSize -> c_arena_prim(arena, #sSizeT),
+  #uSize -> c_arena_prim(arena, #sizeT),
+  #f32 -> c_arena_prim(arena, #f32),
+  #f64 -> c_arena_prim(arena, #f64),
+  #ptr -> c_arena_ptr(arena, void_t, false, false),
+  #nullablePtr -> c_arena_ptr(arena, void_t, false, true),
+  #handle -> c_arena_ptr(arena, opaque_h, false, false),
+  #nullableHandle -> c_arena_ptr(arena, opaque_h, false, true),
+};
+
+/// Sanitizes a library path or logical name into a valid identifier for `ForeignImportDecl`.
+sanitize_logical_lib_name(raw: Utf8String) -> Utf8String {
+  n = raw.byte_len;
+  last_sep = loop i {
+    initial .pos = -1;
+    while i < n;
+    b = raw.byte_at(i) else #outOfBounds -> 0;
+    if b == 47 || b == 92 {
+      pos' = i;
+    };
+  }.pos;
+  start = last_sep + 1;
+  out = loop i {
+    initial .acc = "";
+    while start + i < n;
+    b = raw.byte_at(start + i) else #outOfBounds -> 0;
+    ok = b >= 48 && b <= 57 || b >= 65 && b <= 90 || b >= 97 && b <= 122 || b == 95 || b == 45 || b == 46;
+    ch = if ok then from_codepoint(b) else "_";
+    acc' = acc ++ ch;
+  }.acc;
+  if out.byte_len == 0 { "lib_" } else {
+    b0 = out.byte_at(0) else #outOfBounds -> 0;
+    is_alpha = b0 >= 65 && b0 <= 90 || b0 >= 97 && b0 <= 122 || b0 == 95;
+    if is_alpha then out else "lib_" ++ out
+  }
+}
+
+/// Validates and lowers `ZirForeignImport` [imp] into a certified psABI `ForeignCallLoweringPlan`.
+plan_foreign_import(imp: ZirForeignImport) -> #ok(ForeignCallLoweringPlan) | #err(CodegenError) {
+  a0 = c_type_arena_new();
+  a1, opaque_h = c_arena_opaque(a0, "ZedOpaqueHandle");
+  a2, void_t = c_arena_prim(a1, #void);
+  ps = loop i {
+    initial .ar = a2;
+    initial .c_ps: [CTypeId] = [];
+    initial .pm: [ForeignParamMarshaling] = [];
+    while i < imp.params.len;
+    p = imp.params[i] else #outOfBounds -> #void;
+    ar2, tid = map_zir_prim_to_c(ar, p, void_t, opaque_h);
+    cons = imp.param_consumes[i] else #outOfBounds -> false;
+    m: ForeignParamMarshaling = if cons { #consumesHandle(#none, true) } else {
+      match p {
+        #ptr -> #borrowedPtr(1, false),
+        #handle -> #borrowedPtr(1, false),
+        #nullablePtr -> #borrowedPtr(1, true),
+        #nullableHandle -> #borrowedPtr(1, true),
+        _ -> #byValue,
+      }
+    };
+    ar' = ar2;
+    c_ps' = c_ps.push(tid);
+    pm' = pm.push(m);
+  };
+  a3, c_ret = map_zir_prim_to_c(ps.ar, imp.ret, void_t, opaque_h);
+  ret_m: ForeignReturnMarshaling = match imp.ret {
+    #handle -> #ownedHandle(
+      OwnedHandleReturn(
+        release_fn: if imp.ret_must_consume then #none else imp.release_symbol,
+        must_consume_by: if imp.ret_must_consume then ["consume"] else [],
+        on_abort: if imp.ret_must_consume then imp.release_symbol else #none,
+        keeps_param_indices: [],
+        required_align: 1,
+      ),
+    ),
+    #nullableHandle -> #ownedHandle(
+      OwnedHandleReturn(
+        release_fn: if imp.ret_must_consume then #none else imp.release_symbol,
+        must_consume_by: if imp.ret_must_consume then ["consume"] else [],
+        on_abort: if imp.ret_must_consume then imp.release_symbol else #none,
+        keeps_param_indices: [],
+        required_align: 1,
+      ),
+    ),
+    _ -> #plainValue,
+  };
+  decl = ForeignImportDecl(
+    library: sanitize_logical_lib_name(imp.library),
+    symbol: imp.symbol,
+    sig: CFnPtrSig(params: ps.c_ps, ret: c_ret, variadic: false),
+    execution: if imp.isolated then #isolatedChild else #callerThread,
+    commutes_all: imp.commutes_all,
+    param_marshaling: ps.pm,
+    return_marshaling: ret_m,
+    includes_lost_atom: imp.lost_atom != u32_max(),
+    requires_fp_isolation: true,
+  );
+  cache = layout_cache_new(#sysVAmd64, #c11);
+  match lower_foreign_call(a3, cache, decl) {
+    #ok((_, plan)) -> #ok(plan),
+    #err(_) -> #err(#backend("@foreign call planning failed for `" ++ imp.symbol ++ "`")),
+  }
+}

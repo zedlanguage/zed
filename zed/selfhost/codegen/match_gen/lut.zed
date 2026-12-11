@@ -54,7 +54,7 @@ type LutTable = #scalar8(ScalarLutKind, [int], int)
 /// Validated `.rodata` LUT ready for SSA emission.
 struct PreparedLut { lo: int, span: int, pre_rc: [RcOp], post_rc: [RcOp], table: LutTable }
 
-/// Converts a ZIR [ConstVal] to a [LutConst], or `#none` for non-LUT carriers.
+/// Converts a ZIR `ConstVal` to a [LutConst], or `#none` for non-LUT carriers.
 const_val_to_lut(cv: ConstVal) -> #none | #some(LutConst) {
   match cv {
     #unit -> #some(#unit),

@@ -1,0 +1,310 @@
+//! Direct mutual (`return_call`) and self-tail loop jump lowering plus borrow-mask transfer (`R2-04`).
+//!
+//! Mirrors: crates/zed-codegen/src/tail_return_call.rs
+
+import codegen.s3_core.abi.{SsaVal, ValRepr};
+
+import codegen.s3_core.clif_ir.{
+  FuncValMap,
+  IrFunc,
+  IrSig,
+  box_to_word_ir,
+  convert_repr_ir,
+  func_val_map_get,
+  ir_create_block,
+  ir_emit0,
+  ir_emit1,
+  ir_iconst,
+  ir_seal_block,
+  ir_switch_to_block,
+};
+
+import codegen.s3_core.opt_plan.{ModuleOptPlan, module_opt_plan_repr};
+
+import codegen.ssa_entry.{emit_rc_ops, func_specialized_sig};
+
+import codegen.ssa_share.{ShareLowerIndex, share_rc_dec_sym, share_rc_inc_sym};
+
+import codegen.tail_borrow.{TailBorrowPlan, tail_borrow_has_mask, tail_borrow_params_of, tail_value_needs_rc};
+
+import ds.id.{set_bool};
+
+import num.error.{int_dec_str};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{FuncId, RegionId, ValueId};
+
+import zir.rc_model.{ModuleRcPlan, RcOp};
+
+/// Ownership-tracked `Borrowed` formal parameter slot carried across tail iterations or `return_call`.
+struct TailBorrowedSlot { param_idx: int, param_vid: ValueId, owned_flag: int }
+
+/// Builds the `CallConv::Tail` signature for [fid], appending `tail_borrow_mask: I64` when needed.
+func_tail_sig(
+  zir: ZirModule,
+  opt: ModuleOptPlan,
+  fid: FuncId,
+  body: RegionId,
+  borrow: TailBorrowPlan,
+) -> IrSig {
+  base = func_specialized_sig(zir, opt, body);
+  if tail_borrow_has_mask(borrow, fid) { base with { params = base.params.push(#i64) } } else { base }
+}
+
+/// Extracts per-parameter `I8` ownership flags from optional `tail_borrow_mask: I64`.
+init_borrowed_flags_from_mask(
+  f: IrFunc,
+  borrowed_meta: [(int, ValueId)],
+  tail_borrow_mask: #none | #some(int),
+) -> (IrFunc, [int]) {
+  st = loop i {
+    initial .cur = f;
+    initial .flags: [int] = [];
+    while i < borrowed_meta.len;
+    param_idx, _ = borrowed_meta[i] else #outOfBounds -> (0, -1);
+    pair = match tail_borrow_mask {
+      #none -> ir_iconst(cur, #i8, 0),
+      #some(mask) -> {
+        f1, shifted = if param_idx == 0 { (cur, mask) } else {
+          ir_emit1(cur, "ushr_imm", #i64, [mask], param_idx, "")
+        };
+        f2, bit = ir_emit1(f1, "band_imm", #i64, [shifted], 1, "");
+        ir_emit1(f2, "ireduce", #i8, [bit], 0, "")
+      },
+    };
+    f_next, flag = pair;
+    cur' = f_next;
+    flags' = flags.push(flag);
+  };
+  (st.cur, st.flags)
+}
+
+/// Finds the first `#drop(target)` or `#dropResidual` entry matching [target] in [ops], or `-1`.
+find_drop_pos(ops: [RcOp], target: ValueId) -> int = loop i {
+  initial .found = -1;
+  while i < ops.len && found == -1;
+  op = ops[i] else #outOfBounds -> #drop(-1);
+  hit = match op { #drop(v) -> v == target, #dropResidual((agg, _)) -> agg == target, _ -> false };
+  if hit {
+    found' = i;
+  };
+}.found;
+
+/// Removes element at index [pos] from [ops] preserving order.
+local remove_rc_op_at(ops: [RcOp], pos: int) -> [RcOp] = loop i {
+  initial .out: [RcOp] = [];
+  while i < ops.len;
+  if i != pos {
+    out' = out.push(ops[i] else #outOfBounds -> #drop(-1));
+  };
+}.out;
+
+/// Emits conditional `dec_rc` for one tail-owned `Borrowed` parameter [pvid] guarded by [owned_flag].
+emit_conditional_drop_tail(
+  f: IrFunc,
+  zir: ZirModule,
+  share: ShareLowerIndex,
+  vmap: FuncValMap,
+  ctx_reg: int,
+  owned_flag: int,
+  pvid: ValueId,
+) -> IrFunc {
+  f1, drop_blk = ir_create_block(f);
+  f2, cont_blk = ir_create_block(f1);
+  f3 = ir_emit0(f2, "brif", #i8, [owned_flag, drop_blk, cont_blk], 0, "");
+  f4 = ir_seal_block(ir_switch_to_block(f3, drop_blk), drop_blk);
+  sv = match func_val_map_get(vmap, pvid) { #some(v) -> v, #none -> #unit };
+  f5, wp = box_to_word_ir(f4, sv);
+  wt, wp_r = wp;
+  f6 = ir_emit0(f5, "call", #i64, [ctx_reg, wt, wp_r], 0, share_rc_dec_sym(share, zir, pvid));
+  f7 = ir_emit0(f6, "jump", #i64, [cont_blk], 0, "");
+  ir_seal_block(ir_switch_to_block(f7, cont_blk), cont_blk)
+}
+
+/// Emits prologue drops for any `Borrowed` parameter whose bit is set in [mask_val].
+emit_tail_borrow_mask_prologue_drops(
+  f: IrFunc,
+  zir: ZirModule,
+  share: ShareLowerIndex,
+  borrow: TailBorrowPlan,
+  vmap: FuncValMap,
+  ctx_reg: int,
+  fid: FuncId,
+  mask_val: int,
+) -> IrFunc {
+  borrowed = tail_borrow_params_of(borrow, fid);
+  loop i {
+    initial .cur = f;
+    while i < borrowed.len;
+    idx, pvid = borrowed[i] else #outOfBounds -> (64, -1);
+    if idx >= 0 && idx < 64 {
+      f1, bit = ir_iconst(cur, #i64, shl(1, idx));
+      f2, masked = ir_emit1(f1, "band", #i64, [mask_val, bit], 0, "");
+      f3, is_set = ir_emit1(f2, "icmp_imm", #i8, [masked], 0, "ne");
+      cur' = emit_conditional_drop_tail(f3, zir, share, vmap, ctx_reg, is_set, pvid);
+    };
+  }.cur
+}
+
+/// Computes the `I8` ownership transfer flag (`0`/`1`) for passing [arg_vid] into a borrowed tail slot.
+compute_transfer_owned_flag(
+  f: IrFunc,
+  zir: ZirModule,
+  share: ShareLowerIndex,
+  ctx_reg: int,
+  arg_vid: ValueId,
+  arg_val: SsaVal,
+  caller_slots: [TailBorrowedSlot],
+  forwarded: [bool],
+  cleanups: [RcOp],
+) -> (IrFunc, int, [bool], [RcOp]) {
+  if !tail_value_needs_rc(zir, arg_vid) {
+    f1, z = ir_iconst(f, #i8, 0);
+    (f1, z, forwarded, cleanups)
+  } else {
+    dpos = find_drop_pos(cleanups, arg_vid);
+    unfwd = if dpos == -1 {
+      loop i {
+        initial .hit = -1;
+        while i < caller_slots.len && hit == -1;
+        sl = caller_slots[i]
+          else #outOfBounds -> TailBorrowedSlot(param_idx: 0, param_vid: -1, owned_flag: 0);
+        if !(forwarded[i] else #outOfBounds -> true) && sl.param_vid == arg_vid {
+          hit' = i;
+        };
+      }.hit
+    } else { -1 };
+    if unfwd >= 0 {
+      sl = caller_slots[unfwd]
+        else #outOfBounds -> TailBorrowedSlot(param_idx: 0, param_vid: -1, owned_flag: 0);
+      (f, sl.owned_flag, set_bool(forwarded, unfwd, true), cleanups)
+    } else if dpos >= 0 {
+      f1, one = ir_iconst(f, #i8, 1);
+      (f1, one, forwarded, remove_rc_op_at(cleanups, dpos))
+    } else {
+      f1, wp = box_to_word_ir(f, arg_val);
+      wt, wp_r = wp;
+      f2 = ir_emit0(f1, "call", #i64, [ctx_reg, wt, wp_r], 0, share_rc_inc_sym(share, zir, arg_vid));
+      f3, one = ir_iconst(f2, #i8, 1);
+      (f3, one, forwarded, cleanups)
+    }
+  }
+}
+
+/// Assembles the optional 64-bit `tail_borrow_mask` argument for a cross-function `return_call`.
+local build_tail_borrow_mask_arg(
+  f: IrFunc,
+  zir: ZirModule,
+  share: ShareLowerIndex,
+  borrow: TailBorrowPlan,
+  vmap: FuncValMap,
+  ctx_reg: int,
+  target_fid: FuncId,
+  inputs: [ValueId],
+  caller_slots: [TailBorrowedSlot],
+  init_fwd: [bool],
+  cleanups: [RcOp],
+  cargs: [int],
+) -> (IrFunc, [int], [bool], [RcOp]) {
+  if !tail_borrow_has_mask(borrow, target_fid) { (f, cargs, init_fwd, cleanups) } else {
+    f0, zero = ir_iconst(f, #i64, 0);
+    bp = tail_borrow_params_of(borrow, target_fid);
+    res = loop i {
+      initial .cur = f0;
+      initial .acc_m = zero;
+      initial .fwd = init_fwd;
+      initial .cln = cleanups;
+      while i < bp.len;
+      pidx, _ = bp[i] else #outOfBounds -> (0, -1);
+      arg_vid = inputs[pidx] else #outOfBounds -> -1;
+      arg_val = match func_val_map_get(vmap, arg_vid) { #some(v) -> v, #none -> #unit };
+      f1, flg, fwd2, cln2 = compute_transfer_owned_flag(
+        cur,
+        zir,
+        share,
+        ctx_reg,
+        arg_vid,
+        arg_val,
+        caller_slots,
+        fwd,
+        cln,
+      );
+      f2, flg64 = ir_emit1(f1, "uextend", #i64, [flg], 0, "");
+      f3, sh = if pidx == 0 { (f2, flg64) } else { ir_emit1(f2, "ishl_imm", #i64, [flg64], pidx, "") };
+      f4, nm = ir_emit1(f3, "bor", #i64, [acc_m, sh], 0, "");
+      cur' = f4;
+      acc_m' = nm;
+      fwd' = fwd2;
+      cln' = cln2;
+    };
+    (res.cur, cargs.push(res.acc_m), res.fwd, res.cln)
+  }
+}
+
+/// Emits a zero-frame cross-function `return_call` to [target_fid] with borrow-mask assembly and cleanup.
+emit_direct_tail_return_call(
+  f: IrFunc,
+  zir: ZirModule,
+  rc: ModuleRcPlan,
+  opt: ModuleOptPlan,
+  share: ShareLowerIndex,
+  borrow: TailBorrowPlan,
+  vmap: FuncValMap,
+  ctx_reg: int,
+  rid: RegionId,
+  target_fid: FuncId,
+  callee_param_vids: [ValueId],
+  inputs: [ValueId],
+  caller_slots: [TailBorrowedSlot],
+  cleanups: [RcOp],
+  needs_stack_guard: bool,
+) -> IrFunc {
+  init_fwd = for _i in 0..<caller_slots.len { false };
+  packed = loop i {
+    initial .cur = f;
+    initial .cargs: [int] = [ctx_reg];
+    while i < inputs.len && i < callee_param_vids.len;
+    iv = inputs[i] else #outOfBounds -> -1;
+    pv = callee_param_vids[i] else #outOfBounds -> -1;
+    sv = match func_val_map_get(vmap, iv) { #some(v) -> v, #none -> #unit };
+    f1, cv = convert_repr_ir(cur, sv, module_opt_plan_repr(opt, pv));
+    cur' = f1;
+    cargs' = match cv {
+      #unit -> cargs,
+      #boolReg(r) -> cargs.push(r),
+      #i64Reg(r) -> cargs.push(r),
+      #f32Reg(r) -> cargs.push(r),
+      #f64Reg(r) -> cargs.push(r),
+      #atomReg(r) -> cargs.push(r),
+      #wordReg(t, p) -> cargs.push(t).push(p),
+    };
+  };
+  f_cln0, final_args, fwd_final, rem_cleanups = build_tail_borrow_mask_arg(
+    packed.cur,
+    zir,
+    share,
+    borrow,
+    vmap,
+    ctx_reg,
+    target_fid,
+    inputs,
+    caller_slots,
+    init_fwd,
+    cleanups,
+    packed.cargs,
+  );
+  f_cln1 = emit_rc_ops(f_cln0, zir, rc, share, vmap, ctx_reg, rid, rem_cleanups, -1);
+  f_cln2 = loop i {
+    initial .cur = f_cln1;
+    while i < caller_slots.len;
+    if !(fwd_final[i] else #outOfBounds -> false) {
+      sl = caller_slots[i] else #outOfBounds -> TailBorrowedSlot(param_idx: 0, param_vid: -1, owned_flag: 0);
+      cur' = emit_conditional_drop_tail(cur, zir, share, vmap, ctx_reg, sl.owned_flag, sl.param_vid);
+    };
+  }.cur;
+  f_cln3 = if needs_stack_guard { ir_emit0(f_cln2, "call", #i64, [ctx_reg], 0, "zed_rt_stack_leave") } else {
+    f_cln2
+  };
+  ir_emit0(f_cln3, "return_call", #i64, final_args, 0, "zed_fn_" ++ int_dec_str(target_fid))
+}

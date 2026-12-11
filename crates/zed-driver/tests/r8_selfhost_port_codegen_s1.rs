@@ -183,10 +183,21 @@ fn all_67_shard1_rust_files_are_mirrored_and_transitively_reached() -> TestRes {
     }
     let roots = [
         "codegen.shard1",
+        "codegen.shard2",
+        "codegen.shard3",
+        "codegen.delta_sync",
         "codegen.tests_s1.probe_abi",
         "codegen.tests_s1.probe_approx_gpu_intr",
         "codegen.tests_s1.probe_c_abi_dwarf",
         "codegen.tests_s1.probe_ffi",
+        "codegen.tests_s2.probe_linalg",
+        "codegen.tests_s2.probe_mlir_loop",
+        "codegen.tests_s2.probe_proof_match",
+        "codegen.tests_s2.probe_quant_par_rt",
+        "codegen.tests_s3.probe_rt_ops",
+        "codegen.tests_s3.probe_simd",
+        "codegen.tests_s3.probe_strategy",
+        "codegen.tests_s3.probe_wasm_ssa",
     ];
     let mut visited = BTreeSet::new();
     let mut q = VecDeque::new();

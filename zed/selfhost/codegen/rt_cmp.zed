@@ -22,7 +22,7 @@ import rt.word.{Word, word_as_bool, word_as_int, word_atom, word_is_heap_ptr, wo
 
 import rt.word_atoms.{tag_bool, tag_f64};
 
-/// Constructs a boolean [Word].
+/// Constructs a boolean `Word`.
 word_bool_rt(b: bool) -> Word = Word(tag: tag_bool(), payload: if b then 1 else 0);
 
 /// Returns `true` iff [w] points to a live UTF-8 rope in [h].
@@ -30,7 +30,7 @@ is_rope(h: SimHeap, w: Word) -> bool {
   match sim_get_slot(h, w) { #some(sl) -> match sl.obj { #rope(_) -> true, _ -> false }, #none -> false }
 }
 
-/// Decodes an inline `Int` or heap `#bigint` [Word] into exact `Int`.
+/// Decodes an inline `Int` or heap `#bigint` `Word` into exact `Int`.
 word_to_int_sim(h: SimHeap, w: Word) -> #none | #some(Int) {
   match word_as_int(w) {
     #none -> match sim_get_slot(h, w) {
@@ -41,7 +41,7 @@ word_to_int_sim(h: SimHeap, w: Word) -> #none | #some(Int) {
   }
 }
 
-/// Decodes a heap `#rat` [Word] into exact `Rat`.
+/// Decodes a heap `#rat` `Word` into exact `Rat`.
 word_to_rat_sim(h: SimHeap, w: Word) -> #none | #some(Rat) {
   match sim_get_slot(h, w) { #some(sl) -> match sl.obj { #rat(r) -> #some(r), _ -> #none }, #none -> #none }
 }
@@ -406,5 +406,5 @@ eval_order_binary(h: SimHeap, op: int, at: AtomTable, a: Word, b: Word) -> Word 
   }
 }
 
-/// Formats any runtime [Word] into deterministic canonical string encoding exact identity.
+/// Formats any runtime `Word` into deterministic canonical string encoding exact identity.
 format_word_canonical(h: SimHeap, word: Word) -> Utf8String = format_word_canonical_impl(h, word);

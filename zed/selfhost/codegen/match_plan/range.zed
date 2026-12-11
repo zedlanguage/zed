@@ -62,12 +62,12 @@ struct SwitchAnalysisCtx {
   val_map: [SsaVal],
 }
 
-/// Sentinel empty [Node] for bounds-checked arena reads.
+/// Sentinel empty `Node` for bounds-checked arena reads.
 local dummy_nd() -> Node {
   Node(region: 0, kind: #returnNode, inputs: IdSpan(start: 0, len: 0), outputs: IdSpan(start: 0, len: 0))
 }
 
-/// Returns the producing [NodeId] of [val], or `#none` for region parameters.
+/// Returns the producing `NodeId` of [val], or `#none` for region parameters.
 def_node_of(val: ValueDef) -> #none | #some(NodeId) {
   match val.origin { #nodeOutput(node, _) -> #some(node), #regionParam(_, _) -> #none }
 }

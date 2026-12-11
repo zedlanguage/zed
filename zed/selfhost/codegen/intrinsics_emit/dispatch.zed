@@ -2,11 +2,13 @@
 //!
 //! Mirrors: crates/zed-codegen/src/intrinsics_emit/dispatch.rs
 
+import codegen.intrinsics.{X86IsaFlags, tier_isa_override_for_idx};
+
 import codegen.s1_core.clif_ir.{ClifBlock, ClifFunction, ClifInst, clif_sig_sysv};
 
 import codegen.s1_core.str_util.{fmt_int};
 
-import ds.id.{set_bool};
+import ds.id.{set_bool, set_int};
 
 import intern.interner.{sym_id};
 
@@ -14,15 +16,107 @@ import span.types.{span_synthetic};
 
 import zir.arr.{contains_int};
 
-import zir.intrinsics.{cpu_feat_dit_doit};
+import zir.intrinsics.{IntrinsicId, cpu_feat_dit_doit};
 
-import zir.intrinsics_tiers.{CpuTierSpec, TierVariantEntry, cpu_tier_baseline, target_arch_host};
+import zir.intrinsics_tiers.{
+  CpuTierSpec,
+  IntrinsicTag,
+  TierVariantEntry,
+  cpu_tier_baseline,
+  target_arch_host,
+};
 
 import zir.ir.{FuncDef, Node, Region, ZirModule};
 
 import zir.ir_ids.{FuncId, RegionId};
 
 import zir.ir_ops.{ElseArm, IdSpan};
+
+/// Optional `IntrinsicId` carrier for dense per-function lookup tables.
+type OptIntrinsicId = #none | #some(IntrinsicId);
+
+/// Pre-indexed `O(F + K + T)` multi-tier dispatch, intrinsic tag, `@cryptosafe`, and ISA lookup table.
+struct TierVariantIndex {
+  tier_of_func: [int],
+  intrinsic_of_func: [OptIntrinsicId],
+  is_cryptosafe_func: [bool],
+  variants_by_base: Map(int, [(int, FuncId)]),
+  tier_isas: [#none | #some(X86IsaFlags)],
+}
+
+/// Updates slot [idx] in an optional `IntrinsicId` array (`RC=1`).
+local set_opt_intr(xs: [OptIntrinsicId], idx: int, val: OptIntrinsicId) -> [OptIntrinsicId] = if idx >= 0
+  && idx < xs.len { xs.set(idx, val) else #outOfBounds -> [] } else { xs };
+
+/// Builds a [TierVariantIndex] from [zir] and [base_flags] in one `O(F + K + T)` pass.
+tier_variant_index_build(zir: ZirModule, base_flags: X86IsaFlags) -> TierVariantIndex {
+  n = zir.funcs.len;
+  t0 = for _i in 0..<n { 0 };
+  i0: [OptIntrinsicId] = loop k {
+    initial .acc: [OptIntrinsicId] = [];
+    while k < n;
+    acc' = acc.push(#none);
+  }.acc;
+  c0 = for _i in 0..<n { false };
+  intr = loop i {
+    initial .arr = i0;
+    while i < zir.intrinsics.len;
+    tag = zir.intrinsics[i] else #outOfBounds -> IntrinsicTag(func: -1, id: #bitPopcount);
+    arr' = set_opt_intr(arr, tag.func, #some(tag.id));
+  }.arr;
+  cs = loop i {
+    initial .arr = c0;
+    while i < zir.cryptosafe_funcs.len;
+    fid = zir.cryptosafe_funcs[i] else #outOfBounds -> -1;
+    arr' = set_bool(arr, fid, true);
+  }.arr;
+  empty_vs: [(int, FuncId)] = [];
+  tvs = loop i {
+    initial .tof = t0;
+    initial .vmap: Map(int, [(int, FuncId)]) = Map();
+    while i < zir.tier_variants.len;
+    tv = zir.tier_variants[i]
+      else #outOfBounds -> TierVariantEntry(base_func: -1, tier_idx: 0, variant_func: -1);
+    tof' = set_int(tof, tv.variant_func, tv.tier_idx);
+    cur = vmap.get(tv.base_func) else #notFound -> empty_vs;
+    vmap' = vmap.set(tv.base_func, sort_variants_desc(cur.push((tv.tier_idx, tv.variant_func))));
+  };
+  isas = loop idx {
+    initial .acc: [#none | #some(X86IsaFlags)] = [];
+    while idx < zir.cpu_tiers.len;
+    acc' = acc.push(tier_isa_override_for_idx(base_flags, zir, idx));
+  }.acc;
+  TierVariantIndex(
+    tier_of_func: tvs.tof,
+    intrinsic_of_func: intr,
+    is_cryptosafe_func: cs,
+    variants_by_base: tvs.vmap,
+    tier_isas: isas,
+  )
+}
+
+/// Returns the assigned CPU tier index for [fid] in `O(1)`.
+tier_index_tier_of(idx: TierVariantIndex, fid: FuncId) -> int = idx.tier_of_func[fid] else #outOfBounds -> 0;
+
+/// Returns the `@intrinsic` ID bound to [fid] in `O(1)`, or `#none`.
+tier_index_intrinsic_of(idx: TierVariantIndex, fid: FuncId) -> #none
+  | #some(IntrinsicId) = idx.intrinsic_of_func[fid] else #outOfBounds -> #none;
+
+/// Returns `true` iff [fid] is marked `@cryptosafe` in `O(1)`.
+tier_index_is_cryptosafe(idx: TierVariantIndex, fid: FuncId) -> bool = idx.is_cryptosafe_func[fid]
+  else #outOfBounds -> false;
+
+/// Returns the descending-priority `(tier_idx, variant_func)` list for [base] in `O(1)`.
+tier_index_variants_of(idx: TierVariantIndex, base: FuncId) -> [(int, FuncId)] = idx.variants_by_base.get(
+  base,
+)
+  else #notFound -> [];
+
+/// Returns the cached per-tier `X86IsaFlags` override for [fid] in `O(1)`.
+tier_index_isa_for_func(idx: TierVariantIndex, fid: FuncId) -> #none | #some(X86IsaFlags) {
+  tidx = tier_index_tier_of(idx, fid);
+  idx.tier_isas[tidx] else #outOfBounds -> #none
+}
 
 /// One sorted dispatch branch `(tier_idx, variant_func, effective_mask)` in descending priority order.
 struct TierDispatchArm { tier_idx: int, variant_func: FuncId, eff_mask: int }
@@ -159,7 +253,7 @@ emit_tier_dispatcher_clif(name: Utf8String, plan: TierDispatcherPlan) -> ClifFun
   ClifFunction(name:, sig:, blocks: arm_blks.push(fb_blk))
 }
 
-/// Pushes child regions of [nd.kind] from `zir.region_pool` / `else_arm_pool` onto [rs0].
+/// Pushes child regions of `nd.kind` from `zir.region_pool` / `else_arm_pool` onto [rs0].
 local push_node_child_regions(zir: ZirModule, nd: Node, rs0: [RegionId]) -> [RegionId] {
   push_span = (rs: [RegionId], sp: IdSpan) -> loop i {
     initial .acc = rs;
@@ -187,7 +281,7 @@ local push_node_child_regions(zir: ZirModule, nd: Node, rs0: [RegionId]) -> [Reg
   }
 }
 
-/// Typed empty [Region] fallback preventing `[never; 0]` union widening.
+/// Typed empty `Region` fallback preventing `[never; 0]` union widening.
 local empty_region() -> Region = Region(kind: #function, params: [], nodes: [], results: []);
 
 /// Walks regions reachable from [fid]'s body marking directly applied non-omitted callees live.
@@ -270,38 +364,44 @@ compute_live_top_funcs(zir: ZirModule, omitted: [bool]) -> [bool] {
       };
     };
     if seed.wk.len == 0 { for _i in 0..<n { true } } else {
+      empty_vs: [FuncId] = [];
+      vmap = loop ti {
+        initial .m: Map(int, [FuncId]) = Map();
+        while ti < zir.tier_variants.len;
+        tv = zir.tier_variants[ti]
+          else #outOfBounds -> TierVariantEntry(base_func: -1, tier_idx: 0, variant_func: -1);
+        cur = m.get(tv.base_func) else #notFound -> empty_vs;
+        m' = m.set(tv.base_func, cur.push(tv.variant_func));
+      }.m;
       empty_work: [FuncId] = [];
       loop {
         initial .lv = seed.lv;
         initial work = seed.wk;
         while work.len > 0;
         rest, fid = work.pop() else #empty -> (empty_work, -1);
-        tstep = loop ti {
-          initial .l = lv;
-          initial .w = rest;
-          initial .is_disp = false;
-          while ti < zir.tier_variants.len;
-          tv = zir.tier_variants[ti]
-            else #outOfBounds -> TierVariantEntry(base_func: -1, tier_idx: 0, variant_func: -1);
-          if tv.base_func == fid {
-            is_disp' = true;
-            vf = tv.variant_func;
-            if vf >= 0
-              && vf < n
-              && !(omitted[vf] else #outOfBounds -> false)
-              && !(l[vf] else #outOfBounds -> true) {
-              l' = set_bool(l, vf, true);
-              w' = w.push(vf);
+        match vmap.get(fid) {
+          #notFound -> {
+            nl, nw = walk_func_body(zir, omitted, fid, lv, rest);
+            lv' = nl;
+            work' = nw;
+          },
+          vs -> {
+            tstep = loop j {
+              initial .l = lv;
+              initial .w = rest;
+              while j < vs.len;
+              vf = vs[j] else #outOfBounds -> -1;
+              if vf >= 0
+                && vf < n
+                && !(omitted[vf] else #outOfBounds -> false)
+                && !(l[vf] else #outOfBounds -> true) {
+                l' = set_bool(l, vf, true);
+                w' = w.push(vf);
+              };
             };
-          };
-        };
-        if tstep.is_disp {
-          lv' = tstep.l;
-          work' = tstep.w;
-        } else {
-          nl, nw = walk_func_body(zir, omitted, fid, tstep.l, tstep.w);
-          lv' = nl;
-          work' = nw;
+            lv' = tstep.l;
+            work' = tstep.w;
+          },
         };
       }.lv
     }

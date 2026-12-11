@@ -269,7 +269,7 @@ sort_dedup_strs(xs: [Utf8String]) -> [Utf8String] {
   }.out
 }
 
-/// Returns `true` iff [s] is present in ascending sorted [sorted] in `O(log n)`.
+/// Returns the index of [target] in ascending sorted [sorted] in `O(log n)`, or `#none`.
 binary_search_str(sorted: [Utf8String], target: Utf8String) -> int | #none {
   r = loop {
     initial lo = 0;

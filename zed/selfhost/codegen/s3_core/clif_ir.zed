@@ -273,9 +273,12 @@ unbox_from_word_ir(f: IrFunc, tag_reg: int, pay_reg: int, target: ValRepr) -> (I
   match target {
     #unboxedUnit -> (f, #unit),
     #unboxedBool -> {
-      p1 = ir_emit1(f, "ireduce", #i8, [pay_reg], 0, "");
-      (f1, r) = p1;
-      (f1, #boolReg(r))
+      f1, bt = ir_iconst(f, #i64, 1);
+      f2, is_b = ir_emit1(f1, "icmp", #i8, [tag_reg, bt], 0, "eq");
+      f3, z = ir_iconst(f2, #i64, 0);
+      f4, is_nz = ir_emit1(f3, "icmp", #i8, [pay_reg, z], 0, "ne");
+      f5, r = ir_emit1(f4, "band", #i8, [is_b, is_nz], 0, "");
+      (f5, #boolReg(r))
     },
     #unboxedI64 -> (f, #i64Reg(pay_reg)),
     #unboxedAtom -> (f, #atomReg(pay_reg)),

@@ -1,0 +1,111 @@
+//! Arbitrary-precision `BigInt` parallel canonical-tree fallback shim for `PrimOp::ParFold` (`R3-04`).
+//!
+//! Mirrors: crates/zed-codegen/src/rt_par_fold.rs
+
+import codegen.rt_join_seq.{extract_seq_words_res};
+
+import codegen.rt_owned.{int_to_word_with_atom, word_to_int};
+
+import codegen.s3_core.abi.{AtomTable};
+
+import rt.heap_raw.{RtHeap};
+
+import rt.word.{Word, word_atom, word_int, word_unit};
+
+import zir.par_fold_flags.{
+  par_fold_op_add,
+  par_fold_op_bit_and,
+  par_fold_op_bit_or,
+  par_fold_op_bit_xor,
+  par_fold_op_max,
+  par_fold_op_min,
+  par_fold_op_mul,
+};
+
+/// Returns the empty-collection result `Word` for `BigInt` parallel reduction under combiner [op].
+empty_bigint_word(at: AtomTable, op: int, empty_returns_atom: bool) -> Word {
+  if empty_returns_atom { word_atom(at.empty) } else if op == par_fold_op_add()
+    || op == par_fold_op_bit_or()
+    || op == par_fold_op_bit_xor() { word_int(0) } else if op == par_fold_op_mul() { word_int(1) } else if op
+    == par_fold_op_bit_and() { word_int(-1) } else if op == par_fold_op_min() || op == par_fold_op_max() {
+    word_atom(at.empty)
+  } else { word_atom(at.type_mismatch) }
+}
+
+/// Applies exact binary integer combiner [op] to `(a, b)`, returning `#none` on invalid opcode.
+local combine_bigint_op(op: int, a: int, b: int) -> #none | #some(int) {
+  if op == par_fold_op_add() { #some(a + b) } else if op == par_fold_op_mul() { #some(a * b) } else if op
+    == par_fold_op_min() { #some(if a <= b then a else b) } else if op == par_fold_op_max() {
+    #some(if a >= b then a else b)
+  } else if op == par_fold_op_bit_and() { #some(bitAnd(a, b)) } else if op == par_fold_op_bit_or() {
+    #some(bitOr(a, b))
+  } else if op == par_fold_op_bit_xor() { #some(bitXor(a, b)) } else { #none }
+}
+
+/// Reduces a non-empty exact integer slice [ints] in canonical balanced binary tree order.
+reduce_bigints_canonical_tree(ints: [int], op: int) -> #none | #some(int) {
+  if ints.len == 0 { #none } else {
+    st = loop {
+      initial .cur = ints;
+      initial .ok = true;
+      while cur.len > 1 && ok;
+      step = loop i {
+        initial .nxt: [int] = [];
+        initial .step_ok = true;
+        while i * 2 < cur.len && step_ok;
+        a = cur[i * 2] else #outOfBounds -> 0;
+        if i * 2 + 1 < cur.len {
+          b = cur[i * 2 + 1] else #outOfBounds -> 0;
+          match combine_bigint_op(op, a, b) {
+            #none -> {
+              step_ok' = false;
+            },
+            #some(c) -> {
+              nxt' = nxt.push(c);
+            },
+          };
+        } else {
+          nxt' = nxt.push(a);
+        };
+      };
+      cur' = step.nxt;
+      ok' = step.step_ok;
+    };
+    if st.ok { #some(st.cur[0] else #outOfBounds -> 0) } else { #none }
+  }
+}
+
+/// Slow-path arbitrary-precision integer parallel canonical-tree reduction shim over `RtHeap`.
+zed_jit_par_fold_bigint_fallback(
+  heap: RtHeap,
+  at: AtomTable,
+  coll: Word,
+  op: int,
+  empty_returns_atom: bool,
+) -> (RtHeap, Word) {
+  match extract_seq_words_res(heap, coll) {
+    #err(_) -> (heap, word_atom(at.type_mismatch)),
+    #ok(words) -> if words.len == 0 { (heap, empty_bigint_word(at, op, empty_returns_atom)) } else {
+      parsed = loop i {
+        initial .vals: [int] = [];
+        initial .ok = true;
+        while i < words.len && ok;
+        w = words[i] else #outOfBounds -> word_unit();
+        match word_to_int(heap, w) {
+          #none -> {
+            ok' = false;
+          },
+          #some(n) -> {
+            vals' = vals.push(n);
+          },
+        };
+      };
+      if !parsed.ok { (heap, word_atom(at.type_mismatch)) } else {
+        match reduce_bigints_canonical_tree(parsed.vals, op) {
+          #none -> (heap, word_atom(at.type_mismatch)),
+          #some(res) -> int_to_word_with_atom(heap, res, at.alloc_failed),
+        }
+      }
+    },
+  }
+}

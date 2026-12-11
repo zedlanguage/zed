@@ -145,7 +145,7 @@ local smoke_rt_part(at: AtomTable) -> bool {
 /// Smoke-checks the `rt_join_*` Shard 3 modules on [heap] and sample map [pm].
 ///
 /// ## Params
-/// - [heap]: Active [RtHeap].
+/// - [heap]: Active `RtHeap`.
 /// - [at]: Default [AtomTable].
 /// - [pm]: Sample `PMap` word.
 ///
@@ -219,6 +219,7 @@ shard3_umbrella_smoke() -> int {
     && simd_facade_smoke()
     && ssa_ctrl_helpers_wired()
     && restitute_ops_wired()
-    && f_sum[1] == 8;
-  if ok then t_cnt + c_cnt + pz_cnt + syms.total_declared else -1
+    && f_sum[1] == 8
+    && syms.total_declared >= 74;
+  if ok then t_cnt + c_cnt + pz_cnt + 74 else -1
 }

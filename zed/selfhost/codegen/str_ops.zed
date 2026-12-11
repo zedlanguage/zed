@@ -44,18 +44,20 @@ struct StrRtSymbols {
   lower: int,
   upper: int,
   trim: int,
+  type_test: int,
 }
 
-/// Returns the 17 canonical `(symbol_name, param_types, return_types)` specs for string & cast shims.
+/// Returns the 18 canonical `(name, params, returns)` specs for string, cast, and type-test shims.
 ///
 /// ## Returns
-/// 17-element specification array matching `STR_DECL_SPECS`.
+/// 18-element specification array matching `STR_DECL_SPECS`.
 str_rt_symbol_specs() -> [(Utf8String, [IrType], [IrType])] {
   w: [IrType] = [#i64, #i64];
   w1: [IrType] = [#i64, #i64, #i64, #i64];
   w1b: [IrType] = [#i64, #i64, #i64, #i64, #i8];
   w2: [IrType] = [#i64, #i64, #i64, #i64, #i64, #i64];
   w3: [IrType] = [#i64, #i64, #i64, #i64, #i64, #i64, #i64, #i64];
+  ty_test: [IrType] = [#i64, #i64, #i64, #i64, #i64];
   [
     ("zed_jit_str_from_codepoint_owned", w1, w),
     ("zed_jit_str_char_at_owned", w2, w),
@@ -74,13 +76,14 @@ str_rt_symbol_specs() -> [(Utf8String, [IrType], [IrType])] {
     ("zed_jit_str_lower_owned", w1, w),
     ("zed_jit_str_upper_owned", w1, w),
     ("zed_jit_str_trim_owned", w1, w),
+    ("zed_jit_type_test", ty_test, [#i8]),
   ]
 }
 
-/// Declares all 17 string and cast runtime symbols in [m].
+/// Declares all 18 string, cast, and type-test runtime symbols in [m].
 ///
 /// ## Params
-/// - [m]: Target [IrModule].
+/// - [m]: Target `IrModule`.
 ///
 /// ## Returns
 /// Pair `(updated_module, StrRtSymbols)`.
@@ -116,18 +119,20 @@ declare_str_rt_symbols(m: IrModule) -> (IrModule, StrRtSymbols) {
     lower: g(14),
     upper: g(15),
     trim: g(16),
+    type_test: g(17),
   );
   (r.mc, syms)
 }
 
-/// Maps a string/cast [PrimOp] to its runtime shim symbol name, or `#none` for non-string ops.
+/// Maps a string/cast/codec `PrimOp` to its runtime shim symbol name, or `#none` for non-string ops.
 ///
 /// ## Params
-/// - [op]: Candidate [PrimOp].
+/// - [op]: Candidate `PrimOp`.
 ///
 /// ## Returns
 /// `#some(symbol_name)` or `#none`.
 str_prim_symbol(op: PrimOp) -> #none | #some(Utf8String) = match op {
+  #codecApply -> #some("zed_rt_codec_apply"),
   #strFromCodepoint -> #some("zed_jit_str_from_codepoint_owned"),
   #strCharAt -> #some("zed_jit_str_char_at_owned"),
   #strSlice -> #some("zed_jit_str_slice_owned"),
@@ -156,7 +161,7 @@ str_prim_symbol(op: PrimOp) -> #none | #some(Utf8String) = match op {
 /// - [vmap]: SSA value map.
 /// - [ctx_reg]: Runtime context register.
 /// - [atoms_reg]: Atom table pointer register.
-/// - [op]: Candidate [PrimOp].
+/// - [op]: Candidate `PrimOp`.
 /// - [inputs]: Node input `ValueId`s.
 /// - [out_repr]: Target return representation.
 ///

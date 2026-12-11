@@ -256,7 +256,7 @@ local build_from_overrides(zir: ZirModule, fuel: FuelLimits) -> FuelSccPlan {
 /// - [zir]: ZIR module.
 ///
 /// ## Returns
-/// Built call-graph [SccResult] from Tarjan's algorithm.
+/// Built call-graph `SccResult` from Tarjan's algorithm.
 local compute_call_sccs(zir: ZirModule) -> [[int]] {
   n = zir.funcs.len;
   gb = loop fid {

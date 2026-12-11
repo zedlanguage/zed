@@ -34,7 +34,9 @@ import zir.ir_ids.{NodeId, ValueId};
 
 import zir.ir_ops.{IdSpan};
 
-/// Returns `true` when a `Unit`-typed `ConstVal::Bytes` carries an inline interval-set spec or marker.
+import zir.type_test_types.{is_type_test_spec_bytes};
+
+/// Returns `true` when a `Unit`-typed `ConstVal::Bytes` carries an inline interval-set or type-test spec.
 is_interval_set_unit_const(zir: ZirModule, bytes: [int], out_vid: #none | #some(ValueId)) -> bool {
   is_u = match out_vid {
     #none -> false,
@@ -43,7 +45,10 @@ is_interval_set_unit_const(zir: ZirModule, bytes: [int], out_vid: #none | #some(
       #none -> false,
     },
   };
-  is_u && (is_interval_set_spec_bytes(bytes) || is_interval_set_make_marker(bytes))
+  is_u
+    && (is_interval_set_spec_bytes(bytes)
+      || is_interval_set_make_marker(bytes)
+      || is_type_test_spec_bytes(bytes))
 }
 
 /// Emits branchless linear range checks for `@cryptosafe` or small `K <= 4` interval sets.
@@ -184,7 +189,7 @@ emit_binary_search_raw(f: ClifFunc, x_reg: Utf8String, ivs: [ZirInterval]) -> (C
   (f3, out_v)
 }
 
-/// Emits one leaf [IntervalLoweringPlan] (Tiers 1–5).
+/// Emits one leaf `IntervalLoweringPlan` (Tiers 1–5).
 local emit_leaf_plan(m: ClifModule, f: ClifFunc, x_reg: Utf8String, plan: IntervalLoweringPlan) -> (
   ClifModule,
   ClifFunc,
@@ -215,7 +220,7 @@ local emit_leaf_plan(m: ClifModule, f: ClifFunc, x_reg: Utf8String, plan: Interv
   }
 }
 
-/// Lowers a canonical static [TestIntervalSetSpec] membership check on [x_reg] into CLIF SSA.
+/// Lowers a canonical static `TestIntervalSetSpec` membership check on [x_reg] into CLIF SSA.
 emit_test_interval_set_ssa(
   zir: ZirModule,
   nid: NodeId,
@@ -265,4 +270,68 @@ emit_test_interval_set_ssa(
     (f2, neg) = clif_fresh_val(f1);
     (m1, clif_emit(f2, "  " ++ neg ++ " = bxor_imm " ++ raw_hit ++ ", 1"), neg)
   } else { (m1, f1, raw_hit) }
+}
+
+/// Zero-allocation tail-recursive `O(log K)` binary search over sorted disjoint [ivs].
+local eval_bsearch_tail(ivs: [ZirInterval], x: int, lo: int, hi: int) -> bool {
+  if lo >= hi { false } else {
+    mid = shr(lo + hi, 1);
+    match ivs[mid] {
+      #outOfBounds -> false,
+      iv -> if x < iv.lo { eval_bsearch_tail(ivs, x, lo, mid) } else if x > iv.hi {
+        eval_bsearch_tail(ivs, x, mid + 1, hi)
+      } else { true },
+    }
+  }
+}
+
+/// Evaluates one leaf `IntervalLoweringPlan` directly against signed integer [x] (`0`-shift CT-safe).
+local eval_leaf_plan(plan: IntervalLoweringPlan, x: int) -> bool = match plan {
+  #trivial(b) -> b,
+  #bitmask64(base, mask, _) -> {
+    u = x - base;
+    u >= 0 && u < 64 && bitAnd(shr(mask, u), 1) != 0
+  },
+  #linear(ivs, _) -> loop i {
+    initial .hit = false;
+    while i < ivs.len && !hit;
+    hit' = match ivs[i] { #outOfBounds -> false, iv -> x >= iv.lo && x <= iv.hi };
+  }.hit,
+  #rodataBitset(base, span, bytes, _) -> {
+    u = x - base;
+    if u < 0 || u >= span { false } else {
+      b = bytes[shr(u, 3)] else #outOfBounds -> 0;
+      bitAnd(shr(b, bitAnd(u, 7)), 1) != 0
+    }
+  },
+  #binarySearch(ivs, _) -> eval_bsearch_tail(ivs, x, 0, ivs.len),
+  #densePrefixSplit(_, _, _, _) -> false,
+};
+
+/// Evaluates pre-classified 6-tier `IntervalLoweringPlan` [plan] against signed integer [x] (`0` allocs).
+eval_interval_lowering_plan(plan: IntervalLoweringPlan, x: int) -> bool = match plan {
+  #trivial(b) -> b,
+  #bitmask64(_, _, neg) -> eval_leaf_plan(plan, x) != neg,
+  #linear(_, neg) -> eval_leaf_plan(plan, x) != neg,
+  #rodataBitset(_, _, _, neg) -> eval_leaf_plan(plan, x) != neg,
+  #binarySearch(_, neg) -> eval_leaf_plan(plan, x) != neg,
+  #densePrefixSplit(pref, split_hi, tail, neg) -> {
+    raw = if x <= split_hi { eval_leaf_plan(pref, x) } else { eval_leaf_plan(tail, x) };
+    raw != neg
+  },
+};
+
+/// Evaluates canonical 6-tier adaptive [spec] membership for [x] (exact oracle for all 6 strategies + CT).
+eval_interval_set_plan(spec: TestIntervalSetSpec, x: int) -> bool {
+  if spec.constant_time {
+    raw = loop i {
+      initial .hit = false;
+      while i < spec.intervals.len;
+      iv = spec.intervals[i] else #outOfBounds -> ZirInterval(lo: 1, hi: 0);
+      if x >= iv.lo && x <= iv.hi {
+        hit' = true;
+      };
+    }.hit;
+    if spec.negated then !raw else raw
+  } else { eval_interval_lowering_plan(test_interval_set_classify_strategy(spec), x) }
 }

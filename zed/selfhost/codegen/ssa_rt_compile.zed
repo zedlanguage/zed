@@ -1,0 +1,107 @@
+//! Native SSA lowering and C-ABI symbol wiring for in-language `compile(...)` (`R7-01/rt-compile`).
+//!
+//! Mirrors: crates/zed-codegen/src/ssa_rt_compile.rs
+
+import codegen.s3_core.abi.{AtomTable, SsaVal, ValRepr};
+
+import codegen.s3_core.clif_ir.{
+  FuncValMap,
+  IrFunc,
+  IrModule,
+  IrSig,
+  convert_repr_ir,
+  func_val_map_get,
+  ir_emit_inst,
+  ir_iconst,
+  ir_module_declare_func,
+  unbox_from_word_ir,
+};
+
+import codegen.ssa_coll.{pack_words_to_slot_ir};
+
+import codegen.ssa_persist_store.{
+  PersistStoreRtSymbols,
+  declare_persist_store_symbols,
+  emit_persist_store_op,
+};
+
+import codegen.ssa_user_grammar.{
+  UserGrammarRtSymbols,
+  declare_user_grammar_symbols,
+  try_emit_user_grammar_prim,
+};
+
+import zir.ir_ids.{ValueId};
+
+import zir.ir_ops.{PrimOp};
+
+/// Grouped `IrModule` handles for `R7` `rt-compile`, `user-grammar`, and `persist-store` symbols.
+struct R7RtSymbols {
+  compile_bind: int,
+  user_grammar: UserGrammarRtSymbols,
+  persist_store: PersistStoreRtSymbols,
+}
+
+/// Declares all `R7` `rt-compile`, `user-grammar`, and `persist-store` C-ABI symbols inside [m].
+declare_r7_rt_symbols(m: IrModule) -> (IrModule, R7RtSymbols) {
+  sig = IrSig(params: [#i64, #i64, #i64, #i32, #i64, #i64, #i64], returns: [#i64, #i64]);
+  m1, cb = ir_module_declare_func(m, "zed_rt_compile_bind", sig, false);
+  m2, ug = declare_user_grammar_symbols(m1);
+  m3, ps = declare_persist_store_symbols(m2);
+  (m3, R7RtSymbols(compile_bind: cb, user_grammar: ug, persist_store: ps))
+}
+
+/// Lowers `PrimOp::RtCompile` into a call to `zed_rt_compile_bind`.
+emit_rt_compile(
+  f: IrFunc,
+  vmap: FuncValMap,
+  at: AtomTable,
+  ctx_reg: int,
+  inputs: [ValueId],
+  out_repr: ValRepr,
+) -> (IrFunc, SsaVal) {
+  fid_sv = if inputs.len > 0 {
+    match func_val_map_get(vmap, inputs[0] else #outOfBounds -> -1) { #some(v) -> v, #none -> #unit }
+  } else { #unit };
+  f1, conv = convert_repr_ir(f, fid_sv, #unboxedI64);
+  f2, fid_val = match conv { #i64Reg(v) -> (f1, v), _ -> ir_iconst(f1, #i64, -1) };
+  rest_vals = loop i {
+    initial .acc: [SsaVal] = [];
+    while i + 1 < inputs.len;
+    sv = match func_val_map_get(vmap, inputs[i + 1] else #outOfBounds -> -1) {
+      #some(v) -> v,
+      #none -> #unit,
+    };
+    acc' = acc.push(sv);
+  }.acc;
+  f3, pl = pack_words_to_slot_ir(f2, rest_vals);
+  args_ptr, args_len = pl;
+  f4, p0 = ir_iconst(f3, #i64, bitOr(at.permission_denied, shl(at.invalid_limit, 32)));
+  f5, p1 = ir_iconst(f4, #i64, bitOr(at.type_mismatch, shl(at.arity_mismatch, 32)));
+  f6, alloc = ir_iconst(f5, #i32, at.alloc_failed);
+  f7, r = ir_emit_inst(
+    f6,
+    "call",
+    #i64,
+    [ctx_reg, p0, p1, alloc, fid_val, args_ptr, args_len],
+    0,
+    "zed_rt_compile_bind",
+    2,
+  );
+  unbox_from_word_ir(f7, r[0] else #outOfBounds -> 0, r[1] else #outOfBounds -> 0, out_repr)
+}
+
+/// Lowers `PrimOp::RtCompile`, `StoreOp`, or `Grammar*` primitives into SSA IR.
+try_emit_r7_prim(
+  f: IrFunc,
+  vmap: FuncValMap,
+  at: AtomTable,
+  ctx_reg: int,
+  op: PrimOp,
+  inputs: [ValueId],
+  out_repr: ValRepr,
+) -> #none | #some((IrFunc, SsaVal)) = match op {
+  #rtCompile -> #some(emit_rt_compile(f, vmap, at, ctx_reg, inputs, out_repr)),
+  #storeOp -> #some(emit_persist_store_op(f, vmap, at, ctx_reg, inputs, out_repr)),
+  _ -> try_emit_user_grammar_prim(f, vmap, at, ctx_reg, op, inputs, out_repr),
+};
