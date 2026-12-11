@@ -3,7 +3,9 @@
   "name": "Zed",
   "scopeName": "source.zed",
   "fileTypes": [
-    "zed"
+    "zed",
+    "znb",
+    "zmd"
   ],
   "patterns": [
     {

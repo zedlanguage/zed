@@ -6,11 +6,21 @@ on:
 jobs:
   check:
     runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: zed
     env:
       CARGO_TERM_COLOR: always
       RUSTDOCFLAGS: "-D warnings"
+      ZED_LIBZED_DIR: ${{ github.workspace }}/libzed
     steps:
       - uses: actions/checkout@v5
+        with:
+          path: zed
+      - uses: actions/checkout@v5
+        with:
+          repository: zedlanguage/libzed
+          path: libzed
       - name: Install LLD
         run: sudo apt-get update && sudo apt-get install -y lld
       # Matches rust-toolchain.toml so CI and local builds run the exact same compiler.
@@ -19,14 +29,36 @@ jobs:
           toolchain: nightly-2026-11-18
           components: rustfmt, clippy, llvm-tools
       - run: cargo run -p xtask -- check
-      - run: cargo test --workspace --profile bench-test -- --test-threads=1
+      - run: cargo test --workspace --all-features --profile bench-test -- --test-threads=1
+
+  lean:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install Lean 4 via elan
+        run: |
+          curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh \
+            | sh -s -- -y --default-toolchain leanprover/lean4:v4.36.0
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - name: Verify Lean 4 soundness proofs
+        run: lean --trust=0 -DwarningAsError=true verify/lean/ZedVerify.lean
 
   coverage:
     runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: zed
     env:
       CARGO_TERM_COLOR: always
+      ZED_LIBZED_DIR: ${{ github.workspace }}/libzed
     steps:
       - uses: actions/checkout@v5
+        with:
+          path: zed
+      - uses: actions/checkout@v5
+        with:
+          repository: zedlanguage/libzed
+          path: libzed
       - name: Install LLD
         run: sudo apt-get update && sudo apt-get install -y lld
       - uses: dtolnay/rust-toolchain@master

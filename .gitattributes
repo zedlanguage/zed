@@ -3,3 +3,13 @@
 # (requires >= 200 unique public repositories containing .zed files).
 *.zed linguist-detectable=true
 *.zed linguist-language=Rust
+
+# Enforce LF line endings so corpus fixtures, shell scripts, and BLAKE3-hashed
+# .zed sources remain bit-identical across operating systems.
+* text=auto eol=lf
+*.sh text eol=lf
+*.zed text eol=lf
+*.in text eol=lf
+*.out text eol=lf
+*.svg text eol=lf
+*.wasm binary

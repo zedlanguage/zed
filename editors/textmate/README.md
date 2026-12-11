@@ -1,8 +1,8 @@
 # Zed TextMate Grammar & Editor Package
 
 This directory contains the GitHub-Linguist-compliant TextMate grammar and
-editor configuration package for the Zed programming language (`*.zed`,
-`scopeName: "source.zed"`).
+editor configuration package for the Zed programming language (`*.zed`, `*.znb`,
+`*.zmd`, `scopeName: "source.zed"`).
 
 ## Files
 
@@ -17,8 +17,8 @@ editor configuration package for the Zed programming language (`*.zed`,
 - `package.json` — Minimal VS Code grammar contribution manifest (also required
   for GitHub Linguist grammar validation).
 - `verify_grammar.mjs` — Zero-dependency Node.js TextMate state-stack tokenizer
-  verifying every lexical and post-`R9-04` syntactic construct and the entire
-  `zed/corpus/` suite.
+  verifying every lexical and canonical `DotAssign` syntactic construct and the
+  entire `zed/corpus/` suite.
 
 ## Editor & Highlighter Integration
 
@@ -29,7 +29,10 @@ Copy or symlink `editors/textmate` into your VS Code extensions directory
 it directly with `vsce package`.
 
 For full semantic tokens, diagnostics, hover, and live-evolution support, pair
-this grammar with the Zed Language Server (`zed/tooling/lsp_core/`).
+this grammar with the Zed Language Server (`zed/tooling/lsp_core/`). The offline
+VS Code extension at `zed/tooling/vscode_ext/syntaxes/zed.tmLanguage.json` keeps
+identical `fileTypes`, `patterns`, and `repository` rules while omitting the
+external `$schema` URL to preserve its zero-network offline contract.
 
 ### Shiki (Web / Docs)
 
@@ -55,7 +58,7 @@ strictly Oniguruma-compatible with fixed-length lookbehinds and linear runtime.
 
 The package adheres to GitHub Linguist's grammar guidelines:
 
-- `scopeName: "source.zed"`, `name: "Zed"`, `fileTypes: ["zed"]`
+- `scopeName: "source.zed"`, `name: "Zed"`, `fileTypes: ["zed", "znb", "zmd"]`
 - Valid `package.json` grammar contribution manifest referencing
   `./zed.tmLanguage.json` and `./language-configuration.json`
 - Strictly Oniguruma-compatible regular expressions (no PCRE/Python extensions,
@@ -71,7 +74,7 @@ The package adheres to GitHub Linguist's grammar guidelines:
 | Single / triple strings & escapes | `"a\n\u{202E}"`, `"""..."""`, `${e}` | `string.quoted.{double,triple}.zed`, `constant.character.escape.*`, `invalid.illegal.escape.zed`, `meta.interpolation.zed` |
 | Numbers | `0xFF`, `0o75`, `0b10`, `0.1r`, `1.0f64`, `1_000` | `constant.numeric.{integer.*,rational,float}.zed` |
 | Atoms & annotations | `#ok`, `#_`, `@checked` | `constant.other.symbol.atom.*`, `storage.modifier.annotation.zed` / `entity.name.tag.annotation.zed` |
-| Reserved keywords (37) | `if`, `else`, `match`, `loop`, `struct`, `initial`, `div`, `mod`, `true` | `keyword.control.*`, `keyword.declaration.*`, `keyword.operator.word.zed`, `keyword.other.zed`, `storage.modifier.zed`, `constant.language.boolean.zed`, `variable.language.this.zed` |
+| Reserved keywords (36) | `if`, `else`, `match`, `loop`, `struct`, `initial`, `div`, `mod`, `true` | `keyword.control.*`, `keyword.declaration.*`, `keyword.operator.word.zed`, `keyword.other.zed`, `storage.modifier.zed`, `constant.language.boolean.zed`, `variable.language.this.zed` |
 | Position-sensitive words (6) | `if c then a else b`, `where`, `with carryForward`, `>< (+) tree`, `grammar { a sep "," }` | Context-scoped keywords without clobbering `outer.then(inner)` or `xs.where(p)` |
 | Dot-exposed bindings | `.x = e;`, `.x: T = e;`, `.(a, b) = e;`, `.{ a } = e;`, `initial .x = 0;` | `punctuation.accessor.expose.zed`, `variable.other.exposed.zed` |
 | Primed state variables | `x'`, `pos'.x` | `variable.other.primed.zed`, `punctuation.accessor.prime.zed` |

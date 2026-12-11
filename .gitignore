@@ -1,4 +1,5 @@
-# All generated build and coverage artifacts stay under build/.
+# All generated build, compiler cache, and coverage artifacts stay under build/.
+.zed-cache/
 /build/
 /scratch/
 
@@ -12,6 +13,27 @@ lcov.info
 perf.data
 perf.data.old
 flamegraph.svg
+
+# Generated ZedDoc HTML.
+/docs/api/
+zeddoc/
+
+# Compiled objects, archives, native ELFs, and Wasm modules
+# (keep checked-in static playground fixtures under docs/site/wasm/).
+*.o
+*.a
+*.elf
+*.wasm
+!docs/site/wasm/*.wasm
+
+# Lean 4 build caches.
+verify/lean/.lake/
+*.olean
+*.ilean
+
+# Node.js and VS Code extension packaging artifacts.
+node_modules/
+*.vsix
 
 # Editors and operating systems.
 .idea/
