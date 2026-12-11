@@ -23,11 +23,9 @@ local to_lib_iv(iv: Interval) -> ln.IntInterval = if iv.is_bot { ln.iv_empty() }
 local from_lib_iv(iv: ln.IntInterval) -> Interval = if ln.iv_is_empty(iv) {
   Interval(is_bot: true, has_lo: false, lo: 0, has_hi: false, hi: 0)
 } else {
-  has_lo = match iv.lo { #finite(_) -> true, _ -> false };
-  lo = match iv.lo { #finite(v) -> v, _ -> 0 };
-  has_hi = match iv.hi { #finite(_) -> true, _ -> false };
-  hi = match iv.hi { #finite(v) -> v, _ -> 0 };
-  Interval(is_bot: false, has_lo:, lo:, has_hi:, hi:)
+  lo_p = match iv.lo { #finite(v) -> (true, v), #negInf -> (false, 0), #posInf -> (false, 0) };
+  hi_p = match iv.hi { #finite(v) -> (true, v), #negInf -> (false, 0), #posInf -> (false, 0) };
+  Interval(is_bot: false, has_lo: lo_p[0], lo: lo_p[1], has_hi: hi_p[0], hi: hi_p[1])
 };
 
 /// Returns the unbounded top interval `(-inf, +inf)`.
@@ -222,23 +220,18 @@ unit_is_one(u: UnitVec) -> bool = u.m.num == 0 && u.s.num == 0 && u.kg.num == 0;
 /// Verdict returned by [`shape_broadcast`].
 struct ShapeResult { ok: bool, dims: [int] }
 
+/// Returns `true` iff any axis length in [xs] is negative.
+local dims_has_neg(xs: [int]) -> bool = loop i {
+  while i < xs.len;
+  initial .bad = false;
+  if (xs[i] else #outOfBounds -> 0) < 0 {
+    bad' = true;
+  };
+}.bad;
+
 /// Computes NumPy/Zed tensor broadcast shape of [a] and [b], failing closed on negative or mismatched axes.
 shape_broadcast(a: [int], b: [int]) -> ShapeResult {
-  has_neg = loop {
-    initial .i = 0;
-    initial .bad = false;
-    while i < a.len && !bad;
-    bad' = (a[i] else #outOfBounds -> 0) < 0;
-    i' = i + 1;
-  }.bad
-    || loop {
-      initial .j = 0;
-      initial .bad = false;
-      while j < b.len && !bad;
-      bad' = (b[j] else #outOfBounds -> 0) < 0;
-      j' = j + 1;
-    }.bad;
-  if has_neg { ShapeResult(ok: false, dims: []) } else {
+  if dims_has_neg(a) || dims_has_neg(b) { ShapeResult(ok: false, dims: []) } else {
     match ln.broadcast_shapes(ln.shape_new(a), ln.shape_new(b)) {
       #shapeMismatch -> ShapeResult(ok: false, dims: []),
       sh -> ShapeResult(ok: true, dims: sh.dims),

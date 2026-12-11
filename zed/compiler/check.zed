@@ -46,10 +46,8 @@ type BranchShapeRes = #form3_ok | #err_branch_shape_mismatch;
 /// Inserts [v] into sorted deduplicated integer vector [xs].
 insert_sorted_int(xs: [int], v: int) -> [int] = {
   sim = loop i {
-    while i < xs.len;
-    initial .out: [int] = []; initial .placed = false;
-    cur = xs[i] else #outOfBounds -> 0;
-    put = !placed && v <= cur;
+    while i < xs.len; initial .out: [int] = []; initial .placed = false;
+    cur = xs[i] else #outOfBounds -> 0; put = !placed && v <= cur;
     out' = if put { if v == cur { out.push(v) } else { out.push(v).push(cur) } } else { out.push(cur) };
     placed' = placed || put;
   };
@@ -57,14 +55,10 @@ insert_sorted_int(xs: [int], v: int) -> [int] = {
 };
 
 /// Returns `true` iff integer arrays [a] and [b] have equal length and elements.
-int_arrays_eq(a: [int], b: [int]) -> bool =
-  if a.len != b.len { false } else {
-    loop i {
-      while i < a.len;
-      initial .eq = true;
-      eq' = eq && (a[i] else #outOfBounds -> -1) == (b[i] else #outOfBounds -> -2);
-    }.eq
-  };
+int_arrays_eq(a: [int], b: [int]) -> bool = a.len == b.len && loop i {
+  while i < a.len; initial .eq = true;
+  eq' = eq && (a[i] else #outOfBounds -> -1) == (b[i] else #outOfBounds -> -2);
+}.eq;
 
 /// Classifies [stmts] and [has_tail] into a [`BlockForm`] verdict.
 check_block_form(stmts: [BlockStmt], has_tail: bool) -> BlockForm = {
@@ -72,8 +66,8 @@ check_block_form(stmts: [BlockStmt], has_tail: bool) -> BlockForm = {
     while i < stmts.len;
     initial .exposed: [int] = []; initial .has_effect = false;
     st = stmts[i] else #outOfBounds -> BlockStmt(kind: 4, sym: 0, expr: 0);
-    exposed' = if st.kind == 2 { insert_sorted_int(exposed, st.sym) } else { exposed };
-    has_effect' = has_effect || st.kind == 3;
+    if st.kind == 2 { exposed' = insert_sorted_int(exposed, st.sym); };
+    if st.kind == 3 { has_effect' = true; };
   };
   if has_tail { if sim.exposed.len > 0 { #err_mixed_exposed_tail } else { #form1_value } }
   else if sim.exposed.len > 0 { #form2_record(sim.exposed) }
@@ -81,15 +75,22 @@ check_block_form(stmts: [BlockStmt], has_tail: bool) -> BlockForm = {
   else { #err_empty_block }
 };
 
+/// Maps [`BlockForm`] [f] to its closed tag (`0=effect, 1=value, 2=record, -1=err`) without wildcards.
+local bf_tag(f: BlockForm) -> int = match f {
+  #form0_effect -> 0, #form1_value -> 1, #form2_record(_) -> 2,
+  (#err_empty_block | #err_mixed_exposed_tail) -> -1,
+};
+
 /// Verifies that branch forms [a] and [b] share the same shape and exact sorted exposed field set.
 check_branch_shape_agreement(a: BlockForm, b: BlockForm) -> BranchShapeRes = match a {
-  #form0_effect -> match b { #form0_effect -> #form3_ok, _ -> #err_branch_shape_mismatch },
-  #form1_value -> match b { #form1_value -> #form3_ok, _ -> #err_branch_shape_mismatch },
   #form2_record(fa) -> match b {
     #form2_record(fb) -> if int_arrays_eq(fa, fb) { #form3_ok } else { #err_branch_shape_mismatch },
-    _ -> #err_branch_shape_mismatch,
+    (#form0_effect | #form1_value | #err_empty_block
+      | #err_mixed_exposed_tail) -> #err_branch_shape_mismatch,
   },
-  _ -> #err_branch_shape_mismatch,
+  (#form0_effect | #form1_value) ->
+    if bf_tag(a) == bf_tag(b) { #form3_ok } else { #err_branch_shape_mismatch },
+  (#err_empty_block | #err_mixed_exposed_tail) -> #err_branch_shape_mismatch,
 };
 
 // --- Failure-Atom Bubbling & Match Exhaustiveness ---
@@ -246,17 +247,15 @@ step_emit(b: ZirBuilder, tag: int, a: int, arg_b: int, c: int, ty: int) -> ElabS
 };
 
 /// Elaborates literal, variable, or field-projection leaf node [n].
-elab_leaf(env: CheckEnv, b: ZirBuilder, n: AstNode) -> ElabStep =
-  if n.tag == 1 { step_emit(b, 1, n.a, 0, 0, 4) }
-  else if n.tag == 2 { step_emit(b, 2, n.a, 0, 0, 2) }
-  else if n.tag == 3 { step_emit(b, 3, n.a, 0, 0, n.a) }
-  else if n.tag == 4 {
-    t = env_var_ty(env, n.a);
-    if t < 0 { step_err(b, 1, n.a) } else { step_emit(b, 4, n.a, 0, 0, t) }
-  } else {
+elab_leaf(env: CheckEnv, b: ZirBuilder, n: AstNode) -> ElabStep = match n.tag {
+  1 -> step_emit(b, 1, n.a, 0, 0, 4), 2 -> step_emit(b, 2, n.a, 0, 0, 2),
+  3 -> step_emit(b, 3, n.a, 0, 0, n.a),
+  4 -> { t = env_var_ty(env, n.a); if t < 0 { step_err(b, 1, n.a) } else { step_emit(b, 4, n.a, 0, 0, t) } },
+  _ -> {
     t = env_field_ty(env, n.a, n.b);
     if t < 0 { step_err(b, 1, n.b) } else { step_emit(b, 5, n.a, n.b, 0, t) }
-  };
+  },
+};
 
 /// Elaborates arithmetic or equality binary operation with failure-atom bubbling.
 elab_binop(
@@ -284,22 +283,21 @@ elab_bool(ast: AstArena, env: CheckEnv, b: ZirBuilder, eid: int, fuel: int) -> E
 };
 
 /// Elaborates binary, type-test (`is`), logical-not, and short-circuit `&&` operator nodes.
-elab_op(ast: AstArena, env: CheckEnv, b: ZirBuilder, n: AstNode, fuel: int) -> ElabStep =
-  if n.tag <= 8 { elab_binop(ast, env, b, n.tag, n.a, n.b, fuel) }
-  else if n.tag == 9 {
-    t = elab_step(ast, env, b, n.a, fuel - 1);
-    if !t.ok { t } else { step_emit(t.builder, 9, t.id, n.b, 0, 2) }
-  } else if n.tag == 10 {
-    t = elab_bool(ast, env, b, n.a, fuel);
-    if !t.ok { t } else { step_emit(t.builder, 10, t.id, 0, 0, 2) }
-  } else {
+elab_op(ast: AstArena, env: CheckEnv, b: ZirBuilder, n: AstNode, fuel: int) -> ElabStep = match n.tag {
+  (6..=8) -> elab_binop(ast, env, b, n.tag, n.a, n.b, fuel),
+  (9 | 10) -> {
+    t = if n.tag == 9 { elab_step(ast, env, b, n.a, fuel - 1) } else { elab_bool(ast, env, b, n.a, fuel) };
+    if !t.ok { t } else { step_emit(t.builder, n.tag, t.id, if n.tag == 9 { n.b } else { 0 }, 0, 2) }
+  },
+  _ -> {
     l = elab_bool(ast, env, b, n.a, fuel);
     if !l.ok { l } else {
       e_rhs = narrow_env(ast, env, n.a, ast.nodes.len != 4611686018427387903, ast.nodes.len + 16);
       r = elab_bool(ast, e_rhs, l.builder, n.b, fuel);
       if !r.ok { r } else { step_emit(r.builder, 11, l.id, r.id, 0, 2) }
     }
-  };
+  },
+};
 
 /// Elaborates a validated block statement list starting at [idx], binding locals and aliases.
 elab_stmts(
@@ -348,57 +346,60 @@ elab_match_arms(
 
 /// Elaborates `if`, `else #atom`, `match`, and 4-form block control-flow AST nodes.
 elab_ctrl(ast: AstArena, env: CheckEnv, b: ZirBuilder, n: AstNode, eid: int, fuel: int) -> ElabStep =
-  if n.tag == 12 {
-    c = elab_bool(ast, env, b, n.a, fuel);
-    if !c.ok { c } else {
-      nf = ast.nodes.len + 16;
-      is_f = ast.nodes.len == 4611686018427387903;
-      t = elab_step(ast, narrow_env(ast, env, n.a, !is_f, nf), c.builder, n.b, fuel - 1);
-      if !t.ok { t } else {
-        f = elab_step(ast, narrow_env(ast, env, n.a, is_f, nf), t.builder, n.c, fuel - 1);
-        if !f.ok { f } else { step_emit(f.builder, 12, c.id, t.id, f.id, bitOr(t.ty, f.ty)) }
+  match n.tag {
+    12 -> {
+      c = elab_bool(ast, env, b, n.a, fuel);
+      if !c.ok { c } else {
+        nf = ast.nodes.len + 16; is_f = ast.nodes.len == 4611686018427387903;
+        t = elab_step(ast, narrow_env(ast, env, n.a, !is_f, nf), c.builder, n.b, fuel - 1);
+        if !t.ok { t } else {
+          f = elab_step(ast, narrow_env(ast, env, n.a, is_f, nf), t.builder, n.c, fuel - 1);
+          if !f.ok { f } else { step_emit(f.builder, 12, c.id, t.id, f.id, bitOr(t.ty, f.ty)) }
+        }
       }
-    }
-  } else if n.tag == 13 {
-    if n.b <= 0 || bitAnd(n.b, 31) != 0 || bitAnd(n.b, bitXor(7967, 7936)) != 0 { step_err(b, 8, n.b) } else {
+    },
+    13 -> if n.b <= 0 || bitAnd(n.b, 31) != 0 || bitAnd(n.b, bitXor(7967, 7936)) != 0 {
+      step_err(b, 8, n.b)
+    } else {
       e = elab_step(ast, env, b, n.a, fuel - 1);
       if !e.ok { e } else {
         f = elab_step(ast, env, e.builder, n.c, fuel - 1);
         if !f.ok { f } else { step_emit(f.builder, 13, e.id, n.b, f.id, bitOr(ty_strip(e.ty, n.b), f.ty)) }
       }
-    }
-  } else if n.tag == 14 {
-    sc = elab_step(ast, env, b, n.a, fuel - 1);
-    if !sc.ok { sc }
-    else if n.arms.len == 0 {
-      if sc.ty == 0 { step_emit(sc.builder, 3, 4096, 0, 0, 0) } else { step_err(sc.builder, 4, sc.ty) }
-    } else {
-      z0 = if ast.nodes.len == 4611686018427387903 { 1 } else { 0 };
-      mr = elab_match_arms(ast, env, sc.builder, sc.id, n.a, n.arms, z0, z0, fuel);
-      if !mr[0].ok { mr[0] } else {
-        match check_exhaustiveness(sc.ty, mr[1], n.b != 0) {
-          #exhaustive -> mr[0],
-          #nonExhaustive(miss) -> step_err(mr[0].builder, 4, miss),
+    },
+    14 -> {
+      sc = elab_step(ast, env, b, n.a, fuel - 1);
+      if !sc.ok { sc } else if n.arms.len == 0 {
+        if sc.ty == 0 { step_emit(sc.builder, 3, 4096, 0, 0, 0) } else { step_err(sc.builder, 4, sc.ty) }
+      } else {
+        z0 = if ast.nodes.len == 4611686018427387903 { 1 } else { 0 };
+        mr = elab_match_arms(ast, env, sc.builder, sc.id, n.a, n.arms, z0, z0, fuel);
+        if !mr[0].ok { mr[0] } else {
+          match check_exhaustiveness(sc.ty, mr[1], n.b != 0) {
+            #exhaustive -> mr[0], #nonExhaustive(miss) -> step_err(mr[0].builder, 4, miss),
+          }
         }
       }
-    }
-  } else if n.tag == 15 {
-    z0 = if ast.nodes.len == 4611686018427387903 { 1 } else { 0 };
-    fc = match check_block_form(n.stmts, n.b != 0) {
-      #err_empty_block -> -5, #err_mixed_exposed_tail -> -6,
-      #form0_effect -> z0, #form1_value -> z0 + 1, #form2_record(_) -> z0 + 2,
-    };
-    if fc < 0 { step_err(b, 0 - fc, eid) } else { elab_stmts(ast, env, b, n.stmts, z0, n.a, fc, fuel) }
-  } else { step_err(b, 9, n.tag) };
+    },
+    15 -> {
+      z0 = if ast.nodes.len == 4611686018427387903 { 1 } else { 0 };
+      fc = match check_block_form(n.stmts, n.b != 0) {
+        #err_empty_block -> -5, #err_mixed_exposed_tail -> -6,
+        #form0_effect -> z0, #form1_value -> z0 + 1, #form2_record(_) -> z0 + 2,
+      };
+      if fc < 0 { step_err(b, 0 - fc, eid) } else { elab_stmts(ast, env, b, n.stmts, z0, n.a, fc, fuel) }
+    },
+    _ -> step_err(b, 9, n.tag),
+  };
 
 /// Dispatches bidirectional elaboration on AST expression [eid] bounded by [fuel].
 elab_step(ast: AstArena, env: CheckEnv, b: ZirBuilder, eid: int, fuel: int) -> ElabStep =
   if fuel <= 0 { step_err(b, 2, eid) } else {
     n = ast_get(ast, eid);
-    if n.tag < 1 || n.tag > 15 { step_err(b, 9, n.tag) }
-    else if n.tag <= 5 { elab_leaf(env, b, n) }
-    else if n.tag <= 11 { elab_op(ast, env, b, n, fuel) }
-    else { elab_ctrl(ast, env, b, n, eid, fuel) }
+    match n.tag {
+      (1..=5) -> elab_leaf(env, b, n), (6..=11) -> elab_op(ast, env, b, n, fuel),
+      (12..=15) -> elab_ctrl(ast, env, b, n, eid, fuel), _ -> step_err(b, 9, n.tag),
+    }
   };
 
 /// Result of synthesis or checking (`#synthOk(ty_mask)` or `#synthErr((code, info))`).
@@ -429,10 +430,10 @@ elab_to_zir(ast: AstArena, env: CheckEnv, root_eid: int) -> ElabRes = {
 /// Runtime value produced by [`eval_zir`].
 type ZirVal = #rv_int(int) | #rv_bool(bool) | #rv_atom(int);
 /// Maps tagged runtime pair [v] to its type bitmask bit.
-val_tag_bit(v: (int, int)) -> int = if v[0] == 1 { 4 } else if v[0] == 2 { 2 } else { v[1] };
+val_tag_bit(v: (int, int)) -> int = match v[0] { 1 -> 4, 2 -> 2, _ -> v[1] };
 /// Converts tagged pair [v] into a [`ZirVal`].
 val_to_zir(v: (int, int)) -> ZirVal =
-  if v[0] == 1 { #rv_int(v[1]) } else if v[0] == 2 { #rv_bool(v[1] != 0) } else { #rv_atom(v[1]) };
+  match v[0] { 1 -> #rv_int(v[1]), 2 -> #rv_bool(v[1] != 0), _ -> #rv_atom(v[1]) };
 /// Converts [`ZirVal`] [v] into a tagged `(kind, payload)` pair.
 zir_to_val(v: ZirVal) -> (int, int) = match v {
   #rv_int(n) -> (1, n), #rv_bool(b) -> (2, if b { 1 } else { 0 }), #rv_atom(a) -> (3, a),
@@ -453,43 +454,45 @@ eval_binop(
   }
 };
 /// Evaluates literal, variable, or field-projection ZIR leaf node [n].
-eval_leaf(n: ZirNode, vars: Map(int, ZirVal), fields: Map((int, int), ZirVal)) -> (int, int) =
-  if n.tag <= 3 { (n.tag, n.a) }
-  else if n.tag == 4 { zir_to_val(vars[n.a] else #notFound -> #rv_atom(512)) }
-  else { zir_to_val(fields[(n.a, n.b)] else #notFound -> #rv_atom(512)) };
+eval_leaf(n: ZirNode, vars: Map(int, ZirVal), fields: Map((int, int), ZirVal)) -> (int, int) = match n.tag {
+  (1..=3) -> (n.tag, n.a), 4 -> zir_to_val(vars[n.a] else #notFound -> #rv_atom(512)),
+  _ -> zir_to_val(fields[(n.a, n.b)] else #notFound -> #rv_atom(512)),
+};
 /// Evaluates `let`, `else #atom`, `&&`, and `if` ZIR control nodes.
 eval_ctrl(
   nodes: [ZirNode], n: ZirNode, vars: Map(int, ZirVal), fields: Map((int, int), ZirVal), fuel: int,
-) -> (int, int) =
-  if n.tag == 14 {
+) -> (int, int) = match n.tag {
+  14 -> {
     rv = eval_step(nodes, n.b, vars, fields, fuel - 1);
     eval_step(nodes, n.c, vars.set(n.a, val_to_zir(rv)), fields, fuel - 1)
-  } else if n.tag == 13 {
+  },
+  13 -> {
     e = eval_step(nodes, n.a, vars, fields, fuel - 1);
     if e[0] == 3 && bitAnd(e[1], n.b) != 0 { eval_step(nodes, n.c, vars, fields, fuel - 1) } else { e }
-  } else {
+  },
+  _ -> {
     c = eval_step(nodes, n.a, vars, fields, fuel - 1);
     if c[0] == 3 { c } else if c[0] != 2 { (3, 2048) }
-    else if n.tag == 11 {
-      if c[1] != 0 { eval_step(nodes, n.b, vars, fields, fuel - 1) } else { (2, 0) }
-    } else { eval_step(nodes, if c[1] != 0 { n.b } else { n.c }, vars, fields, fuel - 1) }
-  };
+    else if n.tag == 11 { if c[1] != 0 { eval_step(nodes, n.b, vars, fields, fuel - 1) } else { (2, 0) } }
+    else { eval_step(nodes, if c[1] != 0 { n.b } else { n.c }, vars, fields, fuel - 1) }
+  },
+};
 /// Evaluates ZIR node [zid] bounded by [fuel].
 eval_step(
   nodes: [ZirNode], zid: int, vars: Map(int, ZirVal), fields: Map((int, int), ZirVal), fuel: int,
 ) -> (int, int) =
   if fuel <= 0 { (3, 4096) } else {
     n = nodes[zid] else #outOfBounds -> ZirNode(tag: 0, a: 4096, b: 0, c: 0);
-    if n.tag < 1 || n.tag > 14 { (3, 2048) }
-    else if n.tag <= 5 { eval_leaf(n, vars, fields) }
-    else if n.tag <= 8 { eval_binop(nodes, n.tag, n.a, n.b, vars, fields, fuel) }
-    else if n.tag == 9 {
-      v = eval_step(nodes, n.a, vars, fields, fuel - 1);
-      (2, if bitAnd(val_tag_bit(v), n.b) != 0 { 1 } else { 0 })
-    } else if n.tag == 10 {
-      v = eval_step(nodes, n.a, vars, fields, fuel - 1);
-      if v[0] == 3 { v } else if v[0] == 2 { (2, if v[1] == 0 { 1 } else { 0 }) } else { (3, 2048) }
-    } else { eval_ctrl(nodes, n, vars, fields, fuel) }
+    match n.tag {
+      (1..=5) -> eval_leaf(n, vars, fields),
+      (6..=8) -> eval_binop(nodes, n.tag, n.a, n.b, vars, fields, fuel),
+      (9 | 10) -> {
+        v = eval_step(nodes, n.a, vars, fields, fuel - 1);
+        if n.tag == 9 { (2, if bitAnd(val_tag_bit(v), n.b) != 0 { 1 } else { 0 }) }
+        else if v[0] == 3 { v } else if v[0] == 2 { (2, if v[1] == 0 { 1 } else { 0 }) } else { (3, 2048) }
+      },
+      (11..=14) -> eval_ctrl(nodes, n, vars, fields, fuel), _ -> (3, 2048),
+    }
   };
 /// Evaluates elaborated [`ZirUnit`] [unit] under variable and field bindings [vars] and [fields].
 eval_zir(unit: ZirUnit, vars: Map(int, ZirVal), fields: Map((int, int), ZirVal)) -> ZirVal =

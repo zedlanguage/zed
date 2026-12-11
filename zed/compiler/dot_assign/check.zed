@@ -1,478 +1,495 @@
-//! Self-hosted resolution, four-form block checker, hard fail-closed
-//! `E_DOT_EXPOSED_UNBOUND_BLOCK`, `Group`/`Annotated` unwrapping, Form 2 `.x`
-//! lifting, and Form 3 union-of-return-types (`U T_i`) verifier
+//! Self-hosted resolution, four-form block checker, hard fail-closed `E_DOT_EXPOSED_UNBOUND_BLOCK`,
+//! `Group`/`Annotated` unwrapping, Form 2 `.x` lifting, and Form 3 union-of-return-types (`U T_i`) verifier
 //! (`zed/compiler/dot_assign/check.zed`), bound onto `libzed.core.ds`.
 
 import libzed.core.ds as lds;
-import dot_assign.model.{
-  DaAst, DaDiagPair, da_diag_bare_with_exposed, da_diag_branch_exposed_mismatch,
-  da_diag_branch_shape_mismatch, da_diag_dead_effectless, da_diag_dup_def,
-  da_diag_empty_block_value, da_diag_multi_bare, da_diag_unbound_block,
-  da_gb, da_gi, da_nd_annot, da_nd_atom, da_nd_bin, da_nd_block, da_nd_bool,
-  da_nd_call, da_nd_decl_bind, da_nd_decl_fn, da_nd_else_fail, da_nd_field,
-  da_nd_for, da_nd_group, da_nd_ident, da_nd_if, da_nd_index, da_nd_int,
-  da_nd_loop, da_nd_match, da_nd_mut_call, da_nd_range, da_nd_rec_lit,
-  da_nd_stmt_bind, da_nd_stmt_break, da_nd_stmt_expr, da_nd_stmt_idx,
-  da_nd_stmt_init, da_nd_stmt_push, da_nd_stmt_return, da_nd_stmt_until,
-  da_nd_stmt_while, da_nd_str, da_nd_tup_lit, da_nd_unary, da_shape_bare,
-  da_shape_diverges, da_shape_empty, da_shape_exposed, da_ty_atom, da_ty_bool,
-  da_ty_empty, da_ty_int, da_ty_never, da_ty_rec, da_ty_str,
-};
+
+import dot_assign.model as m;
 
 /// Result of checking an expression/block node.
 struct ChkRes {
-  diags: [int], diag_pos: [int], shape: int, ty_mask: int,
-  exposed: lds.BitSet, exp_cnt: int, has_eff: bool,
+  diags: [int],
+  diag_pos: [int],
+  shape: int,
+  ty_mask: int,
+  exposed: lds.BitSet,
+  exp_cnt: int,
+  has_eff: bool,
 }
-/// Binding-target check state tracking seen locals, exposed bitset, and accumulated diagnostics.
-struct ChkBindOut { sm: lds.DenseIntMap, eb: lds.BitSet, ec: int, diags: [int], pos: [int] }
+
+/// Read-only checker context threaded through internal expression/block helpers.
+struct CEnv { ast: m.DaAst, vty: lds.DenseIntMap, in_el: bool }
+
+/// Mutable block-scan accumulator threaded through [`chk_stmt`] and [`chk_block_finish`].
+struct BlkSt {
+  ds: [int],
+  ps: [int],
+  sm: lds.DenseIntMap,
+  vt: lds.DenseIntMap,
+  eb: lds.BitSet,
+  ec: int,
+  bare_cnt: int,
+  div_ret: bool,
+  div_brk: bool,
+  eff: bool,
+}
+
 /// Appends diagnostic `(code, pos)` to `(diags, dpos)`.
-local chk_add(diags: [int], dpos: [int], code: int, pos: int) -> DaDiagPair =
-  DaDiagPair(diags: diags.push(code), pos: dpos.push(pos));
+local chk_add(diags: [int], dpos: [int], code: int, pos: int) -> m.DaDiagPair = m.DaDiagPair(
+  diags: diags.push(code),
+  pos: dpos.push(pos),
+);
 
 /// Iteratively strips `Group` and `Annot` wrappers (`design/03-05 §4.1(1)`).
-da_unwrap_expr(ast: DaAst, nid: int) -> int =
-  loop step {
-    initial .cur = nid;
-    initial .done = false;
-    while step < 64 && cur >= 0 && !done;
-    tg = da_gi(ast.tags, cur, 0);
-    if tg == da_nd_group() {
-      cur' = da_gi(ast.a, cur, -1); done' = false;
-    } else if tg == da_nd_annot() {
-      cur' = da_gi(ast.b, cur, -1); done' = false;
-    } else {
-      done' = true;
-    };
-  }.cur;
+da_unwrap_expr(ast: m.DaAst, nid: int) -> int = loop step {
+  initial .cur = nid;
+  initial .done = false;
+  while step < 64 && cur >= 0 && !done;
+  tg = m.da_gi(ast.tags, cur, 0);
+  if tg == m.da_nd_group() {
+    cur' = m.da_gi(ast.a, cur, -1);
+  } else if tg == m.da_nd_annot() {
+    cur' = m.da_gi(ast.b, cur, -1);
+  } else {
+    done' = true;
+  };
+}.cur;
 
 /// Returns `1` if `nid` is statically `true`, `0` if statically `false`, `-1` otherwise.
-da_static_bool(ast: DaAst, nid: int) -> int = {
+da_static_bool(ast: m.DaAst, nid: int) -> int {
   u = da_unwrap_expr(ast, nid);
-  if da_gi(ast.tags, u, 0) == da_nd_bool() {
-    da_gi(ast.flags, u, 0)
-  } else {
-    -1
-  }
-};
+  if m.da_gi(ast.tags, u, 0) == m.da_nd_bool() { m.da_gi(ast.flags, u, 0) } else { -1 }
+}
 
 /// Exact equality of two `lds.BitSet` field sets in `O(words)`.
-local bs_eq(a: lds.BitSet, b: lds.BitSet) -> bool = {
+local bs_eq(a: lds.BitSet, b: lds.BitSet) -> bool {
   n = if a.words.len > b.words.len { a.words.len } else { b.words.len };
   loop i {
     initial .ok = true;
     while i < n && ok;
-    ok' = da_gi(a.words, i, 0) == da_gi(b.words, i, 0);
+    ok' = m.da_gi(a.words, i, 0) == m.da_gi(b.words, i, 0);
   }.ok
-};
+}
 
 /// Returns `true` iff bit [idx] is set in bitset [a].
 local bs_has(a: lds.BitSet, idx: int) -> bool = if idx < 0 { false } else {
-  bitAnd(da_gi(a.words, idx div 60, 0), shl(1, idx mod 60)) != 0
-};
-/// Constructs a [`ChkRes`] with an empty exposed-field set.
-local chk_empty_res(diags: [int], dpos: [int], shape: int, ty: int, eff: bool) -> ChkRes =
-  ChkRes(diags:, diag_pos: dpos, shape:, ty_mask: ty, exposed: lds.bitset_new(0), exp_cnt: 0, has_eff: eff);
-/// Returns `true` iff binding statement [sid] writes at least one primed loop-state target.
-local chk_stmt_is_primed_only(ast: DaAst, sid: int) -> bool =
-  if da_gi(ast.tags, sid, 0) != da_nd_stmt_bind() { false } else {
-    ist = da_gi(ast.a, sid, 0); cnt = da_gi(ast.b, sid, 0);
-    loop i {
-      initial .any_p = false; while i < cnt;
-      sym = da_gi(ast.items, ist + i * 3 + 1, -1);
-      any_p' = any_p || (sym >= 0 && da_gb(ast.syms.is_primed, sym, false));
-    }.any_p
-  };
-/// Checks expression [nid] under value-type map [vty] and bindability context.
-local chk_expr(
-  ast: DaAst, nid: int, diags: [int], dpos: [int],
-  vty: lds.DenseIntMap, bindable: bool, in_exp_loop: bool,
-) -> ChkRes = {
-  u = da_unwrap_expr(ast, nid);
-  if u < 0 {
-    chk_empty_res(diags, dpos, da_shape_bare(), da_ty_never(), false)
-  } else {
-    tg = da_gi(ast.tags, u, 0);
-    if tg == da_nd_int() {
-      chk_empty_res(diags, dpos, da_shape_bare(), da_ty_int(), false)
-    } else if tg == da_nd_bool() {
-      chk_empty_res(diags, dpos, da_shape_bare(), da_ty_bool(), false)
-    } else if tg == da_nd_str() {
-      chk_empty_res(diags, dpos, da_shape_bare(), da_ty_str(), false)
-    } else if tg == da_nd_atom() {
-      chk_empty_res(diags, dpos, da_shape_bare(), da_ty_atom(), false)
-    } else if tg == da_nd_ident() {
-      ty = lds.dense_map_get(vty, da_gi(ast.a, u, -1)) else #notFound -> da_ty_int();
-      chk_empty_res(diags, dpos, da_shape_bare(), ty, false)
-    } else if tg == da_nd_rec_lit() {
-      chk_rec_lit(ast, u, diags, dpos, vty, in_exp_loop)
-    } else if tg == da_nd_tup_lit() {
-      chk_tup_lit(ast, u, diags, dpos, vty, in_exp_loop)
-    } else if tg == da_nd_unary() {
-      sub = chk_expr(ast, da_gi(ast.a, u, -1), diags, dpos, vty, true, in_exp_loop);
-      ty = if da_gi(ast.flags, u, 0) == 54 { da_ty_bool() } else { da_ty_int() };
-      sub with { shape = da_shape_bare(), ty_mask = ty }
-    } else if tg == da_nd_bin() || tg == da_nd_range() {
-      l = chk_expr(ast, da_gi(ast.a, u, -1), diags, dpos, vty, true, in_exp_loop);
-      r = chk_expr(ast, da_gi(ast.b, u, -1), l.diags, l.diag_pos, vty, true, in_exp_loop);
-      op = da_gi(ast.flags, u, 0);
-      ty = if tg == da_nd_bin() && (op >= 44 && op <= 49 || op >= 55 && op <= 58) {
-        da_ty_bool()
-      } else { da_ty_int() };
-      r with { shape = da_shape_bare(), ty_mask = ty, has_eff = l.has_eff || r.has_eff }
-    } else if tg == da_nd_call() {
-      chk_call(ast, u, diags, dpos, vty, in_exp_loop)
-    } else if tg == da_nd_mut_call() {
-      r = chk_expr(ast, da_gi(ast.a, u, -1), diags, dpos, vty, true, in_exp_loop);
-      r with { shape = da_shape_empty(), ty_mask = da_ty_empty(), has_eff = true }
-    } else if tg == da_nd_field() || tg == da_nd_index() {
-      r = chk_expr(ast, da_gi(ast.a, u, -1), diags, dpos, vty, true, in_exp_loop);
-      r2 = if tg == da_nd_index() {
-        chk_expr(ast, da_gi(ast.b, u, -1), r.diags, r.diag_pos, vty, true, in_exp_loop)
-      } else { r };
-      r2 with { shape = da_shape_bare(), ty_mask = da_ty_int() }
-    } else if tg == da_nd_else_fail() {
-      b = chk_expr(ast, da_gi(ast.a, u, -1), diags, dpos, vty, bindable, in_exp_loop);
-      h = chk_expr(ast, da_gi(ast.c, u, -1), b.diags, b.diag_pos, vty, bindable, in_exp_loop);
-      b with {
-        diags = h.diags, diag_pos = h.diag_pos,
-        ty_mask = bitOr(b.ty_mask, h.ty_mask), has_eff = b.has_eff || h.has_eff,
-      }
-    } else if tg == da_nd_if() {
-      chk_if(ast, u, diags, dpos, vty, bindable, in_exp_loop)
-    } else if tg == da_nd_match() {
-      chk_match(ast, u, diags, dpos, vty, bindable, in_exp_loop)
-    } else if tg == da_nd_loop() {
-      chk_loop(ast, u, diags, dpos, vty, bindable)
-    } else if tg == da_nd_for() {
-      chk_for(ast, u, diags, dpos, vty, bindable)
-    } else if tg == da_nd_block() {
-      chk_block(ast, u, diags, dpos, vty, bindable, false, in_exp_loop)
-    } else {
-      chk_empty_res(diags, dpos, da_shape_bare(), da_ty_int(), false)
-    }
-  }
+  bitAnd(m.da_gi(a.words, idx div 60, 0), shl(1, idx mod 60)) != 0
 };
 
-/// Checks every field value of record literal node [u].
-local chk_rec_lit(
-  ast: DaAst, u: int, diags: [int], dpos: [int], vty: lds.DenseIntMap, in_el: bool,
-) -> ChkRes = {
-  ist = da_gi(ast.a, u, 0); cnt = da_gi(ast.b, u, 0);
-  lp = loop i {
-    initial .ds = diags; initial .ps = dpos; initial .eff = false; while i < cnt;
-    r = chk_expr(ast, da_gi(ast.items, ist + i * 2 + 1, -1), ds, ps, vty, true, in_el);
-    ds' = r.diags; ps' = r.diag_pos; eff' = eff || r.has_eff;
-  };
-  chk_empty_res(lp.ds, lp.ps, da_shape_bare(), da_ty_rec(), lp.eff)
-};
-/// Checks every element expression of tuple literal node [u].
-local chk_tup_lit(
-  ast: DaAst, u: int, diags: [int], dpos: [int], vty: lds.DenseIntMap, in_el: bool,
-) -> ChkRes = {
-  ist = da_gi(ast.a, u, 0); cnt = da_gi(ast.b, u, 0);
-  lp = loop i {
-    initial .ds = diags; initial .ps = dpos; initial .eff = false; while i < cnt;
-    r = chk_expr(ast, da_gi(ast.items, ist + i, -1), ds, ps, vty, true, in_el);
-    ds' = r.diags; ps' = r.diag_pos; eff' = eff || r.has_eff;
-  };
-  chk_empty_res(lp.ds, lp.ps, da_shape_bare(), da_ty_rec(), lp.eff)
-};
-/// Checks call argument expressions of call node [u].
-local chk_call(
-  ast: DaAst, u: int, diags: [int], dpos: [int], vty: lds.DenseIntMap, in_el: bool,
-) -> ChkRes = {
-  ist = da_gi(ast.b, u, 0); cnt = da_gi(ast.c, u, 0);
-  lp = loop i {
-    initial .ds = diags; initial .ps = dpos; while i < cnt;
-    vn = da_gi(ast.items, ist + i * 3 + 1, -1);
-    r = if vn >= 0 { chk_expr(ast, vn, ds, ps, vty, true, in_el) }
-      else { chk_empty_res(ds, ps, da_shape_bare(), da_ty_int(), false) };
-    ds' = r.diags; ps' = r.diag_pos;
-  };
-  chk_empty_res(lp.ds, lp.ps, da_shape_bare(), da_ty_int(), true)
-};
-/// Constructs a [`ChkRes`] carrying explicit exposed-field bitset [eb] and count [ec].
-local mk_chk(
-  ds: [int], ps: [int], sh: int, ty: int, eb: lds.BitSet, ec: int, eff: bool,
-) -> ChkRes = ChkRes(
-  diags: ds, diag_pos: ps, shape: sh, ty_mask: ty, exposed: eb, exp_cnt: ec, has_eff: eff,
+/// Constructs a [`ChkRes`] with an empty exposed-field set.
+local chk_emp(diags: [int], dpos: [int], shape: int, ty: int, eff: bool) -> ChkRes = ChkRes(
+  diags:,
+  diag_pos: dpos,
+  shape:,
+  ty_mask: ty,
+  exposed: lds.bitset_new(0),
+  exp_cnt: 0,
+  has_eff: eff,
 );
-/// Joins two mutually exclusive branch shapes and exposed sets under Form-3 agreement rules.
-local chk_join_two(
-  diags: [int], dpos: [int], pos: int,
-  s1: int, t1: int, e1: lds.BitSet, c1: int,
-  s2: int, t2: int, e2: lds.BitSet, c2: int, eff: bool,
-) -> ChkRes =
-  if s1 == da_shape_diverges() {
-    mk_chk(diags, dpos, s2, t2, e2, c2, eff)
-  } else if s2 == da_shape_diverges() {
-    mk_chk(diags, dpos, s1, t1, e1, c1, eff)
-  } else if s1 != s2 {
-    d = chk_add(diags, dpos, da_diag_branch_shape_mismatch(), pos);
-    mk_chk(d.diags, d.pos, s1, bitOr(t1, t2), e1, c1, eff)
-  } else if s1 == da_shape_exposed() {
-    if bs_eq(e1, e2) {
-      mk_chk(diags, dpos, da_shape_exposed(), da_ty_rec(), e1, c1, eff)
-    } else {
-      d = chk_add(diags, dpos, da_diag_branch_exposed_mismatch(), pos);
-      mk_chk(d.diags, d.pos, da_shape_exposed(), da_ty_rec(), e1, c1, eff)
-    }
-  } else {
-    mk_chk(diags, dpos, s1, bitOr(t1, t2), e1, c1, eff)
+
+/// Constructs a [`ChkRes`] carrying explicit exposed-field bitset [eb] and count [ec].
+local mk_chk(ds: [int], ps: [int], sh: int, ty: int, eb: lds.BitSet, ec: int, eff: bool) -> ChkRes = ChkRes(
+  diags: ds,
+  diag_pos: ps,
+  shape: sh,
+  ty_mask: ty,
+  exposed: eb,
+  exp_cnt: ec,
+  has_eff: eff,
+);
+
+/// Returns `true` iff binding statement [sid] writes at least one primed loop-state target.
+local chk_stmt_is_primed_only(ast: m.DaAst, sid: int) -> bool = if m.da_gi(ast.tags, sid, 0)
+  != m.da_nd_stmt_bind() { false } else {
+  ist = m.da_gi(ast.a, sid, 0);
+  cnt = m.da_gi(ast.b, sid, 0);
+  loop i {
+    initial .any_p = false;
+    while i < cnt;
+    sym = m.da_gi(ast.items, ist + i * 3 + 1, -1);
+    any_p' = any_p || sym >= 0 && m.da_gb(ast.syms.is_primed, sym, false);
+  }.any_p
+};
+
+/// Checks strided child items (`rec_lit`, `tup_lit`, `call`) starting at [ist].
+local chk_items(
+  ev: CEnv,
+  ist: int,
+  cnt: int,
+  st: int,
+  off: int,
+  ds: [int],
+  ps: [int],
+  ty: int,
+  eff0: bool,
+) -> ChkRes {
+  lp = loop i {
+    initial .d = ds;
+    initial .p = ps;
+    initial .eff = eff0;
+    while i < cnt;
+    vn = m.da_gi(ev.ast.items, ist + i * st + off, -1);
+    if vn >= 0 {
+      r = chk_expr(ev, vn, d, p, true);
+      d' = r.diags;
+      p' = r.diag_pos;
+      eff' = eff || r.has_eff;
+    };
   };
+  chk_emp(lp.d, lp.p, m.da_shape_bare(), ty, lp.eff)
+}
+
+/// Checks expression [nid] under checker environment [ev] and bindability context.
+local chk_expr(ev: CEnv, nid: int, diags: [int], dpos: [int], bindable: bool) -> ChkRes {
+  ast = ev.ast;
+  u = da_unwrap_expr(ast, nid);
+  if u < 0 { chk_emp(diags, dpos, m.da_shape_bare(), m.da_ty_never(), false) } else {
+    tg = m.da_gi(ast.tags, u, 0);
+    if tg == m.da_nd_int() { chk_emp(diags, dpos, m.da_shape_bare(), m.da_ty_int(), false) } else if tg
+      == m.da_nd_bool() { chk_emp(diags, dpos, m.da_shape_bare(), m.da_ty_bool(), false) } else if tg
+      == m.da_nd_str() { chk_emp(diags, dpos, m.da_shape_bare(), m.da_ty_str(), false) } else if tg
+      == m.da_nd_atom() { chk_emp(diags, dpos, m.da_shape_bare(), m.da_ty_atom(), false) } else if tg
+      == m.da_nd_ident() {
+      ty = lds.dense_map_get(ev.vty, m.da_gi(ast.a, u, -1)) else #notFound -> m.da_ty_int();
+      chk_emp(diags, dpos, m.da_shape_bare(), ty, false)
+    } else if tg == m.da_nd_rec_lit() {
+      chk_items(ev, m.da_gi(ast.a, u, 0), m.da_gi(ast.b, u, 0), 2, 1, diags, dpos, m.da_ty_rec(), false)
+    } else if tg == m.da_nd_tup_lit() {
+      chk_items(ev, m.da_gi(ast.a, u, 0), m.da_gi(ast.b, u, 0), 1, 0, diags, dpos, m.da_ty_rec(), false)
+    } else if tg == m.da_nd_call() {
+      chk_items(ev, m.da_gi(ast.b, u, 0), m.da_gi(ast.c, u, 0), 3, 1, diags, dpos, m.da_ty_int(), true)
+    } else if tg == m.da_nd_unary() {
+      sub = chk_expr(ev, m.da_gi(ast.a, u, -1), diags, dpos, true);
+      sub with {
+        shape = m.da_shape_bare(),
+        ty_mask = if m.da_gi(ast.flags, u, 0) == 54 { m.da_ty_bool() } else { m.da_ty_int() },
+      }
+    } else if tg == m.da_nd_bin() || tg == m.da_nd_range() {
+      l = chk_expr(ev, m.da_gi(ast.a, u, -1), diags, dpos, true);
+      r = chk_expr(ev, m.da_gi(ast.b, u, -1), l.diags, l.diag_pos, true);
+      op = m.da_gi(ast.flags, u, 0);
+      ty = if tg == m.da_nd_bin() && op is int[44..=49, 55..=58] { m.da_ty_bool() } else { m.da_ty_int() };
+      r with { shape = m.da_shape_bare(), ty_mask = ty, has_eff = l.has_eff || r.has_eff }
+    } else if tg == m.da_nd_mut_call() {
+      r = chk_expr(ev, m.da_gi(ast.a, u, -1), diags, dpos, true);
+      r with { shape = m.da_shape_empty(), ty_mask = m.da_ty_empty(), has_eff = true }
+    } else if tg == m.da_nd_field() || tg == m.da_nd_index() {
+      r = chk_expr(ev, m.da_gi(ast.a, u, -1), diags, dpos, true);
+      r2 = if tg == m.da_nd_index() { chk_expr(ev, m.da_gi(ast.b, u, -1), r.diags, r.diag_pos, true) } else {
+        r
+      };
+      r2 with { shape = m.da_shape_bare(), ty_mask = m.da_ty_int() }
+    } else if tg == m.da_nd_else_fail() {
+      b = chk_expr(ev, m.da_gi(ast.a, u, -1), diags, dpos, bindable);
+      h = chk_expr(ev, m.da_gi(ast.c, u, -1), b.diags, b.diag_pos, bindable);
+      b with {
+        diags = h.diags,
+        diag_pos = h.diag_pos,
+        ty_mask = bitOr(b.ty_mask, h.ty_mask),
+        has_eff = b.has_eff || h.has_eff,
+      }
+    } else if tg == m.da_nd_if() { chk_if(ev, u, diags, dpos, bindable) } else if tg == m.da_nd_match() {
+      chk_match(ev, u, diags, dpos, bindable)
+    } else if tg == m.da_nd_loop() { chk_loop(ev, u, diags, dpos, bindable) } else if tg == m.da_nd_for() {
+      chk_for(ev, u, diags, dpos, bindable)
+    } else if tg == m.da_nd_block() { chk_block(ev, u, diags, dpos, bindable, false) } else {
+      chk_emp(diags, dpos, m.da_shape_bare(), m.da_ty_int(), false)
+    }
+  }
+}
+
+/// Joins two mutually exclusive branch shapes and exposed sets under Form-3 agreement rules, using
+/// accumulated diagnostics from [b].
+local chk_join_two(a: ChkRes, b: ChkRes, pos: int, eff: bool) -> ChkRes = if a.shape
+  == m.da_shape_diverges() {
+  mk_chk(b.diags, b.diag_pos, b.shape, b.ty_mask, b.exposed, b.exp_cnt, eff)
+} else if b.shape == m.da_shape_diverges() {
+  mk_chk(b.diags, b.diag_pos, a.shape, a.ty_mask, a.exposed, a.exp_cnt, eff)
+} else if a.shape != b.shape {
+  d = chk_add(b.diags, b.diag_pos, m.da_diag_branch_shape_mismatch(), pos);
+  mk_chk(d.diags, d.pos, a.shape, bitOr(a.ty_mask, b.ty_mask), a.exposed, a.exp_cnt, eff)
+} else if a.shape == m.da_shape_exposed() {
+  if bs_eq(a.exposed, b.exposed) {
+    mk_chk(b.diags, b.diag_pos, m.da_shape_exposed(), m.da_ty_rec(), a.exposed, a.exp_cnt, eff)
+  } else {
+    d = chk_add(b.diags, b.diag_pos, m.da_diag_branch_exposed_mismatch(), pos);
+    mk_chk(d.diags, d.pos, m.da_shape_exposed(), m.da_ty_rec(), a.exposed, a.exp_cnt, eff)
+  }
+} else { mk_chk(b.diags, b.diag_pos, a.shape, bitOr(a.ty_mask, b.ty_mask), a.exposed, a.exp_cnt, eff) };
 
 /// Checks `if` node [u] enforcing branch shape/exposed-set agreement with dead-branch pruning.
-local chk_if(
-  ast: DaAst, u: int, diags: [int], dpos: [int],
-  vty: lds.DenseIntMap, bindable: bool, in_el: bool,
-) -> ChkRes = {
-  pos = da_gi(ast.starts, u, 0);
-  cond_id = da_gi(ast.a, u, -1);
-  cr = chk_expr(ast, cond_id, diags, dpos, vty, true, in_el);
+local chk_if(ev: CEnv, u: int, diags: [int], dpos: [int], bindable: bool) -> ChkRes {
+  ast = ev.ast;
+  pos = m.da_gi(ast.starts, u, 0);
+  cond_id = m.da_gi(ast.a, u, -1);
+  cr = chk_expr(ev, cond_id, diags, dpos, true);
   sb = da_static_bool(ast, cond_id);
-  tn = da_gi(ast.b, u, -1); en = da_gi(ast.c, u, -1);
-  tr = if sb == 0 {
-    chk_empty_res(cr.diags, cr.diag_pos, da_shape_diverges(), da_ty_never(), false)
-  } else { chk_expr(ast, tn, cr.diags, cr.diag_pos, vty, bindable, in_el) };
+  tn = m.da_gi(ast.b, u, -1);
+  en = m.da_gi(ast.c, u, -1);
+  tr = if sb == 0 { chk_emp(cr.diags, cr.diag_pos, m.da_shape_diverges(), m.da_ty_never(), false) } else {
+    chk_expr(ev, tn, cr.diags, cr.diag_pos, bindable)
+  };
   if en < 0 {
-    if sb == 0 || tr.shape == da_shape_diverges() || tr.shape == da_shape_empty() {
+    if sb == 0 || tr.shape == m.da_shape_diverges() || tr.shape == m.da_shape_empty() {
       tr with { has_eff = cr.has_eff || tr.has_eff }
-    } else if tr.shape == da_shape_exposed() {
-      d = chk_add(tr.diags, tr.diag_pos, da_diag_branch_exposed_mismatch(), pos);
-      tr with { diags = d.diags, diag_pos = d.pos }
     } else {
-      d = chk_add(tr.diags, tr.diag_pos, da_diag_branch_shape_mismatch(), pos);
+      code = if tr.shape == m.da_shape_exposed() { m.da_diag_branch_exposed_mismatch() } else {
+        m.da_diag_branch_shape_mismatch()
+      };
+      d = chk_add(tr.diags, tr.diag_pos, code, pos);
       tr with { diags = d.diags, diag_pos = d.pos }
     }
   } else {
-    er = if sb == 1 {
-      chk_empty_res(tr.diags, tr.diag_pos, da_shape_diverges(), da_ty_never(), false)
-    } else { chk_expr(ast, en, tr.diags, tr.diag_pos, vty, bindable, in_el) };
-    chk_join_two(
-      er.diags, er.diag_pos, pos,
-      tr.shape, tr.ty_mask, tr.exposed, tr.exp_cnt,
-      er.shape, er.ty_mask, er.exposed, er.exp_cnt,
-      cr.has_eff || tr.has_eff || er.has_eff,
-    )
+    er = if sb == 1 { chk_emp(tr.diags, tr.diag_pos, m.da_shape_diverges(), m.da_ty_never(), false) } else {
+      chk_expr(ev, en, tr.diags, tr.diag_pos, bindable)
+    };
+    chk_join_two(tr, er, pos, cr.has_eff || tr.has_eff || er.has_eff)
   }
-};
+}
 
 /// Checks `match` node [u] joining all arms under Form-3 union-of-return-types rules.
-local chk_match(
-  ast: DaAst, u: int, diags: [int], dpos: [int],
-  vty: lds.DenseIntMap, bindable: bool, in_el: bool,
-) -> ChkRes = {
-  pos = da_gi(ast.starts, u, 0);
-  sr = chk_expr(ast, da_gi(ast.a, u, -1), diags, dpos, vty, true, in_el);
-  ist = da_gi(ast.b, u, 0); cnt = da_gi(ast.c, u, 0);
+local chk_match(ev: CEnv, u: int, diags: [int], dpos: [int], bindable: bool) -> ChkRes {
+  ast = ev.ast;
+  pos = m.da_gi(ast.starts, u, 0);
+  sr = chk_expr(ev, m.da_gi(ast.a, u, -1), diags, dpos, true);
+  ist = m.da_gi(ast.b, u, 0);
+  cnt = m.da_gi(ast.c, u, 0);
   loop i {
-    initial .acc = sr with { shape = da_shape_diverges(), ty_mask = da_ty_never() };
+    initial .acc = sr with { shape = m.da_shape_diverges(), ty_mask = m.da_ty_never() };
     while i < cnt;
-    arm_b = da_gi(ast.items, ist + i * 2 + 1, -1);
-    ar = chk_expr(ast, arm_b, acc.diags, acc.diag_pos, vty, bindable, in_el);
-    acc' = chk_join_two(
-      ar.diags, ar.diag_pos, pos,
-      acc.shape, acc.ty_mask, acc.exposed, acc.exp_cnt,
-      ar.shape, ar.ty_mask, ar.exposed, ar.exp_cnt,
-      acc.has_eff || ar.has_eff,
-    );
+    ar = chk_expr(ev, m.da_gi(ast.items, ist + i * 2 + 1, -1), acc.diags, acc.diag_pos, bindable);
+    acc' = chk_join_two(acc, ar, pos, acc.has_eff || ar.has_eff);
   }.acc
-};
+}
 
 /// Returns `true` iff loop body [blk] contains at least one dot-exposed `initial`/binding target.
-local chk_loop_has_exposed_init(ast: DaAst, blk: int) -> bool = {
-  ist = da_gi(ast.a, blk, 0); cnt = da_gi(ast.b, blk, 0);
+local chk_loop_has_exposed_init(ast: m.DaAst, blk: int) -> bool {
+  ist = m.da_gi(ast.a, blk, 0);
+  cnt = m.da_gi(ast.b, blk, 0);
   loop i {
-    initial .found = false; while i < cnt && !found;
-    sid = da_gi(ast.items, ist + i, -1); tg = da_gi(ast.tags, sid, 0);
-    if tg == da_nd_stmt_init() || tg == da_nd_stmt_bind() {
-      t0 = da_gi(ast.a, sid, 0); tc = da_gi(ast.b, sid, 0);
+    initial .found = false;
+    while i < cnt && !found;
+    sid = m.da_gi(ast.items, ist + i, -1);
+    tg = m.da_gi(ast.tags, sid, 0);
+    if tg == m.da_nd_stmt_init() || tg == m.da_nd_stmt_bind() {
+      t0 = m.da_gi(ast.a, sid, 0);
+      tc = m.da_gi(ast.b, sid, 0);
       found' = loop j {
-        initial .f = false; while j < tc && !f;
-        f' = bitAnd(da_gi(ast.items, t0 + j * 3 + 2, 0), 1) != 0;
+        initial .f = false;
+        while j < tc && !f;
+        f' = bitAnd(m.da_gi(ast.items, t0 + j * 3 + 2, 0), 1) != 0;
       }.f;
-    } else if tg == da_nd_stmt_idx() { found' = bitAnd(da_gi(ast.flags, sid, 0), 1) != 0; }
-    else { found' = false; };
+    } else if tg == m.da_nd_stmt_idx() {
+      found' = bitAnd(m.da_gi(ast.flags, sid, 0), 1) != 0;
+    };
   }.found
-};
+}
+
 /// Checks `loop` expression node [u] and its exposed-init bindability context.
-local chk_loop(
-  ast: DaAst, u: int, diags: [int], dpos: [int], vty: lds.DenseIntMap, bindable: bool,
-) -> ChkRes = {
-  body = da_gi(ast.b, u, -1);
-  chk_block(ast, body, diags, dpos, vty, bindable, true, bindable && chk_loop_has_exposed_init(ast, body))
-};
+local chk_loop(ev: CEnv, u: int, diags: [int], dpos: [int], bindable: bool) -> ChkRes {
+  body = m.da_gi(ev.ast.b, u, -1);
+  chk_block(
+    ev with { in_el = bindable && chk_loop_has_exposed_init(ev.ast, body) },
+    body,
+    diags,
+    dpos,
+    bindable,
+    true,
+  )
+}
+
 /// Checks `for` comprehension/loop node [u] under [bindable] context.
-local chk_for(
-  ast: DaAst, u: int, diags: [int], dpos: [int], vty: lds.DenseIntMap, bindable: bool,
-) -> ChkRes = {
-  ir = chk_expr(ast, da_gi(ast.b, u, -1), diags, dpos, vty, true, false);
-  br = chk_block(ast, da_gi(ast.c, u, -1), ir.diags, ir.diag_pos, vty, bindable, false, false);
-  if !bindable { br with { shape = da_shape_empty(), ty_mask = da_ty_empty(), has_eff = true } }
-  else { br with { has_eff = ir.has_eff || br.has_eff } }
-};
+local chk_for(ev: CEnv, u: int, diags: [int], dpos: [int], bindable: bool) -> ChkRes {
+  ev0 = ev with { in_el = false };
+  ir = chk_expr(ev0, m.da_gi(ev.ast.b, u, -1), diags, dpos, true);
+  br = chk_block(ev0, m.da_gi(ev.ast.c, u, -1), ir.diags, ir.diag_pos, bindable, false);
+  if !bindable { br with { shape = m.da_shape_empty(), ty_mask = m.da_ty_empty(), has_eff = true } } else {
+    br with { has_eff = ir.has_eff || br.has_eff }
+  }
+}
+
 /// Validates binding targets of statement [sid] for duplicate defs and unbound dot-exposure.
-local chk_bind_targets(
-  ast: DaAst, sid: int, seen: lds.DenseIntMap, exp_bs: lds.BitSet, exp_cnt: int,
-  diags: [int], dpos: [int], bindable: bool,
-) -> ChkBindOut = {
-  t0 = da_gi(ast.a, sid, 0);
-  tc = da_gi(ast.b, sid, 0);
-  spos = da_gi(ast.starts, sid, 0);
+local chk_bind_targets(ast: m.DaAst, sid: int, st: BlkSt, bindable: bool) -> BlkSt {
+  t0 = m.da_gi(ast.a, sid, 0);
+  tc = m.da_gi(ast.b, sid, 0);
+  spos = m.da_gi(ast.starts, sid, 0);
   lp = loop i {
-    initial .sm = seen; initial .eb = exp_bs; initial .ec = exp_cnt;
-    initial .ds = diags; initial .ps = dpos;
+    initial .sm = st.sm;
+    initial .eb = st.eb;
+    initial .ec = st.ec;
+    initial .ds = st.ds;
+    initial .ps = st.ps;
     while i < tc;
-    sym = da_gi(ast.items, t0 + i * 3 + 1, -1);
-    is_exp = bitAnd(da_gi(ast.items, t0 + i * 3 + 2, 0), 1) != 0;
-    primed = sym >= 0 && da_gb(ast.syms.is_primed, sym, false);
+    sym = m.da_gi(ast.items, t0 + i * 3 + 1, -1);
+    is_exp = bitAnd(m.da_gi(ast.items, t0 + i * 3 + 2, 0), 1) != 0;
+    primed = sym >= 0 && m.da_gb(ast.syms.is_primed, sym, false);
     if sym >= 0 && !primed {
-      d1 = if lds.dense_map_contains(sm, sym) {
-        chk_add(ds, ps, da_diag_dup_def(), spos)
-      } else { DaDiagPair(diags: ds, pos: ps) };
+      d1 = if lds.dense_map_contains(sm, sym) { chk_add(ds, ps, m.da_diag_dup_def(), spos) } else {
+        m.DaDiagPair(diags: ds, pos: ps)
+      };
       sm1 = lds.dense_map_set(sm, sym, 1);
       if is_exp {
-        d2 = if !bindable {
-          chk_add(d1.diags, d1.pos, da_diag_unbound_block(), spos)
-        } else { d1 };
+        d2 = if !bindable { chk_add(d1.diags, d1.pos, m.da_diag_unbound_block(), spos) } else { d1 };
         already = bs_has(eb, sym);
-        sm' = sm1; eb' = lds.bitset_set(eb, sym);
-        ec' = if already { ec } else { ec + 1 }; ds' = d2.diags; ps' = d2.pos;
+        sm' = sm1;
+        eb' = lds.bitset_set(eb, sym);
+        ec' = if already { ec } else { ec + 1 };
+        ds' = d2.diags;
+        ps' = d2.pos;
       } else {
-        sm' = sm1; ds' = d1.diags; ps' = d1.pos;
+        sm' = sm1;
+        ds' = d1.diags;
+        ps' = d1.pos;
       };
     };
   };
-  ChkBindOut(sm: lp.sm, eb: lp.eb, ec: lp.ec, diags: lp.ds, pos: lp.ps)
-};
+  st with { sm = lp.sm, eb = lp.eb, ec = lp.ec, ds = lp.ds, ps = lp.ps }
+}
+
+/// Checks one statement [sid] inside a block, updating [`BlkSt`] [st].
+local chk_stmt(ev: CEnv, sid: int, st: BlkSt, bindable: bool) -> BlkSt {
+  ast = ev.ast;
+  ev_s = ev with { vty = st.vt };
+  tg = m.da_gi(ast.tags, sid, 0);
+  spos = m.da_gi(ast.starts, sid, 0);
+  if tg == m.da_nd_stmt_bind() || tg == m.da_nd_stmt_init() {
+    rr = chk_expr(ev_s, m.da_gi(ast.c, sid, -1), st.ds, st.ps, true);
+    d_rhs = if rr.shape == m.da_shape_empty() {
+      chk_add(rr.diags, rr.diag_pos, m.da_diag_empty_block_value(), spos)
+    } else { m.DaDiagPair(diags: rr.diags, pos: rr.diag_pos) };
+    bt = chk_bind_targets(ast, sid, st with { ds = d_rhs.diags, ps = d_rhs.pos }, bindable);
+    s0 = if m.da_gi(ast.b, sid, 0) == 1 { m.da_gi(ast.items, m.da_gi(ast.a, sid, 0) + 1, -1) } else { -1 };
+    nvt = if s0 >= 0 && !m.da_gb(ast.syms.is_primed, s0, false) {
+      lds.dense_map_set(st.vt, s0, rr.ty_mask)
+    } else { st.vt };
+    bt with { vt = nvt, eff = st.eff || rr.has_eff || chk_stmt_is_primed_only(ast, sid) }
+  } else if tg == m.da_nd_stmt_idx() {
+    rr = chk_expr(ev_s, m.da_gi(ast.c, sid, -1), st.ds, st.ps, true);
+    sym = m.da_gi(ast.a, sid, -1);
+    is_exp = bitAnd(m.da_gi(ast.flags, sid, 0), 1) != 0;
+    d1 = if is_exp && !bindable { chk_add(rr.diags, rr.diag_pos, m.da_diag_unbound_block(), spos) } else {
+      m.DaDiagPair(diags: rr.diags, pos: rr.diag_pos)
+    };
+    st with {
+      ds = d1.diags,
+      ps = d1.pos,
+      sm = lds.dense_map_set(st.sm, sym, 1),
+      eb = if is_exp { lds.bitset_set(st.eb, sym) } else { st.eb },
+      ec = if is_exp { st.ec + 1 } else { st.ec },
+      eff = st.eff || rr.has_eff,
+    }
+  } else if tg == m.da_nd_stmt_push() {
+    rr = chk_expr(ev_s, m.da_gi(ast.c, sid, -1), st.ds, st.ps, true);
+    ack = m.da_gi(ast.b, sid, -1);
+    ack_exp = bitAnd(m.da_gi(ast.flags, sid, 0), 2) != 0;
+    d1 = if ack_exp && !bindable { chk_add(rr.diags, rr.diag_pos, m.da_diag_unbound_block(), spos) } else {
+      m.DaDiagPair(diags: rr.diags, pos: rr.diag_pos)
+    };
+    st with {
+      ds = d1.diags,
+      ps = d1.pos,
+      sm = if ack >= 0 { lds.dense_map_set(st.sm, ack, 1) } else { st.sm },
+      eb = if ack_exp && ack >= 0 { lds.bitset_set(st.eb, ack) } else { st.eb },
+      ec = if ack_exp && ack >= 0 { st.ec + 1 } else { st.ec },
+      eff = true,
+    }
+  } else if tg == m.da_nd_stmt_while() || tg == m.da_nd_stmt_until() {
+    cr = chk_expr(ev_s, m.da_gi(ast.a, sid, -1), st.ds, st.ps, true);
+    st with { ds = cr.diags, ps = cr.diag_pos, eff = true }
+  } else if tg == m.da_nd_stmt_break() { st with { div_brk = true, eff = true } } else if tg
+    == m.da_nd_stmt_return() {
+    rv = m.da_gi(ast.a, sid, -1);
+    rr = if rv >= 0 { chk_expr(ev_s, rv, st.ds, st.ps, true) } else {
+      chk_emp(st.ds, st.ps, m.da_shape_empty(), m.da_ty_empty(), true)
+    };
+    st with { ds = rr.diags, ps = rr.diag_pos, div_ret = true, eff = true }
+  } else {
+    er = chk_expr(ev_s, m.da_gi(ast.a, sid, -1), st.ds, st.ps, false);
+    nb = if er.shape == m.da_shape_exposed() && bindable { st.bare_cnt + 1 } else { st.bare_cnt };
+    st with { ds = er.diags, ps = er.diag_pos, bare_cnt = nb, eff = st.eff || er.has_eff }
+  }
+}
 
 /// Finalizes four-form block classification (Form 0/1/2/diverges) after scanning statements.
 local chk_block_finish(
-  ast: DaAst, cnt: int, bpos: int, tail: int,
-  ds: [int], ps: [int], vt: lds.DenseIntMap, eb: lds.BitSet, ec: int,
-  bare_cnt: int, div_ret: bool, div_brk: bool, eff: bool,
-  bindable: bool, in_loop: bool, in_exp_loop: bool,
-) -> ChkRes = {
-  tr = if tail >= 0 { chk_expr(ast, tail, ds, ps, vt, bindable, in_exp_loop) }
-    else { chk_empty_res(ds, ps, da_shape_empty(), da_ty_empty(), false) };
-  has_tail = tail >= 0 && tr.shape != da_shape_empty() && tr.shape != da_shape_diverges();
-  tot_bare = bare_cnt + (if has_tail { 1 } else { 0 });
-  d_div = if ec > 0 && (div_ret || (div_brk && !in_exp_loop)) {
-    chk_add(tr.diags, tr.diag_pos, da_diag_unbound_block(), bpos)
-  } else { DaDiagPair(diags: tr.diags, pos: tr.diag_pos) };
-  any_eff = eff || tr.has_eff;
-  if div_ret || div_brk || (tail >= 0 && tr.shape == da_shape_diverges()) {
-    chk_empty_res(d_div.diags, d_div.pos, da_shape_diverges(), da_ty_never(), true)
+  ev: CEnv,
+  cnt: int,
+  bpos: int,
+  tail: int,
+  st: BlkSt,
+  bindable: bool,
+  in_loop: bool,
+) -> ChkRes {
+  tr = if tail >= 0 { chk_expr(ev with { vty = st.vt }, tail, st.ds, st.ps, bindable) } else {
+    chk_emp(st.ds, st.ps, m.da_shape_empty(), m.da_ty_empty(), false)
+  };
+  has_tail = tail >= 0 && tr.shape != m.da_shape_empty() && tr.shape != m.da_shape_diverges();
+  tot_bare = st.bare_cnt + if has_tail { 1 } else { 0 };
+  d_div = if st.ec > 0 && (st.div_ret || st.div_brk && !ev.in_el) {
+    chk_add(tr.diags, tr.diag_pos, m.da_diag_unbound_block(), bpos)
+  } else { m.DaDiagPair(diags: tr.diags, pos: tr.diag_pos) };
+  any_eff = st.eff || tr.has_eff;
+  if st.div_ret || st.div_brk || tail >= 0 && tr.shape == m.da_shape_diverges() {
+    chk_emp(d_div.diags, d_div.pos, m.da_shape_diverges(), m.da_ty_never(), true)
   } else if tot_bare >= 2 {
-    d2 = chk_add(d_div.diags, d_div.pos, da_diag_multi_bare(), bpos);
-    chk_empty_res(d2.diags, d2.pos, da_shape_bare(), tr.ty_mask, any_eff)
-  } else if ec > 0 && tot_bare == 1 {
-    d2 = chk_add(d_div.diags, d_div.pos, da_diag_bare_with_exposed(), bpos);
-    mk_chk(d2.diags, d2.pos, da_shape_exposed(), da_ty_rec(), eb, ec, any_eff)
-  } else if ec > 0 {
-    mk_chk(d_div.diags, d_div.pos, da_shape_exposed(), da_ty_rec(), eb, ec, any_eff)
+    d2 = chk_add(d_div.diags, d_div.pos, m.da_diag_multi_bare(), bpos);
+    chk_emp(d2.diags, d2.pos, m.da_shape_bare(), tr.ty_mask, any_eff)
+  } else if st.ec > 0 && tot_bare == 1 {
+    d2 = chk_add(d_div.diags, d_div.pos, m.da_diag_bare_with_exposed(), bpos);
+    mk_chk(d2.diags, d2.pos, m.da_shape_exposed(), m.da_ty_rec(), st.eb, st.ec, any_eff)
+  } else if st.ec > 0 {
+    mk_chk(d_div.diags, d_div.pos, m.da_shape_exposed(), m.da_ty_rec(), st.eb, st.ec, any_eff)
   } else if has_tail {
-    if tr.shape == da_shape_exposed() {
-      mk_chk(d_div.diags, d_div.pos, da_shape_exposed(), tr.ty_mask, tr.exposed, tr.exp_cnt, any_eff)
-    } else { chk_empty_res(d_div.diags, d_div.pos, da_shape_bare(), tr.ty_mask, any_eff) }
+    if tr.shape == m.da_shape_exposed() {
+      mk_chk(d_div.diags, d_div.pos, m.da_shape_exposed(), tr.ty_mask, tr.exposed, tr.exp_cnt, any_eff)
+    } else { chk_emp(d_div.diags, d_div.pos, m.da_shape_bare(), tr.ty_mask, any_eff) }
   } else if !any_eff && cnt > 0 && !in_loop {
-    d2 = if !bindable { chk_add(d_div.diags, d_div.pos, da_diag_dead_effectless(), bpos) } else { d_div };
-    chk_empty_res(d2.diags, d2.pos, da_shape_empty(), da_ty_empty(), false)
-  } else { chk_empty_res(d_div.diags, d_div.pos, da_shape_empty(), da_ty_empty(), any_eff) }
-};
+    d2 = if !bindable { chk_add(d_div.diags, d_div.pos, m.da_diag_dead_effectless(), bpos) } else { d_div };
+    chk_emp(d2.diags, d2.pos, m.da_shape_empty(), m.da_ty_empty(), false)
+  } else { chk_emp(d_div.diags, d_div.pos, m.da_shape_empty(), m.da_ty_empty(), any_eff) }
+}
 
 /// Checks block node [blk] enforcing uniform four-form rules and fail-closed dot-exposure bindability.
-local chk_block(
-  ast: DaAst, blk: int, diags: [int], dpos: [int],
-  vty: lds.DenseIntMap, bindable: bool, in_loop: bool, in_exp_loop: bool,
-) -> ChkRes = {
-  ist = da_gi(ast.a, blk, 0); cnt = da_gi(ast.b, blk, 0);
-  tail = da_gi(ast.c, blk, -1); bpos = da_gi(ast.starts, blk, 0);
+local chk_block(ev: CEnv, blk: int, diags: [int], dpos: [int], bindable: bool, in_loop: bool) -> ChkRes {
+  ast = ev.ast;
+  ist = m.da_gi(ast.a, blk, 0);
+  cnt = m.da_gi(ast.b, blk, 0);
+  tail = m.da_gi(ast.c, blk, -1);
+  bpos = m.da_gi(ast.starts, blk, 0);
   cap_s = if cnt > 8 { ast.syms.starts.len } else { 0 };
-  lp = loop i {
-    initial .ds = diags; initial .ps = dpos;
-    initial .sm = lds.dense_map_new(cap_s); initial .vt = vty;
-    initial .eb = lds.bitset_new(cap_s); initial .ec = 0; initial .bare_cnt = 0;
-    initial .div_ret = false; initial .div_brk = false; initial .eff = false;
+  st0 = BlkSt(
+    ds: diags,
+    ps: dpos,
+    sm: lds.dense_map_new(cap_s),
+    vt: ev.vty,
+    eb: lds.bitset_new(cap_s),
+    ec: 0,
+    bare_cnt: 0,
+    div_ret: false,
+    div_brk: false,
+    eff: false,
+  );
+  fin = loop i {
+    initial .st = st0;
     while i < cnt;
-    sid = da_gi(ast.items, ist + i, -1);
-    tg = da_gi(ast.tags, sid, 0); spos = da_gi(ast.starts, sid, 0);
-    if tg == da_nd_stmt_bind() || tg == da_nd_stmt_init() {
-      rr = chk_expr(ast, da_gi(ast.c, sid, -1), ds, ps, vt, true, in_exp_loop);
-      d_rhs = if rr.shape == da_shape_empty() {
-        chk_add(rr.diags, rr.diag_pos, da_diag_empty_block_value(), spos)
-      } else { DaDiagPair(diags: rr.diags, pos: rr.diag_pos) };
-      bt = chk_bind_targets(ast, sid, sm, eb, ec, d_rhs.diags, d_rhs.pos, bindable);
-      s0 = if da_gi(ast.b, sid, 0) == 1 {
-        da_gi(ast.items, da_gi(ast.a, sid, 0) + 1, -1)
-      } else { -1 };
-      vt' = if s0 >= 0 && !da_gb(ast.syms.is_primed, s0, false) {
-        lds.dense_map_set(vt, s0, rr.ty_mask)
-      } else { vt };
-      ds' = bt.diags; ps' = bt.pos; sm' = bt.sm; eb' = bt.eb; ec' = bt.ec;
-      eff' = eff || rr.has_eff || chk_stmt_is_primed_only(ast, sid);
-    } else if tg == da_nd_stmt_idx() {
-      rr = chk_expr(ast, da_gi(ast.c, sid, -1), ds, ps, vt, true, in_exp_loop);
-      sym = da_gi(ast.a, sid, -1);
-      is_exp = bitAnd(da_gi(ast.flags, sid, 0), 1) != 0;
-      d1 = if is_exp && !bindable {
-        chk_add(rr.diags, rr.diag_pos, da_diag_unbound_block(), spos)
-      } else { DaDiagPair(diags: rr.diags, pos: rr.diag_pos) };
-      ds' = d1.diags; ps' = d1.pos; sm' = lds.dense_map_set(sm, sym, 1);
-      eb' = if is_exp { lds.bitset_set(eb, sym) } else { eb };
-      ec' = if is_exp { ec + 1 } else { ec };
-      eff' = eff || rr.has_eff;
-    } else if tg == da_nd_stmt_push() {
-      rr = chk_expr(ast, da_gi(ast.c, sid, -1), ds, ps, vt, true, in_exp_loop);
-      ack = da_gi(ast.b, sid, -1);
-      ack_exp = bitAnd(da_gi(ast.flags, sid, 0), 2) != 0;
-      d1 = if ack_exp && !bindable {
-        chk_add(rr.diags, rr.diag_pos, da_diag_unbound_block(), spos)
-      } else { DaDiagPair(diags: rr.diags, pos: rr.diag_pos) };
-      ds' = d1.diags; ps' = d1.pos;
-      sm' = if ack >= 0 { lds.dense_map_set(sm, ack, 1) } else { sm };
-      eb' = if ack_exp && ack >= 0 { lds.bitset_set(eb, ack) } else { eb };
-      ec' = if ack_exp && ack >= 0 { ec + 1 } else { ec };
-      eff' = true;
-    } else if tg == da_nd_stmt_while() || tg == da_nd_stmt_until() {
-      cr = chk_expr(ast, da_gi(ast.a, sid, -1), ds, ps, vt, true, in_exp_loop);
-      ds' = cr.diags; ps' = cr.diag_pos; eff' = true;
-    } else if tg == da_nd_stmt_break() {
-      div_brk' = true; eff' = true;
-    } else if tg == da_nd_stmt_return() {
-      rv = da_gi(ast.a, sid, -1);
-      rr = if rv >= 0 { chk_expr(ast, rv, ds, ps, vt, true, in_exp_loop) }
-        else { chk_empty_res(ds, ps, da_shape_empty(), da_ty_empty(), true) };
-      ds' = rr.diags; ps' = rr.diag_pos; div_ret' = true; eff' = true;
-    } else {
-      er = chk_expr(ast, da_gi(ast.a, sid, -1), ds, ps, vt, false, in_exp_loop);
-      ds' = er.diags; ps' = er.diag_pos;
-      bare_cnt' = if er.shape == da_shape_exposed() && bindable { bare_cnt + 1 } else { bare_cnt };
-      eff' = eff || er.has_eff;
-    };
-  };
-  chk_block_finish(
-    ast, cnt, bpos, tail, lp.ds, lp.ps, lp.vt, lp.eb, lp.ec,
-    lp.bare_cnt, lp.div_ret, lp.div_brk, lp.eff, bindable, in_loop, in_exp_loop,
-  )
-};
+    st' = chk_stmt(ev, m.da_gi(ast.items, ist + i, -1), st, bindable);
+  }.st;
+  chk_block_finish(ev, cnt, bpos, tail, fin, bindable, in_loop)
+}
 
 /// Checks all top-level declarations in `ast`, returning accumulated diagnostics and root summary.
-da_check_module(ast: DaAst) -> ChkRes = {
-  v0 = lds.dense_map_new(ast.syms.starts.len);
+da_check_module(ast: m.DaAst) -> ChkRes {
+  ev = CEnv(ast:, vty: lds.dense_map_new(ast.syms.starts.len), in_el: false);
   loop i {
-    initial .acc = chk_empty_res(ast.diags, ast.diag_pos, da_shape_empty(), da_ty_empty(), false);
+    initial .acc = chk_emp(ast.diags, ast.diag_pos, m.da_shape_empty(), m.da_ty_empty(), false);
     while i < ast.decls.len;
-    did = da_gi(ast.decls, i, -1);
-    tg = da_gi(ast.tags, did, 0);
-    if tg == da_nd_decl_fn() {
-      body = da_gi(ast.d, did, -1);
-      acc' = chk_expr(ast, body, acc.diags, acc.diag_pos, v0, true, false);
-    } else if tg == da_nd_decl_bind() {
-      sid = da_gi(ast.a, did, -1);
-      rhs = da_gi(ast.c, sid, -1);
-      acc' = chk_expr(ast, rhs, acc.diags, acc.diag_pos, v0, true, false);
+    did = m.da_gi(ast.decls, i, -1);
+    tg = m.da_gi(ast.tags, did, 0);
+    if tg == m.da_nd_decl_fn() {
+      acc' = chk_expr(ev, m.da_gi(ast.d, did, -1), acc.diags, acc.diag_pos, true);
+    } else if tg == m.da_nd_decl_bind() {
+      sid = m.da_gi(ast.a, did, -1);
+      acc' = chk_expr(ev, m.da_gi(ast.c, sid, -1), acc.diags, acc.diag_pos, true);
     };
   }.acc
-};
+}

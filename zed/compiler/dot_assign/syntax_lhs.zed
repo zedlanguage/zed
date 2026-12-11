@@ -7,6 +7,7 @@ import dot_assign.model.{
   DaLhsAtom,
   DaToks,
   da_ast_push_diag,
+  da_ast_push_node,
   da_diag_dot_on_state_update,
   da_diag_dot_wildcard,
   da_diag_empty_dot,
@@ -16,6 +17,7 @@ import dot_assign.model.{
   da_gb,
   da_gi,
   da_intern,
+  da_nd_if,
   da_tk_annot,
   da_tk_colon,
   da_tk_comma,
@@ -31,6 +33,106 @@ import dot_assign.model.{
   da_tk_semi,
   da_tk_wild,
 };
+
+import dot_assign.lex as lx;
+
+/// Result of parsing a single expression, statement, or block node.
+struct ParseRes { ast: DaAst, pos: int, node: int }
+
+/// Immutable lexer/delimiter context threaded through expression and block parser helpers.
+struct PEnv { src: [int], t: DaToks, dm: [int] }
+
+/// Wraps pushed node [r] and next token cursor [pos] into a [`ParseRes`].
+sc_pr_mk(r: DaAstId, pos: int) -> ParseRes = ParseRes(ast: r.ast, pos:, node: r.id);
+
+/// Appends a full AST node and returns its [`ParseRes`] at next token cursor [pos].
+sc_pr_n(
+  ast: DaAst,
+  tg: int,
+  fl: int,
+  a: int,
+  b: int,
+  c: int,
+  d: int,
+  s: int,
+  e: int,
+  pos: int,
+) -> ParseRes = sc_pr_mk(da_ast_push_node(ast, tg, fl, a, b, c, d, s, e), pos);
+
+/// Appends a 0..2-child expression node and returns its [`ParseRes`] at token cursor [pos].
+sc_pr2(ast: DaAst, tg: int, fl: int, a: int, b: int, s: int, e: int, pos: int) -> ParseRes = sc_pr_mk(
+  da_ast_push_node(ast, tg, fl, a, b, -1, -1, s, e),
+  pos,
+);
+
+/// Appends a 3-child expression node spanning bytes `[s..e]`.
+sc_p_e3(ast: DaAst, tg: int, a: int, b: int, c: int, d: int, s: int, e: int) -> DaAstId = da_ast_push_node(
+  ast,
+  tg,
+  0,
+  a,
+  b,
+  c,
+  d,
+  s,
+  e,
+);
+
+/// Appends a unary statement node spanning tokens `[p0..=p1]`.
+sc_p_s1(ast: DaAst, tg: int, a: int, t: DaToks, p0: int, p1: int) -> DaAstId = da_ast_push_node(
+  ast,
+  tg,
+  0,
+  a,
+  -1,
+  -1,
+  -1,
+  lhs_start(t, p0),
+  lhs_end(t, p1),
+);
+
+/// Appends a 2-child expression node spanning bytes `[s..e]`.
+sc_p_e1(ast: DaAst, tg: int, fl: int, a: int, b: int, s: int, e: int) -> DaAstId = da_ast_push_node(
+  ast,
+  tg,
+  fl,
+  a,
+  b,
+  -1,
+  -1,
+  s,
+  e,
+);
+
+/// Advances [pos] by 1 iff the token kind at [pos] equals [want].
+sc_p_eat(t: DaToks, pos: int, want: int) -> int = if lhs_kind(t, pos) == want { pos + 1 } else { pos };
+
+/// Emits an `If` AST node with style [st] (`0=Block, 1=ThenElse`).
+sc_if_n(ast: DaAst, st: int, c: int, th: int, el: int, s: int, t: DaToks, pos: int) -> ParseRes = sc_pr_n(
+  ast,
+  da_nd_if(),
+  st,
+  c,
+  th,
+  el,
+  -1,
+  s,
+  lhs_end(t, pos - 1),
+  pos,
+);
+
+/// Returns `true` iff `@annot ...` at [p] precedes a binding or retired `local` statement.
+sc_is_annot_stmt(ev: PEnv, p: int) -> bool {
+  q = lhs_skip_annots(ev.t, ev.dm, p);
+  lhs_kind(ev.t, q) is int[7, 10] || sc_is_bind_start(ev, q)
+}
+
+/// Returns `true` iff token cursor [p] starts a binding, indexed def, or ack-push statement.
+sc_is_bind_start(ev: PEnv, p: int) -> bool = lx.da_looks_like_indexed_def(ev.t, ev.dm, p)
+  || lx.da_looks_like_ack_push(ev.t, ev.dm, p)
+  || lx.da_looks_like_tuple_destruct(ev.t, ev.dm, p)
+  || lx.da_looks_like_rec_destruct(ev.t, ev.dm, p)
+  || lx.da_looks_like_plain_bind(ev.t, ev.dm, p);
 
 /// Result of skipping a type annotation after `:` or `->`.
 struct TypeSkipRes { pos: int, ts: int, te: int }
@@ -73,25 +175,18 @@ lhs_skip_type(t: DaToks, dm: [int], p0: int) -> TypeSkipRes {
     initial .done = false;
     while step < t.kinds.len && !done;
     k = lhs_kind(t, j);
-    if k == da_tk_lparen() || k == da_tk_lbrace() || k == da_tk_lbrack() {
+    if k is int[30, 32, 34] {
       cl = da_gi(dm, j, -1);
       if cl < 0 {
         j' = j + 1;
         done' = true;
       } else {
         j' = cl + 1;
-        done' = false;
       };
-    } else if k == da_tk_eq()
-      || k == da_tk_comma()
-      || k == da_tk_rparen()
-      || k == da_tk_rbrace()
-      || k == da_tk_semi()
-      || k == da_tk_eof() {
+    } else if k is int[0, 31, 33, 37, 40, 41] {
       done' = true;
     } else {
       j' = j + 1;
-      done' = false;
     };
   }.j;
   te = if end_p > p0 { lhs_end(t, end_p - 1) } else { ts };
@@ -108,22 +203,13 @@ lhs_looks_like_rec_lit(t: DaToks, dm: [int], lb: int) -> bool {
 
 /// Binary operator Pratt precedence table (`-1` if not binary).
 lhs_bin_prec(k: int) -> int = match k {
-  56 -> 2,
-  58 -> 2,
-  55 -> 4,
-  57 -> 4,
-  44 -> 6,
-  45 -> 6,
-  46 -> 8,
-  47 -> 8,
-  48 -> 8,
-  49 -> 8,
-  60 -> 10,
-  61 -> 10,
-  50 -> 14,
-  51 -> 14,
-  52 -> 16,
-  53 -> 16,
+  (56 | 58) -> 2,
+  (55 | 57) -> 4,
+  (44 | 45) -> 6,
+  (46..=49) -> 8,
+  (60 | 61) -> 10,
+  (50 | 51) -> 14,
+  (52 | 53) -> 16,
   _ -> -1,
 };
 
@@ -184,7 +270,6 @@ lhs_parse_tuple(src: [int], t: DaToks, ast: DaAst, pos: int, top: bool) -> LhsRe
       td' = td.push(-1).push(tr.sym).push(tr.exp);
       cnt' = cnt + 1;
       any_exp' = any_exp || tr.exp != 0;
-      done' = false;
     };
   };
   a1 = if outer_dot && !lp.any_exp { da_ast_push_diag(lp.a0, da_diag_empty_dot(), s0) } else { lp.a0 };
@@ -226,7 +311,6 @@ lhs_parse_rec(src: [int], t: DaToks, ast: DaAst, pos: int, top: bool) -> LhsRes 
         td' = td.push(fit.id).push(tr.sym).push(tr.exp + 2);
         cnt' = cnt + 1;
         any_exp' = any_exp || tr.exp != 0;
-        done' = false;
       } else {
         tr = lhs_one_target(src, t, a0, fp, idot, outer_dot, top);
         sep = lhs_kind(t, tr.pos) == da_tk_comma();
@@ -235,7 +319,6 @@ lhs_parse_rec(src: [int], t: DaToks, ast: DaAst, pos: int, top: bool) -> LhsRes 
         td' = td.push(tr.sym).push(tr.sym).push(tr.exp);
         cnt' = cnt + 1;
         any_exp' = any_exp || tr.exp != 0;
-        done' = false;
       };
     };
   };

@@ -31,20 +31,29 @@ lex_bind(env: LexEnv, sym: int, def_id: int) -> LexEnv {
   )
 }
 
+/// Updates `xs[i]` to [v] in place when Perceus-unique, returning [xs] unchanged when out of bounds.
+local res_set(xs: [int], i: int, v: int) -> [int] = if i >= 0 && i < xs.len {
+  xs.set(i, v) else #outOfBounds -> []
+} else { xs };
+
 /// Pops the innermost lexical scope from [env], rolling back shadowed bindings.
 lex_pop_scope(env: LexEnv) -> LexEnv = if env.marks.len == 0 { env } else {
-  mp = env.marks.pop() else #empty -> (env.marks, 0);
+  mp = env.marks.pop() else #empty -> ([], 0);
   count = max(0, env.undo_syms.len - mp[1]);
   sim = loop k {
     while k < count;
     initial .b = env.bindings;
     initial .us = env.undo_syms;
     initial .up = env.undo_prev;
-    ps = us.pop() else #empty -> (us, -1);
-    pp = up.pop() else #empty -> (up, -1);
-    b' = if ps[1] < 0 { b } else { b.set(ps[1], pp[1]) };
-    us' = ps[0];
-    up' = pp[0];
+    if us.len > 0 && up.len > 0 {
+      ps = us.pop() else #empty -> ([], -1);
+      pp = up.pop() else #empty -> ([], -1);
+      if ps[1] >= 0 {
+        b' = b.set(ps[1], pp[1]);
+      };
+      us' = ps[0];
+      up' = pp[0];
+    };
   };
   LexEnv(bindings: sim.b, undo_syms: sim.us, undo_prev: sim.up, marks: mp[0])
 };
@@ -138,9 +147,13 @@ local build_import_graph(num_units: int, edges: [(int, int)]) -> (lg.DiGraph, [i
     u = e[0];
     v = e[1];
     valid = u >= 0 && u < num_units && v >= 0 && v < num_units;
-    srcs' = if valid { srcs.push(u) } else { srcs };
-    dsts' = if valid { dsts.push(v) } else { dsts };
-    self_lp' = if valid && u == v { self_lp.set(u, 1) else #outOfBounds -> self_lp } else { self_lp };
+    if valid {
+      srcs' = srcs.push(u);
+      dsts' = dsts.push(v);
+      if u == v {
+        self_lp' = res_set(self_lp, u, 1);
+      };
+    };
   };
   (lg.digraph_from_edges(num_units, sim.srcs, sim.dsts), sim.self_lp)
 }
@@ -154,8 +167,9 @@ local tarjan_detect(num_units: int, g: lg.DiGraph, self_lp: [int]) -> ImportDagR
     cid = scc.comp_of[u] else #outOfBounds -> -1;
     lo = scc.comp_offsets[cid] else #outOfBounds -> 0;
     hi = scc.comp_offsets[cid + 1] else #outOfBounds -> lo;
-    is_c = hi - lo > 1 || (self_lp[u] else #outOfBounds -> 0) != 0;
-    acc' = if is_c { acc.push(u) } else { acc };
+    if hi - lo > 1 || (self_lp[u] else #outOfBounds -> 0) != 0 {
+      acc' = acc.push(u);
+    };
   }.acc;
   if cyc.len > 0 { #importCycle(cyc) } else {
     m = scc.comp_nodes.len;
@@ -218,7 +232,7 @@ cap_masks_valid(num_units: int, direct_caps: [int], granted_caps: [int]) -> bool
     initial .ok = true;
     d = direct_caps[u] else #outOfBounds -> -1;
     g = granted_caps[u] else #outOfBounds -> -1;
-    ok' = ok && d >= 0 && d <= 63 && g >= 0 && g <= 63;
+    ok' = ok && d is int[0..=63] && g is int[0..=63];
   }.ok
 };
 
@@ -249,7 +263,7 @@ check_grants_core(
           acc' = bitOr(acc, req[v] else #outOfBounds -> 0);
           ei' = ei + 1;
         }.acc;
-        req' = req.set(u, merged) else #outOfBounds -> req;
+        req' = res_set(req, u, merged);
       }.req;
       bad = loop u {
         while u < num_units;
@@ -257,9 +271,9 @@ check_grants_core(
         r = prop[u] else #outOfBounds -> 0;
         gr = granted_caps[u] else #outOfBounds -> 0;
         miss = bitAnd(r, bitXor(63, gr));
-        acc' = if miss != 0 {
-          acc.push(GrantViolation(unit_id: u, required_mask: r, granted_mask: gr, missing_mask: miss))
-        } else { acc };
+        if miss != 0 {
+          acc' = acc.push(GrantViolation(unit_id: u, required_mask: r, granted_mask: gr, missing_mask: miss));
+        };
       }.acc;
       if bad.len == 0 { #grantsOk(prop) } else { #grantsRefused(bad) }
     },
@@ -306,7 +320,7 @@ cand_matches_args(param_masks: [int], arg_masks: [int]) -> bool = if param_masks
     initial .ok = true;
     pm = param_masks[i] else #outOfBounds -> 0;
     am = arg_masks[i] else #outOfBounds -> 0;
-    valid = am > 0 && am <= 262143 && pm > 0 && pm <= 262143;
+    valid = am is int[1..=262143] && pm is int[1..=262143];
     ok' = ok && valid && bitAnd(am, bitXor(262143, pm)) == 0;
   }.ok
 };
@@ -321,9 +335,10 @@ resolve_call_candidates(cands: [OverloadCand], arg_masks: [int], require_ufcs: b
     initial .hits = 0;
     initial .last_def = -1;
     c = cands[i] else #outOfBounds -> OverloadCand(def_id: -1, param_masks: [], allow_ufcs: false);
-    eligible = (!require_ufcs || c.allow_ufcs) && cand_matches_args(c.param_masks, arg_masks);
-    hits' = if eligible { hits + 1 } else { hits };
-    last_def' = if eligible { c.def_id } else { last_def };
+    if (!require_ufcs || c.allow_ufcs) && cand_matches_args(c.param_masks, arg_masks) {
+      hits' = hits + 1;
+      last_def' = c.def_id;
+    };
   };
   if sim.hits == 1 { #resolved(sim.last_def) } else if sim.hits > 1 { #ambiguous(sim.hits) } else { #noMatch }
 }

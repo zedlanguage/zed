@@ -122,8 +122,12 @@ local isp_build_bitmask64(ivs: [int], base: int) -> (int, int) {
       initial .lo = mlo;
       initial .hi = mhi;
       while b <= e;
-      lo' = if b >= 0 && b < 32 { bitOr(lo, shl(1, b)) } else { lo };
-      hi' = if b >= 32 && b < 64 { bitOr(hi, shl(1, b - 32)) } else { hi };
+      if b >= 0 && b < 32 {
+        lo' = bitOr(lo, shl(1, b));
+      };
+      if b >= 32 && b < 64 {
+        hi' = bitOr(hi, shl(1, b - 32));
+      };
       b' = b + 1;
     };
     mlo' = inner.lo;
@@ -201,7 +205,9 @@ isp_build_bsearch_flat(ivs: [int]) -> ([int], int) {
       s_par' = if has_l { r2.push(id) } else { r2 };
       s_side' = if has_l { r3.push(0) } else { r3 };
       flat' = f2;
-      root' = if par < 0 { id } else { root };
+      if par < 0 {
+        root' = id;
+      };
     };
     (st.flat, st.root)
   }
@@ -226,7 +232,9 @@ is_find_dense_prefix_split(ivs: [int]) -> int {
         too_wide = pref_span < 0;
         next_lo = isa.is_gi(ivs, p * 2, 0);
         good_gap = !too_wide && isa.is_checked_gap_gt(pref_hi, next_lo, is_dense_prefix_min_gap());
-        best' = if good_gap { p } else { best };
+        if good_gap {
+          best' = p;
+        };
         stop' = too_wide;
         p' = p + 1;
       }.best

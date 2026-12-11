@@ -83,18 +83,18 @@ cost_check_pass(
   allow_reason_waiver: bool,
 ) -> int = if spec.has_time_unit { 1 } else if !spec.has_annot {
   if required_mode { 3 } else { 0 }
-} else if spec.claimed_class == 7 { 2 } else if spec.rel_kind == 3 { 4 } else if spec.rel_kind < 0
-  || spec.rel_kind > 2
-  || spec.claimed_class < 0
-  || spec.claimed_class > 6
-  || spec.derived_class < 0
-  || spec.derived_class > 7
-  || spec.budget_ceiling < 0
-  || spec.budget_ceiling > 6
+} else if spec.claimed_class == 7 { 2 } else if spec.rel_kind == 3 {
+  4
+} else if spec.rel_kind is not int[0..=2]
+  || spec.claimed_class is not int[0..=6]
+  || spec.derived_class is not int[0..=7]
+  || spec.budget_ceiling is not int[0..=6]
   || spec.rel_kind == 2 && (spec.exact_bound < 0 || spec.derived_ops < 0) { 5 } else {
-  dom_ok = if spec.rel_kind == 0 { spec.derived_class <= spec.claimed_class } else if spec.rel_kind == 1 {
-    spec.derived_class < spec.claimed_class
-  } else { spec.derived_class <= spec.claimed_class && spec.derived_ops <= spec.exact_bound };
+  dom_ok = match spec.rel_kind {
+    0 -> spec.derived_class <= spec.claimed_class,
+    1 -> spec.derived_class < spec.claimed_class,
+    _ -> spec.derived_class <= spec.claimed_class && spec.derived_ops <= spec.exact_bound,
+  };
   if !dom_ok { 6 } else if spec.claimed_class > spec.budget_ceiling
     && !(allow_reason_waiver && spec.has_reason) { 7 } else { 0 }
 };
@@ -117,16 +117,16 @@ local cost_check_pipeline_core(specs: [PassCostSpec], req_m: bool, wav_m: bool) 
       budget_ceiling: 3,
     );
   rc = cost_check_pass(s, req_m, wav_m);
-  bad' = if rc != 0 {
-    bad.push(
+  if rc != 0 {
+    bad' = bad.push(
       CostViolation(
         pass_id: s.pass_id,
         rule_code: rc,
         claimed_class: s.claimed_class,
         derived_class: s.derived_class,
       ),
-    )
-  } else { bad };
+    );
+  };
 }.bad;
 
 /// Linear `O(P)` pass complexity contract verifier across an entire compiler pipeline.
@@ -144,7 +144,7 @@ cost_default_compiler_specs() -> [PassCostSpec] {
   sim = loop i {
     while i < 9;
     initial .out: [PassCostSpec] = [];
-    cls = if i >= 4 && i <= 6 { 3 } else { 2 };
+    cls = if i is int[4..=6] { 3 } else { 2 };
     out' = out.push(
       PassCostSpec(
         pass_id: i,
@@ -184,10 +184,15 @@ remark_filter_tailcall() -> int = 4;
 remark_filter_reactive() -> int = 5;
 
 /// Parses CLI remark filter name [raw] (`none|all|opt|reuse|tailcall|reactive`) into its code.
-remark_filter_parse(raw: Utf8String) -> int | #invalidRemarkFilter = if raw == "none" { 0 } else if raw
-  == "all" { 1 } else if raw == "opt" { 2 } else if raw == "reuse" { 3 } else if raw == "tailcall" {
-  4
-} else if raw == "reactive" { 5 } else { #invalidRemarkFilter };
+remark_filter_parse(raw: Utf8String) -> int | #invalidRemarkFilter = match raw {
+  "none" -> 0,
+  "all" -> 1,
+  "opt" -> 2,
+  "reuse" -> 3,
+  "tailcall" -> 4,
+  "reactive" -> 5,
+  _ -> #invalidRemarkFilter,
+};
 
 /// Formats remark filter code [f] (`0..=5`) as its canonical CLI string.
 remark_filter_name(f: int) -> Utf8String | #invalidRemarkFilter = match f {
@@ -201,11 +206,14 @@ remark_filter_name(f: int) -> Utf8String | #invalidRemarkFilter = match f {
 };
 
 /// Returns `true` iff remark [filter] enables remark [kind] (`1=reuse, 2=tailcall, 3=bounds, 4=reactive`).
-remark_filter_allows(filter: int, kind: int) -> bool = if filter == 0 { false } else if filter == 1 {
-  kind >= 1 && kind <= 4
-} else if filter == 2 { kind >= 1 && kind <= 3 } else if filter == 3 { kind == 1 } else if filter == 4 {
-  kind == 2
-} else if filter == 5 { kind == 4 } else { false };
+remark_filter_allows(filter: int, kind: int) -> bool = match filter {
+  1 -> kind is int[1..=4],
+  2 -> kind is int[1..=3],
+  3 -> kind == 1,
+  4 -> kind == 2,
+  5 -> kind == 4,
+  _ -> false,
+};
 
 /// Structured driver diagnostic entry carrying severity, rule id, unit id, message, and category.
 struct DriverDiag { severity: int, rule_id: Bytes, unit_id: int, message: Bytes, category: Bytes }
@@ -235,23 +243,27 @@ drv_diag_bag_is_fatal(bag: DriverDiagBag, deny_warnings: bool) -> bool = bag.err
 
 // --- Decimal & Full RFC-8259 JSON Escaping Helpers (Delegated to `libzed.text.text`) ---
 
+/// Formats nibble [d] (`0..=15`) as its lowercase hexadecimal character.
+local cost_hex_nib(d: int[0..=15]) -> Utf8String = from_codepoint(if d < 10 { 48 + d } else { 87 + d });
+
 /// Renders byte buffer [s] with RFC-8259 JSON escaping when [json_esc] is `true`, or plain ASCII otherwise.
 local cost_render_bytes(s: Bytes, json_esc: bool) -> Utf8String = loop i {
   while i < s.len;
   initial .out = "";
   b = s[i] else #outOfBounds -> 0;
   seg = if json_esc {
-    if b == 34 { "\\\"" } else if b == 92 { "\\\\" } else if b == 8 { "\\b" } else if b == 12 {
-      "\\f"
-    } else if b == 10 { "\\n" } else if b == 13 { "\\r" } else if b == 9 { "\\t" } else if b >= 32
-      && b <= 126 { lt.ascii_byte_str(b) } else {
-      hi = bitAnd(shr(b, 4), 15);
-      lo = bitAnd(b, 15);
-      "\\u00"
-        ++ lt.ascii_byte_str(if hi < 10 { 48 + hi } else { 87 + hi })
-        ++ lt.ascii_byte_str(if lo < 10 { 48 + lo } else { 87 + lo })
+    match b {
+      34 -> "\\\"",
+      92 -> "\\\\",
+      8 -> "\\b",
+      12 -> "\\f",
+      10 -> "\\n",
+      13 -> "\\r",
+      9 -> "\\t",
+      (k is int[32..=126]) -> from_codepoint(k),
+      _ -> "\\u00" ++ cost_hex_nib(bitAnd(shr(b, 4), 15)) ++ cost_hex_nib(bitAnd(b, 15)),
     }
-  } else if b >= 32 && b <= 126 || b == 10 || b == 9 { lt.ascii_byte_str(b) } else { "?" };
+  } else { match b { (k is int[9..=10, 32..=126]) -> from_codepoint(k), _ -> "?" } };
   out' = out ++ seg;
 }.out;
 
@@ -261,45 +273,13 @@ cost_json_escape_bytes(s: Bytes) -> Utf8String = cost_render_bytes(s, true);
 /// Renders byte buffer [s] into printable ASCII plain text.
 cost_bytes_to_str(s: Bytes) -> Utf8String = cost_render_bytes(s, false);
 
-/// Maps decimal digit [d] (`0..=9`) to its single-byte ASCII representation.
-local cost_digit_byte(d: int) -> Bytes = match d {
-  0 -> Bytes(48),
-  1 -> Bytes(49),
-  2 -> Bytes(50),
-  3 -> Bytes(51),
-  4 -> Bytes(52),
-  5 -> Bytes(53),
-  6 -> Bytes(54),
-  7 -> Bytes(55),
-  8 -> Bytes(56),
-  _ -> Bytes(57),
-};
-
 /// Formats signed 64-bit integer [n] as decimal text (including `i64::MIN`).
 cost_int_to_dec(n: int) -> Utf8String = if n == -9223372036854775807 - 1 { "-9223372036854775808" } else {
   lt.int_to_dec(n)
 };
 
 /// Formats signed 64-bit integer [n] as decimal ASCII bytes.
-cost_int_to_bytes(n: int) -> Bytes = if n == 0 { Bytes(48) } else if n == -9223372036854775807 - 1 {
-  Bytes(45, 57, 50, 50, 51, 51, 55, 50, 48, 51, 54, 56, 53, 52, 55, 55, 53, 56, 48, 56)
-} else if n < 0 { Bytes(45) ++ cost_int_to_bytes(-n) } else {
-  digits = loop {
-    initial .rem = n;
-    initial .rev: [int] = [];
-    while rem > 0;
-    rev' = rev.push(rem mod 10);
-    rem' = rem div 10;
-  };
-  out = loop {
-    initial .i = digits.rev.len - 1;
-    initial .bs = Bytes();
-    while i >= 0;
-    bs' = bs ++ cost_digit_byte(digits.rev[i] else #outOfBounds -> 0);
-    i' = i - 1;
-  };
-  out.bs
-};
+cost_int_to_bytes(n: int) -> Bytes = cost_int_to_dec(n).bytes();
 
 /// Conditionally appends a single optimization remark entry to [ds] when permitted by [filter].
 local drv_push_remark(
@@ -335,7 +315,7 @@ drv_emit_opt_remarks(
   tail_calls: int,
   elided_bounds: int,
   reactive_cutoffs: int,
-) -> [DriverDiag] = if filter <= 0 || filter > 5 { [] } else {
+) -> [DriverDiag] = if filter is not int[1..=5] { [] } else {
   opt_tag = if opt_level == 1 { Bytes(115, 112, 101, 101, 100) } else { Bytes(102, 97, 115, 116) };
   d0: [DriverDiag] = [];
   d1 = drv_push_remark(
@@ -396,9 +376,7 @@ drv_emit_opt_remarks(
 };
 
 /// Maps diagnostic severity code [sev] (`0=error, 1=warning, 2=remark`) to its label.
-local cost_sev_label(sev: int) -> Utf8String = if sev == 0 { "error" } else if sev == 1 { "warning" } else {
-  "remark"
-};
+local cost_sev_label(sev: int) -> Utf8String = match sev { 0 -> "error", 1 -> "warning", _ -> "remark" };
 
 /// Renders every diagnostic in [bag] as deterministic newline-separated plain text.
 drv_render_diags_plain(bag: DriverDiagBag) -> Utf8String {

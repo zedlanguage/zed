@@ -143,7 +143,9 @@ local sw_collect_loop_vars(ast: DaAst, blk: int) -> lds.DenseIntMap {
         initial .acc = m;
         while j < tc;
         sym = da_gi(ast.items, t0 + j * 3 + 1, -1);
-        acc' = if sym >= 0 { lds.dense_map_set(acc, sym, 1) } else { acc };
+        if sym >= 0 {
+          acc' = lds.dense_map_set(acc, sym, 1);
+        };
       }.acc;
     };
   }.m
@@ -165,7 +167,9 @@ local sw_build_child_anc(
       && !lds.dense_map_contains(shadows, i)
       && !lds.dense_map_contains(inner_vars, i)
       && i != iter_sym;
-    m' = if live { lds.dense_map_set(m, i, 1) } else { m };
+    if live {
+      m' = lds.dense_map_set(m, i, 1);
+    };
   }.m
 };
 
@@ -177,6 +181,26 @@ local sw_mut_root_sym(ast: DaAst, nid: int) -> int {
     sw_mut_root_sym(ast, da_gi(ast.a, u, -1))
   } else { -1 }
 }
+
+/// Propagates single-mutation lattice over [cnt] strided AST item nodes starting at [ist].
+local sw_transfer_items(
+  ast: DaAst,
+  ist: int,
+  cnt: int,
+  stride: int,
+  off: int,
+  owned: lds.DenseIntMap,
+  anc: lds.DenseIntMap,
+  st: SwState,
+  in_multi: bool,
+) -> SwState = loop i {
+  initial .acc = st;
+  while i < cnt && acc.fall;
+  vn = da_gi(ast.items, ist + i * stride + off, -1);
+  if vn >= 0 {
+    acc' = sw_transfer_expr(ast, vn, owned, anc, acc, in_multi);
+  };
+}.acc;
 
 /// Propagates the 3-point single-mutation lattice across expression subtree [nid].
 local sw_transfer_expr(
@@ -196,50 +220,24 @@ local sw_transfer_expr(
     } else if tg == da_nd_bin() || tg == da_nd_range() || tg == da_nd_index() {
       s1 = sw_transfer_expr(ast, da_gi(ast.a, u, -1), owned, anc, st, in_multi);
       op = da_gi(ast.flags, u, 0);
-      if tg == da_nd_bin() && (op == 55 || op == 56) {
+      if tg == da_nd_bin() && op is int[55..=56] {
         s2 = sw_transfer_expr(ast, da_gi(ast.b, u, -1), owned, anc, s1 with { dirty = [] }, in_multi);
         sw_join(s1, s2)
       } else { sw_transfer_expr(ast, da_gi(ast.b, u, -1), owned, anc, s1, in_multi) }
     } else if tg == da_nd_call() {
       s0 = sw_transfer_expr(ast, da_gi(ast.a, u, -1), owned, anc, st, in_multi);
-      ist = da_gi(ast.b, u, 0);
-      cnt = da_gi(ast.c, u, 0);
-      loop i {
-        initial .acc = s0;
-        while i < cnt && acc.fall;
-        vn = da_gi(ast.items, ist + i * 3 + 1, -1);
-        acc' = if vn >= 0 { sw_transfer_expr(ast, vn, owned, anc, acc, in_multi) } else { acc };
-      }.acc
+      sw_transfer_items(ast, da_gi(ast.b, u, 0), da_gi(ast.c, u, 0), 3, 1, owned, anc, s0, in_multi)
     } else if tg == da_nd_mut_call() {
       recv = da_gi(ast.a, u, -1);
       root = sw_mut_root_sym(ast, recv);
       s1 = sw_transfer_expr(ast, recv, owned, anc, st, in_multi);
-      ist = da_gi(ast.c, u, 0);
-      cnt = da_gi(ast.d, u, 0);
-      s2 = loop i {
-        initial .acc = s1;
-        while i < cnt && acc.fall;
-        vn = da_gi(ast.items, ist + i * 3 + 1, -1);
-        acc' = if vn >= 0 { sw_transfer_expr(ast, vn, owned, anc, acc, in_multi) } else { acc };
-      }.acc;
+      s2 = sw_transfer_items(ast, da_gi(ast.c, u, 0), da_gi(ast.d, u, 0), 3, 1, owned, anc, s1, in_multi);
       is_idx = da_gi(ast.tags, da_unwrap_expr(ast, recv), 0) == da_nd_index();
       sw_record_write(s2, owned, anc, root, pos, in_multi, is_idx)
     } else if tg == da_nd_rec_lit() {
-      ist = da_gi(ast.a, u, 0);
-      cnt = da_gi(ast.b, u, 0);
-      loop i {
-        initial .acc = st;
-        while i < cnt && acc.fall;
-        acc' = sw_transfer_expr(ast, da_gi(ast.items, ist + i * 2 + 1, -1), owned, anc, acc, in_multi);
-      }.acc
+      sw_transfer_items(ast, da_gi(ast.a, u, 0), da_gi(ast.b, u, 0), 2, 1, owned, anc, st, in_multi)
     } else if tg == da_nd_tup_lit() {
-      ist = da_gi(ast.a, u, 0);
-      cnt = da_gi(ast.b, u, 0);
-      loop i {
-        initial .acc = st;
-        while i < cnt && acc.fall;
-        acc' = sw_transfer_expr(ast, da_gi(ast.items, ist + i, -1), owned, anc, acc, in_multi);
-      }.acc
+      sw_transfer_items(ast, da_gi(ast.a, u, 0), da_gi(ast.b, u, 0), 1, 0, owned, anc, st, in_multi)
     } else if tg == da_nd_else_fail() {
       s1 = sw_transfer_expr(ast, da_gi(ast.a, u, -1), owned, anc, st, in_multi);
       s2 = sw_transfer_expr(ast, da_gi(ast.c, u, -1), owned, anc, s1 with { dirty = [] }, in_multi);

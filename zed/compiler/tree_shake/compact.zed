@@ -69,7 +69,9 @@ ts_invert_func_remap(func_remap: [int], new_len: int) -> [int] {
     while i < func_remap.len;
     initial .inv = lds.fill_ints(safe_len, -1);
     dst = ts_gi(func_remap, i, -1);
-    inv' = if dst >= 0 && dst < safe_len { ts_si(inv, dst, i) } else { inv };
+    if dst >= 0 && dst < safe_len {
+      inv' = ts_si(inv, dst, i);
+    };
   }.inv
 }
 
@@ -104,7 +106,9 @@ local cmp_build_remap(live: [bool]) -> [int] = loop i {
   initial .nxt = 0;
   keep = ts_gb(live, i, false);
   out' = out.push(if keep { nxt } else { -1 });
-  nxt' = if keep { nxt + 1 } else { nxt };
+  if keep {
+    nxt' = nxt + 1;
+  };
 }.out;
 
 /// Builds identity compaction statistics when no entities were removed from `m`.
@@ -163,9 +167,9 @@ ts_module_digest(m: TsModule) -> int {
 }
 
 /// Validates CSR `@equivalent` offsets and arm function targets in `m`.
-local cmp_validate_equivs(m: TsModule) -> int = if m.equiv_off.len == 0 && m.equiv_arms.len != 0 {
+local cmp_validate_equivs(m: TsModule) -> int = if m.equiv_off.len <= 1 && m.equiv_arms.len != 0 {
   ts_err_equiv_oob()
-} else if m.equiv_off.len == 1 && m.equiv_arms.len != 0 { ts_err_equiv_oob() } else if m.equiv_off.len > 0
+} else if m.equiv_off.len > 0
   && (ts_gi(m.equiv_off, 0, -1) != 0 || ts_gi(m.equiv_off, m.equiv_off.len - 1, -1) != m.equiv_arms.len) {
   ts_err_equiv_oob()
 } else {
@@ -174,14 +178,18 @@ local cmp_validate_equivs(m: TsModule) -> int = if m.equiv_off.len == 0 && m.equ
     while i + 1 < m.equiv_off.len && err == 0;
     a = ts_gi(m.equiv_off, i, -1);
     b = ts_gi(m.equiv_off, i + 1, -1);
-    err' = if a < 0 || b <= a || b > m.equiv_arms.len { ts_err_equiv_oob() } else { ts_err_ok() };
+    if a < 0 || b <= a || b > m.equiv_arms.len {
+      err' = ts_err_equiv_oob();
+    };
   }.err;
   if oerr != 0 { oerr } else {
     loop i {
       initial .err = ts_err_ok();
       while i < m.equiv_arms.len && err == 0;
       ea = m.equiv_arms[i] else #outOfBounds -> ts_empty_equiv();
-      err' = if ea.arm_func < 0 || ea.arm_func >= m.funcs.len { ts_err_equiv_oob() } else { ts_err_ok() };
+      if ea.arm_func < 0 || ea.arm_func >= m.funcs.len {
+        err' = ts_err_equiv_oob();
+      };
     }.err
   }
 };
@@ -258,9 +266,9 @@ local cmp_rebuild_funcs(m: TsModule, f_remap: [int], r_remap: [int]) -> [TsFunc]
   while i < m.funcs.len;
   initial .out: [TsFunc] = [];
   fd = m.funcs[i] else #outOfBounds -> ts_empty_func();
-  out' = if ts_gi(f_remap, i, -1) >= 0 {
-    out.push(fd with { body_region = ts_gi(r_remap, fd.body_region, -1) })
-  } else { out };
+  if ts_gi(f_remap, i, -1) >= 0 {
+    out' = out.push(fd with { body_region = ts_gi(r_remap, fd.body_region, -1) });
+  };
 }.out;
 
 /// Rebuilds the live `regions` table with compacted node slices and cleared `pruned_branch` flags.
@@ -268,11 +276,11 @@ local cmp_rebuild_regions(m: TsModule, r_remap: [int], n_remap: [int]) -> [TsReg
   while i < m.regions.len;
   initial .out: [TsRegion] = [];
   rg = m.regions[i] else #outOfBounds -> ts_empty_region();
-  out' = if ts_gi(r_remap, i, -1) >= 0 {
+  if ts_gi(r_remap, i, -1) >= 0 {
     sl = rg.node_end - rg.node_start;
     ns = if sl > 0 { ts_gi(n_remap, rg.node_start, 0) } else { 0 };
-    out.push(rg with { node_start = ns, node_end = ns + sl, pruned_branch = false })
-  } else { out };
+    out' = out.push(rg with { node_start = ns, node_end = ns + sl, pruned_branch = false });
+  };
 }.out;
 
 /// Rebuilds live nodes alongside compacted `child_regions` and `child_dead` tables.
@@ -304,8 +312,10 @@ local cmp_rebuild_nodes_and_children(
         initial .cds = out_dead;
         old_r = ts_gi(m.child_regions, nd.child_start + off, -1);
         mapped_r = ts_gi(r_remap, old_r, -1);
-        chs' = if mapped_r >= 0 { chs.push(mapped_r) } else { chs };
-        cds' = if mapped_r >= 0 { cds.push(false) } else { cds };
+        if mapped_r >= 0 {
+          chs' = chs.push(mapped_r);
+          cds' = cds.push(false);
+        };
       };
       nxt_n = out_n.push(
         TsNode(
@@ -330,7 +340,9 @@ local cmp_rebuild_nodes_and_children(
 local cmp_rebuild_pool(pool: [int], remap: [int]) -> [int] = loop i {
   while i < pool.len;
   initial .out: [int] = [];
-  out' = if ts_gi(remap, i, -1) >= 0 { out.push(ts_gi(pool, i, 0)) } else { out };
+  if ts_gi(remap, i, -1) >= 0 {
+    out' = out.push(ts_gi(pool, i, 0));
+  };
 }.out;
 
 /// Compacts live `@equivalent` CSR groups and arms in strictly `O(G + A)` time.

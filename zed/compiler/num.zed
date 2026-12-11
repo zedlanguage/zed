@@ -147,7 +147,9 @@ int_to_f64(n: int) -> f64 = if n == 0 { 0.0 } else if n < 0 { -int_to_f64(-n) } 
     initial .bit_val = 1.0;
     initial .acc = 0.0;
     while rem > 0;
-    acc' = if rem mod 2 != 0 { acc + bit_val } else { acc };
+    if rem mod 2 != 0 {
+      acc' = acc + bit_val;
+    };
     bit_val' = bit_val * 2.0;
     rem' = rem div 2;
   }.acc

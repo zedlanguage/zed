@@ -7,7 +7,7 @@ import libzed.core.ds as lds;
 import libzed.core.hash as lh;
 
 /// Returns the unsigned 32-bit bitmask `0xFFFF_FFFF`.
-local pin_u32_mask() -> int = 4294967295;
+local pin_u32_mask() -> int[0..] = 4294967295;
 
 // --- BLAKE3-256 Content Hashing (Delegated to `libzed.core.hash`) ---
 
@@ -45,6 +45,9 @@ b3_words_to_hex(words: [int]) -> Utf8String = lh.digest_to_hex(lh.Digest256(word
 /// Hashes raw binary buffer [s] with BLAKE3-256 and returns lowercase 64-char hex.
 b3_hash_raw_bytes_hex(s: Bytes) -> Utf8String = lh.digest_to_hex(lh.blake3_bytes(s));
 
+/// Converts a 4-bit hex nibble [d] (`0..=15`) into its lowercase ASCII byte (`'0'..'9'` or `'a'..'f'`).
+local nib_hex_u8(d: int[0..=15]) -> int[48..=102] = if d < 10 { 48 + d } else { 87 + d };
+
 /// Formats 8 little-endian BLAKE3-256 [words] as 64 ASCII lowercase hex byte values.
 b3_words_to_hex_u8(words: [int]) -> [int] = loop i {
   while i < 8;
@@ -54,23 +57,15 @@ b3_words_to_hex_u8(words: [int]) -> [int] = loop i {
   b1 = bitAnd(shr(w, 8), 255);
   b2 = bitAnd(shr(w, 16), 255);
   b3 = bitAnd(shr(w, 24), 255);
-  d0 = bitAnd(shr(b0, 4), 15);
-  d1 = bitAnd(b0, 15);
-  d2 = bitAnd(shr(b1, 4), 15);
-  d3 = bitAnd(b1, 15);
-  d4 = bitAnd(shr(b2, 4), 15);
-  d5 = bitAnd(b2, 15);
-  d6 = bitAnd(shr(b3, 4), 15);
-  d7 = bitAnd(b3, 15);
   out' = out
-    .push(if d0 < 10 { 48 + d0 } else { 87 + d0 })
-    .push(if d1 < 10 { 48 + d1 } else { 87 + d1 })
-    .push(if d2 < 10 { 48 + d2 } else { 87 + d2 })
-    .push(if d3 < 10 { 48 + d3 } else { 87 + d3 })
-    .push(if d4 < 10 { 48 + d4 } else { 87 + d4 })
-    .push(if d5 < 10 { 48 + d5 } else { 87 + d5 })
-    .push(if d6 < 10 { 48 + d6 } else { 87 + d6 })
-    .push(if d7 < 10 { 48 + d7 } else { 87 + d7 });
+    .push(nib_hex_u8(bitAnd(shr(b0, 4), 15)))
+    .push(nib_hex_u8(bitAnd(b0, 15)))
+    .push(nib_hex_u8(bitAnd(shr(b1, 4), 15)))
+    .push(nib_hex_u8(bitAnd(b1, 15)))
+    .push(nib_hex_u8(bitAnd(shr(b2, 4), 15)))
+    .push(nib_hex_u8(bitAnd(b2, 15)))
+    .push(nib_hex_u8(bitAnd(shr(b3, 4), 15)))
+    .push(nib_hex_u8(bitAnd(b3, 15)));
 }.out;
 
 // --- `@hash` Import Pin & `zed.pins` Lockfile Verification ---
@@ -81,7 +76,7 @@ pin_is_valid_hex64(s: [int]) -> bool = if s.len != 64 { false } else {
     while i < 64;
     initial .ok = true;
     b = s[i] else #outOfBounds -> 0;
-    ok' = ok && (b >= 48 && b <= 57 || b >= 97 && b <= 102);
+    ok' = ok && b is int[48..=57, 97..=102];
   }.ok
 };
 
@@ -108,9 +103,9 @@ pin_verify_all(entries: [PinEntry], check_only: bool, repin: bool) -> PinVerifyR
     } else if !pin_is_valid_hex64(e.expected_hex) { 3 } else if e.expected_hex != e.actual_hex { 2 } else {
       0
     };
-    acc' = if kind != 0 {
-      acc.push(PinMismatch(key: e.key, kind:, expected_hex: e.expected_hex, actual_hex: e.actual_hex))
-    } else { acc };
+    if kind != 0 {
+      acc' = acc.push(PinMismatch(key: e.key, kind:, expected_hex: e.expected_hex, actual_hex: e.actual_hex));
+    };
   }.acc;
   if bad.len == 0 { #pinsOk(entries.len) } else { #pinsFailed(bad) }
 };
@@ -150,8 +145,10 @@ local pin_get_m1(xs: [int], i: int) -> int = xs[i] else #outOfBounds -> -1;
 /// Reads integer [i] from [xs], returning `0` on `#outOfBounds`.
 local pin_get(xs: [int], i: int) -> int = xs[i] else #outOfBounds -> 0;
 
-/// Updates index [i] of [xs] to [v], returning [xs] unchanged on `#outOfBounds`.
-local pin_set(xs: [int], i: int, v: int) -> [int] = xs.set(i, v) else #outOfBounds -> xs;
+/// Updates index [i] of [xs] to [v] in place when Perceus-unique, returning [xs] unchanged on `#outOfBounds`.
+local pin_set(xs: [int], i: int, v: int) -> [int] = if i >= 0 && i < xs.len {
+  xs.set(i, v) else #outOfBounds -> []
+} else { xs };
 
 /// Core `O(V + E)` bottom-up transitive capability propagation over a validated topological order.
 local drv_verify_grants_core(
@@ -169,8 +166,10 @@ local drv_verify_grants_core(
     d = pin_get_m1(direct_caps, k);
     g = pin_get_m1(granted_caps, k);
     fresh = u >= 0 && u < n && pin_get_m1(ranks, u) == -1;
-    ranks' = if fresh { pin_set(ranks, u, k) } else { ranks };
-    ok' = ok && fresh && d >= 0 && d <= 63 && g >= 0 && g <= 63;
+    if fresh {
+      ranks' = pin_set(ranks, u, k);
+    };
+    ok' = ok && fresh && d is int[0..=63] && g is int[0..=63];
   };
   if !rank_chk.ok { #grantsInvalidInput } else {
     prop = loop k {
@@ -200,9 +199,11 @@ local drv_verify_grants_core(
         r = pin_get(prop.req, u);
         gr = pin_get(granted_caps, u);
         miss = bitAnd(r, bitXor(63, gr));
-        acc' = if miss != 0 {
-          acc.push(DriverGrantViolation(unit_id: u, required_mask: r, granted_mask: gr, missing_mask: miss))
-        } else { acc };
+        if miss != 0 {
+          acc' = acc.push(
+            DriverGrantViolation(unit_id: u, required_mask: r, granted_mask: gr, missing_mask: miss),
+          );
+        };
       }.acc;
       if bad.len == 0 { #grantsOk(prop.req) } else { #grantsRefused(bad) }
     }

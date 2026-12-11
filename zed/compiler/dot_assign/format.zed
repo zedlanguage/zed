@@ -69,22 +69,13 @@ local f_sym(o: [int], src: [int], ast: DaAst, sid: int) -> [int] = if sid < 0 { 
 
 /// Returns the canonical binding-power precedence of binary operator token [op].
 local f_bin_prec(op: int) -> int = match op {
-  56 -> 2,
-  58 -> 2,
-  55 -> 4,
-  57 -> 4,
-  44 -> 6,
-  45 -> 6,
-  46 -> 8,
-  47 -> 8,
-  48 -> 8,
-  49 -> 8,
-  60 -> 10,
-  61 -> 10,
-  50 -> 14,
-  51 -> 14,
-  52 -> 16,
-  53 -> 16,
+  (56 | 58) -> 2,
+  (55 | 57) -> 4,
+  (44 | 45) -> 6,
+  (46..=49) -> 8,
+  (60 | 61) -> 10,
+  (50 | 51) -> 14,
+  (52 | 53) -> 16,
   _ -> 0,
 };
 

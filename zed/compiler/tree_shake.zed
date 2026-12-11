@@ -96,7 +96,9 @@ local ts_collect_mix_roots(m: TsModule, target_func: int, policy: int, extra_roo
     initial .acc = r0;
     fd = m.funcs[i] else #outOfBounds -> ts_empty_func();
     keep = if only_exp { fd.explicit_export || m.entry < 0 && fd.exported } else { fd.exported };
-    acc' = if keep && i != m.entry { acc.push(i) } else { acc };
+    if keep && i != m.entry {
+      acc' = acc.push(i);
+    };
   }.acc;
   r2 = if target_func >= 0 { r1.push(target_func) } else { r1 };
   loop i {
@@ -113,10 +115,9 @@ ts_shake_post_pe_residual(
   target_func: int,
   policy: int,
   explicit_roots: [int],
-) -> TsShakeResult = if policy != ts_root_entry_and_exported()
-  && policy != ts_root_entry_and_explicit_exports()
-  && policy != ts_root_explicit() { ts_fail_shake(ts_err_bad_policy(), policy) } else if target_func != -1
-  && (target_func < 0 || target_func >= m.funcs.len) {
+) -> TsShakeResult = if policy is not int[0..=2] {
+  ts_fail_shake(ts_err_bad_policy(), policy)
+} else if target_func != -1 && (target_func < 0 || target_func >= m.funcs.len) {
   ts_fail_shake(ts_err_func_oob(), target_func)
 } else if policy == ts_root_explicit() {
   roots = if target_func >= 0 { explicit_roots.push(target_func) } else { explicit_roots };

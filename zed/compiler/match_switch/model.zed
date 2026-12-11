@@ -218,9 +218,11 @@ ms_dense_span(lo: int, hi: int, count: int) -> int = if count < ms_min_dense_cas
 };
 
 /// Maps scrutinee kind [scrut_kind] (`int` or `atom`) to its expected boxed runtime tag.
-ms_expected_scrut_tag(scrut_kind: int) -> int = if scrut_kind == ms_scrut_int() {
-  ms_rt_tag_int()
-} else if scrut_kind == ms_scrut_atom() { ms_rt_tag_atom() } else { -1 };
+ms_expected_scrut_tag(scrut_kind: int) -> int = match scrut_kind {
+  0 -> ms_rt_tag_int(),
+  1 -> ms_rt_tag_atom(),
+  _ -> -1,
+};
 
 /// Packs `(off << 32) | len` into a single zero-relocation 64-bit UTF-8 string descriptor.
 ms_pack_str_desc(off: int, len: int) -> int = off * 4294967296 + len;

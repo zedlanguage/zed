@@ -35,8 +35,10 @@ struct MixResult {
 
 /// Returns `v[idx]` or [def] on `#outOfBounds`.
 local stg_get(v: Vec(int), idx: int, def: int) -> int = v[idx] else #outOfBounds -> def;
-/// Sets `v[idx]` to [val], returning [v] unchanged on `#outOfBounds`.
-local stg_set(v: Vec(int), idx: int, val: int) -> Vec(int) = v.set(idx, val) else #outOfBounds -> v;
+/// Sets `v[idx]` to [val] in place when Perceus-unique, returning [v] unchanged on `#outOfBounds`.
+local stg_set(v: Vec(int), idx: int, val: int) -> Vec(int) = if idx >= 0 && idx < v.len {
+  v.set(idx, val) else #outOfBounds -> []
+} else { v };
 /// Mixes running order digest [h] with value [x].
 local stg_hash_mix(h: int, x: int) -> int = (h * 1315423911 + x * 2654435761 + 17) mod 1000000007;
 
@@ -54,7 +56,9 @@ local dag_compute_indeg(n: int, edge_dst: Vec(int)) -> Vec(int) =
     while k < edge_dst.len;
     initial .indeg = lds.fill_ints(n, 0);
     dst = stg_get(edge_dst, k, -1);
-    indeg' = if dst >= 0 && dst < n { stg_set(indeg, dst, stg_get(indeg, dst, 0) + 1) } else { indeg };
+    if dst >= 0 && dst < n {
+      indeg' = stg_set(indeg, dst, stg_get(indeg, dst, 0) + 1);
+    };
   }.indeg;
 
 /// Partitions zero-indegree facts into current-wave ready and deferred `peDirty` barrier queues.
@@ -63,11 +67,13 @@ local dag_init_queues(n: int, indeg: Vec(int), kinds: Vec(int), dirty: Vec(int))
     while u < n;
     initial .ready: Vec(int) = [];
     initial .defer: Vec(int) = [];
-    deg = stg_get(indeg, u, 1);
-    kind = stg_get(kinds, u, 0);
-    is_def = deg == 0 && stg_get(dirty, u, 0) != 0 && (kind == 1 || kind == 2);
-    ready' = if deg == 0 && !is_def { ready.push(u) } else { ready };
-    defer' = if is_def { defer.push(u) } else { defer };
+    if stg_get(indeg, u, 1) == 0 {
+      if stg_get(dirty, u, 0) != 0 && stg_get(kinds, u, 0) is int[1..=2] {
+        defer' = defer.push(u);
+      } else {
+        ready' = ready.push(u);
+      };
+    };
   };
   (res.ready, res.defer)
 };
@@ -89,19 +95,17 @@ local dag_relax_edges(
     new_d = if prop { 1 } else { prev_d };
     rem = if valid { stg_get(st.indeg, v, 1) - 1 } else { -1 };
     vk = if valid { stg_get(kinds, v, 0) } else { 0 };
-    defer_v = valid && rem == 0 && new_d != 0 && (vk == 1 || vk == 2);
+    defer_v = valid && rem == 0 && new_d != 0 && vk is int[1..=2];
     ready_v = valid && rem == 0 && !defer_v;
     ei' = ei + 1;
-    st' = if valid {
-      st with {
+    if valid {
+      st' = st with {
         indeg = stg_set(st.indeg, v, rem),
         dirty = stg_set(st.dirty, v, new_d),
         queue = if ready_v { st.queue.push(v) } else { st.queue },
         next_wave = if defer_v { st.next_wave.push(v) } else { st.next_wave },
         dirty_prop = st.dirty_prop + (if prop { 1 } else { 0 }),
-      }
-    } else {
-      st
+      };
     };
   }.st
 };
@@ -173,10 +177,13 @@ tarjan_wait_scc(n: int, edge_off: Vec(int), edge_dst: Vec(int)) -> TarjanWaitRes
       initial .sl = self_lp;
       while ei < hi;
       v = stg_get(edge_dst, ei, -1);
-      ok = v >= 0 && v < n;
-      ss' = if ok { ss.push(u) } else { ss };
-      ds' = if ok { ds.push(v) } else { ds };
-      sl' = if ok && v == u { stg_set(sl, u, 1) } else { sl };
+      if v >= 0 && v < n {
+        ss' = ss.push(u);
+        ds' = ds.push(v);
+        if v == u {
+          sl' = stg_set(sl, u, 1);
+        };
+      };
       ei' = ei + 1;
     };
     srcs' = inner.ss;
@@ -195,10 +202,13 @@ tarjan_wait_scc(n: int, edge_off: Vec(int), edge_dst: Vec(int)) -> TarjanWaitRes
       initial .best = stg_get(nodes, 0, n);
       best' = min(best, stg_get(nodes, j, best));
     }.best;
-    is_dl = nodes.len > 1 || (nodes.len == 1 && stg_get(flat.self_lp, mn, 0) != 0);
-    dl_sccs' = dl_sccs + (if is_dl { 1 } else { 0 });
-    dl_nodes' = dl_nodes + (if is_dl { nodes.len } else { 0 });
-    witness' = if is_dl && (witness < 0 || mn < witness) { mn } else { witness };
+    if nodes.len > 1 || (nodes.len == 1 && stg_get(flat.self_lp, mn, 0) != 0) {
+      dl_sccs' = dl_sccs + 1;
+      dl_nodes' = dl_nodes + nodes.len;
+      if witness < 0 || mn < witness {
+        witness' = mn;
+      };
+    };
   };
   TarjanWaitResult(
     scc_count: scc.comp_count,
@@ -241,15 +251,18 @@ bta_propagate(
       initial .q_cur = q;
       while ei < end_i;
       v = stg_get(edge_dst, ei, -1);
-      valid = v >= 0 && v < n;
-      cur = if valid { stg_get(b_cur, v, 0) } else { 0 };
-      joined = bta_join(cur, ubt);
-      ch = valid && joined > cur;
-      push_v = ch && stg_get(iq, v, 0) == 0;
+      if v >= 0 && v < n {
+        cur = stg_get(b_cur, v, 0);
+        joined = bta_join(cur, ubt);
+        if joined > cur {
+          b_cur' = stg_set(b_cur, v, joined);
+          if stg_get(iq, v, 0) == 0 {
+            iq' = stg_set(iq, v, 1);
+            q_cur' = q_cur.push(v);
+          };
+        };
+      };
       ei' = ei + 1;
-      b_cur' = if ch { stg_set(b_cur, v, joined) } else { b_cur };
-      iq' = if push_v { stg_set(iq, v, 1) } else { iq };
-      q_cur' = if push_v { q_cur.push(v) } else { q_cur };
     };
     bt' = rel.b_cur;
     in_q' = rel.iq;
@@ -288,10 +301,38 @@ struct MixState {
 }
 
 /// Evaluates static binary opcode [op] on integer constants [a] and [b].
-local mix_eval_static_op(op: int, a: int, b: int) -> int =
-  if op == 2 { a + b } else if op == 3 { a - b } else if op == 4 { a * b }
-  else if op == 5 { if a == b { 1 } else { 0 } }
-  else if op == 6 { if a < b { 1 } else { 0 } } else { a };
+local mix_eval_static_op(op: int, a: int, b: int) -> int = match op {
+  2 -> a + b,
+  3 -> a - b,
+  4 -> a * b,
+  5 -> if a == b { 1 } else { 0 },
+  6 -> if a < b { 1 } else { 0 },
+  _ -> a,
+};
+
+/// Records folded constant or identity-simplified node [i] in [st].
+local mix_fold(st: MixState, i: int, ic: int, cv: int, rid: int) -> MixState = st with {
+  is_const = stg_set(st.is_const, i, ic),
+  cval = stg_set(st.cval, i, cv),
+  res_id = stg_set(st.res_id, i, rid),
+  folded = st.folded + 1,
+};
+
+/// Emits one residual node for [i] into [st] with optional CSE [memo_key] (`-1` skips memoization).
+local mix_emit(
+  st: MixState, i: int, op: int, lk: int, rk: int, b: int, memo_key: int, limits: StageLimits,
+) -> MixState = if st.mem + 1 > limits.max_mem { st with { mem = st.mem + 1, status = -3 } } else {
+  st with {
+    res_id = stg_set(st.res_id, i, st.next_res),
+    memo = if memo_key >= 0 { st.memo.set(memo_key, st.next_res) } else { st.memo },
+    res_op = st.res_op.push(op),
+    res_lk = st.res_lk.push(lk),
+    res_rk = st.res_rk.push(rk),
+    res_bt = st.res_bt.push(b),
+    next_res = st.next_res + 1,
+    mem = st.mem + 1,
+  }
+};
 
 /// Partially evaluates binary IR node [i] with algebraic simplifications, CSE memoization, and budget checks.
 local mix_step_binop(
@@ -303,20 +344,11 @@ local mix_step_binop(
   rv = stg_get(st.cval, r, 0);
   if lc == 1 && rc == 1 && b == 0 {
     fv = mix_eval_static_op(op, lv, rv);
-    st with {
-      is_const = stg_set(st.is_const, i, 1), cval = stg_set(st.cval, i, fv),
-      res_id = stg_set(st.res_id, i, fv), folded = st.folded + 1,
-    }
+    mix_fold(st, i, 1, fv, fv)
   } else if op == 4 && ((lc == 1 && lv == 0) || (rc == 1 && rv == 0)) && b < 2 {
-    st with {
-      is_const = stg_set(st.is_const, i, 1), cval = stg_set(st.cval, i, 0),
-      res_id = stg_set(st.res_id, i, 0), folded = st.folded + 1,
-    }
+    mix_fold(st, i, 1, 0, 0)
   } else if ((op == 2 && rc == 1 && rv == 0) || (op == 4 && rc == 1 && rv == 1)) && b < 2 {
-    st with {
-      is_const = stg_set(st.is_const, i, lc), cval = stg_set(st.cval, i, lv),
-      res_id = stg_set(st.res_id, i, stg_get(st.res_id, l, 0)), folded = st.folded + 1,
-    }
+    mix_fold(st, i, lc, lv, stg_get(st.res_id, l, 0))
   } else {
     lk = if lc == 1 { lv * 2 + 1 } else { stg_get(st.res_id, l, 0) * 2 };
     rk = if rc == 1 { rv * 2 + 1 } else { stg_get(st.res_id, r, 0) * 2 };
@@ -328,16 +360,8 @@ local mix_step_binop(
     { cand } else { -1 };
     if existing >= 0 {
       st with { res_id = stg_set(st.res_id, i, existing), hits = st.hits + 1 }
-    } else if st.mem + 1 > limits.max_mem {
-      st with { mem = st.mem + 1, status = -3 }
     } else {
-      st with {
-        res_id = stg_set(st.res_id, i, st.next_res),
-        memo = if b < 2 { st.memo.set(mkey, st.next_res) } else { st.memo },
-        res_op = st.res_op.push(op), res_lk = st.res_lk.push(lk),
-        res_rk = st.res_rk.push(rk), res_bt = st.res_bt.push(b),
-        next_res = st.next_res + 1, mem = st.mem + 1,
-      }
+      mix_emit(st, i, op, lk, rk, b, if b < 2 { mkey } else { -1 }, limits)
     }
   }
 };
@@ -346,26 +370,14 @@ local mix_step_binop(
 local mix_step_node(
   st_w: MixState, i: int, op: int, l: int, r: int, cv: int, b: int, sm: int, limits: StageLimits,
 ) -> MixState =
-  if sm != 0 && (b == 2 || b == 3) {
+  if sm != 0 && b is int[2..=3] {
     st_w with { status = -1 }
   } else if st_w.work > limits.max_work {
     st_w with { status = -2 }
   } else if op == 0 {
-    st_w with {
-      is_const = stg_set(st_w.is_const, i, 1), cval = stg_set(st_w.cval, i, cv),
-      res_id = stg_set(st_w.res_id, i, cv), folded = st_w.folded + 1,
-    }
+    mix_fold(st_w, i, 1, cv, cv)
   } else if op == 1 {
-    if st_w.mem + 1 > limits.max_mem {
-      st_w with { mem = st_w.mem + 1, status = -3 }
-    } else {
-      st_w with {
-        res_id = stg_set(st_w.res_id, i, st_w.next_res),
-        res_op = st_w.res_op.push(1), res_lk = st_w.res_lk.push(i),
-        res_rk = st_w.res_rk.push(-1), res_bt = st_w.res_bt.push(b),
-        next_res = st_w.next_res + 1, mem = st_w.mem + 1,
-      }
-    }
+    mix_emit(st_w, i, 1, i, -1, b, -1, limits)
   } else if l < 0 || l >= i || r < 0 || r >= i {
     st_w with { status = -4 }
   } else {

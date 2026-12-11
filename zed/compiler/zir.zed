@@ -59,11 +59,20 @@ struct RcPlanReport {
 }
 
 /// Constructs an empty [`ZirModule`].
-zir_empty() -> ZirModule = {
-  rs: [ZirRegion] = [];
-  ns: [ZirNode] = [];
-  ZirModule(regions: rs, nodes: ns)
-};
+zir_empty() -> ZirModule = ZirModule(regions: [], nodes: []);
+
+/// Constructs a [`ZirValidation`] verdict.
+local zval_mk(ok: bool, error_code: int, bad_node: int, node_count: int) -> ZirValidation = ZirValidation(
+  ok:,
+  error_code:,
+  bad_node:,
+  node_count:,
+);
+
+/// Updates `xs[idx]` to [val] in place when Perceus-unique, returning [xs] unchanged when out of bounds.
+local zir_set(xs: [int], idx: int, val: int) -> [int] = if idx >= 0 && idx < xs.len {
+  xs.set(idx, val) else #outOfBounds -> []
+} else { xs };
 
 /// Returns `nodes[idx]` or a sentinel invalid [`ZirNode`] on `#outOfBounds`.
 znode_at(nodes: [ZirNode], idx: int) -> ZirNode =
@@ -87,40 +96,27 @@ check_operand(op_id: int, owner_reg: int, reg_start: int, cur_idx: int, nodes: [
 validate_nodes_in_region(
   nodes: [ZirNode], reg_id: int, reg_start: int, idx: int, end_idx: int,
 ) -> ZirValidation =
-  if idx >= end_idx { ZirValidation(ok: true, error_code: zerr_ok(), bad_node: -1, node_count: nodes.len) }
-  else {
+  if idx >= end_idx { zval_mk(true, 0, -1, nodes.len) } else {
     nd = znode_at(nodes, idx);
-    if nd.kind < zir_const() || nd.kind > zir_ret() {
-      ZirValidation(ok: false, error_code: zerr_bad_kind(), bad_node: idx, node_count: nodes.len)
-    } else if nd.repr != repr_scalar() && nd.repr != repr_heap() {
-      ZirValidation(ok: false, error_code: zerr_bad_repr(), bad_node: idx, node_count: nodes.len)
-    } else if nd.region != reg_id {
-      ZirValidation(ok: false, error_code: zerr_region_mismatch(), bad_node: idx, node_count: nodes.len)
-    } else {
-      e0 = check_operand(nd.in0, reg_id, reg_start, idx, nodes);
-      if e0 != zerr_ok() {
-        ZirValidation(ok: false, error_code: e0, bad_node: idx, node_count: nodes.len)
-      } else {
-        e1 = check_operand(nd.in1, reg_id, reg_start, idx, nodes);
-        if e1 != zerr_ok() {
-          ZirValidation(ok: false, error_code: e1, bad_node: idx, node_count: nodes.len)
-        } else { validate_nodes_in_region(nodes, reg_id, reg_start, idx + 1, end_idx) }
-      }
-    }
+    err = if nd.kind is not int[1..=9] { 6 }
+      else if nd.repr is not int[0..=1] { 7 }
+      else if nd.region != reg_id { 2 }
+      else {
+        e0 = check_operand(nd.in0, reg_id, reg_start, idx, nodes);
+        if e0 != 0 { e0 } else { check_operand(nd.in1, reg_id, reg_start, idx, nodes) }
+      };
+    if err != 0 { zval_mk(false, err, idx, nodes.len) }
+    else { validate_nodes_in_region(nodes, reg_id, reg_start, idx + 1, end_idx) }
   };
 
 /// Tail-recursively validates region spans, result handles, and contained nodes starting at [r_idx].
 validate_regions_loop(m: ZirModule, r_idx: int) -> ZirValidation =
-  if r_idx >= m.regions.len {
-    ZirValidation(ok: true, error_code: zerr_ok(), bad_node: -1, node_count: m.nodes.len)
-  } else {
+  if r_idx >= m.regions.len { zval_mk(true, 0, -1, m.nodes.len) } else {
     reg = zreg_at(m.regions, r_idx);
     if reg.node_start < 0 || reg.node_end < reg.node_start || reg.node_end > m.nodes.len {
-      ZirValidation(ok: false, error_code: zerr_bad_region_span(), bad_node: r_idx, node_count: m.nodes.len)
+      zval_mk(false, 1, r_idx, m.nodes.len)
     } else if reg.result_node < reg.node_start || reg.result_node >= reg.node_end {
-      ZirValidation(
-        ok: false, error_code: zerr_bad_result(), bad_node: reg.result_node, node_count: m.nodes.len,
-      )
+      zval_mk(false, 5, reg.result_node, m.nodes.len)
     } else {
       nr = validate_nodes_in_region(m.nodes, r_idx, reg.node_start, reg.node_start, reg.node_end);
       if !nr.ok { nr } else { validate_regions_loop(m, r_idx + 1) }
@@ -142,7 +138,13 @@ mix_hash(acc: int, x: int) -> int = {
 init_int_vec(n: int, val: int, acc: [int]) -> [int] =
   if acc.len == 0 { lds.fill_ints(n, val) }
   else if acc.len >= n { acc }
-  else { acc.concat(lds.fill_ints(n - acc.len, val)) };
+  else {
+    loop {
+      initial .out = acc;
+      while out.len < n;
+      out' = out.push(val);
+    }.out
+  };
 
 /// Canonical DFS visitation ranks and node order for one ZIR region.
 struct AlphaDfs { rank: [int], order: [int] }
@@ -161,7 +163,7 @@ alpha_dfs_loop(
         cur_r = rank[slot] else #outOfBounds -> -1;
         if cur_r >= 0 { alpha_dfs_loop(nodes, base, reg_end, rest, rank, order, next_r) } else {
           nd = znode_at(nodes, nid);
-          rank2 = rank.set(slot, next_r) else #outOfBounds -> rank;
+          rank2 = zir_set(rank, slot, next_r);
           order2 = order.push(nid);
           st1 = if nd.in1 >= base { rest.push(nd.in1) } else { rest };
           st2 = if nd.in0 >= base { st1.push(nd.in0) } else { st1 };
@@ -187,13 +189,9 @@ alpha_hash_order(nodes: [ZirNode], base: int, rank: [int], order: [int], idx: in
 alpha_hash_regions(m: ZirModule, r_idx: int, acc: int) -> int =
   if r_idx >= m.regions.len { acc } else {
     reg = zreg_at(m.regions, r_idx);
-    reg_len = reg.node_end - reg.node_start;
-    empty_r: [int] = [];
-    empty_s: [int] = [];
-    empty_o: [int] = [];
-    ranks0 = init_int_vec(if reg_len > 0 { reg_len } else { 0 }, -1, empty_r);
+    reg_len = max(0, reg.node_end - reg.node_start);
     res = alpha_dfs_loop(
-      m.nodes, reg.node_start, reg.node_end, empty_s.push(reg.result_node), ranks0, empty_o, 0,
+      m.nodes, reg.node_start, reg.node_end, [reg.result_node], lds.fill_ints(reg_len, -1), [], 0,
     );
     h_reg = alpha_hash_order(m.nodes, reg.node_start, res.rank, res.order, 0, mix_hash(acc, reg.param_count));
     alpha_hash_regions(m, r_idx + 1, h_reg)
@@ -205,17 +203,13 @@ alpha_hash_zir(m: ZirModule) -> int = alpha_hash_regions(m, 0, 5381);
 // --- 3. Strictly Iterative O(V + E) Perceus RC Liveness, Borrow, Insert, Reuse & Verify ---
 /// Increments `xs[idx]` by `1` when in bounds.
 inc_slot(xs: [int], idx: int) -> [int] =
-  if idx < 0 || idx >= xs.len { xs } else {
-    cur = xs[idx] else #outOfBounds -> 0;
-    xs.set(idx, cur + 1) else #outOfBounds -> xs
-  };
+  if idx < 0 || idx >= xs.len { xs } else { zir_set(xs, idx, (xs[idx] else #outOfBounds -> 0) + 1) };
 
 /// Updates `xs[idx]` to `max(xs[idx], site)` when in bounds.
 set_max_slot(xs: [int], idx: int, site: int) -> [int] =
-  if idx < 0 || idx >= xs.len { xs } else {
-    cur = xs[idx] else #outOfBounds -> -1;
-    if site > cur { xs.set(idx, site) else #outOfBounds -> xs } else { xs }
-  };
+  if idx < 0 || idx >= xs.len { xs } else if site > (xs[idx] else #outOfBounds -> -1) {
+    zir_set(xs, idx, site)
+  } else { xs };
 
 /// Per-slot use counts and final-use indices collected by [`rc_scan_uses`].
 struct RcScan { uses: [int], consume_uses: [int], last_use: [int] }
@@ -258,73 +252,58 @@ rc_mark_deaths(
 
 /// Pass 3 & 4: computes exact Dup/Drop/TryReuse counts and verifies RC conservation (`live_at_exit == 0`).
 rc_plan_loop(
-  nodes: [ZirNode], base: int, idx: int, end_idx: int, result_node: int,
+  nodes: [ZirNode], base: int, idx0: int, end_idx: int, result_node: int,
   consume_uses: [int], dying_at: [int],
-  dups: int, drops: int, reuses: int, borrowed: int, owned_p: int, free_slots: int, rc_bal: int,
-) -> RcPlanReport =
-  if idx >= end_idx {
-    RcPlanReport(
-      valid: true, dup_count: dups, drop_count: drops, reuse_count: reuses,
-      borrowed_params: borrowed, owned_params: owned_p, balance_ok: rc_bal == 0, live_at_exit: rc_bal,
-    )
-  } else {
+  dups0: int, drops0: int, reuses0: int, borrowed0: int, owned_p0: int, free0: int, bal0: int,
+) -> RcPlanReport = {
+  s = loop {
+    initial .idx = idx0; initial .dups = dups0; initial .drops = drops0; initial .reuses = reuses0;
+    initial .borrowed = borrowed0; initial .owned_p = owned_p0; initial .free = free0; initial .bal = bal0;
+    while idx < end_idx;
     nd = znode_at(nodes, idx);
     slot = idx - base;
-    is_heap = nd.repr == repr_heap();
     cc = consume_uses[slot] else #outOfBounds -> 0;
-    died_here = dying_at[slot] else #outOfBounds -> 0;
+    died = dying_at[slot] else #outOfBounds -> 0;
     is_res = idx == result_node;
-    if !is_heap {
-      rc_plan_loop(
-        nodes, base, idx + 1, end_idx, result_node, consume_uses, dying_at,
-        dups, drops, reuses, borrowed, owned_p, free_slots + died_here, rc_bal,
-      )
-    } else if nd.kind == zir_param() {
-      if cc == 0 && !is_res {
-        rc_plan_loop(
-          nodes, base, idx + 1, end_idx, result_node, consume_uses, dying_at,
-          dups, drops, reuses, borrowed + 1, owned_p, free_slots + died_here, rc_bal,
-        )
-      } else {
-        need_copies = cc + (if is_res { 1 } else { 0 });
-        add_dup = if need_copies > 1 { need_copies - 1 } else { 0 };
-        add_drop = if need_copies == 0 { 1 } else { 0 };
-        net = 1 + add_dup - add_drop - need_copies;
-        rc_plan_loop(
-          nodes, base, idx + 1, end_idx, result_node, consume_uses, dying_at,
-          dups + add_dup, drops + add_drop, reuses, borrowed, owned_p + 1,
-          free_slots + died_here, rc_bal + net,
-        )
-      }
+    if nd.repr != 1 {
+      free' = free + died;
+    } else if nd.kind == 2 && cc == 0 && !is_res {
+      borrowed' = borrowed + 1;
+      free' = free + died;
     } else {
-      did_reuse = if nd.kind == zir_alloc() && free_slots > 0 { 1 } else { 0 };
-      need_copies = cc + (if is_res { 1 } else { 0 });
-      add_dup = if need_copies > 1 { need_copies - 1 } else { 0 };
-      add_drop = if need_copies == 0 { 1 } else { 0 };
-      net = 1 + add_dup - add_drop - need_copies;
-      rc_plan_loop(
-        nodes, base, idx + 1, end_idx, result_node, consume_uses, dying_at,
-        dups + add_dup, drops + add_drop, reuses + did_reuse, borrowed, owned_p,
-        free_slots - did_reuse + died_here, rc_bal + net,
-      )
-    }
+      need = cc + (if is_res { 1 } else { 0 });
+      add_dup = max(0, need - 1);
+      add_drop = if need == 0 { 1 } else { 0 };
+      did_reuse = if nd.kind == 6 && free > 0 { 1 } else { 0 };
+      dups' = dups + add_dup;
+      drops' = drops + add_drop;
+      reuses' = reuses + did_reuse;
+      if nd.kind == 2 {
+        owned_p' = owned_p + 1;
+      };
+      free' = free - did_reuse + died;
+      bal' = bal + (1 + add_dup - add_drop - need);
+    };
+    idx' = idx + 1;
   };
+  RcPlanReport(
+    valid: true, dup_count: s.dups, drop_count: s.drops, reuse_count: s.reuses,
+    borrowed_params: s.borrowed, owned_params: s.owned_p, balance_ok: s.bal == 0, live_at_exit: s.bal,
+  )
+};
 
 /// Aggregates Perceus RC planning and balance metrics across all regions of [m] from [r_idx].
 rc_plan_regions(m: ZirModule, r_idx: int, acc: RcPlanReport) -> RcPlanReport =
   if r_idx >= m.regions.len { acc } else {
     reg = zreg_at(m.regions, r_idx);
-    reg_len = reg.node_end - reg.node_start;
-    n_loc = if reg_len > 0 { reg_len } else { 0 };
-    e0: [int] = []; e1: [int] = []; e2: [int] = []; e3: [int] = [];
-    u0 = init_int_vec(n_loc, 0, e0);
-    c0 = init_int_vec(n_loc, 0, e1);
-    l0 = init_int_vec(n_loc, -1, e2);
-    d0 = init_int_vec(n_loc, 0, e3);
-    scanned = rc_scan_uses(m.nodes, reg.node_start, reg.node_start, reg.node_end, u0, c0, l0);
+    n_loc = max(0, reg.node_end - reg.node_start);
+    scanned = rc_scan_uses(
+      m.nodes, reg.node_start, reg.node_start, reg.node_end,
+      lds.fill_ints(n_loc, 0), lds.fill_ints(n_loc, 0), lds.fill_ints(n_loc, -1),
+    );
     deaths = rc_mark_deaths(
       m.nodes, reg.node_start, reg.node_start, reg.node_end, reg.result_node,
-      scanned.uses, scanned.consume_uses, scanned.last_use, d0,
+      scanned.uses, scanned.consume_uses, scanned.last_use, lds.fill_ints(n_loc, 0),
     );
     cur = rc_plan_loop(
       m.nodes, reg.node_start, reg.node_start, reg.node_end, reg.result_node,
@@ -366,8 +345,8 @@ validate_packed_zir_loop(bs: Bytes, idx: int, n_nodes: int, acc: int) -> int =
     repr = bs.get(off + 1) else #outOfBounds -> 0;
     d0 = bs.get(off + 2) else #outOfBounds -> 0;
     d1 = bs.get(off + 3) else #outOfBounds -> 0;
-    ok_kind = kind >= zir_const() && kind <= zir_ret();
-    ok_repr = repr == repr_scalar() || repr == repr_heap();
+    ok_kind = kind is int[1..=9];
+    ok_repr = repr is int[0..=1];
     ok_in0 = d0 == 0 || d0 <= idx;
     ok_in1 = d1 == 0 || d1 <= idx;
     if !ok_kind || !ok_repr || !ok_in0 || !ok_in1 { -1 }

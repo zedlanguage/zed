@@ -147,15 +147,17 @@ local pe_collect_args(
     initial .raw: [int] = [];
     aid = isa.is_gi(args, arg_start + i, -1);
     sk = isa.is_gi(sv_kind, aid, pe_sv_dyn());
-    step_ok = sk == pe_sv_int() || sk == pe_sv_range() || sk == pe_sv_set() || sk == pe_sv_array();
+    step_ok = sk is int[1..=4];
     ok' = ok && step_ok;
-    raw' = if !ok || !step_ok { raw } else if sk == pe_sv_int() {
-      v = isa.is_gi(sv_int, aid, 0);
-      raw.push(v).push(v)
-    } else {
-      off = isa.is_gi(sv_off, aid, 0);
-      ln = isa.is_gi(sv_len, aid, 0);
-      pe_append(raw, pe_slice(pool, off, ln))
+    if ok && step_ok {
+      raw' = if sk == pe_sv_int() {
+        v = isa.is_gi(sv_int, aid, 0);
+        raw.push(v).push(v)
+      } else {
+        off = isa.is_gi(sv_off, aid, 0);
+        ln = isa.is_gi(sv_len, aid, 0);
+        pe_append(raw, pe_slice(pool, off, ln))
+      };
     };
   };
   (r.ok, if r.ok { isa.is_normalize(r.raw) } else { [] })
@@ -176,24 +178,26 @@ local pe_compute_live(g: IsPeGraph, eliminable: [int], rw_kind: [int], rw_scrut:
     is_lv = isa.is_gi(lv, nid, 0) != 0;
     rwk = isa.is_gi(rw_kind, nid, is_pe_rw_none());
     nd = pe_gn(g.nodes, nid);
-    lv' = if !is_lv { lv } else if rwk == is_pe_rw_const_bool() || rwk == is_pe_rw_const_int() {
-      lv
-    } else if rwk == is_pe_rw_test_spec() { isa.is_si(lv, isa.is_gi(rw_scrut, nid, -1), 1) } else {
-      l1 = if nd.a >= 0 { isa.is_si(lv, nd.a, 1) } else { lv };
-      l2 = if nd.b >= 0 { isa.is_si(l1, nd.b, 1) } else { l1 };
-      if nd.arg_len > 0 {
-        loop j {
-          while j < nd.arg_len;
-          initial .cur = l2;
-          cur' = isa.is_si(cur, isa.is_gi(g.args, nd.arg_start + j, -1), 1);
-        }.cur
-      } else { l2 }
+    if is_lv && rwk is not int[1..=2] {
+      lv' = if rwk == is_pe_rw_test_spec() { isa.is_si(lv, isa.is_gi(rw_scrut, nid, -1), 1) } else {
+        l1 = if nd.a >= 0 { isa.is_si(lv, nd.a, 1) } else { lv };
+        l2 = if nd.b >= 0 { isa.is_si(l1, nd.b, 1) } else { l1 };
+        if nd.arg_len > 0 {
+          loop j {
+            while j < nd.arg_len;
+            initial .cur = l2;
+            cur' = isa.is_si(cur, isa.is_gi(g.args, nd.arg_start + j, -1), 1);
+          }.cur
+        } else { l2 }
+      };
     };
   }.lv;
   pruned = loop i {
     while i < n;
     initial .cnt = 0;
-    cnt' = if isa.is_gi(eliminable, i, 0) != 0 && isa.is_gi(live, i, 0) == 0 { cnt + 1 } else { cnt };
+    if isa.is_gi(eliminable, i, 0) != 0 && isa.is_gi(live, i, 0) == 0 {
+      cnt' = cnt + 1;
+    };
   }.cnt;
   (live, pruned)
 }
@@ -272,21 +276,16 @@ local pe_fold_step(g: IsPeGraph, i: int, s: PeFwdAcc) -> PeFwdAcc {
   ka = isa.is_gi(s.sv_kind, nd.a, pe_sv_dyn());
   kb = isa.is_gi(s.sv_kind, nd.b, pe_sv_dyn());
   is_const_int = op == is_pe_const_int();
-  is_rng = (op == is_pe_range_incl() || op == is_pe_range_half_open())
-    && ka == pe_sv_int()
-    && kb == pe_sv_int();
+  is_rng = op is int[1..=2] && ka == pe_sv_int() && kb == pe_sv_int();
   is_arr = op == is_pe_array_make();
   is_set = op == is_pe_set_make();
   col = if is_arr || is_set {
     pe_collect_args(g.args, nd.arg_start, nd.arg_len, s.sv_kind, s.sv_int, s.sv_off, s.sv_len, s.pool)
   } else { (false, []) };
-  a_sr = ka == pe_sv_set() || ka == pe_sv_range();
-  b_sr = kb == pe_sv_set() || kb == pe_sv_range();
-  is_alg = (op == is_pe_set_union() || op == is_pe_set_intersect() || op == is_pe_set_diff())
-    && (a_sr || ka == pe_sv_int() || ka == pe_sv_array())
-    && (b_sr || kb == pe_sv_int() || kb == pe_sv_array())
-    && (a_sr || b_sr);
-  is_mem = (op == is_pe_set_contains() || op == is_pe_range_contains() || op == is_pe_type_test()) && a_sr;
+  a_sr = ka is int[2..=3];
+  b_sr = kb is int[2..=3];
+  is_alg = op is int[5..=7] && ka is int[1..=4] && kb is int[1..=4] && (a_sr || b_sr);
+  is_mem = op is int[8..=9, 14] && a_sr;
   mem_static_x = is_mem && kb == pe_sv_int();
   mem_safe_dyn = is_mem && !mem_static_x && (op == is_pe_type_test() || nd.scrut_ty == is_pe_ty_int());
   mem_ivs = if is_mem { pe_slice(s.pool, isa.is_gi(s.sv_off, nd.a, 0), isa.is_gi(s.sv_len, nd.a, 0)) } else {
@@ -294,9 +293,7 @@ local pe_fold_step(g: IsPeGraph, i: int, s: PeFwdAcc) -> PeFwdAcc {
   };
   not_test = op == is_pe_not() && isa.is_gi(s.rw_kind, nd.a, is_pe_rw_none()) == is_pe_rw_test_spec();
   not_const = op == is_pe_not() && isa.is_gi(s.rw_kind, nd.a, is_pe_rw_none()) == is_pe_rw_const_bool();
-  raw_size = if (op == is_pe_set_len() || op == is_pe_interval_count()) && a_sr {
-    pe_eval_size(op, nd.a, s.sv_off, s.sv_len, s.pool)
-  } else { -1 };
+  raw_size = if op is int[11..=12] && a_sr { pe_eval_size(op, nd.a, s.sv_off, s.sv_len, s.pool) } else { -1 };
   is_size = raw_size >= 0;
   size_val = if is_size { raw_size } else { 0 };
   wrote_pool = is_rng || (is_arr || is_set) && col[0] || is_alg;

@@ -12,8 +12,10 @@ local dag_get(xs: [int], i: int) -> int = xs[i] else #outOfBounds -> 0;
 /// Returns [xs]`[i]` or `-1` on `#outOfBounds`.
 local dag_get_m1(xs: [int], i: int) -> int = xs[i] else #outOfBounds -> -1;
 
-/// Sets [xs]`[i]` to [v], returning [xs] unchanged on `#outOfBounds`.
-local dag_set(xs: [int], i: int, v: int) -> [int] = xs.set(i, v) else #outOfBounds -> xs;
+/// Sets [xs]`[i]` to [v] in place when Perceus-unique, returning [xs] unchanged on `#outOfBounds`.
+local dag_set(xs: [int], i: int, v: int) -> [int] = if i >= 0 && i < xs.len {
+  xs.set(i, v) else #outOfBounds -> []
+} else { xs };
 
 /// Returns adjacency list [adj]`[i]` or `[]` on `#outOfBounds`.
 local dag_adj(adj: [[int]], i: int) -> [int] = adj[i] else #outOfBounds -> [];
@@ -21,23 +23,34 @@ local dag_adj(adj: [[int]], i: int) -> [int] = adj[i] else #outOfBounds -> [];
 // --- Deterministic 5-Stage Pipeline Digest Mixer (`L0 -> L1 -> L2 -> L3 -> RT`) ---
 
 /// Mixes one 42-bit digest lane [s] with word [v].
-local dag_mix1(s: int, v: int) -> int =
-  bitAnd(bitXor(bitAnd(s, 4398046511103), bitAnd(v, 4398046511103)) * 1000003 + 1469598103, 4398046511103);
+local dag_mix1(s: int, v: int) -> int = bitAnd(
+  bitXor(bitAnd(s, 4398046511103), bitAnd(v, 4398046511103)) * 1000003 + 1469598103,
+  4398046511103,
+);
 
 /// Mixes one compilation stage [stage_tag] over interface (`ilo`, `ihi`) and body (`blo`, `bhi`) digests.
-dag_stage_mix(stage_tag: int, ilo: int, ihi: int, blo: int, bhi: int) -> (int, int) = {
+dag_stage_mix(stage_tag: int, ilo: int, ihi: int, blo: int, bhi: int) -> (int, int) {
   l0 = dag_mix1(dag_mix1(stage_tag, ilo), blo);
   h0 = dag_mix1(dag_mix1(stage_tag + 97, ihi), bhi);
   (dag_mix1(l0, h0), dag_mix1(h0, l0))
-};
+}
 
 /// Evaluates `(art_lo, art_hi, eff_lo, eff_hi)` for unit [u] across all five compiler stages.
 local dag_eval_unit(
-  u: int, ilo: int, ihi: int, blo: int, bhi: int, reexp: bool, deps: [int], eilo: [int], eihi: [int],
-) -> (int, int, int, int) = {
+  u: int,
+  ilo: int,
+  ihi: int,
+  blo: int,
+  bhi: int,
+  reexp: bool,
+  deps: [int],
+  eilo: [int],
+  eihi: [int],
+) -> (int, int, int, int) {
   da = loop j {
     while j < deps.len;
-    initial .dl = 2199023255579; initial .dh = 1099511628211;
+    initial .dl = 2199023255579;
+    initial .dh = 1099511628211;
     dep = dag_get(deps, j);
     dl' = dag_mix1(dl, dag_get(eilo, dep));
     dh' = dag_mix1(dh, dag_get(eihi, dep));
@@ -49,50 +62,68 @@ local dag_eval_unit(
   art = dag_stage_mix(50 + u, s3[0], s3[1], da.dl, da.dh);
   eff = if reexp && deps.len > 0 { dag_stage_mix(60 + u, ilo, ihi, da.dl, da.dh) } else { (ilo, ihi) };
   (art[0], art[1], eff[0], eff[1])
-};
+}
 
 /// Looks up unit [u]'s inputs from parallel arrays and evaluates its 5-stage artifact and interface digests.
 local dag_eval_at(
-  u: int, ilo: [int], ihi: [int], blo: [int], bhi: [int],
-  reexp: [bool], fwd_adj: [[int]], eilo: [int], eihi: [int],
-) -> (int, int, int, int) =
-  dag_eval_unit(
-    u, dag_get(ilo, u), dag_get(ihi, u), dag_get(blo, u), dag_get(bhi, u),
-    reexp[u] else #outOfBounds -> false, dag_adj(fwd_adj, u), eilo, eihi,
-  );
+  u: int,
+  ilo: [int],
+  ihi: [int],
+  blo: [int],
+  bhi: [int],
+  reexp: [bool],
+  fwd_adj: [[int]],
+  eilo: [int],
+  eihi: [int],
+) -> (int, int, int, int) = dag_eval_unit(
+  u,
+  dag_get(ilo, u),
+  dag_get(ihi, u),
+  dag_get(blo, u),
+  dag_get(bhi, u),
+  reexp[u] else #outOfBounds -> false,
+  dag_adj(fwd_adj, u),
+  eilo,
+  eihi,
+);
 
 // --- Unboxed Binary Min-Heap Keyed by `(topo_rank << 30) | unit_id` ---
 
 /// Swaps heap slots [i] and [j] holding values [vi] and [vj].
-local dag_swap(h: [int], i: int, j: int, vi: int, vj: int) -> [int] =
-  dag_set(dag_set(h, i, vj), j, vi);
+local dag_swap(h: [int], i: int, j: int, vi: int, vj: int) -> [int] = dag_set(dag_set(h, i, vj), j, vi);
 
 /// Pushes packed `(topo_rank << 30) | unit_id` key [item] into min-heap [h0] in `O(log V)`.
-local dag_heap_push(h0: [int], item: int) -> [int] = {
+local dag_heap_push(h0: [int], item: int) -> [int] {
   h1 = h0.push(item);
   loop {
-    initial .h = h1; initial .idx = h1.len - 1;
+    initial .h = h1;
+    initial .idx = h1.len - 1;
     while idx > 0;
     par = (idx - 1) div 2;
     cv = dag_get(h, idx);
     pv = dag_get(h, par);
-    sw = cv < pv;
-    h' = if sw { dag_swap(h, idx, par, cv, pv) } else { h };
-    idx' = if sw { par } else { 0 };
+    if cv < pv {
+      h' = dag_swap(h, idx, par, cv, pv);
+      idx' = par;
+    } else {
+      idx' = 0;
+    };
   }.h
-};
+}
 
 /// Pops the smallest key from min-heap [h0], returning `(rest, top)` in `O(log V)`.
-local dag_heap_pop(h0: [int]) -> ([int], int) = {
+local dag_heap_pop(h0: [int]) -> ([int], int) = if h0.len == 0 { (h0, -1) } else {
   top = dag_get_m1(h0, 0);
-  popped = h0.pop() else #empty -> (h0, top);
+  popped = h0.pop() else #empty -> ([], top);
   h_rem = popped[0];
   if h_rem.len == 0 { (h_rem, top) } else {
-    h1 = dag_set(h_rem, 0, popped[1]);
     settled = loop {
-      initial .h = h1; initial .idx = 0; initial .done = false;
+      initial .h = dag_set(h_rem, 0, popped[1]);
+      initial .idx = 0;
+      initial .done = false;
       while !done;
-      l = idx * 2 + 1; r = l + 1;
+      l = idx * 2 + 1;
+      r = l + 1;
       cv = dag_get(h, idx);
       lv = if l < h.len { dag_get(h, l) } else { cv };
       b1 = if lv < cv { l } else { idx };
@@ -100,8 +131,12 @@ local dag_heap_pop(h0: [int]) -> ([int], int) = {
       rv = if r < h.len { dag_get(h, r) } else { b1v };
       best = if rv < b1v { r } else { b1 };
       bv = if rv < b1v { rv } else { b1v };
-      h' = if best != idx { dag_swap(h, idx, best, cv, bv) } else { h };
-      idx' = best; done' = best == idx;
+      if best != idx {
+        h' = dag_swap(h, idx, best, cv, bv);
+        idx' = best;
+      } else {
+        done' = true;
+      };
     }.h;
     (settled, top)
   }
@@ -111,15 +146,34 @@ local dag_heap_pop(h0: [int]) -> ([int], int) = {
 
 /// Initial interface/body digest descriptor for one compilation unit in a [`CompileDag`].
 struct DagUnitInput {
-  unit_id: int, iface_lo: int, iface_hi: int, body_lo: int, body_hi: int, reexports_deps: bool,
+  unit_id: int,
+  iface_lo: int,
+  iface_hi: int,
+  body_lo: int,
+  body_hi: int,
+  reexports_deps: bool,
 }
 
 /// Validated incremental workspace compilation DAG tracking digests, wave epoch, and cutoff stats.
 struct CompileDag {
-  num_units: int, topo_order: [int], topo_rank: [int], fwd_adj: [[int]], rev_adj: [[int]],
-  iface_lo: [int], iface_hi: [int], eff_iface_lo: [int], eff_iface_hi: [int],
-  body_lo: [int], body_hi: [int], art_lo: [int], art_hi: [int], reexports_deps: [bool],
-  wave_epoch: int, last_max_check_exec: int, total_checked: int, total_cutoffs: int,
+  num_units: int,
+  topo_order: [int],
+  topo_rank: [int],
+  fwd_adj: [[int]],
+  rev_adj: [[int]],
+  iface_lo: [int],
+  iface_hi: [int],
+  eff_iface_lo: [int],
+  eff_iface_hi: [int],
+  body_lo: [int],
+  body_hi: [int],
+  art_lo: [int],
+  art_hi: [int],
+  reexports_deps: [bool],
+  wave_epoch: int,
+  last_max_check_exec: int,
+  total_checked: int,
+  total_cutoffs: int,
 }
 
 /// Result of validated [`CompileDag`] construction (`#dagOk` or `#dagInvalidInput`).
@@ -127,233 +181,310 @@ type DagInitRes = #dagOk(CompileDag) | #dagInvalidInput;
 
 /// Summary of one incremental edit wave returned by [`dag_apply_edit`].
 struct EditWaveReport {
-  dag: CompileDag, checked_units: [int], cutoff_units: [int], skipped_downstream: int,
-  max_check_exec: int, early_cutoff: bool, wave_epoch: int,
+  dag: CompileDag,
+  checked_units: [int],
+  cutoff_units: [int],
+  skipped_downstream: int,
+  max_check_exec: int,
+  early_cutoff: bool,
+  wave_epoch: int,
 }
 
 /// Result of applying an incremental edit (`#editOk` or `#editInvalidUnit`).
 type DagEditRes = #editOk(EditWaveReport) | #editInvalidUnit;
 
 /// Verifies topological ordering and forward/reverse adjacency consistency across [adj].
-local dag_check_edges(
-  n: int, topo_rank: [int], adj: [[int]], bal0: Map(int, int), is_rev: bool,
-) -> (Map(int, int), int, bool) = {
+local dag_check_edges(n: int, topo_rank: [int], adj: [[int]], bal0: Map(int, int), is_rev: bool) -> (
+  Map(int, int),
+  int,
+  bool,
+) {
   delta = if is_rev { -1 } else { 1 };
   pass = loop a {
     while a < n;
-    initial .bal = bal0; initial .tot = 0; initial .ok = true;
+    initial .bal = bal0;
+    initial .tot = 0;
+    initial .ok = true;
     ra = dag_get_m1(topo_rank, a);
     lo_r = if is_rev { ra + 1 } else { 0 };
     hi_r = if is_rev { n } else { ra };
     nbrs = dag_adj(adj, a);
     c = loop j {
       while j < nbrs.len;
-      initial .b = bal; initial .lok = true;
+      initial .b = bal;
+      initial .lok = true;
       nb = dag_get_m1(nbrs, j);
       rnb = dag_get_m1(topo_rank, nb);
       ek = if is_rev { nb * n + a } else { a * n + nb };
       prev = b[ek] else #notFound -> 0;
       eok = rnb >= lo_r && rnb < hi_r && (!is_rev || prev > 0);
-      b' = if eok { b.set(ek, prev + delta) } else { b };
-      lok' = lok && eok;
+      if eok {
+        b' = b.set(ek, prev + delta);
+      } else {
+        lok' = false;
+      };
     };
-    bal' = c.b; tot' = tot + nbrs.len; ok' = ok && c.lok;
+    bal' = c.b;
+    tot' = tot + nbrs.len;
+    ok' = ok && c.lok;
   };
   (pass.bal, pass.tot, pass.ok)
-};
+}
 
 /// Returns `true` iff [topo_order], [topo_rank], [fwd_adj], and [rev_adj] form a valid acyclic DAG.
 local dag_topo_valid(
-  n: int, topo_order: [int], topo_rank: [int], fwd_adj: [[int]], rev_adj: [[int]],
-) -> bool =
-  if n < 0 || topo_order.len != n || topo_rank.len != n
-    || fwd_adj.len != n || rev_adj.len != n { false } else {
-    perm = loop k {
-      while k < n;
-      initial .seen = lds.fill_ints(n, 0); initial .ok = true;
-      u = dag_get_m1(topo_order, k);
-      fresh = u >= 0 && u < n && dag_get(seen, u) == 0;
-      seen' = if fresh { dag_set(seen, u, 1) } else { seen };
-      ok' = ok && fresh && dag_get_m1(topo_rank, u) == k;
-    }.ok;
-    if !perm { false } else {
-      fp = dag_check_edges(n, topo_rank, fwd_adj, Map(), n == 4611686018427387903);
-      if !fp[2] { false } else {
-        rp = dag_check_edges(n, topo_rank, rev_adj, fp[0], n != 4611686018427387903);
-        rp[2] && fp[1] == rp[1]
-      }
-    }
-  };
-
-/// Validates DAG structure and runs the initial topological compilation wave over [units].
-local dag_init_core(
-  n: int, topo_order: [int], topo_rank: [int],
-  fwd_adj: [[int]], rev_adj: [[int]], units: [DagUnitInput],
-) -> DagInitRes =
-  if !dag_topo_valid(n, topo_order, topo_rank, fwd_adj, rev_adj) {
-    #dagInvalidInput
-  } else {
-    ext = loop i {
-      while i < n;
-      initial .ilo: [int] = []; initial .ihi: [int] = []; initial .blo: [int] = [];
-      initial .bhi: [int] = []; initial .reexp: [bool] = []; initial .ok = true;
-      u = units[i] else #outOfBounds -> DagUnitInput(
-        unit_id: -1, iface_lo: 0, iface_hi: 0, body_lo: 0, body_hi: 0, reexports_deps: false,
-      );
-      ilo' = ilo.push(u.iface_lo); ihi' = ihi.push(u.iface_hi);
-      blo' = blo.push(u.body_lo); bhi' = bhi.push(u.body_hi);
-      reexp' = reexp.push(u.reexports_deps); ok' = ok && u.unit_id == i;
+  n: int,
+  topo_order: [int],
+  topo_rank: [int],
+  fwd_adj: [[int]],
+  rev_adj: [[int]],
+) -> bool = if n < 0 || topo_order.len != n || topo_rank.len != n || fwd_adj.len != n || rev_adj.len != n {
+  false
+} else {
+  perm = loop k {
+    while k < n;
+    initial .seen = lds.fill_ints(n, 0);
+    initial .ok = true;
+    u = dag_get_m1(topo_order, k);
+    fresh = u >= 0 && u < n && dag_get(seen, u) == 0;
+    if fresh {
+      seen' = dag_set(seen, u, 1);
     };
-    if !ext.ok { #dagInvalidInput } else {
-      compiled = loop k {
-        while k < n;
-        initial .alo = lds.fill_ints(n, 0); initial .ahi = lds.fill_ints(n, 0);
-        initial .eilo = ext.ilo; initial .eihi = ext.ihi;
-        u = dag_get(topo_order, k);
-        ev = dag_eval_at(u, ext.ilo, ext.ihi, ext.blo, ext.bhi, ext.reexp, fwd_adj, eilo, eihi);
-        alo' = dag_set(alo, u, ev[0]); ahi' = dag_set(ahi, u, ev[1]);
-        eilo' = dag_set(eilo, u, ev[2]); eihi' = dag_set(eihi, u, ev[3]);
-      };
-      #dagOk(CompileDag(
-        num_units: n, topo_order:, topo_rank:, fwd_adj:, rev_adj:,
-        iface_lo: ext.ilo, iface_hi: ext.ihi,
-        eff_iface_lo: compiled.eilo, eff_iface_hi: compiled.eihi,
-        body_lo: ext.blo, body_hi: ext.bhi,
-        art_lo: compiled.alo, art_hi: compiled.ahi, reexports_deps: ext.reexp,
-        wave_epoch: 1, last_max_check_exec: if n > 0 { 1 } else { 0 },
-        total_checked: n, total_cutoffs: 0,
-      ))
+    ok' = ok && fresh && dag_get_m1(topo_rank, u) == k;
+  }.ok;
+  if !perm { false } else {
+    fp = dag_check_edges(n, topo_rank, fwd_adj, Map(), n == 4611686018427387903);
+    if !fp[2] { false } else {
+      rp = dag_check_edges(n, topo_rank, rev_adj, fp[0], n != 4611686018427387903);
+      rp[2] && fp[1] == rp[1]
     }
-  };
+  }
+};
 
 /// Constructs and validates a [`CompileDag`] from topological metadata and [units].
 dag_init_from_topo(
-  num_units: int, topo_order: [int], topo_rank: [int],
-  fwd_adj: [[int]], rev_adj: [[int]], units: [DagUnitInput],
-) -> DagInitRes =
-  if num_units < 0 || units.len != num_units {
-    #dagInvalidInput
-  } else {
-    dag_init_core(units.len, topo_order, topo_rank, fwd_adj, rev_adj, units)
+  num_units: int,
+  topo_order: [int],
+  topo_rank: [int],
+  fwd_adj: [[int]],
+  rev_adj: [[int]],
+  units: [DagUnitInput],
+) -> DagInitRes = if num_units < 0
+  || units.len != num_units
+  || !dag_topo_valid(units.len, topo_order, topo_rank, fwd_adj, rev_adj) { #dagInvalidInput } else {
+  n = units.len;
+  ext = loop i {
+    while i < n;
+    initial .ilo: [int] = [];
+    initial .ihi: [int] = [];
+    initial .blo: [int] = [];
+    initial .bhi: [int] = [];
+    initial .reexp: [bool] = [];
+    initial .ok = true;
+    u = units[i]
+      else #outOfBounds -> DagUnitInput(
+        unit_id: -1,
+        iface_lo: 0,
+        iface_hi: 0,
+        body_lo: 0,
+        body_hi: 0,
+        reexports_deps: false,
+      );
+    ilo' = ilo.push(u.iface_lo);
+    ihi' = ihi.push(u.iface_hi);
+    blo' = blo.push(u.body_lo);
+    bhi' = bhi.push(u.body_hi);
+    reexp' = reexp.push(u.reexports_deps);
+    ok' = ok && u.unit_id == i;
   };
+  if !ext.ok { #dagInvalidInput } else {
+    compiled = loop k {
+      while k < n;
+      initial .alo = lds.fill_ints(n, 0);
+      initial .ahi = lds.fill_ints(n, 0);
+      initial .eilo = ext.ilo;
+      initial .eihi = ext.ihi;
+      u = dag_get(topo_order, k);
+      ev = dag_eval_at(u, ext.ilo, ext.ihi, ext.blo, ext.bhi, ext.reexp, fwd_adj, eilo, eihi);
+      alo' = dag_set(alo, u, ev[0]);
+      ahi' = dag_set(ahi, u, ev[1]);
+      eilo' = dag_set(eilo, u, ev[2]);
+      eihi' = dag_set(eihi, u, ev[3]);
+    };
+    #dagOk(
+      CompileDag(
+        num_units: n,
+        topo_order:,
+        topo_rank:,
+        fwd_adj:,
+        rev_adj:,
+        iface_lo: ext.ilo,
+        iface_hi: ext.ihi,
+        eff_iface_lo: compiled.eilo,
+        eff_iface_hi: compiled.eihi,
+        body_lo: ext.blo,
+        body_hi: ext.bhi,
+        art_lo: compiled.alo,
+        art_hi: compiled.ahi,
+        reexports_deps: ext.reexp,
+        wave_epoch: 1,
+        last_max_check_exec: if n > 0 { 1 } else { 0 },
+        total_checked: n,
+        total_cutoffs: 0,
+      ),
+    )
+  }
+};
 
 /// Classifies an edit to [unit_id] in `O(1)`: `-1` bad, `0` noop, `1` body-only cutoff, `2` interface change.
 dag_probe_cutoff_o1(
-  dag: CompileDag, unit_id: int, new_ilo: int, new_ihi: int, new_blo: int, new_bhi: int,
-) -> int =
-  if unit_id < 0 || unit_id >= dag.num_units { -1 } else {
-    oi = dag_get(dag.iface_lo, unit_id) == new_ilo && dag_get(dag.iface_hi, unit_id) == new_ihi;
-    ob = dag_get(dag.body_lo, unit_id) == new_blo && dag_get(dag.body_hi, unit_id) == new_bhi;
-    if oi { if ob { 0 } else { 1 } } else { 2 }
-  };
+  dag: CompileDag,
+  unit_id: int,
+  new_ilo: int,
+  new_ihi: int,
+  new_blo: int,
+  new_bhi: int,
+) -> int = if unit_id < 0 || unit_id >= dag.num_units { -1 } else {
+  oi = dag_get(dag.iface_lo, unit_id) == new_ilo && dag_get(dag.iface_hi, unit_id) == new_ihi;
+  ob = dag_get(dag.body_lo, unit_id) == new_blo && dag_get(dag.body_hi, unit_id) == new_bhi;
+  if oi { if ob { 0 } else { 1 } } else { 2 }
+};
 
 /// Enqueues unseen reverse-dependents [deps] into the topological min-heap [h0].
-local dag_enqueue_dependents(
-  deps: [int], topo_rank: [int], h0: [int], queued0: Map(int, bool),
-) -> ([int], Map(int, bool)) = {
+local dag_enqueue_dependents(deps: [int], topo_rank: [int], h0: [int], queued0: Map(int, bool)) -> (
+  [int],
+  Map(int, bool),
+) {
   sim = loop j {
     while j < deps.len;
-    initial .h = h0; initial .q = queued0;
+    initial .h = h0;
+    initial .q = queued0;
     v = dag_get_m1(deps, j);
-    fresh = v >= 0 && !(v in q);
-    key = if fresh { bitOr(shl(dag_get(topo_rank, v), 30), v) } else { 0 };
-    h' = if fresh { dag_heap_push(h, key) } else { h };
-    q' = if fresh { q.set(v, true) } else { q };
+    if v >= 0 && !(v in q) {
+      h' = dag_heap_push(h, bitOr(shl(dag_get(topo_rank, v), 30), v));
+      q' = q.set(v, true);
+    };
   };
   (sim.h, sim.q)
-};
+}
 
-/// Commits updated digest tables onto [dag] and packages an [`EditWaveReport`].
+/// Updates epoch/counters on [d1] and packages an [`EditWaveReport`].
 local dag_finish_edit(
-  dag: CompileDag, ilo: [int], ihi: [int], blo: [int], bhi: [int],
-  alo: [int], ahi: [int], eilo: [int], eihi: [int],
-  checked: [int], cutoffs: [int], skipped: int, max_exec: int,
-) -> DagEditRes = {
-  epoch = dag.wave_epoch + 1;
-  d1 = dag with {
-    iface_lo = ilo, iface_hi = ihi, eff_iface_lo = eilo, eff_iface_hi = eihi,
-    body_lo = blo, body_hi = bhi, art_lo = alo, art_hi = ahi,
-    wave_epoch = epoch, last_max_check_exec = max_exec,
-    total_checked = dag.total_checked + checked.len, total_cutoffs = dag.total_cutoffs + cutoffs.len,
+  d1: CompileDag,
+  checked: [int],
+  cutoffs: [int],
+  skipped: int,
+  max_exec: int,
+) -> DagEditRes {
+  epoch = d1.wave_epoch + 1;
+  dag = d1 with {
+    wave_epoch = epoch,
+    last_max_check_exec = max_exec,
+    total_checked = d1.total_checked + checked.len,
+    total_cutoffs = d1.total_cutoffs + cutoffs.len,
   };
-  #editOk(EditWaveReport(
-    dag: d1, checked_units: checked, cutoff_units: cutoffs,
-    skipped_downstream: skipped, max_check_exec: max_exec, early_cutoff: cutoffs.len > 0, wave_epoch: epoch,
-  ))
-};
+  #editOk(
+    EditWaveReport(
+      dag:,
+      checked_units: checked,
+      cutoff_units: cutoffs,
+      skipped_downstream: skipped,
+      max_check_exec: max_exec,
+      early_cutoff: cutoffs.len > 0,
+      wave_epoch: epoch,
+    ),
+  )
+}
 
 /// Propagates an interface-changing edit in glitch-free topological order with Adapton early cutoff.
-local dag_run_dirty_wave(
-  dag: CompileDag, unit_id: int,
-  ilo1: [int], ihi1: [int], blo1: [int], bhi1: [int],
-  alo1: [int], ahi1: [int], eilo1: [int], eihi1: [int], imps: [int],
-) -> DagEditRes = {
-  seed = dag_enqueue_dependents(imps, dag.topo_rank, [], Map().set(unit_id, true));
+local dag_run_dirty_wave(d1: CompileDag, unit_id: int, imps: [int]) -> DagEditRes {
+  seed = dag_enqueue_dependents(imps, d1.topo_rank, [], Map().set(unit_id, true));
   wave = loop {
-    initial .h = seed[0]; initial .q = seed[1];
-    initial .alo = alo1; initial .ahi = ahi1; initial .eilo = eilo1; initial .eihi = eihi1;
-    initial .checked: [int] = [unit_id]; initial .cutoffs: [int] = []; initial .skipped = 0;
+    initial .h = seed[0];
+    initial .q = seed[1];
+    initial .alo = d1.art_lo;
+    initial .ahi = d1.art_hi;
+    initial .eilo = d1.eff_iface_lo;
+    initial .eihi = d1.eff_iface_hi;
+    initial .checked: [int] = [unit_id];
+    initial .cutoffs: [int] = [];
+    initial .skipped = 0;
     while h.len > 0;
     popped = dag_heap_pop(h);
     v = bitAnd(popped[1], 1073741823);
-    ev = dag_eval_at(v, ilo1, ihi1, blo1, bhi1, dag.reexports_deps, dag.fwd_adj, eilo, eihi);
+    ev = dag_eval_at(
+      v,
+      d1.iface_lo,
+      d1.iface_hi,
+      d1.body_lo,
+      d1.body_hi,
+      d1.reexports_deps,
+      d1.fwd_adj,
+      eilo,
+      eihi,
+    );
     eff_ch = ev[2] != dag_get(eilo, v) || ev[3] != dag_get(eihi, v);
-    v_imps = dag_adj(dag.rev_adj, v);
-    next_q = if eff_ch {
-      dag_enqueue_dependents(v_imps, dag.topo_rank, popped[0], q)
-    } else { (popped[0], q) };
-    h' = next_q[0]; q' = next_q[1];
-    alo' = dag_set(alo, v, ev[0]); ahi' = dag_set(ahi, v, ev[1]);
-    eilo' = dag_set(eilo, v, ev[2]); eihi' = dag_set(eihi, v, ev[3]);
+    v_imps = dag_adj(d1.rev_adj, v);
+    next_q = if eff_ch { dag_enqueue_dependents(v_imps, d1.topo_rank, popped[0], q) } else { (popped[0], q) };
+    h' = next_q[0];
+    q' = next_q[1];
+    alo' = dag_set(alo, v, ev[0]);
+    ahi' = dag_set(ahi, v, ev[1]);
+    eilo' = dag_set(eilo, v, ev[2]);
+    eihi' = dag_set(eihi, v, ev[3]);
     checked' = checked.push(v);
-    cutoffs' = if !eff_ch { cutoffs.push(v) } else { cutoffs };
-    skipped' = if !eff_ch { skipped + v_imps.len } else { skipped };
+    if !eff_ch {
+      cutoffs' = cutoffs.push(v);
+      skipped' = skipped + v_imps.len;
+    };
   };
-  dag_finish_edit(
-    dag, ilo1, ihi1, blo1, bhi1, wave.alo, wave.ahi,
-    wave.eilo, wave.eihi, wave.checked, wave.cutoffs, wave.skipped, 1,
-  )
-};
+  d2 = d1 with { art_lo = wave.alo, art_hi = wave.ahi, eff_iface_lo = wave.eilo, eff_iface_hi = wave.eihi };
+  dag_finish_edit(d2, wave.checked, wave.cutoffs, wave.skipped, 1)
+}
 
-/// Dispatches no-op, body-only cutoff, or full topological dirty-cone propagation for [args].
-local dag_apply_core(dag: CompileDag, args: [int]) -> DagEditRes = {
-  unit_id = dag_get_m1(args, 0);
-  new_ilo = dag_get(args, 1); new_ihi = dag_get(args, 2);
-  new_blo = dag_get(args, 3); new_bhi = dag_get(args, 4);
+/// Applies an interface/body edit to [unit_id] in [dag], returning the updated DAG and cutoff report.
+dag_apply_edit(
+  dag: CompileDag,
+  unit_id: int,
+  new_ilo: int,
+  new_ihi: int,
+  new_blo: int,
+  new_bhi: int,
+) -> DagEditRes {
   cls = dag_probe_cutoff_o1(dag, unit_id, new_ilo, new_ihi, new_blo, new_bhi);
   if cls < 0 { #editInvalidUnit } else {
     imps = dag_adj(dag.rev_adj, unit_id);
-    if cls == 0 {
-      dag_finish_edit(
-        dag, dag.iface_lo, dag.iface_hi, dag.body_lo, dag.body_hi,
-        dag.art_lo, dag.art_hi, dag.eff_iface_lo, dag.eff_iface_hi, [], [unit_id], imps.len, 0,
-      )
-    } else {
+    if cls == 0 { dag_finish_edit(dag, [], [unit_id], imps.len, 0) } else {
       ilo1 = dag_set(dag.iface_lo, unit_id, new_ilo);
       ihi1 = dag_set(dag.iface_hi, unit_id, new_ihi);
       blo1 = dag_set(dag.body_lo, unit_id, new_blo);
       bhi1 = dag_set(dag.body_hi, unit_id, new_bhi);
       ev = dag_eval_at(
-        unit_id, ilo1, ihi1, blo1, bhi1, dag.reexports_deps,
-        dag.fwd_adj, dag.eff_iface_lo, dag.eff_iface_hi,
+        unit_id,
+        ilo1,
+        ihi1,
+        blo1,
+        bhi1,
+        dag.reexports_deps,
+        dag.fwd_adj,
+        dag.eff_iface_lo,
+        dag.eff_iface_hi,
       );
-      alo1 = dag_set(dag.art_lo, unit_id, ev[0]);
-      ahi1 = dag_set(dag.art_hi, unit_id, ev[1]);
-      if cls == 1 {
-        dag_finish_edit(
-          dag, dag.iface_lo, dag.iface_hi, blo1, bhi1, alo1, ahi1,
-          dag.eff_iface_lo, dag.eff_iface_hi, [unit_id], [unit_id], imps.len, 1,
-        )
-      } else {
-        eilo1 = dag_set(dag.eff_iface_lo, unit_id, ev[2]);
-        eihi1 = dag_set(dag.eff_iface_hi, unit_id, ev[3]);
-        dag_run_dirty_wave(dag, unit_id, ilo1, ihi1, blo1, bhi1, alo1, ahi1, eilo1, eihi1, imps)
+      d1 = dag with {
+        body_lo = blo1,
+        body_hi = bhi1,
+        art_lo = dag_set(dag.art_lo, unit_id, ev[0]),
+        art_hi = dag_set(dag.art_hi, unit_id, ev[1]),
+      };
+      if cls == 1 { dag_finish_edit(d1, [unit_id], [unit_id], imps.len, 1) } else {
+        d2 = d1 with {
+          iface_lo = ilo1,
+          iface_hi = ihi1,
+          eff_iface_lo = dag_set(dag.eff_iface_lo, unit_id, ev[2]),
+          eff_iface_hi = dag_set(dag.eff_iface_hi, unit_id, ev[3]),
+        };
+        dag_run_dirty_wave(d2, unit_id, imps)
       }
     }
   }
-};
-
-/// Applies an interface/body edit to [unit_id] in [dag], returning the updated DAG and cutoff report.
-dag_apply_edit(
-  dag: CompileDag, unit_id: int, new_ilo: int, new_ihi: int, new_blo: int, new_bhi: int,
-) -> DagEditRes = dag_apply_core(dag, [unit_id, new_ilo, new_ihi, new_blo, new_bhi]);
+}

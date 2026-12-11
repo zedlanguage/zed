@@ -135,8 +135,10 @@ local q_push_extras(se: [int], sg: [int], extras: [int], start: int, len: int, g
     initial .e_stk = se;
     initial .g_stk = sg;
     cid = tic.ti_gi(extras, start + i, -1);
-    e_stk' = if cid >= 0 { e_stk.push(cid) } else { e_stk };
-    g_stk' = if cid >= 0 { g_stk.push(guard) } else { g_stk };
+    if cid >= 0 {
+      e_stk' = e_stk.push(cid);
+      g_stk' = g_stk.push(guard);
+    };
   };
   (r.e_stk, r.g_stk)
 }
@@ -162,7 +164,9 @@ local q_unwrap_equiv_target(nodes: [TiExprNode], start_id: int) -> int = if star
     nd = if ok { q_gn(nodes, cur) } else { q_empty_node() };
     peel = ok
       && (nd.kind == ti_expr_annot_equiv() || nd.kind == ti_expr_annot_other() || q_is_single_tail_block(nd));
-    cur' = if peel { nd.a } else { cur };
+    if peel {
+      cur' = nd.a;
+    };
     steps' = steps + 1;
     done' = !peel;
   };
@@ -259,9 +263,15 @@ ti_walk_target_queries(nodes: [TiExprNode], extras: [int], root_expr: int) -> (i
     };
     s_expr' = next_stk[0];
     s_guard' = next_stk[1];
-    equiv_errs' = if eq_fail || unwrap_cyc { equiv_errs + 1 } else { equiv_errs };
-    sig_errs' = if id_fail { sig_errs + 1 } else { sig_errs };
-    first_bad' = if first_bad < 0 && (eq_fail || id_fail || unwrap_cyc) { eid } else { first_bad };
+    if eq_fail || unwrap_cyc {
+      equiv_errs' = equiv_errs + 1;
+    };
+    if id_fail {
+      sig_errs' = sig_errs + 1;
+    };
+    if first_bad < 0 && (eq_fail || id_fail || unwrap_cyc) {
+      first_bad' = eid;
+    };
     steps' = steps + 1;
   };
   cycle_err = if st.s_expr.len > 0 { 1 } else { 0 };

@@ -42,37 +42,23 @@ sp_tag_from_bytes() -> int = 98;
 
 /// Returns the exact ZIR operand arity (`1`, `2`, or `3`) for string tags `91..=98`, or `-1` if [tag] is
 /// outside the string primitive block.
-sp_tag_arity(
-  tag: int,
-) -> int = // Unary primitives: `from_codepoint`, `len`, `byte_len`, `bytes`, `from_bytes`.
-if tag == 91 || tag == 95 || tag == 96 || tag == 97 || tag == 98 { 1 }
-// Binary indexed lookups: `char_at(s, i)` and `byte_at(s, i)`.
-else if tag == 92 || tag == 94 { 2 }
-// Ternary range operation: `slice(s, start, end)`.
-else if tag == 93 { 3 }
-// Unknown tag sentinel for fail-closed decoders (includes reserved tag `90`).
-else { -1 };
+sp_tag_arity(tag: int) -> int = if tag is int[91, 95..=98] { 1 } else if tag is int[92, 94] { 2 } else if tag
+  == 93 { 3 } else { -1 };
 
 /// Returns `true` iff the primitive does NOT retain a pointer reference to any input operand inside its
 /// returned heap object (allowing Perceus borrowed-read optimization). Only `StrSlice` (`93`) retains rope
 /// subtrees from input `0`.
-sp_is_non_retaining(tag: int) -> bool = tag == 91
-  || tag == 92
-  || tag == 94
-  || tag == 95
-  || tag == 96
-  || tag == 97
-  || tag == 98;
+sp_is_non_retaining(tag: int) -> bool = tag is int[91..=92, 94..=98];
 
 /// Returns `true` iff the primitive allocates a heap object (`Utf8String` rope or `Bytes` buffer).
 /// `StrByteAt` (`94`), `StrLen` (`95`), and `StrByteLen` (`96`) return immediate inline integers with zero
 /// heap allocation.
-sp_allocates_heap(tag: int) -> bool = tag == 91 || tag == 92 || tag == 93 || tag == 97 || tag == 98;
+sp_allocates_heap(tag: int) -> bool = tag is int[91..=93, 97..=98];
 
 /// Returns `true` iff the primitive can produce a runtime error atom when called on unrefined arguments
 /// (`#invalid` for `91`, `#outOfBounds` for `92`/`94`, `#badEncoding` for `98`). Clamped `slice`, lengths,
 /// and `bytes()` are total.
-sp_is_fallible(tag: int) -> bool = tag == 91 || tag == 92 || tag == 94 || tag == 98;
+sp_is_fallible(tag: int) -> bool = tag is int[91..=92, 94, 98];
 
 // --- Section 2: Unicode Scalar & Bitwise/Shift Domain Transfer Mirror ---
 //
@@ -81,7 +67,7 @@ sp_is_fallible(tag: int) -> bool = tag == 91 || tag == 92 || tag == 94 || tag ==
 
 /// Returns `true` iff [cp] is a valid Unicode scalar value (`0..=0xD7FF` or `0xE000..=0x10FFFF`), excluding
 /// UTF-16 surrogates (`55296..=57343`), negatives, and `> 0x10FFFF`.
-sp_is_unicode_scalar(cp: int) -> bool = cp >= 0 && cp <= 55295 || cp >= 57344 && cp <= 1114111;
+sp_is_unicode_scalar(cp: int) -> bool = cp is int[0..=55295, 57344..=1114111];
 
 /// Computes a sound finite upper bound for `bitAnd(a, b)` where `a in [la..=ha]` and `b in [lb..=hb]`,
 /// returning `-1` when neither operand is proved non-negative (`>= 0`).
@@ -134,24 +120,11 @@ sp_idx_proved_total(idx_lo: int, idx_hi: int, str_len: int) -> bool = str_len > 
 /// Strategy A: formats nibble [n] via constant-literal total lookup into `"0123456789abcdef"`.
 sp_hex_nibble_lit(n: int[0..=15]) -> Utf8String = "0123456789abcdef".char_at(n);
 
-/// Strategy B: formats nibble [n] via wildcard-free exhaustive `match` on `int[0..=15]`.
+/// Strategy B: formats nibble [n] via wildcard-free exhaustive `match` on `int[0..=15]` with
+/// `from_codepoint`.
 sp_hex_nibble_match(n: int[0..=15]) -> Utf8String = match n {
-  0 -> "0",
-  1 -> "1",
-  2 -> "2",
-  3 -> "3",
-  4 -> "4",
-  5 -> "5",
-  6 -> "6",
-  7 -> "7",
-  8 -> "8",
-  9 -> "9",
-  10 -> "a",
-  11 -> "b",
-  12 -> "c",
-  13 -> "d",
-  14 -> "e",
-  15 -> "f",
+  (d is int[0..=9]) -> from_codepoint(48 + d),
+  (d is int[10..=15]) -> from_codepoint(87 + d),
 };
 
 /// Strategy C: formats nibble [n] via branch-narrowed `from_codepoint` arithmetic.

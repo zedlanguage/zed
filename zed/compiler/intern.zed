@@ -74,7 +74,7 @@ sym_set_remove(s: SymSet, k: SymId) -> SymSet = li.sym_set_remove(s, k);
 // --- Rolling Hash + Exact Distance-2 Extension ---
 
 /// Returns the Mersenne prime modulus `2^61 - 1`.
-local m61() -> int = 2305843009213693951;
+local m61() -> int[1..] = 2305843009213693951;
 
 /// Adds [a] and [b] modulo `2^61 - 1`.
 local m61_add(a: int, b: int) -> int {
@@ -83,7 +83,7 @@ local m61_add(a: int, b: int) -> int {
 }
 
 /// Multiplies [a] and [b] modulo `2^61 - 1`.
-local m61_mul(a: int, b: int) -> int = a * b mod m61() else #divByZero -> 0;
+local m61_mul(a: int, b: int) -> int = a * b mod m61();
 
 /// Builds a prefix [`RollingHash`] over byte slice [bs].
 rolling_build(bs: [int]) -> RollingHash = li.rolling_build(bs);
@@ -138,18 +138,15 @@ spelling_insert(idx: SpellingIndex, sym: SymId, word_bytes: [int]) -> SpellingIn
   eid = idx.entries.len;
   rh = li.rolling_build(word_bytes);
   b0 = bucket_push(idx.buckets, li.rolling_slice(rh, 0, rh.len), eid);
-  b1 = loop {
-    initial .i = 0;
-    initial .bk = b0;
+  b1 = loop i {
     while i < word_bytes.len;
+    initial .bk = b0;
     bk' = bucket_push(bk, li.rolling_delete_hash(rh, i), eid);
-    i' = i + 1;
   }.bk;
-  b2 = if word_bytes.len <= 20 && word_bytes.len >= 2 {
-    loop {
-      initial .i = 0;
-      initial .bk = b1;
+  b2 = if word_bytes.len is int[2..=20] {
+    loop i {
       while i < word_bytes.len;
+      initial .bk = b1;
       bk' = loop {
         initial .j = i + 1;
         initial .b_in = bk;
@@ -157,7 +154,6 @@ spelling_insert(idx: SpellingIndex, sym: SymId, word_bytes: [int]) -> SpellingIn
         b_in' = bucket_push(b_in, rolling_delete2_hash(rh, i, j), eid);
         j' = j + 1;
       }.b_in;
-      i' = i + 1;
     }.bk
   } else { b1 };
   idx with { entries = idx.entries.push(SpellingEntry(sym:, bytes: word_bytes)), buckets = b2 }
@@ -170,16 +166,15 @@ local collect_bucket(buckets: int ->? [int], key: int, seen: SymSet, cands: [int
 ) = match buckets.get(key) {
   #notFound -> (seen, cands),
   list -> {
-    st = loop {
-      initial .i = 0;
+    st = loop i {
+      while i < list.len;
       initial .sn = seen;
       initial .cs = cands;
-      while i < list.len;
       eid = list[i] else #outOfBounds -> -1;
-      fresh = eid >= 0 && !li.sym_set_contains(sn, lb.sym_idx(eid));
-      sn' = if fresh { li.sym_set_insert(sn, lb.sym_idx(eid)) } else { sn };
-      cs' = if fresh { cs.push(eid) } else { cs };
-      i' = i + 1;
+      if eid >= 0 && !li.sym_set_contains(sn, lb.sym_idx(eid)) {
+        sn' = li.sym_set_insert(sn, lb.sym_idx(eid));
+        cs' = cs.push(eid);
+      };
     };
     (st.sn, st.cs)
   },
@@ -192,31 +187,29 @@ local rank_candidates(
   query: [int],
   max_dist: int,
   limit: int,
-) -> [li.Suggestion] = loop {
-  initial .i = 0;
-  initial .ranked = [];
+) -> [li.Suggestion] = loop i {
   while i < cands.len;
+  initial .ranked = [];
   eid = cands[i] else #outOfBounds -> -1;
   entry = entries[eid] else #outOfBounds -> SpellingEntry(sym: lb.sym_idx(-1), bytes: []);
   d = li.damerau_levenshtein(query, entry.bytes, max_dist);
-  ranked' = if d >= 0 && d <= max_dist && lb.sym_raw(entry.sym) >= 0 {
+  if d >= 0 && d <= max_dist && lb.sym_raw(entry.sym) >= 0 {
     cand = li.Suggestion(sym: entry.sym, dist: d);
-    ins = loop {
-      initial .j = 0;
+    ins = loop j {
+      while j < ranked.len;
       initial .out = [];
       initial .placed = false;
-      while j < ranked.len;
       cur = ranked[j] else #outOfBounds -> cand;
       before = !placed
         && (cand.dist < cur.dist || cand.dist == cur.dist && lb.sym_raw(cand.sym) < lb.sym_raw(cur.sym));
       out' = if before { out.push(cand).push(cur) } else { out.push(cur) };
-      placed' = placed || before;
-      j' = j + 1;
+      if before {
+        placed' = true;
+      };
     };
     full = if ins.placed { ins.out } else { ins.out.push(cand) };
-    if full.len > limit { full.slice(0, limit) } else { full }
-  } else { ranked };
-  i' = i + 1;
+    ranked' = if full.len > limit { full.slice(0, limit) } else { full };
+  };
 }.ranked;
 
 /// Queries [idx] for up to [limit] typo suggestions within edit distance [max_dist] of [query_bytes].
@@ -229,23 +222,20 @@ spelling_suggest(
   rh = li.rolling_build(query_bytes);
   p0 = collect_bucket(idx.buckets, li.rolling_slice(rh, 0, rh.len), li.sym_set_new(idx.entries.len), []);
   p1 = if max_dist >= 1 {
-    loop {
-      initial .i = 0;
+    loop i {
+      while i < query_bytes.len;
       initial .sn = p0[0];
       initial .cs = p0[1];
-      while i < query_bytes.len;
       step = collect_bucket(idx.buckets, li.rolling_delete_hash(rh, i), sn, cs);
       sn' = step[0];
       cs' = step[1];
-      i' = i + 1;
     }
   } else { { sn: p0[0], cs: p0[1] } };
-  p2 = if max_dist >= 2 && query_bytes.len <= 20 && query_bytes.len >= 2 {
-    loop {
-      initial .i = 0;
+  p2 = if max_dist >= 2 && query_bytes.len is int[2..=20] {
+    loop i {
+      while i < query_bytes.len;
       initial .sn = p1.sn;
       initial .cs = p1.cs;
-      while i < query_bytes.len;
       inner = loop {
         initial .j = i + 1;
         initial .sn_in = sn;
@@ -258,7 +248,6 @@ spelling_suggest(
       };
       sn' = inner.sn_in;
       cs' = inner.cs_in;
-      i' = i + 1;
     }
   } else { p1 };
   rank_candidates(idx.entries, p2.cs, query_bytes, max_dist, limit)

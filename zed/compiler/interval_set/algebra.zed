@@ -151,8 +151,11 @@ local is_merge_runs(src: [int], dst: [int], l0: int, mid: int, r0: int) -> [int]
   hi = if take_l { is_gi(src, i * 2 + 1, 0) } else { is_gi(src, j * 2 + 1, 0) };
   o1 = is_si(out, w * 2, lo);
   out' = is_si(o1, w * 2 + 1, hi);
-  i' = if take_l { i + 1 } else { i };
-  j' = if take_l { j } else { j + 1 };
+  if take_l {
+    i' = i + 1;
+  } else {
+    j' = j + 1;
+  };
   w' = w + 1;
 }.out;
 
@@ -194,12 +197,15 @@ is_normalize(raw: [int]) -> [int] {
     initial .has_prev = false;
     lo = is_gi(raw, i * 2, 0);
     hi = is_gi(raw, i * 2 + 1, -1);
-    keep = lo <= hi;
-    clean' = if keep { clean.push(lo).push(hi) } else { clean };
-    sorted' = if keep && has_prev && !is_pair_le(prev_lo, prev_hi, lo, hi) { false } else { sorted };
-    prev_lo' = if keep { lo } else { prev_lo };
-    prev_hi' = if keep { hi } else { prev_hi };
-    has_prev' = has_prev || keep;
+    if lo <= hi {
+      clean' = clean.push(lo).push(hi);
+      if has_prev && !is_pair_le(prev_lo, prev_hi, lo, hi) {
+        sorted' = false;
+      };
+      prev_lo' = lo;
+      prev_hi' = hi;
+      has_prev' = true;
+    };
   };
   ordered = if flt.sorted { flt.clean } else { is_sort_pairs(flt.clean) };
   k = ordered.len div 2;
@@ -240,8 +246,11 @@ is_union(a: [int], b: [int]) -> [int] {
     lo = if take_a { is_gi(a, i * 2, 0) } else { is_gi(b, j * 2, 0) };
     hi = if take_a { is_gi(a, i * 2 + 1, 0) } else { is_gi(b, j * 2 + 1, 0) };
     out' = is_push_coalesced(out, lo, hi);
-    i' = if take_a { i + 1 } else { i };
-    j' = if take_a { j } else { j + 1 };
+    if take_a {
+      i' = i + 1;
+    } else {
+      j' = j + 1;
+    };
   }.out
 }
 
@@ -260,9 +269,14 @@ is_intersect(a: [int], b: [int]) -> [int] {
     bhi = is_gi(b, j * 2 + 1, 0);
     lo = if alo > blo { alo } else { blo };
     hi = if ahi < bhi { ahi } else { bhi };
-    out' = if lo <= hi { out.push(lo).push(hi) } else { out };
-    i' = if ahi < bhi { i + 1 } else { i };
-    j' = if ahi < bhi { j } else { j + 1 };
+    if lo <= hi {
+      out' = out.push(lo).push(hi);
+    };
+    if ahi < bhi {
+      i' = i + 1;
+    } else {
+      j' = j + 1;
+    };
   }.out
 }
 
@@ -348,8 +362,12 @@ local is_contains_bsearch_loop(ivs: [int], k: int, x: int) -> bool = loop {
   m_lo = is_gi(ivs, mid * 2, 0);
   m_hi = is_gi(ivs, mid * 2 + 1, 0);
   hit' = x >= m_lo && x <= m_hi;
-  lo' = if x > m_hi { mid + 1 } else { lo };
-  hi' = if x < m_lo { mid } else { hi };
+  if x > m_hi {
+    lo' = mid + 1;
+  };
+  if x < m_lo {
+    hi' = mid;
+  };
 }.hit;
 
 /// Zero-allocation `O(log K)` dynamic membership (`0 B` for `K <= 65,535`, unbounded fallback).

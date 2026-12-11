@@ -131,7 +131,9 @@ local ts_seed_roots(
       while i < f_count && st.err_code == 0;
       fd = m.funcs[i] else #outOfBounds -> ts_empty_func();
       keep = if only_exp { fd.explicit_export || m.entry < 0 && fd.exported } else { fd.exported };
-      st' = if keep { ts_mark_func(st, i, f_count) } else { st };
+      if keep {
+        st' = ts_mark_func(st, i, f_count);
+      };
     }.st;
     if seeded.err_code == 0 && seeded.live_funcs == 0 && !strict_roots && f_count > 0 {
       all_st = loop i {
@@ -171,10 +173,12 @@ local ts_mark_equiv_group(m: TsModule, group_id: int, keep_all_arms: bool, st0: 
         take = keep_all_arms || arm.live_selected;
         taken_any' = taken_any || take;
         already = ts_gb(st.e_live, idx, false);
-        st_a = if take && !already {
-          st with { e_live = ts_sb(st.e_live, idx, true), live_equivs = st.live_equivs + 1 }
-        } else { st };
-        st' = if take { ts_mark_func(st_a, arm.arm_func, f_count) } else { st_a };
+        if take {
+          st_a = if !already {
+            st with { e_live = ts_sb(st.e_live, idx, true), live_equivs = st.live_equivs + 1 }
+          } else { st };
+          st' = ts_mark_func(st_a, arm.arm_func, f_count);
+        };
         idx' = idx + 1;
       };
       if lp.st.err_code == 0 && !lp.taken_any {

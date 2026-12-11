@@ -64,7 +64,7 @@ prng_split(rng: SplitMix64, lane: int) -> SplitMix64 = lh.prng_split(rng, lane);
 // --- Compiler-Internal Unboxed DetHash Mixer (60-bit Immediate Domain) ---
 
 /// Returns the 60-bit unboxed immediate bitmask `(1 << 60) - 1`.
-local det_mask60() -> int = 1152921504606846975;
+local det_mask60() -> int[0..] = 1152921504606846975;
 
 /// Initializes a 60-bit unboxed deterministic hash state with [domain_tag].
 det_hash_init(domain_tag: int) -> int = bitAnd(
@@ -80,13 +80,11 @@ det_hash_mix_int(state: int, val: int) -> int {
 }
 
 /// Computes a 60-bit deterministic hash over byte slice [data] tagged with [domain_tag].
-det_hash_u8(domain_tag: int, data: [int]) -> int = loop {
-  initial .i = 0;
-  initial .h = det_hash_mix_int(det_hash_init(domain_tag), data.len);
+det_hash_u8(domain_tag: int, data: [int]) -> int = loop i {
   while i < data.len;
+  initial .h = det_hash_mix_int(det_hash_init(domain_tag), data.len);
   b = bitAnd(data[i] else #outOfBounds -> 0, 255);
   h' = det_hash_mix_int(h, b);
-  i' = i + 1;
 }.h;
 
 /// Combines two 60-bit deterministic hash digests [a] and [b].

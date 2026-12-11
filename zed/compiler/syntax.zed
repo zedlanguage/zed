@@ -225,15 +225,15 @@ expect_tok(toks: [Token], st: ParseState, want: int) -> ParseState =
   if tok_at(toks, st.pos).kind == want { st with { pos = st.pos + 1 } }
   else { st with { arena = arena_add_error(st.arena) } };
 /// Returns Pratt infix `(lbp, rbp)` precedence pair for operator token [kind].
-infix_bp(kind: int) -> BpPair =
-  if kind == tok_or() { BpPair(lbp: 1, rbp: 2) }
-  else if kind == tok_and() { BpPair(lbp: 3, rbp: 4) }
-  else if kind == tok_eqeq() || kind == tok_neq() { BpPair(lbp: 5, rbp: 6) }
-  else if kind == tok_lt() || kind == tok_le() || kind == tok_gt() || kind == tok_ge() {
-    BpPair(lbp: 7, rbp: 8)
-  } else if kind == tok_plus() || kind == tok_minus() { BpPair(lbp: 9, rbp: 10) }
-  else if kind == tok_star() || kind == tok_slash() { BpPair(lbp: 11, rbp: 12) }
-  else { BpPair(lbp: 0, rbp: 0) };
+infix_bp(kind: int) -> BpPair = match kind {
+  30 -> BpPair(lbp: 1, rbp: 2),
+  29 -> BpPair(lbp: 3, rbp: 4),
+  (18 | 19) -> BpPair(lbp: 5, rbp: 6),
+  (20..=23) -> BpPair(lbp: 7, rbp: 8),
+  (24 | 25) -> BpPair(lbp: 9, rbp: 10),
+  (26 | 27) -> BpPair(lbp: 11, rbp: 12),
+  _ -> BpPair(lbp: 0, rbp: 0),
+};
 /// Appends elements of [src] from [idx] onto [dst].
 append_items(dst: [int], src: [int], idx: int) -> [int] =
   if idx >= src.len { dst } else { append_items(dst.push(src[idx] else #outOfBounds -> -1), src, idx + 1) };
@@ -271,53 +271,60 @@ parse_block_stmts(toks: [Token], st: ParseState, stmts: [int]) -> BlockParse = {
 /// Parses prefix / primary expressions (literals, idents, calls, unary, groups, blocks, `if`).
 parse_prefix(toks: [Token], st: ParseState) -> ParseState = {
   tk = tok_at(toks, st.pos);
-  if tk.kind == tok_int() || tk.kind == tok_atom() || tk.kind == tok_str() {
-    tag = if tk.kind == tok_int() { ast_int() }
-      else if tk.kind == tok_atom() { ast_atom() } else { ast_str() };
-    opv = if tk.kind == tok_int() { tk.val } else { 0 };
-    pushed = arena_push_node(st.arena, mk_nd(tag, opv, -1, -1, -1, tk.start, tk.end_pos));
-    ParseState(arena: pushed.arena, pos: st.pos + 1, out_id: pushed.id)
-  } else if tk.kind == tok_ident() {
-    p0 = arena_push_node(st.arena, mk_nd(ast_ident(), 0, -1, -1, -1, tk.start, tk.end_pos));
-    if tok_at(toks, st.pos + 1).kind == tok_lparen() {
-      ea: [int] = [];
-      ar = parse_call_args(toks, ParseState(arena: p0.arena, pos: st.pos + 2, out_id: p0.id), ea);
-      closed = expect_tok(toks, ar.st, tok_rparen());
+  match tk.kind {
+    (2..=4) -> {
+      tag = match tk.kind { 2 -> 1, 4 -> 3, _ -> 4 };
+      opv = if tk.kind == 2 { tk.val } else { 0 };
+      pushed = arena_push_node(st.arena, mk_nd(tag, opv, -1, -1, -1, tk.start, tk.end_pos));
+      ParseState(arena: pushed.arena, pos: st.pos + 1, out_id: pushed.id)
+    },
+    1 -> {
+      p0 = arena_push_node(st.arena, mk_nd(ast_ident(), 0, -1, -1, -1, tk.start, tk.end_pos));
+      if tok_at(toks, st.pos + 1).kind == tok_lparen() {
+        ea: [int] = [];
+        ar = parse_call_args(toks, ParseState(arena: p0.arena, pos: st.pos + 2, out_id: p0.id), ea);
+        closed = expect_tok(toks, ar.st, tok_rparen());
+        ist = closed.arena.items.len;
+        a2 = closed.arena with { items = append_items(closed.arena.items, ar.items, 0) };
+        ep = tok_at(toks, ar.st.pos).end_pos;
+        p1 = arena_push_node(a2, mk_nd(ast_call(), 0, p0.id, ist, ar.items.len, tk.start, ep));
+        ParseState(arena: p1.arena, pos: closed.pos, out_id: p1.id)
+      } else { ParseState(arena: p0.arena, pos: st.pos + 1, out_id: p0.id) }
+    },
+    (25 | 31) -> {
+      inner = parse_expr_bp(toks, ParseState(arena: st.arena, pos: st.pos + 1, out_id: -1), 13);
+      nd = mk_nd(ast_unary(), tk.kind, inner.out_id, -1, -1, tk.start, tk.end_pos);
+      p0 = arena_push_node(inner.arena, nd);
+      ParseState(arena: p0.arena, pos: inner.pos, out_id: p0.id)
+    },
+    10 -> {
+      inner = parse_expr_bp(toks, ParseState(arena: st.arena, pos: st.pos + 1, out_id: -1), 1);
+      expect_tok(toks, inner, tok_rparen())
+    },
+    12 -> {
+      es: [int] = [];
+      blk = parse_block_stmts(toks, ParseState(arena: st.arena, pos: st.pos + 1, out_id: -1), es);
+      closed = expect_tok(toks, blk.st, tok_rbrace());
       ist = closed.arena.items.len;
-      a2 = closed.arena with { items = append_items(closed.arena.items, ar.items, 0) };
-      ep = tok_at(toks, ar.st.pos).end_pos;
-      p1 = arena_push_node(a2, mk_nd(ast_call(), 0, p0.id, ist, ar.items.len, tk.start, ep));
-      ParseState(arena: p1.arena, pos: closed.pos, out_id: p1.id)
-    } else { ParseState(arena: p0.arena, pos: st.pos + 1, out_id: p0.id) }
-  } else if tk.kind == tok_minus() || tk.kind == tok_bang() {
-    inner = parse_expr_bp(toks, ParseState(arena: st.arena, pos: st.pos + 1, out_id: -1), 13);
-    nd = mk_nd(ast_unary(), tk.kind, inner.out_id, -1, -1, tk.start, tk.end_pos);
-    p0 = arena_push_node(inner.arena, nd);
-    ParseState(arena: p0.arena, pos: inner.pos, out_id: p0.id)
-  } else if tk.kind == tok_lparen() {
-    inner = parse_expr_bp(toks, ParseState(arena: st.arena, pos: st.pos + 1, out_id: -1), 1);
-    expect_tok(toks, inner, tok_rparen())
-  } else if tk.kind == tok_lbrace() {
-    es: [int] = [];
-    blk = parse_block_stmts(toks, ParseState(arena: st.arena, pos: st.pos + 1, out_id: -1), es);
-    closed = expect_tok(toks, blk.st, tok_rbrace());
-    ist = closed.arena.items.len;
-    a2 = closed.arena with { items = append_items(closed.arena.items, blk.stmts, 0) };
-    ep = tok_at(toks, blk.st.pos).end_pos;
-    p0 = arena_push_node(a2, mk_nd(ast_block(), 0, ist, blk.stmts.len, blk.tail, tk.start, ep));
-    ParseState(arena: p0.arena, pos: closed.pos, out_id: p0.id)
-  } else if tk.kind == tok_kw_if() {
-    cond = parse_expr_bp(toks, ParseState(arena: st.arena, pos: st.pos + 1, out_id: -1), 1);
-    thn = parse_expr_bp(toks, ParseState(arena: cond.arena, pos: cond.pos, out_id: -1), 1);
-    ae = expect_tok(toks, thn, tok_kw_else());
-    els = parse_expr_bp(toks, ParseState(arena: ae.arena, pos: ae.pos, out_id: -1), 1);
-    nd = mk_nd(ast_if(), 0, cond.out_id, thn.out_id, els.out_id, tk.start, tk.end_pos);
-    p0 = arena_push_node(els.arena, nd);
-    ParseState(arena: p0.arena, pos: els.pos, out_id: p0.id)
-  } else {
-    ea = if tk.kind == tok_error() { st.arena } else { arena_add_error(st.arena) };
-    p0 = arena_push_node(ea, mk_nd(ast_error(), tk.kind, -1, -1, -1, tk.start, tk.end_pos));
-    ParseState(arena: p0.arena, pos: if tk.kind == tok_eof() { st.pos } else { st.pos + 1 }, out_id: p0.id)
+      a2 = closed.arena with { items = append_items(closed.arena.items, blk.stmts, 0) };
+      ep = tok_at(toks, blk.st.pos).end_pos;
+      p0 = arena_push_node(a2, mk_nd(ast_block(), 0, ist, blk.stmts.len, blk.tail, tk.start, ep));
+      ParseState(arena: p0.arena, pos: closed.pos, out_id: p0.id)
+    },
+    6 -> {
+      cond = parse_expr_bp(toks, ParseState(arena: st.arena, pos: st.pos + 1, out_id: -1), 1);
+      thn = parse_expr_bp(toks, ParseState(arena: cond.arena, pos: cond.pos, out_id: -1), 1);
+      ae = expect_tok(toks, thn, tok_kw_else());
+      els = parse_expr_bp(toks, ParseState(arena: ae.arena, pos: ae.pos, out_id: -1), 1);
+      nd = mk_nd(ast_if(), 0, cond.out_id, thn.out_id, els.out_id, tk.start, tk.end_pos);
+      p0 = arena_push_node(els.arena, nd);
+      ParseState(arena: p0.arena, pos: els.pos, out_id: p0.id)
+    },
+    _ -> {
+      ea = if tk.kind == tok_error() { st.arena } else { arena_add_error(st.arena) };
+      p0 = arena_push_node(ea, mk_nd(ast_error(), tk.kind, -1, -1, -1, tk.start, tk.end_pos));
+      ParseState(arena: p0.arena, pos: if tk.kind == tok_eof() { st.pos } else { st.pos + 1 }, out_id: p0.id)
+    },
   }
 };
 /// Continues Pratt infix precedence climbing from [st] while operator `lbp >= min_bp`.
@@ -414,34 +421,32 @@ int_to_str(n: int) -> Utf8String = lt.int_to_dec(n);
 /// Formats AST node [nid] with minimal parentheses under parent precedence [parent_bp].
 format_node(src: Bytes, a: AstArena, nid: int, parent_bp: int) -> Utf8String = {
   nd = node_at(a, nid);
-  if nd.tag == ast_int() { int_to_str(nd.op) }
-  else if nd.tag == ast_ident() || nd.tag == ast_atom() || nd.tag == ast_str() {
-    slice_to_str(src, nd.start, nd.end_pos, "")
-  } else if nd.tag == ast_unary() { op_str(nd.op) ++ format_node(src, a, nd.a, 13) }
-  else if nd.tag == ast_binary() {
-    bp = infix_bp(nd.op);
-    ls = format_node(src, a, nd.a, bp.lbp); rs = format_node(src, a, nd.b, bp.rbp);
-    raw = ls ++ " " ++ op_str(nd.op) ++ " " ++ rs;
-    if bp.lbp < parent_bp { "(" ++ raw ++ ")" } else { raw }
-  } else if nd.tag == ast_call() {
-    format_node(src, a, nd.a, 0) ++ "(" ++ format_list(src, a, nd.b, nd.c, 0, ", ", "") ++ ")"
-  } else if nd.tag == ast_if() {
-    cs = format_node(src, a, nd.a, 0); ts = format_node(src, a, nd.b, 0); es = format_node(src, a, nd.c, 0);
-    "if " ++ cs ++ " " ++ ts ++ " else " ++ es
-  } else if nd.tag == ast_local() {
-    "local " ++ slice_to_str(src, nd.start, nd.end_pos, "") ++ " = " ++ format_node(src, a, nd.a, 0) ++ ";"
-  } else if nd.tag == ast_block() {
-    body = format_list(src, a, nd.a, nd.b, 0, " ", "");
-    tail = if nd.c >= 0 { format_node(src, a, nd.c, 0) } else { "" };
-    if nd.b == 0 { "{ " ++ tail ++ " }" } else { "{ " ++ body ++ " " ++ tail ++ " }" }
-  } else if nd.tag == ast_fn_decl() {
-    nm = slice_to_str(src, nd.start, nd.end_pos, "");
-    ps = format_list(src, a, nd.a, nd.b, 0, ", ", "");
-    nm ++ "(" ++ ps ++ ") = " ++ format_node(src, a, nd.c, 0) ++ ";"
-  } else if nd.tag == ast_bind_decl() {
-    slice_to_str(src, nd.start, nd.end_pos, "") ++ " = " ++ format_node(src, a, nd.a, 0) ++ ";"
-  } else if nd.tag == ast_module() { format_list(src, a, nd.a, nd.b, 0, "\n", "") }
-  else { "/*err*/" }
+  match nd.tag {
+    1 -> int_to_str(nd.op),
+    (2..=4) -> slice_to_str(src, nd.start, nd.end_pos, ""),
+    5 -> op_str(nd.op) ++ format_node(src, a, nd.a, 13),
+    6 -> {
+      bp = infix_bp(nd.op);
+      ls = format_node(src, a, nd.a, bp.lbp); rs = format_node(src, a, nd.b, bp.rbp);
+      raw = ls ++ " " ++ op_str(nd.op) ++ " " ++ rs;
+      if bp.lbp < parent_bp { "(" ++ raw ++ ")" } else { raw }
+    },
+    7 -> format_node(src, a, nd.a, 0) ++ "(" ++ format_list(src, a, nd.b, nd.c, 0, ", ", "") ++ ")",
+    8 -> "if " ++ format_node(src, a, nd.a, 0) ++ " " ++ format_node(src, a, nd.b, 0) ++ " else "
+      ++ format_node(src, a, nd.c, 0),
+    9 -> {
+      body = format_list(src, a, nd.a, nd.b, 0, " ", "");
+      tail = if nd.c >= 0 { format_node(src, a, nd.c, 0) } else { "" };
+      if nd.b == 0 { "{ " ++ tail ++ " }" } else { "{ " ++ body ++ " " ++ tail ++ " }" }
+    },
+    10 -> "local " ++ slice_to_str(src, nd.start, nd.end_pos, "") ++ " = "
+      ++ format_node(src, a, nd.a, 0) ++ ";",
+    11 -> slice_to_str(src, nd.start, nd.end_pos, "") ++ "(" ++ format_list(src, a, nd.a, nd.b, 0, ", ", "")
+      ++ ") = " ++ format_node(src, a, nd.c, 0) ++ ";",
+    12 -> slice_to_str(src, nd.start, nd.end_pos, "") ++ " = " ++ format_node(src, a, nd.a, 0) ++ ";",
+    13 -> format_list(src, a, nd.a, nd.b, 0, "\n", ""),
+    _ -> "/*err*/",
+  }
 };
 /// Formats the root module node of [arena] back into canonical surface syntax.
 format_ast(src: Bytes, arena: AstArena) -> Utf8String = format_node(src, arena, arena.root, 0);

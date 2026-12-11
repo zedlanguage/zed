@@ -17,7 +17,7 @@ cli_bytes_to_str(bs: Bytes) -> Utf8String = loop i {
   while i < bs.len;
   initial .out = "";
   b = cli_byte(bs, i);
-  out' = out ++ if b == 45 || b == 95 || b >= 97 && b <= 122 { lt.ascii_byte_str(b) } else { "?" };
+  out' = out ++ match b { (k is int[45, 95, 97..=122]) -> from_codepoint(k), _ -> "?" };
 }.out;
 
 // --- Exhaustive Command IDs (1..=19) & Enum Parsers ---
@@ -71,7 +71,7 @@ cli_cmd_name(cmd_id: int) -> Utf8String | #invalidCmd = match cmd_id {
 };
 
 /// Parses CLI enumeration value [s] for enum selector [kind] (`0..=6`), returning `-1` if invalid.
-local cli_parse_enum(kind: int, s: Utf8String) -> int = match kind {
+local cli_parse_enum(kind: int[0..=6], s: Utf8String) -> int = match kind {
   0 -> match s { "fast" -> 0, "speed" -> 1, _ -> -1 },
   1 -> match s { "plain" -> 0, "ansi" -> 1, "json" -> 2, _ -> -1 },
   2 -> match s { "print" -> 0, "silent" -> 1, "exit-code" -> 2, _ -> -1 },
@@ -95,7 +95,7 @@ local cli_parse_enum(kind: int, s: Utf8String) -> int = match kind {
     "mcu" -> 6,
     _ -> -1,
   },
-  _ -> match s { "cranelift" -> 0, "pure-zed" -> 1, "mlir-llvm" -> 2, "wami" -> 3, _ -> -1 },
+  6 -> match s { "cranelift" -> 0, "pure-zed" -> 1, "mlir-llvm" -> 2, "wami" -> 3, _ -> -1 },
 };
 
 /// Parses `--opt` level [s] (`fast=0`, `speed=1`, else `-1`).
@@ -125,7 +125,7 @@ cli_parse_pos_int(s: Bytes) -> int = if s.len == 0 || s.len > 9 { -1 } else {
     while i < s.len;
     initial .acc = 0;
     b = cli_byte(s, i);
-    acc' = if acc >= 0 && b >= 48 && b <= 57 { acc * 10 + (b - 48) } else { -1 };
+    acc' = if acc >= 0 && b is int[48..=57] { acc * 10 + (b - 48) } else { -1 };
   }.acc;
   if v > 0 { v } else { -1 }
 };
@@ -136,7 +136,7 @@ cli_is_valid_hex64(s: Bytes) -> bool = if s.len != 64 { false } else {
     while i < 64;
     initial .ok = true;
     b = cli_byte(s, i);
-    ok' = ok && (b >= 48 && b <= 57 || b >= 97 && b <= 102);
+    ok' = ok && b is int[48..=57, 97..=102];
   }.ok
 };
 
@@ -146,7 +146,9 @@ cli_is_valid_hex64(s: Bytes) -> bool = if s.len != 64 { false } else {
 local cli_slice_tail(xs: [Bytes], start: int) -> [Bytes] = loop i {
   while i < xs.len;
   initial .out: [Bytes] = [];
-  out' = if i >= start { out.push(cli_arg(xs, i)) } else { out };
+  if i >= start {
+    out' = out.push(cli_arg(xs, i));
+  };
 }.out;
 
 /// Normalizes leading `zedc` argv0 and top-level `--format` / `--check --format` shorthands to `fmt`.
@@ -197,27 +199,31 @@ local cli_set_flag(p: CliParsed, bit: int) -> CliParsed = CliParsed(
   nums: p.nums,
 );
 
+/// Updates slot [slot] of [xs] to [v] in place when Perceus-unique.
+local cli_put_bytes(xs: [Bytes], slot: int, v: Bytes) -> [Bytes] = if slot >= 0 && slot < xs.len {
+  xs.set(slot, v) else #outOfBounds -> []
+} else { xs };
+
+/// Updates slot [slot] of [xs] to [v] in place when Perceus-unique.
+local cli_put_int(xs: [int], slot: int, v: int) -> [int] = if slot >= 0 && slot < xs.len {
+  xs.set(slot, v) else #outOfBounds -> []
+} else { xs };
+
 /// Writes byte buffer [v] into string [slot] of [p].
-local cli_set_str(p: CliParsed, slot: int, v: Bytes) -> CliParsed = CliParsed(
-  cmd_id: p.cmd_id,
-  flags: p.flags,
-  strs: p.strs.set(slot, v) else #outOfBounds -> p.strs,
-  nums: p.nums,
-);
+local cli_set_str(p: CliParsed, slot: int, v: Bytes) -> CliParsed = p with {
+  strs = cli_put_bytes(p.strs, slot, v),
+};
 
 /// Writes integer [v] into numeric [slot] of [p].
-local cli_set_num(p: CliParsed, slot: int, v: int) -> CliParsed = CliParsed(
-  cmd_id: p.cmd_id,
-  flags: p.flags,
-  strs: p.strs,
-  nums: p.nums.set(slot, v) else #outOfBounds -> p.nums,
-);
+local cli_set_num(p: CliParsed, slot: int, v: int) -> CliParsed = p with {
+  nums = cli_put_int(p.nums, slot, v),
+};
 
 /// Records mutually exclusive subcommand [mode] and payload [arg] in [p], incrementing mode count.
 local cli_set_mode(p: CliParsed, mode: int, arg: Bytes) -> CliParsed {
-  n1 = p.nums.set(8, mode) else #outOfBounds -> p.nums;
-  n2 = n1.set(9, (p.nums[9] else #outOfBounds -> 0) + 1) else #outOfBounds -> n1;
-  CliParsed(cmd_id: p.cmd_id, flags: p.flags, strs: p.strs.set(4, arg) else #outOfBounds -> p.strs, nums: n2)
+  cnt = (p.nums[9] else #outOfBounds -> 0) + 1;
+  n2 = cli_put_int(cli_put_int(p.nums, 8, mode), 9, cnt);
+  p with { strs = cli_put_bytes(p.strs, 4, arg), nums = n2 }
 }
 
 /// Constructs an error-free flag-step transition tuple `(st, nxt, "")`.
@@ -245,7 +251,7 @@ local cli_bool_flag_bit(c: int, flag: Utf8String) -> int {
     "--apply" -> 16777230,
     _ -> -1,
   };
-  if p < 0 || c < 1 || c > 19 { 0 } else {
+  if p < 0 || c is not int[1..=19] { 0 } else {
     sh = bitAnd(p, 31);
     if sh >= 0 && bitAnd(shr(p, 5), shl(1, c)) != 0 { shl(1, sh) } else { 0 }
   }
@@ -292,7 +298,9 @@ local cli_val_flag_code(c: int, flag: Utf8String) -> int {
     "--pattern" -> 134217922,
     _ -> -1,
   };
-  if p < 0 || c < 1 || c > 19 { -1 } else if bitAnd(shr(p, 8), shl(1, c)) != 0 { bitAnd(p, 255) } else { -1 }
+  if p < 0 || c is not int[1..=19] { -1 } else if bitAnd(shr(p, 8), shl(1, c)) != 0 { bitAnd(p, 255) } else {
+    -1
+  }
 }
 
 /// Consumes one boolean or value-bearing CLI flag at [idx] from [args], updating [st].
@@ -314,34 +322,39 @@ local cli_step_flag(st: CliParsed, args: [Bytes], idx: int, flag_b: Bytes, inlin
       step_v = if has_eq { idx + 1 } else { idx + 2 };
       kind = shr(code, 5);
       sub = bitAnd(code, 31);
-      if kind == 0 { cli_ok_r(cli_set_str(st, sub, next_b), step_v) } else if kind == 1 {
-        ek = bitAnd(sub, 7);
-        ev = cli_parse_enum(ek, cli_bytes_to_str(next_b));
-        if ev < 0 { cli_err_r(st, step_v, "invalid flag enum value") } else {
-          cli_ok_r(cli_set_flag(cli_set_num(st, ek, ev), if sub >= 8 { 64 } else { 0 }), step_v)
-        }
-      } else if kind == 2 {
-        pv = cli_parse_pos_int(next_b);
-        if pv < 0 { cli_err_r(st, step_v, "invalid positive integer flag value") } else {
-          cli_ok_r(cli_set_num(st, sub, pv), step_v)
-        }
-      } else if kind == 3 {
-        if !cli_is_valid_hex64(next_b) {
+      match kind {
+        0 -> cli_ok_r(cli_set_str(st, sub, next_b), step_v),
+        1 -> {
+          ek = bitAnd(sub, 7);
+          ev = if ek <= 6 { cli_parse_enum(ek, cli_bytes_to_str(next_b)) } else { -1 };
+          if ev < 0 { cli_err_r(st, step_v, "invalid flag enum value") } else {
+            cli_ok_r(cli_set_flag(cli_set_num(st, ek, ev), if sub >= 8 { 64 } else { 0 }), step_v)
+          }
+        },
+        2 -> {
+          pv = cli_parse_pos_int(next_b);
+          if pv < 0 { cli_err_r(st, step_v, "invalid positive integer flag value") } else {
+            cli_ok_r(cli_set_num(st, sub, pv), step_v)
+          }
+        },
+        3 -> if !cli_is_valid_hex64(next_b) {
           cli_err_r(st, step_v, "invalid --expect-hash: expected 64 lowercase hex chars")
-        } else { cli_ok_r(cli_set_str(st, 3, next_b), step_v) }
-      } else if kind == 4 { cli_ok_r(cli_set_mode(st, sub, next_b), step_v) } else if kind == 5
-        && !has_eq
-        && idx + 2 < args.len {
-        cli_ok_r(cli_set_mode(st, sub, next_b ++ Bytes(58) ++ cli_arg(args, idx + 2)), idx + 3)
-      } else if kind == 6 {
-        bi = bitAnd(sub, 3);
-        bit = if bi == 0 { 2048 } else if bi == 1 { 4096 } else { 8192 };
-        mask = if sub >= 16 { 6144 } else { bit };
-        slot = 4 + bitAnd(shr(sub, 2), 3);
-        if bitAnd(st.flags, mask) != 0 { cli_err_r(st, step_v, "duplicate or conflicting flag") } else {
-          cli_ok_r(cli_set_flag(cli_set_str(st, slot, next_b), bit), step_v)
-        }
-      } else { cli_err_r(st, idx + 1, "unknown or invalid flag") }
+        } else { cli_ok_r(cli_set_str(st, 3, next_b), step_v) },
+        4 -> cli_ok_r(cli_set_mode(st, sub, next_b), step_v),
+        5 -> if !has_eq && idx + 2 < args.len {
+          cli_ok_r(cli_set_mode(st, sub, next_b ++ Bytes(58) ++ cli_arg(args, idx + 2)), idx + 3)
+        } else { cli_err_r(st, idx + 1, "unknown or invalid flag") },
+        6 -> {
+          bi = bitAnd(sub, 3);
+          bit = match bi { 0 -> 2048, 1 -> 4096, _ -> 8192 };
+          mask = if sub >= 16 { 6144 } else { bit };
+          slot = 4 + bitAnd(shr(sub, 2), 3);
+          if bitAnd(st.flags, mask) != 0 { cli_err_r(st, step_v, "duplicate or conflicting flag") } else {
+            cli_ok_r(cli_set_flag(cli_set_str(st, slot, next_b), bit), step_v)
+          }
+        },
+        _ -> cli_err_r(st, idx + 1, "unknown or invalid flag"),
+      }
     }
   }
 }
@@ -384,7 +397,9 @@ local cli_validate_parsed(p: CliParsed, pos_count: int) -> Utf8String {
 local cli_find_eq(tok: Bytes) -> int = loop j {
   while j < tok.len;
   initial .p = -1;
-  p' = if p < 0 && cli_byte(tok, j) == 61 { j } else { p };
+  if p < 0 && cli_byte(tok, j) == 61 {
+    p' = j;
+  };
 }.p;
 
 /// Normalizes, parses, and validates raw CLI token sequence [raw_argv] against the 19-command allowlist.
@@ -438,7 +453,9 @@ cli_parse_argv(raw_argv: [Bytes]) -> CliParseRes {
         };
         st' = fr[0];
         i' = fr[1];
-        pos_cnt' = if is_flag { pos_cnt } else { pos_cnt + 1 };
+        if !is_flag {
+          pos_cnt' = pos_cnt + 1;
+        };
         err' = fr[2];
       };
       if len(scan.err) > 0 { #cliUsageErr(scan.err) } else {
@@ -458,11 +475,9 @@ cli_dispatch_cmd_o1(
   has_warn: bool,
   has_remark: bool,
   deny_warnings: bool,
-) -> int = if cmd_id < 1
-  || cmd_id > 19
-  || opt_id != 0 && opt_id != 1
-  || remark_id < 0
-  || remark_id > 5
-  || emit_id != 0 && emit_id != 1 { 2 } else if (cmd_id == 1 || cmd_id == 2 || cmd_id == 3)
-  && deny_warnings
-  && has_warn { 1 } else if has_remark && remark_id >= 0 { 0 } else { 0 };
+) -> int = if cmd_id is not int[1..=19]
+  || opt_id is not int[0..=1]
+  || remark_id is not int[0..=5]
+  || emit_id is not int[0..=1] { 2 } else if cmd_id is int[1..=3] && deny_warnings && has_warn { 1 } else {
+  0
+};

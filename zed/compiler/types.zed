@@ -78,7 +78,7 @@ ty_node_eq(x: TyNode, y: TyNode) -> bool =
 find_in_bucket(arena: TypeArena, bucket: [int], target: TyNode) -> int = loop i {
   while i < bucket.len; initial .found = -1;
   cand = bucket[i] else #outOfBounds -> -1;
-  found' = if found < 0 && cand >= 0 && ty_node_eq(arena_node(arena, cand), target) { cand } else { found };
+  if found < 0 && cand >= 0 && ty_node_eq(arena_node(arena, cand), target) { found' = cand; };
 }.found;
 /// Interns [node] with carrier [mask] into [arena], returning its canonical deduplicated id.
 arena_intern_raw(arena: TypeArena, node: TyNode, mask: int) -> InternRes = {
@@ -163,13 +163,12 @@ mk_diff(arena: TypeArena, a: int, b: int) -> InternRes = {
 is_mu_contractive_step(arena: TypeArena, var_id: int, tid: int, guarded: bool, fuel: int) -> bool =
   if fuel <= 0 { false } else {
     n = arena_node(arena, tid);
-    if n.tag == 11 { n.a != var_id || guarded }
-    else if n.tag == 8 || n.tag == 9 {
-      is_mu_contractive_step(arena, var_id, n.a, guarded, fuel - 1)
-        && is_mu_contractive_step(arena, var_id, n.b, guarded, fuel - 1)
-    } else if n.tag == 10 { is_mu_contractive_step(arena, var_id, n.a, guarded, fuel - 1) }
-    else if n.tag == 12 { n.a == var_id || is_mu_contractive_step(arena, var_id, n.b, guarded, fuel - 1) }
-    else { true }
+    match n.tag {
+      11 -> n.a != var_id || guarded, 10 -> is_mu_contractive_step(arena, var_id, n.a, guarded, fuel - 1),
+      (8 | 9) -> is_mu_contractive_step(arena, var_id, n.a, guarded, fuel - 1)
+        && is_mu_contractive_step(arena, var_id, n.b, guarded, fuel - 1),
+      12 -> n.a == var_id || is_mu_contractive_step(arena, var_id, n.b, guarded, fuel - 1), _ -> true,
+    }
   };
 /// Returns `true` iff every occurrence of [var_id] in [body] is guarded by a type constructor.
 is_mu_contractive(arena: TypeArena, var_id: int, body: int) -> bool = {
@@ -188,34 +187,35 @@ subst_fields(
     sr = mu_subst(arena, f.ty, var_id, repl, fuel);
     subst_fields(sr.arena, fs, var_id, repl, idx + 1, acc.push(RecField(name: f.name, ty: sr.id)), fuel)
   };
-mu_subst_ctor(arena: TypeArena, n: TyNode, var_id: int, repl: int, fuel: int) -> InternRes =
-  if n.tag == 5 {
+mu_subst_ctor(arena: TypeArena, n: TyNode, var_id: int, repl: int, fuel: int) -> InternRes = match n.tag {
+  5 -> {
     z0 = if arena.nodes.len == 4611686018427387903 { 1 } else { 0 };
     sf = subst_fields(arena, n.fields, var_id, repl, z0, [], fuel - 1);
     mk_record(sf[0], sf[1], n.a != 0)
-  } else if n.tag == 6 {
-    r0 = mu_subst(arena, n.a, var_id, repl, fuel - 1); mk_array(r0.arena, r0.id)
-  } else {
+  },
+  6 -> { r0 = mu_subst(arena, n.a, var_id, repl, fuel - 1); mk_array(r0.arena, r0.id) },
+  _ -> {
     r0 = mu_subst(arena, n.a, var_id, repl, fuel - 1);
     r1 = mu_subst(r0.arena, n.b, var_id, repl, fuel - 1);
     mk_fn(r1.arena, r0.id, r1.id)
-  };
+  },
+};
 mu_subst(arena: TypeArena, tid: int, var_id: int, repl: int, fuel: int) -> InternRes =
   if fuel <= 0 { InternRes(arena:, id: tid) } else {
     n = arena_node(arena, tid);
-    if n.tag <= 4 { InternRes(arena:, id: tid) }
-    else if n.tag <= 7 { mu_subst_ctor(arena, n, var_id, repl, fuel) }
-    else if n.tag == 8 || n.tag == 9 {
-      r0 = mu_subst(arena, n.a, var_id, repl, fuel - 1);
-      r1 = mu_subst(r0.arena, n.b, var_id, repl, fuel - 1);
-      if n.tag == 8 { mk_union(r1.arena, r0.id, r1.id) } else { mk_inter(r1.arena, r0.id, r1.id) }
-    } else if n.tag == 10 {
-      r0 = mu_subst(arena, n.a, var_id, repl, fuel - 1); mk_not(r0.arena, r0.id)
-    } else if n.tag == 11 { InternRes(arena:, id: if n.a == var_id { repl } else { tid }) }
-    else if n.a == var_id { InternRes(arena:, id: tid) }
-    else {
-      r0 = mu_subst(arena, n.b, var_id, repl, fuel - 1);
-      arena_intern_raw(r0.arena, ty_mk(12, n.a, r0.id), arena_mask(r0.arena, r0.id))
+    match n.tag {
+      (0..=4) -> InternRes(arena:, id: tid), (5..=7) -> mu_subst_ctor(arena, n, var_id, repl, fuel),
+      (8 | 9) -> {
+        r0 = mu_subst(arena, n.a, var_id, repl, fuel - 1);
+        r1 = mu_subst(r0.arena, n.b, var_id, repl, fuel - 1);
+        if n.tag == 8 { mk_union(r1.arena, r0.id, r1.id) } else { mk_inter(r1.arena, r0.id, r1.id) }
+      },
+      10 -> { r0 = mu_subst(arena, n.a, var_id, repl, fuel - 1); mk_not(r0.arena, r0.id) },
+      11 -> InternRes(arena:, id: if n.a == var_id { repl } else { tid }),
+      _ -> if n.a == var_id { InternRes(arena:, id: tid) } else {
+        r0 = mu_subst(arena, n.b, var_id, repl, fuel - 1);
+        arena_intern_raw(r0.arena, ty_mk(12, n.a, r0.id), arena_mask(r0.arena, r0.id))
+      },
     }
   };
 /// Unfolds one equirecursive layer of [mu_id] (`mu X. T -> T[X := mu X. T]`).
@@ -252,26 +252,27 @@ dnf_inter(xs: [DnfClause], ys: [DnfClause]) -> [DnfClause] = loop i {
     out' = if mask_diff(c.pos_mask, c.neg_mask) == 0 { out } else { out.push(c) };
   }.out;
 }.acc;
-to_dnf_leaf(arena: TypeArena, tid: int, n: TyNode, neg: bool) -> [DnfClause] =
-  if n.tag == 0 { if neg { [clause_any()] } else { [] } }
-  else if n.tag == 1 { if neg { [] } else { [clause_any()] } }
-  else if n.tag == 2 { [if neg { clause_mask(262143, n.a) } else { clause_mask(n.a, 0) }] }
-  else { clause_leaf(arena_mask(arena, tid), tid, neg) };
+to_dnf_leaf(arena: TypeArena, tid: int, n: TyNode, neg: bool) -> [DnfClause] = match n.tag {
+  0 -> if neg { [clause_any()] } else { [] }, 1 -> if neg { [] } else { [clause_any()] },
+  2 -> [if neg { clause_mask(262143, n.a) } else { clause_mask(n.a, 0) }],
+  _ -> clause_leaf(arena_mask(arena, tid), tid, neg),
+};
 /// Normalizes type [tid] (optionally negated when [neg] is `true`) into carrier-partitioned DNF.
 to_dnf(arena: TypeArena, tid: int, neg: bool, fuel: int) -> DnfRes =
   if fuel <= 0 { DnfRes(arena:, clauses: [clause_any()]) } else {
     n = arena_node(arena, tid);
-    if n.tag <= 7 { DnfRes(arena:, clauses: to_dnf_leaf(arena, tid, n, neg)) }
-    else if n.tag == 8 || n.tag == 9 {
-      r0 = to_dnf(arena, n.a, neg, fuel - 1);
-      r1 = to_dnf(r0.arena, n.b, neg, fuel - 1);
-      cs = if (n.tag == 8 && neg) || (n.tag == 9 && !neg) {
-        dnf_inter(r0.clauses, r1.clauses)
-      } else { r0.clauses ++ r1.clauses };
-      DnfRes(arena: r1.arena, clauses: cs)
-    } else if n.tag == 10 { to_dnf(arena, n.a, !neg, fuel - 1) }
-    else if n.tag == 12 { u = mu_unfold(arena, tid); to_dnf(u.arena, u.id, neg, fuel - 1) }
-    else { DnfRes(arena:, clauses: [clause_any()]) }
+    match n.tag {
+      (0..=7) -> DnfRes(arena:, clauses: to_dnf_leaf(arena, tid, n, neg)),
+      (8 | 9) -> {
+        r0 = to_dnf(arena, n.a, neg, fuel - 1); r1 = to_dnf(r0.arena, n.b, neg, fuel - 1);
+        cs = if (n.tag == 8 && neg) || (n.tag == 9 && !neg) { dnf_inter(r0.clauses, r1.clauses) }
+          else { r0.clauses ++ r1.clauses };
+        DnfRes(arena: r1.arena, clauses: cs)
+      },
+      10 -> to_dnf(arena, n.a, !neg, fuel - 1),
+      12 -> { u = mu_unfold(arena, tid); to_dnf(u.arena, u.id, neg, fuel - 1) },
+      _ -> DnfRes(arena:, clauses: [clause_any()]),
+    }
   };
 // --- Exact integer interval & atom-carrier emptiness ---
 /// Half-bounded or closed integer interval segment used in exact subtraction.
@@ -291,25 +292,28 @@ subtract_one_interval(segs: [IntSeg], clo: int, chi: int) -> [IntSeg] = loop i {
 int_clause_empty(arena: TypeArena, pos_ids: [int], neg_ids: [int]) -> bool = {
   merged = loop i {
     while i < pos_ids.len; initial .has_lo = false; initial .lo = 0; initial .has_hi = false; initial .hi = 0;
-    id = pos_ids[i] else #outOfBounds -> -1; n = arena_node(arena, id); is_r = id >= 0 && n.tag == 3;
-    lo' = if !is_r { lo } else if !has_lo { n.a } else { max(lo, n.a) }; has_lo' = has_lo || is_r;
-    hi' = if !is_r { hi } else if !has_hi { n.b } else { min(hi, n.b) }; has_hi' = has_hi || is_r;
+    id = pos_ids[i] else #outOfBounds -> -1; n = arena_node(arena, id);
+    if id >= 0 && n.tag == 3 {
+      lo' = if !has_lo { n.a } else { max(lo, n.a) }; has_lo' = true;
+      hi' = if !has_hi { n.b } else { min(hi, n.b) }; has_hi' = true;
+    };
   };
   if merged.has_lo && merged.has_hi && merged.lo > merged.hi { true } else {
     init_seg = IntSeg(has_lo: merged.has_lo, lo: merged.lo, has_hi: merged.has_hi, hi: merged.hi);
     loop j {
       while j < neg_ids.len; initial .segs: [IntSeg] = [init_seg];
       id = neg_ids[j] else #outOfBounds -> -1; n = arena_node(arena, id);
-      segs' = if id >= 0 && n.tag == 3 { subtract_one_interval(segs, n.a, n.b) } else { segs };
+      if id >= 0 && n.tag == 3 { segs' = subtract_one_interval(segs, n.a, n.b); };
     }.segs.len == 0
   }
 };
 atom_clause_empty(arena: TypeArena, pos_ids: [int], neg_ids: [int]) -> bool = {
   pos = loop i {
     while i < pos_ids.len; initial .has = false; initial .target = -1; initial .conflict = false;
-    id = pos_ids[i] else #outOfBounds -> -1; n = arena_node(arena, id); is_a = id >= 0 && n.tag == 4;
-    conflict' = conflict || (is_a && has && n.a != target);
-    target' = if is_a && !has { n.a } else { target }; has' = has || is_a;
+    id = pos_ids[i] else #outOfBounds -> -1; n = arena_node(arena, id);
+    if id >= 0 && n.tag == 4 {
+      if has && n.a != target { conflict' = true; }; if !has { target' = n.a; }; has' = true;
+    };
   };
   if !pos.has { false } else if pos.conflict { true } else {
     loop j {
@@ -323,7 +327,7 @@ atom_clause_empty(arena: TypeArena, pos_ids: [int], neg_ids: [int]) -> bool = {
 field_lookup(fs: [RecField], name: int) -> int = loop i {
   while i < fs.len; initial .found = -1;
   f = fs[i] else #outOfBounds -> RecField(name: -1, ty: -1);
-  found' = if f.name == name { f.ty } else { found };
+  if f.name == name { found' = f.ty; };
 }.found;
 merge_two_records(
   arena: TypeArena, afs: [RecField], a_closed: bool, bfs: [RecField], b_closed: bool,

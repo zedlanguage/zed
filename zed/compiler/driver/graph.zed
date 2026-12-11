@@ -16,11 +16,13 @@ type TopoGraphRes = #graphAcyclic(TopoGraph) | #graphCycle([int]) | #graphInvali
 /// Reads integer element [i] from [xs], returning `0` on `#outOfBounds`.
 local grp_get(xs: [int], i: int) -> int = xs[i] else #outOfBounds -> 0;
 
-/// Updates integer element [i] of [xs] to [v], returning [xs] unchanged on `#outOfBounds`.
-local grp_set(xs: [int], i: int, v: int) -> [int] = xs.set(i, v) else #outOfBounds -> xs;
+/// Updates integer element [i] of [xs] to [v] in place when Perceus-unique, returning [xs] if out of bounds.
+local grp_set(xs: [int], i: int, v: int) -> [int] = if i >= 0 && i < xs.len {
+  xs.set(i, v) else #outOfBounds -> []
+} else { xs };
 
-/// Pops the trailing element from stack [xs], returning [xs] when empty.
-local grp_pop(xs: [int]) -> [int] = (xs.pop() else #empty -> (xs, 0))[0];
+/// Pops the trailing element from stack [xs] in place when Perceus-unique, returning [xs] when empty.
+local grp_pop(xs: [int]) -> [int] = if xs.len == 0 { xs } else { (xs.pop() else #empty -> ([], 0))[0] };
 
 /// Materializes CSR directed graph [g] into dense per-vertex adjacency lists.
 local grp_csr_to_adj(g: lg.DiGraph) -> [[int]] = loop u {
@@ -69,11 +71,16 @@ local grp_analyze_core(n: int, edges: [(int, int)]) -> TopoGraphRes = if n < 0 {
     imp = e[0];
     dep = e[1];
     valid = imp >= 0 && imp < n && dep >= 0 && dep < n;
-    srcs' = if valid { srcs.push(imp) } else { srcs };
-    dsts' = if valid { dsts.push(dep) } else { dsts };
-    in_cyc' = if valid && imp == dep { grp_set(in_cyc, imp, 1) } else { in_cyc };
-    has_sl' = has_sl || valid && imp == dep;
-    ok' = ok && valid;
+    if valid {
+      srcs' = srcs.push(imp);
+      dsts' = dsts.push(dep);
+      if imp == dep {
+        in_cyc' = grp_set(in_cyc, imp, 1);
+        has_sl' = true;
+      };
+    } else {
+      ok' = false;
+    };
   };
   if !parsed.ok { #graphInvalidInput } else {
     g = lg.digraph_from_edges(n, parsed.srcs, parsed.dsts);
@@ -94,22 +101,23 @@ local grp_analyze_core(n: int, edges: [(int, int)]) -> TopoGraphRes = if n < 0 {
       r = grp_get(p1.post, n - 1 - k);
       res = if grp_get(vis, r) == 0 { grp_dfs_from(rg, r, vis, []) } else { (vis, []) };
       comp = res[1];
-      big = comp.len >= 2;
       vis' = res[0];
-      cyc' = if big {
-        loop j {
+      if comp.len >= 2 {
+        cyc' = loop j {
           while j < comp.len;
           initial .cm = cyc;
           cm' = grp_set(cm, grp_get(comp, j), 1);
-        }.cm
-      } else { cyc };
-      has_c' = has_c || big;
+        }.cm;
+        has_c' = true;
+      };
     };
     if p2.has_c {
       witness = loop u {
         while u < n;
         initial .acc: [int] = [];
-        acc' = if grp_get(p2.cyc, u) != 0 { acc.push(u) } else { acc };
+        if grp_get(p2.cyc, u) != 0 {
+          acc' = acc.push(u);
+        };
       }.acc;
       #graphCycle(witness)
     } else {

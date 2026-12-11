@@ -1,6 +1,6 @@
-//! Core data model, diagnostic code catalog, O(1) interning table, and flat-arena
-//! AST/result structures for the self-hosted default-local / dot-exposed compiler
-//! mirror (`zed/compiler/dot_assign/model.zed`), bound onto `libzed.core.ds`.
+//! Core data model, diagnostic code catalog, O(1) interning table, and flat-arena AST/result structures for
+//! the self-hosted default-local / dot-exposed compiler mirror (`zed/compiler/dot_assign/model.zed`), bound
+//! onto `libzed.core.ds`.
 
 import libzed.core.ds as lds;
 
@@ -8,55 +8,76 @@ import libzed.core.ds as lds;
 
 /// Retired `local` keyword inside a block body (`E_RETIRED_LOCAL_BINDING`).
 da_diag_retired_local() -> int = 1;
+
 /// Leading or inner `.` on a unit top-level declaration (`E_TOP_LEVEL_DOT_BINDING`).
 da_diag_top_level_dot() -> int = 2;
+
 /// Dot-exposed binding in a non-bindable or discarded block (`E_DOT_EXPOSED_UNBOUND_BLOCK`).
 da_diag_unbound_block() -> int = 3;
+
 /// Leading `.` applied to wildcard `_` (`E_DOT_WILDCARD`).
 da_diag_dot_wildcard() -> int = 4;
+
 /// Redundant inner `.` inside whole-group dot destructuring (`E_REDUNDANT_DOT_EXPOSURE`).
 da_diag_redundant_dot() -> int = 5;
+
 /// Whole-group dot shorthand with only wildcards (`E_EMPTY_DOT_EXPOSURE`).
 da_diag_empty_dot() -> int = 6;
+
 /// Leading `.` used in expression position (`E_LEADING_DOT_EXPR`).
 da_diag_leading_dot_expr() -> int = 7;
+
 /// Leading `.` on a next-state update `x'` (`E_DOT_ON_STATE_UPDATE`).
 da_diag_dot_on_state_update() -> int = 8;
+
 /// Block mixes dot-exposed bindings with a bare return expression (`E_BLOCK_BARE_WITH_EXPOSED`).
 da_diag_bare_with_exposed() -> int = 9;
+
 /// Branches expose mismatched dot-exposed field sets (`E_BRANCH_EXPOSED_MISMATCH`).
 da_diag_branch_exposed_mismatch() -> int = 10;
+
 /// Loop state variable assigned more than once on a reachable path (`E_DUPLICATE_NEXT_STATE_ASSIGN`).
 da_diag_dup_next_assign() -> int = 11;
+
 /// Conditional mixes `then <expr>` and `{ ... }` forms (`E_MIXED_IF_BRANCH_FORM`).
 da_diag_mixed_if_form() -> int = 12;
+
 /// Brace-less `if cond then expr` omits `else` (`E_IF_THEN_MISSING_ELSE`).
 da_diag_if_then_missing_else() -> int = 13;
+
 /// Computed local binding or non-Empty expr stmt has zero consumers (`W_UNUSED_VALUE`).
 da_diag_unused_value() -> int = 14;
+
 /// Redundant no-op loop self-assignment `x' = x;` (`W_REDUNDANT_SELF_NEXT_ASSIGN`).
 da_diag_redundant_self_next() -> int = 15;
+
 /// Duplicate definition in the same block scope (`E_DUPLICATE_DEF`).
 da_diag_dup_def() -> int = 16;
+
 /// Branches mix distinct forms (Empty / Exposed / Bare) (`E_BRANCH_SHAPE_MISMATCH`).
 da_diag_branch_shape_mismatch() -> int = 17;
+
 /// Multiple bare expressions in one block (`E_MULTIPLE_BARE_EXPRESSIONS`).
 da_diag_multi_bare() -> int = 18;
+
 /// Empty effect-only block used in value position (`E_EMPTY_BLOCK_VALUE`).
 da_diag_empty_block_value() -> int = 19;
+
 /// Pure statement block with zero exposed fields and zero external effects (`E_DEAD_EFFECTLESS_BLOCK`).
 da_diag_dead_effectless() -> int = 20;
+
 /// General syntax / parse error (`E_SYNTAX`).
 da_diag_syntax() -> int = 21;
 
 /// Returns `true` iff diagnostic code `code` is a warning (`W_*`).
-da_diag_is_warning(code: int) -> bool = code == 14 || code == 15;
+da_diag_is_warning(code: int) -> bool = code is int[14..=15];
 
 /// Returns the canonical closed repair-menu arity for `code` in `O(1)` (`0` allocs).
 da_diag_repair_arity(code: int) -> int = match code {
-  1 -> 1, 2 -> 1, 3 -> 2, 4 -> 1, 5 -> 2, 6 -> 1, 7 -> 1, 8 -> 2,
-  9 -> 2, 10 -> 2, 11 -> 2, 12 -> 1, 13 -> 2, 14 -> 3, 15 -> 1,
-  16 -> 1, 17 -> 2, 18 -> 1, 19 -> 1, 20 -> 1, _ -> 0,
+  14 -> 3,
+  (is int[3, 5, 8..=11, 13, 17]) -> 2,
+  (is int[1..=2, 4, 6..=7, 12, 15..=16, 18..=20]) -> 1,
+  _ -> 0,
 };
 
 /// Canonical formatter wrap width matching Rust `CANON_LINE_WIDTH = 110`.
@@ -65,133 +86,162 @@ da_canon_width() -> int = 110;
 // --- Token Kind Constants ---
 
 da_tk_eof() -> int = 0;
-da_tk_ident() -> int = 1;
-da_tk_int() -> int = 2;
-da_tk_str() -> int = 3;
-da_tk_atom() -> int = 4;
-da_tk_annot() -> int = 5;
-da_tk_wild() -> int = 6;
-da_tk_kw_local() -> int = 7;
-da_tk_kw_if() -> int = 8;
-da_tk_kw_else() -> int = 9;
-da_tk_kw_initial() -> int = 10;
-da_tk_kw_while() -> int = 11;
-da_tk_kw_until() -> int = 12;
-da_tk_kw_break() -> int = 13;
-da_tk_kw_return() -> int = 14;
-da_tk_kw_loop() -> int = 15;
-da_tk_kw_for() -> int = 16;
-da_tk_kw_in() -> int = 17;
-da_tk_kw_match() -> int = 18;
-da_tk_kw_with() -> int = 19;
-da_tk_kw_struct() -> int = 20;
-da_tk_kw_true() -> int = 21;
-da_tk_kw_false() -> int = 22;
-da_tk_lparen() -> int = 30;
-da_tk_rparen() -> int = 31;
-da_tk_lbrace() -> int = 32;
-da_tk_rbrace() -> int = 33;
-da_tk_lbrack() -> int = 34;
-da_tk_rbrack() -> int = 35;
-da_tk_dot() -> int = 36;
-da_tk_comma() -> int = 37;
-da_tk_colon() -> int = 38;
-da_tk_coloncolon() -> int = 39;
-da_tk_semi() -> int = 40;
-da_tk_eq() -> int = 41;
-da_tk_larrow() -> int = 42;
-da_tk_rarrow() -> int = 43;
-da_tk_eqeq() -> int = 44;
-da_tk_neq() -> int = 45;
-da_tk_lt() -> int = 46;
-da_tk_le() -> int = 47;
-da_tk_gt() -> int = 48;
-da_tk_ge() -> int = 49;
-da_tk_plus() -> int = 50;
-da_tk_minus() -> int = 51;
-da_tk_star() -> int = 52;
-da_tk_slash() -> int = 53;
-da_tk_bang() -> int = 54;
-da_tk_andand() -> int = 55;
-da_tk_oror() -> int = 56;
-da_tk_par_and() -> int = 57;
-da_tk_par_or() -> int = 58;
-da_tk_stardot() -> int = 59;
-da_tk_range_ex() -> int = 60;
-da_tk_range_in() -> int = 61;
-da_tk_bad() -> int = 99;
 
-// --- AST Node Tag Constants ---
-// Exprs: 1=Int, 2=Bool, 3=Str, 4=Atom, 5=Ident, 6=Unary, 7=Bin, 8=Call, 9=Field,
-//        10=Group, 11=Annot, 12=If(flag: 0=Block, 1=ThenElse), 13=Block, 14=Loop,
-//        15=For, 16=Match, 17=RecordLit, 18=TupleLit, 19=ElseFail, 20=MutCall,
-//        21=Index, 22=Range, 23=Error.
-// Stmts: 30=Bind(flag: destruct kind 0=Plain, 1=Tuple, 2=Rec, 4=WholeExp),
-//        31=Initial, 32=IndexedDef, 33=Push(flag: 1=hasAck, 2=ackExp),
-//        34=While, 35=Until, 36=Break, 37=Return, 38=ExprStmt.
-// Decls: 40=FnDecl(flag: 1=local), 41=StructDecl(flag: 1=local), 42=TopBind(flag: 1=local).
+da_tk_ident() -> int = 1;
+
+da_tk_int() -> int = 2;
+
+da_tk_str() -> int = 3;
+
+da_tk_atom() -> int = 4;
+
+da_tk_annot() -> int = 5;
+
+da_tk_wild() -> int = 6;
+
+da_tk_lparen() -> int = 30;
+
+da_tk_rparen() -> int = 31;
+
+da_tk_lbrace() -> int = 32;
+
+da_tk_rbrace() -> int = 33;
+
+da_tk_lbrack() -> int = 34;
+
+da_tk_rbrack() -> int = 35;
+
+da_tk_dot() -> int = 36;
+
+da_tk_comma() -> int = 37;
+
+da_tk_colon() -> int = 38;
+
+da_tk_coloncolon() -> int = 39;
+
+da_tk_semi() -> int = 40;
+
+da_tk_eq() -> int = 41;
+
+da_tk_larrow() -> int = 42;
+
+da_tk_rarrow() -> int = 43;
+
+da_tk_minus() -> int = 51;
+
+da_tk_bang() -> int = 54;
+
+da_tk_stardot() -> int = 59;
+
+da_tk_range_ex() -> int = 60;
+
+da_tk_range_in() -> int = 61;
+
+// --- AST Node Tag Constants --- Exprs: 1=Int, 2=Bool, 3=Str, 4=Atom, 5=Ident, 6=Unary, 7=Bin, 8=Call,
+// 9=Field, 10=Group, 11=Annot, 12=If(flag: 0=Block, 1=ThenElse), 13=Block, 14=Loop, 15=For, 16=Match,
+// 17=RecordLit, 18=TupleLit, 19=ElseFail, 20=MutCall, 21=Index, 22=Range, 23=Error. Stmts: 30=Bind(flag:
+// destruct kind 0=Plain, 1=Tuple, 2=Rec, 4=WholeExp), 31=Initial, 32=IndexedDef, 33=Push(flag: 1=hasAck,
+// 2=ackExp), 34=While, 35=Until, 36=Break, 37=Return, 38=ExprStmt. Decls: 40=FnDecl(flag: 1=local),
+// 41=StructDecl(flag: 1=local), 42=TopBind(flag: 1=local).
 
 da_nd_int() -> int = 1;
+
 da_nd_bool() -> int = 2;
+
 da_nd_str() -> int = 3;
+
 da_nd_atom() -> int = 4;
+
 da_nd_ident() -> int = 5;
+
 da_nd_unary() -> int = 6;
+
 da_nd_bin() -> int = 7;
+
 da_nd_call() -> int = 8;
+
 da_nd_field() -> int = 9;
+
 da_nd_group() -> int = 10;
+
 da_nd_annot() -> int = 11;
+
 da_nd_if() -> int = 12;
+
 da_nd_block() -> int = 13;
+
 da_nd_loop() -> int = 14;
+
 da_nd_for() -> int = 15;
+
 da_nd_match() -> int = 16;
+
 da_nd_rec_lit() -> int = 17;
+
 da_nd_tup_lit() -> int = 18;
+
 da_nd_else_fail() -> int = 19;
+
 da_nd_mut_call() -> int = 20;
+
 da_nd_index() -> int = 21;
+
 da_nd_range() -> int = 22;
+
 da_nd_err() -> int = 23;
+
 da_nd_stmt_bind() -> int = 30;
+
 da_nd_stmt_init() -> int = 31;
+
 da_nd_stmt_idx() -> int = 32;
+
 da_nd_stmt_push() -> int = 33;
+
 da_nd_stmt_while() -> int = 34;
+
 da_nd_stmt_until() -> int = 35;
+
 da_nd_stmt_break() -> int = 36;
+
 da_nd_stmt_return() -> int = 37;
+
 da_nd_stmt_expr() -> int = 38;
+
 da_nd_decl_fn() -> int = 40;
+
 da_nd_decl_struct() -> int = 41;
+
 da_nd_decl_bind() -> int = 42;
 
 // --- Block Shape & Type Mask Constants ---
 
 da_shape_empty() -> int = 0;
+
 da_shape_bare() -> int = 1;
+
 da_shape_exposed() -> int = 2;
+
 da_shape_diverges() -> int = 3;
 
 da_ty_never() -> int = 0;
+
 da_ty_int() -> int = 1;
+
 da_ty_bool() -> int = 2;
+
 da_ty_str() -> int = 4;
+
 da_ty_rec() -> int = 8;
+
 da_ty_atom() -> int = 16;
+
 da_ty_empty() -> int = 32;
 
 // --- Core Structures ---
 
 /// Token stream produced by `da_lex`.
-struct DaToks {
-  kinds: [int],
-  starts: [int],
-  ends: [int],
-  cmts: [int],
-  err_count: int,
-}
+struct DaToks { kinds: [int], starts: [int], ends: [int], cmts: [int], err_count: int }
 
 /// Compact open-addressing byte-slice interner giving O(1) dense `SymId`s.
 struct DaSymPool {
@@ -234,11 +284,7 @@ struct DaCheckOut {
 }
 
 /// Canonical formatter output (`status == 0` means verified idempotent).
-struct DaFmtOut {
-  status: int,
-  changed: int,
-  out: [int],
-}
+struct DaFmtOut { status: int, changed: int, out: [int] }
 
 /// Updated symbol pool paired with the interned `SymId`.
 struct DaPoolSym { pool: DaSymPool, sym: int }
@@ -260,58 +306,63 @@ struct DaCallArgs { ast: DaAst, pos: int, start: int, count: int }
 /// Safe bounds-checked integer array access with default `def`.
 da_gi(v: [int], i: int, def: int) -> int = v[i] else #outOfBounds -> def;
 
+/// Updates `v[i]` to `val` in place when Perceus-unique, returning `v` unchanged when out of bounds.
+da_si(v: [int], i: int, val: int) -> [int] = if i >= 0 && i < v.len {
+  v.set(i, val) else #outOfBounds -> []
+} else { v };
+
 /// Safe bounds-checked boolean array access with default `def`.
 da_gb(v: [bool], i: int, def: bool) -> bool = v[i] else #outOfBounds -> def;
 
 /// Appends byte slice `src[s..e]` onto `dst` in `O(e - s)`.
-da_push_slice(dst: [int], src: [int], s: int, e: int) -> [int] =
-  loop i {
-    initial .acc = dst;
-    while i < e - s;
-    acc' = acc.push(da_gi(src, s + i, 32));
-  }.acc;
+da_push_slice(dst: [int], src: [int], s: int, e: int) -> [int] = loop i {
+  initial .acc = dst;
+  while i < e - s;
+  acc' = acc.push(da_gi(src, s + i, 32));
+}.acc;
 
 /// Appends all elements of `src` onto `dst` in `O(src.len)`.
-da_append(dst: [int], src: [int]) -> [int] =
-  loop i {
-    initial .acc = dst;
-    while i < src.len;
-    acc' = acc.push(da_gi(src, i, 0));
-  }.acc;
+da_append(dst: [int], src: [int]) -> [int] = loop i {
+  initial .acc = dst;
+  while i < src.len;
+  acc' = acc.push(da_gi(src, i, 0));
+}.acc;
 
 /// Compares `s1[a1..b1]` and `s2[a2..b2]` for exact byte equality.
-da_slice_eq(s1: [int], a1: int, b1: int, s2: [int], a2: int, b2: int) -> bool =
-  if b1 - a1 != b2 - a2 {
-    false
-  } else {
-    loop i {
-      initial .ok = true;
-      while i < b1 - a1 && ok;
-      ok' = da_gi(s1, a1 + i, -1) == da_gi(s2, a2 + i, -2);
-    }.ok
-  };
+da_slice_eq(s1: [int], a1: int, b1: int, s2: [int], a2: int, b2: int) -> bool = if b1 - a1 != b2 - a2 {
+  false
+} else {
+  loop i {
+    initial .ok = true;
+    while i < b1 - a1 && ok;
+    ok' = da_gi(s1, a1 + i, -1) == da_gi(s2, a2 + i, -2);
+  }.ok
+};
 
 /// Checks if `src[s..e]` equals ASCII byte vector `w`.
-da_eq_word(src: [int], s: int, e: int, w: [int]) -> bool =
-  da_slice_eq(src, s, e, w, 0, w.len);
+da_eq_word(src: [int], s: int, e: int, w: [int]) -> bool = da_slice_eq(src, s, e, w, 0, w.len);
 
 /// Computes a 30-bit FNV-style hash of `src[s..e]` in `O(e - s)`.
-da_hash_slice(src: [int], s: int, e: int) -> int =
-  loop i {
-    initial .h = 2166136261;
-    while i < e - s;
-    b = da_gi(src, s + i, 0);
-    h' = bitAnd(bitXor(h, b) * 16777619, 1073741823);
-  }.h;
+da_hash_slice(src: [int], s: int, e: int) -> int = loop i {
+  initial .h = 2166136261;
+  while i < e - s;
+  b = da_gi(src, s + i, 0);
+  h' = bitAnd(bitXor(h, b) * 16777619, 1073741823);
+}.h;
 
 /// Creates an empty symbol interner with 64 initial open-addressing buckets.
 da_sym_pool_new() -> DaSymPool = DaSymPool(
-  starts: [], ends: [], hashes: [], is_primed: [],
-  base_syms: [], is_under: [], buckets: lds.fill_ints(64, -1),
+  starts: [],
+  ends: [],
+  hashes: [],
+  is_primed: [],
+  base_syms: [],
+  is_under: [],
+  buckets: lds.fill_ints(64, -1),
 );
 
 /// Rehashes symbol interner [pool] into a power-of-two bucket table of size [new_cap].
-local da_sym_rehash(pool: DaSymPool, new_cap: int) -> DaSymPool = {
+local da_sym_rehash(pool: DaSymPool, new_cap: int) -> DaSymPool {
   mask = new_cap - 1;
   nb = loop i {
     initial .bks = lds.fill_ints(new_cap, -1);
@@ -322,18 +373,14 @@ local da_sym_rehash(pool: DaSymPool, new_cap: int) -> DaSymPool = {
       while p < new_cap && da_gi(bks, idx, -1) != -1;
       idx' = bitAnd(idx + 1, mask);
     }.idx;
-    bks' = bks.set(slot, i) else #outOfBounds -> bks;
+    bks' = da_si(bks, slot, i);
   }.bks;
   pool with { buckets = nb }
-};
+}
 
 /// Interns raw byte slice `src[s..e]` into [pool] with precomputed [primed] and [base_id] metadata.
-local da_intern_raw(
-  pool: DaSymPool, src: [int], s: int, e: int, primed: bool, base_id: int,
-) -> DaPoolSym = {
-  p0 = if (pool.starts.len + 1) * 2 >= pool.buckets.len {
-    da_sym_rehash(pool, pool.buckets.len * 2)
-  } else {
+local da_intern_raw(pool: DaSymPool, src: [int], s: int, e: int, primed: bool, base_id: int) -> DaPoolSym {
+  p0 = if (pool.starts.len + 1) * 2 >= pool.buckets.len { da_sym_rehash(pool, pool.buckets.len * 2) } else {
     pool
   };
   cap = p0.buckets.len;
@@ -346,21 +393,18 @@ local da_intern_raw(
     while step < cap && !done;
     cur = da_gi(p0.buckets, idx, -1);
     if cur == -1 {
-      found' = -1; done' = true;
+      done' = true;
     } else if da_gi(p0.hashes, cur, -1) == h
-      && da_slice_eq(src, da_gi(p0.starts, cur, 0), da_gi(p0.ends, cur, 0), src, s, e)
-    {
-      found' = cur; done' = true;
+      && da_slice_eq(src, da_gi(p0.starts, cur, 0), da_gi(p0.ends, cur, 0), src, s, e) {
+      found' = cur;
+      done' = true;
     } else {
-      idx' = bitAnd(idx + 1, mask); found' = -1; done' = false;
+      idx' = bitAnd(idx + 1, mask);
     };
   };
-  if probe.found >= 0 {
-    DaPoolSym(pool: p0, sym: probe.found)
-  } else {
+  if probe.found >= 0 { DaPoolSym(pool: p0, sym: probe.found) } else {
     under = e > s && da_gi(src, s, 0) == 95;
     sid = p0.starts.len;
-    b2 = p0.buckets.set(probe.idx, sid) else #outOfBounds -> p0.buckets;
     p3 = p0 with {
       starts = p0.starts.push(s),
       ends = p0.ends.push(e),
@@ -368,28 +412,37 @@ local da_intern_raw(
       is_primed = p0.is_primed.push(primed),
       base_syms = p0.base_syms.push(if primed { base_id } else { sid }),
       is_under = p0.is_under.push(under),
-      buckets = b2,
+      buckets = da_si(p0.buckets, probe.idx, sid),
     };
     DaPoolSym(pool: p3, sym: sid)
   }
-};
+}
 
 /// Interns `src[s..e]` in `O(1)` amortized time (strictly iterative), returning `DaPoolSym`.
-da_intern(pool: DaSymPool, src: [int], s: int, e: int) -> DaPoolSym = {
+da_intern(pool: DaSymPool, src: [int], s: int, e: int) -> DaPoolSym {
   primed = e > s + 1 && da_gi(src, e - 1, 0) == 39;
   if primed {
     pre = da_intern_raw(pool, src, s, e - 1, false, -1);
     da_intern_raw(pre.pool, src, s, e, true, pre.sym)
-  } else {
-    da_intern_raw(pool, src, s, e, false, -1)
-  }
-};
+  } else { da_intern_raw(pool, src, s, e, false, -1) }
+}
 
 /// Creates an empty `DaAst` arena.
 da_ast_new() -> DaAst = DaAst(
-  tags: [], flags: [], a: [], b: [], c: [], d: [],
-  starts: [], ends: [], items: [], decls: [],
-  syms: da_sym_pool_new(), diags: [], diag_pos: [], err_count: 0,
+  tags: [],
+  flags: [],
+  a: [],
+  b: [],
+  c: [],
+  d: [],
+  starts: [],
+  ends: [],
+  items: [],
+  decls: [],
+  syms: da_sym_pool_new(),
+  diags: [],
+  diag_pos: [],
+  err_count: 0,
 );
 
 /// Appends a diagnostic `(code, byte_pos)` onto `ast`, updating `err_count` for errors.
@@ -401,13 +454,26 @@ da_ast_push_diag(ast: DaAst, code: int, pos: int) -> DaAst = ast with {
 
 /// Pushes an AST node onto `ast`, returning `DaAstId`.
 da_ast_push_node(
-  ast: DaAst, tag: int, flags: int, a: int, b: int, c: int, d: int, s: int, e: int,
-) -> DaAstId = {
+  ast: DaAst,
+  tag: int,
+  flags: int,
+  a: int,
+  b: int,
+  c: int,
+  d: int,
+  s: int,
+  e: int,
+) -> DaAstId {
   id = ast.tags.len;
   na = ast with {
-    tags = ast.tags.push(tag), flags = ast.flags.push(flags),
-    a = ast.a.push(a), b = ast.b.push(b), c = ast.c.push(c), d = ast.d.push(d),
-    starts = ast.starts.push(s), ends = ast.ends.push(e),
+    tags = ast.tags.push(tag),
+    flags = ast.flags.push(flags),
+    a = ast.a.push(a),
+    b = ast.b.push(b),
+    c = ast.c.push(c),
+    d = ast.d.push(d),
+    starts = ast.starts.push(s),
+    ends = ast.ends.push(e),
   };
   DaAstId(ast: na, id:)
-};
+}

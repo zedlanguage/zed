@@ -87,9 +87,9 @@ local st_build_intrinsic_map(funcs: [TiStageFunc]) -> [int] = loop i {
   while i < funcs.len;
   initial .mp = tic.ti_fill(funcs.len, -1);
   f = st_gf(funcs, i);
-  mp' = if f.is_intrinsic && f.intrinsic_id >= 0 && f.intrinsic_id < tic.ti_id_count() {
-    tic.ti_si(mp, i, f.intrinsic_id)
-  } else { mp };
+  if f.is_intrinsic && f.intrinsic_id is int[0..=25] {
+    mp' = tic.ti_si(mp, i, f.intrinsic_id);
+  };
 }.mp;
 
 /// Returns `true` iff function [f]'s intrinsic queries or lowerings vary across [tiers] in `O(T * node_len)`.
@@ -142,8 +142,12 @@ local st_count_folded_for_tier(f: TiStageFunc, nodes: [TiStageNode]) -> (int, in
       st_empty_node()
     };
     is_g = nd.op == ti_st_gamma() && (cond_nd.op == ti_st_query() || cond_nd.op == ti_st_const_bool());
-    qs' = if is_q { qs + 1 } else { qs };
-    gs' = if is_g { gs + 1 } else { gs };
+    if is_q {
+      qs' = qs + 1;
+    };
+    if is_g {
+      gs' = gs + 1;
+    };
   };
   (r.qs, r.gs)
 }
@@ -201,7 +205,9 @@ local st_mark_needed_fallbacks_for_func(
         }.miss
       }
     } else { false };
-    fb' = if cid >= 0 && (force_keep || non_native) { tic.ti_si(fb, cid, 1) } else { fb };
+    if cid >= 0 && (force_keep || non_native) {
+      fb' = tic.ti_si(fb, cid, 1);
+    };
   }.fb
 }
 
@@ -219,13 +225,15 @@ local st_shake_fallbacks(
     initial .fb = tic.ti_fill(tic.ti_id_count(), 0);
     f = st_gf(funcs, i);
     is_sens = tic.ti_gi(sens_flags, i, 0) != 0;
-    fb' = if f.is_intrinsic { fb } else if is_sens {
-      loop t {
-        while t < n_tiers;
-        initial .cur = fb;
-        cur' = st_mark_needed_fallbacks_for_func(f, nodes, imap, tiers, t, cur);
-      }.cur
-    } else { st_mark_needed_fallbacks_for_func(f, nodes, imap, tiers, -1, fb) };
+    if !f.is_intrinsic {
+      fb' = if is_sens {
+        loop t {
+          while t < n_tiers;
+          initial .cur = fb;
+          cur' = st_mark_needed_fallbacks_for_func(f, nodes, imap, tiers, t, cur);
+        }.cur
+      } else { st_mark_needed_fallbacks_for_func(f, nodes, imap, tiers, -1, fb) };
+    };
   }.fb;
   loop i {
     while i < funcs.len;
@@ -233,10 +241,15 @@ local st_shake_fallbacks(
     initial .retained = 0;
     initial .kept_flags = tic.ti_fill(funcs.len, 1);
     f = st_gf(funcs, i);
-    keep_fb = !f.is_intrinsic || f.is_entry || tic.ti_gi(fb_needed, f.intrinsic_id, 0) != 0;
-    pruned' = if f.is_intrinsic && !keep_fb { pruned + 1 } else { pruned };
-    retained' = if f.is_intrinsic && keep_fb { retained + 1 } else { retained };
-    kept_flags' = if f.is_intrinsic && !keep_fb { tic.ti_si(kept_flags, i, 0) } else { kept_flags };
+    if f.is_intrinsic {
+      keep_fb = f.is_entry || tic.ti_gi(fb_needed, f.intrinsic_id, 0) != 0;
+      if keep_fb {
+        retained' = retained + 1;
+      } else {
+        pruned' = pruned + 1;
+        kept_flags' = tic.ti_si(kept_flags, i, 0);
+      };
+    };
   }
 }
 
@@ -271,25 +284,23 @@ ti_stage_module(m: TiStageModule) -> TiStageReport = if m.tiers.len == 0 {
     is_sens = multi && st_func_is_tier_sensitive(f, m.nodes, imap, m.tiers);
     fld = st_count_folded_for_tier(f, m.nodes);
     mult = if is_sens { n_tiers } else if fld[0] > 0 || fld[1] > 0 { 1 } else { 0 };
-    sens_flags' = if is_sens { tic.ti_si(sens_flags, i, 1) } else { sens_flags };
     pq' = pq + fld[0] * mult;
     pg' = pg + fld[1] * mult;
-    spec_cnt' = if is_sens { spec_cnt + 1 } else { spec_cnt };
-    var_cnt' = if is_sens { var_cnt + n_tiers } else { var_cnt };
-    vb' = if is_sens {
-      loop t {
+    if is_sens {
+      sens_flags' = tic.ti_si(sens_flags, i, 1);
+      spec_cnt' = spec_cnt + 1;
+      var_cnt' = var_cnt + n_tiers;
+      vb' = loop t {
         while t < n_tiers;
         initial .o = vb;
         o' = o.push(f.func_id);
-      }.o
-    } else { vb };
-    vt' = if is_sens {
-      loop t {
+      }.o;
+      vt' = loop t {
         while t < n_tiers;
         initial .o = vt;
         o' = o.push(t);
-      }.o
-    } else { vt };
+      }.o;
+    };
   };
   shake = st_shake_fallbacks(m.funcs, m.nodes, imap, m.tiers, spec.sens_flags);
   TiStageReport(

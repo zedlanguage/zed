@@ -34,13 +34,10 @@ driver_default_config() -> DriverConfig = DriverConfig(
 );
 
 /// Validates that all enumeration and budget fields of [cfg] lie within legal bounds.
-driver_validate_config(cfg: DriverConfig) -> bool = (cfg.opt_level == 0 || cfg.opt_level == 1)
-  && cfg.remark_filter >= 0
-  && cfg.remark_filter <= 5
-  && cfg.diag_format >= 0
-  && cfg.diag_format <= 2
-  && cfg.stack_limit > 0
-  && cfg.stack_limit <= 1048576;
+driver_validate_config(cfg: DriverConfig) -> bool = cfg.opt_level is int[0..=1]
+  && cfg.remark_filter is int[0..=5]
+  && cfg.diag_format is int[0..=2]
+  && cfg.stack_limit is int[1..=1048576];
 
 // --- 5-Layer Pipeline Stage Registry (`L0 -> L1 -> L2 -> L3 -> RT/Codegen`) ---
 

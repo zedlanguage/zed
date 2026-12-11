@@ -251,8 +251,7 @@ ts_equiv_group_count(m: TsModule) -> int = if m.equiv_off.len > 1 { m.equiv_off.
 ts_check_module_bounds(m: TsModule) -> (int, int) = if m.entry != -1
   && (m.entry < 0 || m.entry >= m.funcs.len) { (ts_err_entry_oob(), m.entry) } else if m.child_dead.len != 0
   && m.child_dead.len != m.child_regions.len { (ts_err_pool_oob(), m.child_dead.len) } else if m.equiv_off.len
-  == 0
-  && m.equiv_arms.len != 0 { (ts_err_equiv_oob(), m.equiv_arms.len) } else if m.equiv_off.len == 1
+  <= 1
   && m.equiv_arms.len != 0 { (ts_err_equiv_oob(), m.equiv_arms.len) } else if m.equiv_off.len > 0
   && (ts_gi(m.equiv_off, 0, -1) != 0 || ts_gi(m.equiv_off, m.equiv_off.len - 1, -1) != m.equiv_arms.len) {
   (ts_err_equiv_oob(), m.equiv_off.len)
@@ -283,9 +282,12 @@ ts_push_child_regions(m: TsModule, nd: TsNode, preserve_dead: bool, r_stack0: [i
       is_dead = m.child_dead.len == pool_len && ts_gb(m.child_dead, idx, false);
       keep = next_pres || !is_dead;
       child_r = ts_gi(m.child_regions, idx, -1);
-      rs' = if keep { rs.push(child_r) } else { rs };
-      rp' = if keep { rp.push(next_pres) } else { rp };
-      skipped' = if keep { skipped } else { skipped + 1 };
+      if keep {
+        rs' = rs.push(child_r);
+        rp' = rp.push(next_pres);
+      } else {
+        skipped' = skipped + 1;
+      };
     };
     (ts_err_ok(), -1, lp.rs, lp.rp, lp.skipped)
   }

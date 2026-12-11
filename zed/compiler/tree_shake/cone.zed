@@ -56,15 +56,17 @@ local cone_set_rehash(s: TsIntSet) -> TsIntSet {
     while i < s.cap;
     initial .ks = lds.fill_ints(new_cap, -1);
     k = ts_gi(s.keys, i, -1);
-    ks' = if k < 0 { ks } else {
+    if k >= 0 {
       slot = loop step {
         initial .idx = bitAnd(k * 2654435761, mask);
         initial .placed = -1;
         while step < new_cap && placed < 0;
-        placed' = if ts_gi(ks, idx, -1) == -1 { idx } else { -1 };
+        if ts_gi(ks, idx, -1) == -1 {
+          placed' = idx;
+        };
         idx' = bitAnd(idx + 1, mask);
       }.placed;
-      ts_si(ks, slot, k)
+      ks' = ts_si(ks, slot, k);
     };
   }.ks;
   TsIntSet(keys: filled, cap: new_cap, count: s.count)
@@ -83,7 +85,9 @@ local cone_set_insert(s0: TsIntSet, key: int) -> (TsIntSet, bool) {
     cur = ts_gi(s.keys, idx, -1);
     found' = cur == key;
     done' = cur == key || cur == -1;
-    slot' = if cur == -1 { idx } else { slot };
+    if cur == -1 {
+      slot' = idx;
+    };
     idx' = bitAnd(idx + 1, mask);
   };
   if lp.found { (s, false) } else {
@@ -121,7 +125,9 @@ local cone_mark_equiv(m: TsModule, group_id: int, keep_all: bool, st0: TsConeSta
         arm = m.equiv_arms[idx] else #outOfBounds -> ts_empty_equiv();
         take = keep_all || arm.live_selected;
         taken_any' = taken_any || take;
-        st' = if take { cone_mark_func(st, arm.arm_func, f_len) } else { st };
+        if take {
+          st' = cone_mark_func(st, arm.arm_func, f_len);
+        };
         idx' = idx + 1;
       };
       if lp.st.err_code == 0 && !lp.taken_any {

@@ -62,7 +62,9 @@ da_compile_and_check(src: [int], deny_warnings: bool) -> DaCheckOut {
     while i < diags.len;
     c = da_gi(diags, i, 0);
     if da_diag_is_warning(c) {
-      errs' = if deny_warnings { errs + 1 } else { errs };
+      if deny_warnings {
+        errs' = errs + 1;
+      };
       warns' = warns + 1;
     } else {
       errs' = errs + 1;

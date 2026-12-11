@@ -21,8 +21,6 @@ import dot_assign.model.{
   da_tk_eof,
   da_tk_eq,
   da_tk_ident,
-  da_tk_kw_local,
-  da_tk_kw_struct,
   da_tk_lparen,
   da_tk_rarrow,
   da_tk_rparen,
@@ -37,9 +35,12 @@ import dot_assign.lex.{
   da_looks_like_plain_bind,
   da_looks_like_rec_destruct,
   da_looks_like_tuple_destruct,
+  da_tk_kw_local,
+  da_tk_kw_struct,
 };
 
 import dot_assign.syntax_lhs.{
+  ParseRes,
   TypeSkipRes,
   lhs_end,
   lhs_intern,
@@ -52,7 +53,6 @@ import dot_assign.syntax_lhs.{
 };
 
 import dot_assign.syntax_core.{
-  ParseRes,
   sc_finish_bind,
   sc_parse_block,
   sc_parse_expr,
@@ -84,7 +84,6 @@ local p_parse_fn(src: [int], t: DaToks, dm: [int], ast: DaAst, pos: int, is_loc:
       a0' = pit.ast;
       pd' = pd.push(pit.id).push(tr.ts).push(tr.te);
       pc' = pc + 1;
-      done' = false;
     };
   };
   hr = lhs_kind(t, plp.p) == da_tk_rarrow();

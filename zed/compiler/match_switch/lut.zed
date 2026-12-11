@@ -31,10 +31,13 @@ import match_switch.model.{
 };
 
 /// Maps arm value kind of [a] to its runtime boxed `Word` tag.
-ms_arm_word_tag(a: MsArmSpec) -> int = if a.val_kind == ms_vk_int() { ms_rt_tag_int() } else if a.val_kind
-  == ms_vk_bool() { ms_rt_tag_bool() } else if a.val_kind == ms_vk_atom() {
-  ms_rt_tag_atom()
-} else if a.val_kind == ms_vk_f64() { ms_rt_tag_f64() } else { a.val_tag };
+ms_arm_word_tag(a: MsArmSpec) -> int = match a.val_kind {
+  0 -> ms_rt_tag_int(),
+  1 -> ms_rt_tag_bool(),
+  2 -> ms_rt_tag_atom(),
+  3 -> ms_rt_tag_f64(),
+  _ -> a.val_tag,
+};
 
 /// Compares [len] bytes at `a[a_off..]` and `b[b_off..]` for exact equality.
 local lut_bytes_eq(a: [int], a_off: int, b: [int], b_off: int, len: int) -> bool = loop i {
@@ -70,8 +73,12 @@ local lut_intern_str(src: [int], off: int, len: int, out_blob: [int], ht_desc: [
       cl = cur mod 4294967296;
       cl == len && lut_bytes_eq(out_blob, co, src, off, len)
     };
-    found_desc' = if hit { cur } else { found_desc };
-    slot' = if cur < 0 { idx } else { slot };
+    if hit {
+      found_desc' = cur;
+    };
+    if cur < 0 {
+      slot' = idx;
+    };
     done' = hit || cur < 0;
     idx' = bitAnd(idx + 1, mask);
   };
@@ -170,8 +177,10 @@ ms_try_pack_lut(inp: MsSwitchInput, ks: [int], as_: [int], lo: int, span: int) -
       arm = inp.arms[aid] else #outOfBounds -> ms_empty_arm();
       bad_s = arm.val_kind == ms_vk_utf8_str()
         && (arm.str_off < 0 || arm.str_len < 0 || arm.str_off + arm.str_len > inp.str_blob.len);
-      err' = if bad_s { ms_err_bad_str_slice() } else { ms_err_ok() };
-      bad' = if bad_s { aid } else { -1 };
+      if bad_s {
+        err' = ms_err_bad_str_slice();
+        bad' = aid;
+      };
       ok' = arm.is_const && arm.val_kind != ms_vk_effectful() && arm.rc_sig == def.rc_sig;
       same_kind' = same_kind && arm.val_kind == def.val_kind;
       any_str' = any_str || arm.val_kind == ms_vk_utf8_str();

@@ -11,9 +11,11 @@ zedc_int_to_dec(n: int) -> Utf8String = if n == -9223372036854775807 - 1 { "-922
   lt.int_to_dec(n)
 };
 
+/// Formats hex nibble [d] (`0..=15`) as its lowercase ASCII string.
+local zedc_hex_nib(d: int[0..=15]) -> Utf8String = from_codepoint(if d < 10 { 48 + d } else { 87 + d });
+
 /// Escapes or renders single byte [b] according to [json_esc] (`true` => RFC-8259 JSON).
-local zedc_esc_byte(b: int, json_esc: bool) -> Utf8String = if json_esc
-  && (b == 34 || b == 92 || b < 32 || b > 126) {
+local zedc_esc_byte(b: int, json_esc: bool) -> Utf8String = if json_esc {
   match b {
     34 -> "\\\"",
     92 -> "\\\\",
@@ -22,15 +24,10 @@ local zedc_esc_byte(b: int, json_esc: bool) -> Utf8String = if json_esc
     10 -> "\\n",
     13 -> "\\r",
     9 -> "\\t",
-    _ -> {
-      hi = bitAnd(shr(b, 4), 15);
-      lo = bitAnd(b, 15);
-      "\\u00"
-        ++ lt.ascii_byte_str(if hi < 10 { 48 + hi } else { 87 + hi })
-        ++ lt.ascii_byte_str(if lo < 10 { 48 + lo } else { 87 + lo })
-    },
+    (k is int[32..=126]) -> from_codepoint(k),
+    _ -> "\\u00" ++ zedc_hex_nib(bitAnd(shr(b, 4), 15)) ++ zedc_hex_nib(bitAnd(b, 15)),
   }
-} else if b >= 32 && b <= 126 || b == 10 || b == 9 { lt.ascii_byte_str(b) } else { "?" };
+} else { match b { (k is int[9..=10, 32..=126]) -> from_codepoint(k), _ -> "?" } };
 
 /// Renders byte buffer [s] with RFC-8259 JSON escaping when [json_esc] is `true`, or plain text otherwise.
 local zedc_render_bytes(s: Bytes, json_esc: bool) -> Utf8String = loop i {
@@ -51,7 +48,7 @@ zedc_is_valid_hex64(s: Bytes) -> bool = if s.len != 64 { false } else {
     while i < 64;
     initial .ok = true;
     b = s[i] else #outOfBounds -> 0;
-    ok' = ok && (b >= 48 && b <= 57 || b >= 97 && b <= 102);
+    ok' = ok && b is int[48..=57, 97..=102];
   }.ok
 };
 
@@ -71,7 +68,7 @@ zedc_format_json_error_bytes(msg: Bytes) -> Utf8String = zedc_json_obj(
 /// Returns `true` iff command [cmd_id] should emit JSON under [json_flag] and [diag_format].
 zedc_wants_json(cmd_id: int, json_flag: bool, diag_format: int) -> bool = if cmd_id == 3 {
   json_flag || diag_format == 2
-} else if cmd_id == 2 || cmd_id >= 9 && cmd_id <= 19 { json_flag } else { false };
+} else { cmd_id is int[2, 9..=19] && json_flag };
 
 // --- Offline Permanent Diagnostic Rule Catalog (`zedc explain`) ---
 
@@ -112,9 +109,9 @@ zedc_explain_rule(rule_id: Bytes) -> Utf8String | #unknownRule = match zedc_rend
 // --- Authoritative 7-Target / 4-Backend Compatibility & Release Matrix (`agent_targets.rs`) ---
 
 /// Returns `true` iff target [tid] (`0..=6`) supports backend [bid] (`0..=3`) in the release matrix.
-zedc_target_backend_compatible(tid: int, bid: int) -> bool = if tid < 0 || tid > 6 || bid < 0 || bid > 3 {
-  false
-} else { bitAnd(shr(102118531, tid * 4), shl(1, bid)) != 0 };
+zedc_target_backend_compatible(tid: int, bid: int) -> bool = tid is int[0..=6]
+  && bid is int[0..=3]
+  && bitAnd(shr(102118531, tid * 4), shl(1, bid)) != 0;
 
 /// Returns `true` iff `(tid, bid)` is release-ready (`cpu` + `cranelift`).
 zedc_target_is_release_ready(tid: int, bid: int) -> bool = tid == 0 && bid == 0;
@@ -179,7 +176,7 @@ local zedc_has_compile_failure(req: CliExecInput) -> bool = req.error_count > 0
   || req.max_check_exec > 1;
 
 /// Resolves the default backend id for target [tid] when [bid] is unset (`< 0`).
-local zedc_def_bid(tid: int, bid: int) -> int = if bid >= 0 { bid } else if tid >= 0 && tid <= 6 {
+local zedc_def_bid(tid: int, bid: int) -> int = if bid >= 0 { bid } else if tid is int[0..=6] {
   bitAnd(shr(8748, tid * 2), 3)
 } else { -1 };
 
@@ -304,16 +301,22 @@ local zedc_exec_targets(req: CliExecInput, wants_json: bool) -> CliResponse = if
 local zedc_exec_agent_and_inspect(req: CliExecInput, wants_json: bool) -> CliResponse {
   c = req.cmd_id;
   fp = zedc_render_bytes(req.file_path, wants_json);
-  if c == 9 {
-    rs = zedc_render_bytes(req.rule_id, wants_json);
-    match zedc_explain_rule(req.rule_id) {
-      #unknownRule -> zedc_fail(1, wants_json, "unknown diagnostic rule: " ++ rs),
-      txt -> zedc_reply(wants_json, "explain", "\"rule\":\"" ++ rs ++ "\",\"detail\":\"" ++ txt ++ "\"", txt),
-    }
-  } else if c == 16 { zedc_exec_targets(req, wants_json) } else if c == 18 {
-    zedc_reply(wants_json, "skills", "\"file\":\"" ++ fp ++ "\"", "skills " ++ fp)
-  } else if c == 12 {
-    if !zedc_is_valid_hex64(req.expect_hash) {
+  match c {
+    9 -> {
+      rs = zedc_render_bytes(req.rule_id, wants_json);
+      match zedc_explain_rule(req.rule_id) {
+        #unknownRule -> zedc_fail(1, wants_json, "unknown diagnostic rule: " ++ rs),
+        txt -> zedc_reply(
+          wants_json,
+          "explain",
+          "\"rule\":\"" ++ rs ++ "\",\"detail\":\"" ++ txt ++ "\"",
+          txt,
+        ),
+      }
+    },
+    16 -> zedc_exec_targets(req, wants_json),
+    18 -> zedc_reply(wants_json, "skills", "\"file\":\"" ++ fp ++ "\"", "skills " ++ fp),
+    12 -> if !zedc_is_valid_hex64(req.expect_hash) {
       zedc_fail(2, wants_json, "invalid --expect-hash: expected 64 lowercase hex chars")
     } else if !zedc_is_valid_hex64(req.actual_hash) {
       zedc_fail(1, wants_json, "invalid actual file hash")
@@ -328,34 +331,33 @@ local zedc_exec_agent_and_inspect(req: CliExecInput, wants_json: bool) -> CliRes
       )
     } else if zedc_has_compile_failure(req) {
       zedc_fail(1, wants_json, "edit rejected: diagnostics or contract check failed")
-    } else { zedc_reply(wants_json, "edit", "\"file\":\"" ++ fp ++ "\",\"status\":\"ok\"", "edited " ++ fp) }
-  } else if zedc_has_compile_failure(req) {
-    zedc_fail(1, wants_json, "command failed: diagnostics or contract check rejected")
-  } else if c == 17 {
-    ek = if req.emit_kind == 0 { "clif" } else { "vcode" };
-    zedc_reply(
-      wants_json,
-      "inspect",
-      "\"emit\":\"" ++ ek ++ "\",\"file\":\"" ++ fp ++ "\"",
-      "inspect " ++ fp ++ " --emit " ++ ek,
-    )
-  } else {
-    cs = lt.int_to_dec(c);
-    zedc_reply(
-      wants_json,
-      "cmd",
-      "\"cmd\":" ++ cs ++ ",\"file\":\"" ++ fp ++ "\"",
-      "ok cmd=" ++ cs ++ " " ++ fp,
-    )
+    } else { zedc_reply(wants_json, "edit", "\"file\":\"" ++ fp ++ "\",\"status\":\"ok\"", "edited " ++ fp) },
+    _ -> if zedc_has_compile_failure(req) {
+      zedc_fail(1, wants_json, "command failed: diagnostics or contract check rejected")
+    } else if c == 17 {
+      ek = if req.emit_kind == 0 { "clif" } else { "vcode" };
+      zedc_reply(
+        wants_json,
+        "inspect",
+        "\"emit\":\"" ++ ek ++ "\",\"file\":\"" ++ fp ++ "\"",
+        "inspect " ++ fp ++ " --emit " ++ ek,
+      )
+    } else {
+      cs = lt.int_to_dec(c);
+      zedc_reply(
+        wants_json,
+        "cmd",
+        "\"cmd\":" ++ cs ++ ",\"file\":\"" ++ fp ++ "\"",
+        "ok cmd=" ++ cs ++ " " ++ fp,
+      )
+    },
   }
 }
 
 /// Exhaustive wildcard-free dispatcher executing all 19 `zedc` subcommands from [req].
 zedc_execute(req: CliExecInput) -> CliResponse {
   c = req.cmd_id;
-  wants_json = if c == 3 { req.json || req.diag_format == 2 } else if c == 2 || c >= 9 && c <= 19 {
-    req.json
-  } else { false };
+  wants_json = zedc_wants_json(c, req.json, req.diag_format);
   neg = bitOr(
     bitOr(bitOr(c - 1, 19 - c), bitOr(req.remark_filter, 5 - req.remark_filter)),
     bitOr(
@@ -413,8 +415,11 @@ zedc_execute(req: CliExecInput) -> CliResponse {
 }
 
 /// Pure `O(1)` zero-allocation dispatcher probe verifying `P13(2)` remark exclusion and exit codes.
-zedc_o1_dispatch_probe(cmd_id: int, deny_warnings: bool, has_warn: bool, has_remark: bool) -> int = if cmd_id
-  < 1
-  || cmd_id > 19 { 2 } else if (cmd_id == 1 || cmd_id == 2 || cmd_id == 3) && deny_warnings && has_warn {
+zedc_o1_dispatch_probe(
+  cmd_id: int,
+  deny_warnings: bool,
+  has_warn: bool,
+  has_remark: bool,
+) -> int = if cmd_id is not int[1..=19] { 2 } else if cmd_id is int[1..=3] && deny_warnings && has_warn {
   1
-} else if has_remark { 0 } else { 0 };
+} else { 0 };

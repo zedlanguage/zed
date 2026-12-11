@@ -37,6 +37,7 @@ import dot_assign.model.{
   da_nd_stmt_while,
   da_nd_tup_lit,
   da_nd_unary,
+  da_si,
 };
 
 import dot_assign.check.{da_static_bool, da_unwrap_expr};
@@ -68,8 +69,8 @@ local uv_is_effect_only_expr(ast: DaAst, nid: int) -> bool {
     || tg == da_nd_block()
 }
 
-/// Writes node id [v] into worklist slot [idx] of [s].
-local uv_set(s: [int], idx: int, v: int) -> [int] = s.set(idx, v) else #outOfBounds -> s;
+/// Writes node id [v] into worklist slot [idx] of [s] with `RC=1` in-place mutation.
+local uv_set(s: [int], idx: int, v: int) -> [int] = da_si(s, idx, v);
 
 /// Pushes [callee] and its argument subexpressions onto worklist [stk], marking punned labels as used.
 local uv_push_call_args(ast: DaAst, callee: int, ist: int, cnt: int, stk: [int], t0: int, acc: UvAcc) -> {
@@ -125,9 +126,9 @@ local uv_scan_block_stmts(ast: DaAst, ist: int, cnt: int, tail: int, stk: [int],
     } else if stg == da_nd_stmt_idx() {
       sym = da_gi(ast.a, sid, -1);
       is_exp = bitAnd(da_gi(ast.flags, sid, 0), 1) != 0;
-      a' = if !is_exp && sym >= 0 && !da_gb(ast.syms.is_under, sym, false) {
-        a with { def_syms = a.def_syms.push(sym), def_pos = a.def_pos.push(spos) }
-      } else { a };
+      if !is_exp && sym >= 0 && !da_gb(ast.syms.is_under, sym, false) {
+        a' = a with { def_syms = a.def_syms.push(sym), def_pos = a.def_pos.push(spos) };
+      };
       s' = uv_set(s, tp, da_gi(ast.c, sid, -1));
       tp' = tp + 1;
     } else if stg == da_nd_stmt_push() {
@@ -144,13 +145,15 @@ local uv_scan_block_stmts(ast: DaAst, ist: int, cnt: int, tail: int, stk: [int],
       tp' = if ke >= 0 { tp + 2 } else { tp + 1 };
     } else if stg == da_nd_stmt_while() || stg == da_nd_stmt_until() || stg == da_nd_stmt_return() {
       e0 = da_gi(ast.a, sid, -1);
-      s' = if e0 >= 0 { uv_set(s, tp, e0) } else { s };
-      tp' = if e0 >= 0 { tp + 1 } else { tp };
+      if e0 >= 0 {
+        s' = uv_set(s, tp, e0);
+        tp' = tp + 1;
+      };
     } else if stg == da_nd_stmt_expr() {
       ex = da_gi(ast.a, sid, -1);
-      a' = if !uv_is_effect_only_expr(ast, ex) {
-        a with { diags = a.diags.push(da_diag_unused_value()), diag_pos = a.diag_pos.push(spos) }
-      } else { a };
+      if !uv_is_effect_only_expr(ast, ex) {
+        a' = a with { diags = a.diags.push(da_diag_unused_value()), diag_pos = a.diag_pos.push(spos) };
+      };
       s' = uv_set(s, tp, ex);
       tp' = tp + 1;
     };

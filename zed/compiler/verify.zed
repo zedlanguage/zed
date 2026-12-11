@@ -16,7 +16,8 @@ struct BilinearCheckResult { status: int, evaluated_terms: int, matched_nnz: int
 /// Verdict returned by [`verify_egraph_cert`].
 struct EGraphCheckResult { status: int, verified_steps: int, root_has_wipe: bool, root_is_float: bool }
 local vg(v: Vec(int), idx: int, def: int) -> int = v[idx] else #outOfBounds -> def;
-local vs(v: Vec(int), idx: int, val: int) -> Vec(int) = v.set(idx, val) else #outOfBounds -> v;
+local vs(v: Vec(int), idx: int, val: int) -> Vec(int) =
+  if idx >= 0 && idx < v.len { v.set(idx, val) else #outOfBounds -> [] } else { v };
 local tc_err(s: int) -> TraceOrderCheckResult =
   TraceOrderCheckResult(status: s, tier1_count: 0, tier2_count: 0, tier3_count: 0);
 local fk_err(s: int) -> FarkasCheckResult =
@@ -32,7 +33,7 @@ ver_fill(n: int, val: int) -> Vec(int) = lds.fill_ints(n, val);
 ver_floor_div(a: int, d: int) -> int = if d <= 0 { 0 } else { lnum.floor_div(a, d) else #divByZero -> 0 };
 /// Returns `true` iff law-flag mask [active] is invalid or exceeds [permitted].
 ver_flags_exceed(active: int, permitted: int) -> bool =
-  active < 0 || permitted < 0 || active > 15 || permitted > 15
+  active is not int[0..=15] || permitted is not int[0..=15]
     || bitAnd(active, bitXor(15, permitted)) != 0;
 // --- 1A. TraceOrderCert Hyperplane Wavefront Witness (`n . d_k >= 1`) ---
 /// Verifies wavefront hyperplane [normal] satisfies `normal . d_k >= 1` for all [dep_count] vectors.
@@ -51,7 +52,7 @@ verify_hyperplane_witness(
         while j < dim; initial .acc = 0;
         acc' = acc + vg(normal, j, 0) * vg(dep_flat, k * dim + j, 0);
       }.acc;
-      err' = if err == 0 && dot < 1 { -13 } else { err };
+      if err == 0 && dot < 1 { err' = -13; };
     }.err
   }
 };
@@ -67,9 +68,10 @@ local stream_scc_step(
     inp = vg(in_st, i, -1);
     surv = inp >= 0 && vg(active, inp, 0) != 0 && vg(active, i, 0) != 0
       && !(vg(sk, i, 0) == 1 && vg(sdel, i, 0) >= 1 && vg(ssc, i, 0) <= min_d);
-    srcs' = if surv { srcs.push(inp) } else { srcs };
-    dsts' = if surv { dsts.push(i) } else { dsts };
-    slp' = if surv && inp == i { vs(slp, i, 1) } else { slp };
+    if surv {
+      srcs' = srcs.push(inp); dsts' = dsts.push(i);
+      if inp == i { slp' = vs(slp, i, 1); };
+    };
   };
   scc = lg.tarjan_scc(lg.digraph_from_edges(n, filt.srcs, filt.dsts));
   agg = loop cid {
@@ -82,10 +84,12 @@ local stream_scc_step(
       md' = min(md, vg(ssc, vg(nodes, j, 0), 0));
     }.md;
     bad = is_cyc && smin <= min_d; keep = is_cyc && !bad;
-    next_act' = if keep {
-      loop j { while j < nodes.len; initial .da = next_act; da' = vs(da, vg(nodes, j, 0), 1); }.da
-    } else { next_act };
-    zero_cyc' = zero_cyc || bad; deeper' = deeper || keep;
+    if keep {
+      next_act' = loop j { while j < nodes.len; initial .da = next_act; da' = vs(da, vg(nodes, j, 0), 1); }
+        .da;
+      deeper' = true;
+    };
+    if bad { zero_cyc' = true; };
   };
   (agg.zero_cyc, agg.next_act, agg.deeper)
 };
@@ -103,12 +107,12 @@ verify_stream_plan_delta_positive(
       k = vg(stage_kind, i, -1); sc = vg(stage_scope, i, -1);
       del = vg(stage_delay, i, 0); inp = vg(in_stage, i, -2);
       isc = if inp >= 0 { vg(stage_scope, inp, -1) } else { -1 };
-      bad_d = (k == 1 && (del < 1 || inp < 0)) || (k != 1 && del != 0) || ((k == 2 || k == 3) && inp < 0);
+      bad_d = (k == 1 && (del < 1 || inp < 0)) || (k != 1 && del != 0) || (k is int[2..=3] && inp < 0);
       bad_sc = inp >= 0
         && ((k == 2 && sc != isc + 1) || (k == 3 && (isc <= 0 || sc != isc - 1))
-          || (k != 2 && k != 3 && sc != isc));
+          || (k is not int[2..=3] && sc != isc));
       err' = if err != 0 { err }
-        else if k < 0 || k > 3 || sc < 0 || inp >= n || inp < -1 || bad_d || bad_sc { -20 }
+        else if k is not int[0..=3] || sc < 0 || inp >= n || inp < -1 || bad_d || bad_sc { -20 }
         else if inp >= i && inp >= 0 && (k != 1 || del < 1) { -21 } else { 0 };
       has_back' = has_back || (inp >= i && inp >= 0);
     };
@@ -119,7 +123,7 @@ verify_stream_plan_delta_positive(
         while has_work && err == 0 && rounds <= n;
         md = loop i {
           while i < n; initial .m = 1000000;
-          m' = if vg(active, i, 0) != 0 { min(m, vg(stage_scope, i, 0)) } else { m };
+          if vg(active, i, 0) != 0 { m' = min(m, vg(stage_scope, i, 0)); };
         }.m;
         step = stream_scc_step(n, stage_kind, stage_scope, stage_delay, in_stage, active, md);
         active' = step[1]; has_work' = step[2];
@@ -148,9 +152,10 @@ verify_trace_order_ranks(
       v = vg(rank_val, i, -1); s = vg(rank_src, i, -1);
       ne = if err != 0 { err } else if v < 0 || v >= val_count || s >= val_count || s < -1 { -2 }
         else if vg(seen, v, 0) != 0 { -3 } else if s == v { -4 } else { 0 };
-      seen' = if ne == 0 { vs(seen, v, 1) } else { seen };
-      ep_v' = if ne == 0 { vs(ep_v, v, vg(rank_epoch, i, 0)) } else { ep_v };
-      st_v' = if ne == 0 { vs(st_v, v, vg(rank_step, i, 0)) } else { st_v };
+      if ne == 0 {
+        seen' = vs(seen, v, 1); ep_v' = vs(ep_v, v, vg(rank_epoch, i, 0));
+        st_v' = vs(st_v, v, vg(rank_step, i, 0));
+      };
       err' = ne;
     };
     if idx.err != 0 { tc_err(idx.err) } else {
@@ -200,31 +205,29 @@ local farkas_step(
   s: int, vc: int, vis: Vec(int), pc: int, pcoefs: Vec(int), prhs: Vec(int),
   has_goal: bool, gcoefs: Vec(int), grhs: int, rc: Vec(int), rr: Vec(int), cited: bool,
   op: int, r1: int, w1: int, r2: int, w2: int, hd: int, dv: int,
-) -> (Vec(int), Vec(int), int, bool) =
-  if op == 0 {
-    if r1 < 0 || r1 >= pc { (rc, rr, -32, cited) } else {
-      row = loop j { while j < vc; initial .o = rc; o' = o.push(vg(pcoefs, r1 * vc + j, 0)); }.o;
-      (row, rr.push(vg(prhs, r1, 0)), 0, cited)
-    }
-  } else if op == 1 {
-    if !has_goal { (rc, rr, -33, cited) } else {
-      ng = loop j {
-        while j < vc; initial .o = rc; initial .ge = 0;
-        c = vg(gcoefs, j, 0);
-        o' = o.push(-c);
-        ge' = if ge == 0 && c != 0 && vg(vis, j, 0) == 0 { -34 } else { ge };
-      };
-      (ng.o, rr.push(-grhs - 1), ng.ge, true)
-    }
-  } else if op == 2 {
-    if w1 <= 0 || w2 <= 0 { (rc, rr, -35, cited) }
+) -> (Vec(int), Vec(int), int, bool) = match op {
+  0 -> if r1 < 0 || r1 >= pc { (rc, rr, -32, cited) } else {
+    row = loop j { while j < vc; initial .o = rc; o' = o.push(vg(pcoefs, r1 * vc + j, 0)); }.o;
+    (row, rr.push(vg(prhs, r1, 0)), 0, cited)
+  },
+  1 -> if !has_goal { (rc, rr, -33, cited) } else {
+    ng = loop j {
+      while j < vc; initial .o = rc; initial .ge = 0;
+      c = vg(gcoefs, j, 0);
+      o' = o.push(-c);
+      if ge == 0 && c != 0 && vg(vis, j, 0) == 0 { ge' = -34; };
+    };
+    (ng.o, rr.push(-grhs - 1), ng.ge, true)
+  },
+  2 -> if w1 <= 0 || w2 <= 0 { (rc, rr, -35, cited) }
     else if hd != 0 && dv <= 0 { (rc, rr, -36, cited) }
     else if r1 < 0 || r1 >= s || r2 < 0 || r2 >= s { (rc, rr, -37, cited) }
     else {
       cb = farkas_combine(vc, vis, rc, rr, r1, w1, r2, w2, hd, dv);
       (cb[0], cb[1], cb[2], cited)
-    }
-  } else { (rc, rr, -31, cited) };
+    },
+  _ -> (rc, rr, -31, cited),
+};
 
 /// Replays a 3-opcode Farkas/Gomory-Chvatal exact-integer contradiction certificate.
 verify_farkas_cert(
@@ -369,39 +372,42 @@ local egraph_step_ok(
   nf = vg(flt, l, 0) == 0 && vg(flt, r, 0) == 0;
   lop = vg(ops, l, -1); lc1 = vg(c1, l, -1); lc2 = vg(c2, l, -1);
   rz = vg(ops, r, -1) == 0 && vg(aux, r, 1) == 0;
-  if vg(wipe, l, 0) != vg(wipe, r, 0) { -61 }
-  else if rule == 0 { if l == r { 0 } else { -63 } }
-  else if rule == 1 || rule == 2 {
-    wo = if rule == 1 { 2 } else { 4 }; wc = if rule == 1 { 0 } else { 1 };
-    o1 = lc1 == r && lc2 >= 0 && vg(ops, lc2, -1) == 0 && vg(aux, lc2, -1) == wc;
-    o2 = lc2 == r && lc1 >= 0 && vg(ops, lc1, -1) == 0 && vg(aux, lc1, -1) == wc;
-    if exact_int && nf && lop == wo && (o1 || o2) { 0 } else { -63 }
-  } else if rule == 3 {
-    z1 = lc1 >= 0 && vg(ops, lc1, -1) == 0 && vg(aux, lc1, 1) == 0;
-    z2 = lc2 >= 0 && vg(ops, lc2, -1) == 0 && vg(aux, lc2, 1) == 0;
-    if exact_int && lop == 4 && rz && (z1 || z2) && vg(wipe, l, 0) == 0 && nf { 0 } else { -63 }
-  } else if rule == 4 {
-    ok = exact_int && lop == 3 && lc1 >= 0 && lc1 == lc2 && rz && vg(wipe, l, 0) == 0 && nf;
-    if ok { 0 } else { -63 }
-  } else if rule == 5 || rule == 6 {
-    bc = lc1 >= 0 && lc2 >= 0 && vg(ops, lc1, -1) == 0 && vg(ops, lc2, -1) == 0 && vg(ops, r, -1) == 0;
-    v1 = vg(aux, lc1, 0); v2 = vg(aux, lc2, 0); vr = vg(aux, r, 0);
-    m_ok = (rule == 5 && lop == 2 && vr == v1 + v2) || (rule == 6 && lop == 4 && vr == v1 * v2);
-    if exact_int && nf && bc && m_ok { 0 } else { -63 }
-  } else if rule == 7 {
-    ok = exact_int && nf && lop == 5 && lc1 >= 0 && vg(ops, lc1, -1) == 5 && vg(c1, lc1, -1) == r;
-    if ok { 0 } else { -63 }
-  } else if rule == 8 {
-    if sa >= 0 && sa < s && vg(step_lhs, sa, -1) == r && vg(step_rhs, sa, -1) == l { 0 } else { -63 }
-  } else if rule == 9 {
-    if sa >= 0 && sa < s && sb >= 0 && sb < s && vg(step_lhs, sa, -1) == l
-      && vg(step_rhs, sa, -1) == vg(step_lhs, sb, -2) && vg(step_rhs, sb, -1) == r { 0 } else { -63 }
-  } else if rule == 10 {
-    rc1 = vg(c1, r, -1); rc2 = vg(c2, r, -1);
-    o1 = lc1 == rc1 || (sa >= 0 && sa < s && vg(step_lhs, sa, -1) == lc1 && vg(step_rhs, sa, -1) == rc1);
-    o2 = lc2 == rc2 || (sb >= 0 && sb < s && vg(step_lhs, sb, -1) == lc2 && vg(step_rhs, sb, -1) == rc2);
-    if lop == vg(ops, r, -2) && vg(aux, l, 0) == vg(aux, r, 1) && o1 && o2 { 0 } else { -63 }
-  } else { -63 }
+  if vg(wipe, l, 0) != vg(wipe, r, 0) { -61 } else {
+    match rule {
+      0 -> if l == r { 0 } else { -63 },
+      (1 | 2) -> {
+        wo = if rule == 1 { 2 } else { 4 }; wc = if rule == 1 { 0 } else { 1 };
+        o1 = lc1 == r && lc2 >= 0 && vg(ops, lc2, -1) == 0 && vg(aux, lc2, -1) == wc;
+        o2 = lc2 == r && lc1 >= 0 && vg(ops, lc1, -1) == 0 && vg(aux, lc1, -1) == wc;
+        if exact_int && nf && lop == wo && (o1 || o2) { 0 } else { -63 }
+      },
+      3 -> {
+        z1 = lc1 >= 0 && vg(ops, lc1, -1) == 0 && vg(aux, lc1, 1) == 0;
+        z2 = lc2 >= 0 && vg(ops, lc2, -1) == 0 && vg(aux, lc2, 1) == 0;
+        if exact_int && lop == 4 && rz && (z1 || z2) && vg(wipe, l, 0) == 0 && nf { 0 } else { -63 }
+      },
+      4 -> if exact_int && lop == 3 && lc1 >= 0 && lc1 == lc2
+        && rz && vg(wipe, l, 0) == 0 && nf { 0 } else { -63 },
+      (5 | 6) -> {
+        bc = lc1 >= 0 && lc2 >= 0 && vg(ops, lc1, -1) == 0 && vg(ops, lc2, -1) == 0 && vg(ops, r, -1) == 0;
+        v1 = vg(aux, lc1, 0); v2 = vg(aux, lc2, 0); vr = vg(aux, r, 0);
+        m_ok = (rule == 5 && lop == 2 && vr == v1 + v2) || (rule == 6 && lop == 4 && vr == v1 * v2);
+        if exact_int && nf && bc && m_ok { 0 } else { -63 }
+      },
+      7 -> if exact_int && nf && lop == 5 && lc1 >= 0
+        && vg(ops, lc1, -1) == 5 && vg(c1, lc1, -1) == r { 0 } else { -63 },
+      8 -> if sa >= 0 && sa < s && vg(step_lhs, sa, -1) == r && vg(step_rhs, sa, -1) == l { 0 } else { -63 },
+      9 -> if sa >= 0 && sa < s && sb >= 0 && sb < s && vg(step_lhs, sa, -1) == l
+        && vg(step_rhs, sa, -1) == vg(step_lhs, sb, -2) && vg(step_rhs, sb, -1) == r { 0 } else { -63 },
+      10 -> {
+        rc1 = vg(c1, r, -1); rc2 = vg(c2, r, -1);
+        o1 = lc1 == rc1 || (sa >= 0 && sa < s && vg(step_lhs, sa, -1) == lc1 && vg(step_rhs, sa, -1) == rc1);
+        o2 = lc2 == rc2 || (sb >= 0 && sb < s && vg(step_lhs, sb, -1) == lc2 && vg(step_rhs, sb, -1) == rc2);
+        if lop == vg(ops, r, -2) && vg(aux, l, 0) == vg(aux, r, 1) && o1 && o2 { 0 } else { -63 }
+      },
+      _ -> -63,
+    }
+  }
 };
 
 /// Replays an e-graph equality certificate under permitted law flags, `Wipe` preservation, and float guards.
@@ -423,7 +429,7 @@ verify_egraph_cert(
       hw = op == 6 || (a >= 0 && vg(wipe, a, 0) != 0) || (b >= 0 && vg(wipe, b, 0) != 0);
       hf = op == 7 || (a >= 0 && vg(flt, a, 0) != 0) || (b >= 0 && vg(flt, b, 0) != 0);
       wipe' = vs(wipe, i, if hw { 1 } else { 0 }); flt' = vs(flt, i, if hf { 1 } else { 0 });
-      err' = if err == 0 && (op < 0 || op > 7 || a >= i || b >= i || a < -1 || b < -1) { -62 } else { err };
+      if err == 0 && (op is not int[0..=7] || a >= i || b >= i || a < -1 || b < -1) { err' = -62; };
     };
     iw = vg(ta.wipe, initial_root, 0) != 0; fw = vg(ta.wipe, final_root, 0) != 0;
     ifl = vg(ta.flt, initial_root, 0) != 0; ffl = vg(ta.flt, final_root, 0) != 0;

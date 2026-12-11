@@ -18,10 +18,11 @@ use zed_benchkit::{
 };
 use zed_codegen::{AtomTable, JitConfig, JitModule, OptLevel};
 use zed_driver::{
-    CompileConfig, DiagFormat, PackageConfig, compile_source, link_workspace_to_source,
+    CompileConfig, DiagFormat, PackageConfig, compile_source_with_mode, link_workspace_to_source,
     load_workspace_from_file, render_diagnostics,
 };
 use zed_rt::{DEFAULT_STACK_LIMIT, RtContext};
+use zed_syntax::SyntaxMode;
 
 #[global_allocator]
 static ALLOC: CountingAllocator = CountingAllocator;
@@ -98,14 +99,23 @@ fn compile_workspace_jit(
     }
     let entry = dir.path().join("main.zed");
     fs::write(&entry, main_src)?;
-    let ws = load_workspace_from_file(&entry, &PackageConfig::default())?;
+    let pkg_cfg = PackageConfig {
+        syntax_mode: SyntaxMode::DotAssign,
+        ..PackageConfig::default()
+    };
+    let ws = load_workspace_from_file(&entry, &pkg_cfg)?;
     assert!(
         !ws.has_errors(),
         "[{tag}] workspace load errors:\n{}",
         render_diagnostics(ws.diagnostics.as_slice(), &ws.sources, DiagFormat::Plain)
     );
     let linked = link_workspace_to_source(&ws);
-    let mut unit = compile_source(tag, &linked, CompileConfig::default())?;
+    let mut unit = compile_source_with_mode(
+        tag,
+        &linked,
+        CompileConfig::default(),
+        SyntaxMode::DotAssign,
+    )?;
     assert!(
         !unit.has_errors(),
         "[{tag}] compile errors:\n{}",
@@ -176,9 +186,9 @@ fn r9_zedc_rebind_linear_compiler_via_libzed_pmu_scaling() -> BenchRes {
              import hash.{{blake3_u8}};\n\
              import stage.{{stage_bench_pipeline}};\n\
              main() -> int = {{\n\
-                 local u = loop i {{ while i < {n}; initial uf = uf_new({n} + 1); uf' = uf_union(uf, i, i + 1)[0]; }}.uf;\n\
-                 local bs = loop i {{ while i < {n}; initial xs: [int] = []; xs' = xs.push(i mod 251); }}.xs;\n\
-                 local d = blake3_u8(bs);\n\
+                 u = loop i {{ while i < {n}; initial .uf = uf_new({n} + 1); uf' = uf_union(uf, i, i + 1)[0]; }}.uf;\n\
+                 bs = loop i {{ while i < {n}; initial .xs: [int] = []; xs' = xs.push(i mod 251); }}.xs;\n\
+                 d = blake3_u8(bs);\n\
                  uf_components(u) + (d.words[0] else #outOfBounds -> 0) + stage_bench_pipeline({n})\n\
              }};\n"
         )

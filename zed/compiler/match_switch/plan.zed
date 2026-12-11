@@ -125,9 +125,10 @@ local mp_dedup_sorted(ks: [int], as_: [int]) -> ([int], [int]) {
     initial .oa: [int] = [];
     k = ms_gi(ks, i, 0);
     a = ms_gi(as_, i, -1);
-    dup = ok.len > 0 && ms_gi(ok, ok.len - 1, 0) == k;
-    ok' = if dup { ok } else { ok.push(k) };
-    oa' = if dup { oa } else { oa.push(a) };
+    if !(ok.len > 0 && ms_gi(ok, ok.len - 1, 0) == k) {
+      ok' = ok.push(k);
+      oa' = oa.push(a);
+    };
   };
   (lp.ok, lp.oa)
 }
@@ -138,16 +139,19 @@ local mp_bucket_dedup_sort(ks: [int], as_: [int], lo: int, span: int) -> ([int],
     while i < ks.len;
     initial .tbl = lds.fill_ints(span, -1);
     off = ms_gi(ks, i, lo) - lo;
-    cur = ms_gi(tbl, off, -1);
-    tbl' = if cur < 0 { ms_si(tbl, off, ms_gi(as_, i, -1)) } else { tbl };
+    if ms_gi(tbl, off, -1) < 0 {
+      tbl' = ms_si(tbl, off, ms_gi(as_, i, -1));
+    };
   }.tbl;
   lp = loop off {
     while off < span;
     initial .ok: [int] = [];
     initial .oa: [int] = [];
     a = ms_gi(slots, off, -1);
-    ok' = if a >= 0 { ok.push(lo + off) } else { ok };
-    oa' = if a >= 0 { oa.push(a) } else { oa };
+    if a >= 0 {
+      ok' = ok.push(lo + off);
+      oa' = oa.push(a);
+    };
   };
   (lp.ok, lp.oa)
 }
@@ -166,8 +170,11 @@ local mp_merge_run(ks: [int], as_: [int], left: int, mid: int, right: int, out_k
     take_l = if l >= mid { false } else if r >= right { true } else { ms_gi(ks, l, 0) <= ms_gi(ks, r, 0) };
     ok' = ok.push(if take_l { ms_gi(ks, l, 0) } else { ms_gi(ks, r, 0) });
     oa' = oa.push(if take_l { ms_gi(as_, l, -1) } else { ms_gi(as_, r, -1) });
-    l' = if take_l { l + 1 } else { l };
-    r' = if take_l { r } else { r + 1 };
+    if take_l {
+      l' = l + 1;
+    } else {
+      r' = r + 1;
+    };
   };
   (lp.ok, lp.oa)
 }
@@ -378,8 +385,7 @@ local mp_plan_non_ct(
 
 /// Builds the canonical [`MsSwitchPlan`] for [inp], selecting CT, LUT, jump-table, binary-search, or linear
 /// lowering.
-ms_plan_switch(inp: MsSwitchInput) -> MsSwitchPlan = if inp.scrut_kind != ms_scrut_int()
-  && inp.scrut_kind != ms_scrut_atom() {
+ms_plan_switch(inp: MsSwitchInput) -> MsSwitchPlan = if inp.scrut_kind is not int[0..=1] {
   ms_fail_plan(ms_err_bad_scrut_kind(), inp.scrut_kind)
 } else if inp.patterns.len == 0 { ms_fail_plan(ms_err_empty_switch(), 0) } else {
   exp = mp_expand_patterns(inp);
@@ -481,6 +487,8 @@ ms_eval_scan(plan: MsSwitchPlan, scrut_tag: int, scrut_val: int) -> int {
     initial .found = -1;
     k = ms_gi(plan.case_keys, i, 0);
     a = ms_gi(plan.case_arms, i, -1);
-    found' = if tag_ok && found < 0 && scrut_val == k { a } else { found };
+    if tag_ok && found < 0 && scrut_val == k {
+      found' = a;
+    };
   }.found
 }
